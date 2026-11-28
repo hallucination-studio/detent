@@ -2,7 +2,7 @@
 
 # Detent
 
-**Stateless GitLab Issue-to-Claude-Code Runtime & Governed AI Delivery Control Plane**
+**Stateless GitLab Agent Orchestration Runtime & Governed AI Delivery Control Plane**
 
 *Named after the mechanical stop on an aircraft throttle before ignition — in Detent, production changes require explicit human confirmation before execution.*
 
@@ -21,7 +21,7 @@
 
 ## Overview
 
-**Detent** turns a dedicated GitLab **Workspace Hub Repository** into a stateless, MySQL-backed AI engineering and production delivery control plane (`1 GitLab Issue = 1 Claude Code Session`). Workflows (SOPs), environment topologies, approval owners, and event routing live in your Hub repository and take effect immediately without pod restarts.
+**Detent** turns a dedicated GitLab **Workspace Hub Repository** into a stateless, MySQL-backed AI engineering and production delivery control plane (`1 GitLab Issue = 1 agent session`). Workflows (SOPs), environment topologies, approval owners, and event routing live in your Hub repository and take effect immediately without pod restarts.
 
 ```mermaid
 flowchart LR
@@ -35,6 +35,7 @@ flowchart LR
 | Package | Role | Summary |
 | :--- | :--- | :--- |
 | **`@detent/core`** | Stateless Runtime | GitLab Hub runtime with ephemeral per-turn sandboxes, append-only MySQL history, `0..N` cross-repo worktrees & MRs, MR workers, dual-layer approval gates, and external MCP bridge. Zero domain coupling. |
+| **`@detent/claude-code-bridge`** | Runtime bridge | Implements Core’s `AgentRunner`, runs the SDK subprocess, and authenticates upstream model requests in the parent process. Delivery uses this runner by default. |
 | **`@detent/delivery`** | Governed Delivery | Adds service releases, environment promotion (`dev -> pre -> prod`), per-environment owners (`@detent-bot` for non-prod vs. named humans for prod), predecessor blocking + Break-Glass, and JumpServer execution/audit. |
 
 ### Core Highlights
@@ -62,7 +63,7 @@ Every built-in workflow has a dedicated guide with **Mermaid flowcharts, sequenc
 ## Quick Start
 
 ### Prerequisites
-Node.js `>= 20.0.0`, MySQL 8.0, GitLab CE v18.3.0+, an Anthropic-compatible API key, and optionally JumpServer.
+Node.js `>= 20.0.0`, MySQL 8.0, GitLab CE v18.3.0+, an API key for a Messages-compatible model service, and optionally JumpServer.
 
 ### Build, Bootstrap & Run
 
@@ -77,9 +78,11 @@ DETENT_PUBLIC_URL=https://detent.example.com \
 DETENT_TARGET_PROJECTS=apps/web,ops/ansible-infra DETENT_HUB_MEMBERS=dev:30,sre:40 \
 npm run bootstrap -- --env-out .env
 
-# Start governed delivery control plane (or packages/core/dist/server.js for core-only)
+# Start the delivery service with settings from .env
 node --env-file=.env packages/delivery/dist/server.js
 ```
+
+With service variables exported, `npm start` runs Core with the bundled bridge. To embed Core, pass your `AgentRunner` to `createDetentApp(config, { runner })`.
 
 For full installation steps, Docker Compose, secrets vault (`DETENT_SECRET_*`), optional Jev risk assessment, and Hub setup, see [**`INSTALL.md`**](./INSTALL.md), [`.env.example`](./.env.example), and [`examples/hub-workspace/`](./examples/hub-workspace/).
 
@@ -93,7 +96,7 @@ For full installation steps, Docker Compose, secrets vault (`DETENT_SECRET_*`), 
 | `/approve [note]` · `/reject <reason>` | Text equivalents for approval / rejection with optional context |
 | `/help` · `/status` | List live Hub SOPs & readiness (no LLM call) · Show active worktrees, MRs, jobs & pending approvals |
 | `/plan` · `/abort` · `/reset` | Re-enter read-only planning · Abort current turn · Reset session history |
-| **Regular comment** | Continue the same Claude session (`--resume`) |
+| **Regular comment** | Continue the same agent session (`--resume`) |
 
 ---
 

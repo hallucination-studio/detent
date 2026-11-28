@@ -80,7 +80,7 @@ export class InMemoryDetentRepository implements DetentRepository {
       sessionKind, recoveryAttempts: 0, lastFailedPipelineId: null, autoFixAttempts: 0,
       status: sessionKind === 'issue' ? 'PLANNING' : 'CODING',
       permissionMode: sessionKind === 'issue' ? 'plan' : 'default',
-      claudeSessionId: null,
+      agentSessionId: null,
       lastMessageSeq: 0,
       activeNoteId: null,
       lockedByPod: null,
@@ -149,7 +149,7 @@ export class InMemoryDetentRepository implements DetentRepository {
     this.messages.set(id, []);
     Object.assign(this.sessions.get(id)!, {
       lastMessageSeq: 0,
-      claudeSessionId: null,
+      agentSessionId: null,
       permissionMode: this.sessions.get(id)!.sessionKind === 'mr' ? 'default' : 'plan',
       status: this.sessions.get(id)!.sessionKind === 'mr' ? 'CODING' : 'PLANNING',
       updatedAt: new Date(),

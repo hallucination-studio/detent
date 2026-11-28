@@ -1,22 +1,17 @@
-import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { once } from 'node:events';
-import { openModelTransport } from '../src/claude/model-transport.js';
-
 import { it, expect, vi } from 'vitest';
 import { mkdtemp, realpath, appendFile, readFile, rm, symlink, link, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
-import { PermissionGate, ColdHold } from '../src/claude/permission-gate.js';
+import { PermissionGate, ColdHold } from '../src/agent/permission-gate.js';
 import { schemas } from '../src/workspace/mcp-tools.js';
-import { TranscriptHydrator, transcriptPath } from '../src/claude/transcript-hydrator.js';
+import { TranscriptHydrator, transcriptPath } from '../src/agent/transcript-hydrator.js';
 
 async function setup() {
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'test');
-  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'detent-claude-')));
+  const root = await realpath(await mkdtemp(path.join(tmpdir(), 'detent-agent-')));
   const gitlab = { createIssueNote: vi.fn(async () => ({ id: 20 })), syncIssueStatusLabel: vi.fn() };
   const ctx = {
     config: loadConfig({}),
@@ -32,7 +27,7 @@ async function setup() {
 it('hydrates exact lines and appends only new sequences, including repeated checkpoints', async () => {
   const { repo, root, session } = await setup();
   try {
-    session.claudeSessionId = 'session-1';
+    session.agentSessionId = 'session-1';
     session.lastMessageSeq = 3;
     const raw = (n: number) => JSON.stringify({ uuid: 'u' + n, type: 'assistant', n });
     await repo.appendIncrementalMessages(
@@ -42,11 +37,11 @@ it('hydrates exact lines and appends only new sequences, including repeated chec
     const spy = vi.spyOn(repo, 'appendIncrementalMessages');
     const hydrator = new TranscriptHydrator(repo);
     await hydrator.hydrateTranscriptToTmp(session, root, root);
-    const file = transcriptPath(root, root, session.claudeSessionId);
+    const file = transcriptPath(root, root, session.agentSessionId);
     expect(await readFile(file, 'utf8')).toBe([1, 2, 3].map(raw).join('\n') + '\n');
     await appendFile(file, [4, 5].map(raw).join('\n') + '\n');
     for (let i = 0; i < 2; i++)
-      await hydrator.flushIncrementalTranscriptToMySql(session, root, root, session.claudeSessionId);
+      await hydrator.flushIncrementalTranscriptToMySql(session, root, root, session.agentSessionId);
     expect(spy).toHaveBeenCalledTimes(1);
     expect(spy.mock.calls[0][1].map((m) => m.seq)).toEqual([4, 5]);
   } finally {
@@ -56,13 +51,13 @@ it('hydrates exact lines and appends only new sequences, including repeated chec
 it('scrubs credentials from nested transcript values before checkpoint and resume', async () => {
   const { repo, root, session } = await setup();
   try {
-    session.claudeSessionId = 'session-2';
+    session.agentSessionId = 'session-2';
     const hydrator = new TranscriptHydrator(repo, ['value"with-quotes', 'extension-token', '12345']);
-    const file = transcriptPath(root, root, session.claudeSessionId);
+    const file = transcriptPath(root, root, session.agentSessionId);
     await mkdir(path.dirname(file), { recursive: true });
     const line = { uuid: 'u1', message: { 'value"with-quotes': 12345, content: [{ text: 'value"with-quotes extension-token https://oauth2:private@host/repo' }] } };
     await writeFile(file, JSON.stringify(line) + '\n');
-    await hydrator.flushIncrementalTranscriptToMySql(session, root, root, session.claudeSessionId);
+    await hydrator.flushIncrementalTranscriptToMySql(session, root, root, session.agentSessionId);
     const [record] = await repo.getSessionMessages(session.id);
     expect(JSON.parse(record.rawJsonLine)).toEqual({ uuid: 'u1', message: { '***': '***', content: [{ text: '*** *** https://oauth2:***@host/repo' }] } });
     await hydrator.hydrateTranscriptToTmp(session, root, root);
@@ -109,12 +104,12 @@ it('checks the existing path prefix and protects workspace metadata on writes', 
     expect(await gate.canUseTool('Edit', { file_path: 'src/file' })).toMatchObject({ behavior: 'deny' });
     session.permissionMode = 'default';
     for (const tool of ['Read', 'Write']) {
-      for (const file_path of ['../secret', '~/.claude/settings.json', 'outside', 'outside/new/file', 'dangling', 'dangling/file'])
+      for (const file_path of ['../secret', '~/.agent/settings.json', 'outside', 'outside/new/file', 'dangling', 'dangling/file'])
         expect(await gate.canUseTool(tool, { file_path }), file_path).toMatchObject({ behavior: 'deny' });
       for (const file_path of ['inside/file', 'inside/new/file', 'new/sub/file', 'hardlink'])
         expect(await gate.canUseTool(tool, { file_path }), file_path).toMatchObject({ behavior: 'allow' });
     }
-    for (const file_path of ['.git/config', '.claude/settings.json', 'src/.mcp.json', 'metadata/new/file']) {
+    for (const file_path of ['.git/config', '.agent/settings.json', 'src/.mcp.json', 'metadata/new/file']) {
       expect(await gate.canUseTool('Write', { file_path }), file_path).toMatchObject({ behavior: 'deny' });
       expect(await gate.canUseTool('Read', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
     }
@@ -175,29 +170,4 @@ it('suspends immediately and retains the pending question for another pod', asyn
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-});
-
-it('normalizes SDK models for messages and token counts before forwarding upstream', async () => {
-  const config = loadConfig({ CLAUDE_MODEL: 'custom-gateway-model-v1' });
-  const requests: { path?: string; model: string }[] = [];
-  const upstream = createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(Buffer.from(chunk));
-    requests.push({ path: req.url, model: JSON.parse(Buffer.concat(chunks).toString()).model });
-    res.end('{}');
-  });
-  upstream.listen(0, '127.0.0.1');
-  await once(upstream, 'listening');
-  try {
-    const base = 'http://127.0.0.1:' + (upstream.address() as AddressInfo).port;
-    const proxy = await openModelTransport(base, '', [], config.claudeModel);
-    try {
-      for (const [path, model] of [['/v1/messages', 'claude-sonnet-4'], ['/v1/messages/count_tokens', 'claude-3-5-haiku-latest']]) {
-        const response = await fetch(proxy.url + path, { method: 'POST', headers: { authorization: 'Bearer detent-local' },
-          body: JSON.stringify({ model, messages: [] }) });
-        expect(response.status).toBe(200);
-      }
-      expect(requests).toEqual(['/v1/messages', '/v1/messages/count_tokens'].map(path => ({ path, model: config.claudeModel })));
-    } finally { proxy.close(); }
-  } finally { upstream.close(); upstream.closeAllConnections(); }
 });

@@ -1,4 +1,4 @@
-import { formatHttpError, logError, redactGitUrl, scrubJson } from '../gitlab/redact.js';
+import { formatHttpError, logError, redactGitUrl, scrubJson } from '@detent/core';
 import { once } from 'node:events';
 import { createServer, request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -34,9 +34,9 @@ async function readModelError(response: IncomingMessage, status: number, secrets
 // Claude Code runs shell tools with its own environment. Authenticate only the
 // upstream Messages request in the parent and stream SSE back to this turn.
 export async function openModelTransport(baseUrl: string, apiKey: string, secrets: readonly string[], modelName?: string) {
-  const base = new URL(baseUrl);
-  if (!['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash)
-    throw Error('Invalid ANTHROPIC_BASE_URL');
+  const base = URL.canParse(baseUrl) ? new URL(baseUrl) : undefined;
+  if (!base || !['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash)
+    throw Error('Invalid AGENT_BASE_URL');
   const credentials = [apiKey, ...secrets].filter(Boolean);
   const server = createServer(async (req, res) => {
     const path = req.url ?? '';
@@ -55,7 +55,7 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
       for (const key of ['messages', 'system', 'tools', 'metadata']) {
         if (Object.hasOwn(message, key)) message[key] = scrubJson(message[key], value => redactGitUrl(value, credentials));
       }
-      if (modelName !== undefined) message.model = modelName;
+      if (typeof modelName === 'string' && modelName.trim()) message.model = modelName;
       body = JSON.stringify(message);
     } catch (error) {
       const detail = logError('model-transport', error, credentials);

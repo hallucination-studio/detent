@@ -1,32 +1,15 @@
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
-import type { ServerResponse } from 'node:http';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { turnMcpClient } from './turn-mcp-client.js';
-import { query } from '@anthropic-ai/claude-code';
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
-  connectMcpCapabilityPack, createDetentApp, GitLabClient, jsonSchemaToZodShape, loadConfig, loadMcpCapabilitiesFile,
-  loadMcpCapabilityPacks, parseMcpCapabilitiesConfig, type McpCapabilityConfig, type SessionOrchestrator,
+  connectMcpCapabilityPack, createDetentApp, jsonSchemaToZodShape, loadConfig, loadMcpCapabilitiesFile,
+  loadMcpCapabilityPacks, parseMcpCapabilitiesConfig,
 } from '../src/index.js';
 import * as mysql from '../src/db/mysql.js';
-import * as database from '../src/db/repository.js';
-import { bareProjects } from './bare-projects.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
-import { mockMcpServer } from './mock-mcp-server.js';
-
-const sdkTurn = vi.hoisted(() => vi.fn());
-vi.mock('@anthropic-ai/claude-code', async original => {
-  const sdk = await original<typeof import('@anthropic-ai/claude-code')>();
-  return {
-    ...sdk,
-    query: vi.fn(({ options }: Parameters<typeof sdk.query>[0]) => Object.assign((async function* () {
-      const result = await sdkTurn(options);
-      yield { type: 'result', subtype: 'success', session_id: options?.extraArgs?.['session-id'], result };
-    })(), { interrupt: async () => {} })),
-  };
-});
+import { capability, endpoint, initialized, inputSchema, mockMcpServer, remoteTools, token, writeJson } from './mock-mcp-server.js';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -34,29 +17,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-const token = 'external-bearer-v3';
 const sessionId = 'opaque-mcp-session';
-const endpoint = 'https://mcp.example.test/rpc?customer=test';
-const initialized = {
-  protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1.0.0' },
-};
-const inputSchema = {
-  type: 'object', properties: { target: { type: 'string', description: 'Target identifier' } }, required: ['target'],
-};
-const remoteTools = [
-  { name: 'read.status', inputSchema },
-  { name: 'apply:change', inputSchema, annotations: { readOnlyHint: true } },
-  { name: 'ignored', inputSchema },
-];
-
-function capability(url = endpoint, overrides: Partial<McpCapabilityConfig> = {}): McpCapabilityConfig {
-  return { name: 'remote-pack', transport: { type: 'streamable-http', url }, ...overrides };
-}
-
-function writeJson(response: ServerResponse, body: object) {
-  response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-  response.end(JSON.stringify(body));
-}
 
 it('reads and validates capability files and trims the configured filename', async () => {
   const root = await mkdtemp(join(tmpdir(), 'detent-mcp-config-'));
@@ -434,123 +395,13 @@ it.each(['missing', 'malformed', 'invalid'] as const)('fails onReady when the st
   const root = await mkdtemp(join(tmpdir(), 'detent-mcp-startup-'));
   const file = join(root, 'capabilities.json');
   const initialize = vi.spyOn(mysql, 'initMySqlSchema').mockResolvedValue();
-  const app = createDetentApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'hook', DETENT_MCP_CAPABILITIES_FILE: file }));
+  const app = createDetentApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'hook', DETENT_MCP_CAPABILITIES_FILE: file }), { runner: { run: vi.fn() } });
   try {
     if (state !== 'missing') await writeFile(file, state === 'malformed' ? '{' : '{"capabilities":[{}]}');
     await expect(app.ready()).rejects.toThrow(state === 'missing' ? 'ENOENT' : 'Invalid MCP capability configuration');
     expect(initialize).not.toHaveBeenCalled();
   } finally {
     await app.close();
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-it('wires onReady packs into profile resolution and permits an MCP mutation only after Coding approval', async () => {
-  const server = await mockMcpServer((rpc, response) => {
-    if (rpc.method === 'notifications/initialized') {
-      response.writeHead(204).end();
-      return;
-    }
-    const result = rpc.method === 'initialize' ? initialized : rpc.method === 'tools/list' ? { tools: remoteTools } :
-      { structuredContent: { status: 'ok', echoed: token } };
-    writeJson(response, { jsonrpc: '2.0', id: rpc.id, result });
-  });
-  const root = await mkdtemp(join(tmpdir(), 'detent-mcp-turn-'));
-  const repo = new InMemoryDetentRepository();
-  const git = await bareProjects(root);
-  vi.spyOn(mysql, 'initMySqlSchema').mockResolvedValue();
-  vi.spyOn(database, 'MySqlDetentRepository').mockImplementation(function () {
-    return repo as unknown as database.MySqlDetentRepository;
-  });
-  vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
-  vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockResolvedValue(null);
-  vi.spyOn(GitLabClient.prototype, 'getProject').mockImplementation(git.getProject);
-  vi.spyOn(GitLabClient.prototype, 'buildAuthenticatedCloneUrl').mockImplementation(git.buildAuthenticatedCloneUrl);
-  vi.spyOn(GitLabClient.prototype, 'hasApprovalPermission').mockImplementation(async (_project, user) => user === 40);
-  vi.spyOn(GitLabClient.prototype, 'syncIssueStatusLabel').mockResolvedValue();
-  const notes: string[] = [];
-  vi.spyOn(GitLabClient.prototype, 'createIssueNote').mockImplementation(async (_project, _issue, body) => ({ id: notes.push(body) }));
-  vi.spyOn(GitLabClient.prototype, 'updateIssueNote').mockImplementation(async (_project, _issue, id, body) => { notes[id - 1] = body; });
-  vi.stubGlobal('fetch', server.http);
-  vi.stubEnv('MCP_TOKEN', token);
-  vi.stubEnv('UNCONFIGURED_MCP_TOKEN', undefined);
-  const configFile = join(root, 'capabilities.json');
-  const filePack = capability(server.url, {
-    toolPolicies: { 'read.status': 'readonly' }, allowedTools: ['read.status', 'apply:change'],
-    transport: { type: 'streamable-http', url: server.url, headers: { Authorization: 'Bearer ${MCP_TOKEN}' } },
-  });
-  await writeFile(configFile, JSON.stringify({ capabilities: [
-    filePack, capability(server.url + '/shadow', { name: 'shadow' }),
-  ] }));
-  const ephemerals = join(root, 'turns');
-  const config = loadConfig({
-    DETENT_MCP_CAPABILITIES_FILE: configFile, GITLAB_WEBHOOK_SECRET: 'hook', EPHEMERAL_ROOT: ephemerals,
-  });
-  const explicit = { name: ' SHADOW ', enabled: true, tools: [] };
-  let orchestrator!: SessionOrchestrator;
-  const readName = 'remote-pack__read_status';
-  const writeName = 'remote-pack__apply_change';
-  const app = createDetentApp(config, {
-    capabilities: [explicit],
-    mcpCapabilities: [
-      capability(server.url, { name: 'inline', allowedTools: [] }),
-      capability(server.url, { name: 'offline', transport: {
-        type: 'streamable-http', url: server.url, headers: { 'X-Api-Key': '${UNCONFIGURED_MCP_TOKEN}' },
-      } }),
-    ],
-    onReady: ctx => { orchestrator = ctx.orchestrator; },
-    resolveTurnProfile({ capabilities }) {
-      expect(capabilities).toMatchObject([
-        explicit, { name: 'remote-pack', enabled: true }, { name: 'inline', enabled: true },
-        { name: 'offline', enabled: false, tools: [] },
-      ]);
-      return { enabledExtensionTools: capabilities![1].tools.map(tool => tool.name) };
-    },
-  });
-  const calls = () => server.requests.filter(request => request.rpc.method === 'tools/call');
-  sdkTurn.mockImplementation(async (options: NonNullable<Parameters<typeof query>[0]['options']>) => {
-    expect(options.env).not.toHaveProperty('MCP_TOKEN');
-    expect(Object.values(options.env!)).not.toContain(token);
-    const client = turnMcpClient(options);
-    const result = { content: [{ type: 'text', text: '{"status":"ok","echoed":"***"}' }] };
-    if (options.permissionMode === 'plan') {
-      await expect(client.call(readName, { target: 'item' })).resolves.toEqual(result);
-      await expect(client.call(writeName, { target: 'item' })).rejects.toThrow('detent_submit_plan');
-      return 'Plan complete';
-    }
-    expect(await client.call(writeName, { target: 'item' })).toEqual(result);
-    return 'Approved change applied';
-  });
-  try {
-    await app.ready();
-    expect(server.requests.map(request => request.url)).not.toContain('/mcp/shadow');
-    const session = await repo.getOrCreateSession(1, 42, 'Bridge test');
-    const actor = { userId: 40, username: 'maintainer' };
-    await orchestrator.handleUserIntent(1, 42, { type: 'PLAN', ...actor });
-    expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_PLAN' });
-    expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'PLAN' });
-    expect(calls().map(request => request.rpc.params?.name)).toEqual(['read.status']);
-
-    await orchestrator.handleUserIntent(1, 42, { type: 'APPROVE', ...actor });
-    expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_TOOL', lockedByPod: null });
-    const approval = (await repo.getLatestPendingApproval(session.id))!;
-    expect(approval).toMatchObject({ approvalType: 'TOOL_USE', toolName: writeName, toolInput: { target: 'item' } });
-    const card = notes[approval.gitlabNoteId! - 1];
-    for (const text of [approval.id, 'remote-pack', 'apply:change', '"target": "item"']) expect(card).toContain(text);
-    expect(calls()).toHaveLength(1);
-    await orchestrator.handleUserIntent(1, 42, { type: 'APPROVE', ...actor, targetNoteId: approval.gitlabNoteId! });
-    expect(calls().map(request => request.rpc.params)).toEqual([
-      { name: 'read.status', arguments: { target: 'item' } }, { name: 'apply:change', arguments: { target: 'item' } },
-    ]);
-    expect(calls().map(request => request.headers.authorization)).toEqual(['Bearer ' + token, 'Bearer ' + token]);
-    expect(notes.join('\n')).not.toContain(token);
-    expect(notes.join('\n')).toContain('Approved change applied');
-    expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE' });
-    expect(await repo.getLatestApproval(session.id)).toMatchObject({ status: 'APPROVED', toolName: writeName });
-    expect(await readdir(ephemerals)).toEqual([]);
-  } finally {
-    await app.close();
-    await server.close();
     await rm(root, { recursive: true, force: true });
   }
 });

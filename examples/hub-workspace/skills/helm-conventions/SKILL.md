@@ -27,7 +27,7 @@ description: 约定 Helm Chart 的仓库布局、模板基线、版本管理、�
 helm lint . --strict -f values-<env>.yaml && helm template <release> . -f values-<env>.yaml >/dev/null
 ```
 
-MR 合并后按 `env-topology` 提交 `jms_job(environment=..., command=...)`，使用对应 SHA、命名空间及环境值文件。默认命令如下，特殊集群以 Hub 的 `CLAUDE.md` 为准。
+MR 合并后按 `env-topology` 提交 `jms_job(environment=..., command=...)`，使用对应 SHA、命名空间及环境值文件。默认命令如下，特殊集群以 Hub 的 `AGENT.md` 为准。
 
 ```sh
 helm upgrade --install <release> . -f values-<env>.yaml -n <namespace> --create-namespace --atomic --wait --timeout 5m && helm status <release> -n <namespace>

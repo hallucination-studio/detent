@@ -1,14 +1,9 @@
 import { createHmac } from 'node:crypto';
-import { query } from '@anthropic-ai/claude-code';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { loadConfig, type DecisionClient, type PermissionMode } from '@detent/core';
-import { SdkClaudeRunner } from '../../core/src/claude/runner.js';
-import { PermissionGate, ColdHold } from '../../core/src/claude/permission-gate.js';
-import { GitLabClient } from '../../core/src/gitlab/client.js';
-import { EphemeralSandbox } from '../../core/src/workspace/ephemeral-sandbox.js';
-import { WorkspaceTools } from '../../core/src/workspace/mcp-tools.js';
+import { PermissionGate, ColdHold } from '../../core/src/agent/permission-gate.js';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { playbookUpload } from '../src/jumpserver/playbook.js';
 import {
@@ -16,12 +11,6 @@ import {
   type AnsibleJobRequest, type DeliveryConfig, type DeliveryExecutionTracker, type JumpServerAsset, type JumpServerClient,
 } from '../src/index.js';
 
-vi.mock('@anthropic-ai/claude-code', async original => ({
-  ...await original<typeof import('@anthropic-ai/claude-code')>(),
-  query: vi.fn(async function* () {
-    yield { type: 'result', subtype: 'success', session_id: 'session', result: 'done' };
-  }),
-}));
 afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 
 const base = 'https://jms.test';
@@ -281,7 +270,7 @@ async function setup(mode: PermissionMode = 'default', config: DeliveryConfig = 
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 2, 'Change');
   session.permissionMode = mode;
-  session.claudeSessionId = 'session';
+  session.agentSessionId = 'session';
   const records = new Map<string, string>();
   const tracker = {
     recordExecution: vi.fn<DeliveryExecutionTracker['recordExecution']>(async record => { records.set(record.jumpserverJobId, record.sessionId); }),
@@ -466,19 +455,6 @@ it.each([true, false])('refuses results without evidence of session ownership (t
   await expect(gate.invokeExtension(asTool('job_status'), { job_id: submission.jobId })).rejects.toThrow(tracking ? '不属于' : '未配置');
   expect(client.getJobResult).not.toHaveBeenCalled();
   expect(tracker.updateExecutionResult).not.toHaveBeenCalled();
-});
-
-it('excludes every JumpServer environment variable from the Claude SDK child environment', async () => {
-  for (const [name, value] of Object.entries({ ...env, JUMPSERVER_JOB_ACCESS_KEY_SECRET: 'job-secret', JUMPSERVER_FUTURE_SETTING: 'unknown' }))
-    vi.stubEnv(name, value);
-  const { core, session, gate, repo, controller } = await setup('plan');
-  const sandbox = { workspaceRoot: '/workspace', rootDir: '/turn', claudeHome: '/turn/home' };
-  const tools = new WorkspaceTools(new EphemeralSandbox(core, repo, new GitLabClient(core)), sandbox, session.id);
-  await new SdkClaudeRunner(core).run({ gate, session, controller, sandbox, tools, prompt: 'test', systemPrompt: '', progress: vi.fn(), resume: false });
-  const child = vi.mocked(query).mock.lastCall![0].options!.env!;
-  expect(Object.keys(child).filter(key => key.startsWith('JUMPSERVER_'))).toEqual([]);
-  for (const value of [env.JUMPSERVER_JOB_TOKEN, env.JUMPSERVER_READONLY_ACCESS_KEY_SECRET, env.JUMPSERVER_READONLY_ACCESS_KEY_ID])
-    expect(Object.values(child)).not.toContain(value);
 });
 
 it('evaluates eligible remote diagnostics once, preserves quoted arguments and checks assets', async () => {

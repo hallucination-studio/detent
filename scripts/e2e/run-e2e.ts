@@ -37,15 +37,15 @@ function selectedSops(): SopName[] {
 async function modelConfig() {
   const file = join(root, '.env');
   const env = parseEnv(await readFile(file, 'utf8').catch(error => {
-    if (error.code === 'ENOENT') throw Error('Missing .env. Configure ANTHROPIC_API_KEY and JEV_API_KEY for the real E2E run.');
+    if (error.code === 'ENOENT') throw Error('Missing .env. Configure AGENT_API_KEY and JEV_API_KEY for the real E2E run.');
     throw error;
   }));
-  const required = ['ANTHROPIC_API_KEY', 'JEV_API_KEY', 'ANTHROPIC_BASE_URL', 'CLAUDE_MODEL', 'JEV_PROVIDER', 'JEV_BASE_URL', 'JEV_MODEL'];
+  const required = ['AGENT_API_KEY', 'JEV_API_KEY', 'AGENT_BASE_URL', 'AGENT_MODEL', 'JEV_PROVIDER', 'JEV_BASE_URL', 'JEV_MODEL'];
   const missing = required.filter(key => !env[key]?.trim());
   if (missing.length) throw Error('Missing real model configuration in .env: ' + missing.join(', '));
   assert.ok(['bailian', 'typesafe', 'custom'].includes(env.JEV_PROVIDER!.trim().toLowerCase()), 'Enable a real JEV_PROVIDER in .env');
-  const keys = [...required, 'CLAUDE_MAX_TURNS', 'JEV_THRESHOLD', 'JEV_TIMEOUT_MS'];
-  if (process.env.CLAUDE_MAX_TURNS) env.CLAUDE_MAX_TURNS = process.env.CLAUDE_MAX_TURNS;
+  const keys = [...required, 'AGENT_MAX_TURNS', 'JEV_THRESHOLD', 'JEV_TIMEOUT_MS'];
+  if (process.env.AGENT_MAX_TURNS) env.AGENT_MAX_TURNS = process.env.AGENT_MAX_TURNS;
   return Object.fromEntries(keys.filter(key => env[key]?.trim()).map(key => [key, env[key]!]));
 }
 
@@ -207,7 +207,7 @@ async function main() {
   const gitlab = liveGitLab(stack.gitlabUrl, stack.gitlabAdminToken);
   const audit = new CredentialAudit();
   const hookSecret = randomBytes(32).toString('hex');
-  audit.add(models.ANTHROPIC_API_KEY, models.JEV_API_KEY, stack.gitlabAdminToken, stack.mysql.password,
+  audit.add(models.AGENT_API_KEY, models.JEV_API_KEY, stack.gitlabAdminToken, stack.mysql.password,
     stack.jumpserverAccessKeyId, stack.jumpserverAccessKeySecret, hookSecret);
   const tmp = await mkdtemp(join(tmpdir(), 'detent-real-e2e-'));
   const db = createPool({ ...stack.mysql, connectTimeout: 5000, connectionLimit: 3 });
@@ -264,8 +264,8 @@ async function main() {
     const capabilities = JSON.parse(await gitlab.getFile(hub.id, 'capabilities.json'));
     capabilities.jumpserver.base_url = stack.jumpserverUrl;
     await gitlab.upsertFile(hub.id, 'capabilities.json', JSON.stringify(capabilities, null, 2) + '\n', 'Connect the local JumpServer');
-    const hubInstructions = await gitlab.getFile(hub.id, 'CLAUDE.md');
-    await gitlab.upsertFile(hub.id, 'CLAUDE.md', [
+    const hubInstructions = await gitlab.getFile(hub.id, 'AGENT.md');
+    await gitlab.upsertFile(hub.id, 'AGENT.md', [
       hubInstructions, '',
       '目标机仅授权 ops 普通账号。/etc/detent-demo 和其中的 app.conf 归 ops:ops 管理。维护此目录及文件时沿用现有属主和权限，以 ops 直接执行，作业不使用 sudo 或 become。',
       '本栈的 JumpServer 作业会掩码名为 key 的模板字段。Playbook 请使用业务含义明确的变量名。',

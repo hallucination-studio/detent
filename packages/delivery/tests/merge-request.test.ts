@@ -6,8 +6,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { createWebhookApp, defineExtensionTool, loadConfig, SessionOrchestrator, type DetentExtensions } from '@detent/core';
-import type { TurnInput } from '../../core/src/claude/runner.js';
-import { transcriptPath } from '../../core/src/claude/transcript-hydrator.js';
+import type { TurnInput } from '../../core/src/agent/runner.js';
+import { transcriptPath } from '../../core/src/agent/transcript-hydrator.js';
 import { dispatchWebhook } from '../../core/src/gitlab/webhook.js';
 import { WebhookQueue } from '../../core/src/gitlab/webhook-queue.js';
 import { bareProjects } from '../../core/tests/bare-projects.js';
@@ -38,7 +38,7 @@ async function setup(extensions: DetentExtensions = {}) {
   const branches = { source_branch: 'change-42', target_branch: 'main' };
   gitlab.createMergeRequest.mockResolvedValue({ iid: 5, title: issue.title, web_url: url, state: 'opened', ...branches });
   async function recordTurn(turn: TurnInput) {
-    const file = transcriptPath(turn.sandbox.claudeHome, turn.sandbox.workspaceRoot, turn.session.claudeSessionId!);
+    const file = transcriptPath(turn.sandbox.agentHome, turn.sandbox.workspaceRoot, turn.session.agentSessionId!);
     await mkdir(path.dirname(file), { recursive: true });
     await appendFile(file, JSON.stringify({ type: 'assistant', prompt: turn.prompt }) + '\n');
     if (turn.session.permissionMode === 'plan') await turn.gate.invokeExtension('mcp__detent__detent_submit_plan', { plan: 'Prepare the MR.' });
@@ -82,7 +82,7 @@ async function setup(extensions: DetentExtensions = {}) {
   return { post, queue, session, repo, run, gitlab, approveAndCreateMr, mergeNotes };
 }
 
-it('records a cross-project merge and resumes the approved Claude session once across distinct deliveries', async () => {
+it('records a cross-project merge and resumes the approved agent session once across distinct deliveries', async () => {
   const { post, queue, session, repo, run, approveAndCreateMr, mergeNotes } = await setup();
   const mr = await approveAndCreateMr();
   const worker = await repo.getOrCreateMrSession(2, 5, issue.title);
@@ -101,7 +101,7 @@ it('records a cross-project merge and resumes the approved Claude session once a
   expect(run).toHaveBeenCalledTimes(3);
   const [turn] = run.mock.calls[2];
   expect(turn).toMatchObject({
-    resume: true, session: { id: session.id, claudeSessionId: session.claudeSessionId },
+    resume: true, session: { id: session.id, agentSessionId: session.agentSessionId },
     systemPrompt: expect.stringContaining('merged @ 1234abcd · Pipeline'),
   });
   expect(turn.systemPrompt).toContain('已获方案审批');

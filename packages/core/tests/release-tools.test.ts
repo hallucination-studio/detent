@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createGitLabReleaseCapability, createGitLabReleaseTools, type ReleaseGitLab } from '../src/index.js';
-import { ColdHold, PermissionGate } from '../src/claude/permission-gate.js';
+import { ColdHold, PermissionGate } from '../src/agent/permission-gate.js';
 import { loadConfig } from '../src/config.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 

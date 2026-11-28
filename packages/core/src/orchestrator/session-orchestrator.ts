@@ -19,10 +19,10 @@ import { escapeTableCell, formatUserError, NoteStreamer, renderNote, renderPlanA
 import { logError, scrubJson } from '../gitlab/redact.js';
 import { EphemeralSandbox, type TurnSandbox, type WorkspaceGitLab } from '../workspace/ephemeral-sandbox.js';
 import { schemas, WorkspaceTools, type ToolName } from '../workspace/mcp-tools.js';
-import { TranscriptHydrator } from '../claude/transcript-hydrator.js';
-import { ColdHold, PermissionGate } from '../claude/permission-gate.js';
-import { buildSystemPrompt } from '../claude/prompts.js';
-import type { ClaudeRunner } from '../claude/runner.js';
+import { TranscriptHydrator } from '../agent/transcript-hydrator.js';
+import { ColdHold, PermissionGate } from '../agent/permission-gate.js';
+import { buildSystemPrompt } from '../agent/prompts.js';
+import type { AgentRunner } from '../agent/runner.js';
 import { loadHubAgents, missingHubCapabilities } from '../workflows/hub-agents.js';
 import { normalizeHubValue } from '../workflows/hub-frontmatter.js';
 import { connectMcpCapabilityPack } from '../extensions/mcp-bridge.js';
@@ -49,7 +49,7 @@ export class SessionOrchestrator extends TurnRuntime {
     config: AppConfig,
     repo: DetentRepository,
     readonly gitlab: Client,
-    private runner: ClaudeRunner,
+    private runner: AgentRunner,
     private extensions: DetentExtensions = {},
   ) {
     super(config, repo, extensions.hooks);
@@ -235,15 +235,15 @@ export class SessionOrchestrator extends TurnRuntime {
       const note = await channel.createNote(
         plan ? '正在分析需求…' : '正在执行已审批方案…',
       );
-      const resume = !!s.claudeSessionId && s.lastMessageSeq > 0;
-      s.claudeSessionId ??= randomUUID();
-      await this.repo.updateSessionState(s.id, { activeNoteId: note.id, claudeSessionId: s.claudeSessionId });
+      const resume = !!s.agentSessionId && s.lastMessageSeq > 0;
+      s.agentSessionId ??= randomUUID();
+      await this.repo.updateSessionState(s.id, { activeNoteId: note.id, agentSessionId: s.agentSessionId });
       s.activeNoteId = note.id;
       sandbox = await host.prepareTurnSandbox(s, profile?.sandboxScope);
-      const { claudeHome, workspaceRoot } = sandbox;
-      await transcripts.hydrateTranscriptToTmp(s, claudeHome, workspaceRoot);
+      const { agentHome, workspaceRoot } = sandbox;
+      await transcripts.hydrateTranscriptToTmp(s, agentHome, workspaceRoot);
       const flush = () =>
-        transcripts.flushIncrementalTranscriptToMySql(s, claudeHome, workspaceRoot, s.claudeSessionId!);
+        transcripts.flushIncrementalTranscriptToMySql(s, agentHome, workspaceRoot, s.agentSessionId!);
       const checkpoint = async () => {
         await flush();
         await host.checkpoint(sandbox!, s.id);
@@ -268,7 +268,7 @@ export class SessionOrchestrator extends TurnRuntime {
             if (issued) throw Error('本工单已派生后续工单');
             const previous = await repo.getFollowupSession(s);
             if (previous) throw Error('本工单已派生后续工单 #' + previous.hubIssueIid);
-            if (label && (/^claude::/i.test(label) || !(await loadHubAgents(gitlab, hub, this.config.gitlabHubDefaultBranch)).agents.some(a => a.label === label)))
+            if (label && (/^detent::/i.test(label) || !(await loadHubAgents(gitlab, hub, this.config.gitlabHubDefaultBranch)).agents.some(a => a.label === label)))
               throw Error('请选择当前 Hub 的有效 Agent 标签');
             const marker = prefix + '#' + iid + ' -->';
             description += '\n\n来源工单：#' + iid + '\n' + marker;

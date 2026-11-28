@@ -155,19 +155,19 @@ async function main() {
   }
   const templateDir = env.DETENT_HUB_TEMPLATE_DIR ?? fileURLToPath(new URL('../examples/hub-workspace', import.meta.url));
   const files = new Set(await templateFiles(templateDir));
-  if (env.DETENT_CLAUDE_MD_FILE) files.add('CLAUDE.md');
+  if (env.DETENT_AGENT_MD_FILE) files.add('AGENT.md');
   for (const path of [...files].sort()) {
     const file = root + '/repository/files/' + encodeURIComponent(path);
     const exists = await lookup(file + '?ref=' + encodeURIComponent(hub.default_branch), token);
     if (exists && !(created && path === 'README.md')) continue;
-    const source = path === 'CLAUDE.md' && env.DETENT_CLAUDE_MD_FILE ? env.DETENT_CLAUDE_MD_FILE : resolve(templateDir, path);
+    const source = path === 'AGENT.md' && env.DETENT_AGENT_MD_FILE ? env.DETENT_AGENT_MD_FILE : resolve(templateDir, path);
     const content = await readFile(source, 'base64');
     await json(file, exists ? 'PUT' : 'POST', { branch: hub.default_branch, content, encoding: 'base64', commit_message: 'Seed ' + path }, token);
   }
   const labels = await all<{ name: string }>(root + '/labels', token);
   const palette: Record<string, string> = {
-    'claude::planning': '#428BCA', 'claude::waiting-approval': '#E67E22', 'claude::coding': '#1F75CB',
-    'claude::idle': '#7F8C8D', 'claude::failed': '#D9534F', 'claude::done': '#1AAA55',
+    'detent::planning': '#428BCA', 'detent::waiting-approval': '#E67E22', 'detent::coding': '#1F75CB',
+    'detent::idle': '#7F8C8D', 'detent::failed': '#D9534F', 'detent::done': '#1AAA55',
   };
   for (const name of [...Object.keys(palette), 'delivery::audit', 'delivery::env-change', 'delivery::code', 'delivery::release', 'agent::image-sync', 'agent::onboarding']) {
     if (!labels.some(l => l.name === name)) await json(root + '/labels', 'POST', { name, color: palette[name] ?? '#6B4FBB' }, token);

@@ -50,7 +50,7 @@ jobs:
         run: npm run build
 
       - name: Verify ESM package exports
-        run: node --input-type=module -e "import '@detent/core'; import '@detent/delivery'"
+        run: node --input-type=module -e "import '@detent/core'; import '@detent/claude-code-bridge'; import '@detent/delivery'"
 
   ocr-review:
     name: OpenCodeReview

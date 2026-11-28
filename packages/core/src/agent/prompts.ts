@@ -35,7 +35,7 @@ export function buildMrSystemPrompt(mr: LiveMr, tree: SessionWorktreeRow, readon
     `GitLab MR ${targetProjectPath} (#${mr.target_project_id})!${mr.iid} · ${mr.title}`, mr.description,
     `${mr.source_branch} → ${mr.target_branch} · 草稿：${mr.draft ? '是' : '否'} · 合并冲突：${mr.has_conflicts == null ? '未知' : mr.has_conflicts ? '是' : '否'} · ${mr.detailed_merge_status ?? ''}`,
     `GitLab 工具的目标项目参数为 project: ${mr.target_project_id}。优先用 Read、Glob、Grep 查看 projects/${tree.directoryName}。`,
-    '评审或修改前读取工作区 CLAUDE.md 和相关 Skill。',
+    '评审或修改前读取工作区 AGENT.md 和相关 Skill。',
     pipeline ? `流水线 #${pipeline.id} ${pipeline.status}，失败任务：${failedJobs.join('、') || '无'}` : '当前没有流水线。',
     ...discussions.flatMap(thread => thread.notes.filter(n => n.resolvable && !n.resolved && !n.system)
       .map(n => `待处理评审：${inlinePosition(n)}${n.body}`)),

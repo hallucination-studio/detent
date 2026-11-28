@@ -64,7 +64,7 @@ export interface IssueSessionRow {
   hubProjectId: number;
   hubIssueIid: number;
   issueTitle: string;
-  claudeSessionId: string | null;
+  agentSessionId: string | null;
   lastMessageSeq: number;
   status: SessionStatus;
   permissionMode: PermissionMode;

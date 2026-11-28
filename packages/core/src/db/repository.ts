@@ -13,7 +13,7 @@ import type {
   SessionWorktreeRow,
 } from '../types.js';
 
-export type State = Partial<Pick<IssueSessionRow, 'status' | 'permissionMode' | 'activeNoteId' | 'claudeSessionId' | 'autoFixAttempts' | 'lastFailedPipelineId' | 'recoveryAttempts'>>;
+export type State = Partial<Pick<IssueSessionRow, 'status' | 'permissionMode' | 'activeNoteId' | 'agentSessionId' | 'autoFixAttempts' | 'lastFailedPipelineId' | 'recoveryAttempts'>>;
 export type Message = Omit<SessionMessageRow, 'sessionId' | 'id' | 'createdAt'>;
 export type NewRow<T> = Omit<T, 'id' | 'createdAt' | 'updatedAt'>;
 export type Worktree = NewRow<SessionWorktreeRow>;
@@ -318,7 +318,7 @@ export class MySqlDetentRepository implements DetentRepository {
   async resetTranscript(id: string) {
     await this.transaction(async (cx) => {
       await cx.query(
-        "UPDATE issue_sessions SET last_message_seq=0,claude_session_id=NULL,permission_mode=IF(session_kind='mr','default','plan'),status=IF(session_kind='mr','CODING','PLANNING') WHERE id=?",
+        "UPDATE issue_sessions SET last_message_seq=0,agent_session_id=NULL,permission_mode=IF(session_kind='mr','default','plan'),status=IF(session_kind='mr','CODING','PLANNING') WHERE id=?",
         [id],
       );
       await cx.query('DELETE FROM session_messages WHERE session_id=?', [id]);

@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { loadConfig, SessionOrchestrator, type GitLabClient, type TurnProfile } from '../src/index.js';
-import type { ClaudeRunner } from '../src/claude/runner.js';
-import { transcriptPath } from '../src/claude/transcript-hydrator.js';
+import type { AgentRunner } from '../src/agent/runner.js';
+import { transcriptPath } from '../src/agent/transcript-hydrator.js';
 import { dispatchWebhook } from '../src/gitlab/webhook.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 import { bareProjects } from './bare-projects.js';
@@ -30,7 +30,7 @@ async function setup(profile: TurnProfile, projects: number[] = []) {
       lastCommitSha: null, uncommittedDiff: null, status: 'ACTIVE',
     });
   }
-  const run = vi.fn<ClaudeRunner['run']>();
+  const run = vi.fn<AgentRunner['run']>();
   const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns'), GITLAB_BASE_URL: 'https://git.example' });
   const pod = new SessionOrchestrator(config, repo, gitlab, { run }, {
     resolveTurnProfile: () => ({ ...profile, enabledExtensionTools: [] }),
@@ -58,7 +58,7 @@ it.each([true, false])('checkpoints, archives work and publishes the final note 
     expect(systemPrompt).toContain('detent_close_issue');
     expect(await gate.invokeExtension(tool, input)).toEqual({ scheduled: true, ...input });
     expect(gitlab.closeIssue).not.toHaveBeenCalled();
-    const file = transcriptPath(sandbox.claudeHome, sandbox.workspaceRoot, session.claudeSessionId!);
+    const file = transcriptPath(sandbox.agentHome, sandbox.workspaceRoot, session.agentSessionId!);
     await mkdir(path.dirname(file), { recursive: true });
     await writeFile(file, '{"type":"assistant"}\n');
     return 'final report';

@@ -1,36 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { expect, it, onTestFinished, vi } from 'vitest';
-import { SdkClaudeRunner, type TurnInput } from '../src/claude/runner.js';
-import { turnMcpClient } from './turn-mcp-client.js';
-import { query } from '@anthropic-ai/claude-code';
-import { loadConfig } from '../src/config.js';
-import { createWebhookApp, dispatchWebhook } from '../src/gitlab/webhook.js';
-import { WebhookQueue } from '../src/gitlab/webhook-queue.js';
-import { MergeRequestOrchestrator } from '../src/orchestrator/mr-orchestrator.js';
-import { SessionOrchestrator } from '../src/orchestrator/session-orchestrator.js';
+import { expect, it, vi } from 'vitest';
 import { Watchdog } from '../src/orchestrator/watchdog.js';
-import { runHubEvent } from '../src/router/event-policy.js';
 import { git } from '../src/workspace/ephemeral-sandbox.js';
-import type { LiveMr } from '../src/gitlab/client.js';
-import { bareProjects } from './bare-projects.js';
-import { InMemoryDetentRepository } from './memory-repository.js';
+import { bot, note, opened, setup, user } from './mr-fixture.js';
 
-vi.mock('@anthropic-ai/claude-code', async original => {
-  const sdk = await original<typeof import('@anthropic-ai/claude-code')>();
-  return { ...sdk, query: vi.fn() };
-});
-
-const bot = { id: 9, username: 'bot', name: 'Bot' };
-const user = { id: 7, username: 'dev' };
-const opened = { object_kind: 'merge_request', project: { id: 2 }, user, assignees: [bot],
-  object_attributes: { state: 'opened', action: 'open', iid: 1, title: 'Review me' } };
-const note = (body: string, attrs = {}) => ({
-  object_kind: 'note', project: { id: 2 }, user, merge_request: { iid: 1, state: 'opened' },
-  object_attributes: { id: 5, noteable_type: 'MergeRequest', note: body, action: 'create', ...attrs },
-});
 const pipeline = (id: number, status = 'failed', sha = 'head') => ({
   object_kind: 'pipeline', project: { id: 2, path_with_namespace: 'org/app' }, user: bot,
   object_attributes: { id, ref: 'feature', status, sha },
@@ -39,59 +14,6 @@ const emoji = (id: number, name: string, actor = user) => ({
   object_kind: 'emoji', project_id: 2, user: actor, note: { noteable_type: 'MergeRequest' },
   object_attributes: { awardable_type: 'Note', awardable_id: id, action: 'award', name },
 });
-async function setup() {
-  const root = await mkdtemp(path.join(tmpdir(), 'detent-stage11-'));
-  const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns'), GITLAB_WEBHOOK_SECRET: 'hook',
-    JEV_API_KEY: 'test-secret' });
-  const projects = await bareProjects(root);
-  for (const id of [1, 2, 3]) await git(['branch', 'feature', 'main'], path.join(root, id + '.git'), root);
-  const repo = new InMemoryDetentRepository();
-  const mr: LiveMr = { iid: 1, target_project_id: 2, source_project_id: 2, source_branch: 'feature', target_branch: 'main',
-    sha: 'head', assignees: [bot], state: 'opened', title: 'Review me', description: 'Update parser',
-    web_url: 'https://git/org/app/-/merge_requests/1', draft: true, has_conflicts: true, detailed_merge_status: 'conflict',
-    head_pipeline: { id: 42, status: 'failed', ref: 'feature' } };
-  let noteId = 0;
-  const create = async () => ({ id: ++noteId });
-  const gitlab = { ...projects, getBotIdentity: () => bot, isBotUser: (id?: number, name?: string) => id === bot.id || name === bot.username,
-    hasApprovalPermission: vi.fn(async (_project: number, id: number, _level?: number) => id === user.id),
-    getMergeRequest: vi.fn(async () => mr), listOpenMergeRequestsByBranch: vi.fn().mockResolvedValue([mr]),
-    listMergeRequestDiffs: vi.fn().mockResolvedValue([{ old_path: 'a', new_path: 'a', diff: 'test-secret' + '改'.repeat(40000) }]),
-    listMergeRequestDiscussions: vi.fn().mockResolvedValue([{ id: 'thread-a', notes: [{ id: 12, body: 'review test-secret',
-      type: 'DiffNote', author: user, system: false, resolvable: true, resolved: false, position: { new_path: 'tracked', new_line: 7 } }] }]),
-    listPipelines: vi.fn().mockResolvedValue([mr.head_pipeline]), getPipelineJobs: vi.fn().mockResolvedValue([{ id: 33, name: 'lint', status: 'failed' }]),
-    getRepositoryFile: vi.fn().mockResolvedValue(null), createIssue: vi.fn().mockResolvedValue({ iid: 12, title: 'Branch failure' }),
-    createCommitComment: vi.fn(), createIssueNote: vi.fn(create), updateIssueNote: vi.fn(), getIssue: vi.fn(),
-    syncIssueStatusLabel: vi.fn(), createMergeRequestNote: vi.fn(create), updateMergeRequestNote: vi.fn(),
-    createMergeRequestDiscussionNote: vi.fn(create), updateMergeRequestDiscussionNote: vi.fn() };
-  const run = vi.fn<(turn: TurnInput) => Promise<string>>().mockResolvedValue('fixed');
-  const runIssue = vi.fn<(turn: TurnInput) => Promise<string>>().mockResolvedValue('branch plan');
-  const issueWorker = new SessionOrchestrator(config, repo, gitlab, { run: runIssue });
-  const decide = vi.fn().mockResolvedValue({ action: { type: 'choice', choice: 'run' } });
-  const onNotify = vi.fn();
-  const worker = new MergeRequestOrchestrator(config, repo, gitlab, { run }, { decision: { provider: 'custom', threshold: 0.9, decide }, onNotify,
-    wakeQueuedIssue: issueWorker.wakeQueuedIssue.bind(issueWorker),
-    runHubEvent: (event, body, label) => runHubEvent(gitlab, config, event, body, issueWorker, label) });
-  const report = vi.fn();
-  const queue = new WebhookQueue((event, id) => dispatchWebhook(issueWorker, event, id, worker), report);
-  const app = createWebhookApp(config, gitlab, (id, event) => queue.submit(id, event));
-  const post = (payload: object, id = randomUUID()) => app.inject({ method: 'POST', url: '/webhooks/gitlab', payload,
-    headers: { 'x-gitlab-token': 'hook', 'idempotency-key': id } });
-  const drain = async () => { await queue.drain(); await worker.drain(); };
-  const send = async (payload: object) => { const res = await post(payload); await drain(); return res; };
-  onTestFinished(async () => {
-    queue.stop(); await drain(); await app.close(); await rm(root, { recursive: true, force: true });
-    expect(report).not.toHaveBeenCalled();
-  });
-  const session = async () => (await repo.getSessionByMr(mr.target_project_id, mr.iid))!;
-  async function link() {
-    const hub = await repo.getOrCreateSession(1, 21, 'Linked issue');
-    await repo.upsertMergeRequest({ sessionId: hub.id, worktreeId: null, targetProjectId: 2, targetProjectPath: 'org/app',
-      mrIid: 1, mrTitle: mr.title, mrState: 'opened', mrWebUrl: mr.web_url, sourceBranch: 'feature', targetBranch: 'main',
-      latestPipelineId: null, latestPipelineStatus: null });
-    return hub;
-  }
-  return { root, config, repo, mr, gitlab, run, runIssue, issueWorker, worker, decide, onNotify, post, drain, send, session, link };
-}
 
 it('resumes matching open Issues once on a skipped pipeline, preserving parked and closed sessions across redelivery', async () => {
   const { repo, send, issueWorker, runIssue } = await setup();
@@ -123,72 +45,6 @@ it('resumes matching open Issues once on a skipped pipeline, preserving parked a
   const rows = await repo.drainSessionInbox(second.id);
   expect(rows).toMatchObject([{ eventId: 'pipeline-watch:' + byRef + ':50', senderUsername: 'gitlab-ci', sourceKind: 'system' }]);
   expect(rows[0].content).toMatch(message);
-});
-
-it('checks out the assigned source, registers only MR tools, resolves a real shallow merge conflict, and pushes only the source', async () => {
-  const { root, config, repo, mr, gitlab, run, send, session, decide } = await setup();
-  const seed = path.join(root, 'seed');
-  const remote = path.join(root, '2.git');
-  for (const branch of ['feature', 'main']) {
-    await git(['switch', ...(branch === 'feature' ? ['-c'] : []), branch], seed, root);
-    await writeFile(path.join(seed, 'tracked'), branch);
-    await git(['commit', '-am', branch], seed, root);
-    await git(['push', remote, branch], seed, root);
-  }
-  const targetBefore = await git(['rev-parse', 'main'], remote, root);
-  run.mockImplementationOnce(async t => {
-    expect(t.session.permissionMode).toBe('default');
-    const [tree] = await repo.listActiveWorktrees(t.session.id);
-    expect(tree).toMatchObject({ branchName: 'feature', baseBranch: 'main', status: 'ACTIVE' });
-    const dir = path.join(t.sandbox.workspaceRoot, 'projects', tree.directoryName);
-    expect((await readdir(t.sandbox.workspaceRoot)).sort()).toEqual(['CLAUDE.md', 'projects']);
-    expect(t.systemPrompt).toContain('评审或修改前读取工作区 CLAUDE.md 和相关 Skill。');
-    for (const text of ['GitLab MR org/project2 (#2)!1 · Review me', 'project: 2', 'Read、Glob、Grep 查看 projects/' + tree.directoryName, mr.title, mr.description!, 'feature → main', '草稿：是', '合并冲突：是', 'lint', 'tracked:7', tree.directoryName])
-      expect(t.systemPrompt).toContain(text);
-    expect(t.systemPrompt).not.toContain('test-secret');
-    for (const command of ['sh check.sh', 'cat check.sh && cat health.txt', 'cd projects/' + tree.directoryName + ' && git status && git remote -v'])
-      expect(await t.gate.canUseTool('Bash', { command })).toMatchObject({ behavior: 'allow' });
-    expect(decide).not.toHaveBeenCalled();
-    expect(await repo.getLatestPendingApproval(t.session.id)).toBeNull();
-    const allowed = ['detent_commit_and_push', 'detent_get_pipeline_status', 'detent_get_pipeline_job_log'];
-    const extensions = ['detent_get_mr_diff', 'detent_list_mr_discussions', 'detent_sync_target_branch'];
-    for (const tool of ['detent_create_mr', 'detent_close_issue', 'detent_checkout_worktree', 'detent_close_worktree', 'detent_list_projects', 'detent_create_release', 'external__run'])
-      expect(await t.gate.preflight('mcp__detent__' + tool, {})).toMatchObject({ behavior: 'deny' });
-    const invoke = (tool: string) => t.gate.invokeExtension('mcp__detent__' + tool, {});
-    const diff = String(await invoke(extensions[0]));
-    expect(Buffer.byteLength(diff)).toBeLessThanOrEqual(32 * 1024);
-    expect(diff).toContain('[diff truncated]');
-    expect(diff).not.toContain('test-secret');
-    expect(await invoke(extensions[1])).toMatchObject([{ id: 'thread-a', notes: [{ body: 'review ***', position: { new_line: 7 } }] }]);
-    const push = (directory_name: string) => t.tools.invoke('detent_commit_and_push', { directory_name, commit_message: 'resolve conflict' });
-    const sibling = await repo.upsertWorktree({ ...tree, targetProjectId: 3, directoryName: 'other' });
-    await expect(push('other')).rejects.toThrow(/MR worktree/);
-    await repo.archiveWorktree(sibling.id);
-    await git(['switch', '-c', 'unexpected'], dir, root);
-    await expect(push(tree.directoryName)).rejects.toThrow(/source branch/);
-    await git(['switch', 'feature'], dir, root);
-    expect(await invoke(extensions[2])).toEqual({ merged: false, conflictedFiles: ['tracked'] });
-    expect(await readFile(path.join(dir, 'tracked'), 'utf8')).toContain('<<<<<<<');
-    expect(await t.gate.preflight('Edit', { file_path: path.join(dir, 'tracked') })).toMatchObject({ behavior: 'allow' });
-    await writeFile(path.join(dir, 'tracked'), 'resolved');
-    vi.mocked(query).mockImplementationOnce(({ options }) => (async function* () {
-      const client = turnMcpClient(options!);
-      expect(await client.list()).toEqual([...allowed, ...extensions, 'AskUserQuestion']);
-      await client.call('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'resolve conflict' });
-      yield { type: 'result', session_id: t.session.claudeSessionId, subtype: 'success', result: 'ok' };
-    })() as ReturnType<typeof query>);
-    await new SdkClaudeRunner(config).run(t);
-    return 'CI fixed';
-  });
-  expect((await send(opened)).statusCode).toBe(202);
-  expect((await session()).status).toBe('IDLE');
-  expect(await git(['show', 'feature:tracked'], remote, root)).toBe('resolved');
-  expect(await git(['rev-parse', 'main'], remote, root)).toBe(targetBefore);
-  expect(await git(['rev-parse', 'feature^2'], remote, root)).toBe(targetBefore);
-  expect(gitlab.updateMergeRequestNote).toHaveBeenCalledWith(2, 1, expect.any(Number),
-    expect.stringMatching(/CI fixed[\s\S]*<details><summary>🔍 工具调用轨迹（1 步）[\s\S]*detent_commit_and_push[\s\S]*<\/details>/));
-  expect(gitlab.syncIssueStatusLabel).not.toHaveBeenCalled();
-  expect(await readdir(config.ephemeralRoot)).toEqual([]);
 });
 
 it('requires new assignment on updates and target membership on all human triggers', async () => {
@@ -228,39 +84,6 @@ it('handles a mention on an unassigned MR once and ignores reviewer-only, system
   expect(run).toHaveBeenCalledOnce();
   expect(mr.assignees).toEqual([]);
   expect(gitlab.createMergeRequest).not.toHaveBeenCalled();
-});
-
-it('batches inline review and delivers hot steering to PostToolUse, replying in each discussion', async () => {
-  const { repo, config, worker, run, gitlab, session } = await setup();
-  const s = await repo.getOrCreateMrSession(2, 1, 'Review');
-  await repo.acquireSessionLease(s.id, 'previous', 60);
-  const review = async (index: number) => {
-    await worker.handleMergeRequestNote({ ...note('change ' + index), object_kind: 'note',
-      object_attributes: { ...note('').object_attributes, note: 'change ' + index, type: 'DiffNote', discussion_id: 'review-' + index,
-        position: { new_path: 'tracked', new_line: index } } }, 'review/' + index);
-  };
-  await Promise.all([1, 2, 3].map(review));
-  await worker.drain();
-  await repo.releaseSessionLease(s.id, 'previous');
-  run.mockImplementationOnce(async t => {
-    expect(t.prompt).toContain('tracked:1 change 1\n\n@dev: tracked:2 change 2\n\n@dev: tracked:3 change 3');
-    await review(4);
-    vi.mocked(query).mockReturnValueOnce((async function* () {
-      yield { type: 'result', session_id: t.session.claudeSessionId, subtype: 'success', result: 'ok' };
-    })() as ReturnType<typeof query>);
-    await new SdkClaudeRunner(config).run(t);
-    const hook = vi.mocked(query).mock.lastCall![0].options!.hooks!.PostToolUse![0].hooks[0];
-    const result = await hook({ hook_event_name: 'PostToolUse', cwd: t.sandbox.workspaceRoot, transcript_path: '',
-      session_id: t.session.claudeSessionId!, tool_name: 'Read', tool_input: {}, tool_response: 'ok' }, undefined, { signal: t.controller.signal });
-    expect(result).toMatchObject({ hookSpecificOutput: { additionalContext: '@dev: tracked:4 change 4' } });
-    return 'review addressed';
-  });
-  await worker.wakeSession(s, 'inbox');
-  expect((await session()).status).toBe('IDLE');
-  expect(run).toHaveBeenCalledOnce();
-  const body = gitlab.updateMergeRequestDiscussionNote.mock.lastCall?.at(-1);
-  expect(body).toMatch(/review addressed[\s\S]*<details>[\s\S]*Read[\s\S]*<\/details>/);
-  for (const index of [2, 3, 4]) expect(gitlab.createMergeRequestDiscussionNote).toHaveBeenCalledWith(2, 1, 'review-' + index, String(body).split('\n\n> 💡')[0]);
 });
 
 it('deduplicates bot CI, checks live SHA and ownership, escalates to both resources, and resets the budget', async () => {
@@ -412,7 +235,7 @@ it('handles MR plan, reject, approve, abort, status and reset without touching t
   expect(gitlab.createMergeRequestDiscussionNote).toHaveBeenCalledWith(1, 1, 'conversation', expect.stringContaining('💤 **待命**'));
   await command('/reset');
   expect(await session()).toMatchObject({ status: 'IDLE', permissionMode: 'default', id: s.id });
-  expect((await session()).claudeSessionId).not.toBe(s.claudeSessionId);
+  expect((await session()).agentSessionId).not.toBe(s.agentSessionId);
   expect(await repo.getSession(hubIssue.id)).toEqual(hubIssue);
 });
 

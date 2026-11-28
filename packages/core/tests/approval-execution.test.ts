@@ -4,7 +4,7 @@ import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 import { defineExtensionTool, loadConfig, SessionOrchestrator, type DetentExtensionTool } from '../src/index.js';
-import type { ClaudeRunner } from '../src/claude/runner.js';
+import type { AgentRunner } from '../src/agent/runner.js';
 import { bareProjects } from './bare-projects.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 
@@ -26,7 +26,7 @@ async function fixture(mode: 'handoff' | 'resume') {
   const tool = defineExtensionTool({ name: 'apply', description: '应用配置', schema: { target: z.string() },
     policy: 'always_approve', directExecuteOnApproval: mode, guard, execute });
   const canApprove = vi.fn(async () => true);
-  const run = vi.fn<ClaudeRunner['run']>().mockResolvedValue('verified');
+  const run = vi.fn<AgentRunner['run']>().mockResolvedValue('verified');
   const app = new SessionOrchestrator(config, repo, gitlab, { run }, {
     capabilities: [{ name: 'operations', enabled: true, tools: [tool] }],
     resolveTurnProfile: () => ({ enabledExtensionTools: ['apply'], canApprove }),

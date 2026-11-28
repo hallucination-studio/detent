@@ -26,7 +26,7 @@ verify:
   script:
     - npm run check
     - npm run build
-    - node --input-type=module -e "import '@detent/core'; import '@detent/delivery'"
+    - node --input-type=module -e "import '@detent/core'; import '@detent/claude-code-bridge'; import '@detent/delivery'"
 
 ocr_review:
   stage: review

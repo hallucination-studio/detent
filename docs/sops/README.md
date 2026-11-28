@@ -86,7 +86,7 @@ stateDiagram-v2
     CODING --> WAITING_TOOL: Gated tool (e.g. jms_job, detent_create_release)
     WAITING_TOOL --> CODING: Direct-Execute (resume)\ne.g. detent_create_release / onboard
     WAITING_TOOL --> IDLE: Direct-Execute (handoff)\ne.g. jms_job submitted async
-    WAITING_TOOL --> CODING: 👎 / /reject (feed reason back to Claude)
+    WAITING_TOOL --> CODING: 👎 / /reject (feed reason back to the agent)
 
     CODING --> IDLE: Turn ends awaiting MR merge /\npipeline watch / human input
     IDLE --> CODING: MR Merged / Job Finished /\nPipeline Terminal / New Comment
@@ -97,10 +97,10 @@ stateDiagram-v2
 
 ### Two Direct-Execution Modes After 👍
 
-| Mode | Used By | What Happens Immediately After 👍 (Without Waking Claude First) |
+| Mode | Used By | What Happens Immediately After 👍 (Without Waking the Agent First) |
 | :--- | :--- | :--- |
 | **`handoff`** | `jms_job` | Re-validates Hub config, approver, merge SHA, and live assets -> submits JumpServer job directly -> posts job link -> transitions to `IDLE`. Session wakes only when `DeliveryJobPoller` observes `SUCCESS` or `FAILED`. |
-| **`resume`** | `detent_create_release`, `detent_onboard_project`, `detent_create_project` | Re-validates Hub config, approver, and tool guard -> executes GitLab API directly -> feeds redacted result immediately into a resumed Claude turn so the workflow continues without an extra round-trip. |
+| **`resume`** | `detent_create_release`, `detent_onboard_project`, `detent_create_project` | Re-validates Hub config, approver, and tool guard -> executes GitLab API directly -> feeds redacted result immediately into a resumed agent turn so the workflow continues without an extra round-trip. |
 
 ---
 

@@ -2,6 +2,7 @@ FROM node:22-slim AS manifests
 WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/core/package.json packages/core/
+COPY packages/claude-code-bridge/package.json packages/claude-code-bridge/
 COPY packages/delivery/package.json packages/delivery/
 
 FROM manifests AS builder
@@ -35,6 +36,7 @@ RUN apt-get update \
 RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
 COPY --from=helm /usr/local/bin/helm /usr/local/bin/helm
 COPY --from=builder /app/packages/core/dist packages/core/dist
+COPY --from=builder /app/packages/claude-code-bridge/dist packages/claude-code-bridge/dist
 COPY --from=builder /app/packages/delivery/dist packages/delivery/dist
 COPY scripts/bootstrap.ts scripts/
 COPY examples/hub-workspace/ examples/hub-workspace/

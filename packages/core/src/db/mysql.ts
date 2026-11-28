@@ -27,7 +27,7 @@ const sessionKey = 'UNIQUE KEY session_resource(session_kind, hub_project_id, hu
 export async function initMySqlSchema(pool: Pool) {
   const tables = [
     `issue_sessions (id CHAR(36) PRIMARY KEY, hub_project_id BIGINT NOT NULL, hub_issue_iid BIGINT NOT NULL,
-      issue_title VARCHAR(512) NOT NULL, claude_session_id VARCHAR(128), last_message_seq INT NOT NULL DEFAULT 0,
+      issue_title VARCHAR(512) NOT NULL, agent_session_id VARCHAR(128), last_message_seq INT NOT NULL DEFAULT 0,
       status VARCHAR(32) NOT NULL DEFAULT 'PLANNING',
       permission_mode VARCHAR(32) NOT NULL DEFAULT 'plan', active_note_id BIGINT,
       stop_requested BOOLEAN NOT NULL DEFAULT FALSE, locked_by_pod VARCHAR(192), lock_expires_at DATETIME(3), ${timestamps}, ${controlColumns.join(', ')}, ${sessionKey})`,
@@ -64,6 +64,18 @@ export async function initMySqlSchema(pool: Pool) {
     await pool.query(
       'CREATE TABLE IF NOT EXISTS ' + table + ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin',
     );
+  // In the legacy schema the runtime ID is the VARCHAR(128) immediately before its message cursor.
+  const [columns] = await pool.query<RowDataPacket[]>('SHOW COLUMNS FROM issue_sessions');
+  const legacyId = columns[columns.findIndex(column => column.Field === 'last_message_seq') - 1];
+  if (legacyId?.Type === 'varchar(128)' && legacyId.Field.endsWith('_session_id') &&
+      !columns.some(column => column.Field === 'agent_session_id')) {
+    try {
+      await pool.query('ALTER TABLE issue_sessions RENAME COLUMN ?? TO agent_session_id', [legacyId.Field]);
+    } catch (error) {
+      const [current] = await pool.query<RowDataPacket[]>("SHOW COLUMNS FROM issue_sessions WHERE Field='agent_session_id'");
+      if (!current.length) throw error;
+    }
+  }
   // The legacy unnamed unique key takes its first column's name in MySQL.
   const [legacy] = await pool.query<RowDataPacket[]>("SHOW INDEX FROM issue_sessions WHERE Key_name='hub_project_id'");
   if (legacy.length) {

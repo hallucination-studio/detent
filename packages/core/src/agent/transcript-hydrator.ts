@@ -7,7 +7,7 @@ import type { IssueSessionRow } from '../types.js';
 const encodeProjectPath = (cwd: string) => cwd.replace(/[^a-zA-Z0-9]/g, '-');
 export function transcriptPath(home: string, cwd: string, id: string) {
   if (!/^[\w-]+$/.test(id)) throw Error('Invalid transcript id');
-  return path.join(home, '.claude', 'projects', encodeProjectPath(cwd), id + '.jsonl');
+  return path.join(home, '.agent', 'projects', encodeProjectPath(cwd), id + '.jsonl');
 }
 export class TranscriptHydrator {
   constructor(private repo: DetentRepository, private secrets: readonly string[] = []) {}
@@ -22,10 +22,10 @@ export class TranscriptHydrator {
     return { parsed, rawJsonLine: changed ? JSON.stringify(parsed) : raw };
   }
   async hydrateTranscriptToTmp(session: IssueSessionRow, home: string, cwd: string) {
-    if (!session.claudeSessionId) return;
+    if (!session.agentSessionId) return;
     const messages = await this.repo.getSessionMessages(session.id);
     if (!messages.length) return;
-    const file = transcriptPath(home, cwd, session.claudeSessionId);
+    const file = transcriptPath(home, cwd, session.agentSessionId);
     await fs.mkdir(path.dirname(file), { recursive: true });
     await fs.writeFile(file, messages.map((m) => this.scrubLine(m.rawJsonLine).rawJsonLine + '\n').join(''), { mode: 0o600 });
   }
@@ -40,7 +40,7 @@ export class TranscriptHydrator {
     const lines = raw.split('\n');
     if (lines.at(-1) === '') lines.pop();
     const offset = session.lastMessageSeq;
-    if (lines.length < offset) throw Error('Claude transcript was truncated');
+    if (lines.length < offset) throw Error('Agent transcript was truncated');
     const batch = lines.slice(offset).map((line, i) => {
       const { parsed, rawJsonLine } = this.scrubLine(line);
       return {

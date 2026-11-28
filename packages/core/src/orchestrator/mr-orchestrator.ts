@@ -3,10 +3,10 @@ import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
 import type { DecisionClient } from '../decision/jev-client.js';
 import type { DetentExtensions } from '../extensions.js';
-import { PermissionGate, ColdHold } from '../claude/permission-gate.js';
-import { buildMrSystemPrompt, inlinePosition } from '../claude/prompts.js';
-import type { ClaudeRunner } from '../claude/runner.js';
-import { TranscriptHydrator } from '../claude/transcript-hydrator.js';
+import { PermissionGate, ColdHold } from '../agent/permission-gate.js';
+import { buildMrSystemPrompt, inlinePosition } from '../agent/prompts.js';
+import type { AgentRunner } from '../agent/runner.js';
+import { TranscriptHydrator } from '../agent/transcript-hydrator.js';
 import { isTerminalPipeline, redactGitUrl, type GitLabClient } from '../gitlab/client.js';
 import { hasBotMention, parseNoteIntent, parseEmojiIntent } from '../gitlab/command-parser.js';
 import { formatUserError, NoteStreamer, renderPlanApprovalCard, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
@@ -27,7 +27,7 @@ type Client = WorkspaceGitLab & Parameters<typeof sendEventNotification>[0] & Pi
 
 export class MergeRequestOrchestrator extends TurnRuntime {
   private turns = new Set<Promise<void>>();
-  constructor(config: AppConfig, repo: DetentRepository, private gitlab: Client, private runner: ClaudeRunner,
+  constructor(config: AppConfig, repo: DetentRepository, private gitlab: Client, private runner: AgentRunner,
     private options: { decision?: DecisionClient; onNotify?: DetentExtensions['onNotify'];
       wakeQueuedIssue: SessionOrchestrator['wakeQueuedIssue'];
       runHubEvent: (event: NormalizedGitLabEvent, body: string, label?: string) => Promise<void> }) {
@@ -219,23 +219,23 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       const readonly = mr.source_project_id !== mr.target_project_id &&
         !(bot && await this.gitlab.hasApprovalPermission(mr.source_project_id, bot.id, 30));
       const plan = s.permissionMode === 'plan';
-      const resume = !!s.claudeSessionId && s.lastMessageSeq > 0;
-      s.claudeSessionId ??= randomUUID();
+      const resume = !!s.agentSessionId && s.lastMessageSeq > 0;
+      s.agentSessionId ??= randomUUID();
       const takenOver = !s.activeNoteId && !(await this.repo.findMergeRequest(s.hubProjectId, mr.iid)).length;
       const footer = takenOver ? '\n\n> 💡 已接管此 MR · 发 `/plan` 可先审方案 · 发 `/help` 查看指令 · 移出 Assignee 即可交回人工' : '';
       const note = await channel.createNote('正在检查 MR…' + footer);
       s.activeNoteId = note.id;
       s.status = plan ? 'PLANNING' : 'CODING';
       await this.repo.updateSessionState(s.id, { status: s.status, activeNoteId: note.id,
-        permissionMode: s.permissionMode, claudeSessionId: s.claudeSessionId });
+        permissionMode: s.permissionMode, agentSessionId: s.agentSessionId });
       streamer = new NoteStreamer(this.config.noteStreamThrottleMs, body => channel.updateNote(note.id, body + footer), async () => '', secrets);
       sandbox = await host.prepareTurnSandbox(s);
       streamer.scopeWorkspace(sandbox.workspaceRoot);
       const tree = await host.ensureMrWorktree(sandbox, s.id, { sourceProjectId: mr.source_project_id, sourceBranch: mr.source_branch, targetBranch: mr.target_branch });
       const transcript = new TranscriptHydrator(this.repo, this.secrets);
-      const { workspaceRoot, claudeHome } = sandbox;
-      await transcript.hydrateTranscriptToTmp(s, claudeHome, workspaceRoot);
-      const flush = () => transcript.flushIncrementalTranscriptToMySql(s, claudeHome, workspaceRoot, s.claudeSessionId!);
+      const { workspaceRoot, agentHome } = sandbox;
+      await transcript.hydrateTranscriptToTmp(s, agentHome, workspaceRoot);
+      const flush = () => transcript.flushIncrementalTranscriptToMySql(s, agentHome, workspaceRoot, s.agentSessionId!);
       const gate = new PermissionGate({ session: s, config: this.config, repo: this.repo, controller, workspaceRoot, channel,
         profile: { readonly }, previousDecision, allowedWorkspaceTools: mrWorkspaceTools,
         extensionTools: createMrTools(this.gitlab, mr, host, sandbox, tree),

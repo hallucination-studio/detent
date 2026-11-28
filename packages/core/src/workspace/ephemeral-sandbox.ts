@@ -12,7 +12,7 @@ import { isHubPathSegment } from './hub-paths.js';
 
 export interface TurnSandbox {
   rootDir: string;
-  claudeHome: string;
+  agentHome: string;
   workspaceRoot: string;
   mrMergeParent?: string;
 }
@@ -103,10 +103,10 @@ export class EphemeralSandbox {
   }
   remote(s: TurnSandbox, cwd: string, url: string, args: string[]) {
     const auth = new URL(this.gitlab.buildAuthenticatedCloneUrl(url));
-    return git(args, cwd, s.claudeHome, '', auth);
+    return git(args, cwd, s.agentHome, '', auth);
   }
   async clone(s: TurnSandbox, url: string, branch: string, dir: string) {
-    await git(['check-ref-format', '--branch', branch], s.workspaceRoot, s.claudeHome);
+    await git(['check-ref-format', '--branch', branch], s.workspaceRoot, s.agentHome);
     await this.remote(s, s.workspaceRoot, url, [
       'clone',
       '--depth=1',
@@ -134,7 +134,7 @@ export class EphemeralSandbox {
       return existing;
     }
     for (const b of [branch, base])
-      await git(['check-ref-format', '--branch', b], s.workspaceRoot, s.claudeHome);
+      await git(['check-ref-format', '--branch', b], s.workspaceRoot, s.agentHome);
     const directoryName =
       (p.path_with_namespace.split('/').pop() + '__' + branch).replace(/[^\w.-]/g, '-').slice(0, 96) +
       '-' +
@@ -153,9 +153,9 @@ export class EphemeralSandbox {
     try {
       await this.clone(s, url, exists ? branch : base, dir);
       if (!exists) {
-        await git(['switch', '-c', branch], dir, s.claudeHome);
+        await git(['switch', '-c', branch], dir, s.agentHome);
         await this.remote(s, dir, url, ['push', url, 'HEAD:refs/heads/' + branch]);
-        await git(['update-ref', 'refs/remotes/origin/' + branch, 'HEAD'], dir, s.claudeHome);
+        await git(['update-ref', 'refs/remotes/origin/' + branch, 'HEAD'], dir, s.agentHome);
       }
       return await this.repo.upsertWorktree({
         sessionId,
@@ -165,7 +165,7 @@ export class EphemeralSandbox {
         directoryName,
         branchName: branch,
         baseBranch: base,
-        lastCommitSha: (await git(['rev-parse', 'HEAD'], dir, s.claudeHome)).trim(),
+        lastCommitSha: (await git(['rev-parse', 'HEAD'], dir, s.agentHome)).trim(),
         uncommittedDiff: null,
         status: 'ACTIVE',
       });
@@ -180,11 +180,11 @@ export class EphemeralSandbox {
     await fs.mkdir(rootDir, { mode: 0o700 });
     const s = {
       rootDir,
-      claudeHome: path.join(rootDir, 'home'),
+      agentHome: path.join(rootDir, 'home'),
       workspaceRoot: path.join(rootDir, 'workspace'),
     };
     try {
-      await fs.mkdir(s.claudeHome);
+      await fs.mkdir(s.agentHome);
       await fs.mkdir(path.join(s.workspaceRoot, 'projects'), { recursive: true });
       const trees = await this.repo.listActiveWorktrees(session.id);
       const hydration = trees.map(tree => this.restoreTree(s, tree));
@@ -215,8 +215,8 @@ export class EphemeralSandbox {
       recursive: true,
       filter: async (file) => !(await fs.lstat(file)).isSymbolicLink(),
     });
-    const common = scope?.mrSharedOnly ? ['CLAUDE.md', 'skills']
-      : scope?.agentDir ? ['CLAUDE.md', '.claude'] : ['CLAUDE.md', '.claude', 'agents', 'skills'];
+    const common = scope?.mrSharedOnly ? ['AGENT.md', 'skills']
+      : scope?.agentDir ? ['AGENT.md'] : ['AGENT.md', 'agents', 'skills'];
     for (const entry of entries) {
       if (common.includes(entry.name)) await copy(entry.name);
     }
@@ -253,18 +253,18 @@ export class EphemeralSandbox {
     await this.clone(s, t.repoHttpUrl, t.branchName, target);
     if (
       t.lastCommitSha &&
-      t.lastCommitSha !== (await git(['rev-parse', 'HEAD'], target, s.claudeHome)).trim() &&
+      t.lastCommitSha !== (await git(['rev-parse', 'HEAD'], target, s.agentHome)).trim() &&
       t.uncommittedDiff
     ) {
       await this.remote(s, target, t.repoHttpUrl, ['fetch', '--depth=1', t.repoHttpUrl, t.lastCommitSha]);
-      await git(['reset', '--hard', 'FETCH_HEAD'], target, s.claudeHome);
-      await git(['update-ref', 'refs/remotes/origin/' + t.branchName, 'FETCH_HEAD'], target, s.claudeHome);
+      await git(['reset', '--hard', 'FETCH_HEAD'], target, s.agentHome);
+      await git(['update-ref', 'refs/remotes/origin/' + t.branchName, 'FETCH_HEAD'], target, s.agentHome);
     }
     if (t.uncommittedDiff) {
       // A patch preserves the files. A suspended MR merge also needs its second parent.
       const header = /^Detent-Merge-Parent: ([a-f0-9]{40,64})\n/.exec(t.uncommittedDiff);
       const patch = t.uncommittedDiff.slice(header?.[0].length ?? 0);
-      if (patch) await git(['apply', '--whitespace=nowarn', '-'], target, s.claudeHome, patch);
+      if (patch) await git(['apply', '--whitespace=nowarn', '-'], target, s.agentHome, patch);
       if (header) {
         const session = await this.repo.getSession(t.sessionId);
         if (session?.sessionKind !== 'mr') throw Error('Expected an MR merge checkpoint');
@@ -278,14 +278,14 @@ export class EphemeralSandbox {
   async checkpointTree(s: TurnSandbox, t: SessionWorktreeRow) {
     const dir = await this.projectDir(s, t.directoryName);
     // A local-only commit must also survive destruction. Use the last remote ref as patch base.
-    const base = (await git(['rev-parse', 'refs/remotes/origin/' + t.branchName], dir, s.claudeHome)).trim();
+    const base = (await git(['rev-parse', 'refs/remotes/origin/' + t.branchName], dir, s.agentHome)).trim();
     // Only add untracked paths. Adding '.' also overwrites unresolved merge index entries.
-    const untracked = await git(['ls-files', '--others', '--exclude-standard', '-z'], dir, s.claudeHome);
-    if (untracked) await git(['--literal-pathspecs', 'add', '-N', '--pathspec-from-file=-', '--pathspec-file-nul'], dir, s.claudeHome, untracked);
+    const untracked = await git(['ls-files', '--others', '--exclude-standard', '-z'], dir, s.agentHome);
+    if (untracked) await git(['--literal-pathspecs', 'add', '-N', '--pathspec-from-file=-', '--pathspec-file-nul'], dir, s.agentHome, untracked);
     const patch = await git(
       ['diff', '--binary', '--no-ext-diff', '--no-textconv', base, '--', '.'],
       dir,
-      s.claudeHome,
+      s.agentHome,
     );
     const header = s.mrMergeParent ? 'Detent-Merge-Parent: ' + s.mrMergeParent + '\n' : '';
     await this.repo.updateWorktreeCheckpoint(t.id, base, (header + patch) || null);

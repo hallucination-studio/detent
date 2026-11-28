@@ -7,7 +7,7 @@ export async function bareProjects(root: string) {
   const seed = path.join(root, 'seed');
   await mkdir(seed);
   await git(['init', '-b', 'main'], seed, root);
-  await writeFile(path.join(seed, 'CLAUDE.md'), 'hub rules');
+  await writeFile(path.join(seed, 'AGENT.md'), 'hub rules');
   await writeFile(path.join(seed, 'tracked'), 'before');
   await git(['add', '.'], seed, root);
   await git(['commit', '-m', 'seed'], seed, root);

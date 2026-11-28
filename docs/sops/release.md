@@ -162,4 +162,4 @@ Edit `capabilities.json` in your Hub repository:
 In Hub `capabilities.json`, change `gitlab-release.approver_tier` from `"standard"` to `"prod"`.
 
 ### 4.5 Disable Release Tools Globally *(Server Env)*
-Set `DELIVERY_ENABLE_RELEASE_TOOLS=false` in the Delivery service environment. Any `delivery::release` Issue will fail fast before calling Claude and report the setup hint.
+Set `DELIVERY_ENABLE_RELEASE_TOOLS=false` in the Delivery service environment. Any `delivery::release` Issue will fail fast before calling the agent and report the setup hint.

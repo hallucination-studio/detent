@@ -1,6 +1,6 @@
 # Install Detent with your coding agent
 
-Run this procedure from the repository root in Claude Code, Codex, Antigravity, or Cursor. Docker Engine and Compose v2 or later run the whole installation, including bootstrap. Keep shell tracing off. Read credentials from the user's local environment or secret manager. Keep their values out of chat, command arguments, logs, and Git.
+Run this procedure from the repository root with your coding agent. Docker Engine and Compose v2 or later run the whole installation, including bootstrap. Keep shell tracing off. Read credentials from the user's local environment or secret manager. Keep their values out of chat, command arguments, logs, and Git.
 
 ## 1. Collect the installation parameters
 
@@ -9,7 +9,7 @@ Run this procedure from the repository root in Claude Code, Codex, Antigravity, 
 | GitLab access | Required | `GITLAB_BASE_URL` reachable **from Detent**, plus `GITLAB_ADMIN_TOKEN` to provision a bot and PAT, or `GITLAB_TOKEN` for an existing dedicated bot. The latter needs `api`, `read_repository`, and `write_repository` scopes, permission to provision the Hub, Maintainer access to manage project hooks, and sufficient group access to manage any requested memberships. |
 | Webhook callback | Required | `DETENT_PUBLIC_URL` reachable **from GitLab**, e.g. `https://detent.example.com`. Use the service base URL. Bootstrap appends `/webhooks/gitlab`. |
 | Target repositories | Required | `DETENT_TARGET_GROUPS` or `DETENT_TARGET_PROJECTS`, or both. Each accepts comma-separated paths or numeric IDs. Groups must exist. Group discovery uses GitLab’s active project list, including subgroups and projects shared with the group. An explicit missing project path requests creation. |
-| Model access | Required | `ANTHROPIC_API_KEY`. Optionally set `ANTHROPIC_BASE_URL` for an Anthropic Messages-compatible gateway and `CLAUDE_MODEL` for a model available to this key. |
+| Model access | Required | `AGENT_API_KEY`. Optionally set `AGENT_BASE_URL` for a Messages-compatible gateway and `AGENT_MODEL` for a model available to this key. |
 | Jev risk assessment | Optional | `JEV_PROVIDER=bailian` with `JEV_BASE_URL` and `JEV_API_KEY`, or `JEV_PROVIDER=typesafe` with `JEV_API_KEY`. Set `JEV_MODEL` if needed. Default is off. |
 | JumpServer | Optional | Set `jumpserver.base_url` in the Hub and `DETENT_SECRET_JMS_AK_ID` and `DETENT_SECRET_JMS_AK_SECRET` in the service environment. |
 
@@ -17,16 +17,16 @@ Create a mode-0600 `.env` if absent (`umask 077 && touch .env && chmod 600 .env`
 
 Export the **install-only** inputs in the agent's shell: `GITLAB_ADMIN_TOKEN` if supplied, the target selectors, and optionally `DETENT_HUB_PROJECT` (default `ai/workspace-hub`). Keep them available for subsequent provisioning runs. If using an existing Hub, set `GITLAB_HUB_PROJECT_ID` in `.env`. Check for stale shell overrides of `PORT` and `MYSQL_*` before running Compose.
 
+When upgrading an existing installation, transfer the model settings to `AGENT_API_KEY`, `AGENT_BASE_URL`, `AGENT_MODEL` and `AGENT_MAX_TURNS` before running bootstrap. Rename the Hub’s existing instruction file to `AGENT.md` and its status labels to the `detent::` prefix to preserve custom rules and issue assignments. Startup migrates the MySQL session ID column in place.
+
 ## 2. Run preflight checks
 
 Run `docker compose version`, `docker compose config --quiet`, then `docker compose build detent`. Use quiet config validation because the expanded Compose configuration contains credentials.
 
-Check GitLab identity and send one Messages request with a one-token output limit from the Detent container. The probe prints only operation names and status codes. Resolve any failure before provisioning.
+Check GitLab identity from the Detent container. Before provisioning, also send a one-token Messages request from this container using the default runtime bridge’s preflight. [`@detent/claude-code-bridge` preflight](./packages/claude-code-bridge/README.md#model-access-preflight)
 
 ```sh
 docker compose run --rm --no-deps -T -e GITLAB_ADMIN_TOKEN detent node --input-type=module <<'JS'
-import { readFileSync } from 'node:fs';
-import { parseEnv } from 'node:util';
 const e = process.env;
 async function probe(name, url, options) {
   const r = await fetch(url, { ...options, redirect: 'error', signal: AbortSignal.timeout(20000) });
@@ -35,12 +35,6 @@ async function probe(name, url, options) {
 }
 await probe('GitLab identity', e.GITLAB_BASE_URL.replace(/\/$/, '') + '/api/v4/user', {
   headers: { 'PRIVATE-TOKEN': e.GITLAB_ADMIN_TOKEN || e.GITLAB_TOKEN }
-});
-await probe('Model ping', (e.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/$/, '') + '/v1/messages', {
-  method: 'POST',
-  headers: { 'x-api-key': e.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
-  body: JSON.stringify({ model: e.CLAUDE_MODEL || parseEnv(readFileSync('.env.example', 'utf8')).CLAUDE_MODEL,
-    max_tokens: 1, messages: [{ role: 'user', content: 'Hi' }] })
 });
 JS
 ```

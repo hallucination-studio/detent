@@ -1,3 +1,4 @@
+import type { AgentRunner } from './agent/runner.js';
 import type { AppConfig } from './config.js';
 import type { HubCapabilitiesDocument } from './workflows/hub-capabilities.js';
 import type { DecisionClient } from './decision/jev-client.js';
@@ -124,6 +125,7 @@ export interface EventNotification {
 }
 
 export interface DetentExtensions {
+  runner?: AgentRunner;
   resolveCapabilities?(ctx: {
     gitlab: Partial<Pick<GitLabClient, 'getRepositoryFile'>>;
     hubProjectId: number;

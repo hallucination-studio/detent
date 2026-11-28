@@ -5,8 +5,8 @@ import { appendFile, cp, readFile, mkdir, readdir, writeFile } from 'node:fs/pro
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { createDetentApp, createWebhookApp, SessionOrchestrator } from '@detent/core';
-import type { TurnInput } from '../../core/src/claude/runner.js';
-import { transcriptPath } from '../../core/src/claude/transcript-hydrator.js';
+import type { TurnInput } from '../../core/src/agent/runner.js';
+import { transcriptPath } from '../../core/src/agent/transcript-hydrator.js';
 import { dispatchWebhook } from '../../core/src/gitlab/webhook.js';
 import { WebhookQueue } from '../../core/src/gitlab/webhook-queue.js';
 import { git } from '../../core/src/workspace/ephemeral-sandbox.js';
@@ -48,7 +48,7 @@ type Run = (turn: TurnInput) => Promise<string>;
 
 function checkpointed(run: Run) {
   return { async run(turn: TurnInput) {
-    const file = transcriptPath(turn.sandbox.claudeHome, turn.sandbox.workspaceRoot, turn.session.claudeSessionId!);
+    const file = transcriptPath(turn.sandbox.agentHome, turn.sandbox.workspaceRoot, turn.session.agentSessionId!);
     await mkdir(path.dirname(file), { recursive: true });
     await appendFile(file, JSON.stringify({ type: 'assistant', prompt: turn.prompt }) + '\n');
     return run(turn);
@@ -158,7 +158,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
   } });
   await vi.waitFor(async () => expect((await repo.getSession(session.id))?.status).toBe('WAITING_TOOL'));
   expect(run.mock.calls[2][0]).toMatchObject({
-    resume: true, session: { id: session.id, claudeSessionId: session.claudeSessionId, permissionMode: 'default' },
+    resume: true, session: { id: session.id, agentSessionId: session.agentSessionId, permissionMode: 'default' },
   });
   expect(await repo.findMergeRequest(2, 205)).toMatchObject([{ id: mr.id, mrState: 'merged', mergeCommitSha: job.commit_sha }]);
   expect(notes).toContainEqual(expect.stringContaining('已由 @sre 合并'));
@@ -467,7 +467,7 @@ it('wakes exactly one follow-up Issue from its durable inbox and rejects derivat
   const name = 'mcp__detent__detent_create_hub_issue';
   const run = async ({ gate, session, prompt }: TurnInput) => {
     if (session.id === parent.id && prompt === 'first') {
-      await expect(gate.invokeExtension(name, { ...args, label: 'claude::done' })).rejects.toThrow('有效 Agent 标签');
+      await expect(gate.invokeExtension(name, { ...args, label: 'detent::done' })).rejects.toThrow('有效 Agent 标签');
       expect(await gate.invokeExtension(name, args)).toMatchObject({ issueIid: 89, webUrl: created.web_url });
     } else if (session.id === parent.id) await expect(gate.invokeExtension(name, args)).rejects.toThrow('已派生');
     else if (session.permissionMode === 'plan') expect(prompt).toContain('Pre verified\n\n来源工单：#88\n<!-- detent:followup-from=#88 -->');

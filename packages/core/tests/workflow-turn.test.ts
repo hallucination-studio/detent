@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { defineExtensionTool, GitLabClient, loadConfig, SessionOrchestrator, type SandboxScope } from '../src/index.js';
-import type { TurnInput } from '../src/claude/runner.js';
+import type { TurnInput } from '../src/agent/runner.js';
 import { EphemeralSandbox, git } from '../src/workspace/ephemeral-sandbox.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 import { bareProjects } from './bare-projects.js';
@@ -28,7 +28,7 @@ it('posts only redacted preflight guidance and preserves the stored permission m
     expect(sync.mock.calls).toEqual([[1, 2, 'IDLE']]);
     expect(update.mock.calls).toEqual([[session.id, { status: 'IDLE' }]]);
     expect(await repo.getSession(session.id)).toMatchObject({
-      status: 'IDLE', permissionMode: 'plan', claudeSessionId: null, activeNoteId: null, lockedByPod: null,
+      status: 'IDLE', permissionMode: 'plan', agentSessionId: null, activeNoteId: null, lockedByPod: null,
     });
     expect(prepare).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
@@ -44,7 +44,7 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
     const seed = path.join(root, 'seed');
     await mkdir(path.join(seed, 'agents/release'), { recursive: true });
     await writeFile(path.join(seed, 'agents/release/AGENT.md'), '# Procedure');
-    await symlink('../../CLAUDE.md', path.join(seed, 'agents/release/linked.md'));
+    await symlink('../../AGENT.md', path.join(seed, 'agents/release/linked.md'));
     await git(['add', 'agents'], seed, root);
     await git(['commit', '-m', 'Add workflow'], seed, root);
     await git(['push', path.join(root, '1.git'), 'main'], seed, root);
@@ -63,14 +63,14 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
       expect(await readdir(path.join(workspace, 'agents/release'))).toEqual(['AGENT.md']);
       expect(await readFile(path.join(workspace, 'agents/release/AGENT.md'), 'utf8')).toBe('# Procedure');
       await symlink('.', path.join(workspace, 'alias'));
-      for (const file_path of ['CLAUDE.md', 'events.json', 'capabilities.json', 'alias/CapAbilities.json', 'agents/release/AGENT.md', 'Agents/new.md', 'claude.MD', 'alias/Agents/new.md']) {
+      for (const file_path of ['AGENT.md', 'events.json', 'capabilities.json', 'alias/CapAbilities.json', 'agents/release/AGENT.md', 'Agents/new.md', 'agent.MD', 'alias/Agents/new.md']) {
         for (const action of ['Edit', 'Write'])
           expect(await gate.preflight(action, { file_path }), file_path).toMatchObject({ behavior: 'deny' });
         expect(await gate.preflight('Read', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
       }
       for (const command of ['echo data > events.json', 'rm alias/events.json', 'echo data >capabilities.json', 'rm alias/capabilities.json'])
         expect(await gate.preflight('Bash', { command })).toMatchObject({ behavior: 'deny' });
-      for (const file_path of ['projects/app/CLAUDE.md', 'projects/app/workflows/ci.yml', 'projects/app/events.json', 'projects/app/capabilities.json'])
+      for (const file_path of ['projects/app/AGENT.md', 'projects/app/workflows/ci.yml', 'projects/app/events.json', 'projects/app/capabilities.json'])
         expect(await gate.preflight('Write', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
       return 'verified';
     } };
@@ -96,7 +96,7 @@ it('projects a turn’s selected Agent and shared skills and protects the root p
     const projects = await bareProjects(root);
     const seed = path.join(root, 'seed');
     const files = {
-      '.claude/settings.json': '{}',
+      '.agent/settings.json': '{}',
       'agents/Deploy/AGENT.md': '# Deploy', 'agents/Deploy/skills/Local/SKILL.md': '# Local',
       'agents/Other/AGENT.md': '# Other', 'skills/Shared/SKILL.md': '# Shared', 'skills/Unused/SKILL.md': '# Unused',
     };
@@ -105,7 +105,7 @@ it('projects a turn’s selected Agent and shared skills and protects the root p
       await mkdir(path.dirname(target), { recursive: true });
       await writeFile(target, content);
     }
-    await symlink('../CLAUDE.md', path.join(seed, '.claude/linked.md'));
+    await symlink('../AGENT.md', path.join(seed, '.agent/linked.md'));
     await symlink('../Other', path.join(seed, 'agents/Deploy/linked'));
     await symlink('Unused', path.join(seed, 'skills/Alias'));
     await symlink('../Unused', path.join(seed, 'skills/Shared/linked'));
@@ -123,13 +123,12 @@ it('projects a turn’s selected Agent and shared skills and protects the root p
     const sandboxScope: SandboxScope = { agentDir: 'Deploy', sharedSkills: ['shared', 'alias', 'missing', '../agents/Other'] };
     const run = vi.fn(async ({ gate, sandbox }: TurnInput) => {
       const workspace = sandbox.workspaceRoot;
-      expect((await readdir(workspace)).sort()).toEqual(['.claude', 'CLAUDE.md', 'agents', 'projects', 'skills']);
-      expect(await readdir(path.join(workspace, '.claude'))).toEqual(['settings.json']);
+      expect((await readdir(workspace)).sort()).toEqual(['AGENT.md', 'agents', 'projects', 'skills']);
       expect(await readdir(path.join(workspace, 'agents'))).toEqual(['Deploy']);
       expect((await readdir(path.join(workspace, 'agents/Deploy'))).sort()).toEqual(['AGENT.md', 'skills']);
       expect(await readdir(path.join(workspace, 'skills'))).toEqual(['Shared']);
       expect(await readdir(path.join(workspace, 'skills/Shared'))).toEqual(['SKILL.md']);
-      expect(await readFile(path.join(workspace, 'CLAUDE.md'), 'utf8')).toBe('hub rules');
+      expect(await readFile(path.join(workspace, 'AGENT.md'), 'utf8')).toBe('hub rules');
       expect(await readFile(path.join(workspace, 'agents/Deploy/skills/Local/SKILL.md'), 'utf8')).toBe('# Local');
       expect(await readFile(path.join(workspace, 'skills/Shared/SKILL.md'), 'utf8')).toBe('# Shared');
 
@@ -186,7 +185,7 @@ it('skips symlinked projection roots and unsafe paths when a scope is supplied',
     for (const scope of [{}, { agentDir: 'Example', sharedSkills: ['example'] }, { agentDir: '../hidden/Example' }]) {
       const sandbox = await host.prepareTurnSandbox(session, scope);
       try {
-        expect((await readdir(sandbox.workspaceRoot)).sort()).toEqual(['CLAUDE.md', 'projects']);
+        expect((await readdir(sandbox.workspaceRoot)).sort()).toEqual(['AGENT.md', 'projects']);
       } finally {
         await host.destroy(sandbox);
       }

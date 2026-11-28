@@ -44,7 +44,7 @@ export function createMrTools(gitlab: Pick<GitLabClient, 'listMergeRequestDiffs'
       policy: 'coding_auto', schema: {},
       execute: () => host.serialize(async () => {
         const dir = await host.projectDir(sandbox, tree.directoryName);
-        const local = (...args: string[]) => git(args, dir, sandbox.claudeHome);
+        const local = (...args: string[]) => git(args, dir, sandbox.agentHome);
         if ((await local('branch', '--show-current')).trim() !== mr.source_branch) throw Error('Expected MR source branch');
         await local('check-ref-format', 'refs/heads/' + mr.target_branch);
         const target = await host.gitlab.getProject(project);

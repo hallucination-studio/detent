@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, realpath, rm, symlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { it, expect, onTestFinished, vi } from 'vitest';
-import { ToolTrace } from '../src/claude/tool-trace.js';
+import { ToolTrace } from '../src/agent/tool-trace.js';
 import { configuredSecrets, redactGitUrl } from '../src/gitlab/redact.js';
 import { createMrChannel } from '../src/orchestrator/channel.js';
 import { stripBotMention, hasBotMention, parseNoteIntent, parseEmojiIntent } from '../src/gitlab/command-parser.js';
@@ -132,7 +132,7 @@ it('closes the Issue by IID and applies the done label', async () => {
     method: 'PUT', body: JSON.stringify({ state_event: 'close' }),
   })]);
   expect(JSON.parse(http.mock.calls[1][1].body)).toMatchObject({
-    add_labels: 'claude::done', remove_labels: expect.stringContaining('claude::idle'),
+    add_labels: 'detent::done', remove_labels: expect.stringContaining('detent::idle'),
   });
 });
 it('coalesces 20 events, serializes final flush and redacts approval cards and traces', async () => {
@@ -178,7 +178,7 @@ it('renders separate invocations with relative sandbox paths, redacted MCP text 
   const alias = path.join(root, 'alias');
   await mkdir(workspace, { recursive: true });
   await symlink(workspace, alias);
-  const credentials = { GITLAB_TOKEN: 'git-secret', ANTHROPIC_API_KEY: 'model-secret', JEV_API_KEY: 'jev-secret',
+  const credentials = { GITLAB_TOKEN: 'git-secret', AGENT_API_KEY: 'model-secret', JEV_API_KEY: 'jev-secret',
     GITLAB_WEBHOOK_SECRET: 'hook-secret', MYSQL_PASSWORD: 'sql-secret' };
   const config = { ...loadConfig(credentials), additionalSecrets: ['extra-"secret'] };
   const secrets = configuredSecrets(config);
@@ -188,7 +188,7 @@ it('renders separate invocations with relative sandbox paths, redacted MCP text 
   const previous = path.join(await realpath(root), 'turn-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'workspace');
   stream.appendText('正在检查 ' + previous + '/projects/app');
   const trace = new ToolTrace(step => stream.push(step), text => redactGitUrl(text, secrets), alias);
-  const file = 'Hub  Workspace/CLAUDE.md';
+  const file = 'Hub  Workspace/AGENT.md';
   const result = { content: [{ type: 'text', text: (await realpath(workspace)) + '/report ' + sensitive }] };
   const names = ['Read', 'Read', 'mcp__detent__detent_list_projects', 'mcp__remote__scan'];
   for (const [index, name] of names.entries()) {
@@ -358,8 +358,8 @@ it('normalizes public callback bases and rejects credential-bearing or ambiguous
 });
 
 it('explains the turn limit and missing result, and redacts technical error details', () => {
-  expect(formatUserError(Error('Claude run failed: error_max_turns'))).toContain('单轮步数上限');
-  expect(formatUserError(Error('Claude ended without a result'))).toContain('回复“继续”重试');
+  expect(formatUserError(Error('Agent run failed: error_max_turns'))).toContain('单轮步数上限');
+  expect(formatUserError(Error('Agent ended without a result'))).toContain('回复“继续”重试');
   const formatted = formatUserError(Error('private-value\n    at task(a:2)'), ['private-value']);
   expect(formatted).toMatch(/<details>[\s\S]*\*\*\*/);
   expect(formatted).not.toContain('private-value');

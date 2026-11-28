@@ -38,7 +38,7 @@ export function formatUserError(error: unknown, secrets?: readonly string[]) {
   const detail = redactGitUrl(error instanceof Error ? error.message : String(error), secrets).replace(/^Error:\s*/, '').trim();
   if (detail.includes('error_max_turns'))
     return '本次处理步骤较多，已达到单轮步数上限并自动保存当前进度。直接回复“继续”即可从断点接着执行。';
-  if (detail.includes('Claude ended without a result'))
+  if (detail.includes('Agent ended without a result'))
     return '模型本轮未返回有效结果，已保存当前进度，请回复“继续”重试。';
   const hint = '可直接补充说明重试，或发送 `/reset` 重置会话。';
   if (detail.length > 180 || /\n\s*at\s/.test(detail))

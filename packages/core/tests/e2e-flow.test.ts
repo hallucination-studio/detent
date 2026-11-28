@@ -10,8 +10,8 @@ import { InMemoryDetentRepository } from './memory-repository.js';
 import { createWebhookApp, dispatchWebhook } from '../src/gitlab/webhook.js';
 import { SessionBusy, SessionOrchestrator } from '../src/orchestrator/session-orchestrator.js';
 import { WebhookQueue } from '../src/gitlab/webhook-queue.js';
-import { transcriptPath } from '../src/claude/transcript-hydrator.js';
-import type { TurnInput } from '../src/claude/runner.js';
+import { transcriptPath } from '../src/agent/transcript-hydrator.js';
+import type { TurnInput } from '../src/agent/runner.js';
 import { bareProjects } from './bare-projects.js';
 import type { GitLabWebhookPayload } from '../src/types.js';
 import type { DetentExtensions } from '../src/extensions.js';
@@ -86,9 +86,9 @@ it('auto-allows local development, resumes an extension approval and a user ques
     const runner = {
       run: vi.fn(async (t: TurnInput) => {
         dirs.push(t.sandbox.rootDir);
-        const id = t.session.claudeSessionId!;
+        const id = t.session.agentSessionId!;
         ids.add(id);
-        const file = transcriptPath(t.sandbox.claudeHome, t.sandbox.workspaceRoot, id);
+        const file = transcriptPath(t.sandbox.agentHome, t.sandbox.workspaceRoot, id);
         await mkdir(path.dirname(file), { recursive: true });
         const log = async (type: string) =>
           appendFile(file, JSON.stringify({ uuid: randomUUID(), type }) + '\n');
@@ -241,9 +241,9 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     const runner = {
       run: vi.fn(async (t: TurnInput) => {
         const transcript = transcriptPath(
-          t.sandbox.claudeHome,
+          t.sandbox.agentHome,
           t.sandbox.workspaceRoot,
-          t.session.claudeSessionId!,
+          t.session.agentSessionId!,
         );
         modes.push(t.session.permissionMode);
         await mkdir(path.dirname(transcript), { recursive: true });
@@ -277,7 +277,7 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     expect(modes).toEqual(['plan', 'plan', 'plan', 'default', 'plan', 'plan']);
     const reset = (await repo.getSessionByIssue(1, 42))!;
     expect(reset.id).toBe(first.id);
-    expect(reset.claudeSessionId).not.toBe(first.claudeSessionId);
+    expect(reset.agentSessionId).not.toBe(first.agentSessionId);
     expect(reset.lastMessageSeq).toBe(1);
     expect(await repo.getSessionMessages(first.id)).toHaveLength(1);
     await pod.handleIssueClosed(1, 42);
@@ -285,7 +285,7 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     await send(reopened);
     await send(reopened);
     expect(await repo.getSessionByIssue(1, 42)).toMatchObject({
-      id: reset.id, status: 'WAITING_PLAN', permissionMode: 'plan', claudeSessionId: reset.claudeSessionId,
+      id: reset.id, status: 'WAITING_PLAN', permissionMode: 'plan', agentSessionId: reset.agentSessionId,
       lastMessageSeq: 2,
     });
     expect(await readdir(config.ephemeralRoot)).toEqual([]);
@@ -437,7 +437,7 @@ it('applies turn profiles and approval hooks across pods and resumes under the e
     };
     const history: string[] = [];
     const runner = { run: vi.fn(async (t: TurnInput) => {
-      const file = transcriptPath(t.sandbox.claudeHome, t.sandbox.workspaceRoot, t.session.claudeSessionId!);
+      const file = transcriptPath(t.sandbox.agentHome, t.sandbox.workspaceRoot, t.session.agentSessionId!);
       if (t.resume) history.push(await readFile(file, 'utf8'));
       await mkdir(path.dirname(file), { recursive: true });
       await appendFile(file, JSON.stringify({ type: 'assistant', prompt: t.prompt }) + '\n');
@@ -494,7 +494,7 @@ it('applies turn profiles and approval hooks across pods and resumes under the e
     const turn = runner.run.mock.calls[3][0];
     expect(turn).toMatchObject({
       prompt: 'external', resume: true, systemPrompt: expect.stringContaining('Follow the issue checklist.'),
-      session: { claudeSessionId: session.claudeSessionId, permissionMode: 'plan' },
+      session: { agentSessionId: session.agentSessionId, permissionMode: 'plan' },
     });
     expect(history[1]).toContain('实施方案已获批准');
     expect(hooks.onTurnCompleted).toHaveBeenCalledTimes(3);

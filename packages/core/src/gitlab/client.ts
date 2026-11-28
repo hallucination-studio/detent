@@ -81,13 +81,13 @@ interface Release {
   _links?: { self?: string };
 }
 const labels: Record<SessionStatus, string> = {
-  PLANNING: 'claude::planning',
-  WAITING_PLAN: 'claude::waiting-approval',
-  WAITING_TOOL: 'claude::waiting-approval',
-  CODING: 'claude::coding',
-  IDLE: 'claude::idle',
-  DONE: 'claude::done',
-  FAILED: 'claude::failed',
+  PLANNING: 'detent::planning',
+  WAITING_PLAN: 'detent::waiting-approval',
+  WAITING_TOOL: 'detent::waiting-approval',
+  CODING: 'detent::coding',
+  IDLE: 'detent::idle',
+  DONE: 'detent::done',
+  FAILED: 'detent::failed',
 };
 export { redactGitUrl };
 export class GitLabError extends Error {

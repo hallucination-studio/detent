@@ -104,7 +104,7 @@ it('acknowledges pending policy reads, deduplicates deliveries and drains queued
     }
     return Response.json({});
   });
-  const app = createDetentApp(loadConfig({ WATCHDOG_INTERVAL_MS: '0', GITLAB_WEBHOOK_SECRET: 'secret' }), { onNotify: hook });
+  const app = createDetentApp(loadConfig({ WATCHDOG_INTERVAL_MS: '0', GITLAB_WEBHOOK_SECRET: 'secret' }), { runner: { run: vi.fn() }, onNotify: hook });
   const post = (kind: string) => app.inject({ method: 'POST', url: '/webhooks/gitlab',
     headers: { 'x-gitlab-token': 'secret' }, payload: { object_kind: kind, project_id: 7, sha: 'abc', user: bot } });
   try {

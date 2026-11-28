@@ -30,7 +30,7 @@ flowchart LR
 ## 2. MR Workers & Event Policy (`events.json`)
 
 ### What It Provides
-Dedicated per-MR Claude sessions that operate directly on target repository Merge Requests—independent of Hub Issues:
+Dedicated per-MR agent sessions that operate directly on target repository Merge Requests—independent of Hub Issues:
 - **Ongoing Ownership**: Assign `@detent-bot` to an open MR to monitor reviews and automatically fix failing CI pipelines (up to `MR_MAX_AUTO_FIX_ATTEMPTS`, default `3`). Unassign the bot to hand control back to humans.
 - **One-Off Mention**: Mention `@detent-bot` in any MR discussion thread to run a single turn and reply inline in the exact original discussion.
 - **Event Routing (`events.json`)**: Declarative first-match policy in the Hub default branch routes `pipeline` and `deployment` events to `ignore`, `notify` (comment or Hub alert Issue), `run` (trigger fix turn), or `semantic` (Jev-classified action).
@@ -131,7 +131,7 @@ flowchart LR
 
 - Tools listed in `readonly_tools` execute automatically without interrupting the user.
 - Every **other** remote tool automatically becomes `always_approve`, posting an Approval Card governed by `approver_tier` (`standard` or `prod`).
-- Secret values (`DETENT_SECRET_HARBOR_MCP_TOKEN`) are injected only in the parent process and never exposed to Claude's sandbox, logs, or GitLab comments.
+- Secret values (`DETENT_SECRET_HARBOR_MCP_TOKEN`) are injected only in the parent process and never exposed to the agent's sandbox, logs, or GitLab comments.
 
 #### Step 2 — Create Hub `agents/my-sop/AGENT.md`
 

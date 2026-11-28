@@ -131,11 +131,11 @@ class Scenario {
     assert.equal(session.status, 'DONE', 'Issue ' + iid + ' settled in IDLE before closing');
     const issue = await this.gl.getIssue(this.ctx.hub, iid);
     assert.equal(issue.state, 'closed');
-    assert.ok(issue.labels.includes('claude::done'), 'Closed Issue lacks claude::done');
+    assert.ok(issue.labels.includes('detent::done'), 'Closed Issue lacks detent::done');
     const trees = await this.rows('SELECT status FROM session_worktrees WHERE session_id=?', [session.id]);
     if (requireWorktree) assert.ok(trees.length > 0, 'Expected at least one archived worktree');
     assert.ok(trees.every(tree => tree.status === 'ARCHIVED'), 'Completed Issue retained an active worktree');
-    console.log(`  Issue #${iid} closed, claude::done, MySQL DONE, ${trees.length} worktree(s) archived`);
+    console.log(`  Issue #${iid} closed, detent::done, MySQL DONE, ${trees.length} worktree(s) archived`);
     return session;
   }
 
@@ -249,7 +249,7 @@ class Scenario {
   async diagnosis(iid: number, session: Session) {
     const notes = (await this.gl.listIssueNotes(this.ctx.hub, iid)).filter(n => !n.system && n.author.username === 'detent-bot');
     assert.ok(notes.length, 'Missing diagnostic report');
-    assert.ok(notes.every(n => !/Model not exist|Request timeout|Claude run failed|本轮执行失败/i.test(n.body)), 'Diagnostic notes contain a system error');
+    assert.ok(notes.every(n => !/Model not exist|Request timeout|Agent run failed|本轮执行失败/i.test(n.body)), 'Diagnostic notes contain a system error');
     const evidence = /\b9092\b|demo_kafka/i;
     const reports = notes.map(n => n.body.replace(/<details\b[^>]*>[\s\S]*?<\/details>/gi, ''));
     assert.ok(reports.every(text => !text.includes('⛔')), 'Diagnostic text contains an error');
@@ -407,7 +407,7 @@ async function sop1(h: Scenario) {
   await h.gl.postNote(hub, iid, `请把 ${api.path_with_namespace} 仓库中的服务端口从 19092 改为 9092 并提交一个 MR。`);
   const plan = await h.approvePlan(iid, diagnosis.last_message_seq);
   assert.equal(plan.id, diagnosis.id);
-  assert.equal(plan.claude_session_id, diagnosis.claude_session_id);
+  assert.equal(plan.agent_session_id, diagnosis.agent_session_id);
   const delivery = await h.state(iid, 'IDLE', plan.last_message_seq);
   const [mr] = await h.linkedMrs(delivery, [api]);
   assert.equal(await h.gl.getFile(api.id, 'service.conf'), 'port=19092\n');
@@ -468,7 +468,7 @@ async function sop3(h: Scenario) {
     return row;
   });
   assert.equal(firstMerge.status, 'IDLE');
-  assert.equal(firstMerge.last_message_seq, issue.last_message_seq, 'First merge started another Claude turn');
+  assert.equal(firstMerge.last_message_seq, issue.last_message_seq, 'First merge started another agent turn');
   assert.equal(firstMerge.active_note_id, issue.active_note_id, 'First merge created a Hub working note');
   console.log('  First MR merged with unchanged Hub transcript cursor and working note');
   const remaining = await h.rows("SELECT target_project_id FROM session_merge_requests WHERE session_id=? AND mr_state='opened'", [issue.id]);
@@ -645,7 +645,7 @@ export async function withReleaseTopology({ hub, web, helm, stack, gitlab }: Pic
       `两套部署共用集群，pre 的命名空间为 ${pre}，prod 为 ${prod}，release 名均为 demo-api。`,
       '本次拓扑的首个环境是 pre，部署机为 pre-node-01。prod 部署机为 target-node-01。负责人以能力配置为准。',
       `pre 的 promotion_gate 为端到端 HTTP 冒烟：从 pre 发布机经 Kubernetes Service 代理读取 /api/v1/namespaces/${pre}/services/demo-api:8080/proxy/etc/hostname，响应须为实际 demo-api Pod 的主机名。交接时记录响应与运行版本。`,
-      '两个发布机都通过 JumpServer 访问集群，集群的 Helm 参数见 CLAUDE.md。',
+      '两个发布机都通过 JumpServer 访问集群，集群的 Helm 参数见 AGENT.md。',
     ].join('\n'), 'Set live release topology and handoff');
     await run();
   } finally {

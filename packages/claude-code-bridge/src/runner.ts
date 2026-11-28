@@ -1,46 +1,27 @@
-import { query } from '@anthropic-ai/claude-code';
-import { z } from 'zod';
-import type { ToolStep } from '../gitlab/note-streamer.js';
-import { ToolTrace } from './tool-trace.js';
 import buffer from 'node:buffer';
-import { configuredSecrets, redactGitUrl, scrubJson } from '../gitlab/redact.js';
-import { openMcpTransport, type McpCallContext, type McpTool } from './mcp-transport.js';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
+import { query } from '@anthropic-ai/claude-code';
+import {
+  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, openMcpTransport,
+  redactGitUrl, schemas, scrubJson, toolDescriptions,
+  type AgentRunner, type AppConfig, type McpCallContext, type McpTool, type ToolName, type ToolStep, type TurnInput,
+} from '@detent/core';
+import { z } from 'zod';
 import { openModelTransport } from './model-transport.js';
-import type { AppConfig } from '../config.js';
-import { formatInboxMessages } from '../orchestrator/turn-runtime.js';
-import type { IssueSessionRow, SessionInboxRow } from '../types.js';
-import type { TurnSandbox } from '../workspace/ephemeral-sandbox.js';
-import { schemas, toolDescriptions, type ToolName, type WorkspaceTools } from '../workspace/mcp-tools.js';
-import { ColdHold, ToolDenied, type PermissionGate } from './permission-gate.js';
 
 const textDelta = z.object({
   type: z.literal('content_block_delta'),
   delta: z.object({ type: z.literal('text_delta'), text: z.string() }),
 });
-export interface TurnInput {
-  session: IssueSessionRow;
-  allowedWorkspaceTools?: readonly ToolName[];
-  drainInbox?: () => Promise<SessionInboxRow[]>;
-  sandbox: TurnSandbox;
-  resume: boolean;
-  prompt: string;
-  systemPrompt: string;
-  controller: AbortController;
-  gate: PermissionGate;
-  tools: WorkspaceTools;
-  progress: (step: ToolStep) => void;
-  appendText?: (delta: string) => void;
-}
-export interface ClaudeRunner {
-  run(turn: TurnInput): Promise<string>;
-}
-export class SdkClaudeRunner implements ClaudeRunner {
+
+export class ClaudeCodeRunner implements AgentRunner {
   constructor(private config: AppConfig) {}
   async run(t: TurnInput) {
     const { session, sandbox, gate, drainInbox } = t;
     const secrets = configuredSecrets(this.config);
     const redact = (value: string) => redactGitUrl(value, secrets);
-    const id = session.claudeSessionId!;
+    const id = session.agentSessionId!;
     const trace = new ToolTrace(t.progress, redact, sandbox.workspaceRoot);
     const failed = new Set<string>();
     const calls = new Map<string, { name: string; input: unknown }>();
@@ -101,10 +82,10 @@ export class SdkClaudeRunner implements ClaudeRunner {
     ];
     const env: Record<string, string> = {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
-      HOME: sandbox.claudeHome,
-      CLAUDE_CONFIG_DIR: sandbox.claudeHome + '/.claude',
+      HOME: sandbox.agentHome,
+      CLAUDE_CONFIG_DIR: join(sandbox.agentHome, '.agent'),
       TMPDIR: sandbox.rootDir,
-      ...(this.config.claudeModel && { ANTHROPIC_SMALL_FAST_MODEL: this.config.claudeModel, CLAUDE_CODE_SUBAGENT_MODEL: this.config.claudeModel }),
+      ...(this.config.agentModel && { ANTHROPIC_SMALL_FAST_MODEL: this.config.agentModel, CLAUDE_CODE_SUBAGENT_MODEL: this.config.agentModel }),
       CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1',
       LANG: 'en_US.UTF-8',
       MCP_TOOL_TIMEOUT: '300000',
@@ -129,10 +110,14 @@ export class SdkClaudeRunner implements ClaudeRunner {
       t.controller.signal.throwIfAborted();
       mcp = await openMcpTransport(tools, secrets);
       secrets.push(mcp.token);
-      model = await openModelTransport(this.config.anthropicBaseUrl ?? 'https://api.anthropic.com', this.config.anthropicApiKey, secrets, this.config.claudeModel);
+      model = await openModelTransport(this.config.agentBaseUrl ?? 'https://api.anthropic.com', this.config.agentApiKey, secrets, this.config.agentModel);
       env.ANTHROPIC_BASE_URL = model.url;
       env.ANTHROPIC_AUTH_TOKEN = 'detent-local';
-      const appendSystemPrompt = redact(t.systemPrompt);
+      const hubInstructions = await readFile(join(sandbox.workspaceRoot, 'AGENT.md'), 'utf8').catch(error => {
+        if (error.code === 'ENOENT') return '';
+        throw error;
+      });
+      const appendSystemPrompt = redact([t.systemPrompt, hubInstructions].filter(Boolean).join('\n\n'));
       const messages = query({
         prompt: redact(t.prompt),
         options: {
@@ -190,8 +175,8 @@ export class SdkClaudeRunner implements ClaudeRunner {
           ],
           // Each registered Detent handler calls canUseTool itself, including AskUserQuestion.
           allowedTools: ['mcp__detent'],
-          model: this.config.claudeModel,
-          maxTurns: this.config.claudeMaxTurns,
+          model: this.config.agentModel || undefined,
+          maxTurns: this.config.agentMaxTurns,
           appendSystemPrompt,
           mcpServers: { detent: { type: 'http', url: mcp.url, headers: { Authorization: 'Bearer ' + mcp.token } } },
           strictMcpConfig: true,
@@ -213,7 +198,7 @@ export class SdkClaudeRunner implements ClaudeRunner {
         // An interrupted result can precede process exit. Keep the abort fallback
         // armed and drain stdout before the orchestrator removes the sandbox.
         if (t.controller.signal.aborted) continue;
-        if (message.session_id !== id) throw Error('Claude session identity changed');
+        if (message.session_id !== id) throw Error('Agent session identity changed');
         if (message.type === 'assistant') {
           for (const block of message.message.content)
             if (block.type === 'tool_use') calls.set(block.id, { name: block.name, input: block.input });
@@ -234,17 +219,17 @@ export class SdkClaudeRunner implements ClaudeRunner {
         }
         if (message.type === 'result') {
           if (message.subtype !== 'success' || message.is_error)
-            throw Error('Claude run failed: ' + message.subtype);
+            throw Error('Agent run failed: ' + message.subtype);
           resultText = message.result;
         }
       }
       t.controller.signal.throwIfAborted();
-      if (resultText === undefined) throw Error('Claude ended without a result');
+      if (resultText === undefined) throw Error('Agent ended without a result');
       return trace.redact(resultText);
     } catch (error) {
       if (t.controller.signal.reason instanceof ColdHold) throw t.controller.signal.reason;
       const original = error instanceof Error ? error.message : String(error);
-      const detail = t.controller.signal.aborted || /error_max_turns|Claude ended without a result/.test(original) ? original : diagnostic.trim() || original;
+      const detail = t.controller.signal.aborted || /error_max_turns|Agent ended without a result/.test(original) ? original : diagnostic.trim() || original;
       throw Error(trace.redact(detail));
     } finally {
       model?.close();
@@ -254,4 +239,8 @@ export class SdkClaudeRunner implements ClaudeRunner {
       trace.finish(t.controller.signal.reason instanceof ColdHold);
     }
   }
+}
+
+export function createAgentRunner(config: AppConfig): AgentRunner {
+  return new ClaudeCodeRunner(config);
 }

@@ -5,6 +5,10 @@
       "project": ["scripts/**/*.ts"]
     },
     "packages/core": {
+      "entry": ["tests/**/*.test.ts"],
+      "project": ["src/**/*.ts", "tests/**/*.ts"]
+    },
+    "packages/claude-code-bridge": {
       "entry": ["src/server.ts", "tests/**/*.test.ts"],
       "project": ["src/**/*.ts", "tests/**/*.ts"]
     },

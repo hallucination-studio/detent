@@ -88,7 +88,7 @@ export function redactSecrets(value: string, config: DeliveryConfig, ...addition
 export function redactDeliveryOutput(value: string, config: DeliveryConfig, app: Partial<AppConfig>, truncated = false) {
   if (truncated) value = value.replace(/(https?:\/\/oauth2:)[^\s/@]+$/i, '$1***');
   return redactValues(redactGitUrl(value), [...authSecrets(config.jumpserverReadonlyAuth), ...authSecrets(config.jumpserverJobAuth),
-    app.gitlabToken ?? '', app.gitlabWebhookSecret ?? '', app.mysqlPassword ?? '', app.jevApiKey ?? '', app.anthropicApiKey ?? '', ...Object.values(app.secrets ?? {}), ...(app.additionalSecrets ?? [])], truncated);
+    app.gitlabToken ?? '', app.gitlabWebhookSecret ?? '', app.mysqlPassword ?? '', app.jevApiKey ?? '', app.agentApiKey ?? '', ...Object.values(app.secrets ?? {}), ...(app.additionalSecrets ?? [])], truncated);
 }
 
 export function redactValues(value: string, values: string[], truncated = false) {

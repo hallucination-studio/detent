@@ -11,7 +11,7 @@ The `jumpserver` capability pack bridges Detent's GitLab governance with live in
 - **Governed Job Execution (`jms_job`, `jms_job_status`)**:
   - Executes either an **Ansible Playbook** (`playbook_path`) or a **Repository Command** (`command`, e.g., `helm upgrade --install`) checked out at the exact merged MR commit SHA (`commit_sha`).
   - Runs **only after** a 5-layer guard passes and the authorized owner (or Bot for non-prod Bot-owned envs) reacts 👍 on the Job Approval Card.
-  - Uses **Direct-Execute (`handoff`)**: submits the JumpServer job immediately upon 👍 without launching Claude, tracks execution in MySQL `delivery_executions`, and automatically wakes the Issue once `DeliveryJobPoller` observes `SUCCESS` or `FAILED`.
+  - Uses **Direct-Execute (`handoff`)**: submits the JumpServer job immediately upon 👍 without launching the agent, tracks execution in MySQL `delivery_executions`, and automatically wakes the Issue once `DeliveryJobPoller` observes `SUCCESS` or `FAILED`.
 
 ---
 
@@ -22,7 +22,7 @@ The `jumpserver` capability pack bridges Detent's GitLab governance with live in
 ```mermaid
 sequenceDiagram
     autonumber
-    participant Claude as Claude Turn (Ephemeral Sandbox)
+    participant Agent as Agent Turn (Ephemeral Sandbox)
     participant Guard as jms_job Guard & Profile
     participant Orch as SessionOrchestrator
     participant GitLab as GitLab Hub Issue
@@ -30,7 +30,7 @@ sequenceDiagram
     participant JMS as JumpServer Job Center
     participant Poller as DeliveryJobPoller (3s interval)
 
-    Claude->>Guard: jms_job(environment, target_project_id, mr_iid, commit_sha, asset_ids, playbook_path | command)
+    Agent->>Guard: jms_job(environment, target_project_id, mr_iid, commit_sha, asset_ids, playbook_path | command)
     Guard->>MySQL: verifyMerge(): MR belongs to session, state=merged, sha==merge_commit_sha, CI!=failed
     Guard->>JMS: resolveTargetAssets(): fetch live assets, check active, not blacklisted, match env rules
     Guard-->>Orch: Guard OK -> renderApprovalCard() -> throw ColdHold
@@ -46,7 +46,7 @@ sequenceDiagram
     end
 
     Orch->>Guard: Re-read Hub capabilities.json + Re-check approver + Re-run verifyMerge & resolveTargetAssets
-    Orch->>JMS: Direct-Execute (handoff, NO Claude spawn): Submit Ansible/Helm job (is_periodic: false)
+    Orch->>JMS: Direct-Execute (handoff, no agent turn): Submit Ansible/Helm job (is_periodic: false)
     JMS-->>Orch: Return { jobId, jobUrl }
     Orch->>MySQL: INSERT delivery_executions (status = RUNNING)
     Orch->>GitLab: Post job link & transition session -> IDLE (release lease)
@@ -59,9 +59,9 @@ sequenceDiagram
     JMS-->>Poller: Terminal result (SUCCESS or FAILED + sanitized outputSummary)
     Poller->>MySQL: Atomic completeExecution() (prevents duplicate wake-ups across Pods)
     Poller->>Orch: Wake Hub Issue Session with job result summary
-    Orch->>Claude: New Ephemeral Turn: run jms_shell() readback & health check
+    Orch->>Agent: New Ephemeral Turn: run jms_shell() readback & health check
     Poller->>MySQL: acknowledgeCallback()
-    Claude->>GitLab: Report verified evidence -> detent_close_issue() (requires latest execution == SUCCESS)
+    Agent->>GitLab: Report verified evidence -> detent_close_issue() (requires latest execution == SUCCESS)
 ```
 
 ### 2.2 Multi-Layer Security & Permission Decision Tree

@@ -8,7 +8,7 @@ function allowedPath(root: string, target: string, write: boolean) {
   if (!write) return true;
   const parts = rel.toLowerCase().split(path.sep);
   return !isHubScopePath(rel) &&
-    !parts.some(part => ['.git', '.claude', '.mcp.json'].includes(part));
+    !parts.some(part => ['.git', '.agent', '.mcp.json'].includes(part));
 }
 
 export async function contained(root: string, value: unknown, write: boolean, cwd = root) {

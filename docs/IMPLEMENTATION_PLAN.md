@@ -29,7 +29,7 @@
 
 ### 1.1 目标与约束
 - 将根目录改造为 **npm workspaces Monorepo**（`"workspaces": ["packages/*"]`）。
-- 现有 `src/` 和 `tests/` 无损迁入 `packages/core/`（包名 `@detent/core`），对外通过 `packages/core/src/index.ts` 导出干净的公共 API（同时保留独立启动入口 `packages/core/src/server.ts`）。
+- 现有 `src/` 和 `tests/` 无损迁入 `packages/core/`（包名 `@detent/core`），对外通过 `packages/core/src/index.ts` 导出干净的公共 API。
 - 新建 `packages/delivery/`（包名 `@detent/delivery`，依赖 `"@detent/core": "*"`），作为受治理 AI 变更交付中枢的服务入口。
 - **架构红线**：`packages/core` 内严禁出现 `jumpserver`、`ansible` 等任何业务概念或对 `packages/delivery` 的反向依赖。
 
@@ -55,7 +55,7 @@
 - 根目录执行 `npm run check`（`typecheck` + `knip` + 两个包全量 `vitest`）和 `npm run build` 零错误通过。
 - 原有 25 项测试 100% 绿灯，且新增扩展机制单测覆盖 `readonly` / `always_approve` / `guard` 拦截 / `resumeSession` / `disableBash`。
 
-Stage 1 已实现。两包通过 `@detent/core` 公共入口装配，CI 在根目录检查、构建后，使用 Node.js 导入两个包的构建产物。
+Stage 1 已实现。当前 Core 通过 `AgentRunner` 接收运行器，SDK 子进程与模型代理由独立的适配包提供。CI 依次构建 Core、适配包和 Delivery，并验证三个包的 ESM 导出。旧会话的运行器 ID 在启动时迁移至 `agent_session_id`。
 
 ---
 
@@ -85,7 +85,7 @@ ALTER TABLE session_merge_requests
 
 ### 2.2 Stage 2 验收标准（DoD）
 - 单元测试验证 `markMergeRequestMerged` 幂等性（同一 `merge` 事件重投两次只唤醒一次）。
-- 集成测试覆盖：`Issue Plan 批准 -> 跨库提 Ansible MR -> 投递 MR merge Webhook -> 自动更新 MR 状态并 --resume 同一 Claude Session`。
+- 集成测试覆盖：`Issue Plan 批准 -> 跨库提 Ansible MR -> 投递 MR merge Webhook -> 自动更新 MR 状态并 --resume 同一 Agent Session`。
 
 ---
 
@@ -161,8 +161,8 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 | 阶段 | 阶段目标 | 核心交付物 | 核心验收标准 |
 | :--- | :--- | :--- | :--- |
-| **Stage 8** | **Issue 自动闭环机制（`DONE` / `claude::done` + `detent_close_issue` + `close_policy` + 硬守卫）** | • `SessionStatus` 新增 `'DONE'` 与 `claude::done` 标签；`GitLabClient` 新增 `closeIssue`<br/>• `HubWorkflow` 支持 `close_policy: manual \| auto \| approve`（默认 `manual`）<br/>• `SessionOrchestrator` 集成 `detent_close_issue` 延迟关闭与关单硬守卫；`DetentExtensions.resolveTurnProfile` 返回的 `TurnProfile` 支持 `closePolicy` 与 `canCloseIssue`<br/>• `@detent/delivery` 注入执行记录终态守卫、MR 合并跳过 `DONE` 会话；标准模板更新 `close_policy: auto` 与终止条件；`scripts/bootstrap.ts` 补齐 `claude::done` 标签 | 1. 单测覆盖：`manual`/`auto`/`approve`、Plan 阶段禁关、未合并 MR 禁关、未决流水线订阅禁关、待审项禁关、未成功执行记录禁关、轮次报错不关单、只读巡检使用 SDK `default` 模式且工作区保持只读，关单前先归档 Worktree 再刷新最终评论，关闭后置 `DONE`<br/>2. `packages/core` 零业务污染<br/>3. `npm run check && npm run build` 全绿 |
-| **Stage 9** | **真实服务栈 SOP 验收** | 通过 `scripts/e2e/stack.ts` 和 `scripts/e2e/run-e2e.ts`，复用 `gitlab-driver.ts` 与 `live-gitlab.ts` 操作真实 GitLab | 先用 `npm run e2e:up` 启动环境，再用 `npm run e2e` 构建并验证巡检、代码交付、发版、环境变更、热修复和关单审批，最后用 `npm run e2e:down` 拆除环境。完成的 Issue 在 GitLab 为 `closed` 且带有 `claude::done`，对应 MySQL 会话为 `DONE`。 |
+| **Stage 8** | **Issue 自动闭环机制（`DONE` / `detent::done` + `detent_close_issue` + `close_policy` + 硬守卫）** | • `SessionStatus` 新增 `'DONE'` 与 `detent::done` 标签；`GitLabClient` 新增 `closeIssue`<br/>• `HubWorkflow` 支持 `close_policy: manual \| auto \| approve`（默认 `manual`）<br/>• `SessionOrchestrator` 集成 `detent_close_issue` 延迟关闭与关单硬守卫；`DetentExtensions.resolveTurnProfile` 返回的 `TurnProfile` 支持 `closePolicy` 与 `canCloseIssue`<br/>• `@detent/delivery` 注入执行记录终态守卫、MR 合并跳过 `DONE` 会话；标准模板更新 `close_policy: auto` 与终止条件；`scripts/bootstrap.ts` 补齐 `detent::done` 标签 | 1. 单测覆盖：`manual`/`auto`/`approve`、Plan 阶段禁关、未合并 MR 禁关、未决流水线订阅禁关、待审项禁关、未成功执行记录禁关、轮次报错不关单、只读巡检使用 SDK `default` 模式且工作区保持只读，关单前先归档 Worktree 再刷新最终评论，关闭后置 `DONE`<br/>2. `packages/core` 零业务污染<br/>3. `npm run check && npm run build` 全绿 |
+| **Stage 9** | **真实服务栈 SOP 验收** | 通过 `scripts/e2e/stack.ts` 和 `scripts/e2e/run-e2e.ts`，复用 `gitlab-driver.ts` 与 `live-gitlab.ts` 操作真实 GitLab | 先用 `npm run e2e:up` 启动环境，再用 `npm run e2e` 构建并验证巡检、代码交付、发版、环境变更、热修复和关单审批，最后用 `npm run e2e:down` 拆除环境。完成的 Issue 在 GitLab 为 `closed` 且带有 `detent::done`，对应 MySQL 会话为 `DONE`。 |
 
 ### Jev 风控验收
 
@@ -184,7 +184,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 ## Stage 12 · 真实 GitLab 的 MR 端到端验收
 
-- 在真实服务栈上验证以下 MR 场景。Issue 创建的双 MR 自动分配给 Bot，行内修复在源分支生成提交并回复原讨论串。两次人工合并后检查两个 MR 会话的 `DONE`，以及 Hub Issue 的关闭状态和 `claude::done`。
+- 在真实服务栈上验证以下 MR 场景。Issue 创建的双 MR 自动分配给 Bot，行内修复在源分支生成提交并回复原讨论串。两次人工合并后检查两个 MR 会话的 `DONE`，以及 Hub Issue 的关闭状态和 `detent::done`。
 - 外部 MR 通过单次提及和后续分配分别触发。通过 GitLab 触发 Bot 用户的失败流水线，检查任务日志、独立修复、Hub Issue 评论不变、在线策略从 `notify` 切换到 `run`，以及 PostToolUse 消费轮中指示并影响提交。仓库部署失败应生成带来源信息的 Hub 告警 Issue。
 - CI 和部署场景使用 GitLab 实际投递的 Webhook。质量门禁为 `npm run check`、`npm run build` 与 `git diff --check`。
 - V6 新增 `MR_MAX_AUTO_FIX_ATTEMPTS`、`WATCHDOG_INTERVAL_MS` 和 `WATCHDOG_MAX_RECOVERIES`。默认值、范围和 MySQL 8.0 升级 SQL 见[设计文档](DESIGN.md#v6-mysql-upgrade)。
@@ -200,7 +200,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 - `gitlab-onboarding` 根据 `DETENT_PUBLIC_URL` 和服务端 Webhook 密钥启用。验收只读检查、整组 Maintainer 门槛、生产审批、幂等更新及凭证隔离。
 - 接入验收从引导首页、群组发现与欢迎工单开始，验证 Developer 无法批准、SRE 批准后新项目的签名 Webhook 能实际启动 MR Worker。在测试环境中通过 `npm run e2e` 验收接入流程。
 
-交互验收覆盖未开通能力零 Claude 调用、就绪场景的简短澄清、Issue 与 MR 的直接回答、生产审批拒绝提示去重与外部人员静默，以及状态、帮助和脱敏的业务执行记录。
+交互验收覆盖未开通能力零 Agent 调用、就绪场景的简短澄清、Issue 与 MR 的直接回答、生产审批拒绝提示去重与外部人员静默，以及状态、帮助和脱敏的业务执行记录。
 
 ## Stage 15 · Hub 能力与密钥
 
@@ -229,11 +229,11 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 - `coding_auto` 在方案批准后开放。
 - `always_approve` 要求单次工具审批，生产工具额外校验生产审批人。
 
-模型代理在父进程脱敏并认证请求，向上游发送 Messages 和 token 计数请求前，将模型名统一为配置的 `CLAUDE_MODEL`。验收时核对 Messages 请求的模型名。Kafka 场景通过同一会话的工具轨迹、审批记录、MR 和源分支文件验收。
+模型代理在父进程脱敏并认证请求，向上游发送 Messages 和 token 计数请求前，仅在配置 `AGENT_MODEL` 时覆盖请求中的模型名。验收时核对 Messages 请求的模型名。Kafka 场景通过同一会话的工具轨迹、审批记录、MR 和源分支文件验收。
 
 ## Stage 18 · 批量巡检与异步任务
 
-每轮 Claude 通过带令牌认证的回环 HTTP MCP 调用工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。通过 `jms_list_assets` 查询资产，向 `jms_shell` 传入 `commands` 数组完成批量巡检。生产审批通过后，`jms_job` 异步提交任务并返回链接，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。统一工单与生产变更场景还需验证跨 Pod 恢复、超过 30 秒的工具调用和失败任务拒绝关单。
+每轮 Agent 通过带令牌认证的回环 HTTP MCP 调用工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。通过 `jms_list_assets` 查询资产，向 `jms_shell` 传入 `commands` 数组完成批量巡检。生产审批通过后，`jms_job` 异步提交任务并返回链接，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。统一工单与生产变更场景还需验证跨 Pod 恢复、超过 30 秒的工具调用和失败任务拒绝关单。
 
 ## Stage 19 · 减少审批恢复轮次与 GitLab 交互升级
 

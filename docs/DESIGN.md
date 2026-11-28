@@ -1,17 +1,17 @@
-# Detent：双包分层架构与“受治理 AI 变更交付中枢”设计文档
+# Detent：分层架构与“受治理 AI 变更交付中枢”设计文档
 
 Detent 的名称来自飞机油门杆上点火前的机械止动槽。受治理 AI 变更交付中枢将这一原则落实为执行门禁：生产任务只有在目标 MR 已合并、合并版本校验通过且执行审批获准后才会下发。
 
 > [!IMPORTANT]
-> **总体定位**：本项目采用 **双包分层架构（`@detent/core` + `@detent/delivery`）**，并在 V3 演进为 **“硬安全边界由代码兜底 + 软交付流程由 Hub 仓库 SOP 驱动 + 运维能力包可空可插拔”**：
-> 1. **`@detent/core`（通用基础架构包）**：将配置的 GitLab CE v18.3.0 **工作区仓库（Workspace Hub Repo）** 打造为 100% 无状态、多项目、纯增量 MySQL 持久化的 Claude Code 会话中枢（Hub Issue 与目标 MR 各自拥有独立 Claude Code Session，解耦 `0..N` 个跨项目 Worktree 与 `0..N` 个 MR，支持双层审批、Hub SOP 加载、可空能力包预检与通用 GitLab Release 工具）。**保持零业务耦合，可独立复用或开源。**
+> **总体定位**：本项目采用 **由 Core、运行时适配包和 Delivery 组成的分层架构**，并在 V3 演进为 **“硬安全边界由代码兜底 + 软交付流程由 Hub 仓库 SOP 驱动 + 运维能力包可空可插拔”**：
+> 1. **`@detent/core`（通用基础架构包）**：将配置的 GitLab CE v18.3.0 **工作区仓库（Workspace Hub Repo）** 打造为 100% 无状态、多项目、纯增量 MySQL 持久化的 Agent 会话中枢（Hub Issue 与目标 MR 各自拥有独立 Agent Session，解耦 `0..N` 个跨项目 Worktree 与 `0..N` 个 MR，支持双层审批、Hub SOP 加载、可空能力包预检与通用 GitLab Release 工具）。**保持零业务耦合，可独立复用或开源。**
 > 2. **`@detent/delivery`（受治理 AI 变更交付中枢拓展模块）**：基于 `@detent/core` 的标准扩展点构建，将 JumpServer + Ansible 封装为**可选/可空能力包（`jumpserver`）**，并随 Hub 模板预置开箱即用的标准交付 SOP（`release` / `env-change` / `code-delivery` / `audit`）。客户可直接编辑 Hub 仓库 Markdown 定制流程，无需 JumpServer 也可独立运行发版与代码交付，或接入自有执行 MCP。
 
 ---
 
-## 一、 双包分层架构与模块职责边界
+## 一、 分层架构与模块职责边界
 
-### 1.1 为什么拆分为两个独立 Module（同仓 Monorepo）？
+### 1.1 工作区包的职责与依赖
 
 ```text
 detent/
@@ -21,7 +21,8 @@ detent/
 │   │   ├── package.json
 │   │   ├── src/
 │   │   └── tests/
-│   └── delivery/                      # @detent/delivery（生产变更交付拓展包，依赖 @detent/core）
+│   ├── claude-code-bridge/            # @detent/claude-code-bridge（SDK 子进程与模型代理）
+│   └── delivery/                      # @detent/delivery（生产变更交付拓展包，装配 Core 与默认运行器）
 │       ├── package.json
 │       ├── src/
 │       └── tests/
@@ -35,7 +36,8 @@ detent/
 
 | 模块 | 职责定位 | 核心包含内容 | 边界红线 |
 | :--- | :--- | :--- | :--- |
-| **`@detent/core`** | 通用 GitLab Issue × Claude Code 无状态会话运行时 | • Webhook 网关（验签、防自环、内存队列）<br/>• MySQL 纯增量 `session_messages` 与分布式租约锁<br/>• 无状态 `/tmp` 沙箱（浅克隆 + `uncommitted_diff`）<br/>• 单评论节流流式渲染（`NoteStreamer`）<br/>• Claude SDK 运行器、通用双层审批引擎与基础 GitLab 工具<br/>• 4 个标准业务扩展钩子 | **绝不引入任何业务系统依赖**（不得出现 JumpServer、Ansible、特定 CMDB 等业务词汇或逻辑） |
+| **`@detent/core`** | 通用 GitLab Issue × Agent 无状态会话运行时 | • Webhook 网关（验签、防自环、内存队列）<br/>• MySQL 纯增量 `session_messages` 与分布式租约锁<br/>• 无状态 `/tmp` 沙箱（浅克隆 + `uncommitted_diff`）<br/>• 单评论节流流式渲染（`NoteStreamer`）<br/>• `AgentRunner` 接口、通用双层审批引擎与基础 GitLab 工具<br/>• 4 个标准业务扩展钩子 | **绝不引入任何业务系统依赖**（不得出现 JumpServer、Ansible、特定 CMDB 等业务词汇或逻辑） |
+| **`@detent/claude-code-bridge`** | 默认运行器 | 启动 SDK 子进程，将 Hub 的 `AGENT.md` 加入系统提示，在父进程认证模型请求 | 仅使用 Core 公共 API |
 | **`@detent/delivery`** | 面向生产交付与基础设施变更的受治理 AI 变更中枢 | • **JumpServer 适配器**（单 AccessKey、父进程工具门禁）<br/>• **合规硬守卫（Policy Guards）**：强制校验目标 Ansible MR 已 `merged` 且 SHA 一致；禁止直连 SSH/Ansible<br/>• **GitOps 续跑联动**：监听目标仓库 `merge_request (merge)` 事件自动唤醒原 Issue Session<br/>• **Hub SOP 与工具权限**（环境变更、配置发布、只读排查等）与变更执行审计表 | 所有通用会话、沙箱、MySQL 增量消息与评论渲染均复用 `@detent/core`，不重复造轮子 |
 
 ---
@@ -45,7 +47,7 @@ detent/
 ```mermaid
 flowchart TD
     subgraph GitLab["GitLab CE v18.3.0"]
-        Hub_Repo["工作区仓库 (Workspace Hub Repo)<br/>Issues = 交付工单 / Claude Sessions<br/>存放 CLAUDE.md、Agent 定义与 Skills"]
+        Hub_Repo["工作区仓库 (Workspace Hub Repo)<br/>Issues = 交付工单 / Agent Sessions<br/>存放 AGENT.md、Agent 定义与 Skills"]
         Target_Repos["业务配置与 Ansible 脚本仓库群<br/>(ansible-infra / k8s-config / app-repo...)<br/>承载代码版本 / 人工 Review & Merge / Pipelines"]
         GL_Webhook["Webhooks<br/>(Hub Issue/Note/Emoji + 目标库 MR/Note/Emoji/Pipeline/Deployment)"]
         GL_API["GitLab REST API v4"]
@@ -123,7 +125,7 @@ Delivery 共享同一实例。只读巡检可在静态白名单外评估诊断�
 
 为了保持 `@detent/core` 极度紧凑、不引入重型插件框架，仅定义以下 **4 个强类型接口**：
 
-应用通过 `createDetentApp(config, { tools, resolveTurnProfile, hooks, matchWebhookEvent, onInitSchema, onReady, renderStatusExtra })` 装配扩展。各项均可省略，单独启动 Core 使用 `packages/core/src/server.ts`。Core 建立基础表后调用 `onInitSchema(pool)` 初始化业务表，Bot 身份就绪后调用扩展的 `onReady`。Delivery 在该钩子中启动任务扫描，并返回停服时等待扫描结束的清理函数。
+应用通过 `createDetentApp(config, { runner, tools, resolveTurnProfile, hooks, matchWebhookEvent, onInitSchema, onReady, renderStatusExtra })` 装配扩展。`runner` 为必填的 `AgentRunner`，其他扩展均可省略。`npm start` 使用适配包启动独立服务，Delivery 也允许调用方传入自己的运行器。Core 建立基础表后调用 `onInitSchema(pool)` 初始化业务表，Bot 身份就绪后调用扩展的 `onReady`。Delivery 在该钩子中启动任务扫描，并返回停服时等待扫描结束的清理函数。
 
 #### 扩展点 1：自定义工具与治理级别注册（`DetentExtensionTool`）
 ```ts
@@ -188,7 +190,7 @@ export interface TurnProfile {
   extraSystemPrompt?: string;
   /** 本次会话允许启用的扩展工具白名单（按 Agent 角色最小权限裁剪） */
   enabledExtensionTools?: string[];
-  /** 是否禁用 Claude 内置 Bash 工具（例如高敏感交付 Agent 禁止直接执行任意 Shell） */
+  /** 是否禁用 Agent 内置 Bash 工具（例如高敏感交付 Agent 禁止直接执行任意 Shell） */
   disableBash?: boolean;
   /** 自定义审批人权限校验（例如生产变更要求 Maintainer 或指定 SRE 用户名单） */
   canApprove?: (params: { projectId: number; userId: number; username: string; approvalType: ApprovalType; toolName: string; toolInput?: Record<string, unknown> }) => Promise<boolean>;
@@ -244,14 +246,14 @@ sequenceDiagram
         opt 首次记录合并
             Detent->>GL_Hub: 发布合并通知并说明待审批或自动续跑
             opt 当前无需等待审批
-                Detent->>Detent: 用 default 权限模式恢复同一 Claude Session
+                Detent->>Detent: 用 default 权限模式恢复同一 Agent Session
             end
         end
     end
 
     rect rgb(255, 235, 238)
         Note over Ops,JMS_Job: 阶段 6：第三道门禁(执行前硬校验 + 人工审批) -> JumpServer 任务中心执行 & 只读验收
-        Detent->>Detent: Claude 调用 jms_job -> Policy Guard 硬校验 MR !205 必须已 merged 且 SHA 一致
+        Detent->>Detent: Agent 调用 jms_job -> Policy Guard 硬校验 MR !205 必须已 merged 且 SHA 一致
         Detent->>GL_Hub: 弹出【生产变更执行审批卡片】(展示资产组 / 已合并 MR SHA / Playbook 路径)
         Ops->>GL_Hub: 运维负责人点 👍 或回复 /approve 放行执行
         Detent->>JMS_Job: 调用 JumpServer 任务中心 API 执行已合入的 Ansible Playbook
@@ -297,7 +299,7 @@ Stage 3 通过 `createDeliveryApp(config, options)` 装配。Hub 配置服务地
 
 ## 四、 MySQL 8.0 数据模型增量演进
 
-会话使用七张 Core 表和一张 Delivery 审计表。交付审计关联会话、MR 与批准的工具执行。
+会话使用七张 Core 表和一张 Delivery 审计表。`issue_sessions.agent_session_id` 标识运行器会话。初始化程序原地重命名旧列，原会话 ID、消息序号和历史均可继续使用。交付审计关联会话、MR 与批准的工具执行。
 
 ```mermaid
 erDiagram
@@ -362,7 +364,7 @@ erDiagram
 
 | 层次 | 承载位置 | 职责边界 | 变更方式 |
 | :--- | :--- | :--- | :--- |
-| **Layer 3：软交付流程（SOP）** | **GitLab Hub 仓库**（`CLAUDE.md`、`agents/<id>/AGENT.md`、`.gitlab/issue_templates/*.md`） | 分支/Tag 策略、前后置检查清单、MR 编排步骤、回滚与报告格式、自定义新流程（如 `agents/hotfix/AGENT.md`） | 客户直接编辑 Hub 仓库 Markdown 并合并到受保护默认分支，**下一轮立即生效、零发版、自带 Git Review 审计** |
+| **Layer 3：软交付流程（SOP）** | **GitLab Hub 仓库**（`AGENT.md`、`agents/<id>/AGENT.md`、`.gitlab/issue_templates/*.md`） | 分支/Tag 策略、前后置检查清单、MR 编排步骤、回滚与报告格式、自定义新流程（如 `agents/hotfix/AGENT.md`） | 客户直接编辑 Hub 仓库 Markdown 并合并到受保护默认分支，**下一轮立即生效、零发版、自带 Git Review 审计** |
 | **Layer 2：可空能力包（Capability Packs）** | `@detent/core`（`gitlab-release`）+ `@detent/delivery`（`jumpserver`）+ 用户扩展（`capabilities`） | 封装外部系统原子工具及其**工具级硬守卫**；**所有非基础能力均可空**，未配置即不注册，不向未启用客户暴露无关提示词 | 通过环境变量按需开启，或通过 `DetentCapabilityPack` 接入自有工具 |
 | **Layer 1：硬治理底座** | `@detent/core` 编排器与 `PermissionGate` | 无状态 Pod、MySQL 增量持久化、Plan 门禁、`always_approve` 审批卡、RBAC 审批人校验、能力/SOP 缺失预检与 Issue 提示、Hub 治理文件写保护 | 平台代码保障，**不可被 Markdown SOP 弱化或绕过** |
 
@@ -382,7 +384,7 @@ erDiagram
 
 `skills/env-topology/SKILL.md` 定义每个环境的配置文件、资产、审批交接及 `promotion_gate`。发布先记录稳定 Tag，再按环境分别修改配置、离线验证、提 MR、由负责人合并、部署和核验。需要跨仓验收时由该文件指定 gate；失败后停止晋级，沿同一套动作回退故障环境并保留工单。独立的日常运维也复用此流程。
 
-模型代理在父进程脱敏并认证请求，向上游发送 Messages 和 token 计数请求前，将模型名统一为配置的 `CLAUDE_MODEL`。
+模型代理在父进程脱敏并认证请求，向上游发送 Messages 和 token 计数请求前，仅在配置 `AGENT_MODEL` 时覆盖请求中的模型名。
 
 ## 六、 V4 架构演进：Issue 自动闭环终止条件与真实服务栈 SOP 验收
 
@@ -392,11 +394,11 @@ erDiagram
 
 V4 通过 **3 层组合机制** 实现安全可控的 Issue 闭环：
 
-1. **新增状态与标签**：`SessionStatus` 新增 `'DONE'`，对应 GitLab 状态标签 `claude::done`（清晰区分等待中的 `claude::idle` 与已闭环的 `claude::done`；人工手动关闭 Issue 同样同步为 `DONE` / `claude::done`）。
+1. **新增状态与标签**：`SessionStatus` 新增 `'DONE'`，对应 GitLab 状态标签 `detent::done`（清晰区分等待中的 `detent::idle` 与已闭环的 `detent::done`；人工手动关闭 Issue 同样同步为 `DONE` / `detent::done`）。
 2. **Hub `agents/<id>/AGENT.md` 声明关闭策略（`close_policy`）**：
-   - `close_policy: manual`（未声明时的默认保守策略）：不向 Claude 暴露关单工具，只能由人工手动关闭 Issue。
-   - `close_policy: auto`：向 Claude 暴露 `detent_close_issue({ summary })`；满足代码硬守卫后，在**本轮末尾原子收口关闭**。
-   - `close_policy: approve`：向 Claude 暴露 `detent_close_issue({ summary })` 且治理策略为 `always_approve`；通过代码硬守卫后弹出【工单闭环关闭审批】卡，需人工点 👍 或 `/approve` 才在轮次末尾关闭。
+   - `close_policy: manual`（未声明时的默认保守策略）：不向 Agent 暴露关单工具，只能由人工手动关闭 Issue。
+   - `close_policy: auto`：向 Agent 暴露 `detent_close_issue({ summary })`；满足代码硬守卫后，在**本轮末尾原子收口关闭**。
+   - `close_policy: approve`：向 Agent 暴露 `detent_close_issue({ summary })` 且治理策略为 `always_approve`；通过代码硬守卫后弹出【工单闭环关闭审批】卡，需人工点 👍 或 `/approve` 才在轮次末尾关闭。
    - 4 套内置标准 SOP（`audit`、`release`、`env-change`、`code-delivery`）默认配置 `close_policy: auto`，并在 SOP 正文写明各自的业务终止条件；用户可直接改为 `approve` 或 `manual`。
 3. **代码层硬守卫与轮次末尾延迟原子关闭**：
    - **`detent_close_issue` 硬守卫（不可被 LLM 幻觉绕过）**：
@@ -405,12 +407,12 @@ V4 通过 **3 层组合机制** 实现安全可控的 Issue 闭环：
      3. 当前会话在 `session_merge_requests` 中只要还有任意一条 `mr_state === 'opened'` 的未合并 MR，严禁关单（防止刚提 MR 就误关）；
      4. 存在 PENDING 流水线订阅时须等回调，复核通过才能关单。
      5. 支持扩展钩子 `canCloseIssue({ session, repo })`：`@detent/delivery` 校验若本会话存在 `delivery_executions` 记录且最新一条状态非 `SUCCESS`，严禁关单。
-   - **延迟原子收口**：`detent_close_issue` 在轮次中仅记录待关闭请求；只有本轮 Claude 正常结束且未抛错时，编排器按序完成 **增量落库 transcript → 保存工作区检查点 → 复核关单守卫 → 归档全部活跃 Worktree → 刷新最终评论 → 调用 GitLab `closeIssue`（`state_event: 'close'`）→ 状态置为 `DONE` 并打上 `claude::done`**。Bot 自身关闭触发的 `issue (close)` Webhook 被 `isBotUser` 自动忽略，零自环；人工后续在 GitLab 点 Reopen 并发表评论可无缝恢复会话。
+   - **延迟原子收口**：`detent_close_issue` 在轮次中仅记录待关闭请求；只有本轮 Agent 正常结束且未抛错时，编排器按序完成 **增量落库 transcript → 保存工作区检查点 → 复核关单守卫 → 归档全部活跃 Worktree → 刷新最终评论 → 调用 GitLab `closeIssue`（`state_event: 'close'`）→ 状态置为 `DONE` 并打上 `detent::done`**。Bot 自身关闭触发的 `issue (close)` Webhook 被 `isBotUser` 自动忽略，零自环；人工后续在 GitLab 点 Reopen 并发表评论可无缝恢复会话。
    - **已闭环会话防误唤醒**：`@detent/delivery` 的 MR 合并处理器对已处于 `DONE` 的会话记录合并信息但不再自动拉起新轮次。
 
 ### 6.2 真实服务栈 SOP 验收
 
-真实栈提供 `npm run e2e:up`（启动环境）、`npm run e2e`（构建并运行 SOP 场景）和 `npm run e2e:down`（拆除环境）。测试通过真实 GitLab API 创建 Issue、审批与合并 MR，由项目 Webhook 驱动 Delivery 和 Claude Code。关单后核对 GitLab 的 `closed`、`claude::done` 与 MySQL 的 `DONE`、Worktree 归档记录。涉及生产执行时，再对照已审批的 MR SHA、JumpServer 任务结果和交付审计记录。
+真实栈提供 `npm run e2e:up`（启动环境）、`npm run e2e`（构建并运行 SOP 场景）和 `npm run e2e:down`（拆除环境）。测试通过真实 GitLab API 创建 Issue、审批与合并 MR，由项目 Webhook 驱动 Delivery 和 Agent。关单后核对 GitLab 的 `closed`、`detent::done` 与 MySQL 的 `DONE`、Worktree 归档记录。涉及生产执行时，再对照已审批的 MR SHA、JumpServer 任务结果和交付审计记录。
 
 ---
 
@@ -439,7 +441,7 @@ V4 通过 **3 层组合机制** 实现安全可控的 Issue 闭环：
 
 Agent 通过 `requires: [harbor-sync]` 启用本包，工具以 `<包前缀>__<工具名>` 注册到 Detent 回环 HTTP MCP。上例中 `harbor-sync__check_image_exists` 可在 Plan 调用，未指定策略的 `harbor-sync__sync_image` 默认 `always_approve`，在 Coding 阶段通过工具审批后才调用远端。`toolPolicies` 可覆盖 `defaultPolicy`，工具仍通过既有门禁。缺失凭证、初始化失败或工具名冲突会禁用对应能力包，经 `setupHint` 提供引导。
 
-请求头在服务端展开。代理在工具元数据、审批卡片、工具结果和错误返回前脱敏，外部凭证不传给 Claude Code。Delivery 重读当前 Agent 验证工具仍启用，并对 `approverTier: prod` 包的工具执行生产审批权限校验，即使 SOP 指定 `approver_tier: standard`。Plan 保持普通项目审批权限。示例 `image-sync` 默认 `requires: []`，可通过 GitOps 清单 MR 与 CI 完成同步，也可配置此能力包。[镜像同步 Agent](../examples/hub-workspace/agents/image-sync/AGENT.md)
+请求头在服务端展开。代理在工具元数据、审批卡片、工具结果和错误返回前脱敏，外部凭证不传给 Agent。Delivery 重读当前 Agent 验证工具仍启用，并对 `approverTier: prod` 包的工具执行生产审批权限校验，即使 SOP 指定 `approver_tier: standard`。Plan 保持普通项目审批权限。示例 `image-sync` 默认 `requires: []`，可通过 GitOps 清单 MR 与 CI 完成同步，也可配置此能力包。[镜像同步 Agent](../examples/hub-workspace/agents/image-sync/AGENT.md)
 
 ### 集成验收
 
@@ -523,11 +525,11 @@ Issue 和 MR 的 NoteStreamer 按调用 ID 在折叠轨迹中逐步更新内置�
 
 ## Stage 13–14 · 安装、帮助与仓库接入
 
-`Dockerfile` 构建双包服务，`docker-compose.yml` 运行 MySQL 与 Delivery。按 `INSTALL.md` 运行 bootstrap，可按群组（含子群组）发现目标，或通过 `--welcome-issue` 在空 Hub 发布 Bot 自己的欢迎工单。管理员模式先准备 Bot PAT，再创建或打开 Hub，并在该项目授予 `@detent-bot` Owner（50）。仅用 Bot PAT 时校验 Hub 有效成员权限至少为 Maintainer（40）。Hub 文件、标签、Webhook 和可选欢迎工单均由 Bot PAT 写入。新 Hub 直接采用模板 README，已有文件在重跑时保留。目标业务项目和群组授予 Developer（30），保留已有的更高权限。
+`Dockerfile` 构建三个工作区包，`docker-compose.yml` 运行 MySQL 与 Delivery。按 `INSTALL.md` 运行 bootstrap，可按群组（含子群组）发现目标，或通过 `--welcome-issue` 在空 Hub 发布 Bot 自己的欢迎工单。管理员模式先准备 Bot PAT，再创建或打开 Hub，并在该项目授予 `@detent-bot` Owner（50）。仅用 Bot PAT 时校验 Hub 有效成员权限至少为 Maintainer（40）。Hub 文件、标签、Webhook 和可选欢迎工单均由 Bot PAT 写入。新 Hub 直接采用模板 README，已有文件在重跑时保留。目标业务项目和群组授予 Developer（30），保留已有的更高权限。
 
 Hub Issue 的 `/help` 在成员检查后从默认分支加载 Agent，按当前能力包显示就绪状态。MR 的帮助接受 Bot 指派或显式提及，沿原讨论串回复。两者均无模型调用、租约或会话写入。首条 MR 工作评论用持久化的 active_note_id 区分首次接管与后续轮次。
 
-`agents/onboarding/AGENT.md` 请求 `gitlab-onboarding`。只读工具按项目或群组查询 Bot 有效权限，在有管理权限时核验目标事件。写工具先验证全部目标均达到 Maintainer，再由生产审批人审核范围、回调地址及事件。执行时重读目标和权限，以同一 URL 更新或创建 Webhook。服务端从 `DETENT_PUBLIC_URL` 生成回调地址，只在 GitLab API 请求中使用 Webhook 密钥。Claude 通过单轮回环连接调用 Messages API，由父进程添加上游认证头。
+`agents/onboarding/AGENT.md` 请求 `gitlab-onboarding`。只读工具按项目或群组查询 Bot 有效权限，在有管理权限时核验目标事件。写工具先验证全部目标均达到 Maintainer，再由生产审批人审核范围、回调地址及事件。执行时重读目标和权限，以同一 URL 更新或创建 Webhook。服务端从 `DETENT_PUBLIC_URL` 生成回调地址，只在 GitLab API 请求中使用 Webhook 密钥。Agent 通过单轮回环连接调用 Messages API，由父进程添加上游认证头。
 
 
 Issue 的 `/help` 按当前 Hub 定义列出场景、标签和就绪状态。Issue 与 MR 的 `/status` 显示中文状态和下一步操作。`WAITING_TOOL` 下的普通回复绑定当前 `ASK_USER` 审批记录，校验身份后在新进程中恢复。其他工具仍需审批卡决定。审批解析器与 canApprove 接收待审类型、工具名及存储的 toolInput；已移出流程的操作无法通过更高权限放行。生产审批拒绝提示先核验普通成员权限，进程内按审批单和用户去重，最多保留 1024 条记录。

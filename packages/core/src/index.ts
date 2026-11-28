@@ -1,13 +1,19 @@
 export { loadHubCapabilities, resolveSecretRef, resolveSecretTemplate, resolveHubMcpCapabilities,
   type HubCapabilitiesDocument, type HubCapabilityEntry } from './workflows/hub-capabilities.js';
 export { createDetentApp } from './app.js';
+export type { AgentRunner, TurnInput } from './agent/runner.js';
+export { ColdHold, ToolDenied, type PermissionDecision } from './agent/permission-gate.js';
+export { openMcpTransport, type McpCallContext, type McpTool } from './agent/mcp-transport.js';
+export { ToolTrace } from './agent/tool-trace.js';
+export { formatInboxMessages } from './orchestrator/turn-runtime.js';
+export { schemas, toolDescriptions, type ToolName } from './workspace/mcp-tools.js';
 export { defineExtensionTool } from './extensions.js';
 export {
   connectMcpCapabilityPack, jsonSchemaToZodShape, loadMcpCapabilitiesFile, loadMcpCapabilityPacks,
   parseMcpCapabilitiesConfig, type McpCapabilityConfig,
 } from './extensions/mcp-bridge.js';
 export { loadConfig, type AppConfig } from './config.js';
-export { formatHttpError, logError } from './gitlab/redact.js';
+export { configuredSecrets, formatHttpError, logError, scrubJson } from './gitlab/redact.js';
 export { GitLabClient, redactGitUrl, type IssueNote, type MergeRequestDiscussion, type MergeRequestNote } from './gitlab/client.js';
 export { createGitLabOnboardingCapability, createGitLabOnboardingTools, type OnboardingGitLab } from './workspace/onboarding-tools.js';
 export { createGitLabReleaseTools, createGitLabReleaseCapability, type ReleaseGitLab } from './workspace/release-tools.js';
@@ -16,7 +22,7 @@ export {
   parseHubAgentMarkdown, parseHubSkillMarkdown, loadHubAgents, matchHubAgent, resolveHubAgentCapabilities, renderAgentSystemPrompt,
   type HubAgent, type HubSkill,
 } from './workflows/hub-agents.js';
-export { escapeTableCell as escapeMarkdownCell, neutralizeQuickActions, renderApprovalCard } from './gitlab/note-streamer.js';
+export { escapeTableCell as escapeMarkdownCell, neutralizeQuickActions, renderApprovalCard, type ToolStep } from './gitlab/note-streamer.js';
 export { createWebhookApp, normalizeGitLabEvent } from './gitlab/webhook.js';
 export { SessionOrchestrator, SessionBusy } from './orchestrator/session-orchestrator.js';
 export { recordMergedMr, type DetentRepository } from './db/repository.js';

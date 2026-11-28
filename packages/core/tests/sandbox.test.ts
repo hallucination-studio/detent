@@ -26,7 +26,7 @@ it('restores two projects and binary, staged and untracked changes in another po
     const [t] = await repo.listActiveWorktrees(session.id);
     const dir = await host.projectDir(first, t.directoryName);
     await writeFile(path.join(dir, 'tracked'), 'modified');
-    await git(['add', 'tracked'], dir, first.claudeHome);
+    await git(['add', 'tracked'], dir, first.agentHome);
     const binary = Buffer.from([0, 1, 0, 255]);
     await writeFile(path.join(dir, 'binary'), binary);
     await host.checkpointAndDestroySandbox(first, session.id);
@@ -38,7 +38,7 @@ it('restores two projects and binary, staged and untracked changes in another po
     const restored = await podB.projectDir(next, t.directoryName);
     expect(await readFile(path.join(restored, 'tracked'), 'utf8')).toBe('modified');
     expect(await readFile(path.join(restored, 'binary'))).toEqual(binary);
-    expect(await readFile(path.join(next.workspaceRoot, 'CLAUDE.md'), 'utf8')).toBe('hub rules');
+    expect(await readFile(path.join(next.workspaceRoot, 'AGENT.md'), 'utf8')).toBe('hub rules');
     const nextTools = new WorkspaceTools(podB, next, session.id);
     await nextTools.invoke('detent_close_worktree', { directory_name: t.directoryName });
     expect(await repo.listActiveWorktrees(session.id)).toHaveLength(1);
@@ -81,7 +81,7 @@ it.each([
   const coding = new WorkspaceTools(host, sandbox, session.id);
   await expect(coding.invoke('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'change' }))
     .rejects.toThrow('禁止直接推送到基线分支 ' + branch);
-  expect((await git(['status', '--porcelain'], dir, sandbox.claudeHome)).trimEnd()).toBe(' M tracked');
+  expect((await git(['status', '--porcelain'], dir, sandbox.agentHome)).trimEnd()).toBe(' M tracked');
   expect((await git(['rev-parse', 'refs/heads/' + branch], remote, root)).trim()).toBe(tree.lastCommitSha);
 });
 
@@ -90,7 +90,7 @@ it('projects only shared conventions from the configured Hub into MR workspaces'
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const gitlab = await bareProjects(root);
   const seed = path.join(root, 'seed');
-  for (const dir of ['skills/shared', 'agents/local', '.claude']) {
+  for (const dir of ['skills/shared', 'agents/local', '.agent']) {
     await mkdir(path.join(seed, dir), { recursive: true });
     await writeFile(path.join(seed, dir, 'guide.md'), dir);
   }
@@ -103,8 +103,8 @@ it('projects only shared conventions from the configured Hub into MR workspaces'
   const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns'), GITLAB_HUB_PROJECT_ID: '3' });
   const host = new EphemeralSandbox(config, repo, gitlab);
   const sandbox = await host.prepareTurnSandbox(mr);
-  expect((await readdir(sandbox.workspaceRoot)).sort()).toEqual(['CLAUDE.md', 'projects', 'skills']);
-  expect(await readFile(path.join(sandbox.workspaceRoot, 'CLAUDE.md'), 'utf8')).toBe('hub rules');
+  expect((await readdir(sandbox.workspaceRoot)).sort()).toEqual(['AGENT.md', 'projects', 'skills']);
+  expect(await readFile(path.join(sandbox.workspaceRoot, 'AGENT.md'), 'utf8')).toBe('hub rules');
   expect(await readdir(path.join(sandbox.workspaceRoot, 'skills/shared'))).toEqual(['guide.md']);
   expect(await readFile(path.join(sandbox.workspaceRoot, 'skills/shared/guide.md'), 'utf8')).toBe('skills/shared');
   await host.destroy(sandbox);

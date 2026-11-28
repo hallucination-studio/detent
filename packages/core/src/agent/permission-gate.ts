@@ -1,6 +1,5 @@
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
-import type { PermissionResult } from '@anthropic-ai/claude-code';
 import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
 import type { AnyDetentExtensionTool, DetentCapabilityPack, ExtensionToolContext, SessionLifecycleHooks, TurnProfile } from '../extensions.js';
@@ -16,8 +15,9 @@ import type { SessionChannel } from '../orchestrator/channel.js';
 import { resolveApproval } from '../orchestrator/lifecycle.js';
 
 type Input = Record<string, unknown>;
-type GateResult = PermissionResult & { approvalId?: string };
-const deny = (message: string): PermissionResult => ({ behavior: 'deny', message });
+export type PermissionDecision = { behavior: 'allow'; updatedInput: Input } | { behavior: 'deny'; message: string };
+type GateResult = PermissionDecision & { approvalId?: string };
+const deny = (message: string): PermissionDecision => ({ behavior: 'deny', message });
 export class ToolDenied extends Error {}
 export class ColdHold extends Error {
   constructor(readonly approval: ApprovalRequestRow) {
@@ -116,7 +116,7 @@ export class PermissionGate {
     const argumentsJson = JSON.stringify(input);
     if (this.secrets.some(secret => argumentsJson.includes(JSON.stringify(secret).slice(1, -1))))
       return deny('工具参数中含有服务端凭证，请移除后再试。');
-    const allow: PermissionResult = { behavior: 'allow', updatedInput: input };
+    const allow: PermissionDecision = { behavior: 'allow', updatedInput: input };
     const extension = this.extensionTools.get(name);
     if (extension) {
       const closeApproval = extension.name === 'detent_close_issue' && this.ctx.profile?.closePolicy === 'approve';

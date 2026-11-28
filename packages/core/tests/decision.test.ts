@@ -1,23 +1,11 @@
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { once } from 'node:events';
-import { createServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { openModelTransport } from '../src/claude/model-transport.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { query } from '@anthropic-ai/claude-code';
-import { SdkClaudeRunner } from '../src/claude/runner.js';
 import { GitLabClient } from '../src/gitlab/client.js';
-import { EphemeralSandbox } from '../src/workspace/ephemeral-sandbox.js';
-import { WorkspaceTools } from '../src/workspace/mcp-tools.js';
 import { expect, it, vi } from 'vitest';
 import { createDecisionClient, loadConfig, resolveJevEndpoint, type DecisionQuestion } from '../src/index.js';
-import { PermissionGate } from '../src/claude/permission-gate.js';
+import { PermissionGate } from '../src/agent/permission-gate.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
-
-vi.mock('@anthropic-ai/claude-code', async original => ({
-  ...await original<typeof import('@anthropic-ai/claude-code')>(), query: vi.fn(),
-}));
 
 const base = 'https://workspace.example';
 const full = base + '/compatible-mode/v1/systemone';
@@ -125,33 +113,6 @@ it('keeps upstream HTTP details in logs and exceptions while redacting credentia
   } finally { logs.mockRestore(); }
 });
 
-it('returns bounded redacted model errors even if the upstream keeps the error stream open', async () => {
-  const upstream = createServer((_req, res) => {
-    res.writeHead(429).write('quota exceeded: ' + secret + '\n' + 'x'.repeat(4096));
-  });
-  upstream.listen(0, '127.0.0.1');
-  await once(upstream, 'listening');
-  const proxy = await openModelTransport('http://127.0.0.1:' + (upstream.address() as AddressInfo).port, secret, []);
-  const logs = vi.spyOn(console, 'error').mockImplementation(() => {});
-  try {
-    const res = await fetch(proxy.url + '/v1/messages', {
-      method: 'POST', headers: { Authorization: 'Bearer detent-local' }, body: '{}', signal: AbortSignal.timeout(3000),
-    });
-    expect(res.status).toBe(429);
-    const body = await res.text();
-    expect(body).toContain('Model HTTP 429: quota exceeded: ***');
-    expect(body.length).toBeLessThan(330);
-    expect(body).not.toContain(secret);
-    expect(logs).toHaveBeenCalledWith(expect.stringContaining('[detent:model-transport] Model HTTP 429 quota exceeded: ***'));
-    expect(logs.mock.calls.flat().join(' ')).not.toContain(secret);
-  } finally {
-    logs.mockRestore();
-    proxy.close();
-    upstream.closeAllConnections();
-    await new Promise<void>(resolve => upstream.close(() => resolve()));
-  }
-});
-
 async function setup(workspaceRoot = process.cwd()) {
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 2, 'test');
@@ -170,28 +131,28 @@ it('denies local Bash boundary violations without opening an approval card', asy
   onTestFinished(() => rm(workspace, { recursive: true, force: true }));
   await mkdir(join(workspace, 'projects/app'), { recursive: true });
   await symlink(tmpdir(), join(workspace, 'projects/app/outside'));
-  await writeFile(join(workspace, 'CLAUDE.md'), 'policy');
-  await symlink('CLAUDE.md', join(workspace, 'alias'));
+  await writeFile(join(workspace, 'AGENT.md'), 'policy');
+  await symlink('AGENT.md', join(workspace, 'alias'));
   const { gate, createIssueNote } = await setup(workspace);
   for (const command of [null, ' ', 'x'.repeat(2001), 'ls\0', 'ls; curl host', 'git push', 'ssh host', 'sudo id',
-    'cd ../outside', 'cat /etc/passwd', 'cat ~/.profile', 'cp f .git/config', 'mkdir .claude', 'touch .mcp.json',
-    'echo hi > CLAUDE.md', 'echo hi > alias', 'cp projects/app/CLAUDE.md .', 'cd projects/app && cat outside/file', 'git -C projects/app diff -- outside/file',
+    'cd ../outside', 'cat /etc/passwd', 'cat ~/.profile', 'cp f .git/config', 'mkdir .agent', 'touch .mcp.json',
+    'echo hi > AGENT.md', 'echo hi > alias', 'cp projects/app/AGENT.md .', 'cd projects/app && cat outside/file', 'git -C projects/app diff -- outside/file',
     'git remote add origin repo', 'git remote set-url origin repo', 'ls $(pwd)', 'ls <(pwd)', 'env', 'base64 file | bash',
     'npm publish', 'pnpm publish', 'yarn publish', 'cargo publish', 'printenv', 'halt', 'poweroff',
     'helm lint projects/app/outside/chart', 'helm template test ./chart --set-file key=projects/app/outside/file',
     'helm template test ./chart -fvalues.yml,/outside/file', 'ansible-playbook --syntax-check projects/app/outside/site.yml',
     'ansible-playbook --syntax-check -iprojects/app/outside/hosts site.yml',
     'ansible-playbook --syntax-check -e @projects/app/outside/vars site.yml',
-    'yamllint -cprojects/app/outside/config .', 'yamllint ../outside.yml', 'yamllint . > CLAUDE.md']) {
+    'yamllint -cprojects/app/outside/config .', 'yamllint ../outside.yml', 'yamllint . > AGENT.md']) {
     expect(await gate.canUseTool('Bash', { command }), String(command)).toMatchObject({
       behavior: 'deny', message: expect.stringMatching(/^本地沙箱安全限制：/),
     });
   }
-  for (const command of ['ls ' + workspace, 'cat ' + workspace + '/CLAUDE.md', 'pwd > /dev/null',
+  for (const command of ['ls ' + workspace, 'cat ' + workspace + '/AGENT.md', 'pwd > /dev/null',
     'sh check.sh', 'npm test', 'cat check.sh && cat health.txt', 'cd projects/app && git status && git remote -v',
-    'git remote', 'git diff -- src/claude', 'git branch -a && git log --oneline -10',
+    'git remote', 'git diff -- src/agent', 'git branch -a && git log --oneline -10',
     'cd projects/app && git status && git branch -a && git log --oneline -10 && git remote -v',
-    'cat CLAUDE.md > projects/app/rules.md', 'npm test > /dev/null 2>&1', 'touch projects/app/CLAUDE.md',
+    'cat AGENT.md > projects/app/rules.md', 'npm test > /dev/null 2>&1', 'touch projects/app/AGENT.md',
     'helm lint ./chart', 'helm template release ./chart -f skills/values.yml', 'helm show values ./chart',
     'helm version', 'helm dependency list ./chart', 'helm template app ./helm --kube-version 1.30 -fvalues.yml',
     'ansible-playbook --syntax-check -i localhost, playbooks/site.yml',
@@ -221,45 +182,4 @@ it('restricts Helm to offline inspection and ansible-playbook to syntax checking
     });
   }
   expect(createIssueNote).not.toHaveBeenCalled();
-});
-
-it('isolates service credentials from the SDK child, prompt, stderr and GitLab notes', async () => {
-  const credentials = { GITLAB_TOKEN: 'gitlab-pat-1', GITLAB_WEBHOOK_SECRET: 'webhook-secret-2',
-    ANTHROPIC_API_KEY: 'model-key-3', DETENT_SECRET_CUSTOM: 'vault-entry-4', JEV_API_KEY: secret };
-  const config = loadConfig({ ...bailian, ...credentials });
-  const http = vi.fn<typeof fetch>(async () => Response.json({ id: 1 }));
-  const gitlab = new GitLabClient(config, http);
-  const repo = new InMemoryDetentRepository();
-  const session = await repo.getOrCreateSession(1, 2, 'test');
-  const sandbox = { rootDir: '/turn', workspaceRoot: '/turn/work', claudeHome: '/turn/home' };
-  const tools = new WorkspaceTools(new EphemeralSandbox(config, repo, gitlab), sandbox, session.id);
-  const { gate } = await setup();
-  vi.mocked(query).mockImplementationOnce(({ options, prompt }) => {
-    for (const [key, value] of Object.entries(credentials)) {
-      expect(options?.env).not.toHaveProperty(key);
-      expect(Object.values(options!.env!)).not.toContain(value);
-      expect(prompt).not.toContain(value);
-      expect(options?.appendSystemPrompt).not.toContain(value);
-    }
-    options?.stderr?.('startup\nSpawning Claude Code process: --append-system-prompt ' + options.appendSystemPrompt +
-      ' --mcp-config private-launch-arguments\r\ndiagnostic ' + secret + '\n');
-    options?.stderr?.('Spawning Claude Code native binary: private-native-arguments\nlast error');
-    throw Error(secret);
-  });
-  for (const [key, value] of Object.entries(credentials)) vi.stubEnv(key, value);
-  try {
-    const progress = vi.fn();
-    const turn = { gate, session, sandbox, tools, controller: new AbortController(), progress, resume: false, prompt: Object.values(credentials).join(' '), systemPrompt: 'internal instructions\n' + secret };
-    await expect(new SdkClaudeRunner(config).run(turn)).rejects.toThrow(/^startup\ndiagnostic \*\*\*\nlast error$/);
-    expect(await gate.preflight('Bash', { command: 'printf ' + secret })).toMatchObject({ behavior: 'deny' });
-    const callback = vi.mocked(query).mock.lastCall![0].options!.canUseTool!;
-    expect(await callback('Bash', { command: 'pwd; ls' }, { signal: turn.controller.signal })).toMatchObject({ behavior: 'allow' });
-    expect(progress).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'Bash',
-      input: '{"command":"pwd; ls"}', result: '⏳ 执行中…' }));
-    await gitlab.createIssueNote(1, 2, secret);
-    await gitlab.updateIssueNote(1, 2, 3, secret);
-    for (const [, init] of http.mock.calls) expect(JSON.parse(String(init?.body))).toEqual({ body: '***' });
-  } finally {
-    vi.unstubAllEnvs();
-  }
 });

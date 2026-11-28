@@ -74,15 +74,15 @@ export class WorkspaceTools {
     if (this.lockedWorktree && (this.lockedWorktree.directoryName !== t.directoryName || this.lockedWorktree.branchName !== t.branchName))
       throw Error('Push is restricted to the MR worktree');
     const dir = await host.projectDir(s, t.directoryName);
-    if (this.lockedWorktree && (await git(['branch', '--show-current'], dir, s.claudeHome)).trim() !== t.branchName)
+    if (this.lockedWorktree && (await git(['branch', '--show-current'], dir, s.agentHome)).trim() !== t.branchName)
       throw Error('Push is restricted to the MR source branch');
-    await git(['add', '-A', '--', '.'], dir, s.claudeHome);
-    if ((await git(['diff', '--cached', '--name-only'], dir, s.claudeHome)).trim() ||
+    await git(['add', '-A', '--', '.'], dir, s.agentHome);
+    if ((await git(['diff', '--cached', '--name-only'], dir, s.agentHome)).trim() ||
         await fs.stat(dir + '/.git/MERGE_HEAD').then(() => true, () => false))
-      await git(['commit', '-m', message], dir, s.claudeHome);
-    const sha = (await git(['rev-parse', 'HEAD'], dir, s.claudeHome)).trim();
+      await git(['commit', '-m', message], dir, s.agentHome);
+    const sha = (await git(['rev-parse', 'HEAD'], dir, s.agentHome)).trim();
     await host.remote(s, dir, t.repoHttpUrl, ['push', t.repoHttpUrl, 'HEAD:refs/heads/' + t.branchName]);
-    await git(['update-ref', 'refs/remotes/origin/' + t.branchName, sha], dir, s.claudeHome);
+    await git(['update-ref', 'refs/remotes/origin/' + t.branchName, sha], dir, s.agentHome);
     s.mrMergeParent = undefined;
     await host.repo.updateWorktreeCheckpoint(t.id, sha, null);
     return sha;

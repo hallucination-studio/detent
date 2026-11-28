@@ -67,7 +67,7 @@ it('clears messages and restarts sequencing only for the reset session', async (
   const first = { seq: 1, messageUuid: null, messageType: 'user', rawJsonLine: '{"old":true}' };
   for (const sessionId of [id, other.id]) await repo.appendIncrementalMessages(sessionId, [first]);
   await repo.resetTranscript(id);
-  expect(await repo.getSession(id)).toMatchObject({ lastMessageSeq: 0, claudeSessionId: null });
+  expect(await repo.getSession(id)).toMatchObject({ lastMessageSeq: 0, agentSessionId: null });
   expect(await repo.getSessionMessages(id)).toEqual([]);
   await repo.appendIncrementalMessages(id, [{ ...first, rawJsonLine: '{"new":true}' }]);
   expect((await repo.getSessionMessages(id))[0].rawJsonLine).toBe('{"new":true}');
@@ -167,6 +167,32 @@ it('consumes and resolves locked rows transactionally, with durable, bounded inb
   } finally {
     await pool.end();
   }
+});
+
+it('renames the legacy session ID once across concurrent starts and restarts', async () => {
+  const pool = createMySqlPool(loadConfig({}));
+  let field = 'legacy_session_id';
+  const query = vi.spyOn(pool, 'query').mockImplementation(async (sql, args) => {
+    const statement = String(sql);
+    if (statement === 'SHOW COLUMNS FROM issue_sessions')
+      return [[{ Field: field, Type: 'varchar(128)' }, { Field: 'last_message_seq' },
+        { Field: 'external_session_id', Type: 'varchar(128)' }] as RowDataPacket[], []];
+    if (statement === "SHOW COLUMNS FROM issue_sessions WHERE Field='agent_session_id'")
+      return [field === 'agent_session_id' ? [{ Field: field } as RowDataPacket] : [], []];
+    if (statement === 'ALTER TABLE issue_sessions RENAME COLUMN ?? TO agent_session_id') {
+      if (field === 'agent_session_id') throw Error('Column already renamed');
+      expect(args).toEqual([field]);
+      field = 'agent_session_id';
+    }
+    return [[], []];
+  });
+  try {
+    await Promise.all([initMySqlSchema(pool), initMySqlSchema(pool)]);
+    expect(field).toBe('agent_session_id');
+    query.mockClear();
+    await initMySqlSchema(pool);
+    expect(query.mock.calls.some(([sql]) => String(sql).startsWith('ALTER'))).toBe(false);
+  } finally { await pool.end(); }
 });
 
 it('upgrades the legacy resource key in one ALTER and skips it on subsequent starts', async () => {

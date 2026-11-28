@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { createAgentRunner } from '@detent/claude-code-bridge';
 import { releaseSettings, resolveJumpServerSettings } from './hub-config.js';
 import {
   createDecisionClient, createDetentApp, createGitLabOnboardingCapability, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities,
@@ -82,6 +83,7 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
   const capabilities = [...packs.values()];
   return createDetentApp(config, {
     ...extensions, capabilities, decisionClient: decision,
+    runner: extensions.runner ?? createAgentRunner(config),
     async resolveCapabilities(ctx) {
       const dynamic: DetentCapabilityPack[] = [];
       for (const [name, entry] of Object.entries(ctx.document.entries)) {

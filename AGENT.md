@@ -1,20 +1,20 @@
 # AGENT.md — Detent 架构准则与 AI 开发指南
 
-本文档面向参与 Detent 项目开发与维护的 AI Coding Agents（如 ChatGPT、Codex、Claude Code、Antigravity 等）及研发工程师。在修改本项目代码前，**必须先完整阅读本文档、[docs/DESIGN.md](docs/DESIGN.md) 与 [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)**。
+本文档面向参与 Detent 项目开发与维护的 AI Coding Agents及研发工程师。在修改本项目代码前，**必须先完整阅读本文档、[docs/DESIGN.md](docs/DESIGN.md) 与 [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)**。
 
 ---
 
 ## 一、 不可违背的 7 条核心架构红线（Architectural Invariants）
 
-1. **双包单向分层隔离（`@detent/core` 零业务污染）**
-   - 项目演进为双包 Monorepo：`packages/core`（`@detent/core` 通用无状态基础架构包）与 `packages/delivery`（`@detent/delivery` 受治理 AI 变更交付中枢）。
+1. **工作区包单向分层隔离（`@detent/core` 零业务污染）**
+   - `@detent/core` 定义 `AgentRunner` 接口并编排会话。`@detent/claude-code-bridge` 通过 Core 公共入口实现运行器，持有 SDK 子进程和模型代理。`@detent/delivery` 装配 Core 和默认运行器。
    - **严禁 `packages/core` 依赖 `packages/delivery`，严禁在 `packages/core` 内出现 JumpServer、Ansible、特定 CMDB 等具体交付业务代码或字段**；所有业务能力必须通过 Core 暴露的 4 个扩展点（`DetentExtensionTool`、`resumeSession`、`TurnProfileResolver`、`SessionLifecycleHooks`）装配。
-2. **`1 个工作区仓库 Issue = 1 个 Claude Code Session`，彻底解耦 Worktree 与 MR（`1 : 0..N`）**
+2. **`1 个工作区仓库 Issue = 1 个 Agent Session`，彻底解耦 Worktree 与 MR（`1 : 0..N`）**
    - 严禁在 `issue_sessions` 主表中写死单一的 `branch_name`、`worktree_path` 或 `mr_iid`。
    - 一个 Issue Session 在生命周期内可以跨任意多个 GitLab 业务项目创建 `0..N` 个 Worktree（`session_worktrees`）以及提交 `0..N` 个 Merge Request（`session_merge_requests`）。
 3. **Pod 必须 100% 无状态（Stateless Pod，零本地持久化磁盘依赖）**
    - 单轮对话只能使用临时沙箱目录（`${EPHEMERAL_ROOT}/turn-<uuid>`），并在 `finally` 中强制 `rm -rf` 销毁。
-   - **生命周期铁律**：`抢占 MySQL 租约锁 -> 水合 .jsonl 与浅克隆活跃分支(+应用 uncommitted_diff) -> 执行 Claude -> 新增消息与 git diff 增量刷回 MySQL -> 销毁临时沙箱 -> 释放租约锁`。
+   - **生命周期铁律**：`抢占 MySQL 租约锁 -> 水合 .jsonl 与浅克隆活跃分支(+应用 uncommitted_diff) -> 执行 Agent -> 新增消息与 git diff 增量刷回 MySQL -> 销毁临时沙箱 -> 释放租约锁`。
 4. **MySQL 会话消息必须纯增量写入（Append-Only Incremental Messages）**
    - 严禁在主表存取并覆写整份 `.jsonl` 大字段；必须通过 `session_messages` 表按 `(session_id, seq)` 做批量 `INSERT IGNORE` 追加。
    - 严禁对普通只读 `SELECT` 套 `SELECT ... FOR UPDATE` 事务锁，严禁引入 MySQL 高频空转轮询表，租约心跳上限不低于 15s。
@@ -30,7 +30,7 @@
 
 ---
 
-Stage 1 的装配入口为 `createDetentApp(config, extensions)`。工具按每轮 profile 的白名单注册到 MCP。审批按待审记录的类型、工具名和原始工具入参检查权限，外部续跑与 Issue 指令共用租约和临时沙箱。
+Core 的装配入口为 `createDetentApp(config, { runner, ...extensions })`，调用方必须提供运行器。启动时自动将旧会话标识列更名为 `agent_session_id`，保留历史消息与续跑游标。工具按每轮 profile 的白名单注册到 MCP。审批按待审记录的类型、工具名和原始工具入参检查权限，外部续跑与 Issue 指令共用租约和临时沙箱。
 
 扩展使用 `defineExtensionTool` 注册不同 Schema 的工具。`always_approve` 放行后，执行前的 `guard` 与 `execute` 从本次调用的 `ctx.approvalId` 取得审批单 ID。轮次和审批共用 `resolveTurnProfile({ session, repo, gitlab })`，可按 Issue 标签选择策略。审批时以 purpose=approval 传入待审记录的 toolInput，并向 canApprove 传递同一份入参。`matchWebhookEvent` 同步返回队列键和处理函数，由 WebhookQueue 调度。业务表通过 `onInitSchema(pool)` 在 Core 建表后复用同一连接池初始化。
 
@@ -48,7 +48,7 @@ Stage 3 的只读和自动工具在 `preflight` 执行守卫。生产任务在�
 
 `jms_job` 与 `detent_create_release` 的待审单仅能在当前流程非只读且显式启用该工具时获批。发布能力的 `approver_tier` 缺省为 `prod`，显式配置为 `standard` 后服务 Owner 可批准打 Tag。JumpServer 配置 `environments` 时，发卡与执行前都须验证环境已定义且全部目标资产命中该环境。投票时重读 Hub、实时核验资产归属与黑名单。未指定 owner 时，仅在明确的 standard 非生产环境通过全部检查后允许普通成员批准。缺少配置或无法核验均按 prod 审批。`approver_tier: prod` 流程对所有工具审批要求生产权限，建仓、自助接入与 prod 外部能力同样保持生产审批。方案审批沿用普通项目权限。生产审批要求 `DELIVERY_PROD_APPROVERS` 名单加项目成员门槛，或在名单为空时满足 `DELIVERY_PROD_MIN_ACCESS_LEVEL`（默认 40）。
 
-`delivery_executions` 通过 `onInitSchema(pool)` 在 Core 表之后、调用方建表之前初始化。所有权、执行状态和审批单关联均以仓储为准，审批卡渲染也从仓储读取 MR。禁止 Delivery 另建池或在 Pod 内缓存业务状态。结果查询更新审计，`renderStatusExtra` 将当前会话的执行记录加入 `/status`。环境变量全集与 Hub 规范见 [.env.example](.env.example) 和 [工作区示例](examples/hub-workspace/CLAUDE.md)。
+`delivery_executions` 通过 `onInitSchema(pool)` 在 Core 表之后、调用方建表之前初始化。所有权、执行状态和审批单关联均以仓储为准，审批卡渲染也从仓储读取 MR。禁止 Delivery 另建池或在 Pod 内缓存业务状态。结果查询更新审计，`renderStatusExtra` 将当前会话的执行记录加入 `/status`。环境变量全集与 Hub 规范见 [.env.example](.env.example) 和 [工作区示例](examples/hub-workspace/AGENT.md)。
 
 环境负责人以 Hub `jumpserver.environments.<env>.owner` 为准。人类负责人须同时具备项目审批权限，发卡、投票和执行均实时核对目标资产与黑名单。非生产环境由 Bot 负责时，可按 MR 当前 SHA 合并本会话的非生产文件改动，并在原卡点 👍 后复用批准直执。生产名称和生产审批等级均禁止 Bot 负责。
 
@@ -58,9 +58,9 @@ Delivery 在进程内按连接配置和凭证指纹复用最多 16 个 HTTP 客�
 
 ### V4 工单闭环（Stage 8）
 
-Hub SOP 的 `close_policy` 默认 `manual`。`auto` 和 `approve` 启用每轮的 `detent_close_issue`，其中 `approve` 按流程审批人等级发卡。readonly 角色使用 SDK default 模式，禁用 Edit/Write，在 disableBash 时禁用 Bash；PermissionGate 与 WorkspaceTools 始终强制工作区只读。关单工具仅登记本轮请求。编排器在轮次成功、transcript 与工作区已保存后复核方案、待审单、未合并 MR、仍为 PENDING 的流水线订阅和 `TurnProfile.canCloseIssue`，先归档 Worktree，再刷新最终评论，随后关闭 Issue 并同步 `DONE` / `claude::done`。Delivery 要求最新执行记录为 `SUCCESS`。人工关单同样归档并进入 `DONE`。
+Hub SOP 的 `close_policy` 默认 `manual`。`auto` 和 `approve` 启用每轮的 `detent_close_issue`，其中 `approve` 按流程审批人等级发卡。readonly 角色使用 SDK default 模式，禁用 Edit/Write，在 disableBash 时禁用 Bash；PermissionGate 与 WorkspaceTools 始终强制工作区只读。关单工具仅登记本轮请求。编排器在轮次成功、transcript 与工作区已保存后复核方案、待审单、未合并 MR、仍为 PENDING 的流水线订阅和 `TurnProfile.canCloseIssue`，先归档 Worktree，再刷新最终评论，随后关闭 Issue 并同步 `DONE` / `detent::done`。Delivery 要求最新执行记录为 `SUCCESS`。人工关单同样归档并进入 `DONE`。
 
-每轮 Claude 通过带令牌认证的回环 HTTP MCP 调用工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。默认由恢复轮次按审批单原参数调用工具一次。声明 `directExecuteOnApproval` 的工具由服务端在会话租约内重新读取能力与流程，核验审批权限、工具白名单、Schema 与实时 guard，再以空 workspaceRoot 执行。异步工具用 `handoff` 回到 IDLE 并消费已到达的收件箱消息，同步工具用 `resume` 将脱敏结果送入下一轮。两种方式均消费同一张审批单。同步成功后继续实施已批准的步骤，遇到评审、审批或已登记的回调时交接。通过 `jms_list_assets` 查询资产，向 `jms_shell` 传入 `commands` 数组完成批量巡检。生产执行以 `jms_job` 返回的任务 ID 与链接确认提交，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。
+每轮 Agent 通过带令牌认证的回环 HTTP MCP 调用工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。默认由恢复轮次按审批单原参数调用工具一次。声明 `directExecuteOnApproval` 的工具由服务端在会话租约内重新读取能力与流程，核验审批权限、工具白名单、Schema 与实时 guard，再以空 workspaceRoot 执行。异步工具用 `handoff` 回到 IDLE 并消费已到达的收件箱消息，同步工具用 `resume` 将脱敏结果送入下一轮。两种方式均消费同一张审批单。同步成功后继续实施已批准的步骤，遇到评审、审批或已登记的回调时交接。通过 `jms_list_assets` 查询资产，向 `jms_shell` 传入 `commands` 数组完成批量巡检。生产执行以 `jms_job` 返回的任务 ID 与链接确认提交，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。
 
 ### Stage 9 真实服务栈 SOP E2E
 
@@ -68,7 +68,7 @@ Hub SOP 的 `close_policy` 默认 `manual`。`auto` 和 `approve` 启用每轮�
 
 ### Jev 命令风控
 
-Core 持有通用 System One 客户端（百炼 Decision Model API、TypeSafe、custom）和沙箱 Bash 门禁。先硬拦截，再走静态规则，其余可评估命令通过分类、无副作用概率和影响分联合判断。评估失败一律收紧权限，编码转人工，只读或 Plan 拒绝。Delivery 通过 `DetentExtensions.decisionClient` 共享实例，仅为只读巡检扩展命令判断。密钥禁止进入 Claude 环境、日志和 Issue 评论。方案、生产执行、发版及 `close_policy: approve` 始终由人按权限审批。
+Core 持有通用 System One 客户端（百炼 Decision Model API、TypeSafe、custom）和沙箱 Bash 门禁。先硬拦截，再走静态规则，其余可评估命令通过分类、无副作用概率和影响分联合判断。评估失败一律收紧权限，编码转人工，只读或 Plan 拒绝。Delivery 通过 `DetentExtensions.decisionClient` 共享实例，仅为只读巡检扩展命令判断。密钥禁止进入 Agent 环境、日志和 Issue 评论。方案、生产执行、发版及 `close_policy: approve` 始终由人按权限审批。
 
 ### Stage 17 统一工程会话
 
@@ -82,7 +82,7 @@ Core 持有通用 System One 客户端（百炼 Decision Model API、TypeSafe、
 - `coding_auto` 在方案批准后开放。
 - `always_approve` 要求单次工具审批，生产工具额外校验生产审批人。
 
-模型代理在父进程脱敏并认证请求，向上游发送 Messages 和 token 计数请求前，将模型名统一为配置的 `CLAUDE_MODEL`。
+模型代理在父进程脱敏并认证请求，向上游发送 Messages 和 token 计数请求前，仅在配置 `AGENT_MODEL` 时覆盖请求中的模型名。
 
 服务端通过 `DETENT_MCP_CAPABILITIES_FILE` 加载 Streamable HTTP 能力包，由 Agent 的 `requires` 选用。代理工具默认 `always_approve`，由既有 Plan 与工具门禁治理。认证信息由服务端解析，代理对工具元数据、审批卡、调用结果和错误脱敏。Delivery 对 `approverTier: prod` 包的工具审批强制校验生产权限，SOP 的 `approver_tier: standard` 无法降级。
 

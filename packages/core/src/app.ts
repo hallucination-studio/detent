@@ -7,7 +7,6 @@ import { MySqlDetentRepository } from './db/repository.js';
 import { GitLabClient, redactGitUrl } from './gitlab/client.js';
 import { createWebhookApp, dispatchWebhook } from './gitlab/webhook.js';
 import { WebhookQueue } from './gitlab/webhook-queue.js';
-import { SdkClaudeRunner } from './claude/runner.js';
 import { SessionOrchestrator } from './orchestrator/session-orchestrator.js';
 import { loadMcpCapabilitiesFile, loadMcpCapabilityPacks } from './extensions/mcp-bridge.js';
 import { MergeRequestOrchestrator } from './orchestrator/mr-orchestrator.js';
@@ -19,12 +18,13 @@ import { normalizeHubValue } from './workflows/hub-frontmatter.js';
 export function createDetentApp(config: AppConfig, extensions: DetentExtensions = {}): FastifyInstance {
   if (!config.gitlabWebhookSecret) throw Error('GITLAB_WEBHOOK_SECRET is required');
   if (config.leaseTtlSeconds < 1) throw Error('Invalid lease duration');
+  const { runner } = extensions;
+  if (!runner) throw Error('AgentRunner is required');
   const pool = createMySqlPool(config);
   const client = new GitLabClient(config);
   const repo = new MySqlDetentRepository(pool);
   const capabilities = [...(extensions.capabilities ?? [])];
   const decision = extensions.decisionClient ?? createDecisionClient(config);
-  const runner = new SdkClaudeRunner(config);
   const orchestrator = new SessionOrchestrator(config, repo, client, runner, { ...extensions, capabilities });
   const report = (error: unknown) =>
     console.error(redactGitUrl(error instanceof Error ? error.message : String(error), configuredSecrets(config)));

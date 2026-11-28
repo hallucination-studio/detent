@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest';
 import {
   defineExtensionTool, SessionOrchestrator, type DetentCapabilityPack, type TurnProfileResolver,
 } from '@detent/core';
-import type { TurnInput } from '../../core/src/claude/runner.js';
+import type { TurnInput } from '../../core/src/agent/runner.js';
 import { dispatchWebhook } from '../../core/src/gitlab/webhook.js';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { createDeliveryTurnProfileResolver, createJumpServerTools, loadDeliveryConfig } from '../src/index.js';

@@ -1,96 +1,16 @@
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { query, type Options } from '@anthropic-ai/claude-code';
 import { createDetentApp } from '../src/app.js';
 import * as mysql from '../src/db/mysql.js';
 import { MySqlDetentRepository } from '../src/db/repository.js';
 import { GitLabClient } from '../src/gitlab/client.js';
 import { loadConfig } from '../src/config.js';
-import { SdkClaudeRunner, type TurnInput } from '../src/claude/runner.js';
 import { SessionOrchestrator } from '../src/orchestrator/session-orchestrator.js';
-import { StopTurn } from '../src/orchestrator/turn-runtime.js';
 import { Watchdog } from '../src/orchestrator/watchdog.js';
-import { bareProjects } from './bare-projects.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
-
-vi.mock('@anthropic-ai/claude-code', async original => {
-  const sdk = await original<typeof import('@anthropic-ai/claude-code')>();
-  return { ...sdk, query: vi.fn(({ options }: { options: Options }) => (async function* () {
-    yield { type: 'result', subtype: 'success', session_id: options.extraArgs!['session-id'], result: 'ok' };
-  })()) };
-});
-
-async function setup(root: string) {
-  const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns'), JEV_API_KEY: 'private-key' });
-  const repo = new InMemoryDetentRepository();
-  const gitlab = { ...await bareProjects(root), createIssueNote: vi.fn(async () => ({ id: 3 })),
-    updateIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn(), getIssue: vi.fn(), hasApprovalPermission: vi.fn() };
-  const run = vi.fn<((t: TurnInput) => Promise<string>)>().mockResolvedValue('done');
-  const pod = new SessionOrchestrator(config, repo, gitlab, { run });
-  const other = new SessionOrchestrator({ ...config, podId: 'other' }, repo, gitlab, { run });
-  return { config, repo, gitlab, run, pod, other };
-}
-
-it('delivers busy comments through PostToolUse and starts a final follow-up under the same lease', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'detent-inbox-'));
-  try {
-    const { config, repo, run, pod, other } = await setup(root);
-    const s = await repo.getOrCreateSession(1, 5, 'review');
-    const note = (id: string, comment: string) => other.handleUserIntent(1, 5, { type: 'PROMPT', userId: 1, username: 'dev', comment }, id);
-    const sdk = new SdkClaudeRunner(config);
-    const owners: (string | null)[] = [];
-    let hotOutput: unknown;
-    let emptyOutput: unknown;
-    run.mockImplementation(async t => {
-      owners.push((await repo.getSession(s.id))!.lockedByPod);
-      if (owners.length === 1) {
-        await Promise.all([note('hot', 'private-key'), note('hot', 'duplicate')]);
-        await sdk.run(t);
-        const hook = vi.mocked(query).mock.lastCall![0].options!.hooks!.PostToolUse![0].hooks[0];
-        const input = { hook_event_name: 'PostToolUse' as const, cwd: t.sandbox.workspaceRoot, transcript_path: '',
-          session_id: t.session.claudeSessionId!, tool_name: 'Read', tool_input: {}, tool_response: 'ok' };
-        hotOutput = await hook(input, undefined, { signal: t.controller.signal });
-        emptyOutput = await hook(input, undefined, { signal: t.controller.signal });
-        await note('late', 'last private-key');
-      }
-      return 'finished';
-    });
-    await pod.resumeSession(s.id, 'go', { permissionMode: 'default' });
-    expect(hotOutput).toEqual({ hookSpecificOutput: { hookEventName: 'PostToolUse', additionalContext: '@dev: ***' } });
-    expect(emptyOutput).toEqual({});
-    expect(run.mock.calls.map(([t]) => t.prompt)).toEqual(['go', '@dev: last ***']);
-    expect(owners).toEqual([expect.any(String), owners[0]]);
-    expect(await repo.getSession(s.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
-    expect(await readdir(config.ephemeralRoot)).toEqual([]);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-it('keeps the SDK transport open for in-flight control replies when a turn is interrupted', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'detent-interrupt-'));
-  try {
-    const { config, repo, run, pod } = await setup(root);
-    const session = await repo.getOrCreateSession(1, 5, 'interrupt');
-    const interrupt = vi.fn(async () => {});
-    let transportAborted: boolean | undefined;
-    run.mockImplementation(async turn => {
-      const messages = Object.assign((async function* () {
-        turn.controller.abort(new StopTurn());
-        transportAborted = vi.mocked(query).mock.lastCall![0].options!.abortController!.signal.aborted;
-      })(), { interrupt, setModel: vi.fn(), setPermissionMode: vi.fn(), supportedCommands: vi.fn(),
-        supportedModels: vi.fn(), mcpServerStatus: vi.fn() });
-      vi.mocked(query).mockReturnValueOnce(messages);
-      return new SdkClaudeRunner(config).run(turn);
-    });
-    await pod.resumeSession(session.id, 'start');
-    expect(interrupt).toHaveBeenCalledOnce();
-    expect(transportAborted).toBe(false);
-    expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
-  } finally { await rm(root, { recursive: true, force: true }); }
-});
+import { setup } from './inbox-fixture.js';
 
 it('recovers an expired turn once across pods, reports exhaustion and wakes stranded inboxes', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-watchdog-'));
@@ -205,7 +125,7 @@ it('dispatches an HTTP note into the inbox before the opening webhook releases i
     await hold;
     await repo.releaseSessionLease(s.id, 'opening-turn');
   });
-  const app = createDetentApp(config);
+  const app = createDetentApp(config, { runner: { run: vi.fn() } });
   const post = (payload: object) => app.inject({ method: 'POST', url: '/webhooks/gitlab',
     headers: { 'x-gitlab-token': 'test' }, payload: { user: { id: 1, username: 'dev' }, project: { id: 1 }, ...payload } });
   try {

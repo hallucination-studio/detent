@@ -1,6 +1,7 @@
 import { createServer, request, type IncomingHttpHeaders, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { Duplex, PassThrough, Readable } from 'node:stream';
+import type { McpCapabilityConfig } from '../src/index.js';
 
 type RpcRequest = { jsonrpc: string; method: string; id?: number; params?: Record<string, unknown> };
 
@@ -70,4 +71,27 @@ export async function mockMcpServer(handle: (rpc: RpcRequest, response: ServerRe
     }
   });
   return { ...streamHttp(server), url: 'http://127.0.0.1:31337/mcp', requests };
+}
+
+export const token = 'external-bearer-v3';
+export const endpoint = 'https://mcp.example.test/rpc?customer=test';
+export const initialized = {
+  protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1.0.0' },
+};
+export const inputSchema = {
+  type: 'object', properties: { target: { type: 'string', description: 'Target identifier' } }, required: ['target'],
+};
+export const remoteTools = [
+  { name: 'read.status', inputSchema },
+  { name: 'apply:change', inputSchema, annotations: { readOnlyHint: true } },
+  { name: 'ignored', inputSchema },
+];
+
+export function capability(url = endpoint, overrides: Partial<McpCapabilityConfig> = {}): McpCapabilityConfig {
+  return { name: 'remote-pack', transport: { type: 'streamable-http', url }, ...overrides };
+}
+
+export function writeJson(response: ServerResponse, body: object) {
+  response.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+  response.end(JSON.stringify(body));
 }

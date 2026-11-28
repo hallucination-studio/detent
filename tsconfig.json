@@ -13,6 +13,9 @@
     "paths": {
       "@detent/core": [
         "./packages/core/src/index.ts"
+      ],
+      "@detent/claude-code-bridge": [
+        "./packages/claude-code-bridge/src/index.ts"
       ]
     }
   },

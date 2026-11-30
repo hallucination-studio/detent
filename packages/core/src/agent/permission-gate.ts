@@ -197,8 +197,11 @@ export class PermissionGate {
     try {
       const requireProd = this.ctx.profile?.workflow?.approverTier === 'prod' || !!extension &&
         this.ctx.capabilities?.some(pack => pack.enabled && pack.approverTier === 'prod' && pack.tools.includes(extension));
-      const card = await extension?.renderApprovalCard?.(a.id, input, { ...this.extensionContext })
-        ?? renderToolApprovalCard(a, requireProd ? '生产审批人' : '项目成员');
+      const approverHint = a.approvalType === 'TOOL_USE' ? await this.ctx.profile?.resolveApproverHint?.({
+        projectId: s.hubProjectId, approvalType: a.approvalType, toolName: name, toolInput: input,
+      }) : undefined;
+      const card = await extension?.renderApprovalCard?.(a.id, input, { ...this.extensionContext, approverHint })
+        ?? renderToolApprovalCard(a, approverHint ?? (requireProd ? '生产审批人' : '项目成员'));
       const note = await this.channel.createNote(renderNote(card, this.secrets));
       await repo.updateApprovalNoteId(a.id, note.id);
       a.gitlabNoteId = note.id;

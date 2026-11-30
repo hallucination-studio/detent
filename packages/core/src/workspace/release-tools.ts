@@ -92,7 +92,7 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
         ];
         if (!input.tag_only && name && name !== input.tag_name) rows.push(['Release 名称', escapeTableCell(name)]);
         return renderApprovalCard({ icon: '🚀', title: 'GitLab 发布审批', rows, approvalId,
-          approverHint: approverTier === 'prod' || ctx.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员',
+          approverHint: ctx.approverHint ?? (approverTier === 'prod' || ctx.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员'),
           details: preview ? { summary: 'Release Notes 预览', content: preview } : undefined });
       },
       async execute(input, ctx) {

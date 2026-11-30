@@ -127,7 +127,8 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
       expect(await gate.invokeExtension('mcp__detent__jms_shell', inspect)).toMatchObject({ outputSummary: 'active' });
       return finalReport;
     });
-  const orchestrator = new SessionOrchestrator(config, repo, gitlab, checkpointed(run), {
+  const listProjectApprovers = vi.fn().mockResolvedValue(['bot', maintainer.username]);
+  const orchestrator = new SessionOrchestrator(config, repo, { ...gitlab, listProjectApprovers }, checkpointed(run), {
     capabilities: [{ name: 'jumpserver', enabled: true, tools: createJumpServerTools({ client, config: deliveryConfig, tracker }) }],
     resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
     renderStatusExtra: async s => formatDeliveryExecutionsStatus(await tracker.listSessionExecutions(s.id)),
@@ -165,6 +166,8 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
   const approval = (await repo.getLatestPendingApproval(session.id))!;
   const card = notes[approval.gitlabNoteId! - 1];
   for (const value of ['生产变更执行审批', job.commit_sha, mrUrl, playbook, 'web01']) expect(card).toContain(value);
+  expect(card).toContain('请Hub 仓库 `org/project1`（或其父群组）的 Maintainer 及以上成员（@sre）');
+  expect(listProjectApprovers).toHaveBeenCalledExactlyOnceWith(hub.id, 40);
   await approve(approval.gitlabNoteId!, developer);
   await vi.waitFor(() => expect(gitlab.hasApprovalPermission).toHaveBeenCalledWith(hub.id, developer.id, 40));
   expect((await repo.getApproval(approval.id))?.status).toBe('PENDING');
@@ -448,7 +451,7 @@ it('keeps the named owner card pending for another Maintainer and for an owner w
   const toolInput = { asset_ids: ['web01'], environment: 'prod' };
   const card = await repo.createApprovalRequest(session.id, 'TOOL_USE', 'jms_job', toolInput);
   await worker.handleUserIntent(1, issue.iid, { type: 'APPROVE', userId: maintainer.id, username: maintainer.username });
-  expect(notes).toContain('> 🔒 该操作需要环境负责人（@dev）在审批卡上点 👍 放行。');
+  expect(notes).toContain('> 🔒 @sre 无权审批 [prod] 环境作业，需要环境负责人（@dev）在审批卡上点 👍 放行。');
   expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ id: card.id });
   const profile = await resolver({ session, repo, gitlab, capabilities: [pack] });
   const vote = { ...card, projectId: 1, userId: developer.id, username: 'Dev' };

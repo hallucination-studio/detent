@@ -23,10 +23,10 @@ export function createCloseIssueTool(profile: TurnProfile, schedule: (request: {
     schema: { summary: z.string().trim().min(1).max(2000) },
     policy: profile.closePolicy === 'approve' ? 'always_approve' : 'readonly',
     guard: (_input, ctx) => checkIssueClosure(profile, ctx),
-    renderApprovalCard(approvalId, { summary }) {
+    renderApprovalCard(approvalId, { summary }, ctx) {
       return renderApprovalCard({ icon: '✅', title: '工单闭环关闭审批', approvalId,
         rows: [['操作', '验收通过后关闭本工单']], body: summary,
-        approverHint: profile.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员' });
+        approverHint: ctx.approverHint ?? (profile.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员') });
     },
     async execute({ summary }) {
       schedule({ summary });

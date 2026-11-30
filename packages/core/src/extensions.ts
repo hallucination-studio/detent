@@ -27,6 +27,7 @@ export interface ExtensionToolContext {
   workspaceRoot: string;
   permissionMode: PermissionMode;
   approvalId?: string;
+  approverHint?: string;
   approvedBy?: string;
   profileName?: string;
 }
@@ -79,6 +80,7 @@ export interface TurnProfile {
     mr: SessionMergeRequestRow; diffs: readonly { old_path: string; new_path: string }[]; environment?: string;
   }): Promise<{ ok: true } | { ok: false; reason: string }>;
   shouldAutoApproveAsBot?(approval: Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>): boolean | Promise<boolean>;
+  resolveApproverHint?(params: Omit<ApprovalVote, 'userId' | 'username'>): string | undefined | Promise<string | undefined>;
   formatApprovalDenial?(params: ApprovalVote): string | undefined | Promise<string | undefined>;
   workflow?: WorkflowToolConfig;
   closePolicy?: IssueClosePolicy;
@@ -97,7 +99,7 @@ export type TurnProfileResolver = (ctx: {
   session: IssueSessionRow;
   repo: DetentRepository;
   gitlab: Pick<GitLabClient, 'getIssue' | 'hasApprovalPermission'> &
-    Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'getBotIdentity' | 'isBotUser'>>;
+    Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'getBotIdentity' | 'isBotUser' | 'getProject' | 'listProjectApprovers'>>;
   capabilities?: readonly DetentCapabilityPack[];
   purpose?: 'turn' | 'approval';
   approval?: Pick<ApprovalRequestRow, 'approvalType' | 'toolName'> & Partial<Pick<ApprovalRequestRow, 'toolInput'>>;

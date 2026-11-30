@@ -1,5 +1,5 @@
 import {
-  loadHubAgents, matchHubAgent, missingHubCapabilities, renderAgentSystemPrompt,
+  escapeMarkdownCell, loadHubAgents, logError, matchHubAgent, missingHubCapabilities, renderAgentSystemPrompt,
   type DetentCapabilityPack, type TurnProfile, type TurnProfileResolver, type WorkflowApproverTier,
 } from '@detent/core';
 import { environmentConfig, isBotName, isProdEnv, mentionOwners, ownerSetupHint, type DeliveryConfig } from '../config.js';
@@ -129,6 +129,52 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       }
       return governedTools.has(toolName) ? 'prod' : 'standard';
     }
+    async function approverMessage(params: Approval & { projectId: number }, username?: string) {
+      const denial = username === undefined ? undefined : '> 🔒 @' + escapeMarkdownCell(username.trim().replace(/^@+/, '')) + ' 无权审批';
+      const envOwners = jobEnv(params)?.owners;
+      if (envOwners?.length && !envOwners.some(name => isBotName(name, bot?.username))) {
+        const mentions = mentionOwners(envOwners);
+        const env = params.toolInput?.environment;
+        const envLabel = typeof env === 'string' && env ? ' [' + escapeMarkdownCell(env) + ']' : '';
+        return denial
+          ? denial + envLabel + ' 环境作业，需要环境负责人（' + mentions + '）在审批卡上点 👍 放行。'
+          : '环境负责人 ' + mentions;
+      }
+      if (await approvalTier(params) !== 'prod') return undefined;
+
+      const { projectId } = params;
+      let projectPath = '项目 #' + projectId;
+      try {
+        projectPath = (await ctx.gitlab.getProject?.(projectId))?.path_with_namespace || projectPath;
+      } catch (error) {
+        logError('approval-project', error, undefined, 'project=' + projectId);
+      }
+      const hubPath = escapeMarkdownCell(projectPath, 'code');
+      const hub = 'Hub 仓库 ' + hubPath;
+      if (config.prodApprovers.length) {
+        const mentions = mentionOwners(config.prodApprovers);
+        return denial
+          ? denial + '该操作，需要指定生产审批人（' + mentions + '，且为 ' + hub + ' 成员）在审批卡上点 👍 放行。'
+          : '生产审批人（' + mentions + '，需为 ' + hub + ' 成员）';
+      }
+
+      const level = config.prodMinAccessLevel;
+      const role = level >= 50 ? 'Owner' : level >= 40 ? 'Maintainer' : 'Developer';
+      let approvers: string[] = [];
+      try {
+        const members = await ctx.gitlab.listProjectApprovers?.(projectId, level);
+        approvers = members?.filter(name => !isBotName(name, bot?.username)) ?? [];
+      } catch (error) {
+        logError('approval-members', error, undefined, 'project=' + projectId);
+      }
+      const scope = hub + '（或其父群组）的 ' + role;
+      const required = scope + '（' + level + '）及以上成员';
+      const mentions = mentionOwners(approvers);
+      if (!denial) return mentions ? scope + ' 及以上成员（' + mentions + '）' : required;
+      return denial + '该操作：需要 ' + required + '审批' + (mentions
+        ? '。请 ' + mentions + ' 在审批卡上点 👍 放行。'
+        : '（当前未查到非 Bot 成员，请在 ' + hubPath + ' 或其父群组添加 ' + role + ' 成员，或配置 `DELIVERY_PROD_APPROVERS`）。');
+    }
     // A removed tool cannot be approved by any member. Keep stale cards silent.
     if (ctx.purpose === 'approval' && ctx.approval && !authorized(ctx.approval))
       return blocked(selected.name ?? 'unavailable', '该操作已不在当前流程的授权范围内。');
@@ -146,11 +192,9 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         return selected.canBotMergeMr?.({ diffs, environment, mr }) ?? { ok: true };
       },
       shouldAutoApproveAsBot: autoApproveJob,
-      formatApprovalDenial(params) {
-        const owners = jobEnv(params)?.owners;
-        if (owners?.length && !botOwner(params.toolInput?.environment) && !owners.includes(params.username.toLowerCase()))
-          return '> 🔒 该操作需要环境负责人（' + mentionOwners(owners) + '）在审批卡上点 👍 放行。';
-        return selected.formatApprovalDenial?.(params);
+      resolveApproverHint: approverMessage,
+      async formatApprovalDenial(params) {
+        return await approverMessage(params, params.username) ?? selected.formatApprovalDenial?.(params);
       },
       ...(!selected.blockedMessage && canCloseIssue && {
         async canCloseIssue(context) {

@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import {
   defineExtensionTool, SessionOrchestrator, type DetentCapabilityPack, type TurnProfileResolver,
 } from '@detent/core';
@@ -26,6 +26,8 @@ async function resolve(labels: string[], env = {}, capabilities?: DetentCapabili
   const session = await repo.getOrCreateSession(1, issue.iid, issue.title);
   const gitlab = {
     ...hubTree(files),
+    getProject: vi.fn(async () => ({ id: 1, path_with_namespace: 'ops/hub', http_url_to_repo: '', default_branch: 'main' })),
+    listProjectApprovers: vi.fn(async (): Promise<string[]> => []),
     getIssue: vi.fn(async () => ({ ...issue, labels })),
     hasApprovalPermission: vi.fn(async (_project: number, level: number, minimum = 30) => level >= minimum),
   } satisfies ProfileContext['gitlab'];
@@ -44,6 +46,12 @@ it('requires a listed project member or the configured production level, keeping
   expect(await profile.canApprove!({ ...approve, userId: 20 })).toBe(false);
   expect(await profile.canApprove!(approve)).toBe(true);
   expect(gitlab.hasApprovalPermission).toHaveBeenLastCalledWith(1, 30);
+  expect(await profile.resolveApproverHint!({ ...approve, toolName: 'Bash' })).toBeUndefined();
+  expect(gitlab.getProject).not.toHaveBeenCalled();
+  expect(await profile.resolveApproverHint!(approve)).toBe('生产审批人（@oncall、@sre，需为 Hub 仓库 `ops/hub` 成员）');
+  expect(await profile.formatApprovalDenial!({ ...approve, username: '@other' }))
+    .toBe('> 🔒 @other 无权审批该操作，需要指定生产审批人（@oncall、@sre，且为 Hub 仓库 `ops/hub` 成员）在审批卡上点 👍 放行。');
+  expect(gitlab.listProjectApprovers).not.toHaveBeenCalled();
 
   const { profile: fallback } = await resolve([], {}, [jumpserver]);
   expect(await fallback.canApprove!(approve)).toBe(false);
@@ -52,6 +60,18 @@ it('requires a listed project member or the configured production level, keeping
   const { profile: stricter } = await resolve([], { DELIVERY_PROD_MIN_ACCESS_LEVEL: '50' }, [jumpserver]);
   expect(await stricter.canApprove!({ ...approve, userId: 40 })).toBe(false);
   for (const value of ['0', '-10', '1.5', 'bad']) expect(() => loadDeliveryConfig({ DELIVERY_PROD_MIN_ACCESS_LEVEL: value })).toThrow();
+});
+
+it('keeps the production role and project ID on the card when both GitLab lookups fail', async () => {
+  const { profile, gitlab } = await resolve([], { DELIVERY_PROD_MIN_ACCESS_LEVEL: '50' }, [release]);
+  gitlab.getProject.mockRejectedValue(Error('cannot read project'));
+  gitlab.listProjectApprovers.mockRejectedValue(Error('cannot list members'));
+  const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+  onTestFinished(() => logged.mockRestore());
+  expect(await profile.resolveApproverHint!({ ...approve, toolName: 'detent_create_release' }))
+    .toBe('Hub 仓库 `项目 #1`（或其父群组）的 Owner（50）及以上成员');
+  expect(logged).toHaveBeenCalledWith(expect.stringContaining('cannot read project'));
+  expect(logged).toHaveBeenCalledWith(expect.stringContaining('cannot list members'));
 });
 
 it('completes inspections without Plan approval and enforces readonly on a default-mode resume', async () => {
@@ -247,7 +267,8 @@ it('lists available Hub routes and gives setup instructions and ready alternativ
 it('notifies each project member once per denied production approval and stays silent for outsiders', async () => {
   const { notes, repo, config, gitlab, deliveryConfig } = await deliveryFixture(['delivery::release']);
   const run = vi.fn();
-  const orchestrator = new SessionOrchestrator(config, repo, { ...gitlab, ...hubTree(agentTemplates) }, { run }, {
+  const listProjectApprovers = vi.fn().mockResolvedValueOnce(['detent-bot', 'sre']).mockResolvedValueOnce(['bot']);
+  const orchestrator = new SessionOrchestrator(config, repo, { ...gitlab, ...hubTree(agentTemplates), listProjectApprovers }, { run }, {
     resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig, { capabilities: [release] }),
   });
   const session = await repo.getOrCreateSession(hub.id, issue.iid, issue.title);
@@ -258,11 +279,13 @@ it('notifies each project member once per denied production approval and stays s
     expect(notes).toHaveLength(i);
     await Promise.all([1, 2].map(() => dispatchWebhook(orchestrator, userNote('/approve'))));
     expect(notes).toHaveLength(i + 1);
-    expect(notes.at(-1)).toContain('🔒 该操作需要生产审批权限');
+    expect(notes.at(-1)).toBe('> 🔒 @dev 无权审批该操作：需要 Hub 仓库 `org/project1`（或其父群组）的 Maintainer（40）及以上成员审批' +
+      (i === 0 ? '。请 @sre 在审批卡上点 👍 放行。' : '（当前未查到非 Bot 成员，请在 `org/project1` 或其父群组添加 Maintainer 成员，或配置 `DELIVERY_PROD_APPROVERS`）。'));
     expect(await repo.getApproval(pending.id)).toMatchObject({ status: 'PENDING' });
     await repo.resolveApprovalRequest(pending.id, 'EXPIRED', 'test');
   }
   expect(run).not.toHaveBeenCalled();
+  expect(listProjectApprovers.mock.calls).toEqual([[1, 40], [1, 40]]);
 });
 
 function userNote(note: string, user = developer) {

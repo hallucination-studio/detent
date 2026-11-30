@@ -400,7 +400,7 @@ async function connect(cfg: McpCapabilityConfig, options: ConnectOptions): Promi
             const json = JSON.stringify(scrubJson(input, scrub), null, 2);
             const preview = json.length > 4000 ? json.slice(0, 4000) + '\n…' : json;
             return renderApprovalCard({ icon: '🛡️', title: '外部 MCP 工具执行审批', approvalId: scrub(approvalId),
-              approverHint: cfg.approverTier === 'prod' || ctx.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员',
+              approverHint: ctx.approverHint ?? (cfg.approverTier === 'prod' || ctx.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员'),
               rows: [['能力包', escapeTableCell(scrub(cfg.name), 'code')], ['工具', escapeTableCell(scrub(remote.name), 'code')]],
               details: { summary: '调用参数', content: preview.replace(/^/gm, '    ') } });
           },

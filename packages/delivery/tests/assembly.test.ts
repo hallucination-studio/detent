@@ -248,9 +248,14 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     const approve = (userId: number) => orchestrator.handleUserIntent(1, 42, { type: 'APPROVE', userId, username: 'user' + userId });
 
     const notice = vi.spyOn(GitLabClient.prototype, 'createIssueNote').mockResolvedValue({ id: 1 });
+    vi.spyOn(GitLabClient.prototype, 'getProject').mockResolvedValue({
+      id: 1, path_with_namespace: 'ops/hub', http_url_to_repo: '', default_branch: 'main',
+    });
+    vi.spyOn(GitLabClient.prototype, 'listProjectApprovers').mockResolvedValue(['user40']);
     await approve(30);
     expect(permission.mock.calls).toEqual([[1, 30, 40], [1, 30]]);
-    expect(notice).toHaveBeenCalledExactlyOnceWith(1, 42, expect.stringContaining('生产审批权限'));
+    expect(notice).toHaveBeenCalledExactlyOnceWith(1, 42,
+      '> 🔒 @user30 无权审批该操作：需要 Hub 仓库 `ops/hub`（或其父群组）的 Maintainer（40）及以上成员审批。请 @user40 在审批卡上点 👍 放行。');
     expect(resolve).not.toHaveBeenCalled();
     await approve(40);
     expect(permission).toHaveBeenLastCalledWith(1, 40, 40);

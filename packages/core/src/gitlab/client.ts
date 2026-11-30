@@ -241,6 +241,15 @@ export class GitLabClient {
     const member = await onNotFound(this.json<{ access_level: number }>(this.project(project) + '/members/all/' + user), null);
     return member?.access_level ?? null;
   }
+  async listProjectApprovers(project: number, minAccessLevel: number, limit = 10): Promise<string[]> {
+    const members = await this.json<{ id: number; username?: string; access_level: number; state?: string; bot?: boolean }[]>(
+      this.project(project) + '/members/all?per_page=100',
+    );
+    const names = members.filter(member => member.access_level >= minAccessLevel && member.state !== 'blocked' &&
+      member.bot !== true && !this.isBotUser(member.id, member.username))
+      .map(member => member.username?.trim()).filter((name): name is string => !!name);
+    return [...new Set(names)].slice(0, Math.max(0, limit));
+  }
   async listProjectHooks(project: number) {
     const hooks = await this.pages<ProjectHook>(this.project(project) + '/hooks');
     return hooks.map(({ id, url, issues_events, note_events, emoji_events, merge_requests_events, pipeline_events, deployment_events }) =>

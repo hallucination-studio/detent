@@ -117,13 +117,13 @@ export function createGitLabOnboardingTools({ gitlab, publicUrl, webhookSecret, 
           return { ok: false, reason: error instanceof Error ? error.message : '无法核验目标项目权限。' };
         }
       },
-      async renderApprovalCard(id, input) {
+      async renderApprovalCard(id, input, ctx) {
         const { rows } = await writable(input);
         const paths = rows.slice(0, 12).map(p => escapeTableCell(p.path, 'code')).join('、');
         const targets: [string, string][] = [];
         if (input.group !== undefined) targets.push(['群组范围（含子群组）', escapeTableCell(String(input.group), 'code')]);
         targets.push(['目标项目', paths + (rows.length > 12 ? '…（共 ' + rows.length + ' 个）' : '')]);
-        return renderApprovalCard({ icon: '🔗', title: 'GitLab 仓库接入审批', approvalId: id, approverHint, rows: [...targets, ...hookRows] });
+        return renderApprovalCard({ icon: '🔗', title: 'GitLab 仓库接入审批', approvalId: id, approverHint: ctx.approverHint ?? approverHint, rows: [...targets, ...hookRows] });
       },
       async execute(input, ctx) {
         if (!ctx.approvalId) throw Error('仓库接入缺少审批单。');
@@ -163,10 +163,10 @@ export function createGitLabOnboardingTools({ gitlab, publicUrl, webhookSecret, 
           return { ok: false, reason: error instanceof Error ? error.message : '无法核验新仓库路径或群组权限。' };
         }
       },
-      async renderApprovalCard(id, input) {
+      async renderApprovalCard(id, input, ctx) {
         const { groupPath, fullPath } = await prepareCreate(input);
         await requireAvailable(fullPath);
-        return renderApprovalCard({ icon: '📁', title: 'GitLab 新建仓库审批', approvalId: id, approverHint, rows: [
+        return renderApprovalCard({ icon: '📁', title: 'GitLab 新建仓库审批', approvalId: id, approverHint: ctx.approverHint ?? approverHint, rows: [
           ['目标群组', escapeTableCell(groupPath, 'code')], ['新仓库路径', escapeTableCell(fullPath, 'code')],
           ['默认分支', '`main`（私有仓库，初始化 `README.md`）'], ...hookRows] });
       },

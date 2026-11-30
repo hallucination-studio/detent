@@ -96,6 +96,19 @@ it('uses the bot id or username and checks inherited membership', async () => {
   expect(await client.hasApprovalPermission(1, 7, 40)).toBe(true);
   expect(http.mock.calls[1][0]).toContain('/projects/1/members/all/7');
 });
+it('lists distinct human approvers from only the first page of inherited project members', async () => {
+  const members = [
+    { id: 1, username: 'renamed-bot' }, { username: 'ci' }, { username: 'service', bot: true },
+    { username: 'former', state: 'blocked' }, { username: 'dev', access_level: 30 }, { username: ' ' },
+    { username: 'alice' }, { username: 'alice' }, { username: 'bob', access_level: 50 }, { username: 'carol' },
+  ].map(member => ({ access_level: 40, ...member }));
+  const http = vi.fn().mockResolvedValueOnce(Response.json({ id: 1, username: 'ci' }))
+    .mockResolvedValueOnce(Response.json(members, { headers: { 'x-next-page': '2' } }));
+  const client = new GitLabClient(loadConfig({}), http);
+  await client.initBotIdentity();
+  expect(await client.listProjectApprovers(5, 40, 2)).toEqual(['alice', 'bob']);
+  expect(http).toHaveBeenLastCalledWith(expect.stringMatching(/\/projects\/5\/members\/all\?per_page=100$/), expect.objectContaining({ method: 'GET' }));
+});
 it('reads Issue labels and metadata by project and Issue IID', async () => {
   const issue = { id: 123, iid: 42, title: 'Review', description: null, labels: ['review'], state: 'opened' };
   const http = vi.fn().mockResolvedValue(Response.json(issue));

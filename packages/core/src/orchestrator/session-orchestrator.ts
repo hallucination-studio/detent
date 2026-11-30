@@ -42,7 +42,7 @@ type Client = WorkspaceGitLab &
   Pick<
     GitLabClient,
     'createIssueNote' | 'updateIssueNote' | 'syncIssueStatusLabel' | 'getIssue' | 'hasApprovalPermission'
-  > & Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'closeIssue' | 'getIssueNote' | 'awardIssueNoteEmoji' | 'createIssue' | 'findFollowupIssue' | 'isBotUser'>>;
+  > & Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'closeIssue' | 'getIssueNote' | 'awardIssueNoteEmoji' | 'createIssue' | 'findFollowupIssue' | 'isBotUser' | 'listProjectApprovers'>>;
 export class SessionOrchestrator extends TurnRuntime {
   private readonly denialNotices = new Set<string>();
   constructor(
@@ -532,7 +532,7 @@ export class SessionOrchestrator extends TurnRuntime {
       this.denialNotices.add(key);
       if (this.denialNotices.size > 1024) this.denialNotices.delete(this.denialNotices.values().next().value!);
       try {
-        const hint = await profile.formatApprovalDenial?.(params) ?? '> 🔒 该操作需要生产审批权限（Maintainer 或指定生产审批人），请邀请负责人在审批卡上点 👍 放行。';
+        const hint = await profile.formatApprovalDenial?.(params) ?? '> 🔒 @' + escapeTableCell(params.username.replace(/^@+/, '')) + ' 无权审批该操作，请邀请有审批权限的成员在审批卡上点 👍 放行。';
         await this.channel(s).createNote(renderNote(hint, this.secrets));
       } catch (error) {
         this.denialNotices.delete(key);

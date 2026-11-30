@@ -210,7 +210,7 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         const humanOwners = env?.owners?.length && !env.owners.some(o => isBotName(o, options.botUsername));
         const title = production ? '生产变更执行审批' : '环境变更执行审批';
         return redactSecrets(renderApprovalCard({ icon: '🚀', title, badge: input.environment, rows, approvalId,
-          approverHint: humanOwners ? '环境负责人 ' + mentionOwners(env.owners!) : production ? '生产审批人' : '项目成员' }), config);
+          approverHint: humanOwners ? '环境负责人 ' + mentionOwners(env.owners!) : ctx.approverHint ?? (production ? '生产审批人' : '项目成员') }), config);
       },
       async execute(input, ctx) {
         const { approvalId } = ctx;

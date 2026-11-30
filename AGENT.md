@@ -21,7 +21,7 @@
 5. **生产变更三道门禁与父进程权限隔离（`@detent/delivery` 合规铁律）**
    - **第一道（Plan 方案审批）**：变更前必须先通过只读工具巡检现状并输出方案，未经审批不得进入实施阶段。
    - **第二道（MR 人工合并硬校验）**：调用 JumpServer 执行 Ansible 变更前，必须由硬代码 `guard()` 校验目标 MR 在 MySQL 中已是 `merged` 且 `merge_commit_sha` 与执行版本一致，绝不依赖 Prompt 软约束。
-   - **第三道（执行前生产审批）**：`jms_job` 治理级别必须为 `always_approve`；父进程按 `mode: readonly` 隐藏执行工具，巡检先硬拒绝危险命令，再检查允许前缀或交 Jev 评估。生产执行要求 `prod` 审批。JumpServer 推荐共用一把 AccessKey，仅由父进程持有；高敏感交付 Agent 禁用裸连 SSH / 本地直跑 Ansible。
+   - **第三道（执行前生产审批）**：`jms_job` 治理级别必须为 `always_approve`；父进程按 `mode: readonly` 隐藏执行工具，巡检先检查命令和路径黑名单，启用 Jev 时复核全部未命中命令。生产执行要求 `prod` 审批。JumpServer 推荐共用一把 AccessKey，仅由父进程持有；高敏感交付 Agent 禁用裸连 SSH / 本地直跑 Ansible。
 6. **严格防止 GitLab Bot 无限自环（Loop Prevention）与脱敏**
    - 收到任何 GitLab Webhook 时，必须校验 `X-Gitlab-Token` 并第一时间通过 `isBotUser` 过滤 Bot 自身的人为操作事件。pipeline、build、deployment 保留 Bot 触发的状态变化；所有评论与错误日志必须经过 `redactGitUrl` 脱敏。
 
@@ -40,7 +40,7 @@ Stage 3 的只读和自动工具在 `preflight` 执行守卫。生产任务在�
 
 ### Hub 能力检查
 
-显式流程标签使用对应 SOP 的能力、账号、命令前缀、审批等级和关单策略。缺少必需能力时，编排器在创建沙箱前发布配置指引并回到 `IDLE`。
+显式流程标签使用对应 SOP 的能力、账号、审批等级和关单策略。缺少必需能力时，编排器在创建沙箱前发布配置指引并回到 `IDLE`。
 
 `DetentCapabilityPack` 以 `enabled` 表达能力是否就绪，未启用的包通过 `setupHint` 提供配置指引。Delivery 的 `jumpserver` 包可空。默认启用的 `gitlab-release` 包提供只读的 `detent_list_tags`、`detent_await_pipeline`，方案获批后可用的 `detent_trigger_pipeline`，以及须人工审批的 `detent_create_release`。打 Tag 绑定项目与完整提交 SHA。触发流水线时自动登记终态回调，等待已有流水线时可指定 ID 或 ref。
 
@@ -154,6 +154,6 @@ Issue 与 MR 的普通回复只可回答当前待审的 `ASK_USER`，沿用审�
 
 `DETENT_SECRET_*` 仅在父进程解析。新增输出路径必须使用完整配置密钥集合脱敏，包含 SDK 输入、代理元数据、工具参数与结果、审批、Jev、GitLab 和增量 transcript。沙箱保护 Hub 根目录的 `capabilities.json`，包含 Edit、Write、Bash 和符号链接路径。
 
-Issue 的 `/help`、轮次、审批分别读取 Hub 默认分支的能力配置。单轮解析所得的工具与流程授权使用同一份能力清单。MCP 请求头只在服务端展开；Hub 配置不能展开通用进程环境变量。临时连接在发现或调用结束时释放。Delivery 解释业务能力字段，工具从 `WorkflowToolConfig` 读取当前流程的账号、巡检前缀及 `approverTier`。Hub 的 JumpServer `auth` 通过 `$secret:JMS_AK_ID` 和 `$secret:JMS_AK_SECRET` 引用父进程密钥。先使用流程 `account`，其次使用 Hub `default_account`。两者均未设置时，逐资产按 JumpServer 返回顺序选择首个有效授权账号，跳过停用账号和以 `@` 开头的虚拟账号。巡检按账号分组并汇总结果。单个 Ansible 任务要求所有目标使用同一账号，否则须指定共同的 `account` 或分组执行。缺少有效账号时，错误指出对应资产。
+Issue 的 `/help`、轮次、审批分别读取 Hub 默认分支的能力配置。单轮解析所得的工具与流程授权使用同一份能力清单。MCP 请求头只在服务端展开；Hub 配置不能展开通用进程环境变量。临时连接在发现或调用结束时释放。Delivery 解释业务能力字段，工具从 `WorkflowToolConfig` 读取当前流程的账号及 `approverTier`。Hub 的 JumpServer `auth` 通过 `$secret:JMS_AK_ID` 和 `$secret:JMS_AK_SECRET` 引用父进程密钥。先使用流程 `account`，其次使用 Hub `default_account`。两者均未设置时，逐资产按 JumpServer 返回顺序选择首个有效授权账号，跳过停用账号和以 `@` 开头的虚拟账号。配置 koko_host 时巡检按资产签发临时令牌，并发上限为 8。adhoc 巡检按账号分组。单个 Ansible 任务要求所有目标使用同一账号，否则须指定共同的 `account` 或分组执行。缺少有效账号时，错误指出对应资产。
 
-JumpServer 即时巡检与 Playbook 定义均在 `POST /api/v1/ops/jobs/` 显式发送 `is_periodic: false`。巡检按等价标志静态放行 `ss -lntp`。白名单外诊断要求 Jev 返回 `choice=pure_readonly`、`noul ≥ 0.75`、`0 ≤ impact ≤ 1.35`，拒绝理由保留三项指标。Jev 请求默认超时 6000 ms。
+JumpServer adhoc 巡检与 Playbook 定义均在 `POST /api/v1/ops/jobs/` 显式发送 `is_periodic: false`。命中黑名单立即拒绝。其余命令在 Jev 关闭时直接放行，启用时要求返回 `choice=pure_readonly`、`0.75 ≤ noul ≤ 1`、`0 ≤ impact ≤ 1.35`，拒绝理由保留三项指标。Jev 请求默认超时 6000 ms。

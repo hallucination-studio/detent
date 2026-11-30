@@ -58,7 +58,7 @@ export class PermissionGate {
       createNote: body => ctx.gitlab.createIssueNote(session.hubProjectId, session.hubIssueIid, body),
       syncStatusLabel: status => ctx.gitlab.syncIssueStatusLabel(session.hubProjectId, session.hubIssueIid, status),
     };
-    this.extensionContext = { workflow: profile?.workflow, session, repo, workspaceRoot, permissionMode: session.permissionMode };
+    this.extensionContext = { signal: ctx.controller.signal, workflow: profile?.workflow, session, repo, workspaceRoot, permissionMode: session.permissionMode };
     this.readonly = profile?.readonly ?? false;
     if (profile?.name !== undefined) this.extensionContext.profileName = profile.name;
     this.disableBash = profile?.disableBash ?? false;

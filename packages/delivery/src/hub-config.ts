@@ -17,7 +17,10 @@ const settings = z.object({
     z.object({ token: z.string().min(1) }).strict()]),
   default_account: z.string().trim().optional(),
   org_id: z.string().trim().min(1).optional(),
-  inspect_allow_prefixes: z.array(z.string().trim().min(1)).optional(),
+  koko_host: z.string().trim().min(1).optional(),
+  koko_port: z.number().int().min(1).max(65535).optional(),
+  koko_host_key: z.string().trim().min(1).optional(),
+  blocked_commands: z.array(z.string().trim().min(1)).optional(),
   blocked_assets: z.array(z.string().trim().min(1)).optional(),
   environments: z.record(z.string().trim().min(1).max(64), z.object({
     match: z.array(z.string().trim().min(1)).nonempty(), approver_tier: tier, owner: owner.optional(),
@@ -49,7 +52,8 @@ export function resolveJumpServerSettings(entry: HubCapabilityEntry, vault: Reco
 
   const config: DeliveryConfig = { ...fallback, jumpserverBaseUrl: hub.base_url, jumpserverOrgId: hub.org_id,
     jumpserverReadonlyAuth: auth, jumpserverJobAuth: auth, jumpserverReadonlyAccount: undefined,
-    inspectAllowPrefixes: hub.inspect_allow_prefixes ?? fallback.inspectAllowPrefixes,
+    kokoHost: hub.koko_host ?? fallback.kokoHost, kokoPort: hub.koko_port ?? fallback.kokoPort,
+    kokoHostKey: hub.koko_host_key ?? fallback.kokoHostKey, blockedCommands: hub.blocked_commands ?? fallback.blockedCommands,
     environments,
     blockedAssets: hub.blocked_assets ?? fallback.blockedAssets, blockFailedPipeline: hub.block_failed_pipeline ?? fallback.blockFailedPipeline };
   return { config, defaultAccount: hub.default_account || undefined };

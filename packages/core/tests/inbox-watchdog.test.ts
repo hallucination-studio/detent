@@ -45,6 +45,29 @@ it('recovers an expired turn once across pods, reports exhaustion and wakes stra
   }
 });
 
+it('reports a turn deadline, releases the lease and permits a subsequent unlimited turn', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-deadline-'));
+  try {
+    const { config, repo, run, pod, gitlab } = await setup(root);
+    const session = await repo.getOrCreateSession(1, 12, 'deadline');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    run.mockImplementation(async ({ controller }) => {
+      vi.advanceTimersByTime(config.agentTurnTimeoutMs || 600000);
+      controller.signal.throwIfAborted();
+      return 'finished';
+    });
+    await pod.resumeSession(session.id, 'inspect');
+    expect(await repo.getSession(session.id)).toMatchObject({ status: 'FAILED', lockedByPod: null });
+    expect(gitlab.updateIssueNote.mock.lastCall).toContainEqual(expect.stringContaining('本轮执行超时'));
+    config.agentTurnTimeoutMs = 0;
+    await pod.resumeSession(session.id, 'continue');
+    expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
+  } finally {
+    vi.useRealTimers();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('enforces the watchdog floor, disabled mode, defaults and recovery limits', () => {
   expect(loadConfig({})).toMatchObject({ watchdogIntervalMs: 30000, watchdogMaxRecoveries: 1, mrMaxAutoFixAttempts: 3 });
   for (const blank of ['', '  ']) {

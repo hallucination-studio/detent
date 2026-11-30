@@ -238,7 +238,9 @@ Webhook 返回 `202` 表示事件已进入当前进程的内存队列。正常�
 | `JUMPSERVER_JOB_TOKEN` 或 `JUMPSERVER_JOB_ACCESS_KEY_ID` + `JUMPSERVER_JOB_ACCESS_KEY_SECRET` | 旧环境配置的任务中心执行凭证。 |
 | `JUMPSERVER_READONLY_ACCOUNT` / `JUMPSERVER_TIMEOUT_MS` | 可显式指定旧模式巡检账号，操作超时默认为 60000 毫秒。 |
 | `DELIVERY_JOB_POLL_INTERVAL_MS` | Delivery 任务扫描间隔，默认 3000 毫秒，设为 0 可停用定时扫描。 |
-| `JUMPSERVER_INSPECT_ALLOW_PREFIXES` | 逗号分隔的只读命令前缀，默认清单见 `.env.example`。命令参数仍须通过只读校验。 |
+| `JUMPSERVER_KOKO_HOST` / `JUMPSERVER_KOKO_PORT` / `JUMPSERVER_KOKO_HOST_KEY` | 配置主机后巡检通过 KoKo 执行。端口默认 2222，可用 SHA256 指纹或 base64 公钥固定主机密钥。 |
+| `JUMPSERVER_BLOCKED_COMMANDS` | 逗号分隔，覆盖默认命令和路径黑名单。命中即拒绝。Jev 开启时复核其余命令，关闭时直接放行。 |
+| `AGENT_TURN_TIMEOUT_MS` | Issue 单轮总超时，默认 600000 毫秒，0 表示不限时。 |
 | `JUMPSERVER_BLOCKED_ASSETS` / `JUMPSERVER_BLOCK_FAILED_PIPELINE` | 禁用资产 ID 列表默认空。失败流水线默认阻止执行，可用 `false` 或 `0` 关闭。 |
 | `DELIVERY_PROD_APPROVERS` | 逗号分隔的 GitLab 用户名，忽略大小写。配置名单时，生产审批人还须达到 Hub 项目的 `GITLAB_MIN_ACCESS_LEVEL`。 |
 | `DELIVERY_PROD_MIN_ACCESS_LEVEL` | 名单为空时的生产审批门槛，默认 40（Maintainer）；方案审批沿用普通门槛，默认 30（Developer）。 |

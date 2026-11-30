@@ -15,7 +15,7 @@ it.each([
     await expect(invoked).resolves.toBe('SAMPLE');
     expect(guard).toHaveBeenCalledOnce();
     expect(execute).toHaveBeenCalledWith(input, {
-      session: ctx.session, repo: ctx.repo, workspaceRoot: ctx.workspaceRoot, permissionMode: mode,
+      session: ctx.session, repo: ctx.repo, workspaceRoot: ctx.workspaceRoot, permissionMode: mode, signal: ctx.controller.signal,
     });
   } else {
     await expect(invoked).rejects.toThrow('detent_submit_plan');

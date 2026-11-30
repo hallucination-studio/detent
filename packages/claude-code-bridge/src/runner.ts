@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { query } from '@anthropic-ai/claude-code';
 import {
-  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, openMcpTransport,
+  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, logError, openMcpTransport,
   redactGitUrl, schemas, scrubJson, toolDescriptions,
   type AgentRunner, type AppConfig, type McpCallContext, type McpTool, type ToolName, type ToolStep, type TurnInput,
 } from '@detent/core';
@@ -80,6 +80,12 @@ export class ClaudeCodeRunner implements AgentRunner {
         }),
       },
     ];
+    const disallowedTools = [
+      ...(gate.readonly ? ['Edit', 'Write'] : []),
+      ...(gate.disableBash || gate.readonly || session.permissionMode === 'plan' ? ['Bash'] : []),
+      'Task', 'MultiEdit', 'NotebookEdit', 'ExitPlanMode', 'BashOutput', 'KillShell',
+      'SlashCommand', 'TodoWrite', 'WebFetch', 'WebSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool',
+    ];
     const env: Record<string, string> = {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       HOME: sandbox.agentHome,
@@ -88,7 +94,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       ...(this.config.agentModel && { ANTHROPIC_SMALL_FAST_MODEL: this.config.agentModel, CLAUDE_CODE_SUBAGENT_MODEL: this.config.agentModel }),
       CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1',
       LANG: 'en_US.UTF-8',
-      MCP_TOOL_TIMEOUT: '300000',
+      MCP_TOOL_TIMEOUT: String(this.config.agentTurnTimeoutMs || 2147483647),
       MCP_TIMEOUT: '30000',
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
       GIT_CONFIG_NOSYSTEM: '1',
@@ -110,7 +116,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       t.controller.signal.throwIfAborted();
       mcp = await openMcpTransport(tools, secrets);
       secrets.push(mcp.token);
-      model = await openModelTransport(this.config.agentBaseUrl ?? 'https://api.anthropic.com', this.config.agentApiKey, secrets, this.config.agentModel);
+      model = await openModelTransport(this.config.agentBaseUrl ?? 'https://api.anthropic.com', this.config.agentApiKey, secrets, this.config.agentModel, disallowedTools);
       env.ANTHROPIC_BASE_URL = model.url;
       env.ANTHROPIC_AUTH_TOKEN = 'detent-local';
       const hubInstructions = await readFile(join(sandbox.workspaceRoot, 'AGENT.md'), 'utf8').catch(error => {
@@ -167,12 +173,7 @@ export class ClaudeCodeRunner implements AgentRunner {
             settings: JSON.stringify({ permissions: { ask: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'] } }),
             ...(!t.resume ? { 'session-id': id } : {}),
           },
-          disallowedTools: [
-            ...(gate.readonly ? ['Edit', 'Write'] : []),
-            ...(gate.disableBash || gate.readonly || session.permissionMode === 'plan' ? ['Bash'] : []),
-            'Task', 'MultiEdit', 'NotebookEdit', 'ExitPlanMode', 'BashOutput', 'KillShell',
-            'SlashCommand', 'TodoWrite', 'WebFetch', 'WebSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool',
-          ],
+          disallowedTools,
           // Each registered Detent handler calls canUseTool itself, including AskUserQuestion.
           allowedTools: ['mcp__detent'],
           model: this.config.agentModel || undefined,
@@ -190,7 +191,10 @@ export class ClaudeCodeRunner implements AgentRunner {
       // Give the CLI an opportunity to persist the transcript before closing its transport.
       interrupt = () => {
         shutdown = setTimeout(() => transport.abort(), t.controller.signal.reason instanceof ColdHold ? 500 : 10000);
-        void messages.interrupt().catch(() => transport.abort());
+        void messages.interrupt().catch(error => {
+          logError('agent-interrupt', error, secrets);
+          transport.abort(t.controller.signal.reason);
+        });
       };
       t.controller.signal.addEventListener('abort', interrupt, { once: true });
       if (t.controller.signal.aborted) interrupt();

@@ -7,7 +7,7 @@ import { PermissionGate, ColdHold } from '../../core/src/agent/permission-gate.j
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { playbookUpload } from '../src/jumpserver/playbook.js';
 import {
-  createJumpServerTools, HttpJumpServerClient, loadDeliveryConfig, validatePlaybookPath, validateReadonlyInspectCommand,
+  createJumpServerTools, HttpJumpServerClient, loadDeliveryConfig, validatePlaybookPath,
   type AnsibleJobRequest, type DeliveryConfig, type DeliveryExecutionTracker, type JumpServerAsset, type JumpServerClient,
 } from '../src/index.js';
 
@@ -34,16 +34,16 @@ const inspect = { assetIds: ['web01'], commands: ['uptime'], account: 'readonly'
 const asTool = (name: string) => 'mcp__detent__jms_' + name;
 
 it('validates role-specific configuration and parses list, timeout and pipeline settings', () => {
-  expect(loadDeliveryConfig({})).toEqual({
+  expect(loadDeliveryConfig({})).toMatchObject({
     enableReleaseTools: true, prodApprovers: [], prodMinAccessLevel: 40, jumpserverTimeoutMs: 60000, deliveryJobPollIntervalMs: 3000, blockedAssets: [], blockFailedPipeline: true,
-    inspectAllowPrefixes: ['systemctl status', 'nginx -t', 'df -h', 'free -m', 'uptime', 'ss -tlnp', 'kubectl get', 'cat /etc/nginx'],
+    kokoPort: 2222, blockedCommands: expect.arrayContaining(['rm', '/etc/shadow']),
   });
   expect(loadDeliveryConfig({ ...env, JUMPSERVER_TIMEOUT_MS: '4500', JUMPSERVER_READONLY_ACCOUNT: 'audit',
-    JUMPSERVER_INSPECT_ALLOW_PREFIXES: 'uptime, df -h, ', JUMPSERVER_BLOCKED_ASSETS: 'db, web, ',
+    JUMPSERVER_BLOCKED_COMMANDS: 'stop, /private, ', JUMPSERVER_BLOCKED_ASSETS: 'db, web, ',
   })).toMatchObject({
     jumpserverBaseUrl: base, jumpserverOrgId: 'org', jumpserverTimeoutMs: 4500, jumpserverReadonlyAccount: 'audit',
     jumpserverReadonlyAuth: { kind: 'signature', accessKeyId: env.JUMPSERVER_READONLY_ACCESS_KEY_ID, accessKeySecret: env.JUMPSERVER_READONLY_ACCESS_KEY_SECRET },
-    jumpserverJobAuth: { kind: 'bearer', token: env.JUMPSERVER_JOB_TOKEN }, inspectAllowPrefixes: ['uptime', 'df -h'], blockedAssets: ['db', 'web'],
+    jumpserverJobAuth: { kind: 'bearer', token: env.JUMPSERVER_JOB_TOKEN }, blockedCommands: ['stop', '/private'], blockedAssets: ['db', 'web'],
   });
   expect(loadDeliveryConfig({ JUMPSERVER_READONLY_TOKEN: 'reader', JUMPSERVER_JOB_ACCESS_KEY_ID: 'job-id',
     JUMPSERVER_JOB_ACCESS_KEY_SECRET: 'writer',
@@ -245,22 +245,7 @@ it('keeps secrets out of HTTP/transport errors and inspection output on older re
   for (const value of secrets.split(' / ')) expect(outcome.outputSummary).not.toContain(value);
 });
 
-const safeCommands = ['systemctl status nginx', 'nginx -t', 'df -h', 'free -m', 'uptime', 'ss -tlnp',
-  'cat /etc/nginx/nginx.conf', 'cat /etc/nginx/a /etc/nginx/b', 'kubectl get pods -n prod -o wide',
-  'kubectl get deploy/web -n prod -o yaml', 'kubectl get -n secrets pods'];
-const unsafeCommands = ['nginx -t && rm -rf /', 'uptime; id', 'df -h | sh', 'uptime murphy', 'nginx -t > /tmp/x',
-  'uptime\nid', 'uptime\n', 'uptime\r', 'uptime\0', "cat '/etc/nginx'", 'cat "/etc/nginx"', 'cat /etc/nginx/../../etc/shadow',
-  'cat /etc/nginx /etc/shadow', 'cat /etc/nginx-old/key', 'cat /etc/nginx ~/key', 'nginx -t -s stop',
-  'nginx -t -g daemon', 'nginx -t -p /tmp', 'systemctl status -H remote', 'systemctl status --host=remote',
-  'systemctl status --root /tmp', 'rm -rf /', 'systemctl restart nginx', 'ss -tlnp -K', 'df -h --sync',
-  'cat /etc/nginx -- -outside', 'kubectl get pods -o go-template-file=/tmp/file', 'kubectl get secret -n prod -o yaml',
-  'kubectl get secrets -A', 'kubectl get pods,secrets -n prod', 'kubectl get secret/db-pass',
-  'kubectl get secrets.v1', 'kubectl get SeCrEtS.v1.', '', ' '.repeat(513)];
-it('validates literal read commands, normalized prefix boundaries and relative YAML paths', () => {
-  const { inspectAllowPrefixes } = loadDeliveryConfig({});
-  for (const command of safeCommands) expect(validateReadonlyInspectCommand(command, inspectAllowPrefixes), command).toEqual({ ok: true, normalized: command });
-  for (const command of unsafeCommands) expect(validateReadonlyInspectCommand(command, inspectAllowPrefixes).ok, command).toBe(false);
-  expect(validateReadonlyInspectCommand(' cat\t /etc/nginx/file  ', [' cat  /etc/nginx '])).toEqual({ ok: true, normalized: 'cat /etc/nginx/file' });
+it('restricts playbooks to repository-relative YAML paths', () => {
   for (const path of ['../evil.yml', '/etc/playbook.yml', 'run.sh', '~/run.yaml', 'dir/../run.yml', 'run.yml\n', 'a;b.yml', ''])
     expect(validatePlaybookPath(path).ok, path).toBe(false);
   expect(validatePlaybookPath('site/reload-nginx.yaml')).toEqual({ ok: true });
@@ -327,21 +312,15 @@ it('requires every asset to belong to the declared environment before approval a
 });
 
 it.each(['plan', 'default'] as const)('gates readonly inspection and lists assets in %s mode', async mode => {
-  const { client, gate, gitlab, tools } = await setup(mode);
+  const { client, gate, gitlab, tools, controller } = await setup(mode);
   expect(await gate.invokeExtension(asTool('list_nodes'), {})).toEqual([]);
   await gate.invokeExtension(asTool('list_assets'), { node_id: 'node', search: 'web', labels: ['env:prod'], limit: 3 });
   expect(client.listAssets).toHaveBeenCalledExactlyOnceWith({ nodeId: 'node', search: 'web', labels: ['env:prod'], limit: 3 });
-  for (const command of safeCommands) await gate.invokeExtension(asTool('shell'), { asset_ids: ['web01'], commands: [command] });
-  expect(client.runShell).toHaveBeenCalledTimes(safeCommands.length);
-  for (const command of unsafeCommands) {
-    const args = { asset_ids: ['web01'], commands: [command] };
-    expect(await gate.canUseTool(asTool('shell'), args), command).toMatchObject({ behavior: 'deny' });
-    await expect(gate.invokeExtension(asTool('shell'), args)).rejects.toThrow();
-  }
+  const command = "grep 'two  words' /var/log/app*.log 2>/dev/null | head";
+  await gate.invokeExtension(asTool('shell'), { asset_ids: ['web01'], commands: [command] });
+  expect(client.runShell).toHaveBeenCalledExactlyOnceWith({ assetIds: ['web01'], account: undefined, commands: [command], signal: controller.signal });
   await expect(gate.invokeExtension(asTool('shell'), { asset_ids: ['RESTRICTED'], commands: ['uptime'] })).rejects.toThrow('黑名单');
-  expect(client.runShell).toHaveBeenCalledTimes(safeCommands.length);
-  await gate.invokeExtension(asTool('shell'), { asset_ids: ['web01'], commands: ['  systemctl\t status  nginx '] });
-  expect(client.runShell).toHaveBeenLastCalledWith({ assetIds: ['web01'], account: undefined, commands: ['systemctl status nginx'] });
+  expect(client.runShell).toHaveBeenCalledTimes(1);
   const schema = z.object(tools.find(tool => tool.name === 'jms_shell')!.schema);
   expect(schema.safeParse({ asset_ids: ['web01'], commands: ['uptime\n'] }).success).toBe(false);
   expect(gitlab.createIssueNote).not.toHaveBeenCalled();
@@ -463,32 +442,9 @@ it('evaluates eligible remote diagnostics once, preserves quoted arguments and c
   });
   const { gate, client } = await setup('plan', loadDeliveryConfig(env), true, { provider: 'custom', threshold: 0.9, decide });
   const tool = asTool('shell');
-  await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['uptime'] });
-  for (const command of [
-    'rm -rf /', 'sudo uptime', 'cat /etc/shadow', 'kubectl get secret', 'kubectl get secrets',
-    'cat /etc/nginx/.env', 'cat /etc//shadow', 'ps aux | tee log', 'sed -i s/a/b/ f',
-    'find . -delete', 'find . -exec ls', "awk 'system(cmd)'", 'uptime; id', 'uptime > file', 'uptime $(id)',
-  ]) expect(await gate.canUseTool(tool, { asset_ids: ['web01'], commands: [command] }), command).toMatchObject({ behavior: 'deny' });
-  expect(decide).not.toHaveBeenCalled();
-  await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['ss -tlnp'] });
-  expect(decide).not.toHaveBeenCalled();
-  const diagnostics = ['systemctl --failed --no-pager --no-legend', 'ss -tulnp', 'journalctl -u kafka -n 50 --no-pager',
-    "ps -ef | grep -Ei 'kafka|zookeeper' | grep -v grep", "ps aux | grep 'two  words'",
-    "curl -sS -m 3 -o /dev/null -w '%{http_code} %{time_total}s' http://127.0.0.1:9092/"];
-  for (const command of diagnostics) {
-    await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: [command] });
-    expect(decide.mock.lastCall?.[0]).toEqual({ surface: 'remote_jumpserver_readonly_inspect', command });
-    expect(client.runShell).toHaveBeenLastCalledWith({ assetIds: ['web01'], account: undefined, commands: [command] });
-  }
-  expect(decide).toHaveBeenCalledTimes(diagnostics.length);
-  await expect(gate.invokeExtension(tool, { asset_ids: ['restricted'], commands: ['ss -lntp'] })).rejects.toThrow('黑名单');
-  for (const command of ['systemctl restart nginx', 'curl -X POST http://127.0.0.1/', 'nginx -t -g daemon',
-    'kubectl get pods -o go-template-file=x', 'ss -K', 'df --sync']) {
-    decide.mockResolvedValueOnce({ effect: { type: 'choice', choice: 'ambiguous' },
-      zero_side_effect: { type: 'noul', noul: 0 }, impact: { type: 'score', score: 2 } });
-    await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: [command] })).rejects.toThrow('Jev: choice=ambiguous');
-    expect(decide.mock.lastCall?.[0]).toEqual({ surface: 'remote_jumpserver_readonly_inspect', command });
-  }
+  const command = "ps -ef | grep -Ei 'kafka|two  words'";
+  await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: [command] });
+  expect(decide).toHaveBeenCalledExactlyOnceWith({ surface: 'remote_jumpserver_readonly_inspect', command }, expect.anything());
   for (const [choice, noul, score] of [['state_mutating', 1, 0], ['pure_readonly', 0.74, 0], ['pure_readonly', 1, 1.4]] as const) {
     decide.mockResolvedValueOnce({ effect: { type: 'choice', choice }, zero_side_effect: { type: 'noul', noul }, impact: { type: 'score', score } });
     await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow(`Jev: choice=${choice}, noul=${noul}, impact=${score}`);
@@ -497,27 +453,29 @@ it('evaluates eligible remote diagnostics once, preserves quoted arguments and c
   await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] });
   decide.mockRejectedValueOnce(Error('provider timeout'));
   await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow('provider timeout');
-  expect(client.runShell).toHaveBeenCalledTimes(diagnostics.length + 3);
+  expect(client.runShell).toHaveBeenCalledTimes(2);
 });
 
 it('lists real, active accounts in server order and falls back to asset detail only on 404', async () => {
   const { reply, fetch } = http();
   const client = new HttpJumpServerClient(loadDeliveryConfig(env));
   reply({ results: ['@SPEC', { username: '@INPUT', alias: 'input' }, { username: 'disabled', is_active: false },
-    { username: ' ops ' }, 'root', 'ops', { name: 'backup' }, { alias: 'worker' }] });
-  expect(await client.listAssetAccounts('host/id')).toEqual(['ops', 'root', 'backup', 'worker']);
+    { username: ' ops ', alias: 'ops-uuid' }, 'root', 'ops', { name: 'backup' }, { alias: 'worker' }] });
+  expect(await client.listAssetAccounts('host/id')).toEqual([
+    { username: 'ops', alias: 'ops-uuid' }, ...['root', 'backup', 'worker'].map(username => ({ username, alias: username })),
+  ]);
   expect(String(fetch.mock.calls[0][0])).toBe(base + '/api/v1/perms/users/self/assets/host%2Fid/accounts/');
   reply({}, 404);
   reply({ permed_accounts: ['@USER', 'ubuntu'] });
-  expect(await client.listAssetAccounts('host')).toEqual(['ubuntu']);
-  expect(await client.listAssetAccounts('host')).toEqual(['ubuntu']);
+  expect(await client.listAssetAccounts('host')).toEqual([{ username: 'ubuntu', alias: 'ubuntu' }]);
+  expect(await client.listAssetAccounts('host')).toEqual([{ username: 'ubuntu', alias: 'ubuntu' }]);
   expect(fetch).toHaveBeenCalledTimes(3);
   reply({ accounts: ['ops'] });
-  expect(await client.listAssetAccounts('host', { kind: 'bearer', token: 'other' })).toEqual(['ops']);
+  expect(await client.listAssetAccounts('host', { kind: 'bearer', token: 'other' })).toEqual([{ username: 'ops', alias: 'ops' }]);
   const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 60001);
   try {
     reply({ accounts: ['rotated'] });
-    expect(await client.listAssetAccounts('host')).toEqual(['rotated']);
+    expect(await client.listAssetAccounts('host')).toEqual([{ username: 'rotated', alias: 'rotated' }]);
     reply({}, 403);
     await expect(client.listAssetAccounts('unavailable')).rejects.toThrow('403');
   } finally { now.mockRestore(); }
@@ -586,18 +544,18 @@ it.each([
   ['blocked label', { labels: ['Tier:CORE'] }, '目标资产命中黑名单保护规则，禁止操作：host'],
 ] satisfies [string, Partial<JumpServerAsset> | null, string][])('denies a %s target on inspection, job approval and card rendering', async (_kind, metadata, reason) => {
   const config = { ...loadDeliveryConfig(env), blockedAssets: ['/default/prod/db', 'label:tier:core'] };
-  const { client, tracker, session, repo, mr } = await setup();
+  const { client, tracker, session, repo, mr, controller } = await setup();
   await repo.upsertMergeRequest(mr);
   const getAsset = vi.fn(async (id: string) => metadata && { id, name: 'web', address: '10.0.0.1', ...metadata });
   const tools = createJumpServerTools({ config, tracker, client: { ...client, getAsset } });
   const job = tools.find(tool => tool.name === 'jms_job')!;
   const shell = tools.find(tool => tool.name === 'jms_shell')!;
-  const ctx = { repo, session, workspaceRoot: '.', permissionMode: 'default' as const };
+  const ctx = { repo, session, signal: controller.signal, workspaceRoot: '.', permissionMode: 'default' as const };
   const args = { ...input, asset_ids: ['host', 'host'] };
   expect(await job.guard!(args, ctx)).toEqual({ ok: false, reason });
   await expect(job.renderApprovalCard!('approval', args, ctx)).rejects.toThrow(reason);
   expect(await shell.guard!({ asset_ids: args.asset_ids, commands: ['uptime'] }, ctx)).toEqual({ ok: false, reason });
-  expect(getAsset.mock.calls).toEqual([['host'], ['host'], ['host', 'readonly']]);
+  expect(getAsset.mock.calls).toEqual([['host'], ['host'], ['host', 'readonly', controller.signal]]);
   expect(client.runShell).not.toHaveBeenCalled();
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
 });

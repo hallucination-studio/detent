@@ -6,11 +6,12 @@ import { expect, it, vi } from 'vitest';
 import { openModelTransport } from '../src/model-transport.js';
 
 it('overrides SDK models for messages and token counts only when configured', async () => {
-  const requests: { path?: string; model: string }[] = [];
+  const requests: { path?: string; model: string; tools: unknown[] }[] = [];
   const upstream = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
-    requests.push({ path: req.url, model: JSON.parse(Buffer.concat(chunks).toString()).model });
+    const { model, tools } = JSON.parse(Buffer.concat(chunks).toString());
+    requests.push({ path: req.url, model, tools });
     res.end('{}');
   });
   upstream.listen(0, '127.0.0.1');
@@ -20,13 +21,13 @@ it('overrides SDK models for messages and token counts only when configured', as
     const routes = [['/v1/messages', 'claude-sonnet-4'], ['/v1/messages/count_tokens', 'claude-3-5-haiku-latest']];
     for (const override of [undefined, 'custom-gateway-model-v1']) {
       const config = loadConfig({ AGENT_MODEL: override });
-      const proxy = await openModelTransport(base, '', [], config.agentModel);
+      const proxy = await openModelTransport(base, '', [], config.agentModel, ['Task']);
       try {
         for (const [path, model] of routes) {
           const response = await fetch(proxy.url + path, { method: 'POST', headers: { authorization: 'Bearer detent-local' },
-            body: JSON.stringify({ model, messages: [] }) });
+            body: JSON.stringify({ model, messages: [], tools: [{ name: 'Task' }, { name: 'Read' }] }) });
           expect(response.status).toBe(200);
-          expect(requests.at(-1)).toEqual({ path, model: override ?? model });
+          expect(requests.at(-1)).toEqual({ path, model: override ?? model, tools: [{ name: 'Read' }] });
         }
       } finally { proxy.close(); }
     }

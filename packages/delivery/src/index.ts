@@ -16,7 +16,7 @@ import { matchMergeRequestWebhook } from './webhooks/merge-request.js';
 export { DeliveryJobPoller, createDeliveryTurnProfileResolver, MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus };
 export type { DeliveryAuditRepository, DeliveryExecutionRow } from './db/audit.js';
 export { matchMergeRequestWebhook, loadDeliveryConfig, HttpJumpServerClient, createJumpServerTools };
-export { buildBatchShellScript, evaluateRemoteInspectCommand, validateShellCommands, validateReadonlyInspectCommand, validatePlaybookPath } from './jumpserver/guards.js';
+export { buildBatchShellScript, evaluateRemoteInspectCommand, validateShellCommands, validatePlaybookPath } from './jumpserver/guards.js';
 export type { DeliveryConfig, JumpServerClient, DeliveryExecutionTracker };
 export type {
   JumpServerAuth, JumpServerNode, NodeQuery, JumpServerAsset, AssetQuery, ShellRequest, ReadonlyInspectResult, AnsibleJobRequest,
@@ -39,7 +39,7 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
   const clients = new Map<string, HttpJumpServerClient>();
   function httpClient(settings: DeliveryConfig) {
     const key = createHash('sha256').update(JSON.stringify([settings.jumpserverBaseUrl?.replace(/\/$/, ''), settings.jumpserverOrgId,
-      settings.jumpserverReadonlyAuth, settings.jumpserverJobAuth, settings.jumpserverTimeoutMs])).digest('hex');
+      settings.kokoHost, settings.kokoPort, settings.kokoHostKey, settings.jumpserverReadonlyAuth, settings.jumpserverJobAuth, settings.jumpserverTimeoutMs])).digest('hex');
     const cached = clients.get(key);
     if (cached) return cached;
     const client = new HttpJumpServerClient(settings, config);

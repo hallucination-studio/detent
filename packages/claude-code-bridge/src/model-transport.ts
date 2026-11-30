@@ -33,7 +33,7 @@ async function readModelError(response: IncomingMessage, status: number, secrets
 
 // Claude Code runs shell tools with its own environment. Authenticate only the
 // upstream Messages request in the parent and stream SSE back to this turn.
-export async function openModelTransport(baseUrl: string, apiKey: string, secrets: readonly string[], modelName?: string) {
+export async function openModelTransport(baseUrl: string, apiKey: string, secrets: readonly string[], modelName?: string, disallowedTools: readonly string[] = []) {
   const base = URL.canParse(baseUrl) ? new URL(baseUrl) : undefined;
   if (!base || !['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash)
     throw Error('Invalid AGENT_BASE_URL');
@@ -52,6 +52,9 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const message = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (Array.isArray(message.tools)) {
+        message.tools = message.tools.filter((tool: { name?: string } | null) => !disallowedTools.includes(tool?.name ?? ''));
+      }
       for (const key of ['messages', 'system', 'tools', 'metadata']) {
         if (Object.hasOwn(message, key)) message[key] = scrubJson(message[key], value => redactGitUrl(value, credentials));
       }

@@ -5,7 +5,7 @@ import type { Duplex } from 'node:stream';
 
 const guid = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11';
 const maxMessageBytes = 1024 * 1024;
-// JumpServer sends 4 KiB log chunks. Keep a bounded prefix for redaction and the 16k summary.
+// JumpServer sends 4 KiB log chunks. Keep a bounded prefix for redaction.
 const maxLogChars = 65536;
 
 function maskedFrame(opcode: number, payload: Buffer) {

@@ -216,6 +216,8 @@ export class SessionOrchestrator extends TurnRuntime {
     // A cold hold cancels the SDK turn. Stops and lease loss still cancel the whole operation.
     const controller = new AbortController();
     const stop = addAbortListener(active.controller.signal, () => controller.abort(active.controller.signal.reason));
+    const timeout = this.config.agentTurnTimeoutMs > 0
+      ? setTimeout(() => controller.abort(Error('本轮执行超时')), this.config.agentTurnTimeoutMs) : undefined;
     let sandbox: TurnSandbox | undefined;
     let streamer: NoteStreamer | undefined;
     let issueClosed = false;
@@ -403,6 +405,7 @@ export class SessionOrchestrator extends TurnRuntime {
       if (streamer) await streamer.flush(message);
       else await this.gitlab.createIssueNote(s.hubProjectId, s.hubIssueIid, message);
     } finally {
+      clearTimeout(timeout);
       stop[Symbol.dispose]();
       if (sandbox) await host.destroy(sandbox);
     }

@@ -1,8 +1,8 @@
 import { defineExtensionTool, escapeMarkdownCell, logError, renderApprovalCard, type AnyDetentExtensionTool, type ExtensionToolContext, type DecisionClient, type DetentCapabilityPack } from '@detent/core';
 import { z } from 'zod';
 import { authSecrets, environmentConfig, isBotName, isProdEnv, mentionOwners, ownerSetupHint, redactSecrets, type DeliveryConfig } from '../config.js';
-import type { JobResultResponse, JumpServerAsset, JumpServerClient } from './client.js';
-import { findBlockedAssets, matchAssets, normalizeShellCommand, validatePlaybookPath, validateShellCommands } from './guards.js';
+import { mapAssets, type JobResultResponse, type JumpServerAsset, type JumpServerClient } from './client.js';
+import { validatePlaybookPath, validateShellCommands } from './guards.js';
 
 export interface DeliveryExecutionRecord {
   sessionId: string;
@@ -51,7 +51,22 @@ interface JumpServerOptions {
   onTerminalResult?: (sessionId: string, jobId: string, result: JobResultResponse) => Promise<void>;
 }
 
-async function resolveTargetAssets({ client, config, botUsername }: JumpServerOptions, assetIds: string[], role: 'readonly' | 'job', environment?: string) {
+type Asset = string | Pick<JumpServerAsset, 'id' | 'name' | 'address' | 'nodes' | 'labels'>;
+
+export function matchAssets(assets: readonly Asset[], match: readonly string[]): string[] {
+  const rules = match.map(rule => rule.trim().toLowerCase()).filter(Boolean);
+  return assets.filter(asset => rules.some(rule => {
+    if (typeof asset === 'string') return asset.trim().toLowerCase() === rule;
+    if (rule.startsWith('label:')) return asset.labels?.some(label => label.trim().toLowerCase() === rule.slice(6));
+    if (rule.startsWith('/')) return asset.nodes?.some(node => {
+      const path = node.trim().toLowerCase();
+      return path === rule || path.startsWith(rule + '/');
+    });
+    return [asset.id, asset.name, asset.address].some(value => value.trim().toLowerCase() === rule);
+  })).map(asset => typeof asset === 'string' ? asset : asset.id);
+}
+
+async function resolveTargetAssets({ client, config, botUsername }: JumpServerOptions, assetIds: string[], role: 'readonly' | 'job', environment?: string, signal?: AbortSignal) {
   const invalid = role === 'job' && ownerSetupHint(config.environments, botUsername);
   if (invalid) return deny(invalid);
   const scope = environmentConfig(config.environments, environment);
@@ -61,7 +76,7 @@ async function resolveTargetAssets({ client, config, botUsername }: JumpServerOp
   let resolved: JumpServerAsset[] | undefined;
   if (client.getAsset) {
     const getAsset = client.getAsset.bind(client);
-    const rows = await Promise.all(ids.map(id => role === 'readonly' ? getAsset(id, role) : getAsset(id)));
+    const rows = await mapAssets(ids, id => role === 'readonly' ? getAsset(id, role, signal) : getAsset(id));
     resolved = [];
     for (const [i, asset] of rows.entries()) {
       if (!asset) return deny(redactSecrets('目标资产不存在或未授权：' + ids[i], config));
@@ -69,7 +84,7 @@ async function resolveTargetAssets({ client, config, botUsername }: JumpServerOp
       resolved.push(asset);
     }
   }
-  const blocked = findBlockedAssets(resolved ?? ids, config.blockedAssets);
+  const blocked = matchAssets(resolved ?? ids, config.blockedAssets);
   if (blocked.length) return deny(redactSecrets('目标资产命中黑名单保护规则，禁止操作：' + blocked.join('、'), config));
   if (scope) {
     if (!resolved) return deny('无法实时核验目标资产的环境归属');
@@ -116,22 +131,21 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
     }),
     defineExtensionTool({
       name: 'jms_shell', description: '在授权资产上批量执行只读巡检命令（一次可传入多条命令合并执行）', policy: 'readonly',
-      // Validate raw characters/length before trim can discard a newline or an oversized suffix.
+      // Preserve the exact command text that the guard evaluates.
       schema: {
         asset_ids: assets(50),
-        commands: z.array(z.string().max(512).regex(/^[^\r\n\0]+$/).trim().min(1)).min(1).max(10)
+        commands: z.array(z.string().max(512).regex(/^[^\r\n\0]+$/).min(1)).min(1).max(10)
           .describe('待执行的只读命令列表（每项为单条非交互式只读命令，如 ps/ss/df/uptime/free，勿用 top/htop 等终端交互程序；多条命令请拆成数组元素，勿用 ; 或 && 拼接）'),
       },
       async guard(input, ctx) {
-        const targets = await resolveTargetAssets(options, input.asset_ids, 'readonly');
+        const targets = await resolveTargetAssets(options, input.asset_ids, 'readonly', undefined, ctx.signal);
         if (!targets.ok) return targets;
-        const prefixes = [...config.inspectAllowPrefixes, ...(ctx.workflow?.allowPrefixes ?? [])];
-        const checked = await validateShellCommands(input.commands, prefixes, decision);
-        return checked.ok ? allow : checked;
+        const checked = await validateShellCommands(input.commands, config.blockedCommands, decision);
+        return checked.ok ? allow : deny(redactSecrets(checked.reason, config));
       },
       execute(input, ctx) {
         return client.runShell({
-          assetIds: input.asset_ids, commands: input.commands.map(normalizeShellCommand),
+          assetIds: input.asset_ids, commands: input.commands, signal: ctx.signal,
           account: ctx.workflow?.account ?? defaultAccount ?? config.jumpserverReadonlyAccount,
         });
       },

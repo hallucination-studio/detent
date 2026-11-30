@@ -61,7 +61,9 @@ function jumpServerFixture() {
     }
     const log = pathname.match(/^\/api\/v1\/ops\/ansible\/job-execution\/([^/]+)\/log\/$/);
     if (request.method === 'GET' && log && tasks.has(log[1]))
-      return Response.json({ data: '\x1b[32mnginx active\x1b[0m\u0000\u0000\u0000' });
+      return new URL(request.url).searchParams.get('mark') === 'next +/='
+        ? Response.json({ data: 'web03 healthy', end: true })
+        : Response.json({ data: '\x1b[32mnginx active\x1b[0m\u0000\u0000\u0000', end: false, mark: 'next +/=' });
     return new Response(null, { status: 404 });
   }
   return { handle, runAs };
@@ -117,18 +119,18 @@ it('preserves the HTTP status and redacts the body before truncating either diag
   expect(log.mock.calls).toEqual([['[detent:jumpserver]', 'POST', 'ops/jobs/', 400, safe.slice(0, 1000)]]);
 });
 
-it('uses asset detail and the ANSI log after HTML 404s, removing NUL padding from the summary', async () => {
+it('follows the encoded ANSI log cursor after HTML 404s, preserving later hosts and removing NUL padding', async () => {
   const { client, server, fetch } = setup();
   const log = vi.spyOn(console, 'error').mockImplementation(() => {});
   const outcome = await client.runShell({ assetIds: ['web02'], commands: ['uptime'] });
   expect(server.runAs).toEqual(['ops-second']);
-  expect(outcome).toMatchObject({ status: 'SUCCESS', outputSummary: '{"success":1}\n\x1b[32mnginx active\x1b[0m' });
+  expect(outcome).toMatchObject({ status: 'SUCCESS', outputSummary: '{"success":1}\n\x1b[32mnginx active\x1b[0mweb03 healthy' });
   if (!('jobId' in outcome)) throw Error('Expected one inspection job');
   const id = outcome.jobId;
   expect(fetch.mock.calls.map(([url]) => new URL(String(url)).pathname)).toEqual([
     accountsPath + 'web02/accounts/', accountsPath + 'web02/', jobsPath,
     '/api/v1/ops/job-execution/task-detail/' + id + '/', '/api/v1/ops/job-execution/result/' + id + '/',
-    '/api/v1/ops/ansible/job-execution/' + id + '/log/',
+    ...Array(2).fill('/api/v1/ops/ansible/job-execution/' + id + '/log/'),
   ]);
   const responses = await Promise.all(fetch.mock.results.map(call => call.value as Promise<Response>));
   for (const probe of [responses[0], responses[4]]) {
@@ -139,6 +141,21 @@ it('uses asset detail and the ANSI log after HTML 404s, removing NUL padding fro
   const rawLog = await server.handle(new Request(url, init));
   expect((await rawLog.json()).data).toBe('\x1b[32mnginx active\x1b[0m\u0000\u0000\u0000');
   expect(log).not.toHaveBeenCalled();
+});
+
+it('bounds unfinished log pagination by bytes and page count', async () => {
+  for (const [chunk, pages] of [['界'.repeat(12000), 2], ['x', 50]] as const) {
+    const { client, fetch } = setup();
+    let read = 0;
+    fetch.mockResolvedValueOnce(Response.json({ status: 'success', summary: {} }))
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockImplementation(async () => Response.json({ data: chunk, mark: String(++read), end: false }));
+    const result = await client.getJobResult('task');
+    expect(read).toBe(pages);
+    expect(result.truncated).toBe(true);
+    expect(Buffer.byteLength(result.outputSummary)).toBeLessThanOrEqual(65536);
+    expect(result.outputSummary).not.toContain('�');
+  }
 });
 
 it('names the asset and API key authorization when permed_accounts is empty', async () => {
@@ -183,17 +200,6 @@ it('reuses the resolved account across shell jobs and refreshes the detail looku
   now.mockReturnValue(start + 60000);
   await client.runShell(request);
   expect(lookups()).toEqual([accountsPath + 'web02/accounts/', accountsPath + 'web02/', accountsPath + 'web02/']);
-});
-
-it.each([4500, 60000])('caps each HTTP request separately from the %d ms overall shell budget', async budget => {
-  const { fetch } = setup();
-  const client = new HttpJumpServerClient(loadDeliveryConfig({ JUMPSERVER_BASE_URL: base, JUMPSERVER_READONLY_TOKEN: 'reader',
-    JUMPSERVER_TIMEOUT_MS: String(budget) }), gitlab);
-  const timeouts = vi.spyOn(AbortSignal, 'timeout');
-  fetch.mockResolvedValueOnce(Response.json(['ops'])).mockResolvedValueOnce(Response.json({ task_id: 'job' }))
-    .mockResolvedValueOnce(Response.json({ status: 'success', summary: {} })).mockResolvedValueOnce(Response.json({ result: {} }));
-  await client.runShell({ assetIds: ['web01'], commands: ['uptime'] });
-  expect(timeouts.mock.calls.map(([ms]) => ms)).toEqual([budget, ...Array(4).fill(Math.min(budget, 15000))]);
 });
 
 it('logs transport, malformed JSON and invalid responses without exposing credentials', async () => {

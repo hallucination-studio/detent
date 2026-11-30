@@ -20,6 +20,7 @@ export interface WorkflowToolConfig {
 }
 
 export interface ExtensionToolContext {
+  signal?: AbortSignal;
   workflow?: WorkflowToolConfig;
   session: IssueSessionRow;
   repo: DetentRepository;

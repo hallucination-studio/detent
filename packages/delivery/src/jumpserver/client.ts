@@ -4,6 +4,8 @@ import { loadConfig, type AppConfig } from '@detent/core';
 import { z } from 'zod';
 import { redactDeliveryOutput, type DeliveryConfig } from '../config.js';
 import { buildBatchShellScript } from './guards.js';
+import { execKoko } from './koko-ssh.js';
+import { LogBuffer } from './log-buffer.js';
 import { playbookUpload } from './playbook.js';
 import { readTaskLog } from './ws-log.js';
 
@@ -18,7 +20,7 @@ export interface JumpServerAsset {
   nodes?: string[]; labels?: string[]; platform?: string; comment?: string; isActive?: boolean;
 }
 export interface AssetQuery { search?: string; nodeId?: string; labels?: string[]; limit?: number }
-export interface ShellRequest { assetIds: string[]; commands: string[]; account?: string }
+export interface ShellRequest { assetIds: string[]; commands: string[]; account?: string; signal?: AbortSignal }
 export interface AnsibleJobRequest {
   account?: string;
   assetIds: string[];
@@ -34,18 +36,32 @@ export interface AnsibleJobSubmission {
   jobUrl: string;
   status: 'PENDING' | 'RUNNING' | 'SUCCESS' | 'FAILED';
 }
-export interface JobResultResponse extends AnsibleJobSubmission { outputSummary: string }
+export interface JobResultResponse extends AnsibleJobSubmission { outputSummary: string; truncated?: boolean }
 type InspectionGroup = AnsibleJobSubmission & { account: string; assetIds: string[] };
 export type ReadonlyInspectResult = JobResultResponse | {
-  status: 'SUCCESS' | 'FAILED'; outputSummary: string; groups: InspectionGroup[];
+  status: 'SUCCESS' | 'FAILED'; outputSummary: string; groups: InspectionGroup[]; truncated?: boolean;
+} | {
+  status: 'SUCCESS' | 'FAILED'; outputSummary: string; truncated: boolean;
+  hosts: { assetId: string; exitCode: number | null; exitSignal?: string; error?: string }[];
 };
 export interface JumpServerClient {
   listNodes?(query: NodeQuery): Promise<JumpServerNode[]>;
-  getAsset?(assetId: string, role?: 'readonly'): Promise<JumpServerAsset | null>;
+  getAsset?(assetId: string, role?: 'readonly', signal?: AbortSignal): Promise<JumpServerAsset | null>;
   listAssets(query: AssetQuery): Promise<JumpServerAsset[]>;
   runShell(request: ShellRequest): Promise<ReadonlyInspectResult>;
   runAnsibleJob(request: AnsibleJobRequest): Promise<AnsibleJobSubmission>;
   getJobResult(jobId: string): Promise<JobResultResponse>;
+}
+
+// Keep authorization lookups and execution bounded while a slow asset occupies one worker.
+export async function mapAssets<T>(ids: string[], visit: (id: string) => Promise<T>): Promise<T[]> {
+  const results: T[] = [];
+  const pending = ids.entries();
+  async function worker() {
+    for (const [index, id] of pending) results[index] = await visit(id);
+  }
+  await Promise.all(Array.from({ length: Math.min(8, ids.length) }, worker));
+  return results;
 }
 
 function requireAuth(auth: JumpServerAuth | undefined, role: string) {
@@ -89,11 +105,26 @@ const resource = z.object({ id: z.string().min(1) });
 const jobDefinition = resource.extend({ variable: z.array(z.unknown()).nullish() });
 const task = z.object({ task_id: z.string().min(1) });
 
+const connectionTokenPath = 'authentication/connection-token/';
+const connectionToken = z.object({ id: z.string().min(1), value: z.string().min(1) });
+const logPage = z.object({ data: z.string(), end: z.boolean().optional(), mark: z.string().nullish() });
+interface AssetAccount { username: string; alias: string }
 const accountItems = z.array(z.union([z.string(), z.object({
   username: z.string().nullish(), name: z.string().nullish(), alias: z.string().nullish(), is_active: z.boolean().optional(),
 })]));
 const accountPage = z.union([accountItems, z.object({ results: accountItems }).transform(page => page.results)]);
 const accountDetail = z.object({ permed_accounts: accountItems.optional(), accounts: accountItems.optional() });
+
+async function readBoundedBody(response: Response, limit: number) {
+  const body = new LogBuffer(limit);
+  if (response.body) for await (const chunk of response.body) {
+    body.append(chunk);
+    if (body.truncated) break;
+  }
+  return body;
+}
+
+class ResponseTooLarge extends Error {}
 
 class HttpError extends Error {
   constructor(readonly status: number, snippet: string) {
@@ -109,8 +140,8 @@ export class HttpJumpServerClient implements JumpServerClient {
   private readonly base: string;
   private useWebSocketLogs = false;
   private accountsEndpointSupported = true;
-  private readonly nodeCache = new Map<string, { tree: Promise<Map<string, JumpServerNode>>; expiresAt: number }>();
-  private readonly accountCache = new Map<string, { accounts: string[]; expiresAt: number }>();
+  private readonly nodeCache = new Map<string, { tree: Promise<Map<string, JumpServerNode>>; expiresAt: number; loading?: AbortSignal | null }>();
+  private readonly accountCache = new Map<string, { accounts: AssetAccount[]; expiresAt: number }>();
 
   constructor(
     private readonly config: DeliveryConfig,
@@ -122,11 +153,6 @@ export class HttpJumpServerClient implements JumpServerClient {
 
   private redact(value: string) {
     return redactDeliveryOutput(value, this.config, this.gitlab);
-  }
-
-  private requestSignal(budget?: AbortSignal) {
-    const timeout = AbortSignal.timeout(Math.min(15000, this.config.jumpserverTimeoutMs));
-    return budget ? AbortSignal.any([budget, timeout]) : timeout;
   }
 
   private authHeaders(auth: JumpServerAuth, method: string, url: URL) {
@@ -142,9 +168,28 @@ export class HttpJumpServerClient implements JumpServerClient {
     return headers;
   }
 
+  private async errorBody(response: Response, tokenIssuer: boolean) {
+    const raw = await readBoundedBody(response, 65536);
+    const text = raw.text;
+    let value = '';
+    if (tokenIssuer) {
+      if (raw.truncated) return 'Token issuer error body exceeds 64 KiB';
+      if (text.trimStart().startsWith('{')) {
+        try { value = JSON.parse(text)?.value; }
+        catch (error) {
+          if (!(error instanceof SyntaxError)) throw error;
+          // Parser messages can quote part of an unknown token.
+          return 'Invalid token issuer error JSON' + (error.message.match(/ at position \d+/)?.[0] ?? '');
+        }
+      }
+    }
+    return redactDeliveryOutput(text, this.config, this.gitlab, raw.truncated, typeof value === 'string' ? value : '').slice(0, 1000);
+  }
+
   private async request<S extends z.ZodTypeAny>(
     auth: JumpServerAuth, path: string, schema: S, body?: object,
-    { signal, fallbackOn404 = false }: { signal?: AbortSignal; fallbackOn404?: boolean } = {},
+    { signal = AbortSignal.timeout(this.config.jumpserverTimeoutMs), fallbackOn404 = false, maxBytes }:
+      { signal?: AbortSignal; fallbackOn404?: boolean; maxBytes?: number } = {},
   ): Promise<z.output<S>> {
     const method = body ? 'POST' : 'GET';
     try {
@@ -153,36 +198,44 @@ export class HttpJumpServerClient implements JumpServerClient {
 
       if (body && !(body instanceof FormData)) headers.set('Content-Type', 'application/json');
       const response = await fetch(url, {
-        method, headers, signal: this.requestSignal(signal), redirect: 'error', body: body instanceof FormData ? body : JSON.stringify(body),
+        method, headers, signal, redirect: 'error', body: body instanceof FormData ? body : JSON.stringify(body),
       });
       if (!response.ok) {
-        const safeSnippet = this.redact(await response.text().catch(error => {
-          console.error('[detent:jumpserver]', method, this.redact(path), response.status, this.redact(String(error)));
-          return '';
-        })).slice(0, 1000);
+        const safeSnippet = await this.errorBody(response, path === connectionTokenPath).catch(error => {
+          const reason = signal.aborted ? signal.reason : error;
+          return this.redact('Reading error response failed: ' + String(reason)).slice(0, 1000);
+        });
         if (!(fallbackOn404 && response.status === 404))
           console.error('[detent:jumpserver]', method, this.redact(path), response.status, safeSnippet);
         throw new HttpError(response.status, safeSnippet.slice(0, 300));
       }
-      const json = await response.json().catch(error => {
+      let json;
+      try {
+        if (maxBytes) {
+          const raw = await readBoundedBody(response, maxBytes);
+          if (raw.truncated) throw new ResponseTooLarge('JumpServer ' + this.redact(path.split('?')[0]) + ' response exceeds ' + maxBytes + ' bytes');
+          json = JSON.parse(raw.text);
+        } else json = await response.json();
+      } catch (error) {
         if (error instanceof SyntaxError) throw Error('Invalid JumpServer JSON');
         throw error;
-      });
+      }
       const parsed = schema.safeParse(json);
       if (!parsed.success) throw Error('Invalid JumpServer response: ' + parsed.error.message);
       return parsed.data;
     } catch (error) {
-      if (error instanceof HttpError) throw error;
-      const detail = this.redact(error instanceof Error ? error.message : String(error));
+      if (error instanceof HttpError || error instanceof ResponseTooLarge) throw error;
+      const cause = signal.aborted ? signal.reason : error;
+      const detail = this.redact(cause instanceof Error
+        ? cause.message + (cause.cause instanceof Error ? ': ' + cause.cause.message : '') : String(cause));
       console.error('[detent:jumpserver]', method, this.redact(path), detail.slice(0, 1000));
       throw Error(detail.slice(0, 300));
     }
   }
 
-  private async loadNodeTree(auth: JumpServerAuth) {
+  private async loadNodeTree(auth: JumpServerAuth, signal = AbortSignal.timeout(this.config.jumpserverTimeoutMs)) {
     const tree = new Map<string, JumpServerNode>();
     const endpoint = 'perms/users/self/nodes/';
-    const signal = AbortSignal.timeout(this.config.jumpserverTimeoutMs);
     const seen = new Set<string>();
     let query = '';
     do {
@@ -208,15 +261,18 @@ export class HttpJumpServerClient implements JumpServerClient {
     return tree;
   }
 
-  private async nodeTree(auth: JumpServerAuth) {
+  private async nodeTree(auth: JumpServerAuth, signal?: AbortSignal) {
     const principal = authPrincipal(auth);
     const cached = this.nodeCache.get(principal);
-    if (cached && Date.now() < cached.expiresAt) return cached.tree;
-    // Parallel asset detail lookups share the same in-flight tree request.
-    const tree = this.loadNodeTree(auth);
-    this.nodeCache.set(principal, { tree, expiresAt: Date.now() + 60000 });
+    if (cached && Date.now() < cached.expiresAt && (cached.loading === null || cached.loading === signal)) return cached.tree;
+    // Only share an unfinished lookup with callers in the same cancellation scope.
+    const tree = this.loadNodeTree(auth, signal);
+    const entry = { tree, expiresAt: Date.now() + 60000, loading: signal as AbortSignal | undefined | null };
+    this.nodeCache.set(principal, entry);
     try {
-      return await tree;
+      const nodes = await tree;
+      entry.loading = null;
+      return nodes;
     } catch (error) {
       if (this.nodeCache.get(principal)?.tree === tree) this.nodeCache.delete(principal);
       throw error;
@@ -270,25 +326,25 @@ export class HttpJumpServerClient implements JumpServerClient {
     return matches.map(row => this.normalizeAsset(row, tree));
   }
 
-  async getAsset(assetId: string, auth?: JumpServerAuth | 'readonly') {
+  async getAsset(assetId: string, auth?: JumpServerAuth | 'readonly', signal?: AbortSignal) {
     const credential = auth === 'readonly' ? requireAuth(this.config.jumpserverReadonlyAuth, 'readonly') :
       auth ?? requireAuth(this.config.jumpserverJobAuth ?? this.config.jumpserverReadonlyAuth, 'asset');
     let row;
     try {
-      row = await this.request(credential, 'perms/users/self/assets/' + segment(assetId) + '/', asset, undefined, { fallbackOn404: true });
+      row = await this.request(credential, 'perms/users/self/assets/' + segment(assetId) + '/', asset, undefined, { signal, fallbackOn404: true });
     } catch (error) {
       if (error instanceof HttpError && error.status === 404) return null;
       throw error;
     }
-    return this.normalizeAsset(row, row.nodes?.length ? await this.nodeTree(credential) : undefined);
+    return this.normalizeAsset(row, row.nodes?.length ? await this.nodeTree(credential, signal) : undefined);
   }
 
-  async listAssetAccounts(assetId: string, auth = requireAuth(this.config.jumpserverReadonlyAuth, 'readonly'), signal?: AbortSignal): Promise<string[]> {
+  async listAssetAccounts(assetId: string, auth = requireAuth(this.config.jumpserverReadonlyAuth, 'readonly'), signal?: AbortSignal): Promise<AssetAccount[]> {
     const path = 'perms/users/self/assets/' + segment(assetId) + '/';
     const key = JSON.stringify([authPrincipal(auth), assetId]);
     const now = Date.now();
     const cached = this.accountCache.get(key);
-    if (cached && now < cached.expiresAt) return [...cached.accounts];
+    if (cached && now < cached.expiresAt) return cached.accounts.map(account => ({ ...account }));
     // Entries are inserted in expiry order. Reclaim expired assets without a timer.
     for (const [id, entry] of this.accountCache) {
       if (entry.expiresAt > now) break;
@@ -307,24 +363,34 @@ export class HttpJumpServerClient implements JumpServerClient {
       const detail = await this.request(auth, path, accountDetail, undefined, { signal });
       accounts = detail.permed_accounts ?? detail.accounts ?? [];
     }
-    const usernames = accounts.map(item => typeof item === 'string' ? item.trim() :
-      item.is_active === false ? '' : item.username?.trim() || item.name?.trim() || item.alias?.trim());
-    const active = [...new Set(usernames.filter((name): name is string => !!name && !name.startsWith('@')))];
+    const byName = new Map<string, AssetAccount>();
+    for (const item of accounts) {
+      if (typeof item !== 'string' && item.is_active === false) continue;
+      const username = typeof item === 'string' ? item.trim() : item.username?.trim() || item.name?.trim() || item.alias?.trim();
+      if (!username || username.startsWith('@') || byName.has(username)) continue;
+      byName.set(username, { username, alias: typeof item === 'string' ? username : item.alias?.trim() || username });
+    }
+    const active = [...byName.values()];
     this.accountCache.delete(key);
     this.accountCache.set(key, { accounts: active, expiresAt: Date.now() + 60000 });
-    return [...active];
+    return active.map(account => ({ ...account }));
+  }
+
+  private async selectAccount(id: string, account: string | undefined, auth: JumpServerAuth, signal: AbortSignal) {
+    signal.throwIfAborted();
+    const accounts = await this.listAssetAccounts(id, auth, signal);
+    if (!accounts.length) throw Error(this.redact(`资产 ${id} 在 JumpServer 中未给当前 API Key 授权任何登录账号`));
+    const selected = account === undefined ? accounts[0] : accounts.find(row => row.username === account);
+    if (!selected) throw Error(this.redact(`资产 ${id} 未授权账号 ${account}；可用授权账号：${accounts.map(a => a.username).join('、')}`));
+    return selected;
   }
 
   private async resolveAccountGroups(assetIds: string[], account: string | undefined, auth: JumpServerAuth, signal: AbortSignal) {
     if (!assetIds.length) throw Error('必须指定目标资产');
     const groups = new Map<string, string[]>();
-    const accountsByAsset = await Promise.all([...new Set(assetIds)].map(async id =>
-      [id, await this.listAssetAccounts(id, auth, signal)] as const));
-    for (const [id, accounts] of accountsByAsset) {
-      if (!accounts.length) throw Error(`资产 ${id} 在 JumpServer 中未给当前 API Key 授权任何登录账号`);
-      const selected = account ?? accounts[0];
-      if (!accounts.includes(selected))
-        throw Error(`资产 ${id} 未授权账号 ${selected}；可用授权账号：${accounts.join('、')}`);
+    const accounts = await mapAssets([...new Set(assetIds)], async id =>
+      [id, (await this.selectAccount(id, account, auth, signal)).username] as const);
+    for (const [id, selected] of accounts) {
       const group = groups.get(selected);
       if (group) group.push(id);
       else groups.set(selected, [id]);
@@ -358,20 +424,46 @@ export class HttpJumpServerClient implements JumpServerClient {
 
   async runShell(request: ShellRequest): Promise<ReadonlyInspectResult> {
     const auth = requireAuth(this.config.jumpserverReadonlyAuth, 'readonly');
-    const signal = AbortSignal.timeout(this.config.jumpserverTimeoutMs);
-    const groups = await this.resolveAccountGroups(request.assetIds, request.account, auth, signal);
     const script = buildBatchShellScript(request.commands);
+    const { kokoHost, kokoPort, kokoHostKey } = this.config;
+    if (kokoHost) {
+      if (!request.assetIds.length) throw Error('必须指定目标资产');
+      const signal = request.signal ?? new AbortController().signal;
+      const summary = new LogBuffer();
+      let truncated = false;
+      const hosts = await mapAssets([...new Set(request.assetIds)], async id => {
+        const assetId = this.redact(id);
+        const result = await execKoko(kokoHost, kokoPort, kokoHostKey, script, signal, async () => {
+          const { alias } = await this.selectAccount(id, request.account, auth, signal);
+          return this.request(auth, connectionTokenPath, connectionToken, {
+            asset: id, account: alias, protocol: 'ssh', connect_method: 'ssh_client',
+          }, { signal, maxBytes: 65536 });
+        }, (text, cut, secret) => redactDeliveryOutput(text, this.config, this.gitlab, cut, secret));
+        const { output, truncated: cut, ...exit } = result;
+        if (exit.error) console.error('[detent:jumpserver]', assetId, exit.error);
+        summary.append(`[${assetId}] ${exit.error ?? 'exit 0'}\n${output}\n`);
+        truncated ||= cut;
+        return { assetId, ...exit };
+      });
+      return { status: hosts.some(host => host.error) ? 'FAILED' : 'SUCCESS', hosts,
+        outputSummary: summary.text, truncated: truncated || summary.truncated };
+    }
+    const timeout = AbortSignal.timeout(this.config.jumpserverTimeoutMs);
+    const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
+    const groups = await this.resolveAccountGroups(request.assetIds, request.account, auth, signal);
     const results: InspectionGroup[] = [];
-    const summaries: string[] = [];
+    const summary = new LogBuffer();
+    let truncated = false;
     for (const [account, assetIds] of groups) {
       const result = await this.inspectGroup(auth, assetIds, account, script, signal);
       if (groups.size === 1) return result;
-      const { outputSummary, ...job } = result;
-      results.push({ account, assetIds, ...job });
-      summaries.push(`[${account} · ${assetIds.join(', ')}]\n${outputSummary}`);
+      const { outputSummary, truncated: cut, ...job } = result;
+      results.push({ account: this.redact(account), assetIds: assetIds.map(id => this.redact(id)), ...job });
+      summary.append(this.redact(`${results.length > 1 ? '\n\n' : ''}[${account} · ${assetIds.join(', ')}]\n`) + outputSummary);
+      truncated ||= !!cut;
     }
     return { status: results.some(job => job.status === 'FAILED') ? 'FAILED' : 'SUCCESS',
-      groups: results, outputSummary: summaries.join('\n\n') };
+      groups: results, outputSummary: summary.text, ...(truncated || summary.truncated ? { truncated: true } : {}) };
   }
 
   private async inspectGroup(auth: JumpServerAuth, assetIds: string[], account: string, command: string, signal: AbortSignal) {
@@ -382,7 +474,8 @@ export class HttpJumpServerClient implements JumpServerClient {
     for (;;) {
       const result = await this.result(auth, job.jobId, signal);
       if (result.status === 'SUCCESS' || result.status === 'FAILED') return result;
-      await delay(1000, undefined, { signal });
+      try { await delay(1000, undefined, { signal }); }
+      catch (error) { signal.throwIfAborted(); throw error; }
     }
   }
 
@@ -393,7 +486,7 @@ export class HttpJumpServerClient implements JumpServerClient {
       const groups = await this.resolveAccountGroups(request.assetIds, request.account, auth, signal);
       if (groups.size !== 1) throw Error('目标资产的首个授权账号不同，请指定共同的 account 或按账号分组执行');
       const [account] = groups.keys();
-      const form = await playbookUpload(request, this.gitlab, this.requestSignal(signal)).catch(error => {
+      const form = await playbookUpload(request, this.gitlab, signal).catch(error => {
         const detail = this.redact(error instanceof Error ? error.message : String(error));
         console.error('[detent:playbook]', detail.slice(0, 1000));
         throw Error(detail.slice(0, 300));
@@ -403,7 +496,7 @@ export class HttpJumpServerClient implements JumpServerClient {
         runas: account, runas_policy: 'skip', assets: request.assetIds, comment: request.comment }, signal, request.extraVars);
     } catch (error) {
       if (error instanceof HttpError) throw error;
-      const message = error instanceof Error ? error.message : 'JumpServer submission failed';
+      const message = error instanceof Error ? error.message : String(error);
       throw Error(this.redact(message));
     }
   }
@@ -413,18 +506,34 @@ export class HttpJumpServerClient implements JumpServerClient {
     if (!this.useWebSocketLogs) {
       try {
         const reply = await this.request(auth, 'ops/job-execution/result/' + id + '/',
-          z.object({ result: z.record(z.unknown()).nullable() }), undefined, { signal, fallbackOn404: true });
+          z.object({ result: z.record(z.unknown()).nullable() }), undefined, { signal, fallbackOn404: true, maxBytes: 512 * 1024 });
         return { output: JSON.stringify(reply.result), truncated: false };
       } catch (error) {
-        if (!(error instanceof HttpError) || error.status !== 404) throw error;
+        if (error instanceof ResponseTooLarge) console.error('[detent:jumpserver]', error.message);
+        else if (!(error instanceof HttpError) || error.status !== 404) throw error;
       }
-      try {
-        const log = await this.request(auth, 'ops/ansible/job-execution/' + id + '/log/',
-          z.object({ data: z.string() }), undefined, { signal, fallbackOn404: true });
-        return { output: log.data.replaceAll('\u0000', ''), truncated: false };
-      } catch (error) {
-        if (!(error instanceof HttpError) || error.status !== 404) throw error;
-        this.useWebSocketLogs = true;
+      const output = new LogBuffer();
+      const endpoint = 'ops/ansible/job-execution/' + id + '/log/';
+      let query = '';
+      for (let page = 1; ; page++) {
+        let log;
+        try {
+          // Allow for JSON escapes while bounding the decoded HTTP body before JSON.parse.
+          log = await this.request(auth, endpoint + query, logPage, undefined, { signal, fallbackOn404: page === 1, maxBytes: 512 * 1024 });
+        } catch (error) {
+          if (error instanceof ResponseTooLarge) {
+            console.error('[detent:jumpserver]', error.message);
+            output.append('\n[' + error.message + ']');
+            return { output: output.text, truncated: true };
+          }
+          if (page !== 1 || !(error instanceof HttpError) || error.status !== 404) throw error;
+          this.useWebSocketLogs = true;
+          break;
+        }
+        output.append(log.data.replaceAll('\0', ''));
+        if (log.end !== false) return { output: output.text, truncated: output.truncated };
+        if (!log.mark?.trim() || output.full || page >= 50) return { output: output.text, truncated: true };
+        query = '?' + new URLSearchParams({ mark: log.mark });
       }
     }
 
@@ -452,9 +561,11 @@ export class HttpJumpServerClient implements JumpServerClient {
       output += '\n' + log.output;
       truncated = log.truncated;
     }
-    const safe = redactDeliveryOutput(output, this.config, this.gitlab, truncated);
-    const outputSummary = truncated || safe.length > 16000 ? safe.slice(0, 15999).replace(/[\uD800-\uDBFF]$/, '') + '…' : safe;
-    return { jobId, jobUrl: this.jobUrl(jobId), status, outputSummary };
+    const safe = new LogBuffer();
+    safe.append(redactDeliveryOutput(output, this.config, this.gitlab, truncated));
+    if (truncated) safe.append('…');
+    return { jobId, jobUrl: this.jobUrl(jobId), status, outputSummary: safe.text,
+      ...(truncated || safe.truncated ? { truncated: true } : {}) };
   }
 
   async getJobResult(jobId: string) {

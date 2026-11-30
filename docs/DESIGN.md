@@ -119,7 +119,7 @@ flowchart TD
 
 Core 的 `DecisionClient` 以一次 POST 提交 choice、noul、score 三问，兼容百炼 Decision Model API 和 TypeSafe System One。默认关闭。Bash 硬门禁优先，静态安全命令免网络请求。语义放行要求无外部影响概率达到阈值（默认 0.9），只读模式的影响分上限为 1.2，编码可接受工作区开发类且影响分不超过 1.4。其余结果和网络、协议错误在编码时发审批卡，在只读和 Plan 时拒绝。
 
-Delivery 共享同一实例。只读巡检可在静态白名单外评估诊断命令，要求 pure_readonly、0.75 ≤ noul ≤ 1、0 ≤ impact ≤ 1.35；资产黑名单和账号授权校验始终生效。硬拒绝与静态放行（如 `ss -lntp`）均免 Jev 调用。语义拒绝保留 choice、noul、impact，Jev 默认超时 6000 ms。生产任务、发版、需审批的关单与 Plan 沿用人工审批和权限检查。服务端隔离 Jev 密钥，错误与评论脱敏。
+Delivery 共享同一实例。只读巡检拒绝命中黑名单的命令。其余命令在 Jev 关闭时放行，开启时要求 pure_readonly、0.75 ≤ noul ≤ 1、0 ≤ impact ≤ 1.35；资产黑名单和账号授权校验始终生效。语义拒绝保留 choice、noul、impact，Jev 默认超时 6000 ms。生产任务、发版、需审批的关单与 Plan 沿用人工审批和权限检查。服务端隔离 Jev 密钥，错误与评论脱敏。
 
 ### 2.2 `@detent/core` 暴露的 4 个极简扩展契约（供 `@detent/delivery` 及未来其他模块接入）
 
@@ -272,7 +272,7 @@ sequenceDiagram
 | 工具名 | 绑定凭证 | 治理级别 (`policy`) | 强制守卫 (`guard`) | 功能说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | `jms_list_assets` | Hub AccessKey | `readonly` | 仅限查询已授权节点/主机组 | 按搜索词或节点查询已授权资产的 ID、名称与地址 |
-| `jms_shell` | Hub AccessKey | `readonly` | 硬拒绝危险命令，校验允许前缀或通过 Jev 只读判定（禁止写/改/删命令） | 通过 commands 数组按授权账号批量执行只读巡检（如查配置、端口、进程、磁盘、健康检查） |
+| `jms_shell` | Hub AccessKey | `readonly` | 检查命令和路径黑名单，启用 Jev 时复核每条命令 | 通过 commands 数组按授权账号批量执行只读巡检（如查配置、端口、进程、磁盘、健康检查） |
 | `jms_job` | Hub AccessKey | **`always_approve`** | **1. 硬校验对应 Ansible MR 在 MySQL 中已 `merged` 且 `merge_commit_sha` 匹配**<br/>**2. 校验目标资产组不在黑名单**<br/>**3. 审批前与放行后双重校验** | 通过 JumpServer 任务中心（Ops Job Center）下发指定仓库、指定已合并 Commit 的 Ansible Playbook 任务，并通过注入的 tracker 记录实际执行 ID |
 | `jms_job_status` | Hub AccessKey | `readonly` | 必须由 tracker 确认本 Session 拥有任务 ID；未配置则拒绝 | 按需查询 JumpServer 任务中心执行状态、标准输出摘要及 JumpServer Web 审计链接 |
 
@@ -295,7 +295,7 @@ Stage 3 通过 `createDeliveryApp(config, options)` 装配。Hub 配置服务地
 
 ### 3.3 会话权限解析
 
-显式流程标签使用对应 SOP 的能力、账号、命令前缀、审批等级和关单策略。缺少必需能力时，编排器在创建沙箱前发布配置指引并回到 `IDLE`。工具审批按当前 Hub 配置复核授权。生产工具与生产级能力包使用名单加项目权限门槛，名单为空时按生产权限等级核验。方案审批使用普通项目权限。
+显式流程标签使用对应 SOP 的能力、账号、审批等级和关单策略。缺少必需能力时，编排器在创建沙箱前发布配置指引并回到 `IDLE`。工具审批按当前 Hub 配置复核授权。生产工具与生产级能力包使用名单加项目权限门槛，名单为空时按生产权限等级核验。方案审批使用普通项目权限。
 
 ## 四、 MySQL 8.0 数据模型增量演进
 
@@ -370,7 +370,7 @@ erDiagram
 
 ### 5.2 Hub SOP 契约
 
-每个 `agents/<id>/AGENT.md` 声明 label、mode、requires、approver_tier、close_policy，可指定 account、allow_prefixes 和 shared_skills。正文描述操作步骤。私有 Skill 位于该目录的 skills/ 下；共享 Skill 位于 Hub 根目录的 skills/ 下。bootstrap 递归补齐缺失文件。沙箱跳过符号链接，对 Hub 规范和配置实施写保护。
+每个 `agents/<id>/AGENT.md` 声明 label、mode、requires、approver_tier、close_policy，可指定 account 和 shared_skills。正文描述操作步骤。私有 Skill 位于该目录的 skills/ 下；共享 Skill 位于 Hub 根目录的 skills/ 下。bootstrap 递归补齐缺失文件。沙箱跳过符号链接，对 Hub 规范和配置实施写保护。
 
 无流程标签的 Issue 使用一个工程会话。主会话按索引读取 `agents/<id>/AGENT.md` 和相关 Skill，直接调用已就绪的工具。只读诊断结束后汇报证据并进入 `IDLE`。变更通过 `detent_submit_plan` 登记方案，进入 `WAITING_PLAN`，用户在 GitLab 点 👍 批准后继续实施。
 
@@ -538,7 +538,7 @@ Issue 的 `/help` 按当前 Hub 定义列出场景、标签和就绪状态。Iss
 
 `loadConfig` 从进程环境读取形如 `DETENT_SECRET_NAME` 的非空值。全值引用使用 `$secret:NAME`，请求头模板使用 `${secret:NAME}`。模板展开一次，Hub 作者只能引用 vault。原有文件式 MCP 配置保留服务端变量解析规则。
 
-Issue 编排器在帮助、运行和审批时分别加载 Hub 默认分支的 `capabilities.json`。不存在时使用启动配置，文档损坏时关闭能力包。Core 解析通用 MCP，Delivery 通过 `resolveCapabilities` 解释业务配置；运行中的门禁与角色解析共享当前快照。代理发现和执行分别管理连接，SSE 消息端点须与握手地址同源。认证头和密钥只保留在服务端。工具上下文的 `WorkflowToolConfig` 携带所选流程的 `account`、`allowPrefixes` 和 `approverTier`，审批卡与权限校验读取同一等级。
+Issue 编排器在帮助、运行和审批时分别加载 Hub 默认分支的 `capabilities.json`。不存在时使用启动配置，文档损坏时关闭能力包。Core 解析通用 MCP，Delivery 通过 `resolveCapabilities` 解释业务配置；运行中的门禁与角色解析共享当前快照。代理发现和执行分别管理连接，SSE 消息端点须与握手地址同源。认证头和密钥只保留在服务端。工具上下文的 `WorkflowToolConfig` 携带所选流程的 `account` 和 `approverTier`，审批卡与权限校验读取同一等级。
 
 Hub 的 `auth` 引用 `$secret:JMS_AK_ID` 和 `$secret:JMS_AK_SECRET`，供巡检与任务中心共用。先使用流程 `account`，其次使用 Hub `default_account`。两者均未设置时，逐资产按 JumpServer 返回顺序选择首个有效授权账号，跳过停用账号和以 `@` 开头的虚拟账号。巡检按账号分组并汇总结果。单个 Ansible 任务要求所有目标使用同一账号，否则须指定共同的 `account` 或分组执行。缺少有效账号时，错误指出对应资产。执行工具继续核对 MR 合并 SHA、最新流水线及审批记录。
 

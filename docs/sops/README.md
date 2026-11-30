@@ -145,7 +145,6 @@ approver_tier: standard            # standard | prod (overrides all tool approva
 close_policy: auto                 # manual | auto | approve
 allow_bash: true                   # Allow local sandbox Bash (always false in readonly mode)
 account: deploy                    # Optional JumpServer execution account override
-allow_prefixes: ["curl -fsS"]      # Optional extra read-only jms_shell command prefixes
 shared_skills: [env-topology]      # Shared skills mounted from Hub skills/<name>/SKILL.md
 description: Short summary shown in /help
 ---

@@ -19,7 +19,10 @@ const schema = z.object({
   jumpserverReadonlyAccount: z.string().trim().min(1).regex(/^[\w.@-]+$/).optional(),
   jumpserverReadonlyAuth: auth.optional(),
   jumpserverJobAuth: auth.optional(),
-  inspectAllowPrefixes: z.string().default('systemctl status,nginx -t,df -h,free -m,uptime,ss -tlnp,kubectl get,cat /etc/nginx').transform(list),
+  kokoHost: z.string().trim().min(1).optional(),
+  kokoPort: z.coerce.number().int().min(1).max(65535).default(2222),
+  kokoHostKey: z.string().trim().min(1).optional(),
+  blockedCommands: z.string().default('rm,mkfs,dd,shutdown,reboot,halt,poweroff,sudo,su,doas,chmod,chown,mv,kill,pkill,killall,passwd,userdel,iptables,nft,/etc/shadow,/etc/sudoers,id_rsa,id_ed25519').transform(list),
   prodApprovers: z.string().default('').transform(value => list(value.toLowerCase())),
   prodMinAccessLevel: z.coerce.number().int().positive().default(40),
   blockedAssets: z.string().default('').transform(list),
@@ -67,7 +70,10 @@ export function loadDeliveryConfig(env: NodeJS.ProcessEnv = process.env): Delive
     jumpserverReadonlyAccount: env.JUMPSERVER_READONLY_ACCOUNT,
     jumpserverReadonlyAuth: credential(env, 'READONLY'),
     jumpserverJobAuth: credential(env, 'JOB'),
-    inspectAllowPrefixes: env.JUMPSERVER_INSPECT_ALLOW_PREFIXES,
+    kokoHost: env.JUMPSERVER_KOKO_HOST,
+    kokoPort: env.JUMPSERVER_KOKO_PORT,
+    kokoHostKey: env.JUMPSERVER_KOKO_HOST_KEY,
+    blockedCommands: env.JUMPSERVER_BLOCKED_COMMANDS,
     prodApprovers: env.DELIVERY_PROD_APPROVERS,
     prodMinAccessLevel: env.DELIVERY_PROD_MIN_ACCESS_LEVEL,
     blockedAssets: env.JUMPSERVER_BLOCKED_ASSETS,
@@ -85,10 +91,10 @@ export function redactSecrets(value: string, config: DeliveryConfig, ...addition
   return redactValues(value, [...authSecrets(config.jumpserverReadonlyAuth), ...authSecrets(config.jumpserverJobAuth), ...additionalSecrets]);
 }
 
-export function redactDeliveryOutput(value: string, config: DeliveryConfig, app: Partial<AppConfig>, truncated = false) {
+export function redactDeliveryOutput(value: string, config: DeliveryConfig, app: Partial<AppConfig>, truncated = false, ...extraSecrets: string[]) {
   if (truncated) value = value.replace(/(https?:\/\/oauth2:)[^\s/@]+$/i, '$1***');
   return redactValues(redactGitUrl(value), [...authSecrets(config.jumpserverReadonlyAuth), ...authSecrets(config.jumpserverJobAuth),
-    app.gitlabToken ?? '', app.gitlabWebhookSecret ?? '', app.mysqlPassword ?? '', app.jevApiKey ?? '', app.agentApiKey ?? '', ...Object.values(app.secrets ?? {}), ...(app.additionalSecrets ?? [])], truncated);
+    app.gitlabToken ?? '', app.gitlabWebhookSecret ?? '', app.mysqlPassword ?? '', app.jevApiKey ?? '', app.agentApiKey ?? '', ...Object.values(app.secrets ?? {}), ...(app.additionalSecrets ?? []), ...extraSecrets], truncated);
 }
 
 export function redactValues(value: string, values: string[], truncated = false) {

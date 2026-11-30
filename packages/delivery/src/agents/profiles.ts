@@ -36,7 +36,7 @@ function agentProfile(result: NonNullable<ReturnType<typeof matchHubAgent>>, cap
   }
   return {
     name, readonly, closePolicy: agent.closePolicy,
-    workflow: { account: agent.account, allowPrefixes: agent.allowPrefixes, approverTier: agent.approverTier },
+    workflow: { account: agent.account, approverTier: agent.approverTier },
     disableBash: readonly || !(agent.allowBash ?? (agent.approverTier === 'standard')),
     enabledExtensionTools: enabledToolNames, extraSystemPrompt,
     sandboxScope: { agentDir: agent.agentDir, sharedSkills: agent.sharedSkills },
@@ -59,10 +59,8 @@ async function hubProfile({ session, gitlab }: ResolverContext, options: Profile
     const hints = missing.map(name => name + '：' + (capabilities.find(pack => pack.name.trim().toLowerCase() === name)?.setupHint ?? '请配置并启用此能力'));
     return '- ' + agent.id + '（未开通）：' + hints.join('、');
   });
-  const audit = agents.find(agent => agent.id === 'audit' && !missingHubCapabilities(agent, capabilities).length);
   return {
     name: 'unified', readonly: false, disableBash: false, closePolicy: 'manual',
-    workflow: { allowPrefixes: audit?.allowPrefixes },
     enabledExtensionTools: [...new Set(capabilities.filter(pack => pack.enabled).flatMap(pack => pack.tools.map(tool => tool.name)))],
     extraSystemPrompt: [
       '先用 Read 读取匹配的 AGENT.md，按需读取其中的 Skill。只读诊断和问答直接使用只读工具，简要报告证据。',

@@ -4,7 +4,12 @@ import {
   type InboxInput,
   type MrRunInput,
   type MrRunPatch,
-  type WatchResolution,
+  newWatchRows,
+  settleWatchMatches,
+  watchTimeoutInbox,
+  type NewSessionWatch,
+  type WatchMatchResolution,
+  type WatchResolutionOutcome,
   type Decision,
   type Message,
   type MR,
@@ -22,7 +27,8 @@ import type {
   SessionInboxRow,
   SessionMergeRequestRow,
   SessionMessageRow,
-  SessionPipelineWatchRow,
+  SessionWatchRow,
+  WatchKind,
   SessionWorktreeRow,
 } from '../src/types.js';
 
@@ -78,24 +84,54 @@ export class InMemoryDetentRepository implements DetentRepository {
   private mrs = new Map<string, SessionMergeRequestRow>();
   private approvals = new Map<string, ApprovalRequestRow>();
   private inbox: SessionInboxRow[] = [];
-  private watches: SessionPipelineWatchRow[] = [];
-  async createPipelineWatch(sessionId: string, targetProjectId: number, pipelineId: number | null, refName: string | null) {
-    const id = randomUUID();
-    this.watches.push({ id, sessionId, targetProjectId, pipelineId, refName, status: 'PENDING', createdAt: new Date() });
-    return id;
+  private watches: SessionWatchRow[] = [];
+  async createSessionWatches(inputs: NewSessionWatch[]) {
+    for (const input of inputs) {
+      const s = this.sessions.get(input.sessionId);
+      if (!s || s.status === 'DONE') throw Error('Cannot register watches on a closed session');
+    }
+    const counts = new Map<string, number>();
+    for (const w of this.watches) if (w.status === 'PENDING') counts.set(w.sessionId, (counts.get(w.sessionId) ?? 0) + 1);
+    const rows = newWatchRows(structuredClone(inputs), counts);
+    this.watches.push(...rows);
+    return structuredClone(rows);
   }
-  async listSessionPipelineWatches(sessionId: string) {
-    return structuredClone(this.watches.filter(w => w.sessionId === sessionId));
+  async listSessionWatches(sessionId: string, onlyPending = false) {
+    return structuredClone(this.watches.filter(w => w.sessionId === sessionId && (!onlyPending || w.status === 'PENDING')));
   }
-  async resolveMatchingPipelineWatches(projectId: number, pipelineId: number, refName: string, { onlyWatchId, inbox }: WatchResolution = {}) {
-    const matches = this.watches.filter(w => w.targetProjectId === projectId && w.status === 'PENDING' &&
-      (!onlyWatchId || w.id === onlyWatchId) && (w.pipelineId === null ? w.refName === refName : w.pipelineId === pipelineId));
-    for (const w of matches) w.status = 'RESOLVED';
-    if (inbox) for (const w of matches) await this.enqueueSessionInbox(inbox(w));
-    return structuredClone(matches);
+  async listProjectPendingWatches(projectId: number, kind?: WatchKind) {
+    return structuredClone(this.watches.filter(w => w.targetProjectId === projectId && w.status === 'PENDING' && (!kind || w.watchKind === kind)));
   }
-  async expireSessionPipelineWatches(sessionId: string) {
-    for (const w of this.watches) if (w.sessionId === sessionId && w.status === 'PENDING') w.status = 'EXPIRED';
+  async resolveSessionWatches(matches: WatchMatchResolution[]): Promise<WatchResolutionOutcome[]> {
+    const { outcomes, inbox } = settleWatchMatches(this.watches, matches);
+    await Promise.all(inbox.map(input => this.enqueueSessionInbox(input)));
+    return structuredClone(outcomes);
+  }
+  async cancelSessionWatches(sessionId: string, { watchId, groupId, all }: { watchId?: string; groupId?: string; all?: boolean }) {
+    if (!watchId && !groupId && !all) throw Error('Specify a watch ID, group ID or all');
+    const rows = this.watches.filter(w => w.sessionId === sessionId && w.status === 'PENDING' &&
+      (!watchId || w.id === watchId) && (!groupId || w.groupId === groupId));
+    for (const row of rows) Object.assign(row, { status: 'CANCELED', resolvedAt: new Date() });
+    return rows.length;
+  }
+  async expireSessionWatches(sessionId: string) {
+    for (const w of this.watches) if (w.sessionId === sessionId && w.status === 'PENDING')
+      Object.assign(w, { status: 'EXPIRED', resolvedAt: new Date() });
+  }
+  async listDueWatches(limit = 20) {
+    return structuredClone(this.watches.filter(w => w.status === 'PENDING' && w.nextCheckAt && +w.nextCheckAt <= Date.now() &&
+      (!w.expiresAt || +w.expiresAt > Date.now())).sort((a,b) => Number(a.nextCheckAt) - Number(b.nextCheckAt)).slice(0, limit));
+  }
+  async advanceWatchCheck(id: string, nextCheckAt: Date) {
+    const row = this.watches.find(w => w.id === id && w.status === 'PENDING');
+    if (row) row.nextCheckAt = nextCheckAt;
+  }
+  async expireOverdueWatches(limit = 20) {
+    const rows = this.watches.filter(w => w.status === 'PENDING' && w.expiresAt && +w.expiresAt <= Date.now())
+      .sort((a,b) => Number(a.expiresAt) - Number(b.expiresAt)).slice(0, limit);
+    for (const w of rows) Object.assign(w, { status: 'EXPIRED', resolvedAt: new Date() });
+    await Promise.all(rows.map(w => this.enqueueSessionInbox(watchTimeoutInbox(w))));
+    return structuredClone(rows);
   }
   getOrCreateSession(project: number, iid: number, title: string) {
     return this.createSession('issue', project, iid, title);
@@ -303,11 +339,13 @@ export class InMemoryDetentRepository implements DetentRepository {
       (!s.lockedByPod || Number(s.lockExpiresAt) <= Date.now()) && this.inbox.some(i => i.sessionId === s.id && i.status === 'PENDING'))
       .sort((a,b) => Number(a.updatedAt) - Number(b.updatedAt)).slice(0, limit));
   }
-  async markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string) {
+  async markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null) {
     const mr = this.mrs.get(id);
     if (!mr || mr.mrState === 'merged') return false;
     const now = new Date();
     Object.assign(mr, { mrState: 'merged', mergeCommitSha, mergedBy, mergedAt: now, updatedAt: now });
+    if (worktreeId && ![...this.mrs.values()].some(row => row.worktreeId === worktreeId && row.mrState === 'opened'))
+      await this.archiveWorktree(worktreeId);
     return true;
   }
   async findMergeRequestByBranch(project: number, branch: string) {

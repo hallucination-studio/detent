@@ -11,7 +11,8 @@ import type {
   SessionInboxRow,
   SessionMergeRequestRow,
   SessionMessageRow,
-  SessionPipelineWatchRow,
+  SessionWatchRow,
+  WatchKind,
   SessionWorktreeRow,
 } from '../types.js';
 
@@ -23,18 +24,76 @@ type MergeMetadata = Pick<SessionMergeRequestRow, 'mergeCommitSha' | 'mergedBy' 
 export type MR = Omit<NewRow<SessionMergeRequestRow>, keyof MergeMetadata> & Partial<MergeMetadata>;
 export type Decision = Exclude<ApprovalStatus, 'PENDING'>;
 
-export async function recordMergedMr(repo: DetentRepository, mr: SessionMergeRequestRow, sha: string | null, username: string, others: SessionMergeRequestRow[]) {
-  if (!await repo.markMergeRequestMerged(mr.id, sha, username)) return false;
-  if (mr.worktreeId && !others.some(row => row.id !== mr.id && row.mrState === 'opened' && row.worktreeId === mr.worktreeId))
-    await repo.archiveWorktree(mr.worktreeId);
-  return true;
+export function recordMergedMr(repo: DetentRepository, mr: SessionMergeRequestRow, sha: string | null, username: string, _others?: SessionMergeRequestRow[]) {
+  // Older callers supply a snapshot of sibling MRs. Check references under the worktree lock.
+  return repo.markMergeRequestMerged(mr.id, sha, username, mr.worktreeId);
 }
 
 export type InboxInput = Pick<SessionInboxRow, 'sessionId' | 'eventId' | 'sourceKind' | 'content'> &
   Partial<Pick<SessionInboxRow, 'senderUsername' | 'discussionId'>>;
-export interface WatchResolution {
-  onlyWatchId?: string;
-  inbox?: (watch: SessionPipelineWatchRow) => InboxInput;
+// A watch UUID plus a GitLab delivery ID can exceed the 64-character deduplication key.
+const inboxKey = (id: string) => id.length > 64 ? createHash('sha256').update(id).digest('hex') : id;
+
+export type NewSessionWatch = Omit<SessionWatchRow, 'id' | 'status' | 'resultSummary' | 'createdAt' | 'resolvedAt'>;
+export interface WatchMatchResolution {
+  watchId: string;
+  eventKey: string;
+  resultSummary: string;
+}
+export type WatchResolutionOutcome =
+  | { action: 'progress'; remainingCount: number; watch: SessionWatchRow }
+  | { action: 'wake'; sessionId: string; watch: SessionWatchRow };
+
+type CancelFilter = { watchId?: string; groupId?: string; all?: boolean };
+
+export function newWatchRows(inputs: NewSessionWatch[], pending: Map<string, number>): SessionWatchRow[] {
+  const createdAt = new Date();
+  return inputs.map(input => {
+    const count = (pending.get(input.sessionId) ?? 0) + 1;
+    if (count > 20) throw Error('A session can have at most 20 pending watches');
+    pending.set(input.sessionId, count);
+    return { ...input, id: randomUUID(), status: 'PENDING', createdAt, resolvedAt: null, resultSummary: null };
+  });
+}
+
+// Apply matches to a locked snapshot. A sibling canceled by an earlier match cannot win again.
+export function settleWatchMatches(rows: SessionWatchRow[], matches: WatchMatchResolution[]) {
+  const byId = new Map(rows.map(row => [row.id, row]));
+  const outcomes: WatchResolutionOutcome[] = [];
+  const inbox: InboxInput[] = [];
+  const canceled: string[] = [];
+  const now = new Date();
+  for (const { watchId, eventKey, resultSummary } of matches) {
+    const watch = byId.get(watchId);
+    if (watch?.status !== 'PENDING' || (watch.expiresAt && watch.expiresAt <= now)) continue;
+    watch.status = 'RESOLVED';
+    watch.resultSummary = resultSummary;
+    watch.resolvedAt = now;
+    const { groupId, sessionId } = watch;
+    const group = groupId ? rows.filter(row => row.groupId === groupId && row.sessionId === sessionId) : [watch];
+    const pending = group.filter(row => row.status === 'PENDING');
+    if (watch.waitMode === 'all' && pending.length) {
+      outcomes.push({ action: 'progress', watch, remainingCount: pending.length });
+      continue;
+    }
+    if (watch.waitMode === 'all' && group.some(row => row.status !== 'RESOLVED')) continue;
+    for (const peer of pending) {
+      peer.status = 'CANCELED';
+      peer.resolvedAt = now;
+      canceled.push(peer.id);
+    }
+    const aggregate = groupId && watch.waitMode === 'all';
+    inbox.push({ sessionId, sourceKind: 'system', eventId: aggregate ? 'watch-group:' + groupId : `watch:${watchId}:${eventKey}`,
+      content: (aggregate ? group.filter(row => row.status === 'RESOLVED') : [watch])
+        .map(row => row.reason + ' — ' + row.resultSummary).join('\n') });
+    outcomes.push({ action: 'wake', sessionId, watch });
+  }
+  return { outcomes, inbox, canceled };
+}
+
+export function watchTimeoutInbox(watch: SessionWatchRow): InboxInput {
+  return { sessionId: watch.sessionId, eventId: 'watch-timeout:' + watch.id, sourceKind: 'system',
+    content: `监听已超时 (${watch.watchKind} ${watch.targetProjectId}/${watch.resourceIid ?? watch.refName})：${watch.reason}。请决定继续等待、取消或向用户汇报。` };
 }
 
 export type MrRunInput = Pick<MrWorkflowRunRow, 'targetProjectId' | 'mrIid' | 'headSha'> &
@@ -46,10 +105,15 @@ export interface DetentRepository {
   getLatestMrWorkflowRun(project: number, iid: number): Promise<MrWorkflowRunRow | null>;
   getMrWorkflowRunBySha(project: number, iid: number, sha: string): Promise<MrWorkflowRunRow | null>;
   updateMrWorkflowRun(id: string, patch: MrRunPatch): Promise<void>;
-  createPipelineWatch(sessionId: string, projectId: number, pipelineId: number | null, refName: string | null): Promise<string>;
-  listSessionPipelineWatches(sessionId: string): Promise<SessionPipelineWatchRow[]>;
-  resolveMatchingPipelineWatches(projectId: number, pipelineId: number, refName: string, options?: WatchResolution): Promise<SessionPipelineWatchRow[]>;
-  expireSessionPipelineWatches(sessionId: string): Promise<void>;
+  createSessionWatches(inputs: NewSessionWatch[]): Promise<SessionWatchRow[]>;
+  listSessionWatches(sessionId: string, onlyPending?: boolean): Promise<SessionWatchRow[]>;
+  listProjectPendingWatches(projectId: number, kind?: WatchKind): Promise<SessionWatchRow[]>;
+  resolveSessionWatches(matches: WatchMatchResolution[]): Promise<WatchResolutionOutcome[]>;
+  cancelSessionWatches(sessionId: string, filter: CancelFilter): Promise<number>;
+  expireSessionWatches(sessionId: string): Promise<void>;
+  listDueWatches(limit?: number): Promise<SessionWatchRow[]>;
+  advanceWatchCheck(id: string, nextCheckAt: Date): Promise<void>;
+  expireOverdueWatches(limit?: number): Promise<SessionWatchRow[]>;
   getOrCreateMrSession(project: number, iid: number, title: string): Promise<IssueSessionRow>;
   getSessionByMr(project: number, iid: number): Promise<IssueSessionRow | null>;
   getMrSessionByApprovalNote(project: number, note: number): Promise<IssueSessionRow | null>;
@@ -83,7 +147,7 @@ export interface DetentRepository {
   upsertMergeRequest(row: MR): Promise<SessionMergeRequestRow>;
   listSessionMergeRequests(id: string): Promise<SessionMergeRequestRow[]>;
   findMergeRequest(targetProjectId: number, mrIid: number): Promise<SessionMergeRequestRow[]>;
-  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string): Promise<boolean>;
+  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null): Promise<boolean>;
   findMergeRequestByBranch(project: number, branch: string): Promise<SessionMergeRequestRow[]>;
   updateMergeRequestPipeline(id: string, pipeline: number, status: string): Promise<boolean>;
   createApprovalRequest(
@@ -223,44 +287,109 @@ export class MySqlDetentRepository implements DetentRepository {
   markMergeRequestClosed(id: string) {
     return this.change("UPDATE session_merge_requests SET mr_state='closed' WHERE id=? AND mr_state='opened'", [id]);
   }
-  async createPipelineWatch(sessionId: string, projectId: number, pipelineId: number | null, refName: string | null) {
-    const id = randomUUID();
-    await this.change('INSERT INTO session_pipeline_watches(id,session_id,target_project_id,pipeline_id,ref_name) VALUES(?,?,?,?,?)',
-      [id, sessionId, projectId, pipelineId, refName]);
-    return id;
+  private async watches(where: string, args: unknown[], cx: Pool | PoolConnection = this.pool) {
+    const rows = await this.rows<SessionWatchRow>('session_watches', where, args, cx);
+    for (const row of rows) if (typeof row.targetStates === 'string') row.targetStates = JSON.parse(row.targetStates);
+    return rows;
   }
-  listSessionPipelineWatches(sessionId: string) {
-    return this.rows<SessionPipelineWatchRow>('session_pipeline_watches', 'session_id=? ORDER BY created_at,id', [sessionId]);
+  private async lockWatchSessions(cx: PoolConnection, sessionIds: string[]) {
+    // Serialize the quota check, group settlement and inbox writes in the same lock order.
+    const [sessions] = await cx.query<RowDataPacket[]>('SELECT id,status FROM issue_sessions WHERE id IN (?) ORDER BY id FOR UPDATE', [[...new Set(sessionIds)]]);
+    return new Set<string>(sessions.filter(s => s.status !== 'DONE').map(s => s.id));
   }
-  resolveMatchingPipelineWatches(projectId: number, pipelineId: number, refName: string, { onlyWatchId, inbox }: WatchResolution = {}) {
+  private async insertWatchInbox(cx: PoolConnection, inbox: InboxInput[], activeSessions: Set<string>) {
+    const values = inbox.filter(i => activeSessions.has(i.sessionId)).map(i => [i.sessionId, inboxKey(i.eventId), i.sourceKind, i.content]);
+    if (values.length) await cx.query('INSERT IGNORE INTO session_inbox(session_id,event_id,source_kind,content) VALUES ?', [values]);
+  }
+  async createSessionWatches(inputs: NewSessionWatch[]) {
+    if (!inputs.length) return [];
+    const ids = inputs.map(input => input.sessionId);
     return this.transaction(async cx => {
-      const watches = await this.rows<SessionPipelineWatchRow>('session_pipeline_watches',
-        "target_project_id=? AND status='PENDING' AND (pipeline_id=? OR (pipeline_id IS NULL AND ref_name=?))" +
-        (onlyWatchId ? ' AND id=?' : '') + ' FOR UPDATE', [projectId, pipelineId, refName, ...(onlyWatchId ? [onlyWatchId] : [])], cx);
-      if (watches.length) await cx.query("UPDATE session_pipeline_watches SET status='RESOLVED' WHERE id IN (?)", [watches.map(w => w.id)]);
-      // A pod can stop before it wakes the Issue. The watchdog must already have its event.
-      if (inbox) for (const w of watches) await this.insertInbox(cx, inbox(w));
-      return watches.map(w => ({ ...w, status: 'RESOLVED' as const }));
+      const active = await this.lockWatchSessions(cx, ids);
+      if (ids.some(id => !active.has(id))) throw Error('Cannot register watches on a closed session');
+      const [counts] = await cx.query<RowDataPacket[]>(`SELECT session_id, COUNT(*) AS n FROM session_watches
+        WHERE session_id IN (?) AND status='PENDING' GROUP BY session_id`, [ids]);
+      const rows = newWatchRows(inputs, new Map(counts.map(row => [row.session_id, Number(row.n)])));
+      await cx.query(`INSERT INTO session_watches
+        (id,session_id,group_id,wait_mode,watch_kind,target_project_id,resource_iid,ref_name,target_states,reason,next_check_at,expires_at,created_at)
+        VALUES ?`, [rows.map(w => [w.id, w.sessionId, w.groupId, w.waitMode, w.watchKind, w.targetProjectId, w.resourceIid,
+          w.refName, JSON.stringify(w.targetStates), w.reason, w.nextCheckAt, w.expiresAt, w.createdAt])]);
+      return rows;
     });
   }
-  async expireSessionPipelineWatches(sessionId: string) {
-    await this.change("UPDATE session_pipeline_watches SET status='EXPIRED' WHERE session_id=? AND status='PENDING'", [sessionId]);
+  listSessionWatches(sessionId: string, onlyPending = false) {
+    return this.watches('session_id=?' + (onlyPending ? " AND status='PENDING'" : '') + ' ORDER BY created_at,id', [sessionId]);
   }
-  enqueueSessionInbox(input: InboxInput) {
-    return this.insertInbox(this.pool, input);
+  listProjectPendingWatches(projectId: number, kind?: WatchKind) {
+    return this.watches("target_project_id=? AND status='PENDING'" + (kind ? ' AND watch_kind=?' : ''), kind ? [projectId, kind] : [projectId]);
+  }
+  async resolveSessionWatches(matches: WatchMatchResolution[]) {
+    if (!matches.length) return [];
+    const ids = matches.map(m => m.watchId);
+    const [targets] = await this.pool.query<RowDataPacket[]>(
+      "SELECT session_id,group_id FROM session_watches WHERE id IN (?) AND status='PENDING'", [ids]);
+    if (!targets.length) return [];
+    return this.transaction(async cx => {
+      const active = await this.lockWatchSessions(cx, targets.map(w => w.session_id));
+      const groups = targets.map(w => w.group_id).filter(Boolean);
+      const rows = await this.watches('(id IN (?)' + (groups.length ? ' OR group_id IN (?)' : '') +
+        ') ORDER BY created_at,id FOR UPDATE', groups.length ? [ids, groups] : [ids], cx);
+      const { outcomes, inbox, canceled } = settleWatchMatches(rows, matches);
+      if (outcomes.length) {
+        const cases = outcomes.map(() => 'WHEN ? THEN ?').join(' ');
+        await cx.query(`UPDATE session_watches SET status='RESOLVED',resolved_at=?,result_summary=CASE id ${cases} END
+          WHERE id IN (?)`, [outcomes[0].watch.resolvedAt, ...outcomes.flatMap(({ watch }) => [watch.id, watch.resultSummary]),
+          outcomes.map(({ watch }) => watch.id)]);
+      }
+      if (canceled.length) await cx.query("UPDATE session_watches SET status='CANCELED',resolved_at=NOW(3) WHERE id IN (?)", [canceled]);
+      await this.insertWatchInbox(cx, inbox, active);
+      return outcomes;
+    });
+  }
+  async cancelSessionWatches(sessionId: string, { watchId, groupId, all }: CancelFilter) {
+    if (!watchId && !groupId && !all) throw Error('Specify a watch ID, group ID or all');
+    const [result] = await this.pool.query<ResultSetHeader>(
+      "UPDATE session_watches SET status='CANCELED',resolved_at=NOW(3) WHERE session_id=? AND status='PENDING'" +
+      (watchId ? ' AND id=?' : '') + (groupId ? ' AND group_id=?' : ''), [sessionId, ...[watchId, groupId].filter(Boolean)]);
+    return result.affectedRows;
+  }
+  async expireSessionWatches(sessionId: string) {
+    await this.change("UPDATE session_watches SET status='EXPIRED',resolved_at=NOW(3) WHERE session_id=? AND status='PENDING'", [sessionId]);
+  }
+  listDueWatches(limit = 20) {
+    return this.watches("status='PENDING' AND next_check_at<=NOW(3) AND (expires_at IS NULL OR expires_at>NOW(3)) ORDER BY next_check_at,id LIMIT ?", [limit]);
+  }
+  async advanceWatchCheck(id: string, nextCheckAt: Date) {
+    await this.change("UPDATE session_watches SET next_check_at=? WHERE id=? AND status='PENDING'", [nextCheckAt, id]);
+  }
+  async expireOverdueWatches(limit = 20) {
+    const overdue = "status='PENDING' AND expires_at<=NOW(3)";
+    const [due] = await this.pool.query<RowDataPacket[]>(`SELECT id,session_id FROM session_watches WHERE ${overdue} ORDER BY expires_at,id LIMIT ?`, [limit]);
+    if (!due.length) return [];
+    return this.transaction(async cx => {
+      const active = await this.lockWatchSessions(cx, due.map(w => w.session_id));
+      const rows = await this.watches('id IN (?) AND ' + overdue + ' FOR UPDATE', [due.map(w => w.id)], cx);
+      if (!rows.length) return [];
+      const resolvedAt = new Date();
+      await cx.query("UPDATE session_watches SET status='EXPIRED',resolved_at=? WHERE id IN (?)", [resolvedAt, rows.map(w => w.id)]);
+      for (const row of rows) {
+        row.status = 'EXPIRED';
+        row.resolvedAt = resolvedAt;
+      }
+      await this.insertWatchInbox(cx, rows.map(watchTimeoutInbox), active);
+      return rows;
+    });
   }
   async getFollowupSession(parent: IssueSessionRow) {
     return (await this.rows<IssueSessionRow>('issue_sessions s', `session_kind='issue' AND hub_project_id=? AND EXISTS
       (SELECT 1 FROM session_inbox i WHERE i.session_id=s.id AND i.event_id=CONCAT('followup:', ?, ':', s.hub_issue_iid)) LIMIT 1`,
       [parent.hubProjectId, parent.id]))[0] ?? null;
   }
-  private async insertInbox(cx: Pool | PoolConnection, input: InboxInput) {
-    // A watch UUID plus a large GitLab ID can exceed the existing 64-character deduplication key.
-    const eventId = input.eventId.length > 64 ? createHash('sha256').update(input.eventId).digest('hex') : input.eventId;
-    const [result] = await cx.query<ResultSetHeader>(
+  async enqueueSessionInbox(input: InboxInput) {
+    const [result] = await this.pool.query<ResultSetHeader>(
       `INSERT IGNORE INTO session_inbox (session_id, event_id, source_kind, sender_username, discussion_id, content)
        SELECT id, ?, ?, ?, ?, ? FROM issue_sessions WHERE id=? AND status <> 'DONE' FOR SHARE`,
-      [eventId, input.sourceKind, input.senderUsername ?? null, input.discussionId ?? null, input.content, input.sessionId]);
+      [inboxKey(input.eventId), input.sourceKind, input.senderUsername ?? null, input.discussionId ?? null, input.content, input.sessionId]);
     return result.affectedRows > 0;
   }
   drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string) {
@@ -429,11 +558,17 @@ export class MySqlDetentRepository implements DetentRepository {
       targetProjectId, mrIid,
     ]);
   }
-  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string) {
-    return this.change(
-      "UPDATE session_merge_requests SET mr_state='merged', merge_commit_sha=?, merged_by=?, merged_at=NOW(3) WHERE id=? AND mr_state<>'merged'",
-      [mergeCommitSha, mergedBy, id],
-    );
+  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null) {
+    const merge = "UPDATE session_merge_requests SET mr_state='merged', merge_commit_sha=?, merged_by=?, merged_at=NOW(3) WHERE id=? AND mr_state<>'merged'";
+    const args = [mergeCommitSha, mergedBy, id];
+    if (!worktreeId) return this.change(merge, args);
+    return this.transaction(async cx => {
+      await cx.query('SELECT id FROM session_worktrees WHERE id=? FOR UPDATE', [worktreeId]);
+      const [updated] = await cx.query<ResultSetHeader>(merge, args);
+      if (updated.affectedRows) await cx.query(`UPDATE session_worktrees SET status='ARCHIVED' WHERE id=?
+        AND NOT EXISTS (SELECT 1 FROM session_merge_requests WHERE worktree_id=? AND mr_state='opened')`, [worktreeId, worktreeId]);
+      return updated.affectedRows > 0;
+    });
   }
   findMergeRequestByBranch(project: number, branch: string) {
     return this.rows<SessionMergeRequestRow>(

@@ -11,11 +11,10 @@ import { authSecrets, hasUnsafeMergePaths, loadDeliveryConfig, redactDeliveryOut
 import { HttpJumpServerClient, type JobResultResponse, type JumpServerClient } from './jumpserver/client.js';
 import { createJumpServerCapability, createJumpServerTools, type DeliveryExecutionTracker } from './jumpserver/tools.js';
 import { DeliveryJobPoller } from './jumpserver/job-poller.js';
-import { matchMergeRequestWebhook } from './webhooks/merge-request.js';
 
 export { DeliveryJobPoller, createDeliveryTurnProfileResolver, MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus };
 export type { DeliveryAuditRepository, DeliveryExecutionRow } from './db/audit.js';
-export { matchMergeRequestWebhook, loadDeliveryConfig, HttpJumpServerClient, createJumpServerTools };
+export { loadDeliveryConfig, HttpJumpServerClient, createJumpServerTools };
 export { buildBatchShellScript, evaluateRemoteInspectCommand, validateShellCommands, validatePlaybookPath } from './jumpserver/guards.js';
 export type { DeliveryConfig, JumpServerClient, DeliveryExecutionTracker };
 export type {
@@ -171,6 +170,6 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
       const extra = await extensions.renderStatusExtra?.(session);
       return [rows && formatDeliveryExecutionsStatus(rows), extra?.trim()].filter(Boolean).join('\n\n') || null;
     },
-    matchWebhookEvent: event => matchMergeRequestWebhook(event) ?? extensions.matchWebhookEvent?.(event) ?? null,
+    matchWebhookEvent: event => extensions.matchWebhookEvent?.(event) ?? null,
   });
 }

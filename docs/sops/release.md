@@ -34,7 +34,7 @@ flowchart TD
     TagReady --> Scope{"Tag-only\nrelease?"}
     Scope -->|"Yes"| CloseRelease["Verify Tag/Release\ndetent_close_issue()"]
     Scope -->|"No: Deploy dev/pre"| WaitBuild{"Artifact CI\nstill running?"}
-    WaitBuild -->|"Yes"| AwaitPipe["detent_await_pipeline()\nEnd turn -> wake on terminal CI"]
+    WaitBuild -->|"Yes"| AwaitPipe["detent_watch(kind='pipeline')\nEnd turn -> wake on terminal CI"]
     AwaitPipe --> DeployEnv
     WaitBuild -->|"Ready"| DeployEnv
 
@@ -117,7 +117,7 @@ flowchart LR
 | :--- | :--- | :--- |
 | **SOP Instructions** | [`examples/hub-workspace/agents/release/AGENT.md`](../../examples/hub-workspace/agents/release/AGENT.md) | Defines `label: delivery::release`, `mode: governed`, `requires: [gitlab-release]`, `close_policy: auto`, and step-by-step release logic. |
 | **Environment Contract** | [`examples/hub-workspace/skills/env-topology/SKILL.md`](../../examples/hub-workspace/skills/env-topology/SKILL.md) | Single-environment change steps, `dev -> pre -> prod` matrix, `promotion_gate`, and predecessor rules. |
-| **Release & Pipeline Tools** | [`packages/core/src/workspace/release-tools.ts`](../../packages/core/src/workspace/release-tools.ts) | `detent_list_tags`, `detent_create_release` (`directExecuteOnApproval: 'resume'`), `detent_trigger_pipeline`, `detent_await_pipeline`. |
+| **Release & Pipeline Tools** | [`packages/core/src/workspace/release-tools.ts`](../../packages/core/src/workspace/release-tools.ts) | `detent_list_tags`, `detent_create_release` (`directExecuteOnApproval: 'resume'`), `detent_trigger_pipeline` (delegates default `watch: true` to `WatchEngine`). |
 | **Bot Merge Guard** | [`packages/core/src/workspace/mcp-tools.ts`](../../packages/core/src/workspace/mcp-tools.ts) + [`packages/delivery/src/agents/profiles.ts`](../../packages/delivery/src/agents/profiles.ts) | `detent_merge_mr` verifies session ownership, live MR state, `changes_count === diffs.length`, green pipeline, Bot-owned non-prod env, and regex-blocks any `prod`/`production` path in both `old_path` and `new_path`. |
 | **Bot Auto-Approve** | [`packages/core/src/orchestrator/session-orchestrator.ts`](../../packages/core/src/orchestrator/session-orchestrator.ts) | Intercepts `ColdHold` when `shouldAutoApproveAsBot` is true -> awards 👍 on original card -> runs `executeApprovedTool('handoff')`. |
 | **Follow-up Spawning & Anti-Loop** | [`packages/core/src/orchestrator/session-orchestrator.ts`](../../packages/core/src/orchestrator/session-orchestrator.ts) + [`packages/core/src/gitlab/client.ts`](../../packages/core/src/gitlab/client.ts) + [`packages/core/src/db/repository.ts`](../../packages/core/src/db/repository.ts) | `detent_create_hub_issue` is only exposed on non-child `delivery::release` sessions. Triple idempotency: DB `getFollowupSession` -> GitLab `findFollowupIssue` (marker + `isBotUser` check) -> durable `session_inbox` wake (`followup:<parentId>:<iid>`). |

@@ -1,3 +1,4 @@
+import { pipelineTarget } from './watch-fixture.js';
 import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -7,7 +8,7 @@ import { git } from '../src/workspace/ephemeral-sandbox.js';
 import { bot, note, opened, setup, user } from './mr-fixture.js';
 
 const pipeline = (id: number, status = 'failed', sha = 'head') => ({
-  object_kind: 'pipeline', project: { id: 2, path_with_namespace: 'org/app' }, user: bot,
+  object_kind: 'pipeline', project: { id: 2, path_with_namespace: 'org/app' }, user,
   object_attributes: { id, ref: 'feature', status, sha },
 });
 const emoji = (id: number, name: string, actor = user) => ({
@@ -20,31 +21,52 @@ it('resumes matching open Issues once on a skipped pipeline, preserving parked a
   const [first, second, closed] = await Promise.all([20, 21, 22].map(i => repo.getOrCreateSession(1, i, 'release')));
   await repo.updateSessionState(first.id, { status: 'IDLE', permissionMode: 'default' });
   await repo.updateSessionState(second.id, { status: 'WAITING_TOOL' });
-  await repo.createPipelineWatch(closed.id, 2, 50, 'feature');
+  await repo.createSessionWatches([pipelineTarget(closed.id, 2, 50, 'feature')]);
   await repo.updateSessionState(closed.id, { status: 'DONE' });
   const wake = vi.spyOn(issueWorker, 'wakeSession');
-  await repo.createPipelineWatch(first.id, 2, 50, 'other-ref');
-  const byRef = await repo.createPipelineWatch(second.id, 2, null, 'feature');
-  await repo.createPipelineWatch(first.id, 2, 49, 'feature');
-  await repo.createPipelineWatch(second.id, 3, null, 'feature');
+  await repo.createSessionWatches([pipelineTarget(first.id, 2, 50, 'other-ref')]);
+  const [byRef] = await repo.createSessionWatches([pipelineTarget(second.id, 2, null, 'feature')]);
+  await repo.createSessionWatches([pipelineTarget(first.id, 2, 49, 'feature')]);
+  await repo.createSessionWatches([pipelineTarget(second.id, 3, null, 'feature')]);
   await send(pipeline(50, 'running'));
   expect(await repo.drainSessionInbox(first.id)).toEqual([]);
   const skipped = pipeline(50, 'skipped');
-  const hook = { ...skipped, merge_request: { iid: 2, target_project_id: 3 },
+  const hook = { ...skipped, user: bot, merge_request: { iid: 2, target_project_id: 3 },
     object_attributes: { ...skipped.object_attributes, url: 'https://git/org/app/-/pipelines/50?token=test-secret' } };
   await Promise.all([send(hook), send(hook)]);
   expect(wake.mock.calls.map(([s]) => s.id).sort()).toEqual([first.id, second.id].sort());
-  const message = /org\/app.*feature.*#50.*skipped\nhttps:.*token=\*\*\*/;
+  const message = /Verify the pipeline result.*pipeline org\/app.*skipped/;
   expect(runIssue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
     session: expect.objectContaining({ id: first.id }), prompt: expect.stringMatching(message),
   }));
   expect(await repo.drainSessionInbox(first.id)).toEqual([]);
   expect(await repo.drainSessionInbox(closed.id)).toEqual([]);
   for (const session of [first, second])
-    expect((await repo.listSessionPipelineWatches(session.id)).map(w => w.status)).toEqual(['RESOLVED', 'PENDING']);
+    expect((await repo.listSessionWatches(session.id)).map(w => w.status)).toEqual(['RESOLVED', 'PENDING']);
   const rows = await repo.drainSessionInbox(second.id);
-  expect(rows).toMatchObject([{ eventId: 'pipeline-watch:' + byRef + ':50', senderUsername: 'gitlab-ci', sourceKind: 'system' }]);
+  expect(rows).toMatchObject([{ eventId: expect.stringContaining('watch:' + byRef.id + ':'), sourceKind: 'system' }]);
   expect(rows[0].content).toMatch(message);
+});
+
+it('opens or wakes an Issue only for a new bot assignment by a Hub member', async () => {
+  const { repo, send, runIssue } = await setup();
+  const attrs = { iid: 71, action: 'update', state: 'opened', title: 'Investigate', description: 'Check deployment' };
+  const assigned = { object_kind: 'issue', project: { id: 1 }, user, object_attributes: attrs, assignees: [bot],
+    changes: { assignees: { previous: [user], current: [user, bot] } } };
+  await send({ ...assigned, changes: {} });
+  await send({ ...assigned, changes: { assignees: { previous: [bot.id], current: [bot] } } });
+  await send({ ...assigned, project: { id: 3 } });
+  await send({ ...assigned, user: { id: 41, username: 'guest' } });
+  expect(await repo.getSessionByIssue(1, 71)).toBeNull();
+  await send(assigned);
+  const session = (await repo.getSessionByIssue(1, 71))!;
+  expect(runIssue.mock.calls[0][0].prompt).toContain('Check deployment');
+  for (const status of ['IDLE', 'FAILED', 'WAITING_TOOL', 'WAITING_PLAN', 'DONE'] as const) {
+    await repo.updateSessionState(session.id, { status });
+    await send(assigned);
+  }
+  expect(runIssue).toHaveBeenCalledTimes(3);
+  expect(await repo.drainSessionInbox(session.id)).toEqual([]);
 });
 
 it('requires new assignment on updates and target membership on all human triggers', async () => {
@@ -52,7 +74,7 @@ it('requires new assignment on updates and target membership on all human trigge
   const update = { ...opened, object_attributes: { ...opened.object_attributes, action: 'update' } };
   for (const changes of [{ title: { previous: 'a', current: 'b' } }, { labels: {} },
     { assignees: { previous: [bot], current: [bot] } }]) {
-    expect((await send({ ...update, changes })).json()).toEqual({ ignored: true });
+    expect((await send({ ...update, changes })).statusCode).toBe(202);
   }
   expect((await send({ ...update, changes: { assignees: { previous: [bot], current: [] } } })).statusCode).toBe(202);
   expect(await session()).toBeNull();
@@ -71,7 +93,7 @@ it('handles a mention on an unassigned MR once and ignores reviewer-only, system
   await send(note('quoted `@bot`'));
   for (const payload of [note('@bot', { system: true }), note('@bot', { action: 'update' }),
     { ...note('@bot'), merge_request: { iid: 1, state: 'merged' } }]) {
-    expect((await send(payload)).json()).toEqual({ ignored: true });
+    expect((await send(payload)).statusCode).toBe(202);
   }
   mr.state = 'closed';
   await send(note('@bot check'));

@@ -124,7 +124,7 @@ export class WorkspaceTools {
         const tree = (await repo.listActiveWorktrees(this.sessionId)).find(
           (t) => t.targetProjectId === p.id && t.branchName === mr.source_branch,
         );
-        return repo.upsertMergeRequest({
+        const row = await repo.upsertMergeRequest({
           sessionId: this.sessionId,
           worktreeId: tree?.id ?? null,
           targetProjectId: p.id,
@@ -138,6 +138,7 @@ export class WorkspaceTools {
           latestPipelineId: null,
           latestPipelineStatus: null,
         });
+        return { ...row, hint: '若下一步依赖此 MR 合并或关闭，请调用 detent_watch 登记监听。' };
       }
       case 'detent_merge_mr': {
         const { project, mr_iid, environment } = z.object(schemas[tool]).parse(raw);

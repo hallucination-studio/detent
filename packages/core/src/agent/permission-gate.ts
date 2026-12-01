@@ -41,6 +41,7 @@ type GateContext = ({ channel: GateChannel } |
   extensionTools?: readonly AnyDetentExtensionTool[];
   capabilities?: readonly DetentCapabilityPack[];
   profile?: TurnProfile;
+  watchEngine?: ExtensionToolContext['watchEngine'];
   onApprovalResolved?: SessionLifecycleHooks['onApprovalResolved'];
 }
 export class PermissionGate {
@@ -58,7 +59,7 @@ export class PermissionGate {
       createNote: body => ctx.gitlab.createIssueNote(session.hubProjectId, session.hubIssueIid, body),
       syncStatusLabel: status => ctx.gitlab.syncIssueStatusLabel(session.hubProjectId, session.hubIssueIid, status),
     };
-    this.extensionContext = { signal: ctx.controller.signal, workflow: profile?.workflow, session, repo, workspaceRoot, permissionMode: session.permissionMode };
+    this.extensionContext = { watchEngine: ctx.watchEngine, signal: ctx.controller.signal, workflow: profile?.workflow, session, repo, workspaceRoot, permissionMode: session.permissionMode };
     this.readonly = profile?.readonly ?? false;
     if (profile?.name !== undefined) this.extensionContext.profileName = profile.name;
     this.disableBash = profile?.disableBash ?? false;
@@ -119,7 +120,8 @@ export class PermissionGate {
     const allow: PermissionDecision = { behavior: 'allow', updatedInput: input };
     const extension = this.extensionTools.get(name);
     if (extension) {
-      const closeApproval = extension.name === 'detent_close_issue' && this.ctx.profile?.closePolicy === 'approve';
+      const closeApproval = extension.name === 'detent_close_issue' && extension.policy === 'always_approve' &&
+        (this.ctx.profile?.closePolicy === 'approve' || (this.ctx.profile?.closePolicy === 'auto' && this.ctx.profile.allowPlanCloseApproval));
       if (effectiveReadOnly && extension.policy !== 'readonly' && !closeApproval) return deny(readOnlyReason);
       if (extension.policy === 'readonly' || extension.policy === 'coding_auto') {
         const checked = await extension.guard?.(input, { ...this.extensionContext });

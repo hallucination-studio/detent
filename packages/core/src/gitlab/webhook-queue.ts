@@ -1,7 +1,13 @@
+import type { NormalizedGitLabEvent } from '../types.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { QueuedWebhook } from './webhook.js';
 import { SessionBusy } from '../orchestrator/turn-runtime.js';
 import { parseNoteIntent } from './command-parser.js';
+
+export function watchQueueKey(event: NormalizedGitLabEvent) {
+  const resource = event.mr?.iid ?? event.issue?.iid ?? event.pipelineId ?? event.deploymentId ?? event.ref ?? event.eventId;
+  return `watch/${event.project.id}/${resource}`;
+}
 
 function queueKey(event: QueuedWebhook, id: string, canSteer: boolean, botUsername?: string) {
   if ('handle' in event) return event.key;

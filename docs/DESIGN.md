@@ -350,7 +350,7 @@ erDiagram
     }
 ```
 
-`session_pipeline_watches` 在 `(target_project_id, status)` 与 `(session_id, status)` 上建索引。匹配仅扫描目标项目的 PENDING 行，优先按已知流水线 ID 匹配，仅对无 ID 订阅匹配 ref。success、failed、canceled、skipped 回调在一个事务中将订阅置为 RESOLVED，对未关闭会话以 `pipeline-watch:<watchId>:<pipelineId>` 去重入箱。事务提交后每个关联 Issue 唤醒一次。关单事务将尚未消费的消息置为 EXPIRED。人工关单、中止、重置和恢复耗尽将未决订阅置为 EXPIRED。`/status` 列出未决订阅。
+`session_watches` 在 `(target_project_id, watch_kind, status)`、`(session_id, status)`、`(group_id, status)` 与 `(status, next_check_at)` 上建索引，统一承接 `merge_request`、`pipeline`、`issue`、`deployment`、`tag` 与通用 `webhook` 事件监听。单目标或 `wait_mode: 'any'` 命中时在事务内将自身置 `RESOLVED`（同组其余置 `CANCELED`）并以 `watch:<watchId>:<eventKey>` 去重入箱；`wait_mode: 'all'` 在前 N-1 项命中时仅发轻量进度评论（不唤醒 LLM），最后一项命中时汇总全组摘要一次唤醒。`Watchdog` 对到期未决记录在事务外按 `60s → 120s → 300s` 退避兜底核验，超时置 `EXPIRED` 并唤醒会话。人工关单、中止、重置和恢复耗尽将未决订阅置为 `EXPIRED`。`/status` 列出未决监听。
 
 `delivery_executions` 使用 InnoDB，与 Core 外键使用相同的 `utf8mb4_bin` 排序规则。共享池初始化完成后登记提交时的角色、目标资产、Playbook 和合并 SHA。`(session_id, jumpserver_job_id)` 唯一标识会话中的任务，`(session_id, created_at)` 支持按时间列出审计记录。结果查询保存状态与摘要，首次进入 SUCCESS 或 FAILED 时保存毫秒级完成时间。`/status` 在状态和 MR 摘要下显示已有执行记录、关联审批单与任务链接。
 
@@ -380,7 +380,7 @@ erDiagram
 - `coding_auto` 在方案批准后开放。
 - `always_approve` 要求单次工具审批，生产工具额外校验生产审批人。
 
-`gitlab-release` 的 `detent_trigger_pipeline` 在编码阶段触发目标仓库流水线并自动登记回调。每次最多传 20 个变量，变量名最多 255 字符，单值最多 1000 字符。`detent_await_pipeline` 可按 ID 或 ref 等待，已结束的流水线（含 skipped）直接返回状态及 jobs。等待 GitLab 异步创建某个 ref 的流水线须由用户或 SOP 明确要求。登记后复查一次，覆盖首次读取与订阅提交之间的终态竞态。两种工具在异步等待时结束本轮、释放租约。
+`gitlab-release` 的 `detent_trigger_pipeline` 在编码阶段触发目标仓库流水线，并在 `watch` 默认为 `true` 时通过统一 `WatchEngine` 登记 `pipeline` 监听。每次最多传 20 个变量，变量名最多 255 字符，单值最多 1000 字符。异步等待统一由 Core 工具 `detent_watch` / `detent_unwatch` 承担（支持 `merge_request`、`pipeline`、`issue`、`deployment`、`tag`、`webhook` 与 `wait_mode: 'any' | 'all'`）：登记前后各实查一次覆盖终态竞态，已达终态直接返回，未决时结束本轮释放租约；同时诊断目标项目 Webhook 覆盖率并返回 `webhookWarnings`。
 
 `skills/env-topology/SKILL.md` 定义每个环境的配置文件、资产、审批交接及 `promotion_gate`。发布先记录稳定 Tag，再按环境分别修改配置、离线验证、提 MR、由负责人合并、部署和核验。需要跨仓验收时由该文件指定 gate；失败后停止晋级，沿同一套动作回退故障环境并保留工单。独立的日常运维也复用此流程。
 

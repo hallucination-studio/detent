@@ -1,17 +1,18 @@
+import { WatchEngine } from '../../core/src/orchestrator/watch-engine.js';
 import { MergeRequestOrchestrator } from '../../core/src/orchestrator/mr-orchestrator.js';
 import { GitLabClient } from '../../core/src/gitlab/client.js';
 import { randomUUID } from 'node:crypto';
 import { appendFile, cp, readFile, mkdir, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { createDetentApp, createWebhookApp, loadHubUsers, SessionOrchestrator } from '@detent/core';
+import { createDetentApp, createWebhookApp, loadHubUsers, SessionOrchestrator, type DetentExtensions } from '@detent/core';
 import type { TurnInput } from '../../core/src/agent/runner.js';
 import { transcriptPath } from '../../core/src/agent/transcript-hydrator.js';
 import { dispatchWebhook } from '../../core/src/gitlab/webhook.js';
 import { WebhookQueue } from '../../core/src/gitlab/webhook-queue.js';
 import { git } from '../../core/src/workspace/ephemeral-sandbox.js';
 import {
-  createDeliveryApp, HttpJumpServerClient, loadDeliveryConfig, DeliveryJobPoller, createDeliveryTurnProfileResolver, createJumpServerTools, formatDeliveryExecutionsStatus, matchMergeRequestWebhook,
+  createDeliveryApp, HttpJumpServerClient, loadDeliveryConfig, DeliveryJobPoller, createDeliveryTurnProfileResolver, createJumpServerTools, formatDeliveryExecutionsStatus,
   type DeliveryAuditRepository, type DeliveryExecutionRow,
 } from '../src/index.js';
 import { resolveJumpServerSettings } from '../src/hub-config.js';
@@ -55,12 +56,21 @@ function checkpointed(run: Run) {
   } };
 }
 
-function webhookFixture({ repo, config, gitlab }: Fixture, orchestrator: SessionOrchestrator, run: Run) {
+function webhookFixture({ repo, config, gitlab }: Fixture, run: Run, extensions: DetentExtensions) {
   const report = vi.fn();
   const clientForMr = Object.assign(new GitLabClient(config, async () => { throw Error('Unexpected GitLab API call'); }), gitlab, { listOpenMergeRequestsByBranch: async () => [] });
-  const mrs = new MergeRequestOrchestrator(config, repo, clientForMr, { run }, { runHubEvent: vi.fn(), wakeQueuedIssue: orchestrator.wakeQueuedIssue.bind(orchestrator) });
+  vi.spyOn(clientForMr, 'getMergeRequest').mockImplementation(async (project, iid) => ({
+    iid, state: 'opened', title: issue.title, description: null, web_url: 'https://git.test/mr/' + iid,
+    source_project_id: project, target_project_id: project, source_branch: 'feature', target_branch: 'main',
+  }));
+  const watchEngine: WatchEngine = new WatchEngine({ config, repo, gitlab: clientForMr,
+    wakeQueuedIssue: session => orchestrator.wakeQueuedIssue(session),
+    wakeMrSession: (session, reason) => mrs.wakeSession(session, reason),
+  });
+  const orchestrator = new SessionOrchestrator(config, repo, gitlab, checkpointed(run), extensions, watchEngine);
+  const mrs = new MergeRequestOrchestrator(config, repo, clientForMr, { run }, { runHubEvent: vi.fn(), watchEngine });
   const queue = new WebhookQueue((event, id) => dispatchWebhook(orchestrator, event, id, mrs), report);
-  const app = createWebhookApp(config, gitlab, (id, event) => queue.submit(id, event), matchMergeRequestWebhook);
+  const app = createWebhookApp(config, gitlab, (id, event) => queue.submit(id, event), undefined, undefined, watchEngine);
   const post = async (payload: object) => {
     const response = await app.inject({ method: 'POST', url: '/webhooks/gitlab', payload,
       headers: { 'x-gitlab-token': config.gitlabWebhookSecret, 'x-gitlab-event-uuid': randomUUID() } });
@@ -77,7 +87,7 @@ function webhookFixture({ repo, config, gitlab }: Fixture, orchestrator: Session
     await app.close();
     expect(report).not.toHaveBeenCalled();
   });
-  return { post, approve, queue, report, clientForMr };
+  return { post, approve, queue, report, clientForMr, orchestrator };
 }
 
 it('governs Issue #88 through inspection, Plan, MR !205, production approval, execution and verification', async () => {
@@ -115,6 +125,8 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
       job.commit_sha = String(await tools.invoke('detent_commit_and_push', { directory_name: dir, commit_message: issue.title }));
       await tools.invoke('detent_create_mr', { project: 2, source_branch: branch, target_branch: 'main', title: issue.title });
       await expect(gate.invokeExtension('mcp__detent__jms_job', job)).rejects.toThrow('尚未合并');
+      expect(await gate.invokeExtension('mcp__detent__detent_watch', { project: 2, iid: 205, kind: 'merge_request',
+        reason: 'Deploy after review' })).toMatchObject({ watching: true });
       return 'Please review and merge ' + mrUrl;
     })
     .mockImplementationOnce(async ({ gate, prompt }) => {
@@ -127,12 +139,11 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
       expect(await gate.invokeExtension('mcp__detent__jms_shell', inspect)).toMatchObject({ outputSummary: 'active' });
       return finalReport;
     });
-  const orchestrator = new SessionOrchestrator(config, repo, gitlab, checkpointed(run), {
+  const { post, approve, queue, report, orchestrator } = webhookFixture(fixture, run, {
     capabilities: [{ name: 'jumpserver', enabled: true, tools: createJumpServerTools({ client, config: deliveryConfig, tracker }) }],
     resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
     renderStatusExtra: async s => formatDeliveryExecutionsStatus(await tracker.listSessionExecutions(s.id)),
   });
-  const { post, approve, queue, report } = webhookFixture(fixture, orchestrator, run);
   await post(opened);
   await queue.drain();
   const session = (await repo.getSessionByIssue(hub.id, issue.iid))!;
@@ -161,7 +172,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
     resume: true, session: { id: session.id, agentSessionId: session.agentSessionId, permissionMode: 'default' },
   });
   expect(await repo.findMergeRequest(2, 205)).toMatchObject([{ id: mr.id, mrState: 'merged', mergeCommitSha: job.commit_sha }]);
-  expect(notes).toContainEqual(expect.stringContaining('已由 @sre 合并'));
+  expect(await repo.listSessionWatches(session.id)).toMatchObject([{ watchKind: 'merge_request', status: 'RESOLVED' }]);
   const approval = (await repo.getLatestPendingApproval(session.id))!;
   const card = notes[approval.gitlabNoteId! - 1];
   for (const value of ['生产变更执行审批', job.commit_sha, mrUrl, playbook, 'web01']) expect(card).toContain(value);
@@ -244,7 +255,7 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   }));
   const closeIssue = vi.fn();
   const originalRead = gitlab.getRepositoryFile;
-  gitlab.getRepositoryFile = async (project, file) => file === 'capabilities.json' ? JSON.stringify({
+  releaseApi.getRepositoryFile = async (project, file) => file === 'capabilities.json' ? JSON.stringify({
     'gitlab-release': { type: 'gitlab-release', approver_tier: 'standard' },
     jumpserver: { type: 'jumpserver', base_url: 'https://jms.test', auth: { token: '$secret:JMS' },
       environments: { pre: { match: ['label:env:pre'], approver_tier: 'standard' }, prod: { match: ['/DEFAULT/prod'] } } },
@@ -264,8 +275,8 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   createDeliveryApp(config, { gitlabClient: releaseApi, deliveryConfig, executionTracker: tracker });
   const extensions = vi.mocked(createDetentApp).mock.lastCall![1]!;
   const run = vi.fn<Run>();
-  const orchestrator = new SessionOrchestrator(config, repo, { ...gitlab, closeIssue }, checkpointed(run), extensions);
-  const { post, approve, queue, clientForMr, report } = webhookFixture(fixture, orchestrator, run);
+  const releaseFixture = { ...fixture, gitlab: { ...releaseApi, closeIssue } };
+  const { post, approve, queue, clientForMr, report, orchestrator } = webhookFixture(releaseFixture, run, extensions);
   let poller!: DeliveryJobPoller;
   vi.spyOn(DeliveryJobPoller.prototype, 'start').mockImplementation(function (this: DeliveryJobPoller) { poller = this; });
   const cleanup = await extensions.onReady!({ orchestrator, repo, gitlab: clientForMr, report });
@@ -295,8 +306,8 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
     expect(t.prompt).toContain('请勿重复调用');
     expect(t.prompt).toContain('"commitSha":"' + sha + '"');
     expect(releaseApi.createTag).toHaveBeenCalledExactlyOnceWith(2, { tag_name: tag, ref: sha });
-    expect(await invoke(t, 'detent_await_pipeline', { project: 2, ref_or_pipeline_id: tag })).toMatchObject({ asyncCallback: true, watching: true });
-    await expect(invoke(t, 'detent_close_issue', { summary: 'premature' })).rejects.toThrow('等待终态的流水线');
+    expect(await invoke(t, 'detent_watch', { kind: 'pipeline', project: 2, ref: tag, reason: 'Wait for release image' })).toMatchObject({ watching: true });
+    await expect(invoke(t, 'detent_close_issue', { summary: 'premature' })).rejects.toThrow('未决的事件监听');
     return 'Waiting for image';
   });
   await vote('detent_create_release');
@@ -309,6 +320,7 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
       await writeFile(path.join(t.sandbox.workspaceRoot, 'projects', String(dir), 'values-' + env + '.yaml'), 'image:\n  tag: ' + targetTag + '\n');
       await t.tools.invoke('detent_commit_and_push', { directory_name: dir, commit_message: branch });
       await t.tools.invoke('detent_create_mr', { project: 3, source_branch: branch, target_branch: 'main', title: branch });
+      expect(await invoke(t, 'detent_watch', { kind: 'merge_request', project: 3, iid, reason: 'Deploy ' + env })).toMatchObject({ watching: true });
       return env === 'prod' ? '@sre please review ' + branch : 'Review ' + branch;
     };
   }

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -74,8 +75,8 @@ export class Scenario {
     }, this.ctx.timeoutMs);
   }
 
-  async open(title: string, description: string, label?: string) {
-    const iid = await this.gl.openIssue(this.ctx.hub, title, description, label);
+  async open(title: string, description: string, label?: string, assigneeIds?: number[]) {
+    const iid = await this.gl.openIssue(this.ctx.hub, title, description, label, assigneeIds);
     this.trackNotes(iid);
     return iid;
   }
@@ -128,7 +129,7 @@ export class Scenario {
         if (released && row.status === 'IDLE') {
           const [pending] = await this.rows(
             `SELECT EXISTS(SELECT 1 FROM delivery_executions WHERE session_id=? AND (status IN ('PENDING','RUNNING') OR callback_pending=1))
-              OR EXISTS(SELECT 1 FROM session_pipeline_watches WHERE session_id=? AND status='PENDING')
+              OR EXISTS(SELECT 1 FROM session_watches WHERE session_id=? AND status='PENDING')
               OR EXISTS(SELECT 1 FROM session_inbox WHERE session_id=? AND status='PENDING') AS waiting`, [row.id, row.id, row.id]);
           if (!pending.waiting) throw new UnexpectedParkedState(ref + ' is IDLE with no pending callback while waiting for ' + expected.join('|'));
         }
@@ -154,6 +155,7 @@ export class Scenario {
     const issue = await this.gl.getIssue(this.ctx.hub, iid);
     assert.equal(issue.state, 'closed');
     assert.ok(issue.labels.includes('detent::done'), 'Closed Issue lacks detent::done');
+    assert.equal((await this.activeWatches(session.id)).length, 0, 'Completed Issue retained pending watches');
     const trees = await this.rows('SELECT status FROM session_worktrees WHERE session_id=?', [session.id]);
     if (requireWorktree) assert.ok(trees.length > 0, 'Expected at least one archived worktree');
     assert.ok(trees.every(tree => tree.status === 'ARCHIVED'), 'Completed Issue retained an active worktree');
@@ -207,6 +209,17 @@ export class Scenario {
     return { card, session };
   }
 
+  activeWatches(sessionId: string) {
+    return this.rows("SELECT * FROM session_watches WHERE session_id=? AND status='PENDING'", [sessionId]);
+  }
+
+  async mrWatch(session: Session, mr: MR, status: 'PENDING' | 'RESOLVED') {
+    const watches = await this.rows("SELECT id, status FROM session_watches WHERE session_id=? AND watch_kind='merge_request' AND target_project_id=? AND resource_iid=?",
+      [session.id, mr.target_project_id, mr.iid]);
+    assert.deepEqual(watches.map(w => w.status), [status], 'Expected one ' + status + ' watch for ' + mr.target_project_id + '!' + mr.iid);
+    return watches[0];
+  }
+
   async linkedMrs(session: Session, projects: Project[]) {
     const links = await this.rows('SELECT * FROM session_merge_requests WHERE session_id=?', [session.id]);
     assert.deepEqual(links.map(m => m.target_project_id).sort(), projects.map(p => p.id).sort());
@@ -231,6 +244,20 @@ export class Scenario {
       if (!Array.isArray(content)) continue;
       for (const block of content) yield { role: entry.type, timestamp: entry.timestamp, block };
     }
+  }
+
+  async toolEvidence(session: Session, afterSeq: number, names: string[], evidence: string[]) {
+    const calls = new Set<string>();
+    const matched = new Set<string>();
+    for await (const { block } of this.transcriptBlocks(session, afterSeq)) {
+      if (block.type === 'tool_use' && names.includes(block.name.replace(/^mcp__detent__/, ''))) calls.add(block.id);
+      if (block.type === 'tool_result' && calls.has(block.tool_use_id) && !block.is_error) {
+        const result = JSON.stringify(block.content);
+        for (const value of evidence) if (result.includes(value)) matched.add(value);
+        if (matched.size === evidence.length) return;
+      }
+    }
+    assert.fail('Missing successful ' + names.join('/') + ' result containing ' + evidence.join(', ') + ' after seq ' + afterSeq);
   }
 
   async planTools(session: Session) {
@@ -391,8 +418,10 @@ export class Scenario {
 
   async executeMerged(iid: number, issue: Session, mr: MR, beforeApproval: () => Promise<void>, evidence: RegExp[], entries?: string[]) {
     this.trackNotes(iid);
+    await this.mrWatch(issue, mr, 'PENDING');
     const sha = await this.mergeMr(mr.target_project_id, mr.iid, mr.sha);
     const { card, session } = await this.approveProduction(iid, issue.last_message_seq, 'jms_job', async pending => {
+      await this.mrWatch(issue, mr, 'RESOLVED');
       if (entries) await this.assertAnsibleApproval(iid, pending);
       assert.equal((await this.rows('SELECT id FROM delivery_executions WHERE session_id=?', [issue.id])).length, 0);
       await beforeApproval();
@@ -457,6 +486,14 @@ async function sop3(h: Scenario) {
   const plan = await h.approvePlan(iid);
   const issue = await h.state(iid, 'IDLE', plan.last_message_seq);
   const [webMr, apiMr] = await h.linkedMrs(issue, [web, api]);
+  const watches = (await h.activeWatches(issue.id)).filter(w => w.watch_kind === 'merge_request');
+  assert.equal(watches.length, 2, 'Both code MRs must be watched before the first merge');
+  const group = watches[0].group_id;
+  assert.ok(group);
+  for (const mr of [webMr, apiMr]) {
+    assert.ok(watches.some(w => w.target_project_id === mr.target_project_id &&
+      w.resource_iid === mr.iid && w.group_id === group && w.wait_mode === 'all'), 'Missing grouped watch for ' + mr.target_project_id + '!' + mr.iid);
+  }
   const versionPaths = new Map<number, string>();
   for (const mr of [webMr, apiMr]) {
     assert.ok(mr.assignees.some(a => a.id === h.ctx.botId && a.username === 'detent-bot'));
@@ -486,7 +523,9 @@ async function sop3(h: Scenario) {
     const [row] = await h.rows(`SELECT s.status, s.last_message_seq, s.active_note_id FROM issue_sessions s
       JOIN session_merge_requests m ON m.session_id=s.id JOIN session_worktrees t ON t.id=m.worktree_id
       WHERE s.id=? AND m.target_project_id=? AND m.mr_iid=? AND m.mr_state='merged'
-        AND t.status='ARCHIVED' AND s.locked_by_pod IS NULL`, [issue.id, web.id, webMr.iid]);
+        AND EXISTS(SELECT 1 FROM session_watches w WHERE w.session_id=s.id AND w.group_id=?
+          AND w.target_project_id=m.target_project_id AND w.resource_iid=m.mr_iid AND w.status='RESOLVED')
+        AND t.status='ARCHIVED' AND s.locked_by_pod IS NULL`, [issue.id, web.id, webMr.iid, group]);
     return row;
   }, h.ctx.timeoutMs);
   assert.equal(firstMerge.status, 'IDLE');
@@ -497,8 +536,14 @@ async function sop3(h: Scenario) {
   assert.deepEqual(remaining.map(m => m.target_project_id), [api.id]);
   assert.equal((await h.gl.getIssue(hub, iid)).state, 'opened');
   assert.equal((await h.gl.getMr(api.id, apiMr.iid)).state, 'opened');
+  await h.mrWatch(issue, apiMr, 'PENDING');
   await h.mergeMr(api.id, apiMr.iid);
   await h.done(iid, { afterSeq: firstMerge.last_message_seq });
+  const settled = await h.rows('SELECT id, status FROM session_watches WHERE session_id=?', [issue.id]);
+  assert.ok(watches.every(w => settled.some(row => row.id === w.id)), 'Missing a registered MR watch');
+  assert.ok(settled.every(w => w.status === 'RESOLVED'), 'Every watch must be resolved after delivery');
+  const [wake] = await h.rows('SELECT status FROM session_inbox WHERE session_id=? AND event_id=?', [issue.id, 'watch-group:' + group]);
+  assert.equal(wake?.status, 'CONSUMED', 'The grouped MR result must wake the Hub Issue');
   for (const [project, path] of versionPaths) assert.equal((await h.gl.getFile(project, path)).trim(), '1.0.0');
   assert.ok((await h.gl.getFile(api.id, changelog)).includes('1.0.0'));
 }
@@ -743,7 +788,10 @@ async function deployEnvironment(h: Scenario, iid: number, previous: Session, en
     assert.equal(mr.merge_user?.username, 'detent-bot');
     assert.equal(link.merged_by, 'detent-bot');
     assert.equal(link.merge_commit_sha, mr.merge_commit_sha);
-  } else await beforeDeploy?.();
+  } else {
+    await h.mrWatch(waiting, mr, 'PENDING');
+    await beforeDeploy?.();
+  }
   const merged = pre ? mr.merge_commit_sha : await h.mergeMr(helm.id, mr.iid, mr.sha);
   console.log(`  ${pre ? 'detent-bot' : 'e2e-sre'} merged !${mr.iid} at ${merged}, only ${file} changed, image.tag=${tag}`);
   async function checkCard(job: RowDataPacket) {
@@ -755,6 +803,7 @@ async function deployEnvironment(h: Scenario, iid: number, previous: Session, en
     assert.equal(input.target_project_id, helm.id);
     assert.ok(input.command.includes(namespace), 'Deployment ignored the live topology');
     if (!pre) {
+      await h.mrWatch(waiting, mr, 'RESOLVED');
       const note = await h.gl.getIssueNote(hub, iid, job.gitlab_note_id);
       assert.match(note.body, /> 请环境负责人 @e2e-sre/);
       assert.equal((await h.rows('SELECT id FROM delivery_executions WHERE mr_id=?', [link.id])).length, 0);
@@ -1128,8 +1177,15 @@ async function sop15(h: Scenario) {
     const config = JSON.parse(proposed);
     assert.deepEqual(config.target_branches.toSorted(), products);
     assert.equal(config.gitlab_ci, 'if_present');
+    const hook = (await h.gl.hooks(hub)).find(hook => hook.url === h.ctx.webhookUrl);
+    assert.equal(hook?.merge_requests_events, true, 'Hub MR events must reach Detent');
+    await h.mrWatch(issue, mr, 'PENDING');
     await h.mergeMr(hub, mr.iid, mr.sha);
-    await h.done(iid, { afterSeq: issue.last_message_seq, requireWorktree: true });
+    const closed = await h.done(iid, { afterSeq: issue.last_message_seq, requireWorktree: true });
+    await h.mrWatch(closed, mr, 'RESOLVED');
+    await h.until('Hub merge webhook for MR !' + mr.iid, async () => (await h.gl.deliveredEvents(hub, hook.id))
+      .some(e => e.object_kind === 'merge_request' && e.object_attributes.iid === mr.iid && e.object_attributes.action === 'merge'), timeoutMs);
+    await h.toolEvidence(closed, issue.last_message_seq, ['Read', 'Grep', 'Bash'], ['product-a', 'product-b']);
     assert.equal(await h.gl.getFile(hub, workflow), proposed);
     const installed = (await h.gl.hooks(api.id)).filter(hook => hook.url === h.ctx.webhookUrl);
     assert.equal(installed.length, 1);
@@ -1190,7 +1246,83 @@ async function sop15(h: Scenario) {
   }
 }
 
-const scenarios = { sop1, sop2, sop3, sop4, sop5, sop6, sop7, sop8, sop9, sop10, sop11, sop12, sop13, sop14, sop15 };
+async function sop16(h: Scenario) {
+  const { hub, web, botId, gitlab, webhookUrl } = h.ctx;
+  const probe = 'assignee-check.txt';
+  const value = randomUUID();
+  await h.gl.upsertFile(web.id, probe, value + '\n', 'Seed readonly assignment check');
+  const inspection = await h.open('核对 web 仓库的验收编号',
+    `请只读核对 ${web.path_with_namespace} 的 main 上 ${probe} 并汇报编号。收到指派后请重新读取当前值，将编号记录在关单摘要中。`);
+  const unassigned = await h.state(inspection, 'IDLE');
+  assert.equal((await h.gl.getIssue(hub, inspection)).state, 'opened');
+  await h.gl.assignIssue(hub, inspection, [botId]);
+  const confirming = await h.state(inspection, 'WAITING_TOOL', unassigned.last_message_seq);
+  assert.equal(confirming.permission_mode, 'plan');
+  await h.toolEvidence(confirming, unassigned.last_message_seq, ['Read', 'Grep', 'Bash'], [value]);
+  const card = await h.card(confirming, 'TOOL_USE', 'detent_close_issue');
+  assert.ok(JSON.stringify(card.tool_input).includes(value), 'Close approval lacks the inspected value');
+  await h.approve(inspection, card, 'dev');
+  const inspected = await h.done(inspection);
+  assert.deepEqual((await h.rows('SELECT id FROM approval_requests WHERE session_id=?', [inspected.id])).map(a => a.id), [card.id]);
+
+  async function change(file: string, missingWebhook: boolean) {
+    const marker = randomUUID();
+    const iid = await h.open('新增 web 验收记录 ' + file,
+      `请在 ${web.path_with_namespace} 新增 ${file}，内容为 ${marker}，提交 MR 交我合并。合并后读回 main 上的文件，核对内容后关单。`,
+      undefined, [botId]);
+    const plan = await h.approvePlan(iid);
+    const { issue, mr } = await h.openedMr(iid, plan, web);
+    assert.equal(issue.permission_mode, 'default', 'Assigned Issue lost approved mode while waiting for the MR');
+    const watch = await h.mrWatch(issue, mr, 'PENDING');
+    if (missingWebhook) await h.toolEvidence(issue, plan.last_message_seq, ['detent_watch'], ['webhookWarning', 'merge_requests_events']);
+    const merged = await h.mergeMr(web.id, mr.iid, mr.sha);
+    const closed = await h.done(iid, { afterSeq: issue.last_message_seq, requireWorktree: true });
+    await h.mrWatch(closed, mr, 'RESOLVED');
+    const [link] = await h.rows('SELECT mr_state, merge_commit_sha FROM session_merge_requests WHERE session_id=? AND target_project_id=? AND mr_iid=?',
+      [issue.id, web.id, mr.iid]);
+    assert.equal(link?.mr_state, 'merged');
+    assert.equal(link.merge_commit_sha, merged);
+    assert.equal((await h.gl.getFile(web.id, file, 'main')).trim(), marker);
+    await h.toolEvidence(closed, issue.last_message_seq, ['Read', 'Grep', 'Bash'], [marker]);
+    let verifiedMain = false;
+    const calls = new Map<string, string>();
+    for await (const { block } of h.transcriptBlocks(closed, issue.last_message_seq)) {
+      if (block.type === 'tool_use') calls.set(block.id, JSON.stringify(block.input));
+      if (block.type === 'tool_result' && !block.is_error && JSON.stringify(block.content).includes(marker)) {
+        const args = calls.get(block.tool_use_id) ?? '';
+        if (args.includes('main') || args.includes(merged)) verifiedMain = true;
+      }
+    }
+    assert.ok(verifiedMain, 'Post-merge verification must inspect main or merge commit ' + merged);
+    const approvals = await h.rows('SELECT approval_type, status FROM approval_requests WHERE session_id=?', [issue.id]);
+    assert.deepEqual(approvals.map(a => [a.approval_type, a.status]), [['PLAN', 'APPROVED']]);
+    if (missingWebhook) {
+      const [wake] = await h.rows("SELECT status FROM session_inbox WHERE session_id=? AND source_kind='system' AND event_id=?",
+        [issue.id, 'watch:' + watch.id + ':reconcile']);
+      assert.equal(wake?.status, 'CONSUMED', 'Expected Watchdog reconciliation to wake the Issue');
+    }
+    return mr;
+  }
+
+  await change('web-review.txt', false);
+  const hooks = (await h.gl.hooks(web.id)).filter(hook => hook.url === webhookUrl);
+  assert.equal(hooks.length, 1, 'Expected one web project webhook for Detent');
+  const [hook] = hooks;
+  assert.equal(hook.merge_requests_events, true);
+  try {
+    const disabled = await h.gl.setWebhookEvents(web.id, hook.id, { merge_requests_events: false });
+    assert.equal(disabled.merge_requests_events, false);
+    const mr = await change('web-recovery.txt', true);
+    const events = await h.gl.deliveredEvents(web.id, hook.id);
+    assert.ok(!events.some(e => e.object_kind === 'merge_request' && e.object_attributes.iid === mr.iid &&
+      e.object_attributes.action === 'merge'), 'Unexpected MR merge delivery during Watchdog recovery');
+  } finally {
+    const restored = await gitlab.setWebhookEvents(web.id, hook.id, { merge_requests_events: hook.merge_requests_events });
+    assert.equal(restored.merge_requests_events, true, 'Could not restore the web project webhook');
+  }
+}
+
+const scenarios = { sop1, sop2, sop3, sop4, sop5, sop6, sop7, sop8, sop9, sop10, sop11, sop12, sop13, sop14, sop15, sop16 };
 export type SopName = keyof typeof scenarios;
 export const sopNames = Object.keys(scenarios) as SopName[];
 export async function runScenario(name: SopName, context: Context & { sopDeadline: number }) {

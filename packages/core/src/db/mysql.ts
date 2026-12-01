@@ -58,9 +58,14 @@ export async function initMySqlSchema(pool: Pool) {
       mr_state VARCHAR(32) NOT NULL, merge_commit_sha VARCHAR(64), merged_by VARCHAR(128), merged_at DATETIME(3),
       latest_pipeline_id BIGINT, latest_pipeline_status VARCHAR(64), ${timestamps},
       UNIQUE(session_id, target_project_id, mr_iid), INDEX(target_project_id, source_branch), INDEX(target_project_id, mr_iid))`,
-    `session_pipeline_watches (id CHAR(36) PRIMARY KEY, ${sessionFK}, target_project_id BIGINT NOT NULL,
-      pipeline_id BIGINT NULL, ref_name VARCHAR(255) NULL, status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
-      created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), INDEX(target_project_id, status), INDEX(session_id, status))`,
+    `session_watches (id CHAR(36) PRIMARY KEY, ${sessionFK}, group_id CHAR(36), wait_mode VARCHAR(16) NOT NULL DEFAULT 'any',
+      watch_kind VARCHAR(32) NOT NULL, target_project_id BIGINT NOT NULL, resource_iid BIGINT, ref_name VARCHAR(255),
+      target_states JSON NOT NULL, reason VARCHAR(512) NOT NULL, status VARCHAR(16) NOT NULL DEFAULT 'PENDING',
+      result_summary MEDIUMTEXT, next_check_at DATETIME(3), expires_at DATETIME(3),
+      created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), resolved_at DATETIME(3),
+      INDEX idx_watch_match(target_project_id, watch_kind, status), INDEX idx_watch_session(session_id, status),
+      INDEX idx_watch_group(group_id, status), INDEX idx_watch_reconcile(status, next_check_at),
+      INDEX idx_watch_expires(status, expires_at, id))`,
     `approval_requests (id CHAR(36) PRIMARY KEY, ${sessionFK}, approval_type VARCHAR(32) NOT NULL,
       gitlab_note_id BIGINT, tool_name VARCHAR(128) NOT NULL, tool_input JSON NOT NULL,
       status VARCHAR(32) NOT NULL DEFAULT 'PENDING', decided_by VARCHAR(128), decision_comment TEXT,
@@ -71,6 +76,12 @@ export async function initMySqlSchema(pool: Pool) {
     await pool.query(
       'CREATE TABLE IF NOT EXISTS ' + table + ' ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin',
     );
+  const [legacyWatches] = await pool.query<RowDataPacket[]>(`SELECT 1 FROM INFORMATION_SCHEMA.TABLES
+    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='session_pipeline_watches'`);
+  if (legacyWatches.length) await pool.query(`INSERT IGNORE INTO session_watches
+    (id,session_id,watch_kind,target_project_id,resource_iid,ref_name,target_states,reason,created_at,next_check_at,expires_at)
+    SELECT id,session_id,'pipeline',target_project_id,pipeline_id,ref_name,'["success","failed","canceled","skipped"]',
+      'Migrated pipeline watch',created_at,NOW(3),DATE_ADD(NOW(3), INTERVAL 7 DAY) FROM session_pipeline_watches WHERE status='PENDING'`);
   // In the legacy schema the runtime ID is the VARCHAR(128) immediately before its message cursor.
   const [columns] = await pool.query<RowDataPacket[]>('SHOW COLUMNS FROM issue_sessions');
   const legacyId = columns[columns.findIndex(column => column.Field === 'last_message_seq') - 1];

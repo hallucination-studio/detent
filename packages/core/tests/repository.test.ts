@@ -149,21 +149,22 @@ it('consumes and resolves locked rows transactionally, with durable, bounded inb
     expect(cx.rollback).toHaveBeenCalledOnce();
     expect(cx.release).toHaveBeenCalledTimes(2);
     const watch = '8c505750-d8de-447f-a1ef-6aacd037bb72';
-    const event = { sessionId: 's', sourceKind: 'system', eventId: 'pipeline-watch:' + watch + ':' + Number.MAX_SAFE_INTEGER, content: 'success' };
-    const row = [[{ id: watch, session_id: 's', status: 'PENDING' }], []];
-    const resolve = () => repo.resolveMatchingPipelineWatches(4, Number.MAX_SAFE_INTEGER, 'v2', { inbox: () => event });
-    cx.query.mockResolvedValueOnce(row).mockResolvedValueOnce([{}, []]).mockRejectedValueOnce(Error('inbox unavailable'));
+    const eventKey = 'a'.repeat(64);
+    const resolve = () => repo.resolveSessionWatches([{ watchId: watch, eventKey, resultSummary: 'success' }]);
+    const lookup = vi.spyOn(pool, 'query').mockResolvedValue([[{ session_id: 's', group_id: null }] as RowDataPacket[], []]);
+    const lockedRows = () => cx.query.mockResolvedValueOnce([[{ id: 's', status: 'IDLE' }], []])
+      .mockResolvedValueOnce([[{ id: watch, session_id: 's', status: 'PENDING', reason: 'verify' }], []])
+      .mockResolvedValueOnce([{}, []]);
+    lockedRows().mockRejectedValueOnce(Error('inbox unavailable'));
     await expect(resolve()).rejects.toThrow('inbox unavailable');
     expect(cx.rollback).toHaveBeenCalledTimes(2);
-    cx.query.mockResolvedValueOnce(row).mockResolvedValueOnce([{}, []]).mockResolvedValueOnce([{}, []]);
-    expect(await resolve()).toMatchObject([{ id: watch, status: 'RESOLVED' }]);
-    const [insert, durable] = cx.query.mock.lastCall!;
+    lockedRows().mockResolvedValueOnce([{}, []]);
+    expect(await resolve()).toMatchObject([{ action: 'wake', watch: { id: watch, status: 'RESOLVED' } }]);
+    const [insert, values] = cx.query.mock.lastCall!;
     expect(insert).toContain('INSERT IGNORE INTO session_inbox');
-    expect(insert).toContain("FROM issue_sessions WHERE id=? AND status <> 'DONE'");
-    expect(durable).toEqual([expect.stringMatching(/^[a-f0-9]{64}$/), 'system', null, null, 'success', 's']);
-    const enqueue = vi.spyOn(pool, 'query').mockResolvedValue([[], []]);
-    await repo.enqueueSessionInbox(event);
-    expect(enqueue.mock.lastCall?.[1]).toEqual(durable);
+    expect(values).toEqual([[['s', expect.stringMatching(/^[a-f0-9]{64}$/), 'system', 'verify — success']]]);
+    await repo.enqueueSessionInbox({ sessionId: 's', sourceKind: 'system', eventId: 'watch:' + watch + ':' + eventKey, content: 'success' });
+    expect(lookup.mock.lastCall?.[1]).toContain(values[0][0][1]);
   } finally {
     await pool.end();
   }

@@ -106,7 +106,7 @@ async function setup(policy: Record<string, unknown> = {}, guard?: DetentExtensi
   vi.spyOn(gitlab, 'buildAuthenticatedCloneUrl').mockImplementation(url => url);
   const runner = { run: vi.fn<(turn: TurnInput) => Promise<string>>().mockResolvedValue('{"status":"PASSED","summary":"OK"}') };
   const auto = new MrAutoMerge(cfg, repo, gitlab, runner, guard);
-  const worker = new MergeRequestOrchestrator(cfg, repo, gitlab, runner, { autoMerge: auto, wakeQueuedIssue: vi.fn(), runHubEvent: vi.fn() });
+  const worker = new MergeRequestOrchestrator(cfg, repo, gitlab, runner, { autoMerge: auto, runHubEvent: vi.fn() });
   const issues = new SessionOrchestrator(cfg, repo, gitlab, runner);
   const errors: unknown[] = [];
   const queue = new WebhookQueue((event, id) => dispatchWebhook(issues, event, id, worker), error => errors.push(error));

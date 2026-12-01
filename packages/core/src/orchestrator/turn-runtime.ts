@@ -74,7 +74,7 @@ export class TurnRuntime {
     if (!['PLANNING', 'CODING'].includes(s.status)) return false;
     await this.expire(s);
     if (s.recoveryAttempts >= this.config.watchdogMaxRecoveries) {
-      await this.repo.expireSessionPipelineWatches(s.id);
+      await this.repo.expireSessionWatches(s.id);
       await this.repo.failRecovery(s.id);
       await channel.createNote('自动恢复次数已用尽，请检查会话并重新发送待处理的指示。');
       await channel.syncStatusLabel('FAILED');

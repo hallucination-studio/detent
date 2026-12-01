@@ -1,3 +1,4 @@
+import type { WatchEngine } from './orchestrator/watch-engine.js';
 import type { AgentRunner } from './agent/runner.js';
 import type { AppConfig } from './config.js';
 import type { HubCapabilitiesDocument } from './workflows/hub-capabilities.js';
@@ -20,6 +21,7 @@ interface WorkflowToolConfig {
 }
 
 export interface ExtensionToolContext {
+  watchEngine?: Pick<WatchEngine, 'registerWatches'>;
   signal?: AbortSignal;
   workflow?: WorkflowToolConfig;
   session: IssueSessionRow;
@@ -84,6 +86,8 @@ export interface TurnProfile {
   formatApprovalDenial?(params: ApprovalVote): string | undefined | Promise<string | undefined>;
   workflow?: WorkflowToolConfig;
   closePolicy?: IssueClosePolicy;
+  assignedToBot?: boolean;
+  allowPlanCloseApproval?: boolean;
   canCloseIssue?(ctx: { session: IssueSessionRow; repo: DetentRepository }): Promise<{ ok: true } | { ok: false; reason: string }>;
   blockedMessage?: string;
   name?: string;

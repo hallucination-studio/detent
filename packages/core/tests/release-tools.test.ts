@@ -1,6 +1,8 @@
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { createGitLabReleaseCapability, createGitLabReleaseTools, type ReleaseGitLab } from '../src/index.js';
+import { createGitLabReleaseCapability, createGitLabReleaseTools } from '../src/index.js';
+import { GitLabClient } from '../src/gitlab/client.js';
+import { WatchEngine } from '../src/orchestrator/watch-engine.js';
 import { ColdHold, PermissionGate } from '../src/agent/permission-gate.js';
 import { loadConfig } from '../src/config.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
@@ -20,13 +22,13 @@ async function setup(blockFailedPipeline = true) {
     createPipeline: vi.fn(), getPipeline: vi.fn(), listPipelines: vi.fn(), getPipelineJobs: vi.fn(),
     createTag: vi.fn().mockResolvedValue(tag),
     createRelease: vi.fn().mockResolvedValue({ tag_name: tag.name, _links: { self: url } }),
-  } satisfies ReleaseGitLab;
+  };
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'test');
   session.permissionMode = 'default';
   const ctx = { session, repo, permissionMode: session.permissionMode, workspaceRoot: '/workspace' };
-  const [list, release, trigger, wait] = createGitLabReleaseTools({ gitlab, blockFailedPipeline });
-  return { gitlab, ctx, list, release, trigger, wait };
+  const [list, release, trigger] = createGitLabReleaseTools({ gitlab, blockFailedPipeline });
+  return { gitlab, ctx, list, release, trigger };
 }
 
 it('registers the optional pack and lists bounded, searchable tags', async () => {
@@ -34,7 +36,7 @@ it('registers the optional pack and lists bounded, searchable tags', async () =>
   const pack = createGitLabReleaseCapability({ gitlab });
   expect(pack).toMatchObject({ name: 'gitlab-release', enabled: true, tools: [
     { name: 'detent_list_tags', policy: 'readonly' }, { name: 'detent_create_release', policy: 'always_approve' },
-    { name: 'detent_trigger_pipeline', policy: 'coding_auto' }, { name: 'detent_await_pipeline', policy: 'readonly' },
+    { name: 'detent_trigger_pipeline', policy: 'coding_auto' },
   ] });
   const schema = z.object(list.schema);
   expect(schema.safeParse({ project: 0 }).success).toBe(false);
@@ -145,10 +147,13 @@ it('reports a concurrent tag change when GitLab returns a release on another com
   expect(gitlab.createRelease).toHaveBeenCalledOnce();
 });
 
-it('subscribes to an explicit ref or pipeline ID, returns terminal jobs, and closes the registration race', async () => {
-  const { gitlab, ctx, trigger, wait } = await setup();
+it('registers triggered pipelines by ID unless disabled and reports registration failures without retriggering', async () => {
+  const { gitlab, ctx, trigger } = await setup();
   const pipeline = { id: 91, ref: 'main', status: 'pending', web_url: 'https://git.example/pipelines/91' };
-  const jobs = [{ id: 3, name: 'test', status: 'success' }];
+  const config = loadConfig({});
+  const client = Object.assign(new GitLabClient(config), gitlab);
+  const watchEngine = new WatchEngine({ gitlab: client, repo: ctx.repo, config, wakeMrSession: vi.fn(), wakeQueuedIssue: vi.fn() });
+  const context = { ...ctx, watchEngine };
   const args = { project: 7, ref: 'main', variables: { RELEASE_TAG: 'v2' } };
   const triggerSchema = z.object(trigger.schema);
   for (const key of ['', '9INVALID', 'BAD-KEY', 'A B']) expect(triggerSchema.safeParse({ ...args, variables: { [key]: 'v' } }).success).toBe(false);
@@ -158,27 +163,17 @@ it('subscribes to an explicit ref or pipeline ID, returns terminal jobs, and clo
     expect(triggerSchema.safeParse({ ...args, variables }).success).toBe(false);
   gitlab.createPipeline.mockResolvedValue(pipeline);
   gitlab.getPipeline.mockResolvedValue(pipeline);
-  gitlab.listPipelines.mockResolvedValue([]);
-  gitlab.getPipelineJobs.mockResolvedValue(jobs);
-  const awaitTarget = (target: string | number) => wait.execute({ project: 7, ref_or_pipeline_id: target }, ctx);
-  expect(await trigger.execute(triggerSchema.parse(args), ctx)).toMatchObject({ pipelineId: 91, status: 'pending', webUrl: pipeline.web_url, asyncCallback: true });
+  await expect(trigger.execute(args, ctx)).rejects.toThrow('未配置事件监听');
+  expect(gitlab.createPipeline).not.toHaveBeenCalled();
+  expect(await trigger.execute(triggerSchema.parse(args), context)).toMatchObject({ pipelineId: 91, asyncCallback: true });
   expect(gitlab.createPipeline).toHaveBeenCalledExactlyOnceWith(7, { ref: 'main', variables: args.variables });
-  expect(await awaitTarget('v2')).toMatchObject({ watching: true, pipelineId: null });
-  expect(await awaitTarget(91)).toMatchObject({ watching: true, pipelineId: 91 });
-  expect(await ctx.repo.listSessionPipelineWatches(ctx.session.id)).toMatchObject([
-    { targetProjectId: 7, pipelineId: 91, refName: 'main' }, { pipelineId: null, refName: 'v2' }, { pipelineId: 91 },
+  expect(await ctx.repo.listSessionWatches(ctx.session.id, true)).toMatchObject([
+    { targetProjectId: 7, watchKind: 'pipeline', resourceIid: 91, refName: 'main' },
   ]);
-  for (const status of ['success', 'failed', 'skipped', 'canceled']) {
-    gitlab.listPipelines.mockResolvedValueOnce([{ ...pipeline, status }]);
-    expect(await awaitTarget('main')).toMatchObject({ status, jobs, pipelineId: 91 });
-  }
-  gitlab.getPipeline.mockRejectedValueOnce(Error('GitLab HTTP 404'));
-  await expect(awaitTarget(92)).rejects.toThrow('404');
-  expect(await ctx.repo.listSessionPipelineWatches(ctx.session.id)).toHaveLength(3);
+  expect(await trigger.execute({ ...args, watch: false }, ctx)).toMatchObject({ pipelineId: 91 });
   gitlab.getPipeline.mockResolvedValueOnce({ ...pipeline, status: 'success' });
-  expect(await trigger.execute(args, ctx)).toMatchObject({ status: 'success', pipelineId: 91 });
-  expect((await ctx.repo.listSessionPipelineWatches(ctx.session.id)).map(w => w.status)).toEqual(['PENDING', 'PENDING', 'PENDING', 'RESOLVED']);
+  expect(await trigger.execute(args, context)).toMatchObject({ alreadySatisfied: true, asyncCallback: false });
   gitlab.getPipeline.mockRejectedValueOnce(Error('GitLab HTTP 503'));
-  expect(await trigger.execute(args, ctx)).toMatchObject({ pipelineId: 91, asyncCallback: true, verificationError: 'GitLab HTTP 503' });
-  expect((await ctx.repo.listSessionPipelineWatches(ctx.session.id)).at(-1)?.status).toBe('PENDING');
+  expect(await trigger.execute(args, context)).toMatchObject({ pipelineId: 91, asyncCallback: false, watchError: 'GitLab HTTP 503' });
+  expect(await ctx.repo.listSessionWatches(ctx.session.id)).toHaveLength(1);
 });

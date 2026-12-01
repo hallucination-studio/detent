@@ -1,5 +1,5 @@
 import type { LiveMr, MergeRequestDiscussion, MergeRequestNote } from '../gitlab/client.js';
-import type { IssueSessionRow, SessionWorktreeRow, SessionMergeRequestRow } from '../types.js';
+import type { IssueSessionRow, SessionWorktreeRow, SessionMergeRequestRow, SessionWatchRow } from '../types.js';
 import { renderSummary } from '../gitlab/note-streamer.js';
 
 function permissionPrompt(readonly: boolean, mode: IssueSessionRow['permissionMode']) {
@@ -13,6 +13,9 @@ export function buildSystemPrompt(
   trees: SessionWorktreeRow[],
   mrs: SessionMergeRequestRow[],
   readonly: boolean,
+  watches: SessionWatchRow[] = [],
+  assignedToBot = false,
+  closeable = false,
 ) {
   return [
     '你正在 GitLab 工作区项目 ' +
@@ -23,6 +26,12 @@ export function buildSystemPrompt(
       session.issueTitle,
     '每个 Issue 对应一个会话，可关联多个项目和 MR。',
     permissionPrompt(readonly, session.permissionMode),
+    assignedToBot || closeable ? '你负责推进本工单。每轮先完成能直接推进的步骤。' : '本工单处于协作模式，按需汇报或提交方案。',
+    '下一步依赖 MR 合并或关闭、流水线、部署、关联工单、Tag 或其他外部事件时，自主调用 detent_watch，reason 写明等待目标与唤醒后的动作，再结束本轮。多项依赖须全部就绪时一次传入 targets 并设 wait_mode="all"。本轮能自行完成时无需监听。',
+    closeable && '验收条件全部满足后调用 detent_close_issue 完结工单。',
+    '仅在需要人工决策或遇到无法自行解决的阻塞时向用户提问。',
+    watches.length > 0 && '已登记的待决监听：\n' + watches.map(w =>
+      `- ${w.id} · ${w.watchKind} ${w.targetProjectId}/${w.resourceIid ?? w.refName} → ${w.targetStates.join(', ')}（${w.reason}）`).join('\n'),
     '输出要求：面向研发/运维工程师，结论先行、精炼干练（方案 15–25 行内，汇报 10–20 行内，善用短列表或短表格）。不要向用户提及内部工具名、“已排期关闭”、“自动关单关键词”或沙箱路径等系统细节。',
     renderSummary(trees, mrs, { includeWorktrees: true }),
   ].filter(Boolean).join('\n');

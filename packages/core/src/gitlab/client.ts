@@ -19,10 +19,12 @@ interface ProjectHook {
   merge_requests_events: boolean;
   pipeline_events: boolean;
   deployment_events: boolean;
+  tag_push_events?: boolean;
 }
 interface Issue {
   id: number;
   author?: GitLabUser;
+  assignees?: GitLabUser[];
   iid: number;
   title: string;
   description: string | null;
@@ -63,6 +65,11 @@ interface Pipeline {
   status: string;
 }
 export const isTerminalPipeline = (status: string) => ['success', 'failed', 'canceled', 'skipped'].includes(status);
+interface Deployment {
+  id: number;
+  status: string;
+  environment: { name: string };
+}
 interface TreeEntry {
   id: string;
   name: string;
@@ -255,10 +262,11 @@ export class GitLabClient {
       .map(member => member.username?.trim()).filter((name): name is string => !!name);
     return [...new Set(names)].slice(0, Math.max(0, limit));
   }
-  async listProjectHooks(project: number) {
+  async listProjectHooks(project: number): Promise<(Pick<ProjectHook, 'id' | 'url'> & Partial<Record<`${string}_events`, boolean>>)[]> {
     const hooks = await this.pages<ProjectHook>(this.project(project) + '/hooks');
-    return hooks.map(({ id, url, issues_events, note_events, emoji_events, merge_requests_events, pipeline_events, deployment_events }) =>
-      ({ id, url, issues_events, note_events, emoji_events, merge_requests_events, pipeline_events, deployment_events }));
+    // Expose subscription flags for arbitrary webhook kinds without returning tokens or custom headers.
+    return hooks.map(h => ({ id: h.id, url: h.url, ...Object.fromEntries(Object.entries(h)
+      .filter(([key, value]) => key.endsWith('_events') && typeof value === 'boolean')) }));
   }
   async upsertProjectHook(project: number, hook: Omit<ProjectHook, 'id'> & {
     token: string; enable_ssl_verification: boolean; push_events: boolean;
@@ -313,7 +321,7 @@ export class GitLabClient {
   getMergeRequest(project: number, mrIid: number) {
     return this.json<MergeRequest & {
       description: string | null; draft?: boolean; source_project_id: number; target_project_id: number;
-      sha?: string; author?: GitLabUser; assignees?: GitLabUser[]; has_conflicts?: boolean;
+      sha?: string; merge_user?: GitLabUser; author?: GitLabUser; assignees?: GitLabUser[]; has_conflicts?: boolean;
       labels?: string[]; merge_status?: string; merge_commit_sha?: string | null; squash_commit_sha?: string | null;
       detailed_merge_status?: string; head_pipeline?: Pipeline | null; changes_count?: string;
     }>(this.mrPath(project, mrIid));
@@ -341,7 +349,7 @@ export class GitLabClient {
   }
   async getMergeRequestApprovals(project: number, mrIid: number) {
     try {
-      return await this.json<{ approved?: boolean; approved_by?: { user: { id: number; username: string; bot?: boolean } }[] }>(
+      return await this.json<{ approved?: boolean; approvals_left?: number; approved_by?: { user: { id: number; username: string; bot?: boolean } }[] }>(
         this.mrPath(project, mrIid) + '/approvals');
     } catch (error) {
       if (error instanceof GitLabError && [403, 404].includes(error.status)) return null;
@@ -458,6 +466,14 @@ export class GitLabClient {
     return this.json<Pipeline>(this.project(project) + '/pipeline', 'POST', {
       ref, variables: variables && Object.entries(variables).map(([key, value]) => ({ key, value })),
     });
+  }
+  listDeployments(project: number, options?: { environment?: string }) {
+    const query = new URLSearchParams({ order_by: 'id', sort: 'desc' });
+    if (options?.environment) query.set('environment', options.environment);
+    return this.json<Deployment[]>(this.project(project) + '/deployments?' + query);
+  }
+  getDeployment(project: number, id: number) {
+    return this.json<Deployment>(this.project(project) + '/deployments/' + id);
   }
   getPipeline(project: number, pipelineId: number) {
     return this.json<Pipeline>(this.project(project) + '/pipelines/' + pipelineId);

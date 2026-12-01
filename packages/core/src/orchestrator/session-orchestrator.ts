@@ -28,6 +28,7 @@ import { normalizeHubValue } from '../workflows/hub-frontmatter.js';
 import { connectMcpCapabilityPack } from '../extensions/mcp-bridge.js';
 import { loadHubCapabilities, resolveHubMcpCapabilities } from '../workflows/hub-capabilities.js';
 import { defineExtensionTool, type DetentCapabilityPack, type DetentExtensions } from '../extensions.js';
+import { createWatchTools, renderPendingWatches, type WatchEngine } from './watch-engine.js';
 import { checkIssueClosure, createCloseIssueTool } from './close-issue.js';
 import { notifyHook, resolveApproval } from './lifecycle.js';
 
@@ -51,6 +52,7 @@ export class SessionOrchestrator extends TurnRuntime {
     readonly gitlab: Client,
     private runner: AgentRunner,
     private extensions: DetentExtensions = {},
+    private watchEngine?: WatchEngine,
   ) {
     super(config, repo, extensions.hooks);
   }
@@ -147,6 +149,16 @@ export class SessionOrchestrator extends TurnRuntime {
       await this.run(session, active, issue.title + '\n' + (issue.description ?? ''));
     });
   }
+  async handleIssueAssigned(event: Extract<WebhookEvent, { object_kind: 'issue' }>, eventId: string = randomUUID()) {
+    const project = event.project.id;
+    if (project !== this.config.gitlabHubProjectId || !await this.gitlab.hasApprovalPermission(project, event.user.id)) return;
+    const { iid, title, description } = event.object_attributes;
+    const session = await this.repo.getOrCreateSession(project, iid, title);
+    const unstarted = session.status === 'PLANNING' && !session.agentSessionId && !session.lockedByPod;
+    if (!unstarted && session.status !== 'IDLE' && session.status !== 'FAILED') return;
+    const content = ['工单已指派给你，请检查当前进度并继续处理。', title, description].filter(Boolean).join('\n');
+    await this.deliverSystemEvent(session.id, eventId, content, { sender: event.user.username });
+  }
   private channel(s: IssueSessionRow) {
     return createIssueChannel(this.gitlab, s.hubProjectId, s.hubIssueIid);
   }
@@ -176,6 +188,7 @@ export class SessionOrchestrator extends TurnRuntime {
         const bot = this.gitlab.getBotIdentity?.();
         if (!bot || approval.approvalType !== 'TOOL_USE') return;
         const profile = await this.resolveTurnProfile(s, await this.getCapabilities(), { purpose: 'approval', approval });
+        if (approval.toolName === 'detent_close_issue' && s.permissionMode === 'plan' && profile?.allowPlanCloseApproval) return;
         if (!await profile?.shouldAutoApproveAsBot?.(approval)) return;
         active.controller.signal.throwIfAborted();
         if (approval.gitlabNoteId) {
@@ -252,9 +265,9 @@ export class SessionOrchestrator extends TurnRuntime {
       };
       const effectivePlan = plan || (profile?.readonly ?? false);
       let closeRequested: { summary: string } | undefined;
-      const closeTool = profile && createCloseIssueTool(profile, request => { closeRequested = request; });
+      const closeTool = profile && createCloseIssueTool(profile, s.permissionMode, request => { closeRequested = request; });
       let submittedPlan: string | undefined;
-      const turnTools = [];
+      const turnTools = this.watchEngine ? createWatchTools(this.watchEngine) : [];
       if (closeTool) turnTools.push(closeTool);
       if (!effectivePlan && this.gitlab.createIssue && this.gitlab.findFollowupIssue) {
         const { gitlab, repo } = this;
@@ -295,7 +308,7 @@ export class SessionOrchestrator extends TurnRuntime {
         },
       }));
       const gate = new PermissionGate({
-        capabilities,
+        capabilities, watchEngine: this.watchEngine,
         extensionTools: [...(this.extensions.tools ?? []), ...turnTools],
         profile: profile?.enabledExtensionTools
           ? { ...profile, enabledExtensionTools: [...profile.enabledExtensionTools, ...turnTools.map(tool => tool.name)] }
@@ -317,12 +330,10 @@ export class SessionOrchestrator extends TurnRuntime {
         this.secrets,
       );
       streamer.scopeWorkspace(workspaceRoot);
-      const systemPrompt = buildSystemPrompt(
-        s,
-        await this.repo.listActiveWorktrees(s.id),
-        await this.repo.listSessionMergeRequests(s.id),
-        gate.readonly,
-      );
+      const [trees, mrs, watches] = await Promise.all([
+        this.repo.listActiveWorktrees(s.id), this.repo.listSessionMergeRequests(s.id), this.repo.listSessionWatches(s.id, true),
+      ]);
+      const systemPrompt = buildSystemPrompt(s, trees, mrs, gate.readonly, watches, profile?.assignedToBot, !!closeTool);
       controller.signal.throwIfAborted();
       let result: string;
       try {
@@ -333,10 +344,7 @@ export class SessionOrchestrator extends TurnRuntime {
           prompt,
           controller,
           gate,
-          systemPrompt: [
-            systemPrompt, profile?.extraSystemPrompt,
-            closeTool && '全部验收条件满足后调用 detent_close_issue 完结工单（含只读巡检模式，该工具已获授权）；汇报正文无需提及该工具名。',
-          ].filter(Boolean).join('\n'),
+          systemPrompt: [systemPrompt, profile?.extraSystemPrompt].filter(Boolean).join('\n'),
           allowedWorkspaceTools: effectivePlan ? (Object.keys(schemas) as ToolName[]).filter(name => name !== 'detent_merge_mr') : undefined,
           tools: new WorkspaceTools(host, sandbox, s.id, effectivePlan, undefined, undefined, profile?.canBotMergeMr && (async params => {
             const current = await this.resolveTurnProfile(s, await this.getCapabilities(), { purpose: 'turn' });
@@ -353,7 +361,7 @@ export class SessionOrchestrator extends TurnRuntime {
       controller.signal.throwIfAborted();
       await host.checkpoint(sandbox, s.id);
       controller.signal.throwIfAborted();
-      const pending = await drainInbox();
+      let pending = await drainInbox();
       if (pending.length) {
         await streamer.flush(result);
       } else if (plan && (submittedPlan || trigger === 'plan' || (!unified && !profile?.readonly && !closeRequested))) {
@@ -375,7 +383,16 @@ export class SessionOrchestrator extends TurnRuntime {
         await this.state(s, 'DONE');
       } else {
         await streamer.flush(result);
-        if (unified) s.permissionMode = 'plan';
+        if (unified && s.permissionMode === 'default') {
+          const [pendingWatches, currentMrs] = await Promise.all([
+            this.repo.listSessionWatches(s.id, true), this.repo.listSessionMergeRequests(s.id),
+          ]);
+          if (!pendingWatches.length && !currentMrs.some(mr => mr.mrState === 'opened')) {
+            // A watch may have resolved and written its continuation during the final note update.
+            pending = await drainInbox();
+            if (!pending.length) s.permissionMode = 'plan';
+          }
+        }
         await this.state(s, 'IDLE', unified ? s.permissionMode : undefined);
       }
       if (s.recoveryAttempts) {
@@ -415,7 +432,7 @@ export class SessionOrchestrator extends TurnRuntime {
     if (!s) return;
     await this.stop(s);
     await this.withLease(s, async (session) => {
-      await this.repo.expireSessionPipelineWatches(session.id);
+      await this.repo.expireSessionWatches(session.id);
       await this.expire(session);
       await this.archiveWorktrees(session.id);
       await this.state(session, 'DONE');
@@ -484,26 +501,15 @@ export class SessionOrchestrator extends TurnRuntime {
     }
   }
   private async replyStatus(s: IssueSessionRow) {
-    const pending = await this.repo.getLatestPendingApproval(s.id);
-    const watches = (await this.repo.listSessionPipelineWatches(s.id)).filter(w => w.status === 'PENDING');
-    const projects = new Map(await Promise.all([...new Set(watches.map(w => w.targetProjectId))].map(async id => {
-      try { return [id, await this.gitlab.getProject(id)] as const; }
-      catch (error) { logError('status-pipeline-project', error, this.secrets, 'project=' + id); return [id, undefined] as const; }
-    })));
+    const [pending, watches] = await Promise.all([
+      this.repo.getLatestPendingApproval(s.id), this.repo.listSessionWatches(s.id, true),
+    ]);
     await this.gitlab.createIssueNote(
       s.hubProjectId,
       s.hubIssueIid,
       renderNote([
         renderStatus(s.status, pending),
-        watches.length && '等待流水线终态\n' + watches.map(w => {
-          const project = projects.get(w.targetProjectId);
-          const label = (project?.path_with_namespace ?? '项目 ' + w.targetProjectId) +
-            (w.pipelineId === null ? '' : ' · #' + w.pipelineId) + (w.refName ? ' · ' + w.refName : '');
-          if (!project) return '- ' + escapeTableCell(label);
-          const base = project.web_url ?? this.config.gitlabBaseUrl.replace(/\/$/, '') + '/' + project.path_with_namespace;
-          const target = w.pipelineId === null ? '?ref=' + encodeURIComponent(w.refName ?? '') : '/' + w.pipelineId;
-          return '- [' + escapeTableCell(label) + '](<' + base + '/-/pipelines' + target + '>)';
-        }).join('\n'),
+        await renderPendingWatches(watches, this.gitlab, this.config.gitlabBaseUrl, this.secrets),
         await this.summary(s.id, true),
         (await this.extensions.renderStatusExtra?.(s))?.trim(),
       ].filter(Boolean).join('\n\n'), this.secrets),
@@ -598,7 +604,7 @@ export class SessionOrchestrator extends TurnRuntime {
   private async handleSessionCommand(s: IssueSessionRow, intent: ParsedUserIntent) {
     if (intent.type === 'ABORT' || intent.type === 'RESET') await this.stop(s);
     await this.withLease(s, async (session, active) => {
-      if (intent.type === 'ABORT' || intent.type === 'RESET') await this.repo.expireSessionPipelineWatches(session.id);
+      if (intent.type === 'ABORT' || intent.type === 'RESET') await this.repo.expireSessionWatches(session.id);
       if (intent.type === 'RESET') {
         await this.expire(session);
         await this.repo.resetTranscript(s.id);

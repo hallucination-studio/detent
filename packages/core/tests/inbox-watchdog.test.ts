@@ -1,3 +1,4 @@
+import { pipelineTarget } from './watch-fixture.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -19,7 +20,7 @@ it('recovers an expired turn once across pods, reports exhaustion and wakes stra
     const [recover, exhaust, inbox, waiting] = await Promise.all([1, 2, 3, 4].map(i => repo.getOrCreateSession(1, i, 'session')));
     for (const s of [recover, exhaust]) await repo.acquireSessionLease(s.id, 'old', -1);
     await repo.updateSessionState(exhaust.id, { recoveryAttempts: 1 });
-    await repo.createPipelineWatch(exhaust.id, 5, 42, 'main');
+    await repo.createSessionWatches([pipelineTarget(exhaust.id, 5, 42, 'main')]);
     await repo.updateSessionState(inbox.id, { status: 'IDLE', permissionMode: 'default' });
     await repo.updateSessionState(waiting.id, { status: 'WAITING_TOOL' });
     for (const s of [inbox, waiting, exhaust]) await repo.enqueueSessionInbox({ sessionId: s.id, eventId: 'e', sourceKind: 'note', content: 'follow up' });
@@ -38,7 +39,7 @@ it('recovers an expired turn once across pods, reports exhaustion and wakes stra
     expect(await repo.getSession(exhaust.id)).toMatchObject({ status: 'FAILED', recoveryAttempts: 1 });
     expect(gitlab.createIssueNote.mock.calls).toContainEqual([1, 2, expect.stringContaining('恢复')]);
     expect(await repo.drainSessionInbox(exhaust.id)).toHaveLength(0);
-    expect(await repo.listSessionPipelineWatches(exhaust.id)).toMatchObject([{ status: 'EXPIRED' }]);
+    expect(await repo.listSessionWatches(exhaust.id)).toMatchObject([{ status: 'EXPIRED' }]);
     expect(await repo.drainSessionInbox(waiting.id)).toHaveLength(1);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -137,6 +138,8 @@ it('dispatches an HTTP note into the inbox before the opening webhook releases i
   const repo = new InMemoryDetentRepository();
   const schema = vi.spyOn(mysql, 'initMySqlSchema').mockResolvedValue();
   const identity = vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
+  const watches = vi.spyOn(MySqlDetentRepository.prototype, 'listProjectPendingWatches').mockResolvedValue([]);
+  const policy = vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockResolvedValue(null);
   const lookup = vi.spyOn(MySqlDetentRepository.prototype, 'getSessionByIssue').mockImplementation(repo.getSessionByIssue.bind(repo));
   const inbox = vi.spyOn(MySqlDetentRepository.prototype, 'enqueueSessionInbox').mockImplementation(repo.enqueueSessionInbox.bind(repo));
   const lease = vi.spyOn(MySqlDetentRepository.prototype, 'acquireSessionLease').mockImplementation(repo.acquireSessionLease.bind(repo));
@@ -162,7 +165,7 @@ it('dispatches an HTTP note into the inbox before the opening webhook releases i
   } finally {
     release();
     await app.close();
-    for (const mock of [schema, identity, lookup, inbox, lease, opened]) mock.mockRestore();
+    for (const mock of [schema, identity, lookup, inbox, lease, opened, policy, watches]) mock.mockRestore();
   }
 });
 

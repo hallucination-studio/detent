@@ -1,6 +1,10 @@
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { bootstrap } from '../../../scripts/bootstrap.js';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { createGitLabOnboardingCapability, createGitLabOnboardingTools, GitLabClient, loadConfig } from '../src/index.js';
+import { createGitLabOnboardingCapability, createGitLabOnboardingTools, DETENT_WEBHOOK_EVENTS, GitLabClient, loadConfig } from '../src/index.js';
 import { GitLabError } from '../src/gitlab/client.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 
@@ -59,7 +63,7 @@ it('checks group and project readiness using effective membership and the requir
   expect(await check.execute({ group: 'apps' }, ctx)).toMatchObject({ projects: [
     { botAccessLevel: 20, canManageWebhooks: false }, { botAccessLevel: 30, canManageWebhooks: false },
     { projectId: 4, path: 'apps/p4', defaultBranch: 'main', branches: ['main', 'product-a'],
-      hasGitLabCi: true, hasOcrRules: false, botAccessLevel: 40, canManageWebhooks: true, webhookConfigured: false, missingEvents: ['deployment_events'] },
+      hasGitLabCi: true, hasOcrRules: false, botAccessLevel: 40, canManageWebhooks: true, webhookConfigured: false, missingEvents: ['issues_events', 'deployment_events', 'tag_push_events'] },
   ] });
   access.delete(4);
   expect(await check.execute({ project: 4 }, ctx)).toMatchObject({ projects: [{ botAccessLevel: null, nextStep: expect.stringContaining('@bot') }] });
@@ -90,6 +94,7 @@ it('uses a server-held token for idempotent group installation and projects only
     const result = await onboard.execute(input, ctx);
     expect(result).toEqual({ webhookUrl: url, onboarded: [2, 3, 4].map(projectId => ({ projectId, path: 'apps/p' + projectId, action })) });
     expect(hooks.size).toBe(3);
+    for (const hook of hooks.values()) expect(hook).toMatchObject(DETENT_WEBHOOK_EVENTS);
   }
   const status = await check.execute({ project: 4 }, ctx);
   expect(status).toMatchObject({ projects: [{ webhookConfigured: true, missingEvents: [] }] });
@@ -169,8 +174,7 @@ it('creates an approved private main repository and retries webhook installation
   expect(projects.filter(p => p.path_with_namespace === 'apps/new.repo-1')).toHaveLength(1);
   expect(result).toEqual({ projectId: 10, path: 'apps/new.repo-1', defaultBranch: 'main',
     webUrl: 'https://gitlab.example.com/apps/new.repo-1', webhookUrl: url, webhookConfigured: true });
-  expect(hooks.get(10)).toMatchObject({ url, token: webhookSecret, enable_ssl_verification: true, push_events: false, issues_events: false,
-    note_events: true, emoji_events: true, merge_requests_events: true, pipeline_events: true, deployment_events: true });
+  expect(hooks.get(10)).toMatchObject({ url, token: webhookSecret, enable_ssl_verification: true, ...DETENT_WEBHOOK_EVENTS });
   expect(JSON.stringify([card, result])).not.toContain(webhookSecret);
 });
 
@@ -205,4 +209,28 @@ it('defaults direct project creation to a private initialized main branch and ho
   const custom = { ...input, path: 'b', visibility: 'internal' as const, initialize_with_readme: false, default_branch: 'stable' };
   await gitlab.createProject(custom);
   expect(JSON.parse(String(http.mock.lastCall?.[1]?.body))).toEqual(custom);
+});
+
+it('bootstraps the full event matrix on both the Hub and a separate target', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'detent-bootstrap-'));
+  const hooks = new Map<string, object>();
+  vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
+    const endpoint = new URL(input).pathname.replace('/api/v4', '');
+    if (endpoint === '/user') return Response.json({ id: 8, username: 'bot' });
+    if (/^\/projects\/[12]$/.test(endpoint)) return Response.json({ id: Number(endpoint.at(-1)),
+      path_with_namespace: 'apps/p' + endpoint.at(-1), default_branch: 'main' });
+    if (endpoint.endsWith('/members/all/8')) return Response.json({ access_level: 50 });
+    if (endpoint.endsWith('/hooks') && init.method === 'POST') hooks.set(endpoint, JSON.parse(String(init.body)));
+    if (endpoint.endsWith('/hooks') || endpoint.endsWith('/labels')) return Response.json(init.method === 'GET' ? [] : {});
+    throw Error('Unexpected bootstrap request ' + endpoint);
+  });
+  try {
+    await bootstrap({ GITLAB_BASE_URL: 'https://git.example', DETENT_PUBLIC_URL: publicUrl, GITLAB_TOKEN: 'example',
+      GITLAB_HUB_PROJECT_ID: '1', DETENT_TARGET_PROJECTS: '2', DETENT_HUB_TEMPLATE_DIR: dir }, ['--env-out', path.join(dir, '.env')]);
+    expect([...hooks.keys()]).toEqual(['/projects/1/hooks', '/projects/2/hooks']);
+    for (const hook of hooks.values()) expect(hook).toMatchObject({ url, ...DETENT_WEBHOOK_EVENTS });
+  } finally {
+    vi.unstubAllGlobals();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

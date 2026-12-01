@@ -45,8 +45,12 @@ export interface NormalizedGitLabEvent {
   project: { id?: number; path?: string };
   ref?: string;
   sha?: string;
-  issue?: EventResource;
-  mr?: EventResource;
+  issue?: EventResource & { state?: string };
+  mr?: EventResource & { state?: string; sourceBranch?: string; targetBranch?: string; mergeCommitSha?: string };
+  pipelineId?: number;
+  deploymentId?: number;
+  environment?: string;
+  isBotActor?: boolean;
   note?: { id?: number; body: string; discussionId?: string };
   emoji?: string;
   actor?: { id?: number; username?: string };
@@ -122,14 +126,25 @@ export interface SessionMergeRequestRow {
   updatedAt: Date;
 }
 
-export interface SessionPipelineWatchRow {
+export type WatchKind = 'merge_request' | 'pipeline' | 'issue' | 'deployment' | 'tag' | 'webhook';
+
+export interface SessionWatchRow {
   id: string;
   sessionId: string;
+  watchKind: WatchKind;
+  waitMode: 'any' | 'all';
+  groupId: string | null;
   targetProjectId: number;
-  pipelineId: number | null;
+  resourceIid: number | null;
   refName: string | null;
-  status: 'PENDING' | 'RESOLVED' | 'EXPIRED';
+  targetStates: string[];
+  reason: string;
+  status: 'PENDING' | 'RESOLVED' | 'EXPIRED' | 'CANCELED';
+  resultSummary: string | null;
+  nextCheckAt: Date | null;
+  expiresAt: Date | null;
   createdAt: Date;
+  resolvedAt: Date | null;
 }
 
 export interface ApprovalRequestRow {

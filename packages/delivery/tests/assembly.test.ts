@@ -43,16 +43,14 @@ it('dispatches an authenticated extension event with access to the core orchestr
     expect((await post(event)).statusCode).toBe(202);
     expect(matchWebhookEvent).toHaveBeenCalledWith(event);
     expect((await post({ ...event, object_kind: 'unhandled' })).statusCode).toBe(202);
-    pool.query.mockResolvedValue([[], []]);
-    const merge = { ...event, object_kind: 'merge_request', object_attributes: { action: 'merge', iid: 8 } };
+    const merge = { ...event, object_kind: 'merge_request', object_attributes: { action: 'merge', state: 'merged', iid: 8 } };
     expect((await post(merge)).statusCode).toBe(202);
-    expect(matchWebhookEvent).not.toHaveBeenCalledWith(merge);
+    expect(matchWebhookEvent).toHaveBeenCalledWith(merge);
   } finally {
     await app.close();
     vi.unstubAllGlobals();
   }
   expect(handle).toHaveBeenCalledExactlyOnceWith(expect.any(SessionOrchestrator));
-  expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('target_project_id=? AND mr_iid=?'), [2, 8]);
   expect(onInitSchema).toHaveBeenCalledExactlyOnceWith(pool);
   expect(createPool).toHaveBeenCalledOnce();
   expect(pool.end).toHaveBeenCalledOnce();
@@ -76,7 +74,7 @@ it.each(['injected', 'http', 'disabled'] as const)('assembles %s tools alongside
     expect(deploy).toBe(customPack);
     expect(onboarding).toMatchObject({ name: 'gitlab-onboarding', enabled: true, approverTier: 'prod' });
     expect(release).toMatchObject({ name: 'gitlab-release', enabled: true });
-    expect(release.tools.map(tool => tool.name)).toEqual(['detent_list_tags', 'detent_create_release', 'detent_trigger_pipeline', 'detent_await_pipeline']);
+    expect(release.tools.map(tool => tool.name)).toEqual(['detent_list_tags', 'detent_create_release', 'detent_trigger_pipeline']);
     expect(jumpserver).toMatchObject({ name: 'jumpserver', enabled: mode !== 'disabled', setupHint: expect.stringContaining('jumpserver.base_url') });
     expect(jumpserver.tools.map(tool => tool.name)).toEqual(mode === 'disabled' ? [] :
       ['jms_list_nodes', 'jms_list_assets', 'jms_shell', 'jms_job', 'jms_job_status']);

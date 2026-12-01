@@ -1,26 +1,34 @@
 import type { SessionOrchestrator } from './session-orchestrator.js';
 import { SessionBusy } from './turn-runtime.js';
+import type { WatchEngine } from './watch-engine.js';
 
 export class Watchdog {
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
+  private reconciling?: Promise<void>;
   constructor(private sessions: Pick<SessionOrchestrator, 'config' | 'repo' | 'wakeSession'>, private report: (error: unknown) => void,
-    private mrs?: Pick<SessionOrchestrator, 'wakeSession'>) {}
+    private mrs?: Pick<SessionOrchestrator, 'wakeSession'>,
+    private watchEngine?: Pick<WatchEngine, 'reconcileDueWatches'>) {}
   start() {
     const ms = this.sessions.config.watchdogIntervalMs;
     if (!ms || this.timer) return;
     const interval = Math.max(15000, ms);
     this.timer = setInterval(() => {
-      this.running ??= this.scan().catch(this.report).finally(() => { this.running = undefined; });
+      this.running ??= this.recoverAndWake().catch(this.report).finally(() => { this.running = undefined; });
+      if (this.watchEngine)
+        this.reconciling ??= this.reconcile().catch(this.report).finally(() => { this.reconciling = undefined; });
     }, Math.min(2 ** 31 - 1, interval + Math.floor(Math.random() * interval * 0.1)));
     this.timer.unref();
   }
   async stop() {
     clearInterval(this.timer);
     this.timer = undefined;
-    await this.running;
+    await Promise.all([this.running, this.reconciling]);
   }
-  async scan() {
+  private reconcile() {
+    return this.watchEngine ? this.watchEngine.reconcileDueWatches().catch(this.report) : Promise.resolve();
+  }
+  private async recoverAndWake() {
     const { repo } = this.sessions;
     for (const reason of ['expired', 'inbox'] as const) {
       const candidates = reason === 'expired' ? await repo.listExpiredActiveSessions() : await repo.listSessionsWithPendingInbox();
@@ -35,5 +43,8 @@ export class Watchdog {
         }
       }
     }
+  }
+  async scan() {
+    await Promise.all([this.recoverAndWake(), this.reconcile()]);
   }
 }

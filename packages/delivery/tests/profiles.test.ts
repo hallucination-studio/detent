@@ -38,6 +38,21 @@ async function resolve(labels: string[], env = {}, capabilities?: DetentCapabili
   return { profile, gitlab, currentProfile };
 }
 
+it('uses the current assignees for unified closure and plan-mode close approval', async () => {
+  const { gitlab, currentProfile } = await resolve([]);
+  const bot = { id: 91, username: 'delivery-bot', name: 'Delivery' };
+  const assignees = [{ ...bot, id: 92, username: 'other' }];
+  const context = { gitlab: { ...gitlab, getBotIdentity: () => bot, getIssue: async () => ({ ...issue, labels: [], assignees }) } };
+  const vote = { approvalType: 'TOOL_USE' as const, toolName: 'detent_close_issue', projectId: 1, userId: 30, username: 'dev' };
+  const unassigned = await currentProfile(context);
+  expect(unassigned).toMatchObject({ name: 'unified', assignedToBot: false, closePolicy: 'manual', allowPlanCloseApproval: false });
+  expect(await unassigned.canApprove!(vote)).toBe(false);
+  assignees.push(bot);
+  const assigned = await currentProfile(context);
+  expect(assigned).toMatchObject({ name: 'unified', assignedToBot: true, closePolicy: 'auto', allowPlanCloseApproval: true });
+  expect(await assigned.canApprove!(vote)).toBe(true);
+});
+
 it('requires a listed project member or the configured production level, keeping normal Plan permissions', async () => {
   const approve = { projectId: 1, userId: 30, username: 'SrE', approvalType: 'TOOL_USE' as const, toolName: 'jms_job' };
   const { profile, gitlab } = await resolve([], {}, [jumpserver], { 'users.json': JSON.stringify(hubUsers) });
@@ -243,7 +258,8 @@ it('resolves an Agent with local and shared Skills and enforces its production a
   };
   const gitlab = {
     ...hubTree(files),
-    getIssue: vi.fn(async () => ({ ...issue, labels: [' AGENT::REVIEW '] })),
+    getIssue: vi.fn(async () => ({ ...issue, labels: [' AGENT::REVIEW '], assignees: [{ id: 91, username: 'delivery-bot', name: 'Delivery' }] })),
+    isBotUser: (id?: number) => id === 91,
     hasApprovalPermission: vi.fn(async (_project: number, level: number, minimum = 30) => level >= minimum),
   } satisfies ProfileContext['gitlab'];
   const repo = new InMemoryDetentRepository();
@@ -254,7 +270,7 @@ it('resolves an Agent with local and shared Skills and enforces its production a
   });
   const profile = await resolveProfile({ session, repo, gitlab });
   expect(profile).toMatchObject({
-    name: 'review', readonly: false, disableBash: true, closePolicy: 'approve', enabledExtensionTools: ['confirm_review'],
+    name: 'review', assignedToBot: true, readonly: false, disableBash: true, closePolicy: 'approve', enabledExtensionTools: ['confirm_review'],
     sandboxScope: { agentDir: 'Review', sharedSkills: ['common'] },
   });
   expect(profile.extraSystemPrompt).toBe([
@@ -263,7 +279,7 @@ it('resolves an Agent with local and shared Skills and enforces its production a
     '- Common Checks（skills/Common/SKILL.md）：Apply the shared checks.',
   ].join('\n'));
   expect(gitlab.listRepositoryTree.mock.calls).toEqual([[1, 'agents', 'stable', true], [1, 'skills', 'stable', true]]);
-  gitlab.getIssue.mockResolvedValueOnce({ ...issue, labels: [] });
+  gitlab.getIssue.mockResolvedValueOnce({ ...issue, labels: [], assignees: [] });
   const unified = await resolveProfile({ session, repo, gitlab });
   expect(unified).toMatchObject({ name: 'unified', closePolicy: 'manual', disableBash: false, enabledExtensionTools: ['confirm_review'] });
   expect(unified.extraSystemPrompt).toContain('review（agents/Review/AGENT.md）');

@@ -149,7 +149,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
         getMergeRequest: vi.fn().mockResolvedValue({ iid: 1, state: 'opened', assignees: [] }),
         getRepositoryFile: vi.fn().mockResolvedValue(null),
       });
-      const mrs = new MergeRequestOrchestrator(config, repo, client, runner, { runHubEvent: vi.fn(), wakeQueuedIssue: orch.wakeQueuedIssue.bind(orch) });
+      const mrs = new MergeRequestOrchestrator(config, repo, client, runner, { runHubEvent: vi.fn() });
       return new WebhookQueue((event, id) => dispatchWebhook(orch, event, id, mrs), error => errors.push(error));
     }
     let route = pod('A');

@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 
 type Actor = 'dev' | 'sre' | 'reporter';
 type Issue = { iid: number; state: string; labels: string[]; description: string; web_url: string; author: { username: string } };
+type HookEvents = Record<'merge_requests_events' | 'pipeline_events' | 'deployment_events' | 'issues_events' | 'tag_push_events' | 'note_events' | 'emoji_events', boolean>;
+type ProjectHook = HookEvents & { id: number; url: string };
 type Note = { id: number; body: string; author: { username: string }; system: boolean; type?: string; resolvable?: boolean; resolved?: boolean };
 type DiffRefs = { base_sha: string; start_sha: string; head_sha: string };
 type InlinePosition = DiffRefs & { position_type: 'text'; old_path: string; new_path: string; new_line: number };
@@ -105,11 +107,14 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       assert.match(commit.id, /^[a-f0-9]{40}$/);
       return commit.id;
     },
-    async openIssue(id: number, title: string, description: string, label?: string) {
-      const issue = await api.json<Issue>(project(id) + '/issues', 'POST', { title, description, labels: label ?? '' }, tokens.dev);
+    async openIssue(id: number, title: string, description: string, label?: string, assigneeIds?: number[]) {
+      const issue = await api.json<Issue>(project(id) + '/issues', 'POST', { title, description, labels: label ?? '', assignee_ids: assigneeIds }, tokens.dev);
       assert.equal(issue.state, 'opened');
       assert.deepEqual(issue.labels, label ? [label] : []);
       return issue.iid;
+    },
+    async assignIssue(projectId: number, iid: number, assigneeIds: number[]) {
+      await api.request(issues(projectId, iid), 'PUT', { assignee_ids: assigneeIds }, tokens.dev);
     },
     getIssue(id: number, iid: number) { return api.json<Issue>(issues(id, iid)); },
     getIssueNote(id: number, iid: number, noteId: number) { return api.json<Note>(issues(id, iid) + '/notes/' + noteId); },
@@ -181,7 +186,12 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       return api.lookup<{ tag_name: string; commit: { id: string } }>(project(id) + '/releases/' + encodeURIComponent(tag));
     },
     hooks(id: number) {
-      return api.all<{ id: number; url: string; merge_requests_events: boolean; note_events: boolean }>(project(id) + '/hooks');
+      return api.all<ProjectHook>(project(id) + '/hooks');
+    },
+    async setWebhookEvents(projectId: number, hookId: number, patch: Partial<HookEvents>) {
+      const path = project(projectId) + '/hooks/' + hookId;
+      const { url } = await api.json<ProjectHook>(path);
+      return api.json<ProjectHook>(path, 'PUT', { url, ...patch });
     },
     async deliveredEvents(id: number, hook: number) {
       const events = await api.all<{ request_data: { object_kind: string; object_attributes: { id: number; iid?: number; action?: string } } }>(

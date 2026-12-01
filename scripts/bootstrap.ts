@@ -1,7 +1,8 @@
+import { DETENT_WEBHOOK_EVENTS } from '@detent/core';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, posix, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, parseEnv } from 'node:util';
 
 interface User { id: number; username: string }
@@ -19,9 +20,8 @@ async function templateFiles(root: string, dir = ''): Promise<string[]> {
   return paths;
 }
 
-async function main() {
-  const { values } = parseArgs({ options: { 'env-out': { type: 'string' }, 'welcome-issue': { type: 'boolean' } } });
-  const env = process.env;
+export async function bootstrap(env = process.env, args = process.argv.slice(2)) {
+  const { values } = parseArgs({ args, options: { 'env-out': { type: 'string' }, 'welcome-issue': { type: 'boolean' } } });
   const out = resolve(values['env-out'] ?? env.DETENT_ENV_OUT ?? '.env');
   await mkdir(dirname(out), { recursive: true });
   const previous = parseEnv(await readFile(out, 'utf8').catch(error => {
@@ -200,9 +200,7 @@ async function main() {
     const path = '/projects/' + p.id + '/hooks';
     const hook = (await all<{ id: number; url: string }>(path, credential)).find(h => h.url === hookUrl);
     await json(hook ? path + '/' + hook.id : path, hook ? 'PUT' : 'POST', {
-      url: hookUrl, token: secret, enable_ssl_verification: ssl === 'true', push_events: false,
-      issues_events: isHub, note_events: true, emoji_events: true,
-      merge_requests_events: targets.has(p.id), pipeline_events: targets.has(p.id), deployment_events: targets.has(p.id),
+      ...DETENT_WEBHOOK_EVENTS, url: hookUrl, token: secret, enable_ssl_verification: ssl === 'true',
     }, credential);
   }
 
@@ -259,4 +257,5 @@ async function main() {
   console.log('Environment written to ' + out);
 }
 
-main().catch(error => { console.error(error.message); process.exitCode = 1; });
+if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)
+  bootstrap().catch(error => { console.error(error.message); process.exitCode = 1; });

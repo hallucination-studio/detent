@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { defineExtensionTool, type DetentCapabilityPack } from '../extensions.js';
+import { DETENT_WEBHOOK_EVENTS, requiredWebhookEvents } from '../gitlab/webhook.js';
 import { GitLabError, type GitLabClient } from '../gitlab/client.js';
 import { logError } from '../gitlab/redact.js';
 import { escapeTableCell, renderApprovalCard } from '../gitlab/note-streamer.js';
@@ -21,14 +22,12 @@ interface Options {
 const ref = z.union([z.number().int().positive(), z.string().trim().min(1).max(255)]);
 const schema = { project: ref.optional(), group: ref.optional() };
 type Targets = { project?: number | string; group?: number | string };
-const events = { note_events: true, emoji_events: true, merge_requests_events: true, pipeline_events: true, deployment_events: true } as const;
-const eventNames = Object.keys(events) as (keyof typeof events)[];
 const setupHint = '请配置 DETENT_PUBLIC_URL 与 GITLAB_WEBHOOK_SECRET 以启用 GitLab 仓库自助接入能力包';
 
 export function createGitLabOnboardingTools({ gitlab, publicUrl, webhookSecret, sslVerify }: Options) {
   const webhookUrl = publicUrl + '/webhooks/gitlab';
   const hookRows: [string, string][] = [['回调地址', escapeTableCell(webhookUrl, 'code')],
-    ['订阅事件', eventNames.map(name => escapeTableCell(name, 'code')).join('、')]];
+    ['订阅事件', requiredWebhookEvents.map(name => escapeTableCell(name, 'code')).join('、')]];
   const approverHint = '生产审批人（Maintainer 或指定负责人）';
   async function inspect({ project, group }: Targets) {
     if (!publicUrl || !webhookSecret) throw Error(setupHint);
@@ -112,8 +111,8 @@ export function createGitLabOnboardingTools({ gitlab, publicUrl, webhookSecret, 
             row.canManageWebhooks ? gitlab.listProjectHooks(row.projectId) : [],
             preview(gitlab.listProjectBranches?.(row.projectId, 20)), filePresent('.gitlab-ci.yml'), filePresent('.opencodereview/rule.json'),
           ]);
-          const hook = hooks.find(h => h.url === webhookUrl);
-          const missingEvents = eventNames.filter(key => !hook?.[key]);
+          const matching = hooks.filter(h => h.url === webhookUrl);
+          const missingEvents = requiredWebhookEvents.filter(key => !matching.some(h => h[key]));
           const webhookConfigured = !missingEvents.length;
           const nextStep = !row.canManageWebhooks ? grant([row.path]) + '，以便核验 Webhook。'
             : webhookConfigured ? '已接入。' : '使用 detent_onboard_project 申请生产审批。';
@@ -151,8 +150,7 @@ export function createGitLabOnboardingTools({ gitlab, publicUrl, webhookSecret, 
         const onboarded = [];
         for (const { projectId, path } of rows) {
           try {
-            const { action } = await gitlab.upsertProjectHook(projectId, { ...events, url: webhookUrl, token: webhookSecret!,
-              push_events: false, issues_events: projectId === ctx.session.hubProjectId,
+            const { action } = await gitlab.upsertProjectHook(projectId, { ...DETENT_WEBHOOK_EVENTS, url: webhookUrl, token: webhookSecret!,
               enable_ssl_verification: sslVerify ?? webhookUrl.startsWith('https:') });
             onboarded.push({ projectId, path, action });
           } catch (error) {
@@ -202,8 +200,8 @@ export function createGitLabOnboardingTools({ gitlab, publicUrl, webhookSecret, 
           if (!existing) throw error;
           return existing;
         });
-        await gitlab.upsertProjectHook(created.id, { ...events, url: webhookUrl, token: webhookSecret!,
-          push_events: false, issues_events: false, enable_ssl_verification: sslVerify ?? webhookUrl.startsWith('https:') });
+        await gitlab.upsertProjectHook(created.id, { ...DETENT_WEBHOOK_EVENTS, url: webhookUrl, token: webhookSecret!,
+          enable_ssl_verification: sslVerify ?? webhookUrl.startsWith('https:') });
         return { projectId: created.id, path: created.path_with_namespace, defaultBranch: created.default_branch || 'main',
           webUrl: created.web_url, webhookUrl, webhookConfigured: true };
       },

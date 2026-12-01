@@ -281,22 +281,58 @@ it('recognizes standalone mentions outside code, quotes and email addresses', ()
     expect(parseNoteIntent({ ...actor, sessionStatus: 'CODING', noteBody: text, botUsername: 'bot' }).type).toBe('PROMPT');
 });
 
-it('accepts bot-triggered CI and deployment events but filters bot pushes, tags and releases', async () => {
+it('sends bot terminal events exclusively to the resource watch lane and drops other bot events', async () => {
   const submit = vi.fn();
+  const match = vi.fn(() => ({ key: 'extension', handle: vi.fn() }));
+  const handleNormalizedEvent = vi.fn();
   const app = createWebhookApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), { isBotUser: id => id === 99 },
-    submit, () => ({ key: 'ci', handle: vi.fn() }));
-  const post = (payload: object) => app.inject({ method: 'POST', url: '/webhooks/gitlab',
-    headers: { 'x-gitlab-token': 'test' }, payload });
-  try {
-    for (const kind of ['pipeline', 'build', 'deployment'])
-      expect((await post({ object_kind: kind, user: { id: 99 }, project: { id: 7 },
-        object_attributes: { id: 5, ref: 'main', status: 'failed' } })).statusCode).toBe(202);
-    for (const kind of ['push', 'tag_push', 'release', 'merge_request'])
-      expect((await post({ object_kind: kind, user_id: 99 })).json()).toEqual({ ignored: true });
-    expect(submit).toHaveBeenCalledTimes(3);
-  } finally {
-    await app.close();
-  }
+    submit, match, match, { handleNormalizedEvent });
+  onTestFinished(() => app.close());
+  const post = (kind: string, attrs: object = {}, extra: object = {}) => app.inject({ method: 'POST', url: '/webhooks/gitlab',
+    headers: { 'x-gitlab-token': 'test' }, payload: { object_kind: kind, project: { id: 7 }, user: { id: 99, username: 'bot' },
+      object_attributes: attrs, ...extra } });
+  for (const kind of ['note', 'emoji', 'push', 'release', 'merge_request', 'issue'])
+    expect((await post(kind, { action: 'update' })).json()).toEqual({ ignored: true });
+  expect(submit).not.toHaveBeenCalled();
+  const mr = { iid: 12, source_branch: 'work', target_branch: 'main', merge_commit_sha: 'abc' };
+  await post('merge_request', { ...mr, state: 'merged', action: 'merge' });
+  await post('merge_request', { ...mr, state: 'closed', action: 'close' });
+  await post('issue', { iid: 13, title: 'Verify', state: 'closed', action: 'close' });
+  await post('pipeline', { id: 50, ref: 'main', status: 'success' });
+  await post('build', {}, { pipeline_id: 51 });
+  await post('deployment', {}, { deployment_id: 61, environment: 'staging' });
+  await post('tag_push', {}, { ref: 'refs/tags/v1' });
+  expect(match).not.toHaveBeenCalled();
+  expect(submit.mock.calls.map(([id, job]) => [id, job.key])).toEqual([12, 12, 13, 50, 51, 61, 'v1']
+    .map(key => [expect.stringMatching(/:watch$/), 'watch/7/' + key]));
+  for (const [, job] of submit.mock.calls) await job.handle();
+  expect(handleNormalizedEvent.mock.calls.map(([e]) => e)).toMatchObject([
+    { mr: { state: 'merged', sourceBranch: 'work', targetBranch: 'main', mergeCommitSha: 'abc' } }, { mr: { state: 'closed' } },
+    { issue: { state: 'closed' } }, { pipelineId: 50 }, { pipelineId: 51 }, { deploymentId: 61, environment: 'staging' }, { ref: 'v1' },
+  ]);
+  expect(handleNormalizedEvent.mock.calls.every(([e]) => e.isBotActor)).toBe(true);
+});
+
+it('uses independent delivery IDs for watch, built-in, extension and policy handlers', async () => {
+  const submit = vi.fn();
+  const match = vi.fn<NonNullable<Parameters<typeof createWebhookApp>[3]>>(() => ({ key: 'extension', handle: vi.fn() }));
+  const policy = vi.fn(() => ({ key: 'policy', handle: vi.fn() }));
+  const app = createWebhookApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), { isBotUser: () => false }, submit,
+    match, policy, { handleNormalizedEvent: vi.fn() });
+  onTestFinished(() => app.close());
+  const payload = { object_kind: 'issue', project: { id: 1 }, user: { id: 7, username: 'dev' },
+    object_attributes: { action: 'open', iid: 12, title: 'Check' } };
+  const res = await app.inject({ method: 'POST', url: '/webhooks/gitlab', headers: { 'x-gitlab-token': 'test' }, payload });
+  expect(res.statusCode).toBe(202);
+  expect(policy).not.toHaveBeenCalled();
+  const builtinId = submit.mock.calls.find(([, job]) => job.object_kind === 'issue')![0];
+  expect(submit.mock.calls.map(([id]) => id)).toEqual([builtinId + ':watch', builtinId, builtinId + ':ext']);
+
+  submit.mockClear();
+  match.mockReturnValueOnce(null);
+  expect((await app.inject({ method: 'POST', url: '/webhooks/gitlab', headers: { 'x-gitlab-token': 'test' }, payload })).statusCode).toBe(202);
+  expect(policy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ isBotActor: false, issue: expect.objectContaining({ iid: 12 }) }));
+  expect(submit.mock.calls.map(([id]) => id)).toEqual([builtinId + ':watch', builtinId, builtinId + ':policy']);
 });
 
 it('uses MR and discussion endpoints and redacts all note writes', async () => {

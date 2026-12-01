@@ -158,6 +158,13 @@ async function auditRows(db: Pool, projects: number[], audit: CredentialAudit) {
       count++;
     }
   }
+  const [watches] = await db.query<RowDataPacket[]>(
+    'SELECT w.id, w.reason, w.result_summary FROM session_watches w JOIN issue_sessions s ON s.id=w.session_id WHERE s.hub_project_id IN (?)', [projects]);
+  for (const row of watches) {
+    audit.check(row.reason, 'session_watches reason ' + row.id);
+    audit.check(row.result_summary ?? '', 'session_watches result_summary ' + row.id);
+    count++;
+  }
   const [runs] = await db.query<RowDataPacket[]>(
     'SELECT id, ocr_summary, steps_summary FROM mr_workflow_runs WHERE target_project_id IN (?)', [projects]);
   for (const row of runs) {
@@ -173,7 +180,7 @@ async function deleteSessions(db: Pool, projects: number[]) {
   try {
     await conn.beginTransaction();
     const owned = 'SELECT id FROM issue_sessions WHERE hub_project_id IN (?)';
-    for (const table of ['delivery_executions', 'session_pipeline_watches', 'session_merge_requests', 'approval_requests', 'session_worktrees', 'session_inbox', 'session_messages']) {
+    for (const table of ['delivery_executions', 'session_watches', 'session_merge_requests', 'approval_requests', 'session_worktrees', 'session_inbox', 'session_messages']) {
       await conn.query('DELETE FROM ' + table + ' WHERE session_id IN (' + owned + ')', [projects]);
     }
     await conn.query('DELETE FROM mr_workflow_runs WHERE target_project_id IN (?)', [projects]);
@@ -270,6 +277,11 @@ async function main() {
     const [hub, web, api, ansible, helm] = await Promise.all([gitlab.hubProjectPath, paths.web, paths.api, paths.ansible, paths.helm].map(gitlab.project));
     for (const p of [hub, web, api, ansible, helm]) projectIds.add(p.id);
     assert.equal(hub.id, Number(config.GITLAB_HUB_PROJECT_ID));
+    const webhookUrl = publicUrl + '/webhooks/gitlab';
+    const hubHooks = (await gitlab.hooks(hub.id)).filter(h => h.url === webhookUrl);
+    assert.equal(hubHooks.length, 1, 'Bootstrap must install one Detent webhook on the Hub');
+    for (const event of ['merge_requests_events', 'pipeline_events', 'deployment_events', 'issues_events', 'tag_push_events', 'note_events', 'emoji_events'] as const)
+      assert.equal(hubHooks[0][event], true, 'Bootstrap did not enable Hub webhook ' + event);
     restoreHub = await gitlab.snapshotFiles(hub.id, ['users.json', 'capabilities.json', 'AGENT.md']);
     await gitlab.upsertFile(hub.id, 'users.json', JSON.stringify({
       version: 1,
@@ -307,10 +319,11 @@ async function main() {
       EPHEMERAL_ROOT: join(tmp, 'sandboxes'), MYSQL_HOST: stack.mysql.host, MYSQL_PORT: String(stack.mysql.port),
       MYSQL_USER: stack.mysql.user, MYSQL_PASSWORD: stack.mysql.password, MYSQL_DATABASE: stack.mysql.database,
       DETENT_SECRET_JMS_AK_ID: stack.jumpserverAccessKeyId, DETENT_SECRET_JMS_AK_SECRET: stack.jumpserverAccessKeySecret,
+      ...(selected.includes('sop16') && { WATCHDOG_INTERVAL_MS: '15000' }),
       DELIVERY_JOB_POLL_INTERVAL_MS: '1000',
     }, audit);
     const context = { db, gitlab, stack, hub: hub.id, web, api, ansible, helm, groupPath: gitlab.groupPath, helmPath, botId, timeoutMs,
-      redact: (text: string) => audit.redact(text), webhookUrl: publicUrl + '/webhooks/gitlab', checkRunning, registerProject: (id: number) => projectIds.add(id) };
+      redact: (text: string) => audit.redact(text), webhookUrl, checkRunning, registerProject: (id: number) => projectIds.add(id) };
     const h = new Scenario(context);
     let lastHealth = 'no response';
     try {
@@ -332,8 +345,8 @@ async function main() {
       console.log('Starting ' + name);
       let result = 'FAILED';
       try {
-        // Both release loops wait for two independently approved Issues and two live deployments.
-        const budget = (name === 'sop10' || name === 'sop13') && process.env.E2E_SOP_TIMEOUT_MS === undefined ? 600000 : sopTimeoutMs;
+        // The release loops and SOP16 each exercise multiple Issue lifecycles.
+        const budget = ['sop10', 'sop13', 'sop16'].includes(name) && process.env.E2E_SOP_TIMEOUT_MS === undefined ? 600000 : sopTimeoutMs;
         await runScenario(name, { ...context, sopDeadline: start + budget });
         checkRunning();
         result = 'passed';

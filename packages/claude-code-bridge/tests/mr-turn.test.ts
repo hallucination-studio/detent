@@ -60,7 +60,7 @@ it('checks out the assigned source, registers only MR tools, resolves a real sha
     await writeFile(path.join(dir, 'tracked'), 'resolved');
     vi.mocked(query).mockImplementationOnce(({ options }) => (async function* () {
       const client = turnMcpClient(options!);
-      expect(await client.list()).toEqual([...allowed, ...extensions, 'AskUserQuestion']);
+      expect(await client.list()).toEqual([...allowed, ...extensions, 'detent_watch', 'detent_unwatch', 'AskUserQuestion']);
       await client.call('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'resolve conflict' });
       yield { type: 'result', session_id: t.session.agentSessionId, subtype: 'success', result: 'ok' };
     })() as ReturnType<typeof query>);

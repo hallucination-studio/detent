@@ -1,3 +1,4 @@
+import { pipelineTarget } from './watch-fixture.js';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -98,9 +99,9 @@ it('requires an approved plan, resolved approvals and merged MRs before scheduli
     });
     await expect(gate.invokeExtension(tool, input)).rejects.toThrow('尚有未合并的 MR');
     await repo.markMergeRequestMerged(mr.id, 'abc', 'dev');
-    await repo.createPipelineWatch(session.id, 2, 42, 'main');
-    await expect(gate.invokeExtension(tool, input)).rejects.toThrow('等待终态的流水线');
-    await repo.resolveMatchingPipelineWatches(2, 42, 'main');
+    await repo.createSessionWatches([pipelineTarget(session.id, 2, 42, 'main')]);
+    await expect(gate.invokeExtension(tool, input)).rejects.toThrow('未决的事件监听');
+    await repo.cancelSessionWatches(session.id, { all: true });
     await gate.invokeExtension(tool, input);
     return 'verified';
   });
@@ -115,8 +116,8 @@ it('shows active worktrees in the prompt and /status, and links pending pipeline
   await turn('default');
   expect(run.mock.calls[0][0].systemPrompt).toContain('org/project2 · main');
   expect(gitlab.updateIssueNote).toHaveBeenLastCalledWith(1, 42, 7, 'checked');
-  await repo.createPipelineWatch(session.id, 2, 103, 'main');
-  await repo.createPipelineWatch(session.id, 2, null, 'next/tag');
+  await repo.createSessionWatches([pipelineTarget(session.id, 2, 103, 'main')]);
+  await repo.createSessionWatches([pipelineTarget(session.id, 2, null, 'next/tag')]);
   await pod.handleUserIntent(1, 42, { userId: 4, username: 'owner', type: 'STATUS' });
   const body = gitlab.createIssueNote.mock.lastCall![2];
   expect(body).toContain('org/project2 · main @');
@@ -124,16 +125,34 @@ it('shows active worktrees in the prompt and /status, and links pending pipeline
   expect(body).toContain('[org/project2 · next/tag](<https://git.example/org/project2/-/pipelines?ref=next%2Ftag>)');
 });
 
+it('keeps the approved mode when a watch settles during the final note update', async () => {
+  const { repo, session, gitlab, run, turn } = await setup({ closePolicy: 'manual' });
+  const modes: string[] = [];
+  run.mockImplementationOnce(async ({ session }) => {
+    const [watch] = await repo.createSessionWatches([pipelineTarget(session.id, 2, 42, 'main')]);
+    gitlab.updateIssueNote.mockImplementationOnce(async () => {
+      await repo.resolveSessionWatches([{ watchId: watch.id, eventKey: 'terminal', resultSummary: 'success' }]);
+    });
+    return 'Waiting for CI';
+  }).mockImplementationOnce(async ({ session }) => {
+    modes.push(session.permissionMode);
+    return 'Verified';
+  });
+  await turn('default');
+  expect(modes).toEqual(['default']);
+  expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', permissionMode: 'plan' });
+});
+
 it('expires pending watches when the Issue is aborted, reset or closed', async () => {
   const { pod, repo, session, run } = await setup({ closePolicy: 'manual' });
   run.mockResolvedValue('重新规划');
   const actor = { userId: 4, username: 'owner' };
   for (const action of ['ABORT', 'RESET', 'close'] as const) {
-    await repo.createPipelineWatch(session.id, 5, null, 'stable');
+    await repo.createSessionWatches([pipelineTarget(session.id, 5, null, 'stable')]);
     if (action === 'close') await pod.handleIssueClosed(1, 42);
     else await pod.handleUserIntent(1, 42, { ...actor, type: action });
-    expect((await repo.listSessionPipelineWatches(session.id)).every(w => w.status === 'EXPIRED')).toBe(true);
-    expect(await repo.resolveMatchingPipelineWatches(5, 1, 'stable')).toEqual([]);
+    expect((await repo.listSessionWatches(session.id)).every(w => w.status === 'EXPIRED')).toBe(true);
+    expect(await repo.listSessionWatches(session.id, true)).toEqual([]);
   }
 });
 
@@ -181,6 +200,48 @@ it.each(['thumbsup', 'thumbsdown'])('honors %s on a readonly close approval afte
   });
   expect(await status()).toBe(reaction === 'thumbsup' ? 'DONE' : 'IDLE');
   expect(gitlab.closeIssue).toHaveBeenCalledTimes(reaction === 'thumbsup' ? 1 : 0);
+});
+
+it('requests a single human close approval in plan mode for an assigned unified Issue', async () => {
+  const { gitlab, repo, session, run, pod, turn, status } = await setup({
+    closePolicy: 'auto', assignedToBot: true, allowPlanCloseApproval: true,
+  });
+  run.mockImplementation(async ({ gate, systemPrompt }) => {
+    expect(systemPrompt).toContain('你负责推进本工单');
+    await gate.invokeExtension(tool, input);
+    return '验收通过';
+  });
+  await turn('plan');
+  expect(await status()).toBe('WAITING_TOOL');
+  expect(gitlab.closeIssue).not.toHaveBeenCalled();
+  const card = (await repo.getLatestPendingApproval(session.id))!;
+  expect(card.toolName).toBe('detent_close_issue');
+  await pod.handleUserIntent(1, 42, { type: 'APPROVE', targetNoteId: card.gitlabNoteId!, userId: 7, username: 'owner' });
+  expect(await status()).toBe('DONE');
+  expect(gitlab.closeIssue).toHaveBeenCalledExactlyOnceWith(1, 42);
+  expect(gitlab.createIssueNote.mock.calls.filter(([, , body]) => body.includes('工单闭环关闭审批'))).toHaveLength(1);
+});
+
+it.each(['watch', 'mr'] as const)('retains default mode across an idle %s wait and resets on a human request', async kind => {
+  const { repo, session, run, pod, turn } = await setup({ closePolicy: 'manual' });
+  run.mockImplementationOnce(async () => {
+    if (kind === 'watch') await repo.createSessionWatches([pipelineTarget(session.id, 2, 42, 'main')]);
+    else await repo.upsertMergeRequest({ sessionId: session.id, targetProjectId: 2, targetProjectPath: 'org/app', mrIid: 3,
+      mrState: 'opened', mrWebUrl: '', mrTitle: 'review', sourceBranch: 'feature', targetBranch: 'main', worktreeId: null,
+      latestPipelineId: null, latestPipelineStatus: null });
+    return 'waiting';
+  });
+  await turn('default');
+  expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', permissionMode: 'default' });
+  run.mockImplementationOnce(async ({ session, systemPrompt }) => {
+    expect(session.permissionMode).toBe('default');
+    if (kind === 'watch') expect(systemPrompt).toContain('Verify the pipeline result');
+    return 'progress';
+  });
+  await pod.deliverSystemEvent(session.id, 'progress', 'Check the dependency');
+  run.mockResolvedValueOnce('new request');
+  await pod.handleUserIntent(1, 42, { type: 'PROMPT', userId: 7, username: 'owner', comment: 'New work' });
+  expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', permissionMode: 'plan' });
 });
 
 it('preserves DONE when GitLab accepts the close but label synchronization fails', async () => {

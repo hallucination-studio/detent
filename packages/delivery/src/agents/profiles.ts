@@ -48,8 +48,11 @@ async function hubProfile({ session, gitlab }: ResolverContext, options: Profile
     gitlab.getIssue(session.hubProjectId, session.hubIssueIid),
     loadHubAgents(gitlab, session.hubProjectId, options.hubDefaultBranch ?? 'main'),
   ]);
+  const bot = gitlab.getBotIdentity?.();
+  const assignedToBot = issue.assignees?.some(user =>
+    gitlab.isBotUser?.(user.id, user.username) ?? (user.id === bot?.id || user.username === bot?.username)) ?? false;
   const matched = matchHubAgent(agents, issue.labels, capabilities);
-  if (matched) return agentProfile(matched, capabilities);
+  if (matched) return { ...agentProfile(matched, capabilities), assignedToBot };
   const unknown = issue.labels.find(label => /^(delivery|agent)::/i.test(label.trim()));
   if (unknown) return blocked('unavailable', '未找到标签 ' + unknown + ' 对应的有效 Hub SOP，请检查 agents/<id>/AGENT.md。');
 
@@ -60,7 +63,16 @@ async function hubProfile({ session, gitlab }: ResolverContext, options: Profile
     return '- ' + agent.id + '（未开通）：' + hints.join('、');
   });
   return {
-    name: 'unified', readonly: false, disableBash: false, closePolicy: 'manual',
+    name: 'unified', readonly: false, disableBash: false, closePolicy: assignedToBot ? 'auto' : 'manual',
+    allowPlanCloseApproval: assignedToBot, assignedToBot,
+    ...(assignedToBot && {
+      async canCloseIssue({ session: current }) {
+        const latest = await gitlab.getIssue(current.hubProjectId, current.hubIssueIid);
+        const stillAssigned = latest.assignees?.some(user =>
+          gitlab.isBotUser?.(user.id, user.username) ?? (user.id === bot?.id || user.username === bot?.username)) ?? false;
+        return stillAssigned ? { ok: true } : { ok: false, reason: '工单已移出 Bot 指派，禁止自动关闭' };
+      },
+    }),
     enabledExtensionTools: [...new Set(capabilities.filter(pack => pack.enabled).flatMap(pack => pack.tools.map(tool => tool.name)))],
     extraSystemPrompt: [
       '先用 Read 读取匹配的 AGENT.md，按需读取其中的 Skill。只读诊断和问答直接使用只读工具，简要报告证据。',
@@ -110,7 +122,8 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
     };
     function authorized({ approvalType, toolName }: Approval) {
       if (approvalType !== 'TOOL_USE') return true;
-      if (toolName === 'detent_close_issue') return selected.closePolicy === 'approve';
+      if (toolName === 'detent_close_issue') return selected.closePolicy === 'approve' ||
+        (ctx.session.permissionMode === 'plan' && selected.closePolicy === 'auto' && selected.allowPlanCloseApproval === true);
       if (toolName === 'Bash') return !selected.readonly && !selected.disableBash;
       const enabled = selected.enabledExtensionTools?.includes(toolName);
       if (governedTools.has(toolName) || owners.get(toolName)?.approverTier === 'prod') return !selected.readonly && enabled === true;

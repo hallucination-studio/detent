@@ -35,7 +35,7 @@ export {
   type HubAgent, type HubSkill,
 } from './workflows/hub-agents.js';
 export { escapeTableCell as escapeMarkdownCell, neutralizeQuickActions, renderApprovalCard, type ToolStep } from './gitlab/note-streamer.js';
-export { createWebhookApp, normalizeGitLabEvent } from './gitlab/webhook.js';
+export { createWebhookApp, DETENT_WEBHOOK_EVENTS, actionableIssueAssign, isWatchableTerminalEvent, normalizeGitLabEvent } from './gitlab/webhook.js';
 export { SessionOrchestrator, SessionBusy } from './orchestrator/session-orchestrator.js';
 export { recordMergedMr, type DetentRepository } from './db/repository.js';
 export type { ApprovalRequestRow, ApprovalType, IssueSessionRow, SessionKind, SessionInboxRow, InboxStatus, NormalizedGitLabEvent, PermissionMode, SessionMergeRequestRow } from './types.js';

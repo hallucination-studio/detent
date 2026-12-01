@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { createDetentApp } from '../src/app.js';
 import { loadConfig } from '../src/config.js';
+import { MySqlDetentRepository } from '../src/db/repository.js';
 import * as mysql from '../src/db/mysql.js';
 import { GitLabClient } from '../src/gitlab/client.js';
 import { normalizeGitLabEvent } from '../src/gitlab/webhook.js';
@@ -87,7 +88,36 @@ it('delivers redacted resource, commit and Hub alerts before notifying observers
   await expect(sendEventNotification(gitlab, config, { ...base, target: 'hub_issue' }, hook)).rejects.toThrow('network');
   expect(hook).toHaveBeenCalledTimes(4);
 });
+it.each(['partial', 'forbidden', 'network'] as const)('starts with %s Hub webhook coverage and reports a sanitized diagnostic', async mode => {
+  const config = loadConfig({ WATCHDOG_INTERVAL_MS: '0', DETENT_PUBLIC_URL: 'https://detent.example',
+    GITLAB_WEBHOOK_SECRET: 'private-hook-secret' });
+  const schema = vi.spyOn(mysql, 'initMySqlSchema').mockResolvedValue();
+  const identity = vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
+  const coverage = vi.spyOn(GitLabClient.prototype, 'listProjectHooks');
+  if (mode === 'partial') coverage.mockResolvedValue([
+    { id: 1, url: 'https://detent.example/webhooks/gitlab', issues_events: true },
+    { id: 2, url: 'https://other.example/webhooks/gitlab', tag_push_events: true },
+  ]);
+  else coverage.mockRejectedValue(Error(mode + ' private-hook-secret'));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const app = createDetentApp(config, { runner: { run: vi.fn() } });
+  try {
+    await app.ready();
+    expect(coverage).toHaveBeenCalledExactlyOnceWith(config.gitlabHubProjectId);
+    expect(identity.mock.invocationCallOrder[0]).toBeLessThan(coverage.mock.invocationCallOrder[0]);
+    if (mode === 'partial') {
+      expect(warn).toHaveBeenCalledWith(expect.stringMatching(/tag_push_events.*bootstrap/));
+      expect(warn.mock.lastCall?.[0]).not.toContain('issues_events');
+    } else expect(error).toHaveBeenCalledWith(expect.stringContaining(mode + ' ***'));
+  } finally {
+    await app.close();
+    for (const mock of [warn, error, schema, identity, coverage]) mock.mockRestore();
+  }
+});
+
 it('acknowledges pending policy reads, deduplicates deliveries and drains queued notifications', async () => {
+  const watches = vi.spyOn(MySqlDetentRepository.prototype, 'listProjectPendingWatches').mockResolvedValue([]);
   const schema = vi.spyOn(mysql, 'initMySqlSchema').mockResolvedValue();
   const hook = vi.fn();
   const requests: string[] = [];
@@ -106,7 +136,7 @@ it('acknowledges pending policy reads, deduplicates deliveries and drains queued
   });
   const app = createDetentApp(loadConfig({ WATCHDOG_INTERVAL_MS: '0', GITLAB_WEBHOOK_SECRET: 'secret' }), { runner: { run: vi.fn() }, onNotify: hook });
   const post = (kind: string) => app.inject({ method: 'POST', url: '/webhooks/gitlab',
-    headers: { 'x-gitlab-token': 'secret' }, payload: { object_kind: kind, project_id: 7, sha: 'abc', user: bot } });
+    headers: { 'x-gitlab-token': 'secret' }, payload: { object_kind: kind, project_id: 7, sha: 'abc', user: { id: 7, username: 'dev' } } });
   try {
     expect((await post('deployment')).statusCode).toBe(202);
     expect((await post('build')).statusCode).toBe(202);
@@ -120,6 +150,7 @@ it('acknowledges pending policy reads, deduplicates deliveries and drains queued
   } finally {
     releasePolicy();
     await app.close();
+    watches.mockRestore();
     schema.mockRestore();
     vi.unstubAllGlobals();
   }

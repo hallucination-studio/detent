@@ -24,6 +24,7 @@ description: 约定 Ansible 仓库布局、存量代码修改范围、语法检�
 ## 代码与安全
 
 - 通过 `jms_job` 执行时，JumpServer 注入的动态 inventory 仅包含本次获批的目标资产，统一归入内置 `all` 组。Playbook 应设置 `hosts: all`，避免因自定义组名无法匹配而跳过所选资产。
+- Job Center 为作业参数加上 `jms_` 前缀。例如提交 `extra_vars: {"version": "1.2.3"}` 时，Playbook 通过 `{{ jms_version }}` 取值。在入口 Playbook 中将该值传给角色自己的参数，角色即可独立复用。
 - 为每个 Play 和 Task 写明 `name`。内置模块使用完整名称 `ansible.builtin.*`。
 - 优先使用声明式模块，如 `ansible.builtin.template`、`lineinfile`、`copy`、`file` 和 `service`。配置变化通过 `notify` 触发对应 handler。只读探测设置 `changed_when: false`。
 - 按目标路径的实际属主和授权账号编写任务。仅在任务确需提权且该账号已有相应授权时设置 `become: true`。严禁提交明文凭据，敏感参数通过外部密钥注入或受保护的 `extra_vars` 提供。

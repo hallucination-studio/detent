@@ -369,7 +369,7 @@ it('redacts header values and Git URL credentials from tool metadata, results, e
     expect(pack.enabled).toBe(true);
     const [wrapped] = pack.tools;
     expect(wrapped.description).toBe(safeEcho);
-    expect(wrapped.schema.target.description).toBe(safeEcho);
+    expect((wrapped.schema.target as z.ZodType).description).toBe(safeEcho);
     const repo = new InMemoryDetentRepository();
     const session = await repo.getOrCreateSession(1, 42, 'bridge');
     const ctx = { session, repo, workspaceRoot: '.', permissionMode: 'default' as const };

@@ -1,7 +1,6 @@
-import buffer from 'node:buffer';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { query } from '@anthropic-ai/claude-code';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 import {
   ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, logError, openMcpTransport,
   redactGitUrl, schemas, scrubJson, toolDescriptions,
@@ -25,7 +24,7 @@ export class ClaudeCodeRunner implements AgentRunner {
     const trace = new ToolTrace(t.progress, redact, sandbox.workspaceRoot);
     const failed = new Set<string>();
     const calls = new Map<string, { name: string; input: unknown }>();
-    const canUseTool = async (name: string, input: Record<string, unknown>, step = trace.handler(name, input)) => {
+    const canUseTool = async (name: string, input: Record<string, unknown>, step: ToolStep) => {
       const decision = await gate.canUseTool(name, input);
       if (decision.behavior === 'deny') {
         failed.add(step.id);
@@ -80,6 +79,7 @@ export class ClaudeCodeRunner implements AgentRunner {
         }),
       },
     ];
+    const builtins = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'AskUserQuestion'];
     const disallowedTools = [
       ...(gate.readonly ? ['Edit', 'Write'] : []),
       ...(gate.disableBash || gate.readonly || session.permissionMode === 'plan' ? ['Bash'] : []),
@@ -128,15 +128,15 @@ export class ClaudeCodeRunner implements AgentRunner {
         prompt: redact(t.prompt),
         options: {
           hooks: {
-            PreToolUse: [{ hooks: [async (input, toolUseID) => {
+            PreToolUse: [{ hooks: [async (input) => {
               if (input.hook_event_name === 'PreToolUse') {
-                trace.sdkCall(toolUseID, input.tool_name, input.tool_input, true);
+                trace.sdkCall(input.tool_use_id, input.tool_name, input.tool_input, true);
               }
               return {};
             }] }],
-            PostToolUse: [{ hooks: [async (input, toolUseID) => {
+            PostToolUse: [{ hooks: [async (input) => {
               if (input.hook_event_name === 'PostToolUse') {
-                const step = trace.sdkCall(toolUseID, input.tool_name, input.tool_input);
+                const step = trace.sdkCall(input.tool_use_id, input.tool_name, input.tool_input);
                 if (!failed.has(step.id)) trace.update(step, input.tool_response);
               }
               const items = await drainInbox?.();
@@ -149,43 +149,33 @@ export class ClaudeCodeRunner implements AgentRunner {
             // The SDK joins argv verbatim. Its multiline prompt belongs to the launch
             // record, while a child error can follow that record in the same chunk.
             const record = chunk.replaceAll('--append-system-prompt ' + appendSystemPrompt, (arg, index: number) =>
-              /Spawning Claude Code (?:process|native binary):[^\r\n]*$/.test(chunk.slice(0, index)) ? '' : arg);
-            const lines = record.replace(/^.*Spawning Claude Code (?:process|native binary):[^\r\n]*(?:\r\n?|\n|$)/gm, '');
+              /Spawning Claude Code(?: \(custom\)| process| native binary)?:[^\r\n]*$/.test(chunk.slice(0, index)) ? '' : arg);
+            const lines = record.replace(/^.*Spawning Claude Code(?: \(custom\)| process| native binary)?:[^\r\n]*(?:\r\n?|\n|$)/gm, '');
             diagnostic = redact(diagnostic + lines).slice(-2000);
           },
-          // Claude Code 1.x probes the retired SlowBuffer prototype at startup.
-          // Supply the alias only inside its child process on newer Node runtimes.
-          executableArgs:
-            'SlowBuffer' in buffer
-              ? []
-              : [
-                  '--import',
-                  'data:text/javascript,import buffer from "node:buffer"%3Bbuffer.SlowBuffer=buffer.Buffer',
-                ],
           cwd: sandbox.workspaceRoot,
           abortController: transport,
           env,
           permissionMode: gate.readonly ? 'default' : session.permissionMode,
           resume: t.resume ? id : undefined,
-          extraArgs: {
-            'setting-sources': 'user',
-            // Route even SDK-default read permissions through Detent's workspace checks.
-            settings: JSON.stringify({ permissions: { ask: ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash'] } }),
-            ...(!t.resume ? { 'session-id': id } : {}),
-          },
+          sessionId: t.resume ? undefined : id,
+          settingSources: ['user'],
+          // Route even SDK-default read permissions through Detent's workspace checks.
+          settings: { permissions: { ask: builtins } },
+          tools: builtins,
           disallowedTools,
           // Each registered Detent handler calls canUseTool itself, including AskUserQuestion.
           allowedTools: ['mcp__detent'],
           model: this.config.agentModel || undefined,
           maxTurns: this.config.agentMaxTurns,
-          appendSystemPrompt,
+          systemPrompt: { type: 'preset', preset: 'claude_code', append: appendSystemPrompt },
           mcpServers: { detent: { type: 'http', url: mcp.url, headers: { Authorization: 'Bearer ' + mcp.token } } },
           strictMcpConfig: true,
           includePartialMessages: true,
           // Extension authorization runs with parsed inputs in the MCP handler, once per invocation.
-          canUseTool: (name, input) => gate.extensionTools.has(name)
+          canUseTool: (name, input, { toolUseID }) => gate.extensionTools.has(name)
             ? Promise.resolve({ behavior: 'allow', updatedInput: input })
-            : canUseTool(name, input),
+            : canUseTool(name, input, trace.handler(name, input, toolUseID)),
         },
       });
       // Give the CLI an opportunity to persist the transcript before closing its transport.

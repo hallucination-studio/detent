@@ -13,7 +13,7 @@ import type { ApprovalRequestRow, ApprovalType, IssueSessionRow, PermissionMode,
 
 export type ToolGovernancePolicy = 'readonly' | 'coding_auto' | 'always_approve';
 
-export interface WorkflowToolConfig {
+interface WorkflowToolConfig {
   approverTier?: WorkflowApproverTier;
   account?: string;
   allowPrefixes?: readonly string[];
@@ -49,7 +49,7 @@ export interface DetentExtensionTool<S extends z.ZodRawShape = z.ZodRawShape> {
 export type AnyDetentExtensionTool = DetentExtensionTool<z.ZodRawShape>;
 
 export function defineExtensionTool<S extends z.ZodRawShape>(tool: DetentExtensionTool<S>): AnyDetentExtensionTool {
-  return tool as AnyDetentExtensionTool;
+  return tool as unknown as AnyDetentExtensionTool;
 }
 
 export interface DetentCapabilityPack {

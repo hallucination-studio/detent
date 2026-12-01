@@ -1,4 +1,4 @@
-import type { Options } from '@anthropic-ai/claude-code';
+import type { Options } from '@anthropic-ai/claude-agent-sdk';
 
 // Some tests replace fetch for an external capability. The CLI side always
 // reaches the per-turn server through an actual loopback connection.

@@ -1,15 +1,14 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
 
 type Actor = 'dev' | 'sre' | 'reporter';
 type Issue = { iid: number; state: string; labels: string[]; description: string; web_url: string; author: { username: string } };
-type Note = { id: number; body: string; author: { username: string }; system: boolean; type?: string };
+type Note = { id: number; body: string; author: { username: string }; system: boolean; type?: string; resolvable?: boolean; resolved?: boolean };
 type DiffRefs = { base_sha: string; start_sha: string; head_sha: string };
 type InlinePosition = DiffRefs & { position_type: 'text'; old_path: string; new_path: string; new_line: number };
 type MR = {
   iid: number; state: string; source_project_id: number; target_project_id: number; sha: string;
   source_branch: string; target_branch: string; assignees: { id: number; username: string }[]; diff_refs: DiffRefs | null;
-  merge_commit_sha: string; merge_user: { username: string } | null;
+  description: string; squash_commit_sha: string | null; merge_commit_sha: string; merge_user: { username: string } | null;
 };
 type Discussion = { id: string; notes: Note[] };
 type Project = { id: number; path_with_namespace: string };
@@ -52,8 +51,34 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     const data = await api.json<{ content: string }>(file(id, path) + '?ref=' + encodeURIComponent(ref));
     return Buffer.from(data.content, 'base64');
   }
+  const branchPath = (id: number, branch: string) => project(id) + '/repository/branches/' + encodeURIComponent(branch);
+  async function optionalFile(id: number, path: string) {
+    const data = await api.lookup<{ content: string }>(file(id, path) + '?ref=main');
+    return data === null ? null : Buffer.from(data.content, 'base64').toString('utf8');
+  }
   return {
     fileBytes,
+    // Restore a fixture in one commit, including deleting files absent at entry.
+    async snapshotFiles(id: number, paths: string[]) {
+      const originals = await Promise.all(paths.map(path => optionalFile(id, path)));
+      return async () => {
+        const current = await Promise.all(paths.map(path => optionalFile(id, path)));
+        const actions = paths.flatMap((file_path, i) => {
+          const content = originals[i];
+          if (content === current[i]) return [];
+          return [content === null ? { action: 'delete', file_path } :
+            { action: current[i] === null ? 'create' : 'update', file_path, content }];
+        });
+        if (actions.length) await api.request(project(id) + '/repository/commits', 'POST', {
+          branch: 'main', commit_message: 'Restore E2E fixture files', actions,
+        });
+      };
+    },
+    async createBranch(id: number, branch: string, ref = 'main') {
+      await api.request(project(id) + '/repository/branches', 'POST', { branch, ref }, tokens.dev);
+    },
+    async branchExists(id: number, branch: string) { return (await api.lookup(branchPath(id, branch))) !== null; },
+
     project(path: string) { return api.json<Project>('/projects/' + encodeURIComponent(path)); },
     lookupProject(path: string) { return api.lookup<Project>('/projects/' + encodeURIComponent(path)); },
     listTree(id: number, ref = 'main') {
@@ -66,16 +91,17 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
         actions: files.map(file => ({ action: 'create', ...file })),
       });
     },
-    async upsertFile(id: number, path: string, content: string, message: string, branch = 'main', startBranch?: string) {
+    async upsertFile(id: number, path: string, content: string, message: string, branch = 'main', startBranch?: string, actor?: Actor) {
       const url = file(id, path);
-      const existing = await api.lookup(url + '?ref=' + encodeURIComponent(startBranch ?? branch));
-      await api.request(url, existing ? 'PUT' : 'POST', { branch, start_branch: startBranch, content, commit_message: message });
+      const existing = await api.lookup<{ content: string }>(url + '?ref=' + encodeURIComponent(startBranch ?? branch));
+      if (!startBranch && existing && Buffer.from(existing.content, 'base64').toString('utf8') === content) return;
+      await api.request(url, existing ? 'PUT' : 'POST', { branch, start_branch: startBranch, content, commit_message: message }, actor && tokens[actor]);
     },
     async getFile(id: number, path: string, ref = 'main') {
       return (await fileBytes(id, path, ref)).toString('utf8');
     },
-    async headSha(id: number) {
-      const commit = await api.json<{ id: string }>(project(id) + '/repository/commits/main');
+    async headSha(id: number, branch = 'main') {
+      const commit = await api.json<{ id: string }>(project(id) + '/repository/commits/' + encodeURIComponent(branch));
       assert.match(commit.id, /^[a-f0-9]{40}$/);
       return commit.id;
     },
@@ -102,10 +128,31 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     mrDiffs(id: number, iid: number) {
       return api.all<{ old_path: string; new_path: string; new_file: boolean; deleted_file: boolean; diff: string }>(mr(id, iid) + '/diffs');
     },
-    openMr(id: number, branch: string, title: string, botId: number) {
-      return api.json<MR>(project(id) + '/merge_requests', 'POST', {
-        source_branch: branch, target_branch: 'main', title, assignee_ids: [botId],
+    async openMr(id: number, branch: string, title: string, { target = 'main', description = '', labels, botId }: {
+      target?: string; description?: string; labels?: string; botId?: number;
+    } = {}) {
+      // GitLab can return an empty diff head until asynchronous MR preparation finishes.
+      const head = await this.headSha(id, branch);
+      const created = await api.json<MR>(project(id) + '/merge_requests', 'POST', {
+        source_branch: branch, target_branch: target, title, description, labels, assignee_ids: botId ? [botId] : [],
       }, tokens.dev);
+      if (created.sha) assert.equal(created.sha, head, 'MR was opened on a different commit');
+      return { ...created, sha: head };
+    },
+    async cleanupBranches(id: number, branches: string[]) {
+      const results = await Promise.allSettled(branches.map(async branch => {
+        const open = await api.all<MR>(project(id) + '/merge_requests?state=opened&source_branch=' + encodeURIComponent(branch));
+        for (const item of open) await api.request(mr(id, item.iid), 'PUT', { state_event: 'close' }, tokens.sre);
+        await api.request(branchPath(id, branch), 'DELETE', undefined, tokens.sre, [404]);
+      }));
+      const errors = results.flatMap(r => r.status === 'rejected' ? [r.reason] : []);
+      if (errors.length) throw new AggregateError(errors, 'Cleaning up branches in project ' + id);
+    },
+    async postMrNote(id: number, iid: number, body: string, actor: Actor) {
+      return api.json<Note>(mr(id, iid) + '/notes', 'POST', { body }, tokens[actor]);
+    },
+    async resolveDiscussion(id: number, iid: number, discussion: string) {
+      await api.request(mr(id, iid) + '/discussions/' + encodeURIComponent(discussion), 'PUT', { resolved: true }, tokens.sre);
     },
     listMrNotes(id: number, iid: number) { return api.all<Note>(mr(id, iid) + '/notes'); },
     openDiscussion(id: number, iid: number, body: string, position: InlinePosition) {
@@ -114,21 +161,15 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     getDiscussion(id: number, iid: number, discussion: string) {
       return api.json<Discussion>(mr(id, iid) + '/discussions/' + encodeURIComponent(discussion));
     },
-    async mergeMergeRequest(id: number, iid: number, sha?: string, actor: 'dev' | 'sre' = 'sre') {
-      const path = mr(id, iid) + '/merge';
-      const deadline = Date.now() + 30000;
-      for (;;) {
-        const res = await api.request(path, 'PUT', { should_remove_source_branch: false, sha }, tokens[actor], sha ? [405, 422] : [405, 409, 422]);
-        if (res.ok) {
-          const merged: { state: string; merge_commit_sha: string; merge_user: { username: string } } = await res.json();
-          assert.equal(merged.state, 'merged');
-          assert.equal(merged.merge_user.username, 'e2e-' + actor);
-          assert.match(merged.merge_commit_sha, /^[a-f0-9]{40}$/);
-          return merged.merge_commit_sha;
-        }
-        if (Date.now() >= deadline) throw Error('Merge timed out at ' + path + ' (HTTP ' + res.status + ')');
-        await delay(500);
-      }
+    async tryMerge(id: number, iid: number, sha?: string) {
+      const res = await api.request(mr(id, iid) + '/merge', 'PUT', { should_remove_source_branch: false, sha },
+        tokens.sre, sha ? [405, 422] : [405, 409, 422]);
+      if (!res.ok) return;
+      const merged: MR = await res.json();
+      assert.equal(merged.state, 'merged');
+      assert.equal(merged.merge_user?.username, 'e2e-sre');
+      assert.match(merged.merge_commit_sha, /^[a-f0-9]{40}$/);
+      return merged.merge_commit_sha;
     },
     getTag(id: number, tag: string) {
       return api.lookup<{ commit: { id: string } }>(project(id) + '/repository/tags/' + encodeURIComponent(tag));
@@ -140,7 +181,12 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       return api.lookup<{ tag_name: string; commit: { id: string } }>(project(id) + '/releases/' + encodeURIComponent(tag));
     },
     hooks(id: number) {
-      return api.all<{ url: string; merge_requests_events: boolean; note_events: boolean }>(project(id) + '/hooks');
+      return api.all<{ id: number; url: string; merge_requests_events: boolean; note_events: boolean }>(project(id) + '/hooks');
+    },
+    async deliveredEvents(id: number, hook: number) {
+      const events = await api.all<{ request_data: { object_kind: string; object_attributes: { id: number; iid?: number; action?: string } } }>(
+        project(id) + '/hooks/' + hook + '/events?status=202');
+      return events.map(e => e.request_data);
     },
     async auditNotes(id: number, check: (body: string, location: string, note: Note) => void) {
       let count = 0;
@@ -172,7 +218,7 @@ export interface E2EGitLabDriver extends ReturnType<typeof projectActions> {
   readonly credentials: readonly string[];
   detentPublicUrl(port: number): string;
   ensureUsers(): Promise<{ botId: number; botToken: string }>;
-  createPayment(botId: number): Promise<Project>;
+  createUnhookedProject(name: string, botId: number): Promise<Project>;
   listProjects(): Promise<Project[]>;
   close(): Promise<void>;
 }

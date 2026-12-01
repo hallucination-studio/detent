@@ -38,10 +38,10 @@ const capabilitySchema = z.object({
       const url = new URL(value);
       return (url.protocol === 'http:' || url.protocol === 'https:') && !url.username && !url.password;
     }, 'Expected an HTTP(S) URL without credentials'),
-    headers: z.record(z.string()).optional(),
+    headers: z.record(z.string(), z.string()).optional(),
   }).strict(),
   defaultPolicy: policySchema.optional(),
-  toolPolicies: z.record(policySchema).optional(),
+  toolPolicies: z.record(z.string(), policySchema).optional(),
   approverTier: z.enum(['standard', 'prod']).optional(),
   allowedTools: z.array(z.string()).optional(),
   toolPrefix: z.string().refine(value => !!sanitizeIdentifier(value), 'Expected a usable tool prefix').optional(),
@@ -129,18 +129,17 @@ function jsonObject(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
-export function jsonSchemaToZodShape(schema: unknown, scrub: Scrub = redactGitUrl): z.ZodRawShape {
+export function jsonSchemaToZodShape(schema: unknown, scrub: Scrub = redactGitUrl): Record<string, z.ZodType> {
   const fields = jsonObject(schema);
   const properties = jsonObject(fields?.properties) ?? {};
   const required = new Set(Array.isArray(fields?.required) ? fields.required : []);
   return Object.fromEntries(Object.entries(properties).map(([name, value]) => {
     if (scrub(name) !== name) throw Error('MCP tool schema contains sensitive data');
-    const field = jsonSchemaToZod(value, scrub);
-    return [name, required.has(name) ? field : field.optional()];
+    return [name, jsonSchemaToZod(value, scrub, !required.has(name))];
   }));
 }
 
-function jsonSchemaToZod(value: unknown, scrub: Scrub): z.ZodTypeAny {
+function jsonSchemaToZod(value: unknown, scrub: Scrub, optional = false): z.ZodTypeAny {
   const schema = jsonObject(value);
   let field: z.ZodTypeAny = z.unknown();
   if (schema && !['anyOf', 'oneOf', 'allOf'].some(key => Object.hasOwn(schema, key))) {
@@ -161,9 +160,10 @@ function jsonSchemaToZod(value: unknown, scrub: Scrub): z.ZodTypeAny {
       case 'array': field = z.array(jsonSchemaToZod(schema.items, scrub)); break;
       case 'object': field = jsonObject(schema.properties)
         ? z.object(jsonSchemaToZodShape(schema, scrub))
-        : z.record(z.unknown()); break;
+        : z.record(z.string(), z.unknown()); break;
     }
   }
+  if (optional) field = field.optional();
   return typeof schema?.description === 'string' ? field.describe(scrub(schema.description)) : field;
 }
 

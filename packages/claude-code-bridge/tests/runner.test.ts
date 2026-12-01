@@ -1,7 +1,7 @@
 import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { query } from '@anthropic-ai/claude-code';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 import { GitLabClient, loadConfig } from '@detent/core';
 import { afterEach, expect, it, vi } from 'vitest';
 import { PermissionGate } from '../../core/src/agent/permission-gate.js';
@@ -11,7 +11,7 @@ import { setup } from '../../core/tests/extension-fixture.js';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { ClaudeCodeRunner } from '../src/runner.js';
 
-vi.mock('@anthropic-ai/claude-code', () => ({
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
   query: vi.fn(async function* () {
     yield { type: 'result', subtype: 'success', session_id: 'session', result: 'done' };
   }),
@@ -36,17 +36,17 @@ it('isolates service credentials from the SDK child, prompt, stderr and GitLab n
   const controller = new AbortController();
   const gate = new PermissionGate({ repo, session, config, gitlab, controller, workspaceRoot: root, checkpoint: vi.fn() });
   vi.mocked(query).mockImplementationOnce(({ options, prompt }) => {
-    expect(options?.appendSystemPrompt).toBe('internal instructions\n***\n\nHub instructions ***');
+    const append = 'internal instructions\n***\n\nHub instructions ***';
+    expect(options?.systemPrompt).toEqual({ type: 'preset', preset: 'claude_code', append });
     expect(options?.env?.CLAUDE_CONFIG_DIR).toBe(join(sandbox.agentHome, '.agent'));
     for (const [key, value] of Object.entries(credentials)) {
       expect(options?.env).not.toHaveProperty(key);
       expect(Object.values(options!.env!)).not.toContain(value);
       expect(prompt).not.toContain(value);
-      expect(options?.appendSystemPrompt).not.toContain(value);
     }
-    options?.stderr?.('startup\nSpawning Claude Code process: --append-system-prompt ' + options.appendSystemPrompt +
+    options?.stderr?.('startup\nSpawning Claude Code process: --append-system-prompt ' + append +
       ' --mcp-config private-launch-arguments\r\ndiagnostic ' + secret + '\n');
-    options?.stderr?.('Spawning Claude Code native binary: private-native-arguments\nlast error');
+    options?.stderr?.('Spawning Claude Code: private-native-arguments\nlast error');
     throw Error(secret);
   });
   for (const [key, value] of Object.entries(credentials)) vi.stubEnv(key, value);
@@ -55,7 +55,7 @@ it('isolates service credentials from the SDK child, prompt, stderr and GitLab n
   await expect(new ClaudeCodeRunner(config).run(turn)).rejects.toThrow(/^startup\ndiagnostic \*\*\*\nlast error$/);
   expect(await gate.preflight('Bash', { command: 'printf ' + secret })).toMatchObject({ behavior: 'deny' });
   const callback = vi.mocked(query).mock.lastCall![0].options!.canUseTool!;
-  expect(await callback('Bash', { command: 'pwd; ls' }, { signal: turn.controller.signal })).toMatchObject({ behavior: 'allow' });
+  expect(await callback('Bash', { command: 'pwd; ls' }, { signal: turn.controller.signal, toolUseID: 'bash', requestId: 'allow-bash' })).toMatchObject({ behavior: 'allow' });
   expect(progress).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'Bash',
     input: '{"command":"pwd; ls"}', result: '⏳ 执行中…' }));
   await gitlab.createIssueNote(1, 2, secret);

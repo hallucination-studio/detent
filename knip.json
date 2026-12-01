@@ -9,11 +9,11 @@
       "project": ["src/**/*.ts", "tests/**/*.ts"]
     },
     "packages/claude-code-bridge": {
-      "entry": ["src/server.ts", "tests/**/*.test.ts"],
+      "entry": ["tests/**/*.test.ts"],
       "project": ["src/**/*.ts", "tests/**/*.ts"]
     },
     "packages/delivery": {
-      "entry": ["src/server.ts", "tests/**/*.test.ts"],
+      "entry": ["tests/**/*.test.ts"],
       "project": ["src/**/*.ts", "tests/**/*.ts"]
     }
   },

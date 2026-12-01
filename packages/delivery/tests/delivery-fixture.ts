@@ -2,7 +2,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { onTestFinished, vi } from 'vitest';
 import { loadConfig } from '@detent/core';
-import { bareProjects } from '../../core/tests/bare-projects.js';
+import { bareProjects, mockFn } from '../../core/tests/bare-projects.js';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { loadDeliveryConfig, type JumpServerClient } from '../src/index.js';
 
@@ -38,7 +38,7 @@ export async function deliveryFixture(labels: string[]) {
       (user === maintainer.id ? 40 : user === developer.id ? 30 : 0) >= minimum),
     createIssueNote: async (_project: number, _iid: number, body: string) => ({ id: notes.push(body) }),
     updateIssueNote: async (_project: number, _iid: number, id: number, body: string) => { notes[id - 1] = body; },
-    syncIssueStatusLabel: vi.fn(),
+    syncIssueStatusLabel: mockFn(),
   };
   const client: JumpServerClient = {
     listAssets: vi.fn<JumpServerClient['listAssets']>().mockResolvedValue([{ id: 'web01', name: 'web01', address: '192.0.2.1' }]),

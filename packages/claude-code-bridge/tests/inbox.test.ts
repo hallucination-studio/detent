@@ -1,16 +1,16 @@
 import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { query, type Options } from '@anthropic-ai/claude-code';
+import { query, type Options } from '@anthropic-ai/claude-agent-sdk';
 import { expect, it, vi } from 'vitest';
 import { StopTurn } from '../../core/src/orchestrator/turn-runtime.js';
 import { setup } from '../../core/tests/inbox-fixture.js';
 import { ClaudeCodeRunner } from '../src/runner.js';
 
-vi.mock('@anthropic-ai/claude-code', async original => {
-  const sdk = await original<typeof import('@anthropic-ai/claude-code')>();
+vi.mock('@anthropic-ai/claude-agent-sdk', async original => {
+  const sdk = await original<typeof import('@anthropic-ai/claude-agent-sdk')>();
   return { ...sdk, query: vi.fn(({ options }: { options: Options }) => (async function* () {
-    yield { type: 'result', subtype: 'success', session_id: options.extraArgs!['session-id'], result: 'ok' };
+    yield { type: 'result', subtype: 'success', session_id: options.sessionId ?? options.resume, result: 'ok' };
   })()) };
 });
 
@@ -31,7 +31,7 @@ it('delivers busy comments through PostToolUse and starts a final follow-up unde
         await sdk.run(t);
         const hook = vi.mocked(query).mock.lastCall![0].options!.hooks!.PostToolUse![0].hooks[0];
         const input = { hook_event_name: 'PostToolUse' as const, cwd: t.sandbox.workspaceRoot, transcript_path: '',
-          session_id: t.session.agentSessionId!, tool_name: 'Read', tool_input: {}, tool_response: 'ok' };
+          session_id: t.session.agentSessionId!, tool_use_id: 'read', tool_name: 'Read', tool_input: {}, tool_response: 'ok' };
         hotOutput = await hook(input, undefined, { signal: t.controller.signal });
         emptyOutput = await hook(input, undefined, { signal: t.controller.signal });
         await note('late', 'last private-key');
@@ -55,15 +55,14 @@ it('keeps the SDK transport open for in-flight control replies when a turn is in
   try {
     const { config, repo, run, pod } = await setup(root);
     const session = await repo.getOrCreateSession(1, 5, 'interrupt');
-    const interrupt = vi.fn(async () => {});
+    const interrupt = vi.fn(async () => undefined);
     let transportAborted: boolean | undefined;
     run.mockImplementation(async turn => {
       const messages = Object.assign((async function* () {
         turn.controller.abort(new StopTurn());
         transportAborted = vi.mocked(query).mock.lastCall![0].options!.abortController!.signal.aborted;
-      })(), { interrupt, setModel: vi.fn(), setPermissionMode: vi.fn(), supportedCommands: vi.fn(),
-        supportedModels: vi.fn(), mcpServerStatus: vi.fn() });
-      vi.mocked(query).mockReturnValueOnce(messages);
+      })(), { interrupt });
+      vi.mocked(query, { partial: true }).mockReturnValueOnce(messages);
       return new ClaudeCodeRunner(config).run(turn);
     });
     await pod.resumeSession(session.id, 'start');

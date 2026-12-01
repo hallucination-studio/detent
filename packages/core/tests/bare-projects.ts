@@ -1,8 +1,12 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { vi } from 'vitest';
+import { vi, type Mock } from 'vitest';
 import { git } from '../src/workspace/ephemeral-sandbox.js';
+
+// Keep exported fixture types independent of Vitest's private Procedure type.
+export const mockFn: () => Mock = vi.fn;
+
 export async function bareProjects(root: string) {
   const seed = path.join(root, 'seed');
   await mkdir(seed);
@@ -20,10 +24,10 @@ export async function bareProjects(root: string) {
       default_branch: 'main',
     }),
     buildAuthenticatedCloneUrl: (url: string) => url,
-    listProjects: vi.fn(),
-    createMergeRequest: vi.fn(),
-    listPipelines: vi.fn(),
-    getPipelineJobs: vi.fn(),
-    getJobTrace: vi.fn(),
+    listProjects: mockFn(),
+    createMergeRequest: mockFn(),
+    listPipelines: mockFn(),
+    getPipelineJobs: mockFn(),
+    getJobTrace: mockFn(),
   };
 }

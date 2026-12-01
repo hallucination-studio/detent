@@ -1,7 +1,7 @@
 import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { query } from '@anthropic-ai/claude-code';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 import { createDetentApp, GitLabClient, loadConfig, type SessionOrchestrator } from '@detent/core';
 import { afterEach, expect, it, vi } from 'vitest';
 import * as mysql from '../../core/src/db/mysql.js';
@@ -13,13 +13,13 @@ import { createAgentRunner } from '../src/runner.js';
 import { turnMcpClient } from './turn-mcp-client.js';
 
 const sdkTurn = vi.hoisted(() => vi.fn());
-vi.mock('@anthropic-ai/claude-code', async original => {
-  const sdk = await original<typeof import('@anthropic-ai/claude-code')>();
+vi.mock('@anthropic-ai/claude-agent-sdk', async original => {
+  const sdk = await original<typeof import('@anthropic-ai/claude-agent-sdk')>();
   return {
     ...sdk,
     query: vi.fn(({ options }: Parameters<typeof sdk.query>[0]) => Object.assign((async function* () {
       const result = await sdkTurn(options);
-      yield { type: 'result', subtype: 'success', session_id: options?.extraArgs?.['session-id'], result };
+      yield { type: 'result', subtype: 'success', session_id: options?.sessionId ?? options?.resume, result };
     })(), { interrupt: async () => {} })),
   };
 });

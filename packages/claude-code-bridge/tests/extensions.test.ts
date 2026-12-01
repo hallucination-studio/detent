@@ -1,4 +1,4 @@
-import { query } from '@anthropic-ai/claude-code';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 import { expect, it, vi } from 'vitest';
 import { PermissionGate } from '../../core/src/agent/permission-gate.js';
 import { EphemeralSandbox } from '../../core/src/workspace/ephemeral-sandbox.js';
@@ -7,8 +7,8 @@ import { input, setup, toolId } from '../../core/tests/extension-fixture.js';
 import { ClaudeCodeRunner } from '../src/runner.js';
 import { turnMcpClient } from './turn-mcp-client.js';
 
-vi.mock('@anthropic-ai/claude-code', async (original) => {
-  const sdk = await original<typeof import('@anthropic-ai/claude-code')>();
+vi.mock('@anthropic-ai/claude-agent-sdk', async (original) => {
+  const sdk = await original<typeof import('@anthropic-ai/claude-agent-sdk')>();
   return {
     ...sdk,
     query: vi.fn(async function* () {
@@ -35,7 +35,7 @@ it('registers only enabled extensions with the SDK and disables Bash in both lay
     expect(await gate.canUseTool('Bash', { command: 'git status' })).toMatchObject({ behavior: 'deny' });
     await expect(gate.invokeExtension('mcp__detent__other', input)).rejects.toThrow('未启用');
     expect(await client.call('count', { entries: [4, 5] })).toMatchObject({ content: [{ type: 'text', text: '2' }] });
-    await options!.canUseTool!(toolId, input, { signal: controller.signal });
+    await options!.canUseTool!(toolId, input, { signal: controller.signal, toolUseID: 'example', requestId: 'allow-example' });
     expect(await client.call('example', input)).toMatchObject({ content: [{ type: 'text', text: '"SAMPLE"' }] });
     yield { type: 'result', subtype: 'success', session_id: 'session', result: 'finished' };
   })() as ReturnType<typeof query>);
@@ -63,20 +63,20 @@ it('correlates SDK permissions, MCP handlers, hooks and streamed errors without 
     const signal = { signal: controller.signal };
     const hookInput = { cwd: ctx.workspaceRoot, transcript_path: '', session_id: 'session' };
     const before = (id: string, name: string, input: unknown) => options!.hooks!.PreToolUse![0].hooks[0]({
-      ...hookInput, hook_event_name: 'PreToolUse', tool_name: name, tool_input: input,
+      ...hookInput, hook_event_name: 'PreToolUse', tool_use_id: id, tool_name: name, tool_input: input,
     }, id, signal);
     const after = (id: string, name: string, input: unknown, output: unknown) => options!.hooks!.PostToolUse![0].hooks[0]({
-      ...hookInput, hook_event_name: 'PostToolUse', tool_name: name, tool_input: input, tool_response: output,
+      ...hookInput, hook_event_name: 'PostToolUse', tool_use_id: id, tool_name: name, tool_input: input, tool_response: output,
     }, id, signal);
     const file = { file_path: 'AGENT.md' };
     for (const id of ['first', 'second']) {
       await before(id, 'Read', file);
-      await options!.canUseTool!('Read', file, signal);
+      await options!.canUseTool!('Read', file, { ...signal, toolUseID: id, requestId: 'allow-' + id });
     }
     await after('second', 'Read', file, { text: 'successful private-value' });
     const denied = { file_path: '/outside' };
     await before('denied', 'Read', denied);
-    await options!.canUseTool!('Read', denied, signal);
+    await options!.canUseTool!('Read', denied, { ...signal, toolUseID: 'denied', requestId: 'deny-read' });
     yield { type: 'assistant', session_id: 'session', message: { content: [
       { type: 'tool_use', id: 'invalid', name: 'Glob', input: { pattern: 'private-value' } },
     ] } };
@@ -126,7 +126,7 @@ it.each([
     prompt: 'inspect', systemPrompt: '', progress });
   const options = vi.mocked(query).mock.lastCall![0].options!;
   const command = 'git -C ' + workspaceRoot + '/projects/app status ' + workspaceRoot + ' ' + 'x'.repeat(100);
-  expect(await options.canUseTool!('Bash', { command }, { signal: controller.signal })).toMatchObject({ behavior: 'deny' });
+  expect(await options.canUseTool!('Bash', { command }, { signal: controller.signal, toolUseID: 'bash', requestId: 'deny-bash' })).toMatchObject({ behavior: 'deny' });
   expect(progress).toHaveBeenCalledWith(expect.objectContaining({ name: 'Bash', input: JSON.stringify({ command: 'git -C projects/app status . ' + 'x'.repeat(100) }), result: expect.stringMatching(/^⛔ 已拦截：/) }));
   expect(options).toMatchObject({
     permissionMode: readonly ? 'default' : 'plan', disallowedTools: expect.arrayContaining(readonly ? ['Edit', 'Write', 'Bash'] : ['Bash']),

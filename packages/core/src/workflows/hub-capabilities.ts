@@ -62,7 +62,7 @@ const mcpSchema = z.object({
     const url = new URL(value);
     return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !/[?#]/.test(value);
   }),
-  headers: z.record(z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   approver_tier: z.enum(['standard', 'prod']).optional(),
   readonly_tools: z.array(z.string().min(1)).optional(),
 });

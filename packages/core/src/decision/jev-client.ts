@@ -11,9 +11,9 @@ export type DecisionQuestion =
   | { type: 'score'; instructions?: string; criteria: string[] };
 
 const probability = z.number().finite().min(0).max(1);
-const confidence = { confidence: probability.optional(), probabilities: z.record(probability).optional() };
+const confidence = { confidence: probability.optional(), probabilities: z.record(z.string(), probability).optional() };
 const response = z.object({
-  answers: z.record(z.discriminatedUnion('type', [
+  answers: z.record(z.string(), z.discriminatedUnion('type', [
     z.object({ type: z.literal('choice'), choice: z.string().trim().min(1), ...confidence }),
     z.object({ type: z.literal('noul'), noul: probability }),
     z.object({ type: z.literal('score'), score: z.number().finite().nonnegative(), ...confidence }),

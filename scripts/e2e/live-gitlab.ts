@@ -89,10 +89,10 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
       }
       return botCredentials;
     },
-    async createPayment(botId) {
+    async createUnhookedProject(name, botId) {
       assert.ok(group);
       const project = await api.json<{ id: number; path_with_namespace: string }>('/projects', 'POST', {
-        namespace_id: group.id, name: 'payment', path: 'payment', initialize_with_readme: true, default_branch: 'main',
+        namespace_id: group.id, name, path: name, initialize_with_readme: true, default_branch: 'main',
       });
       const members = '/projects/' + project.id + '/members';
       const member = await api.lookup<{ access_level: number }>(members + '/all/' + botId) ??

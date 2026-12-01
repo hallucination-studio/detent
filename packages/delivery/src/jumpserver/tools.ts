@@ -29,7 +29,7 @@ const jobSchema = {
   environment: text(64).optional(),
   target_project_id: id, mr_iid: id, commit_sha: text(64).min(7), asset_ids: assets(100),
   playbook_path: text(255).optional(), command: z.string().max(1000).regex(/^[^\r\0]+$/).trim().min(1).optional(),
-  extra_vars: z.record(z.unknown()).optional(), reason: text(500).optional(),
+  extra_vars: z.record(z.string(), z.unknown()).optional(), reason: text(500).optional(),
 };
 type JobInput = z.infer<z.ZodObject<typeof jobSchema>>;
 const deny = (reason: string) => ({ ok: false as const, reason });

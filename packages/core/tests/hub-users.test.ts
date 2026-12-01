@@ -25,7 +25,7 @@ it('normalizes stable identifiers and roles while preserving usernames and chann
 
 it.each([
   ['version', { version: 2 }],
-  ['users: Expected array', { users: {} }],
+  ['users: Invalid input: expected array', { users: {} }],
   ['Duplicate user id', { users: [alice, { id: 'alice', gitlab: { username: 'other' } }] }],
   ['Duplicate GitLab username', { users: [alice, { id: 'other', gitlab: { username: 'åLICE_1' } }] }],
   ['users.0.id', { users: [{ ...alice, id: '-alice' }] }],

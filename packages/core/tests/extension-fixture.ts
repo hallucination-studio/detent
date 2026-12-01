@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { PermissionGate } from '../src/agent/permission-gate.js';
 import { defineExtensionTool, loadConfig, type DetentExtensions, type DetentExtensionTool,
   type PermissionMode, type ToolGovernancePolicy, type TurnProfile } from '../src/index.js';
+import { mockFn } from './bare-projects.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 
 const schema = { item: z.string() };
@@ -32,14 +33,14 @@ export async function setup(mode: PermissionMode, policy: ToolGovernancePolicy, 
   });
   const extensionTools = [extension, count, { ...extension, name: 'other' }] satisfies DetentExtensions['tools'];
   const gitlab = {
-    createIssueNote: vi.fn(async () => ({ id: 20 })), syncIssueStatusLabel: vi.fn(),
-    listProjects: vi.fn(), getProject: vi.fn(), createMergeRequest: vi.fn(), listPipelines: vi.fn(),
-    buildAuthenticatedCloneUrl: vi.fn(), getPipelineJobs: vi.fn(), getJobTrace: vi.fn(),
+    createIssueNote: vi.fn(async () => ({ id: 20 })), syncIssueStatusLabel: mockFn(),
+    listProjects: mockFn(), getProject: mockFn(), createMergeRequest: mockFn(), listPipelines: mockFn(),
+    buildAuthenticatedCloneUrl: mockFn(), getPipelineJobs: mockFn(), getJobTrace: mockFn(),
   };
   const config = loadConfig({});
   const controller = new AbortController();
   const ctx = {
-    session, repo, gitlab, config, controller, checkpoint: vi.fn(), workspaceRoot: '/workspace',
+    session, repo, gitlab, config, controller, checkpoint: mockFn(), workspaceRoot: '/workspace',
     extensionTools, profile,
   };
   const gate = new PermissionGate(ctx);

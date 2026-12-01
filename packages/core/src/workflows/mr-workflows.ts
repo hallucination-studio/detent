@@ -36,9 +36,8 @@ const workflow = z.object({
   gitlab_ci: z.enum(['required', 'if_present', 'skip']).default('required'),
   approval_mode: z.enum(['auto', 'manual_approval']).default('auto'),
   approvers: userRefs.default([]), notify_users: userRefs.default([]),
-  ocr: ocr.default({}), merge: merge.default({}), steps: z.array(step).max(10).default([]),
+  ocr: ocr.prefault({}), merge: merge.prefault({}), steps: z.array(step).max(10).default([]),
 }).strict();
-const layer = workflow.partial().extend({ ocr: ocr.partial().optional(), merge: merge.partial().optional() });
 const resolved = workflow.transform(w => ({
   enabled: w.enabled, targetBranches: w.target_branches, excludeSourceBranches: w.exclude_source_branches,
   gitlabCi: w.gitlab_ci, approvalMode: w.approval_mode, approvers: w.approvers, notifyUsers: w.notify_users,
@@ -64,7 +63,11 @@ export async function loadMrWorkflow(gitlab: Partial<Pick<GitLabClient, 'getRepo
   async function read(file: string) {
     try {
       const raw = await gitlab.getRepositoryFile?.(hubProjectId, file, ref);
-      return raw == null ? null : layer.parse(JSON.parse(raw));
+      if (raw == null) return null;
+      const layer: z.input<typeof workflow> = JSON.parse(raw);
+      workflow.parse(layer);
+      // Merge only explicit settings. Defaults apply to the combined workflow.
+      return layer;
     } catch (cause) {
       throw new Error(file, { cause });
     }

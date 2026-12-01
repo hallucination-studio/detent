@@ -1,6 +1,7 @@
 import { createServer, request, type IncomingHttpHeaders, type Server, type ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
-import { Duplex, PassThrough, Readable } from 'node:stream';
+import { Duplex, Readable } from 'node:stream';
+import { TransformStream } from 'node:stream/web';
 import type { McpCapabilityConfig } from '../src/index.js';
 
 type RpcRequest = { jsonrpc: string; method: string; id?: number; params?: Record<string, unknown> };
@@ -14,10 +15,10 @@ function streamHttp(server: Server) {
       return;
     }
     const outgoing = new Request(input, init);
-    const toServer = new PassThrough();
-    const toClient = new PassThrough();
-    const client = Duplex.from({ readable: toClient, writable: toServer });
-    const peer = Duplex.from({ readable: toServer, writable: toClient });
+    const toServer = new TransformStream<Uint8Array, Uint8Array>();
+    const toClient = new TransformStream<Uint8Array, Uint8Array>();
+    const client = Duplex.fromWeb({ readable: toClient.readable, writable: toServer.writable });
+    const peer = Duplex.fromWeb({ readable: toServer.readable, writable: toClient.writable });
     peers.add(peer);
     client.once('close', () => peer.destroy());
     peer.once('close', () => {

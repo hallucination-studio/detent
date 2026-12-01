@@ -37,7 +37,7 @@ export function resolveJumpServerSettings(entry: HubCapabilityEntry, vault: Reco
   const parsed = settings.safeParse(entry);
   if (!parsed.success) {
     const ownerIssue = parsed.error.issues.find(issue => issue.path[0] === 'environments' && issue.path[2] === 'owner');
-    if (ownerIssue) return { setupHint: '环境 ' + ownerIssue.path[1] + ' 的 owner 必须使用 Hub users.json 引用（user:<id>、group:<id>、role:<role>）或 bot' };
+    if (ownerIssue) return { setupHint: '环境 ' + String(ownerIssue.path[1]) + ' 的 owner 必须使用 Hub users.json 引用（user:<id>、group:<id>、role:<role>）或 bot' };
     return { setupHint: '请检查 Hub capabilities.json 中的 jumpserver 配置' };
   }
   const hub = parsed.data;

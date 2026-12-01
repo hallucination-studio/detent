@@ -13,7 +13,7 @@ export type ApprovalType = 'PLAN' | 'TOOL_USE' | 'ASK_USER';
 
 export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
 
-export type WorktreeStatus = 'ACTIVE' | 'ARCHIVED';
+type WorktreeStatus = 'ACTIVE' | 'ARCHIVED';
 
 export type SessionKind = 'issue' | 'mr';
 export type InboxStatus = 'PENDING' | 'CONSUMED' | 'EXPIRED';
@@ -167,7 +167,7 @@ export interface MrWorkflowRunRow {
   updatedAt: Date;
 }
 
-export type ParsedIntentType =
+type ParsedIntentType =
   | 'AUTO_MERGE'
   | 'AUTO_MERGE_CANCEL'
   | 'WAIVE_OCR'
@@ -194,7 +194,7 @@ export interface GitLabUser {
   name: string;
 }
 
-export interface GitLabIssueEvent {
+interface GitLabIssueEvent {
   object_kind: 'issue';
   user: GitLabUser;
   project: {
@@ -214,7 +214,7 @@ export interface GitLabIssueEvent {
   };
 }
 
-export interface GitLabNoteEvent {
+interface GitLabNoteEvent {
   object_kind: 'note';
   user: GitLabUser;
   project: {
@@ -238,7 +238,7 @@ export interface GitLabNoteEvent {
   };
 }
 
-export interface GitLabEmojiEvent {
+interface GitLabEmojiEvent {
   object_kind: 'emoji';
   event_type?: 'award';
   user: GitLabUser;
@@ -267,7 +267,7 @@ export interface GitLabEmojiEvent {
   };
 }
 
-export interface GitLabPipelineEvent {
+interface GitLabPipelineEvent {
   object_kind: 'pipeline';
   project: {
     id: number;

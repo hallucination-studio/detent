@@ -9,7 +9,7 @@ const serviceUrl = z.string().url().refine(value => {
 }, 'Expected an HTTP(S) service URL without credentials, query or fragment');
 
 const ConfigSchema = z.object({
-  secrets: z.record(z.string()),
+  secrets: z.record(z.string(), z.string()),
   port: z.coerce.number().default(3000),
   host: z.string().default('0.0.0.0'),
   podId: z

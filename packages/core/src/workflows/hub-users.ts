@@ -6,14 +6,14 @@ import { logError } from '../gitlab/redact.js';
 const segment = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const nameSchema = z.string().regex(segment);
 const normalizedName = nameSchema.toLowerCase();
-const channelObject = z.record(z.unknown()).refine(value => Object.keys(value).length > 0, 'Expected a nonempty channel object');
+const channelObject = z.record(z.string(), z.unknown()).refine(value => Object.keys(value).length > 0, 'Expected a nonempty channel object');
 const userSchema = z.object({
   id: normalizedName,
   display_name: z.string().optional(),
   active: z.boolean().default(true),
   roles: z.array(normalizedName).default([]).transform(roles => [...new Set(roles)]),
   gitlab: z.object({ username: z.string().regex(/^[\p{L}\p{N}_.-]+$/u) }).strict(),
-  channels: z.record(z.union([z.string(), channelObject])).optional(),
+  channels: z.record(z.string(), z.union([z.string(), channelObject])).optional(),
 });
 const directorySchema = z.object({
   version: z.literal(1),

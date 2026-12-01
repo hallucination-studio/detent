@@ -1,14 +1,14 @@
 import { readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { query } from '@anthropic-ai/claude-code';
+import { query } from '@anthropic-ai/claude-agent-sdk';
 import { expect, it, vi } from 'vitest';
 import { git } from '../../core/src/workspace/ephemeral-sandbox.js';
 import { note, opened, setup } from '../../core/tests/mr-fixture.js';
 import { ClaudeCodeRunner } from '../src/runner.js';
 import { turnMcpClient } from './turn-mcp-client.js';
 
-vi.mock('@anthropic-ai/claude-code', async original => {
-  const sdk = await original<typeof import('@anthropic-ai/claude-code')>();
+vi.mock('@anthropic-ai/claude-agent-sdk', async original => {
+  const sdk = await original<typeof import('@anthropic-ai/claude-agent-sdk')>();
   return { ...sdk, query: vi.fn() };
 });
 
@@ -99,7 +99,7 @@ it('batches inline review and delivers hot steering to PostToolUse, replying in 
     await new ClaudeCodeRunner(config).run(t);
     const hook = vi.mocked(query).mock.lastCall![0].options!.hooks!.PostToolUse![0].hooks[0];
     const result = await hook({ hook_event_name: 'PostToolUse', cwd: t.sandbox.workspaceRoot, transcript_path: '',
-      session_id: t.session.agentSessionId!, tool_name: 'Read', tool_input: {}, tool_response: 'ok' }, undefined, { signal: t.controller.signal });
+      session_id: t.session.agentSessionId!, tool_use_id: 'read', tool_name: 'Read', tool_input: {}, tool_response: 'ok' }, undefined, { signal: t.controller.signal });
     expect(result).toMatchObject({ hookSpecificOutput: { additionalContext: '@dev: tracked:4 change 4' } });
     return 'review addressed';
   });

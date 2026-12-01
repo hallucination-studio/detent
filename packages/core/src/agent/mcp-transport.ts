@@ -18,57 +18,12 @@ export interface McpTool {
   handler(input: Input, extra: McpCallContext): Promise<{ content: { type: 'text'; text: string }[]; isError?: boolean }>;
 }
 
-// Zod 3 has no JSON Schema export. Describe the wire input, before defaults,
-// refinements and transforms. The original Zod schema always validates calls.
-function inputSchema(field: z.ZodTypeAny): Input {
-  const schema: Input = {};
-  if (field instanceof z.ZodObject) {
-    const fields = Object.entries<z.ZodTypeAny>(field.shape);
-    schema.type = 'object';
-    schema.properties = Object.fromEntries(fields.map(([key, value]) => [key, inputSchema(value)]));
-    schema.required = fields.filter(([, value]) => !value.isOptional()).map(([key]) => key);
-    schema.additionalProperties = field._def.unknownKeys === 'passthrough';
-  } else if (field instanceof z.ZodString) {
-    schema.type = 'string';
-    for (const check of field._def.checks) {
-      if (check.kind === 'min' || check.kind === 'length') schema.minLength = check.value;
-      if (check.kind === 'max' || check.kind === 'length') schema.maxLength = check.value;
-      if (check.kind === 'regex' && !check.regex.flags) schema.pattern = check.regex.source;
-    }
-  } else if (field instanceof z.ZodNumber) {
-    schema.type = field.isInt ? 'integer' : 'number';
-    for (const check of field._def.checks) {
-      if (check.kind === 'min') schema[check.inclusive ? 'minimum' : 'exclusiveMinimum'] = check.value;
-      if (check.kind === 'max') schema[check.inclusive ? 'maximum' : 'exclusiveMaximum'] = check.value;
-    }
-  } else if (field instanceof z.ZodArray) {
-    schema.type = 'array';
-    schema.items = inputSchema(field.element);
-    if (field._def.minLength) schema.minItems = field._def.minLength.value;
-    if (field._def.maxLength) schema.maxItems = field._def.maxLength.value;
-  } else if (field instanceof z.ZodEnum) {
-    schema.type = 'string';
-    schema.enum = field.options;
-  } else if (field instanceof z.ZodBoolean) schema.type = 'boolean';
-  else if (field instanceof z.ZodLiteral) schema.const = field.value;
-  else if (field instanceof z.ZodRecord) {
-    schema.type = 'object';
-    schema.additionalProperties = inputSchema(field.valueSchema);
-  } else if (field instanceof z.ZodUnion) schema.anyOf = field.options.map(inputSchema);
-  else if (field instanceof z.ZodNullable) schema.anyOf = [inputSchema(field.unwrap()), { type: 'null' }];
-  else if (field instanceof z.ZodDefault) Object.assign(schema, inputSchema(field.removeDefault()), { default: field._def.defaultValue() });
-  else if (field instanceof z.ZodOptional) Object.assign(schema, inputSchema(field.unwrap()));
-  else if (field instanceof z.ZodEffects) Object.assign(schema, inputSchema(field.innerType()));
-  if (field.description) schema.description = field.description;
-  return schema;
-}
-
 const requestSchema = z.object({
   jsonrpc: z.literal('2.0'), id: z.union([z.string(), z.number().int()]).optional(),
-  method: z.string(), params: z.record(z.unknown()).optional(),
+  method: z.string(), params: z.record(z.string(), z.unknown()).optional(),
 });
 const callSchema = z.object({
-  name: z.string(), arguments: z.record(z.unknown()).default({}), _meta: z.record(z.unknown()).optional(),
+  name: z.string(), arguments: z.record(z.string(), z.unknown()).default({}), _meta: z.record(z.string(), z.unknown()).optional(),
 });
 
 export async function openMcpTransport(tools: McpTool[], secrets: readonly string[]) {
@@ -76,9 +31,11 @@ export async function openMcpTransport(tools: McpTool[], secrets: readonly strin
   const credentials = [token, ...secrets];
   const scrub = (text: string) => redactGitUrl(text, credentials);
   const registry = new Map(tools.map(tool => [tool.name, { ...tool, schema: z.object(tool.inputSchema) }]));
-  const catalog = scrubJson({ tools: Array.from(registry.values(), tool => ({
-    name: tool.name, description: tool.description, inputSchema: inputSchema(tool.schema),
-  })) }, scrub);
+  const catalog = scrubJson({ tools: Array.from(registry.values(), tool => {
+    const inputSchema = z.toJSONSchema(tool.schema, { io: 'input', unrepresentable: 'any' });
+    delete inputSchema.$schema;
+    return { name: tool.name, description: tool.description, inputSchema };
+  }) }, scrub);
   const server = createServer(async (req, res) => {
     if (req.url !== '/mcp') return res.writeHead(404).end();
     if (req.headers.authorization !== 'Bearer ' + token) return res.writeHead(401).end();

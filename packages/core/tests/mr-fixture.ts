@@ -12,7 +12,7 @@ import { SessionOrchestrator } from '../src/orchestrator/session-orchestrator.js
 import { runHubEvent } from '../src/router/event-policy.js';
 import { git } from '../src/workspace/ephemeral-sandbox.js';
 import type { LiveMr } from '../src/gitlab/client.js';
-import { bareProjects } from './bare-projects.js';
+import { bareProjects, mockFn } from './bare-projects.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 
 export const bot = { id: 9, username: 'bot', name: 'Bot' };
@@ -38,20 +38,20 @@ export async function setup(draft = true) {
   const create = async () => ({ id: ++noteId });
   const gitlab = { ...projects, getBotIdentity: () => bot, isBotUser: (id?: number, name?: string) => id === bot.id || name === bot.username,
     hasApprovalPermission: vi.fn(async (_project: number, id: number, _level?: number) => id === user.id),
-    getMergeRequest: vi.fn(async () => mr), listOpenMergeRequestsByBranch: vi.fn().mockResolvedValue([mr]),
-    listMergeRequestDiffs: vi.fn().mockResolvedValue([{ old_path: 'a', new_path: 'a', diff: 'test-secret' + '改'.repeat(40000) }]),
-    listMergeRequestDiscussions: vi.fn().mockResolvedValue([{ id: 'thread-a', notes: [{ id: 12, body: 'review test-secret',
+    getMergeRequest: vi.fn(async () => mr), listOpenMergeRequestsByBranch: mockFn().mockResolvedValue([mr]),
+    listMergeRequestDiffs: mockFn().mockResolvedValue([{ old_path: 'a', new_path: 'a', diff: 'test-secret' + '改'.repeat(40000) }]),
+    listMergeRequestDiscussions: mockFn().mockResolvedValue([{ id: 'thread-a', notes: [{ id: 12, body: 'review test-secret',
       type: 'DiffNote', author: user, system: false, resolvable: true, resolved: false, position: { new_path: 'tracked', new_line: 7 } }] }]),
-    listPipelines: vi.fn().mockResolvedValue([mr.head_pipeline]), getPipelineJobs: vi.fn().mockResolvedValue([{ id: 33, name: 'lint', status: 'failed' }]),
-    getRepositoryFile: vi.fn().mockResolvedValue(null), createIssue: vi.fn().mockResolvedValue({ iid: 12, title: 'Branch failure' }),
-    createCommitComment: vi.fn(), createIssueNote: vi.fn(create), updateIssueNote: vi.fn(), getIssue: vi.fn(),
-    syncIssueStatusLabel: vi.fn(), createMergeRequestNote: vi.fn(create), updateMergeRequestNote: vi.fn(),
-    createMergeRequestDiscussionNote: vi.fn(create), updateMergeRequestDiscussionNote: vi.fn() };
+    listPipelines: mockFn().mockResolvedValue([mr.head_pipeline]), getPipelineJobs: mockFn().mockResolvedValue([{ id: 33, name: 'lint', status: 'failed' }]),
+    getRepositoryFile: mockFn().mockResolvedValue(null), createIssue: mockFn().mockResolvedValue({ iid: 12, title: 'Branch failure' }),
+    createCommitComment: mockFn(), createIssueNote: vi.fn(create), updateIssueNote: mockFn(), getIssue: mockFn(),
+    syncIssueStatusLabel: mockFn(), createMergeRequestNote: vi.fn(create), updateMergeRequestNote: mockFn(),
+    createMergeRequestDiscussionNote: vi.fn(create), updateMergeRequestDiscussionNote: mockFn() };
   const run = vi.fn<(turn: TurnInput) => Promise<string>>().mockResolvedValue('fixed');
   const runIssue = vi.fn<(turn: TurnInput) => Promise<string>>().mockResolvedValue('branch plan');
   const issueWorker = new SessionOrchestrator(config, repo, gitlab, { run: runIssue });
-  const decide = vi.fn().mockResolvedValue({ action: { type: 'choice', choice: 'run' } });
-  const onNotify = vi.fn();
+  const decide = mockFn().mockResolvedValue({ action: { type: 'choice', choice: 'run' } });
+  const onNotify = mockFn();
   const worker = new MergeRequestOrchestrator(config, repo, gitlab, { run }, { decision: { provider: 'custom', threshold: 0.9, decide }, onNotify,
     wakeQueuedIssue: issueWorker.wakeQueuedIssue.bind(issueWorker),
     runHubEvent: (event, body, label) => runHubEvent(gitlab, config, event, body, issueWorker, label) });

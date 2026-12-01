@@ -80,7 +80,7 @@ const statusMap = {
 const detail = z.object({
   status: z.union([z.string(), z.object({ value: z.string() }).transform(s => s.value)])
     .pipe(z.enum(['pending', 'running', 'success', 'failed', 'timeout', 'canceled', 'error'])).transform(s => statusMap[s]),
-  summary: z.record(z.unknown()).nullable(),
+  summary: z.record(z.string(), z.unknown()).nullable(),
 });
 const nodeFields = z.object({
   id: z.string().optional(), name: z.string().nullish(), value: z.string().nullish(), full_value: z.string().nullish(),
@@ -506,7 +506,7 @@ export class HttpJumpServerClient implements JumpServerClient {
     if (!this.useWebSocketLogs) {
       try {
         const reply = await this.request(auth, 'ops/job-execution/result/' + id + '/',
-          z.object({ result: z.record(z.unknown()).nullable() }), undefined, { signal, fallbackOn404: true, maxBytes: 512 * 1024 });
+          z.object({ result: z.record(z.string(), z.unknown()).nullable() }), undefined, { signal, fallbackOn404: true, maxBytes: 512 * 1024 });
         return { output: JSON.stringify(reply.result), truncated: false };
       } catch (error) {
         if (error instanceof ResponseTooLarge) console.error('[detent:jumpserver]', error.message);

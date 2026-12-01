@@ -29,7 +29,7 @@ Detent 分为三个工作区包。
 
 - 👉 **分层架构与变更交付设计文档**：[`docs/DESIGN.md`](./docs/DESIGN.md)
 - 👉 **实施与验收计划**：[`docs/IMPLEMENTATION_PLAN.md`](./docs/IMPLEMENTATION_PLAN.md)
-- 👉 **AI Agent 架构红线与开发规范**：[`AGENT.md`](./AGENT.md)
+- 👉 **AI Agent 入口指南与质量门禁**：[`AGENTS.md`](./AGENTS.md)
 
 ---
 
@@ -204,7 +204,7 @@ Webhook 返回 `202` 表示事件已进入当前进程的内存队列。正常�
    - 每次提交前自动运行 `npm run check`，串联执行 **TypeScript 类型检查 (`tsc --noEmit`) + 死代码与未用依赖检测 (`knip`) + 全部单元测试 (`vitest run`)**。
 2. **推送前代码质量与架构红线审查（OpenCodeReview）**：
    - 仓库已内置 [`.opencodereview/rule.json`](./.opencodereview/rule.json)（开启 `merge_system_rule: true`，自动复用 OCR 内置的 TypeScript 代码质量、死代码、异步与安全规则，并叠加本项目的无状态 Pod 与 MySQL 纯增量架构红线）。
-   - 推送前可让 AI Agent 按 [`AGENT.md`](./AGENT.md) 规范通过 **委托模式**（`ocr delegate preview` / `ocr delegate rule`）审查所有变更，或本地直接运行 `npm run review`。
+   - 推送前可按 [`AGENTS.md`](./AGENTS.md) 规范直接运行本地原生 `ocr review --audience agent`（或 `npm run review`）审查所有变更。
 3. **GitHub Actions CI**：
    - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) 在每次向 `main` 分支推送或提交 Pull Request 时，于 Node.js 20 与 22 矩阵环境自动执行类型检查、死代码检测、单元测试、Workspaces 构建与 ESM 导出校验。
    - 若在 GitHub 仓库 Variables 中开启 `OCR_REVIEW_ENABLED=true` 并在 Secrets 中配置 `OCR_LLM_AUTH_TOKEN`，还会自动执行 PR 级 `ocr review`。
@@ -267,7 +267,7 @@ detent/
 ├── docs/
 │   ├── DESIGN.md                   # 完整系统架构、时序图与 MySQL 增量数据模型设计文档
 │   └── IMPLEMENTATION_PLAN.md      # V2–V6 实施与验收标准
-├── AGENT.md                        # AI Agent 架构红线、现有代码基线与分阶段开发规范
+├── AGENTS.md                       # AI Agent 入口指南与质量门禁
 ├── README.md                       # 英文主文档（默认）
 ├── README.zh-CN.md                 # 中文文档
 ├── .env.example                    # 环境变量配置模板

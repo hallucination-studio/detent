@@ -118,4 +118,4 @@ npm run e2e:down  # Tear down test stack
 - **Example Workspace Hub Templates**: [`examples/hub-workspace/`](./examples/hub-workspace/)
 - **System Design & MySQL Schema**: [`docs/DESIGN.md`](./docs/DESIGN.md) *(Chinese)*
 - **Roadmap & Acceptance Criteria**: [`docs/IMPLEMENTATION_PLAN.md`](./docs/IMPLEMENTATION_PLAN.md) *(Chinese)*
-- **Architectural Invariants & Review Rules**: [`AGENT.md`](./AGENT.md) *(Chinese)* · [`.opencodereview/rule.json`](./.opencodereview/rule.json)
+- **Architectural Invariants & Review Rules**: [`AGENTS.md`](./AGENTS.md) *(Chinese)* · [`.opencodereview/rule.json`](./.opencodereview/rule.json)

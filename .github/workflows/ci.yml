@@ -94,4 +94,4 @@ jobs:
           ocr config set llm.auth_token "$OCR_LLM_AUTH_TOKEN"
           ocr config set llm.model "$OCR_LLM_MODEL"
           ocr config set llm.use_anthropic "$OCR_LLM_USE_ANTHROPIC"
-          ocr review --audience agent --from "$PR_BASE_SHA" --to "$PR_HEAD_SHA" --background-file AGENT.md
+          ocr review --audience agent --from "$PR_BASE_SHA" --to "$PR_HEAD_SHA"

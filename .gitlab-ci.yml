@@ -41,4 +41,4 @@ ocr_review:
     - ocr config set llm.auth_token "$OCR_LLM_AUTH_TOKEN"
     - ocr config set llm.model "${OCR_LLM_MODEL:-claude-sonnet-4-20250514}"
     - ocr config set llm.use_anthropic "${OCR_LLM_USE_ANTHROPIC:-true}"
-    - ocr review --audience agent --from "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --to "$CI_COMMIT_SHA" --background-file AGENT.md
+    - ocr review --audience agent --from "$CI_MERGE_REQUEST_DIFF_BASE_SHA" --to "$CI_COMMIT_SHA"

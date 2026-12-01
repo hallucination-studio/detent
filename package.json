@@ -9,7 +9,7 @@
     "deadcode": "knip",
     "test": "vitest run",
     "check": "npm run typecheck && npm run deadcode && npm test",
-    "review": "ocr review --audience agent --background-file AGENT.md",
+    "review": "ocr review --audience agent",
     "prepare": "git config core.hooksPath .githooks || true",
     "start": "node packages/claude-code-bridge/dist/server.js",
     "start:delivery": "node packages/delivery/dist/server.js",

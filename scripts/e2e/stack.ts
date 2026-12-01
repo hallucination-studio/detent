@@ -240,7 +240,11 @@ async function up() {
   console.log('Waiting for MySQL, GitLab, JumpServer, K3s and the managed host.');
   await Promise.all([
     waitFor('MySQL', 120, async () => {
-      compose(['exec', '-T', 'mysql', 'mysqladmin', 'ping', '--protocol=tcp', '--silent'], { timeout: 5000 });
+      // The first caching_sha2_password login needs a trusted transport. Authenticate
+      // over the container socket before checking the published port with mysql2.
+      compose(['exec', '-T', 'mysql', 'sh', '-ec',
+        'MYSQL_PWD="$MYSQL_PASSWORD" mysql --protocol=socket --user="$MYSQL_USER" --database="$MYSQL_DATABASE" --execute="SELECT 1"'],
+      { timeout: 5000 });
       await checkMysql(mysql);
     }),
     waitFor('GitLab', 360, async () => {

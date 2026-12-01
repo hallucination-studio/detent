@@ -109,8 +109,10 @@ export class InMemoryDetentRepository implements DetentRepository {
   }
   async cancelSessionWatches(sessionId: string, { watchId, groupId, all }: { watchId?: string; groupId?: string; all?: boolean }) {
     if (!watchId && !groupId && !all) throw Error('Specify a watch ID, group ID or all');
+    const picked = this.watches.find(w => w.id === watchId && w.sessionId === sessionId && w.status === 'PENDING');
+    const allGroup = picked?.waitMode === 'all' && picked.groupId;
     const rows = this.watches.filter(w => w.sessionId === sessionId && w.status === 'PENDING' &&
-      (!watchId || w.id === watchId) && (!groupId || w.groupId === groupId));
+      (!watchId || w.id === watchId || (allGroup && allGroup === w.groupId)) && (!groupId || w.groupId === groupId));
     for (const row of rows) Object.assign(row, { status: 'CANCELED', resolvedAt: new Date() });
     return rows.length;
   }
@@ -339,12 +341,14 @@ export class InMemoryDetentRepository implements DetentRepository {
       (!s.lockedByPod || Number(s.lockExpiresAt) <= Date.now()) && this.inbox.some(i => i.sessionId === s.id && i.status === 'PENDING'))
       .sort((a,b) => Number(a.updatedAt) - Number(b.updatedAt)).slice(0, limit));
   }
-  async markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null) {
+  async markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string) {
     const mr = this.mrs.get(id);
     if (!mr || mr.mrState === 'merged') return false;
     const now = new Date();
     Object.assign(mr, { mrState: 'merged', mergeCommitSha, mergedBy, mergedAt: now, updatedAt: now });
-    if (worktreeId && ![...this.mrs.values()].some(row => row.worktreeId === worktreeId && row.mrState === 'opened'))
+    const session = idleSessionId ? await this.getSession(idleSessionId) : null;
+    const leased = session?.lockedByPod && Number(session.lockExpiresAt) > Date.now();
+    if (worktreeId && !leased && ![...this.mrs.values()].some(row => row.worktreeId === worktreeId && row.mrState === 'opened'))
       await this.archiveWorktree(worktreeId);
     return true;
   }

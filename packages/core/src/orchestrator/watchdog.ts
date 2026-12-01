@@ -6,6 +6,7 @@ export class Watchdog {
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
   private reconciling?: Promise<void>;
+  private readonly wakes = new Set<Promise<void>>();
   constructor(private sessions: Pick<SessionOrchestrator, 'config' | 'repo' | 'wakeSession'>, private report: (error: unknown) => void,
     private mrs?: Pick<SessionOrchestrator, 'wakeSession'>,
     private watchEngine?: Pick<WatchEngine, 'reconcileDueWatches'>) {}
@@ -16,7 +17,10 @@ export class Watchdog {
     this.timer = setInterval(() => {
       this.running ??= this.recoverAndWake().catch(this.report).finally(() => { this.running = undefined; });
       if (this.watchEngine)
-        this.reconciling ??= this.reconcile().catch(this.report).finally(() => { this.reconciling = undefined; });
+        this.reconciling ??= this.watchEngine.reconcileDueWatches(work => {
+          this.wakes.add(work);
+          void work.finally(() => this.wakes.delete(work)).catch(this.report);
+        }).catch(this.report).finally(() => { this.reconciling = undefined; });
     }, Math.min(2 ** 31 - 1, interval + Math.floor(Math.random() * interval * 0.1)));
     this.timer.unref();
   }
@@ -24,6 +28,7 @@ export class Watchdog {
     clearInterval(this.timer);
     this.timer = undefined;
     await Promise.all([this.running, this.reconciling]);
+    await Promise.all(this.wakes);
   }
   private reconcile() {
     return this.watchEngine ? this.watchEngine.reconcileDueWatches().catch(this.report) : Promise.resolve();

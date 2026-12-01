@@ -380,7 +380,7 @@ erDiagram
 - `coding_auto` 在方案批准后开放。
 - `always_approve` 要求单次工具审批，生产工具额外校验生产审批人。
 
-`gitlab-release` 的 `detent_trigger_pipeline` 在编码阶段触发目标仓库流水线，并在 `watch` 默认为 `true` 时通过统一 `WatchEngine` 登记 `pipeline` 监听。每次最多传 20 个变量，变量名最多 255 字符，单值最多 1000 字符。异步等待统一由 Core 工具 `detent_watch` / `detent_unwatch` 承担（支持 `merge_request`、`pipeline`、`issue`、`deployment`、`tag`、`webhook` 与 `wait_mode: 'any' | 'all'`）：登记前后各实查一次覆盖终态竞态，已达终态直接返回，未决时结束本轮释放租约；同时诊断目标项目 Webhook 覆盖率并返回 `webhookWarnings`。
+`gitlab-release` 的 `detent_trigger_pipeline` 在编码阶段触发目标仓库流水线，并在 `watch` 默认为 `true` 时通过统一 `WatchEngine` 登记 `pipeline` 监听。每次最多传 20 个变量，变量名最多 255 字符，单值最多 1000 字符。异步等待统一由 Core 工具 `detent_watch` / `detent_unwatch` 承担（支持 `merge_request`、`pipeline`、`issue`、`deployment`、`tag`、`webhook` 与 `wait_mode: 'any' | 'all'`）：登记前后各实查一次覆盖终态竞态，已达终态直接返回，未决时结束本轮释放租约；同时诊断目标项目 Webhook 覆盖率并返回 `webhookWarnings`。取消 `all` 组内一项时取消整组待决项。异步合并同步元数据时，持有有效租约的会话保留活跃工作树供当前轮次保存检查点并在关单时归档。
 
 `skills/env-topology/SKILL.md` 定义每个环境的配置文件、资产、审批交接及 `promotion_gate`。发布先记录稳定 Tag，再按环境分别修改配置、离线验证、提 MR、由负责人合并、部署和核验。需要跨仓验收时由该文件指定 gate；失败后停止晋级，沿同一套动作回退故障环境并保留工单。独立的日常运维也复用此流程。
 

@@ -62,6 +62,7 @@ export function settleWatchMatches(rows: SessionWatchRow[], matches: WatchMatchR
   const outcomes: WatchResolutionOutcome[] = [];
   const inbox: InboxInput[] = [];
   const canceled: string[] = [];
+  const resolved: SessionWatchRow[] = [];
   const now = new Date();
   for (const { watchId, eventKey, resultSummary } of matches) {
     const watch = byId.get(watchId);
@@ -69,6 +70,7 @@ export function settleWatchMatches(rows: SessionWatchRow[], matches: WatchMatchR
     watch.status = 'RESOLVED';
     watch.resultSummary = resultSummary;
     watch.resolvedAt = now;
+    resolved.push(watch);
     const { groupId, sessionId } = watch;
     const group = groupId ? rows.filter(row => row.groupId === groupId && row.sessionId === sessionId) : [watch];
     const pending = group.filter(row => row.status === 'PENDING');
@@ -88,7 +90,7 @@ export function settleWatchMatches(rows: SessionWatchRow[], matches: WatchMatchR
         .map(row => row.reason + ' — ' + row.resultSummary).join('\n') });
     outcomes.push({ action: 'wake', sessionId, watch });
   }
-  return { outcomes, inbox, canceled };
+  return { outcomes, inbox, canceled, resolved };
 }
 
 export function watchTimeoutInbox(watch: SessionWatchRow): InboxInput {
@@ -147,7 +149,7 @@ export interface DetentRepository {
   upsertMergeRequest(row: MR): Promise<SessionMergeRequestRow>;
   listSessionMergeRequests(id: string): Promise<SessionMergeRequestRow[]>;
   findMergeRequest(targetProjectId: number, mrIid: number): Promise<SessionMergeRequestRow[]>;
-  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null): Promise<boolean>;
+  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string): Promise<boolean>;
   findMergeRequestByBranch(project: number, branch: string): Promise<SessionMergeRequestRow[]>;
   updateMergeRequestPipeline(id: string, pipeline: number, status: string): Promise<boolean>;
   createApprovalRequest(
@@ -334,12 +336,11 @@ export class MySqlDetentRepository implements DetentRepository {
       const groups = targets.map(w => w.group_id).filter(Boolean);
       const rows = await this.watches('(id IN (?)' + (groups.length ? ' OR group_id IN (?)' : '') +
         ') ORDER BY created_at,id FOR UPDATE', groups.length ? [ids, groups] : [ids], cx);
-      const { outcomes, inbox, canceled } = settleWatchMatches(rows, matches);
-      if (outcomes.length) {
-        const cases = outcomes.map(() => 'WHEN ? THEN ?').join(' ');
+      const { outcomes, inbox, canceled, resolved } = settleWatchMatches(rows, matches);
+      if (resolved.length) {
+        const cases = resolved.map(() => 'WHEN ? THEN ?').join(' ');
         await cx.query(`UPDATE session_watches SET status='RESOLVED',resolved_at=?,result_summary=CASE id ${cases} END
-          WHERE id IN (?)`, [outcomes[0].watch.resolvedAt, ...outcomes.flatMap(({ watch }) => [watch.id, watch.resultSummary]),
-          outcomes.map(({ watch }) => watch.id)]);
+          WHERE id IN (?)`, [resolved[0].resolvedAt, ...resolved.flatMap(w => [w.id, w.resultSummary]), resolved.map(w => w.id)]);
       }
       if (canceled.length) await cx.query("UPDATE session_watches SET status='CANCELED',resolved_at=NOW(3) WHERE id IN (?)", [canceled]);
       await this.insertWatchInbox(cx, inbox, active);
@@ -348,9 +349,11 @@ export class MySqlDetentRepository implements DetentRepository {
   }
   async cancelSessionWatches(sessionId: string, { watchId, groupId, all }: CancelFilter) {
     if (!watchId && !groupId && !all) throw Error('Specify a watch ID, group ID or all');
+    const join = watchId ? ` JOIN session_watches picked ON picked.id=? AND picked.session_id=w.session_id
+      AND picked.status='PENDING' AND (picked.id=w.id OR (picked.wait_mode='all' AND picked.group_id=w.group_id))` : '';
     const [result] = await this.pool.query<ResultSetHeader>(
-      "UPDATE session_watches SET status='CANCELED',resolved_at=NOW(3) WHERE session_id=? AND status='PENDING'" +
-      (watchId ? ' AND id=?' : '') + (groupId ? ' AND group_id=?' : ''), [sessionId, ...[watchId, groupId].filter(Boolean)]);
+      `UPDATE session_watches w${join} SET w.status='CANCELED',w.resolved_at=NOW(3) WHERE w.session_id=? AND w.status='PENDING'` +
+      (groupId ? ' AND w.group_id=?' : ''), [...(watchId ? [watchId] : []), sessionId, ...(groupId ? [groupId] : [])]);
     return result.affectedRows;
   }
   async expireSessionWatches(sessionId: string) {
@@ -558,14 +561,18 @@ export class MySqlDetentRepository implements DetentRepository {
       targetProjectId, mrIid,
     ]);
   }
-  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null) {
+  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string) {
     const merge = "UPDATE session_merge_requests SET mr_state='merged', merge_commit_sha=?, merged_by=?, merged_at=NOW(3) WHERE id=? AND mr_state<>'merged'";
     const args = [mergeCommitSha, mergedBy, id];
     if (!worktreeId) return this.change(merge, args);
     return this.transaction(async cx => {
+      // The owning turn checkpoints active trees under its lease. Leave its tree active until closure.
+      const leased = idleSessionId && (await cx.query<RowDataPacket[]>(
+        'SELECT locked_by_pod IS NOT NULL AND lock_expires_at>NOW(3) AS busy FROM issue_sessions WHERE id=? FOR UPDATE',
+        [idleSessionId]))[0][0]?.busy;
       await cx.query('SELECT id FROM session_worktrees WHERE id=? FOR UPDATE', [worktreeId]);
       const [updated] = await cx.query<ResultSetHeader>(merge, args);
-      if (updated.affectedRows) await cx.query(`UPDATE session_worktrees SET status='ARCHIVED' WHERE id=?
+      if (updated.affectedRows && !leased) await cx.query(`UPDATE session_worktrees SET status='ARCHIVED' WHERE id=?
         AND NOT EXISTS (SELECT 1 FROM session_merge_requests WHERE worktree_id=? AND mr_state='opened')`, [worktreeId, worktreeId]);
       return updated.affectedRows > 0;
     });

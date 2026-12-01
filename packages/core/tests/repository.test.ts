@@ -165,6 +165,16 @@ it('consumes and resolves locked rows transactionally, with durable, bounded inb
     expect(values).toEqual([[['s', expect.stringMatching(/^[a-f0-9]{64}$/), 'system', 'verify — success']]]);
     await repo.enqueueSessionInbox({ sessionId: 's', sourceKind: 'system', eventId: 'watch:' + watch + ':' + eventKey, content: 'success' });
     expect(lookup.mock.lastCall?.[1]).toContain(values[0][0][1]);
+
+    // A legacy partially canceled all group still records the final match without queuing a wake.
+    lookup.mockResolvedValue([[{ session_id: 's', group_id: 'g' }] as RowDataPacket[], []]);
+    cx.query.mockResolvedValueOnce([[{ id: 's', status: 'IDLE' }], []])
+      .mockResolvedValueOnce([['PENDING', 'CANCELED'].map((status, index) => ({
+        id: index ? 'sibling' : watch, session_id: 's', group_id: 'g', wait_mode: 'all', status,
+      })), []]).mockResolvedValueOnce([{}, []]);
+    expect(await resolve()).toEqual([]);
+    expect(cx.query.mock.lastCall).toEqual([expect.stringContaining("SET status='RESOLVED'"),
+      [expect.any(Date), watch, 'success', [watch]]]);
   } finally {
     await pool.end();
   }

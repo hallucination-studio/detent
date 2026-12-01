@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -258,6 +258,26 @@ export class Scenario {
       }
     }
     assert.fail('Missing successful ' + names.join('/') + ' result containing ' + evidence.join(', ') + ' after seq ' + afterSeq);
+  }
+
+  async verifyFileRead(session: Session, afterSeq: number, project: number, file: string, revision: string, values: string[]) {
+    const content = await this.gl.getFile(project, file, revision);
+    for (const value of values) assert.ok(content.includes(value), file + ' differs at ' + revision);
+    const calls = new Map<string, { name: string; input: string }>();
+    let sawRevision = false;
+    const found = new Set<string>();
+    for await (const { block } of this.transcriptBlocks(session, afterSeq)) {
+      if (block.type === 'tool_use') calls.set(block.id, { name: block.name, input: JSON.stringify(block.input) });
+      if (block.type !== 'tool_result' || block.is_error) continue;
+      const call = calls.get(block.tool_use_id);
+      if (!call || !['Bash', 'Read', 'Grep'].includes(call.name)) continue;
+      const output = JSON.stringify(block.content);
+      if (output.includes(revision) && !call.input.includes(revision)) sawRevision = true;
+      if (!call.input.includes(file)) continue;
+      for (const value of values) if (output.includes(value) && !call.input.includes(value)) found.add(value);
+    }
+    assert.ok(sawRevision, 'Missing independent read of revision ' + revision);
+    assert.deepEqual([...found].sort(), [...values].sort(), 'Missing file read at ' + file);
   }
 
   async planTools(session: Session) {
@@ -1161,7 +1181,7 @@ async function sop15(h: Scenario) {
       }
     }
     assert.ok(sawBranches, 'Onboarding inspection did not return both product branches before requesting confirmation');
-    const confirmation = '确认采用项目专属策略：target_branches 为 product-a 和 product-b，仅这两个目标分支，排除 release/* 源分支；gitlab_ci 为 if_present，自动 OCR、自动 squash 合并并删除源分支。请配置本仓 Webhook，将项目配置提交 Hub MR 交我合并。';
+    const confirmation = '确认采用项目专属策略：target_branches 为 product-a 和 product-b，仅这两个目标分支，排除 release/* 源分支；gitlab_ci 为 if_present，自动 OCR、自动 squash 合并并删除源分支。请配置本仓 Webhook，将项目配置提交 Hub MR 交我合并。合并后请核验 Hub main，查询并汇报完整提交 SHA 及实际配置文件内容。';
     await h.gl.postNote(hub, iid, confirmation, 'sre');
     const plan = await h.state(iid, 'WAITING_PLAN', first.last_message_seq);
     await h.approve(iid, await h.card(plan, 'PLAN'), 'sre');
@@ -1179,13 +1199,20 @@ async function sop15(h: Scenario) {
     assert.equal(config.gitlab_ci, 'if_present');
     const hook = (await h.gl.hooks(hub)).find(hook => hook.url === h.ctx.webhookUrl);
     assert.equal(hook?.merge_requests_events, true, 'Hub MR events must reach Detent');
-    await h.mrWatch(issue, mr, 'PENDING');
-    await h.mergeMr(hub, mr.iid, mr.sha);
+    const watch = await h.mrWatch(issue, mr, 'PENDING');
+    const hubMergeSha = await h.mergeMr(hub, mr.iid, mr.sha);
+    await h.until('Hub merge webhook and consumed watch inbox for MR !' + mr.iid, async () => {
+      const event = (await h.gl.deliveredEvents(hub, hook.id)).find(e => e.object_kind === 'merge_request' &&
+        e.object_attributes.iid === mr.iid && e.object_attributes.action === 'merge');
+      if (!event?.deliveryKey) return false;
+      const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+      const eventId = hash('watch:' + watch.id + ':' + hash(event.deliveryKey));
+      const [wake] = await h.rows("SELECT status FROM session_inbox WHERE session_id=? AND event_id=?", [issue.id, eventId]);
+      return wake?.status === 'CONSUMED';
+    }, Math.min(30000, timeoutMs));
     const closed = await h.done(iid, { afterSeq: issue.last_message_seq, requireWorktree: true });
     await h.mrWatch(closed, mr, 'RESOLVED');
-    await h.until('Hub merge webhook for MR !' + mr.iid, async () => (await h.gl.deliveredEvents(hub, hook.id))
-      .some(e => e.object_kind === 'merge_request' && e.object_attributes.iid === mr.iid && e.object_attributes.action === 'merge'), timeoutMs);
-    await h.toolEvidence(closed, issue.last_message_seq, ['Read', 'Grep', 'Bash'], ['product-a', 'product-b']);
+    await h.verifyFileRead(closed, issue.last_message_seq, hub, workflow, hubMergeSha, products);
     assert.equal(await h.gl.getFile(hub, workflow), proposed);
     const installed = (await h.gl.hooks(api.id)).filter(hook => hook.url === h.ctx.webhookUrl);
     assert.equal(installed.length, 1);
@@ -1250,15 +1277,17 @@ async function sop16(h: Scenario) {
   const { hub, web, botId, gitlab, webhookUrl } = h.ctx;
   const probe = 'assignee-check.txt';
   const value = randomUUID();
-  await h.gl.upsertFile(web.id, probe, value + '\n', 'Seed readonly assignment check');
+  await h.gl.upsertFile(web.id, probe, randomUUID() + '\n', 'Seed readonly assignment check');
   const inspection = await h.open('核对 web 仓库的验收编号',
-    `请只读核对 ${web.path_with_namespace} 的 main 上 ${probe} 并汇报编号。收到指派后请重新读取当前值，将编号记录在关单摘要中。`);
+    `请只读核对 ${web.path_with_namespace} 的 main 上 ${probe} 并汇报编号。收到指派后请查询 main 的完整提交 SHA 并重新读取当前值，将编号记录在关单摘要中。`);
   const unassigned = await h.state(inspection, 'IDLE');
   assert.equal((await h.gl.getIssue(hub, inspection)).state, 'opened');
+  await h.gl.upsertFile(web.id, probe, value + '\n', 'Refresh assignment check before assigning the Issue');
+  const assignedRevision = await h.gl.headSha(web.id);
   await h.gl.assignIssue(hub, inspection, [botId]);
   const confirming = await h.state(inspection, 'WAITING_TOOL', unassigned.last_message_seq);
   assert.equal(confirming.permission_mode, 'plan');
-  await h.toolEvidence(confirming, unassigned.last_message_seq, ['Read', 'Grep', 'Bash'], [value]);
+  await h.verifyFileRead(confirming, unassigned.last_message_seq, web.id, probe, assignedRevision, [value]);
   const card = await h.card(confirming, 'TOOL_USE', 'detent_close_issue');
   assert.ok(JSON.stringify(card.tool_input).includes(value), 'Close approval lacks the inspected value');
   await h.approve(inspection, card, 'dev');
@@ -1268,7 +1297,7 @@ async function sop16(h: Scenario) {
   async function change(file: string, missingWebhook: boolean) {
     const marker = randomUUID();
     const iid = await h.open('新增 web 验收记录 ' + file,
-      `请在 ${web.path_with_namespace} 新增 ${file}，内容为 ${marker}，提交 MR 交我合并。合并后读回 main 上的文件，核对内容后关单。`,
+      `请在 ${web.path_with_namespace} 新增 ${file}，内容为 ${marker}，提交 MR 交我合并。合并后请查询 main 的完整提交 SHA 并读回文件，核对内容后关单。`,
       undefined, [botId]);
     const plan = await h.approvePlan(iid);
     const { issue, mr } = await h.openedMr(iid, plan, web);
@@ -1283,17 +1312,7 @@ async function sop16(h: Scenario) {
     assert.equal(link?.mr_state, 'merged');
     assert.equal(link.merge_commit_sha, merged);
     assert.equal((await h.gl.getFile(web.id, file, 'main')).trim(), marker);
-    await h.toolEvidence(closed, issue.last_message_seq, ['Read', 'Grep', 'Bash'], [marker]);
-    let verifiedMain = false;
-    const calls = new Map<string, string>();
-    for await (const { block } of h.transcriptBlocks(closed, issue.last_message_seq)) {
-      if (block.type === 'tool_use') calls.set(block.id, JSON.stringify(block.input));
-      if (block.type === 'tool_result' && !block.is_error && JSON.stringify(block.content).includes(marker)) {
-        const args = calls.get(block.tool_use_id) ?? '';
-        if (args.includes('main') || args.includes(merged)) verifiedMain = true;
-      }
-    }
-    assert.ok(verifiedMain, 'Post-merge verification must inspect main or merge commit ' + merged);
+    await h.verifyFileRead(closed, issue.last_message_seq, web.id, file, merged, [marker]);
     const approvals = await h.rows('SELECT approval_type, status FROM approval_requests WHERE session_id=?', [issue.id]);
     assert.deepEqual(approvals.map(a => [a.approval_type, a.status]), [['PLAN', 'APPROVED']]);
     if (missingWebhook) {

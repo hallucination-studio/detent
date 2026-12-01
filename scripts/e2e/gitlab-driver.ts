@@ -194,9 +194,12 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       return api.json<ProjectHook>(path, 'PUT', { url, ...patch });
     },
     async deliveredEvents(id: number, hook: number) {
-      const events = await api.all<{ request_data: { object_kind: string; object_attributes: { id: number; iid?: number; action?: string } } }>(
+      const events = await api.all<{ request_headers: Record<string, string>; request_data: { object_kind: string; object_attributes: { id: number; iid?: number; action?: string } } }>(
         project(id) + '/hooks/' + hook + '/events?status=202');
-      return events.map(e => e.request_data);
+      return events.map(e => {
+        const headers = new Headers(e.request_headers);
+        return { ...e.request_data, deliveryKey: headers.get('idempotency-key') ?? headers.get('x-gitlab-event-uuid') };
+      });
     },
     async auditNotes(id: number, check: (body: string, location: string, note: Note) => void) {
       let count = 0;

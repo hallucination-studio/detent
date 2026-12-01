@@ -111,6 +111,41 @@ it('syncs bot merges and closes on their originating session and wakes the separ
   expect(wakeQueuedIssue).toHaveBeenCalledExactlyOnceWith(ctx.session);
 });
 
+it('keeps a leased worktree active when its last MR merges during a turn', async () => {
+  const { repo, engine, session } = await setup();
+  const tree = await repo.upsertWorktree({ sessionId: session.id, targetProjectId: project, targetProjectPath: 'org/repo',
+    branchName: 'feature', baseBranch: 'main', directoryName: 'repo', repoHttpUrl: mr.web_url,
+    lastCommitSha: null, uncommittedDiff: null, status: 'ACTIVE' });
+  await repo.upsertMergeRequest({ sessionId: session.id, worktreeId: tree.id, targetProjectId: project,
+    targetProjectPath: 'org/repo', mrIid: 1, mrTitle: mr.title, mrWebUrl: mr.web_url,
+    sourceBranch: 'feature', targetBranch: 'main', mrState: 'opened', latestPipelineId: null, latestPipelineStatus: null });
+  await repo.acquireSessionLease(session.id, 'other-pod', 300);
+  await engine.handleNormalizedEvent(event('merge_request', { action: 'merge', mr: { iid: 1, assignees: [], mergeCommitSha: 'abc' } }));
+  expect(await repo.findMergeRequest(project, 1)).toMatchObject([{ mrState: 'merged', mergeCommitSha: 'abc' }]);
+  expect(await repo.listActiveWorktrees(session.id)).toMatchObject([{ id: tree.id }]);
+});
+
+it('waits for aggregate MR approval before waking', async () => {
+  const { repo, engine, ctx, gitlab } = await setup();
+  const approval = vi.spyOn(gitlab, 'getMergeRequestApprovals').mockResolvedValue({ approvals_left: 1 });
+  await engine.registerWatches(ctx, { ...mrTarget, on: ['approved'], reason });
+  const signal = event('merge_request', { action: 'approved', mr: { iid: 1, assignees: [] } });
+  await engine.handleNormalizedEvent(signal);
+  expect(await repo.drainSessionInbox(ctx.session.id)).toEqual([]);
+  approval.mockResolvedValue({ approved: true });
+  await engine.handleNormalizedEvent({ ...signal, action: 'approval' });
+  expect(await repo.drainSessionInbox(ctx.session.id)).toHaveLength(1);
+});
+
+it('cancels the remaining all group when a member is withdrawn', async () => {
+  const { repo, engine, ctx } = await setup();
+  await engine.registerWatches(ctx, { targets: [issueTarget(1), issueTarget(2)], reason, wait_mode: 'all' });
+  const [member] = await repo.listSessionWatches(ctx.session.id, true);
+  expect(await repo.cancelSessionWatches(ctx.session.id, { watchId: member.id })).toBe(2);
+  await engine.handleNormalizedEvent(closeIssue(2));
+  expect(await repo.drainSessionInbox(ctx.session.id)).toEqual([]);
+});
+
 it('checks human permissions before accepting a note for either an Issue or a generic webhook', async () => {
   const { engine, ctx, repo, gitlab, wakeQueuedIssue } = await setup();
   const canApprove = vi.spyOn(gitlab, 'hasApprovalPermission').mockResolvedValue(false);

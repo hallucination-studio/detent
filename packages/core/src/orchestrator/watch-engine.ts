@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
-import { recordMergedMr, type DetentRepository, type WatchMatchResolution } from '../db/repository.js';
+import type { DetentRepository, WatchMatchResolution } from '../db/repository.js';
 import { defineExtensionTool, type ExtensionToolContext } from '../extensions.js';
 import { GitLabError, type GitLabClient } from '../gitlab/client.js';
 import { isCiStatusEvent } from '../gitlab/webhook.js';
@@ -65,8 +65,13 @@ function eventState(w: SessionWatchRow, e: NormalizedGitLabEvent) {
     case 'merge_request':
       if (e.mr?.iid !== iid) return;
       if (e.kind === 'note') return isNewCommentNote(e) ? state('commented') : undefined;
-      if (e.kind === 'merge_request') return state(e.mr?.state, e.status,
-        e.action === 'merge' ? 'merged' : e.action === 'close' ? 'closed' : e.action);
+      if (e.kind === 'merge_request') {
+        let action = e.action;
+        if (action === 'merge') action = 'merged';
+        if (action === 'close') action = 'closed';
+        if (action === 'approval') action = 'approved';
+        return state(e.mr?.state, e.status, action);
+      }
       return;
     case 'issue':
       if (e.issue?.iid !== iid) return;
@@ -131,7 +136,7 @@ export class WatchEngine {
     const rows = await repo.findMergeRequest(project, iid);
     await Promise.all(rows.filter(mr => mr.mrState !== state).map(async mr => {
       if (state === 'closed') await repo.markMergeRequestClosed(mr.id);
-      else await recordMergedMr(repo, mr, sha, user ?? 'unknown');
+      else await repo.markMergeRequestMerged(mr.id, sha, user ?? 'unknown', mr.worktreeId, mr.sessionId);
     }));
   }
 
@@ -149,9 +154,7 @@ export class WatchEngine {
           await this.syncMr(project, iid!, mr.state, mr.merge_commit_sha ?? null, mr.merge_user?.username);
         if (mr.state === 'opened' && !match && on.includes('approved')) {
           const approvals = await gitlab.getMergeRequestApprovals(project, iid!);
-          const approved = approvals?.approved ?? (approvals?.approvals_left !== undefined
-            ? approvals.approvals_left === 0 && (approvals.approved_by?.length ?? 0) > 0
-            : Boolean(approvals?.approved_by?.length));
+          const approved = approvals?.approved ?? (Boolean(approvals?.approved_by?.length) && !approvals?.approvals_left);
           if (approved) return result('approved', label);
         }
         return match;
@@ -195,12 +198,12 @@ export class WatchEngine {
     else await wakeQueuedIssue(session);
   }
 
-  private async resolve(matches: WatchMatchResolution[]) {
+  private async resolve(matches: WatchMatchResolution[], wakes = new Set<string>()) {
     const { repo, gitlab } = this.options;
-    if (!matches.length) return;
+    if (!matches.length) return wakes;
     const outcomes = await repo.resolveSessionWatches(matches);
     const completed = outcomes.filter(o => o.action === 'wake');
-    const wakes = new Set(completed.map(o => o.sessionId));
+    for (const outcome of completed) wakes.add(outcome.sessionId);
     const finishedGroups = new Set(completed.map(o => o.watch.groupId));
     await Promise.all(outcomes.map(async outcome => {
       if (outcome.action !== 'progress' || finishedGroups.has(outcome.watch.groupId)) return;
@@ -213,6 +216,10 @@ export class WatchEngine {
         logError('watch-progress', error);
       }
     }));
+    return wakes;
+  }
+
+  private async wakeSessions(wakes: Set<string>) {
     await Promise.all([...wakes].map(id => this.wake(id).catch(error => logError('watch-wake', error))));
   }
 
@@ -237,7 +244,7 @@ export class WatchEngine {
       logError('watch-post-check', error);
       return null;
     })));
-    await this.resolve(rows.flatMap((w, i) => after[i] ? [{ watchId: w.id, eventKey: 'register', resultSummary: after[i]! }] : []));
+    await this.wakeSessions(await this.resolve(rows.flatMap((w, i) => after[i] ? [{ watchId: w.id, eventKey: 'register', resultSummary: after[i]! }] : [])));
     const publicUrl = config.detentPublicUrl;
     const warnings = publicUrl ? await Promise.all([...new Set(targets.map(t => t.targetProjectId))].map(project =>
       inspectWebhookCoverage(gitlab, publicUrl, project, targets.filter(t => t.targetProjectId === project)))) : [];
@@ -267,9 +274,14 @@ export class WatchEngine {
     const watches = (await Promise.all(kinds.map(k => repo.listProjectPendingWatches(project, k)))).flat();
     const matches: WatchMatchResolution[] = [];
     let permitted: boolean | undefined;
+    let approved: boolean | undefined;
     for (const watch of watches) {
       const state = eventState(watch, event);
       if (!state) continue;
+      if (watch.watchKind === 'merge_request' && state === 'approved') {
+        approved ??= Boolean(await this.checkWatchLiveState({ ...watch, targetStates: ['approved'] }));
+        if (!approved) continue;
+      }
       if (event.kind === 'note' || state === 'commented' || (watch.watchKind === 'webhook' &&
           (event.actor?.id || event.actor?.username || !isCiStatusEvent(event.kind)))) {
         if (!event.actor?.id || (event.isBotActor ?? gitlab.isBotUser(event.actor.id, event.actor.username))) continue;
@@ -280,13 +292,13 @@ export class WatchEngine {
       const summary = [resource, event.summary, state, event.mr?.mergeCommitSha ?? event.sha].filter(Boolean).join(' · ');
       matches.push({ watchId: watch.id, eventKey: event.eventId, resultSummary: redactGitUrl(summary, this.secrets) });
     }
-    await this.resolve(matches);
+    await this.wakeSessions(await this.resolve(matches));
   }
 
-  async reconcileDueWatches() {
+  async reconcileDueWatches(trackWake?: (work: Promise<void>) => void) {
     const { repo } = this.options;
     const expired = await repo.expireOverdueWatches();
-    await Promise.all([...new Set(expired.map(w => w.sessionId))].map(id => this.wake(id).catch(error => logError('watch-timeout-wake', error))));
+    const wakes = new Set(expired.map(w => w.sessionId));
     const due = await repo.listDueWatches();
     const matches: WatchMatchResolution[] = [];
     // Each worker takes its next watch only after finishing the previous REST check.
@@ -297,14 +309,19 @@ export class WatchEngine {
         if (summary) matches.push({ watchId: w.id, eventKey: 'reconcile', resultSummary: summary });
         else {
           const age = Date.now() - w.createdAt.getTime();
-          const seconds = age < 600_000 ? 60 : age < 3600_000 ? 120 : 300;
+          let seconds = 300;
+          if (age < 600_000) seconds = 60;
+          else if (age < 3600_000) seconds = 120;
           await repo.advanceWatchCheck(w.id, new Date(Date.now() + seconds * 1000))
             .catch(error => logError('watch-advance', error));
         }
       }
     };
     await Promise.all(Array.from({ length: Math.min(4, due.length) }, worker));
-    await this.resolve(matches);
+    await this.resolve(matches, wakes);
+    const work = this.wakeSessions(wakes);
+    if (trackWake) trackWake(work);
+    else await work;
   }
 }
 

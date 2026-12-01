@@ -51,9 +51,11 @@ it('requires new assignment on updates and target membership on all human trigge
   const { gitlab, run, send, session } = await setup();
   const update = { ...opened, object_attributes: { ...opened.object_attributes, action: 'update' } };
   for (const changes of [{ title: { previous: 'a', current: 'b' } }, { labels: {} },
-    { assignees: { previous: [bot], current: [] } }, { assignees: { previous: [bot], current: [bot] } }]) {
+    { assignees: { previous: [bot], current: [bot] } }]) {
     expect((await send({ ...update, changes })).json()).toEqual({ ignored: true });
   }
+  expect((await send({ ...update, changes: { assignees: { previous: [bot], current: [] } } })).statusCode).toBe(202);
+  expect(await session()).toBeNull();
   const add = { ...update, changes: { assignees: { previous: [], current: [bot] } } };
   for (const payload of [opened, add, note('@bot fix')]) await send({ ...payload, user: { id: 3, username: 'reporter' } });
   expect(await session()).toBeNull();
@@ -359,4 +361,19 @@ it('omits the takeover footer on the first working note of a linked Hub MR', asy
   expect(run).toHaveBeenCalledOnce();
   expect(gitlab.createMergeRequestNote).toHaveBeenCalledWith(2, 1, '正在检查 MR…');
   expect(gitlab.updateMergeRequestNote).toHaveBeenLastCalledWith(2, 1, expect.any(Number), 'fixed');
+});
+
+it('routes a failed pipeline on an unassigned active workflow to the existing bounded CI repair turn', async () => {
+  const { mr, repo, run, send, session } = await setup(false);
+  mr.assignees = [];
+  const workflow = await repo.upsertMrWorkflowRun({ targetProjectId: 2, mrIid: 1, headSha: mr.sha, autoMergeOverride: 'enabled' });
+  await repo.updateMrWorkflowRun(workflow.id, { status: 'READY' });
+  await send(pipeline(42));
+  await send(pipeline(42));
+  expect(run).toHaveBeenCalledOnce();
+  expect(run.mock.calls[0][0].systemPrompt).toMatch(/CI.*业务逻辑.*作者/);
+  expect((await session()).autoFixAttempts).toBe(1);
+  await repo.updateMrWorkflowRun(workflow.id, { autoMergeOverride: 'disabled' });
+  await send(pipeline(43));
+  expect(run).toHaveBeenCalledOnce();
 });

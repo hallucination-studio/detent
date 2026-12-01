@@ -1,6 +1,6 @@
 import { defineExtensionTool, escapeMarkdownCell, logError, renderApprovalCard, type AnyDetentExtensionTool, type ExtensionToolContext, type DecisionClient, type DetentCapabilityPack } from '@detent/core';
 import { z } from 'zod';
-import { authSecrets, environmentConfig, isBotName, isProdEnv, mentionOwners, ownerSetupHint, redactSecrets, type DeliveryConfig } from '../config.js';
+import { authSecrets, environmentConfig, isProdEnv, mentionOwners, ownerSetupHint, redactSecrets, type DeliveryConfig } from '../config.js';
 import { mapAssets, type JobResultResponse, type JumpServerAsset, type JumpServerClient } from './client.js';
 import { validatePlaybookPath, validateShellCommands } from './guards.js';
 
@@ -67,8 +67,12 @@ export function matchAssets(assets: readonly Asset[], match: readonly string[]):
 }
 
 async function resolveTargetAssets({ client, config, botUsername }: JumpServerOptions, assetIds: string[], role: 'readonly' | 'job', environment?: string, signal?: AbortSignal) {
-  const invalid = role === 'job' && ownerSetupHint(config.environments, botUsername);
-  if (invalid) return deny(invalid);
+  if (role === 'job') {
+    for (const [name, env] of Object.entries(config.environments ?? {})) {
+      const invalid = ownerSetupHint(name, env, botUsername);
+      if (invalid) return deny(invalid);
+    }
+  }
   const scope = environmentConfig(config.environments, environment);
   if (role === 'job' && config.environments && Object.keys(config.environments).length && !scope)
     return deny('请选择已配置的环境：' + Object.keys(config.environments).join('、'));
@@ -207,10 +211,10 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         rows.push(['变更原因', cell(input.reason ?? '未提供')]);
         const env = environmentConfig(config.environments, input.environment);
         const production = ctx.workflow?.approverTier === 'prod' || isProdEnv(input.environment, env?.approverTier);
-        const humanOwners = env?.owners?.length && !env.owners.some(o => isBotName(o, options.botUsername));
+        const ownerHint = env?.ownerBot && !production ? 'Bot' : env?.owners?.length ? '环境负责人 ' + mentionOwners(env.owners) : undefined;
         const title = production ? '生产变更执行审批' : '环境变更执行审批';
         return redactSecrets(renderApprovalCard({ icon: '🚀', title, badge: input.environment, rows, approvalId,
-          approverHint: humanOwners ? '环境负责人 ' + mentionOwners(env.owners!) : ctx.approverHint ?? (production ? '生产审批人' : '项目成员') }), config);
+          approverHint: ctx.approverHint ?? ownerHint ?? (production ? '生产审批人' : '项目成员') }), config);
       },
       async execute(input, ctx) {
         const { approvalId } = ctx;

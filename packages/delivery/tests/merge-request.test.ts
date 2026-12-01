@@ -218,8 +218,7 @@ it.each(['WAITING_PLAN', 'WAITING_TOOL'] as const)('keeps the pending approval i
 it('ignores other MR actions, inconsistent state and untracked merges', async () => {
   const { post, queue, run, repo, mergeNotes } = await setup();
   for (const [action, state] of [['open', 'opened'], ['update', 'merged'], ['merge', 'opened']]) {
-    const response = await post({ ...merge, object_attributes: { ...merge.object_attributes, action, state } });
-    expect(response.json()).toEqual({ ignored: true });
+    expect(matchMergeRequestWebhook({ ...merge, object_attributes: { ...merge.object_attributes, action, state } })).toBeNull();
   }
   expect((await post({ ...merge, object_attributes: { ...merge.object_attributes, action: 'close', state: 'closed' } })).statusCode).toBe(202);
   const mark = vi.spyOn(repo, 'markMergeRequestMerged');

@@ -545,3 +545,28 @@ Hub 的 `auth` 引用 `$secret:JMS_AK_ID` 和 `$secret:JMS_AK_SECRET`，供巡�
 `gitlab-release.approver_tier` 缺省为 prod，非法值会禁用能力并给出 setupHint。非只读流程显式启用发布工具且声明 standard 能力时，可由服务 Owner 批准 Tag。配置 `jumpserver.environments` 后，`jms_job` 发卡与执行前对全部实时资产核验环境的 match 和 blocked_assets。未配置 owner 时按既有审批等级投票。配置人类 owner 后，仅名单内项目成员在实时资产校验通过时可以放行。生产环境禁止 Bot 担任负责人。prod 流程、建仓、自助接入和 prod 外部能力均要求生产审批。
 
 JumpServer 的即时作业与带变量的 Playbook 定义均显式提交 `is_periodic: false`。兼容接口的 HTML 404 分别回退到资产详情的 `permed_accounts` 与 Ansible 执行日志，后者去除 NUL 填充。其他 HTTP 错误在父进程记录状态和脱敏原文，工具轨迹保留短摘要。失败执行写入 `delivery_executions`，最新执行成功后才可自动关单。
+
+---
+
+## 九、 V7 架构演进：MR 开发自动化（Auto-Merge + OCR）与 Hub 用户目录
+
+### 9.1 开发自动化与发版闭环分离
+
+- **MR 开发自动化（`@detent/core` 通用能力）**：聚焦个人特性分支合入目标集成分支（全局默认 `main`，默认排除 `release/*` 源分支；项目可在 Onboarding 阶段通过 Hub MR 自定义目标分支，例如嵌入式项目按产品线维护多条 `product-*` 目标分支）。
+- **发版与环境变更（`@detent/delivery`）**：继续负责从目标集成分支拉 release、打 Tag 与多环境交付，并通过 `canAutoMergeMr` 扩展钩子确保涉及生产路径的 MR 严禁由 Bot 自动合并。
+
+### 9.2 Hub 用户目录（`users.json` · Breaking Refactor）
+
+- Hub 根目录新增 `users.json`（与 `workflows/` 一并纳入 `isHubScopePath` 写保护）：以稳定小写 `id` 为主键，仅存 `gitlab.username` 作展示与权限匹配（**禁止存 GitLab 数字 ID**），支持 `display_name`、`active`、`roles`、`groups` 与可扩展的 `channels` 对象（为未来钉钉/飞书/企微/Slack/Email 等通知渠道留口子，本期不改造 Core `notifier`）。
+- 统一引用语法为 `user:<id>`、`group:<id>`、`role:<role>` 与 `bot`，彻底移除环境变量 `DELIVERY_PROD_APPROVERS` 与 `capabilities.json` 中 `environments.<env>.owner` 的裸 `@username` 写法。
+- Delivery 每轮与审批实时读取 Hub `users.json`：生产审批人取活跃的 `prod_approver` 角色成员（同时满足 GitLab 项目成员门槛；仅当目录未定义任何活跃 `prod_approver` 时回退至 `DELIVERY_PROD_MIN_ACCESS_LEVEL`）；损坏的 `users.json`、无效引用、全员停用或生产环境配置 `bot` 均 fail-closed 阻断。
+
+### 9.3 MR 工作流、原生 OCR 三层规则与并行状态机
+
+- **声明式配置**：Hub `workflows/mr/global.json` 定义全局默认策略（用户可直接编辑），`workflows/mr/projects/<group>/<repo>.json` 提供项目级扁平覆写（如自定义 `target_branches`、`gitlab_ci`、`approval_mode`、`approvers`、`notify_users`、`steps`、`ocr`）；单 MR 支持 `detent::auto-merge` / `detent::no-auto-merge` 标签及 `/auto-merge`、`/auto-merge cancel`、`/waive-ocr` 指令覆写。
+- **原生 `@alibaba-group/open-code-review` 集成**：运行镜像内置 `ocr` CLI，模型与凭证集中配在 Detent 服务端（默认复用 `AGENT_*`，支持 `OCR_PROVIDER`/`OCR_MODEL`/`OCR_API_KEY`/`OCR_BASE_URL`/`OCR_COMMAND`/`OCR_TIMEOUT_MS` 覆盖，`OCR_API_KEY` 纳入全局脱敏），不改动目标项目 `.gitlab-ci.yml`。
+- **三层规则追加叠加与沙箱隔离**：按变更文件将目标仓 `.opencodereview/rule.json`、Hub 项目自定义规则与 Hub `workflows/ocr/global-rule.json` 三层命中规则追加拼接，`excludes` 取并集，默认保留 `merge_system_rule: true`。合成规则 JSON 与 `0o600` 隔离配置写入目标仓工作树之外的临时目录，通过独立 `HOME` 与 `--rule` 执行，异常/超时/非法输出 fail-closed 阻断并在 `finally` 彻底清理。
+- **MySQL 表 `mr_workflow_runs` 与并行门禁**：Core 表增至 8 张，新增 `mr_workflow_runs` 按 `(target_project_id, mr_iid, head_sha)` 唯一记录每个提交的 OCR 状态、阻断讨论串、自定义步骤、审批与合并结果；新 SHA 自动将旧未终态记录置为 `SUPERSEDED`。
+- **并行执行与失败分工**：MR 打开或推送新 commit 时与 GitLab CI 并行触发工作流。CI/工程/环境类失败由 Bot 在源分支自动修复（受 `MR_MAX_AUTO_FIX_ATTEMPTS` 限制）；OCR 业务逻辑阻断项由 Bot 发布结构化汇总评论与可解决 Diff 行内讨论串并通知作者及 `notify_users`，严禁擅自修改业务代码（仅全部阻断项均对应已解决行内讨论串或由有权限成员 `/waive-ocr` 豁免后放行）。
+- **门禁汇合与 Squash 合并**：CI、OCR、自定义步骤、无冲突、无未解决讨论、审批模式及 `canAutoMergeMr` 全部通过后，基于完整 diff 与 commits 统一重写 MR description（强制保留原描述中的 Issue 链接并在底部 `<details>` 折叠保留原文），同时作为 `squash_commit_message` 绑定 `head_sha` 执行 `squash` 与 `should_remove_source_branch` 合并。
+- **Onboarding 引导落盘**：`detent_check_project_onboarding` 返回目标项目 `defaultBranch`、分支列表预览（最多 20 条）、`hasGitLabCi` 与 `hasOcrRules`；`agents/onboarding/AGENT.md` 引导用户确认沿用全局默认或定制项目配置，并在配完 Webhook 后通过 Hub 特性分支 + MR 以 GitOps 方式落盘项目配置文件。

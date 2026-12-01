@@ -224,3 +224,18 @@ it('upgrades the legacy resource key in one ALTER and skips it on subsequent sta
     await pool.end();
   }
 });
+
+it('decodes workflow discussion IDs from either MySQL JSON representation', async () => {
+  const pool = createMySqlPool(loadConfig({}));
+  try {
+    const query = vi.spyOn(pool, 'query');
+    const repo = new MySqlDetentRepository(pool);
+    for (const value of [['diff-a'], '["diff-a"]']) {
+      query.mockResolvedValue([[{ blocking_discussion_ids: value } as RowDataPacket], []]);
+      expect((await repo.getLatestMrWorkflowRun(2, 1))?.blockingDiscussionIds).toEqual(['diff-a']);
+      expect((await repo.getMrWorkflowRunBySha(2, 1, 'head'))?.blockingDiscussionIds).toEqual(['diff-a']);
+    }
+  } finally {
+    await pool.end();
+  }
+});

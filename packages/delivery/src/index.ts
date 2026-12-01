@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto';
 import { createAgentRunner } from '@detent/claude-code-bridge';
 import { releaseSettings, resolveJumpServerSettings } from './hub-config.js';
 import {
-  createDecisionClient, createDetentApp, createGitLabOnboardingCapability, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities,
+  createDecisionClient, createDetentApp, createGitLabOnboardingCapability, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities, loadHubUsers,
   type AppConfig, type DetentCapabilityPack, type DetentExtensions, type ReleaseGitLab, type OnboardingGitLab,
 } from '@detent/core';
 import { createDeliveryTurnProfileResolver } from './agents/profiles.js';
 import { MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus, type DeliveryAuditRepository } from './db/audit.js';
-import { authSecrets, loadDeliveryConfig, redactDeliveryOutput, type DeliveryConfig } from './config.js';
+import { authSecrets, hasUnsafeMergePaths, loadDeliveryConfig, redactDeliveryOutput, type DeliveryConfig } from './config.js';
 import { HttpJumpServerClient, type JobResultResponse, type JumpServerClient } from './jumpserver/client.js';
 import { createJumpServerCapability, createJumpServerTools, type DeliveryExecutionTracker } from './jumpserver/tools.js';
 import { DeliveryJobPoller } from './jumpserver/job-poller.js';
@@ -84,11 +84,16 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
   return createDetentApp(config, {
     ...extensions, capabilities, decisionClient: decision,
     runner: extensions.runner ?? createAgentRunner(config),
+    async canAutoMergeMr(params) {
+      if (hasUnsafeMergePaths(params.diffs)) return { ok: false, reason: '差异为空或涉及生产文件，禁止 Bot 自动合并' };
+      return extensions.canAutoMergeMr?.(params) ?? { ok: true };
+    },
     async resolveCapabilities(ctx) {
+      const users = await loadHubUsers(ctx.gitlab, ctx.hubProjectId, ctx.hubDefaultBranch);
       const dynamic: DetentCapabilityPack[] = [];
       for (const [name, entry] of Object.entries(ctx.document.entries)) {
         if (entry.type === 'jumpserver') {
-          const resolved = resolveJumpServerSettings(entry, ctx.config.secrets, deliveryConfig, botUsername);
+          const resolved = resolveJumpServerSettings(entry, ctx.config.secrets, deliveryConfig, { users, botUsername });
           dynamic.push('setupHint' in resolved ? { name, enabled: false, tools: [], setupHint: resolved.setupHint }
             : createJumpServerCapability(name, { config: resolved.config, tracker, decision, onTerminalResult, defaultAccount: resolved.defaultAccount,
               botUsername, client: httpClient(resolved.config) }));
@@ -133,7 +138,7 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
           for (const entry of Object.values(hub.entries)) {
             if (entry.type !== 'jumpserver' || typeof entry.base_url !== 'string' ||
                 !row.jumpserverJobUrl.startsWith(entry.base_url.trim().replace(/\/$/, '') + '/')) continue;
-            const resolved = resolveJumpServerSettings(entry, config.secrets, deliveryConfig, botUsername);
+            const resolved = resolveJumpServerSettings(entry, config.secrets, deliveryConfig, { botUsername, skipOwnerValidation: true });
             if ('setupHint' in resolved) throw Error(resolved.setupHint);
             return httpClient(resolved.config);
           }

@@ -17,7 +17,7 @@ function queueKey(event: QueuedWebhook, id: string, canSteer: boolean, botUserna
       : `issue/${event.project.id}/${event.object_attributes.iid}`;
   if (event.object_attributes.noteable_type === 'MergeRequest') return id;
   const { type } = parseNoteIntent({
-    noteBody: event.object_attributes.note, botUsername,
+    noteBody: event.object_attributes.note, botUsername, mergeRequest: false,
     sessionStatus: 'WAITING_TOOL', // Include natural-language approvals. Dispatch checks the actual status.
     userId: event.user.id,
     username: event.user.username,

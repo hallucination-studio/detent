@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "enabled": true,
+  "target_branches": ["main"],
+  "exclude_source_branches": ["release/*"],
+  "gitlab_ci": "required",
+  "approval_mode": "auto",
+  "approvers": [],
+  "notify_users": [],
+  "ocr": {
+    "enabled": true,
+    "blocking_severities": ["critical", "high"],
+    "effort": "medium",
+    "timeout_minutes": 10
+  },
+  "merge": {
+    "squash": true,
+    "remove_source_branch": true,
+    "rewrite_description": true
+  },
+  "steps": []
+}

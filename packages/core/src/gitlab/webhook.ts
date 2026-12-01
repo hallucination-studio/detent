@@ -15,18 +15,25 @@ const actor = user.partial().nullish();
 const project = z.object({ id, path_with_namespace: z.string().optional() });
 const issue = z.object({ iid: id, state: z.string().optional() });
 const assignee = z.union([id, user.partial()]);
+const labels = z.array(z.union([z.string(), z.object({ title: z.string() })]));
 const mrResource = issue.extend({ target_project_id: id.optional() });
 const payload = z.discriminatedUnion('object_kind', [
   z.object({
     object_kind: z.literal('merge_request'), user: user.extend({ id: id.optional() }), project,
     object_attributes: mrResource.extend({
+      blocking_discussions_resolved: z.boolean().optional(), labels: labels.optional(), oldrev: z.string().nullish(),
       action: z.string(), title: z.string().optional(), description: z.string().nullish(), url: z.string().optional(),
       source_branch: z.string().optional(), target_branch: z.string().optional(), source_project_id: id.nullish(),
       merge_commit_sha: z.string().nullish(), last_commit: z.object({ id: z.string() }).nullish(), draft: z.boolean().optional(),
       assignee_id: id.nullish(), assignee_ids: z.array(id).optional(),
     }),
-    assignees: z.array(assignee).optional(),
-    changes: z.object({ assignees: z.object({ previous: z.array(assignee), current: z.array(assignee) }).optional() }).optional(),
+    labels: labels.optional(), assignees: z.array(assignee).optional(),
+    changes: z.object({
+      labels: z.object({ previous: labels.optional(), current: labels.optional() }).optional(),
+      draft: z.object({ previous: z.boolean(), current: z.boolean() }).optional(),
+      target_branch: z.object({ previous: z.string().optional(), current: z.string().optional() }).optional(),
+      blocking_discussions_resolved: z.object({ current: z.boolean() }).optional(),
+      assignees: z.object({ previous: z.array(assignee), current: z.array(assignee) }).optional() }).passthrough().optional(),
   }),
   z.object({
     object_kind: z.literal('issue'),
@@ -45,7 +52,7 @@ const payload = z.discriminatedUnion('object_kind', [
     issue: issue.nullish(),
     merge_request: mrResource.nullish(),
     object_attributes: z.object({
-      note: z.string(),
+      note: z.string(), resolved: z.boolean().optional(),
       noteable_type: z.string(), system: z.boolean().optional(), discussion_id: z.string().nullish(), type: z.string().nullish(),
       position: z.object({ new_path: z.string().optional(), old_path: z.string().optional(),
         new_line: id.nullish(), old_line: id.nullish() }).nullish(),
@@ -92,6 +99,17 @@ export function actionableMr(event: EventOf<'merge_request'>, client: Pick<GitLa
   }
   return ['open', 'reopen'].includes(attrs.action) &&
     assigned(event.assignees ?? attrs.assignee_ids ?? (attrs.assignee_id ? [attrs.assignee_id] : []));
+}
+export function workflowMrEvent(event: EventOf<'merge_request'>) {
+  const { action, state, oldrev } = event.object_attributes;
+  if (state !== 'opened' || !event.user.username.trim()) return false;
+  if (['open', 'reopen', 'approved', 'unapproved', 'approval', 'unapproval'].includes(action)) return true;
+  const changes = event.changes;
+  if (action === 'update' && !oldrev && event.object_attributes.blocking_discussions_resolved !== undefined &&
+      !Object.keys(changes ?? {}).length) return 'recheck';
+  if (action === 'update' && changes?.target_branch && changes.target_branch.previous !== changes.target_branch.current) return 'retarget';
+  return action === 'update' && !!(oldrev || changes?.labels?.current || changes?.draft || changes?.blocking_discussions_resolved ||
+    (changes?.assignees && JSON.stringify(changes.assignees.previous) !== JSON.stringify(changes.assignees.current)));
 }
 type MatchedWebhook = NonNullable<ReturnType<WebhookExtension>>;
 export type QueuedWebhook = WebhookEvent | MatchedWebhook;
@@ -190,7 +208,7 @@ export function createWebhookApp<T extends MatchedWebhook = never>(
     const parsed = payload.safeParse(body);
     if (body.object_kind === 'merge_request') {
       const ext = matchWebhookEvent?.({ ...body, object_kind: 'merge_request' });
-      const mr = parsed.success && parsed.data.object_kind === 'merge_request' && actionableMr(parsed.data, gitlab) ? parsed.data : null;
+      const mr = parsed.success && parsed.data.object_kind === 'merge_request' && (actionableMr(parsed.data, gitlab) || workflowMrEvent(parsed.data)) ? parsed.data : null;
       if (ext) await submit(eventId + ':ext', ext);
       if (mr) return accept(mr);
       if (ext) return reply.code(202).send({ accepted: true });
@@ -200,6 +218,8 @@ export function createWebhookApp<T extends MatchedWebhook = never>(
     const e = parsed.data;
     if (e.object_kind === 'note') {
       const a = e.object_attributes;
+      if (a.noteable_type === 'MergeRequest' && e.merge_request?.state === 'opened' && a.discussion_id &&
+          a.action === 'update' && a.resolved !== undefined) return accept(e);
       if (a.system || (a.action && a.action !== 'create')) return { ignored: true };
       const resource = a.noteable_type === 'MergeRequest' ? e.merge_request : e.issue;
       const finished = resource?.state === 'closed' || resource?.state === 'merged';
@@ -269,7 +289,7 @@ export async function dispatchWebhook(
     if (intent) await orchestrator.handleUserIntent(event.project_id, iid, intent);
   } else {
     const s = await orchestrator.repo.getSessionByIssue(event.project.id, iid);
-    const intent = parseNoteIntent({ ...actor, botUsername: orchestrator.gitlab.getBotIdentity?.()?.username, sessionStatus: s?.status ?? 'IDLE', noteBody: event.object_attributes.note });
+    const intent = parseNoteIntent({ ...actor, mergeRequest: false, botUsername: orchestrator.gitlab.getBotIdentity?.()?.username, sessionStatus: s?.status ?? 'IDLE', noteBody: event.object_attributes.note });
     if (!s && intent.type !== 'HELP') return;
     await orchestrator.handleUserIntent(event.project.id, iid, intent, eventId ?? `note/${event.object_attributes.id}`);
   }

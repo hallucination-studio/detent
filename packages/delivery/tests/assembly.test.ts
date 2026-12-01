@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { createDetentApp, defineExtensionTool, GitLabClient, loadConfig, SessionOrchestrator, type DetentExtensions } from '@detent/core';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
+import { hubUsers } from './delivery-fixture.js';
 import { mockMcpServer } from '../../core/tests/mock-mcp-server.js';
 import { createDeliveryApp, HttpJumpServerClient, loadDeliveryConfig, type JumpServerClient } from '../src/index.js';
 
@@ -146,7 +147,7 @@ it('uses the injected release client and enforces production permissions on call
   const name = 'detent_create_release';
   const profile = { readonly: false, enabledExtensionTools: [name], canApprove: vi.fn(async () => true) };
   const app = createDeliveryApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), {
-    deliveryConfig: loadDeliveryConfig({ DELIVERY_PROD_APPROVERS: 'ops' }), gitlabClient, resolveTurnProfile: () => profile,
+    deliveryConfig: loadDeliveryConfig({}), gitlabClient, resolveTurnProfile: () => profile,
   });
   try {
     const extensions = vi.mocked(createDetentApp).mock.lastCall![1]!;
@@ -156,16 +157,36 @@ it('uses the injected release client and enforces production permissions on call
     await tagTool.execute({ project: 'apps/web' }, { session, repo, workspaceRoot: '.', permissionMode: 'plan' });
     expect(gitlabClient.listTags).toHaveBeenCalledWith(7, undefined);
 
-    const gitlab = { getIssue: vi.fn(), hasApprovalPermission: vi.fn(async () => true) };
+    const gitlab = { getRepositoryFile: async () => JSON.stringify(hubUsers), getIssue: vi.fn(), hasApprovalPermission: vi.fn(async () => true) };
     const current = await extensions.resolveTurnProfile!({ session, repo, gitlab });
     const params = { projectId: 1, userId: 7, username: 'dev', approvalType: 'TOOL_USE' as const, toolName: name };
     expect(await current.canApprove!(params)).toBe(false);
-    expect(await current.canApprove!({ ...params, username: 'ops' })).toBe(true);
+    expect(await current.canApprove!({ ...params, username: 'sre' })).toBe(true);
     profile.canApprove.mockResolvedValue(false);
-    expect(await current.canApprove!({ ...params, username: 'ops' })).toBe(false);
+    expect(await current.canApprove!({ ...params, username: 'sre' })).toBe(false);
   } finally {
     await app.close();
   }
+});
+
+it('guards both sides of renames before consulting the caller’s auto-merge policy', async () => {
+  const canAutoMergeMr = vi.fn<NonNullable<DetentExtensions['canAutoMergeMr']>>().mockResolvedValue({ ok: true });
+  const app = createDeliveryApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), { canAutoMergeMr });
+  try {
+    const guard = vi.mocked(createDetentApp).mock.lastCall![1]!.canAutoMergeMr!;
+    const check = (diffs: { old_path: string; new_path: string }[]) => guard({
+      projectId: 1, projectPath: 'apps/web', mrIid: 2, sourceBranch: 'feature', targetBranch: 'main', diffs,
+    });
+    const safe = { old_path: 'src/products.ts', new_path: 'src/product.ts' };
+    for (const diffs of [[], [safe, { ...safe, old_path: 'PRODUCTION/values.yml' }],
+      [{ ...safe, new_path: 'config/values-prod.yaml' }], [{ ...safe, new_path: '' }], [{ ...safe, old_path: '' }]]) {
+      expect(await check(diffs)).toMatchObject({ ok: false, reason: expect.stringContaining('禁止 Bot 自动合并') });
+    }
+    expect(canAutoMergeMr).not.toHaveBeenCalled();
+    expect(await check([safe])).toEqual({ ok: true });
+    canAutoMergeMr.mockResolvedValue({ ok: false, reason: 'manual review' });
+    expect(await check([safe])).toEqual({ ok: false, reason: 'manual review' });
+  } finally { await app.close(); }
 });
 
 it('requires the latest execution to succeed and preserves the caller’s close guard', async () => {
@@ -219,7 +240,7 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     dir === 'agents' ? [{ id: 'agent', name: 'AGENT.md', path: 'agents/image-sync/AGENT.md', type: 'blob' }] : [],
   );
   let markdown = '---\nrequires: [harbor-sync]\napprover_tier: standard\n---\nMirror the requested image.';
-  vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockImplementation(async (_, file) => file === 'capabilities.json' ? null : markdown);
+  vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockImplementation(async (_, file) => file.endsWith('AGENT.md') ? markdown : null);
   const permission = vi.spyOn(GitLabClient.prototype, 'hasApprovalPermission')
     .mockImplementation(async (_project, access, minimum = 30) => access >= minimum);
   let capture!: (orchestrator: SessionOrchestrator) => void;
@@ -293,7 +314,8 @@ it('rebuilds single-key capability packs from successive Hub revisions', async (
   const app = createDeliveryApp(config, { deliveryConfig: settings });
   try {
     const resolver = vi.mocked(createDetentApp).mock.lastCall![1]!.resolveCapabilities!;
-    const ctx = { gitlab: {}, hubProjectId: 1, hubDefaultBranch: 'main', config };
+    let usersFile = JSON.stringify(hubUsers);
+    const ctx = { gitlab: { getRepositoryFile: async () => usersFile }, hubProjectId: 1, hubDefaultBranch: 'main', config };
     const entry = { type: 'jumpserver', base_url: '', auth: { access_key_id: '$secret:JMS_AK_ID', access_key_secret: '$secret:JMS_AK_SECRET' } };
     const resolve = (entries: Parameters<typeof resolver>[0]['document']['entries']) =>
       resolver({ ...ctx, document: { present: true, invalid: false, entries } });
@@ -305,6 +327,10 @@ it('rebuilds single-key capability packs from successive Hub revisions', async (
       { environments: { pre: { match: [] } } }, { environments: { pre: { match: [' '] } } },
       { environments: { pre: { match: ['/DEFAULT/pre'], approver_tier: 'owner' } } }])
       expect((await resolve({ jumpserver: { ...entry, ...override } }))[0]).toMatchObject({ enabled: false, tools: [] });
+    const owned = { ...entry, environments: { prod: { match: ['web'], owner: 'group:team' } } };
+    expect((await resolve({ ops: owned }))[0]).toMatchObject({ enabled: true, environments: { prod: { owners: ['dev'] } } });
+    usersFile = '{}';
+    expect((await resolve({ ops: owned }))[0]).toMatchObject({ enabled: false, tools: [], setupHint: expect.stringContaining('users.json') });
     const release = { type: 'gitlab-release' };
     expect((await resolve({ release }))[0]).toMatchObject({ name: 'release', enabled: true, approverTier: 'prod' });
     expect((await resolve({ release: { ...release, approver_tier: 'standard' } }))[0]).toMatchObject({ enabled: true, approverTier: 'standard' });
@@ -353,8 +379,10 @@ it.each(['live Hub', 'static client', 'on-demand status'])('delivers one redacte
   const client = { listAssets: vi.fn(), runShell: vi.fn(), runAnsibleJob: vi.fn(), getJobResult: vi.fn(async () => ({
     jobId: row.jumpserverJobId, jobUrl: row.jumpserverJobUrl, status: 'SUCCESS' as const, outputSummary: 'ready hub-token hook-secret',
   })) };
-  const file = vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockResolvedValue(mode === 'live Hub' ? JSON.stringify({
-    ops: { type: 'jumpserver', base_url: 'https://jms.test', auth: { token: '$secret:JMS' } },
+  const file = vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockImplementation(async (_, path) => path === 'users.json'
+    ? JSON.stringify(hubUsers) : mode === 'live Hub' ? JSON.stringify({
+    ops: { type: 'jumpserver', base_url: 'https://jms.test', auth: { token: '$secret:JMS' },
+      environments: { prod: { match: ['web'], owner: 'user:ops' } } },
   }) : null);
   vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
   const deliver = vi.spyOn(SessionOrchestrator.prototype, 'deliverSystemEvent').mockResolvedValue(true);
@@ -388,7 +416,7 @@ it.each(['live Hub', 'static client', 'on-demand status'])('delivers one redacte
     expect(message).not.toMatch(/hub-token|hook-secret/);
     if (mode === 'live Hub') expect(fetch).toHaveBeenCalledTimes(2);
     else expect(fetch).not.toHaveBeenCalled();
-    if (mode !== 'on-demand status') expect(file).toHaveBeenCalledExactlyOnceWith(config.gitlabHubProjectId, 'capabilities.json', config.gitlabHubDefaultBranch);
+    if (mode !== 'on-demand status') expect(file.mock.calls.map(([, path]) => path)).toEqual(['capabilities.json']);
   } finally {
     await app.close();
     expect(cleanup).toHaveBeenCalledOnce();

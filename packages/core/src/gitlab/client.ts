@@ -55,6 +55,7 @@ interface MergeRequest {
 }
 export type LiveMr = Awaited<ReturnType<GitLabClient['getMergeRequest']>>;
 interface Pipeline {
+  sha?: string;
   project_id?: number;
   web_url?: string;
   id: number;
@@ -139,6 +140,10 @@ export class GitLabClient {
   }
   getBotUser() {
     return this.json<GitLabUser>('/user');
+  }
+  async findHumanUser(username: string) {
+    const users = await this.json<{ id: number; username: string; bot?: boolean }[]>('/users?humans=true&active=true&username=' + encodeURIComponent(username));
+    return users.find(user => user.username.toLowerCase() === username.toLowerCase());
   }
   async initBotIdentity() {
     this.identity = await this.getBotUser();
@@ -309,15 +314,56 @@ export class GitLabClient {
     return this.json<MergeRequest & {
       description: string | null; draft?: boolean; source_project_id: number; target_project_id: number;
       sha?: string; author?: GitLabUser; assignees?: GitLabUser[]; has_conflicts?: boolean;
+      labels?: string[]; merge_status?: string; merge_commit_sha?: string | null; squash_commit_sha?: string | null;
       detailed_merge_status?: string; head_pipeline?: Pipeline | null; changes_count?: string;
     }>(this.mrPath(project, mrIid));
   }
-  async mergeMergeRequest(project: number, mrIid: number, sha?: string) {
+  updateMergeRequest(project: number, mrIid: number, input: { title?: string; description?: string; add_labels?: string; remove_labels?: string }) {
+    return this.json<MergeRequest>(this.mrPath(project, mrIid), 'PUT', { ...input,
+      title: input.title && renderNote(input.title, this.secrets),
+      description: input.description && renderNote(input.description, this.secrets) });
+  }
+  createMergeRequestDiffDiscussion(project: number, mrIid: number, input: { body: string; position: {
+    position_type: 'text'; base_sha: string; start_sha: string; head_sha: string; old_path?: string; new_path: string; new_line: number;
+  } }) {
+    return this.json<{ id: string }>(this.mrPath(project, mrIid) + '/discussions', 'POST',
+      { position: input.position, body: renderNote(input.body, this.secrets) });
+  }
+  async resolveMergeRequestDiscussion(project: number, iid: number, discussionId: string) {
+    await this.request(this.mrPath(project, iid) + '/discussions/' + encodeURIComponent(discussionId), 'PUT', { resolved: true });
+  }
+  listMergeRequestCommits(project: number, mrIid: number) {
+    return this.pages<{ id: string; short_id?: string; title: string; message?: string }>(this.mrPath(project, mrIid) + '/commits');
+  }
+  getMergeRequestVersions(project: number, mrIid: number) {
+    return this.pages<{ id: number; head_commit_sha: string; base_commit_sha: string; start_commit_sha: string }>(
+      this.mrPath(project, mrIid) + '/versions');
+  }
+  async getMergeRequestApprovals(project: number, mrIid: number) {
     try {
-      return await this.json<{ state: string; merge_commit_sha: string | null; sha: string }>(this.mrPath(project, mrIid) + '/merge', 'PUT', { sha });
+      return await this.json<{ approved?: boolean; approved_by?: { user: { id: number; username: string; bot?: boolean } }[] }>(
+        this.mrPath(project, mrIid) + '/approvals');
+    } catch (error) {
+      if (error instanceof GitLabError && [403, 404].includes(error.status)) return null;
+      throw error;
+    }
+  }
+  async listProjectBranches(project: number, limit = 20) {
+    const perPage = Math.min(100, Math.max(0, Math.trunc(limit)));
+    if (!perPage) return [];
+    const branches = await this.json<{ name: string; default?: boolean; protected?: boolean }[]>(this.project(project) + '/repository/branches?per_page=' + perPage);
+    return branches.slice(0, perPage);
+  }
+  async mergeMergeRequest(project: number, mrIid: number, options?: string | {
+    sha?: string; squash?: boolean; should_remove_source_branch?: boolean; squash_commit_message?: string;
+  }) {
+    const body = typeof options === 'string' ? { sha: options } : { ...options,
+      squash_commit_message: options?.squash_commit_message && redactGitUrl(options.squash_commit_message, this.secrets) };
+    try {
+      return await this.json<{ state: string; merge_commit_sha: string | null; squash_commit_sha?: string | null; sha: string }>(this.mrPath(project, mrIid) + '/merge', 'PUT', body);
     } catch (error) {
       if (error instanceof GitLabError && [403, 405].includes(error.status))
-        throw Error('GitLab 未允许本次合并，请检查合并条件和 Bot 的合并权限，或由负责人人工合并。');
+        throw Error('GitLab 未允许本次合并，请检查合并条件和 Bot 的合并权限，或由负责人人工合并。', { cause: error });
       throw error;
     }
   }

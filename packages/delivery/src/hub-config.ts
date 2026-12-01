@@ -1,11 +1,11 @@
-import { resolveSecretRef, type HubCapabilityEntry } from '@detent/core';
+import { isValidUserRef, resolveSecretRef, type HubCapabilityEntry, type HubUsersDocument } from '@detent/core';
 import { z } from 'zod';
-import { ownerSetupHint, type DeliveryConfig } from './config.js';
+import { resolveEnvironmentOwners, type DeliveryConfig } from './config.js';
 import type { JumpServerAuth } from './jumpserver/client.js';
 
 const tier = z.enum(['standard', 'prod']).default('prod');
-const username = z.string().trim().regex(/^@?[\p{L}\p{N}_.-]+$/u).transform(s => s.replace(/^@/, '').toLowerCase());
-const owner = z.union([username, z.array(username).nonempty()]).transform(value => [...new Set([value].flat())]);
+const userRef = z.string().refine(isValidUserRef);
+const owner = z.union([userRef, z.array(userRef).nonempty()]).transform(value => [value].flat());
 export const releaseSettings = z.object({ approver_tier: tier, block_failed_pipeline: z.boolean().optional() });
 const settings = z.object({
   base_url: z.string().trim().url().refine(raw => {
@@ -28,17 +28,27 @@ const settings = z.object({
   block_failed_pipeline: z.boolean().optional(),
 });
 
-export function resolveJumpServerSettings(entry: HubCapabilityEntry, vault: Record<string, string>, fallback: DeliveryConfig, botUsername?: string):
+export function resolveJumpServerSettings(entry: HubCapabilityEntry, vault: Record<string, string>, fallback: DeliveryConfig,
+  { users, botUsername, skipOwnerValidation }: { users?: HubUsersDocument; botUsername?: string; skipOwnerValidation?: boolean } = {}):
   { config: DeliveryConfig; defaultAccount?: string } | { setupHint: string } {
   if (entry.enabled === false) return { setupHint: 'Hub capabilities.json 已禁用此能力' };
   if (!entry.base_url) return { setupHint: '请在 Hub 仓库 capabilities.json 配置 jumpserver.base_url' };
+  if (!skipOwnerValidation && users?.invalid) return { setupHint: users.error ?? '请检查 Hub 仓库 users.json 配置' };
   const parsed = settings.safeParse(entry);
-  if (!parsed.success) return { setupHint: '请检查 Hub capabilities.json 中的 jumpserver 配置' };
+  if (!parsed.success) {
+    const ownerIssue = parsed.error.issues.find(issue => issue.path[0] === 'environments' && issue.path[2] === 'owner');
+    if (ownerIssue) return { setupHint: '环境 ' + ownerIssue.path[1] + ' 的 owner 必须使用 Hub users.json 引用（user:<id>、group:<id>、role:<role>）或 bot' };
+    return { setupHint: '请检查 Hub capabilities.json 中的 jumpserver 配置' };
+  }
   const hub = parsed.data;
-  const environments = hub.environments && Object.fromEntries(Object.entries(hub.environments).map(([name, env]) =>
-    [name, { match: env.match, approverTier: env.approver_tier, owners: env.owner }]));
-  const setupHint = ownerSetupHint(environments, botUsername);
-  if (setupHint) return { setupHint };
+  let environments: DeliveryConfig['environments'];
+  if (!skipOwnerValidation) {
+    const rawEnvironments = hub.environments && Object.fromEntries(Object.entries(hub.environments).map(([name, env]) =>
+      [name, { match: env.match, approverTier: env.approver_tier, ownerRefs: env.owner }]));
+    const resolved = resolveEnvironmentOwners(rawEnvironments, users?.directory ?? { version: 1, users: [], groups: {} }, botUsername);
+    if ('setupHint' in resolved) return resolved;
+    environments = resolved.environments;
+  }
   const missing = new Set<string>();
   function resolve(value: string) {
     const result = resolveSecretRef(value, vault);

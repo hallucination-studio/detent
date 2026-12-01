@@ -110,8 +110,8 @@ Before changing any TypeScript code, check which tier your change belongs to:
 
 ```mermaid
 flowchart LR
-    T1["Tier 1: Hub Repository Files\n(Zero Restart, Instant on Next Turn)\n• agents/<id>/AGENT.md\n• skills/<name>/SKILL.md\n• capabilities.json\n• events.json\n• .gitlab/issue_templates/*.md"]
-    T2["Tier 2: Service Environment\n(Pod Restart Only)\n• DETENT_SECRET_* vault\n• DELIVERY_PROD_APPROVERS\n• JEV_PROVIDER (System One)\n• WATCHDOG_* / MR_MAX_AUTO_FIX_*"]
+    T1["Tier 1: Hub Repository Files\n(Zero Restart, Instant on Next Turn)\n• users.json & workflows/\n• agents/<id>/AGENT.md\n• skills/<name>/SKILL.md\n• capabilities.json & events.json\n• .gitlab/issue_templates/*.md"]
+    T2["Tier 2: Service Environment\n(Pod Restart Only)\n• DETENT_SECRET_* vault\n• OCR_* (optional override)\n• JEV_PROVIDER (System One)\n• WATCHDOG_* / MR_MAX_AUTO_FIX_*"]
     T3["Tier 3: TypeScript Extensions\n(Custom Build)\n• DetentCapabilityPack\n• TurnProfileResolver\n• WebhookExtension\n• onInitSchema / onReady"]
 
     T1 -->|"Need new secret\nor global limit"| T2
@@ -124,11 +124,12 @@ flowchart LR
 | :--- | :--- | :--- |
 | Change tag format, PR checklist, rollout steps, or add a new SOP | Hub `agents/<id>/AGENT.md` | No |
 | Add/remove environments (`dev`, `qa`, `pre`, `prod`) or change `promotion_gate` | Hub `skills/env-topology/SKILL.md` | No |
-| Switch an environment between `@detent-bot` and human owners (`@sre-alice`) | Hub `capabilities.json` (`jumpserver.environments.<env>.owner`) | No |
+| Switch an environment between `bot` and human owners (`user:alice`, `group:sre`) | Hub `capabilities.json` (`jumpserver.environments.<env>.owner`) + `users.json` | No |
 | Customize Ansible/Helm layout, lint commands, or host selection strategy | Hub `skills/ansible-conventions/SKILL.md` or `skills/helm-conventions/SKILL.md` | No |
 | Plug in an internal tool (Harbor, Jira, ArgoCD, PagerDuty) | Hub `capabilities.json` (`type: "mcp"`, `http` or `sse`) + `DETENT_SECRET_*` | Only when adding a new `DETENT_SECRET_*` |
 | Change CI auto-fix / failure alert routing rules | Hub `events.json` | No |
-| Control who can approve production tools when no env `owner` is set | Env `DELIVERY_PROD_APPROVERS` / `DELIVERY_PROD_MIN_ACCESS_LEVEL` | Yes |
+| Customize MR auto-merge branches, approval level, steps, or OCR rules | Hub `workflows/mr/global.json`, `workflows/mr/projects/<path>.json`, `workflows/ocr/global-rule.json` | No |
+| Control who can approve production tools when no env `owner` is set | Hub `users.json` (`roles: ["prod_approver"]`) / fallback env `DELIVERY_PROD_MIN_ACCESS_LEVEL` | No (Hub edit) |
 | Control auto-close behavior (`manual` / `auto` / `approve`) | Hub `agents/<id>/AGENT.md` frontmatter `close_policy` | No |
 
 ### `AGENT.md` Frontmatter Reference

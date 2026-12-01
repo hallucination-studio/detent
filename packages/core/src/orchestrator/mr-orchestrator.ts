@@ -7,17 +7,19 @@ import { PermissionGate, ColdHold } from '../agent/permission-gate.js';
 import { buildMrSystemPrompt, inlinePosition } from '../agent/prompts.js';
 import type { AgentRunner } from '../agent/runner.js';
 import { TranscriptHydrator } from '../agent/transcript-hydrator.js';
-import { isTerminalPipeline, redactGitUrl, type GitLabClient } from '../gitlab/client.js';
+import { isTerminalPipeline, redactGitUrl, type GitLabClient, type LiveMr } from '../gitlab/client.js';
 import { hasBotMention, parseNoteIntent, parseEmojiIntent } from '../gitlab/command-parser.js';
 import { formatUserError, NoteStreamer, renderPlanApprovalCard, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
-import { actionableMr, normalizeGitLabEvent, type EventOf } from '../gitlab/webhook.js';
+import { actionableMr, workflowMrEvent, normalizeGitLabEvent, type EventOf } from '../gitlab/webhook.js';
 import { evaluateEventPolicy, loadHubEventPolicy } from '../router/event-policy.js';
 import { sendEventNotification } from '../router/notifier.js';
 import type { ApprovalRequestRow, IssueSessionRow, NormalizedGitLabEvent, ParsedUserIntent, SessionInboxRow } from '../types.js';
 import { EphemeralSandbox, type TurnSandbox, type WorkspaceGitLab } from '../workspace/ephemeral-sandbox.js';
 import { mrWorkspaceTools, WorkspaceTools } from '../workspace/mcp-tools.js';
+import { loadMrWorkflow, shouldRunMrWorkflow } from '../workflows/mr-workflows.js';
 import { createMrTools } from '../workspace/mr-tools.js';
 import type { SessionOrchestrator } from './session-orchestrator.js';
+import type { MrAutoMerge } from './mr-auto-merge.js';
 import { createMrChannel } from './channel.js';
 import { formatInboxMessages, SessionBusy, StopTurn, TurnRuntime, type Active } from './turn-runtime.js';
 
@@ -28,7 +30,7 @@ type Client = WorkspaceGitLab & Parameters<typeof sendEventNotification>[0] & Pi
 export class MergeRequestOrchestrator extends TurnRuntime {
   private turns = new Set<Promise<void>>();
   constructor(config: AppConfig, repo: DetentRepository, private gitlab: Client, private runner: AgentRunner,
-    private options: { decision?: DecisionClient; onNotify?: DetentExtensions['onNotify'];
+    private options: { autoMerge?: MrAutoMerge; decision?: DecisionClient; onNotify?: DetentExtensions['onNotify'];
       wakeQueuedIssue: SessionOrchestrator['wakeQueuedIssue'];
       runHubEvent: (event: NormalizedGitLabEvent, body: string, label?: string) => Promise<void> }) {
     super(config, repo);
@@ -54,10 +56,30 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     await Promise.all(this.turns);
   }
   async handleMergeRequestEvent(event: EventOf<'merge_request'>, eventId: string = randomUUID()) {
-    if (!actionableMr(event, this.gitlab)) return;
     const a = event.object_attributes;
     const project = a.target_project_id ?? event.project.id;
+    const workflowEvent = workflowMrEvent(event);
+    const hasMemberAccess = event.user.id !== undefined ? await this.gitlab.hasApprovalPermission(project, event.user.id) : false;
+    if (this.options.autoMerge && workflowEvent && hasMemberAccess) {
+      if (workflowEvent === 'recheck') {
+        const latest = await this.repo.getLatestMrWorkflowRun(project, a.iid);
+        if (latest) await this.options.autoMerge.evaluateAndMaybeMerge(project, a.iid, latest.headSha);
+      } else if (['approved', 'approval', 'unapproved', 'unapproval'].includes(a.action)) {
+        await this.options.autoMerge.handleCommand(project, a.iid, {
+          type: a.action.startsWith('un') ? 'REJECT' : 'APPROVE', userId: event.user.id!, username: event.user.username,
+        }, a.last_commit?.id);
+      } else await this.options.autoMerge.handleMrChange(project, a.iid, undefined, workflowEvent === 'retarget');
+    }
+    if (!actionableMr(event, this.gitlab)) return;
     if (a.action === 'close' || a.action === 'merge') {
+      if (a.action === 'merge') {
+        const run = await this.repo.getLatestMrWorkflowRun(project, a.iid);
+        if (run && run.status !== 'MERGED') {
+          const live = await this.gitlab.getMergeRequest(project, a.iid);
+          if (live.state === 'merged' && live.sha === run.headSha)
+            await this.repo.updateMrWorkflowRun(run.id, { status: 'MERGED', mergedSha: live.merge_commit_sha ?? live.squash_commit_sha ?? a.merge_commit_sha ?? live.sha });
+        }
+      }
       const s = await this.repo.getSessionByMr(project, a.iid);
       if (s) {
         await this.stop(s);
@@ -85,9 +107,14 @@ export class MergeRequestOrchestrator extends TurnRuntime {
   async handleMergeRequestNote(event: EventOf<'note'>, eventId = 'note/' + event.object_attributes.id) {
     const a = event.object_attributes;
     const resource = event.merge_request;
-    if (a.noteable_type !== 'MergeRequest' || a.system || (a.action && a.action !== 'create') || !resource) return;
+    if (a.noteable_type !== 'MergeRequest' || !resource) return;
     const project = resource.target_project_id ?? event.project.id;
-    if (!await this.gitlab.hasApprovalPermission(project, event.user.id)) return;
+    if (a.action === 'update' && a.resolved !== undefined && a.discussion_id && resource.state === 'opened') {
+      const run = await this.repo.getLatestMrWorkflowRun(project, resource.iid);
+      if (run) await this.options.autoMerge?.evaluateAndMaybeMerge(project, resource.iid, run.headSha);
+      return;
+    }
+    if (a.system || (a.action && a.action !== 'create') || !await this.gitlab.hasApprovalPermission(project, event.user.id)) return;
     let s = await this.repo.getSessionByMr(project, resource.iid);
     const botUsername = this.gitlab.getBotIdentity()?.username;
     const intent = parseNoteIntent({ userId: event.user.id, username: event.user.username, noteBody: a.note,
@@ -98,6 +125,11 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       return;
     }
     if (resource.state !== 'opened') return;
+    if (['AUTO_MERGE', 'AUTO_MERGE_CANCEL', 'WAIVE_OCR'].includes(intent.type) ||
+        (['APPROVE', 'REJECT'].includes(intent.type) && !(s && await this.repo.getLatestPendingApproval(s.id)))) {
+      await this.options.autoMerge?.handleCommand(project, resource.iid, intent);
+      return;
+    }
     if (intent.type !== 'PROMPT' && intent.type !== 'HELP') {
       if (s && s.status !== 'DONE') {
         if (s.autoFixAttempts) await this.repo.updateSessionState(s.id, { autoFixAttempts: 0 });
@@ -118,7 +150,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     if (intent.type === 'HELP') {
       await createMrChannel(this.gitlab, project, mr.iid, discussion).createNote(
         '把打开的 MR 分配给 Bot，或在讨论串中提及 Bot。移出 Assignee 即可交回人工。\n\n' +
-        '`/plan` 先审方案 · `/status` 查看进度 · `/abort` 中止 · `/reset` 重置 · `/help` 查看指令。审批卡上点 👍 批准或 👎 拒绝。',
+        '`/plan` 先审方案 · `/auto-merge` 开启或 `cancel` 取消自动合并 · `/waive-ocr` 豁免 OCR 误报 · `/status` 查看进度 · `/abort` 中止 · `/reset` 重置 · `/help` 查看指令。审批卡上点 👍 批准或 👎 拒绝。',
       );
       return;
     }
@@ -300,6 +332,16 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       if (sandbox) await host.destroy(sandbox);
     }
   }
+  private async activeWorkflow(mr: LiveMr) {
+    if (!mr.sha || mr.draft) return false;
+    const run = await this.repo.getLatestMrWorkflowRun(mr.target_project_id, mr.iid);
+    if (!run || run.autoMergeOverride === 'disabled' || run.status === 'MERGED') return false;
+    const project = await this.gitlab.getProject(mr.target_project_id);
+    const workflow = await loadMrWorkflow(this.gitlab, this.config.gitlabHubProjectId, this.config.gitlabHubDefaultBranch, project.path_with_namespace);
+    return shouldRunMrWorkflow({ ...workflow, draft: false, labels: mr.labels ?? [], override: run.autoMergeOverride,
+      sourceBranch: mr.source_branch, targetBranch: mr.target_branch }).run;
+  }
+
   async handlePipelineEvent(event: EventOf<'pipeline'>, eventId = 'pipeline/' + event.object_attributes.id) {
     const p = event.object_attributes;
     const project = event.merge_request?.target_project_id ?? event.project.id;
@@ -328,6 +370,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       for (const { iid } of matches) {
         const s = await this.repo.getSessionByMr(project, iid);
         if (s?.autoFixAttempts && (s.lastFailedPipelineId ?? 0) <= p.id) await this.repo.updateSessionState(s.id, { autoFixAttempts: 0 });
+        await this.options.autoMerge?.onPipelineSuccess(project, iid, p.sha);
       }
       return;
     }
@@ -345,7 +388,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       };
       const { rule, action } = await evaluateEventPolicy(policy, context, options);
       const assigned = mr?.assignees?.some(a => this.gitlab.isBotUser(a.id, a.username));
-      const route = rule ? action : assigned ? 'run' : 'ignore';
+      const route = rule ? action : assigned || (mr && await this.activeWorkflow(mr)) ? 'run' : 'ignore';
       const resource = mr?.web_url ?? `${event.project.path_with_namespace ?? project}@${p.ref}`;
       let body = redactGitUrl([`Pipeline #${p.id} failed · ${resource}`, p.url].filter(Boolean).join('\n'), this.secrets);
       if (route === 'notify') {

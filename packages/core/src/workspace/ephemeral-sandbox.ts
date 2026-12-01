@@ -27,7 +27,7 @@ export type WorkspaceGitLab = Pick<
   | 'getJobTrace'
 > & Partial<Pick<GitLabClient, 'getBotIdentity' | 'getMergeRequest' | 'listMergeRequestDiffs' | 'mergeMergeRequest' | 'createIssueNote'>>;
 
-export function git(args: string[], cwd: string, home: string, input = '', auth?: URL): Promise<string> {
+export function git(args: string[], cwd: string, home: string, input = '', auth?: URL, signal?: AbortSignal): Promise<string> {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: home,
@@ -47,6 +47,7 @@ export function git(args: string[], cwd: string, home: string, input = '', auth?
       'Authorization: Basic ' + Buffer.from('oauth2:' + decodeURIComponent(auth.password)).toString('base64');
   }
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) { reject(signal.reason); return; }
     const child = spawn(
       'git',
       [
@@ -58,25 +59,40 @@ export function git(args: string[], cwd: string, home: string, input = '', auth?
         'http.followRedirects=false',
         ...args,
       ],
-      { cwd, env, stdio: 'pipe' },
+      { cwd, env, stdio: 'pipe', detached: true },
     );
     const chunks: Buffer[] = [];
     let size = 0,
-      stderr = '';
+      stderr = '',
+      aborted: unknown;
+    const stop = (reason: unknown) => {
+      if (aborted !== undefined) return;
+      aborted = reason;
+      if (child.pid) {
+        try { process.kill(-child.pid, 'SIGKILL'); }
+        catch (cause) { if ((cause as NodeJS.ErrnoException).code !== 'ESRCH') child.kill('SIGKILL'); }
+      }
+    };
+    const onAbort = () => stop(signal!.reason ?? Error('git aborted'));
+    signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.on('data', (chunk: Buffer) => {
       size += chunk.length;
-      if (size > 16_000_000) child.kill();
+      if (size > 16_000_000) stop(Error('git output exceeded limit'));
       else chunks.push(chunk);
     });
     child.stderr.on('data', (chunk: Buffer) => {
       stderr = (stderr + chunk.toString()).slice(-2048);
     });
-    child.on('error', reject);
-    child.on('close', (code) =>
-      code === 0
-        ? resolve(Buffer.concat(chunks).toString())
-        : reject(Error('git ' + args[0] + ' failed: ' + redactGitUrl(stderr))),
-    );
+    child.on('error', error => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(error);
+    });
+    child.on('close', (code) => {
+      signal?.removeEventListener('abort', onAbort);
+      if (aborted !== undefined) reject(aborted);
+      else if (code === 0) resolve(Buffer.concat(chunks).toString());
+      else reject(Error('git ' + args[0] + ' failed: ' + redactGitUrl(stderr)));
+    });
     child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
@@ -101,11 +117,11 @@ export class EphemeralSandbox {
     if (existing && (await fs.realpath(dir)) !== dir) throw Error('Invalid worktree path');
     return dir;
   }
-  remote(s: TurnSandbox, cwd: string, url: string, args: string[]) {
+  remote(s: TurnSandbox, cwd: string, url: string, args: string[], signal?: AbortSignal) {
     const auth = new URL(this.gitlab.buildAuthenticatedCloneUrl(url));
-    return git(args, cwd, s.agentHome, '', auth);
+    return git(args, cwd, s.agentHome, '', auth, signal);
   }
-  async clone(s: TurnSandbox, url: string, branch: string, dir: string) {
+  async clone(s: TurnSandbox, url: string, branch: string, dir: string, signal?: AbortSignal) {
     await git(['check-ref-format', '--branch', branch], s.workspaceRoot, s.agentHome);
     await this.remote(s, s.workspaceRoot, url, [
       'clone',
@@ -116,7 +132,7 @@ export class EphemeralSandbox {
       '--',
       url,
       dir,
-    ]);
+    ], signal);
   }
   async ensureMrWorktree(s: TurnSandbox, sessionId: string, mr: { sourceProjectId: number; sourceBranch: string; targetBranch: string }) {
     return this.checkout(s, sessionId, mr.sourceProjectId, mr.sourceBranch, mr.targetBranch, true);

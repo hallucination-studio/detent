@@ -131,10 +131,10 @@ close_policy: approve   # Posts a Closure Approval Card instead of auto-closing
 close_policy: manual    # Never closes automatically; human closes manually
 ```
 
-### 4.4 Enforce Production Approval When No Per-Env `owner` Is Configured *(Server Env)*
+### 4.4 Enforce Production Approval When No Per-Env `owner` Is Configured *(Hub `users.json` + Fallback)*
 If an environment omits `owner` in `capabilities.json`:
-- Set `DELIVERY_PROD_APPROVERS=alice,bob` to whitelist specific GitLab usernames (they must also satisfy `GITLAB_MIN_ACCESS_LEVEL`).
-- Or leave `DELIVERY_PROD_APPROVERS` empty and control access via `DELIVERY_PROD_MIN_ACCESS_LEVEL` (default `40` / Maintainer).
+- Assign the `prod_approver` role to active users in Hub `users.json` (they must also satisfy `GITLAB_MIN_ACCESS_LEVEL`).
+- If Hub `users.json` defines no active `prod_approver`, Detent falls back to `DELIVERY_PROD_MIN_ACCESS_LEVEL` (default `40` / Maintainer).
 
 ### 4.5 Enforce Config Repo Review Rules in GitLab *(Target Repo Edit)*
 Add `.gitlab/CODEOWNERS` in your Helm/Ansible repository to bind `values-prod.yaml` or `inventories/prod/` to your SRE group so GitLab itself blocks unauthorized merges before Detent ever sees a merge webhook.

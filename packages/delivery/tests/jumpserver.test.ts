@@ -35,7 +35,7 @@ const asTool = (name: string) => 'mcp__detent__jms_' + name;
 
 it('validates role-specific configuration and parses list, timeout and pipeline settings', () => {
   expect(loadDeliveryConfig({})).toMatchObject({
-    enableReleaseTools: true, prodApprovers: [], prodMinAccessLevel: 40, jumpserverTimeoutMs: 60000, deliveryJobPollIntervalMs: 3000, blockedAssets: [], blockFailedPipeline: true,
+    enableReleaseTools: true, prodMinAccessLevel: 40, jumpserverTimeoutMs: 60000, deliveryJobPollIntervalMs: 3000, blockedAssets: [], blockFailedPipeline: true,
     kokoPort: 2222, blockedCommands: expect.arrayContaining(['rm', '/etc/shadow']),
   });
   expect(loadDeliveryConfig({ ...env, JUMPSERVER_TIMEOUT_MS: '4500', JUMPSERVER_READONLY_ACCOUNT: 'audit',

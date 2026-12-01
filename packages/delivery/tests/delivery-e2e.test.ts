@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, cp, readFile, mkdir, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { createDetentApp, createWebhookApp, SessionOrchestrator } from '@detent/core';
+import { createDetentApp, createWebhookApp, loadHubUsers, SessionOrchestrator } from '@detent/core';
 import type { TurnInput } from '../../core/src/agent/runner.js';
 import { transcriptPath } from '../../core/src/agent/transcript-hydrator.js';
 import { dispatchWebhook } from '../../core/src/gitlab/webhook.js';
@@ -16,7 +16,7 @@ import {
 } from '../src/index.js';
 import { resolveJumpServerSettings } from '../src/hub-config.js';
 import { createJumpServerCapability } from '../src/jumpserver/tools.js';
-import { deliveryFixture, developer, hub, issue, maintainer, opened } from './delivery-fixture.js';
+import { deliveryFixture, developer, hub, hubUsers, issue, maintainer, opened } from './delivery-fixture.js';
 
 vi.mock('@detent/core', async original => {
   const core = await original<typeof import('@detent/core')>();
@@ -127,8 +127,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
       expect(await gate.invokeExtension('mcp__detent__jms_shell', inspect)).toMatchObject({ outputSummary: 'active' });
       return finalReport;
     });
-  const listProjectApprovers = vi.fn().mockResolvedValue(['bot', maintainer.username]);
-  const orchestrator = new SessionOrchestrator(config, repo, { ...gitlab, listProjectApprovers }, checkpointed(run), {
+  const orchestrator = new SessionOrchestrator(config, repo, gitlab, checkpointed(run), {
     capabilities: [{ name: 'jumpserver', enabled: true, tools: createJumpServerTools({ client, config: deliveryConfig, tracker }) }],
     resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
     renderStatusExtra: async s => formatDeliveryExecutionsStatus(await tracker.listSessionExecutions(s.id)),
@@ -166,10 +165,10 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
   const approval = (await repo.getLatestPendingApproval(session.id))!;
   const card = notes[approval.gitlabNoteId! - 1];
   for (const value of ['生产变更执行审批', job.commit_sha, mrUrl, playbook, 'web01']) expect(card).toContain(value);
-  expect(card).toContain('请Hub 仓库 `org/project1`（或其父群组）的 Maintainer 及以上成员（@sre）');
-  expect(listProjectApprovers).toHaveBeenCalledExactlyOnceWith(hub.id, 40);
+  expect(card).toContain('生产审批人（Hub users.json 的 prod_approver 角色：@sre');
   await approve(approval.gitlabNoteId!, developer);
-  await vi.waitFor(() => expect(gitlab.hasApprovalPermission).toHaveBeenCalledWith(hub.id, developer.id, 40));
+  await queue.drain();
+  expect(notes.at(-1)).toMatch(/@dev 无权审批.*users.json.*prod_approver.*@sre/);
   expect((await repo.getApproval(approval.id))?.status).toBe('PENDING');
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
   await approve(approval.gitlabNoteId!, maintainer);
@@ -385,22 +384,31 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   expect(await readdir(config.ephemeralRoot)).toEqual([]);
 }, 30000);
 
-it('normalizes owners and rejects the authenticated Bot on production names or tiers', async () => {
-  const deliveryConfig = loadDeliveryConfig({});
+it('resolves active owners through Hub refs and blocks invalid or production Bot assignments', async () => {
+  const config = loadDeliveryConfig({});
+  const users = await loadHubUsers({ getRepositoryFile: async () => JSON.stringify(hubUsers) }, 1, 'main');
   const parse = (name: string, tier: string, owner: string | string[]) => resolveJumpServerSettings({
     type: 'jumpserver', base_url: 'https://jms.test', auth: { token: 'token' },
     environments: { [name]: { match: ['web01'], approver_tier: tier, owner } },
-  }, {}, deliveryConfig, 'ci-user');
-  expect(parse('pre', 'standard', ['@Alice', 'alice', '@BoB'])).toMatchObject({ config: { environments: { pre: { owners: ['alice', 'bob'] } } } });
-  for (const [name, tier, owner] of [['PRODUCTION', 'standard', '@ci-user'], ['pre', 'prod', '@Bot'], ['prod', 'standard', '@detent-bot']])
-    expect(parse(name, tier, owner)).toEqual({ setupHint: '生产环境严禁将 Bot 配置为环境负责人' });
+  }, {}, config, { users });
+  const refs = ['user:ops', 'group:team', 'role:prod_approver', 'bot'];
+  expect(parse('pre', 'standard', refs)).toMatchObject({ config: { environments: {
+    pre: { ownerRefs: refs, owners: ['sre', 'dev'], ownerBot: true },
+  } } });
+  expect(parse('pre', 'standard', 'role:prod_approver')).toMatchObject({ config: { environments: {
+    pre: { owners: ['sre'], ownerBot: false },
+  } } });
+  for (const invalid of ['@sre', 'sre', []]) expect(parse('pre', 'standard', invalid)).toHaveProperty('setupHint');
+  expect(parse('pre', 'standard', 'user:absent')).toEqual({ setupHint: expect.stringMatching(/users.json.*user:absent/) });
+  for (const [name, tier] of [['PRODUCTION', 'standard'], ['staging', 'prod']])
+    expect(parse(name, tier, ['user:ops', 'bot'])).toEqual({ setupHint: '生产环境严禁将 Bot 配置为环境负责人' });
 });
 
 it('binds the Bot merge to the reviewed SHA and submits the approved job once from the original card', async () => {
   const { gitlab, notes, repo, config, deliveryConfig, client } = await deliveryFixture(['delivery::env-change']);
   const { tracker, rows } = auditFixture();
   const bot = { id: 90, username: 'ci-user', name: 'CI' };
-  deliveryConfig.environments = { pre: { match: ['web01'], approverTier: 'standard', owners: [bot.username] } };
+  deliveryConfig.environments = { pre: { match: ['web01'], approverTier: 'standard', ownerRefs: ['bot'] } };
   const sha = 'a'.repeat(40), merged = 'b'.repeat(40);
   const mr = { iid: 5, title: 'release', state: 'opened' as const, source_branch: 'release', target_branch: 'main',
     web_url: 'https://git.test/app/-/merge_requests/5', source_project_id: 2, target_project_id: 2, description: 'pre configuration', sha };
@@ -443,7 +451,7 @@ it('binds the Bot merge to the reviewed SHA and submits the approved job once fr
 it('keeps the named owner card pending for another Maintainer and for an owner with out-of-scope assets', async () => {
   const { gitlab, repo, config, deliveryConfig, client, notes } = await deliveryFixture(['delivery::env-change']);
   const session = await repo.getOrCreateSession(1, issue.iid, issue.title);
-  deliveryConfig.environments = { prod: { match: ['web01'], approverTier: 'prod', owners: ['dev'] } };
+  deliveryConfig.environments = { prod: { match: ['web01'], approverTier: 'prod', ownerRefs: ['group:team'] } };
   client.getAsset = async id => ({ id, name: id, address: 'host' });
   const pack = createJumpServerCapability('jumpserver', { client, config: deliveryConfig });
   const resolver = createDeliveryTurnProfileResolver(deliveryConfig);

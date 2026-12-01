@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "users": [
+    {
+      "id": "platform-lead",
+      "display_name": "平台负责人",
+      "active": true,
+      "roles": ["prod_approver", "mr_approver"],
+      "gitlab": {
+        "username": "platform-lead"
+      },
+      "channels": {
+        "email": "platform-lead@example.com"
+      }
+    }
+  ],
+  "groups": {
+    "sre": ["platform-lead"],
+    "reviewers": ["platform-lead"]
+  }
+}

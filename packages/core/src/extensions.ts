@@ -152,4 +152,12 @@ export interface DetentExtensions {
   resolveTurnProfile?: TurnProfileResolver;
   hooks?: SessionLifecycleHooks;
   matchWebhookEvent?: WebhookExtension;
+  canAutoMergeMr?(params: {
+    projectId: number;
+    projectPath: string;
+    mrIid: number;
+    sourceBranch: string;
+    targetBranch: string;
+    diffs: readonly { old_path: string; new_path: string }[];
+  }): Promise<{ ok: true } | { ok: false; reason: string }>;
 }

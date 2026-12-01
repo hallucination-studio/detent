@@ -32,13 +32,20 @@ export function parseNoteIntent({
   noteBody,
   sessionStatus,
   botUsername,
+  mergeRequest = true,
   ...actor
-}: Actor & { noteBody: string; sessionStatus: SessionStatus; botUsername?: string }): ParsedUserIntent {
+}: Actor & { noteBody: string; sessionStatus: SessionStatus; botUsername?: string; mergeRequest?: boolean }): ParsedUserIntent {
   const original = noteBody.trim();
   const prefix = original.match(/^@[^\s]+(?=\s)/)?.[0];
   const body = prefix && stripBotMention(prefix, botUsername) === ''
     ? original.slice(prefix.length).trimStart() : original;
   if (/^\/help$/i.test(body) || (body !== original && /^(help|帮助)$/i.test(body))) return { ...actor, type: 'HELP' };
+  if (mergeRequest) {
+    if (/^\/auto-merge$/i.test(body)) return { ...actor, type: 'AUTO_MERGE' };
+    if (/^\/auto-merge\s+(cancel|off)$/i.test(body)) return { ...actor, type: 'AUTO_MERGE_CANCEL' };
+    const waiver = /^\/waive-ocr(?:\s+([\s\S]+))?$/i.exec(body);
+    if (waiver) return { ...actor, type: 'WAIVE_OCR', comment: waiver[1] };
+  }
   const match = /^\/(approve|reject|plan|abort|reset|status)(?:\s+([\s\S]+))?$/i.exec(body);
   if (match) {
     const type = commands[match[1].toLowerCase() as keyof typeof commands];

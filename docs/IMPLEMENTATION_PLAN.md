@@ -137,7 +137,7 @@ ALTER TABLE session_merge_requests
 1. `npm run check`（全量 `tsc` + `knip` + `packages/core` 与 `packages/delivery` 全量单测与 6 阶段 E2E）100% 通过。
 2. 推送前严格按 [`AGENTS.md`](../AGENTS.md) 执行本地 `ocr review` 审查，确认无 Critical / High / 合理 Medium 问题，且 `packages/core` 零业务污染。
 
-**Stage 4 已实现。** 运行 `npm run start:delivery` 启动构建后的入口，或用 `npm run dev:delivery` 开发。显式标签限定本轮 SOP，无标签工单使用统一工程会话。生产审批按 `DELIVERY_PROD_APPROVERS` 名单与项目成员资格校验；无名单时使用 `DELIVERY_PROD_MIN_ACCESS_LEVEL`（默认 40）。[环境示例](../.env.example) 列出全部 JumpServer 与 Delivery 配置。
+**Stage 4 已实现。** 运行 `npm run start:delivery` 启动构建后的入口，或用 `npm run dev:delivery` 开发。显式标签限定本轮 SOP，无标签工单使用统一工程会话。生产审批自 Stage 20 起统一由 Hub `users.json` 的 `prod_approver` 角色与项目成员资格校验（已移除 `DELIVERY_PROD_APPROVERS`）；未配置活跃 `prod_approver` 时回退使用 `DELIVERY_PROD_MIN_ACCESS_LEVEL`（默认 40）。[环境示例](../.env.example) 列出全部 JumpServer 与 Delivery 配置。
 
 审计仓储使用同一 MySQL 池记录角色、目标资产、MR、SHA、审批单、任务与结果，`/status` 同时展示 MR 与执行审计。Delivery 包内的六阶段集成测试通过 HTTP Webhook、临时 Git 仓库与受控外部服务替身验证审批、硬拦截、同一会话恢复、任务验收和沙箱清理。另有共享池建表、只读角色、生产权限与审计仓储测试。
 
@@ -242,3 +242,9 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 - 验证相同连接配置复用 HTTP 客户端，轮换凭证后使用新客户端。多资产巡检并行查询授权账号，按账号分组执行。
 - 逐项验收五个 GitLab 模板、欢迎工单、状态色、模型工具中文说明、审批角色及原卡结果。抽检真实工作评论的相对路径、脱敏结果、审批指向与中断终态。保留状态查询所需的工作树和流水线链接。
 - 依次运行真实栈启停和 SOP1–SOP11，逐场景记录前后耗时。SOP3 同时核对第一条 MR 的数据库合并状态、工作树归档、Hub 评论 ID、消息游标及第二条 MR 最终关单。
+
+## Stage 20 · MR 开发自动化（Auto-Merge + OCR）与 Hub 用户目录重构
+
+- **Hub 用户目录（`@detent/core` + `@detent/delivery` Breaking Refactor）**：在 Hub 根目录引入 `users.json`（稳定 `id`、`gitlab.username`、可扩展 `channels`、禁止存 GitLab 数字 ID），并纳入 Hub 写保护；彻底移除 `DELIVERY_PROD_APPROVERS` 与 `capabilities.json` 的裸 `@username`，统一采用 `user:`/`group:`/`role:`/`bot` 引用。
+- **MR 工作流与原生 OCR（`@detent/core`）**：引入 `workflows/mr/global.json`、`workflows/mr/projects/<group>/<repo>.json`、`workflows/ocr/global-rule.json` 与 `mr_workflow_runs` MySQL 表；MR 与 GitLab CI 并行触发原生 `ocr review`（三层规则追加叠加、隔离 `HOME`、fail-closed）及可选自定义步骤；CI 工程失败走源分支有界修复，OCR 业务逻辑问题阻塞并通知人工修复；全部门禁与 `canAutoMergeMr` 生产路径守卫通过后统一重写 MR 描述（保留 Issue 链接与折叠原文）并执行 SHA 绑定 Squash 合并及删源分支。
+- **Onboarding 引导与模板**：`detent_check_project_onboarding` 增加分支预览、CI 与 OCR 规则探测；更新 `agents/onboarding/AGENT.md`、`skills/mr-auto-merge/SKILL.md`、`Dockerfile`（内置 `@alibaba-group/open-code-review`）与架构活文档，完整方案见 [MR_AUTOMERGE_PLAN.md](MR_AUTOMERGE_PLAN.md)。

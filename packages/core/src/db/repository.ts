@@ -1,10 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { logError } from '../gitlab/redact.js';
 import type { Pool, PoolConnection, RowDataPacket, ResultSetHeader } from 'mysql2/promise';
 import type {
   ApprovalRequestRow,
   ApprovalStatus,
   ApprovalType,
   IssueSessionRow,
+  MrWorkflowRunRow,
   SessionKind,
   SessionInboxRow,
   SessionMergeRequestRow,
@@ -35,7 +37,15 @@ export interface WatchResolution {
   inbox?: (watch: SessionPipelineWatchRow) => InboxInput;
 }
 
+export type MrRunInput = Pick<MrWorkflowRunRow, 'targetProjectId' | 'mrIid' | 'headSha'> &
+  Partial<Pick<MrWorkflowRunRow, 'autoMergeOverride'>>;
+export type MrRunPatch = Partial<Omit<NewRow<MrWorkflowRunRow>, 'targetProjectId' | 'mrIid' | 'headSha'>>;
+
 export interface DetentRepository {
+  upsertMrWorkflowRun(input: MrRunInput): Promise<MrWorkflowRunRow>;
+  getLatestMrWorkflowRun(project: number, iid: number): Promise<MrWorkflowRunRow | null>;
+  getMrWorkflowRunBySha(project: number, iid: number, sha: string): Promise<MrWorkflowRunRow | null>;
+  updateMrWorkflowRun(id: string, patch: MrRunPatch): Promise<void>;
   createPipelineWatch(sessionId: string, projectId: number, pipelineId: number | null, refName: string | null): Promise<string>;
   listSessionPipelineWatches(sessionId: string): Promise<SessionPipelineWatchRow[]>;
   resolveMatchingPipelineWatches(projectId: number, pipelineId: number, refName: string, options?: WatchResolution): Promise<SessionPipelineWatchRow[]>;
@@ -99,6 +109,45 @@ const columns = (obj: object) =>
   Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined).map(([k, v]) => [snake(k), v]));
 export class MySqlDetentRepository implements DetentRepository {
   constructor(private pool: Pool) {}
+  private async workflowRun(where: string, args: unknown[], cx: Pool | PoolConnection = this.pool) {
+    const [row] = await this.rows<MrWorkflowRunRow>('mr_workflow_runs', where, args, cx);
+    if (!row) return null;
+    if (typeof row.blockingDiscussionIds === 'string') row.blockingDiscussionIds = JSON.parse(row.blockingDiscussionIds);
+    return row;
+  }
+  getLatestMrWorkflowRun(project: number, iid: number) {
+    return this.workflowRun("target_project_id=? AND mr_iid=? ORDER BY (status='SUPERSEDED'), updated_at DESC, created_at DESC LIMIT 1",
+      [project, iid]);
+  }
+  getMrWorkflowRunBySha(project: number, iid: number, sha: string) {
+    return this.workflowRun('target_project_id=? AND mr_iid=? AND head_sha=?', [project, iid, sha]);
+  }
+  async upsertMrWorkflowRun({ targetProjectId, mrIid, headSha, autoMergeOverride }: MrRunInput) {
+    // Concurrent first inserts can deadlock on the same empty InnoDB index range.
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.transaction(async cx => {
+          const key = [targetProjectId, mrIid, headSha];
+          await cx.query(`UPDATE mr_workflow_runs SET status='SUPERSEDED' WHERE target_project_id=? AND mr_iid=?
+            AND head_sha<>? AND status IN ('PENDING','RUNNING','BLOCKED','READY')`, key);
+          await cx.query(`INSERT INTO mr_workflow_runs(id,target_project_id,mr_iid,head_sha,auto_merge_override,blocking_discussion_ids)
+            VALUES(?,?,?,?,?,JSON_ARRAY()) ON DUPLICATE KEY UPDATE
+            approved_by=IF(status='SUPERSEDED',NULL,approved_by), ocr_waived_by=IF(status='SUPERSEDED',NULL,ocr_waived_by),
+            status=IF(status='SUPERSEDED','PENDING',status)` + (autoMergeOverride === undefined ? '' : ', auto_merge_override=?'),
+            [randomUUID(), ...key, autoMergeOverride ?? null, ...(autoMergeOverride === undefined ? [] : [autoMergeOverride])]);
+          return (await this.workflowRun('target_project_id=? AND mr_iid=? AND head_sha=?', key, cx))!;
+        });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ER_LOCK_DEADLOCK' || attempt >= 3) throw error;
+        logError('mr-workflow-upsert', error);
+      }
+    }
+  }
+  async updateMrWorkflowRun(id: string, patch: MrRunPatch) {
+    const data = columns({ ...patch, blockingDiscussionIds: JSON.stringify(patch.blockingDiscussionIds) });
+    if (Object.keys(data).length)
+      await this.change("UPDATE mr_workflow_runs SET ? WHERE id=? AND status NOT IN ('SUPERSEDED','MERGED')", [data, id]);
+  }
   async requestStop(id: string, owner: string) {
     await this.change('UPDATE issue_sessions SET stop_requested=TRUE WHERE id=? AND locked_by_pod=? AND lock_expires_at>NOW(3)', [
       id,

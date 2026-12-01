@@ -1,0 +1,17 @@
+{
+  "rules": [
+    {
+      "path": "**/*",
+      "merge_system_rule": true,
+      "rule": "全局代码审查基线：\n1. 严禁硬编码密钥、Token 或生产凭证。\n2. 严禁静默吞错（空 catch 块或忽略关键失败状态）。\n3. 外部网络与子进程调用必须具备超时保护与资源清理。"
+    }
+  ],
+  "excludes": [
+    "**/dist/**",
+    "**/build/**",
+    "**/vendor/**",
+    "**/*.min.js",
+    "**/package-lock.json",
+    "**/pnpm-lock.yaml"
+  ]
+}

@@ -1,5 +1,17 @@
 export { loadHubCapabilities, resolveSecretRef, resolveSecretTemplate, resolveHubMcpCapabilities,
   type HubCapabilitiesDocument, type HubCapabilityEntry } from './workflows/hub-capabilities.js';
+export {
+  findHubUserByGitLabUsername, formatUserMentions, hasHubUserRole, isValidUserRef, listActiveUsersByRole,
+  loadHubUsers, parseHubUsersJson, resolveUserRefs,
+  type HubUser, type HubUsersDirectory, type HubUsersDocument, type ResolvedUserRefs,
+} from './workflows/hub-users.js';
+export {
+  DEFAULT_MR_WORKFLOW, loadMrWorkflow, matchGlob, shouldRunMrWorkflow,
+  type MrWorkflowConfig, type MrWorkflowStep, type OcrRuleEntry, type OcrSeverity,
+} from './workflows/mr-workflows.js';
+export {
+  composeOcrRules, loadHubGlobalOcrRules, loadHubProjectOcrRules, readRepoOcrRules, runOcrReview,
+} from './workflows/ocr-runner.js';
 export { createDetentApp } from './app.js';
 export type { AgentRunner, TurnInput } from './agent/runner.js';
 export { ColdHold, ToolDenied, type PermissionDecision } from './agent/permission-gate.js';

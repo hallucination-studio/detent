@@ -10,6 +10,15 @@ export const hub = { id: 1 };
 export const issue = { id: 1088, iid: 88, title: 'Reload nginx', description: 'Verify web01', state: 'opened' as const, action: 'open' };
 export const developer = { id: 7, username: 'dev' };
 export const maintainer = { id: 8, username: 'sre' };
+export const hubUsers = {
+  version: 1,
+  users: [
+    { id: 'ops', roles: ['prod_approver'], gitlab: { username: maintainer.username } },
+    { id: 'engineer', gitlab: { username: developer.username } },
+    { id: 'retired', active: false, roles: ['prod_approver'], gitlab: { username: 'former' } },
+  ],
+  groups: { team: ['engineer', 'retired'] },
+};
 export const opened = { object_kind: 'issue' as const, project: hub, user: developer, object_attributes: issue };
 
 export async function deliveryFixture(labels: string[]) {
@@ -22,7 +31,7 @@ export async function deliveryFixture(labels: string[]) {
     ...await bareProjects(root), isBotUser: () => false,
     listRepositoryTree: async (_project: number, dir: string) => dir === 'agents' ? ['audit', 'env-change', 'release'].map(id =>
       ({ id, name: 'AGENT.md', type: 'blob' as const, path: 'agents/' + id + '/AGENT.md' })) : [],
-    getRepositoryFile: async (_project: number, file: string) => file === 'capabilities.json' ? null :
+    getRepositoryFile: async (_project: number, file: string) => file === 'users.json' ? JSON.stringify(hubUsers) : file === 'capabilities.json' ? null :
       readFile(new URL('../../../examples/hub-workspace/' + file, import.meta.url), 'utf8'),
     getIssue: vi.fn(async (_project: number, _iid: number) => ({ ...issue, labels })),
     hasApprovalPermission: vi.fn(async (_project: number, user: number, minimum = 30) =>

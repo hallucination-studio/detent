@@ -68,7 +68,7 @@ export function configuredSecrets(config: AppConfig) {
     liveConfigs.add(new WeakRef(config));
     for (const ref of liveConfigs) if (!ref.deref()) liveConfigs.delete(ref);
   }
-  return [...new Set([config.mysqlPassword, config.jevApiKey, config.gitlabToken, config.agentApiKey, config.gitlabWebhookSecret,
+  return [...new Set([config.mysqlPassword, config.ocrApiKey, config.jevApiKey, config.gitlabToken, config.agentApiKey, config.gitlabWebhookSecret,
     ...Object.values(config.secrets ?? {}), ...(config.additionalSecrets ?? [])].filter((s): s is string => !!s))].sort((a, b) => b.length - a.length);
 }
 

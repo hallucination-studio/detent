@@ -33,7 +33,9 @@ ENV NODE_ENV=production
 RUN apt-get update \
     && apt-get install -y --no-install-recommends git ca-certificates yamllint \
     && rm -rf /var/lib/apt/lists/*
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+RUN npm ci --omit=dev --ignore-scripts \
+    && npm install -g @alibaba-group/open-code-review@1 \
+    && npm cache clean --force
 COPY --from=helm /usr/local/bin/helm /usr/local/bin/helm
 COPY --from=builder /app/packages/core/dist packages/core/dist
 COPY --from=builder /app/packages/claude-code-bridge/dist packages/claude-code-bridge/dist

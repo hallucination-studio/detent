@@ -146,7 +146,31 @@ export interface ApprovalRequestRow {
   decidedAt: Date | null;
 }
 
+export interface MrWorkflowRunRow {
+  id: string;
+  targetProjectId: number;
+  mrIid: number;
+  headSha: string;
+  status: 'PENDING' | 'RUNNING' | 'BLOCKED' | 'READY' | 'MERGED' | 'SUPERSEDED' | 'FAILED';
+  autoMergeOverride: 'enabled' | 'disabled' | null;
+  ocrStatus: 'PENDING' | 'SKIPPED' | 'PASSED' | 'BLOCKED' | 'WAIVED' | 'ERROR';
+  ocrSummary: string | null;
+  ocrBlockingCount: number;
+  ocrWaivedBy: string | null;
+  stepsStatus: 'PENDING' | 'SKIPPED' | 'PASSED' | 'FAILED';
+  stepsSummary: string | null;
+  summaryNoteId: number | null;
+  blockingDiscussionIds: string[];
+  approvedBy: string | null;
+  mergedSha: string | null;
+  createdAt: Date;
+  updatedAt: Date;
+}
+
 export type ParsedIntentType =
+  | 'AUTO_MERGE'
+  | 'AUTO_MERGE_CANCEL'
+  | 'WAIVE_OCR'
   | 'APPROVE'
   | 'REJECT'
   | 'PLAN'

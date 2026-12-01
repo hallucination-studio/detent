@@ -1,10 +1,12 @@
 import { z } from 'zod';
 import { defineExtensionTool, type DetentCapabilityPack } from '../extensions.js';
 import { GitLabError, type GitLabClient } from '../gitlab/client.js';
+import { logError } from '../gitlab/redact.js';
 import { escapeTableCell, renderApprovalCard } from '../gitlab/note-streamer.js';
 
 interface TargetProject { id: number; path_with_namespace: string; default_branch?: string; web_url?: string }
-export interface OnboardingGitLab extends Pick<GitLabClient, 'getProjectMemberAccess' | 'getGroupMemberAccess' | 'createProject' | 'listProjectHooks' | 'upsertProjectHook'> {
+export interface OnboardingGitLab extends Pick<GitLabClient, 'getProjectMemberAccess' | 'getGroupMemberAccess' | 'createProject' | 'listProjectHooks' | 'upsertProjectHook'>,
+  Partial<Pick<GitLabClient, 'listProjectBranches' | 'getRepositoryFile'>> {
   getProject(ref: number | string): Promise<TargetProject>;
   getGroup(ref: number | string): Promise<{ id: number; full_path?: string }>;
   listGroupProjects(id: number): Promise<TargetProject[]>;
@@ -50,7 +52,7 @@ export function createGitLabOnboardingTools({ gitlab, publicUrl, webhookSecret, 
         if (error instanceof GitLabError && error.status === 403) return null;
         throw error;
       });
-      rows.push({ projectId: p.id, path: p.path_with_namespace, botAccessLevel, canManageWebhooks: (botAccessLevel ?? 0) >= 40 });
+      rows.push({ projectId: p.id, path: p.path_with_namespace, defaultBranch: p.default_branch, botAccessLevel, canManageWebhooks: (botAccessLevel ?? 0) >= 40 });
     }
     return { rows, grant };
   }
@@ -93,16 +95,34 @@ export function createGitLabOnboardingTools({ gitlab, publicUrl, webhookSecret, 
       policy: 'readonly', schema,
       async execute(input) {
         const { rows, grant } = await inspect(input);
-        const projects = [];
-        for (const row of rows) {
-          // GitLab hides project hooks below Maintainer. Do not request a privileged endpoint for those members.
-          const hook = row.canManageWebhooks && (await gitlab.listProjectHooks(row.projectId)).find(h => h.url === webhookUrl);
-          const missingEvents = eventNames.filter(key => !hook || !hook[key]);
+        async function preview<T>(request: Promise<T> | undefined) {
+          try {
+            return await request;
+          } catch (error) {
+            if (!(error instanceof GitLabError && error.status === 403)) throw error;
+            logError('onboarding-preview', error);
+            return undefined;
+          }
+        }
+        const inspectRow = async (row: typeof rows[number]) => {
+          const filePresent = (file: string) => row.defaultBranch
+            ? preview(gitlab.getRepositoryFile?.(row.projectId, file, row.defaultBranch)).then(content => content === undefined ? undefined : content !== null)
+            : false;
+          const [hooks, branches, hasGitLabCi, hasOcrRules] = await Promise.all([
+            row.canManageWebhooks ? gitlab.listProjectHooks(row.projectId) : [],
+            preview(gitlab.listProjectBranches?.(row.projectId, 20)), filePresent('.gitlab-ci.yml'), filePresent('.opencodereview/rule.json'),
+          ]);
+          const hook = hooks.find(h => h.url === webhookUrl);
+          const missingEvents = eventNames.filter(key => !hook?.[key]);
           const webhookConfigured = !missingEvents.length;
           const nextStep = !row.canManageWebhooks ? grant([row.path]) + '，以便核验 Webhook。'
             : webhookConfigured ? '已接入。' : '使用 detent_onboard_project 申请生产审批。';
-          projects.push({ ...row, webhookConfigured, missingEvents, nextStep });
-        }
+          return { ...row, branches: branches?.slice(0, 20).map(branch => branch.name), hasGitLabCi, hasOcrRules,
+            webhookConfigured, missingEvents, nextStep };
+        };
+        const projects = [];
+        for (let i = 0; i < rows.length; i += 5)
+          projects.push(...await Promise.all(rows.slice(i, i + 5).map(inspectRow)));
         return { projects };
       },
     }),

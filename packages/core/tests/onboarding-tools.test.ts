@@ -21,6 +21,11 @@ async function setup() {
     if (path === '/groups/5/projects') return Response.json(projects);
     const id = Number(path.split('/')[2]);
     if (path.endsWith('/members/all/8')) return access.has(id) ? Response.json({ access_level: access.get(id) }) : new Response(null, { status: 404 });
+    if (path.endsWith('/repository/branches')) return Response.json([{ name: 'main' }, { name: 'product-a' }]);
+    if (path.includes('/repository/files/')) {
+      expect(new URL(String(resource)).searchParams.get('ref')).toBe('main');
+      return path.endsWith('.gitlab-ci.yml') ? Response.json({ content: '' }) : new Response(null, { status: 404 });
+    }
     if (path.includes('/hooks')) {
       if (init?.method === 'GET') return Response.json(hooks.has(id) ? [hooks.get(id)] : []);
       const hook = JSON.parse(String(init?.body));
@@ -53,7 +58,8 @@ it('checks group and project readiness using effective membership and the requir
   expect(check.policy).toBe('readonly');
   expect(await check.execute({ group: 'apps' }, ctx)).toMatchObject({ projects: [
     { botAccessLevel: 20, canManageWebhooks: false }, { botAccessLevel: 30, canManageWebhooks: false },
-    { projectId: 4, path: 'apps/p4', botAccessLevel: 40, canManageWebhooks: true, webhookConfigured: false, missingEvents: ['deployment_events'] },
+    { projectId: 4, path: 'apps/p4', defaultBranch: 'main', branches: ['main', 'product-a'],
+      hasGitLabCi: true, hasOcrRules: false, botAccessLevel: 40, canManageWebhooks: true, webhookConfigured: false, missingEvents: ['deployment_events'] },
   ] });
   access.delete(4);
   expect(await check.execute({ project: 4 }, ctx)).toMatchObject({ projects: [{ botAccessLevel: null, nextStep: expect.stringContaining('@bot') }] });

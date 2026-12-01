@@ -10,6 +10,7 @@ import { WebhookQueue } from './gitlab/webhook-queue.js';
 import { SessionOrchestrator } from './orchestrator/session-orchestrator.js';
 import { loadMcpCapabilitiesFile, loadMcpCapabilityPacks } from './extensions/mcp-bridge.js';
 import { MergeRequestOrchestrator } from './orchestrator/mr-orchestrator.js';
+import { MrAutoMerge } from './orchestrator/mr-auto-merge.js';
 import { Watchdog } from './orchestrator/watchdog.js';
 import { createDecisionClient } from './decision/jev-client.js';
 import { matchHubEvent, runHubEvent } from './router/event-policy.js';
@@ -29,6 +30,7 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
   const report = (error: unknown) =>
     console.error(redactGitUrl(error instanceof Error ? error.message : String(error), configuredSecrets(config)));
   const mrs = new MergeRequestOrchestrator(config, repo, client, runner, { decision, onNotify: extensions.onNotify,
+    autoMerge: new MrAutoMerge(config, repo, client, runner, extensions.canAutoMergeMr),
     wakeQueuedIssue: orchestrator.wakeQueuedIssue.bind(orchestrator),
     runHubEvent: (event, body, label) => runHubEvent(client, config, event, body, orchestrator, label) });
   const watchdog = new Watchdog(orchestrator, report, mrs);

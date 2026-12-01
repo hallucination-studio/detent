@@ -5,9 +5,15 @@ requires: [gitlab-onboarding]
 approver_tier: prod
 close_policy: auto
 allow_bash: false
-description: 检查 GitLab 项目或群组的 Bot 权限与 Webhook，将仓库接入 MR Bot。
+shared_skills: [mr-auto-merge]
+description: 检查 GitLab 项目或群组的 Bot 权限、分支、CI 与 Webhook，接入仓库并引导配置项目专属开发自动化规则。
 ---
 
-1. 核对目标群组和项目路径。仓库已存在时，用 `detent_check_project_onboarding` 列出缺失事件和 Bot 权限。用 `detent_submit_plan` 提交接入方案。
+1. 核对目标群组和项目路径。仓库已存在时，用 `detent_check_project_onboarding` 检查 Bot 权限、Webhook 事件、默认分支、现有分支列表（`branches`）、是否已有 `.gitlab-ci.yml` 与 `.opencodereview/rule.json`。
 2. 任一项目的 Bot 权限低于 Maintainer（40）即停止。列出项目和 Bot 用户名，请用户在项目或父群组的“管理 → 成员”中授予 Maintainer，再回到 Issue 继续。
-3. 权限齐备且方案获批后，对存量项目用 `detent_onboard_project` 申请配置 Webhook，对新仓库用 `detent_create_project` 申请建仓并配置 Webhook。生产审批人批准后，系统按审批参数执行，将结果返回本会话。核对各项目的接入结果，全部完成后关闭 Issue。
+3. 结合目标项目现状（例如是否包含多条产品目标分支如嵌入式 `product-*`、是否缺少 CI、是否需要人工审批或项目自定义 OCR 规则），用 `AskUserQuestion` 引导用户确认：
+   - 直接沿用 Hub 全局默认开发自动化配置（`workflows/mr/global.json`）；
+   - 或为该项目定制配置：自定义 `target_branches`、`gitlab_ci` 策略、`approval_mode`（`auto` 或 `manual_approval` + `users.json` 中的 `approvers`）、项目自定义检查 `steps` 及项目级 OCR 规则/忽略项。
+4. 明确接入范围与配置方案后，用 `detent_submit_plan` 提交方案等待审批。
+5. 方案获批后，对存量项目调用 `detent_onboard_project` 配置 Webhook，对新仓库调用 `detent_create_project` 建仓并配置 Webhook（生产审批人批准后执行）。
+6. 若用户选择了项目自定义配置：检出 Hub 仓库新建特性分支（`detent_checkout_worktree`），按 `skills/mr-auto-merge/SKILL.md` 写入 `workflows/mr/projects/<group>/<repo>.json`（如需新增用户/组引用，先确认已在 Hub `users.json` 中登记），推送并提 Hub MR（`detent_commit_and_push` + `detent_create_mr`），将 Hub MR 链接贴回本工单等待人工审查合并。全部 Webhook 接入及 Hub 配置 MR 就绪后，按状态汇报并收尾。

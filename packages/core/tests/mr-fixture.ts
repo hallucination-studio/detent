@@ -23,7 +23,7 @@ export const note = (body: string, attrs = {}) => ({
   object_kind: 'note', project: { id: 2 }, user, merge_request: { iid: 1, state: 'opened' },
   object_attributes: { id: 5, noteable_type: 'MergeRequest', note: body, action: 'create', ...attrs },
 });
-export async function setup() {
+export async function setup(draft = true) {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-stage11-'));
   const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns'), GITLAB_WEBHOOK_SECRET: 'hook',
     JEV_API_KEY: 'test-secret' });
@@ -32,7 +32,7 @@ export async function setup() {
   const repo = new InMemoryDetentRepository();
   const mr = { iid: 1, target_project_id: 2, source_project_id: 2, source_branch: 'feature', target_branch: 'main',
     sha: 'head', assignees: [bot], state: 'opened' as LiveMr['state'], title: 'Review me', description: 'Update parser',
-    web_url: 'https://git/org/app/-/merge_requests/1', draft: true, has_conflicts: true, detailed_merge_status: 'conflict',
+    web_url: 'https://git/org/app/-/merge_requests/1', draft, has_conflicts: true, detailed_merge_status: 'conflict',
     head_pipeline: { id: 42, status: 'failed', ref: 'feature' } } satisfies LiveMr;
   let noteId = 0;
   const create = async () => ({ id: ++noteId });

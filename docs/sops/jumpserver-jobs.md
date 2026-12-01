@@ -88,7 +88,7 @@ flowchart TD
 
     OwnerRule -->|"No owner configured"| FallbackTier{"Non-prod standard env &\nvalidJobTargets()?"}
     FallbackTier -->|"Yes"| MemberCheck["Check standard project\nmember access level"]
-    FallbackTier -->|"No (prod or unknown)"| ProdApprover["Check DELIVERY_PROD_APPROVERS\nor DELIVERY_PROD_MIN_ACCESS_LEVEL (40)"]
+    FallbackTier -->|"No (prod or unknown)"| ProdApprover["Check Hub users.json prod_approver role\nor DELIVERY_PROD_MIN_ACCESS_LEVEL (40)"]
     MemberCheck --> AssetLive
     ProdApprover --> AssetLive
 

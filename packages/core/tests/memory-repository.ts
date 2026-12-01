@@ -2,6 +2,8 @@ import { randomUUID } from 'node:crypto';
 import {
   validateSequence,
   type InboxInput,
+  type MrRunInput,
+  type MrRunPatch,
   type WatchResolution,
   type Decision,
   type Message,
@@ -15,6 +17,7 @@ import type {
   ApprovalRequestRow,
   ApprovalType,
   IssueSessionRow,
+  MrWorkflowRunRow,
   SessionKind,
   SessionInboxRow,
   SessionMergeRequestRow,
@@ -24,6 +27,40 @@ import type {
 } from '../src/types.js';
 
 export class InMemoryDetentRepository implements DetentRepository {
+  private workflowRuns: MrWorkflowRunRow[] = [];
+  async upsertMrWorkflowRun(input: MrRunInput) {
+    const { targetProjectId, mrIid, headSha, autoMergeOverride } = input;
+    const runs = this.workflowRuns.filter(r => r.targetProjectId === targetProjectId && r.mrIid === mrIid);
+    const now = new Date();
+    for (const run of runs) {
+      if (run.headSha !== headSha && !['SUPERSEDED', 'MERGED', 'FAILED'].includes(run.status))
+        Object.assign(run, { status: 'SUPERSEDED', updatedAt: now });
+    }
+    let row = runs.find(r => r.headSha === headSha);
+    if (!row) {
+      row = { id: randomUUID(), targetProjectId, mrIid, headSha, status: 'PENDING', autoMergeOverride: autoMergeOverride ?? null,
+        ocrStatus: 'PENDING', ocrSummary: null, ocrBlockingCount: 0, ocrWaivedBy: null, stepsStatus: 'PENDING',
+        stepsSummary: null, summaryNoteId: null, blockingDiscussionIds: [], approvedBy: null, mergedSha: null,
+        createdAt: now, updatedAt: now };
+      this.workflowRuns.push(row);
+    } else {
+      if (row.status === 'SUPERSEDED') Object.assign(row, { status: 'PENDING', approvedBy: null, ocrWaivedBy: null, updatedAt: now });
+      if (autoMergeOverride !== undefined) Object.assign(row, { autoMergeOverride, updatedAt: now });
+    }
+    return structuredClone(row);
+  }
+  async getMrWorkflowRunBySha(project: number, iid: number, sha: string) {
+    return structuredClone(this.workflowRuns.find(r => r.targetProjectId === project && r.mrIid === iid && r.headSha === sha) ?? null);
+  }
+  async getLatestMrWorkflowRun(project: number, iid: number) {
+    const rows = this.workflowRuns.filter(r => r.targetProjectId === project && r.mrIid === iid).reverse();
+    return structuredClone(rows.sort((a, b) => Number(a.status === 'SUPERSEDED') - Number(b.status === 'SUPERSEDED') ||
+      b.updatedAt.getTime() - a.updatedAt.getTime())[0] ?? null);
+  }
+  async updateMrWorkflowRun(id: string, patch: MrRunPatch) {
+    const row = this.workflowRuns.find(r => r.id === id);
+    if (row && !['SUPERSEDED', 'MERGED'].includes(row.status)) Object.assign(row, structuredClone(patch), { updatedAt: new Date() });
+  }
   private stops = new Map<string, string>();
   async requestStop(id: string, owner: string) {
     const session = this.sessions.get(id);

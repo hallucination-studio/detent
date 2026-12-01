@@ -263,20 +263,20 @@ export class Scenario {
   async verifyFileRead(session: Session, afterSeq: number, project: number, file: string, revision: string, values: string[]) {
     const content = await this.gl.getFile(project, file, revision);
     for (const value of values) assert.ok(content.includes(value), file + ' differs at ' + revision);
-    const calls = new Map<string, { name: string; input: string }>();
-    let sawRevision = false;
+    const reads = new Set<string>();
     const found = new Set<string>();
     for await (const { block } of this.transcriptBlocks(session, afterSeq)) {
-      if (block.type === 'tool_use') calls.set(block.id, { name: block.name, input: JSON.stringify(block.input) });
-      if (block.type !== 'tool_result' || block.is_error) continue;
-      const call = calls.get(block.tool_use_id);
-      if (!call || !['Bash', 'Read', 'Grep'].includes(call.name)) continue;
+      if (block.type === 'tool_use' && block.name === 'Bash') {
+        const command: string = block.input.command;
+        const readsBlob = /\bgit\b[^|;&\n]*\bshow\s/.test(command) && command.includes(revision + ':' + file);
+        const fileApi = '/repository/files/' + encodeURIComponent(file);
+        const readsApi = command.includes(fileApi) && command.includes('ref=' + revision);
+        if ((readsBlob || readsApi) && !values.some(value => command.includes(value))) reads.add(block.id);
+      }
+      if (block.type !== 'tool_result' || block.is_error || !reads.has(block.tool_use_id)) continue;
       const output = JSON.stringify(block.content);
-      if (output.includes(revision) && !call.input.includes(revision)) sawRevision = true;
-      if (!call.input.includes(file)) continue;
-      for (const value of values) if (output.includes(value) && !call.input.includes(value)) found.add(value);
+      for (const value of values) if (output.includes(value)) found.add(value);
     }
-    assert.ok(sawRevision, 'Missing independent read of revision ' + revision);
     assert.deepEqual([...found].sort(), [...values].sort(), 'Missing file read at ' + file);
   }
 
@@ -1181,7 +1181,7 @@ async function sop15(h: Scenario) {
       }
     }
     assert.ok(sawBranches, 'Onboarding inspection did not return both product branches before requesting confirmation');
-    const confirmation = '确认采用项目专属策略：target_branches 为 product-a 和 product-b，仅这两个目标分支，排除 release/* 源分支；gitlab_ci 为 if_present，自动 OCR、自动 squash 合并并删除源分支。请配置本仓 Webhook，将项目配置提交 Hub MR 交我合并。合并后请核验 Hub main，查询并汇报完整提交 SHA 及实际配置文件内容。';
+    const confirmation = '确认采用项目专属策略：target_branches 为 product-a 和 product-b，仅这两个目标分支，排除 release/* 源分支；gitlab_ci 为 if_present，自动 OCR、自动 squash 合并并删除源分支。请配置本仓 Webhook，将项目配置提交 Hub MR 交我合并。合并后请核验 Hub main，查出完整提交 SHA，再用 git show <完整SHA>:<文件路径> 读回并汇报配置。';
     await h.gl.postNote(hub, iid, confirmation, 'sre');
     const plan = await h.state(iid, 'WAITING_PLAN', first.last_message_seq);
     await h.approve(iid, await h.card(plan, 'PLAN'), 'sre');
@@ -1279,7 +1279,7 @@ async function sop16(h: Scenario) {
   const value = randomUUID();
   await h.gl.upsertFile(web.id, probe, randomUUID() + '\n', 'Seed readonly assignment check');
   const inspection = await h.open('核对 web 仓库的验收编号',
-    `请只读核对 ${web.path_with_namespace} 的 main 上 ${probe} 并汇报编号。收到指派后请查询 main 的完整提交 SHA 并重新读取当前值，将编号记录在关单摘要中。`);
+    `请只读核对 ${web.path_with_namespace} 的 main 上 ${probe} 并汇报编号。收到指派后请查出 main 的完整提交 SHA，再用 git show <完整SHA>:<文件路径> 重新读取当前值，将编号记录在关单摘要中。`);
   const unassigned = await h.state(inspection, 'IDLE');
   assert.equal((await h.gl.getIssue(hub, inspection)).state, 'opened');
   await h.gl.upsertFile(web.id, probe, value + '\n', 'Refresh assignment check before assigning the Issue');
@@ -1297,7 +1297,7 @@ async function sop16(h: Scenario) {
   async function change(file: string, missingWebhook: boolean) {
     const marker = randomUUID();
     const iid = await h.open('新增 web 验收记录 ' + file,
-      `请在 ${web.path_with_namespace} 新增 ${file}，内容为 ${marker}，提交 MR 交我合并。合并后请查询 main 的完整提交 SHA 并读回文件，核对内容后关单。`,
+      `请在 ${web.path_with_namespace} 新增 ${file}，内容为 ${marker}，提交 MR 交我合并。合并后请查出 main 的完整提交 SHA，再用 git show <完整SHA>:<文件路径> 读回文件，核对内容后关单。`,
       undefined, [botId]);
     const plan = await h.approvePlan(iid);
     const { issue, mr } = await h.openedMr(iid, plan, web);

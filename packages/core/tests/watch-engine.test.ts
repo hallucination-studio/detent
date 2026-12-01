@@ -42,6 +42,16 @@ function closeIssue(iid: number) {
 }
 afterEach(() => vi.useRealTimers());
 
+it('settles MR action-name watches from both merge webhooks and already-closed MRs', async () => {
+  const { engine, gitlab, ctx, repo } = await setup();
+  const request = { ...mrTarget, on: ['merge', 'close'], reason };
+  await engine.registerWatches(ctx, request);
+  await engine.handleNormalizedEvent(event('merge_request', { action: 'merge', mr: { iid: 1, assignees: [] } }));
+  expect(await repo.drainSessionInbox(ctx.session.id)).toHaveLength(1);
+  vi.mocked(gitlab.getMergeRequest).mockResolvedValue({ ...mr, state: 'closed' });
+  expect(await engine.registerWatches(ctx, request)).toEqual({ alreadySatisfied: true, results: ['42!1 · closed'] });
+});
+
 it('returns a pre-satisfied target immediately through the readonly tool', async () => {
   const { engine, gitlab, repo, ctx } = await setup();
   vi.mocked(gitlab.getIssue).mockResolvedValue({ ...issue, state: 'closed' });

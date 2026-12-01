@@ -58,18 +58,22 @@ function isNewCommentNote(e: NormalizedGitLabEvent) {
   return system !== true && (!action || action === 'create');
 }
 
+const mrActionStates = new Map([['merge', 'merged'], ['close', 'closed'], ['approval', 'approved']]);
+
+function watchedStates(w: Target) {
+  return w.watchKind === 'merge_request' ? w.targetStates.map(s => mrActionStates.get(s) ?? s) : w.targetStates;
+}
+
 function eventState(w: SessionWatchRow, e: NormalizedGitLabEvent) {
-  const { resourceIid: iid, refName: ref, targetStates: on } = w;
+  const { resourceIid: iid, refName: ref } = w;
+  const on = watchedStates(w);
   const state = (...states: (string | undefined)[]) => states.find(s => s && on.includes(s));
   switch (w.watchKind) {
     case 'merge_request':
       if (e.mr?.iid !== iid) return;
       if (e.kind === 'note') return isNewCommentNote(e) ? state('commented') : undefined;
       if (e.kind === 'merge_request') {
-        let action = e.action;
-        if (action === 'merge') action = 'merged';
-        if (action === 'close') action = 'closed';
-        if (action === 'approval') action = 'approved';
+        const action = e.action && (mrActionStates.get(e.action) ?? e.action);
         return state(e.mr?.state, e.status, action);
       }
       return;
@@ -142,7 +146,8 @@ export class WatchEngine {
 
   private async checkWatchLiveState(watch: Target) {
     const { gitlab } = this.options;
-    const { targetProjectId: project, resourceIid: iid, refName: ref, targetStates: on } = watch;
+    const { targetProjectId: project, resourceIid: iid, refName: ref } = watch;
+    const on = watchedStates(watch);
     const result = (state: string, resource: string, detail = '') =>
       on.includes(state) ? redactGitUrl([resource, state, detail].filter(Boolean).join(' · '), this.secrets) : null;
     switch (watch.watchKind) {

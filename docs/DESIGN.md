@@ -350,7 +350,7 @@ erDiagram
     }
 ```
 
-`session_watches` 在 `(target_project_id, watch_kind, status)`、`(session_id, status)`、`(group_id, status)` 与 `(status, next_check_at)` 上建索引，统一承接 `merge_request`、`pipeline`、`issue`、`deployment`、`tag` 与通用 `webhook` 事件监听。单目标或 `wait_mode: 'any'` 命中时在事务内将自身置 `RESOLVED`（同组其余置 `CANCELED`）并以 `watch:<watchId>:<eventKey>` 去重入箱；`wait_mode: 'all'` 在前 N-1 项命中时仅发轻量进度评论（不唤醒 LLM），最后一项命中时汇总全组摘要一次唤醒。`Watchdog` 对到期未决记录在事务外按 `60s → 120s → 300s` 退避兜底核验，超时置 `EXPIRED` 并唤醒会话。人工关单、中止、重置和恢复耗尽将未决订阅置为 `EXPIRED`。`/status` 列出未决监听。
+`session_watches` 在 `(target_project_id, watch_kind, status)`、`(session_id, status)`、`(group_id, status)` 与 `(status, next_check_at)` 上建索引，统一承接 `merge_request`、`pipeline`、`issue`、`deployment`、`tag` 与通用 `webhook` 事件监听。单目标或 `wait_mode: 'any'` 命中时在事务内将自身置 `RESOLVED`（同组其余置 `CANCELED`）并以 `watch:<watchId>:<eventKey>` 去重入箱；`wait_mode: 'all'` 在前 N-1 项命中时仅发轻量进度评论（不唤醒 LLM），最后一项命中时汇总全组摘要一次唤醒。`Watchdog` 对到期未决记录在事务外按 `60s → 120s → 300s` 退避兜底核验，超时置 `EXPIRED` 并唤醒会话。MR 监听在 Webhook 匹配和 REST 复核时均将 GitLab 动作名 `merge`、`close`、`approval` 对应到 `merged`、`closed`、`approved`。人工关单、中止、重置和恢复耗尽将未决订阅置为 `EXPIRED`。`/status` 列出未决监听。
 
 `delivery_executions` 使用 InnoDB，与 Core 外键使用相同的 `utf8mb4_bin` 排序规则。共享池初始化完成后登记提交时的角色、目标资产、Playbook 和合并 SHA。`(session_id, jumpserver_job_id)` 唯一标识会话中的任务，`(session_id, created_at)` 支持按时间列出审计记录。结果查询保存状态与摘要，首次进入 SUCCESS 或 FAILED 时保存毫秒级完成时间。`/status` 在状态和 MR 摘要下显示已有执行记录、关联审批单与任务链接。
 

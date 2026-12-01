@@ -230,7 +230,7 @@ async function main() {
   audit.add(models.AGENT_API_KEY, models.JEV_API_KEY, models.OCR_API_KEY ?? '', stack.gitlabAdminToken, stack.mysql.password,
     stack.jumpserverAccessKeyId, stack.jumpserverAccessKeySecret, hookSecret);
   const tmp = await mkdtemp(join(tmpdir(), 'detent-real-e2e-'));
-  const db = createPool({ ...stack.mysql, connectTimeout: 5000, connectionLimit: 3 });
+  const db = createPool({ ...stack.mysql, timezone: 'Z', connectTimeout: 5000, connectionLimit: 3 });
   const controller = new AbortController();
   const interrupt = () => controller.abort(Error('E2E run interrupted'));
   process.on('SIGINT', interrupt);
@@ -254,7 +254,8 @@ async function main() {
     const { port } = reservation;
     const publicUrl = gitlab.detentPublicUrl(port);
     const envFile = join(tmp, '.env');
-    const local = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp };
+    // Match the MySQL container clock when the Delivery worker serializes DATETIME deadlines.
+    const local = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, TZ: 'UTC' };
     const bootstrap = () => run(process.execPath, ['--import', 'tsx', 'scripts/bootstrap.ts', '--env-out', envFile], {
       cwd: root, signal: controller.signal, timeout: 240000, env: {
         ...local, GITLAB_BASE_URL: stack.gitlabUrl, GITLAB_ADMIN_TOKEN: stack.gitlabAdminToken,

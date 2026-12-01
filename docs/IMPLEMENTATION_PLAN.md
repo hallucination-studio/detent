@@ -252,6 +252,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 ## Stage 21 · 统一 Webhook 封装、通用事件监听（Watch）与 Issue 极速闭环
 
 - **统一 Webhook 事件矩阵与三路正交分发（`@detent/core` + `scripts/bootstrap.ts`）**：导出单一常量 `DETENT_WEBHOOK_EVENTS`，Hub 与目标仓库统一订阅全量工作流事件；`onReady` 启动期自检 Hub Webhook 缺失事件并输出脱敏告警；入口层通过 `isWatchableTerminalEvent` 对 Bot 自身触发的终态事件（`merge_request` merge/close、`issue` close、`tag_push`、CI 状态）放行至通道 A 而不触发对话通道 B；移除 `@detent/delivery` 内置的 `matchMergeRequestWebhook`。
+- MR 监听验收覆盖按 GitLab 动作名登记后由合并事件唤醒，以及注册时通过 REST 识别已关闭的 MR。
 - **通用 `session_watches` 与 `WatchEngine` / `Watchdog` 自愈兜底**：以 `session_watches`（含一次性迁移旧 `session_pipeline_watches` `PENDING` 行）和通用核心工具 `detent_watch` / `detent_unwatch`（移除 `detent_await_pipeline`）统一支持 `merge_request`、`pipeline`、`issue`、`deployment`、`tag`、`webhook` 六类目标及 `wait_mode: 'any' | 'all'`，取消单个 `all` 成员同时取消组内待决项，批准状态按 MR 整体审批实查。具备登记前后双实查、Webhook 缺失诊断及 Watchdog `60s → 120s → 300s` 退避兜底。
 - **Issue Assignee 负责制与闭环门禁**：支持 `issue` `changes.assignees` 实时唤醒；无标签 `unified` 工单指派给 Bot 后自动解锁 `closePolicy: 'auto'`（`plan` 阶段走 1 键确认卡，方案获批后直接自动关单）并在等待异步监听/打开 MR 时保留 `permissionMode: 'default'`；`buildSystemPrompt` 与 Hub SOP 模板全面对齐自主 Watch 与闭环收尾；E2E 强化 `sop3`/`sop15` 并新增 `sop16`（无标签指派闭环、异步保态与 Watchdog 兜底自愈）。
 - **依赖升级与运行时对齐**：`@detent/claude-code-bridge` 切换至 `@anthropic-ai/claude-agent-sdk`（保持 `@detent/core` 零 Runtime 依赖），全仓完成 Zod 4（含 `mcp-transport` 原生 `z.toJSONSchema()`）、Vitest 5 与 CI Node 22/24 适配，`npm audit` 零漏洞。

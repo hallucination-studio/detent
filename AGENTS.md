@@ -9,6 +9,7 @@
 修改代码前，请按需查阅对应事实源：
 
 - **系统架构、无状态 Pod 生命周期与 MySQL 增量模型**：[docs/DESIGN.md](docs/DESIGN.md)
+- **用户交互与黑盒验收**遵循 [设计第十章](docs/DESIGN.md#十-产品交互与用户体验准则user-first-principles)，覆盖审批卡、重置、身份、跨仓引用和路径脱敏。
 - **分阶段实施路线与验收标准**：[docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 - **代码架构红线、通用质量规则与单测规范（权威审查规则）**：[`.opencodereview/rule.json`](.opencodereview/rule.json)
   - 包含：`@detent/core` 零业务污染边界、无状态沙箱与 MySQL 增量写入、生产三道门禁、反过度设计/过度实现、反静默吞日志、严重性能隐患、反机械单元测试专项红线。

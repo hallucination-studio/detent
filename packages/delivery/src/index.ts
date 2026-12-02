@@ -5,7 +5,7 @@ import {
   createDecisionClient, createDetentApp, createGitLabOnboardingCapability, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities, loadHubUsers,
   type AppConfig, type DetentCapabilityPack, type DetentExtensions, type ReleaseGitLab, type OnboardingGitLab,
 } from '@detent/core';
-import { createDeliveryTurnProfileResolver } from './agents/profiles.js';
+import { createDeliveryTurnProfileResolver, deliveryAgentDescription } from './agents/profiles.js';
 import { MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus, type DeliveryAuditRepository } from './db/audit.js';
 import { authSecrets, hasUnsafeMergePaths, loadDeliveryConfig, redactDeliveryOutput, type DeliveryConfig } from './config.js';
 import { HttpJumpServerClient, type JobResultResponse, type JumpServerClient } from './jumpserver/client.js';
@@ -81,7 +81,7 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
   for (const pack of [release, jumpserver, onboarding, ...(extensions.capabilities ?? [])]) packs.set(pack.name.trim().toLowerCase(), pack);
   const capabilities = [...packs.values()];
   return createDetentApp(config, {
-    ...extensions, capabilities, decisionClient: decision,
+    describeAgent: deliveryAgentDescription, ...extensions, capabilities, decisionClient: decision,
     runner: extensions.runner ?? createAgentRunner(config),
     async canAutoMergeMr(params) {
       if (hasUnsafeMergePaths(params.diffs)) return { ok: false, reason: '差异为空或涉及生产文件，禁止 Bot 自动合并' };

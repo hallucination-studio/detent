@@ -70,8 +70,10 @@ export class ClaudeCodeRunner implements AgentRunner {
         handler: (input, extra) => invoke(extension.name, extra, () => gate.invokeExtension(id, input)),
       })),
       {
-        name: 'AskUserQuestion', description: '在 GitLab 询问缺失的关键信息，等待用户直接回复。',
-        inputSchema: { questions: z.array(z.object({ question: z.string() })).min(1) },
+        name: 'AskUserQuestion', description: '在 GitLab 确认业务选择。优先给一项标明 (推荐) 的方案和备选方案，说明各自后果，用户可直接回复编号。',
+        inputSchema: { questions: z.array(z.object({
+          question: z.string(), options: z.array(z.object({ label: z.string(), description: z.string() })).optional(),
+        })).min(1) },
         handler: (input, extra) => invoke('AskUserQuestion', extra, async step => {
           const decision = await canUseTool('AskUserQuestion', input, step);
           if (decision.behavior === 'deny') throw new ToolDenied(decision.message);

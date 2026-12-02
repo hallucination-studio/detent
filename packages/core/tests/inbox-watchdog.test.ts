@@ -41,6 +41,16 @@ it('recovers an expired turn once across pods, reports exhaustion and wakes stra
     expect(await repo.drainSessionInbox(exhaust.id)).toHaveLength(0);
     expect(await repo.listSessionWatches(exhaust.id)).toMatchObject([{ status: 'EXPIRED' }]);
     expect(await repo.drainSessionInbox(waiting.id)).toHaveLength(1);
+    const card = await repo.createApprovalRequest(waiting.id, 'ASK_USER', 'AskUserQuestion', {});
+    await repo.enqueueSessionInbox({ sessionId: waiting.id, eventId: 'system', sourceKind: 'system', content: 'pipeline complete' });
+    expect(await repo.listSessionsWithPendingInbox()).toEqual([]);
+    gitlab.hasApprovalPermission.mockResolvedValue(true);
+    await repo.enqueueSessionInbox({ sessionId: waiting.id, eventId: 'answer', sourceKind: 'note',
+      senderId: 8, senderUsername: 'reviewer', content: '选第二项' });
+    await new Watchdog(other, report).scan();
+    expect(await repo.getApproval(card.id)).toMatchObject({ status: 'APPROVED', decidedBy: 'reviewer', decisionComment: '选第二项' });
+    expect(await repo.getSession(waiting.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
+
   } finally {
     await rm(root, { recursive: true, force: true });
   }

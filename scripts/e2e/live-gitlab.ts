@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { gitlabApi, projectActions, type E2EGitLabDriver } from './gitlab-driver.js';
@@ -98,7 +99,17 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
       const member = await api.lookup<{ access_level: number }>(members + '/all/' + botId) ??
         await api.json<{ access_level: number }>(members, 'POST', { user_id: botId, access_level: 40 });
       assert.equal(member.access_level, 40);
-      return project;
+      // GitLab can return the new project before its initial README commit is visible.
+      const branch = '/projects/' + project.id + '/repository/branches/main';
+      const deadline = Date.now() + 30000;
+      do {
+        const res = await api.request(branch, 'GET', undefined, tokens.dev, [404]);
+        await res.body?.cancel();
+        if (res.status === 200) return project;
+        assert.equal(res.status, 404, 'Unexpected response reading ' + branch);
+        await delay(500);
+      } while (Date.now() < deadline);
+      throw Error('Timed out waiting for main in ' + project.path_with_namespace + ' (GET ' + branch + ' returned HTTP 404)');
     },
     async listProjects() {
       if (!group) return [];

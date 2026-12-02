@@ -6,13 +6,13 @@ import type { ApprovalRequestRow, IssueSessionRow, ParsedUserIntent, SessionInbo
 import type { SessionLifecycleHooks } from '../extensions.js';
 import { configuredSecrets, logError, redactGitUrl } from '../gitlab/redact.js';
 import { escapeTableCell, renderNote } from '../gitlab/note-streamer.js';
-import { resolveApproval } from './lifecycle.js';
+import { reportExpiredApprovals, resolveApproval } from './lifecycle.js';
 
 import type { SessionChannel } from './channel.js';
 
 export class SessionBusy extends Error {}
 export class StopTurn extends Error {}
-export type Active = { owner: string; controller: AbortController; ownsLease: boolean };
+export type Active = { owner: string; controller: AbortController; ownsLease: boolean; speaker?: string };
 
 export function formatInboxMessages(items: SessionInboxRow[], secret?: string | readonly string[]) {
   return redactGitUrl(items.map(item => `@${item.senderUsername ?? 'GitLab'}: ${item.content}`).join('\n\n'), secret);
@@ -24,9 +24,11 @@ export class TurnRuntime {
   constructor(readonly config: AppConfig, readonly repo: DetentRepository, private hooks?: SessionLifecycleHooks) {
     this.secrets = configuredSecrets(config);
   }
-  protected drainInbox(id: string, active: Active, sourceKind?: string) {
+  protected async drainInbox(id: string, active: Active, sourceKind?: string) {
     active.controller.signal.throwIfAborted();
-    return this.repo.drainSessionInbox(id, active.owner, sourceKind);
+    const items = await this.repo.drainSessionInbox(id, active.owner, sourceKind);
+    for (const item of items) if (item.sourceKind === 'note' && item.senderUsername) active.speaker = item.senderUsername;
+    return items;
   }
   protected async withLease(
     s: IssueSessionRow,
@@ -72,7 +74,7 @@ export class TurnRuntime {
   }
   protected async recover(s: IssueSessionRow, channel: SessionChannel) {
     if (!['PLANNING', 'CODING'].includes(s.status)) return false;
-    await this.expire(s);
+    await this.expire(s, channel);
     if (s.recoveryAttempts >= this.config.watchdogMaxRecoveries) {
       await this.repo.expireSessionWatches(s.id);
       await this.repo.failRecovery(s.id);
@@ -99,7 +101,7 @@ export class TurnRuntime {
   }
   protected async applyApproval(s: IssueSessionRow, pending: ApprovalRequestRow, intent: ParsedUserIntent, channel: SessionChannel,
     run: (session: IssueSessionRow, active: Active, prompt: string, previous?: ApprovalRequestRow) => Promise<void>,
-    direct?: (session: IssueSessionRow, active: Active, decision: ApprovalRequestRow) => Promise<void>) {
+    direct?: (session: IssueSessionRow, active: Active, decision: ApprovalRequestRow) => Promise<void>, held?: Active) {
     const status = intent.type === 'APPROVE' ? 'APPROVED' : 'REJECTED';
     const comment = intent.comment && redactGitUrl(intent.comment, this.secrets);
     if (!(await resolveApproval(
@@ -107,7 +109,8 @@ export class TurnRuntime {
     ))) return;
     const expected = pending.approvalType === 'PLAN' ? 'WAITING_PLAN' : 'WAITING_TOOL';
     const currentCard = async () => (await this.repo.getLatestApproval(s.id))?.id === pending.id;
-    await this.withLease(s, async (session, active) => {
+    const resume = async (session: IssueSessionRow, active: Active) => {
+      active.speaker = intent.username;
       if (session.status !== expected || !await currentCard()) return;
       await this.writeApprovalDecision(channel, pending, status, intent.username, comment);
       if (pending.approvalType === 'PLAN') {
@@ -124,7 +127,9 @@ export class TurnRuntime {
         const prompt = `GitLab 审批结果 ${status}，工具 ${decision.toolName}，参数 ${JSON.stringify(decision.toolInput)}。审批说明：${comment ?? ''}${replay}`;
         await run(session, active, prompt, decision);
       }
-    }, async () => {
+    };
+    if (held) return resume(s, held);
+    await this.withLease(s, resume, async () => {
       const current = await this.repo.getSession(s.id);
       if (!current) return false;
       // A vote can arrive after the card appears but before its publisher saves WAITING_TOOL.
@@ -133,10 +138,9 @@ export class TurnRuntime {
       return (current.status === expected || !!publishing) && await currentCard();
     });
   }
-  protected async expire(s: IssueSessionRow) {
-    for (let pending = await this.repo.getLatestPendingApproval(s.id); pending; pending = await this.repo.getLatestPendingApproval(s.id)) {
-      await resolveApproval(this.repo, s, pending.id, 'EXPIRED', 'detent', '轮次已结束', this.hooks?.onApprovalResolved, this.secrets);
-    }
+  protected async expire(s: IssueSessionRow, channel?: SessionChannel, reason = '轮次已结束') {
+    const ids = await this.repo.expirePendingApprovals(s.id, reason);
+    await reportExpiredApprovals(this.repo, s, ids, channel, this.hooks?.onApprovalResolved, this.secrets);
   }
   protected async stop(s: IssueSessionRow) {
     if (!s.lockedByPod) return;

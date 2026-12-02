@@ -570,3 +570,36 @@ JumpServer 的即时作业与带变量的 Playbook 定义均显式提交 `is_per
 - **并行执行与失败分工**：MR 打开或推送新 commit 时与 GitLab CI 并行触发工作流。CI/工程/环境类失败由 Bot 在源分支自动修复（受 `MR_MAX_AUTO_FIX_ATTEMPTS` 限制）；OCR 业务逻辑阻断项由 Bot 发布结构化汇总评论与可解决 Diff 行内讨论串并通知作者及 `notify_users`，严禁擅自修改业务代码（仅全部阻断项均对应已解决行内讨论串或由有权限成员 `/waive-ocr` 豁免后放行）。
 - **门禁汇合与 Squash 合并**：CI、OCR、自定义步骤、无冲突、无未解决讨论、审批模式及 `canAutoMergeMr` 全部通过后，基于完整 diff 与 commits 统一重写 MR description（强制保留原描述中的 Issue 链接并在底部 `<details>` 折叠保留原文），同时作为 `squash_commit_message` 绑定 `head_sha` 执行 `squash` 与 `should_remove_source_branch` 合并。
 - **Onboarding 引导落盘**：`detent_check_project_onboarding` 返回目标项目 `defaultBranch`、分支列表预览（最多 20 条）、`hasGitLabCi` 与 `hasOcrRules`；`agents/onboarding/AGENT.md` 引导用户确认沿用全局默认或定制项目配置，并在配完 Webhook 后通过 Hub 特性分支 + MR 以 GitOps 方式落盘项目配置文件。
+
+---
+
+## 十、 产品交互与用户体验准则（User-First Principles）
+
+Detent 的交互界面就是 GitLab（Issue、评论、审批卡、MR 与标签）。所有面向人类的文案、提问、审批卡渲染、Hub 模板与黑盒 E2E 验收均须遵守以下 **7 条硬准则**：
+
+1. **已知上下文绝不反问（Zero Dumb Questions）**：
+   - 凡 GitLab 与系统上下文已掌握的事实——包括**当前工单发起人/发言人的 `@username`**、项目路径、分支列表、现网版本、已关联 MR/Issue——必须自动注入并默认解析。
+   - 用户说“我 / 把我 / 给我”时默认指代当前发言人 `@username`，**严禁反问“你的 GitLab 用户名是什么？”**（只需在方案或确认卡中直接写出 `@username` 供一眼核对）。能通过只读工具查出的事实须先查后问。
+2. **人话优先，严禁暴露内部字段与行话（Plain Language First）**：
+   - 面向用户的提问、审批卡、错误提示和进度汇报中，**严禁**出现底层配置字段名、内部工具名或实现术语（如 `target_branches`、`approval_mode`、`gitlab_ci: if_present`、`promotion_gate`、`mr_iid`、`jms_job`、`Worktree`、`ASK_USER`）。
+   - 所有配置决策必须翻译为业务人话（例如用“往哪些分支提 MR 时由我自动审查并合并”替代“自动合并的目标分支怎么定”）。
+3. **先给推荐方案 + 选项化确认，拒绝开放式连环考题（Recommend First, Easy to Confirm）**：
+   - 需要用户决策时，优先给出 **1 套开箱即用的推荐方案**，并配 2–3 个带人话后果说明的编号选项（明确标注 `(推荐)`），允许用户只需回复“按推荐来”或选项编号即可继续。
+   - `AskUserQuestion` 渲染器必须完整展示结构化 `options`（编号、标题与说明），严禁丢弃选项只输出光秃秃的问句。
+4. **审批卡三秒可读原则（3-Second Approval Card）**：
+   - 任何审批卡（方案 / 发版 / 生产执行 / 外部 MCP / 仓库接入）在折叠区之前必须一眼回答 3 个问题：① **要做什么**（一句话业务摘要）；② **影响范围与风险**（仓库/环境/主机/命名空间、是否影响生产）；③ **谁来批、点 👍 后会发生什么**（点名审批人/角色及真实副作用）。原始命令与参数 JSON 统一折叠进 `<details>`。
+5. **单卡片唯一性与明确结果兜底（Single Active Card & Clear Closure）**：
+   - 同一 Issue 任意时刻**最多只存在 1 张**有效待决审批卡；新卡发出、`/reset`、`/abort` 或人工强行跳过时，旧 `PENDING` 审批卡必须自动作废并回写 GitLab 原评论。
+   - 执行失败、被 👎 拒绝或 MR 被人工关闭时，首行必须明确告知 **“当前是否产生了真实变更（如：目标环境未做任何修改）”** 及下一步可选操作。
+6. **跨仓双向可追溯（Bidirectional Traceability）**：
+   - Hub Issue 必含目标 MR / 执行作业 / Release 的可点击链接；目标仓库 MR 描述必由代码层自动附带来源 Hub Issue 的跨仓引用（`hubPath#iid` 或完整 URL），杜绝指向错误仓库的裸 `#1`。
+7. **零系统内部碎屑泄漏（Zero Internal Leakage）**：
+   - 面向用户的任何评论、MR、审批卡与报错中，严禁出现沙箱绝对路径（整个 `turn-<uuid>` 目录树，含 `/workspace`、`/home` 及根路径）、密钥/Token 变体、残留的 `⏳ 执行中…` 或未折叠的长堆栈。
+
+
+### 阶段一的持久化与运行时约定
+
+- `issue_sessions.reset_at` 标记最近一次重置。在同一事务中清理会话消息、重置消息游标、过期当时未消费的收件项。裸 `/reset` 进入待命，带新指令的重置直接开始新轮次。后续提示词、重新指派与重新开单都沿用该边界。
+- 创建审批时锁定会话行，在同一短事务中过期旧卡并创建新卡。提交后回写旧评论，保留审批审计记录。重置、中止及新指令替代原审批时也回写失效原因。
+- `session_inbox.sender_id` 保存评论 Webhook 的 GitLab 用户 ID，配合 `sender_username` 校验提前回答确认卡的成员。发布方交还租约前检查待消费的评论，并按原审批权限核验。发布方中断时，Watchdog 唤醒有待处理评论的确认卡。系统通知不能回答确认卡。旧行的新增字段允许为空。
+- 角色可提供已读取的 `issueAuthor`。交付扩展通过 `describeAgent` 按实际启用能力提供菜单描述，工具可用 `rejectionMessage` 明确被拒后的实际影响和下一步。

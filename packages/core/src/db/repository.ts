@@ -30,7 +30,7 @@ export function recordMergedMr(repo: DetentRepository, mr: SessionMergeRequestRo
 }
 
 export type InboxInput = Pick<SessionInboxRow, 'sessionId' | 'eventId' | 'sourceKind' | 'content'> &
-  Partial<Pick<SessionInboxRow, 'senderUsername' | 'discussionId'>>;
+  Partial<Pick<SessionInboxRow, 'senderUsername' | 'senderId' | 'discussionId'>>;
 // A watch UUID plus a GitLab delivery ID can exceed the 64-character deduplication key.
 const inboxKey = (id: string) => id.length > 64 ? createHash('sha256').update(id).digest('hex') : id;
 
@@ -123,7 +123,7 @@ export interface DetentRepository {
   markMergeRequestClosed(id: string): Promise<boolean>;
   enqueueSessionInbox(input: InboxInput): Promise<boolean>;
   getFollowupSession(parent: IssueSessionRow): Promise<IssueSessionRow | null>;
-  drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string): Promise<SessionInboxRow[]>;
+  drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string, firstOnly?: boolean): Promise<SessionInboxRow[]>;
   failRecovery(sessionId: string): Promise<void>;
   listExpiredActiveSessions(limit?: number): Promise<IssueSessionRow[]>;
   listSessionsWithPendingInbox(limit?: number): Promise<IssueSessionRow[]>;
@@ -137,7 +137,7 @@ export interface DetentRepository {
   acquireSessionLease(id: string, pod: string, ttl: number, expiredAt?: Date): Promise<boolean>;
   renewSessionLease(id: string, pod: string, ttl: number): Promise<boolean>;
   releaseSessionLease(id: string, pod: string): Promise<void>;
-  releaseIfInboxEmpty(id: string, owner: string): Promise<boolean>;
+  releaseIfInboxEmpty(id: string, owner: string, sourceKind?: string): Promise<boolean>;
   appendIncrementalMessages(id: string, messages: Message[]): Promise<void>;
   getSessionMessages(id: string, afterSeq?: number): Promise<SessionMessageRow[]>;
   resetTranscript(id: string): Promise<void>;
@@ -157,7 +157,8 @@ export interface DetentRepository {
     type: ApprovalType,
     tool: string,
     input: Record<string, unknown>,
-  ): Promise<ApprovalRequestRow>;
+  ): Promise<ApprovalRequestRow & { replacedIds: string[] }>;
+  expirePendingApprovals(id: string, reason: string): Promise<string[]>;
   updateApprovalNoteId(id: string, note: number): Promise<void>;
   getLatestPendingApproval(id: string): Promise<ApprovalRequestRow | null>;
   getApprovalByNoteId(id: string, note: number): Promise<ApprovalRequestRow | null>;
@@ -390,16 +391,16 @@ export class MySqlDetentRepository implements DetentRepository {
   }
   async enqueueSessionInbox(input: InboxInput) {
     const [result] = await this.pool.query<ResultSetHeader>(
-      `INSERT IGNORE INTO session_inbox (session_id, event_id, source_kind, sender_username, discussion_id, content)
-       SELECT id, ?, ?, ?, ?, ? FROM issue_sessions WHERE id=? AND status <> 'DONE' FOR SHARE`,
-      [inboxKey(input.eventId), input.sourceKind, input.senderUsername ?? null, input.discussionId ?? null, input.content, input.sessionId]);
+      `INSERT IGNORE INTO session_inbox (session_id, event_id, source_kind, sender_username, sender_id, discussion_id, content)
+       SELECT id, ?, ?, ?, ?, ?, ? FROM issue_sessions WHERE id=? AND status <> 'DONE' FOR SHARE`,
+      [inboxKey(input.eventId), input.sourceKind, input.senderUsername ?? null, input.senderId ?? null, input.discussionId ?? null, input.content, input.sessionId]);
     return result.affectedRows > 0;
   }
-  drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string) {
+  drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string, firstOnly?: boolean) {
     return this.transaction(async cx => {
       const ownerCheck = owner ? ' AND EXISTS (SELECT 1 FROM issue_sessions WHERE id=? AND locked_by_pod=? AND lock_expires_at>NOW(3))' : '';
       const items = await this.rows<SessionInboxRow>('session_inbox',
-        "session_id=? AND status='PENDING'" + (sourceKind ? ' AND source_kind=?' : '') + ownerCheck + ' ORDER BY id ASC FOR UPDATE',
+        "session_id=? AND status='PENDING'" + (sourceKind ? ' AND source_kind=?' : '') + ownerCheck + ' ORDER BY id ASC' + (firstOnly ? ' LIMIT 1' : '') + ' FOR UPDATE',
         [sessionId, ...(sourceKind ? [sourceKind] : []), ...(owner ? [sessionId, owner] : [])], cx);
       if (items.length) await cx.query("UPDATE session_inbox SET status='CONSUMED', consumed_at=NOW(3) WHERE id IN (?)",
         [items.map(item => item.id)]);
@@ -418,8 +419,11 @@ export class MySqlDetentRepository implements DetentRepository {
   }
   listSessionsWithPendingInbox(limit = 50) {
     return this.rows<IssueSessionRow>('issue_sessions s',
-      `status NOT IN ('WAITING_PLAN','WAITING_TOOL','DONE') AND (locked_by_pod IS NULL OR lock_expires_at <= NOW(3))
-       AND EXISTS (SELECT 1 FROM session_inbox i WHERE i.session_id=s.id AND i.status='PENDING') ORDER BY updated_at LIMIT ?`, [limit]);
+      `(locked_by_pod IS NULL OR lock_expires_at <= NOW(3)) AND status NOT IN ('WAITING_PLAN','DONE')
+       AND (status <> 'WAITING_TOOL' OR (session_kind='issue' AND EXISTS (SELECT 1 FROM approval_requests a
+         WHERE a.session_id=s.id AND a.status='PENDING' AND a.approval_type='ASK_USER')))
+       AND EXISTS (SELECT 1 FROM session_inbox i WHERE i.session_id=s.id AND i.status='PENDING'
+         AND (s.status <> 'WAITING_TOOL' OR i.source_kind='note')) ORDER BY updated_at LIMIT ?`, [limit]);
   }
   async getSession(id: string) {
     return (await this.rows<IssueSessionRow>('issue_sessions', 'id=?', [id]))[0] ?? null;
@@ -448,10 +452,10 @@ export class MySqlDetentRepository implements DetentRepository {
       [ttl, id, pod],
     );
   }
-  releaseIfInboxEmpty(id: string, owner: string) {
+  releaseIfInboxEmpty(id: string, owner: string, sourceKind?: string) {
     return this.change(`UPDATE issue_sessions SET locked_by_pod=NULL, lock_expires_at=NULL
       WHERE id=? AND locked_by_pod=? AND NOT EXISTS
-      (SELECT 1 FROM session_inbox WHERE session_id=? AND status='PENDING')`, [id, owner, id]);
+      (SELECT 1 FROM session_inbox WHERE session_id=? AND status='PENDING'${sourceKind ? ' AND source_kind=?' : ''})`, [id, owner, id, ...(sourceKind ? [sourceKind] : [])]);
   }
   async releaseSessionLease(id: string, pod: string) {
     await this.change(
@@ -499,9 +503,10 @@ export class MySqlDetentRepository implements DetentRepository {
   async resetTranscript(id: string) {
     await this.transaction(async (cx) => {
       await cx.query(
-        "UPDATE issue_sessions SET last_message_seq=0,agent_session_id=NULL,permission_mode=IF(session_kind='mr','default','plan'),status=IF(session_kind='mr','CODING','PLANNING') WHERE id=?",
+        "UPDATE issue_sessions SET reset_at=NOW(3),last_message_seq=0,agent_session_id=NULL,permission_mode=IF(session_kind='mr','default','plan'),status=IF(session_kind='mr','CODING','PLANNING') WHERE id=?",
         [id],
       );
+      await cx.query("UPDATE session_inbox SET status='EXPIRED' WHERE session_id=? AND status='PENDING'", [id]);
       await cx.query('DELETE FROM session_messages WHERE session_id=?', [id]);
     });
   }
@@ -590,13 +595,28 @@ export class MySqlDetentRepository implements DetentRepository {
       [pipeline, status, id, pipeline, pipeline, status],
     );
   }
+  private async expirePending(cx: PoolConnection, id: string, reason: string) {
+    // Serialize even the first card (when there are no approval rows to lock yet).
+    await cx.query('SELECT id FROM issue_sessions WHERE id=? FOR UPDATE', [id]);
+    const [rows] = await cx.query<RowDataPacket[]>(
+      "SELECT id FROM approval_requests WHERE session_id=? AND status='PENDING' FOR UPDATE", [id]);
+    const ids = rows.map(row => String(row.id));
+    if (ids.length) await cx.query(
+      "UPDATE approval_requests SET status='EXPIRED', decided_by='detent', decision_comment=?, decided_at=NOW(3) WHERE id IN (?)", [reason, ids]);
+    return ids;
+  }
+  expirePendingApprovals(id: string, reason: string) {
+    return this.transaction(cx => this.expirePending(cx, id, reason));
+  }
   async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>) {
     const approvalId = randomUUID();
-    await this.change(
-      'INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input) VALUES(?,?,?,?,?)',
-      [approvalId, id, type, tool, JSON.stringify(input)],
-    );
-    return (await this.getApproval(approvalId))!;
+    const replacedIds = await this.transaction(async cx => {
+      const ids = await this.expirePending(cx, id, '已被新审批替代');
+      await cx.query('INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input) VALUES(?,?,?,?,?)',
+        [approvalId, id, type, tool, JSON.stringify(input)]);
+      return ids;
+    });
+    return { ...(await this.getApproval(approvalId))!, replacedIds };
   }
   async updateApprovalNoteId(id: string, note: number) {
     await this.change('UPDATE approval_requests SET gitlab_note_id=? WHERE id=?', [note, id]);

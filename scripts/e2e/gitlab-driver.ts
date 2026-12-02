@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 
 type Actor = 'dev' | 'sre' | 'reporter';
-type Issue = { iid: number; state: string; labels: string[]; description: string; web_url: string; author: { username: string } };
+type Issue = { title: string; iid: number; state: string; labels: string[]; description: string; web_url: string; author: { username: string } };
 type HookEvents = Record<'merge_requests_events' | 'pipeline_events' | 'deployment_events' | 'issues_events' | 'tag_push_events' | 'note_events' | 'emoji_events', boolean>;
 type ProjectHook = HookEvents & { id: number; url: string };
 type Note = { id: number; body: string; author: { username: string }; system: boolean; type?: string; resolvable?: boolean; resolved?: boolean };
 type DiffRefs = { base_sha: string; start_sha: string; head_sha: string };
 type InlinePosition = DiffRefs & { position_type: 'text'; old_path: string; new_path: string; new_line: number };
 type MR = {
+  title: string; labels: string[]; author: { username: string };
   iid: number; state: string; source_project_id: number; target_project_id: number; sha: string;
   source_branch: string; target_branch: string; assignees: { id: number; username: string }[]; diff_refs: DiffRefs | null;
   description: string; squash_commit_sha: string | null; merge_commit_sha: string; merge_user: { username: string } | null;
@@ -27,11 +28,11 @@ export function gitlabApi(baseUrl: string, adminToken: string) {
   async function json<T>(path: string, method = 'GET', body?: object, token?: string): Promise<T> {
     return (await request(path, method, body, token)).json();
   }
-  async function all<T>(path: string): Promise<T[]> {
+  async function all<T>(path: string, perPage = 100): Promise<T[]> {
     const items: T[] = [];
     let page = '1';
     while (page) {
-      const res = await request(path + (path.includes('?') ? '&' : '?') + 'per_page=100&page=' + page);
+      const res = await request(path + (path.includes('?') ? '&' : '?') + 'per_page=' + perPage + '&page=' + page);
       items.push(...await res.json() as T[]);
       page = res.headers.get('x-next-page') ?? '';
     }
@@ -116,6 +117,20 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     async assignIssue(projectId: number, iid: number, assigneeIds: number[]) {
       await api.request(issues(projectId, iid), 'PUT', { assignee_ids: assigneeIds }, tokens.dev);
     },
+    listIssues(id: number) { return api.all<Issue>(project(id) + '/issues?scope=all'); },
+    async createLabel(id: number, name: string) {
+      await api.request(project(id) + '/labels', 'POST', { name, color: '#428BCA' });
+    },
+    async awardThumbsDown(id: number, iid: number, noteId: number, actor: Actor) {
+      await api.request(issues(id, iid) + '/notes/' + noteId + '/award_emoji', 'POST', { name: 'thumbsdown' }, tokens[actor]);
+    },
+    async closeMr(id: number, iid: number) {
+      return api.json<MR>(mr(id, iid), 'PUT', { state_event: 'close' }, tokens.sre);
+    },
+    discussions(id: number, iid: number) {
+      type Positioned = Note & { position?: { new_path: string; new_line: number; head_sha: string } };
+      return api.all<{ id: string; notes: Positioned[] }>(mr(id, iid) + '/discussions');
+    },
     getIssue(id: number, iid: number) { return api.json<Issue>(issues(id, iid)); },
     getIssueNote(id: number, iid: number, noteId: number) { return api.json<Note>(issues(id, iid) + '/notes/' + noteId); },
     listIssueNotes(id: number, iid: number) { return api.all<Note>(issues(id, iid) + '/notes?order_by=created_at&sort=desc'); },
@@ -129,7 +144,7 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       await api.request(issues(id, iid) + '/notes', 'POST', { body }, tokens[actor]);
     },
     getMr(id: number, iid: number) { return api.json<MR>(mr(id, iid)); },
-    listMrs(id: number) { return api.all<{ iid: number }>(project(id) + '/merge_requests?scope=all'); },
+    listMrs(id: number) { return api.all<Pick<MR, 'iid' | 'author'>>(project(id) + '/merge_requests?scope=all'); },
     mrDiffs(id: number, iid: number) {
       return api.all<{ old_path: string; new_path: string; new_file: boolean; deleted_file: boolean; diff: string }>(mr(id, iid) + '/diffs');
     },
@@ -179,8 +194,8 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     getTag(id: number, tag: string) {
       return api.lookup<{ commit: { id: string } }>(project(id) + '/repository/tags/' + encodeURIComponent(tag));
     },
-    async seedTag(id: number, tag: string, sha: string) {
-      await api.request(project(id) + '/repository/tags', 'POST', { tag_name: tag, ref: sha });
+    async seedTag(id: number, tag: string, sha: string, actor?: Actor) {
+      await api.request(project(id) + '/repository/tags', 'POST', { tag_name: tag, ref: sha }, actor && tokens[actor]);
     },
     getRelease(id: number, tag: string) {
       return api.lookup<{ tag_name: string; commit: { id: string } }>(project(id) + '/releases/' + encodeURIComponent(tag));
@@ -195,7 +210,7 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     },
     async deliveredEvents(id: number, hook: number) {
       const events = await api.all<{ request_headers: Record<string, string>; request_data: { object_kind: string; object_attributes: { id: number; iid?: number; action?: string } } }>(
-        project(id) + '/hooks/' + hook + '/events?status=202');
+        project(id) + '/hooks/' + hook + '/events?status=202', 20);
       return events.map(e => {
         const headers = new Headers(e.request_headers);
         return { ...e.request_data, deliveryKey: headers.get('idempotency-key') ?? headers.get('x-gitlab-event-uuid') };

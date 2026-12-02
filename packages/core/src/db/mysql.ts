@@ -27,7 +27,7 @@ const sessionKey = 'UNIQUE KEY session_resource(session_kind, hub_project_id, hu
 export async function initMySqlSchema(pool: Pool) {
   const tables = [
     `issue_sessions (id CHAR(36) PRIMARY KEY, hub_project_id BIGINT NOT NULL, hub_issue_iid BIGINT NOT NULL,
-      issue_title VARCHAR(512) NOT NULL, agent_session_id VARCHAR(128), last_message_seq INT NOT NULL DEFAULT 0,
+      issue_title VARCHAR(512) NOT NULL, reset_at DATETIME(3), agent_session_id VARCHAR(128), last_message_seq INT NOT NULL DEFAULT 0,
       status VARCHAR(32) NOT NULL DEFAULT 'PLANNING',
       permission_mode VARCHAR(32) NOT NULL DEFAULT 'plan', active_note_id BIGINT,
       stop_requested BOOLEAN NOT NULL DEFAULT FALSE, locked_by_pod VARCHAR(192), lock_expires_at DATETIME(3), ${timestamps}, ${controlColumns.join(', ')}, ${sessionKey})`,
@@ -40,7 +40,7 @@ export async function initMySqlSchema(pool: Pool) {
       INDEX mr_run_lookup(target_project_id, mr_iid, updated_at))`,
     `session_inbox (id BIGINT AUTO_INCREMENT PRIMARY KEY, ${sessionFK},
       event_id VARCHAR(64) NOT NULL, source_kind VARCHAR(32) NOT NULL,
-      sender_username VARCHAR(128), discussion_id VARCHAR(128), content MEDIUMTEXT NOT NULL,
+      sender_username VARCHAR(128), sender_id BIGINT, discussion_id VARCHAR(128), content MEDIUMTEXT NOT NULL,
       status VARCHAR(16) NOT NULL DEFAULT 'PENDING', created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
       consumed_at DATETIME(3), UNIQUE(session_id, event_id), INDEX(session_id, status, id))`,
     `session_messages (id BIGINT AUTO_INCREMENT PRIMARY KEY, ${sessionFK}, seq INT NOT NULL,
@@ -92,6 +92,16 @@ export async function initMySqlSchema(pool: Pool) {
     } catch (error) {
       const [current] = await pool.query<RowDataPacket[]>("SHOW COLUMNS FROM issue_sessions WHERE Field='agent_session_id'");
       if (!current.length) throw error;
+    }
+  }
+  for (const [table, column, type] of [['issue_sessions', 'reset_at', 'DATETIME(3)'], ['session_inbox', 'sender_id', 'BIGINT']]) {
+    const [existing] = await pool.query<RowDataPacket[]>('SHOW COLUMNS FROM ?? WHERE Field=?', [table, column]);
+    if (existing.length) continue;
+    try {
+      await pool.query('ALTER TABLE ?? ADD COLUMN ?? ' + type, [table, column]);
+    } catch (error) {
+      // Concurrent startup may have added this column after the check.
+      if ((error as { code?: string }).code !== 'ER_DUP_FIELDNAME') throw error;
     }
   }
   // The legacy unnamed unique key takes its first column's name in MySQL.

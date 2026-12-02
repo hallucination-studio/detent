@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs, parseEnv } from 'node:util';
 
 interface User { id: number; username: string }
@@ -138,16 +139,18 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
   async function member(resource: string, u: User, level: number) {
     const path = resource + '/members';
     const effective = await lookup<{ access_level: number }>(path + '/all/' + u.id);
-    if (effective && effective.access_level >= level) return;
+    if (effective && effective.access_level >= level) return false;
     const direct = effective && await lookup(path + '/' + u.id);
     await json(direct ? path + '/' + u.id : path, direct ? 'PUT' : 'POST', { user_id: u.id, access_level: level });
+    return true;
   }
 
   const { project: hub, created } = await project(env.GITLAB_HUB_PROJECT_ID || env.DETENT_HUB_PROJECT || 'ai/workspace-hub', false);
   const root = '/projects/' + hub.id;
   hub.default_branch ||= 'main';
+  let ownerGranted = false;
   if (admin) {
-    await member(root, bot, 50);
+    ownerGranted = await member(root, bot, 50);
   } else {
     const access = await lookup<{ access_level: number }>(root + '/members/all/' + bot.id, token);
     if (!access || access.access_level < 40)
@@ -158,11 +161,19 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
   if (env.DETENT_AGENT_MD_FILE) files.add('AGENT.md');
   for (const path of [...files].sort()) {
     const file = root + '/repository/files/' + encodeURIComponent(path);
-    const exists = await lookup(file + '?ref=' + encodeURIComponent(hub.default_branch), token);
-    if (exists && !(created && path === 'README.md')) continue;
-    const source = path === 'AGENT.md' && env.DETENT_AGENT_MD_FILE ? env.DETENT_AGENT_MD_FILE : resolve(templateDir, path);
-    const content = await readFile(source, 'base64');
-    await json(file, exists ? 'PUT' : 'POST', { branch: hub.default_branch, content, encoding: 'base64', commit_message: 'Seed ' + path }, token);
+    for (let retries = 0; ; retries++) {
+      const exists = await lookup(file + '?ref=' + encodeURIComponent(hub.default_branch), token);
+      if (exists && !(created && path === 'README.md')) break;
+      const source = path === 'AGENT.md' && env.DETENT_AGENT_MD_FILE ? env.DETENT_AGENT_MD_FILE : resolve(templateDir, path);
+      const content = await readFile(source, 'base64');
+      const res = await request(file, exists ? 'PUT' : 'POST', { branch: hub.default_branch, content, encoding: 'base64', commit_message: 'Seed ' + path }, token);
+      if (res.status !== 404 || !ownerGranted || retries === 3) {
+        check(res, file);
+        break;
+      }
+      console.warn('GitLab HTTP 404 写入 ' + path + '，等待 Hub 授权生效后重试 (' + (retries + 1) + '/3)');
+      await delay(1500);
+    }
   }
   const labels = await all<{ name: string }>(root + '/labels', token);
   const palette: Record<string, string> = {

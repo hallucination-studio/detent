@@ -363,10 +363,10 @@ it.each([true, false])('binds the approved execution and result to this session 
   const approval = (await repo.getLatestPendingApproval(session.id))!;
   const card = gitlab.createIssueNote.mock.calls[0][2];
   expect(card).toContain('| 目标仓库 | `ops/site` |');
-  expect(card).toContain('| Playbook | `deploy/run.yml` |');
+  expect(card.split('<details>')[0]).not.toContain('deploy/run.yml');
   for (const value of [approval.id, 'web01', input.playbook_path, 'ops/site!8', mr.mrWebUrl, 'reviewer', sha, 'version', '上线', '/approve', '/reject'])
     expect(card).toContain(value);
-  expect(card).toContain('| 变更原因 | 上线 \\| 验证 /approve /close *** |');
+  expect(card).toContain('| 批准后执行 | 上线 \\| 验证 /approve /close *** |');
   expect(card).not.toMatch(/^\s*\//m);
   for (const value of [env.JUMPSERVER_JOB_TOKEN, env.JUMPSERVER_READONLY_ACCESS_KEY_SECRET]) expect(card).not.toContain(value);
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
@@ -398,8 +398,9 @@ it('shows the full command for approval and tracks its bounded audit label', asy
   await expect(gate.invokeExtension(asTool('job'), args)).rejects.toBeInstanceOf(ColdHold);
   const card = gitlab.createIssueNote.mock.calls[0][2];
   expect(card).toContain('| 目标仓库 | `ops/site` |');
-  expect(card).toContain("| 作业命令 | `helm version --template '{{ .Version }}'`<br>`# " + 'x'.repeat(250) + '` |');
-  expect(card).not.toContain('| Playbook |');
+  const [summary, parameters] = card.split('<details><summary>调用参数</summary>');
+  expect(summary).not.toContain('helm version');
+  expect(parameters).toContain(JSON.stringify(command));
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
   await replay(args);
   expect(client.runAnsibleJob).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ command, playbookPath: undefined, commitSha: sha }));

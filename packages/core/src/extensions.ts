@@ -41,6 +41,7 @@ export interface DetentExtensionTool<S extends z.ZodRawShape = z.ZodRawShape> {
   schema: S;
   policy: ToolGovernancePolicy;
   directExecuteOnApproval?: 'handoff' | 'resume';
+  rejectionMessage?: string;
   formatDirectResult?: (result: unknown, input: ToolInput<S>, ctx: ExtensionToolContext) => string;
   guard?: (input: ToolInput<S>, ctx: ExtensionToolContext) => Promise<{ ok: true } | { ok: false; reason: string }>;
   renderApprovalCard?: (approvalId: string, input: ToolInput<S>, ctx: ExtensionToolContext) => string | Promise<string>;
@@ -87,6 +88,7 @@ export interface TurnProfile {
   workflow?: WorkflowToolConfig;
   closePolicy?: IssueClosePolicy;
   assignedToBot?: boolean;
+  issueAuthor?: string;
   allowPlanCloseApproval?: boolean;
   canCloseIssue?(ctx: { session: IssueSessionRow; repo: DetentRepository }): Promise<{ ok: true } | { ok: false; reason: string }>;
   blockedMessage?: string;
@@ -145,6 +147,7 @@ export interface DetentExtensions {
   tools?: readonly AnyDetentExtensionTool[];
   capabilities?: readonly DetentCapabilityPack[];
   mcpCapabilities?: readonly McpCapabilityConfig[];
+  describeAgent?(agent: { label: string; description: string }, capabilities: readonly DetentCapabilityPack[]): string;
   renderStatusExtra?(session: IssueSessionRow): Promise<string | null | undefined>;
   onReady?(ctx: {
     orchestrator: SessionOrchestrator;

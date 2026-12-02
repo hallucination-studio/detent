@@ -56,9 +56,10 @@ async function mockGitLab(root: string) {
     notes,
     isBotUser: (id?: number) => id === 99,
     getBotIdentity: () => ({ id: 99, username: 'bot', name: 'Bot' }),
-    getIssue: vi.fn(async (_project: number, _iid: number) => ({ ...issue, labels: ['review'] })),
+    getIssue: vi.fn(async (_project: number, _iid: number) => ({ ...issue, author: { id: 17, username: 'requester', name: 'Requester' }, labels: ['review'] })),
     hasApprovalPermission: async (_: number, user: number) => user === actor.id,
     createIssueNote: async (_: number, __: number, body: string) => ({ id: notes.push(body) }),
+    getIssueNote: async (_: number, __: number, id: number) => ({ id, body: notes[id - 1] }),
     updateIssueNote: async (_: number, __: number, id: number, body: string) => { notes[id - 1] = body; },
     syncIssueStatusLabel: vi.fn(),
   };
@@ -129,6 +130,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
             source_branch: 'issue/42',
             target_branch: 'main',
             title: 'feature',
+            description: i === 0 ? 'See org/project1#420\n\n来源工单：#42' : 'See org/project1#42',
           };
           const mr = await t.tools.invoke('detent_create_mr', mrInput);
           t.progress({ id: String(i), name: 'detent_create_mr', input: JSON.stringify(mrInput), result: JSON.stringify(mr) });
@@ -214,6 +216,9 @@ it('auto-allows local development, resumes an extension approval and a user ques
     expect(runner.run.mock.calls[3][0].prompt).toContain('AskUserQuestion');
     expect(new Set(dirs).size).toBe(4);
     expect(await repo.listSessionMergeRequests(s.id)).toHaveLength(2);
+    expect(gitlab.createMergeRequest.mock.calls.map(([, input]) => input.description)).toEqual([
+      'See org/project1#420\n\n来源工单：org/project1#42', 'See org/project1#42',
+    ]);
     for (const [, input] of gitlab.createMergeRequest.mock.calls) expect(input.assignee_ids).toEqual([99]);
     await send({
       object_kind: 'pipeline',
@@ -261,6 +266,7 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     const send = (e: GitLabWebhookPayload) => dispatchWebhook(pod, e);
     await send(note('换一个方案'));
     expect((await repo.getApproval(original.id))?.status).toBe('EXPIRED');
+    expect(gitlab.notes[original.gitlabNoteId! - 1]).toContain('⏹️ **已失效**');
     await send(emoji(original.gitlabNoteId!));
     await send(note('/reject 增加测试步骤'));
     expect(modes).toEqual(['plan', 'plan', 'plan']);
@@ -273,7 +279,10 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     expect(gitlab.notes.at(-1)).toContain('💤 **待命**');
     expect(await repo.getLatestPendingApproval(first.id)).toBeNull();
     await send(note('/reset Fresh start'));
-    expect(runner.run.mock.calls.at(-1)![0].prompt).toBe('Fresh start');
+    const fresh = runner.run.mock.calls.at(-1)![0];
+    expect(fresh.prompt).toBe('Fresh start');
+    expect(fresh.systemPrompt).toContain('仅按重置后的新指令执行');
+    expect(fresh.systemPrompt).not.toContain(issue.title);
     expect(modes).toEqual(['plan', 'plan', 'plan', 'default', 'plan', 'plan']);
     const reset = (await repo.getSessionByIssue(1, 42))!;
     expect(reset.id).toBe(first.id);
@@ -288,6 +297,14 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
       id: reset.id, status: 'WAITING_PLAN', permissionMode: 'plan', agentSessionId: reset.agentSessionId,
       lastMessageSeq: 2,
     });
+    const oldPlan = (await repo.getLatestPendingApproval(reset.id))!;
+    const count = modes.length;
+    await repo.enqueueSessionInbox({ sessionId: reset.id, eventId: 'old-note', sourceKind: 'note', content: 'obsolete' });
+    await send(note('/reset'));
+    expect(modes).toHaveLength(count);
+    expect(await repo.drainSessionInbox(reset.id)).toEqual([]);
+    expect(await repo.getSession(reset.id)).toMatchObject({ status: 'IDLE', agentSessionId: null });
+    expect(gitlab.notes[oldPlan.gitlabNoteId! - 1]).toContain('已失效** · 工单已重置');
     expect(await readdir(config.ephemeralRoot)).toEqual([]);
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -556,7 +573,7 @@ it('renders live Hub help before session creation and preserves pending approval
   const pending = await repo.createApprovalRequest(s.id, 'PLAN', 'Plan', {});
   await dispatchWebhook(worker, note('/help'));
   expect(await repo.getSession(s.id)).toEqual(s);
-  expect(await repo.getLatestPendingApproval(s.id)).toEqual(pending);
+  expect(await repo.getLatestPendingApproval(s.id)).toMatchObject({ id: pending.id, status: 'PENDING' });
   expect(run).not.toHaveBeenCalled();
 });
 
@@ -584,6 +601,42 @@ it('resumes a vote received while the publishing worker still holds a coding lea
     expect(run).toHaveBeenCalledOnce();
     expect(await repo.getLatestApproval(s.id)).toMatchObject({ id: card.id, status: 'APPROVED' });
     expect(await repo.getSession(s.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('uses an authorized early comment to answer the pending question under the publishing lease', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-early-answer-'));
+  try {
+    const repo = new InMemoryDetentRepository();
+    const gitlab = await mockGitLab(root);
+    const original = await repo.getOrCreateSession(1, 42, issue.title);
+    const previous = await repo.createApprovalRequest(original.id, 'PLAN', 'Plan', {});
+    const published = await gitlab.createIssueNote(1, 42, '旧方案');
+    await repo.updateApprovalNoteId(previous.id, published.id);
+    const question = { questions: [{ question: '哪个分支？' }] };
+    const run = vi.fn<(turn: TurnInput) => Promise<string>>();
+    const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: root }), repo, gitlab, { run });
+    run.mockImplementationOnce(async t => {
+      for (const [id, username, comment] of [[93, 'outsider', '危险分支'], [actor.id, actor.username, '产品分支']] as const)
+        await pod.handleUserIntent(1, 42, { type: 'PROMPT', userId: id, username, comment });
+      await t.gate.canUseTool('AskUserQuestion', question);
+      throw Error('Expected a cold hold');
+    }).mockImplementationOnce(async t => {
+      expect(t.systemPrompt).toMatch(/工单发起人：@requester[\s\S]*当前发言人：@dev/);
+      const answer = await t.gate.canUseTool('AskUserQuestion', question);
+      expect(answer).toMatchObject({ updatedInput: { answers: { '哪个分支？': '产品分支' } } });
+      return '收到';
+    });
+    await pod.handleIssueOpened(opened);
+    const session = (await repo.getSessionByIssue(1, 42))!;
+    expect(session).toMatchObject({ status: 'IDLE', lockedByPod: null });
+    expect(await repo.getLatestApproval(session.id)).toMatchObject({ status: 'APPROVED', decidedBy: 'dev', decisionComment: '产品分支' });
+    expect(await repo.drainSessionInbox(session.id)).toEqual([]);
+    expect(run).toHaveBeenCalledTimes(2);
+    expect(await repo.getApproval(previous.id)).toMatchObject({ status: 'EXPIRED' });
+    expect(gitlab.notes[published.id - 1]).toContain('⏹️ **已失效** · 已被新审批替代');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

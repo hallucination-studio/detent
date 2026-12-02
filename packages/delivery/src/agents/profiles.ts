@@ -19,6 +19,12 @@ function blocked(name: string, blockedMessage: string): TurnProfile {
   return { name, blockedMessage, readonly: true, disableBash: true, enabledExtensionTools: [] };
 }
 
+export function deliveryAgentDescription(agent: { label: string; description: string }, capabilities: readonly DetentCapabilityPack[]) {
+  if (agent.label === 'delivery::release' && !capabilities.some(pack => pack.enabled && pack.name.toLowerCase() === 'jumpserver'))
+    return '仅支持代码定版打 Tag 与 GitLab Release';
+  return agent.description;
+}
+
 function agentProfile(result: NonNullable<ReturnType<typeof matchHubAgent>>, capabilities: readonly DetentCapabilityPack[]): TurnProfile {
   if (result.kind === 'blocked')
     return blocked(result.agent?.id ?? 'unmatched', result.message);
@@ -27,6 +33,7 @@ function agentProfile(result: NonNullable<ReturnType<typeof matchHubAgent>>, cap
   // The audit table stores up to 64 characters. The prompt retains the full source path.
   const name = Array.from(agent.id).slice(0, 64).join('');
   let extraSystemPrompt = renderAgentSystemPrompt(agent);
+  if (agent.label === 'delivery::release') extraSystemPrompt += '\n当前能力范围：' + agent.description;
   if (agent.uses?.length) {
     const packs = new Map(capabilities.map(pack => [pack.name.trim().toLowerCase(), pack.enabled]));
     const optional = new Set(agent.uses.flatMap(name => name === '*' ? [...packs.keys()] : [name]));
@@ -51,8 +58,9 @@ async function hubProfile({ session, gitlab }: ResolverContext, options: Profile
   const bot = gitlab.getBotIdentity?.();
   const assignedToBot = issue.assignees?.some(user =>
     gitlab.isBotUser?.(user.id, user.username) ?? (user.id === bot?.id || user.username === bot?.username)) ?? false;
+  for (const agent of agents) agent.description = deliveryAgentDescription(agent, capabilities);
   const matched = matchHubAgent(agents, issue.labels, capabilities);
-  if (matched) return { ...agentProfile(matched, capabilities), assignedToBot };
+  if (matched) return { ...agentProfile(matched, capabilities), issueAuthor: issue.author?.username, assignedToBot };
   const unknown = issue.labels.find(label => /^(delivery|agent)::/i.test(label.trim()));
   if (unknown) return blocked('unavailable', '未找到标签 ' + unknown + ' 对应的有效 Hub SOP，请检查 agents/<id>/AGENT.md。');
 
@@ -63,7 +71,7 @@ async function hubProfile({ session, gitlab }: ResolverContext, options: Profile
     return '- ' + agent.id + '（未开通）：' + hints.join('、');
   });
   return {
-    name: 'unified', readonly: false, disableBash: false, closePolicy: assignedToBot ? 'auto' : 'manual',
+    name: 'unified', issueAuthor: issue.author?.username, readonly: false, disableBash: false, closePolicy: assignedToBot ? 'auto' : 'manual',
     allowPlanCloseApproval: assignedToBot, assignedToBot,
     ...(assignedToBot && {
       async canCloseIssue({ session: current }) {

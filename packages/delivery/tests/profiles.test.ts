@@ -300,6 +300,10 @@ it('lists available Hub routes and gives setup instructions and ready alternativ
   const { profile: unified, currentProfile } = await resolve([], {}, [release, disabled], agentTemplates);
   expect(unified).toMatchObject({ name: 'unified', readonly: false, disableBash: false, closePolicy: 'manual',
     enabledExtensionTools: ['detent_list_tags', 'detent_create_release'] });
+  for (const menu of [unified.extraSystemPrompt, profile.blockedMessage]) {
+    expect(menu).toContain('仅支持代码定版打 Tag 与 GitLab Release');
+    expect(menu).not.toContain('部署至 dev/pre');
+  }
   expect(unified.extraSystemPrompt).toContain('audit（未开通）：jumpserver：' + disabled.setupHint);
   expect(unified.extraSystemPrompt).toContain('code-delivery（agents/code-delivery/AGENT.md）');
   const approval = await currentProfile({ purpose: 'approval', approval: { approvalType: 'TOOL_USE', toolName: 'detent_create_release' } });

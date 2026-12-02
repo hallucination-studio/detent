@@ -201,8 +201,8 @@ export class InMemoryDetentRepository implements DetentRepository {
     if (s.lockedByPod !== pod || Number(s.lockExpiresAt) <= Date.now()) return false;
     return this.acquireSessionLease(id, pod, ttl);
   }
-  async releaseIfInboxEmpty(id: string, owner: string) {
-    if (this.sessions.get(id)?.lockedByPod !== owner || this.inbox.some(i => i.sessionId === id && i.status === 'PENDING')) return false;
+  async releaseIfInboxEmpty(id: string, owner: string, sourceKind?: string) {
+    if (this.sessions.get(id)?.lockedByPod !== owner || this.inbox.some(i => i.sessionId === id && i.status === 'PENDING' && (!sourceKind || i.sourceKind === sourceKind))) return false;
     await this.releaseSessionLease(id, owner);
     return true;
   }
@@ -222,9 +222,10 @@ export class InMemoryDetentRepository implements DetentRepository {
   }
   async resetTranscript(id: string) {
     this.messages.set(id, []);
+    for (const row of this.inbox) if (row.sessionId === id && row.status === 'PENDING') row.status = 'EXPIRED';
     Object.assign(this.sessions.get(id)!, {
       lastMessageSeq: 0,
-      agentSessionId: null,
+      agentSessionId: null, resetAt: new Date(),
       permissionMode: this.sessions.get(id)!.sessionKind === 'mr' ? 'default' : 'plan',
       status: this.sessions.get(id)!.sessionKind === 'mr' ? 'CODING' : 'PLANNING',
       updatedAt: new Date(),
@@ -320,10 +321,11 @@ export class InMemoryDetentRepository implements DetentRepository {
     const event = this.inbox.find(row => row.eventId.startsWith('followup:' + parent.id + ':'));
     return event ? this.getSession(event.sessionId) : null;
   }
-  async drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string) {
+  async drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string, firstOnly?: boolean) {
     const session = this.sessions.get(sessionId);
     if (owner && (session?.lockedByPod !== owner || Number(session.lockExpiresAt) <= Date.now())) return [];
     const pending = this.inbox.filter(row => row.sessionId === sessionId && row.status === 'PENDING' && (!sourceKind || row.sourceKind === sourceKind));
+    if (firstOnly) pending.splice(1);
     const snapshot = structuredClone(pending);
     for (const row of pending) Object.assign(row, { status: 'CONSUMED', consumedAt: new Date() });
     return snapshot;
@@ -337,8 +339,11 @@ export class InMemoryDetentRepository implements DetentRepository {
       s.lockExpiresAt && Number(s.lockExpiresAt) <= Date.now()).sort((a,b) => Number(a.lockExpiresAt) - Number(b.lockExpiresAt)).slice(0, limit));
   }
   async listSessionsWithPendingInbox(limit = 50) {
-    return structuredClone([...this.sessions.values()].filter(s => !['WAITING_PLAN','WAITING_TOOL','DONE'].includes(s.status) &&
-      (!s.lockedByPod || Number(s.lockExpiresAt) <= Date.now()) && this.inbox.some(i => i.sessionId === s.id && i.status === 'PENDING'))
+    return structuredClone([...this.sessions.values()].filter(s => !['WAITING_PLAN','DONE'].includes(s.status) &&
+      (s.status !== 'WAITING_TOOL' || (s.sessionKind === 'issue' && [...this.approvals.values()].some(a =>
+        a.sessionId === s.id && a.status === 'PENDING' && a.approvalType === 'ASK_USER'))) &&
+      (!s.lockedByPod || Number(s.lockExpiresAt) <= Date.now()) && this.inbox.some(i => i.sessionId === s.id && i.status === 'PENDING' &&
+        (s.status !== 'WAITING_TOOL' || i.sourceKind === 'note')))
       .sort((a,b) => Number(a.updatedAt) - Number(b.updatedAt)).slice(0, limit));
   }
   async markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string) {
@@ -368,6 +373,14 @@ export class InMemoryDetentRepository implements DetentRepository {
     Object.assign(m, { latestPipelineId: pipeline, latestPipelineStatus: status });
     return true;
   }
+  expirePendingApprovals(id: string, reason: string) {
+    return Promise.resolve(this.expirePending(id, reason));
+  }
+  private expirePending(id: string, reason: string) {
+    const pending = [...this.approvals.values()].filter(a => a.sessionId === id && a.status === 'PENDING');
+    for (const a of pending) Object.assign(a, { status: 'EXPIRED', decidedBy: 'detent', decisionComment: reason, decidedAt: new Date() });
+    return pending.map(a => a.id);
+  }
   async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>) {
     const a: ApprovalRequestRow = {
       id: randomUUID(),
@@ -382,8 +395,9 @@ export class InMemoryDetentRepository implements DetentRepository {
       createdAt: new Date(),
       decidedAt: null,
     };
+    const replacedIds = this.expirePending(id, '已被新审批替代');
     this.approvals.set(a.id, a);
-    return structuredClone(a);
+    return { ...structuredClone(a), replacedIds };
   }
   async updateApprovalNoteId(id: string, note: number) {
     this.approvals.get(id)!.gitlabNoteId = note;

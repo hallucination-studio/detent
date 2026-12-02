@@ -139,7 +139,8 @@ it('runs local Bash within a coding turn and returns a sandbox denial without su
 }, 20_000);
 
 it.each([
-  { name: 'mcp__detent__AskUserQuestion', input: { questions: [{ question: 'Which branch?' }] }, approvalType: 'ASK_USER',
+  { name: 'mcp__detent__AskUserQuestion', input: { questions: [{ question: 'Which branch?',
+    options: [{ label: 'stable (推荐)', description: 'Use the maintained branch.' }] }] }, approvalType: 'ASK_USER',
     prompt: 'Ask which branch to use.', answer: 'stable' },
   { name: 'mcp__detent__release', input: {}, approvalType: 'TOOL_USE',
     prompt: 'Print the approved result.', answer: '/approve' },
@@ -170,6 +171,8 @@ it.each([
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_TOOL', lockedByPod: null });
   const card = (await repo.getLatestPendingApproval(session.id))!;
   expect(card).toMatchObject({ approvalType, toolInput: input });
+  if (approvalType === 'ASK_USER') expect(gitlab.createIssueNote.mock.calls.map(call => call[2]).join('\n'))
+    .toContain('1. **stable (推荐)** — Use the maintained branch.');
   expect(execute).not.toHaveBeenCalled();
   nextToolId = 'toolu_replay';
   await pod.handleUserIntent(1, 42, {

@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { it, expect, onTestFinished, vi } from 'vitest';
 import { ToolTrace } from '../src/agent/tool-trace.js';
-import { configuredSecrets, redactGitUrl } from '../src/gitlab/redact.js';
+import { configuredSecrets, redactGitUrl, workspacePathFilter } from '../src/gitlab/redact.js';
 import { createMrChannel } from '../src/orchestrator/channel.js';
 import { stripBotMention, hasBotMention, parseNoteIntent, parseEmojiIntent } from '../src/gitlab/command-parser.js';
 import { GitLabClient } from '../src/gitlab/client.js';
@@ -199,7 +199,7 @@ it('renders separate invocations with relative sandbox paths, redacted MCP text 
   const stream = new NoteStreamer(200, vi.fn(), async () => sensitive, secrets);
   stream.scopeWorkspace(alias);
   const previous = path.join(await realpath(root), 'turn-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee', 'workspace');
-  stream.appendText('正在检查 ' + previous + '/projects/app');
+  stream.appendText('正在检查 ' + previous + '/projects/app；根目录 ' + path.dirname(previous) + '；账户 ' + path.dirname(previous) + '/home/user');
   const trace = new ToolTrace(step => stream.push(step), text => redactGitUrl(text, secrets), alias);
   const file = 'Hub  Workspace/AGENT.md';
   const result = { content: [{ type: 'text', text: (await realpath(workspace)) + '/report ' + sensitive }] };
@@ -218,12 +218,20 @@ it('renders separate invocations with relative sandbox paths, redacted MCP text 
   const masked = '*** *** *** *** *** ***';
   for (const [index, name] of names.entries())
     expect(body).toContain((index + 1) + '. **`' + name.replace(/^mcp__detent__/, '') + '`**');
-  expect(body).toContain('正在检查 projects/app');
+  expect(body).toContain('正在检查 projects/app；根目录 .；账户 home/user');
   expect(body).toContain(JSON.stringify({ path: file, value: masked }));
   expect(body).toContain('↳ `report ' + masked + '`');
   expect(body).toContain('⏸️ 等待审批');
   expect(body).toContain('⚠️ 轮次已中断');
   expect(body).not.toMatch(/detent-trace-|secret|⏳ 执行中/);
+});
+
+it.each(['/var/folders/work', '/tmp/work dir'])('hides both macOS spellings of the complete turn under %s', base => {
+  const root = base + '/turn-12345678-1234-1234-1234-123456789abc';
+  const filter = workspacePathFilter(root + '/workspace');
+  const paths = ['','/home/config','/workspace/projects/a','/projects/b'].map(tail => '/private' + root + tail);
+  expect(filter(paths.join(' '))).toBe('. home/config projects/a projects/b');
+  expect(formatUserError(Error('ENOENT: ' + paths.join(' ')))).not.toMatch(/turn-|private\/|\/var\/|\/tmp\//);
 });
 
 it('limits long previews before fencing and keeps the first and last 30 numbered invocations', async () => {
@@ -252,15 +260,20 @@ it('publishes a text-only result without empty sections or executable quick acti
 
 it('renders numbered questions and escaped fallback tool inputs', () => {
   const tool = { id: 'approval-id', toolName: 'AskUserQuestion', approvalType: 'ASK_USER' } as const;
-  const questions = [{ question: '哪个分支？\n /label' }, { question: '/close' }];
+  const questions = [{ question: '哪个分支？\n /label', options: [
+    { label: '默认分支 (推荐)', description: '沿用团队检查' }, { label: '产品分支', description: '只评审产品变更' },
+  ] }, { question: '/close' }];
   const ask = renderToolApprovalCard({ ...tool, toolInput: { questions } });
-  expect(ask).toContain('1. 哪个分支？\n \\/label\n2. \\/close');
-  expect(ask).toContain('直接回复你的确认内容即可继续');
-  expect(ask).not.toMatch(/AskUserQuestion|approval-id|questions/);
+  expect(ask).toContain('1. **默认分支 (推荐)** — 沿用团队检查\n2. **产品分支** — 只评审产品变更');
+  expect(ask).toContain('直接回复“按推荐方案”或选项编号');
+  expect(ask).not.toMatch(/^\s*\/|AskUserQuestion|approval-id|questions/m);
 
   const approval = { ...tool, approvalType: 'TOOL_USE' } as const;
-  const card = (toolInput: Record<string, unknown>) => renderToolApprovalCard({ ...approval, toolName: 'other', toolInput });
-  expect(card({ 'a|b': 'c\r/label\n|' })).toContain('| a\\|b | c /label \\| |');
+  const card = (toolInput: Record<string, unknown>) => renderToolApprovalCard({ ...approval, toolName: 'other', toolInput }, '项目负责人', '更新配置');
+  const [summary, details] = card({ project: 'org/api', internal_flag: true }).split('<details><summary>调用参数</summary>');
+  expect(summary).toMatch(/更新配置[\s\S]*org\/api[\s\S]*项目负责人/);
+  expect(summary).not.toContain('internal_flag');
+  expect(details).toContain('"internal_flag": true');
   expect(escapeTableCell('prod`|`svc', 'code')).toBe('`` prod`\\|`svc ``');
   expect(card({ args: ['```'] })).toContain('````json');
   expect(card({})).toContain('```json\n{}\n```');

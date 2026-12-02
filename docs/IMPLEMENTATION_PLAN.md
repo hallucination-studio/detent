@@ -257,3 +257,14 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 - **Issue Assignee 负责制与闭环门禁**：支持 `issue` `changes.assignees` 实时唤醒；无标签 `unified` 工单指派给 Bot 后自动解锁 `closePolicy: 'auto'`（`plan` 阶段走 1 键确认卡，方案获批后直接自动关单）并在等待异步监听/打开 MR 时保留 `permissionMode: 'default'`；`buildSystemPrompt` 与 Hub SOP 模板全面对齐自主 Watch 与闭环收尾；E2E 强化 `sop3`/`sop15` 并新增 `sop16`（无标签指派闭环、异步保态与 Watchdog 兜底自愈）。
 - **依赖升级与运行时对齐**：`@detent/claude-code-bridge` 切换至 `@anthropic-ai/claude-agent-sdk`（保持 `@detent/core` 零 Runtime 依赖），全仓完成 Zod 4（含 `mcp-transport` 原生 `z.toJSONSchema()`）、Vitest 5 与 CI Node 22/24 适配，`npm audit` 零漏洞。
 - **真实服务栈 E2E 补全（`sop13`–`sop15`）**：E2E 底座初始化 Hub `users.json`、审计并清理 `mr_workflow_runs`、`withReleaseTopology` 切至 `bot`/`user:e2e-sre`；新增 `sop13`（完整用户闭环：开发服务 MR Auto-Merge + OCR → `delivery::release` 发版与 pre 冒烟 → 派生 `delivery::env-change` 生产部署验收 → 自动关单）、`sop14`（OCR 阻断不改业务代码、行内讨论串、`/waive-ocr`、`/approve`/`/reject` 人工审批与生产路径硬拦截）、`sop15`（嵌入式多产品分支 `product-a`/`product-b` Onboarding 引导提 Hub MR 落盘并实测自动合并与排除规则）。
+
+## 产品交互阶段一（1.1–1.10）验收
+
+| 范围 | 可观察结果 |
+| --- | --- |
+| 1.1–1.2 | 错误、工具轨迹与评论仅展示相对路径；跨项目 MR 的描述可直接返回来源工单，同仓支持本地工单引用。 |
+| 1.3–1.6 | 新卡取代旧卡并回写失效原因；重置后等待新指令；提前回复经原审批授权后继续；模型按当前发言人解释“我”。 |
+| 1.7–1.8 | 确认卡列出所有选项与后果，审批卡首屏展示意图与范围；仓库接入提供推荐方案；能力菜单随部署能力变化；拒批后明确说明环境未变。 |
+| 1.9–1.10 | 刚授予 Hub Owner 后的写文件 404 以 1.5 秒间隔最多重试三次；黑盒 C1、C5、R1 通过 GitLab 可见输出核验身份、选项、反链与拒批结果。 |
+
+本阶段本地门禁为 `npm run check`。完整 LLM 黑盒 E2E 由架构师另行调度。

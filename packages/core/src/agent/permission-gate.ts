@@ -4,7 +4,7 @@ import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
 import type { AnyDetentExtensionTool, DetentCapabilityPack, ExtensionToolContext, SessionLifecycleHooks, TurnProfile } from '../extensions.js';
 import type { GitLabClient } from '../gitlab/client.js';
-import { configuredSecrets } from '../gitlab/redact.js';
+import { configuredSecrets, workspacePathFilter } from '../gitlab/redact.js';
 import { renderNote, renderToolApprovalCard } from '../gitlab/note-streamer.js';
 import type { ApprovalRequestRow, IssueSessionRow } from '../types.js';
 import { contained } from '../workspace/contained-path.js';
@@ -12,7 +12,7 @@ import { validateLocalSandboxBash } from '../decision/bash-guard.js';
 import { allowedInPlan, isWorkspaceTool, type ToolName } from '../workspace/mcp-tools.js';
 
 import type { SessionChannel } from '../orchestrator/channel.js';
-import { resolveApproval } from '../orchestrator/lifecycle.js';
+import { reportExpiredApprovals, resolveApproval } from '../orchestrator/lifecycle.js';
 
 type Input = Record<string, unknown>;
 export type PermissionDecision = { behavior: 'allow'; updatedInput: Input } | { behavior: 'deny'; message: string };
@@ -27,7 +27,7 @@ export class ColdHold extends Error {
 }
 const fileTools = new Set(['Read', 'Edit', 'Write', 'Glob', 'Grep']);
 const readTools = new Set(['Read', 'Glob', 'Grep']);
-type GateChannel = Pick<SessionChannel, 'createNote' | 'syncStatusLabel'>;
+type GateChannel = Pick<SessionChannel, 'createNote' | 'syncStatusLabel'> & Partial<Pick<SessionChannel, 'getNote' | 'updateNote'>>;
 type GateContext = ({ channel: GateChannel } |
   { gitlab: Pick<GitLabClient, 'createIssueNote' | 'syncIssueStatusLabel'> }) & {
   allowedWorkspaceTools?: readonly ToolName[];
@@ -196,6 +196,7 @@ export class PermissionGate {
       name,
       input,
     );
+    await reportExpiredApprovals(repo, s, a.replacedIds, this.channel, this.ctx.onApprovalResolved, this.secrets);
     try {
       const requireProd = this.ctx.profile?.workflow?.approverTier === 'prod' || !!extension &&
         this.ctx.capabilities?.some(pack => pack.enabled && pack.approverTier === 'prod' && pack.tools.includes(extension));
@@ -203,8 +204,8 @@ export class PermissionGate {
         projectId: s.hubProjectId, approvalType: a.approvalType, toolName: name, toolInput: input,
       }) : undefined;
       const card = await extension?.renderApprovalCard?.(a.id, input, { ...this.extensionContext, approverHint })
-        ?? renderToolApprovalCard(a, approverHint ?? (requireProd ? '生产审批人' : '项目成员'));
-      const note = await this.channel.createNote(renderNote(card, this.secrets));
+        ?? renderToolApprovalCard(a, approverHint ?? (requireProd ? '生产审批人' : '项目成员'), extension?.description, '当前工单 #' + s.hubIssueIid);
+      const note = await this.channel.createNote(renderNote(workspacePathFilter(this.ctx.workspaceRoot)(card), this.secrets));
       await repo.updateApprovalNoteId(a.id, note.id);
       a.gitlabNoteId = note.id;
     } catch (error) {

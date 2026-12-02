@@ -9,18 +9,32 @@ export function redactGitUrl(text: string, secret?: string | readonly string[]) 
   return text.replace(/(https?:\/\/oauth2:)[^\s/@]+@/gi, '$1***@');
 }
 
-// Resumed transcripts may mention an earlier turn on the same host.
+// Reports without a live workspace (including setup failures) can still contain a turn path.
+const turnName = 'turn-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+const turnSuffix = new RegExp('/' + turnName + '(?:/workspace)?$', 'i');
+const boundary = '(?:/|(?![\\w-]|\\.[\\w-]))';
+const sandboxPrefix = '/' + turnName + '(?:/workspace)?';
+// Allow spaces inside directory names, but stop between separate paths in prose or commands.
+const pathSegments = /(?<![\w.-])(?:\/[^/\r\n"'`<>()[\]{}，。；,;:]+(?<!\s))*/;
+const absoluteTurn = new RegExp(pathSegments.source + sandboxPrefix + boundary, 'gi');
+const relativeName = (match: string) => match.endsWith('/') ? '' : '.';
+function relative(text: string) {
+  return text.includes('turn-') ? text.replace(absoluteTurn, relativeName) : text;
+}
+
 export function workspacePathFilter(workspaceRoot?: string): (text: string) => string {
-  if (!workspaceRoot) return text => text;
+  if (!workspaceRoot) return relative;
   const roots = new Set([path.resolve(workspaceRoot)]);
   if (existsSync(workspaceRoot)) roots.add(realpathSync(workspaceRoot));
-  if (process.platform === 'darwin') {
-    for (const root of [...roots]) roots.add(root.replace(/^\/private(?=\/var\/|\/tmp\/)/, ''));
-  }
-  const patterns = [...roots].sort((a, b) => b.length - a.length).map(root =>
-    root.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\/turn-[0-9a-f-]{36}\/workspace$/, '/turn-[0-9a-f-]{36}/workspace'));
-  const prefix = new RegExp('(?:' + patterns.join('|') + ')(/|(?![\\w-]))', 'g');
-  return text => text.replace(prefix, (_match, slash: string) => slash ? '' : '.');
+  const patterns = [...roots].map(root => {
+    const turn = turnSuffix.exec(root);
+    const base = (turn ? root.slice(0, turn.index) : root).replace(/^\/private(?=\/(?:var|tmp)(?:\/|$))/, '');
+    const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return (/^\/(?:var|tmp)(?:\/|$)/.test(base) ? '(?:/private)?' : '') + escaped +
+      (turn ? sandboxPrefix : '');
+  });
+  const prefix = new RegExp('(?:' + patterns.join('|') + ')' + boundary, 'g');
+  return text => relative(text.replace(prefix, relativeName));
 }
 
 type Secrets = string | readonly string[];
@@ -43,7 +57,7 @@ function errorSnippet(text: string, limit: number, secrets?: Secrets) {
   const forms = [...values].filter(Boolean).flatMap(value => [
     value, encodeURIComponent(value.replace(/[\uD800-\uDFFF]/gu, '�')), JSON.stringify(value).slice(1, -1),
   ]);
-  const line = redactGitUrl(text, [...new Set(forms)].sort((a, b) => b.length - a.length))
+  const line = relative(redactGitUrl(text, [...new Set(forms)].sort((a, b) => b.length - a.length)))
     .replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, ' ').trim();
   return line.length > limit ? line.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…' : line;
 }

@@ -1,4 +1,4 @@
-import { defineExtensionTool, escapeMarkdownCell, logError, renderApprovalCard, type AnyDetentExtensionTool, type ExtensionToolContext, type DecisionClient, type DetentCapabilityPack } from '@detent/core';
+import { defineExtensionTool, escapeMarkdownCell, logError, renderApprovalCard, scrubJson, type AnyDetentExtensionTool, type ExtensionToolContext, type DecisionClient, type DetentCapabilityPack } from '@detent/core';
 import { z } from 'zod';
 import { authSecrets, environmentConfig, isProdEnv, mentionOwners, ownerSetupHint, redactSecrets, type DeliveryConfig } from '../config.js';
 import { mapAssets, type JobResultResponse, type JumpServerAsset, type JumpServerClient } from './client.js';
@@ -159,6 +159,7 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
       name: 'jms_job', description: '审批后在 JumpServer 异步执行当前会话已合并仓库的作业（Ansible 传 playbook_path，Helm 等仓库命令传 command），终态自动唤醒本会话', policy: 'always_approve',
       schema: jobSchema,
       directExecuteOnApproval: 'handoff',
+      rejectionMessage: '本次作业未执行，目标环境未做任何修改。请回复调整意见，或发送 /abort 结束本次处理。',
       formatDirectResult(result, input, ctx) {
         const { jobId, jobUrl } = z.object({ jobId: z.string(), jobUrl: z.string() }).parse(result);
         return redactSecrets(`✅ @${ctx.approvedBy} 已批准${input.environment ? ' [' + escapeMarkdownCell(input.environment) + ']' : ''} 环境作业。项目 #${input.target_project_id} 的 MR !${input.mr_iid} · \`${input.commit_sha.slice(0, 8)}\`\n\n[查看 JumpServer 任务 ${escapeMarkdownCell(jobId)}](<${jobUrl}>) · 等待异步执行完成后自动核验。`, config);
@@ -204,17 +205,16 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         const ref = cell(mr.targetProjectPath + '!' + mr.mrIid);
         const mergedBy = mr.mergedBy ? '@' + mr.mergedBy.replace(/^@/, '') : '未知';
         const rows: [string, string][] = [
+          ['批准后执行', cell(input.reason ?? '在以下目标主机应用已合并的变更')],
           ['已合并 MR', '[' + ref + '](<' + url.href.replaceAll('|', '%7C') + '>)（由 ' + cell(mergedBy, 'code') + ' 合并）'],
           ['提交 SHA', cell(input.commit_sha, 'code')], ['目标资产', targetCell], ['目标仓库', cell(mr.targetProjectPath, 'code')],
-          input.playbook_path ? ['Playbook', cell(input.playbook_path, 'code')] : ['作业命令', input.command!.split('\n').map(line => cell(line, 'code')).join('<br>')],
         ];
-        if (input.extra_vars) rows.push(['变更变量', cell(JSON.stringify(input.extra_vars), 'code')]);
-        rows.push(['变更原因', cell(input.reason ?? '未提供')]);
         const env = environmentConfig(config.environments, input.environment);
         const production = ctx.workflow?.approverTier === 'prod' || isProdEnv(input.environment, env?.approverTier);
         const ownerHint = env?.ownerBot && !production ? 'Bot' : env?.owners?.length ? '环境负责人 ' + mentionOwners(env.owners) : undefined;
         const title = production ? '生产变更执行审批' : '环境变更执行审批';
         return redactSecrets(renderApprovalCard({ icon: '🚀', title, badge: input.environment, rows, approvalId,
+          details: { summary: '调用参数', content: JSON.stringify(scrubJson(input, value => redactSecrets(value, config)), null, 2).replace(/^/gm, '    ') },
           approverHint: ctx.approverHint ?? ownerHint ?? (production ? '生产审批人' : '项目成员') }), config);
       },
       async execute(input, ctx) {

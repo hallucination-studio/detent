@@ -30,7 +30,7 @@ import { loadHubCapabilities, resolveHubMcpCapabilities } from '../workflows/hub
 import { defineExtensionTool, type DetentCapabilityPack, type DetentExtensions } from '../extensions.js';
 import { createWatchTools, renderPendingWatches, type WatchEngine } from './watch-engine.js';
 import { checkIssueClosure, createCloseIssueTool } from './close-issue.js';
-import { notifyHook, resolveApproval } from './lifecycle.js';
+import { notifyHook, reportExpiredApprovals, resolveApproval } from './lifecycle.js';
 
 export { SessionBusy } from './turn-runtime.js';
 const helpHint = '> 💡 发送 `/help` 可随时查看当前工作区的能力与指令。';
@@ -129,7 +129,11 @@ export class SessionOrchestrator extends TurnRuntime {
     // The Issue runner publishes Issue approvals and may close the Issue.
     if (candidate.sessionKind !== 'issue') return;
     await this.withLease(candidate, async (s, active) => {
-      if (['WAITING_TOOL', 'WAITING_PLAN', 'DONE'].includes(s.status)) return;
+      if (s.status === 'WAITING_TOOL') {
+        if (reason === 'inbox') await this.answerQueuedQuestion(s, active);
+        return;
+      }
+      if (s.status === 'WAITING_PLAN' || s.status === 'DONE') return;
       if (reason === 'expired' && !await this.recover(s, this.channel(s))) return;
       const items = await this.drainInbox(s.id, active);
       if (!items.length && reason === 'inbox') return;
@@ -146,7 +150,8 @@ export class SessionOrchestrator extends TurnRuntime {
         if ((await this.gitlab.getIssue(session.hubProjectId, session.hubIssueIid)).state !== 'opened') return;
         session.permissionMode = 'plan';
       } else if (session.status !== 'PLANNING') return;
-      await this.run(session, active, issue.title + '\n' + (issue.description ?? ''));
+      active.speaker = event.user.username;
+      await this.run(session, active, session.resetAt ? '工单已重新打开，请根据重置后的指令检查进度。' : issue.title + '\n' + (issue.description ?? ''));
     });
   }
   async handleIssueAssigned(event: Extract<WebhookEvent, { object_kind: 'issue' }>, eventId: string = randomUUID()) {
@@ -156,7 +161,7 @@ export class SessionOrchestrator extends TurnRuntime {
     const session = await this.repo.getOrCreateSession(project, iid, title);
     const unstarted = session.status === 'PLANNING' && !session.agentSessionId && !session.lockedByPod;
     if (!unstarted && session.status !== 'IDLE' && session.status !== 'FAILED') return;
-    const content = ['工单已指派给你，请检查当前进度并继续处理。', title, description].filter(Boolean).join('\n');
+    const content = ['工单已指派给你，请检查当前进度并继续处理。', ...(session.resetAt ? [] : [title, description])].filter(Boolean).join('\n');
     await this.deliverSystemEvent(session.id, eventId, content, { sender: event.user.username });
   }
   private channel(s: IssueSessionRow) {
@@ -185,6 +190,7 @@ export class SessionOrchestrator extends TurnRuntime {
       const pending = next === undefined ? undefined : await this.runTurn(s, active, next, previousDecision, trigger);
       if (pending instanceof ColdHold) {
         const { approval } = pending;
+        if (approval.approvalType === 'ASK_USER') return this.answerQueuedQuestion(s, active, approval);
         const bot = this.gitlab.getBotIdentity?.();
         if (!bot || approval.approvalType !== 'TOOL_USE') return;
         const profile = await this.resolveTurnProfile(s, await this.getCapabilities(), { purpose: 'approval', approval });
@@ -213,7 +219,7 @@ export class SessionOrchestrator extends TurnRuntime {
         // in the inbox until the approval resumes the session.
         const late = await this.drainInbox(s.id, active, s.status === 'WAITING_PLAN' ? 'note' : undefined);
         if (late.length) {
-          if (s.status === 'WAITING_PLAN') await this.expire(s);
+          if (s.status === 'WAITING_PLAN') await this.expire(s, this.channel(s), '已按新意见重新规划');
           next = formatInboxMessages(late, this.secrets);
           trigger = inboxTrigger(late);
         }
@@ -333,7 +339,8 @@ export class SessionOrchestrator extends TurnRuntime {
       const [trees, mrs, watches] = await Promise.all([
         this.repo.listActiveWorktrees(s.id), this.repo.listSessionMergeRequests(s.id), this.repo.listSessionWatches(s.id, true),
       ]);
-      const systemPrompt = buildSystemPrompt(s, trees, mrs, gate.readonly, watches, profile?.assignedToBot, !!closeTool);
+      const author = profile?.issueAuthor ?? (await this.gitlab.getIssue(s.hubProjectId, s.hubIssueIid))?.author?.username;
+      const systemPrompt = buildSystemPrompt(s, trees, mrs, gate.readonly, watches, profile?.assignedToBot, !!closeTool, author, active.speaker);
       controller.signal.throwIfAborted();
       let result: string;
       try {
@@ -366,6 +373,7 @@ export class SessionOrchestrator extends TurnRuntime {
         await streamer.flush(result);
       } else if (plan && (submittedPlan || trigger === 'plan' || (!unified && !profile?.readonly && !closeRequested))) {
         const approval = await this.repo.createApprovalRequest(s.id, 'PLAN', 'Plan', {});
+        await reportExpiredApprovals(this.repo, s, approval.replacedIds, channel, this.extensions.hooks?.onApprovalResolved, this.secrets);
         await this.repo.updateApprovalNoteId(approval.id, note.id);
         await this.state(s, 'WAITING_PLAN');
         await streamer.flush(renderPlanApprovalCard(submittedPlan ?? result, approval.id));
@@ -411,7 +419,7 @@ export class SessionOrchestrator extends TurnRuntime {
         await streamer?.flush(cause.message);
         return cause;
       }
-      await this.expire(s);
+      await this.expire(s, channel, cause instanceof StopTurn ? '本轮已中止' : '轮次已结束');
       if (cause instanceof StopTurn) {
         await streamer?.flush('本轮已中止。');
         await this.state(s, 'IDLE');
@@ -433,7 +441,7 @@ export class SessionOrchestrator extends TurnRuntime {
     await this.stop(s);
     await this.withLease(s, async (session) => {
       await this.repo.expireSessionWatches(session.id);
-      await this.expire(session);
+      await this.expire(session, this.channel(session), '工单已关闭');
       await this.archiveWorktrees(session.id);
       await this.state(session, 'DONE');
     });
@@ -450,7 +458,7 @@ export class SessionOrchestrator extends TurnRuntime {
           const hint = capabilities.find(pack => normalizeHubValue(pack.name) === name)?.setupHint;
           return hint ? name + '：' + hint : name;
         }).join('、')) + '）' : '✅ 已就绪';
-        return `| ${escapeTableCell(agent.description)} | ${escapeTableCell(agent.label, 'code')} | ${status} |`;
+        return `| ${escapeTableCell(this.extensions.describeAgent?.(agent, capabilities) ?? agent.description)} | ${escapeTableCell(agent.label, 'code')} | ${status} |`;
       });
       await this.gitlab.createIssueNote(project, iid, redactGitUrl([
         '### 可用能力',
@@ -485,13 +493,17 @@ export class SessionOrchestrator extends TurnRuntime {
     if (s.status === 'DONE') return;
     // Insert before trying the lease. Either the current turn drains this event, or this delivery wakes it.
     await this.repo.enqueueSessionInbox({ sessionId: s.id, eventId: eventId ?? randomUUID(),
-      sourceKind: 'note', senderUsername: intent.username, content: redactGitUrl(intent.comment ?? s.issueTitle, this.secrets) });
+      sourceKind: 'note', senderId: intent.userId, senderUsername: intent.username, content: redactGitUrl(intent.comment ?? '', this.secrets) });
     try {
       await this.withLease(s, async (session, active) => {
-        if (session.status === 'WAITING_TOOL' || session.status === 'DONE') return;
+        if (session.status === 'WAITING_TOOL') {
+          await this.answerQueuedQuestion(session, active);
+          return;
+        }
+        if (session.status === 'DONE') return;
         const pending = await this.drainInbox(s.id, active);
         if (!pending.length) return;
-        await this.expire(session);
+        await this.expire(session, this.channel(session), '已按新意见重新规划');
         if (session.status === 'WAITING_PLAN') session.permissionMode = 'plan';
         const prompt = formatInboxMessages(pending, this.secrets);
         await this.run(session, active, prompt);
@@ -515,7 +527,25 @@ export class SessionOrchestrator extends TurnRuntime {
       ].filter(Boolean).join('\n\n'), this.secrets),
     );
   }
-  private async handleApprovalIntent(s: IssueSessionRow, intent: ParsedUserIntent, question?: ApprovalRequestRow) {
+  private async answerQueuedQuestion(s: IssueSessionRow, active: Active, published?: ApprovalRequestRow) {
+    const card = published ?? await this.repo.getLatestPendingApproval(s.id);
+    if (card?.approvalType !== 'ASK_USER') return;
+    // Enqueuers either see the released lease or leave a note for this owner.
+    while (!await this.repo.releaseIfInboxEmpty(s.id, active.owner, 'note')) {
+      active.controller.signal.throwIfAborted();
+      const [reply] = await this.repo.drainSessionInbox(s.id, active.owner, 'note', true);
+      if (!reply) return;
+      if (!reply.senderId || !reply.senderUsername) {
+        await this.channel(s).createNote('此前的回复缺少可核验的账号信息，请在确认卡下重新回复。');
+      } else {
+        await this.handleApprovalIntent(s, { type: 'APPROVE', userId: reply.senderId,
+          username: reply.senderUsername, comment: reply.content }, card, active);
+        if ((await this.repo.getApproval(card.id))?.status !== 'PENDING') return;
+      }
+    }
+    active.ownsLease = false;
+  }
+  private async handleApprovalIntent(s: IssueSessionRow, intent: ParsedUserIntent, question?: ApprovalRequestRow, held?: Active) {
     const pending = question ?? (
       intent.targetNoteId !== undefined
         ? await this.repo.getApprovalByNoteId(s.id, intent.targetNoteId)
@@ -546,10 +576,15 @@ export class SessionOrchestrator extends TurnRuntime {
       }
       return;
     }
-    const direct = this.registeredTools(capabilities).some(tool => tool.name === toolName && tool.directExecuteOnApproval);
-    await this.applyApproval(s, pending, intent, this.channel(s), (session, active, prompt, decision) =>
-      this.run(session, active, prompt, decision, 'continuation'),
-      direct ? (session, active, decision) => this.executeApprovedTool(session, active, decision, intent) : undefined);
+    const tool = this.registeredTools(capabilities).find(tool => tool.name === toolName);
+    await this.applyApproval(s, pending, intent, this.channel(s), async (session, active, prompt, decision) => {
+      if (decision?.status === 'REJECTED' && tool?.rejectionMessage) {
+        try { await this.channel(s).createNote(renderNote(tool.rejectionMessage, this.secrets)); }
+        catch (error) { logError('approval-rejection-note', error, this.secrets); }
+        prompt += '\n告知用户：' + tool.rejectionMessage;
+      }
+      await this.run(session, active, prompt, decision, 'continuation');
+    }, tool?.directExecuteOnApproval ? (session, active, decision) => this.executeApprovedTool(session, active, decision, intent) : undefined, held);
   }
   private async executeApprovedTool(s: IssueSessionRow, active: Active, decision: ApprovalRequestRow, intent: ParsedUserIntent) {
     const channel = this.channel(s);
@@ -604,20 +639,24 @@ export class SessionOrchestrator extends TurnRuntime {
   private async handleSessionCommand(s: IssueSessionRow, intent: ParsedUserIntent) {
     if (intent.type === 'ABORT' || intent.type === 'RESET') await this.stop(s);
     await this.withLease(s, async (session, active) => {
-      if (intent.type === 'ABORT' || intent.type === 'RESET') await this.repo.expireSessionWatches(session.id);
-      if (intent.type === 'RESET') {
-        await this.expire(session);
+      active.speaker = intent.username;
+      const reset = intent.type === 'RESET';
+      const abort = intent.type === 'ABORT';
+      const channel = this.channel(session);
+      if (reset || abort) await this.repo.expireSessionWatches(session.id);
+      await this.expire(session, channel, reset ? '工单已重置' : abort ? '本轮已中止' : '已按新指令继续处理');
+      if (reset) {
         await this.repo.resetTranscript(s.id);
         session = (await this.repo.getSession(s.id))!;
       }
-      if (intent.type === 'ABORT') {
-        await this.expire(session);
+      if (abort || (reset && !intent.comment)) {
         await this.state(session, 'IDLE');
+        await channel.createNote(reset ? '工单已重置，请回复新的任务。' : '本轮已中止。');
         return;
       }
-      await this.expire(session);
       if (intent.type === 'PLAN' || session.status === 'WAITING_PLAN') session.permissionMode = 'plan';
-      await this.run(session, active, intent.comment || session.issueTitle, undefined, intent.type === 'PLAN' ? 'plan' : 'request');
+      await this.run(session, active, intent.comment || (session.resetAt ? '请根据重置后的指令继续。' : session.issueTitle),
+        undefined, intent.type === 'PLAN' ? 'plan' : 'request');
     });
   }
 }

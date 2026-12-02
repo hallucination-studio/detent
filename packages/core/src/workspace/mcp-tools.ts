@@ -1,7 +1,7 @@
 import * as fs from 'node:fs/promises';
 import { z } from 'zod';
 import type { LiveMr } from '../gitlab/client.js';
-import { configuredSecrets, logError } from '../gitlab/redact.js';
+import { configuredSecrets, logError, workspacePathFilter } from '../gitlab/redact.js';
 import { recordMergedMr } from '../db/repository.js';
 import type { TurnProfile } from '../extensions.js';
 import type { SessionWorktreeRow } from '../types.js';
@@ -118,9 +118,24 @@ export class WorkspaceTools {
       }
       case 'detent_create_mr': {
         const i = z.object(schemas[tool]).parse(raw);
-        const p = await gitlab.getProject(i.project);
+        const [p, session] = await Promise.all([gitlab.getProject(i.project), repo.getSession(this.sessionId)]);
+        if (!session) throw Error('找不到来源工单');
+        const local = p.id === session.hubProjectId;
+        const hub = local ? p : await gitlab.getProject(session.hubProjectId);
+        const ref = '#' + session.hubIssueIid;
+        const qualified = hub.path_with_namespace + ref;
+        const refs = [qualified, ...(hub.web_url ? [hub.web_url + '/-/issues/' + session.hubIssueIid] : []), ...(local ? [ref] : [])];
+        const pattern = refs.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+        const backlink = new RegExp('(?<![\\w./-])(?:' + pattern + ')(?![\\w/-])');
+        if (!backlink.test(i.description)) {
+          // Normalize an old source footer without retargeting unrelated GitLab references.
+          const sourceFooter = new RegExp('(?:^|\\n)(?:来源工单[：:]\\s*)?' + ref + '\\s*$');
+          const body = local ? i.description : i.description.replace(sourceFooter, '').trimEnd();
+          i.description = [body, '来源工单：' + (local ? ref : qualified)].filter(Boolean).join('\n\n');
+        }
         const botId = gitlab.getBotIdentity?.()?.id;
-        const mr = await gitlab.createMergeRequest(p.id, { ...i, ...(botId && { assignee_ids: [botId] }) });
+        const relative = workspacePathFilter(this.sandbox.workspaceRoot);
+        const mr = await gitlab.createMergeRequest(p.id, { ...i, title: relative(i.title), description: relative(i.description), ...(botId && { assignee_ids: [botId] }) });
         const tree = (await repo.listActiveWorktrees(this.sessionId)).find(
           (t) => t.targetProjectId === p.id && t.branchName === mr.source_branch,
         );

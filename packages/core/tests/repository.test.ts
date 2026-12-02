@@ -185,6 +185,7 @@ it('renames the legacy session ID once across concurrent starts and restarts', a
   let field = 'legacy_session_id';
   const query = vi.spyOn(pool, 'query').mockImplementation(async (sql, args) => {
     const statement = String(sql);
+    if (statement === 'SHOW COLUMNS FROM ?? WHERE Field=?') return [[{} as RowDataPacket], []];
     if (statement === 'SHOW COLUMNS FROM issue_sessions')
       return [[{ Field: field, Type: 'varchar(128)' }, { Field: 'last_message_seq' },
         { Field: 'external_session_id', Type: 'varchar(128)' }] as RowDataPacket[], []];
@@ -210,6 +211,7 @@ it('upgrades the legacy resource key in one ALTER and skips it on subsequent sta
   const pool = createMySqlPool(loadConfig({}));
   let legacy = true;
   const query = vi.spyOn(pool, 'query').mockImplementation(async sql => {
+    if (String(sql) === 'SHOW COLUMNS FROM ?? WHERE Field=?') return [[{} as RowDataPacket], []];
     if (legacy && String(sql).startsWith('SHOW INDEX')) {
       legacy = false;
       return [[{ Key_name: 'hub_project_id' } as RowDataPacket], []];

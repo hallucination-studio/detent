@@ -6,7 +6,7 @@ export function neutralizeQuickActions(text: string) {
 }
 
 export function renderNote(text: string, secret?: string | readonly string[]) {
-  return neutralizeQuickActions(redactGitUrl(text, secret));
+  return neutralizeQuickActions(workspacePathFilter()(redactGitUrl(text, secret)));
 }
 
 function backtickFence(text: string, minimum: number) {
@@ -35,7 +35,7 @@ function codeFence(text: string, lang = '') {
 
 export const waitingToolGuidance = '> ⏸️ 当前正在等待上方审批卡确认：点 👍 放行执行；如需按新意见调整方案，请对审批卡点 👎（或回复 `/reject`），我会按你的要求重新规划。';
 export function formatUserError(error: unknown, secrets?: readonly string[]) {
-  const detail = redactGitUrl(error instanceof Error ? error.message : String(error), secrets).replace(/^Error:\s*/, '').trim();
+  const detail = workspacePathFilter()(redactGitUrl(error instanceof Error ? error.message : String(error), secrets)).replace(/^Error:\s*/, '').trim();
   if (detail.includes('error_max_turns'))
     return '本次处理步骤较多，已达到单轮步数上限并自动保存当前进度。直接回复“继续”即可从断点接着执行。';
   if (detail.includes('Agent ended without a result'))
@@ -64,16 +64,16 @@ export function renderStatus(status: SessionStatus, pending?: ApprovalRequestRow
 export function renderSummary(trees: SessionWorktreeRow[], mrs: SessionMergeRequestRow[], { includeWorktrees = false } = {}) {
   const visibleTrees = includeWorktrees ? trees : [];
   return renderNote([
-    visibleTrees.length && '### 活跃 Worktrees',
+    visibleTrees.length && '### 工作分支',
     ...visibleTrees.map(
       (t) =>
         '- ' + t.targetProjectPath + ' · ' + t.branchName + ' @ ' + (t.lastCommitSha?.slice(0, 8) ?? '—'),
     ),
-    mrs.length && '### Merge Requests',
+    mrs.length && '### 合并请求',
     ...mrs.map((m) => {
       const pipeline = m.latestPipelineId ? `#${m.latestPipelineId} ${m.latestPipelineStatus}` : '—';
       const state = m.mrState === 'merged' && m.mergeCommitSha ? 'merged @ ' + m.mergeCommitSha.slice(0, 8) : m.mrState;
-      return `- [${m.targetProjectPath}!${m.mrIid} ${m.mrTitle}](${m.mrWebUrl}) · ${state} · Pipeline ${pipeline}`;
+      return `- [${m.targetProjectPath}!${m.mrIid} ${m.mrTitle}](${m.mrWebUrl}) · ${state} · 流水线 ${pipeline}`;
     }),
   ].filter(Boolean).join('\n'));
 }
@@ -92,8 +92,9 @@ export function renderApprovalCard(card: {
   return renderNote([
     '### ' + icon + ' ' + title + (badge ? ' [' + escapeTableCell(badge) + ']' : ''),
     ['| 项目 | 内容 |', '| :--- | :--- |', ...rows.map(([key, value]) => '| ' + escapeTableCell(key) + ' | ' + value + ' |')].join('\n'),
-    body, details && '<details><summary>' + details.summary + '</summary>\n\n' + details.content + '\n\n</details>',
+    body,
     '> 请' + approverHint + '点 👍 或回复 `/approve` 放行 · 👎 或 `/reject <原因>` 拒绝',
+    details && '<details><summary>' + details.summary + '</summary>\n\n' + details.content + '\n\n</details>',
     '<sub>审批单 ' + inlineCode(approvalId) + '</sub>',
   ].filter(Boolean).join('\n\n'));
 }
@@ -101,24 +102,28 @@ export function renderApprovalCard(card: {
 export function renderToolApprovalCard(
   a: Pick<ApprovalRequestRow, 'id' | 'toolName' | 'toolInput' | 'approvalType'>,
   approverHint?: string,
+  description?: string,
+  scope?: string,
 ) {
   const { questions } = a.toolInput;
   if (a.approvalType === 'ASK_USER') {
     const lines = (Array.isArray(questions) ? questions : [])
       .filter(q => typeof q?.question === 'string')
-      .map((q, i) => `${i + 1}. ${neutralizeQuickActions(q.question)}`);
+      .map((q, i, all) => [
+        (all.length > 1 ? '问题 ' + (i + 1) + '：' : '') + q.question,
+        ...(Array.isArray(q.options) ? q.options.flatMap((opt: { label?: unknown; description?: unknown } | null, index: number) =>
+          typeof opt?.label === 'string' ? [`${index + 1}. **${opt.label}**${opt.description ? ' — ' + opt.description : ''}`] : []) : []),
+      ].join('\n'));
     return renderNote([
-      '### 💬 需要你的确认',
-      lines.join('\n'),
-      '> 💬 直接回复你的确认内容即可继续（或回复 `/abort` 取消）。',
-    ].filter(Boolean).join('\n\n'));
+      '### 💬 需要你的确认', lines.join('\n\n'),
+      '> 💬 直接回复“按推荐方案”或选项编号即可继续（或回复 /abort 取消）。',
+    ].join('\n\n'));
   }
-  const entries = Object.entries(a.toolInput);
-  const simple = entries.length && entries.every(([, value]) => value === null || typeof value !== 'object');
-  const rows: [string, string][] = [['工具', escapeTableCell(a.toolName, 'code')]];
-  if (simple) for (const [key, value] of entries) rows.push([key, escapeTableCell(String(value))]);
-  return renderApprovalCard({ icon: '🛡️', title: '工具执行审批', rows, approvalId: a.id, approverHint,
-    details: simple ? undefined : { summary: '调用参数', content: codeFence(JSON.stringify(a.toolInput, null, 2), 'json') } });
+  const target = a.toolInput.environment ?? a.toolInput.project ?? a.toolInput.target_project_id ?? a.toolInput.target;
+  return renderApprovalCard({ icon: '🛡️', title: '工具执行审批', approvalId: a.id, approverHint,
+    rows: [['批准后执行', escapeTableCell(description ?? '执行本工单申请的操作')],
+      ['影响范围', escapeTableCell(String(target ?? scope ?? '本工单'))]],
+    details: { summary: '调用参数', content: codeFence(JSON.stringify(a.toolInput, null, 2), 'json') } });
 }
 export interface ToolStep {
   id: string;
@@ -182,9 +187,8 @@ export class NoteStreamer {
       .then(async previous => {
         if (this.written === this.revision) return previous;
         const revision = this.revision;
-        const body = renderNote([this.heading, this.draft, renderTrace(this.steps), await this.summary()]
-          .filter(Boolean).join('\n\n'), this.secrets);
-        const visible = this.relativePaths(body);
+        const body = [this.heading, this.draft, renderTrace(this.steps), await this.summary()].filter(Boolean).join('\n\n');
+        const visible = renderNote(this.relativePaths(body), this.secrets);
         await this.update(visible);
         this.written = revision;
         return visible;

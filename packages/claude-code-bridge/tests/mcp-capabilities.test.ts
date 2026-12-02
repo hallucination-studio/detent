@@ -49,6 +49,8 @@ it('wires onReady packs into profile resolution and permits an MCP mutation only
   });
   vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
   vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockResolvedValue(null);
+  vi.spyOn(GitLabClient.prototype, 'getIssue').mockResolvedValue({ id: 42, iid: 42, title: 'Bridge test',
+    description: null, state: 'opened', labels: [], author: { id: 40, username: 'maintainer', name: 'Maintainer' } });
   vi.spyOn(GitLabClient.prototype, 'getProject').mockImplementation(git.getProject);
   vi.spyOn(GitLabClient.prototype, 'buildAuthenticatedCloneUrl').mockImplementation(git.buildAuthenticatedCloneUrl);
   vi.spyOn(GitLabClient.prototype, 'hasApprovalPermission').mockImplementation(async (_project, user) => user === 40);

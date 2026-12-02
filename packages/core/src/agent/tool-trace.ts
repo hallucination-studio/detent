@@ -78,7 +78,7 @@ export class ToolTrace {
     const content = value && typeof value === 'object' && 'content' in value ? value.content : value;
     if (Array.isArray(content) && content.length && content.every(part => part?.type === 'text' && typeof part.text === 'string'))
       value = content.map(part => part.text).join('\n');
-    step.result = prefix + (preview(value, this.redact) || '""');
+    step.result = this.redact(prefix) + (preview(value, this.redact) || '""');
     this.progress({ ...step });
   }
 

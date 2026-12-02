@@ -1,8 +1,7 @@
 import type { SessionOrchestrator } from '../orchestrator/session-orchestrator.js';
 import type { AppConfig } from '../config.js';
-import type { DetentExtensions, WebhookExtension } from '../extensions.js';
+import type { WebhookExtension } from '../extensions.js';
 import { SessionBusy } from '../orchestrator/turn-runtime.js';
-import { sendEventNotification } from './notifier.js';
 import { z } from 'zod';
 import { logError } from '../gitlab/redact.js';
 import type { GitLabClient } from '../gitlab/client.js';
@@ -79,7 +78,7 @@ export async function evaluateEventPolicy(policy: Policy, event: NormalizedGitLa
 }
 
 export function matchHubEvent(gitlab: GitLabClient, config: AppConfig, event: NormalizedGitLabEvent,
-  decision?: DecisionClient, onNotify?: DetentExtensions['onNotify']): NonNullable<ReturnType<WebhookExtension>> {
+  decision?: DecisionClient): NonNullable<ReturnType<WebhookExtension>> {
   const hub = config.gitlabHubProjectId;
   return { key: `policy/${event.project.id}/${event.mr?.iid ?? event.issue?.iid ?? event.ref ?? event.eventId}`,
     async handle(orchestrator) {
@@ -88,9 +87,10 @@ export function matchHubEvent(gitlab: GitLabClient, config: AppConfig, event: No
       if (action === 'ignore') return;
       const body = [event.summary, event.url].filter(Boolean).join('\n');
       if (action === 'notify') {
-        await sendEventNotification(gitlab, config, { eventId: event.eventId, projectId: event.project.id,
-          issueIid: event.issue?.iid, mrIid: event.mr?.iid, sha: event.sha, body,
-          target: rule?.notifyTarget ?? 'resource', hubIssueLabel: rule?.hubIssueLabel }, onNotify);
+        await orchestrator.gateway.notify(gitlab, { eventId: event.eventId, projectId: event.project.id,
+          issueIid: event.issue?.iid, mrIid: event.mr?.iid, sha: event.sha, projectPath: event.project.path,
+          category: event.status === 'failed' ? 'alert' : 'notification', spec: { title: event.summary, url: event.url ? { label: 'GitLab', href: event.url } : undefined },
+          target: rule?.notifyTarget ?? 'resource', hubIssueLabel: rule?.hubIssueLabel });
         return;
       }
       if (!isCiStatusEvent(event.kind) && event.actor?.id !== undefined &&

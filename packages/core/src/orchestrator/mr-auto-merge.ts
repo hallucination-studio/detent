@@ -1,14 +1,16 @@
 import type { AgentRunner } from '../agent/runner.js';
 import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
-import type { DetentExtensions } from '../extensions.js';
+import type { DetentExtensions, InteractionAction, InteractionResolution } from '../extensions.js';
 import type { GitLabClient, LiveMr, MergeRequestDiscussion } from '../gitlab/client.js';
 import { logError } from '../gitlab/redact.js';
 import type { IssueSessionRow, MrWorkflowRunRow, ParsedUserIntent } from '../types.js';
 import { EphemeralSandbox } from '../workspace/ephemeral-sandbox.js';
-import { loadHubUsers, resolveUserRefs, type HubUsersDirectory } from '../workflows/hub-users.js';
+import { hasHubUserRole, formatUserMentions, loadHubUsers, resolveUserRefs, type HubUsersDirectory } from '../workflows/hub-users.js';
 import { MrChecks } from '../workflows/mr-checks.js';
-import { loadMrWorkflow, shouldRunMrWorkflow, type MrWorkflowConfig } from '../workflows/mr-workflows.js';
+import { hasUnsafeMergePaths, loadMrWorkflow, shouldRunMrWorkflow, type MrWorkflowConfig } from '../workflows/mr-workflows.js';
+import { InteractionGateway } from './interaction-gateway.js';
+import { createMrChannel } from './channel.js';
 import { TurnRuntime, type Active } from './turn-runtime.js';
 
 type Actor = { id?: number; username: string; bot?: boolean };
@@ -18,6 +20,10 @@ type Context = Awaited<ReturnType<MrAutoMerge['context']>>;
 function eligible(ctx: Context, override: Override) {
   return shouldRunMrWorkflow({ ...ctx.workflow, sourceBranch: ctx.mr.source_branch, targetBranch: ctx.mr.target_branch,
     draft: !!ctx.mr.draft, labels: ctx.mr.labels ?? [], override });
+}
+
+function production(ctx: Context, diffs: readonly { old_path: string; new_path: string }[]) {
+  return hasUnsafeMergePaths(diffs) || [ctx.workflow.config.environment, ctx.mr.target_branch].some(v => /^(prod|production)$/i.test(v ?? ''));
 }
 
 function checksPassed(run: MrWorkflowRunRow, config: MrWorkflowConfig, threads: MergeRequestDiscussion[]) {
@@ -62,16 +68,16 @@ function formatMerge(mr: LiveMr, run: MrWorkflowRunRow, config: MrWorkflowConfig
 export class MrAutoMerge extends TurnRuntime {
   private checks: MrChecks;
   constructor(config: AppConfig, repo: DetentRepository, private gitlab: GitLabClient, runner: AgentRunner,
-    private guard?: DetentExtensions['canAutoMergeMr']) {
-    super(config, repo);
-    this.checks = new MrChecks(new EphemeralSandbox(config, repo, gitlab), gitlab, runner);
+    private guard?: DetentExtensions['canAutoMergeMr'], gateway = new InteractionGateway(config, repo)) {
+    super(config, repo, gateway);
+    this.checks = new MrChecks(new EphemeralSandbox(config, repo, gitlab), gitlab, runner, gateway);
   }
 
   private async context(projectId: number, iid: number) {
     const hub = [this.gitlab, this.config.gitlabHubProjectId, this.config.gitlabHubDefaultBranch] as const;
     const [project, mr] = await Promise.all([this.gitlab.getProject(projectId), this.gitlab.getMergeRequest(projectId, iid)]);
     const [workflow, users] = await Promise.all([loadMrWorkflow(...hub, project.path_with_namespace), loadHubUsers(...hub)]);
-    return { mr, project, workflow, directory: users.directory };
+    return { mr, project, workflow, usersInvalid: users.invalid, directory: users.directory };
   }
 
   async handleMrChange(project: number, iid: number, explicit?: 'enabled', forceRerun = false) {
@@ -87,6 +93,8 @@ export class MrAutoMerge extends TurnRuntime {
       const match = eligible({ ...ctx, mr: live }, effective);
       if (!match.run && explicit === undefined) return;
       const run = await this.repo.upsertMrWorkflowRun({ targetProjectId: project, mrIid: iid, headSha: live.sha, autoMergeOverride: effective });
+      if (current && current.headSha !== live.sha && ['READY','BLOCKED','PENDING','RUNNING'].includes(current.status))
+        await this.finishCards(current, ctx.project.path_with_namespace, { status: 'superseded', source: 'GitLab' });
       if (!match.run) return;
       if (run.status === 'RUNNING' && session.lockedByPod) {
         // All review work owns this lease. A RUNNING row surviving its owner is interrupted.
@@ -110,13 +118,37 @@ export class MrAutoMerge extends TurnRuntime {
       active.controller.signal.throwIfAborted();
       const finished = await this.repo.getMrWorkflowRunBySha(run.targetProjectId, run.mrIid, run.headSha);
       if (!finished) throw Error('MR workflow run disappeared');
+      if (finished.status === 'SUPERSEDED') return;
+      const diffs = await this.gitlab.listMergeRequestDiffs(run.targetProjectId, run.mrIid);
+      const isProd = production(ctx, diffs);
       const blocked = finished.stepsStatus === 'FAILED' || ['ERROR', 'BLOCKED'].includes(finished.ocrStatus);
-      await this.repo.updateMrWorkflowRun(run.id, { status: blocked ? 'BLOCKED' : 'READY' });
+      await this.repo.updateMrWorkflowRun(run.id, { status: blocked ? 'BLOCKED' : 'READY', isProd });
+      const channel = createMrChannel(this.gitlab, run.targetProjectId, run.mrIid);
+      const audience = formatUserMentions([...(ctx.mr.author ? [{ gitlab: ctx.mr.author }] : []),
+        ...resolveUserRefs(ctx.directory, ctx.workflow.config.notifyUsers).users]);
+      const summaryBody = [finished.ocrSummary, finished.stepsSummary, finished.stepsStatus === 'FAILED' && audience].filter(Boolean).join('\n');
+      try {
+        if (finished.autoMergeOverride !== 'disabled') {
+          const refs = ctx.workflow.config.approvers;
+          await this.gateway.openMr({ ...finished, isProd }, ctx.project.path_with_namespace, {
+            title: ctx.mr.title, badge: run.headSha, severity: blocked ? 'warning' : 'info',
+            body: summaryBody, approverHint: formatUserMentions(resolveUserRefs(ctx.directory, refs).users) || undefined,
+            recipientRefs: refs, url: { label: 'GitLab MR', href: ctx.mr.web_url },
+          }, channel);
+        } else if (blocked && summaryBody) {
+          await this.gateway.notify(this.gitlab, { eventId: run.id + '/summary', category: 'alert', target: 'resource',
+            projectId: run.targetProjectId, mrIid: run.mrIid, projectPath: ctx.project.path_with_namespace,
+            spec: { title: ctx.mr.title, body: summaryBody, recipientRefs: ctx.workflow.config.notifyUsers } });
+        }
+      } catch (error) {
+        logError('mr-workflow-publish', error, this.secrets);
+      }
     } catch (error) {
       const message = logError('mr-workflow', error, this.secrets);
       if (!active.ownsLease) throw error;
       await this.repo.updateMrWorkflowRun(run.id, { status: 'FAILED', stepsStatus: 'FAILED', stepsSummary: message });
-      await this.gitlab.createMergeRequestNote(run.targetProjectId, run.mrIid, 'MR 工作流执行失败 · ' + message);
+      await this.gateway.notify(this.gitlab, { eventId: run.id + '/failed', category: 'alert', target: 'resource',
+        projectId: run.targetProjectId, mrIid: run.mrIid, projectPath: ctx.project.path_with_namespace, spec: { title: 'MR 工作流执行失败 · ' + message } });
     }
   }
 
@@ -135,28 +167,65 @@ export class MrAutoMerge extends TurnRuntime {
       await this.cancel(project, iid);
       return;
     }
-    const ctx = await this.context(project, iid);
-    const { mr, workflow, directory } = ctx;
-    if (!mr.sha || mr.state !== 'opened' || (expectedSha && mr.sha !== expectedSha)) return;
-    const run = await this.repo.getMrWorkflowRunBySha(project, iid, mr.sha);
-    if (!run || !eligible(ctx, run.autoMergeOverride).run) return;
-    if (!await this.authorized(project, actor, workflow.config.approvers, directory)) return;
-    const s = await this.repo.getOrCreateMrSession(project, iid, mr.title);
-    await this.withLease(s, async () => {
-      const current = await this.repo.getMrWorkflowRunBySha(project, iid, run.headSha);
-      if (intent.type === 'WAIVE_OCR' && current?.ocrStatus === 'BLOCKED') {
+    const sha = expectedSha ?? (await this.gitlab.getMergeRequest(project, iid)).sha;
+    if (!sha) return;
+    let action: 'waive_ocr' | 'approve' | 'reject';
+    switch (intent.type) {
+      case 'WAIVE_OCR': action = 'waive_ocr'; break;
+      case 'APPROVE': action = 'approve'; break;
+      default: action = 'reject';
+    }
+    await this.vote(project, iid, sha, actor, { action, source: 'GitLab', comment: intent.comment });
+  }
+
+  async vote(project: number, iid: number, sha: string, actor: Actor,
+    action: Pick<InteractionAction, 'action' | 'source' | 'comment' | 'policy'>) {
+    const session = await this.repo.getSessionByMr(project, iid);
+    if (!session) return { ok: false, message: 'MR 工作流不存在' };
+    let outcome = { ok: false, message: 'MR 已失效或工作流已关闭' };
+    await this.withLease(session, async (_, active) => {
+      const [ctx, row] = await Promise.all([this.context(project, iid), this.repo.getMrWorkflowRunBySha(project, iid, sha)]);
+      if (!row || !['READY', 'BLOCKED'].includes(row.status) || ctx.mr.state !== 'opened' || ctx.mr.sha !== sha ||
+          !eligible(ctx, row.autoMergeOverride).run) return;
+      if (ctx.usersInvalid || !await this.authorized(project, actor, ctx.workflow.config.approvers, ctx.directory)) {
+        outcome.message = '无 MR 审批权限';
+        return;
+      }
+      const resolve = (status: InteractionResolution['status']) => this.finishCards(row, ctx.project.path_with_namespace,
+        { status, source: action.source, actorUsername: actor.username, comment: action.comment });
+      if (action.action === 'waive_ocr') {
+        if (row.ocrStatus !== 'BLOCKED') { outcome.message = '当前 OCR 状态不可豁免'; return; }
         const threads = await this.gitlab.listMergeRequestDiscussions(project, iid);
-        // GitLab can require all threads resolved. Waive only OCR threads without human follow-ups.
-        const ownThreads = threads.filter(t => current.blockingDiscussionIds.includes(t.id) &&
+        const ownThreads = threads.filter(t => row.blockingDiscussionIds.includes(t.id) &&
           t.notes.some(n => n.resolvable && !n.resolved) && t.notes.every(n => n.system || this.gitlab.isBotUser(n.author?.id, n.author?.username)));
         await Promise.all(ownThreads.map(t => this.gitlab.resolveMergeRequestDiscussion(project, iid, t.id)));
-        await this.repo.updateMrWorkflowRun(run.id, { ocrStatus: 'WAIVED', ocrWaivedBy: actor.username });
-        await this.gitlab.createMergeRequestNote(project, iid, `@${actor.username} 已豁免 OCR · ${run.headSha}\n${intent.comment ?? ''}`);
-      } else if (intent.type === 'APPROVE') await this.repo.updateMrWorkflowRun(run.id, { approvedBy: actor.username });
-      else if (intent.type === 'REJECT' && current?.approvedBy?.toLowerCase() === actor.username.toLowerCase())
-        await this.repo.updateMrWorkflowRun(run.id, { approvedBy: null });
+        await this.repo.updateMrWorkflowRun(row.id, { ocrStatus: 'WAIVED', ocrWaivedBy: actor.username });
+        await resolve('waived');
+      } else if (action.action === 'reject') {
+        // Native GitLab unapproval withdraws only the actor's own vote.
+        if (!action.comment && row.approvedBy?.toLowerCase() !== actor.username.toLowerCase()) return;
+        await this.repo.updateMrWorkflowRun(row.id, { approvedBy: null, ...(action.comment && { autoMergeOverride: 'disabled' as const }) });
+        await resolve('rejected');
+        outcome = { ok: true, message: '已拒绝' };
+        return;
+      } else if (action.action === 'merge') {
+        const message = await this.merge(project, iid, sha, ctx, row, active, { actor, ...action });
+        outcome = { ok: !message, message: message ?? '已合并' };
+        return;
+      } else {
+        await this.repo.updateMrWorkflowRun(row.id, { approvedBy: actor.username });
+        await resolve('approved');
+      }
+      const current = await this.repo.getMrWorkflowRunBySha(project, iid, sha);
+      if (current) await this.merge(project, iid, sha, ctx, current, active);
+      outcome = { ok: true, message: '已处理' };
     });
-    await this.evaluateAndMaybeMerge(project, iid, mr.sha);
+    return outcome;
+  }
+
+  private async finishCards(row: MrWorkflowRunRow, projectPath: string, resolution: InteractionResolution) {
+    const channel = createMrChannel(this.gitlab, row.targetProjectId, row.mrIid);
+    await this.gateway.resolveMr(row, projectPath, resolution, channel);
   }
 
   private async cancel(project: number, iid: number) {
@@ -175,7 +244,8 @@ export class MrAutoMerge extends TurnRuntime {
         });
       });
     }
-    await this.gitlab.createMergeRequestNote(project, iid, '已取消此 MR 的自动合并。');
+    if (run) await this.finishCards(run, (await this.gitlab.getProject(project)).path_with_namespace,
+      { status: 'expired', source: 'GitLab', comment: '已取消此 MR 的自动合并。' });
   }
 
   private async approved(run: MrWorkflowRunRow, ctx: Context) {
@@ -204,50 +274,74 @@ export class MrAutoMerge extends TurnRuntime {
     if (!session) return;
     await this.withLease(session, async (_, active) => {
       const [ctx, row] = await Promise.all([this.context(project, iid), this.repo.getMrWorkflowRunBySha(project, iid, sha)]);
-      const { mr, workflow } = ctx;
-      if (!row || mr.sha !== sha || !['READY', 'BLOCKED'].includes(row.status)) return;
-      if (mr.state === 'merged') {
-        await this.repo.updateMrWorkflowRun(row.id, { status: 'MERGED', mergedSha: mr.merge_commit_sha ?? mr.squash_commit_sha ?? sha });
-        return;
-      }
-      if (!liveGates(ctx, row)) return;
-      const config = workflow.config;
-      if (!checksPassed(row, config, await this.gitlab.listMergeRequestDiscussions(project, iid)) || !await this.approved(row, ctx)) return;
-      const diffs = await this.gitlab.listMergeRequestDiffs(project, iid);
-      const complete = mr.changes_count == null || (/^\d+$/.test(mr.changes_count) && Number(mr.changes_count) === diffs.length);
-      const guard = complete ? await this.guard?.({ projectId: project, projectPath: ctx.project.path_with_namespace, mrIid: iid,
-        sourceBranch: mr.source_branch, targetBranch: mr.target_branch, diffs }) : { ok: false, reason: '无法核验完整的 MR 文件清单' };
-      if (guard && !guard.ok) {
-        const body = [row.ocrSummary, '自动合并已阻止 · ' + guard.reason].filter(Boolean).join('\n\n');
-        if (row.summaryNoteId) await this.gitlab.updateMergeRequestNote(project, iid, row.summaryNoteId, body);
-        else {
-          const note = await this.gitlab.createMergeRequestNote(project, iid, body);
-          await this.repo.updateMrWorkflowRun(row.id, { summaryNoteId: note.id });
-        }
-        await this.repo.updateMrWorkflowRun(row.id, { status: 'BLOCKED' });
-        return;
-      }
-      const { rewriteDescription, squash, removeSourceBranch } = config.merge;
-      const commits = rewriteDescription || squash ? await this.gitlab.listMergeRequestCommits(project, iid) : [];
-      const [live, current, freshDiscussions] = await Promise.all([
-        this.gitlab.getMergeRequest(project, iid),
-        this.repo.getMrWorkflowRunBySha(project, iid, sha),
-        this.gitlab.listMergeRequestDiscussions(project, iid),
-      ]);
-      if (!current || current.autoMergeOverride === 'disabled' || !liveGates({ ...ctx, mr: live }, current) ||
-          live.target_branch !== mr.target_branch || live.source_branch !== mr.source_branch ||
-          !checksPassed(current, config, freshDiscussions) || !await this.approved(current, { ...ctx, mr: live })) return;
-      const formatted = formatMerge(live, current, config, diffs.map(d => d.new_path), commits.map(c => c.title));
-      active.controller.signal.throwIfAborted();
-      if (rewriteDescription && formatted.description !== live.description)
-        await this.gitlab.updateMergeRequest(project, iid, { description: formatted.description });
-      active.controller.signal.throwIfAborted();
-      const merged = await this.gitlab.mergeMergeRequest(project, iid, { sha, squash,
-        should_remove_source_branch: removeSourceBranch, squash_commit_message: squash ? formatted.message : undefined });
-      if (merged.state !== 'merged') throw Error('GitLab 未确认 MR 已合并');
-      const mergedSha = merged.merge_commit_sha ?? merged.squash_commit_sha ?? merged.sha;
-      await this.repo.updateMrWorkflowRun(row.id, { status: 'MERGED', mergedSha });
-      await this.gitlab.createMergeRequestNote(project, iid, '✅ 工作流验证通过，已合并 · ' + mergedSha);
+      if (row) await this.merge(project, iid, sha, ctx, row, active);
     });
+  }
+
+  private async merge(project: number, iid: number, sha: string, ctx: Context, row: MrWorkflowRunRow, active: Active,
+    proxy?: { actor: Actor; policy?: InteractionAction['policy']; source: string; comment?: string }) {
+    const { mr, workflow } = ctx;
+    if (mr.sha !== sha || !['READY', 'BLOCKED'].includes(row.status)) return 'MR head SHA 或状态已变更';
+    if (mr.state === 'merged') {
+      await this.repo.updateMrWorkflowRun(row.id, { status: 'MERGED', mergedSha: mr.merge_commit_sha ?? mr.squash_commit_sha ?? sha });
+      await this.finishCards(row, ctx.project.path_with_namespace, { status: 'merged', source: 'GitLab', actorUsername: mr.merge_user?.username });
+      return 'MR 已合并';
+    }
+    if (!liveGates(ctx, row)) return 'MR 状态、冲突、工作流策略或 CI 未通过';
+    const config = workflow.config;
+    if (!checksPassed(row, config, await this.gitlab.listMergeRequestDiscussions(project, iid))) return 'OCR、自定义步骤或讨论串未通过';
+    if (!proxy && !await this.approved(row, ctx)) return '等待审批';
+    const diffs = await this.gitlab.listMergeRequestDiffs(project, iid);
+    const complete = diffs.length > 0 && diffs.every(d => d.old_path && d.new_path) &&
+      (mr.changes_count == null || (/^\d+$/.test(mr.changes_count) && Number(mr.changes_count) === diffs.length));
+    const isProd = production(ctx, diffs);
+    let reason: string | undefined;
+    if (!complete) reason = '无法核验完整的 MR 文件清单';
+    else if (isProd && (!proxy || proxy.policy?.allowProdProxyMerge === false)) reason = '生产 MR 需要显式授权或在 GitLab 合并';
+    else if (isProd && !hasHubUserRole(ctx.directory, proxy!.actor.username, 'prod_approver')) reason = '需要生产审批人授权';
+    else if (isProd && mr.head_pipeline?.status !== 'success') reason = '生产 MR 需要成功的 CI';
+    else {
+      const guard = await this.guard?.({ projectId: project, projectPath: ctx.project.path_with_namespace, mrIid: iid,
+        sourceBranch: mr.source_branch, targetBranch: mr.target_branch, diffs });
+      if (guard && !guard.ok) reason = guard.reason;
+    }
+    if (reason) {
+      if (!proxy && row.status !== 'BLOCKED') {
+        await this.repo.updateMrWorkflowRun(row.id, { status: 'BLOCKED' });
+        await this.gateway.notify(this.gitlab, { eventId: row.id + '/blocked', category: 'alert', target: 'resource',
+          projectId: project, mrIid: iid, projectPath: ctx.project.path_with_namespace, spec: { title: '自动合并已阻止 · ' + reason } });
+      } else if (!proxy && !isProd && complete) {
+        await this.gateway.notify(this.gitlab, { eventId: row.id + '/guard', category: 'alert', target: 'resource', projectId: project,
+          mrIid: iid, spec: { title: '自动合并已阻止 · ' + reason } });
+      }
+      return reason;
+    }
+    const { rewriteDescription, squash, removeSourceBranch } = config.merge;
+    const commits = rewriteDescription || squash ? await this.gitlab.listMergeRequestCommits(project, iid) : [];
+    const [live, current, freshDiscussions] = await Promise.all([
+      this.gitlab.getMergeRequest(project, iid),
+      this.repo.getMrWorkflowRunBySha(project, iid, sha),
+      this.gitlab.listMergeRequestDiscussions(project, iid),
+    ]);
+    if (!current || current.autoMergeOverride === 'disabled' || !liveGates({ ...ctx, mr: live }, current) ||
+        live.target_branch !== mr.target_branch || live.source_branch !== mr.source_branch ||
+        !checksPassed(current, config, freshDiscussions) || (isProd && (live.head_pipeline?.status !== 'success' ||
+          live.head_pipeline.sha !== sha)) || (!proxy && !await this.approved(current, { ...ctx, mr: live }))) return '合并前复核未通过，SHA、CI 或审批状态已变更';
+    const formatted = formatMerge(live, current, config, diffs.map(d => d.new_path), commits.map(c => c.title));
+    active.controller.signal.throwIfAborted();
+    if (rewriteDescription && formatted.description !== live.description)
+      await this.gitlab.updateMergeRequest(project, iid, { description: formatted.description });
+    active.controller.signal.throwIfAborted();
+    const merged = await this.gitlab.mergeMergeRequest(project, iid, { sha, squash,
+      should_remove_source_branch: removeSourceBranch, squash_commit_message: squash ? formatted.message : undefined });
+    if (merged.state !== 'merged') throw Error('GitLab 未确认 MR 已合并');
+    const mergedSha = merged.merge_commit_sha ?? merged.squash_commit_sha ?? merged.sha;
+    if (proxy) {
+      const links = await this.repo.findMergeRequest(project, iid);
+      await Promise.all(links.map(link => this.repo.markMergeRequestMerged(link.id, mergedSha ?? sha, proxy.actor.username, link.worktreeId, link.sessionId, true)));
+    }
+    await this.repo.updateMrWorkflowRun(row.id, { status: 'MERGED', mergedSha, ...(proxy && { approvedBy: proxy.actor.username }) });
+    await this.finishCards(row, ctx.project.path_with_namespace, { status: 'merged', actorUsername: proxy?.actor.username,
+      source: proxy?.source ?? 'GitLab', comment: [isProd && '生产 MR 显式授权合并', sha, proxy?.comment].filter(Boolean).join(' · ') });
   }
 }

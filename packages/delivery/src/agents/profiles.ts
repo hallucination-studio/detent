@@ -1,8 +1,9 @@
 import {
+  hasUnsafeMergePaths,
   manualGitLabWrite, escapeMarkdownCell, formatUserMentions, hasHubUserRole, listActiveUsersByRole, loadHubUsers, loadHubAgents, logError, matchHubAgent, missingHubCapabilities, renderAgentSystemPrompt,
   type DetentCapabilityPack, type TurnProfile, type TurnProfileResolver, type WorkflowApproverTier,
 } from '@detent/core';
-import { environmentConfig, hasUnsafeMergePaths, isBotName, isProdEnv, mentionOwners, resolveEnvironmentOwners, type DeliveryConfig } from '../config.js';
+import { environmentConfig, isBotName, isProdEnv, mentionOwners, resolveEnvironmentOwners, type DeliveryConfig } from '../config.js';
 import type { JumpServerCapability } from '../jumpserver/tools.js';
 
 const governedTools = new Set(['jms_job', 'detent_create_release', 'jms_exec']);
@@ -158,13 +159,13 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       const requiresProd = await approvalTier(params) === 'prod';
       let ownerRequirement = '';
       if (targetEnv?.ownerRefs?.length && !targetEnv.ownerBot) {
-        if (!targetEnv.owners?.length) return (denial ? denial + '，' : '') + '请在 Hub users.json 中配置活跃的环境负责人。';
+        if (!targetEnv.owners?.length) return { hint: (denial ? denial + '，' : '') + '请在 Hub users.json 中配置活跃的环境负责人。', refs: [] };
         const mentions = mentionOwners(targetEnv.owners);
         const env = params.toolInput?.environment;
         const envLabel = typeof env === 'string' && env ? ' [' + escapeMarkdownCell(env) + ']' : '';
-        if (!requiresProd) return denial
+        if (!requiresProd) return { refs: targetEnv.ownerRefs, hint: denial
           ? denial + envLabel + ' 环境作业，需要环境负责人（' + mentions + '）在审批卡上点 👍 放行。'
-          : '环境负责人 ' + mentions;
+          : '环境负责人 ' + mentions };
         ownerRequirement = '，同时须为' + envLabel + ' 环境负责人（' + mentions + '）';
       }
       if (!requiresProd) return undefined;
@@ -181,9 +182,12 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       if (prodRoleUsers.length) {
         const mentions = formatUserMentions(prodRoleUsers);
         const role = 'Hub users.json 的 prod_approver 角色';
-        return denial
+        const refs = targetEnv?.ownerRefs?.length && !targetEnv.ownerBot ? prodRoleUsers
+          .filter(u => targetEnv.owners?.some(name => name.toLowerCase() === u.gitlab.username.toLowerCase())).map(u => 'user:' + u.id)
+          : ['role:prod_approver'];
+        return { refs, isProd: true, hint: denial
           ? denial + '该操作，需要指定生产审批人（' + role + '：' + mentions + '，且为 ' + hub + ' 成员' + ownerRequirement + '）在审批卡上点 👍 放行。'
-          : '生产审批人（' + role + '：' + mentions + '，需为 ' + hub + ' 成员' + ownerRequirement + '）';
+          : '生产审批人（' + role + '：' + mentions + '，需为 ' + hub + ' 成员' + ownerRequirement + '）' };
       }
 
       const level = config.prodMinAccessLevel;
@@ -199,9 +203,12 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       const required = scope + '（' + level + '）及以上成员' + ownerRequirement;
       const mentions = mentionOwners(approvers);
       const guidance = '当前未查到非 Bot 成员，请在 ' + hubPath + ' 或其父群组添加 ' + role + ' 成员，或在 Hub users.json 配置 prod_approver 角色';
-      if (!denial) return mentions ? scope + ' 及以上成员（' + mentions + '）' + ownerRequirement : required + '（' + guidance + '）。';
-      return denial + '该操作：需要 ' + required + '审批' + (mentions
-        ? '。请 ' + mentions + ' 在审批卡上点 👍 放行。' : '（' + guidance + '）。');
+      const refs = usersDoc.directory.users.filter(u => u.active && approvers.some(name => name.toLowerCase() === u.gitlab.username.toLowerCase()) &&
+        (!targetEnv?.ownerRefs?.length || targetEnv.ownerBot || targetEnv.owners?.some(name => name.toLowerCase() === u.gitlab.username.toLowerCase())))
+        .map(u => 'user:' + u.id);
+      if (!denial) return { refs, isProd: true, hint: mentions ? scope + ' 及以上成员（' + mentions + '）' + ownerRequirement : required + '（' + guidance + '）。' };
+      return { hint: denial + '该操作：需要 ' + required + '审批' + (mentions
+        ? '。请 ' + mentions + ' 在审批卡上点 👍 放行。' : '（' + guidance + '）。') };
     }
     // A removed tool cannot be approved by any member. Keep stale cards silent.
     if (ctx.purpose === 'approval' && ctx.approval && !authorized(ctx.approval))
@@ -226,9 +233,11 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         return (isJob(approval) && !!env?.ownerRefs?.length && !env.ownerBot) ||
           await approvalTier(approval) === 'prod' || !!await selected.requiresHumanApproval?.(approval);
       },
-      resolveApproverHint: approverMessage,
+      async resolveApproverHint(params) {
+        return await approverMessage(params) ?? selected.resolveApproverHint?.(params);
+      },
       async formatApprovalDenial(params) {
-        return await approverMessage(params, params.username) ?? selected.formatApprovalDenial?.(params);
+        return (await approverMessage(params, params.username))?.hint ?? selected.formatApprovalDenial?.(params);
       },
       ...(!selected.blockedMessage && canCloseIssue && {
         async canCloseIssue(context) {

@@ -1,12 +1,12 @@
 export { loadHubCapabilities, resolveSecretRef, resolveSecretTemplate, resolveHubMcpCapabilities,
   type HubCapabilitiesDocument, type HubCapabilityEntry } from './workflows/hub-capabilities.js';
 export {
-  findHubUserByGitLabUsername, formatUserMentions, hasHubUserRole, isValidUserRef, listActiveUsersByRole,
+  findHubUserByChannel, findHubUserByGitLabUsername, formatUserMentions, hasHubUserRole, isValidUserRef, listActiveUsersByRole,
   loadHubUsers, parseHubUsersJson, resolveUserRefs,
   type HubUser, type HubUsersDirectory, type HubUsersDocument, type ResolvedUserRefs,
 } from './workflows/hub-users.js';
 export {
-  DEFAULT_MR_WORKFLOW, loadMrWorkflow, matchGlob, shouldRunMrWorkflow,
+  hasUnsafeMergePaths, DEFAULT_MR_WORKFLOW, loadMrWorkflow, matchGlob, shouldRunMrWorkflow,
   type MrWorkflowConfig, type MrWorkflowStep, type OcrRuleEntry, type OcrSeverity,
 } from './workflows/mr-workflows.js';
 export {
@@ -35,13 +35,14 @@ export {
   parseHubAgentMarkdown, parseHubSkillMarkdown, loadHubAgents, matchHubAgent, resolveHubAgentCapabilities, renderAgentSystemPrompt,
   type HubAgent, type HubSkill,
 } from './workflows/hub-agents.js';
-export { escapeTableCell as escapeMarkdownCell, neutralizeQuickActions, renderApprovalCard, type ToolStep } from './gitlab/note-streamer.js';
+export { escapeTableCell as escapeMarkdownCell, neutralizeQuickActions, type ToolStep } from './gitlab/note-streamer.js';
 export { createWebhookApp, DETENT_WEBHOOK_EVENTS, actionableIssueAssign, isWatchableTerminalEvent, normalizeGitLabEvent } from './gitlab/webhook.js';
 export { SessionOrchestrator, SessionBusy } from './orchestrator/session-orchestrator.js';
 export { recordMergedMr, type DetentRepository } from './db/repository.js';
 export type { ApprovalMode, ApprovalRequestRow, ApprovalType, IssueSessionRow, SessionKind, SessionInboxRow, InboxStatus, NormalizedGitLabEvent, PermissionMode, SessionMergeRequestRow } from './types.js';
 export type {
   AnyDetentExtensionTool, ExtensionToolContext, ExtensionWebhookEvent, DetentCapabilityPack, DetentExtensions, DetentExtensionTool, SessionLifecycleHooks,
+  ApprovalCardSpec, InteractionSpec, InteractionEvent, InteractionTicket, InteractionAction, InteractionResolution, DetentInteractionExtension,
   EventNotification, IssueClosePolicy, SandboxScope, ToolGovernancePolicy, TurnProfile, TurnProfileResolver, WebhookExtension,
 } from './extensions.js';
 export { createDecisionClient, resolveJevEndpoint, type DecisionClient, type DecisionQuestion, type DecisionAnswer, type JevProvider } from './decision/jev-client.js';

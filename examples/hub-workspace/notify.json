@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "channels": {
+    "dingtalk": {
+      "type": "dingtalk",
+      "client_id": "$secret:DINGTALK_CLIENT_ID",
+      "client_secret": "$secret:DINGTALK_CLIENT_SECRET",
+      "card_template_id": "$secret:DINGTALK_CARD_TEMPLATE_ID"
+    },
+    "alert-webhook": {
+      "type": "dingtalk-webhook",
+      "webhook_url": "$secret:DINGTALK_ALERT_WEBHOOK",
+      "secret": "$secret:DINGTALK_ALERT_SECRET"
+    }
+  },
+  "routes": {
+    "approval": { "channels": ["dingtalk"] },
+    "mr_approval": { "channels": ["dingtalk"], "cc_groups": true },
+    "ask_user": { "channels": ["dingtalk"] },
+    "notification": { "channels": ["dingtalk"], "fallback": ["alert-webhook"] },
+    "alert": { "channels": ["dingtalk", "alert-webhook"] }
+  },
+  "groups": {
+    "ops": { "dingtalk": "example-ops-openConversationId", "alert-webhook": "ops-alerts" },
+    "apps": { "dingtalk": "example-apps-openConversationId", "alert-webhook": "ops-alerts" }
+  },
+  "projects": { "apps/*": ["apps"] },
+  "default_groups": ["ops"],
+  "mr_policy": { "allow_prod_proxy_merge": false }
+}

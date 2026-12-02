@@ -1,3 +1,4 @@
+import type { ApprovalCardSpec, InteractionSpec, InteractionTicket } from '../extensions.js';
 import type { SessionStatus, ApprovalRequestRow, SessionWorktreeRow, SessionMergeRequestRow } from '../types.js';
 import { redactGitUrl, workspacePathFilter } from './redact.js';
 
@@ -78,52 +79,47 @@ export function renderSummary(trees: SessionWorktreeRow[], mrs: SessionMergeRequ
   ].filter(Boolean).join('\n'));
 }
 
-export function renderPlanApprovalCard(plan: string, approvalId: string) {
-  return renderApprovalCard({ icon: '📋', title: '实施方案审批', approvalId,
-    rows: [['审批范围', '本工单实施方案']], body: plan + '\n\n可直接回复修改意见，调整方案后再批准。' });
+export function describePlan(plan: string): ApprovalCardSpec {
+  return { icon: '📋', title: '实施方案审批', facts: [['审批范围', '本工单实施方案']],
+    body: plan + '\n\n可直接回复修改意见，调整方案后再批准。' };
 }
 
-/** Row values may include links and inline code. Escape untrusted cells before passing them in. */
-export function renderApprovalCard(card: {
-  icon: string; title: string; badge?: string; rows: [string, string][];
-  body?: string; details?: { summary: string; content: string }; approverHint?: string; approvalId: string;
-}) {
-  const { icon, title, badge, rows, body, details, approverHint = '项目成员', approvalId } = card;
+/** Fact values can include links and inline code. Producers escape untrusted cells. */
+export function renderInteraction(spec: InteractionSpec, kind: InteractionTicket['kind'], refKey: string) {
+  const { icon, title, badge, facts, summary, body, details, approverHint = '项目成员', options, url } = spec;
+  const guidance = kind === 'ask_user' ? '> 💬 直接回复“按推荐方案”或选项编号即可继续（或回复 /abort 取消）。'
+    : kind.startsWith('mr_') ? '> 请' + approverHint + '回复 `/approve` 批准或 `/reject <原因>` 拒绝。'
+    : '> 请' + approverHint + '点 👍 或回复 `/approve` 放行 · 👎 或 `/reject <原因>` 拒绝';
   return renderNote([
-    '### ' + icon + ' ' + title + (badge ? ' [' + escapeTableCell(badge) + ']' : ''),
-    ['| 项目 | 内容 |', '| :--- | :--- |', ...rows.map(([key, value]) => '| ' + escapeTableCell(key) + ' | ' + value + ' |')].join('\n'),
-    body,
-    '> 请' + approverHint + '点 👍 或回复 `/approve` 放行 · 👎 或 `/reject <原因>` 拒绝',
+    '### ' + (icon ? icon + ' ' : '') + title + (badge ? ' [' + escapeTableCell(badge) + ']' : ''),
+    summary,
+    facts?.length && ['| 项目 | 内容 |', '| :--- | :--- |', ...facts.map(([k,v]) => '| ' + escapeTableCell(k) + ' | ' + v + ' |')].join('\n'),
+    body, options?.map(o => o.index + '. **' + o.label + '**' +
+      (o.recommended && !/[（(](?:推荐|recommended)[）)]/i.test(o.label) ? '（推荐）' : '') +
+      (o.description ? ' — ' + o.description : '')).join('\n'),
+    url && '[' + url.label + '](<' + url.href + '>)', guidance,
     details && '<details><summary>' + details.summary + '</summary>\n\n' + details.content + '\n\n</details>',
-    '<sub>审批单 ' + inlineCode(approvalId) + '</sub>',
+    kind !== 'ask_user' && '<sub>审批单 ' + inlineCode(refKey) + '</sub>',
   ].filter(Boolean).join('\n\n'));
 }
 
-export function renderToolApprovalCard(
-  a: Pick<ApprovalRequestRow, 'id' | 'toolName' | 'toolInput' | 'approvalType'>,
-  approverHint?: string,
-  description?: string,
-  scope?: string,
-) {
-  const { questions } = a.toolInput;
+export function describeTool(
+  a: Pick<ApprovalRequestRow, 'toolInput' | 'approvalType'>, approverHint?: string, description?: string, scope?: string,
+): ApprovalCardSpec {
   if (a.approvalType === 'ASK_USER') {
-    const lines = (Array.isArray(questions) ? questions : [])
-      .filter(q => typeof q?.question === 'string')
-      .map((q, i, all) => [
-        (all.length > 1 ? '问题 ' + (i + 1) + '：' : '') + q.question,
-        ...(Array.isArray(q.options) ? q.options.flatMap((opt: { label?: unknown; description?: unknown } | null, index: number) =>
-          typeof opt?.label === 'string' ? [`${index + 1}. **${opt.label}**${opt.description ? ' — ' + opt.description : ''}`] : []) : []),
-      ].join('\n'));
-    return renderNote([
-      '### 💬 需要你的确认', lines.join('\n\n'),
-      '> 💬 直接回复“按推荐方案”或选项编号即可继续（或回复 /abort 取消）。',
-    ].join('\n\n'));
+    const questions = Array.isArray(a.toolInput.questions) ? a.toolInput.questions.filter(q => typeof q?.question === 'string') : [];
+    const options = (q: { options?: unknown }) => Array.isArray(q.options) ? q.options.flatMap((o, i) =>
+      typeof o?.label === 'string' ? [{ index: i + 1, label: o.label as string, description: typeof o.description === 'string' ? o.description : undefined,
+        recommended: o.recommended === true || /[（(](?:推荐|recommended)[）)]/i.test(o.label) }] : []) : [];
+    if (questions.length === 1) return { icon: '💬', title: '需要你的确认', body: questions[0].question, options: options(questions[0]) };
+    return { icon: '💬', title: '需要你的确认', body: questions.map((q, i) => ['问题 ' + (i + 1) + '：' + q.question,
+      ...options(q).map(o => o.index + '. **' + o.label + '**' + (o.description ? ' — ' + o.description : ''))].join('\n')).join('\n\n') };
   }
   const target = a.toolInput.environment ?? a.toolInput.project ?? a.toolInput.target_project_id ?? a.toolInput.target;
-  return renderApprovalCard({ icon: '🛡️', title: '工具执行审批', approvalId: a.id, approverHint,
-    rows: [['批准后执行', escapeTableCell(description ?? '执行本工单申请的操作')],
+  return { icon: '🛡️', title: '工具执行审批', approverHint,
+    facts: [['批准后执行', escapeTableCell(description ?? '执行本工单申请的操作')],
       ['影响范围', escapeTableCell(String(target ?? scope ?? '本工单'))]],
-    details: { summary: '调用参数', content: codeFence(JSON.stringify(a.toolInput, null, 2), 'json') } });
+    details: { summary: '调用参数', content: codeFence(JSON.stringify(a.toolInput, null, 2), 'json') } };
 }
 export interface ToolStep {
   id: string;

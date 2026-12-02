@@ -155,6 +155,7 @@ export interface ApprovalRequestRow {
   id: string;
   sessionId: string;
   approvalType: ApprovalType;
+  isProd?: boolean;
   gitlabNoteId: number | null;
   toolName: string;
   toolInput: Record<string, unknown>;
@@ -174,6 +175,7 @@ export interface MrWorkflowRunRow {
   autoMergeOverride: 'enabled' | 'disabled' | null;
   ocrStatus: 'PENDING' | 'SKIPPED' | 'PASSED' | 'BLOCKED' | 'WAIVED' | 'ERROR';
   ocrSummary: string | null;
+  isProd?: boolean;
   ocrBlockingCount: number;
   ocrWaivedBy: string | null;
   stepsStatus: 'PENDING' | 'SKIPPED' | 'PASSED' | 'FAILED';
@@ -202,6 +204,7 @@ type ParsedIntentType =
 
 export interface ParsedUserIntent {
   type: ParsedIntentType;
+  source?: string;
   approvalMode?: ApprovalMode;
   comment?: string;
   targetNoteId?: number;

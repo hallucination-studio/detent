@@ -6,6 +6,7 @@ import { PermissionGate } from '../agent/permission-gate.js';
 import type { AgentRunner } from '../agent/runner.js';
 import { GitLabError, type GitLabClient, type LiveMr } from '../gitlab/client.js';
 import { configuredSecrets, logError, redactGitUrl } from '../gitlab/redact.js';
+import type { InteractionGateway } from '../orchestrator/interaction-gateway.js';
 import { createMrChannel } from '../orchestrator/channel.js';
 import type { IssueSessionRow, MrWorkflowRunRow } from '../types.js';
 import { EphemeralSandbox, git, type TurnSandbox } from '../workspace/ephemeral-sandbox.js';
@@ -20,7 +21,7 @@ type Diffs = Awaited<ReturnType<GitLabClient['listMergeRequestDiffs']>>;
 type Project = Awaited<ReturnType<GitLabClient['getProject']>>;
 
 export class MrChecks {
-  constructor(private host: EphemeralSandbox, private gitlab: GitLabClient, private runner: AgentRunner) {}
+  constructor(private host: EphemeralSandbox, private gitlab: GitLabClient, private runner: AgentRunner, private gateway: InteractionGateway) {}
 
   private async review(mr: LiveMr, workflow: MrWorkflowConfig, project: Project, sandbox: TurnSandbox,
     repoDir: string, baseRef: string, diffs: Diffs, signal: AbortSignal) {
@@ -41,9 +42,7 @@ export class MrChecks {
     const summary = ['### OCR · ' + review.status + ' · `' + headSha + '`', review.status === 'ERROR' && review.error,
       ...review.findings.map(f => `- **${f.severity}** ${f.file ?? ''}${f.line ? ':' + f.line : ''} ${f.message}`),
       review.status !== 'PASSED' && mentions].filter(Boolean).join('\n');
-    const note = run.summaryNoteId ? await this.gitlab.updateMergeRequestNote(project, iid, run.summaryNoteId, summary)
-      : await this.gitlab.createMergeRequestNote(project, iid, summary);
-    await this.host.repo.updateMrWorkflowRun(run.id, { summaryNoteId: note?.id ?? run.summaryNoteId,
+    await this.host.repo.updateMrWorkflowRun(run.id, {
       ocrSummary: summary, ocrStatus: review.status, ocrBlockingCount: review.blockingFindings.length });
     if (run.blockingDiscussionIds.length) {
       const existing = await this.gitlab.listMergeRequestDiscussions(project, iid);
@@ -104,7 +103,7 @@ export class MrChecks {
             Math.min(config.agentTurnTimeoutMs || 300_000, 2147483647));
           try {
             const gate = new PermissionGate({ session, config, repo, workspaceRoot: sandbox.workspaceRoot, controller: stepController,
-              allowedWorkspaceTools: [], profile: { readonly: true, disableBash: true },
+              allowedWorkspaceTools: [], gateway: this.gateway, profile: { readonly: true, disableBash: true },
               channel: createMrChannel(this.gitlab, session.hubProjectId, session.hubIssueIid),
               checkpoint: async () => { throw Error('Unattended review requires a verdict'); } });
             const answer = await this.runner.run({ session: { ...session, agentSessionId: randomUUID() }, sandbox, controller: stepController,
@@ -182,8 +181,6 @@ export class MrChecks {
       const steps = await this.steps(workflow, sandbox, repoDir, session, controller);
       controller.signal.throwIfAborted();
       await repo.updateMrWorkflowRun(run.id, steps);
-      if (steps.stepsStatus === 'FAILED')
-        await this.gitlab.createMergeRequestNote(project.id, mr.iid, [steps.stepsSummary, mentions].join('\n'));
     } finally {
       await rm(rootDir, { recursive: true, force: true });
     }

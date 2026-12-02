@@ -1,4 +1,5 @@
 import { expect, it, vi } from 'vitest';
+import { NotifyHub } from '@detent/notify';
 import { createDetentApp, defineExtensionTool, GitLabClient, loadConfig, SessionOrchestrator, type DetentExtensions } from '@detent/core';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { hubUsers } from './delivery-fixture.js';
@@ -56,6 +57,26 @@ it('dispatches an authenticated extension event with access to the core orchestr
   expect(pool.end).toHaveBeenCalledOnce();
 });
 
+it('starts the default NotifyHub and initializes its delivery table without channel configuration', async () => {
+  vi.stubEnv('DINGTALK_CLIENT_ID', undefined);
+  const identity = vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
+  const read = vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockResolvedValue(null);
+  pool.query.mockClear();
+  const config = loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' });
+  const app = createDeliveryApp(config);
+  try {
+    await app.ready();
+    expect(vi.mocked(createDetentApp).mock.lastCall![1]?.interaction).toBeInstanceOf(NotifyHub);
+    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('CREATE TABLE IF NOT EXISTS notify_deliveries'));
+    expect(read).toHaveBeenCalledWith(config.gitlabHubProjectId, 'notify.json', config.gitlabHubDefaultBranch);
+  } finally {
+    await app.close();
+    identity.mockRestore();
+    read.mockRestore();
+    vi.unstubAllEnvs();
+  }
+});
+
 it.each(['injected', 'http', 'disabled'] as const)('assembles %s tools alongside caller extensions', async mode => {
   const config = loadConfig({ GITLAB_WEBHOOK_SECRET: 'test', DETENT_PUBLIC_URL: 'https://hub.example' });
   const deliveryConfig = loadDeliveryConfig(mode === 'http' ? { JUMPSERVER_BASE_URL: 'https://jms.test' } : {});
@@ -111,7 +132,8 @@ it.each(['default', 'audit tracker', 'tracker only'] as const)('composes /status
   const tracker = { recordExecution: vi.fn(), hasSessionJob: vi.fn() };
   const injected = mode === 'audit tracker' ? { ...tracker, listSessionExecutions } : tracker;
   const executionTracker = mode === 'default' ? undefined : injected;
-  vi.stubGlobal('fetch', vi.fn(async () => Response.json({ id: 99, username: 'bot' })));
+  vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('/repository/files/')
+    ? new Response(null, { status: 404 }) : Response.json({ id: 99, username: 'bot' })));
   const app = createDeliveryApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), { executionTracker, renderStatusExtra });
   const extensions = vi.mocked(createDetentApp).mock.lastCall![1]!;
   pool.query.mockClear();
@@ -163,26 +185,6 @@ it('uses the injected release client and enforces production permissions on call
   } finally {
     await app.close();
   }
-});
-
-it('guards both sides of renames before consulting the caller’s auto-merge policy', async () => {
-  const canAutoMergeMr = vi.fn<NonNullable<DetentExtensions['canAutoMergeMr']>>().mockResolvedValue({ ok: true });
-  const app = createDeliveryApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), { canAutoMergeMr });
-  try {
-    const guard = vi.mocked(createDetentApp).mock.lastCall![1]!.canAutoMergeMr!;
-    const check = (diffs: { old_path: string; new_path: string }[]) => guard({
-      projectId: 1, projectPath: 'apps/web', mrIid: 2, sourceBranch: 'feature', targetBranch: 'main', diffs,
-    });
-    const safe = { old_path: 'src/products.ts', new_path: 'src/product.ts' };
-    for (const diffs of [[], [safe, { ...safe, old_path: 'PRODUCTION/values.yml' }],
-      [{ ...safe, new_path: 'config/values-prod.yaml' }], [{ ...safe, new_path: '' }], [{ ...safe, old_path: '' }]]) {
-      expect(await check(diffs)).toMatchObject({ ok: false, reason: expect.stringContaining('禁止 Bot 自动合并') });
-    }
-    expect(canAutoMergeMr).not.toHaveBeenCalled();
-    expect(await check([safe])).toEqual({ ok: true });
-    canAutoMergeMr.mockResolvedValue({ ok: false, reason: 'manual review' });
-    expect(await check([safe])).toEqual({ ok: false, reason: 'manual review' });
-  } finally { await app.close(); }
 });
 
 it('requires the latest execution to succeed and preserves the caller’s close guard', async () => {
@@ -257,9 +259,14 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     })).statusCode).toBe(202);
     const orchestrator = await orchestratorReady;
     const repo = new InMemoryDetentRepository();
-    const session = await repo.getOrCreateSession(1, 42, 'Mirror image');
+    const created = await repo.getOrCreateSession(1, 42, 'Mirror image');
+    await repo.updateSessionState(created.id, { status: 'WAITING_TOOL' });
+    const session = (await repo.getSession(created.id))!;
     let pending = await repo.createApprovalRequest(session.id, 'TOOL_USE', 'harbor-sync__mirror', {});
-    vi.spyOn(orchestrator.repo, 'getSessionByIssue').mockResolvedValue(session);
+    vi.spyOn(orchestrator.repo, 'getSessionByIssue').mockImplementation((p, i) => repo.getSessionByIssue(p, i));
+    vi.spyOn(orchestrator.repo, 'getSession').mockImplementation(id => repo.getSession(id));
+    vi.spyOn(orchestrator.repo, 'acquireSessionLease').mockResolvedValue(true);
+    vi.spyOn(orchestrator.repo, 'releaseSessionLease').mockResolvedValue();
     vi.spyOn(orchestrator.repo, 'getLatestPendingApproval').mockImplementation(async () => pending);
     const resolve = vi.spyOn(orchestrator.repo, 'resolveApprovalRequest').mockResolvedValue(false);
     const approve = (userId: number) => orchestrator.handleUserIntent(1, 42, { type: 'APPROVE', userId, username: 'user' + userId });
@@ -292,9 +299,10 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     expect(notice).toHaveBeenCalledOnce();
     expect(resolve).not.toHaveBeenCalled();
 
+    await repo.updateSessionState(session.id, { status: 'WAITING_PLAN' });
     pending = await repo.createApprovalRequest(session.id, 'PLAN', 'Plan', {});
     await approve(30);
-    expect(permission).toHaveBeenCalledExactlyOnceWith(1, 30);
+    expect(permission).toHaveBeenLastCalledWith(1, 30);
     expect(resolve).toHaveBeenCalledExactlyOnceWith(pending.id, 'APPROVED', 'user30', undefined);
   } finally {
     await app.close();
@@ -389,13 +397,15 @@ it.each(['live Hub', 'static client', 'on-demand status'])('delivers one redacte
   });
   vi.stubGlobal('fetch', fetch);
   const cleanup = vi.fn();
+  const interaction = { onReady: vi.fn(), onEvent: vi.fn() };
   const app = createDeliveryApp(config, {
     executionTracker: tracker, jumpserverClient: mode === 'live Hub' ? undefined : client,
     deliveryConfig: loadDeliveryConfig({ DELIVERY_JOB_POLL_INTERVAL_MS: mode === 'on-demand status' ? '0' : '10' }),
-    onReady: () => cleanup,
+    interaction, onReady: () => cleanup,
   });
   try {
     await app.ready();
+    expect(interaction.onReady).toHaveBeenCalledOnce();
     if (mode === 'on-demand status') {
       const packs = vi.mocked(createDetentApp).mock.lastCall![1]!.capabilities!;
       const status = packs.find(pack => pack.name === 'jumpserver')!.tools.find(tool => tool.name === 'jms_job_status')!;

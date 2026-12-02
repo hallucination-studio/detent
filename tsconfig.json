@@ -11,6 +11,9 @@
     "declaration": true,
     "sourceMap": true,
     "paths": {
+      "@detent/notify": [
+        "./packages/notify/src/index.ts"
+      ],
       "@detent/core": [
         "./packages/core/src/index.ts"
       ],

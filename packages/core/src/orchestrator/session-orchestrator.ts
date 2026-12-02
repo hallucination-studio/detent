@@ -16,7 +16,7 @@ import type {
 import { createGitLabApiTool } from '../workspace/gitlab-api-tool.js';
 import { redactGitUrl, type GitLabClient } from '../gitlab/client.js';
 import type { WebhookEvent } from '../gitlab/webhook.js';
-import { escapeTableCell, formatUserError, NoteStreamer, renderNote, renderPlanApprovalCard, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
+import { escapeTableCell, formatUserError, NoteStreamer, renderNote, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
 import { logError, scrubJson } from '../gitlab/redact.js';
 import { EphemeralSandbox, type TurnSandbox, type WorkspaceGitLab } from '../workspace/ephemeral-sandbox.js';
 import { schemas, WorkspaceTools, type ToolName } from '../workspace/mcp-tools.js';
@@ -32,7 +32,8 @@ import { loadHubCapabilities, resolveHubMcpCapabilities } from '../workflows/hub
 import { defineExtensionTool, type DetentCapabilityPack, type DetentExtensions } from '../extensions.js';
 import { createWatchTools, renderPendingWatches, type WatchEngine } from './watch-engine.js';
 import { checkIssueClosure, createCloseIssueTool } from './close-issue.js';
-import { notifyHook, reportExpiredApprovals } from './lifecycle.js';
+import { InteractionGateway } from './interaction-gateway.js';
+import { notifyHook } from './lifecycle.js';
 
 export { SessionBusy } from './turn-runtime.js';
 const helpHint = '> 💡 发送 `/help` 可随时查看当前工作区的能力与指令。';
@@ -50,8 +51,9 @@ export class SessionOrchestrator extends TurnRuntime {
     private runner: AgentRunner,
     private extensions: DetentExtensions = {},
     private watchEngine?: WatchEngine,
+    gateway = new InteractionGateway(config, repo, extensions.interaction),
   ) {
-    super(config, repo, extensions.hooks);
+    super(config, repo, gateway);
   }
   private async getCapabilities(): Promise<readonly DetentCapabilityPack[]> {
     const { config, gitlab } = this;
@@ -302,7 +304,7 @@ export class SessionOrchestrator extends TurnRuntime {
         profile: profile?.enabledExtensionTools
           ? { ...profile, enabledExtensionTools: [...profile.enabledExtensionTools, ...turnTools.map(tool => tool.name)] }
           : profile,
-        onApprovalResolved: this.extensions.hooks?.onApprovalResolved,
+        gateway: this.gateway,
         session: s,
         config: this.config,
         repo: this.repo,
@@ -355,11 +357,8 @@ export class SessionOrchestrator extends TurnRuntime {
       if (pending.length) {
         await streamer.flush(result);
       } else if (plan && (submittedPlan || explicitPlan || (!unified && !profile?.readonly && !closeRequested))) {
-        const approval = await this.repo.createApprovalRequest(s.id, 'PLAN', 'Plan', {});
-        await reportExpiredApprovals(this.repo, s, approval.replacedIds, channel, this.extensions.hooks?.onApprovalResolved, this.secrets);
-        await this.repo.updateApprovalNoteId(approval.id, note.id);
+        await this.gateway.openPlan(s, submittedPlan ?? result, channel, note.id, streamer, sandbox.workspaceRoot, profile);
         await this.state(s, 'WAITING_PLAN');
-        await streamer.flush(renderPlanApprovalCard(submittedPlan ?? result, approval.id));
       } else if (closeRequested && profile) {
         // Tools may have created new work after the close request.
         const checked = await checkIssueClosure(profile, { session: s, repo: this.repo, permissionMode: s.permissionMode });
@@ -470,12 +469,12 @@ export class SessionOrchestrator extends TurnRuntime {
       !(await this.gitlab.hasApprovalPermission(project, intent.userId))
     )
       return;
-    if (intent.type === 'APPROVE' || intent.type === 'REJECT') return this.handleApprovalIntent(s, intent);
+    if (intent.type === 'APPROVE' || intent.type === 'REJECT') return this.voteOnApproval(s, intent);
     if (intent.type !== 'PROMPT') return this.handleSessionCommand(s, intent);
     if (s.status === 'WAITING_TOOL') {
       const pending = await this.repo.getLatestPendingApproval(s.id);
       if (pending?.status === 'PENDING' && pending.approvalType === 'ASK_USER')
-        return this.handleApprovalIntent(s, { ...intent, type: 'APPROVE', targetNoteId: pending.gitlabNoteId ?? undefined }, pending);
+        return this.voteOnApproval(s, { ...intent, type: 'APPROVE', targetNoteId: pending.gitlabNoteId ?? undefined }, pending);
       if (pending?.approvalType === 'TOOL_USE' && await this.gitlab.hasApprovalPermission(project, intent.userId))
         await this.channel(s).createNote(waitingToolGuidance);
       return;
@@ -528,53 +527,60 @@ export class SessionOrchestrator extends TurnRuntime {
       if (!reply.senderId || !reply.senderUsername) {
         await this.channel(s).createNote('此前的回复缺少可核验的账号信息，请在确认卡下重新回复。');
       } else {
-        await this.handleApprovalIntent(s, { type: 'APPROVE', userId: reply.senderId,
+        await this.voteOnApproval(s, { type: 'APPROVE', userId: reply.senderId,
           username: reply.senderUsername, comment: reply.content }, card, active);
         if ((await this.repo.getApproval(card.id))?.status !== 'PENDING') return;
       }
     }
     active.ownsLease = false;
   }
-  private async handleApprovalIntent(s: IssueSessionRow, intent: ParsedUserIntent, question?: ApprovalRequestRow, held?: Active) {
-    const pending = question ?? (
-      intent.targetNoteId !== undefined
-        ? await this.repo.getApprovalByNoteId(s.id, intent.targetNoteId)
-        : await this.repo.getLatestPendingApproval(s.id));
-    if (pending?.status !== 'PENDING') return;
+  private async checkApprovalAuth(s: IssueSessionRow, pending: ApprovalRequestRow, intent: ParsedUserIntent,
+    capabilities: readonly DetentCapabilityPack[], notifyDenial: boolean) {
     const { approvalType, toolName, toolInput } = pending;
-    const capabilities = await this.getCapabilities();
     const profile = await this.resolveTurnProfile(s, capabilities, { purpose: 'approval', approval: { approvalType, toolName, toolInput } });
-    if (profile?.blockedMessage?.trim()) return;
+    if (profile?.blockedMessage?.trim()) return false;
     const { approvalProjectId } = this.channel(s);
     const params = { projectId: approvalProjectId, userId: intent.userId, username: intent.username, approvalType, toolName, toolInput };
     const permitted = profile?.canApprove
       ? await profile.canApprove(params)
       : await this.gitlab.hasApprovalPermission(approvalProjectId, intent.userId);
-    if (!permitted) {
-      if (intent.type !== 'APPROVE' || !profile?.canApprove ||
-          !await this.gitlab.hasApprovalPermission(approvalProjectId, intent.userId)) return;
-      const key = pending.id + ':' + intent.userId;
-      if (this.denialNotices.has(key)) return;
-      this.denialNotices.add(key);
-      if (this.denialNotices.size > 1024) this.denialNotices.delete(this.denialNotices.values().next().value!);
-      try {
-        const hint = await profile.formatApprovalDenial?.(params) ?? '> 🔒 @' + escapeTableCell(params.username.replace(/^@+/, '')) + ' 无权审批该操作，请邀请有审批权限的成员在审批卡上点 👍 放行。';
-        await this.channel(s).createNote(renderNote(hint, this.secrets));
-      } catch (error) {
-        this.denialNotices.delete(key);
-        throw error;
-      }
-      return;
+    if (permitted) return true;
+    if (!notifyDenial || intent.type !== 'APPROVE' || !profile?.canApprove ||
+        !await this.gitlab.hasApprovalPermission(approvalProjectId, intent.userId)) return false;
+    const key = pending.id + ':' + intent.userId;
+    if (this.denialNotices.has(key)) return false;
+    this.denialNotices.add(key);
+    if (this.denialNotices.size > 1024) this.denialNotices.delete(this.denialNotices.values().next().value!);
+    try {
+      const hint = await profile.formatApprovalDenial?.(params) ?? '> 🔒 @' + escapeTableCell(params.username.replace(/^@+/, '')) + ' 无权审批该操作，请邀请有审批权限的成员在审批卡上点 👍 放行。';
+      await this.channel(s).createNote(renderNote(hint, this.secrets));
+    } catch (error) {
+      this.denialNotices.delete(key);
+      throw error;
     }
-    const tool = this.registeredTools(capabilities).find(tool => tool.name === toolName);
-    await this.applyApproval(s, pending, intent, this.channel(s), async (session, active, prompt, decision) => {
-      if (decision?.status === 'REJECTED' && tool?.rejectionMessage) {
-        try { await this.channel(s).createNote(renderNote(tool.rejectionMessage, this.secrets)); }
-        catch (error) { logError('approval-rejection-note', error, this.secrets); }
-        prompt += '\n告知用户：' + tool.rejectionMessage;
-      }
-      await this.run(session, active, prompt, decision);
-    }, tool?.directExecuteOnApproval ? (session, active, decision) => this.executeApprovedTool(session, active, decision, intent) : undefined, held);
+    return false;
+  }
+
+  async voteOnApproval(s: IssueSessionRow, intent: ParsedUserIntent, question?: ApprovalRequestRow, held?: Active) {
+    const pending = question ?? (
+      intent.targetNoteId !== undefined
+        ? await this.repo.getApprovalByNoteId(s.id, intent.targetNoteId)
+        : await this.repo.getLatestPendingApproval(s.id));
+    if (pending?.status !== 'PENDING') return false;
+    if (!await this.checkApprovalAuth(s, pending, intent, await this.getCapabilities(), true)) return false;
+    return this.withPendingApproval(s, pending, async (session, lease) => {
+      const liveCapabilities = await this.getCapabilities();
+      const tool = this.registeredTools(liveCapabilities).find(item => item.name === pending.toolName);
+      if (!tool?.directExecuteOnApproval && !await this.checkApprovalAuth(session, pending, intent, liveCapabilities, false)) return false;
+      return this.applyApproval(session, pending, intent, this.channel(session), lease, async (activeSession, active, prompt, decision) => {
+        if (decision?.status === 'REJECTED' && tool?.rejectionMessage) {
+          try { await this.channel(activeSession).createNote(renderNote(tool.rejectionMessage, this.secrets)); }
+          catch (error) { logError('approval-rejection-note', error, this.secrets); }
+          prompt += '\n告知用户：' + tool.rejectionMessage;
+        }
+        await this.run(activeSession, active, prompt, decision);
+      }, tool?.directExecuteOnApproval ? (activeSession, active, decision) => this.executeApprovedTool(activeSession, active, decision, intent) : undefined);
+    }, held);
   }
   private async executeApprovedTool(s: IssueSessionRow, active: Active, decision: ApprovalRequestRow, intent: ParsedUserIntent) {
     const channel = this.channel(s);

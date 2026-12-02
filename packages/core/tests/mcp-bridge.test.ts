@@ -382,9 +382,10 @@ it('redacts header values and Git URL credentials from tool metadata, results, e
     await expect(execute('rpc-error')).rejects.toThrow('MCP JSON-RPC error -32000: ' + safeEcho);
     await expect(execute('transport-error')).rejects.toThrow('transport: ' + safeEcho);
     for (const target of ['invalid-rpc', 'ambiguous-rpc']) await expect(execute(target)).rejects.toThrow(/^Invalid MCP JSON-RPC response$/);
-    const card = await wrapped.renderApprovalCard!('approval-8', { target: echo + 'x'.repeat(5000), [apiKey]: token }, ctx);
+    const spec = await wrapped.describeApproval!( { target: echo + 'x'.repeat(5000), [apiKey]: token }, ctx);
+    const card = [spec.details?.content, ...spec.facts!.flat()].join('\n');
     for (const value of [token, literalBearer, apiKey, interpolation, sessionId, 'git-private']) expect(card).not.toContain(value);
-    for (const value of ['approval-8', 'remote-pack', 'publish', safeEcho, '…']) expect(card).toContain(value);
+    for (const value of ['remote-pack', 'publish', safeEcho, '…']) expect(card).toContain(value);
     expect(card.length).toBeLessThan(4300);
   } finally {
     await server.close();

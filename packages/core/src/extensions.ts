@@ -20,6 +20,68 @@ interface WorkflowToolConfig {
   allowPrefixes?: readonly string[];
 }
 
+export type InteractionTicket =
+  | { kind: 'plan'; sessionId: string; approvalId: string }
+  | { kind: 'ask_user'; sessionId: string; approvalId: string }
+  | { kind: 'tool_use'; sessionId: string; approvalId: string; toolName: string; isProd: boolean }
+  | ({ projectId: number; projectPath: string; mrIid: number; headSha: string; isProd: boolean } &
+      ({ kind: 'mr_approval'; ocrBlocked?: boolean } | { kind: 'mr_merge' }));
+
+export interface InteractionAction {
+  ticket: { kind: InteractionTicket['kind']; refKey: string };
+  action: 'approve' | 'reject' | 'answer' | 'waive_ocr' | 'merge';
+  actorUsername: string;
+  source: string;
+  comment?: string;
+  policy?: { allowProdProxyMerge?: boolean };
+}
+
+export interface ApprovalCardSpec {
+  title: string;
+  icon?: string;
+  badge?: string;
+  severity?: 'info' | 'warning' | 'danger' | 'success';
+  summary?: string;
+  facts?: readonly (readonly [string, string])[];
+  body?: string;
+  details?: { summary: string; content: string };
+  approverHint?: string;
+  recipientRefs?: readonly string[];
+  options?: readonly { index: number; label: string; description?: string; recommended?: boolean }[];
+  url?: { label: string; href: string };
+}
+
+export interface InteractionSpec extends ApprovalCardSpec {
+  actions?: readonly { action: InteractionAction['action']; input?: 'required'; confirmText?: string }[];
+}
+
+export interface InteractionResolution {
+  status: 'approved' | 'rejected' | 'answered' | 'merged' | 'waived' | 'expired' | 'superseded';
+  actorUsername?: string;
+  source: string;
+  comment?: string;
+}
+
+export type InteractionPayload =
+  | { type: 'interaction.opened'; ticket: InteractionTicket; refKey: string; spec: InteractionSpec; projectPath?: string }
+  | { type: 'interaction.resolved'; ticket: InteractionTicket; refKey: string; resolution: InteractionResolution }
+  | { type: 'notification.published'; eventId: string; category: 'notification' | 'alert'; spec: InteractionSpec; projectPath?: string };
+
+export type InteractionEvent = InteractionPayload & { occurredAt: string };
+
+export interface DetentInteractionExtension {
+  onEvent(event: InteractionEvent): void | Promise<void>;
+  onReady?(ctx: {
+    dispatchInteraction(action: InteractionAction): Promise<{ ok: boolean; message: string }>;
+    gitlab: Pick<GitLabClient, 'getRepositoryFile'>;
+    pool: Pool;
+    config: AppConfig;
+    report(error: unknown): void;
+  }): void | (() => void | Promise<void>) | Promise<void | (() => void | Promise<void>)>;
+}
+
+type ApproverTarget = string | { hint: string; refs?: readonly string[]; isProd?: boolean } | undefined;
+
 export interface ExtensionToolContext {
   watchEngine?: Pick<WatchEngine, 'registerWatches'>;
   signal?: AbortSignal;
@@ -45,7 +107,7 @@ export interface DetentExtensionTool<S extends z.ZodRawShape = z.ZodRawShape> {
   rejectionMessage?: string;
   formatDirectResult?: (result: unknown, input: ToolInput<S>, ctx: ExtensionToolContext) => string;
   guard?: (input: ToolInput<S>, ctx: ExtensionToolContext) => Promise<{ ok: true; policy?: 'readonly' | 'manual' } | { ok: false; reason: string }>;
-  renderApprovalCard?: (approvalId: string, input: ToolInput<S>, ctx: ExtensionToolContext) => string | Promise<string>;
+  describeApproval?: (input: ToolInput<S>, ctx: ExtensionToolContext) => ApprovalCardSpec | Promise<ApprovalCardSpec>;
   execute: (input: ToolInput<S>, ctx: ExtensionToolContext) => Promise<unknown>;
 }
 
@@ -84,7 +146,7 @@ export interface TurnProfile {
     mr: SessionMergeRequestRow; diffs: readonly { old_path: string; new_path: string }[]; environment?: string;
   }): Promise<{ ok: true } | { ok: false; reason: string }>;
   requiresHumanApproval?(approval: Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>): boolean | Promise<boolean>;
-  resolveApproverHint?(params: Omit<ApprovalVote, 'userId' | 'username'>): string | undefined | Promise<string | undefined>;
+  resolveApproverHint?(params: Omit<ApprovalVote, 'userId' | 'username'>): ApproverTarget | Promise<ApproverTarget>;
   formatApprovalDenial?(params: ApprovalVote): string | undefined | Promise<string | undefined>;
   workflow?: WorkflowToolConfig;
   closePolicy?: IssueClosePolicy;
@@ -113,7 +175,6 @@ export type TurnProfileResolver = (ctx: {
 }) => TurnProfile | Promise<TurnProfile>;
 
 export interface SessionLifecycleHooks {
-  onApprovalResolved?(approval: ApprovalRequestRow, session: IssueSessionRow): void | Promise<void>;
   onTurnCompleted?(session: IssueSessionRow, result: string): void | Promise<void>;
 }
 
@@ -131,7 +192,9 @@ export interface EventNotification {
   sha?: string;
   target: 'resource' | 'hub_issue' | 'commit';
   hubIssueLabel?: string;
-  body: string;
+  projectPath?: string;
+  category: 'notification' | 'alert';
+  spec: ApprovalCardSpec;
 }
 
 export interface DetentExtensions {
@@ -143,7 +206,7 @@ export interface DetentExtensions {
     config: AppConfig;
     document: HubCapabilitiesDocument;
   }): Promise<readonly DetentCapabilityPack[]>;
-  onNotify?(notification: EventNotification): void | Promise<void>;
+  interaction?: DetentInteractionExtension;
   decisionClient?: DecisionClient;
   tools?: readonly AnyDetentExtensionTool[];
   capabilities?: readonly DetentCapabilityPack[];

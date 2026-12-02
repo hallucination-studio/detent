@@ -22,12 +22,14 @@ detent/
 │   │   ├── src/
 │   │   └── tests/
 │   ├── claude-code-bridge/            # @detent/claude-code-bridge（SDK 子进程与模型代理）
-│   └── delivery/                      # @detent/delivery（生产变更交付拓展包，装配 Core 与默认运行器）
+│   ├── notify/                        # @detent/notify（独立通知中心与跨平台双向交互审批包，零侵入 Core）
+│   └── delivery/                      # @detent/delivery（生产变更交付拓展包，装配 Core、运行器与可选 Notify）
 │       ├── package.json
 │       ├── src/
 │       └── tests/
 ├── docs/
 │   ├── DESIGN.md
+│   ├── NOTIFY_DESIGN.md
 │   └── IMPLEMENTATION_PLAN.md
 ├── .opencodereview/rule.json          # 按 core 与 delivery 分层守卫代码质量与架构红线
 ├── .githooks/pre-commit
@@ -38,6 +40,7 @@ detent/
 | :--- | :--- | :--- | :--- |
 | **`@detent/core`** | 通用 GitLab Issue × Agent 无状态会话运行时 | • Webhook 网关（验签、防自环、内存队列）<br/>• MySQL 纯增量 `session_messages` 与分布式租约锁<br/>• 无状态 `/tmp` 沙箱（浅克隆 + `uncommitted_diff`）<br/>• 单评论节流流式渲染（`NoteStreamer`）<br/>• `AgentRunner` 接口、通用双层审批引擎与基础 GitLab 工具<br/>• 4 个标准业务扩展钩子 | **绝不引入任何业务系统依赖**（不得出现 JumpServer、Ansible、特定 CMDB 等业务词汇或逻辑） |
 | **`@detent/claude-code-bridge`** | 默认运行器 | 启动 SDK 子进程，将 Hub 的 `AGENT.md` 加入系统提示，在父进程认证模型请求 | 仅使用 Core 公共 API |
+| **`@detent/notify`** | 独立通知中心与双向交互审批拓展包 | • **Part 1**：多联系方式解析（`users.json`）与按事件分类路由、偏好覆写、扇出/降级（Hub `notify.json`）<br/>• **Part 2**：平台无关 Card IR、可信身份反查（fail-closed）、Approve / Reject+Reason / MR 合并 / OCR 豁免 / `ASK_USER` 双向回调与 `notify_deliveries` 原地刷新<br/>• 一期接入钉钉企业内部应用（Stream + 互动卡片）与群自定义 Webhook，协议原生兼容二期 Slack（Block Kit + Modal / Socket Mode） | 仅依赖 `@detent/core` 公共 API，绝不污染 Core；所有渠道凭证仅驻留服务端父进程 |
 | **`@detent/delivery`** | 面向生产交付与基础设施变更的受治理 AI 变更中枢 | • **JumpServer 适配器**（单 AccessKey、父进程工具门禁）<br/>• **合规硬守卫（Policy Guards）**：强制校验目标 Ansible MR 已 `merged` 且 SHA 一致；禁止直连 SSH/Ansible<br/>• **GitOps 续跑联动**：监听目标仓库 `merge_request (merge)` 事件自动唤醒原 Issue Session<br/>• **Hub SOP 与工具权限**（环境变更、配置发布、只读排查等）与变更执行审计表 | 所有通用会话、沙箱、MySQL 增量消息与评论渲染均复用 `@detent/core`，不重复造轮子 |
 
 ---
@@ -613,3 +616,15 @@ Detent 的交互界面就是 GitLab（Issue、评论、审批卡、MR 与标签�
 - 创建审批时锁定会话行，在同一短事务中过期旧卡并创建新卡。提交后回写旧评论，保留审批审计记录。重置、中止及新指令替代原审批时也回写失效原因。
 - `session_inbox.sender_id` 保存评论 Webhook 的 GitLab 用户 ID，配合 `sender_username` 校验提前回答确认卡的成员。发布方交还租约前检查待消费的评论，并按原审批权限核验。发布方中断时，Watchdog 唤醒有待处理评论的确认卡。系统通知不能回答确认卡。旧行的新增字段允许为空。
 - 角色可提供已读取的 `issueAuthor`。交付扩展通过 `describeAgent` 按实际启用能力提供菜单描述，工具可用 `rejectionMessage` 明确被拒后的实际影响和下一步。
+
+---
+
+## 十一、 统一交互与通知中枢（`InteractionGateway` + `@detent/notify`）
+
+完整设计契约见 [docs/NOTIFY_DESIGN.md](NOTIFY_DESIGN.md)。核心架构收口如下：
+
+- **Core 内聚唯一网关（Zero Scattered Glue）**：`@detent/core` 内建唯一内聚的 `InteractionGateway`，统一接管全仓所有审批（`PLAN` / `TOOL_USE` / `ASK_USER` / `MR_APPROVAL` / `MR_MERGE`）的建卡、过期作废、GitLab 审计回写以及全部只读通知；所有工具与流程仅声明一份结构化 `InteractionSpec`（`describeApproval`），由 `InteractionGateway` 统一渲染 GitLab 审批卡并派发外部渠道，杜绝各处手写通知或双轨渲染胶水。
+- **单一外部桥接契约与独立包**：`@detent/core` 清理散落的 `onNotify` / `onApprovalResolved`，对外收敛为唯一的 `DetentExtensions.interaction`（出站 `onInteractionEvent` + 入站 `dispatchInteraction`）。独立工作区包 `packages/notify`（`@detent/notify`）内部拆分为 **Part 1（多联系方式与混合路由引擎）** 与 **Part 2（平台无关 Card IR 与双向交互协议）**，适配器零业务逻辑。
+- **多联系方式与 GitOps 路由**：Hub `users.json` 的 `channels` 支持单人多渠道/多端点与 `notify_preferences` 覆写（交互身份全局唯一 fail-closed）；Hub 根目录新增受写保护的 `notify.json`（纳入 `hubGovernancePaths`，`$secret:` 引用服务端密钥，支持纯 Env 兜底），默认审批/MR/提问私聊直达审批人并可选抄送群、通知/告警走项目群/默认群，支持扇出与失败降级。
+- **一期钉钉 + 协议兼容二期 Slack**：一期提供钉钉企业内部应用适配器（Stream 长连接 + 互动卡片内嵌原因输入框 + `/whoami` 身份自查）与只读群自定义 Webhook 适配器（HMAC-SHA256 加签）；Card IR 语义声明 `input` / `confirmText`，二期接入 Slack 零改动映射为 Block Kit + Modal 与 `chat.update`。
+- **零权限降级、分级 MR 代理合并与双向同步**：回调身份经 `users.json` 唯一映射后全部走 Core 唯一入口 `dispatchInteraction` 与实时 `PermissionGate` / `prod_approver` / `head_sha` / CI / OCR 门禁。普通 MR 批准后满足门禁由 Bot 自动合并；生产 MR 在核验 `prod_approver` 与实时门禁后允许显式点击由 Bot 代合并写入人类审计留痕，并可通过 `mr_policy.allow_prod_proxy_merge: false` 强制跳 GitLab 人工合并。`@detent/notify` 经 `notify_deliveries` 保证 GitLab 与钉钉双端卡片状态强一致。

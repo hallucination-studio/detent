@@ -10,6 +10,7 @@ import { WebhookQueue } from './gitlab/webhook-queue.js';
 import { SessionOrchestrator } from './orchestrator/session-orchestrator.js';
 import { loadMcpCapabilitiesFile, loadMcpCapabilityPacks } from './extensions/mcp-bridge.js';
 import { MergeRequestOrchestrator } from './orchestrator/mr-orchestrator.js';
+import { InteractionGateway } from './orchestrator/interaction-gateway.js';
 import { MrAutoMerge } from './orchestrator/mr-auto-merge.js';
 import { WatchEngine } from './orchestrator/watch-engine.js';
 import { Watchdog } from './orchestrator/watchdog.js';
@@ -31,11 +32,15 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
     wakeQueuedIssue: session => orchestrator.wakeQueuedIssue(session),
     wakeMrSession: (session, reason) => mrs.wakeSession(session, reason),
   });
-  const orchestrator = new SessionOrchestrator(config, repo, client, runner, { ...extensions, capabilities, decisionClient: decision }, watchEngine);
+  const gateway: InteractionGateway = new InteractionGateway(config, repo, extensions.interaction, {
+    gitlab: client, sessionVote: (s, intent, row) => (s.sessionKind === 'mr' ? mrs : orchestrator).voteOnApproval(s, intent, row),
+    mrVote: (...args) => autoMerge.vote(...args),
+  });
+  const autoMerge = new MrAutoMerge(config, repo, client, runner, extensions.canAutoMergeMr, gateway);
+  const orchestrator = new SessionOrchestrator(config, repo, client, runner, { ...extensions, capabilities, decisionClient: decision }, watchEngine, gateway);
   const report = (error: unknown) =>
     console.error(redactGitUrl(error instanceof Error ? error.message : String(error), configuredSecrets(config)));
-  const mrs = new MergeRequestOrchestrator(config, repo, client, runner, { decision, onNotify: extensions.onNotify,
-    autoMerge: new MrAutoMerge(config, repo, client, runner, extensions.canAutoMergeMr),
+  const mrs = new MergeRequestOrchestrator(config, repo, client, runner, { decision, gateway, autoMerge,
     watchEngine,
     runHubEvent: (event, body, label) => runHubEvent(client, config, event, body, orchestrator, label) });
   const watchdog = new Watchdog(orchestrator, report, mrs, watchEngine);
@@ -49,10 +54,11 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
     },
     extensions.matchWebhookEvent,
     // The CI worker evaluates failed pipelines with live MR context.
-    event => event.kind === 'pipeline' && event.status === 'failed' ? null : matchHubEvent(client, config, event, decision, extensions.onNotify),
+    event => event.kind === 'pipeline' && event.status === 'failed' ? null : matchHubEvent(client, config, event, decision),
     watchEngine,
   );
   let stopExtension: void | (() => void | Promise<void>);
+  let stopInteraction: typeof stopExtension;
   app.addHook('onReady', async () => {
     if (config.mcpCapabilitiesFile || extensions.mcpCapabilities?.length) {
       const fileConfigs = config.mcpCapabilitiesFile ? await loadMcpCapabilitiesFile(config.mcpCapabilitiesFile) : [];
@@ -80,22 +86,31 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
         logError('hub-webhook', error, configuredSecrets(config));
       }
     }
-    watchdog.start();
     try {
+      stopInteraction = await extensions.interaction?.onReady?.({ dispatchInteraction: action => gateway.dispatchInteraction(action),
+        gitlab: client, pool, config, report });
       stopExtension = await extensions.onReady?.({ orchestrator, repo, gitlab: client, report });
     } catch (error) {
-      await watchdog.stop();
+      await Promise.allSettled([stopExtension?.(), stopInteraction?.()]);
+      stopExtension = undefined;
+      stopInteraction = undefined;
       throw error;
     }
+    watchdog.start();
   });
   app.addHook('onClose', async () => {
     queue.stop();
     const stopped = watchdog.stop();
     try {
-      await stopExtension?.();
+      await Promise.allSettled([stopped, queue.drain(), mrs.drain(), gateway.drain()]);
+      const results = await Promise.allSettled([
+        Promise.resolve().then(() => stopExtension?.()),
+        Promise.resolve().then(() => stopInteraction?.()),
+      ]);
+      for (const item of results) {
+        if (item.status === 'rejected') logError('app-close', item.reason, configuredSecrets(config));
+      }
     } finally {
-      await Promise.all([stopped, queue.drain()]);
-      await mrs.drain();
       await pool.end();
     }
   });

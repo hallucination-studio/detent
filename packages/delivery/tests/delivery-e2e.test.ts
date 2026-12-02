@@ -495,6 +495,7 @@ it('keeps the named owner card pending for another Maintainer and for an owner w
   const worker = new SessionOrchestrator(config, repo, gitlab, { run: vi.fn() }, { capabilities: [pack], resolveTurnProfile: resolver });
   const toolInput = { asset_ids: ['web01'], environment: 'prod' };
   const card = await repo.createApprovalRequest(session.id, 'TOOL_USE', 'jms_job', toolInput);
+  await repo.updateSessionState(session.id, { status: 'WAITING_TOOL' });
   await worker.handleUserIntent(1, issue.iid, { type: 'APPROVE', userId: maintainer.id, username: maintainer.username });
   expect(notes.at(-1)).toMatch(/@sre 无权审批.*生产审批人.*环境负责人（@dev）/);
   expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ id: card.id });

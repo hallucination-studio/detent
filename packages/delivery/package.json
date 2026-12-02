@@ -15,6 +15,7 @@
   "dependencies": {
     "@detent/claude-code-bridge": "*",
     "@detent/core": "*",
+    "@detent/notify": "1.0.0",
     "mysql2": "^3.26.0",
     "fflate": "^0.8.3",
     "zod": "^4.6.7",

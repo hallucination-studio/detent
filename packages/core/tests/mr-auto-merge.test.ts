@@ -4,10 +4,11 @@ import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import type { TurnInput } from '../src/agent/runner.js';
 import { loadConfig } from '../src/config.js';
-import type { DetentExtensions } from '../src/extensions.js';
+import type { DetentExtensions, InteractionEvent, InteractionAction } from '../src/extensions.js';
 import { GitLabClient, type LiveMr, type MergeRequestDiscussion } from '../src/gitlab/client.js';
 import { createWebhookApp, dispatchWebhook } from '../src/gitlab/webhook.js';
 import { WebhookQueue } from '../src/gitlab/webhook-queue.js';
+import { InteractionGateway } from '../src/orchestrator/interaction-gateway.js';
 import { MrAutoMerge } from '../src/orchestrator/mr-auto-merge.js';
 import { MergeRequestOrchestrator } from '../src/orchestrator/mr-orchestrator.js';
 import { SessionOrchestrator } from '../src/orchestrator/session-orchestrator.js';
@@ -60,7 +61,7 @@ async function setup(policy: Record<string, unknown> = {}, guard?: DetentExtensi
     }
     if (api.startsWith('/projects/1/repository/files/')) {
       const file = api.slice('/projects/1/repository/files/'.length);
-      const doc = file === 'users.json' ? { version: 1, users: [{ id: 'lead', roles: ['review'], gitlab: { username: 'reviewer' } }] }
+      const doc = file === 'users.json' ? { version: 1, users: [{ id: 'lead', roles: ['review', 'prod_approver'], gitlab: { username: 'reviewer' } }] }
         : file === 'workflows/mr/projects/org/project2.json' ? workflow : null;
       return doc ? Response.json({ content: Buffer.from(JSON.stringify(doc)).toString('base64') }) : new Response(null, { status: 404 });
     }
@@ -105,9 +106,14 @@ async function setup(policy: Record<string, unknown> = {}, guard?: DetentExtensi
   await gitlab.initBotIdentity();
   vi.spyOn(gitlab, 'buildAuthenticatedCloneUrl').mockImplementation(url => url);
   const runner = { run: vi.fn<(turn: TurnInput) => Promise<string>>().mockResolvedValue('{"status":"PASSED","summary":"OK"}') };
-  const auto = new MrAutoMerge(cfg, repo, gitlab, runner, guard);
-  const worker = new MergeRequestOrchestrator(cfg, repo, gitlab, runner, { autoMerge: auto, runHubEvent: vi.fn() });
-  const issues = new SessionOrchestrator(cfg, repo, gitlab, runner);
+  const events: InteractionEvent[] = [];
+  const gateway: InteractionGateway = new InteractionGateway(cfg, repo, { onEvent(e) { events.push(e); } }, {
+    gitlab, sessionVote: (s, intent, row) => (s.sessionKind === 'mr' ? worker : issues).voteOnApproval(s, intent, row),
+    mrVote: (...args) => auto.vote(...args),
+  });
+  const auto = new MrAutoMerge(cfg, repo, gitlab, runner, guard, gateway);
+  const worker = new MergeRequestOrchestrator(cfg, repo, gitlab, runner, { gateway, autoMerge: auto, runHubEvent: vi.fn() });
+  const issues = new SessionOrchestrator(cfg, repo, gitlab, runner, {}, undefined, gateway);
   const errors: unknown[] = [];
   const queue = new WebhookQueue((event, id) => dispatchWebhook(issues, event, id, worker), error => errors.push(error));
   const app = createWebhookApp(cfg, gitlab, (id, event) => queue.submit(id, event));
@@ -124,7 +130,7 @@ async function setup(policy: Record<string, unknown> = {}, guard?: DetentExtensi
     merge_request: { iid: 1, state: 'opened' }, object_attributes: { id: 21, noteable_type: 'MergeRequest', note: body, ...extra } });
   const run = () => repo.getMrWorkflowRunBySha(2, 1, mr.sha);
   const ocr = (script: string) => writeFile(cfg.ocrCommand, '#!/bin/sh\n' + script + '\n', { mode: 0o700 });
-  return { mr, cfg, workflow, root, repo, notes, discussions, merges, approvals, runner, gitlab, auto, push,
+  return { mr, cfg, workflow, root, repo, notes, discussions, merges, approvals, runner, gitlab, auto, push, gateway, events,
     change, pipeline, note, run, drain, ocr };
 }
 
@@ -373,5 +379,70 @@ it('never passes an OCR ERROR run even if ocr.enabled is later turned off in Hub
   expect((await t.run())?.ocrStatus).toBe('ERROR');
   ocr.enabled = false;
   await t.pipeline('success'); await t.drain();
+  expect(t.merges).toEqual([]);
+});
+
+it.each(['production path', 'production environment', 'development'])('rechecks proxy authority and pins the merge for %s', async tier => {
+  const prod = tier !== 'development';
+  const guard = vi.fn<NonNullable<DetentExtensions['canAutoMergeMr']>>().mockResolvedValue({ ok: true });
+  const t = await setup({ approval_mode: 'manual_approval', ...(tier === 'production environment' && { environment: 'production' }) }, guard);
+  if (tier === 'production path') vi.spyOn(t.gitlab, 'listMergeRequestDiffs').mockResolvedValue([
+    { old_path: 'PRODUCTION/values.yml', new_path: 'config/values.yml', diff: 'rename' },
+  ]);
+  await t.change(); await t.drain();
+  const opened = t.events.find(e => e.type === 'interaction.opened' && e.ticket.kind === 'mr_merge');
+  if (opened?.type !== 'interaction.opened' || opened.ticket.kind !== 'mr_merge') throw Error('Missing MR merge card');
+  expect(opened.ticket.isProd).toBe(prod);
+  const action: InteractionAction = { source: 'review-console', actorUsername: reviewer.username, action: 'merge',
+    ticket: { kind: opened.ticket.kind, refKey: opened.refKey } };
+  const vote = (override: Partial<InteractionAction> = {}) => t.gateway.dispatchInteraction({ ...action, ...override });
+  expect((await vote()).ok).toBe(false); // CI is still running.
+  t.mr.head_pipeline!.status = 'success';
+  if (prod) {
+    const approve = await vote({ action: 'approve', ticket: { kind: 'mr_approval', refKey: opened.refKey } });
+    expect(approve.ok).toBe(true);
+    expect((await vote({ policy: { allowProdProxyMerge: false } })).ok).toBe(false);
+    expect((await vote({ actorUsername: author.username })).ok).toBe(false);
+  }
+  guard.mockResolvedValue({ ok: false, reason: 'change freeze' });
+  expect(await vote()).toEqual({ ok: false, message: 'change freeze' });
+  expect(t.merges).toEqual([]);
+  guard.mockResolvedValue({ ok: true });
+  const session = await t.repo.getOrCreateSession(1, 12, 'linked MR');
+  const link = await t.repo.upsertMergeRequest({ sessionId: session.id, worktreeId: null, targetProjectId: 2, targetProjectPath: 'org/project2',
+    mrIid: 1, mrTitle: t.mr.title, mrState: 'opened', mrWebUrl: t.mr.web_url, sourceBranch: 'feature', targetBranch: 'main',
+    latestPipelineId: null, latestPipelineStatus: null });
+  // A terminal webhook may record the service account before the merge HTTP response arrives.
+  const merge = t.gitlab.mergeMergeRequest.bind(t.gitlab);
+  vi.spyOn(t.gitlab, 'mergeMergeRequest').mockImplementation(async (...args) => {
+    const merged = await merge(...args);
+    await t.repo.markMergeRequestMerged(link.id, merged.merge_commit_sha!, bot.username);
+    return merged;
+  });
+  expect((await vote()).ok).toBe(true);
+  expect((await vote()).ok).toBe(false);
+  expect(t.merges.map(m => m.sha)).toEqual([t.mr.sha]);
+  expect(await t.repo.listSessionMergeRequests(session.id)).toMatchObject([{ mergedBy: reviewer.username, mrState: 'merged' }]);
+  const originalCard = t.notes.get((await t.run())!.summaryNoteId!)!;
+  for (const text of [t.mr.title, '@reviewer', '通过 review-console', t.mr.sha]) expect(originalCard).toContain(text);
+  expect(t.events).toContainEqual(expect.objectContaining({ type: 'interaction.resolved', ticket: opened.ticket,
+    resolution: expect.objectContaining({ status: 'merged', source: action.source, actorUsername: reviewer.username }) }));
+});
+
+it('rejects stale heads both at dispatch and after the final live read', async () => {
+  const t = await setup({ approval_mode: 'manual_approval' });
+  await t.change(); await t.drain();
+  const opened = t.events.find(e => e.type === 'interaction.opened' && e.ticket.kind === 'mr_merge');
+  if (opened?.type !== 'interaction.opened') throw Error('Missing merge card');
+  const vote = () => t.gateway.dispatchInteraction({ source: 'review-console', actorUsername: reviewer.username, action: 'merge',
+    ticket: { kind: 'mr_merge', refKey: opened.refKey } });
+  t.mr.head_pipeline!.status = 'success';
+  const changeHead = vi.spyOn(t.gitlab, 'listMergeRequestCommits').mockImplementationOnce(async () => {
+    t.mr.sha = 'b'.repeat(40);
+    return [];
+  });
+  expect((await vote()).ok).toBe(false);
+  expect(changeHead).toHaveBeenCalledOnce();
+  expect((await vote()).ok).toBe(false);
   expect(t.merges).toEqual([]);
 });

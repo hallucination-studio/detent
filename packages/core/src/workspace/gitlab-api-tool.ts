@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { escapeTableCell, renderApprovalCard } from '../gitlab/note-streamer.js';
+import { escapeTableCell } from '../gitlab/note-streamer.js';
 import { defineExtensionTool } from '../extensions.js';
 import { gitlabApiResource, manualGitLabWrite } from '../gitlab/api-path.js';
 import type { GitLabClient } from '../gitlab/client.js';
@@ -25,10 +25,10 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
       const creatingFollowup = hub && parts.length === 1 && parts[0] === 'issues' && method === 'POST';
       return { ok: true, policy: (hub && !creatingFollowup) || manualGitLabWrite(method, path, body) ? 'manual' : undefined };
     },
-    renderApprovalCard(approvalId, { method, path, body, reason }, ctx) {
-      return renderApprovalCard({ icon: '🛡️', title: 'GitLab 变更审批', approvalId, approverHint: ctx.approverHint,
-        rows: [['请求', escapeTableCell(method + ' ' + path, 'code')], ['原因', escapeTableCell(reason ?? '未填写')]],
-        details: body === undefined ? undefined : { summary: '请求内容', content: JSON.stringify(body, null, 2).replace(/^/gm, '    ') } });
+    describeApproval({ method, path, body, reason }, ctx) {
+      return { icon: '🛡️', title: 'GitLab 变更审批', approverHint: ctx.approverHint,
+        facts: [['请求', escapeTableCell(method + ' ' + path, 'code')], ['原因', escapeTableCell(reason ?? '未填写')]],
+        details: body === undefined ? undefined : { summary: '请求内容', content: JSON.stringify(body, null, 2).replace(/^/gm, '    ') } };
     },
     async execute({ method, path, body }, ctx) {
       if (method !== 'GET' && !ctx.approvalId) throw Error('GitLab 写操作缺少审批单');

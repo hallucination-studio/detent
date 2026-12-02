@@ -10,7 +10,12 @@
         "username": "platform-lead"
       },
       "channels": {
-        "email": "platform-lead@example.com"
+        "dingtalk": [{ "user_id": "example-platform-lead" }],
+        "email": ["platform-lead@example.com", "platform-lead-oncall@example.com"]
+      },
+      "notify_preferences": {
+        "approval": ["dingtalk"],
+        "alert": ["dingtalk"]
       }
     }
   ],

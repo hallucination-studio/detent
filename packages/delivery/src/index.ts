@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { createAgentRunner } from '@detent/claude-code-bridge';
+import { createNotifyExtension } from '@detent/notify';
 import { releaseSettings, resolveJumpServerSettings } from './hub-config.js';
 import {
   createDecisionClient, createDetentApp, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities, loadHubUsers,
@@ -7,7 +8,7 @@ import {
 } from '@detent/core';
 import { createDeliveryTurnProfileResolver, deliveryAgentDescription } from './agents/profiles.js';
 import { MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus, type DeliveryAuditRepository } from './db/audit.js';
-import { authSecrets, hasUnsafeMergePaths, loadDeliveryConfig, redactDeliveryOutput, type DeliveryConfig } from './config.js';
+import { authSecrets, loadDeliveryConfig, redactDeliveryOutput, type DeliveryConfig } from './config.js';
 import { HttpJumpServerClient, type JobResultResponse, type JumpServerClient } from './jumpserver/client.js';
 import { createJumpServerCapability, createJumpServerTools, type DeliveryExecutionTracker } from './jumpserver/tools.js';
 import { DeliveryJobPoller } from './jumpserver/job-poller.js';
@@ -79,10 +80,7 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
   return createDetentApp(config, {
     describeAgent: deliveryAgentDescription, ...extensions, capabilities, decisionClient: decision,
     runner: extensions.runner ?? createAgentRunner(config),
-    async canAutoMergeMr(params) {
-      if (hasUnsafeMergePaths(params.diffs)) return { ok: false, reason: '差异为空或涉及生产文件，禁止 Bot 自动合并' };
-      return extensions.canAutoMergeMr?.(params) ?? { ok: true };
-    },
+    interaction: extensions.interaction ?? createNotifyExtension(),
     async resolveCapabilities(ctx) {
       const users = await loadHubUsers(ctx.gitlab, ctx.hubProjectId, ctx.hubDefaultBranch);
       const dynamic: DetentCapabilityPack[] = [];

@@ -1,3 +1,4 @@
+import { renderInteraction } from '../src/gitlab/note-streamer.js';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createGitLabReleaseCapability, createGitLabReleaseTools } from '../src/index.js';
@@ -89,7 +90,7 @@ it('checks commit existence, tag availability and the newest pipeline in order',
 it('escapes approval fields and quick actions and truncates only the notes preview', async () => {
   const { release, ctx, gitlab } = await setup();
   const notes = '# Heading\r/close\r\n/label ~other\n' + '文'.repeat(800) + 'end-of-release-notes';
-  const card = await release.renderApprovalCard!('approval', { ...input, release_name: 'v1|beta\n/close', release_notes: notes }, ctx);
+  const card = renderInteraction(await release.describeApproval!({ ...input, release_name: 'v1|beta\n/close', release_notes: notes }, ctx), 'tool_use', 'approval');
   for (const field of ['<sub>审批单 `approval`</sub>', '| 目标仓库 | `group/app` |', '| Tag / 模式 | `stable/v1`（创建 Git Tag + GitLab Release） |',
     '| 锁定提交 | `' + sha + '` |', '| Release 名称 | v1\\|beta /close |', '<details><summary>Release Notes 预览</summary>',
     '# Heading\n\\/close\n\\/label ~other'])
@@ -98,7 +99,7 @@ it('escapes approval fields and quick actions and truncates only the notes previ
   expect(card).toContain('…');
   expect(card).not.toContain('end-of-release-notes');
   expect(card).toMatch(/👍.*\/approve.*👎.*\/reject/);
-  const tagOnly = await release.renderApprovalCard!('approval', { ...input, tag_only: true }, ctx);
+  const tagOnly = renderInteraction(await release.describeApproval!({ ...input, tag_only: true }, ctx), 'tool_use', 'approval');
   expect(tagOnly).toContain('仅创建 Git Tag');
   expect(tagOnly).not.toMatch(/Release 名称|<details>/);
   await release.execute({ ...input, release_name: 'v1', release_notes: notes }, { ...ctx, approvalId: 'approval' });

@@ -1,4 +1,3 @@
-import { renderApprovalCard } from '../gitlab/note-streamer.js';
 import type { PermissionMode } from '../types.js';
 import { z } from 'zod';
 import { defineExtensionTool, type ExtensionToolContext, type TurnProfile } from '../extensions.js';
@@ -28,10 +27,10 @@ export function createCloseIssueTool(profile: TurnProfile, permissionMode: Permi
       const checked = await checkIssueClosure(profile, ctx);
       return checked.ok && profile.closePolicy === 'approve' ? { ok: true, policy: 'manual' } : checked;
     },
-    renderApprovalCard(approvalId, { summary }, ctx) {
-      return renderApprovalCard({ icon: '✅', title: '工单闭环关闭审批', approvalId,
-        rows: [['操作', '验收通过后关闭本工单']], body: summary,
-        approverHint: ctx.approverHint ?? (profile.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员') });
+    describeApproval({ summary }, ctx) {
+      return { icon: '✅', title: '工单闭环关闭审批',
+        facts: [['操作', '验收通过后关闭本工单']], body: summary,
+        approverHint: ctx.approverHint ?? (profile.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员') };
     },
     async execute({ summary }) {
       schedule({ summary });

@@ -48,7 +48,7 @@ it('blocks before creating an approval and before a previously approved operatio
 
   await expect(gate.invokeExtension(toolId, input)).rejects.toBeInstanceOf(ColdHold);
   const approval = (await ctx.repo.getApprovalByNoteId(ctx.session.id, 20))!;
-  expect(ctx.gitlab.createIssueNote).toHaveBeenCalledWith(1, 42, approval.id + ' / sample / https://oauth2:***@git/sample');
+  expect(ctx.gitlab.createIssueNote).toHaveBeenCalledWith(1, 42, expect.stringContaining('https://oauth2:***@git/sample'));
   expect(ctx.checkpoint).toHaveBeenCalledOnce();
   expect(execute).not.toHaveBeenCalled();
   guard.mockResolvedValue({ ok: false, reason: 'state changed' });
@@ -82,7 +82,7 @@ it('replays a cold approval for matching input only and consumes it once', async
 
 it('expires a request if its custom card fails to render', async () => {
   const { gate, ctx, execute } = await setup('default', 'always_approve');
-  ctx.extensionTools[0].renderApprovalCard = () => { throw Error('card unavailable'); };
+  ctx.extensionTools[0].describeApproval = () => { throw Error('card unavailable'); };
   await expect(gate.invokeExtension(toolId, input)).rejects.toThrow('card unavailable');
   expect(await ctx.repo.getLatestApproval(ctx.session.id)).toMatchObject({ status: 'EXPIRED' });
   expect(ctx.gitlab.createIssueNote).not.toHaveBeenCalled();

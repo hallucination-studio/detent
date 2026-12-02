@@ -150,7 +150,7 @@ export interface DetentRepository {
   upsertMergeRequest(row: MR): Promise<SessionMergeRequestRow>;
   listSessionMergeRequests(id: string): Promise<SessionMergeRequestRow[]>;
   findMergeRequest(targetProjectId: number, mrIid: number): Promise<SessionMergeRequestRow[]>;
-  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string): Promise<boolean>;
+  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string, proxyMerge?: boolean): Promise<boolean>;
   findMergeRequestByBranch(project: number, branch: string): Promise<SessionMergeRequestRow[]>;
   updateMergeRequestPipeline(id: string, pipeline: number, status: string): Promise<boolean>;
   recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: ApprovalMode): Promise<string>;
@@ -159,6 +159,7 @@ export interface DetentRepository {
     type: ApprovalType,
     tool: string,
     input: Record<string, unknown>,
+    isProd?: boolean,
   ): Promise<ApprovalRequestRow & { replacedIds: string[] }>;
   expirePendingApprovals(id: string, reason: string): Promise<string[]>;
   updateApprovalNoteId(id: string, note: number): Promise<void>;
@@ -568,9 +569,11 @@ export class MySqlDetentRepository implements DetentRepository {
       targetProjectId, mrIid,
     ]);
   }
-  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string) {
-    const merge = "UPDATE session_merge_requests SET mr_state='merged', merge_commit_sha=?, merged_by=?, merged_at=NOW(3) WHERE id=? AND mr_state<>'merged'";
-    const args = [mergeCommitSha, mergedBy, id];
+  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string, proxyMerge = false) {
+    const merge = "UPDATE session_merge_requests SET mr_state='merged', merge_commit_sha=?, merged_by=?, merged_at=COALESCE(merged_at,NOW(3)) WHERE id=? AND (mr_state<>'merged'" +
+      (proxyMerge ? ' OR (merge_commit_sha=? AND merged_by<>?)' : '') + ')';
+    // A merge webhook can record the service account before the SHA-bound proxy call returns.
+    const args = [mergeCommitSha, mergedBy, id, ...(proxyMerge ? [mergeCommitSha, mergedBy] : [])];
     if (!worktreeId) return this.change(merge, args);
     return this.transaction(async cx => {
       // The owning turn checkpoints active trees under its lease. Leave its tree active until closure.
@@ -617,12 +620,12 @@ export class MySqlDetentRepository implements DetentRepository {
       [approvalId, id, tool, JSON.stringify(input), 'detent:' + mode]);
     return approvalId;
   }
-  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>) {
+  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>, isProd = false) {
     const approvalId = randomUUID();
     const replacedIds = await this.transaction(async cx => {
       const ids = await this.expirePending(cx, id, '已被新审批替代');
-      await cx.query('INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input) VALUES(?,?,?,?,?)',
-        [approvalId, id, type, tool, JSON.stringify(input)]);
+      await cx.query('INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input,is_prod) VALUES(?,?,?,?,?,?)',
+        [approvalId, id, type, tool, JSON.stringify(input), isProd]);
       return ids;
     });
     return { ...(await this.getApproval(approvalId))!, replacedIds };

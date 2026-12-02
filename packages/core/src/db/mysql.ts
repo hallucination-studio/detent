@@ -35,7 +35,7 @@ export async function initMySqlSchema(pool: Pool) {
       head_sha VARCHAR(64) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'PENDING', auto_merge_override VARCHAR(16),
       ocr_status VARCHAR(32) NOT NULL DEFAULT 'PENDING', ocr_summary MEDIUMTEXT, ocr_blocking_count INT NOT NULL DEFAULT 0,
       ocr_waived_by VARCHAR(128), steps_status VARCHAR(32) NOT NULL DEFAULT 'PENDING', steps_summary MEDIUMTEXT,
-      summary_note_id BIGINT, blocking_discussion_ids JSON NOT NULL, approved_by VARCHAR(128), merged_sha VARCHAR(64),
+      is_prod BOOLEAN NOT NULL DEFAULT FALSE, summary_note_id BIGINT, blocking_discussion_ids JSON NOT NULL, approved_by VARCHAR(128), merged_sha VARCHAR(64),
       ${timestamps}, UNIQUE KEY mr_run_sha(target_project_id, mr_iid, head_sha),
       INDEX mr_run_lookup(target_project_id, mr_iid, updated_at))`,
     `session_inbox (id BIGINT AUTO_INCREMENT PRIMARY KEY, ${sessionFK},
@@ -67,7 +67,7 @@ export async function initMySqlSchema(pool: Pool) {
       INDEX idx_watch_group(group_id, status), INDEX idx_watch_reconcile(status, next_check_at),
       INDEX idx_watch_expires(status, expires_at, id))`,
     `approval_requests (id CHAR(36) PRIMARY KEY, ${sessionFK}, approval_type VARCHAR(32) NOT NULL,
-      gitlab_note_id BIGINT, tool_name VARCHAR(128) NOT NULL, tool_input JSON NOT NULL,
+      is_prod BOOLEAN NOT NULL DEFAULT FALSE, gitlab_note_id BIGINT, tool_name VARCHAR(128) NOT NULL, tool_input JSON NOT NULL,
       status VARCHAR(32) NOT NULL DEFAULT 'PENDING', decided_by VARCHAR(128), decision_comment TEXT,
       created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), decided_at DATETIME(3),
       INDEX(session_id, status, created_at), INDEX(gitlab_note_id))`,
@@ -97,6 +97,8 @@ export async function initMySqlSchema(pool: Pool) {
   for (const [table, column, type] of [
     ['issue_sessions', 'approval_mode', "VARCHAR(16) NOT NULL DEFAULT 'auto'"],
     ['issue_sessions', 'reset_at', 'DATETIME(3)'],
+    ['approval_requests', 'is_prod', 'BOOLEAN NOT NULL DEFAULT FALSE'],
+    ['mr_workflow_runs', 'is_prod', 'BOOLEAN NOT NULL DEFAULT FALSE'],
     ['session_inbox', 'sender_id', 'BIGINT'],
   ]) {
     const [existing] = await pool.query<RowDataPacket[]>('SHOW COLUMNS FROM ?? WHERE Field=?', [table, column]);

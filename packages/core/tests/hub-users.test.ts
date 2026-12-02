@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { findHubUserByGitLabUsername, formatUserMentions, hasHubUserRole, isValidUserRef, listActiveUsersByRole,
+import { findHubUserByChannel, findHubUserByGitLabUsername, formatUserMentions, hasHubUserRole, isValidUserRef, listActiveUsersByRole,
   loadHubUsers, parseHubUsersJson, resolveUserRefs } from '../src/workflows/hub-users.js';
 import { isHubScopePath } from '../src/workspace/hub-paths.js';
 
@@ -32,7 +32,7 @@ it.each([
   ['users.0.gitlab.username', { users: [{ ...alice, gitlab: { username: '@alice' } }] }],
   ['users.0.gitlab', { users: [{ ...alice, gitlab: { username: 'alice', id: 37 } }] }],
   ['channels.chat', { users: [{ ...alice, channels: { chat: {} } }] }],
-  ['channels.chat', { users: [{ ...alice, channels: { chat: ['room'] } }] }],
+  ['channels.chat', { users: [{ ...alice, channels: { chat: [] } }] }],
   ['bad/group', { groups: { 'bad/group': [] } }],
   ['Duplicate group', { groups: { TEAM: [], team: [] } }],
   ['Unknown user nobody in group Team', { groups: { Team: ['BOB', 'nobody'] } }],
@@ -81,6 +81,23 @@ it('distinguishes absent, invalid and valid files at the requested Hub revision'
 });
 
 it('protects users.json and the workflows tree at the Hub root', () => {
-  expect(['USERS.json', 'workflows', 'Workflows/mr/global.json'].every(isHubScopePath)).toBe(true);
+  expect(['notify.json', 'USERS.json', 'workflows', 'Workflows/mr/global.json'].every(isHubScopePath)).toBe(true);
   expect(['users.json.bak', 'workflows-old/mr', 'src/users.json'].some(isHubScopePath)).toBe(false);
+});
+
+it('rejects ambiguous active channel identities while allowing several contacts for one user', () => {
+  const contact = { account: 'shared' };
+  const parse = (active: boolean) => parseHubUsersJson(JSON.stringify({ version: 1, users: [
+    { ...alice, channels: { primary: ['shared', contact] }, notify_preferences: { approval: ['primary'] } },
+    { id: 'other', active, gitlab: { username: 'other' }, channels: { primary: contact } },
+  ] }));
+  for (const active of [true, false]) {
+    const parsed = parse(active);
+    if (!parsed.ok) throw Error(parsed.error);
+    const find = (identity: string) => findHubUserByChannel(parsed.directory, 'primary',
+      v => typeof v === 'string' ? v === identity : v.account === identity);
+    expect(find('shared')).toMatchObject(active ? { ok: false, reason: 'duplicate_channel_identity' }
+      : { ok: true, user: { id: 'alice', notify_preferences: { approval: ['primary'] } } });
+    expect(find('missing')).toEqual({ ok: false, reason: 'not_found' });
+  }
 });

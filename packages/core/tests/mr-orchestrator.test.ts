@@ -139,7 +139,7 @@ it('deduplicates bot CI, checks live SHA and ownership, escalates to both resour
 });
 
 it('honors first matching ignore, notify, run and semantic rules, including branch failures without an MR', async () => {
-  const { mr, config, gitlab, run, send, decide, onNotify, repo } = await setup();
+  const { mr, config, gitlab, run, send, decide, onEvent, repo } = await setup();
   mr.assignees = [];
   const policy = (rule: object) => gitlab.getRepositoryFile.mockResolvedValue(JSON.stringify({ version: 1, rules: [
     { event: 'pipeline', ...rule }, { event: 'pipeline', action: 'run' }] }));
@@ -149,7 +149,7 @@ it('honors first matching ignore, notify, run and semantic rules, including bran
   expect(run).not.toHaveBeenCalled();
   policy({ action: 'notify', notifyTarget: 'resource' });
   await send(pipeline(8));
-  expect(onNotify).toHaveBeenCalledWith(expect.objectContaining({ mrIid: 1 }));
+  expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'notification.published', category: 'alert', spec: expect.objectContaining({ title: expect.stringContaining(mr.web_url) }) }));
   mr.assignees = [];
   policy({ action: 'run', maxAutoFixAttempts: 0 });
   await send(pipeline(9));

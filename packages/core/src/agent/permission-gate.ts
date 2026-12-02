@@ -2,10 +2,10 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
-import type { AnyDetentExtensionTool, DetentCapabilityPack, ExtensionToolContext, SessionLifecycleHooks, TurnProfile } from '../extensions.js';
+import type { AnyDetentExtensionTool, DetentCapabilityPack, ExtensionToolContext, TurnProfile } from '../extensions.js';
 import type { GitLabClient } from '../gitlab/client.js';
-import { configuredSecrets, logError, workspacePathFilter } from '../gitlab/redact.js';
-import { renderNote, renderToolApprovalCard } from '../gitlab/note-streamer.js';
+import { configuredSecrets, logError } from '../gitlab/redact.js';
+import { describeTool } from '../gitlab/note-streamer.js';
 import type { ApprovalRequestRow, IssueSessionRow } from '../types.js';
 import { safeToAutoApprove } from '../decision/side-effect.js';
 import type { DecisionClient } from '../decision/jev-client.js';
@@ -13,7 +13,7 @@ import { contained } from '../workspace/contained-path.js';
 import { allowedInPlan, isWorkspaceTool, type ToolName } from '../workspace/mcp-tools.js';
 
 import type { SessionChannel } from '../orchestrator/channel.js';
-import { reportExpiredApprovals, resolveApproval } from '../orchestrator/lifecycle.js';
+import { InteractionGateway } from '../orchestrator/interaction-gateway.js';
 
 type Input = Record<string, unknown>;
 export type PermissionDecision = { behavior: 'allow'; updatedInput: Input } | { behavior: 'deny'; message: string };
@@ -57,7 +57,7 @@ type GateContext = ({ channel: GateChannel } |
   capabilities?: readonly DetentCapabilityPack[];
   profile?: TurnProfile;
   watchEngine?: ExtensionToolContext['watchEngine'];
-  onApprovalResolved?: SessionLifecycleHooks['onApprovalResolved'];
+  gateway?: InteractionGateway;
 }
 export class PermissionGate {
   private autoWrites = 0;
@@ -265,27 +265,14 @@ export class PermissionGate {
     }
     controller.signal.throwIfAborted();
     await this.ctx.checkpoint();
-    const a = await repo.createApprovalRequest(
-      s.id,
-      name === 'AskUserQuestion' ? 'ASK_USER' : 'TOOL_USE',
-      name,
-      input,
-    );
-    await reportExpiredApprovals(repo, s, a.replacedIds, this.channel, this.ctx.onApprovalResolved, this.secrets);
-    try {
-      const requireProd = this.productionTier(extension);
-      const approverHint = a.approvalType === 'TOOL_USE' ? await this.ctx.profile?.resolveApproverHint?.({
-        projectId: s.hubProjectId, approvalType: a.approvalType, toolName: name, toolInput: input,
-      }) : undefined;
-      const card = await extension?.renderApprovalCard?.(a.id, input, { ...this.extensionContext, approverHint })
-        ?? renderToolApprovalCard(a, approverHint ?? (requireProd ? '生产审批人' : '项目成员'), extension?.description, '当前工单 #' + s.hubIssueIid);
-      const note = await this.channel.createNote(renderNote(workspacePathFilter(this.ctx.workspaceRoot)(card), this.secrets));
-      await repo.updateApprovalNoteId(a.id, note.id);
-      a.gitlabNoteId = note.id;
-    } catch (error) {
-      await resolveApproval(repo, s, a.id, 'EXPIRED', 'detent', '审批卡片发布失败', this.ctx.onApprovalResolved, this.secrets);
-      throw error;
-    }
+    const type = name === 'AskUserQuestion' ? 'ASK_USER' : 'TOOL_USE';
+    const isProd = !!this.productionTier(extension) || /^(prod|production)$/i.test(String(input.environment ?? ''));
+    const gateway = this.ctx.gateway ?? new InteractionGateway(this.ctx.config, repo);
+    const a = await gateway.openInteraction(s, type, name, input, this.channel, async approverHint =>
+      await extension?.describeApproval?.(input, { ...this.extensionContext, approverHint })
+        ?? describeTool({ approvalType: type, toolInput: input }, approverHint ?? (isProd ? '生产审批人' : '项目成员'),
+          extension?.description, '当前工单 #' + s.hubIssueIid),
+    { workspaceRoot: this.ctx.workspaceRoot, isProd, profile: this.ctx.profile });
     await repo.updateSessionState(s.id, { status: 'WAITING_TOOL' });
     s.status = 'WAITING_TOOL';
     await this.channel.syncStatusLabel('WAITING_TOOL');

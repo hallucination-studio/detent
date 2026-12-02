@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { defineExtensionTool, type AnyDetentExtensionTool, type DetentCapabilityPack } from '../extensions.js';
-import { escapeTableCell, renderApprovalCard } from '../gitlab/note-streamer.js';
+import { escapeTableCell } from '../gitlab/note-streamer.js';
 import { isTerminalPipeline, redactGitUrl, type GitLabClient } from '../gitlab/client.js';
 import { logError } from '../gitlab/redact.js';
 
@@ -58,7 +58,7 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
         }
         return { ok: true };
       },
-      async renderApprovalCard(approvalId, input, ctx) {
+      async describeApproval(input, ctx) {
         const project = await gitlab.getProject(input.project);
         const notes = Array.from(redactGitUrl(input.release_notes ?? '').trim());
         const preview = notes.slice(0, 512).join('') + (notes.length > 512 ? '…' : '');
@@ -69,9 +69,9 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
           ['锁定提交', escapeTableCell(input.commit_sha.toLowerCase(), 'code')],
         ];
         if (!input.tag_only && name && name !== input.tag_name) rows.push(['Release 名称', escapeTableCell(name)]);
-        return renderApprovalCard({ icon: '🚀', title: 'GitLab 发布审批', rows, approvalId,
+        return { icon: '🚀', title: 'GitLab 发布审批', facts: rows,
           approverHint: ctx.approverHint ?? (approverTier === 'prod' || ctx.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员'),
-          details: preview ? { summary: 'Release Notes 预览', content: preview } : undefined });
+          details: preview ? { summary: 'Release Notes 预览', content: preview } : undefined };
       },
       async execute(input, ctx) {
         if (!ctx.approvalId) throw Error('发布缺少审批单');

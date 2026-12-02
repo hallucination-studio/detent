@@ -2,17 +2,16 @@ import { randomUUID } from 'node:crypto';
 import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
 import type { DecisionClient } from '../decision/jev-client.js';
-import type { DetentExtensions } from '../extensions.js';
+import { InteractionGateway } from './interaction-gateway.js';
 import { PermissionGate, ColdHold } from '../agent/permission-gate.js';
 import { buildMrSystemPrompt, inlinePosition } from '../agent/prompts.js';
 import type { AgentRunner } from '../agent/runner.js';
 import { TranscriptHydrator } from '../agent/transcript-hydrator.js';
 import { redactGitUrl, type GitLabClient, type LiveMr } from '../gitlab/client.js';
 import { hasBotMention, parseNoteIntent, parseEmojiIntent } from '../gitlab/command-parser.js';
-import { formatUserError, NoteStreamer, renderPlanApprovalCard, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
+import { formatUserError, NoteStreamer, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
 import { actionableMr, workflowMrEvent, normalizeGitLabEvent, type EventOf } from '../gitlab/webhook.js';
 import { evaluateEventPolicy, loadHubEventPolicy } from '../router/event-policy.js';
-import { sendEventNotification } from '../router/notifier.js';
 import type { ApprovalRequestRow, IssueSessionRow, NormalizedGitLabEvent, ParsedUserIntent, SessionInboxRow } from '../types.js';
 import { EphemeralSandbox, type TurnSandbox, type WorkspaceGitLab } from '../workspace/ephemeral-sandbox.js';
 import { mrWorkspaceTools, WorkspaceTools } from '../workspace/mcp-tools.js';
@@ -23,17 +22,17 @@ import type { MrAutoMerge } from './mr-auto-merge.js';
 import { createMrChannel } from './channel.js';
 import { formatInboxMessages, SessionBusy, StopTurn, TurnRuntime, type Active } from './turn-runtime.js';
 
-type Client = WorkspaceGitLab & Parameters<typeof sendEventNotification>[0] & Pick<GitLabClient,
+type Client = WorkspaceGitLab & Parameters<InteractionGateway['notify']>[0] & Pick<GitLabClient, 'createMergeRequestDiscussionNote' | 'updateMergeRequestNote' | 'updateMergeRequestDiscussionNote'> & Pick<GitLabClient,
   'getMergeRequest' | 'getBotIdentity' | 'isBotUser' | 'hasApprovalPermission' | 'getRepositoryFile' |
   'listOpenMergeRequestsByBranch' | 'listMergeRequestDiffs' | 'listMergeRequestDiscussions'>;
 
 export class MergeRequestOrchestrator extends TurnRuntime {
   private turns = new Set<Promise<void>>();
   constructor(config: AppConfig, repo: DetentRepository, private gitlab: Client, private runner: AgentRunner,
-    private options: { autoMerge?: MrAutoMerge; decision?: DecisionClient; onNotify?: DetentExtensions['onNotify'];
+    private options: { autoMerge?: MrAutoMerge; decision?: DecisionClient; gateway?: InteractionGateway;
       watchEngine?: WatchEngine;
       runHubEvent: (event: NormalizedGitLabEvent, body: string, label?: string) => Promise<void> }) {
-    super(config, repo);
+    super(config, repo, options.gateway);
   }
   private channel(s: IssueSessionRow, discussion?: string) {
     return createMrChannel(this.gitlab, s.hubProjectId, s.hubIssueIid, discussion);
@@ -72,19 +71,23 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     }
     if (!actionableMr(event, this.gitlab)) return;
     if (a.action === 'close' || a.action === 'merge') {
-      if (a.action === 'merge') {
-        const run = await this.repo.getLatestMrWorkflowRun(project, a.iid);
-        if (run && run.status !== 'MERGED') {
-          const live = await this.gitlab.getMergeRequest(project, a.iid);
-          if (live.state === 'merged' && live.sha === run.headSha)
-            await this.repo.updateMrWorkflowRun(run.id, { status: 'MERGED', mergedSha: live.merge_commit_sha ?? live.squash_commit_sha ?? a.merge_commit_sha ?? live.sha });
-        }
-      }
       const s = await this.repo.getSessionByMr(project, a.iid);
       if (s) {
         await this.stop(s);
         await this.withLease(s, async (session, active) => {
-          await this.expire(session);
+          const run = await this.repo.getLatestMrWorkflowRun(project, a.iid);
+          if (run && !['MERGED', 'SUPERSEDED'].includes(run.status)) {
+            const live = await this.gitlab.getMergeRequest(project, a.iid);
+            if (live.sha === run.headSha && (live.state === 'merged' || live.state === 'closed')) {
+              const merged = live.state === 'merged';
+              await this.repo.updateMrWorkflowRun(run.id, merged
+                ? { status: 'MERGED', mergedSha: live.merge_commit_sha ?? live.squash_commit_sha ?? live.sha }
+                : { status: 'SUPERSEDED' });
+              await this.gateway.resolveMr(run, (await this.gitlab.getProject(project)).path_with_namespace,
+                { status: merged ? 'merged' : 'expired', source: 'GitLab', actorUsername: event.user.username }, this.channel(session));
+            }
+          }
+          await this.expire(session, this.channel(session));
           await this.drainInbox(s.id, active);
           await this.repo.expireSessionWatches(s.id);
           await this.archiveWorktrees(s.id);
@@ -173,6 +176,13 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     const s = iid ? await this.repo.getSessionByMr(project, iid) : await this.repo.getMrSessionByApprovalNote(project, a.awardable_id);
     if (s && s.status !== 'DONE') await this.command(s, intent, event.note?.discussion_id ?? undefined);
   }
+  voteOnApproval(s: IssueSessionRow, intent: ParsedUserIntent, pending: ApprovalRequestRow, discussion?: string) {
+    return this.withPendingApproval(s, pending, async (session, active) => {
+      if (!await this.gitlab.hasApprovalPermission(session.hubProjectId, intent.userId)) return false;
+      return this.applyApproval(session, pending, intent, this.channel(s), active, (session, active, prompt, previous) =>
+        this.run(session, active, prompt, discussion ? [discussion] : [], previous));
+    });
+  }
   private async command(s: IssueSessionRow, intent: ParsedUserIntent, discussion?: string, question?: ApprovalRequestRow) {
     const pending = question ?? (intent.targetNoteId ? await this.repo.getApprovalByNoteId(s.id, intent.targetNoteId)
       : await this.repo.getLatestPendingApproval(s.id));
@@ -184,15 +194,14 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       const pendingWatches = await renderPendingWatches(watches, this.gitlab, this.config.gitlabBaseUrl, this.secrets);
       await this.channel(s, discussion).createNote([renderStatus(s.status, pending), pendingWatches, summary].filter(Boolean).join('\n\n'));
     } else if (intent.type === 'APPROVE' || intent.type === 'REJECT') {
-      if (pending?.status === 'PENDING') await this.applyApproval(s, pending, intent, this.channel(s), (session, active, prompt, previous) =>
-        this.run(session, active, prompt, discussion ? [discussion] : [], previous));
+      if (pending) await this.voteOnApproval(s, intent, pending, discussion);
     } else if (['PLAN', 'ABORT', 'RESET'].includes(intent.type)) {
       if (intent.type !== 'PLAN') await this.stop(s);
       await this.withLease(s, async (session, active) => {
         if (session.status === 'DONE') return;
         active.speaker = intent.username;
         active.speakerIds = [intent.userId];
-        await this.expire(session);
+        await this.expire(session, this.channel(session));
         if (intent.type === 'ABORT' || intent.type === 'RESET') await this.repo.expireSessionWatches(session.id);
         if (intent.type === 'ABORT') {
           await this.drainInbox(s.id, active);
@@ -215,7 +224,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       if (reason === 'expired' && !await this.recover(s, this.channel(s))) return;
       const items = await this.drainInbox(s.id, active, s.status === 'WAITING_PLAN' ? 'note' : undefined);
       if (!items.length && reason !== 'expired') return;
-      if (s.status === 'WAITING_PLAN') await this.expire(s);
+      if (s.status === 'WAITING_PLAN') await this.expire(s, this.channel(s));
       await this.run(s, active, formatInboxMessages(items, this.secrets) || '上轮执行中断，请检查已保存进度并继续。', threads(items));
     }, undefined, reason === 'expired' ? candidate.lockExpiresAt! : undefined);
   }
@@ -229,7 +238,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       }
       const late = await this.drainInbox(s.id, active, s.status === 'WAITING_PLAN' ? 'note' : undefined);
       if (!late.length) return;
-      if (s.status === 'WAITING_PLAN') await this.expire(s);
+      if (s.status === 'WAITING_PLAN') await this.expire(s, this.channel(s));
       prompt = formatInboxMessages(late, this.secrets);
       discussions = threads(late);
       previous = undefined;
@@ -246,7 +255,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     try {
       const mr = await this.gitlab.getMergeRequest(s.hubProjectId, s.hubIssueIid);
       if (mr.state !== 'opened') {
-        await this.expire(s);
+        await this.expire(s, this.channel(s));
         await this.archiveWorktrees(s.id);
         s.status = 'DONE';
         await this.repo.updateSessionState(s.id, { status: s.status });
@@ -273,7 +282,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       const { workspaceRoot, agentHome } = sandbox;
       await transcript.hydrateTranscriptToTmp(s, agentHome, workspaceRoot);
       const flush = () => transcript.flushIncrementalTranscriptToMySql(s, agentHome, workspaceRoot, s.agentSessionId!);
-      const gate = new PermissionGate({ session: s, config: this.config, repo: this.repo, controller, workspaceRoot, channel,
+      const gate = new PermissionGate({ session: s, config: this.config, repo: this.repo, controller, workspaceRoot, channel, gateway: this.gateway,
         decisionClient: this.options.decision, speakerAuthorized: () => this.speakerAuthorized(active, this.gitlab, s.hubProjectId),
         profile: { readonly }, previousDecision, allowedWorkspaceTools: mrWorkspaceTools,
         extensionTools: [...createMrTools(this.gitlab, mr, host, sandbox, tree),
@@ -306,11 +315,8 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       controller.signal.throwIfAborted();
       let discussionReply = result;
       if (plan && !readonly) {
-        const card = await this.repo.createApprovalRequest(s.id, 'PLAN', 'Plan', {});
-        await this.repo.updateApprovalNoteId(card.id, note.id);
+        await this.gateway.openPlan(s, result, channel, note.id, streamer, workspaceRoot);
         s.status = 'WAITING_PLAN';
-        await this.repo.updateSessionState(s.id, { status: s.status });
-        await streamer.flush(renderPlanApprovalCard(result, card.id));
       } else {
         discussionReply = await streamer.flush(result);
         s.status = 'IDLE';
@@ -326,7 +332,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       } finally {
         if (cause instanceof ColdHold) await streamer?.flush(cause.message);
         else {
-          await this.expire(s);
+          await this.expire(s, this.channel(s));
           const stopped = cause instanceof StopTurn;
           s.status = stopped ? 'IDLE' : 'FAILED';
           await this.repo.updateSessionState(s.id, { status: s.status });
@@ -385,8 +391,8 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       const resource = mr?.web_url ?? `${event.project.path_with_namespace ?? project}@${p.ref}`;
       let body = redactGitUrl([`Pipeline #${p.id} failed · ${resource}`, p.url].filter(Boolean).join('\n'), this.secrets);
       if (route === 'notify') {
-        await sendEventNotification(this.gitlab, this.config, { eventId, target: rule?.notifyTarget ?? 'resource',
-          projectId: project, mrIid: mr?.iid, sha: p.sha, body, hubIssueLabel: rule?.hubIssueLabel }, this.options.onNotify);
+        await this.gateway.notify(this.gitlab, { eventId, category: 'alert', projectPath: event.project.path_with_namespace, target: rule?.notifyTarget ?? 'resource',
+          projectId: project, mrIid: mr?.iid, sha: p.sha, spec: { title: body }, hubIssueLabel: rule?.hubIssueLabel });
         continue;
       }
       if (!mr) {
@@ -399,14 +405,14 @@ export class MergeRequestOrchestrator extends TurnRuntime {
         if (outcome === 'skip') continue;
         if (outcome === 'run') { this.wake(s); continue; }
         body += ' · 自动修复次数已用尽，请人工检查。';
-        await this.channel(s).createNote(body);
+        await this.gateway.notify(this.gitlab, { eventId, target: 'resource', projectId: project, mrIid: mr.iid, category: 'alert', spec: { title: body } });
       } else if (rule) continue;
       for (const row of rows) {
         if (row.mrIid !== mr.iid || notified.has(row.sessionId) || (route !== 'run' && !updated.has(row.id))) continue;
         const hub = await this.repo.getSession(row.sessionId);
         if (hub?.sessionKind === 'issue') {
-          await sendEventNotification(this.gitlab, this.config, { eventId, target: 'hub_issue',
-            projectId: hub.hubProjectId, issueIid: hub.hubIssueIid, body }, this.options.onNotify);
+          await this.gateway.notify(this.gitlab, { eventId, category: 'alert', projectPath: event.project.path_with_namespace, target: 'hub_issue',
+            projectId: hub.hubProjectId, issueIid: hub.hubIssueIid, spec: { title: body } });
           notified.add(hub.id);
         }
       }

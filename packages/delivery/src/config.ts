@@ -46,12 +46,6 @@ export function environmentConfig(environments: DeliveryConfig['environments'], 
 export function isProdEnv(name: unknown, tier?: WorkflowApproverTier) {
   return tier !== 'standard' || (typeof name === 'string' && /^(prod|production)$/i.test(name.trim()));
 }
-export function hasUnsafeMergePaths(diffs: readonly { old_path: string; new_path: string }[]) {
-  const productionPath = /(^|[/._-])prod(uction)?([/._-]|$)/i;
-  return !diffs.length || diffs.some(({ old_path, new_path }) =>
-    [old_path, new_path].some(path => !path || productionPath.test(path)));
-}
-
 export function isBotName(owner: string, botUsername?: string) {
   const name = owner.trim().replace(/^@/, '').toLowerCase();
   return name === botUsername?.toLowerCase() || name === 'detent-bot' || name === 'bot';

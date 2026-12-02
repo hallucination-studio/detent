@@ -7,13 +7,15 @@ const segment = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const nameSchema = z.string().regex(segment);
 const normalizedName = nameSchema.toLowerCase();
 const channelObject = z.record(z.string(), z.unknown()).refine(value => Object.keys(value).length > 0, 'Expected a nonempty channel object');
+const contact = z.union([z.string(), channelObject]);
 const userSchema = z.object({
   id: normalizedName,
   display_name: z.string().optional(),
   active: z.boolean().default(true),
   roles: z.array(normalizedName).default([]).transform(roles => [...new Set(roles)]),
   gitlab: z.object({ username: z.string().regex(/^[\p{L}\p{N}_.-]+$/u) }).strict(),
-  channels: z.record(z.string(), z.union([z.string(), channelObject])).optional(),
+  channels: z.record(z.string(), z.union([contact, z.array(contact).nonempty()])).optional(),
+  notify_preferences: z.record(z.string(), z.array(z.string().min(1))).optional(),
 });
 const directorySchema = z.object({
   version: z.literal(1),
@@ -88,6 +90,19 @@ export async function loadHubUsers(
 export function findHubUserByGitLabUsername(directory: HubUsersDirectory, username: string): HubUser | undefined {
   const name = username.replace(/^@/, '').toLowerCase();
   return directory.users.find(user => user.gitlab.username.toLowerCase() === name);
+}
+
+export function findHubUserByChannel(directory: HubUsersDirectory, channel: string, matcher: (value: z.infer<typeof contact>) => boolean):
+  { ok: true; user: HubUser } | { ok: false; reason: 'duplicate_channel_identity' | 'not_found' } {
+  let found: HubUser | undefined;
+  for (const user of directory.users) {
+    if (!user.active || !user.channels || !Object.hasOwn(user.channels, channel)) continue;
+    const contacts = user.channels[channel];
+    if (!(Array.isArray(contacts) ? contacts : [contacts]).some(matcher)) continue;
+    if (found) return { ok: false, reason: 'duplicate_channel_identity' };
+    found = user;
+  }
+  return found ? { ok: true, user: found } : { ok: false, reason: 'not_found' };
 }
 
 export function hasHubUserRole(directory: HubUsersDirectory, username: string, role: string): boolean {

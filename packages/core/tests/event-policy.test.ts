@@ -8,7 +8,7 @@ import { normalizeGitLabEvent } from '../src/gitlab/webhook.js';
 import { SessionOrchestrator } from '../src/orchestrator/session-orchestrator.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 import { matchHubEvent, evaluateEventPolicy, loadHubEventPolicy } from '../src/router/event-policy.js';
-import { sendEventNotification } from '../src/router/notifier.js';
+import { InteractionGateway } from '../src/orchestrator/interaction-gateway.js';
 import type { DecisionClient } from '../src/decision/jev-client.js';
 
 const bot = { id: 99, username: 'detent', name: 'Detent' };
@@ -78,14 +78,15 @@ it('delivers redacted resource, commit and Hub alerts before notifying observers
   const http = vi.fn(async () => Response.json({ iid: 1, id: 1 }));
   const gitlab = new GitLabClient(config, http);
   const hook = vi.fn();
-  const base = { eventId: '1', projectId: 7, body: 'private-key\n/close' };
+  const gateway = new InteractionGateway(config, new InMemoryDetentRepository(), { onEvent: hook });
+  const base = { eventId: '1', projectId: 7, category: 'alert' as const, spec: { title: 'private-key', body: '/close' } };
   for (const route of [{ target: 'resource', mrIid: 3 }, { target: 'resource', issueIid: 4 },
     { target: 'commit', sha: 'abc' }, { target: 'hub_issue', hubIssueLabel: 'alert' }] as const)
-    await sendEventNotification(gitlab, config, { ...base, ...route }, hook);
-  expect(hook.mock.calls.map(([n]) => n.body)).toEqual(Array(4).fill('***\n\\/close'));
+    await gateway.notify(gitlab, { ...base, ...route });
+  expect(hook.mock.calls.map(([n]) => n.spec.title)).toEqual(Array(4).fill('***'));
   expect(http.mock.invocationCallOrder[3]).toBeLessThan(hook.mock.invocationCallOrder[3]);
   http.mockRejectedValueOnce(Error('network error'));
-  await expect(sendEventNotification(gitlab, config, { ...base, target: 'hub_issue' }, hook)).rejects.toThrow('network');
+  await expect(gateway.notify(gitlab, { ...base, target: 'hub_issue' })).rejects.toThrow('network');
   expect(hook).toHaveBeenCalledTimes(4);
 });
 it.each(['partial', 'forbidden', 'network'] as const)('starts with %s Hub webhook coverage and reports a sanitized diagnostic', async mode => {
@@ -134,7 +135,7 @@ it('acknowledges pending policy reads, deduplicates deliveries and drains queued
     }
     return Response.json({});
   });
-  const app = createDetentApp(loadConfig({ WATCHDOG_INTERVAL_MS: '0', GITLAB_WEBHOOK_SECRET: 'secret' }), { runner: { run: vi.fn() }, onNotify: hook });
+  const app = createDetentApp(loadConfig({ WATCHDOG_INTERVAL_MS: '0', GITLAB_WEBHOOK_SECRET: 'secret' }), { runner: { run: vi.fn() }, interaction: { onEvent: hook } });
   const post = (kind: string) => app.inject({ method: 'POST', url: '/webhooks/gitlab',
     headers: { 'x-gitlab-token': 'secret' }, payload: { object_kind: kind, project_id: 7, sha: 'abc', user: { id: 7, username: 'dev' } } });
   try {

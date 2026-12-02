@@ -12,8 +12,7 @@ import {
   formatUserError,
   NoteStreamer,
   renderSummary,
-  renderPlanApprovalCard,
-  renderToolApprovalCard,
+  describePlan, describeTool, renderInteraction,
 } from '../src/gitlab/note-streamer.js';
 import { loadConfig } from '../src/config.js';
 import { createWebhookApp } from '../src/gitlab/webhook.js';
@@ -170,14 +169,12 @@ it('coalesces 20 events, serializes final flush and redacts approval cards and t
       expect(body).toContain(fragment);
     expect(body).not.toMatch(/secret|活跃 Worktrees|Merge Requests/);
     expect(renderSummary([], [])).toBe('');
-    expect(renderPlanApprovalCard(url, 'plan-id')).not.toContain('secret');
+    expect(renderInteraction(describePlan(url), 'plan', 'plan-id')).not.toContain('secret');
     expect(
-      renderToolApprovalCard({
-        id: 'a',
-        toolName: 'external',
+      renderInteraction(describeTool({
         toolInput: { command: url },
         approvalType: 'TOOL_USE',
-      }),
+      }), 'tool_use', 'a'),
     ).not.toContain('secret');
   } finally {
     vi.useRealTimers();
@@ -255,7 +252,7 @@ it('publishes a text-only result without empty sections or executable quick acti
   const stream = new NoteStreamer(200, update, async () => '');
   await stream.flush('结果\r\n /close\r/label ~done\n\t/approve\n// keep comment\n/* keep block */');
   expect(update).toHaveBeenCalledExactlyOnceWith('结果\n \\/close\n\\/label ~done\n\t\\/approve\n// keep comment\n/* keep block */');
-  expect(renderPlanApprovalCard('/close', 'plan-id')).toContain('\\/close');
+  expect(renderInteraction(describePlan('/close'), 'plan', 'plan-id')).toContain('\\/close');
 });
 
 it('renders numbered questions and escaped fallback tool inputs', () => {
@@ -263,13 +260,13 @@ it('renders numbered questions and escaped fallback tool inputs', () => {
   const questions = [{ question: '哪个分支？\n /label', options: [
     { label: '默认分支 (推荐)', description: '沿用团队检查' }, { label: '产品分支', description: '只评审产品变更' },
   ] }, { question: '/close' }];
-  const ask = renderToolApprovalCard({ ...tool, toolInput: { questions } });
+  const ask = renderInteraction(describeTool({ ...tool, toolInput: { questions } }), 'ask_user', tool.id);
   expect(ask).toContain('1. **默认分支 (推荐)** — 沿用团队检查\n2. **产品分支** — 只评审产品变更');
   expect(ask).toContain('直接回复“按推荐方案”或选项编号');
   expect(ask).not.toMatch(/^\s*\/|AskUserQuestion|approval-id|questions/m);
 
   const approval = { ...tool, approvalType: 'TOOL_USE' } as const;
-  const card = (toolInput: Record<string, unknown>) => renderToolApprovalCard({ ...approval, toolName: 'other', toolInput }, '项目负责人', '更新配置');
+  const card = (toolInput: Record<string, unknown>) => renderInteraction(describeTool({ ...approval, toolInput }, '项目负责人', '更新配置'), 'tool_use', tool.id);
   const [summary, details] = card({ project: 'org/api', internal_flag: true }).split('<details><summary>调用参数</summary>');
   expect(summary).toMatch(/更新配置[\s\S]*org\/api[\s\S]*项目负责人/);
   expect(summary).not.toContain('internal_flag');

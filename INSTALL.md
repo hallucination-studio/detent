@@ -123,6 +123,12 @@ For jobs and Jev-assessed inspection, a workflow’s `account` takes precedence 
 
 During an upgrade, remove `SAFE_BASH_PREFIXES`, `JUMPSERVER_BLOCKED_COMMANDS` and the Hub’s `blocked_commands` setting. Jev assesses each inspection command when enabled. Set `JUMPSERVER_READONLY_ACCOUNT` to a restricted account for verified inspection. With Jev off, remote commands follow the write approval policy. Detent verifies that account on each asset.
 
+### Optional DingTalk notifications
+
+Bootstrap seeds the Hub with [notify.json](examples/hub-workspace/notify.json) and [users.json](examples/hub-workspace/users.json). Import the [interactive card template](packages/notify/templates/dingtalk-card.json) into your DingTalk application. Set the application ID, secret, and card template ID in the Delivery service environment using the names in [.env.example](.env.example). For the signed alert webhook, also supply its URL and signing secret.
+
+Replace the example group conversation IDs in the Hub with DingTalk `openConversationId` values. Send `/whoami` to the bot in a direct message and bind the returned user ID to the corresponding GitLab user in `users.json`. The example sends approvals by direct message, copies MR approvals to the project group, and sends alerts to the group and signed webhook. Hubs without `notify.json` can use the environment-only application settings in `.env.example`.
+
 ## Local Bash sandbox
 
 Local Bash runs inside bubblewrap on Linux and the SDK Seatbelt sandbox on macOS. Linux needs permission to create user and mount namespaces and mount a private procfs. Build in a checked-out worktree or use the turn scratch directory. Set `DETENT_SANDBOX_ISOLATION=bwrap` to require the Linux backend. Use `none` only when the deployment isolates each turn and mounts Hub governance files read-only.

@@ -4,7 +4,7 @@
   "description": "Stateless GitLab CE v18.3.0 Agent Orchestration Runtime & Governed AI Change Delivery Control Plane",
   "type": "module",
   "scripts": {
-    "build": "npm run build -w @detent/core && npm run build -w @detent/claude-code-bridge && npm run build -w @detent/delivery",
+    "build": "npm run build -w @detent/core && npm run build -w @detent/claude-code-bridge && npm run build -w @detent/notify && npm run build -w @detent/delivery",
     "typecheck": "tsc --noEmit",
     "deadcode": "knip",
     "test": "vitest run",

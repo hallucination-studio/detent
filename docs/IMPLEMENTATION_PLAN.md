@@ -283,3 +283,12 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 ## V7 自主性 Phase 3 验收
 
 同一 Issue 中验证 GitLab GET、低风险写与强制人工治理写入，确认请求者具备资源访问权限，验证当前工单禁止 API 写入、直接输出回复并遵循轮末关单。验证只读角色拒绝未通过 Jev 的远端命令，生产直执由负责人投票并关联执行审计，进程中断时按 UNCONFIRMED 原记录核验结算；验证未在会话登记的已合并 MR、SHA 不匹配和审批后资产漂移。运行 `npm run check`、`npm run build` 与原生 OCR 审查。
+
+## 统一交互与通知中枢（`InteractionGateway` + `@detent/notify` · 一期钉钉）
+
+详细设计见 [docs/NOTIFY_DESIGN.md](NOTIFY_DESIGN.md)，分 4 个阶段实施与验收：
+
+- **Phase 1（Core 内聚收口：`InteractionGateway` + `InteractionSpec`）**：扩展 `hub-paths.ts`（保护 `notify.json`）与 `hub-users.ts`（单人多联系方式数组、`notify_preferences`、渠道身份唯一性校验与反查）；在 Core 内建唯一内聚的 `InteractionGateway` 统一接管所有 `PLAN` / `TOOL_USE` / `ASK_USER` / `MR` 发卡、过期作废、决策回写、只读通知与唯一入站 `dispatchInteraction`；将全仓工具 `renderApprovalCard` 彻底收紧为结构化 `describeApproval(): ApprovalCardSpec`，清理散落的 `onNotify` / `onApprovalResolved` 双轨接口并收敛为唯一的 `DetentExtensions.interaction`；单测验证统一渲染、来源留痕、分级 MR 代理合并门禁（含 `allow_prod_proxy_merge`）与 `head_sha` 防 TOCTOU。
+- **Phase 2（`@detent/notify` Part 1 + Part 2 底座）**：新建 `packages/notify` 工作区包，实现 `notify.json` 解析、`NotifyRouter`（多联系方式偏好 + 智能混合路由 + 扇出/降级）、`card-ir.ts`（`InteractionSpec → NotifyCardIR` + fail-closed 身份反查）、`MySqlNotifyDeliveryStore`（`notify_deliveries`）与 `NotifyHub` / `createNotifyExtension()`；单测验证路由降级、未绑定/重复绑定 fail-closed 拦截及多卡片终态原地同步。
+- **Phase 3（一期钉钉适配器与模板）**：实现零业务逻辑的纯协议适配器 `DingTalkAdapter`（Stream 长连接、Token 单飞缓存、互动卡片创建/原地更新、Reject+Reason 必填校验、`/whoami`）与只读群 `DingTalkWebhookAdapter`（HMAC-SHA256 加签），提供 `packages/notify/templates/dingtalk-card.json`；使用 HTTP fetch 桩与模拟 Stream 回调验收全交互闭环与双向终态刷新。
+- **Phase 4（Delivery 装配、红线固化与全量门禁）**：在 `createDeliveryApp` 与 `examples/hub-workspace/` 接入可选 `@detent/notify` 装配与示例；更新 `.opencodereview/rule.json`（新增 `packages/notify/src/**/*.ts` 规则，并在 core/delivery 规则固化「严禁绕过 `InteractionGateway` 手写审批/通知胶水」红线）、`.env.example` 与 `INSTALL.md`；完整通过 `npm run check`、`npm run build` 与本地原生 `ocr review`。

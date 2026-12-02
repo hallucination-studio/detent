@@ -561,7 +561,7 @@ it.each([
   const ctx = { repo, session, signal: controller.signal, workspaceRoot: '.', permissionMode: 'default' as const };
   const args = { ...input, asset_ids: ['host', 'host'] };
   expect(await job.guard!(args, ctx)).toEqual({ ok: false, reason });
-  await expect(job.renderApprovalCard!('approval', args, ctx)).rejects.toThrow(reason);
+  await expect(job.describeApproval!(args, ctx)).rejects.toThrow(reason);
   expect(await shell.guard!({ asset_ids: args.asset_ids, commands: ['uptime'] }, ctx)).toEqual({ ok: false, reason });
 
   expect(client.runShell).not.toHaveBeenCalled();
@@ -577,10 +577,11 @@ it('renders unique hosts, escapes target metadata, and bounds the approval previ
     ...(id === '1' && { nodes: ['/DEFAULT/prod/app'], labels: ['env:prod', 'note:|' + env.JUMPSERVER_JOB_TOKEN] }),
   }));
   const tools = createJumpServerTools({ config, tracker, gitlab, client: { ...client, getAsset } });
-  const render = tools.find(tool => tool.name === 'jms_job')!.renderApprovalCard!;
+  const render = tools.find(tool => tool.name === 'jms_job')!.describeApproval!;
   const ctx = { repo, session, workspaceRoot: '.', permissionMode: 'default' as const };
   const ids = Array.from({ length: 13 }, (_, i) => String(i + 1));
-  const card = await render('approval', { ...input, asset_ids: [ids[0], ...ids] }, ctx);
+  const spec = await render({ ...input, asset_ids: [ids[0], ...ids] }, ctx);
+  const card = spec.facts!.find(([name]) => name === '目标资产')![1];
   expect(getAsset.mock.calls.map(([id]) => id)).toEqual(ids);
   expect(card).toContain('共 13 台：`worker-1 (10.0.0.1)` [节点: `/DEFAULT/prod/app` · 标签: `env:prod、note:\\|***` · ID: `1`]');
   expect(card).toContain('`worker-12 (10.0.0.12)` [ID: `12`]<br>… 共 13 台');

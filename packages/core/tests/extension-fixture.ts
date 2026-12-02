@@ -19,9 +19,9 @@ export async function setup(mode: PermissionMode, policy: ToolGovernancePolicy, 
   const execute = vi.fn(async ({ item }: z.infer<z.ZodObject<typeof schema>>) => item.toUpperCase());
   const extension = defineExtensionTool({
     name: 'example', schema, description: 'Example tool', policy, execute, guard,
-    renderApprovalCard(id, { item }) {
+    describeApproval({ item }) {
       expectTypeOf(item).toEqualTypeOf<string>();
-      return id + ' / ' + item + ' / https://oauth2:test@git/sample';
+      return { title: item, body: 'https://oauth2:test@git/sample' };
     },
   });
   const count = defineExtensionTool({

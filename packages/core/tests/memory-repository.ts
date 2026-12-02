@@ -347,11 +347,11 @@ export class InMemoryDetentRepository implements DetentRepository {
         (s.status !== 'WAITING_TOOL' || i.sourceKind === 'note')))
       .sort((a,b) => Number(a.updatedAt) - Number(b.updatedAt)).slice(0, limit));
   }
-  async markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string) {
+  async markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string, proxyMerge = false) {
     const mr = this.mrs.get(id);
-    if (!mr || mr.mrState === 'merged') return false;
+    if (!mr || (mr.mrState === 'merged' && !(proxyMerge && mr.mergeCommitSha === mergeCommitSha && mr.mergedBy !== mergedBy))) return false;
     const now = new Date();
-    Object.assign(mr, { mrState: 'merged', mergeCommitSha, mergedBy, mergedAt: now, updatedAt: now });
+    Object.assign(mr, { mrState: 'merged', mergeCommitSha, mergedBy, mergedAt: mr.mergedAt ?? now, updatedAt: now });
     const session = idleSessionId ? await this.getSession(idleSessionId) : null;
     const leased = session?.lockedByPod && Number(session.lockExpiresAt) > Date.now();
     if (worktreeId && !leased && ![...this.mrs.values()].some(row => row.worktreeId === worktreeId && row.mrState === 'opened'))
@@ -383,14 +383,14 @@ export class InMemoryDetentRepository implements DetentRepository {
     return pending.map(a => a.id);
   }
   async recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: string) {
-    const row = await this.createApprovalRequest(id, 'TOOL_USE', tool, input, 'detent:' + mode);
+    const row = await this.createApprovalRequest(id, 'TOOL_USE', tool, input, false, 'detent:' + mode);
     return row.id;
   }
-  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>, autoApprover?: string) {
+  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>, isProd = false, autoApprover?: string) {
     const a: ApprovalRequestRow = {
       id: randomUUID(),
       sessionId: id,
-      approvalType: type,
+      approvalType: type, isProd,
       toolName: tool,
       toolInput: structuredClone(input),
       gitlabNoteId: null,

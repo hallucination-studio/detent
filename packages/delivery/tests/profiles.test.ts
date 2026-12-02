@@ -65,7 +65,7 @@ it('requires a listed project member or the configured production level, keeping
   expect(gitlab.hasApprovalPermission).toHaveBeenLastCalledWith(1, 30);
   expect(await profile.resolveApproverHint!({ ...approve, toolName: 'Bash' })).toBeUndefined();
   expect(gitlab.getProject).not.toHaveBeenCalled();
-  expect(await profile.resolveApproverHint!(approve)).toBe('生产审批人（Hub users.json 的 prod_approver 角色：@sre，需为 Hub 仓库 `ops/hub` 成员）');
+  expect(await profile.resolveApproverHint!(approve)).toMatchObject({ refs: ['role:prod_approver'], hint: '生产审批人（Hub users.json 的 prod_approver 角色：@sre，需为 Hub 仓库 `ops/hub` 成员）' });
   expect(await profile.formatApprovalDenial!({ ...approve, username: '@other' }))
     .toBe('> 🔒 @other 无权审批该操作，需要指定生产审批人（Hub users.json 的 prod_approver 角色：@sre，且为 Hub 仓库 `ops/hub` 成员）在审批卡上点 👍 放行。');
   expect(gitlab.listProjectApprovers).not.toHaveBeenCalled();
@@ -88,7 +88,7 @@ it('keeps the production role and project ID on the card when both GitLab lookup
   const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
   onTestFinished(() => logged.mockRestore());
   expect(await profile.resolveApproverHint!({ ...approve, toolName: 'detent_create_release' }))
-    .toMatch(/Hub 仓库 `项目 #1`（或其父群组）的 Owner（50）及以上成员.*users.json.*prod_approver/);
+    .toMatchObject({ hint: expect.stringMatching(/Hub 仓库 `项目 #1`（或其父群组）的 Owner（50）及以上成员.*users.json.*prod_approver/) });
   expect(logged).toHaveBeenCalledWith(expect.stringContaining('cannot read project'));
   expect(logged).toHaveBeenCalledWith(expect.stringContaining('cannot list members'));
 });
@@ -173,12 +173,12 @@ it('rechecks owners on outstanding cards and fails closed after directory edits'
   const { currentProfile, profile } = await resolve([], {}, [pack], files);
   expect(await profile.canApprove!(request)).toBe(true);
   expect(await profile.canApprove!({ ...request, userId: 20 })).toBe(false);
-  expect(await profile.resolveApproverHint!(request)).toContain('@dev');
+  expect(await profile.resolveApproverHint!(request)).toMatchObject({ hint: expect.stringContaining('@dev'), refs: ['group:team'] });
   const approval = () => currentProfile({ purpose: 'approval', approval: request });
   files['users.json'] = JSON.stringify({ ...hubUsers, groups: { team: ['retired'] } });
   const revoked = await approval();
   expect(await revoked.canApprove!({ ...request, userId: 50 })).toBe(false);
-  expect(await revoked.resolveApproverHint!(request)).toContain('活跃的环境负责人');
+  expect(await revoked.resolveApproverHint!(request)).toMatchObject({ hint: expect.stringContaining('活跃的环境负责人'), refs: [] });
   files['users.json'] = JSON.stringify({ ...hubUsers, groups: {} });
   expect((await approval()).blockedMessage).toMatch(/users.json.*group:team/);
   files['users.json'] = '{';

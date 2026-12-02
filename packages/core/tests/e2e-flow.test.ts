@@ -187,8 +187,10 @@ it('auto-allows local development, resumes an extension approval and a user ques
     expect(runner.run).toHaveBeenCalledTimes(1);
     // Approval can arrive while the planning worker is still releasing its lease.
     await repo.acquireSessionLease(s.id, 'planning-worker', 10);
+    const waiting = vi.spyOn(repo, 'acquireSessionLease');
     await send(emoji(plan.gitlabNoteId!));
-    await vi.waitFor(async () => expect((await repo.getApproval(plan.id))?.status).toBe('APPROVED'));
+    await vi.waitFor(() => expect(waiting).toHaveBeenCalled());
+    expect((await repo.getApproval(plan.id))?.status).toBe('PENDING');
     await repo.releaseSessionLease(s.id, 'planning-worker');
     await route.drain();
     expect(await repo.getLatestPendingApproval(s.id)).toMatchObject({ approvalType: 'TOOL_USE' });
@@ -342,7 +344,7 @@ it('stops waiting for an approval lease when the original pod resumes coding', a
     const acquire = vi.spyOn(repo, 'acquireSessionLease');
     const handling = dispatchWebhook(pod, note('/approve'));
     await vi.waitFor(() => expect(acquire).toHaveBeenCalledOnce());
-    expect((await repo.getApproval(approval.id))?.status).toBe('APPROVED');
+    expect((await repo.getApproval(approval.id))?.status).toBe('PENDING');
     await repo.updateSessionState(s.id, { status: 'CODING' });
     await handling;
     expect(acquire).toHaveBeenCalledOnce();
@@ -443,10 +445,11 @@ it('applies turn profiles and approval hooks across pods and resumes under the e
     const gitlab = await mockGitLab(root);
     const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') });
     const canApprove = vi.fn(async ({ userId }: { userId: number }) => userId === 8);
-    const hooks = { onTurnCompleted: vi.fn(), onApprovalResolved: vi.fn() };
+    const hooks = { onTurnCompleted: vi.fn() };
+    const onEvent = vi.fn();
     const execute = vi.fn(async () => 'done');
     const extensions: DetentExtensions = {
-      hooks, async resolveTurnProfile({ session, repo: repository, gitlab: client }) {
+      hooks, interaction: { onEvent }, async resolveTurnProfile({ session, repo: repository, gitlab: client }) {
         expect(repository).toBe(repo);
         const issue = await client.getIssue(session.hubProjectId, session.hubIssueIid);
         if (!issue.labels.includes('review')) return {};
@@ -500,12 +503,11 @@ it('applies turn profiles and approval hooks across pods and resumes under the e
     await coding;
     await dispatchWebhook(podB, note('/approve', authorized));
     expect(execute).toHaveBeenCalledOnce();
-    expect(hooks.onApprovalResolved).toHaveBeenCalledTimes(2);
+    expect(onEvent.mock.calls.filter(([e]) => e.type === 'interaction.resolved')).toHaveLength(2);
     expect(runner.run.mock.calls.at(-1)![0].prompt).toMatch(/工具 sample，参数 \{\}[\s\S]*按上述原始参数调用该工具一次[\s\S]*继续已批准的流程/);
-    expect(hooks.onApprovalResolved).toHaveBeenLastCalledWith(
-      expect.objectContaining({ toolName: 'sample', status: 'APPROVED', decidedBy: 'reviewer' }),
-      expect.objectContaining({ id: session.id }),
-    );
+    expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'interaction.resolved',
+      ticket: expect.objectContaining({ sessionId: session.id, toolName: 'sample' }),
+      resolution: expect.objectContaining({ status: 'approved', actorUsername: 'reviewer', source: 'GitLab' }) }));
 
     await repo.acquireSessionLease(session.id, 'busy', 30);
     await expect(podA.resumeSession(session.id, 'external', { beforeRun: skip })).rejects.toBeInstanceOf(SessionBusy);

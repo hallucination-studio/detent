@@ -6,6 +6,7 @@ import { expect, onTestFinished, vi } from 'vitest';
 import type { TurnInput } from '../src/agent/runner.js';
 import { loadConfig } from '../src/config.js';
 import { createWebhookApp, dispatchWebhook } from '../src/gitlab/webhook.js';
+import { InteractionGateway } from '../src/orchestrator/interaction-gateway.js';
 import { WatchEngine } from '../src/orchestrator/watch-engine.js';
 import { WebhookQueue } from '../src/gitlab/webhook-queue.js';
 import { MergeRequestOrchestrator } from '../src/orchestrator/mr-orchestrator.js';
@@ -57,8 +58,8 @@ export async function setup(draft = true) {
   const issueWorker = new SessionOrchestrator(config, repo, gitlab, { run: runIssue }, {}, watchEngine);
   const decide = mockFn().mockResolvedValue({ action: { type: 'choice', choice: 'run' },
     risk_class: { type: 'choice', choice: 'safe_reversible' }, safe_to_auto_approve: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 1 } });
-  const onNotify = mockFn();
-  const worker = new MergeRequestOrchestrator(config, repo, gitlab, { run }, { decision: { provider: 'custom', threshold: 0.9, decide }, onNotify,
+  const onEvent = mockFn();
+  const worker = new MergeRequestOrchestrator(config, repo, gitlab, { run }, { decision: { provider: 'custom', threshold: 0.9, decide }, gateway: new InteractionGateway(config, repo, { onEvent }),
     watchEngine,
     runHubEvent: (event, body, label) => runHubEvent(gitlab, config, event, body, issueWorker, label) });
   const report = vi.fn();
@@ -80,5 +81,5 @@ export async function setup(draft = true) {
       latestPipelineId: null, latestPipelineStatus: null });
     return hub;
   }
-  return { root, config, repo, mr, gitlab, run, runIssue, issueWorker, worker, decide, onNotify, post, drain, send, session, link };
+  return { root, config, repo, mr, gitlab, run, runIssue, issueWorker, worker, decide, onEvent, post, drain, send, session, link };
 }

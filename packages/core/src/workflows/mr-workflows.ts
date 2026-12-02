@@ -31,6 +31,7 @@ const merge = z.object({
 const workflow = z.object({
   version: z.literal(1).optional(),
   enabled: z.boolean().default(true),
+  environment: nonEmpty.optional(),
   target_branches: z.array(nonEmpty).default(['main']),
   exclude_source_branches: z.array(nonEmpty).default(['release/*']),
   gitlab_ci: z.enum(['required', 'if_present', 'skip']).default('required'),
@@ -39,7 +40,7 @@ const workflow = z.object({
   ocr: ocr.prefault({}), merge: merge.prefault({}), steps: z.array(step).max(10).default([]),
 }).strict();
 const resolved = workflow.transform(w => ({
-  enabled: w.enabled, targetBranches: w.target_branches, excludeSourceBranches: w.exclude_source_branches,
+  enabled: w.enabled, environment: w.environment, targetBranches: w.target_branches, excludeSourceBranches: w.exclude_source_branches,
   gitlabCi: w.gitlab_ci, approvalMode: w.approval_mode, approvers: w.approvers, notifyUsers: w.notify_users,
   ocr: {
     enabled: w.ocr.enabled, blockingSeverities: w.ocr.blocking_severities,
@@ -52,6 +53,12 @@ const resolved = workflow.transform(w => ({
 }));
 export type MrWorkflowConfig = z.infer<typeof resolved>;
 export const DEFAULT_MR_WORKFLOW = resolved.parse({});
+
+export function hasUnsafeMergePaths(diffs: readonly { old_path: string; new_path: string }[]) {
+  const productionPath = /(^|[/._-])prod(uction)?([/._-]|$)/i;
+  return !diffs.length || diffs.some(({ old_path, new_path }) =>
+    [old_path, new_path].some(path => !path || productionPath.test(path)));
+}
 
 export function hubProjectFile(directory: string, projectPath: string) {
   if (!projectPath.split('/').every(isHubPathSegment)) throw new Error('Invalid Hub project path');

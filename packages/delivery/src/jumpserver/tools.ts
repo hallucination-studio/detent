@@ -1,4 +1,4 @@
-import { defineExtensionTool, escapeMarkdownCell, logError, renderApprovalCard, scrubJson, type AnyDetentExtensionTool, type ExtensionToolContext, type DecisionClient, type GitLabClient, type DetentCapabilityPack } from '@detent/core';
+import { defineExtensionTool, escapeMarkdownCell, logError, scrubJson, type AnyDetentExtensionTool, type ExtensionToolContext, type DecisionClient, type GitLabClient, type DetentCapabilityPack } from '@detent/core';
 import { z } from 'zod';
 import { authSecrets, environmentConfig, isProdEnv, mentionOwners, ownerSetupHint, redactSecrets, type DeliveryConfig } from '../config.js';
 import { mapAssets, type JobResultResponse, type JumpServerAsset, type JumpServerClient } from './client.js';
@@ -158,13 +158,13 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         if (!tracker?.updateExecutionResult) return deny('缺少交付执行审计仓储');
         return resolveTargetAssets(options, input.asset_ids, 'job', input.environment, ctx.signal);
       },
-      renderApprovalCard(approvalId, input, ctx) {
+      describeApproval(input, ctx) {
         const cell = (value: string) => escapeMarkdownCell(redactSecrets(value, config), 'code');
-        return renderApprovalCard({ icon: '⚠️', title: '非 GitOps 临时直执', approvalId, badge: input.environment,
-          approverHint: ctx.approverHint ?? '环境负责人', rows: [
+        return { icon: '⚠️', title: '非 GitOps 临时直执', badge: input.environment,
+          approverHint: ctx.approverHint ?? '环境负责人', facts: [
             ['目标资产', input.asset_ids.map(cell).join('、')], ['执行命令', input.commands.map(cell).join('<br>')],
             ['原因', cell(input.reason ?? '未填写')],
-          ] });
+          ] };
       },
       async execute(input, ctx) {
         const { approvalId } = ctx;
@@ -209,7 +209,7 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         if (!verified.ok) return verified;
         return resolveTargetAssets(options, input.asset_ids, 'job', input.environment);
       },
-      async renderApprovalCard(approvalId, input, ctx) {
+      async describeApproval(input, ctx) {
         const verified = await verifyMerge(input);
         if (!verified.ok) throw Error(verified.reason);
         const { mr } = verified;
@@ -247,9 +247,9 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         const production = ctx.workflow?.approverTier === 'prod' || isProdEnv(input.environment, env?.approverTier);
         const ownerHint = env?.ownerBot && !production ? 'Bot' : env?.owners?.length ? '环境负责人 ' + mentionOwners(env.owners) : undefined;
         const title = production ? '生产变更执行审批' : '环境变更执行审批';
-        return redactSecrets(renderApprovalCard({ icon: '🚀', title, badge: input.environment, rows, approvalId,
+        return { icon: '🚀', title, badge: input.environment, facts: rows,
           details: { summary: '调用参数', content: JSON.stringify(scrubJson(input, value => redactSecrets(value, config)), null, 2).replace(/^/gm, '    ') },
-          approverHint: ctx.approverHint ?? ownerHint ?? (production ? '生产审批人' : '项目成员') }), config);
+          approverHint: ctx.approverHint ?? ownerHint ?? (production ? '生产审批人' : '项目成员') };
       },
       async execute(input, ctx) {
         const { approvalId } = ctx;

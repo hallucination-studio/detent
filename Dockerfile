@@ -3,6 +3,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 COPY packages/core/package.json packages/core/
 COPY packages/claude-code-bridge/package.json packages/claude-code-bridge/
+COPY packages/notify/package.json packages/notify/
 COPY packages/delivery/package.json packages/delivery/
 
 FROM manifests AS builder
@@ -41,6 +42,7 @@ COPY --from=builder /app/packages/core/dist packages/core/dist
 COPY --from=builder /app/packages/claude-code-bridge/dist packages/claude-code-bridge/dist
 COPY packages/claude-code-bridge/bin packages/claude-code-bridge/bin
 COPY --from=builder /app/packages/delivery/dist packages/delivery/dist
+COPY --from=builder /app/packages/notify/dist packages/notify/dist
 COPY scripts/bootstrap.ts scripts/
 COPY examples/hub-workspace/ examples/hub-workspace/
 COPY .env.example ./

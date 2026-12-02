@@ -450,3 +450,27 @@ it('redacts OCR credentials in MR writes and tolerates only unsupported approval
   expect(() => loadConfig({ OCR_BASE_URL: 'https://user:password@ocr.example' })).toThrow();
   expect(() => loadConfig({ OCR_TIMEOUT_MS: '0' })).toThrow();
 });
+
+it('confines generic requests to v4, pins hook credentials and scrubs returned secrets', async () => {
+  const config = loadConfig({ GITLAB_TOKEN: 'parent-token', GITLAB_WEBHOOK_SECRET: 'hook-secret', DETENT_PUBLIC_URL: 'https://hub.test' });
+  const http = vi.fn<typeof fetch>(async () => Response.json({ access_token: 'newly-issued', message: 'parent-token',
+    api_key: 'third-party-key', webhook: 'https://private.test/abcd', remote: 'https://oauth2:other@git.test/a', nested: [{ value: 'masked-ci-secret' }] }));
+  const client = new GitLabClient(config, http);
+  for (const path of ['https://other.test/api/v4/user', '//other.test', '/api/v4/../user', '/api/v4/%2e%2e%2fuser',
+    '/api/v4/%252e%252e/user', '/api/v4/projects/7?sudo=admin', '/api/v4/projects/7/repository/compare?from_project_id=99'])
+    await expect(client.api('GET', path)).rejects.toThrow();
+  await expect(client.api('POST', '/api/v4/projects/7/hooks', { sudo: 'admin' })).rejects.toThrow('覆盖');
+  expect(http).not.toHaveBeenCalled();
+  await client.api('POST', '/api/v4/projects/7/issues/1/notes', { body: 'reviewed\n/close' });
+  expect(JSON.parse(String(http.mock.lastCall![1]?.body)).body).toBe('reviewed\n\\/close');
+  const result = await client.api('GET', '/api/v4/projects/org%2Frepo');
+  expect(result).toEqual({ access_token: '***', message: '***', api_key: '***', webhook: '***', remote: 'https://oauth2:***@git.test/a', nested: [{ value: '***' }] });
+  await client.api('POST', '/api/v4/projects/7/hooks', { url: '$detent_webhook' });
+  expect(JSON.parse(String(http.mock.lastCall![1]!.body))).toMatchObject({ url: 'https://hub.test/webhooks/gitlab', token: 'hook-secret' });
+  await client.api('POST', '/api/v4/projects/7/hooks', { url: 'https://elsewhere.test' });
+  expect(http.mock.lastCall![1]?.body).not.toContain('hook-secret');
+  http.mockResolvedValueOnce(Response.json({ id: 5, slug: 'chat', active: true, properties: { url: 'https://chat.test/secret' } }));
+  expect(await client.api('GET', '/api/v4/projects/7/integrations/chat')).toEqual({ id: 5, slug: 'chat', active: true });
+  http.mockResolvedValueOnce(Response.json([{ id: 1, url: 'https://chat.test/secret' }, { id: 2, url: 'https://hub.test/webhooks/gitlab' }]));
+  expect(await client.api('GET', '/api/v4/projects/7/hooks')).toEqual([{ id: 1, url: '***' }, { id: 2, url: 'https://hub.test/webhooks/gitlab' }]);
+});

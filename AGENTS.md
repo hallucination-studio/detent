@@ -13,6 +13,7 @@
 - **分阶段实施路线与验收标准**：[docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 - **代码架构红线、通用质量规则与单测规范（权威审查规则）**：[`.opencodereview/rule.json`](.opencodereview/rule.json)
   - 包含：`@detent/core` 零业务污染边界、无状态沙箱与 MySQL 增量写入、生产三道门禁、反过度设计/过度实现、反静默吞日志、严重性能隐患、反机械单元测试专项红线。
+- **会话自主性与审批**：新 Issue 默认允许沙箱开发，`/plan` 进入方案模式，`/mode ask|auto|turbo` 按 Hub 权限切换外部操作审批。V7 Phase 3 以 `detent_gitlab_api`、`jms_exec` 和 `jms_job` 承接接入、巡检与交付。治理写入、生产直执、跨会话 MR 校验与审计边界见 [架构设计](docs/DESIGN.md) 的 `PermissionGate` 说明。
 - **环境变量与 Hub 工作区规范示例**：[.env.example](.env.example)、[examples/hub-workspace/AGENT.md](examples/hub-workspace/AGENT.md)
 
 ---

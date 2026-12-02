@@ -7,7 +7,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { PermissionGate } from '../../core/src/agent/permission-gate.js';
 import { EphemeralSandbox } from '../../core/src/workspace/ephemeral-sandbox.js';
 import { WorkspaceTools } from '../../core/src/workspace/mcp-tools.js';
-import { setup } from '../../core/tests/extension-fixture.js';
+import { input, setup, toolId } from '../../core/tests/extension-fixture.js';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { ClaudeCodeRunner } from '../src/runner.js';
 
@@ -76,4 +76,24 @@ it('excludes every JumpServer environment variable from the Claude SDK child env
   expect(Object.keys(child).filter(key => key.startsWith('JUMPSERVER_'))).toEqual([]);
   for (const value of [env.JUMPSERVER_JOB_TOKEN, env.JUMPSERVER_READONLY_ACCESS_KEY_SECRET, env.JUMPSERVER_READONLY_ACCESS_KEY_ID])
     expect(Object.values(child)).not.toContain(value);
+});
+
+it('asks before an external write after three SDK-native Bash failures', async () => {
+  const { ctx, execute } = await setup('default', 'coding_auto');
+  const { session, config, controller, gitlab, repo } = ctx;
+  session.approvalMode = 'turbo';
+  const gate = new PermissionGate({ ...ctx, speakerAuthorized: true });
+  const sandbox = { workspaceRoot: '/workspace', rootDir: '/turn', agentHome: '/turn/home' };
+  const tools = new WorkspaceTools(new EphemeralSandbox(config, repo, gitlab), sandbox, session.id);
+  vi.mocked(query).mockImplementationOnce(() => (async function* () {
+    for (let i = 0; i < 3; i++) {
+      const id = 'bash-' + i;
+      yield { type: 'assistant', session_id: 'session', message: { content: [{ type: 'tool_use', id, name: 'Bash', input: { command: 'npm test' } }] } };
+      yield { type: 'user', session_id: 'session', message: { content: [{ type: 'tool_result', tool_use_id: id, is_error: true, content: 'test failed' }] } };
+    }
+    yield { type: 'result', session_id: 'session', subtype: 'success', result: 'done' };
+  })() as ReturnType<typeof query>);
+  await new ClaudeCodeRunner(config).run({ gate, session, controller, sandbox, tools, prompt: 'test', systemPrompt: '', progress: vi.fn(), resume: false });
+  await expect(gate.invokeExtension(toolId, input)).rejects.toMatchObject({ approval: { status: 'PENDING', toolName: 'example' } });
+  expect(execute).not.toHaveBeenCalled();
 });

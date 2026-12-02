@@ -23,6 +23,7 @@ it('restores two projects and binary, staged and untracked changes in another po
     const tools = new WorkspaceTools(host, first, session.id);
     for (const project of [2, 3])
       await tools.invoke('detent_checkout_worktree', { project, branch_name: 'feat/42' });
+    expect(await git(['branch', '--list', 'feat/42'], path.join(root, '2.git'), root)).toBe('');
     const [t] = await repo.listActiveWorktrees(session.id);
     const dir = await host.projectDir(first, t.directoryName);
     await writeFile(path.join(dir, 'tracked'), 'modified');

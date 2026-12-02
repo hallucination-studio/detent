@@ -9,6 +9,7 @@
       "project": ["src/**/*.ts", "tests/**/*.ts"]
     },
     "packages/claude-code-bridge": {
+      "ignoreBinaries": ["bwrap"],
       "entry": ["tests/**/*.test.ts"],
       "project": ["src/**/*.ts", "tests/**/*.ts"]
     },

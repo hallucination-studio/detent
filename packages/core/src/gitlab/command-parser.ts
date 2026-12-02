@@ -40,6 +40,9 @@ export function parseNoteIntent({
   const body = prefix && stripBotMention(prefix, botUsername) === ''
     ? original.slice(prefix.length).trimStart() : original;
   if (/^\/help$/i.test(body) || (body !== original && /^(help|帮助)$/i.test(body))) return { ...actor, type: 'HELP' };
+  const mode = /^\/mode\s+(ask|auto|turbo)$/i.exec(body)?.[1].toLowerCase();
+  if (mode === 'ask' || mode === 'auto' || mode === 'turbo')
+    return { ...actor, type: 'MODE', approvalMode: mode };
   if (mergeRequest) {
     if (/^\/auto-merge$/i.test(body)) return { ...actor, type: 'AUTO_MERGE' };
     if (/^\/auto-merge\s+(cancel|off)$/i.test(body)) return { ...actor, type: 'AUTO_MERGE_CANCEL' };

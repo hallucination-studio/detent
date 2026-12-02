@@ -65,7 +65,7 @@ flowchart TD
             WH_Gateway["Webhook 网关 & 内存队列<br/>(验签 / 防 Bot 自环 / 优雅停服)"]
             Session_Orch["Session 编排器<br/>(MySQL 租约锁 / 状态机 / resumeSession 扩展口)"]
             Note_Streamer["单评论节流流式渲染器"]
-            Perm_Gate["双层权限门禁<br/>(Plan Gate + 工具 policy: readonly/coding_auto/always_approve)"]
+            Perm_Gate["双层权限门禁<br/>(Plan Gate + 工具 policy: readonly/coding_auto/always_approve/by_input)"]
             Core_Tools["基础 GitLab 工具 (回环 HTTP MCP)<br/>(Worktree / Commit&Push / 多 MR / Pipeline)"]
             Sandbox["单轮临时 /tmp 沙箱 (用完即焚)"]
         end
@@ -117,9 +117,15 @@ flowchart TD
 
 ### Jev 语义风控
 
-Core 的 `DecisionClient` 以一次 POST 提交 choice、noul、score 三问，兼容百炼 Decision Model API 和 TypeSafe System One。默认关闭。Bash 硬门禁优先，静态安全命令免网络请求。语义放行要求无外部影响概率达到阈值（默认 0.9），只读模式的影响分上限为 1.2，编码可接受工作区开发类且影响分不超过 1.4。其余结果和网络、协议错误在编码时发审批卡，在只读和 Plan 时拒绝。
+新 Issue 从 `CODING` / `permissionMode: default` 开始。普通需求可在沙箱内读写、测试和创建本地分支，首次发布分支经过推送工具。本地新分支在工作树补丁头标记为未发布，恢复时从基线检出并还原补丁，首次推送后清除标记。显式 `/plan` 或流程指定的 Plan 保持只读，方案获批后恢复编码。会话待命与收到新指令均保留当前权限模式。
 
-Delivery 共享同一实例。只读巡检拒绝命中黑名单的命令。其余命令在 Jev 关闭时放行，开启时要求 pure_readonly、0.75 ≤ noul ≤ 1、0 ≤ impact ≤ 1.35；资产黑名单和账号授权校验始终生效。语义拒绝保留 choice、noul、impact，Jev 默认超时 6000 ms。生产任务、发版、需审批的关单与 Plan 沿用人工审批和权限检查。服务端隔离 Jev 密钥，错误与评论脱敏。
+`issue_sessions.approval_mode VARCHAR(16) NOT NULL DEFAULT 'auto'` 独立保存外部操作的审批模式。启动时为已有表幂等补列，已有会话保留权限状态；新会话取 `DETENT_APPROVAL_MODE`。Hub 的 Developer 及以上成员可用 `/mode ask` 或 `/mode auto` 切换，`/mode turbo` 要求 Maintainer 或具备基础审批权的活跃 `prod_approver`。切换在租约内持久化，待审批卡继续有效。
+
+`PermissionGate` 对扩展和工作区工具统一裁决。只读角色拦截写入，文件工具校验实际路径。readonly、plan、disableBash 均禁用 Bash；编码轮次检查参数中的服务端凭据后放行 Bash。Claude bridge 在 Linux 上通过 SDK shell prefix 为每次调用启动 bwrap，挂载只读系统工具链、只读工作区根和可写工作树。工作树根的 .git、.agent 和 .mcp.json 只读。Linux 以不进入 Git 差异的空目录占用缺失的元数据名，元数据为符号链接的工作树以只读方式提供。macOS 使用 SDK Seatbelt 和独占短路径临时目录，轮末清理。子进程可联网构建，Hub 治理路径受写保护。强制 bwrap 限 Linux，隔离不可用时 Bash 报错；显式 none 由部署层隔离每一轮并以只读方式提供 Hub 文件。外部写入先验 guard，生产环境、生产审批等级、受保护的 Hub 路径以及缺少 Hub 审批权限的触发者均需人工确认。推送、创建或合并 MR 的参数只标识整棵工作树或分支，目标为 Hub 时按可能涉及治理文件处理。按可信事件的用户 ID 校验发言人，缺少身份和混入未授权发言人的批次均进入人工审批。
+
+`ask` 发布人工审批卡，`turbo` 自动放行。 `auto` 复用共享的 `DecisionClient`，一次请求同时评估 risk_class、safe_to_auto_approve 和 impact。仅 safe_reversible、noul 达到 `JEV_THRESHOLD`（默认 0.9）且 impact ≤ 1.2 时放行。Jev 关闭、超时、响应无效或评估未达标均发卡。每轮最多自动放行 `DETENT_AUTO_WRITE_LIMIT` 次外部写入（默认 6）；达到额度或同一工具连续失败三次后，后续写操作进入人工审批。`always_approve` 自动放行时也写入已批准的审计记录，执行时凭对应审批 ID 复检 guard。
+
+Delivery 共享同一实例。巡检校验批量大小、单行、长度和 NUL。只有 Jev 对全部命令给出纯只读结论才走免审巡检。逐条要求 pure_readonly、0.75 ≤ noul ≤ 1、0 ≤ impact ≤ 1.35；资产黑名单和账号授权校验始终生效。未获只读结论的命令走写审批，Jev 默认超时 6000 ms。Delivery 的发版、显式要求人工关单、生产变更与显式 Plan 保持人工审批。服务端隔离 Jev 密钥，错误与评论脱敏。
 
 ### 2.2 `@detent/core` 暴露的 4 个极简扩展契约（供 `@detent/delivery` 及未来其他模块接入）
 
@@ -129,7 +135,7 @@ Delivery 共享同一实例。只读巡检拒绝命中黑名单的命令。其�
 
 #### 扩展点 1：自定义工具与治理级别注册（`DetentExtensionTool`）
 ```ts
-export type ToolGovernancePolicy = 'readonly' | 'coding_auto' | 'always_approve';
+export type ToolGovernancePolicy = 'readonly' | 'coding_auto' | 'always_approve' | 'by_input';
 
 export interface ExtensionToolContext {
   session: IssueSessionRow;
@@ -148,8 +154,9 @@ export interface DetentExtensionTool<TSchema extends z.ZodRawShape = z.ZodRawSha
   schema: TSchema;
   /**
    * - readonly:       plan 与 coding 阶段均可自动放行（如 JumpServer 只读巡检）
-   * - coding_auto:    plan 阶段禁止，coding 阶段自动放行（如基础 Git 工具）
-   * - always_approve: plan 阶段禁止，coding 阶段强制弹出 GitLab Issue 审批卡片（如生产变更执行）
+   * - coding_auto:    plan 阶段禁止，coding 阶段按会话模式裁决
+   * - by_input:      由 guard 对本次入参裁决。只有显式 readonly 才走免审读路径，manual 强制人工，其余按写入审批。
+   * - always_approve: plan 阶段禁止，coding 阶段通过 guard 后按会话模式裁决，执行前复检
    */
   policy: ToolGovernancePolicy;
   directExecuteOnApproval?: 'handoff' | 'resume';
@@ -158,7 +165,7 @@ export interface DetentExtensionTool<TSchema extends z.ZodRawShape = z.ZodRawSha
    * 只读与自动工具在 preflight 中校验一次。强制审批工具在发卡前与批准后各校验一次。
    * 返回 { ok: false, reason } 时直接拒绝，哪怕 LLM 幻觉想跳过前置步骤也无法绕过。
    */
-  guard?: (input: z.infer<z.ZodObject<TSchema>>, ctx: ExtensionToolContext) => Promise<{ ok: true } | { ok: false; reason: string }>;
+  guard?: (input: z.infer<z.ZodObject<TSchema>>, ctx: ExtensionToolContext) => Promise<{ ok: true; policy?: 'readonly' | 'manual' } | { ok: false; reason: string }>;
   /**
    * 可选自定义审批卡片 Markdown 渲染器（如展示目标主机组、已合并 MR Commit SHA、JumpServer 模板名）。
    */
@@ -167,7 +174,7 @@ export interface DetentExtensionTool<TSchema extends z.ZodRawShape = z.ZodRawSha
 }
 ```
 
-使用 `defineExtensionTool({ schema, ... })` 定义每个工具，回调的入参类型从该工具的 Zod Schema 推导。返回的工具可放入同一个 `readonly AnyDetentExtensionTool[]`。对于获批的 `always_approve` 调用，执行前复检和执行函数均收到对应审批记录的 `ctx.approvalId`。
+使用 `defineExtensionTool({ schema, ... })` 定义每个工具，回调的入参类型从该工具的 Zod Schema 推导。返回的工具可放入同一个 `readonly AnyDetentExtensionTool[]`。对于获批的 `always_approve` 调用与 `by_input` 写入，执行前复检和执行函数均收到对应审批记录的 `ctx.approvalId`。
 
 批准后，Issue 编排器在租约内重新加载当前能力和轮次角色，检查非只读、工具白名单、审批人权限、原参数的 Zod Schema 及实时 guard。声明 `directExecuteOnApproval` 的工具须能以空工作区执行。异步 `handoff` 更新 IDLE、标签与进度评论，并在原租约下检查收件箱。同步 `resume` 将脱敏的结构化执行结果交给模型，新的工具调用仍需独立授权。未声明的工具沿用冷恢复路径。Plan 与工具裁决会尽力在原 GitLab 评论追加结果、操作者和拒绝原因。
 
@@ -197,9 +204,9 @@ export interface TurnProfile {
 }
 ```
 
-Issue 编码轮次的 `detent_merge_mr` 由 `canBotMergeMr` 授权。Core 校验会话归属、实时 MR、流水线与完整文件清单，按 head SHA 合并并归档独占工作树。Delivery 核对非生产 owner，检查改名前后所有路径。对 Bot 负责的非生产作业，`shouldAutoApproveAsBot` 在沙箱销毁后复核实时资产。Bot 与人工投票共用审批记录、原卡回写和批准直执；`formatApprovalDenial` 可在拒绝时点名负责人。
+Issue 编码轮次的 `detent_merge_mr` 由 `canBotMergeMr` 授权。Core 校验会话归属、实时 MR、流水线与完整文件清单，按 head SHA 合并并归档独占工作树。Delivery 核对非生产 owner，检查改名前后所有路径。会话裁决产生的人工审批卡等待有权成员投票。流程可通过 `requiresHumanApproval` 将具名负责人等额外边界固定为人工审批；`formatApprovalDenial` 可在拒绝时点名负责人。
 
-`detent_create_hub_issue` 在已批准的 Issue 编码轮次中创建一张后续工单，校验 Hub 流程标签并附来源标记。子会话的入箱记录持久标识父子关系，独立租约异步唤醒。派生工单禁止再次派生。release 在 pre 的 `promotion_gate` 通过后按请求交接给生产 env-change 工单。晋级前按实际配置、运行版本与健康逐服务核对前置环境；阻断后的越级发布须由目标环境人类负责人具名说明原因。
+`detent_gitlab_api` 的 Hub Issue POST 在已批准的 Issue 编码轮次中创建一张后续工单，校验 Hub 流程标签并附来源标记。子会话的入箱记录持久标识父子关系，独立租约异步唤醒。派生工单禁止再次派生。release 在 pre 的 `promotion_gate` 通过后按请求交接给生产 env-change 工单。晋级前按实际配置、运行版本与健康逐服务核对前置环境；阻断后的越级发布须由目标环境人类负责人具名说明原因。
 
 #### 扩展点 4：审计生命周期回调（`SessionLifecycleHooks`）
 - 审批记录从 PENDING 更新为 APPROVED、REJECTED 或 EXPIRED 后，成功写入决策的一方调用 `onApprovalResolved(approval, session)`。
@@ -225,7 +232,7 @@ sequenceDiagram
         Note over Ops,JMS_RO: 阶段 1 & 2：发起变更工单 -> JumpServer 只读巡检 -> 产出变更方案
         Ops->>GL_Hub: 创建环境变更 Issue #88 (如标签 delivery::env-change)
         GL_Hub->>Detent: Issue Hook (open) -> 匹配 env-change SOP
-        Detent->>JMS_RO: jms_list_assets & jms_shell (只读巡检目标主机现状)
+        Detent->>JMS_RO: jms_list_assets & jms_exec (只读巡检目标主机现状)
         JMS_RO-->>Detent: 返回当前 Nginx/配置/服务状态
         Detent->>GL_Hub: 输出《环境变更实施方案审批卡》(现状 + 变更脚本计划 + 回滚方案)
     end
@@ -260,7 +267,7 @@ sequenceDiagram
         JMS_Job-->>Detent: 立即返回任务 ID 与审计链接，本轮结束
         Detent->>JMS_Job: DeliveryJobPoller 查询终态并持久化待投递标记
         Detent->>Detent: deliverSystemEvent 按 jms-job:任务ID 去重唤醒，再确认投递
-        Detent->>JMS_RO: jms_shell (执行变更后只读健康验收)
+        Detent->>JMS_RO: jms_exec (执行变更后只读健康验收)
         Detent->>GL_Hub: 输出《变更交付完成报告》(MR + 审批人 + JumpServer 任务链接 + 验收结果)
     end
 ```
@@ -272,8 +279,8 @@ sequenceDiagram
 | 工具名 | 绑定凭证 | 治理级别 (`policy`) | 强制守卫 (`guard`) | 功能说明 |
 | :--- | :--- | :--- | :--- | :--- |
 | `jms_list_assets` | Hub AccessKey | `readonly` | 仅限查询已授权节点/主机组 | 按搜索词或节点查询已授权资产的 ID、名称与地址 |
-| `jms_shell` | Hub AccessKey | `readonly` | 检查命令和路径黑名单，启用 Jev 时复核每条命令 | 通过 commands 数组按授权账号批量执行只读巡检（如查配置、端口、进程、磁盘、健康检查） |
-| `jms_job` | Hub AccessKey | **`always_approve`** | **1. 硬校验对应 Ansible MR 在 MySQL 中已 `merged` 且 `merge_commit_sha` 匹配**<br/>**2. 校验目标资产组不在黑名单**<br/>**3. 审批前与放行后双重校验** | 通过 JumpServer 任务中心（Ops Job Center）下发指定仓库、指定已合并 Commit 的 Ansible Playbook 任务，并通过注入的 tracker 记录实际执行 ID |
+| `jms_exec` | 巡检或作业凭证 | 按命令与环境裁决 | 全批 Jev 纯只读走巡检；其余走写审批，生产强制人工 | 「⚠️ 非 GitOps 临时直执」卡列出命令、资产及原因；执行前登记审计 |
+| `jms_job` | Hub AccessKey | **`always_approve`** | **1. 硬校验对应 Ansible MR 在 GitLab 中实时确认为 `merged` 且 `merge_commit_sha` 匹配**<br/>**2. 校验目标资产组不在黑名单**<br/>**3. 审批前与放行后双重校验** | 通过 JumpServer 任务中心（Ops Job Center）下发指定仓库、指定已合并 Commit 的 Ansible Playbook 任务，并通过注入的 tracker 记录实际执行 ID |
 | `jms_job_status` | Hub AccessKey | `readonly` | 必须由 tracker 确认本 Session 拥有任务 ID；未配置则拒绝 | 按需查询 JumpServer 任务中心执行状态、标准输出摘要及 JumpServer Web 审计链接 |
 
 环境变更 SOP 的验收点包括异步提交、回调核验和关单。终态与 `callback_pending` 在同一次更新中提交。投递失败后重新扫描终态行并使用已保存的摘要，收件箱按会话和事件 ID 去重。
@@ -282,14 +289,14 @@ sequenceDiagram
 
 Stage 3 通过 `createDeliveryApp(config, options)` 装配。Hub 配置服务地址和 `auth` 后启用四个工具。默认使用同一 AccessKey 做 HMAC-SHA256 签名。未配置 Hub 条目的旧部署仍可使用环境变量为两个角色分别指定凭证。巡检与 Playbook 均校验资产账号，并发送 `runas` 和 `runas_policy=skip`。
 
-执行前重读当前会话的 MR，默认拦截失败流水线。HTTP 客户端按合并 SHA 下载 GitLab ZIP，将指定相对路径作为私有 Playbook 的入口，保留同一提交中的角色、文件和相对引用。归档下载及解压各限 64 MiB。GitLab 凭证仅用于 GitLab 请求。任务变量遵循 Job Center 的 `jms_` 命名空间，例如参数 `version` 在 Playbook 中为 `jms_version`。审批卡渲染时从仓储重读 MR。默认追踪器使用共享 MySQL 连接池写入交付审计。
+执行前按目标项目和 IID 重读 GitLab MR，默认拦截失败流水线。HTTP 客户端按合并 SHA 下载 GitLab ZIP，将指定相对路径作为私有 Playbook 的入口，保留同一提交中的角色、文件和相对引用。归档下载及解压各限 64 MiB。GitLab 凭证仅用于 GitLab 请求。任务变量遵循 Job Center 的 `jms_` 命名空间，例如参数 `version` 在 Playbook 中为 `jms_version`。审批卡渲染时从 GitLab 重读 MR。默认追踪器使用共享 MySQL 连接池写入交付审计。
 
 > [!CAUTION]
 > **四重防绕过安全机制（Defence in Depth）**：
 > 1. **父进程工具门禁**：JumpServer AccessKey 仅由服务端使用。只读流程隐藏执行工具，巡检命令通过硬拦截和只读判断后才能提交。生产执行须通过 prod 审批。
-> 2. **禁止裸连 SSH / 本地直跑 Ansible**：交付类 Agent（如 `env-change SOP`）默认禁用或严格限制 `Bash`（禁止 `ssh`、`scp`、`ansible`、`ansible-playbook` 直连命令），所有环境触达必须走 JumpServer 工具。
+> 2. **禁止裸连 SSH / 本地直跑 Ansible**：交付类 Agent（如 `env-change SOP`）通过流程的 `allow_bash` 控制本地 Shell，所有环境触达必须走 JumpServer 工具。
 > 3. **代码硬校验 MR 已合并**：即使 Prompt 提示词被绕过，只要目标 Ansible MR 还没在 GitLab 上真实 `merged`，`jms_job.guard()` 会直接以硬代码拒绝执行。
-> 4. **三方审计闭环**：每一次生产变更在 MySQL `delivery_executions` 表中将 **GitLab Issue（工单与审批人） + GitLab MR（已合并的 Ansible Commit SHA） + JumpServer Job ID（执行日志与堡垒机审计记录）** 强关联存证。
+> 4. **三方审计闭环**：每一次 GitOps 生产作业在 MySQL `delivery_executions` 表中将 **GitLab Issue（工单与审批人） + GitLab MR（已合并的 Ansible Commit SHA） + JumpServer Job ID（执行日志与堡垒机审计记录）** 强关联存证。
 
 ---
 
@@ -299,7 +306,7 @@ Stage 3 通过 `createDeliveryApp(config, options)` 装配。Hub 配置服务地
 
 ## 四、 MySQL 8.0 数据模型增量演进
 
-会话使用七张 Core 表和一张 Delivery 审计表。`issue_sessions.agent_session_id` 标识运行器会话。初始化程序原地重命名旧列，原会话 ID、消息序号和历史均可继续使用。交付审计关联会话、MR 与批准的工具执行。
+会话使用七张 Core 表和一张 Delivery 审计表。`issue_sessions.agent_session_id` 标识运行器会话。初始化程序原地重命名旧列，原会话 ID、消息序号和历史均可继续使用。交付审计关联会话与批准的工具执行，可关联本会话 MR。
 
 ```mermaid
 erDiagram
@@ -335,7 +342,7 @@ erDiagram
     DELIVERY_EXECUTIONS {
         char(36) id PK "UUID"
         char(36) session_id FK "关联 Issue Session"
-        char(36) mr_id FK "关联已合并的 Ansible MR"
+        char(36) mr_id FK "可空，关联已登记的 MR"
         char(36) approval_id FK "关联执行前人工审批单 ID"
         varchar(64) agent_profile "执行本次变更的 Agent 角色"
         varchar(128) jumpserver_job_id "JumpServer 任务中心 Job ID"
@@ -351,6 +358,8 @@ erDiagram
 ```
 
 `session_watches` 在 `(target_project_id, watch_kind, status)`、`(session_id, status)`、`(group_id, status)` 与 `(status, next_check_at)` 上建索引，统一承接 `merge_request`、`pipeline`、`issue`、`deployment`、`tag` 与通用 `webhook` 事件监听。单目标或 `wait_mode: 'any'` 命中时在事务内将自身置 `RESOLVED`（同组其余置 `CANCELED`）并以 `watch:<watchId>:<eventKey>` 去重入箱；`wait_mode: 'all'` 在前 N-1 项命中时仅发轻量进度评论（不唤醒 LLM），最后一项命中时汇总全组摘要一次唤醒。`Watchdog` 对到期未决记录在事务外按 `60s → 120s → 300s` 退避兜底核验，超时置 `EXPIRED` 并唤醒会话。MR 监听在 Webhook 匹配和 REST 复核时均将 GitLab 动作名 `merge`、`close`、`approval` 对应到 `merged`、`closed`、`approved`。人工关单、中止、重置和恢复耗尽将未决订阅置为 `EXPIRED`。`/status` 列出未决监听。
+
+`delivery_executions.mr_id` 可空，已登记 MR 保留外键，外部 MR 的项目、IID 与 SHA 保存在关联审批单。同步临时直执使用审批单派生的唯一执行 ID，执行前登记 UNCONFIRMED，取得返回后记录终态与输出。中断后保留待核对状态，按堡垒机审计和主机实测确认结果，轮询器仅处理异步作业。
 
 `delivery_executions` 使用 InnoDB，与 Core 外键使用相同的 `utf8mb4_bin` 排序规则。共享池初始化完成后登记提交时的角色、目标资产、Playbook 和合并 SHA。`(session_id, jumpserver_job_id)` 唯一标识会话中的任务，`(session_id, created_at)` 支持按时间列出审计记录。结果查询保存状态与摘要，首次进入 SUCCESS 或 FAILED 时保存毫秒级完成时间。`/status` 在状态和 MR 摘要下显示已有执行记录、关联审批单与任务链接。
 
@@ -372,13 +381,14 @@ erDiagram
 
 每个 `agents/<id>/AGENT.md` 声明 label、mode、requires、approver_tier、close_policy，可指定 account 和 shared_skills。正文描述操作步骤。私有 Skill 位于该目录的 skills/ 下；共享 Skill 位于 Hub 根目录的 skills/ 下。bootstrap 递归补齐缺失文件。沙箱跳过符号链接，对 Hub 规范和配置实施写保护。
 
-无流程标签的 Issue 使用一个工程会话。主会话按索引读取 `agents/<id>/AGENT.md` 和相关 Skill，直接调用已就绪的工具。只读诊断结束后汇报证据并进入 `IDLE`。变更通过 `detent_submit_plan` 登记方案，进入 `WAITING_PLAN`，用户在 GitLab 点 👍 批准后继续实施。
+无流程标签的 Issue 使用一个工程会话。主会话按索引读取 `agents/<id>/AGENT.md` 和相关 Skill，直接调用已就绪的工具。只读诊断结束后汇报证据并进入 `IDLE`。显式方案阶段通过 `detent_submit_plan` 登记方案，进入 `WAITING_PLAN`，用户在 GitLab 点 👍 批准后继续实施。
 
-父进程按三档执行工具门禁。
+父进程按工具策略执行门禁。
 
 - `readonly` 允许方案阶段和实施阶段使用。
-- `coding_auto` 在方案批准后开放。
-- `always_approve` 要求单次工具审批，生产工具额外校验生产审批人。
+- `by_input` 由父进程对本次参数选择只读、人工或受治理的写入路径。
+- `coding_auto` 在编码阶段按会话模式裁决。
+- `always_approve` 在裁决前和执行前复检硬守卫，生产工具须经生产审批人确认。
 
 `gitlab-release` 的 `detent_trigger_pipeline` 在编码阶段触发目标仓库流水线，并在 `watch` 默认为 `true` 时通过统一 `WatchEngine` 登记 `pipeline` 监听。每次最多传 20 个变量，变量名最多 255 字符，单值最多 1000 字符。异步等待统一由 Core 工具 `detent_watch` / `detent_unwatch` 承担（支持 `merge_request`、`pipeline`、`issue`、`deployment`、`tag`、`webhook` 与 `wait_mode: 'any' | 'all'`）：登记前后各实查一次覆盖终态竞态，已达终态直接返回，未决时结束本轮释放租约；同时诊断目标项目 Webhook 覆盖率并返回 `webhookWarnings`。取消 `all` 组内一项时取消整组待决项。异步合并同步元数据时，持有有效租约的会话保留活跃工作树供当前轮次保存检查点并在关单时归档。
 
@@ -397,8 +407,8 @@ V4 通过 **3 层组合机制** 实现安全可控的 Issue 闭环：
 1. **新增状态与标签**：`SessionStatus` 新增 `'DONE'`，对应 GitLab 状态标签 `detent::done`（清晰区分等待中的 `detent::idle` 与已闭环的 `detent::done`；人工手动关闭 Issue 同样同步为 `DONE` / `detent::done`）。
 2. **Hub `agents/<id>/AGENT.md` 声明关闭策略（`close_policy`）**：
    - `close_policy: manual`（未声明时的默认保守策略）：不向 Agent 暴露关单工具，只能由人工手动关闭 Issue。
-   - `close_policy: auto`：向 Agent 暴露 `detent_close_issue({ summary })`；满足代码硬守卫后，在**本轮末尾原子收口关闭**。
-   - `close_policy: approve`：向 Agent 暴露 `detent_close_issue({ summary })` 且治理策略为 `always_approve`；通过代码硬守卫后弹出【工单闭环关闭审批】卡，需人工点 👍 或 `/approve` 才在轮次末尾关闭。
+   - `close_policy: auto`：向 Agent 暴露 `detent_close_issue({ summary })`；通过副作用裁决与代码硬守卫后，在本轮末尾关闭。
+   - `close_policy: approve`：向 Agent 暴露 `detent_close_issue({ summary })` 且治理策略为 `always_approve`；保留关单守卫和对应审批记录，按会话模式处理。只读角色不注册关单工具。
    - 4 套内置标准 SOP（`audit`、`release`、`env-change`、`code-delivery`）默认配置 `close_policy: auto`，并在 SOP 正文写明各自的业务终止条件；用户可直接改为 `approve` 或 `manual`。
 3. **代码层硬守卫与轮次末尾延迟原子关闭**：
    - **`detent_close_issue` 硬守卫（不可被 LLM 幻觉绕过）**：
@@ -473,7 +483,7 @@ Hub 默认分支可提供如下 `events.json`。规则按顺序处理，`actionT
 
 `MergeRequestOrchestrator` 通过目标项目与 MR IID 查找会话，接单后以 `default` 模式检出源分支。只有 Bot 新增为受理人的更新触发接单。未分配的 MR 通过显式提及请求单次协助。目标项目的成员权限适用于人为接单、评论和审批。评论的文件位置和讨论串 ID 随收件箱持久化。繁忙轮次通过 PostToolUse 读取新指示，回复发回对应讨论串。
 
-MR 轮次可用 Read、Glob、Grep、Edit、Write、Bash、AskUserQuestion，以及以下工具。Bash 复用静态命令与 Jev 风控。跨 Fork 写入要求 Bot 在源项目至少有 Developer 权限，缺少权限时通过 GitLab 评论提供建议。
+MR 轮次可用 Read、Glob、Grep、Edit、Write、Bash、AskUserQuestion，以及以下工具。Bash 复用 Issue 的权限与沙箱设置。跨 Fork 写入要求 Bot 在源项目至少有 Developer 权限，缺少权限时通过 GitLab 评论提供建议。
 
 | 工具 | 作用域 |
 | --- | --- |
@@ -529,7 +539,7 @@ Issue 和 MR 的 NoteStreamer 按调用 ID 在折叠轨迹中逐步更新内置�
 
 Hub Issue 的 `/help` 在成员检查后从默认分支加载 Agent，按当前能力包显示就绪状态。MR 的帮助接受 Bot 指派或显式提及，沿原讨论串回复。两者均无模型调用、租约或会话写入。首条 MR 工作评论用持久化的 active_note_id 区分首次接管与后续轮次。
 
-`agents/onboarding/AGENT.md` 请求 `gitlab-onboarding`。只读工具按项目或群组查询 Bot 有效权限，在有管理权限时核验目标事件。写工具先验证全部目标均达到 Maintainer，再由生产审批人审核范围、回调地址及事件。执行时重读目标和权限，以同一 URL 更新或创建 Webhook。服务端从 `DETENT_PUBLIC_URL` 生成回调地址，只在 GitLab API 请求中使用 Webhook 密钥。Agent 通过单轮回环连接调用 Messages API，由父进程添加上游认证头。
+`detent_gitlab_api` 是 Issue 轮次的通用 GitLab REST 原语。父进程验证 /api/v4/ 相对路径并使用 GitLabClient 发起请求，禁止穿越、重定向及身份覆盖。按实际发言人核验目标项目或群组的访问权；全局管理路由要求已验证的实例管理员，缺失发言人身份时拒绝。跨项目或群组选择器须拆为独立授权请求。GET 只读免审，普通协作写请求由 PermissionGate 按 ask/auto/turbo 裁决。Hub 写入（派生工单除外）、仓库写入、分支或 MR 合并、hooks、members、deploy_keys、tokens 及其他未识别写路由均强制人工。当前工单的关闭统一经过轮末验收。接入 SOP 使用 GET 检查权限、分支、CI 和既有 hooks，建仓与配置回调分别申请生产审批。托管钩子的回调和密钥由父进程绑定，结果脱敏后返回。
 
 
 Issue 的 `/help` 按当前 Hub 定义列出场景、标签和就绪状态。Issue 与 MR 的 `/status` 显示中文状态和下一步操作。`WAITING_TOOL` 下的普通回复绑定当前 `ASK_USER` 审批记录，校验身份后在新进程中恢复。其他工具仍需审批卡决定。审批解析器与 canApprove 接收待审类型、工具名及存储的 toolInput；已移出流程的操作无法通过更高权限放行。生产审批拒绝提示先核验普通成员权限，进程内按审批单和用户去重，最多保留 1024 条记录。
@@ -540,7 +550,7 @@ Issue 的 `/help` 按当前 Hub 定义列出场景、标签和就绪状态。Iss
 
 Issue 编排器在帮助、运行和审批时分别加载 Hub 默认分支的 `capabilities.json`。不存在时使用启动配置，文档损坏时关闭能力包。Core 解析通用 MCP，Delivery 通过 `resolveCapabilities` 解释业务配置；运行中的门禁与角色解析共享当前快照。代理发现和执行分别管理连接，SSE 消息端点须与握手地址同源。认证头和密钥只保留在服务端。工具上下文的 `WorkflowToolConfig` 携带所选流程的 `account` 和 `approverTier`，审批卡与权限校验读取同一等级。
 
-Hub 的 `auth` 引用 `$secret:JMS_AK_ID` 和 `$secret:JMS_AK_SECRET`，供巡检与任务中心共用。先使用流程 `account`，其次使用 Hub `default_account`。两者均未设置时，逐资产按 JumpServer 返回顺序选择首个有效授权账号，跳过停用账号和以 `@` 开头的虚拟账号。巡检按账号分组并汇总结果。单个 Ansible 任务要求所有目标使用同一账号，否则须指定共同的 `account` 或分组执行。缺少有效账号时，错误指出对应资产。执行工具继续核对 MR 合并 SHA、最新流水线及审批记录。
+Hub 的 `auth` 引用 `$secret:JMS_AK_ID` 和 `$secret:JMS_AK_SECRET`，供巡检与任务中心共用。免审巡检优先使用 JUMPSERVER_READONLY_ACCOUNT。其他操作先使用流程 `account`，其次使用 Hub `default_account`。两者均未设置时，逐资产按 JumpServer 返回顺序选择首个有效授权账号，跳过停用账号和以 `@` 开头的虚拟账号。巡检按账号分组并汇总结果。单个 Ansible 任务要求所有目标使用同一账号，否则须指定共同的 `account` 或分组执行。缺少有效账号时，错误指出对应资产。执行工具继续核对 MR 合并 SHA、最新流水线及审批记录。
 
 `gitlab-release.approver_tier` 缺省为 prod，非法值会禁用能力并给出 setupHint。非只读流程显式启用发布工具且声明 standard 能力时，可由服务 Owner 批准 Tag。配置 `jumpserver.environments` 后，`jms_job` 发卡与执行前对全部实时资产核验环境的 match 和 blocked_assets。未配置 owner 时按既有审批等级投票。配置人类 owner 后，仅名单内项目成员在实时资产校验通过时可以放行。生产环境禁止 Bot 担任负责人。prod 流程、建仓、自助接入和 prod 外部能力均要求生产审批。
 
@@ -569,7 +579,7 @@ JumpServer 的即时作业与带变量的 Playbook 定义均显式提交 `is_per
 - **MySQL 表 `mr_workflow_runs` 与并行门禁**：Core 表增至 8 张，新增 `mr_workflow_runs` 按 `(target_project_id, mr_iid, head_sha)` 唯一记录每个提交的 OCR 状态、阻断讨论串、自定义步骤、审批与合并结果；新 SHA 自动将旧未终态记录置为 `SUPERSEDED`。
 - **并行执行与失败分工**：MR 打开或推送新 commit 时与 GitLab CI 并行触发工作流。CI/工程/环境类失败由 Bot 在源分支自动修复（受 `MR_MAX_AUTO_FIX_ATTEMPTS` 限制）；OCR 业务逻辑阻断项由 Bot 发布结构化汇总评论与可解决 Diff 行内讨论串并通知作者及 `notify_users`，严禁擅自修改业务代码（仅全部阻断项均对应已解决行内讨论串或由有权限成员 `/waive-ocr` 豁免后放行）。
 - **门禁汇合与 Squash 合并**：CI、OCR、自定义步骤、无冲突、无未解决讨论、审批模式及 `canAutoMergeMr` 全部通过后，基于完整 diff 与 commits 统一重写 MR description（强制保留原描述中的 Issue 链接并在底部 `<details>` 折叠保留原文），同时作为 `squash_commit_message` 绑定 `head_sha` 执行 `squash` 与 `should_remove_source_branch` 合并。
-- **Onboarding 引导落盘**：`detent_check_project_onboarding` 返回目标项目 `defaultBranch`、分支列表预览（最多 20 条）、`hasGitLabCi` 与 `hasOcrRules`；`agents/onboarding/AGENT.md` 引导用户确认沿用全局默认或定制项目配置，并在配完 Webhook 后通过 Hub 特性分支 + MR 以 GitOps 方式落盘项目配置文件。
+- **Onboarding 引导落盘**：接入流程通过 GitLab API 查询默认分支、项目分支、CI 与 OCR 文件；`agents/onboarding/AGENT.md` 引导用户确认沿用全局默认或定制项目配置，并在配完 Webhook 后通过 Hub 特性分支 + MR 以 GitOps 方式落盘项目配置文件。
 
 ---
 

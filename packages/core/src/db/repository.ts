@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { logError } from '../gitlab/redact.js';
 import type { Pool, PoolConnection, RowDataPacket, ResultSetHeader } from 'mysql2/promise';
 import type {
+  ApprovalMode,
   ApprovalRequestRow,
   ApprovalStatus,
   ApprovalType,
@@ -16,7 +17,7 @@ import type {
   SessionWorktreeRow,
 } from '../types.js';
 
-export type State = Partial<Pick<IssueSessionRow, 'status' | 'permissionMode' | 'activeNoteId' | 'agentSessionId' | 'autoFixAttempts' | 'lastFailedPipelineId' | 'recoveryAttempts'>>;
+export type State = Partial<Pick<IssueSessionRow, 'status' | 'permissionMode' | 'approvalMode' | 'activeNoteId' | 'agentSessionId' | 'autoFixAttempts' | 'lastFailedPipelineId' | 'recoveryAttempts'>>;
 export type Message = Omit<SessionMessageRow, 'sessionId' | 'id' | 'createdAt'>;
 export type NewRow<T> = Omit<T, 'id' | 'createdAt' | 'updatedAt'>;
 export type Worktree = NewRow<SessionWorktreeRow>;
@@ -152,6 +153,7 @@ export interface DetentRepository {
   markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string): Promise<boolean>;
   findMergeRequestByBranch(project: number, branch: string): Promise<SessionMergeRequestRow[]>;
   updateMergeRequestPipeline(id: string, pipeline: number, status: string): Promise<boolean>;
+  recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: ApprovalMode): Promise<string>;
   createApprovalRequest(
     id: string,
     type: ApprovalType,
@@ -175,7 +177,7 @@ const snake = (key: string) => key.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase(
 const columns = (obj: object) =>
   Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined).map(([k, v]) => [snake(k), v]));
 export class MySqlDetentRepository implements DetentRepository {
-  constructor(private pool: Pool) {}
+  constructor(private pool: Pool, private defaultApprovalMode: ApprovalMode = 'auto') {}
   private async workflowRun(where: string, args: unknown[], cx: Pool | PoolConnection = this.pool) {
     const [row] = await this.rows<MrWorkflowRunRow>('mr_workflow_runs', where, args, cx);
     if (!row) return null;
@@ -247,8 +249,8 @@ export class MySqlDetentRepository implements DetentRepository {
   }
   private async createSession(kind: SessionKind, project: number, iid: number, title: string) {
     await this.change(
-      'INSERT INTO issue_sessions(id,session_kind,hub_project_id,hub_issue_iid,issue_title,status,permission_mode) VALUES(?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id',
-      [randomUUID(), kind, project, iid, title, kind === 'issue' ? 'PLANNING' : 'CODING', kind === 'issue' ? 'plan' : 'default'],
+      'INSERT INTO issue_sessions(id,session_kind,hub_project_id,hub_issue_iid,issue_title,status,permission_mode,approval_mode) VALUES(?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id',
+      [randomUUID(), kind, project, iid, title, 'CODING', 'default', this.defaultApprovalMode],
     );
     return (await this.byResource(kind, project, iid))!;
   }
@@ -503,7 +505,7 @@ export class MySqlDetentRepository implements DetentRepository {
   async resetTranscript(id: string) {
     await this.transaction(async (cx) => {
       await cx.query(
-        "UPDATE issue_sessions SET reset_at=NOW(3),last_message_seq=0,agent_session_id=NULL,permission_mode=IF(session_kind='mr','default','plan'),status=IF(session_kind='mr','CODING','PLANNING') WHERE id=?",
+        "UPDATE issue_sessions SET reset_at=NOW(3),last_message_seq=0,agent_session_id=NULL,permission_mode='default',status='CODING' WHERE id=?",
         [id],
       );
       await cx.query("UPDATE session_inbox SET status='EXPIRED' WHERE session_id=? AND status='PENDING'", [id]);
@@ -607,6 +609,13 @@ export class MySqlDetentRepository implements DetentRepository {
   }
   expirePendingApprovals(id: string, reason: string) {
     return this.transaction(cx => this.expirePending(cx, id, reason));
+  }
+  async recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: ApprovalMode) {
+    const approvalId = randomUUID();
+    await this.change(
+      "INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input,status,decided_by,decided_at) VALUES(?,?,'TOOL_USE',?,?,'APPROVED',?,NOW(3))",
+      [approvalId, id, tool, JSON.stringify(input), 'detent:' + mode]);
+    return approvalId;
   }
   async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>) {
     const approvalId = randomUUID();

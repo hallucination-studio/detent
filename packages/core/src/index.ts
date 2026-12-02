@@ -18,6 +18,7 @@ export { ColdHold, ToolDenied, type PermissionDecision } from './agent/permissio
 export { openMcpTransport, type McpCallContext, type McpTool } from './agent/mcp-transport.js';
 export { ToolTrace } from './agent/tool-trace.js';
 export { formatInboxMessages } from './orchestrator/turn-runtime.js';
+export { hubGovernancePaths } from './workspace/hub-paths.js';
 export { schemas, toolDescriptions, type ToolName } from './workspace/mcp-tools.js';
 export { defineExtensionTool } from './extensions.js';
 export {
@@ -27,7 +28,7 @@ export {
 export { loadConfig, type AppConfig } from './config.js';
 export { configuredSecrets, formatHttpError, logError, scrubJson } from './gitlab/redact.js';
 export { GitLabClient, redactGitUrl, type IssueNote, type MergeRequestDiscussion, type MergeRequestNote } from './gitlab/client.js';
-export { createGitLabOnboardingCapability, createGitLabOnboardingTools, type OnboardingGitLab } from './workspace/onboarding-tools.js';
+export { manualGitLabWrite } from './gitlab/api-path.js';
 export { createGitLabReleaseTools, createGitLabReleaseCapability, type ReleaseGitLab } from './workspace/release-tools.js';
 export {
   missingHubCapabilities, type WorkflowMode, type WorkflowApproverTier,
@@ -38,7 +39,7 @@ export { escapeTableCell as escapeMarkdownCell, neutralizeQuickActions, renderAp
 export { createWebhookApp, DETENT_WEBHOOK_EVENTS, actionableIssueAssign, isWatchableTerminalEvent, normalizeGitLabEvent } from './gitlab/webhook.js';
 export { SessionOrchestrator, SessionBusy } from './orchestrator/session-orchestrator.js';
 export { recordMergedMr, type DetentRepository } from './db/repository.js';
-export type { ApprovalRequestRow, ApprovalType, IssueSessionRow, SessionKind, SessionInboxRow, InboxStatus, NormalizedGitLabEvent, PermissionMode, SessionMergeRequestRow } from './types.js';
+export type { ApprovalMode, ApprovalRequestRow, ApprovalType, IssueSessionRow, SessionKind, SessionInboxRow, InboxStatus, NormalizedGitLabEvent, PermissionMode, SessionMergeRequestRow } from './types.js';
 export type {
   AnyDetentExtensionTool, ExtensionToolContext, ExtensionWebhookEvent, DetentCapabilityPack, DetentExtensions, DetentExtensionTool, SessionLifecycleHooks,
   EventNotification, IssueClosePolicy, SandboxScope, ToolGovernancePolicy, TurnProfile, TurnProfileResolver, WebhookExtension,

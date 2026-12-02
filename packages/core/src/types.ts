@@ -7,6 +7,7 @@ export type SessionStatus =
   | 'DONE'
   | 'FAILED';
 
+export type ApprovalMode = 'ask' | 'auto' | 'turbo';
 export type PermissionMode = 'plan' | 'default' | 'acceptEdits';
 
 export type ApprovalType = 'PLAN' | 'TOOL_USE' | 'ASK_USER';
@@ -74,6 +75,7 @@ export interface IssueSessionRow {
   lastMessageSeq: number;
   status: SessionStatus;
   permissionMode: PermissionMode;
+  approvalMode?: ApprovalMode;
   activeNoteId: number | null;
   lockedByPod: string | null;
   lockExpiresAt: Date | null;
@@ -190,6 +192,7 @@ type ParsedIntentType =
   | 'WAIVE_OCR'
   | 'APPROVE'
   | 'REJECT'
+  | 'MODE'
   | 'PLAN'
   | 'ABORT'
   | 'RESET'
@@ -199,6 +202,7 @@ type ParsedIntentType =
 
 export interface ParsedUserIntent {
   type: ParsedIntentType;
+  approvalMode?: ApprovalMode;
   comment?: string;
   targetNoteId?: number;
   username: string;

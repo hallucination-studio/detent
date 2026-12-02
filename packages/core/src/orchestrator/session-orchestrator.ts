@@ -13,6 +13,7 @@ import type {
   SessionStatus,
   SessionInboxRow,
 } from '../types.js';
+import { createGitLabApiTool } from '../workspace/gitlab-api-tool.js';
 import { redactGitUrl, type GitLabClient } from '../gitlab/client.js';
 import type { WebhookEvent } from '../gitlab/webhook.js';
 import { escapeTableCell, formatUserError, NoteStreamer, renderNote, renderPlanApprovalCard, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
@@ -24,26 +25,22 @@ import { ColdHold, PermissionGate } from '../agent/permission-gate.js';
 import { buildSystemPrompt } from '../agent/prompts.js';
 import type { AgentRunner } from '../agent/runner.js';
 import { loadHubAgents, missingHubCapabilities } from '../workflows/hub-agents.js';
+import { hasHubUserRole, loadHubUsers } from '../workflows/hub-users.js';
 import { normalizeHubValue } from '../workflows/hub-frontmatter.js';
 import { connectMcpCapabilityPack } from '../extensions/mcp-bridge.js';
 import { loadHubCapabilities, resolveHubMcpCapabilities } from '../workflows/hub-capabilities.js';
 import { defineExtensionTool, type DetentCapabilityPack, type DetentExtensions } from '../extensions.js';
 import { createWatchTools, renderPendingWatches, type WatchEngine } from './watch-engine.js';
 import { checkIssueClosure, createCloseIssueTool } from './close-issue.js';
-import { notifyHook, reportExpiredApprovals, resolveApproval } from './lifecycle.js';
+import { notifyHook, reportExpiredApprovals } from './lifecycle.js';
 
 export { SessionBusy } from './turn-runtime.js';
 const helpHint = '> 💡 发送 `/help` 可随时查看当前工作区的能力与指令。';
-type TurnTrigger = 'request' | 'continuation' | 'plan';
-function inboxTrigger(items: SessionInboxRow[]): TurnTrigger {
-  return items.every(item => item.sourceKind === 'system') ? 'continuation' : 'request';
-}
-
 type Client = WorkspaceGitLab &
   Pick<
     GitLabClient,
     'createIssueNote' | 'updateIssueNote' | 'syncIssueStatusLabel' | 'getIssue' | 'hasApprovalPermission'
-  > & Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'closeIssue' | 'getIssueNote' | 'awardIssueNoteEmoji' | 'createIssue' | 'findFollowupIssue' | 'isBotUser' | 'listProjectApprovers'>>;
+  > & Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'closeIssue' | 'getIssueNote' | 'apiScope' | 'api' | 'findFollowupIssue' | 'isBotUser' | 'listProjectApprovers'>>;
 export class SessionOrchestrator extends TurnRuntime {
   private readonly denialNotices = new Set<string>();
   constructor(
@@ -103,14 +100,14 @@ export class SessionOrchestrator extends TurnRuntime {
       if (s.status === 'WAITING_PLAN' || s.status === 'WAITING_TOOL')
         throw Error('Session is waiting for approval');
       s.permissionMode = options?.permissionMode ?? s.permissionMode;
-      await this.run(s, active, prompt, undefined, options?.permissionMode ? 'continuation' : 'request');
+      await this.run(s, active, prompt);
     });
   }
-  async deliverSystemEvent(sessionId: string, eventId: string, content: string, options?: { sender?: string }): Promise<boolean> {
+  async deliverSystemEvent(sessionId: string, eventId: string, content: string, options?: { sender?: string; senderId?: number }): Promise<boolean> {
     const session = await this.repo.getSession(sessionId);
     if (!session || session.sessionKind !== 'issue' || session.status === 'DONE') return false;
     const queued = await this.repo.enqueueSessionInbox({
-      sessionId, eventId, sourceKind: 'system', senderUsername: options?.sender ?? 'detent',
+      sessionId, eventId, sourceKind: 'system', senderId: options?.senderId, senderUsername: options?.sender ?? 'detent',
       content: redactGitUrl(content, this.secrets),
     });
     if (!queued) return false;
@@ -137,8 +134,7 @@ export class SessionOrchestrator extends TurnRuntime {
       if (reason === 'expired' && !await this.recover(s, this.channel(s))) return;
       const items = await this.drainInbox(s.id, active);
       if (!items.length && reason === 'inbox') return;
-      await this.run(s, active, formatInboxMessages(items, this.secrets) || '上轮执行中断，请检查已保存的进度并继续。',
-        undefined, inboxTrigger(items));
+      await this.run(s, active, formatInboxMessages(items, this.secrets) || '上轮执行中断，请检查已保存的进度并继续。');
     }, undefined, reason === 'expired' ? candidate.lockExpiresAt! : undefined);
   }
   async handleIssueOpened(event: Extract<WebhookEvent, { object_kind: 'issue' }>) {
@@ -148,9 +144,10 @@ export class SessionOrchestrator extends TurnRuntime {
     await this.withLease(s, async (session, active) => {
       if (issue.action === 'reopen' && session.status === 'DONE') {
         if ((await this.gitlab.getIssue(session.hubProjectId, session.hubIssueIid)).state !== 'opened') return;
-        session.permissionMode = 'plan';
-      } else if (session.status !== 'PLANNING') return;
+        session.permissionMode = 'default';
+      } else if (session.agentSessionId || !['CODING', 'PLANNING'].includes(session.status)) return;
       active.speaker = event.user.username;
+      active.speakerIds = [event.user.id];
       await this.run(session, active, session.resetAt ? '工单已重新打开，请根据重置后的指令检查进度。' : issue.title + '\n' + (issue.description ?? ''));
     });
   }
@@ -159,10 +156,10 @@ export class SessionOrchestrator extends TurnRuntime {
     if (project !== this.config.gitlabHubProjectId || !await this.gitlab.hasApprovalPermission(project, event.user.id)) return;
     const { iid, title, description } = event.object_attributes;
     const session = await this.repo.getOrCreateSession(project, iid, title);
-    const unstarted = session.status === 'PLANNING' && !session.agentSessionId && !session.lockedByPod;
+    const unstarted = ['CODING', 'PLANNING'].includes(session.status) && !session.agentSessionId && !session.lockedByPod;
     if (!unstarted && session.status !== 'IDLE' && session.status !== 'FAILED') return;
     const content = ['工单已指派给你，请检查当前进度并继续处理。', ...(session.resetAt ? [] : [title, description])].filter(Boolean).join('\n');
-    await this.deliverSystemEvent(session.id, eventId, content, { sender: event.user.username });
+    await this.deliverSystemEvent(session.id, eventId, content, { sender: event.user.username, senderId: event.user.id });
   }
   private channel(s: IssueSessionRow) {
     return createIssueChannel(this.gitlab, s.hubProjectId, s.hubIssueIid);
@@ -183,31 +180,17 @@ export class SessionOrchestrator extends TurnRuntime {
     active: Active,
     prompt: string | undefined,
     previousDecision?: ApprovalRequestRow,
-    trigger: TurnTrigger = 'request',
+    explicitPlan = false,
   ) {
     let next: string | undefined = prompt;
     for (;;) {
-      const pending = next === undefined ? undefined : await this.runTurn(s, active, next, previousDecision, trigger);
+      const pending = next === undefined ? undefined : await this.runTurn(s, active, next, previousDecision, explicitPlan);
       if (pending instanceof ColdHold) {
         const { approval } = pending;
         if (approval.approvalType === 'ASK_USER') return this.answerQueuedQuestion(s, active, approval);
-        const bot = this.gitlab.getBotIdentity?.();
-        if (!bot || approval.approvalType !== 'TOOL_USE') return;
-        const profile = await this.resolveTurnProfile(s, await this.getCapabilities(), { purpose: 'approval', approval });
-        if (approval.toolName === 'detent_close_issue' && s.permissionMode === 'plan' && profile?.allowPlanCloseApproval) return;
-        if (!await profile?.shouldAutoApproveAsBot?.(approval)) return;
-        active.controller.signal.throwIfAborted();
-        if (approval.gitlabNoteId) {
-          try { await this.gitlab.awardIssueNoteEmoji?.(s.hubProjectId, s.hubIssueIid, approval.gitlabNoteId, 'thumbsup'); }
-          catch (error) { logError('approval-emoji', error, this.secrets); }
-        }
-        if (!await resolveApproval(this.repo, s, approval.id, 'APPROVED', bot.username, undefined, this.extensions.hooks?.onApprovalResolved, this.secrets)) return;
-        await this.writeApprovalDecision(this.channel(s), approval, 'APPROVED', bot.username);
-        return await this.executeApprovedTool(s, active, (await this.repo.getApproval(approval.id))!,
-          { type: 'APPROVE', userId: bot.id, username: bot.username, targetNoteId: approval.gitlabNoteId ?? undefined });
+        return;
       }
       next = pending && formatInboxMessages(pending, this.secrets);
-      if (pending) trigger = inboxTrigger(pending);
       previousDecision = undefined;
       if (next === undefined && !active.controller.signal.aborted && ['IDLE', 'WAITING_PLAN'].includes(s.status)) {
         // A comment can arrive during the final GitLab write or sandbox cleanup.
@@ -221,13 +204,12 @@ export class SessionOrchestrator extends TurnRuntime {
         if (late.length) {
           if (s.status === 'WAITING_PLAN') await this.expire(s, this.channel(s), '已按新意见重新规划');
           next = formatInboxMessages(late, this.secrets);
-          trigger = inboxTrigger(late);
         }
       }
       if (next === undefined) return;
     }
   }
-  private async runTurn(s: IssueSessionRow, active: Active, prompt: string, previousDecision?: ApprovalRequestRow, trigger: TurnTrigger = 'request'): Promise<SessionInboxRow[] | ColdHold | undefined> {
+  private async runTurn(s: IssueSessionRow, active: Active, prompt: string, previousDecision?: ApprovalRequestRow, explicitPlan = false): Promise<SessionInboxRow[] | ColdHold | undefined> {
     const channel = this.channel(s);
     const drainInbox = () => this.drainInbox(s.id, active);
     const host = new EphemeralSandbox(this.config, this.repo, this.gitlab);
@@ -250,11 +232,10 @@ export class SessionOrchestrator extends TurnRuntime {
         return;
       }
       const unified = !profile?.sandboxScope?.agentDir;
-      if (unified && trigger === 'request') s.permissionMode = 'plan';
       const plan = s.permissionMode === 'plan';
       await this.state(s, plan ? 'PLANNING' : 'CODING', s.permissionMode);
       const note = await channel.createNote(
-        plan ? '正在分析需求…' : '正在执行已审批方案…',
+        plan ? '正在分析需求…' : '正在处理工单…',
       );
       const resume = !!s.agentSessionId && s.lastMessageSeq > 0;
       s.agentSessionId ??= randomUUID();
@@ -275,35 +256,34 @@ export class SessionOrchestrator extends TurnRuntime {
       let submittedPlan: string | undefined;
       const turnTools = this.watchEngine ? createWatchTools(this.watchEngine) : [];
       if (closeTool) turnTools.push(closeTool);
-      if (!effectivePlan && this.gitlab.createIssue && this.gitlab.findFollowupIssue) {
+      if (this.gitlab.api && this.gitlab.apiScope) {
         const { gitlab, repo } = this;
-        let issued = false;
-        turnTools.push(defineExtensionTool({
-          name: 'detent_create_hub_issue', policy: 'coding_auto', description: '为本工单派生一张后续 Hub 工单，返回链接。',
-          schema: { title: z.string().trim().min(1).max(200), description: z.string().trim().min(1).max(8000), label: z.string().trim().min(1).max(64).optional() },
-          execute: ({ title, description, label }) => host.serialize(async () => {
-            const { hubProjectId: hub, hubIssueIid: iid } = s;
-            const prefix = '<!-- detent:followup-from=';
-            const parent = await gitlab.getIssue(hub, iid);
-            if (parent.description?.includes(prefix) || gitlab.isBotUser?.(parent.author?.id)) throw Error('派生工单禁止再次派生');
-            if (issued) throw Error('本工单已派生后续工单');
-            const previous = await repo.getFollowupSession(s);
-            if (previous) throw Error('本工单已派生后续工单 #' + previous.hubIssueIid);
-            if (label && (/^detent::/i.test(label) || !(await loadHubAgents(gitlab, hub, this.config.gitlabHubDefaultBranch)).agents.some(a => a.label === label)))
-              throw Error('请选择当前 Hub 的有效 Agent 标签');
-            const marker = prefix + '#' + iid + ' -->';
-            description += '\n\n来源工单：#' + iid + '\n' + marker;
-            const existing = await gitlab.findFollowupIssue!(hub, marker);
-            controller.signal.throwIfAborted();
-            const created = existing ?? await gitlab.createIssue!(hub, { title, description, labels: label ? [label] : [] });
-            const child = await repo.getOrCreateSession(hub, created.iid, created.title);
-            if (child.status !== 'DONE' && await repo.enqueueSessionInbox({ sessionId: child.id, eventId: 'followup:' + s.id + ':' + created.iid,
-              sourceKind: 'system', senderUsername: gitlab.getBotIdentity?.()?.username, content: redactGitUrl(created.title + '\n' + created.description, this.secrets) }))
-              void this.wakeQueuedIssue(child).catch(error => logError('followup-wake', error, this.secrets));
-            issued = true;
-            return { issueIid: created.iid, webUrl: created.web_url, label: created.labels.find(l => l === label) ?? null };
-          }),
-        }));
+        const api = this.gitlab.api.bind(this.gitlab);
+        turnTools.push(createGitLabApiTool({ api, apiScope: this.gitlab.apiScope.bind(gitlab) }, () => active.speakerIds ?? [], input => host.serialize(async () => {
+          const { hubProjectId: hub, hubIssueIid: iid } = s;
+          const { title } = input;
+          let { description } = input;
+          const labels = input.labels?.split(',').map(l => l.trim()).filter(Boolean) ?? [];
+          const prefix = '<!-- detent:followup-from=';
+          const parent = await gitlab.getIssue(hub, iid);
+          if (parent.description?.includes(prefix) || gitlab.isBotUser?.(parent.author?.id)) throw Error('派生工单禁止再次派生');
+          const previous = await repo.getFollowupSession(s);
+          if (previous) throw Error('本工单已派生后续工单 #' + previous.hubIssueIid);
+          const agents = (await loadHubAgents(gitlab, hub, this.config.gitlabHubDefaultBranch)).agents;
+          if (labels.some(label => /^detent::/i.test(label) || !agents.some(a => a.label === label)))
+            throw Error('请选择当前 Hub 的有效 Agent 标签');
+          const marker = prefix + '#' + iid + ' -->';
+          description += '\n\n来源工单：#' + iid + '\n' + marker;
+          const existing = await gitlab.findFollowupIssue?.(hub, marker);
+          controller.signal.throwIfAborted();
+          const created = existing ?? z.object({ iid: z.number(), title: z.string(), description: z.string(), web_url: z.string(), labels: z.array(z.string()) }).parse(
+            await api('POST', '/api/v4/projects/' + hub + '/issues', { title, description, labels: labels.join(',') }));
+          const child = await repo.getOrCreateSession(hub, created.iid, created.title);
+          if (child.status !== 'DONE' && await repo.enqueueSessionInbox({ sessionId: child.id, eventId: 'followup:' + s.id + ':' + created.iid,
+            sourceKind: 'system', senderUsername: gitlab.getBotIdentity?.()?.username, content: redactGitUrl(created.title + '\n' + created.description, this.secrets) }))
+            void this.wakeQueuedIssue(child).catch(error => logError('followup-wake', error, this.secrets));
+          return created;
+        }), this.config.detentPublicUrl));
       }
       if (plan && !profile?.readonly) turnTools.push(defineExtensionTool({
         name: 'detent_submit_plan', policy: 'readonly', description: '提交本轮实施方案供 GitLab 用户审批。',
@@ -314,7 +294,10 @@ export class SessionOrchestrator extends TurnRuntime {
         },
       }));
       const gate = new PermissionGate({
-        capabilities, watchEngine: this.watchEngine,
+        capabilities, decisionClient: this.extensions.decisionClient,
+        speakerAuthorized: () => this.speakerAuthorized(active, this.gitlab, s.hubProjectId),
+        getProject: project => this.gitlab.getProject(project),
+        watchEngine: this.watchEngine,
         extensionTools: [...(this.extensions.tools ?? []), ...turnTools],
         profile: profile?.enabledExtensionTools
           ? { ...profile, enabledExtensionTools: [...profile.enabledExtensionTools, ...turnTools.map(tool => tool.name)] }
@@ -358,7 +341,7 @@ export class SessionOrchestrator extends TurnRuntime {
             if (!current?.canBotMergeMr || current.readonly || current.blockedMessage) return { ok: false, reason: '当前流程已撤销 Bot 合并授权' };
             return current.canBotMergeMr(params);
           })),
-          drainInbox,
+          drainInbox: () => this.drainInbox(s.id, active, undefined, true),
           progress: (step) => streamer!.push(step),
           appendText: (delta) => streamer!.appendText(delta),
         });
@@ -368,10 +351,10 @@ export class SessionOrchestrator extends TurnRuntime {
       controller.signal.throwIfAborted();
       await host.checkpoint(sandbox, s.id);
       controller.signal.throwIfAborted();
-      let pending = await drainInbox();
+      const pending = await drainInbox();
       if (pending.length) {
         await streamer.flush(result);
-      } else if (plan && (submittedPlan || trigger === 'plan' || (!unified && !profile?.readonly && !closeRequested))) {
+      } else if (plan && (submittedPlan || explicitPlan || (!unified && !profile?.readonly && !closeRequested))) {
         const approval = await this.repo.createApprovalRequest(s.id, 'PLAN', 'Plan', {});
         await reportExpiredApprovals(this.repo, s, approval.replacedIds, channel, this.extensions.hooks?.onApprovalResolved, this.secrets);
         await this.repo.updateApprovalNoteId(approval.id, note.id);
@@ -391,17 +374,7 @@ export class SessionOrchestrator extends TurnRuntime {
         await this.state(s, 'DONE');
       } else {
         await streamer.flush(result);
-        if (unified && s.permissionMode === 'default') {
-          const [pendingWatches, currentMrs] = await Promise.all([
-            this.repo.listSessionWatches(s.id, true), this.repo.listSessionMergeRequests(s.id),
-          ]);
-          if (!pendingWatches.length && !currentMrs.some(mr => mr.mrState === 'opened')) {
-            // A watch may have resolved and written its continuation during the final note update.
-            pending = await drainInbox();
-            if (!pending.length) s.permissionMode = 'plan';
-          }
-        }
-        await this.state(s, 'IDLE', unified ? s.permissionMode : undefined);
+        await this.state(s, 'IDLE');
       }
       if (s.recoveryAttempts) {
         await this.repo.updateSessionState(s.id, { recoveryAttempts: 0 });
@@ -463,7 +436,7 @@ export class SessionOrchestrator extends TurnRuntime {
       await this.gitlab.createIssueNote(project, iid, redactGitUrl([
         '### 可用能力',
         menu.length === 0 ? '当前工作区尚未登记能力。' : ['| 能力场景 | 触发方式 / 标签 | 状态 |', '| :--- | :--- | :--- |', ...menu].join('\n'),
-        '`/status` 查看进度 · `/plan` 拟定方案',
+        '`/status` 查看进度 · `/plan` 拟定方案 · `/mode ask|auto|turbo` 切换外部操作审批模式',
         '新建工单时可在 GitLab 的模板菜单直接选择对应场景，按提示填写需求。',
         '审批卡上点 👍 批准或 👎 拒绝 · `/abort` 中止 · `/reset` 重置会话',
       ].join('\n\n'), this.secrets));
@@ -471,6 +444,23 @@ export class SessionOrchestrator extends TurnRuntime {
     }
     const s = await this.repo.getSessionByIssue(project, iid);
     if (!s) return;
+    if (intent.type === 'MODE' && intent.approvalMode) {
+      const mode = intent.approvalMode;
+      const base = Math.max(30, this.config.gitlabMinAccessLevel);
+      if (!await this.gitlab.hasApprovalPermission(project, intent.userId, base)) return;
+      if (mode === 'turbo' && !await this.gitlab.hasApprovalPermission(project, intent.userId, 40)) {
+        const users = await loadHubUsers(this.gitlab, project, this.config.gitlabHubDefaultBranch);
+        if (!hasHubUserRole(users.directory, intent.username, 'prod_approver')) {
+          await this.channel(s).createNote('切换 turbo 需要 Maintainer 权限或生产审批人角色。');
+          return;
+        }
+      }
+      await this.withLease(s, async () => {
+        await this.repo.updateSessionState(s.id, { approvalMode: mode });
+        await this.channel(s).createNote('本会话的外部操作审批模式已切换为 `' + mode + '`。');
+      });
+      return;
+    }
     if (intent.type === 'STATUS') {
       if (await this.gitlab.hasApprovalPermission(project, intent.userId)) await this.replyStatus(s);
       return;
@@ -583,7 +573,7 @@ export class SessionOrchestrator extends TurnRuntime {
         catch (error) { logError('approval-rejection-note', error, this.secrets); }
         prompt += '\n告知用户：' + tool.rejectionMessage;
       }
-      await this.run(session, active, prompt, decision, 'continuation');
+      await this.run(session, active, prompt, decision);
     }, tool?.directExecuteOnApproval ? (session, active, decision) => this.executeApprovedTool(session, active, decision, intent) : undefined, held);
   }
   private async executeApprovedTool(s: IssueSessionRow, active: Active, decision: ApprovalRequestRow, intent: ParsedUserIntent) {
@@ -595,7 +585,7 @@ export class SessionOrchestrator extends TurnRuntime {
       const profile = await this.resolveTurnProfile(s, capabilities, { purpose: 'turn' });
       const matches = this.registeredTools(capabilities).filter(tool => tool.name === toolName);
       const tool = matches[0];
-      if (matches.length !== 1 || !tool.directExecuteOnApproval || tool.policy !== 'always_approve' ||
+      if (matches.length !== 1 || !tool.directExecuteOnApproval || (tool.policy !== 'always_approve' && tool.policy !== 'by_input') ||
           profile?.blockedMessage || profile?.readonly || !profile?.enabledExtensionTools?.includes(toolName) ||
           s.permissionMode !== 'default') throw Error('该操作已不在当前流程的授权范围内。');
       const authorized = profile.canApprove
@@ -604,7 +594,7 @@ export class SessionOrchestrator extends TurnRuntime {
       if (!authorized) throw Error('当前审批权限已变更，请重新申请审批。');
       const parsed = z.object(tool.schema).safeParse(toolInput);
       if (!parsed.success) throw Error('原审批参数与当前工具定义不符，请重新申请审批。');
-      const ctx = { session: s, repo: this.repo, workspaceRoot: '', permissionMode: s.permissionMode, workflow: profile.workflow,
+      const ctx = { signal: active.controller.signal, session: s, repo: this.repo, workspaceRoot: '', permissionMode: s.permissionMode, workflow: profile.workflow,
         approvalId: decision.id, approvedBy: intent.username, profileName: profile.name };
       const checked = await tool.guard?.(parsed.data, ctx);
       if (checked && !checked.ok) throw Error(checked.reason);
@@ -634,12 +624,13 @@ export class SessionOrchestrator extends TurnRuntime {
       await channel.createNote(formatUserError(error, this.secrets));
       return;
     }
-    await this.run(s, active, continuation, undefined, 'continuation');
+    await this.run(s, active, continuation);
   }
   private async handleSessionCommand(s: IssueSessionRow, intent: ParsedUserIntent) {
     if (intent.type === 'ABORT' || intent.type === 'RESET') await this.stop(s);
     await this.withLease(s, async (session, active) => {
       active.speaker = intent.username;
+      active.speakerIds = [intent.userId];
       const reset = intent.type === 'RESET';
       const abort = intent.type === 'ABORT';
       const channel = this.channel(session);
@@ -656,7 +647,7 @@ export class SessionOrchestrator extends TurnRuntime {
       }
       if (intent.type === 'PLAN' || session.status === 'WAITING_PLAN') session.permissionMode = 'plan';
       await this.run(session, active, intent.comment || (session.resetAt ? '请根据重置后的指令继续。' : session.issueTitle),
-        undefined, intent.type === 'PLAN' ? 'plan' : 'request');
+        undefined, intent.type === 'PLAN');
     });
   }
 }

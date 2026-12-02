@@ -153,8 +153,9 @@ export class InMemoryDetentRepository implements DetentRepository {
       hubIssueIid: iid,
       issueTitle: title,
       sessionKind, recoveryAttempts: 0, lastFailedPipelineId: null, autoFixAttempts: 0,
-      status: sessionKind === 'issue' ? 'PLANNING' : 'CODING',
-      permissionMode: sessionKind === 'issue' ? 'plan' : 'default',
+      status: 'CODING',
+      permissionMode: 'default',
+      approvalMode: 'auto',
       agentSessionId: null,
       lastMessageSeq: 0,
       activeNoteId: null,
@@ -226,8 +227,8 @@ export class InMemoryDetentRepository implements DetentRepository {
     Object.assign(this.sessions.get(id)!, {
       lastMessageSeq: 0,
       agentSessionId: null, resetAt: new Date(),
-      permissionMode: this.sessions.get(id)!.sessionKind === 'mr' ? 'default' : 'plan',
-      status: this.sessions.get(id)!.sessionKind === 'mr' ? 'CODING' : 'PLANNING',
+      permissionMode: 'default',
+      status: 'CODING',
       updatedAt: new Date(),
     });
   }
@@ -381,7 +382,11 @@ export class InMemoryDetentRepository implements DetentRepository {
     for (const a of pending) Object.assign(a, { status: 'EXPIRED', decidedBy: 'detent', decisionComment: reason, decidedAt: new Date() });
     return pending.map(a => a.id);
   }
-  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>) {
+  async recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: string) {
+    const row = await this.createApprovalRequest(id, 'TOOL_USE', tool, input, 'detent:' + mode);
+    return row.id;
+  }
+  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>, autoApprover?: string) {
     const a: ApprovalRequestRow = {
       id: randomUUID(),
       sessionId: id,
@@ -389,13 +394,13 @@ export class InMemoryDetentRepository implements DetentRepository {
       toolName: tool,
       toolInput: structuredClone(input),
       gitlabNoteId: null,
-      status: 'PENDING',
-      decidedBy: null,
+      status: autoApprover ? 'APPROVED' : 'PENDING',
+      decidedBy: autoApprover ?? null,
       decisionComment: null,
       createdAt: new Date(),
-      decidedAt: null,
+      decidedAt: autoApprover ? new Date() : null,
     };
-    const replacedIds = this.expirePending(id, '已被新审批替代');
+    const replacedIds = autoApprover ? [] : this.expirePending(id, '已被新审批替代');
     this.approvals.set(a.id, a);
     return { ...structuredClone(a), replacedIds };
   }

@@ -1,4 +1,8 @@
-import { expect, it, vi } from 'vitest';
+import { createGitLabApiTool } from '../src/workspace/gitlab-api-tool.js';
+import { mkdtemp, mkdir, realpath, rm, symlink } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { PermissionGate, ColdHold } from '../src/agent/permission-gate.js';
 import { createDetentApp, GitLabClient, loadConfig, SessionBusy } from '../src/index.js';
 import * as mysql from '../src/db/mysql.js';
@@ -6,7 +10,7 @@ import { input, setup, toolId } from './extension-fixture.js';
 
 it.each([
   ['plan', 'readonly', true], ['default', 'readonly', true],
-  ['plan', 'coding_auto', false], ['default', 'coding_auto', true],
+  ['plan', 'coding_auto', false],
   ['plan', 'always_approve', false],
 ] as const)('enforces %s / %s at invocation', async (mode, policy, allowed) => {
   const { gate, execute, ctx, guard } = await setup(mode, policy);
@@ -151,4 +155,92 @@ it('starts the extension after schema and identity initialization and awaits its
     identity.mockRestore();
   }
   expect(events.at(-1)).toBe('stopped');
+});
+
+it.each([
+  ['ask', 'safe_reversible', 1, 0, false],
+  ['turbo', 'needs_human', 0, 3, true],
+  ['auto', 'safe_reversible', 0.9, 1.2, true],
+  ['auto', 'safe_reversible', 0.89, 1.2, false],
+  ['auto', 'safe_reversible', 1, 1.21, false],
+  ['auto', 'destructive', 1, 0, false],
+  ['auto', 'timeout', 1, 0, false],
+] as const)('routes %s writes with verdict %s / %s / %s', async (mode, choice, noul, score, allow) => {
+  const { ctx, execute } = await setup('default', 'always_approve');
+  ctx.session.approvalMode = mode;
+  const decide = vi.fn(async () => {
+    if (choice === 'timeout') throw Error('decision timed out');
+    return { risk_class: { type: 'choice' as const, choice }, safe_to_auto_approve: { type: 'noul' as const, noul },
+      impact: { type: 'score' as const, score } };
+  });
+  const gate = new PermissionGate({ ...ctx, speakerAuthorized: true, decisionClient: { provider: 'custom', threshold: 0.9, decide } });
+  const pending = allow ? await ctx.repo.createApprovalRequest(ctx.session.id, 'ASK_USER', 'AskUserQuestion', {}) : undefined;
+  const call = gate.invokeExtension(toolId, input);
+  if (allow) {
+    await expect(call).resolves.toBe('SAMPLE');
+    expect((await ctx.repo.getLatestPendingApproval(ctx.session.id))?.id).toBe(pending!.id);
+    const audit = await ctx.repo.getLatestApproval(ctx.session.id);
+    expect(audit).toMatchObject({ status: 'APPROVED', decidedBy: 'detent:' + mode, gitlabNoteId: null });
+    expect(execute.mock.calls[0]).toContainEqual(expect.objectContaining({ approvalId: audit!.id }));
+  } else {
+    await expect(call).rejects.toBeInstanceOf(ColdHold);
+    expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolName: 'example', gitlabNoteId: 20 });
+    expect(execute).not.toHaveBeenCalled();
+  }
+  expect(decide).toHaveBeenCalledTimes(mode === 'auto' ? 1 : 0);
+});
+
+it.each(['speaker', 'environment', 'capability', 'workflow', 'governance'] as const)(
+  'keeps %s protected even in turbo', async pin => {
+    const { ctx, execute } = await setup('default', 'coding_auto');
+    ctx.session.approvalMode = 'turbo';
+    const workspaceRoot = await realpath(await mkdtemp(path.join(tmpdir(), 'detent-protected-')));
+    onTestFinished(() => rm(workspaceRoot, { recursive: true, force: true }));
+    if (pin === 'governance') {
+      await mkdir(path.join(workspaceRoot, 'workflows'));
+      await symlink('workflows', path.join(workspaceRoot, 'alias'));
+    }
+    const gate = new PermissionGate({ ...ctx, workspaceRoot, speakerAuthorized: pin !== 'speaker',
+      ...(pin === 'workflow' && { profile: { workflow: { approverTier: 'prod' } } }),
+      ...(pin === 'capability' && { extensionTools: [], capabilities: [{ enabled: true, name: 'target', approverTier: 'prod', tools: ctx.extensionTools }] }),
+    });
+    await expect(gate.invokeExtension(toolId, { ...input, environment: pin === 'environment' ? 'prod' : 'dev',
+      ...(pin === 'governance' && { file_path: path.join(workspaceRoot, 'alias', 'mr.json') }) })).rejects.toBeInstanceOf(ColdHold);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+it.each(['limit', 'failures'])('requires a human after exhausting the turn %s', async scenario => {
+  const { ctx, execute } = await setup('default', 'coding_auto');
+  ctx.session.approvalMode = 'turbo';
+  const gate = new PermissionGate({ ...ctx, config: { ...ctx.config, autoWriteLimit: scenario === 'limit' ? 2 : 6 }, speakerAuthorized: true });
+  if (scenario === 'limit') {
+    await Promise.all([gate.invokeExtension(toolId, input), gate.invokeExtension(toolId, input)]);
+  } else {
+    execute.mockRejectedValue(Error('target unavailable'));
+    for (let i = 0; i < 3; i++) await expect(gate.invokeExtension(toolId, input)).rejects.toThrow('target unavailable');
+  }
+  await expect(gate.invokeExtension('mcp__detent__other', input)).rejects.toBeInstanceOf(ColdHold);
+  expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolName: 'other' });
+});
+
+it('routes GitLab reads, ordinary collaboration and administrative writes through the same turbo gate', async () => {
+  const { ctx } = await setup('default', 'always_approve');
+  ctx.session.approvalMode = 'turbo';
+  const client = new GitLabClient(ctx.config, async (_url, init) => Response.json({ method: init?.method }));
+  vi.spyOn(client, 'hasApprovalPermission').mockImplementation(async project => project !== 99);
+  const api = createGitLabApiTool(client, () => [42], async () => { throw Error('unexpected Hub issue'); });
+  const gate = () => new PermissionGate({ ...ctx, controller: new AbortController(), speakerAuthorized: true, extensionTools: [api] });
+  const invoke = (input: Record<string, unknown>) => gate().invokeExtension('mcp__detent__detent_gitlab_api', input);
+  ctx.session.permissionMode = 'plan';
+  expect(await invoke({ method: 'GET', path: '/api/v4/projects/1' })).toEqual({ method: 'GET' });
+  await expect(invoke({ method: 'GET', path: '/api/v4/projects/99/issues' })).rejects.toThrow('访问权限');
+  const note = { method: 'POST', path: '/api/v4/projects/2/issues/1/notes', body: { body: 'reviewed' } };
+  await expect(invoke(note)).rejects.toThrow('detent_submit_plan');
+  ctx.session.permissionMode = 'default';
+  await expect(invoke({ method: 'DELETE', path: '/api/v4/projects/1/issues/42' })).rejects.toThrow('轮末验收');
+  expect(await invoke(note)).toEqual({ method: 'POST' });
+  for (const suffix of ['hooks', 'members', 'deploy_keys', 'access_tokens', 'repository/commits', 'merge_requests/1/merge']) {
+    await expect(invoke({ method: 'PUT', path: '/api/v4/projects/1/' + suffix, body: {} })).rejects.toBeInstanceOf(ColdHold);
+    expect(await ctx.repo.getLatestApproval(ctx.session.id)).toMatchObject({ status: 'PENDING' });
+  }
 });

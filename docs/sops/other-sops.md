@@ -75,22 +75,22 @@ flowchart TD
 ### What It Provides
 Self-service GitLab repository onboarding so teams can connect new projects or entire GitLab groups to Detent without manual webhook setup:
 1. Audits Bot access levels (`Maintainer >= 40` required to manage webhooks) and missing webhook events across a project or group.
-2. Creates missing repositories (`detent_create_project`) or configures all 5 required webhooks (`note`, `emoji`, `merge_requests`, `pipeline`, `deployment`) via `detent_onboard_project` after **production approver** confirmation.
+2. Creates missing repositories (POST projects) or configures the managed webhook with Issue, note, emoji, MR, pipeline, deployment and tag events via `detent_gitlab_api` after **production approver** confirmation.
 
 ### How It Works
 
 ```mermaid
 flowchart LR
-    Open(["Hub Issue\nlabel: agent::onboarding\napprover_tier: prod"]) --> Check["detent_check_project_onboarding()\nInspect Bot access & existing hooks"]
+    Open(["Hub Issue\nlabel: agent::onboarding\napprover_tier: prod"]) --> Check["GitLab API GET\nInspect Bot access & existing hooks"]
     Check --> Perm{"Bot has Maintainer (40)\non all targets?"}
     Perm -->|"No"| AskGrant["Stop & list exact projects\nPrompt user to grant @bot Maintainer"]
     Perm -->|"Yes"| Plan["detent_submit_plan()\n👍 Plan Approved"]
-    Plan --> Apply["detent_onboard_project() or\ndetent_create_project()\nPost Prod Approval Card"]
+    Plan --> Apply["GitLab API POST or PUT\nPost Prod Approval Card"]
     Apply -->|"Prod Approver 👍\nDirect-Execute (resume)"| Setup["Create Repo / Upsert Webhook\n(5 events + GITLAB_WEBHOOK_SECRET)"]
     Setup --> Done["Verify results -> detent_close_issue()"]
 ```
 
-- **Key Files**: [`examples/hub-workspace/agents/onboarding/AGENT.md`](../../examples/hub-workspace/agents/onboarding/AGENT.md), [`packages/core/src/workspace/onboarding-tools.ts`](../../packages/core/src/workspace/onboarding-tools.ts).
+- **Key Files**: [`examples/hub-workspace/agents/onboarding/AGENT.md`](../../examples/hub-workspace/agents/onboarding/AGENT.md), [`packages/core/src/gitlab/client.ts`](../../packages/core/src/gitlab/client.ts).
 - **How to Customize**: Enabled automatically when `DETENT_PUBLIC_URL` and `GITLAB_WEBHOOK_SECRET` are set. Edit Hub `agents/onboarding/AGENT.md` to enforce naming rules or group restrictions.
 
 ---

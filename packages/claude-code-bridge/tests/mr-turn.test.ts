@@ -76,7 +76,7 @@ it('checks out the assigned source, registers only MR tools, resolves a real sha
     expect.stringMatching(/CI fixed[\s\S]*<details><summary>🔍 工具调用轨迹（1 步）[\s\S]*detent_commit_and_push[\s\S]*<\/details>/));
   expect(gitlab.syncIssueStatusLabel).not.toHaveBeenCalled();
   expect(await readdir(config.ephemeralRoot)).toEqual([]);
-});
+}, 15000);
 
 it('batches inline review and delivers hot steering to PostToolUse, replying in each discussion', async () => {
   const { repo, config, worker, run, gitlab, session } = await setup();

@@ -184,7 +184,7 @@ export function resolveHubAgentCapabilities(agent: HubAgent, agents: readonly Hu
   const selected = new Set([...agent.requires, ...agent.uses]);
   const allEnabled = agent.uses.includes('*');
   const tools = capabilities.filter(pack => pack.enabled && (allEnabled || selected.has(normalize(pack.name)))).flatMap(pack => pack.tools);
-  const enabled = tools.filter(tool => agent.mode !== 'readonly' || tool.policy === 'readonly');
+  const enabled = tools.filter(tool => agent.mode !== 'readonly' || tool.policy === 'readonly' || tool.policy === 'by_input');
   return { kind: 'matched', agent, enabledToolNames: [...new Set(enabled.map(tool => tool.name))] };
 }
 

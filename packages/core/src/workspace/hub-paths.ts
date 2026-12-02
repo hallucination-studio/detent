@@ -4,7 +4,9 @@ export function isHubPathSegment(value: string) {
   return /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(value);
 }
 
+export const hubGovernancePaths = ['AGENT.md', 'agents', 'skills', 'events.json', 'capabilities.json', 'users.json', 'workflows'];
+const governanceNames = new Set(hubGovernancePaths.map(name => name.toLowerCase()));
+
 export function isHubScopePath(relativePath: string) {
-  return ['agent.md', 'agents', 'skills', 'events.json', 'capabilities.json', 'users.json', 'workflows']
-    .includes(relativePath.toLowerCase().split(path.sep, 1)[0]);
+  return governanceNames.has(relativePath.toLowerCase().split(path.sep, 1)[0]);
 }

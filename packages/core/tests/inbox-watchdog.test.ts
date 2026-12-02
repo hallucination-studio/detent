@@ -105,7 +105,7 @@ it('revises a plan when a comment arrives during publication of its approval car
       firstCard = (await repo.getLatestPendingApproval(session.id))!.id;
       await other.handleUserIntent(1, 5, { type: 'PROMPT', comment: 'add tests', username: 'dev', userId: 7 }, 'late');
     });
-    await pod.resumeSession(session.id, 'initial');
+    await pod.resumeSession(session.id, 'initial', { permissionMode: 'plan' });
     expect(run.mock.calls.map(([t]) => t.prompt)).toEqual(['initial', '@dev: add tests']);
     expect((await repo.getApproval(firstCard!))?.status).toBe('EXPIRED');
     expect((await repo.getLatestPendingApproval(session.id))?.id).not.toBe(firstCard);
@@ -208,7 +208,7 @@ it('deduplicates system callbacks and preserves the stored mode for system-only 
     await repo.enqueueSessionInbox({ sessionId: s.id, eventId: 'human', sourceKind: 'note', senderUsername: 'dev', content: 'new request' });
     await repo.updateSessionState(s.id, { status: 'IDLE' });
     await pod.wakeSession(s, 'inbox');
-    expect(turns.at(-1)).toEqual(['@detent: queued\n\n@dev: new request', 'plan']);
+    expect(turns.at(-1)).toEqual(['@detent: queued\n\n@dev: new request', 'default']);
     await repo.updateSessionState(s.id, { status: 'DONE' });
     expect(await pod.deliverSystemEvent(s.id, 'job/4', 'ignored')).toBe(false);
     expect(await repo.drainSessionInbox(s.id)).toEqual([]);

@@ -28,8 +28,8 @@ export async function initMySqlSchema(pool: Pool) {
   const tables = [
     `issue_sessions (id CHAR(36) PRIMARY KEY, hub_project_id BIGINT NOT NULL, hub_issue_iid BIGINT NOT NULL,
       issue_title VARCHAR(512) NOT NULL, reset_at DATETIME(3), agent_session_id VARCHAR(128), last_message_seq INT NOT NULL DEFAULT 0,
-      status VARCHAR(32) NOT NULL DEFAULT 'PLANNING',
-      permission_mode VARCHAR(32) NOT NULL DEFAULT 'plan', active_note_id BIGINT,
+      status VARCHAR(32) NOT NULL DEFAULT 'CODING',
+      permission_mode VARCHAR(32) NOT NULL DEFAULT 'default', approval_mode VARCHAR(16) NOT NULL DEFAULT 'auto', active_note_id BIGINT,
       stop_requested BOOLEAN NOT NULL DEFAULT FALSE, locked_by_pod VARCHAR(192), lock_expires_at DATETIME(3), ${timestamps}, ${controlColumns.join(', ')}, ${sessionKey})`,
     `mr_workflow_runs (id CHAR(36) PRIMARY KEY, target_project_id BIGINT NOT NULL, mr_iid BIGINT NOT NULL,
       head_sha VARCHAR(64) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'PENDING', auto_merge_override VARCHAR(16),
@@ -94,7 +94,11 @@ export async function initMySqlSchema(pool: Pool) {
       if (!current.length) throw error;
     }
   }
-  for (const [table, column, type] of [['issue_sessions', 'reset_at', 'DATETIME(3)'], ['session_inbox', 'sender_id', 'BIGINT']]) {
+  for (const [table, column, type] of [
+    ['issue_sessions', 'approval_mode', "VARCHAR(16) NOT NULL DEFAULT 'auto'"],
+    ['issue_sessions', 'reset_at', 'DATETIME(3)'],
+    ['session_inbox', 'sender_id', 'BIGINT'],
+  ]) {
     const [existing] = await pool.query<RowDataPacket[]>('SHOW COLUMNS FROM ?? WHERE Field=?', [table, column]);
     if (existing.length) continue;
     try {

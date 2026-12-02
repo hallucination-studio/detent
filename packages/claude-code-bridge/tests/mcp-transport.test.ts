@@ -1,6 +1,7 @@
+import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -96,9 +97,10 @@ it('runs a tool past 30 seconds through the real Claude CLI with one correlated,
 }, 60_000);
 
 it('runs local Bash within a coding turn and returns a sandbox denial without suspending the CLI', async () => {
-  const root = await realpath(await mkdtemp(join(tmpdir(), 'detent-sdk-bash-')));
-  onTestFinished(() => rm(root, { recursive: true, force: true }));
-  const commands = ['sh check.sh', 'cd projects/app && git status && git remote -v', 'cat check.sh && cat health.txt', 'cat ../outside'];
+  const turns = await realpath(await mkdtemp(join(tmpdir(), 'detent-sdk-bash-')));
+  onTestFinished(() => rm(turns, { recursive: true, force: true }));
+  const root = join(turns, 'turn-a');
+  const commands = ['sh build.sh', 'sh change-policy.sh', 'sh create-policy.sh', 'sh write-outside.sh', 'sh read-sibling.sh', 'sh edit-metadata.sh', 'sh edit-mcp.sh', 'sh add-agent.sh'];
   const results: { content: unknown; is_error?: boolean }[] = [];
   let index = 0;
   const baseUrl = await localModel(messages => {
@@ -121,20 +123,48 @@ it('runs local Bash within a coding turn and returns a sandbox denial without su
   await mkdir(project, { recursive: true });
   await mkdir(sandbox.agentHome);
   await git(['init', '-b', 'main'], project, root);
-  await writeFile(join(workspaceRoot, 'check.sh'), 'echo check-passed');
-  await writeFile(join(workspaceRoot, 'health.txt'), 'healthy');
+  await git(['read-tree', '--empty'], project, root);
+  await writeFile(join(project, '.mcp.json'), '{}');
+  const gitConfig = await readFile(join(project, '.git/config'), 'utf8');
+  await writeFile(join(workspaceRoot, 'AGENT.md'), 'policy');
+  await symlink('AGENT.md', join(workspaceRoot, 'policy-link'));
+  await writeFile(join(turns, 'sibling'), 'other turn');
   await writeFile(join(root, 'outside'), 'outside-marker');
+  for (const [name, script] of Object.entries({
+    'build.sh': `set -e
+if command -v brew >/dev/null; then brew --prefix >/dev/null; fi
+node -p "'compiled'" > projects/app/result`,
+    'change-policy.sh': 'printf overwritten > policy-link',
+    'create-policy.sh': 'printf injected > events.json',
+    'write-outside.sh': 'printf changed > ../outside',
+    'read-sibling.sh': 'cat ../../sibling',
+    'edit-metadata.sh': 'printf changed > projects/app/.git/config',
+    'edit-mcp.sh': 'printf changed > projects/app/.mcp.json',
+    'add-agent.sh': 'mkdir -p projects/app/.agent && touch projects/app/.agent/settings',
+  })) await writeFile(join(workspaceRoot, name), script);
   const controller = new AbortController();
   const gitlab = { ...await bareProjects(root), createIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn() };
   const gate = new PermissionGate({ repo, config, session, controller, workspaceRoot, gitlab, checkpoint: vi.fn() });
   await new ClaudeCodeRunner(config).run({ gate, session, sandbox, controller, resume: false,
     prompt: 'Check the workspace.', systemPrompt: '', progress: vi.fn(),
     tools: new WorkspaceTools(new EphemeralSandbox(config, repo, gitlab), sandbox, session.id) });
-  expect(results.slice(0, 3).map(result => !!result.is_error)).toEqual([false, false, false]);
-  for (const [i, output] of ['check-passed', 'On branch main', 'healthy'].entries())
-    expect(JSON.stringify(results[i].content)).toContain(output);
-  expect(results[3].is_error).toBe(true);
-  expect(JSON.stringify(results[3].content)).toContain('本地沙箱安全限制');
+  // Some CI containers prohibit user namespaces or mounting a private procfs.
+  const isolated = process.platform !== 'linux' || spawnSync('bwrap', [
+    '--unshare-user', '--unshare-pid', '--ro-bind', '/', '/', '--proc', '/proc', '--', '/bin/true',
+  ]).status === 0;
+  if (isolated) {
+    expect(results.map(result => !!result.is_error), JSON.stringify(results)).toEqual(commands.map((_, i) => i !== 0));
+    expect(await readFile(join(project, 'result'), 'utf8')).toBe('compiled\n');
+  } else {
+    expect(results.every(result => result.is_error)).toBe(true);
+    expect(JSON.stringify(results[0].content)).toContain('bwrap');
+    await expect(readFile(join(project, 'result'))).rejects.toMatchObject({ code: 'ENOENT' });
+  }
+  expect(await readFile(join(project, '.git/config'), 'utf8')).toBe(gitConfig);
+  expect(await readFile(join(project, '.mcp.json'), 'utf8')).toBe('{}');
+  await expect(readFile(join(project, '.agent/settings'))).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(join(workspaceRoot, 'AGENT.md'), 'utf8')).toBe('policy');
+  expect(await readFile(join(root, 'outside'), 'utf8')).toBe('outside-marker');
   expect(gitlab.createIssueNote).not.toHaveBeenCalled();
 }, 20_000);
 

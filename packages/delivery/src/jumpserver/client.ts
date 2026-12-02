@@ -20,7 +20,7 @@ export interface JumpServerAsset {
   nodes?: string[]; labels?: string[]; platform?: string; comment?: string; isActive?: boolean;
 }
 export interface AssetQuery { search?: string; nodeId?: string; labels?: string[]; limit?: number }
-export interface ShellRequest { assetIds: string[]; commands: string[]; account?: string; signal?: AbortSignal }
+export interface ShellRequest { write?: boolean; assetIds: string[]; commands: string[]; account?: string; signal?: AbortSignal }
 export interface AnsibleJobRequest {
   account?: string;
   assetIds: string[];
@@ -423,22 +423,28 @@ export class HttpJumpServerClient implements JumpServerClient {
   }
 
   async runShell(request: ShellRequest): Promise<ReadonlyInspectResult> {
-    const auth = requireAuth(this.config.jumpserverReadonlyAuth, 'readonly');
-    const script = buildBatchShellScript(request.commands);
+    const auth = request.write ? requireAuth(this.config.jumpserverJobAuth, 'job') : requireAuth(this.config.jumpserverReadonlyAuth, 'readonly');
+    const script = request.write ? request.commands.map(cmd => '(\n' + cmd + '\n)').join(' &&\n') : buildBatchShellScript(request.commands);
     const { kokoHost, kokoPort, kokoHostKey } = this.config;
     if (kokoHost) {
       if (!request.assetIds.length) throw Error('必须指定目标资产');
-      const signal = request.signal ?? new AbortController().signal;
+      let signal = request.signal ?? new AbortController().signal;
+      if (request.write) signal = AbortSignal.any([signal, AbortSignal.timeout(this.config.jumpserverTimeoutMs)]);
+      const ids = [...new Set(request.assetIds)];
+      const issueToken = async (id: string) => {
+        const { alias } = await this.selectAccount(id, request.account, auth, signal);
+        return this.request(auth, connectionTokenPath, connectionToken, {
+          asset: id, account: alias, protocol: 'ssh', connect_method: 'ssh_client',
+        }, { signal, maxBytes: 65536 });
+      };
+      // A token validates live account authorization. Obtain the entire set before the first mutation.
+      const tokens = request.write ? new Map(await mapAssets(ids, async id => [id, await issueToken(id)] as const)) : undefined;
       const summary = new LogBuffer();
       let truncated = false;
-      const hosts = await mapAssets([...new Set(request.assetIds)], async id => {
+      const hosts = await mapAssets(ids, async id => {
         const assetId = this.redact(id);
-        const result = await execKoko(kokoHost, kokoPort, kokoHostKey, script, signal, async () => {
-          const { alias } = await this.selectAccount(id, request.account, auth, signal);
-          return this.request(auth, connectionTokenPath, connectionToken, {
-            asset: id, account: alias, protocol: 'ssh', connect_method: 'ssh_client',
-          }, { signal, maxBytes: 65536 });
-        }, (text, cut, secret) => redactDeliveryOutput(text, this.config, this.gitlab, cut, secret));
+        const result = await execKoko(kokoHost, kokoPort, kokoHostKey, script, signal, async () => tokens?.get(id) ?? issueToken(id),
+          (text, cut, secret) => redactDeliveryOutput(text, this.config, this.gitlab, cut, secret));
         const { output, truncated: cut, ...exit } = result;
         if (exit.error) console.error('[detent:jumpserver]', assetId, exit.error);
         summary.append(`[${assetId}] ${exit.error ?? 'exit 0'}\n${output}\n`);

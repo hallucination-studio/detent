@@ -53,13 +53,13 @@ flowchart TD
     HealthGate -->|"Pass & pre done"| WantProd{"User A requested\ncontinuing to prod?"}
 
     WantProd -->|"No (up to dev/pre)"| CloseRelease
-    WantProd -->|"Yes"| SpawnChild["detent_create_hub_issue()\nSpawn unique delivery::env-change Issue\nwith SHA + pre/E2E evidence + @prod-owner"]
+    WantProd -->|"Yes"| SpawnChild["POST Hub issues\nSpawn unique delivery::env-change Issue\nwith SHA + pre/E2E evidence + @prod-owner"]
     SpawnChild --> CloseRelease
 ```
 
 ### 2.2 Bot-Owned Non-Prod vs. Human-Owned Prod (100% Pipeline Reuse)
 
-Both non-prod (`@detent-bot`) and prod (`@sre-owner`) run through the **exact same approval card, emoji audit trail, and direct-execute engine**—there is no bypass path.
+Both environments use PermissionGate and the live asset guard. Eligible non-production jobs can run under the session approval mode. Production jobs require a human vote on the approval card.
 
 ```mermaid
 sequenceDiagram
@@ -73,15 +73,17 @@ sequenceDiagram
     Detent->>GitLab: Create pre config MR (!1, values-pre.yaml)
     Detent->>Detent: detent_merge_mr() verifies: session MR, no prod path (old/new), green CI
     Detent->>GitLab: Merge !1 with exact HEAD SHA -> receive merge_commit_sha
-    Detent->>GitLab: Post standard jms_job Approval Card (Note #119)
-    Detent->>Detent: ColdHold -> shouldAutoApproveAsBot() checks non-prod & live assets
-    Detent->>GitLab: Bot awards 👍 on Note #119 + writes "✅ Approved by @detent-bot"
-    Detent->>JMS: Direct-Execute (handoff): Submit jms_job(pre, merge_commit_sha)
+    Detent->>Detent: Evaluate session mode, speaker, environment and live assets
+    opt Human approval required
+        Detent->>GitLab: Publish job approval card
+        Dev->>GitLab: Approve job
+    end
+    Detent->>JMS: Submit jms_job(pre, merge_commit_sha) with approval ID
     JMS-->>Detent: DeliveryJobPoller detects SUCCESS -> wakes Issue #1
     Detent->>JMS: Verify live Pod image & HTTP health / run promotion_gate (E2E)
 
     Note over Dev,JMS: Phase 2: Handoff to Production (Strict Ticket Split)
-    Detent->>GitLab: detent_create_hub_issue(label="delivery::env-change", @e2e-sre)
+    Detent->>GitLab: POST Hub issues with labels=delivery::env-change
     Detent->>GitLab: Enqueue durable inbox wake (dedupe: followup:<parentId>:<iid>)
     Detent->>GitLab: Link Child Issue #2 back to Issue #1 & Close Issue #1
 
@@ -119,8 +121,8 @@ flowchart LR
 | **Environment Contract** | [`examples/hub-workspace/skills/env-topology/SKILL.md`](../../examples/hub-workspace/skills/env-topology/SKILL.md) | Single-environment change steps, `dev -> pre -> prod` matrix, `promotion_gate`, and predecessor rules. |
 | **Release & Pipeline Tools** | [`packages/core/src/workspace/release-tools.ts`](../../packages/core/src/workspace/release-tools.ts) | `detent_list_tags`, `detent_create_release` (`directExecuteOnApproval: 'resume'`), `detent_trigger_pipeline` (delegates default `watch: true` to `WatchEngine`). |
 | **Bot Merge Guard** | [`packages/core/src/workspace/mcp-tools.ts`](../../packages/core/src/workspace/mcp-tools.ts) + [`packages/delivery/src/agents/profiles.ts`](../../packages/delivery/src/agents/profiles.ts) | `detent_merge_mr` verifies session ownership, live MR state, `changes_count === diffs.length`, green pipeline, Bot-owned non-prod env, and regex-blocks any `prod`/`production` path in both `old_path` and `new_path`. |
-| **Bot Auto-Approve** | [`packages/core/src/orchestrator/session-orchestrator.ts`](../../packages/core/src/orchestrator/session-orchestrator.ts) | Intercepts `ColdHold` when `shouldAutoApproveAsBot` is true -> awards 👍 on original card -> runs `executeApprovedTool('handoff')`. |
-| **Follow-up Spawning & Anti-Loop** | [`packages/core/src/orchestrator/session-orchestrator.ts`](../../packages/core/src/orchestrator/session-orchestrator.ts) + [`packages/core/src/gitlab/client.ts`](../../packages/core/src/gitlab/client.ts) + [`packages/core/src/db/repository.ts`](../../packages/core/src/db/repository.ts) | `detent_create_hub_issue` is only exposed on non-child `delivery::release` sessions. Triple idempotency: DB `getFollowupSession` -> GitLab `findFollowupIssue` (marker + `isBotUser` check) -> durable `session_inbox` wake (`followup:<parentId>:<iid>`). |
+| **External write approval** | [`packages/core/src/agent/permission-gate.ts`](../../packages/core/src/agent/permission-gate.ts) | Applies ask, auto or turbo after checking guards. Production and designated human approvals stay pending until an authorized member votes. |
+| **Follow-up Spawning & Anti-Loop** | [`packages/core/src/orchestrator/session-orchestrator.ts`](../../packages/core/src/orchestrator/session-orchestrator.ts) + [`packages/core/src/gitlab/client.ts`](../../packages/core/src/gitlab/client.ts) + [`packages/core/src/db/repository.ts`](../../packages/core/src/db/repository.ts) | The GitLab API tool handles follow-up creation for coding Issue sessions. Triple idempotency: DB `getFollowupSession` -> GitLab `findFollowupIssue` (marker + `isBotUser` check) -> durable `session_inbox` wake (`followup:<parentId>:<iid>`). |
 
 ---
 

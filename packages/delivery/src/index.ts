@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { createAgentRunner } from '@detent/claude-code-bridge';
 import { releaseSettings, resolveJumpServerSettings } from './hub-config.js';
 import {
-  createDecisionClient, createDetentApp, createGitLabOnboardingCapability, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities, loadHubUsers,
-  type AppConfig, type DetentCapabilityPack, type DetentExtensions, type ReleaseGitLab, type OnboardingGitLab,
+  createDecisionClient, createDetentApp, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities, loadHubUsers,
+  type AppConfig, type DetentCapabilityPack, type DetentExtensions, type ReleaseGitLab,
 } from '@detent/core';
 import { createDeliveryTurnProfileResolver, deliveryAgentDescription } from './agents/profiles.js';
 import { MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus, type DeliveryAuditRepository } from './db/audit.js';
@@ -15,7 +15,7 @@ import { DeliveryJobPoller } from './jumpserver/job-poller.js';
 export { DeliveryJobPoller, createDeliveryTurnProfileResolver, MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus };
 export type { DeliveryAuditRepository, DeliveryExecutionRow } from './db/audit.js';
 export { loadDeliveryConfig, HttpJumpServerClient, createJumpServerTools };
-export { buildBatchShellScript, evaluateRemoteInspectCommand, validateShellCommands, validatePlaybookPath } from './jumpserver/guards.js';
+export { buildBatchShellScript, validatePlaybookPath } from './jumpserver/guards.js';
 export type { DeliveryConfig, JumpServerClient, DeliveryExecutionTracker };
 export type {
   JumpServerAuth, JumpServerNode, NodeQuery, JumpServerAsset, AssetQuery, ShellRequest, ReadonlyInspectResult, AnsibleJobRequest,
@@ -25,7 +25,7 @@ export type { DeliveryExecutionRecord } from './jumpserver/tools.js';
 
 export interface DeliveryOptions extends DetentExtensions {
   deliveryConfig?: DeliveryConfig;
-  gitlabClient?: ReleaseGitLab & (OnboardingGitLab | { getBotUser?: never });
+  gitlabClient?: ReleaseGitLab & Pick<GitLabClient, 'getMergeRequest'>;
   jumpserverClient?: JumpServerClient;
   executionTracker?: DeliveryExecutionTracker & Partial<DeliveryAuditRepository>;
 }
@@ -61,10 +61,6 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
     }
   }
   const api = gitlabClient ?? new GitLabClient(config);
-  const onboarding = createGitLabOnboardingCapability({
-    gitlab: api.getBotUser ? api : new GitLabClient(config),
-    publicUrl: config.detentPublicUrl, webhookSecret: config.gitlabWebhookSecret,
-  });
   const release: DetentCapabilityPack = deliveryConfig.enableReleaseTools
     ? {
         ...createGitLabReleaseCapability({ gitlab: api, blockFailedPipeline: deliveryConfig.blockFailedPipeline }),
@@ -73,12 +69,12 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
       }
     : { name: 'gitlab-release', enabled: false, setupHint: '服务端已禁用 gitlab-release（DELIVERY_ENABLE_RELEASE_TOOLS=false）', tools: [] };
   const jumpserver: DetentCapabilityPack = {
-    ...(client ? createJumpServerCapability('jumpserver', { client, config: deliveryConfig, tracker, decision, onTerminalResult, get botUsername() { return botUsername; } })
+    ...(client ? createJumpServerCapability('jumpserver', { gitlab: api, client, config: deliveryConfig, tracker, decision, onTerminalResult, get botUsername() { return botUsername; } })
       : { name: 'jumpserver', enabled: false, tools: [] }),
     setupHint: '请在 Hub capabilities.json 配置 jumpserver.base_url 和 auth，并在服务端提供 DETENT_SECRET_JMS_AK_ID 与 DETENT_SECRET_JMS_AK_SECRET',
   };
   const packs = new Map<string, DetentCapabilityPack>();
-  for (const pack of [release, jumpserver, onboarding, ...(extensions.capabilities ?? [])]) packs.set(pack.name.trim().toLowerCase(), pack);
+  for (const pack of [release, jumpserver, ...(extensions.capabilities ?? [])]) packs.set(pack.name.trim().toLowerCase(), pack);
   const capabilities = [...packs.values()];
   return createDetentApp(config, {
     describeAgent: deliveryAgentDescription, ...extensions, capabilities, decisionClient: decision,
@@ -94,7 +90,7 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
         if (entry.type === 'jumpserver') {
           const resolved = resolveJumpServerSettings(entry, ctx.config.secrets, deliveryConfig, { users, botUsername });
           dynamic.push('setupHint' in resolved ? { name, enabled: false, tools: [], setupHint: resolved.setupHint }
-            : createJumpServerCapability(name, { config: resolved.config, tracker, decision, onTerminalResult, defaultAccount: resolved.defaultAccount,
+            : createJumpServerCapability(name, { gitlab: api, config: resolved.config, tracker, decision, onTerminalResult, defaultAccount: resolved.defaultAccount,
               botUsername, client: httpClient(resolved.config) }));
         } else if (entry.type === 'gitlab-release') {
           const parsed = releaseSettings.safeParse(entry);

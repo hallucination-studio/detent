@@ -33,4 +33,4 @@ MR 合并后按 `env-topology` 提交 `jms_job(environment=..., command=...)`，
 helm upgrade --install <release> . -f values-<env>.yaml -n <namespace> --create-namespace --atomic --wait --timeout 5m && helm status <release> -n <namespace>
 ```
 
-提交后结束本轮。回调的发布状态和就绪证据满足验收条件时直接汇报，证据不足或生产验收另有要求时用 `jms_shell` 补检。
+提交后结束本轮。回调的发布状态和就绪证据满足验收条件时直接汇报，证据不足或生产验收另有要求时用 `jms_exec` 补检。

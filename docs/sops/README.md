@@ -30,7 +30,7 @@ flowchart TD
 
     subgraph Delivery["@detent/delivery (Governed Delivery Pack)"]
         Profile["TurnProfile Policy\n(Per-Env Owners + Prod Fail-Closed)"]
-        JMS["JumpServer Tools\n(jms_list_* / jms_shell / jms_job)"]
+        JMS["JumpServer Tools\n(jms_list_* / jms_exec / jms_job)"]
         Poller["DeliveryJobPoller\n(Async Job Callback + Audit)"]
         MRHook["MR Merge Webhook\n(Record SHA + Auto-Resume Issue)"]
     end
@@ -63,7 +63,7 @@ flowchart TD
 | :--- | :--- | :--- | :--- | :--- |
 | **Service Release** | `delivery::release` | Developer (User A), `@detent-bot` (non-prod) | Lock 40-char SHA, Tag/Release (or reuse), `dev` -> `pre` deploy, `promotion_gate` (E2E), auto-spawn `prod` follow-up Issue | [Service Release](./release.md) |
 | **Environment Change & Promotion** | `delivery::env-change` | SRE / Platform Owner (User B) | Single-service `prod` follow-up, full-env `pre -> prod` batch release, Helm/Ansible tuning, independent rollback, predecessor blocking + Break-Glass | [Env Change & Promotion](./env-change.md) |
-| **JumpServer Jobs & Audit** | `jms_job` / `delivery::audit` | Engineer, Env Owner / SRE | Read-only batch inspection (`jms_shell` + Jev guard), 5-layer pre-execution gate, direct-execute (`handoff`) on 👍, async poller wake-up | [JumpServer Jobs & Audit](./jumpserver-jobs.md) |
+| **JumpServer Jobs & Audit** | `jms_job` / `delivery::audit` | Engineer, Env Owner / SRE | Read-only batch inspection (`jms_exec` + Jev guard), 5-layer pre-execution gate, direct-execute (`handoff`) on 👍, async poller wake-up | [JumpServer Jobs & Audit](./jumpserver-jobs.md) |
 | **Multi-Repo Code Delivery** | `delivery::code` | Developer | `0..N` cross-repo worktrees & MRs, multi-MR merge defer, CI status tracking, auto-close after all MRs merge | [Other SOPs](./other-sops.md#1-multi-repo-code-delivery-deliverycode) |
 | **MR Workers & Event Routing** | Assign `@bot` / `@bot` mention / `events.json` | Developer, Reviewer | Dedicated MR session, inline review replies, CI auto-fix loop (`MR_MAX_AUTO_FIX_ATTEMPTS`), main-branch failure alerts | [Other SOPs](./other-sops.md#2-mr-workers--event-policy-eventsjson) |
 | **Repository Onboarding** | `agent::onboarding` | Platform Admin / Prod Approver | Audit Bot Maintainer permission & missing webhooks, prod-approved webhook setup or new repo creation | [Other SOPs](./other-sops.md#3-repository-onboarding-agentonboarding) |
@@ -100,7 +100,7 @@ stateDiagram-v2
 | Mode | Used By | What Happens Immediately After 👍 (Without Waking the Agent First) |
 | :--- | :--- | :--- |
 | **`handoff`** | `jms_job` | Re-validates Hub config, approver, merge SHA, and live assets -> submits JumpServer job directly -> posts job link -> transitions to `IDLE`. Session wakes only when `DeliveryJobPoller` observes `SUCCESS` or `FAILED`. |
-| **`resume`** | `detent_create_release`, `detent_onboard_project`, `detent_create_project` | Re-validates Hub config, approver, and tool guard -> executes GitLab API directly -> feeds redacted result immediately into a resumed agent turn so the workflow continues without an extra round-trip. |
+| **`resume`** | `detent_create_release`, `jms_exec` | Re-validates Hub config, approver, and tool guard -> executes GitLab API directly -> feeds redacted result immediately into a resumed agent turn so the workflow continues without an extra round-trip. |
 
 ---
 

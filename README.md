@@ -55,7 +55,7 @@ Every built-in workflow has a dedicated guide with **Mermaid flowcharts, sequenc
 | **Platform Routing & Customization** | All Hub & MR events | Architecture, `ColdHold` / direct-execute state machine, 3-tier customization ladder, `AGENT.md` reference | [**SOP Playbook**](./docs/sops/README.md) |
 | **Service Release** | `delivery::release` | Developer-facing release: lock 40-char SHA, Tag/Release, Bot-owned `dev -> pre`, `promotion_gate` (E2E), auto-spawn `prod` follow-up Issue | [**Service Release SOP**](./docs/sops/release.md) |
 | **Environment Change & Promotion** | `delivery::env-change` | SRE-facing single-service or whole-env `pre -> prod` promotion, day-2 tuning, independent rollback, predecessor blocking & named Break-Glass | [**Env Change SOP**](./docs/sops/env-change.md) |
-| **JumpServer Jobs & Audit** | `jms_job` / `delivery::audit` | Read-only batch inspection (`jms_shell` + optional Jev guard), 5-layer job guards, direct-execute `handoff`, async poller wake-up | [**JumpServer Jobs & Audit**](./docs/sops/jumpserver-jobs.md) |
+| **JumpServer Jobs & Audit** | `jms_job` / `delivery::audit` | Jev-verified inspection and audited temporary writes (`jms_exec`), 5-layer job guards, direct-execute `handoff`, async poller wake-up | [**JumpServer Jobs & Audit**](./docs/sops/jumpserver-jobs.md) |
 | **Code Delivery, MR Workers & Onboarding** | `delivery::code`, `@bot` on MR, `agent::onboarding`, `agent::image-sync` | Cross-repo MRs, CI auto-fix workers (`events.json`), self-service repo webhook onboarding, and adding custom SOPs + external MCP packs | [**Other & Custom SOPs**](./docs/sops/other-sops.md) |
 
 ---

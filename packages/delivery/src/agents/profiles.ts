@@ -1,11 +1,11 @@
 import {
-  escapeMarkdownCell, formatUserMentions, hasHubUserRole, listActiveUsersByRole, loadHubUsers, loadHubAgents, logError, matchHubAgent, missingHubCapabilities, renderAgentSystemPrompt,
+  manualGitLabWrite, escapeMarkdownCell, formatUserMentions, hasHubUserRole, listActiveUsersByRole, loadHubUsers, loadHubAgents, logError, matchHubAgent, missingHubCapabilities, renderAgentSystemPrompt,
   type DetentCapabilityPack, type TurnProfile, type TurnProfileResolver, type WorkflowApproverTier,
 } from '@detent/core';
 import { environmentConfig, hasUnsafeMergePaths, isBotName, isProdEnv, mentionOwners, resolveEnvironmentOwners, type DeliveryConfig } from '../config.js';
 import type { JumpServerCapability } from '../jumpserver/tools.js';
 
-const governedTools = new Set(['jms_job', 'detent_create_release', 'detent_onboard_project', 'detent_create_project']);
+const governedTools = new Set(['jms_job', 'detent_create_release', 'jms_exec']);
 
 type ResolverContext = Parameters<TurnProfileResolver>[0];
 interface ProfileOptions {
@@ -84,7 +84,7 @@ async function hubProfile({ session, gitlab }: ResolverContext, options: Profile
     enabledExtensionTools: [...new Set(capabilities.filter(pack => pack.enabled).flatMap(pack => pack.tools.map(tool => tool.name)))],
     extraSystemPrompt: [
       '先用 Read 读取匹配的 AGENT.md，按需读取其中的 Skill。只读诊断和问答直接使用只读工具，简要报告证据。',
-      '修改代码、环境变更、发布或接入仓库前，调用 detent_submit_plan 提交简明方案，等待用户在 GitLab 点 👍 批准。',
+      '在沙箱内自主实施和测试。处于方案模式时提交方案；外部变更按当前审批模式执行。',
       '以下为当前 Hub SOP。未开通的能力请说明配置要求。', ...index,
       ...invalidFiles.map(file => '- 无效规范：' + file),
     ].join('\n'),
@@ -122,7 +122,7 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       .map(([name, env]) => name + '=' + ([mentionOwners(env.owners ?? []), env.ownerBot && (bot ? '@' + bot.username : 'Bot')]
         .filter(Boolean).join('、') || '无活跃负责人'));
     type Approval = NonNullable<ResolverContext['approval']>;
-    const isJob = (a: Approval) => a.approvalType === 'TOOL_USE' && a.toolName === 'jms_job';
+    const isJob = (a: Approval) => a.approvalType === 'TOOL_USE' && ['jms_job', 'jms_exec'].includes(a.toolName);
     const jobEnv = (a: Approval) => isJob(a) ? environmentConfig(environments, a.toolInput?.environment) : undefined;
     const botOwner = (name: unknown) => {
       const env = environmentConfig(environments, name);
@@ -130,25 +130,22 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
     };
     function authorized({ approvalType, toolName }: Approval) {
       if (approvalType !== 'TOOL_USE') return true;
-      if (toolName === 'detent_close_issue') return selected.closePolicy === 'approve' ||
-        (ctx.session.permissionMode === 'plan' && selected.closePolicy === 'auto' && selected.allowPlanCloseApproval === true);
+      if (toolName === 'detent_close_issue') return !selected.readonly && (selected.closePolicy === 'approve' || selected.closePolicy === 'auto');
       if (toolName === 'Bash') return !selected.readonly && !selected.disableBash;
+      if (['detent_commit_and_push', 'detent_create_mr', 'detent_merge_mr', 'detent_gitlab_api'].includes(toolName)) return !selected.readonly;
       const enabled = selected.enabledExtensionTools?.includes(toolName);
       if (governedTools.has(toolName) || owners.get(toolName)?.approverTier === 'prod') return !selected.readonly && enabled === true;
       return enabled !== false;
-    }
-    async function autoApproveJob(a: Approval) {
-      if (!isJob(a) || selected.blockedMessage || !authorized(a) || !botOwner(a.toolInput?.environment) ||
-          selected.workflow?.approverTier === 'prod' || jobs?.approverTier === 'prod' || !await jobs?.validJobTargets?.(a.toolInput)) return false;
-      return !selected.canApprove || !!bot && selected.canApprove({ ...a, projectId: ctx.session.hubProjectId, userId: bot.id, username: bot.username });
     }
     async function approvalTier({ approvalType, toolName, toolInput }: Approval): Promise<WorkflowApproverTier> {
       if (approvalType !== 'TOOL_USE') return 'standard';
       const pack = owners.get(toolName);
       if (selected.workflow?.approverTier === 'prod' || pack?.approverTier === 'prod') return 'prod';
       if (toolName === 'detent_create_release') return pack?.approverTier ?? 'prod';
-      if (toolName === 'jms_job') {
+      if (toolName === 'detent_gitlab_api' && manualGitLabWrite(toolInput?.method, toolInput?.path, toolInput?.body)) return 'prod';
+      if (toolName === 'jms_job' || toolName === 'jms_exec') {
         const env = environmentConfig(environments, toolInput?.environment);
+        if (isProdEnv(toolInput?.environment, env?.approverTier)) return 'prod';
         if (env?.ownerRefs?.length) return 'standard'; // Membership and assets are checked in canApprove.
         if (!isProdEnv(toolInput?.environment, env?.approverTier) && await jobs?.validJobTargets?.(toolInput)) return 'standard';
         return 'prod';
@@ -212,7 +209,7 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
     return {
       ...selected,
       extraSystemPrompt: [selected.extraSystemPrompt, index.length && '已配置环境负责人：' + index.join('；'),
-        index.length && bot && `你使用 GitLab 账号 @${bot.username}。方案获批后，由本 Bot 负责的非生产环境在创建配置 MR 的同一轮调用 detent_merge_mr，用合并 SHA 提交执行审批。`,
+        index.length && bot && `你使用 GitLab 账号 @${bot.username}。由本 Bot 负责的非生产环境在创建配置 MR 的同一轮调用 detent_merge_mr，用合并 SHA 提交执行审批。`,
       ].filter(Boolean).join('\n'),
       async canBotMergeMr({ diffs, environment, mr }) {
         if (selected.blockedMessage || selected.readonly || !botOwner(environment))
@@ -221,7 +218,14 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
           return { ok: false, reason: '差异为空或涉及生产文件，禁止 Bot 合并' };
         return selected.canBotMergeMr?.({ diffs, environment, mr }) ?? { ok: true };
       },
-      shouldAutoApproveAsBot: autoApproveJob,
+      async requiresHumanApproval(approval) {
+        if (approval.toolName === 'detent_create_release' || (approval.toolName === 'detent_close_issue' && selected.closePolicy === 'approve')) return true;
+        const name = approval.toolInput?.environment;
+        const env = environmentConfig(environments, name);
+        if (env && isProdEnv(name, env.approverTier)) return true;
+        return (isJob(approval) && !!env?.ownerRefs?.length && !env.ownerBot) ||
+          await approvalTier(approval) === 'prod' || !!await selected.requiresHumanApproval?.(approval);
+      },
       resolveApproverHint: approverMessage,
       async formatApprovalDenial(params) {
         return await approverMessage(params, params.username) ?? selected.formatApprovalDenial?.(params);
@@ -237,7 +241,7 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         if (selected.blockedMessage || !authorized(params)) return false;
         const { projectId, userId, username } = params;
         const env = jobEnv(params);
-        if (isJob(params) && (ctx.gitlab.isBotUser?.(userId, username) ?? bot?.id === userId)) return autoApproveJob(params);
+        if (ctx.gitlab.isBotUser?.(userId, username) ?? bot?.id === userId) return false;
         if (env?.ownerRefs?.length) {
           if (!botOwner(params.toolInput?.environment) && !env.owners?.some(owner => owner.toLowerCase() === username.toLowerCase())) return false;
           if (!await jobs?.validJobTargets?.(params.toolInput)) return false;

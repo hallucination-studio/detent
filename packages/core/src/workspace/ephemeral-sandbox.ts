@@ -10,6 +10,8 @@ import { GitLabError, redactGitUrl } from '../gitlab/client.js';
 import type { IssueSessionRow, SessionWorktreeRow } from '../types.js';
 import { isHubPathSegment } from './hub-paths.js';
 
+const localBranchHeader = 'Detent-Local-Branch\n';
+
 export interface TurnSandbox {
   rootDir: string;
   agentHome: string;
@@ -170,7 +172,6 @@ export class EphemeralSandbox {
       await this.clone(s, url, exists ? branch : base, dir);
       if (!exists) {
         await git(['switch', '-c', branch], dir, s.agentHome);
-        await this.remote(s, dir, url, ['push', url, 'HEAD:refs/heads/' + branch]);
         await git(['update-ref', 'refs/remotes/origin/' + branch, 'HEAD'], dir, s.agentHome);
       }
       return await this.repo.upsertWorktree({
@@ -182,7 +183,7 @@ export class EphemeralSandbox {
         branchName: branch,
         baseBranch: base,
         lastCommitSha: (await git(['rev-parse', 'HEAD'], dir, s.agentHome)).trim(),
-        uncommittedDiff: null,
+        uncommittedDiff: exists ? null : localBranchHeader,
         status: 'ACTIVE',
       });
     } catch (error) {
@@ -266,7 +267,13 @@ export class EphemeralSandbox {
   }
   async restoreTree(s: TurnSandbox, t: SessionWorktreeRow) {
     const target = await this.projectDir(s, t.directoryName, false);
-    await this.clone(s, t.repoHttpUrl, t.branchName, target);
+    // A feature branch is local until the first approved push.
+    const localOnly = t.uncommittedDiff?.startsWith(localBranchHeader);
+    await this.clone(s, t.repoHttpUrl, localOnly ? t.baseBranch : t.branchName, target);
+    if (localOnly) {
+      await git(['switch', '-c', t.branchName], target, s.agentHome);
+      await git(['update-ref', 'refs/remotes/origin/' + t.branchName, 'HEAD'], target, s.agentHome);
+    }
     if (
       t.lastCommitSha &&
       t.lastCommitSha !== (await git(['rev-parse', 'HEAD'], target, s.agentHome)).trim() &&
@@ -279,7 +286,7 @@ export class EphemeralSandbox {
     if (t.uncommittedDiff) {
       // A patch preserves the files. A suspended MR merge also needs its second parent.
       const header = /^Detent-Merge-Parent: ([a-f0-9]{40,64})\n/.exec(t.uncommittedDiff);
-      const patch = t.uncommittedDiff.slice(header?.[0].length ?? 0);
+      const patch = t.uncommittedDiff.slice(localOnly ? localBranchHeader.length : header?.[0].length ?? 0);
       if (patch) await git(['apply', '--whitespace=nowarn', '-'], target, s.agentHome, patch);
       if (header) {
         const session = await this.repo.getSession(t.sessionId);
@@ -303,7 +310,9 @@ export class EphemeralSandbox {
       dir,
       s.agentHome,
     );
-    const header = s.mrMergeParent ? 'Detent-Merge-Parent: ' + s.mrMergeParent + '\n' : '';
+    let header = '';
+    if (t.uncommittedDiff?.startsWith(localBranchHeader)) header = localBranchHeader;
+    else if (s.mrMergeParent) header = 'Detent-Merge-Parent: ' + s.mrMergeParent + '\n';
     await this.repo.updateWorktreeCheckpoint(t.id, base, (header + patch) || null);
   }
   checkpoint(s: TurnSandbox, id: string) {

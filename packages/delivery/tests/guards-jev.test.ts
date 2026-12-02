@@ -4,21 +4,12 @@ import type { DecisionClient } from '@detent/core';
 import { matchAssets } from '../src/jumpserver/tools.js';
 import { buildBatchShellScript, validateShellCommands } from '../src/jumpserver/guards.js';
 
-it('checks the entire batch against literal blocked terms before asking Jev', async () => {
+it('rejects malformed batches before contacting Jev', async () => {
   const decide = vi.fn<DecisionClient['decide']>();
   const decision = { provider: 'custom' as const, threshold: 0.9, decide };
-  const blocked = ['rm', '/etc/shadow', 'id_ed25519', 'tool.+'];
-  for (const [cmd, hit] of [['date | /bin/rm /tmp/x', 'rm'], ['cat /etc/shadow-', '/etc/shadow'],
-    ['cat ~/.ssh/id_ed25519.pub', 'id_ed25519'], ['tool.+', 'tool.+']]) {
-    expect(await validateShellCommands(['uptime', cmd], blocked, decision)).toEqual({
-      ok: false, reason: `命令「${cmd}」命中只读黑名单「${hit}」`,
-    });
-  }
-  for (const batch of [[], Array(11).fill('date'), [' '], ['a'.repeat(513)], ['a\nb'], ['a\rb'], ['a\0b']])
-    expect((await validateShellCommands(batch, blocked, decision)).ok).toBe(false);
+  for (const batch of [[], Array(11).fill('date'), [' '], ['a'.repeat(513)], ['ok', 'a\nb'], ['a\rb'], ['a\0b']])
+    expect((await validateShellCommands(batch, decision)).ok).toBe(false);
   expect(decide).not.toHaveBeenCalled();
-  const commands = ['ls /var/log/*[0-9] 2>/dev/null | grep format', 'du . 2>&1 > /dev/null'];
-  expect(await validateShellCommands(commands, blocked)).toEqual({ ok: true, commands });
 });
 
 it('quotes batch headers literally and reports each exit status while completing the batch successfully', () => {

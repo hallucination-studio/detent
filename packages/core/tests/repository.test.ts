@@ -113,9 +113,7 @@ it('isolates Issue #1 and MR !1, including defaults and transcript resets', asyn
     expect(s).toMatchObject({ autoFixAttempts: 0, lastFailedPipelineId: null, recoveryAttempts: 0 });
     await repo.updateSessionState(s.id, { status: 'FAILED', permissionMode: 'acceptEdits' });
     await repo.resetTranscript(s.id);
-    expect(await repo.getSession(s.id)).toMatchObject(s.id === mr.id
-      ? { sessionKind: 'mr', status: 'CODING', permissionMode: 'default' }
-      : { sessionKind: 'issue', status: 'PLANNING', permissionMode: 'plan' });
+    expect(await repo.getSession(s.id)).toMatchObject({ sessionKind: s.sessionKind, status: 'CODING', permissionMode: 'default' });
   }
 });
 

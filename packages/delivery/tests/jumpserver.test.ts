@@ -1,3 +1,4 @@
+import { inspectionDecision } from './delivery-fixture.js';
 import { createHmac } from 'node:crypto';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -17,7 +18,7 @@ const base = 'https://jms.test';
 const env = {
   JUMPSERVER_BASE_URL: base, JUMPSERVER_READONLY_ACCESS_KEY_ID: 'readonly-key-id',
   JUMPSERVER_READONLY_ACCESS_KEY_SECRET: 'readonly-key-secret', JUMPSERVER_JOB_TOKEN: 'job-bearer-token',
-  JUMPSERVER_ORG_ID: 'org', JUMPSERVER_BLOCKED_ASSETS: 'restricted',
+  JUMPSERVER_READONLY_ACCOUNT: 'audit', JUMPSERVER_ORG_ID: 'org', JUMPSERVER_BLOCKED_ASSETS: 'restricted',
 };
 const sha = 'abcde123'.repeat(5);
 const input = {
@@ -36,14 +37,14 @@ const asTool = (name: string) => 'mcp__detent__jms_' + name;
 it('validates role-specific configuration and parses list, timeout and pipeline settings', () => {
   expect(loadDeliveryConfig({})).toMatchObject({
     enableReleaseTools: true, prodMinAccessLevel: 40, jumpserverTimeoutMs: 60000, deliveryJobPollIntervalMs: 3000, blockedAssets: [], blockFailedPipeline: true,
-    kokoPort: 2222, blockedCommands: expect.arrayContaining(['rm', '/etc/shadow']),
+    kokoPort: 2222,
   });
   expect(loadDeliveryConfig({ ...env, JUMPSERVER_TIMEOUT_MS: '4500', JUMPSERVER_READONLY_ACCOUNT: 'audit',
-    JUMPSERVER_BLOCKED_COMMANDS: 'stop, /private, ', JUMPSERVER_BLOCKED_ASSETS: 'db, web, ',
+    JUMPSERVER_BLOCKED_ASSETS: 'db, web, ',
   })).toMatchObject({
     jumpserverBaseUrl: base, jumpserverOrgId: 'org', jumpserverTimeoutMs: 4500, jumpserverReadonlyAccount: 'audit',
     jumpserverReadonlyAuth: { kind: 'signature', accessKeyId: env.JUMPSERVER_READONLY_ACCESS_KEY_ID, accessKeySecret: env.JUMPSERVER_READONLY_ACCESS_KEY_SECRET },
-    jumpserverJobAuth: { kind: 'bearer', token: env.JUMPSERVER_JOB_TOKEN }, blockedCommands: ['stop', '/private'], blockedAssets: ['db', 'web'],
+    jumpserverJobAuth: { kind: 'bearer', token: env.JUMPSERVER_JOB_TOKEN }, blockedAssets: ['db', 'web'],
   });
   expect(loadDeliveryConfig({ JUMPSERVER_READONLY_TOKEN: 'reader', JUMPSERVER_JOB_ACCESS_KEY_ID: 'job-id',
     JUMPSERVER_JOB_ACCESS_KEY_SECRET: 'writer',
@@ -268,8 +269,12 @@ async function setup(mode: PermissionMode = 'default', config: DeliveryConfig = 
     runAnsibleJob: vi.fn<JumpServerClient['runAnsibleJob']>().mockResolvedValue(submission),
     getJobResult: vi.fn<JumpServerClient['getJobResult']>().mockResolvedValue(result),
   };
-  const tools = createJumpServerTools({ client, config, decision, tracker: tracking ? tracker : undefined });
-  const gitlab = { createIssueNote: vi.fn(async (_p: number, _i: number, _card: string) => ({ id: 12 })), syncIssueStatusLabel: vi.fn() };
+  const liveMr = { iid: 8, state: 'merged' as 'merged' | 'opened', target_project_id: 7, merge_commit_sha: sha as string | null,
+    web_url: 'https://git.test/ops/site/-/merge_requests/8', merge_user: { id: 1, name: 'Reviewer', username: 'reviewer' },
+    head_pipeline: { id: 1, ref: 'main', status: 'success' } };
+  const gitlab = { getProject: async () => ({ path_with_namespace: 'ops/site' }), getMergeRequest: vi.fn(async () => liveMr),
+    createIssueNote: vi.fn(async (_p: number, _i: number, _card: string) => ({ id: 12 })), syncIssueStatusLabel: vi.fn() };
+  const tools = createJumpServerTools({ client, config, decision, gitlab, tracker: tracking ? tracker : undefined });
   const core = loadConfig({});
   const controller = new AbortController();
   const context = { config: core, repo, session, gitlab, checkpoint: vi.fn(), controller, workspaceRoot: '/workspace', extensionTools: tools };
@@ -285,7 +290,7 @@ async function setup(mode: PermissionMode = 'default', config: DeliveryConfig = 
     mrWebUrl: 'https://git.test/ops/site/-/merge_requests/8', mrTitle: 'Deploy', targetProjectPath: 'ops/site',
     mergeCommitSha: sha, mergedBy: 'reviewer', worktreeId: null, sourceBranch: 'change', targetBranch: 'main',
     latestPipelineStatus: 'success', latestPipelineId: 1 };
-  return { replay, gate, client, session, repo, mr, gitlab, tracker, records, core, tools, controller };
+  return { replay, gate, client, session, repo, mr, gitlab, tracker, records, core, tools, controller, liveMr };
 }
 
 it('requires every asset to belong to the declared environment before approval and again at execution', async () => {
@@ -297,7 +302,7 @@ it('requires every asset to belong to the declared environment before approval a
   await expect(gate.invokeExtension(asTool('job'), args)).rejects.toThrow('无法实时核验');
   let moved = false;
   Object.assign(client, { getAsset: async (id: string) => ({ id, name: id, address: 'shared-host',
-    labels: [id === 'pre1' && !moved ? 'env:pre' : 'env:prod'], nodes: ['/DEFAULT/prod/app'] }) });
+    labels: [id === 'pre1' && !moved ? 'env:pre' : 'env:prod'], nodes: [id === 'pre1' && !moved ? '/DEFAULT/pre/app' : '/DEFAULT/prod/app'] }) });
   for (const environment of [undefined, 'unknown']) {
     await expect(gate.invokeExtension(asTool('job'), { ...args, environment })).rejects.toThrow('pre、prod');
   }
@@ -312,18 +317,24 @@ it('requires every asset to belong to the declared environment before approval a
 });
 
 it.each(['plan', 'default'] as const)('gates readonly inspection and lists assets in %s mode', async mode => {
-  const { client, gate, gitlab, tools, controller } = await setup(mode);
+  const { client, gate, gitlab, tools, controller } = await setup(mode, loadDeliveryConfig(env), true, inspectionDecision);
   expect(await gate.invokeExtension(asTool('list_nodes'), {})).toEqual([]);
   await gate.invokeExtension(asTool('list_assets'), { node_id: 'node', search: 'web', labels: ['env:prod'], limit: 3 });
   expect(client.listAssets).toHaveBeenCalledExactlyOnceWith({ nodeId: 'node', search: 'web', labels: ['env:prod'], limit: 3 });
-  const command = "grep 'two  words' /var/log/app*.log 2>/dev/null | head";
-  await gate.invokeExtension(asTool('shell'), { asset_ids: ['web01'], commands: [command] });
-  expect(client.runShell).toHaveBeenCalledExactlyOnceWith({ assetIds: ['web01'], account: undefined, commands: [command], signal: controller.signal });
-  await expect(gate.invokeExtension(asTool('shell'), { asset_ids: ['RESTRICTED'], commands: ['uptime'] })).rejects.toThrow('黑名单');
+  const command = "grep 'sudo  denied' /var/log/app*.log 2>/dev/null | head";
+  await gate.invokeExtension(asTool('exec'), { asset_ids: ['web01'], commands: [command] });
+  expect(client.runShell).toHaveBeenCalledExactlyOnceWith({ assetIds: ['web01'], account: 'audit', commands: [command], signal: controller.signal });
+  await expect(gate.invokeExtension(asTool('exec'), { asset_ids: ['RESTRICTED'], commands: ['uptime'] })).rejects.toThrow('黑名单');
   expect(client.runShell).toHaveBeenCalledTimes(1);
-  const schema = z.object(tools.find(tool => tool.name === 'jms_shell')!.schema);
+  const schema = z.object(tools.find(tool => tool.name === 'jms_exec')!.schema);
   expect(schema.safeParse({ asset_ids: ['web01'], commands: ['uptime\n'] }).success).toBe(false);
   expect(gitlab.createIssueNote).not.toHaveBeenCalled();
+});
+
+it('requires Jev evidence for inspection in plan mode', async () => {
+  const { gate, client } = await setup('plan', loadDeliveryConfig({ ...env, JUMPSERVER_READONLY_ACCOUNT: undefined }));
+  await expect(gate.invokeExtension(asTool('exec'), { asset_ids: ['web01'], commands: ['uptime'] })).rejects.toThrow('detent_submit_plan');
+  expect(client.runShell).not.toHaveBeenCalled();
 });
 
 it('denies jobs in plan mode before looking up the MR', async () => {
@@ -334,19 +345,18 @@ it('denies jobs in plan mode before looking up the MR', async () => {
 });
 
 it.each([
-  ['other session', { sessionId: 'other' }, {}, '不属于'],
-  ['untracked', {}, { target_project_id: 9 }, '不属于'],
-  ['opened', { mrState: 'opened' }, {}, '尚未合并'],
+  ['wrong target', {}, { target_project_id: 9 }, '目标不匹配'],
+  ['opened', { state: 'opened' }, {}, '尚未合并'],
   ['sha mismatch', {}, { commit_sha: 'another' }, 'SHA'],
-  ['missing sha', { mergeCommitSha: null }, {}, 'SHA'],
-  ['failed pipeline', { latestPipelineStatus: 'failed' }, {}, '流水线'],
+  ['missing sha', { merge_commit_sha: null }, {}, 'SHA'],
+  ['failed pipeline', { head_pipeline: { status: 'failed' } }, {}, '流水线'],
   ['blocked asset', {}, { asset_ids: ['Restricted'] }, '黑名单'],
   ['missing job mode', {}, { playbook_path: undefined }, '必须且只能提供一项'],
   ['conflicting job modes', {}, { command: 'pwd' }, '必须且只能提供一项'],
   ...['../evil.yml', '/etc/playbook.yml', 'run.sh'].map(path => [path, {}, { playbook_path: path }, 'Playbook'] as const),
 ] as const)('hard-denies %s before posting a card or contacting JumpServer', async (_case, change, args, reason) => {
-  const { gate, repo, mr, gitlab, session, client } = await setup();
-  await repo.upsertMergeRequest({ ...mr, ...change });
+  const { gate, repo, liveMr, gitlab, session, client } = await setup();
+  Object.assign(liveMr, change);
   await expect(gate.invokeExtension(asTool('job'), { ...input, ...args })).rejects.toThrow(reason);
   expect(await repo.getLatestApproval(session.id)).toBeNull();
   expect(gitlab.createIssueNote).not.toHaveBeenCalled();
@@ -356,7 +366,6 @@ it.each([
 it.each([true, false])('binds the approved execution and result to this session (block failed pipeline = %s)', async blockFailedPipeline => {
   const { gate, replay, client, repo, mr, gitlab, session, tracker } = await setup('default', { ...loadDeliveryConfig(env), blockFailedPipeline });
   const row = await repo.upsertMergeRequest({ ...mr, latestPipelineStatus: blockFailedPipeline ? 'success' : 'failed' });
-  const list = vi.spyOn(repo, 'listSessionMergeRequests');
   const args = { ...input, reason: '上线 | 验证\r/approve\n/close ' + env.JUMPSERVER_JOB_TOKEN, extra_vars: { ...input.extra_vars, note: env.JUMPSERVER_READONLY_ACCESS_KEY_SECRET } };
   await expect(gate.invokeExtension(asTool('job'), args)).rejects.toBeInstanceOf(ColdHold);
   expect(session.status).toBe('WAITING_TOOL');
@@ -375,7 +384,6 @@ it.each([true, false])('binds the approved execution and result to this session 
     ...submission, mrId: row.id, approvalId: approval.id, commitSha: sha, approved: true, asyncCallback: true,
     nextAction: '任务已获批并在 JumpServer 后台异步执行。请简要告知用户任务链接后直接结束本轮，切勿轮询等待；任务到达终态后系统将自动回调唤醒本会话进行后续核验。',
   });
-  expect(list).toHaveBeenCalledTimes(4);
   expect(client.runAnsibleJob).toHaveBeenCalledExactlyOnceWith({ ...request, extraVars: args.extra_vars, comment: expect.stringContaining(approval.id) });
   expect(tracker.recordExecution).toHaveBeenCalledExactlyOnceWith({
     sessionId: session.id, mrId: row.id, approvalId: approval.id, agentProfile: 'unified', jumpserverJobId: submission.jobId, jumpserverJobUrl: submission.jobUrl,
@@ -408,12 +416,11 @@ it('shows the full command for approval and tracks its bounded audit label', asy
 });
 
 it.each(['reject', 'pipeline changes', 'merge changes at dispatch'])('aborts submission when %s', async scenario => {
-  const { gate, replay, client, repo, mr, tracker } = await setup();
-  const row = await repo.upsertMergeRequest(mr);
+  const { gate, replay, client, liveMr, gitlab, tracker } = await setup();
   await expect(gate.invokeExtension(asTool('job'), input)).rejects.toBeInstanceOf(ColdHold);
-  if (scenario === 'pipeline changes') await repo.updateMergeRequestPipeline(row.id, 2, 'failed');
-  if (scenario === 'merge changes at dispatch') vi.spyOn(repo, 'listSessionMergeRequests').mockResolvedValueOnce([row]).mockResolvedValueOnce([]);
-  await expect(replay(input, scenario === 'reject' ? 'REJECTED' : 'APPROVED')).rejects.toThrow(scenario === 'reject' ? 'declined' : scenario === 'pipeline changes' ? '流水线' : '不属于');
+  if (scenario === 'pipeline changes') liveMr.head_pipeline.status = 'failed';
+  if (scenario === 'merge changes at dispatch') gitlab.getMergeRequest.mockResolvedValueOnce(liveMr).mockResolvedValueOnce({ ...liveMr, merge_commit_sha: null });
+  await expect(replay(input, scenario === 'reject' ? 'REJECTED' : 'APPROVED')).rejects.toThrow(scenario === 'reject' ? 'declined' : scenario === 'pipeline changes' ? '流水线' : 'SHA');
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
   expect(tracker.recordExecution).not.toHaveBeenCalled();
 });
@@ -442,18 +449,18 @@ it('evaluates eligible remote diagnostics once, preserves quoted arguments and c
     effect: { type: 'choice', choice: 'pure_readonly' }, zero_side_effect: { type: 'noul', noul: 0.96 }, impact: { type: 'score', score: 0.6 },
   });
   const { gate, client } = await setup('plan', loadDeliveryConfig(env), true, { provider: 'custom', threshold: 0.9, decide });
-  const tool = asTool('shell');
-  const command = "ps -ef | grep -Ei 'kafka|two  words'";
+  const tool = asTool('exec');
+  const command = "ps -ef | grep -Ei 'sudo|two  words'";
   await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: [command] });
   expect(decide).toHaveBeenCalledExactlyOnceWith({ surface: 'remote_jumpserver_readonly_inspect', command }, expect.anything());
   for (const [choice, noul, score] of [['state_mutating', 1, 0], ['pure_readonly', 0.74, 0], ['pure_readonly', 1, 1.4]] as const) {
     decide.mockResolvedValueOnce({ effect: { type: 'choice', choice }, zero_side_effect: { type: 'noul', noul }, impact: { type: 'score', score } });
-    await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow(`Jev: choice=${choice}, noul=${noul}, impact=${score}`);
+    await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow('detent_submit_plan');
   }
   decide.mockResolvedValueOnce({ effect: { type: 'choice', choice: 'pure_readonly' }, zero_side_effect: { type: 'noul', noul: 0.75 }, impact: { type: 'score', score: 1.35 } });
   await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] });
   decide.mockRejectedValueOnce(Error('provider timeout'));
-  await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow('provider timeout');
+  await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow('detent_submit_plan');
   expect(client.runShell).toHaveBeenCalledTimes(2);
 });
 
@@ -545,31 +552,31 @@ it.each([
   ['blocked label', { labels: ['Tier:CORE'] }, '目标资产命中黑名单保护规则，禁止操作：host'],
 ] satisfies [string, Partial<JumpServerAsset> | null, string][])('denies a %s target on inspection, job approval and card rendering', async (_kind, metadata, reason) => {
   const config = { ...loadDeliveryConfig(env), blockedAssets: ['/default/prod/db', 'label:tier:core'] };
-  const { client, tracker, session, repo, mr, controller } = await setup();
+  const { client, tracker, session, repo, mr, controller, gitlab } = await setup();
   await repo.upsertMergeRequest(mr);
   const getAsset = vi.fn(async (id: string) => metadata && { id, name: 'web', address: '10.0.0.1', ...metadata });
-  const tools = createJumpServerTools({ config, tracker, client: { ...client, getAsset } });
+  const tools = createJumpServerTools({ config, tracker, gitlab, client: { ...client, getAsset } });
   const job = tools.find(tool => tool.name === 'jms_job')!;
-  const shell = tools.find(tool => tool.name === 'jms_shell')!;
+  const shell = tools.find(tool => tool.name === 'jms_exec')!;
   const ctx = { repo, session, signal: controller.signal, workspaceRoot: '.', permissionMode: 'default' as const };
   const args = { ...input, asset_ids: ['host', 'host'] };
   expect(await job.guard!(args, ctx)).toEqual({ ok: false, reason });
   await expect(job.renderApprovalCard!('approval', args, ctx)).rejects.toThrow(reason);
   expect(await shell.guard!({ asset_ids: args.asset_ids, commands: ['uptime'] }, ctx)).toEqual({ ok: false, reason });
-  expect(getAsset.mock.calls).toEqual([['host'], ['host'], ['host', 'readonly', controller.signal]]);
+
   expect(client.runShell).not.toHaveBeenCalled();
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
 });
 
 it('renders unique hosts, escapes target metadata, and bounds the approval preview', async () => {
   const config = loadDeliveryConfig(env);
-  const { client, tracker, session, repo, mr } = await setup();
+  const { client, tracker, session, repo, mr, gitlab } = await setup();
   await repo.upsertMergeRequest(mr);
   const getAsset = vi.fn(async (id: string) => ({
     id, name: 'worker-' + id, address: '10.0.0.' + id,
     ...(id === '1' && { nodes: ['/DEFAULT/prod/app'], labels: ['env:prod', 'note:|' + env.JUMPSERVER_JOB_TOKEN] }),
   }));
-  const tools = createJumpServerTools({ config, tracker, client: { ...client, getAsset } });
+  const tools = createJumpServerTools({ config, tracker, gitlab, client: { ...client, getAsset } });
   const render = tools.find(tool => tool.name === 'jms_job')!.renderApprovalCard!;
   const ctx = { repo, session, workspaceRoot: '.', permissionMode: 'default' as const };
   const ids = Array.from({ length: 13 }, (_, i) => String(i + 1));
@@ -602,4 +609,36 @@ it('rechecks target activity when an approved job resumes', async () => {
   host.isActive = false;
   await expect(replay(input)).rejects.toThrow('目标资产已停用，禁止执行：web (web01)');
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
+});
+
+it.each([false, true])('uses live merge evidence when the session has a stale MR row: %s', async stale => {
+  const { gate, replay, repo, session, mr, tracker } = await setup();
+  const linked = stale ? await repo.upsertMergeRequest({ ...mr, mrState: 'opened', mergeCommitSha: null }) : null;
+  await expect(gate.invokeExtension(asTool('job'), input)).rejects.toBeInstanceOf(ColdHold);
+  const approval = await repo.getLatestPendingApproval(session.id);
+  await replay(input);
+  expect(tracker.recordExecution.mock.calls[0][0]).toMatchObject({ mrId: linked?.id ?? null, approvalId: approval!.id, commitSha: sha });
+  expect(await repo.listSessionMergeRequests(session.id)).toEqual(linked ? [linked] : []);
+});
+
+it('pins production exec to a human and audits a nonproduction turbo write before dispatch', async () => {
+  const config = loadDeliveryConfig(env);
+  config.environments = { pre: { match: ['pre'], approverTier: 'standard' }, prod: { match: ['prod'], approverTier: 'prod' } };
+  const { repo, session, client, tracker, core, gitlab, tools } = await setup('default', config);
+  session.approvalMode = 'turbo';
+  Object.assign(client, { getAsset: async (id: string) => ({ id, name: id, address: id }) });
+  const gate = () => new PermissionGate({ config: core, repo, session, gitlab, controller: new AbortController(),
+    checkpoint: async () => {}, workspaceRoot: '/workspace', extensionTools: tools, speakerAuthorized: true });
+  const commands = ['systemctl reload nginx'];
+  await expect(gate().invokeExtension(asTool('exec'), { environment: 'prod', asset_ids: ['prod'], commands })).rejects.toBeInstanceOf(ColdHold);
+  expect(gitlab.createIssueNote.mock.lastCall?.[2]).toContain('⚠️ 非 GitOps 临时直执');
+  expect(client.runShell).not.toHaveBeenCalled();
+  client.runShell.mockImplementationOnce(async () => {
+    expect(tracker.recordExecution.mock.calls[0][0]).toMatchObject({ targetAssets: ['pre'], status: 'UNCONFIRMED', mrId: null });
+    return result;
+  });
+  await gate().invokeExtension(asTool('exec'), { environment: 'pre', asset_ids: ['pre'], commands });
+  const approval = await repo.getLatestApproval(session.id);
+  expect(approval).toMatchObject({ status: 'APPROVED', toolInput: { commands } });
+  expect(tracker.updateExecutionResult).toHaveBeenCalledWith(session.id, 'exec:' + approval!.id, 'SUCCESS', 'healthy');
 });

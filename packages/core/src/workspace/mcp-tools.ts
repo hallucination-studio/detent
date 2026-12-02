@@ -28,7 +28,7 @@ export const schemas = {
 export type ToolName = keyof typeof schemas;
 export const toolDescriptions: Record<ToolName, string> = {
   detent_list_projects: '按关键词查找 Bot 可访问的 GitLab 项目。',
-  detent_checkout_worktree: '检出仓库并返回 projects/ 下的目录名。方案或只读阶段仅可检出已有远端分支（如 main）阅读代码；方案获批后才可创建新特性分支。',
+  detent_checkout_worktree: '检出仓库并返回 projects/ 下的目录名。方案或只读阶段仅可检出已有远端分支（如 main）阅读代码；编码阶段可创建本地特性分支。',
   detent_close_worktree: '保存工作区改动并归档指定工作树。',
   detent_commit_and_push: '在指定工作树提交修改并推送到当前特性分支。',
   detent_create_mr: '从已推送的源分支向目标分支创建 MR，并关联当前工单。',

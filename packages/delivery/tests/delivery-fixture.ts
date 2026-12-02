@@ -1,11 +1,14 @@
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { onTestFinished, vi } from 'vitest';
-import { loadConfig } from '@detent/core';
+import { loadConfig, type DecisionClient } from '@detent/core';
 import { bareProjects, mockFn } from '../../core/tests/bare-projects.js';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { loadDeliveryConfig, type JumpServerClient } from '../src/index.js';
 
+export const inspectionDecision: DecisionClient = { provider: 'custom', threshold: 0.9, decide: async () => ({
+  effect: { type: 'choice', choice: 'pure_readonly' }, zero_side_effect: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 0 },
+}) };
 export const hub = { id: 1 };
 export const issue = { id: 1088, iid: 88, title: 'Reload nginx', description: 'Verify web01', state: 'opened' as const, action: 'open' };
 export const developer = { id: 7, username: 'dev' };
@@ -28,7 +31,7 @@ export async function deliveryFixture(labels: string[]) {
   const repo = new InMemoryDetentRepository();
   const notes: string[] = [];
   const gitlab = {
-    ...await bareProjects(root), isBotUser: () => false,
+    ...await bareProjects(root), getMergeRequest: vi.fn<(project: number, iid: number) => Promise<{ iid: number; title: string; web_url: string; source_branch: string; target_branch: string; source_project_id: number; target_project_id: number; state: 'opened' | 'merged'; description: string | null; merge_commit_sha?: string }>>(), isBotUser: () => false,
     listRepositoryTree: async (_project: number, dir: string) => dir === 'agents' ? ['audit', 'env-change', 'release'].map(id =>
       ({ id, name: 'AGENT.md', type: 'blob' as const, path: 'agents/' + id + '/AGENT.md' })) : [],
     getRepositoryFile: async (_project: number, file: string) => file === 'users.json' ? JSON.stringify(hubUsers) : file === 'capabilities.json' ? null :
@@ -52,5 +55,5 @@ export async function deliveryFixture(labels: string[]) {
       jobId: 'job-88', jobUrl: 'https://jms.test/job-88', status: 'SUCCESS', outputSummary: 'nginx reloaded',
     }),
   };
-  return { root, config, repo, gitlab, notes, client, deliveryConfig: loadDeliveryConfig({}) };
+  return { root, config, repo, gitlab, notes, client, deliveryConfig: loadDeliveryConfig({ JUMPSERVER_READONLY_ACCOUNT: 'audit' }) };
 }

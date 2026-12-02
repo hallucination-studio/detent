@@ -1,0 +1,12 @@
+services:
+  detent:
+    user: node
+    read_only: true
+    tmpfs:
+      - /tmp:exec,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+      - seccomp=${DETENT_BWRAP_SECCOMP:?Set the path to the approved Docker seccomp profile for nested namespaces}
+      # bubblewrap mounts a fresh procfs inside the turn PID namespace.
+      - systempaths=unconfined

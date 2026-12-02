@@ -175,8 +175,8 @@
 
 ### 2.6 Onboarding 引导与 Hub 模板
 
-- **工具增强**（`packages/core/src/workspace/onboarding-tools.ts`）：
-  - `detent_check_project_onboarding` 在返回权限与 Webhook 状态的同时，增加返回目标仓库的 `defaultBranch`、现有分支预览 `branches`（最多 20 条）、`hasGitLabCi`（是否存在 `.gitlab-ci.yml`）与 `hasOcrRules`（是否存在 `.opencodereview/rule.json`），让 Onboarding Agent 能主动识别多分支项目（如嵌入式多 product 分支）并引导用户确认配置。
+- **工具增强**（`packages/core/src/gitlab/client.ts`）：
+  - 接入 SOP 的 GitLab API 查询 在返回权限与 Webhook 状态的同时，增加返回目标仓库的 `defaultBranch`、现有分支预览 `branches`（最多 20 条）、`hasGitLabCi`（是否存在 `.gitlab-ci.yml`）与 `hasOcrRules`（是否存在 `.opencodereview/rule.json`），让 Onboarding Agent 能主动识别多分支项目（如嵌入式多 product 分支）并引导用户确认配置。
 - **Hub 模板与 SOP**（`examples/hub-workspace/`）：
   - 新增 `users.json` 示例、`workflows/mr/global.json`、`workflows/ocr/global-rule.json`、`skills/mr-auto-merge/SKILL.md`；
   - 更新 `agents/onboarding/AGENT.md`（开启 `allow_bash: false`，补充分支/CI/OCR 巡检 + 询问用户是沿用全局默认还是定制项目配置 + 通过检出 Hub 新分支写入 `workflows/mr/projects/<group>/<repo>.json` 并提 **Hub MR** 落盘）和 `.gitlab/issue_templates/onboarding.md`；
@@ -196,7 +196,7 @@
 | **Stage 1**（并行） | **Track 1A** Hub 用户目录 | `packages/core/src/workflows/hub-users.ts`、`packages/core/src/workspace/hub-paths.ts`、`packages/core/tests/hub-users.test.ts` | `users.json` 解析/校验/去重/停用/引用解析全覆盖，零业务污染 |
 | **Stage 1**（并行） | **Track 1B** MR 工作流配置与 OCR 引擎 | `packages/core/src/workflows/mr-workflows.ts`、`packages/core/src/workflows/ocr-runner.ts`、`packages/core/tests/mr-workflows.test.ts`、`packages/core/tests/ocr-runner.test.ts` | 全局+项目扁平合并、分支通配符/排除规则、三层 OCR 规则追加叠加、`exclude` 并集、隔离 HOME、fail-closed 与脱敏全覆盖 |
 | **Stage 1.5**（架构师） | 公共契约导出 | `packages/core/src/index.ts`、`packages/core/src/extensions.ts` | 导出 Stage 1 公共 API 并声明 `canAutoMergeMr` 钩子 |
-| **Stage 2**（并行） | **Track 2A** Core MR Auto-Merge 编排与 Onboarding 增强 | `packages/core/src/{config,types}.ts`、`packages/core/src/db/*`、`packages/core/src/gitlab/*`、`packages/core/src/orchestrator/{mr-auto-merge,mr-orchestrator}.ts`、`packages/core/src/app.ts`、`packages/core/src/workspace/onboarding-tools.ts` 及对应 Core 单测 | 并行执行、新 SHA 作废旧 run、CI 工程修复 vs OCR 业务阻塞、误报豁免/讨论解决、重写 desc（折叠原描述+保 Issue 链接）+ Squash 合并、Onboarding 分支/CI/OCR 探测 |
+| **Stage 2**（并行） | **Track 2A** Core MR Auto-Merge 编排与 Onboarding 增强 | `packages/core/src/{config,types}.ts`、`packages/core/src/db/*`、`packages/core/src/gitlab/*`、`packages/core/src/orchestrator/{mr-auto-merge,mr-orchestrator}.ts`、`packages/core/src/app.ts`、`packages/core/src/gitlab/client.ts` 及对应 Core 单测 | 并行执行、新 SHA 作废旧 run、CI 工程修复 vs OCR 业务阻塞、误报豁免/讨论解决、重写 desc（折叠原描述+保 Issue 链接）+ Squash 合并、Onboarding 分支/CI/OCR 探测 |
 | **Stage 2**（并行） | **Track 2B** Delivery 用户目录 Breaking Refactor 与生产守卫 | `packages/delivery/src/*`、`packages/delivery/tests/*` | 彻底移除 `DELIVERY_PROD_APPROVERS` 与裸 `@username`，统一基于 `users.json` 解析 prod 审批人与环境 owner，接入 `canAutoMergeMr` 生产路径硬拦截 |
 | **Stage 3**（并行） | **Track 3A** Hub 模板与镜像配置 | `examples/hub-workspace/**`、`Dockerfile`、`.env.example`、`scripts/bootstrap.ts` | 模板齐全、Onboarding SOP 完整、Dockerfile 内置 OCR |
 | **Stage 3**（架构师） | **Track 3B** 架构活文档与审查规则 | `docs/DESIGN.md`、`docs/IMPLEMENTATION_PLAN.md`、`docs/sops/*`、`.opencodereview/rule.json` | 与最新实现 100% 同步 |

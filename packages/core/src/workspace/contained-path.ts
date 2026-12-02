@@ -11,7 +11,7 @@ function allowedPath(root: string, target: string, write: boolean) {
     !parts.some(part => ['.git', '.agent', '.mcp.json'].includes(part));
 }
 
-export async function contained(root: string, value: unknown, write: boolean, cwd = root) {
+export async function contained(root: string, value: unknown, write: boolean) {
   if (
     typeof value !== 'string' ||
     value.includes('\0') ||
@@ -19,7 +19,7 @@ export async function contained(root: string, value: unknown, write: boolean, cw
     value.split(path.sep).includes('..')
   )
     return false;
-  const target = path.resolve(cwd, value);
+  const target = path.resolve(root, value);
   if (!allowedPath(root, target, write)) return false;
   const resolved = await resolveWorkspacePath(root, target);
   return resolved !== undefined && allowedPath(root, resolved, write);

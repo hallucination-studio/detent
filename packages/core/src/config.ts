@@ -16,7 +16,10 @@ const ConfigSchema = z.object({
     .string()
     .default(process.env.HOSTNAME || `detent-pod-${os.hostname()}-${crypto.randomUUID().slice(0, 8)}`),
   ephemeralRoot: z.string().default('/tmp/detent-sandboxes'),
+  sandboxIsolation: z.enum(['auto', 'bwrap', 'none']).default('auto'),
   leaseTtlSeconds: z.coerce.number().default(300),
+  approvalMode: z.enum(['ask', 'auto', 'turbo']).default('auto'),
+  autoWriteLimit: z.coerce.number().int().nonnegative().default(6),
   mrMaxAutoFixAttempts: z.coerce.number().int().min(0).max(10).default(3),
   watchdogIntervalMs: z.coerce.number().int().refine(ms => ms === 0 || ms >= 15000).default(30000),
   watchdogMaxRecoveries: z.coerce.number().int().min(0).max(5).default(1),
@@ -55,16 +58,6 @@ const ConfigSchema = z.object({
   jevModel: z.string().optional(),
   jevThreshold: z.coerce.number().min(0.5).max(0.99).default(0.9),
   jevTimeoutMs: z.coerce.number().int().positive().max(30000).default(6000),
-  // Retained for configuration compatibility. Local Bash uses the sandbox gate.
-  safeBashPrefixes: z
-    .string()
-    .default('git status,git diff,git log,git branch')
-    .transform((val) =>
-      val
-        .split(',')
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ),
 });
 
 export type AppConfig = z.infer<typeof ConfigSchema> & { additionalSecrets?: readonly string[] };
@@ -81,7 +74,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     host: env.HOST,
     podId: env.POD_ID,
     ephemeralRoot: env.EPHEMERAL_ROOT,
+    sandboxIsolation: env.DETENT_SANDBOX_ISOLATION?.trim() || undefined,
     leaseTtlSeconds: env.LEASE_TTL_SECONDS,
+    approvalMode: env.DETENT_APPROVAL_MODE?.trim() || undefined,
+    autoWriteLimit: env.DETENT_AUTO_WRITE_LIMIT?.trim() || undefined,
     mrMaxAutoFixAttempts: env.MR_MAX_AUTO_FIX_ATTEMPTS?.trim() || undefined,
     watchdogIntervalMs: env.WATCHDOG_INTERVAL_MS?.trim() || undefined,
     watchdogMaxRecoveries: env.WATCHDOG_MAX_RECOVERIES?.trim() || undefined,
@@ -120,7 +116,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     jevModel: env.JEV_MODEL?.trim() || undefined,
     jevThreshold: env.JEV_THRESHOLD,
     jevTimeoutMs: env.JEV_TIMEOUT_MS,
-    safeBashPrefixes: env.SAFE_BASH_PREFIXES,
   });
   if (config.jevProvider === 'off') return config;
   if (config.jevProvider === 'typesafe') config.jevBaseUrl ??= 'https://api.typesafe.ai/v1/systemone';

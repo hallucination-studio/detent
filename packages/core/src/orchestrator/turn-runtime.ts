@@ -8,11 +8,12 @@ import { configuredSecrets, logError, redactGitUrl } from '../gitlab/redact.js';
 import { escapeTableCell, renderNote } from '../gitlab/note-streamer.js';
 import { reportExpiredApprovals, resolveApproval } from './lifecycle.js';
 
+import type { GitLabClient } from '../gitlab/client.js';
 import type { SessionChannel } from './channel.js';
 
 export class SessionBusy extends Error {}
 export class StopTurn extends Error {}
-export type Active = { owner: string; controller: AbortController; ownsLease: boolean; speaker?: string };
+export type Active = { owner: string; controller: AbortController; ownsLease: boolean; speaker?: string; speakerIds?: (number | null)[] };
 
 export function formatInboxMessages(items: SessionInboxRow[], secret?: string | readonly string[]) {
   return redactGitUrl(items.map(item => `@${item.senderUsername ?? 'GitLab'}: ${item.content}`).join('\n\n'), secret);
@@ -24,11 +25,20 @@ export class TurnRuntime {
   constructor(readonly config: AppConfig, readonly repo: DetentRepository, private hooks?: SessionLifecycleHooks) {
     this.secrets = configuredSecrets(config);
   }
-  protected async drainInbox(id: string, active: Active, sourceKind?: string) {
+  protected async drainInbox(id: string, active: Active, sourceKind?: string, hot = false) {
     active.controller.signal.throwIfAborted();
     const items = await this.repo.drainSessionInbox(id, active.owner, sourceKind);
+    if (items.length) {
+      const contributors = hot ? active.speakerIds ?? [null] : [];
+      active.speakerIds = [...new Set([...contributors, ...items.map(item => item.senderId ?? null)])];
+    }
     for (const item of items) if (item.sourceKind === 'note' && item.senderUsername) active.speaker = item.senderUsername;
     return items;
+  }
+  protected async speakerAuthorized(active: Active, gitlab: Pick<GitLabClient, 'hasApprovalPermission'>, projectId: number) {
+    const ids = active.speakerIds;
+    return !!ids?.length && (await Promise.all(ids.map(id => id !== null &&
+      gitlab.hasApprovalPermission(projectId, id)))).every(Boolean);
   }
   protected async withLease(
     s: IssueSessionRow,
@@ -111,6 +121,7 @@ export class TurnRuntime {
     const currentCard = async () => (await this.repo.getLatestApproval(s.id))?.id === pending.id;
     const resume = async (session: IssueSessionRow, active: Active) => {
       active.speaker = intent.username;
+      active.speakerIds = [intent.userId];
       if (session.status !== expected || !await currentCard()) return;
       await this.writeApprovalDecision(channel, pending, status, intent.username, comment);
       if (pending.approvalType === 'PLAN') {

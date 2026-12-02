@@ -111,7 +111,7 @@ export async function runHubEvent(gitlab: Pick<GitLabClient, 'createIssue'>, con
   if (session.status === 'DONE') return;
   await orchestrator.repo.enqueueSessionInbox({
     sessionId: session.id, eventId: event.eventId, sourceKind: event.kind,
-    senderUsername: event.actor?.username, content: body,
+    senderId: event.actor?.id, senderUsername: event.actor?.username, content: body,
   });
   try {
     await orchestrator.wakeSession(session, 'inbox');

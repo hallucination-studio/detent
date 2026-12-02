@@ -24,14 +24,14 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
   if (!runner) throw Error('AgentRunner is required');
   const pool = createMySqlPool(config);
   const client = new GitLabClient(config);
-  const repo = new MySqlDetentRepository(pool);
+  const repo = new MySqlDetentRepository(pool, config.approvalMode);
   const capabilities = [...(extensions.capabilities ?? [])];
   const decision = extensions.decisionClient ?? createDecisionClient(config);
   const watchEngine: WatchEngine = new WatchEngine({ config, repo, gitlab: client,
     wakeQueuedIssue: session => orchestrator.wakeQueuedIssue(session),
     wakeMrSession: (session, reason) => mrs.wakeSession(session, reason),
   });
-  const orchestrator = new SessionOrchestrator(config, repo, client, runner, { ...extensions, capabilities }, watchEngine);
+  const orchestrator = new SessionOrchestrator(config, repo, client, runner, { ...extensions, capabilities, decisionClient: decision }, watchEngine);
   const report = (error: unknown) =>
     console.error(redactGitUrl(error instanceof Error ? error.message : String(error), configuredSecrets(config)));
   const mrs = new MergeRequestOrchestrator(config, repo, client, runner, { decision, onNotify: extensions.onNotify,

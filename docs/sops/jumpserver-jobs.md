@@ -4,10 +4,11 @@
 
 The `jumpserver` capability pack bridges Detent's GitLab governance with live infrastructure via **JumpServer Bastion & Job Center**—split into two strictly separated tiers:
 
-- **Read-Only Inspection (`jms_list_nodes`, `jms_list_assets`, `jms_shell`, `delivery::audit`)**:
+- **Read-Only Inspection (`jms_list_nodes`, `jms_list_assets`, `jms_exec`, `delivery::audit`)**:
   - Discovers authorized hosts by node tree, labels, or search.
   - Runs batched read-only diagnostic commands (`commands[1..10]`) in one call using the authorized account for each asset.
-  - Protected by a configurable command and path blocklist and optional **Jev System-One** risk assessment.
+  - A governed Issue can also submit temporary writes through jms_exec. Production writes require a human vote. The execution audit links the commands and assets to their approval.
+  - Validates batch and command format. **Jev System-One** assesses each command when enabled.
 - **Governed Job Execution (`jms_job`, `jms_job_status`)**:
   - Executes either an **Ansible Playbook** (`playbook_path`) or a **Repository Command** (`command`, e.g., `helm upgrade --install`) checked out at the exact merged MR commit SHA (`commit_sha`).
   - Runs **only after** a 5-layer guard passes and the authorized owner (or Bot for non-prod Bot-owned envs) reacts 👍 on the Job Approval Card.
@@ -31,7 +32,7 @@ sequenceDiagram
     participant Poller as DeliveryJobPoller (3s interval)
 
     Agent->>Guard: jms_job(environment, target_project_id, mr_iid, commit_sha, asset_ids, playbook_path | command)
-    Guard->>MySQL: verifyMerge(): MR belongs to session, state=merged, sha==merge_commit_sha, CI!=failed
+    Guard->>GitLab: verifyMerge(): target project and IID match, state=merged, sha==merge_commit_sha, CI!=failed
     Guard->>JMS: resolveTargetAssets(): fetch live assets, check active, not blacklisted, match env rules
     Guard-->>Orch: Guard OK -> renderApprovalCard() -> throw ColdHold
     Orch->>MySQL: Persist PENDING approval + release Pod lease + rm -rf sandbox
@@ -59,7 +60,7 @@ sequenceDiagram
     JMS-->>Poller: Terminal result (SUCCESS or FAILED + sanitized outputSummary)
     Poller->>MySQL: Atomic completeExecution() (prevents duplicate wake-ups across Pods)
     Poller->>Orch: Wake Hub Issue Session with job result summary
-    Orch->>Agent: New Ephemeral Turn: run jms_shell() readback & health check
+    Orch->>Agent: New Ephemeral Turn: run jms_exec() readback & health check
     Poller->>MySQL: acknowledgeCallback()
     Agent->>GitLab: Report verified evidence -> detent_close_issue() (requires latest execution == SUCCESS)
 ```
@@ -92,7 +93,7 @@ flowchart TD
     MemberCheck --> AssetLive
     ProdApprover --> AssetLive
 
-    AssetLive["Live JumpServer Asset Verification\n1. All assets exist & isActive == true\n2. None match blocked_assets\n3. Every asset matches env.match rules"] --> MergeCheck["MR & Commit Binding\n1. MR belongs to this session\n2. MR state == merged\n3. commit_sha == merge_commit_sha\n4. Latest MR pipeline != failed"]
+    AssetLive["Live JumpServer Asset Verification\n1. All assets exist & isActive == true\n2. None match blocked_assets\n3. Every asset matches env.match rules"] --> MergeCheck["MR & Commit Binding\n1. GitLab confirms target project and IID\n2. MR state == merged\n3. commit_sha == merge_commit_sha\n4. Latest MR pipeline != failed"]
     MergeCheck -->|"All Pass"| AccountPick["Account Precedence:\n1. SOP frontmatter account\n2. Hub default_account\n3. First active non-@ account\n(Ansible requires 1 shared account)"]
     AccountPick --> Execute["Submit JumpServer Job\n(is_periodic: false)"]
 ```
@@ -102,15 +103,16 @@ flowchart TD
 ```mermaid
 flowchart LR
     Issue(["Hub Issue\nlabel: delivery::audit\nmode: readonly"]) --> Discover["jms_list_nodes()\njms_list_assets(node_id, labels)"]
-    Discover --> Batch["Single jms_shell() Call\ncommands: [cmd1..cmd10]\n(max 50 assets, 10 cmds/batch)"]
+    Discover --> Batch["Single jms_exec() Call\ncommands: [cmd1..cmd10]\n(max 50 assets, 10 cmds/batch)"]
     Batch --> Guard1["1. Target Asset Check\n(Active + Not Blacklisted)"]
-    Guard1 --> Guard2{"Valid single line and no blocked term?"}
+    Guard1 --> Guard2{"Valid batch of single-line commands?"}
     Guard2 -->|"No"| DenyCmd["Deny command"]
     Guard2 -->|"Yes, Jev enabled"| Jev["Evaluate each command"]
     Jev -->|"Uncertain, error or risky"| DenyCmd
     Jev -->|"Confident read-only"| Run
-    Guard2 -->|"Yes, Jev off"| Run["Execute via KoKo or Job Center and redact output"]
-    Run --> Report["5-15 Line Diagnostic Report\n+ detent_close_issue()"]
+    Guard2 -->|"Jev off in readonly mode"| DenyCmd
+    Run --> Transport["Execute via KoKo or Job Center and redact output"]
+    Transport --> Report["5-15 Line Diagnostic Report\n+ detent_close_issue()"]
 ```
 
 ---
@@ -119,8 +121,8 @@ flowchart LR
 
 | Component | File | Responsibility |
 | :--- | :--- | :--- |
-| **Tools & Guards** | [`packages/delivery/src/jumpserver/tools.ts`](../../packages/delivery/src/jumpserver/tools.ts) | Defines `jms_list_nodes`, `jms_list_assets`, `jms_shell`, `jms_job` (`directExecuteOnApproval: 'handoff'`), `jms_job_status`, `verifyMerge()`, `resolveTargetAssets()`, and `renderApprovalCard()`. |
-| **Command & Asset Guards** | [`packages/delivery/src/jumpserver/guards.ts`](../../packages/delivery/src/jumpserver/guards.ts) | Validates `playbook_path`, checks blocked commands and paths, matches `blocked_assets` & environment `match` rules, integrates optional Jev classification. |
+| **Tools & Guards** | [`packages/delivery/src/jumpserver/tools.ts`](../../packages/delivery/src/jumpserver/tools.ts) | Defines `jms_list_nodes`, `jms_list_assets`, `jms_exec`, `jms_job` (`directExecuteOnApproval: 'handoff'`), `jms_job_status`, `verifyMerge()`, `resolveTargetAssets()`, and `renderApprovalCard()`. |
+| **Command & Asset Guards** | [`packages/delivery/src/jumpserver/guards.ts`](../../packages/delivery/src/jumpserver/guards.ts) | Validates `playbook_path`, checks command format, matches `blocked_assets` & environment `match` rules, integrates optional Jev classification. |
 | **HTTP Client & Pooling** | [`packages/delivery/src/jumpserver/client.ts`](../../packages/delivery/src/jumpserver/client.ts) + [`packages/delivery/src/index.ts`](../../packages/delivery/src/index.ts) | HMAC Signature / Bearer auth, LRU pool of up to 16 `HttpJumpServerClient` instances keyed by config+credential hash, parallel per-asset account lookup, always sets `is_periodic: false`. |
 | **Async Job Poller** | [`packages/delivery/src/jumpserver/job-poller.ts`](../../packages/delivery/src/jumpserver/job-poller.ts) | Scans `delivery_executions` every `DELIVERY_JOB_POLL_INTERVAL_MS` (default `3000ms`, `0` disables), atomically transitions terminal rows (`completeExecution`), wakes the Hub Issue, and records `acknowledgeCallback`. |
 | **Audit Persistence** | [`packages/delivery/src/db/audit.ts`](../../packages/delivery/src/db/audit.ts) | Owns the `delivery_executions` table (initialized via `onInitSchema(pool)`), exposes `/status` execution summary via `formatDeliveryExecutionsStatus`. |
@@ -168,8 +170,24 @@ Set `account: readonly-auditor` in the audit workflow’s frontmatter to select 
 
 ### 4.3 Configure command checks
 
-Set `blocked_commands` in the Hub to replace the default blocklist. A match rejects the entire batch. With `JEV_PROVIDER=off`, the selected account can execute any remaining command. With Jev enabled, every remaining command must pass the read-only assessment.
+For approval-free inspection, enable Jev and grant a restricted asset account through `JUMPSERVER_READONLY_ACCOUNT`. When any command lacks a read-only verdict, governed sessions use write approval and readonly sessions refuse the batch.
 
 ### 4.4 Tune Job Polling or Pipeline Blocking *(Server Env / Hub)*
 - `DELIVERY_JOB_POLL_INTERVAL_MS=3000`: Poll frequency in ms (`0` disables background polling).
 - `JUMPSERVER_BLOCK_FAILED_PIPELINE=true` (or `jumpserver.block_failed_pipeline` in Hub `capabilities.json`): Prevents executing an MR whose latest GitLab pipeline failed.
+
+
+### Recovering a direct execution with an unconfirmed result
+
+A direct write reserves its approval as `UNCONFIRMED` before dispatch. If the worker exits before recording the result, use the approval card to identify the commands, assets and execution time. Check the JumpServer audit and the live state of every target. After the worker lease has ended, an operator with database access can record the verified outcome and evidence using a conditional update. Keep the row unconfirmed while evidence is inconclusive.
+
+```sql
+UPDATE delivery_executions
+SET status = ?, output_summary = ?, finished_at = NOW(3)
+WHERE session_id = ? AND approval_id = ?
+  AND jumpserver_job_url = '' AND status = 'UNCONFIRMED'
+  AND NOT EXISTS (SELECT 1 FROM issue_sessions s
+    WHERE s.id = delivery_executions.session_id AND s.locked_by_pod IS NOT NULL AND s.lock_expires_at > NOW(3));
+```
+
+Bind SUCCESS or FAILED, the operator identity and evidence link in the summary, and the original session and approval IDs. Check that exactly one row changed. This reconciliation does not dispatch commands.

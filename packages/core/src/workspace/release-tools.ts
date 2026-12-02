@@ -43,7 +43,7 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
     }),
     defineExtensionTool({
       name: 'detent_create_release', description: '申请在完整提交 SHA 上创建 Git Tag 或 GitLab Release。',
-      policy: 'always_approve', directExecuteOnApproval: 'resume', schema: releaseSchema,
+      policy: 'always_approve', approverTier, directExecuteOnApproval: 'resume', schema: releaseSchema,
       async guard(input) {
         if (!tagName.safeParse(input.tag_name).success) return { ok: false, reason: '无效的 Tag 名称' };
         const sha = commitSha.safeParse(input.commit_sha);
@@ -97,7 +97,7 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
       },
     }),
     defineExtensionTool({
-      name: 'detent_trigger_pipeline', description: '触发目标仓库流水线。未结束时自动登记终态回调。', policy: 'coding_auto',
+      name: 'detent_trigger_pipeline', description: '触发目标仓库流水线。未结束时自动登记终态回调。', policy: 'coding_auto', approverTier,
       schema: { project, ref: pipelineRef, variables: pipelineVariables.optional(), watch: z.boolean().default(true) },
       async execute({ project, ref, variables, watch = true }, ctx) {
         if (watch && !ctx.watchEngine) throw Error('未配置事件监听引擎，无法登记流水线回调。');

@@ -140,7 +140,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
       }),
     };
     const errors: unknown[] = [];
-    const decide = vi.fn();
+    const decide = vi.fn().mockResolvedValue({ risk_class: { type: 'choice', choice: 'needs_human' } });
     function pod(podId: string) {
       const orch = new SessionOrchestrator({ ...config, podId }, repo, gitlab, runner, {
         decisionClient: { provider: 'custom', threshold: 0.9, decide },
@@ -169,6 +169,8 @@ it('auto-allows local development, resumes an extension approval and a user ques
     ).toBe(401);
     expect((await send({ ...opened, user: { ...actor, id: 99 } })).statusCode).toBe(200);
     expect(await repo.getSessionByIssue(1, 42)).toBeNull();
+    const planned = await repo.getOrCreateSession(1, 42, issue.title);
+    await repo.updateSessionState(planned.id, { permissionMode: 'plan' });
     expect((await send(opened)).statusCode).toBe(202);
     await route.drain();
     const s = (await repo.getSessionByIssue(1, 42))!;
@@ -211,7 +213,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
     });
     expect(gitlab.notes.some(body => body.includes('🔍 工具调用轨迹（2 步）') && body.includes('2. **`detent_create_mr`**'))).toBe(true);
     expect(ids.size).toBe(1);
-    expect(decide).not.toHaveBeenCalled();
+    expect(decide).toHaveBeenCalledOnce();
     expect(runner.run.mock.calls[2][0].prompt).toContain('工具 release，参数 {}');
     expect(runner.run.mock.calls[3][0].prompt).toContain('AskUserQuestion');
     expect(new Set(dirs).size).toBe(4);
@@ -260,7 +262,8 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
       }),
     };
     const pod = new SessionOrchestrator(config, repo, gitlab, runner);
-    await pod.handleIssueOpened(opened);
+    await repo.getOrCreateSession(1, 42, issue.title);
+    await dispatchWebhook(pod, note('/plan'));
     const first = (await repo.getSessionByIssue(1, 42))!;
     const original = (await repo.getLatestPendingApproval(first.id))!;
     const send = (e: GitLabWebhookPayload) => dispatchWebhook(pod, e);
@@ -283,7 +286,7 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     expect(fresh.prompt).toBe('Fresh start');
     expect(fresh.systemPrompt).toContain('仅按重置后的新指令执行');
     expect(fresh.systemPrompt).not.toContain(issue.title);
-    expect(modes).toEqual(['plan', 'plan', 'plan', 'default', 'plan', 'plan']);
+    expect(modes).toEqual(['plan', 'plan', 'plan', 'default', 'plan', 'default']);
     const reset = (await repo.getSessionByIssue(1, 42))!;
     expect(reset.id).toBe(first.id);
     expect(reset.agentSessionId).not.toBe(first.agentSessionId);
@@ -294,9 +297,10 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     await send(reopened);
     await send(reopened);
     expect(await repo.getSessionByIssue(1, 42)).toMatchObject({
-      id: reset.id, status: 'WAITING_PLAN', permissionMode: 'plan', agentSessionId: reset.agentSessionId,
+      id: reset.id, status: 'IDLE', permissionMode: 'default', agentSessionId: reset.agentSessionId,
       lastMessageSeq: 2,
     });
+    await send(note('/plan'));
     const oldPlan = (await repo.getLatestPendingApproval(reset.id))!;
     const count = modes.length;
     await repo.enqueueSessionInbox({ sessionId: reset.id, eventId: 'old-note', sourceKind: 'note', content: 'obsolete' });
@@ -464,7 +468,8 @@ it('applies turn profiles and approval hooks across pods and resumes under the e
     }) };
     const podA = new SessionOrchestrator(config, repo, gitlab, runner, extensions);
     const podB = new SessionOrchestrator({ ...config, podId: 'pod-B' }, repo, gitlab, runner, extensions);
-    await podA.handleIssueOpened(opened);
+    await repo.getOrCreateSession(1, 42, issue.title);
+    await dispatchWebhook(podA, note('/plan'));
     expect(gitlab.getIssue).toHaveBeenCalledWith(1, 42);
     const session = (await repo.getSessionByIssue(1, 42))!;
     const plan = (await repo.getLatestPendingApproval(session.id))!;
@@ -557,9 +562,9 @@ it('renders live Hub help before session creation and preserves pending approval
   const agent = (id: string) => ({ id, path: 'agents/' + id + '/AGENT.md', name: 'AGENT.md', type: 'blob' as const });
   vi.spyOn(client, 'listRepositoryTree').mockImplementation(async (_, dir) => dir === 'agents' ? [agent('code'), agent('setup')] : []);
   vi.spyOn(client, 'getRepositoryFile').mockImplementation(async (_, file) => file === 'capabilities.json' ? null :
-    '---\nrequires: [' + (file.includes('/setup/') ? 'missing' : 'gitlab-onboarding') + ']\ndescription: 示例任务\n---\n操作步骤');
+    '---\nrequires: [' + (file.includes('/setup/') ? 'missing' : 'sample') + ']\ndescription: 示例任务\n---\n操作步骤');
   const worker = new SessionOrchestrator(config, repo, client, { run }, {
-    capabilities: [{ name: 'gitlab-onboarding', enabled: true, tools: [] }],
+    capabilities: [{ name: 'sample', enabled: true, tools: [] }],
   });
   await dispatchWebhook(worker, note('/help'));
   expect(reply).not.toHaveBeenCalled();
@@ -640,4 +645,58 @@ it('uses an authorized early comment to answer the pending question under the pu
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it('changes Issue approval mode only for an authorized Hub actor and keeps the pending card', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-mode-'));
+  try {
+    const repo = new InMemoryDetentRepository();
+    const session = await repo.getOrCreateSession(1, 42, issue.title);
+    const card = await repo.createApprovalRequest(session.id, 'TOOL_USE', 'release', {});
+    await repo.updateSessionState(session.id, { status: 'WAITING_TOOL' });
+    const gitlab = { ...await mockGitLab(root),
+      hasApprovalPermission: async (_project: number, id: number, level = 30) => (id === 8 ? 40 : id === 6 ? 20 : 30) >= level,
+      getRepositoryFile: async () => JSON.stringify({ version: 1, users: [{ id: 'ops', roles: ['prod_approver'], gitlab: { username: 'ops' } }] }),
+    };
+    const run = vi.fn();
+    const pod = new SessionOrchestrator(loadConfig({}), repo, gitlab, { run });
+    for (const [id, username, mode, expected] of [
+      [6, 'guest', 'ask', 'auto'], [7, 'dev', 'ask', 'ask'], [7, 'dev', 'turbo', 'ask'],
+      [8, 'maintainer', 'turbo', 'turbo'], [7, 'dev', 'auto', 'auto'], [9, 'ops', 'turbo', 'turbo'],
+    ] as const) {
+      await dispatchWebhook(pod, note('@bot /mode ' + mode, { ...actor, id, username }));
+      expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_TOOL', approvalMode: expected });
+    }
+    expect(gitlab.notes.at(-1)).toContain('turbo');
+    expect((await repo.getLatestPendingApproval(session.id))?.id).toBe(card.id);
+    expect(run).not.toHaveBeenCalled();
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it('downgrades a running turbo turn when a lower-privilege member steers it', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-steer-mode-'));
+  try {
+    const gitlab = await mockGitLab(root);
+    const repo = new InMemoryDetentRepository();
+    const session = await repo.getOrCreateSession(1, 42, issue.title);
+    await repo.updateSessionState(session.id, { approvalMode: 'turbo' });
+    const writes: unknown[] = [];
+    const run = async ({ gate, drainInbox }: TurnInput) => {
+      const tool = 'mcp__detent__publish';
+      await gate.invokeExtension(tool, { revision: 1 });
+      await dispatchWebhook(pod, note('publish my change', { ...actor, id: 9, username: 'guest' }));
+      await drainInbox!();
+      await dispatchWebhook(pod, note('also update the summary'));
+      await drainInbox!();
+      await gate.invokeExtension(tool, { revision: 2 });
+      return 'done';
+    };
+    const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: root }), repo, gitlab, { run }, {
+      tools: [{ name: 'publish', description: 'Publish revision', policy: 'coding_auto', schema: {},
+        execute: async args => writes.push(args.revision) }],
+    });
+    await pod.handleIssueOpened(opened);
+    expect(writes).toEqual([1]);
+    expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ toolName: 'publish', toolInput: { revision: 2 } });
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

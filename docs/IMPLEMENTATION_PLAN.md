@@ -20,7 +20,7 @@
 | :--- | :--- | :--- | :--- |
 | **Stage 1** | **双包 Monorepo 拆分与 `@detent/core` 4 大扩展点抽象** | `packages/core` (`@detent/core`)<br/>`packages/delivery` (`@detent/delivery` 骨架)<br/>4 个标准扩展接口（`DetentExtensionTool` / `resumeSession` / `TurnProfileResolver` / `SessionLifecycleHooks`） | 1. `packages/core` 零业务词/零业务依赖<br/>2. 原有 25 项测试 100% 通过 + 新增扩展点单测<br/>3. `npm run check` (`tsc` + `knip` + `vitest`) 全绿 |
 | **Stage 2** | **GitLab `merge_request` 合并事件监听与会话自动续跑** | `session_merge_requests` 增加 `merge_commit_sha` / `merged_by` / `merged_at`<br/>`@detent/core` 暴露 `resumeSession`<br/>`@detent/delivery` 接入目标库 MR `merge` Webhook 自动唤醒原 Issue Session | 1. 端到端测试覆盖：`提 Ansible MR -> 人工 Merge -> MR Webhook 触发 -> 自动 --resume 原 Issue Session`<br/>2. 幂等校验（重复 Merge Webhook 不重复唤醒） |
-| **Stage 3** | **JumpServer 适配器（只读巡检 + 任务中心）与合规硬守卫** | `packages/delivery/src/jumpserver/client.ts`（父进程按工具执行门禁）<br/>4 个 JumpServer MCP 工具（`jms_list_assets` / `jms_shell` / `jms_job` / `jms_job_status`）<br/>合规硬守卫（MR 未合入强拦截 + 强制人工审批卡片） | 1. 单测覆盖：MR 未合并或 SHA 不一致时 `jms_job` 被硬守卫直接拦截<br/>2. Plan 模式拒绝执行，Coding 模式仅在硬守卫通过后弹审批卡<br/>3. 只读巡检工具在 `plan` 阶段可用且禁止写命令 |
+| **Stage 3** | **JumpServer 适配器（只读巡检 + 任务中心）与合规硬守卫** | `packages/delivery/src/jumpserver/client.ts`（父进程按工具执行门禁）<br/>5 个 JumpServer MCP 工具（`jms_list_nodes` / `jms_list_assets` / `jms_exec` / `jms_job` / `jms_job_status`）<br/>合规硬守卫（MR 未合入强拦截 + 强制人工审批卡片） | 1. 单测覆盖：MR 未合并或 SHA 不一致时 `jms_job` 被硬守卫直接拦截<br/>2. Plan 模式拒绝执行，Coding 模式仅在硬守卫通过后弹审批卡<br/>3. 只读巡检工具在 `plan` 阶段可用且禁止写命令 |
 | **Stage 4** | **执行审计表与 6 阶段全链路 E2E 验收** | `delivery_executions` MySQL 审计表与仓储<br/>Hub SOP 与生产审批人 RBAC 策略<br/>工作区仓库示例模板 (`examples/hub-workspace/`)<br/>6 阶段全链路端到端集成测试 | 1. 完整跑通：`开变更 Issue -> JumpServer 只读巡检 -> 方案审批 -> 写 Ansible 提 MR -> 人工合并 MR 自动唤醒 -> 执行前二次审批 -> JumpServer 任务中心执行 -> 变更后只读验收 -> 写审计表`<br/>2. 推送前通过本地 `ocr review` 100% 覆盖率审查 |
 
 ---
@@ -38,8 +38,9 @@
    - 使用 `defineExtensionTool` 保留每个工具的 Schema 入参推导，向 SDK 与权限门禁注入同一个异构工具数组。
    - `PermissionGate.preflight` 按工具声明的 `policy` 处理：
      - `'readonly'` -> `plan` / `coding` 均在 guard 通过后放行；
-     - `'coding_auto'` -> `plan` 拒绝，`coding` 在 guard 通过后放行；
-     - `'always_approve'` -> `plan` 拒绝，`coding` 下**必须**先执行 `tool.guard(input, ctx)`（未通过直接返回 `deny(reason)`），通过后返回 `'ask'` 强制弹出 GitLab 审批卡片（支持调用工具自定义的 `renderApprovalCard`）。
+     - `'coding_auto'` -> `plan` 拒绝，`coding` 在 guard 通过后按会话审批模式裁决；
+     - `'by_input'` -> 以 guard 对本次参数的结论选择只读免审、强制人工或标准写入裁决。
+     - `'always_approve'` -> `plan` 拒绝，`coding` 下**必须**先执行 `tool.guard(input, ctx)`（未通过直接返回 `deny(reason)`），通过后按会话模式处理，需要人工确认时弹出 GitLab 审批卡片（支持调用工具自定义的 `renderApprovalCard`）。
    - 冷恢复放行后，执行前的 `tool.guard` 与 `tool.execute` 均接收该审批单的 `ctx.approvalId`。复检失败时终止执行。
 2. **`SessionOrchestrator.resumeSession(sessionId, prompt, opts?)`**：
    - 在分布式租约锁保护下，拉起指定 Session 的新 Turn（自动水合 `.jsonl` 和 Worktree），供业务事件驱动续跑。
@@ -95,19 +96,18 @@ ALTER TABLE session_merge_requests
 1. **JumpServer 配置与签名客户端（`packages/delivery/src/jumpserver/client.ts`）**：
    - 推荐在 Hub 配置 `base_url`，并通过 `$secret:JMS_AK_ID` 和 `$secret:JMS_AK_SECRET` 引用服务端的单把 AccessKey。兼容旧部署的环境变量如下：
      - `JUMPSERVER_BASE_URL`
-     - `JUMPSERVER_READONLY_ACCESS_KEY_ID` / `JUMPSERVER_READONLY_ACCESS_KEY_SECRET`（或 `JUMPSERVER_READONLY_TOKEN`），可用 `JUMPSERVER_READONLY_ACCOUNT` 显式指定旧模式巡检账号
-     - `JUMPSERVER_JOB_ACCESS_KEY_ID` / `JUMPSERVER_JOB_ACCESS_KEY_SECRET`（或 `JUMPSERVER_JOB_TOKEN`），仅供任务中心使用
-     - `JUMPSERVER_INSPECT_ALLOW_PREFIXES`（只读巡检允许的命令白名单，默认如 `systemctl status,nginx -t,df -h,free -m,uptime,ss -tlnp,kubectl get,cat /etc/nginx` 等）
+     - `JUMPSERVER_READONLY_ACCESS_KEY_ID` / `JUMPSERVER_READONLY_ACCESS_KEY_SECRET`（或 `JUMPSERVER_READONLY_TOKEN`），可用 `JUMPSERVER_READONLY_ACCOUNT` 指定目标系统上的受限巡检账号
+     - `JUMPSERVER_JOB_ACCESS_KEY_ID` / `JUMPSERVER_JOB_ACCESS_KEY_SECRET`（或 `JUMPSERVER_JOB_TOKEN`），用于任务中心和经批准的直执
      - `JUMPSERVER_ORG_ID` 可选，`JUMPSERVER_TIMEOUT_MS` 默认 60000。
      - `JUMPSERVER_BLOCKED_ASSETS` 使用逗号分隔资产 ID，忽略大小写。`JUMPSERVER_BLOCK_FAILED_PIPELINE` 默认开启，可用 false 或 0 关闭。
    - 定义干净的 `JumpServerClient` 接口（支持 JumpServer v3/v4 REST API 签名认证）。
-2. **4 个受治理 JumpServer MCP 工具（`packages/delivery/src/jumpserver/tools.ts`）**：
-   - `jms_list_assets`（`policy: 'readonly'`）
-   - `jms_shell`（`policy: 'readonly'`，内置只读命令白名单 + 禁止 `; | & > < $()` 注入检查）
+2. **5 个受治理 JumpServer MCP 工具（`packages/delivery/src/jumpserver/tools.ts`）**：
+   - `jms_list_nodes`、`jms_list_assets`（`policy: 'readonly'`）
+   - `jms_exec` 逐条复核 Jev 纯只读结论，其余调用走写裁决、生产人工审批和 delivery_executions 审计
    - `jms_job`（`policy: 'always_approve'`）：
      - **`guard()` 硬校验**：
-       1. 校验入参指定的 `(project, mr_iid)` 属于当前 Session；
-       2. 从 MySQL 查询该 MR 状态必须为 `merged`，且 `merge_commit_sha` 非空并与请求执行的 `commit_sha` 完全一致；
+       1. 通过 GitLab 实时读取指定项目的 MR，允许跨会话引用；
+       2. 该 MR 的实时状态必须为 `merged`，且 `merge_commit_sha` 非空并与请求执行的 `commit_sha` 完全一致；
        3. 校验该 MR 对应最新 Pipeline 未处于 `failed` 状态（可配置开关）。
      - **自定义审批卡片**：清晰展示 `目标资产组`、`Ansible 仓库与 Playbook 路径`、`已合并 MR 链接与 Commit SHA`、`变更参数变量`，提示运维负责人点 👍 或 `/approve` 放行。
      - **执行与审计**：放行后复核当前 MR，从 GitLab 读取该 SHA 的归档，将批准的 Playbook 提交到任务中心。通过注入的 `DeliveryExecutionTracker` 记录执行 ID、审批单和 MR；Stage 4 已提供共享池 MySQL 实现。
@@ -117,7 +117,7 @@ ALTER TABLE session_merge_requests
 - 单元测试完整覆盖合规硬守卫：
   - MR 仍为 `opened`（未合并）时调用 `jms_job` -> 直接 `deny`，绝不发审批卡也绝不调 JumpServer；
   - `commit_sha` 与 `merge_commit_sha` 不匹配时 -> 直接 `deny`；
-  - 只读巡检命令含写操作或 shell 拼接（如 `nginx -t && rm -rf /`） -> 直接 `deny`；
+  - 只读角色或 Plan 中调用未获纯只读结论的命令 -> 拒绝；
   - MR 已合并且参数合规 -> 弹出定制化生产变更审批卡片，未获当前审批策略授权的人批准不执行（角色级 RBAC 见 Stage 4），批准后成功调用任务中心并返回 Job ID 与审计链接。
 
 ---
@@ -166,7 +166,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 ### Jev 风控验收
 
-使用配置的百炼 Decision Model API 验证 Bash 静态放行、硬门禁、语义放行和失败回退。代码交付在计划获批后执行复合命令，MySQL 中 Bash 审批行数为零；审计通过只读工具执行 `ss -lntp`。单测覆盖超时、响应校验、置信度及密钥隔离。生产执行、发版、方案和审批关单继续验证人工身份。
+使用配置的百炼 Decision Model API 验证远端巡检的语义放行与故障拒绝。代码交付在计划获批后执行复合命令，MySQL 中 Bash 审批行数为零；审计通过只读工具执行 `ss -lntp`。单测覆盖超时、响应校验、置信度及密钥隔离。生产执行、发版、方案和审批关单继续验证人工身份。
 
 ## Stage 10 · V6 控制面基础
 
@@ -197,7 +197,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 - 新 Hub 的 GitLab 首页来自 `examples/hub-workspace/README.md`。Issue 模板提供编辑器内提示，`agents/onboarding/AGENT.md` 指导用户授权目标仓库与申请接入。
 - Hub 与 MR 的 `/help` 走免模型、免会话写入路径。验收实时 Agent 就绪状态、权限、讨论串和首次接管提示。
-- `gitlab-onboarding` 根据 `DETENT_PUBLIC_URL` 和服务端 Webhook 密钥启用。验收只读检查、整组 Maintainer 门槛、生产审批、幂等更新及凭证隔离。
+- 接入 SOP 使用通用 GitLab API。托管回调依赖 DETENT_PUBLIC_URL 和服务端密钥。验收只读检查、整组 Maintainer 门槛、生产审批、幂等更新及凭证隔离。
 - 接入验收从引导首页、群组发现与欢迎工单开始，验证 Developer 无法批准、SRE 批准后新项目的签名 Webhook 能实际启动 MR Worker。在测试环境中通过 `npm run e2e` 验收接入流程。
 
 交互验收覆盖未开通能力零 Agent 调用、就绪场景的简短澄清、Issue 与 MR 的直接回答、生产审批拒绝提示去重与外部人员静默，以及状态、帮助和脱敏的业务执行记录。
@@ -217,7 +217,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 | J-3、J-4 | 检查结构化结果及去除 NUL 的日志回退。同账号批量提交一次，不同账号的巡检分组汇总。混合账号的 Playbook 在上传前拒绝，失败执行写审计并阻止关单。 |
 | J-6、J-7 | 验证 Kafka 进程、监听端口、Topic 列表、日期和主机名。硬拒绝不访问 Jev 或 JumpServer。语义放行要求 pure_readonly、noul ≥ 0.75、impact ≤ 1.35，拒绝展示评分。资产黑名单覆盖巡检及 Playbook。 |
 | J-8 | 校验合并状态、SHA、流水线和生产审批人，对照 ZIP 的 main.yml、runas 与 jms_ 参数，检查 SUCCESS 审计、/status 与自动关单。 |
-| J-9、J-10 | 含密钥的 400/403/500 在 Pod stderr 与工具轨迹中保留脱敏原文，MySQL transcript 无密钥。下一条评论加载 Hub 的前缀、账号、黑名单与启停配置。 |
+| J-9、J-10 | 含密钥的 400/403/500 在 Pod stderr 与工具轨迹中保留脱敏原文，MySQL transcript 无密钥。下一条评论加载 Hub 的账号、资产黑名单与启停配置。 |
 
 ## Stage 17 · 统一工程会话
 
@@ -233,7 +233,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 ## Stage 18 · 批量巡检与异步任务
 
-每轮 Agent 通过带令牌认证的回环 HTTP MCP 调用工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。通过 `jms_list_assets` 查询资产，向 `jms_shell` 传入 `commands` 数组完成批量巡检。生产审批通过后，`jms_job` 异步提交任务并返回链接，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。统一工单与生产变更场景还需验证跨 Pod 恢复、超过 30 秒的工具调用和失败任务拒绝关单。
+每轮 Agent 通过带令牌认证的回环 HTTP MCP 调用工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。通过 `jms_list_assets` 查询资产，向 `jms_exec` 传入 `commands` 数组完成批量巡检。生产审批通过后，`jms_job` 异步提交任务并返回链接，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。统一工单与生产变更场景还需验证跨 Pod 恢复、超过 30 秒的工具调用和失败任务拒绝关单。
 
 ## Stage 19 · 减少审批恢复轮次与 GitLab 交互升级
 
@@ -247,7 +247,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 - **Hub 用户目录（`@detent/core` + `@detent/delivery` Breaking Refactor）**：在 Hub 根目录引入 `users.json`（稳定 `id`、`gitlab.username`、可扩展 `channels`、禁止存 GitLab 数字 ID），并纳入 Hub 写保护；彻底移除 `DELIVERY_PROD_APPROVERS` 与 `capabilities.json` 的裸 `@username`，统一采用 `user:`/`group:`/`role:`/`bot` 引用。
 - **MR 工作流与原生 OCR（`@detent/core`）**：引入 `workflows/mr/global.json`、`workflows/mr/projects/<group>/<repo>.json`、`workflows/ocr/global-rule.json` 与 `mr_workflow_runs` MySQL 表；MR 与 GitLab CI 并行触发原生 `ocr review`（三层规则追加叠加、隔离 `HOME`、fail-closed）及可选自定义步骤；CI 工程失败走源分支有界修复，OCR 业务逻辑问题阻塞并通知人工修复；全部门禁与 `canAutoMergeMr` 生产路径守卫通过后统一重写 MR 描述（保留 Issue 链接与折叠原文）并执行 SHA 绑定 Squash 合并及删源分支。
-- **Onboarding 引导与模板**：`detent_check_project_onboarding` 增加分支预览、CI 与 OCR 规则探测；更新 `agents/onboarding/AGENT.md`、`skills/mr-auto-merge/SKILL.md`、`Dockerfile`（内置 `@alibaba-group/open-code-review@1`）与架构活文档，完整方案见 [MR_AUTOMERGE_PLAN.md](MR_AUTOMERGE_PLAN.md)。
+- **Onboarding 引导与模板**：接入 SOP 通过 GitLab API 完成分支预览、CI 与 OCR 规则探测；更新 `agents/onboarding/AGENT.md`、`skills/mr-auto-merge/SKILL.md`、`Dockerfile`（内置 `@alibaba-group/open-code-review@1`）与架构活文档，完整方案见 [MR_AUTOMERGE_PLAN.md](MR_AUTOMERGE_PLAN.md)。
 
 ## Stage 21 · 统一 Webhook 封装、通用事件监听（Watch）与 Issue 极速闭环
 
@@ -268,3 +268,18 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 | 1.9–1.10 | 刚授予 Hub Owner 后的写文件 404 以 1.5 秒间隔最多重试三次；黑盒 C1、C5、R1 通过 GitLab 可见输出核验身份、选项、反链与拒批结果。 |
 
 本阶段本地门禁为 `npm run check`。完整 LLM 黑盒 E2E 由架构师另行调度。
+
+## 自主性架构演进 Phase 1
+
+- 新 Issue、重置和重开从默认编码模式处理，显式 Plan 沿用方案卡、投票和冷恢复。
+- MySQL 增量迁移保存会话的三档审批模式。验收覆盖 Hub 指令权限、持久化以及模式切换时已有审批卡的有效性。
+- 外部工具统一由 PermissionGate 裁决。验收覆盖三档路由、Jev 故障和阈值边界、生产与 Hub 治理钉死人工、触发者降级、写入额度和连续失败熔断。通过 `npm run check` 验证。
+
+## 自主性架构演进 Phase 2
+
+- 真实 SDK 轮次执行构建脚本，核验项目产物、Hub 文件、符号链接、尚未创建的治理路径及越界写入。核心测试覆盖角色、Plan、禁用 Bash 与服务端凭据检查。
+- 远端巡检验证批次格式、授权资产、受限账号及可选的逐命令 Jev 评估；生产作业继续核验合并 SHA 和审批记录。
+
+## V7 自主性 Phase 3 验收
+
+同一 Issue 中验证 GitLab GET、低风险写与强制人工治理写入，确认请求者具备资源访问权限且当前工单遵循轮末关单。验证只读角色拒绝未通过 Jev 的远端命令，生产直执由负责人投票并关联执行审计，进程中断时按 UNCONFIRMED 原记录核验结算；验证未在会话登记的已合并 MR、SHA 不匹配和审批后资产漂移。运行 `npm run check`、`npm run build` 与原生 OCR 审查。

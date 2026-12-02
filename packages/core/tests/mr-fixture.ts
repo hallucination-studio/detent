@@ -55,7 +55,8 @@ export async function setup(draft = true) {
     wakeQueuedIssue: session => issueWorker.wakeQueuedIssue(session),
     wakeMrSession: (session, reason) => worker.wakeSession(session, reason) });
   const issueWorker = new SessionOrchestrator(config, repo, gitlab, { run: runIssue }, {}, watchEngine);
-  const decide = mockFn().mockResolvedValue({ action: { type: 'choice', choice: 'run' } });
+  const decide = mockFn().mockResolvedValue({ action: { type: 'choice', choice: 'run' },
+    risk_class: { type: 'choice', choice: 'safe_reversible' }, safe_to_auto_approve: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 1 } });
   const onNotify = mockFn();
   const worker = new MergeRequestOrchestrator(config, repo, gitlab, { run }, { decision: { provider: 'custom', threshold: 0.9, decide }, onNotify,
     watchEngine,

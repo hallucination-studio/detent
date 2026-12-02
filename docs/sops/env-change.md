@@ -6,7 +6,7 @@
 
 1. **Single-Service `prod` Promotion**: Automatically spawned by a completed `delivery::release` Issue (or opened manually) to promote one verified service from `pre` to `prod`.
 2. **Whole-Environment Batch Release (`pre -> prod`)**: Compares all services between `pre` and `prod` configuration files in the GitOps/Chart/Ansible repo, checks every changed service against live `pre` health, and promotes the whole batch atomically.
-3. **Day-2 Config & Infrastructure Tuning**: Scaling replicas, tuning Nginx/JVM/Ansible parameters, updating Helm values, or provisioning a new ops repository (`detent_create_project`).
+3. **Day-2 Config & Infrastructure Tuning**: Scaling replicas, tuning Nginx/JVM/Ansible parameters, updating Helm values, or provisioning a new ops repository (GitLab API POST projects).
 4. **Independent Rollback & Emergency Stop-Bleed**: Reverts a single target environment (e.g., `prod`) back to a known stable Tag/config without touching `pre`, skipping forward-promotion predecessor gates.
 
 ### Key Safety Guarantees
@@ -26,7 +26,7 @@ flowchart TD
 
     Mode -->|"1. Single-Service prod\n(from release Issue)"| PreCheck["Predecessor Check\nVerify target Tag == pre config\nAND live pre running image & health"]
     Mode -->|"2. Whole-Env Batch\n(pre -> prod)"| DiffAll["Diff ALL services\nbetween pre & prod configs"] --> PreCheck
-    Mode -->|"3. Day-2 Tuning\n(Scale / Config / New Repo)"| InspectTarget["Inspect target env assets\n(jms_list_assets + jms_shell)"]
+    Mode -->|"3. Day-2 Tuning\n(Scale / Config / New Repo)"| InspectTarget["Inspect target env assets\n(jms_list_assets + jms_exec)"]
     Mode -->|"4. Independent Rollback /\nEmergency Stop-Bleed"| InspectTarget
 
     PreCheck --> PreOK{"All promoted services\nmatch & healthy in pre?"}
@@ -46,7 +46,7 @@ flowchart TD
     JobApprove -->|"Non-owner 👍"| Denied["Post Named Denial:\nRequires @target-owner"]
     JobApprove -->|"Owner 👍"| DirectExec["Direct-Execute (handoff)\nSubmit JumpServer Job"]
     DirectExec --> Poller["DeliveryJobPoller\nWakes Session on Terminal State"]
-    Poller --> Verify["jms_shell() Readback\nVerify live values & health"]
+    Poller --> Verify["jms_exec() Readback\nVerify live values & health"]
     Verify --> VerifyOK{"Matches Merged MR &\nHealthy?"}
     VerifyOK -->|"Yes"| Close["detent_close_issue()\nArchive worktrees + Mark DONE"]
     VerifyOK -->|"No"| KeepOpen["Keep Issue Open\nTrigger Recovery / Report Diff"]
@@ -66,7 +66,7 @@ sequenceDiagram
     participant Cluster as Live pre & prod Cluster
 
     Dev->>GitLab: Open delivery::env-change ("Promote service to prod v1.36.1")
-    Detent->>Cluster: Inspect pre values + live pre Pod image (via jms_shell)
+    Detent->>Cluster: Inspect pre values + live pre Pod image (via jms_exec)
     Cluster-->>Detent: pre is running v1.36.0 (expected v1.36.1)
     Detent->>GitLab: BLOCKED! Report expected v1.36.1 vs actual v1.36.0.\n0 MRs created. Prompt: fix pre or require @e2e-sre Break-Glass.
 

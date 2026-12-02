@@ -11,7 +11,7 @@ export function validatePlaybookPath(playbookPath: string) {
 const effects = { pure_readonly: '纯只读诊断', read_sensitive_secret: '读取敏感凭据或密钥',
   state_mutating: '更改文件、服务或系统状态', ambiguous: '无法确定影响' };
 
-export async function evaluateRemoteInspectCommand(decision: DecisionClient, command: string) {
+async function evaluateRemoteInspectCommand(decision: DecisionClient, command: string) {
   try {
     const { effect, zero_side_effect: safety, impact } = await decision.decide({
       surface: 'remote_jumpserver_readonly_inspect', command,
@@ -35,15 +35,11 @@ export async function evaluateRemoteInspectCommand(decision: DecisionClient, com
   }
 }
 
-export async function validateShellCommands(commands: readonly string[], blockedCommands: readonly string[], decision?: DecisionClient) {
+export async function validateShellCommands(commands: readonly string[], decision?: DecisionClient) {
   if (!Array.isArray(commands) || !commands.length || commands.length > 10) return deny('每次巡检必须传入 1 至 10 条命令');
   for (const cmd of commands) {
     if (typeof cmd !== 'string' || !cmd.trim() || cmd.length > 512 || /[\r\n\0]/.test(cmd))
       return deny('巡检命令必须为非空单行字符串，最多 512 字符且不得包含 NUL');
-    const hit = blockedCommands.find(item => item.includes('/') || item.startsWith('id_')
-      ? cmd.includes(item)
-      : new RegExp('(?<![\\w-])' + item.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?![\\w-])').test(cmd));
-    if (hit) return deny(`命令「${cmd}」命中只读黑名单「${hit}」`);
   }
   if (decision) {
     const results = await Promise.all(commands.map(cmd => evaluateRemoteInspectCommand(decision, cmd)));

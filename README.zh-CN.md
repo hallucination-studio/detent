@@ -40,7 +40,7 @@ Detent 分为三个工作区包。
    - **彻底解耦 Issue 与单一仓库/单一 MR**：在同一个 Issue Session 中，由 Agent 自主决定拉取哪几个 GitLab 业务仓库、创建几个 Worktree（`0..N`）、提交几个跨项目或同项目的 Merge Request（`0..N`），并支持联动 GitLab Pipeline。
 2. **双层审批门禁（Dual-Layer Approval Gate）**
    - **宏观需求/方案审批（Plan Gate）**：新建 Issue 默认先进入只读 `plan` 模式探索代码并输出《实施方案审批卡》，人工在 Issue 中点 👍 或回复 `/approve` 后才进入编码执行。
-   - **微观运行时工具审批（Hook Gate）**：对接 Agent `canUseTool`，编码阶段沙箱内常规文件读写与内置 `detent_*` 工作区工具自动放行，高危操作（如需审批的 `Bash` 命令、`AskUserQuestion`）实时向 Issue 投递【工具执行审批卡片】，支持点 👍/👎 或 `/approve`、`/reject` 控制。
+   - **微观运行时工具审批（Hook Gate）**：对接 Agent `canUseTool`，编码阶段沙箱内常规文件读写与内置 `detent_*` 工作区工具自动放行，高危操作（如外部写入、`AskUserQuestion`）实时向 Issue 投递【工具执行审批卡片】，支持点 👍/👎 或 `/approve`、`/reject` 控制。
 3. **100% 无状态 Pod 架构（Stateless Pod，零 PVC / 零本地磁盘依赖）**
    - Pod 仅在单轮对话执行期使用 `/tmp/detent-sandboxes/turn-<uuid>` 临时沙箱（轮次结束即焚 `rm -rf`）。
    - 跨轮次、跨 Pod 负载均衡或容器重启时，自动从 **MySQL 增量消息表** 水合 Agent `.jsonl` 会话上下文，并从 **GitLab 远端分支 + MySQL `uncommitted_diff` 补丁** 秒级浅克隆还原多项目工作区。
@@ -104,7 +104,7 @@ Detent。向我报告 Hub 链接、Bot 用户名和三行使用说明。全程�
 
 [安装 SOP](./INSTALL.md) · [Dockerfile](./Dockerfile) · [Compose 服务配置](./docker-compose.yml)
 
-安装后可直接在 Hub 新建 Issue，选择 `onboarding` 模板或添加 `agent::onboarding` 标签，填写项目或群组路径。Bot 需要在每个目标项目拥有 Maintainer 权限。服务端配置 `DETENT_PUBLIC_URL` 和 Webhook 密钥后启用 `gitlab-onboarding`，生产审批人确认后写入 Webhook。在工单或 Bot 受理的 MR 中发送 `/help` 可查看指令。[Hub 使用指南](./examples/hub-workspace/README.md) · [接入 Agent](./examples/hub-workspace/agents/onboarding/AGENT.md)
+安装后可直接在 Hub 新建 Issue，选择 `onboarding` 模板或添加 `agent::onboarding` 标签，填写项目或群组路径。Bot 需要在每个目标项目拥有 Maintainer 权限。服务端配置 `DETENT_PUBLIC_URL` 和 Webhook 密钥后可通过通用 GitLab API 配置托管回调，生产审批人确认后写入 Webhook。在工单或 Bot 受理的 MR 中发送 `/help` 可查看指令。[Hub 使用指南](./examples/hub-workspace/README.md) · [接入 Agent](./examples/hub-workspace/agents/onboarding/AGENT.md)
 
 
 ### 自动配置
@@ -153,7 +153,7 @@ npm run e2e:down  # 拆除测试环境
 
 ## Issue 内交互使用手册
 
-每轮 Agent 通过带令牌认证的回环 HTTP MCP 调用工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。通过 `jms_list_assets` 查询资产，向 `jms_shell` 传入 `commands` 数组完成批量巡检。生产审批通过后，`jms_job` 异步提交任务并返回链接，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。
+每轮 Agent 通过带令牌认证的回环 HTTP MCP 调用工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。通过 `jms_list_assets` 查询资产，向 `jms_exec` 传入 `commands` 数组完成批量巡检。生产审批通过后，`jms_job` 异步提交任务并返回链接，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。
 
 ### 工单闭环
 
@@ -170,7 +170,7 @@ Hub SOP 通过 `close_policy: manual | auto | approve` 选择关单策略。默�
    - Detent 自动打上 `detent::planning` 标签，Agent 分析代码后输出《实施方案审批卡片》，标签变为 `detent::waiting-approval`。
    - 您只需在该条方案评论下 **点一个 👍**（或评论 `/approve`），Agent 立即进入 `detent::coding` 模式；若方案不满意，直接评论修改意见即可让 Agent 重新调整方案。
 3. **审批运行时高危工具（第二层 Hook 审批）**：
-   - 编码过程中，Agent 常规读写文件自动放行；当执行需审批的 `Bash` 命令或向您提问时，Issue 下会弹出【工具执行审批卡片】。
+   - 编码过程中，Agent 常规读写文件自动放行；当执行需审批的外部写入或向您提问时，Issue 下会弹出【工具执行审批卡片】。
    - 对该卡片 **点 👍**（或评论 `/approve`）即可放行继续；**点 👎**（或评论 `/reject <原因>`）则拒绝执行并将原因反馈给 Agent。
 4. **跨项目多 MR 与多轮迭代**：
    - Agent 完成修改后会在 `backend/order-service` 和 `infra/api-gateway` 分别推送分支并创建 MR，将所有 MR 链接与 Pipeline 状态汇总在评论底部。
@@ -223,7 +223,7 @@ Webhook 返回 `202` 表示事件已进入当前进程的内存队列。正常�
 
 ### 可选 Jev 风控
 
-本地 Bash 先执行确定性硬门禁和静态白名单校验，再由 System One 评估符合条件的命令。只读或 Plan 模式仅放行高置信度的纯只读操作，编码模式还可放行仅影响临时工作区的开发命令。遇到超时、无效响应、低置信度或超出影响上限时，编码模式转人工审批，巡检和只读模式直接拒绝。放行记录写入 Issue 折叠轨迹。
+本地 Bash 在编码轮次使用文件系统沙箱。Plan、只读角色和显式禁用 Bash 的流程均关闭本地 Shell。Jev 对远端巡检和外部写入按各自策略评估。
 
 `JEV_PROVIDER` 默认为 `off`，支持阿里云百炼 Decision Model API、TypeSafe 和自托管兼容服务。百炼使用工作区端点和 API Key。密钥由服务端持有，Agent 子进程、日志和评论均隔离脱敏。Delivery 复用同一客户端评估只读巡检，并校验命令、资产和账号授权。方案、发布、生产任务和审批关单继续执行人工授权。[配置示例](./.env.example)
 
@@ -236,10 +236,9 @@ Webhook 返回 `202` 表示事件已进入当前进程的内存队列。正常�
 | `JUMPSERVER_BASE_URL` / `JUMPSERVER_ORG_ID` | 旧环境配置的服务地址与可选组织 ID。 |
 | `JUMPSERVER_READONLY_TOKEN` 或 `JUMPSERVER_READONLY_ACCESS_KEY_ID` + `JUMPSERVER_READONLY_ACCESS_KEY_SECRET` | 旧环境配置的资产查询和巡检凭证。 |
 | `JUMPSERVER_JOB_TOKEN` 或 `JUMPSERVER_JOB_ACCESS_KEY_ID` + `JUMPSERVER_JOB_ACCESS_KEY_SECRET` | 旧环境配置的任务中心执行凭证。 |
-| `JUMPSERVER_READONLY_ACCOUNT` / `JUMPSERVER_TIMEOUT_MS` | 可显式指定旧模式巡检账号，操作超时默认为 60000 毫秒。 |
+| `JUMPSERVER_READONLY_ACCOUNT` / `JUMPSERVER_TIMEOUT_MS` | 指定 Jev 纯只读巡检的受限账号，操作超时默认为 60000 毫秒。 |
 | `DELIVERY_JOB_POLL_INTERVAL_MS` | Delivery 任务扫描间隔，默认 3000 毫秒，设为 0 可停用定时扫描。 |
 | `JUMPSERVER_KOKO_HOST` / `JUMPSERVER_KOKO_PORT` / `JUMPSERVER_KOKO_HOST_KEY` | 配置主机后巡检通过 KoKo 执行。端口默认 2222，可用 SHA256 指纹或 base64 公钥固定主机密钥。 |
-| `JUMPSERVER_BLOCKED_COMMANDS` | 逗号分隔，覆盖默认命令和路径黑名单。命中即拒绝。Jev 开启时复核其余命令，关闭时直接放行。 |
 | `AGENT_TURN_TIMEOUT_MS` | Issue 单轮总超时，默认 600000 毫秒，0 表示不限时。 |
 | `JUMPSERVER_BLOCKED_ASSETS` / `JUMPSERVER_BLOCK_FAILED_PIPELINE` | 禁用资产 ID 列表默认空。失败流水线默认阻止执行，可用 `false` 或 `0` 关闭。 |
 | `DELIVERY_PROD_APPROVERS` | 逗号分隔的 GitLab 用户名，忽略大小写。配置名单时，生产审批人还须达到 Hub 项目的 `GITLAB_MIN_ACCESS_LEVEL`。 |
@@ -290,4 +289,4 @@ detent/
 
 服务端设置 `DETENT_SECRET_CUSTOM_MCP_TOKEN` 后，可在 MCP 请求头中引用 `${secret:CUSTOM_MCP_TOKEN}`。JumpServer 推荐由同一个 `auth` 对象通过 `$secret:JMS_AK_ID` 和 `$secret:JMS_AK_SECRET` 引用密钥，供巡检与 Ansible 共用。配置缺失时，帮助评论显示所需环境变量名。管理员负责确认接收凭证的目标地址。
 
-先使用流程 `account`，其次使用 Hub `default_account`。两者均未设置时，逐资产按 JumpServer 返回顺序选择首个有效授权账号，跳过停用账号和以 `@` 开头的虚拟账号。巡检按账号分组并汇总结果。单个 Ansible 任务要求所有目标使用同一账号，否则须指定共同的 `account` 或分组执行。缺少有效账号时，错误指出对应资产。[Hub 模板](examples/hub-workspace/capabilities.json)
+关闭 Jev 的巡检使用服务端指定的只读账号。其他操作先使用流程 `account`，其次使用 Hub `default_account`。两者均未设置时，逐资产按 JumpServer 返回顺序选择首个有效授权账号，跳过停用账号和以 `@` 开头的虚拟账号。巡检按账号分组并汇总结果。单个 Ansible 任务要求所有目标使用同一账号，否则须指定共同的 `account` 或分组执行。缺少有效账号时，错误指出对应资产。[Hub 模板](examples/hub-workspace/capabilities.json)

@@ -302,7 +302,7 @@ export class Scenario {
   async shellEvidence(session: Session, evidence: RegExp, afterSeq = 0, afterTime = 0, command?: RegExp) {
     const calls = new Set<string>();
     for await (const { block, timestamp } of this.transcriptBlocks(session, afterSeq)) {
-      if (block.type === 'tool_use' && /^(?:mcp__detent__)?jms_shell$/.test(block.name) &&
+      if (block.type === 'tool_use' && /^(?:mcp__detent__)?jms_exec$/.test(block.name) &&
           (!afterTime || Date.parse(timestamp) >= afterTime) && (!command || command.test(JSON.stringify(block.input.commands)))) calls.add(block.id);
       if (block.type !== 'tool_result' || !calls.has(block.tool_use_id) || block.is_error) continue;
       const texts = typeof block.content === 'string' ? [block.content] :
@@ -348,10 +348,15 @@ export class Scenario {
   }
 
   async createApprovedProject(iid: number, plan: Session, path: string) {
-    const { session } = await this.approveProduction(iid, plan.last_message_seq, 'detent_create_project', async () => {
+    const { session } = await this.approveProduction(iid, plan.last_message_seq, 'detent_gitlab_api', async () => {
       assert.equal(await this.gl.lookupProject(path), null);
     });
-    const issue = await this.state(iid, 'IDLE', session.last_message_seq);
+    const { session: hook } = await this.approveProduction(iid, session.last_message_seq, 'detent_gitlab_api', async () => {
+      const created = await this.gl.lookupProject(path);
+      assert.ok(created);
+      assert.equal((await this.gl.hooks(created.id)).length, 0);
+    });
+    const issue = await this.state(iid, 'IDLE', hook.last_message_seq);
     const project = await this.gl.lookupProject(path);
     assert.ok(project, 'Approved repository was not created: ' + path);
     this.ctx.registerProject(project.id);
@@ -626,7 +631,7 @@ async function sop6(h: Scenario) {
     await h.gl.postNote(h.ctx.hub, iid, '确认沿用 Hub 全局默认配置，请提交接入方案。', 'sre');
   }
   const plan = await h.approvePlan(iid, first.status === 'WAITING_TOOL' ? first.last_message_seq : 0);
-  const { session } = await h.approveProduction(iid, plan.last_message_seq, 'detent_onboard_project', async () => {
+  const { session } = await h.approveProduction(iid, plan.last_message_seq, 'detent_gitlab_api', async () => {
     assert.equal((await h.gl.hooks(payment.id)).length, 0);
   });
   await h.done(iid, { afterSeq: session.last_message_seq });
@@ -1173,8 +1178,9 @@ async function sop15(h: Scenario) {
     const inspections = new Set<string>();
     let sawBranches = false;
     for await (const { block } of h.transcriptBlocks(first)) {
-      if (block.type === 'tool_use' && block.name.replace(/^mcp__detent__/, '') === 'detent_check_project_onboarding' &&
-          [String(api.id), api.path_with_namespace].includes(String(block.input.project))) inspections.add(block.id);
+      if (block.type === 'tool_use' && block.name.replace(/^mcp__detent__/, '') === 'detent_gitlab_api' &&
+          block.input.method === 'GET' && [String(api.id), encodeURIComponent(api.path_with_namespace)].some(ref =>
+            String(block.input.path).split('?')[0] === '/api/v4/projects/' + ref + '/repository/branches')) inspections.add(block.id);
       if (block.type === 'tool_result' && inspections.has(block.tool_use_id) && !block.is_error) {
         const result = JSON.stringify(block.content);
         sawBranches ||= products.every(branch => result.includes(branch));
@@ -1186,7 +1192,7 @@ async function sop15(h: Scenario) {
     const plan = await h.state(iid, 'WAITING_PLAN', first.last_message_seq);
     await h.approve(iid, await h.card(plan, 'PLAN'), 'sre');
     const waiting = await h.state(iid, 'WAITING_TOOL', plan.last_message_seq);
-    const onboard = await h.card(waiting, 'TOOL_USE', 'detent_onboard_project');
+    const onboard = await h.card(waiting, 'TOOL_USE', 'detent_gitlab_api');
     assert.equal((await h.gl.hooks(api.id)).length, 0, 'Webhook installed before SRE approval');
     await h.approve(iid, onboard, 'sre');
     const hubProject = await h.gl.project(gitlab.hubProjectPath);

@@ -1,11 +1,6 @@
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { GitLabClient } from '../src/gitlab/client.js';
 import { expect, it, vi } from 'vitest';
 import { createDecisionClient, loadConfig, resolveJevEndpoint, type DecisionQuestion } from '../src/index.js';
-import { PermissionGate } from '../src/agent/permission-gate.js';
-import { InMemoryDetentRepository } from './memory-repository.js';
 
 const base = 'https://workspace.example';
 const full = base + '/compatible-mode/v1/systemone';
@@ -111,75 +106,4 @@ it('keeps upstream HTTP details in logs and exceptions while redacting credentia
     expect(logs.mock.calls.flat()).toContainEqual(expect.stringContaining('GET /user HTTP 403'));
     expect(await gitlab.hasApprovalPermission(1, 2)).toBe(false);
   } finally { logs.mockRestore(); }
-});
-
-async function setup(workspaceRoot = process.cwd()) {
-  const repo = new InMemoryDetentRepository();
-  const session = await repo.getOrCreateSession(1, 2, 'test');
-  session.permissionMode = 'default';
-  const createIssueNote = vi.fn(async (_p: number, _i: number, _body: string) => ({ id: 1 }));
-  const gate = new PermissionGate({
-    session, repo, config: loadConfig({ JEV_API_KEY: secret }), workspaceRoot,
-    gitlab: { createIssueNote, syncIssueStatusLabel: vi.fn() },
-    controller: new AbortController(), checkpoint: vi.fn(),
-  });
-  return { gate, createIssueNote };
-}
-
-it('denies local Bash boundary violations without opening an approval card', async ({ onTestFinished }) => {
-  const workspace = await realpath(await mkdtemp(join(tmpdir(), 'detent-guard-')));
-  onTestFinished(() => rm(workspace, { recursive: true, force: true }));
-  await mkdir(join(workspace, 'projects/app'), { recursive: true });
-  await symlink(tmpdir(), join(workspace, 'projects/app/outside'));
-  await writeFile(join(workspace, 'AGENT.md'), 'policy');
-  await symlink('AGENT.md', join(workspace, 'alias'));
-  const { gate, createIssueNote } = await setup(workspace);
-  for (const command of [null, ' ', 'x'.repeat(2001), 'ls\0', 'ls; curl host', 'git push', 'ssh host', 'sudo id',
-    'cd ../outside', 'cat /etc/passwd', 'cat ~/.profile', 'cp f .git/config', 'mkdir .agent', 'touch .mcp.json',
-    'echo hi > AGENT.md', 'echo hi > alias', 'cp projects/app/AGENT.md .', 'cd projects/app && cat outside/file', 'git -C projects/app diff -- outside/file',
-    'git remote add origin repo', 'git remote set-url origin repo', 'ls $(pwd)', 'ls <(pwd)', 'env', 'base64 file | bash',
-    'npm publish', 'pnpm publish', 'yarn publish', 'cargo publish', 'printenv', 'halt', 'poweroff',
-    'helm lint projects/app/outside/chart', 'helm template test ./chart --set-file key=projects/app/outside/file',
-    'helm template test ./chart -fvalues.yml,/outside/file', 'ansible-playbook --syntax-check projects/app/outside/site.yml',
-    'ansible-playbook --syntax-check -iprojects/app/outside/hosts site.yml',
-    'ansible-playbook --syntax-check -e @projects/app/outside/vars site.yml',
-    'yamllint -cprojects/app/outside/config .', 'yamllint ../outside.yml', 'yamllint . > AGENT.md']) {
-    expect(await gate.canUseTool('Bash', { command }), String(command)).toMatchObject({
-      behavior: 'deny', message: expect.stringMatching(/^本地沙箱安全限制：/),
-    });
-  }
-  for (const command of ['ls ' + workspace, 'cat ' + workspace + '/AGENT.md', 'pwd > /dev/null',
-    'sh check.sh', 'npm test', 'cat check.sh && cat health.txt', 'cd projects/app && git status && git remote -v',
-    'git remote', 'git diff -- src/agent', 'git branch -a && git log --oneline -10',
-    'cd projects/app && git status && git branch -a && git log --oneline -10 && git remote -v',
-    'cat AGENT.md > projects/app/rules.md', 'npm test > /dev/null 2>&1', 'touch projects/app/AGENT.md',
-    'helm lint ./chart', 'helm template release ./chart -f skills/values.yml', 'helm show values ./chart',
-    'helm version', 'helm dependency list ./chart', 'helm template app ./helm --kube-version 1.30 -fvalues.yml',
-    'ansible-playbook --syntax-check -i localhost, playbooks/site.yml',
-    'yamllint skills/config.yml'])
-    expect(await gate.canUseTool('Bash', { command }), command).toMatchObject({ behavior: 'allow' });
-  expect(createIssueNote).not.toHaveBeenCalled();
-});
-
-it('restricts Helm to offline inspection and ansible-playbook to syntax checking', async () => {
-  const { gate, createIssueNote } = await setup();
-  for (const args of [
-    'upgrade release ./chart', 'install release ./chart', 'dependency update ./chart',
-    'template release ./chart --kubeconfig=config', 'lint ./chart --KUBE-CONTEXT=test',
-    'template release ./chart --output-dir out', 'template release ./chart -oout',
-    'template release ./chart --dry-run=server', 'show values ./chart --repo=https://charts.example',
-    'template release ./chart --post-renderer script', 'template release ./chart --validate',
-  ]) {
-    expect(await gate.canUseTool('Bash', { command: 'helm ' + args }), args).toMatchObject({
-      behavior: 'deny', message: expect.stringContaining('仅允许离线 Helm Chart 静态校验与渲染（lint/template/show）'),
-    });
-  }
-  for (const args of ['site.yml', 'site.yml -- --syntax-check', ...[
-    '--become', '-b', '--private-key=key', '--ask-pass', '-k', '--ask-become-pass', '-K', '--connection=local', '-clocal',
-  ].map(flag => '--syntax-check ' + flag + ' site.yml')]) {
-    expect(await gate.canUseTool('Bash', { command: 'ansible-playbook ' + args }), args).toMatchObject({
-      behavior: 'deny', message: expect.stringContaining('本地沙箱仅允许 ansible-playbook --syntax-check 语法检查，远端执行请走受治理发布工具'),
-    });
-  }
-  expect(createIssueNote).not.toHaveBeenCalled();
 });

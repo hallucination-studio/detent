@@ -39,10 +39,10 @@ async function bastion(exec: (channel: ServerChannel, command: string, user: str
     vi.unstubAllGlobals();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
   });
-  function client(pin = publicKey) {
+  function client(pin = publicKey, timeout = 1) {
     return new HttpJumpServerClient(loadDeliveryConfig({ JUMPSERVER_BASE_URL: 'https://jms.test',
       JUMPSERVER_KOKO_HOST: '127.0.0.1', JUMPSERVER_KOKO_PORT: String((server.address() as AddressInfo).port), JUMPSERVER_KOKO_HOST_KEY: pin,
-      JUMPSERVER_READONLY_TOKEN: reader, JUMPSERVER_TIMEOUT_MS: '1' }));
+      JUMPSERVER_READONLY_TOKEN: reader, JUMPSERVER_JOB_TOKEN: 'writer', JUMPSERVER_TIMEOUT_MS: String(timeout) }));
   }
   return { client, fetch, password, reader, publicKey };
 }
@@ -68,6 +68,9 @@ it('uses the authorized alias and signed-in user, preserves both streams and iso
   expect(result.outputSummary).toContain('permission denied ***');
   expect(scripts).toHaveLength(2);
   expect(scripts[0]).toMatch(/set \+e[\s\S]*date[\s\S]*uptime/);
+  await expect(client(pin, 5000).runShell({ write: true, assetIds: ['web', 'denied'], commands: ['systemctl reload nginx'],
+    signal: AbortSignal.timeout(5000) })).rejects.toThrow('403');
+  expect(scripts).toHaveLength(2);
   const rejected = await client('wrong-key').runShell({ assetIds: ['web'], commands: ['uptime'] });
   expect(rejected.outputSummary).toMatch(/koko:connect: .*host/i);
   expect(scripts).toHaveLength(2);
@@ -110,4 +113,12 @@ it('caps combined stream bytes and tears down a running exec on turn cancellatio
   await closed;
   expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
   expect(fetch.mock.calls.every(([, init]) => init?.signal === controller.signal)).toBe(true);
+});
+
+it('expires a stalled write while the caller still holds its lease', async () => {
+  const { client } = await bastion(stream => { stream.resume(); });
+  const lease = new AbortController();
+  const result = await client(undefined, 350).runShell({ write: true, assetIds: ['web'], commands: ['systemctl reload nginx'], signal: lease.signal });
+  expect(result).toMatchObject({ status: 'FAILED' });
+  expect(lease.signal.aborted).toBe(false);
 });

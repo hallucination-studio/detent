@@ -64,25 +64,20 @@ it('scrubs credentials from nested transcript values before checkpoint and resum
     expect(await readFile(file, 'utf8')).toBe(record.rawJsonLine + '\n');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
-it('disables Bash in plan and readonly modes regardless of legacy safe prefixes', async () => {
+it('allows coding Bash and applies role, mode and credential checks before approval replay', async () => {
   const { root, session, ctx } = await setup();
   try {
-    const config = loadConfig({ SAFE_BASH_PREFIXES: 'git status, sudo' });
-    expect(config.safeBashPrefixes).toEqual(['git status', 'sudo']);
-    for (const mode of ['plan', 'default'] as const) {
-      session.permissionMode = mode;
-      const gate = new PermissionGate({ ...ctx, config, profile: { readonly: mode === 'default' } });
-      for (const command of ['git status', 'sh check.sh', 'sudo id'])
-        expect(await gate.canUseTool('Bash', { command })).toMatchObject({ behavior: 'deny' });
-    }
-    const coding = new PermissionGate({ ...ctx, config });
-    expect(await coding.canUseTool('Bash', { command: 'npm test' })).toMatchObject({ behavior: 'allow' });
-    expect(await coding.canUseTool('Bash', { command: 'sudo id' })).toMatchObject({ behavior: 'deny' });
-    const input = { command: 'git push' };
+    const input = { command: 'for f in *.ts; do echo "$f"; done' };
+    session.permissionMode = 'default';
+    expect(await new PermissionGate(ctx).canUseTool('Bash', input)).toMatchObject({ behavior: 'allow' });
     const legacy = await ctx.repo.createApprovalRequest(session.id, 'TOOL_USE', 'Bash', input);
     await ctx.repo.resolveApprovalRequest(legacy.id, 'APPROVED', 'dev');
-    const replay = new PermissionGate({ ...ctx, previousDecision: (await ctx.repo.getApproval(legacy.id))! });
-    expect(await replay.canUseTool('Bash', input)).toMatchObject({ behavior: 'deny' });
+    const previousDecision = (await ctx.repo.getApproval(legacy.id))!;
+    for (const profile of [{ readonly: true }, { disableBash: true }])
+      expect(await new PermissionGate({ ...ctx, previousDecision, profile }).canUseTool('Bash', input)).toMatchObject({ behavior: 'deny' });
+    expect(await new PermissionGate(ctx).canUseTool('Bash', { command: 'echo ' + ctx.config.gitlabToken })).toMatchObject({ behavior: 'deny' });
+    session.permissionMode = 'plan';
+    expect(await new PermissionGate({ ...ctx, previousDecision }).canUseTool('Bash', input)).toMatchObject({ behavior: 'deny' });
     expect(ctx.checkpoint).not.toHaveBeenCalled();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -92,6 +87,7 @@ it('disables Bash in plan and readonly modes regardless of legacy safe prefixes'
 it('checks the existing path prefix and protects workspace metadata on writes', async () => {
   const { gate, root, session } = await setup();
   try {
+    session.permissionMode = 'plan';
     await mkdir(path.join(root, 'src'));
     await mkdir(path.join(root, '.git'));
     await writeFile(path.join(root, 'src', 'file'), 'data');
@@ -117,9 +113,10 @@ it('checks the existing path prefix and protects workspace metadata on writes', 
     await rm(root, { recursive: true, force: true });
   }
 });
-it('automatically allows every registered workspace tool after plan approval', async () => {
+it('routes external workspace writes to approval in coding mode', async () => {
   const { gate, session, ctx, root } = await setup();
   try {
+    session.permissionMode = 'plan';
     for (const name of ['detent_commit_and_push', 'detent_create_mr', 'detent_close_worktree'])
       expect(await gate.preflight(name, {})).toMatchObject({ behavior: 'deny' });
 
@@ -127,7 +124,8 @@ it('automatically allows every registered workspace tool after plan approval', a
       expect(await gate.preflight(name, {})).toMatchObject({ behavior: 'allow' });
     session.permissionMode = 'default';
     for (const name of Object.keys(schemas))
-      expect(await gate.canUseTool('mcp__detent__' + name, {})).toMatchObject({ behavior: 'allow' });
+      expect(await gate.preflight('mcp__detent__' + name, {})).toEqual(
+        ['detent_commit_and_push', 'detent_create_mr', 'detent_merge_mr'].includes(name) ? 'ask' : { behavior: 'allow', updatedInput: {} });
     expect(await gate.preflight('detent_unknown', {})).toMatchObject({ behavior: 'deny' });
     expect(ctx.gitlab.createIssueNote).not.toHaveBeenCalled();
   } finally {

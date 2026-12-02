@@ -12,7 +12,7 @@ import type { McpCapabilityConfig } from './extensions/mcp-bridge.js';
 import type { WorkflowApproverTier } from './workflows/hub-agents.js';
 import type { ApprovalRequestRow, ApprovalType, IssueSessionRow, PermissionMode, SessionMergeRequestRow } from './types.js';
 
-export type ToolGovernancePolicy = 'readonly' | 'coding_auto' | 'always_approve';
+export type ToolGovernancePolicy = 'readonly' | 'coding_auto' | 'always_approve' | 'by_input';
 
 interface WorkflowToolConfig {
   approverTier?: WorkflowApproverTier;
@@ -40,10 +40,11 @@ export interface DetentExtensionTool<S extends z.ZodRawShape = z.ZodRawShape> {
   description: string;
   schema: S;
   policy: ToolGovernancePolicy;
+  approverTier?: WorkflowApproverTier;
   directExecuteOnApproval?: 'handoff' | 'resume';
   rejectionMessage?: string;
   formatDirectResult?: (result: unknown, input: ToolInput<S>, ctx: ExtensionToolContext) => string;
-  guard?: (input: ToolInput<S>, ctx: ExtensionToolContext) => Promise<{ ok: true } | { ok: false; reason: string }>;
+  guard?: (input: ToolInput<S>, ctx: ExtensionToolContext) => Promise<{ ok: true; policy?: 'readonly' | 'manual' } | { ok: false; reason: string }>;
   renderApprovalCard?: (approvalId: string, input: ToolInput<S>, ctx: ExtensionToolContext) => string | Promise<string>;
   execute: (input: ToolInput<S>, ctx: ExtensionToolContext) => Promise<unknown>;
 }
@@ -82,7 +83,7 @@ export interface TurnProfile {
   canBotMergeMr?(params: {
     mr: SessionMergeRequestRow; diffs: readonly { old_path: string; new_path: string }[]; environment?: string;
   }): Promise<{ ok: true } | { ok: false; reason: string }>;
-  shouldAutoApproveAsBot?(approval: Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>): boolean | Promise<boolean>;
+  requiresHumanApproval?(approval: Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>): boolean | Promise<boolean>;
   resolveApproverHint?(params: Omit<ApprovalVote, 'userId' | 'username'>): string | undefined | Promise<string | undefined>;
   formatApprovalDenial?(params: ApprovalVote): string | undefined | Promise<string | undefined>;
   workflow?: WorkflowToolConfig;

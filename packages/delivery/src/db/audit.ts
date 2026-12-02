@@ -28,7 +28,7 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
 
   async init(pool: Pool): Promise<void> {
     await pool.query(`CREATE TABLE IF NOT EXISTS delivery_executions (
-      id CHAR(36) PRIMARY KEY, session_id CHAR(36) NOT NULL, mr_id CHAR(36) NOT NULL, approval_id CHAR(36) NOT NULL,
+      id CHAR(36) PRIMARY KEY, session_id CHAR(36) NOT NULL, mr_id CHAR(36) NULL, approval_id CHAR(36) NOT NULL,
       agent_profile VARCHAR(64) NOT NULL, jumpserver_job_id VARCHAR(128) NOT NULL, jumpserver_job_url VARCHAR(512) NOT NULL,
       playbook_path VARCHAR(255) NOT NULL, commit_sha VARCHAR(64) NOT NULL, target_assets JSON NOT NULL,
       status VARCHAR(32) NOT NULL, output_summary MEDIUMTEXT, callback_pending BOOLEAN NOT NULL DEFAULT FALSE,
@@ -56,6 +56,8 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
         if (!(error instanceof Error && 'code' in error && error.code === 'ER_DUP_FIELDNAME')) throw error;
       }
     }
+    const [mrColumn] = await pool.query<RowDataPacket[]>("SHOW COLUMNS FROM delivery_executions LIKE 'mr_id'");
+    if (mrColumn[0]?.Null === 'NO') await pool.query('ALTER TABLE delivery_executions MODIFY mr_id CHAR(36) NULL');
     this.pool = pool;
   }
 
@@ -75,7 +77,7 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
 
   async hasSessionJob(sessionId: string, jobId: string) {
     const [rows] = await this.db.execute<RowDataPacket[]>(
-      'SELECT 1 FROM delivery_executions WHERE session_id=? AND jumpserver_job_id=?', [sessionId, jobId],
+      "SELECT 1 FROM delivery_executions WHERE session_id=? AND jumpserver_job_id=? AND jumpserver_job_url <> ''", [sessionId, jobId],
     );
     return rows.length > 0;
   }
@@ -85,7 +87,7 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
     await this.db.execute(`UPDATE delivery_executions SET status=?, output_summary=?,
       finished_at=IF(?, COALESCE(finished_at, NOW(3)), finished_at)
       WHERE session_id=? AND jumpserver_job_id=?
-        AND (status='PENDING' OR (status='RUNNING' AND ? <> 'PENDING') OR status=?)`,
+        AND (status IN ('PENDING', 'UNCONFIRMED') OR (status='RUNNING' AND ? <> 'PENDING') OR status=?)`,
     [status, outputSummary, isTerminal(status), sessionId, jobId, status, status]);
   }
 
@@ -123,6 +125,6 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
 export function formatDeliveryExecutionsStatus(rows: DeliveryExecutionRow[]): string | null {
   if (!rows.length) return null;
   return ['### 交付执行记录', ...rows.map(r =>
-    `- ${r.agentProfile} · ${escapeMarkdownCell(r.playbookPath, 'code')} @ \`${r.commitSha.slice(0, 8)}\` · ${r.status} · [JumpServer](<${r.jumpserverJobUrl}>) · 审批单 \`${r.approvalId}\``,
+    `- ${r.agentProfile} · ${escapeMarkdownCell(r.playbookPath, 'code')}${r.commitSha ? ' @ \`' + r.commitSha.slice(0, 8) + '\`' : ''} · ${r.status === 'UNCONFIRMED' ? '结果待核对，请查验目标主机和堡垒机记录' : r.status}${r.jumpserverJobUrl ? ' · [JumpServer](<' + r.jumpserverJobUrl + '>)' : ''} · 审批单 \`${r.approvalId}\``,
   )].join('\n');
 }

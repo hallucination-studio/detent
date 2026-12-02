@@ -76,6 +76,8 @@ Bootstrap prints the bot username and each configured project. Repeat this step 
 
 ## 5. Start Detent and verify the handoff
 
+For Linux workers that run coding turns, configure the [Bash sandbox](#local-bash-sandbox) when starting the service.
+
 ```sh
 docker compose up -d detent
 docker compose up -d --wait --wait-timeout 180 detent
@@ -117,6 +119,16 @@ Bootstrap installs `capabilities.json` on the Hub default branch. Keep secret va
 
 Commit capability changes to the Hub default branch and send `/help` on a Hub Issue to check readiness. An empty `jumpserver.base_url` disables the capability. For inspection and Job Center execution, use one AccessKey in the Hub template’s `auth` object. Set `access_key_id` to `$secret:JMS_AK_ID` and `access_key_secret` to `$secret:JMS_AK_SECRET`. The parent process enforces read-only command checks and requires a matching merged MR SHA and production approval for Ansible. Legacy environment-only deployments may still configure role credentials separately.
 
-A workflow’s `account` takes precedence over the Hub’s `default_account`. With both unset or empty, Detent uses each asset’s first active authorized account in JumpServer order, skipping names that start with `@`. Ansible requires one account for the entire job. If the first accounts differ, specify a common `account` or submit one job per group. Set `koko_host` to run inspection commands through KoKo with up to eight concurrent assets. Each asset uses its authorized account alias to obtain a temporary connection token. `koko_port` defaults to 2222. Set `koko_host_key` to a SHA256 fingerprint or base64 public key to verify the server. Without a KoKo host, inspections use Job Center adhoc groups.
+For jobs and Jev-assessed inspection, a workflow’s `account` takes precedence over the Hub’s `default_account`. With both unset or empty, Detent uses each asset’s first active authorized account in JumpServer order, skipping names that start with `@`. Ansible requires one account for the entire job. If the first accounts differ, specify a common `account` or submit one job per group. Set `koko_host` to run inspection commands through KoKo with up to eight concurrent assets. Each asset uses its authorized account alias to obtain a temporary connection token. `koko_port` defaults to 2222. Set `koko_host_key` to a SHA256 fingerprint or base64 public key to verify the server. Without a KoKo host, inspections use Job Center adhoc groups.
 
-`blocked_commands` replaces the default command and path blocklist. Jev reviews each eligible command when enabled. With Jev off, eligible commands run with the selected account’s permissions. Use an asset account with read-only privileges for inspection.
+During an upgrade, remove `SAFE_BASH_PREFIXES`, `JUMPSERVER_BLOCKED_COMMANDS` and the Hub’s `blocked_commands` setting. Jev assesses each inspection command when enabled. Set `JUMPSERVER_READONLY_ACCOUNT` to a restricted account for verified inspection. With Jev off, remote commands follow the write approval policy. Detent verifies that account on each asset.
+
+## Local Bash sandbox
+
+Local Bash runs inside bubblewrap on Linux and the SDK Seatbelt sandbox on macOS. Linux needs permission to create user and mount namespaces and mount a private procfs. Build in a checked-out worktree or use the turn scratch directory. Set `DETENT_SANDBOX_ISOLATION=bwrap` to require the Linux backend. Use `none` only when the deployment isolates each turn and mounts Hub governance files read-only.
+
+Docker's default security profile can prevent bubblewrap from starting. For a dedicated Linux worker that supports nested user namespaces, use the optional Compose override. Set `DETENT_BWRAP_SECCOMP` to an approved host-side profile based on your Docker Engine's default seccomp policy. The profile must permit bubblewrap's namespace and mount operations (`clone`, `unshare`, `mount`, `umount2`, `pivot_root` and `sethostname`). The override runs Detent as `node`, drops all process capabilities, keeps the root filesystem read-only, and lets bubblewrap mount a fresh procfs for each shell. The host LSM must also permit these unprivileged mounts.
+
+```sh
+DETENT_BWRAP_SECCOMP=/etc/docker/detent-seccomp.json docker compose -f docker-compose.yml -f docker-compose.bwrap.yml up -d --build detent
+```

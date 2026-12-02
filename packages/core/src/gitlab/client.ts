@@ -1,5 +1,7 @@
+import { gitlabApiResource, manualGitLabWrite } from './api-path.js';
+import { DETENT_WEBHOOK_EVENTS } from './webhook.js';
 import { renderNote } from './note-streamer.js';
-import { configuredSecrets, formatHttpError, logError, redactGitUrl } from './redact.js';
+import { configuredSecrets, formatHttpError, logError, redactGitUrl, scrubJson } from './redact.js';
 import type { AppConfig } from '../config.js';
 import type { GitLabUser, SessionStatus } from '../types.js';
 
@@ -111,6 +113,32 @@ async function onNotFound<T, F>(request: Promise<T>, fallback: F): Promise<T | F
     throw error;
   }
 }
+async function apiResponseText(response: Response, limit: number, snippet = false) {
+  if (!response.body) return '';
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > limit) {
+      await reader.cancel();
+      if (!snippet) throw Error('GitLab 响应超过 1 MiB，请缩小查询范围或分页');
+      chunks.push(value.subarray(0, limit - (size - value.length)));
+      break;
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks).toString('utf8');
+}
+
+function redactApiField(key: string, value: unknown) {
+  if (/token|passw(?:or)?d|secret|(?:api|private|access)[_-]?key|custom_headers|credentials|authorization|^value$/i.test(key)) return '***';
+  if (typeof value === 'string' && /webhook/i.test(key) && /^https?:/i.test(value)) return '***';
+  return value;
+}
+
 export class GitLabClient {
   private readonly secrets: string[];
   private identity?: GitLabUser;
@@ -118,18 +146,33 @@ export class GitLabClient {
     private config: AppConfig,
     private http: typeof fetch = fetch,
   ) { this.secrets = configuredSecrets(config); }
-  private async request(path: string, method = 'GET', body?: object) {
+  private async request(path: string, method = 'GET', body?: unknown, generic = false) {
     const response = await this.http(this.config.gitlabBaseUrl.replace(/\/$/, '') + '/api/v4' + path, {
       method,
       headers: { 'PRIVATE-TOKEN': this.config.gitlabToken, 'Content-Type': 'application/json' },
       redirect: 'error',
       signal: AbortSignal.timeout(30000),
-      body: body && JSON.stringify(body),
+      body: JSON.stringify(body),
     }).catch(error => {
       throw Error(logError('gitlab', error, this.secrets, method + ' ' + path));
     });
     if (!response.ok) {
       const context = method + ' ' + path + ' HTTP ' + response.status;
+      if (generic) {
+        const raw = await apiResponseText(response, 4096, true);
+        let detail = 'GitLab 返回非结构化错误';
+        if (response.headers.get('content-type')?.includes('json')) {
+          try {
+            const json = JSON.parse(raw, redactApiField);
+            detail = JSON.stringify(json?.message ?? json?.error ?? detail);
+          } catch (error) {
+            // The bounded preview can end mid-document. Never log an unparsed secret-bearing payload.
+            logError('gitlab-error-json', error instanceof SyntaxError ? error.name : error, this.secrets);
+          }
+        }
+        logError('gitlab', formatHttpError('GitLab', response.status, detail, this.secrets), this.secrets, method + ' ' + path.split('?')[0]);
+        throw new GitLabError(response.status, formatHttpError('GitLab', response.status, detail, this.secrets));
+      }
       const raw = await response.text().catch(error => {
         logError('gitlab', error, this.secrets, context);
         return '';
@@ -141,6 +184,95 @@ export class GitLabClient {
   }
   private async json<T>(path: string, method = 'GET', body?: object): Promise<T> {
     return (await this.request(path, method, body)).json();
+  }
+  async apiScope(method: string, path: string, body: unknown, actors: readonly (number | null)[], executing: boolean, hub: number) {
+    const resource = decodeURI(gitlabApiResource(path, body).split('?')[0]).replace(/\.json$/, '');
+    const [, kind, ref, ...parts] = resource.split('/');
+    const ids = actors.filter((id): id is number => id !== null);
+    if (!ids.length || ids.length !== actors.length) throw Error('请由已验证身份的项目成员发起 GitLab 请求');
+    const write = method !== 'GET';
+    const target = ref && decodeURIComponent(ref);
+    let project: number | undefined;
+    let permitted: (id: number) => Promise<boolean>;
+    if (kind === 'projects' && target) {
+      project = /^\d+$/.test(target) ? Number(target) : (await this.getProject(target)).id;
+      const ordinary = !parts.length || /^(issues|merge_requests|repository|milestones|pipelines|jobs|releases|labels)$/.test(parts[0]);
+      let level = ordinary ? 20 : 40;
+      if (write) level = executing ? 30 : 20;
+      if (write && executing && manualGitLabWrite(method, path, body)) level = 40;
+      permitted = id => this.hasApprovalPermission(project!, id, level);
+    } else if ((kind === 'groups' && target) || (resource === '/projects' && method === 'POST' && body && typeof body === 'object' && 'namespace_id' in body)) {
+      const group = target || String((body as { namespace_id: unknown }).namespace_id);
+      const level = write || (parts.length > 0 && parts[0] !== 'projects') ? 40 : 20;
+      permitted = async id => {
+        const member = await onNotFound(this.json<{ access_level: number }>('/groups/' + encodeURIComponent(group) + '/members/all/' + id), null);
+        return !!member && member.access_level >= level;
+      };
+    } else if (resource === '/user' && !write) {
+      permitted = id => this.hasApprovalPermission(hub, id);
+    } else {
+      // Global routes have no project ACL. Only a verified GitLab administrator may delegate them.
+      permitted = async id => (await this.json<{ is_admin?: boolean }>('/users/' + id)).is_admin === true;
+    }
+    if (!(await Promise.all(ids.map(permitted))).every(Boolean)) throw Error('发言人缺少此 GitLab 资源的访问权限');
+    return { project, parts };
+  }
+  async api(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown) {
+    let resource = gitlabApiResource(path, body);
+    if (method !== 'GET') {
+      const publish = (key: string, value: unknown) => /(?:^|\[)(?:title|body|description|note|name|message|\w+_message)\]?$/.test(key) && typeof value === 'string'
+        ? renderNote(value, this.secrets) : value;
+      if (body !== undefined) body = JSON.parse(JSON.stringify(body), publish);
+      if (resource.includes('?')) {
+        const [pathname, query] = resource.split(/\?(.*)/s);
+        const params = new URLSearchParams(query);
+        const clean = new URLSearchParams();
+        for (const [key, value] of params) clean.append(key, String(publish(key, value)));
+        resource = pathname + '?' + clean;
+      }
+    }
+    if (method === 'GET' && body !== undefined) throw Error('GET 请求不能携带 body');
+    // A managed hook can receive the server secret only at the configured callback URL.
+    if ((method === 'POST' || method === 'PUT') && /^\/projects\/[^/]+\/hooks(?:\/\d+)?$/.test(resource) &&
+        body && typeof body === 'object' && 'url' in body && body.url === '$detent_webhook') {
+      if (!this.config.detentPublicUrl || !this.config.gitlabWebhookSecret) throw Error('请配置服务端 Webhook 地址与密钥');
+      body = { ...DETENT_WEBHOOK_EVENTS, url: this.config.detentPublicUrl + '/webhooks/gitlab', token: this.config.gitlabWebhookSecret,
+        enable_ssl_verification: true };
+    }
+    const response = await this.request(resource, method, body, true);
+    if (!response.body) return null;
+    const mime = response.headers.get('content-type')?.split(';')[0].toLowerCase();
+    if (mime && !mime.includes('json') && !mime.startsWith('text/')) {
+      await response.body.cancel();
+      throw Error('GitLab API 仅返回 JSON 或文本内容');
+    }
+    const raw = await apiResponseText(response, 1024 * 1024);
+    if (!raw) return null;
+    const scrub = (value: string) => redactGitUrl(value, this.secrets)
+      .replace(/https?:\/\/(?:hooks\.slack(?:-gov)?\.com\/services|[^/\s]+\/webhookb?2?|(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks)\/[^\s<>"']+/gi, '***');
+    const route = decodeURI(resource.split('?')[0]);
+    const integration = /\/(?:integrations|services)(?:[/.]|$)/i.test(route);
+    if (!mime?.includes('json')) {
+      if (integration) throw Error('集成信息仅接受结构化元数据');
+      return scrub(raw);
+    }
+    let data;
+    try { data = JSON.parse(raw, redactApiField); }
+    catch (error) { throw Error('GitLab 返回无效 JSON', { cause: error }); }
+    if (integration) {
+      const metadata = (row: Record<string, unknown>) => ({ id: row?.id, slug: row?.slug, active: row?.active });
+      return scrubJson(Array.isArray(data) ? data.map(metadata) : metadata(data), scrub);
+    }
+    if (/\/hooks(?:\/\d+)?(?:\.json)?$/.test(route)) {
+      const hook = (row: Record<string, unknown>) => {
+        const managed = row?.url === this.config.detentPublicUrl + '/webhooks/gitlab';
+        return { id: row?.id, url: managed ? row.url : '***', ...Object.fromEntries(Object.entries(row ?? {})
+          .filter(([key, value]) => key.endsWith('_events') && typeof value === 'boolean')) };
+      };
+      return scrubJson(Array.isArray(data) ? data.map(hook) : hook(data), scrub);
+    }
+    if (method === 'GET' && route.replace(/\.json$/, '') === '/user') return scrubJson({ id: data.id, username: data.username, name: data.name }, scrub);
+    return scrubJson(data, scrub);
   }
   private project(id: string | number) {
     return '/projects/' + encodeURIComponent(id);
@@ -217,16 +349,6 @@ export class GitLabClient {
   getProject(p: string | number) {
     return this.json<Project>(this.project(p));
   }
-  createProject(input: {
-    namespace_id: number; name: string; path: string; description?: string; visibility?: 'private' | 'internal';
-    initialize_with_readme?: boolean; default_branch?: string;
-  }) {
-    return this.json<Project & { web_url?: string }>('/projects', 'POST', {
-      ...input, description: input.description && renderNote(input.description, this.secrets),
-      visibility: input.visibility ?? 'private', initialize_with_readme: input.initialize_with_readme ?? true,
-      default_branch: input.default_branch ?? 'main',
-    });
-  }
   private async pages<T>(resource: string, params: Record<string, string> = {}) {
     const rows: T[] = [];
     let page = '1';
@@ -238,16 +360,6 @@ export class GitLabClient {
       page = res.headers.get('x-next-page') ?? '';
     }
     return rows;
-  }
-  getGroup(ref: number | string) {
-    return this.json<{ id: number; full_path: string }>('/groups/' + encodeURIComponent(ref));
-  }
-  async getGroupMemberAccess(group: number, user: number) {
-    const member = await onNotFound(this.json<{ access_level: number }>('/groups/' + group + '/members/all/' + user), null);
-    return member?.access_level ?? null;
-  }
-  listGroupProjects(groupId: number) {
-    return this.pages<Project>('/groups/' + groupId + '/projects', { include_subgroups: 'true', archived: 'false', with_shared: 'false' });
   }
   async getProjectMemberAccess(project: number, user: number) {
     const member = await onNotFound(this.json<{ access_level: number }>(this.project(project) + '/members/all/' + user), null);
@@ -267,14 +379,6 @@ export class GitLabClient {
     // Expose subscription flags for arbitrary webhook kinds without returning tokens or custom headers.
     return hooks.map(h => ({ id: h.id, url: h.url, ...Object.fromEntries(Object.entries(h)
       .filter(([key, value]) => key.endsWith('_events') && typeof value === 'boolean')) }));
-  }
-  async upsertProjectHook(project: number, hook: Omit<ProjectHook, 'id'> & {
-    token: string; enable_ssl_verification: boolean; push_events: boolean;
-  }) {
-    const path = this.project(project) + '/hooks';
-    const prior = (await this.listProjectHooks(project)).find(row => row.url === hook.url);
-    const { id, url } = await this.json<ProjectHook>(prior ? path + '/' + prior.id : path, prior ? 'PUT' : 'POST', hook);
-    return { id, url, action: prior ? 'updated' as const : 'created' as const };
   }
   listProjects(search = '') {
     return this.pages<Project>('/projects', { membership: 'true', search });
@@ -355,12 +459,6 @@ export class GitLabClient {
       if (error instanceof GitLabError && [403, 404].includes(error.status)) return null;
       throw error;
     }
-  }
-  async listProjectBranches(project: number, limit = 20) {
-    const perPage = Math.min(100, Math.max(0, Math.trunc(limit)));
-    if (!perPage) return [];
-    const branches = await this.json<{ name: string; default?: boolean; protected?: boolean }[]>(this.project(project) + '/repository/branches?per_page=' + perPage);
-    return branches.slice(0, perPage);
   }
   async mergeMergeRequest(project: number, mrIid: number, options?: string | {
     sha?: string; squash?: boolean; should_remove_source_branch?: boolean; squash_commit_message?: string;

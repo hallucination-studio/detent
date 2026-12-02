@@ -17,14 +17,17 @@ export async function checkIssueClosure(
 }
 
 export function createCloseIssueTool(profile: TurnProfile, permissionMode: PermissionMode, schedule: (request: { summary: string }) => void) {
-  if (profile.closePolicy !== 'auto' && profile.closePolicy !== 'approve') return;
+  if (profile.readonly || (profile.closePolicy !== 'auto' && profile.closePolicy !== 'approve')) return;
   return defineExtensionTool({
     name: 'detent_close_issue',
     description: '全部验收条件满足后登记关单请求，轮末复核通过后关闭工单。',
     schema: { summary: z.string().trim().min(1).max(2000) },
-    policy: profile.closePolicy === 'approve' || (permissionMode === 'plan' && profile.allowPlanCloseApproval && !profile.readonly)
-      ? 'always_approve' : 'readonly',
-    guard: (_input, ctx) => checkIssueClosure(profile, ctx),
+    policy: profile.closePolicy === 'approve' || (permissionMode === 'plan' && profile.allowPlanCloseApproval)
+      ? 'always_approve' : 'coding_auto',
+    async guard(_input, ctx) {
+      const checked = await checkIssueClosure(profile, ctx);
+      return checked.ok && profile.closePolicy === 'approve' ? { ok: true, policy: 'manual' } : checked;
+    },
     renderApprovalCard(approvalId, { summary }, ctx) {
       return renderApprovalCard({ icon: '✅', title: '工单闭环关闭审批', approvalId,
         rows: [['操作', '验收通过后关闭本工单']], body: summary,

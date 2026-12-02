@@ -1,8 +1,9 @@
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import {
-  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, logError, openMcpTransport,
+  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, hubGovernancePaths, logError, openMcpTransport,
   redactGitUrl, schemas, scrubJson, toolDescriptions,
   type AgentRunner, type AppConfig, type McpCallContext, type McpTool, type ToolName, type ToolStep, type TurnInput,
 } from '@detent/core';
@@ -62,7 +63,7 @@ export class ClaudeCodeRunner implements AgentRunner {
           const decision = await canUseTool(name, input, step);
           if (decision.behavior === 'deny') throw new ToolDenied(decision.message);
           t.controller.signal.throwIfAborted();
-          return t.tools.invoke(name, decision.updatedInput);
+          return gate.trackExecution(name, () => t.tools.invoke(name, decision.updatedInput));
         }),
       })),
       ...Array.from(gate.extensionTools, ([id, extension]): McpTool => ({
@@ -81,6 +82,7 @@ export class ClaudeCodeRunner implements AgentRunner {
         }),
       },
     ];
+    const registeredMcp = new Set(tools.map(tool => 'mcp__detent__' + tool.name));
     const builtins = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'AskUserQuestion'];
     const disallowedTools = [
       ...(gate.readonly ? ['Edit', 'Write'] : []),
@@ -88,6 +90,9 @@ export class ClaudeCodeRunner implements AgentRunner {
       'Task', 'MultiEdit', 'NotebookEdit', 'ExitPlanMode', 'BashOutput', 'KillShell',
       'SlashCommand', 'TodoWrite', 'WebFetch', 'WebSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool',
     ];
+    const isolateBash = this.config.sandboxIsolation !== 'none' && !disallowedTools.includes('Bash');
+    if (isolateBash && this.config.sandboxIsolation === 'bwrap' && process.platform !== 'linux')
+      throw Error('DETENT_SANDBOX_ISOLATION=bwrap requires Linux');
     const env: Record<string, string> = {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       HOME: sandbox.agentHome,
@@ -109,6 +114,7 @@ export class ClaudeCodeRunner implements AgentRunner {
     };
     let model: Awaited<ReturnType<typeof openModelTransport>> | undefined;
     let mcp: Awaited<ReturnType<typeof openMcpTransport>> | undefined;
+    let macTemp: string | undefined;
     let diagnostic = '';
     const transport = new AbortController();
     let interrupt: (() => void) | undefined;
@@ -116,6 +122,20 @@ export class ClaudeCodeRunner implements AgentRunner {
     try {
       let resultText: string | undefined;
       t.controller.signal.throwIfAborted();
+      if (isolateBash) {
+        if (process.platform === 'linux') {
+          env.DETENT_TURN_WORKSPACE = sandbox.workspaceRoot;
+          env.CLAUDE_CODE_SHELL_PREFIX = fileURLToPath(new URL('../bin/turn-bash.sh', import.meta.url));
+        } else {
+          if (process.platform !== 'darwin') throw Error('Local Bash isolation requires Linux or macOS');
+          // Long paths make the SDK use a shared /tmp/claude-UID for sandboxed commands.
+          macTemp = await realpath(await mkdtemp('/tmp/dt-'));
+        }
+        const scratch = macTemp ?? join(sandbox.rootDir, 'tmp');
+        env.CLAUDE_CODE_TMPDIR = scratch;
+        env.XDG_CACHE_HOME = join(scratch, 'cache');
+        env.npm_config_cache = join(scratch, 'npm');
+      }
       mcp = await openMcpTransport(tools, secrets);
       secrets.push(mcp.token);
       model = await openModelTransport(this.config.agentBaseUrl ?? 'https://api.anthropic.com', this.config.agentApiKey, secrets, this.config.agentModel, disallowedTools);
@@ -161,9 +181,29 @@ export class ClaudeCodeRunner implements AgentRunner {
           permissionMode: gate.readonly ? 'default' : session.permissionMode,
           resume: t.resume ? id : undefined,
           sessionId: t.resume ? undefined : id,
-          settingSources: ['user'],
+          settingSources: [],
+          sandbox: macTemp ? {
+            enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false,
+            filesystem: {
+              denyWrite: [...hubGovernancePaths, '**/.git', '**/.agent', '**/.mcp.json'].map(name => join(sandbox.workspaceRoot, name)),
+              allowWrite: [macTemp],
+              denyRead: ['/'],
+              allowRead: [
+                sandbox.workspaceRoot, macTemp,
+                '/bin', '/sbin', '/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib64', '/usr/libexec', '/usr/share', '/usr/include',
+                '/lib', '/lib64', '/usr/local/bin', '/usr/local/lib', '/usr/local/include', '/dev/null', '/dev/urandom', '/dev/random',
+                '/etc/hosts', '/etc/resolv.conf', '/etc/nsswitch.conf', '/etc/ssl/certs', '/etc/ssl/cert.pem', '/etc/ssl/openssl.cnf',
+                '/System/Library', '/Library/Apple', '/Library/Developer/CommandLineTools', '/private/var/select/sh',
+                '/usr/local/Homebrew/bin', '/usr/local/Homebrew/Library/Homebrew', '/opt/homebrew/Library/Homebrew',
+                ...['/opt/homebrew', '/usr/local'].flatMap(prefix => [
+                  'bin', 'opt', 'Cellar', 'etc/ca-certificates/cert.pem', 'etc/openssl@' + process.versions.openssl.split('.')[0] + '/openssl.cnf',
+                ].map(part => join(prefix, part))),
+              ],
+            },
+            network: { allowedDomains: ['*'] },
+          } : undefined,
           // Route even SDK-default read permissions through Detent's workspace checks.
-          settings: { permissions: { ask: builtins } },
+          settings: { permissions: { ask: builtins, blockReadsOutsideWorkingDirectories: true } },
           tools: builtins,
           disallowedTools,
           // Each registered Detent handler calls canUseTool itself, including AskUserQuestion.
@@ -174,8 +214,8 @@ export class ClaudeCodeRunner implements AgentRunner {
           mcpServers: { detent: { type: 'http', url: mcp.url, headers: { Authorization: 'Bearer ' + mcp.token } } },
           strictMcpConfig: true,
           includePartialMessages: true,
-          // Extension authorization runs with parsed inputs in the MCP handler, once per invocation.
-          canUseTool: (name, input, { toolUseID }) => gate.extensionTools.has(name)
+          // Each registered MCP handler authorizes its parsed input exactly once.
+          canUseTool: (name, input, { toolUseID }) => registeredMcp.has(name)
             ? Promise.resolve({ behavior: 'allow', updatedInput: input })
             : canUseTool(name, input, trace.handler(name, input, toolUseID)),
         },
@@ -204,6 +244,7 @@ export class ClaudeCodeRunner implements AgentRunner {
             if (block.type !== 'tool_result') continue;
             const call = calls.get(block.tool_use_id);
             calls.delete(block.tool_use_id);
+            if (call && builtins.includes(call.name)) gate.recordToolResult(call.name, !!block.is_error);
             if (!block.is_error) continue;
             const step = trace.lookup(block.tool_use_id) ?? (call && trace.sdkCall(block.tool_use_id, call.name, call.input));
             if (step && !failed.has(step.id)) trace.update(step, block.content, '❌ ');
@@ -231,8 +272,12 @@ export class ClaudeCodeRunner implements AgentRunner {
       model?.close();
       clearTimeout(shutdown);
       if (interrupt) t.controller.signal.removeEventListener('abort', interrupt);
-      await mcp?.close();
-      trace.finish(t.controller.signal.reason instanceof ColdHold);
+      try {
+        await mcp?.close();
+      } finally {
+        if (macTemp) await rm(macTemp, { recursive: true, force: true }).catch(error => logError('bash-scratch-cleanup', error, secrets));
+        trace.finish(t.controller.signal.reason instanceof ColdHold);
+      }
     }
   }
 }

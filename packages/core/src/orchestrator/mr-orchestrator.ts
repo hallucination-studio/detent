@@ -100,7 +100,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       await this.reopen(s);
     }
     await this.repo.enqueueSessionInbox({ sessionId: s.id, sourceKind: 'merge_request', eventId,
-      senderUsername: event.user.username, content: '请检查新分配的 MR，诊断流水线、评审意见与合并冲突，并处理需要修复的问题。' });
+      senderId: event.user.id, senderUsername: event.user.username, content: '请检查新分配的 MR，诊断流水线、评审意见与合并冲突，并处理需要修复的问题。' });
     this.wake(s);
   }
   async handleMergeRequestNote(event: EventOf<'note'>, eventId = 'note/' + event.object_attributes.id) {
@@ -118,6 +118,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     const botUsername = this.gitlab.getBotIdentity()?.username;
     const intent = parseNoteIntent({ userId: event.user.id, username: event.user.username, noteBody: a.note,
       sessionStatus: s?.status ?? 'IDLE', botUsername });
+    if (intent.type === 'MODE') return; // /mode is a Hub Issue command.
     const discussion = a.discussion_id ?? undefined;
     if (intent.type === 'STATUS') {
       if (s) await this.command(s, intent, discussion);
@@ -156,7 +157,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     s ??= await this.repo.getOrCreateMrSession(project, mr.iid, mr.title);
     if (s.status === 'DONE') await this.reopen(s);
     const added = await this.repo.enqueueSessionInbox({ sessionId: s.id, eventId, sourceKind: 'note', discussionId: discussion,
-      senderUsername: event.user.username, content: redactGitUrl(inlinePosition({ type: a.type, position: a.position ?? undefined }) +
+      senderId: event.user.id, senderUsername: event.user.username, content: redactGitUrl(inlinePosition({ type: a.type, position: a.position ?? undefined }) +
         (intent.comment || a.note), this.secrets) });
     if (added) await this.repo.updateSessionState(s.id, { autoFixAttempts: 0 });
     this.wake(s, 'note');
@@ -189,6 +190,8 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       if (intent.type !== 'PLAN') await this.stop(s);
       await this.withLease(s, async (session, active) => {
         if (session.status === 'DONE') return;
+        active.speaker = intent.username;
+        active.speakerIds = [intent.userId];
         await this.expire(session);
         if (intent.type === 'ABORT' || intent.type === 'RESET') await this.repo.expireSessionWatches(session.id);
         if (intent.type === 'ABORT') {
@@ -271,6 +274,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       await transcript.hydrateTranscriptToTmp(s, agentHome, workspaceRoot);
       const flush = () => transcript.flushIncrementalTranscriptToMySql(s, agentHome, workspaceRoot, s.agentSessionId!);
       const gate = new PermissionGate({ session: s, config: this.config, repo: this.repo, controller, workspaceRoot, channel,
+        decisionClient: this.options.decision, speakerAuthorized: () => this.speakerAuthorized(active, this.gitlab, s.hubProjectId),
         profile: { readonly }, previousDecision, allowedWorkspaceTools: mrWorkspaceTools,
         extensionTools: [...createMrTools(this.gitlab, mr, host, sandbox, tree),
           ...(this.options.watchEngine ? createWatchTools(this.options.watchEngine) : [])],
@@ -290,7 +294,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
           gate, controller, resume, allowedWorkspaceTools: mrWorkspaceTools, tools: new WorkspaceTools(host, sandbox, s.id, readonly || plan, tree, mr),
           progress: step => streamer!.push(step), appendText: text => streamer!.appendText(text),
           drainInbox: async () => {
-            const items = await this.drainInbox(s.id, active);
+            const items = await this.drainInbox(s.id, active, undefined, true);
             for (const discussion of threads(items)) replyThreads.add(discussion);
             return items;
           } });

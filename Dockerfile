@@ -31,7 +31,7 @@ RUN set -eu; \
 FROM manifests AS runtime
 ENV NODE_ENV=production
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates yamllint \
+    && apt-get install -y --no-install-recommends git ca-certificates yamllint bubblewrap \
     && rm -rf /var/lib/apt/lists/*
 RUN npm ci --omit=dev --ignore-scripts \
     && npm install -g @alibaba-group/open-code-review@1 \
@@ -39,6 +39,7 @@ RUN npm ci --omit=dev --ignore-scripts \
 COPY --from=helm /usr/local/bin/helm /usr/local/bin/helm
 COPY --from=builder /app/packages/core/dist packages/core/dist
 COPY --from=builder /app/packages/claude-code-bridge/dist packages/claude-code-bridge/dist
+COPY packages/claude-code-bridge/bin packages/claude-code-bridge/bin
 COPY --from=builder /app/packages/delivery/dist packages/delivery/dist
 COPY scripts/bootstrap.ts scripts/
 COPY examples/hub-workspace/ examples/hub-workspace/

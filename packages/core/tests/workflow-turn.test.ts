@@ -11,6 +11,7 @@ import { bareProjects } from './bare-projects.js';
 it('posts only redacted preflight guidance and preserves the stored permission mode', async () => {
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 2, 'issue');
+  await repo.updateSessionState(session.id, { permissionMode: 'plan' });
   const config = loadConfig({});
   const client = new GitLabClient(config);
   vi.spyOn(client, 'getRepositoryFile').mockResolvedValue(null);
@@ -68,8 +69,6 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
           expect(await gate.preflight(action, { file_path }), file_path).toMatchObject({ behavior: 'deny' });
         expect(await gate.preflight('Read', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
       }
-      for (const command of ['echo data > events.json', 'rm alias/events.json', 'echo data >capabilities.json', 'rm alias/capabilities.json'])
-        expect(await gate.preflight('Bash', { command })).toMatchObject({ behavior: 'deny' });
       for (const file_path of ['projects/app/AGENT.md', 'projects/app/workflows/ci.yml', 'projects/app/events.json', 'projects/app/capabilities.json'])
         expect(await gate.preflight('Write', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
       return 'verified';
@@ -113,7 +112,7 @@ it('projects a turn’s selected Agent and shared skills and protects the root p
     await git(['commit', '-m', 'Add scoped Hub content'], seed, root);
     await git(['push', path.join(root, '1.git'), 'main'], seed, root);
 
-    const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns'), SAFE_BASH_PREFIXES: 'touch,cat' });
+    const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') });
     const gitlab = {
       ...projects, createIssueNote: vi.fn().mockResolvedValue({ id: 1 }), updateIssueNote: vi.fn(),
       syncIssueStatusLabel: vi.fn(), hasApprovalPermission: vi.fn(), getIssue: vi.fn(),
@@ -141,16 +140,9 @@ it('projects a turn’s selected Agent and shared skills and protects the root p
         for (const action of ['Write', 'Edit'])
           expect(await gate.preflight(action, { file_path }), file_path).toMatchObject({ behavior: 'deny' });
         expect(await gate.preflight('Read', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
-        expect(await gate.preflight('Bash', { command: `touch "${file_path}"` }), file_path).toMatchObject({ behavior: 'deny' });
-      }
-      expect(await gate.preflight('Bash', { command: 'touch dangling-skill-alias' })).toMatchObject({ behavior: 'deny' });
-      expect(await gate.preflight('Bash', { command: 'unlink skills/Shared/SKILL.md' })).toMatchObject({ behavior: 'deny' });
-      for (const file_path of ['agents/Deploy/AGENT.md', 'skills/Shared/SKILL.md']) {
-        expect(await gate.preflight('Bash', { command: 'cat ' + file_path })).toMatchObject({ behavior: 'allow' });
       }
       for (const file_path of ['projects/app/agents/new.md', 'projects/app/skills/new.md']) {
         expect(await gate.preflight('Write', { file_path })).toMatchObject({ behavior: 'allow' });
-        expect(await gate.preflight('Bash', { command: 'touch ' + file_path })).toMatchObject({ behavior: 'allow' });
       }
       return 'Agent projection verified';
     });
@@ -195,7 +187,7 @@ it('skips symlinked projection roots and unsafe paths when a scope is supplied',
   }
 });
 
-it('requires a submitted plan for a unified change and keeps ordinary diagnostic replies idle', async () => {
+it('honors an explicit plan for a unified change and keeps ordinary diagnostic replies idle', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-unified-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const repo = new InMemoryDetentRepository();
@@ -220,7 +212,7 @@ it('requires a submitted plan for a unified change and keeps ordinary diagnostic
     expect(await gate.invokeExtension(submit, { plan: 'Change the config and run tests.' })).toMatchObject({ submitted: true });
     return 'Waiting for review.';
   });
-  await pod.handleUserIntent(1, 2, { ...actor, type: 'PROMPT', comment: 'Fix config' });
+  await pod.handleUserIntent(1, 2, { ...actor, type: 'PLAN', comment: 'Fix config' });
   const card = await repo.getLatestPendingApproval(session.id);
   expect(card).toMatchObject({ approvalType: 'PLAN', toolInput: {} });
   expect(gitlab.updateIssueNote.mock.lastCall?.[3]).toContain('Change the config and run tests.');
@@ -231,8 +223,11 @@ it('requires a submitted plan for a unified change and keeps ordinary diagnostic
     return 'Implemented.';
   });
   await pod.handleUserIntent(1, 2, { ...actor, type: 'APPROVE', targetNoteId: card!.gitlabNoteId! });
-  expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', permissionMode: 'plan' });
-  run.mockResolvedValueOnce('A specifically requested plan.');
+  expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', permissionMode: 'default' });
+  run.mockImplementationOnce(async () => {
+    await pod.handleUserIntent(1, 2, { ...actor, type: 'PROMPT', comment: 'Include rollout checks' });
+    return 'First draft';
+  }).mockResolvedValueOnce('A specifically requested plan.');
   await pod.handleUserIntent(1, 2, { ...actor, type: 'PLAN' });
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_PLAN' });
   expect(gitlab.updateIssueNote.mock.lastCall?.[3]).toContain('A specifically requested plan.');

@@ -8,6 +8,7 @@ import { dispatchWebhook } from '../../core/src/gitlab/webhook.js';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { createDeliveryTurnProfileResolver, createJumpServerTools, loadDeliveryConfig } from '../src/index.js';
 import { deliveryFixture, developer, hub, hubUsers, issue, opened } from './delivery-fixture.js';
+import { inspectionDecision } from './delivery-fixture.js';
 import { createJumpServerCapability } from '../src/jumpserver/tools.js';
 
 type ProfileContext = Parameters<TurnProfileResolver>[0];
@@ -95,7 +96,7 @@ it('keeps the production role and project ID on the card when both GitLab lookup
 it('completes inspections without Plan approval and enforces readonly on a default-mode resume', async () => {
   const { repo, gitlab, notes, config, deliveryConfig, client } = await deliveryFixture(['delivery::audit']);
   const run = vi.fn(async ({ gate, tools, sandbox }: TurnInput) => {
-    await gate.invokeExtension('mcp__detent__jms_shell', { asset_ids: ['web01'], commands: ['uptime'] });
+    await gate.invokeExtension('mcp__detent__jms_exec', { asset_ids: ['web01'], commands: ['uptime'] });
     for (const name of ['Write', 'Edit', 'Bash', 'mcp__detent__detent_create_mr', 'mcp__detent__jms_job'])
       expect(await gate.preflight(name, { file_path: sandbox.workspaceRoot + '/file', command: 'git status' })).toMatchObject({ behavior: 'deny' });
     await expect(tools.invoke('detent_create_mr', {})).rejects.toThrow('read-only');
@@ -103,7 +104,7 @@ it('completes inspections without Plan approval and enforces readonly on a defau
   });
   const orchestrator = new SessionOrchestrator(config, repo, gitlab, { run }, {
     resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
-    capabilities: [{ name: 'jumpserver', enabled: true, tools: createJumpServerTools({ client, config: deliveryConfig }) }],
+    capabilities: [{ name: 'jumpserver', enabled: true, tools: createJumpServerTools({ client, config: deliveryConfig, decision: inspectionDecision }) }],
   });
   await orchestrator.handleIssueOpened(opened);
   const s = (await repo.getSessionByIssue(1, issue.iid))!;
@@ -126,7 +127,7 @@ function tool(name: string, policy: 'readonly' | 'always_approve') {
 const release = { name: 'gitlab-release', enabled: true,
   tools: [tool('detent_list_tags', 'readonly'), tool('detent_create_release', 'always_approve')] };
 const jumpserver = { name: 'jumpserver', enabled: true,
-  tools: [tool('jms_shell', 'readonly'), tool('jms_job', 'always_approve')] };
+  tools: [tool('jms_exec', 'readonly'), tool('jms_job', 'always_approve')] };
 const disabled = { ...jumpserver, enabled: false, setupHint: '请配置 JUMPSERVER_BASE_URL' };
 const approve = { projectId: 1, userId: 30, username: 'dev', approvalType: 'TOOL_USE' as const, toolName: 'Bash' };
 
@@ -349,13 +350,11 @@ it('fits workflow display names into the execution audit column and retains the 
 });
 
 it.each([
-  ['agent::onboarding', 'detent_onboard_project'], ['delivery::env-change', 'detent_create_project'],
   ['delivery::release', 'detent_create_release'], ['delivery::env-change', 'jms_job'],
 ])('enforces the production gate and rechecks pending cards after a label switch for %s', async (label, toolName) => {
   const labels = [label];
   const files = Object.fromEntries(Object.entries(agentTemplates).map(([name, content]) => [name, content.replace('approver_tier: prod', 'approver_tier: standard')]));
-  const capabilities = [jumpserver, release, { name: 'gitlab-onboarding', enabled: true,
-    tools: [tool('detent_onboard_project', 'always_approve'), tool('detent_create_project', 'always_approve')] }];
+  const capabilities = [jumpserver, release];
   const { profile } = await resolve(labels, {}, capabilities, { ...files, 'users.json': JSON.stringify(hubUsers) });
   expect(await profile.canApprove!({ ...approve, toolName, userId: 50 })).toBe(false);
   expect(await profile.canApprove!({ ...approve, toolName, username: 'Sre', userId: 20 })).toBe(false);
@@ -377,7 +376,7 @@ it.each([
   }
 });
 
-it.each(['standard', 'prod'])('uses the %s approval tier for a readonly close request', async tier => {
+it.each(['standard', 'prod'])('rejects a close request in a %s readonly profile', async tier => {
   const file = 'agents/audit/AGENT.md';
   const files = { [file]: agentTemplates[file].replace('close_policy: auto', 'close_policy: approve')
     .replace('approver_tier: standard', 'approver_tier: ' + tier) };
@@ -385,6 +384,5 @@ it.each(['standard', 'prod'])('uses the %s approval tier for a readonly close re
   expect(profile).toMatchObject({ readonly: true, closePolicy: 'approve' });
   const request = { ...approve, toolName: 'detent_close_issue' };
   expect(await profile.canApprove!({ ...request, userId: 20 })).toBe(false);
-  expect(await profile.canApprove!(request)).toBe(tier === 'standard');
-  expect(await profile.canApprove!({ ...request, userId: 40 })).toBe(true);
+  expect(await profile.canApprove!({ ...request, userId: 40 })).toBe(false);
 });

@@ -282,4 +282,4 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 ## V7 自主性 Phase 3 验收
 
-同一 Issue 中验证 GitLab GET、低风险写与强制人工治理写入，确认请求者具备资源访问权限且当前工单遵循轮末关单。验证只读角色拒绝未通过 Jev 的远端命令，生产直执由负责人投票并关联执行审计，进程中断时按 UNCONFIRMED 原记录核验结算；验证未在会话登记的已合并 MR、SHA 不匹配和审批后资产漂移。运行 `npm run check`、`npm run build` 与原生 OCR 审查。
+同一 Issue 中验证 GitLab GET、低风险写与强制人工治理写入，确认请求者具备资源访问权限，验证当前工单禁止 API 写入、直接输出回复并遵循轮末关单。验证只读角色拒绝未通过 Jev 的远端命令，生产直执由负责人投票并关联执行审计，进程中断时按 UNCONFIRMED 原记录核验结算；验证未在会话登记的已合并 MR、SHA 不匹配和审批后资产漂移。运行 `npm run check`、`npm run build` 与原生 OCR 审查。

@@ -133,8 +133,12 @@ export class TurnRuntime {
       } else {
         const decision = (await this.repo.getApproval(pending.id))!;
         if (direct && decision.status === 'APPROVED' && decision.approvalType === 'TOOL_USE') return direct(session, active, decision);
-        const replay = status === 'APPROVED' && decision.approvalType === 'TOOL_USE'
-          ? '\n上次工具调用在执行前暂停。现在按上述原始参数调用该工具一次，依据工具实际返回的结果继续已批准的流程。还有可执行步骤时在本轮继续，遇到人工审批、评审或已登记的异步回调时再交接。' : '';
+        let replay = '';
+        if (decision.approvalType === 'TOOL_USE') {
+          replay = status === 'APPROVED'
+            ? '\n上次工具调用在执行前暂停。现在按上述原始参数调用该工具一次，依据工具实际返回的结果继续已批准的流程。还有可执行步骤时在本轮继续，遇到人工审批、评审或已登记的异步回调时再交接。'
+            : '\n该操作已被审批人拒绝，本轮禁止再次调用或修改描述/参数重试同一操作，请直接汇报当前状态或用 AskUserQuestion 询问用户下一步。';
+        }
         const prompt = `GitLab 审批结果 ${status}，工具 ${decision.toolName}，参数 ${JSON.stringify(decision.toolInput)}。审批说明：${comment ?? ''}${replay}`;
         await run(session, active, prompt, decision);
       }

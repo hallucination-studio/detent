@@ -20,9 +20,8 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
       const { project, parts } = await gitlab.apiScope(method, path, body, actors(), !!ctx.approvalId, ctx.session.hubProjectId);
       if (method === 'GET') return body === undefined ? { ok: true, policy: 'readonly' } : { ok: false, reason: 'GET 请求不能携带 body' };
       const hub = project === ctx.session.hubProjectId;
-      if (hub && parts[0] === 'issues' && Number(parts[1]) === ctx.session.hubIssueIid &&
-          !(parts.length === 3 && parts[2] === 'notes' && method === 'POST'))
-        return { ok: false, reason: '当前工单请通过会话指令处理，关闭须经过轮末验收' };
+      if (hub && parts[0] === 'issues' && Number(parts[1]) === ctx.session.hubIssueIid)
+        return { ok: false, reason: '回复当前工单请直接输出文本，勿调用 API 发评论' };
       const creatingFollowup = hub && parts.length === 1 && parts[0] === 'issues' && method === 'POST';
       return { ok: true, policy: (hub && !creatingFollowup) || manualGitLabWrite(method, path, body) ? 'manual' : undefined };
     },

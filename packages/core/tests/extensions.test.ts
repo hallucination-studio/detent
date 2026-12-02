@@ -237,7 +237,9 @@ it('routes GitLab reads, ordinary collaboration and administrative writes throug
   const note = { method: 'POST', path: '/api/v4/projects/2/issues/1/notes', body: { body: 'reviewed' } };
   await expect(invoke(note)).rejects.toThrow('detent_submit_plan');
   ctx.session.permissionMode = 'default';
-  await expect(invoke({ method: 'DELETE', path: '/api/v4/projects/1/issues/42' })).rejects.toThrow('轮末验收');
+  const current = '/api/v4/projects/1/issues/42';
+  for (const write of [{ method: 'DELETE', path: current }, { ...note, path: current + '/notes' }])
+    await expect(invoke(write)).rejects.toThrow('回复当前工单请直接输出文本，勿调用 API 发评论');
   expect(await invoke(note)).toEqual({ method: 'POST' });
   for (const suffix of ['hooks', 'members', 'deploy_keys', 'access_tokens', 'repository/commits', 'merge_requests/1/merge']) {
     await expect(invoke({ method: 'PUT', path: '/api/v4/projects/1/' + suffix, body: {} })).rejects.toBeInstanceOf(ColdHold);

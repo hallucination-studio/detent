@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { gitlabApi, projectActions, type E2EGitLabDriver } from './gitlab-driver.js';
 
 const run = promisify(execFile);
+const pendingIdentities = new Map<string, Promise<{ id: number }>>();
 
 export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver {
   const api = gitlabApi(baseUrl.replace(/\/$/, ''), adminToken);
@@ -17,7 +18,16 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
   let started = false;
   let botCredentials: { botId: number; botToken: string } | undefined;
 
-  async function identity(username: string) {
+  function identity(username: string) {
+    const key = baseUrl + '/' + username;
+    const pending = pendingIdentities.get(key);
+    if (pending) return pending;
+    const user = provisionIdentity(username).finally(() => pendingIdentities.delete(key));
+    pendingIdentities.set(key, user);
+    return user;
+  }
+
+  async function provisionIdentity(username: string) {
     const path = '/users?username=' + encodeURIComponent(username);
     const found = (await api.json<{ id: number }[]>(path))[0];
     if (found) return found;
@@ -65,11 +75,11 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
     get credentials() { return [...pats.values()]; },
     detentPublicUrl: port => (process.env.E2E_DETENT_PUBLIC_URL || 'http://host.docker.internal:' + port)
       .replace(/\/+$/, '').replace(/\/webhooks\/gitlab$/, ''),
-    async ensureUsers() {
+    async ensureUsers(sreAccess = 40) {
       started = true;
       group ??= await api.lookup<{ id: number }>('/groups/' + namespace) ??
         await api.json<{ id: number }>('/groups', 'POST', { name: namespace, path: namespace, visibility: 'private' });
-      const roles = { dev: 30, sre: 40, reporter: 20 } as const;
+      const roles = { dev: 30, sre: sreAccess, reporter: 20 } as const;
       for (const actor of ['dev', 'sre', 'reporter'] as const) {
         if (tokens[actor]) continue;
         const user = await identity('e2e-' + actor);

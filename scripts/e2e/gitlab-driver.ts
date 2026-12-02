@@ -82,6 +82,11 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     },
     async branchExists(id: number, branch: string) { return (await api.lookup(branchPath(id, branch))) !== null; },
 
+    async projectVisibleTo(id: number, actor: Actor) {
+      const res = await api.request(project(id), 'GET', undefined, tokens[actor], [404]);
+      await res.body?.cancel();
+      return res.ok;
+    },
     project(path: string) { return api.json<Project>('/projects/' + encodeURIComponent(path)); },
     lookupProject(path: string) { return api.lookup<Project>('/projects/' + encodeURIComponent(path)); },
     listTree(id: number, ref = 'main') {
@@ -108,8 +113,8 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       assert.match(commit.id, /^[a-f0-9]{40}$/);
       return commit.id;
     },
-    async openIssue(id: number, title: string, description: string, label?: string, assigneeIds?: number[]) {
-      const issue = await api.json<Issue>(project(id) + '/issues', 'POST', { title, description, labels: label ?? '', assignee_ids: assigneeIds }, tokens.dev);
+    async openIssue(id: number, title: string, description: string, label?: string, assigneeIds?: number[], actor: Actor = 'dev') {
+      const issue = await api.json<Issue>(project(id) + '/issues', 'POST', { title, description, labels: label ?? '', assignee_ids: assigneeIds }, tokens[actor]);
       assert.equal(issue.state, 'opened');
       assert.deepEqual(issue.labels, label ? [label] : []);
       return issue.iid;
@@ -209,7 +214,7 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       return api.json<ProjectHook>(path, 'PUT', { url, ...patch });
     },
     async deliveredEvents(id: number, hook: number) {
-      const events = await api.all<{ request_headers: Record<string, string>; request_data: { object_kind: string; object_attributes: { id: number; iid?: number; action?: string } } }>(
+      const events = await api.all<{ request_headers: Record<string, string>; request_data: { object_kind: string; object_attributes: { id: number; iid?: number; action?: string; awardable_id?: number } } }>(
         project(id) + '/hooks/' + hook + '/events?status=202', 20);
       return events.map(e => {
         const headers = new Headers(e.request_headers);
@@ -245,7 +250,7 @@ export interface E2EGitLabDriver extends ReturnType<typeof projectActions> {
   readonly targetProjects: { web: string; api: string; ansible: string; helm: string };
   readonly credentials: readonly string[];
   detentPublicUrl(port: number): string;
-  ensureUsers(): Promise<{ botId: number; botToken: string }>;
+  ensureUsers(sreAccess?: 30 | 40): Promise<{ botId: number; botToken: string }>;
   createUnhookedProject(name: string, botId: number): Promise<Project>;
   listProjects(): Promise<Project[]>;
   close(): Promise<void>;

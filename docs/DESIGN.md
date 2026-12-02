@@ -539,7 +539,7 @@ Issue 和 MR 的 NoteStreamer 按调用 ID 在折叠轨迹中逐步更新内置�
 
 Hub Issue 的 `/help` 在成员检查后从默认分支加载 Agent，按当前能力包显示就绪状态。MR 的帮助接受 Bot 指派或显式提及，沿原讨论串回复。两者均无模型调用、租约或会话写入。首条 MR 工作评论用持久化的 active_note_id 区分首次接管与后续轮次。
 
-`detent_gitlab_api` 是 Issue 轮次的通用 GitLab REST 原语。父进程验证 /api/v4/ 相对路径并使用 GitLabClient 发起请求，禁止穿越、重定向及身份覆盖。按实际发言人核验目标项目或群组的访问权；全局管理路由要求已验证的实例管理员，缺失发言人身份时拒绝。跨项目或群组选择器须拆为独立授权请求。GET 只读免审，普通协作写请求由 PermissionGate 按 ask/auto/turbo 裁决。Hub 写入（派生工单除外）、仓库写入、分支或 MR 合并、hooks、members、deploy_keys、tokens 及其他未识别写路由均强制人工。当前工单的关闭统一经过轮末验收。接入 SOP 使用 GET 检查权限、分支、CI 和既有 hooks，建仓与配置回调分别申请生产审批。托管钩子的回调和密钥由父进程绑定，结果脱敏后返回。
+`detent_gitlab_api` 是 Issue 轮次的通用 GitLab REST 原语。父进程验证 /api/v4/ 相对路径并使用 GitLabClient 发起请求，禁止穿越、重定向及身份覆盖。按实际发言人核验目标项目或群组的访问权；全局管理路由要求已验证的实例管理员，缺失发言人身份时拒绝。跨项目或群组选择器须拆为独立授权请求。GET 只读免审，普通协作写请求由 PermissionGate 按 ask/auto/turbo 裁决。Hub 写入（派生工单除外）、仓库写入、分支或 MR 合并、hooks、members、deploy_keys、tokens 及其他未识别写路由均强制人工。当前工单的 API 写入一律拦截，回复直接输出文本，关闭统一经过轮末验收。接入 SOP 使用 GET 检查权限、分支、CI 和既有 hooks，建仓与配置回调分别申请生产审批。托管钩子的回调和密钥由父进程绑定，结果脱敏后返回。
 
 
 Issue 的 `/help` 按当前 Hub 定义列出场景、标签和就绪状态。Issue 与 MR 的 `/status` 显示中文状态和下一步操作。`WAITING_TOOL` 下的普通回复绑定当前 `ASK_USER` 审批记录，校验身份后在新进程中恢复。其他工具仍需审批卡决定。审批解析器与 canApprove 接收待审类型、工具名及存储的 toolInput；已移出流程的操作无法通过更高权限放行。生产审批拒绝提示先核验普通成员权限，进程内按审批单和用户去重，最多保留 1024 条记录。

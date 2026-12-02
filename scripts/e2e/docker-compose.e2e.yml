@@ -37,6 +37,8 @@ services:
         nginx['listen_port'] = 80
         nginx['worker_processes'] = 1
         puma['worker_processes'] = 0
+        # Concurrent repository writes call back into Rails for Git hooks.
+        puma['max_threads'] = 12
         sidekiq['concurrency'] = 4
         postgresql['shared_buffers'] = '128MB'
         prometheus_monitoring['enable'] = false
@@ -63,6 +65,7 @@ services:
       MYSQL_RANDOM_ROOT_PASSWORD: "yes"
     volumes:
       - mysql-data:/var/lib/mysql
+      - ./mysql-blackbox.sql:/docker-entrypoint-initdb.d/mysql-blackbox.sql:ro
 
   jms-postgres:
     image: postgres:16-alpine

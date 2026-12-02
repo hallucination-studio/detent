@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
 import { cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { createServer as createHttpServer } from 'node:http';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
@@ -10,11 +11,13 @@ import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, parseEnv } from 'node:util';
+import { createConnection } from 'mysql2/promise';
 import { liveGitLab } from './live-gitlab.js';
 import { loadStackState, resetTargetNode } from './stack.js';
 import { ensureLocalHelmPath } from './toolchain.js';
 import { Driver, fixture, run } from './blackbox/driver.js';
 import { startMcpServer } from './blackbox/mcp-mock-server.js';
+import * as autonomy from './blackbox/suite-autonomy.js';
 import * as core from './blackbox/suite-core.js';
 import * as resilience from './blackbox/suite-resilience.js';
 import * as security from './blackbox/suite-security.js';
@@ -22,26 +25,36 @@ import * as extensibility from './blackbox/suite-extensibility.js';
 import * as lifecycle from './blackbox/suite-lifecycle.js';
 import type { Context, Pod } from './blackbox/types.js';
 
-const suites = { core, resilience, security, extensibility, lifecycle };
+const suites = { core, resilience, security, extensibility, lifecycle, autonomy };
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const cases = Object.entries(suites).flatMap(([suite, entries]) =>
   Object.entries(entries).map(([id, execute]) => ({ suite, id, execute })));
 type TestCase = typeof cases[number];
 
 function select() {
-  const { values } = parseArgs({ options: { suite: { type: 'string' }, case: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
+  const { values } = parseArgs({ options: { suite: { type: 'string' }, case: { type: 'string' }, concurrency: { type: 'string' }, help: { type: 'boolean', short: 'h' } } });
   if (values.help) {
-    console.log('npm run e2e:blackbox -- [--suite=core,resilience|all] [--case=C1,R1]\nDefault suite: core. --case alone selects across all suites.');
+    console.log('npm run e2e:blackbox -- [--suite=core,resilience|all] [--case=C1,R1] [--concurrency=N]\nDefault suite: core. --case alone selects across all suites.');
     for (const [name, entries] of Object.entries(suites)) console.log(name + '  ' + Object.keys(entries).join(', '));
-    return [];
+    return { selected: [], concurrency: 1 };
   }
   const groups = (values.suite ?? (values.case === undefined ? 'core' : 'all')).split(',').map(s => s.trim());
   for (const name of groups) if (name !== 'all' && !Object.hasOwn(suites, name)) throw Error('Unknown suite: ' + name);
-  const selected = cases.filter(c => groups.includes('all') || groups.includes(c.suite));
-  if (values.case === undefined) return selected;
-  const ids = values.case.split(',').map(s => s.trim());
-  for (const id of ids) if (!selected.some(c => c.id === id)) throw Error('Unknown case or case outside selected suites: ' + id);
-  return selected.filter(c => ids.includes(c.id));
+  let selected = cases.filter(c => groups.includes('all') || groups.includes(c.suite));
+  if (values.case !== undefined) {
+    const ids = values.case.split(',').map(s => s.trim());
+    for (const id of ids) if (!selected.some(c => c.id === id)) throw Error('Unknown case or case outside selected suites: ' + id);
+    selected = selected.filter(c => ids.includes(c.id));
+  }
+  const fixedPort = !!(Number(process.env.E2E_POD_PORT) || process.env.E2E_DETENT_PUBLIC_URL);
+  const parallelAutonomy = !fixedPort && selected.every(c => c.suite === 'autonomy');
+  const concurrency = Number(values.concurrency ?? (parallelAutonomy ? 2 : 1));
+  assert.ok(Number.isSafeInteger(concurrency) && concurrency > 0, '--concurrency must be a positive integer');
+  if (selected.length > 1 && concurrency > 1) {
+    assert.ok(!fixedPort, 'Parallel runs require a distinct webhook port per case. Unset E2E_POD_PORT and E2E_DETENT_PUBLIC_URL.');
+    assert.ok(selected.filter(c => ['C3', 'R1', 'S3'].includes(c.id)).length < 2, 'Cases sharing the target configuration require --concurrency=1');
+  }
+  return { selected, concurrency };
 }
 
 class Audit {
@@ -155,7 +168,7 @@ function podHandle(env: Record<string, string>, tmp: string, audit: Audit, signa
       throw Error('No healthy ' + id + ' (' + last + '). ' + tail.join('\n'));
     },
     async stop(crash = false) {
-      if (!active) { assert.ok(!crash, 'No running Pod to crash'); return; }
+      if (!active) { assert.ok(!crash, 'No running Pod to crash'); return false; }
       if (crash) handle.check();
       const { process: child, closed } = active;
       const kill = (sig: NodeJS.Signals) => {
@@ -170,6 +183,7 @@ function podHandle(env: Record<string, string>, tmp: string, audit: Audit, signa
       try {
         await closed;
         if (crash) assert.equal(child.signalCode, 'SIGKILL', 'Pod did not die from the injected SIGKILL');
+        return child.exitCode === 0;
       } finally { clearTimeout(force); active = undefined; }
     },
   };
@@ -185,12 +199,12 @@ async function seed(gl: ReturnType<typeof liveGitLab>, id: number, name: string)
   })));
 }
 
-async function runCase(test: TestCase, signal: AbortSignal) {
+async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
   const stack = loadStackState();
   const file = parseEnv(await readFile(join(root, '.env'), 'utf8'));
   const models = Object.fromEntries(Object.entries(file).filter(([k, v]) => /^(AGENT_|JEV_|OCR_)/.test(k) && v));
   assert.ok(models.AGENT_API_KEY, 'Missing AGENT_API_KEY in .env');
-  if (test.id === 'S3') assert.ok(['bailian', 'typesafe', 'custom'].includes(models.JEV_PROVIDER ?? ''), 'S3 requires a real Jev provider');
+  if (['S3', 'AUTO3', 'AUTO4'].includes(test.id)) assert.ok(['bailian', 'typesafe', 'custom'].includes(models.JEV_PROVIDER ?? ''), test.id + ' requires a real Jev provider');
   const timeout = Number(process.env.E2E_PHASE_TIMEOUT_MS ?? 240000);
   assert.ok(Number.isSafeInteger(timeout) && timeout > 0);
   const gl = liveGitLab(stack.gitlabUrl, stack.gitlabAdminToken);
@@ -211,7 +225,15 @@ async function runCase(test: TestCase, signal: AbortSignal) {
   }
   try {
     console.log(test.id + '  ' + gl.groupPath);
-    const { botId, botToken } = await gl.ensureUsers();
+    if (parallel) {
+      const db = await createConnection(stack.mysql);
+      cleanup.push(() => db.end());
+      const name = 'detent-e2e-' + randomBytes(16).toString('hex');
+      await db.query('CREATE DATABASE ??', [name]);
+      cleanup.push(() => db.query('DROP DATABASE ??', [name]));
+      stack.mysql.database = name;
+    }
+    const { botId, botToken } = await gl.ensureUsers(test.id === 'AUTO4' ? 30 : 40);
     audit.add(...gl.credentials);
     const port = await availablePort();
     const publicUrl = gl.detentPublicUrl(port);
@@ -273,6 +295,13 @@ async function runCase(test: TestCase, signal: AbortSignal) {
     if (!image) {
       const caps = JSON.parse(await gl.getFile(hub, 'capabilities.json'));
       caps.jumpserver.base_url = stack.jumpserverUrl;
+      if (['AUTO3', 'AUTO4'].includes(test.id)) {
+        caps.jumpserver.default_account = 'ops';
+        caps.jumpserver.environments = {
+          pre: { match: ['label:env:pre'], approver_tier: 'standard', owner: 'user:e2e-sre' },
+          prod: { match: ['label:env:prod'], approver_tier: 'prod', owner: 'user:e2e-sre' },
+        };
+      }
       await gl.upsertFile(hub, 'capabilities.json', JSON.stringify(caps), 'Connect environment inventory');
       await gl.upsertFile(hub, 'AGENT.md', (await gl.getFile(hub, 'AGENT.md')) +
         '\n主机仅授权 ops 普通账号，/etc/detent-demo 归 ops:ops 管理，无 sudo 权限。pre 和生产发布机共用 K3s 集群。\n', 'Document host permissions and shared cluster');
@@ -283,6 +312,26 @@ async function runCase(test: TestCase, signal: AbortSignal) {
     }
     const mcp = token ? await startMcpServer(token) : undefined;
     if (mcp) cleanup.push(mcp.close);
+    const jevTimeoutMs = 400;
+    let jevUrl: string | undefined;
+    let jevClientTimedOut = false;
+    if (test.id === 'AUTO5') {
+      // Accept decision requests but never respond within the configured client deadline.
+      const stalled = createHttpServer((req, res) => {
+        let serverTimedOut = false;
+        res.once('close', () => {
+          if (req.method === 'POST' && req.url === '/v1/systemone' && !serverTimedOut) jevClientTimedOut = true;
+        });
+        req.resume();
+        res.setTimeout(5000, () => { serverTimedOut = true; res.destroy(); });
+      });
+      stalled.listen(0, '127.0.0.1');
+      await once(stalled, 'listening');
+      cleanup.push(() => new Promise<void>((resolve, reject) => stalled.close(e => e ? reject(e) : resolve())));
+      const address = stalled.address();
+      assert.ok(address && typeof address === 'object');
+      jevUrl = 'http://127.0.0.1:' + address.port;
+    }
     const env: Record<string, string> = {
       ...config, ...models, HOST: '0.0.0.0', PORT: String(port), TZ: 'UTC',
       MYSQL_HOST: stack.mysql.host, MYSQL_PORT: String(stack.mysql.port), MYSQL_USER: stack.mysql.user,
@@ -291,6 +340,8 @@ async function runCase(test: TestCase, signal: AbortSignal) {
         DETENT_SECRET_JMS_AK_ID: stack.jumpserverAccessKeyId,
         DETENT_SECRET_JMS_AK_SECRET: stack.jumpserverAccessKeySecret }),
       ...(token && { DETENT_SECRET_CUSTOM_MCP_TOKEN: token }),
+      ...(jevUrl && { JEV_PROVIDER: 'custom', JEV_MODEL: 'unavailable', JEV_API_KEY: '',
+        JEV_BASE_URL: jevUrl, JEV_TIMEOUT_MS: String(jevTimeoutMs), DETENT_AUTO_WRITE_LIMIT: '2' }),
       ...(test.id === 'R3' && { LEASE_TTL_SECONDS: '15', WATCHDOG_INTERVAL_MS: '15000' }),
       ...(test.id === 'R4' && { WATCHDOG_INTERVAL_MS: '15000' }),
     };
@@ -299,11 +350,18 @@ async function runCase(test: TestCase, signal: AbortSignal) {
     catch (e) {
       throw Error('Pod startup failed (WATCHDOG_INTERVAL_MS=' + env.WATCHDOG_INTERVAL_MS + '): ' + errorText(e), { cause: e });
     }
-    driver = new Driver({ gl, hub, web, api, ansible, helm, botId, tmp, hookUrl: publicUrl + '/webhooks/gitlab',
-      target: stack.targetContainerName, pod, timeout, cleanup, mcp, upgrade: image ? bootstrap : undefined });
+    driver = new Driver({ gl, hub, database: stack.mysql.database, web, api, ansible, helm, botId, tmp, hookUrl: publicUrl + '/webhooks/gitlab',
+      target: stack.targetContainerName, pod, timeout, cleanup, addSecrets: (...values) => audit.add(...values), mcp, upgrade: image ? bootstrap : undefined });
+    if (test.suite === 'autonomy') {
+      // GitLab publishes new private projects before inherited access is visible to the members' PATs.
+      const actors = test.id === 'AUTO4' ? ['dev', 'sre', 'reporter'] as const : ['dev', 'sre'] as const;
+      await Promise.all([hub, api.id, web.id, ansible.id].flatMap(id => actors.map(actor =>
+        driver!.wait('project ' + id + ' visible to e2e-' + actor, () => gl.projectVisibleTo(id, actor), 60000))));
+    }
     const hook = await driver.hook(hub);
     assert.ok(hook.issues_events && hook.note_events && hook.emoji_events, 'Hub webhook lacks required events');
     await test.execute(driver);
+    if (jevUrl) assert.ok(jevClientTimedOut, 'No Jev client timed out before the server closed its connection');
     pod.check();
   } catch (e) {
     errors.push(errorText(e));
@@ -335,7 +393,7 @@ async function runCase(test: TestCase, signal: AbortSignal) {
 }
 
 async function main() {
-  const selected = select();
+  const { selected, concurrency } = select();
   if (!selected.length) return;
   const stop = new AbortController();
   const interrupt = () => stop.abort(Error('Interrupted'));
@@ -343,14 +401,19 @@ async function main() {
   process.on('SIGTERM', interrupt);
   const failures: string[] = [];
   try {
-    for (const test of selected) {
-      stop.signal.throwIfAborted();
-      try { await runCase(test, stop.signal); console.log('PASS ' + test.id); }
-      catch (e) {
-        failures.push(test.id);
-        console.error('FAIL ' + test.id + '\n' + (e instanceof Error ? e.message : String(e)));
+    const queue = selected.values();
+    const worker = async () => {
+      for (const test of queue) {
+        if (stop.signal.aborted) return;
+        try { await runCase(test, stop.signal, concurrency > 1 && selected.length > 1); console.log('PASS ' + test.id); }
+        catch (e) {
+          failures.push(test.id);
+          console.error('FAIL ' + test.id + '\n' + (e instanceof Error ? e.message : String(e)));
+        }
       }
-    }
+    };
+    await Promise.all(Array.from({ length: Math.min(concurrency, selected.length) }, worker));
+    stop.signal.throwIfAborted();
   } finally { process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt); }
   if (failures.length) throw Error('Failed cases: ' + failures.join(', '));
 }

@@ -6,13 +6,14 @@ export type Mr = Awaited<ReturnType<E2EGitLabDriver['getMr']>>;
 export type Note = Awaited<ReturnType<E2EGitLabDriver['getIssueNote']>>;
 export interface Pod {
   start(id: string): Promise<void>;
-  stop(crash?: boolean): Promise<void>;
+  stop(crash?: boolean): Promise<boolean>;
   check(): void;
 }
 
 export interface Context {
   gl: E2EGitLabDriver;
   hub: number;
+  database: string;
   web: Project;
   api: Project;
   ansible: Project;
@@ -24,6 +25,7 @@ export interface Context {
   pod: Pod;
   timeout: number;
   cleanup: Array<() => Promise<unknown>>;
+  addSecrets(...values: string[]): void;
   mcp?: Awaited<ReturnType<typeof startMcpServer>>;
   upgrade?: () => Promise<void>;
 }

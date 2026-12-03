@@ -21,8 +21,8 @@ type MR = {
 type Discussion = { id: string; notes: Note[] };
 type Project = { id: number; path_with_namespace: string };
 
-export function gitlabApi(baseUrl: string, defaultToken: string | (() => string)) {
-  async function request(path: string, method = 'GET', body?: object, token = typeof defaultToken === 'string' ? defaultToken : defaultToken(), allow: number[] = []) {
+export function gitlabApi(baseUrl: string, defaultToken: string) {
+  async function request(path: string, method = 'GET', body?: object, token = defaultToken, allow: number[] = []) {
     const res = await fetch(baseUrl + '/api/v4' + path, {
       method, headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
       body: body && JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(30000),
@@ -289,6 +289,7 @@ export interface E2EGitLabDriver extends ReturnType<typeof projectActions> {
   readonly credentials: readonly string[];
   detentPublicUrl(port: number): string;
   ensureUsers(sreAccess?: 30 | 40): Promise<{ botId: number; botToken: string }>;
+  syncProjectMembers(projectId: number, botId: number): Promise<void>;
   createUnhookedProject(name: string, botId: number): Promise<Project>;
   listProjects(): Promise<Project[]>;
   close(): Promise<void>;

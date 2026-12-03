@@ -48,7 +48,8 @@ async function selectedAgent(root: string, labels?: readonly string[]) {
   const names = await Promise.all(entries.filter(entry => entry.isFile() && entry.name.endsWith('.md'))
     .map(async entry => hubMarkdownMetadata(await readFile(join(dir, entry.name), 'utf8'))?.name));
   for (const label of labels) {
-    const name = names.find(name => name && name.toLowerCase() === label.trim().replace(/^agent::/i, '').toLowerCase());
+    const role = label.trim().replace(/^agent::/i, '').toLowerCase().replaceAll('::', '-');
+    const name = names.find(name => name?.toLowerCase() === role);
     if (name) return name;
   }
 }

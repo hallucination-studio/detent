@@ -387,7 +387,7 @@ erDiagram
 
 ### 5.2 Hub SOP 契约
 
-Hub 根规范为 `AGENTS.md`，缺失时读取 `AGENT.md`。沙箱中的 `CLAUDE.md` 指向同一份规范。每轮沙箱保留完整的 `skills/`，只读映射至 `.claude/skills/`，并加载 Hub 的 `.claude/agents/*.md`。各技能在 `skills/<name>/SKILL.md` 中声明 name 和 description，正文描述操作步骤。沙箱投影跳过 Hub 提交的符号链接。Issue 标签匹配原生 Agent 名称时采用该 Agent，审批等级取决于实际工具、操作与环境。
+Hub 根规范为 `AGENTS.md`，缺失时读取 `AGENT.md`。沙箱中的 `CLAUDE.md` 指向同一份规范。每轮沙箱保留完整的 `skills/`，只读映射至 `.claude/skills/`，并加载 Hub 的 `.claude/agents/*.md`。各技能在 `skills/<name>/SKILL.md` 中声明 name 和 description，正文描述操作步骤。沙箱投影跳过 Hub 提交的符号链接。Issue 标签匹配原生 Agent 名称时采用该 Agent；剥离可选的 `agent::` 前缀，作用域分隔符 `::` 对应名称中的 `-`。例如 `branch::promote` 选用 Hub 的 `branch-promote`，通过远端查询和本地 Git 集成工具协调批次。每个可用工具仍按实际操作和环境审批。
 
 每个 Issue 使用一个工程会话。主会话按需读取 `skills/<id>/SKILL.md` 和相关 Skill，直接调用已就绪的工具。只读诊断结束后汇报证据并进入 `IDLE`。显式方案阶段通过 `ExitPlanMode` 登记方案，进入 `WAITING_PLAN`，用户在 GitLab 点 👍 批准后继续实施。SDK 的 `canUseTool` 在提交时保存 checkpoint 并冷挂起。内置 `AskUserQuestion` 同样冷挂起，恢复时针对原问题一次性返回 `updatedInput.answers`。MR 在方案模式直接答复时发布结果并回到 `IDLE`，调用 `ExitPlanMode` 才进入方案审批。
 
@@ -485,9 +485,11 @@ Hub 默认分支可提供如下 `events.json`。规则按顺序处理，`actionT
 }
 ```
 
-内置 Issue 与流水线处理优先，已匹配的扩展继续拥有其事件。进入策略处理的事件由 WebhookQueue 加载并评估规则。通知按资源、提交或 Hub 告警 Issue 投递，再调用可选的 `onNotify`。资源缺少 Issue 或 MR 时优先使用提交，缺少提交时创建 Hub 告警 Issue。人为事件带有 actor ID 时，`run` 先校验其在来源项目的审批权限，缺少项目 ID 时校验 Hub 权限。通过后按常规运行流程处理。运行流程将摘要投递到关联的 Hub Issue，缺少关联时创建 Issue 并进入常规轮次。
+内置 Issue 与流水线处理优先，已匹配的扩展继续拥有其事件。进入策略处理的事件由 WebhookQueue 加载并评估规则。通知按资源、提交或 Hub 告警 Issue 投递，再调用可选的 `onNotify`。资源缺少 Issue 或 MR 时优先使用提交，缺少提交时创建 Hub 告警 Issue。人为事件带有 actor ID 时，`run` 先校验其在来源项目的审批权限，缺少项目 ID 时校验 Hub 权限。通过后按常规运行流程处理。运行流程将摘要投递到关联的 Hub Issue，缺少关联时创建指派给当前 Bot 的 Issue 并进入常规轮次。既有工单沿用其受理人，轮末关单仍需复核实时指派和全部关单条件。
 
 项目可单独订阅 push，默认钩子的 `push_events` 为 false。分支删除与缺少 ref 的 push 跳过 run。规则可设 `reuseActiveIssue: true`，按事件类型、来源项目、ref 和 Hub 标签匹配最新的未完成 Issue。`issue_sessions.source_key` 为可空、有索引的 VARCHAR(255)，启动时补列建索引。首次创建按来源键互斥，DONE 后的新事件创建新工单。每个事件立即按 ID 去重入箱。`debounceSeconds` 可设 0–600，正值按会话重置本 Pod 的唤醒定时器，首个事件至唤醒最多为窗口的三倍或 300 秒，取较小值。停服清理定时器，后续 Pod 可从持久收件箱恢复。
+
+Issue 编码轮次通过 workspace 工具 `detent_git_integrate` 在已检出的工作树拣选、合并或回退本地提交。工具按需从该项目补取历史，冲突时中止操作并返回脱敏文件名；推送沿用 `detent_commit_and_push` 的分支守卫。审批挂起时，工作树检查点为尚未推送的提交保存相对上次远端头的 Git bundle，并另存工作目录差异。新 Pod 从该基线恢复原提交 SHA、作者和父提交，再应用未提交改动。沙箱 Bash 的 Jev 裁决包含临时工作区、只读 Git 元数据与凭证隔离上下文。
 
 ### 8.1 独立 MR 工作轮次
 

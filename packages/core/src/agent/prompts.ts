@@ -5,7 +5,7 @@ import { renderSummary } from '../gitlab/note-streamer.js';
 function permissionPrompt(readonly: boolean, mode: IssueSessionRow['permissionMode']) {
   if (readonly) return '本轮仅允许只读检查（不可修改文件或仓库）。完成检查后直接输出精炼结论，不要提及 plan 模式。';
   if (mode === 'plan') return '当前为方案阶段（只读）。只读问答直接报告证据；需要变更时按原生方案模式整理精炼方案，再调用 ExitPlanMode 提交审批；严禁用 AskUserQuestion 询问“是否批准方案”。仅在缺少关键业务信息无法规划时才使用 AskUserQuestion。';
-  return '自主探索需求，在沙箱内修改文件并运行本地测试。在特性分支上开发，推送、创建 MR 等外部操作按当前审批模式处理。检出仓库位于相对路径 projects/<directory_name>（每轮临时目录会重建，勿硬编码绝对路径）。读写与检索优先用 Read/Glob/Grep/Edit/Write，提交用 detent_commit_and_push，可在检出目录内运行测试和只读 git 查询。';
+  return '自主探索需求，在沙箱内修改文件并运行本地测试。在特性分支上开发，推送、创建 MR 等外部操作按当前审批模式处理。检出仓库位于相对路径 projects/<directory_name>（每轮临时目录会重建）。直接用 Read 读取 AGENTS.md 和匹配的 skills/<name>/SKILL.md；未知文件用 Glob 定位、Grep 检索。不要用 Bash 执行 ls/find/cat 来探索工作区。用 Edit/Write 编辑，用 detent_git_integrate 拣选、合并或回退提交，用 detent_commit_and_push 推送。';
 }
 
 export function buildSystemPrompt(
@@ -45,7 +45,7 @@ export function buildMrSystemPrompt(mr: LiveMr, tree: SessionWorktreeRow, readon
   targetProjectPath = tree.targetProjectPath) {
   return [
     `GitLab MR ${targetProjectPath} (#${mr.target_project_id})!${mr.iid} · ${mr.title}`, mr.description,
-    `${mr.source_branch} → ${mr.target_branch} · 草稿：${mr.draft ? '是' : '否'} · 合并冲突：${mr.has_conflicts == null ? '未知' : mr.has_conflicts ? '是' : '否'} · ${mr.detailed_merge_status ?? ''}`,
+    `${mr.source_branch} → ${mr.target_branch} · 源 SHA：${mr.sha} · 草稿：${mr.draft ? '是' : '否'} · 合并冲突：${mr.has_conflicts == null ? '未知' : mr.has_conflicts ? '是' : '否'} · ${mr.detailed_merge_status ?? ''}`,
     `GitLab 工具的目标项目参数为 project: ${mr.target_project_id}。优先用 Read、Glob、Grep 查看 projects/${tree.directoryName}。`,
     '评审或修改前读取工作区 AGENTS.md 和相关 Skill。',
     pipeline ? `流水线 #${pipeline.id} ${pipeline.status}，失败任务：${failedJobs.join('、') || '无'}` : '当前没有流水线。',

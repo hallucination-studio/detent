@@ -75,7 +75,7 @@ it('runs a tool past 30 seconds through the real Claude CLI with one correlated,
     const gitlab = { ...await bareProjects(root), createIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn() };
     gitlab.listProjects.mockImplementation(async () => {
       await delay(31_000);
-      return 'matched ' + secret;
+      return [{ id: 7, path_with_namespace: 'matched ' + secret, default_branch: 'main' }];
     });
     const extensionTools = createWorkspaceTools(new EphemeralSandbox(config, repo, gitlab), sandbox, session.id)
       .filter(tool => tool.name === 'detent_list_projects');

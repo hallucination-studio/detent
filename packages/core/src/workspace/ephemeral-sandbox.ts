@@ -270,7 +270,22 @@ export class EphemeralSandbox {
     if (t.uncommittedDiff) {
       // A patch preserves the files. A suspended MR merge also needs its second parent.
       const header = /^Detent-Merge-Parent: ([a-f0-9]{40,64})\n/.exec(t.uncommittedDiff);
-      const patch = t.uncommittedDiff.slice(localOnly ? localBranchHeader.length : header?.[0].length ?? 0);
+      let patch = t.uncommittedDiff.slice(localOnly ? localBranchHeader.length : header?.[0].length ?? 0);
+      if (patch.startsWith('Detent-Git-Bundle ')) {
+        const end = patch.indexOf('\n');
+        if (end < 0) throw Error('Invalid Git bundle checkpoint');
+        const file = path.join(target, '.git', 'detent-checkpoint.bundle');
+        await fs.writeFile(file, Buffer.from(patch.slice('Detent-Git-Bundle '.length, end), 'base64'));
+        // A merge can depend on an ancestor older than the freshly cloned tip.
+        try { await git(['bundle', 'verify', file], target, s.agentHome); }
+        catch (error) {
+          if (!(error instanceof Error && error.message.includes('lacks these prerequisite commits'))) throw error;
+          await this.remote(s, target, t.repoHttpUrl, ['fetch', '--no-tags', '--unshallow', '--', t.repoHttpUrl, t.lastCommitSha!]);
+        }
+        await git(['fetch', '--no-tags', '--', file, 'HEAD'], target, s.agentHome);
+        await git(['reset', '--hard', 'FETCH_HEAD'], target, s.agentHome);
+        patch = patch.slice(end + 1);
+      }
       if (patch) await git(['apply', '--whitespace=nowarn', '-'], target, s.agentHome, patch);
       if (header) {
         const session = await this.repo.getSession(t.sessionId);
@@ -284,19 +299,28 @@ export class EphemeralSandbox {
   }
   async checkpointTree(s: TurnSandbox, t: SessionWorktreeRow) {
     const dir = await this.projectDir(s, t.directoryName);
-    // A local-only commit must also survive destruction. Use the last remote ref as patch base.
+    // Keep unpublished commits (including authors and merge parents) across cold approvals.
     const base = (await git(['rev-parse', 'refs/remotes/origin/' + t.branchName], dir, s.agentHome)).trim();
+    const head = (await git(['rev-parse', 'HEAD'], dir, s.agentHome)).trim();
+    let header = t.uncommittedDiff?.startsWith(localBranchHeader) ? localBranchHeader : '';
+    let patchBase = base;
+    if (s.mrMergeParent) header = 'Detent-Merge-Parent: ' + s.mrMergeParent + '\n';
+    else if (head !== base) {
+      const upstream = await git(['for-each-ref', '--format=%(upstream)', 'refs/heads/' + t.branchName], dir, s.agentHome);
+      if (!upstream.trim()) header = localBranchHeader;
+      const file = path.join(dir, '.git', 'detent-checkpoint.bundle');
+      await git(['bundle', 'create', file, 'HEAD', '^' + base], dir, s.agentHome);
+      header += 'Detent-Git-Bundle ' + await fs.readFile(file, 'base64') + '\n';
+      patchBase = head;
+    }
     // Only add untracked paths. Adding '.' also overwrites unresolved merge index entries.
     const untracked = await git(['ls-files', '--others', '--exclude-standard', '-z'], dir, s.agentHome);
     if (untracked) await git(['--literal-pathspecs', 'add', '-N', '--pathspec-from-file=-', '--pathspec-file-nul'], dir, s.agentHome, untracked);
     const patch = await git(
-      ['diff', '--binary', '--no-ext-diff', '--no-textconv', base, '--', '.'],
+      ['diff', '--binary', '--no-ext-diff', '--no-textconv', patchBase, '--', '.'],
       dir,
       s.agentHome,
     );
-    let header = '';
-    if (t.uncommittedDiff?.startsWith(localBranchHeader)) header = localBranchHeader;
-    else if (s.mrMergeParent) header = 'Detent-Merge-Parent: ' + s.mrMergeParent + '\n';
     await this.repo.updateWorktreeCheckpoint(t.id, base, (header + patch) || null);
   }
   checkpoint(s: TurnSandbox, id: string) {

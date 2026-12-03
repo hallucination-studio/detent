@@ -505,10 +505,10 @@ export class GitLabClient {
     await this.request(this.project(project) + '/repository/commits/' + encodeURIComponent(sha) + '/comments',
       'POST', { note: renderNote(note, this.secrets) });
   }
-  createIssue(project: number, input: { title: string; description: string; labels?: readonly string[] }) {
+  createIssue(project: number, input: { title: string; description: string; labels?: readonly string[]; assignee_ids?: number[] }) {
     return this.json<Issue & { web_url: string }>(this.project(project) + '/issues', 'POST', {
       title: renderNote(input.title, this.secrets), description: renderNote(input.description, this.secrets),
-      labels: input.labels?.join(','),
+      labels: input.labels?.join(','), assignee_ids: input.assignee_ids,
     });
   }
   async createMergeRequest(

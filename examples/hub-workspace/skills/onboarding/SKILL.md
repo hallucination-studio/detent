@@ -17,7 +17,7 @@ description: 检查 GitLab 项目或群组的权限、分支、CI 与 Webhook，
 
 ## 安装与核验
 
-1. 对确认新建的仓库，POST `/api/v4/projects` 指定命名空间、项目路径、private 可见性并初始化 main。对已有仓库保留历史。仅为选择晋级的项目补齐分支：缺少 main 时从核定的默认分支头建 main，缺少 develop 时从 main 建普通、非保护的 develop。用项目分支保护规则保护 main，禁止直接推送、允许获准的合并；复核已有规则及通配保护。若现有保护与方案冲突，先说明具体影响并交由维护者决定，勿自行移除团队保护。
+1. 对确认新建的仓库，POST `/api/v4/projects` 指定命名空间、项目路径、private 可见性并初始化 main。对已有仓库保留历史。仅为选择晋级的项目补齐分支：缺少 main 时从核定的默认分支头建 main，缺少 develop 时从 main 建普通、非保护的 develop。核对 main 的现有保护及通配规则。缺少保护时，用 POST `/api/v4/projects/<id>/protected_branches` 创建规则，禁止直接推送、允许获准的合并。已有保护时保留并报告实际权限。若与接入要求冲突，先向维护者说明影响并确认变更。获准后仅用 PATCH `/api/v4/projects/<id>/protected_branches/<name>` 修改当前 GitLab 版本支持的字段，GET 复核；版本不支持的权限调整交给维护者在项目设置中完成，全程保留分支保护。
 2. 通过 GET hooks 匹配本服务的 Detent 回调。缺失时 POST `/api/v4/projects/<id>/hooks`，body 用 `{"url":"$detent_webhook"}`，由服务端填入固定地址、事件与密钥。已有的正确回调直接复用。确需修复托管回调时才以该占位符 PUT 原 ID，并核对原有订阅。写入附原因，按生产审批流程执行。
 3. **仅限已同意晋级的项目**：托管创建完成后，GET 核实 hook ID 和实际回调 URL。对同一 ID 调用 `PUT /api/v4/projects/<id>/hooks/<hook_id>`，body 中传回**相同的实际 URL** 和 `push_events: true`，保留其他已启用事件。这里再次使用占位符会重置为默认事件。GET 复核推送、MR 和流水线订阅；已启用的跳过更新。
 4. 在 Hub 的特性分支编辑 `events.json`，保留已有规则。只为已确认的完整项目路径和来源分支增加或更新一条规则；首条匹配生效，避免重复或被宽泛规则遮蔽。以下是内部写入示例，替换为已核实的实际项目及分支：

@@ -112,7 +112,7 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         'detent_get_pipeline_status', 'detent_get_pipeline_job_log'].includes(toolName)) return true;
       if (toolName === 'detent_gitlab_api') return toolInput?.method === 'GET' || !selected.readonly;
       if (['Edit', 'MultiEdit', 'Write', 'Agent', 'Skill', 'TodoWrite', 'detent_close_worktree',
-        'detent_commit_and_push', 'detent_create_mr', 'detent_merge_mr'].includes(toolName)) return !selected.readonly;
+        'detent_git_integrate', 'detent_commit_and_push', 'detent_create_mr', 'detent_merge_mr'].includes(toolName)) return !selected.readonly;
       const remote = externalOwner(toolName)?.mcpServer;
       if (remote) return (!selected.readonly || mcpToolPolicy(remote, toolName) === 'readonly') &&
         (selected.enabledMcpServers?.includes(remote.name) ?? !selected.enabledExtensionTools);

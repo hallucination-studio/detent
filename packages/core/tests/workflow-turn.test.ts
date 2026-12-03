@@ -83,7 +83,7 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
     const runner = { async run({ gate, sandbox }: TurnInput) {
       expect([...gate.extensionTools.values()].map(tool => tool.name).sort()).toEqual([
         'base', 'detent_checkout_worktree', 'detent_close_worktree', 'detent_commit_and_push', 'detent_create_mr',
-        'detent_get_pipeline_job_log', 'detent_get_pipeline_status', 'detent_list_projects', 'detent_merge_mr', 'inspect',
+        'detent_get_pipeline_job_log', 'detent_get_pipeline_status', 'detent_git_integrate', 'detent_list_projects', 'detent_merge_mr', 'inspect',
       ]);
       const workspace = sandbox.workspaceRoot;
       expect(await readdir(path.join(workspace, 'skills/release'))).toEqual(['SKILL.md']);

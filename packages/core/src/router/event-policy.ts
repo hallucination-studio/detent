@@ -98,20 +98,24 @@ export function matchHubEvent(gitlab: GitLabClient, config: AppConfig, event: No
       if (event.kind === 'push' && (event.action === 'delete' || !event.ref)) return;
       if (!isCiStatusEvent(event.kind) && event.actor?.id !== undefined &&
           !await gitlab.hasApprovalPermission(event.project.id ?? hub, event.actor.id)) return;
-      await runHubEvent(gitlab, config, event, body, orchestrator, rule?.hubIssueLabel, rule);
+      const source = event.project.id && `GitLab 来源项目：${event.project.path ?? ''} (project: ${event.project.id})`;
+      await runHubEvent(gitlab, config, event, [body, source].filter(Boolean).join('\n'), orchestrator, rule?.hubIssueLabel, rule);
     },
   };
 }
 
-export async function runHubEvent(gitlab: Pick<GitLabClient, 'createIssue'>, config: AppConfig, event: NormalizedGitLabEvent,
+export async function runHubEvent(gitlab: Pick<GitLabClient, 'createIssue' | 'getBotIdentity'>, config: AppConfig, event: NormalizedGitLabEvent,
   body: string, orchestrator: Pick<SessionOrchestrator, 'repo' | 'wakeQueuedIssue'>, label?: string,
   options?: HubEventOptions) {
   const hub = config.gitlabHubProjectId;
   let sourceKey = options?.reuseActiveIssue ? `${event.kind}:${event.project.id}:${event.ref ?? ''}:${label ?? ''}` : undefined;
   if (sourceKey && sourceKey.length > 255) sourceKey = createHash('sha256').update(sourceKey).digest('hex');
   const create = async () => {
-    const issue = event.project.id === hub && event.issue ? event.issue : await gitlab.createIssue(hub, {
-      title: event.summary.slice(0, 255), description: body, labels: label ? [label] : [],
+    if (event.project.id === hub && event.issue) return { iid: event.issue.iid, title: event.issue.title ?? event.summary };
+    const bot = gitlab.getBotIdentity();
+    if (!bot) throw Error('无法指派事件工单：GitLab Bot 身份尚未初始化');
+    const issue = await gitlab.createIssue(hub, {
+      title: event.summary.slice(0, 255), description: body, labels: label ? [label] : [], assignee_ids: [bot.id],
     });
     return { iid: issue.iid, title: issue.title ?? event.summary };
   };

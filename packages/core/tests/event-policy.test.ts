@@ -180,16 +180,20 @@ it.each([
 it('creates a Hub Issue for a run action and enters the normal Issue turn path', async () => {
   const config = loadConfig({});
   const gitlab = new GitLabClient(config, async (url, init) => {
+    if (String(url).endsWith('/user')) return Response.json(bot);
     if (String(url).includes('/repository/files/')) return Response.json({ content: Buffer.from(JSON.stringify({
       version: 1, rules: [{ event: 'push', action: 'run', hubIssueLabel: 'review' }],
     })).toString('base64') });
     if (String(url).endsWith('/projects/7/members/all/12')) return Response.json({ access_level: 30 });
     if (String(url).endsWith('/issues')) {
-      expect(JSON.parse(String(init?.body))).toMatchObject({ labels: 'review', description: event.summary });
+      expect(JSON.parse(String(init?.body))).toMatchObject({
+        labels: 'review', description: event.summary + '\nGitLab 来源项目：apps/site (project: 7)', assignee_ids: [bot.id],
+      });
       return Response.json({ iid: 17, title: 'Review' });
     }
     return Response.json({ id: 1 });
   });
+  await gitlab.initBotIdentity();
   const repo = new InMemoryDetentRepository();
   const profile = vi.fn(() => ({ blockedMessage: 'select a workflow' }));
   const orchestrator = new SessionOrchestrator(config, repo, gitlab, { run: vi.fn() }, { resolveTurnProfile: profile });
@@ -256,7 +260,10 @@ it('coalesces push deliveries durably, caps a burst, and recovers pending work a
     expect(runs).toEqual([1]);
     expect(issues).toBe(3);
     const next = (await repo.findActiveIssueBySourceKey('push:7:main:review'))!;
-    expect((await repo.drainSessionInbox(next.id)).map(row => row.content)).toEqual(['push · 7 · main · six', 'push · 7 · main · seven']);
+    expect((await repo.drainSessionInbox(next.id)).map(row => row.content)).toEqual([
+      'push · 7 · main · six\nGitLab 来源项目： (project: 7)',
+      'push · 7 · main · seven\nGitLab 来源项目： (project: 7)',
+    ]);
     const other = (await repo.findActiveIssueBySourceKey('push:7:other:review'))!;
     await worker.wakeSession(other, 'inbox');
     expect(runs).toEqual([1, 3]);

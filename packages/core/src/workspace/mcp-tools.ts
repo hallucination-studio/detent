@@ -2,7 +2,7 @@ import { escapeTableCell } from '../gitlab/note-streamer.js';
 import * as fs from 'node:fs/promises';
 import { z } from 'zod';
 import type { LiveMr } from '../gitlab/client.js';
-import { configuredSecrets, logError, workspacePathFilter } from '../gitlab/redact.js';
+import { configuredSecrets, logError, redactGitUrl, workspacePathFilter } from '../gitlab/redact.js';
 import { recordMergedMr } from '../db/repository.js';
 import { defineExtensionTool, type AnyDetentExtensionTool, type TurnProfile } from '../extensions.js';
 import type { SessionWorktreeRow } from '../types.js';
@@ -40,7 +40,8 @@ export function createWorkspaceTools(
     defineExtensionTool({
       name: 'detent_list_projects', policy: 'readonly', description: '按关键词查找 Bot 可访问的 GitLab 项目。',
       schema: { search: z.string().optional() },
-      execute: ({ search }) => gitlab.listProjects(search),
+      execute: async ({ search }) => (await gitlab.listProjects(search)).map(({ id, path_with_namespace, default_branch, web_url }) =>
+        ({ id, path_with_namespace, default_branch, web_url })),
     }),
     defineExtensionTool({
       name: 'detent_checkout_worktree', askInManualMode: true, policy: 'readonly', description: '检出仓库并返回 projects/ 下的目录名。方案或只读阶段仅可检出已有远端分支（如 main）阅读代码；编码阶段可创建本地特性分支。',
@@ -62,6 +63,57 @@ export function createWorkspaceTools(
           force: true,
         });
         return t.directoryName;
+      }),
+    }),
+    defineExtensionTool({
+      name: 'detent_git_integrate', policy: 'workspace', description: '在指定工作树本地拣选、合并或回退提交；refs 按执行顺序传入完整 SHA 或分支名。成功后用 detent_commit_and_push 推送。',
+      schema: { directory_name: name, mode: z.enum(['cherry-pick', 'merge', 'revert']), refs: z.array(name).min(1).max(50),
+        message: z.string().max(4000).optional() },
+      execute: ({ directory_name, mode, refs, message }, { signal }) => host.serialize(async () => {
+        const t = await tree(directory_name);
+        const dir = await host.projectDir(sandbox, t.directoryName);
+        const local = (...args: string[]) => git(args, dir, sandbox.agentHome, '', undefined, signal);
+        // Only literal commit/branch names may enter a fetch refspec.
+        await Promise.all(refs.map(ref => local('check-ref-format', 'refs/heads/' + ref)));
+        const lookup = async (names: string[]) => (await git(['cat-file', '--batch-check=%(objectname)'], dir, sandbox.agentHome,
+          names.map(ref => ref + '^{commit}\n').join(''), undefined, signal)).trimEnd().split('\n');
+        const commits = await lookup(refs);
+        const shallow = await fs.readFile(dir + '/.git/shallow', 'utf8').catch(error => {
+          if (error.code === 'ENOENT') return '';
+          throw error;
+        });
+        const boundary = new Set(shallow.trim().split('\n'));
+        const missing = refs.flatMap((ref, index) => {
+          const sha = commits[index];
+          if (!sha.endsWith(' missing') && !boundary.has(sha)) return [];
+          const dest = 'refs/detent/integrate/' + index;
+          commits[index] = dest;
+          return ['+' + (boundary.has(sha) ? sha : ref) + ':' + dest];
+        });
+        const unshallow = mode === 'merge' && shallow;
+        if (missing.length || unshallow) {
+          await host.remote(sandbox, dir, t.repoHttpUrl, ['fetch', '--no-tags',
+            ...(unshallow ? ['--unshallow'] : shallow ? ['--deepen=1'] : []), '--', t.repoHttpUrl, ...missing], signal);
+        }
+        const shas = await lookup(commits);
+        if (shas.some(sha => !/^[\da-f]{40,64}$/.test(sha))) throw Error('Expected a commit for every integration ref');
+        try {
+          if (mode === 'merge') await local('merge', '--no-ff', '-m', message || '[detent:sync] merge', shas[0]);
+          else if (mode === 'cherry-pick') await local('cherry-pick', '-x', ...shas);
+          else {
+            await local('revert', '--no-commit', ...shas);
+            await local('commit', '-m', message || '[detent:revert] revert');
+          }
+        } catch (error) {
+          const files = (await local('diff', '--name-only', '--diff-filter=U', '-z')).split('\0').filter(Boolean);
+          if (!files.length) throw error;
+          await local(mode, '--abort');
+          const redact = (file: string) => redactGitUrl(file, configuredSecrets(host.config));
+          return { ok: false, conflictedFiles: files.map(redact) };
+        }
+        const sha = (await local('rev-parse', 'HEAD')).trim();
+        await repo.updateWorktreeCheckpoint(t.id, sha, null);
+        return { ok: true, headSha: sha };
       }),
     }),
     defineExtensionTool({

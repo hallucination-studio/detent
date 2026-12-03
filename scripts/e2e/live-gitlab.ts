@@ -7,14 +7,15 @@ import { fileURLToPath } from 'node:url';
 import { gitlabApi, projectActions, type E2EGitLabDriver } from './gitlab-driver.js';
 
 const run = promisify(execFile);
+const compose = fileURLToPath(new URL('./docker-compose.e2e.yml', import.meta.url));
 const pendingIdentities = new Map<string, Promise<{ id: number }>>();
 
-export function liveGitLab(baseUrl: string, adminToken: string, projectActor?: 'sre'): E2EGitLabDriver {
+export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver {
   const url = baseUrl.replace(/\/$/, '');
   const api = gitlabApi(url, adminToken);
   const namespace = 'e2e-' + randomUUID();
   const tokens = { dev: '', dev2: '', sre: '', reporter: '' };
-  const projects = projectActor ? gitlabApi(url, () => tokens[projectActor]) : api;
+  const humanMembers = new Map<number, number>();
   const pats = new Map<number, string>();
   let group: { id: number } | undefined;
   let started = false;
@@ -58,7 +59,6 @@ export function liveGitLab(baseUrl: string, adminToken: string, projectActor?: '
     // GitLab CE 18.3's REST API only schedules top-level groups for deletion.
     // Complete the scheduled deletion in the same Compose stack and verify
     // both the ID and the run-specific namespace before invoking GitLab's service.
-    const compose = fileURLToPath(new URL('./docker-compose.e2e.yml', import.meta.url));
     await run('docker', ['compose', '-f', compose, '-p', 'detent-e2e', 'exec', '-T', 'gitlab', 'gitlab-rails', 'runner',
       'g = Group.find_by(id: ARGV[0]); exit unless g; ' +
       'abort "unexpected group" unless g.parent_id.nil? && g.self_deletion_scheduled? && ' +
@@ -69,8 +69,26 @@ export function liveGitLab(baseUrl: string, adminToken: string, projectActor?: '
     assert.equal(await api.lookup(path), null, 'GitLab retained the run group after deletion');
   }
 
+  async function syncProjectMembers(projectId: number, botId: number) {
+    const path = '/projects/' + projectId + '/members';
+    await Promise.all([...humanMembers].map(async ([user_id, access_level]) => {
+      const res = await api.request(path, 'POST', { user_id, access_level }, adminToken, [409]);
+      const member = res.ok ? await res.json() : await api.json<{ access_level: number }>(path + '/' + user_id);
+      assert.ok(member.access_level >= access_level, 'Insufficient project access for user ' + user_id + ' on project ' + projectId);
+    }));
+    // GitLab CE 18.3 enqueues the authorization refresh even for direct members.
+    // Finish that refresh for this fixture before handing it to the human actors.
+    await run('docker', ['compose', '-f', compose, '-p', 'detent-e2e', 'exec', '-T', 'gitlab', 'gitlab-rails', 'runner',
+      'project = Project.find(ARGV[1]); abort "unexpected namespace" unless project.namespace.full_path == ARGV[0]; ' +
+      'abort "project authorization refresh failed" unless AuthorizedProjectUpdate::ProjectRecalculateService.new(project).execute.success?',
+      namespace, String(projectId)], { timeout: 180000 });
+    // The bot inherits Maintainer from the run group. Adding it directly emits a project join event.
+    const bot = await api.json<{ access_level: number }>(path + '/all/' + botId);
+    assert.ok(bot.access_level >= 40, 'Missing inherited bot access on project ' + projectId);
+  }
+
   return {
-    ...projectActions(projects, tokens),
+    ...projectActions(api, tokens),
     groupPath: namespace,
     hubProjectPath: namespace + '/workspace-hub',
     targetProjects: { web: namespace + '/web', api: namespace + '/api', ansible: namespace + '/ansible-infra', helm: namespace + '/helm-charts' },
@@ -89,6 +107,7 @@ export function liveGitLab(baseUrl: string, adminToken: string, projectActor?: '
         const member: { access_level: number } = await api.lookup<{ access_level: number }>(members + '/' + user.id) ??
           await api.json(members, 'POST', { user_id: user.id, access_level: roles[actor] });
         assert.equal(member.access_level, roles[actor]);
+        if (actor !== 'reporter') humanMembers.set(user.id, roles[actor]);
         tokens[actor] = await createPat(user.id);
       }
       if (!botCredentials) {
@@ -102,20 +121,18 @@ export function liveGitLab(baseUrl: string, adminToken: string, projectActor?: '
       }
       return botCredentials;
     },
+    syncProjectMembers,
     async createUnhookedProject(name, botId) {
       assert.ok(group);
-      const project = await projects.json<{ id: number; path_with_namespace: string }>('/projects', 'POST', {
+      const project = await api.json<{ id: number; path_with_namespace: string }>('/projects', 'POST', {
         namespace_id: group.id, name, path: name, initialize_with_readme: true, default_branch: 'main',
       });
-      const members = '/projects/' + project.id + '/members';
-      const member = await projects.lookup<{ access_level: number }>(members + '/all/' + botId) ??
-        await projects.json<{ access_level: number }>(members, 'POST', { user_id: botId, access_level: 40 });
-      assert.equal(member.access_level, 40);
+      await syncProjectMembers(project.id, botId);
       // GitLab can return the new project before its initial README commit is visible.
       const branch = '/projects/' + project.id + '/repository/branches/main';
       const deadline = Date.now() + 30000;
       do {
-        const res = await api.request(branch, 'GET', undefined, tokens.dev, [404]);
+        const res = await api.request(branch, 'GET', undefined, adminToken, [404]);
         await res.body?.cancel();
         if (res.status === 200) return project;
         assert.equal(res.status, 404, 'Unexpected response reading ' + branch);

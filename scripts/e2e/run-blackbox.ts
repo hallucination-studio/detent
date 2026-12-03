@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url';
 import { parseArgs, parseEnv } from 'node:util';
 import { createConnection } from 'mysql2/promise';
 import { liveGitLab } from './live-gitlab.js';
+import { gitlabApi } from './gitlab-driver.js';
 import { loadStackState, resetTargetNode } from './stack.js';
 import { ensureLocalHelmPath } from './toolchain.js';
 import { Driver, fixture, run } from './blackbox/driver.js';
@@ -214,7 +215,7 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
   if (['S3', 'AUTO3', 'AUTO4'].includes(test.id)) assert.ok(['bailian', 'typesafe', 'custom'].includes(models.JEV_PROVIDER ?? ''), test.id + ' requires a real Jev provider');
   const timeout = Number(process.env.E2E_PHASE_TIMEOUT_MS ?? 240000);
   assert.ok(Number.isSafeInteger(timeout) && timeout > 0);
-  const gl = liveGitLab(stack.gitlabUrl, stack.gitlabAdminToken, promote ? 'sre' : undefined);
+  const gl = liveGitLab(stack.gitlabUrl, stack.gitlabAdminToken);
   const hookSecret = randomBytes(32).toString('hex');
   const audit = new Audit();
   const token = test.id === 'E1' ? file.DETENT_SECRET_CUSTOM_MCP_TOKEN || randomBytes(32).toString('hex') : undefined;
@@ -247,7 +248,8 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
     const image = test.id === 'L1' ? 'detent-blackbox:' + gl.groupPath : undefined;
     const bootstrapEnv: Record<string, string> = {
       GITLAB_BASE_URL: stack.gitlabUrl, GITLAB_ADMIN_TOKEN: stack.gitlabAdminToken, GITLAB_TOKEN: botToken, GITLAB_WEBHOOK_SECRET: hookSecret,
-      DETENT_PUBLIC_URL: publicUrl, DETENT_HUB_PROJECT: gl.hubProjectPath, DETENT_TARGET_PROJECTS: Object.values(gl.targetProjects).join(','),
+      DETENT_PUBLIC_URL: publicUrl, DETENT_HUB_PROJECT: gl.hubProjectPath,
+      DETENT_TARGET_PROJECTS: promote ? '' : Object.values(gl.targetProjects).join(','),
     };
     const envFile = join(tmp, '.env');
     const common = { cwd: root, timeout: 240000, signal };
@@ -288,15 +290,20 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
     await bootstrap(true);
     const config = parseEnv(await readFile(envFile, 'utf8'));
     const paths = gl.targetProjects;
-    const [hubProject, web, api, ansible, helm] = await Promise.all([gl.hubProjectPath, paths.web, paths.api, paths.ansible, paths.helm].map(gl.project));
+    const [hubProject, ...targets] = await Promise.all([gl.hubProjectPath,
+      ...(promote ? [] : [paths.web, paths.api, paths.ansible, paths.helm])].map(gl.project));
+    // Promotion cases create their own service. Keep unused Driver slots outside the GitLab project ID range.
+    const unused = { id: 0, path_with_namespace: '' };
+    const [web = unused, api = unused, ansible = unused, helm = unused] = targets;
     const hub = hubProject.id;
     assert.equal(Number(config.GITLAB_HUB_PROJECT_ID), hub);
+    if (promote) await gl.syncProjectMembers(hub, botId);
     const users = { version: 1, users: ['sre', 'dev', 'dev2'].map(name => ({
       id: 'e2e-' + name, display_name: name, active: true, roles: name === 'sre' ? ['prod_approver', 'mr_approver'] : [],
       gitlab: { username: 'e2e-' + name },
     })), groups: { sre: ['e2e-sre'], reviewers: ['e2e-sre'] } };
     await gl.upsertFile(hub, 'users.json', JSON.stringify(users), 'Configure platform approval owners');
-    await gl.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Import service configuration');
+    if (!promote) await gl.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Import service configuration');
     if (['C3', 'R1'].includes(test.id)) await seed(gl, ansible.id, 'ansible-infra');
     if (['C4', 'R2', 'S1'].includes(test.id)) await seed(gl, helm.id, 'helm-charts');
     if (!image) {
@@ -402,6 +409,11 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
 async function main() {
   const { selected, concurrency } = select();
   if (!selected.length) return;
+  if (selected.some(test => test.suite === 'promotion')) {
+    const { gitlabUrl, gitlabAdminToken } = loadStackState();
+    const runners = await gitlabApi(gitlabUrl, gitlabAdminToken).all<{ paused: boolean }>('/runners/all?type=instance_type&status=online');
+    assert.ok(runners.some(r => !r.paused), 'Promotion requires an online, unpaused GitLab instance runner');
+  }
   const stop = new AbortController();
   const interrupt = () => stop.abort(Error('Interrupted'));
   process.on('SIGINT', interrupt);

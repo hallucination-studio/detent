@@ -105,6 +105,62 @@ it.each([
   expect((await git(['rev-parse', 'refs/heads/' + branch], remote, root)).trim()).toBe(tree.lastCommitSha);
 });
 
+it('integrates commits from a shallow remote and aborts a conflicting series as a unit', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-integrate-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const projects = await bareProjects(root);
+  const seed = path.join(root, 'seed');
+  const source = (...args: string[]) => git(args, seed, root);
+  await source('switch', '-c', 'develop');
+  await writeFile(path.join(seed, 'tracked'), 'first');
+  await source('commit', '-am', 'First change', '--author=Dev <dev@example.org>');
+  const first = (await source('rev-parse', 'HEAD')).trim();
+  await writeFile(path.join(seed, 'tracked'), 'second');
+  await source('commit', '-am', 'Second change');
+  await source('switch', '-c', 'alternative', 'main');
+  await writeFile(path.join(seed, 'tracked'), 'incompatible');
+  await source('commit', '-am', 'Conflicting change');
+  await source('push', path.join(root, '2.git'), 'develop', 'alternative');
+  const repo = new InMemoryDetentRepository();
+  const session = await repo.getOrCreateSession(1, 42, 'integrate');
+  const host = new EphemeralSandbox(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, projects);
+  const sandbox = await host.prepareTurnSandbox(session);
+  const tools = workspace(host, sandbox, session);
+  await tools('detent_checkout_worktree', { project: 2, branch_name: 'feature' });
+  const [tree] = await repo.listActiveWorktrees(session.id);
+  const dir = await host.projectDir(sandbox, tree.directoryName);
+  const integrate = (mode: string, refs: string[]) => tools('detent_git_integrate', { directory_name: tree.directoryName, mode, refs });
+  const local = (...args: string[]) => git(args, dir, sandbox.agentHome).then(s => s.trim());
+  const base = await local('rev-parse', 'HEAD');
+  expect(await integrate('cherry-pick', [first, 'alternative'])).toMatchObject({ ok: false, conflictedFiles: ['tracked'] });
+  expect(await local('rev-parse', 'HEAD')).toBe(base);
+  expect(await local('status', '--porcelain')).toBe('');
+  await integrate('cherry-pick', [first, 'develop']);
+  const picked = await local('rev-parse', 'HEAD');
+  expect(await local('log', '-2', '--format=%ae %B')).toContain('dev@example.org First change\n\n(cherry picked from commit ' + first + ')');
+  expect((await repo.listActiveWorktrees(session.id))[0].lastCommitSha).toBe(picked);
+  for (const mode of ['revert', 'merge']) {
+    expect(await integrate(mode, ['alternative'])).toEqual({ ok: false, conflictedFiles: ['tracked'] });
+    expect(await local('rev-parse', 'HEAD')).toBe(picked);
+    expect(await local('status', '--porcelain')).toBe('');
+  }
+  await integrate('revert', [picked, await local('rev-parse', 'HEAD^')]);
+  expect(await readFile(path.join(dir, 'tracked'), 'utf8')).toBe('before');
+  const reverted = await local('rev-parse', 'HEAD');
+  await integrate('merge', ['develop']);
+  expect(await local('show', '-s', '--format=%P', 'HEAD')).toBe(reverted + ' ' + (await source('rev-parse', 'develop')).trim());
+  expect(await readFile(path.join(dir, 'tracked'), 'utf8')).toBe('second');
+  const merged = await local('rev-parse', 'HEAD');
+  await writeFile(path.join(dir, 'new-file'), 'pending edit');
+  await host.checkpointAndDestroySandbox(sandbox, session.id);
+  const restored = await host.prepareTurnSandbox(session);
+  const nextDir = await host.projectDir(restored, tree.directoryName);
+  expect((await git(['rev-parse', 'HEAD'], nextDir, restored.agentHome)).trim()).toBe(merged);
+  expect(await readFile(path.join(nextDir, 'new-file'), 'utf8')).toBe('pending edit');
+  await workspace(host, restored, session)('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'Include pending edit' });
+  expect((await git(['rev-parse', 'feature^'], path.join(root, '2.git'), root)).trim()).toBe(merged);
+}, 15000);
+
 it('projects only shared conventions from the configured Hub into MR workspaces', async ({ onTestFinished }) => {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-mr-hub-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));

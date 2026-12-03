@@ -185,7 +185,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     'detent::planning': '#428BCA', 'detent::waiting-approval': '#E67E22', 'detent::coding': '#1F75CB',
     'detent::idle': '#7F8C8D', 'detent::failed': '#D9534F', 'detent::done': '#1AAA55',
   };
-  for (const name of [...Object.keys(palette), 'delivery::audit', 'delivery::env-change', 'delivery::code', 'delivery::release', 'agent::image-sync', 'agent::onboarding']) {
+  for (const name of [...Object.keys(palette), 'delivery::audit', 'delivery::env-change', 'delivery::code', 'delivery::release', 'agent::image-sync', 'agent::onboarding', 'branch::promote']) {
     if (!labels.some(l => l.name === name)) await json(root + '/labels', 'POST', { name, color: palette[name] ?? '#6B4FBB' }, token);
   }
   for (const entry of list(env.DETENT_HUB_MEMBERS)) {

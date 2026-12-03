@@ -53,6 +53,13 @@ services:
       - gitlab-logs:/var/log/gitlab
       - gitlab-data:/var/opt/gitlab
 
+  gitlab-runner:
+    image: gitlab/gitlab-runner:alpine-v18.3.0
+    depends_on: [gitlab]
+    command: ["run", "--working-directory", "/home/gitlab-runner", "--user", "gitlab-runner"]
+    volumes:
+      - runner-config:/etc/gitlab-runner
+
   mysql:
     image: mysql:8.0
     command: ["--innodb-buffer-pool-size=128M", "--performance-schema=OFF", "--max-connections=64"]
@@ -175,6 +182,7 @@ volumes:
   gitlab-config:
   gitlab-logs:
   gitlab-data:
+  runner-config:
   mysql-data:
   jms-pg-data:
   jms-data:

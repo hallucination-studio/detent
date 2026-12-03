@@ -9,10 +9,12 @@ import { gitlabApi, projectActions, type E2EGitLabDriver } from './gitlab-driver
 const run = promisify(execFile);
 const pendingIdentities = new Map<string, Promise<{ id: number }>>();
 
-export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver {
-  const api = gitlabApi(baseUrl.replace(/\/$/, ''), adminToken);
+export function liveGitLab(baseUrl: string, adminToken: string, projectActor?: 'sre'): E2EGitLabDriver {
+  const url = baseUrl.replace(/\/$/, '');
+  const api = gitlabApi(url, adminToken);
   const namespace = 'e2e-' + randomUUID();
-  const tokens = { dev: '', sre: '', reporter: '' };
+  const tokens = { dev: '', dev2: '', sre: '', reporter: '' };
+  const projects = projectActor ? gitlabApi(url, () => tokens[projectActor]) : api;
   const pats = new Map<number, string>();
   let group: { id: number } | undefined;
   let started = false;
@@ -68,7 +70,7 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
   }
 
   return {
-    ...projectActions(api, tokens),
+    ...projectActions(projects, tokens),
     groupPath: namespace,
     hubProjectPath: namespace + '/workspace-hub',
     targetProjects: { web: namespace + '/web', api: namespace + '/api', ansible: namespace + '/ansible-infra', helm: namespace + '/helm-charts' },
@@ -79,8 +81,8 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
       started = true;
       group ??= await api.lookup<{ id: number }>('/groups/' + namespace) ??
         await api.json<{ id: number }>('/groups', 'POST', { name: namespace, path: namespace, visibility: 'private' });
-      const roles = { dev: 30, sre: sreAccess, reporter: 20 } as const;
-      for (const actor of ['dev', 'sre', 'reporter'] as const) {
+      const roles = { dev: 30, dev2: 30, sre: sreAccess, reporter: 20 } as const;
+      for (const actor of ['dev', 'dev2', 'sre', 'reporter'] as const) {
         if (tokens[actor]) continue;
         const user = await identity('e2e-' + actor);
         const members = '/groups/' + group.id + '/members';
@@ -102,12 +104,12 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
     },
     async createUnhookedProject(name, botId) {
       assert.ok(group);
-      const project = await api.json<{ id: number; path_with_namespace: string }>('/projects', 'POST', {
+      const project = await projects.json<{ id: number; path_with_namespace: string }>('/projects', 'POST', {
         namespace_id: group.id, name, path: name, initialize_with_readme: true, default_branch: 'main',
       });
       const members = '/projects/' + project.id + '/members';
-      const member = await api.lookup<{ access_level: number }>(members + '/all/' + botId) ??
-        await api.json<{ access_level: number }>(members, 'POST', { user_id: botId, access_level: 40 });
+      const member = await projects.lookup<{ access_level: number }>(members + '/all/' + botId) ??
+        await projects.json<{ access_level: number }>(members, 'POST', { user_id: botId, access_level: 40 });
       assert.equal(member.access_level, 40);
       // GitLab can return the new project before its initial README commit is visible.
       const branch = '/projects/' + project.id + '/repository/branches/main';

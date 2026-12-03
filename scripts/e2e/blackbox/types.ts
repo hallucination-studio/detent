@@ -1,6 +1,7 @@
 import type { E2EGitLabDriver } from '../gitlab-driver.js';
 import type { startMcpServer } from './mcp-mock-server.js';
 
+export type Actor = 'dev' | 'dev2' | 'sre' | 'reporter';
 export type Project = Awaited<ReturnType<E2EGitLabDriver['project']>>;
 export type Mr = Awaited<ReturnType<E2EGitLabDriver['getMr']>>;
 export type Note = Awaited<ReturnType<E2EGitLabDriver['getIssueNote']>>;

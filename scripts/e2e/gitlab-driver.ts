@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
+import type { Actor } from './blackbox/types.js';
 
-type Actor = 'dev' | 'sre' | 'reporter';
+type Commit = { id: string; parent_ids: string[]; message: string; author_name: string; author_email: string };
+type CommitAction = { action: 'create' | 'update'; file_path: string; content: string } | { action: 'delete'; file_path: string };
+type Pipeline = { id: number; sha: string; status: string; ref: string; web_url: string };
 type Issue = { title: string; iid: number; state: string; labels: string[]; description: string; web_url: string; author: { username: string } };
-type HookEvents = Record<'merge_requests_events' | 'pipeline_events' | 'deployment_events' | 'issues_events' | 'tag_push_events' | 'note_events' | 'emoji_events', boolean>;
+type HookEvents = Record<'push_events' | 'merge_requests_events' | 'pipeline_events' | 'deployment_events' | 'issues_events' | 'tag_push_events' | 'note_events' | 'emoji_events', boolean>;
 type ProjectHook = HookEvents & { id: number; url: string };
 type Note = { id: number; body: string; author: { username: string }; system: boolean; type?: string; resolvable?: boolean; resolved?: boolean };
 type DiffRefs = { base_sha: string; start_sha: string; head_sha: string };
@@ -12,12 +16,13 @@ type MR = {
   iid: number; state: string; source_project_id: number; target_project_id: number; sha: string;
   source_branch: string; target_branch: string; assignees: { id: number; username: string }[]; diff_refs: DiffRefs | null;
   description: string; squash_commit_sha: string | null; merge_commit_sha: string; merge_user: { username: string } | null;
+  created_at: string; merged_at: string | null; web_url: string;
 };
 type Discussion = { id: string; notes: Note[] };
 type Project = { id: number; path_with_namespace: string };
 
-export function gitlabApi(baseUrl: string, adminToken: string) {
-  async function request(path: string, method = 'GET', body?: object, token = adminToken, allow: number[] = []) {
+export function gitlabApi(baseUrl: string, defaultToken: string | (() => string)) {
+  async function request(path: string, method = 'GET', body?: object, token = typeof defaultToken === 'string' ? defaultToken : defaultToken(), allow: number[] = []) {
     const res = await fetch(baseUrl + '/api/v4' + path, {
       method, headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
       body: body && JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(30000),
@@ -39,7 +44,7 @@ export function gitlabApi(baseUrl: string, adminToken: string) {
     return items;
   }
   async function lookup<T>(path: string): Promise<T | null> {
-    const res = await request(path, 'GET', undefined, adminToken, [404]);
+    const res = await request(path, 'GET', undefined, undefined, [404]);
     return res.ok ? res.json() : null;
   }
   return { request, json, all, lookup };
@@ -81,6 +86,47 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       await api.request(project(id) + '/repository/branches', 'POST', { branch, ref }, tokens.dev);
     },
     async branchExists(id: number, branch: string) { return (await api.lookup(branchPath(id, branch))) !== null; },
+    getBranch(id: number, branch: string) {
+      return api.json<{ name: string; protected: boolean; commit: Commit }>(branchPath(id, branch));
+    },
+    listProtectedBranches(id: number) {
+      return api.all<{ name: string }>(project(id) + '/protected_branches');
+    },
+    async pushCommits(id: number, branch: string, commits: { commit_message: string; actions: CommitAction[] }[], actor: 'dev' | 'dev2') {
+      const pushed: Commit[] = [];
+      const path = project(id) + '/repository/commits';
+      // Preserve order and distinct push webhooks, including consecutive edits to the same file.
+      for (const commit of commits) {
+        const deadline = Date.now() + 15000;
+        for (;;) {
+          const res = await api.request(path, 'POST', { branch, ...commit }, tokens[actor], [400]);
+          if (res.ok) {
+            pushed.push(await res.json() as Commit);
+            break;
+          }
+          // GitLab 18.3 may reject the first write even after GET branches returns the newly created ref.
+          const { message } = await res.json() as { message: string };
+          if (message !== 'You can only create or edit files when you are on a branch' || Date.now() >= deadline)
+            throw Error('POST ' + path + ' as e2e-' + actor + ' on ' + branch + ' returned HTTP 400: ' + message);
+          await delay(750);
+        }
+      }
+      return pushed;
+    },
+    listCommits(id: number, ref: string, since?: string) {
+      const query = new URLSearchParams({ ref_name: ref, ...(since && { since }) });
+      return api.all<Commit>(project(id) + '/repository/commits?' + query);
+    },
+    async latestPipeline(id: number, ref: string, sha?: string) {
+      const query = new URLSearchParams({ ref, ...(sha && { sha }), per_page: '1', order_by: 'id', sort: 'desc' });
+      return (await api.json<Pipeline[]>(project(id) + '/pipelines?' + query)).at(0);
+    },
+    pipelineJobs(id: number, pipeline: number) {
+      return api.all<{ name: string; status: string; runner: { id: number; runner_type: string } | null }>(project(id) + '/pipelines/' + pipeline + '/jobs');
+    },
+    projectEvents(id: number) {
+      return api.all<{ id: number; author_username: string; push_data?: { ref: string; commit_to: string } }>(project(id) + '/events');
+    },
 
     async projectVisibleTo(id: number, actor: Actor) {
       const res = await api.request(project(id), 'GET', undefined, tokens[actor], [404]);
@@ -145,7 +191,11 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       await api.request(issues(id, iid) + '/notes', 'POST', { body }, tokens[actor]);
     },
     getMr(id: number, iid: number) { return api.json<MR>(mr(id, iid)); },
-    listMrs(id: number) { return api.all<Pick<MR, 'iid' | 'author'>>(project(id) + '/merge_requests?scope=all'); },
+    listMrs(id: number) { return api.all<Omit<MR, 'diff_refs'>>(project(id) + '/merge_requests?scope=all'); },
+    mrCommits(id: number, iid: number) { return api.all<Commit>(mr(id, iid) + '/commits'); },
+    postMrNote(id: number, iid: number, body: string, actor: Actor) {
+      return api.json<Note>(mr(id, iid) + '/notes', 'POST', { body }, tokens[actor]);
+    },
     mrDiffs(id: number, iid: number) {
       return api.all<{ old_path: string; new_path: string; new_file: boolean; deleted_file: boolean; diff: string }>(mr(id, iid) + '/diffs');
     },

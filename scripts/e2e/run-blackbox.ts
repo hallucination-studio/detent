@@ -23,9 +23,10 @@ import * as resilience from './blackbox/suite-resilience.js';
 import * as security from './blackbox/suite-security.js';
 import * as extensibility from './blackbox/suite-extensibility.js';
 import * as lifecycle from './blackbox/suite-lifecycle.js';
+import * as promotion from './blackbox/suite-promotion.js';
 import type { Context, Pod } from './blackbox/types.js';
 
-const suites = { core, resilience, security, extensibility, lifecycle, autonomy };
+const suites = { core, resilience, security, extensibility, lifecycle, autonomy, promotion };
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const cases = Object.entries(suites).flatMap(([suite, entries]) =>
   Object.entries(entries).map(([id, execute]) => ({ suite, id, execute })));
@@ -200,18 +201,24 @@ async function seed(gl: ReturnType<typeof liveGitLab>, id: number, name: string)
 }
 
 async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
+  const promote = test.suite === 'promotion';
+  if (promote) await run('ocr', ['--version'], { timeout: 10000, signal });
   const stack = loadStackState();
   const file = parseEnv(await readFile(join(root, '.env'), 'utf8'));
   const models = Object.fromEntries(Object.entries(file).filter(([k, v]) => /^(AGENT_|JEV_|OCR_API_KEY$)/.test(k) && v));
+  if (promote) {
+    models.AGENT_API_KEY = process.env.AGENT_API_KEY || models.AGENT_API_KEY;
+    models.OCR_API_KEY = process.env.OCR_API_KEY || models.OCR_API_KEY || models.AGENT_API_KEY;
+  }
   assert.ok(models.AGENT_API_KEY, 'Missing AGENT_API_KEY in .env');
   if (['S3', 'AUTO3', 'AUTO4'].includes(test.id)) assert.ok(['bailian', 'typesafe', 'custom'].includes(models.JEV_PROVIDER ?? ''), test.id + ' requires a real Jev provider');
   const timeout = Number(process.env.E2E_PHASE_TIMEOUT_MS ?? 240000);
   assert.ok(Number.isSafeInteger(timeout) && timeout > 0);
-  const gl = liveGitLab(stack.gitlabUrl, stack.gitlabAdminToken);
+  const gl = liveGitLab(stack.gitlabUrl, stack.gitlabAdminToken, promote ? 'sre' : undefined);
   const hookSecret = randomBytes(32).toString('hex');
   const audit = new Audit();
   const token = test.id === 'E1' ? file.DETENT_SECRET_CUSTOM_MCP_TOKEN || randomBytes(32).toString('hex') : undefined;
-  audit.add(token, hookSecret, stack.gitlabAdminToken, stack.mysql.password, stack.jumpserverAccessKeyId, stack.jumpserverAccessKeySecret,
+  audit.add(models.AGENT_API_KEY, models.OCR_API_KEY, token, hookSecret, stack.gitlabAdminToken, stack.mysql.password, stack.jumpserverAccessKeyId, stack.jumpserverAccessKeySecret,
     ...Object.entries(file).filter(([k]) => /^DETENT_SECRET_|(?:_KEY|_TOKEN|_PASSWORD|_SECRET|_ACCESS_KEY_ID)$/.test(k)).map(([, v]) => v));
   const tmp = await mkdtemp(join(tmpdir(), 'detent-blackbox-'));
   const errors: string[] = [];
@@ -284,7 +291,7 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
     const [hubProject, web, api, ansible, helm] = await Promise.all([gl.hubProjectPath, paths.web, paths.api, paths.ansible, paths.helm].map(gl.project));
     const hub = hubProject.id;
     assert.equal(Number(config.GITLAB_HUB_PROJECT_ID), hub);
-    const users = { version: 1, users: ['sre', 'dev'].map(name => ({
+    const users = { version: 1, users: ['sre', 'dev', 'dev2'].map(name => ({
       id: 'e2e-' + name, display_name: name, active: true, roles: name === 'sre' ? ['prod_approver', 'mr_approver'] : [],
       gitlab: { username: 'e2e-' + name },
     })), groups: { sre: ['e2e-sre'], reviewers: ['e2e-sre'] } };

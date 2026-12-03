@@ -4,6 +4,7 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createConnection } from 'mysql2/promise';
+import { gitlabApi } from './gitlab-driver.js';
 
 export const STACK_STATE_PATH = '/tmp/detent-real-e2e-stack.json';
 export interface RealE2EStackState {
@@ -52,7 +53,7 @@ ApplicationSetting.current.update!(
 root = User.find_by!(username: 'root')
 root.with_lock do
   pat = root.personal_access_tokens.active.find_or_create_by!(name: 'detent-e2e-admin') do |record|
-    record.scopes = [:api, :sudo]
+    record.scopes = [:api, :sudo, :create_runner]
     record.expires_at = 1.month.from_now.to_date
   end
   # GitLab stores only a digest. Derive this fixture's token from this installation's
@@ -60,7 +61,7 @@ root.with_lock do
   secret = Rails.application.key_generator.generate_key("detent-e2e-admin/#{pat.id}", 32).unpack1('H*')
   value = PersonalAccessToken.token_prefix + secret
   pat.set_token(value)
-  pat.scopes = [:api, :sudo]
+  pat.scopes = [:api, :sudo, :create_runner]
   pat.save! if pat.changed?
   puts "DETENT_STATE=" + {token: value}.to_json
 end
@@ -186,6 +187,29 @@ async function checkGitlab(state: RealE2EStackState) {
   if ((await response.json()).username !== 'root') throw Error('GitLab token did not authenticate as root');
 }
 
+async function ensureRunner(url: string, adminToken: string) {
+  const exec = ['exec', '-T', 'gitlab-runner', 'sh', '-ec'];
+  const configured = compose([...exec,
+    `config=/etc/gitlab-runner/config.toml
+     if [ -f "$config" ]; then awk '$1 == "[[runners]]" { print "registered"; exit }' "$config"; fi`],
+  { timeout: 10000 }).trim();
+  if (configured) return;
+
+  const api = gitlabApi(url, adminToken);
+  const runner = await api.json<{ id: number; token: string }>('/user/runners', 'POST', {
+    runner_type: 'instance_type', description: 'Detent E2E shell runner', run_untagged: true,
+  });
+  try {
+    // Pass the credential on stdin, keeping docker arguments and failure diagnostics secret-free.
+    compose([...exec, 'read -r CI_SERVER_TOKEN; export CI_SERVER_TOKEN; exec gitlab-runner register ' +
+      '--non-interactive --url http://gitlab --clone-url http://gitlab --executor shell --shell sh'],
+    { input: runner.token + '\n', timeout: 30000 });
+  } catch (error) {
+    await api.request('/runners/' + runner.id, 'DELETE');
+    throw error;
+  }
+}
+
 async function permissionRows<T>(state: RealE2EStackState, resource: 'assets' | 'nodes'): Promise<T[]> {
   const path = '/api/v1/perms/users/self/' + resource + '/';
   const date = new Date().toUTCString();
@@ -260,6 +284,7 @@ async function up() {
 
   console.log('Provisioning the GitLab token and JumpServer asset permission.');
   const gitlab = bootstrap(['gitlab', 'gitlab-rails', 'runner', '-'], gitlabBootstrap, ['token']);
+  await ensureRunner(gitlabUrl, gitlab.token);
   const jms = bootstrap(['jms-core', 'python3', '/opt/jumpserver/apps/manage.py', 'shell'], jumpserverBootstrap,
     ['accessKeyId', 'accessKeySecret', 'targetAssetId', 'preAssetId', 'stagingAssetId']);
   const state: RealE2EStackState = { gitlabUrl, gitlabAdminToken: gitlab.token, jumpserverUrl,

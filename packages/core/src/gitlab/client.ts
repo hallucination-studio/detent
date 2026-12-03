@@ -56,6 +56,7 @@ interface MergeRequest {
   source_branch: string;
   target_branch: string;
   state: 'opened' | 'closed' | 'merged';
+  assignees?: GitLabUser[];
 }
 export type LiveMr = Awaited<ReturnType<GitLabClient['getMergeRequest']>>;
 interface Pipeline {
@@ -430,26 +431,12 @@ export class GitLabClient {
       detailed_merge_status?: string; head_pipeline?: Pipeline | null; changes_count?: string;
     }>(this.mrPath(project, mrIid));
   }
-  updateMergeRequest(project: number, mrIid: number, input: { title?: string; description?: string; add_labels?: string; remove_labels?: string }) {
+  updateMergeRequest(project: number, mrIid: number, input: {
+    title?: string; description?: string; add_labels?: string; remove_labels?: string; target_branch?: string;
+  }) {
     return this.json<MergeRequest>(this.mrPath(project, mrIid), 'PUT', { ...input,
       title: input.title && renderNote(input.title, this.secrets),
       description: input.description && renderNote(input.description, this.secrets) });
-  }
-  createMergeRequestDiffDiscussion(project: number, mrIid: number, input: { body: string; position: {
-    position_type: 'text'; base_sha: string; start_sha: string; head_sha: string; old_path?: string; new_path: string; new_line: number;
-  } }) {
-    return this.json<{ id: string }>(this.mrPath(project, mrIid) + '/discussions', 'POST',
-      { position: input.position, body: renderNote(input.body, this.secrets) });
-  }
-  async resolveMergeRequestDiscussion(project: number, iid: number, discussionId: string) {
-    await this.request(this.mrPath(project, iid) + '/discussions/' + encodeURIComponent(discussionId), 'PUT', { resolved: true });
-  }
-  listMergeRequestCommits(project: number, mrIid: number) {
-    return this.pages<{ id: string; short_id?: string; title: string; message?: string }>(this.mrPath(project, mrIid) + '/commits');
-  }
-  getMergeRequestVersions(project: number, mrIid: number) {
-    return this.pages<{ id: number; head_commit_sha: string; base_commit_sha: string; start_commit_sha: string }>(
-      this.mrPath(project, mrIid) + '/versions');
   }
   async getMergeRequestApprovals(project: number, mrIid: number) {
     try {
@@ -460,11 +447,11 @@ export class GitLabClient {
       throw error;
     }
   }
-  async mergeMergeRequest(project: number, mrIid: number, options?: string | {
-    sha?: string; squash?: boolean; should_remove_source_branch?: boolean; squash_commit_message?: string;
+  async mergeMergeRequest(project: number, mrIid: number, options: string | {
+    sha: string; squash?: boolean; should_remove_source_branch?: boolean; squash_commit_message?: string;
   }) {
     const body = typeof options === 'string' ? { sha: options } : { ...options,
-      squash_commit_message: options?.squash_commit_message && redactGitUrl(options.squash_commit_message, this.secrets) };
+      squash_commit_message: options.squash_commit_message && redactGitUrl(options.squash_commit_message, this.secrets) };
     try {
       return await this.json<{ state: string; merge_commit_sha: string | null; squash_commit_sha?: string | null; sha: string }>(this.mrPath(project, mrIid) + '/merge', 'PUT', body);
     } catch (error) {
@@ -476,6 +463,12 @@ export class GitLabClient {
   listOpenMergeRequestsByBranch(project: number, sourceBranch: string) {
     return this.pages<MergeRequest>(this.project(project) + '/merge_requests', {
       scope: 'all', state: 'opened', source_branch: sourceBranch,
+    });
+  }
+  listOpenMergeRequests(project: number, options?: { targetBranch?: string; labels?: string }) {
+    return this.pages<MergeRequest & { labels: string[]; sha: string; author: GitLabUser }>(this.project(project) + '/merge_requests', {
+      scope: 'all', state: 'opened', ...(options?.targetBranch && { target_branch: options.targetBranch }),
+      ...(options?.labels && { labels: options.labels }),
     });
   }
   listMergeRequestDiffs(project: number, mrIid: number) {

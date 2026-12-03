@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { logError } from '../gitlab/redact.js';
 import type { Pool, PoolConnection, RowDataPacket, ResultSetHeader } from 'mysql2/promise';
 import type {
   ApprovalMode,
@@ -7,7 +6,6 @@ import type {
   ApprovalStatus,
   ApprovalType,
   IssueSessionRow,
-  MrWorkflowRunRow,
   SessionKind,
   SessionInboxRow,
   SessionMergeRequestRow,
@@ -24,6 +22,7 @@ export type Worktree = NewRow<SessionWorktreeRow>;
 type MergeMetadata = Pick<SessionMergeRequestRow, 'mergeCommitSha' | 'mergedBy' | 'mergedAt'>;
 export type MR = Omit<NewRow<SessionMergeRequestRow>, keyof MergeMetadata> & Partial<MergeMetadata>;
 export type Decision = Exclude<ApprovalStatus, 'PENDING'>;
+type CreateIssue = () => Promise<{ iid: number; title: string }>;
 
 export function recordMergedMr(repo: DetentRepository, mr: SessionMergeRequestRow, sha: string | null, username: string, _others?: SessionMergeRequestRow[]) {
   // Older callers supply a snapshot of sibling MRs. Check references under the worktree lock.
@@ -100,15 +99,7 @@ export function watchTimeoutInbox(watch: SessionWatchRow): InboxInput {
     content: `监听已超时 (${watch.watchKind} ${watch.targetProjectId}/${watch.resourceIid ?? watch.refName})：${watch.reason}。请决定继续等待、取消或向用户汇报。` };
 }
 
-export type MrRunInput = Pick<MrWorkflowRunRow, 'targetProjectId' | 'mrIid' | 'headSha'> &
-  Partial<Pick<MrWorkflowRunRow, 'autoMergeOverride'>>;
-export type MrRunPatch = Partial<Omit<NewRow<MrWorkflowRunRow>, 'targetProjectId' | 'mrIid' | 'headSha'>>;
-
 export interface DetentRepository {
-  upsertMrWorkflowRun(input: MrRunInput): Promise<MrWorkflowRunRow>;
-  getLatestMrWorkflowRun(project: number, iid: number): Promise<MrWorkflowRunRow | null>;
-  getMrWorkflowRunBySha(project: number, iid: number, sha: string): Promise<MrWorkflowRunRow | null>;
-  updateMrWorkflowRun(id: string, patch: MrRunPatch): Promise<void>;
   createSessionWatches(inputs: NewSessionWatch[]): Promise<SessionWatchRow[]>;
   listSessionWatches(sessionId: string, onlyPending?: boolean): Promise<SessionWatchRow[]>;
   listProjectPendingWatches(projectId: number, kind?: WatchKind): Promise<SessionWatchRow[]>;
@@ -133,7 +124,9 @@ export interface DetentRepository {
   requestStop(id: string, owner: string): Promise<void>;
   stopRequested(id: string, owner: string): Promise<boolean>;
   getLatestApproval(id: string): Promise<ApprovalRequestRow | null>;
-  getOrCreateSession(project: number, iid: number, title: string): Promise<IssueSessionRow>;
+  getOrCreateSession(project: number, iid: number, title: string, sourceKey?: string): Promise<IssueSessionRow>;
+  findActiveIssueBySourceKey(sourceKey: string): Promise<IssueSessionRow | null>;
+  getOrCreateActiveIssue(project: number, sourceKey: string, create: CreateIssue): Promise<IssueSessionRow>;
   getSession(id: string): Promise<IssueSessionRow | null>;
   getSessionByIssue(project: number, iid: number): Promise<IssueSessionRow | null>;
   updateSessionState(id: string, state: State): Promise<void>;
@@ -152,7 +145,7 @@ export interface DetentRepository {
   upsertMergeRequest(row: MR): Promise<SessionMergeRequestRow>;
   listSessionMergeRequests(id: string): Promise<SessionMergeRequestRow[]>;
   findMergeRequest(targetProjectId: number, mrIid: number): Promise<SessionMergeRequestRow[]>;
-  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string, proxyMerge?: boolean): Promise<boolean>;
+  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string): Promise<boolean>;
   findMergeRequestByBranch(project: number, branch: string): Promise<SessionMergeRequestRow[]>;
   updateMergeRequestPipeline(id: string, pipeline: number, status: string): Promise<boolean>;
   recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: ApprovalMode): Promise<string>;
@@ -182,45 +175,6 @@ const columns = (obj: object) =>
   Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined).map(([k, v]) => [snake(k), v]));
 export class MySqlDetentRepository implements DetentRepository {
   constructor(private pool: Pool, private defaultApprovalMode: ApprovalMode = 'auto') {}
-  private async workflowRun(where: string, args: unknown[], cx: Pool | PoolConnection = this.pool) {
-    const [row] = await this.rows<MrWorkflowRunRow>('mr_workflow_runs', where, args, cx);
-    if (!row) return null;
-    if (typeof row.blockingDiscussionIds === 'string') row.blockingDiscussionIds = JSON.parse(row.blockingDiscussionIds);
-    return row;
-  }
-  getLatestMrWorkflowRun(project: number, iid: number) {
-    return this.workflowRun("target_project_id=? AND mr_iid=? ORDER BY (status='SUPERSEDED'), updated_at DESC, created_at DESC LIMIT 1",
-      [project, iid]);
-  }
-  getMrWorkflowRunBySha(project: number, iid: number, sha: string) {
-    return this.workflowRun('target_project_id=? AND mr_iid=? AND head_sha=?', [project, iid, sha]);
-  }
-  async upsertMrWorkflowRun({ targetProjectId, mrIid, headSha, autoMergeOverride }: MrRunInput) {
-    // Concurrent first inserts can deadlock on the same empty InnoDB index range.
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return await this.transaction(async cx => {
-          const key = [targetProjectId, mrIid, headSha];
-          await cx.query(`UPDATE mr_workflow_runs SET status='SUPERSEDED' WHERE target_project_id=? AND mr_iid=?
-            AND head_sha<>? AND status IN ('PENDING','RUNNING','BLOCKED','READY')`, key);
-          await cx.query(`INSERT INTO mr_workflow_runs(id,target_project_id,mr_iid,head_sha,auto_merge_override,blocking_discussion_ids)
-            VALUES(?,?,?,?,?,JSON_ARRAY()) ON DUPLICATE KEY UPDATE
-            approved_by=IF(status='SUPERSEDED',NULL,approved_by), ocr_waived_by=IF(status='SUPERSEDED',NULL,ocr_waived_by),
-            status=IF(status='SUPERSEDED','PENDING',status)` + (autoMergeOverride === undefined ? '' : ', auto_merge_override=?'),
-            [randomUUID(), ...key, autoMergeOverride ?? null, ...(autoMergeOverride === undefined ? [] : [autoMergeOverride])]);
-          return (await this.workflowRun('target_project_id=? AND mr_iid=? AND head_sha=?', key, cx))!;
-        });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ER_LOCK_DEADLOCK' || attempt >= 3) throw error;
-        logError('mr-workflow-upsert', error);
-      }
-    }
-  }
-  async updateMrWorkflowRun(id: string, patch: MrRunPatch) {
-    const data = columns({ ...patch, blockingDiscussionIds: JSON.stringify(patch.blockingDiscussionIds) });
-    if (Object.keys(data).length)
-      await this.change("UPDATE mr_workflow_runs SET ? WHERE id=? AND status NOT IN ('SUPERSEDED','MERGED')", [data, id]);
-  }
   async requestStop(id: string, owner: string) {
     await this.change('UPDATE issue_sessions SET stop_requested=TRUE WHERE id=? AND locked_by_pod=? AND lock_expires_at>NOW(3)', [
       id,
@@ -251,18 +205,44 @@ export class MySqlDetentRepository implements DetentRepository {
     const [result] = await this.pool.query<ResultSetHeader>(sql, args);
     return result.affectedRows > 0;
   }
-  private async createSession(kind: SessionKind, project: number, iid: number, title: string) {
-    await this.change(
-      'INSERT INTO issue_sessions(id,session_kind,hub_project_id,hub_issue_iid,issue_title,status,permission_mode,approval_mode) VALUES(?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE id=id',
-      [randomUUID(), kind, project, iid, title, 'CODING', 'default', this.defaultApprovalMode],
+  private async createSession(kind: SessionKind, project: number, iid: number, title: string, sourceKey?: string, cx: Pool | PoolConnection = this.pool) {
+    await cx.query(
+      `INSERT INTO issue_sessions(id,session_kind,hub_project_id,hub_issue_iid,issue_title,status,permission_mode,approval_mode,source_key)
+       VALUES(?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE source_key=COALESCE(source_key,?)`,
+      [randomUUID(), kind, project, iid, title, 'CODING', 'default', this.defaultApprovalMode, sourceKey ?? null, sourceKey ?? null],
     );
-    return (await this.byResource(kind, project, iid))!;
+    return (await this.byResource(kind, project, iid, cx))!;
   }
-  private async byResource(kind: SessionKind, project: number, iid: number): Promise<IssueSessionRow | null> {
-    return (await this.rows<IssueSessionRow>('issue_sessions', 'session_kind=? AND hub_project_id=? AND hub_issue_iid=?', [kind, project, iid]))[0] ?? null;
+  private async byResource(kind: SessionKind, project: number, iid: number, cx: Pool | PoolConnection = this.pool): Promise<IssueSessionRow | null> {
+    return (await this.rows<IssueSessionRow>('issue_sessions', 'session_kind=? AND hub_project_id=? AND hub_issue_iid=?', [kind, project, iid], cx))[0] ?? null;
   }
-  getOrCreateSession(project: number, iid: number, title: string) {
-    return this.createSession('issue', project, iid, title);
+  getOrCreateSession(project: number, iid: number, title: string, sourceKey?: string) {
+    return this.createSession('issue', project, iid, title, sourceKey);
+  }
+  async findActiveIssueBySourceKey(sourceKey: string, cx: Pool | PoolConnection = this.pool) {
+    return (await this.rows<IssueSessionRow>('issue_sessions',
+      "source_key=? AND session_kind='issue' AND status <> 'DONE' ORDER BY created_at DESC, hub_issue_iid DESC LIMIT 1", [sourceKey], cx))[0] ?? null;
+  }
+  async getOrCreateActiveIssue(project: number, sourceKey: string, create: CreateIssue) {
+    const active = await this.findActiveIssueBySourceKey(sourceKey);
+    if (active) return active;
+    // First deliveries can reach different pods. Serialize creation without holding a transaction across GitLab.
+    const key = createHash('sha256').update('detent/issue/' + sourceKey).digest('hex');
+    const cx = await this.pool.getConnection();
+    try {
+      const [rows] = await cx.query<RowDataPacket[]>('SELECT GET_LOCK(?, 30) AS acquired', [key]);
+      if (!rows[0].acquired) throw Error('Timed out waiting to create Hub Issue');
+      try {
+        const existing = await this.findActiveIssueBySourceKey(sourceKey, cx);
+        if (existing) return existing;
+        const issue = await create();
+        return await this.createSession('issue', project, issue.iid, issue.title, sourceKey, cx);
+      } finally {
+        await cx.query('SELECT RELEASE_LOCK(?)', [key]);
+      }
+    } finally {
+      cx.release();
+    }
   }
   getOrCreateMrSession(project: number, iid: number, title: string) {
     return this.createSession('mr', project, iid, title);
@@ -582,11 +562,10 @@ export class MySqlDetentRepository implements DetentRepository {
       targetProjectId, mrIid,
     ]);
   }
-  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string, proxyMerge = false) {
-    const merge = "UPDATE session_merge_requests SET mr_state='merged', merge_commit_sha=?, merged_by=?, merged_at=COALESCE(merged_at,NOW(3)) WHERE id=? AND (mr_state<>'merged'" +
-      (proxyMerge ? ' OR (merge_commit_sha=? AND merged_by<>?)' : '') + ')';
-    // A merge webhook can record the service account before the SHA-bound proxy call returns.
-    const args = [mergeCommitSha, mergedBy, id, ...(proxyMerge ? [mergeCommitSha, mergedBy] : [])];
+  markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string) {
+    const merge = `UPDATE session_merge_requests SET mr_state='merged', merge_commit_sha=?, merged_by=?,
+      merged_at=COALESCE(merged_at,NOW(3)) WHERE id=? AND mr_state<>'merged'`;
+    const args = [mergeCommitSha, mergedBy, id];
     if (!worktreeId) return this.change(merge, args);
     return this.transaction(async cx => {
       // The owning turn checkpoints active trees under its lease. Leave its tree active until closure.

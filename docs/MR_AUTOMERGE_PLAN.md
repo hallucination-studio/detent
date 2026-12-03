@@ -1,5 +1,7 @@
 # Detent MR 开发自动化（Auto-Merge + OCR）与 Hub 用户目录重构实施方案
 
+> 历史方案。特性分支自动合并状态机已在分支晋级重构第一阶段移除。当前实现见 [系统架构第九章](DESIGN.md#九-mr-会话hub-用户目录与原生-ocr)。
+
 > **状态**：已对齐设计共识，作为编码实现与架构师验收的单一事实源。
 > **架构约束**：严格遵循 [`.opencodereview/rule.json`](../.opencodereview/rule.json) 与 [`docs/DESIGN.md`](./DESIGN.md) 分层红线——`@detent/core` 保持零交付业务污染（严禁出现 JumpServer/Ansible 概念），拒绝过度设计与冗余兼容分支。
 

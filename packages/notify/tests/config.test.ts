@@ -22,8 +22,8 @@ it('uses environment defaults only for a missing Hub file with complete credenti
   expect(parseNotifyConfig(null, {}, env)).toMatchObject({
     channels: { dingtalk: { client_secret: 'key', card_template_id: 'template' } }, groups: { default: { dingtalk: 'room' } },
   });
-  for (const raw of ['raw-password: [', '', '{"channels":{},"mr_policy":{"allow_prod_proxy_merge":"yes"}}']) {
-    expect(parseNotifyConfig(raw, {}, env)).toMatchObject({ channels: {}, mr_policy: { allow_prod_proxy_merge: false } });
+  for (const raw of ['raw-password: [', '', '{"channels":{},"routes":{"approval":{"cc_groups":123}}}']) {
+    expect(parseNotifyConfig(raw, {}, env)).toMatchObject({ channels: {} });
   }
   expect(logs.mock.calls).toHaveLength(3);
   expect(JSON.stringify(logs.mock.calls)).not.toContain('raw-password');

@@ -81,7 +81,7 @@ it('distinguishes absent, invalid and valid files at the requested Hub revision'
 });
 
 it('protects users.json and the workflows tree at the Hub root', () => {
-  expect(['notify.json', 'USERS.json', 'workflows', 'Workflows/mr/global.json'].every(isHubScopePath)).toBe(true);
+  expect(['notify.json', 'USERS.json', 'workflows', 'Workflows/ocr/global-rule.json'].every(isHubScopePath)).toBe(true);
   expect(['users.json.bak', 'workflows-old/mr', 'src/users.json'].some(isHubScopePath)).toBe(false);
 });
 

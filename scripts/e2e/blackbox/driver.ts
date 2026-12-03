@@ -178,22 +178,6 @@ export class Driver {
     assert.equal(hooks.length, 1, 'Expected one Detent webhook in project ' + id);
     return hooks[0];
   }
-  async autoMerged(mr: Mr, ocr: 'PASSED' | 'WAIVED') {
-    const id = mr.target_project_id;
-    const merged = await this.wait('Bot squash merge !' + mr.iid, async () => {
-      const m = await this.gl.getMr(id, mr.iid);
-      return m.state === 'merged' && m;
-    });
-    assert.equal(merged.merge_user?.username, bot);
-    assert.equal(merged.sha, mr.sha);
-    assert.match(merged.squash_commit_sha ?? '', /^[a-f0-9]{40}$/);
-    assert.ok(merged.description.includes('OCR · ' + ocr));
-    if (ocr === 'PASSED') {
-      assert.ok((await this.gl.listMrNotes(id, mr.iid)).some(n => botNote(n) && n.body.includes('OCR · PASSED') && n.body.includes(mr.sha)));
-    }
-    await this.wait('deletion of ' + mr.source_branch, async () => !await this.gl.branchExists(id, mr.source_branch));
-    return merged;
-  }
   async executeCard(iid: number, mr: Mr, sha: string) {
     const card = await this.card(iid, '生产变更执行审批');
     for (const fact of [sha, '!' + mr.iid, 'target-node-01']) assert.ok(card.body.includes(fact), 'Production card missing ' + fact);

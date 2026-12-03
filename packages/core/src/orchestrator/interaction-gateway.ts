@@ -5,13 +5,12 @@ import type { ApprovalCardSpec, DetentInteractionExtension, EventNotification, I
 import type { GitLabClient } from '../gitlab/client.js';
 import { describePlan, escapeTableCell, renderInteraction, renderNote, type NoteStreamer } from '../gitlab/note-streamer.js';
 import { configuredSecrets, logError, redactGitUrl, workspacePathFilter } from '../gitlab/redact.js';
-import type { ApprovalRequestRow, ApprovalType, IssueSessionRow, MrWorkflowRunRow, ParsedUserIntent } from '../types.js';
+import type { ApprovalRequestRow, ApprovalType, IssueSessionRow, ParsedUserIntent } from '../types.js';
 import type { SessionChannel } from './channel.js';
 import { notifyHook } from './lifecycle.js';
-import type { MrAutoMerge } from './mr-auto-merge.js';
+import { findHubUserByGitLabUsername, isValidUserRef, loadHubUsers } from '../workflows/hub-users.js';
 
 type Channel = Pick<SessionChannel, 'createNote'> & Partial<Pick<SessionChannel, 'updateNote' | 'getNote'>>;
-type MrTicket = Extract<InteractionTicket, { headSha: string }>;
 type NotificationClient = Pick<GitLabClient, 'createMergeRequestNote' | 'createIssueNote' | 'createCommitComment' | 'createIssue'>;
 
 function ticketFor(row: ApprovalRequestRow): InteractionTicket {
@@ -20,32 +19,14 @@ function ticketFor(row: ApprovalRequestRow): InteractionTicket {
     : { ...key, kind: row.approvalType === 'PLAN' ? 'plan' : 'ask_user' };
 }
 
-function mrTicket(run: MrWorkflowRunRow, projectPath: string, kind: MrTicket['kind']): MrTicket {
-  return { projectId: run.targetProjectId, projectPath, mrIid: run.mrIid, headSha: run.headSha, isProd: !!run.isProd,
-    ...(kind === 'mr_approval' ? { kind, ocrBlocked: run.ocrStatus === 'BLOCKED' } : { kind }) };
-}
-
-function refKey(ticket: InteractionTicket) {
-  return 'approvalId' in ticket ? ticket.approvalId : [ticket.projectId, ticket.mrIid, ticket.headSha].join('/');
-}
-
-function actions(ticket: InteractionTicket): NonNullable<InteractionSpec['actions']> {
-  switch (ticket.kind) {
-    case 'mr_merge': return [{ action: 'merge', confirmText: ticket.isProd ? '显式授权生产 MR 代理合并' : '批准并合并' }];
-    case 'ask_user': return [{ action: 'answer', input: 'required' }];
-    default: return [{ action: 'approve' }, { action: 'reject', input: 'required' },
-      ...(ticket.kind === 'mr_approval' && ticket.ocrBlocked ? [{ action: 'waive_ocr', input: 'required' } as const] : [])];
-  }
-}
-
 export class InteractionGateway {
   private readonly secrets: string[];
   private readonly accepted = new Map<string, () => void>();
   private readonly continuations = new Set<Promise<unknown>>();
   constructor(private config: AppConfig, private repo: DetentRepository, private bridge?: DetentInteractionExtension,
-    private inbound?: { gitlab: Pick<GitLabClient, 'findHumanUser' | 'isBotUser'>;
-      sessionVote: (s: IssueSessionRow, intent: ParsedUserIntent, row: ApprovalRequestRow) => Promise<boolean>;
-      mrVote: MrAutoMerge['vote'] }) {
+    private inbound?: { gitlab: Partial<Pick<GitLabClient, 'getRepositoryFile'>> } |
+    { gitlab: Pick<GitLabClient, 'findHumanUser' | 'isBotUser'> & Partial<Pick<GitLabClient, 'getRepositoryFile'>>;
+      sessionVote: (s: IssueSessionRow, intent: ParsedUserIntent, row: ApprovalRequestRow) => Promise<boolean> }) {
     this.secrets = configuredSecrets(config);
   }
 
@@ -75,8 +56,24 @@ export class InteractionGateway {
     try {
       await this.reportExpired(row.replacedIds, channel);
       const description = await describe(hint);
-      const spec = this.cleanSpec({ ...description, approverHint: hint ?? description.approverHint,
-        recipientRefs: typeof target === 'object' ? target.refs : description.recipientRefs, actions: actions(ticket) }, options.workspaceRoot);
+      const profileRefs = typeof target === 'object' ? target.refs : undefined;
+      let refs = type === 'ASK_USER' ? description.recipientRefs ?? profileRefs : profileRefs ?? description.recipientRefs;
+      if (refs?.some(ref => !isValidUserRef(ref)) && this.inbound) {
+        const users = await loadHubUsers(this.inbound.gitlab, this.config.gitlabHubProjectId, this.config.gitlabHubDefaultBranch)
+          .catch(error => { logError('interaction-recipients', error, this.secrets); return undefined; });
+        refs = [...new Set(refs.flatMap(ref => {
+          if (isValidUserRef(ref)) return [ref];
+          const user = users && findHubUserByGitLabUsername(users.directory, ref);
+          return user ? ['user:' + user.id] : [];
+        }))];
+      }
+      const spec = this.cleanSpec({
+        ...description,
+        approverHint: hint ?? description.approverHint,
+        recipientRefs: refs,
+        actions: ticket.kind === 'ask_user' ? [{ action: 'answer', input: 'required' }]
+          : [{ action: 'approve' }, { action: 'reject', input: 'required' }],
+      }, options.workspaceRoot);
       const body = renderInteraction(spec, ticket.kind, row.id);
       const noteId = options.stream ? options.stream.noteId : (await channel.createNote(body)).id;
       row.gitlabNoteId = noteId;
@@ -94,22 +91,7 @@ export class InteractionGateway {
     return this.openInteraction(s, 'PLAN', 'Plan', {}, channel, () => describePlan(plan), { stream: { noteId, streamer }, workspaceRoot, profile });
   }
 
-  async openMr(run: MrWorkflowRunRow, projectPath: string, spec: ApprovalCardSpec, channel: SessionChannel) {
-    const approval = mrTicket(run, projectPath, 'mr_approval');
-    const card = this.cleanSpec({ ...spec, actions: actions(approval) });
-    const key = refKey(approval);
-    const body = renderInteraction(card, approval.kind, key);
-    if (run.summaryNoteId) await channel.updateNote(run.summaryNoteId, body);
-    else {
-      const note = await channel.createNote(body);
-      await this.repo.updateMrWorkflowRun(run.id, { summaryNoteId: note.id });
-    }
-    await this.emit({ type: 'interaction.opened', ticket: approval, refKey: key, spec: card, projectPath });
-    const merge = mrTicket(run, projectPath, 'mr_merge');
-    await this.emit({ type: 'interaction.opened', ticket: merge, refKey: key, spec: { ...card, actions: actions(merge) }, projectPath });
-  }
-
-  async decide(row: ApprovalRequestRow, resolution: InteractionResolution & { status: 'approved' | 'answered' | 'rejected' | 'expired'; actorUsername: string }, channel: Channel) {
+  async decide(row: ApprovalRequestRow, resolution: InteractionResolution & { actorUsername: string }, channel: Channel) {
     const status = resolution.status === 'expired' ? 'EXPIRED' : resolution.status === 'rejected' ? 'REJECTED' : 'APPROVED';
     const comment = resolution.comment && renderNote(resolution.comment, this.secrets);
     if (!await this.repo.resolveApprovalRequest(row.id, status, resolution.actorUsername, comment)) return false;
@@ -130,9 +112,8 @@ export class InteractionGateway {
     }));
   }
 
-  private async resolveInteraction(ticket: InteractionTicket, resolution: InteractionResolution, channel: Channel, noteId: number | null, sibling?: InteractionTicket) {
-    const status = { approved: '✅ **已批准**', rejected: '❌ **已拒绝**', answered: '💬 **已回答**', merged: '✅ **已合并**',
-      waived: '⚠️ **已豁免 OCR**', expired: '⏹️ **已失效**', superseded: '⏹️ **已被新提交替代**' }[resolution.status];
+  private async resolveInteraction(ticket: InteractionTicket, resolution: InteractionResolution, channel: Channel, noteId: number | null) {
+    const status = { approved: '✅ **已批准**', rejected: '❌ **已拒绝**', answered: '💬 **已回答**', expired: '⏹️ **已失效**' }[resolution.status];
     const safe = (v: string) => renderNote(v, this.secrets);
     resolution = { ...resolution, source: safe(resolution.source), comment: resolution.comment && safe(resolution.comment),
       actorUsername: resolution.actorUsername && safe(resolution.actorUsername) };
@@ -145,19 +126,11 @@ export class InteractionGateway {
       if (noteId && channel.updateNote) {
         const old = await channel.getNote?.(noteId);
         await channel.updateNote(noteId, safe([old?.body, '> ' + audit].filter(Boolean).join('\n\n')));
-      } else if ('headSha' in ticket) await channel.createNote(safe(audit + ' @ ' + ticket.headSha));
+      }
     } catch (error) {
       logError('interaction-note', error, this.secrets);
     }
-    if (resolution.status === 'waived') return;
-    await Promise.all((sibling ? [ticket, sibling] : [ticket]).map(card =>
-      this.emit({ type: 'interaction.resolved', ticket: card, refKey: refKey(card), resolution })));
-  }
-
-  async resolveMr(row: MrWorkflowRunRow, projectPath: string, resolution: InteractionResolution, channel: SessionChannel) {
-    const approval = mrTicket(row, projectPath, 'mr_approval');
-    const both = ['merged', 'expired', 'superseded', 'rejected'].includes(resolution.status);
-    await this.resolveInteraction(approval, resolution, channel, row.summaryNoteId, both ? mrTicket(row, projectPath, 'mr_merge') : undefined);
+    await this.emit({ type: 'interaction.resolved', ticket, refKey: ticket.approvalId, resolution });
   }
 
   async notify(gitlab: NotificationClient, notification: EventNotification) {
@@ -176,17 +149,12 @@ export class InteractionGateway {
   async dispatchInteraction(action: InteractionAction) {
     const denied = (message: string) => ({ ok: false, message });
     try {
-      if (!this.inbound) return denied('入站交互未启用');
-      const { gitlab, sessionVote, mrVote } = this.inbound;
+      if (!this.inbound || !('sessionVote' in this.inbound)) return denied('入站交互未启用');
+      const { gitlab, sessionVote } = this.inbound;
       const actor = await gitlab.findHumanUser(action.actorUsername);
       if (!actor || actor.bot || gitlab.isBotUser(actor.id, actor.username)) return denied('无法核验 GitLab 人类用户');
       const { kind, refKey: key } = action.ticket;
-      if (['reject', 'answer', 'waive_ocr'].includes(action.action) && !action.comment?.trim()) return denied('请填写原因或回答');
-      if (kind === 'mr_approval' || kind === 'mr_merge') {
-        const match = /^([1-9]\d*)\/([1-9]\d*)\/([a-f0-9]{1,64})$/i.exec(key);
-        if (!match || !(kind === 'mr_merge' ? action.action === 'merge' : ['approve', 'reject', 'waive_ocr'].includes(action.action))) return denied('无效的 MR 操作');
-        return await mrVote(Number(match[1]), Number(match[2]), match[3], actor, action);
-      }
+      if (['reject', 'answer'].includes(action.action) && !action.comment?.trim()) return denied('请填写原因或回答');
       const row = await this.repo.getApproval(key);
       if (!row || row.status !== 'PENDING' || ticketFor(row).kind !== kind ||
           !(kind === 'ask_user' ? action.action === 'answer' : ['approve', 'reject'].includes(action.action))) return denied('审批单已失效或操作不匹配');

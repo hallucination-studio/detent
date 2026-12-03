@@ -13,3 +13,7 @@
 | `/reset` | 重置对话 |
 
 **接入新仓库**　新建 Hub Issue，选择 `onboarding` 模板或添加 `agent::onboarding` 标签，填写项目或群组路径。请先授予 Bot 目标仓库的 Maintainer 权限。生产审批人确认后，Bot 会配置 Webhook。
+
+**分支晋级**　接入时可为单个项目启用 `develop → main`。开发分支推送后，Bot 按功能创建 MR，独立检查 CI 和代码审查结果；有依赖的改动按顺序合并。团队可选择修复前询问提交者，或允许 Bot 在临时分支做有限修复。
+
+**定制流程**　在 Hub 的 `.claude/agents/` 编辑拆分、评审、修复和发布说明四个角色。单个项目的例外写在 `projects/<group>/<repo>.md`，例如在 `projects/apps/orders.md` 写“允许自动修复测试失败；订单金额计算有变动时先请提交者确认”。通过 Hub MR 将约定合入默认分支。推送晋级由接入时的项目规则单独启用。

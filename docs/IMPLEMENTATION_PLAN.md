@@ -241,20 +241,27 @@ Claude bridge 每轮通过 SDK 进程内 MCP 服务注册 Detent 工具。Core �
 - 逐项验收五个 GitLab 模板、欢迎工单、状态色、模型工具中文说明、审批角色及原卡结果。抽检真实工作评论的相对路径、脱敏结果、审批指向与中断终态。保留状态查询所需的工作树和流水线链接。
 - 依次运行真实栈启停和 SOP1–SOP11，逐场景记录前后耗时。SOP3 同时核对第一条 MR 的数据库合并状态、工作树归档、Hub 评论 ID、消息游标及第二条 MR 最终关单。
 
-## Stage 20 · MR 开发自动化（Auto-Merge + OCR）与 Hub 用户目录重构
+## Stage 20 · Hub 用户目录与原生 OCR
 
 - **Hub 用户目录（`@detent/core` + `@detent/delivery` Breaking Refactor）**：在 Hub 根目录引入 `users.json`（稳定 `id`、`gitlab.username`、可扩展 `channels`、禁止存 GitLab 数字 ID），并纳入 Hub 写保护；彻底移除 `DELIVERY_PROD_APPROVERS` 与 `capabilities.json` 的裸 `@username`，统一采用 `user:`/`group:`/`role:`/`bot` 引用。
-- **MR 工作流与原生 OCR（`@detent/core`）**：引入 `workflows/mr/global.json`、`workflows/mr/projects/<group>/<repo>.json`、`workflows/ocr/global-rule.json` 与 `mr_workflow_runs` MySQL 表；MR 与 GitLab CI 并行触发原生 `ocr review`（三层规则追加叠加、隔离 `HOME`、fail-closed）及可选自定义步骤；CI 工程失败走源分支有界修复，OCR 业务逻辑问题阻塞并通知人工修复；全部门禁与 `canAutoMergeMr` 生产路径守卫通过后统一重写 MR 描述（保留 Issue 链接与折叠原文）并执行 SHA 绑定 Squash 合并及删源分支。
-- **Onboarding 引导与模板**：接入 SOP 通过 GitLab API 完成分支预览、CI 与 OCR 规则探测；更新 `skills/onboarding/SKILL.md`、`skills/mr-auto-merge/SKILL.md`、`Dockerfile`（内置 `@alibaba-group/open-code-review@1`）与架构活文档，完整方案见 [MR_AUTOMERGE_PLAN.md](MR_AUTOMERGE_PLAN.md)。
+- Core 的原生 OCR 支持目标仓、Hub 项目和 Hub 全局三层规则，在隔离目录中运行。接入流程通过 GitLab API 检查分支、CI 与 OCR 规则文件。
+- 分支晋级重构第一阶段已移除特性分支自动合并状态机、专用审批卡及运行记录。初始化时不再创建或迁移旧运行表，已有表保留历史数据。
+
+### 分支晋级重构第二阶段验收
+
+- 通过 push Webhook 验证删除与缺少 ref 的过滤、相同来源并发复用工单、完成后新开，以及延迟唤醒期间持久入箱、最长等待和停服恢复。
+- 在浅克隆的 Fork MR 中运行 `detent_ocr_review`，验证三层规则、共同祖先、阻断级别与错误结果。
+- 从 Issue 创建并分配 MR，验证独立会话接单及重试去重。用当前 MR 的更新和项目列表工具核验目标范围，复核生产路径、目标分支、实时流水线、完整差异与 SHA 合并门禁。
+- 用 GitLab 用户名与 Hub ID 不同的成员验证提问卡提及和私信收件人引用，同时验证正常回答与恢复。
 
 ## Stage 21 · 统一 Webhook 封装、通用事件监听（Watch）与 Issue 极速闭环
 
 - **统一 Webhook 事件矩阵与三路正交分发（`@detent/core` + `scripts/bootstrap.ts`）**：导出单一常量 `DETENT_WEBHOOK_EVENTS`，Hub 与目标仓库统一订阅全量工作流事件；`onReady` 启动期自检 Hub Webhook 缺失事件并输出脱敏告警；入口层通过 `isWatchableTerminalEvent` 对 Bot 自身触发的终态事件（`merge_request` merge/close、`issue` close、`tag_push`、CI 状态）放行至通道 A 而不触发对话通道 B；移除 `@detent/delivery` 内置的 `matchMergeRequestWebhook`。
 - MR 监听验收覆盖按 GitLab 动作名登记后由合并事件唤醒，以及注册时通过 REST 识别已关闭的 MR。
 - **通用 `session_watches` 与 `WatchEngine` / `Watchdog` 自愈兜底**：以 `session_watches`（含一次性迁移旧 `session_pipeline_watches` `PENDING` 行）和通用核心工具 `detent_watch` / `detent_unwatch`（移除 `detent_await_pipeline`）统一支持 `merge_request`、`pipeline`、`issue`、`deployment`、`tag`、`webhook` 六类目标及 `wait_mode: 'any' | 'all'`，取消单个 `all` 成员同时取消组内待决项，批准状态按 MR 整体审批实查。具备登记前后双实查、Webhook 缺失诊断及 Watchdog `60s → 120s → 300s` 退避兜底。
-- **Issue Assignee 负责制与闭环门禁**：支持 `issue` `changes.assignees` 实时唤醒；无标签 `unified` 工单指派给 Bot 后自动解锁 `closePolicy: 'auto'`（`plan` 阶段走 1 键确认卡，方案获批后直接自动关单）并在等待异步监听/打开 MR 时保留 `permissionMode: 'default'`；`buildSystemPrompt` 与 Hub SOP 模板全面对齐自主 Watch 与闭环收尾；E2E 强化 `sop3`/`sop15` 并新增 `sop16`（无标签指派闭环、异步保态与 Watchdog 兜底自愈）。
+- **Issue Assignee 负责制与闭环门禁**：支持 `issue` `changes.assignees` 实时唤醒；无标签 `unified` 工单指派给 Bot 后自动解锁 `closePolicy: 'auto'`（`plan` 阶段走 1 键确认卡，方案获批后直接自动关单）并在等待异步监听/打开 MR 时保留 `permissionMode: 'default'`；`buildSystemPrompt` 与 Hub SOP 模板全面对齐自主 Watch 与闭环收尾；E2E 强化 `sop3` 并新增 `sop16`（无标签指派闭环、异步保态与 Watchdog 兜底自愈）。
 - **依赖升级与运行时对齐**：`@detent/claude-code-bridge` 切换至 `@anthropic-ai/claude-agent-sdk`（保持 `@detent/core` 零 Runtime 依赖），全仓完成 Zod 4、Vitest 5 与 CI Node 22/24 适配，`npm audit` 零漏洞。
-- **真实服务栈 E2E 补全（`sop13`–`sop15`）**：E2E 底座初始化 Hub `users.json`、审计并清理 `mr_workflow_runs`、`withReleaseTopology` 切至 `bot`/`user:e2e-sre`；新增 `sop13`（完整用户闭环：开发服务 MR Auto-Merge + OCR → `delivery::release` 发版与 pre 冒烟 → 派生 `delivery::env-change` 生产部署验收 → 自动关单）、`sop14`（OCR 阻断不改业务代码、行内讨论串、`/waive-ocr`、`/approve`/`/reject` 人工审批与生产路径硬拦截）、`sop15`（嵌入式多产品分支 `product-a`/`product-b` Onboarding 引导提 Hub MR 落盘并实测自动合并与排除规则）。
+- `sop13` 从人工合并的提交验证发版、预发布冒烟和生产部署审批。`sop15` 验证多产品分支检查以及 Webhook 安装审批。
 
 ## 产品交互阶段一（1.1–1.10）验收
 
@@ -303,7 +310,7 @@ Claude bridge 每轮通过 SDK 进程内 MCP 服务注册 Detent 工具。Core �
 
 详细设计见 [docs/NOTIFY_DESIGN.md](NOTIFY_DESIGN.md)，分 4 个阶段实施与验收：
 
-- **Phase 1（Core 内聚收口：`InteractionGateway` + `InteractionSpec`）**：扩展 `hub-paths.ts`（保护 `notify.json`）与 `hub-users.ts`（单人多联系方式数组、`notify_preferences`、渠道身份唯一性校验与反查）；在 Core 内建唯一内聚的 `InteractionGateway` 统一接管所有 `PLAN` / `TOOL_USE` / `ASK_USER` / `MR` 发卡、过期作废、决策回写、只读通知与唯一入站 `dispatchInteraction`；将全仓工具 `renderApprovalCard` 彻底收紧为结构化 `describeApproval(): ApprovalCardSpec`，清理散落的 `onNotify` / `onApprovalResolved` 双轨接口并收敛为唯一的 `DetentExtensions.interaction`；单测验证统一渲染、来源留痕、分级 MR 代理合并门禁（含 `allow_prod_proxy_merge`）与 `head_sha` 防 TOCTOU。
+- **Phase 1（Core 内聚收口：`InteractionGateway` + `InteractionSpec`）**：扩展 `hub-paths.ts`（保护 `notify.json`）与 `hub-users.ts`（单人多联系方式数组、`notify_preferences`、渠道身份唯一性校验与反查）；在 Core 内建唯一内聚的 `InteractionGateway` 统一接管所有 `PLAN` / `TOOL_USE` / `ASK_USER` 发卡、过期作废、决策回写、只读通知与唯一入站 `dispatchInteraction`；将全仓工具 `renderApprovalCard` 彻底收紧为结构化 `describeApproval(): ApprovalCardSpec`，清理散落的 `onNotify` / `onApprovalResolved` 双轨接口并收敛为唯一的 `DetentExtensions.interaction`；单测验证统一渲染、来源留痕与待决审批单的实时核验。
 - **Phase 2（`@detent/notify` Part 1 + Part 2 底座）**：新建 `packages/notify` 工作区包，实现 `notify.json` 解析、`NotifyRouter`（多联系方式偏好 + 智能混合路由 + 扇出/降级）、`card-ir.ts`（`InteractionSpec → NotifyCardIR` + fail-closed 身份反查）、`MySqlNotifyDeliveryStore`（`notify_deliveries`）与 `NotifyHub` / `createNotifyExtension()`；单测验证路由降级、未绑定/重复绑定 fail-closed 拦截及多卡片终态原地同步。
 - **Phase 3（一期钉钉适配器与模板）**：实现零业务逻辑的纯协议适配器 `DingTalkAdapter`（Stream 长连接、Token 单飞缓存、互动卡片创建/原地更新、Reject+Reason 必填校验、`/whoami`）与只读群 `DingTalkWebhookAdapter`（HMAC-SHA256 加签），提供 `packages/notify/templates/dingtalk-card.json`；使用 HTTP fetch 桩与模拟 Stream 回调验收全交互闭环与双向终态刷新。
 - **Phase 4（Delivery 装配、红线固化与全量门禁）**：在 `createDeliveryApp` 与 `examples/hub-workspace/` 接入可选 `@detent/notify` 装配与示例；更新 `.opencodereview/rule.json`（新增 `packages/notify/src/**/*.ts` 规则，并在 core/delivery 规则固化「严禁绕过 `InteractionGateway` 手写审批/通知胶水」红线）、`.env.example` 与 `INSTALL.md`；完整通过 `npm run check`、`npm run build` 与本地原生 `ocr review`。

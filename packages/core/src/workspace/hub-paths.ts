@@ -13,3 +13,9 @@ export function protectedRepositoryPath(relativePath: string, hubRoot: boolean) 
   return (hubRoot && isHubScopePath(relativePath)) ||
     relativePath.toLowerCase().split('/').some(part => ['.git', '.agent', '.claude', '.mcp.json'].includes(part));
 }
+
+export function hasUnsafeMergePaths(diffs: readonly { old_path: string; new_path: string }[]) {
+  const productionPath = /(^|[/._-])prod(uction)?([/._-]|$)/i;
+  return !diffs.length || diffs.some(({ old_path, new_path }) =>
+    [old_path, new_path].some(path => !path || productionPath.test(path)));
+}

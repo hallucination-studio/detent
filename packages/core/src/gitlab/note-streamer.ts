@@ -90,7 +90,6 @@ export function describePlan(plan: string): ApprovalCardSpec {
 export function renderInteraction(spec: InteractionSpec, kind: InteractionTicket['kind'], refKey: string) {
   const { icon, title, badge, facts, summary, body, details, approverHint = '项目成员', options, url } = spec;
   const guidance = kind === 'ask_user' ? '> 💬 直接回复“按推荐方案”或选项编号即可继续（或回复 /abort 取消）。'
-    : kind.startsWith('mr_') ? '> 请' + approverHint + '回复 `/approve` 批准或 `/reject <原因>` 拒绝。'
     : '> 请' + approverHint + '点 👍 或回复 `/approve` 放行 · 👎 或 `/reject <原因>` 拒绝';
   return renderNote([
     '### ' + (icon ? icon + ' ' : '') + title + (badge ? ' [' + escapeTableCell(badge) + ']' : ''),
@@ -129,13 +128,17 @@ export function describeTool(
   { approverHint, description, scope, capability, promptHint }: ToolCardOptions = {},
 ): ApprovalCardSpec {
   if (a.approvalType === 'ASK_USER') {
+    const raw = a.toolInput.recipient;
+    const refs = (Array.isArray(raw) ? raw : [raw]).flatMap(r => typeof r === 'string' && r.trim() ? [r.trim()] : []);
+    const mentions = refs.filter(r => /^@?[\p{L}\p{N}_.-]+$/u.test(r)).map(r => '@' + r.replace(/^@/, ''));
     const questions = Array.isArray(a.toolInput.questions) ? a.toolInput.questions.filter(q => typeof q?.question === 'string') : [];
     const options = (q: { options?: unknown }) => Array.isArray(q.options) ? q.options.flatMap((o, i) =>
       typeof o?.label === 'string' ? [{ index: i + 1, label: o.label as string, description: typeof o.description === 'string' ? o.description : undefined,
         recommended: o.recommended === true || /[（(](?:推荐|recommended)[）)]/i.test(o.label) }] : []) : [];
-    if (questions.length === 1) return { icon: '💬', title: '需要你的确认', body: questions[0].question, options: options(questions[0]) };
-    return { icon: '💬', title: '需要你的确认', body: questions.map((q, i) => ['问题 ' + (i + 1) + '：' + q.question,
-      ...options(q).map(o => o.index + '. **' + o.label + '**' + (o.description ? ' — ' + o.description : ''))].join('\n')).join('\n\n') };
+    const questionBody = questions.length === 1 ? questions[0].question : questions.map((q, i) => ['问题 ' + (i + 1) + '：' + q.question,
+      ...options(q).map(o => o.index + '. **' + o.label + '**' + (o.description ? ' — ' + o.description : ''))].join('\n')).join('\n\n');
+    return { icon: '💬', title: '需要你的确认', body: [[...new Set(mentions)].join(' '), questionBody].filter(Boolean).join('\n\n'),
+      recipientRefs: refs.length ? refs : undefined, options: questions.length === 1 ? options(questions[0]) : undefined };
   }
   const input = a.toolInput;
   const command = a.toolName === 'Bash' && typeof input.command === 'string' ? input.command : undefined;

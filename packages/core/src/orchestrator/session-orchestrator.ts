@@ -19,7 +19,7 @@ import type { WebhookEvent } from '../gitlab/webhook.js';
 import { escapeTableCell, formatUserError, renderNote, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
 import { configuredSecrets, logError, scrubJson } from '../gitlab/redact.js';
 import { EphemeralSandbox, type TurnSandbox, type WorkspaceGitLab } from '../workspace/ephemeral-sandbox.js';
-import { createWorkspaceTools } from '../workspace/mcp-tools.js';
+import { createWorkspaceTools, type OnMrCreated } from '../workspace/mcp-tools.js';
 import { ColdHold, PermissionGate, type NativeToolGrant } from '../agent/permission-gate.js';
 import { buildSystemPrompt } from '../agent/prompts.js';
 import type { AgentRunner } from '../agent/runner.js';
@@ -44,6 +44,8 @@ type Client = WorkspaceGitLab &
 type ApprovalTarget = Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>;
 export class SessionOrchestrator extends TurnRuntime {
   private readonly denialNotices = new Set<string>();
+  private readonly debounce = new Map<string, { timer: NodeJS.Timeout; deadline: number }>();
+  private readonly waking = new Set<Promise<void>>();
   constructor(
     config: AppConfig,
     repo: DetentRepository,
@@ -51,7 +53,8 @@ export class SessionOrchestrator extends TurnRuntime {
     private runner: AgentRunner,
     private extensions: DetentExtensions = {},
     private watchEngine?: WatchEngine,
-    gateway = new InteractionGateway(config, repo, extensions.interaction),
+    gateway = new InteractionGateway(config, repo, extensions.interaction, { gitlab }),
+    private onMrCreated?: OnMrCreated,
   ) {
     super(config, repo, gateway);
   }
@@ -118,8 +121,28 @@ export class SessionOrchestrator extends TurnRuntime {
     await this.wakeQueuedIssue(session);
     return true;
   }
-  async wakeQueuedIssue(session: IssueSessionRow) {
+  async drain() {
+    for (const { timer } of this.debounce.values()) clearTimeout(timer);
+    this.debounce.clear();
+    await Promise.all(this.waking);
+  }
+  async wakeQueuedIssue(session: IssueSessionRow, debounceSeconds = 0) {
     if (session.status === 'DONE' || session.sessionKind !== 'issue') return;
+    const pending = this.debounce.get(session.id);
+    clearTimeout(pending?.timer);
+    if (debounceSeconds > 0) {
+      const now = Date.now();
+      const deadline = pending?.deadline ?? now + Math.min(debounceSeconds * 3, 300) * 1000;
+      const timer = setTimeout(() => {
+        this.debounce.delete(session.id);
+        const work = this.wakeQueuedIssue(session).catch(error => { logError('event-wake', error, this.secrets); })
+          .finally(() => this.waking.delete(work));
+        this.waking.add(work);
+      }, Math.min(debounceSeconds * 1000, deadline - now)).unref();
+      this.debounce.set(session.id, { timer, deadline });
+      return;
+    }
+    this.debounce.delete(session.id);
     try {
       await this.wakeSession(session, 'inbox');
     } catch (error) {
@@ -128,7 +151,7 @@ export class SessionOrchestrator extends TurnRuntime {
   }
   async wakeSession(candidate: IssueSessionRow, reason: 'expired' | 'inbox') {
     // The Issue runner publishes Issue approvals and may close the Issue.
-    if (candidate.sessionKind !== 'issue') return;
+    if (candidate.sessionKind !== 'issue' || (reason === 'inbox' && this.debounce.has(candidate.id))) return;
     await this.withLease(candidate, async (s, active) => {
       if (s.status === 'WAITING_TOOL') {
         if (reason === 'inbox') await this.answerQueuedQuestion(s, active);
@@ -256,11 +279,15 @@ export class SessionOrchestrator extends TurnRuntime {
         getProject: this.gitlab.getProject.bind(this.gitlab),
       }, () => active.speakerIds ?? [], this.config.detentPublicUrl));
     }
-    if (sandbox) turnTools.push(...createWorkspaceTools(host, sandbox, s.id, s.permissionMode === 'plan' || !!profile?.readonly, undefined, undefined, profile?.canBotMergeMr && (async params => {
-      const current = await this.resolveTurnProfile(s, await this.getCapabilities(), target);
-      if (!current?.canBotMergeMr || current.readonly || current.blockedMessage) return { ok: false, reason: '当前流程已撤销 Bot 合并授权' };
-      return current.canBotMergeMr(params);
-    })));
+    if (sandbox) turnTools.push(...createWorkspaceTools(host, sandbox, s.id, s.permissionMode === 'plan' || !!profile?.readonly, {
+      canBotMergeMr: profile?.canBotMergeMr && (async params => {
+        const current = await this.resolveTurnProfile(s, await this.getCapabilities(), target);
+        if (!current?.canBotMergeMr || current.readonly || current.blockedMessage) return { ok: false, reason: '当前流程已撤销 Bot 合并授权' };
+        return current.canBotMergeMr(params);
+      }),
+      onMrCreated: async mr => this.onMrCreated?.(mr, active.speakerIds?.length === 1
+        ? { id: active.speakerIds[0] ?? undefined, username: active.speaker } : undefined),
+    }));
     return {
       session: s, config: this.config, repo: this.repo, controller, channel: this.channel(s), gateway: this.gateway,
       workspaceRoot: sandbox?.workspaceRoot ?? '',

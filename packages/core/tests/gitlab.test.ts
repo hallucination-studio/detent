@@ -426,26 +426,18 @@ it('explains the turn limit and missing result, and redacts technical error deta
 
 it('redacts OCR credentials in MR writes and tolerates only unsupported approvals responses', async () => {
   const key = 'private-review-key';
-  const config = loadConfig({ OCR_API_KEY: key, OCR_BASE_URL: 'https://ocr.example/api', OCR_TIMEOUT_MS: '2000' });
+  const config = loadConfig({ OCR_API_KEY: key });
   const writes: string[] = [];
   let status = 200;
   const client = new GitLabClient(config, async (_url, request) => {
     if (request?.body) writes.push(String(request.body));
     return Response.json({}, { status });
   });
-  await client.updateMergeRequest(2, 1, { title: key, description: 'details\n/close' });
-  await client.createMergeRequestDiffDiscussion(2, 1, { body: key, position: {
-    position_type: 'text', base_sha: 'base', start_sha: 'start', head_sha: 'head', new_path: 'file', new_line: 2,
-  } });
-  await client.mergeMergeRequest(2, 1, 'legacy-sha');
-  expect(writes.join('')).not.toContain(key);
-  expect(JSON.parse(writes[0])).toEqual({ title: '***', description: 'details\n\\/close' });
-  expect(JSON.parse(writes[2])).toEqual({ sha: 'legacy-sha' });
+  await client.createMergeRequestNote(2, 1, key + '\n/close');
+  expect(JSON.parse(writes[0])).toEqual({ body: '***\n\\/close' });
   for (status of [403, 404]) expect(await client.getMergeRequestApprovals(2, 1)).toBeNull();
   status = 500;
   await expect(client.getMergeRequestApprovals(2, 1)).rejects.toMatchObject({ status: 500 });
-  expect(() => loadConfig({ OCR_BASE_URL: 'https://user:password@ocr.example' })).toThrow();
-  expect(() => loadConfig({ OCR_TIMEOUT_MS: '0' })).toThrow();
 });
 
 it('confines generic requests to v4, pins hook credentials and scrubs returned secrets', async () => {

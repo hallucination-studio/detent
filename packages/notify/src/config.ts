@@ -3,7 +3,7 @@ import { z } from 'zod';
 
 const name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/);
 const names = z.array(name);
-const categories = z.enum(['approval', 'mr_approval', 'ask_user', 'notification', 'alert']);
+const categories = z.enum(['approval', 'ask_user', 'notification', 'alert']);
 const route = z.strictObject({
   channels: names.optional(),
   cc_groups: z.union([z.boolean(), names]).optional(),
@@ -19,7 +19,6 @@ const document = z.strictObject({
   groups: z.record(name, z.record(name, z.string().min(1))).default({}),
   projects: z.record(z.string().min(1), names).default({}),
   default_groups: names.default([]),
-  mr_policy: z.strictObject({ allow_prod_proxy_merge: z.boolean().optional() }).default({}),
 });
 
 export type NotifyCategory = z.infer<typeof categories>;
@@ -43,14 +42,14 @@ function expand(value: z.core.util.JSONType, secrets: Record<string, string>): z
 }
 
 export function parseNotifyConfig(raw: string | null, secrets: Record<string, string>, env: NodeJS.ProcessEnv = process.env): NotifyConfig {
-  const disabled: NotifyConfig = { channels: {}, groups: {}, routes: {}, projects: {}, default_groups: [], mr_policy: { allow_prod_proxy_merge: false } };
+  const disabled: NotifyConfig = { channels: {}, groups: {}, routes: {}, projects: {}, default_groups: [] };
   if (raw === null) {
     const client_id = env.DINGTALK_CLIENT_ID?.trim(), client_secret = env.DINGTALK_CLIENT_SECRET?.trim();
     const card_template_id = env.DINGTALK_CARD_TEMPLATE_ID?.trim();
     if (!client_id || !client_secret || !card_template_id) return disabled;
     const group = env.DINGTALK_DEFAULT_GROUP?.trim();
     return { ...disabled, channels: { dingtalk: { type: 'dingtalk', client_id, client_secret, card_template_id } },
-      groups: group ? { default: { dingtalk: group } } : {}, default_groups: group ? ['default'] : [], mr_policy: {} };
+      groups: group ? { default: { dingtalk: group } } : {}, default_groups: group ? ['default'] : [] };
   }
   // Parser diagnostics can echo fragments of credentials, even for malformed JSON.
   let input: unknown;

@@ -240,7 +240,7 @@ it('submits the private plan file through native ExitPlanMode and releases the l
 }, 20_000);
 
 it.each([
-  { name: 'AskUserQuestion', input: { questions: [{ question: 'Which branch?', header: 'Branch', multiSelect: false,
+  { name: 'AskUserQuestion', input: { metadata: { source: 'recipient:@dev' }, questions: [{ question: 'Which branch?', header: 'Branch', multiSelect: false,
     options: [{ label: 'stable (推荐)', description: 'Use the maintained branch.' }, { label: 'main', description: 'Use the development branch.' }] }] }, approvalType: 'ASK_USER',
     prompt: 'Ask which branch to use.', answer: 'stable' },
   { name: 'mcp__detent__release', input: {}, approvalType: 'TOOL_USE',
@@ -272,8 +272,12 @@ it.each([
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_TOOL', lockedByPod: null });
   const card = (await repo.getLatestPendingApproval(session.id))!;
   expect(card).toMatchObject({ approvalType, toolInput: input });
-  if (approvalType === 'ASK_USER') expect(gitlab.createIssueNote.mock.calls.map(call => call[2]).join('\n'))
-    .toContain('1. **stable (推荐)** — Use the maintained branch.');
+  if (approvalType === 'ASK_USER') {
+    expect(card.toolInput.recipient).toEqual(['@dev']);
+    const note = gitlab.createIssueNote.mock.calls.map(call => call[2]).join('\n');
+    expect(note).toContain('@dev');
+    expect(note).toContain('1. **stable (推荐)** — Use the maintained branch.');
+  }
   expect(execute).not.toHaveBeenCalled();
   if (approvalType === 'ASK_USER') nextToolId = 'toolu_retry_question';
   await pod.handleUserIntent(1, 42, {

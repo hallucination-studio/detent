@@ -122,7 +122,7 @@ export class NotifyHub implements DetentInteractionExtension {
       const actorUsername = found.user.gitlab.username;
       if (!action) return { ok: true, message: identity + ' · 已绑定 @' + redactGitUrl(actorUsername, this.secrets) };
       const result = await this.ctx.dispatchInteraction({ ticket: action.ticket, action: action.action, comment: action.comment,
-        source: instance, actorUsername, policy: { allowProdProxyMerge: config.mr_policy.allow_prod_proxy_merge } });
+        source: instance, actorUsername });
       return { ...result, message: redactGitUrl(result.message, this.secrets) };
     } catch (error) {
       logError('notify-inbound', error, this.secrets);
@@ -154,21 +154,18 @@ export class NotifyHub implements DetentInteractionExtension {
       }
       const { config, adapters } = await this.refresh();
       if (!adapters.size) return;
-      const ir = toNotifyCard(event, config.mr_policy.allow_prod_proxy_merge, this.ctx.config.gitlabBaseUrl);
+      const ir = toNotifyCard(event);
       const card = { ...this.redact(ir), ticket: ir.ticket };
-      const ticket = event.type === 'interaction.opened' ? event.ticket : undefined;
       const ref: DeliveryRef = event.type === 'notification.published' ? { refKind: event.category, refKey: event.eventId }
         : { refKind: event.ticket.kind, refKey: event.refKey };
-      if (ticket && await this.store.resolution(ref)) return;
+      if (event.type === 'interaction.opened' && await this.store.resolution(ref)) return;
       let category: NotifyCategory = 'approval';
       if (event.type === 'notification.published') category = event.category;
       else if (event.ticket.kind === 'ask_user') category = 'ask_user';
-      else if ('mrIid' in event.ticket) category = 'mr_approval';
       const refs = event.spec.recipientRefs ?? [];
       const users = refs.length || config.routes[category]?.recipients?.length ? (await this.readUsers()).directory
         : { version: 1 as const, users: [], groups: {} };
-      const project = event.projectPath ?? (ticket && 'projectPath' in ticket ? ticket.projectPath : undefined);
-      const targets = new NotifyRouter(config, adapters).resolve(category, project, refs, users);
+      const targets = new NotifyRouter(config, adapters).resolve(category, event.projectPath, refs, users);
       if (!targets.length) return;
       const delivered = await this.store.deliveredIds(ref);
       // Several endpoints can share the same fallback. Send and save only once per destination.

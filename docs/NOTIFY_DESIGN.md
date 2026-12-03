@@ -2,7 +2,7 @@
 
 > **状态**：已通过两轮 `/grill-me` 架构收口对齐，作为编码实现与验收的单一事实源。
 > **核心架构原则**：
-> 1. **高度内聚、唯一收口（Zero Scattered Glue）**：全仓所有审批（`PLAN` / `TOOL_USE` / `ASK_USER` / `MR_APPROVAL` / `MR_MERGE`）与通知（事件策略、CI/部署告警、OCR 阻断、步骤失败）**必须且只能**经过 `@detent/core` 内聚的 **`InteractionGateway`**；任何编排器、工具或 `@detent/delivery` 业务代码严禁手写发卡、过期回写或通知发送逻辑。
+> 1. **高度内聚、唯一收口（Zero Scattered Glue）**：全仓所有审批（`PLAN` / `TOOL_USE` / `ASK_USER`）与通知（事件策略、CI/部署告警）**必须且只能**经过 `@detent/core` 内聚的 **`InteractionGateway`**；任何编排器、工具或 `@detent/delivery` 业务代码严禁手写发卡、过期回写或通知发送逻辑。
 > 2. **单一数据源，双端零重复渲染**：所有审批与通知产生方只声明一份结构化描述 **`InteractionSpec`**，`InteractionGateway` 基于同一份数据统一渲染 GitLab 审计卡片并派发给外部渠道，杜绝“GitLab 拼一份 Markdown、钉钉/Slack 再写一份”的双轨分裂。
 > 3. **包边界零污染**：`@detent/core` 零渠道依赖，对外只暴露 **1 个极简双向桥接契约**（`onInteractionEvent` 出站 + `dispatchInteraction` 入站）；多联系方式路由、平台无关交互协议与渠道适配器（一期钉钉，二期 Slack 等）全部收口于独立工作区包 `packages/notify`（`@detent/notify`）。
 
@@ -17,7 +17,7 @@ flowchart TB
     subgraph Producers["Core & Delivery 业务产生方（零通知/发卡胶水，仅声明 InteractionSpec）"]
         PG["PermissionGate<br/>(TOOL_USE / ASK_USER)"]
         SO["SessionOrchestrator<br/>(Issue PLAN / 关单)"]
-        MO["MergeRequestOrchestrator & MrAutoMerge<br/>(MR PLAN / MR 审批 / OCR / 合并)"]
+        MO["MergeRequestOrchestrator<br/>(MR 会话审批)"]
         EP["EventPolicy<br/>(CI / 部署 / Release 告警)"]
         Tools["扩展工具 (Delivery / Release / MCP / Onboarding)<br/>describeApproval() -> InteractionSpec"]
     end
@@ -54,7 +54,7 @@ flowchart TB
 
 ### 强收紧的架构约束（同步写入 `.opencodereview/rule.json`）
 
-1. **禁止绕过 `InteractionGateway`**：编排器、`PermissionGate`、`MrAutoMerge`、`MrChecks`、`event-policy` 与 `@detent/delivery` 严禁直接拼接审批卡 Markdown、手写过期卡片回写或自建通知发送通道。
+1. **禁止绕过 `InteractionGateway`**：编排器、`PermissionGate`、`event-policy` 与 `@detent/delivery` 严禁直接拼接审批卡 Markdown、手写过期卡片回写或自建通知发送通道。
 2. **禁止双轨旧钩子残留**：彻底清理散落的 `onNotify`、`onApprovalResolved` 与返回裸字符串的 `renderApprovalCard`，全部收拢至 `describeApproval(): InteractionSpec` 与唯一桥接契约 `interaction`（`onInteractionEvent` + `dispatchInteraction`）。
 3. **适配器零业务逻辑**：`@detent/notify` 下的 `DingTalkAdapter`、`DingTalkWebhookAdapter`、未来 `SlackAdapter` 严禁包含任何审批权限判断、MR 合并规则或 GitLab API 调用，只做纯协议翻译（`NotifyCardIR ↔ 平台载荷`）。
 
@@ -64,15 +64,13 @@ flowchart TB
 
 ### 2.1 统一交互单模型（`InteractionTicket`）与统一数据源（`InteractionSpec`）
 
-服务与协议层将全部审批与通知收口为同一套强类型结构；底层 MySQL 存储各司其职（会话类复用 `approval_requests`，MR 类复用 `mr_workflow_runs` 与 `session_merge_requests`），零破坏性 DB 重构：
+Issue 与 MR 会话共用 `approval_requests` 持久化审批单。每张交互卡携带对应的会话 ID 与审批单 ID。
 
 ```ts
 export type InteractionTicket =
   | { kind: 'plan'; sessionId: string; approvalId: string }
   | { kind: 'tool_use'; sessionId: string; approvalId: string; toolName: string; isProd: boolean }
-  | { kind: 'ask_user'; sessionId: string; approvalId: string }
-  | { kind: 'mr_approval'; projectId: number; projectPath: string; mrIid: number; headSha: string; isProd: boolean; ocrBlocked?: boolean }
-  | { kind: 'mr_merge'; projectId: number; projectPath: string; mrIid: number; headSha: string; isProd: boolean };
+  | { kind: 'ask_user'; sessionId: string; approvalId: string };
 
 export interface InteractionSpec {
   icon?: string;
@@ -106,9 +104,8 @@ export interface InteractionSpec {
 
 1. **`openInteraction(ticket, spec, gitlabChannel)`**（统一建卡）：
    - 会话类（`plan` / `tool_use` / `ask_user`）：在单事务内 `createApprovalRequest` 并作废旧卡 → 对旧卡统一调用 `resolveInteraction(..., { status: 'expired' })` → 用唯一共享渲染器将 `spec` 渲染为脱敏 GitLab Markdown 并发布评论 → 绑定 `gitlabNoteId` → 发出 `interaction.opened`。
-   - MR 类（`mr_approval` / `mr_merge`）：校验或发布 GitLab MR 摘要评论 → 按 `ticket` 自动注入允许动作（`approve` / `reject` / `merge` / `waive_ocr`）→ 发出 `interaction.opened`。
 2. **`resolveInteraction(ticket, resolution, gitlabChannel)`**（统一收口与双向同步）：
-   - 覆盖全部终态：`approved`、`rejected`、`answered`、`merged`、`waived`、`expired`、`superseded`。
+   - 覆盖全部终态：`approved`、`rejected`、`answered`、`expired`。
    - 统一脱敏回写 GitLab 原评论（明确标明操作人、来源如 `GitLab` / `钉钉`、以及拒绝原因/回答摘要）。
    - 统一发出 `interaction.resolved`（经 `notifyHook` 异常隔离），触发外部渠道原地刷新全部在途卡片。
 3. **`notify(notification)`**（统一只读通知）：
@@ -118,14 +115,12 @@ export interface InteractionSpec {
      ```ts
      export interface InteractionAction {
        ticket: Pick<InteractionTicket, 'kind'> & { refKey: string };
-       action: 'approve' | 'reject' | 'merge' | 'waive_ocr' | 'answer';
+       action: 'approve' | 'reject' | 'answer';
        /** 已由 notify 层经 users.json 唯一映射后的 GitLab username */
        actorUsername: string;
        /** 来源渠道名（用于 GitLab 审计留痕，如 'dingtalk' / 'slack'） */
        source: string;
        comment?: string;
-       /** 策略透传（如 notify.json 中的 allow_prod_proxy_merge） */
-       policy?: { allowProdProxyMerge?: boolean };
      }
      ```
    - 统一执行：**① `gitlab.findHumanUser(actorUsername)` 取得可信 GitLab 人类用户 → ② 按 `ticket.kind` 路由至对应编排器租约与权限/门禁复检 → ③ 完成后经 `resolveInteraction` 同步回写 GitLab 与全部外部渠道 → ④ 返回 `{ ok, message }`**。
@@ -185,13 +180,14 @@ packages/notify/
 
 1. **Hub `users.json`（扩展 [hub-users.ts](../packages/core/src/workflows/hub-users.ts)）**：
    - `channels.<channel>` 支持单值或非空数组（单人可配钉钉、Slack、多邮箱等）；
-   - 新增可选 `notify_preferences?: Record<string, string[]>`（按类别 `default` / `approval` / `mr_approval` / `ask_user` / `notification` / `alert` 覆写个人渠道顺序）；
+   - 新增可选 `notify_preferences?: Record<string, string[]>`（按类别 `default` / `approval` / `ask_user` / `notification` / `alert` 覆写个人渠道顺序）；
    - 交互渠道身份标识（如 `dingtalk.user_id` / `dingtalk.union_id`、`slack.user_id`）强制全局唯一，重复绑定直接 **fail-closed** 拦截回调。
 2. **Hub `notify.json`（加入 `hubGovernancePaths` 写保护，热生效）**：
-   - 声明渠道实例（密钥用 `$secret:NAME` 引用服务端 `DETENT_SECRET_*`，绝不落盘明文）、按事件类别路由策略、项目群通配符映射（`projects["apps/*"]`）以及 `mr_policy.allow_prod_proxy_merge`。
+   - 声明渠道实例（密钥用 `$secret:NAME` 引用服务端 `DETENT_SECRET_*`，绝不落盘明文）、按事件类别路由策略、项目群通配符映射（`projects["apps/*"]`）。
+   - 升级已有 Hub 时，删除 `notify.json` 中的 `routes.mr_approval` 和 `mr_policy`。配置采用严格校验，旧字段会使整个文件失效。
    - 未配置 Hub `notify.json` 时，若服务端提供 `DINGTALK_CLIENT_ID` / `DINGTALK_CLIENT_SECRET` / `DINGTALK_CARD_TEMPLATE_ID` 等环境变量，自动以默认路由启用。
 3. **智能混合路由与降级**：
-   - `approval` / `mr_approval` / `ask_user`：默认 **机器人私聊（DM）** 直达每位有权审批人/提问对象，支持配置 `cc_groups` 同步群卡；任一人处理后，`notify_deliveries` 驱动全部已发卡片原地刷新为终态。
+   - `approval` / `ask_user`：默认 **机器人私聊（DM）** 直达每位有权审批人/提问对象，支持配置 `cc_groups` 同步群卡；任一人处理后，`notify_deliveries` 驱动全部已发卡片原地刷新为终态。
    - `notification` / `alert`：默认投递**项目群 / 全局默认群**（若携带 `recipientRefs` 同步私聊或群内 `@`），支持多渠道并发扇出（如企业应用群 + 只读 Webhook / 未来 Email）。
    - 渠道发送失败且配置降级时，自动 fallback 至次选渠道（非交互渠道自动渲染整洁文本摘要 + GitLab 直达链接），所有异常经 `logError` 脱敏记录，绝不阻塞主流程。
 
@@ -203,7 +199,7 @@ packages/notify/
 | :--- | :--- | :--- |
 | **入站通道** | **Stream 模式**（出向 WebSocket，无需公网域名，多 Pod 自动均衡） | **Socket Mode**（出向 WebSocket）或 HTTP Interactivity URL |
 | **卡片渲染** | 钉钉互动卡片（通用 `cardTemplateId` + `cardData`） | Slack **Block Kit**（`chat.postMessage`） |
-| **Reject + Reason / Waive OCR** | 卡片内嵌文本输入框（`input`）+ 按钮一步提交；原因为空时返回提示不消费审批 | 点击带 `input` 语义的按钮时用 `trigger_id` 弹 **Slack Modal**（`views.open`）收集原因，提交产同样 `InboundAction` |
+| **Reject + Reason** | 卡片内嵌文本输入框（`input`）+ 按钮一步提交；原因为空时返回提示不消费审批 | 点击带 `input` 语义的按钮时用 `trigger_id` 弹 **Slack Modal**（`views.open`）收集原因，提交产同样 `InboundAction` |
 | **`ASK_USER` 回答** | 推荐选项按钮一键回复 + 自定义文本输入框 | 推荐选项按钮 + 自定义回答 Modal |
 | **原地终态更新** | `PUT /v1.0/card/instances`（按 `outTrackId` 刷新 `cardData` 置灰按钮） | `chat.update`（按 `channel + ts` 替换为终态 Blocks） |
 | **身份自查** | 私聊发 `/whoami` 返回 `user_id`/`union_id` 及绑定状态 | 私聊发 `/whoami` 返回 Slack `user_id` 及绑定状态 |
@@ -212,21 +208,12 @@ packages/notify/
 
 ---
 
-## 四、 MR 分级代理合并与安全审计红线
+## 四、 审批审计与多端状态同步
 
-所有 MR 回调均经 `NotifyHub` 身份反查（`externalActorIds → users.json` 唯一活跃用户）→ Core 唯一入口 `dispatchInteraction` 执行：
-
-1. **普通 / 开发 MR**：
-   - 点 `✅ 批准`：校验 `workflow.config.approvers` 与目标项目权限，写入 `approvedBy` 并在 GitLab MR 写审计评论；若 CI、OCR、讨论串、无冲突、非生产路径等实时门禁已满足，由 `@detent-bot` 自动合并。
-   - 点 `🚀 批准并合并`：批准并立即触发实时门禁核验与 `head_sha` 绑定合并；任一门禁不满足直接返回具体阻塞原因。
-   - 点 `❌ 打回`（必填原因）/ `⚠️ 豁免 OCR`（必填原因）：写明来源与原因到 GitLab MR 讨论并更新工作流状态。
-2. **生产相关 MR（命中 `hasUnsafeMergePaths` 或生产环境）**：
-   - `mr_policy.allow_prod_proxy_merge !== false`：仅限通过 `prod_approver` / 生产环境 owner 校验的真实人类显式点击 `🚀 批准并由 Bot 代合（生产）`，服务端实时复核 `head_sha`、`opened`、无冲突与 CI 后由 `@detent-bot` 绑定 `sha` 合并，并写入审计评论 `✅ 生产 MR 已由 @alice（通过 钉钉）显式授权合并 @ <sha>`，同时同步 `session_merge_requests.merged_by = alice`。
-   - `mr_policy.allow_prod_proxy_merge === false`：卡片不提供合并按钮，强制点击链接前往 GitLab 人工合并。
-3. **无状态多 Pod 状态同步表（`notify_deliveries`）**：
+1. **无状态多 Pod 状态同步表（`notify_deliveries`）**：
    - 由 `@detent/notify` 复用 Core 连接池初始化：记录 `(ref_kind, ref_key, channel_instance, channel_type, recipient_user_id, external_target, external_message_id, card_snapshot, status)`，在 `(ref_kind, ref_key, status)` 与 `(created_at)` 上建索引。
-   - 无论在钉钉还是 GitLab 完成审批/拒绝/回答/合并/过期/新卡覆盖，`InteractionGateway` 均发出 `interaction.resolved`，`NotifyHub` 并发刷新该 `ref_key` 下所有 `ACTIVE` 卡片为终态并置 `UPDATED`。
-4. **凭证与脱敏红线**：
+   - 无论在钉钉还是 GitLab 完成审批/拒绝/回答/过期/新卡覆盖，`InteractionGateway` 均发出 `interaction.resolved`，`NotifyHub` 并发刷新该 `ref_key` 下所有 `ACTIVE` 卡片为终态并置 `UPDATED`。
+2. **凭证与脱敏红线**：
    - 所有钉钉凭证仅存于父进程，纳入全局脱敏，严禁透传 Agent 子进程或写入 Hub 仓库；所有出站文案统一经脱敏管道过滤沙箱绝对路径与密钥。
 
 ---
@@ -235,9 +222,9 @@ packages/notify/
 
 - **Phase 1 · `@detent/core` 收口重构（`InteractionGateway` + `InteractionSpec`）**：
   - 扩展 `hub-paths.ts`（保护 `notify.json`）与 `hub-users.ts`（多联系方式数组、`notify_preferences`、渠道身份唯一性校验与反查）。
-  - 实现内聚的 `InteractionGateway`（统一接管 `PLAN` / `TOOL_USE` / `ASK_USER` / `MR` 发卡、过期回写、决策回写、只读通知与 `dispatchInteraction` 唯一入站分发）。
+  - 实现内聚的 `InteractionGateway`（统一接管 `PLAN` / `TOOL_USE` / `ASK_USER` 发卡、过期回写、决策回写、只读通知与 `dispatchInteraction` 唯一入站分发）。
   - 将全仓工具的 `renderApprovalCard` 收紧为结构化 `describeApproval(): ApprovalCardSpec`，清理散落的 `onNotify` / `onApprovalResolved` 双轨钩子，统一收敛至 `DetentExtensions.interaction`。
-  - 单测覆盖统一渲染、双向回写来源标注、MR 分级代理合并（含 `allow_prod_proxy_merge` 开关）与 `head_sha` 防 TOCTOU。
+  - 单测覆盖统一渲染、审批身份核验与双向回写来源标注。
 - **Phase 2 · `@detent/notify` 核心底座（Part 1 + Part 2）**：
   - 新建 `packages/notify` 并接入工作区、TypeScript、Knip 与 Dockerfile。
   - 实现 `notify.json` 解析器、`NotifyRouter`（偏好 + 混合投递 + 扇出/降级）、`card-ir.ts`（`InteractionSpec → NotifyCardIR` + fail-closed 身份反查）、`MySqlNotifyDeliveryStore` 与 `NotifyHub` / `createNotifyExtension()`。

@@ -1,7 +1,7 @@
 import type { NotifyCardIR } from '../../card-ir.js';
 import { resolutionBanner } from '../../card-ir.js';
 
-const labels = { approve: '批准', reject: '打回', merge: '批准并合并', waive_ocr: '豁免 OCR', answer: '提交回答' };
+const labels = { approve: '批准', reject: '打回', answer: '提交回答' };
 const levels = { info: '信息', warning: '警告', danger: '危险', success: '成功' };
 
 function content(card: NotifyCardIR) {

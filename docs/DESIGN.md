@@ -40,7 +40,7 @@ detent/
 | :--- | :--- | :--- | :--- |
 | **`@detent/core`** | 通用 GitLab Issue × Agent 无状态会话运行时 | • Webhook 网关（验签、防自环、内存队列）<br/>• MySQL 纯增量 `session_messages` 与分布式租约锁<br/>• 无状态 `/tmp` 沙箱（浅克隆 + `uncommitted_diff`）<br/>• 单评论节流流式渲染（`NoteStreamer`）<br/>• `AgentRunner` 接口、通用双层审批引擎与基础 GitLab 工具<br/>• 4 个标准业务扩展钩子 | **绝不引入任何业务系统依赖**（不得出现 JumpServer、Ansible、特定 CMDB 等业务词汇或逻辑） |
 | **`@detent/claude-code-bridge`** | 默认运行器 | 启动 SDK 子进程，通过原生工作区加载 Hub 的 `AGENTS.md`，在父进程认证模型请求 | 仅使用 Core 公共 API |
-| **`@detent/notify`** | 独立通知中心与双向交互审批拓展包 | • **Part 1**：多联系方式解析（`users.json`）与按事件分类路由、偏好覆写、扇出/降级（Hub `notify.json`）<br/>• **Part 2**：平台无关 Card IR、可信身份反查（fail-closed）、Approve / Reject+Reason / MR 合并 / OCR 豁免 / `ASK_USER` 双向回调与 `notify_deliveries` 原地刷新<br/>• 一期接入钉钉企业内部应用（Stream + 互动卡片）与群自定义 Webhook，协议原生兼容二期 Slack（Block Kit + Modal / Socket Mode） | 仅依赖 `@detent/core` 公共 API，绝不污染 Core；所有渠道凭证仅驻留服务端父进程 |
+| **`@detent/notify`** | 独立通知中心与双向交互审批拓展包 | • **Part 1**：多联系方式解析（`users.json`）与按事件分类路由、偏好覆写、扇出/降级（Hub `notify.json`）<br/>• **Part 2**：平台无关 Card IR、可信身份反查（fail-closed）、Approve / Reject+Reason / `ASK_USER` 双向回调与 `notify_deliveries` 原地刷新<br/>• 一期接入钉钉企业内部应用（Stream + 互动卡片）与群自定义 Webhook，协议原生兼容二期 Slack（Block Kit + Modal / Socket Mode） | 仅依赖 `@detent/core` 公共 API，绝不污染 Core；所有渠道凭证仅驻留服务端父进程 |
 | **`@detent/delivery`** | 面向生产交付与基础设施变更的受治理 AI 变更中枢 | • **JumpServer 适配器**（单 AccessKey、父进程工具门禁）<br/>• **合规硬守卫（Policy Guards）**：强制校验目标 Ansible MR 已 `merged` 且 SHA 一致；禁止直连 SSH/Ansible<br/>• **GitOps 续跑联动**：监听目标仓库 `merge_request (merge)` 事件自动唤醒原 Issue Session<br/>• **Hub SOP 与工具权限**（环境变更、配置发布、只读排查等）与变更执行审计表 | 所有通用会话、沙箱、MySQL 增量消息与评论渲染均复用 `@detent/core`，不重复造轮子 |
 
 ---
@@ -485,7 +485,9 @@ Hub 默认分支可提供如下 `events.json`。规则按顺序处理，`actionT
 }
 ```
 
-内置 Issue 与流水线处理优先，已匹配的扩展继续拥有其事件。进入策略处理的事件由 WebhookQueue 加载并评估规则。通知按资源、提交或 Hub 告警 Issue 投递，再调用可选的 `onNotify`。资源缺少 Issue 或 MR 时优先使用提交，缺少提交时创建 Hub 告警 Issue。人为事件带有 actor ID 时，`run` 先校验其在来源项目的审批权限，缺少项目 ID 时校验 Hub 权限。通过后按常规运行流程处理。运行流程将摘要投递到关联的 Hub Issue；缺少关联时创建 Hub Issue，从 Plan 开始。
+内置 Issue 与流水线处理优先，已匹配的扩展继续拥有其事件。进入策略处理的事件由 WebhookQueue 加载并评估规则。通知按资源、提交或 Hub 告警 Issue 投递，再调用可选的 `onNotify`。资源缺少 Issue 或 MR 时优先使用提交，缺少提交时创建 Hub 告警 Issue。人为事件带有 actor ID 时，`run` 先校验其在来源项目的审批权限，缺少项目 ID 时校验 Hub 权限。通过后按常规运行流程处理。运行流程将摘要投递到关联的 Hub Issue，缺少关联时创建 Issue 并进入常规轮次。
+
+项目可单独订阅 push，默认钩子的 `push_events` 为 false。分支删除与缺少 ref 的 push 跳过 run。规则可设 `reuseActiveIssue: true`，按事件类型、来源项目、ref 和 Hub 标签匹配最新的未完成 Issue。`issue_sessions.source_key` 为可空、有索引的 VARCHAR(255)，启动时补列建索引。首次创建按来源键互斥，DONE 后的新事件创建新工单。每个事件立即按 ID 去重入箱。`debounceSeconds` 可设 0–600，正值按会话重置本 Pod 的唤醒定时器，首个事件至唤醒最多为窗口的三倍或 300 秒，取较小值。停服清理定时器，后续 Pod 可从持久收件箱恢复。
 
 ### 8.1 独立 MR 工作轮次
 
@@ -498,6 +500,10 @@ MR 编码轮次可用 Read、Glob、Grep、Edit、MultiEdit、Write、Bash、Tod
 | `detent_commit_and_push` | 当前 MR 工作树和源分支 |
 | `detent_get_pipeline_status`、`detent_get_pipeline_job_log` | MR 或源分支的 CI |
 | `detent_get_mr_diff`、`detent_list_mr_discussions` | 当前 MR 的脱敏差异与讨论串 |
+| `detent_list_open_mrs` | 按目标分支及标签查询当前目标项目的打开 MR |
+| `detent_update_mr` | 修改当前 MR 的标题、描述、标签或目标分支 |
+| `detent_merge_mr` | 合并当前 MR 的实时 SHA，可选 squash、提交说明与删除源分支 |
+| `detent_ocr_review` | 只读审查当前 MR 工作树，默认从与目标分支的共同祖先审至 HEAD |
 | `detent_sync_target_branch` | 在工作树中合入目标项目的目标分支，返回冲突文件 |
 
 每次失败流水线先更新关联 MR 记录，再检查 MR 状态、提交 SHA 和首条命中策略。缺省时自动修复已分配的 MR，向未分配 MR 关联的 Hub Issue 通知失败。自动修复额度与待处理消息在同一事务内持久化，达到上限后在 MR 和关联工单请求人工介入。成功流水线与有效用户评论重置额度。没有匹配 MR 的流水线依 Hub 策略通知或启动 Hub Issue。
@@ -566,12 +572,11 @@ JumpServer 的即时作业与带变量的 Playbook 定义均显式提交 `is_per
 
 ---
 
-## 九、 V7 架构演进：MR 开发自动化（Auto-Merge + OCR）与 Hub 用户目录
+## 九、 MR 会话、Hub 用户目录与原生 OCR
 
-### 9.1 开发自动化与发版闭环分离
+### 9.1 MR 会话与发版
 
-- **MR 开发自动化（`@detent/core` 通用能力）**：聚焦个人特性分支合入目标集成分支（全局默认 `main`，默认排除 `release/*` 源分支；项目可在 Onboarding 阶段通过 Hub MR 自定义目标分支，例如嵌入式项目按产品线维护多条 `product-*` 目标分支）。
-- **发版与环境变更（`@detent/delivery`）**：继续负责从目标集成分支拉 release、打 Tag 与多环境交付，并通过 `canAutoMergeMr` 扩展钩子确保涉及生产路径的 MR 严禁由 Bot 自动合并。
+MR 分配给 Bot 或由成员提及时进入 MR 会话。`detent_create_mr` 关联工单后，向分配给 Bot 的 MR 会话直接入箱并唤醒，沿用来源发言人核验目标项目权限。重复创建结果按 MR 去重。成功流水线沿用已登记的监听。MR 会话的合并工具在守卫与执行时检查生产路径和 prod/production 目标分支。执行时复核打开状态、草稿、冲突、流水线及完整文件数，向 GitLab 提交当前 SHA。Hub 默认分支须人工审批。流水线失败按 Hub 事件策略或 Bot 指派触发有界修复。Issue 会话的合并工具继续按 `TurnProfile.canBotMergeMr` 鉴权，Delivery 使用 `hasUnsafeMergePaths` 检查差异中的新旧路径。
 
 ### 9.2 Hub 用户目录（`users.json` · Breaking Refactor）
 
@@ -579,15 +584,12 @@ JumpServer 的即时作业与带变量的 Playbook 定义均显式提交 `is_per
 - 统一引用语法为 `user:<id>`、`group:<id>`、`role:<role>` 与 `bot`，彻底移除环境变量 `DELIVERY_PROD_APPROVERS` 与 `capabilities.json` 中 `environments.<env>.owner` 的裸 `@username` 写法。
 - Delivery 每轮与审批实时读取 Hub `users.json`：生产审批人取活跃的 `prod_approver` 角色成员（同时满足 GitLab 项目成员门槛；仅当目录未定义任何活跃 `prod_approver` 时回退至 `DELIVERY_PROD_MIN_ACCESS_LEVEL`）；损坏的 `users.json`、无效引用、全员停用或生产环境配置 `bot` 均 fail-closed 阻断。
 
-### 9.3 MR 工作流、原生 OCR 三层规则与并行状态机
+### 9.3 原生 OCR
 
-- **声明式配置**：Hub `workflows/mr/global.json` 定义全局默认策略（用户可直接编辑），`workflows/mr/projects/<group>/<repo>.json` 提供项目级扁平覆写（如自定义 `target_branches`、`gitlab_ci`、`approval_mode`、`approvers`、`notify_users`、`steps`、`ocr`）；单 MR 支持 `detent::auto-merge` / `detent::no-auto-merge` 标签及 `/auto-merge`、`/auto-merge cancel`、`/waive-ocr` 指令覆写。
-- **原生 `@alibaba-group/open-code-review` 集成**：运行镜像内置 `ocr` CLI，模型与凭证集中配在 Detent 服务端（默认复用 `AGENT_*`，支持 `OCR_PROVIDER`/`OCR_MODEL`/`OCR_API_KEY`/`OCR_BASE_URL`/`OCR_COMMAND`/`OCR_TIMEOUT_MS` 覆盖，`OCR_API_KEY` 纳入全局脱敏），不改动目标项目 `.gitlab-ci.yml`。
+`detent_ocr_review` 可指定 `base_ref`、`head_ref` 与 `blocking_severities`，在浅克隆中按需获取目标项目历史。返回 PASSED、BLOCKED 或 ERROR，并附发现项、阻断项与错误详情。Core 提供独立的 `runOcrReview`。调用方传入待审提交、规则及可选的阻断级别，默认阻断 Critical 和 High。
+
 - **三层规则追加叠加与沙箱隔离**：按变更文件将目标仓 `.opencodereview/rule.json`、Hub 项目自定义规则与 Hub `workflows/ocr/global-rule.json` 三层命中规则追加拼接，`excludes` 取并集，默认保留 `merge_system_rule: true`。合成规则 JSON 与 `0o600` 隔离配置写入目标仓工作树之外的临时目录，通过独立 `HOME` 与 `--rule` 执行，异常/超时/非法输出 fail-closed 阻断并在 `finally` 彻底清理。
-- **MySQL 表 `mr_workflow_runs` 与并行门禁**：Core 表增至 8 张，新增 `mr_workflow_runs` 按 `(target_project_id, mr_iid, head_sha)` 唯一记录每个提交的 OCR 状态、阻断讨论串、自定义步骤、审批与合并结果；新 SHA 自动将旧未终态记录置为 `SUPERSEDED`。
-- **并行执行与失败分工**：MR 打开或推送新 commit 时与 GitLab CI 并行触发工作流。CI/工程/环境类失败由 Bot 在源分支自动修复（受 `MR_MAX_AUTO_FIX_ATTEMPTS` 限制）；OCR 业务逻辑阻断项由 Bot 发布结构化汇总评论与可解决 Diff 行内讨论串并通知作者及 `notify_users`，严禁擅自修改业务代码（仅全部阻断项均对应已解决行内讨论串或由有权限成员 `/waive-ocr` 豁免后放行）。
-- **门禁汇合与 Squash 合并**：CI、OCR、自定义步骤、无冲突、无未解决讨论、审批模式及 `canAutoMergeMr` 全部通过后，基于完整 diff 与 commits 统一重写 MR description（强制保留原描述中的 Issue 链接并在底部 `<details>` 折叠保留原文），同时作为 `squash_commit_message` 绑定 `head_sha` 执行 `squash` 与 `should_remove_source_branch` 合并。
-- **Onboarding 引导落盘**：接入流程通过 GitLab API 查询默认分支、项目分支、CI 与 OCR 文件；`skills/onboarding/SKILL.md` 引导用户确认沿用全局默认或定制项目配置，并在配完 Webhook 后通过 Hub 特性分支 + MR 以 GitOps 方式落盘项目配置文件。
+- 接入流程检查目标项目分支、CI 与 OCR 规则文件，并在获批后配置、核验 Webhook。
 
 ---
 
@@ -603,6 +605,7 @@ Detent 的交互界面就是 GitLab（Issue、评论、审批卡、MR 与标签�
    - 所有配置决策必须翻译为业务人话（例如用“往哪些分支提 MR 时由我自动审查并合并”替代“自动合并的目标分支怎么定”）。
 3. **先给推荐方案 + 选项化确认，拒绝开放式连环考题（Recommend First, Easy to Confirm）**：
    - 需要用户决策时，优先给出 **1 套开箱即用的推荐方案**，并配 2–3 个带人话后果说明的编号选项（明确标注 `(推荐)`），允许用户只需回复“按推荐来”或选项编号即可继续。
+   - `AskUserQuestion.recipient` 可传单个或多个收件人。GitLab 用户名（可带 @）在评论中提及，经 Hub 默认分支的 `users.json` 映射为稳定的 `user:<id>` 投递私信。显式 user/group/role 引用直接传递，收件人选择不改变审批授权。Claude 原生工具使用已有字段，例如 `metadata.source = "recipient:@alice,group:qa"`，bridge 在发卡时转换为 Core 的 recipient。
    - `AskUserQuestion` 渲染器必须完整展示结构化 `options`（编号、标题与说明），严禁丢弃选项只输出光秃秃的问句。
 4. **审批卡三秒可读原则（3-Second Approval Card）**：
    - 任何审批卡（方案 / 发版 / 生产执行 / 外部 MCP / 仓库接入）在折叠区之前必须一眼回答 3 个问题：① **要做什么**（一句话业务摘要）；② **影响范围与风险**（仓库/环境/主机/命名空间、是否影响生产）；③ **谁来批、点 👍 后会发生什么**（点名审批人/角色及真实副作用）。GitLab 管理写入展示中文动作、解析后的仓库路径或命名空间及原因，推送与 MR 展示分支和提交说明或标题。命中根规则的 Bash 在首屏展示高危标记、完整命令和触发原因。外部 MCP 展示能力包、工具与 SDK 提示。调用参数 JSON 脱敏后折叠在「调用参数」中。
@@ -628,8 +631,8 @@ Detent 的交互界面就是 GitLab（Issue、评论、审批卡、MR 与标签�
 
 完整设计契约见 [docs/NOTIFY_DESIGN.md](NOTIFY_DESIGN.md)。核心架构收口如下：
 
-- **Core 内聚唯一网关（Zero Scattered Glue）**：`@detent/core` 内建唯一内聚的 `InteractionGateway`，统一接管全仓所有审批（`PLAN` / `TOOL_USE` / `ASK_USER` / `MR_APPROVAL` / `MR_MERGE`）的建卡、过期作废、GitLab 审计回写以及全部只读通知；所有工具与流程仅声明一份结构化 `InteractionSpec`（`describeApproval`），由 `InteractionGateway` 统一渲染 GitLab 审批卡并派发外部渠道，杜绝各处手写通知或双轨渲染胶水。
+- **Core 内聚唯一网关（Zero Scattered Glue）**：`@detent/core` 内建唯一内聚的 `InteractionGateway`，统一接管全仓所有审批（`PLAN` / `TOOL_USE` / `ASK_USER`）的建卡、过期作废、GitLab 审计回写以及全部只读通知；所有工具与流程仅声明一份结构化 `InteractionSpec`（`describeApproval`），由 `InteractionGateway` 统一渲染 GitLab 审批卡并派发外部渠道，杜绝各处手写通知或双轨渲染胶水。
 - **单一外部桥接契约与独立包**：`@detent/core` 清理散落的 `onNotify` / `onApprovalResolved`，对外收敛为唯一的 `DetentExtensions.interaction`（出站 `onInteractionEvent` + 入站 `dispatchInteraction`）。独立工作区包 `packages/notify`（`@detent/notify`）内部拆分为 **Part 1（多联系方式与混合路由引擎）** 与 **Part 2（平台无关 Card IR 与双向交互协议）**，适配器零业务逻辑。
-- **多联系方式与 GitOps 路由**：Hub `users.json` 的 `channels` 支持单人多渠道/多端点与 `notify_preferences` 覆写（交互身份全局唯一 fail-closed）；Hub 根目录新增受写保护的 `notify.json`（纳入 `hubGovernancePaths`，`$secret:` 引用服务端密钥，支持纯 Env 兜底），默认审批/MR/提问私聊直达审批人并可选抄送群、通知/告警走项目群/默认群，支持扇出与失败降级。
+- **多联系方式与 GitOps 路由**：Hub `users.json` 的 `channels` 支持单人多渠道/多端点与 `notify_preferences` 覆写（交互身份全局唯一 fail-closed）；Hub 根目录新增受写保护的 `notify.json`（纳入 `hubGovernancePaths`，`$secret:` 引用服务端密钥，支持纯 Env 兜底），默认审批/提问私聊直达审批人并可选抄送群、通知/告警走项目群/默认群，支持扇出与失败降级。
 - **一期钉钉 + 协议兼容二期 Slack**：一期提供钉钉企业内部应用适配器（Stream 长连接 + 互动卡片内嵌原因输入框 + `/whoami` 身份自查）与只读群自定义 Webhook 适配器（HMAC-SHA256 加签）；Card IR 语义声明 `input` / `confirmText`，二期接入 Slack 零改动映射为 Block Kit + Modal 与 `chat.update`。
-- **零权限降级、分级 MR 代理合并与双向同步**：回调身份经 `users.json` 唯一映射后全部走 Core 唯一入口 `dispatchInteraction` 与实时 `PermissionGate` / `prod_approver` / `head_sha` / CI / OCR 门禁。普通 MR 批准后满足门禁由 Bot 自动合并；生产 MR 在核验 `prod_approver` 与实时门禁后允许显式点击由 Bot 代合并写入人类审计留痕，并可通过 `mr_policy.allow_prod_proxy_merge: false` 强制跳 GitLab 人工合并。`@detent/notify` 经 `notify_deliveries` 保证 GitLab 与钉钉双端卡片状态强一致。
+- 回调经 `users.json` 映射到 GitLab 人类用户，由 `dispatchInteraction` 核验待决审批单并交给对应的 Issue 或 MR 会话复核审批权限。决策回写 GitLab 评论并通过 `notify_deliveries` 更新已发卡片。

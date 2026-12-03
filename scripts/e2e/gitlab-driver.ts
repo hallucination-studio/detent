@@ -132,10 +132,6 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     async closeMr(id: number, iid: number) {
       return api.json<MR>(mr(id, iid), 'PUT', { state_event: 'close' }, tokens.sre);
     },
-    discussions(id: number, iid: number) {
-      type Positioned = Note & { position?: { new_path: string; new_line: number; head_sha: string } };
-      return api.all<{ id: string; notes: Positioned[] }>(mr(id, iid) + '/discussions');
-    },
     getIssue(id: number, iid: number) { return api.json<Issue>(issues(id, iid)); },
     getIssueNote(id: number, iid: number, noteId: number) { return api.json<Note>(issues(id, iid) + '/notes/' + noteId); },
     listIssueNotes(id: number, iid: number) { return api.all<Note>(issues(id, iid) + '/notes?order_by=created_at&sort=desc'); },
@@ -153,13 +149,11 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     mrDiffs(id: number, iid: number) {
       return api.all<{ old_path: string; new_path: string; new_file: boolean; deleted_file: boolean; diff: string }>(mr(id, iid) + '/diffs');
     },
-    async openMr(id: number, branch: string, title: string, { target = 'main', description = '', labels, botId }: {
-      target?: string; description?: string; labels?: string; botId?: number;
-    } = {}) {
+    async openMr(id: number, branch: string, title: string, botId?: number) {
       // GitLab can return an empty diff head until asynchronous MR preparation finishes.
       const head = await this.headSha(id, branch);
       const created = await api.json<MR>(project(id) + '/merge_requests', 'POST', {
-        source_branch: branch, target_branch: target, title, description, labels, assignee_ids: botId ? [botId] : [],
+        source_branch: branch, target_branch: 'main', title, assignee_ids: botId ? [botId] : [],
       }, tokens.dev);
       if (created.sha) assert.equal(created.sha, head, 'MR was opened on a different commit');
       return { ...created, sha: head };
@@ -172,12 +166,6 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       }));
       const errors = results.flatMap(r => r.status === 'rejected' ? [r.reason] : []);
       if (errors.length) throw new AggregateError(errors, 'Cleaning up branches in project ' + id);
-    },
-    async postMrNote(id: number, iid: number, body: string, actor: Actor) {
-      return api.json<Note>(mr(id, iid) + '/notes', 'POST', { body }, tokens[actor]);
-    },
-    async resolveDiscussion(id: number, iid: number, discussion: string) {
-      await api.request(mr(id, iid) + '/discussions/' + encodeURIComponent(discussion), 'PUT', { resolved: true }, tokens.sre);
     },
     listMrNotes(id: number, iid: number) { return api.all<Note>(mr(id, iid) + '/notes'); },
     openDiscussion(id: number, iid: number, body: string, position: InlinePosition) {

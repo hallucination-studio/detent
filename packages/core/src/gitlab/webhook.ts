@@ -25,25 +25,16 @@ const project = z.object({ id, path_with_namespace: z.string().optional() });
 const issue = z.object({ iid: id, state: z.string().optional() });
 const assignee = z.union([id, user.partial()]);
 const assigneeChange = z.object({ previous: z.array(assignee), current: z.array(assignee) });
-const labels = z.array(z.union([z.string(), z.object({ title: z.string() })]));
 const mrResource = issue.extend({ target_project_id: id.optional() });
 const payload = z.discriminatedUnion('object_kind', [
   z.object({
     object_kind: z.literal('merge_request'), user: user.extend({ id: id.optional() }), project,
     object_attributes: mrResource.extend({
-      blocking_discussions_resolved: z.boolean().optional(), labels: labels.optional(), oldrev: z.string().nullish(),
-      action: z.string(), title: z.string().optional(), description: z.string().nullish(), url: z.string().optional(),
-      source_branch: z.string().optional(), target_branch: z.string().optional(), source_project_id: id.nullish(),
-      merge_commit_sha: z.string().nullish(), last_commit: z.object({ id: z.string() }).nullish(), draft: z.boolean().optional(),
+      action: z.string(), title: z.string().optional(),
       assignee_id: id.nullish(), assignee_ids: z.array(id).optional(),
     }),
-    labels: labels.optional(), assignees: z.array(assignee).optional(),
-    changes: z.object({
-      labels: z.object({ previous: labels.optional(), current: labels.optional() }).optional(),
-      draft: z.object({ previous: z.boolean(), current: z.boolean() }).optional(),
-      target_branch: z.object({ previous: z.string().optional(), current: z.string().optional() }).optional(),
-      blocking_discussions_resolved: z.object({ current: z.boolean() }).optional(),
-      assignees: assigneeChange.optional() }).passthrough().optional(),
+    assignees: z.array(assignee).optional(),
+    changes: z.object({ assignees: assigneeChange.optional() }).optional(),
   }),
   z.object({
     object_kind: z.literal('issue'),
@@ -63,7 +54,7 @@ const payload = z.discriminatedUnion('object_kind', [
     issue: issue.nullish(),
     merge_request: mrResource.nullish(),
     object_attributes: z.object({
-      note: z.string(), resolved: z.boolean().optional(),
+      note: z.string(),
       noteable_type: z.string(), system: z.boolean().optional(), discussion_id: z.string().nullish(), type: z.string().nullish(),
       position: z.object({ new_path: z.string().optional(), old_path: z.string().optional(),
         new_line: id.nullish(), old_line: id.nullish() }).nullish(),
@@ -116,17 +107,6 @@ export function actionableMr(event: EventOf<'merge_request'>, client: Pick<GitLa
   return ['open', 'reopen'].includes(attrs.action) &&
     includesBot(event.assignees ?? attrs.assignee_ids ?? (attrs.assignee_id ? [attrs.assignee_id] : []), client);
 }
-export function workflowMrEvent(event: EventOf<'merge_request'>) {
-  const { action, state, oldrev } = event.object_attributes;
-  if (state !== 'opened' || !event.user.username.trim()) return false;
-  if (['open', 'reopen', 'approved', 'unapproved', 'approval', 'unapproval'].includes(action)) return true;
-  const changes = event.changes;
-  if (action === 'update' && !oldrev && event.object_attributes.blocking_discussions_resolved !== undefined &&
-      !Object.keys(changes ?? {}).length) return 'recheck';
-  if (action === 'update' && changes?.target_branch && changes.target_branch.previous !== changes.target_branch.current) return 'retarget';
-  return action === 'update' && !!(oldrev || changes?.labels?.current || changes?.draft || changes?.blocking_discussions_resolved ||
-    (changes?.assignees && JSON.stringify(changes.assignees.previous) !== JSON.stringify(changes.assignees.current)));
-}
 type WebhookIdentity = Pick<GitLabClient, 'isBotUser'> & Partial<Pick<GitLabClient, 'getBotIdentity'>>;
 type MatchedWebhook = NonNullable<ReturnType<WebhookExtension>>;
 export type QueuedWebhook = WebhookEvent | MatchedWebhook;
@@ -176,7 +156,8 @@ export function normalizeGitLabEvent(eventId: string, body: Record<string, unkno
   const commitUrl = str(body.commit_url);
   const deploySha = commitUrl?.match(/\/commit\/([a-f\d]{40,64})$/i)?.[1] ?? body.short_sha;
   const sha = str(attrs.sha ?? body.sha ?? body.checkout_sha ?? body.after ?? record(attrs.last_commit).id ?? commit.sha ?? commit.id ?? attrs.commit_id ?? deploySha);
-  const action = str(attrs.action ?? body.action);
+  const action = kind === 'push' && body.checkout_sha === null && /^0+$/.test(String(body.after ?? ''))
+    ? 'delete' : str(attrs.action ?? body.action);
   const status = str(attrs.status ?? body.build_status ?? body.status ?? attrs.state);
   const path = str(project.path_with_namespace ?? body.project_name);
   const projectId = num(project.id ?? body.project_id);
@@ -190,7 +171,7 @@ export function normalizeGitLabEvent(eventId: string, body: Record<string, unkno
     pipelineId: num(kind === 'pipeline' ? attrs.id : body.pipeline_id),
     deploymentId: num(body.deployment_id ?? (kind === 'deployment' ? attrs.id : undefined)),
     environment: str(body.environment) ?? str(record(body.environment).name) ?? str(attrs.environment) ?? str(record(attrs.environment).name),
-    url, summary: [kind, action, status, path ?? projectId, ref, detail].filter(Boolean).join(' · ').slice(0, 1600), raw: body,
+    url, summary: [kind, action, status, path ?? projectId, ref, kind === 'push' && sha, detail].filter(Boolean).join(' · ').slice(0, 1600), raw: body,
   };
 }
 
@@ -198,7 +179,7 @@ function routesToOrchestrator(e: WebhookEvent, config: AppConfig,
   gitlab: WebhookIdentity): boolean {
   switch (e.object_kind) {
     case 'pipeline': return true;
-    case 'merge_request': return actionableMr(e, gitlab) || !!workflowMrEvent(e);
+    case 'merge_request': return actionableMr(e, gitlab);
     case 'issue': return e.project.id === config.gitlabHubProjectId &&
       (['open', 'reopen', 'close'].includes(e.object_attributes.action) || actionableIssueAssign(e, gitlab));
     case 'emoji': return e.object_attributes.awardable_type === 'Note' &&
@@ -209,7 +190,6 @@ function routesToOrchestrator(e: WebhookEvent, config: AppConfig,
       const mr = a.noteable_type === 'MergeRequest';
       const resource = mr ? e.merge_request : e.issue;
       if (!resource || (!mr && (a.noteable_type !== 'Issue' || e.project.id !== config.gitlabHubProjectId))) return false;
-      if (mr && resource.state === 'opened' && a.discussion_id && a.action === 'update' && a.resolved !== undefined) return true;
       if (a.system || (a.action && a.action !== 'create')) return false;
       if (!mr) return true; // "Comment & reopen" can carry the Issue's old state.
       if (resource.state === 'closed' || resource.state === 'merged')
@@ -317,7 +297,7 @@ export async function dispatchWebhook(
     if (intent) await orchestrator.handleUserIntent(event.project_id, iid, intent);
   } else {
     const s = await orchestrator.repo.getSessionByIssue(event.project.id, iid);
-    const intent = parseNoteIntent({ ...actor, mergeRequest: false, botUsername: orchestrator.gitlab.getBotIdentity?.()?.username, sessionStatus: s?.status ?? 'IDLE', noteBody: event.object_attributes.note });
+    const intent = parseNoteIntent({ ...actor, botUsername: orchestrator.gitlab.getBotIdentity?.()?.username, sessionStatus: s?.status ?? 'IDLE', noteBody: event.object_attributes.note });
     if (!s && intent.type !== 'HELP') return;
     await orchestrator.handleUserIntent(event.project.id, iid, intent, eventId ?? `note/${event.object_attributes.id}`, event.issue.state === 'closed');
   }

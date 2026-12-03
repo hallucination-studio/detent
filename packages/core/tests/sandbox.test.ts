@@ -95,7 +95,7 @@ it.each([
   const gate = new PermissionGate({ config: host.config, repo, session, workspaceRoot: sandbox.workspaceRoot,
     controller: new AbortController(), speakerAuthorized: true, checkpoint: async () => {},
     channel: { createNote: async () => { throw Error('Unexpected approval'); }, syncStatusLabel: async () => {} },
-    extensionTools: createWorkspaceTools(host, sandbox, session.id, false, tree) });
+    extensionTools: createWorkspaceTools(host, sandbox, session.id, false, { lockedWorktree: tree }) });
   expect(await gate.preflight('mcp__detent__detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'change' }))
     .toMatchObject({ behavior: 'deny', message: expect.stringContaining('基线分支') });
   const coding = workspace(host, sandbox, session);

@@ -15,7 +15,6 @@
   },
   "routes": {
     "approval": { "channels": ["dingtalk"] },
-    "mr_approval": { "channels": ["dingtalk"], "cc_groups": true },
     "ask_user": { "channels": ["dingtalk"] },
     "notification": { "channels": ["dingtalk"], "fallback": ["alert-webhook"] },
     "alert": { "channels": ["dingtalk", "alert-webhook"] }
@@ -25,6 +24,5 @@
     "apps": { "dingtalk": "example-apps-openConversationId", "alert-webhook": "ops-alerts" }
   },
   "projects": { "apps/*": ["apps"] },
-  "default_groups": ["ops"],
-  "mr_policy": { "allow_prod_proxy_merge": false }
+  "default_groups": ["ops"]
 }

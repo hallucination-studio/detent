@@ -17,17 +17,14 @@ type ToolAccess = 'readonly' | 'workspace' | 'write' | 'by_input';
 export type InteractionTicket =
   | { kind: 'plan'; sessionId: string; approvalId: string }
   | { kind: 'ask_user'; sessionId: string; approvalId: string }
-  | { kind: 'tool_use'; sessionId: string; approvalId: string; toolName: string; isProd: boolean }
-  | ({ projectId: number; projectPath: string; mrIid: number; headSha: string; isProd: boolean } &
-      ({ kind: 'mr_approval'; ocrBlocked?: boolean } | { kind: 'mr_merge' }));
+  | { kind: 'tool_use'; sessionId: string; approvalId: string; toolName: string; isProd: boolean };
 
 export interface InteractionAction {
   ticket: { kind: InteractionTicket['kind']; refKey: string };
-  action: 'approve' | 'reject' | 'answer' | 'waive_ocr' | 'merge';
+  action: 'approve' | 'reject' | 'answer';
   actorUsername: string;
   source: string;
   comment?: string;
-  policy?: { allowProdProxyMerge?: boolean };
 }
 
 export interface ApprovalCardSpec {
@@ -50,7 +47,7 @@ export interface InteractionSpec extends ApprovalCardSpec {
 }
 
 export interface InteractionResolution {
-  status: 'approved' | 'rejected' | 'answered' | 'merged' | 'waived' | 'expired' | 'superseded';
+  status: 'approved' | 'rejected' | 'answered' | 'expired';
   actorUsername?: string;
   source: string;
   comment?: string;
@@ -219,12 +216,4 @@ export interface DetentExtensions {
   resolveTurnProfile?: TurnProfileResolver;
   hooks?: SessionLifecycleHooks;
   matchWebhookEvent?: WebhookExtension;
-  canAutoMergeMr?(params: {
-    projectId: number;
-    projectPath: string;
-    mrIid: number;
-    sourceBranch: string;
-    targetBranch: string;
-    diffs: readonly { old_path: string; new_path: string }[];
-  }): Promise<{ ok: true } | { ok: false; reason: string }>;
 }

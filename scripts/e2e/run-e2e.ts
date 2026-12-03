@@ -45,7 +45,7 @@ async function modelConfig() {
   if (missing.length) throw Error('Missing real model configuration in .env: ' + missing.join(', '));
   assert.ok(['bailian', 'typesafe', 'custom'].includes(env.JEV_PROVIDER!.trim().toLowerCase()), 'Enable a real JEV_PROVIDER in .env');
   const keys = [...required, 'AGENT_MAX_TURNS', 'JEV_THRESHOLD', 'JEV_TIMEOUT_MS',
-    'OCR_PROVIDER', 'OCR_MODEL', 'OCR_API_KEY', 'OCR_BASE_URL', 'OCR_COMMAND', 'OCR_TIMEOUT_MS'];
+    'OCR_API_KEY'];
   if (process.env.AGENT_MAX_TURNS) env.AGENT_MAX_TURNS = process.env.AGENT_MAX_TURNS;
   return Object.fromEntries(keys.filter(key => env[key]?.trim()).map(key => [key, env[key]!]));
 }
@@ -165,12 +165,6 @@ async function auditRows(db: Pool, projects: number[], audit: CredentialAudit) {
     audit.check(row.result_summary ?? '', 'session_watches result_summary ' + row.id);
     count++;
   }
-  const [runs] = await db.query<RowDataPacket[]>(
-    'SELECT id, ocr_summary, steps_summary FROM mr_workflow_runs WHERE target_project_id IN (?)', [projects]);
-  for (const row of runs) {
-    for (const field of ['ocr_summary', 'steps_summary']) audit.check(row[field] ?? '', 'mr_workflow_runs ' + row.id + ' ' + field);
-    count++;
-  }
   return count;
 }
 
@@ -183,7 +177,6 @@ async function deleteSessions(db: Pool, projects: number[]) {
     for (const table of ['delivery_executions', 'session_watches', 'session_merge_requests', 'approval_requests', 'session_worktrees', 'session_inbox', 'session_messages']) {
       await conn.query('DELETE FROM ' + table + ' WHERE session_id IN (' + owned + ')', [projects]);
     }
-    await conn.query('DELETE FROM mr_workflow_runs WHERE target_project_id IN (?)', [projects]);
     await conn.query('DELETE FROM issue_sessions WHERE hub_project_id IN (?)', [projects]);
     await conn.commit();
   } catch (error) {
@@ -211,11 +204,6 @@ async function main() {
   const selected = selectedSops();
   if (!selected.length) return;
   const models = await modelConfig();
-  if (selected.some(name => ['sop13', 'sop14', 'sop15'].includes(name))) {
-    const command = models.OCR_COMMAND ?? 'ocr';
-    try { await run(command, ['--version'], { timeout: 10000 }); }
-    catch (cause) { throw Error('SOP13–15 require an executable OCR CLI. Check OCR_COMMAND in .env and run ' + command + ' --version.', { cause }); }
-  }
   let stack: RealE2EStackState;
   try { stack = await loadStackState(); }
   catch (cause) { throw Error('Cannot load the real E2E stack state. Run npm run e2e:up first.', { cause }); }

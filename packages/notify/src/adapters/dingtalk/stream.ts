@@ -7,8 +7,8 @@ import type { DingTalkClient } from './client.js';
 const cardTopic = '/v1.0/card/instances/callback';
 const botTopic = '/v1.0/im/bot/messages/get';
 const subscriptions = [cardTopic, botTopic].map(topic => ({ type: 'CALLBACK', topic }));
-const actionId = z.enum(['approve', 'reject', 'merge', 'waive_ocr', 'answer']);
-const ticketKind = z.enum(['plan', 'tool_use', 'ask_user', 'mr_approval', 'mr_merge']);
+const actionId = z.enum(['approve', 'reject', 'answer']);
+const ticketKind = z.enum(['plan', 'tool_use', 'ask_user']);
 const nonempty = z.string().trim().min(1);
 const cardEvent = z.object({
   userId: nonempty.optional(), unionId: nonempty.optional(), userIdType: z.coerce.string().optional(), content: z.string(),

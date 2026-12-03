@@ -3,8 +3,6 @@ import {
   validateSequence,
   type InboxInput,
   type ReopenNote,
-  type MrRunInput,
-  type MrRunPatch,
   newWatchRows,
   settleWatchMatches,
   watchTimeoutInbox,
@@ -23,7 +21,6 @@ import type {
   ApprovalRequestRow,
   ApprovalType,
   IssueSessionRow,
-  MrWorkflowRunRow,
   SessionKind,
   SessionInboxRow,
   SessionMergeRequestRow,
@@ -34,40 +31,6 @@ import type {
 } from '../src/types.js';
 
 export class InMemoryDetentRepository implements DetentRepository {
-  private workflowRuns: MrWorkflowRunRow[] = [];
-  async upsertMrWorkflowRun(input: MrRunInput) {
-    const { targetProjectId, mrIid, headSha, autoMergeOverride } = input;
-    const runs = this.workflowRuns.filter(r => r.targetProjectId === targetProjectId && r.mrIid === mrIid);
-    const now = new Date();
-    for (const run of runs) {
-      if (run.headSha !== headSha && !['SUPERSEDED', 'MERGED', 'FAILED'].includes(run.status))
-        Object.assign(run, { status: 'SUPERSEDED', updatedAt: now });
-    }
-    let row = runs.find(r => r.headSha === headSha);
-    if (!row) {
-      row = { id: randomUUID(), targetProjectId, mrIid, headSha, status: 'PENDING', autoMergeOverride: autoMergeOverride ?? null,
-        ocrStatus: 'PENDING', ocrSummary: null, ocrBlockingCount: 0, ocrWaivedBy: null, stepsStatus: 'PENDING',
-        stepsSummary: null, summaryNoteId: null, blockingDiscussionIds: [], approvedBy: null, mergedSha: null,
-        createdAt: now, updatedAt: now };
-      this.workflowRuns.push(row);
-    } else {
-      if (row.status === 'SUPERSEDED') Object.assign(row, { status: 'PENDING', approvedBy: null, ocrWaivedBy: null, updatedAt: now });
-      if (autoMergeOverride !== undefined) Object.assign(row, { autoMergeOverride, updatedAt: now });
-    }
-    return structuredClone(row);
-  }
-  async getMrWorkflowRunBySha(project: number, iid: number, sha: string) {
-    return structuredClone(this.workflowRuns.find(r => r.targetProjectId === project && r.mrIid === iid && r.headSha === sha) ?? null);
-  }
-  async getLatestMrWorkflowRun(project: number, iid: number) {
-    const rows = this.workflowRuns.filter(r => r.targetProjectId === project && r.mrIid === iid).reverse();
-    return structuredClone(rows.sort((a, b) => Number(a.status === 'SUPERSEDED') - Number(b.status === 'SUPERSEDED') ||
-      b.updatedAt.getTime() - a.updatedAt.getTime())[0] ?? null);
-  }
-  async updateMrWorkflowRun(id: string, patch: MrRunPatch) {
-    const row = this.workflowRuns.find(r => r.id === id);
-    if (row && !['SUPERSEDED', 'MERGED'].includes(row.status)) Object.assign(row, structuredClone(patch), { updatedAt: new Date() });
-  }
   private stops = new Map<string, string>();
   async requestStop(id: string, owner: string) {
     const session = this.sessions.get(id);
@@ -80,6 +43,7 @@ export class InMemoryDetentRepository implements DetentRepository {
     return structuredClone([...this.approvals.values()].reverse().find((a) => a.sessionId === id) ?? null);
   }
   private sessions = new Map<string, IssueSessionRow>();
+  private creatingIssues = new Map<string, Promise<IssueSessionRow>>();
   private messages = new Map<string, SessionMessageRow[]>();
   private trees = new Map<string, SessionWorktreeRow>();
   private mrs = new Map<string, SessionMergeRequestRow>();
@@ -136,23 +100,41 @@ export class InMemoryDetentRepository implements DetentRepository {
     await Promise.all(rows.map(w => this.enqueueSessionInbox(watchTimeoutInbox(w))));
     return structuredClone(rows);
   }
-  getOrCreateSession(project: number, iid: number, title: string) {
-    return this.createSession('issue', project, iid, title);
+  getOrCreateSession(project: number, iid: number, title: string, sourceKey?: string) {
+    return this.createSession('issue', project, iid, title, sourceKey);
+  }
+  async findActiveIssueBySourceKey(sourceKey: string) {
+    const rows = [...this.sessions.values()].filter(s => s.sourceKey === sourceKey && s.sessionKind === 'issue' && s.status !== 'DONE');
+    return structuredClone(rows.sort((a,b) => +b.createdAt - +a.createdAt || b.hubIssueIid - a.hubIssueIid)[0] ?? null);
+  }
+  async getOrCreateActiveIssue(project: number, sourceKey: string, create: () => Promise<{ iid: number; title: string }>) {
+    const existing = await this.findActiveIssueBySourceKey(sourceKey);
+    if (existing) return existing;
+    const pending = this.creatingIssues.get(sourceKey);
+    if (pending) return pending;
+    const issue = create().then(row => this.getOrCreateSession(project, row.iid, row.title, sourceKey))
+      .finally(() => this.creatingIssues.delete(sourceKey));
+    this.creatingIssues.set(sourceKey, issue);
+    return issue;
   }
   getOrCreateMrSession(project: number, iid: number, title: string) {
     return this.createSession('mr', project, iid, title);
   }
-  private async createSession(sessionKind: SessionKind, project: number, iid: number, title: string) {
+  private async createSession(sessionKind: SessionKind, project: number, iid: number, title: string, sourceKey?: string) {
     const existing = [...this.sessions.values()].find(
       (s) => s.sessionKind === sessionKind && s.hubProjectId === project && s.hubIssueIid === iid,
     );
-    if (existing) return structuredClone(existing);
+    if (existing) {
+      existing.sourceKey ??= sourceKey ?? null;
+      return structuredClone(existing);
+    }
     const now = new Date();
     const s: IssueSessionRow = {
       id: randomUUID(),
       hubProjectId: project,
       hubIssueIid: iid,
       issueTitle: title,
+      sourceKey: sourceKey ?? null,
       sessionKind, recoveryAttempts: 0, lastFailedPipelineId: null, autoFixAttempts: 0,
       status: 'CODING',
       permissionMode: 'default',
@@ -356,9 +338,9 @@ export class InMemoryDetentRepository implements DetentRepository {
         (s.status !== 'WAITING_TOOL' || i.sourceKind === 'note')))
       .sort((a,b) => Number(a.updatedAt) - Number(b.updatedAt)).slice(0, limit));
   }
-  async markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string, proxyMerge = false) {
+  async markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string) {
     const mr = this.mrs.get(id);
-    if (!mr || (mr.mrState === 'merged' && !(proxyMerge && mr.mergeCommitSha === mergeCommitSha && mr.mergedBy !== mergedBy))) return false;
+    if (!mr || mr.mrState === 'merged') return false;
     const now = new Date();
     Object.assign(mr, { mrState: 'merged', mergeCommitSha, mergedBy, mergedAt: mr.mergedAt ?? now, updatedAt: now });
     const session = idleSessionId ? await this.getSession(idleSessionId) : null;

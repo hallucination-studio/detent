@@ -27,17 +27,10 @@ const sessionKey = 'UNIQUE KEY session_resource(session_kind, hub_project_id, hu
 export async function initMySqlSchema(pool: Pool) {
   const tables = [
     `issue_sessions (id CHAR(36) PRIMARY KEY, hub_project_id BIGINT NOT NULL, hub_issue_iid BIGINT NOT NULL,
-      issue_title VARCHAR(512) NOT NULL, reset_at DATETIME(3), agent_session_id VARCHAR(128), last_message_seq INT NOT NULL DEFAULT 0,
+      issue_title VARCHAR(512) NOT NULL, source_key VARCHAR(255), INDEX(source_key), reset_at DATETIME(3), agent_session_id VARCHAR(128), last_message_seq INT NOT NULL DEFAULT 0,
       status VARCHAR(32) NOT NULL DEFAULT 'CODING',
       permission_mode VARCHAR(32) NOT NULL DEFAULT 'default', approval_mode VARCHAR(16) NOT NULL DEFAULT 'auto', active_note_id BIGINT,
       stop_requested BOOLEAN NOT NULL DEFAULT FALSE, locked_by_pod VARCHAR(192), lock_expires_at DATETIME(3), ${timestamps}, ${controlColumns.join(', ')}, ${sessionKey})`,
-    `mr_workflow_runs (id CHAR(36) PRIMARY KEY, target_project_id BIGINT NOT NULL, mr_iid BIGINT NOT NULL,
-      head_sha VARCHAR(64) NOT NULL, status VARCHAR(32) NOT NULL DEFAULT 'PENDING', auto_merge_override VARCHAR(16),
-      ocr_status VARCHAR(32) NOT NULL DEFAULT 'PENDING', ocr_summary MEDIUMTEXT, ocr_blocking_count INT NOT NULL DEFAULT 0,
-      ocr_waived_by VARCHAR(128), steps_status VARCHAR(32) NOT NULL DEFAULT 'PENDING', steps_summary MEDIUMTEXT,
-      is_prod BOOLEAN NOT NULL DEFAULT FALSE, summary_note_id BIGINT, blocking_discussion_ids JSON NOT NULL, approved_by VARCHAR(128), merged_sha VARCHAR(64),
-      ${timestamps}, UNIQUE KEY mr_run_sha(target_project_id, mr_iid, head_sha),
-      INDEX mr_run_lookup(target_project_id, mr_iid, updated_at))`,
     `session_inbox (id BIGINT AUTO_INCREMENT PRIMARY KEY, ${sessionFK},
       event_id VARCHAR(64) NOT NULL, source_kind VARCHAR(32) NOT NULL,
       sender_username VARCHAR(128), sender_id BIGINT, discussion_id VARCHAR(128), content MEDIUMTEXT NOT NULL,
@@ -97,9 +90,9 @@ export async function initMySqlSchema(pool: Pool) {
   for (const [table, column, type] of [
     ['issue_sessions', 'approval_mode', "VARCHAR(16) NOT NULL DEFAULT 'auto'"],
     ['issue_sessions', 'reset_at', 'DATETIME(3)'],
+    ['issue_sessions', 'source_key', 'VARCHAR(255), ADD INDEX(source_key)'],
     ['approval_requests', 'is_prod', 'BOOLEAN NOT NULL DEFAULT FALSE'],
     ['approval_requests', 'remote_tool_name', 'TEXT'],
-    ['mr_workflow_runs', 'is_prod', 'BOOLEAN NOT NULL DEFAULT FALSE'],
     ['session_inbox', 'sender_id', 'BIGINT'],
   ]) {
     const [existing] = await pool.query<RowDataPacket[]>('SHOW COLUMNS FROM ?? WHERE Field=?', [table, column]);

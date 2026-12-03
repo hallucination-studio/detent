@@ -59,6 +59,8 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
           if (!name.startsWith('mcp__') || name.startsWith('mcp__detent__')) return true;
           return externalMcpServers.some(server => mcpToolPolicy(server, name.slice(5)));
         });
+        const question = message.tools.find((tool: { name?: string } | null) => tool?.name === 'AskUserQuestion');
+        if (question) question.description += '\n向指定收件人提问时，在 metadata.source 中填写 recipient:@用户名，可用逗号分隔多个用户名或 user:/group:/role: 引用。';
       }
       for (const key of ['messages', 'system', 'tools', 'metadata']) {
         if (Object.hasOwn(message, key)) message[key] = scrubJson(message[key], value => redactGitUrl(value, credentials));

@@ -1,7 +1,7 @@
 import type { SessionOrchestrator } from '../orchestrator/session-orchestrator.js';
 import type { AppConfig } from '../config.js';
 import type { WebhookExtension } from '../extensions.js';
-import { SessionBusy } from '../orchestrator/turn-runtime.js';
+import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { logError } from '../gitlab/redact.js';
 import type { GitLabClient } from '../gitlab/client.js';
@@ -19,6 +19,7 @@ const fields = z.object({
   allowedActions: z.array(action).nonempty().optional(), fallbackAction: action.optional(), promptHint: z.string().optional(),
   notifyTarget: z.enum(['resource', 'hub_issue', 'commit']).optional(), hubIssueLabel: z.string().optional(),
   maxAutoFixAttempts: z.number().int().min(0).max(10).optional(),
+  reuseActiveIssue: z.boolean().optional(), debounceSeconds: z.number().int().min(0).max(600).optional(),
 });
 // With actionType present, action filters the GitLab action. Otherwise action selects the route.
 const ruleSchema = z.union([
@@ -26,6 +27,7 @@ const ruleSchema = z.union([
   fields.extend({ action: route }).strict().transform(({ action, ...rest }) => ({ ...rest, actionType: action, action: undefined })),
 ]);
 type EventPolicyRule = z.infer<typeof ruleSchema>;
+export type HubEventOptions = Pick<EventPolicyRule, 'reuseActiveIssue' | 'debounceSeconds'>;
 const schema = z.object({ version: z.literal(1), rules: z.array(ruleSchema) });
 type Policy = { present: boolean; rules: EventPolicyRule[] };
 
@@ -93,30 +95,32 @@ export function matchHubEvent(gitlab: GitLabClient, config: AppConfig, event: No
           target: rule?.notifyTarget ?? 'resource', hubIssueLabel: rule?.hubIssueLabel });
         return;
       }
+      if (event.kind === 'push' && (event.action === 'delete' || !event.ref)) return;
       if (!isCiStatusEvent(event.kind) && event.actor?.id !== undefined &&
           !await gitlab.hasApprovalPermission(event.project.id ?? hub, event.actor.id)) return;
-      await runHubEvent(gitlab, config, event, body, orchestrator, rule?.hubIssueLabel);
+      await runHubEvent(gitlab, config, event, body, orchestrator, rule?.hubIssueLabel, rule);
     },
   };
 }
 
-
 export async function runHubEvent(gitlab: Pick<GitLabClient, 'createIssue'>, config: AppConfig, event: NormalizedGitLabEvent,
-  body: string, orchestrator: Pick<SessionOrchestrator, 'repo' | 'wakeSession'>, label?: string) {
+  body: string, orchestrator: Pick<SessionOrchestrator, 'repo' | 'wakeQueuedIssue'>, label?: string,
+  options?: HubEventOptions) {
   const hub = config.gitlabHubProjectId;
-  const issue = event.project.id === hub && event.issue ? event.issue : await gitlab.createIssue(hub, {
-    title: event.summary.slice(0, 255), description: body, labels: label ? [label] : [],
-  });
-  const session = await orchestrator.repo.getOrCreateSession(hub, issue.iid, issue.title ?? event.summary);
+  let sourceKey = options?.reuseActiveIssue ? `${event.kind}:${event.project.id}:${event.ref ?? ''}:${label ?? ''}` : undefined;
+  if (sourceKey && sourceKey.length > 255) sourceKey = createHash('sha256').update(sourceKey).digest('hex');
+  const create = async () => {
+    const issue = event.project.id === hub && event.issue ? event.issue : await gitlab.createIssue(hub, {
+      title: event.summary.slice(0, 255), description: body, labels: label ? [label] : [],
+    });
+    return { iid: issue.iid, title: issue.title ?? event.summary };
+  };
+  const session = sourceKey ? await orchestrator.repo.getOrCreateActiveIssue(hub, sourceKey, create)
+    : await create().then(issue => orchestrator.repo.getOrCreateSession(hub, issue.iid, issue.title));
   if (session.status === 'DONE') return;
-  await orchestrator.repo.enqueueSessionInbox({
+  const added = await orchestrator.repo.enqueueSessionInbox({
     sessionId: session.id, eventId: event.eventId, sourceKind: event.kind,
     senderId: event.actor?.id, senderUsername: event.actor?.username, content: body,
   });
-  try {
-    await orchestrator.wakeSession(session, 'inbox');
-  } catch (error) {
-    logError('event-policy', error);
-    if (!(error instanceof SessionBusy)) throw error;
-  }
+  if (added) await orchestrator.wakeQueuedIssue(session, options?.debounceSeconds);
 }

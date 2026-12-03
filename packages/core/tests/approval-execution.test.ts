@@ -32,7 +32,7 @@ async function fixture(mode: 'handoff' | 'resume', profile?: TurnProfileResolver
   const members = [{ id: 7, username: 'owner' }, { id: 12, username: 'former' }, { id: 15, username: 'service', bot: true }];
   const gateway: InteractionGateway = new InteractionGateway(config, repo, { onEvent(event) { events.push(event); } }, {
     gitlab: { findHumanUser: async name => members.find(m => m.username === name), isBotUser: () => false },
-    sessionVote: (s, intent, row) => app.voteOnApproval(s, intent, row), mrVote: async () => { throw Error('Unexpected MR vote'); },
+    sessionVote: (s, intent, row) => app.voteOnApproval(s, intent, row),
   });
   onTestFinished(async () => {
     await gateway.drain();

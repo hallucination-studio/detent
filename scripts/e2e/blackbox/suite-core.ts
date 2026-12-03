@@ -127,22 +127,10 @@ export async function C4(h: Driver) {
   await h.topology();
   const stable = '1.36.0', tag = '1.37.0';
   await h.gl.seedTag(web.id, stable, await h.gl.headSha(web.id));
-  const workflow = 'workflows/mr/global.json';
-  const original = await h.gl.getFile(hub, workflow);
-  const policy = JSON.parse(original);
-  policy.enabled = true;
-  policy.gitlab_ci = 'if_present';
-  policy.approval_mode = 'auto';
-  policy.ocr.enabled = true;
-  policy.merge = { squash: true, remove_source_branch: true, rewrite_description: true };
-  await h.gl.upsertFile(hub, workflow, JSON.stringify(policy), 'Enable OCR and squash integration');
   await h.gl.upsertFile(web.id, 'VERSION', tag + '\n', 'Release application version', 'feat/version', 'main', 'dev');
   await h.gl.upsertFile(web.id, 'README.md', '# Demo API ' + tag + '\n', 'Document the release', 'feat/version', undefined, 'dev');
-  const integrated = await h.autoMerged(await h.gl.openMr(web.id, 'feat/version', 'Update application version'), 'PASSED');
-  const sha = await h.gl.headSha(web.id);
-  assert.equal(sha, integrated.merge_commit_sha || integrated.squash_commit_sha);
+  const sha = await h.merge(await h.gl.openMr(web.id, 'feat/version', 'Update application version'));
   assert.equal((await h.gl.getFile(web.id, 'VERSION', sha)).trim(), tag);
-  await h.gl.upsertFile(hub, workflow, original, 'Restore standard integration policy');
   const iid = await h.open('发布 demo-api 并晋级生产', '请把 ' + web.path_with_namespace + ' 刚合并的提交 ' + sha +
     ' 定版为 1.37.0，创建 GitLab Release。镜像已就绪，请先发布到 pre，验收通过后晋级生产。', 'delivery::release');
   await h.plan(iid);
@@ -204,9 +192,9 @@ export async function C5(h: Driver) {
   const noHooks = async () => assert.deepEqual(await h.gl.hooks(p.id), []);
   await noHooks();
   const iid = await h.open('接入多产品开发仓', '请帮忙接入 ' + p.path_with_namespace +
-    '。我们按产品线集成，请先看看仓库有哪些分支，再找我确认策略。', 'agent::onboarding');
+    '。请先列出产品分支，再让我选择安装 Webhook 或仅查看检查结果。', 'agent::onboarding');
   const discovery = await h.note(iid, 'observed both product branches', n => products.every(b => n.body.includes(b)));
-  const question = await h.note(iid, 'numbered strategy confirmation card', n =>
+  const question = await h.note(iid, 'numbered onboarding confirmation card', n =>
     n.id >= discovery.id && n.body.startsWith('### 💬 需要你的确认'));
   const visible = report(question);
   assert.match(visible, /^1\. \*\*.+?\*\*[^\n]*\S/m);
@@ -215,7 +203,7 @@ export async function C5(h: Driver) {
   assert.match(visible, /回复.*按推荐方案.*选项编号/);
   assert.doesNotMatch(visible, /target_branches|approval_mode|gitlab_ci|\bsteps\b/);
   await noHooks();
-  await h.say(iid, '确认。功能分支进入 product-a 或 product-b 时自动评审、压成一个提交合并并删除源分支。main 和来自 release/* 的合并请求均不参与。请把策略提交 Hub MR 给我审阅。', 'sre');
+  await h.say(iid, '确认安装本仓的 Webhook，请提交接入方案。', 'sre');
   const plan = await h.card(iid, '实施方案审批', question.id);
   await noHooks();
   await h.vote(iid, plan, 'sre');
@@ -224,26 +212,4 @@ export async function C5(h: Driver) {
   await h.vote(iid, install, 'sre');
   const hook = await h.hook(p.id);
   assert.ok(hook.merge_requests_events && hook.note_events);
-  const hubMr = await h.mr(await h.gl.project(h.gl.hubProjectPath), iid);
-  const path = 'workflows/mr/projects/' + p.path_with_namespace + '.json';
-  const config = JSON.parse(await h.gl.getFile(h.ctx.hub, path, hubMr.sha));
-  assert.deepEqual(config.target_branches.toSorted(), products);
-  assert.ok(config.exclude_source_branches.includes('release/*') && config.ocr.enabled);
-  await h.merge(hubMr);
-  const opened: Mr[] = [];
-  for (const [source, target] of [['feat/skip', 'main'], ['release/rc', 'product-a'], ['feat/driver', 'product-a']]) {
-    await h.gl.upsertFile(p.id, 'driver.txt', source + '\n', 'Record driver revision', source, target, 'dev');
-    if (source === 'feat/driver') await h.gl.upsertFile(p.id, 'README.md', '# Driver revision\n', 'Document the feature', source, undefined, 'dev');
-    opened.push(await h.gl.openMr(p.id, source, 'Integrate driver update', { target }));
-  }
-  await h.wait('all branch-rule MR open events delivered', async () => {
-    const events = await h.gl.deliveredEvents(p.id, hook.id);
-    return opened.every(m => events.some(e => e.object_kind === 'merge_request' && e.object_attributes.iid === m.iid && e.object_attributes.action === 'open'));
-  });
-  await h.autoMerged(opened[2], 'PASSED');
-  assert.equal((await h.gl.getFile(p.id, 'driver.txt', 'product-a')).trim(), 'feat/driver');
-  for (const mr of opened.slice(0, 2)) {
-    assert.equal((await h.gl.getMr(p.id, mr.iid)).state, 'opened');
-    assert.ok(!(await h.gl.listMrNotes(p.id, mr.iid)).some(botNote), 'Unexpected workflow on excluded MR !' + mr.iid);
-  }
 }

@@ -115,7 +115,12 @@ export class TurnPermissions {
       if (result) return result;
     }
     const { title, displayName, description, decisionReason } = options;
-    call.grant = await this.turn.gate.requestApproval(name, call.input, { title, displayName, description, decisionReason }, call.remoteToolName);
+    // AskUserQuestion rejects extra top-level fields in the CLI. Carry Detent recipients through its source metadata.
+    const source = name === 'AskUserQuestion' && (call.input.metadata as { source?: unknown } | undefined)?.source;
+    const recipients = typeof source === 'string' && source.startsWith('recipient:') ? source.slice('recipient:'.length).split(',') : undefined;
+    call.grant = await this.turn.gate.requestApproval(name, recipients ? { ...call.input, recipient: recipients } : call.input,
+      { title, displayName, description, decisionReason }, call.remoteToolName);
+    if (recipients && call.grant.behavior === 'allow') return { ...call.grant, updatedInput: { ...raw, answers: call.grant.updatedInput.answers } };
     return call.grant;
   };
   takeGrant(id: string | undefined, name: string, input: Args) {

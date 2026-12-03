@@ -2,7 +2,7 @@ import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } f
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { composeOcrRules, loadHubGlobalOcrRules, loadHubProjectOcrRules, OcrRuleFileSchema, readRepoOcrRules, runOcrReview } from '../src/workflows/ocr-runner.js';
+import { composeOcrRules, loadHubGlobalOcrRules, loadHubProjectOcrRules, matchGlob, OcrRuleFileSchema, readRepoOcrRules, runOcrReview } from '../src/workflows/ocr-runner.js';
 
 let root: string, repoDir: string, scratchDir: string;
 beforeEach(async () => {
@@ -22,6 +22,15 @@ function review() {
 }
 
 describe('OCR rules', () => {
+  it('matches whole paths with segment stars, recursive directories and literal regexp punctuation', () => {
+    expect(matchGlob('release/*', 'release/1/patch')).toBe(false);
+    expect(matchGlob('v1.0+/*', 'v1X00/x')).toBe(false);
+    expect(matchGlob('**/*.{test,spec}.ts', 'test/a.spec.ts')).toBe(true);
+    expect(matchGlob('src/**/a.ts', 'src/a.ts')).toBe(true);
+    expect(matchGlob('src/**/a.ts', 'src/b/c/a.ts')).toBe(true);
+    expect(matchGlob('a*'.repeat(100) + 'z', 'a'.repeat(200))).toBe(false);
+  });
+
   it('combines every matching rule in layer order and takes the union of both exclusion spellings', async () => {
     const files: Record<string, object> = {
       'workflows/ocr/global-rule.json': { rules: [{ path: '**/*.ts', rule: 'Global' }], exclude: ['build/**'] },
@@ -41,7 +50,7 @@ describe('OCR rules', () => {
       changedFiles: ['src/main.ts', 'src/docs.md', 'README', 'src/main.ts'], repoRules: await readRepoOcrRules(repoDir),
       hubGlobal: await loadHubGlobalOcrRules(hub, 3, 'main'),
       hubProject: await loadHubProjectOcrRules(hub, 3, 'main', 'org/sub/repo', {
-        projectRules: [{ path: 'src/*.ts', rule: 'Inline' }], projectExcludes: ['generated/**'],
+        rules: [{ path: 'src/*.ts', rule: 'Inline' }], excludes: ['generated/**'],
       }),
     });
     expect(doc).toEqual({ excludes: ['build/**', 'out/**', 'vendor/**', 'generated/**'], rules: [

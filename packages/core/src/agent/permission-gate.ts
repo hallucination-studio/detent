@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { matchGlob } from '../workflows/mr-workflows.js';
+import { matchGlob } from '../workflows/ocr-runner.js';
 import path from 'node:path';
 import { localDevCommands, requiresShellApproval } from './shell-permissions.js';
 import { isDeepStrictEqual } from 'node:util';

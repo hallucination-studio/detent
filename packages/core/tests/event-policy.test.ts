@@ -4,7 +4,7 @@ import { loadConfig } from '../src/config.js';
 import { MySqlDetentRepository } from '../src/db/repository.js';
 import * as mysql from '../src/db/mysql.js';
 import { GitLabClient } from '../src/gitlab/client.js';
-import { normalizeGitLabEvent } from '../src/gitlab/webhook.js';
+import { createWebhookApp, normalizeGitLabEvent } from '../src/gitlab/webhook.js';
 import { SessionOrchestrator } from '../src/orchestrator/session-orchestrator.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 import { matchHubEvent, evaluateEventPolicy, loadHubEventPolicy } from '../src/router/event-policy.js';
@@ -197,4 +197,80 @@ it('creates a Hub Issue for a run action and enters the normal Issue turn path',
   await match.handle(orchestrator);
   expect(await repo.getSessionByIssue(1, 17)).toMatchObject({ permissionMode: 'default', status: 'IDLE' });
   expect(profile).toHaveBeenCalledWith(expect.objectContaining({ purpose: 'turn', session: expect.objectContaining({ hubIssueIid: 17 }) }));
+});
+
+it('coalesces push deliveries durably, caps a burst, and recovers pending work after drain', async () => {
+  const config = loadConfig({ GITLAB_WEBHOOK_SECRET: 'hook' });
+  let issues = 0;
+  const gitlab = new GitLabClient(config, async url => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/user')) return Response.json(bot);
+    if (path.includes('/repository/files/')) return Response.json({ content: Buffer.from(JSON.stringify({
+      version: 1, rules: [{ event: 'push', action: 'run', reuseActiveIssue: true, debounceSeconds: 10, hubIssueLabel: 'review' }],
+    })).toString('base64') });
+    if (path.endsWith('/projects/7/members/all/12')) return Response.json({ access_level: 30 });
+    if (path.endsWith('/issues')) return Response.json({ iid: ++issues, title: 'Review' });
+    return Response.json({ id: 1 });
+  });
+  await gitlab.initBotIdentity();
+  const repo = new InMemoryDetentRepository();
+  const runs: number[] = [];
+  const worker = new SessionOrchestrator(config, repo, gitlab, { run: vi.fn() }, {
+    resolveTurnProfile: ({ session }) => { runs.push(session.hubIssueIid); return { blockedMessage: 'Requires human review' }; },
+  });
+  const app = createWebhookApp<ReturnType<typeof matchHubEvent>>(config, gitlab, async (_id, item) => {
+    if ('handle' in item) await item.handle(worker);
+  }, undefined, event => matchHubEvent(gitlab, config, event));
+  await app.ready();
+  const push = (sha: string, extra: object = {}) => app.inject({ method: 'POST', url: '/webhooks/gitlab',
+    headers: { 'x-gitlab-token': 'hook' }, payload: { object_kind: 'push', project_id: 7, ref: 'refs/heads/main',
+      user_id: 12, checkout_sha: sha, after: sha, ...extra } });
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  try {
+    await push('0'.repeat(40), { checkout_sha: null });
+    await push('missing-ref', { ref: '' });
+    await push('bot-commit', { user_id: bot.id });
+    expect(issues).toBe(0);
+    await Promise.all([push('one'), push('two')]);
+    const [first] = await repo.listSessionsWithPendingInbox();
+    expect(first).toMatchObject({ hubIssueIid: 1, sourceKey: 'push:7:main:review' });
+    for (const sha of ['three', 'four', 'five']) {
+      await vi.advanceTimersByTimeAsync(9000);
+      await push(sha);
+    }
+    await worker.wakeSession(first, 'inbox'); // A local watchdog scan during the debounce window.
+    await vi.advanceTimersByTimeAsync(2999);
+    expect(runs).toEqual([]);
+    await vi.advanceTimersByTimeAsync(1);
+    await worker.drain();
+    expect(runs).toEqual([1]);
+    expect(await repo.listSessionsWithPendingInbox()).toEqual([]);
+
+    await repo.updateSessionState(first.id, { status: 'DONE' });
+    await push('six');
+    await push('six');
+    await push('seven');
+    await push('eight', { ref: 'refs/heads/other' });
+    await worker.drain();
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(runs).toEqual([1]);
+    expect(issues).toBe(3);
+    const next = (await repo.findActiveIssueBySourceKey('push:7:main:review'))!;
+    expect((await repo.drainSessionInbox(next.id)).map(row => row.content)).toEqual(['push · 7 · main · six', 'push · 7 · main · seven']);
+    const other = (await repo.findActiveIssueBySourceKey('push:7:other:review'))!;
+    await worker.wakeSession(other, 'inbox');
+    expect(runs).toEqual([1, 3]);
+    await push('nine');
+    await vi.advanceTimersByTimeAsync(5000);
+    await push('ten');
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(runs).toEqual([1, 3]);
+    await vi.advanceTimersByTimeAsync(1);
+    await worker.drain();
+    expect(runs).toEqual([1, 3, 2]);
+  } finally {
+    await worker.drain();
+    vi.useRealTimers();
+    await app.close();
+  }
 });

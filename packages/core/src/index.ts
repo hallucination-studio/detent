@@ -6,18 +6,14 @@ export {
   type HubUser, type HubUsersDirectory, type HubUsersDocument, type ResolvedUserRefs,
 } from './workflows/hub-users.js';
 export {
-  hasUnsafeMergePaths, DEFAULT_MR_WORKFLOW, loadMrWorkflow, matchGlob, shouldRunMrWorkflow,
-  type MrWorkflowConfig, type MrWorkflowStep, type OcrRuleEntry, type OcrSeverity,
-} from './workflows/mr-workflows.js';
-export {
-  composeOcrRules, loadHubGlobalOcrRules, loadHubProjectOcrRules, readRepoOcrRules, runOcrReview,
+  matchGlob, composeOcrRules, loadHubGlobalOcrRules, loadHubProjectOcrRules, readRepoOcrRules, runOcrReview,
 } from './workflows/ocr-runner.js';
 export { createDetentApp } from './app.js';
 export type { AgentRunner, TurnInput, TodoItem, SubagentUpdate } from './agent/runner.js';
 export { ColdHold, ToolDenied, type PermissionDecision } from './agent/permission-gate.js';
 export { ToolTrace } from './agent/tool-trace.js';
 export { formatInboxMessages } from './orchestrator/turn-runtime.js';
-export { hubGovernancePaths } from './workspace/hub-paths.js';
+export { hasUnsafeMergePaths, hubGovernancePaths } from './workspace/hub-paths.js';
 export { defineExtensionTool } from './extensions.js';
 export {
   loadMcpCapabilitiesFile, mcpToolPolicy, resolveMcpTool, type McpServerSpec,

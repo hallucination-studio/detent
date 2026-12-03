@@ -42,6 +42,7 @@ export async function setup(draft = true) {
     getTag: mockFn(), listTags: mockFn(), getPipeline: mockFn(), listProjectHooks: mockFn(), getBotIdentity: () => bot, isBotUser: (id?: number, name?: string) => id === bot.id || name === bot.username,
     hasApprovalPermission: vi.fn(async (_project: number, id: number, _level?: number) => id === user.id),
     getMergeRequest: vi.fn(async () => mr), listOpenMergeRequestsByBranch: mockFn().mockResolvedValue([mr]),
+    listOpenMergeRequests: mockFn(), updateMergeRequest: mockFn(), mergeMergeRequest: mockFn(),
     listMergeRequestDiffs: mockFn().mockResolvedValue([{ old_path: 'a', new_path: 'a', diff: 'test-secret' + '改'.repeat(40000) }]),
     listMergeRequestDiscussions: mockFn().mockResolvedValue([{ id: 'thread-a', notes: [{ id: 12, body: 'review test-secret',
       type: 'DiffNote', author: user, system: false, resolvable: true, resolved: false, position: { new_path: 'tracked', new_line: 7 } }] }]),
@@ -55,13 +56,14 @@ export async function setup(draft = true) {
   const watchEngine: WatchEngine = new WatchEngine({ config, repo, gitlab,
     wakeQueuedIssue: session => issueWorker.wakeQueuedIssue(session),
     wakeMrSession: (session, reason) => worker.wakeSession(session, reason) });
-  const issueWorker = new SessionOrchestrator(config, repo, gitlab, { run: runIssue }, {}, watchEngine);
+  const issueWorker: SessionOrchestrator = new SessionOrchestrator(config, repo, gitlab, { run: runIssue }, {}, watchEngine, undefined,
+    (mr, speaker) => worker.handleMrCreated(mr, speaker));
   const decide = mockFn().mockResolvedValue({ action: { type: 'choice', choice: 'run' },
     risk_class: { type: 'choice', choice: 'safe_reversible' }, safe_to_auto_approve: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 1 } });
   const onEvent = mockFn();
-  const worker = new MergeRequestOrchestrator(config, repo, gitlab, { run }, { decision: { provider: 'custom', threshold: 0.9, decide }, gateway: new InteractionGateway(config, repo, { onEvent }),
+  const worker = new MergeRequestOrchestrator(config, repo, gitlab, { run }, { decision: { provider: 'custom', threshold: 0.9, decide }, gateway: new InteractionGateway(config, repo, { onEvent }, { gitlab }),
     watchEngine,
-    runHubEvent: (event, body, label) => runHubEvent(gitlab, config, event, body, issueWorker, label) });
+    runHubEvent: (event, body, label, options) => runHubEvent(gitlab, config, event, body, issueWorker, label, options) });
   const report = vi.fn();
   const queue = new WebhookQueue((event, id) => dispatchWebhook(issueWorker, event, id, worker), report);
   const app = createWebhookApp(config, gitlab, (id, event) => queue.submit(id, event), undefined, undefined, watchEngine);

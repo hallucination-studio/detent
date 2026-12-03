@@ -121,6 +121,7 @@ it('deduplicates bot CI, checks live SHA and ownership, escalates to both resour
   await send(pipeline(2));
   expect(run).toHaveBeenCalledOnce();
   expect(await session()).toMatchObject({ status: 'IDLE', autoFixAttempts: 1, lastFailedPipelineId: 2 });
+  await send(note('/approve')); // A vote without a pending card must not replenish the repair budget.
   await send(pipeline(3));
   await send(pipeline(3));
   expect(run).toHaveBeenCalledOnce();
@@ -217,10 +218,12 @@ it.each([true, false])('binds MR emoji decisions to the note and resumes with it
 });
 
 it('accepts an authorized plain-text MR answer to the pending question and resumes in the discussion', async () => {
-  const { gitlab, repo, run, send, session } = await setup();
+  const { gitlab, repo, run, send, session, onEvent } = await setup();
+  gitlab.getRepositoryFile.mockImplementation(async (project, file, ref) => project === 1 && ref === 'main' && file === 'users.json'
+    ? JSON.stringify({ version: 1, users: [{ id: 'committer', gitlab: { username: 'alice' } }] }) : null);
   const questions = [{ question: 'Target branch?' }];
   run.mockImplementationOnce(async turn => {
-    await turn.gate.canUseTool('AskUserQuestion', { questions });
+    await turn.gate.canUseTool('AskUserQuestion', { questions, recipient: ['@Alice', 'alice', 'user:owner', 'group:qa', 'role:reviewer'] });
     return 'question';
   }).mockImplementationOnce(async turn => {
     expect(turn.prompt).toContain('审批说明：main');
@@ -233,6 +236,9 @@ it('accepts an authorized plain-text MR answer to the pending question and resum
   await send(opened);
   const s = await session();
   const pending = (await repo.getLatestPendingApproval(s.id))!;
+  expect(onEvent.mock.calls.find(([e]) => e.type === 'interaction.opened')?.[0].spec.recipientRefs)
+    .toEqual(['user:committer', 'user:owner', 'group:qa', 'role:reviewer']);
+  expect(gitlab.createMergeRequestNote).toHaveBeenCalledWith(2, 1, expect.stringContaining('@Alice'));
   await send(note('/status', { discussion_id: 'answer' }));
   expect(gitlab.createMergeRequestDiscussionNote).toHaveBeenCalledWith(2, 1, 'answer', expect.stringContaining('💬 **等待你的确认**'));
   await send(note('main', { discussion_id: 'answer' }));
@@ -414,17 +420,34 @@ it('omits the takeover footer on the first working note of a linked Hub MR', asy
   expect(gitlab.updateMergeRequestNote).toHaveBeenLastCalledWith(2, 1, expect.any(Number), 'fixed');
 });
 
-it('routes a failed pipeline on an unassigned active workflow to the existing bounded CI repair turn', async () => {
-  const { mr, repo, run, send, session } = await setup(false);
-  mr.assignees = [];
-  const workflow = await repo.upsertMrWorkflowRun({ targetProjectId: 2, mrIid: 1, headSha: mr.sha, autoMergeOverride: 'enabled' });
-  await repo.updateMrWorkflowRun(workflow.id, { status: 'READY' });
-  await send(pipeline(42));
-  await send(pipeline(42));
+it('starts a linked Bot-assigned MR once from the creating Issue turn and leaves human assignments alone', async () => {
+  const { mr, repo, gitlab, issueWorker, runIssue, run, worker } = await setup(false);
+  Object.assign(mr, { has_conflicts: false, changes_count: '1' });
+  mr.head_pipeline.status = 'success';
+  gitlab.mergeMergeRequest.mockResolvedValue({ state: 'merged', sha: mr.sha });
+  const issue = await repo.getOrCreateSession(1, 25, 'Prepare changes');
+  gitlab.createMergeRequest.mockImplementation(async (_project, input) => ({ ...mr,
+    iid: input.assignee_ids.includes(bot.id) ? 1 : 2, assignees: input.assignee_ids.map((id: number) => ({ id })) }));
+  runIssue.mockImplementationOnce(async turn => {
+    const create = (ids?: number[]) => turn.gate.invokeExtension('mcp__detent__detent_create_mr', {
+      project: 2, title: mr.title, description: '', source_branch: 'feature', target_branch: 'main', assignee_ids: ids,
+    });
+    await create([user.id]);
+    await create();
+    await create(); // GitLab can return the same open MR on retry.
+    return 'Linked';
+  });
+  run.mockImplementationOnce(async turn => {
+    await turn.gate.invokeExtension('mcp__detent__detent_merge_mr', {});
+    return 'Merged';
+  });
+  await issueWorker.deliverSystemEvent(issue.id, 'create', 'Prepare MRs', { senderId: user.id, sender: user.username });
+  await worker.drain();
+  expect((await repo.listSessionMergeRequests(issue.id)).map(m => m.mrIid).sort()).toEqual([1, 2]);
+  expect(await repo.getSessionByMr(2, 2)).toBeNull();
+  const merged = (await repo.getSessionByMr(2, 1))!;
+  expect(merged).toMatchObject({ sessionKind: 'mr', status: 'DONE' });
+  expect(await repo.listActiveWorktrees(merged.id)).toEqual([]);
   expect(run).toHaveBeenCalledOnce();
-  expect(run.mock.calls[0][0].systemPrompt).toMatch(/CI.*业务逻辑.*作者/);
-  expect((await session()).autoFixAttempts).toBe(1);
-  await repo.updateMrWorkflowRun(workflow.id, { autoMergeOverride: 'disabled' });
-  await send(pipeline(43));
-  expect(run).toHaveBeenCalledOnce();
+  expect(gitlab.updateMergeRequestNote).toHaveBeenCalledWith(2, 1, expect.any(Number), 'Merged');
 });

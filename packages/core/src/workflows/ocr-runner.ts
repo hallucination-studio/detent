@@ -4,10 +4,61 @@ import path from 'node:path';
 import { z } from 'zod';
 import type { GitLabClient } from '../gitlab/client.js';
 import { logError, redactGitUrl } from '../gitlab/redact.js';
-import {
-  DEFAULT_MR_WORKFLOW, hubProjectFile, matchGlob, OcrRuleEntrySchema, OcrSeveritySchema,
-  type MrWorkflowConfig, type OcrRuleEntry, type OcrSeverity,
-} from './mr-workflows.js';
+import { isHubPathSegment } from '../workspace/hub-paths.js';
+
+export const OcrSeveritySchema = z.enum(['critical', 'high', 'medium', 'low']);
+type OcrSeverity = z.infer<typeof OcrSeveritySchema>;
+const OcrRuleEntrySchema = z.object({
+  path: z.string().min(1), rule: z.string(), merge_system_rule: z.boolean().optional(),
+});
+type OcrRuleEntry = z.infer<typeof OcrRuleEntrySchema>;
+
+function hubProjectFile(directory: string, projectPath: string) {
+  if (!projectPath.split('/').every(isHubPathSegment)) throw new Error('Invalid Hub project path');
+  return directory + '/' + projectPath + '.json';
+}
+
+function consumeStar(offsets: Set<number>, end: number) {
+  for (let i = 0; i < end; i++) if (offsets.has(i)) offsets.add(i + 1);
+}
+
+// Track reachable offsets instead of backtracking. A star consumes the rest of a segment
+// from any reachable offset. Literal brace alternatives cover patterns like *.{test,spec}.ts.
+function matchSegment(pattern: string, value: string) {
+  if (!pattern.includes('*') && !pattern.includes('{')) return pattern === value;
+  let offsets = new Set([0]);
+  for (const [token] of pattern.matchAll(/\*+|\{[^{}*]+\}|[^*{]+|\{/g)) {
+    if (token.startsWith('*')) {
+      consumeStar(offsets, value.length);
+    } else {
+      const choices = token.startsWith('{') && token.endsWith('}') && token.includes(',')
+        ? token.slice(1, -1).split(',') : [token];
+      const next = new Set<number>();
+      for (const offset of offsets) for (const literal of choices) {
+        if (value.startsWith(literal, offset)) next.add(offset + literal.length);
+      }
+      if (!next.size) return false;
+      offsets = next;
+    }
+  }
+  return offsets.has(value.length);
+}
+
+export function matchGlob(pattern: string, value: string): boolean {
+  const parts = value.split('/');
+  let reachable = new Set([0]);
+  for (const segment of pattern.split('/')) {
+    if (segment === '**') {
+      consumeStar(reachable, parts.length);
+    } else {
+      const next = new Set<number>();
+      for (const i of reachable) if (i < parts.length && matchSegment(segment, parts[i])) next.add(i + 1);
+      if (!next.size) return false;
+      reachable = next;
+    }
+  }
+  return reachable.has(parts.length);
+}
 
 const globs = z.array(z.string().min(1));
 export const OcrRuleFileSchema = z.object({
@@ -30,13 +81,13 @@ export function loadHubGlobalOcrRules(gitlab: Hub, hubProjectId: number, ref: st
 }
 
 export async function loadHubProjectOcrRules(gitlab: Hub, hubProjectId: number, ref: string, targetProjectPath: string,
-  inline?: Pick<MrWorkflowConfig['ocr'], 'projectRules' | 'projectExcludes'>): Promise<RuleFile | null> {
+  inline?: { rules: OcrRuleEntry[]; excludes: string[] }): Promise<RuleFile | null> {
   const file = hubProjectFile('workflows/ocr/projects', targetProjectPath);
   const rules = await loadHubRules(gitlab, hubProjectId, ref, file);
   if (!inline) return rules;
   return {
-    rules: [...(rules?.rules ?? []), ...inline.projectRules],
-    excludes: [...(rules?.exclude ?? []), ...(rules?.excludes ?? []), ...inline.projectExcludes],
+    rules: [...(rules?.rules ?? []), ...inline.rules],
+    excludes: [...(rules?.exclude ?? []), ...(rules?.excludes ?? []), ...inline.excludes],
   };
 }
 
@@ -114,7 +165,7 @@ const envelope = z.object({
 
 type ReviewParams = {
   scratchDir: string; repoDir: string; baseRef: string; headRef: string; rules: OcrRuleEntry[]; excludes?: string[];
-  blockingSeverities?: readonly OcrSeverity[]; effort?: MrWorkflowConfig['ocr']['effort']; timeoutMinutes?: number;
+  blockingSeverities?: readonly OcrSeverity[]; effort?: 'low' | 'medium' | 'high'; timeoutMinutes?: number;
   llmConfig?: { provider?: string; model?: string; apiKey?: string; baseUrl?: string };
   secrets?: readonly string[]; ocrCommand?: string; timeoutMs?: number; signal?: AbortSignal; exec?: Exec;
 };
@@ -202,7 +253,7 @@ export async function runOcrReview(params: ReviewParams) {
       }
       signal.throwIfAborted();
       const result = await executeReview(params, repoDir, home, ruleFile, signal);
-      return parseReview(result, params.blockingSeverities ?? DEFAULT_MR_WORKFLOW.ocr.blockingSeverities, secrets);
+      return parseReview(result, params.blockingSeverities ?? ['critical', 'high'], secrets);
     } finally {
       // Remove the rule before releasing ownership of the home directory.
       try {

@@ -40,7 +40,8 @@ it('checks out the assigned source, registers only MR tools, resolves a real sha
     expect(decide).not.toHaveBeenCalled();
     expect(await repo.getLatestPendingApproval(t.session.id)).toBeNull();
     const allowed = ['detent_commit_and_push', 'detent_get_pipeline_status', 'detent_get_pipeline_job_log'];
-    const extensions = ['detent_get_mr_diff', 'detent_list_mr_discussions', 'detent_sync_target_branch'];
+    const extensions = ['detent_get_mr_diff', 'detent_list_mr_discussions', 'detent_sync_target_branch',
+      'detent_ocr_review', 'detent_list_open_mrs', 'detent_update_mr', 'detent_merge_mr'];
     for (const tool of ['detent_create_mr', 'detent_close_issue', 'detent_checkout_worktree', 'detent_close_worktree', 'detent_list_projects', 'detent_create_release', 'external__run'])
       expect(await t.gate.preflight('mcp__detent__' + tool, {})).toMatchObject({ behavior: 'deny' });
     const invoke = (tool: string) => t.gate.invokeExtension('mcp__detent__' + tool, {});
@@ -62,7 +63,7 @@ it('checks out the assigned source, registers only MR tools, resolves a real sha
     await writeFile(path.join(dir, 'tracked'), 'resolved');
     vi.mocked(query).mockImplementationOnce(({ options }) => (async function* () {
       const client = await turnMcpClient(options!);
-      expect(await client.list()).toEqual([...allowed, ...extensions, 'detent_watch', 'detent_unwatch']);
+      expect((await client.list()).sort()).toEqual([...allowed, ...extensions, 'detent_watch', 'detent_unwatch'].sort());
       expect(options!.tools).toContain('AskUserQuestion');
       await client.call('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'resolve conflict' });
       yield { type: 'result', session_id: t.session.agentSessionId, subtype: 'success', result: 'ok' };

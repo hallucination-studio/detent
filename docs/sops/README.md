@@ -111,7 +111,7 @@ Before changing any TypeScript code, check which tier your change belongs to:
 ```mermaid
 flowchart LR
     T1["Tier 1: Hub Repository Files\n(Zero Restart, Instant on Next Turn)\n• users.json & workflows/\n• AGENTS.md\n• skills/<name>/SKILL.md\n• capabilities.json & events.json\n• .gitlab/issue_templates/*.md"]
-    T2["Tier 2: Service Environment\n(Pod Restart Only)\n• DETENT_SECRET_* vault\n• OCR_* (optional override)\n• JEV_PROVIDER (System One)\n• WATCHDOG_* / MR_MAX_AUTO_FIX_*"]
+    T2["Tier 2: Service Environment\n(Pod Restart Only)\n• DETENT_SECRET_* vault\n• JEV_PROVIDER (System One)\n• WATCHDOG_* / MR_MAX_AUTO_FIX_*"]
     T3["Tier 3: TypeScript Extensions\n(Custom Build)\n• DetentCapabilityPack\n• TurnProfileResolver\n• WebhookExtension\n• onInitSchema / onReady"]
 
     T1 -->|"Need new secret\nor global limit"| T2
@@ -128,7 +128,7 @@ flowchart LR
 | Customize Ansible/Helm layout, lint commands, or host selection strategy | Hub `skills/ansible-conventions/SKILL.md` or `skills/helm-conventions/SKILL.md` | No |
 | Plug in an internal tool (Harbor, Jira, ArgoCD, PagerDuty) | Hub `capabilities.json` (`type: "mcp"`, `http` or `sse`) + `DETENT_SECRET_*` | Only when adding a new `DETENT_SECRET_*` |
 | Change CI auto-fix / failure alert routing rules | Hub `events.json` | No |
-| Customize MR auto-merge branches, approval level, steps, or OCR rules | Hub `workflows/mr/global.json`, `workflows/mr/projects/<path>.json`, `workflows/ocr/global-rule.json` | No |
+| Customize OCR review rules | Hub `workflows/ocr/global-rule.json`, `workflows/ocr/projects/<path>.json` | No |
 | Control who can approve production tools when no env `owner` is set | Hub `users.json` (`roles: ["prod_approver"]`) / fallback env `DELIVERY_PROD_MIN_ACCESS_LEVEL` | No (Hub edit) |
 | Control automatic closure | Issue assignee or application `TurnProfile.closePolicy` | No for assignment |
 

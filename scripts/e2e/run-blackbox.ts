@@ -202,7 +202,7 @@ async function seed(gl: ReturnType<typeof liveGitLab>, id: number, name: string)
 async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
   const stack = loadStackState();
   const file = parseEnv(await readFile(join(root, '.env'), 'utf8'));
-  const models = Object.fromEntries(Object.entries(file).filter(([k, v]) => /^(AGENT_|JEV_|OCR_)/.test(k) && v));
+  const models = Object.fromEntries(Object.entries(file).filter(([k, v]) => /^(AGENT_|JEV_|OCR_API_KEY$)/.test(k) && v));
   assert.ok(models.AGENT_API_KEY, 'Missing AGENT_API_KEY in .env');
   if (['S3', 'AUTO3', 'AUTO4'].includes(test.id)) assert.ok(['bailian', 'typesafe', 'custom'].includes(models.JEV_PROVIDER ?? ''), test.id + ' requires a real Jev provider');
   const timeout = Number(process.env.E2E_PHASE_TIMEOUT_MS ?? 240000);
@@ -291,7 +291,7 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
     await gl.upsertFile(hub, 'users.json', JSON.stringify(users), 'Configure platform approval owners');
     await gl.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Import service configuration');
     if (['C3', 'R1'].includes(test.id)) await seed(gl, ansible.id, 'ansible-infra');
-    if (['C4', 'R2', 'S1', 'S2'].includes(test.id)) await seed(gl, helm.id, 'helm-charts');
+    if (['C4', 'R2', 'S1'].includes(test.id)) await seed(gl, helm.id, 'helm-charts');
     if (!image) {
       const caps = JSON.parse(await gl.getFile(hub, 'capabilities.json'));
       caps.jumpserver.base_url = stack.jumpserverUrl;

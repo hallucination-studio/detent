@@ -10,10 +10,12 @@ import { EphemeralSandbox, git, type TurnSandbox } from './ephemeral-sandbox.js'
 
 const name = z.string().trim().min(1).max(255);
 const project = z.union([z.number().int().positive(), name]);
+export type OnMrCreated = (mr: Pick<LiveMr, 'target_project_id' | 'iid' | 'title'>,
+  speaker?: { id?: number; username?: string }) => Promise<void>;
 export function createWorkspaceTools(
   host: EphemeralSandbox, sandbox: TurnSandbox, sessionId: string, readonly = false,
-  lockedWorktree?: Pick<SessionWorktreeRow, 'directoryName' | 'branchName'>, mr?: LiveMr,
-  canBotMergeMr?: TurnProfile['canBotMergeMr'],
+  { lockedWorktree, mr, canBotMergeMr, onMrCreated }: { lockedWorktree?: Pick<SessionWorktreeRow, 'directoryName' | 'branchName'>;
+    mr?: LiveMr; canBotMergeMr?: TurnProfile['canBotMergeMr']; onMrCreated?: OnMrCreated } = {},
 ): AnyDetentExtensionTool[] {
   const { gitlab, repo } = host;
   async function tree(name: string) {
@@ -102,6 +104,7 @@ export function createWorkspaceTools(
         target_branch: name,
         title: name,
         description: z.string().default(''),
+        assignee_ids: z.array(z.number().int().positive()).optional(),
       },
       async describeApproval(i) {
         const p = await gitlab.getProject(i.project);
@@ -126,7 +129,8 @@ export function createWorkspaceTools(
         }
         const botId = gitlab.getBotIdentity?.()?.id;
         const relative = workspacePathFilter(sandbox.workspaceRoot);
-        const created = await gitlab.createMergeRequest(p.id, { ...i, title: relative(i.title), description: relative(i.description), ...(botId && { assignee_ids: [botId] }) });
+        const assignee_ids = i.assignee_ids ?? (botId ? [botId] : undefined);
+        const created = await gitlab.createMergeRequest(p.id, { ...i, title: relative(i.title), description: relative(i.description), assignee_ids });
         const tree = (await repo.listActiveWorktrees(sessionId)).find(
           (t) => t.targetProjectId === p.id && t.branchName === created.source_branch,
         );
@@ -144,7 +148,16 @@ export function createWorkspaceTools(
           latestPipelineId: null,
           latestPipelineStatus: null,
         });
-        return { ...row, hint: '若下一步依赖此 MR 合并或关闭，请调用 detent_watch 登记监听。' };
+        let wakeWarning = '';
+        if (botId && assignee_ids?.includes(botId) && (created.assignees?.some(a => a.id === botId) ?? true)) {
+          try {
+            await onMrCreated?.({ ...created, target_project_id: p.id });
+          } catch (error) {
+            logError('mr-auto-wake', error, configuredSecrets(host.config));
+            wakeWarning = '（自动唤醒 MR 会话失败，请检查日志或手动触发）';
+          }
+        }
+        return { ...row, hint: '若下一步依赖此 MR 合并或关闭，请调用 detent_watch 登记监听。' + wakeWarning };
       }),
     }),
     defineExtensionTool({

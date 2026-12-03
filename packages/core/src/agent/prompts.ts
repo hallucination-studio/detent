@@ -54,7 +54,6 @@ export function buildMrSystemPrompt(mr: LiveMr, tree: SessionWorktreeRow, readon
     readonly && '此 Fork 只读，请在 MR 讨论串给出修改建议。',
     plan && !readonly && permissionPrompt(false, 'plan'),
     '接单后主动检查 CI、评审意见与冲突。有人请求修改时，定位原因、修复并测试，只向 MR 源分支推送。',
-    '自动合并 MR 的 CI 失败仅修复源分支上的工程、构建、环境或配置问题；若根因是业务逻辑，请报告证据并由作者手动修复。OCR 阻断项交给作者处理。',
     '普通讨论简要回答。回复说明结论、依据和待办，隐去内部工具名、沙箱路径与凭证。',
   ].filter(Boolean).join('\n');
 }

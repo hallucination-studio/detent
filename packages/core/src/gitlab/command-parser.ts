@@ -32,9 +32,8 @@ export function parseNoteIntent({
   noteBody,
   sessionStatus,
   botUsername,
-  mergeRequest = true,
   ...actor
-}: Actor & { noteBody: string; sessionStatus: SessionStatus; botUsername?: string; mergeRequest?: boolean }): ParsedUserIntent {
+}: Actor & { noteBody: string; sessionStatus: SessionStatus; botUsername?: string }): ParsedUserIntent {
   const original = noteBody.trim();
   const prefix = original.match(/^@[^\s]+(?=\s)/)?.[0];
   const body = prefix && stripBotMention(prefix, botUsername) === ''
@@ -43,12 +42,6 @@ export function parseNoteIntent({
   const mode = /^\/mode\s+(ask|auto|turbo)$/i.exec(body)?.[1].toLowerCase();
   if (mode === 'ask' || mode === 'auto' || mode === 'turbo')
     return { ...actor, type: 'MODE', approvalMode: mode };
-  if (mergeRequest) {
-    if (/^\/auto-merge$/i.test(body)) return { ...actor, type: 'AUTO_MERGE' };
-    if (/^\/auto-merge\s+(cancel|off)$/i.test(body)) return { ...actor, type: 'AUTO_MERGE_CANCEL' };
-    const waiver = /^\/waive-ocr(?:\s+([\s\S]+))?$/i.exec(body);
-    if (waiver) return { ...actor, type: 'WAIVE_OCR', comment: waiver[1] };
-  }
   const match = /^\/(approve|reject|plan|abort|reset|status)(?:\s+([\s\S]+))?$/i.exec(body);
   if (match) {
     const type = commands[match[1].toLowerCase() as keyof typeof commands];

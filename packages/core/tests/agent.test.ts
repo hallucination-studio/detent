@@ -5,7 +5,9 @@ import path from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 import { PermissionGate, ColdHold } from '../src/agent/permission-gate.js';
-import { schemas } from '../src/workspace/mcp-tools.js';
+import { GitLabClient } from '../src/gitlab/client.js';
+import { EphemeralSandbox } from '../src/workspace/ephemeral-sandbox.js';
+import { createWorkspaceTools } from '../src/workspace/mcp-tools.js';
 import { TranscriptHydrator, transcriptPath } from '../src/agent/transcript-hydrator.js';
 
 async function setup() {
@@ -64,20 +66,18 @@ it('scrubs credentials from nested transcript values before checkpoint and resum
     expect(await readFile(file, 'utf8')).toBe(record.rawJsonLine + '\n');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
-it('allows coding Bash and applies role, mode and credential checks before approval replay', async () => {
+it('allows coding Bash and applies role, mode and credential checks before applying a native grant', async () => {
   const { root, session, ctx } = await setup();
   try {
-    const input = { command: 'for f in *.ts; do echo "$f"; done' };
+    const input = { command: 'npm test' };
     session.permissionMode = 'default';
     expect(await new PermissionGate(ctx).canUseTool('Bash', input)).toMatchObject({ behavior: 'allow' });
-    const legacy = await ctx.repo.createApprovalRequest(session.id, 'TOOL_USE', 'Bash', input);
-    await ctx.repo.resolveApprovalRequest(legacy.id, 'APPROVED', 'dev');
-    const previousDecision = (await ctx.repo.getApproval(legacy.id))!;
+    const nativeGrant = { name: 'Bash', input };
     for (const profile of [{ readonly: true }, { disableBash: true }])
-      expect(await new PermissionGate({ ...ctx, previousDecision, profile }).canUseTool('Bash', input)).toMatchObject({ behavior: 'deny' });
+      expect(await new PermissionGate({ ...ctx, nativeGrant, profile }).canUseTool('Bash', input)).toMatchObject({ behavior: 'deny' });
     expect(await new PermissionGate(ctx).canUseTool('Bash', { command: 'echo ' + ctx.config.gitlabToken })).toMatchObject({ behavior: 'deny' });
     session.permissionMode = 'plan';
-    expect(await new PermissionGate({ ...ctx, previousDecision }).canUseTool('Bash', input)).toMatchObject({ behavior: 'deny' });
+    expect(await new PermissionGate({ ...ctx, nativeGrant }).canUseTool('Bash', input)).toMatchObject({ behavior: 'deny' });
     expect(ctx.checkpoint).not.toHaveBeenCalled();
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -105,7 +105,7 @@ it('checks the existing path prefix and protects workspace metadata on writes', 
       for (const file_path of ['inside/file', 'inside/new/file', 'new/sub/file', 'hardlink'])
         expect(await gate.canUseTool(tool, { file_path }), file_path).toMatchObject({ behavior: 'allow' });
     }
-    for (const file_path of ['.git/config', '.agent/settings.json', 'src/.mcp.json', 'metadata/new/file']) {
+    for (const file_path of ['.git/config', '.agent/settings.json', 'src/.mcp.json', 'sub/.claude/settings.json', 'metadata/new/file']) {
       expect(await gate.canUseTool('Write', { file_path }), file_path).toMatchObject({ behavior: 'deny' });
       expect(await gate.canUseTool('Read', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
     }
@@ -114,49 +114,41 @@ it('checks the existing path prefix and protects workspace metadata on writes', 
   }
 });
 it('routes external workspace writes to approval in coding mode', async () => {
-  const { gate, session, ctx, root } = await setup();
+  const { session, ctx, root } = await setup();
   try {
+    const host = new EphemeralSandbox(ctx.config, ctx.repo, new GitLabClient(ctx.config));
+    const extensionTools = createWorkspaceTools(host, { workspaceRoot: root, agentHome: root, rootDir: root }, session.id);
+    const gate = new PermissionGate({ ...ctx, extensionTools });
     session.permissionMode = 'plan';
     for (const name of ['detent_commit_and_push', 'detent_create_mr', 'detent_close_worktree'])
-      expect(await gate.preflight(name, {})).toMatchObject({ behavior: 'deny' });
+      expect(await gate.preflight('mcp__detent__' + name, {})).toMatchObject({ behavior: 'deny' });
 
     for (const name of ['detent_list_projects', 'detent_checkout_worktree', 'detent_get_pipeline_status', 'detent_get_pipeline_job_log'])
-      expect(await gate.preflight(name, {})).toMatchObject({ behavior: 'allow' });
+      expect(await gate.preflight('mcp__detent__' + name, {})).toMatchObject({ behavior: 'allow' });
     session.permissionMode = 'default';
-    for (const name of Object.keys(schemas))
-      expect(await gate.preflight('mcp__detent__' + name, {})).toEqual(
-        ['detent_commit_and_push', 'detent_create_mr', 'detent_merge_mr'].includes(name) ? 'ask' : { behavior: 'allow', updatedInput: {} });
+    const authorized = new PermissionGate({ ...ctx, extensionTools, speakerAuthorized: true });
+    expect(await authorized.preflight('mcp__detent__detent_create_mr', { project: 1 })).toMatchObject({ behavior: 'allow' });
+    expect(await gate.preflight('mcp__detent__detent_create_mr', { project: 1 })).toBe('manual');
     expect(await gate.preflight('detent_unknown', {})).toMatchObject({ behavior: 'deny' });
     expect(ctx.gitlab.createIssueNote).not.toHaveBeenCalled();
   } finally {
     await rm(root, { recursive: true, force: true });
   }
 });
-it.each(['APPROVED', 'REJECTED'] as const)('suspends and replays a tool approval %s', async (status) => {
-  const { repo, session, ctx, root } = await setup();
+it('consumes a Bash approval only once for the exact command and execution options', async () => {
+  const { ctx, root } = await setup();
   try {
-    session.permissionMode = 'default';
-    const tool = { name: 'release', policy: 'always_approve' as const, schema: {}, description: 'Release', execute: vi.fn() };
-    const options = { ...ctx, extensionTools: [tool] };
-    const gate = new PermissionGate(options);
-    const input = {};
-    await expect(gate.canUseTool('mcp__detent__release', input)).rejects.toBeInstanceOf(ColdHold);
-    expect(ctx.controller.signal.reason).toBeInstanceOf(ColdHold);
-    expect(ctx.checkpoint).toHaveBeenCalledOnce();
-    expect(await repo.getApprovalByNoteId(session.id, 20)).toMatchObject({
-      status: 'PENDING',
-      approvalType: 'TOOL_USE',
-    });
-    const row = (await repo.getLatestPendingApproval(session.id))!;
-    await repo.resolveApprovalRequest(row.id, status, 'dev', 'because');
-    const resumed = new PermissionGate({ ...options, controller: new AbortController(), previousDecision: (await repo.getApproval(row.id))! });
-    expect(await resumed.canUseTool('mcp__detent__release', input)).toMatchObject(
-      status === 'APPROVED' ? { behavior: 'allow' } : { behavior: 'deny', message: 'because' },
-    );
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
+    ctx.session.approvalMode = 'ask';
+    const input = { command: 'npm run build', description: 'build' };
+    const fresh = () => new PermissionGate({ ...ctx, controller: new AbortController(), nativeGrant: { name: 'Bash', input } });
+    for (const change of [{ command: 'npm test' }, { run_in_background: true }])
+      await expect(fresh().canUseTool('Bash', { ...input, ...change })).rejects.toBeInstanceOf(ColdHold);
+    const resumed = fresh();
+    expect(await resumed.canUseTool('Bash', { ...input, description: 'compile' })).toMatchObject({ behavior: 'allow' });
+    await expect(resumed.canUseTool('Bash', input)).rejects.toBeInstanceOf(ColdHold);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });
+
 it('suspends immediately and retains the pending question for another pod', async () => {
   const { repo, session, ctx, gate, root } = await setup();
   try {
@@ -164,7 +156,18 @@ it('suspends immediately and retains the pending question for another pod', asyn
       gate.canUseTool('AskUserQuestion', { questions: [{ question: 'Which branch?' }] }),
     ).rejects.toBeInstanceOf(ColdHold);
     expect(ctx.controller.signal.aborted).toBe(true);
-    expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'ASK_USER' });
+    const pending = (await repo.getLatestPendingApproval(session.id))!;
+    expect(pending).toMatchObject({ approvalType: 'ASK_USER' });
+    expect(pending.toolInput.questions).toEqual([{ question: 'Which branch?' }]);
+    const resume = () => new PermissionGate({ ...ctx, controller: new AbortController(),
+      nativeGrant: { name: pending.toolName, input: pending.toolInput, answer: 'main' } });
+    const changed = { questions: [{ question: 'Which tag?' }] };
+    await expect(resume().canUseTool(pending.toolName, changed)).rejects.toBeInstanceOf(ColdHold);
+    const resumed = resume();
+    expect(await resumed.canUseTool(pending.toolName, pending.toolInput)).toEqual({
+      behavior: 'allow', updatedInput: { ...pending.toolInput, answers: { 'Which branch?': 'main' } },
+    });
+    await expect(resumed.canUseTool(pending.toolName, pending.toolInput)).rejects.toBeInstanceOf(ColdHold);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

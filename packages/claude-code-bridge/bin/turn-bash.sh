@@ -22,13 +22,13 @@ mounts+=(--ro-bind "$workspace" "$workspace" --bind "$scratch" "$scratch")
 # Resolve the set per invocation so worktrees checked out mid-turn become writable.
 for project in "$workspace"/projects/* "$workspace"/repo; do
   [[ -f "$project/.git/index" && ! -L "$project" && ! -L "$project/.git" ]] || continue
-  [[ ! -L "$project/.agent" && ! -L "$project/.mcp.json" ]] || continue
+  [[ ! -L "$project/.agent" && ! -L "$project/.claude" && ! -L "$project/.mcp.json" ]] || continue
   # Empty directories reserve missing metadata names without adding files to git status or checkpoints.
-  for name in .agent .mcp.json; do
+  for name in .agent .claude .mcp.json; do
     [[ -e "$project/$name" ]] || command -p mkdir -p -- "$project/$name"
   done
   mounts+=(--bind "$project" "$project")
-  for name in .git .agent .mcp.json; do
+  for name in .git .agent .claude .mcp.json; do
     mounts+=(--ro-bind "$project/$name" "$project/$name")
   done
 done

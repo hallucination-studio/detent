@@ -2,11 +2,28 @@ import { mkdtemp, mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { defineExtensionTool, GitLabClient, loadConfig, SessionOrchestrator, type SandboxScope } from '../src/index.js';
+import { defineExtensionTool, GitLabClient, loadConfig, SessionOrchestrator } from '../src/index.js';
 import type { TurnInput } from '../src/agent/runner.js';
 import { EphemeralSandbox, git } from '../src/workspace/ephemeral-sandbox.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 import { bareProjects } from './bare-projects.js';
+
+it('publishes the original label failure even when the failure label update also fails', async () => {
+  const config = loadConfig({ DETENT_SECRET_API: 'private-test-token' });
+  const repo = new InMemoryDetentRepository();
+  const session = await repo.getOrCreateSession(1, 2, 'issue');
+  const gitlab = new GitLabClient(config);
+  vi.spyOn(gitlab, 'getRepositoryFile').mockResolvedValue(null);
+  const note = vi.spyOn(gitlab, 'createIssueNote').mockResolvedValue({ id: 1 });
+  vi.spyOn(gitlab, 'syncIssueStatusLabel').mockRejectedValueOnce(Error('original label error'))
+    .mockRejectedValue(Error('secondary private-test-token'));
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  onTestFinished(() => log.mockRestore());
+  await new SessionOrchestrator(config, repo, gitlab, { run: vi.fn() }).resumeSession(session.id, 'start');
+  expect(note.mock.lastCall?.[2]).toContain('original label error');
+  expect(log).toHaveBeenCalledWith('[detent:turn-error-label] secondary ***');
+  expect(await repo.getSession(session.id)).toMatchObject({ status: 'FAILED', lockedByPod: null });
+});
 
 it('posts only redacted preflight guidance and preserves the stored permission mode', async () => {
   const repo = new InMemoryDetentRepository();
@@ -43,10 +60,15 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
   try {
     const projects = await bareProjects(root);
     const seed = path.join(root, 'seed');
-    await mkdir(path.join(seed, 'agents/release'), { recursive: true });
-    await writeFile(path.join(seed, 'agents/release/AGENT.md'), '# Procedure');
-    await symlink('../../AGENT.md', path.join(seed, 'agents/release/linked.md'));
-    await git(['add', 'agents'], seed, root);
+    await mkdir(path.join(seed, 'skills/release'), { recursive: true });
+    await writeFile(path.join(seed, 'skills/release/SKILL.md'), '# Procedure');
+    await symlink('../../AGENT.md', path.join(seed, 'skills/release/linked.md'));
+    await mkdir(path.join(seed, '.claude/agents'), { recursive: true });
+    await writeFile(path.join(seed, '.claude/agents/reviewer.md'), '# Review');
+    await writeFile(path.join(seed, 'AGENTS.md'), 'canonical rules');
+    await mkdir(path.join(seed, 'skills/second'));
+    await writeFile(path.join(seed, 'skills/second/resource.txt'), 'additional skill resource');
+    await git(['add', '.'], seed, root);
     await git(['commit', '-m', 'Add workflow'], seed, root);
     await git(['push', path.join(root, '1.git'), 'main'], seed, root);
 
@@ -59,12 +81,19 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
     const session = await repo.getOrCreateSession(1, 2, 'workflow');
     const tool = defineExtensionTool({ name: 'inspect', policy: 'readonly', description: 'Inspect', schema: {}, execute: vi.fn() });
     const runner = { async run({ gate, sandbox }: TurnInput) {
-      expect([...gate.extensionTools.keys()]).toEqual(['mcp__detent__base', 'mcp__detent__inspect']);
+      expect([...gate.extensionTools.values()].map(tool => tool.name).sort()).toEqual([
+        'base', 'detent_checkout_worktree', 'detent_close_worktree', 'detent_commit_and_push', 'detent_create_mr',
+        'detent_get_pipeline_job_log', 'detent_get_pipeline_status', 'detent_list_projects', 'detent_merge_mr', 'inspect',
+      ]);
       const workspace = sandbox.workspaceRoot;
-      expect(await readdir(path.join(workspace, 'agents/release'))).toEqual(['AGENT.md']);
-      expect(await readFile(path.join(workspace, 'agents/release/AGENT.md'), 'utf8')).toBe('# Procedure');
+      expect(await readdir(path.join(workspace, 'skills/release'))).toEqual(['SKILL.md']);
+      expect(await readFile(path.join(workspace, 'AGENTS.md'), 'utf8')).toBe('canonical rules');
+      expect(await readFile(path.join(workspace, 'CLAUDE.md'), 'utf8')).toBe('canonical rules');
+      expect(await readFile(path.join(workspace, '.claude/agents/reviewer.md'), 'utf8')).toBe('# Review');
+      expect(await readFile(path.join(workspace, '.claude/skills/second/resource.txt'), 'utf8')).toBe('additional skill resource');
+      expect(await readFile(path.join(workspace, 'skills/release/SKILL.md'), 'utf8')).toBe('# Procedure');
       await symlink('.', path.join(workspace, 'alias'));
-      for (const file_path of ['AGENT.md', 'events.json', 'capabilities.json', 'alias/CapAbilities.json', 'agents/release/AGENT.md', 'Agents/new.md', 'agent.MD', 'alias/Agents/new.md']) {
+      for (const file_path of ['AGENTS.md', 'CLAUDE.md', '.claude/skills/release/SKILL.md', '.claude/agents/reviewer.md', 'AGENT.md', 'events.json', 'capabilities.json', 'alias/CapAbilities.json', 'skills/release/SKILL.md', 'Agents/new.md', 'agent.MD', 'alias/Agents/new.md']) {
         for (const action of ['Edit', 'Write'])
           expect(await gate.preflight(action, { file_path }), file_path).toMatchObject({ behavior: 'deny' });
         expect(await gate.preflight('Read', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
@@ -89,104 +118,6 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
   }
 });
 
-it('projects a turn’s selected Agent and shared skills and protects the root paths', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'detent-agent-'));
-  try {
-    const projects = await bareProjects(root);
-    const seed = path.join(root, 'seed');
-    const files = {
-      '.agent/settings.json': '{}',
-      'agents/Deploy/AGENT.md': '# Deploy', 'agents/Deploy/skills/Local/SKILL.md': '# Local',
-      'agents/Other/AGENT.md': '# Other', 'skills/Shared/SKILL.md': '# Shared', 'skills/Unused/SKILL.md': '# Unused',
-    };
-    for (const [file, content] of Object.entries(files)) {
-      const target = path.join(seed, file);
-      await mkdir(path.dirname(target), { recursive: true });
-      await writeFile(target, content);
-    }
-    await symlink('../AGENT.md', path.join(seed, '.agent/linked.md'));
-    await symlink('../Other', path.join(seed, 'agents/Deploy/linked'));
-    await symlink('Unused', path.join(seed, 'skills/Alias'));
-    await symlink('../Unused', path.join(seed, 'skills/Shared/linked'));
-    await git(['add', '.'], seed, root);
-    await git(['commit', '-m', 'Add scoped Hub content'], seed, root);
-    await git(['push', path.join(root, '1.git'), 'main'], seed, root);
-
-    const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') });
-    const gitlab = {
-      ...projects, createIssueNote: vi.fn().mockResolvedValue({ id: 1 }), updateIssueNote: vi.fn(),
-      syncIssueStatusLabel: vi.fn(), hasApprovalPermission: vi.fn(), getIssue: vi.fn(),
-    };
-    const repo = new InMemoryDetentRepository();
-    const session = await repo.getOrCreateSession(1, 2, 'scoped');
-    const sandboxScope: SandboxScope = { agentDir: 'Deploy', sharedSkills: ['shared', 'alias', 'missing', '../agents/Other'] };
-    const run = vi.fn(async ({ gate, sandbox }: TurnInput) => {
-      const workspace = sandbox.workspaceRoot;
-      expect((await readdir(workspace)).sort()).toEqual(['AGENT.md', 'agents', 'projects', 'skills']);
-      expect(await readdir(path.join(workspace, 'agents'))).toEqual(['Deploy']);
-      expect((await readdir(path.join(workspace, 'agents/Deploy'))).sort()).toEqual(['AGENT.md', 'skills']);
-      expect(await readdir(path.join(workspace, 'skills'))).toEqual(['Shared']);
-      expect(await readdir(path.join(workspace, 'skills/Shared'))).toEqual(['SKILL.md']);
-      expect(await readFile(path.join(workspace, 'AGENT.md'), 'utf8')).toBe('hub rules');
-      expect(await readFile(path.join(workspace, 'agents/Deploy/skills/Local/SKILL.md'), 'utf8')).toBe('# Local');
-      expect(await readFile(path.join(workspace, 'skills/Shared/SKILL.md'), 'utf8')).toBe('# Shared');
-
-      await symlink('agents/Deploy', path.join(workspace, 'agent alias'));
-      await symlink('skills', path.join(workspace, 'skill-alias'));
-      await symlink('skills/Shared/missing.md', path.join(workspace, 'dangling-skill-alias'));
-      const protectedPaths = ['agents/Deploy/AGENT.md', 'AGENTS/Deploy/new.md', 'skills/Shared/SKILL.md',
-        'SkIlLs/Shared/new=notes.md', 'agent alias/new.md', 'skill-alias/Shared/new.md'];
-      for (const file_path of protectedPaths) {
-        for (const action of ['Write', 'Edit'])
-          expect(await gate.preflight(action, { file_path }), file_path).toMatchObject({ behavior: 'deny' });
-        expect(await gate.preflight('Read', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
-      }
-      for (const file_path of ['projects/app/agents/new.md', 'projects/app/skills/new.md']) {
-        expect(await gate.preflight('Write', { file_path })).toMatchObject({ behavior: 'allow' });
-      }
-      return 'Agent projection verified';
-    });
-    const orchestrator = new SessionOrchestrator(config, repo, gitlab, { run }, { resolveTurnProfile: () => ({ sandboxScope }) });
-    await orchestrator.resumeSession(session.id, 'verify', { permissionMode: 'default' });
-    expect(run).toHaveBeenCalledTimes(1);
-    expect(gitlab.updateIssueNote.mock.lastCall?.[3]).toContain('Agent projection verified');
-    expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE' });
-    expect(await readdir(config.ephemeralRoot)).toEqual([]);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
-it('skips symlinked projection roots and unsafe paths when a scope is supplied', async () => {
-  const root = await mkdtemp(path.join(tmpdir(), 'detent-scoped-roots-'));
-  try {
-    const gitlab = await bareProjects(root);
-    const seed = path.join(root, 'seed');
-    await mkdir(path.join(seed, 'hidden/Example'), { recursive: true });
-    await writeFile(path.join(seed, 'hidden/Example/AGENT.md'), '# Hidden');
-    await symlink('hidden', path.join(seed, 'agents'));
-    await symlink('hidden', path.join(seed, 'skills'));
-    await git(['add', '.'], seed, root);
-    await git(['commit', '-m', 'Add symlinked projection roots'], seed, root);
-    await git(['push', path.join(root, '1.git'), 'main'], seed, root);
-
-    const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') });
-    const repo = new InMemoryDetentRepository();
-    const session = await repo.getOrCreateSession(1, 2, 'scoped');
-    const host = new EphemeralSandbox(config, repo, gitlab);
-    for (const scope of [{}, { agentDir: 'Example', sharedSkills: ['example'] }, { agentDir: '../hidden/Example' }]) {
-      const sandbox = await host.prepareTurnSandbox(session, scope);
-      try {
-        expect((await readdir(sandbox.workspaceRoot)).sort()).toEqual(['AGENT.md', 'projects']);
-      } finally {
-        await host.destroy(sandbox);
-      }
-    }
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
-
 it('honors an explicit plan for a unified change and keeps ordinary diagnostic replies idle', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-unified-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
@@ -203,13 +134,18 @@ it('honors an explicit plan for a unified change and keeps ordinary diagnostic r
   expect(await repo.getLatestPendingApproval(session.id)).toBeNull();
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE' });
 
-  run.mockImplementationOnce(async ({ gate }) => {
-    for (const name of ['Write', 'Edit', 'detent_commit_and_push', 'detent_create_mr', 'Bash'])
+  run.mockImplementationOnce(async ({ gate, sandbox }) => {
+    const plans = path.join(sandbox.agentHome, '.agent', 'plans');
+    await mkdir(plans, { recursive: true });
+    expect(await gate.preflight('Write', { file_path: path.join(plans, 'draft.md') })).toMatchObject({ behavior: 'allow' });
+    await symlink(path.join(sandbox.workspaceRoot, 'AGENTS.md'), path.join(plans, 'redirect.md'));
+    expect(await gate.preflight('Edit', { file_path: path.join(plans, 'redirect.md') })).toMatchObject({ behavior: 'deny' });
+    for (const name of ['Write', 'Edit', 'mcp__detent__detent_commit_and_push', 'mcp__detent__detent_create_mr', 'Bash'])
       expect(await gate.preflight(name, { command: 'touch file', file_path: 'file' }))
-        .toMatchObject({ behavior: 'deny', message: expect.stringContaining('detent_submit_plan') });
-    const submit = 'mcp__detent__detent_submit_plan';
-    await expect(gate.invokeExtension(submit, { plan: 'server-only-value' })).rejects.toThrow('凭证');
-    expect(await gate.invokeExtension(submit, { plan: 'Change the config and run tests.' })).toMatchObject({ submitted: true });
+        .toMatchObject({ behavior: 'deny', message: expect.stringContaining('ExitPlanMode') });
+    expect(await gate.canUseTool('ExitPlanMode', { plan: 'server-only-value' })).toMatchObject({ behavior: 'deny', message: expect.stringContaining('凭证') });
+    await expect(gate.canUseTool('ExitPlanMode', { plan: 'Change the config and run tests.' }))
+      .rejects.toMatchObject({ approval: { approvalType: 'PLAN' } });
     return 'Waiting for review.';
   });
   await pod.handleUserIntent(1, 2, { ...actor, type: 'PLAN', comment: 'Fix config' });
@@ -218,7 +154,7 @@ it('honors an explicit plan for a unified change and keeps ordinary diagnostic r
   expect(gitlab.updateIssueNote.mock.lastCall?.[3]).toContain('Change the config and run tests.');
   expect(gitlab.updateIssueNote.mock.lastCall?.[3]).not.toContain('Waiting for review.');
   run.mockImplementationOnce(async ({ gate }) => {
-    expect(gate.extensionTools.has('mcp__detent__detent_submit_plan')).toBe(false);
+    expect(await gate.canUseTool('ExitPlanMode', { plan: 'Another plan' })).toMatchObject({ behavior: 'deny' });
     expect(await gate.preflight('Edit', { file_path: 'config' })).toMatchObject({ behavior: 'allow' });
     return 'Implemented.';
   });

@@ -20,7 +20,7 @@
 ```mermaid
 flowchart TD
     Start(["User A opens Hub Issue\nlabel: delivery::release"]) --> Plan["Plan Mode (Read-Only)\nRead env-topology + query existing tags"]
-    Plan --> SubmitPlan["detent_submit_plan()\nPost Plan Approval Card"]
+    Plan --> SubmitPlan["ExitPlanMode()\nPost Plan Approval Card"]
     SubmitPlan --> PlanGate{"User A reacts 👍\non Plan Card?"}
     PlanGate -->|"Comment feedback"| Plan
     PlanGate -->|"👍 Approved"| CheckTag{"Target Tag\nalready exists?"}
@@ -53,7 +53,7 @@ flowchart TD
     HealthGate -->|"Pass & pre done"| WantProd{"User A requested\ncontinuing to prod?"}
 
     WantProd -->|"No (up to dev/pre)"| CloseRelease
-    WantProd -->|"Yes"| SpawnChild["POST Hub issues\nSpawn unique delivery::env-change Issue\nwith SHA + pre/E2E evidence + @prod-owner"]
+    WantProd -->|"Yes"| SpawnChild["POST Hub issues\nCreate delivery::env-change Issue\nwith SHA + pre/E2E evidence + @prod-owner"]
     SpawnChild --> CloseRelease
 ```
 
@@ -84,12 +84,12 @@ sequenceDiagram
 
     Note over Dev,JMS: Phase 2: Handoff to Production (Strict Ticket Split)
     Detent->>GitLab: POST Hub issues with labels=delivery::env-change
-    Detent->>GitLab: Enqueue durable inbox wake (dedupe: followup:<parentId>:<iid>)
     Detent->>GitLab: Link Child Issue #2 back to Issue #1 & Close Issue #1
 
     Note over Dev,JMS: Phase 3: Human-Owned Prod (Issue #2, prod owner = @e2e-sre)
     actor SRE as User B (@e2e-sre)
-    Detent->>GitLab: Child Issue #2 verifies pre health -> opens prod MR (!2) -> @e2e-sre
+    SRE->>GitLab: Assign Issue #2 to the Bot
+    Detent->>GitLab: Issue #2 verifies pre health -> opens prod MR (!2) -> @e2e-sre
     SRE->>GitLab: Reviews & merges !2 -> Merge Webhook resumes Issue #2
     Detent->>GitLab: Post jms_job Approval Card for prod (Note #131)
     Dev--xGitLab: User A clicks 👍 -> Rejected: "Requires env owner (@e2e-sre)"
@@ -117,19 +117,19 @@ flowchart LR
 
 | Layer | File | Responsibility |
 | :--- | :--- | :--- |
-| **SOP Instructions** | [`examples/hub-workspace/agents/release/AGENT.md`](../../examples/hub-workspace/agents/release/AGENT.md) | Defines `label: delivery::release`, `mode: governed`, `requires: [gitlab-release]`, `close_policy: auto`, and step-by-step release logic. |
+| **SOP Instructions** | [`examples/hub-workspace/skills/release/SKILL.md`](../../examples/hub-workspace/skills/release/SKILL.md) | Native skill instructions and acceptance criteria. |
 | **Environment Contract** | [`examples/hub-workspace/skills/env-topology/SKILL.md`](../../examples/hub-workspace/skills/env-topology/SKILL.md) | Single-environment change steps, `dev -> pre -> prod` matrix, `promotion_gate`, and predecessor rules. |
 | **Release & Pipeline Tools** | [`packages/core/src/workspace/release-tools.ts`](../../packages/core/src/workspace/release-tools.ts) | `detent_list_tags`, `detent_create_release` (`directExecuteOnApproval: 'resume'`), `detent_trigger_pipeline` (delegates default `watch: true` to `WatchEngine`). |
 | **Bot Merge Guard** | [`packages/core/src/workspace/mcp-tools.ts`](../../packages/core/src/workspace/mcp-tools.ts) + [`packages/delivery/src/agents/profiles.ts`](../../packages/delivery/src/agents/profiles.ts) | `detent_merge_mr` verifies session ownership, live MR state, `changes_count === diffs.length`, green pipeline, Bot-owned non-prod env, and regex-blocks any `prod`/`production` path in both `old_path` and `new_path`. |
 | **External write approval** | [`packages/core/src/agent/permission-gate.ts`](../../packages/core/src/agent/permission-gate.ts) | Applies ask, auto or turbo after checking guards. Production and designated human approvals stay pending until an authorized member votes. |
-| **Follow-up Spawning & Anti-Loop** | [`packages/core/src/orchestrator/session-orchestrator.ts`](../../packages/core/src/orchestrator/session-orchestrator.ts) + [`packages/core/src/gitlab/client.ts`](../../packages/core/src/gitlab/client.ts) + [`packages/core/src/db/repository.ts`](../../packages/core/src/db/repository.ts) | The GitLab API tool handles follow-up creation for coding Issue sessions. Triple idempotency: DB `getFollowupSession` -> GitLab `findFollowupIssue` (marker + `isBotUser` check) -> durable `session_inbox` wake (`followup:<parentId>:<iid>`). |
+| **Production handoff** | GitLab Issues API | Create an Issue with the verified pre-production evidence and link it from the release report. |
 
 ---
 
 ## 4. How to Customize It
 
 ### 4.1 Change Tag Naming or Release Notes Format *(Hub Edit, Zero Restart)*
-Edit `agents/release/AGENT.md` in your Hub repository (e.g., require `rel-YYYYMMDD-N` prefix or enforce `tag_only: true`). Takes effect on the very next turn.
+Edit `skills/release/SKILL.md` in your Hub repository (e.g., require `rel-YYYYMMDD-N` prefix or enforce `tag_only: true`). Takes effect on the very next turn.
 
 ### 4.2 Enable Cross-Repo E2E as `promotion_gate` *(Hub Edit, Zero Restart)*
 Edit `skills/env-topology/SKILL.md` in your Hub repository and replace the `pre` row's `promotion_gate`:

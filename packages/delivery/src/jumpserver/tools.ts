@@ -1,6 +1,6 @@
-import { defineExtensionTool, escapeMarkdownCell, logError, scrubJson, type AnyDetentExtensionTool, type ExtensionToolContext, type DecisionClient, type GitLabClient, type DetentCapabilityPack } from '@detent/core';
+import { defineExtensionTool, escapeMarkdownCell, logError, requiresShellApproval, scrubJson, type AnyDetentExtensionTool, type ExtensionToolContext, type DecisionClient, type GitLabClient, type DetentCapabilityPack } from '@detent/core';
 import { z } from 'zod';
-import { authSecrets, environmentConfig, isProdEnv, mentionOwners, ownerSetupHint, redactSecrets, type DeliveryConfig } from '../config.js';
+import { authSecrets, environmentConfig, hasHumanOwners, isProdEnv, mentionOwners, ownerSetupHint, redactSecrets, type DeliveryConfig } from '../config.js';
 import { mapAssets, type JobResultResponse, type JumpServerAsset, type JumpServerClient } from './client.js';
 import { validatePlaybookPath, validateShellCommands } from './guards.js';
 
@@ -97,7 +97,9 @@ async function resolveTargetAssets({ client, config, botUsername }: JumpServerOp
       .some(([name, other]) => isProdEnv(name, other.approverTier) && matchAssets(resolved, other.match).length))
       return deny('目标资产同时属于生产环境，请选择生产环境申请人工审批');
   }
-  return { ok: true as const, resolved, policy: role === 'job' && (!scope || isProdEnv(environment, scope.approverTier)) ? 'manual' as const : undefined };
+  const manual = role === 'job' && (!scope || isProdEnv(environment, scope.approverTier) ||
+    hasHumanOwners(scope));
+  return { ok: true as const, resolved, policy: manual ? 'manual' as const : undefined };
 }
 
 export interface JumpServerCapability extends DetentCapabilityPack {
@@ -123,6 +125,8 @@ export function createJumpServerCapability(name: string, options: JumpServerOpti
 
 export function createJumpServerTools(options: JumpServerOptions): AnyDetentExtensionTool[] {
   const { client, config, tracker, decision, defaultAccount, onTerminalResult } = options;
+  const parameters = (input: unknown) => ({ summary: '调用参数',
+    content: JSON.stringify(scrubJson(input, value => redactSecrets(value, config)), null, 2).replace(/^/gm, '    ') });
   async function verifyMerge(input: JobInput) {
     if (!options.gitlab) return deny('未配置 GitLab MR 校验');
     const mr = await options.gitlab.getMergeRequest(input.target_project_id, input.mr_iid);
@@ -144,24 +148,26 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
       execute: input => client.listAssets({ search: input.search, nodeId: input.node_id, labels: input.labels, limit: input.limit }),
     }),
     defineExtensionTool({
-      name: 'jms_exec', description: '在授权资产上执行命令。只读巡检使用巡检凭证，临时变更按环境审批并记录审计。',
+      name: 'jms_exec', askInManualMode: true, description: '在授权资产上执行命令。只读巡检使用巡检凭证，临时变更按环境审批并记录审计。',
       policy: 'by_input', directExecuteOnApproval: 'resume',
       schema: {
         asset_ids: assets(50), commands: z.array(z.string().max(512).regex(/^[^\r\n\0]+$/).refine(cmd => !!cmd.trim())).min(1).max(10),
         environment: jobSchema.environment, reason: jobSchema.reason,
       },
       async guard(input, ctx) {
-        if (!ctx.approvalId && decision && (await validateShellCommands(input.commands, decision)).ok) {
+        const destructive = input.commands.some(requiresShellApproval);
+        if (!destructive && decision && (await validateShellCommands(input.commands, decision)).ok) {
           const targets = await resolveTargetAssets(options, input.asset_ids, 'readonly', input.environment, ctx.signal);
           return targets.ok ? { ok: true, policy: 'readonly' } : targets;
         }
         if (!tracker?.updateExecutionResult) return deny('缺少交付执行审计仓储');
-        return resolveTargetAssets(options, input.asset_ids, 'job', input.environment, ctx.signal);
+        const targets = await resolveTargetAssets(options, input.asset_ids, 'job', input.environment, ctx.signal);
+        return targets.ok && destructive ? { ok: true, policy: 'manual' } : targets;
       },
       describeApproval(input, ctx) {
         const cell = (value: string) => escapeMarkdownCell(redactSecrets(value, config), 'code');
         return { icon: '⚠️', title: '非 GitOps 临时直执', badge: input.environment,
-          approverHint: ctx.approverHint ?? '环境负责人', facts: [
+          approverHint: ctx.approverHint ?? '环境负责人', details: parameters(input), facts: [
             ['目标资产', input.asset_ids.map(cell).join('、')], ['执行命令', input.commands.map(cell).join('<br>')],
             ['原因', cell(input.reason ?? '未填写')],
           ] };
@@ -169,7 +175,7 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
       async execute(input, ctx) {
         const { approvalId } = ctx;
         const account = ctx.workflow?.account ?? defaultAccount;
-        if (!approvalId) return client.runShell({ assetIds: input.asset_ids, commands: input.commands, signal: ctx.signal,
+        if (!approvalId || ctx.readonlyExecution) return client.runShell({ assetIds: input.asset_ids, commands: input.commands, signal: ctx.signal,
           account: config.jumpserverReadonlyAccount ?? account });
         if (!tracker?.updateExecutionResult) throw Error('缺少交付执行审计仓储');
         const execId = 'exec:' + approvalId;
@@ -190,7 +196,7 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
       },
     }),
     defineExtensionTool({
-      name: 'jms_job', description: '审批后在 JumpServer 异步执行指定已合并 MR的作业（Ansible 传 playbook_path，Helm 等仓库命令传 command），终态自动唤醒本会话', policy: 'always_approve',
+      name: 'jms_job', description: '审批后在 JumpServer 异步执行指定已合并 MR的作业（Ansible 传 playbook_path，Helm 等仓库命令传 command），终态自动唤醒本会话', policy: 'write',
       schema: jobSchema,
       directExecuteOnApproval: 'handoff',
       rejectionMessage: '本次作业未执行，目标环境未做任何修改。请回复调整意见，或发送 /abort 结束本次处理。',
@@ -244,11 +250,13 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
           ['提交 SHA', cell(input.commit_sha, 'code')], ['目标资产', targetCell], ['目标仓库', cell(repository, 'code')],
         ];
         const env = environmentConfig(config.environments, input.environment);
-        const production = ctx.workflow?.approverTier === 'prod' || isProdEnv(input.environment, env?.approverTier);
-        const ownerHint = env?.ownerBot && !production ? 'Bot' : env?.owners?.length ? '环境负责人 ' + mentionOwners(env.owners) : undefined;
+        const production = isProdEnv(input.environment, env?.approverTier);
+        let ownerHint: string | undefined;
+        if (env?.owners?.length) ownerHint = '环境负责人 ' + mentionOwners(env.owners);
+        else if (env?.ownerBot && !production) ownerHint = 'Bot';
         const title = production ? '生产变更执行审批' : '环境变更执行审批';
         return { icon: '🚀', title, badge: input.environment, facts: rows,
-          details: { summary: '调用参数', content: JSON.stringify(scrubJson(input, value => redactSecrets(value, config)), null, 2).replace(/^/gm, '    ') },
+          details: parameters(input),
           approverHint: ctx.approverHint ?? ownerHint ?? (production ? '生产审批人' : '项目成员') };
       },
       async execute(input, ctx) {

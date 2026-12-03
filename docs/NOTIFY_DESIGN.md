@@ -99,7 +99,7 @@ export interface InteractionSpec {
 }
 ```
 
-- **工具层极简改造**：`DetentExtensionTool` 将 `renderApprovalCard(...) => string` 收紧为 `describeApproval?(input, ctx) => ApprovalCardSpec | Promise<ApprovalCardSpec>`。现有工具（`jms_job`、`jms_exec`、`detent_create_release`、`onboarding-tools`、`gitlab-api-tool`、`mcp-bridge`、`close-issue`）本来就在构造 `{ icon, title, badge, rows, body, details, approverHint }`，改造后直接返回该结构对象，**代码更短且零重复渲染**。
+- **工具层极简改造**：`DetentExtensionTool` 将 `renderApprovalCard(...) => string` 收紧为 `describeApproval?(input, ctx) => ApprovalCardSpec | Promise<ApprovalCardSpec>`。现有工具（`jms_job`、`jms_exec`、`detent_create_release`、`onboarding-tools`、`gitlab-api-tool`、`close-issue`）本来就在构造 `{ icon, title, badge, rows, body, details, approverHint }`，改造后直接返回该结构对象，**代码更短且零重复渲染**。
 - **审批人引用统一解析**：`TurnProfile.resolveApproverTarget` 返回 `{ hint: string; refs?: readonly string[] }`，同一份结果同时喂给 GitLab 审批卡提示文案与 `@detent/notify` 收件人路由。
 
 ### 2.2 `InteractionGateway` 四大唯一方法

@@ -94,6 +94,11 @@ function webhookFixture({ repo, config, gitlab }: Fixture, run: Run, extensions:
 it('governs Issue #88 through inspection, Plan, MR !205, production approval, execution and verification', async () => {
   const fixture = await deliveryFixture(['delivery::env-change']);
   const { root, config, repo, gitlab, notes, client, deliveryConfig } = fixture;
+  const readHub = gitlab.getRepositoryFile;
+  let flowAccount = 'plan-account';
+  gitlab.getRepositoryFile = async (project, file) => file === 'skills/env-change/SKILL.md'
+    ? '---\nname: env-change\ndescription: deploy\naccount: ' + flowAccount + '\n---\n'
+    : readHub(project, file);
   const { rows, tracker } = auditFixture();
   const branch = 'issue/88';
   const playbook = 'deploy/nginx-reload.yml';
@@ -117,17 +122,18 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
       expect(await gate.invokeExtension('mcp__detent__jms_list_assets', {})).toMatchObject([{ id: 'web01' }]);
       expect(await gate.invokeExtension('mcp__detent__jms_exec', inspect)).toMatchObject({ outputSummary: 'active' });
       expect(await gate.preflight('Bash', { command: 'git status' })).toMatchObject({ behavior: 'deny' });
+      await gate.canUseTool('ExitPlanMode', { plan: planReport });
       return planReport;
     })
-    .mockImplementationOnce(async ({ tools, sandbox, gate, session }) => {
+    .mockImplementationOnce(async ({ sandbox, gate, session }) => {
       expect(session.status).toBe('CODING');
-      const dir = await tools.invoke('detent_checkout_worktree', { project: 2, branch_name: branch });
+      const dir = await gate.invokeExtension('mcp__detent__detent_checkout_worktree', { project: 2, branch_name: branch });
       const file = path.join(sandbox.workspaceRoot, 'projects', String(dir), playbook);
       expect(await gate.preflight('Write', { file_path: file })).toMatchObject({ behavior: 'allow' });
       await mkdir(path.dirname(file));
       await writeFile(file, '- hosts: all\n  tasks:\n    - ansible.builtin.service: { name: nginx, state: reloaded }\n');
-      job.commit_sha = String(await tools.invoke('detent_commit_and_push', { directory_name: dir, commit_message: issue.title }));
-      await tools.invoke('detent_create_mr', { project: 2, source_branch: branch, target_branch: 'main', title: issue.title });
+      job.commit_sha = String(await gate.invokeExtension('mcp__detent__detent_commit_and_push', { directory_name: dir, commit_message: issue.title }));
+      await gate.invokeExtension('mcp__detent__detent_create_mr', { project: 2, source_branch: branch, target_branch: 'main', title: issue.title, description: '' });
       await expect(gate.invokeExtension('mcp__detent__jms_job', job)).rejects.toThrow('尚未合并');
       expect(await gate.invokeExtension('mcp__detent__detent_watch', { project: 2, iid: 205, kind: 'merge_request',
         reason: 'Deploy after review' })).toMatchObject({ watching: true });
@@ -149,7 +155,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
     renderStatusExtra: async s => formatDeliveryExecutionsStatus(await tracker.listSessionExecutions(s.id)),
   });
   const planned = await repo.getOrCreateSession(hub.id, issue.iid, issue.title);
-  await repo.updateSessionState(planned.id, { permissionMode: 'plan' });
+  await repo.updateSessionState(planned.id, { permissionMode: 'plan', approvalMode: 'turbo' });
   await post(opened);
   await queue.drain();
   const session = (await repo.getSessionByIssue(hub.id, issue.iid))!;
@@ -189,9 +195,10 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
   expect(notes.at(-1)).toMatch(/@dev 无权审批.*users.json.*prod_approver.*@sre/);
   expect((await repo.getApproval(approval.id))?.status).toBe('PENDING');
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
+  flowAccount = 'approved-flow-account';
   await approve(approval.gitlabNoteId!, maintainer);
   await queue.drain();
-  expect(client.runAnsibleJob).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ commitSha: job.commit_sha, playbookPath: playbook }));
+  expect(client.runAnsibleJob).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ account: flowAccount, commitSha: job.commit_sha, playbookPath: playbook }));
   expect(await repo.getApproval(approval.id)).toMatchObject({ status: 'APPROVED', decidedBy: maintainer.username });
   expect(rows[0].status).toBe('PENDING');
   expect(run).toHaveBeenCalledTimes(3);
@@ -205,7 +212,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
   });
   await poller.pollOnce();
   expect(rows).toMatchObject([{
-    sessionId: session.id, mrId: mr.id, approvalId: approval.id, agentProfile: 'env-change', jumpserverJobId: 'job-88',
+    sessionId: session.id, mrId: mr.id, approvalId: approval.id, agentProfile: 'unified', jumpserverJobId: 'job-88',
     playbookPath: playbook, commitSha: job.commit_sha, targetAssets: ['web01'], status: 'SUCCESS', outputSummary: 'nginx reloaded',
   }]);
   expect(client.runShell).toHaveBeenCalledTimes(2);
@@ -215,7 +222,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
     object_attributes: { id: 1000, noteable_type: 'Issue', note: '/status' } });
   await queue.drain();
   for (const value of ['ops/ansible!205', 'merged @ ' + job.commit_sha.slice(0, 8), '### 交付执行记录',
-    'env-change', 'SUCCESS', playbook, rows[0].jumpserverJobUrl, approval.id]) expect(notes.at(-1)).toContain(value);
+    'unified', 'SUCCESS', playbook, rows[0].jumpserverJobUrl, approval.id]) expect(notes.at(-1)).toContain(value);
   expect(report).not.toHaveBeenCalled();
   expect(run).toHaveBeenCalledTimes(4);
   expect(await readdir(config.ephemeralRoot)).toEqual([]);
@@ -227,8 +234,7 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   const { tracker, rows } = auditFixture();
   const seed = path.join(root, 'seed');
   const remote = (project: number) => path.join(root, project + '.git');
-  for (const name of ['skills', 'agents'])
-    await cp(new URL('../../../examples/hub-workspace/' + name, import.meta.url), path.join(seed, name), { recursive: true });
+  await cp(new URL('../../../examples/hub-workspace/skills', import.meta.url), path.join(seed, 'skills'), { recursive: true });
   await git(['add', '.'], seed, root);
   await git(['commit', '-m', 'Install Hub SOPs'], seed, root);
   await git(['push', remote(1), 'main'], seed, root);
@@ -247,8 +253,11 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   await git(['add', '.'], configDir, root);
   await git(['commit', '-m', 'Record stable configuration'], configDir, root);
   const pipeline = { id: 101, ref: 'main', status: 'running', web_url: 'https://git/qa/platform-e2e/-/pipelines/101' };
+  const assigned = { id: 90, username: 'bot', name: 'Bot' };
+  gitlab.getIssue.mockImplementation(async () => ({ ...issue, labels: ['delivery::release'], assignees: [assigned] }));
   const releaseApi = {
-    ...gitlab, getCommit: vi.fn(async () => ({ id: sha, title: 'ready' })), getTag: vi.fn(async () => null),
+    ...gitlab, getBotIdentity: () => assigned, isBotUser: (id?: number) => id === assigned.id,
+    getCommit: vi.fn(async () => ({ id: sha, title: 'ready' })), getTag: vi.fn(async () => null),
     listTags: vi.fn(async () => [{ name: stable, commit: { id: stableSha }, message: null }]), listPipelinesBySha: vi.fn(async () => []),
     createTag: vi.fn(async (project: number, input: { tag_name: string; ref: string }) => {
       await git(['tag', input.tag_name, input.ref], remote(project), root);
@@ -294,7 +303,7 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   run.mockImplementationOnce(async t => {
     expect(await invoke(t, 'detent_list_tags', { project: 2 })).toMatchObject([{ name: stable }]);
     expect(await readFile(path.join(t.sandbox.workspaceRoot, 'skills/env-topology/SKILL.md'), 'utf8')).toContain('promotion_gate');
-    await invoke(t, 'detent_submit_plan', { plan: 'Release v2 via pre, gate, prod. Restore v1 on failure.' });
+    await t.gate.canUseTool('ExitPlanMode', { plan: 'Release v2 via pre, gate, prod. Restore v1 on failure.' });
     return 'Proposed rollout';
   });
   const planned = await repo.getOrCreateSession(hub.id, issue.iid, issue.title);
@@ -323,14 +332,21 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   expect((await git(['rev-parse', tag], remote(2), root)).trim()).toBe(sha);
   type Env = 'pre' | 'prod';
   function configMr(env: Env, targetTag: string): Run {
+    const branch = env + '-' + targetTag;
+    const mr = { project: 3, source_branch: branch, target_branch: 'main', title: branch, description: '' };
     return async t => {
-      const branch = env + '-' + targetTag;
-      const dir = await t.tools.invoke('detent_checkout_worktree', { project: 3, branch_name: branch });
+      const dir = await invoke(t, 'detent_checkout_worktree', { project: 3, branch_name: branch });
       await writeFile(path.join(t.sandbox.workspaceRoot, 'projects', String(dir), 'values-' + env + '.yaml'), 'image:\n  tag: ' + targetTag + '\n');
-      await t.tools.invoke('detent_commit_and_push', { directory_name: dir, commit_message: branch });
-      await t.tools.invoke('detent_create_mr', { project: 3, source_branch: branch, target_branch: 'main', title: branch });
-      expect(await invoke(t, 'detent_watch', { kind: 'merge_request', project: 3, iid, reason: 'Deploy ' + env })).toMatchObject({ watching: true });
-      return env === 'prod' ? '@sre please review ' + branch : 'Review ' + branch;
+      const push = { directory_name: dir, commit_message: branch };
+      run.mockImplementationOnce(async resumed => {
+        const pushed = (await git(['rev-parse', branch], remote(3), root)).trim();
+        expect(resumed.prompt).toContain(JSON.stringify(pushed));
+        await invoke(resumed, 'detent_create_mr', mr);
+        expect(await invoke(resumed, 'detent_watch', { kind: 'merge_request', project: 3, iid, reason: 'Deploy ' + env })).toMatchObject({ watching: true });
+        return env === 'prod' ? '@sre please review ' + branch : 'Review ' + branch;
+      });
+      await invoke(t, 'detent_commit_and_push', push);
+      throw Error('Expected push approval');
     };
   }
   async function terminal(project: number, id: number, ref: string) {
@@ -342,6 +358,7 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   }
   run.mockImplementationOnce(configMr('pre', tag));
   await terminal(2, 88, tag);
+  await vote('detent_commit_and_push');
   async function deploy(env: Env, targetTag: string, actor: typeof developer) {
     const opened = (await repo.listSessionMergeRequests(session.id)).filter(m => m.mrState === 'opened');
     expect(opened).toMatchObject([{ sourceBranch: env + '-' + targetTag }]);
@@ -378,7 +395,8 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   });
   await poller.pollOnce();
   run.mockImplementationOnce(async t => {
-    expect(await invoke(t, 'detent_trigger_pipeline', { project: 4, ref: 'main', variables: { RELEASE_TAG: tag } })).toMatchObject({ pipelineId: 101, asyncCallback: true });
+    expect(t.prompt).toContain('"pipelineId":101');
+    expect(t.prompt).toContain('"asyncCallback":true');
     return 'Waiting for cross-project E2E';
   });
   await vote('detent_trigger_pipeline');
@@ -386,6 +404,7 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
   run.mockImplementationOnce(configMr('prod', tag));
   await terminal(4, 101, 'main');
+  await vote('detent_commit_and_push');
   expect(notes).toContainEqual(expect.stringContaining('@sre please review'));
   await deploy('prod', tag, maintainer);
   if (outcome === 'failed') {
@@ -396,6 +415,7 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
     });
     await poller.pollOnce();
     expect(closeIssue).not.toHaveBeenCalled();
+    await vote('detent_commit_and_push');
     await deploy('prod', stable, maintainer);
   }
   run.mockImplementationOnce(async t => {
@@ -405,10 +425,6 @@ it.each(['success', 'failed'] as const)('delivers a two-owner release with a cro
   });
   await poller.pollOnce();
   if (outcome === 'success') {
-    run.mockImplementationOnce(async t => {
-      await invoke(t, 'detent_close_issue', { summary: 'Both environments verified' });
-      return 'Released';
-    });
     await vote('detent_close_issue');
   }
   expect(rows.map(r => r.status)).toEqual(outcome === 'success' ? ['SUCCESS', 'SUCCESS'] : ['SUCCESS', 'FAILED', 'SUCCESS']);
@@ -455,24 +471,29 @@ it('binds the Bot merge to the reviewed SHA and submits the approved job once fr
     awardIssueNoteEmoji: vi.fn(), getIssueNote: async (_p: number, _i: number, id: number) => ({ id, body: notes[id - 1] }) };
   client.getAsset = async id => ({ id, name: id, address: '192.0.2.1' });
   const pack = createJumpServerCapability('jumpserver', { client, config: deliveryConfig, tracker, gitlab: api });
-  const run = async ({ tools, gate, systemPrompt }: TurnInput) => {
+  const run = async ({ gate, systemPrompt }: TurnInput) => {
     expect(systemPrompt).toContain('pre=@ci-user');
-    await tools.invoke('detent_checkout_worktree', { project: 2, branch_name: 'release' });
-    await tools.invoke('detent_create_mr', { project: 2, ...mr });
+    await gate.invokeExtension('mcp__detent__detent_checkout_worktree', { project: 2, branch_name: 'release' });
+    await gate.invokeExtension('mcp__detent__detent_create_mr', { project: 2, ...mr });
     const input = { project: 2, mr_iid: mr.iid, environment: 'pre' };
-    await expect(tools.invoke('detent_merge_mr', input)).rejects.toThrow('生产文件');
+    await expect(gate.invokeExtension('mcp__detent__detent_merge_mr', input)).rejects.toThrow('生产文件');
     expect(api.mergeMergeRequest).not.toHaveBeenCalled();
     oldPath = 'values-pre.yaml';
-    expect(await tools.invoke('detent_merge_mr', input)).toMatchObject({ mergeCommitSha: merged, mergedBy: bot.username });
+    expect(await gate.invokeExtension('mcp__detent__detent_merge_mr', input)).toMatchObject({ mergeCommitSha: merged, mergedBy: bot.username });
     await gate.invokeExtension('mcp__detent__jms_job', { target_project_id: 2, mr_iid: mr.iid, environment: 'pre',
       playbook_path: 'deploy.yml', commit_sha: merged, asset_ids: ['web01'] });
     return 'submitted';
   };
   const worker = new SessionOrchestrator(config, repo, api, { run }, {
     capabilities: [pack], resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
+    decisionClient: { provider: 'custom', threshold: 0.9, decide: async request => ({
+      risk_class: { type: 'choice', choice: typeof request === 'object' && request.tool === 'jms_job' ? 'needs_human' : 'safe_reversible' },
+      safe_to_auto_approve: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 1 },
+    }) },
   });
   const session = await repo.getOrCreateSession(1, issue.iid, issue.title);
-  await worker.resumeSession(session.id, 'apply', { permissionMode: 'default' });
+  await repo.updateSessionState(session.id, { permissionMode: 'default' });
+  await worker.handleUserIntent(1, issue.iid, { type: 'PROMPT', comment: 'apply', username: developer.username, userId: developer.id });
   const decision = (await repo.getLatestApproval(session.id))!;
   expect(decision, notes.join('\n')).toMatchObject({ status: 'PENDING' });
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
@@ -505,35 +526,23 @@ it('keeps the named owner card pending for another Maintainer and for an owner w
   expect(await profile.canApprove!({ ...vote, toolInput: { ...toolInput, asset_ids: ['other'] } })).toBe(false);
 });
 
-it('wakes exactly one follow-up Issue from its durable inbox and rejects derivation inside the child', async () => {
-  const { repo, gitlab, config, deliveryConfig } = await deliveryFixture(['delivery::env-change']);
-  const parent = await repo.getOrCreateSession(1, issue.iid, issue.title);
-  const body = { title: 'Promote', description: 'Pre verified', labels: 'delivery::env-change' };
-  const args = { method: 'POST', path: '/api/v4/projects/1/issues', body };
-  const created = { ...issue, iid: 89, labels: [body.labels], title: body.title, description: '', web_url: 'https://git.test/hub/-/issues/89' };
-  const api = { ...gitlab, apiScope: async () => ({ project: 1, parts: ['issues'] }), findFollowupIssue: vi.fn(), api: vi.fn(async (_method: string, _path: string, input?: unknown) => Object.assign(created, input, { labels: [body.labels] })), getIssue: async (_p: number, iid: number) =>
-    iid === created.iid ? created : { ...issue, labels: [body.labels] } };
-  const name = 'mcp__detent__detent_gitlab_api';
-  const run = async ({ gate, session, prompt }: TurnInput) => {
-    if (session.id === parent.id && prompt.endsWith('first')) {
-      await expect(gate.invokeExtension(name, { ...args, body: { ...body, labels: 'detent::done' } })).rejects.toThrow('有效 Agent 标签');
-      expect(await gate.invokeExtension(name, args)).toMatchObject({ iid: 89, web_url: created.web_url });
-    } else if (session.id === parent.id) await expect(gate.invokeExtension(name, args)).rejects.toThrow('已派生');
-    else if (prompt.includes('Pre verified')) expect(prompt).toContain('来源工单：#88\n<!-- detent:followup-from=#88 -->');
-    else await expect(gate.invokeExtension(name, args)).rejects.toThrow('禁止再次派生');
-    return 'verified';
+it('creates an ordinary Hub Issue with the original GitLab fields and no implicit child session', async () => {
+  const { repo, gitlab, config } = await deliveryFixture([]);
+  const body = { title: 'Promote', description: 'Pre verified', labels: 'ops', assignee_ids: [7] };
+  const posted: unknown[] = [];
+  const api = { ...gitlab, apiScope: async () => ({ project: 1, parts: ['issues'] }),
+    api: async (_method: string, _path: string, input?: unknown) => { posted.push(input); return { iid: 89 }; } };
+  const session = await repo.getOrCreateSession(1, issue.iid, issue.title);
+  const run = async ({ gate, prompt }: TurnInput) => {
+    if (prompt.includes('请勿重复调用')) return 'Created';
+    await gate.invokeExtension('mcp__detent__detent_gitlab_api', { method: 'POST', path: '/api/v4/projects/1/issues', body });
+    return 'Created';
   };
-  const worker = new SessionOrchestrator(config, repo, api, { run }, { resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
-    capabilities: [{ name: 'jumpserver', enabled: true, tools: [] }] });
-  const request = (iid: number, comment: string) => worker.handleUserIntent(1, iid, { type: 'PROMPT', userId: developer.id, username: developer.username, comment });
-  await repo.updateSessionState(parent.id, { approvalMode: 'turbo' });
-  await request(issue.iid, 'first');
-  const child = (await repo.getSessionByIssue(1, 89))!;
-  await vi.waitFor(async () => expect(await repo.getSession(child.id)).toMatchObject({ status: 'IDLE', lockedByPod: null }));
-  await repo.updateSessionState(child.id, { approvalMode: 'turbo' });
-  await request(89, 'derive again');
-  await request(issue.iid, 'retry');
-  expect(await repo.getSession(child.id)).toMatchObject({ status: 'IDLE' });
-  expect(await repo.getSession(parent.id)).toMatchObject({ status: 'IDLE' });
-  expect(api.api).toHaveBeenCalledTimes(1);
+  const worker = new SessionOrchestrator(config, repo, api, { run });
+  await worker.handleUserIntent(1, issue.iid, { type: 'PROMPT', userId: 7, username: 'dev', comment: 'create issue' });
+  const card = await repo.getLatestPendingApproval(session.id);
+  expect(card?.toolName).toBe('detent_gitlab_api');
+  await worker.handleUserIntent(1, issue.iid, { type: 'APPROVE', userId: 7, username: 'dev', targetNoteId: card!.gitlabNoteId! });
+  expect(posted).toEqual([body]);
+  expect(await repo.getSessionByIssue(1, 89)).toBeNull();
 });

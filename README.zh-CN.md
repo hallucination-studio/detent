@@ -36,7 +36,7 @@ Detent 分为三个工作区包。
 ## 核心特性
 
 1. **`1 Issue = 1 Session`，跨项目 `1:N` 自由编排**
-   - 配置一个 GitLab **工作区仓库**承载 Issue 会话（并存放全局 `AGENT.md`、项目目录规范与公共 Skills）。
+   - 配置一个 GitLab **工作区仓库**承载 Issue 会话（并存放全局 `AGENTS.md`、项目目录规范与公共 Skills）。
    - **彻底解耦 Issue 与单一仓库/单一 MR**：在同一个 Issue Session 中，由 Agent 自主决定拉取哪几个 GitLab 业务仓库、创建几个 Worktree（`0..N`）、提交几个跨项目或同项目的 Merge Request（`0..N`），并支持联动 GitLab Pipeline。
 2. **双层审批门禁（Dual-Layer Approval Gate）**
    - **宏观需求/方案审批（Plan Gate）**：新建 Issue 默认先进入只读 `plan` 模式探索代码并输出《实施方案审批卡》，人工在 Issue 中点 👍 或回复 `/approve` 后才进入编码执行。
@@ -104,12 +104,12 @@ Detent。向我报告 Hub 链接、Bot 用户名和三行使用说明。全程�
 
 [安装 SOP](./INSTALL.md) · [Dockerfile](./Dockerfile) · [Compose 服务配置](./docker-compose.yml)
 
-安装后可直接在 Hub 新建 Issue，选择 `onboarding` 模板或添加 `agent::onboarding` 标签，填写项目或群组路径。Bot 需要在每个目标项目拥有 Maintainer 权限。服务端配置 `DETENT_PUBLIC_URL` 和 Webhook 密钥后可通过通用 GitLab API 配置托管回调，生产审批人确认后写入 Webhook。在工单或 Bot 受理的 MR 中发送 `/help` 可查看指令。[Hub 使用指南](./examples/hub-workspace/README.md) · [接入 Agent](./examples/hub-workspace/agents/onboarding/AGENT.md)
+安装后可直接在 Hub 新建 Issue，选择 `onboarding` 模板或添加 `agent::onboarding` 标签，填写项目或群组路径。Bot 需要在每个目标项目拥有 Maintainer 权限。服务端配置 `DETENT_PUBLIC_URL` 和 Webhook 密钥后可通过通用 GitLab API 配置托管回调，生产审批人确认后写入 Webhook。在工单或 Bot 受理的 MR 中发送 `/help` 可查看指令。[Hub 使用指南](./examples/hub-workspace/README.md) · [接入 Agent](./examples/hub-workspace/skills/onboarding/SKILL.md)
 
 
 ### 自动配置
 
-使用 Node.js 20.12+ 运行 `npm run bootstrap` 可创建 Bot、初始化 Hub 的 `AGENT.md` 与标签，并配置成员和 Webhook。先导出 `GITLAB_ADMIN_TOKEN` 以创建 Bot 及其 PAT，或导出已有的 `GITLAB_TOKEN`，该账号需有管理相关项目、成员和 Webhook 的权限。
+使用 Node.js 20.12+ 运行 `npm run bootstrap` 可创建 Bot、初始化 Hub 的 `AGENTS.md` 与标签，并配置成员和 Webhook。先导出 `GITLAB_ADMIN_TOKEN` 以创建 Bot 及其 PAT，或导出已有的 `GITLAB_TOKEN`，该账号需有管理相关项目、成员和 Webhook 的权限。
 
 ```bash
 GITLAB_BASE_URL=https://gitlab.example.com \
@@ -118,11 +118,11 @@ DETENT_TARGET_PROJECTS=apps/web,ops/ansible-infra DETENT_HUB_MEMBERS=dev:30,sre:
 npm run bootstrap -- --env-out .env
 ```
 
-默认 Hub 为 `ai/workspace-hub`，可通过 `DETENT_HUB_PROJECT` 指定其他路径，或用 `GITLAB_HUB_PROJECT_ID` 指定已有项目。脚本预置 Hub Agent、Skills、`AGENT.md`、`events.json`、Issue 模板及状态与流程标签。重复运行时保留 Hub 中已有文件，并复用同一输出文件中的 PAT 和 Webhook 密钥。MySQL、模型服务和 JumpServer 参数可以通过环境变量传入，也可编辑生成的 `.env`（权限 0600）。构建后执行 `node --env-file=.env packages/delivery/dist/server.js` 即可加载配置并启动交付服务。手动配置步骤如下。
+默认 Hub 为 `ai/workspace-hub`，可通过 `DETENT_HUB_PROJECT` 指定其他路径，或用 `GITLAB_HUB_PROJECT_ID` 指定已有项目。脚本预置 Hub Agent、Skills、`AGENTS.md`、`events.json`、Issue 模板及状态与流程标签。重复运行时保留 Hub 中已有文件，并复用同一输出文件中的 PAT 和 Webhook 密钥。MySQL、模型服务和 JumpServer 参数可以通过环境变量传入，也可编辑生成的 `.env`（权限 0600）。构建后执行 `node --env-file=.env packages/delivery/dist/server.js` 即可加载配置并启动交付服务。手动配置步骤如下。
 
 ### 1. 准备“工作区仓库（Workspace Hub Repo）”
 1. 在 GitLab CE v18.3.0 中创建一个专门用于承载研发会话的工作区仓库（例如 `ai/workspace-hub`），记录其 **Project ID**（填入环境变量 `GITLAB_HUB_PROJECT_ID`）。
-2. 在该工作区仓库根目录下可维护全局 `AGENT.md`（例如说明团队有哪些业务仓库、各自的职责、分支命名规范与测试要求），并在 `skills/` 中维护共享技能。
+2. 在该工作区仓库根目录下可维护全局 `AGENTS.md`（例如说明团队有哪些业务仓库、各自的职责、分支命名规范与测试要求），并在 `skills/` 中维护共享技能。
 
 ### 2. 创建 GitLab Bot 账号与 Token
 1. 创建一个专用 Bot 账号（如 `@detent-bot`）或使用拥有多项目访问权限的 Personal/Group Access Token（勾选 `api`、`read_repository`、`write_repository` 权限）。
@@ -153,11 +153,11 @@ npm run e2e:down  # 拆除测试环境
 
 ## Issue 内交互使用手册
 
-每轮 Agent 通过带令牌认证的回环 HTTP MCP 调用工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。通过 `jms_list_assets` 查询资产，向 `jms_exec` 传入 `commands` 数组完成批量巡检。生产审批通过后，`jms_job` 异步提交任务并返回链接，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。
+Claude bridge 每轮通过 SDK 进程内 MCP 服务注册 Detent 工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。通过 `jms_list_assets` 查询资产，向 `jms_exec` 传入 `commands` 数组完成批量巡检。生产审批通过后，`jms_job` 异步提交任务并返回链接，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。
 
 ### 工单闭环
 
-Hub SOP 通过 `close_policy: manual | auto | approve` 选择关单策略。默认 `manual` 由人工关单。`auto` 允许 Agent 通过 `detent_close_issue` 登记关单请求。`approve` 还须通过对应审批档位的关单卡。
+默认由人工关单。指派给 Bot 的工单在通过验收后可由 Bot 关闭，执行前复核指派与关单条件。
 
 申请时和成功轮次末尾均检查四道守卫：受治理流程的方案已批准、其他待审项已处理、会话中无打开的 MR、扩展钩子 `canCloseIssue` 放行。Delivery 有执行记录时要求最新状态为 `SUCCESS`。轮次成功保存 transcript 和工作区后，编排器复核守卫、刷新最终报告、归档 Worktree、关闭 Issue 并同步 `DONE` / `detent::done`。
 
@@ -244,7 +244,7 @@ Webhook 返回 `202` 表示事件已进入当前进程的内存队列。正常�
 | `DELIVERY_PROD_APPROVERS` | 逗号分隔的 GitLab 用户名，忽略大小写。配置名单时，生产审批人还须达到 Hub 项目的 `GITLAB_MIN_ACCESS_LEVEL`。 |
 | `DELIVERY_PROD_MIN_ACCESS_LEVEL` | 名单为空时的生产审批门槛，默认 40（Maintainer）；方案审批沿用普通门槛，默认 30（Developer）。 |
 
-无流程标签的 Issue 使用一个工程会话。主会话按索引读取 `agents/<id>/AGENT.md` 和相关 Skill，直接调用已就绪的工具。只读诊断结束后汇报证据并进入 `IDLE`。变更通过 `detent_submit_plan` 登记方案，进入 `WAITING_PLAN`，用户在 GitLab 点 👍 批准后继续实施。
+每个 Issue 使用一个工程会话。主会话按需读取 `skills/<id>/SKILL.md` 和相关 Skill，直接调用已就绪的工具。只读诊断结束后汇报证据并进入 `IDLE`。显式方案阶段通过 `ExitPlanMode` 登记方案，进入 `WAITING_PLAN`，用户在 GitLab 点 👍 批准后继续实施。
 
 父进程按三档执行工具门禁。
 
@@ -254,7 +254,7 @@ Webhook 返回 `202` 表示事件已进入当前进程的内存队列。正常�
 
 模型代理在父进程脱敏并认证请求，向上游发送 Messages 和 token 计数请求前，仅在配置 `AGENT_MODEL` 时覆盖请求中的模型名。
 
-交付服务在每轮及每次审批时重读 Hub 默认分支上的 `agents/<id>/AGENT.md`。在文件头声明 Issue 标签（`label`）、模式（`mode`）、所需能力包（`requires`）和审批档位（`approver_tier`），正文编写操作步骤。例如在 `agents/release/AGENT.md` 中约定使用 `rel-` 前缀，合并后下一张发版单即可采用新规范，无需改代码或重启 Pod。[发版 SOP 示例](./examples/hub-workspace/agents/release/AGENT.md)
+在 Hub 的 `skills/<name>/SKILL.md` 中填写 name、description 和具体操作步骤。例如在 `skills/release/SKILL.md` 中约定使用 `rel-` 前缀，合并后下一张发版单即可采用新规范，无需改代码或重启 Pod。[发版 SOP 示例](./examples/hub-workspace/skills/release/SKILL.md)
 
 预置的 `delivery::release` 使用默认启用的 `gitlab-release` 能力包，发版审批锁定目标项目、Tag 和完整 SHA。可通过 `DELIVERY_ENABLE_RELEASE_TOOLS=false` 关闭此包。`delivery::code` 使用基础工作区工具。可选的 `jumpserver` 能力包提供 `delivery::audit` 只读巡检和 `delivery::env-change` 环境变更所需的工具。选定流程缺少能力时，编排器会发出配置提示，并在调用 Agent 前回到 `IDLE`。
 

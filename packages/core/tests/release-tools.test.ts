@@ -36,8 +36,8 @@ it('registers the optional pack and lists bounded, searchable tags', async () =>
   const { gitlab, ctx, list } = await setup();
   const pack = createGitLabReleaseCapability({ gitlab });
   expect(pack).toMatchObject({ name: 'gitlab-release', enabled: true, tools: [
-    { name: 'detent_list_tags', policy: 'readonly' }, { name: 'detent_create_release', policy: 'always_approve' },
-    { name: 'detent_trigger_pipeline', policy: 'coding_auto' },
+    { name: 'detent_list_tags', policy: 'readonly' }, { name: 'detent_create_release', policy: 'write' },
+    { name: 'detent_trigger_pipeline', policy: 'write' },
   ] });
   const schema = z.object(list.schema);
   expect(schema.safeParse({ project: 0 }).success).toBe(false);
@@ -77,13 +77,12 @@ it('checks commit existence, tag availability and the newest pipeline in order',
   gitlab.listPipelinesBySha.mockResolvedValueOnce([{ id: 2, status: 'success' }, { id: 3, status: 'failed' }])
     .mockResolvedValueOnce([{ id: 2, status: 'failed' }, { id: 3, status: 'success' }]);
   expect(await release.guard!(input, ctx)).toMatchObject({ ok: false, reason: expect.stringContaining('流水线') });
-  expect(await release.guard!(input, ctx)).toEqual({ ok: true });
-  expect(await release.guard!(input, ctx)).toEqual({ ok: true });
+  expect(await release.guard!(input, ctx)).toEqual({ ok: true, policy: 'manual' });
   expect(gitlab.getCommit).toHaveBeenCalledWith(7, sha);
   expect(gitlab.getTag).toHaveBeenCalledWith(7, input.tag_name);
   expect(gitlab.listPipelinesBySha).toHaveBeenCalledWith(7, sha);
   const unblocked = await setup(false);
-  expect(await unblocked.release.guard!(input, ctx)).toEqual({ ok: true });
+  expect(await unblocked.release.guard!(input, ctx)).toEqual({ ok: true, policy: 'manual' });
   expect(unblocked.gitlab.listPipelinesBySha).not.toHaveBeenCalled();
 });
 
@@ -135,8 +134,8 @@ it('rechecks the tag after a human approves the card', async () => {
   gitlab.getTag.mockResolvedValue(tag);
   const approval = (await ctx.repo.getLatestPendingApproval(ctx.session.id))!;
   await ctx.repo.resolveApprovalRequest(approval.id, 'APPROVED', 'dev');
-  const resumed = new PermissionGate({ ...context, controller: new AbortController(), previousDecision: (await ctx.repo.getApproval(approval.id))! });
-  await expect(resumed.invokeExtension(tool, input)).rejects.toThrow('已存在');
+  const resumed = new PermissionGate({ ...context, controller: new AbortController() });
+  await expect(resumed.executeApproved((await ctx.repo.getApproval(approval.id))!)).rejects.toThrow('已存在');
   expect(gitlab.createRelease).not.toHaveBeenCalled();
   expect(gitlab.createTag).not.toHaveBeenCalled();
 });

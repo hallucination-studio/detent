@@ -1,6 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { loadConfig, loadHubCapabilities, resolveSecretRef, resolveSecretTemplate, resolveHubMcpCapabilities,
-  parseHubAgentMarkdown } from '../src/index.js';
+import { loadConfig, loadHubCapabilities, resolveSecretRef, resolveSecretTemplate, resolveHubMcpCapabilities } from '../src/index.js';
 import { configuredSecrets, redactGitUrl } from '../src/gitlab/redact.js';
 
 it('loads only named nonblank vault entries and redacts overlapping values longest first', () => {
@@ -38,76 +37,22 @@ it('distinguishes absent, invalid and typed Hub policy at the specified revision
 it('resolves permitted MCP headers and policies and skips disabled or invalid endpoints before connecting', async () => {
   const sample = { type: 'mcp', url: 'https://test.example/mcp', transport: 'http', headers: { Authorization: 'Bearer ${secret:T}' },
     readonly_tools: ['lookup'], approver_tier: 'prod' };
-  const connect = vi.fn().mockResolvedValue({ name: 'good', enabled: true, tools: [] });
   const entries = { good: sample, missing: { ...sample, headers: { Token: '${secret:X}' } }, off: { ...sample, enabled: false },
     ...Object.fromEntries(['ftp://host', 'http://a:b@host', 'http://host?', 'http://host#'].map((url, i) => ['bad' + i, { ...sample, url }])) };
-  const packs = await resolveHubMcpCapabilities({ present: true, invalid: false, entries }, { T: 'canary' }, connect);
-  expect(connect).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ name: 'good', approverTier: 'prod', toolPolicies: { lookup: 'readonly' },
-    transport: { type: 'streamable-http', url: sample.url, headers: { Authorization: 'Bearer canary' } } }), expect.objectContaining({ scoped: true, resolvedHeaders: true }));
+  const packs = resolveHubMcpCapabilities({ present: true, invalid: false, entries }, { T: 'canary' });
+  expect(packs[0].mcpServer).toMatchObject({ name: 'good', approverTier: 'prod', toolPolicies: { lookup: 'readonly' },
+    type: 'http', url: sample.url, headers: { Authorization: 'Bearer canary' } });
   expect(packs.filter(pack => pack.enabled).map(pack => pack.name)).toEqual(['good']);
   expect(packs[1].setupHint).toBe('服务端缺少密钥 DETENT_SECRET_X');
 });
 
-it('parses optional account and prefix lists for a Hub Agent', () => {
-  const source = "---\nlabel: test\naccount: '  review  '\nallow_prefixes: ['read status', list]\n---\nRules";
-  const parse = (text: string) => parseHubAgentMarkdown('test', 'agents/test/AGENT.md', text);
-  expect(parse(source)).toMatchObject({ account: 'review', allowPrefixes: ['read status', 'list'] });
-  expect(parse(source.replace("['read status', list]", "[invalid"))).toBeNull();
-});
-
-it.each(['same-origin', 'cross-origin'] as const)('closes legacy SSE streams after discovery and dispatch (%s endpoint)', async mode => {
-  let output!: ReadableStreamDefaultController<Uint8Array>;
-  let streams = 0, posts = 0, closed = 0;
-  const push = (event: string, data: string) => output.enqueue(new TextEncoder().encode('event: ' + event + '\r\ndata: ' + data + '\r\n\r\n'));
-  const http = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
-    expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer test-token');
-    if (!init?.method) {
-      streams++;
-      return new Response(new ReadableStream<Uint8Array>({
-        start(controller) { output = controller; push('endpoint', mode === 'same-origin' ? '/rpc?session=1' : 'https://elsewhere.test/rpc'); },
-        cancel() { closed++; },
-      }));
-    }
-    expect(String(url)).toBe('https://mcp.test/rpc?session=1');
-    posts++;
-    const { method, id } = JSON.parse(String(init.body));
-    if (id) {
-      const result = method === 'initialize' ? { protocolVersion: '2024-11-05' } : method === 'tools/list'
-        ? { tools: [{ name: 'read', inputSchema: { type: 'object' } }] } : { structuredContent: { result: 'test-token' } };
-      push('message', JSON.stringify({ jsonrpc: '2.0', id, result }));
-    }
-    return new Response(null, { status: 202 });
-  });
-  try {
-    const [pack] = await resolveHubMcpCapabilities({ present: true, invalid: false, entries: { x: {
-      type: 'mcp', transport: 'sse', url: 'https://mcp.test/sse', headers: { Authorization: 'Bearer ${secret:T}' },
-    } } }, { T: 'test-token' });
-    if (mode === 'same-origin') {
-      expect(pack.enabled).toBe(true);
-      await expect(pack.tools[0].execute({}, {} as never)).resolves.toEqual({ result: '***' });
-      expect(streams).toBe(2);
-    } else {
-      expect(pack.enabled).toBe(false);
-      expect(posts).toBe(0);
-    }
-    expect(closed).toBe(streams);
-  } finally { http.mockRestore(); }
-});
-
-it('keeps host environment references literal inside resolved Hub headers', async () => {
+it('keeps host environment references literal inside resolved Hub headers', () => {
   const token = '${HOST_ONLY}';
-  const stub = vi.spyOn(globalThis, 'fetch').mockImplementation(async (_url, init) => {
-    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ' + token);
-    const { id, method } = JSON.parse(String(init?.body));
-    return id ? Response.json({ jsonrpc: '2.0', id, result: method === 'initialize' ? { protocolVersion: '2025-03-26' } : { tools: [] } })
-      : new Response(null, { status: 202 });
-  });
   vi.stubEnv('HOST_ONLY', 'host-credential');
   try {
-    const [pack] = await resolveHubMcpCapabilities({ present: true, invalid: false, entries: { service: {
-      type: 'mcp', transport: 'http', url: 'https://service.test', headers: { Authorization: 'Bearer ${secret:X}' },
+    const [pack] = resolveHubMcpCapabilities({ present: true, invalid: false, entries: { service: {
+      type: 'mcp', transport: 'sse', url: 'https://service.test', headers: { Authorization: 'Bearer ${secret:X}' },
     } } }, { X: token });
-    expect(pack.enabled).toBe(true);
-    expect(stub).toHaveBeenCalledTimes(3);
-  } finally { vi.unstubAllEnvs(); stub.mockRestore(); }
+    expect(pack.mcpServer).toMatchObject({ type: 'sse', headers: { Authorization: 'Bearer ' + token } });
+  } finally { vi.unstubAllEnvs(); }
 });

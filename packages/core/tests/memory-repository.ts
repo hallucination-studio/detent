@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   validateSequence,
   type InboxInput,
+  type ReopenNote,
   type MrRunInput,
   type MrRunPatch,
   newWatchRows,
@@ -311,16 +312,24 @@ export class InMemoryDetentRepository implements DetentRepository {
     return true;
   }
   async enqueueSessionInbox(input: InboxInput) {
-    if (this.inbox.some(row => row.sessionId === input.sessionId && row.eventId === input.eventId)) return false;
     const session = this.sessions.get(input.sessionId);
     if (!session || session.status === 'DONE') return false;
+    return this.insertInbox(input);
+  }
+  async reopenIssueSession(id: string, note?: ReopenNote) {
+    const session = this.sessions.get(id);
+    if (session?.sessionKind !== 'issue') return false;
+    if (note && !this.insertInbox({ ...note, sessionId: id, sourceKind: 'note' })) return false;
+    if (session.status === 'DONE') {
+      Object.assign(session, { status: 'IDLE', permissionMode: 'default', recoveryAttempts: 0, updatedAt: new Date() });
+    } else if (!note) return false;
+    return true;
+  }
+  private insertInbox(input: InboxInput) {
+    if (this.inbox.some(row => row.sessionId === input.sessionId && row.eventId === input.eventId)) return false;
     this.inbox.push({ ...input, senderUsername: input.senderUsername ?? null, discussionId: input.discussionId ?? null,
       id: this.inbox.length + 1, status: 'PENDING', createdAt: new Date(), consumedAt: null });
     return true;
-  }
-  async getFollowupSession(parent: IssueSessionRow) {
-    const event = this.inbox.find(row => row.eventId.startsWith('followup:' + parent.id + ':'));
-    return event ? this.getSession(event.sessionId) : null;
   }
   async drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string, firstOnly?: boolean) {
     const session = this.sessions.get(sessionId);
@@ -383,14 +392,14 @@ export class InMemoryDetentRepository implements DetentRepository {
     return pending.map(a => a.id);
   }
   async recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: string) {
-    const row = await this.createApprovalRequest(id, 'TOOL_USE', tool, input, false, 'detent:' + mode);
+    const row = await this.createApprovalRequest(id, 'TOOL_USE', tool, input, false, undefined, 'detent:' + mode);
     return row.id;
   }
-  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>, isProd = false, autoApprover?: string) {
+  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>, isProd = false, remoteToolName?: string, autoApprover?: string) {
     const a: ApprovalRequestRow = {
       id: randomUUID(),
       sessionId: id,
-      approvalType: type, isProd,
+      approvalType: type, isProd, remoteToolName,
       toolName: tool,
       toolInput: structuredClone(input),
       gitlabNoteId: null,

@@ -13,7 +13,7 @@ Turns a single Hub Issue into a cross-repository feature implementation session 
 
 ```mermaid
 flowchart LR
-    Issue(["Hub Issue\nlabel: delivery::code"]) --> Plan["Plan Mode\nInspect target repos (read-only)\ndetent_submit_plan()"]
+    Issue(["Hub Issue\nlabel: delivery::code"]) --> Plan["Plan Mode\nInspect target repos (read-only)\nExitPlanMode()"]
     Plan -->|"👍 Approved"| Code["Coding Mode\ndetent_checkout_worktree() x N\nEdit + Test + detent_commit_and_push()"]
     Code --> MRs["detent_create_mr() x N\nAuto-assign @detent-bot to MRs"]
     MRs --> Merge1["Human Merges MR #1\n(MR #2 still open)"]
@@ -22,8 +22,8 @@ flowchart LR
     MergeN -->|"All MRs merged"| Resume["Auto-Resume Hub Issue\nVerify pipelines -> detent_close_issue()"]
 ```
 
-- **Key Files**: [`examples/hub-workspace/agents/code-delivery/AGENT.md`](../../examples/hub-workspace/agents/code-delivery/AGENT.md), [`packages/core/src/workspace/mcp-tools.ts`](../../packages/core/src/workspace/mcp-tools.ts), [`packages/delivery/src/webhooks/merge-request.ts`](../../packages/delivery/src/webhooks/merge-request.ts).
-- **How to Customize**: Edit Hub `agents/code-delivery/AGENT.md` and `skills/gitlab-mr-conventions/SKILL.md` to specify required test commands, commit message conventions, or change `close_policy` (`auto` / `approve` / `manual`).
+- **Key Files**: [`examples/hub-workspace/skills/code-delivery/SKILL.md`](../../examples/hub-workspace/skills/code-delivery/SKILL.md), [`packages/core/src/workspace/mcp-tools.ts`](../../packages/core/src/workspace/mcp-tools.ts), [`packages/delivery/src/webhooks/merge-request.ts`](../../packages/delivery/src/webhooks/merge-request.ts).
+- **How to Customize**: Edit Hub `skills/code-delivery/SKILL.md` and `skills/gitlab-mr-conventions/SKILL.md` to specify required test commands, commit message conventions.
 
 ---
 
@@ -81,17 +81,17 @@ Self-service GitLab repository onboarding so teams can connect new projects or e
 
 ```mermaid
 flowchart LR
-    Open(["Hub Issue\nlabel: agent::onboarding\napprover_tier: prod"]) --> Check["GitLab API GET\nInspect Bot access & existing hooks"]
+    Open(["Hub Issue\nlabel: agent::onboarding"]) --> Check["GitLab API GET\nInspect Bot access & existing hooks"]
     Check --> Perm{"Bot has Maintainer (40)\non all targets?"}
     Perm -->|"No"| AskGrant["Stop & list exact projects\nPrompt user to grant @bot Maintainer"]
-    Perm -->|"Yes"| Plan["detent_submit_plan()\n👍 Plan Approved"]
+    Perm -->|"Yes"| Plan["ExitPlanMode()\n👍 Plan Approved"]
     Plan --> Apply["GitLab API POST or PUT\nPost Prod Approval Card"]
     Apply -->|"Prod Approver 👍\nDirect-Execute (resume)"| Setup["Create Repo / Upsert Webhook\n(5 events + GITLAB_WEBHOOK_SECRET)"]
     Setup --> Done["Verify results -> detent_close_issue()"]
 ```
 
-- **Key Files**: [`examples/hub-workspace/agents/onboarding/AGENT.md`](../../examples/hub-workspace/agents/onboarding/AGENT.md), [`packages/core/src/gitlab/client.ts`](../../packages/core/src/gitlab/client.ts).
-- **How to Customize**: Enabled automatically when `DETENT_PUBLIC_URL` and `GITLAB_WEBHOOK_SECRET` are set. Edit Hub `agents/onboarding/AGENT.md` to enforce naming rules or group restrictions.
+- **Key Files**: [`examples/hub-workspace/skills/onboarding/SKILL.md`](../../examples/hub-workspace/skills/onboarding/SKILL.md), [`packages/core/src/gitlab/client.ts`](../../packages/core/src/gitlab/client.ts).
+- **How to Customize**: Enabled automatically when `DETENT_PUBLIC_URL` and `GITLAB_WEBHOOK_SECRET` are set. Edit Hub `skills/onboarding/SKILL.md` to enforce naming rules or group restrictions.
 
 ---
 
@@ -99,16 +99,16 @@ flowchart LR
 
 ### What It Provides
 `agent::image-sync` mirrors external container images to an internal registry (e.g., Harbor) via either:
-- **Zero-Config GitOps Path** (`requires: []`): Opens an MR in your GitOps sync repository and waits for CI to mirror the image.
-- **External MCP Capability Path** (`requires: [harbor-sync]`): Calls a remote HTTP/SSE MCP server governed by Detent's approval cards and server-side secret injection.
+- **Zero-Config GitOps Path**: Opens an MR in your GitOps sync repository and waits for CI to mirror the image.
+- **External MCP Capability Path** (enable `harbor-sync` in `capabilities.json`): Calls a remote HTTP/SSE MCP server governed by Detent's approval cards and server-side secret injection.
 
 ### How to Add Your Own Custom SOP + External MCP Pack (Zero Detent Code Changes)
 
 ```mermaid
 flowchart LR
     Step1["1. Add Server Secret\nDETENT_SECRET_MY_TOKEN=..."] --> Step2["2. Register MCP Pack in Hub\ncapabilities.json\n(type: mcp, transport: http|sse,\nreadonly_tools, approver_tier)"]
-    Step2 --> Step3["3. Add Hub SOP\nagents/my-sop/AGENT.md\n(label: agent::my-sop,\nrequires: [my-pack])"]
-    Step3 --> Step4["4. Optional: Add Skill & Template\nagents/my-sop/skills/.../SKILL.md\n.gitlab/issue_templates/my-sop.md"]
+    Step2 --> Step3["3. Add Hub SOP\nskills/my-sop/SKILL.md\n(name and description)"]
+    Step3 --> Step4["4. Optional: Add Skill & Template\nskills/my-sop/resources\n.gitlab/issue_templates/my-sop.md"]
     Step4 --> Live["Immediately Live on Next Issue!\n• readonly_tools run freely\n• All other MCP tools post Approval Cards"]
 ```
 
@@ -131,25 +131,19 @@ flowchart LR
 
 - Tools listed in `readonly_tools` execute automatically without interrupting the user.
 - Every **other** remote tool automatically becomes `always_approve`, posting an Approval Card governed by `approver_tier` (`standard` or `prod`).
-- Secret values (`DETENT_SECRET_HARBOR_MCP_TOKEN`) are injected only in the parent process and never exposed to the agent's sandbox, logs, or GitLab comments.
+- The parent resolves `DETENT_SECRET_HARBOR_MCP_TOKEN` and sends the header to the SDK over its initialize channel. The model request, tool trace, and GitLab comments redact the credential.
 
-#### Step 2 — Create Hub `agents/my-sop/AGENT.md`
+#### Step 2 — Create Hub `skills/my-sop/SKILL.md`
 
 ```markdown
 ---
-label: agent::my-sop
-mode: governed
-requires: [harbor-sync]
-approver_tier: standard
-close_policy: auto
-allow_bash: false
-shared_skills: [gitlab-mr-conventions]
+name: my-sop
 description: Mirror verified external images into internal Harbor
 ---
 
 # Custom SOP Instructions
 
-1. Inspect the source image digest using `get_tag_digest` and submit a plan via `detent_submit_plan`.
+1. Inspect the source image digest using `get_tag_digest` and submit a plan via `ExitPlanMode`.
 2. After plan approval, call the governed sync tool and wait for approval.
 3. Verify the mirrored digest matches and call `detent_close_issue`.
 ```

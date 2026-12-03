@@ -10,11 +10,12 @@
 
 - **系统架构、无状态 Pod 生命周期与 MySQL 增量模型**：[docs/DESIGN.md](docs/DESIGN.md)
 - **用户交互与黑盒验收**遵循 [设计第十章](docs/DESIGN.md#十-产品交互与用户体验准则user-first-principles)，覆盖审批卡、重置、身份、跨仓引用和路径脱敏。
+- **Hub Issue 重开**的授权、实时状态与评论入箱顺序见架构设计第 6.1 节。Issue 与 MR 的沙箱、transcript 和轮次清理统一由 `TurnRuntime` 维护。
 - **分阶段实施路线与验收标准**：[docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
 - **代码架构红线、通用质量规则与单测规范（权威审查规则）**：[`.opencodereview/rule.json`](.opencodereview/rule.json)
   - 包含：`@detent/core` 零业务污染边界、无状态沙箱与 MySQL 增量写入、生产三道门禁、反过度设计/过度实现、反静默吞日志、严重性能隐患、反机械单元测试专项红线。
-- **会话自主性与审批**：新 Issue 默认允许沙箱开发，`/plan` 进入方案模式，`/mode ask|auto|turbo` 按 Hub 权限切换外部操作审批。V7 Phase 3 以 `detent_gitlab_api`、`jms_exec` 和 `jms_job` 承接接入、巡检与交付。治理写入、生产直执、跨会话 MR 校验与审计边界见 [架构设计](docs/DESIGN.md) 的 `PermissionGate` 说明。
-- **环境变量与 Hub 工作区规范示例**：[.env.example](.env.example)、[examples/hub-workspace/AGENT.md](examples/hub-workspace/AGENT.md)
+- **会话自主性与审批**：新 Issue 默认允许沙箱开发，`/plan` 进入方案模式，`/mode ask|auto|turbo` 按 Hub 权限切换外部操作审批。V7 Phase 4 在单条轮次评论中展示 Todo 和子智能体协作。Hub 使用根 AGENTS.md、skills/ 和原生 .claude/agents/，标签不参与工具审批分级。V7 Phase 3 以 `detent_gitlab_api`、`jms_exec` 和 `jms_job` 承接接入、巡检与交付。Claude bridge 先执行根守卫，再应用 SDK 日常权限与 PermissionRequest 裁决。Hub 可用 `.claude/settings.json` 声明 deny/ask。治理写入、生产直执、跨会话 MR 校验与审计边界见 [架构设计](docs/DESIGN.md) 的 `PermissionGate` 说明。
+- **环境变量与 Hub 工作区规范示例**：[.env.example](.env.example)、[examples/hub-workspace/AGENTS.md](examples/hub-workspace/AGENTS.md)
 
 ---
 

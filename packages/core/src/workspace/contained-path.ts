@@ -1,14 +1,12 @@
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { isHubScopePath } from './hub-paths.js';
+import { protectedRepositoryPath } from './hub-paths.js';
 
 function allowedPath(root: string, target: string, write: boolean) {
   const rel = path.relative(root, target);
   if (rel === '..' || rel.startsWith('..' + path.sep) || path.isAbsolute(rel)) return false;
   if (!write) return true;
-  const parts = rel.toLowerCase().split(path.sep);
-  return !isHubScopePath(rel) &&
-    !parts.some(part => ['.git', '.agent', '.mcp.json'].includes(part));
+  return !protectedRepositoryPath(rel.split(path.sep).join('/'), true);
 }
 
 export async function contained(root: string, value: unknown, write: boolean) {

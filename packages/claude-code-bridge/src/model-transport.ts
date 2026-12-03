@@ -1,4 +1,4 @@
-import { formatHttpError, logError, redactGitUrl, scrubJson } from '@detent/core';
+import { formatHttpError, logError, mcpToolPolicy, redactGitUrl, scrubJson, type McpServerSpec } from '@detent/core';
 import { once } from 'node:events';
 import { createServer, request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -33,7 +33,7 @@ async function readModelError(response: IncomingMessage, status: number, secrets
 
 // Claude Code runs shell tools with its own environment. Authenticate only the
 // upstream Messages request in the parent and stream SSE back to this turn.
-export async function openModelTransport(baseUrl: string, apiKey: string, secrets: readonly string[], modelName?: string, disallowedTools: readonly string[] = []) {
+export async function openModelTransport(baseUrl: string, apiKey: string, secrets: readonly string[], modelName?: string, disallowedTools: readonly string[] = [], externalMcpServers: readonly McpServerSpec[] = []) {
   const base = URL.canParse(baseUrl) ? new URL(baseUrl) : undefined;
   if (!base || !['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash)
     throw Error('Invalid AGENT_BASE_URL');
@@ -53,7 +53,12 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const message = JSON.parse(Buffer.concat(chunks).toString('utf8'));
       if (Array.isArray(message.tools)) {
-        message.tools = message.tools.filter((tool: { name?: string } | null) => !disallowedTools.includes(tool?.name ?? ''));
+        message.tools = message.tools.filter((tool: { name?: string } | null) => {
+          const name = tool?.name ?? '';
+          if (disallowedTools.includes(name)) return false;
+          if (!name.startsWith('mcp__') || name.startsWith('mcp__detent__')) return true;
+          return externalMcpServers.some(server => mcpToolPolicy(server, name.slice(5)));
+        });
       }
       for (const key of ['messages', 'system', 'tools', 'metadata']) {
         if (Object.hasOwn(message, key)) message[key] = scrubJson(message[key], value => redactGitUrl(value, credentials));

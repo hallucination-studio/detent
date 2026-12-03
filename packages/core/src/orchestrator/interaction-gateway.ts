@@ -65,12 +65,12 @@ export class InteractionGateway {
 
   async openInteraction(s: IssueSessionRow, type: ApprovalType, tool: string, input: Record<string, unknown>, channel: Channel,
     describe: (approverHint?: string) => ApprovalCardSpec | Promise<ApprovalCardSpec>, options: {
-      workspaceRoot?: string; isProd?: boolean; profile?: TurnProfile; stream?: { noteId: number; streamer: NoteStreamer };
+      workspaceRoot?: string; isProd?: boolean; remoteToolName?: string; profile?: TurnProfile; stream?: { noteId: number; streamer: NoteStreamer };
     } = {}) {
     const target = await options.profile?.resolveApproverHint?.({ projectId: s.hubProjectId, approvalType: type, toolName: tool, toolInput: input });
     const hint = typeof target === 'string' ? target : target?.hint;
     const isProd = options.isProd || (typeof target === 'object' && target.isProd);
-    const row = await this.repo.createApprovalRequest(s.id, type, tool, input, isProd);
+    const row = await this.repo.createApprovalRequest(s.id, type, tool, input, isProd, options.remoteToolName);
     const ticket = ticketFor(row);
     try {
       await this.reportExpired(row.replacedIds, channel);

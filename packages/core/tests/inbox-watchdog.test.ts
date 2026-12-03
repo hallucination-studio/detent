@@ -97,7 +97,7 @@ it('revises a plan when a comment arrives during publication of its approval car
     const { repo, gitlab, run, pod, other } = await setup(root);
     const session = await repo.getOrCreateSession(1, 5, 'plan');
     run.mockImplementation(async ({ gate, prompt }) => {
-      await gate.invokeExtension('mcp__detent__detent_submit_plan', { plan: prompt });
+      await gate.canUseTool('ExitPlanMode', { plan: prompt });
       return 'Waiting for review';
     });
     let firstCard: string | undefined;
@@ -176,6 +176,35 @@ it('dispatches an HTTP note into the inbox before the opening webhook releases i
     release();
     await app.close();
     for (const mock of [schema, identity, lookup, inbox, lease, opened, policy, watches]) mock.mockRestore();
+  }
+});
+
+it('commits a reopening comment while the closing pod still owns the lease', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-reopen-lease-'));
+  try {
+    const { repo, pod, other, run, gitlab } = await setup(root);
+    gitlab.hasApprovalPermission.mockResolvedValue(true);
+    gitlab.getIssue.mockResolvedValue({ state: 'opened', labels: [] });
+    const s = await repo.getOrCreateSession(1, 42, 'original request');
+    await repo.acquireSessionLease(s.id, 'closing-pod', 30);
+    await repo.updateSessionState(s.id, { status: 'DONE', agentSessionId: 'original', permissionMode: 'plan', recoveryAttempts: 2 });
+    const delivery = pod.handleUserIntent(1, 42, { type: 'PROMPT', comment: 'adjust the fix', userId: 7, username: 'dev' }, 'reopening-note');
+    try {
+      await vi.waitFor(async () => expect(await repo.getSession(s.id)).toMatchObject({
+        status: 'IDLE', lockedByPod: 'closing-pod', permissionMode: 'default', recoveryAttempts: 0,
+      }));
+      await other.handleIssueOpened({ object_kind: 'issue', project: { id: 1 }, user: { id: 7, username: 'dev' },
+        object_attributes: { action: 'reopen', iid: 42, title: 'original request' } });
+      expect(gitlab.createIssueNote).not.toHaveBeenCalled();
+      expect(run).not.toHaveBeenCalled();
+    } finally {
+      await repo.releaseSessionLease(s.id, 'closing-pod');
+      await delivery;
+    }
+    expect(run.mock.calls.map(([turn]) => turn.prompt)).toEqual(['@dev: adjust the fix']);
+    expect(await repo.getSession(s.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
+  } finally {
+    await rm(root, { recursive: true, force: true });
   }
 });
 

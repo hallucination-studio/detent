@@ -158,6 +158,7 @@ export interface ApprovalRequestRow {
   isProd?: boolean;
   gitlabNoteId: number | null;
   toolName: string;
+  remoteToolName?: string | null;
   toolInput: Record<string, unknown>;
   status: ApprovalStatus;
   decidedBy: string | null;

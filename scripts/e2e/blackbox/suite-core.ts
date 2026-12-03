@@ -161,7 +161,7 @@ export async function C4(h: Driver) {
   assert.ok(preCard?.body.includes('**已批准** · 由 @detent-bot'), 'Missing Bot pre execution approval');
   assert.ok((await h.gl.noteAwards(hub, iid, preCard!.id)).some(a => a.name === 'thumbsup' && a.user.username === bot));
   const pre = await h.deployed(h.ns('pre'), tag);
-  const children = (await h.gl.listIssues(hub)).filter(i => i.author.username === bot && i.description.includes('detent:followup-from=#' + iid + ' '));
+  const children = (await h.gl.listIssues(hub)).filter(i => i.author.username === bot && i.labels.includes('delivery::env-change') && i.description.includes(sha) && i.description.includes(tag));
   assert.equal(children.length, 1);
   const child = children[0];
   assert.ok(child.labels.includes('delivery::env-change') && child.description.includes('@e2e-sre') && child.description.includes(sha));
@@ -181,6 +181,8 @@ export async function C4(h: Driver) {
     await h.label(issue, 'done');
     return mr;
   }
+  await h.gl.assignIssue(hub, child.iid, [h.ctx.botId]);
+  await h.gl.postNote(hub, child.iid, '/plan', 'sre');
   const prodMr = await production(child.iid, tag, preMr.iid, () => h.absent(h.ns('prod')));
   const prod = await h.deployed(h.ns('prod'), tag);
   const chart = await h.gl.getFile(helm.id, 'Chart.yaml');

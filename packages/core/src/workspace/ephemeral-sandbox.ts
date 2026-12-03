@@ -4,11 +4,10 @@ import * as fs from 'node:fs/promises';
 import path from 'node:path';
 import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
-import type { SandboxScope } from '../extensions.js';
 import type { GitLabClient } from '../gitlab/client.js';
-import { GitLabError, redactGitUrl } from '../gitlab/client.js';
+import { redactGitUrl } from '../gitlab/client.js';
 import type { IssueSessionRow, SessionWorktreeRow } from '../types.js';
-import { isHubPathSegment } from './hub-paths.js';
+import { hubPermissions } from './hub-permissions.js';
 
 const localBranchHeader = 'Detent-Local-Branch\n';
 
@@ -17,6 +16,7 @@ export interface TurnSandbox {
   agentHome: string;
   workspaceRoot: string;
   mrMergeParent?: string;
+  hubPermissions?: ReturnType<typeof hubPermissions>;
 }
 export type WorkspaceGitLab = Pick<
   GitLabClient,
@@ -191,22 +191,25 @@ export class EphemeralSandbox {
       throw error;
     }
   }
-  async prepareTurnSandbox(session: IssueSessionRow, scope?: SandboxScope): Promise<TurnSandbox> {
+  async turnPaths(): Promise<TurnSandbox> {
     await fs.mkdir(this.config.ephemeralRoot, { recursive: true });
     const rootDir = path.join(await fs.realpath(this.config.ephemeralRoot), 'turn-' + randomUUID());
-    await fs.mkdir(rootDir, { mode: 0o700 });
-    const s = {
+    return {
       rootDir,
       agentHome: path.join(rootDir, 'home'),
       workspaceRoot: path.join(rootDir, 'workspace'),
     };
+  }
+  async prepareTurnSandbox(session: IssueSessionRow, paths?: TurnSandbox): Promise<TurnSandbox> {
+    const s = paths ?? await this.turnPaths();
+    await fs.mkdir(s.rootDir, { mode: 0o700 });
     try {
-      await fs.mkdir(s.agentHome);
+      await fs.mkdir(path.join(s.agentHome, '.agent', 'plans'), { recursive: true, mode: 0o700 });
       await fs.mkdir(path.join(s.workspaceRoot, 'projects'), { recursive: true });
       const trees = await this.repo.listActiveWorktrees(session.id);
       const hydration = trees.map(tree => this.restoreTree(s, tree));
-      if (session.sessionKind === 'issue') hydration.push(this.copyHub(s, session.hubProjectId, scope));
-      else if (this.config.gitlabHubProjectId > 0) hydration.push(this.copyHub(s, this.config.gitlabHubProjectId, { mrSharedOnly: true }));
+      if (session.sessionKind === 'issue') hydration.push(this.copyHub(s, session.hubProjectId));
+      else if (this.config.gitlabHubProjectId > 0) hydration.push(this.copyHub(s, this.config.gitlabHubProjectId));
       // Join every clone before cleanup, including when a sibling clone has failed.
       const results = await Promise.allSettled(hydration);
       for (const result of results) if (result.status === 'rejected') throw result.reason;
@@ -216,53 +219,34 @@ export class EphemeralSandbox {
       throw error;
     }
   }
-  private async copyHub(s: TurnSandbox, project: number, scope?: SandboxScope & { mrSharedOnly?: boolean }) {
-    let hub;
-    try {
-      hub = await this.gitlab.getProject(project);
-    } catch (error) {
-      if (scope?.mrSharedOnly && error instanceof GitLabError && [403, 404].includes(error.status)) return;
-      throw error;
-    }
-    if (scope?.mrSharedOnly && !hub) return;
+  private async copyHub(s: TurnSandbox, project: number) {
+    const hub = await this.gitlab.getProject(project);
+    if (!hub) throw Error('无法读取 Hub 权限配置');
     const dir = path.join(s.rootDir, 'hub');
     await this.clone(s, hub.http_url_to_repo, this.config.gitlabHubDefaultBranch, dir);
     const entries = await fs.readdir(dir, { withFileTypes: true });
-    const copy = (name: string) => fs.cp(path.join(dir, name), path.join(s.workspaceRoot, name), {
-      recursive: true,
-      filter: async (file) => !(await fs.lstat(file)).isSymbolicLink(),
+    const claude = entries.find(entry => entry.name === '.claude');
+    if (claude && !claude.isDirectory()) throw Error('Invalid Hub .claude directory');
+    const native = claude ? await fs.readdir(path.join(dir, '.claude'), { withFileTypes: true }) : [];
+    const policy = native.find(entry => entry.name === 'settings.json');
+    if (policy) {
+      if (!policy.isFile()) throw Error('Invalid Hub .claude/settings.json file');
+      s.hubPermissions = hubPermissions(await fs.readFile(path.join(dir, '.claude', policy.name), 'utf8'));
+    }
+    const copy = (source: string, target = source) => fs.cp(path.join(dir, source), path.join(s.workspaceRoot, target), {
+      recursive: true, filter: async file => !(await fs.lstat(file)).isSymbolicLink(),
     });
-    const common = scope?.mrSharedOnly ? ['AGENT.md', 'skills']
-      : scope?.agentDir ? ['AGENT.md'] : ['AGENT.md', 'agents', 'skills'];
-    for (const entry of entries) {
-      if (common.includes(entry.name)) await copy(entry.name);
+    const instructions = ['AGENTS.md', 'AGENT.md'].find(name => entries.some(entry => entry.name === name && entry.isFile()));
+    if (instructions) {
+      await copy(instructions, 'AGENTS.md');
+      await fs.symlink('AGENTS.md', path.join(s.workspaceRoot, 'CLAUDE.md'));
     }
-    const agentDir = scope?.agentDir;
-    if (agentDir && isHubPathSegment(agentDir) && entries.some(entry => entry.name === 'agents' && entry.isDirectory())) {
-      const agents = await fs.readdir(path.join(dir, 'agents'), { withFileTypes: true });
-      if (agents.some(entry => entry.name === agentDir && entry.isDirectory())) await copy(path.join('agents', agentDir));
+    if (entries.some(entry => entry.name === 'skills' && entry.isDirectory())) {
+      await copy('skills');
+      await fs.mkdir(path.join(s.workspaceRoot, '.claude'), { recursive: true });
+      await fs.symlink('../skills', path.join(s.workspaceRoot, '.claude/skills'));
     }
-    const sharedSkills = new Set(scope?.sharedSkills?.filter(isHubPathSegment).map(name => name.toLowerCase()));
-    if (sharedSkills.size && entries.some(entry => entry.name === 'skills' && entry.isDirectory())) {
-      const skills = await fs.readdir(path.join(dir, 'skills'), { withFileTypes: true });
-      // Match normalized names while preserving the Hub's spelling for Read paths.
-      const names = skills.filter(entry => entry.isDirectory() && isHubPathSegment(entry.name)).map(entry => entry.name).sort();
-      for (const skill of sharedSkills) {
-        const matches = names.filter(name => name.toLowerCase() === skill);
-        let selected = matches[0];
-        if (matches.length > 1) {
-          // If directories differ only by case, follow the manifest used by the loader.
-          for (const name of matches) {
-            const children = await fs.readdir(path.join(dir, 'skills', name), { withFileTypes: true });
-            if (children.some(entry => entry.name === 'SKILL.md' && !entry.isDirectory())) {
-              selected = name;
-              break;
-            }
-          }
-        }
-        if (selected) await copy(path.join('skills', selected));
-      }
-    }
+    if (native.some(entry => entry.name === 'agents' && entry.isDirectory())) await copy('.claude/agents');
     await fs.rm(dir, { recursive: true, force: true });
   }
   async restoreTree(s: TurnSandbox, t: SessionWorktreeRow) {

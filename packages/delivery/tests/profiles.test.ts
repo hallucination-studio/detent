@@ -35,7 +35,6 @@ async function resolve(labels: string[], env = {}, capabilities?: DetentCapabili
   const resolveProfile = createDeliveryTurnProfileResolver(loadDeliveryConfig(env), { hubDefaultBranch: 'stable', capabilities });
   const currentProfile = (context: Partial<ProfileContext> = {}) => resolveProfile({ session, repo, gitlab, ...context });
   const profile = await currentProfile();
-  expect(gitlab.getIssue).toHaveBeenCalledWith(1, issue.iid);
   return { profile, gitlab, currentProfile };
 }
 
@@ -93,13 +92,11 @@ it('keeps the production role and project ID on the card when both GitLab lookup
   expect(logged).toHaveBeenCalledWith(expect.stringContaining('cannot list members'));
 });
 
-it('completes inspections without Plan approval and enforces readonly on a default-mode resume', async () => {
+it('completes inspections without Plan approval and retains workspace access on a default-mode resume', async () => {
   const { repo, gitlab, notes, config, deliveryConfig, client } = await deliveryFixture(['delivery::audit']);
-  const run = vi.fn(async ({ gate, tools, sandbox }: TurnInput) => {
+  const run = vi.fn(async ({ gate, sandbox }: TurnInput) => {
     await gate.invokeExtension('mcp__detent__jms_exec', { asset_ids: ['web01'], commands: ['uptime'] });
-    for (const name of ['Write', 'Edit', 'Bash', 'mcp__detent__detent_create_mr', 'mcp__detent__jms_job'])
-      expect(await gate.preflight(name, { file_path: sandbox.workspaceRoot + '/file', command: 'git status' })).toMatchObject({ behavior: 'deny' });
-    await expect(tools.invoke('detent_create_mr', {})).rejects.toThrow('read-only');
+    expect(await gate.preflight('Write', { file_path: sandbox.workspaceRoot + '/file' })).toMatchObject({ behavior: 'allow' });
     return 'Diagnostic report';
   });
   const orchestrator = new SessionOrchestrator(config, repo, gitlab, { run }, {
@@ -118,20 +115,35 @@ it('completes inspections without Plan approval and enforces readonly on a defau
 });
 
 const agentTemplates = Object.fromEntries(['release', 'audit', 'env-change', 'code-delivery', 'image-sync', 'onboarding'].map(name => {
-  const file = 'agents/' + name + '/AGENT.md';
+  const file = 'skills/' + name + '/SKILL.md';
   return [file, readFileSync(new URL('../../../examples/hub-workspace/' + file, import.meta.url), 'utf8')];
 }));
-function tool(name: string, policy: 'readonly' | 'always_approve') {
+function tool(name: string, policy: 'readonly' | 'write') {
   return defineExtensionTool({ name, policy, description: name, schema: {}, execute: vi.fn() });
 }
 const release = { name: 'gitlab-release', enabled: true,
-  tools: [tool('detent_list_tags', 'readonly'), tool('detent_create_release', 'always_approve')] };
+  tools: [tool('detent_list_tags', 'readonly'), tool('detent_create_release', 'write')] };
 const jumpserver = { name: 'jumpserver', enabled: true,
-  tools: [tool('jms_exec', 'readonly'), tool('jms_job', 'always_approve')] };
-const disabled = { ...jumpserver, enabled: false, setupHint: '请配置 JUMPSERVER_BASE_URL' };
+  tools: [tool('jms_exec', 'readonly'), tool('jms_job', 'write')] };
 const approve = { projectId: 1, userId: 30, username: 'dev', approvalType: 'TOOL_USE' as const, toolName: 'Bash' };
 
-it('rechecks current asset membership, exclusions and the SOP tier before accepting a standard vote', async () => {
+it('allows a readonly profile to approve scoped readonly MCP tools', async () => {
+  const { repo, gitlab } = await deliveryFixture([]);
+  const session = await repo.getOrCreateSession(1, 2, 'inspect');
+  const resolver = createDeliveryTurnProfileResolver(loadDeliveryConfig({}), {
+    resolveTurnProfile: () => ({ readonly: true, enabledMcpServers: ['inventory'] }),
+  });
+  const capabilities: DetentCapabilityPack[] = ['inventory', 'other'].map(name => ({ name, enabled: true, tools: [],
+    mcpServer: { name, type: 'http', url: 'https://inventory.test', toolPolicies: { inspect: 'readonly' } } }));
+  for (const [toolName, allowed] of [['inventory__inspect', true], ['inventory__apply', false], ['other__inspect', false]] as const) {
+    const approval = { ...approve, userId: developer.id, username: developer.username, toolName };
+    const profile = await resolver({ gitlab, repo, session, capabilities, purpose: 'approval', approval });
+    if (allowed) expect(await profile.canApprove!(approval)).toBe(true);
+    else expect(profile.blockedMessage).toContain('授权范围');
+  }
+});
+
+it('rechecks current asset membership, exclusions before accepting a standard vote', async () => {
   const { client } = await deliveryFixture([]);
   const config = loadDeliveryConfig({});
   config.environments = { pre: { match: ['/DEFAULT/pre'], approverTier: 'standard' }, prod: { match: ['label:env:prod'], approverTier: 'prod' } };
@@ -141,8 +153,7 @@ it('rechecks current asset membership, exclusions and the SOP tier before accept
   const releasePack = { ...release, approverTier: 'standard' as const };
   const args = { ...approve, toolName: 'jms_job', toolInput: { environment: 'pre', asset_ids: ['pre1'] } };
   const tag = { ...approve, toolName: 'detent_create_release' };
-  const profileFor = async (files = agentTemplates) => (await resolve(['delivery::release'], {}, [pack, releasePack], files)).profile;
-  const profile = await profileFor();
+  const { profile } = await resolve(['delivery::release'], {}, [pack, releasePack], agentTemplates);
   expect(await profile.canApprove!(tag)).toBe(true);
   expect(await profile.canApprove!(args)).toBe(true);
   for (const toolInput of [{ asset_ids: ['pre1'] }, { environment: 'old', asset_ids: ['pre1'] },
@@ -157,20 +168,17 @@ it('rechecks current asset membership, exclusions and the SOP tier before accept
   expect(await profile.canApprove!({ ...args, userId: 40 })).toBe(true);
   getAsset.mockRejectedValueOnce(Error('asset unavailable'));
   expect(await profile.canApprove!(args)).toBe(false);
-  getAsset.mockResolvedValue(preHost);
-  const file = 'agents/release/AGENT.md';
-  const prod = await profileFor({ ...agentTemplates, [file]: agentTemplates[file].replace('approver_tier: standard', 'approver_tier: prod') });
-  expect(prod.workflow?.approverTier).toBe('prod');
-  for (const request of [args, tag]) expect(await prod.canApprove!(request)).toBe(false);
 });
 
-it('rechecks owners on outstanding cards and fails closed after directory edits', async () => {
+it.each([false, true])('rechecks human owners on outstanding cards, including when Bot is also an owner (%s)', async includeBot => {
   const files = { 'users.json': JSON.stringify(hubUsers) };
   const request = { ...approve, username: 'DEV', toolName: 'jms_job', toolInput: { environment: 'pre', asset_ids: ['web01'] } };
   const pack = { ...jumpserver, environments: {
-    pre: { match: ['web01'], approverTier: 'standard', ownerRefs: ['group:team'], owners: ['stale'] },
+    pre: { match: ['web01'], approverTier: 'standard', ownerRefs: includeBot ? ['group:team', 'bot'] : ['group:team'], owners: ['stale'] },
   }, validJobTargets: async () => true };
   const { currentProfile, profile } = await resolve([], {}, [pack], files);
+  expect(await profile.requiresHumanApproval!(request)).toBe(true);
+  expect(await profile.canApprove!({ ...request, username: 'outsider' })).toBe(false);
   expect(await profile.canApprove!(request)).toBe(true);
   expect(await profile.canApprove!({ ...request, userId: 20 })).toBe(false);
   expect(await profile.resolveApproverHint!(request)).toMatchObject({ hint: expect.stringContaining('@dev'), refs: ['group:team'] });
@@ -192,7 +200,7 @@ it('prioritizes explicit packs and requires tool selection when a caller supplie
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'Sync image');
   const gitlab = { getIssue: vi.fn(), hasApprovalPermission: vi.fn(async () => true) };
-  const explicit = { name: ' Harbor-Sync ', enabled: true, approverTier: 'prod', tools: [tool('harbor-sync__mirror', 'always_approve')] } as const;
+  const explicit = { name: ' Harbor-Sync ', enabled: true, approverTier: 'prod', tools: [tool('harbor-sync__mirror', 'write')] } as const;
   const other = { name: 'image-catalog', enabled: true, tools: [] };
   const resolveTurnProfile = vi.fn<TurnProfileResolver>(() => ({ readonly: false }));
   const resolve = createDeliveryTurnProfileResolver(loadDeliveryConfig({}), { capabilities: [explicit], resolveTurnProfile });
@@ -208,7 +216,7 @@ it('prioritizes explicit packs and requires tool selection when a caller supplie
 
 it('mounts a ready production pack without an SOP and denies its outstanding card after removal', async () => {
   const name = 'publish_artifact';
-  const pack: DetentCapabilityPack = { name: 'artifacts', enabled: true, approverTier: 'prod', tools: [tool(name, 'always_approve')] };
+  const pack: DetentCapabilityPack = { name: 'artifacts', enabled: true, approverTier: 'prod', tools: [tool(name, 'write')] };
   const { profile, currentProfile } = await resolve([], {}, [pack], {});
   expect(profile.enabledExtensionTools).toEqual([name]);
   const request = { ...approve, toolName: name };
@@ -218,98 +226,6 @@ it('mounts a ready production pack without an SOP and denies its outstanding car
   const revoked = await currentProfile({ purpose: 'approval', approval: request });
   expect(revoked.blockedMessage).toBeTruthy();
   expect(await (await currentProfile()).canApprove!({ ...request, userId: 40 })).toBe(false);
-});
-
-it('reads a custom SOP from the configured branch on every resolution and applies its production tier', async () => {
-  const file = 'agents/hotfix/AGENT.md';
-  const files = { [file]: '---\nlabel: delivery::hotfix\nrequires: [gitlab-release]\napprover_tier: prod\n---\nUse hf-* tags.' };
-  const { profile, currentProfile, gitlab } = await resolve(['delivery::hotfix'], {}, [release], files);
-  expect(gitlab.listRepositoryTree).toHaveBeenCalledWith(1, 'agents', 'stable', true);
-  expect(gitlab.getRepositoryFile).toHaveBeenCalledWith(1, 'agents/hotfix/AGENT.md', 'stable');
-  expect(profile).toMatchObject({ name: 'hotfix', readonly: false, disableBash: true,
-    enabledExtensionTools: ['detent_list_tags', 'detent_create_release'], extraSystemPrompt: '当前 Agent：agents/hotfix/AGENT.md\n\nUse hf-* tags.' });
-  expect(profile.sandboxScope?.agentDir).toBe('hotfix');
-  expect(await profile.canApprove!({ ...approve, toolName: 'detent_create_release' })).toBe(false);
-  expect(await profile.canApprove!({ ...approve, toolName: 'detent_create_release', userId: 40 })).toBe(true);
-  expect(await profile.canApprove!({ ...approve, approvalType: 'PLAN', toolName: 'Plan' })).toBe(true);
-  files[file] += '\nVerify the release branch.';
-  expect((await currentProfile()).extraSystemPrompt).toContain('Verify the release branch.');
-});
-
-it('reports optional capability availability and attaches only enabled tools', async () => {
-  const { profile: code } = await resolve(['delivery::code'], {}, [release, disabled], agentTemplates);
-  expect(code.enabledExtensionTools).toEqual([]);
-  const { profile } = await resolve(['delivery::release'], {}, [release, disabled], agentTemplates);
-  expect(profile.enabledExtensionTools).toEqual(release.tools.map(tool => tool.name));
-  expect(profile.extraSystemPrompt?.split('\n').at(-1)).toBe('当前已启用扩展能力：gitlab-release；未启用：jumpserver');
-
-  const file = 'agents/custom/AGENT.md';
-  const { profile: explicit } = await resolve(['agent::custom'], {}, [release, jumpserver], {
-    [file]: '---\nuses: [jumpserver, missing]\n---\nUse available tools.',
-  });
-  expect(explicit.enabledExtensionTools).toEqual(jumpserver.tools.map(tool => tool.name));
-  expect(explicit.extraSystemPrompt?.split('\n').at(-1)).toBe('当前已启用扩展能力：jumpserver；未启用：missing');
-});
-
-it('resolves an Agent with local and shared Skills and enforces its production approval tier', async () => {
-  const files: Record<string, string> = {
-    'agents/Review/AGENT.md': '---\nrequires: [verification]\napprover_tier: prod\nclose_policy: approve\nshared_skills: [COMMON]\n---\nReview the changes.',
-    'agents/Review/skills/ReviewDiff/SKILL.md': '---\nname: Review Diff\ndescription: Inspect the proposed changes.\n---\nFull local instructions.',
-    'skills/Common/SKILL.md': '---\nname: Common Checks\ndescription: Apply the shared checks.\n---\nFull shared instructions.',
-  };
-  const gitlab = {
-    ...hubTree(files),
-    getIssue: vi.fn(async () => ({ ...issue, labels: [' AGENT::REVIEW '], assignees: [{ id: 91, username: 'delivery-bot', name: 'Delivery' }] })),
-    isBotUser: (id?: number) => id === 91,
-    hasApprovalPermission: vi.fn(async (_project: number, level: number, minimum = 30) => level >= minimum),
-  } satisfies ProfileContext['gitlab'];
-  const repo = new InMemoryDetentRepository();
-  const session = await repo.getOrCreateSession(1, issue.iid, issue.title);
-  const verification = { name: 'verification', enabled: true, tools: [tool('confirm_review', 'always_approve')] };
-  const resolveProfile = createDeliveryTurnProfileResolver(loadDeliveryConfig({ DELIVERY_PROD_MIN_ACCESS_LEVEL: '45' }), {
-    hubDefaultBranch: 'stable', capabilities: [verification],
-  });
-  const profile = await resolveProfile({ session, repo, gitlab });
-  expect(profile).toMatchObject({
-    name: 'review', assignedToBot: true, readonly: false, disableBash: true, closePolicy: 'approve', enabledExtensionTools: ['confirm_review'],
-    sandboxScope: { agentDir: 'Review', sharedSkills: ['common'] },
-  });
-  expect(profile.extraSystemPrompt).toBe([
-    '当前 Agent：agents/Review/AGENT.md', '', 'Review the changes.', '', '## 可用 Skills（命中子任务时请用 Read 读取完整规范）',
-    '- Review Diff（agents/Review/skills/ReviewDiff/SKILL.md）：Inspect the proposed changes.',
-    '- Common Checks（skills/Common/SKILL.md）：Apply the shared checks.',
-  ].join('\n'));
-  expect(gitlab.listRepositoryTree.mock.calls).toEqual([[1, 'agents', 'stable', true], [1, 'skills', 'stable', true]]);
-  gitlab.getIssue.mockResolvedValueOnce({ ...issue, labels: [], assignees: [] });
-  const unified = await resolveProfile({ session, repo, gitlab });
-  expect(unified).toMatchObject({ name: 'unified', closePolicy: 'manual', disableBash: false, enabledExtensionTools: ['confirm_review'] });
-  expect(unified.extraSystemPrompt).toContain('review（agents/Review/AGENT.md）');
-  const approval = { ...approve, toolName: 'confirm_review' };
-  expect(await profile.canApprove!(approval)).toBe(false);
-  expect(gitlab.hasApprovalPermission).toHaveBeenLastCalledWith(1, 30, 45);
-  expect(await profile.canApprove!({ ...approval, userId: 45 })).toBe(true);
-  expect(await profile.canApprove!({ ...approval, approvalType: 'PLAN', toolName: 'Plan' })).toBe(true);
-  expect(gitlab.hasApprovalPermission).toHaveBeenLastCalledWith(1, 30);
-});
-
-it('lists available Hub routes and gives setup instructions and ready alternatives for a missing pack', async () => {
-  const { profile } = await resolve(['delivery::env-change'], {}, [release, disabled], agentTemplates);
-  expect(profile).toMatchObject({ readonly: true, disableBash: true, enabledExtensionTools: [] });
-  for (const text of ['jumpserver', disabled.setupHint, '### ⚪ 当前能力尚未开通', 'delivery::release', 'delivery::code', 'agent::image-sync'])
-    expect(profile.blockedMessage).toContain(text);
-  expect(await profile.canApprove!({ ...approve, userId: 50, toolName: 'jms_job' })).toBe(false);
-  const { profile: unified, currentProfile } = await resolve([], {}, [release, disabled], agentTemplates);
-  expect(unified).toMatchObject({ name: 'unified', readonly: false, disableBash: false, closePolicy: 'manual',
-    enabledExtensionTools: ['detent_list_tags', 'detent_create_release'] });
-  for (const menu of [unified.extraSystemPrompt, profile.blockedMessage]) {
-    expect(menu).toContain('仅支持代码定版打 Tag 与 GitLab Release');
-    expect(menu).not.toContain('部署至 dev/pre');
-  }
-  expect(unified.extraSystemPrompt).toContain('audit（未开通）：jumpserver：' + disabled.setupHint);
-  expect(unified.extraSystemPrompt).toContain('code-delivery（agents/code-delivery/AGENT.md）');
-  const approval = await currentProfile({ purpose: 'approval', approval: { approvalType: 'TOOL_USE', toolName: 'detent_create_release' } });
-  expect(await approval.canApprove!({ ...approve, toolName: 'detent_create_release' })).toBe(false);
-  expect(await approval.canApprove!({ ...approve, toolName: 'detent_create_release', userId: 40 })).toBe(true);
 });
 
 it('notifies each project member once per denied production approval and stays silent for outsiders', async () => {
@@ -340,49 +256,12 @@ function userNote(note: string, user = developer) {
   return { object_kind: 'note' as const, project: hub, user, issue, object_attributes: { id: 50, note, noteable_type: 'Issue' } };
 }
 
-it('fits workflow display names into the execution audit column and retains the full SOP path', async () => {
-  const name = 'environment-change-'.repeat(4);
-  const file = 'agents/' + name + '/AGENT.md';
-  const files = { [file]: '---\nlabel: delivery::env-change\nrequires: [jumpserver]\n---\nDeploy.' };
-  const { profile } = await resolve(['delivery::env-change'], {}, [jumpserver], files);
-  expect(profile.name).toBe(name.slice(0, 64));
-  expect(profile.extraSystemPrompt).toContain(file);
-});
-
-it.each([
-  ['delivery::release', 'detent_create_release'], ['delivery::env-change', 'jms_job'],
-])('enforces the production gate and rechecks pending cards after a label switch for %s', async (label, toolName) => {
-  const labels = [label];
-  const files = Object.fromEntries(Object.entries(agentTemplates).map(([name, content]) => [name, content.replace('approver_tier: prod', 'approver_tier: standard')]));
-  const capabilities = [jumpserver, release];
-  const { profile } = await resolve(labels, {}, capabilities, { ...files, 'users.json': JSON.stringify(hubUsers) });
-  expect(await profile.canApprove!({ ...approve, toolName, userId: 50 })).toBe(false);
-  expect(await profile.canApprove!({ ...approve, toolName, username: 'Sre', userId: 20 })).toBe(false);
-  expect(await profile.canApprove!({ ...approve, toolName, username: 'Sre' })).toBe(true);
-  const { profile: byLevel } = await resolve(labels, { DELIVERY_PROD_MIN_ACCESS_LEVEL: '50' }, capabilities, files);
-  expect(await byLevel.canApprove!({ ...approve, toolName, userId: 40 })).toBe(false);
-  expect(await byLevel.canApprove!({ ...approve, toolName, userId: 50 })).toBe(true);
-
-  const { config, repo, gitlab, deliveryConfig } = await deliveryFixture(labels);
-  const session = await repo.getOrCreateSession(1, issue.iid, issue.title);
-  const pending = await repo.createApprovalRequest(session.id, 'TOOL_USE', toolName, {});
-  const orchestrator = new SessionOrchestrator(config, repo, { ...gitlab, ...hubTree(files) }, { run: vi.fn() }, {
-    resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig, { capabilities }),
+it.each(['', 'delivery::audit', 'delivery::env-change', 'agent::unknown'])(
+  'keeps tool availability and approval levels independent of labels (%j)', async label => {
+    const { profile } = await resolve(label ? [label] : [], {}, [jumpserver, release]);
+    expect(profile.blockedMessage).toBeUndefined();
+    expect(profile.enabledExtensionTools).toContain('jms_job');
+    expect(await profile.canApprove!(approve)).toBe(true);
+    expect(await profile.canApprove!({ ...approve, toolName: 'detent_create_release' })).toBe(false);
+    expect(await profile.canApprove!({ ...approve, toolName: 'detent_create_release', userId: 40 })).toBe(true);
   });
-  for (const next of ['agent::image-sync', 'delivery::audit']) {
-    labels[0] = next;
-    await orchestrator.handleUserIntent(1, issue.iid, { type: 'APPROVE', userId: 8, username: 'sre' });
-    expect(await repo.getApproval(pending.id)).toMatchObject({ status: 'PENDING' });
-  }
-});
-
-it.each(['standard', 'prod'])('rejects a close request in a %s readonly profile', async tier => {
-  const file = 'agents/audit/AGENT.md';
-  const files = { [file]: agentTemplates[file].replace('close_policy: auto', 'close_policy: approve')
-    .replace('approver_tier: standard', 'approver_tier: ' + tier) };
-  const { profile } = await resolve(['delivery::audit'], {}, [jumpserver], files);
-  expect(profile).toMatchObject({ readonly: true, closePolicy: 'approve' });
-  const request = { ...approve, toolName: 'detent_close_issue' };
-  expect(await profile.canApprove!({ ...request, userId: 20 })).toBe(false);
-  expect(await profile.canApprove!({ ...request, userId: 40 })).toBe(false);
-});

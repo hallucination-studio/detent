@@ -211,10 +211,11 @@ function routesToOrchestrator(e: WebhookEvent, config: AppConfig,
       if (!resource || (!mr && (a.noteable_type !== 'Issue' || e.project.id !== config.gitlabHubProjectId))) return false;
       if (mr && resource.state === 'opened' && a.discussion_id && a.action === 'update' && a.resolved !== undefined) return true;
       if (a.system || (a.action && a.action !== 'create')) return false;
+      if (!mr) return true; // "Comment & reopen" can carry the Issue's old state.
       if (resource.state === 'closed' || resource.state === 'merged')
         return parseNoteIntent({ noteBody: a.note, userId: e.user.id, username: e.user.username,
           sessionStatus: 'DONE', botUsername: gitlab.getBotIdentity?.()?.username }).type === 'STATUS';
-      return !mr || resource.state === 'opened';
+      return resource.state === 'opened';
     }
   }
 }
@@ -318,6 +319,6 @@ export async function dispatchWebhook(
     const s = await orchestrator.repo.getSessionByIssue(event.project.id, iid);
     const intent = parseNoteIntent({ ...actor, mergeRequest: false, botUsername: orchestrator.gitlab.getBotIdentity?.()?.username, sessionStatus: s?.status ?? 'IDLE', noteBody: event.object_attributes.note });
     if (!s && intent.type !== 'HELP') return;
-    await orchestrator.handleUserIntent(event.project.id, iid, intent, eventId ?? `note/${event.object_attributes.id}`);
+    await orchestrator.handleUserIntent(event.project.id, iid, intent, eventId ?? `note/${event.object_attributes.id}`, event.issue.state === 'closed');
   }
 }

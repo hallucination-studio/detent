@@ -41,7 +41,7 @@ export function createMrTools(gitlab: Pick<GitLabClient, 'listMergeRequestDiffs'
     }),
     defineExtensionTool({
       name: 'detent_sync_target_branch', description: '将目标分支合入当前 MR 的本地源分支并报告冲突。',
-      policy: 'coding_auto', schema: {},
+      policy: 'workspace', schema: {},
       execute: () => host.serialize(async () => {
         const dir = await host.projectDir(sandbox, tree.directoryName);
         const local = (...args: string[]) => git(args, dir, sandbox.agentHome);

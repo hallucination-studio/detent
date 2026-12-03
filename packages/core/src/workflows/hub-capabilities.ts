@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { logError } from '../gitlab/redact.js';
 import type { DetentCapabilityPack } from '../extensions.js';
-import { connectMcpCapabilityPack } from '../extensions/mcp-bridge.js';
+import { mcpCapabilityPack } from '../extensions/mcp-config.js';
 import type { GitLabClient } from '../gitlab/client.js';
 import { isHubPathSegment } from '../workspace/hub-paths.js';
 
@@ -67,10 +67,10 @@ const mcpSchema = z.object({
   readonly_tools: z.array(z.string().min(1)).optional(),
 });
 
-export async function resolveHubMcpCapabilities(
-  doc: HubCapabilitiesDocument, secrets: Record<string, string>, connect = connectMcpCapabilityPack,
-): Promise<DetentCapabilityPack[]> {
-  return Promise.all(Object.entries(doc.entries).filter(([, entry]) => entry.type === 'mcp').map(async ([name, entry]) => {
+export function resolveHubMcpCapabilities(
+  doc: HubCapabilitiesDocument, secrets: Record<string, string>,
+): DetentCapabilityPack[] {
+  return Object.entries(doc.entries).filter(([, entry]) => entry.type === 'mcp').map(([name, entry]) => {
     const disabled = (setupHint: string) => ({ name, enabled: false, setupHint, tools: [] });
     if (entry.enabled === false) return disabled('Hub capabilities.json 已禁用此能力');
     const parsed = mcpSchema.safeParse(entry);
@@ -83,8 +83,7 @@ export async function resolveHubMcpCapabilities(
       return [key, result.ok ? result.value : ''];
     }));
     if (missing.size) return disabled('服务端缺少密钥 ' + [...missing].join('、'));
-    return connect({ name, transport: { type: transport === 'http' ? 'streamable-http' : 'sse', url, headers: resolved },
-      approverTier: approver_tier, toolPolicies: Object.fromEntries((readonly_tools ?? []).map(tool => [tool, 'readonly'])) },
-    { resolvedHeaders: true, secrets: Object.values(secrets), scoped: true });
-  }));
+    return mcpCapabilityPack({ name, transport: { type: transport === 'http' ? 'streamable-http' : 'sse', url, headers: resolved },
+      approverTier: approver_tier, toolPolicies: Object.fromEntries((readonly_tools ?? []).map(tool => [tool, 'readonly'])) });
+  });
 }

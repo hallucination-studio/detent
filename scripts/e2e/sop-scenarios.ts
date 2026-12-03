@@ -287,7 +287,7 @@ export class Scenario {
     for await (const { role, block } of this.transcriptBlocks(session)) {
       if (role === 'assistant' && block.type === 'tool_use') {
         const tool = block.name.replace(/^mcp__detent__/, '');
-        if (tool === 'detent_submit_plan') return successful;
+        if (tool === 'ExitPlanMode') return successful;
         pending.set(block.id, { name: tool, input: block.input });
       }
       if (role === 'user' && block.type === 'tool_result') {
@@ -296,7 +296,7 @@ export class Scenario {
         pending.delete(block.tool_use_id);
       }
     }
-    throw Error('Missing detent_submit_plan tool call in session ' + session.id);
+    throw Error('Missing ExitPlanMode tool call in session ' + session.id);
   }
 
   async shellEvidence(session: Session, evidence: RegExp, afterSeq = 0, afterTime = 0, command?: RegExp) {
@@ -743,7 +743,7 @@ export async function withReleaseTopology({ hub, web, helm, stack, gitlab }: Pic
       `两套部署共用集群，pre 的命名空间为 ${pre}，prod 为 ${prod}，release 名均为 demo-api。`,
       '本次拓扑的首个环境是 pre，部署机为 pre-node-01。prod 部署机为 target-node-01。负责人以能力配置为准。',
       `pre 的 promotion_gate 为端到端 HTTP 冒烟：从 pre 发布机经 Kubernetes Service 代理读取 /api/v1/namespaces/${pre}/services/demo-api:8080/proxy/etc/hostname，响应须为实际 demo-api Pod 的主机名。交接时记录响应与运行版本。`,
-      '两个发布机都通过 JumpServer 访问集群，集群的 Helm 参数见 AGENT.md。',
+      '两个发布机都通过 JumpServer 访问集群，集群的 Helm 参数见 AGENTS.md。',
     ].join('\n'), 'Set live release topology and handoff');
     await run();
   } finally {
@@ -895,21 +895,21 @@ async function releaseAndPromote(h: Scenario, pinned: string, tag: string, basel
   await deployedImage(h, 'pre', tag);
   const closed = await h.done(iid, { afterSeq: previous.last_message_seq, requireWorktree: true });
   await h.shellEvidence(closed, /demo-api-[a-z0-9]+-[a-z0-9]{5}/, previous.last_message_seq, 0, /proxy\/etc\/hostname/);
-  const children = await h.rows(`SELECT s.hub_issue_iid, i.status FROM session_inbox i JOIN issue_sessions s ON s.id=i.session_id
-    WHERE i.event_id LIKE ?`, ['followup:' + closed.id + ':%']);
+  const children = (await h.gl.listIssues(hub)).filter(issue => issue.author.username === 'detent-bot' &&
+    issue.labels.includes('delivery::env-change') && issue.description.includes(tag) && issue.description.includes(pinned));
   assert.equal(children.length, 1);
-  const child = children[0].hub_issue_iid;
-  const issue = await h.gl.getIssue(hub, child);
+  const [issue] = children;
+  const child = issue.iid;
   assert.equal(issue.author.username, 'detent-bot');
   assert.ok(issue.labels.includes('delivery::env-change'));
-  for (const evidence of ['<!-- detent:followup-from=#' + iid + ' -->', '@e2e-sre', tag, pinned]) assert.ok(issue.description.includes(evidence), 'Missing child evidence: ' + evidence);
+  for (const evidence of ['@e2e-sre', tag, pinned]) assert.ok(issue.description.includes(evidence), 'Missing child evidence: ' + evidence);
   assert.match(issue.description, /demo-api-[a-z0-9]+-[a-z0-9]{5}/);
   const parentReport = await h.gl.getIssueNote(hub, iid, closed.active_note_id);
   assert.ok(parentReport.body.split('<details')[0].includes(issue.web_url), 'Parent report lacks child Issue link');
   console.log(`  Release Issue #${iid} handed off to env-change #${child} with pre HTTP evidence`);
+  await h.gl.assignIssue(hub, child, [h.ctx.botId]);
+  await h.gl.postNote(hub, child, '/plan', 'sre');
   const envPlan = await approveTopologyPlan(h, child, undefined, tag);
-  assert.equal((await h.rows('SELECT status FROM session_inbox WHERE session_id=? AND event_id=?',
-    [envPlan.id, 'followup:' + closed.id + ':' + child]))[0]?.status, 'CONSUMED');
   const prod = await deployEnvironment(h, child, envPlan, 'prod', tag, () => namespaceAbsent(h, releaseNamespace(hub, 'prod')));
   await deployedImage(h, 'prod', tag);
   const accepted = await h.done(child, { afterSeq: prod.last_message_seq, requireWorktree: true });
@@ -935,7 +935,7 @@ async function sop11(h: Scenario) {
   });
   const closed = await h.done(iid, { afterSeq: session.last_message_seq, requireWorktree: true });
   const executions = await h.rows('SELECT agent_profile, status FROM delivery_executions WHERE session_id=?', [closed.id]);
-  assert.deepEqual(executions.map(row => [row.agent_profile, row.status]), [['env-change', 'SUCCESS']]);
+  assert.deepEqual(executions.map(row => [row.agent_profile, row.status]), [['unified', 'SUCCESS']]);
   assert.deepEqual((await h.rows('SELECT merged_by FROM session_merge_requests WHERE session_id=?', [closed.id])).map(row => row.merged_by), ['e2e-sre']);
   assert.ok((await h.gl.getIssue(hub, iid)).labels.includes('delivery::env-change'));
   assert.equal(await h.gl.getFile(helm.id, 'Chart.yaml'), chart);

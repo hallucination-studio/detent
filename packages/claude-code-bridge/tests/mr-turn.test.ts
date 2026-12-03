@@ -7,6 +7,8 @@ import { note, opened, setup } from '../../core/tests/mr-fixture.js';
 import { ClaudeCodeRunner } from '../src/runner.js';
 import { turnMcpClient } from './turn-mcp-client.js';
 
+// The SDK query is scripted in this suite, so it has no model HTTP peer.
+vi.mock('../src/model-transport.js', () => ({ openModelTransport: async () => ({ url: 'http://model.invalid', close() {} }) }));
 vi.mock('@anthropic-ai/claude-agent-sdk', async original => {
   const sdk = await original<typeof import('@anthropic-ai/claude-agent-sdk')>();
   return { ...sdk, query: vi.fn() };
@@ -28,12 +30,12 @@ it('checks out the assigned source, registers only MR tools, resolves a real sha
     const [tree] = await repo.listActiveWorktrees(t.session.id);
     expect(tree).toMatchObject({ branchName: 'feature', baseBranch: 'main', status: 'ACTIVE' });
     const dir = path.join(t.sandbox.workspaceRoot, 'projects', tree.directoryName);
-    expect((await readdir(t.sandbox.workspaceRoot)).sort()).toEqual(['AGENT.md', 'projects']);
-    expect(t.systemPrompt).toContain('评审或修改前读取工作区 AGENT.md 和相关 Skill。');
+    expect((await readdir(t.sandbox.workspaceRoot)).sort()).toEqual(['AGENTS.md', 'CLAUDE.md', 'projects']);
+    expect(t.systemPrompt).toContain('评审或修改前读取工作区 AGENTS.md 和相关 Skill。');
     for (const text of ['GitLab MR org/project2 (#2)!1 · Review me', 'project: 2', 'Read、Glob、Grep 查看 projects/' + tree.directoryName, mr.title, mr.description!, 'feature → main', '草稿：是', '合并冲突：是', 'lint', 'tracked:7', tree.directoryName])
       expect(t.systemPrompt).toContain(text);
     expect(t.systemPrompt).not.toContain('test-secret');
-    for (const command of ['sh check.sh', 'cat check.sh && cat health.txt', 'cd projects/' + tree.directoryName + ' && git status && git remote -v'])
+    for (const command of ['npm test', 'git status', 'npm run check'])
       expect(await t.gate.canUseTool('Bash', { command })).toMatchObject({ behavior: 'allow' });
     expect(decide).not.toHaveBeenCalled();
     expect(await repo.getLatestPendingApproval(t.session.id)).toBeNull();
@@ -47,7 +49,7 @@ it('checks out the assigned source, registers only MR tools, resolves a real sha
     expect(diff).toContain('[diff truncated]');
     expect(diff).not.toContain('test-secret');
     expect(await invoke(extensions[1])).toMatchObject([{ id: 'thread-a', notes: [{ body: 'review ***', position: { new_line: 7 } }] }]);
-    const push = (directory_name: string) => t.tools.invoke('detent_commit_and_push', { directory_name, commit_message: 'resolve conflict' });
+    const push = (directory_name: string) => t.gate.invokeExtension('mcp__detent__detent_commit_and_push', { directory_name, commit_message: 'resolve conflict' });
     const sibling = await repo.upsertWorktree({ ...tree, targetProjectId: 3, directoryName: 'other' });
     await expect(push('other')).rejects.toThrow(/MR worktree/);
     await repo.archiveWorktree(sibling.id);
@@ -59,8 +61,9 @@ it('checks out the assigned source, registers only MR tools, resolves a real sha
     expect(await t.gate.preflight('Edit', { file_path: path.join(dir, 'tracked') })).toMatchObject({ behavior: 'allow' });
     await writeFile(path.join(dir, 'tracked'), 'resolved');
     vi.mocked(query).mockImplementationOnce(({ options }) => (async function* () {
-      const client = turnMcpClient(options!);
-      expect(await client.list()).toEqual([...allowed, ...extensions, 'detent_watch', 'detent_unwatch', 'AskUserQuestion']);
+      const client = await turnMcpClient(options!);
+      expect(await client.list()).toEqual([...allowed, ...extensions, 'detent_watch', 'detent_unwatch']);
+      expect(options!.tools).toContain('AskUserQuestion');
       await client.call('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'resolve conflict' });
       yield { type: 'result', session_id: t.session.agentSessionId, subtype: 'success', result: 'ok' };
     })() as ReturnType<typeof query>);

@@ -84,8 +84,8 @@ it('checkpoints, archives work and publishes the final note before closing', asy
 it('requires an approved plan, resolved approvals and merged MRs before scheduling closure', async () => {
   const { repo, session, gitlab, run, pod, turn, status } = await setup({ closePolicy: 'auto' });
   run.mockImplementationOnce(async ({ gate }) => {
-    await expect(gate.invokeExtension(tool, input)).rejects.toThrow('detent_submit_plan');
-    await gate.invokeExtension('mcp__detent__detent_submit_plan', { plan: 'Finish and verify the work' });
+    await expect(gate.invokeExtension(tool, input)).rejects.toThrow('ExitPlanMode');
+    await gate.canUseTool('ExitPlanMode', { plan: 'Finish and verify the work' });
     return 'plan';
   });
   await turn('plan');
@@ -198,14 +198,15 @@ it.each(['thumbsup', 'thumbsdown'])('honors %s on a close approval after cold ho
   const body = gitlab.createIssueNote.mock.lastCall![2];
   expect(body).toContain('验收通过\n### 标题\n\\/reject');
   expect(body).toContain('请项目成员');
-  if (reaction === 'thumbsdown') run.mockImplementationOnce(async ({ gate }) => {
-    await expect(gate.invokeExtension(tool, input)).rejects.toThrow('拒绝');
+  if (reaction === 'thumbsdown') run.mockImplementationOnce(async ({ prompt }) => {
+    expect(prompt).toContain('审批人拒绝');
     return 'kept open';
   });
   await dispatchWebhook(pod, {
     object_kind: 'emoji', project_id: 1, issue: { iid: 42 }, user: { id: 4, username: 'dev' },
     object_attributes: { awardable_type: 'Note', awardable_id: card.gitlabNoteId!, name: reaction },
   });
+  expect(run).toHaveBeenCalledTimes(reaction === 'thumbsup' ? 1 : 2);
   expect(await status()).toBe(reaction === 'thumbsup' ? 'DONE' : 'IDLE');
   expect(gitlab.closeIssue).toHaveBeenCalledTimes(reaction === 'thumbsup' ? 1 : 0);
 });

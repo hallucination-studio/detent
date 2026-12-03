@@ -37,7 +37,7 @@ flowchart TD
     Reply -->|"Target Human Owner\nexplicitly Break-Glass + Reason"| RecordRisk["Record @owner + Risk Reason"] --> SubmitPlan
     PreOK -->|"Yes"| SubmitPlan
 
-    InspectTarget --> SubmitPlan["detent_submit_plan()\nTarget assets, scope, verification & rollback"]
+    InspectTarget --> SubmitPlan["ExitPlanMode()\nTarget assets, scope, verification & rollback"]
     SubmitPlan --> PlanApprove{"👍 Plan Approved"}
     PlanApprove --> Implement["Edit target env config only\nRun helm lint / yamllint\nCreate MR + @target-owner"]
     Implement --> MergeWait{"Target Env Owner\nMerges MR"}
@@ -106,7 +106,7 @@ sequenceDiagram
 
 | Component | File | What It Enforces |
 | :--- | :--- | :--- |
-| **SOP Definition** | [`examples/hub-workspace/agents/env-change/AGENT.md`](../../examples/hub-workspace/agents/env-change/AGENT.md) | `label: delivery::env-change`, `requires: [jumpserver]`, `close_policy: auto`, `shared_skills: [env-topology, gitlab-mr-conventions, ansible-conventions, helm-conventions]`. |
+| **SOP Definition** | [`examples/hub-workspace/skills/env-change/SKILL.md`](../../examples/hub-workspace/skills/env-change/SKILL.md) | Native skill instructions and acceptance criteria. |
 | **Predecessor & Break-Glass Policy** | [`examples/hub-workspace/skills/env-topology/SKILL.md`](../../examples/hub-workspace/skills/env-topology/SKILL.md) | Defines forward-promotion checks, whole-env diffing, blocking rules, and Break-Glass authorization requirements. |
 | **Sender Attribution in Inbox** | [`packages/core/src/orchestrator/session-orchestrator.ts`](../../packages/core/src/orchestrator/session-orchestrator.ts) | Always formats pending comments with `@senderUsername:` via `formatInboxMessages` so Break-Glass verifies the true GitLab comment author. |
 | **Named Owner Approval & Denial** | [`packages/delivery/src/agents/profiles.ts`](../../packages/delivery/src/agents/profiles.ts) | `canApprove` enforces membership in `environments.<env>.owners` + GitLab project access + live asset match. `formatApprovalDenial` replies with the exact `@owner` mention when someone else clicks 👍. |
@@ -123,13 +123,9 @@ Edit `skills/env-topology/SKILL.md` (e.g., `dev -> staging -> pre -> prod`) and 
 ### 4.2 Switch Ansible Host Selection from JumpServer Nodes to Repo Inventory *(Hub Edit, Zero Restart)*
 Edit `skills/ansible-conventions/SKILL.md` to instruct the agent to parse `inventories/<env>/hosts.yml` and cross-check every host against `jms_list_assets`.
 
-### 4.3 Require Explicit Human Approval Before Closing the Issue *(Hub Edit, Zero Restart)*
-In Hub `agents/env-change/AGENT.md`, change frontmatter:
-```yaml
-close_policy: approve   # Posts a Closure Approval Card instead of auto-closing
-# or:
-close_policy: manual    # Never closes automatically; human closes manually
-```
+### 4.3 Control issue closure
+
+Leave the Issue unassigned to the Bot for manual closure. An application that requires an approval card for closure can set `TurnProfile.closePolicy` to `approve`.
 
 ### 4.4 Enforce Production Approval When No Per-Env `owner` Is Configured *(Hub `users.json` + Fallback)*
 If an environment omits `owner` in `capabilities.json`:

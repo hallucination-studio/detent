@@ -43,11 +43,11 @@ export async function L1(h: Driver) {
     h.ctx.pod.check();
   });
 
-  const agent = 'AGENT.md', skill = 'skills/env-topology/SKILL.md';
+  const agent = 'AGENTS.md', skill = 'skills/env-topology/SKILL.md';
   const template = new URL('../../../examples/hub-workspace/', import.meta.url);
   const [official, officialSkill] = await Promise.all([agent, skill].map(path => readFile(new URL(path, template), 'utf8')));
   const previous = await h.gl.getFile(hub, agent);
-  assert.notEqual(previous, official, 'Installed AGENT.md already current');
+  assert.notEqual(previous, official, 'Installed AGENTS.md already current');
   assert.notEqual(await h.gl.getFile(hub, skill), officialSkill, 'Installed Skill already current');
   const custom = '企业规范：上线窗口须由当班运营记录交接编号。';
   const installed = previous + '\n' + custom + '\n';
@@ -66,6 +66,6 @@ export async function L1(h: Driver) {
   assert.equal(await h.gl.headSha(hub), base, 'Upgrade wrote directly to Hub main');
   const proposed = await h.gl.getFile(hub, agent, upgradeMr.sha);
   assert.ok(proposed.includes(custom), 'Upgrade removed corporate policy');
-  for (const line of official.split('\n').filter(Boolean)) assert.ok(proposed.includes(line), 'Official AGENT.md content missing');
+  for (const line of official.split('\n').filter(Boolean)) assert.ok(proposed.includes(line), 'Official AGENTS.md content missing');
   assert.equal(await h.gl.getFile(hub, skill, upgradeMr.sha), officialSkill);
 }

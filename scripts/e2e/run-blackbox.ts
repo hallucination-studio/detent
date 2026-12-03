@@ -256,11 +256,11 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
         if (initial) {
           const templates = join(tmp, 'installed-templates');
           await cp(join(root, 'examples/hub-workspace'), templates, { recursive: true });
-          const agent = join(templates, 'AGENT.md'), skill = join(templates, 'skills/env-topology/SKILL.md');
+          const agent = join(templates, 'AGENTS.md'), skill = join(templates, 'skills/env-topology/SKILL.md');
           const [currentAgent, currentSkill] = await Promise.all([agent, skill].map(path => readFile(path, 'utf8')));
           const previousAgent = currentAgent.split('\n').filter(line => !line.includes('detent_watch')).join('\n');
           const previousSkill = currentSkill.split('\n## 默认环境矩阵')[0];
-          assert.notEqual(previousAgent, currentAgent, 'Missing AGENT.md edition delta');
+          assert.notEqual(previousAgent, currentAgent, 'Missing AGENTS.md edition delta');
           assert.notEqual(previousSkill, currentSkill, 'Missing Skill edition delta');
           await Promise.all([writeFile(agent, previousAgent), writeFile(skill, previousSkill)]);
           selector.push('-e', 'DETENT_HUB_TEMPLATE_DIR=/state/installed-templates');
@@ -303,7 +303,7 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
         };
       }
       await gl.upsertFile(hub, 'capabilities.json', JSON.stringify(caps), 'Connect environment inventory');
-      await gl.upsertFile(hub, 'AGENT.md', (await gl.getFile(hub, 'AGENT.md')) +
+      await gl.upsertFile(hub, 'AGENTS.md', (await gl.getFile(hub, 'AGENTS.md')) +
         '\n主机仅授权 ops 普通账号，/etc/detent-demo 归 ops:ops 管理，无 sudo 权限。pre 和生产发布机共用 K3s 集群。\n', 'Document host permissions and shared cluster');
     }
     if (['C3', 'R1', 'S3'].includes(test.id)) {

@@ -67,7 +67,7 @@ export async function initMySqlSchema(pool: Pool) {
       INDEX idx_watch_group(group_id, status), INDEX idx_watch_reconcile(status, next_check_at),
       INDEX idx_watch_expires(status, expires_at, id))`,
     `approval_requests (id CHAR(36) PRIMARY KEY, ${sessionFK}, approval_type VARCHAR(32) NOT NULL,
-      is_prod BOOLEAN NOT NULL DEFAULT FALSE, gitlab_note_id BIGINT, tool_name VARCHAR(128) NOT NULL, tool_input JSON NOT NULL,
+      is_prod BOOLEAN NOT NULL DEFAULT FALSE, gitlab_note_id BIGINT, tool_name VARCHAR(128) NOT NULL, remote_tool_name TEXT, tool_input JSON NOT NULL,
       status VARCHAR(32) NOT NULL DEFAULT 'PENDING', decided_by VARCHAR(128), decision_comment TEXT,
       created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), decided_at DATETIME(3),
       INDEX(session_id, status, created_at), INDEX(gitlab_note_id))`,
@@ -98,6 +98,7 @@ export async function initMySqlSchema(pool: Pool) {
     ['issue_sessions', 'approval_mode', "VARCHAR(16) NOT NULL DEFAULT 'auto'"],
     ['issue_sessions', 'reset_at', 'DATETIME(3)'],
     ['approval_requests', 'is_prod', 'BOOLEAN NOT NULL DEFAULT FALSE'],
+    ['approval_requests', 'remote_tool_name', 'TEXT'],
     ['mr_workflow_runs', 'is_prod', 'BOOLEAN NOT NULL DEFAULT FALSE'],
     ['session_inbox', 'sender_id', 'BIGINT'],
   ]) {

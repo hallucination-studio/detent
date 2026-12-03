@@ -28,6 +28,11 @@ export function gitlabApiResource(path: string, body?: unknown) {
   return resource;
 }
 
+export function isManagedHookWrite(method: string, resource: string, body: unknown) {
+  return (method === 'POST' || method === 'PUT') && /^\/projects\/[^/]+\/hooks(?:\/\d+)?$/.test(resource) &&
+    !!body && typeof body === 'object' && 'url' in body && body.url === '$detent_webhook';
+}
+
 // Only ordinary collaboration endpoints can receive automatic write approval.
 // New routes, repository changes (including protected refs), hooks and administration require a human.
 export function manualGitLabWrite(method: unknown, path: unknown, body: unknown) {

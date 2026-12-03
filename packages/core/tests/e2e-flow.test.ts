@@ -1,6 +1,7 @@
 import { MergeRequestOrchestrator } from '../src/orchestrator/mr-orchestrator.js';
 import { GitLabClient } from '../src/gitlab/client.js';
 import { it, expect, vi } from 'vitest';
+import { z } from 'zod';
 import { mkdtemp, mkdir, readdir, readFile, appendFile, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
@@ -28,6 +29,8 @@ const issue = {
   url: '',
 };
 const opened = { object_kind: 'issue' as const, project, user: actor, object_attributes: issue };
+const reopened = { ...opened, object_attributes: { ...issue, action: 'reopen' as const } };
+const reopenNote = '> 🔄 工单已重新打开，保留此前上下文。请直接回复需要补充或调整的内容。';
 const note = (body: string, user = actor) => ({
   object_kind: 'note' as const,
   project,
@@ -56,7 +59,7 @@ async function mockGitLab(root: string) {
     notes,
     isBotUser: (id?: number) => id === 99,
     getBotIdentity: () => ({ id: 99, username: 'bot', name: 'Bot' }),
-    getIssue: vi.fn(async (_project: number, _iid: number) => ({ ...issue, author: { id: 17, username: 'requester', name: 'Requester' }, labels: ['review'] })),
+    getIssue: vi.fn<GitLabClient['getIssue']>(async () => ({ ...issue, author: { id: 17, username: 'requester', name: 'Requester' }, labels: ['review'] })),
     hasApprovalPermission: async (_: number, user: number) => user === actor.id,
     createIssueNote: async (_: number, __: number, body: string) => ({ id: notes.push(body) }),
     getIssueNote: async (_: number, __: number, id: number) => ({ id, body: notes[id - 1] }),
@@ -96,7 +99,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
         if (t.session.permissionMode === 'plan') {
           expect(t.resume).toBe(false);
           await log('plan');
-          await t.gate.invokeExtension('mcp__detent__detent_submit_plan', { plan: '方案：修改两个服务。' });
+          await t.gate.canUseTool('ExitPlanMode', { plan: '方案：修改两个服务。' });
           return '方案：修改两个服务。';
         }
         expect(t.resume).toBe(true);
@@ -104,7 +107,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
         const paths: string[] = [];
         for (const project of [2, 3])
           paths.push(
-            String(await t.tools.invoke('detent_checkout_worktree', { project, branch_name: 'issue/42' })),
+            String(await t.gate.invokeExtension('mcp__detent__detent_checkout_worktree', { project, branch_name: 'issue/42' })),
           );
         const edited = path.join(t.sandbox.workspaceRoot, 'projects', paths[0], 'work');
         if (dirs.length === 2) {
@@ -112,16 +115,16 @@ it('auto-allows local development, resumes an extension approval and a user ques
           await log('coding');
         } else expect(await readFile(edited, 'utf8')).toBe('in progress');
         if (dirs.length < 4) {
-          const permission = await t.gate.canUseTool('Bash', { command: 'npm install ioredis' });
+          const permission = await t.gate.canUseTool('Bash', { command: 'npm run build' });
           expect(permission.behavior).toBe('allow');
-          await t.gate.invokeExtension('mcp__detent__release', {});
+          if (dirs.length === 2) await t.gate.invokeExtension('mcp__detent__release', {});
           await log('question');
         }
-        const question = await t.gate.canUseTool('AskUserQuestion', { questions: [{ question: '目标分支？' }] });
-        expect(question).toMatchObject({ behavior: 'allow', updatedInput: { answers: { '目标分支？': 'main' } } });
+        if (dirs.length === 3) await t.gate.canUseTool('AskUserQuestion', { questions: [{ question: '目标分支？' }] });
+        expect(t.prompt).toContain('审批说明：main');
         for (const [i, dir] of paths.entries()) {
           await writeFile(path.join(t.sandbox.workspaceRoot, 'projects', dir, 'done'), 'yes');
-          await t.tools.invoke('detent_commit_and_push', {
+          await t.gate.invokeExtension('mcp__detent__detent_commit_and_push', {
             directory_name: dir,
             commit_message: 'implement',
           });
@@ -132,7 +135,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
             title: 'feature',
             description: i === 0 ? 'See org/project1#420\n\n来源工单：#42' : 'See org/project1#42',
           };
-          const mr = await t.tools.invoke('detent_create_mr', mrInput);
+          const mr = await t.gate.invokeExtension('mcp__detent__detent_create_mr', mrInput);
           t.progress({ id: String(i), name: 'detent_create_mr', input: JSON.stringify(mrInput), result: JSON.stringify(mr) });
         }
         await log('done');
@@ -140,11 +143,12 @@ it('auto-allows local development, resumes an extension approval and a user ques
       }),
     };
     const errors: unknown[] = [];
-    const decide = vi.fn().mockResolvedValue({ risk_class: { type: 'choice', choice: 'needs_human' } });
+    const decide = vi.fn().mockResolvedValueOnce({ risk_class: { type: 'choice', choice: 'needs_human' } })
+      .mockResolvedValue({ risk_class: { type: 'choice', choice: 'safe_reversible' }, safe_to_auto_approve: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 1 } });
     function pod(podId: string) {
       const orch = new SessionOrchestrator({ ...config, podId }, repo, gitlab, runner, {
         decisionClient: { provider: 'custom', threshold: 0.9, decide },
-        tools: [{ name: 'release', description: 'Release', schema: {}, policy: 'always_approve', execute: vi.fn() }],
+        tools: [{ name: 'release', description: 'Release', schema: {}, policy: 'write', execute: vi.fn() }],
       });
       const client = Object.assign(new GitLabClient(config, async () => { throw Error('Unexpected GitLab API call'); }), gitlab, {
         listOpenMergeRequestsByBranch: vi.fn().mockResolvedValue([{ iid: 1 }]),
@@ -215,8 +219,8 @@ it('auto-allows local development, resumes an extension approval and a user ques
     });
     expect(gitlab.notes.some(body => body.includes('🔍 工具调用轨迹（2 步）') && body.includes('2. **`detent_create_mr`**'))).toBe(true);
     expect(ids.size).toBe(1);
-    expect(decide).toHaveBeenCalledOnce();
-    expect(runner.run.mock.calls[2][0].prompt).toContain('工具 release，参数 {}');
+    expect(decide.mock.calls.map(([input]) => input.tool)).toEqual(['release']);
+    expect(runner.run.mock.calls[2][0].prompt).toContain('工具 release 已由');
     expect(runner.run.mock.calls[3][0].prompt).toContain('AskUserQuestion');
     expect(new Set(dirs).size).toBe(4);
     expect(await repo.listSessionMergeRequests(s.id)).toHaveLength(2);
@@ -259,7 +263,7 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
         if (t.resume) expect((await readFile(transcript, 'utf8')).length).toBeGreaterThan(0);
         else await expect(readFile(transcript)).rejects.toMatchObject({ code: 'ENOENT' });
         await appendFile(transcript, JSON.stringify({ type: 'assistant', uuid: randomUUID() }) + '\n');
-        if (t.session.permissionMode === 'plan') await t.gate.invokeExtension('mcp__detent__detent_submit_plan', { plan: t.prompt });
+        if (t.session.permissionMode === 'plan') await t.gate.canUseTool('ExitPlanMode', { plan: t.prompt });
         return t.prompt;
       }),
     };
@@ -295,13 +299,17 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     expect(reset.lastMessageSeq).toBe(1);
     expect(await repo.getSessionMessages(first.id)).toHaveLength(1);
     await pod.handleIssueClosed(1, 42);
-    const reopened = { ...opened, object_attributes: { ...issue, action: 'reopen' as const } };
+    await repo.updateSessionState(reset.id, { permissionMode: 'plan', recoveryAttempts: 2 });
+    const beforeReopen = runner.run.mock.calls.length;
     await send(reopened);
     await send(reopened);
     expect(await repo.getSessionByIssue(1, 42)).toMatchObject({
       id: reset.id, status: 'IDLE', permissionMode: 'default', agentSessionId: reset.agentSessionId,
-      lastMessageSeq: 2,
+      lastMessageSeq: 1, recoveryAttempts: 0,
     });
+    expect(runner.run).toHaveBeenCalledTimes(beforeReopen);
+    expect(gitlab.notes.filter(body => body === reopenNote)).toHaveLength(1);
+    expect(gitlab.syncIssueStatusLabel).toHaveBeenLastCalledWith(1, 42, 'IDLE');
     await send(note('/plan'));
     const oldPlan = (await repo.getLatestPendingApproval(reset.id))!;
     const count = modes.length;
@@ -311,7 +319,89 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     expect(await repo.drainSessionInbox(reset.id)).toEqual([]);
     expect(await repo.getSession(reset.id)).toMatchObject({ status: 'IDLE', agentSessionId: null });
     expect(gitlab.notes[oldPlan.gitlabNoteId! - 1]).toContain('已失效** · 工单已重置');
+    await pod.handleIssueClosed(1, 42);
+    await send(reopened);
+    expect(gitlab.notes.at(-1)).toBe(reopenNote);
+    expect(await repo.getSession(reset.id)).toMatchObject({ status: 'IDLE', agentSessionId: null, lastMessageSeq: 0 });
+    expect(runner.run).toHaveBeenCalledTimes(count);
     expect(await readdir(config.ephemeralRoot)).toEqual([]);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it.each(['reopen first', 'comment first', 'comment during acknowledgement'] as const)(
+  'runs only the new comment when GitLab delivers %s', async order => {
+    const root = await mkdtemp(path.join(tmpdir(), 'detent-reopen-'));
+    const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns'), GITLAB_WEBHOOK_SECRET: 'test' });
+    const repo = new InMemoryDetentRepository();
+    const gitlab = await mockGitLab(root);
+    const run = vi.fn(async (turn: TurnInput) => 'Processed ' + turn.prompt);
+    const pod = new SessionOrchestrator(config, repo, gitlab, { run });
+    const app = createWebhookApp(config, gitlab, (id, event) => dispatchWebhook(pod, event, id));
+    const send = async (payload: object) => {
+      const response = await app.inject({ url: '/webhooks/gitlab', method: 'POST', headers: { 'x-gitlab-token': 'test' }, payload });
+      expect(response.statusCode).toBe(202);
+    };
+    try {
+      const s = await repo.getOrCreateSession(1, 42, issue.title);
+      await repo.updateSessionState(s.id, { status: 'DONE', permissionMode: 'plan', recoveryAttempts: 2, agentSessionId: 'prior' });
+      await repo.appendIncrementalMessages(s.id, [{ seq: 1, messageUuid: null, messageType: 'user', rawJsonLine: '{"type":"user"}' }]);
+      const comment = { ...note('change the target branch'), issue: { ...issue, state: 'closed' } };
+      if (order === 'comment during acknowledgement') {
+        const create = gitlab.createIssueNote;
+        vi.spyOn(gitlab, 'createIssueNote').mockImplementationOnce(async (project, iid, body) => {
+          await send(comment);
+          return create(project, iid, body);
+        });
+        await send(reopened);
+      } else {
+        const events = order === 'comment first' ? [comment, reopened] : [reopened, comment];
+        for (const event of events) await send(event);
+      }
+      await send(comment);
+      await send(reopened);
+      expect(run.mock.calls.map(([turn]) => [turn.resume, turn.prompt])).toEqual([[true, '@dev: change the target branch']]);
+      expect(gitlab.notes.filter(body => body === reopenNote)).toHaveLength(order === 'comment first' ? 0 : 1);
+      expect(gitlab.notes.at(-1)).toContain('Processed @dev: change the target branch');
+      expect(await repo.getSession(s.id)).toMatchObject({ status: 'IDLE', permissionMode: 'default',
+        agentSessionId: 'prior', recoveryAttempts: 0, lockedByPod: null });
+      expect(await repo.drainSessionInbox(s.id)).toEqual([]);
+      // A retried comment from a previous opening cannot resurrect the now-completed session.
+      await pod.handleIssueClosed(1, 42);
+      await send(comment);
+      expect((await repo.getSession(s.id))?.status).toBe('DONE');
+      expect(run).toHaveBeenCalledOnce();
+    } finally {
+      await app.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it('requires a member and a live open Issue before starting a never-run closed session', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-first-reopen-'));
+  try {
+    const repo = new InMemoryDetentRepository();
+    const gitlab = await mockGitLab(root);
+    const s = await repo.getOrCreateSession(1, 42, issue.title);
+    await repo.updateSessionState(s.id, { status: 'DONE' });
+    const run = vi.fn(async (turn: TurnInput) => turn.prompt);
+    const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, gitlab, { run });
+    const outsider = { ...actor, id: 8 };
+    await dispatchWebhook(pod, { ...reopened, user: outsider });
+    await dispatchWebhook(pod, note('unauthorized request', outsider));
+    const live = await gitlab.getIssue(1, 42);
+    gitlab.getIssue.mockResolvedValueOnce({ ...live, state: 'closed' }).mockResolvedValueOnce({ ...live, state: 'closed' });
+    await dispatchWebhook(pod, reopened);
+    await dispatchWebhook(pod, note('still closed'));
+    expect(await repo.getSession(s.id)).toMatchObject({ status: 'DONE', agentSessionId: null });
+    expect(await repo.drainSessionInbox(s.id)).toEqual([]);
+    expect(gitlab.notes).toEqual([]);
+    expect(run).not.toHaveBeenCalled();
+    await dispatchWebhook(pod, reopened);
+    expect(run.mock.calls.map(([turn]) => turn.prompt)).toEqual([issue.title + '\n' + issue.description]);
+    expect((await repo.getSession(s.id))?.status).toBe('IDLE');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -457,7 +547,7 @@ it('applies turn profiles and approval hooks across pods and resumes under the e
           extraSystemPrompt: 'Follow the issue checklist.', enabledExtensionTools: ['sample'], disableBash: true, canApprove,
         };
       },
-      tools: [{ name: 'sample', description: 'sample', schema: {}, policy: 'always_approve' as const, execute }],
+      tools: [{ name: 'sample', description: 'sample', schema: {}, policy: 'write' as const, execute }],
     };
     const history: string[] = [];
     const runner = { run: vi.fn(async (t: TurnInput) => {
@@ -465,8 +555,10 @@ it('applies turn profiles and approval hooks across pods and resumes under the e
       if (t.resume) history.push(await readFile(file, 'utf8'));
       await mkdir(path.dirname(file), { recursive: true });
       await appendFile(file, JSON.stringify({ type: 'assistant', prompt: t.prompt }) + '\n');
-      if (t.session.permissionMode === 'default') await t.gate.invokeExtension('mcp__detent__sample', {});
-      else await t.gate.invokeExtension('mcp__detent__detent_submit_plan', { plan: t.prompt });
+      if (t.session.permissionMode === 'default') {
+        if (!t.prompt.includes('执行结果（JSON）')) await t.gate.invokeExtension('mcp__detent__sample', {});
+      }
+      else await t.gate.canUseTool('ExitPlanMode', { plan: t.prompt });
       return t.prompt;
     }) };
     const podA = new SessionOrchestrator(config, repo, gitlab, runner, extensions);
@@ -504,7 +596,7 @@ it('applies turn profiles and approval hooks across pods and resumes under the e
     await dispatchWebhook(podB, note('/approve', authorized));
     expect(execute).toHaveBeenCalledOnce();
     expect(onEvent.mock.calls.filter(([e]) => e.type === 'interaction.resolved')).toHaveLength(2);
-    expect(runner.run.mock.calls.at(-1)![0].prompt).toMatch(/工具 sample，参数 \{\}[\s\S]*按上述原始参数调用该工具一次[\s\S]*继续已批准的流程/);
+    expect(runner.run.mock.calls.at(-1)![0].prompt).toContain('执行结果（JSON）：\n"done"');
     expect(onEvent).toHaveBeenCalledWith(expect.objectContaining({ type: 'interaction.resolved',
       ticket: expect.objectContaining({ sessionId: session.id, toolName: 'sample' }),
       resolution: expect.objectContaining({ status: 'approved', actorUsername: 'reviewer', source: 'GitLab' }) }));
@@ -561,10 +653,11 @@ it('renders live Hub help before session creation and preserves pending approval
   const run = vi.fn();
   const permit = vi.spyOn(client, 'hasApprovalPermission').mockResolvedValue(false);
   const reply = vi.spyOn(client, 'createIssueNote').mockResolvedValue({ id: 99 });
-  const agent = (id: string) => ({ id, path: 'agents/' + id + '/AGENT.md', name: 'AGENT.md', type: 'blob' as const });
-  vi.spyOn(client, 'listRepositoryTree').mockImplementation(async (_, dir) => dir === 'agents' ? [agent('code'), agent('setup')] : []);
-  vi.spyOn(client, 'getRepositoryFile').mockImplementation(async (_, file) => file === 'capabilities.json' ? null :
-    '---\nrequires: [' + (file.includes('/setup/') ? 'missing' : 'sample') + ']\ndescription: 示例任务\n---\n操作步骤');
+  const skill = (id: string) => ({ id, path: 'skills/' + id + '/SKILL.md', name: 'SKILL.md', type: 'blob' as const });
+  vi.spyOn(client, 'listRepositoryTree').mockResolvedValue([skill('code'), skill('setup')]);
+  vi.spyOn(client, 'getRepositoryFile').mockImplementation(async (_, file) => file === 'capabilities.json'
+    ? JSON.stringify({ missing: { type: 'mcp', enabled: false } })
+    : '---\nname: ' + file.split('/')[1] + '\ndescription: 示例任务\n---\n操作步骤');
   const worker = new SessionOrchestrator(config, repo, client, { run }, {
     capabilities: [{ name: 'sample', enabled: true, tools: [] }],
   });
@@ -573,7 +666,7 @@ it('renders live Hub help before session creation and preserves pending approval
   permit.mockResolvedValue(true);
   await dispatchWebhook(worker, note('/help'));
   const guide = reply.mock.calls[0][2];
-  for (const field of ['| 能力场景 | 触发方式 / 标签 | 状态 |', '| 示例任务 | `agent::code` | ✅ 已就绪 |', '| 示例任务 | `agent::setup` | ⚪ 未开通（待配置 missing） |', '/abort'])
+  for (const field of ['`skills/code/SKILL.md` | 示例任务', '`skills/setup/SKILL.md` | 示例任务', '`sample` · ✅ 已就绪', '`missing` · ⚪ 未开通', '/abort'])
     expect(guide).toContain(field);
   expect(await repo.getSessionByIssue(1, issue.iid)).toBeNull();
   const s = await repo.getOrCreateSession(1, issue.iid, 'pending');
@@ -595,7 +688,7 @@ it('resumes a vote received while the publishing worker still holds a coding lea
     const card = await repo.createApprovalRequest(s.id, 'ASK_USER', 'AskUserQuestion', input);
     await repo.updateApprovalNoteId(card.id, 7);
     const run = vi.fn(async (turn: TurnInput) => {
-      expect(await turn.gate.canUseTool('AskUserQuestion', input)).toMatchObject({ behavior: 'allow' });
+      expect(turn.prompt).toContain('Which branch?');
       return 'done';
     });
     const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, await mockGitLab(root), { run });
@@ -632,8 +725,10 @@ it('uses an authorized early comment to answer the pending question under the pu
       throw Error('Expected a cold hold');
     }).mockImplementationOnce(async t => {
       expect(t.systemPrompt).toMatch(/工单发起人：@requester[\s\S]*当前发言人：@dev/);
-      const answer = await t.gate.canUseTool('AskUserQuestion', question);
-      expect(answer).toMatchObject({ updatedInput: { answers: { '哪个分支？': '产品分支' } } });
+      expect(t.prompt).toContain('审批说明：产品分支');
+      expect(await t.gate.canUseTool('AskUserQuestion', question)).toEqual({
+        behavior: 'allow', updatedInput: { ...question, answers: { '哪个分支？': '产品分支' } },
+      });
       return '收到';
     });
     await pod.handleIssueOpened(opened);
@@ -694,7 +789,7 @@ it('downgrades a running turbo turn when a lower-privilege member steers it', as
       return 'done';
     };
     const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: root }), repo, gitlab, { run }, {
-      tools: [{ name: 'publish', description: 'Publish revision', policy: 'coding_auto', schema: {},
+      tools: [{ name: 'publish', description: 'Publish revision', policy: 'write', schema: { revision: z.number().int() },
         execute: async args => writes.push(args.revision) }],
     });
     await pod.handleIssueOpened(opened);

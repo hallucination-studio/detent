@@ -1,6 +1,6 @@
 # Detent SOP Scenarios & Customization Guide
 
-Detent turns a GitLab **Workspace Hub repository** into a stateless, policy-governed AI engineering and delivery control plane. Every workflow (SOP) is declared as Markdown + YAML frontmatter in the Hub repository (`agents/<id>/AGENT.md`), paired with live capability configuration (`capabilities.json`) and event routing (`events.json`).
+Detent turns a GitLab **Workspace Hub repository** into a stateless, policy-governed AI engineering and delivery control plane. Every workflow (SOP) is declared as Markdown + YAML frontmatter in the Hub repository (`skills/<id>/SKILL.md`), paired with live capability configuration (`capabilities.json`) and event routing (`events.json`).
 
 > **Core Design Principle**: Business SOPs, environment topologies, tag conventions, and approval owners live in your **GitLab Hub repository**—read fresh on every turn and every approval vote, with **zero pod restarts or code deploys**.
 
@@ -22,10 +22,10 @@ flowchart TD
     subgraph Core["@detent/core (Stateless Pod Runtime)"]
         Queue["Per-Resource Serial Queue"]
         Router["Event Policy & Router\n(events.json)"]
-        HubLoader["Live Hub Loader\n(AGENT.md + capabilities.json)"]
+        HubLoader["Live Hub Loader\n(AGENTS.md + capabilities.json)"]
         Orch["Session / MR Orchestrator\n(Lease Lock + Inbox + ColdHold)"]
         Sandbox["Ephemeral Turn Sandbox\n(/tmp/detent-sandboxes/turn-uuid)"]
-        MCP["Loopback MCP Bridge\n(Workspace + Release + Onboarding + External MCP)"]
+        MCP["SDK MCP servers\n(Detent tools and selected external servers)"]
     end
 
     subgraph Delivery["@detent/delivery (Governed Delivery Pack)"]
@@ -68,7 +68,7 @@ flowchart TD
 | **MR Workers & Event Routing** | Assign `@bot` / `@bot` mention / `events.json` | Developer, Reviewer | Dedicated MR session, inline review replies, CI auto-fix loop (`MR_MAX_AUTO_FIX_ATTEMPTS`), main-branch failure alerts | [Other SOPs](./other-sops.md#2-mr-workers--event-policy-eventsjson) |
 | **Repository Onboarding** | `agent::onboarding` | Platform Admin / Prod Approver | Audit Bot Maintainer permission & missing webhooks, prod-approved webhook setup or new repo creation | [Other SOPs](./other-sops.md#3-repository-onboarding-agentonboarding) |
 | **Image Sync & Custom SOPs** | `agent::image-sync` / custom `agent::*` | Engineer, Hub Admin | GitOps mirror MR or external HTTP/SSE MCP capability pack, zero-code custom SOP authoring | [Other SOPs](./other-sops.md#4-image-sync--building-custom-sops) |
-| **Unified Ad-Hoc Issue** | *(No label)* | Any Hub Member | Single session with all enabled packs; answers read-only questions directly, requires `detent_submit_plan` + 👍 before any write | [Unified Mode](#3-how-every-turn-executes-coldhold--direct-execute) |
+| **Unified Ad-Hoc Issue** | *(No label)* | Any Hub Member | Single session with all enabled packs; answers read-only questions directly, uses `ExitPlanMode` for approval during explicit planning | [Unified Mode](#3-how-every-turn-executes-coldhold--direct-execute) |
 
 ---
 
@@ -79,7 +79,7 @@ Detent pods hold **zero local state** between turns. When an approval or externa
 ```mermaid
 stateDiagram-v2
     [*] --> PLANNING: New Issue (governed mode)
-    PLANNING --> WAITING_PLAN: detent_submit_plan()
+    PLANNING --> WAITING_PLAN: ExitPlanMode()
     WAITING_PLAN --> CODING: 👍 / /approve (authorized member)
     WAITING_PLAN --> PLANNING: Regular comment (revise plan)
 
@@ -110,7 +110,7 @@ Before changing any TypeScript code, check which tier your change belongs to:
 
 ```mermaid
 flowchart LR
-    T1["Tier 1: Hub Repository Files\n(Zero Restart, Instant on Next Turn)\n• users.json & workflows/\n• agents/<id>/AGENT.md\n• skills/<name>/SKILL.md\n• capabilities.json & events.json\n• .gitlab/issue_templates/*.md"]
+    T1["Tier 1: Hub Repository Files\n(Zero Restart, Instant on Next Turn)\n• users.json & workflows/\n• AGENTS.md\n• skills/<name>/SKILL.md\n• capabilities.json & events.json\n• .gitlab/issue_templates/*.md"]
     T2["Tier 2: Service Environment\n(Pod Restart Only)\n• DETENT_SECRET_* vault\n• OCR_* (optional override)\n• JEV_PROVIDER (System One)\n• WATCHDOG_* / MR_MAX_AUTO_FIX_*"]
     T3["Tier 3: TypeScript Extensions\n(Custom Build)\n• DetentCapabilityPack\n• TurnProfileResolver\n• WebhookExtension\n• onInitSchema / onReady"]
 
@@ -122,7 +122,7 @@ flowchart LR
 
 | What You Want to Change | Where to Edit | Restart Required? |
 | :--- | :--- | :--- |
-| Change tag format, PR checklist, rollout steps, or add a new SOP | Hub `agents/<id>/AGENT.md` | No |
+| Change tag format, PR checklist, rollout steps, or add a new SOP | Hub `skills/<id>/SKILL.md` | No |
 | Add/remove environments (`dev`, `qa`, `pre`, `prod`) or change `promotion_gate` | Hub `skills/env-topology/SKILL.md` | No |
 | Switch an environment between `bot` and human owners (`user:alice`, `group:sre`) | Hub `capabilities.json` (`jumpserver.environments.<env>.owner`) + `users.json` | No |
 | Customize Ansible/Helm layout, lint commands, or host selection strategy | Hub `skills/ansible-conventions/SKILL.md` or `skills/helm-conventions/SKILL.md` | No |
@@ -130,28 +130,22 @@ flowchart LR
 | Change CI auto-fix / failure alert routing rules | Hub `events.json` | No |
 | Customize MR auto-merge branches, approval level, steps, or OCR rules | Hub `workflows/mr/global.json`, `workflows/mr/projects/<path>.json`, `workflows/ocr/global-rule.json` | No |
 | Control who can approve production tools when no env `owner` is set | Hub `users.json` (`roles: ["prod_approver"]`) / fallback env `DELIVERY_PROD_MIN_ACCESS_LEVEL` | No (Hub edit) |
-| Control auto-close behavior (`manual` / `auto` / `approve`) | Hub `agents/<id>/AGENT.md` frontmatter `close_policy` | No |
+| Control automatic closure | Issue assignee or application `TurnProfile.closePolicy` | No for assignment |
 
-### `AGENT.md` Frontmatter Reference
+### Hub instructions and skill metadata
 
-Parsed live by [`packages/core/src/workflows/hub-agents.ts`](../../packages/core/src/workflows/hub-agents.ts):
+Put team-wide instructions in `AGENTS.md`. Older Hubs can use `AGENT.md`. Each procedure lives in `skills/<name>/SKILL.md` and can include supporting files in the same directory.
 
-```yaml
+```markdown
 ---
-label: delivery::release           # GitLab Issue label that activates this SOP
-mode: governed                     # governed (plan -> approve -> execute) | readonly
-requires: [gitlab-release]         # Mandatory capability packs; blocks turn if disabled
-uses: ["*"]                        # Optional capability packs visible to the agent
-approver_tier: standard            # standard | prod (overrides all tool approvals to prod if prod)
-close_policy: auto                 # manual | auto | approve
-allow_bash: true                   # Allow local sandbox Bash (always false in readonly mode)
-account: deploy                    # Optional JumpServer execution account override
-shared_skills: [env-topology]      # Shared skills mounted from Hub skills/<name>/SKILL.md
-description: Short summary shown in /help
+name: release
+description: Verify the release commit and publish a version tag
 ---
+
+Check the target repository and commit. In Plan mode submit the proposed release with ExitPlanMode.
 ```
 
----
+Use `.claude/agents/*.md` for native agents. A matching Issue label selects the agent. Approval requirements follow the operation and target environment.
 
 ## 5. Related Documentation
 

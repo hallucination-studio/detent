@@ -17,7 +17,7 @@ Create a mode-0600 `.env` if absent (`umask 077 && touch .env && chmod 600 .env`
 
 Export the **install-only** inputs in the agent's shell: `GITLAB_ADMIN_TOKEN` if supplied, the target selectors, and optionally `DETENT_HUB_PROJECT` (default `ai/workspace-hub`). Keep them available for subsequent provisioning runs. If using an existing Hub, set `GITLAB_HUB_PROJECT_ID` in `.env`. Check for stale shell overrides of `PORT` and `MYSQL_*` before running Compose.
 
-When upgrading an existing installation, transfer the model settings to `AGENT_API_KEY`, `AGENT_BASE_URL`, `AGENT_MODEL` and `AGENT_MAX_TURNS` before running bootstrap. Rename the Hub’s existing instruction file to `AGENT.md` and its status labels to the `detent::` prefix to preserve custom rules and issue assignments. Startup migrates the MySQL session ID column in place.
+When upgrading an existing installation, transfer the model settings to `AGENT_API_KEY`, `AGENT_BASE_URL`, `AGENT_MODEL` and `AGENT_MAX_TURNS` before running bootstrap. Use `AGENTS.md` for Hub instructions. Existing Hubs can keep `AGENT.md` until they migrate. Move custom procedures to `skills/<name>/SKILL.md` with a name and description. Status labels use the `detent::` prefix. Startup migrates the MySQL session ID column in place.
 
 ## 2. Run preflight checks
 

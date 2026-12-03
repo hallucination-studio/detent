@@ -21,13 +21,13 @@ it('overrides SDK models for messages and token counts only when configured', as
     const routes = [['/v1/messages', 'claude-sonnet-4'], ['/v1/messages/count_tokens', 'claude-3-5-haiku-latest']];
     for (const override of [undefined, 'custom-gateway-model-v1']) {
       const config = loadConfig({ AGENT_MODEL: override });
-      const proxy = await openModelTransport(base, '', [], config.agentModel, ['Task']);
+      const proxy = await openModelTransport(base, '', [], config.agentModel, ['Task'], [{ name: 'inventory', type: 'http', url: base, allowedTools: ['list'] }]);
       try {
         for (const [path, model] of routes) {
           const response = await fetch(proxy.url + path, { method: 'POST', headers: { authorization: 'Bearer detent-local' },
-            body: JSON.stringify({ model, messages: [], tools: [{ name: 'Task' }, { name: 'Read' }] }) });
+            body: JSON.stringify({ model, messages: [], tools: [{ name: 'Task' }, { name: 'Read' }, { name: 'mcp__inventory__list' }, { name: 'mcp__inventory__delete' }] }) });
           expect(response.status).toBe(200);
-          expect(requests.at(-1)).toEqual({ path, model: override ?? model, tools: [{ name: 'Read' }] });
+          expect(requests.at(-1)).toEqual({ path, model: override ?? model, tools: [{ name: 'Read' }, { name: 'mcp__inventory__list' }] });
         }
       } finally { proxy.close(); }
     }

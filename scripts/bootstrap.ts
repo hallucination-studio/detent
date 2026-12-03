@@ -158,13 +158,18 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
   }
   const templateDir = env.DETENT_HUB_TEMPLATE_DIR ?? fileURLToPath(new URL('../examples/hub-workspace', import.meta.url));
   const files = new Set(await templateFiles(templateDir));
-  if (env.DETENT_AGENT_MD_FILE) files.add('AGENT.md');
+  const templateInstructions = files.has('AGENTS.md') ? 'AGENTS.md' : 'AGENT.md';
+  const hasLegacy = files.delete('AGENT.md');
+  const override = env.DETENT_AGENTS_MD_FILE ?? env.DETENT_AGENT_MD_FILE;
+  if (override || hasLegacy) files.add('AGENTS.md');
   for (const path of [...files].sort()) {
     const file = root + '/repository/files/' + encodeURIComponent(path);
     for (let retries = 0; ; retries++) {
       const exists = await lookup(file + '?ref=' + encodeURIComponent(hub.default_branch), token);
       if (exists && !(created && path === 'README.md')) break;
-      const source = path === 'AGENT.md' && env.DETENT_AGENT_MD_FILE ? env.DETENT_AGENT_MD_FILE : resolve(templateDir, path);
+      if (path === 'AGENTS.md' && !created &&
+        await lookup(root + '/repository/files/AGENT.md?ref=' + encodeURIComponent(hub.default_branch), token)) break;
+      const source = path === 'AGENTS.md' ? override ?? resolve(templateDir, templateInstructions) : resolve(templateDir, path);
       const content = await readFile(source, 'base64');
       const res = await request(file, exists ? 'PUT' : 'POST', { branch: hub.default_branch, content, encoding: 'base64', commit_message: 'Seed ' + path }, token);
       if (res.status !== 404 || !ownerGranted || retries === 3) {

@@ -1,10 +1,16 @@
+import { ColdHold, isNativeTool, type NativeToolGrant } from '../agent/permission-gate.js';
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { AgentRunner, TurnInput } from '../agent/runner.js';
+import { TranscriptHydrator } from '../agent/transcript-hydrator.js';
+import { formatUserError, NoteStreamer } from '../gitlab/note-streamer.js';
+import { EphemeralSandbox, type TurnSandbox, type WorkspaceGitLab } from '../workspace/ephemeral-sandbox.js';
 import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
 import type { ApprovalRequestRow, IssueSessionRow, ParsedUserIntent, SessionInboxRow } from '../types.js';
 import { InteractionGateway } from './interaction-gateway.js';
-import { configuredSecrets, logError, redactGitUrl } from '../gitlab/redact.js';
+import { configuredSecrets, logError, redactGitUrl, scrubJson, workspacePathFilter } from '../gitlab/redact.js';
 
 import type { GitLabClient } from '../gitlab/client.js';
 import type { SessionChannel } from './channel.js';
@@ -13,8 +19,24 @@ export class SessionBusy extends Error {}
 export class StopTurn extends Error {}
 export type Active = { owner: string; controller: AbortController; ownsLease: boolean; speaker?: string; speakerIds?: (number | null)[] };
 
+type AgentPrompt = Pick<TurnInput, 'prompt' | 'systemPrompt' | 'gate' | 'issueLabels' | 'drainInbox'>;
+type StartTurn = (note: { heading: string; footer?: string; summary?: () => Promise<string> }) => Promise<{
+  host: EphemeralSandbox;
+  sandbox: TurnSandbox;
+  streamer: NoteStreamer;
+  noteId: number;
+  checkpoint: () => Promise<void>;
+  runAgent: (input: AgentPrompt) => Promise<{ result: string; publish: () => Promise<string> }>;
+}>;
+
 export function formatInboxMessages(items: SessionInboxRow[], secret?: string | readonly string[]) {
   return redactGitUrl(items.map(item => `@${item.senderUsername ?? 'GitLab'}: ${item.content}`).join('\n\n'), secret);
+}
+
+export function approvedResultPrompt(decision: ApprovalRequestRow, result: unknown, secrets: readonly string[]) {
+  const redact = (text: string) => workspacePathFilter()(redactGitUrl(text, secrets));
+  return redact(`工具 ${decision.toolName} 已由 @${decision.decidedBy} 批准，系统已按审批参数直接执行完成。请勿重复调用该工具，直接基于结果继续已批准的步骤并完成核验。\n执行结果（JSON）：\n` +
+    (JSON.stringify(scrubJson(result, redact)) ?? 'null') + (decision.decisionComment ? '\n审批人补充说明：' + decision.decisionComment : ''));
 }
 
 export class TurnRuntime {
@@ -22,6 +44,112 @@ export class TurnRuntime {
   protected readonly secrets: readonly string[];
   constructor(readonly config: AppConfig, readonly repo: DetentRepository, readonly gateway = new InteractionGateway(config, repo)) {
     this.secrets = configuredSecrets(config);
+  }
+  protected turnController(active: Active, timeoutMs?: number) {
+    const controller = new AbortController();
+    const abort = () => controller.abort(active.controller.signal.reason);
+    const stop = addAbortListener(active.controller.signal, abort);
+    if (active.controller.signal.aborted) abort();
+    const timeout = timeoutMs ? setTimeout(() => controller.abort(Error('本轮执行超时')), timeoutMs) : undefined;
+    return { controller, dispose() { clearTimeout(timeout); stop[Symbol.dispose](); } };
+  }
+  protected async executeTurn<T>(s: IssueSessionRow, active: Active,
+    options: {
+      gitlab: WorkspaceGitLab;
+      runner: AgentRunner;
+      channel: SessionChannel;
+      approvalChannel?: SessionChannel;
+      timeoutMs?: number;
+      onPlanSubmitted: (plan: string) => Promise<void>;
+    },
+    execute: (start: StartTurn, controller: AbortController) => Promise<T>,
+  ): Promise<T | ColdHold | undefined> {
+    const { channel, runner } = options;
+    const host = new EphemeralSandbox(this.config, this.repo, options.gitlab);
+    // Cold holds cancel just the SDK turn. Lease loss and /abort cancel the entire operation.
+    const { controller, dispose } = this.turnController(active, options.timeoutMs);
+    let sandbox: TurnSandbox | undefined;
+    let streamer: NoteStreamer | undefined;
+    const secrets = this.secrets;
+    const start: StartTurn = async ({ heading, footer = '', summary = async () => '' }) => {
+      controller.signal.throwIfAborted();
+      const resume = !!s.agentSessionId && s.lastMessageSeq > 0;
+      const note = await channel.createNote(heading + footer);
+      s.activeNoteId = note.id;
+      s.agentSessionId ??= randomUUID();
+      s.status = s.permissionMode === 'plan' ? 'PLANNING' : 'CODING';
+      await this.repo.updateSessionState(s.id, { status: s.status, permissionMode: s.permissionMode,
+        activeNoteId: note.id, agentSessionId: s.agentSessionId });
+      await channel.syncStatusLabel(s.status);
+      const stream = new NoteStreamer(this.config.noteStreamThrottleMs,
+        body => channel.updateNote(note.id, body + footer), summary, secrets);
+      streamer = stream;
+      const workspace = await host.prepareTurnSandbox(s);
+      sandbox = workspace;
+      const { agentHome, workspaceRoot } = workspace;
+      stream.scopeWorkspace(workspaceRoot);
+      const transcripts = new TranscriptHydrator(this.repo, secrets);
+      await transcripts.hydrateTranscriptToTmp(s, agentHome, workspaceRoot);
+      const flush = () => transcripts.flushIncrementalTranscriptToMySql(s, agentHome, workspaceRoot, s.agentSessionId!);
+      const checkpoint = async () => {
+        await flush();
+        await host.checkpoint(workspace, s.id);
+      };
+      const runAgent = async (input: AgentPrompt) => {
+        controller.signal.throwIfAborted();
+        let result: string;
+        try {
+          result = await runner.run({ session: s, sandbox: workspace, controller, resume,
+            drainInbox: () => this.drainInbox(s.id, active, undefined, true), ...input,
+            extensionTools: [...input.gate.extensionTools.values()], externalMcpServers: input.gate.externalMcpServers,
+            onTodoUpdate: (todos, parent) => stream.updateTodos(todos, parent),
+            onSubagentUpdate: agent => stream.updateSubagent(agent),
+            progress: step => stream.push(step), appendText: delta => stream.appendText(delta),
+          });
+        } finally {
+          if (active.ownsLease) await flush();
+        }
+        controller.signal.throwIfAborted();
+        await host.checkpoint(workspace, s.id);
+        controller.signal.throwIfAborted();
+        // The caller may need to check a close request or publish an approval card first.
+        return { result, publish: () => stream.flush(result) };
+      };
+      return { host, sandbox: workspace, streamer: stream, noteId: note.id, checkpoint, runAgent };
+    };
+    try {
+      return await execute(start, controller);
+    } catch (error) {
+      const cause = controller.signal.reason ?? error;
+      // A failed label sync after GitLab accepted closure cannot undo it.
+      if (s.status === 'DONE' || !active.ownsLease) throw cause;
+      let hold: ColdHold | undefined;
+      try {
+        if (sandbox) await host.checkpoint(sandbox, s.id);
+      } finally {
+        if (cause instanceof ColdHold) {
+          if (cause.submittedPlan !== undefined) await options.onPlanSubmitted(cause.submittedPlan);
+          else {
+            await streamer?.flush(cause.message);
+            hold = cause;
+          }
+        } else {
+          const stopped = cause instanceof StopTurn;
+          await this.expire(s, options.approvalChannel ?? channel, stopped ? '本轮已中止' : '轮次已结束');
+          s.status = stopped ? 'IDLE' : 'FAILED';
+          await this.repo.updateSessionState(s.id, { status: s.status });
+          try { await channel.syncStatusLabel(s.status); }
+          catch (error) { logError('turn-error-label', error, secrets); }
+          const message = stopped ? '本轮已中止。' : formatUserError(cause, secrets);
+          if (streamer) await streamer.flush(message);
+          else await channel.createNote(message);
+        }
+      }
+      return hold;
+    } finally {
+      dispose();
+      if (sandbox) await host.destroy(sandbox);
+    }
   }
   protected async drainInbox(id: string, active: Active, sourceKind?: string, hot = false) {
     active.controller.signal.throwIfAborted();
@@ -111,8 +239,8 @@ export class TurnRuntime {
     return applied;
   }
   protected async applyApproval(s: IssueSessionRow, pending: ApprovalRequestRow, intent: ParsedUserIntent, channel: SessionChannel, active: Active,
-    run: (session: IssueSessionRow, active: Active, prompt: string, previous?: ApprovalRequestRow) => Promise<void>,
-    direct?: (session: IssueSessionRow, active: Active, decision: ApprovalRequestRow) => Promise<void>) {
+    run: (session: IssueSessionRow, active: Active, prompt: string, grant?: NativeToolGrant) => Promise<void>,
+    direct: (session: IssueSessionRow, active: Active, decision: ApprovalRequestRow) => Promise<void>) {
     const status = intent.type === 'APPROVE' ? 'APPROVED' : 'REJECTED';
     const comment = intent.comment && redactGitUrl(intent.comment, this.secrets);
     if (!await this.gateway.decide(pending, { status: status === 'REJECTED' ? 'rejected' : pending.approvalType === 'ASK_USER' ? 'answered' : 'approved',
@@ -127,18 +255,18 @@ export class TurnRuntime {
       await run(s, active, comment ? instruction + '\n' + feedback + comment : instruction);
     } else {
       const decision = (await this.repo.getApproval(pending.id))!;
-      if (direct && decision.status === 'APPROVED' && decision.approvalType === 'TOOL_USE') {
-        await direct(s, active, decision);
-        return true;
+      if (decision.status === 'APPROVED' && decision.approvalType === 'TOOL_USE') {
+        if (isNativeTool(decision.toolName)) {
+          const grant = { name: decision.toolName, input: decision.toolInput };
+          await run(s, active, `请执行本轮已批准的 SDK 操作 ${grant.name}。参数：${JSON.stringify(grant.input)}。\n${comment ?? ''}`, grant);
+        } else await direct(s, active, decision);
+      } else {
+        const next = status === 'APPROVED' ? '请依据用户的回答继续处理。'
+          : '该操作已被审批人拒绝，本轮禁止再次调用或修改描述/参数重试同一操作。';
+        const grant = decision.approvalType === 'ASK_USER' && decision.status === 'APPROVED'
+          ? { name: decision.toolName, input: decision.toolInput, answer: decision.decisionComment ?? '' } : undefined;
+        await run(s, active, `GitLab 审批结果 ${status}，工具 ${decision.toolName}，参数 ${JSON.stringify(decision.toolInput)}。审批说明：${comment ?? ''}\n${next}`, grant);
       }
-      let replay = '';
-      if (decision.approvalType === 'TOOL_USE') {
-        replay = status === 'APPROVED'
-          ? '\n上次工具调用在执行前暂停。现在按上述原始参数调用该工具一次，依据工具实际返回的结果继续已批准的流程。还有可执行步骤时在本轮继续，遇到人工审批、评审或已登记的异步回调时再交接。'
-          : '\n该操作已被审批人拒绝，本轮禁止再次调用或修改描述/参数重试同一操作，请直接汇报当前状态或用 AskUserQuestion 询问用户下一步。';
-      }
-      const prompt = `GitLab 审批结果 ${status}，工具 ${decision.toolName}，参数 ${JSON.stringify(decision.toolInput)}。审批说明：${comment ?? ''}${replay}`;
-      await run(s, active, prompt, decision);
     }
     return true;
   }

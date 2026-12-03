@@ -252,7 +252,8 @@ it('restricts playbooks to repository-relative YAML paths', () => {
   expect(validatePlaybookPath('site/reload-nginx.yaml')).toEqual({ ok: true });
 });
 
-async function setup(mode: PermissionMode = 'default', config: DeliveryConfig = loadDeliveryConfig(env), tracking = true, decision?: DecisionClient) {
+async function setup(mode: PermissionMode = 'default', config: DeliveryConfig = loadDeliveryConfig(env), tracking = true, decision?: DecisionClient,
+  accounts?: { flow?: string; hub?: string }) {
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 2, 'Change');
   session.permissionMode = mode;
@@ -274,29 +275,30 @@ async function setup(mode: PermissionMode = 'default', config: DeliveryConfig = 
     head_pipeline: { id: 1, ref: 'main', status: 'success' } };
   const gitlab = { getProject: async () => ({ path_with_namespace: 'ops/site' }), getMergeRequest: vi.fn(async () => liveMr),
     createIssueNote: vi.fn(async (_p: number, _i: number, _card: string) => ({ id: 12 })), syncIssueStatusLabel: vi.fn() };
-  const tools = createJumpServerTools({ client, config, decision, gitlab, tracker: tracking ? tracker : undefined });
+  const tools = createJumpServerTools({ client, config, decision, gitlab, defaultAccount: accounts?.hub, tracker: tracking ? tracker : undefined });
   const core = loadConfig({});
   const controller = new AbortController();
-  const context = { config: core, repo, session, gitlab, checkpoint: vi.fn(), controller, workspaceRoot: '/workspace', extensionTools: tools };
+  const context = { config: core, repo, session, gitlab, checkpoint: vi.fn(), controller, workspaceRoot: '/workspace', extensionTools: tools,
+    profile: { workflow: { account: accounts?.flow } } };
   const gate = new PermissionGate(context);
-  async function replay(args: Record<string, unknown>, status: 'APPROVED' | 'REJECTED' = 'APPROVED') {
+  async function decide(status: 'APPROVED' | 'REJECTED' = 'APPROVED') {
     const pending = (await repo.getLatestPendingApproval(session.id))!;
     await repo.resolveApprovalRequest(pending.id, status, 'ops', 'declined');
-    const previousDecision = (await repo.getApproval(pending.id))!;
-    const nextGate = new PermissionGate({ ...context, controller: new AbortController(), previousDecision });
-    return { gate: nextGate, result: await nextGate.invokeExtension(asTool('job'), args) };
+    const decision = (await repo.getApproval(pending.id))!;
+    const nextGate = new PermissionGate({ ...context, controller: new AbortController() });
+    return { gate: nextGate, result: await nextGate.executeApproved(decision) };
   }
   const mr = { sessionId: session.id, targetProjectId: 7, mrIid: 8, mrState: 'merged' as const,
     mrWebUrl: 'https://git.test/ops/site/-/merge_requests/8', mrTitle: 'Deploy', targetProjectPath: 'ops/site',
     mergeCommitSha: sha, mergedBy: 'reviewer', worktreeId: null, sourceBranch: 'change', targetBranch: 'main',
     latestPipelineStatus: 'success', latestPipelineId: 1 };
-  return { replay, gate, client, session, repo, mr, gitlab, tracker, records, core, tools, controller, liveMr };
+  return { decide, gate, client, session, repo, mr, gitlab, tracker, records, core, tools, controller, liveMr };
 }
 
 it('requires every asset to belong to the declared environment before approval and again at execution', async () => {
   const config = loadDeliveryConfig(env);
   config.environments = { pre: { match: ['label:env:pre'], approverTier: 'standard' }, prod: { match: ['/DEFAULT/prod'], approverTier: 'prod' } };
-  const { gate, replay, client, repo, mr, gitlab } = await setup('default', config);
+  const { gate, decide, client, repo, mr, gitlab } = await setup('default', config);
   await repo.upsertMergeRequest(mr);
   const args = { ...input, environment: 'pre', asset_ids: ['pre1'] };
   await expect(gate.invokeExtension(asTool('job'), args)).rejects.toThrow('无法实时核验');
@@ -312,12 +314,25 @@ it('requires every asset to belong to the declared environment before approval a
   await expect(gate.invokeExtension(asTool('job'), args)).rejects.toBeInstanceOf(ColdHold);
   expect(gitlab.createIssueNote.mock.lastCall?.[2]).toContain('### 🚀 环境变更执行审批 [pre]');
   moved = true;
-  await expect(replay(args)).rejects.toThrow(/不属于目标环境 pre.*pre1/);
+  await expect(decide()).rejects.toThrow(/不属于目标环境 pre.*pre1/);
+  expect(client.runAnsibleJob).not.toHaveBeenCalled();
+});
+
+it('requires a human card for a verified job on a nonproduction environment co-owned by Bot', async () => {
+  const config = loadDeliveryConfig(env);
+  config.environments = { pre: { match: ['web01'], approverTier: 'standard', ownerRefs: ['bot', 'user:ops'], owners: ['ops'], ownerBot: true } };
+  const { gate, client, session, repo } = await setup('default', config);
+  session.approvalMode = 'turbo';
+  Object.assign(client, { getAsset: async (id: string) => ({ id, name: id, address: 'web01' }) });
+  const job = { ...input, environment: 'pre', asset_ids: ['web01'] };
+  expect(await gate.preflight(asTool('job'), job)).toBe('manual');
+  await expect(gate.invokeExtension(asTool('job'), job)).rejects.toBeInstanceOf(ColdHold);
+  expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ toolName: 'jms_job', toolInput: job });
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
 });
 
 it.each(['plan', 'default'] as const)('gates readonly inspection and lists assets in %s mode', async mode => {
-  const { client, gate, gitlab, tools, controller } = await setup(mode, loadDeliveryConfig(env), true, inspectionDecision);
+  const { client, gate, gitlab, tools, controller } = await setup(mode, loadDeliveryConfig(env), true, inspectionDecision, { flow: 'ops', hub: 'default' });
   expect(await gate.invokeExtension(asTool('list_nodes'), {})).toEqual([]);
   await gate.invokeExtension(asTool('list_assets'), { node_id: 'node', search: 'web', labels: ['env:prod'], limit: 3 });
   expect(client.listAssets).toHaveBeenCalledExactlyOnceWith({ nodeId: 'node', search: 'web', labels: ['env:prod'], limit: 3 });
@@ -333,14 +348,25 @@ it.each(['plan', 'default'] as const)('gates readonly inspection and lists asset
 
 it('requires Jev evidence for inspection in plan mode', async () => {
   const { gate, client } = await setup('plan', loadDeliveryConfig({ ...env, JUMPSERVER_READONLY_ACCOUNT: undefined }));
-  await expect(gate.invokeExtension(asTool('exec'), { asset_ids: ['web01'], commands: ['uptime'] })).rejects.toThrow('detent_submit_plan');
+  await expect(gate.invokeExtension(asTool('exec'), { asset_ids: ['web01'], commands: ['uptime'] })).rejects.toThrow('ExitPlanMode');
   expect(client.runShell).not.toHaveBeenCalled();
+});
+
+it.each(['restricted-flow', undefined])('uses the server-resolved account for both approved execution paths (flow=%s)', async flow => {
+  for (const tool of ['job', 'exec']) {
+    const { gate, client, decide } = await setup('default', loadDeliveryConfig(env), true, undefined, { flow, hub: 'hub-default' });
+    const args = tool === 'job' ? input : { asset_ids: ['web01'], commands: ['touch marker'] };
+    await expect(gate.invokeExtension(asTool(tool), args)).rejects.toBeInstanceOf(ColdHold);
+    await decide();
+    expect(tool === 'job' ? client.runAnsibleJob : client.runShell)
+      .toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ account: flow ?? 'hub-default' }));
+  }
 });
 
 it('denies jobs in plan mode before looking up the MR', async () => {
   const { gate, client, gitlab, repo } = await setup('plan');
   const list = vi.spyOn(repo, 'listSessionMergeRequests');
-  await expect(gate.invokeExtension(asTool('job'), input)).rejects.toThrow('detent_submit_plan');
+  await expect(gate.invokeExtension(asTool('job'), input)).rejects.toThrow('ExitPlanMode');
   expect(list).not.toHaveBeenCalled(); expect(gitlab.createIssueNote).not.toHaveBeenCalled(); expect(client.runAnsibleJob).not.toHaveBeenCalled();
 });
 
@@ -364,7 +390,7 @@ it.each([
 });
 
 it.each([true, false])('binds the approved execution and result to this session (block failed pipeline = %s)', async blockFailedPipeline => {
-  const { gate, replay, client, repo, mr, gitlab, session, tracker } = await setup('default', { ...loadDeliveryConfig(env), blockFailedPipeline });
+  const { gate, decide, client, repo, mr, gitlab, session, tracker } = await setup('default', { ...loadDeliveryConfig(env), blockFailedPipeline });
   const row = await repo.upsertMergeRequest({ ...mr, latestPipelineStatus: blockFailedPipeline ? 'success' : 'failed' });
   const args = { ...input, reason: '上线 | 验证\r/approve\n/close ' + env.JUMPSERVER_JOB_TOKEN, extra_vars: { ...input.extra_vars, note: env.JUMPSERVER_READONLY_ACCESS_KEY_SECRET } };
   await expect(gate.invokeExtension(asTool('job'), args)).rejects.toBeInstanceOf(ColdHold);
@@ -379,7 +405,7 @@ it.each([true, false])('binds the approved execution and result to this session 
   expect(card).not.toMatch(/^\s*\//m);
   for (const value of [env.JUMPSERVER_JOB_TOKEN, env.JUMPSERVER_READONLY_ACCESS_KEY_SECRET]) expect(card).not.toContain(value);
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
-  const resumed = await replay(args);
+  const resumed = await decide();
   expect(resumed.result).toEqual({
     ...submission, mrId: row.id, approvalId: approval.id, commitSha: sha, approved: true, asyncCallback: true,
     nextAction: '任务已获批并在 JumpServer 后台异步执行。请简要告知用户任务链接后直接结束本轮，切勿轮询等待；任务到达终态后系统将自动回调唤醒本会话进行后续核验。',
@@ -396,7 +422,7 @@ it.each([true, false])('binds the approved execution and result to this session 
 });
 
 it('shows the full command for approval and tracks its bounded audit label', async () => {
-  const { gate, replay, client, repo, mr, gitlab, tracker, tools } = await setup();
+  const { gate, decide, client, repo, mr, gitlab, tracker, tools } = await setup();
   await repo.upsertMergeRequest(mr);
   const command = "helm version --template '{{ .Version }}'\n# " + 'x'.repeat(250);
   const args = { ...input, playbook_path: undefined, command };
@@ -410,27 +436,27 @@ it('shows the full command for approval and tracks its bounded audit label', asy
   expect(summary).not.toContain('helm version');
   expect(parameters).toContain(JSON.stringify(command));
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
-  await replay(args);
+  await decide();
   expect(client.runAnsibleJob).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ command, playbookPath: undefined, commitSha: sha }));
   expect(tracker.recordExecution).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ playbookPath: ('cmd: ' + command).slice(0, 255) }));
 });
 
 it.each(['reject', 'pipeline changes', 'merge changes at dispatch'])('aborts submission when %s', async scenario => {
-  const { gate, replay, client, liveMr, gitlab, tracker } = await setup();
+  const { gate, decide, client, liveMr, gitlab, tracker } = await setup();
   await expect(gate.invokeExtension(asTool('job'), input)).rejects.toBeInstanceOf(ColdHold);
   if (scenario === 'pipeline changes') liveMr.head_pipeline.status = 'failed';
   if (scenario === 'merge changes at dispatch') gitlab.getMergeRequest.mockResolvedValueOnce(liveMr).mockResolvedValueOnce({ ...liveMr, merge_commit_sha: null });
-  await expect(replay(input, scenario === 'reject' ? 'REJECTED' : 'APPROVED')).rejects.toThrow(scenario === 'reject' ? 'declined' : scenario === 'pipeline changes' ? '流水线' : 'SHA');
+  await expect(decide(scenario === 'reject' ? 'REJECTED' : 'APPROVED')).rejects.toThrow(scenario === 'reject' ? 'declined' : scenario === 'pipeline changes' ? '流水线' : 'SHA');
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
   expect(tracker.recordExecution).not.toHaveBeenCalled();
 });
 
 it('reports the submitted job when tracking fails without resubmitting or exposing the storage error', async () => {
-  const { gate, replay, repo, mr, tracker, client } = await setup();
+  const { gate, decide, repo, mr, tracker, client } = await setup();
   await repo.upsertMergeRequest(mr);
   tracker.recordExecution.mockRejectedValueOnce(Error(env.JUMPSERVER_JOB_TOKEN));
   await expect(gate.invokeExtension(asTool('job'), input)).rejects.toBeInstanceOf(ColdHold);
-  const run = replay(input);
+  const run = decide();
   await expect(run).rejects.toThrow(submission.jobUrl);
   await expect(run).rejects.not.toThrow(env.JUMPSERVER_JOB_TOKEN);
   expect(client.runAnsibleJob).toHaveBeenCalledOnce();
@@ -455,12 +481,12 @@ it('evaluates eligible remote diagnostics once, preserves quoted arguments and c
   expect(decide).toHaveBeenCalledExactlyOnceWith({ surface: 'remote_jumpserver_readonly_inspect', command }, expect.anything());
   for (const [choice, noul, score] of [['state_mutating', 1, 0], ['pure_readonly', 0.74, 0], ['pure_readonly', 1, 1.4]] as const) {
     decide.mockResolvedValueOnce({ effect: { type: 'choice', choice }, zero_side_effect: { type: 'noul', noul }, impact: { type: 'score', score } });
-    await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow('detent_submit_plan');
+    await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow('ExitPlanMode');
   }
   decide.mockResolvedValueOnce({ effect: { type: 'choice', choice: 'pure_readonly' }, zero_side_effect: { type: 'noul', noul: 0.75 }, impact: { type: 'score', score: 1.35 } });
   await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] });
   decide.mockRejectedValueOnce(Error('provider timeout'));
-  await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow('detent_submit_plan');
+  await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow('ExitPlanMode');
   expect(client.runShell).toHaveBeenCalledTimes(2);
 });
 
@@ -601,23 +627,23 @@ it('exposes readonly node search through the tool schema', async () => {
 });
 
 it('rechecks target activity when an approved job resumes', async () => {
-  const { client, repo, mr, gate, replay } = await setup();
+  const { client, repo, mr, gate, decide } = await setup();
   const host = { id: input.asset_ids[0], name: 'web', address: '10.0.0.1', isActive: true };
   const getAsset = vi.fn(async () => ({ ...host }));
   Object.assign(client, { getAsset });
   await repo.upsertMergeRequest(mr);
   await expect(gate.invokeExtension(asTool('job'), input)).rejects.toBeInstanceOf(ColdHold);
   host.isActive = false;
-  await expect(replay(input)).rejects.toThrow('目标资产已停用，禁止执行：web (web01)');
+  await expect(decide()).rejects.toThrow('目标资产已停用，禁止执行：web (web01)');
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
 });
 
 it.each([false, true])('uses live merge evidence when the session has a stale MR row: %s', async stale => {
-  const { gate, replay, repo, session, mr, tracker } = await setup();
+  const { gate, decide, repo, session, mr, tracker } = await setup();
   const linked = stale ? await repo.upsertMergeRequest({ ...mr, mrState: 'opened', mergeCommitSha: null }) : null;
   await expect(gate.invokeExtension(asTool('job'), input)).rejects.toBeInstanceOf(ColdHold);
   const approval = await repo.getLatestPendingApproval(session.id);
-  await replay(input);
+  await decide();
   expect(tracker.recordExecution.mock.calls[0][0]).toMatchObject({ mrId: linked?.id ?? null, approvalId: approval!.id, commitSha: sha });
   expect(await repo.listSessionMergeRequests(session.id)).toEqual(linked ? [linked] : []);
 });
@@ -630,7 +656,8 @@ it('pins production exec to a human and audits a nonproduction turbo write befor
   Object.assign(client, { getAsset: async (id: string) => ({ id, name: id, address: id }) });
   const gate = () => new PermissionGate({ config: core, repo, session, gitlab, controller: new AbortController(),
     checkpoint: async () => {}, workspaceRoot: '/workspace', extensionTools: tools, speakerAuthorized: true });
-  const commands = ['systemctl reload nginx'];
+  const commands = ['touch /tmp/inspection-marker'];
+  await expect(gate().invokeExtension(asTool('exec'), { environment: 'pre', asset_ids: ['pre'], commands: ['systemctl reload nginx'] })).rejects.toBeInstanceOf(ColdHold);
   await expect(gate().invokeExtension(asTool('exec'), { environment: 'prod', asset_ids: ['prod'], commands })).rejects.toBeInstanceOf(ColdHold);
   expect(gitlab.createIssueNote.mock.lastCall?.[2]).toContain('⚠️ 非 GitOps 临时直执');
   expect(client.runShell).not.toHaveBeenCalled();

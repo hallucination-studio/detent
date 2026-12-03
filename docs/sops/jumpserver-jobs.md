@@ -71,7 +71,7 @@ Every `jms_job` call passes these gates **twice**: once before posting the Appro
 
 ```mermaid
 flowchart TD
-    Vote(["👍 Received on jms_job Card"]) --> Reload["Reload Hub capabilities.json &\nAGENT.md from default branch"]
+    Vote(["👍 Received on jms_job Card"]) --> Reload["Reload Hub capabilities.json &\nAGENTS.md from default branch"]
     Reload --> ToolAuth{"Tool still enabled\nin SOP & non-readonly?"}
     ToolAuth -->|"No"| DenyStale["Block (Stale Card)"]
     ToolAuth -->|"Yes"| ProdCheck{"Is env prod or\napprover_tier == prod?"}
@@ -102,7 +102,7 @@ flowchart TD
 
 ```mermaid
 flowchart LR
-    Issue(["Hub Issue\nlabel: delivery::audit\nmode: readonly"]) --> Discover["jms_list_nodes()\njms_list_assets(node_id, labels)"]
+    Issue(["Hub Issue\nRead-only inspection requested"]) --> Discover["jms_list_nodes()\njms_list_assets(node_id, labels)"]
     Discover --> Batch["Single jms_exec() Call\ncommands: [cmd1..cmd10]\n(max 50 assets, 10 cmds/batch)"]
     Batch --> Guard1["1. Target Asset Check\n(Active + Not Blacklisted)"]
     Guard1 --> Guard2{"Valid batch of single-line commands?"}
@@ -126,7 +126,7 @@ flowchart LR
 | **HTTP Client & Pooling** | [`packages/delivery/src/jumpserver/client.ts`](../../packages/delivery/src/jumpserver/client.ts) + [`packages/delivery/src/index.ts`](../../packages/delivery/src/index.ts) | HMAC Signature / Bearer auth, LRU pool of up to 16 `HttpJumpServerClient` instances keyed by config+credential hash, parallel per-asset account lookup, always sets `is_periodic: false`. |
 | **Async Job Poller** | [`packages/delivery/src/jumpserver/job-poller.ts`](../../packages/delivery/src/jumpserver/job-poller.ts) | Scans `delivery_executions` every `DELIVERY_JOB_POLL_INTERVAL_MS` (default `3000ms`, `0` disables), atomically transitions terminal rows (`completeExecution`), wakes the Hub Issue, and records `acknowledgeCallback`. |
 | **Audit Persistence** | [`packages/delivery/src/db/audit.ts`](../../packages/delivery/src/db/audit.ts) | Owns the `delivery_executions` table (initialized via `onInitSchema(pool)`), exposes `/status` execution summary via `formatDeliveryExecutionsStatus`. |
-| **Audit SOP** | [`examples/hub-workspace/agents/audit/AGENT.md`](../../examples/hub-workspace/agents/audit/AGENT.md) | `label: delivery::audit`, `mode: readonly`, `requires: [jumpserver]`, `close_policy: auto`. |
+| **Audit SOP** | [`examples/hub-workspace/skills/audit/SKILL.md`](../../examples/hub-workspace/skills/audit/SKILL.md) | Native skill instructions and acceptance criteria. |
 
 ---
 

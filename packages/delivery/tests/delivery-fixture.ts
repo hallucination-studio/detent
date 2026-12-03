@@ -32,9 +32,9 @@ export async function deliveryFixture(labels: string[]) {
   const notes: string[] = [];
   const gitlab = {
     ...await bareProjects(root), getMergeRequest: vi.fn<(project: number, iid: number) => Promise<{ iid: number; title: string; web_url: string; source_branch: string; target_branch: string; source_project_id: number; target_project_id: number; state: 'opened' | 'merged'; description: string | null; merge_commit_sha?: string }>>(), isBotUser: () => false,
-    listRepositoryTree: async (_project: number, dir: string) => dir === 'agents' ? ['audit', 'env-change', 'release'].map(id =>
-      ({ id, name: 'AGENT.md', type: 'blob' as const, path: 'agents/' + id + '/AGENT.md' })) : [],
-    getRepositoryFile: async (_project: number, file: string) => file === 'users.json' ? JSON.stringify(hubUsers) : file === 'capabilities.json' ? null :
+    listRepositoryTree: async (_project: number, dir: string) => dir === 'skills' ? ['audit', 'env-change', 'release'].map(id =>
+      ({ id, name: 'SKILL.md', type: 'blob' as const, path: 'skills/' + id + '/SKILL.md' })) : [],
+    getRepositoryFile: async (_project: number, file: string) => file === 'users.json' ? JSON.stringify(hubUsers) : ['capabilities.json', '.claude/settings.json'].includes(file) ? null :
       readFile(new URL('../../../examples/hub-workspace/' + file, import.meta.url), 'utf8'),
     getIssue: vi.fn(async (_project: number, _iid: number) => ({ ...issue, labels })),
     hasApprovalPermission: vi.fn(async (_project: number, user: number, minimum = 30) =>

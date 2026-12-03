@@ -1,27 +1,28 @@
+import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
 import type { DecisionClient } from '../decision/jev-client.js';
 import { InteractionGateway } from './interaction-gateway.js';
-import { PermissionGate, ColdHold } from '../agent/permission-gate.js';
+import { PermissionGate, type NativeToolGrant } from '../agent/permission-gate.js';
 import { buildMrSystemPrompt, inlinePosition } from '../agent/prompts.js';
 import type { AgentRunner } from '../agent/runner.js';
-import { TranscriptHydrator } from '../agent/transcript-hydrator.js';
 import { redactGitUrl, type GitLabClient, type LiveMr } from '../gitlab/client.js';
 import { hasBotMention, parseNoteIntent, parseEmojiIntent } from '../gitlab/command-parser.js';
-import { formatUserError, NoteStreamer, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
+import { renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
 import { actionableMr, workflowMrEvent, normalizeGitLabEvent, type EventOf } from '../gitlab/webhook.js';
 import { evaluateEventPolicy, loadHubEventPolicy } from '../router/event-policy.js';
 import type { ApprovalRequestRow, IssueSessionRow, NormalizedGitLabEvent, ParsedUserIntent, SessionInboxRow } from '../types.js';
-import { EphemeralSandbox, type TurnSandbox, type WorkspaceGitLab } from '../workspace/ephemeral-sandbox.js';
-import { mrWorkspaceTools, WorkspaceTools } from '../workspace/mcp-tools.js';
+import type { WorkspaceGitLab } from '../workspace/ephemeral-sandbox.js';
+import { createWorkspaceTools } from '../workspace/mcp-tools.js';
 import { loadMrWorkflow, shouldRunMrWorkflow } from '../workflows/mr-workflows.js';
 import { createMrTools } from '../workspace/mr-tools.js';
 import { createWatchTools, renderPendingWatches, type WatchEngine } from './watch-engine.js';
 import type { MrAutoMerge } from './mr-auto-merge.js';
 import { createMrChannel } from './channel.js';
-import { formatInboxMessages, SessionBusy, StopTurn, TurnRuntime, type Active } from './turn-runtime.js';
+import { approvedResultPrompt, formatInboxMessages, SessionBusy, TurnRuntime, type Active } from './turn-runtime.js';
 
+type ApprovalResume = { grant?: NativeToolGrant; decision?: ApprovalRequestRow };
 type Client = WorkspaceGitLab & Parameters<InteractionGateway['notify']>[0] & Pick<GitLabClient, 'createMergeRequestDiscussionNote' | 'updateMergeRequestNote' | 'updateMergeRequestDiscussionNote'> & Pick<GitLabClient,
   'getMergeRequest' | 'getBotIdentity' | 'isBotUser' | 'hasApprovalPermission' | 'getRepositoryFile' |
   'listOpenMergeRequestsByBranch' | 'listMergeRequestDiffs' | 'listMergeRequestDiscussions'>;
@@ -179,8 +180,9 @@ export class MergeRequestOrchestrator extends TurnRuntime {
   voteOnApproval(s: IssueSessionRow, intent: ParsedUserIntent, pending: ApprovalRequestRow, discussion?: string) {
     return this.withPendingApproval(s, pending, async (session, active) => {
       if (!await this.gitlab.hasApprovalPermission(session.hubProjectId, intent.userId)) return false;
-      return this.applyApproval(session, pending, intent, this.channel(s), active, (session, active, prompt, previous) =>
-        this.run(session, active, prompt, discussion ? [discussion] : [], previous));
+      return this.applyApproval(session, pending, intent, this.channel(s), active, (session, active, prompt, grant) =>
+        this.run(session, active, prompt, discussion ? [discussion] : [], { grant }),
+        (session, active, decision) => this.run(session, active, '', discussion ? [discussion] : [], { decision }));
     });
   }
   private async command(s: IssueSessionRow, intent: ParsedUserIntent, discussion?: string, question?: ApprovalRequestRow) {
@@ -228,9 +230,9 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       await this.run(s, active, formatInboxMessages(items, this.secrets) || '上轮执行中断，请检查已保存进度并继续。', threads(items));
     }, undefined, reason === 'expired' ? candidate.lockExpiresAt! : undefined);
   }
-  private async run(s: IssueSessionRow, active: Active, prompt: string, discussions: string[], previous?: ApprovalRequestRow) {
+  private async run(s: IssueSessionRow, active: Active, prompt: string, discussions: string[], approval?: ApprovalResume) {
     for (;;) {
-      await this.runTurn(s, active, prompt, discussions, previous);
+      await this.runTurn(s, active, prompt, discussions, approval);
       if (active.controller.signal.aborted || !['IDLE', 'WAITING_PLAN'].includes(s.status)) return;
       if (await this.repo.releaseIfInboxEmpty(s.id, active.owner)) {
         active.ownsLease = false;
@@ -241,18 +243,23 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       if (s.status === 'WAITING_PLAN') await this.expire(s, this.channel(s));
       prompt = formatInboxMessages(late, this.secrets);
       discussions = threads(late);
-      previous = undefined;
+      approval = undefined;
     }
   }
-  private async runTurn(s: IssueSessionRow, active: Active, prompt: string, discussions: string[], previousDecision?: ApprovalRequestRow) {
+  private async runTurn(s: IssueSessionRow, active: Active, prompt: string, discussions: string[], approval?: ApprovalResume) {
     const channel = this.channel(s, discussions[0]);
-    const { controller } = active;
-    const host = new EphemeralSandbox(this.config, this.repo, this.gitlab);
     const secrets = this.secrets;
     const redact = (text: string) => redactGitUrl(text, secrets);
-    let sandbox: TurnSandbox | undefined;
-    let streamer: NoteStreamer | undefined;
-    try {
+    const replyThreads = new Set(discussions);
+    const replyToOtherThreads = (body: string) => Promise.all([...replyThreads]
+      .filter(id => id !== discussions[0]).map(id => this.channel(s, id).createNote(redact(body))));
+    await this.executeTurn(s, active, {
+      gitlab: this.gitlab, runner: this.runner, channel, approvalChannel: this.channel(s),
+      onPlanSubmitted: async plan => {
+        await replyToOtherThreads(plan);
+        await this.repo.updateSessionState(s.id, { recoveryAttempts: 0 });
+      },
+    }, async (start, controller) => {
       const mr = await this.gitlab.getMergeRequest(s.hubProjectId, s.hubIssueIid);
       if (mr.state !== 'opened') {
         await this.expire(s, this.channel(s));
@@ -265,29 +272,24 @@ export class MergeRequestOrchestrator extends TurnRuntime {
       const readonly = mr.source_project_id !== mr.target_project_id &&
         !(bot && await this.gitlab.hasApprovalPermission(mr.source_project_id, bot.id, 30));
       const plan = s.permissionMode === 'plan';
-      const resume = !!s.agentSessionId && s.lastMessageSeq > 0;
-      s.agentSessionId ??= randomUUID();
       const takenOver = !s.activeNoteId && !(await this.repo.findMergeRequest(s.hubProjectId, mr.iid)).length;
       const footer = takenOver ? '\n\n> 💡 已接管此 MR · 发 `/plan` 可先审方案 · 发 `/help` 查看指令 · 移出 Assignee 即可交回人工' : '';
-      const note = await channel.createNote('正在检查 MR…' + footer);
-      s.activeNoteId = note.id;
-      s.status = plan ? 'PLANNING' : 'CODING';
-      await this.repo.updateSessionState(s.id, { status: s.status, activeNoteId: note.id,
-        permissionMode: s.permissionMode, agentSessionId: s.agentSessionId });
-      streamer = new NoteStreamer(this.config.noteStreamThrottleMs, body => channel.updateNote(note.id, body + footer), async () => '', secrets);
-      sandbox = await host.prepareTurnSandbox(s);
-      streamer.scopeWorkspace(sandbox.workspaceRoot);
+      const { host, sandbox, noteId, streamer, checkpoint, runAgent } = await start({ heading: '正在检查 MR…', footer });
       const tree = await host.ensureMrWorktree(sandbox, s.id, { sourceProjectId: mr.source_project_id, sourceBranch: mr.source_branch, targetBranch: mr.target_branch });
-      const transcript = new TranscriptHydrator(this.repo, this.secrets);
       const { workspaceRoot, agentHome } = sandbox;
-      await transcript.hydrateTranscriptToTmp(s, agentHome, workspaceRoot);
-      const flush = () => transcript.flushIncrementalTranscriptToMySql(s, agentHome, workspaceRoot, s.agentSessionId!);
       const gate = new PermissionGate({ session: s, config: this.config, repo: this.repo, controller, workspaceRoot, channel, gateway: this.gateway,
         decisionClient: this.options.decision, speakerAuthorized: () => this.speakerAuthorized(active, this.gitlab, s.hubProjectId),
-        profile: { readonly }, previousDecision, allowedWorkspaceTools: mrWorkspaceTools,
-        extensionTools: [...createMrTools(this.gitlab, mr, host, sandbox, tree),
+        profile: { readonly }, getProject: this.gitlab.getProject.bind(this.gitlab), nativeGrant: approval?.grant, planDirectory: join(agentHome, '.agent', 'plans'),
+        openPlan: plan => this.gateway.openPlan(s, plan, channel, noteId, streamer, workspaceRoot),
+        extensionTools: [...createWorkspaceTools(host, sandbox, s.id, readonly || plan, tree, mr), ...createMrTools(this.gitlab, mr, host, sandbox, tree),
           ...(this.options.watchEngine ? createWatchTools(this.options.watchEngine) : [])],
-        checkpoint: async () => { await flush(); await host.checkpoint(sandbox!, s.id); } });
+        checkpoint });
+      if (approval?.decision) {
+        if (!await this.speakerAuthorized(active, this.gitlab, s.hubProjectId)) throw Error('当前审批权限已变更，请重新申请审批。');
+        const result = await gate.executeApproved(approval.decision, sandbox.hubPermissions?.deny);
+        prompt = approvedResultPrompt(approval.decision, result, secrets);
+        await host.checkpoint(sandbox, s.id);
+      }
       const pipeline = mr.head_pipeline ?? (await this.gitlab.listPipelines(s.hubProjectId, mr.iid))[0]
         ?? (await this.gitlab.listPipelines(mr.source_project_id, mr.source_branch))[0];
       const jobs = pipeline?.status === 'failed' ? await this.gitlab.getPipelineJobs(pipeline.project_id ?? mr.source_project_id, pipeline.id) : [];
@@ -295,55 +297,16 @@ export class MergeRequestOrchestrator extends TurnRuntime {
         : (await this.gitlab.getProject(mr.target_project_id)).path_with_namespace;
       const system = buildMrSystemPrompt(mr, tree, readonly, plan, pipeline, jobs.filter(j => j.status === 'failed').map(j => j.name),
         await this.gitlab.listMergeRequestDiscussions(s.hubProjectId, mr.iid), targetProjectPath);
-      controller.signal.throwIfAborted();
-      const replyThreads = new Set(discussions);
-      let result: string;
-      try {
-        result = await this.runner.run({ session: s, sandbox, prompt: redact(prompt), systemPrompt: redact(system),
-          gate, controller, resume, allowedWorkspaceTools: mrWorkspaceTools, tools: new WorkspaceTools(host, sandbox, s.id, readonly || plan, tree, mr),
-          progress: step => streamer!.push(step), appendText: text => streamer!.appendText(text),
-          drainInbox: async () => {
-            const items = await this.drainInbox(s.id, active, undefined, true);
-            for (const discussion of threads(items)) replyThreads.add(discussion);
-            return items;
-          } });
-      } finally {
-        if (active.ownsLease) await flush();
-      }
-      controller.signal.throwIfAborted();
-      await host.checkpoint(sandbox, s.id);
-      controller.signal.throwIfAborted();
-      let discussionReply = result;
-      if (plan && !readonly) {
-        await this.gateway.openPlan(s, result, channel, note.id, streamer, workspaceRoot);
-        s.status = 'WAITING_PLAN';
-      } else {
-        discussionReply = await streamer.flush(result);
-        s.status = 'IDLE';
-      }
-      for (const discussion of replyThreads)
-        if (discussion !== discussions[0]) await this.channel(s, discussion).createNote(redact(discussionReply));
+      const { publish } = await runAgent({ prompt: redact(prompt), systemPrompt: redact(system), gate,
+        drainInbox: async () => {
+          const items = await this.drainInbox(s.id, active, undefined, true);
+          for (const discussion of threads(items)) replyThreads.add(discussion);
+          return items;
+        } });
+      await replyToOtherThreads(await publish());
+      s.status = 'IDLE';
       await this.repo.updateSessionState(s.id, { status: s.status, recoveryAttempts: 0 });
-    } catch (error) {
-      const cause = controller.signal.reason ?? error;
-      if (!active.ownsLease) throw cause;
-      try {
-        if (sandbox) await host.checkpoint(sandbox, s.id);
-      } finally {
-        if (cause instanceof ColdHold) await streamer?.flush(cause.message);
-        else {
-          await this.expire(s, this.channel(s));
-          const stopped = cause instanceof StopTurn;
-          s.status = stopped ? 'IDLE' : 'FAILED';
-          await this.repo.updateSessionState(s.id, { status: s.status });
-          const body = stopped ? '本轮已中止。' : formatUserError(cause, secrets);
-          if (streamer) await streamer.flush(body);
-          else await channel.createNote(body);
-        }
-      }
-    } finally {
-      if (sandbox) await host.destroy(sandbox);
-    }
+    });
   }
   private async activeWorkflow(mr: LiveMr) {
     if (!mr.sha || mr.draft) return false;

@@ -1,13 +1,16 @@
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import { access, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { query } from '@anthropic-ai/claude-agent-sdk';
+import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
 import {
-  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, hubGovernancePaths, logError, openMcpTransport,
-  redactGitUrl, schemas, scrubJson, toolDescriptions,
-  type AgentRunner, type AppConfig, type McpCallContext, type McpTool, type ToolName, type ToolStep, type TurnInput,
+  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, hubMarkdownMetadata, hubGovernancePaths, logError,
+  redactGitUrl, scrubJson,
+  type AgentRunner, type AppConfig, type TurnInput,
 } from '@detent/core';
 import { z } from 'zod';
+import { executeMcpTool } from './approved-mcp.js';
+import { TaskProgress } from './task-progress.js';
+import { TurnPermissions } from './permissions.js';
 import { openModelTransport } from './model-transport.js';
 
 const textDelta = z.object({
@@ -15,80 +18,85 @@ const textDelta = z.object({
   delta: z.object({ type: z.literal('text_delta'), text: z.string() }),
 });
 
+const todoInput = z.object({ todos: z.array(z.object({
+  content: z.string(), status: z.enum(['pending', 'in_progress', 'completed']),
+})) });
+
+// Prepared workspaces expose CLAUDE.md for native discovery in both the main thread and subagents.
+// Older callers may supply only a standalone Hub instruction file.
+async function extraHubInstructions(root: string) {
+  try {
+    await access(join(root, 'CLAUDE.md'));
+    return '';
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  for (const name of ['AGENTS.md', 'AGENT.md']) {
+    try { return await readFile(join(root, name), 'utf8'); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
+  }
+  return '';
+}
+
+async function selectedAgent(root: string, labels?: readonly string[]) {
+  if (!labels?.length) return;
+  const dir = join(root, '.claude', 'agents');
+  const entries = await readdir(dir, { withFileTypes: true }).catch(error => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const names = await Promise.all(entries.filter(entry => entry.isFile() && entry.name.endsWith('.md'))
+    .map(async entry => hubMarkdownMetadata(await readFile(join(dir, entry.name), 'utf8'))?.name));
+  for (const label of labels) {
+    const name = names.find(name => name && name.toLowerCase() === label.trim().replace(/^agent::/i, '').toLowerCase());
+    if (name) return name;
+  }
+}
+
+const toolCallMetadata = z.object({ _meta: z.object({ 'claudecode/toolUseId': z.string().optional() }).optional() });
+
 export class ClaudeCodeRunner implements AgentRunner {
+  readonly executeMcpTool = executeMcpTool;
   constructor(private config: AppConfig) {}
   async run(t: TurnInput) {
     const { session, sandbox, gate, drainInbox } = t;
-    const secrets = configuredSecrets(this.config);
+    const secrets = configuredSecrets(this.config, t.externalMcpServers);
     const redact = (value: string) => redactGitUrl(value, secrets);
     const id = session.agentSessionId!;
     const trace = new ToolTrace(t.progress, redact, sandbox.workspaceRoot);
+    const tasks = new TaskProgress(t.onSubagentUpdate);
     const failed = new Set<string>();
-    const calls = new Map<string, { name: string; input: unknown }>();
-    const canUseTool = async (name: string, input: Record<string, unknown>, step: ToolStep) => {
-      const decision = await gate.canUseTool(name, input);
-      if (decision.behavior === 'deny') {
-        failed.add(step.id);
-        trace.update(step, decision.message, '⛔ 已拦截：');
-      } else {
-        trace.pending(step);
-      }
-      return decision;
-    };
-    const invoke = async (name: string, extra: McpCallContext, operation: (step: ToolStep) => Promise<unknown>) => {
-      const id = extra._meta?.['claudecode/toolUseId'];
-      const step = trace.handler('mcp__detent__' + name, extra.rawInput, typeof id === 'string' ? id : undefined);
-      trace.pending(step);
+    const calls = new Map<string, { name: string; input: unknown; parentId?: string }>();
+    let messages: ReturnType<typeof query>;
+    const permissions = new TurnPermissions(t, secrets, () => messages.mcpServerStatus());
+    const tools = t.extensionTools.map(extension => tool(extension.name, extension.description, extension.schema, async (input, extra) => {
+      const name = 'mcp__detent__' + extension.name;
+      const metadata = toolCallMetadata.safeParse(extra);
+      const toolUseId = metadata.data?._meta?.['claudecode/toolUseId'];
+      const step = trace.handler(name, input, toolUseId);
       try {
-        const output = await operation(step);
+        const output = await gate.invokeExtension(name, input, permissions.takeGrant(toolUseId, name, input));
         const text = JSON.stringify(scrubJson(output, redact));
         trace.update(step, output);
-        return { content: [{ type: 'text' as const, text: redact(text ?? '') }] };
+        return { content: [{ type: 'text', text: redact(text ?? '') }] };
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        if (!failed.has(step.id)) {
-          const prefix = error instanceof ColdHold ? '' : error instanceof ToolDenied ? '⛔ 已拦截：' : '❌ ';
-          trace.update(step, error instanceof ColdHold ? '⏸️ 等待审批' : message, prefix);
-        }
+        const message = error instanceof ColdHold || error instanceof ToolDenied ? redact(error.message) : logError('sdk-tool', error, secrets);
+        let prefix = '❌ ';
+        if (error instanceof ColdHold) prefix = '';
+        else if (error instanceof ToolDenied) prefix = '⛔ 已拦截：';
+        trace.update(step, error instanceof ColdHold ? '⏸️ 等待审批' : message, prefix);
         failed.add(step.id);
-        if (error instanceof ColdHold || error instanceof ToolDenied)
-          return { isError: true, content: [{ type: 'text' as const, text: redact(message) }] };
-        throw error;
+        return { isError: true, content: [{ type: 'text', text: message }] };
       }
-    };
-    const tools: McpTool[] = [
-      ...(t.allowedWorkspaceTools ?? Object.keys(schemas) as ToolName[]).map((name): McpTool => ({
-        name, description: toolDescriptions[name], inputSchema: schemas[name],
-        handler: (input, extra) => invoke(name, extra, async step => {
-          const decision = await canUseTool(name, input, step);
-          if (decision.behavior === 'deny') throw new ToolDenied(decision.message);
-          t.controller.signal.throwIfAborted();
-          return gate.trackExecution(name, () => t.tools.invoke(name, decision.updatedInput));
-        }),
-      })),
-      ...Array.from(gate.extensionTools, ([id, extension]): McpTool => ({
-        name: extension.name, description: extension.description, inputSchema: extension.schema,
-        handler: (input, extra) => invoke(extension.name, extra, () => gate.invokeExtension(id, input)),
-      })),
-      {
-        name: 'AskUserQuestion', description: '在 GitLab 确认业务选择。优先给一项标明 (推荐) 的方案和备选方案，说明各自后果，用户可直接回复编号。',
-        inputSchema: { questions: z.array(z.object({
-          question: z.string(), options: z.array(z.object({ label: z.string(), description: z.string() })).optional(),
-        })).min(1) },
-        handler: (input, extra) => invoke('AskUserQuestion', extra, async step => {
-          const decision = await canUseTool('AskUserQuestion', input, step);
-          if (decision.behavior === 'deny') throw new ToolDenied(decision.message);
-          return decision.updatedInput.answers;
-        }),
-      },
-    ];
-    const registeredMcp = new Set(tools.map(tool => 'mcp__detent__' + tool.name));
-    const builtins = ['Read', 'Glob', 'Grep', 'Edit', 'Write', 'Bash', 'AskUserQuestion'];
+    }));
+    const external = Object.fromEntries(t.externalMcpServers.map(({ name, type, url, headers, timeout }) =>
+      [name, { type, url, headers, timeout, alwaysLoad: true }] as const));
     const disallowedTools = [
-      ...(gate.readonly ? ['Edit', 'Write'] : []),
+      ...(gate.readonly ? ['Edit', 'MultiEdit', 'Write'] : []),
+      ...(gate.readonly || session.permissionMode === 'plan' ? ['Agent', 'Skill', 'TodoWrite'] : []),
       ...(gate.disableBash || gate.readonly || session.permissionMode === 'plan' ? ['Bash'] : []),
-      'Task', 'MultiEdit', 'NotebookEdit', 'ExitPlanMode', 'BashOutput', 'KillShell',
-      'SlashCommand', 'TodoWrite', 'WebFetch', 'WebSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool',
+      'NotebookEdit', 'BashOutput', 'KillShell',
+      'SlashCommand', 'WebFetch', 'WebSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool',
     ];
     const isolateBash = this.config.sandboxIsolation !== 'none' && !disallowedTools.includes('Bash');
     if (isolateBash && this.config.sandboxIsolation === 'bwrap' && process.platform !== 'linux')
@@ -100,6 +108,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       TMPDIR: sandbox.rootDir,
       ...(this.config.agentModel && { ANTHROPIC_SMALL_FAST_MODEL: this.config.agentModel, CLAUDE_CODE_SUBAGENT_MODEL: this.config.agentModel }),
       CLAUDE_BASH_MAINTAIN_PROJECT_WORKING_DIR: '1',
+      CLAUDE_CODE_DISABLE_FILE_MENTIONS: '1',
       LANG: 'en_US.UTF-8',
       MCP_TOOL_TIMEOUT: String(this.config.agentTurnTimeoutMs || 2147483647),
       MCP_TIMEOUT: '30000',
@@ -113,7 +122,6 @@ export class ClaudeCodeRunner implements AgentRunner {
       GIT_CONFIG_VALUE_1: 'false',
     };
     let model: Awaited<ReturnType<typeof openModelTransport>> | undefined;
-    let mcp: Awaited<ReturnType<typeof openMcpTransport>> | undefined;
     let macTemp: string | undefined;
     let diagnostic = '';
     const transport = new AbortController();
@@ -136,29 +144,41 @@ export class ClaudeCodeRunner implements AgentRunner {
         env.XDG_CACHE_HOME = join(scratch, 'cache');
         env.npm_config_cache = join(scratch, 'npm');
       }
-      mcp = await openMcpTransport(tools, secrets);
-      secrets.push(mcp.token);
-      model = await openModelTransport(this.config.agentBaseUrl ?? 'https://api.anthropic.com', this.config.agentApiKey, secrets, this.config.agentModel, disallowedTools);
+      model = await openModelTransport(this.config.agentBaseUrl ?? 'https://api.anthropic.com', this.config.agentApiKey, secrets, this.config.agentModel, disallowedTools, t.externalMcpServers);
       env.ANTHROPIC_BASE_URL = model.url;
       env.ANTHROPIC_AUTH_TOKEN = 'detent-local';
-      const hubInstructions = await readFile(join(sandbox.workspaceRoot, 'AGENT.md'), 'utf8').catch(error => {
-        if (error.code === 'ENOENT') return '';
-        throw error;
-      });
+      const hubInstructions = await extraHubInstructions(sandbox.workspaceRoot);
       const appendSystemPrompt = redact([t.systemPrompt, hubInstructions].filter(Boolean).join('\n\n'));
-      const messages = query({
+      let permissionMode: 'default' | 'plan' | 'acceptEdits' = 'acceptEdits';
+      if (gate.readonly) permissionMode = 'default';
+      else if (session.permissionMode === 'plan') permissionMode = 'plan';
+      messages = query({
         prompt: redact(t.prompt),
         options: {
           hooks: {
-            PreToolUse: [{ hooks: [async (input) => {
+            PreToolUse: [{ onFailure: 'block', hooks: [async (input, id, ctx) => {
+              const result = await permissions.before(input, id, ctx);
               if (input.hook_event_name === 'PreToolUse') {
-                trace.sdkCall(input.tool_use_id, input.tool_name, input.tool_input, true);
+                const step = trace.sdkCall(input.tool_use_id, input.tool_name, input.tool_input, true);
+                const policy = 'hookSpecificOutput' in result && result.hookSpecificOutput;
+                if (policy && policy.hookEventName === 'PreToolUse' && policy.permissionDecision === 'deny') {
+                  const extension = gate.extensionTools.get(input.tool_name);
+                  if (extension) gate.recordToolResult(extension.name, true);
+                  failed.add(step.id);
+                  trace.update(step, policy.permissionDecisionReason, '⛔ 已拦截：');
+                } else trace.pending(step);
               }
-              return {};
+              return result;
             }] }],
+            // Inlined skill commands have no canUseTool prompt. Run shell actions as ordinary Bash calls.
+            PreSkillShellCommand: [{ onFailure: 'block', hooks: [async () => ({ hookSpecificOutput: {
+              hookEventName: 'PreSkillShellCommand', permissionDecision: 'deny', permissionDecisionReason: '请使用 Bash 工具执行命令',
+            } })] }],
+            PermissionRequest: [{ hooks: [permissions.permissionRequest] }],
             PostToolUse: [{ hooks: [async (input) => {
               if (input.hook_event_name === 'PostToolUse') {
                 const step = trace.sdkCall(input.tool_use_id, input.tool_name, input.tool_input);
+                permissions.finish(input.tool_use_id);
                 if (!failed.has(step.id)) trace.update(step, input.tool_response);
               }
               const items = await drainInbox?.();
@@ -178,14 +198,18 @@ export class ClaudeCodeRunner implements AgentRunner {
           cwd: sandbox.workspaceRoot,
           abortController: transport,
           env,
-          permissionMode: gate.readonly ? 'default' : session.permissionMode,
+          permissionMode,
           resume: t.resume ? id : undefined,
           sessionId: t.resume ? undefined : id,
-          settingSources: [],
+          settingSources: ['project'],
+          managedSettings: { allowManagedHooksOnly: true },
+          skills: disallowedTools.includes('Skill') ? [] : 'all',
+          agent: await selectedAgent(sandbox.workspaceRoot, t.issueLabels),
+          agentProgressSummaries: true,
           sandbox: macTemp ? {
             enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false,
             filesystem: {
-              denyWrite: [...hubGovernancePaths, '**/.git', '**/.agent', '**/.mcp.json'].map(name => join(sandbox.workspaceRoot, name)),
+              denyWrite: [...hubGovernancePaths, '.claude', '**/.git', '**/.agent', '**/.claude', '**/.mcp.json'].map(name => join(sandbox.workspaceRoot, name)),
               allowWrite: [macTemp],
               denyRead: ['/'],
               allowRead: [
@@ -202,22 +226,26 @@ export class ClaudeCodeRunner implements AgentRunner {
             },
             network: { allowedDomains: ['*'] },
           } : undefined,
-          // Route even SDK-default read permissions through Detent's workspace checks.
-          settings: { permissions: { ask: builtins, blockReadsOutsideWorkingDirectories: true } },
-          tools: builtins,
+          settings: { disableSkillShellExecution: true, permissions: { ...sandbox.hubPermissions, allow: permissions.allow, blockReadsOutsideWorkingDirectories: true } },
+          tools: permissions.builtins,
           disallowedTools,
-          // Each registered Detent handler calls canUseTool itself, including AskUserQuestion.
-          allowedTools: ['mcp__detent'],
           model: this.config.agentModel || undefined,
           maxTurns: this.config.agentMaxTurns,
           systemPrompt: { type: 'preset', preset: 'claude_code', append: appendSystemPrompt },
-          mcpServers: { detent: { type: 'http', url: mcp.url, headers: { Authorization: 'Bearer ' + mcp.token } } },
+          mcpServers: { ...external, detent: createSdkMcpServer({ name: 'detent', tools, alwaysLoad: true,
+            timeout: this.config.agentTurnTimeoutMs || 2147483647 }) },
+          mcpServersDelivery: 'initialize',
           strictMcpConfig: true,
           includePartialMessages: true,
-          // Each registered MCP handler authorizes its parsed input exactly once.
-          canUseTool: (name, input, { toolUseID }) => registeredMcp.has(name)
-            ? Promise.resolve({ behavior: 'allow', updatedInput: input })
-            : canUseTool(name, input, trace.handler(name, input, toolUseID)),
+          canUseTool: async (name, input, options) => {
+            const step = trace.handler(name, input, options.toolUseID);
+            const result = await permissions.canUseTool(name, input, options);
+            if (result?.behavior === 'deny' && !failed.has(step.id)) {
+              failed.add(step.id);
+              trace.update(step, result.message, '⛔ 已拦截：');
+            }
+            return result;
+          },
         },
       });
       // Give the CLI an opportunity to persist the transcript before closing its transport.
@@ -236,21 +264,41 @@ export class ClaudeCodeRunner implements AgentRunner {
         if (t.controller.signal.aborted) continue;
         if (message.session_id !== id) throw Error('Agent session identity changed');
         if (message.type === 'assistant') {
-          for (const block of message.message.content)
-            if (block.type === 'tool_use') calls.set(block.id, { name: block.name, input: block.input });
+          for (const block of message.message.content) {
+            if (block.type !== 'tool_use') continue;
+            calls.set(block.id, { name: block.name, input: block.input, parentId: message.parent_tool_use_id ?? undefined });
+            if (message.parent_tool_use_id) {
+              const step = trace.sdkCall(block.id, block.name, block.input);
+              trace.attachParent(step, message.parent_tool_use_id);
+            }
+          }
+        }
+        if (message.type === 'system' && (message.subtype === 'task_started' ||
+          message.subtype === 'task_progress' || message.subtype === 'task_notification')) {
+          const toolId = message.tool_use_id;
+          tasks.update(message, toolId ? calls.get(toolId)?.name ?? trace.lookup(toolId)?.name : undefined);
         }
         if (message.type === 'user' && Array.isArray(message.message.content)) {
           for (const block of message.message.content) {
             if (block.type !== 'tool_result') continue;
             const call = calls.get(block.tool_use_id);
             calls.delete(block.tool_use_id);
-            if (call && builtins.includes(call.name)) gate.recordToolResult(call.name, !!block.is_error);
-            if (!block.is_error) continue;
+            permissions.finish(block.tool_use_id);
+            if (call && !gate.extensionTools.has(call.name)) gate.recordToolResult(call.name, !!block.is_error);
+            if (!block.is_error) {
+              if (call?.name === 'TodoWrite') {
+                const parsed = todoInput.safeParse(call.input);
+                if (parsed.success) t.onTodoUpdate?.(parsed.data.todos, call.parentId ?? message.parent_tool_use_id ?? undefined);
+              }
+              const step = trace.lookup(block.tool_use_id);
+              if (step?.parentId && !failed.has(step.id)) trace.streamResult(step, block.content);
+              continue;
+            }
             const step = trace.lookup(block.tool_use_id) ?? (call && trace.sdkCall(block.tool_use_id, call.name, call.input));
             if (step && !failed.has(step.id)) trace.update(step, block.content, '❌ ');
           }
         }
-        if (message.type === 'stream_event' && t.appendText) {
+        if (message.type === 'stream_event' && !message.parent_tool_use_id && t.appendText) {
           const fragment = textDelta.safeParse(message.event);
           if (fragment.success) t.appendText(fragment.data.delta.text);
         }
@@ -267,17 +315,13 @@ export class ClaudeCodeRunner implements AgentRunner {
       if (t.controller.signal.reason instanceof ColdHold) throw t.controller.signal.reason;
       const original = error instanceof Error ? error.message : String(error);
       const detail = t.controller.signal.aborted || /error_max_turns|Agent ended without a result/.test(original) ? original : diagnostic.trim() || original;
-      throw Error(trace.redact(detail));
+      throw Error(trace.redact(detail), { cause: error });
     } finally {
       model?.close();
       clearTimeout(shutdown);
       if (interrupt) t.controller.signal.removeEventListener('abort', interrupt);
-      try {
-        await mcp?.close();
-      } finally {
-        if (macTemp) await rm(macTemp, { recursive: true, force: true }).catch(error => logError('bash-scratch-cleanup', error, secrets));
-        trace.finish(t.controller.signal.reason instanceof ColdHold);
-      }
+      if (macTemp) await rm(macTemp, { recursive: true, force: true }).catch(error => logError('bash-scratch-cleanup', error, secrets));
+      trace.finish(t.controller.signal.reason instanceof ColdHold);
     }
   }
 }

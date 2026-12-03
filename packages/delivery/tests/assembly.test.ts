@@ -3,7 +3,6 @@ import { NotifyHub } from '@detent/notify';
 import { createDetentApp, defineExtensionTool, GitLabClient, loadConfig, SessionOrchestrator, type DetentExtensions } from '@detent/core';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { hubUsers } from './delivery-fixture.js';
-import { mockMcpServer } from '../../core/tests/mock-mcp-server.js';
 import { createDeliveryApp, HttpJumpServerClient, loadDeliveryConfig, type JumpServerClient } from '../src/index.js';
 
 // Exercise real app composition and HTTP routing with only the external I/O replaced.
@@ -218,27 +217,11 @@ it('requires the latest execution to succeed and preserves the caller’s close 
 });
 
 it('enforces the live MCP pack production tier for an Agent with standard SOP approvals', async () => {
-  const tools = ['inspect', 'mirror'].map(name => ({ name, inputSchema: { type: 'object' } }));
-  const server = await mockMcpServer((rpc, response) => {
-    if (rpc.method === 'notifications/initialized') {
-      response.writeHead(204).end();
-      return;
-    }
-    const result = rpc.method === 'initialize'
-      ? { protocolVersion: '2025-03-26', capabilities: { tools: {} }, serverInfo: { name: 'fixture', version: '1.0.0' } }
-      : { tools };
-    response.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ jsonrpc: '2.0', id: rpc.id, result }));
-  });
-  vi.stubGlobal('fetch', server.http);
   vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
   vi.spyOn(GitLabClient.prototype, 'getIssue').mockResolvedValue({
     id: 88, iid: 42, title: 'Mirror container image', description: null, labels: ['agent::image-sync'], state: 'opened',
   });
-  vi.spyOn(GitLabClient.prototype, 'listRepositoryTree').mockImplementation(async (_project, dir) =>
-    dir === 'agents' ? [{ id: 'agent', name: 'AGENT.md', path: 'agents/image-sync/AGENT.md', type: 'blob' }] : [],
-  );
-  let markdown = '---\nrequires: [harbor-sync]\napprover_tier: standard\n---\nMirror the requested image.';
-  vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockImplementation(async (_, file) => file.endsWith('AGENT.md') ? markdown : null);
+  vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockResolvedValue(null);
   const permission = vi.spyOn(GitLabClient.prototype, 'hasApprovalPermission')
     .mockImplementation(async (_project, access, minimum = 30) => access >= minimum);
   let capture!: (orchestrator: SessionOrchestrator) => void;
@@ -247,13 +230,12 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     deliveryConfig: loadDeliveryConfig({}),
     mcpCapabilities: [{
       name: 'harbor-sync', approverTier: 'prod', toolPolicies: { inspect: 'readonly' },
-      transport: { type: 'streamable-http', url: server.url },
+      transport: { type: 'streamable-http', url: 'https://harbor.test/mcp' },
     }],
     matchWebhookEvent: () => ({ key: 'bridge', async handle(orchestrator) { capture(orchestrator); } }),
   });
   try {
     await app.ready();
-    expect(server.requests.map(request => request.rpc.method)).toEqual(['initialize', 'notifications/initialized', 'tools/list']);
     expect((await app.inject({
       method: 'POST', url: '/webhooks/gitlab', headers: { 'x-gitlab-token': 'hook' }, payload: { object_kind: 'bridge' },
     })).statusCode).toBe(202);
@@ -291,14 +273,6 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     expect(resolve).toHaveBeenLastCalledWith(pending.id, 'APPROVED', 'user40', undefined);
     resolve.mockClear();
     permission.mockClear();
-    markdown = '---\nrequires: [harbor-sync]\nmode: readonly\n---\nInspect the image.';
-    await approve(40);
-    markdown = '---\nrequires: []\n---\nPlan a standalone change.';
-    await approve(40);
-    expect(permission).not.toHaveBeenCalled();
-    expect(notice).toHaveBeenCalledOnce();
-    expect(resolve).not.toHaveBeenCalled();
-
     await repo.updateSessionState(session.id, { status: 'WAITING_PLAN' });
     pending = await repo.createApprovalRequest(session.id, 'PLAN', 'Plan', {});
     await approve(30);
@@ -306,7 +280,6 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     expect(resolve).toHaveBeenCalledExactlyOnceWith(pending.id, 'APPROVED', 'user30', undefined);
   } finally {
     await app.close();
-    await server.close();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   }

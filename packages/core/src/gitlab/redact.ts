@@ -1,6 +1,7 @@
 import { existsSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { inspect } from 'node:util';
+import type { McpServerSpec } from '../extensions/mcp-config.js';
 import type { AppConfig } from '../config.js';
 
 export function redactGitUrl(text: string, secret?: string | readonly string[]) {
@@ -41,7 +42,7 @@ type Secrets = string | readonly string[];
 
 // Some fallback guards receive only a DecisionClient. Include credentials from
 // live app configurations there too, without keeping retired configs alive.
-const knownConfigs = new WeakSet<AppConfig>();
+const knownSecrets = new WeakMap<AppConfig, string[]>();
 const liveConfigs = new Set<WeakRef<AppConfig>>();
 
 function *liveConfigSecrets() {
@@ -76,14 +77,39 @@ export function formatHttpError(service: string, status: number, body: string, s
   return service + ' HTTP ' + status + (detail ? ': ' + detail : '');
 }
 
-export function configuredSecrets(config: AppConfig) {
-  if (!knownConfigs.has(config)) {
-    knownConfigs.add(config);
+export function mcpHeaderSecrets(headers: Record<string, string> = {}) {
+  return Object.entries(headers).flatMap(([name, value]) => {
+    // Custom MCP servers choose their own credential header names.
+    if (/^(?:accept|accept-encoding|accept-language|content-type|user-agent)$/i.test(name)) return [];
+    const trimmed = value.trim();
+    const bearer = /^Bearer\s+(.+)$/i.exec(trimmed);
+    return bearer ? [value, trimmed, bearer[1]] : [value, trimmed];
+  }).filter(Boolean);
+}
+
+export function configuredSecrets(config: AppConfig, mcpServers: readonly McpServerSpec[] = []) {
+  let secrets = knownSecrets.get(config);
+  if (!secrets) {
+    secrets = [];
+    knownSecrets.set(config, secrets);
     liveConfigs.add(new WeakRef(config));
     for (const ref of liveConfigs) if (!ref.deref()) liveConfigs.delete(ref);
   }
-  return [...new Set([config.mysqlPassword, config.ocrApiKey, config.jevApiKey, config.gitlabToken, config.agentApiKey, config.gitlabWebhookSecret,
-    ...Object.values(config.secrets ?? {}), ...(config.additionalSecrets ?? [])].filter((s): s is string => !!s))].sort((a, b) => b.length - a.length);
+  const values = [config.mysqlPassword, config.ocrApiKey, config.jevApiKey, config.gitlabToken, config.agentApiKey, config.gitlabWebhookSecret,
+    ...mcpServers.flatMap(server => mcpHeaderSecrets(server.headers)),
+    ...Object.values(config.secrets ?? {}), ...(config.additionalSecrets ?? [])];
+  // Consumers constructed before onReady hold this same list.
+  const added = [...new Set(values)].filter((s): s is string => !!s && !secrets.includes(s));
+  if (added.length) {
+    secrets.push(...added);
+    secrets.sort((a, b) => b.length - a.length);
+  }
+  return secrets;
+}
+
+export function containsCredential(value: unknown, secrets: readonly string[]) {
+  const json = JSON.stringify(value) ?? '';
+  return secrets.some(secret => json.includes(JSON.stringify(secret).slice(1, -1)));
 }
 
 export function scrubJson(value: unknown, scrub: (value: string) => string): unknown {

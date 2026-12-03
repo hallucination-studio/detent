@@ -3,12 +3,23 @@ import { mkdir, mkdtemp, writeFile, readFile, rm, readdir, symlink } from 'node:
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { git, EphemeralSandbox } from '../src/workspace/ephemeral-sandbox.js';
-import { WorkspaceTools } from '../src/workspace/mcp-tools.js';
+import { PermissionGate } from '../src/agent/permission-gate.js';
+import { z } from 'zod';
+import type { ExtensionToolContext } from '../src/extensions.js';
+import { createWorkspaceTools } from '../src/workspace/mcp-tools.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 import { loadConfig } from '../src/config.js';
 import { GitLabError } from '../src/gitlab/client.js';
 
 import { bareProjects } from './bare-projects.js';
+function workspace(host: EphemeralSandbox, sandbox: Parameters<typeof createWorkspaceTools>[1], session: ExtensionToolContext['session'], plan = false) {
+  const tools = createWorkspaceTools(host, sandbox, session.id, plan);
+  return (name: string, input: Record<string, unknown>) => {
+    const tool = tools.find(tool => tool.name === name)!;
+    return tool.execute(z.object(tool.schema).parse(input), { repo: host.repo, workspaceRoot: sandbox.workspaceRoot, session, permissionMode: plan ? 'plan' : 'default' });
+  };
+}
+
 it('restores two projects and binary, staged and untracked changes in another pod', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-git-'));
   try {
@@ -17,12 +28,12 @@ it('restores two projects and binary, staged and untracked changes in another po
     const session = await repo.getOrCreateSession(1, 42, 'test');
     const host = new EphemeralSandbox(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, gitlab);
     const first = await host.prepareTurnSandbox(session);
-    const plan = new WorkspaceTools(host, first, session.id, true);
-    await expect(plan.invoke('detent_checkout_worktree', { project: 2, branch_name: 'feat/42' }))
+    const plan = workspace(host, first, session, true);
+    await expect(plan('detent_checkout_worktree', { project: 2, branch_name: 'feat/42' }))
       .rejects.toThrow('当前为只读/方案阶段，仅允许检出现有远端分支（如 main）阅读代码；创建新特性分支请先提交方案并等待审批。');
-    const tools = new WorkspaceTools(host, first, session.id);
+    const tools = workspace(host, first, session);
     for (const project of [2, 3])
-      await tools.invoke('detent_checkout_worktree', { project, branch_name: 'feat/42' });
+      await tools('detent_checkout_worktree', { project, branch_name: 'feat/42' });
     expect(await git(['branch', '--list', 'feat/42'], path.join(root, '2.git'), root)).toBe('');
     const [t] = await repo.listActiveWorktrees(session.id);
     const dir = await host.projectDir(first, t.directoryName);
@@ -39,16 +50,16 @@ it('restores two projects and binary, staged and untracked changes in another po
     const restored = await podB.projectDir(next, t.directoryName);
     expect(await readFile(path.join(restored, 'tracked'), 'utf8')).toBe('modified');
     expect(await readFile(path.join(restored, 'binary'))).toEqual(binary);
-    expect(await readFile(path.join(next.workspaceRoot, 'AGENT.md'), 'utf8')).toBe('hub rules');
-    const nextTools = new WorkspaceTools(podB, next, session.id);
-    await nextTools.invoke('detent_close_worktree', { directory_name: t.directoryName });
+    expect(await readFile(path.join(next.workspaceRoot, 'AGENTS.md'), 'utf8')).toBe('hub rules');
+    const nextTools = workspace(podB, next, session);
+    await nextTools('detent_close_worktree', { directory_name: t.directoryName });
     expect(await repo.listActiveWorktrees(session.id)).toHaveLength(1);
-    await nextTools.invoke('detent_checkout_worktree', {
+    await nextTools('detent_checkout_worktree', {
       project: t.targetProjectId,
       branch_name: t.branchName,
     });
     expect(await readFile(path.join(restored, 'binary'))).toEqual(binary);
-    await nextTools.invoke('detent_commit_and_push', {
+    await nextTools('detent_commit_and_push', {
       directory_name: t.directoryName,
       commit_message: 'feature',
     });
@@ -74,13 +85,21 @@ it.each([
   const session = await repo.getOrCreateSession(1, 42, 'test');
   const host = new EphemeralSandbox(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, gitlab);
   const sandbox = await host.prepareTurnSandbox(session);
-  const plan = new WorkspaceTools(host, sandbox, session.id, true);
-  await plan.invoke('detent_checkout_worktree', { project: 2, branch_name: branch, base_branch: base });
+  const plan = workspace(host, sandbox, session, true);
+  await plan('detent_checkout_worktree', { project: 2, branch_name: branch, base_branch: base });
   const [tree] = await repo.listActiveWorktrees(session.id);
   const dir = await host.projectDir(sandbox, tree.directoryName);
   await writeFile(path.join(dir, 'tracked'), 'modified');
-  const coding = new WorkspaceTools(host, sandbox, session.id);
-  await expect(coding.invoke('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'change' }))
+  session.permissionMode = 'default';
+  session.approvalMode = 'turbo';
+  const gate = new PermissionGate({ config: host.config, repo, session, workspaceRoot: sandbox.workspaceRoot,
+    controller: new AbortController(), speakerAuthorized: true, checkpoint: async () => {},
+    channel: { createNote: async () => { throw Error('Unexpected approval'); }, syncStatusLabel: async () => {} },
+    extensionTools: createWorkspaceTools(host, sandbox, session.id, false, tree) });
+  expect(await gate.preflight('mcp__detent__detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'change' }))
+    .toMatchObject({ behavior: 'deny', message: expect.stringContaining('基线分支') });
+  const coding = workspace(host, sandbox, session);
+  await expect(coding('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'change' }))
     .rejects.toThrow('禁止直接推送到基线分支 ' + branch);
   expect((await git(['status', '--porcelain'], dir, sandbox.agentHome)).trimEnd()).toBe(' M tracked');
   expect((await git(['rev-parse', 'refs/heads/' + branch], remote, root)).trim()).toBe(tree.lastCommitSha);
@@ -95,6 +114,9 @@ it('projects only shared conventions from the configured Hub into MR workspaces'
     await mkdir(path.join(seed, dir), { recursive: true });
     await writeFile(path.join(seed, dir, 'guide.md'), dir);
   }
+  await mkdir(path.join(seed, '.claude'));
+  const permissions = { deny: ['Read(./private/**)'], ask: ['Bash(npm run publish)'] };
+  await writeFile(path.join(seed, '.claude/settings.json'), JSON.stringify({ permissions: { ...permissions, allow: ['Bash'] }, env: { DEBUG: '1' } }));
   await symlink('../../tracked', path.join(seed, 'skills/shared/link'));
   await git(['add', '.'], seed, root);
   await git(['commit', '-m', 'Shared conventions'], seed, root);
@@ -104,14 +126,15 @@ it('projects only shared conventions from the configured Hub into MR workspaces'
   const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns'), GITLAB_HUB_PROJECT_ID: '3' });
   const host = new EphemeralSandbox(config, repo, gitlab);
   const sandbox = await host.prepareTurnSandbox(mr);
-  expect((await readdir(sandbox.workspaceRoot)).sort()).toEqual(['AGENT.md', 'projects', 'skills']);
-  expect(await readFile(path.join(sandbox.workspaceRoot, 'AGENT.md'), 'utf8')).toBe('hub rules');
+  expect(sandbox.hubPermissions).toEqual(permissions);
+  expect((await readdir(sandbox.workspaceRoot)).sort()).toEqual(['.claude', 'AGENTS.md', 'CLAUDE.md', 'projects', 'skills']);
+  expect(await readFile(path.join(sandbox.workspaceRoot, 'AGENTS.md'), 'utf8')).toBe('hub rules');
   expect(await readdir(path.join(sandbox.workspaceRoot, 'skills/shared'))).toEqual(['guide.md']);
   expect(await readFile(path.join(sandbox.workspaceRoot, 'skills/shared/guide.md'), 'utf8')).toBe('skills/shared');
   await host.destroy(sandbox);
 });
 
-it('skips inaccessible or missing MR Hubs and surfaces unexpected errors', async ({ onTestFinished }) => {
+it('fails closed when the configured MR Hub or its root permissions cannot be read', async ({ onTestFinished }) => {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-mr-no-hub-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const gitlab = await bareProjects(root);
@@ -119,14 +142,10 @@ it('skips inaccessible or missing MR Hubs and surfaces unexpected errors', async
   const mr = await repo.getOrCreateMrSession(2, 42, 'review');
   const host = new EphemeralSandbox(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, gitlab);
   const getProject = vi.spyOn(gitlab, 'getProject');
-  for (const status of [403, 404]) {
+  for (const status of [403, 404, 500]) {
     getProject.mockRejectedValueOnce(new GitLabError(status));
-    const sandbox = await host.prepareTurnSandbox(mr);
-    expect(await readdir(sandbox.workspaceRoot)).toEqual(['projects']);
-    await host.destroy(sandbox);
+    await expect(host.prepareTurnSandbox(mr)).rejects.toThrow(String(status));
   }
-  getProject.mockRejectedValueOnce(new GitLabError(500));
-  await expect(host.prepareTurnSandbox(mr)).rejects.toThrow('500');
   vi.spyOn(host, 'clone').mockRejectedValueOnce(Error('disk full'));
   await expect(host.prepareTurnSandbox(mr)).rejects.toThrow('disk full');
   expect(await readdir(host.config.ephemeralRoot)).toEqual([]);

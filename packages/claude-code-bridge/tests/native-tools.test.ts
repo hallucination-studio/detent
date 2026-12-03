@@ -11,10 +11,11 @@ import { loadConfig, SessionOrchestrator } from '@detent/core';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { PermissionGate } from '../../core/src/agent/permission-gate.js';
 import { EphemeralSandbox, git } from '../../core/src/workspace/ephemeral-sandbox.js';
-import { WorkspaceTools } from '../../core/src/workspace/mcp-tools.js';
+import { createWorkspaceTools } from '../../core/src/workspace/mcp-tools.js';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { bareProjects } from '../../core/tests/bare-projects.js';
 import { ClaudeCodeRunner } from '../src/runner.js';
+import { initialized, mockMcpServer, remoteTools, writeJson } from './mock-mcp-server.js';
 
 type Block = { type: 'text'; text: string } | { type: 'tool_use'; id: string; name: string; input: object };
 function streamMessage(model: string, block: Block) {
@@ -32,7 +33,7 @@ function streamMessage(model: string, block: Block) {
   ].map(e => 'event: ' + e.type + '\ndata: ' + JSON.stringify(e) + '\n\n').join('');
 }
 
-async function localModel(next: (messages: string) => Block) {
+async function localModel(next: (messages: string, system: string) => Block) {
   const model = createServer(async (req, res) => {
     let raw = '';
     req.setEncoding('utf8');
@@ -42,7 +43,7 @@ async function localModel(next: (messages: string) => Block) {
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ input_tokens: 10 }));
       return;
     }
-    const block: Block = body.stream && body.tools?.length ? next(JSON.stringify(body.messages)) : { type: 'text', text: 'Done.' };
+    const block: Block = body.stream && body.tools?.length ? next(JSON.stringify(body.messages), JSON.stringify(body.system)) : { type: 'text', text: 'Done.' };
     res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(streamMessage(body.model, block));
   });
   model.listen(0, '127.0.0.1');
@@ -76,17 +77,16 @@ it('runs a tool past 30 seconds through the real Claude CLI with one correlated,
       await delay(31_000);
       return 'matched ' + secret;
     });
-    const gate = new PermissionGate({ repo, config, session, controller, workspaceRoot: sandbox.workspaceRoot, gitlab, checkpoint: vi.fn() });
-    const permissions = vi.spyOn(gate, 'canUseTool');
+    const extensionTools = createWorkspaceTools(new EphemeralSandbox(config, repo, gitlab), sandbox, session.id)
+      .filter(tool => tool.name === 'detent_list_projects');
+    const gate = new PermissionGate({ extensionTools, repo, config, session, controller, workspaceRoot: sandbox.workspaceRoot, gitlab, checkpoint: vi.fn() });
     const progress = vi.fn();
     const result = await new ClaudeCodeRunner(config).run({
       session, gate, controller, sandbox, resume: false, prompt: 'List sample projects.', systemPrompt: '',
-      tools: new WorkspaceTools(new EphemeralSandbox(config, repo, gitlab), sandbox, session.id),
-      allowedWorkspaceTools: ['detent_list_projects'], progress,
+      extensionTools, externalMcpServers: [], progress,
     });
     expect(result).toBe('Done.');
     expect(gitlab.listProjects).toHaveBeenCalledExactlyOnceWith('sample');
-    expect(permissions).toHaveBeenCalledExactlyOnceWith('detent_list_projects', { search: 'sample' });
     expect(inputs.at(-1)).toContain('matched ***');
     expect(new Set(progress.mock.calls.map(([step]) => step.id))).toEqual(new Set([toolId]));
     expect(JSON.stringify(progress.mock.calls)).not.toContain(secret);
@@ -101,20 +101,23 @@ it('runs local Bash within a coding turn and returns a sandbox denial without su
   onTestFinished(() => rm(turns, { recursive: true, force: true }));
   const root = join(turns, 'turn-a');
   const commands = ['sh build.sh', 'sh change-policy.sh', 'sh create-policy.sh', 'sh write-outside.sh', 'sh read-sibling.sh', 'sh edit-metadata.sh', 'sh edit-mcp.sh', 'sh add-agent.sh'];
-  const results: { content: unknown; is_error?: boolean }[] = [];
-  let index = 0;
+  const command = commands.map((script, i) => script + '; echo probe-' + i + '=$?').join('\n');
+  const input = { command };
+  let called = false;
+  let result: { content: unknown; is_error?: boolean } | undefined;
   const baseUrl = await localModel(messages => {
-    if (index) {
+    if (called) {
       const blocks = JSON.parse(messages).flatMap((message: { content: unknown }) => message.content);
-      results.push(blocks.find((block: { tool_use_id?: string }) => block.tool_use_id === 'toolu_bash' + index));
+      result = blocks.find((block: { tool_use_id?: string }) => block.tool_use_id === 'toolu_bash');
+      return { type: 'text', text: 'Done.' };
     }
-    if (index === commands.length) return { type: 'text', text: 'Done.' };
-    const command = commands[index++];
-    return { type: 'tool_use', name: 'Bash', id: 'toolu_bash' + index, input: { command, description: 'Check workspace' } };
+    called = true;
+    return { type: 'tool_use', name: 'Bash', id: 'toolu_bash', input };
   });
   const config = loadConfig({ AGENT_BASE_URL: baseUrl });
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'test');
+  session.approvalMode = 'turbo';
   session.permissionMode = 'default';
   session.agentSessionId = randomUUID();
   const workspaceRoot = join(root, 'workspace');
@@ -144,20 +147,24 @@ node -p "'compiled'" > projects/app/result`,
   })) await writeFile(join(workspaceRoot, name), script);
   const controller = new AbortController();
   const gitlab = { ...await bareProjects(root), createIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn() };
-  const gate = new PermissionGate({ repo, config, session, controller, workspaceRoot, gitlab, checkpoint: vi.fn() });
+  const gate = new PermissionGate({ repo, config, session, controller, workspaceRoot, gitlab, checkpoint: vi.fn(),
+    nativeGrant: { name: 'Bash', input } });
   await new ClaudeCodeRunner(config).run({ gate, session, sandbox, controller, resume: false,
     prompt: 'Check the workspace.', systemPrompt: '', progress: vi.fn(),
-    tools: new WorkspaceTools(new EphemeralSandbox(config, repo, gitlab), sandbox, session.id) });
+    extensionTools: [], externalMcpServers: [] });
   // Some CI containers prohibit user namespaces or mounting a private procfs.
   const isolated = process.platform !== 'linux' || spawnSync('bwrap', [
     '--unshare-user', '--unshare-pid', '--ro-bind', '/', '/', '--proc', '/proc', '--', '/bin/true',
   ]).status === 0;
   if (isolated) {
-    expect(results.map(result => !!result.is_error), JSON.stringify(results)).toEqual(commands.map((_, i) => i !== 0));
+    expect(result).toBeDefined();
+    const output = JSON.stringify(result!.content);
+    expect(output).toContain('probe-0=0');
+    for (let i = 1; i < commands.length; i++) expect(output).toMatch(new RegExp('probe-' + i + '=[1-9]'));
     expect(await readFile(join(project, 'result'), 'utf8')).toBe('compiled\n');
   } else {
-    expect(results.every(result => result.is_error)).toBe(true);
-    expect(JSON.stringify(results[0].content)).toContain('bwrap');
+    expect(result?.is_error).toBe(true);
+    expect(JSON.stringify(result?.content)).toContain('bwrap');
     await expect(readFile(join(project, 'result'))).rejects.toMatchObject({ code: 'ENOENT' });
   }
   expect(await readFile(join(project, '.git/config'), 'utf8')).toBe(gitConfig);
@@ -168,13 +175,77 @@ node -p "'compiled'" > projects/app/result`,
   expect(gitlab.createIssueNote).not.toHaveBeenCalled();
 }, 20_000);
 
+it('requires a Hub ask card before the real SDK dispatches a readonly external MCP tool', async () => {
+  const server = await mockMcpServer((rpc, res) => {
+    if (rpc.method === 'notifications/initialized') { res.writeHead(204).end(); return; }
+    const result = rpc.method === 'initialize' ? initialized : { tools: [remoteTools[0]] };
+    writeJson(res, { jsonrpc: '2.0', id: rpc.id, result });
+  }, true);
+  onTestFinished(() => server.close());
+  const name = 'mcp__inventory__read_status';
+  const input = { target: 'item' };
+  let called = false;
+  const baseUrl = await localModel(() => {
+    if (called) return { type: 'text', text: 'Done.' };
+    called = true;
+    return { type: 'tool_use', id: 'toolu_inspect', name, input };
+  });
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'detent-mcp-ask-')));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const sandbox = { rootDir: root, agentHome: join(root, 'home'), workspaceRoot: join(root, 'workspace'), hubPermissions: { ask: [name] } };
+  await Promise.all([mkdir(sandbox.agentHome), mkdir(sandbox.workspaceRoot)]);
+  const config = loadConfig({ AGENT_BASE_URL: baseUrl });
+  const repo = new InMemoryDetentRepository();
+  const session = await repo.getOrCreateSession(1, 42, 'inspect');
+  session.agentSessionId = randomUUID();
+  session.approvalMode = 'turbo';
+  const controller = new AbortController();
+  const gate = new PermissionGate({ config, repo, session, controller, workspaceRoot: sandbox.workspaceRoot, speakerAuthorized: true,
+    checkpoint: async () => {}, channel: { createNote: async () => ({ id: 1 }), syncStatusLabel: async () => {} },
+    capabilities: [{ name: 'inventory', enabled: true, tools: [], mcpServer: { name: 'inventory', url: server.url, type: 'http',
+      toolPolicies: { read_status: 'readonly' }, rawToolNames: { read_status: 'read.status' } } }] });
+  await expect(new ClaudeCodeRunner(config).run({ gate, controller, session, sandbox, prompt: 'Inspect item', systemPrompt: '',
+    resume: false, progress() {}, extensionTools: [], externalMcpServers: gate.externalMcpServers }))
+    .rejects.toMatchObject({ approval: { status: 'PENDING', toolName: 'inventory__read_status', toolInput: input } });
+  expect(server.requests.filter(r => r.rpc.method === 'tools/call')).toHaveLength(0);
+}, 20_000);
+
+it('submits the private plan file through native ExitPlanMode and releases the lease', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'detent-native-plan-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const plan = 'Update the configuration and verify the rollout.';
+  let calls = 0;
+  const baseUrl = await localModel((messages, system) => {
+    if (++calls === 1) {
+      const file = (messages + system).match(/\/[^\s"'<>\\]*\/\.agent\/plans\/[^\s"'<>\\]+?\.md/)?.[0];
+      if (file) return { type: 'tool_use', id: 'toolu_write', name: 'Write', input: { file_path: file, content: plan } };
+      return { type: 'text', text: 'Missing native plan path' };
+    }
+    if (calls === 2) return { type: 'tool_use', id: 'toolu_submit', name: 'ExitPlanMode', input: {} };
+    return { type: 'text', text: 'Unexpected continuation' };
+  });
+  const config = loadConfig({ EPHEMERAL_ROOT: join(root, 'turns'), AGENT_BASE_URL: baseUrl });
+  const repo = new InMemoryDetentRepository();
+  const session = await repo.getOrCreateSession(1, 42, 'Plan');
+  const gitlab = { ...await bareProjects(root), createIssueNote: vi.fn(async () => ({ id: 7 })),
+    updateIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn(), getIssue: vi.fn(), hasApprovalPermission: vi.fn(async () => true) };
+  const runner = new ClaudeCodeRunner(config);
+  const run = vi.spyOn(runner, 'run');
+  const pod = new SessionOrchestrator(config, repo, gitlab, runner);
+  await pod.handleUserIntent(1, 42, { type: 'PLAN', username: 'dev', userId: 7, comment: 'Plan the rollout' });
+  expect(run.mock.calls[0][0].controller.signal.reason).toMatchObject({ submittedPlan: plan });
+  expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_PLAN', lockedByPod: null });
+  expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'PLAN', gitlabNoteId: 7 });
+  expect(gitlab.updateIssueNote.mock.lastCall?.[3]).toContain(plan);
+}, 20_000);
+
 it.each([
-  { name: 'mcp__detent__AskUserQuestion', input: { questions: [{ question: 'Which branch?',
-    options: [{ label: 'stable (推荐)', description: 'Use the maintained branch.' }] }] }, approvalType: 'ASK_USER',
+  { name: 'AskUserQuestion', input: { questions: [{ question: 'Which branch?', header: 'Branch', multiSelect: false,
+    options: [{ label: 'stable (推荐)', description: 'Use the maintained branch.' }, { label: 'main', description: 'Use the development branch.' }] }] }, approvalType: 'ASK_USER',
     prompt: 'Ask which branch to use.', answer: 'stable' },
   { name: 'mcp__detent__release', input: {}, approvalType: 'TOOL_USE',
     prompt: 'Print the approved result.', answer: '/approve' },
-])('suspends $name and replays the decision in a resumed CLI process', async ({ name, input, approvalType, prompt, answer }) => {
+])('suspends $name and delivers its outcome to a resumed CLI process', async ({ name, input, approvalType, prompt, answer }) => {
   const root = await mkdtemp(join(tmpdir(), 'detent-sdk-resume-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   let nextToolId: string | undefined = 'toolu_first';
@@ -193,9 +264,9 @@ it.each([
     syncIssueStatusLabel: vi.fn(), getIssue: vi.fn(), hasApprovalPermission: vi.fn().mockResolvedValue(true) };
   const runner = new ClaudeCodeRunner(config);
   const run = vi.spyOn(runner, 'run');
-  const execute = vi.fn(async () => 'replay-confirmed');
+  const execute = vi.fn(async () => 'release-confirmed');
   const pod = new SessionOrchestrator(config, repo, gitlab, runner, {
-    tools: [{ name: 'release', description: 'Create a release', schema: {}, policy: 'always_approve', execute }],
+    tools: [{ name: 'release', description: 'Create a release', schema: {}, policy: 'write', execute }],
   });
   await pod.resumeSession(session.id, prompt, { permissionMode: 'default' });
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_TOOL', lockedByPod: null });
@@ -204,17 +275,48 @@ it.each([
   if (approvalType === 'ASK_USER') expect(gitlab.createIssueNote.mock.calls.map(call => call[2]).join('\n'))
     .toContain('1. **stable (推荐)** — Use the maintained branch.');
   expect(execute).not.toHaveBeenCalled();
-  nextToolId = 'toolu_replay';
+  if (approvalType === 'ASK_USER') nextToolId = 'toolu_retry_question';
   await pod.handleUserIntent(1, 42, {
     type: approvalType === 'ASK_USER' ? 'PROMPT' : 'APPROVE', userId: 7, username: 'dev', comment: answer,
   });
   expect(run.mock.calls.map(([t]) => t.resume)).toEqual([false, true]);
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
   expect(await repo.getLatestApproval(session.id)).toMatchObject({ id: card.id, status: 'APPROVED' });
-  const blocks = JSON.parse(requests.at(-1)!).flatMap((msg: { content: unknown }) => msg.content);
-  const result = blocks.find((b: { type: string; tool_use_id?: string }) => b.type === 'tool_result' && b.tool_use_id === 'toolu_replay');
-  expect(result).toBeDefined();
-  expect(result.is_error).toBeFalsy();
   expect(execute).toHaveBeenCalledTimes(approvalType === 'TOOL_USE' ? 1 : 0);
-  expect(JSON.stringify(result.content)).toContain(approvalType === 'ASK_USER' ? 'stable' : 'replay-confirmed');
+  expect(requests.at(-1)).toContain(approvalType === 'ASK_USER' ? '审批说明：stable' : 'release-confirmed');
+}, 20_000);
+
+it('keeps Hub file rules ahead of the SDK edit and read baseline in turbo', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'detent-hub-rules-')));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const file = join(root, 'workspace/review.txt');
+  const args = { file_path: file };
+  const attemptedWrite = 'toolu_hub_write';
+  let calls = 0;
+  let blocked = false;
+  const baseUrl = await localModel(messages => {
+    if (++calls === 1) return { type: 'tool_use', name: 'Write', id: attemptedWrite, input: { ...args, content: 'changed' } };
+    const blocks = JSON.parse(messages).flatMap((msg: { content: unknown }) => msg.content);
+    blocked = blocks.some((block: { tool_use_id?: string; is_error?: boolean }) => block.tool_use_id === attemptedWrite && block.is_error);
+    return { type: 'tool_use', name: 'Read', id: 'toolu_hub_read', input: args };
+  });
+  const config = loadConfig({ AGENT_BASE_URL: baseUrl });
+  const repo = new InMemoryDetentRepository();
+  const session = await repo.getOrCreateSession(1, 42, 'policy');
+  session.permissionMode = 'default';
+  session.approvalMode = 'turbo';
+  session.agentSessionId = randomUUID();
+  const sandbox = { rootDir: root, agentHome: join(root, 'home'), workspaceRoot: join(root, 'workspace'),
+    hubPermissions: { deny: ['Edit(./review.txt)', 'Write(./review.txt)'], ask: ['Read(./review.txt)'] } };
+  await Promise.all([mkdir(sandbox.workspaceRoot), mkdir(sandbox.agentHome)]);
+  await writeFile(file, 'original');
+  const controller = new AbortController();
+  const gate = new PermissionGate({ config, repo, session, controller, workspaceRoot: sandbox.workspaceRoot,
+    speakerAuthorized: true, checkpoint: async () => {},
+    channel: { createNote: async () => ({ id: 1 }), syncStatusLabel: async () => {} } });
+  await expect(new ClaudeCodeRunner(config).run({ gate, controller, session, sandbox, prompt: 'Review the file.',
+    systemPrompt: '', resume: false, progress() {}, extensionTools: [], externalMcpServers: [] })).rejects.toMatchObject({ approval: { status: 'PENDING', toolName: 'Read' } });
+  expect(blocked).toBe(true);
+  expect(await readFile(file, 'utf8')).toBe('original');
+  expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ toolInput: { file_path: 'review.txt' } });
 }, 20_000);

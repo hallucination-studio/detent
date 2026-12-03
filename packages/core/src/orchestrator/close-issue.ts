@@ -22,7 +22,7 @@ export function createCloseIssueTool(profile: TurnProfile, permissionMode: Permi
     description: '全部验收条件满足后登记关单请求，轮末复核通过后关闭工单。',
     schema: { summary: z.string().trim().min(1).max(2000) },
     policy: profile.closePolicy === 'approve' || (permissionMode === 'plan' && profile.allowPlanCloseApproval)
-      ? 'always_approve' : 'coding_auto',
+      ? 'write' : 'workspace',
     async guard(_input, ctx) {
       const checked = await checkIssueClosure(profile, ctx);
       return checked.ok && profile.closePolicy === 'approve' ? { ok: true, policy: 'manual' } : checked;
@@ -30,7 +30,7 @@ export function createCloseIssueTool(profile: TurnProfile, permissionMode: Permi
     describeApproval({ summary }, ctx) {
       return { icon: '✅', title: '工单闭环关闭审批',
         facts: [['操作', '验收通过后关闭本工单']], body: summary,
-        approverHint: ctx.approverHint ?? (profile.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员') };
+        approverHint: ctx.approverHint ?? '项目成员' };
     },
     async execute({ summary }) {
       schedule({ summary });

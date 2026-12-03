@@ -37,10 +37,8 @@
 1. **自定义工具注册与三态治理策略（`DetentExtensionTool`）**：
    - 使用 `defineExtensionTool` 保留每个工具的 Schema 入参推导，向 SDK 与权限门禁注入同一个异构工具数组。
    - `PermissionGate.preflight` 按工具声明的 `policy` 处理：
-     - `'readonly'` -> `plan` / `coding` 均在 guard 通过后放行；
-     - `'coding_auto'` -> `plan` 拒绝，`coding` 在 guard 通过后按会话审批模式裁决；
-     - `'by_input'` -> 以 guard 对本次参数的结论选择只读免审、强制人工或标准写入裁决。
-     - `'always_approve'` -> `plan` 拒绝，`coding` 下**必须**先执行 `tool.guard(input, ctx)`（未通过直接返回 `deny(reason)`），通过后按会话模式处理，需要人工确认时弹出 GitLab 审批卡片（支持调用工具自定义的 `renderApprovalCard`）。
+     - readonly 在 guard 通过后允许读取，workspace 进入日常编码基线。
+     - write 进入请求审批，by_input 使用 guard 的只读、人工或普通写入结论。
    - 冷恢复放行后，执行前的 `tool.guard` 与 `tool.execute` 均接收该审批单的 `ctx.approvalId`。复检失败时终止执行。
 2. **`SessionOrchestrator.resumeSession(sessionId, prompt, opts?)`**：
    - 在分布式租约锁保护下，拉起指定 Session 的新 Turn（自动水合 `.jsonl` 和 Worktree），供业务事件驱动续跑。
@@ -104,7 +102,7 @@ ALTER TABLE session_merge_requests
 2. **5 个受治理 JumpServer MCP 工具（`packages/delivery/src/jumpserver/tools.ts`）**：
    - `jms_list_nodes`、`jms_list_assets`（`policy: 'readonly'`）
    - `jms_exec` 逐条复核 Jev 纯只读结论，其余调用走写裁决、生产人工审批和 delivery_executions 审计
-   - `jms_job`（`policy: 'always_approve'`）：
+   - `jms_job`（`policy: 'write'`）：
      - **`guard()` 硬校验**：
        1. 通过 GitLab 实时读取指定项目的 MR，允许跨会话引用；
        2. 该 MR 的实时状态必须为 `merged`，且 `merge_commit_sha` 非空并与请求执行的 `commit_sha` 完全一致；
@@ -166,7 +164,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 ### Jev 风控验收
 
-使用配置的百炼 Decision Model API 验证远端巡检的语义放行与故障拒绝。代码交付在计划获批后执行复合命令，MySQL 中 Bash 审批行数为零；审计通过只读工具执行 `ss -lntp`。单测覆盖超时、响应校验、置信度及密钥隔离。生产执行、发版、方案和审批关单继续验证人工身份。
+使用配置的百炼 Decision Model API 验证远端巡检的语义放行与故障拒绝。编码阶段的基线命令免审，复合命令验证 Jev 放行或转人工；审计通过只读工具执行 `ss -lntp`。单测覆盖超时、响应校验、置信度及密钥隔离。生产执行、发版、方案和审批关单继续验证人工身份。
 
 ## Stage 10 · V6 控制面基础
 
@@ -195,7 +193,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 ## Stage 14 · GitLab 原生接入与工作区帮助
 
-- 新 Hub 的 GitLab 首页来自 `examples/hub-workspace/README.md`。Issue 模板提供编辑器内提示，`agents/onboarding/AGENT.md` 指导用户授权目标仓库与申请接入。
+- 新 Hub 的 GitLab 首页来自 `examples/hub-workspace/README.md`。Issue 模板提供编辑器内提示，`skills/onboarding/SKILL.md` 指导用户授权目标仓库与申请接入。
 - Hub 与 MR 的 `/help` 走免模型、免会话写入路径。验收实时 Agent 就绪状态、权限、讨论串和首次接管提示。
 - 接入 SOP 使用通用 GitLab API。托管回调依赖 DETENT_PUBLIC_URL 和服务端密钥。验收只读检查、整组 Maintainer 门槛、生产审批、幂等更新及凭证隔离。
 - 接入验收从引导首页、群组发现与欢迎工单开始，验证 Developer 无法批准、SRE 批准后新项目的签名 Webhook 能实际启动 MR Worker。在测试环境中通过 `npm run e2e` 验收接入流程。
@@ -221,19 +219,19 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 ## Stage 17 · 统一工程会话
 
-无流程标签的 Issue 使用一个工程会话。主会话按索引读取 `agents/<id>/AGENT.md` 和相关 Skill，直接调用已就绪的工具。只读诊断结束后汇报证据并进入 `IDLE`。变更通过 `detent_submit_plan` 登记方案，进入 `WAITING_PLAN`，用户在 GitLab 点 👍 批准后继续实施。
+每个 Issue 使用一个工程会话。主会话按需读取 `skills/<id>/SKILL.md` 和相关 Skill，直接调用已就绪的工具。只读诊断结束后汇报证据并进入 `IDLE`。显式方案阶段通过 `ExitPlanMode` 登记方案，进入 `WAITING_PLAN`，用户在 GitLab 点 👍 批准后继续实施。
 
-父进程按三档执行工具门禁。
+父进程校验工具用途与根规则。
 
 - `readonly` 允许方案阶段和实施阶段使用。
-- `coding_auto` 在方案批准后开放。
-- `always_approve` 要求单次工具审批，生产工具额外校验生产审批人。
+- `workspace` 在编码阶段开放。
+- `write` 按会话模式裁决，生产工具额外校验生产审批人。
 
 模型代理在父进程脱敏并认证请求，向上游发送 Messages 和 token 计数请求前，仅在配置 `AGENT_MODEL` 时覆盖请求中的模型名。验收时核对 Messages 请求的模型名。Kafka 场景通过同一会话的工具轨迹、审批记录、MR 和源分支文件验收。
 
 ## Stage 18 · 批量巡检与异步任务
 
-每轮 Agent 通过带令牌认证的回环 HTTP MCP 调用工具。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。通过 `jms_list_assets` 查询资产，向 `jms_exec` 传入 `commands` 数组完成批量巡检。生产审批通过后，`jms_job` 异步提交任务并返回链接，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。统一工单与生产变更场景还需验证跨 Pod 恢复、超过 30 秒的工具调用和失败任务拒绝关单。
+Claude bridge 每轮通过 SDK 进程内 MCP 服务注册 Detent 工具。Core 传递工作区和扩展工具及声明式 McpServerSpec。SDK 使用 initialize 接收外部服务配置。验收覆盖 ExitPlanMode 提交后立即挂起、AskUserQuestion 跨 Pod 恢复 answers、外部写入的审批复核。工具审批和提问先保存会话并释放 Pod 租约，获授权的用户回复后由新进程恢复。通过 `jms_list_assets` 查询资产，向 `jms_exec` 传入 `commands` 数组完成批量巡检。生产审批通过后，`jms_job` 异步提交任务并返回链接，本轮结束。Delivery 记录终态并唤醒原 Issue 进行核验。`jms_job_status` 可查询当前会话所属的任务。统一工单与生产变更场景还需验证跨 Pod 恢复、超过 30 秒的工具调用和失败任务拒绝关单。
 
 ## Stage 19 · 减少审批恢复轮次与 GitLab 交互升级
 
@@ -247,7 +245,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 - **Hub 用户目录（`@detent/core` + `@detent/delivery` Breaking Refactor）**：在 Hub 根目录引入 `users.json`（稳定 `id`、`gitlab.username`、可扩展 `channels`、禁止存 GitLab 数字 ID），并纳入 Hub 写保护；彻底移除 `DELIVERY_PROD_APPROVERS` 与 `capabilities.json` 的裸 `@username`，统一采用 `user:`/`group:`/`role:`/`bot` 引用。
 - **MR 工作流与原生 OCR（`@detent/core`）**：引入 `workflows/mr/global.json`、`workflows/mr/projects/<group>/<repo>.json`、`workflows/ocr/global-rule.json` 与 `mr_workflow_runs` MySQL 表；MR 与 GitLab CI 并行触发原生 `ocr review`（三层规则追加叠加、隔离 `HOME`、fail-closed）及可选自定义步骤；CI 工程失败走源分支有界修复，OCR 业务逻辑问题阻塞并通知人工修复；全部门禁与 `canAutoMergeMr` 生产路径守卫通过后统一重写 MR 描述（保留 Issue 链接与折叠原文）并执行 SHA 绑定 Squash 合并及删源分支。
-- **Onboarding 引导与模板**：接入 SOP 通过 GitLab API 完成分支预览、CI 与 OCR 规则探测；更新 `agents/onboarding/AGENT.md`、`skills/mr-auto-merge/SKILL.md`、`Dockerfile`（内置 `@alibaba-group/open-code-review@1`）与架构活文档，完整方案见 [MR_AUTOMERGE_PLAN.md](MR_AUTOMERGE_PLAN.md)。
+- **Onboarding 引导与模板**：接入 SOP 通过 GitLab API 完成分支预览、CI 与 OCR 规则探测；更新 `skills/onboarding/SKILL.md`、`skills/mr-auto-merge/SKILL.md`、`Dockerfile`（内置 `@alibaba-group/open-code-review@1`）与架构活文档，完整方案见 [MR_AUTOMERGE_PLAN.md](MR_AUTOMERGE_PLAN.md)。
 
 ## Stage 21 · 统一 Webhook 封装、通用事件监听（Watch）与 Issue 极速闭环
 
@@ -255,7 +253,7 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 - MR 监听验收覆盖按 GitLab 动作名登记后由合并事件唤醒，以及注册时通过 REST 识别已关闭的 MR。
 - **通用 `session_watches` 与 `WatchEngine` / `Watchdog` 自愈兜底**：以 `session_watches`（含一次性迁移旧 `session_pipeline_watches` `PENDING` 行）和通用核心工具 `detent_watch` / `detent_unwatch`（移除 `detent_await_pipeline`）统一支持 `merge_request`、`pipeline`、`issue`、`deployment`、`tag`、`webhook` 六类目标及 `wait_mode: 'any' | 'all'`，取消单个 `all` 成员同时取消组内待决项，批准状态按 MR 整体审批实查。具备登记前后双实查、Webhook 缺失诊断及 Watchdog `60s → 120s → 300s` 退避兜底。
 - **Issue Assignee 负责制与闭环门禁**：支持 `issue` `changes.assignees` 实时唤醒；无标签 `unified` 工单指派给 Bot 后自动解锁 `closePolicy: 'auto'`（`plan` 阶段走 1 键确认卡，方案获批后直接自动关单）并在等待异步监听/打开 MR 时保留 `permissionMode: 'default'`；`buildSystemPrompt` 与 Hub SOP 模板全面对齐自主 Watch 与闭环收尾；E2E 强化 `sop3`/`sop15` 并新增 `sop16`（无标签指派闭环、异步保态与 Watchdog 兜底自愈）。
-- **依赖升级与运行时对齐**：`@detent/claude-code-bridge` 切换至 `@anthropic-ai/claude-agent-sdk`（保持 `@detent/core` 零 Runtime 依赖），全仓完成 Zod 4（含 `mcp-transport` 原生 `z.toJSONSchema()`）、Vitest 5 与 CI Node 22/24 适配，`npm audit` 零漏洞。
+- **依赖升级与运行时对齐**：`@detent/claude-code-bridge` 切换至 `@anthropic-ai/claude-agent-sdk`（保持 `@detent/core` 零 Runtime 依赖），全仓完成 Zod 4、Vitest 5 与 CI Node 22/24 适配，`npm audit` 零漏洞。
 - **真实服务栈 E2E 补全（`sop13`–`sop15`）**：E2E 底座初始化 Hub `users.json`、审计并清理 `mr_workflow_runs`、`withReleaseTopology` 切至 `bot`/`user:e2e-sre`；新增 `sop13`（完整用户闭环：开发服务 MR Auto-Merge + OCR → `delivery::release` 发版与 pre 冒烟 → 派生 `delivery::env-change` 生产部署验收 → 自动关单）、`sop14`（OCR 阻断不改业务代码、行内讨论串、`/waive-ocr`、`/approve`/`/reject` 人工审批与生产路径硬拦截）、`sop15`（嵌入式多产品分支 `product-a`/`product-b` Onboarding 引导提 Hub MR 落盘并实测自动合并与排除规则）。
 
 ## 产品交互阶段一（1.1–1.10）验收
@@ -277,12 +275,29 @@ Core 加载 Hub SOP、检查所需能力并提供受审批的 GitLab 发版工�
 
 ## 自主性架构演进 Phase 2
 
+- PreToolUse 在 SDK 静态规则和审批回放前执行根守卫。验证 Issue 默认/基线分支拒推、锁定 fork 默认源分支可推、Hub 特性分支推送与创建 MR 在 auto/turbo 下放行且合入 Hub main 须人工批准、合并 SHA 与资产归属、关单条件，GitLab 文件和提交 API 的治理路径保护，以及三档模式下的破坏性命令和 Hub deny/ask。
+- 验证 ask 的只读和文件编辑基线，auto 的 Jev 放行、缺失、拒绝、超时及发卡，turbo 的免审与强制人工边界。并发请求按 SDK 调用 ID、工具名和参数关联，MCP 消费一次授权。覆盖非基线 Bash 的共享写额度与人工边界、嵌套生产参数、审批记录跨轮次核对 MCP 原名与规范化重名、默认策略下远端替换工具、跨服务 setupHint 和启动后评论中的自定义认证头脱敏及只读 MCP 的 Hub ask。
 - 真实 SDK 轮次执行构建脚本，核验项目产物、Hub 文件、符号链接、尚未创建的治理路径及越界写入。核心测试覆盖角色、Plan、禁用 Bash 与服务端凭据检查。
-- 远端巡检验证批次格式、授权资产、受限账号及可选的逐命令 Jev 评估；生产作业继续核验合并 SHA 和审批记录。
+- 远端巡检验证批次格式、授权资产、受限账号及可选的逐命令 Jev 评估；生产作业继续核验合并 SHA 和审批记录。人类与 Bot 共同负责的非生产环境也须由人类负责人批准作业。
 
 ## V7 自主性 Phase 3 验收
 
+- 审批卡验收覆盖数字项目 ID 到仓库路径的解析、托管回调和管理路由中文意图、分支流向、Bash 高危原因、SDK 提示及外部能力包名称。原始参数折叠并脱敏。
+- Issue 与 MR 在租约内直执获批的扩展及工作树工具。验证跨 Pod 补丁还原、并发投票只产生一次副作用、审批角色限权、撤权或 guard 变化时拦截、超时释放租约、流程账号优先、外部 MCP 实时 Schema 与返回值脱敏。中间步骤消费结果，异步交接与关单直接结算；新请求独立授权。
+
 同一 Issue 中验证 GitLab GET、低风险写与强制人工治理写入，确认请求者具备资源访问权限，验证当前工单禁止 API 写入、直接输出回复并遵循轮末关单。验证只读角色拒绝未通过 Jev 的远端命令，生产直执由负责人投票并关联执行审计，进程中断时按 UNCONFIRMED 原记录核验结算；验证未在会话登记的已合并 MR、SHA 不匹配和审批后资产漂移。运行 `npm run check`、`npm run build` 与原生 OCR 审查。
+
+## V7 自主性 Phase 4 验收
+
+- Issue 和 MR 原地更新同一条评论。原生 Todo、并行子任务的状态、计数、耗时和摘要在正文上方，折叠区按发起工具调用 ID 分组，最终刷新保留看板。
+- Hub 优先读取 `AGENTS.md`，兼容旧根文件 `AGENT.md`。验证全部技能、附带资源与原生 Agent 在沙箱可读，治理路径写保护生效。`/help` 展示有效技能和当前能力配置。
+- 匹配标签可选择原生 Agent。工具、生产审批和关单分别依据已启用能力、实际动作或环境、工单指派进行复核。创建 Hub Issue 采用标准 GitLab API。
+
+## Phase 5 重开工单与共享轮次验收
+
+- 有历史或重置记录的工单单独重开后保留上下文，显示 `detent::idle`，仅发一次提示。首次运行的工单使用标题和描述。验证权限不足、工单仍关闭及重复投递时的状态和模型调用次数。
+- 通过 Webhook 入口验证重开先到、带关闭快照的评论先到，以及提示发布期间收到评论。每次只执行新评论一次。评论先到时，验证迟到的重开事件跳过提示。
+- Issue 与 MR 共用 `TurnRuntime` 的轮次执行逻辑。回归验证审批冷挂起、限时中止、transcript 续接、沙箱清理、Issue 关单和 MR 讨论串回写。
 
 ## 统一交互与通知中枢（`InteractionGateway` + `@detent/notify` · 一期钉钉）
 

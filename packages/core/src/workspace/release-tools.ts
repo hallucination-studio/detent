@@ -43,7 +43,7 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
     }),
     defineExtensionTool({
       name: 'detent_create_release', description: '申请在完整提交 SHA 上创建 Git Tag 或 GitLab Release。',
-      policy: 'always_approve', approverTier, directExecuteOnApproval: 'resume', schema: releaseSchema,
+      policy: 'write', approverTier, directExecuteOnApproval: 'resume', schema: releaseSchema,
       async guard(input) {
         if (!tagName.safeParse(input.tag_name).success) return { ok: false, reason: '无效的 Tag 名称' };
         const sha = commitSha.safeParse(input.commit_sha);
@@ -56,7 +56,7 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
           const latest = [...pipelines].sort((a, b) => b.id - a.id)[0];
           if (latest?.status === 'failed') return { ok: false, reason: '目标提交的最新流水线失败' };
         }
-        return { ok: true };
+        return { ok: true, policy: 'manual' };
       },
       async describeApproval(input, ctx) {
         const project = await gitlab.getProject(input.project);
@@ -70,7 +70,7 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
         ];
         if (!input.tag_only && name && name !== input.tag_name) rows.push(['Release 名称', escapeTableCell(name)]);
         return { icon: '🚀', title: 'GitLab 发布审批', facts: rows,
-          approverHint: ctx.approverHint ?? (approverTier === 'prod' || ctx.workflow?.approverTier === 'prod' ? '生产审批人' : '项目成员'),
+          approverHint: ctx.approverHint ?? (approverTier === 'prod' ? '生产审批人' : '项目成员'),
           details: preview ? { summary: 'Release Notes 预览', content: preview } : undefined };
       },
       async execute(input, ctx) {
@@ -97,7 +97,7 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
       },
     }),
     defineExtensionTool({
-      name: 'detent_trigger_pipeline', description: '触发目标仓库流水线。未结束时自动登记终态回调。', policy: 'coding_auto', approverTier,
+      name: 'detent_trigger_pipeline', description: '触发目标仓库流水线。未结束时自动登记终态回调。', policy: 'write', approverTier,
       schema: { project, ref: pipelineRef, variables: pipelineVariables.optional(), watch: z.boolean().default(true) },
       async execute({ project, ref, variables, watch = true }, ctx) {
         if (watch && !ctx.watchEngine) throw Error('未配置事件监听引擎，无法登记流水线回调。');

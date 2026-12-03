@@ -2,14 +2,14 @@ import { expectTypeOf, vi } from 'vitest';
 import { z } from 'zod';
 import { PermissionGate } from '../src/agent/permission-gate.js';
 import { defineExtensionTool, loadConfig, type DetentExtensions, type DetentExtensionTool,
-  type PermissionMode, type ToolGovernancePolicy, type TurnProfile } from '../src/index.js';
+  type PermissionMode, type TurnProfile } from '../src/index.js';
 import { mockFn } from './bare-projects.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 
 const schema = { item: z.string() };
 export const input = { item: 'sample' };
 export const toolId = 'mcp__detent__example';
-export async function setup(mode: PermissionMode, policy: ToolGovernancePolicy, profile?: TurnProfile) {
+export async function setup(mode: PermissionMode, policy: DetentExtensionTool['policy'], profile?: TurnProfile) {
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'test');
   session.permissionMode = mode;
@@ -33,7 +33,7 @@ export async function setup(mode: PermissionMode, policy: ToolGovernancePolicy, 
   });
   const extensionTools = [extension, count, { ...extension, name: 'other' }] satisfies DetentExtensions['tools'];
   const gitlab = {
-    createIssueNote: vi.fn(async () => ({ id: 20 })), syncIssueStatusLabel: mockFn(),
+    createIssueNote: vi.fn(async (_project: number, _issue: number, _body: string) => ({ id: 20 })), syncIssueStatusLabel: mockFn(),
     listProjects: mockFn(), getProject: mockFn(), createMergeRequest: mockFn(), listPipelines: mockFn(),
     buildAuthenticatedCloneUrl: mockFn(), getPipelineJobs: mockFn(), getJobTrace: mockFn(),
   };

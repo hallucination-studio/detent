@@ -38,7 +38,7 @@ export class ToolTrace {
     }
   }
 
-  private create(id: string, name: string, input: unknown) {
+  private create(id: string, name: string, input: unknown): ToolStep {
     return { id, name: this.redact(name.replace(/^mcp__detent__/, '')), input: preview(input, this.redact), result: pending };
   }
 
@@ -64,6 +64,16 @@ export class ToolTrace {
     const provisional = this.create(randomUUID(), name, input);
     this.awaitingId.set(provisional.id, { name, input, step: provisional });
     return provisional;
+  }
+
+  attachParent(step: ToolStep, parentId: string) {
+    step.parentId = parentId;
+    if (step.result === pending) this.pending(step);
+    else this.progress({ ...step });
+  }
+
+  streamResult(step: ToolStep, result: unknown) {
+    if (step.result === pending) this.update(step, result);
   }
 
   pending(step: ToolStep) {

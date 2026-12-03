@@ -20,7 +20,8 @@ it('bootstraps the full event matrix on both the Hub and a separate target', asy
       path_with_namespace: 'apps/p' + endpoint.at(-1), default_branch: 'main' });
     if (endpoint === '/projects/1/members/all/8') return new Response(null, { status: 404 });
     if (endpoint === '/projects/1/members' && init.method === 'POST') return Response.json({});
-    if (endpoint === '/projects/1/repository/files/AGENT.md') {
+    if (endpoint === '/projects/1/repository/files/AGENT.md') return new Response(null, { status: 404 });
+    if (endpoint === '/projects/1/repository/files/AGENTS.md') {
       if (init.method === 'GET' || ++attempts === 1) return new Response(null, { status: 404 });
       seeded = Buffer.from(JSON.parse(String(init.body)).content, 'base64').toString();
       return Response.json({});

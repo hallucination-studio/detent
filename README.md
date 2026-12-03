@@ -25,7 +25,7 @@
 
 ```mermaid
 flowchart LR
-    User(["Engineer / Env Owner"]) <-->|"Issues / Comments / 👍 👎"| Hub["GitLab Workspace Hub\n(AGENT.md + capabilities.json + events.json)"]
+    User(["Engineer / Env Owner"]) <-->|"Issues / Comments / 👍 👎"| Hub["GitLab Workspace Hub\n(AGENTS.md + capabilities.json + events.json)"]
     Hub -->|"Webhooks"| Detent["Detent Stateless Pods\n(@detent/core + @detent/delivery)"]
     Detent <-->|"Sessions / Approvals / Audit"| MySQL[("MySQL 8.0")]
     Detent <-->|"Worktrees / MRs / Tags / CI"| Repos["GitLab Target Repos\n(App / Helm / Ansible)"]
@@ -42,7 +42,7 @@ flowchart LR
 
 - **100% Stateless Pods**: Ephemeral `/tmp/detent-sandboxes/turn-<uuid>` sandboxes destroyed after every turn; state and transcripts persist incrementally in MySQL.
 - **Governed Approval Pipeline**: Plan approval + per-tool approval cards controlled via 👍/👎, with direct execution (`handoff` / `resume`) after 👍 and fail-closed production guards.
-- **Zero-Restart Hub Customization**: Edit `agents/<id>/AGENT.md`, `skills/<name>/SKILL.md`, `capabilities.json`, or `events.json` in GitLab to customize workflows, environment owners, or external MCP tools.
+- **Zero-Restart Hub Customization**: Edit `skills/<id>/SKILL.md`, `skills/<name>/SKILL.md`, `capabilities.json`, or `events.json` in GitLab to customize workflows, environment owners, or external MCP tools.
 
 ---
 
@@ -52,7 +52,7 @@ Every built-in workflow has a dedicated guide with **Mermaid flowcharts, sequenc
 
 | Scenario | Trigger / Label | Summary | Guide & Diagrams |
 | :--- | :--- | :--- | :--- |
-| **Platform Routing & Customization** | All Hub & MR events | Architecture, `ColdHold` / direct-execute state machine, 3-tier customization ladder, `AGENT.md` reference | [**SOP Playbook**](./docs/sops/README.md) |
+| **Platform Routing & Customization** | All Hub & MR events | Architecture, `ColdHold` / direct-execute state machine, 3-tier customization ladder, `AGENTS.md` reference | [**SOP Playbook**](./docs/sops/README.md) |
 | **Service Release** | `delivery::release` | Developer-facing release: lock 40-char SHA, Tag/Release, Bot-owned `dev -> pre`, `promotion_gate` (E2E), auto-spawn `prod` follow-up Issue | [**Service Release SOP**](./docs/sops/release.md) |
 | **Environment Change & Promotion** | `delivery::env-change` | SRE-facing single-service or whole-env `pre -> prod` promotion, day-2 tuning, independent rollback, predecessor blocking & named Break-Glass | [**Env Change SOP**](./docs/sops/env-change.md) |
 | **JumpServer Jobs & Audit** | `jms_job` / `delivery::audit` | Jev-verified inspection and audited temporary writes (`jms_exec`), 5-layer job guards, direct-execute `handoff`, async poller wake-up | [**JumpServer Jobs & Audit**](./docs/sops/jumpserver-jobs.md) |

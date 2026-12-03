@@ -8,17 +8,11 @@ import type { Pool } from 'mysql2/promise';
 import type { DetentRepository } from './db/repository.js';
 import type { GitLabClient } from './gitlab/client.js';
 import type { SessionOrchestrator } from './orchestrator/session-orchestrator.js';
-import type { McpCapabilityConfig } from './extensions/mcp-bridge.js';
-import type { WorkflowApproverTier } from './workflows/hub-agents.js';
+import type { McpCapabilityConfig, McpServerSpec } from './extensions/mcp-config.js';
+export type WorkflowApproverTier = 'standard' | 'prod';
 import type { ApprovalRequestRow, ApprovalType, IssueSessionRow, PermissionMode, SessionMergeRequestRow } from './types.js';
 
-export type ToolGovernancePolicy = 'readonly' | 'coding_auto' | 'always_approve' | 'by_input';
-
-interface WorkflowToolConfig {
-  approverTier?: WorkflowApproverTier;
-  account?: string;
-  allowPrefixes?: readonly string[];
-}
+type ToolAccess = 'readonly' | 'workspace' | 'write' | 'by_input';
 
 export type InteractionTicket =
   | { kind: 'plan'; sessionId: string; approvalId: string }
@@ -85,12 +79,14 @@ type ApproverTarget = string | { hint: string; refs?: readonly string[]; isProd?
 export interface ExtensionToolContext {
   watchEngine?: Pick<WatchEngine, 'registerWatches'>;
   signal?: AbortSignal;
-  workflow?: WorkflowToolConfig;
+  workflow?: TurnProfile['workflow'];
   session: IssueSessionRow;
   repo: DetentRepository;
   workspaceRoot: string;
   permissionMode: PermissionMode;
   approvalId?: string;
+  /** The execution guard selected the read-only credentials for this call. */
+  readonlyExecution?: boolean;
   approverHint?: string;
   approvedBy?: string;
   profileName?: string;
@@ -101,8 +97,11 @@ export interface DetentExtensionTool<S extends z.ZodRawShape = z.ZodRawShape> {
   name: string;
   description: string;
   schema: S;
-  policy: ToolGovernancePolicy;
+  policy: ToolAccess;
+  /** Commands and session mutations require a card even when their guard permits a read. */
+  askInManualMode?: boolean;
   approverTier?: WorkflowApproverTier;
+  /** Workspace-independent execution. Other extensions receive a restored worktree on approval. */
   directExecuteOnApproval?: 'handoff' | 'resume';
   rejectionMessage?: string;
   formatDirectResult?: (result: unknown, input: ToolInput<S>, ctx: ExtensionToolContext) => string;
@@ -119,6 +118,7 @@ export function defineExtensionTool<S extends z.ZodRawShape>(tool: DetentExtensi
 }
 
 export interface DetentCapabilityPack {
+  mcpServer?: McpServerSpec;
   name: string;
   setupHint?: string;
   enabled: boolean;
@@ -127,11 +127,6 @@ export interface DetentCapabilityPack {
 }
 
 export type IssueClosePolicy = 'manual' | 'auto' | 'approve';
-
-export interface SandboxScope {
-  agentDir?: string;
-  sharedSkills?: readonly string[];
-}
 
 interface ApprovalVote {
   projectId: number;
@@ -142,13 +137,14 @@ interface ApprovalVote {
   toolInput?: Record<string, unknown>;
 }
 export interface TurnProfile {
+  /** Execution settings selected by the server-side profile resolver. */
+  workflow?: { account?: string };
   canBotMergeMr?(params: {
     mr: SessionMergeRequestRow; diffs: readonly { old_path: string; new_path: string }[]; environment?: string;
   }): Promise<{ ok: true } | { ok: false; reason: string }>;
   requiresHumanApproval?(approval: Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>): boolean | Promise<boolean>;
   resolveApproverHint?(params: Omit<ApprovalVote, 'userId' | 'username'>): ApproverTarget | Promise<ApproverTarget>;
   formatApprovalDenial?(params: ApprovalVote): string | undefined | Promise<string | undefined>;
-  workflow?: WorkflowToolConfig;
   closePolicy?: IssueClosePolicy;
   assignedToBot?: boolean;
   issueAuthor?: string;
@@ -158,7 +154,8 @@ export interface TurnProfile {
   name?: string;
   readonly?: boolean;
   extraSystemPrompt?: string;
-  sandboxScope?: SandboxScope;
+  issueLabels?: readonly string[];
+  enabledMcpServers?: readonly string[];
   enabledExtensionTools?: readonly string[];
   disableBash?: boolean;
   canApprove?(params: ApprovalVote): Promise<boolean>;
@@ -211,7 +208,6 @@ export interface DetentExtensions {
   tools?: readonly AnyDetentExtensionTool[];
   capabilities?: readonly DetentCapabilityPack[];
   mcpCapabilities?: readonly McpCapabilityConfig[];
-  describeAgent?(agent: { label: string; description: string }, capabilities: readonly DetentCapabilityPack[]): string;
   renderStatusExtra?(session: IssueSessionRow): Promise<string | null | undefined>;
   onReady?(ctx: {
     orchestrator: SessionOrchestrator;

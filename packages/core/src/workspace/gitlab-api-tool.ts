@@ -1,15 +1,33 @@
+import { posix } from 'node:path';
 import { z } from 'zod';
 import { escapeTableCell } from '../gitlab/note-streamer.js';
 import { defineExtensionTool } from '../extensions.js';
-import { gitlabApiResource, manualGitLabWrite } from '../gitlab/api-path.js';
+import { gitlabApiResource, isManagedHookWrite, manualGitLabWrite } from '../gitlab/api-path.js';
 import type { GitLabClient } from '../gitlab/client.js';
+import { protectedRepositoryPath } from './hub-paths.js';
 
-const followupBody = z.object({
-  title: z.string().trim().min(1).max(255), description: z.string().default(''), labels: z.string().optional(),
-}).strict();
+// The Files and Commits APIs have explicit path fields, including the source of a move.
+function writesProtectedFile(path: string, body: unknown, hub: boolean) {
+  const [pathname, query] = path.split(/\?(.*)/s);
+  const route = decodeURIComponent(pathname.split('/').slice(5).join('/'));
+  const file = /^repository\/files\/(.+)$/.exec(route)?.[1];
+  if (!file && route !== 'repository/commits' && route !== 'repository/commits.json') return false;
+  const protectedPath = (value: unknown) => typeof value === 'string' &&
+    protectedRepositoryPath(posix.normalize('/' + value).slice(1), hub);
+  if (file && (protectedPath(file) || protectedPath(file.replace(/\.json$/, '')))) return true;
+  for (const [key, value] of new URLSearchParams(query)) {
+    if (key === 'file_path' && protectedPath(value)) return true;
+    if (key === 'actions' || key.startsWith('actions[')) return true; // Only accept structured JSON commit actions.
+  }
+  if (!body || typeof body !== 'object') return false;
+  const hasProtectedPath = (action: unknown) => !!action && typeof action === 'object' &&
+    (('file_path' in action && protectedPath(action.file_path)) || ('previous_path' in action && protectedPath(action.previous_path)));
+  if (hasProtectedPath(body)) return true;
+  return 'actions' in body && (!Array.isArray(body.actions) || body.actions.some(hasProtectedPath));
+}
 
-export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope'>,
-  actors: () => readonly (number | null)[], followup: (input: z.infer<typeof followupBody>) => Promise<unknown>, publicUrl?: string) {
+export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope' | 'getProject'>,
+  actors: () => readonly (number | null)[], publicUrl?: string) {
   return defineExtensionTool({
     name: 'detent_gitlab_api', policy: 'by_input',
     description: '调用 GitLab REST API v4。path 以 /api/v4/ 开头，写入时说明原因。' +
@@ -20,25 +38,53 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
       const { project, parts } = await gitlab.apiScope(method, path, body, actors(), !!ctx.approvalId, ctx.session.hubProjectId);
       if (method === 'GET') return body === undefined ? { ok: true, policy: 'readonly' } : { ok: false, reason: 'GET 请求不能携带 body' };
       const hub = project === ctx.session.hubProjectId;
+      if (project && writesProtectedFile(path, body, hub)) return { ok: false, reason: '禁止通过 GitLab API 直接写入治理文件或使用未校验的提交路径' };
       if (hub && parts[0] === 'issues' && Number(parts[1]) === ctx.session.hubIssueIid)
         return { ok: false, reason: '回复当前工单请直接输出文本，勿调用 API 发评论' };
-      const creatingFollowup = hub && parts.length === 1 && parts[0] === 'issues' && method === 'POST';
-      return { ok: true, policy: (hub && !creatingFollowup) || manualGitLabWrite(method, path, body) ? 'manual' : undefined };
+      const newIssue = method === 'POST' && parts.length === 1 && parts[0] === 'issues';
+      return { ok: true, policy: (hub && !newIssue) || manualGitLabWrite(method, path, body) ? 'manual' : undefined };
     },
-    describeApproval({ method, path, body, reason }, ctx) {
+    async describeApproval({ method, path, body, reason }, ctx) {
+      const apiRoute = gitlabApiResource(path);
+      const [pathname, query] = apiRoute.split(/\?(.*)/s);
+      const [, kind, rawRef, ...route] = pathname.replace(/\.json$/, '').split('/');
+      const ref = rawRef && decodeURIComponent(rawRef);
+      const fields = body && typeof body === 'object' ? body as Record<string, unknown> : {};
+      const params = new URLSearchParams(query);
+      const field = (key: string) => fields[key] ?? params.get(key);
+      const verb = { GET: '读取', POST: '创建', PUT: '更新', PATCH: '更新', DELETE: '删除' }[method];
+      let scope = 'GitLab 实例';
+      let action: string;
+      if (kind === 'projects' && !ref && method === 'POST') {
+        const namespace = field('namespace_id');
+        scope = namespace === undefined || namespace === null ? 'GitLab 服务账号的个人命名空间' : z.object({ full_path: z.string().min(1) })
+          .parse(await gitlab.api('GET', '/api/v4/namespaces/' + encodeURIComponent(String(namespace)))).full_path;
+        action = '在 ' + scope + ' 创建 GitLab 仓库 ' + (field('path') ?? field('name') ?? '');
+      } else {
+        if (kind === 'projects' && ref) scope = /^\d+$/.test(ref) ? (await gitlab.getProject(Number(ref))).path_with_namespace : ref;
+        if (kind === 'groups' && ref) scope = /^\d+$/.test(ref) ? z.object({ full_path: z.string() })
+          .parse(await gitlab.api('GET', '/api/v4/groups/' + ref)).full_path : ref;
+        const resource = route[0];
+        const nouns: Record<string, string> = { members: '成员权限', protected_branches: '分支保护规则',
+          deploy_keys: '部署密钥', access_tokens: '项目访问令牌', deploy_tokens: '部署令牌', tokens: '访问令牌', hooks: '事件回调' };
+        if (isManagedHookWrite(method, apiRoute, body))
+          action = '为 ' + scope + ' 配置 Detent 托管事件回调';
+        else {
+          const detail = resource === 'members' ? field('user_id') ?? route[1] : field('name') ?? field('title') ?? route.slice(1).join('/');
+          if (nouns[resource]) action = verb + ' ' + scope + ' 的' + nouns[resource] + (detail ? '（' + detail + '）' : '');
+          else if (kind === 'projects' || kind === 'groups') action = verb + ' ' + scope + (route.length ? ' 中的 ' + route.join('/') : '');
+          else action = verb + ' GitLab 资源 ' + decodeURIComponent(pathname);
+        }
+      }
+      const level = field('access_level');
+      const roles: Record<string, string> = { '10': 'Guest', '15': 'Planner', '20': 'Reporter', '30': 'Developer', '40': 'Maintainer', '50': 'Owner' };
       return { icon: '🛡️', title: 'GitLab 变更审批', approverHint: ctx.approverHint,
-        facts: [['请求', escapeTableCell(method + ' ' + path, 'code')], ['原因', escapeTableCell(reason ?? '未填写')]],
-        details: body === undefined ? undefined : { summary: '请求内容', content: JSON.stringify(body, null, 2).replace(/^/gm, '    ') } };
+        facts: [['批准后执行', escapeTableCell(action)], ['影响范围', escapeTableCell(scope)],
+          ...(level !== undefined && level !== null ? [['授权级别', escapeTableCell(roles[String(level)] ?? String(level))] as const] : []),
+          ['原因', escapeTableCell(reason || '未填写')]] };
     },
     async execute({ method, path, body }, ctx) {
       if (method !== 'GET' && !ctx.approvalId) throw Error('GitLab 写操作缺少审批单');
-      if (method === 'POST' && /^\/projects\/[^/]+\/issues(?:\.json)?$/.test(decodeURI(gitlabApiResource(path).split('?')[0]))) {
-        const { project } = await gitlab.apiScope(method, path, body, actors(), true, ctx.session.hubProjectId);
-        if (project === ctx.session.hubProjectId) {
-          if (path.includes('?')) throw Error('创建 Hub 工单请使用 JSON body 传参');
-          return followup(followupBody.parse(body));
-        }
-      }
       return gitlab.api(method, path, body);
     },
   });

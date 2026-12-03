@@ -1,0 +1,131 @@
+import { isDeepStrictEqual } from 'node:util';
+import type { CanUseTool, HookCallback, Query } from '@anthropic-ai/claude-agent-sdk';
+import { containsCredential, localDevCommands, logError, redactGitUrl, resolveMcpTool, type TurnInput } from '@detent/core';
+import { z } from 'zod';
+import { withDiscoveredMcpTool } from './approved-mcp.js';
+
+type Args = Record<string, unknown>;
+type Gate = TurnInput['gate'];
+type Verdict = Awaited<ReturnType<Gate['canUseTool']>>;
+type Check = Awaited<ReturnType<Gate['preflight']>>;
+type Call = {
+  name: string;
+  raw: Args;
+  remoteToolName?: string;
+  input: Args;
+  check: Check;
+  grant?: Verdict;
+  automatic?: Promise<Verdict | undefined>;
+};
+
+const files = ['Read', 'Glob', 'Grep', 'Edit', 'MultiEdit', 'Write'];
+const coding = ['TodoWrite', 'Agent', 'Skill'];
+const deny = (message: string) => ({ behavior: 'deny', message } as const);
+
+export class TurnPermissions {
+  readonly builtins = [...files, ...coding, 'Bash', 'AskUserQuestion', 'ExitPlanMode'];
+  readonly allow: string[];
+  private calls = new Map<string, Call | null>();
+  constructor(private turn: TurnInput, private secrets: string[], private serverStatus: Query['mcpServerStatus']) {
+    const { gate } = turn;
+    if (turn.sandbox.hubPermissions && containsCredential(turn.sandbox.hubPermissions, secrets)) throw Error('Hub 权限配置中含有服务端凭证');
+    const daily = gate.approvalMode !== 'ask';
+    const writable = !gate.readonly && turn.session.permissionMode !== 'plan';
+    this.allow = gate.readonly ? ['Read', 'Glob', 'Grep'] : [...files];
+    if (daily && writable) {
+      this.allow.push(...coding);
+      if (!gate.disableBash) this.allow.push(...localDevCommands.map(cmd => 'Bash(' + cmd + ')'));
+    }
+    for (const [name, tool] of gate.extensionTools) {
+      if ((tool.policy === 'readonly' && (!tool.askInManualMode || daily)) || (daily && writable && tool.policy === 'workspace')) this.allow.push(name);
+    }
+  }
+  before: HookCallback = async event => {
+    if (event.hook_event_name !== 'PreToolUse') return {};
+    const { tool_name: name, tool_use_id: id, tool_input: raw } = event;
+    let check: Check;
+    let input: Args;
+    try {
+      if (!raw || typeof raw !== 'object' || Array.isArray(raw) || this.calls.has(id)) throw Error('Invalid SDK tool call');
+      this.calls.set(id, null);
+      const tool = this.turn.gate.extensionTools.get(name);
+      const server = this.turn.externalMcpServers.find(s => name.startsWith('mcp__' + s.name + '__'));
+      let remoteToolName: string | undefined;
+      if (server) {
+        const identifier = name.slice(('mcp__' + server.name + '__').length);
+        const live = (await this.serverStatus()).find(s => s.name === server.name && s.status === 'connected');
+        const selected = resolveMcpTool(server, identifier, live?.tools ?? []);
+        // SDK status can deduplicate normalized names. Check the full remote inventory as well.
+        remoteToolName = await withDiscoveredMcpTool(server, identifier, this.turn.controller.signal, tool => tool.name);
+        if (remoteToolName !== selected.name) throw Error('SDK 与 MCP 服务的工具名称不一致');
+      }
+      // MCP applies schema defaults and transforms. Bind the same parsed arguments to the execution grant.
+      input = tool ? z.strictObject(tool.schema).parse(raw) : raw as Args;
+      check = await this.turn.gate.preflight(name, input);
+      if (typeof check !== 'string' && check.behavior === 'deny') check = deny(redactGitUrl(check.message, this.secrets));
+      this.calls.set(id, { name, raw: raw as Args, remoteToolName, input, check, grant: typeof check === 'object' ? check : undefined });
+    } catch (error) {
+      check = deny(logError('tool-preflight', error, this.secrets));
+    }
+    if (typeof check === 'string') return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' } };
+    if (check.behavior === 'deny') return { hookSpecificOutput: {
+      hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: check.message,
+    } };
+    // A conditional read (e.g. GitLab GET) has no unconditional SDK allow rule.
+    const rules = this.turn.sandbox.hubPermissions;
+    if (!this.allow.includes(name) && name !== 'Bash' && !rules?.ask?.length && !rules?.deny?.length)
+      return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'allow' } };
+    return {};
+  };
+  private match(id: string | undefined, name: string, raw: unknown) {
+    const call = id && this.calls.get(id);
+    return call && call.name === name && isDeepStrictEqual(call.raw, raw) ? call : undefined;
+  }
+  private automatic(call: Call) {
+    if (call.check !== 'ask') return;
+    return call.automatic ??= this.turn.gate.autoApprove(call.name, call.input).then(result => call.grant = result);
+  }
+  permissionRequest: HookCallback = async (event, id) => {
+    if (event.hook_event_name !== 'PermissionRequest') return {};
+    const call = this.match(id, event.tool_name, event.tool_input);
+    // Only canUseTool receives the SDK's matched-ask-rule metadata. In a turn with
+    // Hub ask rules defer to that callback so a racing hook cannot override a rule.
+    if (!call || this.turn.sandbox.hubPermissions?.ask?.length) return {};
+    const result = await this.automatic(call);
+    return result?.behavior === 'allow' ? { hookSpecificOutput: {
+      hookEventName: 'PermissionRequest', decision: { behavior: 'allow' },
+    } } : {};
+  };
+  canUseTool: CanUseTool = async (name, raw, options) => {
+    const call = this.match(options.toolUseID, name, raw);
+    if (!call) return deny('缺少与调用匹配的权限检查');
+    if (typeof call.check !== 'string' && call.check.behavior === 'deny') return call.check;
+    // A PreToolUse ask is eligible only when the SDK found no overriding rule.
+    // Older CLIs without the reason type must prompt when Hub rules are present.
+    const reason = 'decisionReasonType' in options ? options.decisionReasonType : undefined;
+    const conditionalRead = typeof call.check !== 'string' && name.startsWith('mcp__') && !this.allow.includes(name);
+    const hubAsk = this.turn.sandbox.hubPermissions?.ask?.length &&
+      (!reason || reason === 'rule' || (!conditionalRead && reason !== 'hook'));
+    if (options.blockedPath && !(files.includes(name) &&
+        (options.blockedPath === call.input.file_path || options.blockedPath === call.input.path)))
+      return deny('SDK 已拦截工具访问受限路径');
+    if (!options.matchedAskRule && !hubAsk) {
+      if (typeof call.check !== 'string') return call.check;
+      const result = await this.automatic(call);
+      if (result) return result;
+    }
+    const { title, displayName, description, decisionReason } = options;
+    call.grant = await this.turn.gate.requestApproval(name, call.input, { title, displayName, description, decisionReason }, call.remoteToolName);
+    return call.grant;
+  };
+  takeGrant(id: string | undefined, name: string, input: Args) {
+    if (!id) return deny('工具执行缺少调用 ID');
+    const call = this.calls.get(id);
+    if (!call || call.name !== name || !isDeepStrictEqual(call.input, input)) return deny('工具执行与已检查的调用不匹配');
+    this.calls.delete(id);
+    return call.grant ?? deny('工具执行缺少授权');
+  }
+  finish(id: string) {
+    this.calls.delete(id);
+  }
+}

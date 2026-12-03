@@ -4,7 +4,7 @@ import { renderSummary } from '../gitlab/note-streamer.js';
 
 function permissionPrompt(readonly: boolean, mode: IssueSessionRow['permissionMode']) {
   if (readonly) return '本轮仅允许只读检查（不可修改文件或仓库）。完成检查后直接输出精炼结论，不要提及 plan 模式。';
-  if (mode === 'plan') return '当前为方案阶段（只读）。只读问答直接报告证据；需要变更时调用 detent_submit_plan 提交精炼方案并结束本轮；严禁用 AskUserQuestion 询问“是否批准方案”。仅在缺少关键业务信息无法规划时才使用 AskUserQuestion。';
+  if (mode === 'plan') return '当前为方案阶段（只读）。只读问答直接报告证据；需要变更时按原生方案模式整理精炼方案，再调用 ExitPlanMode 提交审批；严禁用 AskUserQuestion 询问“是否批准方案”。仅在缺少关键业务信息无法规划时才使用 AskUserQuestion。';
   return '自主探索需求，在沙箱内修改文件并运行本地测试。在特性分支上开发，推送、创建 MR 等外部操作按当前审批模式处理。检出仓库位于相对路径 projects/<directory_name>（每轮临时目录会重建，勿硬编码绝对路径）。读写与检索优先用 Read/Glob/Grep/Edit/Write，提交用 detent_commit_and_push，可在检出目录内运行测试和只读 git 查询。';
 }
 
@@ -32,7 +32,7 @@ export function buildSystemPrompt(
     assignedToBot || closeable ? '你负责推进本工单。每轮先完成能直接推进的步骤。' : '本工单处于协作模式，按需汇报或提交方案。',
     '下一步依赖 MR 合并或关闭、流水线、部署、关联工单、Tag 或其他外部事件时，自主调用 detent_watch，reason 写明等待目标与唤醒后的动作，再结束本轮。多项依赖须全部就绪时一次传入 targets 并设 wait_mode="all"。本轮能自行完成时无需监听。',
     closeable && '验收条件全部满足后调用 detent_close_issue 完结工单。',
-    '仅在需要人工决策或遇到无法自行解决的阻塞时向用户提问。需要选择时在 options 中给出一套标明 (推荐) 的方案和备选项，用人话说明各自后果，问题与选项中不得使用内部配置字段名。',
+    '仅在需要人工决策或遇到无法自行解决的阻塞时使用内置 AskUserQuestion 向用户提问。需要选择时在 options 中给出一套标明 (推荐) 的方案和备选项，用人话说明各自后果，问题与选项中不得使用内部配置字段名。',
     watches.length > 0 && '已登记的待决监听：\n' + watches.map(w =>
       `- ${w.id} · ${w.watchKind} ${w.targetProjectId}/${w.resourceIid ?? w.refName} → ${w.targetStates.join(', ')}（${w.reason}）`).join('\n'),
     '输出要求：面向研发/运维工程师，结论先行、精炼干练（方案 15–25 行内，汇报 10–20 行内，善用短列表或短表格）。不要向用户提及内部工具名、“已排期关闭”、“自动关单关键词”或沙箱路径等系统细节。',
@@ -47,12 +47,12 @@ export function buildMrSystemPrompt(mr: LiveMr, tree: SessionWorktreeRow, readon
     `GitLab MR ${targetProjectPath} (#${mr.target_project_id})!${mr.iid} · ${mr.title}`, mr.description,
     `${mr.source_branch} → ${mr.target_branch} · 草稿：${mr.draft ? '是' : '否'} · 合并冲突：${mr.has_conflicts == null ? '未知' : mr.has_conflicts ? '是' : '否'} · ${mr.detailed_merge_status ?? ''}`,
     `GitLab 工具的目标项目参数为 project: ${mr.target_project_id}。优先用 Read、Glob、Grep 查看 projects/${tree.directoryName}。`,
-    '评审或修改前读取工作区 AGENT.md 和相关 Skill。',
+    '评审或修改前读取工作区 AGENTS.md 和相关 Skill。',
     pipeline ? `流水线 #${pipeline.id} ${pipeline.status}，失败任务：${failedJobs.join('、') || '无'}` : '当前没有流水线。',
     ...discussions.flatMap(thread => thread.notes.filter(n => n.resolvable && !n.resolved && !n.system)
       .map(n => `待处理评审：${inlinePosition(n)}${n.body}`)),
     readonly && '此 Fork 只读，请在 MR 讨论串给出修改建议。',
-    plan && '当前为方案阶段（只读）。输出精炼方案供 GitLab 用户审批。',
+    plan && !readonly && permissionPrompt(false, 'plan'),
     '接单后主动检查 CI、评审意见与冲突。有人请求修改时，定位原因、修复并测试，只向 MR 源分支推送。',
     '自动合并 MR 的 CI 失败仅修复源分支上的工程、构建、环境或配置问题；若根因是业务逻辑，请报告证据并由作者手动修复。OCR 阻断项交给作者处理。',
     '普通讨论简要回答。回复说明结论、依据和待办，隐去内部工具名、沙箱路径与凭证。',

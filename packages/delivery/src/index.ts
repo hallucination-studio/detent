@@ -6,7 +6,7 @@ import {
   createDecisionClient, createDetentApp, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities, loadHubUsers,
   type AppConfig, type DetentCapabilityPack, type DetentExtensions, type ReleaseGitLab,
 } from '@detent/core';
-import { createDeliveryTurnProfileResolver, deliveryAgentDescription } from './agents/profiles.js';
+import { createDeliveryTurnProfileResolver } from './agents/profiles.js';
 import { MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus, type DeliveryAuditRepository } from './db/audit.js';
 import { authSecrets, loadDeliveryConfig, redactDeliveryOutput, type DeliveryConfig } from './config.js';
 import { HttpJumpServerClient, type JobResultResponse, type JumpServerClient } from './jumpserver/client.js';
@@ -78,7 +78,7 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
   for (const pack of [release, jumpserver, ...(extensions.capabilities ?? [])]) packs.set(pack.name.trim().toLowerCase(), pack);
   const capabilities = [...packs.values()];
   return createDetentApp(config, {
-    describeAgent: deliveryAgentDescription, ...extensions, capabilities, decisionClient: decision,
+    ...extensions, capabilities, decisionClient: decision,
     runner: extensions.runner ?? createAgentRunner(config),
     interaction: extensions.interaction ?? createNotifyExtension(),
     async resolveCapabilities(ctx) {

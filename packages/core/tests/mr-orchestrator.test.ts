@@ -180,9 +180,9 @@ it('checks fork write permission and uses read-only suggestions while retaining 
     expect(await t.gate.canUseTool('Bash', { command: 'git status' })).toMatchObject({ behavior: 'deny' });
     for (const [name, input] of [['Edit', { file_path: 'a' }], ['detent_commit_and_push', {}], ['mcp__detent__detent_sync_target_branch', {}]] as const)
       expect(await t.gate.preflight(name, input)).toMatchObject({ behavior: 'deny' });
-    await expect(t.tools.invoke('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'bad' })).rejects.toThrow(/read-only/);
+    await expect(t.gate.invokeExtension('mcp__detent__detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'bad' })).rejects.toThrow('只读');
     expect(await t.gate.preflight('mcp__detent__detent_get_mr_diff', {})).toMatchObject({ behavior: 'allow' });
-    expect(await t.gate.preflight('detent_get_pipeline_job_log', {})).toMatchObject({ behavior: 'allow' });
+    expect(await t.gate.preflight('mcp__detent__detent_get_pipeline_job_log', {})).toMatchObject({ behavior: 'allow' });
     return 'Suggested patch';
   });
   await send(opened);
@@ -191,14 +191,13 @@ it('checks fork write permission and uses read-only suggestions while retaining 
   expect(gitlab.updateMergeRequestNote).toHaveBeenCalledWith(2, 1, expect.any(Number), expect.stringMatching(/^Suggested patch\n\n> 💡/));
 });
 
-it.each([true, false])('binds MR emoji decisions to the note and replays approval (approved=%s)', async approved => {
+it.each([true, false])('binds MR emoji decisions to the note and resumes with its outcome (approved=%s)', async approved => {
   const { run, gitlab, repo, post, send, session } = await setup();
   const input = { questions: [{ question: 'Which file?' }] };
-  let outcome;
-  run.mockImplementation(async t => {
-    outcome = await t.gate.canUseTool('AskUserQuestion', input);
-    return 'Answered';
-  });
+  run.mockImplementationOnce(async t => {
+    await t.gate.canUseTool('AskUserQuestion', input);
+    throw Error('expected question');
+  }).mockResolvedValueOnce('Answered');
   await send(opened);
   const s = await session();
   expect(s.status).toBe('WAITING_TOOL');
@@ -211,7 +210,7 @@ it.each([true, false])('binds MR emoji decisions to the note and replays approva
   expect(await repo.getLatestPendingApproval(s.id)).toMatchObject({ id: card.id });
   await send(emoji(card.gitlabNoteId!, approved ? 'thumbsup' : 'thumbsdown'));
   expect(await repo.getApproval(card.id)).toMatchObject({ status: approved ? 'APPROVED' : 'REJECTED', decidedBy: user.username });
-  expect(outcome).toMatchObject({ behavior: approved ? 'allow' : 'deny' });
+  expect(run.mock.lastCall?.[0].prompt).toContain(approved ? 'APPROVED' : 'REJECTED');
   expect(run).toHaveBeenCalledTimes(2);
   expect((await session()).status).toBe('IDLE');
   expect(gitlab.syncIssueStatusLabel).not.toHaveBeenCalled();
@@ -224,8 +223,10 @@ it('accepts an authorized plain-text MR answer to the pending question and resum
     await turn.gate.canUseTool('AskUserQuestion', { questions });
     return 'question';
   }).mockImplementationOnce(async turn => {
-    expect(await turn.gate.canUseTool('AskUserQuestion', { questions })).toMatchObject({
-      behavior: 'allow', updatedInput: { answers: { 'Target branch?': 'main' } },
+    expect(turn.prompt).toContain('审批说明：main');
+    const retry = { questions, metadata: { origin: 'retry' } };
+    expect(await turn.gate.canUseTool('AskUserQuestion', retry)).toEqual({
+      behavior: 'allow', updatedInput: { ...retry, answers: { 'Target branch?': 'main' } },
     });
     return '已确认 main';
   });
@@ -248,10 +249,24 @@ it('handles MR plan, reject, approve, abort, status and reset without touching t
   await send({ ...opened, project: { id: 1 } });
   const s = await session();
   expect(s.id).not.toBe(hubIssue.id);
+  run.mockImplementationOnce(async ({ gate }) => {
+    await gate.canUseTool('ExitPlanMode', { plan: 'Investigate and add a regression test.' });
+    throw Error('Plan submission should suspend the MR turn');
+  });
   await command('/plan investigate');
+  expect(gitlab.updateMergeRequestDiscussionNote).toHaveBeenCalledWith(1, 1, 'conversation', expect.any(Number),
+    expect.stringContaining('Investigate and add a regression test.'));
   expect((await session()).status).toBe('WAITING_PLAN');
   await command('/reject add tests');
   expect(run.mock.lastCall![0].prompt).toContain('add tests');
+  expect(await session()).toMatchObject({ status: 'IDLE', permissionMode: 'plan' });
+  expect(await repo.getLatestPendingApproval(s.id)).toBeNull();
+  expect(gitlab.updateMergeRequestDiscussionNote).toHaveBeenCalledWith(1, 1, 'conversation', expect.any(Number), 'fixed');
+  run.mockImplementationOnce(async ({ gate }) => {
+    await gate.canUseTool('ExitPlanMode', { plan: 'Add the requested tests.' });
+    throw Error('Expected plan approval');
+  });
+  await command('/plan submit the revised plan');
   await command('/approve');
   expect((await session()).permissionMode).toBe('default');
   await command('/abort');
@@ -305,9 +320,10 @@ it('recovers an expired MR lease, wakes a stranded inbox and respects pending ap
   expect(run).toHaveBeenCalledTimes(2);
 });
 
-it('retains the target parent across a cold fork merge and pushes the resolved tree only to the fork', async () => {
+it.each(['feature', 'main'])('retains the target parent across a cold fork merge and pushes only to fork/%s', async source => {
   const { root, mr, gitlab, repo, send, run, session } = await setup();
   mr.source_project_id = 3;
+  mr.source_branch = source;
   gitlab.hasApprovalPermission.mockResolvedValue(true);
   const seed = path.join(root, 'seed');
   await writeFile(path.join(seed, 'tracked'), 'target');
@@ -318,31 +334,44 @@ it('retains the target parent across a cold fork merge and pushes the resolved t
   await writeFile(path.join(seed, 'fork-change'), 'source');
   await git(['add', 'fork-change'], seed, root);
   await git(['commit', '-m', 'fork change'], seed, root);
-  await git(['push', path.join(root, '3.git'), 'feature'], seed, root);
-  const question = { questions: [{ question: 'Proceed after sync?' }] };
+  await git(['push', path.join(root, '3.git'), 'feature:' + source], seed, root);
+  const s = await repo.getOrCreateMrSession(2, 1, 'review fork');
+  await repo.updateSessionState(s.id, { approvalMode: 'ask' });
   run.mockImplementationOnce(async t => {
-    expect(await t.gate.invokeExtension('mcp__detent__detent_sync_target_branch', {})).toEqual({ merged: true });
-    await t.gate.canUseTool('AskUserQuestion', question);
-    return 'unreachable';
+    await t.gate.invokeExtension('mcp__detent__detent_sync_target_branch', {});
+    throw Error('expected sync approval');
   });
   await send(opened);
-  expect((await session()).status).toBe('WAITING_TOOL');
+  expect(await repo.getLatestPendingApproval(s.id)).toMatchObject({ toolName: 'detent_sync_target_branch' });
   run.mockImplementationOnce(async t => {
-    expect(await t.gate.canUseTool('AskUserQuestion', question)).toMatchObject({ behavior: 'allow' });
+    expect(t.prompt).toContain('"merged":true');
     const [tree] = await repo.listActiveWorktrees(t.session.id);
-    await t.tools.invoke('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'sync target' });
+    await t.gate.invokeExtension('mcp__detent__detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'sync target' });
+    throw Error('expected push approval');
+  });
+  await send(note('/approve'));
+  const push = (await repo.getLatestPendingApproval(s.id))!;
+  expect(push.toolName).toBe('detent_commit_and_push');
+  expect(gitlab.createMergeRequestNote).toHaveBeenCalledWith(2, 1, expect.stringContaining(source + ' → 远端 ' + source));
+  run.mockImplementationOnce(async t => {
+    const head = (await git(['rev-parse', source], path.join(root, '3.git'), root)).trim();
+    expect(t.prompt).toContain(JSON.stringify(head));
     return 'synced';
   });
-  await send(note('/approve proceed'));
+  await send(emoji(push.gitlabNoteId!, 'thumbsup'));
   expect((await session()).status, JSON.stringify(gitlab.updateMergeRequestNote.mock.calls)).toBe('IDLE');
-  expect(await git(['show', 'feature:tracked'], path.join(root, '3.git'), root)).toBe('target');
-  expect(await git(['rev-parse', 'feature^2'], path.join(root, '3.git'), root)).toBe(parent);
+  expect(await git(['show', source + ':tracked'], path.join(root, '3.git'), root)).toBe('target');
+  expect(await git(['rev-parse', source + '^2'], path.join(root, '3.git'), root)).toBe(parent);
   expect(await git(['rev-parse', 'main'], path.join(root, '2.git'), root)).toBe(parent);
 });
 
 it('keeps pending plan approval during CI and revises it on human feedback in the thread', async () => {
   const { run, repo, send, session, gitlab } = await setup();
   await send(opened);
+  run.mockImplementation(async ({ gate, prompt }) => {
+    await gate.canUseTool('ExitPlanMode', { plan: 'Investigate: ' + prompt });
+    throw Error('Expected plan approval');
+  });
   await send(note('/plan investigate'));
   const s = await session();
   const first = (await repo.getLatestPendingApproval(s.id))!;

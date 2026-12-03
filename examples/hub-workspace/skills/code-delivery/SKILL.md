@@ -1,11 +1,5 @@
 ---
-label: delivery::code
-mode: governed
-requires: []
-close_policy: auto
-approver_tier: standard
-allow_bash: true
-shared_skills: [gitlab-mr-conventions]
+name: code-delivery
 description: 跨项目代码研发与 MR 交付
 ---
 

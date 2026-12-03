@@ -32,6 +32,7 @@ export function recordMergedMr(repo: DetentRepository, mr: SessionMergeRequestRo
 
 export type InboxInput = Pick<SessionInboxRow, 'sessionId' | 'eventId' | 'sourceKind' | 'content'> &
   Partial<Pick<SessionInboxRow, 'senderUsername' | 'senderId' | 'discussionId'>>;
+export type ReopenNote = { eventId: string; senderId: number; senderUsername: string; content: string };
 // A watch UUID plus a GitLab delivery ID can exceed the 64-character deduplication key.
 const inboxKey = (id: string) => id.length > 64 ? createHash('sha256').update(id).digest('hex') : id;
 
@@ -123,7 +124,8 @@ export interface DetentRepository {
   claimPipelineFailure(id: string, pipeline: number, max: number, content: string): Promise<'skip' | 'escalate' | 'run'>;
   markMergeRequestClosed(id: string): Promise<boolean>;
   enqueueSessionInbox(input: InboxInput): Promise<boolean>;
-  getFollowupSession(parent: IssueSessionRow): Promise<IssueSessionRow | null>;
+  reopenIssueSession(id: string, note?: ReopenNote): Promise<boolean>;
+
   drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string, firstOnly?: boolean): Promise<SessionInboxRow[]>;
   failRecovery(sessionId: string): Promise<void>;
   listExpiredActiveSessions(limit?: number): Promise<IssueSessionRow[]>;
@@ -160,6 +162,7 @@ export interface DetentRepository {
     tool: string,
     input: Record<string, unknown>,
     isProd?: boolean,
+    remoteToolName?: string,
   ): Promise<ApprovalRequestRow & { replacedIds: string[] }>;
   expirePendingApprovals(id: string, reason: string): Promise<string[]>;
   updateApprovalNoteId(id: string, note: number): Promise<void>;
@@ -387,17 +390,27 @@ export class MySqlDetentRepository implements DetentRepository {
       return rows;
     });
   }
-  async getFollowupSession(parent: IssueSessionRow) {
-    return (await this.rows<IssueSessionRow>('issue_sessions s', `session_kind='issue' AND hub_project_id=? AND EXISTS
-      (SELECT 1 FROM session_inbox i WHERE i.session_id=s.id AND i.event_id=CONCAT('followup:', ?, ':', s.hub_issue_iid)) LIMIT 1`,
-      [parent.hubProjectId, parent.id]))[0] ?? null;
-  }
   async enqueueSessionInbox(input: InboxInput) {
     const [result] = await this.pool.query<ResultSetHeader>(
       `INSERT IGNORE INTO session_inbox (session_id, event_id, source_kind, sender_username, sender_id, discussion_id, content)
        SELECT id, ?, ?, ?, ?, ?, ? FROM issue_sessions WHERE id=? AND status <> 'DONE' FOR SHARE`,
       [inboxKey(input.eventId), input.sourceKind, input.senderUsername ?? null, input.senderId ?? null, input.discussionId ?? null, input.content, input.sessionId]);
     return result.affectedRows > 0;
+  }
+  reopenIssueSession(id: string, note?: ReopenNote) {
+    const reopen = "UPDATE issue_sessions SET status='IDLE', permission_mode='default', recovery_attempts=0 WHERE id=? AND session_kind='issue' AND status='DONE'";
+    if (!note) return this.change(reopen, [id]);
+    return this.transaction(async cx => {
+      // Another webhook may have reopened the Issue since the live check. Keep its current state and still accept the note.
+      const [sessions] = await cx.query<RowDataPacket[]>("SELECT id FROM issue_sessions WHERE id=? AND session_kind='issue' FOR UPDATE", [id]);
+      if (!sessions.length) return false;
+      const [insert] = await cx.query<ResultSetHeader>('INSERT IGNORE INTO session_inbox SET ?', [
+        columns({ ...note, eventId: inboxKey(note.eventId), sessionId: id, sourceKind: 'note' }),
+      ]);
+      if (!insert.affectedRows) return false;
+      await cx.query(reopen, [id]);
+      return true;
+    });
   }
   drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string, firstOnly?: boolean) {
     return this.transaction(async cx => {
@@ -620,12 +633,12 @@ export class MySqlDetentRepository implements DetentRepository {
       [approvalId, id, tool, JSON.stringify(input), 'detent:' + mode]);
     return approvalId;
   }
-  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>, isProd = false) {
+  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>, isProd = false, remoteToolName?: string) {
     const approvalId = randomUUID();
     const replacedIds = await this.transaction(async cx => {
       const ids = await this.expirePending(cx, id, '已被新审批替代');
-      await cx.query('INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input,is_prod) VALUES(?,?,?,?,?,?)',
-        [approvalId, id, type, tool, JSON.stringify(input), isProd]);
+      await cx.query('INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input,is_prod,remote_tool_name) VALUES(?,?,?,?,?,?,?)',
+        [approvalId, id, type, tool, JSON.stringify(input), isProd, remoteToolName ?? null]);
       return ids;
     });
     return { ...(await this.getApproval(approvalId))!, replacedIds };

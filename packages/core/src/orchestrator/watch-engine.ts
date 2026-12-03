@@ -366,11 +366,11 @@ export async function renderPendingWatches(
 export function createWatchTools(engine: WatchEngine) {
   return [
     defineExtensionTool({
-      name: 'detent_watch', policy: 'readonly', description: '等待一个 GitLab 目标或一组 targets。填写 reason 说明唤醒后要做什么。',
+      name: 'detent_watch', askInManualMode: true, policy: 'readonly', description: '等待一个 GitLab 目标或一组 targets。填写 reason 说明唤醒后要做什么。',
       schema: requestSchema.shape, execute: (input, ctx) => engine.registerWatches(ctx, input),
     }),
     defineExtensionTool({
-      name: 'detent_unwatch', policy: 'readonly', description: '按 watch_id、group_id 或 all 取消本会话的未决监听。',
+      name: 'detent_unwatch', askInManualMode: true, policy: 'readonly', description: '按 watch_id、group_id 或 all 取消本会话的未决监听。',
       schema: { watch_id: z.string().uuid().optional(), group_id: z.string().uuid().optional(), all: z.literal(true).optional() },
       async execute({ watch_id, group_id, all }, ctx) {
         return { canceled: await ctx.repo.cancelSessionWatches(ctx.session.id, { watchId: watch_id, groupId: group_id, all }) };

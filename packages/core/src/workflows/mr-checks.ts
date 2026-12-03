@@ -10,7 +10,6 @@ import type { InteractionGateway } from '../orchestrator/interaction-gateway.js'
 import { createMrChannel } from '../orchestrator/channel.js';
 import type { IssueSessionRow, MrWorkflowRunRow } from '../types.js';
 import { EphemeralSandbox, git, type TurnSandbox } from '../workspace/ephemeral-sandbox.js';
-import { WorkspaceTools } from '../workspace/mcp-tools.js';
 import { runBoundedProcess } from './bounded-process.js';
 import { formatUserMentions, resolveUserRefs, type HubUsersDirectory } from './hub-users.js';
 import type { MrWorkflowConfig } from './mr-workflows.js';
@@ -103,12 +102,12 @@ export class MrChecks {
             Math.min(config.agentTurnTimeoutMs || 300_000, 2147483647));
           try {
             const gate = new PermissionGate({ session, config, repo, workspaceRoot: sandbox.workspaceRoot, controller: stepController,
-              allowedWorkspaceTools: [], gateway: this.gateway, profile: { readonly: true, disableBash: true },
+              gateway: this.gateway, profile: { readonly: true, disableBash: true },
               channel: createMrChannel(this.gitlab, session.hubProjectId, session.hubIssueIid),
               checkpoint: async () => { throw Error('Unattended review requires a verdict'); } });
             const answer = await this.runner.run({ session: { ...session, agentSessionId: randomUUID() }, sandbox, controller: stepController,
               prompt: redactGitUrl(step.prompt, secrets), systemPrompt: 'Review repo/ read-only. Return one JSON object with status (PASSED or BLOCKED) and a summary string.',
-              gate, tools: new WorkspaceTools(this.host, sandbox, session.id, true), allowedWorkspaceTools: [], resume: false, progress() {} });
+              gate, extensionTools: [], externalMcpServers: [], resume: false, progress() {} });
             const verdict = z.object({ status: z.enum(['PASSED', 'BLOCKED']), summary: z.string() }).parse(JSON.parse(answer));
             if (verdict.status !== 'PASSED') throw Error(verdict.summary);
             detail = redactGitUrl(verdict.summary, secrets).slice(0, 2000);

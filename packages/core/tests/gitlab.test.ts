@@ -172,7 +172,7 @@ it('coalesces 20 events, serializes final flush and redacts approval cards and t
     expect(renderInteraction(describePlan(url), 'plan', 'plan-id')).not.toContain('secret');
     expect(
       renderInteraction(describeTool({
-        toolInput: { command: url },
+        toolInput: { command: url }, toolName: 'Bash',
         approvalType: 'TOOL_USE',
       }), 'tool_use', 'a'),
     ).not.toContain('secret');
@@ -266,7 +266,7 @@ it('renders numbered questions and escaped fallback tool inputs', () => {
   expect(ask).not.toMatch(/^\s*\/|AskUserQuestion|approval-id|questions/m);
 
   const approval = { ...tool, approvalType: 'TOOL_USE' } as const;
-  const card = (toolInput: Record<string, unknown>) => renderInteraction(describeTool({ ...approval, toolInput }, '项目负责人', '更新配置'), 'tool_use', tool.id);
+  const card = (toolInput: Record<string, unknown>) => renderInteraction(describeTool({ ...approval, toolInput }, { approverHint: '项目负责人', description: '更新配置' }), 'tool_use', tool.id);
   const [summary, details] = card({ project: 'org/api', internal_flag: true }).split('<details><summary>调用参数</summary>');
   expect(summary).toMatch(/更新配置[\s\S]*org\/api[\s\S]*项目负责人/);
   expect(summary).not.toContain('internal_flag');

@@ -7,6 +7,7 @@ import { StopTurn } from '../../core/src/orchestrator/turn-runtime.js';
 import { setup } from '../../core/tests/inbox-fixture.js';
 import { ClaudeCodeRunner } from '../src/runner.js';
 
+vi.mock('../src/model-transport.js', () => ({ openModelTransport: async () => ({ url: 'http://model.invalid', close() {} }) }));
 vi.mock('@anthropic-ai/claude-agent-sdk', async original => {
   const sdk = await original<typeof import('@anthropic-ai/claude-agent-sdk')>();
   return { ...sdk, query: vi.fn(({ options }: { options: Options }) => (async function* () {

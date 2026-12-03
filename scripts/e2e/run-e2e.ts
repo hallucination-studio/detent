@@ -283,7 +283,7 @@ async function main() {
     assert.equal(hubHooks.length, 1, 'Bootstrap must install one Detent webhook on the Hub');
     for (const event of ['merge_requests_events', 'pipeline_events', 'deployment_events', 'issues_events', 'tag_push_events', 'note_events', 'emoji_events'] as const)
       assert.equal(hubHooks[0][event], true, 'Bootstrap did not enable Hub webhook ' + event);
-    restoreHub = await gitlab.snapshotFiles(hub.id, ['users.json', 'capabilities.json', 'AGENT.md']);
+    restoreHub = await gitlab.snapshotFiles(hub.id, ['users.json', 'capabilities.json', 'AGENTS.md']);
     await gitlab.upsertFile(hub.id, 'users.json', JSON.stringify({
       version: 1,
       users: [
@@ -302,8 +302,8 @@ async function main() {
     const capabilities = JSON.parse(await gitlab.getFile(hub.id, 'capabilities.json'));
     capabilities.jumpserver.base_url = stack.jumpserverUrl;
     await gitlab.upsertFile(hub.id, 'capabilities.json', JSON.stringify(capabilities, null, 2) + '\n', 'Connect the local JumpServer');
-    const hubInstructions = await gitlab.getFile(hub.id, 'AGENT.md');
-    await gitlab.upsertFile(hub.id, 'AGENT.md', [
+    const hubInstructions = await gitlab.getFile(hub.id, 'AGENTS.md');
+    await gitlab.upsertFile(hub.id, 'AGENTS.md', [
       hubInstructions, '',
       '目标机仅授权 ops 普通账号。/etc/detent-demo 和其中的 app.conf 归 ops:ops 管理。维护此目录及文件时沿用现有属主和权限，以 ops 直接执行，作业不使用 sudo 或 become。',
       '本栈的 JumpServer 作业会掩码名为 key 的模板字段。Playbook 请使用业务含义明确的变量名。',

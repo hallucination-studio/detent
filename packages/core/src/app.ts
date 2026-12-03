@@ -8,7 +8,7 @@ import { GitLabClient, redactGitUrl } from './gitlab/client.js';
 import { createWebhookApp, dispatchWebhook, requiredWebhookEvents } from './gitlab/webhook.js';
 import { WebhookQueue } from './gitlab/webhook-queue.js';
 import { SessionOrchestrator } from './orchestrator/session-orchestrator.js';
-import { loadMcpCapabilitiesFile, loadMcpCapabilityPacks } from './extensions/mcp-bridge.js';
+import { loadMcpCapabilitiesFile, resolveMcpCapabilities } from './extensions/mcp-config.js';
 import { MergeRequestOrchestrator } from './orchestrator/mr-orchestrator.js';
 import { InteractionGateway } from './orchestrator/interaction-gateway.js';
 import { MrAutoMerge } from './orchestrator/mr-auto-merge.js';
@@ -60,15 +60,15 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
   let stopExtension: void | (() => void | Promise<void>);
   let stopInteraction: typeof stopExtension;
   app.addHook('onReady', async () => {
+    const secrets = configuredSecrets(config, capabilities.flatMap(pack => pack.mcpServer ? [pack.mcpServer] : []));
     if (config.mcpCapabilitiesFile || extensions.mcpCapabilities?.length) {
       const fileConfigs = config.mcpCapabilitiesFile ? await loadMcpCapabilitiesFile(config.mcpCapabilitiesFile) : [];
       const explicitNames = new Set(capabilities.map(pack => normalizeHubValue(pack.name)));
-      const configs = [...fileConfigs, ...(extensions.mcpCapabilities ?? [])]
-        .filter(cfg => !explicitNames.has(normalizeHubValue(cfg.name)));
-      const reservedToolNames = new Set([
-        ...(extensions.tools ?? []), ...capabilities.filter(pack => pack.enabled).flatMap(pack => pack.tools),
-      ].map(tool => tool.name));
-      capabilities.push(...await loadMcpCapabilityPacks(configs, { reservedToolNames, secrets: configuredSecrets(config) }));
+      const configs = [...fileConfigs, ...(extensions.mcpCapabilities ?? [])];
+      const credentials = new Set(secrets);
+      capabilities.push(...resolveMcpCapabilities(configs, credentials, explicitNames));
+      config.additionalSecrets = [...credentials];
+      configuredSecrets(config);
     }
     await initMySqlSchema(pool);
     await extensions.onInitSchema?.(pool);

@@ -1,4 +1,4 @@
-import { gitlabApiResource, manualGitLabWrite } from './api-path.js';
+import { gitlabApiResource, isManagedHookWrite, manualGitLabWrite } from './api-path.js';
 import { DETENT_WEBHOOK_EVENTS } from './webhook.js';
 import { renderNote } from './note-streamer.js';
 import { configuredSecrets, formatHttpError, logError, redactGitUrl, scrubJson } from './redact.js';
@@ -73,6 +73,7 @@ interface Deployment {
   environment: { name: string };
 }
 interface TreeEntry {
+  mode?: string;
   id: string;
   name: string;
   type: 'blob' | 'tree';
@@ -233,8 +234,7 @@ export class GitLabClient {
     }
     if (method === 'GET' && body !== undefined) throw Error('GET 请求不能携带 body');
     // A managed hook can receive the server secret only at the configured callback URL.
-    if ((method === 'POST' || method === 'PUT') && /^\/projects\/[^/]+\/hooks(?:\/\d+)?$/.test(resource) &&
-        body && typeof body === 'object' && 'url' in body && body.url === '$detent_webhook') {
+    if (isManagedHookWrite(method, resource, body)) {
       if (!this.config.detentPublicUrl || !this.config.gitlabWebhookSecret) throw Error('请配置服务端 Webhook 地址与密钥');
       body = { ...DETENT_WEBHOOK_EVENTS, url: this.config.detentPublicUrl + '/webhooks/gitlab', token: this.config.gitlabWebhookSecret,
         enable_ssl_verification: true };
@@ -517,10 +517,6 @@ export class GitLabClient {
       title: renderNote(input.title, this.secrets), description: renderNote(input.description, this.secrets),
       labels: input.labels?.join(','),
     });
-  }
-  async findFollowupIssue(project: number, marker: string) {
-    const matches = await this.pages<Issue & { web_url: string }>(this.project(project) + '/issues', { scope: 'all', in: 'description', search: marker });
-    return matches.find(issue => issue.description?.includes(marker) && this.isBotUser(issue.author?.id));
   }
   async createMergeRequest(
     p: number,

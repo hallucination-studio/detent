@@ -52,6 +52,10 @@ export function isBotName(owner: string, botUsername?: string) {
 }
 export const mentionOwners = (owners: readonly string[]) => owners.map(name => '@' + name).join('、');
 
+export function hasHumanOwners(env?: Environment) {
+  return !!(env?.owners?.length || env?.ownerRefs?.some(ref => ref.trim().toLowerCase() !== 'bot'));
+}
+
 export function ownerSetupHint(name: string, env: Environment, botUsername?: string, invalidRefs: string[] = []) {
   if (invalidRefs.length)
     return '环境 ' + name + ' 的 owner 引用无效（请检查 Hub users.json）：' + invalidRefs.join('、');

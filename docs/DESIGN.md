@@ -387,7 +387,7 @@ erDiagram
 
 ### 5.2 Hub SOP 契约
 
-Hub 根规范为 `AGENTS.md`，缺失时读取 `AGENT.md`。沙箱中的 `CLAUDE.md` 指向同一份规范。每轮沙箱保留完整的 `skills/`，只读映射至 `.claude/skills/`，并加载 Hub 的 `.claude/agents/*.md`。各技能在 `skills/<name>/SKILL.md` 中声明 name 和 description，正文描述操作步骤。沙箱投影跳过 Hub 提交的符号链接。Issue 标签匹配原生 Agent 名称时采用该 Agent；剥离可选的 `agent::` 前缀，作用域分隔符 `::` 对应名称中的 `-`。例如 `branch::promote` 选用 Hub 的 `branch-promote`，通过远端查询和本地 Git 集成工具协调批次。每个可用工具仍按实际操作和环境审批。
+Hub 根规范为 `AGENTS.md`，缺失时读取 `AGENT.md`。沙箱中的 `CLAUDE.md` 指向同一份规范。每轮沙箱保留完整的 `skills/`，只读映射至 `.claude/skills/`，并加载 Hub 的 `.claude/agents/*.md`。各技能在 `skills/<name>/SKILL.md` 中声明 name 和 description，正文描述操作步骤。沙箱投影跳过 Hub 提交的符号链接。Issue 标签匹配原生 Agent 名称时采用该 Agent；剥离可选的 `agent::` 前缀，作用域分隔符 `::` 对应名称中的 `-`。晋级控制器通过 `agent::<name>` 选择四个原生角色。每个可用工具仍按实际操作和环境审批。
 
 每个 Issue 使用一个工程会话。主会话按需读取 `skills/<id>/SKILL.md` 和相关 Skill，直接调用已就绪的工具。只读诊断结束后汇报证据并进入 `IDLE`。显式方案阶段通过 `ExitPlanMode` 登记方案，进入 `WAITING_PLAN`，用户在 GitLab 点 👍 批准后继续实施。SDK 的 `canUseTool` 在提交时保存 checkpoint 并冷挂起。内置 `AskUserQuestion` 同样冷挂起，恢复时针对原问题一次性返回 `updatedInput.answers`。MR 在方案模式直接答复时发布结果并回到 `IDLE`，调用 `ExitPlanMode` 才进入方案审批。
 
@@ -490,6 +490,26 @@ Hub 默认分支可提供如下 `events.json`。规则按顺序处理，`actionT
 项目可单独订阅 push，默认钩子的 `push_events` 为 false。分支删除与缺少 ref 的 push 跳过 run。规则可设 `reuseActiveIssue: true`，按事件类型、来源项目、ref 和 Hub 标签匹配最新的未完成 Issue。`issue_sessions.source_key` 为可空、有索引的 VARCHAR(255)，启动时补列建索引。首次创建按来源键互斥，DONE 后的新事件创建新工单。每个事件立即按 ID 去重入箱。`debounceSeconds` 可设 0–600，正值按会话重置本 Pod 的唤醒定时器，首个事件至唤醒最多为窗口的三倍或 300 秒，取较小值。停服清理定时器，后续 Pod 可从持久收件箱恢复。
 
 Issue 编码轮次通过 workspace 工具 `detent_git_integrate` 在已检出的工作树拣选、合并或回退本地提交。工具按需从该项目补取历史，冲突时中止操作并返回脱敏文件名；推送沿用 `detent_commit_and_push` 的分支守卫。审批挂起时，工作树检查点为尚未推送的提交保存相对上次远端头的 Git bundle，并另存工作目录差异。新 Pod 从该基线恢复原提交 SHA、作者和父提交，再应用未提交改动。沙箱 Bash 的 Jev 裁决包含临时工作区、只读 Git 元数据与凭证隔离上下文。
+
+### 分支晋级控制器
+
+仅当非删除 push 命中 Hub 默认分支的 run 规则且带有 `branch::promote` 时接单。默认 Webhook 关闭 push，Hub 模板不预置 push 规则。接入工单通过只读 `detent_inspect_project` 一次盘点有效权限、所有分支保护、托管回调事件、CI、OCR 和 Hub 项目配置，沿用目标项目及 Hub 的发言人权限校验。普通项目成员可在盘点中查看分支与配置；仅在全部发言人具备目标项目 Maintainer 权限时读取托管回调，无法读取时返回 null，由维护者确认后复核。
+
+`PromotionController` 复用批次来源键、收件箱和每个资源的独立租约。推送入箱与防抖截止时间同事务提交，窗口默认 60 秒，最长为窗口的三倍与 300 秒的较小值。`issue_sessions.promotion_batch` 保存项目、分支、摄入进度和正在发布的拆单计划。`promotion_due_at` 带索引，供 Watchdog 重启续跑。`session_merge_requests.promotion` 保存源提交、作者、队列、初始及已发布 SHA、修复次数、审查指纹及对应的人工豁免、回流或回退凭据。老记录的新增列为 NULL。
+
+提问和误报豁免绑定提交 SHA、比较基线、流水线及该轮 OCR 发现与裁决。同 SHA 流水线重跑后会重新核验并撤下旧卡。审查摘要和队列阻断通过交互网关通知。
+
+前一已完结批次的开发分支头仍为当前祖先时，用它截断历史扫描。来源键索引与 MR 关联索引支持仅投影已覆盖的原始及维护 SHA。普通双亲合并的拓扑节点无需重复拣选；含人工冲突解决的合并按第一父提交的净差异交付，并将引入的原作者及 SHA 绑定在同一单元。
+
+Webhook 接收端先将规范化 push 按唯一 `push_key` 写入 `session_inbox` 后回执。工单建立前的收件项允许空 `session_id`，队列和 Watchdog 按索引 `route_due_at` 领取到期投递。在工作端读取 Hub 策略、校验权限，匹配晋级时在同一事务中把原收件项关联至批次并设置防抖截止时间。合并与关单通过 push_source_key 索引核对同一来源尚未完成路由的推送。其他事件动作沿用 Hub 规则。路由写 GitLab 前续租，丢失租约时取消外部写入；关联批次和完成路由均核验到期时间。不同类型的 Watchdog 恢复任务独立报告故障。
+
+升级后的首次摄入也核对同一来源键下旧批次已关联的晋级 MR。控制器从 GitLab 的 MR 引用恢复提交，逐项验证开发分支祖先、作者以及在原父提交上重新拣选所得的完整文件树，再补写原始 SHA 和已接收范围。历史维护提交还须匹配 Bot 的实际推送记录。历史修复额度无法还原时交由原提交者处理。无法核验的历史不会触发重建或自动回退。
+
+父进程在一次性工作树提取提交图，校验拆单 SHA 精确覆盖，普通推送 cherry-pick -x 的结果，记录看板。四个策略模板位于 Hub 默认分支的 `.claude/agents/`，可选项目约定位于 `projects/<group>/<repo>.md`。拆单、审查与说明使用只读 AgentRunner，修复角色仅编辑沙箱中的晋级工作树。CI 或审查失败时最多修复两次，缺省向原提交者发 ASK_USER 卡。目录匹配决定通知收件人，项目权限决定回答权。单次授权自动修复还需与当前 MR 的原始作者身份相符。生产路径、生产分支、不完整差异和失败的 OCR 阻止自动合入。每个 MR 独立验证当前 SHA，等待同链前序，补齐目标基线后重走 CI 和审查。终稿标明跨仓工单、原始提交、流水线和审查结果，Squash 保留作者。
+
+合并后将目标头正向合入开发分支，冲突文件须通过双侧 blob 校验。未合并关闭后逆序回退原始提交，关闭的前序将后继转为草稿。终态写回使用普通推送，分支并发更新时重新计算。仅在所有 MR 完成回写、来源分支核对完毕且收件箱为空后结束批次。生产交接保留打开的 MR 和工单。
+
+已回退的 MR 被重新打开时转为 Draft 并通知人工复核。控制器的错误恢复受 `WATCHDOG_MAX_RECOVERIES` 限制。修复结果、失败与生产交接通过 InteractionGateway 通知。原作者可由 Hub 联系邮箱、唯一姓名或 GitLab 账户的公开提交邮箱核实；无法确认身份时提供补推和人工核对选项。
 
 ### 8.1 独立 MR 工作轮次
 

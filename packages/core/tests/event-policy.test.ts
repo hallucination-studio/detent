@@ -7,7 +7,8 @@ import { GitLabClient } from '../src/gitlab/client.js';
 import { createWebhookApp, normalizeGitLabEvent } from '../src/gitlab/webhook.js';
 import { SessionOrchestrator } from '../src/orchestrator/session-orchestrator.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
-import { matchHubEvent, evaluateEventPolicy, loadHubEventPolicy } from '../src/router/event-policy.js';
+import { PromotionController } from '../src/orchestrator/promotion-controller.js';
+import { matchPush, matchHubEvent, evaluateEventPolicy, loadHubEventPolicy } from '../src/router/event-policy.js';
 import { InteractionGateway } from '../src/orchestrator/interaction-gateway.js';
 import type { DecisionClient } from '../src/decision/jev-client.js';
 
@@ -117,9 +118,16 @@ it.each(['partial', 'forbidden', 'network'] as const)('starts with %s Hub webhoo
   }
 });
 
-it('acknowledges pending policy reads, deduplicates deliveries and drains queued notifications', async () => {
+it.each(['build','deleted push'])('acknowledges delayed policy reads, deduplicates deliveries and publishes queued notifications for %s', async scenario => {
   const watches = vi.spyOn(MySqlDetentRepository.prototype, 'listProjectPendingWatches').mockResolvedValue([]);
   const schema = vi.spyOn(mysql, 'initMySqlSchema').mockResolvedValue();
+  const repo = new InMemoryDetentRepository();
+  const receipts = [
+    vi.spyOn(MySqlDetentRepository.prototype, 'receivePush').mockImplementation(event => repo.receivePush(event)),
+    vi.spyOn(MySqlDetentRepository.prototype, 'claimPush').mockImplementation((id, until, previous) => repo.claimPush(id, until, previous)),
+    vi.spyOn(MySqlDetentRepository.prototype, 'finishPush').mockImplementation((id, until) => repo.finishPush(id, until)),
+  ];
+  const kind = scenario === 'build' ? 'build' : 'push';
   const hook = vi.fn();
   const requests: string[] = [];
   let releasePolicy!: () => void;
@@ -130,18 +138,19 @@ it('acknowledges pending policy reads, deduplicates deliveries and drains queued
     if (url.includes('/repository/files/')) {
       await policyReady;
       return Response.json({ content: Buffer.from(JSON.stringify({
-        version: 1, rules: [{ event: 'build', action: 'notify', notifyTarget: 'commit' }],
+        version: 1, rules: [{ event: kind, action: 'notify', notifyTarget: 'commit' }],
       })).toString('base64') });
     }
     return Response.json({});
   });
   const app = createDetentApp(loadConfig({ WATCHDOG_INTERVAL_MS: '0', GITLAB_WEBHOOK_SECRET: 'secret' }), { runner: { run: vi.fn() }, interaction: { onEvent: hook } });
   const post = (kind: string) => app.inject({ method: 'POST', url: '/webhooks/gitlab',
-    headers: { 'x-gitlab-token': 'secret' }, payload: { object_kind: kind, project_id: 7, sha: 'abc', user: { id: 7, username: 'dev' } } });
+    headers: { 'x-gitlab-token': 'secret' }, payload: { object_kind: kind, project_id: 7, sha: 'abc', user: { id: 7, username: 'dev' },
+      ...(kind === 'push' && { ref: 'refs/heads/old', checkout_sha: null, after: '0'.repeat(40) }) } });
   try {
     expect((await post('deployment')).statusCode).toBe(202);
-    expect((await post('build')).statusCode).toBe(202);
-    expect((await post('build')).statusCode).toBe(202);
+    expect((await post(kind)).statusCode).toBe(202);
+    expect((await post(kind)).statusCode).toBe(202);
     expect(hook).not.toHaveBeenCalled();
     releasePolicy();
     await app.close();
@@ -149,12 +158,50 @@ it('acknowledges pending policy reads, deduplicates deliveries and drains queued
     expect(requests.at(-1)).toMatch(/projects\/7\/repository\/commits\/abc\/comments$/);
     expect(hook).toHaveBeenCalledOnce();
   } finally {
+    for (const receipt of receipts) receipt.mockRestore();
     releasePolicy();
     await app.close();
     watches.mockRestore();
     schema.mockRestore();
     vi.unstubAllGlobals();
   }
+});
+
+it.each(['notify', 'run'])('stops a delayed push from publishing after another worker acquired its claim (%s)', async action => {
+  vi.useFakeTimers({ toFake: ['Date'], now: 1000 });
+  try {
+    const repo = new InMemoryDetentRepository();
+    const config = loadConfig({ LEASE_TTL_SECONDS: '60' });
+    let started!: () => void, release!: () => void;
+    const reading = new Promise<void>(resolve => { started = resolve; });
+    const policy = new Promise<void>(resolve => { release = resolve; });
+    const writes: string[] = [];
+    const gl = new GitLabClient(config, async (request, init) => {
+      const path = new URL(String(request)).pathname;
+      if (path.endsWith('/user')) return Response.json(bot);
+      if (path.includes('/repository/files/')) {
+        started();
+        await policy;
+        return Response.json({ content: Buffer.from(JSON.stringify({ version: 1, rules: [{ event: 'push', action }] })).toString('base64') });
+      }
+      if (init?.method === 'POST') writes.push(path);
+      return Response.json({ iid: 1, title: 'work', access_level: 40 });
+    });
+    await gl.initBotIdentity();
+    const runner = { run: async () => 'done' };
+    const session = new SessionOrchestrator(config, repo, gl, runner);
+    const controller = new PromotionController(config, repo, gl, runner, new InteractionGateway(config, repo));
+    await repo.receivePush(event);
+    const handle = matchPush(gl, config, event, controller).handle(session);
+    await reading;
+    vi.setSystemTime(62000);
+    expect(await repo.claimPush(event.eventId, new Date(150000))).toBe(true);
+    release();
+    await expect(handle).rejects.toThrow(/租约/);
+    expect(writes).toEqual([]);
+    vi.setSystemTime(151000);
+    expect((await repo.listDuePushes()).map(r => r.event.eventId)).toEqual([event.eventId]);
+  } finally { vi.useRealTimers(); }
 });
 
 it.each([

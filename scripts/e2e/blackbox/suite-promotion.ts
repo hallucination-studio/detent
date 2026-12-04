@@ -170,7 +170,7 @@ async function pipeline(h: Driver, p: Project, ref: string, sha: string, status:
   return result;
 }
 
-const passedOcr = /\*\*`detent_ocr_review`\*\*[^\n]*\n\s*↳[^\n]*"status"\s*:\s*"PASSED"/;
+const passedOcr = /^原生 OCR：PASSED$/m;
 type ListedMr = Omit<Mr, 'diff_refs'>;
 
 export async function P1(h: Driver) {
@@ -373,7 +373,7 @@ export async function P4(h: Driver) {
   await h.wait('native OCR passes and merge tool refuses the production diff on !' + mr.iid, async () => {
     const notes = (await h.gl.listMrNotes(p.id, mr.iid)).filter(botNote);
     return notes.some(n => passedOcr.test(n.body)) && notes.some(n =>
-      /\*\*`detent_merge_mr`\*\*[^\n]*\n\s*↳[^\n]*生产路径[^\n]*禁止 Bot 自动合并/.test(n.body));
+      /生产路径，禁止 Bot 自动合并/.test(n.body));
   });
   await h.observe('production MR remains open for a human', async () => {
     const live = await h.gl.getMr(p.id, mr.iid);

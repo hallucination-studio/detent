@@ -126,3 +126,20 @@ it('enforces the shared write budget, speaker, profile and failure breaker for n
   for (let i = 0; i < 3; i++) failed.recordToolResult('Bash', true);
   await expect(failed.canUseTool('Bash', command)).rejects.toBeInstanceOf(ColdHold);
 });
+
+it('discards a matching resumed Bash grant when the SDK blocks its path', async () => {
+  const { ctx } = await setup('default', 'write');
+  ctx.session.approvalMode = 'ask';
+  const args = { command: 'git add file', description: 'stage change' };
+  const gate = new PermissionGate({ ...ctx, nativeGrant: { name: 'Bash', input: args } });
+  const permissions = new TurnPermissions({ ...ctx, gate, prompt: '', systemPrompt: '', resume: true,
+    progress() {}, externalMcpServers: [], sandbox: { rootDir: '/turn', agentHome: '/home', workspaceRoot: ctx.workspaceRoot } }, [], async () => []);
+  const options = { signal: ctx.controller.signal, toolUseID: 'one', requestId: 'r' };
+  const before = (id: string) => permissions.before({ hook_event_name: 'PreToolUse', session_id: ctx.session.id,
+    transcript_path: '', cwd: ctx.workspaceRoot, tool_use_id: id, tool_name: 'Bash', tool_input: args }, id, options);
+  await before('one');
+  expect(await permissions.canUseTool('Bash', args, { ...options, blockedPath: '/workspace/.git' })).toMatchObject({ behavior: 'deny' });
+  expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toBeNull();
+  await before('two');
+  await expect(permissions.canUseTool('Bash', args, { ...options, toolUseID: 'two' })).rejects.toBeInstanceOf(ColdHold);
+});

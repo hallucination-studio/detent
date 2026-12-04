@@ -99,6 +99,11 @@ export class TurnPermissions {
   canUseTool: CanUseTool = async (name, raw, options) => {
     const call = this.match(options.toolUseID, name, raw);
     if (!call) return deny('缺少与调用匹配的权限检查');
+    if (options.blockedPath && (typeof call.check !== 'string' && call.check.behavior === 'deny' || !(files.includes(name) &&
+        (options.blockedPath === call.input.file_path || options.blockedPath === call.input.path)))) {
+      this.turn.gate.consumeNativeGrant(name, call.input);
+      return deny('SDK 已拦截受限路径：沙箱强制写保护。请改用受支持的扩展工具或只读方式，禁止改写命令重试。');
+    }
     if (typeof call.check !== 'string' && call.check.behavior === 'deny') return call.check;
     // A PreToolUse ask is eligible only when the SDK found no overriding rule.
     // Older CLIs without the reason type must prompt when Hub rules are present.
@@ -106,9 +111,6 @@ export class TurnPermissions {
     const conditionalRead = typeof call.check !== 'string' && name.startsWith('mcp__') && !this.allow.includes(name);
     const hubAsk = this.turn.sandbox.hubPermissions?.ask?.length &&
       (!reason || reason === 'rule' || (!conditionalRead && reason !== 'hook'));
-    if (options.blockedPath && !(files.includes(name) &&
-        (options.blockedPath === call.input.file_path || options.blockedPath === call.input.path)))
-      return deny('SDK 已拦截工具访问受限路径');
     if (!options.matchedAskRule && !hubAsk) {
       if (typeof call.check !== 'string') return call.check;
       const result = await this.automatic(call);

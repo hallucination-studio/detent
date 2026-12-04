@@ -5,7 +5,8 @@ import { redactGitUrl, type GitLabClient, type LiveMr } from '../gitlab/client.j
 import type { SessionWorktreeRow } from '../types.js';
 import { EphemeralSandbox, git, type TurnSandbox } from './ephemeral-sandbox.js';
 import { hasUnsafeMergePaths } from './hub-paths.js';
-import { composeOcrRules, loadHubGlobalOcrRules, loadHubProjectOcrRules, OcrSeveritySchema, readRepoOcrRules, runOcrReview } from '../workflows/ocr-runner.js';
+import { reviewGitRange } from './review-range.js';
+import { OcrSeveritySchema } from '../workflows/ocr-runner.js';
 
 const unsafeMerge = '涉及生产路径或生产分支，禁止 Bot 自动合并';
 function unsafeTarget(branch: string, diffs: Awaited<ReturnType<GitLabClient['listMergeRequestDiffs']>>) {
@@ -54,13 +55,7 @@ export function createMrTools(gitlab: Pick<GitLabClient, 'listMergeRequestDiffs'
             if (!base) await fetchTarget(repoDir, target.http_url_to_repo, headRef, signal);
             baseRef = base || await local('merge-base', 'FETCH_HEAD', headRef);
           }
-          const hub = [gitlab, config.gitlabHubProjectId, config.gitlabHubDefaultBranch] as const;
-          const [rawFiles, repoRules, hubProject, hubGlobal] = await Promise.all([
-            git(['diff', '--name-only', '--no-renames', '-z', baseRef, headRef], repoDir, sandbox.agentHome, '', undefined, signal),
-            readRepoOcrRules(repoDir), loadHubProjectOcrRules(...hub, target.path_with_namespace), loadHubGlobalOcrRules(...hub)]);
-          const rules = composeOcrRules({ changedFiles: rawFiles.split('\0').filter(Boolean), repoRules, hubProject, hubGlobal });
-          return runOcrReview({ ...rules, repoDir, scratchDir: sandbox.rootDir, baseRef, headRef, blockingSeverities: input.blocking_severities,
-            signal, secrets, llmConfig: { apiKey: config.ocrApiKey || config.agentApiKey, model: config.agentModel || undefined, baseUrl: config.agentBaseUrl } });
+          return reviewGitRange(config, gitlab, target.path_with_namespace, sandbox, repoDir, baseRef, headRef, signal, input.blocking_severities);
         } catch (error) {
           return { status: 'ERROR', findings: [], blockingFindings: [], error: logError('mr-ocr', error, secrets) };
         }

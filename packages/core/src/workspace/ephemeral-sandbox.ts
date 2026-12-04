@@ -93,7 +93,7 @@ export function git(args: string[], cwd: string, home: string, input = '', auth?
       signal?.removeEventListener('abort', onAbort);
       if (aborted !== undefined) reject(aborted);
       else if (code === 0) resolve(Buffer.concat(chunks).toString());
-      else reject(Error('git ' + args[0] + ' failed: ' + redactGitUrl(stderr)));
+      else reject(Object.assign(Error('git ' + args[0] + ' failed: ' + redactGitUrl(stderr)), { exitCode: code }));
     });
     child.stdin.on('error', () => {});
     child.stdin.end(input);
@@ -200,13 +200,13 @@ export class EphemeralSandbox {
       workspaceRoot: path.join(rootDir, 'workspace'),
     };
   }
-  async prepareTurnSandbox(session: IssueSessionRow, paths?: TurnSandbox): Promise<TurnSandbox> {
+  async prepareTurnSandbox(session: IssueSessionRow, paths?: TurnSandbox, restoreWorktrees = true): Promise<TurnSandbox> {
     const s = paths ?? await this.turnPaths();
     await fs.mkdir(s.rootDir, { mode: 0o700 });
     try {
       await fs.mkdir(path.join(s.agentHome, '.agent', 'plans'), { recursive: true, mode: 0o700 });
       await fs.mkdir(path.join(s.workspaceRoot, 'projects'), { recursive: true });
-      const trees = await this.repo.listActiveWorktrees(session.id);
+      const trees = restoreWorktrees ? await this.repo.listActiveWorktrees(session.id) : [];
       const hydration = trees.map(tree => this.restoreTree(s, tree));
       if (session.sessionKind === 'issue') hydration.push(this.copyHub(s, session.hubProjectId));
       else if (this.config.gitlabHubProjectId > 0) hydration.push(this.copyHub(s, this.config.gitlabHubProjectId));

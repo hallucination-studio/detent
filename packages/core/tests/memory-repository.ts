@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import {
   validateSequence,
+  eventSourceKey,
   type InboxInput,
   type ReopenNote,
   newWatchRows,
@@ -21,6 +22,7 @@ import type {
   ApprovalRequestRow,
   ApprovalType,
   IssueSessionRow,
+  NormalizedGitLabEvent,
   SessionKind,
   SessionInboxRow,
   SessionMergeRequestRow,
@@ -31,6 +33,85 @@ import type {
 } from '../src/types.js';
 
 export class InMemoryDetentRepository implements DetentRepository {
+  private pushes = new Map<string, { event: NormalizedGitLabEvent; received: Date; due: Date | null }>();
+  async receivePush(event: NormalizedGitLabEvent) {
+    if (this.pushes.has(event.eventId)) return false;
+    const now = new Date();
+    this.pushes.set(event.eventId, { event: structuredClone({ ...event, raw: {} }), received: now, due: now });
+    return true;
+  }
+  async listDuePushes() {
+    return [...this.pushes.values()].flatMap(p => p.due && +p.due <= Date.now() ? [{ event: structuredClone(p.event), due: p.due }] : [])
+      .sort((a,b) => +a.due - +b.due).slice(0, 50);
+  }
+  async claimPush(id: string, until: Date, previous?: Date) {
+    const p = this.pushes.get(id);
+    if (!p?.due || (previous ? +p.due !== +previous || +previous <= Date.now() : +p.due > Date.now())) return false;
+    p.due = until;
+    return true;
+  }
+  async finishPush(id: string, until: Date) {
+    const p = this.pushes.get(id);
+    if (p?.due && +p.due === +until && +until > Date.now()) p.due = null;
+  }
+  async hasPendingPush(id: string) {
+    return this.inbox.some(i => i.sessionId === id && i.status === 'PENDING' && i.sourceKind === 'push') ||
+      [...this.pushes.values()].some(p => p.due && eventSourceKey(p.event, 'branch::promote') === this.sessions.get(id)?.sourceKey);
+  }
+  async deferPromotion(id: string, expected: Date | null, next: Date | null) {
+    const s = this.sessions.get(id)!;
+    if (Number(s.promotionDueAt ?? null) !== Number(expected)) return false;
+    s.promotionDueAt = next;
+    return true;
+  }
+  async completePromotionBatch(id: string, owner: string) {
+    const s = this.sessions.get(id)!;
+    if (await this.hasPendingPush(id)) return false;
+    if (s.lockedByPod !== owner || Number(s.lockExpiresAt) <= Date.now() || this.inbox.some(i => i.sessionId === id && i.status === 'PENDING')) return false;
+    Object.assign(s, { status: 'DONE', promotionDueAt: new Date() });
+    return true;
+  }
+  async listDuePromotions() {
+    return structuredClone([...this.sessions.values()].filter(s => s.promotionDueAt && +s.promotionDueAt <= Date.now() &&
+      (!s.lockedByPod || Number(s.lockExpiresAt) <= Date.now()))
+      .sort((a,b) => Number(a.promotionDueAt) - Number(b.promotionDueAt)).slice(0, 50));
+  }
+  async previousPromotionTip(sourceKey: string, target: string) {
+    const previous = [...this.sessions.values()].filter(s => s.sourceKey === sourceKey && s.status === 'DONE' &&
+      s.promotionBatch?.target === target && s.promotionBatch.lastTip).sort((a,b) => b.hubIssueIid-a.hubIssueIid)[0];
+    return previous && { iid: previous.hubIssueIid, tip: previous.promotionBatch!.lastTip! };
+  }
+  async promotionCoverage(sourceKey: string, target: string, afterIid: number) {
+    const covered = new Set<string>();
+    for (const mr of this.mrs.values()) {
+      const s = this.sessions.get(mr.sessionId);
+      if (!mr.promotion || mr.targetBranch !== target || s?.sourceKey !== sourceKey || s.hubIssueIid <= afterIid) continue;
+      for (const original of mr.promotion.originals) covered.add(original.sha);
+      if (mr.promotion.maintenanceSha) covered.add(mr.promotion.maintenanceSha);
+    }
+    return covered;
+  }
+  async legacyPromotionMrs(key: string, project: number, target: string) {
+    return structuredClone([...this.mrs.values()].filter(r => !r.promotion && r.targetProjectId === project &&
+      r.targetBranch === target && r.sourceBranch.startsWith('detent/promote/') && this.sessions.get(r.sessionId)?.sourceKey === key));
+  }
+  async enqueuePromotion(input: InboxInput, batch: NonNullable<IssueSessionRow['promotionBatch']>, seconds: number, claimUntil?: Date) {
+    const s = this.sessions.get(input.sessionId)!;
+    if (s.status === 'DONE') return 'closed' as const;
+    const push = this.pushes.get(input.eventId);
+    if (claimUntil && (!push?.due || +push.due !== +claimUntil || +claimUntil <= Date.now())) throw Error('推送入箱租约已失效');
+    if (!await this.enqueueSessionInbox(input)) return 'duplicate' as const;
+    if (push) {
+      push.due = null;
+      this.inbox.find(i => i.sessionId === s.id && i.eventId === input.eventId)!.createdAt = push.received;
+    }
+    s.promotionBatch ??= structuredClone(batch);
+    s.recoveryAttempts = 0;
+    const first = this.inbox.filter(i => i.sessionId === s.id && i.status === 'PENDING' && i.sourceKind === 'push')
+      .reduce((first, item) => Math.min(first, +item.createdAt), Infinity);
+    s.promotionDueAt = new Date(Math.min(Date.now() + seconds * 1000, first + Math.min(seconds * 3, 300) * 1000));
+    return 'queued' as const;
+  }
   private stops = new Map<string, string>();
   async requestStop(id: string, owner: string) {
     const session = this.sessions.get(id);
@@ -107,12 +188,15 @@ export class InMemoryDetentRepository implements DetentRepository {
     const rows = [...this.sessions.values()].filter(s => s.sourceKey === sourceKey && s.sessionKind === 'issue' && s.status !== 'DONE');
     return structuredClone(rows.sort((a,b) => +b.createdAt - +a.createdAt || b.hubIssueIid - a.hubIssueIid)[0] ?? null);
   }
-  async getOrCreateActiveIssue(project: number, sourceKey: string, create: () => Promise<{ iid: number; title: string }>) {
+  async getOrCreateActiveIssue(project: number, sourceKey: string, create: (previousIid?: number) => Promise<{ iid: number; title: string }>, eventId?: string) {
+    const seen = eventId && this.inbox.find(i => i.eventId === eventId && this.sessions.get(i.sessionId)?.sourceKey === sourceKey);
+    if (seen) return structuredClone(this.sessions.get(seen.sessionId)!);
     const existing = await this.findActiveIssueBySourceKey(sourceKey);
     if (existing) return existing;
     const pending = this.creatingIssues.get(sourceKey);
     if (pending) return pending;
-    const issue = create().then(row => this.getOrCreateSession(project, row.iid, row.title, sourceKey))
+    const previous = [...this.sessions.values()].filter(s => s.sourceKey === sourceKey).sort((a,b) => b.hubIssueIid - a.hubIssueIid)[0];
+    const issue = create(previous?.hubIssueIid).then(row => this.getOrCreateSession(project, row.iid, row.title, sourceKey))
       .finally(() => this.creatingIssues.delete(sourceKey));
     this.creatingIssues.set(sourceKey, issue);
     return issue;
@@ -166,7 +250,7 @@ export class InMemoryDetentRepository implements DetentRepository {
     );
   }
   async updateSessionState(id: string, state: State) {
-    Object.assign(this.sessions.get(id)!, state, { updatedAt: new Date() });
+    Object.assign(this.sessions.get(id)!, structuredClone(state), { updatedAt: new Date() });
     if (state.status === 'DONE') {
       for (const row of this.inbox) if (row.sessionId === id && row.status === 'PENDING') row.status = 'EXPIRED';
     }
@@ -327,11 +411,11 @@ export class InMemoryDetentRepository implements DetentRepository {
     await this.updateSessionState(sessionId, { status: 'FAILED' });
   }
   async listExpiredActiveSessions(limit = 50) {
-    return structuredClone([...this.sessions.values()].filter(s => ['PLANNING','CODING'].includes(s.status) &&
+    return structuredClone([...this.sessions.values()].filter(s => !s.promotionDueAt && ['PLANNING','CODING'].includes(s.status) &&
       s.lockExpiresAt && Number(s.lockExpiresAt) <= Date.now()).sort((a,b) => Number(a.lockExpiresAt) - Number(b.lockExpiresAt)).slice(0, limit));
   }
   async listSessionsWithPendingInbox(limit = 50) {
-    return structuredClone([...this.sessions.values()].filter(s => !['WAITING_PLAN','DONE'].includes(s.status) &&
+    return structuredClone([...this.sessions.values()].filter(s => !s.promotionDueAt && !['WAITING_PLAN','DONE'].includes(s.status) &&
       (s.status !== 'WAITING_TOOL' || (s.sessionKind === 'issue' && [...this.approvals.values()].some(a =>
         a.sessionId === s.id && a.status === 'PENDING' && a.approvalType === 'ASK_USER'))) &&
       (!s.lockedByPod || Number(s.lockExpiresAt) <= Date.now()) && this.inbox.some(i => i.sessionId === s.id && i.status === 'PENDING' &&

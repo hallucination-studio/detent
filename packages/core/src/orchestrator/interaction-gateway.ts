@@ -133,17 +133,25 @@ export class InteractionGateway {
     await this.emit({ type: 'interaction.resolved', ticket, refKey: ticket.approvalId, resolution });
   }
 
-  async notify(gitlab: NotificationClient, notification: EventNotification) {
-    const { target, projectId, issueIid, mrIid, sha, hubIssueLabel, projectPath } = notification;
+  async publishNotification<T>(notification: Pick<EventNotification, 'eventId' | 'category' | 'projectPath' | 'spec'>,
+    publish: (body: string) => Promise<T>) {
     const spec = this.cleanSpec(notification.spec);
     const body = renderNote([spec.title, spec.summary, spec.body, spec.url?.href].filter(Boolean).join('\n'), this.secrets);
-    if (target === 'resource' && projectId && mrIid) await gitlab.createMergeRequestNote(projectId, mrIid, body);
-    else if (target === 'resource' && projectId && issueIid) await gitlab.createIssueNote(projectId, issueIid, body);
-    else if (target !== 'hub_issue' && projectId && sha) await gitlab.createCommitComment(projectId, sha, body);
-    else if (projectId === this.config.gitlabHubProjectId && issueIid) await gitlab.createIssueNote(projectId, issueIid, body);
-    else await gitlab.createIssue(this.config.gitlabHubProjectId, { title: spec.title.slice(0, 255), description: body, labels: hubIssueLabel ? [hubIssueLabel] : [] });
+    const result = await publish(body);
     await this.emit({ type: 'notification.published', eventId: notification.eventId, category: notification.category,
-      projectPath, spec });
+      projectPath: notification.projectPath, spec });
+    return result;
+  }
+
+  async notify(gitlab: NotificationClient, notification: EventNotification, ...signals: [signal?: AbortSignal]) {
+    const { target, projectId, issueIid, mrIid, sha, hubIssueLabel, spec } = notification;
+    await this.publishNotification(notification, async body => {
+      if (target === 'resource' && projectId && mrIid) await gitlab.createMergeRequestNote(projectId, mrIid, body, ...signals);
+      else if (target === 'resource' && projectId && issueIid) await gitlab.createIssueNote(projectId, issueIid, body, ...signals);
+      else if (target !== 'hub_issue' && projectId && sha) await gitlab.createCommitComment(projectId, sha, body, ...signals);
+      else if (projectId === this.config.gitlabHubProjectId && issueIid) await gitlab.createIssueNote(projectId, issueIid, body, ...signals);
+      else await gitlab.createIssue(this.config.gitlabHubProjectId, { title: spec.title.slice(0, 255), description: body, labels: hubIssueLabel ? [hubIssueLabel] : [] }, ...signals);
+    });
   }
 
   async dispatchInteraction(action: InteractionAction) {

@@ -12,9 +12,10 @@ import { loadMcpCapabilitiesFile, resolveMcpCapabilities } from './extensions/mc
 import { MergeRequestOrchestrator } from './orchestrator/mr-orchestrator.js';
 import { InteractionGateway } from './orchestrator/interaction-gateway.js';
 import { WatchEngine } from './orchestrator/watch-engine.js';
+import { PromotionController } from './orchestrator/promotion-controller.js';
 import { Watchdog } from './orchestrator/watchdog.js';
 import { createDecisionClient } from './decision/jev-client.js';
-import { matchHubEvent, runHubEvent } from './router/event-policy.js';
+import { matchHubEvent, matchPush, runHubEvent } from './router/event-policy.js';
 import { normalizeHubValue } from './workflows/hub-frontmatter.js';
 
 export function createDetentApp(config: AppConfig, extensions: DetentExtensions = {}): FastifyInstance {
@@ -38,10 +39,12 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
     watchEngine, gateway, (mr, speaker) => mrs.handleMrCreated(mr, speaker));
   const report = (error: unknown) =>
     console.error(redactGitUrl(error instanceof Error ? error.message : String(error), configuredSecrets(config)));
-  const mrs = new MergeRequestOrchestrator(config, repo, client, runner, { decision, gateway, watchEngine,
+  const promotion = new PromotionController(config, repo, client, runner, gateway, decision);
+  const mrs: MergeRequestOrchestrator = new MergeRequestOrchestrator(config, repo, client, runner, { decision, gateway, watchEngine, promotion,
     runHubEvent: (event, body, label, options) => runHubEvent(client, config, event, body, orchestrator, label, options) });
-  const watchdog = new Watchdog(orchestrator, report, mrs, watchEngine);
   const queue = new WebhookQueue((event, id) => dispatchWebhook(orchestrator, event, id, mrs), report);
+  const watchdog = new Watchdog(orchestrator, report, mrs, watchEngine, promotion, (event, due) =>
+    queue.submit(event.eventId + ':push:' + due.getTime(), matchPush(client, config, event, promotion, decision)));
   const app = createWebhookApp(
     config, client, async (id, event) => {
       // An existing Issue can receive steering or interrupts while its first webhook still runs.
@@ -51,8 +54,15 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
     },
     extensions.matchWebhookEvent,
     // The CI worker evaluates failed pipelines with live MR context.
-    event => event.kind === 'pipeline' && event.status === 'failed' ? null : matchHubEvent(client, config, event, decision),
-    watchEngine,
+    async event => {
+      if (event.kind === 'push') {
+        if (!await repo.receivePush(event)) return null;
+        return matchPush(client, config, event, promotion, decision);
+      }
+      if (event.kind === 'pipeline' && event.status === 'failed') return null;
+      return matchHubEvent(client, config, event, decision);
+    },
+    { handleNormalizedEvent: async event => { await Promise.all([watchEngine.handleNormalizedEvent(event), promotion.event(event)]); } },
   );
   let stopExtension: void | (() => void | Promise<void>);
   let stopInteraction: typeof stopExtension;
@@ -102,6 +112,7 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
       await Promise.allSettled([stopped, queue.drain(), gateway.drain()]);
       await orchestrator.drain();
       await mrs.drain();
+      await promotion.drain();
       const results = await Promise.allSettled([
         Promise.resolve().then(() => stopExtension?.()),
         Promise.resolve().then(() => stopInteraction?.()),

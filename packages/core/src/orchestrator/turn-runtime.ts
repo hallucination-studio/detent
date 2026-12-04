@@ -258,7 +258,7 @@ export class TurnRuntime {
       if (decision.status === 'APPROVED' && decision.approvalType === 'TOOL_USE') {
         if (isNativeTool(decision.toolName)) {
           const grant = { name: decision.toolName, input: decision.toolInput };
-          await run(s, active, `请执行本轮已批准的 SDK 操作 ${grant.name}。参数：${JSON.stringify(grant.input)}。\n${comment ?? ''}`, grant);
+          await run(s, active, `请执行本轮已批准的 SDK 操作 ${grant.name}。参数：${JSON.stringify(grant.input)}。若沙箱仍拦截该操作，请改用受支持的扩展工具或只读方式，禁止重复或改写受限命令重试。\n${comment ?? ''}`, grant);
         } else await direct(s, active, decision);
       } else {
         const next = status === 'APPROVED' ? '请依据用户的回答继续处理。'

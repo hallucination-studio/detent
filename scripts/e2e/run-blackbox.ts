@@ -233,7 +233,9 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
   }
   try {
     console.log(test.id + '  ' + gl.groupPath);
-    if (parallel) {
+    // A parked promotion intentionally remains recoverable after its Pod stops.
+    // Isolate it from the next case's Watchdog even when cases run sequentially.
+    if (parallel || promote) {
       const db = await createConnection(stack.mysql);
       cleanup.push(() => db.end());
       const name = 'detent-e2e-' + randomBytes(16).toString('hex');

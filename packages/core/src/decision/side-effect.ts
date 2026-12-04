@@ -1,8 +1,11 @@
 import type { DecisionClient } from './jev-client.js';
+import type { AppConfig } from '../config.js';
 
-export async function safeToAutoApprove(client: DecisionClient, tool: string, input: Record<string, unknown>, timeoutMs: number, description?: string) {
+export async function safeToAutoApprove(client: DecisionClient, tool: string, input: Record<string, unknown>,
+  config: Pick<AppConfig, 'jevTimeoutMs' | 'sandboxIsolation'>, description?: string) {
   const response = client.decide({ tool, description, input, ...(tool === 'Bash' && {
-    sandbox: 'Isolated ephemeral turn workspace; .git, Hub governance files, and host secrets are read-only or unavailable (not a production host).',
+    sandbox: config.sandboxIsolation === 'none' ? 'Local single-turn workspace. OS-level Bash isolation is disabled. Do not assume filesystem write protection or secret isolation.' :
+      'Local isolated single-turn workspace, not a remote host; .git, Hub governance files, and host secrets are read-only or unavailable (not a production host).',
   }) }, {
     risk_class: { type: 'choice', criteria: {
       safe_reversible: tool === 'Bash' ? 'Read-only local inspection or a narrowly scoped, readily reversible change.' :
@@ -20,7 +23,7 @@ export async function safeToAutoApprove(client: DecisionClient, tool: string, in
   let timer: NodeJS.Timeout | undefined;
   try {
     const { risk_class, safe_to_auto_approve, impact } = await Promise.race([response, new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(Error('Jev approval timed out')), timeoutMs);
+      timer = setTimeout(() => reject(Error('Jev approval timed out')), config.jevTimeoutMs);
     })]);
     return risk_class?.type === 'choice' && risk_class.choice === 'safe_reversible' &&
       safe_to_auto_approve?.type === 'noul' && safe_to_auto_approve.noul >= client.threshold && safe_to_auto_approve.noul <= 1 &&

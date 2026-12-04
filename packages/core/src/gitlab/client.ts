@@ -1,3 +1,4 @@
+import { matchesProject, parseHubEventPolicy } from '../router/event-policy.js';
 import { gitlabApiResource, isManagedHookWrite, manualGitLabWrite } from './api-path.js';
 import { DETENT_WEBHOOK_EVENTS } from './webhook.js';
 import { renderNote } from './note-streamer.js';
@@ -12,6 +13,7 @@ interface Project {
   http_url_to_repo: string;
   default_branch: string;
 }
+type DirectoryUser = { id: number; username: string; bot?: boolean; public_email?: string; commit_email?: string; email?: string };
 interface ProjectHook {
   id: number;
   url: string;
@@ -148,12 +150,12 @@ export class GitLabClient {
     private config: AppConfig,
     private http: typeof fetch = fetch,
   ) { this.secrets = configuredSecrets(config); }
-  private async request(path: string, method = 'GET', body?: unknown, generic = false) {
+  private async request(path: string, method = 'GET', body?: unknown, generic = false, signal?: AbortSignal) {
     const response = await this.http(this.config.gitlabBaseUrl.replace(/\/$/, '') + '/api/v4' + path, {
       method,
       headers: { 'PRIVATE-TOKEN': this.config.gitlabToken, 'Content-Type': 'application/json' },
       redirect: 'error',
-      signal: AbortSignal.timeout(30000),
+      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
       body: JSON.stringify(body),
     }).catch(error => {
       throw Error(logError('gitlab', error, this.secrets, method + ' ' + path));
@@ -184,8 +186,8 @@ export class GitLabClient {
     }
     return response;
   }
-  private async json<T>(path: string, method = 'GET', body?: object): Promise<T> {
-    return (await this.request(path, method, body)).json();
+  private async json<T>(path: string, method = 'GET', body?: object, signal?: AbortSignal): Promise<T> {
+    return (await this.request(path, method, body, false, signal)).json();
   }
   async apiScope(method: string, path: string, body: unknown, actors: readonly (number | null)[], executing: boolean, hub: number) {
     const resource = decodeURI(gitlabApiResource(path, body).split('?')[0]).replace(/\.json$/, '');
@@ -282,8 +284,14 @@ export class GitLabClient {
     return this.json<GitLabUser>('/user');
   }
   async findHumanUser(username: string) {
-    const users = await this.json<{ id: number; username: string; bot?: boolean }[]>('/users?humans=true&active=true&username=' + encodeURIComponent(username));
+    const users = await this.json<DirectoryUser[]>('/users?humans=true&active=true&username=' + encodeURIComponent(username));
     return users.find(user => user.username.toLowerCase() === username.toLowerCase());
+  }
+  async commitUsername(email: string) {
+    const users = await this.json<DirectoryUser[]>('/users?humans=true&active=true&search=' + encodeURIComponent(email));
+    const found = users.filter(u => !u.bot && !this.isBotUser(u.id, u.username) &&
+      [u.email, u.public_email, u.commit_email].some(value => value?.toLowerCase() === email.toLowerCase()));
+    return found.length === 1 ? found[0].username : undefined;
   }
   async initBotIdentity() {
     this.identity = await this.getBotUser();
@@ -318,8 +326,8 @@ export class GitLabClient {
     const notes = await this.json<IssueNote[]>(this.notes(project, iid) + '?' + query);
     return notes.slice(0, perPage).reverse();
   }
-  createIssueNote(p: number, i: number, body: string) {
-    return this.createNote(this.notes(p, i), body);
+  createIssueNote(p: number, i: number, body: string, signal?: AbortSignal) {
+    return this.createNote(this.notes(p, i), body, signal);
   }
   getIssueNote(p: number, i: number, noteId: number) {
     return this.json<IssueNote>(this.notes(p, i) + '/' + noteId);
@@ -381,6 +389,35 @@ export class GitLabClient {
     return hooks.map(h => ({ id: h.id, url: h.url, ...Object.fromEntries(Object.entries(h)
       .filter(([key, value]) => key.endsWith('_events') && typeof value === 'boolean')) }));
   }
+  async inspectProject(ref: string | number, actors: readonly (number | null)[]) {
+    const project = await this.getProject(ref);
+    const { id, default_branch, path_with_namespace } = project;
+    const hub = this.config.gitlabHubProjectId;
+    const branch = this.config.gitlabHubDefaultBranch;
+    const bot = this.getBotIdentity();
+    if (!bot) throw Error('GitLab Bot 身份未就绪');
+    if (!actors.length || actors.includes(null)) throw Error('请由已验证身份的项目成员发起盘点');
+    const [levels] = await Promise.all([Promise.all([...new Set(actors)].map(actor => this.getProjectMemberAccess(id, actor!))),
+      this.apiScope('GET', '/api/v4/projects/' + hub + '/repository/files', undefined, actors, false, hub)]);
+    if (levels.some(level => (level ?? 0) < Math.max(20, this.config.gitlabMinAccessLevel))) throw Error('发言人缺少目标项目的接入盘点权限');
+    const canReadHooks = levels.every(level => (level ?? 0) >= 40);
+    const [access, branches, hooks, ci, ocr, events, conventions] = await Promise.all([
+      this.getProjectMemberAccess(id, bot.id),
+      this.pages<{ name: string; protected: boolean }>(this.project(id) + '/repository/branches'),
+      canReadHooks ? this.listProjectHooks(id).catch(error => {
+        if (error instanceof GitLabError && error.status === 403) return null;
+        throw error;
+      }) : null, this.getRepositoryFile(id, '.gitlab-ci.yml', default_branch),
+      this.getRepositoryFile(id, '.opencodereview/rule.json', default_branch),
+      this.getRepositoryFile(hub, 'events.json', branch), this.getRepositoryFile(hub, 'projects/' + path_with_namespace + '.md', branch),
+    ]);
+    const policy = parseHubEventPolicy(events);
+    return { id, project: path_with_namespace, defaultBranch: default_branch, bot: bot.username, accessLevel: access ?? 0,
+      branches: branches.map(({ name, protected: protectedBranch }) => ({ name, protected: protectedBranch })),
+      hooks: hooks?.filter(h => h.url === this.config.detentPublicUrl + '/webhooks/gitlab') ?? null,
+      hasCI: ci !== null, hasOcrRules: ocr !== null,
+      rules: policy.configured.filter(r => matchesProject(r.project, { id, path: path_with_namespace })), conventions };
+  }
   listProjects(search = '') {
     return this.pages<Project>('/projects', { membership: 'true', search });
   }
@@ -406,8 +443,15 @@ export class GitLabClient {
     const path = this.project(project) + '/repository/commits/' + encodeURIComponent(sha);
     return onNotFound(this.json<{ id: string; title: string }>(path), null);
   }
-  listPipelinesBySha(project: number, sha: string) {
-    return this.json<Pipeline[]>(this.project(project) + '/pipelines?sha=' + encodeURIComponent(sha));
+  async hasBotPush(project: number, branch: string, sha: string, committedAt: number) {
+    const day = (offset: number) => new Date((committedAt + offset * 86400) * 1000).toISOString().slice(0, 10);
+    const events = await this.pages<{ author_id: number; push_data?: { commit_to: string; ref: string } }>(
+      this.project(project) + '/events', { action: 'pushed', after: day(-1), before: day(1) });
+    return events.some(e => this.isBotUser(e.author_id) && e.push_data?.ref === branch && e.push_data.commit_to === sha);
+  }
+  listPipelinesBySha(project: number, sha: string, ref?: string) {
+    const params = new URLSearchParams({ sha, ...(ref ? { ref, order_by: 'id', sort: 'desc' } : {}) });
+    return this.json<Pipeline[]>(this.project(project) + '/pipelines?' + params);
   }
   createTag(project: number, input: { tag_name: string; ref: string; message?: string }) {
     return this.json<Tag>(this.project(project) + '/repository/tags', 'POST', {
@@ -428,6 +472,7 @@ export class GitLabClient {
       description: string | null; draft?: boolean; source_project_id: number; target_project_id: number;
       sha?: string; merge_user?: GitLabUser; author?: GitLabUser; assignees?: GitLabUser[]; has_conflicts?: boolean;
       labels?: string[]; merge_status?: string; merge_commit_sha?: string | null; squash_commit_sha?: string | null;
+      diff_refs?: { base_sha: string; head_sha: string } | null;
       detailed_merge_status?: string; head_pipeline?: Pipeline | null; changes_count?: string;
     }>(this.mrPath(project, mrIid));
   }
@@ -449,11 +494,11 @@ export class GitLabClient {
   }
   async mergeMergeRequest(project: number, mrIid: number, options: string | {
     sha: string; squash?: boolean; should_remove_source_branch?: boolean; squash_commit_message?: string;
-  }) {
+  }, signal?: AbortSignal) {
     const body = typeof options === 'string' ? { sha: options } : { ...options,
       squash_commit_message: options.squash_commit_message && redactGitUrl(options.squash_commit_message, this.secrets) };
     try {
-      return await this.json<{ state: string; merge_commit_sha: string | null; squash_commit_sha?: string | null; sha: string }>(this.mrPath(project, mrIid) + '/merge', 'PUT', body);
+      return await this.json<{ state: string; merge_commit_sha: string | null; squash_commit_sha?: string | null; sha: string }>(this.mrPath(project, mrIid) + '/merge', 'PUT', body, signal);
     } catch (error) {
       if (error instanceof GitLabError && [403, 405].includes(error.status))
         throw Error('GitLab 未允许本次合并，请检查合并条件和 Bot 的合并权限，或由负责人人工合并。', { cause: error });
@@ -480,14 +525,14 @@ export class GitLabClient {
   private discussionNotes(project: number, mrIid: number, discussionId: string) {
     return this.mrPath(project, mrIid) + '/discussions/' + encodeURIComponent(discussionId) + '/notes';
   }
-  private createNote(path: string, body: string) {
-    return this.json<{ id: number }>(path, 'POST', { body: renderNote(body, this.secrets) });
+  private createNote(path: string, body: string, signal?: AbortSignal) {
+    return this.json<{ id: number }>(path, 'POST', { body: renderNote(body, this.secrets) }, signal);
   }
   private async updateNote(path: string, noteId: number, body: string) {
     await this.request(path + '/' + noteId, 'PUT', { body: renderNote(body, this.secrets) });
   }
-  createMergeRequestNote(project: number, mrIid: number, body: string) {
-    return this.createNote(this.mrPath(project, mrIid) + '/notes', body);
+  createMergeRequestNote(project: number, mrIid: number, body: string, signal?: AbortSignal) {
+    return this.createNote(this.mrPath(project, mrIid) + '/notes', body, signal);
   }
   getMergeRequestNote(project: number, mrIid: number, noteId: number) {
     return this.json<MergeRequestNote>(this.mrPath(project, mrIid) + '/notes/' + noteId);
@@ -501,19 +546,30 @@ export class GitLabClient {
   updateMergeRequestDiscussionNote(project: number, mrIid: number, discussionId: string, noteId: number, body: string) {
     return this.updateNote(this.discussionNotes(project, mrIid, discussionId), noteId, body);
   }
-  async createCommitComment(project: number, sha: string, note: string) {
+  async createCommitComment(project: number, sha: string, note: string, signal?: AbortSignal) {
     await this.request(this.project(project) + '/repository/commits/' + encodeURIComponent(sha) + '/comments',
-      'POST', { note: renderNote(note, this.secrets) });
+      'POST', { note: renderNote(note, this.secrets) }, false, signal);
   }
-  createIssue(project: number, input: { title: string; description: string; labels?: readonly string[]; assignee_ids?: number[] }) {
+  async promotionBoard(project: number, key: string, title: string, description: string, previousIid = 0, signal?: AbortSignal) {
+    const bot = this.getBotIdentity();
+    if (!bot) throw Error('Bot 身份未就绪');
+    const marker = '<!-- detent-promotion:' + key + ' -->';
+    const open = await this.pages<Issue>(this.project(project) + '/issues', {
+      state: 'opened', scope: 'all', labels: 'branch::promote', assignee_id: String(bot.id), search: marker, in: 'description',
+    });
+    const existing = open.find(i => i.iid > previousIid && i.author?.id === bot.id && i.description?.includes(marker));
+    return existing ?? this.createIssue(project, { title, description: description + '\n\n' + marker,
+      labels: ['branch::promote'], assignee_ids: [bot.id] }, signal);
+  }
+  createIssue(project: number, input: { title: string; description: string; labels?: readonly string[]; assignee_ids?: number[] }, signal?: AbortSignal) {
     return this.json<Issue & { web_url: string }>(this.project(project) + '/issues', 'POST', {
       title: renderNote(input.title, this.secrets), description: renderNote(input.description, this.secrets),
       labels: input.labels?.join(','), assignee_ids: input.assignee_ids,
-    });
+    }, signal);
   }
   async createMergeRequest(
     p: number,
-    input: { source_branch: string; target_branch: string; title: string; description: string; assignee_ids?: number[] },
+    input: { source_branch: string; target_branch: string; title: string; description: string; assignee_ids?: number[]; labels?: string },
   ) {
     const { source_branch, target_branch, title, description } = input;
     const resource = this.project(p) + '/merge_requests';
@@ -523,7 +579,7 @@ export class GitLabClient {
         target_branch,
         title: renderNote(title, this.secrets),
         description: renderNote(description, this.secrets),
-        assignee_ids: input.assignee_ids,
+        assignee_ids: input.assignee_ids, labels: input.labels,
       });
     } catch (error) {
       // GitLab may already have created the MR before the previous turn lost its response.

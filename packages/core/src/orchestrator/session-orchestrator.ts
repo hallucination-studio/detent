@@ -13,7 +13,7 @@ import type {
   SessionStatus,
   SessionInboxRow,
 } from '../types.js';
-import { createGitLabApiTool } from '../workspace/gitlab-api-tool.js';
+import { createGitLabApiTool, createInspectProjectTool } from '../workspace/gitlab-api-tool.js';
 import { redactGitUrl, type GitLabClient } from '../gitlab/client.js';
 import type { WebhookEvent } from '../gitlab/webhook.js';
 import { escapeTableCell, formatUserError, renderNote, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
@@ -40,7 +40,7 @@ type Client = WorkspaceGitLab &
   Pick<
     GitLabClient,
     'createIssueNote' | 'updateIssueNote' | 'syncIssueStatusLabel' | 'getIssue' | 'hasApprovalPermission'
-  > & Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'closeIssue' | 'getIssueNote' | 'apiScope' | 'api' | 'isBotUser' | 'listProjectApprovers'>>;
+  > & Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'closeIssue' | 'getIssueNote' | 'apiScope' | 'api' | 'isBotUser' | 'listProjectApprovers' | 'inspectProject'>>;
 type ApprovalTarget = Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>;
 export class SessionOrchestrator extends TurnRuntime {
   private readonly denialNotices = new Set<string>();
@@ -151,8 +151,9 @@ export class SessionOrchestrator extends TurnRuntime {
   }
   async wakeSession(candidate: IssueSessionRow, reason: 'expired' | 'inbox') {
     // The Issue runner publishes Issue approvals and may close the Issue.
-    if (candidate.sessionKind !== 'issue' || (reason === 'inbox' && this.debounce.has(candidate.id))) return;
+    if (candidate.promotionBatch || candidate.sessionKind !== 'issue' || (reason === 'inbox' && this.debounce.has(candidate.id))) return;
     await this.withLease(candidate, async (s, active) => {
+      if (s.promotionBatch) return;
       if (s.status === 'WAITING_TOOL') {
         if (reason === 'inbox') await this.answerQueuedQuestion(s, active);
         return;
@@ -170,10 +171,11 @@ export class SessionOrchestrator extends TurnRuntime {
     const issue = event.object_attributes;
     const reopening = issue.action === 'reopen';
     const previous = reopening ? await this.repo.getSessionByIssue(project, issue.iid) : null;
-    if (previous && previous.status !== 'DONE') return;
+    if (previous?.promotionBatch || previous && previous.status !== 'DONE') return;
     if (reopening && !previous && !await this.canReopen(project, issue.iid, event.user.id)) return;
     const s = previous ?? await this.repo.getOrCreateSession(project, issue.iid, issue.title);
     await this.withLease(s, async (session, active) => {
+      if (session.promotionBatch) return;
       active.speaker = event.user.username;
       active.speakerIds = [event.user.id];
       if (reopening && session.status === 'DONE') {
@@ -206,6 +208,7 @@ export class SessionOrchestrator extends TurnRuntime {
     if (project !== this.config.gitlabHubProjectId || !await this.gitlab.hasApprovalPermission(project, event.user.id)) return;
     const { iid, title, description } = event.object_attributes;
     const session = await this.repo.getOrCreateSession(project, iid, title);
+    if (session.promotionBatch) return;
     const unstarted = ['CODING', 'PLANNING'].includes(session.status) && !session.agentSessionId && !session.lockedByPod;
     if (!unstarted && session.status !== 'IDLE' && session.status !== 'FAILED') return;
     const content = ['工单已指派给你，请检查当前进度并继续处理。', ...(session.resetAt ? [] : [title, description])].filter(Boolean).join('\n');
@@ -273,6 +276,7 @@ export class SessionOrchestrator extends TurnRuntime {
     const closeTool = profile && createCloseIssueTool(profile, s.permissionMode, scheduleClose);
     const turnTools = this.watchEngine ? createWatchTools(this.watchEngine) : [];
     if (closeTool) turnTools.push(closeTool);
+    if (this.gitlab.inspectProject) turnTools.push(createInspectProjectTool(this.gitlab.inspectProject.bind(this.gitlab), () => active.speakerIds ?? []));
     if (this.gitlab.api && this.gitlab.apiScope) {
       turnTools.push(createGitLabApiTool({
         api: this.gitlab.api.bind(this.gitlab), apiScope: this.gitlab.apiScope.bind(this.gitlab),
@@ -379,6 +383,7 @@ export class SessionOrchestrator extends TurnRuntime {
   async handleUserIntent(project: number, iid: number, intent: ParsedUserIntent, eventId?: string, closedSnapshot = false) {
     if (project !== this.config.gitlabHubProjectId) return;
     const s = await this.repo.getSessionByIssue(project, iid);
+    if (s?.promotionBatch && intent.type !== 'STATUS' && intent.type !== 'HELP') return;
     if (intent.type !== 'STATUS' && (closedSnapshot || s?.status === 'DONE') && !await this.canReopen(project, iid, intent.userId)) return;
     if (intent.type === 'HELP') {
       if (!await this.gitlab.hasApprovalPermission(project, intent.userId)) return;
@@ -529,6 +534,7 @@ export class SessionOrchestrator extends TurnRuntime {
   }
 
   async voteOnApproval(s: IssueSessionRow, intent: ParsedUserIntent, question?: ApprovalRequestRow, held?: Active) {
+    if (s.promotionBatch) return false;
     const pending = question ?? (
       intent.targetNoteId !== undefined
         ? await this.repo.getApprovalByNoteId(s.id, intent.targetNoteId)
@@ -537,6 +543,7 @@ export class SessionOrchestrator extends TurnRuntime {
     const profile = await this.resolveTurnProfile(s, await this.getCapabilities(), pending);
     if (!await this.checkApprovalAuth(s, pending, intent, profile, true)) return false;
     return this.withPendingApproval(s, pending, async (session, lease) => {
+      if (session.promotionBatch) return false;
       const liveCapabilities = await this.getCapabilities();
       const tool = this.registeredTools(liveCapabilities).find(item => item.name === pending.toolName);
       const current = await this.resolveTurnProfile(session, liveCapabilities, pending);

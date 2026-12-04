@@ -138,7 +138,7 @@ export class WatchEngine {
   private async syncMr(project: number, iid: number, state: 'merged' | 'closed', sha: string | null, user?: string) {
     const { repo } = this.options;
     const rows = await repo.findMergeRequest(project, iid);
-    await Promise.all(rows.filter(mr => mr.mrState !== state).map(async mr => {
+    await Promise.all(rows.filter(mr => !mr.promotion && mr.mrState !== state).map(async mr => {
       if (state === 'closed') await repo.markMergeRequestClosed(mr.id);
       else await repo.markMergeRequestMerged(mr.id, sha, user ?? 'unknown', mr.worktreeId, mr.sessionId);
     }));

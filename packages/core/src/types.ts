@@ -1,3 +1,4 @@
+import type { Batch, Promotion } from './orchestrator/promotion-model.js';
 export type SessionStatus =
   | 'PLANNING'
   | 'WAITING_PLAN'
@@ -71,6 +72,8 @@ export interface IssueSessionRow {
   hubIssueIid: number;
   issueTitle: string;
   sourceKey: string | null;
+  promotionBatch?: Batch | null;
+  promotionDueAt?: Date | null;
   resetAt?: Date | null;
   agentSessionId: string | null;
   lastMessageSeq: number;
@@ -111,6 +114,7 @@ export interface SessionWorktreeRow {
 }
 
 export interface SessionMergeRequestRow {
+  promotion?: Promotion | null;
   id: string;
   sessionId: string;
   worktreeId: string | null;

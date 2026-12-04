@@ -20,10 +20,14 @@ export class Driver {
   constructor(readonly ctx: Context) {}
   get gl() { return this.ctx.gl; }
   private currentIssue?: number;
+  private waitingFor?: string;
 
   async issueDiagnostic(redact: (text: string) => string) {
-    const iid = this.currentIssue;
-    if (iid === undefined) return;
+    const issues = await this.gl.listIssues(this.ctx.hub);
+    const promotion = /promotion (?:Issue|MRs)/.test(this.waitingFor ?? '');
+    const batch = issues.find(i => i.labels.includes('branch::promote'));
+    const iid = promotion ? batch?.iid : this.currentIssue;
+    if (iid === undefined) return this.waitingFor && 'Waiting for ' + redact(this.waitingFor);
     const [issue, notes] = await Promise.all([this.issue(iid), this.notes(iid)]);
     const latest = notes.find(botNote);
     const excerpt = latest ? redact(latest.body).slice(0, 800) : '(no bot comment)';
@@ -32,6 +36,7 @@ export class Driver {
   }
 
   async wait<T>(what: string, probe: () => Promise<T | false | undefined>, timeout = this.ctx.timeout) {
+    this.waitingFor = what;
     const until = Date.now() + timeout;
     do {
       this.ctx.pod.check();

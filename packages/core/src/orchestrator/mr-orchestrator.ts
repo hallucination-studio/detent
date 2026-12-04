@@ -1,3 +1,4 @@
+import type { PromotionController } from './promotion-controller.js';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import type { AppConfig } from '../config.js';
@@ -29,7 +30,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
   private turns = new Set<Promise<void>>();
   constructor(config: AppConfig, repo: DetentRepository, private gitlab: Client, private runner: AgentRunner,
     private options: { decision?: DecisionClient; gateway?: InteractionGateway;
-      watchEngine?: WatchEngine;
+      watchEngine?: WatchEngine; promotion?: PromotionController;
       runHubEvent: (event: NormalizedGitLabEvent, body: string, label?: string, options?: HubEventOptions) => Promise<void> }) {
     super(config, repo, options.gateway);
   }
@@ -64,6 +65,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     const a = event.object_attributes;
     const project = a.target_project_id ?? event.project.id;
     if (!actionableMr(event, this.gitlab)) return;
+    if (this.options.promotion && (await this.repo.findMergeRequest(project, a.iid)).some(r => r.promotion)) return;
     if (a.action === 'close' || a.action === 'merge') {
       const s = await this.repo.getSessionByMr(project, a.iid);
       if (s) {
@@ -105,6 +107,16 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     const discussion = a.discussion_id ?? undefined;
     if (intent.type === 'STATUS') {
       if (s) await this.command(s, intent, discussion);
+      return;
+    }
+    if (this.options.promotion && (await this.repo.findMergeRequest(project, resource.iid)).some(r => r.promotion)) {
+      if (intent.type === 'HELP') {
+        await createMrChannel(this.gitlab, project, resource.iid, discussion).createNote('这是分支晋级 MR。发送 /status 查看进度，直接回复确认卡的选项编号可继续处理。');
+        return;
+      }
+      const card = s && await this.repo.getLatestPendingApproval(s.id);
+      if (s && card?.toolName === 'promotion' && ['PROMPT', 'APPROVE'].includes(intent.type))
+        await this.options.promotion.answer(s, intent, card);
       return;
     }
     if (resource.state !== 'opened') return;
@@ -154,6 +166,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     if (s && s.status !== 'DONE') await this.command(s, intent, event.note?.discussion_id ?? undefined);
   }
   voteOnApproval(s: IssueSessionRow, intent: ParsedUserIntent, pending: ApprovalRequestRow, discussion?: string) {
+    if (pending.toolName === 'promotion' && this.options.promotion) return this.options.promotion.answer(s, intent, pending);
     return this.withPendingApproval(s, pending, async (session, active) => {
       if (!await this.gitlab.hasApprovalPermission(session.hubProjectId, intent.userId)) return false;
       return this.applyApproval(session, pending, intent, this.channel(s), active, (session, active, prompt, grant) =>
@@ -198,9 +211,10 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     }
   }
   async wakeSession(candidate: IssueSessionRow, reason: 'inbox' | 'expired' | 'note') {
-    if (candidate.sessionKind !== 'mr') return;
+    if (candidate.sessionKind !== 'mr' || candidate.promotionDueAt) return;
     await this.withLease(candidate, async (s, active) => {
-      if (s.status === 'DONE' || s.status === 'WAITING_TOOL' || (s.status === 'WAITING_PLAN' && reason !== 'note')) return;
+      if (s.promotionDueAt || s.status === 'DONE' || s.status === 'WAITING_TOOL' || (s.status === 'WAITING_PLAN' && reason !== 'note')) return;
+      if (s.status === 'FAILED' && (await this.repo.findMergeRequest(s.hubProjectId, s.hubIssueIid)).some(r => r.promotion)) return;
       if (reason === 'expired' && !await this.recover(s, this.channel(s))) return;
       const items = await this.drainInbox(s.id, active, s.status === 'WAITING_PLAN' ? 'note' : undefined);
       if (!items.length && reason !== 'expired') return;
@@ -289,6 +303,7 @@ export class MergeRequestOrchestrator extends TurnRuntime {
     const project = event.merge_request?.target_project_id ?? event.project.id;
     const rows = event.merge_request ? await this.repo.findMergeRequest(project, event.merge_request.iid)
       : await this.repo.findMergeRequestByBranch(project, p.ref);
+    if (rows.some(row => row.promotion)) return;
     const updated = new Set<string>();
     for (const row of rows)
       if (await this.repo.updateMergeRequestPipeline(row.id, p.id, p.status)) updated.add(row.id);

@@ -89,3 +89,12 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
     },
   });
 }
+
+export function createInspectProjectTool(inspect: GitLabClient['inspectProject'], actors: () => readonly (number | null)[]) {
+  return defineExtensionTool({
+    name: 'detent_inspect_project', policy: 'readonly',
+    description: '一次盘点目标项目权限、分支保护、回调、CI、OCR 及 Hub 接入约定。',
+    schema: { project: z.union([z.string().min(1), z.number().int().positive()]) },
+    execute: ({ project }) => inspect(project, actors()),
+  });
+}

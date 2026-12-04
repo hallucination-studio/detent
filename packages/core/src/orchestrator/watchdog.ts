@@ -1,6 +1,8 @@
 import type { SessionOrchestrator } from './session-orchestrator.js';
 import { SessionBusy } from './turn-runtime.js';
+import type { PromotionController } from './promotion-controller.js';
 import type { WatchEngine } from './watch-engine.js';
+import type { NormalizedGitLabEvent } from '../types.js';
 
 export class Watchdog {
   private timer?: NodeJS.Timeout;
@@ -9,7 +11,8 @@ export class Watchdog {
   private readonly wakes = new Set<Promise<void>>();
   constructor(private sessions: Pick<SessionOrchestrator, 'config' | 'repo' | 'wakeSession'>, private report: (error: unknown) => void,
     private mrs?: Pick<SessionOrchestrator, 'wakeSession'>,
-    private watchEngine?: Pick<WatchEngine, 'reconcileDueWatches'>) {}
+    private watchEngine?: Pick<WatchEngine, 'reconcileDueWatches'>, private promotion?: PromotionController,
+    private submitPush?: (event: NormalizedGitLabEvent, due: Date) => void) {}
   start() {
     const ms = this.sessions.config.watchdogIntervalMs;
     if (!ms || this.timer) return;
@@ -35,6 +38,11 @@ export class Watchdog {
   }
   private async recoverAndWake() {
     const { repo } = this.sessions;
+    await this.promotion?.scan().catch(this.report);
+    if (this.submitPush) {
+      try { for (const { event, due } of await repo.listDuePushes()) this.submitPush(event, due); }
+      catch (error) { this.report(error); }
+    }
     for (const reason of ['expired', 'inbox'] as const) {
       const candidates = reason === 'expired' ? await repo.listExpiredActiveSessions() : await repo.listSessionsWithPendingInbox();
       for (const s of candidates) {

@@ -25,7 +25,7 @@ const project = z.object({ id, path_with_namespace: z.string().optional() });
 const issue = z.object({ iid: id, state: z.string().optional() });
 const assignee = z.union([id, user.partial()]);
 const assigneeChange = z.object({ previous: z.array(assignee), current: z.array(assignee) });
-const mrResource = issue.extend({ target_project_id: id.optional() });
+const mrResource = issue.extend({ target_project_id: id.optional(), source_branch: z.string().optional() });
 const payload = z.discriminatedUnion('object_kind', [
   z.object({
     object_kind: z.literal('merge_request'), user: user.extend({ id: id.optional() }), project,
@@ -193,7 +193,7 @@ function routesToOrchestrator(e: WebhookEvent, config: AppConfig,
       if (a.system || (a.action && a.action !== 'create')) return false;
       if (!mr) return true; // "Comment & reopen" can carry the Issue's old state.
       if (resource.state === 'closed' || resource.state === 'merged')
-        return parseNoteIntent({ noteBody: a.note, userId: e.user.id, username: e.user.username,
+        return e.merge_request?.source_branch?.startsWith('detent/promote/') === true || parseNoteIntent({ noteBody: a.note, userId: e.user.id, username: e.user.username,
           sessionStatus: 'DONE', botUsername: gitlab.getBotIdentity?.()?.username }).type === 'STATUS';
       return resource.state === 'opened';
     }
@@ -201,7 +201,7 @@ function routesToOrchestrator(e: WebhookEvent, config: AppConfig,
 }
 
 type Submit<T> = (id: string, event: WebhookEvent | T) => void | Promise<void>;
-type PolicyMatch<T> = (event: NormalizedGitLabEvent) => T | null;
+type PolicyMatch<T> = (event: NormalizedGitLabEvent) => T | null | Promise<T | null>;
 
 export function createWebhookApp<T extends MatchedWebhook = never>(config: AppConfig, gitlab: WebhookIdentity, submit: Submit<T>,
   matchWebhookEvent?: (event: ExtensionWebhookEvent) => T | null, matchPolicy?: PolicyMatch<T>): FastifyInstance;
@@ -246,7 +246,7 @@ export function createWebhookApp(config: AppConfig, gitlab: WebhookIdentity, sub
         await submit(eventId + ':ext', ext);
         accepted = true;
       }
-      const policy = ext ? null : matchPolicy?.(normalized);
+      const policy = ext ? null : await matchPolicy?.(normalized);
       if (policy) {
         await submit(eventId + ':policy', policy);
         accepted = true;

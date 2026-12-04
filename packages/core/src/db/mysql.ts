@@ -31,7 +31,7 @@ export async function initMySqlSchema(pool: Pool) {
       status VARCHAR(32) NOT NULL DEFAULT 'CODING',
       permission_mode VARCHAR(32) NOT NULL DEFAULT 'default', approval_mode VARCHAR(16) NOT NULL DEFAULT 'auto', active_note_id BIGINT,
       stop_requested BOOLEAN NOT NULL DEFAULT FALSE, locked_by_pod VARCHAR(192), lock_expires_at DATETIME(3), ${timestamps}, ${controlColumns.join(', ')}, ${sessionKey})`,
-    `session_inbox (id BIGINT AUTO_INCREMENT PRIMARY KEY, ${sessionFK},
+    `session_inbox (id BIGINT AUTO_INCREMENT PRIMARY KEY, session_id CHAR(36), FOREIGN KEY (session_id) REFERENCES issue_sessions(id),
       event_id VARCHAR(64) NOT NULL, source_kind VARCHAR(32) NOT NULL,
       sender_username VARCHAR(128), sender_id BIGINT, discussion_id VARCHAR(128), content MEDIUMTEXT NOT NULL,
       status VARCHAR(16) NOT NULL DEFAULT 'PENDING', created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
@@ -89,11 +89,17 @@ export async function initMySqlSchema(pool: Pool) {
   }
   for (const [table, column, type] of [
     ['issue_sessions', 'approval_mode', "VARCHAR(16) NOT NULL DEFAULT 'auto'"],
+    ['session_merge_requests', 'promotion', 'JSON'],
+    ['issue_sessions', 'promotion_batch', 'JSON'],
+    ['issue_sessions', 'promotion_due_at', 'DATETIME(3), ADD INDEX(promotion_due_at)'],
     ['issue_sessions', 'reset_at', 'DATETIME(3)'],
     ['issue_sessions', 'source_key', 'VARCHAR(255), ADD INDEX(source_key)'],
     ['approval_requests', 'is_prod', 'BOOLEAN NOT NULL DEFAULT FALSE'],
     ['approval_requests', 'remote_tool_name', 'TEXT'],
     ['session_inbox', 'sender_id', 'BIGINT'],
+    ['session_inbox', 'push_key', 'VARCHAR(64), ADD UNIQUE INDEX(push_key)'],
+    ['session_inbox', 'route_due_at', 'DATETIME(3), ADD INDEX(route_due_at)'],
+    ['session_inbox', 'push_source_key', 'VARCHAR(255), ADD INDEX(push_source_key,route_due_at)'],
   ]) {
     const [existing] = await pool.query<RowDataPacket[]>('SHOW COLUMNS FROM ?? WHERE Field=?', [table, column]);
     if (existing.length) continue;
@@ -104,6 +110,8 @@ export async function initMySqlSchema(pool: Pool) {
       if ((error as { code?: string }).code !== 'ER_DUP_FIELDNAME') throw error;
     }
   }
+  const [inboxSession] = await pool.query<RowDataPacket[]>("SHOW COLUMNS FROM session_inbox WHERE Field='session_id'");
+  if (inboxSession[0]?.Null === 'NO') await pool.query('ALTER TABLE session_inbox MODIFY session_id CHAR(36) NULL');
   // The legacy unnamed unique key takes its first column's name in MySQL.
   const [legacy] = await pool.query<RowDataPacket[]>("SHOW INDEX FROM issue_sessions WHERE Key_name='hub_project_id'");
   if (legacy.length) {

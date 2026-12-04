@@ -57,6 +57,7 @@ type GateContext = ({ channel: GateChannel } |
   checkpoint: () => Promise<void>;
   controller: AbortController;
   nativeGrant?: NativeToolGrant;
+  interactive?: boolean;
   getProject?: GitLabClient['getProject'];
   extensionTools?: readonly AnyDetentExtensionTool[];
   capabilities?: readonly DetentCapabilityPack[];
@@ -332,7 +333,7 @@ export class PermissionGate {
       const server = this.externalMcpServers.find(server => name.startsWith(server.name + '__'));
       try {
         if (!await this.mayWrite(name, input, extension, server)) return;
-        if (mode === 'auto' && !await safeToAutoApprove(decisionClient!, name, input, this.ctx.config.jevTimeoutMs, extension?.description)) return;
+        if (mode === 'auto' && !await safeToAutoApprove(decisionClient!, name, input, this.ctx.config, extension?.description)) return;
       } catch (error) {
         logError('auto-approval', error, this.secrets);
         return;
@@ -344,7 +345,16 @@ export class PermissionGate {
       return { behavior: 'allow', updatedInput: input, approvalId, autoApproved: true };
     });
   }
+  consumeNativeGrant(name: string, input: Input) {
+    const grant = this.ctx.nativeGrant;
+    if (!isNativeTool(name) || grant?.name !== name) return false;
+    const comparable = (args: Input) => name === 'Bash' ? { ...args, description: undefined } : args;
+    if (!isDeepStrictEqual(comparable(this.approvalInput(name, input)), comparable(grant.input))) return false;
+    this.ctx.nativeGrant = undefined;
+    return true;
+  }
   requestApproval(name: string, input: Input, promptHint?: PermissionPromptHint, remoteToolName?: string) {
+    if (this.ctx.interactive === false) return Promise.resolve(deny('此后台步骤不申请工具审批，请依据已有证据完成工作。'));
     return this.serialize(() => this.humanDecision(name, input, promptHint, remoteToolName));
   }
   private async humanDecision(name: string, input: Input, promptHint?: PermissionPromptHint, remoteToolName?: string): Promise<GateResult> {
@@ -378,15 +388,7 @@ export class PermissionGate {
         typeof q?.question === 'string' ? [[q.question, grant.answer]] : []));
       return { behavior: 'allow', updatedInput: { ...input, answers } };
     }
-    if (grant?.name === name && isNativeTool(name)) {
-      const actual = this.approvalInput(name, input);
-      // Bash descriptions are presentation text. Every execution option remains bound to the grant.
-      if (isDeepStrictEqual(name === 'Bash' ? { ...actual, description: undefined } : actual,
-          name === 'Bash' ? { ...grant.input, description: undefined } : grant.input)) {
-        this.ctx.nativeGrant = undefined;
-        return { behavior: 'allow', updatedInput: input };
-      }
-    }
+    if (this.consumeNativeGrant(name, input)) return { behavior: 'allow', updatedInput: input };
     await this.ctx.checkpoint();
     const type = name === 'AskUserQuestion' ? 'ASK_USER' : 'TOOL_USE';
     const isProd = !!this.productionTier(extension, server) || targetsProduction(input);

@@ -8,19 +8,18 @@ import type { AppConfig } from '../config.js';
 import { eventSourceKey, type DetentRepository, type PushClaim } from '../db/repository.js';
 import type { DecisionClient } from '../decision/jev-client.js';
 import { isTerminalPipeline, type GitLabClient, type LiveMr } from '../gitlab/client.js';
-import { logError, redactGitUrl, workspacePathFilter } from '../gitlab/redact.js';
+import { logError, redactGitUrl } from '../gitlab/redact.js';
 import type { ApprovalRequestRow, IssueSessionRow, NormalizedGitLabEvent, ParsedUserIntent, SessionMergeRequestRow } from '../types.js';
 import { EphemeralSandbox } from '../workspace/ephemeral-sandbox.js';
 import { hasUnsafeMergePaths } from '../workspace/hub-paths.js';
 import { hubMarkdownMetadata } from '../workflows/hub-agents.js';
 import { loadHubUsers } from '../workflows/hub-users.js';
-import type { HubUser } from '../workflows/hub-users.js';
 import { reviewGitRange } from '../workspace/review-range.js';
 import { createIssueChannel, createMrChannel } from './channel.js';
 import type { InteractionGateway } from './interaction-gateway.js';
 import { PromotionGit } from './promotion-git.js';
 import { matchEventRule, loadHubEventPolicy } from '../router/event-policy.js';
-import { fixOutput, type Choice, queuePosition, reviewOutput, splitOutput, validateUnits,
+import { choices, committerUser, fixOutput, release, type Choice, queueDistance, queuePosition, reviewOutput, splitOutput, validateUnits,
   type Batch, type Original, type Promotion, type PromotionState, type Unit } from './promotion-model.js';
 import { SessionBusy, TurnRuntime, type Active } from './turn-runtime.js';
 
@@ -28,37 +27,8 @@ type Row = SessionMergeRequestRow & { promotion: Promotion };
 const managed = (row: SessionMergeRequestRow): row is Row => !!row.promotion;
 const finished = (r: Row) => r.promotion.state?.phase === 'SETTLED' && r.mrState === r.promotion.state.outcome;
 const branchPrefix = 'detent/promote/';
-type Context = { s: IssueSessionRow; git: PromotionGit; controller: AbortController; conventions: string; hubPath: string; projectPath: string };
-const choices = {
-  fix: ['授权 Bot 自动修复', 'Bot 将在此 MR 修改并重新验证。'],
-  develop: ['我将往 develop 补推修复', '保留当前 MR，等待你的后续提交。'],
-  waive: ['豁免误报并继续合并', '仅对这次已通过流水线的提交豁免审查发现。'],
-  wait: ['暂缓处理', '保留现场，等待人工核对。'],
-};
-function release(meta: Promotion, title: string, hubRef: string, root: string, verification = '待流水线与原生 OCR 核验') {
-  const authors = new Set(meta.originals.flatMap(c => [c.name + ' <' + c.email + '>',
-    ...Array.from(c.message.matchAll(/^Co-authored-by:[ \t]*(.+)$/gim), m => m[1].trim())]));
-  const filter = workspacePathFilter(root);
-  return {
-    description: filter(['> 💡 **晋级说明**：合并后将自动同步回开发分支；直接关闭（Close）此 MR 将在开发分支正向回退所含源提交。若仅需暂缓，请转为 Draft 或在确认卡选择「暂缓处理」。',
-      '## Summary', meta.summary, hubRef, '## Changes', meta.changes, meta.originals.map(c => '- ' + c.sha + ' · ' + c.name).join('\n'),
-      '## Impact', meta.impact, '## Verification', verification].join('\n\n')),
-    squash: filter([title, meta.summary, [...authors].map(a => 'Co-authored-by: ' + a).join('\n')].join('\n\n')),
-  };
-}
-
-function committerUser(c: Promotion['originals'][number], directory: HubUser[]) {
-  const email = c.email.toLowerCase();
-  const matches = directory.filter(u => [u.channels?.email].flat().some(contact => {
-    const address = typeof contact === 'string' ? contact : contact?.email ?? contact?.address;
-    return typeof address === 'string' && address.toLowerCase() === email;
-  }));
-  if (matches.length) return matches.length === 1 ? matches[0] : undefined;
-  const names = [c.name, /^\d+\+([^@]+)@/.exec(email)?.[1]].filter(Boolean).map(n => n!.toLowerCase());
-  const named = directory.filter(u => names.includes(u.gitlab.username.toLowerCase()) || u.display_name?.toLowerCase() === c.name.toLowerCase());
-  return named.length === 1 ? named[0] : undefined;
-}
-
+type Context = { s: IssueSessionRow; git: PromotionGit; controller: AbortController; conventions: string; hubPath: string; projectPath: string;
+  policy?: Awaited<ReturnType<typeof loadHubEventPolicy>> };
 export class PromotionController extends TurnRuntime {
   private tasks = new Set<Promise<void>>();
   private timers = new Map<string, NodeJS.Timeout>();
@@ -82,7 +52,7 @@ export class PromotionController extends TurnRuntime {
       if (s.status === 'DONE') return;
       const result = await this.repo.enqueuePromotion({ sessionId: s.id, sourceKind: 'push', eventId: event.eventId,
         content: event.summary, senderUsername: event.actor.username, senderId: event.actor.id },
-        { project, source, target, auto, trigger: { action: event.action, status: event.status } }, debounceSeconds, await claim?.renew());
+        { project, source, target, auto }, debounceSeconds, await claim?.renew());
       if (result === 'closed') continue;
       if (result === 'queued') this.schedule((await this.repo.getSession(s.id))!);
       return;
@@ -134,9 +104,9 @@ export class PromotionController extends TurnRuntime {
       .finally(() => this.tasks.delete(task));
     this.tasks.add(task);
   }
-  private pause(s: IssueSessionRow) { return this.repo.deferPromotion(s.id, s.promotionDueAt!, null); }
+  private async pause(s: IssueSessionRow) { await this.repo.deferPromotion(s.id, s.promotionDueAt!, null); }
   private async waitForAnswer(s: IssueSessionRow) {
-    if (s.status !== 'WAITING_TOOL') await this.repo.updateSessionState(s.id, { status: 'WAITING_TOOL' });
+    await this.repo.updateSessionState(s.id, { status: 'WAITING_TOOL' });
     await this.pause(s);
   }
   async scan() { for (const s of await this.repo.listDuePromotions()) this.launch(s); }
@@ -150,6 +120,9 @@ export class PromotionController extends TurnRuntime {
     const now = new Date();
     await this.repo.updateSessionState(s.id, { promotionDueAt: now });
     this.schedule({ ...s, promotionDueAt: now });
+  }
+  private async wakeMr(row: SessionMergeRequestRow) {
+    await this.wake(await this.repo.getOrCreateMrSession(row.targetProjectId, row.mrIid, row.mrTitle));
   }
   private async wakeBatch(id: string) {
     const s = await this.repo.getSession(id);
@@ -169,21 +142,20 @@ export class PromotionController extends TurnRuntime {
     if (!terminalPipeline && !(event.kind === 'merge_request' && ['merge', 'close', 'reopen', 'update'].includes(event.action ?? ''))) return;
     const rows = event.mr ? await this.repo.findMergeRequest(project, event.mr.iid) :
       terminalPipeline && event.ref?.startsWith(branchPrefix) ? await this.repo.findMergeRequestByBranch(project, event.ref) : [];
-    await Promise.all(rows.filter(managed).filter(r => !finished(r) || event.action === 'reopen').map(async r => {
-      const s = await this.repo.getOrCreateMrSession(project, r.mrIid, r.mrTitle);
-      await this.wake(s);
-    }));
+    await Promise.all(rows.filter(managed).filter(r => !finished(r) || event.action === 'reopen').map(r => this.wakeMr(r)));
   }
+  private loadPolicy() { return loadHubEventPolicy(this.gl, this.config.gitlabHubProjectId, this.config.gitlabHubDefaultBranch); }
   private async workspace(s: IssueSessionRow, active: Active, project: number, run: (ctx: Context) => Promise<void>) {
     const host = new EphemeralSandbox(this.config, this.repo, this.gl);
-    const [target, hub] = await Promise.all([this.gl.getProject(project), this.gl.getProject(this.config.gitlabHubProjectId)]);
+    const [target, hub, policy] = await Promise.all([this.gl.getProject(project), this.gl.getProject(this.config.gitlabHubProjectId),
+      s.promotionBatch ? this.loadPolicy() : undefined]);
     const conventions = await this.gl.getRepositoryFile(hub.id, 'projects/' + target.path_with_namespace + '.md', this.config.gitlabHubDefaultBranch);
     const sandbox = await host.prepareTurnSandbox(s, undefined, false);
     const { controller, dispose } = this.turnController(active, this.config.agentTurnTimeoutMs);
     try {
       const git = new PromotionGit(host, sandbox, join(sandbox.workspaceRoot, 'projects', 'promotion'), target.http_url_to_repo, controller.signal);
       await git.clone();
-      await run({ s, git, controller, projectPath: target.path_with_namespace, conventions: conventions ?? '', hubPath: hub.path_with_namespace });
+      await run({ s, git, controller, policy, projectPath: target.path_with_namespace, conventions: conventions ?? '', hubPath: hub.path_with_namespace });
     } finally {
       dispose();
       await host.destroy(sandbox);
@@ -204,7 +176,9 @@ export class PromotionController extends TurnRuntime {
     controller.signal.throwIfAborted();
     return schema.parse(JSON.parse(result.trim().replace(/^\x60\x60\x60(?:json)?\s*|\s*\x60\x60\x60$/gi, '')));
   }
-  private async board(s: IssueSessionRow, rows: Row[]) {
+  private async rows(sessionId: string) { return (await this.repo.listSessionMergeRequests(sessionId)).filter(managed); }
+  private async board(s: IssueSessionRow, rows?: Row[]) {
+    rows ??= await this.rows(s.id);
     const text = '### 分支晋级进度\n\n' + (rows.map(r => '- [' + r.mrTitle + '](' + r.mrWebUrl + ') · ' +
       (finished(r) ? r.mrState : r.promotion.queueLabel ?? '独立验收')).join('\n') || '已核对开发分支，没有待晋级提交。');
     if (s.activeNoteId) await this.gl.updateIssueNote(s.hubProjectId, s.hubIssueIid, s.activeNoteId, text);
@@ -218,10 +192,15 @@ export class PromotionController extends TurnRuntime {
     await this.gl.syncIssueStatusLabel(s.hubProjectId, s.hubIssueIid, 'DONE');
     await this.repo.updateSessionState(s.id, { promotionDueAt: null });
   }
-  private async policy(batch: Batch, path: string) {
-    const policy = await loadHubEventPolicy(this.gl, this.config.gitlabHubProjectId, this.config.gitlabHubDefaultBranch);
-    const rule = matchEventRule(policy, { ...batch.trigger, kind: 'push', project: { id: batch.project, path }, ref: batch.source, eventId: '', summary: '', raw: {} });
-    if (rule?.hubIssueLabel === 'branch::promote' && (rule.actionType === 'run' ||
+  private async rule(ctx: Context, batch?: Batch | null) {
+    if (!batch) return;
+    const policy = ctx.policy ??= await this.loadPolicy();
+    const event = { kind: 'push', project: { id: batch.project, path: ctx.projectPath }, ref: batch.source, eventId: '', summary: '', raw: {} };
+    const rule = policy.rules.find(r => {
+      const scope = r.hubIssueLabel === 'branch::promote' ? { ...r, action: undefined, status: undefined } : r;
+      return matchEventRule({ ...policy, rules: [scope] }, event);
+    });
+    if (rule?.hubIssueLabel === 'branch::promote' && !rule.action && !rule.status && (rule.actionType === 'run' ||
       rule.actionType === 'semantic' && (!rule.allowedActions || rule.allowedActions.includes('run')))) return rule;
   }
   private async suspend(s: IssueSessionRow) {
@@ -232,16 +211,23 @@ export class PromotionController extends TurnRuntime {
   private async batch(s: IssueSessionRow, active: Active) {
     const batch = s.promotionBatch!;
     if (s.status === 'DONE') return this.closeBatch(s);
-    const existing = (await this.repo.listSessionMergeRequests(s.id)).filter(managed);
+    const existing = await this.rows(s.id);
     if (existing.some(r => !r.promotion.state) || batch.plan && !splitOutput.safeParse({ units: batch.plan }).success) return this.suspend(s);
     const inbox = await this.drainInbox(s.id, active);
+    if (!inbox.length && !batch.plan?.length && batch.lastTip && existing.some(r => !finished(r)) &&
+      (await this.gl.getCommit(batch.project, batch.source))?.id === batch.lastTip) {
+      await this.board(s, existing);
+      return this.pause(s);
+    }
+    const busy = async (unit?: Unit) => unit?.action === 'append' &&
+      Number((await this.repo.getSessionByMr(batch.project, unit.mrIid!))?.lockExpiresAt) > Date.now();
+    if (await busy(batch.plan?.[0])) return this.board(s, existing);
     await this.workspace(s, active, batch.project, async ctx => {
-      const { git, projectPath } = ctx;
-      const rule = await this.policy(batch, projectPath);
+      const { git } = ctx;
+      const rule = await this.rule(ctx, batch);
       if (!rule) throw Error('当前来源未匹配已启用的晋级规则');
       if (!existing.length && !batch.plan) batch.target = rule.targetBranch ?? 'main';
       batch.auto = rule.fixMode === 'auto';
-      await this.repo.updateSessionState(s.id, { promotionBatch: batch });
       if (batch.target === batch.source || batch.source.startsWith(branchPrefix) || batch.target.startsWith(branchPrefix) ||
         /^(?:main|prod|production)$/i.test(batch.source) || batch.project === this.config.gitlabHubProjectId) throw Error('晋级来源或目标超出允许的分支范围');
       const [base, tip, previous] = await Promise.all([git.head(batch.target), git.head(batch.source),
@@ -259,31 +245,33 @@ export class PromotionController extends TurnRuntime {
             appendable: !!row, originals: row?.promotion.originals };
         }) }, splitOutput);
         batch.plan = validateUnits(units, commits, open);
+        delete batch.lastTip;
         await this.repo.updateSessionState(s.id, { promotionBatch: batch });
       }
       const included = new Set(batch.plan?.flatMap(u => u.commitShas));
       let remaining = commits.some(c => !included.has(c.sha));
-      for (const unit of batch.plan ?? []) {
-        if (unit.commitShas.every(sha => covered.has(sha))) continue;
-        // New evaluations see the durable plan. Let any earlier evaluator finish before reading its metadata.
-        if (unit.action === 'append' && Number((await this.repo.getSessionByMr(batch.project, unit.mrIid!))?.lockExpiresAt) > Date.now()) return;
-        if (!await this.publish(ctx, active, batch, unit, commits, base)) {
-          remaining = true; // A planned append closed. Replan uncovered commits against live targets.
+      while (batch.plan?.length) {
+        const unit = batch.plan[0];
+        if (await busy(unit)) return this.board(s);
+        if (!unit.commitShas.every(sha => covered.has(sha)) && !await this.publish(ctx, active, batch, unit, commits, base)) {
+          remaining = true; // Replan the unpublished work against the live targets.
+          delete batch.plan;
           break;
         }
+        batch.plan.shift();
+        if (!batch.plan.length) delete batch.plan;
+        await this.repo.updateSessionState(s.id, { promotionBatch: batch });
       }
-      delete batch.plan;
+      const rows = await this.rows(s.id);
+      await this.board(s, rows);
+      const waiting = rows.filter(({ promotion: { state } }) => state.phase === 'VERIFYING' ||
+        ((state.phase === 'AWAITING_USER' || state.phase === 'PARKED' && !state.waitOnly) && state.terminal && state.conflictTip !== tip));
+      await Promise.all(waiting.map(r => this.wakeMr(r)));
       batch.lastTip = remaining ? undefined : tip;
       await this.repo.updateSessionState(s.id, { status: 'IDLE', promotionBatch: batch });
-      const rows = (await this.repo.listSessionMergeRequests(s.id)).filter(managed);
-      await this.board(s, rows);
       if (remaining) return this.wakeBatch(s.id);
-      if (rows.some(r => !finished(r))) {
-        const waiting = rows.filter(r => r.promotion.state.phase === 'VERIFYING' ||
-          (inbox.length && r.promotion.state.phase === 'AWAITING_USER' && r.promotion.state.terminal));
-        await Promise.all(waiting.map(async r => this.wake(await this.repo.getOrCreateMrSession(batch.project, r.mrIid, r.mrTitle))));
-        await this.pause(s);
-      } else if (await git.remoteHead(batch.source) === tip && await this.repo.completePromotionBatch(s.id, active.owner))
+      if (rows.some(r => !finished(r))) return this.pause(s);
+      if (await git.remoteHead(batch.source) === tip && await this.repo.completePromotionBatch(s.id, active.owner))
         await this.closeBatch(s);
     });
   }
@@ -296,7 +284,7 @@ export class PromotionController extends TurnRuntime {
   }
   private async publish(ctx: Context, active: Active, batch: Batch, unit: Unit, commits: Original[], base: string) {
     const { s, git } = ctx;
-    const rows = (await this.repo.listSessionMergeRequests(s.id)).filter(managed);
+    const rows = await this.rows(s.id);
     const append = rows.find(r => r.mrIid === unit.mrIid && unit.action === 'append');
     if (unit.action === 'append' && !append) throw Error('追加目标 MR 已失效');
     const branch = append?.sourceBranch ?? branchPrefix + unit.slug + '-' + unit.commitShas[0].slice(0, 10);
@@ -316,38 +304,26 @@ export class PromotionController extends TurnRuntime {
     }
     const state = append?.promotion.state;
     const expected = state && state.phase !== 'SETTLED' ? state.head : '';
-    const queue = queuePosition(unit.queueLabel);
-    const predecessor = queue && rows.filter(r => {
-      const q = queuePosition(r.promotion.queueLabel);
-      return q && q.chain === queue.chain && q.position < queue.position && r.mrState === 'opened';
-    }).sort((a, b) => queuePosition(b.promotion.queueLabel)!.position - queuePosition(a.promotion.queueLabel)!.position)[0];
-    let head = remote, receipt = '';
-    if (remote !== expected) {
-      if (!remote || await git.refresh(branch) !== remote || (expected && !await git.includes(remote, expected))) throw Error('晋级分支历史已改变');
-      // After an interrupted append the verified picks may already have a newer descendant.
-      receipt = append ? await git.local('log', '-1', '--first-parent', '--format=%H', '--fixed-strings',
-        '--grep=(cherry picked from commit ' + replay.at(-1) + ')', expected + '..' + remote) : remote;
-    }
-    if (receipt) {
-      const start = await git.local('rev-parse', receipt + '~' + replay.length);
-      if (append ? !await git.includes(start, expected) : !(await git.includes(base, start) || predecessor && await git.includes(await git.head(predecessor.sourceBranch), start)))
-        throw Error('远端提交缺少已核验的晋级基线');
-      await git.pick(start, replay);
-      const history = (ref: string) => git.local('log', '--format=%T%x00%an%x00%ae%x00%B%x00', start + '..' + ref);
-      if (await history('HEAD') !== await history(receipt)) throw Error('远端提交与待发布计划不符');
-    } else {
+    let head = remote;
+    if (!unit.preparedHead || remote !== unit.preparedHead) {
+      if (remote !== expected) throw Error('晋级分支 ' + branch + ' 的远端 SHA 与计划不符。请维护者核对并恢复预期分支状态后重试。');
       try { head = await git.pick(remote || base, replay); }
       catch (error) {
-        if (!predecessor || append || !await git.local('ls-files', '-u')) throw error;
+        if (append || !await git.local('ls-files', '-u')) throw error;
+        const predecessor = rows.filter(r => r.mrState === 'opened' && queueDistance(r.promotion.queueLabel, unit.queueLabel) < 0)
+          .sort((a, b) => queueDistance(b.promotion.queueLabel, a.promotion.queueLabel))[0];
+        if (!predecessor) throw error;
         logError('promotion-pick', error, this.secrets);
         await git.local('cherry-pick', '--abort');
         head = await git.pick(await git.refresh(predecessor.sourceBranch), replay);
       }
+      unit.preparedHead = head;
+      await this.repo.updateSessionState(s.id, { promotionBatch: batch });
       await this.renew(ctx, active);
       await git.push(branch, remote);
     }
     const previous = append?.promotion;
-    const meta: Promotion = { source: batch.source, initialHead: receipt || head, state: { phase: 'VERIFYING', head },
+    const meta: Promotion = { source: batch.source, initialHead: head, state: { phase: 'VERIFYING', head },
       originals: [...previous?.originals ?? [], ...originals], attempts: previous?.attempts ?? 0, queueLabel: unit.queueLabel,
       summary: [previous?.summary, unit.summary].filter(Boolean).join('\n'), impact: [previous?.impact, unit.impact].filter(Boolean).join('\n'),
       changes: [previous?.changes, unit.changes].filter(Boolean).join('\n') };
@@ -358,10 +334,10 @@ export class PromotionController extends TurnRuntime {
         description, assignee_ids: [this.gl.getBotIdentity()!.id], labels: unit.queueLabel ?? undefined }, ctx.controller.signal);
     ctx.controller.signal.throwIfAborted();
     if (append && mr.state !== 'opened') return false;
-    await this.repo.upsertMergeRequest({ sessionId: s.id, worktreeId: null, targetProjectId: batch.project,
+    const row = await this.repo.upsertMergeRequest({ sessionId: s.id, worktreeId: null, targetProjectId: batch.project,
       targetProjectPath: ctx.projectPath, mrIid: mr.iid, mrTitle: mr.title, mrWebUrl: mr.web_url, sourceBranch: branch,
       targetBranch: batch.target, mrState: 'opened', latestPipelineId: null, latestPipelineStatus: null, promotion: meta }, previous?.initialHead);
-    await this.wake(await this.repo.getOrCreateMrSession(batch.project, mr.iid, mr.title));
+    await this.wakeMr(row);
     return true;
   }
   private inScope(mr: LiveMr, row: SessionMergeRequestRow) {
@@ -369,12 +345,12 @@ export class PromotionController extends TurnRuntime {
       mr.source_branch.startsWith(branchPrefix) && mr.source_branch === row.sourceBranch && mr.target_branch === row.targetBranch &&
       !!mr.author && this.gl.isBotUser(mr.author.id, mr.author.username);
   }
-  private async save(row: Row) {
+  private save(row: Row) {
     const { id, createdAt, updatedAt, ...data } = row;
-    await this.repo.upsertMergeRequest(data, row.promotion.initialHead);
+    return this.repo.upsertMergeRequest(data, row.promotion.initialHead);
   }
   private async evaluate(s: IssueSessionRow, active: Active) {
-    const project = s.hubProjectId, iid = s.hubIssueIid;
+    const { hubProjectId: project, hubIssueIid: iid } = s;
     const [mr, records] = await Promise.all([this.gl.getMergeRequest(project, iid), this.repo.findMergeRequest(project, iid)]);
     const row = records.find(managed);
     if (!row || !this.inScope(mr, row)) throw Error('晋级 MR 实时项目、作者或分支与登记记录不符');
@@ -388,24 +364,30 @@ export class PromotionController extends TurnRuntime {
           '要重新晋级，请在开发分支提交新的变更。');
       }
       await this.repo.updateSessionState(s.id, { status: 'DONE', promotionDueAt: null });
-      await this.wakeBatch(owner.id);
-      return;
+      return this.wakeBatch(owner.id);
     }
-    if (owner.promotionBatch?.plan) return;
+    if (owner.promotionBatch?.plan?.length) return;
     if (mr.state === 'closed' || mr.state === 'merged') {
       const terminal = mr.state;
       const state = meta.state;
       const sha = mr.sha ?? (state.phase === 'SETTLED' ? meta.initialHead : state.head);
       if (state.phase === 'AWAITING_USER' && state.terminal === terminal) {
         const card = await this.repo.getLatestApproval(s.id);
-        if (card?.gitlabNoteId && ['APPROVED', 'PENDING'].includes(card.status) && card.toolInput.conflictTip === state.conflictTip && card.toolInput.terminal === terminal &&
-          card.toolInput.sha === sha && (this.choice(card, card.decisionComment ?? '') === 'wait' ||
-          (await this.gl.getCommit(project, meta.source))?.id === state.conflictTip)) {
-          await this.waitForAnswer(s);
-          return;
+        if (card?.gitlabNoteId && card.toolName === 'promotion' && card.toolInput.sha === sha && state.head === sha &&
+          card.toolInput.terminal === terminal && card.toolInput.conflictTip === state.conflictTip) {
+          if (card.status === 'PENDING' && (await this.gl.getCommit(project, meta.source))?.id === state.conflictTip) return this.waitForAnswer(s);
+          const choice = card.status === 'APPROVED' && this.choice(card, card.decisionComment ?? '');
+          if (choice) {
+            meta.state = { phase: 'PARKED', head: sha, terminal, conflictTip: state.conflictTip, waitOnly: choice === 'wait' };
+            await this.save(row);
+          }
         }
       }
-      await this.workspace(s, active, project, async ctx => {
+      if (meta.state.phase === 'PARKED' && meta.state.terminal === terminal && meta.state.head === sha) {
+        if (s.status !== 'IDLE') await this.repo.updateSessionState(s.id, { status: 'IDLE' });
+        if (meta.state.waitOnly || (await this.gl.getCommit(project, meta.source))?.id === meta.state.conflictTip) return this.pause(s);
+      }
+      return this.workspace(s, active, project, async ctx => {
         if (terminal === 'closed') await this.draftSuccessors(row);
         else await ctx.git.local('fetch', '--no-tags', 'origin', 'refs/merge-requests/' + iid + '/head');
         const conflict = await ctx.git.reconcile(terminal, meta, iid, row.targetBranch,
@@ -413,10 +395,7 @@ export class PromotionController extends TurnRuntime {
             meta.state = { phase: 'SETTLED', outcome: terminal, maintenanceSha: sha };
             await this.save(row);
           });
-        if (conflict) {
-          await this.ask(s, row, sha, conflict, ['develop', 'wait'], { terminal, conflictTip: await ctx.git.head(meta.source) });
-          return;
-        }
+        if (conflict) return this.ask(s, row, sha, conflict, ['develop', 'wait'], { terminal, conflictTip: await ctx.git.head(meta.source) });
         await this.expire(s, createMrChannel(this.gl, project, iid), 'MR 已' + terminal);
         row.mrState = terminal;
         row.mergeCommitSha = mr.merge_commit_sha ?? mr.squash_commit_sha ?? null;
@@ -424,22 +403,20 @@ export class PromotionController extends TurnRuntime {
         if (meta.state.phase !== 'SETTLED') meta.state = { phase: 'SETTLED', outcome: terminal };
         await this.save(row);
         await this.repo.updateSessionState(s.id, { status: 'DONE', promotionDueAt: null });
-        const siblings = (await this.repo.listSessionMergeRequests(owner.id)).filter(managed);
-        await Promise.all(siblings.filter(r => r.promotion.state?.phase === 'VERIFYING' && r.promotion.queueLabel).map(async r =>
-          this.wake(await this.repo.getOrCreateMrSession(project, r.mrIid, r.mrTitle))));
+        await Promise.all((await this.rows(owner.id)).filter(r => r.promotion.state?.phase === 'VERIFYING' && r.promotion.queueLabel).map(r => this.wakeMr(r)));
         await this.wakeBatch(owner.id);
       });
-      return;
     }
     if (mr.state !== 'opened' || !mr.sha) return;
     const sha = mr.sha;
-    if (meta.state.phase === 'SETTLED' || meta.state.head !== sha || (s.status === 'WAITING_TOOL' && meta.state.phase !== 'AWAITING_USER')) {
+    if (meta.state.phase === 'SETTLED' || meta.state.head !== sha || ('terminal' in meta.state && meta.state.terminal) ||
+      (s.status === 'WAITING_TOOL' && meta.state.phase !== 'AWAITING_USER')) {
       await this.expire(s, createMrChannel(this.gl, project, iid), '提交已更新，将重新核验。');
       meta.state = { phase: 'VERIFYING', head: sha };
       await this.save(row);
       await this.repo.updateSessionState(s.id, { status: 'IDLE' });
     }
-    if (mr.draft || meta.state.phase === 'PARKED') { await this.pause(s); return; }
+    if (mr.draft || meta.state.phase === 'PARKED') return this.pause(s);
     const pipelines = await this.gl.listPipelinesBySha(project, sha, mr.source_branch);
     if (mr.head_pipeline?.sha === sha) pipelines.push(mr.head_pipeline);
     const pipeline = pipelines.filter(p => p.sha === sha && (p.ref === mr.source_branch || p.id === mr.head_pipeline?.id))
@@ -458,9 +435,9 @@ export class PromotionController extends TurnRuntime {
       else meta.state = { phase: choice ? 'PARKED' : 'VERIFYING', head: sha };
       await this.save(row);
       await this.repo.updateSessionState(s.id, { status: 'IDLE' });
-      if (meta.state.phase === 'PARKED') { await this.pause(s); return; }
+      if (meta.state.phase === 'PARKED') return this.pause(s);
     }
-    if (!pipeline || !isTerminalPipeline(pipeline.status)) return;
+    if (!pipeline || !isTerminalPipeline(pipeline.status) || Number(owner.lockExpiresAt) > Date.now()) return;
     await this.workspace(s, active, project, async ctx => {
       const { git } = ctx;
       if (await git.head(mr.source_branch) !== sha) return;
@@ -505,8 +482,7 @@ export class PromotionController extends TurnRuntime {
       if (pipeline.status !== 'success' || ocr !== 'PASSED' && !(falsePositive && meta.state.phase === 'WAIVED' && meta.state.reviewKey === review.key)) {
         if (!decision) throw Error('缺少故障归因，暂停晋级');
         const canFix = !decision.requiresDecision && meta.attempts < 2 && ocr !== 'ERROR' && !falsePositive;
-        if (canFix && (meta.state.phase === 'AUTHORIZED_FIX' || owner.promotionBatch &&
-          (await this.policy(owner.promotionBatch, row.targetProjectPath))?.fixMode === 'auto')) {
+        if (canFix && (meta.state.phase === 'AUTHORIZED_FIX' || (await this.rule(ctx, owner.promotionBatch))?.fixMode === 'auto')) {
           meta.attempts++;
           meta.state = { phase: 'VERIFYING', head: sha };
           await this.save(row);
@@ -516,9 +492,8 @@ export class PromotionController extends TurnRuntime {
             const files = (await git.local('diff', '--cached', '--name-only', '--no-renames', '-z')).split('\0').filter(Boolean);
             if (files.length && !files.includes('.gitlab-ci.yml')) {
               await git.local('commit', '-m', 'Fix: ' + fix.summary.slice(0, 180));
-              const newHead = await this.pushUpdate(row, git, sha);
               meta.changes += '\n\n自动修复：' + fix.summary;
-              await this.save(row);
+              const newHead = await this.pushUpdate(row, git, sha);
               await this.notice(s, 'fix/' + newHead, '✅ bug-fixer · ' + newHead, fix.summary);
               return;
             }
@@ -552,18 +527,16 @@ export class PromotionController extends TurnRuntime {
         live.head_pipeline?.sha !== sha || live.head_pipeline.status !== 'success' || live.head_pipeline.id !== pipeline.id) return;
       if (!diffs.length || Number(live.changes_count) !== diffs.length) throw Error('无法核验完整 MR 差异，暂停合并');
       const production = hasUnsafeMergePaths(diffs) || /^(prod|production)$/i.test(live.target_branch);
-      if (production || !owner.promotionBatch || !await this.policy(owner.promotionBatch, row.targetProjectPath)) {
+      if (await git.remoteHead(row.targetBranch) !== target || await this.predecessor(row, live)) return;
+      if (production || !await this.rule(ctx, owner.promotionBatch)) {
         await this.notice(s, (production ? 'production/' : 'policy/') + sha,
           production ? '生产路径，禁止 Bot 自动合并。请维护者人工审查。' : '此来源的晋级规则已停用，MR 保留给维护者处理。', 'SHA `' + sha + '`');
         meta.state = { phase: 'PARKED', head: sha };
         await this.save(row);
-        await this.pause(s);
-        return;
+        return this.pause(s);
       }
-      if (await git.remoteHead(row.targetBranch) !== target || await this.predecessor(row, live)) return;
       if (await this.repo.hasPendingPush(owner.id)) return;
       const current = await this.repo.getSession(owner.id);
-      // The batch also owns work between consuming its inbox and publishing the splitter's plan.
       if (!current?.promotionBatch || current.promotionBatch.plan?.length || Number(current.lockExpiresAt) > Date.now()) return;
       await this.renew(ctx, active);
       await this.gl.mergeMergeRequest(project, iid, { sha, squash: true, should_remove_source_branch: true, squash_commit_message: notes.squash }, ctx.controller.signal);
@@ -574,19 +547,19 @@ export class PromotionController extends TurnRuntime {
     const live = await this.gl.getMergeRequest(row.targetProjectId, row.mrIid);
     if (!this.inScope(live, row) || live.state !== 'opened' || live.draft || live.sha !== previous) throw Error('推送前 MR 已改变');
     await git.push(row.sourceBranch, previous);
-    return git.local('rev-parse', 'HEAD');
+    const head = await git.local('rev-parse', 'HEAD');
+    row.promotion.state = { phase: 'VERIFYING', head };
+    await this.save(row);
+    return head;
   }
   private async predecessor(row: Row, mr: LiveMr) {
-    const labels = [...new Set([row.promotion.queueLabel, ...(mr.labels ?? [])])].map(queuePosition).filter(q => !!q);
+    const labels = [row.promotion.queueLabel, ...(mr.labels ?? [])].filter(label => queuePosition(label));
     if (!labels.length) return false;
     const [open, history] = await Promise.all([this.gl.listOpenMergeRequests(row.targetProjectId, { targetBranch: row.targetBranch }),
       this.repo.listSessionMergeRequests(row.sessionId)]);
-    const earlier = (label?: string | null) => {
-      const q = queuePosition(label);
-      return q && labels.some(here => q.chain === here.chain && q.position < here.position);
-    };
+    const earlier = (label?: string | null) => labels.some(here => queueDistance(label, here) < 0);
     if (open.some(m => m.iid !== row.mrIid && m.labels.some(earlier))) return true;
-    const recorded = history.filter(r => r.sessionId === row.sessionId && earlier(r.promotion?.queueLabel) && r.mrState !== 'merged');
+    const recorded = history.filter(r => earlier(r.promotion?.queueLabel) && r.mrState !== 'merged');
     const states = await Promise.all(recorded.map(async r => r.mrState === 'closed' ? 'closed' :
       (await this.gl.getMergeRequest(row.targetProjectId, r.mrIid)).state));
     if (states.includes('closed')) await this.draft(row);
@@ -600,13 +573,9 @@ export class PromotionController extends TurnRuntime {
     await this.notice(s, 'dependency/' + live.sha, '前序 MR 已关闭且未合并', '本 MR 已转为草稿，请核对依赖。');
   }
   private async draftSuccessors(row: Row) {
-    const current = queuePosition(row.promotion.queueLabel);
-    if (!current) return;
-    const rows = (await this.repo.listSessionMergeRequests(row.sessionId)).filter(managed);
-    await Promise.all(rows.filter(r => {
-      const q = queuePosition(r.promotion.queueLabel);
-      return q && q.chain === current.chain && q.position > current.position;
-    }).map(r => this.draft(r)));
+    if (!queuePosition(row.promotion.queueLabel)) return;
+    const rows = await this.rows(row.sessionId);
+    await Promise.all(rows.filter(r => queueDistance(r.promotion.queueLabel, row.promotion.queueLabel) > 0).map(r => this.draft(r)));
   }
   private async ask(s: IssueSessionRow, row: Row, sha: string, reason: string, options: Choice[], conflict?: { terminal: 'closed' | 'merged'; conflictTip: string }) {
     const doc = await loadHubUsers(this.gl, this.config.gitlabHubProjectId, this.config.gitlabHubDefaultBranch);
@@ -631,29 +600,19 @@ export class PromotionController extends TurnRuntime {
   private choice(row: ApprovalRequestRow, answer: string): Choice | undefined {
     const options = row.toolInput.options as Choice[];
     const text = answer.trim();
-    if (/^(?:按推荐方案|推荐)[。！!]?$/u.test(text)) return options[0];
-    if (/[?？“”"'「」『』`]|不|别|取消|拒绝|还是|或者|如果|是否|能否|可否|为什么|怎么|如何|请问|吗|呢|\b(?:no|not|never|or|if)\b/i.test(text)) return;
-    const number = /^(\d+)(?=$|[\s.,，。、)）:：])[\s.,，。、)）:：]*/u.exec(text);
-    const rest = text.slice(number?.[0].length ?? 0).trim();
-    if (/\d/u.test(rest)) return;
-    const affirmative = /^(?:同意|确认|可以|就这么办|好的|好)[。！!]?$/u.test(rest);
-    const matches = options.filter(key => {
-      if (key === 'fix') return /^(?:我(?:选择|同意|确认|授权)|选择|请)?\s*(?:授权\s*Bot\s*自动修复|(?:Bot\s*)?自动修复|帮我修(?:复|一下)?|请修复)[。！!]?$/iu.test(rest);
-      if (key === 'waive') return /^(?:我(?:选择|同意|确认)|选择|请)?豁免误报(?:并继续合并)?[。！!]?$/u.test(rest);
-      return rest.includes(choices[key][0]) || (key === 'develop' ? /补推/.test(rest) : /暂缓|稍后/.test(rest));
-    });
-    if (number) {
-      const selected = options[Number(number[1]) - 1];
-      if (!rest || affirmative || matches.length === 1 && matches[0] === selected) return selected;
-    } else if (matches.length === 1) return matches[0];
-    else if (affirmative && options.filter(key => key !== 'wait').length === 1) return options.find(key => key !== 'wait');
+    if (/^[1-9][.、)）。！!]*$/u.test(text)) return options[Number(text[0]) - 1];
+    if (/^(?:按推荐方案|推荐)[。！!]*$/u.test(text)) return options[0];
+    const title = text.replace(/[。！!]+$/u, '');
+    return options.find(key => choices[key][0] === title);
   }
   async answer(s: IssueSessionRow, intent: ParsedUserIntent, card: ApprovalRequestRow) {
     const answered = await this.withPendingApproval(s, card, async live => {
       if (intent.type === 'REJECT' || intent.comment?.trimStart().startsWith('/') || !await this.gl.hasApprovalPermission(s.hubProjectId, intent.userId)) return false;
       const [mr, rows] = await Promise.all([this.gl.getMergeRequest(s.hubProjectId, s.hubIssueIid), this.repo.findMergeRequest(s.hubProjectId, s.hubIssueIid)]);
       const state = rows.find(managed)?.promotion.state;
-      if (state?.phase !== 'AWAITING_USER' || mr.sha !== state.head || mr.sha !== card.toolInput.sha || state.reviewKey !== card.toolInput.reviewKey) return false;
+      if (state?.phase !== 'AWAITING_USER' || mr.state !== (state.terminal ?? 'opened') || (mr.sha ?? (state.terminal && state.head)) !== state.head ||
+        state.head !== card.toolInput.sha || state.reviewKey !== card.toolInput.reviewKey ||
+        state.terminal !== card.toolInput.terminal || state.conflictTip !== card.toolInput.conflictTip) return false;
       const choice = this.choice(card, intent.comment ?? '');
       if (!choice || !state.options.includes(choice)) {
         if (intent.type === 'PROMPT')

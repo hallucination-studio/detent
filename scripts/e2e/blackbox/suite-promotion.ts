@@ -346,7 +346,7 @@ export async function P3(h: Driver) {
   assert.equal(await h.gl.getFile(p.id, 'health.sh'), health);
   assert.deepEqual(labels(await h.gl.getMr(p.id, blocked.iid)), [], 'The independent author was placed in a queue');
 
-  await h.gl.postMrNote(p.id, blocked.iid, '我将往 develop 补推，请保留这张 MR 继续检查。', 'dev2');
+  await h.gl.postMrNote(p.id, blocked.iid, '我将往 develop 补推修复', 'dev2');
   await h.wait('dev2 answer recorded on the original question', async () => (await h.gl.listMrNotes(p.id, blocked.iid))
     .some(n => n.id === card.id && n.body.includes('**已回答** · 由 @e2e-dev2')));
   const appended = brokenHealth.replace('echo v2', 'printf "%s\\n" v2');

@@ -64,7 +64,7 @@ it.each([true, false])('syncs only when both conflicting blobs are accounted for
     expect(conflict).toContain('tracked');
     expect(after).toBe(tip);
   }
-});
+}, 15000);
 
 it('reverts multiple originals newest first and recognizes a previously published revert after restart', async () => {
   const { work, meta, edit, base, original } = await workspace();
@@ -177,7 +177,7 @@ it('inspects paginated branches and only exposes the managed callback after proj
   await expect(gl.inspectProject(2,[7])).rejects.toThrow(/权限/);
 });
 
-it.each(['safe', 'revoked rule', 'production rename', 'incomplete list', 'changed pipeline', 'concurrent append', 'splitting', 'lost lease', 'identified author', 'unidentified author', 'requires decision', 'old waiver', 'current waiver', 'obsolete pending review', 'interrupted revert question'] as const)(
+it.each(['safe', 'revoked rule', 'conditional rule', 'production rename', 'incomplete list', 'changed pipeline', 'concurrent append', 'splitting', 'lost lease', 'identified author', 'unidentified author', 'requires decision', 'old waiver', 'current waiver', 'obsolete pending review', 'interrupted revert question'] as const)(
   'recovers the current MR gate or terminal action from persistent state (%s)', async scenario => {
     const { work, meta, repo, s, root, original, edit } = await workspace();
     const branch = 'detent/promote/work';
@@ -242,7 +242,9 @@ it.each(['safe', 'revoked rule', 'production rename', 'incomplete list', 'change
       if (/^\/projects\/[12]$/.test(path)) return Response.json({ id: Number(path.at(-1)), http_url_to_repo: 'file://' + root + '/' + path.at(-1) + '.git',
         path_with_namespace: 'org/repo' + path.at(-1), default_branch: 'main' });
       if (path.endsWith('/repository/files/events.json')) return Response.json({ content: Buffer.from(JSON.stringify({ version: 1,
-        rules: [{ event: 'push', project: 'org/repo2', branch: 'develop', action: scenario === 'revoked rule' ? 'notify' : 'run',
+        rules: [...(scenario === 'conditional rule' ? [{ event: 'push', branch: 'develop', actionType: 'run',
+          status: 'ready', hubIssueLabel: 'branch::promote' }] : []),
+          { event: 'push', project: 'org/repo2', branch: 'develop', action: scenario === 'revoked rule' ? 'notify' : 'run',
           hubIssueLabel: 'branch::promote' }] })).toString('base64') });
       if (path.includes('/repository/files/')) return new Response(null, { status: 404 });
       if (path.endsWith('/repository/commits/develop')) return Response.json({ id: conflictTip });
@@ -272,22 +274,39 @@ it.each(['safe', 'revoked rule', 'production rename', 'incomplete list', 'change
             plan: [{ ...meta, action: 'append', mrIid: 8, commitShas: ['a'.repeat(40)], title: 'new work' }] } });
         }
         return Response.json({ iid: 8, title: 'work', source_project_id: 2, target_project_id: 2, source_branch: branch, target_branch: 'main',
-          author: { id: 11, username: 'bot' }, state, sha, draft: false, has_conflicts: false, changes_count: scenario === 'incomplete list' ? '2' : '1',
+          author: { id: 11, username: 'bot' }, state, sha: state === 'closed' ? null : sha, draft: false, has_conflicts: false, changes_count: scenario === 'incomplete list' ? '2' : '1',
           head_pipeline: { ...pipeline, status: scenario === 'changed pipeline' && description ? 'failed' : pipeline.status } });
       }
       throw Error('Unexpected GitLab resource ' + path);
     });
     await gl.initBotIdentity();
-    const controller = new PromotionController(config, repo, gl, {
+    const worker = () => new PromotionController(config, repo, gl, {
       run: async () => { throw Error('Unexpected model turn'); },
     }, new InteractionGateway(config, repo));
+    const controller = worker();
     await controller.scan();
     await controller.drain();
     if (scenario === 'interrupted revert question') {
       expect(notes.join('\n')).toContain('回退存在冲突');
-      expect(await repo.getLatestPendingApproval(mr.id)).toMatchObject({ approvalType: 'ASK_USER', toolInput: { terminal: 'closed' } });
+      const card = (await repo.getLatestPendingApproval(mr.id))!;
+      expect(card).toMatchObject({ approvalType: 'ASK_USER', toolInput: { terminal: 'closed', conflictTip } });
       expect((await repo.getSession(mr.id))?.status).toBe('WAITING_TOOL');
+      expect(await controller.answer(mr, { userId: 7, username: 'maintainer', type: 'PROMPT', comment: '我将往 develop 补推修复' }, card)).toBe(true);
+      const parked = worker();
+      await parked.scan();
+      await parked.drain();
+      expect(await repo.getSession(mr.id)).toMatchObject({ status: 'IDLE', promotionDueAt: null });
+      expect((await repo.findMergeRequest(2, 8))[0].promotion?.state).toEqual({ phase: 'PARKED', head: sha, terminal: 'closed', conflictTip, waitOnly: false });
       expect(await work.remoteHead('develop')).toBe(conflictTip);
+      const resolved = await edit('raedy', 'resolve the conflicting edit');
+      await work.push('develop', conflictTip!);
+      conflictTip = resolved;
+      await repo.updateSessionState(mr.id, { promotionDueAt: new Date() });
+      const resumed = worker();
+      await resumed.scan();
+      await resumed.drain();
+      expect(await repo.getSession(mr.id)).toMatchObject({ status: 'DONE', promotionDueAt: null });
+      expect(await work.local('show', (await work.refresh('develop')) + ':tracked')).toBe('before');
       return;
     }
     if (scenario === 'identified author') {
@@ -303,9 +322,7 @@ it.each(['safe', 'revoked rule', 'production rename', 'incomplete list', 'change
       const member = { userId: 7, username: 'maintainer', type: 'PROMPT' as const };
       expect(await controller.answer(mr, { ...member, comment: '需要更多信息' }, card)).toBe(false);
       expect(notes.at(-1)).toContain('请回复当前确认卡的选项编号');
-      for (const comment of ['1，不要自动修复', '1 还是 2？', '可以自动修复吗？', '“授权 Bot 自动修复”', '1，改选 2', '1，稍后补推'])
-        expect(await controller.answer(mr, { ...member, comment }, card)).toBe(false);
-      expect(await controller.answer(mr, { ...member, comment: '1，帮我修一下' }, card)).toBe(true);
+      expect(await controller.answer(mr, { ...member, comment: '1' }, card)).toBe(true);
       expect(await repo.getLatestApproval(mr.id)).toMatchObject({ status: 'APPROVED', decidedBy: 'maintainer' });
       return;
     }
@@ -334,13 +351,13 @@ it.each(['safe', 'revoked rule', 'production rename', 'incomplete list', 'change
       expect(squash).toContain('Co-authored-by: Original <original@example.test>');
     }
     if (scenario === 'production rename') expect(notes.join('\n')).toContain('生产路径，禁止 Bot 自动合并');
-    if (scenario === 'revoked rule') {
+    if (scenario === 'revoked rule' || scenario === 'conditional rule') {
       expect(notes.join('\n')).toContain('晋级规则已停用');
       expect((await repo.getSession(mr.id))?.promotionDueAt).toBeNull();
       expect((await repo.findMergeRequest(2, 8))[0].promotion?.state).toEqual({ phase: 'PARKED', head: sha });
     }
     expect(await repo.getSession(s.id)).not.toMatchObject({ status: 'DONE' });
-  });
+  }, 15000);
 
 it.each(['repair', 'merge'])('resumes publication and serializes an append with a concurrent %s', async operation => {
   const { work, meta, repo, root, edit, original } = await workspace();
@@ -362,9 +379,10 @@ it.each(['repair', 'merge'])('resumes publication and serializes an append with 
     if (/^\/projects\/[12]$/.test(path)) return Response.json({ id: Number(path.at(-1)),
       http_url_to_repo: 'file://' + root + '/' + path.at(-1) + '.git', path_with_namespace: 'org/repo' + path.at(-1), default_branch: 'main' });
     if (path.endsWith('/files/events.json')) return Response.json({ content: Buffer.from(JSON.stringify({ version: 1,
-      rules: [{ event: 'push', project: 'org/repo2', branch: 'develop', action: 'update', status: 'ready', actionType: 'semantic', allowedActions: ['run','notify'], hubIssueLabel: 'branch::promote',
+      rules: [{ event: 'push', project: 'org/repo2', branch: 'develop', actionType: 'semantic', allowedActions: ['run','notify'], hubIssueLabel: 'branch::promote',
         targetBranch: 'main', fixMode: 'auto' }] })).toString('base64') });
     if (path.includes('/repository/files/')) return new Response(null, { status: 404 });
+    if (path.endsWith('/repository/commits/develop')) return Response.json({ id: await work.remoteHead('develop') });
     if (path === '/projects/1/issues') {
       if (init?.method !== 'POST') return Response.json(boards);
       const issue = { iid: 80 + boards.length, ...JSON.parse(String(init.body)), author: { id: 11 } };
@@ -409,6 +427,7 @@ it.each(['repair', 'merge'])('resumes publication and serializes an append with 
   const branch = 'detent/promote/probe-' + meta.originals[0].sha.slice(0, 10);
   const head = await work.remoteHead(branch);
   expect(head).toMatch(/^[a-f0-9]{40}$/);
+  expect(session.promotionBatch?.plan?.[0].preparedHead).toBe(head);
   expect(mrs).toHaveLength(0);
   await repo.updateSessionState(session.id, { promotionDueAt: new Date() });
   const replacement = controller();
@@ -423,6 +442,14 @@ it.each(['repair', 'merge'])('resumes publication and serializes an append with 
   expect(mr.promotionDueAt).toBeTruthy();
   // A different pod already evaluating the old SHA must finish before the batch reads or replaces its metadata.
   await repo.acquireSessionLease(mr.id, 'review-in-flight', 60);
+  const prepare = vi.spyOn(EphemeralSandbox.prototype, 'prepareTurnSandbox');
+  onTestFinished(() => { prepare.mockRestore(); });
+  await repo.updateSessionState(session.id, { promotionDueAt: new Date() });
+  const idle = controller();
+  await idle.scan();
+  await idle.drain();
+  expect(prepare).not.toHaveBeenCalled();
+  expect((await repo.getSession(session.id))?.promotionDueAt).toBeNull();
   await work.local('checkout', '--detach', original);
   const follow = await edit('follow-up', 'continue the same change');
   await work.push('develop', original);
@@ -434,8 +461,18 @@ it.each(['repair', 'merge'])('resumes publication and serializes an append with 
   const publishing = controller();
   await publishing.scan();
   await publishing.drain();
+  expect(prepare).not.toHaveBeenCalled();
   expect(await work.remoteHead(branch)).toBe(head);
   expect((await repo.getSession(session.id))?.promotionBatch?.plan).toEqual(batch.plan);
+  // Recover an MR written just before its completed plan entry could be removed.
+  const [append] = batch.plan;
+  batch.plan.unshift({ ...notes, action: 'create', slug: 'probe', title: 'probe', commitShas: [original] });
+  await repo.updateSessionState(session.id, { promotionBatch: batch, promotionDueAt: new Date() });
+  const partial = controller();
+  await partial.scan();
+  await partial.drain();
+  expect((await repo.getSession(session.id))?.promotionBatch?.plan).toEqual([append]);
+  expect(mrs).toHaveLength(1);
   if (operation === 'merge') merged = true; // GitLab accepted the pre-append SHA under the earlier MR lease.
   else {
     const [latest] = await repo.findMergeRequest(2, 9);

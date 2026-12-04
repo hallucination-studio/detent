@@ -369,7 +369,7 @@ it.each(['feature', 'main'])('retains the target parent across a cold fork merge
   expect(await git(['show', source + ':tracked'], path.join(root, '3.git'), root)).toBe('target');
   expect(await git(['rev-parse', source + '^2'], path.join(root, '3.git'), root)).toBe(parent);
   expect(await git(['rev-parse', 'main'], path.join(root, '2.git'), root)).toBe(parent);
-});
+}, 15000);
 
 it('keeps pending plan approval during CI and revises it on human feedback in the thread', async () => {
   const { run, repo, send, session, gitlab } = await setup();

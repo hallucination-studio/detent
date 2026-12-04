@@ -12,6 +12,8 @@ import { PromotionGit } from '../src/orchestrator/promotion-git.js';
 import { validateUnits, type Original, type Promotion } from '../src/orchestrator/promotion-model.js';
 import { EphemeralSandbox, git } from '../src/workspace/ephemeral-sandbox.js';
 
+const notes = { summary: 'Correct readiness', changes: 'Update response', impact: 'Health probe' };
+
 async function workspace() {
   const root = await mkdtemp(join(tmpdir(), 'promotion-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
@@ -37,7 +39,7 @@ async function workspace() {
   const initialHead = await work.pick(base, [original]);
   expect(await work.local('log', '-1', '--format=%ae %B')).toContain('original@example.test');
   expect(await work.local('log', '-1', '--format=%B')).toContain('(cherry picked from commit ' + original + ')');
-  const meta: Promotion = { source: 'develop', originals: commits, initialHead, head: initialHead, attempts: 0 };
+  const meta: Promotion = { ...notes, source: 'develop', originals: commits, initialHead, state: { phase: 'VERIFYING', head: initialHead }, attempts: 0 };
   return { work, base, edit, original, meta, repo, s, root };
 }
 
@@ -49,7 +51,7 @@ it.each([true, false])('syncs only when both conflicting blobs are accounted for
   await work.local('checkout', '--detach', original);
   const tip = clean ? original : await edit('new human behavior', 'follow-up');
   if (!clean) await work.push('develop', original);
-  const saved = async (sha: string) => { meta.maintenanceSha = sha; };
+  const saved = async (sha: string) => { meta.state = { phase: 'SETTLED', outcome: 'merged', maintenanceSha: sha }; };
   const conflict = await work.reconcile('merged', meta, 4, 'main', accepted, saved);
   const after = await work.refresh('develop');
   if (clean) {
@@ -70,7 +72,7 @@ it('reverts multiple originals newest first and recognizes a previously publishe
   const follow = await edit('another typo', 'follow up');
   await work.push('develop', original);
   meta.originals = await work.originals(base, follow, new Set());
-  const save = async (sha: string) => { meta.maintenanceSha = sha; };
+  const save = async (sha: string) => { meta.state = { phase: 'SETTLED', outcome: 'closed', maintenanceSha: sha }; };
   await work.reconcile('closed', meta, 4, 'main', '', save);
   const after = await work.refresh('develop');
   expect(await work.local('show', '-s', '--format=%P', after)).toBe(follow);
@@ -83,55 +85,9 @@ it('reverts multiple originals newest first and recognizes a previously publishe
 it('rejects missing, reordered or invented original SHAs before publishing', () => {
   const a = '1'.repeat(40), b = '2'.repeat(40);
   const originals = [a,b].map(sha => ({ sha } as Original));
-  const unit = { action: 'create' as const, slug: 'sample', title: 'Sample', primaryAuthor: 'dev' };
+  const unit = { ...notes, action: 'create' as const, slug: 'sample', title: 'Sample' };
   for (const shas of [[a], [b,a], [a,a,b], [a,b,'3'.repeat(40)]])
     expect(() => validateUnits([{ ...unit, commitShas: shas }], originals, [])).toThrow();
-});
-
-it.each([false, true])('checks legacy MR provenance before deciding whether its source is covered (forged trailer %s)', async forged => {
-  const { root, work, repo, base, original, edit, meta } = await workspace();
-  const branch = 'detent/promote/old';
-  const sha = forged ? await edit('different change', 'old pick\n\n(cherry picked from commit ' + original + ')') : meta.head;
-  await work.push(branch, '');
-  await work.local('push', 'origin', 'HEAD:refs/merge-requests/8/head');
-  const owner = await repo.getOrCreateSession(1, 80, 'old batch', 'push:2:develop:branch::promote');
-  await repo.upsertMergeRequest({ sessionId: owner.id, worktreeId: null, targetProjectId: 2, targetProjectPath: 'org/repo2',
-    mrIid: 8, mrTitle: 'old', mrWebUrl: 'https://git.test/8', sourceBranch: branch, targetBranch: 'main', mrState: 'opened',
-    latestPipelineId: null, latestPipelineStatus: null });
-  const notes: string[] = [];
-  const config = loadConfig({ EPHEMERAL_ROOT: root, WATCHDOG_MAX_RECOVERIES: '0' });
-  class LocalGitLab extends GitLabClient { override buildAuthenticatedCloneUrl(url: string) { return url; } }
-  const gl = new LocalGitLab(config, async (request, init) => {
-    const path = new URL(String(request)).pathname.replace('/api/v4', '');
-    if (path === '/user') return Response.json({ id: 11, username: 'bot' });
-    if (/^\/projects\/[12]$/.test(path)) return Response.json({ id: Number(path.at(-1)), path_with_namespace: 'org/repo' + path.at(-1),
-      http_url_to_repo: 'file://' + root + '/' + path.at(-1) + '.git', default_branch: 'main' });
-    if (path.endsWith('/merge_requests/8')) return Response.json({ iid: 8, state: 'opened', sha,
-      source_project_id: 2, target_project_id: 2, source_branch: branch, target_branch: 'main', author: { id: 11, username: 'bot' },
-      diff_refs: { base_sha: base, head_sha: sha } });
-    if (path.includes('/repository/files/')) return new Response(null, { status: 404 });
-    if (path.endsWith('/notes')) {
-      notes.push(JSON.parse(String(init?.body)).body);
-      return Response.json({ id: notes.length });
-    }
-    throw Error('Unexpected GitLab resource ' + path);
-  });
-  await gl.initBotIdentity();
-  const controller = new PromotionController(config, repo, gl, { run: async () => { throw Error('unexpected split'); } }, new InteractionGateway(config, repo));
-  await controller.ingest({ eventId: 'first after upgrade', kind: 'push', project: { id: 2 }, ref: 'develop', actor: { id: 7 }, raw: {}, summary: 'develop' }, 0);
-  await controller.scan();
-  await controller.drain();
-  const [row] = await repo.listSessionMergeRequests(owner.id);
-  if (forged) {
-    expect(row.promotion).toBeFalsy();
-    expect(notes.join('\n')).toContain('晋级重试已用尽');
-    expect(await repo.getSession(owner.id)).toMatchObject({ status: 'FAILED', promotionDueAt: null });
-  } else {
-    expect(row.promotion?.originals.map(c => c.sha)).toEqual([original]);
-    expect(notes.join('\n')).toContain(row.mrWebUrl);
-    expect((await repo.getSession(owner.id))?.promotionBatch?.lastTip).toBe(original);
-  }
-  expect(await work.remoteHead(branch)).toBe(sha);
 });
 
 it('keeps the debounce deadline and deduplication across worker lifetimes and closes only an empty inbox', async () => {
@@ -221,43 +177,49 @@ it('inspects paginated branches and only exposes the managed callback after proj
   await expect(gl.inspectProject(2,[7])).rejects.toThrow(/权限/);
 });
 
-it.each(['safe', 'production rename', 'incomplete list', 'changed pipeline', 'concurrent append', 'identified author', 'requires decision', 'old waiver', 'obsolete pending review', 'interrupted revert question'] as const)(
+it.each(['safe', 'revoked rule', 'production rename', 'incomplete list', 'changed pipeline', 'concurrent append', 'splitting', 'lost lease', 'identified author', 'unidentified author', 'requires decision', 'old waiver', 'current waiver', 'obsolete pending review', 'interrupted revert question'] as const)(
   'recovers the current MR gate or terminal action from persistent state (%s)', async scenario => {
     const { work, meta, repo, s, root, original, edit } = await workspace();
-    const seed = join(root, 'seed');
-    await mkdir(join(seed, '.claude/agents'), { recursive: true });
-    await writeFile(join(seed, '.claude/agents/release-note-writer.md'), '---\nname: release-note-writer\ndescription: release notes\n---\n');
-    await git(['add', '.claude'], seed, root);
-    await git(['commit', '-m', 'install writer'], seed, root);
-    await git(['push', join(root, '1.git'), 'main'], seed, root);
     const branch = 'detent/promote/work';
     await work.push(branch, '');
+    let conflictTip: string | undefined;
     if (scenario === 'interrupted revert question') {
       await work.local('checkout', '--detach', original);
-      meta.terminalConflict = 'closed';
-      meta.conflictTip = await edit('later human change', 'update the same line');
+      conflictTip = await edit('later human change', 'update the same line');
+      meta.state = { phase: 'AWAITING_USER', head: meta.initialHead, terminal: 'closed', conflictTip, options: ['develop', 'wait'] };
       await work.push('develop', original);
     }
-    const sha = meta.head;
-    const pipeline = { id: 5, sha, ref: branch, status: 'success', web_url: 'https://ci.test/5' };
-    meta.review = { key: 'current-review', sha, base: await work.head('main'), pipeline: 5, status: 'success', ocr: 'PASSED', decision: { verdict: scenario === 'identified author' ? 'BLOCKED' : 'PASSED', reason: 'code review',
+    const sha = meta.initialHead;
+    const pipeline = { id: 5, sha, ref: branch, status: ['identified author','requires decision','unidentified author'].includes(scenario) ? 'failed' : 'success', web_url: 'https://ci.test/5' };
+    meta.review = { key: 'current-review', sha, base: await work.head('main'), pipeline: 5, status: pipeline.status, ocr: 'PASSED', decision: { verdict: scenario === 'identified author' ? 'BLOCKED' : 'PASSED', reason: 'code review',
       requiresDecision: scenario === 'requires decision', falsePositiveEvidence: null, responsibleSha: null }, log: '' };
-    await repo.updateSessionState(s.id, { promotionBatch: { project: 2, source: 'develop', target: 'main' } });
+    await repo.updateSessionState(s.id, { promotionBatch: { project: 2, source: 'develop', target: 'main', auto: true } });
     const mr = await repo.getOrCreateMrSession(2, 8, 'work');
     await repo.upsertMergeRequest({ sessionId: s.id, worktreeId: null, targetProjectId: 2, targetProjectPath: 'org/repo2', mrIid: 8,
       mrTitle: 'work', mrWebUrl: 'https://git.test/8', sourceBranch: branch, targetBranch: 'main', mrState: 'opened',
       latestPipelineId: 5, latestPipelineStatus: 'success', promotion: meta });
-    if (scenario === 'old waiver') {
+    if (scenario === 'old waiver' || scenario === 'current waiver') {
       meta.review.ocr = 'BLOCKED';
-      meta.review.decision.falsePositiveEvidence = 'The checker applies a different file contract.';
-      // Older installations stored only waivedSha. Neither an old-format waiver nor a waiver for another review applies.
-      Object.assign(meta, { waivedSha: sha, waivedReview: 'previous-review' });
+      meta.review.decision!.falsePositiveEvidence = 'The checker applies a different file contract.';
+      meta.state = { phase: 'WAIVED', head: sha, reviewKey: scenario === 'old waiver' ? 'previous-review' : meta.review.key };
       const [row] = await repo.findMergeRequest(2, 8);
       await repo.upsertMergeRequest({ ...row, promotion: meta });
     }
     if (scenario === 'obsolete pending review') {
       await repo.createApprovalRequest(mr.id, 'ASK_USER', 'promotion', { sha, reviewKey: 'older-failed-run', options: ['develop', 'wait'] });
       await repo.updateSessionState(mr.id, { status: 'WAITING_TOOL' });
+    }
+    if (scenario === 'safe') {
+      const bin = join(root, 'bin');
+      await mkdir(bin);
+      // Exercise the native subprocess boundary and require an actual changed Git range.
+      await writeFile(join(bin, 'ocr'), '#!/bin/sh\ngit -C "${13}" diff --quiet "$3" "$5"\n[ "$?" -eq 1 ] || exit 1\nprintf "[]"\n', { mode: 0o700 });
+      vi.stubEnv('PATH', bin + ':' + process.env.PATH);
+      onTestFinished(() => { vi.unstubAllEnvs(); });
+      meta.review = undefined;
+      meta.state = { phase: 'PARKED', head: original };
+      const [old] = await repo.findMergeRequest(2, 8);
+      await repo.upsertMergeRequest({ ...old, promotion: meta });
     }
     await repo.updateSessionState(mr.id, { promotionDueAt: new Date() });
     const notes: string[] = [];
@@ -269,6 +231,8 @@ it.each(['safe', 'production rename', 'incomplete list', 'changed pipeline', 'co
     const gl = new LocalGitLab(config, async (request, init) => {
       const path = new URL(String(request)).pathname.replace('/api/v4', '');
       if (path === '/user') return Response.json({ id: 11, username: 'bot' });
+      if (path.endsWith('/members/all/7')) return Response.json({ access_level: 40 });
+      if (/\/notes\/\d+$/.test(path)) return Response.json({ body: notes.at(-1) });
       if (path === '/users') return Response.json([]);
       if (scenario === 'identified author' && path.endsWith('/repository/files/users.json')) {
         const users = [{ id: 'author', gitlab: { username: 'jdoe' }, channels: { email: ['original@example.test'] } },
@@ -277,8 +241,11 @@ it.each(['safe', 'production rename', 'incomplete list', 'changed pipeline', 'co
       }
       if (/^\/projects\/[12]$/.test(path)) return Response.json({ id: Number(path.at(-1)), http_url_to_repo: 'file://' + root + '/' + path.at(-1) + '.git',
         path_with_namespace: 'org/repo' + path.at(-1), default_branch: 'main' });
+      if (path.endsWith('/repository/files/events.json')) return Response.json({ content: Buffer.from(JSON.stringify({ version: 1,
+        rules: [{ event: 'push', project: 'org/repo2', branch: 'develop', action: scenario === 'revoked rule' ? 'notify' : 'run',
+          hubIssueLabel: 'branch::promote' }] })).toString('base64') });
       if (path.includes('/repository/files/')) return new Response(null, { status: 404 });
-      if (path.endsWith('/repository/commits/develop')) return Response.json({ id: meta.conflictTip });
+      if (path.endsWith('/repository/commits/develop')) return Response.json({ id: conflictTip });
       if (path.endsWith('/pipelines')) return Response.json([pipeline]);
       if (path.endsWith('/diffs')) return Response.json([{ old_path: scenario === 'production rename' ? 'deploy/prod/config' : 'tracked', new_path: 'tracked' }]);
       if (path.endsWith('/notes')) {
@@ -296,18 +263,23 @@ it.each(['safe', 'production rename', 'incomplete list', 'changed pipeline', 'co
       if (path.endsWith('/merge_requests/8')) {
         if (init?.method === 'PUT') {
           description = JSON.parse(String(init.body)).description;
+          if (scenario === 'splitting') await repo.acquireSessionLease(s.id, 'batch-worker', 60);
+          if (scenario === 'lost lease') {
+            await repo.releaseSessionLease(mr.id, (await repo.getSession(mr.id))!.lockedByPod!);
+            await repo.acquireSessionLease(mr.id, 'replacement', 60);
+          }
           if (scenario === 'concurrent append') await repo.updateSessionState(s.id, { promotionBatch: { project: 2, source: 'develop', target: 'main',
-            plan: [{ action: 'append', mrIid: 8, commitShas: ['a'.repeat(40)], title: 'new work', primaryAuthor: 'A' }] } });
+            plan: [{ ...meta, action: 'append', mrIid: 8, commitShas: ['a'.repeat(40)], title: 'new work' }] } });
         }
         return Response.json({ iid: 8, title: 'work', source_project_id: 2, target_project_id: 2, source_branch: branch, target_branch: 'main',
           author: { id: 11, username: 'bot' }, state, sha, draft: false, has_conflicts: false, changes_count: scenario === 'incomplete list' ? '2' : '1',
-          head_pipeline: { ...pipeline, status: scenario === 'changed pipeline' && description ? 'failed' : 'success' } });
+          head_pipeline: { ...pipeline, status: scenario === 'changed pipeline' && description ? 'failed' : pipeline.status } });
       }
       throw Error('Unexpected GitLab resource ' + path);
     });
     await gl.initBotIdentity();
     const controller = new PromotionController(config, repo, gl, {
-      run: async () => JSON.stringify({ summary: 'fix', changes: 'change', impact: 'service', verification: 'checked', squashMessage: 'Fix' }),
+      run: async () => { throw Error('Unexpected model turn'); },
     }, new InteractionGateway(config, repo));
     await controller.scan();
     await controller.drain();
@@ -315,7 +287,7 @@ it.each(['safe', 'production rename', 'incomplete list', 'changed pipeline', 'co
       expect(notes.join('\n')).toContain('回退存在冲突');
       expect(await repo.getLatestPendingApproval(mr.id)).toMatchObject({ approvalType: 'ASK_USER', toolInput: { terminal: 'closed' } });
       expect((await repo.getSession(mr.id))?.status).toBe('WAITING_TOOL');
-      expect(await work.remoteHead('develop')).toBe(meta.conflictTip);
+      expect(await work.remoteHead('develop')).toBe(conflictTip);
       return;
     }
     if (scenario === 'identified author') {
@@ -323,6 +295,18 @@ it.each(['safe', 'production rename', 'incomplete list', 'changed pipeline', 'co
       expect(notes.join('\n')).not.toContain('@original');
       expect(notes.join('\n')).toContain('授权 Bot 自动修复');
       expect(state).toBe('opened');
+      return;
+    }
+    if (scenario === 'unidentified author') {
+      const card = (await repo.getLatestPendingApproval(mr.id))!;
+      expect(card.toolInput.options).toContain('fix');
+      const member = { userId: 7, username: 'maintainer', type: 'PROMPT' as const };
+      expect(await controller.answer(mr, { ...member, comment: '需要更多信息' }, card)).toBe(false);
+      expect(notes.at(-1)).toContain('请回复当前确认卡的选项编号');
+      for (const comment of ['1，不要自动修复', '1 还是 2？', '可以自动修复吗？', '“授权 Bot 自动修复”', '1，改选 2', '1，稍后补推'])
+        expect(await controller.answer(mr, { ...member, comment }, card)).toBe(false);
+      expect(await controller.answer(mr, { ...member, comment: '1，帮我修一下' }, card)).toBe(true);
+      expect(await repo.getLatestApproval(mr.id)).toMatchObject({ status: 'APPROVED', decidedBy: 'maintainer' });
       return;
     }
     if (scenario === 'old waiver') {
@@ -336,23 +320,33 @@ it.each(['safe', 'production rename', 'incomplete list', 'changed pipeline', 'co
       return;
     }
     if (scenario === 'requires decision') {
+      expect((await repo.getSession(mr.id))?.promotionDueAt).toBeNull();
       expect(await repo.getLatestPendingApproval(mr.id)).toMatchObject({ approvalType: 'ASK_USER' });
     } else {
       expect(description).toContain('org/repo1#72');
       expect(description).toContain(sha);
     }
-    expect(state).toBe(scenario === 'safe' ? 'merged' : 'opened');
-    if (scenario === 'safe') expect(squash).toContain('Co-authored-by: Original <original@example.test>');
+    expect(state).toBe(['safe', 'current waiver'].includes(scenario) ? 'merged' : 'opened');
+    if (scenario === 'current waiver') expect(description).toContain('OCR 人工豁免');
+    if (scenario === 'lost lease') expect(await repo.getSession(mr.id)).toMatchObject({ lockedByPod: 'replacement', recoveryAttempts: 0 });
+    if (scenario === 'safe') {
+      expect(notes.join('\n')).toMatch(/裁决：PASSED[\s\S]+原生 OCR：PASSED/);
+      expect(squash).toContain('Co-authored-by: Original <original@example.test>');
+    }
     if (scenario === 'production rename') expect(notes.join('\n')).toContain('生产路径，禁止 Bot 自动合并');
+    if (scenario === 'revoked rule') {
+      expect(notes.join('\n')).toContain('晋级规则已停用');
+      expect((await repo.getSession(mr.id))?.promotionDueAt).toBeNull();
+      expect((await repo.findMergeRequest(2, 8))[0].promotion?.state).toEqual({ phase: 'PARKED', head: sha });
+    }
     expect(await repo.getSession(s.id)).not.toMatchObject({ status: 'DONE' });
   });
 
-it('recovers a published branch after interrupted MR creation and reuses its batch and author history', async () => {
-  const { work, meta, repo, root } = await workspace();
+it.each(['repair', 'merge'])('resumes publication and serializes an append with a concurrent %s', async operation => {
+  const { work, meta, repo, root, edit, original } = await workspace();
   const seed = join(root, 'seed');
   await mkdir(join(seed, '.claude/agents'), { recursive: true });
-  for (const name of ['promote-splitter', 'release-note-writer'])
-    await writeFile(join(seed, '.claude/agents/' + name + '.md'), '---\nname: ' + name + '\ndescription: test role\n---\n');
+  await writeFile(join(seed, '.claude/agents/promote-splitter.md'), '---\nname: promote-splitter\ndescription: test role\n---\n');
   await git(['add', '.claude'], seed, root);
   await git(['commit', '-m', 'install promotion agents'], seed, root);
   await git(['push', join(root, '1.git'), 'main'], seed, root);
@@ -360,21 +354,27 @@ it('recovers a published branch after interrupted MR creation and reuses its bat
   const boards: { iid: number; title: string; description: string }[] = [];
   const mrs: { iid: number; title: string; source_branch: string; target_branch: string; web_url: string }[] = [];
   const comments: string[] = [];
-  let interrupted = false;
+  let interrupted = false, merged = false;
   class LocalGitLab extends GitLabClient { override buildAuthenticatedCloneUrl(url: string) { return url; } }
   const gl = new LocalGitLab(config, async (request, init) => {
     const path = new URL(String(request)).pathname.replace('/api/v4', '');
     if (path === '/user') return Response.json({ id: 11, username: 'bot' });
     if (/^\/projects\/[12]$/.test(path)) return Response.json({ id: Number(path.at(-1)),
       http_url_to_repo: 'file://' + root + '/' + path.at(-1) + '.git', path_with_namespace: 'org/repo' + path.at(-1), default_branch: 'main' });
-    if (decodeURIComponent(path).endsWith('/repository/files/projects/org/repo2.md'))
-      return Response.json({ content: Buffer.from('晋级目标分支：main。\n明确缺陷允许 Bot 自动修复。').toString('base64') });
+    if (path.endsWith('/files/events.json')) return Response.json({ content: Buffer.from(JSON.stringify({ version: 1,
+      rules: [{ event: 'push', project: 'org/repo2', branch: 'develop', action: 'update', status: 'ready', actionType: 'semantic', allowedActions: ['run','notify'], hubIssueLabel: 'branch::promote',
+        targetBranch: 'main', fixMode: 'auto' }] })).toString('base64') });
     if (path.includes('/repository/files/')) return new Response(null, { status: 404 });
     if (path === '/projects/1/issues') {
       if (init?.method !== 'POST') return Response.json(boards);
       const issue = { iid: 80 + boards.length, ...JSON.parse(String(init.body)), author: { id: 11 } };
       boards.push(issue);
       return Response.json(issue);
+    }
+    if (path.endsWith('/merge_requests/9')) {
+      const mr = mrs[0];
+      return Response.json({ ...mr, state: merged ? 'merged' : 'opened', source_project_id: 2, target_project_id: 2, author: { id: 11 },
+        sha: await work.remoteHead(mr.source_branch) });
     }
     if (path.endsWith('/merge_requests') && init?.method === 'GET') return Response.json(mrs);
     if (path.endsWith('/merge_requests') && init?.method === 'POST') {
@@ -395,20 +395,20 @@ it('recovers a published branch after interrupted MR creation and reuses its bat
   await gl.initBotIdentity();
   const controller = () => new PromotionController(config, repo, gl, { run: async turn => {
     const { input } = JSON.parse(turn.prompt);
-    return turn.issueLabels?.includes('agent::promote-splitter') ? JSON.stringify({ units: [{ action: 'create', slug: 'probe',
-      title: 'probe', commitShas: input.commits.map((c: Original) => c.sha), primaryAuthor: 'Original' }] }) :
-      JSON.stringify({ summary: 'probe', changes: 'change', impact: 'service', verification: 'pending', squashMessage: 'Probe' });
+    expect(turn.issueLabels).toContain('agent::promote-splitter');
+    return JSON.stringify({ units: [{ ...notes, action: 'create', slug: 'probe',
+      title: 'probe', commitShas: input.commits.map((c: Original) => c.sha) }] });
   } }, new InteractionGateway(config, repo));
   const first = controller();
-  await first.ingest({ kind: 'push', eventId: 'delivery', project: { id: 2, path: 'org/repo2' }, ref: 'develop', actor: { id: 7 },
-    raw: {}, summary: 'develop' }, 0);
+  await first.ingest({ kind: 'push', eventId: 'delivery', action: 'update', status: 'ready', project: { id: 2, path: 'org/repo2' }, ref: 'develop', actor: { id: 7 },
+    raw: {}, summary: 'develop' }, { target: 'staging', auto: false, debounceSeconds: 0 });
   await first.scan();
   await first.drain();
   const session = (await repo.getSessionByIssue(1, 80))!;
-  expect(session.promotionBatch?.plan?.[0].preparedHead).toBeTruthy();
+  expect(session.promotionBatch).toMatchObject({ auto: true, target: 'main', plan: [{ commitShas: [meta.originals[0].sha] }] });
   const branch = 'detent/promote/probe-' + meta.originals[0].sha.slice(0, 10);
   const head = await work.remoteHead(branch);
-  expect(head).toBe(session.promotionBatch!.plan![0].preparedHead);
+  expect(head).toMatch(/^[a-f0-9]{40}$/);
   expect(mrs).toHaveLength(0);
   await repo.updateSessionState(session.id, { promotionDueAt: new Date() });
   const replacement = controller();
@@ -419,8 +419,48 @@ it('recovers a published branch after interrupted MR creation and reuses its bat
   expect(await work.remoteHead(branch)).toBe(head);
   expect(comments.some(n => n.includes(mrs[0].web_url))).toBe(true);
   expect((await repo.findMergeRequest(2,9))[0].promotion?.originals.map(c => [c.sha,c.email])).toEqual([[meta.originals[0].sha,'original@example.test']]);
-  expect((await repo.getSessionByMr(2,9))?.promotionDueAt).toBeTruthy();
-});
+  const mr = (await repo.getSessionByMr(2,9))!;
+  expect(mr.promotionDueAt).toBeTruthy();
+  // A different pod already evaluating the old SHA must finish before the batch reads or replaces its metadata.
+  await repo.acquireSessionLease(mr.id, 'review-in-flight', 60);
+  await work.local('checkout', '--detach', original);
+  const follow = await edit('follow-up', 'continue the same change');
+  await work.push('develop', original);
+  const batch = (await repo.getSession(session.id))!.promotionBatch!;
+  expect(batch.plan).toBeUndefined();
+  expect(await repo.hasPendingPush(session.id)).toBe(false);
+  batch.plan = [{ ...notes, action: 'append', mrIid: 9, title: 'probe', commitShas: [follow] }];
+  await repo.updateSessionState(session.id, { promotionBatch: batch, promotionDueAt: new Date() });
+  const publishing = controller();
+  await publishing.scan();
+  await publishing.drain();
+  expect(await work.remoteHead(branch)).toBe(head);
+  expect((await repo.getSession(session.id))?.promotionBatch?.plan).toEqual(batch.plan);
+  if (operation === 'merge') merged = true; // GitLab accepted the pre-append SHA under the earlier MR lease.
+  else {
+    const [latest] = await repo.findMergeRequest(2, 9);
+    latest.promotion!.attempts = 1;
+    latest.promotion!.changes = 'A completed repair';
+    await repo.upsertMergeRequest(latest);
+  }
+  await repo.updateSessionState(mr.id, { promotionDueAt: null });
+  await repo.releaseSessionLease(mr.id, 'review-in-flight');
+  await repo.updateSessionState(session.id, { promotionDueAt: new Date() });
+  const resumed = controller();
+  await resumed.scan();
+  await resumed.drain();
+  const appended = (await repo.findMergeRequest(2, 9))[0].promotion!;
+  if (merged) {
+    expect(appended.originals.map(c => c.sha)).toEqual([original]);
+    expect(await work.remoteHead(branch)).toBe(head);
+    expect((await repo.getSession(session.id))?.promotionBatch?.plan).toBeUndefined();
+    expect((await repo.getSession(session.id))?.promotionDueAt).toBeTruthy();
+    return;
+  }
+  expect(appended.attempts).toBe(1);
+  expect(appended.changes).toContain('A completed repair');
+  expect(appended.originals.map(c => c.sha)).toEqual([original, follow]);
+}, 15000);
 
 it('promotes a clean feature merge once and preserves the two feature authors', async () => {
   const { work, base, original } = await workspace();
@@ -452,16 +492,16 @@ it('recovers a first-parent pick and preserves an originally empty commit', asyn
   await work.local('commit', '--allow-empty', '-m', 'Trigger build');
   const empty = await work.local('rev-parse', 'HEAD');
   const head = await work.pick(base, [merge, empty]);
-  await work.local('push', 'origin', 'HEAD:refs/merge-requests/8/head');
-  const result = await work.recoverOriginals(8, base, head, empty);
-  expect(result.initialHead).toBe(head);
-  expect(result.originals.map(c => [c.sha, c.paths])).toEqual([[merge, ['added']], [empty, []]]);
+  expect((await work.local('log', '--format=%B', base + '..' + head))).toContain(empty);
+  expect(await work.local('diff', other, head)).toBe('');
+  const result = await work.originals(base, empty, new Set([original]));
+  expect(result.map(c => [c.sha, c.paths])).toEqual([[other, ['added']], [empty, []]]);
 });
 
 it('schedules queue predecessors first and rejects backward or unqueued dependencies', () => {
   const a = 'a'.repeat(40), b = 'b'.repeat(40);
   const originals = [a,b].map(sha => ({ sha, paths: ['orders.sh'] } as Original));
-  const one = { action: 'create' as const, slug: 'one', title: 'first', commitShas: [a], primaryAuthor: 'Dev', queueLabel: 'queue::orders-1' };
+  const one = { ...notes, action: 'create' as const, slug: 'one', title: 'first', commitShas: [a], queueLabel: 'queue::orders-1' };
   const two = { ...one, slug: 'two', commitShas: [b], dependsOn: [a], queueLabel: 'queue::orders-2' };
   expect(validateUnits([two,one], originals, []).map(u => u.slug)).toEqual(['one','two']);
   expect(() => validateUnits([{ ...one, dependsOn: [b] },two], originals, [])).toThrow(/依赖/);

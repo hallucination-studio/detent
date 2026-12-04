@@ -21,6 +21,7 @@ const fields = z.object({
   allowedActions: z.array(action).nonempty().optional(), fallbackAction: action.optional(), promptHint: z.string().optional(),
   notifyTarget: z.enum(['resource', 'hub_issue', 'commit']).optional(), hubIssueLabel: z.string().optional(),
   maxAutoFixAttempts: z.number().int().min(0).max(10).optional(),
+  targetBranch: z.string().trim().min(1).optional(), fixMode: z.enum(['ask', 'auto']).optional(),
   reuseActiveIssue: z.boolean().optional(), debounceSeconds: z.number().int().min(0).max(600).optional(),
 });
 // With actionType present, action filters the GitLab action. Otherwise action selects the route.
@@ -68,12 +69,15 @@ function owns(rule: EventPolicyRule, event: NormalizedGitLabEvent, bot?: GitLabU
     .some(text => text && hasBotMention(text, bot?.username));
   return true;
 }
-export async function evaluateEventPolicy(policy: Policy, event: NormalizedGitLabEvent,
-  options: { decision?: DecisionClient; bot?: GitLabUser } = {}) {
-  const rule = policy.rules.find(r => matches(r.event, kind => kind === '*' || kind === event.kind) &&
+export function matchEventRule(policy: Policy, event: NormalizedGitLabEvent, bot?: GitLabUser) {
+  return policy.rules.find(r => matches(r.event, kind => kind === '*' || kind === event.kind) &&
     matches(r.action, action => action === event.action) && matches(r.status, status => status === event.status) &&
     matchesProject(r.project, event.project) &&
-    matches(r.branch, branch => glob(branch, event.ref)) && owns(r, event, options.bot));
+    matches(r.branch, branch => glob(branch, event.ref)) && owns(r, event, bot));
+}
+export async function evaluateEventPolicy(policy: Policy, event: NormalizedGitLabEvent,
+  options: { decision?: DecisionClient; bot?: GitLabUser } = {}) {
+  const rule = matchEventRule(policy, event, options.bot);
   if (!rule) return { action: 'ignore' as const };
   if (rule.actionType !== 'semantic') return { action: rule.actionType, rule };
   const choices = rule.allowedActions ?? action.options;
@@ -143,7 +147,9 @@ export function matchHubEvent(gitlab: GitLabClient, config: AppConfig, event: No
       if (!isCiStatusEvent(event.kind) && event.actor?.id !== undefined &&
           !await gitlab.hasApprovalPermission(event.project.id ?? hub, event.actor.id)) return;
       if (event.kind === 'push' && rule?.hubIssueLabel === 'branch::promote') {
-        if (event.actor?.id && event.project.id) await promotion?.ingest(event, rule.debounceSeconds, claim);
+        if (event.actor?.id && event.project.id) await promotion?.ingest(event, {
+          target: rule.targetBranch ?? 'main', auto: rule.fixMode === 'auto', debounceSeconds: rule.debounceSeconds ?? 15,
+        }, claim);
         return;
       }
       const source = event.project.id && `GitLab 来源项目：${event.project.path ?? ''} (project: ${event.project.id})`;

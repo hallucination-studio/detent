@@ -454,8 +454,11 @@ it('confines generic requests to v4, pins hook credentials and scrubs returned s
   expect(JSON.parse(String(http.mock.lastCall![1]?.body)).body).toBe('reviewed\n\\/close');
   const result = await client.api('GET', '/api/v4/projects/org%2Frepo');
   expect(result).toEqual({ access_token: '***', message: '***', api_key: '***', webhook: '***', remote: 'https://oauth2:***@git.test/a', nested: [{ value: '***' }] });
-  await client.api('POST', '/api/v4/projects/7/hooks', { url: '$detent_webhook' });
-  expect(JSON.parse(String(http.mock.lastCall![1]!.body))).toMatchObject({ url: 'https://hub.test/webhooks/gitlab', token: 'hook-secret' });
+  for (const push_events of [undefined, true, false, 'true']) {
+    await client.api('POST', '/api/v4/projects/7/hooks', { url: '$detent_webhook', push_events, enable_ssl_verification: false, pipeline_events: false });
+    expect(JSON.parse(String(http.mock.lastCall![1]!.body))).toMatchObject({ url: 'https://hub.test/webhooks/gitlab', token: 'hook-secret',
+      enable_ssl_verification: true, pipeline_events: true, push_events: push_events === true });
+  }
   await client.api('POST', '/api/v4/projects/7/hooks', { url: 'https://elsewhere.test' });
   expect(http.mock.lastCall![1]?.body).not.toContain('hook-secret');
   http.mockResolvedValueOnce(Response.json({ id: 5, slug: 'chat', active: true, properties: { url: 'https://chat.test/secret' } }));

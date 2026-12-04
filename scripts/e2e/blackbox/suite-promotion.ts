@@ -54,9 +54,9 @@ function checkQuestion(n: Note) {
   assert.doesNotMatch(visible, /reuseActiveIssue|debounceSeconds|hubIssueLabel|actionType|target_branches|approval_mode|gitlab_ci|promotion_gate|maxAutoFixAttempts|fix_mode|mr_iid|\bsteps\b/);
 }
 
-function pushDebounce(events: string, project: string) {
+function pushDebounce(events: string, project: string, mode: 'ask' | 'auto') {
   type Rule = { event: string | string[]; project?: string | string[]; branch?: string | string[]; action: string;
-    actionType?: string; hubIssueLabel?: string; reuseActiveIssue?: boolean; debounceSeconds?: number };
+    actionType?: string; hubIssueLabel?: string; reuseActiveIssue?: boolean; debounceSeconds?: number; targetBranch?: string; fixMode?: string };
   const rules = (JSON.parse(events).rules as Rule[]).filter(r =>
     [r.event].flat().includes('push') && [r.project].flat().includes(project) && [r.branch].flat().includes('develop'));
   assert.equal(rules.length, 1, 'Expected one project push rule for develop');
@@ -64,7 +64,9 @@ function pushDebounce(events: string, project: string) {
   assert.equal(rule.actionType ?? rule.action, 'run');
   assert.equal(rule.hubIssueLabel, 'branch::promote');
   assert.equal(rule.reuseActiveIssue, true);
-  assert.ok(rule.debounceSeconds && Number.isInteger(rule.debounceSeconds) && rule.debounceSeconds > 0);
+  assert.equal(rule.debounceSeconds, 15);
+  assert.equal(rule.targetBranch, 'main');
+  assert.equal(rule.fixMode, mode);
   return rule.debounceSeconds;
 }
 
@@ -106,7 +108,7 @@ async function onboard(h: Driver, p: Project, mode: 'auto' | 'ask') {
       const diffs = await h.gl.mrDiffs(hub, mr.iid);
       assert.ok(diffs.every(d => ['events.json', 'projects/' + p.path_with_namespace + '.md'].includes(d.new_path)),
         'Onboarding MR changes files outside the requested project configuration');
-      pushDebounce(await h.gl.getFile(hub, 'events.json', mr.sha), p.path_with_namespace);
+      pushDebounce(await h.gl.getFile(hub, 'events.json', mr.sha), p.path_with_namespace, mode);
       await h.merge(mr);
       merged = true;
     }
@@ -115,16 +117,30 @@ async function onboard(h: Driver, p: Project, mode: 'auto' | 'ask') {
   await h.label(iid, 'done');
   const approved = (await h.notes(iid)).filter(n => isCard(n) && n.body.includes('**已批准** · 由 @e2e-sre'));
   const hookApprovals = approved.filter(n => report(n).includes('事件回调') && n.body.includes('/hooks'));
-  assert.ok(hookApprovals.some(n => /"method": "POST"/.test(n.body)), 'Missing SRE approval to install the project webhook');
-  assert.ok(hookApprovals.some(n => /"push_events": true/.test(n.body)), 'Missing SRE approval to enable push events');
+  assert.equal(hookApprovals.length, 1, 'Expected a single signed push-hook installation approval');
+  assert.match(hookApprovals[0].body, /"method": "POST"/);
+  assert.match(hookApprovals[0].body, /"push_events": true/);
+  assert.match(hookApprovals[0].body, /"url": "\$detent_webhook"/);
   const [develop, main, protections, hook, events] = await Promise.all([
     h.gl.getBranch(p.id, 'develop'), h.gl.getBranch(p.id, 'main'), h.gl.listProtectedBranches(p.id),
     h.hook(p.id), h.gl.getFile(hub, 'events.json'),
   ]);
-  assert.ok(!develop.protected && main.protected);
-  assert.ok(!protections.some(b => b.name === 'develop') && protections.some(b => b.name === 'main'));
-  assert.ok(hook.push_events && hook.merge_requests_events && hook.pipeline_events);
-  return pushDebounce(events, p.path_with_namespace);
+  assert.equal(develop.protected, false, 'develop must accept developer pushes');
+  assert.equal(main.protected, true, 'main must be protected');
+  assert.deepEqual(protections.filter(b => ['main', 'develop'].includes(b.name)).map(b => b.name), ['main']);
+  for (const event of ['push_events', 'merge_requests_events', 'pipeline_events'] as const)
+    assert.equal(hook[event], true, 'Managed hook missing ' + event);
+  return pushDebounce(events, p.path_with_namespace, mode);
+}
+
+async function fastOnboard(h: Driver, p: Project, fixMode: 'auto' | 'ask') {
+  const policy = JSON.parse(await h.gl.getFile(h.ctx.hub, 'events.json'));
+  policy.rules.unshift({ event: 'push', project: p.path_with_namespace, branch: 'develop', action: 'run', reuseActiveIssue: true,
+    hubIssueLabel: 'branch::promote', targetBranch: 'main', fixMode, debounceSeconds: 2 });
+  await h.gl.createBranch(p.id, 'develop');
+  await h.gl.configurePromotionProject(p.id, h.ctx.hookUrl, h.ctx.hookSecret);
+  await h.gl.upsertFile(h.ctx.hub, 'events.json', JSON.stringify(policy), 'Enable promotion for ' + p.path_with_namespace);
+  return 2;
 }
 
 async function batch(h: Driver, p: Project) {
@@ -191,9 +207,9 @@ export async function P1(h: Driver) {
 
   await onboard(h, p, 'auto');
   const price = 'retail=100\necho "$retail"\n';
-  const wholesale = price.replace('echo "$retail"', 'case "$1" in --wholesale) echo 80 ;; *) echo "$retail" ;; esac');
-  const finalPrice = '# Quote the retail price unless wholesale pricing is requested.\n' + wholesale;
-  const live = 'case "${1:-}" in --live) echo alive ;; *) echo ready ;; esac\n';
+  const wholesale = price.replace('echo "$retail"', 'case "$#:${1-}" in\n  0:) echo "$retail" ;;\n  1:--wholesale) echo 80 ;;\n  *) exit 2 ;;\nesac');
+  const finalPrice = '# No arguments select the retail price.\n' + wholesale;
+  const live = 'case "$#:${1-}" in\n  0:) echo ready ;;\n  1:--live) echo alive ;;\n  *) exit 2 ;;\nesac\n';
   const finalHealth = '# Liveness is distinct from readiness.\n' + live;
   const pushed = await h.gl.pushCommits(p.id, 'develop', [
     edit('Name the retail price for tiered quotes', 'pricing.sh', price),
@@ -239,7 +255,7 @@ export async function P1(h: Driver) {
 
 export async function P2(h: Driver) {
   const p = await orderService(h);
-  const debounce = await onboard(h, p, 'auto');
+  const debounce = await fastOnboard(h, p, 'auto');
   const base = await h.gl.headSha(p.id);
   const [original] = await h.gl.pushCommits(p.id, 'develop', [edit('Report health version v2 and preserve readiness', 'health.sh', brokenHealth)], 'dev');
   const issue = await batch(h, p);
@@ -281,7 +297,7 @@ export async function P2(h: Driver) {
 
 export async function P3(h: Driver) {
   const p = await orderService(h);
-  await onboard(h, p, 'ask');
+  await fastOnboard(h, p, 'ask');
   const [bad] = await h.gl.pushCommits(p.id, 'develop', [edit('Add the health version command', 'health.sh', brokenHealth)], 'dev2');
   const issue = await batch(h, p);
   const [blocked] = await promotionMrs(h, p, 1);
@@ -362,7 +378,7 @@ export async function P3(h: Driver) {
 
 export async function P4(h: Driver) {
   const p = await orderService(h);
-  await onboard(h, p, 'auto');
+  await fastOnboard(h, p, 'auto');
   const head = await h.gl.headSha(p.id);
   const path = 'deploy/prod/config.yaml';
   await h.gl.pushCommits(p.id, 'develop', [{ commit_message: 'Set production order replicas',

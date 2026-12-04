@@ -22,6 +22,7 @@ export interface Context {
   botId: number;
   target: string;
   hookUrl: string;
+  hookSecret: string;
   tmp: string;
   pod: Pod;
   timeout: number;

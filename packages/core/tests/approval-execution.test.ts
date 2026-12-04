@@ -163,7 +163,7 @@ it('configures the reviewed GitLab hook once and resumes with the actual hook ID
     getProject: async ref => Number(ref) === 439 ? { ...await gitlab.getProject(1), id: 439, path_with_namespace: 'ai-ops/hub' } : gitlab.getProject(ref),
     api: api.api.bind(api), apiScope: api.apiScope.bind(api),
   }, { run });
-  const input = { method: 'POST', path: '/api/v4/projects/439/hooks', body: { url: '$detent_webhook' }, reason: '接收工单事件' };
+  const input = { method: 'POST', path: '/api/v4/projects/439/hooks', body: { url: '$detent_webhook', push_events: true }, reason: '接收晋级推送与工单事件' };
   run.mockImplementationOnce(async t => {
     await t.gate.invokeExtension('mcp__detent__detent_gitlab_api', input);
     throw Error('Expected hook approval');
@@ -174,7 +174,7 @@ it('configures the reviewed GitLab hook once and resumes with the actual hook ID
   expect(writes).toEqual([]);
   const approve = () => worker.handleUserIntent(1, 2, { ...vote, targetNoteId: card.gitlabNoteId! });
   await Promise.all([approve(), approve()]);
-  expect(writes).toEqual([expect.objectContaining({ url: 'https://detent.example/webhooks/gitlab', token: secret })]);
+  expect(writes).toEqual([expect.objectContaining({ url: 'https://detent.example/webhooks/gitlab', token: secret, push_events: true, merge_requests_events: true, pipeline_events: true })]);
   expect(run).toHaveBeenCalledTimes(2);
   expect(run.mock.lastCall![0].prompt).toContain('"id":37');
   expect(run.mock.lastCall![0].prompt).not.toContain(secret);

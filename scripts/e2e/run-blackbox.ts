@@ -49,8 +49,8 @@ function select() {
     selected = selected.filter(c => ids.includes(c.id));
   }
   const fixedPort = !!(Number(process.env.E2E_POD_PORT) || process.env.E2E_DETENT_PUBLIC_URL);
-  const parallelAutonomy = !fixedPort && selected.every(c => c.suite === 'autonomy');
-  const concurrency = Number(values.concurrency ?? (parallelAutonomy ? 2 : 1));
+  const parallelSuite = !fixedPort && selected.every(c => c.suite === 'autonomy' || c.suite === 'promotion');
+  const concurrency = Number(values.concurrency ?? (parallelSuite ? 2 : 1));
   assert.ok(Number.isSafeInteger(concurrency) && concurrency > 0, '--concurrency must be a positive integer');
   if (selected.length > 1 && concurrency > 1) {
     assert.ok(!fixedPort, 'Parallel runs require a distinct webhook port per case. Unset E2E_POD_PORT and E2E_DETENT_PUBLIC_URL.');
@@ -366,7 +366,7 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
     catch (e) {
       throw Error('Pod startup failed (WATCHDOG_INTERVAL_MS=' + env.WATCHDOG_INTERVAL_MS + '): ' + errorText(e), { cause: e });
     }
-    driver = new Driver({ gl, hub, database: stack.mysql.database, web, api, ansible, helm, botId, tmp, hookUrl: publicUrl + '/webhooks/gitlab',
+    driver = new Driver({ gl, hub, database: stack.mysql.database, web, api, ansible, helm, botId, tmp, hookSecret, hookUrl: publicUrl + '/webhooks/gitlab',
       target: stack.targetContainerName, pod, timeout, cleanup, addSecrets: (...values) => audit.add(...values), mcp, upgrade: image ? bootstrap : undefined });
     if (test.suite === 'autonomy') {
       // GitLab publishes new private projects before inherited access is visible to the members' PATs.

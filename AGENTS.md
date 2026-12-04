@@ -16,7 +16,7 @@
   - 包含：`@detent/core` 零业务污染边界、无状态沙箱与 MySQL 增量写入、生产三道门禁、反过度设计/过度实现、反静默吞日志、严重性能隐患、反机械单元测试专项红线。
 - **会话自主性与审批**：新 Issue 默认允许沙箱开发，`/plan` 进入方案模式，`/mode ask|auto|turbo` 按 Hub 权限切换外部操作审批。V7 Phase 4 在单条轮次评论中展示 Todo 和子智能体协作。Hub 使用根 AGENTS.md、skills/ 和原生 .claude/agents/，标签不参与工具审批分级。V7 Phase 3 以 `detent_gitlab_api`、`jms_exec` 和 `jms_job` 承接接入、巡检与交付。Claude bridge 先执行根守卫，再应用 SDK 日常权限与 PermissionRequest 裁决。Hub 可用 `.claude/settings.json` 声明 deny/ask。治理写入、生产直执、跨会话 MR 校验与审计边界见 [架构设计](docs/DESIGN.md) 的 `PermissionGate` 说明。
 - **MR 会话与 OCR**：MR 接单、CI 修复和发版职责见 [设计第九章](docs/DESIGN.md#九-mr-会话hub-用户目录与原生-ocr)。Issue 与 MR 会话共用方案、工具和提问审批卡。
-- **分支晋级**：显式接入的推送由父进程 PromotionController 持租约执行 Git 和 MR 状态流转。四个原生 Agent 提供拆单、审查、修复与发布说明。持久化、生产合并守卫与回流规则见设计第八章。
+- **分支晋级**：显式接入的推送由父进程 PromotionController 持租约执行 Git 和 MR 状态流转。三个原生 Agent 分别负责拆单、异常归因和修复。晋级目标与修复策略读取 events.json，CI 与原生 OCR 通过后由父进程核验合并门禁。持久化、生产合并守卫与回流规则见设计第八章。
 - **环境变量与 Hub 工作区规范示例**：[.env.example](.env.example)、[examples/hub-workspace/AGENTS.md](examples/hub-workspace/AGENTS.md)
 
 ---

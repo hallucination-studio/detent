@@ -87,13 +87,10 @@ export class InMemoryDetentRepository implements DetentRepository {
       const s = this.sessions.get(mr.sessionId);
       if (!mr.promotion || mr.targetBranch !== target || s?.sourceKey !== sourceKey || s.hubIssueIid <= afterIid) continue;
       for (const original of mr.promotion.originals) covered.add(original.sha);
-      if (mr.promotion.maintenanceSha) covered.add(mr.promotion.maintenanceSha);
+      const state = mr.promotion.state;
+      if (state.phase === 'SETTLED' && state.maintenanceSha) covered.add(state.maintenanceSha);
     }
     return covered;
-  }
-  async legacyPromotionMrs(key: string, project: number, target: string) {
-    return structuredClone([...this.mrs.values()].filter(r => !r.promotion && r.targetProjectId === project &&
-      r.targetBranch === target && r.sourceBranch.startsWith('detent/promote/') && this.sessions.get(r.sessionId)?.sourceKey === key));
   }
   async enqueuePromotion(input: InboxInput, batch: NonNullable<IssueSessionRow['promotionBatch']>, seconds: number, claimUntil?: Date) {
     const s = this.sessions.get(input.sessionId)!;
@@ -340,10 +337,11 @@ export class InMemoryDetentRepository implements DetentRepository {
   async archiveWorktree(id: string) {
     this.trees.get(id)!.status = 'ARCHIVED';
   }
-  async upsertMergeRequest(row: MR) {
+  async upsertMergeRequest(row: MR, expectedInitialHead?: string) {
     const previous = [...this.mrs.values()].find(
       (m) => m.sessionId === row.sessionId && m.targetProjectId === row.targetProjectId && m.mrIid === row.mrIid,
     );
+    if (expectedInitialHead && previous?.promotion?.initialHead !== expectedInitialHead) throw Error('晋级 MR 已追加提交');
     const {
       mergeCommitSha = previous?.mergeCommitSha ?? null,
       mergedBy = previous?.mergedBy ?? null,

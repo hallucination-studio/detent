@@ -118,7 +118,6 @@ export interface DetentRepository {
   enqueuePromotion(input: InboxInput, batch: NonNullable<IssueSessionRow['promotionBatch']>, seconds: number, claimUntil?: Date): Promise<'queued' | 'duplicate' | 'closed'>;
   previousPromotionTip(sourceKey: string, target: string): Promise<{ iid: number; tip: string } | undefined>;
   promotionCoverage(sourceKey: string, target: string, afterIid: number): Promise<Set<string>>;
-  legacyPromotionMrs(sourceKey: string, project: number, target: string): Promise<SessionMergeRequestRow[]>;
   createSessionWatches(inputs: NewSessionWatch[]): Promise<SessionWatchRow[]>;
   listSessionWatches(sessionId: string, onlyPending?: boolean): Promise<SessionWatchRow[]>;
   listProjectPendingWatches(projectId: number, kind?: WatchKind): Promise<SessionWatchRow[]>;
@@ -161,7 +160,7 @@ export interface DetentRepository {
   listActiveWorktrees(id: string): Promise<SessionWorktreeRow[]>;
   updateWorktreeCheckpoint(id: string, sha: string, patch: string | null): Promise<void>;
   archiveWorktree(id: string): Promise<void>;
-  upsertMergeRequest(row: MR): Promise<SessionMergeRequestRow>;
+  upsertMergeRequest(row: MR, expectedInitialHead?: string): Promise<SessionMergeRequestRow>;
   listSessionMergeRequests(id: string): Promise<SessionMergeRequestRow[]>;
   findMergeRequest(targetProjectId: number, mrIid: number): Promise<SessionMergeRequestRow[]>;
   markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string): Promise<boolean>;
@@ -237,7 +236,7 @@ export class MySqlDetentRepository implements DetentRepository {
   }
   async promotionCoverage(sourceKey: string, target: string, afterIid: number) {
     const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT JSON_EXTRACT(m.promotion,'$.originals[*].sha') AS shas,
-      m.promotion->>'$.maintenanceSha' AS maintenance FROM issue_sessions s JOIN session_merge_requests m ON m.session_id=s.id
+      m.promotion->>'$.state.maintenanceSha' AS maintenance FROM issue_sessions s JOIN session_merge_requests m ON m.session_id=s.id
       WHERE s.source_key=? AND s.hub_issue_iid>? AND m.target_branch=? AND m.promotion IS NOT NULL`, [sourceKey, afterIid, target]);
     const covered = new Set<string>();
     for (const row of rows) {
@@ -245,11 +244,6 @@ export class MySqlDetentRepository implements DetentRepository {
       if (row.maintenance) covered.add(row.maintenance);
     }
     return covered;
-  }
-  legacyPromotionMrs(sourceKey: string, project: number, target: string) {
-    return this.rows<SessionMergeRequestRow>('session_merge_requests',
-      "session_id IN (SELECT id FROM issue_sessions WHERE source_key=?) AND target_project_id=? AND target_branch=? AND source_branch LIKE 'detent/promote/%' AND promotion IS NULL",
-      [sourceKey, project, target]);
   }
   enqueuePromotion(input: InboxInput, batch: NonNullable<IssueSessionRow['promotionBatch']>, seconds: number, claimUntil?: Date) {
     return this.transaction(async cx => {
@@ -647,13 +641,14 @@ export class MySqlDetentRepository implements DetentRepository {
   async archiveWorktree(id: string) {
     await this.change("UPDATE session_worktrees SET status='ARCHIVED' WHERE id=?", [id]);
   }
-  upsertMergeRequest(row: MR) {
-    return this.upsert<SessionMergeRequestRow>(
-      'session_merge_requests',
-      row,
-      'session_id=? AND target_project_id=? AND mr_iid=?',
-      [row.sessionId, row.targetProjectId, row.mrIid],
-    );
+  async upsertMergeRequest(row: MR, expectedInitialHead?: string) {
+    const key = 'session_id=? AND target_project_id=? AND mr_iid=?';
+    const args = [row.sessionId, row.targetProjectId, row.mrIid];
+    if (!expectedInitialHead) return this.upsert<SessionMergeRequestRow>('session_merge_requests', row, key, args);
+    // An independent batch lease may have appended new originals since this MR evaluation began.
+    if (!await this.change("UPDATE session_merge_requests SET ? WHERE " + key + " AND promotion->>'$.initialHead'=?",
+      [columns(row), ...args, expectedInitialHead])) throw Error('晋级 MR 已追加提交，将重新核验');
+    return (await this.rows<SessionMergeRequestRow>('session_merge_requests', key, args))[0];
   }
   listSessionMergeRequests(id: string) {
     return this.rows<SessionMergeRequestRow>('session_merge_requests', 'session_id=?', [id]);

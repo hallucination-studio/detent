@@ -1,35 +1,37 @@
 import { z } from 'zod';
-import type { SessionMergeRequestRow } from '../types.js';
+import type { NormalizedGitLabEvent, SessionMergeRequestRow } from '../types.js';
 
 const sha = z.string().regex(/^[0-9a-f]{40,64}$/);
 const unit = z.object({
   action: z.enum(['append', 'create']), slug: z.string().regex(/^[a-z0-9][a-z0-9-]{0,79}$/).optional(),
   mrIid: z.number().int().positive().optional(), title: z.string().trim().min(1).max(220),
-  commitShas: z.array(sha).nonempty(), primaryAuthor: z.string().min(1),
+  summary: z.string().trim().min(1), changes: z.string().trim().min(1), impact: z.string().trim().min(1),
+  commitShas: z.array(sha).nonempty(),
   dependsOn: z.array(sha).optional(),
   queueLabel: z.string().regex(/^queue::(?:[a-z0-9][a-z0-9-]*-)?[1-9]\d{0,5}$/).nullish(),
-});
-export const conventionsOutput = z.object({
-  target: z.string().min(1).nullable(), targetEvidence: z.string().min(1).nullable(),
-  fixMode: z.enum(['ask', 'auto']), autoEvidence: z.string().min(1).nullable(),
 });
 export const splitOutput = z.object({ units: z.array(unit).nonempty() });
 export const reviewOutput = z.object({ verdict: z.enum(['PASSED', 'BLOCKED']), reason: z.string().min(1),
   requiresDecision: z.boolean(), falsePositiveEvidence: z.string().nullable(), responsibleSha: sha.nullable() });
-export const notesOutput = z.object({ summary: z.string().min(1), changes: z.string().min(1),
-  impact: z.string().min(1), verification: z.string().min(1), squashMessage: z.string().min(1) });
 export const fixOutput = z.object({ summary: z.string().min(1), requiresDecision: z.boolean() });
-export type Unit = z.infer<typeof unit> & { preparedHead?: string };
+export type Unit = z.infer<typeof unit>;
 export type Original = { sha: string; name: string; email: string; message: string; paths: string[]; diff: string; integratedBy?: string };
 export type Batch = {
-  project: number; source: string; target: string; lastTip?: string; policyDigest?: string; auto?: boolean;
-  plan?: Unit[];
+  project: number; source: string; target: string; lastTip?: string; auto?: boolean;
+  trigger?: Pick<NormalizedGitLabEvent, 'action' | 'status'>; plan?: Unit[];
 };
-export type Promotion = {
-  source: string; originals: Omit<Original, 'diff'>[]; initialHead: string; head: string; queueLabel?: string | null;
-  nextHead?: string; terminalConflict?: string; conflictTip?: string;
-  attempts: number; maintenanceSha?: string; settled?: boolean; parkedSha?: string; authorizedSha?: string; waivedReview?: string;
-  review?: { key?: string; sha: string; base: string; pipeline: number; status: string; ocr: string; decision: z.infer<typeof reviewOutput>; log: string; noteId?: number };
+export type Choice = 'fix' | 'develop' | 'waive' | 'wait';
+export type PromotionState =
+  | { phase: 'VERIFYING'; head: string }
+  | { phase: 'AWAITING_USER'; head: string; options: Choice[]; reviewKey?: string; terminal?: 'merged' | 'closed'; conflictTip?: string }
+  | { phase: 'AUTHORIZED_FIX'; head: string }
+  | { phase: 'WAIVED'; head: string; reviewKey: string }
+  | { phase: 'PARKED'; head: string }
+  | { phase: 'SETTLED'; outcome: 'merged' | 'closed'; maintenanceSha?: string };
+
+export type Promotion = Pick<Unit, 'summary' | 'changes' | 'impact' | 'queueLabel'> & {
+  source: string; originals: Omit<Original, 'diff'>[]; initialHead: string; attempts: number; state: PromotionState;
+  review?: { key: string; sha: string; base: string; pipeline: number; status: string; ocr: string; decision?: z.infer<typeof reviewOutput>; log: string; noteId?: number };
 };
 export function validateUnits(units: Unit[], originals: Original[], rows: SessionMergeRequestRow[]) {
   const order = new Map(originals.map((c, i) => [c.sha, i]));

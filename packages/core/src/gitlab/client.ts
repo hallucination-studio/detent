@@ -239,7 +239,8 @@ export class GitLabClient {
     // A managed hook can receive the server secret only at the configured callback URL.
     if (isManagedHookWrite(method, resource, body)) {
       if (!this.config.detentPublicUrl || !this.config.gitlabWebhookSecret) throw Error('请配置服务端 Webhook 地址与密钥');
-      body = { ...DETENT_WEBHOOK_EVENTS, url: this.config.detentPublicUrl + '/webhooks/gitlab', token: this.config.gitlabWebhookSecret,
+      const push = (body as { push_events?: unknown }).push_events;
+      body = { ...DETENT_WEBHOOK_EVENTS, ...(typeof push === 'boolean' && { push_events: push }), url: this.config.detentPublicUrl + '/webhooks/gitlab', token: this.config.gitlabWebhookSecret,
         enable_ssl_verification: true };
     }
     const response = await this.request(resource, method, body, true);
@@ -443,12 +444,6 @@ export class GitLabClient {
     const path = this.project(project) + '/repository/commits/' + encodeURIComponent(sha);
     return onNotFound(this.json<{ id: string; title: string }>(path), null);
   }
-  async hasBotPush(project: number, branch: string, sha: string, committedAt: number) {
-    const day = (offset: number) => new Date((committedAt + offset * 86400) * 1000).toISOString().slice(0, 10);
-    const events = await this.pages<{ author_id: number; push_data?: { commit_to: string; ref: string } }>(
-      this.project(project) + '/events', { action: 'pushed', after: day(-1), before: day(1) });
-    return events.some(e => this.isBotUser(e.author_id) && e.push_data?.ref === branch && e.push_data.commit_to === sha);
-  }
   listPipelinesBySha(project: number, sha: string, ref?: string) {
     const params = new URLSearchParams({ sha, ...(ref ? { ref, order_by: 'id', sort: 'desc' } : {}) });
     return this.json<Pipeline[]>(this.project(project) + '/pipelines?' + params);
@@ -478,10 +473,10 @@ export class GitLabClient {
   }
   updateMergeRequest(project: number, mrIid: number, input: {
     title?: string; description?: string; add_labels?: string; remove_labels?: string; target_branch?: string;
-  }) {
+  }, signal?: AbortSignal) {
     return this.json<MergeRequest>(this.mrPath(project, mrIid), 'PUT', { ...input,
       title: input.title && renderNote(input.title, this.secrets),
-      description: input.description && renderNote(input.description, this.secrets) });
+      description: input.description && renderNote(input.description, this.secrets) }, signal);
   }
   async getMergeRequestApprovals(project: number, mrIid: number) {
     try {
@@ -569,7 +564,7 @@ export class GitLabClient {
   }
   async createMergeRequest(
     p: number,
-    input: { source_branch: string; target_branch: string; title: string; description: string; assignee_ids?: number[]; labels?: string },
+    input: { source_branch: string; target_branch: string; title: string; description: string; assignee_ids?: number[]; labels?: string }, signal?: AbortSignal,
   ) {
     const { source_branch, target_branch, title, description } = input;
     const resource = this.project(p) + '/merge_requests';
@@ -580,7 +575,7 @@ export class GitLabClient {
         title: renderNote(title, this.secrets),
         description: renderNote(description, this.secrets),
         assignee_ids: input.assignee_ids, labels: input.labels,
-      });
+      }, signal);
     } catch (error) {
       // GitLab may already have created the MR before the previous turn lost its response.
       if (!(error instanceof GitLabError) || ![400, 409].includes(error.status)) throw error;

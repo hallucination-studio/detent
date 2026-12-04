@@ -1,4 +1,5 @@
 import { EphemeralSandbox, git, type TurnSandbox } from '../workspace/ephemeral-sandbox.js';
+import { logError } from '../gitlab/redact.js';
 import type { Original, Promotion } from './promotion-model.js';
 
 export class PromotionGit {
@@ -6,78 +7,46 @@ export class PromotionGit {
     readonly url: string, private signal: AbortSignal) {}
 
   async local(...args: string[]) {
-    return (await git(args, this.dir, this.sandbox.agentHome, '', undefined, this.signal)).trimEnd();
+    return (await this.host.remote(this.sandbox, this.dir, this.url, args, this.signal)).trimEnd();
   }
   async clone() {
     await this.host.remote(this.sandbox, this.sandbox.workspaceRoot, this.url,
-      ['clone', '--no-checkout', '--no-tags', '--', this.url, this.dir], this.signal);
+      ['clone', '--filter=blob:none', '--no-checkout', '--no-tags', '--', this.url, this.dir], this.signal);
   }
   async head(branch: string) {
     await this.local('check-ref-format', 'refs/heads/' + branch);
     return this.local('rev-parse', '--verify', 'refs/remotes/origin/' + branch);
   }
   async remoteHead(branch: string) {
-    return (await this.host.remote(this.sandbox, this.dir, this.url,
-      ['ls-remote', '--heads', '--', this.url, 'refs/heads/' + branch], this.signal)).split(/\s/)[0];
+    return (await this.local('ls-remote', '--heads', 'origin', 'refs/heads/' + branch)).split(/\s/)[0];
   }
   async refresh(branch: string) {
-    await this.host.remote(this.sandbox, this.dir, this.url, ['fetch', '--no-tags', 'origin',
-      'refs/heads/' + branch + ':refs/remotes/origin/' + branch], this.signal);
+    await this.local('fetch', '--no-tags', 'origin', 'refs/heads/' + branch + ':refs/remotes/origin/' + branch);
     return this.head(branch);
   }
   async push(branch: string, expected: string) {
     if (await this.remoteHead(branch) !== expected) throw Error('远端分支已更新，请重新核对基线');
-    await this.host.remote(this.sandbox, this.dir, this.url, ['push', 'origin', 'HEAD:refs/heads/' + branch], this.signal);
+    await this.local('push', 'origin', 'HEAD:refs/heads/' + branch);
   }
-  async fetchMrHead(iid: number) {
-    await this.host.remote(this.sandbox, this.dir, this.url,
-      ['fetch', '--no-tags', 'origin', 'refs/merge-requests/' + iid + '/head'], this.signal);
-    return this.local('rev-parse', 'FETCH_HEAD');
-  }
-  async recoverOriginals(iid: number, base: string, head: string, source: string) {
-    if (await this.fetchMrHead(iid) !== head) throw Error('历史 MR 头已改变');
-    const lines = await this.local('log', '--first-parent', '--reverse', '--format=%H%x00%B%x00', base + '..' + head);
-    const records = lines.split('\0');
-    const originals: Promotion['originals'] = [];
-    let initialHead: string | undefined;
-    for (let i = 0; i + 1 < records.length; i += 2) {
-      const picked = records[i].trim();
-      const sha = /\(cherry picked from commit ([a-f0-9]{40,64})\)\s*$/.exec(records[i + 1])?.[1];
-      if (!sha) continue;
-      if (!await this.hasAncestor(source, sha)) throw Error('历史 MR 的来源提交不在开发分支上');
-      // The trailer is untrusted. Reapply the referenced change to the actual parent and compare the entire tree.
-      await this.local('checkout', '--detach', '--force', picked + '^1');
-      const parents = await this.local('show', '-s', '--format=%P', sha);
-      const merge = parents.includes(' ');
-      await this.local('cherry-pick', '--no-commit', ...(merge ? ['-m', '1'] : []), sha);
-      if (await this.local('write-tree') !== await this.local('rev-parse', picked + '^{tree}')) throw Error('历史 MR 的拣选来源与实际文件树不一致');
-      const [name, email, message] = (await this.local('show', '-s', '--format=%an%x00%ae%x00%B', sha)).split('\0');
-      const author = await this.local('show', '-s', '--format=%an%x00%ae', picked);
-      if (author !== name + '\0' + email || originals.some(c => c.sha === sha)) throw Error('历史 MR 的提交署名或顺序无法核验');
-      const paths = (merge ? await this.local('diff', '--name-only', '-z', '--no-renames', sha + '^1', sha) :
-        await this.local('diff-tree', '--root', '--no-commit-id', '-r', '--name-only', '-z', '--no-renames', sha)).split('\0').filter(Boolean);
-      originals.push({ sha, name, email, message: message.trim(), paths });
-      initialHead = picked;
-    }
-    if (!initialHead) throw Error('历史 MR 缺少可核验的原始拣选提交');
-    await this.local('checkout', '--detach', '--force', head);
-    return { originals, initialHead };
-  }
-  async originals(base: string, tip: string, covered: Set<string>, anchor?: string) {
-    const log = await this.local('log', '--reverse', '--topo-order', '--format=%H%x00%an%x00%ae%x00%B%x00%P%x00', base + '..' + tip, ...(anchor ? ['^' + anchor] : []));
-    const records = log.split('\0');
-    const commits: Original[] = [];
+  async originals(base: string, tip: string, covered: Set<string>, anchor?: string, includeDiff = true) {
+    const log = await this.local('log', '--reverse', '--topo-order', '--root', '--diff-merges=first-parent',
+      '--name-only', '-z', '--no-renames', '--format=%x00%H%x00%an%x00%ae%x00%B%x00%P', base + '..' + tip, ...(anchor ? ['^' + anchor] : []));
+    const fields = log.split('\0');
+    const bySha = new Map<string, Original>();
     const merges = new Map<string, string[]>();
-    for (let i = 0; i + 4 < records.length; i += 5) {
-      const sha = records[i].trim();
+    for (let i = 1; i < fields.length - 1;) {
+      const [sha, name, email, body, parents] = fields.slice(i, i + 5);
+      i += 5;
+      const paths: string[] = [];
+      while (fields[i]) paths.push(fields[i++]);
+      if (paths.length) paths[0] = paths[0].replace(/^\n/, '');
+      i++;
       if (covered.has(sha)) continue;
-      const parents = records[i+4].split(' ');
-      if (parents.length > 1) merges.set(sha, parents);
-      commits.push({ sha, name: records[i+1], email: records[i+2], message: records[i+3].trim(), paths: [], diff: '' });
+      if (parents.includes(' ')) merges.set(sha, parents.split(' '));
+      bySha.set(sha, { sha, name, email, message: body.trim(), paths, diff: '' });
     }
     // Clean two-parent merges contribute only topology. A manual resolution or octopus merge must
     // retain its first-parent delta and all newly introduced authors as one inseparable unit.
-    const bySha = new Map(commits.map(c => [c.sha, c]));
     for (const [sha, parents] of merges) {
       if (parents.length === 2 && !await this.local('show', '--format=', '--remerge-diff', '--name-only', '-z', sha)) {
         bySha.delete(sha);
@@ -90,25 +59,17 @@ export class PromotionGit {
       }
     }
     const intake = [...bySha.values()];
+    if (!includeDiff) return intake;
     for (let i = 0; i < intake.length; i += 6) {
       await Promise.all(intake.slice(i, i + 6).map(async c => {
-        const [paths, diff] = await Promise.all([
-          merges.has(c.sha) ? this.local('diff', '--name-only', '-z', '--no-renames', c.sha + '^1', c.sha) :
-            this.local('diff-tree', '--root', '--no-commit-id', '-r', '--name-only', '-z', '--no-renames', c.sha),
-          this.local('show', '--format=', '--stat', '--patch', '--no-ext-diff', '--unified=1', c.sha),
-        ]);
-        c.paths = paths.split('\0').filter(Boolean);
-        c.diff = diff.slice(0, 2500);
+        c.diff = (await this.local('show', '--format=', '--diff-merges=first-parent', '--stat', '--patch', '--no-ext-diff', '--unified=1', c.sha)).slice(0, 2500);
       }));
     }
     return intake;
   }
   async pick(start: string, shas: string[]) {
     await this.local('checkout', '--detach', start);
-    for (const sha of shas) {
-      const parents = await this.local('show', '-s', '--format=%P', sha);
-      await this.local('cherry-pick', '-x', '--allow-empty', ...(parents.includes(' ') ? ['-m', '1'] : []), sha);
-    }
+    await this.local('cherry-pick', '-x', '--allow-empty', '-m', '1', ...shas);
     return this.local('rev-parse', 'HEAD');
   }
   async includes(tip: string, ancestor: string) {
@@ -130,7 +91,7 @@ export class PromotionGit {
       const tip = await this.refresh(meta.source);
       const base = state === 'merged' ? await this.refresh(target) : undefined;
       if (base && await this.includes(tip, base)) return;
-      if (!base && meta.maintenanceSha && await this.hasAncestor(tip, meta.maintenanceSha)) return;
+      if (!base && meta.state.phase === 'SETTLED' && meta.state.maintenanceSha && await this.hasAncestor(tip, meta.state.maintenanceSha)) return;
       await this.local('checkout', '--detach', tip);
       if (base) {
         const message = '[detent:sync] Merge ' + target + ' after !' + iid;
@@ -139,27 +100,26 @@ export class PromotionGit {
         } catch (error) {
           const conflicts = (await this.local('diff', '--name-only', '--diff-filter=U', '-z')).split('\0').filter(Boolean);
           if (!conflicts.length) throw error;
-          for (const file of conflicts) {
-            const [left, initial, right, merged] = await Promise.all([tip, meta.initialHead, base, accepted].map(
-              ref => this.local('--literal-pathspecs', 'ls-tree', '-z', ref, '--', file)));
-            if (left !== initial || right !== merged) {
-              await this.local('merge', '--abort');
-              return '回流冲突，开发分支或目标分支上的文件已发生其他修改：' + file;
-            }
-            await this.local('--literal-pathspecs', 'restore', '--source=' + base, '--staged', '--worktree', '--', file);
+          logError('promotion-sync-conflict', error);
+          const changed = await Promise.all([[tip, meta.initialHead], [base, accepted]].map(([from, to]) =>
+            this.local('--literal-pathspecs', 'diff', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', from, to, '--', ...conflicts)));
+          const mismatch = changed.find(Boolean);
+          if (mismatch) {
+            await this.local('merge', '--abort');
+            return '回流冲突，开发分支或目标分支上的文件已发生其他修改：' + mismatch.split('\0')[0];
           }
+          await this.local('--literal-pathspecs', 'restore', '--source=' + base, '--staged', '--worktree', '--', ...conflicts);
           await this.local('commit', '-m', message);
         }
       } else {
         const shas = meta.originals.filter(c => !c.integratedBy).map(c => c.sha).reverse();
         try {
-          for (const sha of shas) {
-            if (!await this.includes(tip, sha)) throw Error('开发分支缺少原提交 ' + sha);
-            const parents = await this.local('show', '-s', '--format=%P', sha);
-            await this.local('revert', '--no-commit', ...(parents.includes(' ') ? ['-m', '1'] : []), sha);
-          }
+          const missing = await this.local('rev-list', '-1', ...shas, '^' + tip);
+          if (missing) throw Error('开发分支缺少原提交 ' + missing);
+          await this.local('revert', '--no-commit', '-m', '1', ...shas);
         } catch (error) {
           if (!(await this.local('ls-files', '-u'))) throw error;
+          logError('promotion-revert-conflict', error);
           await this.local('revert', '--abort');
           return '回退存在冲突，请原提交者核对开发分支的后续修改。';
         }
@@ -172,6 +132,7 @@ export class PromotionGit {
         await this.push(meta.source, tip);
         return;
       } catch (error) {
+        logError('promotion-push', error);
         if (attempt === 2 || await this.remoteHead(meta.source) === tip) throw error;
       }
     }

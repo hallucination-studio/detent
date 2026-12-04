@@ -31,12 +31,15 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
   return defineExtensionTool({
     name: 'detent_gitlab_api', policy: 'by_input',
     description: '调用 GitLab REST API v4。path 以 /api/v4/ 开头，写入时说明原因。' +
-      (publicUrl ? '本服务托管的回调地址为 ' + publicUrl + '/webhooks/gitlab。' : ''),
+      '创建或修复 Detent 托管项目回调时 body.url 填字面值 $detent_webhook。启用分支晋级时同时传入布尔 push_events: true。',
     schema: { method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']), path: z.string().max(4096),
       body: z.unknown().optional(), reason: z.string().max(500).optional() },
     async guard({ method, path, body }, ctx) {
       const { project, parts } = await gitlab.apiScope(method, path, body, actors(), !!ctx.approvalId, ctx.session.hubProjectId);
       if (method === 'GET') return body === undefined ? { ok: true, policy: 'readonly' } : { ok: false, reason: 'GET 请求不能携带 body' };
+      if (publicUrl && (method === 'POST' || method === 'PUT') && parts[0] === 'hooks' &&
+        body && typeof body === 'object' && 'url' in body && body.url === publicUrl + '/webhooks/gitlab')
+        return { ok: false, reason: '托管回调请在 body.url 填写 $detent_webhook，服务端会配置签名密钥与默认订阅。' };
       const hub = project === ctx.session.hubProjectId;
       if (project && writesProtectedFile(path, body, hub)) return { ok: false, reason: '禁止通过 GitLab API 直接写入治理文件或使用未校验的提交路径' };
       if (hub && parts[0] === 'issues' && Number(parts[1]) === ctx.session.hubIssueIid)

@@ -224,6 +224,36 @@ it.each([
   expect(wake).not.toHaveBeenCalled();
 });
 
+it.each([
+  [{}, 'main', false, 15],
+  [{ targetBranch: ' staging ', fixMode: 'auto', debounceSeconds: 2 }, 'staging', true, 2],
+] as const)('persists the matched promotion rule and its debounce window (%j)', async (fields, target, auto, seconds) => {
+  const config = loadConfig({});
+  const repo = new InMemoryDetentRepository();
+  const gl = new GitLabClient(config, async (request, init) => {
+    const path = new URL(String(request)).pathname;
+    if (path.endsWith('/user')) return Response.json(bot);
+    if (path.endsWith('/members/all/12')) return Response.json({ access_level: 30 });
+    if (path.endsWith('/issues')) return Response.json(init?.method === 'POST' ? { iid: 9, title: 'batch' } : []);
+    if (path.endsWith('/files/events.json')) return Response.json({ content: Buffer.from(JSON.stringify({ version: 1, rules: [
+      { event: 'push', action: 'run', project: 'apps/site', branch: 'fix/*', hubIssueLabel: 'branch::promote', ...fields },
+    ] })).toString('base64') });
+    throw Error('Unexpected resource ' + path);
+  });
+  await gl.initBotIdentity();
+  const runner = { run: async () => { throw Error('Unexpected model call during routing'); } };
+  const promotion = new PromotionController(config, repo, gl, runner, new InteractionGateway(config, repo));
+  const orchestrator = new SessionOrchestrator(config, repo, gl, runner);
+  const start = Date.now();
+  try {
+    await matchHubEvent(gl, config, { ...event, actor: { id: 12 } }, undefined, promotion).handle(orchestrator);
+    const batch = await repo.getSessionByIssue(1, 9);
+    expect(batch?.promotionBatch).toMatchObject({ project: 7, source: 'fix/one', target, auto });
+    expect(+batch!.promotionDueAt!).toBeGreaterThanOrEqual(start + seconds * 1000);
+    expect(+batch!.promotionDueAt!).toBeLessThanOrEqual(Date.now() + seconds * 1000);
+  } finally { await promotion.drain(); }
+});
+
 it('creates a Hub Issue for a run action and enters the normal Issue turn path', async () => {
   const config = loadConfig({});
   const gitlab = new GitLabClient(config, async (url, init) => {

@@ -1,3 +1,4 @@
+import { DETENT_WEBHOOK_EVENTS } from '../../packages/core/src/gitlab/webhook.js';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Actor } from './blackbox/types.js';
@@ -245,6 +246,11 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     },
     hooks(id: number) {
       return api.all<ProjectHook>(project(id) + '/hooks');
+    },
+    async configurePromotionProject(id: number, url: string, token: string) {
+      if (!(await api.lookup(project(id) + '/protected_branches/main')))
+        await api.request(project(id) + '/protected_branches', 'POST', { name: 'main', push_access_level: 0, merge_access_level: 40 });
+      await api.request(project(id) + '/hooks', 'POST', { ...DETENT_WEBHOOK_EVENTS, push_events: true, url, token, enable_ssl_verification: true });
     },
     async setWebhookEvents(projectId: number, hookId: number, patch: Partial<HookEvents>) {
       const path = project(projectId) + '/hooks/' + hookId;

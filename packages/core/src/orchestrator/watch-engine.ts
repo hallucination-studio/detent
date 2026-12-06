@@ -7,7 +7,7 @@ import { GitLabError, type GitLabClient } from '../gitlab/client.js';
 import { isCiStatusEvent } from '../gitlab/webhook.js';
 import { escapeTableCell } from '../gitlab/note-streamer.js';
 import { configuredSecrets, logError, redactGitUrl } from '../gitlab/redact.js';
-import type { IssueSessionRow, NormalizedGitLabEvent, SessionWatchRow, WatchKind } from '../types.js';
+import { gitLabPipelineStatuses, type IssueSessionRow, type NormalizedGitLabEvent, type SessionWatchRow, type WatchKind } from '../types.js';
 
 type WatchGitLab = Pick<GitLabClient, 'getProject' | 'getMergeRequest' | 'getMergeRequestApprovals' | 'getIssue' |
   'getPipeline' | 'listPipelines' | 'getPipelineJobs' | 'listDeployments' | 'getDeployment' | 'getTag' | 'listTags' |
@@ -16,9 +16,11 @@ type Target = Pick<SessionWatchRow, 'watchKind' | 'targetProjectId' | 'resourceI
 const kinds = z.enum(['merge_request', 'pipeline', 'issue', 'deployment', 'tag', 'webhook']);
 const name = z.string().trim().min(1).max(255);
 const id = z.number().int().positive();
+const pipelineStatus = z.enum(gitLabPipelineStatuses);
 const targetSchema = z.object({
   kind: kinds, project: z.union([id, name]), iid: id.optional().describe('Issue 或 MR 用项目内 IID，流水线或部署用 API 返回的 id。'), ref: name.optional(),
-  event_kind: name.regex(/^[a-z][a-z0-9_]*$/).optional(), on: z.array(name).min(1).optional(),
+  event_kind: name.regex(/^[a-z][a-z0-9_]*$/).optional(),
+  on: z.array(name).min(1).optional().describe('触发监听的具体状态。等待流水线终态可省略 on，默认监听 success、failed、canceled、skipped。'),
 });
 const requestSchema = targetSchema.partial().extend({
   targets: z.array(targetSchema).min(1).max(20).optional(), reason: z.string().trim().min(1).max(512),
@@ -33,6 +35,8 @@ async function normalizeWatchTarget(input: z.infer<typeof targetSchema>, gitlab:
   const { kind, iid, ref, event_kind } = input;
   if ((kind === 'merge_request' || kind === 'issue') && !iid) throw Error(kind + ' requires iid');
   if ((kind === 'pipeline' || kind === 'deployment') && !iid && !ref) throw Error(kind + ' requires iid or ref');
+  if (kind === 'pipeline' && input.on?.some(state => !pipelineStatus.safeParse(state).success))
+    throw Error('流水线 on 请使用 GitLab 状态（' + gitLabPipelineStatuses.join('、') + '），等待终态可省略 on。');
   if (kind === 'tag' && (!ref || !/^[^*]+\*?$/.test(ref))) throw Error('tag requires an exact ref or trailing prefix wildcard');
   if (kind === 'webhook' && !event_kind) throw Error('webhook requires event_kind');
   const refName = kind === 'webhook' ? 'kind:' + event_kind + (ref ? ':' + ref : '') : ref ?? null;

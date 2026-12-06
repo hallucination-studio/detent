@@ -1,4 +1,4 @@
-import { encodeProjectRoleSourceKey, encodeRolloutSourceKey, rolloutRootForNextStation, sourceHash } from '../orchestrator/source-key.js';
+import { encodeProjectRoleSourceKey, encodeRolloutSourceKey, nextRolloutStation, rolloutRootForNextStation, sourceHash } from '../orchestrator/source-key.js';
 import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
@@ -32,6 +32,13 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
         if (source !== encodeProjectRoleSourceKey({ project: input.project, role: 'branch-sync' }) || input.project === ctx.session.hubProjectId)
           return { ok: false, reason: '回流仅允许已登记的目标项目和 branch-sync 工单' };
         return { ok: true, policy: 'manual' };
+      },
+      async describeApproval(input) {
+        const project = await host.gitlab.getProject(input.project);
+        return { title: '分支回流审批', summary: '将默认分支的指定提交合并并推送至开发分支。',
+          facts: [['仓库', escapeTableCell(project.path_with_namespace)],
+            ['来源分支与提交', escapeTableCell(project.default_branch) + ' · ' + input.main_sha],
+            ['目标分支与当前提交', escapeTableCell(host.config.developmentBranch) + ' · ' + input.develop_sha]] };
       },
       execute: (input, { signal }, sandbox) => host.serialize(async () => {
         await host.requireProjectRead(input.project);
@@ -104,9 +111,12 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
         const key = encodeRolloutSourceKey({ project: input.project, root, sha: input.commit_sha, tagHash: sourceHash(input.tag), environment: input.environment });
         const marker = sourceHash(key);
         const [hub, application] = await Promise.all([gitlab.getProject(ctx.session.hubProjectId), gitlab.getProject(input.project)]);
+        const next = nextRolloutStation[input.environment];
+        const handoff = next ? '本工单的交接目标：验收通过后由本单派发 ' + next + ' 环境工单并登记链接。'
+          : '本工单为发布末站，验收通过后记录结果并结单。';
         const body = ['来源工单 #' + ctx.session.hubIssueIid, '来源工单完整引用 ' + hub.path_with_namespace + '#' + ctx.session.hubIssueIid,
           '项目 ' + input.project, '发布源仓库 ' + application.path_with_namespace, '提交 ' + input.commit_sha,
-          'Tag ' + input.tag, '本工单只交付 ' + input.environment].join('\n');
+          'Tag ' + input.tag, '本工单部署环境 ' + input.environment, handoff].join('\n');
         const open = gitlab.findOrCreateRoleIssue.bind(gitlab);
         const session = await repo.getOrCreateActiveIssue(ctx.session.hubProjectId, key, previous => open(ctx.session.hubProjectId,
           'code-delivery', marker, '[' + input.environment + '] ' + input.tag, body, previous, ctx.signal), marker);

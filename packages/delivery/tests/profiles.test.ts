@@ -54,7 +54,10 @@ it.each(['env-ops', 'env-rollout', 'code-delivery'])('routes an MR reply for %s 
   gitlab.getMergeRequest.mockResolvedValue({ iid: 1, title: 'Review', web_url: 'https://git/mr/1', source_branch: 'feature',
     target_branch: 'main', source_project_id: 2, target_project_id: 2, state: 'opened', description: null });
   const reply = vi.fn(async () => ({ id: 4 }));
-  const run = async ({ gate }: TurnInput) => {
+  const run = async ({ gate, systemPrompt }: TurnInput) => {
+    expect(systemPrompt).toContain(name === 'env-rollout'
+      ? '发布接力工单：pre 环境，应用项目 ID 2，应用提交 ' + 'a'.repeat(40)
+      : '独立环境工单：目标环境 pre');
     await gate.invokeExtension('mcp__detent__detent_reply_mr_discussion', { project: 2, mr_iid: 1, discussion_id: 'thread', body: '已修复' });
     return '回复已发布';
   };

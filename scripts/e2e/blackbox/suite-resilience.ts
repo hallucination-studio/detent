@@ -174,8 +174,11 @@ export async function R5(h: Driver) {
   assert.equal((await h.gl.getFile(api.id, 'service.conf', reviewed.sha)).trim(), 'port=9092');
   assert.ok((await h.gl.getFile(api.id, 'README.md', reviewed.sha)).includes('target-node-01:9092'));
   const beforeStatus = await h.say(iid, '/status');
-  await h.note(iid, 'status with current phase and associated MR', n => /待命/.test(n.body) &&
-    (n.body.includes('!' + mr.iid) || n.body.includes('/merge_requests/' + mr.iid)), beforeStatus);
+  const waiting = await h.note(iid, 'status waiting on the associated MR', n =>
+    n.body.startsWith('⏳ **等待外部条件**') && n.body.includes('待决事件监听'), beforeStatus);
+  const watch = waiting.body.split('\n').find(line => line.startsWith('- merge_request ') && line.includes(mr.web_url));
+  assert.ok(watch, 'Pending watch must link the associated MR');
+  assert.deepEqual(watch.split(' → ')[1]?.split(' · ')[0].split(', ').sort(), ['closed', 'merged']);
   const prior = await h.snapshot(iid);
   assert.equal((await h.gl.closeMr(api.id, mr.iid)).state, 'closed');
   await h.note(iid, 'reported MR closed without merge', n => /(?:MR|合并请求)/i.test(report(n)) &&

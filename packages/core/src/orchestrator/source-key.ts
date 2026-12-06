@@ -6,6 +6,7 @@ const sessionId = z.string().regex(/^[a-f0-9-]+$/);
 const sha = z.string().regex(/^[a-f0-9]{40}$/);
 const tagHash = z.string().regex(/^[a-f0-9]{64}$/);
 const environment = z.enum(['dev', 'pre', 'prod']);
+export const nextRolloutStation = { dev: 'pre', pre: 'prod', prod: null } as const;
 const rollout = z.object({ project, root: sessionId, sha, tagHash, environment });
 const envOps = z.object({ sessionId, environment });
 const projectRole = z.discriminatedUnion('role', [
@@ -63,6 +64,6 @@ export function rolloutRootForNextStation(session: { id: string; sourceKey: Key 
   }
   const source = parseRolloutSourceKey(session.sourceKey);
   if (source && source.project === input.project && source.sha === input.commit_sha &&
-      source.tagHash === sourceHash(input.tag) && ((source.environment === 'dev' && input.environment === 'pre') ||
-      (source.environment === 'pre' && input.environment === 'prod'))) return source.root;
+      source.tagHash === sourceHash(input.tag) && source.environment !== 'prod' &&
+      input.environment === nextRolloutStation[source.environment]) return source.root;
 }

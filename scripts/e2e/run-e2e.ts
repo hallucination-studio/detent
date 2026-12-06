@@ -14,7 +14,7 @@ import { createPool, createConnection, type Pool, type RowDataPacket } from 'mys
 import { liveGitLab } from './live-gitlab.js';
 import { Scenario, runScenario, sopNames, withReleaseTopology, type SopName } from './sop-scenarios.js';
 import { seedReleasePipeline } from './scenario-checks.js';
-import { loadStackState, stopCaseJobs, UnconfirmedCaseShutdown, type RealE2EStackState } from './stack.js';
+import { loadStackState, stackEnvironments, stopCaseJobs, UnconfirmedCaseShutdown, type RealE2EStackState } from './stack.js';
 import { ensureLocalHelmPath } from './toolchain.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -234,6 +234,7 @@ async function runIsolated(name: SopName, signal: AbortSignal) {
     ]);
     const capabilities = JSON.parse(await gitlab.getFile(hub.id, 'capabilities.json'));
     capabilities.jumpserver.base_url = stack.jumpserverUrl;
+    capabilities.jumpserver.environments = stackEnvironments();
     await gitlab.upsertFile(hub.id, 'capabilities.json', JSON.stringify(capabilities, null, 2) + '\n', 'Connect the local JumpServer');
     const hubInstructions = await gitlab.getFile(hub.id, 'AGENTS.md');
     await gitlab.upsertFile(hub.id, 'AGENTS.md', [

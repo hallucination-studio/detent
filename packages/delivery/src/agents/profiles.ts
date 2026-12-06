@@ -68,6 +68,9 @@ async function hubProfile(ctx: ResolverContext, capabilities: readonly DetentCap
   const bot = gitlab.getBotIdentity?.();
   const assignedToBot = issue.assignees?.some(user =>
     gitlab.isBotUser?.(user.id, user.username) ?? (user.id === bot?.id || user.username === bot?.username)) ?? false;
+  const bindingPrompt = rollout
+    ? `发布接力工单：${rollout.environment} 环境，应用项目 ID ${rollout.project}，应用提交 ${rollout.sha}。`
+    : environment && `独立环境工单：目标环境 ${environment}，变更与验收范围见本工单。`;
   return {
     name, issueLabels: issue.labels, issueAuthor: issue.author?.username, readonly: name === 'audit' || name === 'triage', disableBash: !native.includes('Bash'),
     enabledNativeTools: native, closePolicy: assignedToBot ? 'auto' : 'manual',
@@ -83,8 +86,7 @@ async function hubProfile(ctx: ResolverContext, capabilities: readonly DetentCap
     }),
     enabledMcpServers: capabilities.flatMap(pack => pack.enabled && pack.mcpServer && enabled.some(tool => tool.startsWith(pack.mcpServer!.name + '__')) ? [pack.mcpServer.name] : []),
     enabledExtensionTools: [...new Set(enabled)].filter(tool => tool !== 'jms_job' || !!environment),
-    extraSystemPrompt: raw.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '').trim(),
-
+    extraSystemPrompt: [bindingPrompt, raw.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '').trim()].filter(Boolean).join('\n'),
   };
 }
 

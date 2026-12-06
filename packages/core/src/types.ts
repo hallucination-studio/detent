@@ -275,6 +275,11 @@ interface GitLabEmojiEvent {
   };
 }
 
+export const gitLabPipelineStatuses = [
+  'created', 'waiting_for_resource', 'preparing', 'waiting_for_callback', 'pending', 'running',
+  'success', 'failed', 'canceling', 'canceled', 'skipped', 'manual', 'scheduled',
+] as const;
+
 interface GitLabPipelineEvent {
   object_kind: 'pipeline';
   project: {
@@ -286,7 +291,7 @@ interface GitLabPipelineEvent {
     id: number;
     ref: string;
     sha: string;
-    status: 'created' | 'waiting_for_resource' | 'preparing' | 'pending' | 'running' | 'success' | 'failed' | 'canceled' | 'skipped' | 'manual';
+    status: typeof gitLabPipelineStatuses[number];
     detailed_status?: string;
     url?: string;
   };

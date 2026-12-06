@@ -51,6 +51,16 @@ it('settles MR action-name watches from both merge webhooks and already-closed M
   expect(await engine.registerWatches(ctx, request)).toEqual({ alreadySatisfied: true, results: ['42!1 · closed'] });
 });
 
+it('rejects unreachable pipeline states before persisting a watch group', async () => {
+  const { engine, gitlab, ctx, repo } = await setup();
+  const pipeline = { kind: 'pipeline' as const, project, iid: 15 };
+  await expect(engine.registerWatches(ctx, { targets: [issueTarget(1), { ...pipeline, on: ['status'] }], reason }))
+    .rejects.toThrow('等待终态可省略 on');
+  expect(await repo.listSessionWatches(ctx.session.id)).toEqual([]);
+  vi.spyOn(gitlab, 'getPipeline').mockResolvedValue({ id: 15, ref: 'main', sha: 'test', status: 'scheduled' });
+  expect(await engine.registerWatches(ctx, { ...pipeline, on: ['scheduled'], reason })).toMatchObject({ alreadySatisfied: true });
+});
+
 it('returns a pre-satisfied target immediately through the readonly tool', async () => {
   const { engine, gitlab, repo, ctx } = await setup();
   vi.mocked(gitlab.getIssue).mockResolvedValue({ ...issue, state: 'closed' });

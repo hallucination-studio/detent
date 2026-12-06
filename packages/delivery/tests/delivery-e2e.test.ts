@@ -275,10 +275,12 @@ it('creates one independent Hub Issue per rollout station and rejects skipped or
   expect(await repo.getSessionByIssue(1, 103)).toBeNull();
   await tool.execute({ ...args, environment: 'prod' }, { ...rollout, session: pre });
   expect(api.findOrCreateRoleIssue).toHaveBeenCalledTimes(3);
-  for (const [iid, environment] of [[101,'dev'],[102,'pre'],[103,'prod']] as const) {
+  for (const [iid, environment, handoff] of [
+    [101, 'dev', '由本单派发 pre'], [102, 'pre', '由本单派发 prod'], [103, 'prod', '本工单为发布末站'],
+  ] as const) {
     const child = (await repo.getSessionByIssue(1, iid))!;
     expect(child.sourceKey).toBe('project/2/rollout/' + release.id + '/' + sha + '/' + createHash('sha256').update('v1').digest('hex') + '/' + environment);
-    expect(await repo.drainSessionInbox(child.id)).toHaveLength(1);
+    expect(await repo.drainSessionInbox(child.id)).toEqual([expect.objectContaining({ content: expect.stringContaining(handoff) })]);
   }
 });
 

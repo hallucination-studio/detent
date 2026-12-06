@@ -10,7 +10,7 @@ import { parseArgs, parseEnv } from 'node:util';
 import { createConnection } from 'mysql2/promise';
 import { liveGitLab } from './live-gitlab.js';
 import { gitlabApi } from './gitlab-driver.js';
-import { loadStackState, stopCaseJobs, UnconfirmedCaseShutdown, resetTargetNode } from './stack.js';
+import { loadStackState, stackEnvironments, stopCaseJobs, UnconfirmedCaseShutdown, resetTargetNode } from './stack.js';
 import { buildCaseImage, reserveCasePort, startCasePod } from './case-pod.js';
 import { Driver, fixture, run } from './blackbox/driver.js';
 import { startMcpServer } from './blackbox/mcp-mock-server.js';
@@ -270,13 +270,9 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
     if (!lifecycle) {
       const caps = JSON.parse(await gl.getFile(hub, 'capabilities.json'));
       caps.jumpserver.base_url = stack.jumpserverUrl;
-      if (['AUTO3', 'AUTO4'].includes(test.id)) {
-        caps.jumpserver.default_account = 'ops';
-        caps.jumpserver.environments = {
-          pre: { match: ['label:env:pre'], approver_tier: 'standard', owner: 'user:e2e-sre' },
-          prod: { match: ['label:env:prod'], approver_tier: 'prod', owner: 'user:e2e-sre' },
-        };
-      }
+      const owned = ['AUTO3', 'AUTO4'].includes(test.id);
+      caps.jumpserver.environments = stackEnvironments(owned ? 'user:e2e-sre' : undefined);
+      if (owned) caps.jumpserver.default_account = 'ops';
       await gl.upsertFile(hub, 'capabilities.json', JSON.stringify(caps), 'Connect environment inventory');
       await gl.upsertFile(hub, 'AGENTS.md', (await gl.getFile(hub, 'AGENTS.md')) +
         '\n主机仅授权 ops 普通账号，/etc/detent-demo 归 ops:ops 管理，无 sudo 权限。pre 和生产发布机共用 K3s 集群。\n', 'Document host permissions and shared cluster');

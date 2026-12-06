@@ -28,6 +28,14 @@ const composeFile = fileURLToPath(new URL('./docker-compose.e2e.yml', import.met
 const target = 'target-node-01';
 const targetContainer = 'detent-e2e-' + target;
 
+export function stackEnvironments(owner?: string) {
+  const ownership = owner ? { owner } : {};
+  return {
+    pre: { match: ['label:env:pre'], approver_tier: 'standard', ...ownership },
+    prod: { match: ['label:env:prod'], approver_tier: 'prod', ...ownership },
+  };
+}
+
 export function loadStackState(): RealE2EStackState {
   return JSON.parse(readFileSync(STACK_STATE_PATH, 'utf8'));
 }

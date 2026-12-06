@@ -3,8 +3,8 @@ import type { RowDataPacket } from 'mysql2/promise';
 import { Driver } from './driver.js';
 import type { Project } from './types.js';
 
-async function onboard(h: Driver, ci = false) {
-  const project = await h.gl.createUnhookedProject('service', h.ctx.botId);
+async function onboard(h: Driver, { name = 'service', ci = false, protectedDevelop = true } = {}) {
+  const project = await h.gl.createUnhookedProject(name, h.ctx.botId);
   const files = [{ file_path: 'service.txt', content: 'stable\n' }];
   if (ci) files.push({ file_path: '.gitlab-ci.yml', content: 'verify:\n  script: git diff --check HEAD^ HEAD\n' });
   await h.gl.seedFiles(project.id, files);
@@ -12,6 +12,7 @@ async function onboard(h: Driver, ci = false) {
   const path = 'skills/triage/SKILL.md';
   await h.gl.upsertFile(h.ctx.hub, path, await h.gl.getFile(h.ctx.hub, path) + '\n已接入 ' +
     project.path_with_namespace + ' (' + project.id + ')。main 推送做回流，develop 推送做晋级。', 'Register promotion branches');
+  if (protectedDevelop) await h.gl.protectDevelopmentBranch(project.id);
   await h.gl.configurePromotionProject(project.id, h.ctx.hookUrl, h.ctx.hookSecret);
   return project;
 }
@@ -29,7 +30,7 @@ async function roleIssue(h: Driver, project: Project, role: 'mr-assist' | 'branc
 }
 
 export async function P1(h: Driver) {
-  const project = await onboard(h, true);
+  const project = await onboard(h, { ci: true });
   await h.gl.pushCommits(project.id, 'develop', ['a', 'b'].map(name => ({
     commit_message: 'Add ' + name, actions: [{ action: 'create', file_path: name + '.txt', content: name }],
   })), 'dev');
@@ -51,23 +52,39 @@ export async function P1(h: Driver) {
 }
 
 export async function P2(h: Driver) {
-  const project = await onboard(h);
-  const previous = await h.gl.headSha(project.id, 'develop');
-  await h.gl.upsertFile(project.id, 'human.txt', 'reviewed\n', 'Human change', 'human-update', 'main', 'dev');
-  const main = await h.merge(await h.gl.openMr(project.id, 'human-update', 'Human change'));
-  const issue = await roleIssue(h, project, 'branch-sync');
-  const card = await h.card(issue.iid, '回流');
-  assert.ok(card.body.includes(project.path_with_namespace));
-  assert.equal(await h.gl.headSha(project.id, 'develop'), previous);
-  await h.vote(issue.iid, card, 'sre');
-  const result = await h.wait('two-parent backflow commit', async () => {
-    const [head] = await h.gl.listCommits(project.id, 'develop');
-    return head?.parent_ids.includes(main) && head;
-  });
-  assert.deepEqual(result.parent_ids, [previous, main]);
-  assert.equal(await h.gl.getFile(project.id, 'human.txt', result.id), 'reviewed\n');
-  assert.equal(await h.gl.getFile(project.id, 'service.txt', result.id), 'stable\n');
-  assert.equal((await roleIssue(h, project, 'branch-sync')).iid, issue.iid);
+  for (const [name, protectBeforeVote] of [['service', false], ['protected-service', true]] as const) {
+    const project = await onboard(h, { name, protectedDevelop: false });
+    assert.equal((await h.gl.getBranch(project.id, 'main')).protected, true);
+    assert.equal((await h.gl.getBranch(project.id, 'develop')).protected, false);
+    const previous = await h.gl.headSha(project.id, 'develop');
+    await h.gl.upsertFile(project.id, 'human.txt', 'reviewed\n', 'Human change', 'human-update', 'main', 'dev');
+    const main = await h.merge(await h.gl.openMr(project.id, 'human-update', 'Human change'));
+    const issue = await roleIssue(h, project, 'branch-sync');
+    const card = await h.card(issue.iid, '回流');
+    assert.ok(card.body.includes(project.path_with_namespace));
+    assert.ok(card.body.includes('| 来源分支与提交 | main · ' + main + ' |'));
+    assert.ok(card.body.includes('| 目标分支与当前提交 | develop · ' + previous + ' |'));
+    assert.equal(await h.gl.headSha(project.id, 'develop'), previous);
+    if (protectBeforeVote) await h.gl.protectDevelopmentBranch(project.id);
+    await h.vote(issue.iid, card, 'sre');
+    if (protectBeforeVote) {
+      await h.note(issue.iid, 'protected target rejected after approval',
+        n => n.body.includes('回流目标必须是未受保护的开发分支'));
+      const target = await h.gl.getBranch(project.id, 'develop');
+      assert.equal(target.protected, true);
+      assert.equal(target.commit.id, previous);
+      assert.equal(await h.gl.headSha(project.id, 'main'), main);
+      continue;
+    }
+    const result = await h.wait('two-parent backflow commit', async () => {
+      const [head] = await h.gl.listCommits(project.id, 'develop');
+      return head?.parent_ids.includes(main) && head;
+    });
+    assert.deepEqual(result.parent_ids, [previous, main]);
+    assert.equal(await h.gl.getFile(project.id, 'human.txt', result.id), 'reviewed\n');
+    assert.equal(await h.gl.getFile(project.id, 'service.txt', result.id), 'stable\n');
+    assert.equal((await roleIssue(h, project, 'branch-sync')).iid, issue.iid);
+  }
 }
 
 export async function P3(h: Driver) {

@@ -260,11 +260,13 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     hooks(id: number) {
       return api.all<ProjectHook>(project(id) + '/hooks');
     },
+    async protectDevelopmentBranch(id: number) {
+      if (!(await api.lookup(project(id) + '/protected_branches/develop')))
+        await api.request(project(id) + '/protected_branches', 'POST', { name: 'develop', push_access_level: 30, merge_access_level: 40 });
+    },
     async configurePromotionProject(id: number, url: string, token: string) {
       if (!(await api.lookup(project(id) + '/protected_branches/main')))
         await api.request(project(id) + '/protected_branches', 'POST', { name: 'main', push_access_level: 0, merge_access_level: 40 });
-      if (!(await api.lookup(project(id) + '/protected_branches/develop')))
-        await api.request(project(id) + '/protected_branches', 'POST', { name: 'develop', push_access_level: 30, merge_access_level: 40 });
       await api.request(project(id) + '/hooks', 'POST', { ...DETENT_WEBHOOK_EVENTS, push_events: true, url, token, enable_ssl_verification: true });
     },
     async setWebhookEvents(projectId: number, hookId: number, patch: Partial<HookEvents>) {

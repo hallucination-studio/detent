@@ -51,7 +51,7 @@ SessionOrchestrator 在 Hub Issue 上处理模型轮次、审批、重开、取�
 | session_messages | (session_id, seq) 追加；记录原始脱敏行、类型与 UUID |
 | session_worktrees / session_merge_requests | 一个会话可有多个工作树及多个关联 MR。记录合并 SHA 和流水线。外部合并发生在持租期间时，archive_after_lease 延迟归档；交还租约的事务保留最后一次检查点，并复核同一树上的开放 MR |
 | approval_requests | PENDING 经 CAS 批准、拒绝或过期。批准的派发另记 QUEUED → IN_FLIGHT → COMPLETED 或 UNCONFIRMED |
-| session_watches | 按资源、触发状态、any/all 组合等待。同一会话的独立监听按资源和触发状态集合复用首次登记的期限及 ID，组合监听独立结算。超时和终态释放监听 |
+| session_watches | 按资源、触发状态、any/all 组合等待。流水线可指定 GitLab 的具体状态，省略 on 时等待成功、失败、取消或跳过。整组目标通过校验后登记。同一会话的独立监听按资源和触发状态集合复用首次登记的期限及 ID，组合监听独立结算。超时和终态释放监听 |
 | delivery_executions | 每个 approval_id 唯一，预写、已发作业 ID、状态、next_poll_at 与回调完成状况 |
 | notify_deliveries | 每个渠道目标的投递、决议快照、刷新次数和下次刷新时间 |
 
@@ -65,7 +65,7 @@ GitLab 评论和提问卡按同一会话行锁排序。发卡前的补充进入�
 
 ## 五、角色、权限与生产门禁
 
-普通工单使用 Hub 默认分支上的 `.claude/agents/code-delivery.md`。分流输出的 workflow 决定来源键。仓库接入、MR 协作、晋级、回流、定版及环境变更的步骤由 Hub skills 定义。环境工单使用一个 `env::<env>` 标签，发布接力由来源键固定项目、版本和环境。服务端投影当前负责人状态，未配置时沿用审批等级并由人工合并。capabilities.json 与 users.json 由服务端读取。
+普通工单使用 Hub 默认分支上的 `.claude/agents/code-delivery.md`。分流输出的 workflow 决定来源键。仓库接入、MR 协作、晋级、回流、定版及环境变更的步骤由 Hub skills 定义。环境工单使用一个 `env::<env>` 标签，发布接力由来源键固定项目、版本和环境。系统提示标出独立工单的目标环境，发布接力还列出应用项目 ID 和完整应用提交 SHA。接力工单正文列出部署环境，以及由本单交接的下一站或末站验收目标。环境配置变更按目标环境规划，应用版本晋级先核对前置环境。服务端投影当前负责人状态，未配置时沿用审批等级并由人工合并。capabilities.json 与 users.json 由服务端读取。
 
 | 角色 | 职责 |
 | --- | --- |
@@ -95,7 +95,7 @@ GitLab 评论和提问卡按同一会话行锁排序。发卡前的补充进入�
 
 detent_merge_mr 经唯一 verifyAndMergeMr 执行。核验已登记 MR、审批源/目标分支、当前状态、draft、冲突、完整 diff 与新旧路径；当前 head 流水线及按 live.sha 查询的最新流水线必须符合条件。生产分支或文件须人工合并。最终以预期 SHA 调 GitLab。跨仓建 MR 时写入完整 Hub 工单链接，工具回执返回关联工单地址。409 建 MR 竞争只复用带当前工单标记且作者为 Bot 的 MR。detent_update_mr 只更新已登记 MR 标题和标签。detent_get_mr_diff、detent_list_mr_discussions、detent_reply_mr_discussion 在已登记资源上工作。交付 Agent 在原讨论串回复修复提交。
 
-detent_sync_branch 验证来源工单与项目，抓取受保护的项目默认分支和 DETENT_DEVELOPMENT_BRANCH 指定的开发分支（默认 develop），按最新两端创建干净合并树。第一父提交为开发分支原提交，第二父提交为默认分支提交。移动或冲突须重验。branch-promote 可使用 promote-splitter、code-reviewer、bug-fixer，把 CI、OCR 和修复证据留在同一工单。OCR 的 skipped 要求所有变更路径已显式排除，否则按错误处理。
+detent_sync_branch 验证来源工单与项目，抓取受保护的项目默认分支和 DETENT_DEVELOPMENT_BRANCH 指定的开发分支（默认 develop），审批卡列出目标项目、两端分支与完整 SHA。批准后按核验过的两端创建干净合并树。第一父提交为开发分支原提交，第二父提交为默认分支提交。移动或冲突须重验。branch-promote 可使用 promote-splitter、code-reviewer、bug-fixer，把 CI、OCR 和修复证据留在同一工单。OCR 的 skipped 要求所有变更路径已显式排除，否则按错误处理。
 
 detent_create_release 原子创建 Tag；同名 Tag 必须已经指向请求 SHA。随后根据已有 Tag 创建 Release。发版能力受服务端开关和 Hub 配置共同约束。派单须核验发起人，首站读取标签流水线。detent_spawn_issue 在出卡前和派单时核对定版源项目中 Tag 指向的完整 SHA，并将项目、原发布会话、完整 SHA、Tag 摘要和环境绑定为稳定来源键，依次派发 dev、pre、prod。部署单在派单出卡前、实际派单和关单时共用同一验收判定。当前站最近一次成功部署须对应已批准的作业和已合并的配置 MR。有在途、结果待核对或回执未处理的作业时保留工单。Skill 指导部署后复验主机或集群并汇报证据。
 

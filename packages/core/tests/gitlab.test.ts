@@ -4,7 +4,6 @@ import path from 'node:path';
 import { it, expect, onTestFinished, vi } from 'vitest';
 import { ToolTrace } from '../src/agent/tool-trace.js';
 import { configuredSecrets, redactGitUrl, workspacePathFilter } from '../src/gitlab/redact.js';
-import { createMrChannel } from '../src/orchestrator/channel.js';
 import { stripBotMention, hasBotMention, parseNoteIntent, parseEmojiIntent } from '../src/gitlab/command-parser.js';
 import { GitLabClient } from '../src/gitlab/client.js';
 import {
@@ -27,13 +26,12 @@ it('filters bot and unsupported events before dispatching validated webhook data
   try {
     expect((await post({ object_kind: 'issue', user: { id: 99 } })).statusCode).toBe(200);
     const unhandled = await post({ object_kind: 'push' });
-    expect(unhandled.statusCode).toBe(200);
-    expect(unhandled.json()).toEqual({ ignored: true });
+    expect(unhandled.statusCode).toBe(400);
     expect((await post({ object_kind: 'pipeline' })).statusCode).toBe(400);
     expect(submit).not.toHaveBeenCalled();
     const event = { object_kind: 'pipeline', project: { id: 1 }, object_attributes: { id: 2, ref: 'main', status: 'success' } };
     expect((await post({ ...event, extra: 'unused' })).statusCode).toBe(202);
-    expect(submit).toHaveBeenCalledWith(expect.any(String), event);
+    expect(submit.mock.calls[0][0]).toMatchObject({ kind: 'pipeline', pipelineId: 2, status: 'success' });
   } finally {
     await app.close();
   }
@@ -228,6 +226,8 @@ it.each(['/var/folders/work', '/tmp/work dir'])('hides both macOS spellings of t
   const filter = workspacePathFilter(root + '/workspace');
   const paths = ['','/home/config','/workspace/projects/a','/projects/b'].map(tail => '/private' + root + tail);
   expect(filter(paths.join(' '))).toBe('. home/config projects/a projects/b');
+  expect(filter('Directory: ' + base + '; list: ' + base + '/')).toBe('Directory: .; list: ');
+  expect(filter(base + '-other')).toBe(base + '-other');
   expect(formatUserError(Error('ENOENT: ' + paths.join(' ')))).not.toMatch(/turn-|private\/|\/var\/|\/tmp\//);
 });
 
@@ -291,60 +291,6 @@ it('recognizes standalone mentions outside code, quotes and email addresses', ()
     expect(parseNoteIntent({ ...actor, sessionStatus: 'CODING', noteBody: text, botUsername: 'bot' }).type).toBe('PROMPT');
 });
 
-it('sends bot terminal events exclusively to the resource watch lane and drops other bot events', async () => {
-  const submit = vi.fn();
-  const match = vi.fn(() => ({ key: 'extension', handle: vi.fn() }));
-  const handleNormalizedEvent = vi.fn();
-  const app = createWebhookApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), { isBotUser: id => id === 99 },
-    submit, match, match, { handleNormalizedEvent });
-  onTestFinished(() => app.close());
-  const post = (kind: string, attrs: object = {}, extra: object = {}) => app.inject({ method: 'POST', url: '/webhooks/gitlab',
-    headers: { 'x-gitlab-token': 'test' }, payload: { object_kind: kind, project: { id: 7 }, user: { id: 99, username: 'bot' },
-      object_attributes: attrs, ...extra } });
-  for (const kind of ['note', 'emoji', 'push', 'release', 'merge_request', 'issue'])
-    expect((await post(kind, { action: 'update' })).json()).toEqual({ ignored: true });
-  expect(submit).not.toHaveBeenCalled();
-  const mr = { iid: 12, source_branch: 'work', target_branch: 'main', merge_commit_sha: 'abc' };
-  await post('merge_request', { ...mr, state: 'merged', action: 'merge' });
-  await post('merge_request', { ...mr, state: 'closed', action: 'close' });
-  await post('issue', { iid: 13, title: 'Verify', state: 'closed', action: 'close' });
-  await post('pipeline', { id: 50, ref: 'main', status: 'success' });
-  await post('build', {}, { pipeline_id: 51 });
-  await post('deployment', {}, { deployment_id: 61, environment: 'staging' });
-  await post('tag_push', {}, { ref: 'refs/tags/v1' });
-  expect(match).not.toHaveBeenCalled();
-  expect(submit.mock.calls.map(([id, job]) => [id, job.key])).toEqual([12, 12, 13, 50, 51, 61, 'v1']
-    .map(key => [expect.stringMatching(/:watch$/), 'watch/7/' + key]));
-  for (const [, job] of submit.mock.calls) await job.handle();
-  expect(handleNormalizedEvent.mock.calls.map(([e]) => e)).toMatchObject([
-    { mr: { state: 'merged', sourceBranch: 'work', targetBranch: 'main', mergeCommitSha: 'abc' } }, { mr: { state: 'closed' } },
-    { issue: { state: 'closed' } }, { pipelineId: 50 }, { pipelineId: 51 }, { deploymentId: 61, environment: 'staging' }, { ref: 'v1' },
-  ]);
-  expect(handleNormalizedEvent.mock.calls.every(([e]) => e.isBotActor)).toBe(true);
-});
-
-it('uses independent delivery IDs for watch, built-in, extension and policy handlers', async () => {
-  const submit = vi.fn();
-  const match = vi.fn<NonNullable<Parameters<typeof createWebhookApp>[3]>>(() => ({ key: 'extension', handle: vi.fn() }));
-  const policy = vi.fn(() => ({ key: 'policy', handle: vi.fn() }));
-  const app = createWebhookApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), { isBotUser: () => false }, submit,
-    match, policy, { handleNormalizedEvent: vi.fn() });
-  onTestFinished(() => app.close());
-  const payload = { object_kind: 'issue', project: { id: 1 }, user: { id: 7, username: 'dev' },
-    object_attributes: { action: 'open', iid: 12, title: 'Check' } };
-  const res = await app.inject({ method: 'POST', url: '/webhooks/gitlab', headers: { 'x-gitlab-token': 'test' }, payload });
-  expect(res.statusCode).toBe(202);
-  expect(policy).not.toHaveBeenCalled();
-  const builtinId = submit.mock.calls.find(([, job]) => job.object_kind === 'issue')![0];
-  expect(submit.mock.calls.map(([id]) => id)).toEqual([builtinId + ':watch', builtinId, builtinId + ':ext']);
-
-  submit.mockClear();
-  match.mockReturnValueOnce(null);
-  expect((await app.inject({ method: 'POST', url: '/webhooks/gitlab', headers: { 'x-gitlab-token': 'test' }, payload })).statusCode).toBe(202);
-  expect(policy).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ isBotActor: false, issue: expect.objectContaining({ iid: 12 }) }));
-  expect(submit.mock.calls.map(([id]) => id)).toEqual([builtinId + ':watch', builtinId, builtinId + ':policy']);
-});
-
 it('uses MR and discussion endpoints and redacts all note writes', async () => {
   const calls: { path: string; method?: string; body?: string }[] = [];
   const client = new GitLabClient(loadConfig({ JEV_API_KEY: 'example-secret' }), async (url, init) => {
@@ -355,15 +301,8 @@ it('uses MR and discussion endpoints and redacts all note writes', async () => {
     }] }]);
     return Response.json(init?.method === 'GET' ? [] : { id: 4 });
   });
-  const mr = createMrChannel(client, 2, 3);
-  const thread = createMrChannel(client, 2, 3, 'a/b');
   const note = 'example-secret\n/close';
-  for (const channel of [mr, thread]) {
-    expect(channel.approvalProjectId).toBe(2);
-    await channel.createNote(note);
-    await channel.updateNote(4, note);
-    await channel.syncStatusLabel('DONE');
-  }
+  await client.createMergeRequestDiscussionNote(2, 3, 'a/b', note);
   await client.createCommitComment(2, 'abc', note);
   await client.createIssue(2, { title: note, description: note, labels: ['alert'] });
   await client.createMergeRequest(2, { source_branch: 'feature', target_branch: 'main', title: note, description: note, assignee_ids: [42] });
@@ -379,8 +318,8 @@ it('uses MR and discussion endpoints and redacts all note writes', async () => {
   const inlineNote = discussion.notes.find(note => note.type === 'DiffNote' && note.resolvable && !note.resolved);
   expect(inlineNote?.position).toEqual({ old_path: 'a.ts', new_path: 'b.ts', old_line: null, new_line: 8 });
   expect(calls.map(c => c.path.replace('/api/v4/projects/2/', ''))).toEqual([
-    'merge_requests/3/notes', 'merge_requests/3/notes/4', 'merge_requests/3/discussions/a%2Fb/notes',
-    'merge_requests/3/discussions/a%2Fb/notes/4', 'repository/commits/abc/comments', 'issues', 'merge_requests',
+    'merge_requests/3/discussions/a%2Fb/notes',
+    'repository/commits/abc/comments', 'issues', 'merge_requests',
     'merge_requests/3', 'merge_requests', 'merge_requests/3/diffs', 'merge_requests/3/discussions',
   ]);
 });

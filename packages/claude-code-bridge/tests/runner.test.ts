@@ -134,7 +134,7 @@ it('updates one board from interleaved native tasks and groups child calls by th
   })() as ReturnType<typeof query>);
   const final = await new ClaudeCodeRunner(ctx.config).run({
     gate, session: ctx.session, controller: ctx.controller, sandbox: { rootDir: root, workspaceRoot: root, agentHome: join(root, 'home') },
-    issueLabels: ['agent::reviewer'], progress: step => board.push(step), appendText: delta => board.appendText(delta),
+    issueLabels: ['role::reviewer'], progress: step => board.push(step), appendText: delta => board.appendText(delta),
     onSubagentUpdate: agent => board.updateSubagent(agent), onTodoUpdate: (todos, parentId) => board.updateTodos(todos, parentId),
     extensionTools: [], externalMcpServers: [], prompt: 'review', systemPrompt: '', resume: false,
   });

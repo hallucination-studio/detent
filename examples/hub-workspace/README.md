@@ -1,19 +1,14 @@
-# 在 GitLab 中使用 Detent
+# Detent Hub 工作区
 
-**发起任务**　在本仓库新建 Issue，选择代码交付、环境变更、发版或巡检模板，也可以直接描述目标仓库、要完成的工作和验收条件。工单在同一会话中使用已开通的工具。Bot 读取对应 SOP，直接回复巡检证据。后续变更沿用同一工单，先提交方案供审批。
+将本目录（包含 .claude 与 .gitlab）复制到 Hub 仓库默认分支。配置 users.json 的人员、群组与角色，在 capabilities.json 配置接入端点及服务端秘密引用，在 notify.json 绑定通知渠道。实际密钥保留在服务端。
 
-**处理 MR**　在已接入的项目中，把打开的 MR 分配给 `@detent-bot`，或在讨论串中提及 `@detent-bot` 并说明任务。移出 Assignee 即可交回人工。
-
-**审批**　在对应的方案或工具审批卡上点 👍 批准、👎 拒绝。生产工具需要生产审批人确认。
-
-| 工单指令 | 用途 |
+| 入口 | 用途 |
 | --- | --- |
-| `/help`、`/status` | 查看技能、能力包与指令、查询进度 |
-| `/plan`、`/abort` | 先审方案、中止当前轮次 |
-| `/reset` | 重置对话 |
+| AGENTS.md | 全团队交互与交付约定 |
+| .claude/agents/ | 工单角色提示、原生与扩展工具白名单，以及晋级子 Agent |
+| .gitlab/issue_templates/ | 人工研发、只读巡检、接入、定版、单环境运维开单 |
+| skills/triage/SKILL.md | 接入项目清单和外部事件分流 |
+| skills/env-topology/ | 环境负责人、部署位置与验收 |
+| workflows/ocr/ | 团队原生 OCR 规则 |
 
-**接入新仓库**　新建 Hub Issue，选择 `onboarding` 模板或添加 `agent::onboarding` 标签，填写项目或群组路径。请先授予 Bot 目标仓库的 Maintainer 权限。生产审批人确认后，Bot 会配置 Webhook。
-
-**分支晋级**　接入时可为单个项目启用 `develop → main`。开发分支推送后，Bot 按功能创建 MR，独立检查 CI 和代码审查结果；有依赖的改动按顺序合并。团队可选择修复前询问提交者，或允许 Bot 在临时分支做有限修复。
-
-**定制流程**　在 Hub 的 `.claude/agents/` 编辑拆单、异常归因和修复三个角色。在 `events.json` 的项目推送规则配置目标分支和修复策略。模块边界和额外测试约定可写入 `projects/<group>/<repo>.md`，通过 Hub MR 合入默认分支。
+给一个 Hub Issue 添加一个 role:: 标签。发布定版后，dev、pre、prod 分别使用独立的 env-rollout 工单。branch-sync、branch-promote 和 mr-assist 由已登记事件派发，自动使用稳定的来源键。

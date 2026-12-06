@@ -1,3 +1,4 @@
+import { shellApprovalReason } from '../src/agent/shell-permissions.js';
 import { it, expect, vi } from 'vitest';
 import { mkdtemp, realpath, appendFile, readFile, rm, symlink, link, mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -29,12 +30,14 @@ async function setup() {
 it('hydrates exact lines and appends only new sequences, including repeated checkpoints', async () => {
   const { repo, root, session } = await setup();
   try {
+    session.lockedByPod = 'writer';
+    await repo.acquireSessionLease(session.id, 'writer', 60);
     session.agentSessionId = 'session-1';
     session.lastMessageSeq = 3;
     const raw = (n: number) => JSON.stringify({ uuid: 'u' + n, type: 'assistant', n });
     await repo.appendIncrementalMessages(
       session.id,
-      [1, 2, 3].map((n) => ({ seq: n, messageType: 'assistant', messageUuid: 'u' + n, rawJsonLine: raw(n) })),
+      [1, 2, 3].map((n) => ({ seq: n, messageType: 'assistant', messageUuid: 'u' + n, rawJsonLine: raw(n) })), session.lockedByPod,
     );
     const spy = vi.spyOn(repo, 'appendIncrementalMessages');
     const hydrator = new TranscriptHydrator(repo);
@@ -53,6 +56,8 @@ it('hydrates exact lines and appends only new sequences, including repeated chec
 it('scrubs credentials from nested transcript values before checkpoint and resume', async () => {
   const { repo, root, session } = await setup();
   try {
+    session.lockedByPod = 'writer';
+    await repo.acquireSessionLease(session.id, 'writer', 60);
     session.agentSessionId = 'session-2';
     const hydrator = new TranscriptHydrator(repo, ['value"with-quotes', 'extension-token', '12345']);
     const file = transcriptPath(root, root, session.agentSessionId);
@@ -62,8 +67,10 @@ it('scrubs credentials from nested transcript values before checkpoint and resum
     await hydrator.flushIncrementalTranscriptToMySql(session, root, root, session.agentSessionId);
     const [record] = await repo.getSessionMessages(session.id);
     expect(JSON.parse(record.rawJsonLine)).toEqual({ uuid: 'u1', message: { '***': '***', content: [{ text: '*** *** https://oauth2:***@host/repo' }] } });
+    const escaped = '{"type":"assistant","message":"extension-\\u0074oken"}';
+    await repo.appendIncrementalMessages(session.id, [{ seq: 2, messageUuid: null, messageType: 'assistant', rawJsonLine: escaped }], session.lockedByPod);
     await hydrator.hydrateTranscriptToTmp(session, root, root);
-    expect(await readFile(file, 'utf8')).toBe(record.rawJsonLine + '\n');
+    expect(await readFile(file, 'utf8')).toBe(record.rawJsonLine + '\n{"type":"assistant","message":"***"}\n');
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 it('allows coding Bash and applies role, mode and credential checks before applying a native grant', async () => {
@@ -171,4 +178,64 @@ it('suspends immediately and retains the pending question for another pod', asyn
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+it.each([
+  ['ls 2>&1 | wc -l', false],
+  ['echo ok 1> result', false],
+  ['echo ok 2>$(pwd)', true],
+  ['env "PATH=.:/usr/bin" git status', true],
+  ['export PATH=.:/usr/bin; ls', true],
+  ['git -C projects/example rm example.txt', true],
+  ['git log --grep=rm', false],
+  ['docker volume prune', true],
+  ['for item in *.md; do wc -l "$item"; done', false],
+  ['for item in one two; do rm "$item"; done', true],
+  ['for PATH in .; do ls; done', true],
+  ['echo "--post-renderer" "--exec-path"', false],
+  ['echo "delete drop rm"', false],
+  ["printf '%s' '$(pwd) ; rm *'", false],
+  ['echo hello\\ world && echo restart', false],
+  ['kubectl get deploy -n ns -o custom-columns=NAME:.metadata.name,IMAGE:.spec.containers[0].image', false],
+  ["kubectl -n ns get deployments -o jsonpath='{.items[0].metadata.name}'", false],
+  ['kubectl get deployment delete', false],
+  ['kubectl -n prod exec api -- true', true],
+  ['kubectl apply -f app.yaml', true],
+  ['helm upgrade app .', true],
+  ['env command nohup timeout 5 /bin/rm file', true],
+  ['echo "$(pwd)"', true],
+  ['echo `pwd`', true],
+  ['cat <(pwd)', true],
+  ['echo test >(/bin/cat)', true],
+  ['sh -c true', true],
+  ['python3 -c "print(1)"', true],
+  ['find . -exec ls {} +', true],
+  ['echo ok\n/bin/rm file', true],
+  ['echo "unfinished', true],
+  ['REPO=projects/service; helm lint "$REPO"', false],
+  ['PATH=/usr/local/bin:$PATH git status', false],
+  ['PATH=$PWD/tools:$PATH git status', true],
+  ['PATH=.:/usr/bin git status', true],
+  ['helm template chart ./app --post-renderer "$RENDERER"', true],
+  ['cd "$PWD" && git diff --check; echo "$?"', false],
+  ['kubectl rollout status deployment/api', false],
+  ['kubectl get deployments -o custom-columns=IMAGE:.spec.template.spec.containers[0].image', false],
+  ['kubectl -n staging get pods -o custom-columns=READY:.status.containerStatuses[0].ready', false],
+  ['kubectl --namespace=staging get pods -o custom-columns=IMAGE:.spec.containers[0].image', false],
+  ['kubectl -n staging patch deployment/api -p payload', true],
+  ['kubectl get deployments -o custom-columns=IMAGE:.spec.template.spec.containers[0].image; sh ./post', true],
+  ['kubectl rollout restart deployment/api', true],
+  ['sh ./validate.sh', true],
+  ['"$COMMAND" --version', true],
+  ['git "$ACTION" "$REPO"', true],
+  ['rm -r "$DIR"', true],
+] as const)('classifies shell approval for %s', (command, manual) => {
+  expect(Boolean(shellApprovalReason(command))).toBe(manual);
+});
+
+it('treats quoted dollar signs as data and restricts actual remote expansions and writes', () => {
+  expect(shellApprovalReason("echo '$HOME'", true)).toBeUndefined();
+  expect(shellApprovalReason('echo "$HOME"', true)).toBeTruthy();
+  expect(shellApprovalReason('ls 2>/dev/null', true)).toBeUndefined();
+  expect(shellApprovalReason('ls > result', true)).toBeTruthy();
 });

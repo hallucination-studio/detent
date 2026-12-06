@@ -9,4 +9,4 @@
 
 - Bot 已有权限：例如已在父群组授予 @detent-bot Maintainer
 
-/label ~"agent::onboarding"
+/label ~"role::onboarding"

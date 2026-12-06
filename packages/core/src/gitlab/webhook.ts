@@ -1,14 +1,10 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { ExtensionWebhookEvent, WebhookExtension } from '../extensions.js';
 import type { AppConfig } from '../config.js';
 import type { GitLabClient } from './client.js';
-import type { MergeRequestOrchestrator } from '../orchestrator/mr-orchestrator.js';
 import type { SessionOrchestrator } from '../orchestrator/session-orchestrator.js';
 import type { NormalizedGitLabEvent } from '../types.js';
-import { watchQueueKey } from './webhook-queue.js';
-import type { WatchEngine } from '../orchestrator/watch-engine.js';
 import { parseEmojiIntent, parseNoteIntent } from './command-parser.js';
 
 export const DETENT_WEBHOOK_EVENTS = {
@@ -26,7 +22,7 @@ const issue = z.object({ iid: id, state: z.string().optional() });
 const assignee = z.union([id, user.partial()]);
 const assigneeChange = z.object({ previous: z.array(assignee), current: z.array(assignee) });
 const mrResource = issue.extend({ target_project_id: id.optional(), source_branch: z.string().optional() });
-const payload = z.discriminatedUnion('object_kind', [
+export const webhookPayload = z.discriminatedUnion('object_kind', [
   z.object({
     object_kind: z.literal('merge_request'), user: user.extend({ id: id.optional() }), project,
     object_attributes: mrResource.extend({
@@ -84,7 +80,7 @@ const payload = z.discriminatedUnion('object_kind', [
     merge_request: mrResource.extend({ source_branch: z.string().optional() }).nullish(),
   }),
 ]);
-export type WebhookEvent = z.infer<typeof payload>;
+export type WebhookEvent = z.infer<typeof webhookPayload>;
 export type EventOf<K extends WebhookEvent['object_kind']> = Extract<WebhookEvent, { object_kind: K }>;
 
 function includesBot(list: z.infer<typeof assignee>[], client: Pick<GitLabClient, 'isBotUser'>) {
@@ -100,18 +96,14 @@ export function actionableIssueAssign(event: EventOf<'issue'>, client: Pick<GitL
 export function actionableMr(event: EventOf<'merge_request'>, client: Pick<GitLabClient, 'isBotUser'>) {
   const attrs = event.object_attributes;
   if (!event.user.username.trim()) return false;
-  if (attrs.action === 'merge') return !attrs.state || attrs.state === 'merged';
-  if (attrs.action === 'close') return !attrs.state || attrs.state === 'closed';
   if (attrs.state !== 'opened' || event.user.id === undefined) return false;
   if (attrs.action === 'update') return newlyAssigned(event.changes?.assignees, client);
   return ['open', 'reopen'].includes(attrs.action) &&
     includesBot(event.assignees ?? attrs.assignee_ids ?? (attrs.assignee_id ? [attrs.assignee_id] : []), client);
 }
 type WebhookIdentity = Pick<GitLabClient, 'isBotUser'> & Partial<Pick<GitLabClient, 'getBotIdentity'>>;
-type MatchedWebhook = NonNullable<ReturnType<WebhookExtension>>;
-export type QueuedWebhook = WebhookEvent | MatchedWebhook;
 type IncomingBody = Record<string, unknown> | null;
-const eventKinds = new Set<string>(payload.options.map((option) => option.shape.object_kind.value));
+const eventKinds = new Set<string>(webhookPayload.options.map((option) => option.shape.object_kind.value));
 
 export function isCiStatusEvent(kind: string) {
   return ['pipeline', 'build', 'deployment'].includes(kind);
@@ -175,42 +167,10 @@ export function normalizeGitLabEvent(eventId: string, body: Record<string, unkno
   };
 }
 
-function routesToOrchestrator(e: WebhookEvent, config: AppConfig,
-  gitlab: WebhookIdentity): boolean {
-  switch (e.object_kind) {
-    case 'pipeline': return true;
-    case 'merge_request': return actionableMr(e, gitlab);
-    case 'issue': return e.project.id === config.gitlabHubProjectId &&
-      (['open', 'reopen', 'close'].includes(e.object_attributes.action) || actionableIssueAssign(e, gitlab));
-    case 'emoji': return e.object_attributes.awardable_type === 'Note' &&
-      (!!e.merge_request || e.note?.noteable_type === 'MergeRequest' ||
-        (e.project_id === config.gitlabHubProjectId && !!e.issue && e.issue.state !== 'closed'));
-    case 'note': {
-      const a = e.object_attributes;
-      const mr = a.noteable_type === 'MergeRequest';
-      const resource = mr ? e.merge_request : e.issue;
-      if (!resource || (!mr && (a.noteable_type !== 'Issue' || e.project.id !== config.gitlabHubProjectId))) return false;
-      if (a.system || (a.action && a.action !== 'create')) return false;
-      if (!mr) return true; // "Comment & reopen" can carry the Issue's old state.
-      if (resource.state === 'closed' || resource.state === 'merged')
-        return e.merge_request?.source_branch?.startsWith('detent/promote/') === true || parseNoteIntent({ noteBody: a.note, userId: e.user.id, username: e.user.username,
-          sessionStatus: 'DONE', botUsername: gitlab.getBotIdentity?.()?.username }).type === 'STATUS';
-      return resource.state === 'opened';
-    }
-  }
-}
-
-type Submit<T> = (id: string, event: WebhookEvent | T) => void | Promise<void>;
-type PolicyMatch<T> = (event: NormalizedGitLabEvent) => T | null | Promise<T | null>;
-
-export function createWebhookApp<T extends MatchedWebhook = never>(config: AppConfig, gitlab: WebhookIdentity, submit: Submit<T>,
-  matchWebhookEvent?: (event: ExtensionWebhookEvent) => T | null, matchPolicy?: PolicyMatch<T>): FastifyInstance;
-export function createWebhookApp(config: AppConfig, gitlab: WebhookIdentity, submit: Submit<MatchedWebhook>,
-  matchWebhookEvent: WebhookExtension | undefined, matchPolicy: PolicyMatch<MatchedWebhook> | undefined,
-  watchEngine: Pick<WatchEngine, 'handleNormalizedEvent'>): FastifyInstance;
-export function createWebhookApp(config: AppConfig, gitlab: WebhookIdentity, submit: Submit<MatchedWebhook>,
-  matchWebhookEvent?: WebhookExtension, matchPolicy?: PolicyMatch<MatchedWebhook>, watchEngine?: Pick<WatchEngine, 'handleNormalizedEvent'>) {
-  const app = Fastify();
+export function createWebhookApp(config: AppConfig, gitlab: WebhookIdentity,
+  receive: (event: NormalizedGitLabEvent) => Promise<void> | void) {
+  // Readiness includes the 60s MySQL migration lock, schema setup and extension initialization.
+  const app = Fastify({ pluginTimeout: 120000 });
   app.get('/healthz', async () => ({ ok: true, podId: config.podId }));
   app.post<{ Body: IncomingBody }>('/webhooks/gitlab', async (req, reply) => {
     const token = req.headers['x-gitlab-token'];
@@ -228,57 +188,20 @@ export function createWebhookApp(config: AppConfig, gitlab: WebhookIdentity, sub
     const eventId = hash(typeof uuid === 'string' ? uuid : JSON.stringify(body)).toString('hex');
     const normalized = normalizeGitLabEvent(eventId, body, gitlab);
     if (normalized.isBotActor && !isWatchableTerminalEvent(normalized)) return { ignored: true };
-    const parsed = eventKinds.has(body.object_kind) ? payload.safeParse(body) : undefined;
-    if (parsed && !parsed.success) return reply.code(400).send();
-
-    let accepted = false;
-    if (watchEngine) {
-      await submit(eventId + ':watch', { key: watchQueueKey(normalized), handle: () => watchEngine.handleNormalizedEvent(normalized) });
-      accepted = true;
-    }
-    if (!normalized.isBotActor) {
-      if (parsed && routesToOrchestrator(parsed.data, config, gitlab)) {
-        await submit(eventId, parsed.data);
-        accepted = true;
-      }
-      const ext = matchWebhookEvent?.({ ...body, object_kind: body.object_kind });
-      if (ext) {
-        await submit(eventId + ':ext', ext);
-        accepted = true;
-      }
-      const policy = ext ? null : await matchPolicy?.(normalized);
-      if (policy) {
-        await submit(eventId + ':policy', policy);
-        accepted = true;
-      }
-    }
-    return accepted ? reply.code(202).send({ accepted: true }) : { ignored: true };
+    if (eventKinds.has(body.object_kind) && !webhookPayload.safeParse(body).success) return reply.code(400).send();
+    if (body.object_kind === 'push' && (!normalized.project.id || !normalized.ref)) return reply.code(400).send();
+    await receive(normalized);
+    return reply.code(202).send({ accepted: true });
   });
   return app;
 }
 
-export async function dispatchWebhook(
-  orchestrator: SessionOrchestrator,
-  event: QueuedWebhook,
-  eventId?: string,
-  mrs?: MergeRequestOrchestrator,
-) {
-  if ('handle' in event) return event.handle(orchestrator);
-  if (event.object_kind === 'pipeline' || event.object_kind === 'merge_request' ||
-      (event.object_kind === 'note' && event.object_attributes.noteable_type === 'MergeRequest') ||
-      (event.object_kind === 'emoji' && (event.merge_request || event.note?.noteable_type === 'MergeRequest'))) {
-    if (!mrs) throw Error('MR worker is required');
-    switch (event.object_kind) {
-      case 'pipeline': return mrs.handlePipelineEvent(event, eventId);
-      case 'merge_request': return mrs.handleMergeRequestEvent(event, eventId);
-      case 'note': return mrs.handleMergeRequestNote(event, eventId);
-      case 'emoji': return mrs.handleMergeRequestEmoji(event);
-    }
-  }
+export async function dispatchWebhook(orchestrator: SessionOrchestrator, event: WebhookEvent, eventId?: string) {
+  if (event.object_kind === 'pipeline' || event.object_kind === 'merge_request') return;
   if (event.object_kind === 'issue') {
     if (event.object_attributes.action === 'open' || event.object_attributes.action === 'reopen')
       return orchestrator.handleIssueOpened(event);
-    if (event.object_attributes.action === 'update') return orchestrator.handleIssueAssigned(event, eventId);
+    if (event.object_attributes.action === 'update') return orchestrator.handleIssueAssignees(event, eventId);
     if (event.object_attributes.action === 'close')
       return orchestrator.handleIssueClosed(event.project.id, event.object_attributes.iid);
     return;
@@ -288,6 +211,7 @@ export async function dispatchWebhook(
   const actor = { userId: event.user.id, username: event.user.username };
   if (event.object_kind === 'emoji') {
     const a = event.object_attributes;
+    if (a.awardable_type !== 'Note') return;
     const intent = parseEmojiIntent({
       ...actor,
       noteId: a.awardable_id,
@@ -298,7 +222,13 @@ export async function dispatchWebhook(
   } else {
     const s = await orchestrator.repo.getSessionByIssue(event.project.id, iid);
     const intent = parseNoteIntent({ ...actor, botUsername: orchestrator.gitlab.getBotIdentity?.()?.username, sessionStatus: s?.status ?? 'IDLE', noteBody: event.object_attributes.note });
-    if (!s && intent.type !== 'HELP') return;
+    if (!s && intent.type !== 'HELP') {
+      const live = await orchestrator.gitlab.getIssue(event.project.id, iid);
+      if (live.state === 'opened' && live.assignees?.some(person => orchestrator.gitlab.isBotUser?.(person.id, person.username)))
+        throw Error('等待已指派 Hub 工单的开启事件');
+      return;
+    }
+    intent.userNoteId = event.object_attributes.id;
     await orchestrator.handleUserIntent(event.project.id, iid, intent, eventId ?? `note/${event.object_attributes.id}`, event.issue.state === 'closed');
   }
 }

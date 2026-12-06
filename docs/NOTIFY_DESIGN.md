@@ -17,8 +17,7 @@ flowchart TB
     subgraph Producers["Core & Delivery 业务产生方（零通知/发卡胶水，仅声明 InteractionSpec）"]
         PG["PermissionGate<br/>(TOOL_USE / ASK_USER)"]
         SO["SessionOrchestrator<br/>(Issue PLAN / 关单)"]
-        MO["MergeRequestOrchestrator<br/>(MR 会话审批)"]
-        EP["EventPolicy<br/>(CI / 部署 / Release 告警)"]
+        EP["TriageDispatcher<br/>(CI / 部署 / Release 告警)"]
         Tools["扩展工具 (Delivery / Release / MCP / Onboarding)<br/>describeApproval() -> InteractionSpec"]
     end
 
@@ -64,7 +63,7 @@ flowchart TB
 
 ### 2.1 统一交互单模型（`InteractionTicket`）与统一数据源（`InteractionSpec`）
 
-Issue 与 MR 会话共用 `approval_requests` 持久化审批单。每张交互卡携带对应的会话 ID 与审批单 ID。
+Hub Issue 会话使用 `approval_requests` 持久化审批单。每张交互卡携带对应的会话 ID 与审批单 ID。
 
 ```ts
 export type InteractionTicket =
@@ -236,3 +235,7 @@ packages/notify/
   - 在 `createDeliveryApp` 与 `examples/hub-workspace/` 接入可选 `@detent/notify` 装配及 `notify.json` / `users.json` 示例。
   - 更新 `.opencodereview/rule.json`（新增 `packages/notify/src/**/*.ts` 规则，并在 core/delivery 规则中固化「禁止绕过 `InteractionGateway` 手写审批/通知胶水」红线）、`.env.example` 与 `INSTALL.md`。
   - 完整通过 `npm run check`、`npm run build` 与本地原生 `ocr review`。
+
+## 投递与重试契约
+
+每次投票拥有独立的提交回执，只有数据库 CAS 成功的一方收到成功应答。interaction.opened 携带目标仓或 Hub 的 projectPath。已决卡片刷新失败后记录 attempts 与 next_refresh，以有界退避重试；用户点击旧卡时立即查询决议并更新该卡。

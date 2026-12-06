@@ -131,7 +131,7 @@ Replace the example group conversation IDs in the Hub with DingTalk `openConvers
 
 ## Local Bash sandbox
 
-Local Bash runs inside bubblewrap on Linux and the SDK Seatbelt sandbox on macOS. Linux needs permission to create user and mount namespaces and mount a private procfs. Build in a checked-out worktree or use the turn scratch directory. Set `DETENT_SANDBOX_ISOLATION=bwrap` to require the Linux backend. Use `none` only when the deployment isolates each turn and mounts Hub governance files read-only.
+Local Bash runs inside bubblewrap on Linux and the SDK Seatbelt sandbox on macOS. Linux needs permission to create user and mount namespaces and mount a private procfs. Build in a checked-out worktree or use the turn scratch directory. Each Linux turn with Bash enabled probes the installed wrapper before contacting the model. A failed probe stops the turn. Verify that /usr/bin/bwrap is installed and that the host kernel, seccomp and LSM allow unprivileged user namespaces and a private procfs.
 
 Docker's default security profile can prevent bubblewrap from starting. For a dedicated Linux worker that supports nested user namespaces, use the optional Compose override. Set `DETENT_BWRAP_SECCOMP` to an approved host-side profile based on your Docker Engine's default seccomp policy. The profile must permit bubblewrap's namespace and mount operations (`clone`, `unshare`, `mount`, `umount2`, `pivot_root` and `sethostname`). The override runs Detent as `node`, drops all process capabilities, keeps the root filesystem read-only, and lets bubblewrap mount a fresh procfs for each shell. The host LSM must also permit these unprivileged mounts.
 

@@ -4,7 +4,7 @@ import { configuredSecrets, logError } from '../gitlab/redact.js';
 import { composeOcrRules, loadHubGlobalOcrRules, loadHubProjectOcrRules, readRepoOcrRules, runOcrReview } from '../workflows/ocr-runner.js';
 import { git, type TurnSandbox } from './ephemeral-sandbox.js';
 
-export async function reviewGitRange(config: AppConfig, gitlab: Pick<GitLabClient, 'getRepositoryFile'>, projectPath: string,
+export async function reviewGitRange(config: AppConfig, gitlab: Partial<Pick<GitLabClient, 'getRepositoryFile'>>, projectPath: string,
   sandbox: TurnSandbox, repoDir: string, baseRef: string, headRef: string, signal?: AbortSignal,
   blockingSeverities?: Parameters<typeof runOcrReview>[0]['blockingSeverities']) {
   const secrets = configuredSecrets(config);
@@ -14,8 +14,9 @@ export async function reviewGitRange(config: AppConfig, gitlab: Pick<GitLabClien
       git(['diff', '--name-only', '--no-renames', '-z', baseRef, headRef], repoDir, sandbox.agentHome, '', undefined, signal),
       readRepoOcrRules(repoDir), loadHubProjectOcrRules(...hub, projectPath), loadHubGlobalOcrRules(...hub),
     ]);
-    const rules = composeOcrRules({ changedFiles: paths.split('\0').filter(Boolean), repoRules, hubProject, hubGlobal });
-    return await runOcrReview({ ...rules, repoDir, scratchDir: sandbox.rootDir, baseRef, headRef, blockingSeverities, signal, secrets,
+    const changedFiles = paths.split('\0').filter(Boolean);
+    const rules = composeOcrRules({ changedFiles, repoRules, hubProject, hubGlobal });
+    return await runOcrReview({ ...rules, changedFiles, repoDir, scratchDir: sandbox.rootDir, baseRef, headRef, blockingSeverities, signal, secrets,
       llmConfig: { apiKey: config.ocrApiKey || config.agentApiKey, model: config.agentModel || undefined, baseUrl: config.agentBaseUrl } });
   } catch (error) {
     return { status: 'ERROR' as const, findings: [], blockingFindings: [], error: logError('mr-ocr', error, secrets) };

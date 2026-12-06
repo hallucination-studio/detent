@@ -53,6 +53,29 @@ async function fixture(mode: 'handoff' | 'resume', profile?: TurnProfileResolver
   return { repo, session, gitlab, tool, guard, execute, canApprove, run, app, pending, approve, events, gateway };
 }
 
+it('publishes a cold approval while its notification channel is busy and delivers resolution in order', async () => {
+  const repo = new InMemoryDetentRepository();
+  const session = await repo.getOrCreateSession(1, 2, 'Approval notification');
+  await repo.acquireSessionLease(session.id, 'publisher', 60);
+  session.lockedByPod = 'publisher';
+  const events: string[] = [];
+  let finishNotification!: () => void;
+  const pending = new Promise<void>(resolve => { finishNotification = resolve; });
+  const gateway = new InteractionGateway(loadConfig({}), repo, { async onEvent(event) {
+    if (event.type === 'interaction.opened') await pending;
+    events.push(event.type);
+  } });
+  const channel = { createNote: async () => ({ id: 12 }) };
+  const row = await gateway.openInteraction(session, 'TOOL_USE', 'apply', input, channel, () => ({ title: 'Apply change' }), { notifyInBackground: true });
+  expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ gitlabNoteId: 12 });
+  const resolved = gateway.decide(row, { status: 'rejected', source: 'GitLab', actorUsername: 'owner', comment: 'stop' }, channel, { sessionId: session.id, owner: 'publisher', userId: 7 });
+  expect(events).toEqual([]);
+  finishNotification();
+  expect(await resolved).toBe(true);
+  await gateway.drain();
+  expect(events).toEqual(['interaction.opened', 'interaction.resolved']);
+});
+
 it('submits a handoff once across concurrent votes and resumes only for the early callback', async () => {
   const f = await fixture('handoff');
   const row = await f.pending();

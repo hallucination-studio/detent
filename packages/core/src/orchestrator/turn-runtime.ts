@@ -1,4 +1,5 @@
 import { ColdHold, isNativeTool, type NativeToolGrant } from '../agent/permission-gate.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -7,7 +8,7 @@ import { TranscriptHydrator } from '../agent/transcript-hydrator.js';
 import { formatUserError, NoteStreamer } from '../gitlab/note-streamer.js';
 import { EphemeralSandbox, type TurnSandbox, type WorkspaceGitLab } from '../workspace/ephemeral-sandbox.js';
 import type { AppConfig } from '../config.js';
-import type { DetentRepository } from '../db/repository.js';
+import { LeaseLostError, type DetentRepository } from '../db/repository.js';
 import type { ApprovalRequestRow, IssueSessionRow, ParsedUserIntent, SessionInboxRow } from '../types.js';
 import { InteractionGateway } from './interaction-gateway.js';
 import { configuredSecrets, logError, redactGitUrl, scrubJson, workspacePathFilter } from '../gitlab/redact.js';
@@ -17,7 +18,7 @@ import type { SessionChannel } from './channel.js';
 
 export class SessionBusy extends Error {}
 export class StopTurn extends Error {}
-export type Active = { owner: string; controller: AbortController; ownsLease: boolean; speaker?: string; speakerIds?: (number | null)[] };
+export type Active = { owner: string; controller: AbortController; ownsLease: boolean; claimed?: SessionInboxRow[]; dispatching?: boolean; boundProjects?: Promise<Set<number>>; continuationSpeakerIds?: (number | null)[]; speaker?: string; speakerIds?: (number | null)[] };
 
 type AgentPrompt = Pick<TurnInput, 'prompt' | 'systemPrompt' | 'gate' | 'issueLabels' | 'drainInbox'>;
 type StartTurn = (note: { heading: string; footer?: string; summary?: () => Promise<string> }) => Promise<{
@@ -41,6 +42,10 @@ export function approvedResultPrompt(decision: ApprovalRequestRow, result: unkno
 
 export class TurnRuntime {
   protected active = new Map<string, Active>();
+  private webhookSignal = new AsyncLocalStorage<AbortSignal>();
+  runWithSignal<T>(signal: AbortSignal, fn: () => Promise<T>) {
+    return this.webhookSignal.run(signal, fn);
+  }
   protected readonly secrets: readonly string[];
   constructor(readonly config: AppConfig, readonly repo: DetentRepository, readonly gateway = new InteractionGateway(config, repo)) {
     this.secrets = configuredSecrets(config);
@@ -55,7 +60,7 @@ export class TurnRuntime {
   }
   protected async executeTurn<T>(s: IssueSessionRow, active: Active,
     options: {
-      gitlab: WorkspaceGitLab;
+      gitlab: WorkspaceGitLab & Pick<GitLabClient, 'hasApprovalPermission'>;
       runner: AgentRunner;
       channel: SessionChannel;
       approvalChannel?: SessionChannel;
@@ -65,9 +70,10 @@ export class TurnRuntime {
     execute: (start: StartTurn, controller: AbortController) => Promise<T>,
   ): Promise<T | ColdHold | undefined> {
     const { channel, runner } = options;
-    const host = new EphemeralSandbox(this.config, this.repo, options.gitlab);
     // Cold holds cancel just the SDK turn. Lease loss and /abort cancel the entire operation.
     const { controller, dispose } = this.turnController(active, options.timeoutMs);
+    const host = new EphemeralSandbox(this.config, this.repo, options.gitlab, controller.signal,
+      project => this.mayReadProject(s, active, options.gitlab, project));
     let sandbox: TurnSandbox | undefined;
     let streamer: NoteStreamer | undefined;
     const secrets = this.secrets;
@@ -79,7 +85,7 @@ export class TurnRuntime {
       s.agentSessionId ??= randomUUID();
       s.status = s.permissionMode === 'plan' ? 'PLANNING' : 'CODING';
       await this.repo.updateSessionState(s.id, { status: s.status, permissionMode: s.permissionMode,
-        activeNoteId: note.id, agentSessionId: s.agentSessionId });
+        activeNoteId: note.id, agentSessionId: s.agentSessionId, continuationSpeakerIds: active.speakerIds ?? [] }, s.lockedByPod);
       await channel.syncStatusLabel(s.status);
       const stream = new NoteStreamer(this.config.noteStreamThrottleMs,
         body => channel.updateNote(note.id, body + footer), summary, secrets);
@@ -90,30 +96,58 @@ export class TurnRuntime {
       stream.scopeWorkspace(workspaceRoot);
       const transcripts = new TranscriptHydrator(this.repo, secrets);
       await transcripts.hydrateTranscriptToTmp(s, agentHome, workspaceRoot);
-      const flush = () => transcripts.flushIncrementalTranscriptToMySql(s, agentHome, workspaceRoot, s.agentSessionId!);
-      const checkpoint = async () => {
-        await flush();
-        await host.checkpoint(workspace, s.id);
+      const flush = async (handled = false, acknowledge = true) => {
+        const before = s.lastMessageSeq;
+        const claimed = acknowledge ? active.claimed?.slice() ?? [] : [];
+        await transcripts.flushIncrementalTranscriptToMySql(s, agentHome, workspaceRoot, s.agentSessionId!, claimed.map(item => item.id));
+        if (claimed.length && handled && !runner.managesTranscript && s.lastMessageSeq === before) {
+          // Non-SDK runners can complete without a private JSONL. Checkpoint the inputs they handled.
+          await transcripts.recordInboxCheckpoint(s, agentHome, workspaceRoot, formatInboxMessages(claimed, secrets), claimed.map(item => item.id));
+        }
+        if (s.lastMessageSeq > before) active.claimed?.splice(0, claimed.length);
+      };
+      const checkpoint = async (handled = true) => {
+        try { await host.checkpoint(workspace, s.id); }
+        catch (workspaceError) {
+          try { await flush(false, false); }
+          catch (transcriptError) { throw new AggregateError([workspaceError,transcriptError], [workspaceError,transcriptError].map(String).join('\n')); }
+          throw workspaceError;
+        }
+        await flush(handled);
       };
       const runAgent = async (input: AgentPrompt) => {
         controller.signal.throwIfAborted();
-        let result: string;
+        let result: string | undefined;
         try {
           result = await runner.run({ session: s, sandbox: workspace, controller, resume,
-            drainInbox: () => this.drainInbox(s.id, active, undefined, true), ...input,
+            ...input,
+            checkpointWorkspace: async () => {
+              controller.signal.throwIfAborted();
+              await host.checkpoint(workspace, s.id);
+            },
+            drainInbox: async () => {
+              const items = await this.drainInbox(s.id, active, undefined, true);
+              if (items.length) {
+                const projects = [...new Set((await this.repo.listActiveWorktrees(s.id)).map(tree => tree.targetProjectId))];
+                for (let i = 0; i < projects.length; i += 8)
+                  await Promise.all(projects.slice(i, i + 8).map(project => host.requireProjectRead(project)));
+              }
+              return items;
+            },
             extensionTools: [...input.gate.extensionTools.values()], externalMcpServers: input.gate.externalMcpServers,
             onTodoUpdate: (todos, parent) => stream.updateTodos(todos, parent),
             onSubagentUpdate: agent => stream.updateSubagent(agent),
             progress: step => stream.push(step), appendText: delta => stream.appendText(delta),
           });
         } finally {
-          if (active.ownsLease) await flush();
+          if (active.ownsLease) {
+            if (controller.signal.reason instanceof ColdHold) await flush(result !== undefined);
+            else await checkpoint(result !== undefined);
+          }
         }
         controller.signal.throwIfAborted();
-        await host.checkpoint(workspace, s.id);
-        controller.signal.throwIfAborted();
         // The caller may need to check a close request or publish an approval card first.
-        return { result, publish: () => stream.flush(result) };
+        return { result, publish: () => stream.finish(result) };
       };
       return { host, sandbox: workspace, streamer: stream, noteId: note.id, checkpoint, runAgent };
     };
@@ -123,27 +157,28 @@ export class TurnRuntime {
       const cause = controller.signal.reason ?? error;
       // A failed label sync after GitLab accepted closure cannot undo it.
       if (s.status === 'DONE' || !active.ownsLease) throw cause;
+      if (error instanceof LeaseLostError) throw error;
       let hold: ColdHold | undefined;
-      try {
-        if (sandbox) await host.checkpoint(sandbox, s.id);
-      } finally {
-        if (cause instanceof ColdHold) {
-          if (cause.submittedPlan !== undefined) await options.onPlanSubmitted(cause.submittedPlan);
-          else {
-            await streamer?.flush(cause.message);
-            hold = cause;
-          }
+      if (cause instanceof ColdHold) {
+        if (cause.submittedPlan !== undefined) {
+          // SDK shutdown emits the final trace after the plan card is published.
+          // Drain its edit under the lease before a vote can update that same note.
+          await Promise.all([cause.labelSync, streamer?.finish()]);
+          await options.onPlanSubmitted(cause.submittedPlan);
         } else {
-          const stopped = cause instanceof StopTurn;
-          await this.expire(s, options.approvalChannel ?? channel, stopped ? '本轮已中止' : '轮次已结束');
-          s.status = stopped ? 'IDLE' : 'FAILED';
-          await this.repo.updateSessionState(s.id, { status: s.status });
-          try { await channel.syncStatusLabel(s.status); }
-          catch (error) { logError('turn-error-label', error, secrets); }
-          const message = stopped ? '本轮已中止。' : formatUserError(cause, secrets);
-          if (streamer) await streamer.flush(message);
-          else await channel.createNote(message);
+          await Promise.all([cause.labelSync, streamer?.finish(cause.message)]);
+          hold = cause;
         }
+      } else {
+        const stopped = cause instanceof StopTurn;
+        await this.expire(s, options.approvalChannel ?? channel, stopped ? '本轮已中止' : '轮次已结束');
+        s.status = stopped ? 'IDLE' : 'FAILED';
+        await this.repo.updateSessionState(s.id, { status: s.status }, s.lockedByPod);
+        try { await channel.syncStatusLabel(s.status); }
+        catch (error) { logError('turn-error-label', error, secrets); }
+        const message = stopped ? '本轮已中止。' : formatUserError(cause, secrets);
+        if (streamer) await streamer.finish(message);
+        else await channel.createNote(message);
       }
       return hold;
     } finally {
@@ -155,11 +190,41 @@ export class TurnRuntime {
     active.controller.signal.throwIfAborted();
     const items = await this.repo.drainSessionInbox(id, active.owner, sourceKind);
     if (items.length) {
-      const contributors = hot ? active.speakerIds ?? [null] : [];
-      active.speakerIds = [...new Set([...contributors, ...items.map(item => item.senderId ?? null)])];
+      (active.claimed ??= []).push(...items);
+      const previous = active.speakerIds ?? active.continuationSpeakerIds ?? [];
+      const speakers = new Set<number | null>(hot ? active.speakerIds ?? [null] : []);
+      let unboundSystemInput = false;
+      for (const item of items) {
+        if (item.sourceKind === 'system' && !item.senderId) {
+          if (item.continuesTurn && previous.length) for (const id of previous) speakers.add(id);
+          else unboundSystemInput = true;
+        } else speakers.add(item.senderId ?? null);
+      }
+      // An unbound callback cannot borrow an unrelated human's private-project access.
+      if (unboundSystemInput && speakers.size) speakers.add(null);
+      active.speakerIds = [...speakers];
+      await this.repo.updateSessionState(id, { continuationSpeakerIds: active.speakerIds }, active.owner);
     }
-    for (const item of items) if (item.sourceKind === 'note' && item.senderUsername) active.speaker = item.senderUsername;
+    for (const item of items) {
+      if (item.sourceKind !== 'system' && item.senderId && item.senderUsername) active.speaker = item.senderUsername;
+    }
     return items;
+  }
+  protected async mayReadProject(session: IssueSessionRow, active: Active, gitlab: Pick<GitLabClient, 'hasApprovalPermission'>, project: number) {
+    const ids = active.speakerIds ?? [];
+    if (!ids.length) {
+      // Without a human principal, callbacks can only revisit projects already bound to this session.
+      active.boundProjects ??= Promise.all([this.repo.listActiveWorktrees(session.id), this.repo.listSessionMergeRequests(session.id),
+        this.repo.listSessionWatches(session.id)]).then(groups => {
+        const projects = new Set(groups.flatMap(rows => rows.map(row => row.targetProjectId)));
+        projects.add(session.hubProjectId);
+        const source = /^project\/(\d+)\//.exec(session.sourceKey ?? '');
+        if (source) projects.add(Number(source[1]));
+        return projects;
+      });
+      return (await active.boundProjects).has(project);
+    }
+    return (await Promise.all(ids.map(id => id !== null && gitlab.hasApprovalPermission(project, id, 20)))).every(Boolean);
   }
   protected async speakerAuthorized(active: Active, gitlab: Pick<GitLabClient, 'hasApprovalPermission'>, projectId: number) {
     const ids = active.speakerIds;
@@ -174,17 +239,26 @@ export class TurnRuntime {
   ) {
     const owner = this.config.podId + '/' + randomUUID();
     const ttl = this.config.leaseTtlSeconds;
+    const signal = this.webhookSignal.getStore();
+    signal?.throwIfAborted();
+    const waitUntil = Date.now() + Math.max(1000, ttl * 1000);
     while (!(await this.repo.acquireSessionLease(s.id, owner, ttl, expiredAt))) {
-      if (!shouldWait) throw new SessionBusy('Session has an active turn');
-      await delay(500);
+      if (!shouldWait || Date.now() >= waitUntil) throw new SessionBusy('Session has an active turn');
+      await delay(500, undefined, { signal });
       if (!(await shouldWait())) return;
     }
     const active: Active = { owner, controller: new AbortController(), ownsLease: true };
+    const interrupt = () => {
+      active.ownsLease = false;
+      active.controller.abort(signal?.reason);
+    };
+    const listener = signal && addAbortListener(signal, interrupt);
+    if (signal?.aborted) interrupt();
     this.active.set(s.id, active);
     let checking = false;
     const timer = setInterval(
       async () => {
-        if (checking) return;
+        if (checking || !active.ownsLease) return;
         checking = true;
         try {
           if (!(await this.repo.renewSessionLease(s.id, owner, ttl))) {
@@ -201,9 +275,14 @@ export class TurnRuntime {
       Math.max(25, Math.min(15000, (ttl * 1000) / 3)),
     );
     try {
-      await fn((await this.repo.getSession(s.id))!, active);
+      const current = await this.repo.getSession(s.id);
+      if (current?.lockedByPod !== owner) throw new LeaseLostError();
+      active.controller.signal.throwIfAborted();
+      active.continuationSpeakerIds = current.continuationSpeakerIds ?? [];
+      await fn(current, active);
     } finally {
       clearInterval(timer);
+      listener?.[Symbol.dispose]();
       if (this.active.get(s.id) === active) this.active.delete(s.id);
       if (active.ownsLease) await this.repo.releaseSessionLease(s.id, owner);
     }
@@ -213,13 +292,13 @@ export class TurnRuntime {
     await this.expire(s, channel);
     if (s.recoveryAttempts >= this.config.watchdogMaxRecoveries) {
       await this.repo.expireSessionWatches(s.id);
-      await this.repo.failRecovery(s.id);
+      await this.repo.failRecovery(s.id, s.lockedByPod);
       await channel.createNote('自动恢复次数已用尽，请检查会话并重新发送待处理的指示。');
       await channel.syncStatusLabel('FAILED');
       return false;
     }
     s.recoveryAttempts += 1;
-    await this.repo.updateSessionState(s.id, { recoveryAttempts: s.recoveryAttempts });
+    await this.repo.updateSessionState(s.id, { recoveryAttempts: s.recoveryAttempts }, s.lockedByPod);
     return true;
   }
   protected async withPendingApproval(s: IssueSessionRow, card: ApprovalRequestRow,
@@ -244,17 +323,36 @@ export class TurnRuntime {
     const status = intent.type === 'APPROVE' ? 'APPROVED' : 'REJECTED';
     const comment = intent.comment && redactGitUrl(intent.comment, this.secrets);
     if (!await this.gateway.decide(pending, { status: status === 'REJECTED' ? 'rejected' : pending.approvalType === 'ASK_USER' ? 'answered' : 'approved',
-      actorUsername: intent.username, source: intent.source ?? 'GitLab', comment }, channel)) return false;
+      actorUsername: intent.username, source: intent.source ?? 'GitLab', comment }, channel, { sessionId: s.id, owner: active.owner, userId: intent.userId }, intent.onCommitted)) return false;
+    const decision = (await this.repo.getApproval(pending.id))!;
+    await this.continueDecision(s, decision, intent, active, run, direct);
+    return true;
+  }
+  protected async continueDecision(s: IssueSessionRow, decision: ApprovalRequestRow, intent: ParsedUserIntent, active: Active,
+    run: (session: IssueSessionRow, active: Active, prompt: string, grant?: NativeToolGrant) => Promise<void>,
+    direct: (session: IssueSessionRow, active: Active, decision: ApprovalRequestRow) => Promise<void>) {
+    const { status, decisionComment: comment } = decision;
+    const directWrite = status === 'APPROVED' && decision.approvalType === 'TOOL_USE' && !isNativeTool(decision.toolName);
+    if (decision.dispatchState === 'QUEUED' && decision.approvalType !== 'PLAN' && !directWrite) {
+      active.dispatching = true;
+      if (status === 'APPROVED') await this.repo.transitionDispatch(decision, active.owner, 'QUEUED', 'IN_FLIGHT');
+    }
     active.speaker = intent.username;
     active.speakerIds = [intent.userId];
-    if (pending.approvalType === 'PLAN') {
+    if (decision.approvalType === 'PLAN') {
       const approved = status === 'APPROVED';
       s.permissionMode = approved ? 'default' : 'plan';
       const instruction = approved ? '实施方案已获批准，请按方案开始实施。' : '实施方案未获批准，请重新调整方案。';
       const feedback = approved ? '附加说明：' : '修改意见：';
-      await run(s, active, comment ? instruction + '\n' + feedback + comment : instruction);
+      const content = comment ? instruction + '\n' + feedback + comment : instruction;
+      if (decision.dispatchState === 'QUEUED') {
+        if (!await this.repo.stagePlanningInput({ sessionId: s.id, eventId: 'plan:' + decision.id,
+          sourceKind: 'approval', senderUsername: intent.username, senderId: intent.userId, content }, active.owner, decision)) return;
+        const items = await this.drainInbox(s.id, active);
+        await run(s, active, items.length === 1 ? items[0].content : formatInboxMessages(items, this.secrets));
+      } else await run(s, active, content);
+      return;
     } else {
-      const decision = (await this.repo.getApproval(pending.id))!;
       if (decision.status === 'APPROVED' && decision.approvalType === 'TOOL_USE') {
         if (isNativeTool(decision.toolName)) {
           const grant = { name: decision.toolName, input: decision.toolInput };
@@ -268,7 +366,9 @@ export class TurnRuntime {
         await run(s, active, `GitLab 审批结果 ${status}，工具 ${decision.toolName}，参数 ${JSON.stringify(decision.toolInput)}。审批说明：${comment ?? ''}\n${next}`, grant);
       }
     }
-    return true;
+    if (decision.dispatchState === 'QUEUED' && !directWrite)
+      await this.repo.transitionDispatch(decision, active.owner, status === 'REJECTED' ? 'QUEUED' : 'IN_FLIGHT', 'COMPLETED');
+
   }
   protected expire(s: IssueSessionRow, channel: SessionChannel, reason = '轮次已结束') {
     return this.gateway.expire(s, channel, reason);
@@ -280,7 +380,7 @@ export class TurnRuntime {
     const active = this.active.get(s.id);
     if (active?.owner === s.lockedByPod) active.controller.abort(new StopTurn());
   }
-  protected async archiveWorktrees(sessionId: string) {
-    for (const tree of await this.repo.listActiveWorktrees(sessionId)) await this.repo.archiveWorktree(tree.id);
+  protected async archiveWorktrees(sessionId: string, owner: string | null) {
+    for (const tree of await this.repo.listActiveWorktrees(sessionId)) await this.repo.archiveWorktree(tree.id, owner);
   }
 }

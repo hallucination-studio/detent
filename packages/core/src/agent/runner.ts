@@ -27,6 +27,7 @@ export interface SubagentUpdate {
 export interface TurnInput {
   session: IssueSessionRow;
   drainInbox?: () => Promise<SessionInboxRow[]>;
+  checkpointWorkspace?: () => Promise<void>;
   sandbox: TurnSandbox;
   resume: boolean;
   prompt: string;
@@ -42,6 +43,9 @@ export interface TurnInput {
   appendText?: (delta: string) => void;
 }
 export interface AgentRunner {
+  /** The runner writes its own resumable JSONL transcript. */
+  triage?(instructions: string, input: string, schema: Record<string, unknown>, signal: AbortSignal): Promise<unknown>;
+  readonly managesTranscript?: boolean;
   /** Call a live MCP tool from a resolved approval without starting a model turn. */
   executeMcpTool?(server: McpServerSpec, tool: string, input: Record<string, unknown>, signal: AbortSignal, remoteToolName: string): Promise<unknown>;
   run(turn: TurnInput): Promise<string>;

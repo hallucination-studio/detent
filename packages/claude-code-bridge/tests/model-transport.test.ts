@@ -37,7 +37,7 @@ it('overrides SDK models for messages and token counts only when configured', as
 it('returns bounded redacted model errors even if the upstream keeps the error stream open', async () => {
   const secret = 'model-secret';
   const upstream = createServer((_req, res) => {
-    res.writeHead(429).write('quota exceeded: ' + secret + '\n' + 'x'.repeat(4096));
+    res.writeHead(429, { 'Retry-After': '12' }).write('quota exceeded: ' + secret + '\n' + 'x'.repeat(4096));
   });
   upstream.listen(0, '127.0.0.1');
   await once(upstream, 'listening');
@@ -48,6 +48,7 @@ it('returns bounded redacted model errors even if the upstream keeps the error s
       method: 'POST', headers: { Authorization: 'Bearer detent-local' }, body: '{}', signal: AbortSignal.timeout(3000),
     });
     expect(res.status).toBe(429);
+    expect(res.headers.get('retry-after')).toBe('12');
     const body = await res.text();
     expect(body).toContain('Model HTTP 429: quota exceeded: ***');
     expect(body.length).toBeLessThan(330);

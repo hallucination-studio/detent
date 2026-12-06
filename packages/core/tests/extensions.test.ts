@@ -1,7 +1,8 @@
 import { createGitLabApiTool } from '../src/workspace/gitlab-api-tool.js';
 import { expect, it, vi } from 'vitest';
-import { PermissionGate, ColdHold } from '../src/agent/permission-gate.js';
-import { createDetentApp, GitLabClient, loadConfig, SessionBusy } from '../src/index.js';
+import { PermissionGate, ColdHold, ToolDenied } from '../src/agent/permission-gate.js';
+import { createDetentApp, GitLabClient, loadConfig } from '../src/index.js';
+import { MySqlDetentRepository } from '../src/db/repository.js';
 import * as mysql from '../src/db/mysql.js';
 import { input, setup, toolId } from './extension-fixture.js';
 
@@ -49,7 +50,7 @@ it('blocks before creating an approval and before a previously approved operatio
   expect(ctx.checkpoint).toHaveBeenCalledOnce();
   expect(execute).not.toHaveBeenCalled();
   guard.mockResolvedValue({ ok: false, reason: 'state changed' });
-  await ctx.repo.resolveApprovalRequest(approval.id, 'APPROVED', 'dev');
+  await ctx.repo.decideFixtureApproval(approval, 'APPROVED', 'dev');
   const resumed = new PermissionGate({ ...ctx, controller: new AbortController() });
   await expect(resumed.executeApproved((await ctx.repo.getApproval(approval.id))!)).rejects.toThrow('state changed');
   expect(guard).toHaveBeenCalledTimes(3);
@@ -58,6 +59,8 @@ it('blocks before creating an approval and before a previously approved operatio
 
 it('expires a request if its custom card fails to render', async () => {
   const { gate, ctx, execute } = await setup('default', 'write');
+  ctx.session.lockedByPod = 'writer';
+  await ctx.repo.acquireSessionLease(ctx.session.id, 'writer', 60);
   ctx.extensionTools[0].describeApproval = () => { throw Error('card unavailable'); };
   await expect(gate.invokeExtension(toolId, input)).rejects.toThrow('card unavailable');
   expect(await ctx.repo.getLatestApproval(ctx.session.id)).toMatchObject({ status: 'EXPIRED' });
@@ -65,47 +68,9 @@ it('expires a request if its custom card fails to render', async () => {
   expect(execute).not.toHaveBeenCalled();
 });
 
-it('accepts extension webhooks while work is pending and retries busy handlers in queue order', async () => {
-  const schemaInit = vi.spyOn(mysql, 'initMySqlSchema').mockResolvedValue();
-  const identity = vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
-  let release!: () => void;
-  const hold = new Promise<void>(resolve => { release = resolve; });
-  const attempts: string[] = [];
-  const handle = vi.fn(async () => {
-    attempts.push('first');
-    await hold;
-    if (attempts.length === 1) throw new SessionBusy();
-  });
-  const app = createDetentApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), {
-    runner: { run: vi.fn() },
-    matchWebhookEvent(event) {
-      if (event.object_kind !== 'sample') return null;
-      return { key: 'sample/42', handle: event.value === 'first' ? handle : async () => { attempts.push('second'); } };
-    },
-  });
-  const post = (id: string, value: string) => app.inject({
-    method: 'POST', url: '/webhooks/gitlab',
-    headers: { 'x-gitlab-token': 'test', 'idempotency-key': id }, payload: { object_kind: 'sample', value },
-  });
-  try {
-    expect((await post('1', 'first')).statusCode).toBe(202);
-    expect((await post('1', 'first')).statusCode).toBe(202);
-    expect((await post('2', 'second')).statusCode).toBe(202);
-    expect(attempts).toEqual(['first']);
-    release();
-    await vi.waitFor(() => expect(attempts).toEqual(['first', 'first', 'second']));
-    expect((await post('1', 'first')).statusCode).toBe(202);
-  } finally {
-    release();
-    await app.close();
-    schemaInit.mockRestore();
-    identity.mockRestore();
-  }
-  expect(handle).toHaveBeenCalledTimes(2);
-});
-
 it('starts the extension after schema and identity initialization and awaits its cleanup on close', async () => {
   const events: string[] = [];
+  const journal = vi.spyOn(MySqlDetentRepository.prototype, 'listDueWebhookKeys').mockResolvedValue([]);
   const schema = vi.spyOn(mysql, 'initMySqlSchema').mockImplementation(async () => { events.push('schema'); });
   const identity = vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockImplementation(async () => { events.push('identity'); });
   const app = createDetentApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), {
@@ -127,6 +92,7 @@ it('starts the extension after schema and identity initialization and awaits its
     expect(events).toEqual(['schema', 'extension schema', 'identity', 'ready']);
   } finally {
     await app.close();
+    journal.mockRestore();
     schema.mockRestore();
     identity.mockRestore();
   }
@@ -179,12 +145,14 @@ it.each(['speaker', 'capability', 'tool'] as const)('keeps %s protected even in 
 
 it.each(['limit', 'failures'])('requires a human after exhausting the turn %s', async scenario => {
   const { ctx, execute } = await setup('default', 'write');
+  await ctx.repo.acquireSessionLease(ctx.session.id, 'worker', 60);
+  ctx.session.lockedByPod = 'worker';
   ctx.session.approvalMode = 'turbo';
   const gate = new PermissionGate({ ...ctx, config: { ...ctx.config, autoWriteLimit: scenario === 'limit' ? 2 : 6 }, speakerAuthorized: true });
   if (scenario === 'limit') {
     await Promise.all([gate.invokeExtension(toolId, input), gate.invokeExtension(toolId, input)]);
   } else {
-    execute.mockRejectedValue(Error('target unavailable'));
+    execute.mockRejectedValue(new ToolDenied('target unavailable'));
     for (let i = 0; i < 3; i++) await expect(gate.invokeExtension(toolId, input)).rejects.toThrow('target unavailable');
   }
   await expect(gate.invokeExtension('mcp__detent__other', input)).rejects.toBeInstanceOf(ColdHold);
@@ -238,13 +206,29 @@ it('routes GitLab reads, ordinary collaboration and administrative writes throug
   expect(summary).not.toContain('439');
   expect(details).toContain('/api/v4/projects/439/hooks');
   for (const [suffix, intent] of [['hooks', '事件回调'], ['members', '成员权限'], ['deploy_keys', '部署密钥'],
-    ['access_tokens', '项目访问令牌'], ['protected_branches', '分支保护规则'], ['repository/commits', 'repository/commits'],
-    ['merge_requests/1/merge', 'merge_requests/1/merge']]) {
+    ['access_tokens', '项目访问令牌'], ['protected_branches', '分支保护规则'], ['repository/commits', 'repository/commits']]) {
     await expect(invoke({ method: 'PUT', path: '/api/v4/projects/1/' + suffix, body: {} })).rejects.toBeInstanceOf(ColdHold);
     const summary = ctx.gitlab.createIssueNote.mock.lastCall![2].split('<details>')[0];
     expect(summary).toContain(intent);
     expect(summary).toContain('ai-ops/hub');
   }
+  for (const path of ['merge_requests/1/merge', 'releases', 'repository/tags'])
+    await expect(invoke({ method: 'PUT', path: '/api/v4/projects/1/' + path })).rejects.toThrow('专用工具');
   await expect(invoke({ method: 'POST', path: '/api/v4/projects', body: { namespace_id: 91, name: 'web' } })).rejects.toBeInstanceOf(ColdHold);
   expect(ctx.gitlab.createIssueNote.mock.lastCall![2].split('<details>')[0]).toContain('在 platform/services 创建 GitLab 仓库 web');
+});
+
+it('records a deterministic extension approval without a decision provider, after checking the speaker', async () => {
+  const { ctx } = await setup('default', 'write');
+  ctx.session.lockedByPod = 'worker';
+  await ctx.repo.acquireSessionLease(ctx.session.id, 'worker', 60);
+  ctx.session.approvalMode = 'auto';
+  const isDeterministicAutoApproved = vi.fn(() => true);
+  const profile = { isDeterministicAutoApproved };
+  const gate = new PermissionGate({ ...ctx, profile, speakerAuthorized: true });
+  await expect(gate.invokeExtension(toolId, input)).resolves.toBe('SAMPLE');
+  expect(await ctx.repo.getLatestApproval(ctx.session.id)).toMatchObject({ decidedBy: 'detent:auto', dispatchState: 'COMPLETED' });
+  const denied = new PermissionGate({ ...ctx, profile, speakerAuthorized: false });
+  await expect(denied.invokeExtension(toolId, input)).rejects.toBeInstanceOf(ColdHold);
+  expect(isDeterministicAutoApproved).toHaveBeenCalledTimes(1);
 });

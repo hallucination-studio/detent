@@ -74,6 +74,8 @@ export interface DetentInteractionExtension {
 type ApproverTarget = string | { hint: string; refs?: readonly string[]; isProd?: boolean } | undefined;
 
 export interface ExtensionToolContext {
+  speakerIds?: () => readonly (number | null)[];
+  canCloseIssue?: TurnProfile['canCloseIssue'];
   watchEngine?: Pick<WatchEngine, 'registerWatches'>;
   signal?: AbortSignal;
   workflow?: TurnProfile['workflow'];
@@ -135,10 +137,12 @@ interface ApprovalVote {
 }
 export interface TurnProfile {
   /** Execution settings selected by the server-side profile resolver. */
-  workflow?: { account?: string };
+  workflow?: { account?: string; environment?: string };
+  enabledNativeTools?: readonly string[];
   canBotMergeMr?(params: {
     mr: SessionMergeRequestRow; diffs: readonly { old_path: string; new_path: string }[]; environment?: string;
   }): Promise<{ ok: true } | { ok: false; reason: string }>;
+  isDeterministicAutoApproved?(approval: Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>): boolean | Promise<boolean>;
   requiresHumanApproval?(approval: Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>): boolean | Promise<boolean>;
   resolveApproverHint?(params: Omit<ApprovalVote, 'userId' | 'username'>): ApproverTarget | Promise<ApproverTarget>;
   formatApprovalDenial?(params: ApprovalVote): string | undefined | Promise<string | undefined>;
@@ -153,6 +157,7 @@ export interface TurnProfile {
   extraSystemPrompt?: string;
   issueLabels?: readonly string[];
   enabledMcpServers?: readonly string[];
+  allowReadonlyClose?: boolean;
   enabledExtensionTools?: readonly string[];
   disableBash?: boolean;
   canApprove?(params: ApprovalVote): Promise<boolean>;
@@ -164,6 +169,7 @@ export type TurnProfileResolver = (ctx: {
   gitlab: Pick<GitLabClient, 'getIssue' | 'hasApprovalPermission'> &
     Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'getBotIdentity' | 'isBotUser' | 'getProject' | 'listProjectApprovers'>>;
   capabilities?: readonly DetentCapabilityPack[];
+  lookupCoreToolPolicy?(name: string): Promise<ToolAccess | undefined>;
   purpose?: 'turn' | 'approval';
   approval?: Pick<ApprovalRequestRow, 'approvalType' | 'toolName'> & Partial<Pick<ApprovalRequestRow, 'toolInput'>>;
 }) => TurnProfile | Promise<TurnProfile>;
@@ -173,10 +179,10 @@ export interface SessionLifecycleHooks {
 }
 
 export type ExtensionWebhookEvent = Readonly<Record<string, unknown>> & { object_kind: string };
-export type WebhookExtension = (event: ExtensionWebhookEvent) => {
-  key: string;
-  handle(orchestrator: SessionOrchestrator): Promise<void>;
-} | null;
+export interface WebhookExtension {
+  match(event: ExtensionWebhookEvent): string | null;
+  handle(route: string, event: ExtensionWebhookEvent, orchestrator: SessionOrchestrator, signal: AbortSignal): Promise<void>;
+}
 
 export interface EventNotification {
   eventId: string;
@@ -215,5 +221,5 @@ export interface DetentExtensions {
   onInitSchema?(pool: Pool): Promise<void>;
   resolveTurnProfile?: TurnProfileResolver;
   hooks?: SessionLifecycleHooks;
-  matchWebhookEvent?: WebhookExtension;
+  webhook?: WebhookExtension;
 }

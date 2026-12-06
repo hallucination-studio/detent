@@ -82,6 +82,7 @@ export interface McpServerSpec {
   headers?: Record<string, string>;
   timeout?: number;
   /** SDK identifier to the exact remote name referenced by a policy or allowlist. */
+  roleTools?: readonly string[];
   rawToolNames?: Readonly<Record<string, string>>;
   allowedTools?: readonly string[];
   defaultPolicy?: McpCapabilityConfig['defaultPolicy'];
@@ -93,7 +94,7 @@ export function mcpToolPolicy(server: McpServerSpec, name: string) {
   const prefix = server.name + '__';
   if (!name.startsWith(prefix)) return;
   const tool = name.slice(prefix.length);
-  if (!tool || (server.allowedTools && !server.allowedTools.includes(tool))) return;
+  if (!tool || (server.roleTools && !server.roleTools.includes(tool)) || (server.allowedTools && !server.allowedTools.includes(tool))) return;
   if (server.toolPolicies && Object.hasOwn(server.toolPolicies, tool)) return server.toolPolicies[tool];
   return server.defaultPolicy ?? 'always_approve';
 }

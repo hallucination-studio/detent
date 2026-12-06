@@ -39,4 +39,6 @@ cd projects/example-ansible && printf '\n' >> playbooks/site.yml && printf '\n' 
 
 用实际工作树和报错路径替换示例，检查通过后提交 MR。
 
+仓库已有分支 CI 执行上述校验时，可推送特性分支，核对最新提交的完整 SHA、校验作业及其结果，在 MR 中附上作业链接。CI 缺少相应检查时，报告仍待验证的项目。
+
 合并后按 `env-topology` 执行，调用 `jms_job` 时传入已合并 SHA、环境、资产 ID 和仓库相对路径 `playbook_path`。终态回调后核对作业结果，用只读巡检补足目标配置或服务的生效证据。

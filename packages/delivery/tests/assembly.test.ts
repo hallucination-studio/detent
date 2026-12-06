@@ -7,29 +7,34 @@ import { createDeliveryApp, HttpJumpServerClient, loadDeliveryConfig, type JumpS
 
 // Exercise real app composition and HTTP routing with only the external I/O replaced.
 const { pool, createPool } = vi.hoisted(() => {
-  const pool = { query: vi.fn().mockResolvedValue([[], []]), execute: vi.fn(), end: vi.fn() };
+  const pool = { on: vi.fn(), query: vi.fn().mockResolvedValue([[], []]), execute: vi.fn(), end: vi.fn() };
   return { pool, createPool: vi.fn(() => pool) };
 });
 vi.mock('@detent/core', async original => {
   const core = await original<typeof import('@detent/core')>();
   return { ...core, createDetentApp: vi.fn(core.createDetentApp) };
 });
+vi.mock('../../core/src/db/mysql.js', async original => ({
+  ...await original<typeof import('../../core/src/db/mysql.js')>(), initMySqlSchema: async () => {},
+}));
+vi.mock('../../core/src/db/repository.js', async original => ({
+  ...await original<typeof import('../../core/src/db/repository.js')>(), MySqlDetentRepository: class { constructor() { return new InMemoryDetentRepository(); } },
+}));
 vi.mock('mysql2/promise', () => ({ default: { createPool } }));
 
 it('dispatches an authenticated extension event with access to the core orchestrator', async () => {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => url.includes('/repository/files/')
     ? new Response(null, { status: 404 }) : Response.json({ id: 99, username: 'bot' })));
   const handle = vi.fn(async () => {});
-  const matchWebhookEvent = vi.fn<NonNullable<DetentExtensions['matchWebhookEvent']>>(
-    event => event.object_kind === 'sample' ? { key: 'sample', handle } : null,
+  const matchWebhookEvent = vi.fn<NonNullable<DetentExtensions['webhook']>['match']>(
+    event => event.object_kind === 'sample' ? 'sample' : null,
   );
   const onInitSchema = vi.fn<NonNullable<DetentExtensions['onInitSchema']>>(async sharedPool => {
-    expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('CREATE TABLE IF NOT EXISTS approval_requests'));
     expect(pool.query).toHaveBeenCalledWith(expect.stringContaining('CREATE TABLE IF NOT EXISTS delivery_executions'));
     await sharedPool.query('CREATE TABLE IF NOT EXISTS sample (id INT)');
   });
   const app = createDeliveryApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), {
-    deliveryConfig: loadDeliveryConfig({}), matchWebhookEvent, onInitSchema,
+    deliveryConfig: loadDeliveryConfig({}), webhook: { match: matchWebhookEvent, handle }, onInitSchema,
   });
   const post = (payload: object, token = 'test') => app.inject({
     method: 'POST', url: '/webhooks/gitlab', headers: { 'x-gitlab-token': token }, payload,
@@ -41,16 +46,16 @@ it('dispatches an authenticated extension event with access to the core orchestr
     expect((await post({ ...event, user: { id: 'invalid' } })).statusCode).toBe(400);
     expect(matchWebhookEvent).not.toHaveBeenCalled();
     expect((await post(event)).statusCode).toBe(202);
-    expect(matchWebhookEvent).toHaveBeenCalledWith(event);
+    await vi.waitFor(() => expect(handle).toHaveBeenCalledExactlyOnceWith('sample', expect.objectContaining({ value: 42 }), expect.any(SessionOrchestrator), expect.any(AbortSignal)));
     expect((await post({ ...event, object_kind: 'unhandled' })).statusCode).toBe(202);
     const merge = { ...event, object_kind: 'merge_request', object_attributes: { action: 'merge', state: 'merged', iid: 8 } };
     expect((await post(merge)).statusCode).toBe(202);
-    expect(matchWebhookEvent).toHaveBeenCalledWith(merge);
+    await vi.waitFor(() => expect(matchWebhookEvent).toHaveBeenCalledWith(merge));
   } finally {
     await app.close();
     vi.unstubAllGlobals();
   }
-  expect(handle).toHaveBeenCalledExactlyOnceWith(expect.any(SessionOrchestrator));
+  expect(handle).toHaveBeenCalledExactlyOnceWith('sample', expect.objectContaining({ value: 42 }), expect.any(SessionOrchestrator), expect.any(AbortSignal));
   expect(onInitSchema).toHaveBeenCalledExactlyOnceWith(pool);
   expect(createPool).toHaveBeenCalledOnce();
   expect(pool.end).toHaveBeenCalledOnce();
@@ -122,7 +127,7 @@ it.each(['default', 'audit tracker', 'tracker only'] as const)('composes /status
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 88, 'check');
   const record = {
-    id: 'id', sessionId: session.id, agentProfile: 'unified', mrId: 'mr', approvalId: 'approval',
+    id: 'id', sessionId: session.id, agentProfile: 'env-ops', mrId: 'mr', approvalId: 'approval',
     jumpserverJobId: 'job', jumpserverJobUrl: 'https://jms.test/job', commitSha: 'abcde123', playbookPath: 'deploy/run.yml',
     targetAssets: ['web01'], status: 'RUNNING' as const, outputSummary: null, finishedAt: null, createdAt: new Date(),
   };
@@ -203,10 +208,10 @@ it('requires the latest execution to succeed and preserves the caller’s close 
     const check = () => profile.canCloseIssue!({ session, repo });
     expect(await check()).toEqual({ ok: true });
     for (const status of ['PENDING', 'RUNNING', 'FAILED']) {
-      listSessionExecutions.mockResolvedValue([{ status: 'SUCCESS' }, { status }]);
-      expect(await check()).toEqual({ ok: false, reason: '最新交付执行记录状态为 ' + status + '，未成功前禁止关闭工单' });
+      listSessionExecutions.mockResolvedValue([{ status: 'SUCCESS', targetAssets: ['host'], playbookPath: 'deploy.yml' }, { status, targetAssets: ['host'], playbookPath: 'deploy.yml' }]);
+      expect(await check()).toMatchObject({ ok: false, reason: expect.stringContaining(status) });
     }
-    listSessionExecutions.mockResolvedValue([{ status: 'FAILED' }, { status: 'SUCCESS' }]);
+    listSessionExecutions.mockResolvedValue([{ status: 'FAILED', targetAssets: ['host'], playbookPath: 'deploy.yml' }, { status: 'SUCCESS', targetAssets: ['host'], playbookPath: 'deploy.yml' }]);
     expect(await check()).toEqual({ ok: true });
     expect(listSessionExecutions).toHaveBeenLastCalledWith(session.id);
     canCloseIssue.mockResolvedValue({ ok: false, reason: 'verification incomplete' });
@@ -219,9 +224,10 @@ it('requires the latest execution to succeed and preserves the caller’s close 
 it('enforces the live MCP pack production tier for an Agent with standard SOP approvals', async () => {
   vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
   vi.spyOn(GitLabClient.prototype, 'getIssue').mockResolvedValue({
-    id: 88, iid: 42, title: 'Mirror container image', description: null, labels: ['agent::image-sync'], state: 'opened',
+    id: 88, iid: 42, title: 'Mirror container image', description: null, labels: ['role::image-sync'], state: 'opened',
   });
-  vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockResolvedValue(null);
+  vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockImplementation(async (_p, file) => file === '.claude/agents/image-sync.md'
+    ? '---\nname: image-sync\ntools: []\nextension_tools: [harbor-sync__mirror, harbor-sync__inspect]\n---\nMirror images.' : null);
   const permission = vi.spyOn(GitLabClient.prototype, 'hasApprovalPermission')
     .mockImplementation(async (_project, access, minimum = 30) => access >= minimum);
   let capture!: (orchestrator: SessionOrchestrator) => void;
@@ -232,7 +238,7 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
       name: 'harbor-sync', approverTier: 'prod', toolPolicies: { inspect: 'readonly' },
       transport: { type: 'streamable-http', url: 'https://harbor.test/mcp' },
     }],
-    matchWebhookEvent: () => ({ key: 'bridge', async handle(orchestrator) { capture(orchestrator); } }),
+    webhook: { match: () => 'bridge', async handle(_route, _event, orchestrator) { capture(orchestrator); } },
   });
   try {
     await app.ready();
@@ -247,8 +253,8 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     let pending = await repo.createApprovalRequest(session.id, 'TOOL_USE', 'harbor-sync__mirror', {});
     vi.spyOn(orchestrator.repo, 'getSessionByIssue').mockImplementation((p, i) => repo.getSessionByIssue(p, i));
     vi.spyOn(orchestrator.repo, 'getSession').mockImplementation(id => repo.getSession(id));
-    vi.spyOn(orchestrator.repo, 'acquireSessionLease').mockResolvedValue(true);
-    vi.spyOn(orchestrator.repo, 'releaseSessionLease').mockResolvedValue();
+    vi.spyOn(orchestrator.repo, 'acquireSessionLease').mockImplementation(repo.acquireSessionLease.bind(repo));
+    vi.spyOn(orchestrator.repo, 'releaseSessionLease').mockImplementation(repo.releaseSessionLease.bind(repo));
     vi.spyOn(orchestrator.repo, 'getLatestPendingApproval').mockImplementation(async () => pending);
     const resolve = vi.spyOn(orchestrator.repo, 'resolveApprovalRequest').mockResolvedValue(false);
     const approve = (userId: number) => orchestrator.handleUserIntent(1, 42, { type: 'APPROVE', userId, username: 'user' + userId });
@@ -265,19 +271,19 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     expect(resolve).not.toHaveBeenCalled();
     await approve(40);
     expect(permission).toHaveBeenLastCalledWith(1, 40, 40);
-    expect(resolve).toHaveBeenCalledExactlyOnceWith(pending.id, 'APPROVED', 'user40', undefined);
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(pending.id, 'APPROVED', 'user40', undefined, expect.objectContaining({ userId: 40 }));
 
     // A readonly-policy tool in the pack still receives production approval checks.
     pending = await repo.createApprovalRequest(session.id, 'TOOL_USE', 'harbor-sync__inspect', {});
     await approve(40);
-    expect(resolve).toHaveBeenLastCalledWith(pending.id, 'APPROVED', 'user40', undefined);
+    expect(resolve).toHaveBeenLastCalledWith(pending.id, 'APPROVED', 'user40', undefined, expect.objectContaining({ userId: 40 }));
     resolve.mockClear();
     permission.mockClear();
     await repo.updateSessionState(session.id, { status: 'WAITING_PLAN' });
     pending = await repo.createApprovalRequest(session.id, 'PLAN', 'Plan', {});
     await approve(30);
     expect(permission).toHaveBeenLastCalledWith(1, 30);
-    expect(resolve).toHaveBeenCalledExactlyOnceWith(pending.id, 'APPROVED', 'user30', undefined);
+    expect(resolve).toHaveBeenCalledExactlyOnceWith(pending.id, 'APPROVED', 'user30', undefined, expect.objectContaining({ userId: 30 }));
   } finally {
     await app.close();
     vi.unstubAllGlobals();
@@ -362,11 +368,12 @@ it.each(['live Hub', 'static client', 'on-demand status'])('delivers one redacte
       environments: { prod: { match: ['web'], owner: 'user:ops' } } },
   }) : null);
   vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
-  const deliver = vi.spyOn(SessionOrchestrator.prototype, 'deliverSystemEvent').mockResolvedValue(true);
+  const enqueue = vi.spyOn(InMemoryDetentRepository.prototype, 'enqueueSessionInbox');
+  const wake = vi.spyOn(SessionOrchestrator.prototype, 'wakeQueuedIssue').mockResolvedValue();
   const fetch = vi.fn<typeof globalThis.fetch>(async (url, init) => {
     expect(String(url)).toMatch(/^https:\/\/jms\.test\/api\/v1\/ops\/job-execution\//);
     expect(new Headers(init?.headers).get('Authorization')).toBe('Bearer hub-token');
-    return Response.json(String(url).includes('task-detail') ? { status: 'success', summary: {} } : { result: { stdout: 'ready hub-token hook-secret' } });
+    return Response.json(String(url).includes('task-detail') ? { status: 'success', summary: { status_text: 'ready hub-token hook-secret' } } : { result: { stdout: 'additional output' } });
   });
   vi.stubGlobal('fetch', fetch);
   const cleanup = vi.fn();
@@ -374,7 +381,11 @@ it.each(['live Hub', 'static client', 'on-demand status'])('delivers one redacte
   const app = createDeliveryApp(config, {
     executionTracker: tracker, jumpserverClient: mode === 'live Hub' ? undefined : client,
     deliveryConfig: loadDeliveryConfig({ DELIVERY_JOB_POLL_INTERVAL_MS: mode === 'on-demand status' ? '0' : '10' }),
-    interaction, onReady: () => cleanup,
+    interaction, onReady: async ctx => {
+      const session = await ctx.repo.getOrCreateSession(1, 42, 'Deploy');
+      row.sessionId = session.id;
+      return cleanup;
+    },
   });
   try {
     await app.ready();
@@ -387,13 +398,17 @@ it.each(['live Hub', 'static client', 'on-demand status'])('delivers one redacte
       for (let i = 0; i < 2; i++) await status.execute({ job_id: row.jumpserverJobId }, { session, repo, workspaceRoot: '.', permissionMode: 'plan' });
       expect(tracker.listPendingExecutions).not.toHaveBeenCalled();
     }
-    await vi.waitFor(() => expect(deliver).toHaveBeenCalledOnce());
-    const [[session, event, message, options]] = deliver.mock.calls;
-    expect([session, event, options]).toEqual(['session', 'jms-job:job-123', { sender: 'jumpserver' }]);
+    await vi.waitFor(() => expect(wake).toHaveBeenCalledOnce());
+    expect(tracker.acknowledgeCallback.mock.invocationCallOrder[0]).toBeLessThan(wake.mock.invocationCallOrder[0]);
+    expect(enqueue).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: row.sessionId, eventId: 'jms-job:job-123', senderUsername: 'jumpserver' }));
+    const message = enqueue.mock.calls[0][0].content;
     for (const field of ['SUCCESS', row.jumpserverJobId, row.jumpserverJobUrl, row.playbookPath, row.commitSha, 'ready *** ***'])
       expect(message).toContain(field);
     expect(message).not.toMatch(/hub-token|hook-secret/);
-    if (mode === 'live Hub') expect(fetch).toHaveBeenCalledTimes(2);
+    if (mode === 'live Hub') {
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(fetch.mock.calls.some(([url]) => String(url).includes('task-detail'))).toBe(true);
+    }
     else expect(fetch).not.toHaveBeenCalled();
     if (mode !== 'on-demand status') expect(file.mock.calls.map(([, path]) => path)).toEqual(['capabilities.json']);
   } finally {

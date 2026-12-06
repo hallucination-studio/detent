@@ -10,13 +10,10 @@
 
 - **系统架构、无状态 Pod 生命周期与 MySQL 增量模型**：[docs/DESIGN.md](docs/DESIGN.md)
 - **用户交互与黑盒验收**遵循 [设计第十章](docs/DESIGN.md#十-产品交互与用户体验准则user-first-principles)，覆盖审批卡、重置、身份、跨仓引用和路径脱敏。
-- **Hub Issue 重开**的授权、实时状态与评论入箱顺序见架构设计第 6.1 节。Issue 与 MR 的沙箱、transcript 和轮次清理统一由 `TurnRuntime` 维护。
-- **分阶段实施路线与验收标准**：[docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md)
-- **代码架构红线、通用质量规则与单测规范（权威审查规则）**：[`.opencodereview/rule.json`](.opencodereview/rule.json)
-  - 包含：`@detent/core` 零业务污染边界、无状态沙箱与 MySQL 增量写入、生产三道门禁、反过度设计/过度实现、反静默吞日志、严重性能隐患、反机械单元测试专项红线。
-- **会话自主性与审批**：新 Issue 默认允许沙箱开发，`/plan` 进入方案模式，`/mode ask|auto|turbo` 按 Hub 权限切换外部操作审批。V7 Phase 4 在单条轮次评论中展示 Todo 和子智能体协作。Hub 使用根 AGENTS.md、skills/ 和原生 .claude/agents/，标签不参与工具审批分级。V7 Phase 3 以 `detent_gitlab_api`、`jms_exec` 和 `jms_job` 承接接入、巡检与交付。Claude bridge 先执行根守卫，再应用 SDK 日常权限与 PermissionRequest 裁决。Hub 可用 `.claude/settings.json` 声明 deny/ask。治理写入、生产直执、跨会话 MR 校验与审计边界见 [架构设计](docs/DESIGN.md) 的 `PermissionGate` 说明。
-- **MR 会话与 OCR**：MR 接单、CI 修复和发版职责见 [设计第九章](docs/DESIGN.md#九-mr-会话hub-用户目录与原生-ocr)。Issue 与 MR 会话共用方案、工具和提问审批卡。
-- **分支晋级**：显式接入的推送由父进程 PromotionController 持租约执行 Git 和 MR 状态流转。三个原生 Agent 分别负责拆单、异常归因和修复。晋级目标与修复策略读取 events.json，CI 与原生 OCR 通过后由父进程核验合并门禁。持久化、生产合并守卫与回流规则见设计第八章。
+- **持久化路由**：WebhookJournal 在 202 前写库。Hub Issue、关联 MR 和监听按确定路径处理，其余由只读 triage 读取 Hub Markdown 后派单。
+- **统一轮次**：SessionOrchestrator 在唯一的 Hub Issue 会话上处理方案、提问、审批和关闭。TurnRuntime 持租维护 transcript、工作树与两阶段收件箱。审批结果及不确定的远端操作可恢复和审计。
+- **角色与交付**：role::<name> 对应 .claude/agents/<name>.md 的最小工具集。branch-sync、branch-promote 和 mr-assist 分别治理回流、晋级和 MR 讨论。定版使用 release，并通过 detent_spawn_issue 逐站派发独立的 dev、pre、prod 工单。领域知识位于 skills/。
+- **权限与环境**：生产变更、目标仓访问、受管 GitLab 接口、执行账本和外部 MCP 地址绑定遵循 [架构设计](docs/DESIGN.md)。
 - **环境变量与 Hub 工作区规范示例**：[.env.example](.env.example)、[examples/hub-workspace/AGENTS.md](examples/hub-workspace/AGENTS.md)
 
 ---

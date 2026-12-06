@@ -1,8 +1,6 @@
 import type { SessionOrchestrator } from './session-orchestrator.js';
 import { SessionBusy } from './turn-runtime.js';
-import type { PromotionController } from './promotion-controller.js';
 import type { WatchEngine } from './watch-engine.js';
-import type { NormalizedGitLabEvent } from '../types.js';
 
 export class Watchdog {
   private timer?: NodeJS.Timeout;
@@ -10,9 +8,8 @@ export class Watchdog {
   private reconciling?: Promise<void>;
   private readonly wakes = new Set<Promise<void>>();
   constructor(private sessions: Pick<SessionOrchestrator, 'config' | 'repo' | 'wakeSession'>, private report: (error: unknown) => void,
-    private mrs?: Pick<SessionOrchestrator, 'wakeSession'>,
-    private watchEngine?: Pick<WatchEngine, 'reconcileDueWatches'>, private promotion?: PromotionController,
-    private submitPush?: (event: NormalizedGitLabEvent, due: Date) => void) {}
+    private watchEngine?: Pick<WatchEngine, 'reconcileDueWatches'>) {}
+  private recovering = new Map<string, Promise<void>>();
   start() {
     const ms = this.sessions.config.watchdogIntervalMs;
     if (!ms || this.timer) return;
@@ -31,33 +28,27 @@ export class Watchdog {
     clearInterval(this.timer);
     this.timer = undefined;
     await Promise.all([this.running, this.reconciling]);
-    await Promise.all(this.wakes);
+    await Promise.all([...this.wakes, ...this.recovering.values()]);
   }
   private reconcile() {
     return this.watchEngine ? this.watchEngine.reconcileDueWatches().catch(this.report) : Promise.resolve();
   }
   private async recoverAndWake() {
     const { repo } = this.sessions;
-    await this.promotion?.scan().catch(this.report);
-    if (this.submitPush) {
-      try { for (const { event, due } of await repo.listDuePushes()) this.submitPush(event, due); }
-      catch (error) { this.report(error); }
-    }
-    for (const reason of ['expired', 'inbox'] as const) {
-      const candidates = reason === 'expired' ? await repo.listExpiredActiveSessions() : await repo.listSessionsWithPendingInbox();
-      for (const s of candidates) {
-        try {
-          // Expired active leases always go through the bounded recovery path.
-          const expired = s.lockExpiresAt && ['PLANNING', 'CODING'].includes(s.status);
-          const worker = s.sessionKind === 'mr' ? this.mrs : this.sessions;
-          await worker?.wakeSession(s, expired ? 'expired' : reason);
-        } catch (error) {
+    const [expired, inbox] = await Promise.all([repo.listExpiredActiveSessions(), repo.listSessionsWithPendingInbox()]);
+    for (const [candidates, reason] of [[expired, 'expired'], [inbox, 'inbox']] as const) {
+      for (const session of candidates) {
+        if (this.recovering.size >= 8) return;
+        if (this.recovering.has(session.id)) continue;
+        const work = this.sessions.wakeSession(session, reason).catch(error => {
           if (!(error instanceof SessionBusy)) this.report(error);
-        }
+        }).finally(() => this.recovering.delete(session.id));
+        this.recovering.set(session.id, work);
       }
     }
   }
   async scan() {
     await Promise.all([this.recoverAndWake(), this.reconcile()]);
+    await Promise.all(this.recovering.values());
   }
 }

@@ -23,11 +23,12 @@ const coding = ['TodoWrite', 'Agent', 'Skill'];
 const deny = (message: string) => ({ behavior: 'deny', message } as const);
 
 export class TurnPermissions {
-  readonly builtins = [...files, ...coding, 'Bash', 'AskUserQuestion', 'ExitPlanMode'];
+  readonly builtins: string[];
   readonly allow: string[];
   private calls = new Map<string, Call | null>();
   constructor(private turn: TurnInput, private secrets: string[], private serverStatus: Query['mcpServerStatus']) {
     const { gate } = turn;
+    this.builtins = [...files, ...coding, 'Bash', 'AskUserQuestion', 'ExitPlanMode'].filter(name => !gate.enabledNativeTools || gate.enabledNativeTools.includes(name));
     if (turn.sandbox.hubPermissions && containsCredential(turn.sandbox.hubPermissions, secrets)) throw Error('Hub 权限配置中含有服务端凭证');
     const daily = gate.approvalMode !== 'ask';
     const writable = !gate.readonly && turn.session.permissionMode !== 'plan';
@@ -36,6 +37,7 @@ export class TurnPermissions {
       this.allow.push(...coding);
       if (!gate.disableBash) this.allow.push(...localDevCommands.map(cmd => 'Bash(' + cmd + ')'));
     }
+    this.allow = this.allow.filter(name => this.builtins.includes(name.split('(', 1)[0]));
     for (const [name, tool] of gate.extensionTools) {
       if ((tool.policy === 'readonly' && (!tool.askInManualMode || daily)) || (daily && writable && tool.policy === 'workspace')) this.allow.push(name);
     }
@@ -132,7 +134,16 @@ export class TurnPermissions {
     this.calls.delete(id);
     return call.grant ?? deny('工具执行缺少授权');
   }
-  finish(id: string) {
+  async finish(id: string, success: boolean) {
+    const grant = this.calls.get(id)?.grant;
+    if (grant?.autoApproved && grant.approvalId) {
+      try { await this.turn.gate.finishAutomatic(grant.approvalId, success); }
+      catch (error) {
+        logError('approval-ledger-after-execution', error, this.secrets);
+        this.turn.controller.abort(Error('外部操作审批回写待核对，请核实验收记录。'));
+        throw error;
+      }
+    }
     this.calls.delete(id);
   }
 }

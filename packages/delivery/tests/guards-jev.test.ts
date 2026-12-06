@@ -12,7 +12,7 @@ it('rejects malformed batches before contacting Jev', async () => {
   expect(decide).not.toHaveBeenCalled();
 });
 
-it('quotes batch headers literally and reports each exit status while completing the batch successfully', () => {
+it('quotes batch headers literally and reports each exit status and continues collecting after a failure', () => {
   const quoted = "printf '%s\\n' 'space  and %s'";
   expect(buildBatchShellScript([quoted])).toBe(quoted);
   const script = buildBatchShellScript([quoted, 'false', 'true']);
@@ -20,7 +20,7 @@ it('quotes batch headers literally and reports each exit status while completing
   expect(script).toContain("printf '=== [%d/%d] %s ===\\n' 1 3 'printf '\\''%s");
   const run = spawnSync('sh', ['-c', script], { encoding: 'utf8' });
   expect(run.stderr).toBe('');
-  expect(run.status).toBe(0);
+  expect(run.status).toBe(1);
   expect(run.stdout.split('\n')).toEqual([
     `=== [1/3] ${quoted} ===`, 'space  and %s', '[rc=0]', '=== [2/3] false ===', '[rc=1]', '=== [3/3] true ===', '[rc=0]', '',
   ]);

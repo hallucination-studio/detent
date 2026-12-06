@@ -1,7 +1,8 @@
+import { hasCompleteMergePaths, hasUnsafeMergePaths, parseRolloutSourceKey, sourceHash, sourceKeyKind } from '@detent/core';
 import { defineExtensionTool, escapeMarkdownCell, logError, requiresShellApproval, scrubJson, type AnyDetentExtensionTool, type ExtensionToolContext, type DecisionClient, type GitLabClient, type DetentCapabilityPack } from '@detent/core';
 import { z } from 'zod';
 import { authSecrets, environmentConfig, hasHumanOwners, isProdEnv, mentionOwners, ownerSetupHint, redactSecrets, type DeliveryConfig } from '../config.js';
-import { mapAssets, type JobResultResponse, type JumpServerAsset, type JumpServerClient } from './client.js';
+import { PreparationError, mapAssets, type JobResultResponse, type JumpServerAsset, type JumpServerClient } from './client.js';
 import { validatePlaybookPath, validateShellCommands } from './guards.js';
 
 export interface DeliveryExecutionRecord {
@@ -17,15 +18,26 @@ export interface DeliveryExecutionRecord {
   status: JobResultResponse['status'] | 'UNCONFIRMED';
 }
 export interface DeliveryExecutionTracker {
+  recordInspection?(sessionId: string, environment: string | undefined, assets: string[], startedAt: Date): Promise<void>;
   recordExecution(record: DeliveryExecutionRecord): Promise<void>;
+  confirmSubmission?(sessionId: string, approvalId: string, job: { jobId: string; jobUrl: string; status: string }): Promise<void>;
   hasSessionJob(sessionId: string, jobId: string): Promise<boolean>;
-  updateExecutionResult?(sessionId: string, jobId: string, status: JobResultResponse['status'], outputSummary: string): Promise<void>;
+  updateExecutionResult?(sessionId: string, jobId: string, status: DeliveryExecutionRecord['status'], outputSummary: string): Promise<void>;
 }
 
 const text = (max: number) => z.string().trim().min(1).max(max);
 const assets = (max: number) => z.array(z.string().trim().min(1)).min(1).max(max);
 const id = z.number().int().positive();
+const releaseRef = z.object({ project: id, commit_sha: z.string().regex(/^[a-f0-9]{40}$/), tag: text(128) });
+export function matchesRollout(source: string | null, environment: unknown, release: unknown) {
+  const parsed = releaseRef.safeParse(release);
+  if (!parsed.success || typeof environment !== 'string') return false;
+  const key = parseRolloutSourceKey(source);
+  return !!key && key.environment === environment && key.project === parsed.data.project &&
+    key.sha === parsed.data.commit_sha && key.tagHash === sourceHash(parsed.data.tag);
+}
 const jobSchema = {
+  release: releaseRef.optional().describe('env-rollout 必填上游应用项目、发布 Tag 和应用提交 SHA；commit_sha 顶层参数仍为配置 MR 的合并 SHA。'),
   environment: text(64).optional(),
   target_project_id: id, mr_iid: id, commit_sha: text(64).min(7), asset_ids: assets(100),
   playbook_path: text(255).optional(), command: z.string().max(1000).regex(/^[^\r\0]+$/).trim().min(1).optional(),
@@ -38,7 +50,8 @@ const allow = { ok: true } as const;
 
 type JobGitLab = {
   getMergeRequest(project: number, iid: number): Promise<Pick<Awaited<ReturnType<GitLabClient['getMergeRequest']>>,
-    'state' | 'target_project_id' | 'iid' | 'merge_commit_sha' | 'head_pipeline' | 'web_url' | 'merge_user'>>;
+    'changes_count' | 'state' | 'target_project_id' | 'iid' | 'merge_commit_sha' | 'head_pipeline' | 'web_url' | 'merge_user'> & { target_branch?: string }>;
+  listMergeRequestDiffs?: GitLabClient['listMergeRequestDiffs'];
   getProject(project: number): Promise<{ path_with_namespace: string }>;
 };
 
@@ -78,7 +91,7 @@ async function resolveTargetAssets({ client, config, botUsername }: JumpServerOp
   let resolved: JumpServerAsset[] | undefined;
   if (client.getAsset) {
     const getAsset = client.getAsset.bind(client);
-    const rows = await mapAssets(ids, id => role === 'readonly' ? getAsset(id, role, signal) : getAsset(id));
+    const rows = await mapAssets(ids, id => getAsset(id, role === 'readonly' ? role : undefined, signal));
     resolved = [];
     for (const [i, asset] of rows.entries()) {
       if (!asset) return deny(redactSecrets('目标资产不存在或未授权：' + ids[i], config));
@@ -148,18 +161,25 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
       execute: input => client.listAssets({ search: input.search, nodeId: input.node_id, labels: input.labels, limit: input.limit }),
     }),
     defineExtensionTool({
-      name: 'jms_exec', askInManualMode: true, description: '在授权资产上执行命令。只读巡检使用巡检凭证，临时变更按环境审批并记录审计。',
+      name: 'jms_exec', askInManualMode: true, description: '在授权资产上执行命令。巡检和变更后的核验使用 intent=inspect，以系统自带的状态查询读取所需证据。批次中的命令须全部可只读核验，可将独立检查分开执行。实际请求的一次性维护使用 intent=change，按环境审批并记录审计。',
       policy: 'by_input', directExecuteOnApproval: 'resume',
       schema: {
         asset_ids: assets(50), commands: z.array(z.string().max(512).regex(/^[^\r\n\0]+$/).refine(cmd => !!cmd.trim())).min(1).max(10),
-        environment: jobSchema.environment, reason: jobSchema.reason,
+        environment: jobSchema.environment, reason: jobSchema.reason, intent: z.enum(['inspect', 'change']).optional(),
       },
       async guard(input, ctx) {
-        const destructive = input.commands.some(requiresShellApproval);
-        if (!destructive && decision && (await validateShellCommands(input.commands, decision)).ok) {
-          const targets = await resolveTargetAssets(options, input.asset_ids, 'readonly', input.environment, ctx.signal);
-          return targets.ok ? { ok: true, policy: 'readonly' } : targets;
+        const destructive = input.commands.some(cmd => requiresShellApproval(cmd, true));
+        if (input.intent !== 'change' && !destructive && decision) {
+          const checked = await validateShellCommands(input.commands, decision);
+          if (checked.ok) {
+            const targets = await resolveTargetAssets(options, input.asset_ids, 'readonly', input.environment, ctx.signal);
+            return targets.ok ? { ok: true, policy: 'readonly' } : targets;
+          }
+          if (input.intent === 'inspect') return checked;
         }
+        if (input.intent === 'inspect') return deny('只读巡检无法核验该命令，请使用直接读取配置、进程或服务状态的命令。');
+        if (ctx.workflow?.environment && input.environment !== ctx.workflow.environment) return deny('当前工单仅可操作 ' + ctx.workflow.environment + ' 环境');
+        if (ctx.profileName === 'general' || ctx.profileName === 'audit') return deny('当前角色仅允许只读主机巡检');
         if (!tracker?.updateExecutionResult) return deny('缺少交付执行审计仓储');
         const targets = await resolveTargetAssets(options, input.asset_ids, 'job', input.environment, ctx.signal);
         return targets.ok && destructive ? { ok: true, policy: 'manual' } : targets;
@@ -175,19 +195,25 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
       async execute(input, ctx) {
         const { approvalId } = ctx;
         const account = ctx.workflow?.account ?? defaultAccount;
-        if (!approvalId || ctx.readonlyExecution) return client.runShell({ assetIds: input.asset_ids, commands: input.commands, signal: ctx.signal,
-          account: config.jumpserverReadonlyAccount ?? account });
+        if (!approvalId || ctx.readonlyExecution) {
+          const startedAt = new Date();
+          const result = await client.runShell({ sessionId: ctx.session.id, assetIds: input.asset_ids, commands: input.commands,
+            signal: ctx.signal, account: config.jumpserverReadonlyAccount ?? account });
+          if (result.status === 'SUCCESS')
+            await tracker?.recordInspection?.(ctx.session.id, input.environment, input.asset_ids, startedAt);
+          return result;
+        }
         if (!tracker?.updateExecutionResult) throw Error('缺少交付执行审计仓储');
         const execId = 'exec:' + approvalId;
         // Reserve the unique approval before sending commands, including across retries or a pod restart.
-        await tracker.recordExecution({ sessionId: ctx.session.id, mrId: null, approvalId, agentProfile: ctx.profileName ?? 'unified',
+        await tracker.recordExecution({ sessionId: ctx.session.id, mrId: null, approvalId, agentProfile: ctx.profileName ?? 'unassigned',
           jumpserverJobId: execId, jumpserverJobUrl: '', playbookPath: '非 GitOps 临时直执', commitSha: '', targetAssets: input.asset_ids, status: 'UNCONFIRMED' });
         let result;
         try {
-          result = await client.runShell({ assetIds: input.asset_ids, commands: input.commands, account, signal: ctx.signal, write: true });
+          result = await client.runShell({ sessionId: ctx.session.id, assetIds: input.asset_ids, commands: input.commands, account, signal: ctx.signal, write: true });
         } catch (error) {
           const detail = logError('jms-exec', error, [...authSecrets(config.jumpserverJobAuth), ...authSecrets(config.jumpserverReadonlyAuth)]);
-          await tracker.updateExecutionResult(ctx.session.id, execId, 'FAILED', detail);
+          await tracker.updateExecutionResult(ctx.session.id, execId, error instanceof PreparationError ? 'FAILED' : 'UNCONFIRMED', detail);
           throw Error(detail, { cause: error });
         }
         await tracker.updateExecutionResult(ctx.session.id, execId, result.status, redactSecrets(result.outputSummary, config));
@@ -204,8 +230,11 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         const { jobId, jobUrl } = z.object({ jobId: z.string(), jobUrl: z.string() }).parse(result);
         return redactSecrets(`✅ @${ctx.approvedBy} 已批准${input.environment ? ' [' + escapeMarkdownCell(input.environment) + ']' : ''} 环境作业。项目 #${input.target_project_id} 的 MR !${input.mr_iid} · \`${input.commit_sha.slice(0, 8)}\`\n\n[查看 JumpServer 任务 ${escapeMarkdownCell(jobId)}](<${jobUrl}>) · 等待异步执行完成后自动核验。`, config);
       },
-      async guard(input) {
-        if (!tracker) return deny('未配置交付执行追踪仓储');
+      async guard(input, ctx) {
+        if (ctx.workflow?.environment && input.environment !== ctx.workflow.environment) return deny('当前工单仅可操作 ' + ctx.workflow.environment + ' 环境');
+        if (sourceKeyKind(ctx.session.sourceKey) === 'rollout' && !matchesRollout(ctx.session.sourceKey, input.environment, input.release))
+          return deny('部署作业须绑定本工单登记的应用仓库、发布提交、Tag 和环境');
+        if (!tracker?.confirmSubmission) return deny('未配置交付执行追踪仓储');
         if (Boolean(input.playbook_path) === Boolean(input.command)) return deny('playbook_path 与 command 必须且只能提供一项');
         if (input.playbook_path) {
           const path = validatePlaybookPath(input.playbook_path);
@@ -213,7 +242,16 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         }
         const verified = await verifyMerge(input);
         if (!verified.ok) return verified;
-        return resolveTargetAssets(options, input.asset_ids, 'job', input.environment);
+        const targets = await resolveTargetAssets(options, input.asset_ids, 'job', input.environment, ctx.signal);
+        if (!targets.ok || targets.policy === 'manual') return targets;
+        const env = environmentConfig(config.environments, input.environment);
+        if (env?.ownerBot || env?.ownerRefs?.includes('bot')) {
+          const diffs = await options.gitlab?.listMergeRequestDiffs?.(input.target_project_id, input.mr_iid);
+          if (!verified.mr.target_branch || /^(prod|production)$/i.test(verified.mr.target_branch) ||
+              !diffs || !hasCompleteMergePaths(verified.mr.changes_count, diffs) || hasUnsafeMergePaths(diffs))
+            return { ok: true, policy: 'manual' };
+        }
+        return targets;
       },
       async describeApproval(input, ctx) {
         const verified = await verifyMerge(input);
@@ -223,7 +261,7 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password) throw Error('无效的 MR 链接');
         const cell = (value: string, format: 'text' | 'code' = 'text') =>
           escapeMarkdownCell(redactSecrets(value, config), format);
-        const targets = await resolveTargetAssets(options, input.asset_ids, 'job', input.environment);
+        const targets = await resolveTargetAssets(options, input.asset_ids, 'job', input.environment, ctx.signal);
         if (!targets.ok) throw Error(targets.reason);
         const hosts = targets.resolved;
         let targetCell;
@@ -249,11 +287,12 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
           ['已合并 MR', '[' + ref + '](<' + url.href.replaceAll('|', '%7C') + '>)（由 ' + cell(mergedBy, 'code') + ' 合并）'],
           ['提交 SHA', cell(input.commit_sha, 'code')], ['目标资产', targetCell], ['目标仓库', cell(repository, 'code')],
         ];
+        if (input.release) rows.push(['应用定版', cell('#' + input.release.project + ' ' + input.release.tag + ' @ ' + input.release.commit_sha, 'code')]);
         const env = environmentConfig(config.environments, input.environment);
         const production = isProdEnv(input.environment, env?.approverTier);
         let ownerHint: string | undefined;
         if (env?.owners?.length) ownerHint = '环境负责人 ' + mentionOwners(env.owners);
-        else if (env?.ownerBot && !production) ownerHint = 'Bot';
+        else if (env?.ownerBot && !production) ownerHint = '项目成员';
         const title = production ? '生产变更执行审批' : '环境变更执行审批';
         return { icon: '🚀', title, badge: input.environment, facts: rows,
           details: parameters(input),
@@ -267,23 +306,29 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         if (!verified.ok) throw Error(verified.reason);
         const [project, linked] = await Promise.all([options.gitlab!.getProject(input.target_project_id), ctx.repo.listSessionMergeRequests(ctx.session.id)]);
         const mrId = linked.find(row => row.targetProjectId === input.target_project_id && row.mrIid === input.mr_iid)?.id ?? null;
+        if (sourceKeyKind(ctx.session.sourceKey) === 'rollout' && (!mrId || !matchesRollout(ctx.session.sourceKey, input.environment, input.release)))
+          throw Error('部署工单需要对应的发布版本及已登记的配置 MR');
         const assetIds = [...new Set(input.asset_ids)];
-        const job = await client.runAnsibleJob({
-          account: ctx.workflow?.account ?? defaultAccount, assetIds, repository: project.path_with_namespace, playbookPath: input.playbook_path,
-          command: input.command, commitSha: input.commit_sha, extraVars: input.extra_vars,
-          comment: `Detent ${ctx.session.id} / ${project.path_with_namespace}!${input.mr_iid} / ${input.commit_sha} / ${approvalId}`,
+        if (!tracker.confirmSubmission) throw Error('缺少作业派发审计仓储');
+        ctx.signal?.throwIfAborted();
+        const reservation = 'job:' + approvalId;
+        await tracker.recordExecution({
+          sessionId: ctx.session.id, mrId, approvalId, agentProfile: ctx.profileName ?? 'unassigned',
+          jumpserverJobId: reservation, jumpserverJobUrl: '', playbookPath: input.playbook_path ?? ('cmd: ' + input.command!).slice(0, 255),
+          commitSha: input.commit_sha, targetAssets: assetIds, status: 'UNCONFIRMED',
         });
+        let job;
         try {
-          await tracker.recordExecution({
-            sessionId: ctx.session.id, mrId, approvalId, agentProfile: ctx.profileName ?? 'unified',
-            jumpserverJobId: job.jobId, jumpserverJobUrl: job.jobUrl,
-            playbookPath: input.playbook_path ?? ('cmd: ' + input.command!).slice(0, 255),
-            commitSha: input.commit_sha, targetAssets: assetIds,
-            status: job.status === 'PENDING' ? 'PENDING' : 'RUNNING',
+          job = await client.runAnsibleJob({
+            account: ctx.workflow?.account ?? defaultAccount, assetIds, repository: project.path_with_namespace, playbookPath: input.playbook_path,
+            command: input.command, commitSha: input.commit_sha, extraVars: input.extra_vars, signal: ctx.signal,
+            comment: `Detent ${ctx.session.id} / ${project.path_with_namespace}!${input.mr_iid} / ${input.commit_sha} / ${approvalId}`,
           });
+          await tracker.confirmSubmission(ctx.session.id, approvalId, job);
         } catch (error) {
-          const detail = logError('delivery-audit', error, [...authSecrets(config.jumpserverJobAuth), ...authSecrets(config.jumpserverReadonlyAuth)]);
-          throw Error(redactSecrets(`任务 ${job.jobId} 已提交（${job.jobUrl}），审批单 ${approvalId} 的追踪记录写入失败：${detail}。请核对已有任务，避免重复提交。`, config));
+          const detail = logError('delivery-submit', error, [...authSecrets(config.jumpserverJobAuth), ...authSecrets(config.jumpserverReadonlyAuth)]);
+          if (error instanceof PreparationError) await tracker.updateExecutionResult?.(ctx.session.id, reservation, 'FAILED', detail);
+          throw Error(redactSecrets(`审批单 ${approvalId}${job ? '，任务 ' + job.jobId + ' ' + job.jobUrl : ''}：${detail}。请查验执行账本。`, config), { cause: error });
         }
         return {
           jobId: job.jobId, status: job.status, approved: true, asyncCallback: true,

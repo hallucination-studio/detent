@@ -1,4 +1,3 @@
-import type { Batch, Promotion } from './orchestrator/promotion-model.js';
 export type SessionStatus =
   | 'PLANNING'
   | 'WAITING_PLAN'
@@ -17,14 +16,14 @@ export type ApprovalStatus = 'PENDING' | 'APPROVED' | 'REJECTED' | 'EXPIRED';
 
 type WorktreeStatus = 'ACTIVE' | 'ARCHIVED';
 
-export type SessionKind = 'issue' | 'mr';
-export type InboxStatus = 'PENDING' | 'CONSUMED' | 'EXPIRED';
+export type InboxStatus = 'CLAIMED' | 'PENDING' | 'CONSUMED' | 'EXPIRED';
 
 export interface SessionInboxRow {
   id: number;
   sessionId: string;
   eventId: string;
   sourceKind: string;
+  continuesTurn?: boolean;
   senderUsername: string | null;
   senderId?: number | null;
   discussionId: string | null;
@@ -32,6 +31,7 @@ export interface SessionInboxRow {
   status: InboxStatus;
   createdAt: Date;
   consumedAt: Date | null;
+  claimedBy?: string | null;
 }
 
 interface EventResource {
@@ -41,6 +41,7 @@ interface EventResource {
   assignees: { id?: number; username?: string }[];
 }
 export interface NormalizedGitLabEvent {
+  extensionRoute?: string;
   eventId: string;
   kind: string;
   action?: string;
@@ -63,18 +64,15 @@ export interface NormalizedGitLabEvent {
 }
 
 export interface IssueSessionRow {
-  sessionKind: SessionKind;
-  autoFixAttempts: number;
-  lastFailedPipelineId: number | null;
   recoveryAttempts: number;
   id: string;
   hubProjectId: number;
   hubIssueIid: number;
   issueTitle: string;
   sourceKey: string | null;
-  promotionBatch?: Batch | null;
-  promotionDueAt?: Date | null;
   resetAt?: Date | null;
+  continuationSpeakerIds?: (number | null)[] | null;
+  handedBack?: boolean;
   agentSessionId: string | null;
   lastMessageSeq: number;
   status: SessionStatus;
@@ -114,7 +112,6 @@ export interface SessionWorktreeRow {
 }
 
 export interface SessionMergeRequestRow {
-  promotion?: Promotion | null;
   id: string;
   sessionId: string;
   worktreeId: string | null;
@@ -164,6 +161,9 @@ export interface ApprovalRequestRow {
   gitlabNoteId: number | null;
   toolName: string;
   remoteToolName?: string | null;
+  remoteServerUrl?: string | null;
+  decidedById?: number | null;
+  dispatchState?: 'QUEUED' | 'IN_FLIGHT' | 'COMPLETED' | 'UNCONFIRMED' | 'UNCERTAIN_RESET' | null;
   toolInput: Record<string, unknown>;
   status: ApprovalStatus;
   decidedBy: string | null;
@@ -184,6 +184,8 @@ type ParsedIntentType =
   | 'PROMPT';
 
 export interface ParsedUserIntent {
+  onCommitted?: () => void;
+  userNoteId?: number;
   type: ParsedIntentType;
   source?: string;
   approvalMode?: ApprovalMode;

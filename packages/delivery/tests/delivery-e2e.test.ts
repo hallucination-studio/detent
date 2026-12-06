@@ -1,16 +1,18 @@
+import { createHash } from 'node:crypto';
 import { WatchEngine } from '../../core/src/orchestrator/watch-engine.js';
-import { MergeRequestOrchestrator } from '../../core/src/orchestrator/mr-orchestrator.js';
+import { TriageDispatcher } from '../../core/src/router/triage-dispatcher.js';
 import { GitLabClient } from '../../core/src/gitlab/client.js';
 import { randomUUID } from 'node:crypto';
-import { appendFile, cp, readFile, mkdir, readdir, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { createDetentApp, createWebhookApp, loadHubUsers, SessionOrchestrator, type DetentExtensions } from '@detent/core';
 import type { TurnInput } from '../../core/src/agent/runner.js';
 import { transcriptPath } from '../../core/src/agent/transcript-hydrator.js';
 import { dispatchWebhook } from '../../core/src/gitlab/webhook.js';
-import { WebhookQueue } from '../../core/src/gitlab/webhook-queue.js';
-import { git } from '../../core/src/workspace/ephemeral-sandbox.js';
+import { WebhookJournal } from '../../core/src/gitlab/webhook-journal.js';
+import { createRelayTools } from '../../core/src/workspace/relay-tools.js';
+import { EphemeralSandbox, git } from '../../core/src/workspace/ephemeral-sandbox.js';
 import {
   createDeliveryApp, HttpJumpServerClient, loadDeliveryConfig, DeliveryJobPoller, createDeliveryTurnProfileResolver, createJumpServerTools, formatDeliveryExecutionsStatus,
   type DeliveryAuditRepository, type DeliveryExecutionRow,
@@ -29,10 +31,19 @@ function auditFixture() {
   const rows: DeliveryExecutionRow[] = [];
   const tracker: DeliveryAuditRepository = {
     async recordExecution(record) {
+      if (rows.some(row => row.approvalId === record.approvalId)) throw Error('Duplicate approval');
       rows.push({ ...record, id: randomUUID(), createdAt: new Date(), finishedAt: null, outputSummary: null });
+    },
+    async confirmSubmission(sessionId, approvalId, job) {
+      Object.assign(rows.find(row => row.sessionId === sessionId && row.approvalId === approvalId)!, { jumpserverJobId: job.jobId, jumpserverJobUrl: job.jobUrl, status: job.status });
     },
     async hasSessionJob(session, job) { return rows.some(r => r.sessionId === session && r.jumpserverJobId === job); },
     async listPendingExecutions() { return rows.filter(r => r.status === 'PENDING' || r.status === 'RUNNING'); },
+    async claimLogAttempt(row) {
+      if (!row.logRetriesLeft) return false;
+      row.logRetriesLeft--; return true;
+    },
+    async storeJobLog(id, outputSummary) { Object.assign(rows.find(row => row.id === id)!, { outputSummary, logRetriesLeft: 0 }); },
     acknowledgeCallback: vi.fn(async () => {}),
     async completeExecution(session, job, status, outputSummary) {
       const row = rows.find(r => r.sessionId === session && r.jumpserverJobId === job);
@@ -66,12 +77,11 @@ function webhookFixture({ repo, config, gitlab }: Fixture, run: Run, extensions:
   });
   const watchEngine: WatchEngine = new WatchEngine({ config, repo, gitlab: clientForMr,
     wakeQueuedIssue: session => orchestrator.wakeQueuedIssue(session),
-    wakeMrSession: (session, reason) => mrs.wakeSession(session, reason),
   });
   const orchestrator = new SessionOrchestrator(config, repo, gitlab, checkpointed(run), extensions, watchEngine);
-  const mrs = new MergeRequestOrchestrator(config, repo, clientForMr, { run }, { runHubEvent: vi.fn(), watchEngine });
-  const queue = new WebhookQueue((event, id) => dispatchWebhook(orchestrator, event, id, mrs), report);
-  const app = createWebhookApp(config, gitlab, (id, event) => queue.submit(id, event), undefined, undefined, watchEngine);
+  const dispatcher = new TriageDispatcher(orchestrator, clientForMr, { ...checkpointed(run), triage: async () => ({ action: 'ignore' }) }, watchEngine);
+  const queue = new WebhookJournal(repo, config.gitlabHubProjectId, (batch, signal) => dispatcher.dispatch(batch, signal), report);
+  const app = createWebhookApp(config, gitlab, event => queue.receive(event));
   const post = async (payload: object) => {
     const response = await app.inject({ method: 'POST', url: '/webhooks/gitlab', payload,
       headers: { 'x-gitlab-token': config.gitlabWebhookSecret, 'x-gitlab-event-uuid': randomUUID() } });
@@ -82,9 +92,7 @@ function webhookFixture({ repo, config, gitlab }: Fixture, run: Run, extensions:
     object_attributes: { awardable_type: 'Note', awardable_id: noteId, name: 'thumbsup', action: 'award' },
   });
   onTestFinished(async () => {
-    queue.stop();
-    await queue.drain();
-    await mrs.drain();
+    await queue.stop();
     await app.close();
     expect(report).not.toHaveBeenCalled();
   });
@@ -92,12 +100,12 @@ function webhookFixture({ repo, config, gitlab }: Fixture, run: Run, extensions:
 }
 
 it('governs Issue #88 through inspection, Plan, MR !205, production approval, execution and verification', async () => {
-  const fixture = await deliveryFixture(['delivery::env-change']);
+  const fixture = await deliveryFixture(['role::env-ops','env::prod']);
   const { root, config, repo, gitlab, notes, client, deliveryConfig } = fixture;
   const readHub = gitlab.getRepositoryFile;
   let flowAccount = 'plan-account';
-  gitlab.getRepositoryFile = async (project, file) => file === 'skills/env-change/SKILL.md'
-    ? '---\nname: env-change\ndescription: deploy\naccount: ' + flowAccount + '\n---\n'
+  gitlab.getRepositoryFile = async (project, file) => file === '.claude/agents/env-ops.md'
+    ? (await readHub(project, file))!.replace('name: env-ops', 'name: env-ops\naccount: ' + flowAccount)
     : readHub(project, file);
   const { rows, tracker } = auditFixture();
   const branch = 'issue/88';
@@ -113,8 +121,8 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
   };
   gitlab.createMergeRequest.mockResolvedValue({ iid: 205, title: issue.title, web_url: mrUrl,
     state: 'opened', source_branch: branch, target_branch: 'main' });
-  const job = { target_project_id: 2, mr_iid: 205, playbook_path: playbook, asset_ids: ['web01'], commit_sha: '' };
-  const inspect = { asset_ids: job.asset_ids, commands: ['systemctl status nginx'] };
+  const job = { environment: 'prod', target_project_id: 2, mr_iid: 205, playbook_path: playbook, asset_ids: ['web01'], commit_sha: '' };
+  const inspect = { environment: 'prod', asset_ids: job.asset_ids, commands: ['systemctl status nginx'] };
   const planReport = 'Inspect web01, reload nginx after review, verify health and roll back on failure.';
   const finalReport = 'Reload verified on web01.';
   const run = vi.fn<(turn: TurnInput) => Promise<string>>()
@@ -212,7 +220,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
   });
   await poller.pollOnce();
   expect(rows).toMatchObject([{
-    sessionId: session.id, mrId: mr.id, approvalId: approval.id, agentProfile: 'unified', jumpserverJobId: 'job-88',
+    sessionId: session.id, mrId: mr.id, approvalId: approval.id, agentProfile: 'env-ops', jumpserverJobId: 'job-88',
     playbookPath: playbook, commitSha: job.commit_sha, targetAssets: ['web01'], status: 'SUCCESS', outputSummary: 'nginx reloaded',
   }]);
   expect(client.runShell).toHaveBeenCalledTimes(2);
@@ -222,218 +230,48 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
     object_attributes: { id: 1000, noteable_type: 'Issue', note: '/status' } });
   await queue.drain();
   for (const value of ['ops/ansible!205', 'merged @ ' + job.commit_sha.slice(0, 8), '### 交付执行记录',
-    'unified', 'SUCCESS', playbook, rows[0].jumpserverJobUrl, approval.id]) expect(notes.at(-1)).toContain(value);
+    'env-ops', 'SUCCESS', playbook, rows[0].jumpserverJobUrl, approval.id]) expect(notes.at(-1)).toContain(value);
   expect(report).not.toHaveBeenCalled();
   expect(run).toHaveBeenCalledTimes(4);
   expect(await readdir(config.ephemeralRoot)).toEqual([]);
 }, 15000);
 
-it.each(['success', 'failed'] as const)('delivers a two-owner release with a cross-project gate and a %s production job', async outcome => {
-  const fixture = await deliveryFixture(['delivery::release']);
-  const { repo, config, gitlab, notes, root, deliveryConfig } = fixture;
-  const { tracker, rows } = auditFixture();
-  const seed = path.join(root, 'seed');
-  const remote = (project: number) => path.join(root, project + '.git');
-  await cp(new URL('../../../examples/hub-workspace/skills', import.meta.url), path.join(seed, 'skills'), { recursive: true });
-  await git(['add', '.'], seed, root);
-  await git(['commit', '-m', 'Install Hub SOPs'], seed, root);
-  await git(['push', remote(1), 'main'], seed, root);
-  const tag = 'v2';
-  const stable = 'v1';
-  const stableSha = (await git(['rev-parse', 'main'], remote(2), root)).trim();
-  await git(['tag', stable, stableSha], remote(2), root);
-  const appDir = path.join(root, 'app');
-  await git(['worktree', 'add', appDir, 'main'], remote(2), root);
-  await writeFile(path.join(appDir, 'tracked'), 'candidate release');
-  await git(['commit', '-am', 'Prepare v2'], appDir, root);
-  const sha = (await git(['rev-parse', 'HEAD'], appDir, root)).trim();
-  const configDir = path.join(root, 'config');
-  await git(['worktree', 'add', configDir, 'main'], remote(3), root);
-  for (const env of ['pre', 'prod']) await writeFile(path.join(configDir, 'values-' + env + '.yaml'), 'image:\n  tag: ' + stable + '\n');
-  await git(['add', '.'], configDir, root);
-  await git(['commit', '-m', 'Record stable configuration'], configDir, root);
-  const pipeline = { id: 101, ref: 'main', status: 'running', web_url: 'https://git/qa/platform-e2e/-/pipelines/101' };
-  const assigned = { id: 90, username: 'bot', name: 'Bot' };
-  gitlab.getIssue.mockImplementation(async () => ({ ...issue, labels: ['delivery::release'], assignees: [assigned] }));
-  const releaseApi = {
-    ...gitlab, getBotIdentity: () => assigned, isBotUser: (id?: number) => id === assigned.id,
-    getCommit: vi.fn(async () => ({ id: sha, title: 'ready' })), getTag: vi.fn(async () => null),
-    listTags: vi.fn(async () => [{ name: stable, commit: { id: stableSha }, message: null }]), listPipelinesBySha: vi.fn(async () => []),
-    createTag: vi.fn(async (project: number, input: { tag_name: string; ref: string }) => {
-      await git(['tag', input.tag_name, input.ref], remote(project), root);
-      return { name: input.tag_name, commit: { id: input.ref }, message: null };
-    }), createRelease: vi.fn(), createPipeline: vi.fn(async () => pipeline), getPipeline: vi.fn(async () => pipeline),
-    listPipelines: vi.fn(async () => []),
-  };
-  let iid = 0;
-  gitlab.createMergeRequest.mockImplementation(async (_id, params) => ({
-    ...params, iid: ++iid, web_url: 'https://git/config/-/merge_requests/' + iid, state: 'opened',
-  }));
-  const closeIssue = vi.fn();
-  const originalRead = gitlab.getRepositoryFile;
-  releaseApi.getRepositoryFile = async (project, file) => file === 'capabilities.json' ? JSON.stringify({
-    'gitlab-release': { type: 'gitlab-release', approver_tier: 'standard' },
-    jumpserver: { type: 'jumpserver', base_url: 'https://jms.test', auth: { token: '$secret:JMS' },
-      environments: { pre: { match: ['label:env:pre'], approver_tier: 'standard' }, prod: { match: ['/DEFAULT/prod'] } } },
-  }) : originalRead(project, file);
-  config.secrets.JMS = 'fixture-jms-auth';
-  vi.spyOn(HttpJumpServerClient.prototype, 'getAsset').mockImplementation(async id => ({
-    id, name: id, address: 'shared-host', nodes: ['/DEFAULT/' + id], labels: ['env:' + id],
-  }));
-  const submit = vi.spyOn(HttpJumpServerClient.prototype, 'runAnsibleJob').mockImplementation(async () => {
-    const jobId = 'job-' + (rows.length + 1);
-    return { jobId, jobUrl: 'https://jms.test/' + jobId, status: 'PENDING' };
-  });
-  vi.spyOn(HttpJumpServerClient.prototype, 'getJobResult').mockImplementation(async jobId => {
-    const failed = outcome === 'failed' && jobId === 'job-2';
-    return { jobId, jobUrl: 'https://jms.test/' + jobId, status: failed ? 'FAILED' : 'SUCCESS', outputSummary: failed ? 'rollout failed' : 'deployed' };
-  });
-  createDeliveryApp(config, { gitlabClient: releaseApi, deliveryConfig, executionTracker: tracker });
-  const extensions = vi.mocked(createDetentApp).mock.lastCall![1]!;
-  const run = vi.fn<Run>();
-  const releaseFixture = { ...fixture, gitlab: { ...releaseApi, closeIssue } };
-  const { post, approve, queue, clientForMr, report, orchestrator } = webhookFixture(releaseFixture, run, extensions);
-  let poller!: DeliveryJobPoller;
-  vi.spyOn(DeliveryJobPoller.prototype, 'start').mockImplementation(function (this: DeliveryJobPoller) { poller = this; });
-  const cleanup = await extensions.onReady!({ orchestrator, repo, gitlab: clientForMr, report });
-  onTestFinished(async () => { await cleanup?.(); });
-  async function send(event: object) { await post(event); await queue.drain(); }
-  const invoke = (t: TurnInput, tool: string, args: Record<string, unknown>) => t.gate.invokeExtension('mcp__detent__' + tool, args);
-  const version = { project: 2, tag_name: tag, commit_sha: sha, tag_only: true };
-  run.mockImplementationOnce(async t => {
-    expect(await invoke(t, 'detent_list_tags', { project: 2 })).toMatchObject([{ name: stable }]);
-    expect(await readFile(path.join(t.sandbox.workspaceRoot, 'skills/env-topology/SKILL.md'), 'utf8')).toContain('promotion_gate');
-    await t.gate.canUseTool('ExitPlanMode', { plan: 'Release v2 via pre, gate, prod. Restore v1 on failure.' });
-    return 'Proposed rollout';
-  });
-  const planned = await repo.getOrCreateSession(hub.id, issue.iid, issue.title);
-  await repo.updateSessionState(planned.id, { permissionMode: 'plan' });
-  await send(opened);
-  const session = (await repo.getSessionByIssue(hub.id, issue.iid))!;
-  async function vote(tool: string, actor = developer, allowed = true) {
-    const pending = (await repo.getLatestPendingApproval(session.id))!;
-    expect(pending?.toolName, notes.at(-1)).toBe(tool);
-    await approve(pending.gitlabNoteId!, actor);
-    await queue.drain();
-    expect(await repo.getApproval(pending.id)).toMatchObject({ status: allowed ? 'APPROVED' : 'PENDING', decidedBy: allowed ? actor.username : null });
-    return pending;
-  }
-  run.mockImplementationOnce(async t => { await invoke(t, 'detent_create_release', version); return ''; });
-  await vote('Plan');
-  run.mockImplementationOnce(async t => {
-    expect(t.prompt).toContain('请勿重复调用');
-    expect(t.prompt).toContain('"commitSha":"' + sha + '"');
-    expect(releaseApi.createTag).toHaveBeenCalledExactlyOnceWith(2, { tag_name: tag, ref: sha });
-    expect(await invoke(t, 'detent_watch', { kind: 'pipeline', project: 2, ref: tag, reason: 'Wait for release image' })).toMatchObject({ watching: true });
-    await expect(invoke(t, 'detent_close_issue', { summary: 'premature' })).rejects.toThrow('未决的事件监听');
-    return 'Waiting for image';
-  });
-  await vote('detent_create_release');
-  expect((await git(['rev-parse', tag], remote(2), root)).trim()).toBe(sha);
-  type Env = 'pre' | 'prod';
-  function configMr(env: Env, targetTag: string): Run {
-    const branch = env + '-' + targetTag;
-    const mr = { project: 3, source_branch: branch, target_branch: 'main', title: branch, description: '' };
-    return async t => {
-      const dir = await invoke(t, 'detent_checkout_worktree', { project: 3, branch_name: branch });
-      await writeFile(path.join(t.sandbox.workspaceRoot, 'projects', String(dir), 'values-' + env + '.yaml'), 'image:\n  tag: ' + targetTag + '\n');
-      const push = { directory_name: dir, commit_message: branch };
-      run.mockImplementationOnce(async resumed => {
-        const pushed = (await git(['rev-parse', branch], remote(3), root)).trim();
-        expect(resumed.prompt).toContain(JSON.stringify(pushed));
-        await invoke(resumed, 'detent_create_mr', mr);
-        expect(await invoke(resumed, 'detent_watch', { kind: 'merge_request', project: 3, iid, reason: 'Deploy ' + env })).toMatchObject({ watching: true });
-        return env === 'prod' ? '@sre please review ' + branch : 'Review ' + branch;
-      });
-      await invoke(t, 'detent_commit_and_push', push);
-      throw Error('Expected push approval');
-    };
-  }
-  async function terminal(project: number, id: number, ref: string) {
-    const event = { object_kind: 'pipeline', project: { id: project }, object_attributes: { id, ref, status: 'success' } };
-    await send(event);
-    const calls = run.mock.calls.length;
-    await send(event);
-    expect(run).toHaveBeenCalledTimes(calls);
-  }
-  run.mockImplementationOnce(configMr('pre', tag));
-  await terminal(2, 88, tag);
-  await vote('detent_commit_and_push');
-  async function deploy(env: Env, targetTag: string, actor: typeof developer) {
-    const opened = (await repo.listSessionMergeRequests(session.id)).filter(m => m.mrState === 'opened');
-    expect(opened).toMatchObject([{ sourceBranch: env + '-' + targetTag }]);
-    const [mr] = opened;
-    const merged = (await git(['rev-parse', mr.sourceBranch], remote(3), root)).trim();
-    await git(['update-ref', 'refs/heads/main', merged], remote(3), root);
-    gitlab.getMergeRequest.mockResolvedValue({ iid: mr.mrIid, state: 'merged', merge_commit_sha: merged, title: mr.mrTitle,
-      target_project_id: 3, source_project_id: 3, source_branch: mr.sourceBranch, target_branch: 'main', description: null, web_url: mr.mrWebUrl });
-    const job = { environment: env, asset_ids: [env], target_project_id: 3, mr_iid: mr.mrIid, commit_sha: merged, playbook_path: 'site.yml' };
-    run.mockImplementationOnce(async t => {
-      if (env === 'pre') await expect(invoke(t, 'jms_job', { ...job, asset_ids: ['pre', 'prod'] })).rejects.toThrow(/不属于.*prod/);
-      await invoke(t, 'jms_job', job);
-      return '';
-    });
-    await send({ object_kind: 'merge_request', project: { id: 3 }, user: actor, object_attributes: { action: 'merge', state: 'merged', iid: mr.mrIid, merge_commit_sha: merged } });
-    const before = rows.length;
-    if (env === 'prod') {
-      await vote('jms_job', developer, false);
-      expect(submit).toHaveBeenCalledTimes(before);
+it('creates one independent Hub Issue per rollout station and rejects skipped or changed releases', async () => {
+  const { repo, gitlab, config } = await deliveryFixture(['role::release']);
+  const sha = 'a'.repeat(40);
+  let id = 100;
+  const api = { ...gitlab, listPipelines: async () => [{ id: 7, sha, ref: 'v1', status: 'success', web_url: 'https://git.test/pipeline/7' }], getTag: async () => ({ name: 'v1', message: null, commit: { id: sha } }),
+    findOrCreateRoleIssue: vi.fn(async (_hub: number, _role: string, _marker: string, title: string) => ({ ...issue, state: 'opened' as const, iid: ++id, title, labels: ['role::env-rollout'] })) };
+  const host = new EphemeralSandbox(config, repo, api);
+  const release = await repo.getOrCreateSession(1, 88, 'Release v1');
+  const paths = await host.prepareTurnSandbox(release);
+  try {
+    const tool = createRelayTools(host, paths).find(t => t.name === 'detent_spawn_issue')!;
+    const ctx = { repo, session: release, speakerIds: () => [42], profileName: 'release', permissionMode: release.permissionMode, workspaceRoot: paths.workspaceRoot };
+    const args = { project: 2, tag: 'v1', commit_sha: sha, environment: 'dev' as const };
+    expect(await tool.guard!(args, { ...ctx, speakerIds: () => [42, null] })).toMatchObject({ ok: false });
+    expect(await tool.guard!({ ...args, commit_sha: 'b'.repeat(40) }, ctx)).toMatchObject({ ok: false });
+    expect(api.findOrCreateRoleIssue).not.toHaveBeenCalled();
+    const first = await tool.execute(args, ctx);
+    expect(await tool.execute(args, ctx)).toEqual(first);
+    expect(await tool.guard!({ ...args, environment: 'prod' }, ctx).catch(() => false)).toBe(false);
+    const dev = (await repo.getSessionByIssue(1, 101))!;
+    const rollout = { ...ctx, session: dev, profileName: 'env-rollout', canCloseIssue: vi.fn(async () => ({ ok: true as const })) };
+    await expect(tool.execute({ ...args, environment: 'pre', tag: 'other' }, rollout)).rejects.toThrow('下一环境');
+    await expect(tool.execute({ ...args, environment: 'pre' }, { ...rollout, canCloseIssue: async () => ({ok: false, reason: '回调待验收'}) })).rejects.toThrow('回调待验收');
+    await expect(tool.execute({ ...args, environment: 'prod' }, rollout)).rejects.toThrow('下一环境');
+    await expect(tool.execute({ ...args, environment: 'pre', commit_sha: 'b'.repeat(40) }, rollout)).rejects.toThrow('下一环境');
+    await tool.execute({ ...args, environment: 'pre' }, rollout);
+    const pre = (await repo.getSessionByIssue(1, 102))!;
+    await tool.execute({ ...args, environment: 'prod' }, { ...rollout, session: pre });
+    expect(api.findOrCreateRoleIssue).toHaveBeenCalledTimes(3);
+    for (const [iid, environment] of [[101,'dev'],[102,'pre'],[103,'prod']] as const) {
+      const child = (await repo.getSessionByIssue(1, iid))!;
+      expect(child.sourceKey).toBe('project/2/rollout/' + release.id + '/' + sha + '/' + createHash('sha256').update('v1').digest('hex') + '/' + environment);
+      expect(await repo.drainSessionInbox(child.id)).toHaveLength(1);
     }
-    const turns = run.mock.calls.length;
-    const approval = await vote('jms_job', actor);
-    expect(run).toHaveBeenCalledTimes(turns);
-    expect(submit).toHaveBeenCalledTimes(before + 1);
-    expect(notes.at(-1)).toContain(rows.at(-1)!.jumpserverJobUrl);
-    expect(rows.at(-1)).toMatchObject({ mrId: mr.id, commitSha: merged, targetAssets: [env], approvalId: approval.id, status: 'PENDING' });
-    expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
-  }
-  await deploy('pre', tag, developer);
-  run.mockImplementationOnce(async t => {
-    expect(t.prompt).toContain('SUCCESS');
-    await invoke(t, 'detent_trigger_pipeline', { project: 4, ref: 'main', variables: { RELEASE_TAG: tag } });
-    return '';
-  });
-  await poller.pollOnce();
-  run.mockImplementationOnce(async t => {
-    expect(t.prompt).toContain('"pipelineId":101');
-    expect(t.prompt).toContain('"asyncCallback":true');
-    return 'Waiting for cross-project E2E';
-  });
-  await vote('detent_trigger_pipeline');
-  expect(releaseApi.createPipeline).toHaveBeenCalledExactlyOnceWith(4, { ref: 'main', variables: { RELEASE_TAG: tag } });
-  expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
-  run.mockImplementationOnce(configMr('prod', tag));
-  await terminal(4, 101, 'main');
-  await vote('detent_commit_and_push');
-  expect(notes).toContainEqual(expect.stringContaining('@sre please review'));
-  await deploy('prod', tag, maintainer);
-  if (outcome === 'failed') {
-    run.mockImplementationOnce(async t => {
-      expect(t.prompt).toContain('FAILED');
-      await expect(invoke(t, 'detent_close_issue', { summary: 'premature' })).rejects.toThrow('FAILED');
-      return configMr('prod', stable)(t);
-    });
-    await poller.pollOnce();
-    expect(closeIssue).not.toHaveBeenCalled();
-    await vote('detent_commit_and_push');
-    await deploy('prod', stable, maintainer);
-  }
-  run.mockImplementationOnce(async t => {
-    expect(t.prompt).toContain('SUCCESS');
-    if (outcome === 'success') await invoke(t, 'detent_close_issue', { summary: 'Both environments verified' });
-    return outcome === 'success' ? 'Released' : 'Restored stable version, awaiting owner decision';
-  });
-  await poller.pollOnce();
-  if (outcome === 'success') {
-    await vote('detent_close_issue');
-  }
-  expect(rows.map(r => r.status)).toEqual(outcome === 'success' ? ['SUCCESS', 'SUCCESS'] : ['SUCCESS', 'FAILED', 'SUCCESS']);
-  expect(await git(['show', 'main:values-pre.yaml'], remote(3), root)).toContain('tag: ' + tag);
-  expect(await git(['show', 'main:values-prod.yaml'], remote(3), root)).toContain('tag: ' + (outcome === 'success' ? tag : stable));
-  expect(await repo.getSession(session.id)).toMatchObject({ status: outcome === 'success' ? 'DONE' : 'IDLE', lockedByPod: null });
-  expect(closeIssue).toHaveBeenCalledTimes(outcome === 'success' ? 1 : 0);
-  expect(await readdir(config.ephemeralRoot)).toEqual([]);
-}, 30000);
+  } finally { await host.destroy(paths); }
+});
 
 it('resolves active owners through Hub refs and blocks invalid or production Bot assignments', async () => {
   const config = loadDeliveryConfig({});
@@ -455,18 +293,19 @@ it('resolves active owners through Hub refs and blocks invalid or production Bot
     expect(parse(name, tier, ['user:ops', 'bot'])).toEqual({ setupHint: '生产环境严禁将 Bot 配置为环境负责人' });
 });
 
-it('binds the Bot merge to the reviewed SHA and submits the approved job once from the original card', async () => {
-  const { gitlab, notes, repo, config, deliveryConfig, client } = await deliveryFixture(['delivery::env-change']);
+it('records the Bot-owned merge and job automatically after checking paths, assets and the merge SHA', async () => {
+  const { gitlab, notes, repo, config, deliveryConfig, client } = await deliveryFixture(['role::env-ops','env::pre']);
+  const ledger = vi.spyOn(repo, 'recordAutoApproval');
   const { tracker, rows } = auditFixture();
   const bot = { id: 90, username: 'ci-user', name: 'CI' };
   deliveryConfig.environments = { pre: { match: ['web01'], approverTier: 'standard', ownerRefs: ['bot'] } };
   const sha = 'a'.repeat(40), merged = 'b'.repeat(40);
   const mr = { iid: 5, title: 'release', state: 'opened' as const, source_branch: 'release', target_branch: 'main',
-    web_url: 'https://git.test/app/-/merge_requests/5', source_project_id: 2, target_project_id: 2, description: 'pre configuration', sha };
+    web_url: 'https://git.test/app/-/merge_requests/5', source_project_id: 2, target_project_id: 2, description: 'pre configuration', changes_count: '1', sha };
   gitlab.createMergeRequest.mockResolvedValue(mr);
   let oldPath = 'values-PRODUCTION.yaml';
   const api = { ...gitlab, getBotIdentity: () => bot, isBotUser: (id?: number) => id === bot.id, getMergeRequest: async () => mr,
-    listMergeRequestDiffs: async () => [{ old_path: oldPath, new_path: 'values-pre.yaml', diff: '' }],
+    listPipelinesBySha: async () => [], listMergeRequestDiffs: async () => [{ old_path: oldPath, new_path: 'values-pre.yaml', diff: '' }],
     mergeMergeRequest: vi.fn(async () => Object.assign(mr, { state: 'merged' as const, merge_commit_sha: merged, sha })),
     awardIssueNoteEmoji: vi.fn(), getIssueNote: async (_p: number, _i: number, id: number) => ({ id, body: notes[id - 1] }) };
   client.getAsset = async id => ({ id, name: id, address: '192.0.2.1' });
@@ -475,39 +314,47 @@ it('binds the Bot merge to the reviewed SHA and submits the approved job once fr
     expect(systemPrompt).toContain('pre=@ci-user');
     await gate.invokeExtension('mcp__detent__detent_checkout_worktree', { project: 2, branch_name: 'release' });
     await gate.invokeExtension('mcp__detent__detent_create_mr', { project: 2, ...mr });
-    const input = { project: 2, mr_iid: mr.iid, environment: 'pre' };
-    await expect(gate.invokeExtension('mcp__detent__detent_merge_mr', input)).rejects.toThrow('生产文件');
+    const input = { project: 2, mr_iid: mr.iid, source_branch: mr.source_branch, target_branch: mr.target_branch, environment: 'pre' };
+    expect(await gate.preflight('mcp__detent__detent_merge_mr', input)).toBe('manual');
     expect(api.mergeMergeRequest).not.toHaveBeenCalled();
     oldPath = 'values-pre.yaml';
     expect(await gate.invokeExtension('mcp__detent__detent_merge_mr', input)).toMatchObject({ mergeCommitSha: merged, mergedBy: bot.username });
-    await gate.invokeExtension('mcp__detent__jms_job', { target_project_id: 2, mr_iid: mr.iid, environment: 'pre',
-      playbook_path: 'deploy.yml', commit_sha: merged, asset_ids: ['web01'] });
+    const job = { target_project_id: 2, mr_iid: mr.iid, environment: 'pre',
+      playbook_path: 'deploy.yml', commit_sha: merged, asset_ids: ['web01'] };
+    oldPath = 'values-PRODUCTION.yaml';
+    expect(await gate.preflight('mcp__detent__jms_job', job)).toBe('manual');
+    oldPath = 'values-pre.yaml';
+    await gate.invokeExtension('mcp__detent__jms_job', job);
     return 'submitted';
   };
+  const session = await repo.getOrCreateSession(1, issue.iid, issue.title);
+  const profile = await createDeliveryTurnProfileResolver(deliveryConfig)({ session, repo, gitlab: api, capabilities: [pack] });
+  for (const approvalType of ['PLAN', 'ASK_USER', 'TOOL_USE'] as const)
+    expect(await profile.canApprove!({ approvalType, projectId: 1, userId: bot.id, username: bot.username,
+      toolName: 'jms_job', toolInput: { environment: 'pre', asset_ids: ['web01'] } })).toBe(false);
   const worker = new SessionOrchestrator(config, repo, api, { run }, {
     capabilities: [pack], resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
-    decisionClient: { provider: 'custom', threshold: 0.9, decide: async request => ({
-      risk_class: { type: 'choice', choice: typeof request === 'object' && request.tool === 'jms_job' ? 'needs_human' : 'safe_reversible' },
+    decisionClient: { provider: 'custom', threshold: 0.9, decide: async () => ({
+      risk_class: { type: 'choice', choice: 'needs_human' },
       safe_to_auto_approve: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 1 },
     }) },
   });
-  const session = await repo.getOrCreateSession(1, issue.iid, issue.title);
   await repo.updateSessionState(session.id, { permissionMode: 'default' });
   await worker.handleUserIntent(1, issue.iid, { type: 'PROMPT', comment: 'apply', username: developer.username, userId: developer.id });
   const decision = (await repo.getLatestApproval(session.id))!;
-  expect(decision, notes.join('\n')).toMatchObject({ status: 'PENDING' });
-  expect(client.runAnsibleJob).not.toHaveBeenCalled();
-  await worker.handleUserIntent(1, issue.iid, { type: 'APPROVE', username: developer.username, userId: developer.id });
-  expect(api.mergeMergeRequest).toHaveBeenCalledExactlyOnceWith(2, mr.iid, sha);
+  expect(ledger.mock.calls.map(([, tool]) => tool)).toEqual(['detent_merge_mr', 'jms_job']);
+  expect(decision, notes.join('\n')).toMatchObject({ toolName: 'jms_job', status: 'APPROVED', decidedBy: 'detent:auto', dispatchState: 'COMPLETED', gitlabNoteId: null });
+  expect(await repo.getLatestPendingApproval(session.id)).toBeNull();
+  expect(api.mergeMergeRequest).toHaveBeenCalledExactlyOnceWith(2, mr.iid, sha, expect.any(AbortSignal));
+  expect(client.runAnsibleJob).toHaveBeenCalledTimes(1);
   expect(api.awardIssueNoteEmoji).not.toHaveBeenCalled();
-  expect(notes[decision.gitlabNoteId! - 1]).toContain('✅ **已批准** · 由 @dev 确认');
   expect(rows).toMatchObject([{ approvalId: decision.id, commitSha: merged }]);
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
   expect(await repo.listActiveWorktrees(session.id)).toEqual([]);
 });
 
 it('keeps the named owner card pending for another Maintainer and for an owner with out-of-scope assets', async () => {
-  const { gitlab, repo, config, deliveryConfig, client, notes } = await deliveryFixture(['delivery::env-change']);
+  const { gitlab, repo, config, deliveryConfig, client, notes } = await deliveryFixture(['role::env-ops','env::prod']);
   const session = await repo.getOrCreateSession(1, issue.iid, issue.title);
   deliveryConfig.environments = { prod: { match: ['web01'], approverTier: 'prod', ownerRefs: ['group:team'] } };
   client.getAsset = async id => ({ id, name: id, address: 'host' });

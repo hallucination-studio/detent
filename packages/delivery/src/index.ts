@@ -3,14 +3,14 @@ import { createAgentRunner } from '@detent/claude-code-bridge';
 import { createNotifyExtension } from '@detent/notify';
 import { releaseSettings, resolveJumpServerSettings } from './hub-config.js';
 import {
-  createDecisionClient, createDetentApp, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities, loadHubUsers,
+  sourceKeyKind, createDecisionClient, createDetentApp, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities, loadHubUsers,
   type AppConfig, type DetentCapabilityPack, type DetentExtensions, type ReleaseGitLab,
 } from '@detent/core';
 import { createDeliveryTurnProfileResolver } from './agents/profiles.js';
 import { MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus, type DeliveryAuditRepository } from './db/audit.js';
 import { authSecrets, loadDeliveryConfig, redactDeliveryOutput, type DeliveryConfig } from './config.js';
 import { HttpJumpServerClient, type JobResultResponse, type JumpServerClient } from './jumpserver/client.js';
-import { createJumpServerCapability, createJumpServerTools, type DeliveryExecutionTracker } from './jumpserver/tools.js';
+import { matchesRollout, createJumpServerCapability, createJumpServerTools, type DeliveryExecutionTracker } from './jumpserver/tools.js';
 import { DeliveryJobPoller } from './jumpserver/job-poller.js';
 
 export { DeliveryJobPoller, createDeliveryTurnProfileResolver, MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus };
@@ -76,9 +76,12 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
   };
   const packs = new Map<string, DetentCapabilityPack>();
   for (const pack of [release, jumpserver, ...(extensions.capabilities ?? [])]) packs.set(pack.name.trim().toLowerCase(), pack);
-  const capabilities = [...packs.values()];
+  const releaseTools = new Set(['detent_list_tags', 'detent_create_release', 'detent_trigger_pipeline']);
+  const applyServerFloor = (pack: DetentCapabilityPack) => deliveryConfig.enableReleaseTools ? pack :
+    { ...pack, tools: pack.tools.filter(tool => !releaseTools.has(tool.name)) };
+  const capabilities = [...packs.values()].map(applyServerFloor);
   return createDetentApp(config, {
-    ...extensions, capabilities, decisionClient: decision,
+    ...extensions, tools: deliveryConfig.enableReleaseTools ? extensions.tools : extensions.tools?.filter(t => !releaseTools.has(t.name)), capabilities, decisionClient: decision,
     runner: extensions.runner ?? createAgentRunner(config),
     interaction: extensions.interaction ?? createNotifyExtension(),
     async resolveCapabilities(ctx) {
@@ -92,20 +95,34 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
               botUsername, client: httpClient(resolved.config) }));
         } else if (entry.type === 'gitlab-release') {
           const parsed = releaseSettings.safeParse(entry);
-          dynamic.push(entry.enabled === false || !parsed.success
+          dynamic.push(!deliveryConfig.enableReleaseTools || entry.enabled === false || !parsed.success
             ? { name, enabled: false, tools: [], setupHint: '请检查 Hub capabilities.json 中的 gitlab-release 配置（approver_tier 支持 standard 或 prod）' }
             : { ...createGitLabReleaseCapability({ gitlab: api, approverTier: parsed.data.approver_tier, blockFailedPipeline: parsed.data.block_failed_pipeline ?? deliveryConfig.blockFailedPipeline }),
               name, approverTier: parsed.data.approver_tier });
         }
       }
-      return [...dynamic, ...(await extensions.resolveCapabilities?.(ctx) ?? [])];
+      return [...dynamic, ...(await extensions.resolveCapabilities?.(ctx) ?? [])].map(applyServerFloor);
     },
     resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig, {
-      async canCloseIssue({ session }) {
+      async canCloseIssue({ session, repo }) {
         const rows = await tracker.listSessionExecutions?.(session.id);
+        const pending = rows?.find(row => row.callbackPending || ['UNCONFIRMED','RUNNING','PENDING'].includes(row.status));
+        if (pending) return { ok: false, reason: '交付执行或回调待确认：' + pending.status };
         const latest = rows?.at(-1);
         if (latest && latest.status !== 'SUCCESS')
           return { ok: false, reason: '最新交付执行记录状态为 ' + latest.status + '，未成功前禁止关闭工单' };
+        if (sourceKeyKind(session.sourceKey) === 'rollout') {
+          const deployment = rows?.filter(row => row.mrId).at(-1);
+          if (!deployment || deployment.status !== 'SUCCESS') return { ok: false, reason: '此环境尚无成功部署记录' };
+          const [approval, links] = await Promise.all([repo.getApproval(deployment.approvalId), repo.listSessionMergeRequests(session.id)]);
+          const input = approval?.toolInput;
+          const configMr = links.find(mr => mr.id === deployment.mrId && mr.mrState === 'merged');
+          if (approval?.sessionId !== session.id || approval.toolName !== 'jms_job' || approval.status !== 'APPROVED' || !input ||
+              !matchesRollout(session.sourceKey, input.environment, input.release) || !configMr ||
+              configMr.mergeCommitSha !== deployment.commitSha || input.commit_sha !== deployment.commitSha ||
+              input.target_project_id !== configMr.targetProjectId || input.mr_iid !== configMr.mrIid)
+            return { ok: false, reason: '作业验收记录与当前发布版本、环境或配置 MR 不一致' };
+        }
         return { ok: true };
       },
       hubDefaultBranch: config.gitlabHubDefaultBranch, resolveTurnProfile: extensions.resolveTurnProfile,
@@ -121,6 +138,7 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
           listPendingExecutions: tracker.listPendingExecutions.bind(tracker),
           acknowledgeCallback: tracker.acknowledgeCallback.bind(tracker),
           completeExecution: tracker.completeExecution.bind(tracker),
+          claimLogAttempt: tracker.claimLogAttempt?.bind(tracker), storeJobLog: tracker.storeJobLog?.bind(tracker),
         },
         report: ctx.report, intervalMs: deliveryConfig.deliveryJobPollIntervalMs,
         async resolveClient(row) {
@@ -146,7 +164,18 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
             `作业 ${row.playbookPath} @ ${row.commitSha}`,
             '请依据任务状态继续核验。以下为远端输出摘要：',
           ].join('\n')) + '\n' + scrub(result.outputSummary).slice(0, 2000);
-          await ctx.orchestrator.deliverSystemEvent(row.sessionId, 'jms-job:' + row.jumpserverJobId, message, { sender: 'jumpserver' });
+          const session = await ctx.repo.getSession(row.sessionId);
+          if (session?.status === 'DONE') {
+            await ctx.orchestrator.gateway.notify(ctx.gitlab, { eventId: 'jms-job:' + row.jumpserverJobId, category: 'notification',
+              target: 'resource', projectId: session.hubProjectId, issueIid: session.hubIssueIid,
+              projectPath: (await ctx.gitlab.getProject(session.hubProjectId)).path_with_namespace,
+              spec: { title: '交付作业终态', body: message } });
+            return;
+          }
+          if (!session) throw Error('未找到交付执行所属工单');
+          await ctx.repo.enqueueSessionInbox({ sessionId: session.id, eventId: 'jms-job:' + row.jumpserverJobId,
+            sourceKind: 'system', continuesTurn: true, senderUsername: 'jumpserver', content: message });
+          return () => ctx.orchestrator.wakeQueuedIssue(session);
         },
       });
       poller.start();
@@ -164,6 +193,5 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
       const extra = await extensions.renderStatusExtra?.(session);
       return [rows && formatDeliveryExecutionsStatus(rows), extra?.trim()].filter(Boolean).join('\n\n') || null;
     },
-    matchWebhookEvent: event => extensions.matchWebhookEvent?.(event) ?? null,
   });
 }

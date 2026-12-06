@@ -1,21 +1,18 @@
 import { escapeTableCell } from '../gitlab/note-streamer.js';
 import * as fs from 'node:fs/promises';
 import { z } from 'zod';
-import type { LiveMr } from '../gitlab/client.js';
-import { configuredSecrets, logError, redactGitUrl, workspacePathFilter } from '../gitlab/redact.js';
-import { recordMergedMr } from '../db/repository.js';
+import { createMrTools } from './mr-tools.js';
+import { createRelayTools } from './relay-tools.js';
+import { configuredSecrets, redactGitUrl, workspacePathFilter } from '../gitlab/redact.js';
 import { defineExtensionTool, type AnyDetentExtensionTool, type TurnProfile } from '../extensions.js';
 import type { SessionWorktreeRow } from '../types.js';
 import { EphemeralSandbox, git, type TurnSandbox } from './ephemeral-sandbox.js';
 
 const name = z.string().trim().min(1).max(255);
 const project = z.union([z.number().int().positive(), name]);
-export type OnMrCreated = (mr: Pick<LiveMr, 'target_project_id' | 'iid' | 'title'>,
-  speaker?: { id?: number; username?: string }) => Promise<void>;
 export function createWorkspaceTools(
   host: EphemeralSandbox, sandbox: TurnSandbox, sessionId: string, readonly = false,
-  { lockedWorktree, mr, canBotMergeMr, onMrCreated }: { lockedWorktree?: Pick<SessionWorktreeRow, 'directoryName' | 'branchName'>;
-    mr?: LiveMr; canBotMergeMr?: TurnProfile['canBotMergeMr']; onMrCreated?: OnMrCreated } = {},
+  { canBotMergeMr }: { canBotMergeMr?: TurnProfile['canBotMergeMr'] } = {},
 ): AnyDetentExtensionTool[] {
   const { gitlab, repo } = host;
   async function tree(name: string) {
@@ -25,29 +22,73 @@ export function createWorkspaceTools(
     if (!row) throw Error('Unknown active worktree');
     return row;
   }
-  async function pushGuard(t: SessionWorktreeRow) {
-    if (lockedWorktree) {
-      if (lockedWorktree.directoryName !== t.directoryName || lockedWorktree.branchName !== t.branchName ||
-          (mr && (mr.source_project_id !== t.targetProjectId || mr.source_branch !== t.branchName)))
-        return { ok: false as const, reason: 'Push is restricted to the MR worktree' };
-      if (mr) return { ok: true as const };
+  async function pushGuard(t: SessionWorktreeRow, role?: string) {
+    let forkSource = false;
+    if (role === 'mr-assist') {
+      const rows = await repo.listSessionMergeRequests(sessionId);
+      const bot = gitlab.getBotIdentity?.();
+      let permitted = false;
+      for (const row of rows.filter(row => row.mrState === 'opened' && row.sourceBranch === t.branchName)) {
+        const live = await gitlab.getMergeRequest?.(row.targetProjectId, row.mrIid);
+        if (live?.state === 'opened' && live.source_project_id === t.targetProjectId && live.source_branch === t.branchName &&
+            bot && await gitlab.hasApprovalPermission?.(t.targetProjectId, bot.id, 30)) {
+          permitted = true;
+          forkSource = live.source_project_id !== live.target_project_id;
+          break;
+        }
+      }
+      if (!permitted) return { ok: false as const, reason: 'MR 源分支或源仓 Developer 权限未核验' };
     }
-    if (t.branchName === t.baseBranch || t.branchName === (await gitlab.getProject(t.targetProjectId)).default_branch)
+    if (!forkSource && (t.branchName === t.baseBranch || t.branchName === (await gitlab.getProject(t.targetProjectId)).default_branch))
       return { ok: false as const, reason: '禁止直接推送到基线分支 ' + t.branchName + '，请先检出特性分支。' };
     return { ok: true as const };
   }
   const tools = [
     defineExtensionTool({
-      name: 'detent_list_projects', policy: 'readonly', description: '按关键词查找 Bot 可访问的 GitLab 项目。',
+      name: 'detent_list_projects', policy: 'readonly', description: '按仓库名或命名空间查找当前发言人与 Bot 均可读取的 GitLab 项目。',
       schema: { search: z.string().optional() },
-      execute: async ({ search }) => (await gitlab.listProjects(search)).map(({ id, path_with_namespace, default_branch, web_url }) =>
-        ({ id, path_with_namespace, default_branch, web_url })),
+      async execute({ search }) {
+        const visible = [];
+        const projects = await gitlab.listProjects(search);
+        for (let start = 0; start < projects.length; start += 8) {
+          const batch = projects.slice(start, start + 8);
+          const allowed = await Promise.all(batch.map(project => host.canReadProject(project.id)));
+          for (const [i, { id, path_with_namespace, default_branch, web_url }] of batch.entries())
+            if (allowed[i]) visible.push({ id, path_with_namespace, default_branch, web_url });
+        }
+        return visible;
+      },
     }),
     defineExtensionTool({
-      name: 'detent_checkout_worktree', askInManualMode: true, policy: 'readonly', description: '检出仓库并返回 projects/ 下的目录名。方案或只读阶段仅可检出已有远端分支（如 main）阅读代码；编码阶段可创建本地特性分支。',
-      schema: { project, branch_name: name, base_branch: name.optional() },
+      name: 'detent_read_hub_issue', policy: 'readonly', description: '读取当前 Hub 中被明确引用的工单正文、状态及近期公开评论。使用工单正文、评论或派单交接中给出的编号。变更须依当前工单授权。',
+      schema: { issue_iid: z.number().int().positive() },
+      async execute({ issue_iid }, ctx) {
+        const project = ctx.session.hubProjectId;
+        const speakers = ctx.speakerIds?.();
+        if (!speakers?.length || speakers.some(id => id === null)) throw Error('跨工单读取需要可核验的发言人');
+        await host.requireProjectRead(project);
+        if (!gitlab.getIssue || !gitlab.listIssueNotes) throw Error('Hub 工单读取接口不可用');
+        const [issue, notes] = await Promise.all([gitlab.getIssue(project, issue_iid), gitlab.listIssueNotes(project, issue_iid, 12)]);
+        const relative = workspacePathFilter(sandbox.workspaceRoot);
+        const secrets = configuredSecrets(host.config);
+        const clean = (text: string) => relative(redactGitUrl(text, secrets));
+        return { iid: issue.iid, title: clean(issue.title), state: issue.state, description: clean(issue.description ?? '').slice(0, 4000),
+          notes: notes.filter(note => !note.system && !note.internal).map(note => ({
+            id: note.id, author: note.author?.username, body: clean(note.body.split('<details>')[0]).slice(0, 1500),
+          })) };
+      },
+    }),
+    defineExtensionTool({
+      name: 'detent_checkout_worktree', askInManualMode: true, policy: 'readonly', description: '检出仓库并返回 projects/ 下的目录名。方案或只读阶段仅可检出已有远端分支（如 main）阅读代码；编码阶段传入新分支名及基线即可创建本地特性分支。include_revision 返回远端分支快照，尚未推送时 commitSha 为 null。',
+      schema: { project, branch_name: name, base_branch: name.optional(), include_revision: z.boolean().optional() },
       execute: i => host.serialize(async () => {
         const row = await host.checkout(sandbox, sessionId, i.project, i.branch_name, i.base_branch, readonly);
+        if (i.include_revision) {
+          if (!gitlab.getBranch) throw Error('无法取得远端分支快照');
+          const branch = await gitlab.getBranch(row.targetProjectId, row.branchName, host.signal);
+          if (!branch && readonly) throw Error('找不到只读检出的远端分支');
+          return { directoryName: row.directoryName, commitSha: branch?.commit.id ?? null, protected: branch?.protected ?? null };
+        }
         return row.directoryName;
       }),
     }),
@@ -57,7 +98,7 @@ export function createWorkspaceTools(
       execute: i => host.serialize(async () => {
         const t = await tree(i.directory_name);
         await host.checkpointTree(sandbox, t);
-        await repo.archiveWorktree(t.id);
+        await repo.archiveWorktree(t.id, sandbox.leaseOwner ?? null);
         await fs.rm(await host.projectDir(sandbox, t.directoryName), {
           recursive: true,
           force: true,
@@ -70,6 +111,7 @@ export function createWorkspaceTools(
       schema: { directory_name: name, mode: z.enum(['cherry-pick', 'merge', 'revert']), refs: z.array(name).min(1).max(50),
         message: z.string().max(4000).optional() },
       execute: ({ directory_name, mode, refs, message }, { signal }) => host.serialize(async () => {
+        if (mode === 'merge' && refs.length !== 1) throw Error('merge 只接受一个 ref');
         const t = await tree(directory_name);
         const dir = await host.projectDir(sandbox, t.directoryName);
         const local = (...args: string[]) => git(args, dir, sandbox.agentHome, '', undefined, signal);
@@ -112,7 +154,7 @@ export function createWorkspaceTools(
           return { ok: false, conflictedFiles: files.map(redact) };
         }
         const sha = (await local('rev-parse', 'HEAD')).trim();
-        await repo.updateWorktreeCheckpoint(t.id, sha, null);
+        await repo.updateWorktreeCheckpoint(t.id, sha, null, sandbox.leaseOwner ?? null);
         return { ok: true, headSha: sha };
       }),
     }),
@@ -125,26 +167,26 @@ export function createWorkspaceTools(
           ['推送分支', escapeTableCell('本地 ' + t.branchName + ' → 远端 ' + t.branchName)],
           ['提交说明', escapeTableCell(i.commit_message)]] };
       },
-      guard: async i => pushGuard(await tree(i.directory_name)),
-      execute: i => host.serialize(async () => {
+      guard: async (i, ctx) => pushGuard(await tree(i.directory_name), ctx.profileName),
+      execute: (i, ctx) => host.serialize(async () => {
         const t = await tree(i.directory_name);
-        const checked = await pushGuard(t);
+        const checked = await pushGuard(t, ctx.profileName);
         if (!checked.ok) throw Error(checked.reason);
         const dir = await host.projectDir(sandbox, t.directoryName);
-        if (lockedWorktree && (await git(['branch', '--show-current'], dir, sandbox.agentHome)).trim() !== t.branchName)
-          throw Error('Push is restricted to the MR source branch');
-        await git(['add', '-A', '--', '.'], dir, sandbox.agentHome);
-        if ((await git(['diff', '--cached', '--name-only'], dir, sandbox.agentHome)).trim() ||
+        const branch = (await host.local(sandbox, dir, ['symbolic-ref', '--short', 'HEAD'])).trim();
+        if (branch !== t.branchName) throw Error('当前工作树分支已变更，请重新检出登记分支');
+        await host.local(sandbox, dir, ['add', '-A', '--', '.']);
+        if ((await host.local(sandbox, dir, ['diff', '--cached', '--name-only'])).trim() ||
             await fs.stat(dir + '/.git/MERGE_HEAD').then(() => true, error => {
               if (error.code === 'ENOENT') return false;
               throw error;
             }))
-          await git(['commit', '-m', i.commit_message], dir, sandbox.agentHome);
-        const sha = (await git(['rev-parse', 'HEAD'], dir, sandbox.agentHome)).trim();
-        await host.remote(sandbox, dir, t.repoHttpUrl, ['push', t.repoHttpUrl, 'HEAD:refs/heads/' + t.branchName]);
-        await git(['update-ref', 'refs/remotes/origin/' + t.branchName, sha], dir, sandbox.agentHome);
+          await host.local(sandbox, dir, ['commit', '-m', i.commit_message]);
+        const sha = (await host.local(sandbox, dir, ['rev-parse', 'HEAD'])).trim();
+        await host.remote(sandbox, dir, t.repoHttpUrl, ['push', '--', t.repoHttpUrl, sha + ':refs/heads/' + t.branchName]);
+        await host.local(sandbox, dir, ['update-ref', 'refs/remotes/origin/' + t.branchName, sha]);
         sandbox.mrMergeParent = undefined;
-        await host.repo.updateWorktreeCheckpoint(t.id, sha, null);
+        await host.repo.updateWorktreeCheckpoint(t.id, sha, null, sandbox.leaseOwner ?? null);
         return sha;
       }),
     }),
@@ -182,7 +224,8 @@ export function createWorkspaceTools(
         const botId = gitlab.getBotIdentity?.()?.id;
         const relative = workspacePathFilter(sandbox.workspaceRoot);
         const assignee_ids = i.assignee_ids ?? (botId ? [botId] : undefined);
-        const created = await gitlab.createMergeRequest(p.id, { ...i, title: relative(i.title), description: relative(i.description), assignee_ids });
+        const issueBacklink = '<!-- detent-issue:' + qualified + ' -->';
+        const created = await gitlab.createMergeRequest(p.id, { ...i, title: relative(i.title), description: relative(i.description) + '\n\n' + issueBacklink, issueBacklink, assignee_ids });
         const tree = (await repo.listActiveWorktrees(sessionId)).find(
           (t) => t.targetProjectId === p.id && t.branchName === created.source_branch,
         );
@@ -199,83 +242,38 @@ export function createWorkspaceTools(
           targetBranch: created.target_branch,
           latestPipelineId: null,
           latestPipelineStatus: null,
-        });
-        let wakeWarning = '';
-        if (botId && assignee_ids?.includes(botId) && (created.assignees?.some(a => a.id === botId) ?? true)) {
-          try {
-            await onMrCreated?.({ ...created, target_project_id: p.id });
-          } catch (error) {
-            logError('mr-auto-wake', error, configuredSecrets(host.config));
-            wakeWarning = '（自动唤醒 MR 会话失败，请检查日志或手动触发）';
-          }
-        }
-        return { ...row, hint: '若下一步依赖此 MR 合并或关闭，请调用 detent_watch 登记监听。' + wakeWarning };
+        }, sandbox.leaseOwner ?? null);
+        return { ...row, hint: '若下一步依赖此 MR 合并或关闭，请调用 detent_watch 登记监听。' };
       }),
     }),
+    ...createMrTools(host, sandbox, sessionId, canBotMergeMr),
+    ...createRelayTools(host, sandbox),
     defineExtensionTool({
-      name: 'detent_merge_mr', policy: 'write', description: '按当前流程授权合并本工单的 MR，返回部署所需的完整合并 SHA。',
-      schema: { project, mr_iid: z.number().int().positive(), environment: z.string().trim().min(1).max(64).optional() },
-      async describeApproval(i) {
-        const [p, rows] = await Promise.all([gitlab.getProject(i.project), repo.listSessionMergeRequests(sessionId)]);
-        const row = rows.find(mr => mr.targetProjectId === p.id && mr.mrIid === i.mr_iid && mr.mrState === 'opened');
-        if (!row) throw Error('只能合并当前会话已登记且打开的 MR');
-        return { title: '合并代码变更', facts: [['合并请求', escapeTableCell(p.path_with_namespace + '!' + i.mr_iid)],
-          ['分支', escapeTableCell(row.sourceBranch + ' → ' + row.targetBranch)], ['标题', escapeTableCell(row.mrTitle)],
-          ...(i.environment ? [['环境', escapeTableCell(i.environment)] as const] : [])] };
-      },
-      async guard(input, ctx) {
-        const p = await gitlab.getProject(input.project);
-        return { ok: true, policy: p.id === ctx.session.hubProjectId || /^(prod|production)$/i.test(input.environment ?? '') ? 'manual' : undefined };
-      },
-      execute: i => host.serialize(async () => {
-        const { project, mr_iid, environment } = i;
-        const p = await gitlab.getProject(project);
-        const rows = await repo.listSessionMergeRequests(sessionId);
-        const mr = rows.find(row => row.targetProjectId === p.id && row.mrIid === mr_iid && row.mrState === 'opened');
-        if (!mr) throw Error('只能合并当前会话已登记且打开的 MR');
-        const bot = gitlab.getBotIdentity?.();
-        if (!canBotMergeMr || !bot || !gitlab.getMergeRequest || !gitlab.listMergeRequestDiffs || !gitlab.mergeMergeRequest || !gitlab.createIssueNote)
-          throw Error('当前流程未授权 Bot 自动合并 MR，请等待负责人人工合并');
-        const live = await gitlab.getMergeRequest(p.id, mr_iid);
-        if (live.state !== 'opened' || live.draft || live.has_conflicts || !live.sha) throw Error('MR 未打开、为草稿、有冲突或缺少提交 SHA');
-        if (live.head_pipeline?.status === 'failed') throw Error('MR 流水线失败，禁止合并');
-        if (['running', 'pending', 'created'].includes(live.head_pipeline?.status ?? '')) throw Error('请等待 MR 流水线完成');
-        const diffs = await gitlab.listMergeRequestDiffs(p.id, mr_iid);
-        if (live.changes_count && Number(live.changes_count) !== diffs.length) throw Error('无法核验完整的 MR 文件清单');
-        const checked = await canBotMergeMr({ mr, diffs, environment });
-        if (!checked.ok) throw Error(checked.reason);
-        const merged = await gitlab.mergeMergeRequest(p.id, mr_iid, live.sha);
-        const mergeCommitSha = merged.merge_commit_sha || merged.sha;
-        if (merged.state !== 'merged' || !mergeCommitSha) throw Error('GitLab 尚未确认合并结果');
-        await recordMergedMr(repo, mr, mergeCommitSha, bot.username, rows);
-        const s = (await repo.getSession(sessionId))!;
-        try {
-          await gitlab.createIssueNote(s.hubProjectId, s.hubIssueIid, `✅ @${bot.username} 已合并 [${mr.targetProjectPath}!${mr_iid}](<${mr.mrWebUrl}>) · \`${mergeCommitSha}\``);
-        } catch (error) { logError('merged-mr-note', error, configuredSecrets(host.config)); }
-        return { merged: true, mrIid: mr_iid, targetProjectPath: mr.targetProjectPath, mergeCommitSha, mergedBy: bot.username };
-      }),
-    }),
-    defineExtensionTool({
-      name: 'detent_get_pipeline_status', policy: 'readonly', description: '查询最新流水线与任务状态。MR 会话中的 ref_or_mr_iid 仅允许传当前 MR 的 IID 或源分支名。',
+      name: 'detent_get_pipeline_status', policy: 'readonly', description: '按源分支名或数字 MR IID 查询目标项目的最新流水线及任务。后续按流水线查询或监听时使用返回的 pipeline.id，读取任务日志用 jobs[].id。',
       schema: { project, ref_or_mr_iid: project },
       execute: async i => {
         const p = await gitlab.getProject(i.project);
-        if (mr && !(p.id === mr.target_project_id && i.ref_or_mr_iid === mr.iid) &&
-            !(p.id === mr.source_project_id && i.ref_or_mr_iid === mr.source_branch))
-          throw Error('Pipeline is outside this MR');
+        await host.requireProjectRead(p.id);
         const [pipeline] = await gitlab.listPipelines(p.id, i.ref_or_mr_iid);
+        if (pipeline?.project_id) await host.requireProjectRead(pipeline.project_id);
         return pipeline ? { pipeline, jobs: await gitlab.getPipelineJobs(pipeline.project_id ?? p.id, pipeline.id) } : null;
       },
     }),
     defineExtensionTool({
       name: 'detent_get_pipeline_job_log', policy: 'readonly', description: '读取指定项目中流水线任务的日志以定位失败原因。',
       schema: { project, job_id: z.number().int().positive() },
-      execute: async i => {
+      execute: async (i, ctx) => {
         const p = await gitlab.getProject(i.project);
-        return gitlab.getJobTrace(p.id, i.job_id, mr);
+        await host.requireProjectRead(p.id);
+        if (ctx.profileName === 'mr-assist') {
+          const [linked] = await repo.listSessionMergeRequests(sessionId);
+          const mr = linked && await gitlab.getMergeRequest?.(linked.targetProjectId, linked.mrIid);
+          if (!mr) throw Error('无法核验本工单的 MR 流水线');
+          return gitlab.getJobTrace(p.id, i.job_id, mr);
+        }
+        return gitlab.getJobTrace(p.id, i.job_id);
       },
     }),
   ];
-  if (lockedWorktree) return tools.filter(tool => ['detent_commit_and_push', 'detent_get_pipeline_status', 'detent_get_pipeline_job_log'].includes(tool.name));
   return readonly ? tools.filter(tool => tool.name !== 'detent_merge_mr') : tools;
 }

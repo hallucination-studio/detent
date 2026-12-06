@@ -341,7 +341,7 @@ it('retries unavailable Ansible logs over a fresh Bearer connection and caps a 6
 
 it('rejects an early WebSocket close and only retries on unavailable', async () => {
   const fixture = await wsFixture(socket => socket.write(serverFrame(8, '')));
-  await expect(fixture.client({ JUMPSERVER_JOB_TOKEN: 'test' }).getJobResult('job')).rejects.toThrow('closed before end');
+  await expect(fixture.client({ JUMPSERVER_JOB_TOKEN: 'test' }).getJobResult('job')).resolves.toMatchObject({ status: 'SUCCESS', outputSummary: expect.stringContaining('closed before end') });
   expect(fixture.upgrades).toHaveLength(1);
 });
 
@@ -351,7 +351,7 @@ it('aborts an upgraded WebSocket when the task log stalls', async () => {
     socket.on('end', () => { closed = true; socket.end(); });
   });
   await expect(fixture.client({ JUMPSERVER_JOB_TOKEN: 'test', JUMPSERVER_TIMEOUT_MS: '500' }).getJobResult('job'))
-    .rejects.toThrow(/timed out|timeout/i);
+    .resolves.toMatchObject({ status: 'SUCCESS', outputSummary: expect.stringContaining('日志读取失败') });
   await vi.waitFor(() => expect(closed).toBe(true));
   expect(fixture.upgrades).toHaveLength(1);
 });

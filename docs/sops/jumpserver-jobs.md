@@ -1,17 +1,17 @@
-# JumpServer Job Execution (`jms_job`) & Read-Only Audit (`delivery::audit`)
+# JumpServer Job Execution (`jms_job`) & Read-Only Audit (`role::audit`)
 
 ## 1. What It Provides
 
 The `jumpserver` capability pack bridges Detent's GitLab governance with live infrastructure via **JumpServer Bastion & Job Center**—split into two strictly separated tiers:
 
-- **Read-Only Inspection (`jms_list_nodes`, `jms_list_assets`, `jms_exec`, `delivery::audit`)**:
+- **Read-Only Inspection (`jms_list_nodes`, `jms_list_assets`, `jms_exec`, `role::audit`)**:
   - Discovers authorized hosts by node tree, labels, or search.
   - Runs batched read-only diagnostic commands (`commands[1..10]`) in one call using the authorized account for each asset.
   - A governed Issue can also submit temporary writes through jms_exec. Production writes require a human vote. The execution audit links the commands and assets to their approval.
-  - Validates batch and command format. **Jev System-One** assesses each command when enabled.
+  - Validates batch and command format. **Jev System-One** assesses each command when enabled. Successful read-only inspections record the session, environment, assets and timestamps in `delivery_inspections`.
 - **Governed Job Execution (`jms_job`, `jms_job_status`)**:
   - Executes either an **Ansible Playbook** (`playbook_path`) or a **Repository Command** (`command`, e.g., `helm upgrade --install`) checked out at the exact merged MR commit SHA (`commit_sha`).
-  - Runs **only after** a 5-layer guard passes and the authorized owner (or Bot for non-prod Bot-owned envs) reacts 👍 on the Job Approval Card.
+  - Runs after the execution guards and approval policy pass. In auto and turbo modes a non-production environment owned solely by the bot qualifies for a recorded automatic approval. Human-owned, mixed-owner and production environments require a human decision.
   - Uses **Direct-Execute (`handoff`)**: submits the JumpServer job immediately upon 👍 without launching the agent, tracks execution in MySQL `delivery_executions`, and automatically wakes the Issue once `DeliveryJobPoller` observes `SUCCESS` or `FAILED`.
 
 ---
@@ -34,22 +34,22 @@ sequenceDiagram
     Agent->>Guard: jms_job(environment, target_project_id, mr_iid, commit_sha, asset_ids, playbook_path | command)
     Guard->>GitLab: verifyMerge(): target project and IID match, state=merged, sha==merge_commit_sha, CI!=failed
     Guard->>JMS: resolveTargetAssets(): fetch live assets, check active, not blacklisted, match env rules
-    Guard-->>Orch: Guard OK -> renderApprovalCard() -> throw ColdHold
-    Orch->>MySQL: Persist PENDING approval + release Pod lease + rm -rf sandbox
-    Orch->>GitLab: Post Job Approval Card (target hosts, MR link, SHA, playbook/command, @owner)
-
-    alt Bot-Owned Non-Prod Env (owner = @detent-bot)
-        Orch->>GitLab: Bot awards 👍 on original card + writes "✅ Approved by @detent-bot"
-    else Human-Owned Env (e.g. prod owner = @sre-alice)
+    Guard-->>Orch: Report environment, asset and merge checks
+    alt Eligible bot-owned non-production environment
+        Orch->>MySQL: Record automatic approval in flight
+    else Human approval required
+        Orch->>MySQL: Persist pending approval and checkpoint
+        Orch->>GitLab: Post job card with target hosts, MR, SHA and approver
         actor Owner as Named Env Owner
         Owner->>GitLab: Clicks 👍 on original card
         GitLab->>Orch: Emoji Webhook -> Acquire Lease
     end
 
-    Orch->>Guard: Re-read Hub capabilities.json + Re-check approver + Re-run verifyMerge & resolveTargetAssets
-    Orch->>JMS: Direct-Execute (handoff, no agent turn): Submit Ansible/Helm job (is_periodic: false)
+    Orch->>Guard: Verify the approved MR and current asset scope again before dispatch
+    Orch->>MySQL: Reserve execution by approval ID
+    Orch->>JMS: Submit Ansible/Helm job (is_periodic: false)
     JMS-->>Orch: Return { jobId, jobUrl }
-    Orch->>MySQL: INSERT delivery_executions (status = RUNNING)
+    Orch->>MySQL: Record confirmed Job ID and status
     Orch->>GitLab: Post job link & transition session -> IDLE (release lease)
 
     loop Every DELIVERY_JOB_POLL_INTERVAL_MS (default 3000ms)
@@ -67,11 +67,11 @@ sequenceDiagram
 
 ### 2.2 Multi-Layer Security & Permission Decision Tree
 
-Every `jms_job` call passes these gates **twice**: once before posting the Approval Card, and a second time **live** when 👍 arrives (preventing stale-config or race-condition bypasses).
+The service checks job inputs before approval and again before submission. Human votes also require current project and environment permissions.
 
 ```mermaid
 flowchart TD
-    Vote(["👍 Received on jms_job Card"]) --> Reload["Reload Hub capabilities.json &\nAGENTS.md from default branch"]
+    Vote(["Human vote on jms_job card"]) --> Reload["Reload Hub capabilities.json &\nAGENTS.md from default branch"]
     Reload --> ToolAuth{"Tool still enabled\nin SOP & non-readonly?"}
     ToolAuth -->|"No"| DenyStale["Block (Stale Card)"]
     ToolAuth -->|"Yes"| ProdCheck{"Is env prod or\napprover_tier == prod?"}
@@ -83,9 +83,11 @@ flowchart TD
     InList -->|"No"| DenyNamed["Post Named Denial:\nRequires @owner1 / @owner2"]
     InList -->|"Yes"| AssetLive
 
-    OwnerRule -->|"Yes (Bot, non-prod)"| BotVerify{"Voter is Bot &\nvalidJobTargets()?"}
-    BotVerify -->|"No"| DenyVote["Reject Vote"]
-    BotVerify -->|"Yes"| AssetLive
+    OwnerRule -->|"Bot-only, manual card"| MemberCheck
+    Auto["Bot-only non-prod, automatic mode"] --> Budget{"Budget, speaker, tier and valid targets?"}
+    Budget -->|"Yes"| AssetLive
+    Budget -->|"Approval required"| Manual["Open a human approval card"]
+    Budget -->|"Invalid asset"| Refuse["Refuse the job"]
 
     OwnerRule -->|"No owner configured"| FallbackTier{"Non-prod standard env &\nvalidJobTargets()?"}
     FallbackTier -->|"Yes"| MemberCheck["Check standard project\nmember access level"]
@@ -94,11 +96,11 @@ flowchart TD
     ProdApprover --> AssetLive
 
     AssetLive["Live JumpServer Asset Verification\n1. All assets exist & isActive == true\n2. None match blocked_assets\n3. Every asset matches env.match rules"] --> MergeCheck["MR & Commit Binding\n1. GitLab confirms target project and IID\n2. MR state == merged\n3. commit_sha == merge_commit_sha\n4. Latest MR pipeline != failed"]
-    MergeCheck -->|"All Pass"| AccountPick["Account Precedence:\n1. SOP frontmatter account\n2. Hub default_account\n3. First active non-@ account\n(Ansible requires 1 shared account)"]
+    MergeCheck -->|"All Pass"| AccountPick["Account Precedence:\n1. role frontmatter account\n2. Hub default_account\n3. First active non-@ account\n(Ansible requires 1 shared account)"]
     AccountPick --> Execute["Submit JumpServer Job\n(is_periodic: false)"]
 ```
 
-### 2.3 Read-Only Audit (`delivery::audit`) & Command Safety Pipeline
+### 2.3 Read-Only Audit (`role::audit`) & Command Safety Pipeline
 
 ```mermaid
 flowchart LR
@@ -150,9 +152,9 @@ flowchart LR
     "blocked_assets": ["prod-db-primary", "10.0.0.10"],
     "block_failed_pipeline": true,
     "environments": {
-      "dev":  { "match": ["/DEFAULT/dev", "label:env:dev"], "approver_tier": "standard", "owner": "@detent-bot" },
-      "pre":  { "match": ["/DEFAULT/pre", "label:env:pre"], "approver_tier": "standard", "owner": "@detent-bot" },
-      "prod": { "match": ["/DEFAULT/prod", "label:env:prod"], "approver_tier": "prod", "owner": "@sre-lead" }
+      "dev":  { "match": ["/DEFAULT/dev", "label:env:dev"], "approver_tier": "standard", "owner": "bot" },
+      "pre":  { "match": ["/DEFAULT/pre", "label:env:pre"], "approver_tier": "standard", "owner": "bot" },
+      "prod": { "match": ["/DEFAULT/prod", "label:env:prod"], "approver_tier": "prod", "owner": "user:sre-lead" }
     }
   }
 }
@@ -191,3 +193,5 @@ WHERE session_id = ? AND approval_id = ?
 ```
 
 Bind SUCCESS or FAILED, the operator identity and evidence link in the summary, and the original session and approval IDs. Check that exactly one row changed. This reconciliation does not dispatch commands.
+
+An approved execution reserves its approval ID before submission. A transport failure after submission leaves the execution UNCONFIRMED for reconciliation. Pollers claim due rows by next_poll_at. A terminal job result is recorded even when the log endpoint is unavailable.

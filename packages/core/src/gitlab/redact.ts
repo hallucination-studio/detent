@@ -32,7 +32,7 @@ export function workspacePathFilter(workspaceRoot?: string): (text: string) => s
     const base = (turn ? root.slice(0, turn.index) : root).replace(/^\/private(?=\/(?:var|tmp)(?:\/|$))/, '');
     const escaped = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     return (/^\/(?:var|tmp)(?:\/|$)/.test(base) ? '(?:/private)?' : '') + escaped +
-      (turn ? sandboxPrefix : '');
+      (turn && base ? '(?:' + sandboxPrefix + ')?' : turn ? sandboxPrefix : '');
   });
   const prefix = new RegExp('(?:' + patterns.join('|') + ')' + boundary, 'g');
   return text => relative(text.replace(prefix, relativeName));

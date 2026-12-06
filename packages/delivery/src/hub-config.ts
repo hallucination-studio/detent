@@ -64,6 +64,6 @@ export function resolveJumpServerSettings(entry: HubCapabilityEntry, vault: Reco
     kokoHost: hub.koko_host ?? fallback.kokoHost, kokoPort: hub.koko_port ?? fallback.kokoPort,
     kokoHostKey: hub.koko_host_key ?? fallback.kokoHostKey,
     environments,
-    blockedAssets: hub.blocked_assets ?? fallback.blockedAssets, blockFailedPipeline: hub.block_failed_pipeline ?? fallback.blockFailedPipeline };
+    blockedAssets: [...new Set([...fallback.blockedAssets, ...(hub.blocked_assets ?? [])])], blockFailedPipeline: hub.block_failed_pipeline ?? fallback.blockFailedPipeline };
   return { config, defaultAccount: hub.default_account || undefined };
 }

@@ -1,3 +1,4 @@
+import { parseProjectRoleSourceKey } from '../orchestrator/source-key.js';
 import { posix } from 'node:path';
 import { z } from 'zod';
 import { escapeTableCell } from '../gitlab/note-streamer.js';
@@ -36,10 +37,16 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
       body: z.unknown().optional(), reason: z.string().max(500).optional() },
     async guard({ method, path, body }, ctx) {
       const { project, parts } = await gitlab.apiScope(method, path, body, actors(), !!ctx.approvalId, ctx.session.hubProjectId);
+      const binding = parseProjectRoleSourceKey(ctx.session.sourceKey);
+      if (ctx.profileName === 'branch-promote' && (method !== 'GET' || binding?.role !== 'branch-promote' || String(binding.project) !== String(project)))
+        return { ok: false, reason: '晋级工单仅可查询登记的来源仓库' };
       if (method === 'GET') return body === undefined ? { ok: true, policy: 'readonly' } : { ok: false, reason: 'GET 请求不能携带 body' };
       if (publicUrl && (method === 'POST' || method === 'PUT') && parts[0] === 'hooks' &&
         body && typeof body === 'object' && 'url' in body && body.url === publicUrl + '/webhooks/gitlab')
         return { ok: false, reason: '托管回调请在 body.url 填写 $detent_webhook，服务端会配置签名密钥与默认订阅。' };
+      if (parts[0] === 'merge_requests' && parts[2] === 'merge' || parts[0] === 'releases' ||
+          parts[0] === 'repository' && parts[1] === 'tags')
+        return { ok: false, reason: '合并与发版须使用受守卫的专用工具' };
       const hub = project === ctx.session.hubProjectId;
       if (project && writesProtectedFile(path, body, hub)) return { ok: false, reason: '禁止通过 GitLab API 直接写入治理文件或使用未校验的提交路径' };
       if (hub && parts[0] === 'issues' && Number(parts[1]) === ctx.session.hubIssueIid)

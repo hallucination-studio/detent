@@ -22,7 +22,7 @@ async function setup(profile: TurnProfile, projects: number[] = []) {
   const gitlab = {
     ...await bareProjects(root), createIssueNote: vi.fn<GitLabClient['createIssueNote']>().mockResolvedValue({ id: 7 }),
     updateIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn(), closeIssue: vi.fn(),
-    getIssue: vi.fn(), hasApprovalPermission: vi.fn(async () => true),
+    getIssue: vi.fn(), hasApprovalPermission: vi.fn<GitLabClient['hasApprovalPermission']>().mockResolvedValue(true),
   };
   for (const id of projects) {
     const p = await gitlab.getProject(id);
@@ -35,7 +35,7 @@ async function setup(profile: TurnProfile, projects: number[] = []) {
   const run = vi.fn<AgentRunner['run']>();
   const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns'), GITLAB_BASE_URL: 'https://git.example' });
   const pod = new SessionOrchestrator(config, repo, gitlab, { run }, {
-    resolveTurnProfile: () => ({ ...profile, enabledExtensionTools: [] }),
+    resolveTurnProfile: () => ({ ...profile, enabledExtensionTools: ['detent_close_issue'] }),
   });
   const turn = (permissionMode: 'plan' | 'default') => permissionMode === 'plan'
     ? pod.resumeSession(session.id, 'review', { permissionMode })
@@ -91,10 +91,10 @@ it('requires an approved plan, resolved approvals and merged MRs before scheduli
   await turn('plan');
   expect(await status()).toBe('WAITING_PLAN');
   expect(gitlab.closeIssue).not.toHaveBeenCalled();
-  run.mockImplementationOnce(async ({ gate }) => {
+  run.mockImplementationOnce(async ({ gate, session: current }) => {
     const pending = await repo.createApprovalRequest(session.id, 'TOOL_USE', 'detent_create_release', {});
     await expect(gate.invokeExtension(tool, input)).rejects.toThrow('尚有待审批项');
-    await repo.resolveApprovalRequest(pending.id, 'REJECTED', 'dev');
+    await repo.resolveApprovalRequest(pending.id, 'REJECTED', 'dev', '', { sessionId: current.id, owner: current.lockedByPod });
     const mr = await repo.upsertMergeRequest({
       sessionId: session.id, targetProjectId: 2, targetProjectPath: 'org/app', mrIid: 3, mrTitle: 'change',
       mrWebUrl: 'https://git/org/app/-/merge_requests/3', sourceBranch: 'change', targetBranch: 'main',
@@ -152,7 +152,8 @@ it('keeps the approved mode when a watch settles during the final note update', 
 });
 
 it('expires pending watches when the Issue is aborted, reset or closed', async () => {
-  const { pod, repo, session, run } = await setup({ closePolicy: 'manual' });
+  const { pod, repo, session, run, gitlab } = await setup({ closePolicy: 'manual' });
+  gitlab.getIssue.mockResolvedValue({ state: 'closed' });
   run.mockResolvedValue('重新规划');
   const actor = { userId: 4, username: 'owner' };
   for (const action of ['ABORT', 'RESET', 'close'] as const) {
@@ -265,4 +266,23 @@ it('preserves DONE when GitLab accepts the close but label synchronization fails
   await expect(turn('default')).rejects.toThrow('label sync failed');
   expect(await status()).toBe('DONE');
   expect(gitlab.closeIssue).toHaveBeenCalledExactlyOnceWith(1, 42);
+});
+
+it.each([true, false])('rechecks the human principal on an assigned audit callback (authorized=%s)', async authorized => {
+  const { repo, pod, gitlab, run, session, turn, status } = await setup({
+    name: 'audit', readonly: true, allowReadonlyClose: true, assignedToBot: true, closePolicy: 'auto',
+  });
+  run.mockResolvedValueOnce('Inspection in progress');
+  await turn('default');
+  gitlab.hasApprovalPermission.mockImplementation(async (_project, user) => user === 4 && authorized);
+  run.mockImplementationOnce(async ({ gate }) => {
+    expect(gate.extensionTools.has(tool)).toBe(true);
+    expect(await gate.preflight('Bash', { command: 'pwd' })).toMatchObject({ behavior: 'deny' });
+    await gate.invokeExtension(tool, input);
+    return 'Inspection complete';
+  });
+  await repo.enqueueSessionInbox({ sessionId: session.id, eventId: 'callback', sourceKind: 'system', continuesTurn: true, content: 'Inspection completed' });
+  await pod.wakeSession(session, 'inbox');
+  expect(await status()).toBe(authorized ? 'DONE' : 'WAITING_TOOL');
+  expect(gitlab.closeIssue).toHaveBeenCalledTimes(authorized ? 1 : 0);
 });

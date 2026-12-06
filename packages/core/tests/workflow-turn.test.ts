@@ -36,7 +36,6 @@ it('posts only redacted preflight guidance and preserves the stored permission m
   const sync = vi.spyOn(client, 'syncIssueStatusLabel').mockResolvedValue();
   const prepare = vi.spyOn(EphemeralSandbox.prototype, 'prepareTurnSandbox');
   const run = vi.fn();
-  const update = vi.spyOn(repo, 'updateSessionState');
   try {
     const orchestrator = new SessionOrchestrator(config, repo, client, { run }, {
       resolveTurnProfile: () => ({ blockedMessage: '请配置 https://oauth2:secret@git/group/app' }),
@@ -44,7 +43,6 @@ it('posts only redacted preflight guidance and preserves the stored permission m
     await orchestrator.resumeSession(session.id, 'continue', { permissionMode: 'default' });
     expect(note.mock.calls).toEqual([[1, 2, '请配置 https://oauth2:***@git/group/app\n\n> 💡 发送 `/help` 可随时查看当前工作区的能力与指令。']]);
     expect(sync.mock.calls).toEqual([[1, 2, 'IDLE']]);
-    expect(update.mock.calls).toEqual([[session.id, { status: 'IDLE' }]]);
     expect(await repo.getSession(session.id)).toMatchObject({
       status: 'IDLE', permissionMode: 'plan', agentSessionId: null, activeNoteId: null, lockedByPod: null,
     });
@@ -83,7 +81,7 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
     const runner = { async run({ gate, sandbox }: TurnInput) {
       expect([...gate.extensionTools.values()].map(tool => tool.name).sort()).toEqual([
         'base', 'detent_checkout_worktree', 'detent_close_worktree', 'detent_commit_and_push', 'detent_create_mr',
-        'detent_get_pipeline_job_log', 'detent_get_pipeline_status', 'detent_git_integrate', 'detent_list_projects', 'detent_merge_mr', 'inspect',
+        'detent_get_mr_diff', 'detent_get_pipeline_job_log', 'detent_get_pipeline_status', 'detent_git_integrate', 'detent_list_mr_discussions', 'detent_list_projects', 'detent_merge_mr', 'detent_ocr_review', 'detent_read_hub_issue', 'detent_reply_mr_discussion', 'detent_spawn_issue', 'detent_sync_branch', 'detent_update_mr', 'inspect',
       ]);
       const workspace = sandbox.workspaceRoot;
       expect(await readdir(path.join(workspace, 'skills/release'))).toEqual(['SKILL.md']);
@@ -93,12 +91,12 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
       expect(await readFile(path.join(workspace, '.claude/skills/second/resource.txt'), 'utf8')).toBe('additional skill resource');
       expect(await readFile(path.join(workspace, 'skills/release/SKILL.md'), 'utf8')).toBe('# Procedure');
       await symlink('.', path.join(workspace, 'alias'));
-      for (const file_path of ['AGENTS.md', 'CLAUDE.md', '.claude/skills/release/SKILL.md', '.claude/agents/reviewer.md', 'AGENT.md', 'events.json', 'capabilities.json', 'alias/CapAbilities.json', 'skills/release/SKILL.md', 'Agents/new.md', 'agent.MD', 'alias/Agents/new.md']) {
+      for (const file_path of ['AGENTS.md', 'CLAUDE.md', '.claude/skills/release/SKILL.md', '.claude/agents/reviewer.md', 'AGENT.md', 'notify.json', 'capabilities.json', 'alias/CapAbilities.json', 'skills/release/SKILL.md', 'Agents/new.md', 'agent.MD', 'alias/Agents/new.md']) {
         for (const action of ['Edit', 'Write'])
           expect(await gate.preflight(action, { file_path }), file_path).toMatchObject({ behavior: 'deny' });
         expect(await gate.preflight('Read', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
       }
-      for (const file_path of ['projects/app/AGENT.md', 'projects/app/workflows/ci.yml', 'projects/app/events.json', 'projects/app/capabilities.json'])
+      for (const file_path of ['projects/app/AGENT.md', 'projects/app/workflows/ci.yml', 'projects/app/notify.json', 'projects/app/capabilities.json'])
         expect(await gate.preflight('Write', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
       return 'verified';
     } };

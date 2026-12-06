@@ -52,17 +52,9 @@ Detent 分为三个工作区包。
 
 ---
 
-## V6 独立 MR 会话
+## Hub 工单与 MR 协作
 
-把打开的 MR 分配给 Bot 可持续处理评审与 CI。在评论中提及 `@bot`（实际 GitLab 用户名）可请求单次协助。Issue 创建的 MR 会自动分配给 Bot。每个 MR 独立维护 Agent 会话，向源分支推送修复，在原讨论串回复行内评审。合并后 MR 会话结束，并唤醒关联的 Hub Issue。
-
-Hub 默认分支的 `events.json` 按首条命中规则选择 `ignore`、`notify`、`run` 或 `semantic`。修改对后续事件即时生效。流水线失败可启动 MR 修复，部署失败可创建 Hub 告警 Issue。执行期间，`session_inbox` 保存新指示，Agent 通过 `PostToolUse` 在工具调用后读取，轮末到达的指示可接续下一轮。[策略示例](./examples/hub-workspace/events.json)
-
-| 配置项 | 默认值 | 作用 |
-| --- | --- | --- |
-| `MR_MAX_AUTO_FIX_ATTEMPTS` | 3 | 每个 MR 的失败流水线自动修复额度（0–10），命中规则可覆盖。 |
-| `WATCHDOG_INTERVAL_MS` | 30000 | Watchdog 扫描过期租约和待处理收件箱的基础间隔，带抖动。设为 0 关闭，启用时至少 15000 毫秒。 |
-| `WATCHDOG_MAX_RECOVERIES` | 1 | 中断轮次的恢复次数上限（0–5），成功轮次清零。 |
+已登记的 MR 事件回到来源工单。对外部独立 MR 指派或点名 Bot 后，分流层创建或复用 mr-assist Hub 工单，原讨论串保留技术反馈。角色通过 role:: 标签绑定到 Hub 默认分支的 .claude/agents/，分流规范见 skills/triage/SKILL.md。
 
 ## 系统架构概览
 
@@ -104,12 +96,12 @@ Detent。向我报告 Hub 链接、Bot 用户名和三行使用说明。全程�
 
 [安装 SOP](./INSTALL.md) · [Dockerfile](./Dockerfile) · [Compose 服务配置](./docker-compose.yml)
 
-安装后可直接在 Hub 新建 Issue，选择 `onboarding` 模板或添加 `agent::onboarding` 标签，填写项目或群组路径。Bot 需要在每个目标项目拥有 Maintainer 权限。服务端配置 `DETENT_PUBLIC_URL` 和 Webhook 密钥后可通过通用 GitLab API 配置托管回调，生产审批人确认后写入 Webhook。在工单或 Bot 受理的 MR 中发送 `/help` 可查看指令。[Hub 使用指南](./examples/hub-workspace/README.md) · [接入 Agent](./examples/hub-workspace/skills/onboarding/SKILL.md)
+安装后可直接在 Hub 新建 Issue，选择 `onboarding` 模板或添加 `role::onboarding` 标签，填写项目或群组路径。Bot 需要在每个目标项目拥有 Maintainer 权限。服务端配置 `DETENT_PUBLIC_URL` 和 Webhook 密钥后可通过通用 GitLab API 配置托管回调，生产审批人确认后写入 Webhook。在工单或 Bot 受理的 MR 中发送 `/help` 可查看指令。[Hub 使用指南](./examples/hub-workspace/README.md) · [接入 Agent](./examples/hub-workspace/skills/onboarding/SKILL.md)
 
 
 ### 自动配置
 
-使用 Node.js 20.12+ 运行 `npm run bootstrap` 可创建 Bot、初始化 Hub 的 `AGENTS.md` 与标签，并配置成员和 Webhook。先导出 `GITLAB_ADMIN_TOKEN` 以创建 Bot 及其 PAT，或导出已有的 `GITLAB_TOKEN`，该账号需有管理相关项目、成员和 Webhook 的权限。
+使用 Node.js 22.12+ 运行 `npm run bootstrap` 可创建 Bot、初始化 Hub 的 `AGENTS.md` 与标签，并配置成员和 Webhook。先导出 `GITLAB_ADMIN_TOKEN` 以创建 Bot 及其 PAT，或导出已有的 `GITLAB_TOKEN`，该账号需有管理相关项目、成员和 Webhook 的权限。
 
 ```bash
 GITLAB_BASE_URL=https://gitlab.example.com \
@@ -118,7 +110,7 @@ DETENT_TARGET_PROJECTS=apps/web,ops/ansible-infra DETENT_HUB_MEMBERS=dev:30,sre:
 npm run bootstrap -- --env-out .env
 ```
 
-默认 Hub 为 `ai/workspace-hub`，可通过 `DETENT_HUB_PROJECT` 指定其他路径，或用 `GITLAB_HUB_PROJECT_ID` 指定已有项目。脚本预置 Hub Agent、Skills、`AGENTS.md`、`events.json`、Issue 模板及状态与流程标签。重复运行时保留 Hub 中已有文件，并复用同一输出文件中的 PAT 和 Webhook 密钥。MySQL、模型服务和 JumpServer 参数可以通过环境变量传入，也可编辑生成的 `.env`（权限 0600）。构建后执行 `node --env-file=.env packages/delivery/dist/server.js` 即可加载配置并启动交付服务。手动配置步骤如下。
+默认 Hub 为 `ai/workspace-hub`，可通过 `DETENT_HUB_PROJECT` 指定其他路径，或用 `GITLAB_HUB_PROJECT_ID` 指定已有项目。脚本预置 Hub Agent、Skills、`AGENTS.md`、`skills/triage/SKILL.md`、Issue 模板及状态与流程标签。重复运行时保留 Hub 中已有文件，并复用同一输出文件中的 PAT 和 Webhook 密钥。MySQL、模型服务和 JumpServer 参数可以通过环境变量传入，也可编辑生成的 `.env`（权限 0600）。构建后执行 `node --env-file=.env packages/delivery/dist/server.js` 即可加载配置并启动交付服务。手动配置步骤如下。
 
 ### 1. 准备“工作区仓库（Workspace Hub Repo）”
 1. 在 GitLab CE v18.3.0 中创建一个专门用于承载研发会话的工作区仓库（例如 `ai/workspace-hub`），记录其 **Project ID**（填入环境变量 `GITLAB_HUB_PROJECT_ID`）。
@@ -195,7 +187,7 @@ Claude bridge 每轮通过 SDK 进程内 MCP 服务注册 Detent 工具。工具
 
 ## Webhook 队列
 
-Webhook 返回 `202` 表示事件已进入当前进程的内存队列。正常关闭会等待队列处理完毕，进程异常退出可能丢失尚未处理完的事件。
+Webhook 返回 `202` 表示可行动事件已幂等持久化。进程重启后由 Watchdog 重领到期工作。
 
 ## 质量门禁与 CI/CD（本地提交前检查 + OpenCodeReview + GitHub Actions / GitLab CI）
 
@@ -254,9 +246,9 @@ Webhook 返回 `202` 表示事件已进入当前进程的内存队列。正常�
 
 模型代理在父进程脱敏并认证请求，向上游发送 Messages 和 token 计数请求前，仅在配置 `AGENT_MODEL` 时覆盖请求中的模型名。
 
-在 Hub 的 `skills/<name>/SKILL.md` 中填写 name、description 和具体操作步骤。例如在 `skills/release/SKILL.md` 中约定使用 `rel-` 前缀，合并后下一张发版单即可采用新规范，无需改代码或重启 Pod。[发版 SOP 示例](./examples/hub-workspace/skills/release/SKILL.md)
+在 Hub 的 `skills/<name>/SKILL.md` 中填写 name、description 和具体操作步骤。例如在 `.claude/agents/release.md` 中约定使用 `rel-` 前缀，合并后下一张发版单即可采用新规范，无需改代码或重启 Pod。[发版 SOP 示例](./examples/hub-workspace/.claude/agents/release.md)
 
-预置的 `delivery::release` 使用默认启用的 `gitlab-release` 能力包，发版审批锁定目标项目、Tag 和完整 SHA。可通过 `DELIVERY_ENABLE_RELEASE_TOOLS=false` 关闭此包。`delivery::code` 使用基础工作区工具。可选的 `jumpserver` 能力包提供 `delivery::audit` 只读巡检和 `delivery::env-change` 环境变更所需的工具。选定流程缺少能力时，编排器会发出配置提示，并在调用 Agent 前回到 `IDLE`。
+预置的 `role::release` 使用默认启用的 `gitlab-release` 能力包，发版审批锁定目标项目、Tag 和完整 SHA。可通过 `DELIVERY_ENABLE_RELEASE_TOOLS=false` 关闭此包。`role::code-delivery` 使用基础工作区工具。可选的 `jumpserver` 能力包提供 `role::audit` 只读巡检和 `role::env-ops` 环境变更所需的工具。选定流程缺少能力时，编排器会发出配置提示，并在调用 Agent 前回到 `IDLE`。
 
 ### 项目结构
 ```text

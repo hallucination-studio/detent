@@ -21,17 +21,17 @@ function ticketFor(row: ApprovalRequestRow): InteractionTicket {
 
 export class InteractionGateway {
   private readonly secrets: string[];
-  private readonly accepted = new Map<string, () => void>();
+  private readonly openingNotifications = new Map<string, Promise<void>>();
   private readonly continuations = new Set<Promise<unknown>>();
   constructor(private config: AppConfig, private repo: DetentRepository, private bridge?: DetentInteractionExtension,
-    private inbound?: { gitlab: Partial<Pick<GitLabClient, 'getRepositoryFile'>> } |
-    { gitlab: Pick<GitLabClient, 'findHumanUser' | 'isBotUser'> & Partial<Pick<GitLabClient, 'getRepositoryFile'>>;
+    private inbound?: { gitlab: Partial<Pick<GitLabClient, 'getRepositoryFile' | 'getProject'>> } |
+    { gitlab: Pick<GitLabClient, 'findHumanUser' | 'isBotUser'> & Partial<Pick<GitLabClient, 'getRepositoryFile' | 'getProject'>>;
       sessionVote: (s: IssueSessionRow, intent: ParsedUserIntent, row: ApprovalRequestRow) => Promise<boolean> }) {
     this.secrets = configuredSecrets(config);
   }
 
   async drain() {
-    await Promise.allSettled([...this.continuations]);
+    await Promise.allSettled([...this.continuations, ...this.openingNotifications.values()]);
   }
 
   private emit(event: InteractionPayload) {
@@ -46,15 +46,14 @@ export class InteractionGateway {
 
   async openInteraction(s: IssueSessionRow, type: ApprovalType, tool: string, input: Record<string, unknown>, channel: Channel,
     describe: (approverHint?: string) => ApprovalCardSpec | Promise<ApprovalCardSpec>, options: {
-      workspaceRoot?: string; isProd?: boolean; remoteToolName?: string; profile?: TurnProfile; stream?: { noteId: number; streamer: NoteStreamer };
+      workspaceRoot?: string; notifyInBackground?: boolean; isProd?: boolean; remoteToolName?: string; remoteServerUrl?: string; profile?: TurnProfile; stream?: { noteId: number; streamer: NoteStreamer };
     } = {}) {
     const target = await options.profile?.resolveApproverHint?.({ projectId: s.hubProjectId, approvalType: type, toolName: tool, toolInput: input });
     const hint = typeof target === 'string' ? target : target?.hint;
     const isProd = options.isProd || (typeof target === 'object' && target.isProd);
-    const row = await this.repo.createApprovalRequest(s.id, type, tool, input, isProd, options.remoteToolName);
-    const ticket = ticketFor(row);
-    try {
-      await this.reportExpired(row.replacedIds, channel);
+    // Resolve network-backed card details before entering the cold waiting state.
+    // Even a preparation failure receives an expired audit record below.
+    const prepareCard = async () => {
       const description = await describe(hint);
       const profileRefs = typeof target === 'object' ? target.refs : undefined;
       let refs = type === 'ASK_USER' ? description.recipientRefs ?? profileRefs : profileRefs ?? description.recipientRefs;
@@ -67,41 +66,72 @@ export class InteractionGateway {
           return user ? ['user:' + user.id] : [];
         }))];
       }
-      const spec = this.cleanSpec({
+      return this.cleanSpec({
         ...description,
         approverHint: hint ?? description.approverHint,
         recipientRefs: refs,
-        actions: ticket.kind === 'ask_user' ? [{ action: 'answer', input: 'required' }]
+        actions: type === 'ASK_USER' ? [{ action: 'answer', input: 'required' }]
           : [{ action: 'approve' }, { action: 'reject', input: 'required' }],
       }, options.workspaceRoot);
+    };
+    const [prepared] = await Promise.allSettled([prepareCard()]);
+    const row = await this.repo.createApprovalRequest(s.id, type, tool, input, isProd, options.remoteToolName, options.remoteServerUrl, s.lockedByPod);
+    const ticket = ticketFor(row);
+    try {
+      await this.reportExpired(row.replacedIds, channel);
+      if (prepared.status === 'rejected') throw prepared.reason;
+      const spec = prepared.value;
       const body = renderInteraction(spec, ticket.kind, row.id);
       const noteId = options.stream ? options.stream.noteId : (await channel.createNote(body)).id;
       row.gitlabNoteId = noteId;
       if (options.stream) await options.stream.streamer.flush(body);
-      await this.repo.updateApprovalNoteId(row.id, noteId);
-      await this.emit({ type: 'interaction.opened', ticket, refKey: row.id, spec });
+      await this.repo.updateApprovalNoteId(row.id, noteId, s.lockedByPod);
+      if (this.bridge) {
+        const notify = async () => {
+          const ref = input.target_project_id ?? input.project ?? input.project_id ?? s.hubProjectId;
+          let projectPath: string | undefined;
+          const gitlab = this.inbound?.gitlab;
+          if (gitlab?.getProject) {
+            for (const project of new Set([ref, s.hubProjectId])) {
+              if (typeof project !== 'number' && typeof project !== 'string') continue;
+              try { projectPath = (await gitlab.getProject(project))?.path_with_namespace; }
+              catch (error) { logError('notification-project', error, this.secrets); }
+              if (projectPath) break;
+            }
+          }
+          await this.emit({ type: 'interaction.opened', ticket, refKey: row.id, spec, projectPath });
+        };
+        const task = notify().catch(error => { logError('interaction-notify', error, this.secrets); });
+        if (options.notifyInBackground) {
+          this.openingNotifications.set(row.id, task);
+          void task.finally(() => this.openingNotifications.delete(row.id));
+        } else await task;
+      }
       return row;
     } catch (error) {
-      await this.decide(row, { status: 'expired', source: 'Detent', actorUsername: 'detent', comment: '审批卡片发布失败' }, channel);
+      await this.decide(row, { status: 'expired', source: 'Detent', actorUsername: 'detent', comment: '审批卡片发布失败' }, channel, { sessionId: s.id, owner: s.lockedByPod });
       throw error;
     }
   }
 
   openPlan(s: IssueSessionRow, plan: string, channel: SessionChannel, noteId: number, streamer: NoteStreamer, workspaceRoot: string, profile?: TurnProfile) {
-    return this.openInteraction(s, 'PLAN', 'Plan', {}, channel, () => describePlan(plan), { stream: { noteId, streamer }, workspaceRoot, profile });
+    return this.openInteraction(s, 'PLAN', 'Plan', {}, channel, () => describePlan(plan), {
+      stream: { noteId, streamer }, workspaceRoot, profile, notifyInBackground: true,
+    });
   }
 
-  async decide(row: ApprovalRequestRow, resolution: InteractionResolution & { actorUsername: string }, channel: Channel) {
+  async decide(row: ApprovalRequestRow, resolution: InteractionResolution & { actorUsername: string }, channel: Channel,
+    vote?: { sessionId: string; owner: string | null; userId?: number }, onCommitted?: () => void) {
     const status = resolution.status === 'expired' ? 'EXPIRED' : resolution.status === 'rejected' ? 'REJECTED' : 'APPROVED';
     const comment = resolution.comment && renderNote(resolution.comment, this.secrets);
-    if (!await this.repo.resolveApprovalRequest(row.id, status, resolution.actorUsername, comment)) return false;
+    if (!await this.repo.resolveApprovalRequest(row.id, status, resolution.actorUsername, comment, vote)) return false;
+    onCommitted?.();
     await this.resolveInteraction(ticketFor(row), resolution, channel, row.gitlabNoteId);
-    this.accepted.get(row.id)?.();
     return true;
   }
 
   async expire(s: IssueSessionRow, channel: Channel, reason: string) {
-    await this.reportExpired(await this.repo.expirePendingApprovals(s.id, reason), channel);
+    await this.reportExpired(await this.repo.expirePendingApprovals(s.id, reason, s.lockedByPod), channel);
   }
 
   private async reportExpired(ids: string[], channel: Channel) {
@@ -130,6 +160,7 @@ export class InteractionGateway {
     } catch (error) {
       logError('interaction-note', error, this.secrets);
     }
+    await this.openingNotifications.get(ticket.approvalId);
     await this.emit({ type: 'interaction.resolved', ticket, refKey: ticket.approvalId, resolution });
   }
 
@@ -171,7 +202,7 @@ export class InteractionGateway {
       const intent: ParsedUserIntent = { type: action.action === 'reject' ? 'REJECT' : 'APPROVE', username: actor.username, userId: actor.id,
         comment: action.comment, source: action.source };
       const committed = new Promise<boolean>(resolve => {
-        this.accepted.set(key, () => resolve(true));
+        intent.onCommitted = () => resolve(true);
       });
       const task = sessionVote(session, intent, row).catch(error => {
         logError('interaction-continuation', error, this.secrets);
@@ -179,7 +210,7 @@ export class InteractionGateway {
       });
       this.continuations.add(task);
       void task.finally(() => this.continuations.delete(task));
-      const ok = await Promise.race([committed, task]).finally(() => this.accepted.delete(key));
+      const ok = await Promise.race([committed, task]);
       return ok ? { ok: true, message: '已处理' } : denied('无审批权限或审批单已失效');
     } catch (error) {
       return denied(logError('interaction-dispatch', error, this.secrets));

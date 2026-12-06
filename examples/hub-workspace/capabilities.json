@@ -7,7 +7,6 @@
       "access_key_secret": "$secret:JMS_AK_SECRET"
     },
     "default_account": "",
-    "blocked_assets": [],
     "block_failed_pipeline": true
   },
   "gitlab-release": {

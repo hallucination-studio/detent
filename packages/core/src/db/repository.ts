@@ -7,7 +7,6 @@ import type {
   ApprovalType,
   IssueSessionRow,
   NormalizedGitLabEvent,
-  SessionKind,
   SessionInboxRow,
   SessionMergeRequestRow,
   SessionMessageRow,
@@ -16,7 +15,15 @@ import type {
   SessionWorktreeRow,
 } from '../types.js';
 
-export type State = Partial<Pick<IssueSessionRow, 'status' | 'permissionMode' | 'approvalMode' | 'activeNoteId' | 'agentSessionId' | 'autoFixAttempts' | 'lastFailedPipelineId' | 'recoveryAttempts' | 'promotionBatch' | 'promotionDueAt'>>;
+export class LeaseLostError extends Error {
+  constructor() { super('Session lease expired or changed owner'); }
+}
+const fence = 'id=? AND locked_by_pod=? AND lock_expires_at>NOW(3)';
+function requireLease(result: ResultSetHeader) {
+  if (!result.affectedRows) throw new LeaseLostError();
+}
+
+export type State = Partial<Pick<IssueSessionRow, 'status' | 'permissionMode' | 'approvalMode' | 'activeNoteId' | 'agentSessionId' | 'recoveryAttempts' | 'continuationSpeakerIds' | 'handedBack'>>;
 export type Message = Omit<SessionMessageRow, 'sessionId' | 'id' | 'createdAt'>;
 export type NewRow<T> = Omit<T, 'id' | 'createdAt' | 'updatedAt'>;
 export type Worktree = NewRow<SessionWorktreeRow>;
@@ -31,15 +38,10 @@ export function recordMergedMr(repo: DetentRepository, mr: SessionMergeRequestRo
 }
 
 export type InboxInput = Pick<SessionInboxRow, 'sessionId' | 'eventId' | 'sourceKind' | 'content'> &
-  Partial<Pick<SessionInboxRow, 'senderUsername' | 'senderId' | 'discussionId'>>;
+  Partial<Pick<SessionInboxRow, 'senderUsername' | 'senderId' | 'discussionId' | 'continuesTurn'>>;
 export type ReopenNote = { eventId: string; senderId: number; senderUsername: string; content: string };
 // A watch UUID plus a GitLab delivery ID can exceed the 64-character deduplication key.
 const inboxKey = (id: string) => id.length > 64 ? createHash('sha256').update(id).digest('hex') : id;
-export function eventSourceKey(event: NormalizedGitLabEvent, label?: string) {
-  const key = `${event.kind}:${event.project.id}:${event.ref ?? ''}:${label ?? ''}`;
-  return key.length <= 255 ? key : createHash('sha256').update(key).digest('hex');
-}
-
 export type NewSessionWatch = Omit<SessionWatchRow, 'id' | 'status' | 'resultSummary' | 'createdAt' | 'resolvedAt'>;
 export interface WatchMatchResolution {
   watchId: string;
@@ -52,6 +54,21 @@ export type WatchResolutionOutcome =
 
 type CancelFilter = { watchId?: string; groupId?: string; all?: boolean };
 
+const mrActionStates = new Map([['merge', 'merged'], ['close', 'closed'], ['approval', 'approved']]);
+export const mrActionState = (state: string) => mrActionStates.get(state) ?? state;
+export function watchedStates(w: Pick<NewSessionWatch, 'watchKind' | 'targetStates'>) {
+  return w.watchKind === 'merge_request' ? w.targetStates.map(mrActionState) : w.targetStates;
+}
+
+// A single outstanding subscription has one wake-up even when a later turn restates the reason.
+export function existingSingleWatch(input: NewSessionWatch, pending: SessionWatchRow[]) {
+  if (input.groupId !== null) return;
+  const states = new Set(watchedStates(input));
+  return pending.find(w => w.groupId === null && w.status === 'PENDING' && w.sessionId === input.sessionId &&
+    w.watchKind === input.watchKind && w.targetProjectId === input.targetProjectId && w.resourceIid === input.resourceIid &&
+    w.refName === input.refName && new Set(watchedStates(w)).size === states.size && watchedStates(w).every(state => states.has(state)));
+}
+
 export function newWatchRows(inputs: NewSessionWatch[], pending: Map<string, number>): SessionWatchRow[] {
   const createdAt = new Date();
   return inputs.map(input => {
@@ -63,13 +80,12 @@ export function newWatchRows(inputs: NewSessionWatch[], pending: Map<string, num
 }
 
 // Apply matches to a locked snapshot. A sibling canceled by an earlier match cannot win again.
-export function settleWatchMatches(rows: SessionWatchRow[], matches: WatchMatchResolution[]) {
+export function settleWatchMatches(rows: SessionWatchRow[], matches: WatchMatchResolution[], now = new Date()) {
   const byId = new Map(rows.map(row => [row.id, row]));
   const outcomes: WatchResolutionOutcome[] = [];
   const inbox: InboxInput[] = [];
   const canceled: string[] = [];
   const resolved: SessionWatchRow[] = [];
-  const now = new Date();
   for (const { watchId, eventKey, resultSummary } of matches) {
     const watch = byId.get(watchId);
     if (watch?.status !== 'PENDING' || (watch.expiresAt && watch.expiresAt <= now)) continue;
@@ -91,7 +107,7 @@ export function settleWatchMatches(rows: SessionWatchRow[], matches: WatchMatchR
       canceled.push(peer.id);
     }
     const aggregate = groupId && watch.waitMode === 'all';
-    inbox.push({ sessionId, sourceKind: 'system', eventId: aggregate ? 'watch-group:' + groupId : `watch:${watchId}:${eventKey}`,
+    inbox.push({ sessionId, sourceKind: 'system', continuesTurn: true, eventId: aggregate ? 'watch-group:' + groupId : `watch:${watchId}:${eventKey}`,
       content: (aggregate ? group.filter(row => row.status === 'RESOLVED') : [watch])
         .map(row => row.reason + ' — ' + row.resultSummary).join('\n') });
     outcomes.push({ action: 'wake', sessionId, watch });
@@ -100,24 +116,16 @@ export function settleWatchMatches(rows: SessionWatchRow[], matches: WatchMatchR
 }
 
 export function watchTimeoutInbox(watch: SessionWatchRow): InboxInput {
-  return { sessionId: watch.sessionId, eventId: 'watch-timeout:' + watch.id, sourceKind: 'system',
+  return { sessionId: watch.sessionId, eventId: 'watch-timeout:' + watch.id, sourceKind: 'system', continuesTurn: true,
     content: `监听已超时 (${watch.watchKind} ${watch.targetProjectId}/${watch.resourceIid ?? watch.refName})：${watch.reason}。请决定继续等待、取消或向用户汇报。` };
 }
 
-export interface PushClaim { signal: AbortSignal; renew(): Promise<Date> }
-
 export interface DetentRepository {
-  receivePush(event: NormalizedGitLabEvent): Promise<boolean>;
-  listDuePushes(): Promise<{ event: NormalizedGitLabEvent; due: Date }[]>;
-  claimPush(id: string, until: Date, previous?: Date): Promise<boolean>;
-  finishPush(id: string, until: Date): Promise<void>;
-  hasPendingPush(id: string): Promise<boolean>;
-  deferPromotion(id: string, expected: Date | null, next: Date | null): Promise<boolean>;
-  completePromotionBatch(id: string, owner: string): Promise<boolean>;
-  listDuePromotions(): Promise<IssueSessionRow[]>;
-  enqueuePromotion(input: InboxInput, batch: NonNullable<IssueSessionRow['promotionBatch']>, seconds: number, claimUntil?: Date): Promise<'queued' | 'duplicate' | 'closed'>;
-  previousPromotionTip(sourceKey: string, target: string): Promise<{ iid: number; tip: string } | undefined>;
-  promotionCoverage(sourceKey: string, target: string, afterIid: number): Promise<Set<string>>;
+  receiveWebhook(event: NormalizedGitLabEvent, key: string, delayMs: number): Promise<void>;
+  listDueWebhookKeys(): Promise<string[]>;
+  claimWebhooks(key: string, owner: string): Promise<NormalizedGitLabEvent[]>;
+  renewWebhooks(owner: string): Promise<boolean>;
+  finishWebhooks(owner: string, ok: boolean): Promise<void>;
   createSessionWatches(inputs: NewSessionWatch[]): Promise<SessionWatchRow[]>;
   listSessionWatches(sessionId: string, onlyPending?: boolean): Promise<SessionWatchRow[]>;
   listProjectPendingWatches(projectId: number, kind?: WatchKind): Promise<SessionWatchRow[]>;
@@ -127,46 +135,49 @@ export interface DetentRepository {
   listDueWatches(limit?: number): Promise<SessionWatchRow[]>;
   advanceWatchCheck(id: string, nextCheckAt: Date): Promise<void>;
   expireOverdueWatches(limit?: number): Promise<SessionWatchRow[]>;
-  getOrCreateMrSession(project: number, iid: number, title: string): Promise<IssueSessionRow>;
-  getSessionByMr(project: number, iid: number): Promise<IssueSessionRow | null>;
-  getMrSessionByApprovalNote(project: number, note: number): Promise<IssueSessionRow | null>;
-  claimPipelineFailure(id: string, pipeline: number, max: number, content: string): Promise<'skip' | 'escalate' | 'run'>;
   markMergeRequestClosed(id: string): Promise<boolean>;
+  routeUserNote(input: InboxInput, noteId: number): Promise<ApprovalRequestRow | null>;
   enqueueSessionInbox(input: InboxInput): Promise<boolean>;
   reopenIssueSession(id: string, note?: ReopenNote): Promise<boolean>;
 
-  drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string, firstOnly?: boolean): Promise<SessionInboxRow[]>;
-  failRecovery(sessionId: string): Promise<void>;
+  drainSessionInbox(sessionId: string, owner: string, sourceKind?: string, firstOnly?: boolean): Promise<SessionInboxRow[]>;
+  consumeClaimedInbox(sessionId: string, owner: string): Promise<void>;
+  expireInbox(sessionId: string, owner: string): Promise<void>;
+  failRecovery(sessionId: string, owner: string | null): Promise<void>;
   listExpiredActiveSessions(limit?: number): Promise<IssueSessionRow[]>;
   listSessionsWithPendingInbox(limit?: number): Promise<IssueSessionRow[]>;
   requestStop(id: string, owner: string): Promise<void>;
   stopRequested(id: string, owner: string): Promise<boolean>;
   getLatestApproval(id: string): Promise<ApprovalRequestRow | null>;
   getOrCreateSession(project: number, iid: number, title: string, sourceKey?: string): Promise<IssueSessionRow>;
+  listSourceIssues(project: number): Promise<IssueSessionRow[]>;
+  bindSourceKey(id: string, owner: string, source: string): Promise<void>;
   findActiveIssueBySourceKey(sourceKey: string): Promise<IssueSessionRow | null>;
   getOrCreateActiveIssue(project: number, sourceKey: string, create: CreateIssue, eventId?: string): Promise<IssueSessionRow>;
   getSession(id: string): Promise<IssueSessionRow | null>;
   getSessionByIssue(project: number, iid: number): Promise<IssueSessionRow | null>;
-  updateSessionState(id: string, state: State): Promise<void>;
+  updateSessionState(id: string, state: State, owner: string | null): Promise<void>;
   acquireSessionLease(id: string, pod: string, ttl: number, expiredAt?: Date): Promise<boolean>;
   renewSessionLease(id: string, pod: string, ttl: number): Promise<boolean>;
   releaseSessionLease(id: string, pod: string): Promise<void>;
   releaseIfInboxEmpty(id: string, owner: string, sourceKind?: string): Promise<boolean>;
-  appendIncrementalMessages(id: string, messages: Message[]): Promise<void>;
+  appendIncrementalMessages(id: string, messages: Message[], owner: string | null, claimedIds?: number[]): Promise<void>;
   getSessionMessages(id: string, afterSeq?: number): Promise<SessionMessageRow[]>;
-  resetTranscript(id: string): Promise<void>;
+  resetTranscript(id: string, owner: string | null): Promise<void>;
   findWorktree(id: string, project: number, branch: string): Promise<SessionWorktreeRow | null>;
-  upsertWorktree(row: Worktree): Promise<SessionWorktreeRow>;
+  upsertWorktree(row: Worktree, owner: string | null): Promise<SessionWorktreeRow>;
   listActiveWorktrees(id: string): Promise<SessionWorktreeRow[]>;
-  updateWorktreeCheckpoint(id: string, sha: string, patch: string | null): Promise<void>;
-  archiveWorktree(id: string): Promise<void>;
-  upsertMergeRequest(row: MR, expectedInitialHead?: string): Promise<SessionMergeRequestRow>;
+  updateWorktreeCheckpoint(id: string, sha: string, patch: string | null, owner: string | null,
+    chunks?: AsyncIterable<{ part: 'bundle' | 'patch'; content: Buffer }>): Promise<void>;
+  getWorktreeChunk(id: string, part: 'bundle' | 'patch', seq: number): Promise<Buffer | undefined>;
+  archiveWorktree(id: string, owner: string | null): Promise<void>;
+  upsertMergeRequest(row: MR, owner?: string | null): Promise<SessionMergeRequestRow>;
   listSessionMergeRequests(id: string): Promise<SessionMergeRequestRow[]>;
   findMergeRequest(targetProjectId: number, mrIid: number): Promise<SessionMergeRequestRow[]>;
   markMergeRequestMerged(id: string, mergeCommitSha: string | null, mergedBy: string, worktreeId?: string | null, idleSessionId?: string): Promise<boolean>;
   findMergeRequestByBranch(project: number, branch: string): Promise<SessionMergeRequestRow[]>;
   updateMergeRequestPipeline(id: string, pipeline: number, status: string): Promise<boolean>;
-  recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: ApprovalMode): Promise<string>;
+  recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: ApprovalMode, owner: string | null, remoteServerUrl?: string): Promise<string>;
   createApprovalRequest(
     id: string,
     type: ApprovalType,
@@ -174,96 +185,69 @@ export interface DetentRepository {
     input: Record<string, unknown>,
     isProd?: boolean,
     remoteToolName?: string,
+    remoteServerUrl?: string,
+    owner?: string | null,
   ): Promise<ApprovalRequestRow & { replacedIds: string[] }>;
-  expirePendingApprovals(id: string, reason: string): Promise<string[]>;
-  updateApprovalNoteId(id: string, note: number): Promise<void>;
+  expirePendingApprovals(id: string, reason: string, owner: string | null): Promise<string[]>;
+  updateApprovalNoteId(id: string, note: number, owner: string | null): Promise<void>;
   getLatestPendingApproval(id: string): Promise<ApprovalRequestRow | null>;
   getApprovalByNoteId(id: string, note: number): Promise<ApprovalRequestRow | null>;
   getApproval(id: string): Promise<ApprovalRequestRow | null>;
+  hasInboxEvent(session: string, eventId: string): Promise<boolean>;
+  stagePlanningInput(input: InboxInput, owner: string, decision?: ApprovalRequestRow): Promise<boolean>;
+  getDispatch(sessionId: string): Promise<ApprovalRequestRow | null>;
+  transitionDispatch(card: ApprovalRequestRow, owner: string | null, from: 'QUEUED' | 'IN_FLIGHT',
+    to: 'IN_FLIGHT' | 'COMPLETED' | 'UNCONFIRMED'): Promise<void>;
   resolveApprovalRequest(
     id: string,
     status: Decision,
     user: string,
     comment?: string,
+    vote?: { sessionId: string; owner: string | null; userId?: number },
   ): Promise<boolean>;
 }
 
 const snake = (key: string) => key.replace(/[A-Z]/g, (c) => '_' + c.toLowerCase());
 const columns = (obj: object) =>
-  Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined).map(([k, v]) => [snake(k), v && (k === 'promotionBatch' || k === 'promotion') ? JSON.stringify(v) : v]));
+  Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined).map(([k, v]) => [snake(k), v]));
 export class MySqlDetentRepository implements DetentRepository {
   constructor(private pool: Pool, private defaultApprovalMode: ApprovalMode = 'auto') {}
-  receivePush(event: NormalizedGitLabEvent) {
-    const key = inboxKey(event.eventId);
-    return this.change(`INSERT IGNORE INTO session_inbox(event_id,push_key,push_source_key,source_kind,content,route_due_at)
-      VALUES(?,?,?,'push',?,NOW(3))`, [key, key, eventSourceKey(event, 'branch::promote'), JSON.stringify({ ...event, raw: {} })]);
+  async receiveWebhook(event: NormalizedGitLabEvent, key: string, delayMs: number) {
+    await this.pool.query(`INSERT INTO webhook_events(event_id,queue_key,payload,next_attempt_at)
+      VALUES(?,?,?,TIMESTAMPADD(MICROSECOND,?,NOW(3))) ON DUPLICATE KEY UPDATE event_id=webhook_events.event_id`,
+      [event.eventId, key, JSON.stringify(event), delayMs * 1000]);
   }
-  async listDuePushes() {
-    const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT content, route_due_at FROM session_inbox
-      WHERE route_due_at<=NOW(3) ORDER BY route_due_at LIMIT 50`);
-    return rows.map(row => ({ event: JSON.parse(row.content) as NormalizedGitLabEvent, due: row.route_due_at as Date }));
+  async listDueWebhookKeys() {
+    const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT h.queue_key FROM webhook_events h
+      WHERE ((h.status='PENDING' AND h.next_attempt_at<=NOW(3)) OR (h.status='PROCESSING' AND h.lease_until<=NOW(3)))
+        AND NOT EXISTS(SELECT 1 FROM webhook_events earlier WHERE earlier.queue_key=h.queue_key
+          AND earlier.arrival<h.arrival AND earlier.status IN ('PENDING','PROCESSING'))
+      ORDER BY (h.queue_key LIKE 'control/%') DESC,h.arrival LIMIT 100`);
+    return rows.map(row => String(row.queue_key));
   }
-  claimPush(id: string, until: Date, previous?: Date) {
-    const when = previous ? 'route_due_at=? AND route_due_at>NOW(3)' : 'route_due_at<=NOW(3)';
-    return this.change('UPDATE session_inbox SET route_due_at=? WHERE push_key=? AND ' + when, [until, inboxKey(id), ...(previous ? [previous] : [])]);
-  }
-  async finishPush(id: string, until: Date) {
-    await this.change(`UPDATE session_inbox SET route_due_at=NULL,content='',status='CONSUMED',consumed_at=NOW(3)
-      WHERE push_key=? AND route_due_at=? AND route_due_at>NOW(3) AND session_id IS NULL`, [inboxKey(id), until]);
-  }
-  async hasPendingPush(id: string) {
-    const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT 1 FROM session_inbox WHERE session_id=? AND status='PENDING' AND source_kind='push'
-      UNION ALL SELECT 1 FROM issue_sessions s JOIN session_inbox i ON i.push_source_key=s.source_key
-      WHERE s.id=? AND i.route_due_at IS NOT NULL LIMIT 1`, [id, id]);
-    return rows.length > 0;
-  }
-  deferPromotion(id: string, expected: Date | null, next: Date | null) {
-    return this.change('UPDATE issue_sessions SET promotion_due_at=? WHERE id=? AND promotion_due_at<=>?', [next, id, expected]);
-  }
-  completePromotionBatch(id: string, owner: string) {
-    return this.change(`UPDATE issue_sessions s SET status='DONE', promotion_due_at=NOW(3) WHERE id=? AND locked_by_pod=?
-      AND lock_expires_at>NOW(3) AND NOT EXISTS (SELECT 1 FROM session_inbox WHERE session_id=s.id AND status='PENDING')
-      AND NOT EXISTS (SELECT 1 FROM session_inbox WHERE push_source_key=s.source_key AND route_due_at IS NOT NULL)`, [id, owner]);
-  }
-  listDuePromotions() {
-    return this.rows<IssueSessionRow>('issue_sessions', "promotion_due_at<=NOW(3) AND (locked_by_pod IS NULL OR lock_expires_at<=NOW(3)) ORDER BY promotion_due_at LIMIT 50", []);
-  }
-  async previousPromotionTip(sourceKey: string, target: string) {
-    const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT hub_issue_iid AS iid, promotion_batch->>'$.lastTip' AS tip
-      FROM issue_sessions WHERE source_key=? AND status='DONE' AND promotion_batch->>'$.target'=? AND promotion_batch->>'$.lastTip' IS NOT NULL
-      ORDER BY hub_issue_iid DESC LIMIT 1`, [sourceKey, target]);
-    return rows[0] as { iid: number; tip: string } | undefined;
-  }
-  async promotionCoverage(sourceKey: string, target: string, afterIid: number) {
-    const [rows] = await this.pool.query<RowDataPacket[]>(`SELECT JSON_EXTRACT(m.promotion,'$.originals[*].sha') AS shas,
-      m.promotion->>'$.state.maintenanceSha' AS maintenance FROM issue_sessions s JOIN session_merge_requests m ON m.session_id=s.id
-      WHERE s.source_key=? AND s.hub_issue_iid>? AND m.target_branch=? AND m.promotion IS NOT NULL`, [sourceKey, afterIid, target]);
-    const covered = new Set<string>();
-    for (const row of rows) {
-      for (const sha of typeof row.shas === 'string' ? JSON.parse(row.shas) : row.shas) covered.add(sha);
-      if (row.maintenance) covered.add(row.maintenance);
-    }
-    return covered;
-  }
-  enqueuePromotion(input: InboxInput, batch: NonNullable<IssueSessionRow['promotionBatch']>, seconds: number, claimUntil?: Date) {
+  claimWebhooks(key: string, owner: string) {
     return this.transaction(async cx => {
-      const [s] = await this.rows<IssueSessionRow>('issue_sessions', 'id=? FOR UPDATE', [input.sessionId], cx);
-      if (s.status === 'DONE') return 'closed' as const;
-      const key = inboxKey(input.eventId);
-      const [linked] = await cx.query<ResultSetHeader>(`UPDATE IGNORE session_inbox SET session_id=?,route_due_at=NULL,content=?,sender_username=?,sender_id=?
-        WHERE push_key=? AND session_id IS NULL AND status='PENDING' ${claimUntil ? 'AND route_due_at=? AND route_due_at>NOW(3)' : ''}`,
-        [s.id, input.content, input.senderUsername ?? null, input.senderId ?? null, key, ...(claimUntil ? [claimUntil] : [])]);
-      if (!linked.affectedRows) {
-        if (claimUntil) throw Error('推送入箱租约已失效');
-        const [insert] = await cx.query<ResultSetHeader>('INSERT IGNORE INTO session_inbox SET ?', [columns({ ...input, eventId: key })]);
-        if (!insert.affectedRows) return 'duplicate' as const;
-      }
-      await cx.query(`UPDATE issue_sessions SET promotion_batch=COALESCE(promotion_batch,?),recovery_attempts=0,
-        promotion_due_at=LEAST(TIMESTAMPADD(SECOND,?,NOW(3)),TIMESTAMPADD(SECOND,?,
-          (SELECT MIN(created_at) FROM session_inbox WHERE session_id=? AND status='PENDING' AND source_kind='push'))) WHERE id=?`,
-        [JSON.stringify(batch), seconds, Math.min(seconds * 3, 300), s.id, s.id]);
-      return 'queued' as const;
+      const [rows] = await cx.query<RowDataPacket[]>(`SELECT event_id,payload,status,attempts,
+        CASE WHEN status='PROCESSING' THEN lease_until<=NOW(3) ELSE next_attempt_at<=NOW(3) END AS due
+        FROM webhook_events WHERE queue_key=? AND status IN ('PENDING','PROCESSING')
+        ORDER BY arrival LIMIT 32 FOR UPDATE`, [key]);
+      if (!rows[0]?.due) return [];
+      // Claim the arrivals collected during the first event's debounce window together.
+      const end = rows.findIndex(row => !row.due && (row.status !== 'PENDING' || row.attempts > 0));
+      const batch = end < 0 ? rows : rows.slice(0, end);
+      if (!batch.length) return [];
+      await cx.query(`UPDATE webhook_events SET status='PROCESSING',lease_owner=?,lease_until=TIMESTAMPADD(SECOND,60,NOW(3)),
+        attempts=attempts+1 WHERE event_id IN (?)`, [owner,batch.map(row => row.event_id)]);
+      return batch.map(row => typeof row.payload === 'string' ? JSON.parse(row.payload) as NormalizedGitLabEvent : row.payload as NormalizedGitLabEvent);
     });
+  }
+  renewWebhooks(owner: string) {
+    return this.change("UPDATE webhook_events SET lease_until=TIMESTAMPADD(SECOND,60,NOW(3)) WHERE lease_owner=? AND lease_until>NOW(3)", [owner]);
+  }
+  async finishWebhooks(owner: string, ok: boolean) {
+    await this.change(`UPDATE webhook_events SET status=IF(?, 'DONE', IF(attempts>=8,'FAILED','PENDING')),
+      next_attempt_at=TIMESTAMPADD(SECOND,LEAST(300,POW(2,attempts)),NOW(3)),lease_until=NULL,lease_owner=NULL
+      WHERE lease_owner=? AND lease_until>NOW(3)`, [ok, owner]);
   }
   async requestStop(id: string, owner: string) {
     await this.change('UPDATE issue_sessions SET stop_requested=TRUE WHERE id=? AND locked_by_pod=? AND lock_expires_at>NOW(3)', [
@@ -288,7 +272,7 @@ export class MySqlDetentRepository implements DetentRepository {
       (row) =>
         Object.fromEntries(
           Object.entries(row).map(([k, v]) => [k.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()),
-            typeof v === 'string' && (k === 'promotion_batch' || k === 'promotion') ? JSON.parse(v) : v]),
+            k === 'continuation_speaker_ids' && typeof v === 'string' ? JSON.parse(v) : v]),
         ) as T,
     );
   }
@@ -296,23 +280,30 @@ export class MySqlDetentRepository implements DetentRepository {
     const [result] = await this.pool.query<ResultSetHeader>(sql, args);
     return result.affectedRows > 0;
   }
-  private async createSession(kind: SessionKind, project: number, iid: number, title: string, sourceKey?: string, cx: Pool | PoolConnection = this.pool) {
+  private async createSession(project: number, iid: number, title: string, sourceKey?: string, cx: Pool | PoolConnection = this.pool) {
     await cx.query(
-      `INSERT INTO issue_sessions(id,session_kind,hub_project_id,hub_issue_iid,issue_title,status,permission_mode,approval_mode,source_key)
-       VALUES(?,?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE source_key=COALESCE(source_key,?)`,
-      [randomUUID(), kind, project, iid, title, 'CODING', 'default', this.defaultApprovalMode, sourceKey ?? null, sourceKey ?? null],
+      `INSERT INTO issue_sessions(id,hub_project_id,hub_issue_iid,issue_title,status,permission_mode,approval_mode,source_key)
+       VALUES(?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE source_key=COALESCE(source_key,?)`,
+      [randomUUID(), project, iid, title, 'CODING', 'default', this.defaultApprovalMode, sourceKey ?? null, sourceKey ?? null],
     );
-    return (await this.byResource(kind, project, iid, cx))!;
+    return (await this.byResource(project, iid, cx))!;
   }
-  private async byResource(kind: SessionKind, project: number, iid: number, cx: Pool | PoolConnection = this.pool): Promise<IssueSessionRow | null> {
-    return (await this.rows<IssueSessionRow>('issue_sessions', 'session_kind=? AND hub_project_id=? AND hub_issue_iid=?', [kind, project, iid], cx))[0] ?? null;
+  private async byResource(project: number, iid: number, cx: Pool | PoolConnection = this.pool): Promise<IssueSessionRow | null> {
+    return (await this.rows<IssueSessionRow>('issue_sessions', 'hub_project_id=? AND hub_issue_iid=?', [project, iid], cx))[0] ?? null;
   }
   getOrCreateSession(project: number, iid: number, title: string, sourceKey?: string) {
-    return this.createSession('issue', project, iid, title, sourceKey);
+    return this.createSession(project, iid, title, sourceKey);
+  }
+  listSourceIssues(project: number) {
+    return this.rows<IssueSessionRow>('issue_sessions', "source_key LIKE ? AND status<>'DONE' ORDER BY updated_at DESC LIMIT 100", [`project/${project}/%`]);
+  }
+  async bindSourceKey(id: string, owner: string, source: string) {
+    requireLease((await this.pool.query<ResultSetHeader>('UPDATE issue_sessions SET source_key=? WHERE ' + fence +
+      ' AND (source_key IS NULL OR source_key=?)', [source,id,owner,source]))[0]);
   }
   async findActiveIssueBySourceKey(sourceKey: string, cx: Pool | PoolConnection = this.pool) {
     return (await this.rows<IssueSessionRow>('issue_sessions',
-      "source_key=? AND session_kind='issue' AND status <> 'DONE' ORDER BY created_at DESC, hub_issue_iid DESC LIMIT 1", [sourceKey], cx))[0] ?? null;
+      "source_key=? AND status <> 'DONE' ORDER BY created_at DESC, hub_issue_iid DESC LIMIT 1", [sourceKey], cx))[0] ?? null;
   }
   async getOrCreateActiveIssue(project: number, sourceKey: string, create: CreateIssue, eventId?: string) {
     const seen = async (cx: Pool | PoolConnection) => eventId && (await this.rows<IssueSessionRow>('issue_sessions',
@@ -331,7 +322,7 @@ export class MySqlDetentRepository implements DetentRepository {
         const previous = eventId && (await this.rows<IssueSessionRow>('issue_sessions',
           'source_key=? ORDER BY hub_issue_iid DESC LIMIT 1', [sourceKey], cx))[0];
         const issue = await create(previous ? previous.hubIssueIid : undefined);
-        return await this.createSession('issue', project, issue.iid, issue.title, sourceKey, cx);
+        return await this.createSession(project, issue.iid, issue.title, sourceKey, cx);
       } finally {
         await cx.query('SELECT RELEASE_LOCK(?)', [key]);
       }
@@ -339,34 +330,8 @@ export class MySqlDetentRepository implements DetentRepository {
       cx.release();
     }
   }
-  getOrCreateMrSession(project: number, iid: number, title: string) {
-    return this.createSession('mr', project, iid, title);
-  }
   getSessionByIssue(project: number, iid: number) {
-    return this.byResource('issue', project, iid);
-  }
-  getSessionByMr(project: number, iid: number) {
-    return this.byResource('mr', project, iid);
-  }
-  async getMrSessionByApprovalNote(project: number, note: number) {
-    return (await this.rows<IssueSessionRow>('issue_sessions',
-      "session_kind='mr' AND hub_project_id=? AND id IN (SELECT session_id FROM approval_requests WHERE gitlab_note_id=? AND status='PENDING')",
-      [project, note]))[0] ?? null;
-  }
-  claimPipelineFailure(id: string, pipeline: number, max: number, content: string) {
-    return this.transaction(async cx => {
-      // Serialize the budget decision and the durable wakeup across webhook workers.
-      const [s] = await this.rows<IssueSessionRow>('issue_sessions', 'id=? FOR UPDATE', [id], cx);
-      if (s.status === 'DONE' || (s.lastFailedPipelineId ?? 0) >= pipeline) return 'skip' as const;
-      const run = s.autoFixAttempts < max;
-      await cx.query('UPDATE issue_sessions SET auto_fix_attempts=auto_fix_attempts+?, last_failed_pipeline_id=? WHERE id=?',
-        [run ? 1 : 0, pipeline, id]);
-      if (!run) return 'escalate' as const;
-      await cx.query('INSERT INTO session_inbox SET ?', [columns({
-        sessionId: id, eventId: 'pipeline/' + pipeline, sourceKind: 'pipeline', content,
-      })]);
-      return 'run' as const;
-    });
+    return this.byResource(project, iid);
   }
   markMergeRequestClosed(id: string) {
     return this.change("UPDATE session_merge_requests SET mr_state='closed' WHERE id=? AND mr_state='opened'", [id]);
@@ -382,8 +347,8 @@ export class MySqlDetentRepository implements DetentRepository {
     return new Set<string>(sessions.filter(s => s.status !== 'DONE').map(s => s.id));
   }
   private async insertWatchInbox(cx: PoolConnection, inbox: InboxInput[], activeSessions: Set<string>) {
-    const values = inbox.filter(i => activeSessions.has(i.sessionId)).map(i => [i.sessionId, inboxKey(i.eventId), i.sourceKind, i.content]);
-    if (values.length) await cx.query('INSERT IGNORE INTO session_inbox(session_id,event_id,source_kind,content) VALUES ?', [values]);
+    const values = inbox.filter(i => activeSessions.has(i.sessionId)).map(i => [i.sessionId, inboxKey(i.eventId), i.sourceKind, i.continuesTurn ?? false, i.content]);
+    if (values.length) await cx.query('INSERT IGNORE INTO session_inbox(session_id,event_id,source_kind,continues_turn,content) VALUES ?', [values]);
   }
   async createSessionWatches(inputs: NewSessionWatch[]) {
     if (!inputs.length) return [];
@@ -391,6 +356,11 @@ export class MySqlDetentRepository implements DetentRepository {
     return this.transaction(async cx => {
       const active = await this.lockWatchSessions(cx, ids);
       if (ids.some(id => !active.has(id))) throw Error('Cannot register watches on a closed session');
+      if (inputs.length === 1 && inputs[0].groupId === null) {
+        const pending = await this.watches("session_id=? AND status='PENDING' AND group_id IS NULL", [ids[0]], cx);
+        const existing = existingSingleWatch(inputs[0], pending);
+        if (existing) return [existing];
+      }
       const [counts] = await cx.query<RowDataPacket[]>(`SELECT session_id, COUNT(*) AS n FROM session_watches
         WHERE session_id IN (?) AND status='PENDING' GROUP BY session_id`, [ids]);
       const rows = newWatchRows(inputs, new Map(counts.map(row => [row.session_id, Number(row.n)])));
@@ -418,7 +388,8 @@ export class MySqlDetentRepository implements DetentRepository {
       const groups = targets.map(w => w.group_id).filter(Boolean);
       const rows = await this.watches('(id IN (?)' + (groups.length ? ' OR group_id IN (?)' : '') +
         ') ORDER BY created_at,id FOR UPDATE', groups.length ? [ids, groups] : [ids], cx);
-      const { outcomes, inbox, canceled, resolved } = settleWatchMatches(rows, matches);
+      const [clock] = await cx.query<RowDataPacket[]>('SELECT NOW(3) AS current_time_utc');
+      const { outcomes, inbox, canceled, resolved } = settleWatchMatches(rows, matches, clock[0].current_time_utc);
       if (resolved.length) {
         const cases = resolved.map(() => 'WHEN ? THEN ?').join(' ');
         await cx.query(`UPDATE session_watches SET status='RESOLVED',resolved_at=?,result_summary=CASE id ${cases} END
@@ -465,19 +436,31 @@ export class MySqlDetentRepository implements DetentRepository {
       return rows;
     });
   }
-  async enqueueSessionInbox(input: InboxInput) {
-    const [result] = await this.pool.query<ResultSetHeader>(
-      `INSERT IGNORE INTO session_inbox (session_id, event_id, source_kind, sender_username, sender_id, discussion_id, content)
-       SELECT id, ?, ?, ?, ?, ?, ? FROM issue_sessions WHERE id=? AND status <> 'DONE' FOR SHARE`,
-      [inboxKey(input.eventId), input.sourceKind, input.senderUsername ?? null, input.senderId ?? null, input.discussionId ?? null, input.content, input.sessionId]);
+  // Classify a GitLab comment against the same locked session row used to publish questions.
+  routeUserNote(input: InboxInput, noteId: number) {
+    return this.transaction(async cx => {
+      const [sessions] = await cx.query<RowDataPacket[]>('SELECT status FROM issue_sessions WHERE id=? FOR UPDATE', [input.sessionId]);
+      if (sessions[0]?.status === 'WAITING_TOOL') {
+        const card = await this.approval("session_id=? AND approval_type='ASK_USER' AND status='PENDING' LIMIT 1", [input.sessionId], cx);
+        if (card && ((card.gitlabNoteId === null || card.gitlabNoteId === undefined) || card.gitlabNoteId < noteId)) return card;
+      }
+      await this.enqueueSessionInbox(input, cx);
+      return null;
+    });
+  }
+  async enqueueSessionInbox(input: InboxInput, cx: Pool | PoolConnection = this.pool) {
+    const [result] = await cx.query<ResultSetHeader>(
+      `INSERT IGNORE INTO session_inbox (session_id, event_id, source_kind, continues_turn, sender_username, sender_id, discussion_id, content)
+       SELECT id, ?, ?, ?, ?, ?, ?, ? FROM issue_sessions WHERE id=? AND status <> 'DONE' FOR SHARE`,
+      [inboxKey(input.eventId), input.sourceKind, input.continuesTurn ?? false, input.senderUsername ?? null, input.senderId ?? null, input.discussionId ?? null, input.content, input.sessionId]);
     return result.affectedRows > 0;
   }
   reopenIssueSession(id: string, note?: ReopenNote) {
-    const reopen = "UPDATE issue_sessions SET status='IDLE', permission_mode='default', recovery_attempts=0 WHERE id=? AND session_kind='issue' AND status='DONE'";
+    const reopen = "UPDATE issue_sessions SET status='IDLE', permission_mode='default', recovery_attempts=0 WHERE id=? AND status='DONE'";
     if (!note) return this.change(reopen, [id]);
     return this.transaction(async cx => {
       // Another webhook may have reopened the Issue since the live check. Keep its current state and still accept the note.
-      const [sessions] = await cx.query<RowDataPacket[]>("SELECT id FROM issue_sessions WHERE id=? AND session_kind='issue' FOR UPDATE", [id]);
+      const [sessions] = await cx.query<RowDataPacket[]>("SELECT id FROM issue_sessions WHERE id=? FOR UPDATE", [id]);
       if (!sessions.length) return false;
       const [insert] = await cx.query<ResultSetHeader>('INSERT IGNORE INTO session_inbox SET ?', [
         columns({ ...note, eventId: inboxKey(note.eventId), sessionId: id, sourceKind: 'note' }),
@@ -487,55 +470,87 @@ export class MySqlDetentRepository implements DetentRepository {
       return true;
     });
   }
-  drainSessionInbox(sessionId: string, owner?: string, sourceKind?: string, firstOnly?: boolean) {
+  drainSessionInbox(sessionId: string, owner: string, sourceKind?: string, firstOnly?: boolean) {
     return this.transaction(async cx => {
-      const ownerCheck = owner ? ' AND EXISTS (SELECT 1 FROM issue_sessions WHERE id=? AND locked_by_pod=? AND lock_expires_at>NOW(3))' : '';
+      await this.lockLease(cx, sessionId, owner);
       const items = await this.rows<SessionInboxRow>('session_inbox',
-        "session_id=? AND status='PENDING'" + (sourceKind ? ' AND source_kind=?' : '') + ownerCheck + ' ORDER BY id ASC' + (firstOnly ? ' LIMIT 1' : '') + ' FOR UPDATE',
-        [sessionId, ...(sourceKind ? [sourceKind] : []), ...(owner ? [sessionId, owner] : [])], cx);
-      if (items.length) await cx.query("UPDATE session_inbox SET status='CONSUMED', consumed_at=NOW(3) WHERE id IN (?)",
-        [items.map(item => item.id)]);
+        "session_id=? AND status='PENDING'" + (sourceKind ? ' AND source_kind=?' : '') + ' ORDER BY id ASC' + (firstOnly ? ' LIMIT 1' : '') + ' FOR UPDATE',
+        [sessionId, ...(sourceKind ? [sourceKind] : [])], cx);
+      if (items.length) await cx.query("UPDATE session_inbox SET status='CLAIMED', claimed_by=? WHERE id IN (?)",
+        [owner, items.map(item => item.id)]);
       return items;
     });
   }
-  failRecovery(sessionId: string) {
+  private async lockLease(cx: PoolConnection, id: string, owner: string | null) {
+    const [rows] = await cx.query<RowDataPacket[]>('SELECT last_message_seq FROM issue_sessions WHERE ' + fence + ' FOR UPDATE', [id, owner]);
+    if (!rows.length) throw new LeaseLostError();
+    return Number(rows[0].last_message_seq);
+  }
+  private async consumeClaims(cx: PoolConnection, id: string, owner: string | null) {
+    await cx.query("UPDATE session_inbox SET status='CONSUMED',consumed_at=NOW(3),claimed_by=NULL WHERE session_id=? AND status='CLAIMED' AND claimed_by=?", [id, owner]);
+  }
+  consumeClaimedInbox(id: string, owner: string) {
     return this.transaction(async cx => {
+      await this.lockLease(cx, id, owner);
+      await this.consumeClaims(cx, id, owner);
+    });
+  }
+  expireInbox(id: string, owner: string) {
+    return this.transaction(async cx => {
+      await this.lockLease(cx, id, owner);
+      await cx.query("UPDATE session_inbox SET status='EXPIRED',claimed_by=NULL WHERE session_id=? AND status IN ('PENDING','CLAIMED')", [id]);
+      await cx.query(`UPDATE approval_requests SET status=IF(dispatch_state='QUEUED','EXPIRED',status),
+        dispatch_state=IF(dispatch_state='QUEUED',NULL,'UNCONFIRMED') WHERE session_id=? AND dispatch_state IN ('QUEUED','IN_FLIGHT')`, [id]);
+    });
+  }
+  failRecovery(sessionId: string, owner: string | null) {
+    return this.transaction(async cx => {
+      await this.lockLease(cx, sessionId, owner);
       await cx.query("UPDATE issue_sessions SET status='FAILED' WHERE id=?", [sessionId]);
-      await cx.query("UPDATE session_inbox SET status='EXPIRED' WHERE session_id=? AND status='PENDING'", [sessionId]);
+      await cx.query("UPDATE session_inbox SET status='EXPIRED',claimed_by=NULL WHERE session_id=? AND status IN ('PENDING','CLAIMED')", [sessionId]);
     });
   }
   listExpiredActiveSessions(limit = 50) {
     return this.rows<IssueSessionRow>('issue_sessions',
-      "promotion_due_at IS NULL AND status IN ('PLANNING','CODING') AND lock_expires_at IS NOT NULL AND lock_expires_at <= NOW(3) ORDER BY lock_expires_at LIMIT ?", [limit]);
+      "status IN ('PLANNING','CODING') AND lock_expires_at IS NOT NULL AND lock_expires_at <= NOW(3) ORDER BY lock_expires_at LIMIT ?", [limit]);
   }
   listSessionsWithPendingInbox(limit = 50) {
     return this.rows<IssueSessionRow>('issue_sessions s',
-      `promotion_due_at IS NULL AND (locked_by_pod IS NULL OR lock_expires_at <= NOW(3)) AND status NOT IN ('WAITING_PLAN','DONE')
-       AND (status <> 'WAITING_TOOL' OR (session_kind='issue' AND EXISTS (SELECT 1 FROM approval_requests a
-         WHERE a.session_id=s.id AND a.status='PENDING' AND a.approval_type='ASK_USER')))
-       AND EXISTS (SELECT 1 FROM session_inbox i WHERE i.session_id=s.id AND i.status='PENDING'
-         AND (s.status <> 'WAITING_TOOL' OR i.source_kind='note')) ORDER BY updated_at LIMIT ?`, [limit]);
+      `(locked_by_pod IS NULL OR lock_expires_at <= NOW(3)) AND status <> 'DONE'
+       AND NOT EXISTS (SELECT 1 FROM approval_requests a WHERE a.session_id=s.id AND a.dispatch_state='UNCONFIRMED')
+       AND (EXISTS (SELECT 1 FROM approval_requests a WHERE a.session_id=s.id AND a.dispatch_state IN ('QUEUED','IN_FLIGHT'))
+         OR (s.status IN ('WAITING_PLAN','WAITING_TOOL') AND EXISTS (SELECT 1 FROM approval_requests a
+             WHERE a.session_id=s.id AND a.status='PENDING' AND a.gitlab_note_id IS NULL))
+         OR (s.status NOT IN ('WAITING_PLAN','WAITING_TOOL') AND (s.locked_by_pod IS NULL OR s.status NOT IN ('PLANNING','CODING')) AND EXISTS (SELECT 1 FROM session_inbox i
+           WHERE i.session_id=s.id AND i.status IN ('PENDING','CLAIMED')))) ORDER BY updated_at LIMIT ?`, [limit]);
   }
   async getSession(id: string) {
-    return (await this.rows<IssueSessionRow>('issue_sessions', 'id=?', [id]))[0] ?? null;
+    return (await this.rows<IssueSessionRow>('issue_sessions', 'id=? AND hub_issue_iid IS NOT NULL', [id]))[0] ?? null;
   }
-  async updateSessionState(id: string, state: State) {
-    if (state.status === 'DONE') {
-      // An event committed just before closure can still be waiting for the session lease.
-      await this.transaction(async cx => {
-        await cx.query('UPDATE issue_sessions SET ? WHERE id=?', [columns(state), id]);
-        await cx.query("UPDATE session_inbox SET status='EXPIRED' WHERE session_id=? AND status='PENDING'", [id]);
-      });
+  async updateSessionState(id: string, state: State, owner: string | null) {
+    const sql = 'UPDATE issue_sessions SET ? WHERE ' + fence;
+    const fields = columns(state);
+    if (state.continuationSpeakerIds) fields.continuation_speaker_ids = JSON.stringify(state.continuationSpeakerIds);
+    const args = [fields, id, owner];
+    if (state.status !== 'DONE') {
+      requireLease((await this.pool.query<ResultSetHeader>(sql, args))[0]);
       return;
     }
-    await this.change('UPDATE issue_sessions SET ? WHERE id=?', [columns(state), id]);
+    await this.transaction(async cx => {
+      requireLease((await cx.query<ResultSetHeader>(sql, args))[0]);
+      await cx.query("UPDATE session_inbox SET status='EXPIRED',claimed_by=NULL WHERE session_id=? AND status IN ('PENDING','CLAIMED')", [id]);
+    });
   }
   acquireSessionLease(id: string, pod: string, ttl: number, expiredAt?: Date) {
-    return this.change(
-      'UPDATE issue_sessions SET stop_requested=IF(locked_by_pod<=>?,stop_requested,FALSE),locked_by_pod=?,lock_expires_at=TIMESTAMPADD(SECOND,?,NOW(3)) WHERE id=? AND (locked_by_pod IS NULL OR locked_by_pod=? OR lock_expires_at<=NOW(3))' +
-        (expiredAt ? " AND lock_expires_at=? AND status IN ('PLANNING','CODING')" : ''),
-      [pod, pod, ttl, id, pod, ...(expiredAt ? [expiredAt] : [])],
-    );
+    return this.transaction(async cx => {
+      const [result] = await cx.query<ResultSetHeader>(
+        'UPDATE issue_sessions SET stop_requested=IF(locked_by_pod<=>?,stop_requested,FALSE),locked_by_pod=?,lock_expires_at=TIMESTAMPADD(SECOND,?,NOW(3)) WHERE id=? AND (locked_by_pod IS NULL OR locked_by_pod=? OR lock_expires_at<=NOW(3))' +
+          (expiredAt ? " AND lock_expires_at=? AND status IN ('PLANNING','CODING')" : ''),
+        [pod, pod, ttl, id, pod, ...(expiredAt ? [expiredAt] : [])]);
+      if (!result.affectedRows) return false;
+      await cx.query("UPDATE session_inbox SET status='PENDING',claimed_by=NULL WHERE session_id=? AND status='CLAIMED' AND claimed_by<>?", [id, pod]);
+      return true;
+    });
   }
   renewSessionLease(id: string, pod: string, ttl: number) {
     return this.change(
@@ -543,32 +558,37 @@ export class MySqlDetentRepository implements DetentRepository {
       [ttl, id, pod],
     );
   }
+  private releaseLease(id: string, owner: string, onlyIfEmpty: boolean, sourceKind?: string) {
+    return this.transaction(async cx => {
+      const empty = " AND NOT EXISTS (SELECT 1 FROM session_inbox WHERE session_id=? AND status='PENDING'" +
+        (sourceKind ? ' AND source_kind=?' : '') + ')';
+      const [released] = await cx.query<ResultSetHeader>('UPDATE issue_sessions SET locked_by_pod=NULL,lock_expires_at=NULL' +
+        ' WHERE id=? AND locked_by_pod=?' + (onlyIfEmpty ? empty : ''),
+        [id, owner, ...(onlyIfEmpty ? [id] : []), ...(sourceKind ? [sourceKind] : [])]);
+      if (!released.affectedRows) return false;
+      await cx.query(`UPDATE session_worktrees w SET status=IF(EXISTS(
+        SELECT 1 FROM session_merge_requests m WHERE m.worktree_id=w.id AND m.mr_state='opened'),status,'ARCHIVED'),
+        archive_after_lease=FALSE WHERE session_id=? AND archive_after_lease=TRUE`, [id]);
+      return true;
+    });
+  }
   releaseIfInboxEmpty(id: string, owner: string, sourceKind?: string) {
-    return this.change(`UPDATE issue_sessions SET locked_by_pod=NULL, lock_expires_at=NULL
-      WHERE id=? AND locked_by_pod=? AND NOT EXISTS
-      (SELECT 1 FROM session_inbox WHERE session_id=? AND status='PENDING'${sourceKind ? ' AND source_kind=?' : ''})`, [id, owner, id, ...(sourceKind ? [sourceKind] : [])]);
+    return this.releaseLease(id, owner, true, sourceKind);
   }
-  async releaseSessionLease(id: string, pod: string) {
-    await this.change(
-      'UPDATE issue_sessions SET locked_by_pod=NULL,lock_expires_at=NULL WHERE id=? AND locked_by_pod=?',
-      [id, pod],
-    );
+  async releaseSessionLease(id: string, owner: string) {
+    await this.releaseLease(id, owner, false);
   }
-  async appendIncrementalMessages(id: string, messages: Message[]) {
+  async appendIncrementalMessages(id: string, messages: Message[], owner: string | null, claimedIds?: number[]) {
     if (!messages.length) return;
     await this.transaction(async (cx) => {
-      const [sessions] = await cx.query<RowDataPacket[]>(
-        'SELECT last_message_seq FROM issue_sessions WHERE id=? FOR UPDATE',
-        [id],
-      );
-      const cursor = sessions[0]?.last_message_seq;
-      if (typeof cursor !== 'number') throw Error('Unknown session');
+      const cursor = await this.lockLease(cx, id, owner);
       const next = validateSequence(cursor, messages);
       await cx.query(
         'INSERT IGNORE INTO session_messages(session_id,seq,message_uuid,message_type,raw_json_line) VALUES ?',
         [messages.map((m) => [id, m.seq, m.messageUuid, m.messageType, m.rawJsonLine])],
       );
-      await cx.query('UPDATE issue_sessions SET last_message_seq=? WHERE id=?', [next, id]);
+      requireLease((await cx.query<ResultSetHeader>('UPDATE issue_sessions SET last_message_seq=? WHERE ' + fence, [next, id, owner]))[0]);
+      if (claimedIds?.length) await cx.query("UPDATE session_inbox SET status='CONSUMED',claimed_by=NULL,consumed_at=NOW(3) WHERE session_id=? AND claimed_by=? AND status='CLAIMED' AND id IN (?)", [id, owner, claimedIds]);
     });
   }
   private async transaction<T>(write: (cx: PoolConnection) => Promise<T>) {
@@ -591,23 +611,27 @@ export class MySqlDetentRepository implements DetentRepository {
       afterSeq,
     ]);
   }
-  async resetTranscript(id: string) {
+  async resetTranscript(id: string, owner: string | null) {
     await this.transaction(async (cx) => {
+      await this.lockLease(cx, id, owner);
       await cx.query(
-        "UPDATE issue_sessions SET reset_at=NOW(3),last_message_seq=0,agent_session_id=NULL,permission_mode='default',status='CODING' WHERE id=?",
+        "UPDATE issue_sessions SET reset_at=NOW(3),continuation_speaker_ids=NULL,last_message_seq=0,agent_session_id=NULL,permission_mode='default',status='CODING' WHERE id=?",
         [id],
       );
-      await cx.query("UPDATE session_inbox SET status='EXPIRED' WHERE session_id=? AND status='PENDING'", [id]);
+      await cx.query("UPDATE session_inbox SET status='EXPIRED',claimed_by=NULL WHERE session_id=? AND status IN ('PENDING','CLAIMED')", [id]);
+      await cx.query("UPDATE approval_requests SET dispatch_state='UNCERTAIN_RESET' WHERE session_id=? AND dispatch_state='UNCONFIRMED'", [id]);
+      await cx.query(`UPDATE approval_requests SET status=IF(dispatch_state='QUEUED','EXPIRED',status),
+        dispatch_state=IF(dispatch_state='QUEUED',NULL,'UNCONFIRMED') WHERE session_id=? AND dispatch_state IN ('QUEUED','IN_FLIGHT')`, [id]);
       await cx.query('DELETE FROM session_messages WHERE session_id=?', [id]);
     });
   }
-  private async upsert<T>(table: string, row: Worktree | MR, key: string, args: unknown[]) {
+  private async upsert<T>(table: string, row: Worktree | MR, key: string, args: unknown[], cx: Pool | PoolConnection = this.pool) {
     const data = columns(row);
-    await this.change('INSERT INTO ' + table + ' SET ? ON DUPLICATE KEY UPDATE ?', [
+    await cx.query('INSERT INTO ' + table + ' SET ? ON DUPLICATE KEY UPDATE ?', [
       { id: randomUUID(), ...data },
       data,
     ]);
-    return (await this.rows<T>(table, key, args))[0];
+    return (await this.rows<T>(table, key, args, cx))[0];
   }
   async findWorktree(id: string, project: number, branch: string) {
     return (
@@ -620,35 +644,52 @@ export class MySqlDetentRepository implements DetentRepository {
       )[0] ?? null
     );
   }
-  upsertWorktree(row: Worktree) {
-    return this.upsert<SessionWorktreeRow>(
-      'session_worktrees',
-      row,
-      'session_id=? AND target_project_id=? AND branch_name=?',
-      [row.sessionId, row.targetProjectId, row.branchName],
-    );
+  upsertWorktree(row: Worktree, owner: string | null) {
+    return this.transaction(async cx => {
+      await this.lockLease(cx, row.sessionId, owner);
+      return this.upsert<SessionWorktreeRow>('session_worktrees', row, 'session_id=? AND target_project_id=? AND branch_name=?',
+        [row.sessionId, row.targetProjectId, row.branchName], cx);
+    });
   }
   listActiveWorktrees(id: string) {
     return this.rows<SessionWorktreeRow>('session_worktrees', "session_id=? AND status='ACTIVE'", [id]);
   }
-  async updateWorktreeCheckpoint(id: string, sha: string, patch: string | null) {
-    await this.change('UPDATE session_worktrees SET last_commit_sha=?, uncommitted_diff=? WHERE id=?', [
-      sha,
-      patch,
-      id,
-    ]);
+  async getWorktreeChunk(id: string, part: 'bundle' | 'patch', seq: number) {
+    const [rows] = await this.pool.execute<RowDataPacket[]>('SELECT content FROM session_worktree_chunks WHERE worktree_id=? AND part=? AND seq=?', [id,part,seq]);
+    return rows[0]?.content as Buffer | undefined;
   }
-  async archiveWorktree(id: string) {
-    await this.change("UPDATE session_worktrees SET status='ARCHIVED' WHERE id=?", [id]);
+  async updateWorktreeCheckpoint(id: string, sha: string, patch: string | null, owner: string | null,
+    chunks?: AsyncIterable<{ part: 'bundle' | 'patch'; content: Buffer }>) {
+    await this.transaction(async cx => {
+      await cx.execute('SELECT id FROM session_worktrees WHERE id=? FOR UPDATE', [id]);
+      await cx.execute('DELETE FROM session_worktree_chunks WHERE worktree_id=?', [id]);
+      if (chunks) {
+        const seq = { bundle: 0, patch: 0 };
+        for await (const { part, content } of chunks)
+          await cx.execute('INSERT INTO session_worktree_chunks (worktree_id,part,seq,content) VALUES (?,?,?,?)', [id,part,seq[part]++,content]);
+      }
+      const [result] = await cx.query<ResultSetHeader>(`UPDATE session_worktrees w JOIN issue_sessions s ON s.id=w.session_id
+        SET w.last_commit_sha=?,w.uncommitted_diff=? WHERE w.id=? AND s.locked_by_pod=? AND s.lock_expires_at>NOW(3)`, [sha, patch, id, owner]);
+      requireLease(result);
+    });
   }
-  async upsertMergeRequest(row: MR, expectedInitialHead?: string) {
+  async archiveWorktree(id: string, owner: string | null) {
+    const [result] = await this.pool.query<ResultSetHeader>(`UPDATE session_worktrees w JOIN issue_sessions s ON s.id=w.session_id
+      SET w.status='ARCHIVED',w.archive_after_lease=FALSE WHERE w.id=? AND s.locked_by_pod=? AND s.lock_expires_at>NOW(3)`, [id, owner]);
+    requireLease(result);
+  }
+  async upsertMergeRequest(row: MR, owner?: string | null) {
     const key = 'session_id=? AND target_project_id=? AND mr_iid=?';
     const args = [row.sessionId, row.targetProjectId, row.mrIid];
-    if (!expectedInitialHead) return this.upsert<SessionMergeRequestRow>('session_merge_requests', row, key, args);
-    // An independent batch lease may have appended new originals since this MR evaluation began.
-    if (!await this.change("UPDATE session_merge_requests SET ? WHERE " + key + " AND promotion->>'$.initialHead'=?",
-      [columns(row), ...args, expectedInitialHead])) throw Error('晋级 MR 已追加提交，将重新核验');
-    return (await this.rows<SessionMergeRequestRow>('session_merge_requests', key, args))[0];
+    if (owner === undefined) {
+      // Ingress may link an external MR before a turn exists. Never replace progress already recorded by its owner.
+      await this.pool.query('INSERT INTO session_merge_requests SET ? ON DUPLICATE KEY UPDATE id=session_merge_requests.id', [{ id: randomUUID(), ...columns(row) }]);
+      return (await this.rows<SessionMergeRequestRow>('session_merge_requests', key, args))[0];
+    }
+    return this.transaction(async cx => {
+      await this.lockLease(cx, row.sessionId, owner);
+      return this.upsert<SessionMergeRequestRow>('session_merge_requests', row, key, args, cx);
+    });
   }
   listSessionMergeRequests(id: string) {
     return this.rows<SessionMergeRequestRow>('session_merge_requests', 'session_id=?', [id]);
@@ -664,14 +705,15 @@ export class MySqlDetentRepository implements DetentRepository {
     const args = [mergeCommitSha, mergedBy, id];
     if (!worktreeId) return this.change(merge, args);
     return this.transaction(async cx => {
-      // The owning turn checkpoints active trees under its lease. Leave its tree active until closure.
+      // An in-flight turn must checkpoint before an external merge archives its tree.
       const leased = idleSessionId && (await cx.query<RowDataPacket[]>(
         'SELECT locked_by_pod IS NOT NULL AND lock_expires_at>NOW(3) AS busy FROM issue_sessions WHERE id=? FOR UPDATE',
         [idleSessionId]))[0][0]?.busy;
       await cx.query('SELECT id FROM session_worktrees WHERE id=? FOR UPDATE', [worktreeId]);
       const [updated] = await cx.query<ResultSetHeader>(merge, args);
-      if (updated.affectedRows && !leased) await cx.query(`UPDATE session_worktrees SET status='ARCHIVED' WHERE id=?
-        AND NOT EXISTS (SELECT 1 FROM session_merge_requests WHERE worktree_id=? AND mr_state='opened')`, [worktreeId, worktreeId]);
+      if (updated.affectedRows) await cx.query(`UPDATE session_worktrees SET status=IF(?,status,'ARCHIVED'),archive_after_lease=?
+        WHERE id=? AND NOT EXISTS (SELECT 1 FROM session_merge_requests WHERE worktree_id=? AND mr_state='opened')`,
+        [!!leased, !!leased, worktreeId, worktreeId]);
       return updated.affectedRows > 0;
     });
   }
@@ -698,34 +740,44 @@ export class MySqlDetentRepository implements DetentRepository {
       "UPDATE approval_requests SET status='EXPIRED', decided_by='detent', decision_comment=?, decided_at=NOW(3) WHERE id IN (?)", [reason, ids]);
     return ids;
   }
-  expirePendingApprovals(id: string, reason: string) {
-    return this.transaction(cx => this.expirePending(cx, id, reason));
+  expirePendingApprovals(id: string, reason: string, owner: string | null) {
+    return this.transaction(async cx => {
+      await this.lockLease(cx, id, owner);
+      return this.expirePending(cx, id, reason);
+    });
   }
-  async recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: ApprovalMode) {
+  async recordAutoApproval(id: string, tool: string, input: Record<string, unknown>, mode: ApprovalMode, owner: string | null, remoteServerUrl?: string) {
     const approvalId = randomUUID();
-    await this.change(
-      "INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input,status,decided_by,decided_at) VALUES(?,?,'TOOL_USE',?,?,'APPROVED',?,NOW(3))",
-      [approvalId, id, tool, JSON.stringify(input), 'detent:' + mode]);
+    await this.transaction(async cx => {
+      await this.lockLease(cx, id, owner);
+      await cx.query(`INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input,status,decided_by,decided_at,dispatch_state,remote_server_url)
+        VALUES(?,?,'TOOL_USE',?,?,'APPROVED',?,NOW(3),'IN_FLIGHT',?)`,
+        [approvalId, id, tool, JSON.stringify(input), 'detent:' + mode, remoteServerUrl ?? null]);
+    });
     return approvalId;
   }
-  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>, isProd = false, remoteToolName?: string) {
+  async createApprovalRequest(id: string, type: ApprovalType, tool: string, input: Record<string, unknown>, isProd = false, remoteToolName?: string, remoteServerUrl?: string, owner?: string | null) {
     const approvalId = randomUUID();
     const replacedIds = await this.transaction(async cx => {
+      await this.lockLease(cx, id, owner ?? null);
       const ids = await this.expirePending(cx, id, '已被新审批替代');
-      await cx.query('INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input,is_prod,remote_tool_name) VALUES(?,?,?,?,?,?,?)',
-        [approvalId, id, type, tool, JSON.stringify(input), isProd, remoteToolName ?? null]);
+      await cx.query('INSERT INTO approval_requests(id,session_id,approval_type,tool_name,tool_input,is_prod,remote_tool_name,remote_server_url) VALUES(?,?,?,?,?,?,?,?)',
+        [approvalId, id, type, tool, JSON.stringify(input), isProd, remoteToolName ?? null, remoteServerUrl ?? null]);
+      requireLease((await cx.query<ResultSetHeader>('UPDATE issue_sessions SET status=? WHERE ' + fence,
+        [type === 'PLAN' ? 'WAITING_PLAN' : 'WAITING_TOOL', id, owner ?? null]))[0]);
       return ids;
     });
     return { ...(await this.getApproval(approvalId))!, replacedIds };
   }
-  async updateApprovalNoteId(id: string, note: number) {
-    await this.change('UPDATE approval_requests SET gitlab_note_id=? WHERE id=?', [note, id]);
+  async updateApprovalNoteId(id: string, note: number, owner: string | null) {
+    requireLease((await this.pool.query<ResultSetHeader>(`UPDATE approval_requests a JOIN issue_sessions s ON s.id=a.session_id
+      SET a.gitlab_note_id=? WHERE a.id=? AND s.locked_by_pod=? AND s.lock_expires_at>NOW(3)`, [note,id,owner]))[0]);
   }
-  private async approval(where: string, args: unknown[]): Promise<ApprovalRequestRow | null> {
+  private async approval(where: string, args: unknown[], cx: Pool | PoolConnection = this.pool): Promise<ApprovalRequestRow | null> {
     type StoredApproval = Omit<ApprovalRequestRow, 'toolInput'> & {
       toolInput: ApprovalRequestRow['toolInput'] | string;
     };
-    const [row] = await this.rows<StoredApproval>('approval_requests', where, args);
+    const [row] = await this.rows<StoredApproval>('approval_requests', where, args, cx);
     if (!row) return null;
     const toolInput = typeof row.toolInput === 'string' ? JSON.parse(row.toolInput) : row.toolInput;
     return { ...row, toolInput };
@@ -739,11 +791,46 @@ export class MySqlDetentRepository implements DetentRepository {
   getApproval(id: string) {
     return this.approval('id=?', [id]);
   }
-  resolveApprovalRequest(id: string, status: Decision, user: string, comment = '') {
-    return this.change(
-      "UPDATE approval_requests SET status=?, decided_by=?, decision_comment=?, decided_at=NOW(3) WHERE id=? AND status='PENDING'",
-      [status, user, comment, id],
-    );
+  getDispatch(id: string) {
+    return this.approval("session_id=? AND dispatch_state IN ('UNCONFIRMED','QUEUED','IN_FLIGHT') ORDER BY (dispatch_state='UNCONFIRMED') DESC,decided_at,id LIMIT 1", [id]);
+  }
+  async hasInboxEvent(session: string, eventId: string) {
+    const [rows] = await this.pool.query<RowDataPacket[]>('SELECT 1 FROM session_inbox WHERE session_id=? AND event_id=?', [session, inboxKey(eventId)]);
+    return rows.length > 0;
+  }
+  stagePlanningInput(input: InboxInput, owner: string, decision?: ApprovalRequestRow) {
+    return this.transaction(async cx => {
+      await this.lockLease(cx, input.sessionId, owner);
+      if (!await this.enqueueSessionInbox(input, cx)) return false;
+      const approved = decision?.status === 'APPROVED';
+      if (decision) requireLease((await cx.query<ResultSetHeader>(`UPDATE approval_requests SET dispatch_state='COMPLETED'
+        WHERE id=? AND session_id=? AND approval_type='PLAN' AND status=? AND dispatch_state='QUEUED'`,
+      [decision.id, input.sessionId, decision.status]))[0]);
+      requireLease((await cx.query<ResultSetHeader>('UPDATE issue_sessions SET permission_mode=?, status=? WHERE ' + fence,
+        [approved ? 'default' : 'plan', approved ? 'CODING' : 'PLANNING', input.sessionId, owner]))[0]);
+      return true;
+    });
+  }
+  async transitionDispatch(card: ApprovalRequestRow, owner: string | null, from: 'QUEUED' | 'IN_FLIGHT', to: 'IN_FLIGHT' | 'COMPLETED' | 'UNCONFIRMED') {
+    const [result] = await this.pool.query<ResultSetHeader>(`UPDATE approval_requests a JOIN issue_sessions s ON s.id=a.session_id
+      SET a.dispatch_state=? WHERE a.id=? AND a.session_id=? AND a.dispatch_state=? AND s.locked_by_pod=? AND s.lock_expires_at>NOW(3)`,
+      [to, card.id, card.sessionId, from, owner]);
+    requireLease(result);
+  }
+  resolveApprovalRequest(id: string, status: Decision, user: string, comment = '',
+    vote?: { sessionId: string; owner: string | null; userId?: number }) {
+    return this.transaction(async cx => {
+      if (!vote) throw new LeaseLostError();
+      await this.lockLease(cx, vote.sessionId, vote.owner);
+      const queued = status !== 'EXPIRED' && !!vote.userId;
+      const [result] = await cx.query<ResultSetHeader>(`UPDATE approval_requests SET status=?,decided_by=?,decided_by_id=?,decision_comment=?,
+        decided_at=NOW(3),dispatch_state=? WHERE id=? AND session_id=? AND status='PENDING'`,
+        [status, user, vote.userId ?? null, comment, queued ? 'QUEUED' : null, id, vote.sessionId]);
+      if (!result.affectedRows) return false;
+      requireLease((await cx.query<ResultSetHeader>('UPDATE issue_sessions SET status=? WHERE ' + fence,
+        [status === 'EXPIRED' ? 'IDLE' : 'CODING', vote.sessionId, vote.owner]))[0]);
+      return true;
+    });
   }
 }
 

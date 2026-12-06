@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
@@ -33,7 +34,7 @@ function streamMessage(model: string, block: Block) {
   ].map(e => 'event: ' + e.type + '\ndata: ' + JSON.stringify(e) + '\n\n').join('');
 }
 
-async function localModel(next: (messages: string, system: string) => Block) {
+async function localModel(next: (messages: string, system: string, tools: string[]) => Block) {
   const model = createServer(async (req, res) => {
     let raw = '';
     req.setEncoding('utf8');
@@ -43,7 +44,7 @@ async function localModel(next: (messages: string, system: string) => Block) {
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ input_tokens: 10 }));
       return;
     }
-    const block: Block = body.stream && body.tools?.length ? next(JSON.stringify(body.messages), JSON.stringify(body.system)) : { type: 'text', text: 'Done.' };
+    const block: Block = body.stream && body.tools?.length ? next(JSON.stringify(body.messages), JSON.stringify(body.system), body.tools.map((tool: {name: string}) => tool.name)) : { type: 'text', text: 'Done.' };
     res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(streamMessage(body.model, block));
   });
   model.listen(0, '127.0.0.1');
@@ -96,7 +97,7 @@ it('runs a tool past 30 seconds through the real Claude CLI with one correlated,
   }
 }, 60_000);
 
-it('runs local Bash within a coding turn and returns a sandbox denial without suspending the CLI', async () => {
+it('offers Bash only if the turn sandbox can run an isolated command', async () => {
   const turns = await realpath(await mkdtemp(join(tmpdir(), 'detent-sdk-bash-')));
   onTestFinished(() => rm(turns, { recursive: true, force: true }));
   const root = join(turns, 'turn-a');
@@ -105,7 +106,10 @@ it('runs local Bash within a coding turn and returns a sandbox denial without su
   const input = { command };
   let called = false;
   let result: { content: unknown; is_error?: boolean } | undefined;
-  const baseUrl = await localModel(messages => {
+  let offered = false;
+  const baseUrl = await localModel((messages, _system, tools) => {
+    offered ||= tools.includes('Bash');
+    if (!offered) return { type: 'text', text: 'No local terminal.' };
     if (called) {
       const blocks = JSON.parse(messages).flatMap((message: { content: unknown }) => message.content);
       result = blocks.find((block: { tool_use_id?: string }) => block.tool_use_id === 'toolu_bash');
@@ -138,7 +142,7 @@ it('runs local Bash within a coding turn and returns a sandbox denial without su
 if command -v brew >/dev/null; then brew --prefix >/dev/null; fi
 node -p "'compiled'" > projects/app/result`,
     'change-policy.sh': 'printf overwritten > policy-link',
-    'create-policy.sh': 'printf injected > events.json',
+    'create-policy.sh': 'printf injected > notify.json',
     'write-outside.sh': 'printf changed > ../outside',
     'read-sibling.sh': 'cat ../../sibling',
     'edit-metadata.sh': 'printf changed > projects/app/.git/config',
@@ -149,22 +153,26 @@ node -p "'compiled'" > projects/app/result`,
   const gitlab = { ...await bareProjects(root), createIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn() };
   const gate = new PermissionGate({ repo, config, session, controller, workspaceRoot, gitlab, checkpoint: vi.fn(),
     nativeGrant: { name: 'Bash', input } });
-  await new ClaudeCodeRunner(config).run({ gate, session, sandbox, controller, resume: false,
+  const scratch = join(root, 'tmp');
+  await mkdir(scratch, { recursive: true });
+  const isolated = process.platform !== 'linux' || spawnSync(fileURLToPath(new URL('../bin/turn-bash.sh', import.meta.url)), ['true'], {
+    cwd: workspaceRoot, env: { ...process.env, DETENT_TURN_WORKSPACE: workspaceRoot, CLAUDE_CODE_TMPDIR: scratch },
+  }).status === 0;
+  const run = new ClaudeCodeRunner(config).run({ gate, session, sandbox, controller, resume: false,
     prompt: 'Check the workspace.', systemPrompt: '', progress: vi.fn(),
     extensionTools: [], externalMcpServers: [] });
-  // Some CI containers prohibit user namespaces or mounting a private procfs.
-  const isolated = process.platform !== 'linux' || spawnSync('bwrap', [
-    '--unshare-user', '--unshare-pid', '--ro-bind', '/', '/', '--proc', '/proc', '--', '/bin/true',
-  ]).status === 0;
   if (isolated) {
+    await run;
+    expect(offered).toBe(true);
     expect(result).toBeDefined();
     const output = JSON.stringify(result!.content);
     expect(output).toContain('probe-0=0');
     for (let i = 1; i < commands.length; i++) expect(output).toMatch(new RegExp('probe-' + i + '=[1-9]'));
     expect(await readFile(join(project, 'result'), 'utf8')).toBe('compiled\n');
   } else {
-    expect(result?.is_error).toBe(true);
-    expect(JSON.stringify(result?.content)).toContain('bwrap');
+    await expect(run).rejects.toThrow(/bwrap.*user namespace/);
+    expect(called).toBe(false);
+    expect(result).toBeUndefined();
     await expect(readFile(join(project, 'result'))).rejects.toMatchObject({ code: 'ENOENT' });
   }
   expect(await readFile(join(project, '.git/config'), 'utf8')).toBe(gitConfig);
@@ -210,13 +218,22 @@ it('requires a Hub ask card before the real SDK dispatches a readonly external M
   expect(server.requests.filter(r => r.rpc.method === 'tools/call')).toHaveLength(0);
 }, 20_000);
 
-it('submits the private plan file through native ExitPlanMode and releases the lease', async () => {
+it.each([
+  { source: 'file', tools: undefined },
+  { source: 'text without Write', tools: ['Read', 'ExitPlanMode'] },
+  { source: 'text without ExitPlanMode', tools: ['Read', 'Write'] },
+])('submits a $source plan with the role’s available tools and releases the lease', async ({ source, tools }) => {
   const root = await mkdtemp(join(tmpdir(), 'detent-native-plan-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const plan = 'Update the configuration and verify the rollout.';
   let calls = 0;
   const baseUrl = await localModel((messages, system) => {
     if (++calls === 1) {
+      if (source !== 'file') {
+        expect(system).toContain('以最终答复提交完整实施方案');
+        expect(system).not.toContain('直接调用 ExitPlanMode 提交实施方案');
+        return { type: 'text', text: plan };
+      }
       const file = (messages + system).match(/\/[^\s"'<>\\]*\/\.agent\/plans\/[^\s"'<>\\]+?\.md/)?.[0];
       if (file) return { type: 'tool_use', id: 'toolu_write', name: 'Write', input: { file_path: file, content: plan } };
       return { type: 'text', text: 'Missing native plan path' };
@@ -231,9 +248,12 @@ it('submits the private plan file through native ExitPlanMode and releases the l
     updateIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn(), getIssue: vi.fn(), hasApprovalPermission: vi.fn(async () => true) };
   const runner = new ClaudeCodeRunner(config);
   const run = vi.spyOn(runner, 'run');
-  const pod = new SessionOrchestrator(config, repo, gitlab, runner);
+  const pod = new SessionOrchestrator(config, repo, gitlab, runner, tools ? {
+    resolveTurnProfile: () => ({ enabledNativeTools: tools }),
+  } : {});
   await pod.handleUserIntent(1, 42, { type: 'PLAN', username: 'dev', userId: 7, comment: 'Plan the rollout' });
-  expect(run.mock.calls[0][0].controller.signal.reason).toMatchObject({ submittedPlan: plan });
+  if (source === 'file') expect(run.mock.calls[0][0].controller.signal.reason).toMatchObject({ submittedPlan: plan });
+  else expect(run.mock.calls[0][0].gate.enabledNativeTools).toEqual(tools);
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_PLAN', lockedByPod: null });
   expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'PLAN', gitlabNoteId: 7 });
   expect(gitlab.updateIssueNote.mock.lastCall?.[3]).toContain(plan);

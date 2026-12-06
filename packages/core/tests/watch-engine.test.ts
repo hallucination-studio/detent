@@ -29,9 +29,8 @@ async function setup(publicUrl?: string) {
   const session = await repo.getOrCreateSession(7, 9, 'Monitor external release');
   const ctx = { session, repo, permissionMode: session.permissionMode, workspaceRoot: '/tmp' };
   const wakeQueuedIssue = vi.fn(async () => {});
-  const wakeMrSession = vi.fn(async () => {});
-  const engine = new WatchEngine({ gitlab, repo, config, wakeQueuedIssue, wakeMrSession });
-  return { engine, gitlab, config, repo, session, ctx, wakeQueuedIssue, wakeMrSession };
+  const engine = new WatchEngine({ gitlab, repo, config, wakeQueuedIssue });
+  return { engine, gitlab, config, repo, session, ctx, wakeQueuedIssue };
 }
 
 function event(kind: string, patch: Partial<NormalizedGitLabEvent> = {}): NormalizedGitLabEvent {
@@ -88,15 +87,14 @@ it('retains pre-satisfied all-group members and catches a second target changing
   expect(wakeQueuedIssue).toHaveBeenCalledTimes(1);
 });
 
-it('cancels any-group siblings and routes the winner to the owning MR inbox', async () => {
-  const { engine, ctx, repo, wakeQueuedIssue, wakeMrSession } = await setup();
-  const session = await repo.getOrCreateMrSession(7, 9, 'Monitor release');
+it('cancels any-group siblings and routes the winner to the owning Issue inbox', async () => {
+  const { engine, ctx, repo, wakeQueuedIssue } = await setup();
+  const session = await repo.getOrCreateSession(7, 10, 'Monitor release');
   await engine.registerWatches({ ...ctx, session }, { targets: [issueTarget(1), issueTarget(2)], reason, wait_mode: 'any' });
   await Promise.all([engine.handleNormalizedEvent(closeIssue(1)), engine.handleNormalizedEvent(closeIssue(2))]);
   expect((await repo.listSessionWatches(session.id)).map(w => w.status).sort()).toEqual(['CANCELED', 'RESOLVED']);
   expect(await repo.drainSessionInbox(session.id)).toHaveLength(1);
-  expect(wakeMrSession).toHaveBeenCalledExactlyOnceWith(session, 'inbox');
-  expect(wakeQueuedIssue).not.toHaveBeenCalled();
+  expect(wakeQueuedIssue).toHaveBeenCalledExactlyOnceWith(session);
 });
 
 it('syncs bot merges and closes on their originating session and wakes the separate watching Issue', async () => {
@@ -190,7 +188,7 @@ it('recovers missed MR merges, backs pending checks off and delivers a webhook-o
   vi.useFakeTimers();
   const { engine, ctx, repo, gitlab, config, wakeQueuedIssue } = await setup();
   const report = vi.fn();
-  const watchdog = new Watchdog({ config, repo, wakeSession: vi.fn() }, report, undefined, engine);
+  const watchdog = new Watchdog({ config, repo, wakeSession: vi.fn(async () => {}) }, report, engine);
   await repo.upsertMergeRequest({ sessionId: ctx.session.id, worktreeId: null, targetProjectId: project, targetProjectPath: 'org/repo',
     mrIid: 1, mrTitle: mr.title, mrWebUrl: mr.web_url, sourceBranch: 'feature', targetBranch: 'main',
     mrState: 'opened', latestPipelineId: null, latestPipelineStatus: null });
@@ -249,6 +247,16 @@ it('returns failed job names, deployment status, approved MR state and tag commi
     expect.stringContaining('compile'), expect.stringContaining('test'), expect.stringContaining('approved'), expect.stringContaining('ab12cd34'),
   ] });
   expect(await repo.listSessionWatches(ctx.session.id)).toEqual([]);
+});
+
+it('reuses an outstanding single MR subscription after review without duplicating its wake-up', async () => {
+  const { engine, ctx, repo } = await setup();
+  const initial = await engine.registerWatches(ctx, { ...mrTarget, reason });
+  const again = await engine.registerWatches(ctx, { ...mrTarget, reason: '等待行内修订后的合并', on: ['close', 'merge'], wait_mode: 'all' });
+  expect(again.watches?.[0].id).toEqual(initial.watches?.[0].id);
+  expect(await repo.listSessionWatches(ctx.session.id, true)).toHaveLength(1);
+  await engine.registerWatches(ctx, { ...mrTarget, on: ['merged'], reason });
+  expect(await repo.listSessionWatches(ctx.session.id, true)).toHaveLength(2);
 });
 
 it('enforces the per-session quota atomically and scopes cancellation to its owner', async () => {

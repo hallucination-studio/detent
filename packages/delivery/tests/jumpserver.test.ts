@@ -1,5 +1,5 @@
 import { inspectionDecision } from './delivery-fixture.js';
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -260,6 +260,7 @@ async function setup(mode: PermissionMode = 'default', config: DeliveryConfig = 
   session.agentSessionId = 'session';
   const records = new Map<string, string>();
   const tracker = {
+    confirmSubmission: vi.fn<NonNullable<DeliveryExecutionTracker['confirmSubmission']>>(async (id, _approval, job) => { records.set(job.jobId, id); }),
     recordExecution: vi.fn<DeliveryExecutionTracker['recordExecution']>(async record => { records.set(record.jumpserverJobId, record.sessionId); }),
     hasSessionJob: vi.fn(async (sessionId: string, jobId: string) => records.get(jobId) === sessionId),
     updateExecutionResult: vi.fn<NonNullable<DeliveryExecutionTracker['updateExecutionResult']>>(),
@@ -283,7 +284,7 @@ async function setup(mode: PermissionMode = 'default', config: DeliveryConfig = 
   const gate = new PermissionGate(context);
   async function decide(status: 'APPROVED' | 'REJECTED' = 'APPROVED') {
     const pending = (await repo.getLatestPendingApproval(session.id))!;
-    await repo.resolveApprovalRequest(pending.id, status, 'ops', 'declined');
+    await repo.decideFixtureApproval(pending, status, 'ops', 'declined');
     const decision = (await repo.getApproval(pending.id))!;
     const nextGate = new PermissionGate({ ...context, controller: new AbortController() });
     return { gate: nextGate, result: await nextGate.executeApproved(decision) };
@@ -318,6 +319,19 @@ it('requires every asset to belong to the declared environment before approval a
   expect(client.runAnsibleJob).not.toHaveBeenCalled();
 });
 
+it('binds rollout job approval to the assigned application release and configuration MR', async () => {
+  const { session, repo, mr, gate, gitlab } = await setup();
+  await repo.upsertMergeRequest(mr);
+  const release = { project: 18, tag: 'v2', commit_sha: 'a'.repeat(40) };
+  session.sourceKey = ['project',release.project,'rollout',session.id,release.commit_sha,createHash('sha256').update(release.tag).digest('hex'),'pre'].join('/');
+  const job = { ...input, environment: 'pre', release };
+  for (const changed of [undefined, { ...release, project: 19 }, { ...release, tag: 'v3' }, { ...release, commit_sha: 'b'.repeat(40) }])
+    await expect(gate.invokeExtension(asTool('job'), { ...job, release: changed })).rejects.toThrow('本工单登记');
+  expect(gitlab.createIssueNote).not.toHaveBeenCalled();
+  await expect(gate.invokeExtension(asTool('job'), job)).rejects.toBeInstanceOf(ColdHold);
+  expect(gitlab.createIssueNote.mock.lastCall?.[2]).toContain(release.commit_sha);
+});
+
 it('requires a human card for a verified job on a nonproduction environment co-owned by Bot', async () => {
   const config = loadDeliveryConfig(env);
   config.environments = { pre: { match: ['web01'], approverTier: 'standard', ownerRefs: ['bot', 'user:ops'], owners: ['ops'], ownerBot: true } };
@@ -332,18 +346,26 @@ it('requires a human card for a verified job on a nonproduction environment co-o
 });
 
 it.each(['plan', 'default'] as const)('gates readonly inspection and lists assets in %s mode', async mode => {
-  const { client, gate, gitlab, tools, controller } = await setup(mode, loadDeliveryConfig(env), true, inspectionDecision, { flow: 'ops', hub: 'default' });
+  const { client, gate, gitlab, tools, controller, session } = await setup(mode, loadDeliveryConfig(env), true, inspectionDecision, { flow: 'ops', hub: 'default' });
   expect(await gate.invokeExtension(asTool('list_nodes'), {})).toEqual([]);
   await gate.invokeExtension(asTool('list_assets'), { node_id: 'node', search: 'web', labels: ['env:prod'], limit: 3 });
   expect(client.listAssets).toHaveBeenCalledExactlyOnceWith({ nodeId: 'node', search: 'web', labels: ['env:prod'], limit: 3 });
   const command = "grep 'sudo  denied' /var/log/app*.log 2>/dev/null | head";
   await gate.invokeExtension(asTool('exec'), { asset_ids: ['web01'], commands: [command] });
-  expect(client.runShell).toHaveBeenCalledExactlyOnceWith({ assetIds: ['web01'], account: 'audit', commands: [command], signal: controller.signal });
+  expect(client.runShell).toHaveBeenCalledExactlyOnceWith({ sessionId: session.id, assetIds: ['web01'], account: 'audit', commands: [command], signal: controller.signal });
   await expect(gate.invokeExtension(asTool('exec'), { asset_ids: ['RESTRICTED'], commands: ['uptime'] })).rejects.toThrow('黑名单');
   expect(client.runShell).toHaveBeenCalledTimes(1);
   const schema = z.object(tools.find(tool => tool.name === 'jms_exec')!.schema);
   expect(schema.safeParse({ asset_ids: ['web01'], commands: ['uptime\n'] }).success).toBe(false);
   expect(gitlab.createIssueNote).not.toHaveBeenCalled();
+});
+
+it('keeps inspection on the readonly path when a command cannot be verified', async () => {
+  const { gate, client, repo, session } = await setup('default', loadDeliveryConfig(env));
+  await expect(gate.invokeExtension(asTool('exec'), { asset_ids: ['web01'], commands: ['sh -c uptime'], intent: 'inspect' }))
+    .rejects.toThrow('只读');
+  expect(await repo.getLatestPendingApproval(session.id)).toBeNull();
+  expect(client.runShell).not.toHaveBeenCalled();
 });
 
 it('requires Jev evidence for inspection in plan mode', async () => {
@@ -410,10 +432,10 @@ it.each([true, false])('binds the approved execution and result to this session 
     ...submission, mrId: row.id, approvalId: approval.id, commitSha: sha, approved: true, asyncCallback: true,
     nextAction: '任务已获批并在 JumpServer 后台异步执行。请简要告知用户任务链接后直接结束本轮，切勿轮询等待；任务到达终态后系统将自动回调唤醒本会话进行后续核验。',
   });
-  expect(client.runAnsibleJob).toHaveBeenCalledExactlyOnceWith({ ...request, extraVars: args.extra_vars, comment: expect.stringContaining(approval.id) });
+  expect(client.runAnsibleJob).toHaveBeenCalledExactlyOnceWith({ ...request, extraVars: args.extra_vars, signal: expect.any(AbortSignal), comment: expect.stringContaining(approval.id) });
   expect(tracker.recordExecution).toHaveBeenCalledExactlyOnceWith({
-    sessionId: session.id, mrId: row.id, approvalId: approval.id, agentProfile: 'unified', jumpserverJobId: submission.jobId, jumpserverJobUrl: submission.jobUrl,
-    playbookPath: request.playbookPath, commitSha: sha, targetAssets: input.asset_ids, status: submission.status,
+    sessionId: session.id, mrId: row.id, approvalId: approval.id, agentProfile: 'unassigned', jumpserverJobId: 'job:' + approval.id, jumpserverJobUrl: '',
+    playbookPath: request.playbookPath, commitSha: sha, targetAssets: input.asset_ids, status: 'UNCONFIRMED',
   });
   expect(client.getJobResult).not.toHaveBeenCalled();
   expect(await resumed.gate.invokeExtension(asTool('job_status'), { job_id: submission.jobId })).toEqual(result);
@@ -454,7 +476,7 @@ it.each(['reject', 'pipeline changes', 'merge changes at dispatch'])('aborts sub
 it('reports the submitted job when tracking fails without resubmitting or exposing the storage error', async () => {
   const { gate, decide, repo, mr, tracker, client } = await setup();
   await repo.upsertMergeRequest(mr);
-  tracker.recordExecution.mockRejectedValueOnce(Error(env.JUMPSERVER_JOB_TOKEN));
+  tracker.confirmSubmission.mockRejectedValueOnce(Error(env.JUMPSERVER_JOB_TOKEN));
   await expect(gate.invokeExtension(asTool('job'), input)).rejects.toBeInstanceOf(ColdHold);
   const run = decide();
   await expect(run).rejects.toThrow(submission.jobUrl);
@@ -545,7 +567,7 @@ it('groups inspection by the first active real account and reports every group�
     expect.objectContaining({ assets: ['a', 'c'], runas: 'ops-first', runas_policy: 'skip' }),
     expect.objectContaining({ assets: ['b'], runas: 'ops-second', runas_policy: 'skip' }),
   ]);
-  for (const job of jobs) expect(job.args).toMatch(/^set \+e\n[\s\S]*uptime[\s\S]*df -h[\s\S]*\nexit 0$/);
+  for (const job of jobs) expect(job.args).toMatch(/^set \+e\n[\s\S]*uptime[\s\S]*df -h[\s\S]*\nexit "\$detent_status"$/);
   expect(grouped).toMatchObject({ status: 'FAILED', groups: [
     { assetIds: ['a', 'c'], account: 'ops-first', jobId: 'first', status: 'SUCCESS' },
     { assetIds: ['b'], account: 'ops-second', jobId: 'second', status: 'FAILED' },

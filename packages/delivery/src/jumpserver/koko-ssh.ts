@@ -82,5 +82,5 @@ export async function execKoko(
     const detail = signal.aborted ? signal.reason : cause;
     error = stage + ': ' + redact(detail instanceof Error ? detail.message : String(detail), false, secret).slice(0, 1000);
   }
-  return { exitCode, exitSignal, error, output: redact(output.text, output.truncated, secret), truncated: output.truncated };
+  return { attempted: stage === 'koko:exec', exitCode, exitSignal, error, output: redact(output.text, output.truncated, secret), truncated: output.truncated };
 }

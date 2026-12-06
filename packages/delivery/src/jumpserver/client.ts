@@ -20,8 +20,11 @@ export interface JumpServerAsset {
   nodes?: string[]; labels?: string[]; platform?: string; comment?: string; isActive?: boolean;
 }
 export interface AssetQuery { search?: string; nodeId?: string; labels?: string[]; limit?: number }
-export interface ShellRequest { write?: boolean; assetIds: string[]; commands: string[]; account?: string; signal?: AbortSignal }
+export interface ShellRequest { sessionId?: string; write?: boolean; assetIds: string[]; commands: string[]; account?: string; signal?: AbortSignal }
+export class PreparationError extends Error {}
+
 export interface AnsibleJobRequest {
+  signal?: AbortSignal;
   account?: string;
   assetIds: string[];
   repository: string;
@@ -36,7 +39,7 @@ export interface AnsibleJobSubmission {
   jobUrl: string;
   status: 'PENDING' | 'RUNNING' | 'SUCCESS' | 'FAILED';
 }
-export interface JobResultResponse extends AnsibleJobSubmission { outputSummary: string; truncated?: boolean }
+export interface JobResultResponse extends AnsibleJobSubmission { outputSummary: string; truncated?: boolean; logPending?: boolean }
 type InspectionGroup = AnsibleJobSubmission & { account: string; assetIds: string[] };
 export type ReadonlyInspectResult = JobResultResponse | {
   status: 'SUCCESS' | 'FAILED'; outputSummary: string; groups: InspectionGroup[]; truncated?: boolean;
@@ -50,7 +53,7 @@ export interface JumpServerClient {
   listAssets(query: AssetQuery): Promise<JumpServerAsset[]>;
   runShell(request: ShellRequest): Promise<ReadonlyInspectResult>;
   runAnsibleJob(request: AnsibleJobRequest): Promise<AnsibleJobSubmission>;
-  getJobResult(jobId: string): Promise<JobResultResponse>;
+  getJobResult(jobId: string, includeLogs?: boolean): Promise<JobResultResponse>;
 }
 
 // Keep authorization lookups and execution bounded while a slow asset occupies one worker.
@@ -188,9 +191,11 @@ export class HttpJumpServerClient implements JumpServerClient {
 
   private async request<S extends z.ZodTypeAny>(
     auth: JumpServerAuth, path: string, schema: S, body?: object,
-    { signal = AbortSignal.timeout(this.config.jumpserverTimeoutMs), fallbackOn404 = false, maxBytes }:
+    { signal: caller, fallbackOn404 = false, maxBytes }:
       { signal?: AbortSignal; fallbackOn404?: boolean; maxBytes?: number } = {},
   ): Promise<z.output<S>> {
+    const timeout = AbortSignal.timeout(this.config.jumpserverTimeoutMs);
+    const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
     const method = body ? 'POST' : 'GET';
     try {
       const url = new URL(this.base + '/api/v1/' + path);
@@ -408,7 +413,8 @@ export class HttpJumpServerClient implements JumpServerClient {
     if (variables && Object.keys(variables).length) {
       // Definitions exposing the variable relation use native parameter objects.
       // Older Job Centers consume JSON text. Keep their variables in the same jms_ namespace.
-      const job = await this.request(auth, 'ops/jobs/', jobDefinition, { ...jobBody, name: 'detent-' + randomUUID() }, { signal });
+      const job = await this.request(auth, 'ops/jobs/', jobDefinition, { ...jobBody, name: 'detent-' + randomUUID() }, { signal })
+        .catch(cause => { throw new PreparationError(this.redact(cause instanceof Error ? cause.message : String(cause)), { cause }); });
       const namespaced = Object.fromEntries(Object.entries(variables).map(([name, value]) =>
         [name.startsWith('jms_') ? name : 'jms_' + name, value]));
       execution = await this.request(auth, 'ops/job-executions/', task, {
@@ -438,30 +444,36 @@ export class HttpJumpServerClient implements JumpServerClient {
         }, { signal, maxBytes: 65536 });
       };
       // A token validates live account authorization. Obtain the entire set before the first mutation.
-      const tokens = request.write ? new Map(await mapAssets(ids, async id => [id, await issueToken(id)] as const)) : undefined;
+      const tokens = request.write ? new Map(await mapAssets(ids, async id => [id, await issueToken(id)] as const)
+        .catch(error => { throw new PreparationError(this.redact(error instanceof Error ? error.message : String(error)), { cause: error }); })) : undefined;
       const summary = new LogBuffer();
       let truncated = false;
       const hosts = await mapAssets(ids, async id => {
         const assetId = this.redact(id);
         const result = await execKoko(kokoHost, kokoPort, kokoHostKey, script, signal, async () => tokens?.get(id) ?? issueToken(id),
           (text, cut, secret) => redactDeliveryOutput(text, this.config, this.gitlab, cut, secret));
-        const { output, truncated: cut, ...exit } = result;
+        const { output, truncated: cut, attempted, ...exit } = result;
         if (exit.error) console.error('[detent:jumpserver]', assetId, exit.error);
         summary.append(`[${assetId}] ${exit.error ?? 'exit 0'}\n${output}\n`);
         truncated ||= cut;
-        return { assetId, ...exit };
+        return { assetId, attempted, ...exit };
       });
+      if (request.write && hosts.some(host => host.attempted && host.error && host.exitCode === null && !host.exitSignal))
+        throw Error('远端执行结果待核对：' + summary.text);
+      if (request.write && hosts.every(host => !host.attempted)) throw new PreparationError(summary.text);
       return { status: hosts.some(host => host.error) ? 'FAILED' : 'SUCCESS', hosts,
         outputSummary: summary.text, truncated: truncated || summary.truncated };
     }
     const timeout = AbortSignal.timeout(this.config.jumpserverTimeoutMs);
     const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
-    const groups = await this.resolveAccountGroups(request.assetIds, request.account, auth, signal);
+    const groups = await this.resolveAccountGroups(request.assetIds, request.account, auth, signal).catch(error => {
+      throw new PreparationError(this.redact(error instanceof Error ? error.message : String(error)), { cause: error });
+    });
     const results: InspectionGroup[] = [];
     const summary = new LogBuffer();
     let truncated = false;
     for (const [account, assetIds] of groups) {
-      const result = await this.inspectGroup(auth, assetIds, account, script, signal);
+      const result = await this.inspectGroup(auth, assetIds, account, script, signal, request.sessionId);
       if (groups.size === 1) return result;
       const { outputSummary, truncated: cut, ...job } = result;
       results.push({ account: this.redact(account), assetIds: assetIds.map(id => this.redact(id)), ...job });
@@ -472,9 +484,10 @@ export class HttpJumpServerClient implements JumpServerClient {
       groups: results, outputSummary: summary.text, ...(truncated || summary.truncated ? { truncated: true } : {}) };
   }
 
-  private async inspectGroup(auth: JumpServerAuth, assetIds: string[], account: string, command: string, signal: AbortSignal) {
+  private async inspectGroup(auth: JumpServerAuth, assetIds: string[], account: string, command: string, signal: AbortSignal, sessionId?: string) {
     const job = await this.submit(auth, {
       type: 'adhoc', module: 'shell', args: command, assets: assetIds,
+      ...(sessionId && { comment: 'Detent session ' + sessionId }),
       runas: account, runas_policy: 'skip', timeout: Math.ceil(this.config.jumpserverTimeoutMs / 1000),
     }, signal);
     for (;;) {
@@ -487,8 +500,11 @@ export class HttpJumpServerClient implements JumpServerClient {
 
   async runAnsibleJob(request: AnsibleJobRequest) {
     const auth = requireAuth(this.config.jumpserverJobAuth, 'job');
-    const signal = AbortSignal.timeout(this.config.jumpserverTimeoutMs);
+    const timeout = AbortSignal.timeout(this.config.jumpserverTimeoutMs);
+    const signal = request.signal ? AbortSignal.any([request.signal, timeout]) : timeout;
+    let submitting = false;
     try {
+      signal.throwIfAborted();
       const groups = await this.resolveAccountGroups(request.assetIds, request.account, auth, signal);
       if (groups.size !== 1) throw Error('目标资产的首个授权账号不同，请指定共同的 account 或按账号分组执行');
       const [account] = groups.keys();
@@ -498,12 +514,15 @@ export class HttpJumpServerClient implements JumpServerClient {
         throw Error(detail.slice(0, 300));
       });
       const playbook = await this.request(auth, 'ops/playbooks/', resource, form, { signal });
+      signal.throwIfAborted();
+      submitting = true;
       return await this.submit(auth, { type: 'playbook', playbook: playbook.id,
         runas: account, runas_policy: 'skip', assets: request.assetIds, comment: request.comment }, signal, request.extraVars);
     } catch (error) {
+      if (error instanceof PreparationError) throw error;
+      if (!submitting) throw new PreparationError(this.redact(error instanceof Error ? error.message : String(error)), { cause: error });
       if (error instanceof HttpError) throw error;
-      const message = error instanceof Error ? error.message : String(error);
-      throw Error(this.redact(message));
+      throw Error(this.redact(String(error)));
     }
   }
 
@@ -557,25 +576,30 @@ export class HttpJumpServerClient implements JumpServerClient {
     }
   }
 
-  private async result(auth: JumpServerAuth, jobId: string, signal: AbortSignal): Promise<JobResultResponse> {
+  private async result(auth: JumpServerAuth, jobId: string, signal: AbortSignal, includeLogs = true): Promise<JobResultResponse> {
     const id = segment(jobId);
     const { status, summary } = await this.request(auth, 'ops/job-execution/task-detail/' + id + '/', detail, undefined, { signal });
     let output = JSON.stringify(summary ?? {});
     let truncated = false;
-    if (status === 'SUCCESS' || status === 'FAILED') {
-      const log = await this.jobLog(auth, jobId, signal);
+    const terminal = status === 'SUCCESS' || status === 'FAILED';
+    let logPending = terminal && !includeLogs;
+    if (terminal && includeLogs) {
+      const log = await this.jobLog(auth, jobId, signal).catch(error => {
+        logPending = true;
+        return { output: '日志读取失败：' + this.redact(String(error)).slice(0, 250) + ' · ' + this.jobUrl(jobId), truncated: false };
+      });
       output += '\n' + log.output;
       truncated = log.truncated;
     }
     const safe = new LogBuffer();
     safe.append(redactDeliveryOutput(output, this.config, this.gitlab, truncated));
     if (truncated) safe.append('…');
-    return { jobId, jobUrl: this.jobUrl(jobId), status, outputSummary: safe.text,
+    return { jobId, jobUrl: this.jobUrl(jobId), status, outputSummary: safe.text, ...(logPending ? { logPending: true } : {}),
       ...(truncated || safe.truncated ? { truncated: true } : {}) };
   }
 
-  async getJobResult(jobId: string) {
+  async getJobResult(jobId: string, includeLogs = true) {
     const auth = requireAuth(this.config.jumpserverJobAuth ?? this.config.jumpserverReadonlyAuth, 'result');
-    return this.result(auth, jobId, AbortSignal.timeout(this.config.jumpserverTimeoutMs));
+    return this.result(auth, jobId, AbortSignal.timeout(this.config.jumpserverTimeoutMs), includeLogs);
   }
 }

@@ -100,7 +100,21 @@ export async function playbookUpload(
         if (/^(roles|group_vars|host_vars)\//.test(relative) && !bundle.has(local)) bundle.set(local, bytes);
       }
     }
-    if (path !== 'main.yml') bundle.set('main.yml', strToU8(JSON.stringify([{ import_playbook: path }])));
+    if (path !== 'main.yml') {
+      let entry = path;
+      if (bundle.has('main.yml')) {
+        const entries = [...bundle];
+        bundle.clear();
+        const occupied = new Set(entries.map(([name]) => name.split('/')[0]));
+        let prefix = 'repo';
+        for (let n = 1; occupied.has(prefix); n++) prefix = 'detent-repo-' + n;
+        for (const [name, bytes] of entries) {
+          bundle.set(prefix + '/' + name, bytes);
+        }
+        entry = prefix + '/' + entry;
+      }
+      bundle.set('main.yml', strToU8(JSON.stringify([{ import_playbook: entry }])));
+    }
   } else {
     if (!bundle.size) bundle.set('repo/', new Uint8Array());
     bundle.set('job.sh', strToU8('#!/bin/sh\nset -eu\n' + command!.trim() + '\n'));

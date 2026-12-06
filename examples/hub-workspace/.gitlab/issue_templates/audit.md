@@ -11,4 +11,4 @@
 - 告警、脱敏日志或监控链接：
 - 报告接收人：例如 @服务负责人
 
-/label ~"delivery::audit"
+/label ~"role::audit"

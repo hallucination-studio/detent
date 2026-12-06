@@ -109,6 +109,7 @@ describe('native OCR review', () => {
     expect(high).toMatchObject({ file: 'src/a.ts', line: 23, severity: 'high', suggestion: '***' });
     expect(low.message).toContain('oauth2:***@');
     const audit = JSON.parse(high.message);
+    expect(audit.rules.include).toEqual(['src/a.ts']);
     expect(OcrRuleFileSchema.parse(audit.rules)).toEqual({ rules, exclude: ['vendor/**', 'out/**'] });
     expect(audit).toMatchObject({ mode: 0o600,
       config: { provider: 'openai', model: 'example', providers: { openai: { api_key: '***', url: config.baseUrl } } },
@@ -129,6 +130,15 @@ describe('native OCR review', () => {
       expect((await runOcrReview({ ...review(), exec })).status).toBe('PASSED');
       expect((await runOcrReview({ ...review(), exec, blockingSeverities: ['medium'] })).status).toBe('BLOCKED');
     }
+  });
+
+  it('accepts a verified empty or fully excluded range and refuses unexplained skips', async () => {
+    const exec = async () => ({ code: 0, stdout: JSON.stringify({ status: 'skipped', comments: [] }), stderr: '' });
+    const run = (changedFiles?: string[]) => runOcrReview({ ...review(), exec, changedFiles, excludes: ['docs/**'] });
+    expect((await run([])).status).toBe('PASSED');
+    expect((await run(['docs/menu.md'])).status).toBe('PASSED');
+    expect((await run(['src/index.ts'])).status).toBe('ERROR');
+    expect((await run()).status).toBe('ERROR');
   });
 
   it.each(['{', '{}', '{"status":"partial","comments":[]}', '{"issues":[{"message":"Unknown risk","severity":"new"}]}'])(

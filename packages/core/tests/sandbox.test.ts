@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import { mkdir, mkdtemp, writeFile, readFile, rm, readdir, symlink } from 'node:fs/promises';
 import path from 'node:path';
@@ -20,20 +21,46 @@ function workspace(host: EphemeralSandbox, sandbox: Parameters<typeof createWork
   };
 }
 
+it('scopes referenced issue evidence to the current Hub and a verified reader', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-evidence-'));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const repo = new InMemoryDetentRepository();
+  const session = await repo.getOrCreateSession(1, 42, 'Follow-up');
+  const getIssue = vi.fn(async () => ({ id: 2, iid: 5, state: 'closed' as const, title: 'Inspection', description: 'verified', labels: [] }));
+  const gitlab = { ...await bareProjects(root), getIssue, listIssueNotes: async () => [
+    { id: 1, internal: true, body: 'private note' }, { id: 2, system: true, body: 'assignment event' }, { id: 3, body: 'checked' },
+  ] };
+  const canRead = vi.fn(async () => false);
+  const host = new EphemeralSandbox(loadConfig({ EPHEMERAL_ROOT: root }), repo, gitlab, undefined, canRead);
+  const sandbox = await host.turnPaths();
+  const tool = createWorkspaceTools(host, sandbox, session.id).find(tool => tool.name === 'detent_read_hub_issue')!;
+  const read = (ids: (number | null)[]) => tool.execute({ issue_iid: 5 }, {
+    session, repo, workspaceRoot: sandbox.workspaceRoot, permissionMode: 'default', speakerIds: () => ids,
+  });
+  await expect(read([7])).rejects.toThrow('Reporter');
+  canRead.mockResolvedValue(true);
+  await expect(read([null])).rejects.toThrow('发言人');
+  expect(getIssue).not.toHaveBeenCalled();
+  expect(await read([7])).toMatchObject({ iid: 5, state: 'closed', notes: [{ id: 3, body: 'checked' }] });
+  expect(getIssue).toHaveBeenCalledExactlyOnceWith(1, 5);
+});
+
 it('restores two projects and binary, staged and untracked changes in another pod', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-git-'));
   try {
     const gitlab = await bareProjects(root);
     const repo = new InMemoryDetentRepository();
     const session = await repo.getOrCreateSession(1, 42, 'test');
-    const host = new EphemeralSandbox(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, gitlab);
+    const host = new EphemeralSandbox(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, { ...gitlab, getBranch: async () => null });
     const first = await host.prepareTurnSandbox(session);
     const plan = workspace(host, first, session, true);
     await expect(plan('detent_checkout_worktree', { project: 2, branch_name: 'feat/42' }))
       .rejects.toThrow('当前为只读/方案阶段，仅允许检出现有远端分支（如 main）阅读代码；创建新特性分支请先提交方案并等待审批。');
     const tools = workspace(host, first, session);
     for (const project of [2, 3])
-      await tools('detent_checkout_worktree', { project, branch_name: 'feat/42' });
+      expect(await tools('detent_checkout_worktree', { project, branch_name: 'feat/42', include_revision: true }))
+        .toMatchObject({ directoryName: expect.any(String), commitSha: null, protected: null });
+    await expect(plan('detent_checkout_worktree', { project: 2, branch_name: 'feat/42' })).rejects.toThrow('只读');
     expect(await git(['branch', '--list', 'feat/42'], path.join(root, '2.git'), root)).toBe('');
     const [t] = await repo.listActiveWorktrees(session.id);
     const dir = await host.projectDir(first, t.directoryName);
@@ -41,14 +68,20 @@ it('restores two projects and binary, staged and untracked changes in another po
     await git(['add', 'tracked'], dir, first.agentHome);
     const binary = Buffer.from([0, 1, 0, 255]);
     await writeFile(path.join(dir, 'binary'), binary);
+    const oversized = path.join(dir, 'oversized.bin');
+    await writeFile(path.join(dir, 'compressed.bin'), Buffer.alloc(0x1000000));
+    const original = randomBytes(0x1000000);
+    await writeFile(oversized, original);
     await host.checkpointAndDestroySandbox(first, session.id);
     expect(await readdir(host.config.ephemeralRoot)).toEqual([]);
-    expect((await repo.listActiveWorktrees(session.id))[0].uncommittedDiff).toContain('GIT binary patch');
+    expect((await repo.listActiveWorktrees(session.id))[0].uncommittedDiff).toContain('Detent-Chunked ');
     const podB = new EphemeralSandbox(host.config, repo, gitlab);
     const next = await podB.prepareTurnSandbox(session);
     expect(next.rootDir).not.toBe(first.rootDir);
     const restored = await podB.projectDir(next, t.directoryName);
     expect(await readFile(path.join(restored, 'tracked'), 'utf8')).toBe('modified');
+    expect(original.equals(await readFile(path.join(restored, 'oversized.bin')))).toBe(true);
+    expect((await readFile(path.join(restored, 'compressed.bin'))).length).toBe(0x1000000);
     expect(await readFile(path.join(restored, 'binary'))).toEqual(binary);
     expect(await readFile(path.join(next.workspaceRoot, 'AGENTS.md'), 'utf8')).toBe('hub rules');
     const nextTools = workspace(podB, next, session);
@@ -69,7 +102,7 @@ it('restores two projects and binary, staged and untracked changes in another po
   } finally {
     await rm(root, { recursive: true, force: true });
   }
-}, 15000);
+}, 60000);
 
 it.each([
   { branch: 'main', base: undefined },
@@ -95,7 +128,7 @@ it.each([
   const gate = new PermissionGate({ config: host.config, repo, session, workspaceRoot: sandbox.workspaceRoot,
     controller: new AbortController(), speakerAuthorized: true, checkpoint: async () => {},
     channel: { createNote: async () => { throw Error('Unexpected approval'); }, syncStatusLabel: async () => {} },
-    extensionTools: createWorkspaceTools(host, sandbox, session.id, false, { lockedWorktree: tree }) });
+    extensionTools: createWorkspaceTools(host, sandbox, session.id, false) });
   expect(await gate.preflight('mcp__detent__detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'change' }))
     .toMatchObject({ behavior: 'deny', message: expect.stringContaining('基线分支') });
   const coding = workspace(host, sandbox, session);
@@ -178,7 +211,7 @@ it('projects only shared conventions from the configured Hub into MR workspaces'
   await git(['commit', '-m', 'Shared conventions'], seed, root);
   await git(['push', path.join(root, '3.git'), 'main'], seed, root);
   const repo = new InMemoryDetentRepository();
-  const mr = await repo.getOrCreateMrSession(2, 42, 'review');
+  const mr = await repo.getOrCreateSession(3, 42, 'review');
   const config = loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns'), GITLAB_HUB_PROJECT_ID: '3' });
   const host = new EphemeralSandbox(config, repo, gitlab);
   const sandbox = await host.prepareTurnSandbox(mr);
@@ -195,7 +228,7 @@ it('fails closed when the configured MR Hub or its root permissions cannot be re
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const gitlab = await bareProjects(root);
   const repo = new InMemoryDetentRepository();
-  const mr = await repo.getOrCreateMrSession(2, 42, 'review');
+  const mr = await repo.getOrCreateSession(3, 42, 'review');
   const host = new EphemeralSandbox(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, gitlab);
   const getProject = vi.spyOn(gitlab, 'getProject');
   for (const status of [403, 404, 500]) {

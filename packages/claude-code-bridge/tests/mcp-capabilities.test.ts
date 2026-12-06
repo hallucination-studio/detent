@@ -1,7 +1,9 @@
+import { transcriptPath } from '../../core/src/agent/transcript-hydrator.js';
+import { randomUUID } from 'node:crypto';
 import { sdkPermission } from './turn-mcp-client.js';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { createDetentApp, GitLabClient, loadConfig, type SessionOrchestrator } from '@detent/core';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -24,7 +26,13 @@ vi.mock('@anthropic-ai/claude-agent-sdk', async original => {
   const sdk = await original<typeof import('@anthropic-ai/claude-agent-sdk')>();
   return {
     ...sdk,
-    query: vi.fn(({ options }: Parameters<typeof sdk.query>[0]) => Object.assign((async function* () {
+    query: vi.fn(({ options, prompt }: Parameters<typeof sdk.query>[0]) => Object.assign((async function* () {
+      const id = options?.sessionId ?? options?.resume;
+      if (id && options?.env?.HOME && options.cwd && typeof prompt === 'string') {
+        const file = transcriptPath(options.env.HOME, options.cwd, id);
+        await mkdir(dirname(file), { recursive: true });
+        await appendFile(file, JSON.stringify({ type: 'user', uuid: randomUUID(), message: { role: 'user', content: prompt } }) + '\n');
+      }
       const result = await sdkTurn(options);
       yield { type: 'result', subtype: 'success', session_id: options?.sessionId ?? options?.resume, result };
     })(), { interrupt: async () => {}, mcpServerStatus: serverStatus })),
@@ -102,7 +110,7 @@ it.each([false, true])('binds Coding approval to the discovered remote tool (rep
         explicit, { name: 'registry-ops', enabled: true }, { name: 'inline', enabled: true },
         { name: 'offline', enabled: false, tools: [] },
       ]);
-      return { enabledExtensionTools: [], enabledMcpServers: [capabilities![1].mcpServer!.name] };
+      return { enabledExtensionTools: [readName, writeName], enabledMcpServers: [capabilities![1].mcpServer!.name] };
     },
   });
   vi.stubGlobal('fetch', server.http);
@@ -160,6 +168,7 @@ it.each([false, true])('binds Coding approval to the discovered remote tool (rep
     await repo.acquireSessionLease(session.id, 'busy-worker', 30);
     await orchestrator.handleUserIntent(1, 42, { type: 'PROMPT', ...actor, comment: 'echo ' + customToken });
     expect(await repo.drainSessionInbox(session.id, 'busy-worker')).toMatchObject([{ content: 'echo ***' }]);
+    await repo.consumeClaimedInbox(session.id, 'busy-worker');
     await repo.releaseSessionLease(session.id, 'busy-worker');
     await orchestrator.gateway.openInteraction(session, 'ASK_USER', 'AskUserQuestion', {}, {
       createNote: async body => ({ id: notes.push(body) }),

@@ -18,7 +18,7 @@ function hubTree(files: Record<string, string>) {
     listRepositoryTree: vi.fn(async (_project: number, dir: string, _ref: string, recursive = false) => Object.keys(files)
       .filter(path => path.startsWith(dir + '/') && (recursive || !path.slice(dir.length + 1).includes('/')))
       .map(path => ({ id: path, name: path.split('/').at(-1)!, path, type: 'blob' as const }))),
-    getRepositoryFile: vi.fn(async (_project: number, path: string) => files[path] ?? null),
+    getRepositoryFile: vi.fn(async (_project: number, path: string) => files[path] ?? agentTemplates[path] ?? null),
   };
 }
 
@@ -35,8 +35,15 @@ async function resolve(labels: string[], env = {}, capabilities?: DetentCapabili
   const resolveProfile = createDeliveryTurnProfileResolver(loadDeliveryConfig(env), { hubDefaultBranch: 'stable', capabilities });
   const currentProfile = (context: Partial<ProfileContext> = {}) => resolveProfile({ session, repo, gitlab, ...context });
   const profile = await currentProfile();
-  return { profile, gitlab, currentProfile };
+  return { profile, gitlab, session, currentProfile };
 }
+
+it('tells the role which configured capabilities are unavailable and how to enable them', async () => {
+  const { profile } = await resolve(['role::env-ops', 'env::prod'], {}, [
+    { name: 'host-inspection', enabled: false, tools: [], setupHint: '请配置资产连接' },
+  ]);
+  expect(profile.extraSystemPrompt).toContain('未开通的能力：host-inspection（请配置资产连接）');
+});
 
 it('uses the current assignees for unified closure and plan-mode close approval', async () => {
   const { gitlab, currentProfile } = await resolve([]);
@@ -45,17 +52,20 @@ it('uses the current assignees for unified closure and plan-mode close approval'
   const context = { gitlab: { ...gitlab, getBotIdentity: () => bot, getIssue: async () => ({ ...issue, labels: [], assignees }) } };
   const vote = { approvalType: 'TOOL_USE' as const, toolName: 'detent_close_issue', projectId: 1, userId: 30, username: 'dev' };
   const unassigned = await currentProfile(context);
-  expect(unassigned).toMatchObject({ name: 'unified', assignedToBot: false, closePolicy: 'manual', allowPlanCloseApproval: false });
+  expect(unassigned).toMatchObject({ name: 'general', assignedToBot: false, closePolicy: 'manual', allowPlanCloseApproval: false });
   expect(await unassigned.canApprove!(vote)).toBe(false);
+  expect(unassigned.enabledExtensionTools).toEqual(expect.arrayContaining(['jms_list_assets', 'jms_list_nodes', 'jms_exec']));
+  const explicit = await resolve(['role::code-delivery']);
+  expect(explicit.profile.enabledExtensionTools).not.toContain('jms_exec');
   assignees.push(bot);
   const assigned = await currentProfile(context);
-  expect(assigned).toMatchObject({ name: 'unified', assignedToBot: true, closePolicy: 'auto', allowPlanCloseApproval: true });
+  expect(assigned).toMatchObject({ name: 'general', assignedToBot: true, closePolicy: 'auto', allowPlanCloseApproval: true });
   expect(await assigned.canApprove!(vote)).toBe(true);
 });
 
 it('requires a listed project member or the configured production level, keeping normal Plan permissions', async () => {
   const approve = { projectId: 1, userId: 30, username: 'SrE', approvalType: 'TOOL_USE' as const, toolName: 'jms_job' };
-  const { profile, gitlab } = await resolve([], {}, [jumpserver], { 'users.json': JSON.stringify(hubUsers) });
+  const { profile, gitlab } = await resolve(['role::env-ops','env::pre'], {}, [jumpserver], { 'users.json': JSON.stringify(hubUsers) });
   expect(await profile.canApprove!({ ...approve, username: 'other', userId: 40 })).toBe(false);
   expect(await profile.canApprove!({ ...approve, username: 'former', userId: 50 })).toBe(false);
   expect(gitlab.hasApprovalPermission).not.toHaveBeenCalled();
@@ -69,7 +79,7 @@ it('requires a listed project member or the configured production level, keeping
     .toBe('> 🔒 @other 无权审批该操作，需要指定生产审批人（Hub users.json 的 prod_approver 角色：@sre，且为 Hub 仓库 `ops/hub` 成员）在审批卡上点 👍 放行。');
   expect(gitlab.listProjectApprovers).not.toHaveBeenCalled();
 
-  const { profile: fallback } = await resolve([], {}, [jumpserver], {
+  const { profile: fallback } = await resolve(['role::env-ops','env::pre'], {}, [jumpserver], {
     'users.json': JSON.stringify({ ...hubUsers, users: hubUsers.users.filter(user => user.id !== 'ops') }),
   });
   expect(await fallback.canApprove!(approve)).toBe(false);
@@ -93,10 +103,10 @@ it('keeps the production role and project ID on the card when both GitLab lookup
 });
 
 it('completes inspections without Plan approval and retains workspace access on a default-mode resume', async () => {
-  const { repo, gitlab, notes, config, deliveryConfig, client } = await deliveryFixture(['delivery::audit']);
+  const { repo, gitlab, notes, config, deliveryConfig, client } = await deliveryFixture(['role::audit']);
   const run = vi.fn(async ({ gate, sandbox }: TurnInput) => {
     await gate.invokeExtension('mcp__detent__jms_exec', { asset_ids: ['web01'], commands: ['uptime'] });
-    expect(await gate.preflight('Write', { file_path: sandbox.workspaceRoot + '/file' })).toMatchObject({ behavior: 'allow' });
+    expect(await gate.preflight('Write', { file_path: sandbox.workspaceRoot + '/file' })).toMatchObject({ behavior: 'deny' });
     return 'Diagnostic report';
   });
   const orchestrator = new SessionOrchestrator(config, repo, gitlab, { run }, {
@@ -114,8 +124,8 @@ it('completes inspections without Plan approval and retains workspace access on 
   expect(notes.at(-1)).toContain('Diagnostic report');
 });
 
-const agentTemplates = Object.fromEntries(['release', 'audit', 'env-change', 'code-delivery', 'image-sync', 'onboarding'].map(name => {
-  const file = 'skills/' + name + '/SKILL.md';
+const agentTemplates = Object.fromEntries(['release', 'audit', 'env-ops', 'code-delivery', 'onboarding'].map(name => {
+  const file = '.claude/agents/' + name + '.md';
   return [file, readFileSync(new URL('../../../examples/hub-workspace/' + file, import.meta.url), 'utf8')];
 }));
 function tool(name: string, policy: 'readonly' | 'write') {
@@ -153,8 +163,9 @@ it('rechecks current asset membership, exclusions before accepting a standard vo
   const releasePack = { ...release, approverTier: 'standard' as const };
   const args = { ...approve, toolName: 'jms_job', toolInput: { environment: 'pre', asset_ids: ['pre1'] } };
   const tag = { ...approve, toolName: 'detent_create_release' };
-  const { profile } = await resolve(['delivery::release'], {}, [pack, releasePack], agentTemplates);
-  expect(await profile.canApprove!(tag)).toBe(true);
+  const { profile } = await resolve(['role::env-ops','env::pre'], {}, [pack, releasePack], agentTemplates);
+  const releaseProfile = (await resolve(['role::release'], {}, [pack, releasePack], agentTemplates)).profile;
+  expect(await releaseProfile.canApprove!(tag)).toBe(true);
   expect(await profile.canApprove!(args)).toBe(true);
   for (const toolInput of [{ asset_ids: ['pre1'] }, { environment: 'old', asset_ids: ['pre1'] },
     { environment: 'prod', asset_ids: ['pre1'] }, { environment: 'pre', asset_ids: [] }]) {
@@ -176,8 +187,10 @@ it.each([false, true])('rechecks human owners on outstanding cards, including wh
   const pack = { ...jumpserver, environments: {
     pre: { match: ['web01'], approverTier: 'standard', ownerRefs: includeBot ? ['group:team', 'bot'] : ['group:team'], owners: ['stale'] },
   }, validJobTargets: async () => true };
-  const { currentProfile, profile } = await resolve([], {}, [pack], files);
+  const { currentProfile, profile } = await resolve(['role::env-ops','env::pre'], {}, [pack], files);
   expect(await profile.requiresHumanApproval!(request)).toBe(true);
+  for (const toolName of ['jms_job', 'detent_merge_mr', 'detent_spawn_issue'])
+    expect(await profile.isDeterministicAutoApproved!({ ...request, toolName })).toBe(false);
   expect(await profile.canApprove!({ ...request, username: 'outsider' })).toBe(false);
   expect(await profile.canApprove!(request)).toBe(true);
   expect(await profile.canApprove!({ ...request, userId: 20 })).toBe(false);
@@ -194,6 +207,23 @@ it.each([false, true])('rechecks human owners on outstanding cards, including wh
     expect(profile.blockedMessage).toContain('users.json');
     expect(profile.enabledExtensionTools).toEqual([]);
   }
+});
+
+it('limits deterministic relay approvals to the bound release and a bot-only next station', async () => {
+  const pack = { ...jumpserver, environments: {
+    dev: { match: ['dev-host'], approverTier: 'standard', ownerRefs: ['bot'] },
+    pre: { match: ['pre-host'], approverTier: 'standard', ownerRefs: ['bot'] },
+    prod: { match: ['prod-host'], approverTier: 'prod', ownerRefs: ['group:team'] },
+  }, validJobTargets: async () => true };
+  const { profile, session, currentProfile } = await resolve(['role::release'], {}, [pack], { 'users.json': JSON.stringify(hubUsers) });
+  const input = { project: 2, commit_sha: 'a'.repeat(40), tag: 'v1', environment: 'dev' };
+  const check = (toolInput: typeof input) => profile.isDeterministicAutoApproved!({ ...approve, toolName: 'detent_spawn_issue', toolInput });
+  expect(await check(input)).toBe(true);
+  for (const environment of ['pre', 'prod']) expect(await check({ ...input, environment })).toBe(false);
+  const bound = await currentProfile({ session: { ...session, sourceKey: 'project/3/release/' + 'b'.repeat(64) } });
+  expect(await bound.isDeterministicAutoApproved!({ ...approve, toolName: 'detent_spawn_issue', toolInput: input })).toBe(false);
+  const prod = { ...approve, toolName: 'detent_spawn_issue', toolInput: { ...input, environment: 'prod' } };
+  expect(await profile.requiresHumanApproval!(prod)).toBe(true);
 });
 
 it('prioritizes explicit packs and requires tool selection when a caller supplies the profile', async () => {
@@ -217,7 +247,7 @@ it('prioritizes explicit packs and requires tool selection when a caller supplie
 it('mounts a ready production pack without an SOP and denies its outstanding card after removal', async () => {
   const name = 'publish_artifact';
   const pack: DetentCapabilityPack = { name: 'artifacts', enabled: true, approverTier: 'prod', tools: [tool(name, 'write')] };
-  const { profile, currentProfile } = await resolve([], {}, [pack], {});
+  const { profile, currentProfile } = await resolve(['role::artifacts'], {}, [pack], { '.claude/agents/artifacts.md': '---\nname: artifacts\ntools: []\nextension_tools: [publish_artifact]\n---\nPublish' });
   expect(profile.enabledExtensionTools).toEqual([name]);
   const request = { ...approve, toolName: name };
   expect(await profile.canApprove!(request)).toBe(false);
@@ -226,10 +256,13 @@ it('mounts a ready production pack without an SOP and denies its outstanding car
   const revoked = await currentProfile({ purpose: 'approval', approval: request });
   expect(revoked.blockedMessage).toBeTruthy();
   expect(await (await currentProfile()).canApprove!({ ...request, userId: 40 })).toBe(false);
+  pack.tools = [];
+  const removed = await currentProfile({ purpose: 'approval', approval: request, lookupCoreToolPolicy: async () => undefined });
+  expect(removed.blockedMessage).toBeTruthy();
 });
 
 it('notifies each project member once per denied production approval and stays silent for outsiders', async () => {
-  const { notes, repo, config, gitlab, deliveryConfig } = await deliveryFixture(['delivery::release']);
+  const { notes, repo, config, gitlab, deliveryConfig } = await deliveryFixture(['role::release']);
   const run = vi.fn();
   const listProjectApprovers = vi.fn().mockResolvedValueOnce(['detent-bot', 'sre']).mockResolvedValueOnce(['bot']);
   const orchestrator = new SessionOrchestrator(config, repo, { ...gitlab, ...hubTree(agentTemplates), listProjectApprovers }, { run }, {
@@ -239,6 +272,7 @@ it('notifies each project member once per denied production approval and stays s
   await repo.updateSessionState(session.id, { status: 'WAITING_TOOL' });
   for (let i = 0; i < 2; i++) {
     const pending = await repo.createApprovalRequest(session.id, 'TOOL_USE', 'detent_create_release', {});
+    await repo.updateApprovalNoteId(pending.id, i + 1);
     await dispatchWebhook(orchestrator, userNote('/approve', { id: 100, username: 'outside' }));
     expect(notes).toHaveLength(i);
     await Promise.all([1, 2].map(() => dispatchWebhook(orchestrator, userNote('/approve'))));
@@ -246,7 +280,7 @@ it('notifies each project member once per denied production approval and stays s
     expect(notes.at(-1)).toBe('> 🔒 @dev 无权审批该操作：需要 Hub 仓库 `org/project1`（或其父群组）的 Maintainer（40）及以上成员审批' +
       (i === 0 ? '。请 @sre 在审批卡上点 👍 放行。' : '（当前未查到非 Bot 成员，请在 `org/project1` 或其父群组添加 Maintainer 成员，或在 Hub users.json 配置 prod_approver 角色）。'));
     expect(await repo.getApproval(pending.id)).toMatchObject({ status: 'PENDING' });
-    await repo.resolveApprovalRequest(pending.id, 'EXPIRED', 'test');
+    await repo.decideFixtureApproval(pending, 'EXPIRED', 'test');
   }
   expect(run).not.toHaveBeenCalled();
   expect(listProjectApprovers.mock.calls).toEqual([[1, 40], [1, 40]]);
@@ -256,12 +290,13 @@ function userNote(note: string, user = developer) {
   return { object_kind: 'note' as const, project: hub, user, issue, object_attributes: { id: 50, note, noteable_type: 'Issue' } };
 }
 
-it.each(['', 'delivery::audit', 'delivery::env-change', 'agent::unknown'])(
-  'keeps tool availability and approval levels independent of labels (%j)', async label => {
-    const { profile } = await resolve(label ? [label] : [], {}, [jumpserver, release]);
-    expect(profile.blockedMessage).toBeUndefined();
-    expect(profile.enabledExtensionTools).toContain('jms_job');
-    expect(await profile.canApprove!(approve)).toBe(true);
-    expect(await profile.canApprove!({ ...approve, toolName: 'detent_create_release' })).toBe(false);
-    expect(await profile.canApprove!({ ...approve, toolName: 'detent_create_release', userId: 40 })).toBe(true);
-  });
+it('exposes only declared role tools and fails closed on ambiguous or unknown roles', async () => {
+  const source = [jumpserver, release];
+  expect((await resolve(['role::release'], {}, source)).profile.enabledExtensionTools).not.toContain('jms_job');
+  expect((await resolve(['role::env-ops','env::pre'], {}, source)).profile.enabledExtensionTools).toContain('jms_job');
+  const { session, currentProfile } = await resolve(['role::release'], {}, source);
+  for (const sourceKey of ['env-ops/' + session.id + '/prod', 'project/2/rollout/' + session.id + '/' + 'a'.repeat(40) + '/' + 'b'.repeat(64) + '/pre'])
+    expect((await currentProfile({ session: { ...session, sourceKey } })).blockedMessage).toContain('已绑定环境');
+  expect((await resolve(['role::unknown'], {}, source)).profile.blockedMessage).toBeTruthy();
+  expect((await resolve(['role::release','role::env-ops'], {}, source)).profile.blockedMessage).toBeTruthy();
+});

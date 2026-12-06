@@ -2,10 +2,9 @@ import type { DecisionClient } from './jev-client.js';
 import type { AppConfig } from '../config.js';
 
 export async function safeToAutoApprove(client: DecisionClient, tool: string, input: Record<string, unknown>,
-  config: Pick<AppConfig, 'jevTimeoutMs' | 'sandboxIsolation'>, description?: string) {
+  config: Pick<AppConfig, 'jevTimeoutMs'>, description?: string) {
   const response = client.decide({ tool, description, input, ...(tool === 'Bash' && {
-    sandbox: config.sandboxIsolation === 'none' ? 'Local single-turn workspace. OS-level Bash isolation is disabled. Do not assume filesystem write protection or secret isolation.' :
-      'Local isolated single-turn workspace, not a remote host; .git, Hub governance files, and host secrets are read-only or unavailable (not a production host).',
+    sandbox: 'Local isolated single-turn workspace, not a remote host; .git, Hub governance files, and host secrets are read-only or unavailable (not a production host).',
   }) }, {
     risk_class: { type: 'choice', criteria: {
       safe_reversible: tool === 'Bash' ? 'Read-only local inspection or a narrowly scoped, readily reversible change.' :

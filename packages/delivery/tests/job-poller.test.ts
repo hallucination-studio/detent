@@ -29,8 +29,8 @@ it.each(['SUCCESS', 'FAILED'] as const)('only the Pod winning the %s transition 
   options.getJobResult.mockResolvedValue(terminal);
   options.auditRepo.completeExecution.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
   await Promise.all([new DeliveryJobPoller(options).pollOnce(), new DeliveryJobPoller(options).pollOnce()]);
-  expect(options.getJobResult.mock.calls).toEqual([[row.jumpserverJobId], [row.jumpserverJobId]]);
-  expect(options.auditRepo.completeExecution.mock.calls).toEqual(Array(2).fill([row.sessionId, row.jumpserverJobId, status, result.outputSummary]));
+  expect(options.getJobResult.mock.calls).toEqual([[row.jumpserverJobId, true], [row.jumpserverJobId, true]]);
+  expect(options.auditRepo.completeExecution.mock.calls).toEqual(Array(2).fill([row.sessionId, row.jumpserverJobId, status, result.outputSummary, undefined]));
   expect(options.onCompleted).toHaveBeenCalledExactlyOnceWith(row, terminal);
 });
 
@@ -83,7 +83,7 @@ it('replays a persisted terminal result after callback failure without polling J
   options.onCompleted.mockRejectedValueOnce(Error('inbox unavailable'));
   await new DeliveryJobPoller(options).pollOnce();
   expect(options.auditRepo.acknowledgeCallback).not.toHaveBeenCalled();
-  options.auditRepo.listPendingExecutions.mockResolvedValueOnce([{ ...row, status: 'SUCCESS', outputSummary: 'healthy' }]);
+  options.auditRepo.listPendingExecutions.mockResolvedValueOnce([{ ...row, status: 'SUCCESS', callbackPending: true, outputSummary: 'healthy' }]);
   await new DeliveryJobPoller(options).pollOnce();
   expect(options.getJobResult).toHaveBeenCalledOnce();
   expect(options.onCompleted.mock.lastCall).toEqual([expect.objectContaining({ id: row.id }), result]);

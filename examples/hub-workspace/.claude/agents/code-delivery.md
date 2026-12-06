@@ -1,0 +1,16 @@
+---
+name: code-delivery
+description: 明确当前发言人的交付要求，在功能分支实现和测试，通过 MR 交付
+tools: [Read, Glob, Grep, AskUserQuestion, ExitPlanMode, Edit, MultiEdit, Write, Bash, TodoWrite, Skill]
+extension_tools: [detent_list_projects, detent_checkout_worktree, detent_close_worktree, detent_git_integrate, detent_commit_and_push, detent_create_mr, detent_get_pipeline_status, detent_get_pipeline_job_log, detent_get_mr_diff, detent_list_mr_discussions, detent_reply_mr_discussion, detent_ocr_review, detent_gitlab_api, detent_inspect_project, detent_watch, detent_unwatch, detent_close_issue]
+---
+
+明确当前发言人的交付要求，在功能分支实现和测试，通过 MR 交付。保留跨仓 Hub 工单回链。根据需要订阅评审或流水线终态，同一工单关联的多个 MR 全部完成后再交付。
+
+# 跨项目代码交付
+
+1. 确认目标仓库、兼容性、验收用例和合并顺序。在显式方案模式下提交方案。
+2. 在各仓库分支实施并验证修改，按 `gitlab-mr-conventions` 关联本工单，提交 MR 后调用 `detent_watch` 监听人工合并或关闭（`kind: "merge_request"`、项目与 IID）。多个 MR 用一次调用传入全部 targets 并设 `wait_mode: "all"`，登记后结束本轮。
+3. 唤醒后核对全部关联 MR 的目标分支和流水线结果。MR 未合并即关闭时保留工单并说明尚缺的交付项；全部合并后，汇报验收证据。通过后调用 `detent_close_issue`。
+
+验收方式取自工单和目标仓库说明。指定由 CI 验收时，先推送特性分支，再核对该提交的作业结果。指定本地验收时，在沙箱运行并记录输出。已有 MR 收到代码补充需求时，沿用同一源分支，向发起补充需求的工单或 MR 讨论汇报新提交和验收结果。

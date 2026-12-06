@@ -71,7 +71,7 @@ it('checks commit existence, tag availability and the newest pipeline in order',
   gitlab.getCommit.mockResolvedValueOnce(null);
   expect(await release.guard!(input, ctx)).toMatchObject({ ok: false, reason: expect.stringContaining('提交') });
   expect(gitlab.getTag).not.toHaveBeenCalled();
-  gitlab.getTag.mockResolvedValueOnce(tag);
+  gitlab.getTag.mockResolvedValueOnce({ ...tag, commit: { id: 'f'.repeat(40) } });
   expect(await release.guard!(input, ctx)).toMatchObject({ ok: false, reason: expect.stringContaining('已存在') });
   expect(gitlab.listPipelinesBySha).not.toHaveBeenCalled();
   gitlab.listPipelinesBySha.mockResolvedValueOnce([{ id: 2, status: 'success' }, { id: 3, status: 'failed' }])
@@ -102,7 +102,7 @@ it('escapes approval fields and quick actions and truncates only the notes previ
   expect(tagOnly).toContain('仅创建 Git Tag');
   expect(tagOnly).not.toMatch(/Release 名称|<details>/);
   await release.execute({ ...input, release_name: 'v1', release_notes: notes }, { ...ctx, approvalId: 'approval' });
-  expect(gitlab.createRelease).toHaveBeenCalledWith(7, { tag_name: input.tag_name, ref: sha, name: 'v1', description: notes });
+  expect(gitlab.createRelease).toHaveBeenCalledWith(7, { tag_name: input.tag_name, name: 'v1', description: notes });
 });
 
 it('requires approval and writes exactly one tag or release at the pinned SHA', async () => {
@@ -113,8 +113,8 @@ it('requires approval and writes exactly one tag or release at the pinned SHA', 
   expect(await release.execute(input, approved)).toEqual({
     project: input.project, tagName: tag.name, commitSha: sha, mode: 'release', releaseUrl: url,
   });
-  expect(gitlab.createRelease).toHaveBeenCalledWith(7, { tag_name: tag.name, ref: sha, name: tag.name, description: '' });
-  expect(gitlab.createTag).not.toHaveBeenCalled();
+  expect(gitlab.createRelease).toHaveBeenCalledWith(7, { tag_name: tag.name, name: tag.name, description: '' });
+  expect(gitlab.createTag).toHaveBeenCalledBefore(gitlab.createRelease);
   expect(await release.execute({ ...input, tag_only: true }, approved)).toEqual({
     project: input.project, tagName: tag.name, commitSha: sha, mode: 'tag', releaseUrl: null,
   });
@@ -131,9 +131,9 @@ it('rechecks the tag after a human approves the card', async () => {
   };
   const tool = 'mcp__detent__detent_create_release';
   await expect(new PermissionGate(context).invokeExtension(tool, input)).rejects.toBeInstanceOf(ColdHold);
-  gitlab.getTag.mockResolvedValue(tag);
+  gitlab.getTag.mockResolvedValue({ ...tag, commit: { id: 'f'.repeat(40) } });
   const approval = (await ctx.repo.getLatestPendingApproval(ctx.session.id))!;
-  await ctx.repo.resolveApprovalRequest(approval.id, 'APPROVED', 'dev');
+  await ctx.repo.decideFixtureApproval(approval, 'APPROVED', 'dev');
   const resumed = new PermissionGate({ ...context, controller: new AbortController() });
   await expect(resumed.executeApproved((await ctx.repo.getApproval(approval.id))!)).rejects.toThrow('已存在');
   expect(gitlab.createRelease).not.toHaveBeenCalled();
@@ -152,7 +152,7 @@ it('registers triggered pipelines by ID unless disabled and reports registration
   const pipeline = { id: 91, ref: 'main', status: 'pending', web_url: 'https://git.example/pipelines/91' };
   const config = loadConfig({});
   const client = Object.assign(new GitLabClient(config), gitlab);
-  const watchEngine = new WatchEngine({ gitlab: client, repo: ctx.repo, config, wakeMrSession: vi.fn(), wakeQueuedIssue: vi.fn() });
+  const watchEngine = new WatchEngine({ gitlab: client, repo: ctx.repo, config, wakeQueuedIssue: vi.fn() });
   const context = { ...ctx, watchEngine };
   const args = { project: 7, ref: 'main', variables: { RELEASE_TAG: 'v2' } };
   const triggerSchema = z.object(trigger.schema);

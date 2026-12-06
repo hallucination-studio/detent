@@ -87,6 +87,11 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
     const upstream = send(base.href.replace(/\/$/, '') + path, { method: 'POST', headers }, async response => {
       const status = response.statusCode ?? 502;
       if (status >= 300) {
+        if (status === 429 || status === 503) {
+          const retry = response.headers['retry-after'];
+          if (retry && /^\d+$/.test(retry)) res.setHeader('Retry-After', retry);
+          else if (retry && Number.isFinite(Date.parse(retry))) res.setHeader('Retry-After', new Date(retry).toUTCString());
+        }
         const raw = await readModelError(response, status, credentials);
         logError('model-transport', 'Model HTTP ' + status, credentials, raw);
         res.writeHead(status).end(formatHttpError('Model', status, raw, credentials));

@@ -10,4 +10,4 @@
 - 接口依赖、兼容要求与合并顺序：例如 API 先于前端合并
 - 现有测试命令或验证环境：
 
-/label ~"delivery::code"
+/label ~"role::code-delivery"

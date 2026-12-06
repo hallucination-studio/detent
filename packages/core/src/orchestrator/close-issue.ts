@@ -15,8 +15,13 @@ export async function checkIssueClosure(
   return profile.canCloseIssue?.({ session, repo }) ?? { ok: true };
 }
 
+export function readonlyMayClose(profile?: TurnProfile) {
+  return profile?.allowReadonlyClose === true && profile.assignedToBot === true && profile.closePolicy === 'auto' &&
+    profile.enabledExtensionTools?.includes('detent_close_issue') === true;
+}
+
 export function createCloseIssueTool(profile: TurnProfile, permissionMode: PermissionMode, schedule: (request: { summary: string }) => void) {
-  if (profile.readonly || (profile.closePolicy !== 'auto' && profile.closePolicy !== 'approve')) return;
+  if ((profile.readonly && !readonlyMayClose(profile)) || (profile.closePolicy !== 'auto' && profile.closePolicy !== 'approve')) return;
   return defineExtensionTool({
     name: 'detent_close_issue',
     description: '全部验收条件满足后登记关单请求，轮末复核通过后关闭工单。',

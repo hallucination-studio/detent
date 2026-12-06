@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync } from 'node:crypto';
 import { getEventListeners, once } from 'node:events';
 import type { AddressInfo } from 'node:net';
 import { Server, utils, type ServerChannel } from 'ssh2';
@@ -6,11 +6,13 @@ import { expect, it, onTestFinished, vi } from 'vitest';
 import { HttpJumpServerClient, loadDeliveryConfig } from '../src/index.js';
 
 async function bastion(exec: (channel: ServerChannel, command: string, user: string) => void) {
-  const key = utils.generateKeyPairSync('ed25519');
-  const publicKey = key.public.split(' ')[1];
+  const key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs1', format: 'pem' });
+  const parsed = utils.parseKey(key);
+  if (parsed instanceof Error) throw parsed;
+  const publicKey = parsed.getPublicSSH().toString('base64');
   const password = 'temporary/credential';
   const reader = 'reader-access-secret';
-  const server = new Server({ hostKeys: [key.private] }, conn => {
+  const server = new Server({ hostKeys: [key] }, conn => {
     let user = '';
     conn.on('authentication', auth => {
       if (auth.method !== 'password' || auth.password !== password) return auth.reject(['password']);
@@ -96,7 +98,7 @@ it('caps combined stream bytes and tears down a running exec on turn cancellatio
     }
   });
   const controller = new AbortController();
-  const api = client();
+  const api = client(undefined, 10000);
   const request = { assetIds: ['host'], commands: ['uptime'], signal: controller.signal };
   const large = await api.runShell(request);
   expect(large).toMatchObject({ status: 'SUCCESS', truncated: true });
@@ -112,13 +114,12 @@ it('caps combined stream bytes and tears down a running exec on turn cancellatio
   expect(fetch.mock.calls.some(([url]) => String(url).includes('/host-8/'))).toBe(false);
   await closed;
   expect(getEventListeners(controller.signal, 'abort')).toHaveLength(0);
-  expect(fetch.mock.calls.every(([, init]) => init?.signal === controller.signal)).toBe(true);
+  expect(fetch.mock.calls.every(([, init]) => init?.signal?.aborted && init.signal.reason === controller.signal.reason)).toBe(true);
 });
 
 it('expires a stalled write while the caller still holds its lease', async () => {
   const { client } = await bastion(stream => { stream.resume(); });
   const lease = new AbortController();
-  const result = await client(undefined, 350).runShell({ write: true, assetIds: ['web'], commands: ['systemctl reload nginx'], signal: lease.signal });
-  expect(result).toMatchObject({ status: 'FAILED' });
+  await expect(client(undefined, 350).runShell({ write: true, assetIds: ['web'], commands: ['systemctl reload nginx'], signal: lease.signal })).rejects.toThrow('远端执行结果待核对');
   expect(lease.signal.aborted).toBe(false);
 });

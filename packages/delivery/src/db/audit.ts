@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { escapeMarkdownCell } from '@detent/core';
-import type { Pool, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
+import type { Pool, PoolConnection, ResultSetHeader, RowDataPacket } from 'mysql2/promise';
 import { z } from 'zod';
 import type { DeliveryExecutionRecord, DeliveryExecutionTracker } from '../jumpserver/tools.js';
 
@@ -9,12 +9,16 @@ export interface DeliveryExecutionRow extends DeliveryExecutionRecord {
   outputSummary: string | null;
   createdAt: Date;
   finishedAt: Date | null;
+  callbackPending?: boolean;
+  logRetriesLeft?: number;
 }
 
 export interface DeliveryAuditRepository extends DeliveryExecutionTracker {
   acknowledgeCallback(sessionId: string, jobId: string): Promise<void>;
   listPendingExecutions(): Promise<DeliveryExecutionRow[]>;
-  completeExecution(sessionId: string, jobId: string, status: 'SUCCESS' | 'FAILED', outputSummary: string): Promise<boolean>;
+  claimLogAttempt(row: DeliveryExecutionRow): Promise<boolean>;
+  storeJobLog(id: string, output: string): Promise<void>;
+  completeExecution(sessionId: string, jobId: string, status: 'SUCCESS' | 'FAILED', outputSummary: string, logPending?: boolean): Promise<boolean>;
   listSessionExecutions(sessionId: string): Promise<DeliveryExecutionRow[]>;
 }
 
@@ -58,12 +62,44 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
     }
     const [mrColumn] = await pool.query<RowDataPacket[]>("SHOW COLUMNS FROM delivery_executions LIKE 'mr_id'");
     if (mrColumn[0]?.Null === 'NO') await pool.query('ALTER TABLE delivery_executions MODIFY mr_id CHAR(36) NULL');
+    const [cursor] = await pool.query<RowDataPacket[]>("SHOW COLUMNS FROM delivery_executions LIKE 'next_poll_at'");
+    if (!cursor.length) {
+      try { await pool.query('ALTER TABLE delivery_executions ADD next_poll_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), ADD INDEX due_executions(next_poll_at,status)'); }
+      catch (error) { if ((error as { code?: string }).code !== 'ER_DUP_FIELDNAME') throw error; }
+    }
+    const [retry] = await pool.query<RowDataPacket[]>("SHOW COLUMNS FROM delivery_executions LIKE 'log_retries_left'");
+    if (!retry.length) {
+      try { await pool.query('ALTER TABLE delivery_executions ADD log_retries_left TINYINT UNSIGNED NOT NULL DEFAULT 0'); }
+      catch (error) { if ((error as { code?: string }).code !== 'ER_DUP_FIELDNAME') throw error; }
+    }
+    const [poll] = await pool.query<RowDataPacket[]>("SHOW COLUMNS FROM delivery_executions LIKE 'needs_poll'");
+    if (!poll.length) {
+      try { await pool.query(`ALTER TABLE delivery_executions ADD needs_poll BOOLEAN AS
+        (status IN ('PENDING','RUNNING') OR callback_pending OR log_retries_left>0) VIRTUAL,
+        ADD INDEX pending_due(needs_poll,next_poll_at,id)`); }
+      catch (error) { if ((error as { code?: string }).code !== 'ER_DUP_FIELDNAME') throw error; }
+    }
+    const [unique] = await pool.query<RowDataPacket[]>("SHOW INDEX FROM delivery_executions WHERE Key_name='one_execution_per_approval'");
+    if (!unique.length) {
+      try { await pool.query('ALTER TABLE delivery_executions ADD UNIQUE INDEX one_execution_per_approval(approval_id)'); }
+      catch (error) { if ((error as { code?: string }).code !== 'ER_DUP_KEYNAME') throw error; }
+    }
+    await pool.query(`CREATE TABLE IF NOT EXISTS delivery_inspections (
+      id CHAR(36) PRIMARY KEY, session_id CHAR(36) NOT NULL, environment VARCHAR(64), target_assets JSON NOT NULL,
+      started_at DATETIME(3) NOT NULL, finished_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      FOREIGN KEY (session_id) REFERENCES issue_sessions(id), INDEX (session_id, finished_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
     this.pool = pool;
   }
 
   private get db(): Pool {
     if (!this.pool) throw Error('Delivery audit repository has not been initialized');
     return this.pool;
+  }
+
+  async recordInspection(sessionId: string, environment: string | undefined, assets: string[], startedAt: Date) {
+    await this.db.execute('INSERT INTO delivery_inspections (id, session_id, environment, target_assets, started_at) VALUES (?,?,?,?,?)',
+      [randomUUID(), sessionId, environment ?? null, JSON.stringify(assets), startedAt]);
   }
 
   async recordExecution(r: DeliveryExecutionRecord) {
@@ -73,6 +109,16 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, IF(?, NOW(3), NULL))`,
     [randomUUID(), r.sessionId, r.mrId, r.approvalId, r.agentProfile, r.jumpserverJobId, r.jumpserverJobUrl,
       r.playbookPath, r.commitSha, JSON.stringify(r.targetAssets), r.status, isTerminal(r.status)]);
+  }
+
+  async confirmSubmission(sessionId: string, approvalId: string, job: { jobId: string; jobUrl: string; status: string }) {
+    const status = z.enum(['PENDING','RUNNING','SUCCESS','FAILED']).parse(job.status);
+    const terminal = isTerminal(status);
+    const [result] = await this.db.execute<ResultSetHeader>(`UPDATE delivery_executions SET jumpserver_job_id=?,jumpserver_job_url=?,
+      status=?,finished_at=IF(?,NOW(3),NULL),callback_pending=?,log_retries_left=?,next_poll_at=NOW(3)
+      WHERE session_id=? AND approval_id=? AND status='UNCONFIRMED'`,
+    [job.jobId, job.jobUrl, status, terminal, terminal, terminal ? 3 : 0, sessionId, approvalId]);
+    if (!result.affectedRows) throw Error('提交审计行已变更');
   }
 
   async hasSessionJob(sessionId: string, jobId: string) {
@@ -91,30 +137,47 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
     [status, outputSummary, isTerminal(status), sessionId, jobId, status, status]);
   }
 
-  async completeExecution(sessionId: string, jobId: string, status: 'SUCCESS' | 'FAILED', outputSummary: string) {
+  async completeExecution(sessionId: string, jobId: string, status: 'SUCCESS' | 'FAILED', outputSummary: string, logPending = false) {
     const [result] = await this.db.execute<ResultSetHeader>(`UPDATE delivery_executions SET status=?, output_summary=?,
-      callback_pending=TRUE, finished_at=COALESCE(finished_at, NOW(3)) WHERE session_id=? AND jumpserver_job_id=? AND status IN ('PENDING', 'RUNNING')`,
-    [status, outputSummary, sessionId, jobId]);
+      callback_pending=TRUE, log_retries_left=?, finished_at=COALESCE(finished_at, NOW(3)) WHERE session_id=? AND jumpserver_job_id=? AND status IN ('PENDING', 'RUNNING')`,
+    [status, outputSummary, logPending ? 3 : 0, sessionId, jobId]);
     return result.affectedRows > 0;
   }
 
+  async claimLogAttempt(row: DeliveryExecutionRow) {
+    if (!row.logRetriesLeft) return false;
+    const [result] = await this.db.execute<ResultSetHeader>(`UPDATE delivery_executions SET log_retries_left=log_retries_left-1
+      WHERE id=? AND log_retries_left=? AND log_retries_left>0`, [row.id, row.logRetriesLeft]);
+    return result.affectedRows > 0;
+  }
+  async storeJobLog(id: string, output: string) {
+    await this.db.execute('UPDATE delivery_executions SET output_summary=?,log_retries_left=0 WHERE id=?', [output,id]);
+  }
   async acknowledgeCallback(sessionId: string, jobId: string) {
     await this.db.execute('UPDATE delivery_executions SET callback_pending=FALSE WHERE session_id=? AND jumpserver_job_id=? AND callback_pending=TRUE', [sessionId, jobId]);
   }
 
-  listPendingExecutions() {
-    return this.listExecutions("WHERE status IN ('PENDING', 'RUNNING') OR callback_pending=TRUE ORDER BY created_at ASC LIMIT 50", []);
+  async listPendingExecutions() {
+    const cx = await this.db.getConnection();
+    try {
+      await cx.beginTransaction();
+      const due = await this.listExecutions("WHERE needs_poll=TRUE AND next_poll_at<=NOW(3) ORDER BY next_poll_at,id LIMIT 50 FOR UPDATE SKIP LOCKED", [], cx);
+      if (due.length) await cx.query('UPDATE delivery_executions SET next_poll_at=TIMESTAMPADD(SECOND,LEAST(120,5+TIMESTAMPDIFF(MINUTE,created_at,NOW(3))),NOW(3)) WHERE id IN (?)', [due.map(row => row.id)]);
+      await cx.commit();
+      return due;
+    } catch (error) { await cx.rollback(); throw error; }
+    finally { cx.release(); }
   }
 
   listSessionExecutions(sessionId: string) {
     return this.listExecutions('WHERE session_id=? ORDER BY created_at ASC, id ASC', [sessionId]);
   }
 
-  private async listExecutions(clause: string, params: string[]): Promise<DeliveryExecutionRow[]> {
-    const [rows] = await this.db.execute<SqlRow[]>(`SELECT id, session_id AS sessionId, mr_id AS mrId,
+  private async listExecutions(clause: string, params: string[], db: Pool | PoolConnection = this.db): Promise<DeliveryExecutionRow[]> {
+    const [rows] = await db.execute<SqlRow[]>(`SELECT id, session_id AS sessionId, mr_id AS mrId,
       approval_id AS approvalId, agent_profile AS agentProfile, jumpserver_job_id AS jumpserverJobId,
       jumpserver_job_url AS jumpserverJobUrl, playbook_path AS playbookPath, commit_sha AS commitSha,
-      target_assets AS targetAssets, status, output_summary AS outputSummary, created_at AS createdAt,
+      target_assets AS targetAssets, callback_pending AS callbackPending, log_retries_left AS logRetriesLeft, status, output_summary AS outputSummary, created_at AS createdAt,
       finished_at AS finishedAt FROM delivery_executions ${clause}`, params);
     return rows.map(row => ({
       ...row, targetAssets: assetList.parse(typeof row.targetAssets === 'string' ? JSON.parse(row.targetAssets) : row.targetAssets),

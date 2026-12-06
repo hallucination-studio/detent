@@ -21,21 +21,3 @@ export function createIssueChannel(
     syncStatusLabel: status => gitlab.syncIssueStatusLabel(project, iid, status),
   };
 }
-
-export function createMrChannel(
-  gitlab: Pick<GitLabClient, 'createMergeRequestNote' | 'updateMergeRequestNote' |
-    'createMergeRequestDiscussionNote' | 'updateMergeRequestDiscussionNote'> & Partial<Pick<GitLabClient, 'getMergeRequestNote'>>,
-  project: number, iid: number, discussionId?: string,
-): SessionChannel {
-  return {
-    approvalProjectId: project,
-    getNote: gitlab.getMergeRequestNote && (id => gitlab.getMergeRequestNote!(project, iid, id)),
-    createNote: body => discussionId
-      ? gitlab.createMergeRequestDiscussionNote(project, iid, discussionId, body)
-      : gitlab.createMergeRequestNote(project, iid, body),
-    updateNote: (id, body) => discussionId
-      ? gitlab.updateMergeRequestDiscussionNote(project, iid, discussionId, id, body)
-      : gitlab.updateMergeRequestNote(project, iid, id, body),
-    syncStatusLabel: async () => {},
-  };
-}

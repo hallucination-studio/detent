@@ -89,7 +89,7 @@ export function describePlan(plan: string): ApprovalCardSpec {
 /** Fact values can include links and inline code. Producers escape untrusted cells. */
 export function renderInteraction(spec: InteractionSpec, kind: InteractionTicket['kind'], refKey: string) {
   const { icon, title, badge, facts, summary, body, details, approverHint = '项目成员', options, url } = spec;
-  const guidance = kind === 'ask_user' ? '> 💬 直接回复“按推荐方案”或选项编号即可继续（或回复 /abort 取消）。'
+  const guidance = kind === 'ask_user' ? '> 💬 此前的补充会随下一轮一并处理。请在此卡后直接回复“按推荐方案”或选项编号即可继续（或回复 /abort 取消）。'
     : '> 请' + approverHint + '点 👍 或回复 `/approve` 放行 · 👎 或 `/reject <原因>` 拒绝';
   return renderNote([
     '### ' + (icon ? icon + ' ' : '') + title + (badge ? ' [' + escapeTableCell(badge) + ']' : ''),
@@ -231,6 +231,7 @@ export class NoteStreamer {
     this.schedule();
   }
   private timer?: NodeJS.Timeout;
+  private finished = false;
   private pending = Promise.resolve('');
   private revision = 0;
   private written = -1;
@@ -253,6 +254,7 @@ export class NoteStreamer {
     this.schedule();
   }
   private schedule() {
+    if (this.finished) return;
     this.revision++;
     if (!this.timer)
       this.timer = setTimeout(() => {
@@ -284,5 +286,9 @@ export class NoteStreamer {
       this.revision++;
     }
     return this.write();
+  }
+  finish(heading?: string) {
+    this.finished = true;
+    return this.flush(heading);
   }
 }

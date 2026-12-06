@@ -1,19 +1,58 @@
-import { DETENT_WEBHOOK_EVENTS } from '@detent/core';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { dirname, posix, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
-import { parseArgs, parseEnv } from 'node:util';
+import { parseArgs, parseEnv, promisify } from 'node:util';
 
 interface User { id: number; username: string }
 interface Project { id: number; path_with_namespace: string; default_branch: string | null; web_url: string }
 const list = (s = '') => s.split(',').map(v => v.trim()).filter(Boolean);
 
+// Retry only explicit not-found responses during repository provisioning.
+// Network failures can have an unknown write outcome and must reach the caller.
+export async function waitForGitLab(request: () => Promise<Response>) {
+  const deadline = Date.now() + 15000;
+  let backoff = 200;
+  for (;;) {
+    const result = await request();
+    const remaining = deadline - Date.now();
+    if (result.status !== 404 || remaining <= 0) return result;
+    await result.body?.cancel();
+    await delay(Math.min(remaining, backoff));
+    backoff = Math.min(2000, backoff * 2);
+  }
+}
+
+export async function mergeTemplate(path: string, local: string, previous: string, upstream: string) {
+  if (local === previous || local === upstream) return upstream;
+  if (upstream === previous) return local;
+  const [ours, base, theirs] = [local, previous, upstream].map(v => Buffer.from(v, 'base64'));
+  // Independent additions after the last complete line of a Markdown document can both be retained.
+  if (path.toLowerCase().endsWith('.md') && base.length && base.at(-1) === 10 &&
+      ours.subarray(0, base.length).equals(base) && theirs.subarray(0, base.length).equals(base)) {
+    if (theirs.subarray(0, ours.length).equals(ours)) return upstream;
+    if (ours.subarray(0, theirs.length).equals(theirs)) return local;
+    const separator = theirs.at(-1) === 10 ? Buffer.alloc(0) : Buffer.from('\n');
+    return Buffer.concat([theirs, separator, ours.subarray(base.length)]).toString('base64');
+  }
+  const dir = await mkdtemp(resolve(tmpdir(), 'detent-template-'));
+  try {
+    const paths = ['local', 'previous', 'upstream'].map(name => resolve(dir, name));
+    await Promise.all([ours, base, theirs].map((v, i) => writeFile(paths[i], v, { mode: 0o600 })));
+    const { stdout } = await promisify(execFile)('git', ['merge-file', '-p', ...paths], { encoding: 'buffer', maxBuffer: 16 * 1024 * 1024 });
+    return stdout.toString('base64');
+  } catch {
+    throw Error('Cannot safely combine the local and official Hub template changes: ' + path);
+  } finally { await rm(dir, { recursive: true, force: true }); }
+}
+
 async function templateFiles(root: string, dir = ''): Promise<string[]> {
   const paths: string[] = [];
   for (const entry of await readdir(resolve(root, dir), { withFileTypes: true })) {
-    if (entry.name === '.DS_Store') continue;
+    if (entry.name === '.DS_Store' || entry.name === '.git' || entry.name === '.env' || entry.name.startsWith('.env.')) continue;
     const path = posix.join(dir, entry.name);
     if (entry.isDirectory()) paths.push(...await templateFiles(root, path));
     else if (entry.isFile()) paths.push(path);
@@ -22,6 +61,7 @@ async function templateFiles(root: string, dir = ''): Promise<string[]> {
 }
 
 export async function bootstrap(env = process.env, args = process.argv.slice(2)) {
+  const { DETENT_WEBHOOK_EVENTS } = await import('@detent/core');
   const { values } = parseArgs({ args, options: { 'env-out': { type: 'string' }, 'welcome-issue': { type: 'boolean' } } });
   const out = resolve(values['env-out'] ?? env.DETENT_ENV_OUT ?? '.env');
   await mkdir(dirname(out), { recursive: true });
@@ -107,15 +147,20 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     token = pat.token;
   }
 
+  async function initializeRepository(p: Project) {
+    const branch = p.default_branch || 'main';
+    const file = '/projects/' + p.id + '/repository/files/README.md';
+    const written = await waitForGitLab(() => request(file, 'POST', {
+      branch, content: '# ' + p.path_with_namespace + '\n', commit_message: 'Initialize repository',
+    }));
+    if (!written.ok && (written.status !== 400 || !await lookup(file + '?ref=' + encodeURIComponent(branch)))) check(written, file);
+    await written.body?.cancel();
+    p.default_branch = branch;
+  }
   async function project(ref: string, initializeWithReadme: boolean): Promise<{ project: Project; created: boolean }> {
     const found = await lookup<Project & { empty_repo?: boolean }>('/projects/' + encodeURIComponent(ref));
     if (found) {
-      if (initializeWithReadme && (found.empty_repo || !found.default_branch)) {
-        found.default_branch = 'main';
-        await json('/projects/' + found.id + '/repository/files/README.md', 'POST', {
-          branch: 'main', content: '# ' + found.path_with_namespace + '\n', commit_message: 'Initialize repository',
-        });
-      }
+      if (initializeWithReadme && (found.empty_repo || !found.default_branch)) await initializeRepository(found);
       return { project: found, created: false };
     }
     const parts = ref.split('/');
@@ -132,52 +177,148 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
       parent = namespace.id;
     }
     const created = await json<Project>('/projects', 'POST', {
-      name, path: name, namespace_id: parent, initialize_with_readme: initializeWithReadme, ...(initializeWithReadme && { default_branch: 'main' }),
+      name, path: name, namespace_id: parent, initialize_with_readme: false,
     });
+    if (initializeWithReadme) await initializeRepository(created);
     return { project: created, created: true };
   }
-  async function member(resource: string, u: User, level: number) {
+  async function member(resource: string, u: User, level: number, reconcileGroup = false) {
     const path = resource + '/members';
     const effective = await lookup<{ access_level: number }>(path + '/all/' + u.id);
-    if (effective && effective.access_level >= level) return false;
-    const direct = effective && await lookup(path + '/' + u.id);
+    const direct = effective && (reconcileGroup || effective.access_level < level)
+      ? await lookup<{ access_level: number }>(path + '/' + u.id) : null;
+    if (effective && effective.access_level >= level && !(reconcileGroup && direct?.access_level === 40)) return false;
+    if (reconcileGroup && direct?.access_level === 40 && (!admin || admin === token))
+      throw Error('将旧目标群组授权从 Maintainer 调整为 Developer 需要单独的 GITLAB_ADMIN_TOKEN 维护成员与 Webhook。');
     await json(direct ? path + '/' + u.id : path, direct ? 'PUT' : 'POST', { user_id: u.id, access_level: level });
     return true;
   }
 
-  const { project: hub, created } = await project(env.GITLAB_HUB_PROJECT_ID || env.DETENT_HUB_PROJECT || 'ai/workspace-hub', false);
+  const { project: hub, created } = await project(env.GITLAB_HUB_PROJECT_ID || env.DETENT_HUB_PROJECT || 'ai/workspace-hub', true);
   const root = '/projects/' + hub.id;
   hub.default_branch ||= 'main';
-  let ownerGranted = false;
   if (admin) {
-    ownerGranted = await member(root, bot, 50);
+    await member(root, bot, 50);
   } else {
     const access = await lookup<{ access_level: number }>(root + '/members/all/' + bot.id, token);
     if (!access || access.access_level < 40)
       throw Error('Grant @' + bot.username + ' Maintainer (40) or Owner (50) on the Hub project ' + hub.path_with_namespace + ' first');
   }
+  const branch = root + '/repository/branches/' + encodeURIComponent(hub.default_branch);
+  const ready = await waitForGitLab(() => request(branch, 'GET', undefined, token));
+  check(ready, branch);
+  const head = (await ready.json() as { commit?: { id: string } }).commit?.id;
   const templateDir = env.DETENT_HUB_TEMPLATE_DIR ?? fileURLToPath(new URL('../examples/hub-workspace', import.meta.url));
   const files = new Set(await templateFiles(templateDir));
   const templateInstructions = files.has('AGENTS.md') ? 'AGENTS.md' : 'AGENT.md';
   const hasLegacy = files.delete('AGENT.md');
   const override = env.DETENT_AGENTS_MD_FILE ?? env.DETENT_AGENT_MD_FILE;
   if (override || hasLegacy) files.add('AGENTS.md');
+  const manifestPath = '.detent-template-baseline.json';
+  files.delete(manifestPath);
+  type RemoteFile = { content: string; last_commit_id: string };
+  const readAt = (path: string, ref: string) => lookup<RemoteFile>(root + '/repository/files/' +
+    encodeURIComponent(path) + '?ref=' + encodeURIComponent(ref), token);
+  const at = head ?? hub.default_branch;
+  const manifest = created ? null : await readAt(manifestPath, at);
+  const previousTemplates = new Map<string, string>();
+  if (manifest) {
+    const data: unknown = JSON.parse(Buffer.from(manifest.content, 'base64').toString());
+    if (!data || typeof data !== 'object' || Array.isArray(data)) throw Error('Invalid Hub template baseline');
+    for (const [path, value] of Object.entries(data)) {
+      if (typeof value !== 'string') throw Error('Invalid Hub template baseline entry');
+      previousTemplates.set(path, value);
+    }
+  }
+  const current = new Map<string, RemoteFile | null>();
+  const official = new Map<string, string>();
   for (const path of [...files].sort()) {
-    const file = root + '/repository/files/' + encodeURIComponent(path);
-    for (let retries = 0; ; retries++) {
-      const exists = await lookup(file + '?ref=' + encodeURIComponent(hub.default_branch), token);
-      if (exists && !(created && path === 'README.md')) break;
-      if (path === 'AGENTS.md' && !created &&
-        await lookup(root + '/repository/files/AGENT.md?ref=' + encodeURIComponent(hub.default_branch), token)) break;
-      const source = path === 'AGENTS.md' ? override ?? resolve(templateDir, templateInstructions) : resolve(templateDir, path);
-      const content = await readFile(source, 'base64');
-      const res = await request(file, exists ? 'PUT' : 'POST', { branch: hub.default_branch, content, encoding: 'base64', commit_message: 'Seed ' + path }, token);
-      if (res.status !== 404 || !ownerGranted || retries === 3) {
-        check(res, file);
-        break;
+    const existing = await readAt(path, at);
+    if (path === 'AGENTS.md' && !existing && !created && await readAt('AGENT.md', at)) continue;
+    const source = path === 'AGENTS.md' ? override ?? resolve(templateDir, templateInstructions) : resolve(templateDir, path);
+    current.set(path, existing ?? null);
+    official.set(path, await readFile(source, 'base64'));
+    if (manifest || created || !existing || !head) continue;
+    // Older installations recorded the original published bytes in a seed commit.
+    const history = await all<{ id: string; title: string }>(root + '/repository/commits?ref_name=' +
+      encodeURIComponent(head) + '&path=' + encodeURIComponent(path), token);
+    const seed = history.find(c => c.title === 'Seed Detent workspace templates');
+    if (seed) {
+      const original = await readAt(path, seed.id);
+      if (original) previousTemplates.set(path, original.content.replace(/\s/g, ''));
+    }
+  }
+  const upgrading = Boolean(manifest || previousTemplates.size);
+  type Action = { action: 'create' | 'update'; file_path: string; content: string; encoding: 'base64'; last_commit_id?: string };
+  const actions: Action[] = [];
+  const next = new Map(previousTemplates);
+  for (const [path, upstream] of official) {
+    const file = current.get(path);
+    const prior = previousTemplates.get(path);
+    const local = file?.content.replace(/\s/g, '');
+    if (file && prior === undefined && !(created && path === 'README.md')) continue;
+    if (!file && prior !== undefined) continue; // Retain a team's intentional deletion.
+    const merged = prior !== undefined && local !== undefined ? await mergeTemplate(path, local, prior, upstream) : upstream;
+    next.set(path, upstream);
+    if (merged !== local) actions.push({ action: file ? 'update' : 'create', file_path: path, content: merged,
+      encoding: 'base64', ...(file && { last_commit_id: file.last_commit_id }) });
+  }
+  const baseline = Buffer.from(JSON.stringify(Object.fromEntries(next), null, 2) + '\n').toString('base64');
+  if (next.size && (manifest ? baseline !== manifest.content.replace(/\s/g, '') : actions.length)) {
+    actions.push({ action: manifest ? 'update' : 'create', file_path: manifestPath, content: baseline,
+      encoding: 'base64', ...(manifest && { last_commit_id: manifest.last_commit_id }) });
+  }
+  if (actions.length && upgrading) {
+    if (!head) throw Error('Cannot upgrade templates without a pinned Hub revision');
+    const digest = createHash('sha256').update(baseline).digest('hex').slice(0, 32);
+    const source = 'detent/upgrade-' + digest;
+    const ref = root + '/repository/branches/' + encodeURIComponent(source);
+    async function verifyProposal() {
+      const tip = await lookup<{ commit: { id: string; parent_ids: string[] } }>(ref, token);
+      if (!tip) return false;
+      if (tip.commit.parent_ids.length !== 1 || tip.commit.parent_ids[0] !== head) throw Error('Unexpected Hub upgrade branch parent');
+      const diff = await all<{ new_path: string }>(root + '/repository/commits/' + tip.commit.id + '/diff', token);
+      if (diff.length !== actions.length || diff.some(d => !actions.some(a => a.file_path === d.new_path)))
+        throw Error('Unexpected files on Hub upgrade branch');
+      for (const action of actions) {
+        if ((await readAt(action.file_path, tip.commit.id))?.content.replace(/\s/g, '') !== action.content)
+          throw Error('Unexpected Hub upgrade branch content: ' + action.file_path);
       }
-      console.warn('GitLab HTTP 404 写入 ' + path + '，等待 Hub 授权生效后重试 (' + (retries + 1) + '/3)');
-      await delay(1500);
+      return true;
+    }
+    if (!await verifyProposal()) {
+      const path = root + '/repository/commits';
+      const result = await request(path, 'POST', { branch: source, start_sha: head,
+        commit_message: 'Propose Detent workspace template upgrade', actions }, token);
+      if (!result.ok && !await verifyProposal()) check(result, path);
+      await result.body?.cancel();
+    }
+    const reviews = root + '/merge_requests';
+    const existing = async () => (await all<{ source_project_id: number; target_project_id: number }>(
+      reviews + '?state=opened&source_branch=' + encodeURIComponent(source) +
+      '&target_branch=' + encodeURIComponent(hub.default_branch!), token))
+      .filter(mr => mr.source_project_id === hub.id && mr.target_project_id === hub.id);
+    if (!(await existing()).length) {
+      const result = await request(reviews, 'POST', { source_branch: source, target_branch: hub.default_branch,
+        title: '升级 Detent 工作区模板', description: '保留当前 Hub 的团队配置。请维护者评审模板和安装基线的变更。' }, token);
+      if (!result.ok && !(await existing()).length) check(result, reviews);
+      await result.body?.cancel();
+    }
+  } else if (actions.length) {
+    const path = root + '/repository/commits';
+    for (let start = 0; start < actions.length;) {
+      const batch: Action[] = [];
+      let bytes = 0;
+      do {
+        const action = actions[start++];
+        batch.push(action);
+        bytes += action.content.length;
+      } while (start < actions.length && batch.length < 50 && bytes + actions[start].content.length <= 4 * 1024 * 1024);
+      const result = await waitForGitLab(() => request(path, 'POST', {
+        branch: hub.default_branch, commit_message: 'Seed Detent workspace templates', actions: batch,
+      }, token));
+      check(result, path);
+      await result.body?.cancel();
     }
   }
   const labels = await all<{ name: string }>(root + '/labels', token);
@@ -185,7 +326,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     'detent::planning': '#428BCA', 'detent::waiting-approval': '#E67E22', 'detent::coding': '#1F75CB',
     'detent::idle': '#7F8C8D', 'detent::failed': '#D9534F', 'detent::done': '#1AAA55',
   };
-  for (const name of [...Object.keys(palette), 'delivery::audit', 'delivery::env-change', 'delivery::code', 'delivery::release', 'agent::image-sync', 'agent::onboarding', 'branch::promote']) {
+  for (const name of [...Object.keys(palette), 'role::audit', 'role::env-ops', 'role::env-rollout', 'role::code-delivery', 'role::release', 'role::onboarding', 'role::branch-sync', 'role::branch-promote', 'role::mr-assist', 'env::dev', 'env::pre', 'env::prod']) {
     if (!labels.some(l => l.name === name)) await json(root + '/labels', 'POST', { name, color: palette[name] ?? '#6B4FBB' }, token);
   }
   for (const entry of list(env.DETENT_HUB_MEMBERS)) {
@@ -205,7 +346,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
   for (const ref of list(env.DETENT_TARGET_PROJECTS)) addTarget((await project(ref, true)).project);
   for (const id of groupIds) {
     const path = '/groups/' + id;
-    await member(path, bot, 40);
+    await member(path, bot, 30, true);
     for (const p of await all<Project>(path + '/projects?include_subgroups=true&archived=false'))
       addTarget(p);
   }
@@ -214,15 +355,15 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     if (!isHub) await member('/projects/' + p.id, bot, 30);
     const credential = isHub ? token : admin || token;
     const path = '/projects/' + p.id + '/hooks';
-    const hook = (await all<{ id: number; url: string }>(path, credential)).find(h => h.url === hookUrl);
+    const hook = (await all<{ id: number; url: string; push_events?: boolean }>(path, credential)).find(h => h.url === hookUrl);
     await json(hook ? path + '/' + hook.id : path, hook ? 'PUT' : 'POST', {
-      ...DETENT_WEBHOOK_EVENTS, url: hookUrl, token: secret, enable_ssl_verification: ssl === 'true',
+      ...DETENT_WEBHOOK_EVENTS, push_events: hook?.push_events ?? DETENT_WEBHOOK_EVENTS.push_events, url: hookUrl, token: secret, enable_ssl_verification: ssl === 'true',
     }, credential);
   }
 
   const template = await readFile(new URL('../.env.example', import.meta.url), 'utf8');
   const defaults = parseEnv(template);
-  const output: Record<string, string> = {};
+  const output: Record<string, string> = Object.fromEntries(Object.entries(previous).filter((entry): entry is [string, string] => entry[1] !== undefined));
   for (const [, key] of template.matchAll(/^(?:# )?([A-Z][A-Z_0-9]*)=/gm)) {
     const value = key === 'DETENT_PUBLIC_URL' ? publicUrl : env[key] ?? previous[key] ?? defaults[key];
     if (value !== undefined) output[key] = value;

@@ -43,11 +43,11 @@ it('recovers an expired turn once across pods, reports exhaustion and wakes stra
     expect(await repo.drainSessionInbox(waiting.id)).toHaveLength(1);
     const card = await repo.createApprovalRequest(waiting.id, 'ASK_USER', 'AskUserQuestion', {});
     await repo.enqueueSessionInbox({ sessionId: waiting.id, eventId: 'system', sourceKind: 'system', content: 'pipeline complete' });
+    expect((await repo.listSessionsWithPendingInbox()).map(s => s.id)).toEqual([waiting.id]);
+    await repo.updateApprovalNoteId(card.id, 7);
     expect(await repo.listSessionsWithPendingInbox()).toEqual([]);
     gitlab.hasApprovalPermission.mockResolvedValue(true);
-    await repo.enqueueSessionInbox({ sessionId: waiting.id, eventId: 'answer', sourceKind: 'note',
-      senderId: 8, senderUsername: 'reviewer', content: '选第二项' });
-    await new Watchdog(other, report).scan();
+    await other.handleUserIntent(1, 4, { type: 'PROMPT', userId: 8, username: 'reviewer', comment: '选第二项' }, 'answer');
     expect(await repo.getApproval(card.id)).toMatchObject({ status: 'APPROVED', decidedBy: 'reviewer', decisionComment: '选第二项' });
     expect(await repo.getSession(waiting.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
 
@@ -115,6 +115,32 @@ it('revises a plan when a comment arrives during publication of its approval car
   }
 });
 
+it('finishes the last SDK plan trace before another pod can vote on the same note', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-plan-trace-'));
+  try {
+    const { repo, gitlab, run, pod, config } = await setup(root);
+    config.noteStreamThrottleMs = 60000;
+    const session = await repo.getOrCreateSession(1, 5, 'plan');
+    const writes: { body: string; leased: boolean }[] = [];
+    gitlab.updateIssueNote.mockImplementation(async (_project, _iid, _note, body) => {
+      writes.push({ body, leased: Boolean((await repo.getSession(session.id))?.lockedByPod) });
+    });
+    run.mockImplementation(async ({ gate, progress }) => {
+      try {
+        await gate.canUseTool('ExitPlanMode', { plan: 'Update the service' });
+        return '';
+      } finally {
+        progress({ id: 'final-step', name: 'ExitPlanMode', input: '', result: 'plan ready for review' });
+      }
+    });
+    await pod.resumeSession(session.id, 'plan', { permissionMode: 'plan' });
+    expect((await repo.getSession(session.id))?.lockedByPod).toBeNull();
+    expect(writes.at(-1)).toEqual({ body: expect.stringContaining('plan ready for review'), leased: true });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('starts and stops one low-frequency timer, including when disabled', async () => {
   const repo = new InMemoryDetentRepository();
   const scan = vi.spyOn(repo, 'listExpiredActiveSessions');
@@ -150,8 +176,10 @@ it('dispatches an HTTP note into the inbox before the opening webhook releases i
   const identity = vi.spyOn(GitLabClient.prototype, 'initBotIdentity').mockResolvedValue();
   const watches = vi.spyOn(MySqlDetentRepository.prototype, 'listProjectPendingWatches').mockResolvedValue([]);
   const policy = vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockResolvedValue(null);
+  const journal = (['receiveWebhook','listDueWebhookKeys','claimWebhooks','renewWebhooks','finishWebhooks'] as const)
+    .map(name => vi.spyOn(MySqlDetentRepository.prototype, name).mockImplementation(repo[name].bind(repo)));
   const lookup = vi.spyOn(MySqlDetentRepository.prototype, 'getSessionByIssue').mockImplementation(repo.getSessionByIssue.bind(repo));
-  const inbox = vi.spyOn(MySqlDetentRepository.prototype, 'enqueueSessionInbox').mockImplementation(repo.enqueueSessionInbox.bind(repo));
+  const inbox = vi.spyOn(MySqlDetentRepository.prototype, 'routeUserNote').mockImplementation(repo.routeUserNote.bind(repo));
   const lease = vi.spyOn(MySqlDetentRepository.prototype, 'acquireSessionLease').mockImplementation(repo.acquireSessionLease.bind(repo));
   let release!: () => void;
   const hold = new Promise<void>(resolve => { release = resolve; });
@@ -175,7 +203,7 @@ it('dispatches an HTTP note into the inbox before the opening webhook releases i
   } finally {
     release();
     await app.close();
-    for (const mock of [schema, identity, lookup, inbox, lease, opened, policy, watches]) mock.mockRestore();
+    for (const mock of [...journal, schema, identity, lookup, inbox, lease, opened, policy, watches]) mock.mockRestore();
   }
 });
 
@@ -213,9 +241,7 @@ it('deduplicates system callbacks and preserves the stored mode for system-only 
   try {
     const { repo, pod, other, run } = await setup(root);
     const s = await repo.getOrCreateSession(1, 5, 'callback');
-    const mr = await repo.getOrCreateMrSession(1, 5, 'MR');
     expect(await pod.deliverSystemEvent('missing', 'job/1', 'ignored')).toBe(false);
-    expect(await pod.deliverSystemEvent(mr.id, 'job/1', 'ignored')).toBe(false);
     const turns: [string, string][] = [];
     run.mockImplementation(async t => {
       turns.push([t.prompt, t.session.permissionMode]);

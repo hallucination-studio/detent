@@ -51,11 +51,11 @@ export async function validateShellCommands(commands: readonly string[], decisio
 
 export function buildBatchShellScript(commands: readonly string[]) {
   if (commands.length === 1) return commands[0];
-  const lines = ['set +e'];
+  const lines = ['set +e', 'detent_status=0'];
   for (const [index, cmd] of commands.entries()) {
     const quoted = "'" + cmd.replaceAll("'", "'\\''") + "'";
     lines.push(`printf '=== [%d/%d] %s ===\\n' ${index + 1} ${commands.length} ${quoted}`,
-      '(', cmd, ')', `printf '[rc=%d]\\n' "$?"`);
+      '(', cmd, ')', 'detent_rc=$?', '[ "$detent_rc" -eq 0 ] || detent_status=$detent_rc', `printf '[rc=%d]\\n' "$detent_rc"`);
   }
-  return [...lines, 'exit 0'].join('\n');
+  return [...lines, 'exit "$detent_status"'].join('\n');
 }

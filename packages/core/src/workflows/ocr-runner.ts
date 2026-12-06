@@ -164,7 +164,7 @@ const envelope = z.object({
 });
 
 type ReviewParams = {
-  scratchDir: string; repoDir: string; baseRef: string; headRef: string; rules: OcrRuleEntry[]; excludes?: string[];
+  changedFiles?: readonly string[]; scratchDir: string; repoDir: string; baseRef: string; headRef: string; rules: OcrRuleEntry[]; excludes?: string[];
   blockingSeverities?: readonly OcrSeverity[]; effort?: 'low' | 'medium' | 'high'; timeoutMinutes?: number;
   llmConfig?: { provider?: string; model?: string; apiKey?: string; baseUrl?: string };
   secrets?: readonly string[]; ocrCommand?: string; timeoutMs?: number; signal?: AbortSignal; exec?: Exec;
@@ -205,12 +205,15 @@ async function executeReview(params: ReviewParams, repoDir: string, home: string
   }
 }
 
-function parseReview(result: Awaited<ReturnType<Exec>>, blocking: readonly OcrSeverity[], secrets: string[]) {
+function parseReview(result: Awaited<ReturnType<Exec>>, blocking: readonly OcrSeverity[], secrets: string[], params: ReviewParams) {
   const scrub = (text: string) => redactGitUrl(text, secrets);
   if (Buffer.byteLength(result.stdout) > stdoutLimit || Buffer.byteLength(result.stderr) > stderrLimit)
     throw new Error('OCR output exceeded byte limit');
   if (result.code !== 0) throw new Error('OCR exit ' + result.code + ': ' + (result.stderr || result.stdout));
   const output: unknown = JSON.parse(result.stdout);
+  if (output && typeof output === 'object' && 'status' in output && output.status === 'skipped' &&
+      !(params.changedFiles && params.changedFiles.every(file => params.excludes?.some(pattern => matchGlob(pattern, file)))))
+    throw Error('OCR skipped files without explicit exclusions');
   const parsed = Array.isArray(output) ? rows.parse(output) : envelope.parse(output);
   const findings = parsed.map(row => ({ ...row, file: row.file && scrub(row.file), title: row.title && scrub(row.title),
     message: scrub(row.message), suggestion: row.suggestion && scrub(row.suggestion) }));
@@ -247,13 +250,15 @@ export async function runOcrReview(params: ReviewParams) {
       try {
         // The native CLI interprets even a composed, exact file path as a glob.
         const rules = params.rules.map(entry => ({ ...entry, path: entry.path.replace(/[\\*?[{]/g, '\\$&') }));
-        await handle.writeFile(JSON.stringify({ rules, exclude: excludes }));
+        // A rule supplies review instructions. The CLI's independent include list admits
+        // text formats outside its built-in extension list. Explicit exclusions still win.
+        await handle.writeFile(JSON.stringify({ rules, include: rules.map(rule => rule.path), exclude: excludes }));
       } finally {
         await handle.close();
       }
       signal.throwIfAborted();
       const result = await executeReview(params, repoDir, home, ruleFile, signal);
-      return parseReview(result, params.blockingSeverities ?? ['critical', 'high'], secrets);
+      return parseReview(result, params.blockingSeverities ?? ['critical', 'high'], secrets, params);
     } finally {
       // Remove the rule before releasing ownership of the home directory.
       try {

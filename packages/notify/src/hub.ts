@@ -42,7 +42,13 @@ export class NotifyHub implements DetentInteractionExtension {
     } catch (error) {
       logError('notify-start', error, this.secrets);
     }
+    let retrying: Promise<void> | undefined;
+    const timer = setInterval(() => {
+      retrying ??= this.retryResolved().catch(ctx.report).finally(() => { retrying = undefined; });
+    }, 30000).unref();
     return async () => {
+      clearInterval(timer);
+      await retrying;
       await this.refreshQueue;
       const entries = [...this.running.values()];
       this.running.clear();
@@ -121,6 +127,12 @@ export class NotifyHub implements DetentInteractionExtension {
       }
       const actorUsername = found.user.gitlab.username;
       if (!action) return { ok: true, message: identity + ' · 已绑定 @' + redactGitUrl(actorUsername, this.secrets) };
+      const ref = { refKind: action.ticket.kind, refKey: action.ticket.refKey };
+      const resolution = await this.store.resolution(ref);
+      if (resolution) {
+        await this.refreshResolved(ref, resolution);
+        return { ok: false, message: '审批已处理，已刷新卡片。' };
+      }
       const result = await this.ctx.dispatchInteraction({ ticket: action.ticket, action: action.action, comment: action.comment,
         source: instance, actorUsername });
       return { ...result, message: redactGitUrl(result.message, this.secrets) };
@@ -128,6 +140,22 @@ export class NotifyHub implements DetentInteractionExtension {
       logError('notify-inbound', error, this.secrets);
       return { ok: false, message: '无法核验身份或完成操作，请在 GitLab 查看审批状态' };
     }
+  }
+
+  private async retryResolved() {
+    const due = await this.store.dueRefreshes?.() ?? [];
+    if (!due.length) return;
+    const { adapters } = await this.refresh();
+    await forEachBounded(due, async ref => {
+      const resolution = await this.store.resolution(ref);
+      if (resolution) await this.refreshResolved(ref, resolution, adapters, true);
+    });
+  }
+
+  private async refreshResolved(ref: DeliveryRef, resolution: InteractionResolution, adapters?: ReadonlyMap<string, NotifyChannelAdapter>, dueOnly = false) {
+    const active = await this.store.active(ref, dueOnly);
+    const channels = adapters ?? (await this.refresh()).adapters;
+    await forEachBounded(active, d => this.update(d, resolution, channels));
   }
 
   private async update(d: SavedDelivery, resolution: InteractionResolution, adapters: ReadonlyMap<string, NotifyChannelAdapter>) {
@@ -139,6 +167,7 @@ export class NotifyHub implements DetentInteractionExtension {
       await this.store.updated(d, card);
     } catch (error) {
       logError('notify-update', error, this.secrets, d.channelInstance);
+      await this.store.deferRefresh?.(d);
     }
   }
 

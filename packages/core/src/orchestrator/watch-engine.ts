@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import type { AppConfig } from '../config.js';
-import type { DetentRepository, WatchMatchResolution } from '../db/repository.js';
+import { mrActionState, watchedStates, type DetentRepository, type WatchMatchResolution } from '../db/repository.js';
 import { defineExtensionTool, type ExtensionToolContext } from '../extensions.js';
 import { GitLabError, type GitLabClient } from '../gitlab/client.js';
 import { isCiStatusEvent } from '../gitlab/webhook.js';
@@ -17,7 +17,7 @@ const kinds = z.enum(['merge_request', 'pipeline', 'issue', 'deployment', 'tag',
 const name = z.string().trim().min(1).max(255);
 const id = z.number().int().positive();
 const targetSchema = z.object({
-  kind: kinds, project: z.union([id, name]), iid: id.optional(), ref: name.optional(),
+  kind: kinds, project: z.union([id, name]), iid: id.optional().describe('Issue 或 MR 用项目内 IID，流水线或部署用 API 返回的 id。'), ref: name.optional(),
   event_kind: name.regex(/^[a-z][a-z0-9_]*$/).optional(), on: z.array(name).min(1).optional(),
 });
 const requestSchema = targetSchema.partial().extend({
@@ -58,12 +58,6 @@ function isNewCommentNote(e: NormalizedGitLabEvent) {
   return system !== true && (!action || action === 'create');
 }
 
-const mrActionStates = new Map([['merge', 'merged'], ['close', 'closed'], ['approval', 'approved']]);
-
-function watchedStates(w: Target) {
-  return w.watchKind === 'merge_request' ? w.targetStates.map(s => mrActionStates.get(s) ?? s) : w.targetStates;
-}
-
 function eventState(w: SessionWatchRow, e: NormalizedGitLabEvent) {
   const { resourceIid: iid, refName: ref } = w;
   const on = watchedStates(w);
@@ -73,7 +67,7 @@ function eventState(w: SessionWatchRow, e: NormalizedGitLabEvent) {
       if (e.mr?.iid !== iid) return;
       if (e.kind === 'note') return isNewCommentNote(e) ? state('commented') : undefined;
       if (e.kind === 'merge_request') {
-        const action = e.action && (mrActionStates.get(e.action) ?? e.action);
+        const action = e.action && mrActionState(e.action);
         return state(e.mr?.state, e.status, action);
       }
       return;
@@ -128,7 +122,6 @@ interface WatchOptions {
   gitlab: WatchGitLab;
   config: AppConfig;
   wakeQueuedIssue(session: IssueSessionRow): Promise<void>;
-  wakeMrSession(session: IssueSessionRow, reason: 'inbox'): Promise<void>;
 }
 
 export class WatchEngine {
@@ -138,7 +131,7 @@ export class WatchEngine {
   private async syncMr(project: number, iid: number, state: 'merged' | 'closed', sha: string | null, user?: string) {
     const { repo } = this.options;
     const rows = await repo.findMergeRequest(project, iid);
-    await Promise.all(rows.filter(mr => !mr.promotion && mr.mrState !== state).map(async mr => {
+    await Promise.all(rows.filter(mr => mr.mrState !== state).map(async mr => {
       if (state === 'closed') await repo.markMergeRequestClosed(mr.id);
       else await repo.markMergeRequestMerged(mr.id, sha, user ?? 'unknown', mr.worktreeId, mr.sessionId);
     }));
@@ -196,11 +189,10 @@ export class WatchEngine {
   }
 
   private async wake(sessionId: string) {
-    const { repo, wakeMrSession, wakeQueuedIssue } = this.options;
+    const { repo, wakeQueuedIssue } = this.options;
     const session = await repo.getSession(sessionId);
     if (!session || session.status === 'DONE') return;
-    if (session.sessionKind === 'mr') await wakeMrSession(session, 'inbox');
-    else await wakeQueuedIssue(session);
+    await wakeQueuedIssue(session);
   }
 
   private async resolve(matches: WatchMatchResolution[], wakes = new Set<string>()) {
@@ -214,7 +206,7 @@ export class WatchEngine {
       if (outcome.action !== 'progress' || finishedGroups.has(outcome.watch.groupId)) return;
       try {
         const session = await repo.getSession(outcome.watch.sessionId);
-        if (session?.sessionKind === 'issue' && session.status !== 'DONE')
+        if (session && session.status !== 'DONE')
           await gitlab.createIssueNote(session.hubProjectId, session.hubIssueIid,
             `✅ ${outcome.watch.resultSummary}，尚余 ${outcome.remainingCount} 项待完成。`);
       } catch (error) {
@@ -262,7 +254,7 @@ export class WatchEngine {
 
   async handleNormalizedEvent(event: NormalizedGitLabEvent) {
     const project = event.project.id;
-    if (!project) return;
+    if (!project) return new Set<string>();
     if (event.kind === 'merge_request' && event.mr && (event.action === 'merge' || event.action === 'close'))
       await this.syncMr(project, event.mr.iid, event.action === 'merge' ? 'merged' : 'closed',
         event.mr.mergeCommitSha ?? event.sha ?? null, event.actor?.username);
@@ -298,6 +290,8 @@ export class WatchEngine {
       matches.push({ watchId: watch.id, eventKey: event.eventId, resultSummary: redactGitUrl(summary, this.secrets) });
     }
     await this.wakeSessions(await this.resolve(matches));
+    const matched = new Set(matches.map(match => match.watchId));
+    return new Set(watches.filter(watch => matched.has(watch.id)).map(watch => watch.sessionId));
   }
 
   async reconcileDueWatches(trackWake?: (work: Promise<void>) => void) {

@@ -3,8 +3,15 @@ import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { EphemeralSandbox, git } from '../src/workspace/ephemeral-sandbox.js';
 import { createMrTools } from '../src/workspace/mr-tools.js';
-import { GitLabClient, type LiveMr } from '../src/gitlab/client.js';
+import { createRelayTools } from '../src/workspace/relay-tools.js';
+import { type LiveMr } from '../src/gitlab/client.js';
 import { setup } from './mr-fixture.js';
+
+function register(repo: Awaited<ReturnType<typeof setup>>['repo'], sessionId: string, mr: LiveMr) {
+  return repo.upsertMergeRequest({ sessionId, worktreeId: null, targetProjectId: mr.target_project_id, targetProjectPath: 'org/project2',
+    mrIid: mr.iid, mrTitle: mr.title, mrWebUrl: mr.web_url, sourceBranch: mr.source_branch, targetBranch: mr.target_branch,
+    mrState: mr.state, latestPipelineId: null, latestPipelineStatus: null });
+}
 
 it('reviews the fork head against its actual merge base using all three rule layers', async () => {
   const { root, gitlab, mr, repo, config } = await setup();
@@ -37,77 +44,96 @@ it('reviews the fork head against its actual merge base using all three rule lay
     console.log(JSON.stringify([{severity: 'medium', message: [arg('--from'), files.trim(), rules[0].rule].join('\\n')}]));
   `, { mode: 0o700 });
   const host = new EphemeralSandbox(config, repo, gitlab);
-  const session = await repo.getOrCreateMrSession(2, 1, mr.title);
+  const session = await repo.getOrCreateSession(1, 1, mr.title);
   const sandbox = await host.prepareTurnSandbox(session);
   vi.stubEnv('PATH', root + path.delimiter + process.env.PATH);
   try {
-    const tree = await host.ensureMrWorktree(sandbox, session.id, { sourceProjectId: 3, sourceBranch: 'feature', targetBranch: 'main' });
-    const tool = createMrTools(gitlab, mr, host, sandbox, tree).find(t => t.name === 'detent_ocr_review')!;
+    await register(repo, session.id, mr);
+    const tool = createMrTools(host, sandbox, session.id).find(t => t.name === 'detent_ocr_review')!;
+    const args = { project: 2, mr_iid: mr.iid };
     const ctx = { session, repo, permissionMode: session.permissionMode, workspaceRoot: sandbox.workspaceRoot };
-    const result = await tool.execute({ blocking_severities: ['medium'] }, ctx);
+    const result = await tool.execute({ ...args, blocking_severities: ['medium'] }, ctx);
     const message = [base, '.opencodereview/rule.json', 'tracked', '[Target Repo]', 'repository', '', '[Hub Project]', 'target project', '', '[Hub Global]', 'global'].join('\n');
     expect(result).toMatchObject({ status: 'BLOCKED', findings: [{ message }], blockingFindings: [{ message }] });
-    expect(await tool.execute({ base_ref: base, head_ref: 'HEAD' }, ctx)).toMatchObject({ status: 'PASSED', blockingFindings: [] });
-    expect(await tool.execute({ base_ref: 'missing-ref' }, ctx)).toMatchObject({ status: 'ERROR', error: expect.any(String), findings: [], blockingFindings: [] });
+    expect(await tool.execute({ ...args, base_ref: base, head_ref: 'HEAD' }, ctx)).toMatchObject({ status: 'PASSED', blockingFindings: [] });
+    expect(await tool.execute({ ...args, base_ref: 'missing-ref' }, ctx)).toMatchObject({ status: 'ERROR', error: expect.any(String), findings: [], blockingFindings: [] });
   } finally {
     vi.unstubAllEnvs();
     await host.checkpointAndDestroySandbox(sandbox, session.id);
   }
 }, 15_000);
 
-it('scopes MR edits and refuses a production rename, a live retarget, incomplete diffs and an unready head before merging', async () => {
+it('refuses stale branch approvals, unsafe renames, incomplete diffs and a green pipeline for an old SHA', async () => {
   const { gitlab, mr, config, repo } = await setup(false);
-  const current: LiveMr = { ...mr, changes_count: '1', has_conflicts: false, head_pipeline: null };
-  const neighbor = { ...current, iid: 2, title: 'Another MR' };
-  let diffs = [{ old_path: 'env/prod.yaml', new_path: 'env/test.yaml', diff: '' }];
-  const api = new GitLabClient(config, async (url, init) => {
-    const { pathname, searchParams } = new URL(String(url));
-    const endpoint = '/api/v4/projects/2/merge_requests';
-    if (pathname === endpoint) return Response.json([current, neighbor].filter(m => m.state === 'opened' &&
-      m.target_branch === searchParams.get('target_branch') && m.labels?.includes(searchParams.get('labels')!)));
-    if (pathname === endpoint + '/1/diffs') return Response.json(diffs);
-    if (pathname === endpoint + '/1/merge') {
-      const input = JSON.parse(String(init?.body));
-      if (input.sha !== current.sha) return new Response(null, { status: 409 });
-      current.state = 'merged';
-      return Response.json({ state: current.state, sha: input.sha, squash_commit_sha: input.squash ? 'squashed' : null });
-    }
-    if (pathname !== endpoint + '/1') throw Error('Unexpected MR target ' + pathname);
-    if (init?.method === 'PUT') {
-      const { title, target_branch, add_labels } = JSON.parse(String(init.body));
-      Object.assign(current, { title, target_branch, labels: add_labels.split(',') });
-    }
-    return Response.json(current);
-  });
-  const host = new EphemeralSandbox(config, repo, gitlab);
-  const session = await repo.getOrCreateMrSession(2, 1, mr.title);
+  const live: LiveMr = { ...mr, changes_count: '1', has_conflicts: false, head_pipeline: null };
+  const pipelines = vi.fn().mockResolvedValue([]);
+  const api = { ...gitlab, getMergeRequest: async () => live, listPipelinesBySha: pipelines,
+    mergeMergeRequest: vi.fn().mockResolvedValue({ state: 'merged', merge_commit_sha: 'merged', sha: live.sha }) };
+  const host = new EphemeralSandbox(config, repo, api);
+  const session = await repo.getOrCreateSession(1, 10, 'Review');
   const sandbox = await host.prepareTurnSandbox(session);
   try {
-    const tree = await host.ensureMrWorktree(sandbox, session.id, { sourceProjectId: 2, sourceBranch: 'feature', targetBranch: 'main' });
-    const tools = createMrTools(api, mr, host, sandbox, tree);
+    await register(repo, session.id, mr);
+    const tool = createMrTools(host, sandbox, session.id, async () => ({ ok: true })).find(t => t.name === 'detent_merge_mr')!;
     const ctx = { session, repo, permissionMode: session.permissionMode, workspaceRoot: sandbox.workspaceRoot };
-    const merge = tools.find(t => t.name === 'detent_merge_mr')!;
-    const update = tools.find(t => t.name === 'detent_update_mr')!;
-    const list = tools.find(t => t.name === 'detent_list_open_mrs')!;
-    expect(await merge.guard!({}, ctx)).toMatchObject({ ok: false, reason: expect.stringContaining('生产') });
-    diffs = [{ old_path: 'app.ts', new_path: 'app.ts', diff: '' }];
-    expect(await merge.guard!({}, ctx)).toEqual({ ok: true });
-    await update.execute({ title: 'Retarget', target_branch: 'Production', add_labels: 'ready' }, ctx);
-    expect(await merge.guard!({}, ctx)).toMatchObject({ ok: false, reason: expect.stringContaining('生产') });
-    await expect(merge.execute({}, ctx)).rejects.toThrow('生产');
-    expect(await list.execute({ target_branch: 'Production', label: 'ready' }, ctx)).toMatchObject([{ iid: 1, title: 'Retarget' }]);
-    current.target_branch = 'main';
-    current.changes_count = '2';
-    await expect(merge.execute({}, ctx)).rejects.toThrow('完整');
-    current.changes_count = '1';
-    current.head_pipeline = { id: 11, ref: 'feature', status: 'pending' };
-    await expect(merge.execute({}, ctx)).rejects.toThrow('流水线');
-    expect(current.state).toBe('opened');
-    current.sha = 'new-head';
-    current.head_pipeline.status = 'success';
-    expect(await merge.execute({ squash: true }, ctx)).toMatchObject({ state: 'merged', sha: 'new-head', squash_commit_sha: 'squashed' });
-    expect(neighbor.state).toBe('opened');
-  } finally {
-    await host.checkpointAndDestroySandbox(sandbox, session.id);
-  }
+    const input = { project: 2, mr_iid: mr.iid, source_branch: mr.source_branch, target_branch: mr.target_branch };
+    const invoke = () => tool.execute(input, ctx);
+    live.target_branch = 'other';
+    await expect(invoke()).rejects.toThrow('快照');
+    live.target_branch = mr.target_branch;
+    gitlab.listMergeRequestDiffs.mockResolvedValue([{ old_path: 'production/app.yaml', new_path: 'app.yaml', diff: '' }]);
+    await expect(invoke()).rejects.toThrow('生产');
+    gitlab.listMergeRequestDiffs.mockResolvedValue([{ old_path: 'app.ts', new_path: 'app.ts', diff: '' }]);
+    live.changes_count = '2';
+    await expect(invoke()).rejects.toThrow('完整');
+    live.changes_count = '1';
+    await expect(tool.execute(input, { ...ctx, profileName: 'branch-promote' })).rejects.toThrow('流水线');
+    live.head_pipeline = { id: 2, ref: mr.source_branch, sha: 'stale', status: 'success' };
+    await expect(invoke()).rejects.toThrow('流水线');
+    live.head_pipeline.sha = live.sha;
+    pipelines.mockResolvedValueOnce([{ ...live.head_pipeline, status: 'running' }]);
+    await expect(invoke()).rejects.toThrow('流水线');
+    expect(api.mergeMergeRequest).not.toHaveBeenCalled();
+    pipelines.mockResolvedValue([live.head_pipeline]);
+    api.mergeMergeRequest.mockResolvedValueOnce({ state: 'merged', merge_commit_sha: null, squash_commit_sha: 'squashed', sha: live.sha });
+    expect(await invoke()).toMatchObject({ merged: true, mergeCommitSha: 'squashed' });
+    expect(api.mergeMergeRequest).toHaveBeenCalledExactlyOnceWith(2, mr.iid, live.sha, undefined);
+  } finally { await host.destroy(sandbox); }
 });
+
+it('syncs only the clean remote merge tree, preserves both ordered parents and rejects stale tips', async () => {
+  const { root, config, repo, gitlab } = await setup();
+  const seed = path.join(root, 'seed');
+  const remote = path.join(root, '2.git');
+  const local = (...args: string[]) => git(args, seed, root);
+  const readRef = async (ref: string) => (await git(['rev-parse', ref], remote, root)).trim();
+  await local('checkout', '-b', 'develop');
+  await writeFile(path.join(seed, 'dev-only'), 'develop');
+  await local('add', '.');
+  await local('commit', '-m', 'develop work');
+  await local('push', remote, 'develop');
+  await local('checkout', 'main');
+  await writeFile(path.join(seed, 'main-only'), 'human merge');
+  await local('add', '.');
+  await local('commit', '-m', 'human work');
+  await local('push', remote, 'main');
+  const main = await readRef('main'), develop = await readRef('develop');
+  const session = await repo.getOrCreateSession(1, 11, 'backflow', 'project/2/branch-sync');
+  const getBranch = vi.fn(async (_id: number, ref: string) => ({ protected: ref === 'main', commit: { id: await readRef(ref) } }));
+  const host = new EphemeralSandbox(config, repo, { ...gitlab, getBranch });
+  const sandbox = await host.prepareTurnSandbox(session);
+  try {
+    const sync = createRelayTools(host, sandbox)[0];
+    const ctx = { session, repo, workspaceRoot: sandbox.workspaceRoot, profileName: 'branch-sync', permissionMode: session.permissionMode };
+    const args = { project: 2, main_sha: main, develop_sha: develop };
+    expect(await sync.guard!(args, ctx)).toMatchObject({ ok: true });
+    expect(await sync.guard!({ ...args, project: 3 }, ctx)).toMatchObject({ ok: false });
+    await expect(sync.execute({ ...args, main_sha: develop }, ctx)).rejects.toThrow('分支已移动');
+    expect(await readRef('develop')).toBe(develop);
+    await sync.execute(args, ctx);
+    expect(await readRef('develop^1')).toBe(develop);
+    expect(await readRef('develop^2')).toBe(main);
+    expect(await git(['ls-tree', '--name-only', 'develop'], remote, root)).toBe('AGENT.md\ndev-only\nmain-only\ntracked\n');
+    await expect(sync.execute(args, ctx)).rejects.toThrow('分支已移动');
+  } finally { await host.destroy(sandbox); }
+}, 30000);

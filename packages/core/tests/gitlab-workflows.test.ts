@@ -71,15 +71,15 @@ it('encodes tag, commit and pipeline lookups and sends release writes through th
 it('adds and removes distinct trimmed Issue labels and skips empty writes', async () => {
   const http = vi.fn<typeof fetch>(async () => new Response(null, { status: 204 }));
   const client = new GitLabClient(loadConfig({}), http);
-  await client.updateIssueLabels(5, 42, { add: [' agent::image-sync ', '', 'agent::image-sync'], remove: [' old ', 'previous', 'old'] });
-  await client.updateIssueLabels(5, 42, { add: ['agent::audit'] });
-  await client.updateIssueLabels(5, 42, { remove: ['agent::audit'] });
+  await client.updateIssueLabels(5, 42, { add: [' role::image-sync ', '', 'role::image-sync'], remove: [' old ', 'previous', 'old'] });
+  await client.updateIssueLabels(5, 42, { add: ['role::audit'] });
+  await client.updateIssueLabels(5, 42, { remove: ['role::audit'] });
   await client.updateIssueLabels(5, 42, {});
   await client.updateIssueLabels(5, 42, { add: ['   '], remove: [] });
   expect(http.mock.calls.map(([url, init]) => [new URL(String(url)).pathname, init?.method, JSON.parse(String(init?.body))])).toEqual([
-    ['/api/v4/projects/5/issues/42', 'PUT', { add_labels: 'agent::image-sync', remove_labels: 'old,previous' }],
-    ['/api/v4/projects/5/issues/42', 'PUT', { add_labels: 'agent::audit' }],
-    ['/api/v4/projects/5/issues/42', 'PUT', { remove_labels: 'agent::audit' }],
+    ['/api/v4/projects/5/issues/42', 'PUT', { add_labels: 'role::image-sync', remove_labels: 'old,previous' }],
+    ['/api/v4/projects/5/issues/42', 'PUT', { add_labels: 'role::audit' }],
+    ['/api/v4/projects/5/issues/42', 'PUT', { remove_labels: 'role::audit' }],
   ]);
 });
 

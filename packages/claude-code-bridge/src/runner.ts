@@ -1,9 +1,11 @@
-import { access, mkdtemp, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readdir, readFile, writeFile, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
 import {
-  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, hubMarkdownMetadata, hubGovernancePaths, logError,
+  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, hubMarkdownMetadata, hubFrontmatter, hubGovernancePaths, logError,
   redactGitUrl, scrubJson,
   type AgentRunner, type AppConfig, type TurnInput,
 } from '@detent/core';
@@ -38,27 +40,71 @@ async function extraHubInstructions(root: string) {
   return '';
 }
 
-async function selectedAgent(root: string, labels?: readonly string[]) {
-  if (!labels?.length) return;
-  const dir = join(root, '.claude', 'agents');
+async function selectedAgent(turn: TurnInput, builtins: string[]) {
+  const role = turn.issueLabels?.find(label => label.startsWith('role::'))?.slice(6) ??
+    (turn.gate.enabledNativeTools ? 'code-delivery' : undefined);
+  if (!role) return;
+  const dir = join(turn.sandbox.workspaceRoot, '.claude', 'agents');
   const entries = await readdir(dir, { withFileTypes: true }).catch(error => {
     if (error.code === 'ENOENT') return [];
     throw error;
   });
-  const names = await Promise.all(entries.filter(entry => entry.isFile() && entry.name.endsWith('.md'))
-    .map(async entry => hubMarkdownMetadata(await readFile(join(dir, entry.name), 'utf8'))?.name));
-  for (const label of labels) {
-    const role = label.trim().replace(/^agent::/i, '').toLowerCase().replaceAll('::', '-');
-    const name = names.find(name => name?.toLowerCase() === role);
-    if (name) return name;
+  for (const file of entries) {
+    if (!file.isFile() || !file.name.endsWith('.md')) continue;
+    const filename = join(dir, file.name);
+    const raw = await readFile(filename, 'utf8');
+    const name = hubMarkdownMetadata(raw)?.name;
+    if (!name || name.toLowerCase() !== role) continue;
+    const header = hubFrontmatter(raw)!;
+    if (header.has('extension_tools') && turn.gate.enabledNativeTools) {
+      // The SDK reads only its native tools field. Expand the resolved role into the private turn copy.
+      const extensions = turn.extensionTools.map(tool => 'mcp__detent__' + tool.name);
+      const external = turn.externalMcpServers.flatMap(server =>
+        (server.roleTools ?? []).map(tool => 'mcp__' + server.name + '__' + tool));
+      header.set('tools', [...builtins, ...extensions, ...external].join(', '));
+      const body = raw.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '');
+      await writeFile(filename, '---\n' + header.toString() + '---\n' + body);
+    }
+    return name;
   }
 }
 
 const toolCallMetadata = z.object({ _meta: z.object({ 'claudecode/toolUseId': z.string().optional() }).optional() });
 
 export class ClaudeCodeRunner implements AgentRunner {
+  readonly managesTranscript = true;
   readonly executeMcpTool = executeMcpTool;
   constructor(private config: AppConfig) {}
+  async triage(instructions: string, input: string, schema: Record<string, unknown>, signal: AbortSignal) {
+    const { config } = this;
+    await mkdir(config.ephemeralRoot, { recursive: true });
+    const root = await mkdtemp(join(config.ephemeralRoot, 'triage-'));
+    const controller = new AbortController();
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(config.agentTurnTimeoutMs || 120000)]);
+    const abort = () => controller.abort(deadline.reason);
+    deadline.addEventListener('abort', abort, { once: true });
+    let transport: Awaited<ReturnType<typeof openModelTransport>> | undefined;
+    try {
+      deadline.throwIfAborted();
+      transport = await openModelTransport(config.agentBaseUrl ?? 'https://api.anthropic.com', config.agentApiKey,
+        configuredSecrets(config), config.agentModel, [], []);
+      const messages = query({ prompt: input, options: { cwd: root, abortController: controller, maxTurns: 2,
+        tools: [], mcpServers: {}, strictMcpConfig: true, skills: [], settingSources: [], persistSession: false,
+        model: config.agentModel || undefined, systemPrompt: redactGitUrl(instructions, configuredSecrets(config)), outputFormat: { type: 'json_schema', schema },
+        env: { HOME: root, PATH: process.env.PATH, CLAUDE_CONFIG_DIR: root, ANTHROPIC_BASE_URL: transport.url,
+          ANTHROPIC_AUTH_TOKEN: 'detent-local', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } } });
+      for await (const message of messages) if (message.type === 'result') {
+        if (message.subtype === 'success' && !message.is_error) return message.structured_output ?? JSON.parse(message.result);
+        const detail = message.subtype === 'success' ? message.result : message.errors.join(' ');
+        throw Error('Triage ' + message.subtype + ': ' + redactGitUrl(detail, configuredSecrets(config)).slice(0, 500));
+      }
+      throw Error('Triage returned no structured decision');
+    } finally {
+      deadline.removeEventListener('abort', abort);
+      transport?.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  }
   async run(t: TurnInput) {
     const { session, sandbox, gate, drainInbox } = t;
     const secrets = configuredSecrets(this.config, t.externalMcpServers);
@@ -99,9 +145,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       'NotebookEdit', 'BashOutput', 'KillShell',
       'SlashCommand', 'WebFetch', 'WebSearch', 'ListMcpResourcesTool', 'ReadMcpResourceTool',
     ];
-    const isolateBash = this.config.sandboxIsolation !== 'none' && !disallowedTools.includes('Bash');
-    if (isolateBash && this.config.sandboxIsolation === 'bwrap' && process.platform !== 'linux')
-      throw Error('DETENT_SANDBOX_ISOLATION=bwrap requires Linux');
+    const isolateBash = permissions.builtins.includes('Bash') && !disallowedTools.includes('Bash');
     const env: Record<string, string> = {
       PATH: process.env.PATH ?? '/usr/bin:/bin',
       HOME: sandbox.agentHome,
@@ -144,14 +188,28 @@ export class ClaudeCodeRunner implements AgentRunner {
         env.CLAUDE_CODE_TMPDIR = scratch;
         env.XDG_CACHE_HOME = join(scratch, 'cache');
         env.npm_config_cache = join(scratch, 'npm');
+        if (env.CLAUDE_CODE_SHELL_PREFIX) {
+          await mkdir(scratch, { recursive: true, mode: 0o700 });
+          try {
+            await promisify(execFile)(env.CLAUDE_CODE_SHELL_PREFIX, ['true'], {
+              cwd: sandbox.workspaceRoot, env, timeout: 3000, signal: t.controller.signal,
+            });
+          } catch (cause) {
+            t.controller.signal.throwIfAborted();
+            throw Error('Linux Bash 隔离探测失败。请检查 /usr/bin/bwrap、非特权 user namespace、容器安全策略和私有 procfs 挂载权限。', { cause });
+          }
+        }
       }
       model = await openModelTransport(this.config.agentBaseUrl ?? 'https://api.anthropic.com', this.config.agentApiKey, secrets, this.config.agentModel, disallowedTools, t.externalMcpServers);
       env.ANTHROPIC_BASE_URL = model.url;
       env.ANTHROPIC_AUTH_TOKEN = 'detent-local';
       const hubInstructions = await extraHubInstructions(sandbox.workspaceRoot);
+      // The native SDK plan workflow requires Write for its private Markdown file.
+      // A role without Write can submit its final text through the same Hub approval gateway.
+      const builtins = permissions.builtins.filter(name => !disallowedTools.includes(name));
       const appendSystemPrompt = redact([t.systemPrompt, hubInstructions].filter(Boolean).join('\n\n'));
       let permissionMode: 'default' | 'plan' | 'acceptEdits' = 'acceptEdits';
-      if (gate.readonly) permissionMode = 'default';
+      if (gate.readonly || gate.submitsPlanAsText) permissionMode = 'default';
       else if (session.permissionMode === 'plan') permissionMode = 'plan';
       messages = query({
         prompt: redact(t.prompt),
@@ -179,8 +237,13 @@ export class ClaudeCodeRunner implements AgentRunner {
             PostToolUse: [{ hooks: [async (input) => {
               if (input.hook_event_name === 'PostToolUse') {
                 const step = trace.sdkCall(input.tool_use_id, input.tool_name, input.tool_input);
-                permissions.finish(input.tool_use_id);
+                await permissions.finish(input.tool_use_id, !failed.has(step.id));
                 if (!failed.has(step.id)) trace.update(step, input.tool_response);
+              }
+              if (input.hook_event_name !== 'PostToolUse' || input.agent_id) return {};
+              if (['Write','Edit','MultiEdit','Bash'].includes(input.tool_name)) {
+                try { await t.checkpointWorkspace?.(); }
+                catch (error) { t.controller.abort(error); throw error; }
               }
               const items = await drainInbox?.();
               return items?.length ? { hookSpecificOutput: {
@@ -205,7 +268,7 @@ export class ClaudeCodeRunner implements AgentRunner {
           settingSources: ['project'],
           managedSettings: { allowManagedHooksOnly: true },
           skills: disallowedTools.includes('Skill') ? [] : 'all',
-          agent: await selectedAgent(sandbox.workspaceRoot, t.issueLabels),
+          agent: await selectedAgent(t, builtins),
           agentProgressSummaries: true,
           sandbox: macTemp ? {
             enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false,
@@ -228,7 +291,7 @@ export class ClaudeCodeRunner implements AgentRunner {
             network: { allowedDomains: ['*'] },
           } : undefined,
           settings: { disableSkillShellExecution: true, permissions: { ...sandbox.hubPermissions, allow: permissions.allow, blockReadsOutsideWorkingDirectories: true } },
-          tools: permissions.builtins,
+          tools: builtins,
           disallowedTools,
           model: this.config.agentModel || undefined,
           maxTurns: this.config.agentMaxTurns,
@@ -284,7 +347,7 @@ export class ClaudeCodeRunner implements AgentRunner {
             if (block.type !== 'tool_result') continue;
             const call = calls.get(block.tool_use_id);
             calls.delete(block.tool_use_id);
-            permissions.finish(block.tool_use_id);
+            await permissions.finish(block.tool_use_id, !block.is_error);
             if (call && !gate.extensionTools.has(call.name)) gate.recordToolResult(call.name, !!block.is_error);
             if (!block.is_error) {
               if (call?.name === 'TodoWrite') {

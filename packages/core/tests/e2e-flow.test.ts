@@ -1,4 +1,5 @@
-import { MergeRequestOrchestrator } from '../src/orchestrator/mr-orchestrator.js';
+import { WatchEngine } from '../src/orchestrator/watch-engine.js';
+import { TriageDispatcher } from '../src/router/triage-dispatcher.js';
 import { GitLabClient } from '../src/gitlab/client.js';
 import { it, expect, vi } from 'vitest';
 import { z } from 'zod';
@@ -10,7 +11,8 @@ import { loadConfig } from '../src/config.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 import { createWebhookApp, dispatchWebhook } from '../src/gitlab/webhook.js';
 import { SessionBusy, SessionOrchestrator } from '../src/orchestrator/session-orchestrator.js';
-import { WebhookQueue } from '../src/gitlab/webhook-queue.js';
+import { WebhookJournal } from '../src/gitlab/webhook-journal.js';
+import { webhookPayload } from '../src/gitlab/webhook.js';
 import { transcriptPath } from '../src/agent/transcript-hydrator.js';
 import type { TurnInput } from '../src/agent/runner.js';
 import { bareProjects } from './bare-projects.js';
@@ -31,12 +33,13 @@ const issue = {
 const opened = { object_kind: 'issue' as const, project, user: actor, object_attributes: issue };
 const reopened = { ...opened, object_attributes: { ...issue, action: 'reopen' as const } };
 const reopenNote = '> 🔄 工单已重新打开，保留此前上下文。请直接回复需要补充或调整的内容。';
+let nextNoteId = 100;
 const note = (body: string, user = actor) => ({
   object_kind: 'note' as const,
   project,
   user,
   issue,
-  object_attributes: { id: 7, note: body, noteable_id: 123, noteable_type: 'Issue' as const, url: '' },
+  object_attributes: { id: nextNoteId++, note: body, noteable_id: 123, noteable_type: 'Issue' as const, url: '' },
 });
 const emoji = (id: number) => ({
   object_kind: 'emoji' as const,
@@ -155,11 +158,12 @@ it('auto-allows local development, resumes an extension approval and a user ques
         getMergeRequest: vi.fn().mockResolvedValue({ iid: 1, state: 'opened', assignees: [] }),
         getRepositoryFile: vi.fn().mockResolvedValue(null),
       });
-      const mrs = new MergeRequestOrchestrator(config, repo, client, runner, { runHubEvent: vi.fn() });
-      return new WebhookQueue((event, id) => dispatchWebhook(orch, event, id, mrs), error => errors.push(error));
+      const engine = new WatchEngine({ config, repo, gitlab: client, wakeQueuedIssue: session => orch.wakeQueuedIssue(session) });
+      const dispatcher = new TriageDispatcher(orch, client, runner, engine);
+      return new WebhookJournal(repo, config.gitlabHubProjectId, (batch, signal) => dispatcher.dispatch(batch, signal), error => errors.push(error));
     }
     let route = pod('A');
-    const app = createWebhookApp(config, gitlab, (id, event) => route.submit(id, event));
+    const app = createWebhookApp(config, gitlab, event => route.receive(event));
     const send = async (e: GitLabWebhookPayload) =>
       app.inject({
         url: '/webhooks/gitlab',
@@ -225,9 +229,10 @@ it('auto-allows local development, resumes an extension approval and a user ques
     expect(new Set(dirs).size).toBe(4);
     expect(await repo.listSessionMergeRequests(s.id)).toHaveLength(2);
     expect(gitlab.createMergeRequest.mock.calls.map(([, input]) => input.description)).toEqual([
-      'See org/project1#420\n\n来源工单：org/project1#42', 'See org/project1#42',
+      'See org/project1#420\n\n来源工单：org/project1#42\n\n<!-- detent-issue:org/project1#42 -->', 'See org/project1#42\n\n<!-- detent-issue:org/project1#42 -->',
     ]);
     for (const [, input] of gitlab.createMergeRequest.mock.calls) expect(input.assignee_ids).toEqual([99]);
+    runner.run.mockResolvedValueOnce('完成');
     await send({
       object_kind: 'pipeline',
       project: { ...project, id: 3, web_url: '' },
@@ -235,7 +240,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
     });
     await route.drain();
     expect((await repo.findMergeRequestByBranch(3, 'issue/42'))[0].latestPipelineStatus).toBe('failed');
-    expect(gitlab.notes.at(-1)).toContain('Pipeline #77 failed');
+    expect(runner.run.mock.lastCall?.[0].prompt).toContain('failed');
     expect(await readdir(config.ephemeralRoot)).toEqual([]);
     expect(errors).toEqual([]);
     await app.close();
@@ -269,10 +274,14 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     };
     const pod = new SessionOrchestrator(config, repo, gitlab, runner);
     await repo.getOrCreateSession(1, 42, issue.title);
-    await dispatchWebhook(pod, note('/plan'));
+    const startPlan = note('/plan');
+    await dispatchWebhook(pod, startPlan);
     const first = (await repo.getSessionByIssue(1, 42))!;
     const original = (await repo.getLatestPendingApproval(first.id))!;
     const send = (e: GitLabWebhookPayload) => dispatchWebhook(pod, e);
+    await send(startPlan);
+    expect((await repo.getLatestPendingApproval(first.id))?.id).toBe(original.id);
+    expect(modes).toEqual(['plan']);
     await send(note('换一个方案'));
     expect((await repo.getApproval(original.id))?.status).toBe('EXPIRED');
     expect(gitlab.notes[original.gitlabNoteId! - 1]).toContain('⏹️ **已失效**');
@@ -298,6 +307,7 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     expect(reset.agentSessionId).not.toBe(first.agentSessionId);
     expect(reset.lastMessageSeq).toBe(1);
     expect(await repo.getSessionMessages(first.id)).toHaveLength(1);
+    gitlab.getIssue.mockResolvedValueOnce({ ...issue, state: 'closed', labels: [] }).mockResolvedValueOnce({ ...issue, state: 'closed', labels: [] });
     await pod.handleIssueClosed(1, 42);
     await repo.updateSessionState(reset.id, { permissionMode: 'plan', recoveryAttempts: 2 });
     const beforeReopen = runner.run.mock.calls.length;
@@ -319,6 +329,7 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     expect(await repo.drainSessionInbox(reset.id)).toEqual([]);
     expect(await repo.getSession(reset.id)).toMatchObject({ status: 'IDLE', agentSessionId: null });
     expect(gitlab.notes[oldPlan.gitlabNoteId! - 1]).toContain('已失效** · 工单已重置');
+    gitlab.getIssue.mockResolvedValueOnce({ ...issue, state: 'closed', labels: [] }).mockResolvedValueOnce({ ...issue, state: 'closed', labels: [] });
     await pod.handleIssueClosed(1, 42);
     await send(reopened);
     expect(gitlab.notes.at(-1)).toBe(reopenNote);
@@ -338,7 +349,7 @@ it.each(['reopen first', 'comment first', 'comment during acknowledgement'] as c
     const gitlab = await mockGitLab(root);
     const run = vi.fn(async (turn: TurnInput) => 'Processed ' + turn.prompt);
     const pod = new SessionOrchestrator(config, repo, gitlab, { run });
-    const app = createWebhookApp(config, gitlab, (id, event) => dispatchWebhook(pod, event, id));
+    const app = createWebhookApp(config, gitlab, event => dispatchWebhook(pod, webhookPayload.parse(event.raw), event.eventId));
     const send = async (payload: object) => {
       const response = await app.inject({ url: '/webhooks/gitlab', method: 'POST', headers: { 'x-gitlab-token': 'test' }, payload });
       expect(response.statusCode).toBe(202);
@@ -346,7 +357,9 @@ it.each(['reopen first', 'comment first', 'comment during acknowledgement'] as c
     try {
       const s = await repo.getOrCreateSession(1, 42, issue.title);
       await repo.updateSessionState(s.id, { status: 'DONE', permissionMode: 'plan', recoveryAttempts: 2, agentSessionId: 'prior' });
-      await repo.appendIncrementalMessages(s.id, [{ seq: 1, messageUuid: null, messageType: 'user', rawJsonLine: '{"type":"user"}' }]);
+      await repo.acquireSessionLease(s.id, 'fixture', 60);
+      await repo.appendIncrementalMessages(s.id, [{ seq: 1, messageUuid: null, messageType: 'user', rawJsonLine: '{"type":"user"}' }], 'fixture');
+      await repo.releaseSessionLease(s.id, 'fixture');
       const comment = { ...note('change the target branch'), issue: { ...issue, state: 'closed' } };
       if (order === 'comment during acknowledgement') {
         const create = gitlab.createIssueNote;
@@ -368,6 +381,7 @@ it.each(['reopen first', 'comment first', 'comment during acknowledgement'] as c
         agentSessionId: 'prior', recoveryAttempts: 0, lockedByPod: null });
       expect(await repo.drainSessionInbox(s.id)).toEqual([]);
       // A retried comment from a previous opening cannot resurrect the now-completed session.
+      gitlab.getIssue.mockResolvedValueOnce({ ...issue, state: 'closed', labels: [] }).mockResolvedValueOnce({ ...issue, state: 'closed', labels: [] });
       await pod.handleIssueClosed(1, 42);
       await send(comment);
       expect((await repo.getSession(s.id))?.status).toBe('DONE');
@@ -416,8 +430,11 @@ it('interrupts a lease using the database clock when the pod reads its DATETIME 
   const dir = await mkdtemp(path.join(tmpdir(), 'detent-stop-'));
   try {
     const pod = new SessionOrchestrator(loadConfig({}), repo, await mockGitLab(dir), { run: vi.fn() });
-    await expect(pod.handleUserIntent(1, 42, { userId: 7, username: 'dev', type: 'ABORT' })).rejects.toBeInstanceOf(SessionBusy);
-    expect(await repo.stopRequested(session.id, 'worker')).toBe(true);
+    const stopping = pod.handleUserIntent(1, 42, { userId: 7, username: 'dev', type: 'ABORT' });
+    await vi.waitFor(async () => expect(await repo.stopRequested(session.id, 'worker')).toBe(true));
+    await repo.releaseSessionLease(session.id, 'worker');
+    await stopping;
+    expect((await repo.getSession(session.id))?.status).toBe('IDLE');
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
@@ -429,6 +446,7 @@ it('stops waiting for an approval lease when the original pod resumes coding', a
     await repo.acquireSessionLease(s.id, 'original-pod', 30);
     await repo.updateSessionState(s.id, { status: 'WAITING_TOOL', permissionMode: 'default' });
     const approval = await repo.createApprovalRequest(s.id, 'TOOL_USE', 'release', {});
+    await repo.updateApprovalNoteId(approval.id, 6);
     const runner = { run: vi.fn() };
     const pod = new SessionOrchestrator(loadConfig({}), repo, await mockGitLab(root), runner);
     const acquire = vi.spyOn(repo, 'acquireSessionLease');
@@ -462,6 +480,7 @@ it.each([[1, 333], [300, 15000]])('renews a %is lease every %ims', async (ttl, i
     const config = { ...loadConfig({}), leaseTtlSeconds: ttl };
     const pod = new SessionOrchestrator(config, repo, gitlab, { run: vi.fn() });
     vi.useFakeTimers();
+    gitlab.getIssue.mockResolvedValueOnce({ ...issue, state: 'closed', labels: [] }).mockResolvedValueOnce({ ...issue, state: 'closed', labels: [] });
     const closing = pod.handleIssueClosed(1, 42);
     try {
       await vi.advanceTimersByTimeAsync(interval - 1);
@@ -478,54 +497,6 @@ it.each([[1, 333], [300, 15000]])('renews a %is lease every %ims', async (ttl, i
     vi.useRealTimers();
     await rm(root, { recursive: true, force: true });
   }
-});
-
-it('retries a busy issue in order while other issues continue', async () => {
-  const attempts: string[] = [];
-  const report = vi.fn();
-  const queue = new WebhookQueue(async (event) => {
-    if (!('object_kind' in event) || event.object_kind !== 'note') throw Error('Expected a note');
-    const body = event.object_attributes.note;
-    attempts.push(body);
-    if (attempts.length === 1) throw new SessionBusy();
-    if (body === 'two') throw Error('dispatch failed');
-  }, report);
-  queue.submit('first', note('one'));
-  queue.submit('first', note('one'));
-  queue.submit('second', note('two'));
-  queue.submit('third', note('three'));
-  queue.submit('other', { ...note('elsewhere'), issue: { ...issue, iid: 43 } });
-  await queue.drain();
-  queue.submit('first', note('one'));
-  await queue.drain();
-  expect(attempts).toEqual(['one', 'elsewhere', 'one', 'two', 'three']);
-  expect(report).toHaveBeenCalledOnce();
-});
-
-it('interrupts a busy backoff during shutdown', async () => {
-  const dispatch = vi.fn().mockRejectedValue(new SessionBusy());
-  const report = vi.fn();
-  const queue = new WebhookQueue(dispatch, report);
-  queue.submit('busy', note('one'));
-  const draining = queue.drain();
-  await new Promise<void>((resolve) => setImmediate(resolve));
-  queue.stop();
-  await draining;
-  expect(dispatch).toHaveBeenCalledOnce();
-  expect(report).toHaveBeenCalledWith(expect.objectContaining({ name: 'AbortError' }));
-});
-
-it('reports a busy timeout and releases the event ID for redelivery', async () => {
-  const dispatch = vi.fn().mockRejectedValue(new SessionBusy());
-  const report = vi.fn();
-  const queue = new WebhookQueue(dispatch, report, 20);
-  queue.submit('busy', note('one'));
-  await queue.drain();
-  expect(report).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining('timed out') }));
-  dispatch.mockClear().mockResolvedValue(undefined);
-  queue.submit('busy', note('one'));
-  await queue.drain();
-  expect(dispatch).toHaveBeenCalledOnce();
 });
 
 it('applies turn profiles and approval hooks across pods and resumes under the existing lease', async () => {
@@ -672,7 +643,7 @@ it('renders live Hub help before session creation and preserves pending approval
   const s = await repo.getOrCreateSession(1, issue.iid, 'pending');
   const pending = await repo.createApprovalRequest(s.id, 'PLAN', 'Plan', {});
   await dispatchWebhook(worker, note('/help'));
-  expect(await repo.getSession(s.id)).toEqual(s);
+  expect(await repo.getSession(s.id)).toEqual({ ...s, status: 'WAITING_PLAN' });
   expect(await repo.getLatestPendingApproval(s.id)).toMatchObject({ id: pending.id, status: 'PENDING' });
   expect(run).not.toHaveBeenCalled();
 });
@@ -706,21 +677,45 @@ it('resumes a vote received while the publishing worker still holds a coding lea
   }
 });
 
-it('uses an authorized early comment to answer the pending question under the publishing lease', async () => {
+it('publishes a plan card after a clarification in an explicit planning turn', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-plan-answer-'));
+  try {
+    const repo = new InMemoryDetentRepository();
+    const session = await repo.getOrCreateSession(1, 42, issue.title);
+    const gitlab = await mockGitLab(root);
+    const run = vi.fn<(turn: TurnInput) => Promise<string>>()
+      .mockImplementationOnce(async t => {
+        expect(t.prompt).toContain('@dev:');
+        expect(t.systemPrompt).toContain('当前发言人：@dev');
+        await t.gate.canUseTool('AskUserQuestion', { questions: [{ question: '选择哪个目标分支？' }] });
+        throw Error('Expected a cold hold');
+      })
+      .mockResolvedValueOnce('核对目标分支，提交变更后验证流水线。');
+    const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: root }), repo, gitlab, { run });
+    await dispatchWebhook(pod, note('/plan'));
+    expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'ASK_USER' });
+    await dispatchWebhook(pod, note('使用产品分支'));
+    expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_PLAN', permissionMode: 'plan', lockedByPod: null });
+    expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'PLAN', status: 'PENDING' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('accepts only an authorized answer after the question has been published', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-early-answer-'));
   try {
     const repo = new InMemoryDetentRepository();
     const gitlab = await mockGitLab(root);
     const original = await repo.getOrCreateSession(1, 42, issue.title);
     const previous = await repo.createApprovalRequest(original.id, 'PLAN', 'Plan', {});
+    await repo.updateSessionState(original.id, { status: 'CODING' });
     const published = await gitlab.createIssueNote(1, 42, '旧方案');
     await repo.updateApprovalNoteId(previous.id, published.id);
     const question = { questions: [{ question: '哪个分支？' }] };
     const run = vi.fn<(turn: TurnInput) => Promise<string>>();
     const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: root }), repo, gitlab, { run });
     run.mockImplementationOnce(async t => {
-      for (const [id, username, comment] of [[93, 'outsider', '危险分支'], [actor.id, actor.username, '产品分支']] as const)
-        await pod.handleUserIntent(1, 42, { type: 'PROMPT', userId: id, username, comment });
       await t.gate.canUseTool('AskUserQuestion', question);
       throw Error('Expected a cold hold');
     }).mockImplementationOnce(async t => {
@@ -732,6 +727,8 @@ it('uses an authorized early comment to answer the pending question under the pu
       return '收到';
     });
     await pod.handleIssueOpened(opened);
+    for (const [id, username, comment] of [[93, 'outsider', '危险分支'], [actor.id, actor.username, '产品分支']] as const)
+      await pod.handleUserIntent(1, 42, { type: 'PROMPT', userId: id, username, comment });
     const session = (await repo.getSessionByIssue(1, 42))!;
     expect(session).toMatchObject({ status: 'IDLE', lockedByPod: null });
     expect(await repo.getLatestApproval(session.id)).toMatchObject({ status: 'APPROVED', decidedBy: 'dev', decisionComment: '产品分支' });

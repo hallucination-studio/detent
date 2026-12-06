@@ -50,7 +50,8 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
         if (!sha.success) return { ok: false, reason: '需要完整的 40 位 Commit SHA' };
         const p = await gitlab.getProject(input.project);
         if (!(await gitlab.getCommit(p.id, sha.data))) return { ok: false, reason: '目标仓库不存在该提交' };
-        if (await gitlab.getTag(p.id, input.tag_name)) return { ok: false, reason: '目标 Tag 已存在' };
+        const existing = await gitlab.getTag(p.id, input.tag_name);
+        if (existing && existing.commit.id.toLowerCase() !== sha.data) return { ok: false, reason: '目标 Tag 已存在且指向其他提交' };
         if (blockFailedPipeline !== false) {
           const pipelines = await gitlab.listPipelinesBySha(p.id, sha.data);
           const latest = [...pipelines].sort((a, b) => b.id - a.id)[0];
@@ -79,11 +80,15 @@ export function createGitLabReleaseTools({ gitlab, blockFailedPipeline, approver
         const sha = commitSha.parse(input.commit_sha);
         const tag = { tag_name: input.tag_name, ref: sha };
         let releaseUrl: string | null = null;
-        if (input.tag_only) {
-          await gitlab.createTag(p.id, tag);
-        } else {
+        const locked = await gitlab.createTag(p.id, tag).catch(async error => {
+          const existing = await gitlab.getTag(p.id, tag.tag_name);
+          if (!existing) throw error;
+          return existing;
+        });
+        if (locked.commit.id.toLowerCase() !== sha) throw Error('Tag 提交与审批 SHA 不一致');
+        if (!input.tag_only) {
           const release = await gitlab.createRelease(p.id, {
-            ...tag, name: input.release_name ?? tag.tag_name, description: input.release_notes ?? '',
+            tag_name: tag.tag_name, name: input.release_name ?? tag.tag_name, description: input.release_notes ?? '',
           });
           // GitLab uses an existing tag if another writer creates it after the guard.
           if (release.commit && release.commit.id.toLowerCase() !== sha)

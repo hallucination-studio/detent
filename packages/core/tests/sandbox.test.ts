@@ -71,7 +71,7 @@ it('restores two projects and binary, staged and untracked changes in another po
     const [t] = await repo.listActiveWorktrees(session.id);
     const dir = await host.projectDir(first, t.directoryName);
     await writeFile(path.join(dir, 'tracked'), 'modified');
-    await git(['add', 'tracked'], dir, first.agentHome);
+    await git(['commit', '-am', 'local edit'], dir, first.agentHome);
     const binary = Buffer.from([0, 1, 0, 255]);
     await writeFile(path.join(dir, 'binary'), binary);
     const oversized = path.join(dir, 'oversized.bin');
@@ -80,7 +80,7 @@ it('restores two projects and binary, staged and untracked changes in another po
     await writeFile(oversized, original);
     await host.checkpointAndDestroySandbox(first, session.id);
     expect(await readdir(host.config.ephemeralRoot)).toEqual([]);
-    expect((await repo.listActiveWorktrees(session.id))[0].uncommittedDiff).toContain('Detent-Chunked ');
+    expect((await repo.listActiveWorktrees(session.id))[0].uncommittedDiff).toContain('GIT binary patch');
     const podB = new EphemeralSandbox(host.config, repo, gitlab);
     const next = await podB.prepareTurnSandbox(session);
     expect(next.rootDir).not.toBe(first.rootDir);
@@ -178,7 +178,7 @@ it('integrates commits from a shallow remote and aborts a conflicting series as 
   await integrate('cherry-pick', [first, 'develop']);
   const picked = await local('rev-parse', 'HEAD');
   expect(await local('log', '-2', '--format=%ae %B')).toContain('dev@example.org First change\n\n(cherry picked from commit ' + first + ')');
-  expect((await repo.listActiveWorktrees(session.id))[0].lastCommitSha).toBe(picked);
+  expect((await repo.listActiveWorktrees(session.id))[0].lastCommitSha).toBe(base);
   for (const mode of ['revert', 'merge']) {
     expect(await integrate(mode, ['alternative'])).toEqual({ ok: false, conflictedFiles: ['tracked'] });
     expect(await local('rev-parse', 'HEAD')).toBe(picked);
@@ -191,6 +191,7 @@ it('integrates commits from a shallow remote and aborts a conflicting series as 
   expect(await local('show', '-s', '--format=%P', 'HEAD')).toBe(reverted + ' ' + (await source('rev-parse', 'develop')).trim());
   expect(await readFile(path.join(dir, 'tracked'), 'utf8')).toBe('second');
   const merged = await local('rev-parse', 'HEAD');
+  await tools('detent_commit_and_push', { directory_name: tree.directoryName, commit_message: 'Publish integrated history' });
   await writeFile(path.join(dir, 'new-file'), 'pending edit');
   await host.checkpointAndDestroySandbox(sandbox, session.id);
   const restored = await host.prepareTurnSandbox(session);
@@ -275,7 +276,7 @@ it.each([
   await repo.upsertMergeRequest({ sessionId: session.id, targetProjectId: 2, targetProjectPath: 'org/project2',
     mrIid: 3, mrState: 'opened', mrWebUrl: '', mrTitle: 'review', sourceBranch: 'feature', targetBranch: 'main',
     worktreeId: null, latestPipelineId: null, latestPipelineStatus: null });
-  await repo.updateSessionState(session.id, { continuationSpeakerIds: [7] });
+  await repo.updateSessionState(session.id, { continuationSpeakerId: 7 });
   const enqueue = (kind: 'system' | 'note', senderId?: number) => repo.enqueueSessionInbox({ sessionId: session.id,
     eventId: kind + senderId, sourceKind: kind, content: kind, senderId, continuesTurn: batch === 'continuation' });
   if (['human', 'two humans', 'mixed', 'mixed revoked', 'hot system'].includes(batch)) await enqueue('note', 7);
@@ -290,11 +291,11 @@ it.each([
     }
     const projects = await gate.invokeExtension('mcp__detent__detent_list_projects', {}) as { id: number }[];
     result = { readers: projects.map(project => project.id), speakers: await gate.invokeExtension('mcp__detent__who', {}),
-      write: await gate.preflight('mcp__detent__detent_create_mr', {}), saved: (await repo.getSession(session.id))?.continuationSpeakerIds };
+      write: await gate.preflight('mcp__detent__detent_create_mr', {}), saved: (await repo.getSession(session.id))?.continuationSpeakerId };
     return 'checked';
   });
   await worker.wakeSession(session, 'inbox');
-  expect(result).toEqual({ readers, speakers, write: authorized ? { behavior: 'allow', updatedInput: {} } : 'manual', saved: speakers });
+  expect(result).toEqual({ readers, speakers, write: authorized ? { behavior: 'allow', updatedInput: {} } : 'manual', saved: speakers[0] ?? null });
 });
 
 it('registers a watch on issue open and resumes it with the persisted opener', async () => {
@@ -309,7 +310,7 @@ it('registers a watch on issue open and resumes it with the persisted opener', a
   });
   await worker.handleIssueOpened({ project: await gitlab.getProject(1), object_kind: 'issue', user: { id: 7, username: 'owner' },
     object_attributes: { ...issue, action: 'open' } });
-  expect(await repo.getSession(session.id)).toMatchObject({ continuationSpeakerIds: [7], status: 'IDLE' });
+  expect(await repo.getSession(session.id)).toMatchObject({ continuationSpeakerId: 7, status: 'IDLE' });
   expect(await repo.listSessionWatches(session.id, true)).toHaveLength(1);
   let permission;
   run.mockImplementationOnce(async ({ gate }) => {
@@ -368,25 +369,18 @@ it.each([
   expect(hydrated).toHaveBeenCalledTimes(expectedSandboxes); // The resumed agent owns the last sandbox.
 });
 
-it.runIf(process.env.DETENT_TEST_MYSQL === '1')('recovers legacy principals and stores an empty JSON array on reset', async () => {
+it.runIf(process.env.DETENT_TEST_MYSQL === '1')('persists one human speaker under the lease and clears it on reset', async () => {
   const pool = createMySqlPool(loadConfig(process.env));
   try {
     await initMySqlSchema(pool);
     const repo = new MySqlDetentRepository(pool);
     const session = await repo.getOrCreateSession(randomInt(1, 2 ** 30), 1, 'principal');
-    expect(session.continuationSpeakerIds).toEqual([]);
-    for (const [stored, ids] of [
-      [[9, -1, 0, 0.5, '17', 11], [9, 11]], [[9, null], []], ['invalid', []],
-    ] as const) {
-      await pool.query('UPDATE issue_sessions SET continuation_speaker_ids=? WHERE id=?', [JSON.stringify(stored), session.id]);
-      expect((await repo.getSession(session.id))?.continuationSpeakerIds).toEqual(ids);
-    }
+    expect(session.continuationSpeakerId).toBeNull();
     await repo.acquireSessionLease(session.id, 'owner', 30);
-    await repo.updateSessionState(session.id, { continuationSpeakerIds: [7, 9] }, 'owner');
-    expect((await repo.getSession(session.id))?.continuationSpeakerIds).toEqual([7, 9]);
+    await repo.updateSessionState(session.id, { continuationSpeakerId: 7 }, 'owner');
+    expect((await repo.getSession(session.id))?.continuationSpeakerId).toBe(7);
     await repo.resetTranscript(session.id, 'owner');
-    const [rows] = await pool.query('SELECT JSON_TYPE(continuation_speaker_ids) AS kind, JSON_LENGTH(continuation_speaker_ids) AS size FROM issue_sessions WHERE id=?', [session.id]);
-    expect(rows).toEqual([{ kind: 'ARRAY', size: 0 }]);
+    expect((await repo.getSession(session.id))?.continuationSpeakerId).toBeNull();
     await repo.releaseSessionLease(session.id, 'owner');
   } finally { await pool.end(); }
 });

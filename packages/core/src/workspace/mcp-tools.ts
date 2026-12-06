@@ -162,7 +162,7 @@ export function createWorkspaceTools(
           return { ok: false, conflictedFiles: files.map(redact) };
         }
         const sha = (await local('rev-parse', 'HEAD')).trim();
-        await repo.updateWorktreeCheckpoint(t.id, sha, null, sandbox.leaseOwner ?? null);
+        await host.checkpointTree(sandbox, t);
         return { ok: true, headSha: sha };
       }),
     }),
@@ -193,7 +193,6 @@ export function createWorkspaceTools(
         const sha = (await host.local(sandbox, dir, ['rev-parse', 'HEAD'])).trim();
         await host.remote(sandbox, dir, t.repoHttpUrl, ['push', '--', t.repoHttpUrl, sha + ':refs/heads/' + t.branchName]);
         await host.local(sandbox, dir, ['update-ref', 'refs/remotes/origin/' + t.branchName, sha]);
-        sandbox.mrMergeParent = undefined;
         await host.repo.updateWorktreeCheckpoint(t.id, sha, null, sandbox.leaseOwner ?? null);
         return sha;
       }),

@@ -678,7 +678,7 @@ export class SessionOrchestrator extends TurnRuntime {
             approvedBy: intent.username, profileName: profile?.name, workflow: profile?.workflow,
           }) ?? progress; }
           catch (error) { logError('approved-tool-summary', error, secrets, toolName); }
-          await this.repo.updateSessionState(s.id, { status: 'IDLE', recoveryAttempts: 0, continuationSpeakerIds: active.principal.speakerIds }, s.lockedByPod);
+          await this.repo.updateSessionState(s.id, { status: 'IDLE', recoveryAttempts: 0, continuationSpeakerId: active.principal.userId ?? null }, s.lockedByPod);
           s.status = 'IDLE';
           s.recoveryAttempts = 0;
           try { await channel.syncStatusLabel('IDLE'); }

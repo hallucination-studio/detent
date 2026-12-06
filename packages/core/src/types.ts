@@ -71,7 +71,7 @@ export interface IssueSessionRow {
   issueTitle: string;
   sourceKey: string | null;
   resetAt?: Date | null;
-  continuationSpeakerIds: readonly number[];
+  continuationSpeakerId: number | null;
   handedBack?: boolean;
   agentSessionId: string | null;
   lastMessageSeq: number;

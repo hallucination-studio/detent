@@ -23,18 +23,7 @@ function requireLease(result: ResultSetHeader) {
   if (!result.affectedRows) throw new LeaseLostError();
 }
 
-function continuationIds(value: unknown): readonly number[] {
-  let ids = value;
-  if (typeof value === 'string') {
-    try { ids = JSON.parse(value); }
-    catch { return []; } // A decoded JSON string is also a possible legacy column value.
-  }
-  // A legacy null element marked an unbound input in this batch.
-  if (!Array.isArray(ids) || ids.includes(null)) return [];
-  return ids.filter(id => Number.isSafeInteger(id) && id > 0);
-}
-
-export type State = Partial<Pick<IssueSessionRow, 'status' | 'permissionMode' | 'approvalMode' | 'activeNoteId' | 'agentSessionId' | 'recoveryAttempts' | 'continuationSpeakerIds' | 'handedBack'>>;
+export type State = Partial<Pick<IssueSessionRow, 'status' | 'permissionMode' | 'approvalMode' | 'activeNoteId' | 'agentSessionId' | 'recoveryAttempts' | 'continuationSpeakerId' | 'handedBack'>>;
 export type Message = Omit<SessionMessageRow, 'sessionId' | 'id' | 'createdAt'>;
 export type NewRow<T> = Omit<T, 'id' | 'createdAt' | 'updatedAt'>;
 export type Worktree = NewRow<SessionWorktreeRow>;
@@ -178,9 +167,7 @@ export interface DetentRepository {
   findWorktree(id: string, project: number, branch: string): Promise<SessionWorktreeRow | null>;
   upsertWorktree(row: Worktree, owner: string | null): Promise<SessionWorktreeRow>;
   listActiveWorktrees(id: string): Promise<SessionWorktreeRow[]>;
-  updateWorktreeCheckpoint(id: string, sha: string, patch: string | null, owner: string | null,
-    chunks?: AsyncIterable<{ part: 'bundle' | 'patch'; content: Buffer }>): Promise<void>;
-  getWorktreeChunk(id: string, part: 'bundle' | 'patch', seq: number): Promise<Buffer | undefined>;
+  updateWorktreeCheckpoint(id: string, sha: string, patch: string | null, owner: string | null): Promise<void>;
   archiveWorktree(id: string, owner: string | null): Promise<void>;
   upsertMergeRequest(row: MR, owner?: string | null): Promise<SessionMergeRequestRow>;
   listSessionMergeRequests(id: string): Promise<SessionMergeRequestRow[]>;
@@ -284,7 +271,7 @@ export class MySqlDetentRepository implements DetentRepository {
       (row) =>
         Object.fromEntries(
           Object.entries(row).map(([k, v]) => [k.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()),
-            k === 'continuation_speaker_ids' ? continuationIds(v) : v]),
+            v]),
         ) as T,
     );
   }
@@ -542,7 +529,6 @@ export class MySqlDetentRepository implements DetentRepository {
   async updateSessionState(id: string, state: State, owner: string | null) {
     const sql = 'UPDATE issue_sessions SET ? WHERE ' + fence;
     const fields = columns(state);
-    if (state.continuationSpeakerIds) fields.continuation_speaker_ids = JSON.stringify(state.continuationSpeakerIds);
     const args = [fields, id, owner];
     if (state.status !== 'DONE') {
       requireLease((await this.pool.query<ResultSetHeader>(sql, args))[0]);
@@ -627,7 +613,7 @@ export class MySqlDetentRepository implements DetentRepository {
     await this.transaction(async (cx) => {
       await this.lockLease(cx, id, owner);
       await cx.query(
-        "UPDATE issue_sessions SET reset_at=NOW(3),continuation_speaker_ids=JSON_ARRAY(),last_message_seq=0,agent_session_id=NULL,permission_mode='default',status='CODING' WHERE id=?",
+        "UPDATE issue_sessions SET reset_at=NOW(3),continuation_speaker_id=NULL,last_message_seq=0,agent_session_id=NULL,permission_mode='default',status='CODING' WHERE id=?",
         [id],
       );
       await cx.query("UPDATE session_inbox SET status='EXPIRED',claimed_by=NULL WHERE session_id=? AND status IN ('PENDING','CLAIMED')", [id]);
@@ -666,24 +652,10 @@ export class MySqlDetentRepository implements DetentRepository {
   listActiveWorktrees(id: string) {
     return this.rows<SessionWorktreeRow>('session_worktrees', "session_id=? AND status='ACTIVE'", [id]);
   }
-  async getWorktreeChunk(id: string, part: 'bundle' | 'patch', seq: number) {
-    const [rows] = await this.pool.execute<RowDataPacket[]>('SELECT content FROM session_worktree_chunks WHERE worktree_id=? AND part=? AND seq=?', [id,part,seq]);
-    return rows[0]?.content as Buffer | undefined;
-  }
-  async updateWorktreeCheckpoint(id: string, sha: string, patch: string | null, owner: string | null,
-    chunks?: AsyncIterable<{ part: 'bundle' | 'patch'; content: Buffer }>) {
-    await this.transaction(async cx => {
-      await cx.execute('SELECT id FROM session_worktrees WHERE id=? FOR UPDATE', [id]);
-      await cx.execute('DELETE FROM session_worktree_chunks WHERE worktree_id=?', [id]);
-      if (chunks) {
-        const seq = { bundle: 0, patch: 0 };
-        for await (const { part, content } of chunks)
-          await cx.execute('INSERT INTO session_worktree_chunks (worktree_id,part,seq,content) VALUES (?,?,?,?)', [id,part,seq[part]++,content]);
-      }
-      const [result] = await cx.query<ResultSetHeader>(`UPDATE session_worktrees w JOIN issue_sessions s ON s.id=w.session_id
-        SET w.last_commit_sha=?,w.uncommitted_diff=? WHERE w.id=? AND s.locked_by_pod=? AND s.lock_expires_at>NOW(3)`, [sha, patch, id, owner]);
-      requireLease(result);
-    });
+  async updateWorktreeCheckpoint(id: string, sha: string, patch: string | null, owner: string | null) {
+    const [result] = await this.pool.query<ResultSetHeader>(`UPDATE session_worktrees w JOIN issue_sessions s ON s.id=w.session_id
+      SET w.last_commit_sha=?,w.uncommitted_diff=? WHERE w.id=? AND s.locked_by_pod=? AND s.lock_expires_at>NOW(3)`, [sha, patch, id, owner]);
+    requireLease(result);
   }
   async archiveWorktree(id: string, owner: string | null) {
     const [result] = await this.pool.query<ResultSetHeader>(`UPDATE session_worktrees w JOIN issue_sessions s ON s.id=w.session_id

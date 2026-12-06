@@ -2,7 +2,6 @@ import { isUtf8 } from 'node:buffer';
 import { spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs/promises';
-import { createReadStream } from 'node:fs';
 import path from 'node:path';
 import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
@@ -13,7 +12,7 @@ import { hubPermissions } from './hub-permissions.js';
 import { projectDirectory } from './contained-path.js';
 
 const checkpointLimit = 0xffffff;
-class GitOutputLimit extends Error {}
+const encodedPatchHeader = 'Detent-Base64-Patch\n';
 const localBranchHeader = 'Detent-Local-Branch\n';
 
 export interface TurnSandbox {
@@ -24,7 +23,6 @@ export interface TurnSandbox {
   // Seatbelt grants writes to physical worktrees outside its read-only SDK cwd.
   worktreeRoot?: string;
   scratchDirectory?: string;
-  mrMergeParent?: string;
   hubPermissions?: ReturnType<typeof hubPermissions>;
 }
 export type WorkspaceGitLab = Pick<
@@ -38,7 +36,7 @@ export type WorkspaceGitLab = Pick<
   | 'getJobTrace'
 > & Partial<Pick<GitLabClient, 'getIssue' | 'listIssueNotes' | 'getBranch' | 'updateMergeRequest' | 'hasApprovalPermission' | 'getBotIdentity' | 'getMergeRequest' | 'listMergeRequestDiffs' | 'mergeMergeRequest' | 'listPipelinesBySha' | 'createIssueNote' | 'listMergeRequestDiscussions' | 'createMergeRequestDiscussionNote' | 'getRepositoryFile' | 'getTag' | 'getRelease' | 'findOrCreateRoleIssue'>>;
 
-export function git(args: string[], cwd: string, home: string, input = '', auth?: URL, signal?: AbortSignal): Promise<string> {
+export function git(args: string[], cwd: string, home: string, input: string | Buffer = '', auth?: URL, signal?: AbortSignal): Promise<string> {
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH,
     HOME: home,
@@ -88,7 +86,7 @@ export function git(args: string[], cwd: string, home: string, input = '', auth?
     signal?.addEventListener('abort', onAbort, { once: true });
     child.stdout.on('data', (chunk: Buffer) => {
       size += chunk.length;
-      if (size > checkpointLimit) stop(new GitOutputLimit('git output exceeded limit'));
+      if (size > checkpointLimit) stop(Error('git output exceeded limit'));
       else chunks.push(chunk);
     });
     child.stderr.on('data', (chunk: Buffer) => {
@@ -126,7 +124,7 @@ export class EphemeralSandbox {
     this.pending = Promise.allSettled([next]);
     return next;
   }
-  local(s: TurnSandbox, cwd: string, args: string[], input = '') {
+  local(s: TurnSandbox, cwd: string, args: string[], input: string | Buffer = '') {
     return git(args, cwd, s.agentHome, input, undefined, this.signal);
   }
   projectDir = projectDirectory;
@@ -293,100 +291,26 @@ export class EphemeralSandbox {
       await this.local(s, target, ['update-ref', 'refs/remotes/origin/' + t.branchName, 'FETCH_HEAD']);
     }
     if (t.uncommittedDiff) {
-      // A patch preserves the files. A suspended MR merge also needs its second parent.
-      const header = /^Detent-Merge-Parent: ([a-f0-9]{40,64})\n/.exec(t.uncommittedDiff);
-      let patch = t.uncommittedDiff.slice(localOnly ? localBranchHeader.length : header?.[0].length ?? 0);
-      const chunks = /^Detent-Chunked (\d+) (\d+)\n$/.exec(patch);
-      const bundle = path.join(target, '.git', 'detent-checkpoint.bundle');
-      const diff = path.join(target, '.git', 'detent-checkpoint.patch');
-      if (chunks) {
-        const restore = async (part: 'bundle' | 'patch', filename: string, size: number) => {
-          if (!Number.isSafeInteger(size)) throw Error('Invalid checkpoint size');
-          const file = await fs.open(filename, 'w', 0o600);
-          try {
-            let written = 0;
-            for (let seq = 0; written < size; seq++) {
-              const data = await this.repo.getWorktreeChunk(t.id, part, seq);
-              if (!data?.length || data.length > size - written) throw Error('Incomplete worktree checkpoint');
-              await file.writeFile(data);
-              written += data.length;
-            }
-          } finally { await file.close(); }
-        };
-        await restore('bundle', bundle, Number(chunks[1]));
-        await restore('patch', diff, Number(chunks[2]));
-        patch = '';
-      }
-      const inlineBundle = patch.startsWith('Detent-Git-Bundle ');
-      if (inlineBundle) {
-        const end = patch.indexOf('\n');
-        if (end < 0) throw Error('Invalid Git bundle checkpoint');
-        await fs.writeFile(bundle, Buffer.from(patch.slice('Detent-Git-Bundle '.length, end), 'base64'));
-        patch = patch.slice(end + 1);
-      }
-      if (inlineBundle || (chunks && Number(chunks[1]) > 0)) {
-        // A merge can depend on an ancestor older than the freshly cloned tip.
-        try { await this.local(s, target, ['bundle', 'verify', bundle]); }
-        catch (error) {
-          if (!(error instanceof Error && error.message.includes('lacks these prerequisite commits'))) throw error;
-          await this.remote(s, target, t.repoHttpUrl, ['fetch', '--no-tags', '--unshallow', '--', t.repoHttpUrl, t.lastCommitSha!]);
-        }
-        await this.local(s, target, ['fetch', '--no-tags', '--', bundle, 'HEAD']);
-        await this.local(s, target, ['reset', '--hard', 'FETCH_HEAD']);
-      }
-      if (chunks && Number(chunks[2]) > 0) await this.local(s, target, ['apply', '--whitespace=nowarn', '--', diff]);
-      if (patch) await this.local(s, target, ['apply', '--whitespace=nowarn', '-'], patch);
-      if (header) {
-        const project = await this.gitlab.getProject(t.targetProjectId);
-        await this.remote(s, target, project.http_url_to_repo, ['fetch', '--no-tags', '--', project.http_url_to_repo, header[1]]);
-        await fs.writeFile(path.join(target, '.git', 'MERGE_HEAD'), header[1] + '\n');
-        s.mrMergeParent = header[1];
-      }
+      const patch = t.uncommittedDiff.slice(localOnly ? localBranchHeader.length : 0);
+      if (patch) await this.local(s, target, ['apply', '--binary', '--whitespace=nowarn', '-'],
+        patch.startsWith(encodedPatchHeader) ? Buffer.from(patch.slice(encodedPatchHeader.length), 'base64') : patch);
     }
   }
   async checkpointTree(s: TurnSandbox, t: SessionWorktreeRow) {
     const dir = await this.projectDir(s, t.directoryName);
     const deadline = AbortSignal.timeout(60000);
     const local = (args: string[], input = '') => git(args, dir, s.agentHome, input, undefined, deadline);
-    // Keep unpublished commits (including authors and merge parents) across cold approvals.
     const base = (await local(['rev-parse', 'refs/remotes/origin/' + t.branchName])).trim();
-    const head = (await local(['rev-parse', 'HEAD'])).trim();
-    let header = t.uncommittedDiff?.startsWith(localBranchHeader) ? localBranchHeader : '';
-    let patchBase = base;
-    if (s.mrMergeParent) header = 'Detent-Merge-Parent: ' + s.mrMergeParent + '\n';
-    const temp = await fs.mkdtemp(path.join(s.rootDir, 'checkpoint-'));
+    const header = t.uncommittedDiff?.startsWith(localBranchHeader) ? localBranchHeader : '';
+    const untracked = await local(['ls-files', '--others', '--exclude-standard', '-z']);
+    if (untracked) await local(['--literal-pathspecs', 'add', '-N', '--pathspec-from-file=-', '--pathspec-file-nul'], untracked);
+    const file = path.join(s.rootDir, randomUUID() + '.patch');
     try {
-      const bundleFile = path.join(temp, 'commits.bundle');
-      const diffFile = path.join(temp, 'changes.patch');
-      let bundleSize = 0;
-      if (!s.mrMergeParent && head !== base) {
-        const upstream = await local(['for-each-ref', '--format=%(upstream)', 'refs/heads/' + t.branchName]);
-        if (!upstream.trim()) header = localBranchHeader;
-        await local(['bundle', 'create', bundleFile, 'HEAD', '^' + base]);
-        bundleSize = (await fs.stat(bundleFile)).size;
-        patchBase = head;
-      }
-      // Intent-to-add includes untracked files without modifying the unresolved merge entries.
-      const untracked = await local(['ls-files', '--others', '--exclude-standard', '-z']);
-      if (untracked) await local(['--literal-pathspecs','add','-N','--pathspec-from-file=-','--pathspec-file-nul'], untracked);
-      await local(['diff','--binary','--no-ext-diff','--no-textconv','--output=' + diffFile,patchBase,'--','.']);
-      const diffSize = (await fs.stat(diffFile)).size;
-      const smallPatch = bundleSize * 2 + diffSize < 1024 * 1024 ? await fs.readFile(diffFile) : null;
-      if (smallPatch && isUtf8(smallPatch)) {
-        if (bundleSize) header += 'Detent-Git-Bundle ' + await fs.readFile(bundleFile, 'base64') + '\n';
-        const inline = header + smallPatch.toString('utf8');
-        await this.repo.updateWorktreeCheckpoint(t.id, base, inline || null, s.leaseOwner ?? null);
-      } else {
-        async function* chunks() {
-          for (const [part, file, size] of [['bundle', bundleFile, bundleSize], ['patch', diffFile, diffSize]] as const) {
-            if (size) for await (const content of createReadStream(file, { highWaterMark: 512 * 1024 }))
-              yield { part, content: content as Buffer };
-          }
-        }
-        const manifest = header + 'Detent-Chunked ' + bundleSize + ' ' + diffSize + '\n';
-        await this.repo.updateWorktreeCheckpoint(t.id, base, manifest, s.leaseOwner ?? null, chunks());
-      }
-    } finally { await fs.rm(temp, { recursive: true, force: true }); }
+      await local(['diff', '--binary', '--no-color', '--no-ext-diff', '--no-textconv', '--output=' + file, base, '--', '.']);
+      const bytes = await fs.readFile(file);
+      const patch = isUtf8(bytes) ? bytes.toString() : encodedPatchHeader + bytes.toString('base64');
+      await this.repo.updateWorktreeCheckpoint(t.id, base, header + patch || null, s.leaseOwner ?? null);
+    } finally { await fs.rm(file, { force: true }); }
   }
   checkpoint(s: TurnSandbox, id: string) {
     return this.serialize(async () => {

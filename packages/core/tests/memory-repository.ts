@@ -167,7 +167,7 @@ export class InMemoryDetentRepository implements DetentRepository {
       hubIssueIid: iid,
       issueTitle: title,
       sourceKey: sourceKey ?? null,
-      continuationSpeakerIds: [],
+      continuationSpeakerId: null,
       recoveryAttempts: 0,
       status: 'CODING',
       permissionMode: 'default',
@@ -256,7 +256,7 @@ export class InMemoryDetentRepository implements DetentRepository {
       Object.assign(row, { status: 'EXPIRED', claimedBy: null });
     Object.assign(this.sessions.get(id)!, {
       lastMessageSeq: 0,
-      agentSessionId: null, continuationSpeakerIds: [], resetAt: new Date(),
+      agentSessionId: null, continuationSpeakerId: null, resetAt: new Date(),
       permissionMode: 'default',
       status: 'CODING',
       updatedAt: new Date(),
@@ -297,15 +297,7 @@ export class InMemoryDetentRepository implements DetentRepository {
       [...this.trees.values()].filter((t) => t.sessionId === id && t.status === 'ACTIVE'),
     );
   }
-  private checkpointChunks = new Map<string, { bundle: Buffer[]; patch: Buffer[] }>();
-  async getWorktreeChunk(id: string, part: 'bundle' | 'patch', seq: number) {
-    return this.checkpointChunks.get(id)?.[part][seq];
-  }
-  async updateWorktreeCheckpoint(id: string, sha: string, patch: string | null, _owner?: string | null,
-    chunks?: AsyncIterable<{ part: 'bundle' | 'patch'; content: Buffer }>) {
-    const parts = { bundle: [] as Buffer[], patch: [] as Buffer[] };
-    if (chunks) for await (const chunk of chunks) parts[chunk.part].push(chunk.content);
-    this.checkpointChunks.set(id, parts);
+  async updateWorktreeCheckpoint(id: string, sha: string, patch: string | null, _owner?: string | null) {
     Object.assign(this.trees.get(id)!, { lastCommitSha: sha, uncommittedDiff: patch, updatedAt: new Date() });
   }
   async archiveWorktree(id: string) {

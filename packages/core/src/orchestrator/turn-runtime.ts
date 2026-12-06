@@ -231,7 +231,7 @@ export class TurnRuntime {
     return items;
   }
   protected async setPrincipal(id: string, active: Active, principal: TurnPrincipal) {
-    await this.repo.updateSessionState(id, { continuationSpeakerIds: principal.speakerIds }, active.owner);
+    await this.repo.updateSessionState(id, { continuationSpeakerId: principal.userId ?? null }, active.owner);
     active.principal = principal;
   }
   protected async mayReadProject(session: IssueSessionRow, active: Active, gitlab: Pick<GitLabClient, 'hasApprovalPermission'>, project: number) {
@@ -301,7 +301,7 @@ export class TurnRuntime {
       const current = await this.repo.getSession(s.id);
       if (current?.lockedByPod !== owner) throw new LeaseLostError();
       active.controller.signal.throwIfAborted();
-      active.principal = new TurnPrincipal(current.continuationSpeakerIds.length === 1 ? current.continuationSpeakerIds[0] : undefined);
+      active.principal = new TurnPrincipal(current.continuationSpeakerId ?? undefined);
       await fn(current, active);
     } finally {
       clearInterval(timer);

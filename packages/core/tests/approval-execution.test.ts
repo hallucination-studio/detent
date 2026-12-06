@@ -92,6 +92,7 @@ it('submits a handoff once across concurrent votes and resumes only for the earl
 
 it('resumes with the redacted result and requires a fresh approval for the same inputs', async () => {
   const f = await fixture('resume');
+  await f.repo.updateSessionState(f.session.id, { approvalMode: 'ask' });
   await f.pending();
   f.run.mockImplementationOnce(async ({ gate }) => {
     await gate.invokeExtension('mcp__detent__apply', input);

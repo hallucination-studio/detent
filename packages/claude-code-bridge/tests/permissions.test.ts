@@ -1,18 +1,13 @@
-import { expect, it, vi } from 'vitest';
-import { ColdHold, type ApprovalMode, type DecisionClient } from '@detent/core';
+import { expect, it } from 'vitest';
+import { ColdHold, type ApprovalMode } from '@detent/core';
 import { PermissionGate } from '../../core/src/agent/permission-gate.js';
 import { input, setup, toolId } from '../../core/tests/extension-fixture.js';
 import { TurnPermissions } from '../src/permissions.js';
 
-const safe = { risk_class: { type: 'choice', choice: 'safe_reversible' },
-  safe_to_auto_approve: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 1 } } as const;
-
-async function turn(mode: ApprovalMode, decide?: DecisionClient['decide'], ask?: string[]) {
+async function turn(mode: ApprovalMode, ask?: string[]) {
   const { ctx } = await setup('default', 'write');
   ctx.session.approvalMode = mode;
-  ctx.config.jevTimeoutMs = 50;
-  const gate = new PermissionGate({ ...ctx, speakerAuthorized: true,
-    decisionClient: decide && { provider: 'custom', threshold: 0.9, decide } });
+  const gate = new PermissionGate({ ...ctx, speakerAuthorized: true });
   const permissions = new TurnPermissions({ ...ctx, gate, prompt: '', systemPrompt: '', resume: false,
     progress() {}, externalMcpServers: [], sandbox: { rootDir: '/turn', agentHome: '/turn/home', workspaceRoot: ctx.workspaceRoot, hubPermissions: { ask } } }, [], async () => []);
   const options = { signal: ctx.controller.signal, toolUseID: 'id', requestId: 'request' };
@@ -23,9 +18,8 @@ async function turn(mode: ApprovalMode, decide?: DecisionClient['decide'], ask?:
   };
 }
 
-it.each(['auto', 'turbo'] as const)('shares one %s grant between concurrent SDK prompts and consumes it on the matching MCP invocation', async mode => {
-  const decide = vi.fn(async () => safe);
-  const { gate, permissions, ctx, options, before, request } = await turn(mode, decide);
+it('shares one auto grant between concurrent SDK prompts and consumes it on the matching MCP invocation', async () => {
+  const { gate, permissions, ctx, options, before, request } = await turn('auto');
   await before(toolId, input);
   expect(permissions.takeGrant('absent', toolId, input)).toMatchObject({ behavior: 'deny' });
   await before(toolId, input, 'second');
@@ -36,23 +30,20 @@ it.each(['auto', 'turbo'] as const)('shares one %s grant between concurrent SDK 
   expect(permissions.takeGrant('id', toolId, { item: 'changed' })).toMatchObject({ behavior: 'deny' });
   await expect(gate.invokeExtension(toolId, input, permissions.takeGrant('id', toolId, input))).resolves.toBe('SAMPLE');
   expect(permissions.takeGrant('id', toolId, input)).toMatchObject({ behavior: 'deny' });
-  expect(await ctx.repo.getLatestApproval(ctx.session.id)).toMatchObject({ toolName: 'example', status: 'APPROVED', decidedBy: 'detent:' + mode });
-  expect(decide).toHaveBeenCalledTimes(mode === 'auto' ? 1 : 0);
+  expect(await ctx.repo.getLatestApproval(ctx.session.id)).toMatchObject({ toolName: 'example', status: 'APPROVED', decidedBy: 'detent:auto' });
 });
 
-it.each(['absent', 'unsafe', 'timeout', 'ask'] as const)('opens a human card when automatic approval is %s', async scenario => {
-  const decide = vi.fn(async () => scenario === 'timeout' ? new Promise<never>(() => {}) : { ...safe, impact: { type: 'score' as const, score: 3 } });
-  const { ctx, permissions, options, before, request } = await turn(scenario === 'ask' ? 'ask' : 'auto', scenario === 'absent' ? undefined : decide);
+it('opens one human card for a controlled write in ask', async () => {
+  const { ctx, permissions, options, before, request } = await turn('ask');
   await before(toolId, input);
   const hook = request(toolId, input);
   await expect(permissions.canUseTool(toolId, input, options)).rejects.toBeInstanceOf(ColdHold);
   expect(await hook).toEqual({});
   expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolName: 'example', toolInput: input });
-  expect(decide).toHaveBeenCalledTimes(scenario === 'unsafe' || scenario === 'timeout' ? 1 : 0);
 });
 
-it('keeps Hub ask rules and root shell prompts human in turbo', async () => {
-  const { before, request, permissions, options, ctx } = await turn('turbo', undefined, ['Bash(npm test)']);
+it('keeps Hub ask rules and root shell prompts human in auto', async () => {
+  const { before, request, permissions, options, ctx } = await turn('auto', ['Bash(npm test)']);
   const args = { command: 'npm test' };
   await before('Bash', args);
   expect(await request('Bash', args)).toEqual({});
@@ -78,7 +69,7 @@ it('keeps Hub ask rules and root shell prompts human in turbo', async () => {
 });
 
 it('defers a conditional readonly MCP grant to SDK rule resolution when the Hub has ask rules', async () => {
-  const { before, ctx, gate, permissions, options } = await turn('turbo', undefined, [toolId]);
+  const { before, ctx, gate, permissions, options } = await turn('auto', [toolId]);
   const tool = gate.extensionTools.get(toolId)!;
   tool.policy = 'by_input';
   tool.guard = async () => ({ ok: true, policy: 'readonly' });
@@ -89,8 +80,8 @@ it('defers a conditional readonly MCP grant to SDK rule resolution when the Hub 
   expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolName: 'example' });
 });
 
-it('denies an out-of-workspace file edit, unsandboxed Bash and credential-bearing input before a turbo request', async () => {
-  const { before, ctx } = await turn('turbo');
+it('denies an out-of-workspace file edit, unsandboxed Bash and credential-bearing input before a auto request', async () => {
+  const { before, ctx } = await turn('auto');
   for (const [name, args] of [
     ['MultiEdit', { file_path: '../inaccessible' }], ['Write', { file_path: '.claude/settings.json' }],
     ['Bash', { command: 'ls', dangerouslyDisableSandbox: true }], [toolId, { item: ctx.config.gitlabToken }],
@@ -100,10 +91,8 @@ it('denies an out-of-workspace file edit, unsandboxed Bash and credential-bearin
   expect(await ctx.repo.getLatestApproval(ctx.session.id)).toBeNull();
 });
 
-it.each(['auto', 'turbo'] as const)('runs local commands in %s and reserves the write budget for external actions', async mode => {
-  const decide = vi.fn(async () => safe);
-  const { gate, ctx, before, permissions, options } = await turn(mode, decide);
-  ctx.config.autoWriteLimit = 1;
+it('runs local commands and records controlled writes in auto', async () => {
+  const { gate, ctx, before, permissions, options } = await turn('auto');
   for (const [index, command] of ['cd projects/app && helm lint . && helm template demo .',
     'for values in *.yaml; do helm template demo . -f "$values"; done', 'yamllint .', 'sh ./validate.sh'].entries()) {
     const args = { command };
@@ -111,15 +100,13 @@ it.each(['auto', 'turbo'] as const)('runs local commands in %s and reserves the 
     expect(await before('Bash', args, toolUseID)).toEqual({});
     expect(await permissions.canUseTool('Bash', args, { ...options, toolUseID })).toMatchObject({ behavior: 'allow' });
   }
-  expect(decide).not.toHaveBeenCalled();
   expect(await ctx.repo.getLatestApproval(ctx.session.id)).toBeNull();
   expect(await gate.canUseTool(toolId, input)).toMatchObject({ behavior: 'allow', autoApproved: true });
-  expect(decide).toHaveBeenCalledTimes(mode === 'auto' ? 1 : 0);
-  await expect(gate.canUseTool(toolId, input)).rejects.toBeInstanceOf(ColdHold);
+  expect(await gate.canUseTool(toolId, input)).toMatchObject({ autoApproved: true });
 });
 
 it('lets the SDK resolve unmatched Bash rules and preserves the legacy ask fallback', async () => {
-  const { before, permissions, options } = await turn('turbo', undefined, ['Bash(npm test)']);
+  const { before, permissions, options } = await turn('auto', ['Bash(npm test)']);
   const args = { command: 'helm lint .' };
   expect(permissions.allow).not.toContain('Bash');
   expect(await before('Bash', args)).toEqual({});

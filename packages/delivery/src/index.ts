@@ -4,7 +4,7 @@ import { createNotifyExtension } from '@detent/notify';
 import { releaseSettings, resolveJumpServerSettings } from './hub-config.js';
 import {
   sourceKeyKind, createDecisionClient, createDetentApp, createGitLabReleaseCapability, GitLabClient, loadConfig, loadHubCapabilities, loadHubUsers,
-  type AppConfig, type DetentCapabilityPack, type DetentExtensions, type ReleaseGitLab,
+  type DecisionClient, type AppConfig, type DetentCapabilityPack, type DetentExtensions, type ReleaseGitLab,
 } from '@detent/core';
 import { createDeliveryTurnProfileResolver } from './agents/profiles.js';
 import { MySqlDeliveryAuditRepository, formatDeliveryExecutionsStatus, type DeliveryAuditRepository } from './db/audit.js';
@@ -25,6 +25,7 @@ export type {
 export type { DeliveryExecutionRecord } from './jumpserver/tools.js';
 
 export interface DeliveryOptions extends DetentExtensions {
+  decisionClient?: DecisionClient;
   deliveryConfig?: DeliveryConfig;
   gitlabClient?: ReleaseGitLab & Pick<GitLabClient, 'getMergeRequest'>;
   jumpserverClient?: JumpServerClient;
@@ -32,10 +33,10 @@ export interface DeliveryOptions extends DetentExtensions {
 }
 
 export function createDeliveryApp(config: AppConfig = loadConfig(), options: DeliveryOptions = {}): ReturnType<typeof createDetentApp> {
-  const { deliveryConfig = loadDeliveryConfig(), jumpserverClient, gitlabClient, executionTracker, ...extensions } = options;
+  const { deliveryConfig = loadDeliveryConfig(), jumpserverClient, gitlabClient, executionTracker, decisionClient, ...extensions } = options;
   config = { ...config, additionalSecrets: [...(config.additionalSecrets ?? []),
     ...authSecrets(deliveryConfig.jumpserverReadonlyAuth), ...authSecrets(deliveryConfig.jumpserverJobAuth)] };
-  const decision = extensions.decisionClient ?? createDecisionClient(config);
+  const decision = decisionClient ?? createDecisionClient(config);
   const clients = new Map<string, HttpJumpServerClient>();
   function httpClient(settings: DeliveryConfig) {
     const key = createHash('sha256').update(JSON.stringify([settings.jumpserverBaseUrl?.replace(/\/$/, ''), settings.jumpserverOrgId,
@@ -81,7 +82,7 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
     { ...pack, tools: pack.tools.filter(tool => !releaseTools.has(tool.name)) };
   const capabilities = [...packs.values()].map(applyServerFloor);
   return createDetentApp(config, {
-    ...extensions, tools: deliveryConfig.enableReleaseTools ? extensions.tools : extensions.tools?.filter(t => !releaseTools.has(t.name)), capabilities, decisionClient: decision,
+    ...extensions, tools: deliveryConfig.enableReleaseTools ? extensions.tools : extensions.tools?.filter(t => !releaseTools.has(t.name)), capabilities,
     runner: extensions.runner ?? createAgentRunner(config),
     interaction: extensions.interaction ?? createNotifyExtension(),
     async resolveCapabilities(ctx) {

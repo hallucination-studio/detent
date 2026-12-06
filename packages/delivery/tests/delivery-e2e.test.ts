@@ -103,6 +103,8 @@ function webhookFixture({ repo, config, gitlab }: Fixture, run: Run, extensions:
 it('governs Issue #88 through inspection, Plan, MR !205, production approval, execution and verification', async () => {
   const fixture = await deliveryFixture(['role::env-ops','env::prod']);
   const { root, config, repo, gitlab, notes, client, deliveryConfig } = fixture;
+  deliveryConfig.environments = { prod: { match: ['web01'], approverTier: 'prod' } };
+  client.getAsset = async id => ({ id, name: id, address: id });
   const readHub = gitlab.getRepositoryFile;
   let flowAccount = 'plan-account';
   gitlab.getRepositoryFile = async (project, file) => file === '.claude/agents/env-ops.md'
@@ -123,7 +125,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
   gitlab.createMergeRequest.mockResolvedValue({ iid: 205, title: issue.title, web_url: mrUrl,
     state: 'opened', source_branch: branch, target_branch: 'main' });
   const job = { environment: 'prod', target_project_id: 2, mr_iid: 205, playbook_path: playbook, asset_ids: ['web01'], commit_sha: '' };
-  const inspect = { environment: 'prod', asset_ids: job.asset_ids, commands: ['systemctl status nginx'] };
+  const inspect = { intent: 'inspect', environment: 'prod', asset_ids: job.asset_ids, commands: ['systemctl status nginx'] };
   const planReport = 'Inspect web01, reload nginx after review, verify health and roll back on failure.';
   const finalReport = 'Reload verified on web01.';
   const run = vi.fn<(turn: TurnInput) => Promise<string>>()
@@ -159,12 +161,12 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
       return finalReport;
     });
   const { post, approve, queue, report, orchestrator } = webhookFixture(fixture, run, {
-    capabilities: [{ name: 'jumpserver', enabled: true, tools: createJumpServerTools({ client, config: deliveryConfig, tracker, decision: inspectionDecision, gitlab }) }],
+    capabilities: [createJumpServerCapability('jumpserver', { client, config: deliveryConfig, tracker, decision: inspectionDecision, gitlab })],
     resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
     renderStatusExtra: async s => formatDeliveryExecutionsStatus(await tracker.listSessionExecutions(s.id)),
   });
   const planned = await repo.getOrCreateSession(hub.id, issue.iid, issue.title);
-  await repo.updateSessionState(planned.id, { permissionMode: 'plan', approvalMode: 'turbo' });
+  await repo.updateSessionState(planned.id, { permissionMode: 'plan', approvalMode: 'auto' });
   await post(opened);
   await queue.drain();
   const session = (await repo.getSessionByIssue(hub.id, issue.iid))!;
@@ -342,10 +344,6 @@ it('records the Bot-owned merge and job automatically after checking paths, asse
       toolName: 'jms_job', toolInput: { environment: 'pre', asset_ids: ['web01'] } })).toBe(false);
   const worker = new SessionOrchestrator(config, repo, api, { run }, {
     capabilities: [pack], resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
-    decisionClient: { provider: 'custom', threshold: 0.9, decide: async () => ({
-      risk_class: { type: 'choice', choice: 'needs_human' },
-      safe_to_auto_approve: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 1 },
-    }) },
   });
   await repo.updateSessionState(session.id, { permissionMode: 'default' });
   await worker.handleUserIntent(1, issue.iid, { type: 'PROMPT', comment: 'apply', username: developer.username, userId: developer.id });

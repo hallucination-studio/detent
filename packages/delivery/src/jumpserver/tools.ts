@@ -168,21 +168,18 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         environment: jobSchema.environment, reason: jobSchema.reason, intent: z.enum(['inspect', 'change']).optional(),
       },
       async guard(input, ctx) {
-        const destructive = input.commands.some(cmd => requiresShellApproval(cmd, true));
-        if (input.intent !== 'change' && !destructive && decision) {
+        if (input.intent === 'inspect') {
+          if (!decision || input.commands.some(cmd => requiresShellApproval(cmd, true))) return deny('只读巡检无法核验该命令');
           const checked = await validateShellCommands(input.commands, decision);
-          if (checked.ok) {
-            const targets = await resolveTargetAssets(options, input.asset_ids, 'readonly', input.environment, ctx.signal);
-            return targets.ok ? { ok: true, policy: 'readonly' } : targets;
-          }
-          if (input.intent === 'inspect') return checked;
+          if (!checked.ok) return checked;
+          const targets = await resolveTargetAssets(options, input.asset_ids, 'readonly', input.environment, ctx.signal);
+          return targets.ok ? { ok: true, policy: 'readonly' } : targets;
         }
-        if (input.intent === 'inspect') return deny('只读巡检无法核验该命令，请使用直接读取配置、进程或服务状态的命令。');
         if (ctx.workflow?.environment && input.environment !== ctx.workflow.environment) return deny('当前工单仅可操作 ' + ctx.workflow.environment + ' 环境');
         if (ctx.profileName === 'general' || ctx.profileName === 'audit') return deny('当前角色仅允许只读主机巡检');
         if (!tracker?.updateExecutionResult) return deny('缺少交付执行审计仓储');
         const targets = await resolveTargetAssets(options, input.asset_ids, 'job', input.environment, ctx.signal);
-        return targets.ok && (input.intent === 'change' || destructive) ? { ok: true, policy: 'manual' } : targets;
+        return targets.ok ? { ok: true, policy: 'manual' } : targets;
       },
       describeApproval(input, ctx) {
         const cell = (value: string) => escapeMarkdownCell(redactSecrets(value, config), 'code');

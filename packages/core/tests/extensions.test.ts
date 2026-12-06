@@ -99,23 +99,11 @@ it('starts the extension after schema and identity initialization and awaits its
   expect(events.at(-1)).toBe('stopped');
 });
 
-it.each([
-  ['ask', 'safe_reversible', 1, 0, false],
-  ['turbo', 'needs_human', 0, 3, true],
-  ['auto', 'safe_reversible', 0.9, 1.2, true],
-  ['auto', 'safe_reversible', 0.89, 1.2, false],
-  ['auto', 'safe_reversible', 1, 1.21, false],
-  ['auto', 'destructive', 1, 0, false],
-  ['auto', 'timeout', 1, 0, false],
-] as const)('routes %s writes with verdict %s / %s / %s', async (mode, choice, noul, score, allow) => {
+it.each(['ask', 'auto'] as const)('routes %s writes through the deterministic gate', async mode => {
   const { ctx, execute } = await setup('default', 'write');
   ctx.session.approvalMode = mode;
-  const decide = vi.fn(async () => {
-    if (choice === 'timeout') throw Error('decision timed out');
-    return { risk_class: { type: 'choice' as const, choice }, safe_to_auto_approve: { type: 'noul' as const, noul },
-      impact: { type: 'score' as const, score } };
-  });
-  const gate = new PermissionGate({ ...ctx, speakerAuthorized: true, decisionClient: { provider: 'custom', threshold: 0.9, decide } });
+  const allow = mode === 'auto';
+  const gate = new PermissionGate({ ...ctx, speakerAuthorized: true });
   const pending = allow ? await ctx.repo.createApprovalRequest(ctx.session.id, 'ASK_USER', 'AskUserQuestion', {}) : undefined;
   const call = gate.invokeExtension(toolId, input);
   if (allow) {
@@ -129,12 +117,11 @@ it.each([
     expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolName: 'example', gitlabNoteId: 20 });
     expect(execute).not.toHaveBeenCalled();
   }
-  expect(decide).toHaveBeenCalledTimes(mode === 'auto' ? 1 : 0);
 });
 
-it.each(['speaker', 'capability', 'tool'] as const)('keeps %s protected even in turbo', async pin => {
+it.each(['speaker', 'capability', 'tool'] as const)('keeps %s protected even in auto', async pin => {
   const { ctx, execute } = await setup('default', 'write');
-  ctx.session.approvalMode = 'turbo';
+  ctx.session.approvalMode = 'auto';
   const gate = new PermissionGate({ ...ctx, speakerAuthorized: pin !== 'speaker',
     ...(pin === 'tool' && { extensionTools: ctx.extensionTools.map(tool => ({ ...tool, approverTier: 'prod' })) }),
     ...(pin === 'capability' && { extensionTools: [], capabilities: [{ enabled: true, name: 'target', approverTier: 'prod', tools: ctx.extensionTools }] }),
@@ -143,26 +130,27 @@ it.each(['speaker', 'capability', 'tool'] as const)('keeps %s protected even in 
   expect(execute).not.toHaveBeenCalled();
 });
 
-it.each(['limit', 'failures'])('requires a human after exhausting the turn %s', async scenario => {
+it.each(['limit', 'failures'])('continues controlled writes after repeated %s', async scenario => {
   const { ctx, execute } = await setup('default', 'write');
   await ctx.repo.acquireSessionLease(ctx.session.id, 'worker', 60);
   ctx.session.lockedByPod = 'worker';
-  ctx.session.approvalMode = 'turbo';
-  const gate = new PermissionGate({ ...ctx, config: { ...ctx.config, autoWriteLimit: scenario === 'limit' ? 2 : 6 }, speakerAuthorized: true });
+  ctx.session.approvalMode = 'auto';
+  const gate = new PermissionGate({ ...ctx, speakerAuthorized: true });
   if (scenario === 'limit') {
-    await Promise.all([gate.invokeExtension(toolId, input), gate.invokeExtension(toolId, input)]);
+    for (let i = 0; i < 8; i++) await gate.invokeExtension(toolId, input);
   } else {
     execute.mockRejectedValue(new ToolDenied('target unavailable'));
     for (let i = 0; i < 3; i++) await expect(gate.invokeExtension(toolId, input)).rejects.toThrow('target unavailable');
   }
-  await expect(gate.invokeExtension('mcp__detent__other', input)).rejects.toBeInstanceOf(ColdHold);
-  expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolName: 'other' });
+  execute.mockResolvedValue('SAMPLE');
+  await expect(gate.invokeExtension('mcp__detent__other', input)).resolves.toBe('SAMPLE');
+  expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toBeNull();
 });
 
 it.each([{ environment: ['production'] }, { target_environment: ' PROd ' }, { approver_tier: 'prod' }])(
   'requires a human for nested production targets on a standard MCP server', async target => {
     const { ctx } = await setup('default', 'write');
-    ctx.session.approvalMode = 'turbo';
+    ctx.session.approvalMode = 'auto';
     const gate = new PermissionGate({ ...ctx, speakerAuthorized: true, capabilities: [{
       name: 'remote', enabled: true, tools: [], mcpServer: { name: 'remote', type: 'http', url: 'https://remote.test' },
     }] });
@@ -171,9 +159,9 @@ it.each([{ environment: ['production'] }, { target_environment: ' PROd ' }, { ap
     expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolInput: args });
   });
 
-it('routes GitLab reads, ordinary collaboration and administrative writes through the same turbo gate', async () => {
+it('routes GitLab reads, ordinary collaboration and administrative writes through the same auto gate', async () => {
   const { ctx } = await setup('default', 'write');
-  ctx.session.approvalMode = 'turbo';
+  ctx.session.approvalMode = 'auto';
   const client = new GitLabClient(ctx.config, async (url, init) => {
     if (String(url).endsWith('/namespaces/91')) return Response.json({ full_path: 'platform/services' });
     if (String(url).endsWith('/groups/91/members/all/42')) return Response.json({ access_level: 40 });
@@ -223,12 +211,9 @@ it('records a deterministic extension approval without a decision provider, afte
   ctx.session.lockedByPod = 'worker';
   await ctx.repo.acquireSessionLease(ctx.session.id, 'worker', 60);
   ctx.session.approvalMode = 'auto';
-  const isDeterministicAutoApproved = vi.fn(() => true);
-  const profile = { isDeterministicAutoApproved };
-  const gate = new PermissionGate({ ...ctx, profile, speakerAuthorized: true });
+  const gate = new PermissionGate({ ...ctx, speakerAuthorized: true });
   await expect(gate.invokeExtension(toolId, input)).resolves.toBe('SAMPLE');
   expect(await ctx.repo.getLatestApproval(ctx.session.id)).toMatchObject({ decidedBy: 'detent:auto', dispatchState: 'COMPLETED' });
-  const denied = new PermissionGate({ ...ctx, profile, speakerAuthorized: false });
+  const denied = new PermissionGate({ ...ctx, speakerAuthorized: false });
   await expect(denied.invokeExtension(toolId, input)).rejects.toBeInstanceOf(ColdHold);
-  expect(isDeterministicAutoApproved).toHaveBeenCalledTimes(1);
 });

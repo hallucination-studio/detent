@@ -39,8 +39,8 @@ export function parseNoteIntent({
   const body = prefix && stripBotMention(prefix, botUsername) === ''
     ? original.slice(prefix.length).trimStart() : original;
   if (/^\/help$/i.test(body) || (body !== original && /^(help|帮助)$/i.test(body))) return { ...actor, type: 'HELP' };
-  const mode = /^\/mode\s+(ask|auto|turbo)$/i.exec(body)?.[1].toLowerCase();
-  if (mode === 'ask' || mode === 'auto' || mode === 'turbo')
+  const mode = /^\/mode\s+(ask|auto)$/i.exec(body)?.[1].toLowerCase();
+  if (mode === 'ask' || mode === 'auto')
     return { ...actor, type: 'MODE', approvalMode: mode };
   const match = /^\/(approve|reject|plan|abort|reset|status)(?:\s+([\s\S]+))?$/i.exec(body);
   if (match) {

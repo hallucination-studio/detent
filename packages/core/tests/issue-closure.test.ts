@@ -18,7 +18,7 @@ async function setup(profile: TurnProfile, projects: number[] = []) {
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'review');
-  await repo.updateSessionState(session.id, { approvalMode: 'turbo' });
+  await repo.updateSessionState(session.id, { approvalMode: 'auto' });
   const gitlab = {
     ...await bareProjects(root), createIssueNote: vi.fn<GitLabClient['createIssueNote']>().mockResolvedValue({ id: 7 }),
     updateIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn(), closeIssue: vi.fn(),
@@ -110,10 +110,7 @@ it('requires an approved plan, resolved approvals and merged MRs before scheduli
   });
   const approve = () => pod.handleUserIntent(1, 42, { type: 'APPROVE', userId: 4, username: 'dev' });
   await approve();
-  // The three failed closure guards require a fresh human vote even after the blockers clear.
-  expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ toolName: 'detent_close_issue' });
-  run.mockImplementationOnce(async ({ gate }) => { await gate.invokeExtension(tool, input); return 'verified'; });
-  await approve();
+  expect(await repo.getLatestPendingApproval(session.id)).toBeNull();
   expect(await status()).toBe('DONE');
   expect(gitlab.closeIssue).toHaveBeenCalledExactlyOnceWith(1, 42);
 });

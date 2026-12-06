@@ -7,7 +7,7 @@ export type SessionStatus =
   | 'DONE'
   | 'FAILED';
 
-export type ApprovalMode = 'ask' | 'auto' | 'turbo';
+export type ApprovalMode = 'ask' | 'auto';
 export type PermissionMode = 'plan' | 'default' | 'acceptEdits';
 
 export type ApprovalType = 'PLAN' | 'TOOL_USE' | 'ASK_USER';

@@ -15,7 +15,7 @@ const branches = { source_branch: z.string().min(1), target_branch: z.string().m
 type Snapshot = { source_branch: string; target_branch: string; environment?: string };
 
 async function verifyAndMergeMr(host: EphemeralSandbox, row: SessionMergeRequestRow, snapshot: Snapshot,
-  authorize: TurnProfile['canBotMergeMr'], signal?: AbortSignal, requirePipeline = false) {
+  authorize: TurnProfile['canBotMergeMr'], signal?: AbortSignal, requirePipeline = false, approvedBy?: string) {
   const { gitlab, repo } = host;
   const bot = gitlab.getBotIdentity?.();
   if (!authorize || !bot || !gitlab.getMergeRequest || !gitlab.listMergeRequestDiffs ||
@@ -35,7 +35,7 @@ async function verifyAndMergeMr(host: EphemeralSandbox, row: SessionMergeRequest
   if (!hasCompleteMergePaths(live.changes_count, diffs))
     throw new ToolDenied('无法核验完整的 MR 文件清单');
   if (/^(prod|production)$/i.test(live.target_branch) || hasUnsafeMergePaths(diffs)) throw new ToolDenied('涉及生产文件或生产分支，请人工合并');
-  const checked = await authorize({ mr: row, diffs, environment: snapshot.environment });
+  const checked = await authorize({ mr: row, diffs, environment: snapshot.environment, approvedBy });
   if (!checked.ok) throw new ToolDenied(checked.reason);
   const current = await gitlab.getMergeRequest(project, iid);
   if (current.sha !== live.sha || current.source_branch !== live.source_branch || current.target_branch !== live.target_branch)
@@ -98,7 +98,7 @@ export function createMrTools(host: EphemeralSandbox, sandbox: TurnSandbox | und
       },
       async execute(input, ctx) {
         const row = await linked(input);
-        return host.serialize(() => verifyAndMergeMr(host, row, input, authorize, ctx.signal, ctx.profileName === 'branch-promote'));
+        return host.serialize(() => verifyAndMergeMr(host, row, input, authorize, ctx.signal, ctx.profileName === 'branch-promote', ctx.approvedBy));
       },
     }),
     defineExtensionTool({

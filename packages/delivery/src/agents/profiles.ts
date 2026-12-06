@@ -119,17 +119,17 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         .filter(Boolean).join('、') || '无活跃负责人'));
     type Approval = NonNullable<ResolverContext['approval']>;
     const isJob = (a: Approval) => a.approvalType === 'TOOL_USE' && ['jms_job', 'jms_exec'].includes(a.toolName);
-    const jobEnv = (a: Approval) => isJob(a) ? environmentConfig(environments, a.toolInput?.environment) : undefined;
+    const jobEnv = (a: Approval) => isJob(a) || a.toolName === 'detent_merge_mr' ? environmentConfig(environments, a.toolInput?.environment) : undefined;
     const botOwner = (name: unknown) => {
       const env = environmentConfig(environments, name);
       return !isProdEnv(name, env?.approverTier) && env?.ownerBot === true && !hasHumanOwners(env);
     };
-    const humanMerges = !!selected.workflow?.environment && !botOwner(selected.workflow.environment);
     async function authorized({ approvalType, toolName, toolInput }: Approval) {
       if (approvalType !== 'TOOL_USE') return true;
       if (isNativeTool(toolName)) return nativeRoleAllows(selected, toolName);
       const enabled = selected.enabledExtensionTools?.includes(toolName);
-      if (enabled === false || (humanMerges && toolName === 'detent_merge_mr')) return false;
+      if (toolName === 'detent_merge_mr' && selected.workflow?.environment !== toolInput?.environment) return false;
+      if (enabled === false) return false;
       if (toolName === 'detent_close_issue') return selected.readonly ? readonlyMayClose(selected)
         : selected.closePolicy === 'approve' || selected.closePolicy === 'auto';
       const remote = externalOwner(toolName)?.mcpServer;
@@ -146,7 +146,7 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
     }
     async function approvalTier({ approvalType, toolName, toolInput }: Approval): Promise<WorkflowApproverTier> {
       if (approvalType !== 'TOOL_USE') return 'standard';
-      if (toolName === 'detent_spawn_issue' && toolInput?.environment === 'prod') return 'prod';
+      if (isProdEnv(toolInput?.environment, environmentConfig(environments, toolInput?.environment)?.approverTier ?? 'standard')) return 'prod';
       const pack = owners.get(toolName) ?? externalOwner(toolName);
       if (owners.get(toolName)?.tools.find(tool => tool.name === toolName)?.approverTier === 'prod' || pack?.approverTier === 'prod') return 'prod';
       if (toolName === 'detent_create_release') return pack?.approverTier ?? 'prod';
@@ -186,6 +186,8 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       }
       const hubPath = escapeMarkdownCell(projectPath, 'code');
       const hub = 'Hub 仓库 ' + hubPath;
+      if (isProdEnv(params.toolInput?.environment, environmentConfig(environments, params.toolInput?.environment)?.approverTier ?? 'standard') && !prodRoleUsers.length)
+        return { refs: [], isProd: true, hint: '请在 Hub users.json 配置活跃的 prod_approver 生产审批人。' };
       if (prodRoleUsers.length) {
         const mentions = formatUserMentions(prodRoleUsers);
         const role = 'Hub users.json 的 prod_approver 角色';
@@ -224,36 +226,29 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       .map(pack => pack.name + (pack.setupHint ? '（' + pack.setupHint + '）' : ''));
     return {
       ...selected,
-      ...(humanMerges && selected.enabledExtensionTools && {
-        enabledExtensionTools: selected.enabledExtensionTools.filter(name => name !== 'detent_merge_mr'),
-      }),
       extraSystemPrompt: [selected.extraSystemPrompt, index.length && '已配置环境负责人：' + index.join('；'),
+        'capabilities.json 和 users.json 由服务端托管，工作区不包含这些文件。' +
+          (selected.workflow?.environment && !environmentConfig(environments, selected.workflow.environment)?.ownerRefs?.length
+            ? selected.workflow.environment + ' 环境尚未配置负责人，沿用默认审批等级与人工合并。'
+            : '未配置负责人的环境沿用默认审批等级与人工合并。'),
         disabled.length && '当前未开通的能力：' + disabled.join('、') + '。若任务需要其中一项，直接告知用户缺少的能力及配置位置，保留工单等待配置完成。',
         index.length && bot && `你使用 GitLab 账号 @${bot.username}。仅由本 Bot 负责的非生产环境在创建配置 MR 的同一轮调用 detent_merge_mr，用合并 SHA 提交执行审批。`,
       ].filter(Boolean).join('\n'),
-      async canBotMergeMr({ diffs, environment, mr }) {
+      async canBotMergeMr({ diffs, environment, mr, approvedBy }) {
         if (selected.workflow?.environment && selected.workflow.environment !== environment) return { ok: false, reason: 'MR 环境与工单不符' };
-        if (selected.blockedMessage || selected.readonly || !((selected.name === 'branch-promote' && !environment && ctx.session.sourceKey === encodeProjectRoleSourceKey({ project: mr.targetProjectId, role: 'branch-promote' }) && mr.targetBranch === (await ctx.gitlab.getProject?.(mr.targetProjectId))?.default_branch) || botOwner(environment)))
+        if (selected.blockedMessage || selected.readonly || !((selected.name === 'branch-promote' && !environment && ctx.session.sourceKey === encodeProjectRoleSourceKey({ project: mr.targetProjectId, role: 'branch-promote' }) && mr.targetBranch === (await ctx.gitlab.getProject?.(mr.targetProjectId))?.default_branch) || botOwner(environment) || !!approvedBy && !!environment && environment === selected.workflow?.environment))
           return { ok: false, reason: '请由目标环境负责人合并 MR' };
         if (hasUnsafeMergePaths(diffs))
           return { ok: false, reason: '差异为空或涉及生产文件，禁止 Bot 合并' };
         return selected.canBotMergeMr?.({ diffs, environment, mr }) ?? { ok: true };
       },
-      async isDeterministicAutoApproved(approval) {
-        const { toolName, toolInput } = approval;
-        if (selected.blockedMessage || selected.readonly || approval.approvalType !== 'TOOL_USE' ||
-            !await authorized(approval) || !botOwner(toolInput.environment)) return false;
-        if (toolName === 'detent_spawn_issue')
-          return !!rolloutRootForNextStation(selected.name, ctx.session, toolInput);
-        if (selected.workflow?.environment && selected.workflow.environment !== toolInput.environment) return false;
-        if (toolName === 'detent_merge_mr') return true;
-        return toolName === 'jms_job' && !!await jobs?.validJobTargets?.(toolInput);
-      },
       async requiresHumanApproval(approval) {
-        if ((selected.name === 'env-ops' || selected.name === 'env-rollout') &&
-            ['detent_reply_mr_discussion', 'detent_update_mr'].includes(approval.toolName)) return true;
         if (approval.toolName === 'detent_create_release' || (approval.toolName === 'detent_close_issue' && selected.closePolicy === 'approve')) return true;
         const name = approval.toolInput?.environment;
+        if (approval.toolName === 'detent_spawn_issue' && (!botOwner(name) ||
+            !rolloutRootForNextStation(selected.name, ctx.session, approval.toolInput))) return true;
+        if (approval.toolName === 'detent_merge_mr' && !botOwner(name)) return true;
+        if (approval.toolName === 'jms_job' && (!botOwner(name) || !await jobs?.validJobTargets?.(approval.toolInput))) return true;
         const env = environmentConfig(environments, name);
         if (env && isProdEnv(name, env.approverTier)) return true;
         return ((isJob(approval) || ['detent_spawn_issue', 'detent_merge_mr'].includes(approval.toolName)) && hasHumanOwners(env)) ||
@@ -277,9 +272,12 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         const { projectId, userId, username } = params;
         const env = jobEnv(params);
         if (ctx.gitlab.isBotUser?.(userId, username) ?? bot?.id === userId) return false;
+        if (isProdEnv(params.toolInput?.environment, environmentConfig(environments, params.toolInput?.environment)?.approverTier ?? 'standard') &&
+            (!hasHubUserRole(usersDoc.directory, username, 'prod_approver') ||
+              isJob(params) && !await jobs?.validJobTargets?.(params.toolInput))) return false;
         if (env?.ownerRefs?.length) {
           if (hasHumanOwners(env) && !env.owners?.some(owner => owner.toLowerCase() === username.toLowerCase())) return false;
-          if (!await jobs?.validJobTargets?.(params.toolInput)) return false;
+          if (isJob(params) && !await jobs?.validJobTargets?.(params.toolInput)) return false;
         }
         const tier = await approvalTier(params);
         const permitted = tier === 'prod'

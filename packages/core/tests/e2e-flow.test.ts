@@ -152,12 +152,9 @@ it('auto-allows local development, resumes an extension approval and a user ques
       }),
     };
     const errors: unknown[] = [];
-    const decide = vi.fn().mockResolvedValueOnce({ risk_class: { type: 'choice', choice: 'needs_human' } })
-      .mockResolvedValue({ risk_class: { type: 'choice', choice: 'safe_reversible' }, safe_to_auto_approve: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 1 } });
     function pod(podId: string) {
       const orch = new SessionOrchestrator({ ...config, podId }, repo, gitlab, runner, {
-        decisionClient: { provider: 'custom', threshold: 0.9, decide },
-        tools: [{ name: 'release', description: 'Release', schema: {}, policy: 'write', execute: vi.fn() }],
+        tools: [{ name: 'release', description: 'Release', schema: {}, policy: 'write', guard: async () => ({ ok: true, policy: 'manual' }), execute: vi.fn() }],
       });
       const client = Object.assign(new GitLabClient(config, async () => { throw Error('Unexpected GitLab API call'); }), gitlab, {
         listOpenMergeRequestsByBranch: vi.fn().mockResolvedValue([{ iid: 1 }]),
@@ -231,7 +228,6 @@ it('auto-allows local development, resumes an extension approval and a user ques
     });
     expect(gitlab.notes.some(body => body.includes('🔍 工具调用轨迹（2 步）') && body.includes('2. **`detent_create_mr`**'))).toBe(true);
     expect(ids.size).toBe(1);
-    expect(decide.mock.calls.map(([input]) => input.tool)).toEqual(['release']);
     expect(runner.run.mock.calls[2][0].prompt).toContain('工具 release 已由');
     expect(runner.run.mock.calls[3][0].prompt).toContain('AskUserQuestion');
     expect(new Set(dirs).size).toBe(4);
@@ -271,6 +267,7 @@ it.each([
     const run = vi.fn(async (turn: TurnInput) => {
       expect(turn.session).toMatchObject({ permissionMode: mode, status: mode === 'plan' ? 'PLANNING' : 'CODING' });
       expect(turn.prompt.trimEnd()).toBe([issue.title, task].filter(Boolean).join('\n'));
+      if (mode === 'plan') await turn.gate.canUseTool('ExitPlanMode', { plan: '实施方案正文' });
       return '实施方案正文';
     });
     const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: root }), repo, await mockGitLab(root), { run });
@@ -749,7 +746,7 @@ it('publishes a plan card after a clarification in an explicit planning turn', a
         await t.gate.canUseTool('AskUserQuestion', { questions: [{ question: '选择哪个目标分支？' }] });
         throw Error('Expected a cold hold');
       })
-      .mockResolvedValueOnce('核对目标分支，提交变更后验证流水线。');
+      .mockImplementationOnce(async t => { await t.gate.canUseTool('ExitPlanMode', { plan: '核对目标分支，提交变更后验证流水线。' }); return ''; });
     const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: root }), repo, gitlab, { run });
     await dispatchWebhook(pod, note('/plan'));
     expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'ASK_USER' });
@@ -814,29 +811,28 @@ it('changes Issue approval mode only for an authorized Hub actor and keeps the p
     const run = vi.fn();
     const pod = new SessionOrchestrator(loadConfig({}), repo, gitlab, { run });
     for (const [id, username, mode, expected] of [
-      [6, 'guest', 'ask', 'auto'], [7, 'dev', 'ask', 'ask'], [7, 'dev', 'turbo', 'ask'],
-      [8, 'maintainer', 'turbo', 'turbo'], [7, 'dev', 'auto', 'auto'], [9, 'ops', 'turbo', 'turbo'],
+      [6, 'guest', 'ask', 'auto'], [7, 'dev', 'ask', 'ask'],
+      [7, 'dev', 'auto', 'auto'],
     ] as const) {
       await dispatchWebhook(pod, note('@bot /mode ' + mode, { ...actor, id, username }));
       expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_TOOL', approvalMode: expected });
     }
     for (const [mode, boundary] of Object.entries({
       ask: '所有受控操作与本地命令均需人工在审批卡确认。',
-      auto: '本地沙箱与候选分支操作自动放行，非生产受控写按规则或风控评估，生产变更需人工审批。',
-      turbo: '非生产受控写通过硬门禁后自动记账执行，生产环境与人工门禁仍需人工审批。',
+      auto: '非生产受控写通过硬门禁后自动记账执行，生产环境与人工门禁仍需人工审批。',
     })) expect(gitlab.notes).toContain('本会话的外部操作审批模式已切换为 `' + mode + '`。' + boundary);
     expect((await repo.getLatestPendingApproval(session.id))?.id).toBe(card.id);
     expect(run).not.toHaveBeenCalled();
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-it('downgrades a running turbo turn when a lower-privilege member steers it', async () => {
+it('downgrades a running auto turn when a lower-privilege member steers it', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-steer-mode-'));
   try {
     const gitlab = await mockGitLab(root);
     const repo = new InMemoryDetentRepository();
     const session = await repo.getOrCreateSession(1, 42, issue.title);
-    await repo.updateSessionState(session.id, { approvalMode: 'turbo' });
+    await repo.updateSessionState(session.id, { approvalMode: 'auto' });
     const writes: unknown[] = [];
     const run = async ({ gate, drainInbox }: TurnInput) => {
       const tool = 'mcp__detent__publish';

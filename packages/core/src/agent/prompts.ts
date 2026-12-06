@@ -4,8 +4,7 @@ import type { PermissionGate } from './permission-gate.js';
 
 function permissionPrompt(gate: PermissionGate, mode: IssueSessionRow['permissionMode']) {
   if (gate.readonly) return '本轮仅允许只读检查（不可修改文件或仓库）。完成检查后直接输出精炼结论，不要提及 plan 模式。';
-  if (mode === 'plan') return '当前为方案阶段（只读）。围绕当前工单的验收条件读取目标配置、适用的仓库约定和必要现场证据；同一仓库已定位的入口可并行读取。已经核实的事实直接引用。实施前才需要的检查列入待批方案，跨工单引用使用工单提供的编号。只读问答和已确认的阻断直接报告证据。需要变更且信息已齐备时，' +
-    gate.planSubmissionInstruction + '仅在缺少关键业务信息无法规划时使用 AskUserQuestion。实施授权由方案审批卡收集。';
+  if (mode === 'plan') return '当前为方案阶段（只读）。围绕当前工单的验收条件读取目标配置、适用的仓库约定和必要现场证据；同一仓库已定位的入口可并行读取。已经核实的事实直接引用。实施前才需要的检查列入待批方案，跨工单引用使用工单提供的编号。只读问答和已确认的阻断直接报告证据。需要变更且信息已齐备时，直接调用 ExitPlanMode 提交实施方案。仅在缺少关键业务信息无法规划时使用 AskUserQuestion。实施授权由方案审批卡收集。';
   return '自主探索需求，在沙箱内修改文件并运行本地测试。在特性分支上开发，推送、创建 MR 等外部操作按当前审批模式处理。检出仓库位于相对路径 projects/<directory_name>（每轮临时目录会重建）。直接用 Read 读取 AGENTS.md 和匹配的 skills/<name>/SKILL.md；未知文件用 Glob 定位、Grep 检索。不要用 Bash 执行 ls/find/cat 来探索工作区。用 detent_checkout_worktree 指定项目、基线和特性分支名，一次完成本地分支创建与检出。用 Edit/Write 编辑，用 detent_git_integrate 拣选、合并或回退提交，用 detent_commit_and_push 推送。';
 }
 

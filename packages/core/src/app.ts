@@ -14,7 +14,6 @@ import { loadMcpCapabilitiesFile, resolveMcpCapabilities } from './extensions/mc
 import { InteractionGateway } from './orchestrator/interaction-gateway.js';
 import { WatchEngine } from './orchestrator/watch-engine.js';
 import { Watchdog } from './orchestrator/watchdog.js';
-import { createDecisionClient } from './decision/jev-client.js';
 import { normalizeHubValue } from './workflows/hub-frontmatter.js';
 
 export function createDetentApp(config: AppConfig, extensions: DetentExtensions = {}): FastifyInstance {
@@ -26,14 +25,13 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
   const client = new GitLabClient(config);
   const repo = new MySqlDetentRepository(pool, config.approvalMode);
   const capabilities = [...(extensions.capabilities ?? [])];
-  const decision = extensions.decisionClient ?? createDecisionClient(config);
   const watchEngine: WatchEngine = new WatchEngine({ config, repo, gitlab: client,
     wakeQueuedIssue: session => orchestrator.wakeQueuedIssue(session),
   });
   const gateway: InteractionGateway = new InteractionGateway(config, repo, extensions.interaction, {
     gitlab: client, sessionVote: (s, intent, row) => orchestrator.voteOnApproval(s, intent, row),
   });
-  const orchestrator: SessionOrchestrator = new SessionOrchestrator(config, repo, client, runner, { ...extensions, capabilities, decisionClient: decision },
+  const orchestrator: SessionOrchestrator = new SessionOrchestrator(config, repo, client, runner, { ...extensions, capabilities },
     watchEngine, gateway);
   const report = (error: unknown) =>
     console.error(redactGitUrl(error instanceof Error ? error.message : String(error), configuredSecrets(config)));

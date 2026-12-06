@@ -3,7 +3,6 @@ import type { WatchEngine } from './orchestrator/watch-engine.js';
 import type { AgentRunner } from './agent/runner.js';
 import type { AppConfig } from './config.js';
 import type { HubCapabilitiesDocument } from './workflows/hub-capabilities.js';
-import type { DecisionClient } from './decision/jev-client.js';
 import type { z } from 'zod';
 import type { Pool } from 'mysql2/promise';
 import type { DetentRepository } from './db/repository.js';
@@ -153,9 +152,8 @@ export interface TurnProfile {
   workflow?: { account?: string; environment?: string };
   enabledNativeTools?: readonly string[];
   canBotMergeMr?(params: {
-    mr: SessionMergeRequestRow; diffs: readonly { old_path: string; new_path: string }[]; environment?: string;
+    mr: SessionMergeRequestRow; diffs: readonly { old_path: string; new_path: string }[]; environment?: string; approvedBy?: string;
   }): Promise<{ ok: true } | { ok: false; reason: string }>;
-  isDeterministicAutoApproved?(approval: Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>): boolean | Promise<boolean>;
   requiresHumanApproval?(approval: Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>): boolean | Promise<boolean>;
   resolveApproverHint?(params: Omit<ApprovalVote, 'userId' | 'username'>): ApproverTarget | Promise<ApproverTarget>;
   formatApprovalDenial?(params: ApprovalVote): string | undefined | Promise<string | undefined>;
@@ -220,7 +218,6 @@ export interface DetentExtensions {
     document: HubCapabilitiesDocument;
   }): Promise<readonly DetentCapabilityPack[]>;
   interaction?: DetentInteractionExtension;
-  decisionClient?: DecisionClient;
   tools?: readonly AnyDetentExtensionTool[];
   capabilities?: readonly DetentCapabilityPack[];
   mcpCapabilities?: readonly McpCapabilityConfig[];

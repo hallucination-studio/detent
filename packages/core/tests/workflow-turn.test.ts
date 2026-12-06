@@ -163,7 +163,7 @@ it('honors an explicit plan for a unified change and keeps ordinary diagnostic r
   run.mockImplementationOnce(async () => {
     await pod.handleUserIntent(1, 2, { ...actor, type: 'PROMPT', comment: 'Include rollout checks' });
     return 'First draft';
-  }).mockResolvedValueOnce('A specifically requested plan.');
+  }).mockImplementationOnce(async ({ gate }) => { await gate.canUseTool('ExitPlanMode', { plan: 'A specifically requested plan.' }); return ''; });
   await pod.handleUserIntent(1, 2, { ...actor, type: 'PLAN' });
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_PLAN' });
   expect(gitlab.updateIssueNote.mock.lastCall?.[3]).toContain('A specifically requested plan.');

@@ -336,7 +336,7 @@ it('requires a human card for a verified job on a nonproduction environment co-o
   const config = loadDeliveryConfig(env);
   config.environments = { pre: { match: ['web01'], approverTier: 'standard', ownerRefs: ['bot', 'user:ops'], owners: ['ops'], ownerBot: true } };
   const { gate, client, session, repo } = await setup('default', config);
-  session.approvalMode = 'turbo';
+  session.approvalMode = 'auto';
   Object.assign(client, { getAsset: async (id: string) => ({ id, name: id, address: 'web01' }) });
   const job = { ...input, environment: 'pre', asset_ids: ['web01'] };
   expect(await gate.preflight(asTool('job'), job)).toBe('manual');
@@ -351,9 +351,9 @@ it.each(['plan', 'default'] as const)('gates readonly inspection and lists asset
   await gate.invokeExtension(asTool('list_assets'), { node_id: 'node', search: 'web', labels: ['env:prod'], limit: 3 });
   expect(client.listAssets).toHaveBeenCalledExactlyOnceWith({ nodeId: 'node', search: 'web', labels: ['env:prod'], limit: 3 });
   const command = "grep 'sudo  denied' /var/log/app*.log 2>/dev/null | head";
-  await gate.invokeExtension(asTool('exec'), { asset_ids: ['web01'], commands: [command] });
+  await gate.invokeExtension(asTool('exec'), { asset_ids: ['web01'], commands: [command], intent: 'inspect' });
   expect(client.runShell).toHaveBeenCalledExactlyOnceWith({ sessionId: session.id, assetIds: ['web01'], account: 'audit', commands: [command], signal: controller.signal });
-  await expect(gate.invokeExtension(asTool('exec'), { asset_ids: ['RESTRICTED'], commands: ['uptime'] })).rejects.toThrow('黑名单');
+  await expect(gate.invokeExtension(asTool('exec'), { asset_ids: ['RESTRICTED'], commands: ['uptime'], intent: 'inspect' })).rejects.toThrow('黑名单');
   expect(client.runShell).toHaveBeenCalledTimes(1);
   const schema = z.object(tools.find(tool => tool.name === 'jms_exec')!.schema);
   expect(schema.safeParse({ asset_ids: ['web01'], commands: ['uptime\n'] }).success).toBe(false);
@@ -364,7 +364,7 @@ it('requires an environment card for explicit shell changes even for a Bot-owned
   const config = loadDeliveryConfig(env);
   config.environments = { pre: { match: ['web01'], approverTier: 'standard', ownerRefs: ['bot'], ownerBot: true } };
   const { gate, session, client } = await setup('default', config);
-  session.approvalMode = 'turbo';
+  session.approvalMode = 'auto';
   Object.assign(client, { getAsset: async (id: string) => ({ id, name: id, address: 'web01' }) });
   const args = { asset_ids: ['web01'], commands: ['uptime'], intent: 'change', environment: 'pre' };
   expect(await gate.preflight(asTool('exec'), args)).toBe('manual');
@@ -511,16 +511,16 @@ it('evaluates eligible remote diagnostics once, preserves quoted arguments and c
   const { gate, client } = await setup('plan', loadDeliveryConfig(env), true, { provider: 'custom', threshold: 0.9, decide });
   const tool = asTool('exec');
   const command = "ps -ef | grep -Ei 'sudo|two  words'";
-  await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: [command] });
+  await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: [command], intent: 'inspect' });
   expect(decide).toHaveBeenCalledExactlyOnceWith({ surface: 'remote_jumpserver_readonly_inspect', command }, expect.anything());
   for (const [choice, noul, score] of [['state_mutating', 1, 0], ['pure_readonly', 0.74, 0], ['pure_readonly', 1, 1.4]] as const) {
     decide.mockResolvedValueOnce({ effect: { type: 'choice', choice }, zero_side_effect: { type: 'noul', noul }, impact: { type: 'score', score } });
-    await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow('ExitPlanMode');
+    await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'], intent: 'inspect' })).rejects.toThrow();
   }
   decide.mockResolvedValueOnce({ effect: { type: 'choice', choice: 'pure_readonly' }, zero_side_effect: { type: 'noul', noul: 0.75 }, impact: { type: 'score', score: 1.35 } });
-  await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] });
+  await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'], intent: 'inspect' });
   decide.mockRejectedValueOnce(Error('provider timeout'));
-  await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'] })).rejects.toThrow('ExitPlanMode');
+  await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'], intent: 'inspect' })).rejects.toThrow();
   expect(client.runShell).toHaveBeenCalledTimes(2);
 });
 
@@ -682,11 +682,11 @@ it.each([false, true])('uses live merge evidence when the session has a stale MR
   expect(await repo.listSessionMergeRequests(session.id)).toEqual(linked ? [linked] : []);
 });
 
-it('pins production exec to a human and audits a nonproduction turbo write before dispatch', async () => {
+it('requires a human for remote changes and legacy commands before dispatch', async () => {
   const config = loadDeliveryConfig(env);
   config.environments = { pre: { match: ['pre'], approverTier: 'standard' }, prod: { match: ['prod'], approverTier: 'prod' } };
   const { repo, session, client, tracker, core, gitlab, tools } = await setup('default', config);
-  session.approvalMode = 'turbo';
+  session.approvalMode = 'auto';
   Object.assign(client, { getAsset: async (id: string) => ({ id, name: id, address: id }) });
   const gate = () => new PermissionGate({ config: core, repo, session, gitlab, controller: new AbortController(),
     checkpoint: async () => {}, workspaceRoot: '/workspace', extensionTools: tools, speakerAuthorized: true });
@@ -695,12 +695,8 @@ it('pins production exec to a human and audits a nonproduction turbo write befor
   await expect(gate().invokeExtension(asTool('exec'), { environment: 'prod', asset_ids: ['prod'], commands })).rejects.toBeInstanceOf(ColdHold);
   expect(gitlab.createIssueNote.mock.lastCall?.[2]).toContain('⚠️ 非 GitOps 临时直执');
   expect(client.runShell).not.toHaveBeenCalled();
-  client.runShell.mockImplementationOnce(async () => {
-    expect(tracker.recordExecution.mock.calls[0][0]).toMatchObject({ targetAssets: ['pre'], status: 'UNCONFIRMED', mrId: null });
-    return result;
-  });
-  await gate().invokeExtension(asTool('exec'), { environment: 'pre', asset_ids: ['pre'], commands });
-  const approval = await repo.getLatestApproval(session.id);
-  expect(approval).toMatchObject({ status: 'APPROVED', toolInput: { commands } });
-  expect(tracker.updateExecutionResult).toHaveBeenCalledWith(session.id, 'exec:' + approval!.id, 'SUCCESS', 'healthy');
+  await expect(gate().invokeExtension(asTool('exec'), { environment: 'pre', asset_ids: ['pre'], commands })).rejects.toBeInstanceOf(ColdHold);
+  expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ status: 'PENDING', toolInput: { commands } });
+  expect(tracker.recordExecution).not.toHaveBeenCalled();
+  expect(client.runShell).not.toHaveBeenCalled();
 });

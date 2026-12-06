@@ -134,7 +134,7 @@ it('offers Bash only if the turn sandbox can run an isolated command', async () 
   const config = loadConfig({ AGENT_BASE_URL: baseUrl });
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'test');
-  session.approvalMode = 'turbo';
+  session.approvalMode = 'auto';
   session.permissionMode = 'default';
   session.agentSessionId = randomUUID();
   const workspaceRoot = join(root, 'workspace');
@@ -260,7 +260,7 @@ it('requires a Hub ask card before the real SDK dispatches a readonly external M
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'inspect');
   session.agentSessionId = randomUUID();
-  session.approvalMode = 'turbo';
+  session.approvalMode = 'auto';
   const controller = new AbortController();
   const gate = new PermissionGate({ config, repo, session, controller, workspaceRoot: sandbox.workspaceRoot, speakerAuthorized: true,
     checkpoint: async () => {}, channel: { createNote: async () => ({ id: 1 }), syncStatusLabel: async () => {} },
@@ -274,20 +274,15 @@ it('requires a Hub ask card before the real SDK dispatches a readonly external M
 
 it.each([
   { source: 'file', tools: undefined },
-  { source: 'text without Write', tools: ['Read', 'ExitPlanMode'] },
-  { source: 'text without ExitPlanMode', tools: ['Read', 'Write'] },
-])('submits a $source plan with the role’s available tools and releases the lease', async ({ source, tools }) => {
+  { source: 'role without Write', tools: ['Read', 'ExitPlanMode'] },
+  { source: 'role without ExitPlanMode', tools: ['Read', 'Write'] },
+])('submits a $source plan with the role’s available tools and releases the lease', async ({ tools }) => {
   const root = await mkdtemp(join(tmpdir(), 'detent-native-plan-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const plan = 'Update the configuration and verify the rollout.';
   let calls = 0;
   const baseUrl = await localModel((messages, system) => {
     if (++calls === 1) {
-      if (source !== 'file') {
-        expect(system).toContain('以最终答复提交完整实施方案');
-        expect(system).not.toContain('直接调用 ExitPlanMode 提交实施方案');
-        return { type: 'text', text: plan };
-      }
       const file = (messages + system).match(/\/[^\s"'<>\\]*\/\.agent\/plans\/[^\s"'<>\\]+?\.md/)?.[0];
       if (file) return { type: 'tool_use', id: 'toolu_write', name: 'Write', input: { file_path: file, content: plan } };
       return { type: 'text', text: 'Missing native plan path' };
@@ -306,8 +301,7 @@ it.each([
     resolveTurnProfile: () => ({ enabledNativeTools: tools }),
   } : {});
   await pod.handleUserIntent(1, 42, { type: 'PLAN', username: 'dev', userId: 7, comment: 'Plan the rollout' });
-  if (source === 'file') expect(run.mock.calls[0][0].controller.signal.reason).toMatchObject({ submittedPlan: plan });
-  else expect(run.mock.calls[0][0].gate.enabledNativeTools).toEqual(tools);
+  expect(run.mock.calls[0][0].controller.signal.reason).toMatchObject({ submittedPlan: plan });
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_PLAN', lockedByPod: null });
   expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'PLAN', gitlabNoteId: 7 });
   expect(gitlab.updateIssueNote.mock.lastCall?.[3]).toContain(plan);
@@ -364,7 +358,7 @@ it.each([
   expect(requests.at(-1)).toContain(approvalType === 'ASK_USER' ? '审批说明：stable' : 'release-confirmed');
 }, 20_000);
 
-it('honors Hub Bash deny and ask rules while running an unmatched local command in turbo', async () => {
+it('honors Hub Bash deny and ask rules while running an unmatched local command in auto', async () => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'detent-bash-rules-')));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const sandbox = { rootDir: root, agentHome: join(root, 'home'), workspaceRoot: join(root, 'workspace'),
@@ -385,7 +379,7 @@ it('honors Hub Bash deny and ask rules while running an unmatched local command 
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'Bash rules');
   session.permissionMode = 'default';
-  session.approvalMode = 'turbo';
+  session.approvalMode = 'auto';
   session.agentSessionId = randomUUID();
   const controller = new AbortController();
   const gate = new PermissionGate({ config, repo, session, controller, workspaceRoot: sandbox.workspaceRoot,
@@ -402,7 +396,7 @@ it('honors Hub Bash deny and ask rules while running an unmatched local command 
   expect(seen.get('toolu_rule_1')?.is_error).toBe(true);
 }, 20_000);
 
-it.each(['workspace', 'physical'])('applies Hub file rules to the %s worktree path in turbo', async spelling => {
+it.each(['workspace', 'physical'])('applies Hub file rules to the %s worktree path in auto', async spelling => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'detent-hub-rules-')));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const workspaceRoot = join(root, 'workspace');
@@ -423,7 +417,7 @@ it.each(['workspace', 'physical'])('applies Hub file rules to the %s worktree pa
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'policy');
   session.permissionMode = 'default';
-  session.approvalMode = 'turbo';
+  session.approvalMode = 'auto';
   session.agentSessionId = randomUUID();
   const sandbox = { rootDir: root, agentHome: join(root, 'home'), workspaceRoot, worktreeRoot,
     hubPermissions: { deny: ['Edit(./projects/app/review.txt)', 'Write(./projects/app/review.txt)'], ask: ['Read(./projects/app/review.txt)'] } };

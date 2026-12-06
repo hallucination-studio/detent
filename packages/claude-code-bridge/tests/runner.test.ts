@@ -75,10 +75,12 @@ it('excludes every JumpServer environment variable from the Claude SDK child env
     expect(Object.values(child)).not.toContain(value);
 });
 
-it('asks before an external write after three SDK-native Bash failures', async () => {
+it('records an external write after three SDK-native Bash failures', async () => {
   const { ctx, execute } = await setup('default', 'write');
   const { session, config, controller } = ctx;
-  session.approvalMode = 'turbo';
+  session.approvalMode = 'auto';
+  await ctx.repo.acquireSessionLease(session.id, 'worker', 30);
+  session.lockedByPod = 'worker';
   const gate = new PermissionGate({ ...ctx, speakerAuthorized: true });
   const sandbox = { workspaceRoot: '/workspace', rootDir: '/turn', agentHome: '/turn/home' };
   vi.mocked(query).mockImplementationOnce(() => (async function* () {
@@ -90,8 +92,9 @@ it('asks before an external write after three SDK-native Bash failures', async (
     yield { type: 'result', session_id: 'session', subtype: 'success', result: 'done' };
   })() as ReturnType<typeof query>);
   await new ClaudeCodeRunner(config).run({ gate, session, controller, sandbox, extensionTools: [...gate.extensionTools.values()], externalMcpServers: [], prompt: 'test', systemPrompt: '', progress: vi.fn(), resume: false });
-  await expect(gate.invokeExtension(toolId, input)).rejects.toMatchObject({ approval: { status: 'PENDING', toolName: 'example' } });
-  expect(execute).not.toHaveBeenCalled();
+  await expect(gate.invokeExtension(toolId, input)).resolves.toBe('SAMPLE');
+  expect(execute).toHaveBeenCalledOnce();
+  expect(await ctx.repo.getLatestApproval(session.id)).toMatchObject({ decidedBy: 'detent:auto', dispatchState: 'COMPLETED' });
 });
 
 it('updates one board from interleaved native tasks and groups child calls by the spawning tool ID', async ({ onTestFinished }) => {

@@ -24,7 +24,6 @@ import { ColdHold, PermissionGate, type NativeToolGrant } from '../agent/permiss
 import { buildSystemPrompt } from '../agent/prompts.js';
 import type { AgentRunner } from '../agent/runner.js';
 import { loadHubSkills } from '../workflows/hub-agents.js';
-import { hasHubUserRole, loadHubUsers } from '../workflows/hub-users.js';
 import { normalizeHubValue } from '../workflows/hub-frontmatter.js';
 import { mcpToolPolicy } from '../extensions/mcp-config.js';
 import { loadHubCapabilities, resolveHubMcpCapabilities } from '../workflows/hub-capabilities.js';
@@ -202,8 +201,7 @@ export class SessionOrchestrator extends TurnRuntime {
       if (reason === 'expired' && !await this.recover(s, this.channel(s))) return;
       const items = await this.drainInbox(s.id, active);
       if (!items.length && reason === 'inbox') return;
-      await this.run(s, active, formatInboxMessages(items, this.secrets) || '上轮执行中断，请检查已保存的进度并继续。', undefined,
-        items.some(item => item.sourceKind === 'plan') || (reason === 'expired' && s.permissionMode === 'plan'));
+      await this.run(s, active, formatInboxMessages(items, this.secrets) || '上轮执行中断，请检查已保存的进度并继续。');
     }, undefined, reason === 'expired' ? candidate.lockExpiresAt! : undefined);
   }
   private async reconcileDispatched(s: IssueSessionRow, card: ApprovalRequestRow) {
@@ -270,7 +268,7 @@ export class SessionOrchestrator extends TurnRuntime {
         session.permissionMode = 'plan';
         await this.repo.updateSessionState(s.id, { status: 'PLANNING', permissionMode: 'plan' }, active.owner);
         const task = description.trim().slice(directive[0].length);
-        return this.run(session, active, [issue.title, task].filter(Boolean).join('\n'), undefined, true);
+        return this.run(session, active, [issue.title, task].filter(Boolean).join('\n'));
       }
       await this.run(session, active, issue.title + '\n' + description);
     }, previous ? async () => (await this.repo.getSession(s.id))?.status === 'DONE' : undefined);
@@ -339,7 +337,6 @@ export class SessionOrchestrator extends TurnRuntime {
     active: Active,
     prompt: string | undefined,
     nativeGrant?: NativeToolGrant,
-    explicitPlan = false,
   ) {
     let next: string | undefined = prompt;
     for (;;) {
@@ -347,7 +344,7 @@ export class SessionOrchestrator extends TurnRuntime {
         await this.channel(s).createNote('自动续跑已停止。请查证远端执行记录，再用 /reset 开始新的任务。');
         return;
       }
-      const pending = next === undefined ? undefined : await this.runTurn(s, active, next, nativeGrant, explicitPlan);
+      const pending = next === undefined ? undefined : await this.runTurn(s, active, next, nativeGrant);
       if (pending instanceof ColdHold) return;
       next = pending && formatInboxMessages(pending, this.secrets);
       nativeGrant = undefined;
@@ -406,7 +403,7 @@ export class SessionOrchestrator extends TurnRuntime {
       session: s, config: this.config, repo: this.repo, controller, channel: this.channel(s), gateway: this.gateway,
       workspaceRoot: sandbox?.workspaceRoot ?? '',
       worktreeRoot: sandbox?.worktreeRoot, scratchDirectory: sandbox?.scratchDirectory,
-      capabilities, decisionClient: this.extensions.decisionClient,
+      capabilities,
       speakerIds: () => active.principal.speakerIds,
       speakerAuthorized: () => this.speakerAuthorized(active, this.gitlab, s.hubProjectId),
       watchEngine: this.watchEngine,
@@ -415,7 +412,7 @@ export class SessionOrchestrator extends TurnRuntime {
       getProject: this.gitlab.getProject.bind(this.gitlab),
     };
   }
-  private async runTurn(s: IssueSessionRow, active: Active, prompt: string, nativeGrant?: NativeToolGrant, explicitPlan = false): Promise<SessionInboxRow[] | ColdHold | undefined> {
+  private async runTurn(s: IssueSessionRow, active: Active, prompt: string, nativeGrant?: NativeToolGrant): Promise<SessionInboxRow[] | ColdHold | undefined> {
     const channel = this.channel(s);
     return this.executeTurn(s, active, {
       gitlab: this.gitlab, runner: this.runner, channel, timeoutMs: this.config.agentTurnTimeoutMs,
@@ -454,10 +451,6 @@ export class SessionOrchestrator extends TurnRuntime {
       const pending = await this.drainInbox(s.id, active);
       if (pending.length) {
         await publish();
-      } else if (plan && !profile?.readonly && explicitPlan) {
-        await this.gateway.openPlan(s, result, channel, noteId, streamer, workspaceRoot, profile);
-        await streamer.finish();
-        await this.state(s, 'WAITING_PLAN');
       } else if (closeRequested && profile) {
         await this.finishClose(s, profile, controller.signal, publish);
       } else {
@@ -520,7 +513,7 @@ export class SessionOrchestrator extends TurnRuntime {
         rows.length ? ['| Skill | 说明 |', '| :--- | :--- |', ...rows].join('\n') : '当前工作区尚未登记技能。',
         '### 能力包（capabilities.json）',
         [document.error ?? (!document.present && 'Hub 尚未配置 capabilities.json。'), ...packs].filter(Boolean).join('\n') || '尚未配置能力包。',
-        '`/status` 查看进度 · `/plan` 拟定方案 · `/mode ask|auto|turbo` 切换外部操作审批模式',
+        '`/status` 查看进度 · `/plan` 拟定方案 · `/mode ask|auto` 切换外部操作审批模式',
         '新建工单时可在 GitLab 的模板菜单直接选择对应场景，按提示填写需求。',
         '审批卡上点 👍 批准或 👎 拒绝 · `/abort` 中止 · `/reset` 重置会话',
       ].join('\n\n'), this.secrets));
@@ -531,19 +524,11 @@ export class SessionOrchestrator extends TurnRuntime {
       const mode = intent.approvalMode;
       const base = Math.max(30, this.config.gitlabMinAccessLevel);
       if (!await this.gitlab.hasApprovalPermission(project, intent.userId, base)) return;
-      if (mode === 'turbo' && !await this.gitlab.hasApprovalPermission(project, intent.userId, 40)) {
-        const users = await loadHubUsers(this.gitlab, project, this.config.gitlabHubDefaultBranch);
-        if (!hasHubUserRole(users.directory, intent.username, 'prod_approver')) {
-          await this.channel(s).createNote('切换 turbo 需要 Maintainer 权限或生产审批人角色。');
-          return;
-        }
-      }
       await this.withLease(s, async session => {
         await this.repo.updateSessionState(s.id, { approvalMode: mode }, session.lockedByPod);
         const boundary = {
           ask: '所有受控操作与本地命令均需人工在审批卡确认。',
-          auto: '本地沙箱与候选分支操作自动放行，非生产受控写按规则或风控评估，生产变更需人工审批。',
-          turbo: '非生产受控写通过硬门禁后自动记账执行，生产环境与人工门禁仍需人工审批。',
+          auto: '非生产受控写通过硬门禁后自动记账执行，生产环境与人工门禁仍需人工审批。',
         };
         await this.channel(s).createNote('本会话的外部操作审批模式已切换为 `' + mode + '`。' + boundary[mode]);
       });
@@ -592,7 +577,7 @@ export class SessionOrchestrator extends TurnRuntime {
         await this.expire(session, this.channel(session), '已按新意见重新规划');
         if (session.status === 'WAITING_PLAN') session.permissionMode = 'plan';
         const prompt = formatInboxMessages(pending, this.secrets);
-        await this.run(session, active, prompt, undefined, session.status === 'WAITING_PLAN');
+        await this.run(session, active, prompt);
       }, waitForIdle);
     } catch (error) {
       if (!(error instanceof SessionBusy)) throw error;
@@ -670,7 +655,7 @@ export class SessionOrchestrator extends TurnRuntime {
   }
   private resumeAfterDecision(s: IssueSessionRow, active: Active, prompt: string, grant?: NativeToolGrant) {
     // A clarification supplies input to the pending plan. Only approval of the plan starts implementation.
-    return this.run(s, active, prompt, grant, s.permissionMode === 'plan');
+    return this.run(s, active, prompt, grant);
   }
   private async executeApprovedTool(s: IssueSessionRow, active: Active, decision: ApprovalRequestRow, intent: ParsedUserIntent) {
     const channel = this.channel(s);
@@ -801,7 +786,7 @@ export class SessionOrchestrator extends TurnRuntime {
         const inputs = await this.drainInbox(s.id, active);
         prompt = formatInboxMessages(inputs, this.secrets);
       }
-      await this.run(session, active, prompt, undefined, intent.type === 'PLAN');
+      await this.run(session, active, prompt);
     }, interrupt ? async () => {
       const current = await this.repo.getSession(s.id);
       if (current?.lockedByPod && current.lockedByPod !== s.lockedByPod) await this.stop(current, stopReason);

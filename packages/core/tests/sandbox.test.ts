@@ -131,7 +131,7 @@ it.each([
   const dir = await host.projectDir(sandbox, tree.directoryName);
   await writeFile(path.join(dir, 'tracked'), 'modified');
   session.permissionMode = 'default';
-  session.approvalMode = 'turbo';
+  session.approvalMode = 'auto';
   const gate = new PermissionGate({ config: host.config, repo, session, workspaceRoot: sandbox.workspaceRoot,
     controller: new AbortController(), speakerAuthorized: true, checkpoint: async () => {},
     channel: { createNote: async () => { throw Error('Unexpected approval'); }, syncStatusLabel: async () => {} },

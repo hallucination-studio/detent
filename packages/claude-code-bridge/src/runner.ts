@@ -209,11 +209,10 @@ export class ClaudeCodeRunner implements AgentRunner {
       env.ANTHROPIC_AUTH_TOKEN = 'detent-local';
       const hubInstructions = await extraHubInstructions(sandbox.workspaceRoot);
       // The native SDK plan workflow requires Write for its private Markdown file.
-      // A role without Write can submit its final text through the same Hub approval gateway.
       const builtins = permissions.builtins.filter(name => !disallowedTools.includes(name));
       const appendSystemPrompt = redact([t.systemPrompt, hubInstructions].filter(Boolean).join('\n\n'));
       let permissionMode: 'default' | 'plan' | 'acceptEdits' = 'acceptEdits';
-      if (gate.readonly || gate.submitsPlanAsText) permissionMode = 'default';
+      if (gate.readonly) permissionMode = 'default';
       else if (session.permissionMode === 'plan') permissionMode = 'plan';
       let worktrees = macTemp ? await gate.writableWorktrees() : [];
       let refreshing: Promise<unknown> = Promise.resolve();
@@ -247,8 +246,6 @@ export class ClaudeCodeRunner implements AgentRunner {
                 const step = trace.sdkCall(input.tool_use_id, input.tool_name, input.tool_input, true);
                 const policy = 'hookSpecificOutput' in result && result.hookSpecificOutput;
                 if (policy && policy.hookEventName === 'PreToolUse' && policy.permissionDecision === 'deny') {
-                  const extension = gate.extensionTools.get(input.tool_name);
-                  if (extension) gate.recordToolResult(extension.name, true);
                   failed.add(step.id);
                   trace.update(step, policy.permissionDecisionReason, '⛔ 已拦截：');
                 } else {
@@ -373,7 +370,6 @@ export class ClaudeCodeRunner implements AgentRunner {
             const call = calls.get(block.tool_use_id);
             calls.delete(block.tool_use_id);
             await permissions.finish(block.tool_use_id, !block.is_error);
-            if (call && !gate.extensionTools.has(call.name)) gate.recordToolResult(call.name, !!block.is_error);
             if (!block.is_error) {
               if (call?.name === 'TodoWrite') {
                 const parsed = todoInput.safeParse(call.input);

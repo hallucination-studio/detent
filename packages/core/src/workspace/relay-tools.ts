@@ -31,7 +31,7 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
         const source = ctx.session.sourceKey;
         if (ctx.profileName !== 'branch-sync' || source !== encodeProjectRoleSourceKey({ project: input.project, role: 'branch-sync' }) || input.project === ctx.session.hubProjectId)
           return { ok: false, reason: '回流仅允许已登记的目标项目和 branch-sync 工单' };
-        return { ok: true };
+        return { ok: true, policy: 'manual' };
       },
       execute: (input, { signal }, sandbox) => host.serialize(async () => {
         await host.requireProjectRead(input.project);

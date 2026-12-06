@@ -136,7 +136,7 @@ it('checks the existing path prefix and protects workspace metadata on writes', 
     await rm(root, { recursive: true, force: true });
   }
 });
-it.each(['auto', 'turbo'] as const)('charges workspace writes in %s after the hard gates without a Jev decision or automatic card', async mode => {
+it('allows workspace writes in auto after the hard gates without a card', async () => {
   const { session, ctx, root } = await setup();
   try {
     const host = new EphemeralSandbox(ctx.config, ctx.repo, await bareProjects(root));
@@ -151,23 +151,20 @@ it.each(['auto', 'turbo'] as const)('charges workspace writes in %s after the ha
       ['detent_git_integrate', { directory_name: directoryName, mode: 'merge', refs: ['topic'] }],
       ['detent_close_worktree', { directory_name: directoryName }],
     ] as const;
-    session.approvalMode = mode;
+    session.approvalMode = 'auto';
     session.permissionMode = 'plan';
     for (const [name, args] of writes) expect(await gate.preflight('mcp__detent__' + name, args)).toMatchObject({ behavior: 'deny' });
 
     for (const name of ['detent_list_projects', 'detent_checkout_worktree', 'detent_get_pipeline_status', 'detent_get_pipeline_job_log'])
       expect(await gate.preflight('mcp__detent__' + name, {})).toMatchObject({ behavior: 'allow' });
     session.permissionMode = 'default';
-    ctx.config.autoWriteLimit = writes.length;
-    const decide = vi.fn();
-    const authorized = new PermissionGate({ ...ctx, extensionTools, speakerAuthorized: true, decisionClient: { provider: 'custom', threshold: 0.9, decide } });
+    const authorized = new PermissionGate({ ...ctx, extensionTools, speakerAuthorized: true });
     for (const [name, args] of writes) {
       const tool = 'mcp__detent__' + name;
       expect(await gate.preflight(tool, args)).toBe('manual');
       expect(await authorized.canUseTool(tool, args)).toEqual({ behavior: 'allow', updatedInput: args });
     }
-    expect(await authorized.preflight('mcp__detent__detent_commit_and_push', writes[0][1])).toBe('manual');
-    expect(decide).not.toHaveBeenCalled();
+    expect(await authorized.preflight('mcp__detent__detent_commit_and_push', writes[0][1])).toMatchObject({ behavior: 'allow' });
     expect(await ctx.repo.getLatestApproval(session.id)).toBeNull();
     expect(await gate.preflight('detent_unknown', {})).toMatchObject({ behavior: 'deny' });
     expect(ctx.gitlab.createIssueNote).not.toHaveBeenCalled();

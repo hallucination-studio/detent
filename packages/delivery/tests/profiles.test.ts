@@ -62,15 +62,9 @@ it.each(['env-ops', 'env-rollout', 'code-delivery'])('routes an MR reply for %s 
     resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
   });
   await pod.handleIssueOpened(opened);
-  const pending = await repo.getLatestPendingApproval(session.id);
-  if (name === 'code-delivery') {
-    expect(pending).toBeNull();
-    expect(reply).toHaveBeenCalledWith(2, 1, 'thread', '已修复');
-  } else {
-    expect(pending).toMatchObject({ approvalType: 'TOOL_USE', toolName: 'detent_reply_mr_discussion' });
-    expect(notes[pending!.gitlabNoteId! - 1]).toContain('回复合并请求评审');
-    expect(reply).not.toHaveBeenCalled();
-  }
+  expect(await repo.getLatestPendingApproval(session.id)).toBeNull();
+  expect(reply).toHaveBeenCalledWith(2, 1, 'thread', '已修复');
+
 });
 
 it('tells the role which configured capabilities are unavailable and how to enable them', async () => {
@@ -140,7 +134,7 @@ it('keeps the production role and project ID on the card when both GitLab lookup
 it('completes inspections without Plan approval and retains workspace access on a default-mode resume', async () => {
   const { repo, gitlab, notes, config, deliveryConfig, client } = await deliveryFixture(['role::audit']);
   const run = vi.fn(async ({ gate, sandbox }: TurnInput) => {
-    await gate.invokeExtension('mcp__detent__jms_exec', { asset_ids: ['web01'], commands: ['uptime'] });
+    await gate.invokeExtension('mcp__detent__jms_exec', { asset_ids: ['web01'], commands: ['uptime'], intent: 'inspect' });
     expect(await gate.preflight('Write', { file_path: sandbox.workspaceRoot + '/file' })).toMatchObject({ behavior: 'deny' });
     return 'Diagnostic report';
   });
@@ -225,7 +219,7 @@ it.each([false, true])('rechecks human owners on outstanding cards, including wh
   const { currentProfile, profile } = await resolve(['role::env-ops','env::pre'], {}, [pack], files);
   expect(await profile.requiresHumanApproval!(request)).toBe(true);
   for (const toolName of ['jms_job', 'detent_merge_mr', 'detent_spawn_issue'])
-    expect(await profile.isDeterministicAutoApproved!({ ...request, toolName })).toBe(false);
+    expect(await profile.requiresHumanApproval!({ ...request, toolName })).toBe(true);
   expect(await profile.canApprove!({ ...request, username: 'outsider' })).toBe(false);
   expect(await profile.canApprove!(request)).toBe(true);
   expect(await profile.canApprove!({ ...request, userId: 20 })).toBe(false);
@@ -252,11 +246,11 @@ it('limits deterministic relay approvals to the bound release and a bot-only nex
   }, validJobTargets: async () => true };
   const { profile, session, currentProfile } = await resolve(['role::release'], {}, [pack], { 'users.json': JSON.stringify(hubUsers) });
   const input = { project: 2, commit_sha: 'a'.repeat(40), tag: 'v1', environment: 'dev' };
-  const check = (toolInput: typeof input) => profile.isDeterministicAutoApproved!({ ...approve, toolName: 'detent_spawn_issue', toolInput });
-  expect(await check(input)).toBe(true);
-  for (const environment of ['pre', 'prod']) expect(await check({ ...input, environment })).toBe(false);
+  const check = (toolInput: typeof input) => profile.requiresHumanApproval!({ ...approve, toolName: 'detent_spawn_issue', toolInput });
+  expect(await check(input)).toBe(false);
+  for (const environment of ['pre', 'prod']) expect(await check({ ...input, environment })).toBe(true);
   const bound = await currentProfile({ session: { ...session, sourceKey: 'project/3/release/' + 'b'.repeat(64) } });
-  expect(await bound.isDeterministicAutoApproved!({ ...approve, toolName: 'detent_spawn_issue', toolInput: input })).toBe(false);
+  expect(await bound.requiresHumanApproval!({ ...approve, toolName: 'detent_spawn_issue', toolInput: input })).toBe(true);
   const prod = { ...approve, toolName: 'detent_spawn_issue', toolInput: { ...input, environment: 'prod' } };
   expect(await profile.requiresHumanApproval!(prod)).toBe(true);
 });

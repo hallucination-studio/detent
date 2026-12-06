@@ -14,14 +14,14 @@ function register(repo: Awaited<ReturnType<typeof setup>>['repo'], sessionId: st
     mrState: mr.state, latestPipelineId: null, latestPipelineStatus: null });
 }
 
-it.each(['auto', 'turbo'] as const)('charges one workspace write per registered open MR edit in %s', async mode => {
+it('allows repeated edits to registered open MRs in auto', async () => {
   const { root, config, repo, gitlab, mr } = await setup();
   const session = await repo.getOrCreateSession(1, 2, 'Review');
   const host = new EphemeralSandbox(config, repo, gitlab);
   const tools = createMrTools(host, { workspaceRoot: root, rootDir: root, agentHome: root }, session.id);
-  const gate = new PermissionGate({ config: { ...config, autoWriteLimit: 2 }, repo, session, gitlab, workspaceRoot: root,
+  const gate = new PermissionGate({ config, repo, session, gitlab, workspaceRoot: root,
     extensionTools: tools, controller: new AbortController(), checkpoint: vi.fn(), speakerAuthorized: true });
-  session.approvalMode = mode;
+  session.approvalMode = 'auto';
   const target = { project: mr.target_project_id, mr_iid: mr.iid };
   const args = { ...target, discussion_id: 'thread-a', body: '已修复' };
   const reply = 'mcp__detent__detent_reply_mr_discussion';
@@ -36,7 +36,7 @@ it.each(['auto', 'turbo'] as const)('charges one workspace write per registered 
   await gate.invokeExtension('mcp__detent__detent_update_mr', { ...target, title: '已核验' });
   expect(gitlab.updateMergeRequest).toHaveBeenCalledOnce();
   expect(await repo.getLatestApproval(session.id)).toBeNull();
-  expect(await gate.preflight(reply, args)).toBe('manual');
+  expect(await gate.preflight(reply, args)).toMatchObject({ behavior: 'allow' });
   mr.state = 'closed';
   await expect(gate.invokeExtension(reply, args)).rejects.toThrow('开放');
   expect(gitlab.createMergeRequestDiscussionNote).toHaveBeenCalledTimes(1);

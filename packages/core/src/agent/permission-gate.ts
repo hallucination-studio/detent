@@ -12,8 +12,6 @@ import type { GitLabClient } from '../gitlab/client.js';
 import { configuredSecrets, containsCredential, logError, redactGitUrl } from '../gitlab/redact.js';
 import { approvalParameters, describeTool, type PermissionPromptHint } from '../gitlab/note-streamer.js';
 import type { ApprovalRequestRow, IssueSessionRow } from '../types.js';
-import { safeToAutoApprove } from '../decision/side-effect.js';
-import type { DecisionClient } from '../decision/jev-client.js';
 import { contained, projectDirectory } from '../workspace/contained-path.js';
 import { mcpToolPolicy, type McpServerSpec } from '../extensions/mcp-config.js';
 
@@ -56,7 +54,6 @@ type GateContext = ({ channel: GateChannel } |
   { gitlab: Pick<GitLabClient, 'createIssueNote' | 'syncIssueStatusLabel'> }) & {
   openPlan?: (plan: string) => Promise<ApprovalRequestRow>;
   planDirectory?: string;
-  decisionClient?: DecisionClient;
   speakerIds?: ExtensionToolContext['speakerIds'];
   speakerAuthorized?: boolean | (() => Promise<boolean>);
   config: AppConfig;
@@ -77,9 +74,6 @@ type GateContext = ({ channel: GateChannel } |
   gateway?: InteractionGateway;
 }
 export class PermissionGate {
-  private autoWrites = 0;
-  private failures = new Map<string, number>();
-  private tripped = false;
   private queue: Promise<unknown> = Promise.resolve();
   readonly extensionTools = new Map<string, AnyDetentExtensionTool>();
   readonly externalMcpServers: McpServerSpec[];
@@ -98,7 +92,8 @@ export class PermissionGate {
     this.extensionContext = { speakerIds: ctx.speakerIds, canCloseIssue: profile?.canCloseIssue, watchEngine: ctx.watchEngine, signal: ctx.controller.signal, workflow: profile?.workflow, session, repo, workspaceRoot, permissionMode: session.permissionMode };
     this.readonly = profile?.readonly ?? false;
     if (profile?.name !== undefined) this.extensionContext.profileName = profile.name;
-    this.enabledNativeTools = profile?.enabledNativeTools;
+    this.enabledNativeTools = profile?.enabledNativeTools && session.permissionMode === 'plan' && !this.readonly
+      ? [...new Set([...profile.enabledNativeTools, 'Write', 'ExitPlanMode'])] : profile?.enabledNativeTools;
     this.disableBash = profile?.disableBash ?? false;
     const packs = ctx.capabilities?.filter(pack => pack.enabled) ?? [];
     this.externalMcpServers = packs.flatMap(({ mcpServer }) => mcpServer &&
@@ -126,63 +121,48 @@ export class PermissionGate {
   async invokeExtension(id: string, input: Input, authorized?: GateResult, beginDispatch?: () => Promise<void>) {
     const tool = this.extensionTools.get(id);
     if (!tool) throw Error('未启用此工具');
+    const decision = authorized ?? await this.canUseTool(id, input);
+    if (decision.behavior === 'deny') throw new ToolDenied(decision.message);
+    const ctx = { ...this.extensionContext };
+    let dispatched = false;
+    let result;
     try {
-      const decision = authorized ?? await this.canUseTool(id, input);
-      if (decision.behavior === 'deny') throw new ToolDenied(decision.message);
-      const ctx = { ...this.extensionContext };
-      let dispatched = false;
-      let result;
-      try {
-        if (decision.approvalId) {
-          ctx.approvalId = decision.approvalId;
-          if (authorized?.approvedBy) ctx.approvedBy = authorized.approvedBy;
-          const access = await this.extensionAccess(tool, decision.updatedInput, ctx);
-          if (typeof access !== 'string') throw new ToolDenied(access.message);
-          if (access === 'readonly') ctx.readonlyExecution = true;
-          if (access === 'manual' && decision.autoApproved) throw new ToolDenied('目标已变更，请重新申请人工审批');
-        }
-        this.ctx.controller.signal.throwIfAborted();
-        await beginDispatch?.();
-        dispatched = true;
-        result = await tool.execute(decision.updatedInput, ctx);
-      } catch (error) {
-        if (decision.autoApproved && decision.approvalId) {
-          const uncertain = dispatched && !(error instanceof ToolDenied);
-          try { await this.finishAutomatic(decision.approvalId, !uncertain); }
-          catch (ledgerError) { logError('approval-ledger', ledgerError, this.secrets); }
-          if (uncertain) this.ctx.controller.abort(Error('远端结果待核对，已停止本轮执行。'));
-        }
-        throw error;
+      if (decision.approvalId) {
+        ctx.approvalId = decision.approvalId;
+        if (authorized?.approvedBy) ctx.approvedBy = authorized.approvedBy;
+        const access = await this.extensionAccess(tool, decision.updatedInput, ctx);
+        if (typeof access !== 'string') throw new ToolDenied(access.message);
+        if (access === 'readonly') ctx.readonlyExecution = true;
+        if (access === 'manual' && decision.autoApproved) throw new ToolDenied('目标已变更，请重新申请人工审批');
       }
-      if (decision.autoApproved && decision.approvalId) {
-        try { await this.finishAutomatic(decision.approvalId, true); }
-        catch (error) {
-          logError('approval-ledger-after-execution', error, this.secrets);
-          // Stop this turn before the agent can repeat the completed external operation.
-          this.ctx.controller.abort(Error('外部操作已执行，审批回写待核对。禁止重复下发。'));
-        }
-      }
-      this.recordToolResult(tool.name, false);
-      return result;
+      this.ctx.controller.signal.throwIfAborted();
+      await beginDispatch?.();
+      dispatched = true;
+      result = await tool.execute(decision.updatedInput, ctx);
     } catch (error) {
-      if (!(error instanceof ColdHold)) this.recordToolResult(tool.name, true);
+      if (decision.autoApproved && decision.approvalId) {
+        const uncertain = dispatched && !(error instanceof ToolDenied);
+        try { await this.finishAutomatic(decision.approvalId, !uncertain); }
+        catch (ledgerError) { logError('approval-ledger', ledgerError, this.secrets); }
+        if (uncertain) this.ctx.controller.abort(Error('远端结果待核对，已停止本轮执行。'));
+      }
       throw error;
     }
+    if (decision.autoApproved && decision.approvalId) {
+      try { await this.finishAutomatic(decision.approvalId, true); }
+      catch (error) {
+        logError('approval-ledger-after-execution', error, this.secrets);
+        // Stop this turn before the agent can repeat the completed external operation.
+        this.ctx.controller.abort(Error('外部操作已执行，审批回写待核对。禁止重复下发。'));
+      }
+    }
+    return result;
   }
   async finishAutomatic(id: string, success: boolean) {
     const { repo, session } = this.ctx;
     const card = await repo.getApproval(id);
     if (card?.dispatchState === 'IN_FLIGHT')
       await repo.transitionDispatch(card, session.lockedByPod, 'IN_FLIGHT', success ? 'COMPLETED' : 'UNCONFIRMED');
-  }
-  recordToolResult(name: string, failed: boolean) {
-    if (!failed) {
-      this.failures.delete(name);
-      return;
-    }
-    const count = (this.failures.get(name) ?? 0) + 1;
-    this.failures.set(name, count);
-    if (count >= 3) this.tripped = true;
   }
   async canUseTool(name: string, input: Input): Promise<GateResult> {
     const policy = await this.preflight(name, input);
@@ -201,7 +181,7 @@ export class PermissionGate {
     return next;
   }
   get approvalMode() {
-    return this.ctx.session.approvalMode ?? this.ctx.config.approvalMode;
+    return (this.ctx.session.approvalMode ?? this.ctx.config.approvalMode) === 'ask' ? 'ask' : 'auto';
   }
   async writableWorktrees() {
     const trees = await this.ctx.repo.listActiveWorktrees(this.ctx.session.id);
@@ -245,17 +225,9 @@ export class PermissionGate {
     if (readOnly) return blocked();
     return checked?.policy === 'manual' || this.ctx.session.permissionMode === 'plan' ? 'manual' : 'write';
   }
-  get submitsPlanAsText() {
-    return this.ctx.session.permissionMode === 'plan' && !this.readonly && this.enabledNativeTools !== undefined &&
-      (!this.enabledNativeTools.includes('Write') || !this.enabledNativeTools.includes('ExitPlanMode'));
-  }
-  get planSubmissionInstruction() {
-    return this.submitsPlanAsText ? '以最终答复提交完整实施方案，系统会将正文发布为待审批方案卡。'
-      : '直接调用 ExitPlanMode 提交实施方案。';
-  }
   private readOnlyReason() {
     return this.ctx.session.permissionMode === 'plan' && !this.readonly
-      ? '实施前需取得方案审批。' + this.planSubmissionInstruction : '当前模式仅允许只读操作';
+      ? '实施前需取得方案审批。直接调用 ExitPlanMode 提交实施方案。' : '当前模式仅允许只读操作';
   }
   async executeApproved(decision: ApprovalRequestRow, hubRules: readonly string[] | (() => Promise<readonly string[] | undefined>) = [],
     callExternal?: AgentRunner['executeMcpTool'], beginDispatch?: () => Promise<void>) {
@@ -296,7 +268,7 @@ export class PermissionGate {
     return callExternal(server, toolName.slice(server.name.length + 2), toolInput, this.ctx.controller.signal, decision.remoteToolName);
   }
   async preflight(name: string, input: Input): Promise<GateResult | 'ask' | 'manual'> {
-    if (!name.startsWith('mcp__') && !nativeRoleAllows(this.ctx.profile, name)) return deny('当前角色未授权此工具');
+    if (!name.startsWith('mcp__') && !nativeRoleAllows({ ...this.ctx.profile, enabledNativeTools: this.enabledNativeTools }, name)) return deny('当前角色未授权此工具');
     if (invalidQuestions(name, input)) return deny('每张确认卡只接受一个问题，请合并为一组推荐选项。');
     const { session: s, controller } = this.ctx;
     controller.signal.throwIfAborted();
@@ -313,7 +285,7 @@ export class PermissionGate {
       if (typeof access !== 'string' || access === 'manual') return access;
       if (access === 'readonly') return extension.askInManualMode && this.approvalMode === 'ask' ? 'manual' : allow;
       if (this.approvalMode === 'ask') return 'manual';
-      if (extension.policy === 'workspace') return await this.reserveWorkspaceWrite(extension, input) ? allow : 'manual';
+      if (extension.policy === 'workspace') return await this.writeBlocker(extension.name, input, extension) ? 'manual' : allow;
       return 'ask';
     }
     if (name.startsWith('mcp__')) {
@@ -326,7 +298,6 @@ export class PermissionGate {
     }
     if (name === 'ExitPlanMode') {
       if (s.permissionMode !== 'plan' || this.readonly || !this.ctx.openPlan) return deny('当前不允许提交方案');
-      if (this.submitsPlanAsText && !input.plan) return deny(this.planSubmissionInstruction);
       return typeof input.plan === 'string' && input.plan.trim() && input.plan.length <= 16000
         ? 'manual' : deny('请先写好精炼方案（最多 16000 字符）再提交。');
     }
@@ -396,29 +367,15 @@ export class PermissionGate {
   }
   private async writeBlocker(name: string, input: Input, extension?: AnyDetentExtensionTool, server?: McpServerSpec) {
     const { profile, speakerAuthorized } = this.ctx;
-    if (this.tripped) return 'repeated tool failures';
-    if (this.autoWrites >= this.ctx.config.autoWriteLimit) return 'turn write limit';
     if (this.productionTier(extension, server) || targetsProduction(input)) return 'production approval';
     if (await profile?.requiresHumanApproval?.({ approvalType: 'TOOL_USE', toolName: name, toolInput: input })) return 'workflow approval';
     const authorized = typeof speakerAuthorized === 'function' ? await speakerAuthorized() : speakerAuthorized;
     return authorized ? undefined : 'speaker permission';
   }
-  private reserveWorkspaceWrite(extension: AnyDetentExtensionTool, input: Input) {
-    return this.serialize(async () => {
-      try {
-        if (await this.writeBlocker(extension.name, input, extension)) return false;
-      } catch (error) {
-        logError('workspace-auto-approval', error, this.secrets);
-        return false;
-      }
-      this.autoWrites++;
-      return true;
-    });
-  }
   // Only called for a request that passed preflight and is eligible for automatic approval.
   autoApprove(id: string, input: Input): Promise<GateResult | undefined> {
     return this.serialize(async () => {
-      const { session, decisionClient, controller, repo } = this.ctx;
+      const { session, controller, repo } = this.ctx;
       const mode = this.approvalMode;
       if (mode === 'ask' || session.permissionMode === 'plan') return;
       const extension = this.extensionTools.get(id);
@@ -431,20 +388,11 @@ export class PermissionGate {
           console.info('[detent:approval]', name, blocker);
           return;
         }
-        const deterministic = extension && await this.ctx.profile?.isDeterministicAutoApproved?.({
-          approvalType: 'TOOL_USE', toolName: name, toolInput: input,
-        });
-        if (mode === 'auto' && !deterministic && (!decisionClient ||
-            !await safeToAutoApprove(decisionClient, name, input, this.ctx.config, extension?.description))) {
-          console.info('[detent:approval]', name, 'Jev requires review');
-          return;
-        }
       } catch (error) {
         logError('auto-approval', error, this.secrets);
         return;
       }
       controller.signal.throwIfAborted();
-      this.autoWrites++;
       const approvalId = await repo.recordAutoApproval(session.id, name, input, mode, session.lockedByPod, server && remoteAddress(server));
       return { behavior: 'allow', updatedInput: input, approvalId, autoApproved: true };
     });

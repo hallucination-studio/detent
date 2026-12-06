@@ -6,6 +6,7 @@ import type { AppConfig } from '../config.js';
 import type { GitLabUser, SessionStatus } from '../types.js';
 
 interface Project {
+  forked_from_project?: { id: number };
   id: number;
   web_url?: string;
   path_with_namespace: string;

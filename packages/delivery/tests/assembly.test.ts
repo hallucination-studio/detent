@@ -221,7 +221,7 @@ it('requires the latest execution to succeed and preserves the caller’s close 
   }
 });
 
-it('requires a successful deployment and matching inspection before closing a rollout', async () => {
+it('requires a successful deployment matching the release and configuration MR before closing a rollout', async () => {
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'Deploy');
   const sha = 'a'.repeat(40), configSha = 'b'.repeat(40);
@@ -234,24 +234,18 @@ it('requires a successful deployment and matching inspection before closing a ro
   await repo.decideFixtureApproval(card, 'APPROVED', 'sre');
   const finishedAt = new Date();
   const deployment = { status: 'SUCCESS', approvalId: card.id, mrId: mr.id, commitSha: configSha, targetAssets: ['a', 'b'], finishedAt };
-  const listSessionExecutions = vi.fn().mockResolvedValue([{ ...deployment, finishedAt: null }]);
-  const hasDeploymentInspection = vi.fn().mockResolvedValue(false);
+  const listSessionExecutions = vi.fn().mockResolvedValue([deployment]);
   const app = createDeliveryApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), {
-    executionTracker: { recordExecution: vi.fn(), hasSessionJob: vi.fn(), listSessionExecutions, hasDeploymentInspection },
+    executionTracker: { recordExecution: vi.fn(), hasSessionJob: vi.fn(), listSessionExecutions },
     resolveTurnProfile: () => ({ closePolicy: 'auto' }),
   });
   try {
     const extensions = vi.mocked(createDetentApp).mock.lastCall![1]!;
     const profile = await extensions.resolveTurnProfile!({ session, repo, gitlab: { getIssue: vi.fn(), hasApprovalPermission: vi.fn() } });
     const check = () => profile.canCloseIssue!({ session, repo });
-    const denied = { ok: false, reason: expect.stringContaining('部署后只读巡检') };
-    expect(await check()).toEqual(denied);
-    expect(hasDeploymentInspection).not.toHaveBeenCalled();
-    listSessionExecutions.mockResolvedValue([deployment]);
-    expect(await check()).toEqual(denied);
-    expect(hasDeploymentInspection).toHaveBeenCalledWith(session.id, 'pre', finishedAt, deployment.targetAssets);
-    hasDeploymentInspection.mockResolvedValue(true);
     expect(await check()).toEqual({ ok: true });
+    listSessionExecutions.mockResolvedValue([{ ...deployment, commitSha: sha }]);
+    expect(await check()).toMatchObject({ ok: false, reason: expect.stringContaining('配置 MR') });
   } finally {
     await app.close();
   }

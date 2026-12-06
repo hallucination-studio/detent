@@ -38,7 +38,7 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
     async guard({ method, path, body }, ctx) {
       const { project, parts } = await gitlab.apiScope(method, path, body, actors(), !!ctx.approvalId, ctx.session.hubProjectId);
       const binding = parseProjectRoleSourceKey(ctx.session.sourceKey);
-      if (ctx.profileName === 'branch-promote' && (method !== 'GET' || binding?.role !== 'branch-promote' || String(binding.project) !== String(project)))
+      if (binding?.role === 'branch-promote' && (method !== 'GET' || String(binding.project) !== String(project)))
         return { ok: false, reason: '晋级工单仅可查询登记的来源仓库' };
       if (method === 'GET') return body === undefined ? { ok: true, policy: 'readonly' } : { ok: false, reason: 'GET 请求不能携带 body' };
       if (publicUrl && (method === 'POST' || method === 'PUT') && parts[0] === 'hooks' &&

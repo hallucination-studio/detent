@@ -9,9 +9,9 @@ it('round trips persisted bindings and rejects ambiguous segments', () => {
   expect(sourceKey).toBe(['project', 2, 'rollout', root, sha, tagHash, 'dev'].join('/'));
   expect(parseRolloutSourceKey(sourceKey)).toEqual(deploy);
   const relay = { project: 2, commit_sha: sha, tag: 'v1', environment: 'pre' };
-  expect(rolloutRootForNextStation('env-rollout', { id: root, sourceKey }, relay)).toBe(root);
+  expect(rolloutRootForNextStation({ id: root, sourceKey }, relay)).toBe(root);
   for (const change of [{ tag: 'v2' }, { project: 3 }, { environment: 'prod' }, { commit_sha: 'b'.repeat(40) }])
-    expect(rolloutRootForNextStation('env-rollout', { id: root, sourceKey }, { ...relay, ...change })).toBeUndefined();
+    expect(rolloutRootForNextStation({ id: root, sourceKey }, { ...relay, ...change })).toBeUndefined();
   for (const invalid of [sourceKey + '/', sourceKey.replace('/2/', '/02/'), sourceKey.replace(sha, 'short'), sourceKey.replace(tagHash, 'short')])
     expect(parseRolloutSourceKey(invalid)).toBeUndefined();
   const ops = { sessionId: root, environment: 'prod' as const };

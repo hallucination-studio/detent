@@ -180,6 +180,7 @@ export class PermissionGate {
     this.queue = next;
     return next;
   }
+  get profileName() { return this.ctx.profile?.name; }
   get approvalMode() {
     return (this.ctx.session.approvalMode ?? this.ctx.config.approvalMode) === 'ask' ? 'ask' : 'auto';
   }

@@ -10,11 +10,11 @@ import type { NormalizedGitLabEvent, IssueSessionRow } from '../types.js';
 import type { WebhookExtension } from '../extensions.js';
 import { configuredSecrets, redactGitUrl } from '../gitlab/redact.js';
 
-const role = z.enum(['branch-sync', 'branch-promote', 'mr-assist', 'code-delivery', 'release', 'audit']);
+const workflow = z.enum(['branch-sync', 'branch-promote', 'mr-assist', 'code-delivery', 'release', 'audit']);
 const outcome = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('ignore') }), z.strictObject({ action: z.literal('notify') }),
   z.strictObject({ action: z.literal('append_to_issue'), iid: z.number().int().positive() }),
-  z.strictObject({ action: z.literal('open_issue'), role, title: z.string().trim().min(1).max(255) }),
+  z.strictObject({ action: z.literal('open_issue'), workflow, title: z.string().trim().min(1).max(255) }),
 ]);
 
 export class TriageDispatcher {
@@ -116,15 +116,15 @@ export class TriageDispatcher {
       if (!s) throw Error('Triage selected an Issue outside the active source project');
       return this.append(s, slow, signal);
     }
-    if (action.role === 'mr-assist' && (!first.mr?.iid || !slow.some(e => e.mr?.assignees.some(a =>
+    if (action.workflow === 'mr-assist' && (!first.mr?.iid || !slow.some(e => e.mr?.assignees.some(a =>
       this.gitlab.isBotUser(a.id, a.username)) || hasBotMention(e.note?.body ?? e.mr?.description ?? '', this.gitlab.getBotIdentity()?.username)))) return;
-    const key = encodeProjectRoleSourceKey(action.role === 'mr-assist' ? { project, role: action.role, scope: String(first.mr!.iid) }
-      : action.role === 'branch-sync' || action.role === 'branch-promote' ? { project, role: action.role }
-      : { project, role: action.role, scope: sourceHash(first.ref ?? first.eventId) });
+    const key = encodeProjectRoleSourceKey(action.workflow === 'mr-assist' ? { project, role: action.workflow, scope: String(first.mr!.iid) }
+      : action.workflow === 'branch-sync' || action.workflow === 'branch-promote' ? { project, role: action.workflow }
+      : { project, role: action.workflow, scope: sourceHash(first.ref ?? first.eventId) });
     const marker = sourceHash(key);
     const session = await repo.getOrCreateActiveIssue(hub, key, previous =>
-      this.gitlab.findOrCreateRoleIssue(hub, action.role, marker, action.title, ['项目 ' + (first.project.path ?? '') + ' (' + project + ')', ...slow.map(e => e.summary)].join('\n'), previous, signal), first.eventId);
-    if (action.role === 'mr-assist' && first.mr) {
+      this.gitlab.findOrCreateRoleIssue(hub, action.workflow === 'audit' ? 'audit' : 'code-delivery', marker, action.title, ['项目 ' + (first.project.path ?? '') + ' (' + project + ')', ...slow.map(e => e.summary)].join('\n'), previous, signal), first.eventId);
+    if (action.workflow === 'mr-assist' && first.mr) {
       const mr = await this.gitlab.getMergeRequest(project, first.mr.iid);
       await repo.upsertMergeRequest({ sessionId: session.id, worktreeId: null, targetProjectId: project, targetProjectPath: first.project.path ?? String(project),
         mrIid: mr.iid, mrTitle: mr.title, mrWebUrl: mr.web_url, sourceBranch: mr.source_branch, targetBranch: mr.target_branch,

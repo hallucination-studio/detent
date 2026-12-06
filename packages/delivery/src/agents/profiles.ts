@@ -1,5 +1,5 @@
 import {
-  encodeProjectRoleSourceKey, sourceKeyKind, parseRolloutSourceKey, encodeEnvOpsSourceKey, parseEnvOpsSourceKey,
+  parseProjectRoleSourceKey, encodeProjectRoleSourceKey, sourceKeyKind, parseRolloutSourceKey, encodeEnvOpsSourceKey, parseEnvOpsSourceKey,
   isNativeTool, nativeRoleAllows, readonlyMayClose, rolloutRootForNextStation, mcpToolPolicy, hasUnsafeMergePaths, hubFrontmatter,
   manualGitLabWrite, escapeMarkdownCell, formatUserMentions, hasHubUserRole, listActiveUsersByRole, loadHubUsers, logError,
   type DetentCapabilityPack, type TurnProfile, type TurnProfileResolver, type WorkflowApproverTier,
@@ -25,16 +25,18 @@ async function hubProfile(ctx: ResolverContext, capabilities: readonly DetentCap
   const { session, gitlab } = ctx;
   const issue = await gitlab.getIssue(session.hubProjectId, session.hubIssueIid);
   const labels = [...new Set(issue.labels.filter(label => label.startsWith('role::')).map(label => label.slice(6)))];
-  const name = labels[0] ?? 'general';
+  const requested = labels[0] ?? 'code-delivery';
+  const legacy = ['branch-promote', 'branch-sync', 'mr-assist', 'env-rollout', 'env-ops', 'release', 'onboarding'];
+  const name = legacy.includes(requested) ? 'code-delivery' : requested;
   if (labels.length > 1 || !/^[a-z][a-z0-9-]{0,62}$/.test(name)) return blocked(name, '请为工单选择一个有效的 role:: 角色。');
   const kind = sourceKeyKind(session.sourceKey);
-  if ((kind === 'rollout' && name !== 'env-rollout') || (kind === 'env-ops' && name !== 'env-ops'))
-    return blocked(name, '当前工单已绑定环境，角色变更需要另开工单。');
-  const definition = labels[0] ?? 'code-delivery';
-  const file = '.claude/agents/' + definition + '.md';
+  if ((kind === 'rollout' || kind === 'env-ops') && name !== 'code-delivery')
+    return blocked(name, '当前工单已绑定环境，请使用交付角色。');
+  if (['promote-splitter', 'bug-fixer', 'code-reviewer'].includes(name)) return blocked(name, '该角色供晋级任务内部调用。');
+  const file = '.claude/agents/' + name + '.md';
   const raw = await gitlab.getRepositoryFile?.(session.hubProjectId, file, ref);
   const doc = raw && hubFrontmatter(raw);
-  if (!raw || !doc || doc.errors.length || doc.get('name') !== definition) return blocked(name, '请检查 Hub 角色定义 ' + file);
+  if (!raw || !doc || doc.errors.length || doc.get('name') !== name) return blocked(name, '请检查 Hub 角色定义 ' + file);
   const spec = doc.toJS() as Record<string, unknown>;
   const list = (value: unknown) => {
     if (typeof value === 'string') value = value.split(',').map(word => word.trim()).filter(Boolean);
@@ -45,23 +47,23 @@ async function hubProfile(ctx: ResolverContext, capabilities: readonly DetentCap
     return blocked(name, '角色工具白名单或账号无效：' + file);
   const account = typeof spec.account === 'string' ? spec.account.trim() : undefined;
   const enabled = extensions.map(tool => tool.replace(/^mcp__detent__/, '').replace(/^mcp__/, ''));
-  if (!labels.length) enabled.push('jms_list_nodes', 'jms_list_assets', 'jms_exec');
-  let environment = parseRolloutSourceKey(session.sourceKey)?.environment;
-  if (name === 'env-ops') {
-    const label = issue.labels.find(l => l.startsWith('env::'))?.slice(5);
-    environment = label === 'dev' || label === 'pre' || label === 'prod' ? label : undefined;
-  }
-  if (name === 'env-rollout' && !environment) return blocked(name, '部署工单缺少发布接力登记的目标环境。');
-  if (name === 'env-ops') {
-    if (!environment || issue.labels.filter(label => label.startsWith('env::')).length !== 1)
-      return blocked(name, '请选择一个环境标签 env::dev、env::pre 或 env::prod。');
-    const binding = parseEnvOpsSourceKey(session.sourceKey);
-    if (session.sourceKey && (binding?.sessionId !== session.id || binding.environment !== environment)) return blocked(name, '环境与工单登记不一致，请为新环境单独开单。');
-    if (!session.sourceKey && session.lockedByPod) {
-      const source = encodeEnvOpsSourceKey({ sessionId: session.id, environment });
-      await ctx.repo.bindSourceKey(session.id, session.lockedByPod, source);
-      session.sourceKey = source;
-    }
+  const rollout = parseRolloutSourceKey(session.sourceKey);
+  const bound = parseEnvOpsSourceKey(session.sourceKey);
+  const envLabels = issue.labels.filter(label => label.startsWith('env::')).map(label => label.slice(5));
+  const label = envLabels[0];
+  if (envLabels.length > 1 || label !== undefined && label !== 'dev' && label !== 'pre' && label !== 'prod')
+    return blocked(name, '请选择一个环境标签 env::dev、env::pre 或 env::prod。');
+  if ((kind === 'rollout' && !rollout) || (kind === 'env-ops' && (!bound || bound.sessionId !== session.id)) ||
+      requested === 'env-rollout' && !rollout || requested === 'env-ops' && !bound && !label)
+    return blocked(name, '环境工单缺少有效的环境登记。');
+  const binding = rollout ?? bound;
+  if (label && binding && binding.environment !== label || label && session.sourceKey && !binding)
+    return blocked(name, '标签环境与工单登记不一致，请为新环境单独开单。');
+  const environment = binding?.environment ?? label;
+  if (name === 'code-delivery' && !binding && environment && session.lockedByPod) {
+    const source = encodeEnvOpsSourceKey({ sessionId: session.id, environment });
+    await ctx.repo.bindSourceKey(session.id, session.lockedByPod, source);
+    session.sourceKey = source;
   }
   const bot = gitlab.getBotIdentity?.();
   const assignedToBot = issue.assignees?.some(user =>
@@ -80,7 +82,7 @@ async function hubProfile(ctx: ResolverContext, capabilities: readonly DetentCap
       },
     }),
     enabledMcpServers: capabilities.flatMap(pack => pack.enabled && pack.mcpServer && enabled.some(tool => tool.startsWith(pack.mcpServer!.name + '__')) ? [pack.mcpServer.name] : []),
-    enabledExtensionTools: [...new Set(enabled)].filter(tool => !(name === 'release' && tool.startsWith('jms_')) && !(name === 'general' && tool === 'jms_job')),
+    enabledExtensionTools: [...new Set(enabled)].filter(tool => tool !== 'jms_job' || !!environment),
     extraSystemPrompt: raw.replace(/^\uFEFF?---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*(?:\r?\n|$)/, '').trim(),
 
   };
@@ -235,10 +237,10 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         index.length && bot && `你使用 GitLab 账号 @${bot.username}。仅由本 Bot 负责的非生产环境在创建配置 MR 的同一轮调用 detent_merge_mr，用合并 SHA 提交执行审批。`,
       ].filter(Boolean).join('\n'),
       async canBotMergeMr({ diffs, environment, mr, approvedBy }) {
-        if (selected.workflow?.environment && selected.workflow.environment !== environment) return { ok: false, reason: 'MR 环境与工单不符' };
-        if (selected.blockedMessage || selected.readonly || !((selected.name === 'branch-promote' && !environment && ctx.session.sourceKey === encodeProjectRoleSourceKey({ project: mr.targetProjectId, role: 'branch-promote' }) && mr.targetBranch === (await ctx.gitlab.getProject?.(mr.targetProjectId))?.default_branch) || botOwner(environment) || !!approvedBy && !!environment && environment === selected.workflow?.environment))
+        if (selected.workflow?.environment !== environment) return { ok: false, reason: 'MR 环境与工单不符' };
+        if (selected.blockedMessage || selected.readonly || !((!environment && ctx.session.sourceKey === encodeProjectRoleSourceKey({ project: mr.targetProjectId, role: 'branch-promote' }) && mr.targetBranch === (await ctx.gitlab.getProject?.(mr.targetProjectId))?.default_branch) || botOwner(environment) || !!approvedBy && !!environment && environment === selected.workflow?.environment))
           return { ok: false, reason: '请由目标环境负责人合并 MR' };
-        if (hasUnsafeMergePaths(diffs))
+        if (hasUnsafeMergePaths(diffs) && !(approvedBy && isProdEnv(environment, 'standard') && hasHubUserRole(usersDoc.directory, approvedBy, 'prod_approver')))
           return { ok: false, reason: '差异为空或涉及生产文件，禁止 Bot 合并' };
         return selected.canBotMergeMr?.({ diffs, environment, mr }) ?? { ok: true };
       },
@@ -246,8 +248,8 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         if (approval.toolName === 'detent_create_release' || (approval.toolName === 'detent_close_issue' && selected.closePolicy === 'approve')) return true;
         const name = approval.toolInput?.environment;
         if (approval.toolName === 'detent_spawn_issue' && (!botOwner(name) ||
-            !rolloutRootForNextStation(selected.name, ctx.session, approval.toolInput))) return true;
-        if (approval.toolName === 'detent_merge_mr' && !botOwner(name)) return true;
+            !rolloutRootForNextStation(ctx.session, approval.toolInput))) return true;
+        if (approval.toolName === 'detent_merge_mr' && !botOwner(name) && !(name === undefined && parseProjectRoleSourceKey(ctx.session.sourceKey)?.role === 'branch-promote')) return true;
         if (approval.toolName === 'jms_job' && (!botOwner(name) || !await jobs?.validJobTargets?.(approval.toolInput))) return true;
         const env = environmentConfig(environments, name);
         if (env && isProdEnv(name, env.approverTier)) return true;

@@ -28,7 +28,7 @@ it('allows repeated edits to registered open MRs in auto', async () => {
   await expect(gate.invokeExtension(reply, args)).rejects.toThrow('登记');
   await register(repo, session.id, mr);
   mr.target_branch = 'prod';
-  expect(await gate.preflight(reply, args)).toBe('manual');
+  expect(await gate.preflight(reply, args)).toMatchObject({ behavior: 'allow' });
   mr.target_branch = 'main';
   await gate.invokeExtension(reply, args);
   expect(gitlab.createMergeRequestDiscussionNote).toHaveBeenCalledWith(target.project, mr.iid, 'thread-a', '已修复');
@@ -116,7 +116,7 @@ it('refuses stale branch approvals, unsafe renames, incomplete diffs and a green
     live.changes_count = '2';
     await expect(invoke()).rejects.toThrow('完整');
     live.changes_count = '1';
-    await expect(tool.execute(input, { ...ctx, profileName: 'branch-promote' })).rejects.toThrow('流水线');
+    await expect(tool.execute(input, { ...ctx, session: { ...session, sourceKey: 'project/2/branch-promote' } })).rejects.toThrow('流水线');
     live.head_pipeline = { id: 2, ref: mr.source_branch, sha: 'stale', status: 'success' };
     await expect(invoke()).rejects.toThrow('流水线');
     live.head_pipeline.sha = live.sha;

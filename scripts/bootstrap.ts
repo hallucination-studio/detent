@@ -249,7 +249,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     }
   }
   const upgrading = Boolean(manifest || previousTemplates.size);
-  type Action = { action: 'create' | 'update'; file_path: string; content: string; encoding: 'base64'; last_commit_id?: string };
+  type Action = { action: 'delete'; content?: undefined; file_path: string; last_commit_id: string } | { action: 'create' | 'update'; file_path: string; content: string; encoding: 'base64'; last_commit_id?: string };
   const actions: Action[] = [];
   const next = new Map(previousTemplates);
   for (const [path, upstream] of official) {
@@ -262,6 +262,13 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     next.set(path, upstream);
     if (merged !== local) actions.push({ action: file ? 'update' : 'create', file_path: path, content: merged,
       encoding: 'base64', ...(file && { last_commit_id: file.last_commit_id }) });
+  }
+  for (const [path, original] of previousTemplates) {
+    if (files.has(path) || !path.startsWith('.claude/agents/') || !path.endsWith('.md')) continue;
+    const file = await readAt(path, at);
+    if (file && file.content.replace(/\s/g, '') === original)
+      actions.push({ action: 'delete', file_path: path, last_commit_id: file.last_commit_id });
+    next.delete(path);
   }
   const baseline = Buffer.from(JSON.stringify(Object.fromEntries(next), null, 2) + '\n').toString('base64');
   if (next.size && (manifest ? baseline !== manifest.content.replace(/\s/g, '') : actions.length)) {
@@ -312,8 +319,8 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
       do {
         const action = actions[start++];
         batch.push(action);
-        bytes += action.content.length;
-      } while (start < actions.length && batch.length < 50 && bytes + actions[start].content.length <= 4 * 1024 * 1024);
+        bytes += action.content?.length ?? 0;
+      } while (start < actions.length && batch.length < 50 && bytes + (actions[start].content?.length ?? 0) <= 4 * 1024 * 1024);
       const result = await waitForGitLab(() => request(path, 'POST', {
         branch: hub.default_branch, commit_message: 'Seed Detent workspace templates', actions: batch,
       }, token));
@@ -326,7 +333,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     'detent::planning': '#428BCA', 'detent::waiting-approval': '#E67E22', 'detent::coding': '#1F75CB',
     'detent::idle': '#7F8C8D', 'detent::failed': '#D9534F', 'detent::done': '#1AAA55',
   };
-  for (const name of [...Object.keys(palette), 'role::audit', 'role::env-ops', 'role::env-rollout', 'role::code-delivery', 'role::release', 'role::onboarding', 'role::branch-sync', 'role::branch-promote', 'role::mr-assist', 'env::dev', 'env::pre', 'env::prod']) {
+  for (const name of [...Object.keys(palette), 'role::audit', 'role::code-delivery', 'env::dev', 'env::pre', 'env::prod']) {
     if (!labels.some(l => l.name === name)) await json(root + '/labels', 'POST', { name, color: palette[name] ?? '#6B4FBB' }, token);
   }
   for (const entry of list(env.DETENT_HUB_MEMBERS)) {

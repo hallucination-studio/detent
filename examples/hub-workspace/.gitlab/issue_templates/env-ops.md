@@ -5,4 +5,4 @@
 - 配置文件、变更目的和维护窗口
 - 成功探测、回滚条件与负责人
 
-/label ~"role::env-ops"
+/label ~"role::code-delivery"

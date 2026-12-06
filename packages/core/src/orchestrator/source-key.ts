@@ -53,16 +53,16 @@ export function parseProjectRoleSourceKey(key: Key) {
   return projectRole.safeParse({ project: projectNumber(id), role, ...(scope !== undefined && { scope }) }).data;
 }
 
-export function rolloutRootForNextStation(role: string | undefined, session: { id: string; sourceKey: Key },
+export function rolloutRootForNextStation(session: { id: string; sourceKey: Key },
   input: { environment?: unknown; project?: unknown; commit_sha?: unknown; tag?: unknown }) {
   if (!project.safeParse(input.project).success || !sha.safeParse(input.commit_sha).success ||
       typeof input.tag !== 'string' || !input.tag.trim()) return;
-  if (role === 'release' && input.environment === 'dev') {
+  if (input.environment === 'dev') {
     const source = parseProjectRoleSourceKey(session.sourceKey);
-    if (!session.sourceKey || source?.role === 'release' && source.project === input.project) return session.id;
+    if (!session.sourceKey || (source?.role === 'release' || source?.role === 'code-delivery') && source.project === input.project) return session.id;
   }
   const source = parseRolloutSourceKey(session.sourceKey);
-  if (role === 'env-rollout' && source && source.project === input.project && source.sha === input.commit_sha &&
+  if (source && source.project === input.project && source.sha === input.commit_sha &&
       source.tagHash === sourceHash(input.tag) && ((source.environment === 'dev' && input.environment === 'pre') ||
       (source.environment === 'pre' && input.environment === 'prod'))) return source.root;
 }

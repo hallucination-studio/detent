@@ -18,7 +18,6 @@ export interface DeliveryExecutionRecord {
   status: JobResultResponse['status'] | 'UNCONFIRMED';
 }
 export interface DeliveryExecutionTracker {
-  recordInspection?(sessionId: string, environment: string | undefined, assets: string[], startedAt: Date): Promise<void>;
   recordExecution(record: DeliveryExecutionRecord): Promise<void>;
   confirmSubmission?(sessionId: string, approvalId: string, job: { jobId: string; jobUrl: string; status: string }): Promise<void>;
   hasSessionJob(sessionId: string, jobId: string): Promise<boolean>;
@@ -176,7 +175,7 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
           return targets.ok ? { ok: true, policy: 'readonly' } : targets;
         }
         if (ctx.workflow?.environment && input.environment !== ctx.workflow.environment) return deny('当前工单仅可操作 ' + ctx.workflow.environment + ' 环境');
-        if (ctx.profileName === 'general' || ctx.profileName === 'audit') return deny('当前角色仅允许只读主机巡检');
+        if (ctx.profileName === 'audit' || ctx.profileName === 'code-delivery' && !ctx.workflow?.environment) return deny('当前角色仅允许只读主机巡检');
         if (!tracker?.updateExecutionResult) return deny('缺少交付执行审计仓储');
         const targets = await resolveTargetAssets(options, input.asset_ids, 'job', input.environment, ctx.signal);
         return targets.ok ? { ok: true, policy: 'manual' } : targets;
@@ -193,12 +192,8 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         const { approvalId } = ctx;
         const account = ctx.workflow?.account ?? defaultAccount;
         if (!approvalId || ctx.readonlyExecution) {
-          const startedAt = new Date();
-          const result = await client.runShell({ sessionId: ctx.session.id, assetIds: input.asset_ids, commands: input.commands,
+          return client.runShell({ sessionId: ctx.session.id, assetIds: input.asset_ids, commands: input.commands,
             signal: ctx.signal, account: config.jumpserverReadonlyAccount ?? account });
-          if (result.status === 'SUCCESS')
-            await tracker?.recordInspection?.(ctx.session.id, input.environment, input.asset_ids, startedAt);
-          return result;
         }
         if (!tracker?.updateExecutionResult) throw Error('缺少交付执行审计仓储');
         const execId = 'exec:' + approvalId;

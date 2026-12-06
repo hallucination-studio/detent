@@ -30,7 +30,6 @@ vi.mock('@detent/core', async original => {
 function auditFixture() {
   const rows: DeliveryExecutionRow[] = [];
   const tracker: DeliveryAuditRepository = {
-    async hasDeploymentInspection() { return false; },
     async recordExecution(record) {
       if (rows.some(row => row.approvalId === record.approvalId)) throw Error('Duplicate approval');
       rows.push({ ...record, id: randomUUID(), createdAt: new Date(), finishedAt: null, outputSummary: null });
@@ -107,8 +106,8 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
   client.getAsset = async id => ({ id, name: id, address: id });
   const readHub = gitlab.getRepositoryFile;
   let flowAccount = 'plan-account';
-  gitlab.getRepositoryFile = async (project, file) => file === '.claude/agents/env-ops.md'
-    ? (await readHub(project, file))!.replace('name: env-ops', 'name: env-ops\naccount: ' + flowAccount)
+  gitlab.getRepositoryFile = async (project, file) => file === '.claude/agents/code-delivery.md'
+    ? (await readHub(project, file))!.replace('name: code-delivery', 'name: code-delivery\naccount: ' + flowAccount)
     : readHub(project, file);
   const { rows, tracker } = auditFixture();
   const branch = 'issue/88';
@@ -223,7 +222,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
   });
   await poller.pollOnce();
   expect(rows).toMatchObject([{
-    sessionId: session.id, mrId: mr.id, approvalId: approval.id, agentProfile: 'env-ops', jumpserverJobId: 'job-88',
+    sessionId: session.id, mrId: mr.id, approvalId: approval.id, agentProfile: 'code-delivery', jumpserverJobId: 'job-88',
     playbookPath: playbook, commitSha: job.commit_sha, targetAssets: ['web01'], status: 'SUCCESS', outputSummary: 'nginx reloaded',
   }]);
   expect(client.runShell).toHaveBeenCalledTimes(2);
@@ -233,7 +232,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
     object_attributes: { id: 1000, noteable_type: 'Issue', note: '/status' } });
   await queue.drain();
   for (const value of ['ops/ansible!205', 'merged @ ' + job.commit_sha.slice(0, 8), '### 交付执行记录',
-    'env-ops', 'SUCCESS', playbook, rows[0].jumpserverJobUrl, approval.id]) expect(notes.at(-1)).toContain(value);
+    'code-delivery', 'SUCCESS', playbook, rows[0].jumpserverJobUrl, approval.id]) expect(notes.at(-1)).toContain(value);
   expect(report).not.toHaveBeenCalled();
   expect(run).toHaveBeenCalledTimes(4);
   expect(await readdir(config.ephemeralRoot)).toEqual([]);
@@ -265,7 +264,7 @@ it('creates one independent Hub Issue per rollout station and rejects skipped or
   await tool.execute({ ...args, environment: 'pre' }, rollout);
   const pre = (await repo.getSessionByIssue(1, 102))!;
   const prod = { ...args, environment: 'prod' as const };
-  const rejected = { ok: false as const, reason: '请先完成部署后巡检' };
+  const rejected = { ok: false as const, reason: '部署提交与配置 MR 不一致' };
   const verify = vi.fn().mockResolvedValueOnce(rejected).mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce(rejected);
   const fromPre = { ...rollout, session: pre, canCloseIssue: verify };
   expect(await tool.guard!(prod, fromPre)).toEqual(rejected);

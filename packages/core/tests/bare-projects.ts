@@ -23,6 +23,7 @@ export async function bareProjects(root: string) {
       http_url_to_repo: pathToFileURL(path.join(root, id + '.git')).href,
       default_branch: 'main',
     }),
+    getBranch: async (_project: number, name: string) => name === 'main' ? { protected: true, commit: { id: '' } } : null,
     buildAuthenticatedCloneUrl: (url: string) => url,
     listProjects: mockFn(),
     createMergeRequest: mockFn(),

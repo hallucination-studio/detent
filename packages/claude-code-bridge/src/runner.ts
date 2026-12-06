@@ -44,7 +44,7 @@ async function extraHubInstructions(root: string) {
 }
 
 async function selectedAgent(turn: TurnInput, builtins: string[]) {
-  const role = turn.issueLabels?.find(label => label.startsWith('role::'))?.slice(6) ??
+  const role = turn.gate.profileName ?? turn.issueLabels?.find(label => label.startsWith('role::'))?.slice(6) ??
     (turn.gate.enabledNativeTools ? 'code-delivery' : undefined);
   if (!role) return;
   const dir = join(turn.sandbox.workspaceRoot, '.claude', 'agents');

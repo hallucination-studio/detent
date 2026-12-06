@@ -11,4 +11,4 @@
 | skills/env-topology/ | 环境负责人、部署位置与验收 |
 | workflows/ocr/ | 团队原生 OCR 规则 |
 
-给一个 Hub Issue 添加一个 role:: 标签。发布定版后，dev、pre、prod 分别使用独立的 env-rollout 工单。branch-sync、branch-promote 和 mr-assist 由已登记事件派发，自动使用稳定的来源键。
+日常工单使用 code-delivery，审计使用 audit。发布接力为每个环境创建独立工单，分支和 MR 任务通过来源键归并到对应工单。

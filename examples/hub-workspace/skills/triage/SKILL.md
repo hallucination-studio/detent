@@ -6,6 +6,8 @@ MR 协作通过项目 Webhook 接收指派或点名事件，回调安装并验�
 
 ## 派单规则
 
+open_issue 的 workflow 表示工作类型。交付工单统一交给 code-delivery，只读审计交给 audit。
+
 - 已接入项目的 main 推进，包括人工合并，打开或复用该项目的 branch-sync 工单。develop 推进打开或复用 branch-promote 工单。忽略删除、重复或无关分支。
 - 未登记到已有工单的 MR 在明确指派或提及 Bot 后交给 mr-assist。保留目标项目、MR 编号和讨论串。已有对应来源的活跃工单优先追加。
 - 已接入项目明确要求产物定版时选 release。普通流水线通知仅在影响已约定的交付时通知资源负责人。证据不足选择 ignore。

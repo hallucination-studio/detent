@@ -5,4 +5,4 @@
 - 产物名称、存储位置、验收条件
 - 是否在构建成功后向 dev 派发部署单
 
-/label ~"role::release"
+/label ~"role::code-delivery"

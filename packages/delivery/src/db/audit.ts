@@ -14,7 +14,6 @@ export interface DeliveryExecutionRow extends DeliveryExecutionRecord {
 }
 
 export interface DeliveryAuditRepository extends DeliveryExecutionTracker {
-  hasDeploymentInspection(sessionId: string, environment: string, finishedAt: Date, assets: readonly string[]): Promise<boolean>;
   acknowledgeCallback(sessionId: string, jobId: string): Promise<void>;
   listPendingExecutions(): Promise<DeliveryExecutionRow[]>;
   claimLogAttempt(row: DeliveryExecutionRow): Promise<boolean>;
@@ -85,30 +84,12 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
       try { await pool.query('ALTER TABLE delivery_executions ADD UNIQUE INDEX one_execution_per_approval(approval_id)'); }
       catch (error) { if ((error as { code?: string }).code !== 'ER_DUP_KEYNAME') throw error; }
     }
-    await pool.query(`CREATE TABLE IF NOT EXISTS delivery_inspections (
-      id CHAR(36) PRIMARY KEY, session_id CHAR(36) NOT NULL, environment VARCHAR(64), target_assets JSON NOT NULL,
-      started_at DATETIME(3) NOT NULL, finished_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-      FOREIGN KEY (session_id) REFERENCES issue_sessions(id), INDEX (session_id, finished_at)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin`);
     this.pool = pool;
   }
 
   private get db(): Pool {
     if (!this.pool) throw Error('Delivery audit repository has not been initialized');
     return this.pool;
-  }
-
-  async recordInspection(sessionId: string, environment: string | undefined, assets: string[], startedAt: Date) {
-    await this.db.execute('INSERT INTO delivery_inspections (id, session_id, environment, target_assets, started_at) VALUES (?,?,?,?,?)',
-      [randomUUID(), sessionId, environment ?? null, JSON.stringify(assets), startedAt]);
-  }
-
-  async hasDeploymentInspection(sessionId: string, environment: string, finishedAt: Date, assets: readonly string[]) {
-    if (!assets.length) return false;
-    const [rows] = await this.db.execute<RowDataPacket[]>(`SELECT id FROM delivery_inspections
-      WHERE session_id=? AND (environment IS NULL OR environment=?) AND started_at>=?
-        AND JSON_CONTAINS(target_assets, ?) LIMIT 1`, [sessionId, environment, finishedAt, JSON.stringify(assets)]);
-    return rows.length > 0;
   }
 
   async recordExecution(r: DeliveryExecutionRecord) {

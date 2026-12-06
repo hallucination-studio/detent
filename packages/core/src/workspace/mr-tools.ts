@@ -1,3 +1,4 @@
+import { parseProjectRoleSourceKey } from '../orchestrator/source-key.js';
 import { ToolDenied } from '../agent/permission-gate.js';
 import { z } from 'zod';
 import { configuredSecrets, logError, redactGitUrl } from '../gitlab/redact.js';
@@ -34,7 +35,9 @@ async function verifyAndMergeMr(host: EphemeralSandbox, row: SessionMergeRequest
     throw new ToolDenied('当前提交最新的流水线未核验成功');
   if (!hasCompleteMergePaths(live.changes_count, diffs))
     throw new ToolDenied('无法核验完整的 MR 文件清单');
-  if (/^(prod|production)$/i.test(live.target_branch) || hasUnsafeMergePaths(diffs)) throw new ToolDenied('涉及生产文件或生产分支，请人工合并');
+  const production = /^(prod|production)$/i;
+  if ((production.test(live.target_branch) || hasUnsafeMergePaths(diffs)) && !(approvedBy && production.test(snapshot.environment ?? '')))
+    throw new ToolDenied('涉及生产文件或生产分支，请人工合并');
   const checked = await authorize({ mr: row, diffs, environment: snapshot.environment, approvedBy });
   if (!checked.ok) throw new ToolDenied(checked.reason);
   const current = await gitlab.getMergeRequest(project, iid);
@@ -62,17 +65,11 @@ export function createMrTools(host: EphemeralSandbox, sandbox: TurnSandbox | und
     const row = await linked(input);
     const live = await gitlab.getMergeRequest?.(row.targetProjectId, row.mrIid);
     if (row.mrState !== 'opened' || live?.state !== 'opened') throw new ToolDenied('只能更新本工单已登记的开放 MR');
-    const production = [row.targetBranch, live.target_branch].some(branch => /^(prod|production)$/i.test(branch));
-    return { row, production };
+    return row;
   }
   async function mrEditGuard(input: { project: string | number; mr_iid: number }) {
-    const { production } = await openMr(input);
-    return production ? { ok: true as const, policy: 'manual' as const } : { ok: true as const };
-  }
-  async function editableMr(input: { project: string | number; mr_iid: number }, approvalId?: string) {
-    const { row, production } = await openMr(input);
-    if (production && !approvalId) throw new ToolDenied('生产目标需要人工审批');
-    return row;
+    await openMr(input);
+    return { ok: true as const };
   }
   return [
     defineExtensionTool({
@@ -80,6 +77,7 @@ export function createMrTools(host: EphemeralSandbox, sandbox: TurnSandbox | und
       schema: { ...target, ...branches, environment: z.string().min(1).max(64).optional() },
       async guard(input, ctx) {
         const row = await linked(input);
+        if (ctx.workflow?.environment && ctx.workflow.environment !== input.environment) return { ok: false, reason: 'MR 环境与工单不符' };
         if (!authorize || row.mrState !== 'opened' || row.sourceBranch !== input.source_branch || row.targetBranch !== input.target_branch)
           return { ok: false, reason: '当前流程未授权合并或分支与登记快照不一致' };
         const prod = /^(prod|production)$/i;
@@ -98,14 +96,14 @@ export function createMrTools(host: EphemeralSandbox, sandbox: TurnSandbox | und
       },
       async execute(input, ctx) {
         const row = await linked(input);
-        return host.serialize(() => verifyAndMergeMr(host, row, input, authorize, ctx.signal, ctx.profileName === 'branch-promote', ctx.approvedBy));
+        return host.serialize(() => verifyAndMergeMr(host, row, input, authorize, ctx.signal, parseProjectRoleSourceKey(ctx.session.sourceKey)?.role === 'branch-promote', ctx.approvedBy));
       },
     }),
     defineExtensionTool({
       name: 'detent_update_mr', policy: 'workspace', guard: mrEditGuard, description: '更新本工单已登记 MR 的标题与标签。',
       schema: { ...target, title: z.string().trim().min(1).max(255).optional(), add_labels: z.string().max(255).optional(), remove_labels: z.string().max(255).optional() },
-      async execute(input, { signal, approvalId }) {
-        const row = await editableMr(input, approvalId);
+      async execute(input, { signal }) {
+        const row = await openMr(input);
         if (!gitlab.updateMergeRequest) throw Error('GitLab MR 更新接口不可用');
         const { title, add_labels, remove_labels } = input;
         const result = await gitlab.updateMergeRequest(row.targetProjectId, row.mrIid, { title, add_labels, remove_labels }, signal);
@@ -120,8 +118,8 @@ export function createMrTools(host: EphemeralSandbox, sandbox: TurnSandbox | und
         return { title: '回复合并请求评审', facts: [['合并请求', escapeTableCell(row.targetProjectPath + '!' + row.mrIid)],
           ['回复预览', escapeTableCell(input.body.slice(0, 350), 'code')]], summary: '在原评审讨论串发布回复。' };
       },
-      async execute(input, { approvalId }) {
-        const row = await editableMr(input, approvalId);
+      async execute(input) {
+        const row = await openMr(input);
         if (!gitlab.createMergeRequestDiscussionNote) throw Error('GitLab 讨论接口不可用');
         return gitlab.createMergeRequestDiscussionNote(row.targetProjectId, row.mrIid, input.discussion_id, input.body);
       },

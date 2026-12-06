@@ -12,7 +12,7 @@ const station = z.enum(['dev', 'pre', 'prod']);
 type Relay = { tag: string; project: number; commit_sha: string; environment: z.infer<typeof station> };
 
 function nextStation(input: Relay, ctx: ExtensionToolContext) {
-  const root = rolloutRootForNextStation(ctx.profileName, ctx.session, input);
+  const root = rolloutRootForNextStation(ctx.session, input);
   if (root) return root;
   throw Error('只能按当前发布链路的仓库、提交和下一环境派单');
 }
@@ -29,7 +29,7 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
       schema: { project, main_sha: commit, develop_sha: commit },
       async guard(input, ctx) {
         const source = ctx.session.sourceKey;
-        if (ctx.profileName !== 'branch-sync' || source !== encodeProjectRoleSourceKey({ project: input.project, role: 'branch-sync' }) || input.project === ctx.session.hubProjectId)
+        if (source !== encodeProjectRoleSourceKey({ project: input.project, role: 'branch-sync' }) || input.project === ctx.session.hubProjectId)
           return { ok: false, reason: '回流仅允许已登记的目标项目和 branch-sync 工单' };
         return { ok: true, policy: 'manual' };
       },
@@ -53,7 +53,8 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
           if (await git('merge-base', source, destination) === source) return { sha: destination, changed: false };
           const tree = await git('merge-tree', '--write-tree', destination, source);
           const sha = await git('commit-tree', tree, '-p', destination, '-p', source, '-m', 'Sync ' + base + ' into ' + development);
-          const protection = await host.gitlab.getBranch?.(input.project, base, signal);
+          const [protection, destinationBranch] = await Promise.all([base, development].map(name => host.gitlab.getBranch?.(input.project, name, signal)));
+          if (!destinationBranch || destinationBranch.protected) throw Error('回流目标必须是未受保护的开发分支');
           if (!protection?.protected) throw Error('回流需要受保护的默认分支');
           const tips = await host.remote(sandbox, dir, url, ['ls-remote', '--refs', '--', url, sourceRef, destinationRef], signal);
           if (!tips.split('\n').includes(source + '\t' + sourceRef) || !tips.split('\n').includes(destination + '\t' + destinationRef))
@@ -72,7 +73,7 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
         const speakers = ctx.speakerIds?.() ?? [];
         if (speakers.length !== 1 || !speakers[0]) return { ok: false, reason: '派单需要一位可核验的发起人，请由交付负责人单独确认。' };
         if (!await containsReleaseTag(input)) return { ok: false, reason: tagMismatch };
-        if (ctx.profileName !== 'release') {
+        if (input.environment !== 'dev') {
           const accepted = await stationAcceptance(ctx);
           if (!accepted.ok) return accepted;
         }
@@ -92,7 +93,7 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
         const { gitlab, repo } = host;
         if (!gitlab.findOrCreateRoleIssue || !gitlab.getTag) throw Error('GitLab 派单接口不可用');
         if (!await containsReleaseTag(input)) throw Error(tagMismatch);
-        if (ctx.profileName === 'release') {
+        if (input.environment === 'dev') {
           const [latest] = await gitlab.listPipelines(input.project, input.tag, 'tags');
           if (latest?.sha !== input.commit_sha || latest.ref !== input.tag || latest.status !== 'success')
             throw Error('等待当前 Tag 的产物流水线成功后再派发部署工单');
@@ -108,7 +109,7 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
           'Tag ' + input.tag, '本工单只交付 ' + input.environment].join('\n');
         const open = gitlab.findOrCreateRoleIssue.bind(gitlab);
         const session = await repo.getOrCreateActiveIssue(ctx.session.hubProjectId, key, previous => open(ctx.session.hubProjectId,
-          'env-rollout', marker, '[' + input.environment + '] ' + input.tag, body, previous, ctx.signal), marker);
+          'code-delivery', marker, '[' + input.environment + '] ' + input.tag, body, previous, ctx.signal), marker);
         if (session.status !== 'DONE') {
           await repo.enqueueSessionInbox({ sessionId: session.id, eventId: marker, sourceKind: 'system', senderId, content: body });
         }

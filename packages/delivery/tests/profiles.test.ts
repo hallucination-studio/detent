@@ -81,14 +81,14 @@ it('uses the current assignees for unified closure and plan-mode close approval'
   const context = { gitlab: { ...gitlab, getBotIdentity: () => bot, getIssue: async () => ({ ...issue, labels: [], assignees }) } };
   const vote = { approvalType: 'TOOL_USE' as const, toolName: 'detent_close_issue', projectId: 1, userId: 30, username: 'dev' };
   const unassigned = await currentProfile(context);
-  expect(unassigned).toMatchObject({ name: 'general', assignedToBot: false, closePolicy: 'manual', allowPlanCloseApproval: false });
+  expect(unassigned).toMatchObject({ name: 'code-delivery', assignedToBot: false, closePolicy: 'manual', allowPlanCloseApproval: false });
   expect(await unassigned.canApprove!(vote)).toBe(false);
   expect(unassigned.enabledExtensionTools).toEqual(expect.arrayContaining(['jms_list_assets', 'jms_list_nodes', 'jms_exec']));
   const explicit = await resolve(['role::code-delivery']);
-  expect(explicit.profile.enabledExtensionTools).not.toContain('jms_exec');
+  expect(explicit.profile.enabledExtensionTools).toEqual(unassigned.enabledExtensionTools);
   assignees.push(bot);
   const assigned = await currentProfile(context);
-  expect(assigned).toMatchObject({ name: 'general', assignedToBot: true, closePolicy: 'auto', allowPlanCloseApproval: true });
+  expect(assigned).toMatchObject({ name: 'code-delivery', assignedToBot: true, closePolicy: 'auto', allowPlanCloseApproval: true });
   expect(await assigned.canApprove!(vote)).toBe(true);
 });
 
@@ -153,7 +153,7 @@ it('completes inspections without Plan approval and retains workspace access on 
   expect(notes.at(-1)).toContain('Diagnostic report');
 });
 
-const agentTemplates = Object.fromEntries(['release', 'audit', 'env-ops', 'code-delivery', 'onboarding'].map(name => {
+const agentTemplates = Object.fromEntries(['audit', 'code-delivery'].map(name => {
   const file = '.claude/agents/' + name + '.md';
   return [file, readFileSync(new URL('../../../examples/hub-workspace/' + file, import.meta.url), 'utf8')];
 }));
@@ -325,7 +325,7 @@ it('exposes only declared role tools and fails closed on ambiguous or unknown ro
   expect((await resolve(['role::env-ops','env::pre'], {}, source)).profile.enabledExtensionTools).toContain('jms_job');
   const { session, currentProfile } = await resolve(['role::release'], {}, source);
   for (const sourceKey of ['env-ops/' + session.id + '/prod', 'project/2/rollout/' + session.id + '/' + 'a'.repeat(40) + '/' + 'b'.repeat(64) + '/pre'])
-    expect((await currentProfile({ session: { ...session, sourceKey } })).blockedMessage).toContain('已绑定环境');
+    expect((await currentProfile({ session: { ...session, sourceKey } })).workflow?.environment).toBeTruthy();
   expect((await resolve(['role::unknown'], {}, source)).profile.blockedMessage).toBeTruthy();
   expect((await resolve(['role::release','role::env-ops'], {}, source)).profile.blockedMessage).toBeTruthy();
 });

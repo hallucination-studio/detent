@@ -1,3 +1,4 @@
+import { parseProjectRoleSourceKey } from '../orchestrator/source-key.js';
 import { escapeTableCell } from '../gitlab/note-streamer.js';
 import * as fs from 'node:fs/promises';
 import { z } from 'zod';
@@ -22,24 +23,31 @@ export function createWorkspaceTools(
     if (!row) throw Error('Unknown active worktree');
     return row;
   }
-  async function pushGuard(t: SessionWorktreeRow, role?: string) {
-    let forkSource = false;
-    if (role === 'mr-assist') {
+  async function pushGuard(t: SessionWorktreeRow, sourceKey: string | null) {
+    const source = parseProjectRoleSourceKey(sourceKey);
+    if (source?.role === 'mr-assist') {
       const rows = await repo.listSessionMergeRequests(sessionId);
       const bot = gitlab.getBotIdentity?.();
       let permitted = false;
-      for (const row of rows.filter(row => row.mrState === 'opened' && row.sourceBranch === t.branchName)) {
+      for (const row of rows.filter(row => row.targetProjectId === source.project && String(row.mrIid) === source.scope && row.mrState === 'opened' && row.sourceBranch === t.branchName)) {
         const live = await gitlab.getMergeRequest?.(row.targetProjectId, row.mrIid);
         if (live?.state === 'opened' && live.source_project_id === t.targetProjectId && live.source_branch === t.branchName &&
             bot && await gitlab.hasApprovalPermission?.(t.targetProjectId, bot.id, 30)) {
           permitted = true;
-          forkSource = live.source_project_id !== live.target_project_id;
           break;
         }
       }
       if (!permitted) return { ok: false as const, reason: 'MR 源分支或源仓 Developer 权限未核验' };
     }
-    if (!forkSource && (t.branchName === t.baseBranch || t.branchName === (await gitlab.getProject(t.targetProjectId)).default_branch))
+    const project = await gitlab.getProject(t.targetProjectId);
+    if (project.forked_from_project) {
+      const bot = gitlab.getBotIdentity?.();
+      if (!bot || !await gitlab.hasApprovalPermission?.(project.id, bot.id, 30))
+        return { ok: false as const, reason: '缺少 Fork 源仓 Developer 权限' };
+    }
+    if (!gitlab.getBranch) return { ok: false as const, reason: '无法核验远端分支保护状态' };
+    if (t.branchName === project.default_branch || (source?.role !== 'mr-assist' && t.branchName === t.baseBranch) ||
+        (await gitlab.getBranch(t.targetProjectId, t.branchName))?.protected)
       return { ok: false as const, reason: '禁止直接推送到基线分支 ' + t.branchName + '，请先检出特性分支。' };
     return { ok: true as const };
   }
@@ -167,10 +175,10 @@ export function createWorkspaceTools(
           ['推送分支', escapeTableCell('本地 ' + t.branchName + ' → 远端 ' + t.branchName)],
           ['提交说明', escapeTableCell(i.commit_message)]] };
       },
-      guard: async (i, ctx) => pushGuard(await tree(i.directory_name), ctx.profileName),
+      guard: async (i, ctx) => pushGuard(await tree(i.directory_name), ctx.session.sourceKey),
       execute: (i, ctx, sandbox) => host.serialize(async () => {
         const t = await tree(i.directory_name);
-        const checked = await pushGuard(t, ctx.profileName);
+        const checked = await pushGuard(t, ctx.session.sourceKey);
         if (!checked.ok) throw Error(checked.reason);
         const dir = await host.projectDir(sandbox, t.directoryName);
         const branch = (await host.local(sandbox, dir, ['symbolic-ref', '--short', 'HEAD'])).trim();
@@ -266,7 +274,7 @@ export function createWorkspaceTools(
       execute: async (i, ctx) => {
         const p = await gitlab.getProject(i.project);
         await host.requireProjectRead(p.id);
-        if (ctx.profileName === 'mr-assist') {
+        if (parseProjectRoleSourceKey(ctx.session.sourceKey)?.role === 'mr-assist') {
           const [linked] = await repo.listSessionMergeRequests(sessionId);
           const mr = linked && await gitlab.getMergeRequest?.(linked.targetProjectId, linked.mrIid);
           if (!mr) throw Error('无法核验本工单的 MR 流水线');

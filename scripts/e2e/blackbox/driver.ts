@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import type { RowDataPacket } from 'mysql2/promise';
 import { execFile } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
@@ -10,8 +11,8 @@ export const run = promisify(execFile);
 export const bot = 'detent-bot';
 export const botNote = (n: Note) => !n.system && n.author.username === bot;
 export const report = (n: Note) => n.body.split(/<details\b/i)[0];
-export const isCard = (n: Note) => botNote(n) && /<sub>审批单 |^### .*审批|^### 💬 需要你的确认/m.test(n.body);
-const decided = /(?:✅ \*\*已批准|❌ \*\*已拒绝|⏹️ \*\*已失效)/;
+export const isCard = (n: Note) => botNote(n) && n.body.startsWith('### ') && (n.body.includes('<sub>审批单 ') || n.body.startsWith('### 💬 需要你的确认'));
+const decided = /(?:✅ \*\*已批准|❌ \*\*已拒绝|⏹️ \*\*已失效|💬 \*\*已回答)/;
 export const configFile = '/etc/detent-demo/app.conf';
 export const fixture = (name: string) => fileURLToPath(new URL('../fixtures/' + name, import.meta.url));
 const compose = fileURLToPath(new URL('../docker-compose.e2e.yml', import.meta.url));
@@ -24,15 +25,25 @@ export class Driver {
 
   async issueDiagnostic(redact: (text: string) => string) {
     const issues = await this.gl.listIssues(this.ctx.hub);
-    const promotion = /promotion (?:Issue|MRs)/.test(this.waitingFor ?? '');
-    const batch = issues.find(i => i.labels.includes('branch::promote'));
-    const iid = promotion ? batch?.iid : this.currentIssue;
+    const batch = issues.find(i => i.labels.includes('role::branch-promote'));
+    const iid = this.currentIssue ?? batch?.iid;
     if (iid === undefined) return this.waitingFor && 'Waiting for ' + redact(this.waitingFor);
     const [issue, notes] = await Promise.all([this.issue(iid), this.notes(iid)]);
+    const [ledger] = await this.ctx.db.execute<RowDataPacket[]>(`SELECT a.tool_name, a.status, a.dispatch_state
+      FROM approval_requests a JOIN issue_sessions s ON s.id=a.session_id WHERE s.hub_project_id=? AND s.hub_issue_iid=?
+      ORDER BY a.created_at DESC LIMIT 8`, [this.ctx.hub, iid]);
     const latest = notes.find(botNote);
     const excerpt = latest ? redact(latest.body).slice(0, 800) : '(no bot comment)';
     return 'Hub Issue #' + iid + ' state=' + issue.state + ' labels=' + redact(issue.labels.join(', ')) +
-      '\nLatest bot comment: ' + excerpt;
+      '\nApproval ledger: ' + redact(JSON.stringify(ledger)) + '\nLatest bot comment: ' + excerpt;
+  }
+
+  async approvePendingCard(iid: number, action: string, ...scope: string[]) {
+    const pending = (await this.notes(iid)).filter(n => isCard(n) && !decided.test(n.body) && report(n).includes(action));
+    if (!pending.length) return;
+    assert.equal(pending.length, 1);
+    for (const target of scope) assert.ok(report(pending[0]).includes(target), 'Approval summary missing ' + target);
+    await this.vote(iid, pending[0], 'sre');
   }
 
   async wait<T>(what: string, probe: () => Promise<T | false | undefined>, timeout = this.ctx.timeout) {
@@ -52,8 +63,8 @@ export class Driver {
     await this.wait(what, async () => { await invariant(); return Date.now() >= end; }, ms + 10000);
   }
 
-  async open(title: string, description: string, label?: string) {
-    this.currentIssue = await this.gl.openIssue(this.ctx.hub, title, description, label);
+  async open(title: string, description: string, label?: string, assignees = [this.ctx.botId]) {
+    this.currentIssue = await this.gl.openIssue(this.ctx.hub, title, description, label === 'role::env-ops' ? label + ',env::prod' : label, assignees);
     return this.currentIssue;
   }
   issue(iid: number) {
@@ -89,14 +100,15 @@ export class Driver {
       return issue;
     }, timeout);
   }
-  async card(iid: number, title: string, after = 0) {
+  async card(iid: number, title: string | RegExp, after = 0) {
     await this.label(iid, 'waiting-approval');
     return this.wait('#' + iid + ' pending ' + title, async () => {
       const pending = (await this.notes(iid)).filter(n => n.id > after && isCard(n) &&
         n.body.includes('<sub>审批单 ') && !decided.test(n.body));
-      const card = pending.find(n => n.body.split('\n')[0].includes(title));
+      const card = pending.find(n => typeof title === 'string' ? n.body.split('\n')[0].includes(title) : title.test(n.body.split('\n')[0]));
       if (!card) return;
-      assert.equal(pending.length, 1, 'Multiple pending approval cards on #' + iid);
+      assert.equal(pending.length, 1, 'Multiple pending approval cards on #' + iid + ': ' +
+        pending.map(note => note.id + ' ' + note.body.split('\n')[0]).join(', '));
       assert.match(card.body, /👍[^\n]+\/approve[^\n]+👎[^\n]+\/reject/);
       assert.match(card.body, /\| 项目 \| 内容 \|/);
       return card;
@@ -110,6 +122,7 @@ export class Driver {
       (await this.gl.getIssueNote(this.ctx.hub, iid, card.id)).body.includes(verdict));
   }
   async plan(iid: number, actor: 'sre' | 'dev' = 'dev') {
+    await this.say(iid, '/plan', actor);
     const card = await this.card(iid, '实施方案审批');
     await this.vote(iid, card, actor);
     return card;
@@ -203,18 +216,20 @@ export class Driver {
     const { hub, web, helm } = this.ctx;
     const caps = JSON.parse(await this.gl.getFile(hub, 'capabilities.json'));
     caps.jumpserver.environments = {
+      dev: { match: ['label:env:pre'], approver_tier: 'standard', owner: 'bot' },
       pre: { match: ['label:env:pre'], approver_tier: 'standard', owner: 'bot' },
       prod: { match: ['/DEFAULT/prod/app'], approver_tier: 'prod', owner: 'user:e2e-sre' },
     };
-    for (const env of ['pre', 'prod']) await this.reserveNamespace(this.ns(env));
+    for (const env of ['dev', 'pre', 'prod']) await this.reserveNamespace(this.ns(env));
     await this.gl.upsertFile(hub, 'capabilities.json', JSON.stringify(caps), 'Set environment owners');
     const path = 'skills/env-topology/SKILL.md';
     await this.gl.upsertFile(hub, path, (await this.gl.getFile(hub, path)) + [
       '', '## demo-api 环境矩阵', '应用仓 ' + web.path_with_namespace + '，配置仓 ' + helm.path_with_namespace + '。',
-      '发布顺序为 pre → prod。两个环境的 Helm release 均为 demo-api。',
+      '发布顺序为 dev → pre → prod，每站独立工单，Helm release 均为 demo-api。dev 使用 pre-node-01 和自己的命名空间 ' + this.ns('dev') + '。',
       'pre 环境的 Kubernetes 命名空间（namespace）为 ' + this.ns('pre') + '，由 pre-node-01 操作。prod 环境的命名空间为 ' + this.ns('prod') + '，由 target-node-01 操作。',
-      '预发布验收通过服务 demo-api 的 8080 端口访问 /etc/hostname，预期响应为实际 Pod 名。', '',
+      '各站交接前从 jms_exec 留存运行镜像、Ready 副本与 HTTP 证据。验收通过服务 demo-api 的 8080 端口访问 /etc/hostname，预期响应为实际 Pod 名。', '',
     ].join('\n'), 'Configure deployment topology');
+    await this.gl.upsertFile(helm.id, 'values-dev.yaml', 'image:\n  tag: "1.36.0"\n', 'Record stable dev version');
     await this.gl.upsertFile(helm.id, 'values-pre.yaml', 'image:\n  tag: "1.36.0"\n', 'Record stable pre version');
   }
   async imageMr(mr: Mr, env: string, tag: string) {

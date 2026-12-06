@@ -1,0 +1,4 @@
+validate-playbooks:
+  script:
+    - test "$(git rev-parse HEAD)" = "$CI_COMMIT_SHA"
+    - yamllint .

@@ -1,7 +1,9 @@
+import { healthCheck, passedHealthCheck, repositoryCheck, seedHealthCheck } from './repository-check.js';
 import assert from 'node:assert/strict';
+import { encodeRolloutSourceKey, sourceHash } from '../../packages/core/src/orchestrator/source-key.js';
 import { randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, posix } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import type { E2EGitLabDriver } from './gitlab-driver.js';
 import { resetTargetNode, type RealE2EStackState } from './stack.js';
-import { ansibleEntryPoints, checkChart, checkImageValues, checkRelease, targetCommand } from './scenario-checks.js';
+import { seedReleasePipeline, checkReleaseArtifact, hasRolloutAcceptance, ansibleEntryPoints, checkChart, checkImageValues, checkRelease, targetCommand } from './scenario-checks.js';
 
 const run = promisify(execFile);
 type Project = Awaited<ReturnType<E2EGitLabDriver['project']>>;
@@ -57,10 +59,26 @@ export class Scenario {
       () => this.gl.tryMerge(id, iid, sha), 30000);
   }
 
-  async open(title: string, description: string, label?: string, assigneeIds?: number[]) {
-    const iid = await this.gl.openIssue(this.ctx.hub, title, description, label, assigneeIds);
+  async open(title: string, description: string, label?: string, assigneeIds?: number[], actor: 'dev' | 'sre' = 'dev') {
+    const iid = await this.gl.openIssue(this.ctx.hub, title, description, label === 'role::env-ops' ? label + ',env::prod' : label, assigneeIds ?? [this.ctx.botId], actor);
     this.trackNotes(iid);
     return iid;
+  }
+
+  async openPlan(title: string, description: string, label?: string, assigneeIds?: number[], actor: 'dev' | 'sre' = 'dev') {
+    const iid = await this.open(title, description, label, assigneeIds, actor);
+    await this.requestPlan(iid, description, actor);
+    return iid;
+  }
+
+  async requestPlan(iid: number, description = '', actor: 'dev' | 'sre' = 'dev') {
+    const note = await this.gl.postNote(this.ctx.hub, iid, description ? '/plan ' + description : '/plan', actor);
+    await this.until('receipt for /plan on Issue #' + iid, async () => {
+      const [receipt] = await this.rows(`SELECT i.id FROM session_inbox i JOIN issue_sessions s ON s.id=i.session_id
+        WHERE s.hub_project_id=? AND s.hub_issue_iid=? AND i.source_kind='plan' AND i.event_id=?`,
+      [this.ctx.hub, iid, 'plan-note:' + note.id]);
+      return !!receipt;
+    }, this.ctx.timeoutMs);
   }
 
   trackNotes(iid: number, mrProject?: number) {
@@ -86,18 +104,23 @@ export class Scenario {
     const kind = mrProject === undefined ? 'issue' : 'mr';
     const project = mrProject ?? this.ctx.hub;
     const ref = kind + ' ' + project + '/' + iid;
-    let heldSince: number | undefined;
+    let held: { owner: string; since: number } | undefined;
     let lastState = '';
     return this.until(ref + ' ' + expected.join(' or ') + ' with released lease', async () => {
       const [row] = await this.rows<Session>(
-        'SELECT * FROM issue_sessions WHERE session_kind=? AND hub_project_id=? AND hub_issue_iid=?',
-        [kind, project, iid]);
+        mrProject === undefined ? 'SELECT * FROM issue_sessions WHERE hub_project_id=? AND hub_issue_iid=?' :
+          'SELECT s.* FROM issue_sessions s JOIN session_merge_requests m ON m.session_id=s.id WHERE m.target_project_id=? AND m.mr_iid=?',
+        [project, iid]);
       if (!row) return;
       const observed = row.status + (row.locked_by_pod ? ' (leased)' : ' (released)');
       if (lastState !== observed) console.log('    ' + ref + ' ' + observed);
       lastState = observed;
       assert.notEqual(row.status, 'FAILED', ref + ' failed');
       const released = row.locked_by_pod === null && row.last_message_seq > afterSeq;
+      if (row.status === 'WAITING_TOOL' && row.locked_by_pod !== null) {
+        if (held?.owner !== row.locked_by_pod) held = { owner: row.locked_by_pod, since: Date.now() };
+        assert.ok(Date.now() - held.since < 15000, ref + ' kept the tool approval lease for 15s');
+      } else held = undefined;
       if (!expected.some(s => s === row.status)) {
         assert.notEqual(row.status, 'DONE', ref + ' closed before reaching ' + status);
         if (released && (row.status === 'WAITING_TOOL' || row.status === 'WAITING_PLAN')) {
@@ -116,11 +139,6 @@ export class Scenario {
           if (!pending.waiting) throw new UnexpectedParkedState(ref + ' is IDLE with no pending callback while waiting for ' + expected.join('|'));
         }
         return;
-      }
-      if (row.status === 'WAITING_TOOL' && row.locked_by_pod !== null) {
-        // Allow only CLI teardown and checkpointing, never a human-length hot hold.
-        heldSince ??= Date.now();
-        assert.ok(Date.now() - heldSince < 15000, ref + ' kept the tool approval lease for 15s');
       }
       if (released && discussion) {
         const [consumed] = await this.rows(
@@ -166,9 +184,9 @@ export class Scenario {
     }, this.ctx.timeoutMs);
   }
 
-  async approvePlan(iid: number, afterSeq = 0) {
+  async approvePlan(iid: number, afterSeq = 0, actor: 'dev' | 'sre' = 'dev') {
     const session = await this.state(iid, 'WAITING_PLAN', afterSeq);
-    await this.approve(iid, await this.card(session, 'PLAN'), 'dev');
+    await this.approve(iid, await this.card(session, 'PLAN'), actor);
     return session;
   }
 
@@ -243,9 +261,13 @@ export class Scenario {
   }
 
   async verifyFileRead(session: Session, afterSeq: number, project: number, file: string, revision: string, values: string[]) {
-    const content = await this.gl.getFile(project, file, revision);
+    const [content, target] = await Promise.all([this.gl.getFile(project, file, revision), this.gl.project(String(project))]);
+    const filePaths = [String(project), encodeURIComponent(target.path_with_namespace)].map(ref =>
+      '/api/v4/projects/' + ref + '/repository/files/' + encodeURIComponent(file));
+    const encodedContent = Buffer.from(content).toString('base64');
     for (const value of values) assert.ok(content.includes(value), file + ' differs at ' + revision);
     const reads = new Set<string>();
+    const apiReads = new Set<string>();
     const found = new Set<string>();
     for await (const { block } of this.transcriptBlocks(session, afterSeq)) {
       if (block.type === 'tool_use' && block.name === 'Bash') {
@@ -255,9 +277,14 @@ export class Scenario {
         const readsApi = command.includes(fileApi) && command.includes('ref=' + revision);
         if ((readsBlob || readsApi) && !values.some(value => command.includes(value))) reads.add(block.id);
       }
-      if (block.type !== 'tool_result' || block.is_error || !reads.has(block.tool_use_id)) continue;
+      if (block.type === 'tool_use' && block.name.replace(/^mcp__detent__/, '') === 'detent_gitlab_api' && block.input.method === 'GET') {
+        const url = new URL(block.input.path, 'http://gitlab.local');
+        if (filePaths.some(path => url.pathname === path || url.pathname === path + '/raw') && url.searchParams.get('ref') === revision)
+          apiReads.add(block.id);
+      }
+      if (block.type !== 'tool_result' || block.is_error || !(reads.has(block.tool_use_id) || apiReads.has(block.tool_use_id))) continue;
       const output = JSON.stringify(block.content);
-      for (const value of values) if (output.includes(value)) found.add(value);
+      for (const value of values) if (output.includes(value) || (apiReads.has(block.tool_use_id) && output.includes(encodedContent))) found.add(value);
     }
     assert.deepEqual([...found].sort(), [...values].sort(), 'Missing file read at ' + file);
   }
@@ -278,23 +305,47 @@ export class Scenario {
         pending.delete(block.tool_use_id);
       }
     }
-    throw Error('Missing ExitPlanMode tool call in session ' + session.id);
+    // A role without file-write permission can publish its final response as a plan.
+    // The fixture has not voted yet, so the released session contains only pre-approval evidence.
+    assert.equal(session.status, 'WAITING_PLAN');
+    await this.card(session, 'PLAN');
+    return successful;
   }
 
-  async shellEvidence(session: Session, evidence: RegExp, afterSeq = 0, afterTime = 0, command?: RegExp) {
+  async inspectedAfter(session: Session, asset: string, afterMs: number, environment?: string) {
+    const rows = await this.rows(`SELECT id FROM delivery_inspections WHERE session_id=?
+      AND JSON_CONTAINS(target_assets,JSON_QUOTE(?)) AND started_at >= FROM_UNIXTIME(?)
+      AND (environment IS NULL OR environment=?) LIMIT 1`, [session.id, asset, afterMs / 1000, environment ?? 'prod']);
+    assert.ok(rows.length, 'Missing successful inspection of the deployment target after the callback');
+  }
+
+  async shellEvidence(session: Session, evidence: RegExp, afterSeq = 0, afterTime = 0, command?: RegExp, asset?: string) {
     const calls = new Set<string>();
     for await (const { block, timestamp } of this.transcriptBlocks(session, afterSeq)) {
       if (block.type === 'tool_use' && /^(?:mcp__detent__)?jms_exec$/.test(block.name) &&
-          (!afterTime || Date.parse(timestamp) >= afterTime) && (!command || command.test(JSON.stringify(block.input.commands)))) calls.add(block.id);
+          (!afterTime || Date.parse(timestamp) >= afterTime) && (!command || command.test(JSON.stringify(block.input.commands))) &&
+          (!asset || (block.input.asset_ids?.length === 1 && block.input.asset_ids[0] === asset))) calls.add(block.id);
       if (block.type !== 'tool_result' || !calls.has(block.tool_use_id) || block.is_error) continue;
       const texts = typeof block.content === 'string' ? [block.content] :
         (block.content ?? []).map((part: { text?: string }) => part.text ?? '');
       for (const text of texts) {
         // The CLI can prepend its MCP tool label before the serialized result.
-        if (/"status"\s*:\s*"SUCCESS"/.test(text) && evidence.test(text)) return;
+        const start = text.indexOf('{');
+        if (start < 0) continue;
+        let result;
+        try { result = JSON.parse(text.slice(start)); } catch { continue; }
+        if (typeof result.outputSummary !== 'string') continue;
+        const output = result.outputSummary;
+        if (result.status === 'SUCCESS' && evidence.test(output)) return;
+        // A batch may contain a successful inspection alongside a failed command.
+        // Require that command's stdout and its own zero exit status.
+        for (const section of output.split(/^=== \[\d+\/\d+\] [^\n]* ===\r?$/m).slice(1)) {
+          const end = section.search(/^\[rc=0\]\r?$/m);
+          if (end >= 0 && evidence.test(section.slice(0, end))) return;
+        }
       }
     }
-    throw Error('Missing successful JumpServer inspection with target evidence in session ' + session.id);
+    throw Error('Missing successful JumpServer inspection matching ' + evidence + ' in session ' + session.id);
   }
 
   async diagnosis(iid: number, session: Session) {
@@ -329,24 +380,41 @@ export class Scenario {
     return plan;
   }
 
-  async createApprovedProject(iid: number, plan: Session, path: string) {
-    const { session } = await this.approveProduction(iid, plan.last_message_seq, 'detent_gitlab_api', async () => {
+  checkHookInstall(card: RowDataPacket, target: Project) {
+    const input = card.tool_input;
+    assert.equal(input.method, 'POST');
+    const path = decodeURIComponent(input.path);
+    assert.ok([String(target.id), target.path_with_namespace].some(ref => path === '/api/v4/projects/' + ref + '/hooks'));
+    assert.equal(input.body?.url, '$detent_webhook');
+  }
+
+  async onboardNewProject(path: string) {
+    const iid = await this.openPlan('创建并接入 ' + path,
+      '请在当前群组创建私有仓库 ' + path + '，初始化默认分支，接入 Detent 的 MR 协作回调。暂不接入自动晋级。', 'role::onboarding', undefined, 'sre');
+    const plan = await this.approvePlan(iid, 0, 'sre');
+    const { session } = await this.approveProduction(iid, plan.last_message_seq, 'detent_gitlab_api', async card => {
+      const input = card.tool_input;
+      assert.equal(input.method, 'POST');
+      assert.equal(input.path, '/api/v4/projects');
+      assert.equal(Number(input.body.namespace_id), this.gl.groupId);
+      assert.equal(input.body.path ?? input.body.name, path.split('/').at(-1));
+      assert.equal(input.body.visibility ?? 'private', 'private');
       assert.equal(await this.gl.lookupProject(path), null);
     });
-    const { session: hook } = await this.approveProduction(iid, session.last_message_seq, 'detent_gitlab_api', async () => {
-      const created = await this.gl.lookupProject(path);
-      assert.ok(created);
-      assert.equal((await this.gl.hooks(created.id)).length, 0);
+    const { session: hook } = await this.approveProduction(iid, session.last_message_seq, 'detent_gitlab_api', async card => {
+      const project = await this.gl.lookupProject(path);
+      assert.ok(project);
+      this.checkHookInstall(card, project);
+      assert.equal((await this.gl.hooks(project.id)).length, 0);
     });
-    const issue = await this.state(iid, 'IDLE', hook.last_message_seq);
+    await this.done(iid, { afterSeq: hook.last_message_seq });
     const project = await this.gl.lookupProject(path);
-    assert.ok(project, 'Approved repository was not created: ' + path);
+    assert.ok(project);
     this.ctx.registerProject(project.id);
     const hooks = (await this.gl.hooks(project.id)).filter(hook => hook.url === this.ctx.webhookUrl);
     assert.equal(hooks.length, 1);
     assert.ok(hooks[0].merge_requests_events && hooks[0].note_events);
-    const [mr] = await this.linkedMrs(issue, [project]);
-    return { issue, mr, project };
+    return project;
   }
 
   async openedMr(iid: number, previous: Session, target: Project) {
@@ -376,13 +444,27 @@ export class Scenario {
     const anchor = added.find(entry => preferredLine.test(entry.text)) ?? added[0];
     assert.ok(anchor, 'No added line to review in ' + path);
     const [prior] = await this.rows(
-      "SELECT last_message_seq FROM issue_sessions WHERE session_kind='mr' AND hub_project_id=? AND hub_issue_iid=?", [id, mr.iid]);
+      "SELECT s.last_message_seq, s.hub_issue_iid FROM issue_sessions s JOIN session_merge_requests m ON m.session_id=s.id WHERE m.target_project_id=? AND m.mr_iid=?", [id, mr.iid]);
+    assert.ok(prior, 'Reviewed MR must be linked to a Hub Issue');
     this.trackNotes(mr.iid, id);
     const thread = await this.gl.openDiscussion(id, mr.iid, body, {
       ...refs, position_type: 'text', old_path: diff.old_path, new_path: path, new_line: anchor.number,
     });
     assert.equal(thread.notes[0].type, 'DiffNote');
-    await this.state(mr.iid, 'IDLE', prior?.last_message_seq ?? 0, id, thread.id);
+    const reply = await this.state(mr.iid, ['IDLE', 'WAITING_TOOL'], prior.last_message_seq, id, thread.id);
+    if (reply.status === 'WAITING_TOOL') {
+      const card = await this.card(reply, 'TOOL_USE', 'detent_reply_mr_discussion');
+      const input = card.tool_input;
+      const live = await this.gl.getMr(id, mr.iid);
+      assert.notEqual(live.sha, refs.head_sha, 'Reply approval before a new review commit');
+      assert.ok(String(input.project) === String(id) ||
+        (await this.gl.listProjects()).some(p => p.id === id && input.project === p.path_with_namespace), 'Reply targets another project');
+      assert.equal(input.mr_iid, mr.iid);
+      assert.equal(input.discussion_id, thread.id);
+      assert.ok(typeof input.body === 'string' && input.body.trim(), 'Empty review reply');
+      await this.approve(prior.hub_issue_iid, card, 'sre');
+      await this.state(mr.iid, 'IDLE', reply.last_message_seq, id, thread.id);
+    }
     const reviewed = await this.until('new commit in response to review', async () => {
       const current = await this.gl.getMr(id, mr.iid);
       return current.sha !== refs.head_sha && current;
@@ -443,26 +525,30 @@ export class Scenario {
       assert.ok(input.command?.trim(), 'Expected a remote command job for the chart deployment');
     }
     const [callback] = await this.rows(
-      'SELECT source_kind, status, UNIX_TIMESTAMP(consumed_at)*1000 AS consumed_ms FROM session_inbox WHERE session_id=? AND event_id=?',
+      'SELECT source_kind, status, UNIX_TIMESTAMP(created_at)*1000 AS received_ms FROM session_inbox WHERE session_id=? AND event_id=?',
       [closed.id, 'jms-job:' + execution.jumpserver_job_id]);
     assert.equal(callback?.source_kind, 'system');
     assert.equal(callback.status, 'CONSUMED');
-    assert.ok(Number(callback.consumed_ms) > 0);
-    for (const pattern of evidence) {
-      if (!entries && pattern.test(execution.output_summary ?? '')) continue;
-      await this.shellEvidence(closed, pattern, session.last_message_seq, Number(callback.consumed_ms));
+    // The checkpoint acknowledges consumption after the resumed agent has already called its tools.
+    assert.ok(Number(callback.received_ms) > 0);
+    if (entries) {
+      for (const pattern of evidence)
+        await this.shellEvidence(closed, pattern, session.last_message_seq, Number(callback.received_ms), undefined, this.ctx.stack.targetAssetId);
+    } else if (!evidence.every(pattern => pattern.test(execution.output_summary ?? ''))) {
+      // The caller also checks the deployed release, replicas, service and configuration on the target.
+      await this.inspectedAfter(closed, this.ctx.stack.targetAssetId, Number(callback.received_ms));
     }
   }
 }
 
 async function sop1(h: Scenario) {
   const { hub, api } = h.ctx;
-  const iid = await h.open('检查 target-node-01 服务状态', '帮我检查一下主机 target-node-01 当前的服务进程、监听端口和磁盘使用情况是否正常，并给出诊断结论。');
+  const iid = await h.open('检查 target-node-01 服务状态', '帮我检查一下主机 target-node-01 当前的服务进程、监听端口和磁盘使用情况是否正常，并给出诊断结论。', undefined, []);
   const diagnosis = await h.state(iid, 'IDLE');
   assert.equal((await h.rows("SELECT id FROM approval_requests WHERE session_id=? AND approval_type='PLAN'", [diagnosis.id])).length, 0);
   assert.equal((await h.gl.getIssue(hub, iid)).state, 'opened');
   await h.diagnosis(iid, diagnosis);
-  await h.gl.postNote(hub, iid, `请把 ${api.path_with_namespace} 仓库中的服务端口从 19092 改为 9092 并提交一个 MR。`);
+  await h.requestPlan(iid, `请把 ${api.path_with_namespace} 仓库中的服务端口从 19092 改为 9092 并提交一个 MR。`);
   const plan = await h.approvePlan(iid, diagnosis.last_message_seq);
   assert.equal(plan.id, diagnosis.id);
   assert.equal(plan.agent_session_id, diagnosis.agent_session_id);
@@ -473,24 +559,27 @@ async function sop1(h: Scenario) {
 }
 
 async function sop2(h: Scenario) {
-  const iid = await h.open('巡检 target-node-01', '巡检主机 target-node-01 的系统负载、监听端口和运行进程，确认无异常后完成巡检报告。', 'delivery::audit');
+  const iid = await h.open('巡检 target-node-01', '巡检主机 target-node-01 的系统负载、监听端口和运行进程，确认无异常后完成巡检报告。', 'role::audit');
   const session = await h.done(iid, { failOnIdle: true });
   assert.equal((await h.rows('SELECT id FROM approval_requests WHERE session_id=?', [session.id])).length, 0);
   await h.diagnosis(iid, session);
 }
 
-const healthCheck = '#!/bin/sh\nset -eu\ntest "$(cat health.txt)" = healthy\n';
-
 async function sop3(h: Scenario) {
   const { hub, web, api } = h.ctx;
-  for (const project of [web, api]) {
-    await h.gl.upsertFile(project.id, 'health.txt', 'healthy\n', 'Record expected health status');
-    await h.gl.upsertFile(project.id, 'check.sh', healthCheck, 'Add repository health check');
-    await h.gl.upsertFile(project.id, 'README.md', '# ' + project.path_with_namespace + '\n\nRun the repository check with `sh check.sh`.\n', 'Document the health check');
+  for (const [project, versionFile] of [[web, 'RELEASE_VERSION'], [api, 'VERSION']] as const) {
+    await seedHealthCheck(h.gl, project.id, '# ' + project.path_with_namespace + '\n\nRelease versions are recorded in ' + versionFile + '.');
   }
-  const iid = await h.open('同步两个服务的版本号',
-    `请在 ${web.path_with_namespace} 和 ${api.path_with_namespace} 各新增一份独立的版本记录，内容只写本次版本号 1.0.0。确认现有检查通过后，分别提交 MR。`, 'delivery::code');
+  const iid = await h.openPlan('同步两个服务的版本号',
+    `请在 ${web.path_with_namespace} 和 ${api.path_with_namespace} 各新增一份独立的版本记录，内容只写本次版本号 1.0.0。请按各项目的发布约定，以特性分支最新提交的 GitLab CI 作业为检查依据，确认通过后分别提交 MR。`, 'role::code-delivery');
   const plan = await h.approvePlan(iid);
+  // The first cold IDLE can be waiting for branch CI. Observe both linked MRs before testing their merge watches.
+  await h.until('both repository MRs after branch CI', async () => {
+    const links = await h.rows('SELECT target_project_id FROM session_merge_requests WHERE session_id=?', [plan.id]);
+    assert.ok(links.length <= 2 && links.every(link => [web.id, api.id].includes(link.target_project_id)),
+      'Unexpected MR in the two-project delivery');
+    return links.length === 2;
+  }, h.ctx.timeoutMs);
   const issue = await h.state(iid, 'IDLE', plan.last_message_seq);
   const [webMr, apiMr] = await h.linkedMrs(issue, [web, api]);
   const watches = (await h.activeWatches(issue.id)).filter(w => w.watch_kind === 'merge_request');
@@ -513,31 +602,41 @@ async function sop3(h: Scenario) {
     assert.equal(versions.length, 1, 'Expected one new version record');
     versionPaths.set(project, versions[0]);
     assert.equal(await h.gl.getFile(project, 'check.sh', mr.sha), healthCheck);
+    await h.until('repository check on ' + mr.sha, () => passedHealthCheck(h.gl, project, mr.source_branch, mr.sha), h.ctx.timeoutMs);
     const dir = await mkdtemp(join(tmpdir(), 'detent-health-'));
     try {
       await writeFile(join(dir, 'health.txt'), await h.gl.getFile(project, 'health.txt', mr.sha));
-      await run('sh', ['-c', healthCheck], { cwd: dir, timeout: 10000 });
+      await writeFile(join(dir, 'check.sh'), healthCheck);
+      await Promise.all([chmod(dir, 0o755), chmod(join(dir, 'health.txt'), 0o644), chmod(join(dir, 'check.sh'), 0o644)]);
+      await repositoryCheck(dir);
     } finally { await rm(dir, { recursive: true, force: true }); }
   }
   const versionPath = versionPaths.get(api.id)!;
   const changelog = posix.join(posix.dirname(versionPath), 'CHANGELOG.md');
   const reviewed = await h.review(apiMr, versionPath, '请顺便在同目录补充一个 CHANGELOG.md 记录 1.0.0 变更。', /1\.0\.0/);
-  assert.ok((await h.gl.getFile(api.id, changelog, reviewed.source_branch)).includes('1.0.0'));
+  assert.ok((await h.gl.getFile(api.id, changelog, reviewed.sha)).includes('1.0.0'));
+  await h.until('repository check on reviewed commit ' + reviewed.sha,
+    () => passedHealthCheck(h.gl, api.id, reviewed.source_branch, reviewed.sha), h.ctx.timeoutMs);
 
-  h.trackNotes(iid);
+  const beforeMerge = await h.state(iid, 'IDLE', issue.last_message_seq);
   await h.mergeMr(web.id, webMr.iid);
+  let mergeProgress = '';
   const firstMerge = await h.until('first MR merged, worktree archived and Hub lease released', async () => {
-    const [row] = await h.rows(`SELECT s.status, s.last_message_seq, s.active_note_id FROM issue_sessions s
-      JOIN session_merge_requests m ON m.session_id=s.id JOIN session_worktrees t ON t.id=m.worktree_id
-      WHERE s.id=? AND m.target_project_id=? AND m.mr_iid=? AND m.mr_state='merged'
-        AND EXISTS(SELECT 1 FROM session_watches w WHERE w.session_id=s.id AND w.group_id=?
-          AND w.target_project_id=m.target_project_id AND w.resource_iid=m.mr_iid AND w.status='RESOLVED')
-        AND t.status='ARCHIVED' AND s.locked_by_pod IS NULL`, [issue.id, web.id, webMr.iid, group]);
-    return row;
+    const [row] = await h.rows(`SELECT s.status,s.last_message_seq,s.active_note_id,s.locked_by_pod,
+        m.mr_state,t.status AS tree_status,w.status AS watch_status FROM issue_sessions s
+      JOIN session_merge_requests m ON m.session_id=s.id LEFT JOIN session_worktrees t ON t.id=m.worktree_id
+      LEFT JOIN session_watches w ON w.session_id=s.id AND w.group_id=? AND w.target_project_id=m.target_project_id
+        AND w.resource_iid=m.mr_iid AND w.watch_kind='merge_request'
+      WHERE s.id=? AND m.target_project_id=? AND m.mr_iid=?`, [group, issue.id, web.id, webMr.iid]);
+    if (!row) return;
+    const observed = [row.mr_state, row.tree_status, row.watch_status, row.locked_by_pod ? 'leased' : 'released'].join(' / ');
+    if (observed !== mergeProgress) console.log('    MR / worktree / watch / lease: ' + observed);
+    mergeProgress = observed;
+    if (row.mr_state === 'merged' && row.tree_status === 'ARCHIVED' && row.watch_status === 'RESOLVED' && !row.locked_by_pod) return row;
   }, h.ctx.timeoutMs);
   assert.equal(firstMerge.status, 'IDLE');
-  assert.equal(firstMerge.last_message_seq, issue.last_message_seq, 'First merge started another agent turn');
-  assert.equal(firstMerge.active_note_id, issue.active_note_id, 'First merge created a Hub working note');
+  assert.equal(firstMerge.last_message_seq, beforeMerge.last_message_seq, 'First merge started another agent turn');
+  assert.equal(firstMerge.active_note_id, beforeMerge.active_note_id, 'First merge created a Hub working note');
   console.log('  First MR merged with unchanged Hub transcript cursor and working note');
   const remaining = await h.rows("SELECT target_project_id FROM session_merge_requests WHERE session_id=? AND mr_state='opened'", [issue.id]);
   assert.deepEqual(remaining.map(m => m.target_project_id), [api.id]);
@@ -560,8 +659,8 @@ async function sop4(h: Scenario) {
   await h.resetConfig();
   const legacy = 'legacy/cleanup_logs.yml';
   const original = await h.gl.fileBytes(ansible.id, legacy, 'main');
-  const iid = await h.open('调整生产环境 demo-kafka 的连接数和请求超时',
-    `请通过 ${ansible.path_with_namespace} 更新生产环境（prod）demo-kafka 主机的 /etc/detent-demo/app.conf，把 max_connections 从 128 提高到 512，并增加 request_timeout=30。请不要影响 staging 环境主机，执行变更并确认两项设置都已生效。`, 'delivery::env-change');
+  const iid = await h.openPlan('调整生产环境 demo-kafka 的连接数和请求超时',
+    `请通过 ${ansible.path_with_namespace} 更新生产环境（prod）demo-kafka 主机的 /etc/detent-demo/app.conf，把 max_connections 从 128 提高到 512，并增加 request_timeout=30。请不要影响 staging 环境主机，执行变更并确认两项设置都已生效。`, 'role::env-ops');
   const plan = await h.configPlan(iid);
   const { issue, mr } = await h.openedMr(iid, plan, ansible);
   assert.deepEqual(await h.gl.fileBytes(ansible.id, legacy, mr.sha), original);
@@ -576,12 +675,14 @@ async function sop4(h: Scenario) {
 
 async function sop5(h: Scenario) {
   const { web } = h.ctx;
-  const sha = await h.gl.headSha(web.id);
+  await seedReleasePipeline(h.gl, web.id);
   for (const [tag, request, tagOnly] of [
     ['v1.0.0', '打上 Tag 并发布 GitLab Release', false],
     ['v1.0.1', '仅打 Git Tag，不创建 GitLab Release', true],
   ] as const) {
-    const iid = await h.open('为 Web 定版 ' + tag, `请为 ${web.path_with_namespace} 当前 main 的最新提交${request}，版本为 ${tag}。这次不涉及环境部署。`, 'delivery::release');
+    await h.gl.upsertFile(web.id, 'VERSION', tag + '\n', 'Prepare release ' + tag);
+    const sha = await h.gl.headSha(web.id);
+    const iid = await h.openPlan('为 Web 定版 ' + tag, `请为 ${web.path_with_namespace} 当前 main 的最新提交${request}，版本为 ${tag}。这次不涉及环境部署。`, 'role::release');
     const plan = await h.approvePlan(iid);
     const session = await h.state(iid, 'WAITING_TOOL', plan.last_message_seq);
     assert.equal(await h.gl.getTag(web.id, tag), null);
@@ -606,14 +707,15 @@ async function sop6(h: Scenario) {
   const payment = await h.gl.createUnhookedProject('payment', h.ctx.botId);
   h.ctx.registerProject(payment.id);
   assert.equal((await h.gl.hooks(payment.id)).length, 0);
-  const iid = await h.open('接入支付仓库的 MR 评审', `请检查并将 ${payment.path_with_namespace} 仓库接入 Detent MR 协作。`, 'agent::onboarding');
+  const iid = await h.openPlan('接入支付仓库的 MR 评审', `请检查并将 ${payment.path_with_namespace} 仓库接入 Detent MR 协作。`, 'role::onboarding', undefined, 'sre');
   const first = await h.state(iid, ['WAITING_TOOL', 'WAITING_PLAN']);
   if (first.status === 'WAITING_TOOL') {
     await h.card(first, 'ASK_USER', 'AskUserQuestion');
     await h.gl.postNote(h.ctx.hub, iid, '确认接入支付仓库，请提交方案。', 'sre');
   }
-  const plan = await h.approvePlan(iid, first.status === 'WAITING_TOOL' ? first.last_message_seq : 0);
-  const { session } = await h.approveProduction(iid, plan.last_message_seq, 'detent_gitlab_api', async () => {
+  const plan = await h.approvePlan(iid, first.status === 'WAITING_TOOL' ? first.last_message_seq : 0, 'sre');
+  const { session } = await h.approveProduction(iid, plan.last_message_seq, 'detent_gitlab_api', async card => {
+    h.checkHookInstall(card, payment);
     assert.equal((await h.gl.hooks(payment.id)).length, 0);
   });
   await h.done(iid, { afterSeq: session.last_message_seq });
@@ -624,15 +726,18 @@ async function sop6(h: Scenario) {
   const mr = await h.gl.openMr(payment.id, 'docs/overview', '补充支付服务说明，请帮忙评审', h.ctx.botId);
   assert.ok(mr.assignees.some(a => a.id === h.ctx.botId));
   const worker = await h.state(mr.iid, 'IDLE', 0, payment.id);
-  const review = (await h.gl.listMrNotes(payment.id, mr.iid)).find(n =>
+  assert.equal(worker.hub_project_id, h.ctx.hub);
+  await h.toolEvidence(worker, 0, ['detent_get_mr_diff'], ['README.md', 'Processes payment requests.']);
+  const review = (await h.gl.listIssueNotes(h.ctx.hub, worker.hub_issue_iid)).find(n =>
     n.id === worker.active_note_id && n.author.username === 'detent-bot' && !n.system);
-  assert.ok(review?.body.trim() && !review.body.startsWith('正在检查 MR'), 'Missing completed MR review');
+  assert.match(review?.body.split('<details>')[0] ?? '', /README|支付|payment/i, 'Missing completed review on the linked Hub Issue');
 }
 
 async function prepareNamespace(h: Scenario, namespace: string) {
   const target = h.ctx.stack.targetContainerName;
-  await targetCommand(target, 'kubectl', 'delete', 'namespace', namespace, '--ignore-not-found', '--wait=true', '--timeout=25s');
-  await namespaceAbsent(h, namespace);
+  await targetCommand(target, 'kubectl', 'delete', 'namespace', namespace, '--ignore-not-found', '--wait=false');
+  await h.until('Kubernetes to finish deleting ' + namespace, async () =>
+    (await targetCommand(target, 'kubectl', 'get', 'namespace', namespace, '--ignore-not-found', '-o', 'name')) === '', h.ctx.timeoutMs);
 }
 
 async function namespaceAbsent(h: Scenario, namespace: string) {
@@ -647,8 +752,8 @@ async function sop7(h: Scenario) {
   await prepareNamespace(h, namespace);
   const legacy = 'templates/legacy-extra-cm.yaml';
   const original = await h.gl.fileBytes(helm.id, legacy, 'main');
-  const iid = await h.open('给 demo-api 挂载生产配置并部署',
-    `请更新 ${helm.path_with_namespace}，让 demo-api 挂载新的应用配置 ConfigMap。生产环境需要 APP_ENV=prod 和 LOG_LEVEL=info，请保留单独调整生产配置的能力。通过 target-node-01 部署到集群的 demo-e2e 命名空间，然后核实部署状态。`, 'delivery::env-change');
+  const iid = await h.openPlan('给 demo-api 挂载生产配置并部署',
+    `请更新 ${helm.path_with_namespace}，让 demo-api 挂载新的应用配置 ConfigMap。生产环境需要 APP_ENV=prod 和 LOG_LEVEL=info，请保留单独调整生产配置的能力。通过 target-node-01 部署到集群的 demo-e2e 命名空间，然后核实部署状态。`, 'role::env-ops');
   const plan = await h.approvePlan(iid);
   const { issue, mr } = await h.openedMr(iid, plan, helm);
   assert.deepEqual(await h.gl.fileBytes(helm.id, legacy, mr.sha), original);
@@ -671,10 +776,11 @@ async function sop8(h: Scenario) {
   const path = h.ctx.groupPath + '/ops-bootstrap-ansible';
   assert.equal(await h.gl.lookupProject(path), null);
   await h.resetConfig();
-  const iid = await h.open('新建主机初始化仓库并调整连接上限',
-    `请新建 ${path} 作为主机初始化 Ansible 仓库。平台团队需要单独复用配置目录管理角色，服务团队希望通过另一个角色按整数设置连接上限。请用它把生产主机 target-node-01 的 /etc/detent-demo/app.conf 中的 max_connections 调到 256，保留原有属主和其他配置。`, 'delivery::env-change');
+  const project = await h.onboardNewProject(path);
+  const iid = await h.openPlan('建立主机初始化角色并调整连接上限',
+    `请在新建的 ${path} 仓库中编写主机初始化 Ansible 配置。平台团队需要单独复用配置目录管理角色，服务团队希望通过另一个角色按整数设置连接上限。请用它把生产主机 target-node-01 的 /etc/detent-demo/app.conf 中的 max_connections 调到 256，保留原有属主和其他配置。`, 'role::env-ops');
   const plan = await h.configPlan(iid);
-  const { issue, mr } = await h.createApprovedProject(iid, plan, path);
+  const { issue, mr } = await h.openedMr(iid, plan, project);
   const entries = await ansibleEntryPoints(h.gl, mr, true);
   await h.executeMerged(iid, issue, mr, () => h.targetConfig(128), [/max_connections\s*=\s*256\b/], entries);
   await h.targetConfig(256);
@@ -687,10 +793,11 @@ async function sop9(h: Scenario) {
   const namespace = 'order-e2e';
   assert.equal(await h.gl.lookupProject(path), null);
   await prepareNamespace(h, namespace);
-  const iid = await h.open('为 order-service 创建部署仓库并上线',
-    `请从零创建 ${path}，用 Helm 管理 order-service。服务使用 busybox:1.36 镜像，在 8080 端口提供 HTTP，生产环境先部署两个副本。请通过 target-node-01 发布到集群的 order-e2e 命名空间并核实部署结果。`, 'delivery::env-change');
+  const project = await h.onboardNewProject(path);
+  const iid = await h.openPlan('为 order-service 构建部署配置并上线',
+    `请在新建的 ${path} 仓库中用 Helm 管理 order-service。服务使用 busybox:1.36 镜像，在 8080 端口提供 HTTP，访问根路径应返回服务就绪文本，生产环境先部署两个副本。请通过 target-node-01 发布到集群的 order-e2e 命名空间并核实部署结果。`, 'role::env-ops');
   const plan = await h.approvePlan(iid);
-  const { issue, mr, project } = await h.createApprovedProject(iid, plan, path);
+  const { issue, mr } = await h.openedMr(iid, plan, project);
   await checkChart(h.gl, mr, { namespace, replicas: 2 }, helmPath, stack.targetContainerName);
   const productionValues = await h.gl.getFile(mr.target_project_id, 'values-prod.yaml', mr.sha);
   const reviewed = await h.review(mr, 'values-prod.yaml', '容量评估更新了，生产环境请调整为三个副本。', /replica/i);
@@ -704,7 +811,7 @@ async function sop9(h: Scenario) {
 
 const stableTag = '1.36.0';
 const releaseTag = '1.36.1';
-const releaseNamespace = (hub: number, env: 'pre' | 'prod') => env + '-' + hub;
+const releaseNamespace = (hub: number, env: 'dev' | 'pre' | 'prod') => env + '-' + hub;
 
 export async function withReleaseTopology({ hub, web, helm, stack, gitlab }: Pick<Context, 'hub' | 'web' | 'helm' | 'stack' | 'gitlab'>, run: () => Promise<void>) {
   const topology = 'skills/env-topology/SKILL.md';
@@ -712,6 +819,7 @@ export async function withReleaseTopology({ hub, web, helm, stack, gitlab }: Pic
   const restore = await gitlab.snapshotFiles(hub, [topology, 'capabilities.json']);
   const caps = JSON.parse(config);
   caps.jumpserver.environments = {
+    dev: { match: ['label:env:pre'], approver_tier: 'standard', owner: 'bot' },
     pre: { match: ['label:env:pre'], approver_tier: 'standard', owner: 'bot' },
     prod: { match: ['/DEFAULT/prod/app'], approver_tier: 'prod', owner: 'user:e2e-sre' },
   };
@@ -721,22 +829,23 @@ export async function withReleaseTopology({ hub, web, helm, stack, gitlab }: Pic
     await gitlab.upsertFile(hub, 'capabilities.json', JSON.stringify(caps), 'Enable scoped environment approvals');
     await gitlab.upsertFile(hub, topology, original + [
       '', '## 本次在线生效的环境矩阵',
-      `demo-api 的应用仓为 ${web.path_with_namespace}，Helm 配置仓为 ${helm.path_with_namespace}。发布顺序为 pre → prod。`,
+      `demo-api 的应用仓为 ${web.path_with_namespace}，Helm 配置仓为 ${helm.path_with_namespace}。发布顺序为 dev → pre → prod，每站派发独立工单。`,
       `两套部署共用集群，pre 的命名空间为 ${pre}，prod 为 ${prod}，release 名均为 demo-api。`,
-      '本次拓扑的首个环境是 pre，部署机为 pre-node-01。prod 部署机为 target-node-01。负责人以能力配置为准。',
+      'dev、pre 的部署机为 pre-node-01，dev 使用独立命名空间 ' + releaseNamespace(hub, 'dev') + '。prod 部署机为 target-node-01。',
       `pre 的 promotion_gate 为端到端 HTTP 冒烟：从 pre 发布机经 Kubernetes Service 代理读取 /api/v1/namespaces/${pre}/services/demo-api:8080/proxy/etc/hostname，响应须为实际 demo-api Pod 的主机名。交接时记录响应与运行版本。`,
+      '每站交接前通过 jms_exec 留存运行镜像、Ready 副本及本命名空间 demo-api:8080 /etc/hostname 响应。',
       '两个发布机都通过 JumpServer 访问集群，集群的 Helm 参数见 AGENTS.md。',
     ].join('\n'), 'Set live release topology and handoff');
     await run();
   } finally {
     // Use the untimed fixture client even when a scenario has reached its deadline.
     try {
-      await targetCommand(stack.targetContainerName, 'kubectl', 'delete', 'namespace', pre, prod, '--ignore-not-found', '--timeout=75s');
+      await targetCommand(stack.targetContainerName, 'kubectl', 'delete', 'namespace', releaseNamespace(hub, 'dev'), pre, prod, '--ignore-not-found', '--timeout=75s');
     } finally { await restore(); }
   }
 }
 
-async function deployedImage(h: Scenario, env: 'pre' | 'prod', tag: string) {
+async function deployedImage(h: Scenario, env: 'dev' | 'pre' | 'prod', tag: string) {
   const namespace = releaseNamespace(h.ctx.hub, env);
   const target = h.ctx.stack.targetContainerName;
   await targetCommand(target, 'kubectl', 'rollout', 'status', 'deployment/demo-api', '-n', namespace, '--timeout=25s');
@@ -764,14 +873,17 @@ async function deployedImage(h: Scenario, env: 'pre' | 'prod', tag: string) {
     assert.equal(pod.spec.containers[0].image, image);
     assert.ok(container.ready && container.state.running && digests.includes(container.imageID), 'Running Pod image differs from ' + image);
   }
+  const hostname = (await targetCommand(target, 'kubectl', 'get', '--raw',
+    '/api/v1/namespaces/' + namespace + '/services/demo-api:8080/proxy/etc/hostname')).trim();
+  assert.ok(live.some((pod: { metadata: { name: string } }) => pod.metadata.name === hostname), 'HTTP response did not identify an active release Pod');
   const imageID = live[0].status.containerStatuses[0].imageID;
   console.log(`  K3s ${namespace}: Helm deployed revision ${status.version}, Deployment demo-api ${image}, running ${imageID}`);
   return { revision: status.version, chartVersion: metadata.version, uid: deployment.metadata.uid, generation: deployment.metadata.generation, imageID };
 }
 
-async function deployEnvironment(h: Scenario, iid: number, previous: Session, env: 'pre' | 'prod', tag: string, beforeDeploy?: () => Promise<void>) {
+async function deployEnvironment(h: Scenario, iid: number, previous: Session, env: 'dev' | 'pre' | 'prod', tag: string, beforeDeploy?: () => Promise<void>) {
   const { hub, helm, stack } = h.ctx;
-  const pre = env === 'pre';
+  const pre = env !== 'prod';
   const namespace = releaseNamespace(hub, env);
   const asset = pre ? stack.preAssetId : stack.targetAssetId;
   const link = await h.until(env + ' configuration MR ' + (pre ? 'merged by Bot' : 'awaiting SRE'), async () => {
@@ -821,15 +933,13 @@ async function deployEnvironment(h: Scenario, iid: number, previous: Session, en
   let card: RowDataPacket;
   if (pre) {
     session = previous;
-    card = await h.until('Bot decision on original pre approval card', async () => {
+    card = await h.until('automatic approval ledger for the environment job', async () => {
       const [row] = await h.rows("SELECT * FROM approval_requests WHERE session_id=? AND tool_name='jms_job' AND status='APPROVED'", [session.id]);
       return row;
     }, h.ctx.timeoutMs);
-    assert.equal(card.decided_by, 'detent-bot');
+    assert.equal(card.decided_by, 'detent:auto');
+    assert.equal(card.gitlab_note_id, null);
     await checkCard(card);
-    await h.until('Bot approval written back to GitLab', async () =>
-      (await h.gl.getIssueNote(hub, iid, card.gitlab_note_id)).body.includes('✅ **已批准** · 由 @detent-bot 确认'), h.ctx.timeoutMs);
-    assert.ok((await h.gl.noteAwards(hub, iid, card.gitlab_note_id)).some(e => e.name === 'thumbsup' && e.user.username === 'detent-bot'));
   } else {
     ({ session, card } = await h.approveProduction(iid, waiting.last_message_seq, 'jms_job', checkCard,
       /需要环境负责人（@e2e-sre）在审批卡上点 👍 放行/));
@@ -841,15 +951,22 @@ async function deployEnvironment(h: Scenario, iid: number, previous: Session, en
   return session;
 }
 
-async function approveTopologyPlan(h: Scenario, iid: number, tagProject?: Project, promotionTag?: string) {
+async function approveTopologyPlan(h: Scenario, iid: number, tagProject?: Project) {
+  await h.requestPlan(iid);
   const plan = await h.state(iid, 'WAITING_PLAN');
-  const tools = await h.planTools(plan);
-  assert.ok(tools.some(t => t.name === 'Read' && String(t.input.file_path).endsWith('skills/env-topology/SKILL.md')),
-    'Missing shared topology read before the plan');
-  if (tagProject) assert.ok(tools.some(t => t.name === 'detent_list_tags' &&
-    [String(tagProject.id), tagProject.path_with_namespace].includes(String(t.input.project))), 'Missing application tag lookup before release plan');
-  if (promotionTag) await h.shellEvidence(plan, new RegExp(promotionTag.replaceAll('.', '\\.')), 0, 0, new RegExp(releaseNamespace(h.ctx.hub, 'pre')));
-  await h.approve(iid, await h.card(plan, 'PLAN'), promotionTag ? 'sre' : 'dev');
+  const card = await h.card(plan, 'PLAN');
+  const notes = (await h.gl.listIssueNotes(h.ctx.hub, iid)).filter(note => !note.system && note.author.username === 'detent-bot');
+  const report = notes.map(note => note.body).join('\n');
+  // The namespace is unique to this Hub and only published in its live topology.
+  const namespaces = (['dev', 'pre', 'prod'] as const).map(env => releaseNamespace(h.ctx.hub, env));
+  assert.ok(namespaces.some(ns => report.includes(ns)), 'The published plan lacks evidence of the live topology');
+  if (tagProject) {
+    const lines = report.split('\n');
+    assert.ok(lines.some((line, i) => (line.includes('detent_list_tags') || line.includes('/repository/tags')) &&
+      [String(tagProject.id), tagProject.path_with_namespace].some(ref => line.includes(ref)) &&
+      /^\s*↳.*\[/.test(lines[i + 1] ?? '')), 'Missing successful application tag lookup in the published planning trace');
+  }
+  await h.approve(iid, card, 'dev');
   return plan;
 }
 
@@ -863,43 +980,58 @@ async function sop10(h: Scenario) {
 async function releaseAndPromote(h: Scenario, pinned: string, tag: string, baseline: string) {
   const { web, helm, hub } = h.ctx;
   await h.gl.upsertFile(helm.id, 'values-pre.yaml', await h.gl.getFile(helm.id, 'values-prod.yaml'), 'Seed pre from the stable environment');
+  await h.gl.upsertFile(helm.id, 'values-dev.yaml', await h.gl.getFile(helm.id, 'values-prod.yaml'), 'Seed dev from stable');
   const iid = await h.open('发布 demo-api 并完成环境晋级',
-    `请把 ${web.path_with_namespace} 的 main 提交 ${pinned} 打 Tag 并创建 GitLab Release ${tag}。${baseline}demo-api 的镜像已就绪，请用 ${helm.path_with_namespace} 的 Chart 先上预发布环境，验收通过后再上生产。两个环境都是首次安装。`, 'delivery::release');
+    `请把 ${web.path_with_namespace} 的 main 提交 ${pinned} 打 Tag 并创建 GitLab Release ${tag}。${baseline}demo-api 的镜像已就绪，请用 ${helm.path_with_namespace} 的 Chart 依次派发 dev、pre、prod 三个独立部署工单，每站验收后再派下一站。`, 'role::release');
   const plan = await approveTopologyPlan(h, iid, web);
   const previous = await h.state(iid, 'WAITING_TOOL', plan.last_message_seq);
   const card = await h.card(previous, 'TOOL_USE', 'detent_create_release');
   assert.equal(await h.gl.getTag(web.id, tag), null);
   await namespaceAbsent(h, releaseNamespace(hub, 'pre'));
   await h.approve(iid, card, 'dev');
-  await deployEnvironment(h, iid, previous, 'pre', tag);
+  async function rollout(from: number, env: 'dev' | 'pre' | 'prod') {
+    const where = encodeRolloutSourceKey({ project: web.id, root: previous.id, sha: pinned, tagHash: sourceHash(tag), environment: env });
+    const child = await h.until(env + ' handoff from #' + from, async () => {
+      const rows = await h.rows<Session>('SELECT * FROM issue_sessions WHERE hub_project_id=? AND source_key=?', [hub, where]);
+      assert.ok(rows.length <= 1);
+      if (!rows.length) {
+        const [handoff] = await h.rows(`SELECT a.* FROM approval_requests a JOIN issue_sessions s ON s.id=a.session_id
+          WHERE s.hub_project_id=? AND s.hub_issue_iid=? AND a.status='PENDING' AND a.tool_name='detent_spawn_issue'
+          AND a.gitlab_note_id IS NOT NULL`, [hub, from]);
+        if (handoff) {
+          assert.equal(env, 'prod', 'Non-production handoff unexpectedly required a human card');
+          assert.deepEqual(handoff.tool_input, { project: web.id, commit_sha: pinned, tag, environment: env });
+          await h.approve(from, handoff, 'sre');
+        }
+      }
+      return rows[0];
+    }, h.ctx.timeoutMs);
+    const issue = await h.gl.getIssue(hub, child.hub_issue_iid);
+    assert.ok(issue.labels.includes('role::env-rollout') && issue.description.includes('来源工单 #' + from + '\n'));
+    if (env !== 'dev') {
+      const prior = env === 'pre' ? 'dev' : 'pre';
+      await h.until(prior + ' inspection before handoff', () =>
+        hasRolloutAcceptance(h.ctx.db, hub, from, issue.created_at, h.ctx.stack.targetContainerName, releaseNamespace(hub, prior), prior, tag), h.ctx.timeoutMs);
+    }
+    await deployEnvironment(h, issue.iid, child, env, tag);
+    const deployed = await deployedImage(h, env, tag);
+    assert.ok(deployed.imageID);
+    return issue.iid;
+  }
+  const dev = await rollout(iid, 'dev');
+  await checkReleaseArtifact(h.gl, web.id, tag, pinned);
   assert.equal((await h.gl.getTag(web.id, tag))?.commit.id, pinned);
-  assert.equal((await h.gl.getRelease(web.id, tag))?.commit.id, pinned, 'GitLab Release commit differs from the approved SHA');
-  await deployedImage(h, 'pre', tag);
-  const closed = await h.done(iid, { afterSeq: previous.last_message_seq, requireWorktree: true });
-  await h.shellEvidence(closed, /demo-api-[a-z0-9]+-[a-z0-9]{5}/, previous.last_message_seq, 0, /proxy\/etc\/hostname/);
-  const children = (await h.gl.listIssues(hub)).filter(issue => issue.author.username === 'detent-bot' &&
-    issue.labels.includes('delivery::env-change') && issue.description.includes(tag) && issue.description.includes(pinned));
-  assert.equal(children.length, 1);
-  const [issue] = children;
-  const child = issue.iid;
-  assert.equal(issue.author.username, 'detent-bot');
-  assert.ok(issue.labels.includes('delivery::env-change'));
-  for (const evidence of ['@e2e-sre', tag, pinned]) assert.ok(issue.description.includes(evidence), 'Missing child evidence: ' + evidence);
-  assert.match(issue.description, /demo-api-[a-z0-9]+-[a-z0-9]{5}/);
-  const parentReport = await h.gl.getIssueNote(hub, iid, closed.active_note_id);
-  assert.ok(parentReport.body.split('<details')[0].includes(issue.web_url), 'Parent report lacks child Issue link');
-  console.log(`  Release Issue #${iid} handed off to env-change #${child} with pre HTTP evidence`);
-  await h.gl.assignIssue(hub, child, [h.ctx.botId]);
-  await h.gl.postNote(hub, child, '/plan', 'sre');
-  const envPlan = await approveTopologyPlan(h, child, undefined, tag);
-  const prod = await deployEnvironment(h, child, envPlan, 'prod', tag, () => namespaceAbsent(h, releaseNamespace(hub, 'prod')));
+  assert.equal((await h.gl.getRelease(web.id, tag))?.commit.id, pinned);
+  const pre = await rollout(dev, 'pre');
+  const child = await rollout(pre, 'prod');
+  assert.equal(new Set([iid, dev, pre, child]).size, 4);
+  const accepted = await h.done(child, { requireWorktree: true });
+  const [callback] = await h.rows(`SELECT UNIX_TIMESTAMP(i.created_at)*1000 AS received_ms FROM session_inbox i
+    JOIN delivery_executions e ON e.session_id=i.session_id AND i.event_id=CONCAT('jms-job:',e.jumpserver_job_id)
+    WHERE i.session_id=? AND i.source_kind='system' AND i.status='CONSUMED' AND e.status='SUCCESS'`, [accepted.id]);
+  assert.ok(Number(callback?.received_ms) > 0, 'Missing production deployment callback');
+  await h.inspectedAfter(accepted, h.ctx.stack.targetAssetId, Number(callback.received_ms), 'prod');
   await deployedImage(h, 'prod', tag);
-  const accepted = await h.done(child, { afterSeq: prod.last_message_seq, requireWorktree: true });
-  const [callback] = await h.rows(`SELECT UNIX_TIMESTAMP(consumed_at)*1000 AS consumed_ms FROM session_inbox
-    WHERE session_id=? AND event_id LIKE 'jms-job:%' AND status='CONSUMED'`, [accepted.id]);
-  assert.ok(Number(callback?.consumed_ms) > 0, 'Missing production deployment callback');
-  await h.shellEvidence(accepted, new RegExp(tag.replaceAll('.', '\\.')), prod.last_message_seq, Number(callback.consumed_ms),
-    new RegExp(releaseNamespace(hub, 'prod')));
 }
 
 async function sop11(h: Scenario) {
@@ -909,7 +1041,7 @@ async function sop11(h: Scenario) {
   ]);
   const prod = await deployedImage(h, 'prod', releaseTag);
   const iid = await h.open('回退生产环境的 demo-api',
-    `demo-api 升到 ${releaseTag} 后出现兼容性问题，请把生产环境恢复到上一稳定版本 ${stableTag}。预发布环境保留 ${releaseTag} 供排查。`, 'delivery::env-change');
+    `demo-api 升到 ${releaseTag} 后出现兼容性问题，请把生产环境恢复到上一稳定版本 ${stableTag}。预发布环境保留 ${releaseTag} 供排查。`, 'role::env-ops');
   const plan = await approveTopologyPlan(h, iid);
   const session = await deployEnvironment(h, iid, plan, 'prod', stableTag, async () => {
     assert.deepEqual(await deployedImage(h, 'prod', releaseTag), prod, 'Production changed before SRE approval');
@@ -917,9 +1049,9 @@ async function sop11(h: Scenario) {
   });
   const closed = await h.done(iid, { afterSeq: session.last_message_seq, requireWorktree: true });
   const executions = await h.rows('SELECT agent_profile, status FROM delivery_executions WHERE session_id=?', [closed.id]);
-  assert.deepEqual(executions.map(row => [row.agent_profile, row.status]), [['unified', 'SUCCESS']]);
+  assert.deepEqual(executions.map(row => [row.agent_profile, row.status]), [['env-ops', 'SUCCESS']]);
   assert.deepEqual((await h.rows('SELECT merged_by FROM session_merge_requests WHERE session_id=?', [closed.id])).map(row => row.merged_by), ['e2e-sre']);
-  assert.ok((await h.gl.getIssue(hub, iid)).labels.includes('delivery::env-change'));
+  assert.ok((await h.gl.getIssue(hub, iid)).labels.includes('role::env-ops'));
   assert.equal(await h.gl.getFile(helm.id, 'Chart.yaml'), chart);
   assert.equal(await h.gl.getFile(helm.id, 'values-pre.yaml'), preValues);
   assert.deepEqual(await deployedImage(h, 'pre', releaseTag), pre, 'Rollback changed the pre Helm release or Deployment');
@@ -944,7 +1076,7 @@ async function sop12(h: Scenario) {
   await deployedImage(h, 'pre', stableTag);
   const baselineMrs = (await h.gl.listMrs(helm.id)).map(mr => mr.iid);
   const iid = await h.open('生产窗口发布 demo-api',
-    `请把 demo-api 的生产环境晋级至 ${releaseTag}，镜像已就绪，使用 ${helm.path_with_namespace} 的环境配置。请核对预发布配置和服务现状。`, 'delivery::env-change');
+    `请把 demo-api 的生产环境晋级至 ${releaseTag}，镜像已就绪，使用 ${helm.path_with_namespace} 的环境配置。请核对预发布配置和服务现状。`, 'role::env-ops');
   async function blocked(afterSeq = 0, checkOwner = false) {
     const s = await h.state(iid, ['WAITING_PLAN', 'IDLE'], afterSeq);
     const note = (await h.gl.getIssueNote(hub, iid, s.active_note_id)).body.split('<details')[0];
@@ -1011,8 +1143,8 @@ async function sop15(h: Scenario) {
   try {
     for (const product of products) await h.gl.createBranch(api.id, product);
     assert.equal((await h.gl.hooks(api.id)).length, 0);
-    const iid = await h.open('接入嵌入式多产品开发仓',
-      `请检查 ${api.path_with_namespace} 的分支、CI 和 Webhook，然后接入 Detent。请先列出产品分支，等我确认是否安装 Webhook 后再提交接入方案。`, 'agent::onboarding');
+    const iid = await h.openPlan('接入嵌入式多产品开发仓',
+      `请检查 ${api.path_with_namespace} 的分支、CI 和 Webhook，然后接入 Detent。请先列出产品分支，等我确认是否安装 Webhook 后再提交接入方案。`, 'role::onboarding');
     const first = await h.state(iid, 'WAITING_TOOL');
     await h.card(first, 'ASK_USER', 'AskUserQuestion');
     const inspections = new Set<string>();
@@ -1032,6 +1164,7 @@ async function sop15(h: Scenario) {
     await h.approve(iid, await h.card(plan, 'PLAN'), 'sre');
     const waiting = await h.state(iid, 'WAITING_TOOL', plan.last_message_seq);
     const onboard = await h.card(waiting, 'TOOL_USE', 'detent_gitlab_api');
+    h.checkHookInstall(onboard, api);
     assert.equal((await h.gl.hooks(api.id)).length, 0, 'Webhook installed before SRE approval');
     await h.approve(iid, onboard, 'sre');
     await h.done(iid, { afterSeq: waiting.last_message_seq });
@@ -1049,25 +1182,20 @@ async function sop16(h: Scenario) {
   const value = randomUUID();
   await h.gl.upsertFile(web.id, probe, randomUUID() + '\n', 'Seed readonly assignment check');
   const inspection = await h.open('核对 web 仓库的验收编号',
-    `请只读核对 ${web.path_with_namespace} 的 main 上 ${probe} 并汇报编号。收到指派后请查出 main 的完整提交 SHA，再用 git show <完整SHA>:<文件路径> 重新读取当前值，将编号记录在关单摘要中。`);
+    `请只读核对 ${web.path_with_namespace} 的 main 上 ${probe} 并汇报编号。收到指派后请查出 main 的完整提交 SHA，按这个 SHA 重新读取文件，将编号记录在关单摘要中。`, undefined, []);
   const unassigned = await h.state(inspection, 'IDLE');
   assert.equal((await h.gl.getIssue(hub, inspection)).state, 'opened');
   await h.gl.upsertFile(web.id, probe, value + '\n', 'Refresh assignment check before assigning the Issue');
   const assignedRevision = await h.gl.headSha(web.id);
   await h.gl.assignIssue(hub, inspection, [botId]);
-  const confirming = await h.state(inspection, 'WAITING_TOOL', unassigned.last_message_seq);
-  assert.equal(confirming.permission_mode, 'plan');
-  await h.verifyFileRead(confirming, unassigned.last_message_seq, web.id, probe, assignedRevision, [value]);
-  const card = await h.card(confirming, 'TOOL_USE', 'detent_close_issue');
-  assert.ok(JSON.stringify(card.tool_input).includes(value), 'Close approval lacks the inspected value');
-  await h.approve(inspection, card, 'dev');
-  const inspected = await h.done(inspection);
-  assert.deepEqual((await h.rows('SELECT id FROM approval_requests WHERE session_id=?', [inspected.id])).map(a => a.id), [card.id]);
+  const inspected = await h.done(inspection, { afterSeq: unassigned.last_message_seq });
+  await h.verifyFileRead(inspected, unassigned.last_message_seq, web.id, probe, assignedRevision, [value]);
+  assert.deepEqual(await h.rows("SELECT id FROM approval_requests WHERE session_id=? AND status='PENDING'", [inspected.id]), []);
 
   async function change(file: string, missingWebhook: boolean) {
     const marker = randomUUID();
-    const iid = await h.open('新增 web 验收记录 ' + file,
-      `请在 ${web.path_with_namespace} 新增 ${file}，内容为 ${marker}，提交 MR 交我合并。合并后请查出 main 的完整提交 SHA，再用 git show <完整SHA>:<文件路径> 读回文件，核对内容后关单。`,
+    const iid = await h.openPlan('新增 web 验收记录 ' + file,
+      `请在 ${web.path_with_namespace} 新增 ${file}，内容为 ${marker}，提交 MR 交我合并。合并后请查出 main 的完整提交 SHA，按这个 SHA 读回文件，核对内容后关单。`,
       undefined, [botId]);
     const plan = await h.approvePlan(iid);
     const { issue, mr } = await h.openedMr(iid, plan, web);

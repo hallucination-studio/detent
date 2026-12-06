@@ -1,0 +1,8 @@
+validate-chart:
+  script:
+    - test "$(git rev-parse HEAD)" = "$CI_COMMIT_SHA"
+    - |
+      for values in values*.yaml; do
+        helm lint . --strict -f "$values"
+        helm template validation . -f "$values" >/dev/null
+      done

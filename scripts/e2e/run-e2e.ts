@@ -1,8 +1,8 @@
+import { buildCaseImage, reserveCasePort, startCasePod } from './case-pod.js';
 import assert from 'node:assert/strict';
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -10,10 +10,11 @@ import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
 import { parseArgs, parseEnv, promisify } from 'node:util';
 import { redactGitUrl } from '../../packages/core/src/gitlab/redact.js';
-import { createPool, type Pool, type RowDataPacket } from 'mysql2/promise';
+import { createPool, createConnection, type Pool, type RowDataPacket } from 'mysql2/promise';
 import { liveGitLab } from './live-gitlab.js';
 import { Scenario, runScenario, sopNames, withReleaseTopology, type SopName } from './sop-scenarios.js';
-import { loadStackState, type RealE2EStackState } from './stack.js';
+import { seedReleasePipeline } from './scenario-checks.js';
+import { loadStackState, stopCaseJobs, UnconfirmedCaseShutdown, type RealE2EStackState } from './stack.js';
 import { ensureLocalHelmPath } from './toolchain.js';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
@@ -70,61 +71,7 @@ class CredentialAudit {
   }
 }
 
-async function reservePort() {
-  const server = createServer();
-  const override = process.env.E2E_DETENT_PUBLIC_URL;
-  const port = Number(process.env.E2E_POD_PORT ?? (override && new URL(override).port) ?? 0);
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, '0.0.0.0', resolve);
-  });
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
-  return {
-    port: address.port,
-    close: () => new Promise<void>((resolve, reject) => {
-      if (!server.listening) return resolve();
-      server.close(error => error ? reject(error) : resolve());
-    }),
-  };
-}
 
-function startPod(env: NodeJS.ProcessEnv, audit: CredentialAudit) {
-  const child = spawn(process.execPath, ['packages/delivery/dist/server.js'], {
-    cwd: root, env, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-  });
-  const exited = new Promise<void>(resolve => child.once('close', () => resolve()));
-  let failure: Error | undefined;
-  child.on('error', error => { failure = error; });
-  for (const stream of [child.stdout, child.stderr]) {
-    createInterface({ input: stream }).on('line', line => console.log('[delivery] ' + audit.redact(line)));
-  }
-  return {
-    check() {
-      if (failure) throw failure;
-      if (child.exitCode !== null || child.signalCode)
-        throw Error('Delivery Pod exited unexpectedly (' + (child.signalCode ?? child.exitCode) + ')');
-    },
-    async stop() {
-      if (!child.pid) return;
-      const pid = child.pid;
-      const killGroup = () => {
-        try { process.kill(-pid, 'SIGKILL'); }
-        catch (error) {
-          const { code } = error as NodeJS.ErrnoException;
-          if (code !== 'ESRCH' && code !== 'EPERM') throw error;
-        }
-      };
-      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
-      const timer = setTimeout(killGroup, 15000);
-      try { await exited; }
-      finally {
-        clearTimeout(timer);
-        if (child.exitCode === null && child.signalCode === null) killGroup();
-      }
-    },
-  };
-}
 
 async function auditRows(db: Pool, projects: number[], audit: CredentialAudit) {
   let count = 0;
@@ -174,7 +121,7 @@ async function deleteSessions(db: Pool, projects: number[]) {
   try {
     await conn.beginTransaction();
     const owned = 'SELECT id FROM issue_sessions WHERE hub_project_id IN (?)';
-    for (const table of ['delivery_executions', 'session_watches', 'session_merge_requests', 'approval_requests', 'session_worktrees', 'session_inbox', 'session_messages']) {
+    for (const table of ['delivery_inspections', 'delivery_executions', 'session_watches', 'session_merge_requests', 'approval_requests', 'session_worktrees', 'session_inbox', 'session_messages']) {
       await conn.query('DELETE FROM ' + table + ' WHERE session_id IN (' + owned + ')', [projects]);
     }
     await conn.query('DELETE FROM issue_sessions WHERE hub_project_id IN (?)', [projects]);
@@ -200,9 +147,8 @@ async function seedRepository(gitlab: ReturnType<typeof liveGitLab>, id: number,
   await gitlab.seedFiles(id, files);
 }
 
-async function main() {
-  const selected = selectedSops();
-  if (!selected.length) return;
+async function runIsolated(name: SopName, signal: AbortSignal) {
+  const selected: SopName[] = name === 'sop11' ? ['sop10','sop11'] : [name];
   const models = await modelConfig();
   let stack: RealE2EStackState;
   try { stack = await loadStackState(); }
@@ -218,53 +164,52 @@ async function main() {
   audit.add(models.AGENT_API_KEY, models.JEV_API_KEY, models.OCR_API_KEY ?? '', stack.gitlabAdminToken, stack.mysql.password,
     stack.jumpserverAccessKeyId, stack.jumpserverAccessKeySecret, hookSecret);
   const tmp = await mkdtemp(join(tmpdir(), 'detent-real-e2e-'));
+  const schema = 'detent-e2e-sop-' + randomBytes(16).toString('hex');
+  const adminConfig = { ...stack.mysql };
+  let admin: Awaited<ReturnType<typeof createConnection>> | undefined;
+  let keepSchema = false;
+  stack.mysql.database = schema;
   const db = createPool({ ...stack.mysql, timezone: 'Z', connectTimeout: 5000, connectionLimit: 3 });
-  const controller = new AbortController();
-  const interrupt = () => controller.abort(Error('E2E run interrupted'));
-  process.on('SIGINT', interrupt);
-  process.on('SIGTERM', interrupt);
   const errors: unknown[] = [];
   const timings: { sop: SopName; result: string; seconds: string }[] = [];
   const projectIds = new Set<number>();
-  let pod: ReturnType<typeof startPod> | undefined;
-  let reservation: Awaited<ReturnType<typeof reservePort>> | undefined;
+  let pod: ReturnType<typeof startCasePod> | undefined;
+  const image = 'detent-sop:' + gitlab.groupPath;
+  let built = false;
+  let reservation: Awaited<ReturnType<typeof reserveCasePort>> | undefined;
   let restoreHub: (() => Promise<void>) | undefined;
   let ready = false;
-  const checkRunning = () => { controller.signal.throwIfAborted(); pod?.check(); };
+  const checkRunning = () => { signal.throwIfAborted(); pod?.check(); };
 
   try {
-    console.log('Provisioning ' + gitlab.hubProjectPath);
+    admin = await createConnection(adminConfig);
+    await admin.query('CREATE DATABASE ??', [schema]);
+    console.log('Provisioning ' + name + ' in ' + gitlab.hubProjectPath);
     await db.query('SELECT 1').catch(() => { throw Error('Cannot reach stack MySQL. Run npm run e2e:up first.'); });
     const { botId, botToken } = await gitlab.ensureUsers();
     audit.add(...gitlab.credentials);
     checkRunning();
-    reservation = await reservePort();
+    reservation = await reserveCasePort();
     const { port } = reservation;
     const publicUrl = gitlab.detentPublicUrl(port);
     const envFile = join(tmp, '.env');
     // Match the MySQL container clock when the Delivery worker serializes DATETIME deadlines.
     const local = { PATH: process.env.PATH, HOME: tmp, TMPDIR: tmp, TZ: 'UTC' };
     const bootstrap = () => run(process.execPath, ['--import', 'tsx', 'scripts/bootstrap.ts', '--env-out', envFile], {
-      cwd: root, signal: controller.signal, timeout: 240000, env: {
+      cwd: root, signal, timeout: 240000, env: {
         ...local, GITLAB_BASE_URL: stack.gitlabUrl, GITLAB_ADMIN_TOKEN: stack.gitlabAdminToken,
         GITLAB_TOKEN: botToken, GITLAB_WEBHOOK_SECRET: hookSecret, DETENT_BOT_USERNAME: 'detent-bot',
         DETENT_PUBLIC_URL: publicUrl, DETENT_HUB_PROJECT: gitlab.hubProjectPath,
         DETENT_TARGET_PROJECTS: Object.values(gitlab.targetProjects).join(','),
       },
     });
-    try {
-      await bootstrap();
-    } catch (error) {
-      // A newly granted bot can briefly see a project-file 404. Bootstrap fills only missing resources.
-      if (!/GitLab HTTP 404 at \/projects\/\d+\/repository\/files\//.test(message(error))) throw error;
-      console.log('Retrying Hub bootstrap after a GitLab file visibility delay');
-      await delay(1500, undefined, { signal: controller.signal });
-      await bootstrap();
-    }
+    await bootstrap();
     const config = parseEnv(await readFile(envFile, 'utf8'));
     const paths = gitlab.targetProjects;
     const [hub, web, api, ansible, helm] = await Promise.all([gitlab.hubProjectPath, paths.web, paths.api, paths.ansible, paths.helm].map(gitlab.project));
     for (const p of [hub, web, api, ansible, helm]) projectIds.add(p.id);
+    await Promise.all([...projectIds].map(id => gitlab.syncProjectMembers(id, botId)));
+    if (['sop10','sop11','sop13'].includes(name)) await seedReleasePipeline(gitlab, web.id);
     assert.equal(hub.id, Number(config.GITLAB_HUB_PROJECT_ID));
     const webhookUrl = publicUrl + '/webhooks/gitlab';
     const hubHooks = (await gitlab.hooks(hub.id)).filter(h => h.url === webhookUrl);
@@ -303,14 +248,18 @@ async function main() {
     console.log('Starting Delivery on port ' + port);
     await reservation.close();
     const podId = 'delivery-' + hub.id;
-    pod = startPod({
-      ...local, ...config, ...models, PATH: helmPath, POD_ID: podId, HOST: '0.0.0.0', PORT: String(port),
-      EPHEMERAL_ROOT: join(tmp, 'sandboxes'), MYSQL_HOST: stack.mysql.host, MYSQL_PORT: String(stack.mysql.port),
+    await buildCaseImage(image, signal);
+    built = true;
+    pod = startCasePod(image, {
+      ...config, ...models, TZ: 'UTC', POD_ID: podId, HOST: '0.0.0.0', PORT: String(port),
+      EPHEMERAL_ROOT: '/tmp/detent-sandboxes', MYSQL_HOST: stack.mysql.host, MYSQL_PORT: String(stack.mysql.port),
       MYSQL_USER: stack.mysql.user, MYSQL_PASSWORD: stack.mysql.password, MYSQL_DATABASE: stack.mysql.database,
       DETENT_SECRET_JMS_AK_ID: stack.jumpserverAccessKeyId, DETENT_SECRET_JMS_AK_SECRET: stack.jumpserverAccessKeySecret,
       ...(selected.includes('sop16') && { WATCHDOG_INTERVAL_MS: '15000' }),
       DELIVERY_JOB_POLL_INTERVAL_MS: '1000',
-    }, audit);
+    });
+    for (const stream of [pod.child.stdout, pod.child.stderr])
+      createInterface({ input: stream }).on('line', line => console.log('[delivery] ' + audit.redact(line)));
     const context = { db, gitlab, stack, hub: hub.id, web, api, ansible, helm, groupPath: gitlab.groupPath, helmPath, botId, timeoutMs,
       redact: (text: string) => audit.redact(text), webhookUrl, checkRunning, registerProject: (id: number) => projectIds.add(id) };
     const h = new Scenario(context);
@@ -370,7 +319,14 @@ async function main() {
       try { await fn(); }
       catch (error) { errors.push(Error(label + ': ' + message(error))); }
     }
-    await finish('Stop Pod', async () => { await pod?.stop(); await reservation?.close(); });
+    try { await pod?.stop(); }
+    catch (error) { keepSchema = true; errors.push(Error('Pod 关闭未确认，保留用例库 ' + schema + ': ' + message(error))); }
+    if (built) await finish('Remove case image', async () => { await run('docker', ['image', 'rm', image], { timeout: 45000 }); });
+    await finish('Close reserved port', async () => { await reservation?.close(); });
+    if (ready) {
+      try { await stopCaseJobs(stack); }
+      catch (error) { keepSchema = true; errors.push(Error('保留待核对的用例库 ' + schema + ': ' + message(error))); }
+    }
     if (restoreHub) await finish('Restore Hub configuration', restoreHub);
     audit.add(...gitlab.credentials);
     await finish('Discover run projects', async () => {
@@ -433,20 +389,47 @@ async function main() {
           console.log('Inspected ' + notes + ' GitLab notes and ' + rows + ' MySQL rows');
           if (!errors.length) assert.ok(notes > 0 && rows > 0, 'The completed run had no auditable evidence');
         });
-        await finish('Delete run sessions', () => deleteSessions(db, [...projectIds]));
+        if (!keepSchema) await finish('Delete run sessions', () => deleteSessions(db, [...projectIds]));
       }
     }
     console.log('Removing E2E credentials, group and working directory');
     await finish('Close MySQL', () => db.end());
+    if (!keepSchema && admin) await finish('Drop case schema', async () => { await admin!.query('DROP DATABASE IF EXISTS ??', [schema]); });
+    if (admin) await finish('Close schema connection', () => admin!.end());
     await finish('Clean up GitLab', () => gitlab.close());
     await finish('Clean up temporary files', () => rm(tmp, { recursive: true, force: true }));
-    process.off('SIGINT', interrupt);
-    process.off('SIGTERM', interrupt);
     if (timings.length) console.table(timings);
   }
-  if (errors.length) throw Error(audit.redact(errors.map(message).join('\n')));
-  controller.signal.throwIfAborted();
+  const details = audit.redact(errors.map(message).join('\n'));
+  if (keepSchema) throw new UnconfirmedCaseShutdown(details);
+  if (errors.length) throw Error(details);
+  signal.throwIfAborted();
   console.log('All selected SOPs passed and the secret audit passed.');
+}
+
+async function main() {
+  const failures: unknown[] = [];
+  const controller = new AbortController();
+  const interrupt = () => controller.abort(Error('E2E run interrupted'));
+  process.on('SIGINT', interrupt);
+  process.on('SIGTERM', interrupt);
+  try {
+    for (const name of selectedSops()) {
+      controller.signal.throwIfAborted();
+      try { await runIsolated(name, controller.signal); }
+      catch (error) {
+        const detail = name + ': ' + message(error);
+        failures.push(detail);
+        console.error('FAIL ' + detail.split('\n', 1)[0]);
+        if (error instanceof UnconfirmedCaseShutdown) break;
+      }
+    }
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
+  }
+  controller.signal.throwIfAborted();
+  if (failures.length) throw Error(failures.map(message).join('\n'));
 }
 
 main().catch(error => { console.error(message(error)); process.exitCode = 1; });

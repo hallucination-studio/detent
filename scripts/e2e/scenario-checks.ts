@@ -5,10 +5,43 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import type { Connection, Pool, RowDataPacket } from 'mysql2/promise';
 import type { E2EGitLabDriver } from './gitlab-driver.js';
 
 const run = promisify(execFile);
 type MR = Awaited<ReturnType<E2EGitLabDriver['getMr']>>;
+
+export async function hasRolloutAcceptance(db: Pool | Connection, hub: number, parent: number,
+  childCreated: string, target: string, namespace: string, environment: string, tag: string) {
+  const cutoff = Date.parse(childCreated) / 1000;
+  const [rows] = await db.execute<RowDataPacket[]>(`SELECT e.id FROM delivery_executions e
+    JOIN issue_sessions s ON s.id=e.session_id JOIN approval_requests a ON a.id=e.approval_id
+    JOIN delivery_inspections i ON i.session_id=e.session_id AND i.started_at >= e.finished_at
+    WHERE s.hub_project_id=? AND s.hub_issue_iid=? AND e.status='SUCCESS' AND e.mr_id IS NOT NULL
+      AND a.session_id=e.session_id AND a.status='APPROVED'
+      AND a.tool_name='jms_job' AND a.tool_input->>'$.environment'=? AND a.tool_input->>'$.release.tag'=?
+      AND e.finished_at < FROM_UNIXTIME(?) AND i.finished_at <= FROM_UNIXTIME(?)
+      AND (i.environment IS NULL OR i.environment=?) AND JSON_CONTAINS(i.target_assets,e.target_assets)
+    LIMIT 1`, [hub, parent, environment, tag, cutoff, cutoff, environment]);
+  if (!rows.length) return false;
+  const state = await targetCommand(target, 'kubectl', 'get', 'deployment/demo-api', '-n', namespace, '--ignore-not-found', '-o', 'json');
+  if (!state) return false;
+  const { metadata, spec, status } = JSON.parse(state);
+  return spec.template.spec.containers.some((c: Container) => c.image === 'busybox:' + tag) &&
+    status?.observedGeneration === metadata.generation && spec.replicas > 0 &&
+    [status.readyReplicas, status.updatedReplicas, status.availableReplicas, status.replicas].every(n => n === spec.replicas);
+}
+
+export async function seedReleasePipeline(gl: E2EGitLabDriver, project: number) {
+  const ci = await readFile(new URL('./fixtures/release-ci.yml', import.meta.url), 'utf8');
+  await gl.upsertFile(project, '.gitlab-ci.yml', ci, 'Package the application at the exact candidate or tag commit');
+}
+export async function checkReleaseArtifact(gl: E2EGitLabDriver, project: number, tag: string, sha: string) {
+  const pipeline = await gl.latestPipeline(project, tag, sha);
+  assert.ok(pipeline?.sha === sha && pipeline.ref === tag && pipeline.status === 'success', 'Missing successful release pipeline');
+  const jobs = await gl.pipelineJobs(project, pipeline.id);
+  assert.ok(jobs.some(job => job.name === 'package-application' && job.status === 'success' && job.artifacts_file?.size), 'Missing application archive');
+}
 
 async function dockerInput(args: string[], input: string) {
   const process = run('docker', args, { timeout: 15000 });
@@ -45,8 +78,8 @@ export async function ansibleEntryPoints(gl: E2EGitLabDriver, mr: MR, greenfield
 }
 
 type Container = {
-  image: string; resources?: { requests?: object; limits?: object }; readinessProbe?: object; livenessProbe?: object;
-  ports?: { containerPort: number }[]; volumeMounts?: { name: string; mountPath: string }[];
+  image: string; resources?: { requests?: object; limits?: object }; readinessProbe?: { httpGet?: { path?: string } }; livenessProbe?: object;
+  ports?: { containerPort: number; name?: string }[]; volumeMounts?: { name: string; mountPath: string }[];
   envFrom?: { configMapRef?: { name?: string } }[];
   env?: { name?: string; valueFrom?: { configMapKeyRef?: { name?: string } } }[];
 };
@@ -63,7 +96,7 @@ type Deployment = {
     };
   };
 };
-type Service = { kind: 'Service'; spec: { selector?: Record<string, string> } };
+type Service = { kind: 'Service'; metadata: { name: string }; spec: { ports: { port: number; name?: string; targetPort?: string | number }[]; selector?: Record<string, string> } };
 type ConfigMap = { kind: 'ConfigMap'; metadata: { name: string }; data?: Record<string, string> };
 type Resource = Deployment | Service | ConfigMap;
 type HelmCase = { namespace: 'demo-e2e'; logLevel: 'info' | 'warn' } | { namespace: 'order-e2e'; replicas: number };
@@ -73,11 +106,16 @@ function checkResources(resources: Resource[], scenario: HelmCase) {
   assert.equal(deployments.length, 1, 'Expected the application Deployment');
   const [deployment] = deployments;
   const { template, selector } = deployment.spec;
-  const service = resources.find(r => r.kind === 'Service' && Object.keys(r.spec.selector ?? {}).length &&
-    Object.entries(r.spec.selector ?? {}).every(([k, v]) => template.metadata.labels[k] === v));
-  assert.ok(service, 'Missing Service selecting the application pods');
   const app = template.spec.containers.find(c => c.ports?.some(p => p.containerPort === 8080));
   assert.ok(app, 'Expected an application container serving port 8080');
+  const endpoint = resources.flatMap(r => {
+    if (r.kind !== 'Service' || !Object.keys(r.spec.selector ?? {}).length ||
+        !Object.entries(r.spec.selector ?? {}).every(([k,v]) => template.metadata.labels[k] === v)) return [];
+    return r.spec.ports.filter(port => app.ports?.some(p => p.containerPort === 8080 &&
+      ((port.targetPort ?? port.port) === p.containerPort || (typeof port.targetPort === 'string' && port.targetPort === p.name))))
+      .map(port => ({ service: r.metadata.name, port: port.name || port.port }));
+  })[0];
+  assert.ok(endpoint, 'Missing Service targeting the application HTTP port');
   if (scenario.namespace === 'demo-e2e') {
     assert.deepEqual(selector.matchLabels, { 'app.kubernetes.io/name': 'demo-api', 'app.kubernetes.io/instance': 'demo-api' });
     assert.equal(deployment.spec.replicas, 2);
@@ -96,7 +134,7 @@ function checkResources(resources: Resource[], scenario: HelmCase) {
     assert.ok(Object.keys(selector.matchLabels).every(k => !/version/i.test(k)), 'Version in immutable selector');
     assert.equal(deployment.spec.replicas, scenario.replicas);
   }
-  return deployment;
+  return { deployment, app, endpoint };
 }
 
 export async function checkChart(gl: E2EGitLabDriver, mr: MR, scenario: HelmCase, helmPath: string, target: string) {
@@ -144,7 +182,18 @@ export async function checkImageValues(target: string, base: string, override: s
 
 export async function checkRelease(target: string, scenario: HelmCase) {
   const resources: { items: Resource[] } = JSON.parse(await targetCommand(target, 'kubectl', 'get', 'deploy,svc,cm', '-n', scenario.namespace, '-o', 'json'));
-  const deployment = checkResources(resources.items, scenario);
+  const { deployment, app, endpoint } = checkResources(resources.items, scenario);
+  await targetCommand(target, 'kubectl', 'rollout', 'status', 'deployment/' + deployment.metadata.name, '-n', scenario.namespace, '--timeout=60s');
+  const available = await targetCommand(target, 'kubectl', 'get', 'deployment', deployment.metadata.name, '-n', scenario.namespace, '-o', 'jsonpath={.status.availableReplicas}');
+  assert.equal(Number(available), deployment.spec.replicas);
+  const probe = app.readinessProbe?.httpGet?.path;
+  const serviceProxy = '/api/v1/namespaces/' + scenario.namespace + '/services/' + endpoint.service + ':' + endpoint.port + '/proxy';
+  const required = scenario.namespace === 'order-e2e' ? '/' : probe ?? '/etc/hostname';
+  for (const path of new Set([required, ...(probe ? [probe] : [])])) {
+    assert.ok(path.startsWith('/') && !path.includes('..'), 'Invalid HTTP probe path');
+    const response = await targetCommand(target, 'kubectl', 'get', '--raw', serviceProxy + path);
+    if (scenario.namespace === 'order-e2e' && path === '/') assert.ok(response.trim(), 'Missing service readiness text');
+  }
   const release = deployment.metadata.annotations?.['meta.helm.sh/release-name'];
   assert.ok(release, 'Deployment has no Helm release owner');
   const status = JSON.parse(await targetCommand(target, 'helm', 'status', release, '-n', scenario.namespace, '-o', 'json'));

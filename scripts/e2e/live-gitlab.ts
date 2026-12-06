@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { waitForGitLab } from '../bootstrap.js';
 import { gitlabApi, projectActions, type E2EGitLabDriver } from './gitlab-driver.js';
 
 const run = promisify(execFile);
 const compose = fileURLToPath(new URL('./docker-compose.e2e.yml', import.meta.url));
+// A Rails runner boots a second Rails application. Share one slot across all case processes.
+const railsRunner = ['compose', '-f', compose, '-p', 'detent-e2e', 'exec', '-T', 'gitlab',
+  'flock', '-w', '180', '/tmp/detent-e2e-rails.lock', 'gitlab-rails', 'runner'];
 const pendingIdentities = new Map<string, Promise<{ id: number }>>();
 
 export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver {
@@ -59,13 +62,13 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
     // GitLab CE 18.3's REST API only schedules top-level groups for deletion.
     // Complete the scheduled deletion in the same Compose stack and verify
     // both the ID and the run-specific namespace before invoking GitLab's service.
-    await run('docker', ['compose', '-f', compose, '-p', 'detent-e2e', 'exec', '-T', 'gitlab', 'gitlab-rails', 'runner',
+    await run('docker', [...railsRunner,
       'g = Group.find_by(id: ARGV[0]); exit unless g; ' +
       'abort "unexpected group" unless g.parent_id.nil? && g.self_deletion_scheduled? && ' +
       '(g.full_path == ARGV[1] || g.full_path.start_with?(ARGV[1] + "-")); ' +
       'Groups::DestroyService.new(g, g.deletion_schedule.deleting_user).execute; ' +
       'abort "group retained" if Group.exists?(ARGV[0])',
-      String(id), namespace], { timeout: 180000 });
+      String(id), namespace], { timeout: 360000 });
     assert.equal(await api.lookup(path), null, 'GitLab retained the run group after deletion');
   }
 
@@ -76,12 +79,22 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
       const member = res.ok ? await res.json() : await api.json<{ access_level: number }>(path + '/' + user_id);
       assert.ok(member.access_level >= access_level, 'Insufficient project access for user ' + user_id + ' on project ' + projectId);
     }));
-    // GitLab CE 18.3 enqueues the authorization refresh even for direct members.
-    // Finish that refresh for this fixture before handing it to the human actors.
-    await run('docker', ['compose', '-f', compose, '-p', 'detent-e2e', 'exec', '-T', 'gitlab', 'gitlab-rails', 'runner',
-      'project = Project.find(ARGV[1]); abort "unexpected namespace" unless project.namespace.full_path == ARGV[0]; ' +
-      'abort "project authorization refresh failed" unless AuthorizedProjectUpdate::ProjectRecalculateService.new(project).execute.success?',
-      namespace, String(projectId)], { timeout: 180000 });
+    const branch = '/projects/' + projectId + '/repository/branches/main';
+    const unreadable = async () => (await Promise.all(Object.entries(tokens).map(async ([actor, token]) => {
+      const result = await waitForGitLab(() => api.request(branch, 'GET', undefined, token, [404]));
+      await result.body?.cancel();
+      return result.ok ? undefined : 'e2e-' + actor + ' HTTP ' + result.status;
+    }))).filter(Boolean);
+    if ((await unreadable()).length) {
+      // CE asynchronously derives project authorizations from the recorded memberships.
+      // Refresh only this run's fixture, then verify the real actors can read the branch.
+      await run('docker', [...railsRunner,
+        'project = Project.find(ARGV[1]); abort "unexpected namespace" unless project.namespace.full_path == ARGV[0]; ' +
+        'abort "project authorization refresh failed" unless AuthorizedProjectUpdate::ProjectRecalculateService.new(project).execute.success?',
+        namespace, String(projectId)], { timeout: 360000 });
+      const missing = await unreadable();
+      assert.equal(missing.length, 0, 'Project ' + projectId + ' main readiness: ' + missing.join(', '));
+    }
     // The bot inherits Maintainer from the run group. Adding it directly emits a project join event.
     const bot = await api.json<{ access_level: number }>(path + '/all/' + botId);
     assert.ok(bot.access_level >= 40, 'Missing inherited bot access on project ' + projectId);
@@ -90,6 +103,7 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
   return {
     ...projectActions(api, tokens),
     groupPath: namespace,
+    get groupId() { assert.ok(group); return group.id; },
     hubProjectPath: namespace + '/workspace-hub',
     targetProjects: { web: namespace + '/web', api: namespace + '/api', ansible: namespace + '/ansible-infra', helm: namespace + '/helm-charts' },
     get credentials() { return [...pats.values()]; },
@@ -125,20 +139,16 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
     async createUnhookedProject(name, botId) {
       assert.ok(group);
       const project = await api.json<{ id: number; path_with_namespace: string }>('/projects', 'POST', {
-        namespace_id: group.id, name, path: name, initialize_with_readme: true, default_branch: 'main',
+        namespace_id: group.id, name, path: name, initialize_with_readme: false,
       });
+      const path = '/projects/' + project.id + '/repository/files/README.md';
+      const commit = await waitForGitLab(() => api.request(path, 'POST', {
+        branch: 'main', content: '# ' + name + '\n', commit_message: 'Initialize repository',
+      }, adminToken, [404]));
+      await commit.body?.cancel();
+      assert.ok(commit.ok, 'Could not initialize ' + project.path_with_namespace + ': HTTP ' + commit.status);
       await syncProjectMembers(project.id, botId);
-      // GitLab can return the new project before its initial README commit is visible.
-      const branch = '/projects/' + project.id + '/repository/branches/main';
-      const deadline = Date.now() + 30000;
-      do {
-        const res = await api.request(branch, 'GET', undefined, adminToken, [404]);
-        await res.body?.cancel();
-        if (res.status === 200) return project;
-        assert.equal(res.status, 404, 'Unexpected response reading ' + branch);
-        await delay(500);
-      } while (Date.now() < deadline);
-      throw Error('Timed out waiting for main in ' + project.path_with_namespace + ' (GET ' + branch + ' returned HTTP 404)');
+      return project;
     },
     async listProjects() {
       if (!group) return [];

@@ -1,4 +1,5 @@
 import { DETENT_WEBHOOK_EVENTS } from '../../packages/core/src/gitlab/webhook.js';
+import { waitForGitLab } from '../bootstrap.js';
 import assert from 'node:assert/strict';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Actor } from './blackbox/types.js';
@@ -6,7 +7,7 @@ import type { Actor } from './blackbox/types.js';
 type Commit = { id: string; parent_ids: string[]; message: string; author_name: string; author_email: string };
 type CommitAction = { action: 'create' | 'update'; file_path: string; content: string } | { action: 'delete'; file_path: string };
 type Pipeline = { id: number; sha: string; status: string; ref: string; web_url: string };
-type Issue = { title: string; iid: number; state: string; labels: string[]; description: string; web_url: string; author: { username: string } };
+type Issue = { created_at: string; title: string; iid: number; state: string; labels: string[]; description: string; web_url: string; author: { username: string } };
 type HookEvents = Record<'push_events' | 'merge_requests_events' | 'pipeline_events' | 'deployment_events' | 'issues_events' | 'tag_push_events' | 'note_events' | 'emoji_events', boolean>;
 type ProjectHook = HookEvents & { id: number; url: string };
 type Note = { id: number; body: string; author: { username: string }; system: boolean; type?: string; resolvable?: boolean; resolved?: boolean };
@@ -61,6 +62,11 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     return Buffer.from(data.content, 'base64');
   }
   const branchPath = (id: number, branch: string) => project(id) + '/repository/branches/' + encodeURIComponent(branch);
+  async function ready(path: string, actor?: Actor, method = 'GET', body?: object) {
+    const result = await waitForGitLab(() => api.request(path, method, body, actor && tokens[actor], [404]));
+    if (!result.ok) throw Error(method + ' ' + path + ' returned HTTP ' + result.status);
+    await result.body?.cancel();
+  }
   async function optionalFile(id: number, path: string) {
     const data = await api.lookup<{ content: string }>(file(id, path) + '?ref=main');
     return data === null ? null : Buffer.from(data.content, 'base64').toString('utf8');
@@ -84,7 +90,9 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       };
     },
     async createBranch(id: number, branch: string, ref = 'main') {
-      await api.request(project(id) + '/repository/branches', 'POST', { branch, ref }, tokens.dev);
+      await ready(branchPath(id, ref), 'dev');
+      await ready(project(id) + '/repository/branches', 'dev', 'POST', { branch, ref });
+      await ready(branchPath(id, branch), 'dev');
     },
     async branchExists(id: number, branch: string) { return (await api.lookup(branchPath(id, branch))) !== null; },
     getBranch(id: number, branch: string) {
@@ -123,7 +131,7 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       return (await api.json<Pipeline[]>(project(id) + '/pipelines?' + query)).at(0);
     },
     pipelineJobs(id: number, pipeline: number) {
-      return api.all<{ name: string; status: string; runner: { id: number; runner_type: string } | null }>(project(id) + '/pipelines/' + pipeline + '/jobs');
+      return api.all<{ name: string; status: string; runner: { id: number; runner_type: string } | null; artifacts_file?: { size: number } }>(project(id) + '/pipelines/' + pipeline + '/jobs');
     },
     projectEvents(id: number) {
       return api.all<{ id: number; author_username: string; push_data?: { ref: string; commit_to: string } }>(project(id) + '/events');
@@ -148,9 +156,10 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     },
     async upsertFile(id: number, path: string, content: string, message: string, branch = 'main', startBranch?: string, actor?: Actor) {
       const url = file(id, path);
+      await ready(branchPath(id, startBranch ?? branch), actor);
       const existing = await api.lookup<{ content: string }>(url + '?ref=' + encodeURIComponent(startBranch ?? branch));
       if (!startBranch && existing && Buffer.from(existing.content, 'base64').toString('utf8') === content) return;
-      await api.request(url, existing ? 'PUT' : 'POST', { branch, start_branch: startBranch, content, commit_message: message }, actor && tokens[actor]);
+      await ready(url, actor, existing ? 'PUT' : 'POST', { branch, start_branch: startBranch, content, commit_message: message });
     },
     async getFile(id: number, path: string, ref = 'main') {
       return (await fileBytes(id, path, ref)).toString('utf8');
@@ -163,7 +172,7 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     async openIssue(id: number, title: string, description: string, label?: string, assigneeIds?: number[], actor: Actor = 'dev') {
       const issue = await api.json<Issue>(project(id) + '/issues', 'POST', { title, description, labels: label ?? '', assignee_ids: assigneeIds }, tokens[actor]);
       assert.equal(issue.state, 'opened');
-      assert.deepEqual(issue.labels, label ? [label] : []);
+      assert.deepEqual([...issue.labels].sort(), label ? label.split(',').sort() : []);
       return issue.iid;
     },
     async assignIssue(projectId: number, iid: number, assigneeIds: number[]) {
@@ -188,8 +197,8 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     async awardThumbsUp(id: number, iid: number, noteId: number, actor: Actor) {
       await api.request(issues(id, iid) + '/notes/' + noteId + '/award_emoji', 'POST', { name: 'thumbsup' }, tokens[actor]);
     },
-    async postNote(id: number, iid: number, body: string, actor: Actor = 'dev') {
-      await api.request(issues(id, iid) + '/notes', 'POST', { body }, tokens[actor]);
+    postNote(id: number, iid: number, body: string, actor: Actor = 'dev') {
+      return api.json<Note>(issues(id, iid) + '/notes', 'POST', { body }, tokens[actor]);
     },
     getMr(id: number, iid: number) { return api.json<MR>(mr(id, iid)); },
     listMrs(id: number) { return api.all<Omit<MR, 'diff_refs'>>(project(id) + '/merge_requests?scope=all'); },
@@ -239,7 +248,8 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       return api.lookup<{ commit: { id: string } }>(project(id) + '/repository/tags/' + encodeURIComponent(tag));
     },
     async seedTag(id: number, tag: string, sha: string, actor?: Actor) {
-      await api.request(project(id) + '/repository/tags', 'POST', { tag_name: tag, ref: sha }, actor && tokens[actor]);
+      await ready(project(id) + '/repository/commits/' + encodeURIComponent(sha), actor);
+      await ready(project(id) + '/repository/tags', actor, 'POST', { tag_name: tag, ref: sha });
     },
     getRelease(id: number, tag: string) {
       return api.lookup<{ tag_name: string; commit: { id: string } }>(project(id) + '/releases/' + encodeURIComponent(tag));
@@ -250,6 +260,8 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     async configurePromotionProject(id: number, url: string, token: string) {
       if (!(await api.lookup(project(id) + '/protected_branches/main')))
         await api.request(project(id) + '/protected_branches', 'POST', { name: 'main', push_access_level: 0, merge_access_level: 40 });
+      if (!(await api.lookup(project(id) + '/protected_branches/develop')))
+        await api.request(project(id) + '/protected_branches', 'POST', { name: 'develop', push_access_level: 30, merge_access_level: 40 });
       await api.request(project(id) + '/hooks', 'POST', { ...DETENT_WEBHOOK_EVENTS, push_events: true, url, token, enable_ssl_verification: true });
     },
     async setWebhookEvents(projectId: number, hookId: number, patch: Partial<HookEvents>) {
@@ -258,7 +270,7 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       return api.json<ProjectHook>(path, 'PUT', { url, ...patch });
     },
     async deliveredEvents(id: number, hook: number) {
-      const events = await api.all<{ request_headers: Record<string, string>; request_data: { object_kind: string; object_attributes: { id: number; iid?: number; action?: string; awardable_id?: number } } }>(
+      const events = await api.all<{ request_headers: Record<string, string>; request_data: { object_kind: string; ref?: string; object_attributes: { id: number; iid?: number; action?: string; awardable_id?: number } } }>(
         project(id) + '/hooks/' + hook + '/events?status=202', 20);
       return events.map(e => {
         const headers = new Headers(e.request_headers);
@@ -291,6 +303,7 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
 export interface E2EGitLabDriver extends ReturnType<typeof projectActions> {
   readonly hubProjectPath: string;
   readonly groupPath: string;
+  readonly groupId: number;
   readonly targetProjects: { web: string; api: string; ansible: string; helm: string };
   readonly credentials: readonly string[];
   detentPublicUrl(port: number): string;

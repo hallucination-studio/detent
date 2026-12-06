@@ -1,10 +1,8 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { createServer as createHttpServer } from 'node:http';
-import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -14,8 +12,8 @@ import { parseArgs, parseEnv } from 'node:util';
 import { createConnection } from 'mysql2/promise';
 import { liveGitLab } from './live-gitlab.js';
 import { gitlabApi } from './gitlab-driver.js';
-import { loadStackState, resetTargetNode } from './stack.js';
-import { ensureLocalHelmPath } from './toolchain.js';
+import { loadStackState, stopCaseJobs, UnconfirmedCaseShutdown, resetTargetNode } from './stack.js';
+import { buildCaseImage, reserveCasePort, startCasePod } from './case-pod.js';
 import { Driver, fixture, run } from './blackbox/driver.js';
 import { startMcpServer } from './blackbox/mcp-mock-server.js';
 import * as autonomy from './blackbox/suite-autonomy.js';
@@ -102,52 +100,28 @@ class Audit {
   }
 }
 
-async function availablePort() {
-  const server = createServer();
-  const url = process.env.E2E_DETENT_PUBLIC_URL;
-  server.listen(Number(process.env.E2E_POD_PORT ?? (url && new URL(url).port) ?? 0), '0.0.0.0');
-  await once(server, 'listening');
-  const address = server.address();
-  assert.ok(address && typeof address === 'object');
-  await new Promise<void>((resolve, reject) => server.close(e => e ? reject(e) : resolve()));
-  return address.port;
-}
 
-function podHandle(env: Record<string, string>, tmp: string, audit: Audit, signal: AbortSignal, image?: string): Pod {
-  let active: { process: ReturnType<typeof spawn>; closed: Promise<void>; error?: Error; id: string } | undefined;
+function podHandle(env: Record<string, string>, audit: Audit, signal: AbortSignal, image: string): Pod {
+  let active: ReturnType<typeof startCasePod> | undefined;
   const tail: string[] = [];
   const handle: Pod = {
+    diagnostic: () => tail.join('\n'),
     check() {
       signal.throwIfAborted();
-      if (active?.error) throw active.error;
-      if (active && (active.process.exitCode !== null || active.process.signalCode)) {
-        throw Error(active.id + ' exited (' + (active.process.signalCode ?? active.process.exitCode) + '). ' + tail.join('\n'));
-      }
+      active?.check();
     },
     async start(id) {
       assert.ok(!active);
-      const sandbox = image ? '/tmp/detent-sandboxes' : join(tmp, id, 'sandboxes');
+      const sandbox = '/tmp/detent-sandboxes';
       audit.sandbox(sandbox);
-      const settings = { ...env, POD_ID: id, EPHEMERAL_ROOT: sandbox };
-      if (!image) {
-        await mkdir(join(tmp, id), { recursive: true });
-        Object.assign(settings, { HOME: join(tmp, id), TMPDIR: join(tmp, id) });
-      }
-      const container = image && image.split(':')[1];
-      const args = image ? ['run', '--rm', '--init', '--name', container!, '--network', 'host',
-        ...Object.keys(settings).flatMap(key => ['-e', key]), image] : ['packages/delivery/dist/server.js'];
-      const child = spawn(image ? 'docker' : process.execPath, args, {
-        cwd: root, env: image ? { ...process.env, ...settings } : settings, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
-      });
-      const instance = { process: child, closed: new Promise<void>(resolve => child.once('close', () => resolve())), id, error: undefined as Error | undefined };
-      active = instance;
-      child.on('error', e => { instance.error = e; });
+      active = startCasePod(image, { ...env, POD_ID: id, EPHEMERAL_ROOT: sandbox });
+      const { child } = active;
       tail.length = 0;
       for (const [stream, name] of [[child.stdout, 'stdout'], [child.stderr, 'stderr']] as const) {
         createInterface({ input: stream }).on('line', line => {
           audit.scan(line, id + ' ' + name);
           tail.push(audit.redact(line).slice(-500));
-          if (tail.length > 5) tail.shift();
+          if (tail.length > 20) tail.shift();
         });
       }
       const deadline = Date.now() + 60000;
@@ -171,22 +145,9 @@ function podHandle(env: Record<string, string>, tmp: string, audit: Audit, signa
     },
     async stop(crash = false) {
       if (!active) { assert.ok(!crash, 'No running Pod to crash'); return false; }
-      if (crash) handle.check();
-      const { process: child, closed } = active;
-      const kill = (sig: NodeJS.Signals) => {
-        if (!child.pid) return;
-        try { process.kill(-child.pid, sig); }
-        catch (err) { if ((err as NodeJS.ErrnoException).code !== 'ESRCH') throw err; }
-      };
-      if (image && child.exitCode === null && !child.signalCode && !active.error) {
-        await run('docker', ['stop', '--time', '10', image.split(':')[1]], { timeout: 20000 });
-      } else kill(crash ? 'SIGKILL' : 'SIGTERM');
-      const force = setTimeout(() => kill('SIGKILL'), 12000);
-      try {
-        await closed;
-        if (crash) assert.equal(child.signalCode, 'SIGKILL', 'Pod did not die from the injected SIGKILL');
-        return child.exitCode === 0;
-      } finally { clearTimeout(force); active = undefined; }
+      const stopped = await active.stop(crash);
+      active = undefined;
+      return stopped;
     },
   };
   return handle;
@@ -201,7 +162,7 @@ async function seed(gl: ReturnType<typeof liveGitLab>, id: number, name: string)
   })));
 }
 
-async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
+async function runCase(test: TestCase, signal: AbortSignal) {
   const promote = test.suite === 'promotion';
   if (promote) await run('ocr', ['--version'], { timeout: 10000, signal });
   const stack = loadStackState();
@@ -226,6 +187,8 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
   const cleanup: Context['cleanup'] = [];
   let pod: Pod | undefined;
   let driver: Driver | undefined;
+  let keepSchema = false;
+  let caseDb: Awaited<ReturnType<typeof createConnection>>;
   const errorText = (e: unknown): string => e instanceof AggregateError ? [e.message, ...e.errors.map(errorText)].join('\n') :
     e instanceof Error ? e.message : String(e);
   async function finish(name: string, fn: () => Promise<unknown>) {
@@ -233,21 +196,24 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
   }
   try {
     console.log(test.id + '  ' + gl.groupPath);
-    // A parked promotion intentionally remains recoverable after its Pod stops.
-    // Isolate it from the next case's Watchdog even when cases run sequentially.
-    if (parallel || promote) {
+    {
       const db = await createConnection(stack.mysql);
       cleanup.push(() => db.end());
       const name = 'detent-e2e-' + randomBytes(16).toString('hex');
       await db.query('CREATE DATABASE ??', [name]);
-      cleanup.push(() => db.query('DROP DATABASE ??', [name]));
+      cleanup.push(async () => { if (!keepSchema) await db.query('DROP DATABASE ??', [name]); });
+      await db.query('USE ??', [name]);
+      caseDb = db;
       stack.mysql.database = name;
     }
     const { botId, botToken } = await gl.ensureUsers(test.id === 'AUTO4' ? 30 : 40);
     audit.add(...gl.credentials);
-    const port = await availablePort();
+    const reservation = await reserveCasePort();
+    cleanup.push(reservation.close);
+    const port = reservation.port;
     const publicUrl = gl.detentPublicUrl(port);
-    const image = test.id === 'L1' ? 'detent-blackbox:' + gl.groupPath : undefined;
+    const image = 'detent-blackbox:' + gl.groupPath;
+    const lifecycle = test.id === 'L1';
     const bootstrapEnv: Record<string, string> = {
       GITLAB_BASE_URL: stack.gitlabUrl, GITLAB_ADMIN_TOKEN: stack.gitlabAdminToken, GITLAB_TOKEN: botToken, GITLAB_WEBHOOK_SECRET: hookSecret,
       DETENT_PUBLIC_URL: publicUrl, DETENT_HUB_PROJECT: gl.hubProjectPath,
@@ -255,12 +221,10 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
     };
     const envFile = join(tmp, '.env');
     const common = { cwd: root, timeout: 240000, signal };
-    if (image) {
-      await run('docker', ['build', '-t', image, '-f', 'Dockerfile', '.'], { ...common, timeout: 900000, maxBuffer: 16 * 1024 * 1024 });
-      cleanup.push(() => run('docker', ['image', 'rm', image], { timeout: 45000 }));
-    }
+    await buildCaseImage(image, signal);
+    cleanup.push(() => run('docker', ['image', 'rm', image], { timeout: 45000 }));
     const bootstrap = async (initial = false) => {
-      if (image) {
+      if (lifecycle) {
         // Seed a previous template edition on the initial installation. The upgrade
         // uses the current official files baked into the very same Docker image.
         const selector: string[] = [];
@@ -269,7 +233,7 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
           await cp(join(root, 'examples/hub-workspace'), templates, { recursive: true });
           const agent = join(templates, 'AGENTS.md'), skill = join(templates, 'skills/env-topology/SKILL.md');
           const [currentAgent, currentSkill] = await Promise.all([agent, skill].map(path => readFile(path, 'utf8')));
-          const previousAgent = currentAgent.split('\n').filter(line => !line.includes('detent_watch')).join('\n');
+          const previousAgent = currentAgent.split('\n').filter(line => !line.includes('等待时记录')).join('\n');
           const previousSkill = currentSkill.split('\n## 默认环境矩阵')[0];
           assert.notEqual(previousAgent, currentAgent, 'Missing AGENTS.md edition delta');
           assert.notEqual(previousSkill, currentSkill, 'Missing Skill edition delta');
@@ -299,7 +263,7 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
     const [web = unused, api = unused, ansible = unused, helm = unused] = targets;
     const hub = hubProject.id;
     assert.equal(Number(config.GITLAB_HUB_PROJECT_ID), hub);
-    if (promote) await gl.syncProjectMembers(hub, botId);
+    await Promise.all([hubProject, ...targets].map(project => gl.syncProjectMembers(project.id, botId)));
     const users = { version: 1, users: ['sre', 'dev', 'dev2'].map(name => ({
       id: 'e2e-' + name, display_name: name, active: true, roles: name === 'sre' ? ['prod_approver', 'mr_approver'] : [],
       gitlab: { username: 'e2e-' + name },
@@ -308,7 +272,7 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
     if (!promote) await gl.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Import service configuration');
     if (['C3', 'R1'].includes(test.id)) await seed(gl, ansible.id, 'ansible-infra');
     if (['C4', 'R2', 'S1'].includes(test.id)) await seed(gl, helm.id, 'helm-charts');
-    if (!image) {
+    if (!lifecycle) {
       const caps = JSON.parse(await gl.getFile(hub, 'capabilities.json'));
       caps.jumpserver.base_url = stack.jumpserverUrl;
       if (['AUTO3', 'AUTO4'].includes(test.id)) {
@@ -352,8 +316,7 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
       ...config, ...models, HOST: '0.0.0.0', PORT: String(port), TZ: 'UTC',
       MYSQL_HOST: stack.mysql.host, MYSQL_PORT: String(stack.mysql.port), MYSQL_USER: stack.mysql.user,
       MYSQL_PASSWORD: stack.mysql.password, MYSQL_DATABASE: stack.mysql.database, DELIVERY_JOB_POLL_INTERVAL_MS: '1000',
-      ...(!image && { PATH: ['C4', 'R2', 'S1'].includes(test.id) ? await ensureLocalHelmPath() : process.env.PATH ?? '',
-        DETENT_SECRET_JMS_AK_ID: stack.jumpserverAccessKeyId,
+      ...(!lifecycle && { DETENT_SECRET_JMS_AK_ID: stack.jumpserverAccessKeyId,
         DETENT_SECRET_JMS_AK_SECRET: stack.jumpserverAccessKeySecret }),
       ...(token && { DETENT_SECRET_CUSTOM_MCP_TOKEN: token }),
       ...(jevUrl && { JEV_PROVIDER: 'custom', JEV_MODEL: 'unavailable', JEV_API_KEY: '',
@@ -361,13 +324,14 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
       ...(test.id === 'R3' && { LEASE_TTL_SECONDS: '15', WATCHDOG_INTERVAL_MS: '15000' }),
       ...(test.id === 'R4' && { WATCHDOG_INTERVAL_MS: '15000' }),
     };
-    pod = podHandle(env, tmp, audit, signal, image);
+    await reservation.close();
+    pod = podHandle(env, audit, signal, image);
     try { await pod.start(test.id === 'R3' ? 'pod-a' : 'pod-' + hub); }
     catch (e) {
       throw Error('Pod startup failed (WATCHDOG_INTERVAL_MS=' + env.WATCHDOG_INTERVAL_MS + '): ' + errorText(e), { cause: e });
     }
-    driver = new Driver({ gl, hub, database: stack.mysql.database, web, api, ansible, helm, botId, tmp, hookSecret, hookUrl: publicUrl + '/webhooks/gitlab',
-      target: stack.targetContainerName, pod, timeout, cleanup, addSecrets: (...values) => audit.add(...values), mcp, upgrade: image ? bootstrap : undefined });
+    driver = new Driver({ gl, hub, db: caseDb, database: stack.mysql.database, web, api, ansible, helm, botId, tmp, hookSecret, hookUrl: publicUrl + '/webhooks/gitlab',
+      target: stack.targetContainerName, pod, timeout, cleanup, addSecrets: (...values) => audit.add(...values), mcp, upgrade: lifecycle ? bootstrap : undefined });
     if (test.suite === 'autonomy') {
       // GitLab publishes new private projects before inherited access is visible to the members' PATs.
       const actors = test.id === 'AUTO4' ? ['dev', 'sre', 'reporter'] as const : ['dev', 'sre'] as const;
@@ -381,12 +345,18 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
     pod.check();
   } catch (e) {
     errors.push(errorText(e));
+    if (pod?.diagnostic()) errors.push(pod.diagnostic());
     await finish('Read Hub Issue for failure diagnosis', async () => {
       const context = await driver?.issueDiagnostic(text => audit.redact(text));
       if (context) errors.push(context);
     });
   } finally {
-    await finish('Stop delivery', async () => pod?.stop());
+    try { await pod?.stop(); }
+    catch (error) { keepSchema = true; errors.push('Pod 关闭未确认，保留用例库 ' + stack.mysql.database + ': ' + errorText(error)); }
+    if (driver) {
+      try { await stopCaseJobs(stack); }
+      catch (error) { keepSchema = true; errors.push('保留待核对的用例库 ' + stack.mysql.database + ': ' + errorText(error)); }
+    }
     audit.add(...gl.credentials);
     await finish('GitLab discovery and audit', async () => {
       for (const p of await gl.listProjects()) await finish('Audit project ' + p.id, async () => {
@@ -405,7 +375,9 @@ async function runCase(test: TestCase, signal: AbortSignal, parallel: boolean) {
     await finish('GitLab group and credential cleanup', gl.close);
     await finish('Temporary directory cleanup', () => rm(tmp, { recursive: true, force: true }));
   }
-  if (errors.length) throw Error(audit.redact(errors.join('\n')));
+  const details = audit.redact(errors.join('\n'));
+  if (keepSchema) throw new UnconfirmedCaseShutdown(details);
+  if (errors.length) throw Error(details);
 }
 
 async function main() {
@@ -426,8 +398,9 @@ async function main() {
     const worker = async () => {
       for (const test of queue) {
         if (stop.signal.aborted) return;
-        try { await runCase(test, stop.signal, concurrency > 1 && selected.length > 1); console.log('PASS ' + test.id); }
+        try { await runCase(test, stop.signal); console.log('PASS ' + test.id); }
         catch (e) {
+          if (e instanceof UnconfirmedCaseShutdown) stop.abort(e);
           failures.push(test.id);
           console.error('FAIL ' + test.id + '\n' + (e instanceof Error ? e.message : String(e)));
         }

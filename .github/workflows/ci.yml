@@ -19,6 +19,26 @@ jobs:
     name: Verify (Node ${{ matrix.node-version }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_DATABASE: detent_test
+          MYSQL_USER: detent_test
+          MYSQL_PASSWORD: detent_test
+          MYSQL_ROOT_PASSWORD: ci-root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysql --protocol=TCP -h 127.0.0.1 -udetent_test -pdetent_test detent_test -e 'SELECT 1'"
+          --health-interval=5s --health-timeout=5s --health-retries=25
+    env:
+      DETENT_TEST_MYSQL: '1'
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: detent_test
+      MYSQL_USER: detent_test
+      MYSQL_PASSWORD: detent_test
     strategy:
       fail-fast: false
       matrix:
@@ -50,7 +70,7 @@ jobs:
         run: npm run build
 
       - name: Verify ESM package exports
-        run: node --input-type=module -e "import '@detent/core'; import '@detent/claude-code-bridge'; import '@detent/delivery'"
+        run: node --input-type=module -e "import '@detent/core'; import '@detent/claude-code-bridge'; import '@detent/delivery'; import '@detent/notify'"
 
   ocr-review:
     name: OpenCodeReview

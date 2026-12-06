@@ -54,7 +54,7 @@ services:
       - gitlab-data:/var/opt/gitlab
 
   gitlab-runner:
-    image: gitlab/gitlab-runner:alpine-v18.3.0
+    build: ./gitlab-runner
     depends_on: [gitlab]
     command: ["run", "--working-directory", "/home/gitlab-runner", "--user", "gitlab-runner"]
     volumes:

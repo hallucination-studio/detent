@@ -9,12 +9,14 @@ export interface Pod {
   start(id: string): Promise<void>;
   stop(crash?: boolean): Promise<boolean>;
   check(): void;
+  diagnostic(): string;
 }
 
 export interface Context {
   gl: E2EGitLabDriver;
   hub: number;
   database: string;
+  db: import('mysql2/promise').Connection;
   web: Project;
   api: Project;
   ansible: Project;

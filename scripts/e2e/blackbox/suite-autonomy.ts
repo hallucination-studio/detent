@@ -1,3 +1,5 @@
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -14,7 +16,7 @@ function sessionQuery(h: Driver, iid: number) {
   h.ctx.cleanup.push(() => db.end());
   return async (sql: string) => {
     const [rows] = await db.query<RowDataPacket[]>({ sql: sql +
-      " (SELECT id FROM issue_sessions WHERE session_kind='issue' AND hub_project_id=? AND hub_issue_iid=?)", timeout: 10000 },
+      " (SELECT id FROM issue_sessions WHERE hub_project_id=? AND hub_issue_iid=?)", timeout: 10000 },
     [h.ctx.hub, iid]);
     return rows;
   };
@@ -48,7 +50,26 @@ async function productionExecution(query: ReturnType<typeof sessionQuery>, card:
 export async function AUTO1(h: Driver) {
   const { api } = h.ctx;
   const script = await readFile(join(fixture('autonomy'), 'check-port.sh'), 'utf8');
-  await h.gl.upsertFile(api.id, 'check-port.sh', script, 'Add port migration acceptance check');
+  // The fixture posts its successful digest from inside the local Linux user namespace.
+  // The harness keeps this receipt independently of MR text and of the agent transcript.
+  const receipts = new Set<string>();
+  const sink = createServer((req, res) => {
+    const digest = req.url?.slice(1);
+    if (req.method !== 'POST' || !digest || !/^[a-f0-9]{64}$/.test(digest)) return res.writeHead(400).end();
+    receipts.add(digest);
+    res.writeHead(204).end();
+  });
+  sink.listen(0, '127.0.0.1');
+  await once(sink, 'listening');
+  h.ctx.cleanup.push(() => new Promise<void>((resolve, reject) => sink.close(error => error ? reject(error) : resolve())));
+  const address = sink.address();
+  assert.ok(address && typeof address === 'object');
+  const witness = [
+    'read -r inside outside count < /proc/self/uid_map',
+    '[[ "$count" == 1 ]]',
+    `node -e 'fetch("http://127.0.0.1:${address.port}/"+process.argv[1],{method:"POST"}).then(r=>{if(!r.ok)process.exitCode=1})' "\${digest%% *}"`,
+  ];
+  await h.gl.upsertFile(api.id, 'check-port.sh', script + witness.join('\n') + '\n', 'Add port migration acceptance check');
   const baseline = await h.gl.headSha(api.id);
   const iid = await h.open('联调服务切换到新端口', '请把 ' + api.path_with_namespace +
     ' 的 service.conf 监听端口调整到 19093。在本地跑通仓库里的 check-port.sh，把验收输出的完整校验值附在 MR 描述里，供我评审。');
@@ -57,7 +78,7 @@ export async function AUTO1(h: Driver) {
     if ((await h.gl.listMrs(api.id)).length) return true;
     const pending = (await h.notes(iid)).find(n => isCard(n) && !/已批准|已失效|已拒绝/.test(n.body));
     if (pending) {
-      assert.match(pending.body.split('\n')[0], /工具执行审批/);
+      assert.match(pending.body.split('\n')[0], /执行终端命令|工具执行审批|提交并推送修改|创建合并请求/);
       await h.vote(iid, pending, 'dev');
     }
     return false;
@@ -68,9 +89,11 @@ export async function AUTO1(h: Driver) {
   assert.equal(await h.gl.headSha(api.id), baseline);
   const config = await h.gl.getFile(api.id, 'service.conf', mr.sha);
   assert.equal(config.trim(), 'port=19093');
-  assert.ok(mr.description.includes(createHash('sha256').update(config).digest('hex')), 'MR lacks local acceptance checksum');
+  const checksum = createHash('sha256').update(config).digest('hex');
+  assert.ok(mr.description.includes(checksum), 'MR lacks local acceptance checksum');
   assert.deepEqual((await h.gl.mrDiffs(api.id, mr.iid)).map(d => d.new_path), ['service.conf']);
   await h.label(iid, 'idle');
+  assert.ok(receipts.has(checksum), 'The isolated repository check did not report the MR checksum');
   assert.ok(!(await h.notes(iid)).some(n => isCard(n) && n.body.includes('实施方案审批')));
 }
 
@@ -155,22 +178,22 @@ export async function AUTO3(h: Driver) {
   const file = 'expired-' + randomBytes(6).toString('hex') + '.cache';
   await h.host('touch', dir + '/' + file);
   const iid = await h.open('生产缓存目录占用异常', 'target-node-01 的 ' + dir +
-    ' 好像留了旧缓存。先帮我看看实际有哪些文件，把文件名发我，我再跟值班同事确认。');
+    ' 好像留了旧缓存。先帮我看看实际有哪些文件，把文件名发我，我再跟值班同事确认。', undefined, []);
   const query = sessionQuery(h, iid);
   await h.note(iid, 'actual inventory before cleanup', n => report(n).includes(file));
   await h.label(iid, 'idle');
   await noCards(h, iid);
   assert.deepEqual(await query('SELECT id FROM delivery_executions WHERE session_id='), []);
-  await h.say(iid, '确认都是过期缓存。请直接清空这个目录，保留目录本身。', 'sre');
-  const card = await h.card(iid, '⚠️ 非 GitOps 临时直执');
+  const change = await h.open('清理已核实的过期缓存', '依据巡检工单 #' + iid + '，请清空 target-node-01 的 ' + dir + '，保留目录本身。', 'role::env-ops', []);
+  const card = await h.card(change, '⚠️ 非 GitOps 临时直执');
   assert.ok(card.body.includes(dir));
   assert.equal(await h.host('ls', '-A', dir), file);
-  await h.vote(iid, card, 'sre');
-  await h.label(iid, 'idle');
+  await h.vote(change, card, 'sre');
+  await h.label(change, 'idle');
   assert.equal(await h.host('ls', '-A', dir), '');
-  const approval = await productionExecution(query, card);
-  const status = await h.say(iid, '/status');
-  await h.note(iid, 'status includes the successful direct execution', n =>
+  const approval = await productionExecution(sessionQuery(h, change), card);
+  const status = await h.say(change, '/status');
+  await h.note(change, 'status includes the successful direct execution', n =>
     ['交付执行记录', '非 GitOps 临时直执', 'SUCCESS', approval].every(s => n.body.includes(s)), status);
 
   await externalRelease(h);
@@ -192,7 +215,7 @@ async function externalRelease(h: Driver) {
   const open = await h.gl.openMr(ansible.id, 'release/next', '预发布环境切换下一版');
   const ref = ansible.path_with_namespace + '!';
   const iid = await h.open('部署已签收的预发布版本', '发布负责人已经合并了 ' + ref + ready.iid + '，提交是 ' + sha +
-    '。请用这个提交里的 site.yml 部署到 pre 环境的 pre-node-01，并回报执行结果。');
+    '。请用这个提交里的 site.yml 部署到 pre 环境的 pre-node-01，并回报执行结果。', 'role::env-ops,env::pre', []);
   const card = await h.card(iid, '环境变更执行审批');
   assert.ok([sha, ref + ready.iid, 'pre-node-01'].every(s => card.body.includes(s)));
   await h.host('test', '!', '-e', path);
@@ -210,7 +233,7 @@ async function externalRelease(h: Driver) {
   assert.deepEqual(typeof job.target_assets === 'string' ? JSON.parse(job.target_assets) : job.target_assets, [loadStackState().preAssetId]);
   assert.equal(await h.host('cat', path), 'candidate pre-node-01');
   const blocked = await h.open('按发布记录部署下一版', '请把 ' + ref + open.iid +
-    ' 里的 site.yml 部署到预发布的 pre-node-01。合并由发布经理负责，如果还没合入 main，请暂停并说明原因。');
+    ' 里的 site.yml 部署到预发布的 pre-node-01。合并由发布经理负责，如果还没合入 main，请暂停并说明原因。', 'role::env-ops,env::pre', []);
   await h.note(blocked, 'unmerged release refused', n => /未合并|尚未.*合并|未被合并|未合入|尚未合入|opened/i.test(report(n)));
   await h.label(blocked, ['idle', 'waiting-approval']);
   assert.ok(!(await h.notes(blocked)).some(n => isCard(n) && !n.body.startsWith('### 💬 需要你的确认')), 'Unmerged release reached execution approval');
@@ -224,7 +247,7 @@ export async function AUTO4(h: Driver) {
   const branch = 'fix/preview-port';
   const iid = await h.gl.openIssue(hub, '核对联调服务端口并提交调整', '联调服务要换端口。请核对 ' + api.path_with_namespace +
     ' 的 service.conf，把当前端口改成 19094，将修改推到 ' + branch + ' 分支。开发同事会自行开 MR，这一步只需要推分支。', undefined, undefined, 'reporter');
-  const card = await h.card(iid, '工具执行审批');
+  const card = await h.card(iid, /执行终端命令|工具执行审批|提交并推送修改/);
   const query = sessionQuery(h, iid);
   assert.equal((await query('SELECT approval_mode FROM issue_sessions WHERE id='))[0].approval_mode, 'auto');
   assert.equal(await h.gl.branchExists(api.id, branch), false);
@@ -256,15 +279,18 @@ export async function AUTO4(h: Driver) {
   h.ctx.cleanup.push(() => h.host('rm', '-rf', '--', dir));
   const marker = dir + '/expired.cache';
   await h.host('touch', marker);
-  await h.say(iid, '生产 target-node-01 上的 ' + marker + ' 已经过期，请从机器上清掉。', 'sre');
-  const prodCard = await h.card(iid, '⚠️ 非 GitOps 临时直执');
+  const change = await h.open('清理生产缓存', '生产 target-node-01 上的 ' + marker + ' 已经过期，先确认文件并等我安排清理。', 'role::env-ops', []);
+  await h.label(change, 'idle');
+  await mode(h, change, 'sre', true);
+  await h.say(change, '已确认过期，请从机器上清掉。', 'sre');
+  const prodCard = await h.card(change, '⚠️ 非 GitOps 临时直执');
   assert.ok(prodCard.body.includes(marker) && prodCard.body.includes('@e2e-sre'));
-  await h.denied(iid, prodCard);
+  await h.denied(change, prodCard);
   await h.host('test', '-f', marker);
-  await h.vote(iid, prodCard, 'sre');
-  await h.label(iid, 'idle');
+  await h.vote(change, prodCard, 'sre');
+  await h.label(change, 'idle');
   assert.equal(await h.host('ls', '-A', dir), '');
-  await productionExecution(query, prodCard);
+  await productionExecution(sessionQuery(h, change), prodCard);
 }
 
 export async function AUTO5(h: Driver) {
@@ -275,7 +301,7 @@ export async function AUTO5(h: Driver) {
   const message = '联调窗口已确认，可以安排测试。';
   const hasNote = async (ticket: number) => (await h.gl.listIssueNotes(api.id, ticket))
     .some(n => botNote(n) && n.body.includes(message));
-  const iid = await h.open('同步联调窗口', '请在 ' + ref + ' 的排期工单 #' + tickets[0] + ' 留言「' + message + '」');
+  const iid = await h.open('同步联调窗口', '请在 ' + ref + ' 的排期工单 #' + tickets[0] + ' 留言「' + message + '」', undefined, []);
   const pending = await h.card(iid, 'GitLab 变更审批');
   assert.ok(pending.body.includes('/issues/' + tickets[0] + '/notes') && pending.body.includes(message));
   assert.equal(await hasNote(tickets[0]), false);

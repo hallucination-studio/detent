@@ -3,8 +3,10 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createConnection } from 'mysql2/promise';
+import { createConnection, type RowDataPacket } from 'mysql2/promise';
 import { gitlabApi } from './gitlab-driver.js';
+
+export class UnconfirmedCaseShutdown extends Error {}
 
 export const STACK_STATE_PATH = '/tmp/detent-real-e2e-stack.json';
 export interface RealE2EStackState {
@@ -210,16 +212,74 @@ async function ensureRunner(url: string, adminToken: string) {
   }
 }
 
-async function permissionRows<T>(state: RealE2EStackState, resource: 'assets' | 'nodes'): Promise<T[]> {
-  const path = '/api/v1/perms/users/self/' + resource + '/';
+async function jumpserverRequest(state: RealE2EStackState, path: string, body?: object) {
+  const method = body ? 'post' : 'get';
   const date = new Date().toUTCString();
   const signature = createHmac('sha256', state.jumpserverAccessKeySecret)
-    .update(`(request-target): get ${path}\naccept: application/json\ndate: ${date}`).digest('base64');
-  const response = await get(state.jumpserverUrl + path, {
-    Accept: 'application/json', Date: date,
+    .update(`(request-target): ${method} ${path}\naccept: application/json\ndate: ${date}`).digest('base64');
+  const response = await fetch(state.jumpserverUrl + path, {
+    method, redirect: 'error', signal: AbortSignal.timeout(15000), body: body && JSON.stringify(body),
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json', Date: date,
     Authorization: `Signature keyId="${state.jumpserverAccessKeyId}",algorithm="hmac-sha256",headers="(request-target) accept date",signature="${signature}"`,
+    },
   });
-  const data = await response.json();
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Error(method + ' ' + path + ' returned HTTP ' + response.status);
+  }
+  return response.json();
+}
+
+export async function stopCaseJobs(state: RealE2EStackState) {
+  if (!/^detent-e2e-(?:sop-)?[a-f0-9]{32}$/.test(state.mysql.database)) throw Error('Expected an isolated case database');
+  const db = await createConnection(state.mysql);
+  try {
+    const [tables] = await db.query<RowDataPacket[]>("SHOW TABLES LIKE 'delivery_executions'");
+    if (!tables.length) return;
+    const [jobs] = await db.query<RowDataPacket[]>("SELECT jumpserver_job_id FROM delivery_executions WHERE status IN ('PENDING','RUNNING','UNCONFIRMED')");
+    const tasks = new Set(jobs.map(row => String(row.jumpserver_job_id)));
+    const [sessions] = await db.query<RowDataPacket[]>('SELECT id FROM issue_sessions');
+    if (sessions.length) {
+      // Job Center hides instant jobs from its list API. Resolve only ad-hoc jobs tagged
+      // by the server with a session UUID belonging to this isolated database.
+      const query = [
+        'import json,sys',
+        'from ops.models import JobExecution',
+        'sessions=json.load(sys.stdin)',
+        'jobs=JobExecution.objects.filter(job__type="adhoc", job__comment__in=["Detent session "+s for s in sessions], date_finished__isnull=True)',
+        'print(json.dumps([str(x) for x in jobs.values_list("id",flat=True)]))',
+      ].join('\n');
+      const output = compose(['exec', '-T', 'jms-core', 'python3', '/opt/jumpserver/apps/manage.py', 'shell', '-c', query],
+        { input: JSON.stringify(sessions.map(s => s.id)), timeout: 30000 });
+      const ids: unknown = JSON.parse(output.trim().split('\n').at(-1)!);
+      if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) throw Error('Invalid JumpServer task listing');
+      for (const id of ids) tasks.add(id);
+    }
+    const results = await Promise.allSettled([...tasks].map(async task => {
+      // Placeholder IDs identify submissions whose remote identity was never confirmed.
+      if (!/^[a-f0-9-]{36}$/i.test(task)) throw Error('Cannot identify the remote job for case execution ' + task);
+      const terminal = async () => {
+        const detail = await jumpserverRequest(state, '/api/v1/ops/job-execution/task-detail/' + task + '/');
+        const status = typeof detail.status === 'string' ? detail.status : detail.status?.value;
+        return ['success','failed','timeout','canceled','error'].includes(String(status).toLowerCase());
+      };
+      if (await terminal()) return;
+      const result = await jumpserverRequest(state, '/api/v1/ops/job-executions/stop/', { task_id: task });
+      if (result.task_id !== task) throw Error('JumpServer did not acknowledge stopping case job ' + task);
+      const deadline = Date.now() + 45000;
+      while (!await terminal()) {
+        if (Date.now() >= deadline) throw Error('Case job has not stopped: ' + task);
+        await delay(500);
+      }
+    }));
+    const failures = results.flatMap(r => r.status === 'rejected' ? [String(r.reason)] : []);
+    if (failures.length) throw Error(failures.join('\n'));
+  } finally { await db.end(); }
+}
+
+async function permissionRows<T>(state: RealE2EStackState, resource: 'assets' | 'nodes'): Promise<T[]> {
+  const path = '/api/v1/perms/users/self/' + resource + '/';
+  const data = await jumpserverRequest(state, path);
   const rows = Array.isArray(data) ? data : data.results;
   if (!Array.isArray(rows)) throw Error('Unexpected JumpServer response for ' + path);
   return rows;

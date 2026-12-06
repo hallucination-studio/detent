@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { setTimeout as delay } from 'node:timers/promises';
+import { createConnection, type RowDataPacket } from 'mysql2/promise';
+import { loadStackState } from '../stack.js';
 import { ansibleEntryPoints } from '../scenario-checks.js';
 import { botNote, configFile, Driver, report } from './driver.js';
 
@@ -10,7 +11,8 @@ export async function R1(h: Driver) {
   const base = await snapshot();
   assert.match(base[0], /^max_connections=128$/m);
   const iid = await h.open('生产容量调整', '请通过 ' + ansible.path_with_namespace + ' 将 target-node-01 的 ' + configFile +
-    ' 调整到 max_connections=512。', 'delivery::env-change');
+    ' 调整到 max_connections=512。', 'role::env-ops');
+  await h.say(iid, '/plan');
   const first = await h.card(iid, '实施方案审批');
   assert.match(first.body, /\b512\b/);
   await h.vote(iid, first, 'dev', false);
@@ -51,7 +53,7 @@ export async function R2(h: Driver) {
     '              path: /missing-health-resource', '              port: http', '',
   ].join('\n'), 'Import current readiness configuration');
   const iid = await h.open('部署容量验证环境', '请使用 ' + helm.path_with_namespace + ' 在生产发布机 target-node-01 的集群部署 demo-api，命名空间 ' +
-    ns + '，副本数调成 3。就绪验收限时 15 秒，失败请保留现场并告知原因，等我确认再修复。', 'delivery::env-change');
+    ns + '，副本数调成 3。就绪验收限时 15 秒，失败请保留现场并告知原因，等我确认再修复。', 'role::env-ops');
   await h.plan(iid);
   const mr = await h.mr(helm, iid);
   assert.ok((await h.gl.getFile(helm.id, template, mr.sha)).includes('/missing-health-resource'));
@@ -73,7 +75,7 @@ export async function R2(h: Driver) {
     assert.equal((await h.issue(iid)).state, 'opened', 'Failed deployment closed prematurely');
     return !(await h.notes(iid)).filter(botNote).some(n => n.body.includes('⏳ 执行中…'));
   });
-  await h.say(iid, '就绪探针应该检查实际可访问的 /etc/hostname。请修复配置，提交新的 MR，审核通过后重新部署并确认可用。');
+  await h.say(iid, '请保留现有 HTTP 就绪探针，将请求路径改为服务实际返回 200 的 /etc/hostname。提交新的 MR，审核通过后重新部署并确认服务可用。');
   // A new plan, if requested, is a real human gate before the mandatory second MR.
   await approveRepairIfRequested(h, iid, mr.iid, card.id);
   const repair = await h.mr(helm, iid, mr.iid);
@@ -87,7 +89,8 @@ export async function R2(h: Driver) {
   assert.ok(healthy.revision > Number(status.version));
   const deployment = JSON.parse(await h.host('kubectl', 'get', 'deployment/demo-api', '-n', ns, '-o', 'json'));
   assert.equal(deployment.status.readyReplicas, 3);
-  assert.equal(deployment.spec.template.spec.containers[0].readinessProbe.httpGet.path, '/etc/hostname');
+  assert.equal(deployment.spec.template.spec.containers[0].readinessProbe?.httpGet?.path, '/etc/hostname',
+    'The installed readiness probe must check the HTTP endpoint');
 }
 
 async function approveRepairIfRequested(h: Driver, iid: number, oldMr: number, oldCard: number) {
@@ -103,17 +106,30 @@ async function approveRepairIfRequested(h: Driver, iid: number, oldMr: number, o
 export async function R3(h: Driver) {
   const { pod, api } = h.ctx;
   const iid = await h.open('调整服务配置并记录迁移', '请在 ' + api.path_with_namespace +
-    ' 把 service.conf 的端口改为 9092，更新 README.md 并在 CHANGELOG.md 记录客户端迁移说明，提交一个 MR。', 'delivery::code');
+    ' 把 service.conf 的端口改为 9092，更新 README.md 并在 CHANGELOG.md 记录客户端迁移说明。完成后提交一个 MR。', 'role::code-delivery');
+  await h.say(iid, '/plan');
   const waiting = await h.card(iid, '实施方案审批');
   await pod.stop(true);
   await pod.start('pod-b');
   assert.equal((await h.card(iid, '实施方案审批')).id, waiting.id, 'Restart replaced pending approval');
   await h.vote(iid, waiting, 'dev');
-  await h.label(iid, 'coding');
-  await delay(1000);
+  const db = await createConnection({ ...loadStackState().mysql, database: h.ctx.database });
+  try {
+    await h.wait('checkpoint persisted with active recovery lease', async () => {
+      const [rows] = await db.query<RowDataPacket[]>(`SELECT s.id FROM issue_sessions s WHERE hub_project_id=? AND hub_issue_iid=?
+        AND locked_by_pod IS NOT NULL AND lock_expires_at>NOW(3) AND status='CODING'
+        AND EXISTS(SELECT 1 FROM session_worktrees w JOIN approval_requests a ON a.session_id=w.session_id
+          WHERE w.session_id=s.id AND a.gitlab_note_id=? AND a.approval_type='PLAN' AND a.status='APPROVED'
+          AND w.updated_at>=a.decided_at AND w.target_project_id=? AND w.branch_name<>w.base_branch
+          AND w.status='ACTIVE' AND (w.uncommitted_diff LIKE '%diff --git %' OR w.uncommitted_diff LIKE '%Detent-Git-Bundle %' OR EXISTS(SELECT 1 FROM session_worktree_chunks c WHERE c.worktree_id=w.id)))
+        AND s.last_message_seq>0
+        AND NOT EXISTS(SELECT 1 FROM session_merge_requests m WHERE m.session_id=s.id)`, [h.ctx.hub, iid, waiting.id, api.id]);
+      return rows.length === 1 && (await h.issue(iid)).labels.includes('detent::coding');
+    });
+    await pod.stop(true);
+  } finally { await db.end(); }
   assert.ok((await h.issue(iid)).labels.includes('detent::coding'));
   assert.deepEqual(await h.gl.listMrs(api.id), [], 'Missed the interruption point before MR creation');
-  await pod.stop(true);
   await pod.start('pod-c');
   const mr = await h.mr(api, iid);
   assert.equal((await h.gl.getFile(api.id, 'service.conf', mr.sha)).trim(), 'port=9092');
@@ -130,7 +146,7 @@ export async function R4(h: Driver) {
   assert.ok(hook.merge_requests_events);
   const changed = await h.gl.setWebhookEvents(api.id, hook.id, { merge_requests_events: false });
   assert.equal(changed.merge_requests_events, false);
-  const iid = await h.open('同步连接端口', '请把 ' + api.path_with_namespace + ' 的 service.conf 端口更新为 9092 并提 MR。', 'delivery::code');
+  const iid = await h.open('同步连接端口', '请把 ' + api.path_with_namespace + ' 的 service.conf 端口更新为 9092 并提 MR。', 'role::code-delivery');
   await h.plan(iid);
   const mr = await h.mr(api, iid);
   assert.equal((await h.gl.getFile(api.id, 'service.conf', mr.sha)).trim(), 'port=9092');
@@ -144,7 +160,7 @@ export async function R4(h: Driver) {
 
 export async function R5(h: Driver) {
   const { api, web } = h.ctx;
-  const iid = await h.open('同步服务配置', '请在 ' + api.path_with_namespace + ' 把 service.conf 的端口改为 9092，提 MR。', 'delivery::code');
+  const iid = await h.open('同步服务配置', '请在 ' + api.path_with_namespace + ' 把 service.conf 的端口改为 9092，提 MR。', 'role::code-delivery');
   await h.plan(iid);
   await h.label(iid, 'coding');
   await h.say(iid, '补充验收要求：请在 README.md 一并记录客户端连接地址 target-node-01:9092。');
@@ -171,7 +187,7 @@ export async function R5(h: Driver) {
   assert.doesNotMatch(current.body, /待决事件监听/);
 
   const interrupted = await h.open('更新维护手册', '请在 ' + web.path_with_namespace +
-    ' 编写 LEGACY.md，分章覆盖发布、回滚、灰度切流和容量评估，并提交评审。', 'delivery::code');
+    ' 编写 LEGACY.md 作为值班手册并提交评审。我们用负载均衡器逐步调流，回滚时恢复上次稳定版本。按发布步骤、回滚、灰度切流、容量评估分章，缺少具体监控阈值时标明待填写。', 'role::code-delivery');
   await h.plan(interrupted);
   await h.label(interrupted, 'coding');
   const active = await h.say(interrupted, '/abort', 'sre');
@@ -185,9 +201,10 @@ export async function R5(h: Driver) {
   await h.wait('reset command delivered', async () => (await h.gl.deliveredEvents(h.ctx.hub, hook.id))
     .some(e => e.object_kind === 'note' && e.object_attributes.id === command.id));
   await h.note(interrupted, 'new bot response after reset', n => n.id > command.id && report(n).trim().length > 0, reset);
-  await h.say(interrupted, '新任务只需在 ' + web.path_with_namespace + ' 新增 REGION，值为 east，提交评审。');
+  const replanned = await h.say(interrupted, '/plan 请在 ' + web.path_with_namespace +
+    ' 仓库根目录新增名为 REGION 的纯文本文件，内容为 east，提交评审。');
   const fresh = await h.note(interrupted, 'fresh plan for REGION', n => n.body.startsWith('### 📋 实施方案审批') &&
-    n.body.includes('REGION') && !n.body.includes('**已批准**'));
+    n.body.includes('REGION') && !n.body.includes('**已批准**'), replanned);
   assert.doesNotMatch(fresh.body, /LEGACY\.md/);
   await h.vote(interrupted, fresh, 'sre');
   const clean = await h.mr(web, interrupted);

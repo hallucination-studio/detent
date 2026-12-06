@@ -96,7 +96,8 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
           expect(await gate.preflight(action, { file_path }), file_path).toMatchObject({ behavior: 'deny' });
         expect(await gate.preflight('Read', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
       }
-      for (const file_path of ['projects/app/AGENT.md', 'projects/app/workflows/ci.yml', 'projects/app/notify.json', 'projects/app/capabilities.json'])
+      const directory = await gate.invokeExtension('mcp__detent__detent_checkout_worktree', { project: 1, branch_name: 'main' });
+      for (const file_path of ['AGENT.md', 'workflows/ci.yml', 'notify.json', 'capabilities.json'].map(name => 'projects/' + directory + '/' + name))
         expect(await gate.preflight('Write', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
       return 'verified';
     } };
@@ -153,7 +154,8 @@ it('honors an explicit plan for a unified change and keeps ordinary diagnostic r
   expect(gitlab.updateIssueNote.mock.lastCall?.[3]).not.toContain('Waiting for review.');
   run.mockImplementationOnce(async ({ gate }) => {
     expect(await gate.canUseTool('ExitPlanMode', { plan: 'Another plan' })).toMatchObject({ behavior: 'deny' });
-    expect(await gate.preflight('Edit', { file_path: 'config' })).toMatchObject({ behavior: 'allow' });
+    const directory = await gate.invokeExtension('mcp__detent__detent_checkout_worktree', { project: 1, branch_name: 'main' });
+    expect(await gate.preflight('Edit', { file_path: 'projects/' + directory + '/config' })).toMatchObject({ behavior: 'allow' });
     return 'Implemented.';
   });
   await pod.handleUserIntent(1, 2, { ...actor, type: 'APPROVE', targetNoteId: card!.gitlabNoteId! });

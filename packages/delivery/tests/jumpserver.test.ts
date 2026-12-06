@@ -360,6 +360,18 @@ it.each(['plan', 'default'] as const)('gates readonly inspection and lists asset
   expect(gitlab.createIssueNote).not.toHaveBeenCalled();
 });
 
+it('requires an environment card for explicit shell changes even for a Bot-owned nonproduction asset', async () => {
+  const config = loadDeliveryConfig(env);
+  config.environments = { pre: { match: ['web01'], approverTier: 'standard', ownerRefs: ['bot'], ownerBot: true } };
+  const { gate, session, client } = await setup('default', config);
+  session.approvalMode = 'turbo';
+  Object.assign(client, { getAsset: async (id: string) => ({ id, name: id, address: 'web01' }) });
+  const args = { asset_ids: ['web01'], commands: ['uptime'], intent: 'change', environment: 'pre' };
+  expect(await gate.preflight(asTool('exec'), args)).toBe('manual');
+  await expect(gate.invokeExtension(asTool('exec'), args)).rejects.toBeInstanceOf(ColdHold);
+  expect(client.runShell).not.toHaveBeenCalled();
+});
+
 it('keeps inspection on the readonly path when a command cannot be verified', async () => {
   const { gate, client, repo, session } = await setup('default', loadDeliveryConfig(env));
   await expect(gate.invokeExtension(asTool('exec'), { asset_ids: ['web01'], commands: ['sh -c uptime'], intent: 'inspect' }))

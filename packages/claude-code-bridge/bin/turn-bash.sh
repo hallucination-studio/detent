@@ -3,7 +3,7 @@ set -euo pipefail
 
 workspace=$DETENT_TURN_WORKSPACE
 scratch=$CLAUDE_CODE_TMPDIR
-mounts=(--unshare-all --unshare-user --share-net --disable-userns --die-with-parent --new-session --cap-drop ALL --dev /dev --proc /proc)
+mounts=(--unshare-all --unshare-user --unshare-net --disable-userns --die-with-parent --new-session --cap-drop ALL --dev /dev --proc /proc)
 for path in /usr/bin /usr/sbin /usr/lib /usr/lib64 /usr/libexec /usr/share /usr/include \
             /usr/local/bin /usr/local/lib /usr/local/include /etc/hosts /etc/resolv.conf \
             /etc/nsswitch.conf /etc/ssl/certs /etc/ssl/openssl.cnf /etc/ld.so.cache /etc/alternatives; do

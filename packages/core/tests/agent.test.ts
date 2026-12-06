@@ -1,3 +1,4 @@
+import { hubGovernancePaths } from '../src/index.js';
 import { shellApprovalReason } from '../src/agent/shell-permissions.js';
 import { it, expect, vi } from 'vitest';
 import { mkdtemp, realpath, appendFile, readFile, rm, symlink, link, mkdir, writeFile } from 'node:fs/promises';
@@ -6,7 +7,7 @@ import path from 'node:path';
 import { loadConfig } from '../src/config.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 import { PermissionGate, ColdHold } from '../src/agent/permission-gate.js';
-import { GitLabClient } from '../src/gitlab/client.js';
+import { bareProjects } from './bare-projects.js';
 import { EphemeralSandbox } from '../src/workspace/ephemeral-sandbox.js';
 import { createWorkspaceTools } from '../src/workspace/mcp-tools.js';
 import { TranscriptHydrator, transcriptPath } from '../src/agent/transcript-hydrator.js';
@@ -79,8 +80,10 @@ it('allows coding Bash and applies role, mode and credential checks before apply
     const input = { command: 'npm test' };
     session.permissionMode = 'default';
     expect(await new PermissionGate(ctx).canUseTool('Bash', input)).toMatchObject({ behavior: 'allow' });
+    for (const invalid of [{ command: 'pwd', dangerouslyDisableSandbox: true }, { command: 7 }])
+      expect(await new PermissionGate(ctx).preflight('Bash', invalid)).toMatchObject({ behavior: 'deny' });
     const nativeGrant = { name: 'Bash', input };
-    for (const profile of [{ readonly: true }, { disableBash: true }])
+    for (const profile of [{ readonly: true }, { disableBash: true }, { enabledNativeTools: ['Read'] }])
       expect(await new PermissionGate({ ...ctx, nativeGrant, profile }).canUseTool('Bash', input)).toMatchObject({ behavior: 'deny' });
     expect(await new PermissionGate(ctx).canUseTool('Bash', { command: 'echo ' + ctx.config.gitlabToken })).toMatchObject({ behavior: 'deny' });
     session.permissionMode = 'plan';
@@ -92,50 +95,80 @@ it('allows coding Bash and applies role, mode and credential checks before apply
 });
 
 it('checks the existing path prefix and protects workspace metadata on writes', async () => {
-  const { gate, root, session } = await setup();
+  const { ctx, repo, root, session } = await setup();
+  const scratch = await realpath(await mkdtemp(path.join(tmpdir(), 'detent-scratch-')));
+  const gate = new PermissionGate({ ...ctx, scratchDirectory: scratch });
   try {
-    session.permissionMode = 'plan';
-    await mkdir(path.join(root, 'src'));
-    await mkdir(path.join(root, '.git'));
-    await writeFile(path.join(root, 'src', 'file'), 'data');
-    await link(path.join(root, 'src', 'file'), path.join(root, 'hardlink'));
-    await symlink('src', path.join(root, 'inside'));
-    await symlink('.git', path.join(root, 'metadata'));
-    await symlink(path.dirname(root), path.join(root, 'outside'));
-    await symlink(path.join(path.dirname(root), 'missing-' + path.basename(root)), path.join(root, 'dangling'));
-
-    expect(await gate.canUseTool('Edit', { file_path: 'src/file' })).toMatchObject({ behavior: 'deny' });
+    const tree = path.join(root, 'projects/app');
+    await mkdir(path.join(tree, '.git'), { recursive: true });
+    await mkdir(path.join(tree, 'src'));
+    await writeFile(path.join(tree, 'src/file'), 'data');
+    await symlink('src', path.join(tree, 'inside'));
+    await symlink('.git', path.join(tree, 'metadata'));
+    await symlink(root, path.join(tree, 'outside'));
+    await symlink('absent', path.join(tree, 'dangling'));
+    await writeFile(path.join(root, 'policy'), 'original');
+    await link(path.join(root, 'policy'), path.join(tree, 'hardlink'));
+    const file = 'projects/app/src/file';
     session.permissionMode = 'default';
-    for (const tool of ['Read', 'Write']) {
-      for (const file_path of ['../secret', '~/.agent/settings.json', 'outside', 'outside/new/file', 'dangling', 'dangling/file'])
-        expect(await gate.canUseTool(tool, { file_path }), file_path).toMatchObject({ behavior: 'deny' });
-      for (const file_path of ['inside/file', 'inside/new/file', 'new/sub/file', 'hardlink'])
-        expect(await gate.canUseTool(tool, { file_path }), file_path).toMatchObject({ behavior: 'allow' });
+    expect(await gate.preflight('Write', { file_path: file })).toMatchObject({ behavior: 'deny' });
+    const row = await repo.upsertWorktree({ sessionId: session.id, directoryName: 'app', targetProjectId: 2,
+      targetProjectPath: 'team/app', repoHttpUrl: 'https://example.test/app', branchName: 'main', baseBranch: 'main',
+      status: 'ACTIVE', lastCommitSha: null, uncommittedDiff: null });
+    for (const tool of ['Write', 'Edit', 'MultiEdit']) {
+      for (const file_path of [file, 'projects/app/inside/new/file', path.join(scratch, 'result')])
+        expect(await gate.preflight(tool, { file_path }), file_path).toMatchObject({ behavior: 'allow' });
+      for (const file_path of ['config', ...hubGovernancePaths, 'projects/other/new', '../secret', '~/.agent/settings.json',
+        ...['hardlink', 'outside/new', 'dangling/file', 'metadata/config', '.agent/settings.json', 'src/.mcp.json', '.claude/x'].map(f => 'projects/app/' + f)])
+        expect(await gate.preflight(tool, { file_path }), file_path).toMatchObject({ behavior: 'deny' });
     }
-    for (const file_path of ['.git/config', '.agent/settings.json', 'src/.mcp.json', 'sub/.claude/settings.json', 'metadata/new/file']) {
-      expect(await gate.canUseTool('Write', { file_path }), file_path).toMatchObject({ behavior: 'deny' });
-      expect(await gate.canUseTool('Read', { file_path }), file_path).toMatchObject({ behavior: 'allow' });
-    }
+    expect(await gate.preflight('Read', { file_path: 'AGENTS.md' })).toMatchObject({ behavior: 'allow' });
+    expect(await gate.preflight('Read', { file_path: 'projects/app/hardlink' })).toMatchObject({ behavior: 'allow' });
+    for (const file_path of ['../secret', '~/.agent/settings.json', 'projects/app/dangling/file'])
+      expect(await gate.preflight('Read', { file_path })).toMatchObject({ behavior: 'deny' });
+    session.permissionMode = 'plan';
+    expect(await gate.preflight('Write', { file_path: file })).toMatchObject({ behavior: 'deny' });
+    session.permissionMode = 'default';
+    await repo.archiveWorktree(row.id);
+    expect(await gate.preflight('Write', { file_path: file })).toMatchObject({ behavior: 'deny' });
   } finally {
+    await rm(scratch, { recursive: true, force: true });
     await rm(root, { recursive: true, force: true });
   }
 });
-it('routes external workspace writes to approval in coding mode', async () => {
+it.each(['auto', 'turbo'] as const)('charges workspace writes in %s after the hard gates without a Jev decision or automatic card', async mode => {
   const { session, ctx, root } = await setup();
   try {
-    const host = new EphemeralSandbox(ctx.config, ctx.repo, new GitLabClient(ctx.config));
-    const extensionTools = createWorkspaceTools(host, { workspaceRoot: root, agentHome: root, rootDir: root }, session.id);
+    const host = new EphemeralSandbox(ctx.config, ctx.repo, await bareProjects(root));
+    const sandbox = { workspaceRoot: root, agentHome: root, rootDir: root };
+    await mkdir(path.join(root, 'projects'));
+    const { directoryName } = await host.checkout(sandbox, session.id, 2, 'topic', 'main', false);
+    const extensionTools = createWorkspaceTools(host, sandbox, session.id);
     const gate = new PermissionGate({ ...ctx, extensionTools });
+    const writes = [
+      ['detent_commit_and_push', { directory_name: directoryName, commit_message: 'Update app' }],
+      ['detent_create_mr', { project: 2, source_branch: 'topic', target_branch: 'main', title: 'Review app', description: 'Feature change' }],
+      ['detent_git_integrate', { directory_name: directoryName, mode: 'merge', refs: ['topic'] }],
+      ['detent_close_worktree', { directory_name: directoryName }],
+    ] as const;
+    session.approvalMode = mode;
     session.permissionMode = 'plan';
-    for (const name of ['detent_commit_and_push', 'detent_create_mr', 'detent_close_worktree'])
-      expect(await gate.preflight('mcp__detent__' + name, {})).toMatchObject({ behavior: 'deny' });
+    for (const [name, args] of writes) expect(await gate.preflight('mcp__detent__' + name, args)).toMatchObject({ behavior: 'deny' });
 
     for (const name of ['detent_list_projects', 'detent_checkout_worktree', 'detent_get_pipeline_status', 'detent_get_pipeline_job_log'])
       expect(await gate.preflight('mcp__detent__' + name, {})).toMatchObject({ behavior: 'allow' });
     session.permissionMode = 'default';
-    const authorized = new PermissionGate({ ...ctx, extensionTools, speakerAuthorized: true });
-    expect(await authorized.preflight('mcp__detent__detent_create_mr', { project: 1 })).toMatchObject({ behavior: 'allow' });
-    expect(await gate.preflight('mcp__detent__detent_create_mr', { project: 1 })).toBe('manual');
+    ctx.config.autoWriteLimit = writes.length;
+    const decide = vi.fn();
+    const authorized = new PermissionGate({ ...ctx, extensionTools, speakerAuthorized: true, decisionClient: { provider: 'custom', threshold: 0.9, decide } });
+    for (const [name, args] of writes) {
+      const tool = 'mcp__detent__' + name;
+      expect(await gate.preflight(tool, args)).toBe('manual');
+      expect(await authorized.canUseTool(tool, args)).toEqual({ behavior: 'allow', updatedInput: args });
+    }
+    expect(await authorized.preflight('mcp__detent__detent_commit_and_push', writes[0][1])).toBe('manual');
+    expect(decide).not.toHaveBeenCalled();
+    expect(await ctx.repo.getLatestApproval(session.id)).toBeNull();
     expect(await gate.preflight('detent_unknown', {})).toMatchObject({ behavior: 'deny' });
     expect(ctx.gitlab.createIssueNote).not.toHaveBeenCalled();
   } finally {
@@ -190,6 +223,9 @@ it.each([
   ['git log --grep=rm', false],
   ['docker volume prune', true],
   ['for item in *.md; do wc -l "$item"; done', false],
+  ['for values in *.yaml; do helm template demo . -f "$values"; done', false],
+  ['for chart in projects/*; do helm lint "$chart"; done', false],
+  ['for chart in projects/*; do helm upgrade demo "$chart"; done', true],
   ['for item in one two; do rm "$item"; done', true],
   ['for PATH in .; do ls; done', true],
   ['echo "--post-renderer" "--exec-path"', false],

@@ -34,7 +34,7 @@ function streamMessage(model: string, block: Block) {
   ].map(e => 'event: ' + e.type + '\ndata: ' + JSON.stringify(e) + '\n\n').join('');
 }
 
-async function localModel(next: (messages: string, system: string, tools: string[]) => Block) {
+async function localModel(next: (messages: string, system: string, tools: string[]) => Block | Promise<Block>) {
   const model = createServer(async (req, res) => {
     let raw = '';
     req.setEncoding('utf8');
@@ -44,7 +44,7 @@ async function localModel(next: (messages: string, system: string, tools: string
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ input_tokens: 10 }));
       return;
     }
-    const block: Block = body.stream && body.tools?.length ? next(JSON.stringify(body.messages), JSON.stringify(body.system), body.tools.map((tool: {name: string}) => tool.name)) : { type: 'text', text: 'Done.' };
+    const block: Block = body.stream && body.tools?.length ? await next(JSON.stringify(body.messages), JSON.stringify(body.system), body.tools.map((tool: {name: string}) => tool.name)) : { type: 'text', text: 'Done.' };
     res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(streamMessage(body.model, block));
   });
   model.listen(0, '127.0.0.1');
@@ -101,21 +101,34 @@ it('offers Bash only if the turn sandbox can run an isolated command', async () 
   const turns = await realpath(await mkdtemp(join(tmpdir(), 'detent-sdk-bash-')));
   onTestFinished(() => rm(turns, { recursive: true, force: true }));
   const root = join(turns, 'turn-a');
-  const commands = ['sh build.sh', 'sh change-policy.sh', 'sh create-policy.sh', 'sh write-outside.sh', 'sh read-sibling.sh', 'sh edit-metadata.sh', 'sh edit-mcp.sh', 'sh add-agent.sh'];
+  const requests: string[] = [];
+  const endpoint = createServer((req, res) => { requests.push(req.url!); res.end('reachable'); });
+  endpoint.listen(0, '127.0.0.1');
+  await once(endpoint, 'listening');
+  onTestFinished(() => { endpoint.close(); endpoint.closeAllConnections(); });
+  const url = 'http://127.0.0.1:' + (endpoint.address() as AddressInfo).port;
+  expect(await (await fetch(url + '/control')).text()).toBe('reachable');
+  const commands = ['sh build.sh', 'sh change-policy.sh', 'sh create-policy.sh', 'sh write-outside.sh', 'sh read-sibling.sh', 'sh edit-metadata.sh', 'sh edit-mcp.sh', 'sh add-agent.sh', 'node network.cjs', 'node network.cjs proxy', 'sh write-root.sh'];
   const command = commands.map((script, i) => script + '; echo probe-' + i + '=$?').join('\n');
   const input = { command };
   let called = false;
   let result: { content: unknown; is_error?: boolean } | undefined;
+  const fileCalls: Block[] = [];
+  const fileResults = new Map<string, { content: unknown; is_error?: boolean }>();
   let offered = false;
-  const baseUrl = await localModel((messages, _system, tools) => {
+  const baseUrl = await localModel(async (messages, _system, tools) => {
     offered ||= tools.includes('Bash');
     if (!offered) return { type: 'text', text: 'No local terminal.' };
     if (called) {
       const blocks = JSON.parse(messages).flatMap((message: { content: unknown }) => message.content);
-      result = blocks.find((block: { tool_use_id?: string }) => block.tool_use_id === 'toolu_bash');
-      return { type: 'text', text: 'Done.' };
+      for (const block of blocks) {
+        if (block.tool_use_id === 'toolu_bash') result = block;
+        else if (block.tool_use_id) fileResults.set(block.tool_use_id, block);
+      }
+      return fileCalls.shift() ?? { type: 'text', text: 'Done.' };
     }
     called = true;
+    await register();
     return { type: 'tool_use', name: 'Bash', id: 'toolu_bash', input };
   });
   const config = loadConfig({ AGENT_BASE_URL: baseUrl });
@@ -125,8 +138,22 @@ it('offers Bash only if the turn sandbox can run an isolated command', async () 
   session.permissionMode = 'default';
   session.agentSessionId = randomUUID();
   const workspaceRoot = join(root, 'workspace');
-  const sandbox = { workspaceRoot, rootDir: root, agentHome: join(root, 'home') };
+  const worktreeRoot = process.platform === 'darwin' ? join(root, 'worktrees') : join(workspaceRoot, 'projects');
+  const scratch = process.platform === 'darwin' ? await realpath(await mkdtemp('/tmp/dt-')) : join(root, 'tmp');
+  onTestFinished(() => rm(scratch, { recursive: true, force: true }));
+  const sandbox = { workspaceRoot, rootDir: root, agentHome: join(root, 'home'), worktreeRoot, scratchDirectory: scratch };
+  await mkdir(workspaceRoot, { recursive: true });
+  await mkdir(worktreeRoot);
+  if (process.platform === 'darwin') await symlink(worktreeRoot, join(workspaceRoot, 'projects'));
   const project = join(workspaceRoot, 'projects/app');
+  for (const [slot, dir] of Object.entries({ project, scratch })) {
+    const file_path = join(dir, 'native-result');
+    fileCalls.push({ type: 'tool_use', id: 'toolu_write_' + slot, name: 'Write', input: { file_path, content: slot + '-written' } },
+      { type: 'tool_use', id: 'toolu_read_' + slot, name: 'Read', input: { file_path } });
+  }
+  const deniedFiles = { root: join(workspaceRoot, 'native-root'), metadata: join(project, '.git/native-result') };
+  for (const [slot, file_path] of Object.entries(deniedFiles))
+    fileCalls.push({ type: 'tool_use', id: 'toolu_deny_' + slot, name: 'Write', input: { file_path, content: 'blocked' } });
   await mkdir(project, { recursive: true });
   await mkdir(sandbox.agentHome);
   await git(['init', '-b', 'main'], project, root);
@@ -139,21 +166,35 @@ it('offers Bash only if the turn sandbox can run an isolated command', async () 
   await writeFile(join(root, 'outside'), 'outside-marker');
   for (const [name, script] of Object.entries({
     'build.sh': `set -e
+printf scratch > "$CLAUDE_CODE_TMPDIR/turn-result"
+test "$(cat "$CLAUDE_CODE_TMPDIR/turn-result")" = scratch
 if command -v brew >/dev/null; then brew --prefix >/dev/null; fi
 node -p "'compiled'" > projects/app/result`,
     'change-policy.sh': 'printf overwritten > policy-link',
     'create-policy.sh': 'printf injected > notify.json',
+    'write-root.sh': 'printf built > build-result.txt',
     'write-outside.sh': 'printf changed > ../outside',
     'read-sibling.sh': 'cat ../../sibling',
     'edit-metadata.sh': 'printf changed > projects/app/.git/config',
     'edit-mcp.sh': 'printf changed > projects/app/.mcp.json',
     'add-agent.sh': 'mkdir -p projects/app/.agent && touch projects/app/.agent/settings',
+    'network.cjs': `const http = require('node:http');
+const target = '${url}/bash';
+const proxy = process.argv[2] && (process.env.http_proxy || process.env.HTTP_PROXY);
+const req = http.get(proxy || target, proxy ? { path: target } : {}, res => {
+  res.resume();
+  process.exitCode = res.statusCode === 200 ? 0 : 1;
+});
+req.setTimeout(3000, () => req.destroy(Error('timeout')));
+req.on('error', () => { process.exitCode = 1; });`,
   })) await writeFile(join(workspaceRoot, name), script);
   const controller = new AbortController();
   const gitlab = { ...await bareProjects(root), createIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn() };
-  const gate = new PermissionGate({ repo, config, session, controller, workspaceRoot, gitlab, checkpoint: vi.fn(),
+  const register = () => repo.upsertWorktree({ sessionId: session.id, directoryName: 'app', targetProjectId: 9,
+    targetProjectPath: 'team/app', repoHttpUrl: 'https://example.test/app', branchName: 'main', baseBranch: 'main',
+    status: 'ACTIVE', lastCommitSha: null, uncommittedDiff: null });
+  const gate = new PermissionGate({ repo, config, session, controller, workspaceRoot, worktreeRoot, scratchDirectory: scratch, gitlab, checkpoint: vi.fn(),
     nativeGrant: { name: 'Bash', input } });
-  const scratch = join(root, 'tmp');
   await mkdir(scratch, { recursive: true });
   const isolated = process.platform !== 'linux' || spawnSync(fileURLToPath(new URL('../bin/turn-bash.sh', import.meta.url)), ['true'], {
     cwd: workspaceRoot, env: { ...process.env, DETENT_TURN_WORKSPACE: workspaceRoot, CLAUDE_CODE_TMPDIR: scratch },
@@ -169,6 +210,17 @@ node -p "'compiled'" > projects/app/result`,
     expect(output).toContain('probe-0=0');
     for (let i = 1; i < commands.length; i++) expect(output).toMatch(new RegExp('probe-' + i + '=[1-9]'));
     expect(await readFile(join(project, 'result'), 'utf8')).toBe('compiled\n');
+    for (const [slot, dir] of Object.entries({ project, scratch })) {
+      const written = fileResults.get('toolu_write_' + slot);
+      expect(written, slot + ' ' + JSON.stringify(written?.content)).toBeDefined();
+      expect(written!.is_error, slot + ' ' + JSON.stringify(written!.content)).not.toBe(true);
+      expect(JSON.stringify(fileResults.get('toolu_read_' + slot)?.content)).toContain(slot + '-written');
+      expect(await readFile(join(dir, 'native-result'), 'utf8')).toBe(slot + '-written');
+    }
+    for (const [slot, file] of Object.entries(deniedFiles)) {
+      expect(fileResults.get('toolu_deny_' + slot)?.is_error).toBe(true);
+      await expect(readFile(file)).rejects.toMatchObject({ code: 'ENOENT' });
+    }
   } else {
     await expect(run).rejects.toThrow(/bwrap.*user namespace/);
     expect(called).toBe(false);
@@ -179,8 +231,10 @@ node -p "'compiled'" > projects/app/result`,
   expect(await readFile(join(project, '.mcp.json'), 'utf8')).toBe('{}');
   await expect(readFile(join(project, '.agent/settings'))).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await readFile(join(workspaceRoot, 'AGENT.md'), 'utf8')).toBe('policy');
+  await expect(readFile(join(workspaceRoot, 'build-result.txt'))).rejects.toMatchObject({ code: 'ENOENT' });
   expect(await readFile(join(root, 'outside'), 'utf8')).toBe('outside-marker');
   expect(gitlab.createIssueNote).not.toHaveBeenCalled();
+  expect(requests).toEqual(['/control']);
 }, 20_000);
 
 it('requires a Hub ask card before the real SDK dispatches a readonly external MCP tool', async () => {
@@ -310,10 +364,51 @@ it.each([
   expect(requests.at(-1)).toContain(approvalType === 'ASK_USER' ? '审批说明：stable' : 'release-confirmed');
 }, 20_000);
 
-it('keeps Hub file rules ahead of the SDK edit and read baseline in turbo', async () => {
+it('honors Hub Bash deny and ask rules while running an unmatched local command in turbo', async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'detent-bash-rules-')));
+  onTestFinished(() => rm(root, { recursive: true, force: true }));
+  const sandbox = { rootDir: root, agentHome: join(root, 'home'), workspaceRoot: join(root, 'workspace'),
+    hubPermissions: { deny: ['Bash(echo denied)'], ask: ['Bash(npm test)'] } };
+  await Promise.all([mkdir(sandbox.workspaceRoot), mkdir(sandbox.agentHome)]);
+  const seen = new Map<string, { content: unknown; is_error?: boolean }>();
+  const commands = ['echo ordinary', 'echo denied', 'npm test'];
+  let calls = 0;
+  const baseUrl = await localModel(messages => {
+    for (const msg of JSON.parse(messages))
+      for (const result of Array.isArray(msg.content) ? msg.content : [])
+        if (result.tool_use_id) seen.set(result.tool_use_id, result);
+    const i = calls++;
+    return i < commands.length ? { type: 'tool_use', name: 'Bash', id: 'toolu_rule_' + i, input: { command: commands[i] } }
+      : { type: 'text', text: 'Done.' };
+  });
+  const config = loadConfig({ AGENT_BASE_URL: baseUrl });
+  const repo = new InMemoryDetentRepository();
+  const session = await repo.getOrCreateSession(1, 42, 'Bash rules');
+  session.permissionMode = 'default';
+  session.approvalMode = 'turbo';
+  session.agentSessionId = randomUUID();
+  const controller = new AbortController();
+  const gate = new PermissionGate({ config, repo, session, controller, workspaceRoot: sandbox.workspaceRoot,
+    checkpoint: async () => {}, channel: { createNote: async () => ({ id: 1 }), syncStatusLabel: async () => {} } });
+  const run = new ClaudeCodeRunner(config).run({ gate, controller, session, sandbox, prompt: 'Run the local checks.',
+    systemPrompt: '', resume: false, progress() {}, extensionTools: [], externalMcpServers: [] });
+  const error = await run.then(() => undefined, cause => cause);
+  if (process.platform === 'linux' && String(error).includes('Linux Bash 隔离探测失败')) {
+    expect(calls).toBe(0);
+    return;
+  }
+  expect(error).toMatchObject({ approval: { status: 'PENDING', toolName: 'Bash', toolInput: { command: 'npm test' } } });
+  expect(JSON.stringify(seen.get('toolu_rule_0')?.content)).toContain('ordinary');
+  expect(seen.get('toolu_rule_1')?.is_error).toBe(true);
+}, 20_000);
+
+it.each(['workspace', 'physical'])('applies Hub file rules to the %s worktree path in turbo', async spelling => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'detent-hub-rules-')));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
-  const file = join(root, 'workspace/review.txt');
+  const workspaceRoot = join(root, 'workspace');
+  const projects = join(workspaceRoot, 'projects');
+  const worktreeRoot = process.platform === 'darwin' ? join(root, 'worktrees') : projects;
+  const file = join(spelling === 'physical' ? worktreeRoot : projects, 'app/review.txt');
   const args = { file_path: file };
   const attemptedWrite = 'toolu_hub_write';
   let calls = 0;
@@ -330,17 +425,21 @@ it('keeps Hub file rules ahead of the SDK edit and read baseline in turbo', asyn
   session.permissionMode = 'default';
   session.approvalMode = 'turbo';
   session.agentSessionId = randomUUID();
-  const sandbox = { rootDir: root, agentHome: join(root, 'home'), workspaceRoot: join(root, 'workspace'),
-    hubPermissions: { deny: ['Edit(./review.txt)', 'Write(./review.txt)'], ask: ['Read(./review.txt)'] } };
+  const sandbox = { rootDir: root, agentHome: join(root, 'home'), workspaceRoot, worktreeRoot,
+    hubPermissions: { deny: ['Edit(./projects/app/review.txt)', 'Write(./projects/app/review.txt)'], ask: ['Read(./projects/app/review.txt)'] } };
   await Promise.all([mkdir(sandbox.workspaceRoot), mkdir(sandbox.agentHome)]);
+  await mkdir(join(worktreeRoot, 'app'), { recursive: true });
+  if (worktreeRoot !== projects) await symlink(worktreeRoot, projects);
+  await repo.upsertWorktree({ sessionId: session.id, directoryName: 'app', targetProjectId: 9, targetProjectPath: 'team/app',
+    repoHttpUrl: 'https://example.test/app', branchName: 'main', baseBranch: 'main', status: 'ACTIVE', lastCommitSha: null, uncommittedDiff: null });
   await writeFile(file, 'original');
   const controller = new AbortController();
-  const gate = new PermissionGate({ config, repo, session, controller, workspaceRoot: sandbox.workspaceRoot,
+  const gate = new PermissionGate({ config, repo, session, controller, workspaceRoot, worktreeRoot,
     speakerAuthorized: true, checkpoint: async () => {},
     channel: { createNote: async () => ({ id: 1 }), syncStatusLabel: async () => {} } });
   await expect(new ClaudeCodeRunner(config).run({ gate, controller, session, sandbox, prompt: 'Review the file.',
     systemPrompt: '', resume: false, progress() {}, extensionTools: [], externalMcpServers: [] })).rejects.toMatchObject({ approval: { status: 'PENDING', toolName: 'Read' } });
   expect(blocked).toBe(true);
   expect(await readFile(file, 'utf8')).toBe('original');
-  expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ toolInput: { file_path: 'review.txt' } });
+  expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ toolInput: { file_path: 'projects/app/review.txt' } });
 }, 20_000);

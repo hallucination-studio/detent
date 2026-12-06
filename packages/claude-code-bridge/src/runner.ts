@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
 import {
-  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, hubMarkdownMetadata, hubFrontmatter, hubGovernancePaths, logError,
+  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, hubMarkdownMetadata, hubFrontmatter, logError,
   redactGitUrl, scrubJson,
   type AgentRunner, type AppConfig, type TurnInput,
 } from '@detent/core';
@@ -185,7 +185,7 @@ export class ClaudeCodeRunner implements AgentRunner {
         } else {
           if (process.platform !== 'darwin') throw Error('Local Bash isolation requires Linux or macOS');
           // Long paths make the SDK use a shared /tmp/claude-UID for sandboxed commands.
-          macTemp = await realpath(await mkdtemp('/tmp/dt-'));
+          macTemp = sandbox.scratchDirectory ?? await realpath(await mkdtemp('/tmp/dt-'));
         }
         const scratch = macTemp ?? join(sandbox.rootDir, 'tmp');
         env.CLAUDE_CODE_TMPDIR = scratch;
@@ -214,6 +214,28 @@ export class ClaudeCodeRunner implements AgentRunner {
       let permissionMode: 'default' | 'plan' | 'acceptEdits' = 'acceptEdits';
       if (gate.readonly || gate.submitsPlanAsText) permissionMode = 'default';
       else if (session.permissionMode === 'plan') permissionMode = 'plan';
+      let worktrees = macTemp ? await gate.writableWorktrees() : [];
+      let refreshing: Promise<unknown> = Promise.resolve();
+      const bashSandbox = macTemp ? {
+        enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false,
+        filesystem: {
+          denyWrite: [sandbox.workspaceRoot, ...['.git', '.agent', '.claude', '.mcp.json'].map(name => join(sandbox.worktreeRoot ?? sandbox.workspaceRoot, '**', name))],
+          allowWrite: [macTemp, ...worktrees],
+          denyRead: ['/'],
+          allowRead: [
+            sandbox.workspaceRoot, macTemp, ...(sandbox.worktreeRoot ? [sandbox.worktreeRoot] : []),
+            '/bin', '/sbin', '/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib64', '/usr/libexec', '/usr/share', '/usr/include',
+            '/lib', '/lib64', '/usr/local/bin', '/usr/local/lib', '/usr/local/include', '/dev/null', '/dev/urandom', '/dev/random',
+            '/etc/hosts', '/etc/resolv.conf', '/etc/nsswitch.conf', '/etc/ssl/certs', '/etc/ssl/cert.pem', '/etc/ssl/openssl.cnf',
+            '/System/Library', '/Library/Apple', '/Library/Developer/CommandLineTools', '/private/var/select/sh',
+            '/usr/local/Homebrew/bin', '/usr/local/Homebrew/Library/Homebrew', '/opt/homebrew/Library/Homebrew',
+            ...['/opt/homebrew', '/usr/local'].flatMap(prefix => [
+              'bin', 'opt', 'Cellar', 'etc/ca-certificates/cert.pem', 'etc/openssl@' + process.versions.openssl.split('.')[0] + '/openssl.cnf',
+            ].map(part => join(prefix, part))),
+          ],
+        },
+        network: { allowedDomains: [], deniedDomains: ['*'], strictAllowlist: true },
+      } : undefined;
       messages = query({
         prompt: redact(t.prompt),
         options: {
@@ -228,7 +250,22 @@ export class ClaudeCodeRunner implements AgentRunner {
                   if (extension) gate.recordToolResult(extension.name, true);
                   failed.add(step.id);
                   trace.update(step, policy.permissionDecisionReason, '⛔ 已拦截：');
-                } else trace.pending(step);
+                } else {
+                  if (bashSandbox && input.tool_name === 'Bash') {
+                    // Parallel Bash calls must apply grants in the order in which they were read.
+                    const update = refreshing.then(async () => {
+                      const current = await gate.writableWorktrees();
+                      if (current.length === worktrees.length && current.every((dir, i) => dir === worktrees[i])) return;
+                      await messages.applyFlagSettings({ sandbox: { ...bashSandbox, filesystem: {
+                        ...bashSandbox.filesystem, allowWrite: [macTemp!, ...current],
+                      } } });
+                      worktrees = current;
+                    });
+                    refreshing = Promise.allSettled([update]);
+                    await update;
+                  }
+                  trace.pending(step);
+                }
               }
               return result;
             }] }],
@@ -273,27 +310,11 @@ export class ClaudeCodeRunner implements AgentRunner {
           skills: disallowedTools.includes('Skill') ? [] : 'all',
           agent: await selectedAgent(t, builtins),
           agentProgressSummaries: true,
-          sandbox: macTemp ? {
-            enabled: true, failIfUnavailable: true, autoAllowBashIfSandboxed: false, allowUnsandboxedCommands: false,
-            filesystem: {
-              denyWrite: [...hubGovernancePaths, '.claude', '**/.git', '**/.agent', '**/.claude', '**/.mcp.json'].map(name => join(sandbox.workspaceRoot, name)),
-              allowWrite: [macTemp],
-              denyRead: ['/'],
-              allowRead: [
-                sandbox.workspaceRoot, macTemp,
-                '/bin', '/sbin', '/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib64', '/usr/libexec', '/usr/share', '/usr/include',
-                '/lib', '/lib64', '/usr/local/bin', '/usr/local/lib', '/usr/local/include', '/dev/null', '/dev/urandom', '/dev/random',
-                '/etc/hosts', '/etc/resolv.conf', '/etc/nsswitch.conf', '/etc/ssl/certs', '/etc/ssl/cert.pem', '/etc/ssl/openssl.cnf',
-                '/System/Library', '/Library/Apple', '/Library/Developer/CommandLineTools', '/private/var/select/sh',
-                '/usr/local/Homebrew/bin', '/usr/local/Homebrew/Library/Homebrew', '/opt/homebrew/Library/Homebrew',
-                ...['/opt/homebrew', '/usr/local'].flatMap(prefix => [
-                  'bin', 'opt', 'Cellar', 'etc/ca-certificates/cert.pem', 'etc/openssl@' + process.versions.openssl.split('.')[0] + '/openssl.cnf',
-                ].map(part => join(prefix, part))),
-              ],
-            },
-            network: { allowedDomains: ['*'] },
-          } : undefined,
-          settings: { disableSkillShellExecution: true, permissions: { ...sandbox.hubPermissions, allow: permissions.allow, blockReadsOutsideWorkingDirectories: true } },
+          sandbox: bashSandbox,
+          settings: { disableSkillShellExecution: true, permissions: { ...sandbox.hubPermissions, allow: permissions.allow,
+            blockReadsOutsideWorkingDirectories: true,
+            blockReadsExemptPaths: [sandbox.worktreeRoot, sandbox.scratchDirectory].filter((dir): dir is string => !!dir),
+          } },
           tools: builtins,
           disallowedTools,
           model: this.config.agentModel || undefined,
@@ -387,7 +408,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       model?.close();
       clearTimeout(shutdown);
       if (interrupt) t.controller.signal.removeEventListener('abort', interrupt);
-      if (macTemp) await rm(macTemp, { recursive: true, force: true }).catch(error => logError('bash-scratch-cleanup', error, secrets));
+      if (macTemp && !sandbox.scratchDirectory) await rm(macTemp, { recursive: true, force: true }).catch(error => logError('bash-scratch-cleanup', error, secrets));
       trace.finish(t.controller.signal.reason instanceof ColdHold);
     }
   }

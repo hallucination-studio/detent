@@ -1,10 +1,3 @@
-// Exact local commands only. Arguments and compound shell expressions go through the request hook.
-export const localDevCommands = [
-  'pwd', 'ls', 'git status', 'git status --short', 'git diff', 'git diff --stat', 'git diff --check', 'npm test', 'npm run test',
-  'npm run build', 'npm run check', 'npm run lint', 'npm run typecheck', 'npm run deadcode',
-  'pnpm test', 'yarn test', 'cargo test', 'go test ./...', 'pytest', 'vitest run', 'npx vitest run', 'npx --no-install vitest run',
-];
-
 interface Word { value: string; quoted: boolean; variable: boolean; glob: boolean; assignment: boolean }
 interface Segment { envAssignments: Word[]; command?: Word; args: Word[] }
 const emptyWord = (): Word => ({ value: '', quoted: false, variable: false, glob: false, assignment: false });
@@ -188,7 +181,10 @@ export function shellApprovalReason(command: string, remote = false) {
       loop = 'outside';
       continue;
     }
-    if (loop === 'body' && (!segment.command || !dataCommands.has(segment.command.value) || segment.envAssignments.length)) return indirect;
+    if (loop === 'body') {
+      const localHelm = !remote && segment.command?.value === 'helm' && ['lint', 'template'].includes(operands(segment.args)[0]?.value);
+      if (!segment.command || segment.envAssignments.length || !(dataCommands.has(segment.command.value) || localHelm)) return indirect;
+    }
     const reason = classify(segment);
     if (reason) return reason;
   }

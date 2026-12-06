@@ -2,7 +2,7 @@ import { readonlyMayClose } from '../orchestrator/close-issue.js';
 import { z } from 'zod';
 import { matchGlob } from '../workflows/ocr-runner.js';
 import path from 'node:path';
-import { localDevCommands, requiresShellApproval } from './shell-permissions.js';
+import { realpath } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { AppConfig } from '../config.js';
 import type { AgentRunner } from './runner.js';
@@ -14,7 +14,7 @@ import { approvalParameters, describeTool, type PermissionPromptHint } from '../
 import type { ApprovalRequestRow, IssueSessionRow } from '../types.js';
 import { safeToAutoApprove } from '../decision/side-effect.js';
 import type { DecisionClient } from '../decision/jev-client.js';
-import { contained } from '../workspace/contained-path.js';
+import { contained, projectDirectory } from '../workspace/contained-path.js';
 import { mcpToolPolicy, type McpServerSpec } from '../extensions/mcp-config.js';
 
 import type { SessionChannel } from '../orchestrator/channel.js';
@@ -63,6 +63,8 @@ type GateContext = ({ channel: GateChannel } |
   repo: DetentRepository;
   session: IssueSessionRow;
   workspaceRoot: string;
+  worktreeRoot?: string;
+  scratchDirectory?: string;
   checkpoint: () => Promise<void>;
   controller: AbortController;
   nativeGrant?: NativeToolGrant;
@@ -201,6 +203,33 @@ export class PermissionGate {
   get approvalMode() {
     return this.ctx.session.approvalMode ?? this.ctx.config.approvalMode;
   }
+  async writableWorktrees() {
+    const trees = await this.ctx.repo.listActiveWorktrees(this.ctx.session.id);
+    return (await Promise.all(trees.map(tree => projectDirectory(this.ctx, tree.directoryName)))).sort();
+  }
+  physicalFilePath(value: string) {
+    const target = path.resolve(this.ctx.workspaceRoot, value);
+    const projects = path.join(this.ctx.workspaceRoot, 'projects');
+    if (this.ctx.worktreeRoot && (target === projects || target.startsWith(projects + path.sep)))
+      return path.join(this.ctx.worktreeRoot, path.relative(projects, target));
+    return target;
+  }
+  private async fileAllowed(value: unknown, write: boolean) {
+    if (typeof value !== 'string' || value.includes('\0') || value.startsWith('~') || value.split(path.sep).includes('..')) return false;
+    const { workspaceRoot, scratchDirectory } = this.ctx;
+    const target = path.resolve(workspaceRoot, value);
+    if (scratchDirectory && await contained(scratchDirectory, target, write)) return true;
+    const projects = path.join(workspaceRoot, 'projects');
+    const storage = this.ctx.worktreeRoot ?? projects;
+    const physical = this.physicalFilePath(target);
+    if (!write && await contained(workspaceRoot, target, false)) return true;
+    if (physical !== storage && !physical.startsWith(storage + path.sep)) return false;
+    if (await realpath(projects).catch(() => undefined) !== storage) return false;
+    if (!write) return contained(storage, physical, false);
+    const [name] = path.relative(storage, physical).split(path.sep);
+    const tree = path.join(storage, name);
+    return (await this.writableWorktrees()).includes(tree) && await contained(tree, physical, true);
+  }
   private restrictedToReads(name: string) {
     const close = name === 'detent_close_issue' && (readonlyMayClose(this.ctx.profile) || (!this.readonly &&
       (this.ctx.profile?.closePolicy === 'approve' || this.ctx.profile?.allowPlanCloseApproval)));
@@ -269,7 +298,7 @@ export class PermissionGate {
   async preflight(name: string, input: Input): Promise<GateResult | 'ask' | 'manual'> {
     if (!name.startsWith('mcp__') && !nativeRoleAllows(this.ctx.profile, name)) return deny('当前角色未授权此工具');
     if (invalidQuestions(name, input)) return deny('每张确认卡只接受一个问题，请合并为一组推荐选项。');
-    const { session: s, workspaceRoot, controller } = this.ctx;
+    const { session: s, controller } = this.ctx;
     controller.signal.throwIfAborted();
     const effectiveReadOnly = s.permissionMode === 'plan' || this.readonly;
     const readOnlyReason = this.readOnlyReason();
@@ -304,9 +333,7 @@ export class PermissionGate {
     if (name === 'Bash') {
       if (this.disableBash || input.dangerouslyDisableSandbox) return deny('当前角色或沙箱策略禁止此 Bash 调用');
       if (typeof input.command !== 'string') return deny('缺少 Bash 命令');
-      const grantedCommand = this.ctx.nativeGrant?.name === 'Bash' && this.ctx.nativeGrant.input.command === input.command;
-      if (grantedCommand || this.approvalMode === 'ask' || requiresShellApproval(input.command)) return 'manual';
-      return localDevCommands.includes(input.command.trim()) ? allow : 'ask';
+      return this.approvalMode === 'ask' || this.matchesNativeGrant(name, input) ? 'manual' : allow;
     }
     if (fileTools.has(name)) {
       const lookup = name === 'Glob' || name === 'Grep';
@@ -330,14 +357,13 @@ export class PermissionGate {
           await contained(this.ctx.planDirectory, input.file_path, true)) return allow;
       if (effectiveReadOnly && !readTools.has(name)) return deny(readOnlyReason);
       if (
-        !(await contained(
-          workspaceRoot,
+        !(await this.fileAllowed(
           lookup ? (input.path ?? '.') : input.file_path,
           !readTools.has(name),
         ))
       )
         return deny('此模式或路径不允许文件操作');
-      return allow;
+      return this.approvalMode === 'ask' || this.matchesNativeGrant(name, input) ? 'manual' : allow;
     }
     if (effectiveReadOnly && name !== 'AskUserQuestion') return deny(readOnlyReason);
     if (name === 'AskUserQuestion') return 'manual';
@@ -352,9 +378,17 @@ export class PermissionGate {
     if (!fileTools.has(name)) return input;
     const key = name === 'Glob' || name === 'Grep' ? 'path' : 'file_path';
     const file = input[key];
-    if (typeof file !== 'string' || !path.isAbsolute(file)) return input;
-    const relative = path.relative(this.ctx.workspaceRoot, file);
-    return relative === '..' || relative.startsWith('..' + path.sep) ? input : { ...input, [key]: relative || '.' };
+    if (typeof file !== 'string') return input;
+    if (!path.isAbsolute(file) && path.normalize(file).split(path.sep, 1)[0] !== '$TMPDIR') return input;
+    const target = path.resolve(this.ctx.workspaceRoot, file);
+    for (const [root, prefix] of [[this.ctx.worktreeRoot, 'projects'], [this.ctx.scratchDirectory, '$TMPDIR']] as const) {
+      if (root && (target === root || target.startsWith(root + path.sep))) return { ...input, [key]: path.join(prefix, path.relative(root, target)) };
+    }
+    const relative = path.relative(this.ctx.workspaceRoot, target);
+    if (relative === '..' || relative.startsWith('..' + path.sep)) return input;
+    // Keep a literal workspace directory called "$TMPDIR" distinct from the turn's scratch grant.
+    const literal = relative.split(path.sep, 1)[0] === '$TMPDIR';
+    return { ...input, [key]: literal ? '.' + path.sep + relative : relative || '.' };
   }
   private productionTier(extension?: AnyDetentExtensionTool, server?: McpServerSpec) {
     return extension?.approverTier === 'prod' || server?.approverTier === 'prod' ||
@@ -390,6 +424,7 @@ export class PermissionGate {
       const extension = this.extensionTools.get(id);
       const name = extension?.name ?? id.replace(/^mcp__/, '');
       const server = this.externalMcpServers.find(server => name.startsWith(server.name + '__'));
+      if (!extension && !server) return;
       try {
         const blocker = await this.writeBlocker(name, input, extension, server);
         if (blocker) {
@@ -410,16 +445,18 @@ export class PermissionGate {
       }
       controller.signal.throwIfAborted();
       this.autoWrites++;
-      if (id === 'Bash') return { behavior: 'allow', updatedInput: input };
       const approvalId = await repo.recordAutoApproval(session.id, name, input, mode, session.lockedByPod, server && remoteAddress(server));
       return { behavior: 'allow', updatedInput: input, approvalId, autoApproved: true };
     });
   }
-  consumeNativeGrant(name: string, input: Input) {
+  private matchesNativeGrant(name: string, input: Input) {
     const grant = this.ctx.nativeGrant;
     if (!isNativeTool(name) || grant?.name !== name) return false;
     const comparable = (args: Input) => name === 'Bash' ? { ...args, description: undefined } : args;
-    if (!isDeepStrictEqual(comparable(this.approvalInput(name, input)), comparable(grant.input))) return false;
+    return isDeepStrictEqual(comparable(this.approvalInput(name, input)), comparable(grant.input));
+  }
+  consumeNativeGrant(name: string, input: Input) {
+    if (!this.matchesNativeGrant(name, input)) return false;
     this.ctx.nativeGrant = undefined;
     return true;
   }

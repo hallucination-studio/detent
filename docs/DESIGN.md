@@ -33,7 +33,9 @@ SessionOrchestrator 在 Hub Issue 上处理模型轮次、审批、重开、取�
 
 审批回写不明的 UNCONFIRMED 阻止后台重放。项目成员核对执行记录并显式 /reset 后，保留 UNCERTAIN_RESET 审计记录，再接受新任务。
 
-编码轮次可检出新分支，未推送时远端快照的 commitSha 和 protected 均为空。允许 Bash 的 Linux 轮次必须先通过 turn-bash.sh 探测。容器需安装 bubblewrap，宿主内核、seccomp 和 LSM 须允许非特权 user namespace、挂载 namespace 和私有 procfs。工作区根、Git 元数据和治理文件只读，授权工作树与临时目录可写。探测失败时轮次显式报错。macOS 使用 SDK Seatbelt。部署示例见 [安装说明](../INSTALL.md#local-bash-sandbox)。
+执行隔离轴限定工具可触及的资源。每轮载入登记工作树，编码轮次可检出新分支，首次推送前远端快照的 commitSha 和 protected 均为空。原生文件工具可读取工作区，普通写入限当前会话的活动工作树与轮次临时目录。路径守卫同时核对输入路径与解析后的目标，保护工作区根、Hub 治理文件、Git 与 Agent 元数据。轮末清理工作区和临时目录。
+
+本地 Bash 离线执行。Linux 在联系模型前以实际轮次包装器探测 bubblewrap，使用独立网络、用户、挂载和 PID 命名空间及私有 procfs。macOS 使用 SDK Seatbelt，工作区根只读，按登记目录授予工作树写入权，网络策略拒绝出站连接。隔离启动失败即阻断执行。模型访问和携带服务端凭证的外部工具调用由父进程处理。部署条件见[安装说明](../INSTALL.md#local-bash-sandbox)。
 
 ## 四、MySQL 状态与租约
 
@@ -74,9 +76,20 @@ GitLab 评论和提问卡按同一会话行锁排序。发卡前的补充进入�
 | env-rollout | 写操作绑定派单环境与版本；dev、pre 验收后可派发下一站 |
 | env-ops | 独立处理单个环境的运维变更与回滚 |
 
-PermissionGate 先检查根守卫和角色白名单，再交 SDK 日常规则与 PermissionRequest。外部 MCP 审批绑定原始工具名以及规范化传输类型、URL；always_approve 强制人工卡。人类发言触发的工作树、仓库搜索及 CI 日志读取校验发言人在目标仓至少 Reporter。受控回调通过 session_inbox.continues_turn 标记，在租约下承继 issue_sessions.continuation_speaker_ids 中的发言人集合，执行时复核每个人的当前权限。重置会清空身份。沙箱内普通变量作校验参数时由审批模式裁决，间接执行与破坏性命令保留人工审批。治理文件由父进程保护，GitLab 管理写需生产审批。
+交互审批轴决定调用由谁授权。每次本地调用先检查角色工具集、模式、服务端凭证和文件路径。Bash 还检查命令类型、disableBash 和强制沙箱。Bridge 将通过根守卫的调用交给 SDK 求值 Hub deny、ask 与受限路径。恢复的单次授权只消费匹配的工具和参数，Bash 同时绑定命令与执行选项。
 
-自动写入先检查失败熔断、轮次额度、生产目标或等级、人工审批策略与发言人权限。在 auto 或 turbo 模式下，只有 Bot 独自负责的非生产环境可确定性放行配置 MR 合并、合法的下一站派单和已核验资产的作业。父进程在执行前写入审批台账。其余 auto 请求由 Jev 裁决。ask 使用人工卡，plan 保持只读。含人类负责人的环境和生产环境保留人工门禁，Bot 无权投任何人工卡。Bash 根规则按命令位置、引用和参数展开识别间接执行、运维写操作和解释器。
+| 模式 | 本地文件与 Bash | workspace 候选分支与工作树写 | write 外部受控写 |
+| --- | --- | --- | --- |
+| ask | 按次发人工卡，高危 Bash 在卡上标注原因 | 人工审批 | 人工审批 |
+| auto | 编码阶段通过根守卫和 Hub 规则即执行 | 通过硬门禁后扣减一次写额度并放行 | 符合条件的非生产交付确定性记账，其余可自动审批的写请求由 Jev 裁决 |
+| turbo | 本地执行、Hub ask 与 deny 同 auto | 同 auto | 通过硬门禁的可自动审批请求记账执行 |
+| plan | 只读分析，可在本轮私有方案目录编写并提交方案，禁用 Bash | 禁用工作树写 | 按角色开放只读工具及既定的审批收口动作 |
+
+两类受控写共享 writeBlocker，检查三次连续失败熔断、autoWriteLimit、生产目标与等级、人工审批策略和发言人权限。命中门禁转人工。workspace 涵盖 detent_commit_and_push、detent_create_mr、detent_git_integrate 和 detent_close_worktree。候选分支推送须核对登记的仓库与源分支。普通工单禁止直推默认或基线分支，跨 Fork 的 MR 更新须额外核对源仓 Developer 权限。workspace 的自动放行只扣轮次额度。原生文件工具和离线 Bash 使用独立的本地门禁。
+
+write 涵盖 MR 合并、发版、派单，以及 GitLab API、外部 MCP 和 JumpServer 的受控写。Bot 独自负责的非生产环境可对合法配置 MR 合并、下一站派单和已核验资产的作业确定性记账。auto 的其余可自动审批请求须同时满足 Jev 的 safe_reversible、配置概率阈值和 0 至 1.2 的 impact，判定失败转人工。自动审批以 detent:auto 或 detent:turbo 记入账本。生产及人类负责环境的受控变更须人工审批，人工卡限获授权的人类投票。外部 MCP 的 always_approve 与 jms_exec 显式变更要求人工审批。外部 MCP 审批绑定工具原名、传输类型和 URL。
+
+人类发言触发的工作树、仓库搜索及 CI 日志读取校验发言人在目标仓至少 Reporter。受控回调通过 session_inbox.continues_turn 标记，在租约下承继 issue_sessions.continuation_speaker_ids，执行时复核每个人的当前权限。重置清空身份。GitLab 管理写需生产审批。
 
 环境角色可按前置环境的资产范围只读核验，并用 detent_read_hub_issue 读取同一 Hub 被引用工单的正文与近期公开评论。调用须核验发言人及当前项目读权限，交接引用保留完整 Hub 工单引用和发布源项目路径。
 
@@ -94,7 +107,7 @@ JumpServer 发包前按审批 ID 唯一预写 UNCONFIRMED。准备期的已知�
 
 资产必须满足本环境规则，黑名单取服务端与 Hub 的并集。生产写操作核对当前人类负责人及 prod_approver 身份。执行使用已合并的 MR SHA，覆盖生产文件的 MR 保留人工合并。JumpServer 批量巡检返回真实退出码。Playbook 包装器为仓库根 main.yml 保留原路径语义。
 
-JumpServer 的 intent=inspect 只使用只读判定及凭证，无法判定时直接拒绝。intent=change 走当前环境的审批与写执行账本。既有审批保持原参数的执行语义。Job Center 的即时终端作业使用服务端会话 ID 关联审计。部署接力验收同时核对成功部署、后继工单创建前成功的只读巡检以及集群的实际版本和就绪副本。
+远端主机上的 jms_exec 以 requiresShellApproval(cmd, true) 逐条快筛 intent=inspect，再由 Jev 判定只读诊断，无法核验时拒绝。intent=change 经环境人工审批与写执行账本派发。既有审批保持原参数的执行语义。Job Center 的即时终端作业使用服务端会话 ID 关联审计。部署接力验收同时核对成功部署、后继工单创建前成功的只读巡检以及集群的实际版本和就绪副本。
 
 交付扩展通过 `describeAgent` 描述实际可用能力。工具通过 `rejectionMessage` 说明工具被拒后的影响与下一步。InteractionGateway 负责建卡、授权裁决与决议回写。每个入站动作独立返回 CAS 结果，出站事件携带项目路径。NotifyHub 保存投递回执，对失败刷新执行有界退避，点击旧卡时查询已存决议并立即刷新。工具审批在轮次检查点和 GitLab 原卡持久化后，可并行中断模型与同步标签。外部通知按同一审批 ID 顺序发送，应用正常退出时等待投递完成。详见[通知设计](NOTIFY_DESIGN.md)。
 
@@ -111,7 +124,7 @@ GitLab Issue、评论、审批卡、MR、Hub 模板及黑盒 E2E 共用以下验
 1. **用已知上下文确认目标。** 从 GitLab 注入发起人、当前发言人、项目、分支、现网版本及关联资源。用户说“我”时指当前发言人，在方案或卡片展示其 `@username`。先用只读工具查询可得事实。
 2. **用业务语言呈现决策。** 提问、进度和错误描述用户要决定的动作及后果，例如“向哪些分支提 MR 时启用自动审查”。首屏使用项目、分支、环境与操作名称；经脱敏的调用参数可在审批详情中查看。
 3. **每张提问卡解决一个选择。** 给出推荐方案与 2–3 个编号选项，完整展示标题、后果和推荐标记。用户可回复编号或“按推荐来”。`AskUserQuestion.recipient` 支持单个或多个收件人。评论中提及 GitLab 用户名，私信经 Hub 默认分支的 `users.json` 解析为 `user:<id>`；显式 user/group/role 引用直接投递。bridge 可从原生工具的 `metadata.source` 转换收件人。投票资格单独校验。
-4. **审批首屏说明真实副作用。** 折叠区前写明动作、影响范围与风险、审批人和同意后的结果。GitLab 管理写展示中文动作、仓库路径或命名空间及原因；推送与 MR 展示分支和提交说明或标题。高危 Bash 展示完整命令与命中原因。外部 MCP 展示能力包、工具与 SDK 提示。原始参数脱敏后折叠。
+4. **审批首屏说明真实副作用。** 折叠区前写明动作、影响范围与风险、审批人和同意后的结果。GitLab 管理写展示中文动作、仓库路径或命名空间及原因；推送与 MR 展示分支和提交说明或标题。由 ask 模式或 Hub ask 触发的 Bash 人工卡展示完整命令；命中高危规则时附上标签和原因。外部 MCP 展示能力包、工具与 SDK 提示。原始参数脱敏后折叠。
 5. **每单最多一张待决卡。** 新卡替换、重置、中止及人工跳过时，使前卡失效并回写原评论。失败、拒绝或人工关闭 MR 时，首行说明实际变更情况和下一步可选操作。
 6. **跨仓交付可双向追溯。** Hub Issue 链接目标 MR、作业或 Release；目标 MR 描述由代码附上来源 Hub Issue 的完整 URL 或 `hubPath#iid`。
 7. **公开输出脱敏并收口。** 评论、MR、卡片和报错隐去整棵轮次沙箱的绝对路径、密钥及 Token 变体。长堆栈折叠，轮末将执行中标记更新为实际结果。

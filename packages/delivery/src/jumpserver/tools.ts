@@ -182,7 +182,7 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
         if (ctx.profileName === 'general' || ctx.profileName === 'audit') return deny('当前角色仅允许只读主机巡检');
         if (!tracker?.updateExecutionResult) return deny('缺少交付执行审计仓储');
         const targets = await resolveTargetAssets(options, input.asset_ids, 'job', input.environment, ctx.signal);
-        return targets.ok && destructive ? { ok: true, policy: 'manual' } : targets;
+        return targets.ok && (input.intent === 'change' || destructive) ? { ok: true, policy: 'manual' } : targets;
       },
       describeApproval(input, ctx) {
         const cell = (value: string) => escapeMarkdownCell(redactSecrets(value, config), 'code');

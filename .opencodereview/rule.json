@@ -13,7 +13,7 @@
     {
       "path": "packages/core/src/agent/**/*.ts",
       "merge_system_rule": true,
-      "rule": "权限与轮次：每次调用先验根规则、真实路径、角色原生/扩展工具交集及 Hub deny。readonly/plan/disableBash 禁止 Bash；方案草稿限本轮私有目录。防穿越、越界/悬空符号链接和 .git、.agent、.claude、.mcp.json 写入。沙箱内常规变量按命令位置、引用与展开裁决；破坏命令、解释器和间接执行转人工。\n外部写、非基线 Bash 先验身份、生产目标（含嵌套参数）、额度与三次连续失败熔断。ask 发卡；auto 的 Jev 放行需 safe_reversible、noul 达配置阈值、0≤impact≤1.2，故障转人工。turbo 同受硬门禁。确定性放行先过 writeBlocker 并记账。Bot 不得投人工卡。外部 MCP 的 always_approve 强制人工。\n方案和单题提问先保存检查点再冷挂起。恢复执行绑定 approvalId。主线程接热消息；按 seq 增量水合/追加脱敏 JSONL。单条进度评论汇总 Todo，子工具按父 ID 折叠并收口。"
+      "rule": "权限与轮次：每次调用先验根规则、真实路径、角色原生/扩展工具交集及 Hub deny。readonly/plan/disableBash 禁止 Bash；方案草稿限本轮私有目录。防穿越、越界/悬空符号链接和 .git、.agent、.claude、.mcp.json 写入。原生写限登记工作树和轮次临时目录。离线 Bash 与本地文件工具在 auto/turbo 通过根守卫即执行，ask、Hub ask 及匹配的单次授权走人工路径。\nworkspace 与 write 共用 writeBlocker 核验发言人权限、生产目标及等级、人工审批策略、额度与连续失败熔断。ask 发卡。workspace 的候选分支推送、建 MR、本地整合与归档在 auto/turbo 下通过门禁后仅扣轮次额度，普通工单禁止直推默认及基线分支。write 的可自动审批请求记入 detent:auto/turbo 账本，纯 Bot 非生产的合法合并、派单与核验资产作业确定性放行，其余 auto 请求需 Jev 判定 safe_reversible、noul 达配置阈值、0≤impact≤1.2。门禁或 Jev 判定失败转人工，显式远端变更直执要求人工审批。Bot 不得投人工卡。外部 MCP 的 always_approve 强制人工。\n方案和单题提问先保存检查点再冷挂起。恢复执行绑定 approvalId。主线程接热消息；按 seq 增量水合/追加脱敏 JSONL。单条进度评论汇总 Todo，子工具按父 ID 折叠并收口。"
     },
     {
       "path": "packages/core/src/db/**/*.ts",
@@ -33,7 +33,7 @@
     {
       "path": "packages/*-bridge/src/**/*.ts",
       "merge_system_rule": true,
-      "rule": "运行器仅经 Core 公共 API 对接 SDK。父进程认证，子进程仅使用单轮目录、受限环境与角色工具集，AGENT_MODEL 非空才覆盖模型名。Linux Bash 经 bubblewrap 探测并按工作树挂载、只读绑定 Git 元数据；失败即阻断，macOS 使用 Seatbelt。严禁环境开关跳过隔离。\nPreToolUse 每次执行根守卫，settings.permissions 提供日常规则；PermissionRequest 与 canUseTool 按调用 ID 共享决定，避免重复 preflight。进程内 MCP 仅消费与 ID、工具名及实参匹配的一次授权，恢复 Bash 限本轮同命令和选项。外部 HTTP/SSE 经 SDK initialize，保留审批提示。仅顶层 PostToolUse 取热消息。"
+      "rule": "运行器仅经 Core 公共 API 对接 SDK。父进程认证，子进程仅使用单轮目录、受限环境与角色工具集，AGENT_MODEL 非空才覆盖模型名。Linux Bash 经 bubblewrap 探测并按工作树挂载、只读绑定 Git 元数据；网络命名空间隔离出站，探测失败即阻断。macOS Seatbelt 拒绝出站，保护工作区根和元数据，按轮更新活动工作树写入授权。严禁环境开关跳过隔离。\nPreToolUse 每次执行根守卫，Bash 交 SDK 核验 Hub deny/ask 与 blockedPath，人工卡保留风险标注。workspace 放行保留 Core 的额度守卫，write 自动审批绑定账本；PermissionRequest 与 canUseTool 按调用 ID 共享决定，避免重复 preflight。进程内 MCP 仅消费与 ID、工具名及实参匹配的一次授权，恢复 Bash 限本轮同命令和选项。外部 HTTP/SSE 经 SDK initialize，保留审批提示。仅顶层 PostToolUse 取热消息。"
     },
     {
       "path": "packages/core/src/gitlab/**/*.ts",

@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util';
+import { join, relative, sep } from 'node:path';
 import type { CanUseTool, HookCallback, Query } from '@anthropic-ai/claude-agent-sdk';
-import { containsCredential, localDevCommands, logError, redactGitUrl, resolveMcpTool, type TurnInput } from '@detent/core';
+import { containsCredential, logError, redactGitUrl, resolveMcpTool, type TurnInput } from '@detent/core';
 import { z } from 'zod';
 import { withDiscoveredMcpTool } from './approved-mcp.js';
 
@@ -33,20 +34,29 @@ export class TurnPermissions {
     const daily = gate.approvalMode !== 'ask';
     const writable = !gate.readonly && turn.session.permissionMode !== 'plan';
     this.allow = gate.readonly ? ['Read', 'Glob', 'Grep'] : [...files];
-    if (daily && writable) {
-      this.allow.push(...coding);
-      if (!gate.disableBash) this.allow.push(...localDevCommands.map(cmd => 'Bash(' + cmd + ')'));
-    }
+    // Bash always passes through SDK path and Hub rule evaluation after the root preflight.
+    if (daily && writable) this.allow.push(...coding);
     this.allow = this.allow.filter(name => this.builtins.includes(name.split('(', 1)[0]));
     for (const [name, tool] of gate.extensionTools) {
       if ((tool.policy === 'readonly' && (!tool.askInManualMode || daily)) || (daily && writable && tool.policy === 'workspace')) this.allow.push(name);
     }
+  }
+  // Hub file rules are relative to the SDK cwd, including when a caller used the physical worktree path.
+  private workspaceFileInput(name: string, input: Args) {
+    const { worktreeRoot, workspaceRoot } = this.turn.sandbox;
+    if (!worktreeRoot || !files.includes(name)) return;
+    const key = name === 'Glob' || name === 'Grep' ? 'path' : 'file_path';
+    const file = input[key];
+    if (typeof file !== 'string' || (file !== worktreeRoot && !file.startsWith(worktreeRoot + sep))) return;
+    const logical = join(workspaceRoot, 'projects', relative(worktreeRoot, file));
+    if (logical !== file) return { ...input, [key]: logical };
   }
   before: HookCallback = async event => {
     if (event.hook_event_name !== 'PreToolUse') return {};
     const { tool_name: name, tool_use_id: id, tool_input: raw } = event;
     let check: Check;
     let input: Args;
+    let updatedInput: Args | undefined;
     try {
       if (!raw || typeof raw !== 'object' || Array.isArray(raw) || this.calls.has(id)) throw Error('Invalid SDK tool call');
       this.calls.set(id, null);
@@ -64,15 +74,21 @@ export class TurnPermissions {
       // MCP applies schema defaults and transforms. Bind the same parsed arguments to the execution grant.
       input = tool ? z.strictObject(tool.schema).parse(raw) : raw as Args;
       check = await this.turn.gate.preflight(name, input);
+      updatedInput = this.workspaceFileInput(name, input);
+      if (updatedInput) {
+        input = updatedInput;
+        if (typeof check !== 'string' && check.behavior === 'allow') check = { behavior: 'allow', updatedInput };
+      }
       if (typeof check !== 'string' && check.behavior === 'deny') check = deny(redactGitUrl(check.message, this.secrets));
       this.calls.set(id, { name, raw: raw as Args, remoteToolName, input, check, grant: typeof check === 'object' ? check : undefined });
     } catch (error) {
       check = deny(logError('tool-preflight', error, this.secrets));
     }
-    if (typeof check === 'string') return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask' } };
+    if (typeof check === 'string') return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'ask', updatedInput } };
     if (check.behavior === 'deny') return { hookSpecificOutput: {
       hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: check.message,
     } };
+    if (updatedInput) return { hookSpecificOutput: { hookEventName: 'PreToolUse', updatedInput } };
     // A conditional read (e.g. GitLab GET) has no unconditional SDK allow rule.
     const rules = this.turn.sandbox.hubPermissions;
     if (!this.allow.includes(name) && name !== 'Bash' && !rules?.ask?.length && !rules?.deny?.length)
@@ -81,7 +97,8 @@ export class TurnPermissions {
   };
   private match(id: string | undefined, name: string, raw: unknown) {
     const call = id && this.calls.get(id);
-    return call && call.name === name && isDeepStrictEqual(call.raw, raw) ? call : undefined;
+    return call && call.name === name && (isDeepStrictEqual(call.raw, raw) ||
+      files.includes(name) && isDeepStrictEqual(call.input, raw)) ? call : undefined;
   }
   private automatic(call: Call) {
     if (call.check !== 'ask') return;
@@ -101,8 +118,10 @@ export class TurnPermissions {
   canUseTool: CanUseTool = async (name, raw, options) => {
     const call = this.match(options.toolUseID, name, raw);
     if (!call) return deny('缺少与调用匹配的权限检查');
-    if (options.blockedPath && (typeof call.check !== 'string' && call.check.behavior === 'deny' || !(files.includes(name) &&
-        (options.blockedPath === call.input.file_path || options.blockedPath === call.input.path)))) {
+    const file = name === 'Glob' || name === 'Grep' ? call.input.path : call.input.file_path;
+    // The SDK reports the physical path when a checked workspace/projects path traverses the turn's mount point.
+    if (options.blockedPath && (typeof call.check !== 'string' && call.check.behavior === 'deny' || !files.includes(name) ||
+      typeof file !== 'string' || (options.blockedPath !== file && options.blockedPath !== this.turn.gate.physicalFilePath(file)))) {
       this.turn.gate.consumeNativeGrant(name, call.input);
       return deny('SDK 已拦截受限路径：沙箱强制写保护。请改用受支持的扩展工具或只读方式，禁止改写命令重试。');
     }
@@ -111,8 +130,10 @@ export class TurnPermissions {
     // Older CLIs without the reason type must prompt when Hub rules are present.
     const reason = 'decisionReasonType' in options ? options.decisionReasonType : undefined;
     const conditionalRead = typeof call.check !== 'string' && name.startsWith('mcp__') && !this.allow.includes(name);
-    const hubAsk = this.turn.sandbox.hubPermissions?.ask?.length &&
-      (!reason || reason === 'rule' || (!conditionalRead && reason !== 'hook'));
+    const askRules = this.turn.sandbox.hubPermissions?.ask ?? [];
+    const hubAsk = name === 'Bash'
+      ? (!reason || reason === 'rule') && askRules.some(rule => ['Bash', '*'].includes(rule.split('(', 1)[0]))
+      : askRules.length && (!reason || reason === 'rule' || (!conditionalRead && reason !== 'hook'));
     if (!options.matchedAskRule && !hubAsk) {
       if (typeof call.check !== 'string') return call.check;
       const result = await this.automatic(call);

@@ -395,6 +395,7 @@ export class SessionOrchestrator extends TurnRuntime {
     return {
       session: s, config: this.config, repo: this.repo, controller, channel: this.channel(s), gateway: this.gateway,
       workspaceRoot: sandbox?.workspaceRoot ?? '',
+      worktreeRoot: sandbox?.worktreeRoot, scratchDirectory: sandbox?.scratchDirectory,
       capabilities, decisionClient: this.extensions.decisionClient,
       speakerIds: () => active.speakerIds ?? [],
       speakerAuthorized: () => this.speakerAuthorized(active, this.gitlab, s.hubProjectId),

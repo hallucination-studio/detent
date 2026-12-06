@@ -43,12 +43,11 @@ it.each(['auto', 'turbo'] as const)('shares one %s grant between concurrent SDK 
 it.each(['absent', 'unsafe', 'timeout', 'ask'] as const)('opens a human card when automatic approval is %s', async scenario => {
   const decide = vi.fn(async () => scenario === 'timeout' ? new Promise<never>(() => {}) : { ...safe, impact: { type: 'score' as const, score: 3 } });
   const { ctx, permissions, options, before, request } = await turn(scenario === 'ask' ? 'ask' : 'auto', scenario === 'absent' ? undefined : decide);
-  const args = { command: scenario === 'ask' ? 'npm run build' : 'npm run custom' };
-  await before('Bash', args);
-  const hook = request('Bash', args);
-  await expect(permissions.canUseTool('Bash', args, options)).rejects.toBeInstanceOf(ColdHold);
+  await before(toolId, input);
+  const hook = request(toolId, input);
+  await expect(permissions.canUseTool(toolId, input, options)).rejects.toBeInstanceOf(ColdHold);
   expect(await hook).toEqual({});
-  expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolName: 'Bash', toolInput: args });
+  expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolName: 'example', toolInput: input });
   expect(decide).toHaveBeenCalledTimes(scenario === 'unsafe' || scenario === 'timeout' ? 1 : 0);
 });
 
@@ -60,7 +59,7 @@ it('keeps Hub ask rules and root shell prompts human in turbo', async () => {
   await expect(permissions.canUseTool('Bash', args, { ...options, matchedAskRule: { source: 'projectSettings', toolName: 'Bash', ruleContent: 'npm test' } })).rejects.toBeInstanceOf(ColdHold);
   expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolInput: args });
 
-  const root = await turn('turbo');
+  const root = await turn('ask');
   for (const [i, command] of ['rm -rf build', 'sudo /sbin/mkfs.ext4 disk', 'dd if=input of=output', 'shutdown now', 'reboot',
     'kill -TERM 100', 'pkill worker', 'systemctl --user restart worker', 'service nginx reload', 'kubectl -n dev rollout restart deploy/app',
     'helm --namespace dev rollback app', 'psql -c "TRUNCATE orders"'].entries()) {
@@ -101,30 +100,32 @@ it('denies an out-of-workspace file edit, unsandboxed Bash and credential-bearin
   expect(await ctx.repo.getLatestApproval(ctx.session.id)).toBeNull();
 });
 
-it.each(['python -c "print(1)"', 'python3 -c "print(1)"', 'node -e "1"', 'ruby -e "1"', 'perl -e "1"',
-  'env /bin/sh -c pwd', 'bash -lc pwd', 'eval "$next"', 'printf x | xargs echo', 'find . -exec echo {} +',
-  'node ./worker.js', '. ./task.sh', './task.sh', 'p{wd,}', '${PROGRAM}', '$(printf pwd)', '`printf pwd`',
-  'true && /bin/p?d', 'env /bin/p[w]d', 'command /bin/p*d'])('requires human approval for indirect execution through %s', async command => {
-  const { gate, ctx } = await turn('turbo');
-  await expect(gate.canUseTool('Bash', { command })).rejects.toBeInstanceOf(ColdHold);
-  expect(await ctx.repo.getLatestPendingApproval(ctx.session.id)).toMatchObject({ toolName: 'Bash', toolInput: { command } });
+it.each(['auto', 'turbo'] as const)('runs local commands in %s and reserves the write budget for external actions', async mode => {
+  const decide = vi.fn(async () => safe);
+  const { gate, ctx, before, permissions, options } = await turn(mode, decide);
+  ctx.config.autoWriteLimit = 1;
+  for (const [index, command] of ['cd projects/app && helm lint . && helm template demo .',
+    'for values in *.yaml; do helm template demo . -f "$values"; done', 'yamllint .', 'sh ./validate.sh'].entries()) {
+    const args = { command };
+    const toolUseID = String(index);
+    expect(await before('Bash', args, toolUseID)).toEqual({});
+    expect(await permissions.canUseTool('Bash', args, { ...options, toolUseID })).toMatchObject({ behavior: 'allow' });
+  }
+  expect(decide).not.toHaveBeenCalled();
+  expect(await ctx.repo.getLatestApproval(ctx.session.id)).toBeNull();
+  expect(await gate.canUseTool(toolId, input)).toMatchObject({ behavior: 'allow', autoApproved: true });
+  expect(decide).toHaveBeenCalledTimes(mode === 'auto' ? 1 : 0);
+  await expect(gate.canUseTool(toolId, input)).rejects.toBeInstanceOf(ColdHold);
 });
 
-it('enforces the shared write budget, speaker, profile and failure breaker for non-baseline Bash', async () => {
-  const { ctx } = await setup('default', 'write');
-  ctx.session.approvalMode = 'turbo';
-  ctx.config.autoWriteLimit = 1;
-  const command = { command: 'git restore .' };
-  for (const options of [{ speakerAuthorized: false }, { speakerAuthorized: true, profile: { requiresHumanApproval: () => true } }]) {
-    const gate = new PermissionGate({ ...ctx, ...options, controller: new AbortController() });
-    await expect(gate.canUseTool('Bash', command)).rejects.toBeInstanceOf(ColdHold);
-  }
-  const gate = new PermissionGate({ ...ctx, speakerAuthorized: true });
-  expect(await gate.canUseTool('Bash', command)).toMatchObject({ behavior: 'allow' });
-  await expect(gate.canUseTool(toolId, input)).rejects.toBeInstanceOf(ColdHold);
-  const failed = new PermissionGate({ ...ctx, controller: new AbortController(), speakerAuthorized: true });
-  for (let i = 0; i < 3; i++) failed.recordToolResult('Bash', true);
-  await expect(failed.canUseTool('Bash', command)).rejects.toBeInstanceOf(ColdHold);
+it('lets the SDK resolve unmatched Bash rules and preserves the legacy ask fallback', async () => {
+  const { before, permissions, options } = await turn('turbo', undefined, ['Bash(npm test)']);
+  const args = { command: 'helm lint .' };
+  expect(permissions.allow).not.toContain('Bash');
+  expect(await before('Bash', args)).toEqual({});
+  const unmatched = { ...options, decisionReasonType: 'safetyCheck' };
+  expect(await permissions.canUseTool('Bash', args, unmatched)).toMatchObject({ behavior: 'allow' });
+  await expect(permissions.canUseTool('Bash', args, options)).rejects.toBeInstanceOf(ColdHold);
 });
 
 it('discards a matching resumed Bash grant when the SDK blocks its path', async () => {

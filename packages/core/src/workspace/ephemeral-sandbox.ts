@@ -10,6 +10,7 @@ import type { GitLabClient } from '../gitlab/client.js';
 import { redactGitUrl } from '../gitlab/client.js';
 import type { IssueSessionRow, SessionWorktreeRow } from '../types.js';
 import { hubPermissions } from './hub-permissions.js';
+import { projectDirectory } from './contained-path.js';
 
 const checkpointLimit = 0xffffff;
 class GitOutputLimit extends Error {}
@@ -20,6 +21,9 @@ export interface TurnSandbox {
   rootDir: string;
   agentHome: string;
   workspaceRoot: string;
+  // Seatbelt grants writes to physical worktrees outside its read-only SDK cwd.
+  worktreeRoot?: string;
+  scratchDirectory?: string;
   mrMergeParent?: string;
   hubPermissions?: ReturnType<typeof hubPermissions>;
 }
@@ -125,14 +129,7 @@ export class EphemeralSandbox {
   local(s: TurnSandbox, cwd: string, args: string[], input = '') {
     return git(args, cwd, s.agentHome, input, undefined, this.signal);
   }
-  async projectDir(s: TurnSandbox, name: string, existing = true) {
-    if (!/^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$/.test(name)) throw Error('Invalid worktree directory');
-    const parent = path.join(s.workspaceRoot, 'projects');
-    if ((await fs.realpath(parent)) !== parent) throw Error('Invalid projects path');
-    const dir = path.join(parent, name);
-    if (existing && (await fs.realpath(dir)) !== dir) throw Error('Invalid worktree path');
-    return dir;
-  }
+  projectDir = projectDirectory;
   remote(s: TurnSandbox, cwd: string, url: string, args: string[], signal?: AbortSignal) {
     const auth = new URL(this.gitlab.buildAuthenticatedCloneUrl(url));
     return git(args, cwd, s.agentHome, '', auth, signal ?? this.signal);
@@ -221,7 +218,19 @@ export class EphemeralSandbox {
     await fs.mkdir(s.rootDir, { mode: 0o700 });
     try {
       await fs.mkdir(path.join(s.agentHome, '.agent', 'plans'), { recursive: true, mode: 0o700 });
-      await fs.mkdir(path.join(s.workspaceRoot, 'projects'), { recursive: true });
+      await fs.mkdir(s.workspaceRoot, { recursive: true });
+      const projects = path.join(s.workspaceRoot, 'projects');
+      if (process.platform === 'darwin') {
+        s.worktreeRoot = path.join(s.rootDir, 'worktrees');
+        await fs.mkdir(s.worktreeRoot);
+        await fs.symlink(s.worktreeRoot, projects);
+        // The SDK requires a short canonical path to keep its temporary files private to the turn.
+        s.scratchDirectory = await fs.realpath(await fs.mkdtemp('/tmp/dt-'));
+      } else {
+        await fs.mkdir(projects);
+        s.scratchDirectory = path.join(s.rootDir, 'tmp');
+        await fs.mkdir(s.scratchDirectory, { mode: 0o700 });
+      }
       const trees = restoreWorktrees ? await this.repo.listActiveWorktrees(session.id) : [];
       const hydration = trees.map(tree => this.restoreTree(s, tree));
       hydration.push(this.copyHub(s, session.hubProjectId));
@@ -389,7 +398,9 @@ export class EphemeralSandbox {
     });
   }
   async destroy(s: TurnSandbox) {
-    await fs.rm(s.rootDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
+    const roots = [s.rootDir];
+    if (process.platform === 'darwin' && s.scratchDirectory) roots.push(s.scratchDirectory);
+    await Promise.all(roots.map(dir => fs.rm(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 })));
   }
   async checkpointAndDestroySandbox(s: TurnSandbox, id: string) {
     try {

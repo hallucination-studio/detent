@@ -6,7 +6,7 @@ import { buildBatchShellScript, validateShellCommands } from '../src/jumpserver/
 
 it('rejects malformed batches before contacting Jev', async () => {
   const decide = vi.fn<DecisionClient['decide']>();
-  const decision = { provider: 'custom' as const, threshold: 0.9, decide };
+  const decision = { provider: 'custom' as const, decide };
   for (const batch of [[], Array(11).fill('date'), [' '], ['a'.repeat(513)], ['ok', 'a\nb'], ['a\rb'], ['a\0b']])
     expect((await validateShellCommands(batch, decision)).ok).toBe(false);
   expect(decide).not.toHaveBeenCalled();

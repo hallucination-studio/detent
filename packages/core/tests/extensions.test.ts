@@ -194,12 +194,17 @@ it('routes GitLab reads, ordinary collaboration and administrative writes throug
   expect(summary).not.toContain('439');
   expect(details).toContain('/api/v4/projects/439/hooks');
   for (const [suffix, intent] of [['hooks', '事件回调'], ['members', '成员权限'], ['deploy_keys', '部署密钥'],
-    ['access_tokens', '项目访问令牌'], ['protected_branches', '分支保护规则'], ['repository/commits', 'repository/commits']]) {
+    ['access_tokens', '项目访问令牌'], ['protected_branches', '分支保护规则']]) {
     await expect(invoke({ method: 'PUT', path: '/api/v4/projects/1/' + suffix, body: {} })).rejects.toBeInstanceOf(ColdHold);
     const summary = ctx.gitlab.createIssueNote.mock.lastCall![2].split('<details>')[0];
     expect(summary).toContain(intent);
     expect(summary).toContain('ai-ops/hub');
   }
+  vi.spyOn(client, 'getBranch').mockResolvedValue({ protected: true, commit: { id: 'abc' } });
+  for (const branch of ['main', 'stable', undefined])
+    await expect(invoke({ method: 'POST', path: '/api/v4/projects/1/repository/commits', body: { branch, actions: [] } }))
+      .rejects.toThrow('未受保护的候选分支');
+  await expect(invoke({ method: 'POST', path: '/api/v4/projects/1/issues', body: { title: 'Deploy release', labels: 'role::code-delivery,env::prod' } })).rejects.toBeInstanceOf(ColdHold);
   for (const path of ['merge_requests/1/merge', 'releases', 'repository/tags'])
     await expect(invoke({ method: 'PUT', path: '/api/v4/projects/1/' + path })).rejects.toThrow('专用工具');
   await expect(invoke({ method: 'POST', path: '/api/v4/projects', body: { namespace_id: 91, name: 'web' } })).rejects.toBeInstanceOf(ColdHold);

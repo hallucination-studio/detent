@@ -354,7 +354,8 @@ export class SessionOrchestrator extends TurnRuntime {
     if (this.gitlab.api && this.gitlab.apiScope) {
       turnTools.push(createGitLabApiTool({
         api: this.gitlab.api.bind(this.gitlab), apiScope: this.gitlab.apiScope.bind(this.gitlab),
-        getProject: this.gitlab.getProject.bind(this.gitlab),
+        getProject: this.gitlab.getProject.bind(this.gitlab), getBranch: this.gitlab.getBranch?.bind(this.gitlab),
+        getBotIdentity: this.gitlab.getBotIdentity?.bind(this.gitlab), hasApprovalPermission: this.gitlab.hasApprovalPermission.bind(this.gitlab),
       }, speakerIds, this.config.detentPublicUrl));
     }
     turnTools.push(...createWorkspaceTools(host, sandbox, s.id, s.permissionMode === 'plan' || !!profile?.readonly, {

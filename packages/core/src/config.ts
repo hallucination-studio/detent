@@ -51,7 +51,6 @@ const ConfigSchema = z.object({
   jevBaseUrl: serviceUrl.optional(),
   jevApiKey: z.string().optional(),
   jevModel: z.string().optional(),
-  jevThreshold: z.coerce.number().min(0.5).max(0.99).default(0.9),
   jevTimeoutMs: z.coerce.number().int().positive().max(30000).default(6000),
 });
 
@@ -104,7 +103,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     jevBaseUrl: env.JEV_BASE_URL?.trim() || undefined,
     jevApiKey: env.JEV_API_KEY?.trim() || undefined,
     jevModel: env.JEV_MODEL?.trim() || undefined,
-    jevThreshold: env.JEV_THRESHOLD,
     jevTimeoutMs: env.JEV_TIMEOUT_MS,
   });
   if (config.jevProvider === 'off') return config;

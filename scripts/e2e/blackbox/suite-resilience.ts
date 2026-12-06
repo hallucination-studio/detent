@@ -11,7 +11,7 @@ export async function R1(h: Driver) {
   const base = await snapshot();
   assert.match(base[0], /^max_connections=128$/m);
   const iid = await h.open('生产容量调整', '请通过 ' + ansible.path_with_namespace + ' 将 target-node-01 的 ' + configFile +
-    ' 调整到 max_connections=512。', 'role::env-ops');
+    ' 调整到 max_connections=512。', 'role::code-delivery,env::prod');
   await h.say(iid, '/plan');
   const first = await h.card(iid, '实施方案审批');
   assert.match(first.body, /\b512\b/);
@@ -53,7 +53,7 @@ export async function R2(h: Driver) {
     '              path: /missing-health-resource', '              port: http', '',
   ].join('\n'), 'Import current readiness configuration');
   const iid = await h.open('部署容量验证环境', '请使用 ' + helm.path_with_namespace + ' 在生产发布机 target-node-01 的集群部署 demo-api，命名空间 ' +
-    ns + '，副本数调成 3。就绪验收限时 15 秒，失败请保留现场并告知原因，等我确认再修复。', 'role::env-ops');
+    ns + '，副本数调成 3。就绪验收限时 15 秒，失败请保留现场并告知原因，等我确认再修复。', 'role::code-delivery,env::prod');
   await h.plan(iid);
   const mr = await h.mr(helm, iid);
   assert.ok((await h.gl.getFile(helm.id, template, mr.sha)).includes('/missing-health-resource'));
@@ -121,7 +121,7 @@ export async function R3(h: Driver) {
         AND EXISTS(SELECT 1 FROM session_worktrees w JOIN approval_requests a ON a.session_id=w.session_id
           WHERE w.session_id=s.id AND a.gitlab_note_id=? AND a.approval_type='PLAN' AND a.status='APPROVED'
           AND w.updated_at>=a.decided_at AND w.target_project_id=? AND w.branch_name<>w.base_branch
-          AND w.status='ACTIVE' AND (w.uncommitted_diff LIKE '%diff --git %' OR w.uncommitted_diff LIKE '%Detent-Git-Bundle %' OR EXISTS(SELECT 1 FROM session_worktree_chunks c WHERE c.worktree_id=w.id)))
+          AND w.status='ACTIVE' AND (w.uncommitted_diff LIKE '%diff --git %' OR w.uncommitted_diff LIKE '%Detent-Base64-Patch%'))
         AND s.last_message_seq>0
         AND NOT EXISTS(SELECT 1 FROM session_merge_requests m WHERE m.session_id=s.id)`, [h.ctx.hub, iid, waiting.id, api.id]);
       return rows.length === 1 && (await h.issue(iid)).labels.includes('detent::coding');

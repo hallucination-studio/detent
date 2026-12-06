@@ -406,7 +406,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
         ['| 场景 | 模板或标签 | 适用说明 |', '| --- | --- | --- |',
           '| 巡检 | `audit` | 排查主机、进程或端口，获取诊断证据 |',
           '| 代码交付 | `code-delivery` | 修改一个或多个仓库，提交 MR 评审 |',
-          '| 环境变更 | `env-change` | 调参、部署或回退指定环境 |',
+          '| 环境变更 | `env-ops` | 调参、部署或回退指定环境 |',
           '| 发布 | `release` | 锁定提交打 Tag，按需逐环境发布 |',
           '| 仓库接入 | `onboarding` | 检查权限，接入已有项目或新建仓库 |'].join('\n'),
         '在任务工单中发送 `/help` 请求帮助，使用 `/status` 查看进度。在审批卡上点 👍 同意或 👎 拒绝。',

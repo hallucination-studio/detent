@@ -10,7 +10,7 @@ Run this procedure from the repository root with your coding agent. Docker Engin
 | Webhook callback | Required | `DETENT_PUBLIC_URL` reachable **from GitLab**, e.g. `https://detent.example.com`. Use the service base URL. Bootstrap appends `/webhooks/gitlab`. |
 | Target repositories | Required | `DETENT_TARGET_GROUPS` or `DETENT_TARGET_PROJECTS`, or both. Each accepts comma-separated paths or numeric IDs. Groups must exist. Group discovery uses GitLab’s active project list, including subgroups and projects shared with the group. An explicit missing project path requests creation. |
 | Model access | Required | `AGENT_API_KEY`. Optionally set `AGENT_BASE_URL` for a Messages-compatible gateway and `AGENT_MODEL` for a model available to this key. |
-| Jev risk assessment | Optional | `JEV_PROVIDER=bailian` with `JEV_BASE_URL` and `JEV_API_KEY`, or `JEV_PROVIDER=typesafe` with `JEV_API_KEY`. Set `JEV_MODEL` if needed. Default is off. |
+| Remote inspection verification | Required for read-only host commands | `JEV_PROVIDER=bailian` with `JEV_BASE_URL` and `JEV_API_KEY`, or `JEV_PROVIDER=typesafe` with `JEV_API_KEY`. Set `JEV_MODEL` if needed. Default is off. |
 | JumpServer | Optional | Set `jumpserver.base_url` in the Hub and `DETENT_SECRET_JMS_AK_ID` and `DETENT_SECRET_JMS_AK_SECRET` in the service environment. |
 
 Create a mode-0600 `.env` if absent (`umask 077 && touch .env && chmod 600 .env`). Populate it locally with the supplied **runtime** values from the table, plus `MYSQL_HOST=mysql`. For a fresh MySQL volume, generate a random hex `MYSQL_PASSWORD` and save it here before starting MySQL. On reruns reuse the existing file, database settings, bot PAT, Hub ID and webhook secret. Use Compose-compatible dotenv quoting for credentials. The example file documents supported keys and contains placeholder credentials. [Environment reference](./.env.example)
@@ -58,6 +58,8 @@ docker compose up -d --wait --wait-timeout 180 mysql
 ```
 
 Continue on success. The named volume `mysql_data` retains database state. Existing volumes require their original database credentials.
+
+For an existing database, drain workers and finish or publish pending candidate branches before the upgrade. Back up the database and apply the current schema offline, preserving inbox, lease, approval, watch and execution records. The service initializes fresh tables using their current definitions. Size MySQL `max_allowed_packet` for the largest worktree patch you intend to restore.
 
 ## 4. Bootstrap GitLab
 
@@ -121,7 +123,7 @@ Commit capability changes to the Hub default branch and send `/help` on a Hub Is
 
 For jobs and Jev-assessed inspection, a workflow’s `account` takes precedence over the Hub’s `default_account`. With both unset or empty, Detent uses each asset’s first active authorized account in JumpServer order, skipping names that start with `@`. Ansible requires one account for the entire job. If the first accounts differ, specify a common `account` or submit one job per group. Set `koko_host` to run inspection commands through KoKo with up to eight concurrent assets. Each asset uses its authorized account alias to obtain a temporary connection token. `koko_port` defaults to 2222. Set `koko_host_key` to a SHA256 fingerprint or base64 public key to verify the server. Without a KoKo host, inspections use Job Center adhoc groups.
 
-During an upgrade, remove `SAFE_BASH_PREFIXES`, `JUMPSERVER_BLOCKED_COMMANDS` and the Hub’s `blocked_commands` setting. Jev assesses each inspection command when enabled. Set `JUMPSERVER_READONLY_ACCOUNT` to a restricted account for verified inspection. With Jev off, remote commands follow the write approval policy. Detent verifies that account on each asset.
+During an upgrade, remove `SAFE_BASH_PREFIXES`, `JUMPSERVER_BLOCKED_COMMANDS` and the Hub’s `blocked_commands` setting. Jev assesses each inspection command when enabled. Set `JUMPSERVER_READONLY_ACCOUNT` to a restricted account for verified inspection. An inspect request requires a verified read-only verdict. Remote changes require a human approval card. Detent verifies that account on each asset.
 
 ### Optional DingTalk notifications
 

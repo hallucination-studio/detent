@@ -6,7 +6,7 @@ import { bareProjects, mockFn } from '../../core/tests/bare-projects.js';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { loadDeliveryConfig, type JumpServerClient } from '../src/index.js';
 
-export const inspectionDecision: DecisionClient = { provider: 'custom', threshold: 0.9, decide: async () => ({
+export const inspectionDecision: DecisionClient = { provider: 'custom', decide: async () => ({
   effect: { type: 'choice', choice: 'pure_readonly' }, zero_side_effect: { type: 'noul', noul: 1 }, impact: { type: 'score', score: 0 },
 }) };
 export const hub = { id: 1 };

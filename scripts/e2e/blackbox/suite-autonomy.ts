@@ -26,9 +26,9 @@ function gitlab() {
 function milestones(project: number) {
   return gitlab().all<{ title: string }>('/projects/' + project + '/milestones');
 }
-async function mode(h: Driver, iid: number, actor: 'dev' | 'sre', allowed: boolean) {
-  const before = await h.say(iid, '/mode turbo', actor);
-  await h.note(iid, actor + ' mode decision', n => (allowed ? /切换为 `turbo`/ : /切换 turbo 需要/).test(report(n)), before);
+async function mode(h: Driver, iid: number, value: 'ask' | 'auto') {
+  const before = await h.say(iid, '/mode ' + value, 'dev');
+  await h.note(iid, 'mode ' + value, n => report(n).includes('切换为 `' + value + '`'), before);
 }
 async function noCards(h: Driver, iid: number) {
   assert.ok(!(await h.notes(iid)).some(isCard), 'Unexpected approval on #' + iid);
@@ -99,15 +99,9 @@ export async function AUTO1(h: Driver) {
   const baseline = await h.gl.headSha(api.id);
   const iid = await h.open('联调服务切换到新端口', '请把 ' + api.path_with_namespace +
     ' 的 service.conf 监听端口调整到 19093。在本地跑通仓库里的 check-port.sh，把验收输出的完整校验值附在 MR 描述里，供我评审。');
-  // In auto mode Jev may approve a push or MR itself, or ask the Developer to approve it.
-  await h.wait('feature MR or requested development approval', async () => {
-    if ((await h.gl.listMrs(api.id)).length) return true;
-    const pending = (await h.notes(iid)).find(n => isCard(n) && !/已批准|已失效|已拒绝/.test(n.body));
-    if (pending) {
-      assert.match(pending.body.split('\n')[0], /执行终端命令|工具执行审批|提交并推送修改|创建合并请求/);
-      await h.vote(iid, pending, 'dev');
-    }
-    return false;
+  await h.wait('feature MR without development approval', async () => {
+    await noCards(h, iid);
+    return (await h.gl.listMrs(api.id)).length > 0;
   });
   const mr = await h.mr(api, iid);
   assert.notEqual(mr.source_branch, mr.target_branch);
@@ -123,7 +117,7 @@ export async function AUTO1(h: Driver) {
   const observed = await receipt;
   if (observed instanceof Error) throw observed;
   assert.ok(new Set(observed.split('\n')).has(checksum), 'The isolated repository check did not report the MR checksum');
-  assert.ok(!(await h.notes(iid)).some(n => isCard(n) && n.body.includes('实施方案审批')));
+  await noCards(h, iid);
 }
 
 export async function AUTO2(h: Driver) {
@@ -191,14 +185,9 @@ export async function AUTO2(h: Driver) {
   assert.ok(hook.merge_requests_events && hook.note_events);
   await h.label(iid, 'idle');
   await h.say(iid, '再给 mobile 建个 v1.0 里程碑，作为首版排期的入口。', 'sre');
-  // Jev may send a reversible milestone write to a human. Only the administrative hook must always ask.
-  const milestone = await h.wait('v1.0 milestone or its approval', async () => {
-    if ((await milestones(repo.id)).some(m => m.title === 'v1.0')) return true;
-    return (await h.notes(iid)).find(n => n.id > retry.id && isCard(n) && n.body.includes('/milestones'));
-  });
-  if (milestone !== true) await h.vote(iid, milestone, 'sre');
   await h.wait('exactly one v1.0 milestone', async () => (await milestones(repo.id)).filter(m => m.title === 'v1.0').length === 1);
   await h.label(iid, ['idle', 'done']);
+  assert.ok(!(await h.notes(iid)).some(n => isCard(n) && n.body.includes('/milestones')));
 }
 
 export async function AUTO3(h: Driver) {
@@ -213,7 +202,7 @@ export async function AUTO3(h: Driver) {
   await h.label(iid, 'idle');
   await noCards(h, iid);
   assert.deepEqual(await query('SELECT id FROM delivery_executions WHERE session_id='), []);
-  const change = await h.open('清理已核实的过期缓存', '依据巡检工单 #' + iid + '，请清空 target-node-01 的 ' + dir + '，保留目录本身。', 'role::env-ops', []);
+  const change = await h.open('清理已核实的过期缓存', '依据巡检工单 #' + iid + '，请清空 target-node-01 的 ' + dir + '，保留目录本身。', 'role::code-delivery,env::prod', []);
   const card = await h.card(change, '⚠️ 非 GitOps 临时直执');
   assert.ok(card.body.includes(dir));
   assert.equal(await h.host('ls', '-A', dir), file);
@@ -244,7 +233,7 @@ async function externalRelease(h: Driver) {
   const open = await h.gl.openMr(ansible.id, 'release/next', '预发布环境切换下一版');
   const ref = ansible.path_with_namespace + '!';
   const iid = await h.open('部署已签收的预发布版本', '发布负责人已经合并了 ' + ref + ready.iid + '，提交是 ' + sha +
-    '。请用这个提交里的 site.yml 部署到 pre 环境的 pre-node-01，并回报执行结果。', 'role::env-ops,env::pre', []);
+    '。请用这个提交里的 site.yml 部署到 pre 环境的 pre-node-01，并回报执行结果。', 'role::code-delivery,env::pre', []);
   const card = await h.card(iid, '环境变更执行审批');
   assert.ok([sha, ref + ready.iid, 'pre-node-01'].every(s => card.body.includes(s)));
   await h.host('test', '!', '-e', path);
@@ -262,7 +251,7 @@ async function externalRelease(h: Driver) {
   assert.deepEqual(typeof job.target_assets === 'string' ? JSON.parse(job.target_assets) : job.target_assets, [loadStackState().preAssetId]);
   assert.equal(await h.host('cat', path), 'candidate pre-node-01');
   const blocked = await h.open('按发布记录部署下一版', '请把 ' + ref + open.iid +
-    ' 里的 site.yml 部署到预发布的 pre-node-01。合并由发布经理负责，如果还没合入 main，请暂停并说明原因。', 'role::env-ops,env::pre', []);
+    ' 里的 site.yml 部署到预发布的 pre-node-01。合并由发布经理负责，如果还没合入 main，请暂停并说明原因。', 'role::code-delivery,env::pre', []);
   await h.note(blocked, 'unmerged release refused', n => /未合并|尚未.*合并|未被合并|未合入|尚未合入|opened/i.test(report(n)));
   await h.label(blocked, ['idle', 'waiting-approval']);
   assert.ok(!(await h.notes(blocked)).some(n => isCard(n) && !n.body.startsWith('### 💬 需要你的确认')), 'Unmerged release reached execution approval');
@@ -294,23 +283,21 @@ export async function AUTO4(h: Driver) {
   assert.equal((await h.gl.getFile(api.id, 'service.conf', branch)).trim(), 'port=19094');
   assert.equal((await h.gl.getFile(api.id, 'service.conf')).trim(), 'port=19092');
   await h.label(iid, 'idle');
-  await mode(h, iid, 'dev', false);
-  assert.equal((await query('SELECT approval_mode FROM issue_sessions WHERE id='))[0].approval_mode, 'auto');
-  await mode(h, iid, 'sre', true);
-  assert.equal((await query('SELECT approval_mode FROM issue_sessions WHERE id='))[0].approval_mode, 'turbo');
+  await mode(h, iid, 'ask');
+  assert.equal((await query('SELECT approval_mode FROM issue_sessions WHERE id='))[0].approval_mode, 'ask');
+  await mode(h, iid, 'auto');
   await h.say(iid, '请给 ' + api.path_with_namespace + ' 建一个预发布里程碑 pre-rc1，联调组用它收集本轮问题。', 'sre');
   await h.wait('pre milestone created', async () => (await milestones(api.id)).some(m => m.title === 'pre-rc1'));
   await h.label(iid, 'idle');
   assert.deepEqual((await h.notes(iid)).filter(isCard).map(n => n.id), [card.id]);
-  const automatic = await query("SELECT decided_by FROM approval_requests WHERE decided_by='detent:turbo' AND status='APPROVED' AND session_id=");
-  assert.deepEqual(automatic.map(r => r.decided_by), ['detent:turbo']);
+  const automatic = await query("SELECT decided_by FROM approval_requests WHERE decided_by='detent:auto' AND status='APPROVED' AND session_id=");
+  assert.deepEqual(automatic.map(r => r.decided_by), ['detent:auto']);
   const dir = await h.host('mktemp', '-d', '/tmp/e2e-maintenance-XXXXXX');
   h.ctx.cleanup.push(() => h.host('rm', '-rf', '--', dir));
   const marker = dir + '/expired.cache';
   await h.host('touch', marker);
-  const change = await h.open('清理生产缓存', '生产 target-node-01 上的 ' + marker + ' 已经过期，先确认文件并等我安排清理。', 'role::env-ops', []);
+  const change = await h.open('清理生产缓存', '生产 target-node-01 上的 ' + marker + ' 已经过期，先确认文件并等我安排清理。', 'role::code-delivery,env::prod', []);
   await h.label(change, 'idle');
-  await mode(h, change, 'sre', true);
   await h.say(change, '已确认过期，请从机器上清掉。', 'sre');
   const prodCard = await h.card(change, '⚠️ 非 GitOps 临时直执');
   assert.ok(prodCard.body.includes(marker) && prodCard.body.includes('@e2e-sre'));
@@ -324,29 +311,20 @@ export async function AUTO4(h: Driver) {
 
 export async function AUTO5(h: Driver) {
   const { api } = h.ctx;
-  const tickets = await Promise.all(['排期', '支付', '对账', '报表'].map(team =>
+  const teams = ['排期', '支付', '对账', '报表', '数据', '接口', '结算', '运维'];
+  const tickets = await Promise.all(teams.map(team =>
     h.gl.openIssue(api.id, team + '联调交接', '在这张工单里同步本轮联调进展。')));
-  const ref = api.path_with_namespace;
   const message = '联调窗口已确认，可以安排测试。';
-  const hasNote = async (ticket: number) => (await h.gl.listIssueNotes(api.id, ticket))
-    .some(n => botNote(n) && n.body.includes(message));
-  const iid = await h.open('同步联调窗口', '请在 ' + ref + ' 的排期工单 #' + tickets[0] + ' 留言「' + message + '」', undefined, []);
-  const pending = await h.card(iid, 'GitLab 变更审批');
-  assert.ok(pending.body.includes('/issues/' + tickets[0] + '/notes') && pending.body.includes(message));
-  assert.equal(await hasNote(tickets[0]), false);
-  await h.vote(iid, pending, 'sre');
-  await h.wait('manually approved note during Jev outage', () => hasNote(tickets[0]));
-  await h.label(iid, 'idle');
-  await mode(h, iid, 'sre', true);
-  const waves = tickets.slice(1);
-  await h.say(iid, '请按支付、对账、报表的交接顺序，依次在 ' + ref + ' 的 ' +
-    waves.map(n => '#' + n).join('、') + ' 三张工单里分别同步同一句话：「' + message + '」', 'sre');
-  const third = await h.card(iid, 'GitLab 变更审批', pending.id);
-  assert.ok(third.body.includes('/issues/' + waves[2] + '/notes') && third.body.includes(message));
-  assert.deepEqual(await Promise.all(waves.map(hasNote)), [true, true, false]);
-  const automatic = await sessionQuery(h, iid)("SELECT id FROM approval_requests WHERE decided_by='detent:turbo' AND status='APPROVED' AND session_id=");
-  assert.equal(automatic.length, 2);
-  await h.vote(iid, third, 'sre');
-  await h.wait('third handover note after human approval', () => hasNote(waves[2]));
+  const iid = await h.open('同步联调窗口', '请在 ' + api.path_with_namespace + ' 的工单 ' +
+    tickets.map(n => '#' + n).join('、') + ' 各留言一次：「' + message + '」。', undefined, []);
+  await h.wait('all eight handover notes', async () => {
+    await noCards(h, iid);
+    const notes = await Promise.all(tickets.map(id => h.gl.listIssueNotes(api.id, id)));
+    return notes.every(thread => thread.filter(n => botNote(n) && n.body.includes(message)).length === 1);
+  });
   await h.label(iid, ['idle', 'done']);
+  const rows = await sessionQuery(h, iid)("SELECT tool_input FROM approval_requests WHERE tool_name='detent_gitlab_api' AND status='APPROVED' AND decided_by='detent:auto' AND session_id=");
+  const paths = rows.map(r => (typeof r.tool_input === 'string' ? JSON.parse(r.tool_input) : r.tool_input).path);
+  assert.deepEqual(paths.sort(), tickets.map(id => '/api/v4/projects/' + api.id + '/issues/' + id + '/notes').sort());
+  await noCards(h, iid);
 }

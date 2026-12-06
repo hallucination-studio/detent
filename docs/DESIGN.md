@@ -27,13 +27,13 @@ TriageDispatcher 先处理 Hub Issue 命令和审批，匹配已登记的 Watch�
 
 SessionOrchestrator 在 Hub Issue 上处理模型轮次、审批、重开、取消指派与关闭。Issue 和多个 MR 通过 session_merge_requests 关联。所有方案、问题与工具审批回到 Hub 原卡或绑定的 Notify 卡；对 MR 的技术反馈使用原讨论串。TurnRuntime 统一维护租约、进度评论、工作树、JSONL 和清理。关闭和取消指派在持租后实时读回 GitLab。重开需核验当前状态与发言人权限，复用历史并先交付排队评论。
 
-普通 Issue 从沙箱开发开始。具备 Hub 规划权限的开单人可在正文开头单独写 `/plan`，同一行或下一行接需求。首轮以工单标题和余下正文直接进入 PLANNING。用户答复澄清问题或提交方案修改意见后，继续生成待审批方案。角色可提供已读取的 `issueAuthor` 作为发起人上下文。角色同时具备 Write 和 ExitPlanMode 时通过 SDK 方案文件提交，缺少任一工具时用最终正文生成同类审批卡。轮次提示与写入拦截都指向该角色可用的提交方式。`/mode ask|auto|turbo` 按 Hub 权限调整审批模式，回执说明本地执行、非生产写与人工审批的适用范围。/abort 清理队列、审批与监听返回 IDLE，裸 /reset 另清 transcript 和恢复点，带新任务的 /reset 从干净历史开始。
+普通 Issue 从 CODING 开始。具备 Hub 规划权限的发起人可在开单正文首行写 `/plan`，直接进入 PLANNING。评论中的 `/plan` 可以抢占当前轮次，SDK 停轮 500ms 后仍未退出就中断传输。若首轮尚无历史、活动工作树、关联 MR 或监听，释放租约时清除 SDK 会话标识，下一轮以全新上下文规划。已有进展时继续原会话。可规划轮次在本轮私有目录写方案，通过 `ExitPlanMode` 提交审批。用户可批准、回答澄清问题或要求修改方案。
 
 等待操作审批或用户确认时，进度评论依次展示下一张卡的指引、已流式发布的分析正文和工具轨迹。普通轮末以最终答复收口。IDLE 工单使用 `detent::idle` 标签。`/status` 在有待决监听时显示“等待外部条件”并列出关联资源，其他待命工单提示用户直接回复。
 
-开单、审批续跑和会话指令在持租时记录本轮主体。收件箱冷出队从本批输入形成主体，热出队保留本轮已有的人类 ID 与绑定范围限制。标有 `continues_turn` 的系统回调可继承 `issue_sessions.continuation_speaker_ids`。纯人类或可继承的轮次保存人类 ID 列表；含未绑定输入的轮次和裸重置保存空列表。
+轮次主体取会话发起人或当前可归属的人类发言人。系统接力可继承持租保存的 continuation_speaker_id。无主体时只读范围限会话已绑定的项目。裸 /reset 清理主体和历史，/abort 过期排队工作并回到 IDLE。
 
-每轮临时工作区载入 Hub 规范、已登记工作树、脱敏 transcript。Git 操作传播 AbortSignal。写入工作树后保存基线与差异。小补丁内联保存，大补丁和未推送的 Git bundle 分块存入 session_worktree_chunks，同一事务在有效租约下提交清单和全部数据。恢复按清单复核字节数。沙箱始终在 finally 清除。水合直接按 seq 拼接已脱敏 JSONL，持久化只追加新增行。PostToolUse 仅允许主线程交付热消息。
+每轮临时工作区载入 Hub 规范、已登记工作树和脱敏轨迹。检查点在有效租约下一次更新远端基准 SHA 和一份 Git 二进制格式的统一补丁，包含未跟踪文件和未推送提交的内容。需要保留提交历史时先推送候选分支。冷启动从基准还原并应用补丁，轮末清理沙箱。JSONL 按 seq 增量水合与追加，只有主线程交付热消息。
 
 审批回写不明的 UNCONFIRMED 阻止后台重放。项目成员核对执行记录并显式 /reset 后，保留 UNCERTAIN_RESET 审计记录，再接受新任务。
 
@@ -49,16 +49,15 @@ SessionOrchestrator 在 Hub Issue 上处理模型轮次、审批、重开、取�
 | issue_sessions | Hub 项目和 Issue IID 唯一。轮次所有者使用 Pod ID 加随机令牌，数据库时钟裁决到期 |
 | session_inbox | 会话和事件去重。PENDING → CLAIMED(owner) → CONSUMED；旧租约的 CLAIMED 可再领取，写入 transcript 检查点或免模型处理完成后确认 |
 | session_messages | (session_id, seq) 追加；记录原始脱敏行、类型与 UUID |
-| session_worktrees / session_worktree_chunks / session_merge_requests | 一个会话可有多个工作树及多个关联 MR。记录合并 SHA 和流水线。外部合并发生在持租期间时，archive_after_lease 延迟归档；交还租约的事务保留最后一次检查点，并复核同一树上的开放 MR |
+| session_worktrees / session_merge_requests | 一个会话可有多个工作树及多个关联 MR。记录合并 SHA 和流水线。外部合并发生在持租期间时，archive_after_lease 延迟归档；交还租约的事务保留最后一次检查点，并复核同一树上的开放 MR |
 | approval_requests | PENDING 经 CAS 批准、拒绝或过期。批准的派发另记 QUEUED → IN_FLIGHT → COMPLETED 或 UNCONFIRMED |
 | session_watches | 按资源、触发状态、any/all 组合等待。同一会话的独立监听按资源和触发状态集合复用首次登记的期限及 ID，组合监听独立结算。超时和终态释放监听 |
 | delivery_executions | 每个 approval_id 唯一，预写、已发作业 ID、状态、next_poll_at 与回调完成状况 |
-| delivery_inspections | 成功的只读巡检记录会话、环境、目标资产和起止时间，用于核验部署后的巡检与派单顺序 |
 | notify_deliveries | 每个渠道目标的投递、决议快照、刷新次数和下次刷新时间 |
 
 取消 Bot 指派时持久化 handed_back，清理监听和收件项。自动路由重用派单工单前读回其当前指派。重新指派后才恢复自动派单。项目成员发送 `/plan` 时，`issue_sessions.plan_stop_owner` 将切换请求绑定到当前持租者。原进度评论说明已切换至方案阶段，交还租约后启动规划轮次。显式 `/abort` 的原评论提示本轮已中止。
 
-MySQL 连接和会话均固定 UTC。状态、增量消息、检查点与归属写入在 SQL 中检查所有者和有效期，校验失败抛 LeaseLostError。锁定会话行后，在同一短事务中过期前卡、创建 PENDING 卡并切 WAITING_PLAN 或 WAITING_TOOL。事务提交后在原评论回写替换、重置或中止的原因，并保留审批记录。批准时在同事务登记待派发，执行前持租推进 IN_FLIGHT。恢复只重试尚未发包的 QUEUED；对 IN_FLIGHT 的 Tag、Release、MR 先实时对账，其余保留待人工核对。MR 的历史关联用于审计。
+初始化在数据库命名锁内创建当前表结构。已有安装在升级前备份数据库、完成在途工作并移植到当前 Schema。MySQL 连接和会话均固定 UTC。状态、增量消息、检查点与归属写入在 SQL 中检查所有者和有效期，校验失败抛 LeaseLostError。锁定会话行后，在同一短事务中过期前卡、创建 PENDING 卡并切 WAITING_PLAN 或 WAITING_TOOL。事务提交后在原评论回写替换、重置或中止的原因，并保留审批记录。批准时在同事务登记待派发，执行前持租推进 IN_FLIGHT。恢复只重试尚未发包的 QUEUED；已发送但结果未知的操作进入 UNCONFIRMED，保留审批记录供人工核对。MR 的历史关联用于审计。
 
 `issue_sessions.reset_at` 记录最近重置时刻。重置事务清理消息、重置游标并过期未消费的收件项；后续提示词、重新指派与重开均使用这一边界。
 
@@ -66,34 +65,27 @@ GitLab 评论和提问卡按同一会话行锁排序。发卡前的补充进入�
 
 ## 五、角色、权限与生产门禁
 
-`role::<name>` 对应 Hub 默认分支的 `.claude/agents/<name>.md`。`tools` 与 `extension_tools` 分别限制原生工具和扩展工具，account 可指定执行账号。缺失或冲突的角色阻断轮次。新仓的建库和接入归 onboarding，配置交付及主机变更归对应环境的工单。普通无标签工单沿用研发工具并可列举主机、执行只读巡检。显式指定 code-delivery 时仅加载其声明的工具。skills/ 提供环境拓扑、Helm、Ansible、MR 与分流约定。
+普通工单使用 Hub 默认分支上的 `.claude/agents/code-delivery.md`。分流输出的 workflow 决定来源键。仓库接入、MR 协作、晋级、回流、定版及环境变更的步骤由 Hub skills 定义。环境工单使用一个 `env::<env>` 标签，发布接力由来源键固定项目、版本和环境。服务端投影当前负责人状态，未配置时沿用审批等级并由人工合并。capabilities.json 与 users.json 由服务端读取。
 
-| 角色 | 边界 |
+| 角色 | 职责 |
 | --- | --- |
-| triage | 仅根据事件及 Hub 规范输出分流决定，工具清单为空 |
-| audit | 只读巡检；工单指派给 Bot 且扩展授予关单能力时可在验收后关单 |
-| code-delivery / onboarding | 研发交付与仓库接入各自挂载所需工具；治理变更走 Hub MR |
-| branch-sync | 核对受保护的默认分支与开发分支两端 SHA 后回流 |
-| branch-promote | 每仓一个活跃晋级工单，拆分变更、核验 CI 和原生 OCR，按依赖顺序合并 |
-| mr-assist | 访问已登记 MR；跨 Fork 推送绑定源仓、源分支和 Bot Developer 权限 |
-| release | 指定完整 SHA 定版、产物构建与派发 dev |
-| env-rollout | 写操作绑定派单环境与版本；dev、pre 验收后可派发下一站 |
-| env-ops | 独立处理单个环境的运维变更与回滚 |
+| code-delivery | 按工单上下文加载相应技能和已启用工具，在登记的项目与环境范围内交付 |
+| audit | 只读诊断，指派给 Bot 的工单可在验收后关闭 |
+| triage | 根据事件和 Hub 规范选择工作类型、通知或追加工单 |
+| promote-splitter、code-reviewer、bug-fixer | 晋级过程中按需调用的内部子代理 |
 
 交互审批轴决定调用由谁授权。每次本地调用先检查角色工具集、模式、服务端凭证和文件路径。Bash 还检查命令类型、disableBash 和强制沙箱。Bridge 将通过根守卫的调用交给 SDK 求值 Hub deny、ask 与受限路径。恢复的单次授权只消费匹配的工具和参数，Bash 同时绑定命令与执行选项。
 
 | 模式 | 本地文件与 Bash | workspace 工作树、候选分支与 MR 协作 | write 外部受控写 |
 | --- | --- | --- | --- |
 | ask | 按次发人工卡，高危 Bash 在卡上标注原因 | 人工审批 | 人工审批 |
-| auto | 编码阶段通过根守卫和 Hub 规则即执行 | 通过硬门禁后扣减一次写额度并放行 | 符合条件的非生产交付确定性记账，其余可自动审批的写请求由 Jev 裁决 |
-| turbo | 本地执行、Hub ask 与 deny 同 auto | 同 auto | 通过硬门禁的可自动审批请求记账执行 |
-| plan | 只读分析，可在本轮私有方案目录编写并提交方案，禁用 Bash | 禁用 workspace 写 | 按角色开放只读工具及既定的审批收口动作 |
+| auto（默认） | 编码阶段通过路径、角色与 Hub 规则即执行 | 检出、离线验证、候选分支推送、建改 MR、原串回复、Watch 与验收关单自动执行 | 符合自动审批条件的操作写入 detent:auto 账本后执行 |
 
-两类受控写共享 writeBlocker，检查三次连续失败熔断、autoWriteLimit、生产目标与等级、人工审批策略和发言人权限。命中门禁转人工。workspace 涵盖 detent_commit_and_push、detent_create_mr、detent_git_integrate、detent_close_worktree，以及本工单已登记开放 MR 的 detent_reply_mr_discussion 和 detent_update_mr。角色工具清单决定可用操作。研发角色可在原讨论串回复或更新标题、标签，环境角色执行这两项操作需人工审批。候选分支推送须核对登记的仓库与源分支。普通工单禁止直推默认或基线分支，向跨 Fork MR 的源分支推送须额外核对源仓 Developer 权限。workspace 的自动放行只扣轮次额度。原生文件工具和离线 Bash 使用独立的本地门禁。
+规划是只读执行阶段，允许写本轮私有方案文件。审批模式通过 `/mode ask` 或 `/mode auto` 切换。auto 的本地调用与候选分支协作按次校验权限。候选分支推送检查实际源仓和源分支，禁止直推默认或受保护分支。跨 Fork 推送还需源仓 Developer 权限。MR 回复与元数据变更仅限本单登记且开放的 MR。
 
-write 涵盖 MR 合并、发版、派单，以及 GitLab API、外部 MCP 和 JumpServer 的受控写。Bot 独自负责的非生产环境可对合法配置 MR 合并、下一站派单和已核验资产的作业确定性记账。auto 的其余可自动审批请求须同时满足 Jev 的 safe_reversible、配置概率阈值和 0 至 1.2 的 impact，判定失败转人工。自动审批以 detent:auto 或 detent:turbo 记入账本。生产及人类负责环境的受控变更须人工审批，人工卡限获授权的人类投票。外部 MCP 的 always_approve 与 jms_exec 显式变更要求人工审批。外部 MCP 审批绑定工具原名、传输类型和 URL。
+纯 Bot 负责的非生产环境允许在资产、配置 MR 和版本通过校验后自动合并、派发下一站或提交作业。普通 GitLab 协作写与外部 MCP 的 coding_auto 按相同的身份和资源规则自动记账。生产作业与派发生产工单、人类负责环境的合并和作业、远端变更直执、分支回流、发版、GitLab 管理写及外部 MCP 的 always_approve 必须发人工卡。生产级审批须由具有项目权限的活跃 prod_approver 投票，配置了人类负责人时还须匹配负责人，主机操作复核资产归属和黑名单。外部 MCP 审批绑定工具原名、传输类型和 URL。
 
-访问工作树、仓库搜索结果及 CI 日志时，`TurnPrincipal.userIds` 中每个人在目标项目均须有 Reporter 权限。含未绑定输入（`boundOnly`）或缺少人类 ID 时，读取还限于 Hub、来源项目、活动工作树、关联 MR 和监听项目。自动写需要纯人类或可继承的主体，且每个人均具备 Hub 写权限。需要明确发起人的工具从该主体取得人类 ID；绑定范围受限时取得空列表。GitLab 管理写需生产审批。
+读取非绑定项目须由人类主体在目标项目具有 Reporter 权限。自动写须有当前可核验的主体和 Hub 写权限，工具另行核验目标资源权限。
 
 扩展工具的权限策略与本地工作树需求独立。人工批准后仅标记 `requiresSandbox` 的检出、归档、Git 整合、推送、分支回流和 OCR 工具恢复工作树。API 与数据库工具直接执行，客户端缺少文件 API 时仅检出 Hub 读取 deny 规则。角色查询工具策略仅访问内存。获批执行默认以结果继续会话，`jms_job` 选择 handoff 并释放租约等待回调。
 
@@ -101,11 +93,11 @@ write 涵盖 MR 合并、发版、派单，以及 GitLab API、外部 MCP 和 Ju
 
 ## 六、MR、分支与定版工具
 
-detent_merge_mr 经唯一 verifyAndMergeMr 执行。核验已登记 MR、审批源/目标分支、当前状态、draft、冲突、完整 diff 与新旧路径；当前 head 流水线及按 live.sha 查询的最新流水线必须符合条件。生产分支或文件须人工合并。最终以预期 SHA 调 GitLab。跨仓建 MR 时写入完整 Hub 工单链接，工具回执返回关联工单地址。409 建 MR 竞争只复用带当前工单标记且作者为 Bot 的 MR。detent_update_mr 只更新已登记 MR 标题和标签。detent_get_mr_diff、detent_list_mr_discussions、detent_reply_mr_discussion 在已登记资源上工作。环境角色经审批在本工单配置 MR 的原讨论串答复修复提交。
+detent_merge_mr 经唯一 verifyAndMergeMr 执行。核验已登记 MR、审批源/目标分支、当前状态、draft、冲突、完整 diff 与新旧路径；当前 head 流水线及按 live.sha 查询的最新流水线必须符合条件。生产分支或文件须人工合并。最终以预期 SHA 调 GitLab。跨仓建 MR 时写入完整 Hub 工单链接，工具回执返回关联工单地址。409 建 MR 竞争只复用带当前工单标记且作者为 Bot 的 MR。detent_update_mr 只更新已登记 MR 标题和标签。detent_get_mr_diff、detent_list_mr_discussions、detent_reply_mr_discussion 在已登记资源上工作。交付 Agent 在原讨论串回复修复提交。
 
 detent_sync_branch 验证来源工单与项目，抓取受保护的项目默认分支和 DETENT_DEVELOPMENT_BRANCH 指定的开发分支（默认 develop），按最新两端创建干净合并树。第一父提交为开发分支原提交，第二父提交为默认分支提交。移动或冲突须重验。branch-promote 可使用 promote-splitter、code-reviewer、bug-fixer，把 CI、OCR 和修复证据留在同一工单。OCR 的 skipped 要求所有变更路径已显式排除，否则按错误处理。
 
-detent_create_release 原子创建 Tag；同名 Tag 必须已经指向请求 SHA。随后根据已有 Tag 创建 Release。发版能力受服务端开关和 Hub 配置共同约束。派单须核验发起人，首站读取标签流水线。detent_spawn_issue 在出卡前和派单时核对定版源项目中 Tag 指向的完整 SHA，并将项目、原发布会话、完整 SHA、Tag 摘要和环境绑定为稳定来源键，依次派发 dev、pre、prod。部署单在派单出卡前、实际派单和关单时共用同一验收判定。当前站最近一次成功部署须对应已批准的作业和已合并的配置 MR。同一会话须有一条成功只读巡检记录，开始时间大于或等于该部署的完成时间，环境为空或等于当前站，资产完整覆盖该次部署目标。
+detent_create_release 原子创建 Tag；同名 Tag 必须已经指向请求 SHA。随后根据已有 Tag 创建 Release。发版能力受服务端开关和 Hub 配置共同约束。派单须核验发起人，首站读取标签流水线。detent_spawn_issue 在出卡前和派单时核对定版源项目中 Tag 指向的完整 SHA，并将项目、原发布会话、完整 SHA、Tag 摘要和环境绑定为稳定来源键，依次派发 dev、pre、prod。部署单在派单出卡前、实际派单和关单时共用同一验收判定。当前站最近一次成功部署须对应已批准的作业和已合并的配置 MR。有在途、结果待核对或回执未处理的作业时保留工单。Skill 指导部署后复验主机或集群并汇报证据。
 
 ## 七、执行审计与通知
 

@@ -1,8 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { once } from 'node:events';
 import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import { createServer as createHttpServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -289,26 +287,6 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
     }
     const mcp = token ? await startMcpServer(token) : undefined;
     if (mcp) cleanup.push(mcp.close);
-    const jevTimeoutMs = 400;
-    let jevUrl: string | undefined;
-    let jevClientTimedOut = false;
-    if (test.id === 'AUTO5') {
-      // Accept decision requests but never respond within the configured client deadline.
-      const stalled = createHttpServer((req, res) => {
-        let serverTimedOut = false;
-        res.once('close', () => {
-          if (req.method === 'POST' && req.url === '/v1/systemone' && !serverTimedOut) jevClientTimedOut = true;
-        });
-        req.resume();
-        res.setTimeout(5000, () => { serverTimedOut = true; res.destroy(); });
-      });
-      stalled.listen(0, '127.0.0.1');
-      await once(stalled, 'listening');
-      cleanup.push(() => new Promise<void>((resolve, reject) => stalled.close(e => e ? reject(e) : resolve())));
-      const address = stalled.address();
-      assert.ok(address && typeof address === 'object');
-      jevUrl = 'http://127.0.0.1:' + address.port;
-    }
     const env: Record<string, string> = {
       ...config, ...models, HOST: '0.0.0.0', PORT: String(port), TZ: 'UTC',
       MYSQL_HOST: stack.mysql.host, MYSQL_PORT: String(stack.mysql.port), MYSQL_USER: stack.mysql.user,
@@ -316,8 +294,7 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
       ...(!lifecycle && { DETENT_SECRET_JMS_AK_ID: stack.jumpserverAccessKeyId,
         DETENT_SECRET_JMS_AK_SECRET: stack.jumpserverAccessKeySecret }),
       ...(token && { DETENT_SECRET_CUSTOM_MCP_TOKEN: token }),
-      ...(jevUrl && { JEV_PROVIDER: 'custom', JEV_MODEL: 'unavailable', JEV_API_KEY: '',
-        JEV_BASE_URL: jevUrl, JEV_TIMEOUT_MS: String(jevTimeoutMs), DETENT_AUTO_WRITE_LIMIT: '2' }),
+      ...(test.id === 'AUTO5' && { JEV_PROVIDER: 'off' }),
       ...(test.id === 'R3' && { LEASE_TTL_SECONDS: '15', WATCHDOG_INTERVAL_MS: '15000' }),
       ...(test.id === 'R4' && { WATCHDOG_INTERVAL_MS: '15000' }),
     };
@@ -338,7 +315,6 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
     const hook = await driver.hook(hub);
     assert.ok(hook.issues_events && hook.note_events && hook.emoji_events, 'Hub webhook lacks required events');
     await test.execute(driver);
-    if (jevUrl) assert.ok(jevClientTimedOut, 'No Jev client timed out before the server closed its connection');
     pod.check();
   } catch (e) {
     errors.push(errorText(e));

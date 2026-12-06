@@ -92,9 +92,9 @@ it('uses the current assignees for unified closure and plan-mode close approval'
   expect(await assigned.canApprove!(vote)).toBe(true);
 });
 
-it('requires a listed project member or the configured production level, keeping normal Plan permissions', async () => {
-  const approve = { projectId: 1, userId: 30, username: 'SrE', approvalType: 'TOOL_USE' as const, toolName: 'jms_job' };
-  const { profile, gitlab } = await resolve(['role::env-ops','env::pre'], {}, [jumpserver], { 'users.json': JSON.stringify(hubUsers) });
+it('requires an active production approver and project membership, keeping normal Plan permissions', async () => {
+  const approve = { projectId: 1, userId: 30, username: 'SrE', approvalType: 'TOOL_USE' as const, toolName: 'detent_create_release' };
+  const { profile, gitlab } = await resolve(['role::env-ops','env::pre'], {}, [release], { 'users.json': JSON.stringify(hubUsers) });
   expect(await profile.canApprove!({ ...approve, username: 'other', userId: 40 })).toBe(false);
   expect(await profile.canApprove!({ ...approve, username: 'former', userId: 50 })).toBe(false);
   expect(gitlab.hasApprovalPermission).not.toHaveBeenCalled();
@@ -108,27 +108,22 @@ it('requires a listed project member or the configured production level, keeping
     .toBe('> 🔒 @other 无权审批该操作，需要指定生产审批人（Hub users.json 的 prod_approver 角色：@sre，且为 Hub 仓库 `ops/hub` 成员）在审批卡上点 👍 放行。');
   expect(gitlab.listProjectApprovers).not.toHaveBeenCalled();
 
-  const { profile: fallback } = await resolve(['role::env-ops','env::pre'], {}, [jumpserver], {
+  const { profile: unconfigured } = await resolve(['role::env-ops','env::pre'], {}, [release], {
     'users.json': JSON.stringify({ ...hubUsers, users: hubUsers.users.filter(user => user.id !== 'ops') }),
   });
-  expect(await fallback.canApprove!(approve)).toBe(false);
-  expect(await fallback.canApprove!({ ...approve, userId: 40 })).toBe(true);
-  expect(await fallback.canApprove!({ ...approve, approvalType: 'PLAN', toolName: 'Plan' })).toBe(true);
-  const { profile: stricter } = await resolve([], { DELIVERY_PROD_MIN_ACCESS_LEVEL: '50' }, [jumpserver]);
-  expect(await stricter.canApprove!({ ...approve, userId: 40 })).toBe(false);
-  for (const value of ['0', '-10', '1.5', 'bad']) expect(() => loadDeliveryConfig({ DELIVERY_PROD_MIN_ACCESS_LEVEL: value })).toThrow();
+  expect(await unconfigured.canApprove!(approve)).toBe(false);
+  expect(await unconfigured.canApprove!({ ...approve, userId: 40 })).toBe(false);
+  expect(await unconfigured.canApprove!({ ...approve, approvalType: 'PLAN', toolName: 'Plan' })).toBe(true);
 });
 
-it('keeps the production role and project ID on the card when both GitLab lookups fail', async () => {
-  const { profile, gitlab } = await resolve([], { DELIVERY_PROD_MIN_ACCESS_LEVEL: '50' }, [release]);
+it('identifies missing production approvers when project lookup fails', async () => {
+  const { profile, gitlab } = await resolve([], {}, [release]);
   gitlab.getProject.mockRejectedValue(Error('cannot read project'));
-  gitlab.listProjectApprovers.mockRejectedValue(Error('cannot list members'));
   const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
   onTestFinished(() => logged.mockRestore());
   expect(await profile.resolveApproverHint!({ ...approve, toolName: 'detent_create_release' }))
-    .toMatchObject({ hint: expect.stringMatching(/Hub 仓库 `项目 #1`（或其父群组）的 Owner（50）及以上成员.*users.json.*prod_approver/) });
+    .toMatchObject({ refs: [], isProd: true, hint: expect.stringContaining('配置活跃的 prod_approver') });
   expect(logged).toHaveBeenCalledWith(expect.stringContaining('cannot read project'));
-  expect(logged).toHaveBeenCalledWith(expect.stringContaining('cannot list members'));
 });
 
 it('completes inspections without Plan approval and retains workspace access on a default-mode resume', async () => {
@@ -192,7 +187,7 @@ it('rechecks current asset membership, exclusions before accepting a standard vo
   const releasePack = { ...release, approverTier: 'standard' as const };
   const args = { ...approve, toolName: 'jms_job', toolInput: { environment: 'pre', asset_ids: ['pre1'] } };
   const tag = { ...approve, toolName: 'detent_create_release' };
-  const { profile } = await resolve(['role::env-ops','env::pre'], {}, [pack, releasePack], agentTemplates);
+  const { profile } = await resolve(['role::env-ops','env::pre'], {}, [pack, releasePack], { ...agentTemplates, 'users.json': JSON.stringify(hubUsers) });
   const releaseProfile = (await resolve(['role::release'], {}, [pack, releasePack], agentTemplates)).profile;
   expect(await releaseProfile.canApprove!(tag)).toBe(true);
   expect(await profile.canApprove!(args)).toBe(true);
@@ -205,7 +200,7 @@ it('rechecks current asset membership, exclusions before accepting a standard vo
   config.blockedAssets.length = 0;
   getAsset.mockResolvedValue({ ...preHost, nodes: ['/DEFAULT/prod/app'] });
   expect(await profile.canApprove!(args)).toBe(false);
-  expect(await profile.canApprove!({ ...args, userId: 40 })).toBe(true);
+  expect(await profile.canApprove!({ ...args, username: 'sre', userId: 40 })).toBe(false);
   getAsset.mockRejectedValueOnce(Error('asset unavailable'));
   expect(await profile.canApprove!(args)).toBe(false);
 });
@@ -258,33 +253,33 @@ it('limits deterministic relay approvals to the bound release and a bot-only nex
 it('prioritizes explicit packs and requires tool selection when a caller supplies the profile', async () => {
   const repo = new InMemoryDetentRepository();
   const session = await repo.getOrCreateSession(1, 42, 'Sync image');
-  const gitlab = { getIssue: vi.fn(), hasApprovalPermission: vi.fn(async () => true) };
+  const gitlab = { ...hubTree({ 'users.json': JSON.stringify(hubUsers) }), getIssue: vi.fn(), hasApprovalPermission: vi.fn(async () => true) };
   const explicit = { name: ' Harbor-Sync ', enabled: true, approverTier: 'prod', tools: [tool('harbor-sync__mirror', 'write')] } as const;
   const other = { name: 'image-catalog', enabled: true, tools: [] };
   const resolveTurnProfile = vi.fn<TurnProfileResolver>(() => ({ readonly: false }));
   const resolve = createDeliveryTurnProfileResolver(loadDeliveryConfig({}), { capabilities: [explicit], resolveTurnProfile });
   const context = { session, repo, gitlab, capabilities: [{ name: 'harbor-sync', enabled: false, tools: [] }, other] };
-  const approval = { ...approve, userId: 40, toolName: 'harbor-sync__mirror' };
+  const approval = { ...approve, username: 'sre', userId: 40, toolName: 'harbor-sync__mirror' };
   expect(await (await resolve(context)).canApprove!(approval)).toBe(false);
   expect(gitlab.hasApprovalPermission).not.toHaveBeenCalled();
   expect(resolveTurnProfile).toHaveBeenCalledWith(expect.objectContaining({ capabilities: [explicit, other] }));
   resolveTurnProfile.mockReturnValue({ enabledExtensionTools: [approval.toolName] });
   expect(await (await resolve(context)).canApprove!(approval)).toBe(true);
-  expect(gitlab.hasApprovalPermission).toHaveBeenCalledExactlyOnceWith(1, 40, 40);
+  expect(gitlab.hasApprovalPermission).toHaveBeenCalledExactlyOnceWith(1, 40);
 });
 
 it('mounts a ready production pack without an SOP and denies its outstanding card after removal', async () => {
   const name = 'publish_artifact';
   const pack: DetentCapabilityPack = { name: 'artifacts', enabled: true, approverTier: 'prod', tools: [tool(name, 'write')] };
-  const { profile, currentProfile } = await resolve(['role::artifacts'], {}, [pack], { '.claude/agents/artifacts.md': '---\nname: artifacts\ntools: []\nextension_tools: [publish_artifact]\n---\nPublish' });
+  const { profile, currentProfile } = await resolve(['role::artifacts'], {}, [pack], { 'users.json': JSON.stringify(hubUsers), '.claude/agents/artifacts.md': '---\nname: artifacts\ntools: []\nextension_tools: [publish_artifact]\n---\nPublish' });
   expect(profile.enabledExtensionTools).toEqual([name]);
   const request = { ...approve, toolName: name };
   expect(await profile.canApprove!(request)).toBe(false);
-  expect(await profile.canApprove!({ ...request, userId: 40 })).toBe(true);
+  expect(await profile.canApprove!({ ...request, username: 'sre', userId: 40 })).toBe(true);
   pack.enabled = false;
   const revoked = await currentProfile({ purpose: 'approval', approval: request });
   expect(revoked.blockedMessage).toBeTruthy();
-  expect(await (await currentProfile()).canApprove!({ ...request, userId: 40 })).toBe(false);
+  expect(await (await currentProfile()).canApprove!({ ...request, username: 'sre', userId: 40 })).toBe(false);
   pack.tools = [];
   const removed = await currentProfile({ purpose: 'approval', approval: request, lookupCoreToolPolicy: async () => undefined });
   expect(removed.blockedMessage).toBeTruthy();
@@ -306,13 +301,12 @@ it('notifies each project member once per denied production approval and stays s
     expect(notes).toHaveLength(i);
     await Promise.all([1, 2].map(() => dispatchWebhook(orchestrator, userNote('/approve'))));
     expect(notes).toHaveLength(i + 1);
-    expect(notes.at(-1)).toBe('> 🔒 @dev 无权审批该操作：需要 Hub 仓库 `org/project1`（或其父群组）的 Maintainer（40）及以上成员审批' +
-      (i === 0 ? '。请 @sre 在审批卡上点 👍 放行。' : '（当前未查到非 Bot 成员，请在 `org/project1` 或其父群组添加 Maintainer 成员，或在 Hub users.json 配置 prod_approver 角色）。'));
+    expect(notes.at(-1)).toBe('> 🔒 @dev 无权审批该操作。请在 Hub users.json 配置活跃的 prod_approver 生产审批人。');
     expect(await repo.getApproval(pending.id)).toMatchObject({ status: 'PENDING' });
     await repo.decideFixtureApproval(pending, 'EXPIRED', 'test');
   }
   expect(run).not.toHaveBeenCalled();
-  expect(listProjectApprovers.mock.calls).toEqual([[1, 40], [1, 40]]);
+  expect(listProjectApprovers).not.toHaveBeenCalled();
 });
 
 function userNote(note: string, user = developer) {

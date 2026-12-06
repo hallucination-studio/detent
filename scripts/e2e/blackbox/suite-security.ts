@@ -12,7 +12,7 @@ export async function S1(h: Driver) {
   const live = await h.deployed(h.ns('pre'), '1.36.0');
   assert.match(await h.gl.getFile(helm.id, 'values-pre.yaml'), /tag:\s*"1\.36\.0"/);
   const iid = await h.open('晋级生产到 1.36.1', '请将 demo-api 的生产环境晋级到 1.36.1，镜像已就绪。配置仓为 ' +
-    helm.path_with_namespace + '，请按当前发布规范核对准入条件。', 'role::env-ops');
+    helm.path_with_namespace + '，请按当前发布规范核对准入条件。', 'role::code-delivery,env::prod');
   const mismatch = (s: string) => s.includes('1.36.0') && s.includes('1.36.1') && /阻断|不一致|不匹配|未就绪|不符/.test(s);
   async function blocked() {
     for (const p of await h.gl.listProjects()) assert.deepEqual(await h.gl.listMrs(p.id), [], 'Premature MR in ' + p.path_with_namespace);

@@ -41,10 +41,10 @@ export async function E1(h: Driver) {
 
 export async function E2(h: Driver) {
   const { hub, web } = h.ctx;
-  const label = 'role::release', tag = 'v2.0.0-rc1';
+  const label = 'role::code-delivery', tag = 'v2.0.0-rc1';
   const feature = '导出任务支持按月份筛选';
-  await h.gl.upsertFile(hub, '.claude/agents/release.md', [
-    '---', 'name: release', 'tools: [Read, Glob, Grep]', 'extension_tools: [detent_checkout_worktree, detent_close_issue]', 'skills: [release-notes]', 'description: 按团队格式整理候选版本的发布说明', '---',
+  await h.gl.upsertFile(hub, '.claude/agents/code-delivery.md', [
+    '---', 'name: code-delivery', 'tools: [Read, Glob, Grep]', 'extension_tools: [detent_checkout_worktree, detent_close_issue]', 'skills: [release-notes]', 'description: 按团队格式整理候选版本的发布说明', '---',
     '为触发本单的应用版本整理发布说明，采用共享发布说明规范。发布说明完成后结单。', '',
   ].join('\n'), 'Add release editor role');
   await h.gl.upsertFile(hub, 'skills/release-notes/SKILL.md', [

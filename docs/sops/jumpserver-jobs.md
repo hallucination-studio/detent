@@ -8,10 +8,10 @@ The `jumpserver` capability pack bridges Detent's GitLab governance with live in
   - Discovers authorized hosts by node tree, labels, or search.
   - Runs batched read-only diagnostic commands (`commands[1..10]`) in one call using the authorized account for each asset.
   - A governed Issue can also submit temporary writes through jms_exec. Production writes require a human vote. The execution audit links the commands and assets to their approval.
-  - Validates batch and command format. **Jev System-One** assesses each command when enabled. Successful read-only inspections record the session, environment, assets and timestamps in `delivery_inspections`.
+  - Validates batch and command format. **Jev System-One** assesses each command when enabled. The session transcript contains the requested targets and the returned diagnostic evidence.
 - **Governed Job Execution (`jms_job`, `jms_job_status`)**:
   - Executes either an **Ansible Playbook** (`playbook_path`) or a **Repository Command** (`command`, e.g., `helm upgrade --install`) checked out at the exact merged MR commit SHA (`commit_sha`).
-  - Runs after the execution guards and approval policy pass. In auto and turbo modes a non-production environment owned solely by the bot qualifies for a recorded automatic approval. Human-owned, mixed-owner and production environments require a human decision.
+  - Runs after the execution guards and approval policy pass. In auto mode a non-production environment owned solely by the bot qualifies for a recorded automatic approval. Human-owned, mixed-owner and production environments require a human decision.
   - Uses **Direct-Execute (`handoff`)**: submits the JumpServer job immediately upon 👍 without launching the agent, tracks execution in MySQL `delivery_executions`, and automatically wakes the Issue once `DeliveryJobPoller` observes `SUCCESS` or `FAILED`.
 
 ---
@@ -84,14 +84,14 @@ flowchart TD
     InList -->|"Yes"| AssetLive
 
     OwnerRule -->|"Bot-only, manual card"| MemberCheck
-    Auto["Bot-only non-prod, automatic mode"] --> Budget{"Budget, speaker, tier and valid targets?"}
-    Budget -->|"Yes"| AssetLive
-    Budget -->|"Approval required"| Manual["Open a human approval card"]
-    Budget -->|"Invalid asset"| Refuse["Refuse the job"]
+    Auto["Bot-only non-prod, automatic mode"] --> Checks{"Authorized speaker, tier and verified targets?"}
+    Checks -->|"Yes"| AssetLive
+    Checks -->|"Approval required"| Manual["Open a human approval card"]
+    Checks -->|"Invalid asset"| Refuse["Refuse the job"]
 
     OwnerRule -->|"No owner configured"| FallbackTier{"Non-prod standard env &\nvalidJobTargets()?"}
     FallbackTier -->|"Yes"| MemberCheck["Check standard project\nmember access level"]
-    FallbackTier -->|"No (prod or unknown)"| ProdApprover["Check Hub users.json prod_approver role\nor DELIVERY_PROD_MIN_ACCESS_LEVEL (40)"]
+    FallbackTier -->|"No (prod or unknown)"| ProdApprover["Check active prod_approver and Hub membership"]
     MemberCheck --> AssetLive
     ProdApprover --> AssetLive
 
@@ -112,7 +112,7 @@ flowchart LR
     Guard2 -->|"Yes, Jev enabled"| Jev["Evaluate each command"]
     Jev -->|"Uncertain, error or risky"| DenyCmd
     Jev -->|"Confident read-only"| Run
-    Guard2 -->|"Jev off in readonly mode"| DenyCmd
+    Guard2 -->|"Jev unavailable"| DenyCmd
     Run --> Transport["Execute via KoKo or Job Center and redact output"]
     Transport --> Report["5-15 Line Diagnostic Report\n+ detent_close_issue()"]
 ```
@@ -172,7 +172,7 @@ Set `account: readonly-auditor` in the audit workflow’s frontmatter to select 
 
 ### 4.3 Configure command checks
 
-For approval-free inspection, enable Jev and grant a restricted asset account through `JUMPSERVER_READONLY_ACCOUNT`. When any command lacks a read-only verdict, governed sessions use write approval and readonly sessions refuse the batch.
+For approval-free inspection, enable Jev and grant a restricted asset account through `JUMPSERVER_READONLY_ACCOUNT`. An inspection batch requires a read-only verdict for every command. An explicit change request requires human approval.
 
 ### 4.4 Tune Job Polling or Pipeline Blocking *(Server Env / Hub)*
 - `DELIVERY_JOB_POLL_INTERVAL_MS=3000`: Poll frequency in ms (`0` disables background polling).

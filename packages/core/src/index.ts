@@ -27,6 +27,7 @@ export { createGitLabReleaseTools, createGitLabReleaseCapability, type ReleaseGi
 export { hubFrontmatter, hubMarkdownMetadata, loadHubSkills } from './workflows/hub-agents.js';
 export { escapeTableCell as escapeMarkdownCell, neutralizeQuickActions, type ToolStep, type PermissionPromptHint } from './gitlab/note-streamer.js';
 export { createWebhookApp, DETENT_WEBHOOK_EVENTS, actionableIssueAssign, isWatchableTerminalEvent, normalizeGitLabEvent } from './gitlab/webhook.js';
+export { StopTurn } from './orchestrator/turn-runtime.js';
 export { SessionOrchestrator, SessionBusy } from './orchestrator/session-orchestrator.js';
 export { recordMergedMr, type DetentRepository } from './db/repository.js';
 export type { ApprovalMode, ApprovalRequestRow, ApprovalType, IssueSessionRow, SessionInboxRow, InboxStatus, NormalizedGitLabEvent, PermissionMode, SessionMergeRequestRow } from './types.js';

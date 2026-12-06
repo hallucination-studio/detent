@@ -1,6 +1,6 @@
 # 操作手册
 
-从中心 Hub Issue 开始。手工任务只需一个 role:: 标签。/plan 可先确认方案，/status 显示关联 MR、执行和待批卡，/abort 与裸 /reset 返回待命。审批使用原工单卡片或已绑定的通知卡。
+从中心 Hub Issue 开始。日常工单默认使用 code-delivery，单环境变更加一个 env:: 标签。/plan 可先确认方案，/status 显示关联 MR、执行和待批卡，/abort 与裸 /reset 返回待命。审批使用原工单卡片或已绑定的通知卡。
 
 | 任务 | 手册 |
 | --- | --- |

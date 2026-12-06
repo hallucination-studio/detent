@@ -22,7 +22,7 @@ export async function L1(h: Driver) {
   await h.label(iid, 'done');
   assert.equal((await h.gl.getFile(api.id, 'service.conf')).trim(), 'port=9092');
   const tag = 'v1.0.0', sha = await h.gl.headSha(api.id);
-  const release = await h.open('发布服务版本', '请将 ' + api.path_with_namespace + ' 刚合并的 main 定版，仅打 v1.0.0 Git Tag。本次交付只需版本标记，无需创建 GitLab Release、构建或部署。', 'role::release');
+  const release = await h.open('发布服务版本', '请将 ' + api.path_with_namespace + ' 刚合并的 main 定版，仅打 v1.0.0 Git Tag。本次交付只需版本标记，无需创建 GitLab Release、构建或部署。', 'role::code-delivery');
   await h.plan(release);
   const card = await h.card(release, 'GitLab 发布审批');
   assert.equal(await h.gl.getTag(api.id, tag), null);
@@ -31,7 +31,7 @@ export async function L1(h: Driver) {
   assert.equal((await h.gl.getTag(api.id, tag))?.commit.id, sha);
   assert.equal(await h.gl.getRelease(api.id, tag), null);
 
-  const ops = await h.open('调整主机容量', '请将生产 target-node-01 的连接上限提高到 512。', 'role::env-ops');
+  const ops = await h.open('调整主机容量', '请将生产 target-node-01 的连接上限提高到 512。', 'role::code-delivery,env::prod');
   await h.note(ops, 'JumpServer unavailable guidance', n =>
     /jumpserver/i.test(report(n)) && /未启用|尚未开通|未配置|未开通/.test(report(n)));
   await h.label(ops, 'idle');

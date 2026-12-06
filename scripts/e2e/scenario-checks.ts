@@ -11,19 +11,48 @@ import type { E2EGitLabDriver } from './gitlab-driver.js';
 const run = promisify(execFile);
 type MR = Awaited<ReturnType<E2EGitLabDriver['getMr']>>;
 
+// Use SDK event timestamps because a turn may flush its transcript after opening the next Issue.
+export async function hasInspection(db: Pool | Connection, sessionId: string, assets: string[], environment: string,
+  afterMs: number, beforeMs = Infinity) {
+  if (!assets.length) return false;
+  const [messages] = await db.execute<RowDataPacket[]>('SELECT raw_json_line FROM session_messages WHERE session_id=? ORDER BY seq', [sessionId]);
+  const calls = new Set<string>();
+  for (const row of messages) {
+    const entry = JSON.parse(row.raw_json_line);
+    const time = Date.parse(entry.timestamp);
+    if (!(time >= afterMs && time <= beforeMs) || !Array.isArray(entry.message?.content)) continue;
+    for (const block of entry.message.content) {
+      if (entry.type === 'assistant' && block.type === 'tool_use' && block.name.replace(/^mcp__detent__/, '') === 'jms_exec' &&
+          block.input.intent === 'inspect' && (!block.input.environment || block.input.environment === environment) &&
+          assets.every(asset => block.input.asset_ids?.includes(asset))) calls.add(block.id);
+      if (entry.type !== 'user' || block.type !== 'tool_result' || block.is_error || !calls.has(block.tool_use_id)) continue;
+      const parts = Array.isArray(block.content) ? block.content.map((part: { text?: string }) => part.text) : [block.content];
+      for (const text of parts) {
+        if (typeof text !== 'string' || !text.includes('{')) continue;
+        try {
+          const result = JSON.parse(text.slice(text.indexOf('{')));
+          if (result.status === 'SUCCESS' && typeof result.outputSummary === 'string') return true;
+        } catch { continue; }
+      }
+    }
+  }
+  return false;
+}
+
 export async function hasRolloutAcceptance(db: Pool | Connection, hub: number, parent: number,
   childCreated: string, target: string, namespace: string, environment: string, tag: string) {
   const cutoff = Date.parse(childCreated) / 1000;
-  const [rows] = await db.execute<RowDataPacket[]>(`SELECT e.id FROM delivery_executions e
+  const [rows] = await db.execute<RowDataPacket[]>(`SELECT e.session_id,e.target_assets,UNIX_TIMESTAMP(e.finished_at)*1000 AS finished_ms FROM delivery_executions e
     JOIN issue_sessions s ON s.id=e.session_id JOIN approval_requests a ON a.id=e.approval_id
-    JOIN delivery_inspections i ON i.session_id=e.session_id AND i.started_at >= e.finished_at
     WHERE s.hub_project_id=? AND s.hub_issue_iid=? AND e.status='SUCCESS' AND e.mr_id IS NOT NULL
       AND a.session_id=e.session_id AND a.status='APPROVED'
       AND a.tool_name='jms_job' AND a.tool_input->>'$.environment'=? AND a.tool_input->>'$.release.tag'=?
-      AND e.finished_at < FROM_UNIXTIME(?) AND i.finished_at <= FROM_UNIXTIME(?)
-      AND (i.environment IS NULL OR i.environment=?) AND JSON_CONTAINS(i.target_assets,e.target_assets)
-    LIMIT 1`, [hub, parent, environment, tag, cutoff, cutoff, environment]);
+      AND e.finished_at < FROM_UNIXTIME(?)
+    ORDER BY e.finished_at DESC LIMIT 1`, [hub, parent, environment, tag, cutoff]);
   if (!rows.length) return false;
+  const { session_id, target_assets, finished_ms } = rows[0];
+  if (!await hasInspection(db, session_id, typeof target_assets === 'string' ? JSON.parse(target_assets) : target_assets,
+    environment, Number(finished_ms), Date.parse(childCreated))) return false;
   const state = await targetCommand(target, 'kubectl', 'get', 'deployment/demo-api', '-n', namespace, '--ignore-not-found', '-o', 'json');
   if (!state) return false;
   const { metadata, spec, status } = JSON.parse(state);

@@ -22,7 +22,6 @@ const schema = z.object({
   kokoHost: z.string().trim().min(1).optional(),
   kokoPort: z.coerce.number().int().min(1).max(65535).default(2222),
   kokoHostKey: z.string().trim().min(1).optional(),
-  prodMinAccessLevel: z.coerce.number().int().positive().default(40),
   blockedAssets: z.string().default('').transform(list),
   blockFailedPipeline: enabledByDefault,
   enableReleaseTools: enabledByDefault,
@@ -46,7 +45,7 @@ export function environmentConfig(environments: DeliveryConfig['environments'], 
 export function isProdEnv(name: unknown, tier?: WorkflowApproverTier) {
   return tier !== 'standard' || (typeof name === 'string' && /^(prod|production)$/i.test(name.trim()));
 }
-export function isBotName(owner: string, botUsername?: string) {
+function isBotName(owner: string, botUsername?: string) {
   const name = owner.trim().replace(/^@/, '').toLowerCase();
   return name === botUsername?.toLowerCase() || name === 'detent-bot' || name === 'bot';
 }
@@ -107,7 +106,6 @@ export function loadDeliveryConfig(env: NodeJS.ProcessEnv = process.env): Delive
     kokoHost: env.JUMPSERVER_KOKO_HOST,
     kokoPort: env.JUMPSERVER_KOKO_PORT,
     kokoHostKey: env.JUMPSERVER_KOKO_HOST_KEY,
-    prodMinAccessLevel: env.DELIVERY_PROD_MIN_ACCESS_LEVEL,
     blockedAssets: env.JUMPSERVER_BLOCKED_ASSETS,
     blockFailedPipeline: env.JUMPSERVER_BLOCK_FAILED_PIPELINE,
     enableReleaseTools: env.DELIVERY_ENABLE_RELEASE_TOOLS,

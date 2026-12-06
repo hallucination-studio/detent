@@ -27,7 +27,7 @@ function writesProtectedFile(path: string, body: unknown, hub: boolean) {
   return 'actions' in body && (!Array.isArray(body.actions) || body.actions.some(hasProtectedPath));
 }
 
-export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope' | 'getProject'>,
+export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope' | 'getProject'> & Partial<Pick<GitLabClient, 'getBranch' | 'getBotIdentity' | 'hasApprovalPermission'>>,
   actors: () => readonly (number | null)[], publicUrl?: string) {
   return defineExtensionTool({
     name: 'detent_gitlab_api', policy: 'by_input',
@@ -49,10 +49,19 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
         return { ok: false, reason: '合并与发版须使用受守卫的专用工具' };
       const hub = project === ctx.session.hubProjectId;
       if (project && writesProtectedFile(path, body, hub)) return { ok: false, reason: '禁止通过 GitLab API 直接写入治理文件或使用未校验的提交路径' };
+      if (project && parts[0] === 'repository' && ['files', 'commits'].includes(parts[1])) {
+        const branch = body && typeof body === 'object' && 'branch' in body ? body.branch : undefined;
+        const target = await gitlab.getProject(project);
+        if (typeof branch !== 'string' || !branch || !gitlab.getBranch || branch === target.default_branch ||
+            (await gitlab.getBranch(project, branch, ctx.signal))?.protected)
+          return { ok: false, reason: '仓库内容变更需要明确且未受保护的候选分支。' };
+        const bot = gitlab.getBotIdentity?.();
+        if (target.forked_from_project && (!bot || !await gitlab.hasApprovalPermission?.(project, bot.id, 30)))
+          return { ok: false, reason: '缺少 Fork 源仓 Developer 权限' };
+      }
       if (hub && parts[0] === 'issues' && Number(parts[1]) === ctx.session.hubIssueIid)
         return { ok: false, reason: '回复当前工单请直接输出文本，勿调用 API 发评论' };
-      const newIssue = method === 'POST' && parts.length === 1 && parts[0] === 'issues';
-      return { ok: true, policy: (hub && !newIssue) || manualGitLabWrite(method, path, body) ? 'manual' : undefined };
+      return { ok: true, policy: manualGitLabWrite(method, path, body) ? 'manual' : undefined };
     },
     async describeApproval({ method, path, body, reason }, ctx) {
       const apiRoute = gitlabApiResource(path);

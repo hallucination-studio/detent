@@ -25,15 +25,7 @@ Detent runs engineering and delivery work in a central GitLab Hub Issue. Authent
 
 ## SOP Scenarios
 
-| Role | Workflow |
-| --- | --- |
-| code-delivery, mr-assist | Develop across projects or answer a review discussion on its original MR. |
-| release, env-rollout | Pin a Tag and Release to a SHA, wait for artifacts, then hand off through independent dev, pre and prod Issues. |
-| env-ops, audit | Operate one environment or inspect it read-only. |
-| branch-sync, branch-promote | Sync main into develop or promote changes through reviewed MRs. |
-| onboarding | Inspect project access and submit a Hub routing change for review. |
-
-Use a single role:: label. Each role declares its tool list in .claude/agents/. See the [operator guides](docs/sops/README.md).
+The default `code-delivery` agent handles cross-project development, MR reviews, repository onboarding, branch promotion and releases. Use one `env::<env>` label for a standalone environment change. Each release handoff binds its Issue to a single environment and revision. Choose `role::audit` for a read-only inspection. The `triage` agent routes incoming events. [Operator guides](docs/sops/README.md)
 
 ## Quick Start
 
@@ -59,7 +51,7 @@ node --env-file=.env packages/delivery/dist/server.js
 
 With service variables exported, `npm start` runs Core with the bundled bridge. To embed Core, pass your `AgentRunner` to `createDetentApp(config, { runner })`.
 
-For full installation steps, Docker Compose, secrets vault (`DETENT_SECRET_*`), optional Jev risk assessment, and Hub setup, see [**`INSTALL.md`**](./INSTALL.md), [`.env.example`](./.env.example), and [`examples/hub-workspace/`](./examples/hub-workspace/).
+For full installation steps, Docker Compose, secrets vault (`DETENT_SECRET_*`), Jev verification of read-only host commands, and Hub setup, see [**`INSTALL.md`**](./INSTALL.md), [`.env.example`](./.env.example), and [`examples/hub-workspace/`](./examples/hub-workspace/).
 
 ---
 

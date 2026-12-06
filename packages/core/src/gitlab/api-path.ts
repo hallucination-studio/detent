@@ -38,8 +38,10 @@ export function isManagedHookWrite(method: string, resource: string, body: unkno
 export function manualGitLabWrite(method: unknown, path: unknown, body: unknown) {
   if (method === 'GET') return false;
   if (typeof path !== 'string' || !body || typeof body !== 'object' || Array.isArray(body)) return true;
-  const route = /^\/api\/v4\/projects\/\d+\/(.+)$/.exec(path)?.[1];
+  const route = /^\/api\/v4\/projects\/[^/?]+\/(.+)$/.exec(path)?.[1];
   if (!route) return true;
+  if ('labels' in body && typeof body.labels === 'string' &&
+      body.labels.split(',').some(label => /^env::(?:prod|production)$/i.test(label.trim()))) return true;
   let fields: string[];
   if (method === 'POST' && route === 'issues') fields = ['title', 'description', 'labels'];
   else if (method === 'PUT' && /^issues\/\d+$/.test(route)) fields = ['title', 'description'];

@@ -4,7 +4,7 @@ import {
   manualGitLabWrite, escapeMarkdownCell, formatUserMentions, hasHubUserRole, listActiveUsersByRole, loadHubUsers, logError,
   type DetentCapabilityPack, type TurnProfile, type TurnProfileResolver, type WorkflowApproverTier,
 } from '@detent/core';
-import { environmentConfig, hasHumanOwners, isBotName, isProdEnv, mentionOwners, resolveEnvironmentOwners, type DeliveryConfig } from '../config.js';
+import { environmentConfig, hasHumanOwners, isProdEnv, mentionOwners, resolveEnvironmentOwners, type DeliveryConfig } from '../config.js';
 import type { JumpServerCapability } from '../jumpserver/tools.js';
 
 const governedTools = new Set(['jms_job', 'detent_create_release', 'jms_exec']);
@@ -103,11 +103,6 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
     ]);
     if (usersDoc.invalid) return blocked(selected.name ?? 'unavailable', usersDoc.error ?? 'Hub users.json 格式无效');
     const prodRoleUsers = listActiveUsersByRole(usersDoc.directory, 'prod_approver');
-    function canApproveProd(projectId: number, userId: number, username: string) {
-      if (prodRoleUsers.length)
-        return hasHubUserRole(usersDoc.directory, username, 'prod_approver') && ctx.gitlab.hasApprovalPermission(projectId, userId);
-      return ctx.gitlab.hasApprovalPermission(projectId, userId, config.prodMinAccessLevel);
-    }
     const owners = new Map(capabilities.filter(pack => pack.enabled).flatMap(pack => pack.tools.map(tool => [tool.name, pack] as const)));
     const externalOwner = (name: string) => capabilities.find(pack => pack.enabled && pack.mcpServer && mcpToolPolicy(pack.mcpServer, name));
     const jobs = owners.get('jms_job') as Partial<JumpServerCapability> | undefined;
@@ -119,9 +114,12 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
     const index = Object.entries(environments ?? {}).filter(([, env]) => env.ownerRefs?.length)
       .map(([name, env]) => name + '=' + ([mentionOwners(env.owners ?? []), env.ownerBot && (bot ? '@' + bot.username : 'Bot')]
         .filter(Boolean).join('、') || '无活跃负责人'));
+    const currentEnv = selected.workflow?.environment;
+    const currentOwner = currentEnv && index.find(entry => entry.startsWith(currentEnv + '='));
+    const source = parseProjectRoleSourceKey(ctx.session.sourceKey);
     type Approval = NonNullable<ResolverContext['approval']>;
     const isJob = (a: Approval) => a.approvalType === 'TOOL_USE' && ['jms_job', 'jms_exec'].includes(a.toolName);
-    const jobEnv = (a: Approval) => isJob(a) || a.toolName === 'detent_merge_mr' ? environmentConfig(environments, a.toolInput?.environment) : undefined;
+    const jobEnv = (a: Approval) => isJob(a) || a.toolName === 'detent_merge_mr' || a.toolName === 'detent_spawn_issue' ? environmentConfig(environments, a.toolInput?.environment) : undefined;
     const botOwner = (name: unknown) => {
       const env = environmentConfig(environments, name);
       return !isProdEnv(name, env?.approverTier) && env?.ownerBot === true && !hasHumanOwners(env);
@@ -188,38 +186,16 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       }
       const hubPath = escapeMarkdownCell(projectPath, 'code');
       const hub = 'Hub 仓库 ' + hubPath;
-      if (isProdEnv(params.toolInput?.environment, environmentConfig(environments, params.toolInput?.environment)?.approverTier ?? 'standard') && !prodRoleUsers.length)
-        return { refs: [], isProd: true, hint: '请在 Hub users.json 配置活跃的 prod_approver 生产审批人。' };
-      if (prodRoleUsers.length) {
-        const mentions = formatUserMentions(prodRoleUsers);
-        const role = 'Hub users.json 的 prod_approver 角色';
-        const refs = targetEnv && hasHumanOwners(targetEnv) ? prodRoleUsers
-          .filter(u => targetEnv.owners?.some(name => name.toLowerCase() === u.gitlab.username.toLowerCase())).map(u => 'user:' + u.id)
-          : ['role:prod_approver'];
-        return { refs, isProd: true, hint: denial
-          ? denial + '该操作，需要指定生产审批人（' + role + '：' + mentions + '，且为 ' + hub + ' 成员' + ownerRequirement + '）在审批卡上点 👍 放行。'
-          : '生产审批人（' + role + '：' + mentions + '，需为 ' + hub + ' 成员' + ownerRequirement + '）' };
-      }
-
-      const level = config.prodMinAccessLevel;
-      const role = level >= 50 ? 'Owner' : level >= 40 ? 'Maintainer' : 'Developer';
-      let approvers: string[] = [];
-      try {
-        const members = await ctx.gitlab.listProjectApprovers?.(projectId, level);
-        approvers = members?.filter(name => !isBotName(name, bot?.username)) ?? [];
-      } catch (error) {
-        logError('approval-members', error, undefined, 'project=' + projectId);
-      }
-      const scope = hub + '（或其父群组）的 ' + role;
-      const required = scope + '（' + level + '）及以上成员' + ownerRequirement;
-      const mentions = mentionOwners(approvers);
-      const guidance = '当前未查到非 Bot 成员，请在 ' + hubPath + ' 或其父群组添加 ' + role + ' 成员，或在 Hub users.json 配置 prod_approver 角色';
-      const refs = usersDoc.directory.users.filter(u => u.active && approvers.some(name => name.toLowerCase() === u.gitlab.username.toLowerCase()) &&
-        (!hasHumanOwners(targetEnv) || targetEnv?.owners?.some(name => name.toLowerCase() === u.gitlab.username.toLowerCase())))
-        .map(u => 'user:' + u.id);
-      if (!denial) return { refs, isProd: true, hint: mentions ? scope + ' 及以上成员（' + mentions + '）' + ownerRequirement : required + '（' + guidance + '）。' };
-      return { hint: denial + '该操作：需要 ' + required + '审批' + (mentions
-        ? '。请 ' + mentions + ' 在审批卡上点 👍 放行。' : '（' + guidance + '）。') };
+      if (!prodRoleUsers.length) return { refs: [], isProd: true,
+        hint: (denial ? denial + '该操作。' : '') + '请在 Hub users.json 配置活跃的 prod_approver 生产审批人。' };
+      const mentions = formatUserMentions(prodRoleUsers);
+      const role = 'Hub users.json 的 prod_approver 角色';
+      const refs = targetEnv && hasHumanOwners(targetEnv) ? prodRoleUsers
+        .filter(u => targetEnv.owners?.some(name => name.toLowerCase() === u.gitlab.username.toLowerCase())).map(u => 'user:' + u.id)
+        : ['role:prod_approver'];
+      return { refs, isProd: true, hint: denial
+        ? denial + '该操作，需要指定生产审批人（' + role + '：' + mentions + '，且为 ' + hub + ' 成员' + ownerRequirement + '）在审批卡上点 👍 放行。'
+        : '生产审批人（' + role + '：' + mentions + '，需为 ' + hub + ' 成员' + ownerRequirement + '）' };
     }
     // A removed tool cannot be approved by any member. Keep stale cards silent.
     if (ctx.purpose === 'approval' && ctx.approval && !await authorized(ctx.approval))
@@ -228,11 +204,9 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       .map(pack => pack.name + (pack.setupHint ? '（' + pack.setupHint + '）' : ''));
     return {
       ...selected,
-      extraSystemPrompt: [selected.extraSystemPrompt, index.length && '已配置环境负责人：' + index.join('；'),
+      extraSystemPrompt: [selected.extraSystemPrompt, source && '本工单登记工作类型为 ' + source.role + '，来源项目 ID 为 ' + source.project + '。', index.length && '已配置环境负责人：' + index.join('；'),
         'capabilities.json 和 users.json 由服务端托管，工作区不包含这些文件。' +
-          (selected.workflow?.environment && !environmentConfig(environments, selected.workflow.environment)?.ownerRefs?.length
-            ? selected.workflow.environment + ' 环境尚未配置负责人，沿用默认审批等级与人工合并。'
-            : '未配置负责人的环境沿用默认审批等级与人工合并。'),
+          (currentOwner ? '当前环境与负责人：' + currentOwner + '。' : (currentEnv ? currentEnv + ' 环境尚未配置负责人' : '未配置负责人的环境') + '，沿用默认审批等级与人工合并。'),
         disabled.length && '当前未开通的能力：' + disabled.join('、') + '。若任务需要其中一项，直接告知用户缺少的能力及配置位置，保留工单等待配置完成。',
         index.length && bot && `你使用 GitLab 账号 @${bot.username}。仅由本 Bot 负责的非生产环境在创建配置 MR 的同一轮调用 detent_merge_mr，用合并 SHA 提交执行审批。`,
       ].filter(Boolean).join('\n'),
@@ -274,17 +248,14 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         const { projectId, userId, username } = params;
         const env = jobEnv(params);
         if (ctx.gitlab.isBotUser?.(userId, username) ?? bot?.id === userId) return false;
-        if (isProdEnv(params.toolInput?.environment, environmentConfig(environments, params.toolInput?.environment)?.approverTier ?? 'standard') &&
-            (!hasHubUserRole(usersDoc.directory, username, 'prod_approver') ||
-              isJob(params) && !await jobs?.validJobTargets?.(params.toolInput))) return false;
+        const tier = await approvalTier(params);
+        if (tier === 'prod' && (!hasHubUserRole(usersDoc.directory, username, 'prod_approver') ||
+            isJob(params) && !await jobs?.validJobTargets?.(params.toolInput))) return false;
         if (env?.ownerRefs?.length) {
           if (hasHumanOwners(env) && !env.owners?.some(owner => owner.toLowerCase() === username.toLowerCase())) return false;
-          if (isJob(params) && !await jobs?.validJobTargets?.(params.toolInput)) return false;
+          if (tier !== 'prod' && isJob(params) && !await jobs?.validJobTargets?.(params.toolInput)) return false;
         }
-        const tier = await approvalTier(params);
-        const permitted = tier === 'prod'
-          ? await canApproveProd(projectId, userId, username)
-          : await ctx.gitlab.hasApprovalPermission(projectId, userId);
+        const permitted = await ctx.gitlab.hasApprovalPermission(projectId, userId);
         return permitted && (selected.canApprove?.(params) ?? true);
       },
     };

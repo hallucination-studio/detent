@@ -39,8 +39,8 @@ Detent 分为三个工作区包。
    - 配置一个 GitLab **工作区仓库**承载 Issue 会话（并存放全局 `AGENTS.md`、项目目录规范与公共 Skills）。
    - **彻底解耦 Issue 与单一仓库/单一 MR**：在同一个 Issue Session 中，由 Agent 自主决定拉取哪几个 GitLab 业务仓库、创建几个 Worktree（`0..N`）、提交几个跨项目或同项目的 Merge Request（`0..N`），并支持联动 GitLab Pipeline。
 2. **双层审批门禁（Dual-Layer Approval Gate）**
-   - **宏观需求/方案审批（Plan Gate）**：新建 Issue 默认先进入只读 `plan` 模式探索代码并输出《实施方案审批卡》，人工在 Issue 中点 👍 或回复 `/approve` 后才进入编码执行。
-   - **微观运行时工具审批（Hook Gate）**：对接 Agent `canUseTool`，编码阶段沙箱内常规文件读写与内置 `detent_*` 工作区工具自动放行，高危操作（如外部写入、`AskUserQuestion`）实时向 Issue 投递【工具执行审批卡片】，支持点 👍/👎 或 `/approve`、`/reject` 控制。
+   - **宏观需求/方案审批（Plan Gate）**：在新建 Issue 正文或评论中使用 `/plan` 进入只读规划，通过 ExitPlanMode 提交《实施方案审批卡》，人工在 Issue 中点 👍 或回复 `/approve` 后才进入编码执行。
+   - **微观运行时工具审批（Hook Gate）**：对接 Agent `canUseTool`，编码阶段沙箱内常规文件读写与内置 `detent_*` 工作区工具自动放行，普通协作写确定性记账，生产变更、发布和管理操作向 Issue 投递人工审批卡，支持点 👍/👎 或 `/approve`、`/reject` 控制。
 3. **100% 无状态 Pod 架构（Stateless Pod，零 PVC / 零本地磁盘依赖）**
    - Pod 仅在单轮对话执行期使用 `/tmp/detent-sandboxes/turn-<uuid>` 临时沙箱（轮次结束即焚 `rm -rf`）。
    - 跨轮次、跨 Pod 负载均衡或容器重启时，自动从 **MySQL 增量消息表** 水合 Agent `.jsonl` 会话上下文，并从 **GitLab 远端分支 + MySQL `uncommitted_diff` 补丁** 秒级浅克隆还原多项目工作区。
@@ -54,7 +54,7 @@ Detent 分为三个工作区包。
 
 ## Hub 工单与 MR 协作
 
-已登记的 MR 事件回到来源工单。对外部独立 MR 指派或点名 Bot 后，分流层创建或复用 mr-assist Hub 工单，原讨论串保留技术反馈。角色通过 role:: 标签绑定到 Hub 默认分支的 .claude/agents/，分流规范见 skills/triage/SKILL.md。
+已登记的 MR 事件回到来源工单。对外部独立 MR 指派或点名 Bot 后，分流层创建或复用绑定该 MR 的交付工单，原讨论串保留技术反馈。角色通过 role:: 标签绑定到 Hub 默认分支的 .claude/agents/，分流规范见 skills/triage/SKILL.md。
 
 ## 系统架构概览
 
@@ -96,7 +96,7 @@ Detent。向我报告 Hub 链接、Bot 用户名和三行使用说明。全程�
 
 [安装 SOP](./INSTALL.md) · [Dockerfile](./Dockerfile) · [Compose 服务配置](./docker-compose.yml)
 
-安装后可直接在 Hub 新建 Issue，选择 `onboarding` 模板或添加 `role::onboarding` 标签，填写项目或群组路径。Bot 需要在每个目标项目拥有 Maintainer 权限。服务端配置 `DETENT_PUBLIC_URL` 和 Webhook 密钥后可通过通用 GitLab API 配置托管回调，生产审批人确认后写入 Webhook。在工单或 Bot 受理的 MR 中发送 `/help` 可查看指令。[Hub 使用指南](./examples/hub-workspace/README.md) · [接入 Agent](./examples/hub-workspace/skills/onboarding/SKILL.md)
+安装后可直接在 Hub 新建 Issue，选择 `onboarding` 模板或添加 `role::code-delivery` 标签，填写项目或群组路径。Bot 需要在每个目标项目拥有 Maintainer 权限。服务端配置 `DETENT_PUBLIC_URL` 和 Webhook 密钥后可通过通用 GitLab API 配置托管回调，生产审批人确认后写入 Webhook。在工单或 Bot 受理的 MR 中发送 `/help` 可查看指令。[Hub 使用指南](./examples/hub-workspace/README.md) · [仓库接入规范](./examples/hub-workspace/skills/gitlab-mr-conventions/SKILL.md)
 
 
 ### 自动配置
@@ -205,7 +205,7 @@ Webhook 返回 `202` 表示可行动事件已幂等持久化。进程重启后�
 
 ### 可选 Jev 风控
 
-本地 Bash 在编码轮次使用文件系统沙箱。Plan、只读角色和显式禁用 Bash 的流程均关闭本地 Shell。Jev 对远端巡检和外部写入按各自策略评估。
+本地 Bash 在编码轮次使用文件系统沙箱。Plan、只读角色和显式禁用 Bash 的流程均关闭本地 Shell。Jev 核验远端只读诊断命令。
 
 `JEV_PROVIDER` 默认为 `off`，支持阿里云百炼 Decision Model API、TypeSafe 和自托管兼容服务。百炼使用工作区端点和 API Key。密钥由服务端持有，Agent 子进程、日志和评论均隔离脱敏。Delivery 复用同一客户端评估只读巡检，并校验命令、资产和账号授权。方案、发布、生产任务和审批关单继续执行人工授权。[配置示例](./.env.example)
 
@@ -224,21 +224,20 @@ Webhook 返回 `202` 表示可行动事件已幂等持久化。进程重启后�
 | `AGENT_TURN_TIMEOUT_MS` | Issue 单轮总超时，默认 600000 毫秒，0 表示不限时。 |
 | `JUMPSERVER_BLOCKED_ASSETS` / `JUMPSERVER_BLOCK_FAILED_PIPELINE` | 禁用资产 ID 列表默认空。失败流水线默认阻止执行，可用 `false` 或 `0` 关闭。 |
 | `DELIVERY_PROD_APPROVERS` | 逗号分隔的 GitLab 用户名，忽略大小写。配置名单时，生产审批人还须达到 Hub 项目的 `GITLAB_MIN_ACCESS_LEVEL`。 |
-| `DELIVERY_PROD_MIN_ACCESS_LEVEL` | 名单为空时的生产审批门槛，默认 40（Maintainer）；方案审批沿用普通门槛，默认 30（Developer）。 |
 
 每个 Issue 使用一个工程会话。主会话按需读取 `skills/<id>/SKILL.md` 和相关 Skill，直接调用已就绪的工具。只读诊断结束后汇报证据并进入 `IDLE`。显式方案阶段通过 `ExitPlanMode` 登记方案，进入 `WAITING_PLAN`，用户在 GitLab 点 👍 批准后继续实施。
 
 父进程按三档执行工具门禁。
 
 - `readonly` 允许方案阶段和实施阶段使用。
-- `coding_auto` 在方案批准后开放。
+- `coding_auto` 在编码轮次按模式、身份和目标边界裁决，通过自动审批时写入 detent:auto 账本。
 - `always_approve` 要求单次工具审批，生产工具额外校验生产审批人。
 
 模型代理在父进程脱敏并认证请求，向上游发送 Messages 和 token 计数请求前，仅在配置 `AGENT_MODEL` 时覆盖请求中的模型名。
 
-在 Hub 的 `skills/<name>/SKILL.md` 中填写 name、description 和具体操作步骤。例如在 `.claude/agents/release.md` 中约定使用 `rel-` 前缀，合并后下一张发版单即可采用新规范，无需改代码或重启 Pod。[发版 SOP 示例](./examples/hub-workspace/.claude/agents/release.md)
+在 Hub 的 `skills/<name>/SKILL.md` 中填写 name、description 和具体操作步骤。例如在 `skills/env-topology/SKILL.md` 中约定使用 `rel-` 前缀，合并后下一张发版单即可采用新规范，无需改代码或重启 Pod。[发版 SOP 示例](./examples/hub-workspace/skills/env-topology/SKILL.md)
 
-预置的 `role::release` 使用默认启用的 `gitlab-release` 能力包，发版审批锁定目标项目、Tag 和完整 SHA。可通过 `DELIVERY_ENABLE_RELEASE_TOOLS=false` 关闭此包。`role::code-delivery` 使用基础工作区工具。可选的 `jumpserver` 能力包提供 `role::audit` 只读巡检和 `role::env-ops` 环境变更所需的工具。选定流程缺少能力时，编排器会发出配置提示，并在调用 Agent 前回到 `IDLE`。
+默认交付角色使用已启用的 GitLab 定版与工作区工具。JumpServer 为只读 audit 和带环境绑定的交付工单提供对应的巡检、作业能力。服务端可通过 DELIVERY_ENABLE_RELEASE_TOOLS 关闭发版。
 
 ### 项目结构
 ```text
@@ -271,4 +270,4 @@ detent/
 
 服务端设置 `DETENT_SECRET_CUSTOM_MCP_TOKEN` 后，可在 MCP 请求头中引用 `${secret:CUSTOM_MCP_TOKEN}`。JumpServer 推荐由同一个 `auth` 对象通过 `$secret:JMS_AK_ID` 和 `$secret:JMS_AK_SECRET` 引用密钥，供巡检与 Ansible 共用。配置缺失时，帮助评论显示所需环境变量名。管理员负责确认接收凭证的目标地址。
 
-关闭 Jev 的巡检使用服务端指定的只读账号。其他操作先使用流程 `account`，其次使用 Hub `default_account`。两者均未设置时，逐资产按 JumpServer 返回顺序选择首个有效授权账号，跳过停用账号和以 `@` 开头的虚拟账号。巡检按账号分组并汇总结果。单个 Ansible 任务要求所有目标使用同一账号，否则须指定共同的 `account` 或分组执行。缺少有效账号时，错误指出对应资产。[Hub 模板](examples/hub-workspace/capabilities.json)
+只读巡检须通过 Jev 校验，并优先使用服务端指定的只读账号。其他操作先使用流程 `account`，其次使用 Hub `default_account`。两者均未设置时，逐资产按 JumpServer 返回顺序选择首个有效授权账号，跳过停用账号和以 `@` 开头的虚拟账号。巡检按账号分组并汇总结果。单个 Ansible 任务要求所有目标使用同一账号，否则须指定共同的 `account` 或分组执行。缺少有效账号时，错误指出对应资产。[Hub 模板](examples/hub-workspace/capabilities.json)

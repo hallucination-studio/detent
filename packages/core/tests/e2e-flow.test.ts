@@ -284,6 +284,8 @@ it.each([['/plan', true], ['/plan', false], ['/abort', true]] as const)(
       const repo = new InMemoryDetentRepository();
       const gitlab = await mockGitLab(root);
       const config = { ...loadConfig({ EPHEMERAL_ROOT: root }), leaseTtlSeconds: 2 };
+      let wrotePartial!: () => void;
+      const partialReady = new Promise<void>(resolve => { wrotePartial = resolve; });
       const run = vi.fn(async ({ controller, session, resume, sandbox, gate }: TurnInput) => {
         if (session.permissionMode === 'plan') {
           expect(resume).toBe(false);
@@ -294,13 +296,16 @@ it.each([['/plan', true], ['/plan', false], ['/abort', true]] as const)(
         const file = transcriptPath(sandbox.agentHome, sandbox.workspaceRoot, session.agentSessionId!);
         await mkdir(path.dirname(file), { recursive: true });
         await appendFile(file, JSON.stringify({ type: 'assistant', text: 'partial' }) + '\n');
-        await new Promise<void>(resolve => controller.signal.addEventListener('abort', () => resolve(), { once: true }));
+        controller.signal.throwIfAborted();
+        const stopped = new Promise<void>(resolve => controller.signal.addEventListener('abort', () => resolve(), { once: true }));
+        wrotePartial();
+        await stopped;
         controller.signal.throwIfAborted();
         return '';
       });
       const pod = new SessionOrchestrator(config, repo, gitlab, { run });
       const running = pod.handleIssueOpened(opened);
-      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      await partialReady;
       const other = local ? pod : new SessionOrchestrator({ ...config, podId: 'other' }, repo, gitlab, { run });
       await Promise.all([dispatchWebhook(other, note(command)), running]);
       expect(gitlab.notes[0]).toBe(command === '/plan' ? '> 📋 已切换至方案阶段，正在下方拟定实施方案。' : '本轮已中止。');

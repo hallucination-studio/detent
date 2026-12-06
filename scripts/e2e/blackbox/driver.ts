@@ -25,7 +25,7 @@ export class Driver {
 
   async issueDiagnostic(redact: (text: string) => string) {
     const issues = await this.gl.listIssues(this.ctx.hub);
-    const batch = issues.find(i => i.labels.includes('role::branch-promote'));
+    const batch = issues.find(i => i.labels.includes('role::code-delivery'));
     const iid = this.currentIssue ?? batch?.iid;
     if (iid === undefined) return this.waitingFor && 'Waiting for ' + redact(this.waitingFor);
     const [issue, notes] = await Promise.all([this.issue(iid), this.notes(iid)]);
@@ -64,7 +64,7 @@ export class Driver {
   }
 
   async open(title: string, description: string, label?: string, assignees = [this.ctx.botId]) {
-    this.currentIssue = await this.gl.openIssue(this.ctx.hub, title, description, label === 'role::env-ops' ? label + ',env::prod' : label, assignees);
+    this.currentIssue = await this.gl.openIssue(this.ctx.hub, title, description, label, assignees);
     return this.currentIssue;
   }
   issue(iid: number) {

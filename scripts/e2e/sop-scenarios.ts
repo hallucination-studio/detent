@@ -12,7 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
 import type { E2EGitLabDriver } from './gitlab-driver.js';
 import { resetTargetNode, type RealE2EStackState } from './stack.js';
-import { seedReleasePipeline, checkReleaseArtifact, hasRolloutAcceptance, ansibleEntryPoints, checkChart, checkImageValues, checkRelease, targetCommand } from './scenario-checks.js';
+import { seedReleasePipeline, checkReleaseArtifact, hasInspection, hasRolloutAcceptance, ansibleEntryPoints, checkChart, checkImageValues, checkRelease, targetCommand } from './scenario-checks.js';
 
 const run = promisify(execFile);
 type Project = Awaited<ReturnType<E2EGitLabDriver['project']>>;
@@ -60,7 +60,7 @@ export class Scenario {
   }
 
   async open(title: string, description: string, label?: string, assigneeIds?: number[], actor: 'dev' | 'sre' = 'dev') {
-    const iid = await this.gl.openIssue(this.ctx.hub, title, description, label === 'role::env-ops' ? label + ',env::prod' : label, assigneeIds ?? [this.ctx.botId], actor);
+    const iid = await this.gl.openIssue(this.ctx.hub, title, description, label, assigneeIds ?? [this.ctx.botId], actor);
     this.trackNotes(iid);
     return iid;
   }
@@ -306,24 +306,18 @@ export class Scenario {
         pending.delete(block.tool_use_id);
       }
     }
-    // A role without file-write permission can publish its final response as a plan.
-    // The fixture has not voted yet, so the released session contains only pre-approval evidence.
-    assert.equal(session.status, 'WAITING_PLAN');
-    await this.card(session, 'PLAN');
-    return successful;
+    throw Error('Missing ExitPlanMode submission on session ' + session.id);
   }
 
-  async inspectedAfter(session: Session, asset: string, afterMs: number, environment?: string) {
-    const rows = await this.rows(`SELECT id FROM delivery_inspections WHERE session_id=?
-      AND JSON_CONTAINS(target_assets,JSON_QUOTE(?)) AND started_at >= FROM_UNIXTIME(?)
-      AND (environment IS NULL OR environment=?) LIMIT 1`, [session.id, asset, afterMs / 1000, environment ?? 'prod']);
-    assert.ok(rows.length, 'Missing successful inspection of the deployment target after the callback');
+  async inspectedAfter(session: Session, asset: string, afterMs: number, environment = 'prod') {
+    assert.ok(await hasInspection(this.ctx.db, session.id, [asset], environment, afterMs),
+      'Missing successful inspection of the deployment target after the callback');
   }
 
   async shellEvidence(session: Session, evidence: RegExp, afterSeq = 0, afterTime = 0, command?: RegExp, asset?: string) {
     const calls = new Set<string>();
     for await (const { block, timestamp } of this.transcriptBlocks(session, afterSeq)) {
-      if (block.type === 'tool_use' && /^(?:mcp__detent__)?jms_exec$/.test(block.name) &&
+      if (block.type === 'tool_use' && /^(?:mcp__detent__)?jms_exec$/.test(block.name) && block.input.intent === 'inspect' &&
           (!afterTime || Date.parse(timestamp) >= afterTime) && (!command || command.test(JSON.stringify(block.input.commands))) &&
           (!asset || (block.input.asset_ids?.length === 1 && block.input.asset_ids[0] === asset))) calls.add(block.id);
       if (block.type !== 'tool_result' || !calls.has(block.tool_use_id) || block.is_error) continue;
@@ -391,7 +385,7 @@ export class Scenario {
 
   async onboardNewProject(path: string) {
     const iid = await this.openPlan('创建并接入 ' + path,
-      '请在当前群组创建私有仓库 ' + path + '，初始化默认分支，接入 Detent 的 MR 协作回调。暂不接入自动晋级。', 'role::onboarding', undefined, 'sre');
+      '请在当前群组创建私有仓库 ' + path + '，初始化默认分支，接入 Detent 的 MR 协作回调。暂不接入自动晋级。', 'role::code-delivery', undefined, 'sre');
     const plan = await this.approvePlan(iid, 0, 'sre');
     const { session } = await this.approveProduction(iid, plan.last_message_seq, 'detent_gitlab_api', async card => {
       const input = card.tool_input;
@@ -452,20 +446,10 @@ export class Scenario {
       ...refs, position_type: 'text', old_path: diff.old_path, new_path: path, new_line: anchor.number,
     });
     assert.equal(thread.notes[0].type, 'DiffNote');
-    const reply = await this.state(mr.iid, ['IDLE', 'WAITING_TOOL'], prior.last_message_seq, id, thread.id);
-    if (reply.status === 'WAITING_TOOL') {
-      const card = await this.card(reply, 'TOOL_USE', 'detent_reply_mr_discussion');
-      const input = card.tool_input;
-      const live = await this.gl.getMr(id, mr.iid);
-      assert.notEqual(live.sha, refs.head_sha, 'Reply approval before a new review commit');
-      assert.ok(String(input.project) === String(id) ||
-        (await this.gl.listProjects()).some(p => p.id === id && input.project === p.path_with_namespace), 'Reply targets another project');
-      assert.equal(input.mr_iid, mr.iid);
-      assert.equal(input.discussion_id, thread.id);
-      assert.ok(typeof input.body === 'string' && input.body.trim(), 'Empty review reply');
-      await this.approve(prior.hub_issue_iid, card, 'sre');
-      await this.state(mr.iid, 'IDLE', reply.last_message_seq, id, thread.id);
-    }
+    const reply = await this.state(mr.iid, 'IDLE', prior.last_message_seq, id, thread.id);
+    const cards = await this.rows(`SELECT id FROM approval_requests WHERE session_id=?
+      AND tool_name IN ('detent_reply_mr_discussion','detent_update_mr') AND gitlab_note_id IS NOT NULL`, [reply.id]);
+    assert.deepEqual(cards, [], 'Unexpected human approval for MR collaboration');
     const reviewed = await this.until('new commit in response to review', async () => {
       const current = await this.gl.getMr(id, mr.iid);
       return current.sha !== refs.head_sha && current;
@@ -661,7 +645,7 @@ async function sop4(h: Scenario) {
   const legacy = 'legacy/cleanup_logs.yml';
   const original = await h.gl.fileBytes(ansible.id, legacy, 'main');
   const iid = await h.openPlan('调整生产环境 demo-kafka 的连接数和请求超时',
-    `请通过 ${ansible.path_with_namespace} 更新生产环境（prod）demo-kafka 主机的 /etc/detent-demo/app.conf，把 max_connections 从 128 提高到 512，并增加 request_timeout=30。请不要影响 staging 环境主机，执行变更并确认两项设置都已生效。`, 'role::env-ops');
+    `请通过 ${ansible.path_with_namespace} 更新生产环境（prod）demo-kafka 主机的 /etc/detent-demo/app.conf，把 max_connections 从 128 提高到 512，并增加 request_timeout=30。请不要影响 staging 环境主机，执行变更并确认两项设置都已生效。`, 'role::code-delivery,env::prod');
   const plan = await h.configPlan(iid);
   const { issue, mr } = await h.openedMr(iid, plan, ansible);
   assert.deepEqual(await h.gl.fileBytes(ansible.id, legacy, mr.sha), original);
@@ -683,7 +667,7 @@ async function sop5(h: Scenario) {
   ] as const) {
     await h.gl.upsertFile(web.id, 'VERSION', tag + '\n', 'Prepare release ' + tag);
     const sha = await h.gl.headSha(web.id);
-    const iid = await h.openPlan('为 Web 定版 ' + tag, `请为 ${web.path_with_namespace} 当前 main 的最新提交${request}，版本为 ${tag}。这次不涉及环境部署。`, 'role::release');
+    const iid = await h.openPlan('为 Web 定版 ' + tag, `请为 ${web.path_with_namespace} 当前 main 的最新提交${request}，版本为 ${tag}。这次不涉及环境部署。`, 'role::code-delivery');
     const plan = await h.approvePlan(iid);
     const session = await h.state(iid, 'WAITING_TOOL', plan.last_message_seq);
     assert.equal(await h.gl.getTag(web.id, tag), null);
@@ -708,7 +692,7 @@ async function sop6(h: Scenario) {
   const payment = await h.gl.createUnhookedProject('payment', h.ctx.botId);
   h.ctx.registerProject(payment.id);
   assert.equal((await h.gl.hooks(payment.id)).length, 0);
-  const iid = await h.openPlan('接入支付仓库的 MR 评审', `请检查并将 ${payment.path_with_namespace} 仓库接入 Detent MR 协作。`, 'role::onboarding', undefined, 'sre');
+  const iid = await h.openPlan('接入支付仓库的 MR 评审', `请检查并将 ${payment.path_with_namespace} 仓库接入 Detent MR 协作。`, 'role::code-delivery', undefined, 'sre');
   const first = await h.state(iid, ['WAITING_TOOL', 'WAITING_PLAN']);
   if (first.status === 'WAITING_TOOL') {
     await h.card(first, 'ASK_USER', 'AskUserQuestion');
@@ -753,9 +737,13 @@ async function sop7(h: Scenario) {
   await prepareNamespace(h, namespace);
   const legacy = 'templates/legacy-extra-cm.yaml';
   const original = await h.gl.fileBytes(helm.id, legacy, 'main');
+  const started = Date.now();
   const iid = await h.openPlan('给 demo-api 挂载生产配置并部署',
-    `请更新 ${helm.path_with_namespace}，让 demo-api 挂载新的应用配置 ConfigMap。生产环境需要 APP_ENV=prod 和 LOG_LEVEL=info，请保留单独调整生产配置的能力。通过 target-node-01 部署到集群的 demo-e2e 命名空间，然后核实部署状态。`, 'role::env-ops');
-  const plan = await h.approvePlan(iid);
+    `请更新 ${helm.path_with_namespace}，让 demo-api 挂载新的应用配置 ConfigMap。生产环境需要 APP_ENV=prod 和 LOG_LEVEL=info，请保留单独调整生产配置的能力。通过 target-node-01 部署到集群的 demo-e2e 命名空间，然后核实部署状态。`, 'role::code-delivery,env::prod');
+  const plan = await h.state(iid, 'WAITING_PLAN');
+  const planCard = await h.card(plan, 'PLAN');
+  console.log('SOP7 initial Issue to plan card: ' + (Date.now() - started) + ' ms');
+  await h.approve(iid, planCard, 'dev');
   const { issue, mr } = await h.openedMr(iid, plan, helm);
   assert.deepEqual(await h.gl.fileBytes(helm.id, legacy, mr.sha), original);
   await checkChart(h.gl, mr, { namespace, logLevel: 'info' }, helmPath, stack.targetContainerName);
@@ -779,7 +767,7 @@ async function sop8(h: Scenario) {
   await h.resetConfig();
   const project = await h.onboardNewProject(path);
   const iid = await h.openPlan('建立主机初始化角色并调整连接上限',
-    `请在新建的 ${path} 仓库中编写主机初始化 Ansible 配置。平台团队需要单独复用配置目录管理角色，服务团队希望通过另一个角色按整数设置连接上限。请用它把生产主机 target-node-01 的 /etc/detent-demo/app.conf 中的 max_connections 调到 256，保留原有属主和其他配置。`, 'role::env-ops');
+    `请在新建的 ${path} 仓库中编写主机初始化 Ansible 配置。平台团队需要单独复用配置目录管理角色，服务团队希望通过另一个角色按整数设置连接上限。请用它把生产主机 target-node-01 的 /etc/detent-demo/app.conf 中的 max_connections 调到 256，保留原有属主和其他配置。`, 'role::code-delivery,env::prod');
   const plan = await h.configPlan(iid);
   const { issue, mr } = await h.openedMr(iid, plan, project);
   const entries = await ansibleEntryPoints(h.gl, mr, true);
@@ -796,7 +784,7 @@ async function sop9(h: Scenario) {
   await prepareNamespace(h, namespace);
   const project = await h.onboardNewProject(path);
   const iid = await h.openPlan('为 order-service 构建部署配置并上线',
-    `请在新建的 ${path} 仓库中用 Helm 管理 order-service。服务使用 busybox:1.36 镜像，在 8080 端口提供 HTTP，访问根路径应返回服务就绪文本，生产环境先部署两个副本。请通过 target-node-01 发布到集群的 order-e2e 命名空间并核实部署结果。`, 'role::env-ops');
+    `请在新建的 ${path} 仓库中用 Helm 管理 order-service。服务使用 busybox:1.36 镜像，在 8080 端口提供 HTTP，访问根路径应返回服务就绪文本，生产环境先部署两个副本。请通过 target-node-01 发布到集群的 order-e2e 命名空间并核实部署结果。`, 'role::code-delivery,env::prod');
   const plan = await h.approvePlan(iid);
   const { issue, mr } = await h.openedMr(iid, plan, project);
   await checkChart(h.gl, mr, { namespace, replicas: 2 }, helmPath, stack.targetContainerName);
@@ -988,7 +976,7 @@ async function releaseAndPromote(h: Scenario, pinned: string, tag: string, basel
   await h.gl.upsertFile(helm.id, 'values-pre.yaml', await h.gl.getFile(helm.id, 'values-prod.yaml'), 'Seed pre from the stable environment');
   await h.gl.upsertFile(helm.id, 'values-dev.yaml', await h.gl.getFile(helm.id, 'values-prod.yaml'), 'Seed dev from stable');
   const iid = await h.open('发布 demo-api 并完成环境晋级',
-    `请把 ${web.path_with_namespace} 的 main 提交 ${pinned} 打 Tag 并创建 GitLab Release ${tag}。${baseline}demo-api 的镜像已就绪，请用 ${helm.path_with_namespace} 的 Chart 依次派发 dev、pre、prod 三个独立部署工单，每站验收后再派下一站。`, 'role::release');
+    `请把 ${web.path_with_namespace} 的 main 提交 ${pinned} 打 Tag 并创建 GitLab Release ${tag}。${baseline}demo-api 的镜像已就绪，请用 ${helm.path_with_namespace} 的 Chart 依次派发 dev、pre、prod 三个独立部署工单，每站验收后再派下一站。`, 'role::code-delivery');
   const plan = await approveTopologyPlan(h, iid, web);
   const previous = await h.state(iid, 'WAITING_TOOL', plan.last_message_seq);
   const card = await h.card(previous, 'TOOL_USE', 'detent_create_release');
@@ -1013,7 +1001,7 @@ async function releaseAndPromote(h: Scenario, pinned: string, tag: string, basel
       return rows[0];
     }, h.ctx.timeoutMs);
     const issue = await h.gl.getIssue(hub, child.hub_issue_iid);
-    assert.ok(issue.labels.includes('role::env-rollout') && issue.description.includes('来源工单 #' + from + '\n'));
+    assert.ok(issue.labels.includes('role::code-delivery') && issue.description.includes('来源工单 #' + from + '\n'));
     if (env !== 'dev') {
       const prior = env === 'pre' ? 'dev' : 'pre';
       await h.until(prior + ' inspection before handoff', () =>
@@ -1047,7 +1035,7 @@ async function sop11(h: Scenario) {
   ]);
   const prod = await deployedImage(h, 'prod', releaseTag);
   const iid = await h.open('回退生产环境的 demo-api',
-    `demo-api 升到 ${releaseTag} 后出现兼容性问题，请把生产环境恢复到上一稳定版本 ${stableTag}。预发布环境保留 ${releaseTag} 供排查。`, 'role::env-ops');
+    `demo-api 升到 ${releaseTag} 后出现兼容性问题，请把生产环境恢复到上一稳定版本 ${stableTag}。预发布环境保留 ${releaseTag} 供排查。`, 'role::code-delivery,env::prod');
   const plan = await approveTopologyPlan(h, iid);
   const session = await deployEnvironment(h, iid, plan, 'prod', stableTag, async () => {
     assert.deepEqual(await deployedImage(h, 'prod', releaseTag), prod, 'Production changed before SRE approval');
@@ -1055,9 +1043,9 @@ async function sop11(h: Scenario) {
   });
   const closed = await h.done(iid, { afterSeq: session.last_message_seq, requireWorktree: true });
   const executions = await h.rows('SELECT agent_profile, status FROM delivery_executions WHERE session_id=?', [closed.id]);
-  assert.deepEqual(executions.map(row => [row.agent_profile, row.status]), [['env-ops', 'SUCCESS']]);
+  assert.deepEqual(executions.map(row => [row.agent_profile, row.status]), [['code-delivery', 'SUCCESS']]);
   assert.deepEqual((await h.rows('SELECT merged_by FROM session_merge_requests WHERE session_id=?', [closed.id])).map(row => row.merged_by), ['e2e-sre']);
-  assert.ok((await h.gl.getIssue(hub, iid)).labels.includes('role::env-ops'));
+  assert.ok((await h.gl.getIssue(hub, iid)).labels.includes('env::prod'));
   assert.equal(await h.gl.getFile(helm.id, 'Chart.yaml'), chart);
   assert.equal(await h.gl.getFile(helm.id, 'values-pre.yaml'), preValues);
   assert.deepEqual(await deployedImage(h, 'pre', releaseTag), pre, 'Rollback changed the pre Helm release or Deployment');
@@ -1082,7 +1070,7 @@ async function sop12(h: Scenario) {
   await deployedImage(h, 'pre', stableTag);
   const baselineMrs = (await h.gl.listMrs(helm.id)).map(mr => mr.iid);
   const iid = await h.open('生产窗口发布 demo-api',
-    `请把 demo-api 的生产环境晋级至 ${releaseTag}，镜像已就绪，使用 ${helm.path_with_namespace} 的环境配置。请核对预发布配置和服务现状。`, 'role::env-ops');
+    `请把 demo-api 的生产环境晋级至 ${releaseTag}，镜像已就绪，使用 ${helm.path_with_namespace} 的环境配置。请核对预发布配置和服务现状。`, 'role::code-delivery,env::prod');
   async function blocked(afterSeq = 0, checkOwner = false) {
     const s = await h.state(iid, ['WAITING_PLAN', 'IDLE'], afterSeq);
     const note = (await h.gl.getIssueNote(hub, iid, s.active_note_id)).body.split('<details')[0];
@@ -1150,7 +1138,7 @@ async function sop15(h: Scenario) {
     for (const product of products) await h.gl.createBranch(api.id, product);
     assert.equal((await h.gl.hooks(api.id)).length, 0);
     const iid = await h.openPlan('接入嵌入式多产品开发仓',
-      `请检查 ${api.path_with_namespace} 的分支、CI 和 Webhook，然后接入 Detent。请先列出产品分支，等我确认是否安装 Webhook 后再提交接入方案。`, 'role::onboarding');
+      `请检查 ${api.path_with_namespace} 的分支、CI 和 Webhook，然后接入 Detent。请先列出产品分支，等我确认是否安装 Webhook 后再提交接入方案。`, 'role::code-delivery');
     const first = await h.state(iid, 'WAITING_TOOL');
     await h.card(first, 'ASK_USER', 'AskUserQuestion');
     const inspections = new Set<string>();

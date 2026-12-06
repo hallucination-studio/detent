@@ -13,27 +13,27 @@
     {
       "path": "packages/core/src/agent/**/*.ts",
       "merge_system_rule": true,
-      "rule": "权限与轮次：每次调用先验根规则、真实路径、角色原生/扩展工具交集及 Hub deny。readonly/plan/disableBash 禁止 Bash；方案草稿限本轮私有目录。防穿越、越界/悬空符号链接和 .git、.agent、.claude、.mcp.json 写入。原生写限登记工作树和轮次临时目录。离线 Bash 与本地文件工具在 auto/turbo 通过根守卫即执行，ask、Hub ask 及匹配的单次授权走人工路径。\nworkspace 与 write 共用 writeBlocker 核验发言人权限、生产目标及等级、人工审批策略、额度与连续失败熔断。ask 发卡。workspace 的候选分支推送、建 MR、研发 MR 原串回复与元数据更新、本地整合与归档在 auto/turbo 下通过门禁后仅扣轮次额度，普通工单禁止直推默认及基线分支。write 的可自动审批请求记入 detent:auto/turbo 账本，纯 Bot 非生产的合法合并、派单与核验资产作业确定性放行，其余 auto 请求需 Jev 判定 safe_reversible、noul 达配置阈值、0≤impact≤1.2。门禁或 Jev 判定失败转人工，显式远端变更直执要求人工审批。Bot 不得投人工卡。外部 MCP 的 always_approve 强制人工。\n方案和单题提问先保存检查点再冷挂起。恢复执行绑定 approvalId。主线程接热消息；按 seq 增量水合/追加脱敏 JSONL。单条进度评论汇总 Todo，子工具按父 ID 折叠并收口。"
+      "rule": "权限与轮次：每次调用先验根规则、真实路径、角色原生/扩展工具交集及 Hub deny。readonly/plan/disableBash 禁止 Bash；方案草稿限本轮私有目录。防穿越、越界/悬空符号链接和 .git、.agent、.claude、.mcp.json 写入。原生写限登记工作树和轮次临时目录。离线 Bash、本地文件与候选分支在 auto 下通过身份、资源及 Hub 规则后执行，ask 对受控操作逐次发卡。MR 回复和元数据更新限本工单登记且实时开放的 MR。普通 GitLab 写、外部 coding_auto 及 Bot 独自负责的非生产受控写记入 detent:auto。生产、人类负责环境的合并及作业、远端变更直执、分支回流、发版、GitLab 管理写、外部 always_approve 强制人工。\n方案和单题提问先保存检查点再冷挂起。恢复执行绑定 approvalId。主线程接热消息；按 seq 增量水合/追加脱敏 JSONL。单条进度评论汇总 Todo，子工具按父 ID 折叠并收口。"
     },
     {
       "path": "packages/core/src/db/**/*.ts",
       "merge_system_rule": true,
-      "rule": "MySQL：Core 表独立于交付业务。会话关联多棵工作树及多个 MR，消息按 (session_id,seq) 增量追加。JSON 列兼容对象和字符串。迁移兼容存量与多 Pod 并发。连接、会话时区 UTC，写入核对 owner 和 NOW(3) 有效期。规划停轮原因绑定当前租约所有者。普通查询免行锁，外部 I/O 在事务外。\nPENDING→CLAIMED 的收件项随检查点或免模型处理确认，失租可重领。重开与评论去重同事务；reset_at 隔离历史。方案决定、权限模式、下轮输入原子写入。锁会话行过期旧卡、创建新卡并进入 WAITING；投票 CAS 与 QUEUED 同事务，IN_FLIGHT 先对账，UNCONFIRMED 禁止自动重发，重置留审计。\n工作树清单与分块持租原子更新。外部合并与持租交错时保存最终检查点，释放时复核同树开放 MR。按来源键串行创建并复核活动工单。独立 Watch 在会话锁下按资源与目标状态复用期限，组合监听独立结算；any/all 结算与入箱同事务，按会话顺序加锁。资源、状态、分组及到期查询有索引；终态、重置、中止与超时处理未决监听。"
+      "rule": "MySQL：Core 表独立于交付业务。会话关联多棵工作树及多个 MR，消息按 (session_id,seq) 增量追加。JSON 列兼容对象和字符串。仅初始化当前 Schema，多 Pod 并发初始化加命名锁。连接、会话时区 UTC，写入核对 owner 和 NOW(3) 有效期。规划停轮原因绑定当前租约所有者。普通查询免行锁，外部 I/O 在事务外。\nPENDING→CLAIMED 的收件项随检查点或免模型处理确认，失租可重领。重开与评论去重同事务；reset_at 隔离历史。方案决定、权限模式、下轮输入原子写入。锁会话行过期旧卡、创建新卡并进入 WAITING；投票 CAS 与 QUEUED 同事务，IN_FLIGHT 不明结果转待核对，UNCONFIRMED 禁止自动重发，重置留审计。\n工作树远端 SHA 与统一补丁持租原子更新。外部合并与持租交错时保存最终检查点，释放时复核同树开放 MR。按来源键串行创建并复核活动工单。独立 Watch 在会话锁下按资源与目标状态复用期限，组合监听独立结算；any/all 结算与入箱同事务，按会话顺序加锁。资源、状态、分组及到期查询有索引；终态、重置、中止与超时处理未决监听。"
     },
     {
       "path": "packages/core/src/orchestrator/**/*.ts",
       "merge_system_rule": true,
-      "rule": "唯一 Hub Issue 会话由 SessionOrchestrator 编排。TurnRuntime 统一租约、收件箱、工作树、transcript、进度与 finally 清理。开单正文的独立 /plan 验 Hub 权限后直接规划，跨 Pod 区分 /plan 与 /abort。忙时入箱，重开、取消指派及关闭持租复核实时状态与权限；重复评论只消费一次。裸 /reset 与 /abort 过期积压并待命，重置隔离历史。首轮、审批和指令持租设置 TurnPrincipal，冷出队按批重建、热出队取交集。continues_turn 承继可用人类 ID；未绑定输入限制读取到会话项目并清空延续 ID。读取逐人验 Reporter，自动写逐人验 Hub 权限且须有明确主体。\n方案澄清/修改回到审批，可用 Write 和 ExitPlanMode 时提交文件，否则用最终正文，避免回灌整份方案 JSON。发卡前存检查点，原卡落库后冷挂起。提前答复按评论 ID、身份、审批权限排序处理；系统事件走收件箱。卡片替换/重置/拒绝经网关回写，通知顺序独立于租约释放。\n角色不可用先发 blockedMessage 并回 IDLE。审批按 purpose=approval、原目标与参数重读角色、能力、权限、Hub 规则、Schema 与 guard，执行信号继承超时与租约。关单只在成功轮末复核、归档工作树、刷新原评论后提交。Watchdog 有界并发，默认 30 秒加抖动、最短 15 秒、0 关闭；恢复前复核租约，保留待人工审批状态。source-key 统一编解码派单来源。\n工具策略查询仅访问内存；按 requiresSandbox 水合工作树，缺少文件 API 时仅取 Hub 规则。获批默认以脱敏结果续跑，jms_job 通过 handoff 交还租约。已结束会话的 MR 事件仅更新关联记录。关闭、中止及恢复耗尽时释放监听；超时唤醒携原因。"
+      "rule": "唯一 Hub Issue 会话由 SessionOrchestrator 编排。TurnRuntime 统一租约、收件箱、工作树、transcript、进度与 finally 清理。开单正文的独立 /plan 验 Hub 权限后直接规划，跨 Pod 区分 /plan 与 /abort。忙时入箱，重开、取消指派及关闭持租复核实时状态与权限；重复评论只消费一次。裸 /reset 与 /abort 过期积压并待命，重置隔离历史。首轮、审批和指令持租设置 TurnPrincipal，取当前发言人或受信接力主体。无主体限绑定项目，自动写要求明确主体与 Hub 权限。首轮无资源或历史的 /plan 抢占舍弃半截轨迹，已有进展保留上下文。\n方案统一通过 ExitPlanMode 提交，避免回灌整份方案 JSON。发卡前存检查点，原卡落库后冷挂起。提前答复按评论 ID、身份、审批权限排序处理；系统事件走收件箱。卡片替换/重置/拒绝经网关回写，通知顺序独立于租约释放。\n角色不可用先发 blockedMessage 并回 IDLE。审批按 purpose=approval、原目标与参数重读角色、能力、权限、Hub 规则、Schema 与 guard，执行信号继承超时与租约。关单只在成功轮末复核、归档工作树、刷新原评论后提交。Watchdog 有界并发，默认 30 秒加抖动、最短 15 秒、0 关闭；恢复前复核租约，保留待人工审批状态。source-key 统一编解码派单来源。\n工具策略查询仅访问内存；按 requiresSandbox 水合工作树，缺少文件 API 时仅取 Hub 规则。获批默认以脱敏结果续跑，jms_job 通过 handoff 交还租约。已结束会话的 MR 事件仅更新关联记录。关闭、中止及恢复耗尽时释放监听；超时唤醒携原因。"
     },
     {
       "path": "packages/core/src/workspace/**/*.ts",
       "merge_system_rule": true,
-      "rule": "工作树限 ephemeralRoot；凭证临时注入 Git 环境，保护 Git 元数据、治理文件及宿主路径。全部并行检出结束后清理。冷恢复保留本地分支、提交 SHA/父提交、二进制补丁及未推送 bundle，区分新本地分支与远端快照。传播 AbortSignal。plan 禁止远端写及归档。git_integrate 仅操作登记工作树，冲突中止并脱敏返回。\n目标仓访问核对发言人 Reporter，跨 Fork 推送另验源仓 Developer、目录及分支；普通工单禁止直推默认/基线分支。Hub 特性分支可提 MR，治理合入由人工处理。detent_read_hub_issue 限有权读取的同 Hub 正文与公开评论。托管 hook 地址/密钥由父进程固定，当前工单写入走编排器。\n讨论回复与元数据写限定本工单登记且实时开放的 MR，生产目标经人工确认。verifyAndMergeMr 核验已登记 MR、审批源/目标、实时状态、完整差异的新旧路径、head 及最新 SHA 的流水线，并绑定预期 SHA 合并。生产路径/分支人工合并。回流核验受保护默认分支、开发分支、实时双亲 SHA 与无冲突。Tag 锁定完整 SHA；派单出卡前及执行时复核源项目、Tag、SHA 和 dev→pre→prod，部署站共用关单验收守卫。Watch 登记前检查 webhook 覆盖，终态直接返回，未决释放租约。\n合并后仅归档无其他开放 MR 引用的工作树；多 MR 共同交付按组等待。跨 Fork 写入锁定已登记源仓与源分支。目标项目访问与 Git 凭证分开校验。"
+      "rule": "工作树限 ephemeralRoot；凭证临时注入 Git 环境，保护 Git 元数据、治理文件及宿主路径。全部并行检出结束后清理。冷恢复保留本地分支、远端基准与含二进制改动的统一补丁，区分新本地分支与远端快照。传播 AbortSignal。plan 禁止远端写及归档。git_integrate 仅操作登记工作树，冲突中止并脱敏返回。\n目标仓访问核对发言人 Reporter，跨 Fork 推送另验源仓 Developer、目录及分支；禁止直推默认/受保护分支。Hub 特性分支可提 MR，治理合入由人工处理。detent_read_hub_issue 限有权读取的同 Hub 正文与公开评论。托管 hook 地址/密钥由父进程固定，当前工单写入走编排器。\n讨论回复与元数据写限定本工单登记且实时开放的 MR，auto 下可回复与更新。verifyAndMergeMr 核验已登记 MR、审批源/目标、实时状态、完整差异的新旧路径、head 及最新 SHA 的流水线，并绑定预期 SHA 合并。生产路径/分支人工合并。回流核验受保护默认分支、开发分支、实时双亲 SHA 与无冲突。Tag 锁定完整 SHA；派单出卡前及执行时复核源项目、Tag、SHA 和 dev→pre→prod，部署站共用关单验收守卫。Watch 登记前检查 webhook 覆盖，终态直接返回，未决释放租约。\n合并后仅归档无其他开放 MR 引用的工作树；多 MR 共同交付按组等待。跨 Fork 写入锁定已登记源仓与源分支。目标项目访问与 Git 凭证分开校验。"
     },
     {
       "path": "packages/*-bridge/src/**/*.ts",
       "merge_system_rule": true,
-      "rule": "运行器仅经 Core 公共 API 对接 SDK。父进程认证，子进程仅使用单轮目录、受限环境与角色工具集，AGENT_MODEL 非空才覆盖模型名。兼容网关续跑使用顶层完整工具清单。计数端点的 400/404/405/501 按字节估算，主消息错误保留状态并脱敏。Linux Bash 经 bubblewrap 探测并按工作树挂载、只读绑定 Git 元数据；网络命名空间隔离出站，探测失败即阻断。macOS Seatbelt 拒绝出站，保护工作区根和元数据，按轮更新活动工作树写入授权。严禁环境开关跳过隔离。\nPreToolUse 每次执行根守卫，Bash 交 SDK 核验 Hub deny/ask 与 blockedPath，人工卡保留风险标注。workspace 放行保留 Core 的额度守卫，write 自动审批绑定账本；PermissionRequest 与 canUseTool 按调用 ID 共享决定，避免重复 preflight。进程内 MCP 仅消费与 ID、工具名及实参匹配的一次授权，恢复 Bash 限本轮同命令和选项。外部 HTTP/SSE 经 SDK initialize，保留审批提示。仅顶层 PostToolUse 取热消息。"
+      "rule": "运行器仅经 Core 公共 API 对接 SDK。父进程认证，子进程仅使用单轮目录、受限环境与角色工具集，AGENT_MODEL 非空才覆盖模型名。兼容网关续跑使用顶层完整工具清单。计数端点的 400/404/405/501 按字节估算，主消息错误保留状态并脱敏。Linux Bash 经 bubblewrap 探测并按工作树挂载、只读绑定 Git 元数据；网络命名空间隔离出站，探测失败即阻断。macOS Seatbelt 拒绝出站，保护工作区根和元数据，按轮更新活动工作树写入授权。严禁环境开关跳过隔离。\nPreToolUse 每次执行根守卫，Bash 交 SDK 核验 Hub deny/ask 与 blockedPath，人工卡保留风险标注。workspace 放行须验证主体及目标资源，write 自动审批绑定账本；PermissionRequest 与 canUseTool 按调用 ID 共享决定，避免重复 preflight。进程内 MCP 仅消费与 ID、工具名及实参匹配的一次授权，恢复 Bash 限本轮同命令和选项。外部 HTTP/SSE 经 SDK initialize，保留审批提示。仅顶层 PostToolUse 取热消息。"
     },
     {
       "path": "packages/core/src/gitlab/**/*.ts",
@@ -53,12 +53,12 @@
     {
       "path": "packages/core/src/**/*.ts",
       "merge_system_rule": true,
-      "rule": "Core 仅通过 AgentRunner、扩展工具、能力包、交互扩展等公共契约装配；供应商 SDK 与交付业务归适配层。发卡、过期、决议回写与通知统一经 InteractionGateway/describeApproval。方案、生产、身份、关单由代码守卫。users.json 以稳定引用映射身份。模型、Jev、OCR 及 DETENT_SECRET_* 凭证仅留父进程，日志、轨迹、评论及持久化均脱敏。运行时 OCR 在目标工作树外合成规则及隔离 HOME，配置权限 0600，异常/超时/非法 JSON 失败关闭并清理。skipped 须能证明全部路径已排除。\nJev 各 provider 共用决策客户端，确定性放行免模型。Hub users.json 使用稳定引用及 GitLab 用户名。架构、Schema、扩展和审批契约的变更同步设计、实施验收索引及相应规则。"
+      "rule": "Core 仅通过 AgentRunner、扩展工具、能力包、交互扩展等公共契约装配；供应商 SDK 与交付业务归适配层。发卡、过期、决议回写与通知统一经 InteractionGateway/describeApproval。方案、生产、身份、关单由代码守卫。users.json 以稳定引用映射身份。模型、Jev、OCR 及 DETENT_SECRET_* 凭证仅留父进程，日志、轨迹、评论及持久化均脱敏。运行时 OCR 在目标工作树外合成规则及隔离 HOME，配置权限 0600，异常/超时/非法 JSON 失败关闭并清理。skipped 须能证明全部路径已排除。\nJev 客户端仅用于 Delivery 远端只读命令核验。Hub users.json 使用稳定引用及 GitLab 用户名。架构、Schema、扩展和审批契约的变更同步设计、实施验收索引及相应规则。"
     },
     {
       "path": "packages/delivery/src/**/*.ts",
       "merge_system_rule": true,
-      "rule": "角色按 Hub 默认分支同名定义加载最小工具与可选账号，缺失/冲突阻断。无标签工单可研发与只读巡检。指派 Bot 的 audit 仅在获授关单工具且验收后关单。能力与审批重读，服务端关闭发版与资产黑名单只可收紧。复用 Core 公共扩展、连接池、租约和来源键。未配 JumpServer 时给 setupHint，保留独立交付能力。\n环境角色在已登记 MR 回复或更新元数据需人工审批。每个环境工单限定一站。环境 owner 由 capabilities 与 users.json 的 user/group/role/bot 引用解析，损坏或越界即拒绝。生产目标、prod 等级和有人类负责人的写操作保留人工审批；生产验证成员门槛、负责人及活跃 prod_approver，缺席时核对生产门槛。Bot 禁止负责或自动执行生产。仅纯 Bot 非生产环境的合法合并、下一站派发和核验资产作业可确定性记账。发布工具默认 prod，非法等级禁用。\n巡检使用只读凭证，全批需 pure_readonly、noul≥0.75、impact≤1.35。显式 inspect 无法验证即拒绝；变更直执明确展示非 GitOps 风险。逐资产检查黑名单、环境和有效账号；写入优先流程账号，再用 Hub 默认及实际资产授权，排除停用及虚拟账号。Ansible 取共同账号、runas_policy=skip，校验相对 Playbook 路径。作业均为单次执行，命令保留真实退出码。\n发卡与执行核验目标项目、已合并 MR、合并 SHA 与所需 CI，执行前绑定相同 SHA。配置 MR 评审限原讨论。部署验收绑定环境、应用项目、Tag/提交和配置 MR，派单出卡、执行及关单须有同会话部署完成后开始的成功只读巡检，环境为空或匹配，单条记录覆盖全部部署资产。发包前按 approval_id 唯一预写 UNCONFIRMED，发包后结果未知保留待核对，禁止盲发。作业 ID/终态/回调独立持久化，next_poll_at 公平领取，日志有界补查。结果查询验会话归属，关单核对全部在途与待回执及最近执行。\n流程账号传入 guard 与 execute；巡检按账号分组汇总，无有效账号指出资产并拒绝。配置 MR 和生产/未知风险按实时权限复核。外部 MR 以审批参数锁定项目、IID、SHA，本地 mr_id 可空。/status 关联审批与任务链接。作业状态查询失败关闭。环境评审回复回原串；就绪菜单仅列可用能力，拒绝卡说明实际影响与后续操作。"
+      "rule": "角色按 Hub 默认分支同名定义加载最小工具与可选账号，缺失/冲突阻断。无标签工单可研发与只读巡检。指派 Bot 的 audit 仅在获授关单工具且验收后关单。能力与审批重读，服务端关闭发版与资产黑名单只可收紧。复用 Core 公共扩展、连接池、租约和来源键。未配 JumpServer 时给 setupHint，保留独立交付能力。\n交付角色按登记的 MR 原串回复或更新元数据。每个环境工单限定一站。环境 owner 由 capabilities 与 users.json 的 user/group/role/bot 引用解析，损坏或越界即拒绝。生产目标、prod 等级和有人类负责人的写操作保留人工审批；生产验证成员门槛、负责人及活跃 prod_approver，缺少授权身份时保持待批。Bot 禁止负责或自动执行生产。仅纯 Bot 非生产环境的合法合并、下一站派发和核验资产作业可确定性记账。发布工具默认 prod，非法等级禁用。\n巡检使用只读凭证，全批需 pure_readonly、noul≥0.75、impact≤1.35。显式 inspect 无法验证即拒绝；变更直执明确展示非 GitOps 风险。逐资产检查黑名单、环境和有效账号；写入优先流程账号，再用 Hub 默认及实际资产授权，排除停用及虚拟账号。Ansible 取共同账号、runas_policy=skip，校验相对 Playbook 路径。作业均为单次执行，命令保留真实退出码。\n发卡与执行核验目标项目、已合并 MR、合并 SHA 与所需 CI，执行前绑定相同 SHA。配置 MR 评审限原讨论。部署验收绑定环境、应用项目、Tag/提交和配置 MR，派单与关单检查在途作业和发布 SHA。部署后巡检由技能指导，验收核对主机与集群实际结果。发包前按 approval_id 唯一预写 UNCONFIRMED，发包后结果未知保留待核对，禁止盲发。作业 ID/终态/回调独立持久化，next_poll_at 公平领取，日志有界补查。结果查询验会话归属，关单核对全部在途与待回执及最近执行。\n流程账号传入 guard 与 execute；巡检按账号分组汇总，无有效账号指出资产并拒绝。配置 MR 和生产级审批核对活跃 prod_approver 与项目权限。外部 MR 以审批参数锁定项目、IID、SHA，本地 mr_id 可空。/status 关联审批与任务链接。作业状态查询失败关闭。环境评审回复回原串；就绪菜单仅列可用能力，拒绝卡说明实际影响与后续操作。"
     },
     {
       "path": "packages/notify/src/**/*.ts",
@@ -68,7 +68,7 @@
     {
       "path": "packages/*/src/**/*.ts",
       "merge_system_rule": true,
-      "rule": "生产代码通用质量三项：抽象、配置及防御分支应有真实调用与契约。保留异常 cause/状态，异步清理与回写记录脱敏上下文，HTTP 详情先脱敏再截断。限制缓存、N+1、无界扫描与阻塞热路径；事务内只做数据库操作，外部 I/O 有超时/中止，轮询有退避。InMemory 假实现放 tests/，解析使用短模式或结构化字段。\nPrompt、工具契约与 Jev：说明真实执行位置、参数、前提和可用的下一步。choice 互斥完备，noul 明列正反条件，同类本地操作与远端风险阈值相称。权限、隔离与数据准备由父进程 guard 强制，禁止靠提示词替代授权或针对夹具、报错和单条命令追加话术。"
+      "rule": "生产代码通用质量三项：抽象、配置及防御分支应有真实调用与契约。保留异常 cause/状态，异步清理与回写记录脱敏上下文，HTTP 详情先脱敏再截断。限制缓存、N+1、无界扫描与阻塞热路径；事务内只做数据库操作，外部 I/O 有超时/中止，轮询有退避。InMemory 假实现放 tests/，解析使用短模式或结构化字段。\nPrompt、工具契约与 Jev：说明真实执行位置、参数、前提和可用的下一步。choice 互斥完备，noul 明列正反条件，远端巡检必须取得只读判定。权限、隔离与数据准备由父进程 guard 强制，禁止靠提示词替代授权或针对夹具、报错和单条命令追加话术。"
     },
     {
       "path": "scripts/e2e/**/*.ts",

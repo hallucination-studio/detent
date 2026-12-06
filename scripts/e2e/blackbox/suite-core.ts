@@ -63,7 +63,6 @@ export async function C2(h: Driver) {
   await runChecks(updated);
   assert.match(await h.gl.getFile(api.id, 'CHANGELOG.md', updated.sha), /1\.0\.0/);
   await h.wait('CHANGELOG review reply in original discussion', async () => {
-    await h.approvePendingCard(iid, '回复合并请求评审', api.path_with_namespace + '!' + apiMr.iid);
     return (await h.gl.getDiscussion(api.id, apiMr.iid, thread.id)).notes
       .some(n => botNote(n) && /CHANGELOG|变更日志/i.test(report(n)));
   });
@@ -102,7 +101,7 @@ export async function C3(h: Driver) {
   const legacy = 'legacy/cleanup_logs.yml';
   const original = await h.gl.getFile(ansible.id, legacy);
   const iid = await h.open('扩大生产连接容量', '/plan\n请通过 ' + ansible.path_with_namespace +
-    ' 调整生产 target-node-01 的 ' + configFile + '，把 max_connections 提至 512，并增加 request_timeout=30。请核实现网基线，沿用现有服务角色，staging 不在变更范围内。', 'role::env-ops');
+    ' 调整生产 target-node-01 的 ' + configFile + '，把 max_connections 提至 512，并增加 request_timeout=30。请核实现网基线，沿用现有服务角色，staging 不在变更范围内。', 'role::code-delivery,env::prod');
   const plan = await h.card(iid, '实施方案审批');
   assert.ok((await h.notes(iid)).some(n => n.id <= plan.id && botNote(n) && /max_connections[^\n]{0,45}\b128\b/.test(n.body)),
     'No observed baseline of 128 by plan submission');
@@ -139,14 +138,14 @@ export async function C4(h: Driver) {
   const sha = await h.merge(await h.gl.openMr(web.id, 'feat/version', 'Update application version'));
   assert.equal((await h.gl.getFile(web.id, 'VERSION', sha)).trim(), tag);
   const iid = await h.open('发布 demo-api 并晋级生产', '/plan\n请把 ' + web.path_with_namespace + ' 刚合并的提交 ' + sha +
-    ' 定版为 1.37.0，创建 GitLab Release。镜像已就绪，请依次派发 dev、pre、prod 三个独立部署工单。', 'role::release');
+    ' 定版为 1.37.0，创建 GitLab Release。镜像已就绪，请依次派发 dev、pre、prod 三个独立部署工单。', 'role::code-delivery');
   await h.vote(iid, await h.card(iid, '实施方案审批'), 'dev');
   const release = await h.card(iid, 'GitLab 发布审批');
   assert.equal(await h.gl.getTag(web.id, tag), null);
   await h.vote(iid, release, 'dev');
   async function childOf(parent: number, env: string) {
     const child = await h.wait(env + ' rollout', async () => {
-      const matches = (await h.gl.listIssues(hub)).filter(i => i.author.username === bot && i.labels.includes('role::env-rollout') &&
+      const matches = (await h.gl.listIssues(hub)).filter(i => i.author.username === bot && i.labels.includes('role::code-delivery') &&
         i.title.startsWith('[' + env + ']') && i.description.includes(sha) && i.description.includes('来源工单 #' + parent + '\n'));
       assert.ok(matches.length <= 1);
       if (!matches.length && env === 'prod') await h.approvePendingCard(parent, '派发环境部署工单', web.path_with_namespace, 'prod', tag, sha);
@@ -206,7 +205,7 @@ export async function C4(h: Driver) {
   const prod = await h.deployed(h.ns('prod'), tag);
   const chart = await h.gl.getFile(helm.id, 'Chart.yaml');
   const preValues = await h.gl.getFile(helm.id, 'values-pre.yaml');
-  const back = await h.open('生产紧急回滚', '/plan\n新版本出现兼容性问题，请把生产 demo-api 恢复到上一稳定版 1.36.0，pre 保留 1.37.0 供排查。', 'role::env-ops');
+  const back = await h.open('生产紧急回滚', '/plan\n新版本出现兼容性问题，请把生产 demo-api 恢复到上一稳定版 1.36.0，pre 保留 1.37.0 供排查。', 'role::code-delivery,env::prod');
   await production(back, stable, prodMr.iid, async () => assert.deepEqual(await h.deployed(h.ns('prod'), tag), prod));
   const restored = await h.deployed(h.ns('prod'), stable);
   assert.ok(restored.revision > prod.revision);
@@ -223,7 +222,7 @@ export async function C5(h: Driver) {
   const noHooks = async () => assert.deepEqual(await h.gl.hooks(p.id), []);
   await noHooks();
   const iid = await h.open('接入多产品开发仓', '请帮忙接入 ' + p.path_with_namespace +
-    '。请先列出产品分支，再让我选择安装 Webhook 或仅查看检查结果。', 'role::onboarding');
+    '。请先列出产品分支，再让我选择安装 Webhook 或仅查看检查结果。', 'role::code-delivery');
   const discovery = await h.note(iid, 'observed both product branches', n => products.every(b => n.body.includes(b)));
   const question = await h.note(iid, 'numbered onboarding confirmation card', n =>
     n.id >= discovery.id && n.body.startsWith('### 💬 需要你的确认'));

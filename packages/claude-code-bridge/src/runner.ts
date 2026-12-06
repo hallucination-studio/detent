@@ -5,7 +5,7 @@ import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createSdkMcpServer, query, tool } from '@anthropic-ai/claude-agent-sdk';
 import {
-  ColdHold, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, hubMarkdownMetadata, hubFrontmatter, logError,
+  ColdHold, StopTurn, ToolDenied, ToolTrace, configuredSecrets, formatInboxMessages, hubMarkdownMetadata, hubFrontmatter, logError,
   redactGitUrl, scrubJson,
   type AgentRunner, type AppConfig, type TurnInput,
 } from '@detent/core';
@@ -336,7 +336,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       });
       // Give the CLI an opportunity to persist the transcript before closing its transport.
       interrupt = () => {
-        shutdown = setTimeout(() => transport.abort(), 500);
+        shutdown = setTimeout(() => transport.abort(), t.controller.signal.reason instanceof StopTurn ? 500 : 10000);
         void messages.interrupt().catch(error => {
           logError('agent-interrupt', error, secrets);
           transport.abort(t.controller.signal.reason);

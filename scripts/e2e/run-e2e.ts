@@ -45,7 +45,7 @@ async function modelConfig() {
   const missing = required.filter(key => !env[key]?.trim());
   if (missing.length) throw Error('Missing real model configuration in .env: ' + missing.join(', '));
   assert.ok(['bailian', 'typesafe', 'custom'].includes(env.JEV_PROVIDER!.trim().toLowerCase()), 'Enable a real JEV_PROVIDER in .env');
-  const keys = [...required, 'AGENT_MAX_TURNS', 'JEV_THRESHOLD', 'JEV_TIMEOUT_MS',
+  const keys = [...required, 'AGENT_MAX_TURNS', 'JEV_TIMEOUT_MS',
     'OCR_API_KEY'];
   if (process.env.AGENT_MAX_TURNS) env.AGENT_MAX_TURNS = process.env.AGENT_MAX_TURNS;
   return Object.fromEntries(keys.filter(key => env[key]?.trim()).map(key => [key, env[key]!]));
@@ -121,7 +121,7 @@ async function deleteSessions(db: Pool, projects: number[]) {
   try {
     await conn.beginTransaction();
     const owned = 'SELECT id FROM issue_sessions WHERE hub_project_id IN (?)';
-    for (const table of ['delivery_inspections', 'delivery_executions', 'session_watches', 'session_merge_requests', 'approval_requests', 'session_worktrees', 'session_inbox', 'session_messages']) {
+    for (const table of ['delivery_executions', 'session_watches', 'session_merge_requests', 'approval_requests', 'session_worktrees', 'session_inbox', 'session_messages']) {
       await conn.query('DELETE FROM ' + table + ' WHERE session_id IN (' + owned + ')', [projects]);
     }
     await conn.query('DELETE FROM issue_sessions WHERE hub_project_id IN (?)', [projects]);

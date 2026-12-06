@@ -27,7 +27,7 @@ it('normalizes provider-specific endpoints and defaults', () => {
   expect(loadConfig(typesafe)).toMatchObject({ jevBaseUrl: 'https://api.typesafe.ai/v1/systemone', jevModel: 'jev-latest' });
   expect(loadConfig({ ...typesafe, JEV_BASE_URL: base }).jevBaseUrl).toBe(base);
   expect(loadConfig({ JEV_PROVIDER: 'custom', JEV_BASE_URL: base, JEV_API_KEY: ' ' })).toMatchObject({
-    jevApiKey: undefined, jevModel: 'jev-latest', jevTimeoutMs: 6000, jevThreshold: 0.9,
+    jevApiKey: undefined, jevModel: 'jev-latest', jevTimeoutMs: 6000,
   });
   expect(loadConfig({ ...bailian, JEV_PROVIDER: 'custom', JEV_MODEL: ' override ' }).jevModel).toBe('override');
 });
@@ -36,7 +36,7 @@ it('rejects incomplete providers, unsafe URLs and out-of-range policy', () => {
   for (const overrides of [
     { JEV_PROVIDER: 'unknown' }, { JEV_API_KEY: ' ' }, { JEV_BASE_URL: ' ' },
     { JEV_PROVIDER: 'typesafe', JEV_API_KEY: '' }, { JEV_PROVIDER: 'custom', JEV_BASE_URL: '' },
-    { JEV_THRESHOLD: '0.49' }, { JEV_THRESHOLD: '1' }, { JEV_TIMEOUT_MS: '0' },
+    { JEV_TIMEOUT_MS: '0' },
     { JEV_TIMEOUT_MS: '1.1' }, { JEV_TIMEOUT_MS: '30001' },
     ...['bad', 'ftp://host', 'https://user:pass@host', base + '?x', base + '#x'].map(JEV_BASE_URL => ({ JEV_BASE_URL })),
   ]) expect(() => loadConfig({ ...bailian, ...overrides })).toThrow();

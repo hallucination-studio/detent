@@ -257,7 +257,9 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     id: 88, iid: 42, title: 'Mirror container image', description: null, labels: ['role::image-sync'], state: 'opened',
   });
   vi.spyOn(GitLabClient.prototype, 'getRepositoryFile').mockImplementation(async (_p, file) => file === '.claude/agents/image-sync.md'
-    ? '---\nname: image-sync\ntools: []\nextension_tools: [harbor-sync__mirror, harbor-sync__inspect]\n---\nMirror images.' : null);
+    ? '---\nname: image-sync\ntools: []\nextension_tools: [harbor-sync__mirror, harbor-sync__inspect]\n---\nMirror images.' : file === 'users.json' ? JSON.stringify({
+      version: 1, users: [{ id: 'owner', roles: ['prod_approver'], gitlab: { username: 'user40' } }],
+    }) : null);
   const permission = vi.spyOn(GitLabClient.prototype, 'hasApprovalPermission')
     .mockImplementation(async (_project, access, minimum = 30) => access >= minimum);
   let capture!: (orchestrator: SessionOrchestrator) => void;
@@ -293,14 +295,13 @@ it('enforces the live MCP pack production tier for an Agent with standard SOP ap
     vi.spyOn(GitLabClient.prototype, 'getProject').mockResolvedValue({
       id: 1, path_with_namespace: 'ops/hub', http_url_to_repo: '', default_branch: 'main',
     });
-    vi.spyOn(GitLabClient.prototype, 'listProjectApprovers').mockResolvedValue(['user40']);
     await approve(30);
-    expect(permission.mock.calls).toEqual([[1, 30, 40], [1, 30]]);
+    expect(permission.mock.calls).toEqual([[1, 30]]);
     expect(notice).toHaveBeenCalledExactlyOnceWith(1, 42,
-      '> 🔒 @user30 无权审批该操作：需要 Hub 仓库 `ops/hub`（或其父群组）的 Maintainer（40）及以上成员审批。请 @user40 在审批卡上点 👍 放行。');
+      '> 🔒 @user30 无权审批该操作，需要指定生产审批人（Hub users.json 的 prod_approver 角色：@user40，且为 Hub 仓库 `ops/hub` 成员）在审批卡上点 👍 放行。');
     expect(resolve).not.toHaveBeenCalled();
     await approve(40);
-    expect(permission).toHaveBeenLastCalledWith(1, 40, 40);
+    expect(permission).toHaveBeenLastCalledWith(1, 40);
     expect(resolve).toHaveBeenCalledExactlyOnceWith(pending.id, 'APPROVED', 'user40', undefined, expect.objectContaining({ userId: 40 }));
 
     // A readonly-policy tool in the pack still receives production approval checks.

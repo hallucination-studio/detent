@@ -109,7 +109,7 @@ async function resolveTargetAssets({ client, config, botUsername }: JumpServerOp
       .some(([name, other]) => isProdEnv(name, other.approverTier) && matchAssets(resolved, other.match).length))
       return deny('目标资产同时属于生产环境，请选择生产环境申请人工审批');
   }
-  const manual = role === 'job' && (!scope || isProdEnv(environment, scope.approverTier) ||
+  const manual = role === 'job' && (!scope || !(scope.ownerBot || scope.ownerRefs?.includes('bot')) || isProdEnv(environment, scope.approverTier) ||
     hasHumanOwners(scope));
   return { ok: true as const, resolved, policy: manual ? 'manual' as const : undefined };
 }
@@ -191,10 +191,11 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
       async execute(input, ctx) {
         const { approvalId } = ctx;
         const account = ctx.workflow?.account ?? defaultAccount;
-        if (!approvalId || ctx.readonlyExecution) {
+        if (input.intent === 'inspect') {
           return client.runShell({ sessionId: ctx.session.id, assetIds: input.asset_ids, commands: input.commands,
             signal: ctx.signal, account: config.jumpserverReadonlyAccount ?? account });
         }
+        if (!approvalId || ctx.readonlyExecution) throw Error('远端变更缺少人工审批单');
         if (!tracker?.updateExecutionResult) throw Error('缺少交付执行审计仓储');
         const execId = 'exec:' + approvalId;
         // Reserve the unique approval before sending commands, including across retries or a pod restart.

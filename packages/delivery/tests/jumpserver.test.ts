@@ -36,7 +36,7 @@ const asTool = (name: string) => 'mcp__detent__jms_' + name;
 
 it('validates role-specific configuration and parses list, timeout and pipeline settings', () => {
   expect(loadDeliveryConfig({})).toMatchObject({
-    enableReleaseTools: true, prodMinAccessLevel: 40, jumpserverTimeoutMs: 60000, deliveryJobPollIntervalMs: 3000, blockedAssets: [], blockFailedPipeline: true,
+    enableReleaseTools: true, jumpserverTimeoutMs: 60000, deliveryJobPollIntervalMs: 3000, blockedAssets: [], blockFailedPipeline: true,
     kokoPort: 2222,
   });
   expect(loadDeliveryConfig({ ...env, JUMPSERVER_TIMEOUT_MS: '4500', JUMPSERVER_READONLY_ACCOUNT: 'audit',
@@ -508,7 +508,7 @@ it('evaluates eligible remote diagnostics once, preserves quoted arguments and c
   const decide = vi.fn<DecisionClient['decide']>().mockResolvedValue({
     effect: { type: 'choice', choice: 'pure_readonly' }, zero_side_effect: { type: 'noul', noul: 0.96 }, impact: { type: 'score', score: 0.6 },
   });
-  const { gate, client } = await setup('plan', loadDeliveryConfig(env), true, { provider: 'custom', threshold: 0.9, decide });
+  const { gate, client } = await setup('plan', loadDeliveryConfig(env), true, { provider: 'custom', decide });
   const tool = asTool('exec');
   const command = "ps -ef | grep -Ei 'sudo|two  words'";
   await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: [command], intent: 'inspect' });

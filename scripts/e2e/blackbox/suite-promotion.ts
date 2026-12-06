@@ -16,10 +16,12 @@ async function onboard(h: Driver, ci = false) {
   return project;
 }
 
-async function roleIssue(h: Driver, project: Project, role: string) {
+async function roleIssue(h: Driver, project: Project, role: 'mr-assist' | 'branch-promote' | 'branch-sync', mrIid?: number) {
   return h.wait(role + ' Hub Issue', async () => {
-    const issues = (await h.gl.listIssues(h.ctx.hub)).filter(i => i.labels.includes('role::' + role) &&
-      (i.description + i.title).includes(project.path_with_namespace));
+    const key = ['project', project.id, role, ...(mrIid ? [mrIid] : [])].join('/');
+    const [rows] = await h.ctx.db.execute<RowDataPacket[]>('SELECT hub_issue_iid FROM issue_sessions WHERE hub_project_id=? AND source_key=?', [h.ctx.hub, key]);
+    const issues = (await h.gl.listIssues(h.ctx.hub)).filter(issue => rows.some(r => r.hub_issue_iid === issue.iid) &&
+      issue.labels.includes('role::code-delivery') && (issue.description + issue.title).includes(project.path_with_namespace));
     const opened = issues.filter(i => i.state === 'opened');
     assert.ok(opened.length <= 1, 'Multiple active Hub Issues for ' + role);
     return opened[0] ?? issues.sort((a, b) => b.iid - a.iid)[0];
@@ -54,8 +56,11 @@ export async function P2(h: Driver) {
   await h.gl.upsertFile(project.id, 'human.txt', 'reviewed\n', 'Human change', 'human-update', 'main', 'dev');
   const main = await h.merge(await h.gl.openMr(project.id, 'human-update', 'Human change'));
   const issue = await roleIssue(h, project, 'branch-sync');
+  const card = await h.card(issue.iid, '回流');
+  assert.ok(card.body.includes(project.path_with_namespace));
+  assert.equal(await h.gl.headSha(project.id, 'develop'), previous);
+  await h.vote(issue.iid, card, 'sre');
   const result = await h.wait('two-parent backflow commit', async () => {
-    await h.approvePendingCard(issue.iid, '回流', project.path_with_namespace);
     const [head] = await h.gl.listCommits(project.id, 'develop');
     return head?.parent_ids.includes(main) && head;
   });
@@ -77,13 +82,12 @@ export async function P3(h: Driver) {
   const thread = await h.gl.openDiscussion(project.id, mr.iid, '@detent-bot 请说明本行的修改，并在回复中写入回执 manual-review-check。', {
     ...mr.diff_refs, position_type: 'text', new_path: 'manual.txt', old_path: 'manual.txt', new_line: 1,
   });
-  const issue = await roleIssue(h, project, 'mr-assist');
+  const issue = await roleIssue(h, project, 'mr-assist', mr.iid);
   await h.wait('response in original MR discussion', async () => {
-    await h.approvePendingCard(issue.iid, '回复合并请求评审', project.path_with_namespace + '!' + mr.iid);
     return (await h.gl.getDiscussion(project.id, mr.iid, thread.id)).notes.some(note =>
       note.author.username === 'detent-bot' && note.body.includes('manual-review-check'));
   });
-  assert.equal((await roleIssue(h, project, 'mr-assist')).iid, issue.iid);
+  assert.equal((await roleIssue(h, project, 'mr-assist', mr.iid)).iid, issue.iid);
 }
 
 export async function P4(h: Driver) {

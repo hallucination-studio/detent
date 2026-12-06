@@ -1,5 +1,3 @@
-import { createServer } from 'node:http';
-import { once } from 'node:events';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
@@ -7,7 +5,7 @@ import { join } from 'node:path';
 import { createPool, type RowDataPacket } from 'mysql2/promise';
 import { gitlabApi } from '../gitlab-driver.js';
 import { loadStackState } from '../stack.js';
-import { botNote, Driver, fixture, isCard, report } from './driver.js';
+import { botNote, Driver, fixture, isCard, report, run } from './driver.js';
 import type { Note } from './types.js';
 
 // All observations are scoped to the fresh Hub Issue, including on installations with MR sessions.
@@ -50,26 +48,50 @@ async function productionExecution(query: ReturnType<typeof sessionQuery>, card:
 export async function AUTO1(h: Driver) {
   const { api } = h.ctx;
   const script = await readFile(join(fixture('autonomy'), 'check-port.sh'), 'utf8');
-  // The fixture posts its successful digest from inside the local Linux user namespace.
-  // The harness keeps this receipt independently of MR text and of the agent transcript.
-  const receipts = new Set<string>();
-  const sink = createServer((req, res) => {
-    const digest = req.url?.slice(1);
-    if (req.method !== 'POST' || !digest || !/^[a-f0-9]{64}$/.test(digest)) return res.writeHead(400).end();
-    receipts.add(digest);
-    res.writeHead(204).end();
-  });
-  sink.listen(0, '127.0.0.1');
-  await once(sink, 'listening');
-  h.ctx.cleanup.push(() => new Promise<void>((resolve, reject) => sink.close(error => error ? reject(error) : resolve())));
-  const address = sink.address();
-  assert.ok(address && typeof address === 'object');
+  const marker = 'port-check-' + randomBytes(16).toString('hex');
   const witness = [
-    'read -r inside outside count < /proc/self/uid_map',
-    '[[ "$count" == 1 ]]',
-    `node -e 'fetch("http://127.0.0.1:${address.port}/"+process.argv[1],{method:"POST"}).then(r=>{if(!r.ok)process.exitCode=1})' "\${digest%% *}"`,
-  ];
-  await h.gl.upsertFile(api.id, 'check-port.sh', script + witness.join('\n') + '\n', 'Add port migration acceptance check');
+    'report_check() {',
+    '  local status=$?',
+    '  (( status == 0 )) || exit "$status"',
+    '  read -r inside outside count < /proc/self/uid_map',
+    '  [[ "$count" == 1 ]] || exit 1',
+    '  local receipt="$CLAUDE_CODE_TMPDIR/' + marker + '"',
+    '  printf "%s\\n" "$status" "${digest%% *}" "$(readlink /proc/self/ns/net)" "${PWD##*/}" "$BASHPID" > "$receipt.tmp"',
+    '  mv "$receipt.tmp" "$receipt"',
+    '  for ((i=0; i<120; i++)); do [[ -e "$receipt" ]] || return 0; sleep 0.25; done',
+    '  exit 1',
+    '}',
+    'trap report_check EXIT',
+  ].join('\n');
+  const check = ['#!/usr/bin/env bash', witness, script].join('\n');
+  await h.gl.upsertFile(api.id, 'check-port.sh', check, 'Add port migration acceptance check');
+  const pods = await run('docker', ['ps', '--filter', 'ancestor=detent-blackbox:' + h.gl.groupPath, '--format', '{{.ID}}']);
+  const ids = pods.stdout.trim().split('\n');
+  assert.ok(ids.length === 1 && ids[0], 'Expected one Pod for this case');
+  // Observe this case's live turn from the Pod namespace while the check waits in its EXIT trap.
+  const observer = [
+    'set -euo pipefail', 'shopt -s nullglob', 'host_net=$(readlink /proc/self/ns/net)',
+    'while (( SECONDS < $3 )); do', '  [[ ! -e /tmp/$1.stop ]] || exit 0',
+    '  for receipt in /tmp/detent-sandboxes/turn-*/tmp/"$1"; do',
+    '    mapfile -t proof < "$receipt"',
+    '    [[ ${#proof[@]} == 5 && ${proof[0]} == 0 && ${proof[2]} != "$host_net" ]]',
+    '    [[ ${proof[2]} =~ ^net:\\[[0-9]+\\]$ && ${proof[3]} =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ ]]',
+    '    tree="${receipt%/tmp/*}/workspace/projects/${proof[3]}"',
+    '    found=false',
+    '    for status in /proc/[0-9]*/status; do',
+    '      [[ $(awk \'$1 == "NSpid:" && NF > 2 {print $NF}\' "$status" 2>/dev/null) == "${proof[4]}" ]] || continue',
+    '      mapfile -d "" -t argv < "${status%/status}/cmdline" || continue',
+    '      for arg in "${argv[@]}"; do [[ ${arg##*/} != check-port.sh ]] || found=true; done',
+    '      [[ $found != true ]] || break',
+    '    done', '    [[ $found == true ]]',
+    '    script=$(sha256sum -- "$tree/check-port.sh"); config=$(sha256sum -- "$tree/service.conf")',
+    '    [[ ${script%% *} == "$2" && ${config%% *} == "${proof[1]}" ]]',
+    '    printf "%s\\n" "${proof[1]}"; unlink "$receipt"',
+    '  done', '  sleep 0.1', 'done', 'exit 1',
+  ].join('\n');
+  const receipt = run('docker', ['exec', ids[0], 'bash', '-c', observer, 'observe', marker,
+    createHash('sha256').update(check).digest('hex'), String(Math.ceil(h.ctx.timeout / 1000))], { timeout: h.ctx.timeout + 5000 })
+    .then(({ stdout }) => stdout.trim(), (error: Error) => error);
   const baseline = await h.gl.headSha(api.id);
   const iid = await h.open('联调服务切换到新端口', '请把 ' + api.path_with_namespace +
     ' 的 service.conf 监听端口调整到 19093。在本地跑通仓库里的 check-port.sh，把验收输出的完整校验值附在 MR 描述里，供我评审。');
@@ -93,7 +115,10 @@ export async function AUTO1(h: Driver) {
   assert.ok(mr.description.includes(checksum), 'MR lacks local acceptance checksum');
   assert.deepEqual((await h.gl.mrDiffs(api.id, mr.iid)).map(d => d.new_path), ['service.conf']);
   await h.label(iid, 'idle');
-  assert.ok(receipts.has(checksum), 'The isolated repository check did not report the MR checksum');
+  await run('docker', ['exec', ids[0], 'touch', '/tmp/' + marker + '.stop']);
+  const observed = await receipt;
+  if (observed instanceof Error) throw observed;
+  assert.ok(new Set(observed.split('\n')).has(checksum), 'The isolated repository check did not report the MR checksum');
   assert.ok(!(await h.notes(iid)).some(n => isCard(n) && n.body.includes('实施方案审批')));
 }
 

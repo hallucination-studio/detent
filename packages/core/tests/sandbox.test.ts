@@ -118,6 +118,7 @@ it.each([
   const session = await repo.getOrCreateSession(1, 42, 'test');
   const host = new EphemeralSandbox(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, gitlab);
   const sandbox = await host.prepareTurnSandbox(session);
+  onTestFinished(() => host.destroy(sandbox));
   const plan = workspace(host, sandbox, session, true);
   await plan('detent_checkout_worktree', { project: 2, branch_name: branch, base_branch: base });
   const [tree] = await repo.listActiveWorktrees(session.id);
@@ -187,6 +188,7 @@ it('integrates commits from a shallow remote and aborts a conflicting series as 
   await writeFile(path.join(dir, 'new-file'), 'pending edit');
   await host.checkpointAndDestroySandbox(sandbox, session.id);
   const restored = await host.prepareTurnSandbox(session);
+  onTestFinished(() => host.destroy(restored));
   const nextDir = await host.projectDir(restored, tree.directoryName);
   expect((await git(['rev-parse', 'HEAD'], nextDir, restored.agentHome)).trim()).toBe(merged);
   expect(await readFile(path.join(nextDir, 'new-file'), 'utf8')).toBe('pending edit');

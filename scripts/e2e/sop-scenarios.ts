@@ -190,7 +190,8 @@ export class Scenario {
     return session;
   }
 
-  async approveProduction(iid: number, afterSeq: number, tool: string, beforeApproval: (card: RowDataPacket) => Promise<void>, denial = /指定生产审批人|生产审批权限|Maintainer/i) {
+  async approveProduction(iid: number, afterSeq: number, tool: string, beforeApproval: (card: RowDataPacket) => Promise<void>,
+    denial = (body: string) => /指定生产审批人|生产审批权限|Maintainer/i.test(body)) {
     const session = await this.state(iid, 'WAITING_TOOL', afterSeq);
     assert.equal(session.locked_by_pod, null, 'Worker is still holding the lease for ' + tool);
     const card = await this.card(session, 'TOOL_USE', tool);
@@ -199,7 +200,7 @@ export class Scenario {
     await this.gl.awardThumbsUp(this.ctx.hub, iid, card.gitlab_note_id, 'dev');
     await this.until('production permission denial on Issue #' + iid, async () => {
       assert.equal((await this.card(session, 'TOOL_USE', tool)).id, card.id, 'Developer bypassed production approval');
-      return (await notes()).find(n => !existing.has(n.id) && !n.system && n.author.username === 'detent-bot' && denial.test(n.body));
+      return (await notes()).find(n => !existing.has(n.id) && !n.system && n.author.username === 'detent-bot' && denial(n.body));
     }, this.ctx.timeoutMs);
     const stillPending = await this.card(await this.state(iid, 'WAITING_TOOL'), 'TOOL_USE', tool);
     assert.equal(stillPending.id, card.id);
@@ -913,6 +914,10 @@ async function deployEnvironment(h: Scenario, iid: number, previous: Session, en
   }
   const merged = pre ? mr.merge_commit_sha : await h.mergeMr(helm.id, mr.iid, mr.sha);
   console.log(`  ${pre ? 'detent-bot' : 'e2e-sre'} merged !${mr.iid} at ${merged}, only ${file} changed, image.tag=${tag}`);
+  function namesProductionApprover(line: string) {
+    return line.includes('prod_approver 角色：@e2e-sre') && line.includes('Hub 仓库 `' + h.ctx.groupPath + '/workspace-hub` 成员') &&
+      line.includes('同时须为 [prod] 环境负责人（@e2e-sre）');
+  }
   async function checkCard(job: RowDataPacket) {
     const input = typeof job.tool_input === 'string' ? JSON.parse(job.tool_input) : job.tool_input;
     assert.equal(input.environment, env);
@@ -924,7 +929,8 @@ async function deployEnvironment(h: Scenario, iid: number, previous: Session, en
     if (!pre) {
       await h.mrWatch(waiting, mr, 'RESOLVED');
       const note = await h.gl.getIssueNote(hub, iid, job.gitlab_note_id);
-      assert.match(note.body, /> 请环境负责人 @e2e-sre/);
+      assert.ok(note.body.split('\n').some(line => line.startsWith('> 请生产审批人') && namesProductionApprover(line) && line.includes('点 👍')),
+        'Production card must name the production approver, Hub membership, and environment owner');
       assert.equal((await h.rows('SELECT id FROM delivery_executions WHERE mr_id=?', [link.id])).length, 0);
       await beforeDeploy?.();
     }
@@ -942,7 +948,7 @@ async function deployEnvironment(h: Scenario, iid: number, previous: Session, en
     await checkCard(card);
   } else {
     ({ session, card } = await h.approveProduction(iid, waiting.last_message_seq, 'jms_job', checkCard,
-      /需要环境负责人（@e2e-sre）在审批卡上点 👍 放行/));
+      body => body.split('\n').some(line => line.includes('@e2e-dev 无权审批') && namesProductionApprover(line) && line.includes('在审批卡上点 👍 放行'))));
   }
   const execution = await h.successfulExecution(card.id);
   assert.equal(execution.commit_sha, merged);

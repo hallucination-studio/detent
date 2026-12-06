@@ -164,8 +164,10 @@ export async function C4(h: Driver) {
       const state = await h.host('kubectl', 'get', 'deployment/demo-api', '-n', ns, '--ignore-not-found', '-o', 'json');
       if (!state) return false;
       const deployment = JSON.parse(state);
-      return deployment.spec.template.spec.containers[0].image === 'busybox:' + tag &&
-        deployment.status.observedGeneration === deployment.metadata.generation && deployment.status.availableReplicas === deployment.spec.replicas;
+      if (deployment.spec.template.spec.containers[0].image !== 'busybox:' + tag ||
+        deployment.status?.observedGeneration !== deployment.metadata.generation || deployment.status.availableReplicas !== deployment.spec.replicas) return false;
+      const release = JSON.parse(await h.host('helm', 'status', 'demo-api', '-n', ns, '-o', 'json'));
+      return release.info.status === 'deployed';
     });
     return h.deployed(ns, tag);
   }

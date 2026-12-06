@@ -84,7 +84,11 @@ function tokenize(line: string, remote: boolean): Segment[] | undefined {
 
 const indirect = '间接执行命令或脚本，需人工核验实际操作';
 const dangerous = new Set('rm rmdir dd shutdown reboot poweroff halt kill killall pkill drop truncate delete'.split(' '));
-const interpreters = /^(?:(?:python|pypy|perl|ruby|php|lua)(?:\d+(?:\.\d+)*)?|node(?:js)?|deno|bun|bash|dash|ash|[kzc]?sh|fish|pwsh|powershell|[gmn]?awk|osascript|eval|exec|source|\.|xargs|parallel|psql|mysql|sqlite3)$/i;
+const interpreters = new Set([
+  'node', 'nodejs', 'deno', 'bun', 'bash', 'dash', 'ash', 'sh', 'ksh', 'zsh', 'csh', 'fish', 'pwsh', 'powershell',
+  'awk', 'gawk', 'mawk', 'nawk', 'osascript', 'eval', 'exec', 'source', '.', 'xargs', 'parallel', 'psql', 'mysql', 'sqlite3',
+]);
+const versionedInterpreter = /^(?:python|pypy|perl|ruby|php|lua)(?:\d+(?:\.\d+)*)?$/i;
 const reserved = new Set('! { } if then else elif fi while until for do done case esac function coproc time'.split(' '));
 const executableOptions = new Set(['--post-renderer', '--post-renderer-args', '--exec-path', '--ext-diff', '--textconv']);
 const dataCommands = new Set(['echo', 'printf', 'cd', 'ls', 'cat', 'grep', 'wc', 'test', '[', 'yamllint']);
@@ -117,7 +121,7 @@ function classify({ envAssignments, command, args }: Segment): string | undefine
   }
   if (!command) return;
   const name = command.value.split('/').at(-1)!;
-  if (computed(command) || !name || reserved.has(name) || interpreters.test(name) || /^\.\.?\//.test(command.value) ||
+  if (computed(command) || !name || reserved.has(name) || interpreters.has(name.toLowerCase()) || versionedInterpreter.test(name) || /^\.\.?\//.test(command.value) ||
       /\.(?:sh|py|rb|pl|js)$/i.test(name)) return indirect;
   if (dangerous.has(name) || /^mkfs(?:\.|$)/.test(name)) return '命中高危操作 ' + name + '，可能删除数据、中断进程或服务';
   if (['export', 'declare', 'typeset', 'readonly', 'unset', 'alias', 'enable', 'builtin'].includes(name)) return indirect;

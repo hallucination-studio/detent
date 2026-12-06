@@ -67,7 +67,7 @@
 
 ## 交付门禁
 
-在测试 MySQL 8 设置 DETENT_TEST_MYSQL=1 及 MYSQL_*，执行 npm run check、npm run build，再对四个发布包进行 ESM 导入。使用本机原生 ocr review 审查待交付变更，修复阻断项并重跑门禁。黑盒使用 npm run e2e:blackbox，SOP 使用 npm run e2e；二者需要隔离的本地服务栈与模型凭证。
+在测试 MySQL 8 设置 DETENT_TEST_MYSQL=1 及 MYSQL_*，执行 npm run check、npm run build，再对四个发布包进行 ESM 导入。开发审查及合入前核验遵循 [AGENTS.md 的三级审查](../AGENTS.md#三级审查)。黑盒使用 npm run e2e:blackbox，SOP 使用 npm run e2e；二者需要隔离的本地服务栈与模型凭证。
 
 工作树检查点支持超出单行容量的补丁与本地提交。核心在租约内原子替换分块，跨 Pod 恢复校验长度。UNCONFIRMED 等待人工核验，重置保留审计记录。取消指派的工单停用自动回流，重新指派才能恢复。Delivery 终态回调和日志补查使用 needs_poll 与到期时间索引。
 

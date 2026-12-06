@@ -234,7 +234,7 @@ packages/notify/
 - **Phase 4 · `@detent/delivery` 装配、规则守卫与全量验收**：
   - 在 `createDeliveryApp` 与 `examples/hub-workspace/` 接入可选 `@detent/notify` 装配及 `notify.json` / `users.json` 示例。
   - 更新 `.opencodereview/rule.json`（新增 `packages/notify/src/**/*.ts` 规则，并在 core/delivery 规则中固化「禁止绕过 `InteractionGateway` 手写审批/通知胶水」红线）、`.env.example` 与 `INSTALL.md`。
-  - 完整通过 `npm run check`、`npm run build` 与本地原生 `ocr review`。
+  - 运行 `npm run check` 和 `npm run build`，审查遵循[仓库质量门禁](../AGENTS.md#三级审查)。
 
 ## 投递与重试契约
 

@@ -1,59 +1,53 @@
-# AGENTS.md — Detent AI 开发导航与质量门禁
+# Detent 开发与审查
 
-本文档为 Detent 项目的 AI Coding Agent 入口指南。具体系统架构、分层红线与自动化审查规则分别由架构文档与 OCR 规则文件作为单一事实源维护，不在此处重复堆砌。
+运行时契约、持久化路由、会话租约与安全边界见[架构设计](docs/DESIGN.md)。交互文案和黑盒验收遵循[设计第十章](docs/DESIGN.md#十-产品交互与用户体验准则user-first-principles)。配置入口见[环境示例](.env.example)和 [Hub 工作区](examples/hub-workspace/AGENTS.md)。
 
----
+## 开发与 E2E 停顿条件
 
-## 一、 核心规范与架构文档索引（Single Source of Truth）
+每批聚焦一个主题，建议控制在 20 个文件内。先用纯单测固定核心不变量，再用目标 E2E 验收跨系统结果。分别说明生产修复和必要的测试更新，保留原验收强度。
 
-修改代码前，请按需查阅对应事实源：
+修复 E2E 若需要以下任一改动，**立即停止修改**。用不超过 5 行说明根因、选项与影响，等待人工决定。
 
-- **系统架构、无状态 Pod 生命周期与 MySQL 增量模型**：[docs/DESIGN.md](docs/DESIGN.md)
-- **用户交互与黑盒验收**遵循 [设计第十章](docs/DESIGN.md#十-产品交互与用户体验准则user-first-principles)，覆盖审批卡、重置、身份、跨仓引用和路径脱敏。
-- **持久化路由**：WebhookJournal 在 202 前写库。Hub Issue、关联 MR 和监听按确定路径处理，其余由只读 triage 读取 Hub Markdown 后派单。
-- **统一轮次**：SessionOrchestrator 在唯一的 Hub Issue 会话上处理方案、提问、审批和关闭。TurnRuntime 持租维护 transcript、工作树与两阶段收件箱。审批结果及不确定的远端操作可恢复和审计。
-- **角色与交付**：role::<name> 对应 .claude/agents/<name>.md 的最小工具集。branch-sync、branch-promote 和 mr-assist 分别治理回流、晋级和 MR 讨论。定版使用 release，并通过 detent_spawn_issue 逐站派发独立的 dev、pre、prod 工单。领域知识位于 skills/。
-- **权限与环境**：生产变更、目标仓访问、受管 GitLab 接口、执行账本和外部 MCP 地址绑定遵循 [架构设计](docs/DESIGN.md)。
-- **环境变量与 Hub 工作区规范示例**：[.env.example](.env.example)、[examples/hub-workspace/AGENTS.md](examples/hub-workspace/AGENTS.md)
+1. 改写 `scripts/e2e/` 中的业务需求、交互流或放宽断言。
+2. 改变权限、审批或沙箱隔离边界，包括增设开关、静默降级工具。
+3. 在运行时提示词或 Skill 中针对单条失败用例追加话术。
+4. 用正则对特定命令或输出打点状补丁。
 
----
+## 三级审查
 
-## 二、 质量门禁（提交前检查 + 本地原生 OCR 审查）
+| 关口 | 时机与动作 |
+| --- | --- |
+| L1 · 0 额度 | 每次提交运行 `npm run check`，依次执行 `tsc --noEmit`、`knip`、`lint-guard`、`vitest run`。用 `npm run prepare` 启用 pre-commit，严禁 `--no-verify`。 |
+| L2 · 0 额外 OCR 额度 | 开发与 E2E 调试使用 `open-code-review-delegate`。由 OCR 选择文件、解析规则，当前 Coding Agent 阅读完整差异并审查。开发/调试循环严禁反复调用付费原生审查。 |
+| L3 · 合入前按需一次 | 所有单测及目标 E2E 通过，准备合入 `main` 时，由合入者核对最终差异并按需运行一次原生审查。修复 Critical、High 和合理的 Medium 后重跑 L1。 |
 
-### 2.1 提交前本地自动门禁（Pre-Commit）
-- 仓库已配置 [`.githooks/pre-commit`](.githooks/pre-commit)（通过 `npm run prepare` 或 `git config core.hooksPath .githooks` 启用）。
-- 每次 `git commit` 前必须完整通过：
-  ```bash
-  npm run check
-  ```
-  串联执行：`tsc --noEmit`（严格类型检查）+ `knip`（跨文件死代码、未用导出、未用依赖扫描）+ `vitest run`（全量单元测试）。
-- 严禁使用 `--no-verify` 跳过本地门禁；生产目录 `src/` 严禁混入 `InMemory*` 测试假实现。
+OCR CLI 每个文件取首条匹配规则。以下命令把预览中的路径交给仓库规则合成器，保留公共与专项规则。L2 在工作区运行。把下方示例路径替换为预览列出的待审文件，可分批传入。对默认排除的 Markdown、测试与锁文件，按变更范围由宿主补读 diff，并核对适用的专项规则。
 
-### 2.2 推送前必须运行本地原生 `ocr review`（Pre-Push OCR Review）
-在执行 `git push` 或提交 Merge Request 之前，必须直接使用本地原生 `ocr review` CLI（结合 [`.opencodereview/rule.json`](.opencodereview/rule.json)）对待推送变更进行审查：
+```sh
+rules=$(mktemp)
+ocr delegate preview
+ocr delegate preview --format json | npm run --silent review:rules > "$rules"
+ocr delegate rule --rule "$rules" packages/core/src/agent/permission-gate.ts
+rm -f "$rules"
+```
 
-- **审查工作区未提交变更**：
-  ```bash
-  ocr review --audience agent -b "<变更背景>"
-  ```
-- **审查当前分支相对 `main` 的全部提交**：
-  ```bash
-  ocr review --audience agent --from main -b "<变更背景>"
-  ```
-- **审查单个 Commit**：
-  ```bash
-  ocr review --audience agent -c <commit> -b "<变更背景>"
-  ```
-- **大变更防截断输出（推荐）**：
-  ```bash
-  ocr review --audience agent --from main -b "<变更背景>" --output /tmp/ocr_out.txt
-  ```
-- **预览待审文件 / 调试规则命中**：
-  ```bash
-  ocr review --preview --from main
-  ocr rules check <file-path>
-  ```
-- 修复所有 **Critical / High** 及合理的 **Medium** 问题，重跑 `npm run check` 通过后再执行 `git push`。
+L3 在干净的待合入分支上使用相同的比较范围。先阅读预览并确认范围，再执行最后的审查命令。
 
-### 2.3 活文档同步原则
-- 凡修改数据库表结构、状态机流转、扩展接口、审批权限边界或工具清单的变更，必须在同一次提交中同步更新 [docs/DESIGN.md](docs/DESIGN.md)、[docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md) 与 [`.opencodereview/rule.json`](.opencodereview/rule.json)（如涉及入口或门禁流程变更，同步更新本文件）。
+```sh
+rules=$(mktemp)
+ocr delegate preview --from main --format json | npm run --silent review:rules > "$rules"
+ocr review --preview --from main --rule "$rules"
+```
+
+预览通过后，在同一终端运行一次并清理临时规则。
+
+```sh
+ocr review --audience agent --from main --rule "$rules" -b "本次变更背景"
+rm -f "$rules"
+```
+
+## 静态门禁与活文档
+
+- 生产 `packages/*/src/` 的 `InMemory*` 假实现归入测试目录。来源键解析集中在 Core 的 `source-key.ts`。超过 80 字符的正则改用结构化解析。空捕获限有理由的探测，长正则豁免限必需的标准格式校验。豁免写在命中行正上一行，独立注明 `// lint-guard:ignore <理由>`。
+- 文档正向描述当前行为、操作和边界。删去否定式历史对比、废弃概念、空泛口号、重复说明和实现流水账。直接更新所属章节并删去过时段落，禁止在文末追加补丁备忘录。
+- 表结构、状态机、扩展接口、审批或工具清单改动，在同一提交同步[设计](docs/DESIGN.md)、[实施与验收索引](docs/IMPLEMENTATION_PLAN.md)及 [OCR 规则](.opencodereview/rule.json)。入口或门禁变化同步本文件。涉及角色工具、审批、环境拓扑或运行时契约时，逐项核对设计、实现、Hub 的 `.claude/agents/*.md` 与 `skills/**/SKILL.md`。

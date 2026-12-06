@@ -15,6 +15,9 @@ import { TaskProgress } from './task-progress.js';
 import { TurnPermissions } from './permissions.js';
 import { openModelTransport } from './model-transport.js';
 
+const launchMarker = /Spawning Claude Code(?: \(custom\)| process| native binary)?:/;
+const lineBoundary = /(?<=\n)|(?<=\r)(?!\n)/;
+
 const textDelta = z.object({
   type: z.literal('content_block_delta'),
   delta: z.object({ type: z.literal('text_delta'), text: z.string() }),
@@ -255,8 +258,8 @@ export class ClaudeCodeRunner implements AgentRunner {
             // The SDK joins argv verbatim. Its multiline prompt belongs to the launch
             // record, while a child error can follow that record in the same chunk.
             const record = chunk.replaceAll('--append-system-prompt ' + appendSystemPrompt, (arg, index: number) =>
-              /Spawning Claude Code(?: \(custom\)| process| native binary)?:[^\r\n]*$/.test(chunk.slice(0, index)) ? '' : arg);
-            const lines = record.replace(/^.*Spawning Claude Code(?: \(custom\)| process| native binary)?:[^\r\n]*(?:\r\n?|\n|$)/gm, '');
+              launchMarker.test(chunk.slice(0, index).split(lineBoundary).at(-1) ?? '') ? '' : arg);
+            const lines = record.split(lineBoundary).filter(line => !launchMarker.test(line)).join('');
             diagnostic = redact(diagnostic + lines).slice(-2000);
           },
           cwd: sandbox.workspaceRoot,

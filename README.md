@@ -78,7 +78,7 @@ For full installation steps, Docker Compose, secrets vault (`DETENT_SECRET_*`), 
 ## Quality Gates & E2E
 
 ```bash
-npm run check     # tsc --noEmit + knip dead-code scan + vitest run (also in .githooks/pre-commit)
+npm run check     # tsc --noEmit + knip + lint-guard + vitest run (also in .githooks/pre-commit)
 npm run e2e:up    # Start local GitLab + MySQL + JumpServer + K3s test stack
 npm run e2e       # Run real-stack SOP E2E scenarios
 npm run e2e:down  # Tear down test stack

@@ -187,21 +187,11 @@ Claude bridge 每轮通过 SDK 进程内 MCP 服务注册 Detent 工具。工具
 
 ## Webhook 队列
 
-Webhook 返回 `202` 表示可行动事件已幂等持久化。进程重启后由 Watchdog 重领到期工作。
+Webhook 返回 `202` 表示可行动事件已幂等持久化。进程重启后由 WebhookJournal 重领到期事件。
 
-## 质量门禁与 CI/CD（本地提交前检查 + OpenCodeReview + GitHub Actions / GitLab CI）
+## 质量门禁与 CI
 
-1. **本地提交前门禁（Pre-Commit Hook）**：
-   - 运行 `npm install` 时会自动执行 `prepare` 脚本启用 [`.githooks/pre-commit`](./.githooks/pre-commit)（也可手动执行 `git config core.hooksPath .githooks`）。
-   - 每次提交前自动运行 `npm run check`，串联执行 **TypeScript 类型检查 (`tsc --noEmit`) + 死代码与未用依赖检测 (`knip`) + 全部单元测试 (`vitest run`)**。
-2. **推送前代码质量与架构红线审查（OpenCodeReview）**：
-   - 仓库已内置 [`.opencodereview/rule.json`](./.opencodereview/rule.json)（开启 `merge_system_rule: true`，自动复用 OCR 内置的 TypeScript 代码质量、死代码、异步与安全规则，并叠加本项目的无状态 Pod 与 MySQL 纯增量架构红线）。
-   - 推送前可按 [`AGENTS.md`](./AGENTS.md) 规范直接运行本地原生 `ocr review --audience agent`（或 `npm run review`）审查所有变更。
-3. **GitHub Actions CI**：
-   - [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) 在每次向 `main` 分支推送或提交 Pull Request 时，于 Node.js 20 与 22 矩阵环境自动执行类型检查、死代码检测、单元测试、Workspaces 构建与 ESM 导出校验。
-   - 若在 GitHub 仓库 Variables 中开启 `OCR_REVIEW_ENABLED=true` 并在 Secrets 中配置 `OCR_LLM_AUTH_TOKEN`，还会自动执行 PR 级 `ocr review`。
-4. **GitLab CE v18.3.0 CI 兜底**：
-   - [`.gitlab-ci.yml`](./.gitlab-ci.yml) 在每次 Merge Request 与 `main` 分支推送时自动运行 `npm run check && npm run build`；若在 GitLab CI Variables 中配置了 `OCR_LLM_AUTH_TOKEN`，还会自动执行 MR 级 `ocr review`。
+安装依赖后，pre-commit 执行 `npm run check`。GitHub Actions（Node.js 22、24）和 GitLab CI 同时验证 MySQL 8、四个工作区的构建与 ESM 导出。开发中的审查使用宿主模型。合入前的审查时机、范围预览与命令见 [AGENTS.md](./AGENTS.md)。
 
 ---
 

@@ -2,7 +2,7 @@ import type { SubagentUpdate, TodoItem } from '../agent/runner.js';
 import { shellApprovalReason } from '../agent/shell-permissions.js';
 import type { ApprovalCardSpec, InteractionSpec, InteractionTicket } from '../extensions.js';
 import type { SessionStatus, ApprovalRequestRow, SessionWorktreeRow, SessionMergeRequestRow } from '../types.js';
-import { redactGitUrl, workspacePathFilter } from './redact.js';
+import { logError, redactGitUrl, workspacePathFilter } from './redact.js';
 
 export function neutralizeQuickActions(text: string) {
   return text.replace(/\r\n?/g, '\n').replace(/^([^\S\n]*)\/(?=[A-Za-z_])/gm, '$1\\/');
@@ -259,7 +259,7 @@ export class NoteStreamer {
     if (!this.timer)
       this.timer = setTimeout(() => {
         this.timer = undefined;
-        void this.write().catch(() => {}); // A failed update stays dirty for the final flush.
+        void this.write().catch(error => logError('note-stream', error, this.secrets));
       }, this.throttle);
   }
   private write() {

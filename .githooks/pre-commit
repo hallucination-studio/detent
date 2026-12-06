@@ -1,5 +1,5 @@
 #!/bin/sh
 set -e
 
-echo "[pre-commit] Running typecheck, dead-code scan (knip), and unit tests..."
+echo "[pre-commit] Running typecheck, knip, lint-guard, and unit tests..."
 npm run check

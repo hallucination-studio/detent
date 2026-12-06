@@ -118,7 +118,8 @@ export class EphemeralSandbox {
   private pending: Promise<unknown> = Promise.resolve();
   serialize<T>(operation: () => Promise<T>) {
     const next = this.pending.then(operation);
-    this.pending = next.catch(() => {});
+    // The queue waits for settlement. The caller receives the original result or rejection.
+    this.pending = Promise.allSettled([next]);
     return next;
   }
   local(s: TurnSandbox, cwd: string, args: string[], input = '') {

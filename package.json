@@ -8,7 +8,9 @@
     "typecheck": "tsc --noEmit",
     "deadcode": "knip",
     "test": "vitest run",
-    "check": "npm run typecheck && npm run deadcode && npm test",
+    "lint-guard": "node --import tsx scripts/lint-guard.ts",
+    "check": "npm run typecheck && npm run deadcode && npm run lint-guard && npm test",
+    "review:rules": "node --import tsx scripts/review-rules.ts",
     "review": "ocr review --audience agent",
     "prepare": "git config core.hooksPath .githooks || true",
     "start": "node packages/claude-code-bridge/dist/server.js",
@@ -25,6 +27,7 @@
     "@types/node": "^26.6.11",
     "knip": "^6.49.0",
     "mysql2": "^3.26.0",
+    "oxc-parser": "0.160.0",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

@@ -138,7 +138,8 @@ async function apiResponseText(response: Response, limit: number, snippet = fals
 }
 
 function redactApiField(key: string, value: unknown) {
-  if (/token|passw(?:or)?d|secret|(?:api|private|access)[_-]?key|custom_headers|credentials|authorization|^value$/i.test(key)) return '***';
+  if (key.toLowerCase() === 'value' || /token|passw(?:or)?d|secret|credentials|authorization|custom_headers/i.test(key) ||
+      /(?:api|private|access)[_-]?key/i.test(key)) return '***';
   if (typeof value === 'string' && /webhook/i.test(key) && /^https?:/i.test(value)) return '***';
   return value;
 }
@@ -255,7 +256,9 @@ export class GitLabClient {
     const raw = await apiResponseText(response, 1024 * 1024);
     if (!raw) return null;
     const scrub = (value: string) => redactGitUrl(value, this.secrets)
-      .replace(/https?:\/\/(?:hooks\.slack(?:-gov)?\.com\/services|[^/\s]+\/webhookb?2?|(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks)\/[^\s<>"']+/gi, '***');
+      .replace(/https?:\/\/hooks\.slack(?:-gov)?\.com\/services\/[^\s<>"']+/gi, '***')
+      .replace(/https?:\/\/(?:canary\.|ptb\.)?discord(?:app)?\.com\/api\/webhooks\/[^\s<>"']+/gi, '***')
+      .replace(/https?:\/\/[^/\s]+\/webhookb?2?\/[^\s<>"']+/gi, '***');
     const route = decodeURIComponent(resource.split('?')[0]);
     const integration = /\/(?:integrations|services)(?:[/.]|$)/i.test(route);
     if (!mime?.includes('json')) {

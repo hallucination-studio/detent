@@ -23,6 +23,17 @@ function requireLease(result: ResultSetHeader) {
   if (!result.affectedRows) throw new LeaseLostError();
 }
 
+function continuationIds(value: unknown): readonly number[] {
+  let ids = value;
+  if (typeof value === 'string') {
+    try { ids = JSON.parse(value); }
+    catch { return []; } // A decoded JSON string is also a possible legacy column value.
+  }
+  // A legacy null element marked an unbound input in this batch.
+  if (!Array.isArray(ids) || ids.includes(null)) return [];
+  return ids.filter(id => Number.isSafeInteger(id) && id > 0);
+}
+
 export type State = Partial<Pick<IssueSessionRow, 'status' | 'permissionMode' | 'approvalMode' | 'activeNoteId' | 'agentSessionId' | 'recoveryAttempts' | 'continuationSpeakerIds' | 'handedBack'>>;
 export type Message = Omit<SessionMessageRow, 'sessionId' | 'id' | 'createdAt'>;
 export type NewRow<T> = Omit<T, 'id' | 'createdAt' | 'updatedAt'>;
@@ -146,7 +157,7 @@ export interface DetentRepository {
   failRecovery(sessionId: string, owner: string | null): Promise<void>;
   listExpiredActiveSessions(limit?: number): Promise<IssueSessionRow[]>;
   listSessionsWithPendingInbox(limit?: number): Promise<IssueSessionRow[]>;
-  requestStop(id: string, owner: string): Promise<void>;
+  requestStop(id: string, owner: string, reason?: 'abort' | 'plan'): Promise<void>;
   stopRequested(id: string, owner: string): Promise<boolean>;
   getLatestApproval(id: string): Promise<ApprovalRequestRow | null>;
   getOrCreateSession(project: number, iid: number, title: string, sourceKey?: string): Promise<IssueSessionRow>;
@@ -249,8 +260,9 @@ export class MySqlDetentRepository implements DetentRepository {
       next_attempt_at=TIMESTAMPADD(SECOND,LEAST(300,POW(2,attempts)),NOW(3)),lease_until=NULL,lease_owner=NULL
       WHERE lease_owner=? AND lease_until>NOW(3)`, [ok, owner]);
   }
-  async requestStop(id: string, owner: string) {
-    await this.change('UPDATE issue_sessions SET stop_requested=TRUE WHERE id=? AND locked_by_pod=? AND lock_expires_at>NOW(3)', [
+  async requestStop(id: string, owner: string, reason: 'abort' | 'plan' = 'abort') {
+    await this.change('UPDATE issue_sessions SET stop_requested=TRUE,plan_stop_owner=? WHERE id=? AND locked_by_pod=? AND lock_expires_at>NOW(3)', [
+      reason === 'plan' ? owner : null,
       id,
       owner,
     ]);
@@ -272,7 +284,7 @@ export class MySqlDetentRepository implements DetentRepository {
       (row) =>
         Object.fromEntries(
           Object.entries(row).map(([k, v]) => [k.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()),
-            k === 'continuation_speaker_ids' && typeof v === 'string' ? JSON.parse(v) : v]),
+            k === 'continuation_speaker_ids' ? continuationIds(v) : v]),
         ) as T,
     );
   }
@@ -615,7 +627,7 @@ export class MySqlDetentRepository implements DetentRepository {
     await this.transaction(async (cx) => {
       await this.lockLease(cx, id, owner);
       await cx.query(
-        "UPDATE issue_sessions SET reset_at=NOW(3),continuation_speaker_ids=NULL,last_message_seq=0,agent_session_id=NULL,permission_mode='default',status='CODING' WHERE id=?",
+        "UPDATE issue_sessions SET reset_at=NOW(3),continuation_speaker_ids=JSON_ARRAY(),last_message_seq=0,agent_session_id=NULL,permission_mode='default',status='CODING' WHERE id=?",
         [id],
       );
       await cx.query("UPDATE session_inbox SET status='EXPIRED',claimed_by=NULL WHERE session_id=? AND status IN ('PENDING','CLAIMED')", [id]);

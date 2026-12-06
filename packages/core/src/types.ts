@@ -71,7 +71,7 @@ export interface IssueSessionRow {
   issueTitle: string;
   sourceKey: string | null;
   resetAt?: Date | null;
-  continuationSpeakerIds?: (number | null)[] | null;
+  continuationSpeakerIds: readonly number[];
   handedBack?: boolean;
   agentSessionId: string | null;
   lastMessageSeq: number;
@@ -79,6 +79,7 @@ export interface IssueSessionRow {
   permissionMode: PermissionMode;
   approvalMode?: ApprovalMode;
   activeNoteId: number | null;
+  planStopOwner?: string | null;
   lockedByPod: string | null;
   lockExpiresAt: Date | null;
   createdAt: Date;

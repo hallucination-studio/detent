@@ -57,8 +57,10 @@ const emoji = (id: number) => ({
 });
 async function mockGitLab(root: string) {
   const notes: string[] = [];
+  const projects = await bareProjects(root);
   return {
-    ...(await bareProjects(root)),
+    ...projects,
+    getProject: async (id: string | number) => ({ ...await projects.getProject(id), web_url: 'https://git/org/project' + id }),
     notes,
     isBotUser: (id?: number) => id === 99,
     getBotIdentity: () => ({ id: 99, username: 'bot', name: 'Bot' }),
@@ -118,6 +120,9 @@ it('auto-allows local development, resumes an extension approval and a user ques
           await log('coding');
         } else expect(await readFile(edited, 'utf8')).toBe('in progress');
         if (dirs.length < 4) {
+          t.appendText?.('已核对两个仓库。');
+          t.appendText?.('保留本轮依据。');
+          t.progress({ id: 'check', name: 'Read', input: 'README.md', result: 'ok' });
           const permission = await t.gate.canUseTool('Bash', { command: 'npm run build' });
           expect(permission.behavior).toBe('allow');
           if (dirs.length === 2) await t.gate.invokeExtension('mcp__detent__release', {});
@@ -139,6 +144,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
             description: i === 0 ? 'See org/project1#420\n\n来源工单：#42' : 'See org/project1#42',
           };
           const mr = await t.gate.invokeExtension('mcp__detent__detent_create_mr', mrInput);
+          expect(mr).toMatchObject({ linkedHubIssue: 'https://git/org/project1/-/issues/42' });
           t.progress({ id: String(i), name: 'detent_create_mr', input: JSON.stringify(mrInput), result: JSON.stringify(mr) });
         }
         await log('done');
@@ -202,6 +208,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
     await repo.releaseSessionLease(s.id, 'planning-worker');
     await route.drain();
     expect(await repo.getLatestPendingApproval(s.id)).toMatchObject({ approvalType: 'TOOL_USE' });
+    expect(gitlab.notes.some(body => body.startsWith('📋 已提交操作审批，请在下方的审批卡中点 👍 放行或 👎 拒绝。\n\n已核对两个仓库。保留本轮依据。\n\n<details><summary>🔍'))).toBe(true);
     expect(runner.run.mock.calls[1][0].prompt).toBe('实施方案已获批准，请按方案开始实施。');
     expect(await readdir(config.ephemeralRoot)).toEqual([]);
     await send(note('请调整命令'));
@@ -212,6 +219,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
     await send(note('/approve'));
     await route.drain();
     expect(await repo.getLatestPendingApproval(s.id)).toMatchObject({ approvalType: 'ASK_USER' });
+    expect(gitlab.notes.some(body => body.startsWith('💬 需要你的确认，请查看下方问题并直接回复。\n\n已核对两个仓库。保留本轮依据。\n\n<details><summary>🔍'))).toBe(true);
     expect(await readdir(config.ephemeralRoot)).toEqual([]);
     route = pod('C');
     await send(note('main'));
@@ -229,7 +237,8 @@ it('auto-allows local development, resumes an extension approval and a user ques
     expect(new Set(dirs).size).toBe(4);
     expect(await repo.listSessionMergeRequests(s.id)).toHaveLength(2);
     expect(gitlab.createMergeRequest.mock.calls.map(([, input]) => input.description)).toEqual([
-      'See org/project1#420\n\n来源工单：org/project1#42\n\n<!-- detent-issue:org/project1#42 -->', 'See org/project1#42\n\n<!-- detent-issue:org/project1#42 -->',
+      'See org/project1#420\n\n来源工单：https://git/org/project1/-/issues/42\n\n<!-- detent-issue:org/project1#42 -->',
+      'See org/project1#42\n\n来源工单：https://git/org/project1/-/issues/42\n\n<!-- detent-issue:org/project1#42 -->',
     ]);
     for (const [, input] of gitlab.createMergeRequest.mock.calls) expect(input.assignee_ids).toEqual([99]);
     runner.run.mockResolvedValueOnce('完成');
@@ -248,6 +257,50 @@ it('auto-allows local development, resumes an extension approval and a user ques
     await rm(root, { recursive: true, force: true });
   }
 }, 30000);
+
+it.each([
+  ['  /plan\n设计新接口  ', 7, 'plan', '设计新接口'],
+  ['/plan 修复接口', 7, 'plan', '修复接口'],
+  ['/plan', 7, 'plan', ''],
+  ['/planner', 7, 'default', '/planner'],
+  ['/plan 私有需求', 8, 'default', '/plan 私有需求'],
+] as const)('routes an opening description %j from user %i', async (description, id, mode, task) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-open-plan-'));
+  try {
+    const repo = new InMemoryDetentRepository();
+    const run = vi.fn(async (turn: TurnInput) => {
+      expect(turn.session).toMatchObject({ permissionMode: mode, status: mode === 'plan' ? 'PLANNING' : 'CODING' });
+      expect(turn.prompt.trimEnd()).toBe([issue.title, task].filter(Boolean).join('\n'));
+      return '实施方案正文';
+    });
+    const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: root }), repo, await mockGitLab(root), { run });
+    await pod.handleIssueOpened({ ...opened, user: { ...actor, id }, object_attributes: { ...issue, description } });
+    expect(run).toHaveBeenCalledOnce();
+    expect((await repo.getSessionByIssue(1, issue.iid))?.status).toBe(mode === 'plan' ? 'WAITING_PLAN' : 'IDLE');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+it.each([['/plan', true], ['/plan', false], ['/abort', true]] as const)(
+  'closes the interrupted progress note for %s (same pod %s)', async (command, local) => {
+    const root = await mkdtemp(path.join(tmpdir(), 'detent-stop-note-'));
+    try {
+      const repo = new InMemoryDetentRepository();
+      const gitlab = await mockGitLab(root);
+      const config = { ...loadConfig({ EPHEMERAL_ROOT: root }), leaseTtlSeconds: 2 };
+      const run = vi.fn(async ({ controller, session }: TurnInput) => {
+        if (session.permissionMode === 'plan') return '拟定的实施方案';
+        await new Promise<void>(resolve => controller.signal.addEventListener('abort', () => resolve(), { once: true }));
+        controller.signal.throwIfAborted();
+        return '';
+      });
+      const pod = new SessionOrchestrator(config, repo, gitlab, { run });
+      const running = pod.handleIssueOpened(opened);
+      await vi.waitFor(() => expect(run).toHaveBeenCalledOnce());
+      const other = local ? pod : new SessionOrchestrator({ ...config, podId: 'other' }, repo, gitlab, { run });
+      await Promise.all([dispatchWebhook(other, note(command)), running]);
+      expect(gitlab.notes[0]).toBe(command === '/plan' ? '> 📋 已切换至方案阶段，正在下方拟定实施方案。' : '本轮已中止。');
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
 
 it('revises plans, ignores superseded cards, resets transcript context and reports status', async () => {
   const root = await mkdtemp(path.join(tmpdir(), 'detent-revision-'));
@@ -612,6 +665,12 @@ it('publishes readonly results directly and includes extension status before app
     expect(gitlab.notes.at(-1)).toContain('Inspection complete');
     await dispatchWebhook(app, note('/status'));
     expect(gitlab.notes.at(-1)).toBe('💤 **待命** · 直接回复即可继续\n\nReview for #42');
+    await repo.createSessionWatches([{ sessionId: s.id, groupId: null, waitMode: 'any', watchKind: 'merge_request',
+      targetProjectId: 2, resourceIid: 1, refName: null, targetStates: ['merged'], reason: '等待评审',
+      nextCheckAt: new Date(), expiresAt: new Date(Date.now() + 60000) }]);
+    await dispatchWebhook(app, note('/status'));
+    expect(gitlab.notes.at(-1)?.split('\n')[0]).toBe('⏳ **等待外部条件** · 正在监听关联资源，条件达成后自动继续');
+    expect(gitlab.notes.at(-1)).toContain('等待评审');
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -761,7 +820,11 @@ it('changes Issue approval mode only for an authorized Hub actor and keeps the p
       await dispatchWebhook(pod, note('@bot /mode ' + mode, { ...actor, id, username }));
       expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_TOOL', approvalMode: expected });
     }
-    expect(gitlab.notes.at(-1)).toContain('turbo');
+    for (const [mode, boundary] of Object.entries({
+      ask: '所有受控操作与本地命令均需人工在审批卡确认。',
+      auto: '本地沙箱与候选分支操作自动放行，非生产受控写按规则或风控评估，生产变更需人工审批。',
+      turbo: '非生产受控写通过硬门禁后自动记账执行，生产环境与人工门禁仍需人工审批。',
+    })) expect(gitlab.notes).toContain('本会话的外部操作审批模式已切换为 `' + mode + '`。' + boundary);
     expect((await repo.getLatestPendingApproval(session.id))?.id).toBe(card.id);
     expect(run).not.toHaveBeenCalled();
   } finally { await rm(root, { recursive: true, force: true }); }

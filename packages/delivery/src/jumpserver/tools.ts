@@ -29,7 +29,7 @@ const text = (max: number) => z.string().trim().min(1).max(max);
 const assets = (max: number) => z.array(z.string().trim().min(1)).min(1).max(max);
 const id = z.number().int().positive();
 const releaseRef = z.object({ project: id, commit_sha: z.string().regex(/^[a-f0-9]{40}$/), tag: text(128) });
-export function matchesRollout(source: string | null, environment: unknown, release: unknown) {
+export function matchesRollout(source: string | null, environment: unknown, release: unknown): environment is string {
   const parsed = releaseRef.safeParse(release);
   if (!parsed.success || typeof environment !== 'string') return false;
   const key = parseRolloutSourceKey(source);

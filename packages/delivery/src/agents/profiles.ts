@@ -250,6 +250,8 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         return toolName === 'jms_job' && !!await jobs?.validJobTargets?.(toolInput);
       },
       async requiresHumanApproval(approval) {
+        if ((selected.name === 'env-ops' || selected.name === 'env-rollout') &&
+            ['detent_reply_mr_discussion', 'detent_update_mr'].includes(approval.toolName)) return true;
         if (approval.toolName === 'detent_create_release' || (approval.toolName === 'detent_close_issue' && selected.closePolicy === 'approve')) return true;
         const name = approval.toolInput?.environment;
         const env = environmentConfig(environments, name);

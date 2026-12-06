@@ -50,14 +50,14 @@ export function formatUserError(error: unknown, secrets?: readonly string[]) {
   return renderNote('⚠️ 本轮执行失败：' + (detail || '未知错误') + '\n\n' + hint);
 }
 
-export function renderStatus(status: SessionStatus, pending?: ApprovalRequestRow | null) {
+export function renderStatus(status: SessionStatus, pending?: ApprovalRequestRow | null, hasPendingWatches = false) {
   const badges: Record<SessionStatus, string> = {
     PLANNING: '🔄 **规划中** · 正在分析需求并拟定方案',
     WAITING_PLAN: '⏸️ **等待方案确认** · 请在方案卡点 👍 批准，或直接回复修改意见',
     CODING: '⚙️ **执行中** · 正在按已批准方案实施',
     WAITING_TOOL: pending?.approvalType === 'ASK_USER' ? '💬 **等待你的确认** · 请直接回复确认内容'
       : '⏸️ **等待操作审批** · 请在上方审批卡点 👍 放行或 👎 拒绝',
-    IDLE: '💤 **待命** · 直接回复即可继续',
+    IDLE: hasPendingWatches ? '⏳ **等待外部条件** · 正在监听关联资源，条件达成后自动继续' : '💤 **待命** · 直接回复即可继续',
     DONE: '✅ **已完成**',
     FAILED: '⚠️ **执行失败** · 可补充说明重试，或发 `/reset` 重置',
   };
@@ -277,18 +277,18 @@ export class NoteStreamer {
       });
     return this.pending;
   }
-  async flush(heading?: string) {
+  async flush(heading?: string, { keepDraft = false } = {}) {
     clearTimeout(this.timer);
     this.timer = undefined;
     if (heading !== undefined) {
       this.heading = heading;
-      this.draft = '';
+      if (!keepDraft) this.draft = '';
       this.revision++;
     }
     return this.write();
   }
-  finish(heading?: string) {
+  finish(heading?: string, options?: { keepDraft?: boolean }) {
     this.finished = true;
-    return this.flush(heading);
+    return this.flush(heading, options);
   }
 }

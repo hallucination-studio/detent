@@ -101,7 +101,7 @@ class Audit {
 }
 
 
-function podHandle(env: Record<string, string>, audit: Audit, signal: AbortSignal, image: string): Pod {
+function podHandle(env: Record<string, string>, audit: Audit, signal: AbortSignal, image: string, groupPath: string): Pod {
   let active: ReturnType<typeof startCasePod> | undefined;
   const tail: string[] = [];
   const handle: Pod = {
@@ -114,7 +114,7 @@ function podHandle(env: Record<string, string>, audit: Audit, signal: AbortSigna
       assert.ok(!active);
       const sandbox = '/tmp/detent-sandboxes';
       audit.sandbox(sandbox);
-      active = startCasePod(image, { ...env, POD_ID: id, EPHEMERAL_ROOT: sandbox });
+      active = startCasePod(image, { ...env, POD_ID: id, EPHEMERAL_ROOT: sandbox }, groupPath);
       const { child } = active;
       tail.length = 0;
       for (const [stream, name] of [[child.stdout, 'stdout'], [child.stderr, 'stderr']] as const) {
@@ -162,7 +162,7 @@ async function seed(gl: ReturnType<typeof liveGitLab>, id: number, name: string)
   })));
 }
 
-async function runCase(test: TestCase, signal: AbortSignal) {
+async function runCase(test: TestCase, signal: AbortSignal, image: string) {
   const promote = test.suite === 'promotion';
   if (promote) await run('ocr', ['--version'], { timeout: 10000, signal });
   const stack = loadStackState();
@@ -212,7 +212,6 @@ async function runCase(test: TestCase, signal: AbortSignal) {
     cleanup.push(reservation.close);
     const port = reservation.port;
     const publicUrl = gl.detentPublicUrl(port);
-    const image = 'detent-blackbox:' + gl.groupPath;
     const lifecycle = test.id === 'L1';
     const bootstrapEnv: Record<string, string> = {
       GITLAB_BASE_URL: stack.gitlabUrl, GITLAB_ADMIN_TOKEN: stack.gitlabAdminToken, GITLAB_TOKEN: botToken, GITLAB_WEBHOOK_SECRET: hookSecret,
@@ -221,8 +220,6 @@ async function runCase(test: TestCase, signal: AbortSignal) {
     };
     const envFile = join(tmp, '.env');
     const common = { cwd: root, timeout: 240000, signal };
-    await buildCaseImage(image, signal);
-    cleanup.push(() => run('docker', ['image', 'rm', image], { timeout: 45000 }));
     const bootstrap = async (initial = false) => {
       if (lifecycle) {
         // Seed a previous template edition on the initial installation. The upgrade
@@ -325,7 +322,7 @@ async function runCase(test: TestCase, signal: AbortSignal) {
       ...(test.id === 'R4' && { WATCHDOG_INTERVAL_MS: '15000' }),
     };
     await reservation.close();
-    pod = podHandle(env, audit, signal, image);
+    pod = podHandle(env, audit, signal, image, gl.groupPath);
     try { await pod.start(test.id === 'R3' ? 'pod-a' : 'pod-' + hub); }
     catch (e) {
       throw Error('Pod startup failed (WATCHDOG_INTERVAL_MS=' + env.WATCHDOG_INTERVAL_MS + '): ' + errorText(e), { cause: e });
@@ -393,12 +390,17 @@ async function main() {
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
   const failures: string[] = [];
+  const image = 'detent-blackbox:run-' + randomBytes(16).toString('hex');
+  let built = false;
   try {
+    await buildCaseImage(image, stop.signal);
+    built = true;
+    console.log('Built shared case image ' + image);
     const queue = selected.values();
     const worker = async () => {
       for (const test of queue) {
         if (stop.signal.aborted) return;
-        try { await runCase(test, stop.signal); console.log('PASS ' + test.id); }
+        try { await runCase(test, stop.signal, image); console.log('PASS ' + test.id); }
         catch (e) {
           if (e instanceof UnconfirmedCaseShutdown) stop.abort(e);
           failures.push(test.id);
@@ -408,7 +410,11 @@ async function main() {
     };
     await Promise.all(Array.from({ length: Math.min(concurrency, selected.length) }, worker));
     stop.signal.throwIfAborted();
-  } finally { process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt); }
+  } finally {
+    process.off('SIGINT', interrupt);
+    process.off('SIGTERM', interrupt);
+    if (built) await run('docker', ['image', 'rm', image], { timeout: 45000 });
+  }
   if (failures.length) throw Error('Failed cases: ' + failures.join(', '));
 }
 main().catch(e => { console.error(e.message); process.exitCode = 1; });

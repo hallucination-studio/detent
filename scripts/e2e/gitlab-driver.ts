@@ -154,12 +154,15 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
         actions: files.map(file => ({ action: 'create', ...file })),
       });
     },
-    async upsertFile(id: number, path: string, content: string, message: string, branch = 'main', startBranch?: string, actor?: Actor) {
+    async upsertFile(id: number, path: string, content: string, message: string,
+      ref: string | { branch?: string; executeFilemode?: boolean } = 'main', startBranch?: string, actor?: Actor) {
+      const { branch = 'main', executeFilemode } = typeof ref === 'string' ? { branch: ref } : ref;
       const url = file(id, path);
       await ready(branchPath(id, startBranch ?? branch), actor);
-      const existing = await api.lookup<{ content: string }>(url + '?ref=' + encodeURIComponent(startBranch ?? branch));
-      if (!startBranch && existing && Buffer.from(existing.content, 'base64').toString('utf8') === content) return;
-      await ready(url, actor, existing ? 'PUT' : 'POST', { branch, start_branch: startBranch, content, commit_message: message });
+      const existing = await api.lookup<{ content: string; execute_filemode: boolean }>(url + '?ref=' + encodeURIComponent(startBranch ?? branch));
+      if (!startBranch && existing && (executeFilemode === undefined || executeFilemode === existing.execute_filemode) &&
+          Buffer.from(existing.content, 'base64').toString('utf8') === content) return;
+      await ready(url, actor, existing ? 'PUT' : 'POST', { branch, start_branch: startBranch, content, commit_message: message, execute_filemode: executeFilemode });
     },
     async getFile(id: number, path: string, ref = 'main') {
       return (await fileBytes(id, path, ref)).toString('utf8');

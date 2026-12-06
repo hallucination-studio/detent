@@ -105,6 +105,7 @@ async function migrate(pool: PoolConnection) {
     ['issue_sessions', 'approval_mode', "VARCHAR(16) NOT NULL DEFAULT 'auto'"],
     ['issue_sessions', 'recovery_attempts', 'INT NOT NULL DEFAULT 0'],
     ['issue_sessions', 'continuation_speaker_ids', 'JSON'],
+    ['issue_sessions', 'plan_stop_owner', 'VARCHAR(192)'],
     ['issue_sessions', 'handed_back', 'BOOLEAN NOT NULL DEFAULT FALSE'],
     ['issue_sessions', 'reset_at', 'DATETIME(3)'],
     ['issue_sessions', 'source_key', 'VARCHAR(255), ADD INDEX(source_key)'],

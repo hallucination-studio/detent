@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
 import { escapeTableCell } from '../gitlab/note-streamer.js';
-import { defineExtensionTool, type ExtensionToolContext } from '../extensions.js';
+import { defineSandboxTool, defineExtensionTool, type ExtensionToolContext } from '../extensions.js';
 import type { EphemeralSandbox, TurnSandbox } from './ephemeral-sandbox.js';
 
 const project = z.number().int().positive();
@@ -17,12 +17,14 @@ function nextStation(input: Relay, ctx: ExtensionToolContext) {
   throw Error('只能按当前发布链路的仓库、提交和下一环境派单');
 }
 
-export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox) {
+export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | undefined) {
   const containsReleaseTag = async ({ project, tag, commit_sha }: Relay) =>
     (await host.gitlab.getTag?.(project, tag))?.commit.id === commit_sha;
   const tagMismatch = '请填写定版 Tag 所在的源项目及该 Tag 的完整提交 SHA。';
+  const stationAcceptance = async (ctx: ExtensionToolContext) =>
+    await ctx.canCloseIssue?.({ session: ctx.session, repo: host.repo }) ?? { ok: false as const, reason: '上一环境的交付验收记录不可用' };
   return [
-    defineExtensionTool({
+    defineSandboxTool(sandbox, {
       name: 'detent_sync_branch', policy: 'write', description: '从项目受保护的默认分支回流至配置的开发分支；main_sha 为默认分支 SHA，develop_sha 为开发分支 SHA。',
       schema: { project, main_sha: commit, develop_sha: commit },
       async guard(input, ctx) {
@@ -31,7 +33,7 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox) {
           return { ok: false, reason: '回流仅允许已登记的目标项目和 branch-sync 工单' };
         return { ok: true };
       },
-      execute: (input, { signal }) => host.serialize(async () => {
+      execute: (input, { signal }, sandbox) => host.serialize(async () => {
         await host.requireProjectRead(input.project);
         const target = await host.gitlab.getProject(input.project);
         const base = target.default_branch, development = host.config.developmentBranch;
@@ -70,6 +72,10 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox) {
         const speakers = ctx.speakerIds?.() ?? [];
         if (speakers.length !== 1 || !speakers[0]) return { ok: false, reason: '派单需要一位可核验的发起人，请由交付负责人单独确认。' };
         if (!await containsReleaseTag(input)) return { ok: false, reason: tagMismatch };
+        if (ctx.profileName !== 'release') {
+          const accepted = await stationAcceptance(ctx);
+          if (!accepted.ok) return accepted;
+        }
         return { ok: true, policy: input.environment === 'prod' ? 'manual' : undefined };
       },
       async describeApproval(input) {
@@ -91,8 +97,8 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox) {
           if (latest?.sha !== input.commit_sha || latest.ref !== input.tag || latest.status !== 'success')
             throw Error('等待当前 Tag 的产物流水线成功后再派发部署工单');
         } else {
-          const accepted = await ctx.canCloseIssue?.({ session: ctx.session, repo });
-          if (!accepted?.ok) throw Error(accepted?.reason ?? '上一环境的交付验收记录不可用');
+          const accepted = await stationAcceptance(ctx);
+          if (!accepted.ok) throw Error(accepted.reason);
         }
         const key = encodeRolloutSourceKey({ project: input.project, root, sha: input.commit_sha, tagHash: sourceHash(input.tag), environment: input.environment });
         const marker = sourceHash(key);

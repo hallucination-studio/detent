@@ -122,6 +122,8 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
               configMr.mergeCommitSha !== deployment.commitSha || input.commit_sha !== deployment.commitSha ||
               input.target_project_id !== configMr.targetProjectId || input.mr_iid !== configMr.mrIid)
             return { ok: false, reason: '作业验收记录与当前发布版本、环境或配置 MR 不一致' };
+          if (!deployment.finishedAt || !await tracker.hasDeploymentInspection?.(session.id, input.environment, deployment.finishedAt, deployment.targetAssets))
+            return { ok: false, reason: '请先对当前环境的全部部署目标资产完成部署后只读巡检，再派发下一站或关闭工单。' };
         }
         return { ok: true };
       },

@@ -27,6 +27,25 @@ describe.runIf(process.env.DETENT_TEST_MYSQL === '1')('MySQL 8 delivery ledger',
     expect(rows[0].finished_at.getTime()).toBeGreaterThanOrEqual(started.getTime());
   });
 
+  it('requires one post-deployment inspection covering every target in the current station', async () => {
+    const { id } = await core.getOrCreateSession(randomInt(1, 2 ** 30), 1, 'Deploy');
+    const other = await core.getOrCreateSession(randomInt(1, 2 ** 30), 2, 'Other');
+    const finished = new Date(Date.now() - 2000);
+    const assets = ['host-a', 'host-b'];
+    const accepted = () => ledger.hasDeploymentInspection(id, 'pre', finished, assets);
+    await ledger.recordInspection(other.id, 'pre', assets, finished);
+    await ledger.recordInspection(id, 'dev', assets, finished);
+    await ledger.recordInspection(id, 'pre', assets, new Date(finished.getTime() - 1));
+    await ledger.recordInspection(id, 'pre', [assets[0]], finished);
+    await ledger.recordInspection(id, 'pre', [assets[1]], finished);
+    expect(await accepted()).toBe(false);
+    await ledger.recordInspection(id, undefined, [...assets, 'host-c'], finished);
+    expect(await accepted()).toBe(true);
+    expect(await ledger.hasDeploymentInspection(id, 'pre', finished, [])).toBe(false);
+    await ledger.recordInspection(id, 'pre', assets, new Date(finished.getTime() + 1));
+    expect(await ledger.hasDeploymentInspection(id, 'pre', new Date(finished.getTime() + 1), assets)).toBe(true);
+  });
+
   it('reserves each approved operation once, rotates due jobs, and preserves an unacknowledged terminal callback', async () => {
     const { id } = await core.getOrCreateSession(randomInt(1, 2 ** 30), 1, 'Release');
     const owner = randomUUID();

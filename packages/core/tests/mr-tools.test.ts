@@ -1,3 +1,4 @@
+import { PermissionGate } from '../src/agent/permission-gate.js';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -12,6 +13,34 @@ function register(repo: Awaited<ReturnType<typeof setup>>['repo'], sessionId: st
     mrIid: mr.iid, mrTitle: mr.title, mrWebUrl: mr.web_url, sourceBranch: mr.source_branch, targetBranch: mr.target_branch,
     mrState: mr.state, latestPipelineId: null, latestPipelineStatus: null });
 }
+
+it.each(['auto', 'turbo'] as const)('charges one workspace write per registered open MR edit in %s', async mode => {
+  const { root, config, repo, gitlab, mr } = await setup();
+  const session = await repo.getOrCreateSession(1, 2, 'Review');
+  const host = new EphemeralSandbox(config, repo, gitlab);
+  const tools = createMrTools(host, { workspaceRoot: root, rootDir: root, agentHome: root }, session.id);
+  const gate = new PermissionGate({ config: { ...config, autoWriteLimit: 2 }, repo, session, gitlab, workspaceRoot: root,
+    extensionTools: tools, controller: new AbortController(), checkpoint: vi.fn(), speakerAuthorized: true });
+  session.approvalMode = mode;
+  const target = { project: mr.target_project_id, mr_iid: mr.iid };
+  const args = { ...target, discussion_id: 'thread-a', body: '已修复' };
+  const reply = 'mcp__detent__detent_reply_mr_discussion';
+  await expect(gate.invokeExtension(reply, args)).rejects.toThrow('登记');
+  await register(repo, session.id, mr);
+  mr.target_branch = 'prod';
+  expect(await gate.preflight(reply, args)).toBe('manual');
+  mr.target_branch = 'main';
+  await gate.invokeExtension(reply, args);
+  expect(gitlab.createMergeRequestDiscussionNote).toHaveBeenCalledWith(target.project, mr.iid, 'thread-a', '已修复');
+  gitlab.updateMergeRequest.mockResolvedValue({ iid: mr.iid, title: '已核验' });
+  await gate.invokeExtension('mcp__detent__detent_update_mr', { ...target, title: '已核验' });
+  expect(gitlab.updateMergeRequest).toHaveBeenCalledOnce();
+  expect(await repo.getLatestApproval(session.id)).toBeNull();
+  expect(await gate.preflight(reply, args)).toBe('manual');
+  mr.state = 'closed';
+  await expect(gate.invokeExtension(reply, args)).rejects.toThrow('开放');
+  expect(gitlab.createMergeRequestDiscussionNote).toHaveBeenCalledTimes(1);
+});
 
 it('reviews the fork head against its actual merge base using all three rule layers', async () => {
   const { root, gitlab, mr, repo, config } = await setup();

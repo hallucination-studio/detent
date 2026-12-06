@@ -52,6 +52,15 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const message = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (Array.isArray(message.messages)) {
+        for (const turn of message.messages) {
+          if (!Array.isArray(turn?.content)) continue;
+          // Empty sibling text blocks can accompany tool results in resumed CLI messages.
+          const blocks = turn.content.filter((block: { type?: string; text?: string } | null) =>
+            block?.type !== 'text' || block.text !== '');
+          if (blocks.length) turn.content = blocks;
+        }
+      }
       if (Array.isArray(message.tools)) {
         message.tools = message.tools.filter((tool: { name?: string } | null) => {
           const name = tool?.name ?? '';
@@ -86,6 +95,12 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
     }
     const upstream = send(base.href.replace(/\/$/, '') + path, { method: 'POST', headers }, async response => {
       const status = response.statusCode ?? 502;
+      if (path.split('?', 1)[0] === '/v1/messages/count_tokens' && [400, 404, 405, 501].includes(status)) {
+        response.destroy();
+        const input_tokens = Math.max(1, Math.ceil(Buffer.byteLength(body) / 3));
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ input_tokens }));
+        return;
+      }
       if (status >= 300) {
         if (status === 429 || status === 503) {
           const retry = response.headers['retry-after'];
@@ -109,6 +124,9 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
   await once(server, 'listening');
   return {
     url: 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
+    // Compatible Messages gateways accept the current tool list at the top level.
+    // Let the SDK assemble it instead of inserting beta tool changes into resumed turns.
+    sdkEnv: base.hostname === 'api.anthropic.com' ? {} : { CLAUDE_CODE_MODEL_CAPABILITIES: '-mid_conv_tool_change' },
     close: () => { server.close(); server.closeAllConnections(); },
   };
 }

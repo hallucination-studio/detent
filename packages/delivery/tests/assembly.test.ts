@@ -1,6 +1,6 @@
 import { expect, it, vi } from 'vitest';
 import { NotifyHub } from '@detent/notify';
-import { createDetentApp, defineExtensionTool, GitLabClient, loadConfig, SessionOrchestrator, type DetentExtensions } from '@detent/core';
+import { createDetentApp, defineExtensionTool, encodeRolloutSourceKey, GitLabClient, loadConfig, SessionOrchestrator, sourceHash, type DetentExtensions } from '@detent/core';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { hubUsers } from './delivery-fixture.js';
 import { createDeliveryApp, HttpJumpServerClient, loadDeliveryConfig, type JumpServerClient } from '../src/index.js';
@@ -216,6 +216,42 @@ it('requires the latest execution to succeed and preserves the caller’s close 
     expect(listSessionExecutions).toHaveBeenLastCalledWith(session.id);
     canCloseIssue.mockResolvedValue({ ok: false, reason: 'verification incomplete' });
     expect(await check()).toEqual({ ok: false, reason: 'verification incomplete' });
+  } finally {
+    await app.close();
+  }
+});
+
+it('requires a successful deployment and matching inspection before closing a rollout', async () => {
+  const repo = new InMemoryDetentRepository();
+  const session = await repo.getOrCreateSession(1, 42, 'Deploy');
+  const sha = 'a'.repeat(40), configSha = 'b'.repeat(40);
+  session.sourceKey = encodeRolloutSourceKey({ project: 2, root: session.id, sha, tagHash: sourceHash('v1'), environment: 'pre' });
+  const mr = await repo.upsertMergeRequest({ sessionId: session.id, targetProjectId: 3, targetProjectPath: 'org/config',
+    mrIid: 4, mrTitle: 'Deploy', mrWebUrl: '', worktreeId: null, sourceBranch: 'feature', targetBranch: 'main',
+    mrState: 'merged', mergeCommitSha: configSha, latestPipelineId: null, latestPipelineStatus: null });
+  const card = await repo.createApprovalRequest(session.id, 'TOOL_USE', 'jms_job', { environment: 'pre',
+    release: { project: 2, commit_sha: sha, tag: 'v1' }, target_project_id: 3, mr_iid: 4, commit_sha: configSha });
+  await repo.decideFixtureApproval(card, 'APPROVED', 'sre');
+  const finishedAt = new Date();
+  const deployment = { status: 'SUCCESS', approvalId: card.id, mrId: mr.id, commitSha: configSha, targetAssets: ['a', 'b'], finishedAt };
+  const listSessionExecutions = vi.fn().mockResolvedValue([{ ...deployment, finishedAt: null }]);
+  const hasDeploymentInspection = vi.fn().mockResolvedValue(false);
+  const app = createDeliveryApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), {
+    executionTracker: { recordExecution: vi.fn(), hasSessionJob: vi.fn(), listSessionExecutions, hasDeploymentInspection },
+    resolveTurnProfile: () => ({ closePolicy: 'auto' }),
+  });
+  try {
+    const extensions = vi.mocked(createDetentApp).mock.lastCall![1]!;
+    const profile = await extensions.resolveTurnProfile!({ session, repo, gitlab: { getIssue: vi.fn(), hasApprovalPermission: vi.fn() } });
+    const check = () => profile.canCloseIssue!({ session, repo });
+    const denied = { ok: false, reason: expect.stringContaining('部署后只读巡检') };
+    expect(await check()).toEqual(denied);
+    expect(hasDeploymentInspection).not.toHaveBeenCalled();
+    listSessionExecutions.mockResolvedValue([deployment]);
+    expect(await check()).toEqual(denied);
+    expect(hasDeploymentInspection).toHaveBeenCalledWith(session.id, 'pre', finishedAt, deployment.targetAssets);
+    hasDeploymentInspection.mockResolvedValue(true);
+    expect(await check()).toEqual({ ok: true });
   } finally {
     await app.close();
   }

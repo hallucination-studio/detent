@@ -52,6 +52,22 @@ describe.runIf(process.env.DETENT_TEST_MYSQL === '1')('MySQL 8 session recovery'
     await writer.releaseSessionLease(id, 'third');
   });
 
+  it('binds a plan interruption to the active lease and preserves ordinary aborts', async () => {
+    const { id } = await writer.getOrCreateSession(project, 41, 'Plan interruption');
+    await writer.acquireSessionLease(id, 'coding', 60);
+    await successor.requestStop(id, 'coding', 'plan');
+    expect(await writer.stopRequested(id, 'coding')).toBe(true);
+    expect((await writer.getSession(id))?.planStopOwner).toBe('coding');
+    await writer.releaseSessionLease(id, 'coding');
+    await successor.acquireSessionLease(id, 'next', 60);
+    await writer.requestStop(id, 'coding', 'plan');
+    expect(await successor.stopRequested(id, 'next')).toBe(false);
+    await writer.requestStop(id, 'next');
+    expect(await successor.stopRequested(id, 'next')).toBe(true);
+    expect((await successor.getSession(id))?.planStopOwner).toBeNull();
+    await successor.releaseSessionLease(id, 'next');
+  });
+
   it('archives an externally merged tree at lease release after its last checkpoint', async () => {
     const { id } = await writer.getOrCreateSession(project, 4, 'Two working branches');
     await writer.acquireSessionLease(id, 'editor', 60);

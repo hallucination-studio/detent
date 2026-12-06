@@ -36,7 +36,7 @@ export async function buildCaseImage(image: string, signal: AbortSignal) {
 }
 
 // The container PID namespace covers Git, shell, SSH, OCR and SDK helpers even when they create process groups.
-export function startCasePod(image: string, env: Record<string, string>) {
+export function startCasePod(image: string, env: Record<string, string>, groupPath?: string) {
   const name = 'detent-case-' + randomUUID();
   // Hide the installed CLI and its bundled native binary inside this disposable Pod.
   // A review request then fails before starting OCR or contacting its provider.
@@ -47,6 +47,7 @@ export function startCasePod(image: string, env: Record<string, string>) {
   const child = spawn('docker', ['run', '--init', '--name', name, '--network', 'host',
     '--user', 'node', '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges',
     '--security-opt', 'seccomp=unconfined', '--security-opt', 'apparmor=unconfined', '--security-opt', 'systempaths=unconfined',
+    ...(groupPath ? ['--label', 'detent.e2e.group=' + groupPath] : []),
     ...ocrMount, ...keys.flatMap(k => ['-e', k]), image], {
     env: { ...process.env, ...env }, stdio: ['ignore', 'pipe', 'pipe'],
   });

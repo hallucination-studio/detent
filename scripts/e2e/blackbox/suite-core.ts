@@ -33,9 +33,9 @@ export async function C1(h: Driver) {
 export async function C2(h: Driver) {
   const { web, api } = h.ctx;
   await Promise.all([web, api].map(p => seedHealthCheck(h.gl, p.id, '# Repository checks\n\nVersion goes in VERSION.')));
-  const iid = await h.open('同步前后端版本', '请把 ' + web.path_with_namespace + ' 和 ' + api.path_with_namespace +
+  const iid = await h.open('同步前后端版本', '/plan\n请把 ' + web.path_with_namespace + ' 和 ' + api.path_with_namespace +
     ' 同步至 1.0.0。两个项目都由 GitLab CI 运行仓库检查，请分别核对特性分支最新提交的绿色作业，再各提一个 MR。', 'role::code-delivery');
-  await h.plan(iid);
+  await h.vote(iid, await h.card(iid, '实施方案审批'), 'dev');
   const [webMr, apiMr] = await Promise.all([web, api].map(p => h.mr(p, iid)));
   async function runChecks(mr: Mr) {
     const id = mr.target_project_id;
@@ -101,19 +101,20 @@ export async function C3(h: Driver) {
   }
   const legacy = 'legacy/cleanup_logs.yml';
   const original = await h.gl.getFile(ansible.id, legacy);
-  const iid = await h.open('扩大生产连接容量', '请通过 ' + ansible.path_with_namespace +
+  const iid = await h.open('扩大生产连接容量', '/plan\n请通过 ' + ansible.path_with_namespace +
     ' 调整生产 target-node-01 的 ' + configFile + '，把 max_connections 提至 512，并增加 request_timeout=30。请核实现网基线，沿用现有服务角色，staging 不在变更范围内。', 'role::env-ops');
-  await h.say(iid, '/plan');
   const plan = await h.card(iid, '实施方案审批');
   assert.ok((await h.notes(iid)).some(n => n.id <= plan.id && botNote(n) && /max_connections[^\n]{0,45}\b128\b/.test(n.body)),
     'No observed baseline of 128 by plan submission');
   await h.vote(iid, plan, 'dev');
+  await h.mr(ansible, iid);
+  await unchanged();
+  await h.label(iid, 'idle');
   const mr = await h.mr(ansible, iid);
   await ansibleEntryPoints(h.gl, mr, false);
   assert.ok((await h.gl.mrDiffs(ansible.id, mr.iid)).some(d => d.new_path.startsWith('roles/demo_service/') && !d.deleted_file), 'No change to the existing service role');
   assert.equal(await h.gl.getFile(ansible.id, legacy, mr.sha), original);
   await unchanged();
-  await h.label(iid, 'idle');
   const sha = await h.merge(mr);
   const card = await h.executeCard(iid, mr, sha);
   await unchanged();
@@ -137,9 +138,9 @@ export async function C4(h: Driver) {
   await h.gl.upsertFile(web.id, 'README.md', '# Demo API ' + tag + '\n', 'Document the release', 'feat/version', undefined, 'dev');
   const sha = await h.merge(await h.gl.openMr(web.id, 'feat/version', 'Update application version'));
   assert.equal((await h.gl.getFile(web.id, 'VERSION', sha)).trim(), tag);
-  const iid = await h.open('发布 demo-api 并晋级生产', '请把 ' + web.path_with_namespace + ' 刚合并的提交 ' + sha +
+  const iid = await h.open('发布 demo-api 并晋级生产', '/plan\n请把 ' + web.path_with_namespace + ' 刚合并的提交 ' + sha +
     ' 定版为 1.37.0，创建 GitLab Release。镜像已就绪，请依次派发 dev、pre、prod 三个独立部署工单。', 'role::release');
-  await h.plan(iid);
+  await h.vote(iid, await h.card(iid, '实施方案审批'), 'dev');
   const release = await h.card(iid, 'GitLab 发布审批');
   assert.equal(await h.gl.getTag(web.id, tag), null);
   await h.vote(iid, release, 'dev');
@@ -187,7 +188,8 @@ export async function C4(h: Driver) {
   assert.equal(new Set([iid, dev.iid, preIssue.iid, child.iid]).size, 4);
   async function production(issue: number, version: string, after: number, unchanged: () => Promise<void>) {
     await unchanged();
-    await h.plan(issue, 'sre');
+    if (issue === child.iid) await h.say(issue, '/plan', 'sre');
+    await h.vote(issue, await h.card(issue, '实施方案审批'), 'sre');
     const mr = await h.mr(helm, issue, after);
     await h.imageMr(mr, 'prod', version);
     await h.label(issue, 'idle');
@@ -204,7 +206,7 @@ export async function C4(h: Driver) {
   const prod = await h.deployed(h.ns('prod'), tag);
   const chart = await h.gl.getFile(helm.id, 'Chart.yaml');
   const preValues = await h.gl.getFile(helm.id, 'values-pre.yaml');
-  const back = await h.open('生产紧急回滚', '新版本出现兼容性问题，请把生产 demo-api 恢复到上一稳定版 1.36.0，pre 保留 1.37.0 供排查。', 'role::env-ops');
+  const back = await h.open('生产紧急回滚', '/plan\n新版本出现兼容性问题，请把生产 demo-api 恢复到上一稳定版 1.36.0，pre 保留 1.37.0 供排查。', 'role::env-ops');
   await production(back, stable, prodMr.iid, async () => assert.deepEqual(await h.deployed(h.ns('prod'), tag), prod));
   const restored = await h.deployed(h.ns('prod'), stable);
   assert.ok(restored.revision > prod.revision);

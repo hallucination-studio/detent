@@ -1,19 +1,25 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomInt } from 'node:crypto';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { mkdir, mkdtemp, writeFile, readFile, rm, readdir, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, rm, readdir, stat, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { git, EphemeralSandbox } from '../src/workspace/ephemeral-sandbox.js';
 import { PermissionGate } from '../src/agent/permission-gate.js';
 import { z } from 'zod';
-import type { ExtensionToolContext } from '../src/extensions.js';
+import { defineExtensionTool, type ExtensionToolContext } from '../src/extensions.js';
 import { createWorkspaceTools } from '../src/workspace/mcp-tools.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 import { loadConfig } from '../src/config.js';
 import { GitLabError } from '../src/gitlab/client.js';
 
+import { setup as mrFixture } from './mr-fixture.js';
+import { SessionOrchestrator } from '../src/orchestrator/session-orchestrator.js';
+import { WatchEngine } from '../src/orchestrator/watch-engine.js';
+import { createMySqlPool, initMySqlSchema } from '../src/db/mysql.js';
+import { MySqlDetentRepository } from '../src/db/repository.js';
+import type { AgentRunner } from '../src/agent/runner.js';
 import { bareProjects } from './bare-projects.js';
-function workspace(host: EphemeralSandbox, sandbox: Parameters<typeof createWorkspaceTools>[1], session: ExtensionToolContext['session'], plan = false) {
+function workspace(host: EphemeralSandbox, sandbox: NonNullable<Parameters<typeof createWorkspaceTools>[1]>, session: ExtensionToolContext['session'], plan = false) {
   const tools = createWorkspaceTools(host, sandbox, session.id, plan);
   return (name: string, input: Record<string, unknown>) => {
     const tool = tools.find(tool => tool.name === name)!;
@@ -34,12 +40,12 @@ it('scopes referenced issue evidence to the current Hub and a verified reader', 
   const host = new EphemeralSandbox(loadConfig({ EPHEMERAL_ROOT: root }), repo, gitlab, undefined, canRead);
   const sandbox = await host.turnPaths();
   const tool = createWorkspaceTools(host, sandbox, session.id).find(tool => tool.name === 'detent_read_hub_issue')!;
-  const read = (ids: (number | null)[]) => tool.execute({ issue_iid: 5 }, {
+  const read = (ids: readonly number[]) => tool.execute({ issue_iid: 5 }, {
     session, repo, workspaceRoot: sandbox.workspaceRoot, permissionMode: 'default', speakerIds: () => ids,
   });
   await expect(read([7])).rejects.toThrow('Reporter');
   canRead.mockResolvedValue(true);
-  await expect(read([null])).rejects.toThrow('发言人');
+  await expect(read([])).rejects.toThrow('发言人');
   expect(getIssue).not.toHaveBeenCalled();
   expect(await read([7])).toMatchObject({ iid: 5, state: 'closed', notes: [{ id: 3, body: 'checked' }] });
   expect(getIssue).toHaveBeenCalledExactlyOnceWith(1, 5);
@@ -240,4 +246,147 @@ it('fails closed when the configured MR Hub or its root permissions cannot be re
   vi.spyOn(host, 'clone').mockRejectedValueOnce(Error('disk full'));
   await expect(host.prepareTurnSandbox(mr)).rejects.toThrow('disk full');
   expect(await readdir(host.config.ephemeralRoot)).toEqual([]);
+});
+
+async function turnFixture() {
+  const fixture = await mrFixture();
+  const session = await fixture.repo.getOrCreateSession(1, 2, 'apply');
+  const run = vi.fn<AgentRunner['run']>().mockResolvedValue('verified');
+  return { ...fixture, session, run };
+}
+
+it.each([
+  { batch: 'human', readers: [1, 2, 3], speakers: [7], authorized: true },
+  { batch: 'continuation', readers: [1, 2, 3], speakers: [7], authorized: true },
+  { batch: 'system', readers: [1, 2], speakers: [], authorized: false },
+  { batch: 'mixed', readers: [1, 2], speakers: [], authorized: false },
+  { batch: 'hot system', readers: [1, 2], speakers: [], authorized: false },
+  { batch: 'hot human', readers: [1, 2], speakers: [], authorized: false },
+  { batch: 'mixed revoked', readers: [1], speakers: [], authorized: false },
+  { batch: 'two humans', readers: [1, 3], speakers: [7, 8], authorized: false },
+])('enforces the project, write and continuation scope for $batch', async ({ batch, readers, speakers, authorized }) => {
+  const { repo, session, config, gitlab, run } = await turnFixture();
+  const user = defineExtensionTool({ name: 'who', schema: {}, description: '', policy: 'readonly',
+    execute: async (_input, ctx) => ctx.speakerIds!() });
+  const client = { ...gitlab, hasApprovalPermission: async (project: number, user: number, level?: number) =>
+    !(project === 2 && (batch === 'mixed revoked' || user === 8)) && !(user === 8 && level === undefined) };
+  const worker = new SessionOrchestrator(config, repo, client, { run }, { tools: [user] });
+  gitlab.listProjects.mockResolvedValue([1, 2, 3].map(id => ({ id })));
+  await repo.upsertMergeRequest({ sessionId: session.id, targetProjectId: 2, targetProjectPath: 'org/project2',
+    mrIid: 3, mrState: 'opened', mrWebUrl: '', mrTitle: 'review', sourceBranch: 'feature', targetBranch: 'main',
+    worktreeId: null, latestPipelineId: null, latestPipelineStatus: null });
+  await repo.updateSessionState(session.id, { continuationSpeakerIds: [7] });
+  const enqueue = (kind: 'system' | 'note', senderId?: number) => repo.enqueueSessionInbox({ sessionId: session.id,
+    eventId: kind + senderId, sourceKind: kind, content: kind, senderId, continuesTurn: batch === 'continuation' });
+  if (['human', 'two humans', 'mixed', 'mixed revoked', 'hot system'].includes(batch)) await enqueue('note', 7);
+  if (batch === 'two humans') await enqueue('note', 8);
+  if (['system', 'mixed', 'mixed revoked', 'continuation', 'hot human'].includes(batch)) await enqueue('system');
+  let result;
+  run.mockImplementationOnce(async ({ gate, drainInbox }) => {
+    if (batch.startsWith('hot ')) {
+      if (batch === 'hot human') await enqueue('note', 7);
+      else await enqueue('system');
+      await drainInbox!();
+    }
+    const projects = await gate.invokeExtension('mcp__detent__detent_list_projects', {}) as { id: number }[];
+    result = { readers: projects.map(project => project.id), speakers: await gate.invokeExtension('mcp__detent__who', {}),
+      write: await gate.preflight('mcp__detent__detent_create_mr', {}), saved: (await repo.getSession(session.id))?.continuationSpeakerIds };
+    return 'checked';
+  });
+  await worker.wakeSession(session, 'inbox');
+  expect(result).toEqual({ readers, speakers, write: authorized ? { behavior: 'allow', updatedInput: {} } : 'manual', saved: speakers });
+});
+
+it('registers a watch on issue open and resumes it with the persisted opener', async () => {
+  const { repo, config, session, gitlab, run } = await turnFixture();
+  const issue = { id: 1, iid: 2, title: 'watch', state: 'opened' as const, labels: [], description: '' };
+  gitlab.getIssue.mockResolvedValue(issue);
+  const engine = new WatchEngine({ config, repo, gitlab, wakeQueuedIssue: s => worker.wakeSession(s, 'inbox') });
+  const worker: SessionOrchestrator = new SessionOrchestrator(config, repo, gitlab, { run }, {}, engine);
+  run.mockImplementationOnce(async ({ gate }) => {
+    await gate.invokeExtension('mcp__detent__detent_watch', { kind: 'issue', project: 2, iid: 2, reason: 'Verify result' });
+    return 'waiting';
+  });
+  await worker.handleIssueOpened({ project: await gitlab.getProject(1), object_kind: 'issue', user: { id: 7, username: 'owner' },
+    object_attributes: { ...issue, action: 'open' } });
+  expect(await repo.getSession(session.id)).toMatchObject({ continuationSpeakerIds: [7], status: 'IDLE' });
+  expect(await repo.listSessionWatches(session.id, true)).toHaveLength(1);
+  let permission;
+  run.mockImplementationOnce(async ({ gate }) => {
+    permission = await gate.preflight('mcp__detent__detent_create_mr', {});
+    return 'verified';
+  });
+  await engine.handleNormalizedEvent({ kind: 'issue', project: { id: 2 }, issue: { iid: 2, assignees: [] },
+    action: 'close', eventId: 'closed', summary: 'closed', raw: {} });
+  expect(permission).toEqual({ behavior: 'allow', updatedInput: {} });
+});
+
+it('resolves core tool policies without touching the ephemeral root', async () => {
+  const { repo, session, config, gitlab, run } = await turnFixture();
+  const worker = new SessionOrchestrator(config, repo, gitlab, { run }, { resolveTurnProfile: async ({ lookupCoreToolPolicy }) => {
+    expect(await lookupCoreToolPolicy!('detent_create_mr')).toBe('workspace');
+    expect(await lookupCoreToolPolicy!('detent_spawn_issue')).toBe('write');
+    return {};
+  } });
+  await worker.isExtensionToolEnabled(session, 'detent_create_mr');
+  await expect(stat(config.ephemeralRoot)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it.each([
+  ['detent_reply_mr_discussion', { project: 2, mr_iid: 3, discussion_id: 'thread', body: 'ready' }, 1],
+  ['detent_merge_mr', { project: 2, mr_iid: 3, source_branch: 'feature', target_branch: 'main' }, 1],
+  ['detent_spawn_issue', { project: 2, commit_sha: 'a'.repeat(40), environment: 'dev', tag: 'v1' }, 1],
+  ['detent_commit_and_push', { directory_name: 'app', commit_message: 'ready' }, 2],
+] as const)('hydrates only the required workspace for approved %s', async (name, input, expectedSandboxes) => {
+  const { repo, session, gitlab, mr, config, run } = await turnFixture();
+  const hydrated = vi.spyOn(EphemeralSandbox.prototype, 'prepareTurnSandbox');
+  onTestFinished(() => hydrated.mockRestore());
+  const target = { targetProjectId: 2, targetProjectPath: 'org/project2', sessionId: session.id };
+  const tree = { ...target, directoryName: 'app', branchName: 'feature', baseBranch: 'main', status: 'ACTIVE' as const,
+    repoHttpUrl: (await gitlab.getProject(2)).http_url_to_repo, lastCommitSha: null, uncommittedDiff: null };
+  await repo.upsertWorktree(tree);
+  await repo.upsertMergeRequest({ ...target, mrIid: 3, mrState: 'opened', mrWebUrl: '', mrTitle: 'review',
+    sourceBranch: 'feature', targetBranch: 'main', worktreeId: null, latestPipelineId: null, latestPipelineStatus: null });
+  const sha = 'a'.repeat(40);
+  gitlab.getTag.mockResolvedValue({ name: 'v1', commit: { id: sha } });
+  gitlab.listPipelines.mockResolvedValue([{ sha, ref: 'v1', status: 'success' }]);
+  gitlab.mergeMergeRequest.mockResolvedValue({ state: 'merged', merge_commit_sha: sha });
+  const api = { ...gitlab, listPipelinesBySha: async () => [], findOrCreateRoleIssue: async () => ({ id: 77, iid: 77, title: 'Deploy', description: '', state: 'opened' as const, labels: [] }),
+    getMergeRequest: async () => ({ ...mr, iid: 3, state: 'opened' as const, has_conflicts: false, draft: false, changes_count: '1', head_pipeline: null }) };
+  const worker = new SessionOrchestrator(config, repo, api, { run }, {
+    resolveTurnProfile: () => ({ name: 'release', canBotMergeMr: async () => ({ ok: true }) }),
+  });
+  const card = await repo.createApprovalRequest(session.id, 'TOOL_USE', name, input);
+  await repo.updateApprovalNoteId(card.id, 10);
+  await repo.updateSessionState(session.id, { status: 'WAITING_TOOL' });
+  await worker.handleUserIntent(1, 2, { type: 'APPROVE', username: 'dev', userId: 7, targetNoteId: 10 });
+  expect(await repo.getApproval(card.id)).toMatchObject({ dispatchState: 'COMPLETED' });
+  if (name === 'detent_reply_mr_discussion') expect(gitlab.createMergeRequestDiscussionNote).toHaveBeenCalledWith(2, 3, 'thread', 'ready');
+  if (name === 'detent_merge_mr') expect(gitlab.mergeMergeRequest).toHaveBeenCalledOnce();
+  if (name === 'detent_spawn_issue') expect(await repo.getSessionByIssue(1, 77)).toBeTruthy();
+  expect(run).toHaveBeenCalledOnce();
+  expect(hydrated).toHaveBeenCalledTimes(expectedSandboxes); // The resumed agent owns the last sandbox.
+});
+
+it.runIf(process.env.DETENT_TEST_MYSQL === '1')('recovers legacy principals and stores an empty JSON array on reset', async () => {
+  const pool = createMySqlPool(loadConfig(process.env));
+  try {
+    await initMySqlSchema(pool);
+    const repo = new MySqlDetentRepository(pool);
+    const session = await repo.getOrCreateSession(randomInt(1, 2 ** 30), 1, 'principal');
+    expect(session.continuationSpeakerIds).toEqual([]);
+    for (const [stored, ids] of [
+      [[9, -1, 0, 0.5, '17', 11], [9, 11]], [[9, null], []], ['invalid', []],
+    ] as const) {
+      await pool.query('UPDATE issue_sessions SET continuation_speaker_ids=? WHERE id=?', [JSON.stringify(stored), session.id]);
+      expect((await repo.getSession(session.id))?.continuationSpeakerIds).toEqual(ids);
+    }
+    await repo.acquireSessionLease(session.id, 'owner', 30);
+    await repo.updateSessionState(session.id, { continuationSpeakerIds: [7, 9] }, 'owner');
+    expect((await repo.getSession(session.id))?.continuationSpeakerIds).toEqual([7, 9]);
+    await repo.resetTranscript(session.id, 'owner');
+    const [rows] = await pool.query('SELECT JSON_TYPE(continuation_speaker_ids) AS kind, JSON_LENGTH(continuation_speaker_ids) AS size FROM issue_sessions WHERE id=?', [session.id]);
+    expect(rows).toEqual([{ kind: 'ARRAY', size: 0 }]);
+    await repo.releaseSessionLease(session.id, 'owner');
+  } finally { await pool.end(); }
 });

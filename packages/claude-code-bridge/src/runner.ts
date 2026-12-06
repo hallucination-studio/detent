@@ -94,7 +94,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       const messages = query({ prompt: input, options: { cwd: root, abortController: controller, maxTurns: 2,
         tools: [], mcpServers: {}, strictMcpConfig: true, skills: [], settingSources: [], persistSession: false,
         model: config.agentModel || undefined, systemPrompt: redactGitUrl(instructions, configuredSecrets(config)), outputFormat: { type: 'json_schema', schema },
-        env: { HOME: root, PATH: process.env.PATH, CLAUDE_CONFIG_DIR: root, ANTHROPIC_BASE_URL: transport.url,
+        env: { ...transport.sdkEnv, HOME: root, PATH: process.env.PATH, CLAUDE_CONFIG_DIR: root, ANTHROPIC_BASE_URL: transport.url,
           ANTHROPIC_AUTH_TOKEN: 'detent-local', CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1' } } });
       for await (const message of messages) if (message.type === 'result') {
         if (message.subtype === 'success' && !message.is_error) return message.structured_output ?? JSON.parse(message.result);
@@ -204,6 +204,7 @@ export class ClaudeCodeRunner implements AgentRunner {
         }
       }
       model = await openModelTransport(this.config.agentBaseUrl ?? 'https://api.anthropic.com', this.config.agentApiKey, secrets, this.config.agentModel, disallowedTools, t.externalMcpServers);
+      Object.assign(env, model.sdkEnv);
       env.ANTHROPIC_BASE_URL = model.url;
       env.ANTHROPIC_AUTH_TOKEN = 'detent-local';
       const hubInstructions = await extraHubInstructions(sandbox.workspaceRoot);

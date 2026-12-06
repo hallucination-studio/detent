@@ -5,6 +5,16 @@ import { loadConfig } from '@detent/core';
 import { expect, it, vi } from 'vitest';
 import { openModelTransport } from '../src/model-transport.js';
 
+it('uses a complete top-level tool list on compatible gateways when SDK tools change on resume', async () => {
+  for (const [base, expected] of [
+    ['https://gateway.invalid/anthropic', { CLAUDE_CODE_MODEL_CAPABILITIES: '-mid_conv_tool_change' }],
+    ['https://api.anthropic.com', {}],
+  ] as const) {
+    const proxy = await openModelTransport(base, '', []);
+    try { expect(proxy.sdkEnv).toEqual(expected); } finally { proxy.close(); }
+  }
+});
+
 it('overrides SDK models for messages and token counts only when configured', async () => {
   const requests: { path?: string; model: string; tools: unknown[] }[] = [];
   const upstream = createServer(async (req, res) => {
@@ -55,6 +65,49 @@ it('returns bounded redacted model errors even if the upstream keeps the error s
     expect(body).not.toContain(secret);
     expect(logs).toHaveBeenCalledWith(expect.stringContaining('[detent:model-transport] Model HTTP 429 quota exceeded: ***'));
     expect(logs.mock.calls.flat().join(' ')).not.toContain(secret);
+  } finally {
+    logs.mockRestore();
+    proxy.close();
+    upstream.closeAllConnections();
+    await new Promise<void>(resolve => upstream.close(() => resolve()));
+  }
+});
+
+it('estimates unsupported token counts and preserves main request errors and meaningful message blocks', async () => {
+  const upstreamBodies: unknown[] = [];
+  let status = 400;
+  const upstream = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    upstreamBodies.push(JSON.parse(Buffer.concat(chunks).toString()).messages);
+    res.writeHead(status).end('InvalidParameter: gateway-secret');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const proxy = await openModelTransport('http://127.0.0.1:' + (upstream.address() as AddressInfo).port, 'gateway-secret', []);
+  const logs = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const text = { type: 'text', text: '具体要求' };
+  const tool = { type: 'tool_result', tool_use_id: 't1', content: '' };
+  const post = (path: string) => fetch(proxy.url + '/v1/messages' + path, { method: 'POST',
+    headers: { authorization: 'Bearer detent-local' },
+    body: JSON.stringify({ messages: [{ role: 'user', content: [{ type: 'text', text: '' }, tool, text] }] }) });
+  try {
+    for (status of [400, 404, 405, 501]) {
+      const response = await post('/count_tokens?beta=true');
+      expect(response.status).toBe(200);
+      const { input_tokens } = await response.json();
+      expect(Number.isSafeInteger(input_tokens) && input_tokens > 0).toBe(true);
+    }
+    expect(logs).not.toHaveBeenCalled();
+    status = 400;
+    const response = await post('');
+    expect(response.status).toBe(400);
+    expect(await response.text()).toContain('InvalidParameter: ***');
+    expect(upstreamBodies.at(-1)).toEqual([{ role: 'user', content: [tool, text] }]);
+    expect(logs.mock.calls.flat().join(' ')).toContain('Model HTTP 400');
+    expect(logs.mock.calls.flat().join(' ')).not.toContain('gateway-secret');
+    status = 403;
+    expect((await post('/count_tokens')).status).toBe(403);
   } finally {
     logs.mockRestore();
     proxy.close();

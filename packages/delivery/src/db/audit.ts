@@ -14,6 +14,7 @@ export interface DeliveryExecutionRow extends DeliveryExecutionRecord {
 }
 
 export interface DeliveryAuditRepository extends DeliveryExecutionTracker {
+  hasDeploymentInspection(sessionId: string, environment: string, finishedAt: Date, assets: readonly string[]): Promise<boolean>;
   acknowledgeCallback(sessionId: string, jobId: string): Promise<void>;
   listPendingExecutions(): Promise<DeliveryExecutionRow[]>;
   claimLogAttempt(row: DeliveryExecutionRow): Promise<boolean>;
@@ -100,6 +101,14 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
   async recordInspection(sessionId: string, environment: string | undefined, assets: string[], startedAt: Date) {
     await this.db.execute('INSERT INTO delivery_inspections (id, session_id, environment, target_assets, started_at) VALUES (?,?,?,?,?)',
       [randomUUID(), sessionId, environment ?? null, JSON.stringify(assets), startedAt]);
+  }
+
+  async hasDeploymentInspection(sessionId: string, environment: string, finishedAt: Date, assets: readonly string[]) {
+    if (!assets.length) return false;
+    const [rows] = await this.db.execute<RowDataPacket[]>(`SELECT id FROM delivery_inspections
+      WHERE session_id=? AND (environment IS NULL OR environment=?) AND started_at>=?
+        AND JSON_CONTAINS(target_assets, ?) LIMIT 1`, [sessionId, environment, finishedAt, JSON.stringify(assets)]);
+    return rows.length > 0;
   }
 
   async recordExecution(r: DeliveryExecutionRecord) {

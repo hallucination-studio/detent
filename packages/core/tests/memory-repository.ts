@@ -49,9 +49,12 @@ export class InMemoryDetentRepository implements DetentRepository {
     for (const event of this.events.values()) if (event.owner === owner) Object.assign(event, { done: ok, owner: undefined });
   }
   private stops = new Map<string, string>();
-  async requestStop(id: string, owner: string) {
+  async requestStop(id: string, owner: string, reason: 'abort' | 'plan' = 'abort') {
     const session = this.sessions.get(id);
-    if (session?.lockedByPod === owner && Number(session.lockExpiresAt) > Date.now()) this.stops.set(id, owner);
+    if (session?.lockedByPod === owner && Number(session.lockExpiresAt) > Date.now()) {
+      this.stops.set(id, owner);
+      session.planStopOwner = reason === 'plan' ? owner : null;
+    }
   }
   async stopRequested(id: string, owner: string) {
     return this.stops.get(id) === owner;
@@ -164,6 +167,7 @@ export class InMemoryDetentRepository implements DetentRepository {
       hubIssueIid: iid,
       issueTitle: title,
       sourceKey: sourceKey ?? null,
+      continuationSpeakerIds: [],
       recoveryAttempts: 0,
       status: 'CODING',
       permissionMode: 'default',
@@ -252,7 +256,7 @@ export class InMemoryDetentRepository implements DetentRepository {
       Object.assign(row, { status: 'EXPIRED', claimedBy: null });
     Object.assign(this.sessions.get(id)!, {
       lastMessageSeq: 0,
-      agentSessionId: null, continuationSpeakerIds: null, resetAt: new Date(),
+      agentSessionId: null, continuationSpeakerIds: [], resetAt: new Date(),
       permissionMode: 'default',
       status: 'CODING',
       updatedAt: new Date(),

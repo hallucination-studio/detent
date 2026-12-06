@@ -4,14 +4,14 @@ import { z } from 'zod';
 import { createMrTools } from './mr-tools.js';
 import { createRelayTools } from './relay-tools.js';
 import { configuredSecrets, redactGitUrl, workspacePathFilter } from '../gitlab/redact.js';
-import { defineExtensionTool, type AnyDetentExtensionTool, type TurnProfile } from '../extensions.js';
+import { defineSandboxTool, defineExtensionTool, type AnyDetentExtensionTool, type TurnProfile } from '../extensions.js';
 import type { SessionWorktreeRow } from '../types.js';
 import { EphemeralSandbox, git, type TurnSandbox } from './ephemeral-sandbox.js';
 
 const name = z.string().trim().min(1).max(255);
 const project = z.union([z.number().int().positive(), name]);
 export function createWorkspaceTools(
-  host: EphemeralSandbox, sandbox: TurnSandbox, sessionId: string, readonly = false,
+  host: EphemeralSandbox, sandbox: TurnSandbox | undefined, sessionId: string, readonly = false,
   { canBotMergeMr }: { canBotMergeMr?: TurnProfile['canBotMergeMr'] } = {},
 ): AnyDetentExtensionTool[] {
   const { gitlab, repo } = host;
@@ -65,11 +65,11 @@ export function createWorkspaceTools(
       async execute({ issue_iid }, ctx) {
         const project = ctx.session.hubProjectId;
         const speakers = ctx.speakerIds?.();
-        if (!speakers?.length || speakers.some(id => id === null)) throw Error('跨工单读取需要可核验的发言人');
+        if (!speakers?.length) throw Error('跨工单读取需要可核验的发言人');
         await host.requireProjectRead(project);
         if (!gitlab.getIssue || !gitlab.listIssueNotes) throw Error('Hub 工单读取接口不可用');
         const [issue, notes] = await Promise.all([gitlab.getIssue(project, issue_iid), gitlab.listIssueNotes(project, issue_iid, 12)]);
-        const relative = workspacePathFilter(sandbox.workspaceRoot);
+        const relative = workspacePathFilter(sandbox?.workspaceRoot);
         const secrets = configuredSecrets(host.config);
         const clean = (text: string) => relative(redactGitUrl(text, secrets));
         return { iid: issue.iid, title: clean(issue.title), state: issue.state, description: clean(issue.description ?? '').slice(0, 4000),
@@ -78,10 +78,10 @@ export function createWorkspaceTools(
           })) };
       },
     }),
-    defineExtensionTool({
+    defineSandboxTool(sandbox, {
       name: 'detent_checkout_worktree', askInManualMode: true, policy: 'readonly', description: '检出仓库并返回 projects/ 下的目录名。方案或只读阶段仅可检出已有远端分支（如 main）阅读代码；编码阶段传入新分支名及基线即可创建本地特性分支。include_revision 返回远端分支快照，尚未推送时 commitSha 为 null。',
       schema: { project, branch_name: name, base_branch: name.optional(), include_revision: z.boolean().optional() },
-      execute: i => host.serialize(async () => {
+      execute: (i, _ctx, sandbox) => host.serialize(async () => {
         const row = await host.checkout(sandbox, sessionId, i.project, i.branch_name, i.base_branch, readonly);
         if (i.include_revision) {
           if (!gitlab.getBranch) throw Error('无法取得远端分支快照');
@@ -92,10 +92,10 @@ export function createWorkspaceTools(
         return row.directoryName;
       }),
     }),
-    defineExtensionTool({
+    defineSandboxTool(sandbox, {
       name: 'detent_close_worktree', policy: 'workspace', description: '保存工作区改动并归档指定工作树。',
       schema: { directory_name: name },
-      execute: i => host.serialize(async () => {
+      execute: (i, _ctx, sandbox) => host.serialize(async () => {
         const t = await tree(i.directory_name);
         await host.checkpointTree(sandbox, t);
         await repo.archiveWorktree(t.id, sandbox.leaseOwner ?? null);
@@ -106,11 +106,11 @@ export function createWorkspaceTools(
         return t.directoryName;
       }),
     }),
-    defineExtensionTool({
+    defineSandboxTool(sandbox, {
       name: 'detent_git_integrate', policy: 'workspace', description: '在指定工作树本地拣选、合并或回退提交；refs 按执行顺序传入完整 SHA 或分支名。成功后用 detent_commit_and_push 推送。',
       schema: { directory_name: name, mode: z.enum(['cherry-pick', 'merge', 'revert']), refs: z.array(name).min(1).max(50),
         message: z.string().max(4000).optional() },
-      execute: ({ directory_name, mode, refs, message }, { signal }) => host.serialize(async () => {
+      execute: ({ directory_name, mode, refs, message }, { signal }, sandbox) => host.serialize(async () => {
         if (mode === 'merge' && refs.length !== 1) throw Error('merge 只接受一个 ref');
         const t = await tree(directory_name);
         const dir = await host.projectDir(sandbox, t.directoryName);
@@ -158,7 +158,7 @@ export function createWorkspaceTools(
         return { ok: true, headSha: sha };
       }),
     }),
-    defineExtensionTool({
+    defineSandboxTool(sandbox, {
       name: 'detent_commit_and_push', policy: 'workspace', description: '在指定工作树提交修改并推送到当前特性分支。',
       schema: { directory_name: name, commit_message: z.string().min(1) },
       async describeApproval(i) {
@@ -168,7 +168,7 @@ export function createWorkspaceTools(
           ['提交说明', escapeTableCell(i.commit_message)]] };
       },
       guard: async (i, ctx) => pushGuard(await tree(i.directory_name), ctx.profileName),
-      execute: (i, ctx) => host.serialize(async () => {
+      execute: (i, ctx, sandbox) => host.serialize(async () => {
         const t = await tree(i.directory_name);
         const checked = await pushGuard(t, ctx.profileName);
         if (!checked.ok) throw Error(checked.reason);
@@ -205,24 +205,25 @@ export function createWorkspaceTools(
         return { title: '创建合并请求', facts: [['仓库', escapeTableCell(p.path_with_namespace)],
           ['分支', escapeTableCell(i.source_branch + ' → ' + i.target_branch)], ['标题', escapeTableCell(i.title)]] };
       },
-      execute: i => host.serialize(async () => {
+      execute: (i, ctx) => host.serialize(async () => {
         const [p, session] = await Promise.all([gitlab.getProject(i.project), repo.getSession(sessionId)]);
         if (!session) throw Error('找不到来源工单');
         const local = p.id === session.hubProjectId;
         const hub = local ? p : await gitlab.getProject(session.hubProjectId);
         const ref = '#' + session.hubIssueIid;
         const qualified = hub.path_with_namespace + ref;
-        const refs = [qualified, ...(hub.web_url ? [hub.web_url + '/-/issues/' + session.hubIssueIid] : []), ...(local ? [ref] : [])];
+        const linkedHubIssue = hub.web_url ? hub.web_url + '/-/issues/' + session.hubIssueIid : qualified;
+        const refs = local ? [ref, qualified, linkedHubIssue] : [linkedHubIssue];
         const pattern = refs.map(value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
         const backlink = new RegExp('(?<![\\w./-])(?:' + pattern + ')(?![\\w/-])');
         if (!backlink.test(i.description)) {
           // Normalize an old source footer without retargeting unrelated GitLab references.
           const sourceFooter = new RegExp('(?:^|\\n)(?:来源工单[：:]\\s*)?' + ref + '\\s*$');
           const body = local ? i.description : i.description.replace(sourceFooter, '').trimEnd();
-          i.description = [body, '来源工单：' + (local ? ref : qualified)].filter(Boolean).join('\n\n');
+          i.description = [body, '来源工单：' + (local ? ref : linkedHubIssue)].filter(Boolean).join('\n\n');
         }
         const botId = gitlab.getBotIdentity?.()?.id;
-        const relative = workspacePathFilter(sandbox.workspaceRoot);
+        const relative = workspacePathFilter(sandbox?.workspaceRoot);
         const assignee_ids = i.assignee_ids ?? (botId ? [botId] : undefined);
         const issueBacklink = '<!-- detent-issue:' + qualified + ' -->';
         const created = await gitlab.createMergeRequest(p.id, { ...i, title: relative(i.title), description: relative(i.description) + '\n\n' + issueBacklink, issueBacklink, assignee_ids });
@@ -242,8 +243,8 @@ export function createWorkspaceTools(
           targetBranch: created.target_branch,
           latestPipelineId: null,
           latestPipelineStatus: null,
-        }, sandbox.leaseOwner ?? null);
-        return { ...row, hint: '若下一步依赖此 MR 合并或关闭，请调用 detent_watch 登记监听。' };
+        }, ctx.session.lockedByPod);
+        return { ...row, linkedHubIssue, hint: '若下一步依赖此 MR 合并或关闭，请调用 detent_watch 登记监听。' };
       }),
     }),
     ...createMrTools(host, sandbox, sessionId, canBotMergeMr),

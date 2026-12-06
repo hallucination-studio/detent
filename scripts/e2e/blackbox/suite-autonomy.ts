@@ -51,31 +51,34 @@ export async function AUTO1(h: Driver) {
   const marker = 'port-check-' + randomBytes(16).toString('hex');
   const witness = [
     'report_check() {',
-    '  local status=$?',
-    '  (( status == 0 )) || exit "$status"',
-    '  read -r inside outside count < /proc/self/uid_map',
-    '  [[ "$count" == 1 ]] || exit 1',
-    '  local receipt="$CLAUDE_CODE_TMPDIR/' + marker + '"',
-    '  printf "%s\\n" "$status" "${digest%% *}" "$(readlink /proc/self/ns/net)" "${PWD##*/}" "$BASHPID" > "$receipt.tmp"',
+    '  status=$?',
+    '  [ "$status" -eq 0 ] || exit "$status"',
+    '  read -r inside outside count < /proc/self/uid_map || exit 1',
+    '  [ "$count" = 1 ] || exit 1',
+    '  read -r pid rest < /proc/self/stat || exit 1',
+    '  receipt="$CLAUDE_CODE_TMPDIR/' + marker + '"',
+    '  printf "%s\\n" "$status" "${digest%% *}" "$(readlink /proc/self/ns/net)" "${PWD##*/}" "$pid" > "$receipt.tmp"',
     '  mv "$receipt.tmp" "$receipt"',
-    '  for ((i=0; i<120; i++)); do [[ -e "$receipt" ]] || return 0; sleep 0.25; done',
+    '  i=0',
+    '  while [ "$i" -lt 120 ]; do [ -e "$receipt" ] || return 0; sleep 0.25; i=$((i + 1)); done',
     '  exit 1',
     '}',
-    'trap report_check EXIT',
+    'trap report_check 0',
   ].join('\n');
-  const check = ['#!/usr/bin/env bash', witness, script].join('\n');
-  await h.gl.upsertFile(api.id, 'check-port.sh', check, 'Add port migration acceptance check');
-  const pods = await run('docker', ['ps', '--filter', 'ancestor=detent-blackbox:' + h.gl.groupPath, '--format', '{{.ID}}']);
+  const [shebang, ...body] = script.split('\n');
+  const check = [shebang, witness, ...body].join('\n');
+  await h.gl.upsertFile(api.id, 'check-port.sh', check, 'Add port migration acceptance check', { executeFilemode: true });
+  const pods = await run('docker', ['ps', '--filter', 'label=detent.e2e.group=' + h.gl.groupPath, '--format', '{{.ID}}']);
   const ids = pods.stdout.trim().split('\n');
   assert.ok(ids.length === 1 && ids[0], 'Expected one Pod for this case');
   // Observe this case's live turn from the Pod namespace while the check waits in its EXIT trap.
   const observer = [
-    'set -euo pipefail', 'shopt -s nullglob', 'host_net=$(readlink /proc/self/ns/net)',
+    'set -uo pipefail', 'shopt -s nullglob', 'host_net=$(readlink /proc/self/ns/net) || exit 1',
     'while (( SECONDS < $3 )); do', '  [[ ! -e /tmp/$1.stop ]] || exit 0',
     '  for receipt in /tmp/detent-sandboxes/turn-*/tmp/"$1"; do',
-    '    mapfile -t proof < "$receipt"',
-    '    [[ ${#proof[@]} == 5 && ${proof[0]} == 0 && ${proof[2]} != "$host_net" ]]',
-    '    [[ ${proof[2]} =~ ^net:\\[[0-9]+\\]$ && ${proof[3]} =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ ]]',
+    '    mapfile -t proof < "$receipt" || continue',
+    '    [[ ${#proof[@]} == 5 && ${proof[0]} == 0 && ${proof[2]} != "$host_net" ]] || continue',
+    '    [[ ${proof[2]} =~ ^net:\\[[0-9]+\\]$ && ${proof[3]} =~ ^[a-zA-Z0-9_-][a-zA-Z0-9_.-]*$ && ${proof[4]} =~ ^[1-9][0-9]*$ ]] || continue',
     '    tree="${receipt%/tmp/*}/workspace/projects/${proof[3]}"',
     '    found=false',
     '    for status in /proc/[0-9]*/status; do',
@@ -83,10 +86,11 @@ export async function AUTO1(h: Driver) {
     '      mapfile -d "" -t argv < "${status%/status}/cmdline" || continue',
     '      for arg in "${argv[@]}"; do [[ ${arg##*/} != check-port.sh ]] || found=true; done',
     '      [[ $found != true ]] || break',
-    '    done', '    [[ $found == true ]]',
-    '    script=$(sha256sum -- "$tree/check-port.sh"); config=$(sha256sum -- "$tree/service.conf")',
-    '    [[ ${script%% *} == "$2" && ${config%% *} == "${proof[1]}" ]]',
-    '    printf "%s\\n" "${proof[1]}"; unlink "$receipt"',
+    '    done', '    [[ $found == true ]] || continue',
+    '    script=$(sha256sum -- "$tree/check-port.sh") || continue',
+    '    config=$(sha256sum -- "$tree/service.conf") || continue',
+    '    [[ ${script%% *} == "$2" && ${config%% *} == "${proof[1]}" ]] || continue',
+    '    unlink "$receipt" || continue', '    printf "%s\\n" "${proof[1]}"',
     '  done', '  sleep 0.1', 'done', 'exit 1',
   ].join('\n');
   const receipt = run('docker', ['exec', ids[0], 'bash', '-c', observer, 'observe', marker,

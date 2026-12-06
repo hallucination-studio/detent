@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { expect, it, onTestFinished, vi } from 'vitest';
 import {
-  defineExtensionTool, SessionOrchestrator, type DetentCapabilityPack, type TurnProfileResolver,
+  defineExtensionTool, encodeRolloutSourceKey, SessionOrchestrator, type DetentCapabilityPack, type TurnProfileResolver,
 } from '@detent/core';
 import type { TurnInput } from '../../core/src/agent/runner.js';
 import { dispatchWebhook } from '../../core/src/gitlab/webhook.js';
@@ -37,6 +37,41 @@ async function resolve(labels: string[], env = {}, capabilities?: DetentCapabili
   const profile = await currentProfile();
   return { profile, gitlab, session, currentProfile };
 }
+
+it.each(['env-ops', 'env-rollout', 'code-delivery'])('routes an MR reply for %s through the session gate', async name => {
+  const { repo, gitlab, notes, config, deliveryConfig } = await deliveryFixture(['role::' + name, 'env::pre']);
+  const session = await repo.getOrCreateSession(hub.id, issue.iid, issue.title);
+  if (name === 'env-rollout') {
+    await repo.acquireSessionLease(session.id, 'fixture', 30);
+    await repo.bindSourceKey(session.id, 'fixture', encodeRolloutSourceKey({
+      project: 2, root: session.id, sha: 'a'.repeat(40), tagHash: 'b'.repeat(64), environment: 'pre',
+    }));
+    await repo.releaseSessionLease(session.id, 'fixture');
+  }
+  await repo.upsertMergeRequest({ sessionId: session.id, worktreeId: null, targetProjectId: 2, targetProjectPath: 'org/project2',
+    mrIid: 1, mrTitle: 'Review', mrWebUrl: 'https://git/mr/1', sourceBranch: 'feature', targetBranch: 'main',
+    mrState: 'opened', latestPipelineId: null, latestPipelineStatus: null });
+  gitlab.getMergeRequest.mockResolvedValue({ iid: 1, title: 'Review', web_url: 'https://git/mr/1', source_branch: 'feature',
+    target_branch: 'main', source_project_id: 2, target_project_id: 2, state: 'opened', description: null });
+  const reply = vi.fn(async () => ({ id: 4 }));
+  const run = async ({ gate }: TurnInput) => {
+    await gate.invokeExtension('mcp__detent__detent_reply_mr_discussion', { project: 2, mr_iid: 1, discussion_id: 'thread', body: '已修复' });
+    return '回复已发布';
+  };
+  const pod = new SessionOrchestrator(config, repo, { ...gitlab, createMergeRequestDiscussionNote: reply }, { run }, {
+    resolveTurnProfile: createDeliveryTurnProfileResolver(deliveryConfig),
+  });
+  await pod.handleIssueOpened(opened);
+  const pending = await repo.getLatestPendingApproval(session.id);
+  if (name === 'code-delivery') {
+    expect(pending).toBeNull();
+    expect(reply).toHaveBeenCalledWith(2, 1, 'thread', '已修复');
+  } else {
+    expect(pending).toMatchObject({ approvalType: 'TOOL_USE', toolName: 'detent_reply_mr_discussion' });
+    expect(notes[pending!.gitlabNoteId! - 1]).toContain('回复合并请求评审');
+    expect(reply).not.toHaveBeenCalled();
+  }
+});
 
 it('tells the role which configured capabilities are unavailable and how to enable them', async () => {
   const { profile } = await resolve(['role::env-ops', 'env::prod'], {}, [

@@ -30,6 +30,7 @@ vi.mock('@detent/core', async original => {
 function auditFixture() {
   const rows: DeliveryExecutionRow[] = [];
   const tracker: DeliveryAuditRepository = {
+    async hasDeploymentInspection() { return false; },
     async recordExecution(record) {
       if (rows.some(row => row.approvalId === record.approvalId)) throw Error('Duplicate approval');
       rows.push({ ...record, id: randomUUID(), createdAt: new Date(), finishedAt: null, outputSummary: null });
@@ -244,33 +245,40 @@ it('creates one independent Hub Issue per rollout station and rejects skipped or
     findOrCreateRoleIssue: vi.fn(async (_hub: number, _role: string, _marker: string, title: string) => ({ ...issue, state: 'opened' as const, iid: ++id, title, labels: ['role::env-rollout'] })) };
   const host = new EphemeralSandbox(config, repo, api);
   const release = await repo.getOrCreateSession(1, 88, 'Release v1');
-  const paths = await host.prepareTurnSandbox(release);
-  try {
-    const tool = createRelayTools(host, paths).find(t => t.name === 'detent_spawn_issue')!;
-    const ctx = { repo, session: release, speakerIds: () => [42], profileName: 'release', permissionMode: release.permissionMode, workspaceRoot: paths.workspaceRoot };
-    const args = { project: 2, tag: 'v1', commit_sha: sha, environment: 'dev' as const };
-    expect(await tool.guard!(args, { ...ctx, speakerIds: () => [42, null] })).toMatchObject({ ok: false });
-    expect(await tool.guard!({ ...args, commit_sha: 'b'.repeat(40) }, ctx)).toMatchObject({ ok: false });
-    expect(api.findOrCreateRoleIssue).not.toHaveBeenCalled();
-    const first = await tool.execute(args, ctx);
-    expect(await tool.execute(args, ctx)).toEqual(first);
-    expect(await tool.guard!({ ...args, environment: 'prod' }, ctx).catch(() => false)).toBe(false);
-    const dev = (await repo.getSessionByIssue(1, 101))!;
-    const rollout = { ...ctx, session: dev, profileName: 'env-rollout', canCloseIssue: vi.fn(async () => ({ ok: true as const })) };
-    await expect(tool.execute({ ...args, environment: 'pre', tag: 'other' }, rollout)).rejects.toThrow('下一环境');
-    await expect(tool.execute({ ...args, environment: 'pre' }, { ...rollout, canCloseIssue: async () => ({ok: false, reason: '回调待验收'}) })).rejects.toThrow('回调待验收');
-    await expect(tool.execute({ ...args, environment: 'prod' }, rollout)).rejects.toThrow('下一环境');
-    await expect(tool.execute({ ...args, environment: 'pre', commit_sha: 'b'.repeat(40) }, rollout)).rejects.toThrow('下一环境');
-    await tool.execute({ ...args, environment: 'pre' }, rollout);
-    const pre = (await repo.getSessionByIssue(1, 102))!;
-    await tool.execute({ ...args, environment: 'prod' }, { ...rollout, session: pre });
-    expect(api.findOrCreateRoleIssue).toHaveBeenCalledTimes(3);
-    for (const [iid, environment] of [[101,'dev'],[102,'pre'],[103,'prod']] as const) {
-      const child = (await repo.getSessionByIssue(1, iid))!;
-      expect(child.sourceKey).toBe('project/2/rollout/' + release.id + '/' + sha + '/' + createHash('sha256').update('v1').digest('hex') + '/' + environment);
-      expect(await repo.drainSessionInbox(child.id)).toHaveLength(1);
-    }
-  } finally { await host.destroy(paths); }
+  const tool = createRelayTools(host, undefined).find(t => t.name === 'detent_spawn_issue')!;
+  const ctx = { repo, session: release, speakerIds: () => [42], profileName: 'release', permissionMode: release.permissionMode, workspaceRoot: '' };
+  const args = { project: 2, tag: 'v1', commit_sha: sha, environment: 'dev' as const };
+  expect(await tool.guard!(args, { ...ctx, speakerIds: () => [] })).toMatchObject({ ok: false });
+  expect(await tool.guard!({ ...args, commit_sha: 'b'.repeat(40) }, ctx)).toMatchObject({ ok: false });
+  expect(api.findOrCreateRoleIssue).not.toHaveBeenCalled();
+  const first = await tool.execute(args, ctx);
+  expect(await tool.execute(args, ctx)).toEqual(first);
+  expect(await tool.guard!({ ...args, environment: 'prod' }, ctx).catch(() => false)).toBe(false);
+  const dev = (await repo.getSessionByIssue(1, 101))!;
+  const rollout = { ...ctx, session: dev, profileName: 'env-rollout', canCloseIssue: vi.fn(async () => ({ ok: true as const })) };
+  await expect(tool.execute({ ...args, environment: 'pre', tag: 'other' }, rollout)).rejects.toThrow('下一环境');
+  await expect(tool.execute({ ...args, environment: 'pre' }, { ...rollout, canCloseIssue: async () => ({ok: false, reason: '回调待验收'}) })).rejects.toThrow('回调待验收');
+  await expect(tool.execute({ ...args, environment: 'prod' }, rollout)).rejects.toThrow('下一环境');
+  await expect(tool.execute({ ...args, environment: 'pre', commit_sha: 'b'.repeat(40) }, rollout)).rejects.toThrow('下一环境');
+  await tool.execute({ ...args, environment: 'pre' }, rollout);
+  const pre = (await repo.getSessionByIssue(1, 102))!;
+  const prod = { ...args, environment: 'prod' as const };
+  const rejected = { ok: false as const, reason: '请先完成部署后巡检' };
+  const verify = vi.fn().mockResolvedValueOnce(rejected).mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce(rejected);
+  const fromPre = { ...rollout, session: pre, canCloseIssue: verify };
+  expect(await tool.guard!(prod, fromPre)).toEqual(rejected);
+  expect(await tool.guard!(prod, { ...fromPre, canCloseIssue: undefined })).toMatchObject({ ok: false });
+  expect(await tool.guard!(prod, fromPre)).toEqual({ ok: true, policy: 'manual' });
+  await expect(tool.execute(prod, fromPre)).rejects.toThrow(rejected.reason);
+  expect(verify).toHaveBeenCalledWith({ session: pre, repo });
+  expect(await repo.getSessionByIssue(1, 103)).toBeNull();
+  await tool.execute({ ...args, environment: 'prod' }, { ...rollout, session: pre });
+  expect(api.findOrCreateRoleIssue).toHaveBeenCalledTimes(3);
+  for (const [iid, environment] of [[101,'dev'],[102,'pre'],[103,'prod']] as const) {
+    const child = (await repo.getSessionByIssue(1, iid))!;
+    expect(child.sourceKey).toBe('project/2/rollout/' + release.id + '/' + sha + '/' + createHash('sha256').update('v1').digest('hex') + '/' + environment);
+    expect(await repo.drainSessionInbox(child.id)).toHaveLength(1);
+  }
 });
 
 it('resolves active owners through Hub refs and blocks invalid or production Bot assignments', async () => {

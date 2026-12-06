@@ -1,3 +1,4 @@
+import type { TurnSandbox } from './workspace/ephemeral-sandbox.js';
 import type { WatchEngine } from './orchestrator/watch-engine.js';
 import type { AgentRunner } from './agent/runner.js';
 import type { AppConfig } from './config.js';
@@ -74,7 +75,7 @@ export interface DetentInteractionExtension {
 type ApproverTarget = string | { hint: string; refs?: readonly string[]; isProd?: boolean } | undefined;
 
 export interface ExtensionToolContext {
-  speakerIds?: () => readonly (number | null)[];
+  speakerIds?: () => readonly number[];
   canCloseIssue?: TurnProfile['canCloseIssue'];
   watchEngine?: Pick<WatchEngine, 'registerWatches'>;
   signal?: AbortSignal;
@@ -100,7 +101,9 @@ export interface DetentExtensionTool<S extends z.ZodRawShape = z.ZodRawShape> {
   /** Commands and session mutations require a card even when their guard permits a read. */
   askInManualMode?: boolean;
   approverTier?: WorkflowApproverTier;
-  /** Workspace-independent execution. Other extensions receive a restored worktree on approval. */
+  /** Hydrate the session worktrees for approved execution. */
+  requiresSandbox?: boolean;
+  /** Resume with the result by default, or release the lease until a callback. */
   directExecuteOnApproval?: 'handoff' | 'resume';
   rejectionMessage?: string;
   formatDirectResult?: (result: unknown, input: ToolInput<S>, ctx: ExtensionToolContext) => string;
@@ -114,6 +117,16 @@ export type AnyDetentExtensionTool = DetentExtensionTool<z.ZodRawShape>;
 
 export function defineExtensionTool<S extends z.ZodRawShape>(tool: DetentExtensionTool<S>): AnyDetentExtensionTool {
   return tool as unknown as AnyDetentExtensionTool;
+}
+
+export function defineSandboxTool<S extends z.ZodRawShape>(sandbox: TurnSandbox | undefined,
+  tool: Omit<DetentExtensionTool<S>, 'requiresSandbox' | 'execute'> & {
+    execute(input: ToolInput<S>, ctx: ExtensionToolContext, workspace: TurnSandbox): Promise<unknown>;
+  }) {
+  return defineExtensionTool<S>({ ...tool, requiresSandbox: true, async execute(input, ctx) {
+    if (!sandbox) throw Error('此操作需要已挂载的会话工作树');
+    return tool.execute(input, ctx, sandbox);
+  } });
 }
 
 export interface DetentCapabilityPack {

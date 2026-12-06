@@ -284,8 +284,16 @@ it.each([['/plan', true], ['/plan', false], ['/abort', true]] as const)(
       const repo = new InMemoryDetentRepository();
       const gitlab = await mockGitLab(root);
       const config = { ...loadConfig({ EPHEMERAL_ROOT: root }), leaseTtlSeconds: 2 };
-      const run = vi.fn(async ({ controller, session }: TurnInput) => {
-        if (session.permissionMode === 'plan') return '拟定的实施方案';
+      const run = vi.fn(async ({ controller, session, resume, sandbox, gate }: TurnInput) => {
+        if (session.permissionMode === 'plan') {
+          expect(resume).toBe(false);
+          expect(await repo.getSessionMessages(session.id)).toEqual([]);
+          await gate.canUseTool('ExitPlanMode', { plan: '拟定的实施方案' });
+          return '';
+        }
+        const file = transcriptPath(sandbox.agentHome, sandbox.workspaceRoot, session.agentSessionId!);
+        await mkdir(path.dirname(file), { recursive: true });
+        await appendFile(file, JSON.stringify({ type: 'assistant', text: 'partial' }) + '\n');
         await new Promise<void>(resolve => controller.signal.addEventListener('abort', () => resolve(), { once: true }));
         controller.signal.throwIfAborted();
         return '';
@@ -838,8 +846,6 @@ it('downgrades a running auto turn when a lower-privilege member steers it', asy
       const tool = 'mcp__detent__publish';
       await gate.invokeExtension(tool, { revision: 1 });
       await dispatchWebhook(pod, note('publish my change', { ...actor, id: 9, username: 'guest' }));
-      await drainInbox!();
-      await dispatchWebhook(pod, note('also update the summary'));
       await drainInbox!();
       await gate.invokeExtension(tool, { revision: 2 });
       return 'done';

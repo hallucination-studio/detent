@@ -336,7 +336,7 @@ export class ClaudeCodeRunner implements AgentRunner {
       });
       // Give the CLI an opportunity to persist the transcript before closing its transport.
       interrupt = () => {
-        shutdown = setTimeout(() => transport.abort(), t.controller.signal.reason instanceof ColdHold ? 500 : 10000);
+        shutdown = setTimeout(() => transport.abort(), 500);
         void messages.interrupt().catch(error => {
           logError('agent-interrupt', error, secrets);
           transport.abort(t.controller.signal.reason);

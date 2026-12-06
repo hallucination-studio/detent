@@ -261,9 +261,9 @@ it.each([
   { batch: 'system', readers: [1, 2], speakers: [], authorized: false },
   { batch: 'mixed', readers: [1, 2], speakers: [], authorized: false },
   { batch: 'hot system', readers: [1, 2], speakers: [], authorized: false },
-  { batch: 'hot human', readers: [1, 2], speakers: [], authorized: false },
-  { batch: 'mixed revoked', readers: [1], speakers: [], authorized: false },
-  { batch: 'two humans', readers: [1, 3], speakers: [7, 8], authorized: false },
+  { batch: 'hot human', readers: [1, 2, 3], speakers: [7], authorized: true },
+  { batch: 'mixed revoked', readers: [1, 2], speakers: [], authorized: false },
+  { batch: 'two humans', readers: [1, 3], speakers: [8], authorized: false },
 ])('enforces the project, write and continuation scope for $batch', async ({ batch, readers, speakers, authorized }) => {
   const { repo, session, config, gitlab, run } = await turnFixture();
   const user = defineExtensionTool({ name: 'who', schema: {}, description: '', policy: 'readonly',

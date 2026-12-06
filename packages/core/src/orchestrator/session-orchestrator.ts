@@ -165,14 +165,10 @@ export class SessionOrchestrator extends TurnRuntime {
       if (dispatch) {
         if (dispatch.dispatchState === 'UNCONFIRMED') return;
         if (dispatch.dispatchState === 'IN_FLIGHT') {
-          const confirmed = await this.reconcileDispatched(s, dispatch).catch(error => {
-            logError('approval-reconciliation', error, this.secrets);
-            return false;
-          });
-          await this.repo.transitionDispatch(dispatch, active.owner, 'IN_FLIGHT', confirmed ? 'COMPLETED' : 'UNCONFIRMED');
+          await this.repo.transitionDispatch(dispatch, active.owner, 'IN_FLIGHT', 'UNCONFIRMED');
           const pending = await this.repo.getLatestPendingApproval(s.id);
           if (!pending) await this.state(s, 'IDLE');
-          await this.channel(s).createNote(confirmed ? '已从 GitLab 查证审批操作完成。' : '审批操作的远端结果待核对。自动续跑已停止，请先查证执行记录，再由项目成员用 /reset 开始新的任务。');
+          await this.channel(s).createNote('审批操作的远端结果待核对。自动续跑已停止，请先查证执行记录，再由项目成员用 /reset 开始新的任务。');
           return;
         }
         const intent: ParsedUserIntent = { type: dispatch.status === 'REJECTED' ? 'REJECT' : 'APPROVE', username: dispatch.decidedBy!, userId: dispatch.decidedById!,
@@ -203,31 +199,6 @@ export class SessionOrchestrator extends TurnRuntime {
       if (!items.length && reason === 'inbox') return;
       await this.run(s, active, formatInboxMessages(items, this.secrets) || '上轮执行中断，请检查已保存的进度并继续。');
     }, undefined, reason === 'expired' ? candidate.lockExpiresAt! : undefined);
-  }
-  private async reconcileDispatched(s: IssueSessionRow, card: ApprovalRequestRow) {
-    const input = card.toolInput;
-    if (!['detent_create_release','detent_merge_mr'].includes(card.toolName)) return false;
-    if (typeof input.project !== 'string' && typeof input.project !== 'number') return false;
-    const project = await this.gitlab.getProject(input.project);
-    if (card.toolName === 'detent_create_release' && typeof input.tag_name === 'string' && typeof input.commit_sha === 'string') {
-      const tag = await this.gitlab.getTag?.(project.id, input.tag_name);
-      if (!tag || tag.commit.id !== input.commit_sha) return false;
-      if (input.tag_only) return true;
-      const release = await this.gitlab.getRelease?.(project.id, input.tag_name);
-      return release?.commit?.id === input.commit_sha && release.name === (input.release_name ?? input.tag_name) &&
-        release.description === (input.release_notes ?? '');
-    }
-    if (card.toolName === 'detent_merge_mr' && typeof input.mr_iid === 'number') {
-      const row = (await this.repo.listSessionMergeRequests(s.id)).find(m => m.targetProjectId === project.id && m.mrIid === input.mr_iid);
-      if (!row) return false;
-      const mr = await this.gitlab.getMergeRequest?.(project.id, row.mrIid);
-      const bot = this.gitlab.getBotIdentity?.();
-      if (!bot || mr?.state !== 'merged' || mr.merge_user?.id !== bot.id || !mr.merge_commit_sha ||
-          mr.target_branch !== input.target_branch || mr.source_branch !== input.source_branch) return false;
-      await this.repo.markMergeRequestMerged(row.id, mr.merge_commit_sha, bot.username, row.worktreeId);
-      return true;
-    }
-    return false;
   }
   async handleIssueOpened(event: Extract<WebhookEvent, { object_kind: 'issue' }>) {
     const project = event.project.id;
@@ -729,13 +700,7 @@ export class SessionOrchestrator extends TurnRuntime {
     } catch (error) {
       if (!active.ownsLease || s.status === 'DONE') throw error;
       if (decision.dispatchState === 'IN_FLIGHT') {
-        const confirmed = await this.reconcileDispatched(s, decision).catch(cause => { logError('dispatch-reconciliation', cause, secrets); return false; });
-        await this.repo.transitionDispatch(decision, active.owner, 'IN_FLIGHT', confirmed ? 'COMPLETED' : 'UNCONFIRMED');
-        if (confirmed) {
-          await this.state(s, 'IDLE');
-          await channel.createNote('已从 GitLab 查证审批操作完成。');
-          return;
-        }
+        await this.repo.transitionDispatch(decision, active.owner, 'IN_FLIGHT', 'UNCONFIRMED');
         await channel.createNote('远端结果待核对。请先核实审批执行记录，再用 /reset 开始新的任务。');
       }
       else if (decision.dispatchState === 'QUEUED')

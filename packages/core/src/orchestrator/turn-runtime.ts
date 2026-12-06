@@ -19,19 +19,19 @@ import type { SessionChannel } from './channel.js';
 
 export class SessionBusy extends Error {}
 export class StopTurn extends Error {
-  constructor(reason: 'abort' | 'plan' = 'abort') {
+  constructor(readonly reason: 'abort' | 'plan' = 'abort') {
     super(reason === 'plan' ? '> 📋 已切换至方案阶段，正在下方拟定实施方案。' : '本轮已中止。');
   }
 }
 export class TurnPrincipal {
-  constructor(readonly userIds: readonly number[] = [], readonly boundOnly = userIds.length === 0, readonly speaker?: string) {}
+  constructor(readonly userId?: number, readonly speaker?: string) {}
 
   get speakerIds(): readonly number[] {
-    return this.boundOnly ? [] : this.userIds;
+    return this.userId ? [this.userId] : [];
   }
 
   static human(id: number, username: string) {
-    return new TurnPrincipal([id], false, username);
+    return new TurnPrincipal(id, username);
   }
 }
 
@@ -97,6 +97,14 @@ export class TurnRuntime {
     let sandbox: TurnSandbox | undefined;
     let streamer: NoteStreamer | undefined;
     const secrets = this.secrets;
+    const firstCodingTurn = s.lastMessageSeq === 0 && s.permissionMode === 'default';
+    const interruptedStart = async () => {
+      const reason = controller.signal.reason;
+      if (!firstCodingTurn || s.lastMessageSeq !== 0 || !(reason instanceof StopTurn) || reason.reason !== 'plan') return false;
+      const resources = await Promise.all([this.repo.listActiveWorktrees(s.id),
+        this.repo.listSessionMergeRequests(s.id), this.repo.listSessionWatches(s.id)]);
+      return resources.every(rows => rows.length === 0);
+    };
     const start: StartTurn = async ({ heading, footer = '', summary = async () => '' }) => {
       controller.signal.throwIfAborted();
       const resume = !!s.agentSessionId && s.lastMessageSeq > 0;
@@ -146,7 +154,7 @@ export class TurnRuntime {
               await host.checkpoint(workspace, s.id);
             },
             drainInbox: () => host.serialize(async () => {
-              const items = await this.drainInbox(s.id, active, undefined, true);
+              const items = await this.drainInbox(s.id, active);
               if (items.length) {
                 const projects = [...new Set((await this.repo.listActiveWorktrees(s.id)).map(tree => tree.targetProjectId))];
                 for (let i = 0; i < projects.length; i += 8)
@@ -162,7 +170,7 @@ export class TurnRuntime {
         } finally {
           if (active.ownsLease) {
             if (controller.signal.reason instanceof ColdHold) await flush(result !== undefined);
-            else await checkpoint(result !== undefined);
+            else if (!await interruptedStart()) await checkpoint(result !== undefined);
           }
         }
         controller.signal.throwIfAborted();
@@ -193,7 +201,8 @@ export class TurnRuntime {
         const stopped = cause instanceof StopTurn;
         await this.expire(s, options.approvalChannel ?? channel, stopped ? '本轮已中止' : '轮次已结束');
         s.status = stopped ? 'IDLE' : 'FAILED';
-        await this.repo.updateSessionState(s.id, { status: s.status }, s.lockedByPod);
+        if (stopped && await interruptedStart()) s.agentSessionId = null;
+        await this.repo.updateSessionState(s.id, { status: s.status, agentSessionId: s.agentSessionId }, s.lockedByPod);
         try { await channel.syncStatusLabel(s.status); }
         catch (error) { logError('turn-error-label', error, secrets); }
         const message = stopped ? cause.message : formatUserError(cause, secrets);
@@ -206,25 +215,18 @@ export class TurnRuntime {
       if (sandbox) await host.destroy(sandbox);
     }
   }
-  protected async drainInbox(id: string, active: Active, sourceKind?: string, hot = false) {
+  protected async drainInbox(id: string, active: Active, sourceKind?: string) {
     active.controller.signal.throwIfAborted();
     const items = await this.repo.drainSessionInbox(id, active.owner, sourceKind);
     if (items.length) {
       (active.claimed ??= []).push(...items);
-      const previous = active.principal;
-      const users = new Set<number>(hot ? previous.userIds : []);
-      let boundOnly = hot && previous.boundOnly;
-      let speaker = hot ? previous.speaker : undefined;
-      for (const item of items) {
-        if (item.senderId && Number.isSafeInteger(item.senderId) && item.senderId > 0) {
-          users.add(item.senderId);
-          if (item.sourceKind !== 'system') speaker = item.senderUsername ?? undefined;
-        } else if (item.sourceKind === 'system' && item.continuesTurn && previous.speakerIds.length) {
-          for (const id of previous.speakerIds) users.add(id);
-          speaker ??= previous.speaker;
-        } else boundOnly = true;
+      // A continuation inherits its human speaker. Unattributed events use the session's bound projects.
+      const latest = items.slice().reverse().find(item => item.senderId || !item.continuesTurn);
+      if (latest) {
+        const principal = latest.senderId && Number.isSafeInteger(latest.senderId) && latest.senderId > 0
+          ? new TurnPrincipal(latest.senderId, latest.senderUsername ?? undefined) : new TurnPrincipal();
+        await this.setPrincipal(id, active, principal);
       }
-      await this.setPrincipal(id, active, new TurnPrincipal([...users], boundOnly, speaker));
     }
     return items;
   }
@@ -233,8 +235,9 @@ export class TurnRuntime {
     active.principal = principal;
   }
   protected async mayReadProject(session: IssueSessionRow, active: Active, gitlab: Pick<GitLabClient, 'hasApprovalPermission'>, project: number) {
-    const { userIds, boundOnly } = active.principal;
-    if ((boundOnly || !userIds.length) && project !== session.hubProjectId) {
+    const { userId } = active.principal;
+    if (userId) return gitlab.hasApprovalPermission(project, userId, 20);
+    if (project !== session.hubProjectId) {
       const source = parseProjectRoleSourceKey(session.sourceKey) ?? parseRolloutSourceKey(session.sourceKey);
       if (project !== source?.project) {
         const bindings = await Promise.all([this.repo.listActiveWorktrees(session.id), this.repo.listSessionMergeRequests(session.id),
@@ -242,11 +245,11 @@ export class TurnRuntime {
         if (!bindings.some(rows => rows.some(row => row.targetProjectId === project))) return false;
       }
     }
-    return (await Promise.all(userIds.map(id => gitlab.hasApprovalPermission(project, id, 20)))).every(Boolean);
+    return true;
   }
   protected async speakerAuthorized(active: Active, gitlab: Pick<GitLabClient, 'hasApprovalPermission'>, projectId: number) {
-    const ids = active.principal.speakerIds;
-    return ids.length > 0 && (await Promise.all(ids.map(id => gitlab.hasApprovalPermission(projectId, id)))).every(Boolean);
+    const { userId } = active.principal;
+    return !!userId && gitlab.hasApprovalPermission(projectId, userId);
   }
   protected async withLease(
     s: IssueSessionRow,
@@ -298,7 +301,7 @@ export class TurnRuntime {
       const current = await this.repo.getSession(s.id);
       if (current?.lockedByPod !== owner) throw new LeaseLostError();
       active.controller.signal.throwIfAborted();
-      active.principal = new TurnPrincipal(current.continuationSpeakerIds);
+      active.principal = new TurnPrincipal(current.continuationSpeakerIds.length === 1 ? current.continuationSpeakerIds[0] : undefined);
       await fn(current, active);
     } finally {
       clearInterval(timer);

@@ -1,6 +1,6 @@
 import {
   parseProjectRoleSourceKey, encodeProjectRoleSourceKey, sourceKeyKind, parseRolloutSourceKey, encodeEnvOpsSourceKey, parseEnvOpsSourceKey,
-  isNativeTool, nativeRoleAllows, readonlyMayClose, rolloutRootForNextStation, mcpToolPolicy, hasUnsafeMergePaths, hubFrontmatter,
+  isNativeTool, nativeRoleAllows, readonlyMayClose, nextRolloutStation, rolloutRootForNextStation, mcpToolPolicy, hasUnsafeMergePaths, hubFrontmatter,
   manualGitLabWrite, escapeMarkdownCell, formatUserMentions, hasHubUserRole, listActiveUsersByRole, loadHubUsers, logError,
   type DetentCapabilityPack, type TurnProfile, type TurnProfileResolver, type WorkflowApproverTier,
 } from '@detent/core';
@@ -113,10 +113,12 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       usersDoc.directory, bot?.username);
     if ('setupHint' in resolved) return blocked(selected.name ?? 'unavailable', resolved.setupHint);
     const { environments } = resolved;
-    const index = Object.entries(environments ?? {}).filter(([, env]) => env.ownerRefs?.length)
+    const currentEnv = selected.workflow?.environment;
+    const relay = parseRolloutSourceKey(ctx.session.sourceKey);
+    const next = relay && nextRolloutStation[relay.environment];
+    const index = Object.entries(environments ?? {}).filter(([name, env]) => (name === currentEnv || name === next) && env.ownerRefs?.length)
       .map(([name, env]) => name + '=' + ([mentionOwners(env.owners ?? []), env.ownerBot && (bot ? '@' + bot.username : 'Bot')]
         .filter(Boolean).join('、') || '无活跃负责人'));
-    const currentEnv = selected.workflow?.environment;
     const currentOwner = currentEnv && index.find(entry => entry.startsWith(currentEnv + '='));
     const source = parseProjectRoleSourceKey(ctx.session.sourceKey);
     type Approval = NonNullable<ResolverContext['approval']>;
@@ -207,10 +209,10 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
     return {
       ...selected,
       extraSystemPrompt: [selected.extraSystemPrompt, source && '本工单登记工作类型为 ' + source.role + '，来源项目 ID 为 ' + source.project + '。', index.length && '已配置环境负责人：' + index.join('；'),
-        'capabilities.json 和 users.json 由服务端托管，工作区不包含这些文件。' +
-          (currentOwner ? '当前环境与负责人：' + currentOwner + '。' : (currentEnv ? currentEnv + ' 环境尚未配置负责人' : '未配置负责人的环境') + '，沿用默认审批等级与人工合并。'),
+        'capabilities.json 和 users.json 由服务端托管，工作区不包含这些文件。',
+        currentEnv && !currentOwner && currentEnv + ' 环境尚未配置负责人，沿用默认审批等级与人工合并。',
         disabled.length && '当前未开通的能力：' + disabled.join('、') + '。若任务需要其中一项，直接告知用户缺少的能力及配置位置，保留工单等待配置完成。',
-        index.length && bot && `你使用 GitLab 账号 @${bot.username}。仅由本 Bot 负责的非生产环境在创建配置 MR 的同一轮调用 detent_merge_mr，返回 watching 时结束本轮，终态回调后重新核验合并；取得 mergeCommitSha 后提交执行审批。`,
+        currentEnv && botOwner(currentEnv) && bot && `你使用 GitLab 账号 @${bot.username}。仅由本 Bot 负责的非生产环境在创建配置 MR 的同一轮调用 detent_merge_mr，返回 watching 时结束本轮，终态回调后重新核验合并；取得 mergeCommitSha 后提交执行审批。`,
       ].filter(Boolean).join('\n'),
       async canBotMergeMr({ diffs, environment, mr, approvedBy }) {
         if (selected.workflow?.environment !== environment) return { ok: false, reason: 'MR 环境与工单不符' };

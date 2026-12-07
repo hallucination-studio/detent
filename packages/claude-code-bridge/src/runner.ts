@@ -1,4 +1,5 @@
-import { access, mkdir, mkdtemp, readdir, readFile, writeFile, realpath, rm } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { access, lstat, open, mkdir, mkdtemp, readdir, readFile, writeFile, realpath, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -41,6 +42,32 @@ async function extraHubInstructions(root: string) {
     catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
   }
   return '';
+}
+
+async function openingSkills(root: string) {
+  const dir = join(root, 'skills');
+  const info = await lstat(dir).catch(error => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (!info?.isDirectory()) return '';
+  const entries = (await readdir(dir, { withFileTypes: true })).filter(entry => entry.isDirectory())
+    .map(entry => entry.name).filter(name => /^[a-zA-Z0-9_.-]+$/.test(name)).sort().slice(0, 32);
+  const items: string[] = [];
+  for (const name of entries) {
+    const path = 'skills/' + name + '/SKILL.md';
+    const handle = await open(join(root, path), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+      if (error.code !== 'ENOENT' && error.code !== 'ELOOP') throw error;
+    });
+    if (!handle) continue;
+    try {
+      if (!(await handle.stat()).isFile()) continue;
+      const bytes = Buffer.alloc(8192);
+      const { bytesRead } = await handle.read(bytes);
+      const metadata = hubMarkdownMetadata(bytes.toString('utf8', 0, bytesRead));
+      if (metadata) items.push(path + ' — ' + [metadata.name, metadata.description].join(' · ').replace(/\s+/g, ' ').slice(0, 160));
+    } finally { await handle.close(); }
+  }
+  return items.length ? '可选技能（按本单交付物选读）：\n' + items.join('\n') : '';
 }
 
 async function selectedAgent(turn: TurnInput, builtins: string[]) {
@@ -240,8 +267,8 @@ export class ClaudeCodeRunner implements AgentRunner {
         prompt: redact(t.resume || session.resetAt ? t.prompt : [
           `当前 Hub 工单 #${session.hubIssueIid}。下文是本轮任务。工作区规范和当前角色规程已加载，可以直接使用。`,
           '从与任务匹配的 skills/<name>/SKILL.md 或已知目标仓入口开始。跳过根目录扫描、规范与角色文件复读，以及对当前工单的回查。',
-          t.prompt,
-        ].join('\n\n')),
+          await openingSkills(sandbox.workspaceRoot), t.prompt,
+        ].filter(Boolean).join('\n\n')),
         options: {
           hooks: {
             PreToolUse: [{ onFailure: 'block', hooks: [async (input, id, ctx) => {
@@ -411,6 +438,8 @@ export class ClaudeCodeRunner implements AgentRunner {
       if (interrupt) t.controller.signal.removeEventListener('abort', interrupt);
       if (macTemp && !sandbox.scratchDirectory) await rm(macTemp, { recursive: true, force: true }).catch(error => logError('bash-scratch-cleanup', error, secrets));
       trace.finish(t.controller.signal.reason instanceof ColdHold);
+      if (model) console.info('[detent:turn-summary] ' + JSON.stringify({ hub: session.hubProjectId, issue: session.hubIssueIid,
+        mode: gate.readonly ? 'readonly' : session.permissionMode, ...model.stats, ...trace.summary() }));
     }
   }
 }

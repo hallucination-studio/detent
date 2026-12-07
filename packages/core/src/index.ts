@@ -39,5 +39,5 @@ export type {
 export { createDecisionClient, resolveJevEndpoint, type DecisionClient, type DecisionQuestion, type DecisionAnswer, type JevProvider } from './decision/jev-client.js';
 export { requiresShellApproval } from './agent/shell-permissions.js';
 export { encodeRolloutSourceKey, parseRolloutSourceKey, encodeEnvOpsSourceKey, parseEnvOpsSourceKey,
-  encodeProjectRoleSourceKey, parseProjectRoleSourceKey, sourceKeyKind, sourceHash, rolloutRootForNextStation } from './orchestrator/source-key.js';
+  encodeProjectRoleSourceKey, parseProjectRoleSourceKey, sourceKeyKind, sourceHash, nextRolloutStation, rolloutRootForNextStation } from './orchestrator/source-key.js';
 export { readonlyMayClose } from './orchestrator/close-issue.js';

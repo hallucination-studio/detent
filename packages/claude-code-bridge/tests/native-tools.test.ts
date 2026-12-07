@@ -280,11 +280,12 @@ it.each([
   const root = await mkdtemp(join(tmpdir(), 'detent-native-plan-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const plan = 'Update the configuration and verify the rollout.';
-  let opening = '';
+  let opening = '', planningInstructions = '';
   let calls = 0;
   const baseUrl = await localModel((messages, system) => {
     if (++calls === 1) {
       opening = messages;
+      planningInstructions = system;
       const file = (messages + system).match(/\/[^\s"'<>\\]*\/\.agent\/plans\/[^\s"'<>\\]+?\.md/)?.[0];
       if (file) return { type: 'tool_use', id: 'toolu_write', name: 'Write', input: { file_path: file, content: plan } };
       return { type: 'text', text: 'Missing native plan path' };
@@ -297,6 +298,12 @@ it.each([
   const session = await repo.getOrCreateSession(1, 42, 'Plan');
   const gitlab = { ...await bareProjects(root), createIssueNote: vi.fn(async () => ({ id: 7 })),
     updateIssueNote: vi.fn(), syncIssueStatusLabel: vi.fn(), getIssue: vi.fn(), hasApprovalPermission: vi.fn(async () => true) };
+  const seed = join(root, 'seed');
+  await mkdir(join(seed, 'skills', 'release'), { recursive: true });
+  await writeFile(join(seed, 'skills', 'release', 'SKILL.md'), '---\nname: release\ndescription: Verify release inputs\n---\nPrivate skill body marker');
+  await git(['add', 'skills'], seed, root);
+  await git(['commit', '-m', 'add release skill'], seed, root);
+  await git(['push', join(root, '1.git'), 'main'], seed, root);
   const runner = new ClaudeCodeRunner(config);
   const run = vi.spyOn(runner, 'run');
   const pod = new SessionOrchestrator(config, repo, gitlab, runner, tools ? {
@@ -304,7 +311,11 @@ it.each([
   } : {});
   await pod.handleUserIntent(1, 42, { type: 'PLAN', username: 'dev', userId: 7, comment: 'Plan the rollout' });
   expect(opening).toContain('当前 Hub 工单 #42');
+  expect(opening).toContain('skills/release/SKILL.md');
+  expect(opening).toContain('Verify release inputs');
+  expect(opening).not.toContain('Private skill body marker');
   expect(opening).toContain('Plan the rollout');
+  expect(planningInstructions).toContain('下游工单的验收条件列为交接项');
   expect(run.mock.calls[0][0].controller.signal.reason).toMatchObject({ submittedPlan: plan });
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_PLAN', lockedByPod: null });
   expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'PLAN', gitlabNoteId: 7 });

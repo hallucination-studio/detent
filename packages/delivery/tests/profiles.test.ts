@@ -89,6 +89,7 @@ it('uses the current assignees for unified closure and plan-mode close approval'
   expect(unassigned.enabledExtensionTools).toEqual(expect.arrayContaining(['jms_list_assets', 'jms_list_nodes', 'jms_exec']));
   const explicit = await resolve(['role::code-delivery']);
   expect(explicit.profile.enabledExtensionTools).toEqual(unassigned.enabledExtensionTools);
+  expect(unassigned.extraSystemPrompt).not.toMatch(/当前环境与负责人|沿用默认审批等级与人工合并|已配置环境负责人/);
   assignees.push(bot);
   const assigned = await currentProfile(context);
   expect(assigned).toMatchObject({ name: 'code-delivery', assignedToBot: true, closePolicy: 'auto', allowPlanCloseApproval: true });

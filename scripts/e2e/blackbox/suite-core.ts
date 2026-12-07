@@ -1,3 +1,4 @@
+import { openingPlanTools } from '../sop-scenarios.js';
 import { healthCheck, passedHealthCheck, repositoryCheck, seedHealthCheck } from '../repository-check.js';
 import assert from 'node:assert/strict';
 import { checkReleaseArtifact, hasRolloutAcceptance, seedReleasePipeline } from '../scenario-checks.js';
@@ -137,9 +138,13 @@ export async function C4(h: Driver) {
   await h.gl.upsertFile(web.id, 'README.md', '# Demo API ' + tag + '\n', 'Document the release', 'feat/version', undefined, 'dev');
   const sha = await h.merge(await h.gl.openMr(web.id, 'feat/version', 'Update application version'));
   assert.equal((await h.gl.getFile(web.id, 'VERSION', sha)).trim(), tag);
+  const openedAt = Date.now();
   const iid = await h.open('发布 demo-api 并晋级生产', '/plan\n请把 ' + web.path_with_namespace + ' 刚合并的提交 ' + sha +
     ' 定版为 1.37.0，创建 GitLab Release。镜像已就绪，请依次派发 dev、pre、prod 三个独立部署工单。', 'role::code-delivery');
-  await h.vote(iid, await h.card(iid, '实施方案审批'), 'dev');
+  const plan = await h.card(iid, '实施方案审批');
+  console.log('C4 initial Issue to plan card: ' + (Date.now() - openedAt) + ' ms');
+  console.log('C4 planning tools ' + JSON.stringify(await openingPlanTools(h.ctx.db, hub, iid, helm)));
+  await h.vote(iid, plan, 'dev');
   const release = await h.card(iid, 'GitLab 发布审批');
   assert.equal(await h.gl.getTag(web.id, tag), null);
   await h.vote(iid, release, 'dev');

@@ -29,6 +29,38 @@ type Context = {
 
 class UnexpectedParkedState extends Error {}
 
+export async function openingPlanTools(db: Pick<Pool, 'execute'>, hub: number, iid: number, configProject: Project) {
+  const [messages] = await db.execute<RowDataPacket[]>(`SELECT m.raw_json_line FROM session_messages m
+    JOIN issue_sessions s ON s.id=m.session_id WHERE s.hub_project_id=? AND s.hub_issue_iid=? ORDER BY m.seq`, [hub, iid]);
+  const ids = new Set<string>();
+  const opening = { tools: 0, contextReads: 0, fullGlobs: 0, workspaceGlobs: 0, currentIssueReads: 0,
+    configCalls: 0, jumpserverCalls: 0, exitPlan: false };
+  for (const row of messages) {
+    const blocks = JSON.parse(row.raw_json_line).message?.content;
+    if (!Array.isArray(blocks)) continue;
+    for (const block of blocks) {
+      if (block.type !== 'tool_use' || ids.has(block.id)) continue;
+      ids.add(block.id);
+      opening.tools++;
+      const name = String(block.name).replace(/^mcp__detent__/, '');
+      const input = block.input ?? {};
+      if (name === 'ExitPlanMode') { opening.exitPlan = true; return opening; }
+      if (name === 'Read' && /(?:^|\/)(?:AGENTS|CLAUDE|code-delivery)\.md$/.test(input.file_path)) opening.contextReads++;
+      if (name === 'Glob' && input.pattern === '**/*') {
+        opening.fullGlobs++;
+        if (!input.path || input.path === '.' || String(input.path).endsWith('/workspace')) opening.workspaceGlobs++;
+      }
+      if (name === 'detent_read_hub_issue' && Number(input.issue_iid) === iid) opening.currentIssueReads++;
+      if (name.startsWith('jms_')) opening.jumpserverCalls++;
+      const resource = String(input.path ?? '').split('/projects/')[1]?.split(/[/?]/)[0];
+      const project = String(input.project ?? input.target_project_id ?? resource ?? '');
+      if ([String(configProject.id), configProject.path_with_namespace, encodeURIComponent(configProject.path_with_namespace)].includes(project) ||
+          String(input.file_path ?? input.path ?? '').includes('projects/' + configProject.path_with_namespace.split('/').at(-1) + '__')) opening.configCalls++;
+    }
+  }
+  return opening;
+}
+
 export class Scenario {
   private noteTarget?: { iid: number; mrProject?: number };
   constructor(readonly ctx: Context) {}
@@ -743,17 +775,7 @@ async function sop7(h: Scenario) {
   const plan = await h.state(iid, 'WAITING_PLAN');
   const planCard = await h.card(plan, 'PLAN');
   console.log('SOP7 initial Issue to plan card: ' + (Date.now() - started) + ' ms');
-  const toolIds = new Set<string>();
-  const opening = { tools: 0, contextReads: 0, fullGlobs: 0, currentIssueReads: 0 };
-  for await (const { block } of h.transcriptBlocks(plan)) {
-    if (block.type !== 'tool_use' || toolIds.has(block.id)) continue;
-    toolIds.add(block.id);
-    opening.tools++;
-    if (block.name === 'Read' && /(?:^|\/)(?:AGENTS|CLAUDE|code-delivery)\.md$/.test(block.input?.file_path)) opening.contextReads++;
-    if (block.name === 'Glob' && block.input?.pattern === '**/*') opening.fullGlobs++;
-    if (block.name.endsWith('detent_read_hub_issue') && Number(block.input?.issue_iid) === iid) opening.currentIssueReads++;
-  }
-  console.log('SOP7 planning tools ' + JSON.stringify(opening));
+  console.log('SOP7 planning tools ' + JSON.stringify(await openingPlanTools(h.ctx.db, h.ctx.hub, iid, helm)));
   await h.approve(iid, planCard, 'dev');
   const { issue, mr } = await h.openedMr(iid, plan, helm);
   assert.deepEqual(await h.gl.fileBytes(helm.id, legacy, mr.sha), original);

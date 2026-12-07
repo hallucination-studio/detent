@@ -31,7 +31,7 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
   actors: () => readonly (number | null)[], publicUrl?: string) {
   return defineExtensionTool({
     name: 'detent_gitlab_api', policy: 'by_input',
-    description: '调用 GitLab REST API v4。path 以 /api/v4/ 开头，写入时说明原因。' +
+    description: '调用 GitLab REST API v4。path 以 /api/v4/ 开头。repository/files/<file_path> 中的文件路径作为一个参数编码，目录分隔符 / 写作 %2F。写入时说明原因。' +
       '创建或修复 Detent 托管项目回调时 body.url 填字面值 $detent_webhook。启用分支晋级时同时传入布尔 push_events: true。',
     schema: { method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE']), path: z.string().max(4096),
       body: z.unknown().optional(), reason: z.string().max(500).optional() },

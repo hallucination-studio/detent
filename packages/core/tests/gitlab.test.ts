@@ -450,3 +450,17 @@ it('confines generic requests to v4, pins hook credentials and scrubs returned s
   http.mockResolvedValueOnce(Response.json([{ id: 1, url: 'https://chat.test/secret' }, { id: 2, url: 'https://hub.test/webhooks/gitlab' }]));
   expect(await client.api('GET', '/api/v4/projects/7/hooks')).toEqual([{ id: 1, url: '***' }, { id: 2, url: 'https://hub.test/webhooks/gitlab' }]);
 });
+
+it('times each logical invocation once across SDK hooks, result delivery and interruption', () => {
+  const trace = new ToolTrace(vi.fn(), text => text);
+  const step = trace.handler('Read', { file: 'app' });
+  expect(trace.sdkCall('sdk-id', 'Read', { file: 'app' })).toBe(step);
+  trace.update(step, 'ok');
+  const once = trace.summary();
+  trace.update(step, 'ok');
+  expect(trace.summary()).toEqual(once);
+  trace.pending(trace.sdkCall('another', 'Grep', {}));
+  trace.finish(false);
+  expect(trace.summary().toolCalls).toBe(2);
+  expect(trace.summary().toolMs).toBeGreaterThanOrEqual(0);
+});

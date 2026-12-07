@@ -125,6 +125,7 @@ function podHandle(env: Record<string, string>, audit: Audit, signal: AbortSigna
       for (const [stream, name] of [[child.stdout, 'stdout'], [child.stderr, 'stderr']] as const) {
         createInterface({ input: stream }).on('line', line => {
           audit.scan(line, id + ' ' + name);
+          if (name === 'stdout' && line.startsWith('[detent:turn-summary] ')) console.log(audit.redact(line));
           tail.push(audit.redact(line).slice(-500));
           if (tail.length > 20) tail.shift();
         });

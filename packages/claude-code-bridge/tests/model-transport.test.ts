@@ -62,6 +62,7 @@ it('returns bounded redacted model errors even if the upstream keeps the error s
     const body = await res.text();
     expect(body).toContain('Model HTTP 429: quota exceeded: ***');
     expect(body.length).toBeLessThan(330);
+    expect(proxy.stats).toMatchObject({ modelCalls: 1, usageReports: 0, inputTokens: 0 });
     expect(body).not.toContain(secret);
     expect(logs).toHaveBeenCalledWith(expect.stringContaining('[detent:model-transport] Model HTTP 429 quota exceeded: ***'));
     expect(logs.mock.calls.flat().join(' ')).not.toContain(secret);
@@ -123,4 +124,35 @@ it('estimates unsupported token counts and preserves main request errors and mea
     upstream.closeAllConnections();
     await new Promise<void>(resolve => upstream.close(() => resolve()));
   }
+});
+
+it('measures streamed Messages usage once and excludes token-count requests', async () => {
+  const stream = [
+    'event: message_start', 'data: {"type":"message_start","message":{"usage":{"input_tokens":8,"cache_read_input_tokens":12,"output_tokens":1}}}', '',
+    'event: content_block_delta', 'data: ' + 'x'.repeat(150_000), '',
+    'event: message_delta', 'data: {"type":"message_delta","usage":{"output_tokens":3}}', '',
+    'event: message_delta', 'data: {"type":"message_delta","usage":{"output_tokens":7}}', '', '',
+  ].join('\r\n');
+  const upstream = createServer((req, res) => {
+    if (req.url?.includes('count_tokens')) { res.end('{"input_tokens":999}'); return; }
+    if (req.url?.endsWith('?json')) { res.end(JSON.stringify({ usage: { input_tokens: 13, output_tokens: 2 } })); return; }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(stream.slice(0, 43));
+    setImmediate(() => res.end(stream.slice(43)));
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  const proxy = await openModelTransport('http://127.0.0.1:' + (upstream.address() as AddressInfo).port, '', []);
+  try {
+    for (const path of ['/v1/messages/count_tokens', '/v1/messages']) {
+      const response = await fetch(proxy.url + path, { method: 'POST', headers: { authorization: 'Bearer detent-local' }, body: '{}' });
+      const body = await response.text();
+      if (path === '/v1/messages') expect(body).toBe(stream);
+    }
+    expect(proxy.stats).toMatchObject({ modelCalls: 1, firstBytes: 1, usageReports: 1, inputTokens: 8, cacheReadTokens: 12, outputTokens: 7 });
+    expect(proxy.stats.modelMs).toBeGreaterThanOrEqual(proxy.stats.firstByteMs);
+    const json = await fetch(proxy.url + '/v1/messages?json', { method: 'POST', headers: { authorization: 'Bearer detent-local' }, body: '{}' });
+    await json.text();
+    expect(proxy.stats).toMatchObject({ modelCalls: 2, usageReports: 2, inputTokens: 21, cacheReadTokens: 12, outputTokens: 9 });
+  } finally { proxy.close(); upstream.close(); upstream.closeAllConnections(); }
 });

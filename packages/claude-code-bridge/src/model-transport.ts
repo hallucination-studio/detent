@@ -1,4 +1,5 @@
 import { formatHttpError, logError, mcpToolPolicy, redactGitUrl, scrubJson, type McpServerSpec } from '@detent/core';
+import { modelMetrics } from './model-metrics.js';
 import { once } from 'node:events';
 import { createServer, request as httpRequest, type IncomingMessage } from 'node:http';
 import { request as httpsRequest } from 'node:https';
@@ -43,6 +44,7 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
     'metadata', 'stop_sequences', 'temperature', 'top_k', 'top_p', 'thinking', 'output_config', 'service_tier']);
   const blockTypes = new Set(['text', 'image', 'document', 'tool_use', 'tool_result', 'thinking', 'redacted_thinking',
     'server_tool_use', 'web_search_tool_result', 'search_result', 'container_upload']);
+  const metrics = modelMetrics();
   const server = createServer(async (req, res) => {
     const path = req.url ?? '';
     if (req.method !== 'POST' || !/^\/v1\/messages(?:\/count_tokens)?(?:\?[^#]*)?$/.test(path) ||
@@ -115,8 +117,13 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
       if (res.headersSent) res.destroy();
       else res.writeHead(502).end('Model request failed: ' + detail);
     }
+    const measurement = path.split('?', 1)[0] === '/v1/messages' ? metrics.begin() : undefined;
     const upstream = send(base.href.replace(/\/$/, '') + path, { method: 'POST', headers }, async response => {
       const status = response.statusCode ?? 502;
+      if (measurement && status < 300) {
+        const stream = response.headers['content-type']?.includes('text/event-stream') ?? false;
+        response.on('data', (chunk: Buffer) => measurement.data(chunk, stream));
+      }
       if (path.split('?', 1)[0] === '/v1/messages/count_tokens' && [400, 404, 405, 501].includes(status)) {
         response.destroy();
         const input_tokens = Math.max(1, Math.ceil(Buffer.byteLength(body) / 3));
@@ -139,16 +146,17 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
       response.pipe(res);
     });
     upstream.on('error', socketError);
-    res.on('close', () => upstream.destroy());
+    res.on('close', () => { measurement?.finish(); upstream.destroy(); });
     upstream.end(body);
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   return {
+    stats: metrics.stats,
     url: 'http://127.0.0.1:' + (server.address() as AddressInfo).port,
     // Compatible Messages gateways accept the current tool list at the top level.
     // Let the SDK assemble it instead of inserting beta tool changes into resumed turns.
     sdkEnv: base.hostname === 'api.anthropic.com' ? {} : { CLAUDE_CODE_MODEL_CAPABILITIES: '-mid_conv_tool_change' },
-    close: () => { server.close(); server.closeAllConnections(); },
+    close: () => { metrics.close(); server.close(); server.closeAllConnections(); },
   };
 }

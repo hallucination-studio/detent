@@ -1,7 +1,7 @@
 import { StringDecoder } from 'node:string_decoder';
 
 export function modelMetrics() {
-  const stats = { modelCalls: 0, modelMs: 0, firstBytes: 0, firstByteMs: 0, firstTokens: 0, firstTokenMs: 0,
+  const stats = { modelCalls: 0, modelMs: 0, connections: 0, connectMs: 0, firstBytes: 0, firstByteMs: 0, firstTokens: 0, firstTokenMs: 0,
     usageReports: 0, cacheCreationReports: 0, inputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0, outputTokens: 0 };
   const active = new Set<() => void>();
   function begin() {
@@ -66,7 +66,12 @@ export function modelMetrics() {
       }
     }
     active.add(finish);
-    return { data, finish };
+    function connected() {
+      if (!active.has(finish)) return;
+      stats.connections++;
+      stats.connectMs += Math.round(performance.now() - start);
+    }
+    return { data, finish, connected };
   }
   return { stats, begin, close() { for (const finish of active) finish(); } };
 }

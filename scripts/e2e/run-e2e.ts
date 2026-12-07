@@ -260,8 +260,9 @@ async function runIsolated(name: SopName, signal: AbortSignal, image: string) {
       DETENT_SECRET_JMS_AK_ID: stack.jumpserverAccessKeyId, DETENT_SECRET_JMS_AK_SECRET: stack.jumpserverAccessKeySecret,
       ...(selected.includes('sop16') && { WATCHDOG_INTERVAL_MS: '15000' }),
       DELIVERY_JOB_POLL_INTERVAL_MS: '1000',
-    });
-    for (const stream of [pod.child.stdout, pod.child.stderr])
+    }, signal, gitlab.groupPath);
+    const child = await pod.started;
+    for (const stream of [child.stdout, child.stderr])
       createInterface({ input: stream }).on('line', line => console.log('[delivery] ' + audit.redact(line)));
     const context = { db, gitlab, stack, hub: hub.id, web, api, ansible, helm, groupPath: gitlab.groupPath, helmPath, botId, timeoutMs,
       redact: (text: string) => audit.redact(text), webhookUrl, checkRunning, registerProject: (id: number) => projectIds.add(id) };

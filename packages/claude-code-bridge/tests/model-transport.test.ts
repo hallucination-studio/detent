@@ -150,7 +150,9 @@ it('measures streamed Messages usage once and excludes token-count requests', as
       const body = await response.text();
       if (path === '/v1/messages') expect(body).toBe(stream);
     }
-    expect(proxy.stats).toMatchObject({ modelCalls: 1, firstBytes: 1, firstTokens: 1, cacheCreationReports: 1, cacheCreationTokens: 0, usageReports: 1, inputTokens: 8, cacheReadTokens: 12, outputTokens: 7 });
+    expect(proxy.stats).toMatchObject({ modelCalls: 1, connections: 1, firstBytes: 1, firstTokens: 1, cacheCreationReports: 1, cacheCreationTokens: 0, usageReports: 1, inputTokens: 8, cacheReadTokens: 12, outputTokens: 7 });
+    expect(proxy.stats.connectMs).toBeGreaterThanOrEqual(0);
+    expect(proxy.stats.firstByteMs).toBeGreaterThanOrEqual(proxy.stats.connectMs);
     expect(proxy.stats.modelMs).toBeGreaterThanOrEqual(proxy.stats.firstTokenMs);
     expect(proxy.stats.firstTokenMs).toBeGreaterThanOrEqual(proxy.stats.firstByteMs);
     const json = await fetch(proxy.url + '/v1/messages?json', { method: 'POST', headers: { authorization: 'Bearer detent-local' }, body: '{}' });

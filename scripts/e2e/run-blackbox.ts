@@ -119,8 +119,8 @@ function podHandle(caseId: string, env: Record<string, string>, audit: Audit, si
       assert.ok(!active);
       const sandbox = '/tmp/detent-sandboxes';
       audit.sandbox(sandbox);
-      active = startCasePod(image, { ...env, POD_ID: id, EPHEMERAL_ROOT: sandbox }, groupPath);
-      const { child } = active;
+      active = startCasePod(image, { ...env, POD_ID: id, EPHEMERAL_ROOT: sandbox }, signal, groupPath);
+      const child = await active.started;
       tail.length = 0;
       for (const [stream, name] of [[child.stdout, 'stdout'], [child.stderr, 'stderr']] as const) {
         createInterface({ input: stream }).on('line', line => {

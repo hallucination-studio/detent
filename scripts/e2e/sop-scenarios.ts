@@ -247,10 +247,22 @@ export class Scenario {
   }
 
   async mrWatch(session: Session, mr: MR, status: 'PENDING' | 'RESOLVED') {
-    const watches = await this.rows("SELECT id, status FROM session_watches WHERE session_id=? AND watch_kind='merge_request' AND target_project_id=? AND resource_iid=?",
-      [session.id, mr.target_project_id, mr.iid]);
-    assert.deepEqual(watches.map(w => w.status), [status], 'Expected one ' + status + ' watch for ' + mr.target_project_id + '!' + mr.iid);
-    return watches[0];
+    const watches = await this.rows(`SELECT w.id, w.status, w.result_summary, EXISTS (
+      SELECT 1 FROM session_inbox i WHERE i.session_id=w.session_id AND i.source_kind='system' AND i.status='CONSUMED'
+      AND i.continues_turn=1 AND i.consumed_at>=w.resolved_at AND LOCATE(w.result_summary, i.content)>0
+      ) AS woke FROM session_watches w WHERE w.session_id=? AND w.watch_kind='merge_request'
+      AND w.target_project_id=? AND w.resource_iid=?`, [session.id, mr.target_project_id, mr.iid]);
+    const pending = watches.filter(w => w.status === 'PENDING');
+    const target = mr.target_project_id + '!' + mr.iid;
+    if (status === 'PENDING') {
+      assert.equal(pending.length, 1, 'Expected one active MR watch for ' + target);
+      return pending[0];
+    }
+    assert.equal(pending.length, 0, 'Merged MR retained an active watch for ' + target);
+    const merged = watches.find(w => w.status === 'RESOLVED' && w.woke && w.result_summary?.split(' · ').includes('merged'));
+    assert.ok(merged, 'Missing consumed merge wake for ' + target);
+    console.log('  Consumed merge wake for ' + target + ' (' + watches.filter(w => w.status === 'CANCELED').length + ' canceled, 0 pending)');
+    return merged;
   }
 
   async linkedMrs(session: Session, projects: Project[]) {
@@ -772,7 +784,12 @@ async function sop7(h: Scenario) {
   const started = Date.now();
   const iid = await h.openPlan('给 demo-api 挂载生产配置并部署',
     `请更新 ${helm.path_with_namespace}，让 demo-api 挂载新的应用配置 ConfigMap。生产环境需要 APP_ENV=prod 和 LOG_LEVEL=info，请保留单独调整生产配置的能力。通过 target-node-01 部署到集群的 demo-e2e 命名空间，然后核实部署状态。`, 'role::code-delivery,env::prod');
-  const plan = await h.state(iid, 'WAITING_PLAN');
+  let plan = await h.state(iid, ['WAITING_TOOL', 'WAITING_PLAN']);
+  while (plan.status === 'WAITING_TOOL') {
+    await h.card(plan, 'ASK_USER', 'AskUserQuestion');
+    await h.gl.postNote(h.ctx.hub, iid, '生产配置由 ConfigMap 提供给应用，环境变量或挂载文件均可。请按工单范围拟定方案，部署仍需单独审批。', 'dev');
+    plan = await h.state(iid, ['WAITING_TOOL', 'WAITING_PLAN'], plan.last_message_seq);
+  }
   const planCard = await h.card(plan, 'PLAN');
   console.log('SOP7 initial Issue to plan card: ' + (Date.now() - started) + ' ms');
   console.log('SOP7 planning tools ' + JSON.stringify(await openingPlanTools(h.ctx.db, h.ctx.hub, iid, helm)));

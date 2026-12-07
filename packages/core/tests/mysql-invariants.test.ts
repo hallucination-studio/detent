@@ -1,3 +1,4 @@
+import { Scenario } from '../../../scripts/e2e/sop-scenarios.js';
 import { randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
@@ -100,10 +101,19 @@ describe.runIf(process.env.DETENT_TEST_MYSQL === '1')('MySQL 8 session recovery'
       successor.createSessionWatches([{ ...target, waitMode: 'all', targetStates: ['close', 'merge'] }])]);
     expect(first.id).toBe(second.id);
     expect(await writer.listSessionWatches(id, true)).toHaveLength(1);
-    const match = { watchId: first.id, eventKey: 'merge', resultSummary: 'merged' };
+    const match = { watchId: first.id, eventKey: 'a'.repeat(64), resultSummary: project + '!1 · merged' };
     await Promise.all([writer.resolveSessionWatches([match]), successor.resolveSessionWatches([match])]);
     expect(await writer.acquireSessionLease(id, 'watch-consumer', 60)).toBe(true);
-    expect(await writer.drainSessionInbox(id, 'watch-consumer')).toHaveLength(1);
+    const claims = await writer.drainSessionInbox(id, 'watch-consumer');
+    expect(claims).toHaveLength(1);
+    const scenario = new Scenario({ db: pool, checkRunning() {}, timeoutMs: 5000 } as Scenario['ctx']);
+    const issue = { id } as Parameters<Scenario['mrWatch']>[0];
+    const mr = { target_project_id: project, iid: 1 } as Parameters<Scenario['mrWatch']>[1];
+    await expect(scenario.mrWatch(issue, mr, 'RESOLVED')).rejects.toThrow('Missing consumed merge wake');
+    const message = { seq: 1, messageUuid: null, messageType: 'user', rawJsonLine: '{"type":"user"}' };
+    await writer.appendIncrementalMessages(id, [message], 'watch-consumer', claims.map(c => c.id));
+    expect((await scenario.mrWatch(issue, mr, 'RESOLVED')).id).toBe(first.id);
+    await writer.releaseSessionLease(id, 'watch-consumer');
   });
 
   it('retains a committed webhook across worker death and fences the first consumer after takeover', async () => {

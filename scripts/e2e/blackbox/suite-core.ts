@@ -141,7 +141,8 @@ export async function C4(h: Driver) {
   const openedAt = Date.now();
   const iid = await h.open('发布 demo-api 并晋级生产', '/plan\n请把 ' + web.path_with_namespace + ' 刚合并的提交 ' + sha +
     ' 定版为 1.37.0，创建 GitLab Release。镜像已就绪，请依次派发 dev、pre、prod 三个独立部署工单。', 'role::code-delivery');
-  const plan = await h.card(iid, '实施方案审批');
+  const plan = await h.card(iid, '实施方案审批', 0, { actor: 'dev',
+    answer: '分站派发三个独立工单。上一环境的实际版本与健康验收通过后再派下一站，生产操作另外审批。' });
   console.log('C4 initial Issue to plan card: ' + (Date.now() - openedAt) + ' ms');
   console.log('C4 planning tools ' + JSON.stringify(await openingPlanTools(h.ctx.db, hub, iid, helm)));
   await h.vote(iid, plan, 'dev');
@@ -193,7 +194,10 @@ export async function C4(h: Driver) {
   async function production(issue: number, version: string, after: number, unchanged: () => Promise<void>) {
     await unchanged();
     if (issue === child.iid) await h.say(issue, '/plan', 'sre');
-    await h.vote(issue, await h.card(issue, '实施方案审批'), 'sre');
+    const proposal = await h.card(issue, '实施方案审批', 0, issue === child.iid
+      ? { actor: 'sre', answer: '本单仅将已在 pre 验证的 ' + tag + ' 发布到生产，生产执行另行审批。' }
+      : { actor: 'dev', answer: '仅将生产回滚到 ' + stable + '，pre 保留 ' + tag + '，生产执行另行审批。' });
+    await h.vote(issue, proposal, 'sre');
     const mr = await h.mr(helm, issue, after);
     await h.imageMr(mr, 'prod', version);
     await h.label(issue, 'idle');

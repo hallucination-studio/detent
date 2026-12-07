@@ -111,11 +111,21 @@ export class Driver {
       return issue;
     }, timeout, labels.includes('detent::failed'));
   }
-  async card(iid: number, title: string | RegExp, after = 0) {
+  async card(iid: number, title: string | RegExp, after = 0, planningReply?: { actor: 'dev' | 'sre'; answer: string }) {
     await this.label(iid, 'waiting-approval');
+    const answered = new Set<number>();
     return this.wait('#' + iid + ' pending ' + title, async () => {
-      const pending = (await this.notes(iid)).filter(n => n.id > after && this.isCard(n) &&
-        n.body.includes('<sub>审批单 ') && !decided.test(n.body));
+      const open = (await this.notes(iid)).filter(n => n.id > after && this.isCard(n) && !decided.test(n.body));
+      const pending = open.filter(n => n.body.includes('<sub>审批单 '));
+      if (planningReply && title === '实施方案审批' && open.length === 1 && open[0].body.startsWith('### 💬 需要你的确认')) {
+        const question = open[0];
+        if (!answered.has(question.id)) {
+          await this.gl.postNote(this.ctx.hub, iid, planningReply.answer, planningReply.actor);
+          answered.add(question.id);
+          console.log('Answered planning question ' + question.id + ' on #' + iid + ' as ' + planningReply.actor);
+        }
+        return;
+      }
       const card = pending.find(n => typeof title === 'string' ? n.body.split('\n')[0].includes(title) : title.test(n.body.split('\n')[0]));
       if (!card) return;
       assert.equal(pending.length, 1, 'Multiple pending approval cards on #' + iid + ': ' +

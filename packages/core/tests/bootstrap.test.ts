@@ -109,6 +109,21 @@ it('reports a failed Hub Issue on the first unsuccessful probe and accepts an ex
   await expect(h.label(42, 'failed')).resolves.toMatchObject({ state: 'opened' });
 });
 
+it('answers each live planning question once and waits for a separate approval card', async () => {
+  const bot = { username: 'detent-bot' };
+  const question = { id: 4, author: bot, body: '### 💬 需要你的确认\n派发节奏？' };
+  const plan = { id: 5, author: bot, body: '### 实施方案审批\n| 项目 | 内容 |\n👍 /approve 👎 /reject\n<sub>审批单 plan</sub>' };
+  const closed = { ...question, id: 2, body: question.body + '\n💬 **已回答**' };
+  const foreign = { ...question, id: 3, author: { username: 'someone' } };
+  const gl = { accounts: { bot: bot.username }, getIssue: async () => ({ state: 'opened', labels: ['detent::waiting-approval'] }),
+    listIssueNotes: vi.fn().mockResolvedValueOnce([foreign, closed]).mockResolvedValueOnce([question]).mockResolvedValueOnce([question])
+      .mockResolvedValue([plan, closed]), postNote: vi.fn(), awardThumbsUp: vi.fn() };
+  const h = new Driver({ gl, hub: 9, pod: { check() {} }, timeout: 10000 } as unknown as Context);
+  expect(await h.card(1, '实施方案审批', 0, { actor: 'dev', answer: '上一站验收通过后再派下一站。' })).toEqual(plan);
+  expect(gl.postNote).toHaveBeenCalledExactlyOnceWith(9, 1, '上一站验收通过后再派下一站。', 'dev');
+  expect(gl.awardThumbsUp).not.toHaveBeenCalled();
+});
+
 it.each(['clean', 'retained', 'foreign'])('revokes recovered case access before deferring group destruction (%s)', async outcome => {
   const gl = liveGitLab('https://git.example', 'admin');
   const member = { id: 7, username: 'e2e-dev', access_level: 30 };

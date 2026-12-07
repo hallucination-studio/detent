@@ -380,8 +380,8 @@ export class GitLabClient {
   async awardIssueNoteEmoji(project: number, iid: number, noteId: number, name: string) {
     await this.request(this.notes(project, iid) + '/' + noteId + '/award_emoji', 'POST', { name });
   }
-  async updateIssueNote(p: number, i: number, n: number, body: string) {
-    await this.updateNote(this.notes(p, i), n, body);
+  async updateIssueNote(p: number, i: number, n: number, body: string, signal?: AbortSignal) {
+    await this.updateNote(this.notes(p, i), n, body, signal);
   }
   async updateIssueLabels(project: number, iid: number, changes: { add?: readonly string[]; remove?: readonly string[] }): Promise<void> {
     const clean = (values: readonly string[] = []) => [...new Set(values.map(label => label.trim()).filter(Boolean))];
@@ -579,8 +579,8 @@ export class GitLabClient {
   private createNote(path: string, body: string, signal?: AbortSignal) {
     return this.json<{ id: number }>(path, 'POST', { body: renderNote(body, this.secrets) }, signal);
   }
-  private async updateNote(path: string, noteId: number, body: string) {
-    await this.request(path + '/' + noteId, 'PUT', { body: renderNote(body, this.secrets) });
+  private async updateNote(path: string, noteId: number, body: string, signal?: AbortSignal) {
+    await this.request(path + '/' + noteId, 'PUT', { body: renderNote(body, this.secrets) }, false, signal);
   }
   createMergeRequestNote(project: number, mrIid: number, body: string, signal?: AbortSignal) {
     return this.createNote(this.mrPath(project, mrIid) + '/notes', body, signal);

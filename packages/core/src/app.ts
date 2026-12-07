@@ -86,6 +86,7 @@ export function createDetentApp(config: AppConfig, extensions: DetentExtensions 
     watchdog.start();
   });
   app.addHook('onClose', async () => {
+    orchestrator.beginShutdown();
     const draining = journal.stop();
     const stopped = watchdog.stop();
     try {

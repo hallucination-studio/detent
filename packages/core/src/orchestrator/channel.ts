@@ -5,7 +5,7 @@ export interface SessionChannel {
   approvalProjectId: number;
   createNote(body: string): Promise<{ id: number }>;
   getNote?(noteId: number): Promise<{ body: string }>;
-  updateNote(noteId: number, body: string): Promise<void>;
+  updateNote(noteId: number, body: string, signal?: AbortSignal): Promise<void>;
   syncStatusLabel(status: SessionStatus): Promise<void>;
 }
 
@@ -17,7 +17,7 @@ export function createIssueChannel(
     approvalProjectId: project,
     getNote: gitlab.getIssueNote && (id => gitlab.getIssueNote!(project, iid, id)),
     createNote: body => gitlab.createIssueNote(project, iid, body),
-    updateNote: (id, body) => gitlab.updateIssueNote(project, iid, id, body),
+    updateNote: (...args) => gitlab.updateIssueNote(project, iid, ...args),
     syncStatusLabel: status => gitlab.syncIssueStatusLabel(project, iid, status),
   };
 }

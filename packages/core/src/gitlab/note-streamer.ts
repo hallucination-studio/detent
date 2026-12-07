@@ -238,7 +238,7 @@ export class NoteStreamer {
   private heading = '⏳ 正在处理…';
   constructor(
     private throttle: number,
-    private update: (body: string) => Promise<void>,
+    private update: (body: string, signal?: AbortSignal) => Promise<void>,
     private summary: () => Promise<string>,
     private secrets?: readonly string[],
   ) {}
@@ -262,7 +262,7 @@ export class NoteStreamer {
         void this.write().catch(error => logError('note-stream', error, this.secrets));
       }, this.throttle);
   }
-  private write() {
+  private write(signal?: AbortSignal) {
     this.pending = this.pending
       .catch(() => '')
       .then(async previous => {
@@ -271,13 +271,15 @@ export class NoteStreamer {
         const clean = (text: string) => this.relativePaths(redactGitUrl(text, this.secrets));
         const body = [renderBoard(this.todos, this.agents, clean), this.heading, this.draft, renderTrace(this.steps, this.agents, clean), await this.summary()].filter(Boolean).join('\n\n');
         const visible = renderNote(this.relativePaths(body), this.secrets);
-        await this.update(visible);
+        signal?.throwIfAborted();
+        if (signal) await this.update(visible, signal);
+        else await this.update(visible);
         this.written = revision;
         return visible;
       });
     return this.pending;
   }
-  async flush(heading?: string, { keepDraft = false } = {}) {
+  async flush(heading?: string, { keepDraft = false, signal }: { keepDraft?: boolean; signal?: AbortSignal } = {}) {
     clearTimeout(this.timer);
     this.timer = undefined;
     if (heading !== undefined) {
@@ -285,7 +287,13 @@ export class NoteStreamer {
       if (!keepDraft) this.draft = '';
       this.revision++;
     }
-    return this.write();
+    return this.write(signal);
+  }
+  async finishInterrupted(heading: string) {
+    this.finished = true;
+    const signal = AbortSignal.timeout(2500);
+    await Promise.race([this.flush(heading, { signal }), new Promise<never>((_, reject) =>
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true }))]);
   }
   finish(heading?: string, options?: { keepDraft?: boolean }) {
     this.finished = true;

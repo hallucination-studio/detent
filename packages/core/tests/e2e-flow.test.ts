@@ -868,3 +868,32 @@ it('downgrades a running auto turn when a lower-privilege member steers it', asy
     expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ toolName: 'publish', toolInput: { revision: 2 } });
   } finally { await rm(root, { recursive: true, force: true }); }
 });
+
+it('flushes the last tool result on pod shutdown and leaves the interrupted turn recoverable', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'detent-shutdown-note-'));
+  try {
+    const gitlab = await mockGitLab(root);
+    const repo = new InMemoryDetentRepository();
+    let started!: () => void;
+    const ready = new Promise<void>(resolve => { started = resolve; });
+    const pod = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: root }), repo, gitlab, {
+      async run({ controller, progress }) {
+        const step = { id: 'read', name: 'Read', input: 'README.md' };
+        progress({ ...step, result: '⏳ 执行中…' });
+        started();
+        await new Promise(resolve => controller.signal.addEventListener('abort', resolve, { once: true }));
+        progress({ ...step, result: '⚠️ 轮次已中断' });
+        throw controller.signal.reason;
+      },
+    });
+    const work = pod.handleIssueOpened(opened);
+    await ready;
+    pod.beginShutdown();
+    await expect(work).rejects.toThrow('服务正在停止');
+    expect(gitlab.notes[0]).toContain('⚠️ 轮次已中断');
+    expect(gitlab.notes[0]).not.toContain('⏳ 执行中…');
+    const session = await repo.getSessionByIssue(1, 42);
+    expect(session?.lockedByPod).toBeTruthy();
+    expect(session?.status).toBe('CODING');
+  } finally { await rm(root, { recursive: true, force: true }); }
+});

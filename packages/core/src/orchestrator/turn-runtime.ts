@@ -62,6 +62,8 @@ export function approvedResultPrompt(decision: ApprovalRequestRow, result: unkno
 
 export class TurnRuntime {
   protected active = new Map<string, Active>();
+  private shutdown = new AbortController();
+  beginShutdown() { this.shutdown.abort(new Error('服务正在停止，本轮已中断。')); }
   private webhookSignal = new AsyncLocalStorage<AbortSignal>();
   runWithSignal<T>(signal: AbortSignal, fn: () => Promise<T>) {
     return this.webhookSignal.run(signal, fn);
@@ -116,7 +118,15 @@ export class TurnRuntime {
         activeNoteId: note.id, agentSessionId: s.agentSessionId }, s.lockedByPod);
       await channel.syncStatusLabel(s.status);
       const stream = new NoteStreamer(this.config.noteStreamThrottleMs,
-        body => channel.updateNote(note.id, body + footer), summary, secrets);
+        async (body, signal) => {
+          // After orderly shutdown only the final edit of this turn's own note is allowed.
+          if (!active.ownsLease && !(signal && this.shutdown.signal.aborted &&
+              controller.signal.reason === this.shutdown.signal.reason &&
+              await this.repo.renewSessionLease(s.id, active.owner, this.config.leaseTtlSeconds))) throw new LeaseLostError();
+          signal?.throwIfAborted();
+          if (signal) await channel.updateNote(note.id, body + footer, signal);
+          else await channel.updateNote(note.id, body + footer);
+        }, summary, secrets);
       streamer = stream;
       const workspace = await host.prepareTurnSandbox(s);
       sandbox = workspace;
@@ -183,6 +193,11 @@ export class TurnRuntime {
       return await execute(start, controller);
     } catch (error) {
       const cause = controller.signal.reason ?? error;
+      if (this.shutdown.signal.aborted && cause === this.shutdown.signal.reason) {
+        try { await streamer?.finishInterrupted(this.shutdown.signal.reason.message); }
+        catch (error) { logError('shutdown-note', error, secrets); }
+        throw cause;
+      }
       // A failed label sync after GitLab accepted closure cannot undo it.
       if (s.status === 'DONE' || !active.ownsLease) throw cause;
       if (error instanceof LeaseLostError) throw error;
@@ -199,15 +214,20 @@ export class TurnRuntime {
         }
       } else {
         const stopped = cause instanceof StopTurn;
+        const message = stopped ? cause.message : formatUserError(cause, secrets);
+        const interrupted = controller.signal.aborted || error instanceof Error && error.name === 'AbortError';
+        if (interrupted && streamer) {
+          try { await streamer.finishInterrupted(message); }
+          catch (error) { logError('interrupted-note', error, secrets); }
+        }
         await this.expire(s, options.approvalChannel ?? channel, stopped ? '本轮已中止' : '轮次已结束');
         s.status = stopped ? 'IDLE' : 'FAILED';
         if (stopped && await interruptedStart()) s.agentSessionId = null;
         await this.repo.updateSessionState(s.id, { status: s.status, agentSessionId: s.agentSessionId }, s.lockedByPod);
         try { await channel.syncStatusLabel(s.status); }
         catch (error) { logError('turn-error-label', error, secrets); }
-        const message = stopped ? cause.message : formatUserError(cause, secrets);
-        if (streamer) await streamer.finish(message);
-        else await channel.createNote(message);
+        if (!streamer) await channel.createNote(message);
+        else if (!interrupted) await streamer.finish(message);
       }
       return hold;
     } finally {
@@ -259,8 +279,9 @@ export class TurnRuntime {
   ) {
     const owner = this.config.podId + '/' + randomUUID();
     const ttl = this.config.leaseTtlSeconds;
-    const signal = this.webhookSignal.getStore();
-    signal?.throwIfAborted();
+    const webhook = this.webhookSignal.getStore();
+    const signal = webhook ? AbortSignal.any([webhook, this.shutdown.signal]) : this.shutdown.signal;
+    signal.throwIfAborted();
     const waitUntil = Date.now() + Math.max(1000, ttl * 1000);
     while (!(await this.repo.acquireSessionLease(s.id, owner, ttl, expiredAt))) {
       if (!shouldWait || Date.now() >= waitUntil) throw new SessionBusy('Session has an active turn');
@@ -270,10 +291,10 @@ export class TurnRuntime {
     const active: Active = { owner, controller: new AbortController(), ownsLease: true, principal: new TurnPrincipal() };
     const interrupt = () => {
       active.ownsLease = false;
-      active.controller.abort(signal?.reason);
+      active.controller.abort(signal.reason);
     };
-    const listener = signal && addAbortListener(signal, interrupt);
-    if (signal?.aborted) interrupt();
+    const listener = addAbortListener(signal, interrupt);
+    if (signal.aborted) interrupt();
     this.active.set(s.id, active);
     let checking = false;
     const timer = setInterval(
@@ -305,7 +326,7 @@ export class TurnRuntime {
       await fn(current, active);
     } finally {
       clearInterval(timer);
-      listener?.[Symbol.dispose]();
+      listener[Symbol.dispose]();
       if (this.active.get(s.id) === active) this.active.delete(s.id);
       if (active.ownsLease) await this.repo.releaseSessionLease(s.id, owner);
     }

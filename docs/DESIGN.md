@@ -97,7 +97,7 @@ detent_merge_mr 经唯一 verifyAndMergeMr 执行。核验已登记 MR、审批�
 
 detent_sync_branch 验证来源工单与项目，抓取受保护的项目默认分支和 DETENT_DEVELOPMENT_BRANCH 指定的开发分支（默认 develop），审批卡列出目标项目、两端分支与完整 SHA。批准后按核验过的两端创建干净合并树。第一父提交为开发分支原提交，第二父提交为默认分支提交。移动或冲突须重验。branch-promote 可使用 promote-splitter、code-reviewer、bug-fixer，把 CI、OCR 和修复证据留在同一工单。OCR 的 skipped 要求所有变更路径已显式排除，否则按错误处理。
 
-detent_create_release 原子创建 Tag；同名 Tag 必须已经指向请求 SHA。随后根据已有 Tag 创建 Release。发版能力受服务端开关和 Hub 配置共同约束。派单将定版源项目路径或 ID 解析为数字 ID，核验发起人，首站读取标签流水线。detent_spawn_issue 在出卡前和派单时核对定版源项目中 Tag 指向的完整 SHA，并将项目、原发布会话、完整 SHA、Tag 摘要和环境绑定为稳定来源键，依次派发 dev、pre、prod。子工单入箱后立即异步唤醒，Watchdog 重领未消费事件。部署单在派单出卡前、实际派单和关单时共用同一验收判定。当前站最近一次成功部署须对应已批准的作业和已合并的配置 MR。有在途、结果待核对或回执未处理的作业时保留工单。Skill 指导部署后复验主机或集群并汇报证据。
+detent_create_release 原子创建 Tag；同名 Tag 必须已经指向请求 SHA。随后根据已有 Tag 创建 Release。发版能力受服务端开关和 Hub 配置共同约束。派单将定版源项目路径或 ID 解析为数字 ID，核验发起人，首站读取标签流水线。detent_spawn_issue 在出卡前和派单时核对定版源项目中 Tag 指向的完整 SHA，并将项目、原发布会话、完整 SHA、Tag 摘要和环境绑定为稳定来源键，依次派发 dev、pre、prod。子工单正文和首轮系统收件项携带同一版本化 JSON，包含应用项目、Tag、完整 SHA、对应成功流水线、本站环境和已知的配置路径及落点。上游实测报告与服务端核对的部署作业、合并 MR 和 SHA 分别保留来源。配置项目复核读取权限。子工单入箱后立即异步唤醒，Watchdog 重领未消费事件。部署单在派单出卡前、实际派单和关单时共用同一验收判定。当前站最近一次成功部署须对应已批准的作业和已合并的配置 MR。有在途、结果待核对或回执未处理的作业时保留工单。Skill 指导部署后复验主机或集群并汇报证据。
 
 ## 七、执行审计与通知
 

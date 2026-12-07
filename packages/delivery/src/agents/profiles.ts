@@ -69,7 +69,7 @@ async function hubProfile(ctx: ResolverContext, capabilities: readonly DetentCap
   const assignedToBot = issue.assignees?.some(user =>
     gitlab.isBotUser?.(user.id, user.username) ?? (user.id === bot?.id || user.username === bot?.username)) ?? false;
   const bindingPrompt = rollout
-    ? `发布接力工单：${rollout.environment} 环境，应用项目 ID ${rollout.project}，应用提交 ${rollout.sha}。`
+    ? `发布接力工单：${rollout.environment} 环境，应用项目 ID ${rollout.project}，应用提交 ${rollout.sha}。开单任务中的发布交接 JSON 提供上游证据和本站落点，审批及执行依当前环境授权。`
     : environment && `独立环境工单：目标环境 ${environment}，变更与验收范围见本工单。`;
   return {
     name, issueLabels: issue.labels, issueAuthor: issue.author?.username, readonly: name === 'audit' || name === 'triage', disableBash: !native.includes('Bash'),
@@ -248,7 +248,8 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         async canCloseIssue(context) {
           const checked = await canCloseIssue(context);
           if (!checked.ok) return checked;
-          return selected.canCloseIssue?.(context) ?? checked;
+          const assignment = await selected.canCloseIssue?.(context);
+          return assignment && !assignment.ok ? assignment : checked;
         },
       }),
       async canApprove(params) {

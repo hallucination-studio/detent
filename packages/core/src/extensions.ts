@@ -163,7 +163,9 @@ export interface TurnProfile {
   assignedToBot?: boolean;
   issueAuthor?: string;
   allowPlanCloseApproval?: boolean;
-  canCloseIssue?(ctx: { session: IssueSessionRow; repo: DetentRepository }): Promise<{ ok: true } | { ok: false; reason: string }>;
+  canCloseIssue?(ctx: { session: IssueSessionRow; repo: DetentRepository }): Promise<{ ok: true;
+    deployment?: { project: number; repository: string; mr: number; sha: string; job: string; status: 'SUCCESS' };
+  } | { ok: false; reason: string }>;
   blockedMessage?: string;
   name?: string;
   readonly?: boolean;

@@ -2,12 +2,20 @@ import { encodeProjectRoleSourceKey, encodeRolloutSourceKey, nextRolloutStation,
 import { mkdtemp, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { z } from 'zod';
+import { configuredSecrets, workspacePathFilter, redactGitUrl, scrubJson } from '../gitlab/redact.js';
 import { escapeTableCell } from '../gitlab/note-streamer.js';
 import { defineSandboxTool, defineExtensionTool, type ExtensionToolContext } from '../extensions.js';
 import type { EphemeralSandbox, TurnSandbox } from './ephemeral-sandbox.js';
 
 const project = z.number().int().positive();
 const commit = z.string().regex(/^[a-f0-9]{40}$/);
+const projectRef = z.union([project, z.string().trim().min(1).max(255)]);
+const handoffSchema = z.object({
+  configuration_project: projectRef.optional(),
+  paths: z.array(z.string().trim().min(1).max(255).refine(p => p.split('/').every(part => part && part !== '.' && part !== '..'))).max(8).optional(),
+  destination: z.string().trim().min(1).max(256).optional(),
+  acceptance_summary: z.string().trim().min(1).max(1000).optional(),
+}).strict().refine(h => !h.paths?.length || h.configuration_project !== undefined, '配置路径须指明所属项目');
 const station = z.enum(['dev', 'pre', 'prod']);
 type Relay = { tag: string; project: number; commit_sha: string; environment: z.infer<typeof station> };
 
@@ -72,10 +80,16 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
       }),
     }),
     defineExtensionTool({
-      name: 'detent_spawn_issue', policy: 'write', description: '将已定版交付移交给下一环境的一张独立 Hub 工单。project 是定版 Tag 所在的源项目 ID 或完整路径，每个环境沿用同一组 project、tag 和 commit_sha。',
-      schema: { project: z.union([project, z.string().trim().min(1).max(255)]), commit_sha: commit, environment: station, tag: z.string().trim().min(1).max(128) },
+      name: 'detent_spawn_issue', policy: 'write', description: '将已定版交付移交给下一环境的一张独立 Hub 工单。project 是定版 Tag 所在的源项目 ID 或完整路径，handoff 交接已知的配置项目和路径、本站落点及上一站实测摘要。',
+      schema: { project: projectRef, commit_sha: commit, environment: station, tag: z.string().trim().min(1).max(128),
+        handoff: handoffSchema.optional() },
       async bindApprovalInput(input) {
-        return typeof input.project === 'string' ? { ...input, project: (await host.gitlab.getProject(input.project)).id } : input;
+        const source = await host.gitlab.getProject(input.project);
+        const config = input.handoff?.configuration_project;
+        if (config === undefined) return { ...input, project: source.id };
+        const target = await host.gitlab.getProject(config);
+        await host.requireProjectRead(target.id);
+        return { ...input, project: source.id, handoff: { ...input.handoff, configuration_project: target.id } };
       },
       async guard(raw, ctx) {
         const input = { ...raw, project: (await host.gitlab.getProject(raw.project)).id };
@@ -107,13 +121,16 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
         const { gitlab, repo } = host;
         if (!gitlab.findOrCreateRoleIssue || !gitlab.getTag) throw Error('GitLab 派单接口不可用');
         if (!await containsReleaseTag(input)) throw Error(tagMismatch);
+        const [latest] = await gitlab.listPipelines(input.project, input.tag, 'tags');
+        let previousDeployment;
         if (input.environment === 'dev') {
-          const [latest] = await gitlab.listPipelines(input.project, input.tag, 'tags');
           if (latest?.sha !== input.commit_sha || latest.ref !== input.tag || latest.status !== 'success')
             throw Error('等待当前 Tag 的产物流水线成功后再派发部署工单');
         } else {
           const accepted = await stationAcceptance(ctx);
           if (!accepted.ok) throw Error(accepted.reason);
+          previousDeployment = accepted.deployment;
+          if (previousDeployment) await host.requireProjectRead(previousDeployment.project);
         }
         const key = encodeRolloutSourceKey({ project: input.project, root, sha: input.commit_sha, tagHash: sourceHash(input.tag), environment: input.environment });
         const marker = sourceHash(key);
@@ -121,9 +138,22 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
         const next = nextRolloutStation[input.environment];
         const handoff = next ? '本工单的交接目标：验收通过后由本单派发 ' + next + ' 环境工单并登记链接。'
           : '本工单为发布末站，验收通过后记录结果并结单。';
-        const body = ['来源工单 #' + ctx.session.hubIssueIid, '来源工单完整引用 ' + hub.path_with_namespace + '#' + ctx.session.hubIssueIid,
+        const configRef = input.handoff?.configuration_project;
+        const config = configRef !== undefined ? await gitlab.getProject(configRef) : undefined;
+        if (config) await host.requireProjectRead(config.id);
+        const evidence = {
+          version: 1, upstream: hub.path_with_namespace + '#' + ctx.session.hubIssueIid,
+          application: { project: application.id, path: application.path_with_namespace, tag: input.tag, sha: input.commit_sha },
+          pipeline: latest?.ref === input.tag && latest.sha === input.commit_sha && latest.status === 'success'
+            ? { id: latest.id, url: latest.web_url, status: latest.status } : undefined,
+          previousDeployment, upstreamReport: input.handoff?.acceptance_summary,
+          target: { environment: input.environment, destination: input.handoff?.destination,
+            configuration: config && { project: config.id, path: config.path_with_namespace, files: input.handoff?.paths } },
+        };
+        const clean = (text: string) => workspacePathFilter(sandbox?.workspaceRoot)(redactGitUrl(text, configuredSecrets(host.config)));
+        const body = clean(['来源工单 #' + ctx.session.hubIssueIid, '来源工单完整引用 ' + hub.path_with_namespace + '#' + ctx.session.hubIssueIid,
           '项目 ' + input.project, '发布源仓库 ' + application.path_with_namespace, '提交 ' + input.commit_sha,
-          'Tag ' + input.tag, '本工单部署环境 ' + input.environment, handoff].join('\n');
+          'Tag ' + input.tag, '本工单部署环境 ' + input.environment, handoff, '', '```json', JSON.stringify(scrubJson(evidence, clean), null, 2), '```'].join('\n'));
         const open = gitlab.findOrCreateRoleIssue.bind(gitlab);
         const session = await repo.getOrCreateActiveIssue(ctx.session.hubProjectId, key, previous => open(ctx.session.hubProjectId,
           'code-delivery', marker, '[' + input.environment + '] ' + input.tag, body, previous, ctx.signal), marker);

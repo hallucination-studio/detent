@@ -123,6 +123,8 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
               configMr.mergeCommitSha !== deployment.commitSha || input.commit_sha !== deployment.commitSha ||
               input.target_project_id !== configMr.targetProjectId || input.mr_iid !== configMr.mrIid)
             return { ok: false, reason: '作业验收记录与当前发布版本、环境或配置 MR 不一致' };
+          return { ok: true, deployment: { project: configMr.targetProjectId, repository: configMr.targetProjectPath,
+            mr: configMr.mrIid, sha: deployment.commitSha, job: deployment.jumpserverJobId, status: 'SUCCESS' } };
         }
         return { ok: true };
       },

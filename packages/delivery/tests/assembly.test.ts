@@ -233,7 +233,7 @@ it('requires a successful deployment matching the release and configuration MR b
     release: { project: 2, commit_sha: sha, tag: 'v1' }, target_project_id: 3, mr_iid: 4, commit_sha: configSha });
   await repo.decideFixtureApproval(card, 'APPROVED', 'sre');
   const finishedAt = new Date();
-  const deployment = { status: 'SUCCESS', approvalId: card.id, mrId: mr.id, commitSha: configSha, targetAssets: ['a', 'b'], finishedAt };
+  const deployment = { status: 'SUCCESS', jumpserverJobId: 'job-1', approvalId: card.id, mrId: mr.id, commitSha: configSha, targetAssets: ['a', 'b'], finishedAt };
   const listSessionExecutions = vi.fn().mockResolvedValue([deployment]);
   const app = createDeliveryApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), {
     executionTracker: { recordExecution: vi.fn(), hasSessionJob: vi.fn(), listSessionExecutions },
@@ -243,7 +243,7 @@ it('requires a successful deployment matching the release and configuration MR b
     const extensions = vi.mocked(createDetentApp).mock.lastCall![1]!;
     const profile = await extensions.resolveTurnProfile!({ session, repo, gitlab: { getIssue: vi.fn(), hasApprovalPermission: vi.fn() } });
     const check = () => profile.canCloseIssue!({ session, repo });
-    expect(await check()).toEqual({ ok: true });
+    expect(await check()).toEqual({ ok: true, deployment: { project: 3, repository: 'org/config', mr: 4, sha: configSha, job: 'job-1', status: 'SUCCESS' } });
     listSessionExecutions.mockResolvedValue([{ ...deployment, commitSha: sha }]);
     expect(await check()).toMatchObject({ ok: false, reason: expect.stringContaining('配置 MR') });
   } finally {

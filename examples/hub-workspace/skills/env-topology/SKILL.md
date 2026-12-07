@@ -5,7 +5,7 @@ description: 应用定版、发布派单、单环境变更、晋级与回退
 
 ## 定版与环境交接
 
-定版父工单负责确认应用版本、产物及其来源，部署工单负责本站的变更与验收。派单交接应用源项目、Tag、完整提交 SHA 和构建证据。
+定版父工单负责确认应用版本、产物及其来源，部署工单负责本站的变更与验收。派单交接应用源项目、Tag、完整提交 SHA 和构建证据。`handoff.configuration_project` 与 `paths` 标明配置仓及文件，`destination` 标明目标环境落点，`acceptance_summary` 记录上一站实测的版本、健康结果和采样证据。
 
 发布接力工单按登记的环境、版本和提交执行。按完整 Hub 引用读取上游验收证据；pre 和 prod 同时核对直接上一站工单的运行版本、就绪副本和探测结果。向 `jms_job` 提交作业时，`release.project`、`release.tag`、`release.commit_sha` 来自派单的应用版本，外层 `target_project_id` 与 `commit_sha` 来自实际执行的配置仓及已合并 MR。回调后核验真实工作负载和健康探测。验收失败时在当前工单处理或回退。dev 与 pre 验收成功后按原项目、Tag 和提交派发下一站，prod 验收成功后关单。
 

@@ -255,7 +255,8 @@ it('creates one independent Hub Issue per rollout station and rejects skipped or
   const resolve = vi.spyOn(api, 'getProject');
   const application = await gitlab.getProject(2);
   resolve.mockImplementation(ref => ref === application.path_with_namespace ? Promise.resolve(application) : gitlab.getProject(ref));
-  const first = await tool.execute({ ...args, project: application.path_with_namespace }, ctx);
+  const first = await tool.execute({ ...args, project: application.path_with_namespace,
+    handoff: { configuration_project: application.path_with_namespace, paths: ['deploy/values.yaml'], destination: 'dev / demo-api' } }, ctx);
   expect(await tool.execute(args, ctx)).toEqual(first);
   expect(await tool.guard!({ ...args, environment: 'prod' }, ctx).catch(() => false)).toBe(false);
   const dev = (await repo.getSessionByIssue(1, 101))!;
@@ -283,7 +284,13 @@ it('creates one independent Hub Issue per rollout station and rejects skipped or
   ] as const) {
     const child = (await repo.getSessionByIssue(1, iid))!;
     expect(child.sourceKey).toBe('project/2/rollout/' + release.id + '/' + sha + '/' + createHash('sha256').update('v1').digest('hex') + '/' + environment);
-    expect(await repo.drainSessionInbox(child.id)).toEqual([expect.objectContaining({ content: expect.stringContaining(handoff) })]);
+    const [queued] = await repo.drainSessionInbox(child.id);
+    expect(queued.content).toContain(handoff);
+    const payload = JSON.parse(queued.content.split('\n```json\n')[1].split('\n```')[0]);
+    expect(payload).toMatchObject({ version: 1, application: { project: 2, path: application.path_with_namespace, tag: 'v1', sha },
+      pipeline: { id: 7, url: 'https://git.test/pipeline/7' }, target: { environment } });
+    if (environment === 'dev') expect(payload.target).toMatchObject({ destination: 'dev / demo-api',
+      configuration: { project: 2, path: application.path_with_namespace, files: ['deploy/values.yaml'] } });
   }
 });
 

@@ -112,8 +112,21 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
 export function createInspectProjectTool(inspect: GitLabClient['inspectProject'], actors: () => readonly (number | null)[]) {
   return defineExtensionTool({
     name: 'detent_inspect_project', policy: 'readonly',
-    description: '一次盘点目标项目权限、分支保护、回调、CI、OCR 及 Hub 接入约定。',
+    description: '项目接入信息、默认分支 HEAD、近期 Tag、Release、流水线、开放 MR 和根目录概览。',
     schema: { project: z.union([z.string().min(1), z.number().int().positive()]) },
     execute: ({ project }) => inspect(project, actors()),
+  });
+}
+
+export function createReadRepoFilesTool(read: GitLabClient['readRepoFiles'], actors: () => readonly (number | null)[]) {
+  return defineExtensionTool({
+    name: 'detent_read_repo_files', policy: 'readonly',
+    description: '并发读取同一项目与 ref 的相对文件路径（原始路径，无需 URL 编码）。每次最多 8 个，每个最多 4 KiB。',
+    schema: { project: z.union([z.string().trim().min(1).max(255), z.number().int().positive()]),
+      ref: z.string().min(1).max(255).optional(), paths: z.array(z.string().min(1).max(512)).min(1).max(8) },
+    execute: ({ project, ref, paths }, ctx) => {
+      const source = parseProjectRoleSourceKey(ctx.session.sourceKey);
+      return read(project, ref, paths, actors(), source?.role === 'branch-promote' ? source.project : undefined, ctx.signal);
+    },
   });
 }

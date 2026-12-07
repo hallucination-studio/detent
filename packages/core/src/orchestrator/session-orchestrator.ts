@@ -13,7 +13,7 @@ import type {
   SessionStatus,
   SessionInboxRow,
 } from '../types.js';
-import { createGitLabApiTool, createInspectProjectTool } from '../workspace/gitlab-api-tool.js';
+import { createGitLabApiTool, createInspectProjectTool, createReadRepoFilesTool } from '../workspace/gitlab-api-tool.js';
 import { redactGitUrl, type GitLabClient } from '../gitlab/client.js';
 import { actionableIssueAssign, type WebhookEvent } from '../gitlab/webhook.js';
 import { escapeTableCell, formatUserError, renderNote, renderStatus, renderSummary, waitingToolGuidance } from '../gitlab/note-streamer.js';
@@ -39,7 +39,7 @@ type Client = WorkspaceGitLab &
   Pick<
     GitLabClient,
     'createIssueNote' | 'updateIssueNote' | 'syncIssueStatusLabel' | 'getIssue' | 'hasApprovalPermission'
-  > & Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'closeIssue' | 'getIssueNote' | 'apiScope' | 'api' | 'isBotUser' | 'listProjectApprovers' | 'inspectProject'>>;
+  > & Partial<Pick<GitLabClient, 'listRepositoryTree' | 'getRepositoryFile' | 'closeIssue' | 'getIssueNote' | 'apiScope' | 'api' | 'isBotUser' | 'listProjectApprovers' | 'inspectProject' | 'readRepoFiles'>>;
 type ApprovalTarget = Pick<ApprovalRequestRow, 'approvalType' | 'toolName' | 'toolInput'>;
 export class SessionOrchestrator extends TurnRuntime {
   private readonly denialNotices = new Set<string>();
@@ -353,6 +353,7 @@ export class SessionOrchestrator extends TurnRuntime {
     const closeTool = profile && createCloseIssueTool(profile, s.permissionMode, scheduleClose);
     const turnTools = this.watchEngine ? createWatchTools(this.watchEngine) : [];
     if (closeTool) turnTools.push(closeTool);
+    if (this.gitlab.readRepoFiles) turnTools.push(createReadRepoFilesTool(this.gitlab.readRepoFiles.bind(this.gitlab), speakerIds));
     if (this.gitlab.inspectProject) turnTools.push(createInspectProjectTool(this.gitlab.inspectProject.bind(this.gitlab), speakerIds));
     if (this.gitlab.api && this.gitlab.apiScope) {
       turnTools.push(createGitLabApiTool({

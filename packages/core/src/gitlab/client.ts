@@ -448,21 +448,60 @@ export class GitLabClient {
       this.apiScope('GET', '/api/v4/projects/' + hub + '/repository/files', undefined, actors, false, hub)]);
     if (levels.some(level => (level ?? 0) < Math.max(20, this.config.gitlabMinAccessLevel))) throw Error('发言人缺少目标项目的接入盘点权限');
     const canReadHooks = levels.every(level => (level ?? 0) >= 40);
-    const [access, branches, hooks, ci, ocr, events, conventions] = await Promise.all([
-      this.getProjectMemberAccess(id, bot.id),
-      this.pages<{ name: string; protected: boolean }>(this.project(id) + '/repository/branches'),
+    const base = this.project(id);
+    const page = async <T>(route: string, count: number) => {
+      const separator = route.includes('?') ? '&' : '?';
+      const rows = await this.json<T[]>(base + '/' + route + separator + 'per_page=' + count);
+      return rows.slice(0, count);
+    };
+    const [access, branches, hooks, ci, ocr, events, conventions, head, tags, releases, pipelines, mrs, root] = await Promise.all([
+      this.getProjectMemberAccess(id, bot.id), page<{ name: string; protected: boolean }>('repository/branches', 40),
       canReadHooks ? this.listProjectHooks(id).catch(error => {
         if (error instanceof GitLabError && error.status === 403) return null;
         throw error;
       }) : null, this.getRepositoryFile(id, '.gitlab-ci.yml', default_branch),
       this.getRepositoryFile(id, '.opencodereview/rule.json', default_branch),
       this.getRepositoryFile(hub, 'skills/triage/SKILL.md', branch), this.getRepositoryFile(hub, 'projects/' + path_with_namespace + '.md', branch),
+      default_branch ? this.getBranch(id, default_branch) : null, page<Tag>('repository/tags', 5), page<Release>('releases', 5),
+      page<Pipeline>('pipelines', 3), page<MergeRequest>('merge_requests?state=opened', 10),
+      default_branch ? onNotFound(page<TreeEntry>('repository/tree?ref=' + encodeURIComponent(default_branch), 40), []) : [],
     ]);
-    return { id, project: path_with_namespace, defaultBranch: default_branch, bot: bot.username, accessLevel: access ?? 0,
-      branches: branches.map(({ name, protected: protectedBranch }) => ({ name, protected: protectedBranch })),
-      hooks: hooks?.filter(h => h.url === this.config.detentPublicUrl + '/webhooks/gitlab') ?? null,
-      hasCI: ci !== null, hasOcrRules: ocr !== null,
-      triageInstructions: events, conventions };
+    const text = (value: string | null | undefined, limit = 200) => typeof value !== 'string' ? undefined :
+      redactGitUrl(value, this.secrets).slice(0, limit);
+    return { id, project: text(path_with_namespace), defaultBranch: text(default_branch), bot: text(bot.username), accessLevel: access ?? 0,
+      branches: branches.map(b => ({ name: text(b.name), protected: b.protected })),
+      hooks: hooks?.filter(h => h.url === this.config.detentPublicUrl + '/webhooks/gitlab').slice(0, 10).map(h => ({
+        ...h, url: text(h.url, 512),
+      })) ?? null, hasCI: ci !== null, hasOcrRules: ocr !== null,
+      triageInstructions: events === null ? null : text(events, 2000), conventions: conventions === null ? null : text(conventions, 2000),
+      head: head ? { sha: text(head.commit.id), title: text(head.commit.title) } : null,
+      tags: tags.map(t => ({ name: text(t.name), sha: text(t.commit.id) })),
+      releases: releases.map(r => ({ tag: text(r.tag_name), name: text(r.name) })),
+      pipelines: pipelines.map(p => ({ id: p.id, status: text(p.status), ref: text(p.ref), sha: text(p.sha) })),
+      openMergeRequests: mrs.map(m => ({ iid: m.iid, title: text(m.title), source: text(m.source_branch), target: text(m.target_branch) })),
+      rootEntries: root.map(r => ({ name: text(r.name), type: r.type })) };
+  }
+  async readRepoFiles(project: string | number, ref: string | undefined, paths: readonly string[],
+    actors: readonly (number | null)[], boundProject?: number, signal?: AbortSignal) {
+    if (!paths.length || paths.length > 8 || paths.some(p => !p || p.length > 512 ||
+        p.split('/').some(part => !part || part === '..' || part === '.'))) throw Error('须提供 1 至 8 个仓库内相对文件路径');
+    const target = await this.getProject(project);
+    if (boundProject !== undefined && target.id !== boundProject) throw Error('晋级工单仅可查询登记的来源仓库');
+    const resources = paths.map(p => this.project(target.id) + '/repository/files/' + encodeURIComponent(p));
+    await Promise.all(resources.map(resource => this.apiScope('GET', '/api/v4' + resource, undefined, actors, false, this.config.gitlabHubProjectId)));
+    const revision = encodeURIComponent(ref ?? target.default_branch ?? 'HEAD');
+    return Promise.all(resources.map(async (resource, index) => {
+      const path = redactGitUrl(paths[index], this.secrets);
+      const response = await onNotFound(this.request(resource + '/raw?ref=' + revision, 'GET', undefined, true, signal, true), null);
+      if (!response) return { path, status: 'not_found' };
+      // Read one extra byte to distinguish exact-size files. Omit over-limit data before redaction
+      // so a secret split at the byte boundary can never be published as a partial credential.
+      const content = await apiResponseText(response, 4097, true);
+      if (Buffer.byteLength(content) > 4096) return { path, status: 'too_large', truncated: true };
+      if (content.includes('\0')) return { path, status: 'binary' };
+      const clean = redactGitUrl(content, this.secrets);
+      return Buffer.byteLength(clean) <= 4096 ? { path, status: 'ok', content: clean } : { path, status: 'too_large', truncated: true };
+    }));
   }
   async listProjects(search = '', limit = 25) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw Error('项目查询 limit 须为 1 至 100 的整数');
@@ -491,7 +530,7 @@ export class GitLabClient {
     return this.optionalJson<Tag>(this.project(project) + '/repository/tags/' + encodeURIComponent(tagName));
   }
   getBranch(project: number, name: string, signal?: AbortSignal) {
-    return this.optionalJson<{ protected: boolean; commit: { id: string } }>(this.project(project) + '/repository/branches/' + encodeURIComponent(name), signal);
+    return this.optionalJson<{ protected: boolean; commit: { id: string; title?: string } }>(this.project(project) + '/repository/branches/' + encodeURIComponent(name), signal);
   }
   getCommit(project: number, sha: string) {
     const path = this.project(project) + '/repository/commits/' + encodeURIComponent(sha);

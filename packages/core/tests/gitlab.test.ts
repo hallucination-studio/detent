@@ -464,3 +464,55 @@ it('times each logical invocation once across SDK hooks, result delivery and int
   expect(trace.summary().toolCalls).toBe(2);
   expect(trace.summary().toolMs).toBeGreaterThanOrEqual(0);
 });
+
+it('reads ordinary files by literal path, preserves 404s and bounds the batch before publishing content', async () => {
+  const files = new Map([['src/版本 1.ts', 'credential-value'], ['large', '文'.repeat(4097)]]);
+  const http = vi.fn(async (url: string | URL | Request) => {
+    const u = new URL(String(url));
+    if (u.pathname.includes('/members/all/')) return Response.json({ access_level: 20 });
+    if (u.pathname.endsWith('/projects/2')) return Response.json({ id: 2, default_branch: 'feature/current' });
+    const match = u.pathname.match(/\/files\/([^/]+)\/raw$/);
+    if (!match) throw Error('Unexpected request ' + u.pathname);
+    expect(u.searchParams.get('ref')).toBe('feature/current');
+    const value = files.get(decodeURIComponent(match[1]));
+    return new Response(value, { status: value === undefined ? 404 : 200 });
+  });
+  const client = new GitLabClient(loadConfig({ GITLAB_TOKEN: 'credential-value', GITLAB_HUB_PROJECT_ID: '2' }), http);
+  const paths = ['src/版本 1.ts', 'missing', 'large'];
+  const results = await client.readRepoFiles(2, undefined, paths, [7]);
+  expect(results).toEqual([{ path: paths[0], status: 'ok', content: '***' }, { path: 'missing', status: 'not_found' },
+    { path: 'large', status: 'too_large', truncated: true }]);
+  const rawReads = () => http.mock.calls.filter(([url]) => String(url).includes('/raw?')).length;
+  expect(rawReads()).toBe(3);
+  for (const batch of [['src/index.ts', 'users.json'], ['../README.md'], Array(9).fill('a')])
+    await expect(client.readRepoFiles(2, undefined, batch, [7])).rejects.toThrow();
+  expect(rawReads()).toBe(3);
+});
+
+it('projects bounded, redacted overview fields from the project default branch', async () => {
+  const http = vi.fn(async (url: string | URL | Request) => {
+    const u = new URL(String(url));
+    const route = u.pathname.split('/projects/2')[1];
+    if (u.pathname.endsWith('/user')) return Response.json({ id: 1, username: 'bot' });
+    if (u.pathname.includes('/members/all/')) return Response.json({ access_level: 30 });
+    if (!route) return Response.json({ id: 2, default_branch: 'main', path_with_namespace: 'team/app' });
+    if (route.includes('/files/')) return new Response(null, { status: 404 });
+    if (route.endsWith('/branches/main')) return Response.json({ commit: { id: 'a'.repeat(40), title: 'credential-value' } });
+    const rows: Record<string, object> = { '/repository/branches': { name: 'main', protected: true },
+      '/repository/tags': { name: 'v1', commit: { id: 'a'.repeat(40) } }, '/releases': { tag_name: 'v1', name: 'stable' },
+      '/pipelines': { id: 5, status: 'success', sha: 'a'.repeat(40) }, '/merge_requests': { iid: 3, title: 'fix' },
+      '/repository/tree': { name: 'src', type: 'tree' } };
+    if (!rows[route]) throw Error('Unexpected request ' + route);
+    return Response.json(Array(45).fill({ ...rows[route], description: 'private field' }));
+  });
+  const client = new GitLabClient(loadConfig({ GITLAB_TOKEN: 'credential-value', GITLAB_HUB_PROJECT_ID: '2' }), http);
+  await client.initBotIdentity();
+  const result = await client.inspectProject(2, [7]);
+  expect(result.head).toEqual({ sha: 'a'.repeat(40), title: '***' });
+  expect(result.tags).toHaveLength(5);
+  expect(result.releases).toHaveLength(5);
+  expect(result.pipelines).toHaveLength(3);
+  expect(result.openMergeRequests).toHaveLength(10);
+  expect(result.rootEntries).toHaveLength(40);
+  expect(JSON.stringify(result)).not.toMatch(/credential-value|private field/);
+});

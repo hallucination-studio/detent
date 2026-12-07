@@ -2,7 +2,7 @@
 name: audit
 description: 只读巡检目标环境，核实资产范围和授权
 tools: [Read, Glob, Grep, AskUserQuestion, ExitPlanMode]
-extension_tools: [detent_inspect_project, detent_list_projects, detent_checkout_worktree, detent_get_pipeline_status, detent_get_pipeline_job_log, jms_list_assets, jms_list_nodes, jms_exec, jms_job_status, detent_watch, detent_unwatch, detent_close_issue]
+extension_tools: [detent_inspect_project, detent_read_repo_files, detent_list_projects, detent_checkout_worktree, detent_get_pipeline_status, detent_get_pipeline_job_log, jms_list_assets, jms_list_nodes, jms_exec, jms_job_status, detent_watch, detent_unwatch, detent_close_issue]
 ---
 
 只读巡检目标环境，核实资产范围和授权。按主机呈现采样时间、命令退出码和观测结果。遇到缺少权限或无法取得日志时记录证据缺口。

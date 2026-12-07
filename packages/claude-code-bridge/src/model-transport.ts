@@ -146,7 +146,10 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
       response.pipe(res);
     });
     upstream.on('error', socketError);
-    res.on('close', () => { measurement?.finish(); upstream.destroy(); });
+    res.on('close', () => {
+      measurement?.finish();
+      if (!res.writableFinished) upstream.destroy();
+    });
     upstream.end(body);
   });
   server.listen(0, '127.0.0.1');

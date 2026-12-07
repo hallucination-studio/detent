@@ -92,7 +92,7 @@ it('estimates unsupported token counts and preserves main request errors and mea
   await once(upstream, 'listening');
   const proxy = await openModelTransport('http://127.0.0.1:' + (upstream.address() as AddressInfo).port, 'gateway-secret', []);
   const logs = vi.spyOn(console, 'error').mockImplementation(() => {});
-  const text = { type: 'text', text: '具体要求' };
+  const text = { type: 'text', text: '具体要求', cache_control: { type: 'ephemeral' } };
   const tool = { type: 'tool_result', tool_use_id: 't1', content: '' };
   const post = (path: string) => fetch(proxy.url + '/v1/messages' + path, { method: 'POST',
     headers: { authorization: 'Bearer detent-local', 'anthropic-beta': 'experimental' },
@@ -128,8 +128,9 @@ it('estimates unsupported token counts and preserves main request errors and mea
 
 it('measures streamed Messages usage once and excludes token-count requests', async () => {
   const stream = [
-    'event: message_start', 'data: {"type":"message_start","message":{"usage":{"input_tokens":8,"cache_read_input_tokens":12,"output_tokens":1}}}', '',
+    'event: message_start', 'data: {"type":"message_start","message":{"usage":{"input_tokens":8,"cache_read_input_tokens":12,"cache_creation_input_tokens":0,"output_tokens":1}}}', '',
     'event: content_block_delta', 'data: ' + 'x'.repeat(150_000), '',
+    'event: content_block_delta', 'data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ok"}}', '',
     'event: message_delta', 'data: {"type":"message_delta","usage":{"output_tokens":3}}', '',
     'event: message_delta', 'data: {"type":"message_delta","usage":{"output_tokens":7}}', '', '',
   ].join('\r\n');
@@ -149,10 +150,11 @@ it('measures streamed Messages usage once and excludes token-count requests', as
       const body = await response.text();
       if (path === '/v1/messages') expect(body).toBe(stream);
     }
-    expect(proxy.stats).toMatchObject({ modelCalls: 1, firstBytes: 1, usageReports: 1, inputTokens: 8, cacheReadTokens: 12, outputTokens: 7 });
-    expect(proxy.stats.modelMs).toBeGreaterThanOrEqual(proxy.stats.firstByteMs);
+    expect(proxy.stats).toMatchObject({ modelCalls: 1, firstBytes: 1, firstTokens: 1, cacheCreationReports: 1, cacheCreationTokens: 0, usageReports: 1, inputTokens: 8, cacheReadTokens: 12, outputTokens: 7 });
+    expect(proxy.stats.modelMs).toBeGreaterThanOrEqual(proxy.stats.firstTokenMs);
+    expect(proxy.stats.firstTokenMs).toBeGreaterThanOrEqual(proxy.stats.firstByteMs);
     const json = await fetch(proxy.url + '/v1/messages?json', { method: 'POST', headers: { authorization: 'Bearer detent-local' }, body: '{}' });
     await json.text();
-    expect(proxy.stats).toMatchObject({ modelCalls: 2, usageReports: 2, inputTokens: 21, cacheReadTokens: 12, outputTokens: 9 });
+    expect(proxy.stats).toMatchObject({ modelCalls: 2, firstTokens: 1, cacheCreationReports: 1, usageReports: 2, inputTokens: 21, cacheReadTokens: 12, outputTokens: 9 });
   } finally { proxy.close(); upstream.close(); upstream.closeAllConnections(); }
 });

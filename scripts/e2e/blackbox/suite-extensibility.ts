@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { bot, Driver, report } from './driver.js';
+import { Driver, report } from './driver.js';
 
 export async function E1(h: Driver) {
   const { hub, mcp } = h.ctx;
@@ -58,7 +58,7 @@ export async function E2(h: Driver) {
   assert.deepEqual(await h.gl.listIssues(hub), []);
   await h.gl.seedTag(web.id, tag, await h.gl.headSha(web.id), 'sre');
   const issue = await h.wait('automatically routed tag issue', async () => (await h.gl.listIssues(hub)).find(i =>
-    i.labels.includes(label) && i.author.username === bot && (i.description + i.title).includes(tag)));
+    i.labels.includes(label) && i.author.username === h.bot && (i.description + i.title).includes(tag)));
   await h.note(issue.iid, 'release notes following live Agent and Skill', n =>
     ['候选版发行业务简报', tag, '用户可见变化', '导出', '月份'].every(s => report(n).includes(s)));
   await h.label(issue.iid, 'done');

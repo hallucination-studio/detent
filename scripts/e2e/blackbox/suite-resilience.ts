@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createConnection, type RowDataPacket } from 'mysql2/promise';
 import { loadStackState } from '../stack.js';
 import { ansibleEntryPoints } from '../scenario-checks.js';
-import { botNote, configFile, Driver, report } from './driver.js';
+import { configFile, Driver, report } from './driver.js';
 
 export async function R1(h: Driver) {
   const { ansible } = h.ctx;
@@ -73,7 +73,7 @@ export async function R2(h: Driver) {
   assert.ok(!(await h.issue(iid)).labels.includes('detent::done'));
   await h.wait('failed execution finalized on all GitLab notes', async () => {
     assert.equal((await h.issue(iid)).state, 'opened', 'Failed deployment closed prematurely');
-    return !(await h.notes(iid)).filter(botNote).some(n => n.body.includes('⏳ 执行中…'));
+    return !(await h.notes(iid)).filter(h.botNote).some(n => n.body.includes('⏳ 执行中…'));
   }, undefined, true);
   await h.say(iid, '请保留现有 HTTP 就绪探针，将请求路径改为服务实际返回 200 的 /etc/hostname。提交新的 MR，审核通过后重新部署并确认服务可用。');
   // A new plan, if requested, is a real human gate before the mandatory second MR.
@@ -96,7 +96,7 @@ export async function R2(h: Driver) {
 async function approveRepairIfRequested(h: Driver, iid: number, oldMr: number, oldCard: number) {
   const next = await h.wait('repair proposal or repair MR', async () => {
     const notes = await h.notes(iid);
-    const plan = notes.find(n => botNote(n) && n.id > oldCard && n.body.startsWith('### 📋 实施方案审批'));
+    const plan = notes.find(n => h.botNote(n) && n.id > oldCard && n.body.startsWith('### 📋 实施方案审批'));
     if (plan) return { plan };
     if ((await h.gl.listMrs(h.ctx.helm.id)).some(m => m.iid > oldMr)) return { plan: undefined };
   });
@@ -198,7 +198,7 @@ export async function R5(h: Driver) {
   await h.label(interrupted, 'idle', 20000);
   assert.deepEqual(await h.gl.listMrs(web.id), [], 'Aborted turn produced an MR');
   const reset = await h.say(interrupted, '/reset', 'sre');
-  const command = (await h.notes(interrupted)).find(n => !reset.has(n.id) && n.body === '/reset' && n.author.username === 'e2e-sre');
+  const command = (await h.notes(interrupted)).find(n => !reset.has(n.id) && n.body === '/reset' && n.author.username === h.gl.accounts.sre);
   assert.ok(command, 'Reset command was not posted');
   const hook = await h.hook(h.ctx.hub);
   await h.wait('reset command delivered', async () => (await h.gl.deliveredEvents(h.ctx.hub, hook.id))

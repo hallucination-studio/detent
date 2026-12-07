@@ -96,13 +96,13 @@ export async function P3(h: Driver) {
     return live.diff_refs?.head_sha ? live : undefined;
   });
   assert.ok(mr.diff_refs);
-  const thread = await h.gl.openDiscussion(project.id, mr.iid, '@detent-bot 请说明本行的修改，并在回复中写入回执 manual-review-check。', {
+  const thread = await h.gl.openDiscussion(project.id, mr.iid, '@' + h.bot + ' 请说明本行的修改，并在回复中写入回执 manual-review-check。', {
     ...mr.diff_refs, position_type: 'text', new_path: 'manual.txt', old_path: 'manual.txt', new_line: 1,
   });
   const issue = await roleIssue(h, project, 'mr-assist', mr.iid);
   await h.wait('response in original MR discussion', async () => {
     return (await h.gl.getDiscussion(project.id, mr.iid, thread.id)).notes.some(note =>
-      note.author.username === 'detent-bot' && note.body.includes('manual-review-check'));
+      note.author.username === h.bot && note.body.includes('manual-review-check'));
   });
   assert.equal((await roleIssue(h, project, 'mr-assist', mr.iid)).iid, issue.iid);
 }

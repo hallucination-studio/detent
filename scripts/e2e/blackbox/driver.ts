@@ -8,10 +8,7 @@ import { checkImageValues, targetCommand } from '../scenario-checks.js';
 import type { Context, Mr, Note, Project } from './types.js';
 
 export const run = promisify(execFile);
-export const bot = 'detent-bot';
-export const botNote = (n: Note) => !n.system && n.author.username === bot;
 export const report = (n: Note) => n.body.split(/<details\b/i)[0];
-export const isCard = (n: Note) => botNote(n) && n.body.startsWith('### ') && (n.body.includes('<sub>审批单 ') || n.body.startsWith('### 💬 需要你的确认'));
 const decided = /(?:✅ \*\*已批准|❌ \*\*已拒绝|⏹️ \*\*已失效|💬 \*\*已回答)/;
 export const configFile = '/etc/detent-demo/app.conf';
 export const fixture = (name: string) => fileURLToPath(new URL('../fixtures/' + name, import.meta.url));
@@ -20,6 +17,10 @@ const compose = fileURLToPath(new URL('../docker-compose.e2e.yml', import.meta.u
 export class Driver {
   constructor(readonly ctx: Context) {}
   get gl() { return this.ctx.gl; }
+  get bot() { return this.gl.accounts.bot; }
+  readonly botNote = (n: Note) => !n.system && n.author.username === this.bot;
+  readonly isCard = (n: Note) => this.botNote(n) && n.body.startsWith('### ') &&
+    (n.body.includes('<sub>审批单 ') || n.body.startsWith('### 💬 需要你的确认'));
   private currentIssue?: number;
   private waitingFor?: string;
 
@@ -32,14 +33,14 @@ export class Driver {
     const [ledger] = await this.ctx.db.execute<RowDataPacket[]>(`SELECT a.tool_name, a.status, a.dispatch_state
       FROM approval_requests a JOIN issue_sessions s ON s.id=a.session_id WHERE s.hub_project_id=? AND s.hub_issue_iid=?
       ORDER BY a.created_at DESC LIMIT 8`, [this.ctx.hub, iid]);
-    const latest = notes.find(botNote);
+    const latest = notes.find(this.botNote);
     const excerpt = latest ? redact(latest.body).slice(0, 800) : '(no bot comment)';
     return 'Hub Issue #' + iid + ' state=' + issue.state + ' labels=' + redact(issue.labels.join(', ')) +
       '\nApproval ledger: ' + redact(JSON.stringify(ledger)) + '\nLatest bot comment: ' + excerpt;
   }
 
   async approvePendingCard(iid: number, action: string, ...scope: string[]) {
-    const pending = (await this.notes(iid)).filter(n => isCard(n) && !decided.test(n.body) && report(n).includes(action));
+    const pending = (await this.notes(iid)).filter(n => this.isCard(n) && !decided.test(n.body) && report(n).includes(action));
     if (!pending.length) return;
     assert.equal(pending.length, 1);
     for (const target of scope) assert.ok(report(pending[0]).includes(target), 'Approval summary missing ' + target);
@@ -57,7 +58,7 @@ export class Driver {
         const iid = this.currentIssue;
         const issue = await this.gl.getIssue(this.ctx.hub, iid);
         if (issue.labels.includes('detent::failed')) {
-          const notes = (await this.gl.listIssueNotes(this.ctx.hub, iid)).filter(botNote);
+          const notes = (await this.gl.listIssueNotes(this.ctx.hub, iid)).filter(this.botNote);
           const latest = notes.find(n => /失败|错误|异常|failed|error/i.test(report(n))) ?? notes[0];
           throw Error('Hub Issue #' + iid + ' detent::failed while waiting for ' + what + '\n' +
             (latest ? report(latest).slice(0, 800) : '(no bot comment)'));
@@ -95,7 +96,7 @@ export class Driver {
   }
   note(iid: number, meaning: string, match: (n: Note) => boolean, before = new Map<number, string>(), timeout?: number, expectFailed = false) {
     return this.wait('#' + iid + ' ' + meaning, async () => (await this.notes(iid)).find(n =>
-      botNote(n) && before.get(n.id) !== n.body && match(n)), timeout, expectFailed);
+      this.botNote(n) && before.get(n.id) !== n.body && match(n)), timeout, expectFailed);
   }
   async label(iid: number, expected: string | string[], timeout?: number) {
     const labels = (Array.isArray(expected) ? expected : [expected]).map(s => 'detent::' + s);
@@ -113,7 +114,7 @@ export class Driver {
   async card(iid: number, title: string | RegExp, after = 0) {
     await this.label(iid, 'waiting-approval');
     return this.wait('#' + iid + ' pending ' + title, async () => {
-      const pending = (await this.notes(iid)).filter(n => n.id > after && isCard(n) &&
+      const pending = (await this.notes(iid)).filter(n => n.id > after && this.isCard(n) &&
         n.body.includes('<sub>审批单 ') && !decided.test(n.body));
       const card = pending.find(n => typeof title === 'string' ? n.body.split('\n')[0].includes(title) : title.test(n.body.split('\n')[0]));
       if (!card) return;
@@ -127,7 +128,7 @@ export class Driver {
   async vote(iid: number, card: Note, actor: 'sre' | 'dev', yes = true) {
     const award = yes ? this.gl.awardThumbsUp : this.gl.awardThumbsDown;
     await award(this.ctx.hub, iid, card.id, actor);
-    const verdict = (yes ? '✅ **已批准**' : '❌ **已拒绝**') + ' · 由 @e2e-' + actor;
+    const verdict = (yes ? '✅ **已批准**' : '❌ **已拒绝**') + ' · 由 @' + this.gl.accounts[actor];
     await this.wait('#' + iid + ' card ' + card.id + ' ' + verdict, async () =>
       (await this.gl.getIssueNote(this.ctx.hub, iid, card.id)).body.includes(verdict));
   }
@@ -141,7 +142,7 @@ export class Driver {
     const before = await this.snapshot(iid);
     await this.gl.awardThumbsUp(this.ctx.hub, iid, card.id, 'dev');
     await this.note(iid, 'production permission denial', n =>
-      /@e2e-dev\s+无权审批/.test(report(n)), before);
+      new RegExp('@' + this.gl.accounts.dev + '\\s+无权审批').test(report(n)), before);
     assert.ok((await this.issue(iid)).labels.includes('detent::waiting-approval'));
     assert.doesNotMatch((await this.gl.getIssueNote(this.ctx.hub, iid, card.id)).body, decided);
   }
@@ -157,7 +158,7 @@ export class Driver {
     return this.wait(project.path_with_namespace + ' MR for #' + iid + ' (' + state + ')', async () => {
       const ids = (await this.gl.listMrs(project.id)).filter(m => m.iid > after);
       if (!ids.length) return;
-      const mrs = await Promise.all(ids.filter(m => m.author.username === bot).map(m => this.gl.getMr(project.id, m.iid)));
+      const mrs = await Promise.all(ids.filter(m => m.author.username === this.bot).map(m => this.gl.getMr(project.id, m.iid)));
       if (!mrs.length) return;
       let linked = mrs.filter(hasBacklink);
       if (!linked.length) linked = await this.mrsInNotes(project, mrs, await this.notes(iid), new URL(issue.web_url).origin);
@@ -178,7 +179,7 @@ export class Driver {
     const qualified = new Set<number>(), bare = new Set<number>();
     // Parse complete references so another project's URL or !10 cannot match !1.
     const refs = /(?<![\w./-])(?:(https?:\/\/[^\s/()<>]+)\/|\/)?(?:([\w][\w./-]*?)\/(?:-\/)?merge_requests\/|(?:-\/)?merge_requests\/|([\w][\w./-]*)?!)([1-9]\d*)\b/g;
-    for (const note of notes.filter(botNote)) {
+    for (const note of notes.filter(this.botNote)) {
       // The destination of a Markdown link identifies the MR, even if its caption is just "!1".
       const body = note.body.replace(/\[[^\]\n]*\]\((<?[^\s)]+\/merge_requests\/\d+[^\s)]*)\)/g, '$1');
       for (const [, host, path, shorthand, number] of body.matchAll(refs)) {
@@ -192,7 +193,7 @@ export class Driver {
     if (candidates.some(m => bare.has(m.iid) && !qualified.has(m.iid))) {
       const others = (await this.gl.listProjects()).filter(p => p.id !== project.id);
       for (const list of await Promise.all(others.map(p => this.gl.listMrs(p.id)))) {
-        for (const mr of list) if (mr.author.username === bot) bare.delete(mr.iid);
+        for (const mr of list) if (mr.author.username === this.bot) bare.delete(mr.iid);
       }
     }
     return candidates.filter(m => qualified.has(m.iid) || bare.has(m.iid));
@@ -214,7 +215,7 @@ export class Driver {
     return card;
   }
   host(...args: string[]) { return targetCommand(this.ctx.target, ...args); }
-  ns(env: string) { return env + '-' + this.ctx.hub; }
+  ns(env: string) { return 'e2e-' + this.ctx.caseId.toLowerCase() + '-' + this.ctx.hub + '-' + env; }
   async absent(ns: string) {
     assert.equal(await this.host('kubectl', 'get', 'namespace', ns, '--ignore-not-found', '-o', 'name'), '', ns + ' already exists');
   }

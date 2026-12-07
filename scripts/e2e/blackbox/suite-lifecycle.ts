@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { bot, botNote, Driver, isCard, report } from './driver.js';
+import { Driver, report } from './driver.js';
 
 export async function L1(h: Driver) {
   const { hub, web, api, upgrade } = h.ctx;
@@ -8,7 +8,7 @@ export async function L1(h: Driver) {
   const issues = await h.gl.listIssues(hub);
   assert.equal(issues.length, 1, 'Fresh bootstrap must create exactly one welcome issue');
   const [welcome] = issues;
-  assert.equal(welcome.author.username, bot);
+  assert.equal(welcome.author.username, h.bot);
   assert.match(welcome.title, /Detent 已就绪/);
   assert.ok(welcome.description.includes(web.path_with_namespace));
   assert.equal(JSON.parse(await h.gl.getFile(hub, 'capabilities.json')).jumpserver.base_url, '');
@@ -35,11 +35,11 @@ export async function L1(h: Driver) {
   await h.note(ops, 'JumpServer unavailable guidance', n =>
     /jumpserver/i.test(report(n)) && /未启用|尚未开通|未配置|未开通/.test(report(n)));
   await h.label(ops, 'idle');
-  const settled = (await h.notes(ops)).filter(botNote).map(n => [n.id, n.body]);
+  const settled = (await h.notes(ops)).filter(h.botNote).map(n => [n.id, n.body]);
   await h.observe('unavailable capability settles once without retry loop', async () => {
-    const notes = (await h.notes(ops)).filter(botNote);
+    const notes = (await h.notes(ops)).filter(h.botNote);
     assert.deepEqual(notes.map(n => [n.id, n.body]), settled);
-    assert.ok(!notes.some(isCard));
+    assert.ok(!notes.some(h.isCard));
     assert.ok((await h.issue(ops)).labels.includes('detent::idle'));
     h.ctx.pod.check();
   });

@@ -72,7 +72,7 @@ it.each([false, true])('bootstraps both webhook matrices and probes templates on
 });
 
 it('reports a failed Hub Issue on the first unsuccessful probe and accepts an expected failure receipt', async () => {
-  const gl = { openIssue: async () => 42, getIssue: async () => ({ state: 'opened', labels: ['detent::failed'] }),
+  const gl = { accounts: { bot: 'detent-bot' }, openIssue: async () => 42, getIssue: async () => ({ state: 'opened', labels: ['detent::failed'] }),
     listIssueNotes: async () => [{ id: 1, author: { username: 'detent-bot' }, body: '执行失败：runner disconnected' }] };
   const h = new Driver({ gl, hub: 9, pod: { check() {} }, timeout: 30 } as unknown as Context);
   await h.open('demo', 'demo');
@@ -132,4 +132,36 @@ it.each([false, true])('reaps only reserved K3s namespaces in one cleanup (colli
   for (const finish of cleanup) await finish();
   expect(host).toHaveBeenCalledExactlyOnceWith('kubectl', 'delete', 'namespace',
     ...(collision ? ['dev-7'] : ['dev-7', 'pre-7', 'prod-7']), '--ignore-not-found', '--timeout=75s');
+});
+
+it('runs independent cases while serializing conflicting fixtures through cleanup', async () => {
+  const { scheduleCases } = await import('../../../scripts/e2e/blackbox/scheduler.js');
+  const active = new Set<string>();
+  let peak = 0;
+  const order: string[] = [];
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  await scheduleCases(['C3', 'R1', 'C2', 'S3'], 3, new AbortController().signal, async id => {
+    expect([...active].some(key => ['C3', 'R1', 'S3'].includes(key)) && id !== 'C2').toBe(false);
+    active.add(id);
+    peak = Math.max(peak, active.size);
+    order.push(id);
+    if (id === 'C3') await gate;
+    if (id === 'C2') release();
+    active.delete(id);
+  });
+  expect(peak).toBe(2);
+  expect(order).toEqual(['C3', 'C2', 'R1', 'S3']);
+});
+
+it('stops admitting work after cancellation and separates case namespaces and actor credentials', async () => {
+  const { scheduleCases } = await import('../../../scripts/e2e/blackbox/scheduler.js');
+  const stop = new AbortController();
+  const seen: string[] = [];
+  await scheduleCases(['C3', 'R1', 'S3'], 3, stop.signal, async id => { seen.push(id); stop.abort(); });
+  expect(seen).toEqual(['C3']);
+  const a = liveGitLab('https://git.example', 'admin', 'c4');
+  const b = liveGitLab('https://git.example', 'admin', 's1');
+  expect(Object.values(a.accounts).every(user => !Object.values(b.accounts).includes(user))).toBe(true);
+  expect(new Driver({ caseId: 'C4', hub: 12 } as Context).ns('pre')).toBe('e2e-c4-12-pre');
 });

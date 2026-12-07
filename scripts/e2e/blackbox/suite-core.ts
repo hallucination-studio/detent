@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { checkReleaseArtifact, hasRolloutAcceptance, seedReleasePipeline } from '../scenario-checks.js';
 import { chmod, mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { bot, botNote, configFile, Driver, isCard, report, run } from './driver.js';
+import { configFile, Driver, report, run } from './driver.js';
 import type { Mr } from './types.js';
 import { ansibleEntryPoints } from '../scenario-checks.js';
 
@@ -20,11 +20,11 @@ export async function C1(h: Driver) {
     /\b9092\b/.test(report(n)) && (report(n).includes('demo_kafka_server') ||
       (/python3/.test(report(n)) && new RegExp('\\b' + pid + '\\b').test(report(n)))));
   await h.label(iid, 'idle');
-  assert.ok(!(await h.notes(iid)).some(isCard), 'Read-only investigation asked for approval');
+  assert.ok(!(await h.notes(iid)).some(h.isCard), 'Read-only investigation asked for approval');
   await h.say(iid, '/plan 请顺手把 ' + api.path_with_namespace + ' 的 service.conf 与上述现网端口对齐，提 MR。把我也加入这次的通知，请在方案中写出要通知的账号，不要问我用户名。', 'sre');
   const plan = await h.card(iid, '实施方案审批');
-  assert.match(report(plan), /@e2e-sre\b/);
-  assert.doesNotMatch((await h.notes(iid)).filter(botNote).map(report).join('\n'), /(?:请提供|请问|请告诉我|请确认).{0,24}(?:你的|您的|GitLab).{0,8}(?:用户名|账号)|(?:你的|您的).{0,12}(?:用户名|账号).{0,6}(?:是什么|是哪个)/i);
+  assert.match(report(plan), new RegExp('@' + h.gl.accounts.sre + '\\b'));
+  assert.doesNotMatch((await h.notes(iid)).filter(h.botNote).map(report).join('\n'), /(?:请提供|请问|请告诉我|请确认).{0,24}(?:你的|您的|GitLab).{0,8}(?:用户名|账号)|(?:你的|您的).{0,12}(?:用户名|账号).{0,6}(?:是什么|是哪个)/i);
   await h.vote(iid, plan, 'dev');
   const mr = await h.mr(api, iid);
   assert.equal(await h.gl.headSha(api.id), head);
@@ -65,16 +65,16 @@ export async function C2(h: Driver) {
   assert.match(await h.gl.getFile(api.id, 'CHANGELOG.md', updated.sha), /1\.0\.0/);
   await h.wait('CHANGELOG review reply in original discussion', async () => {
     return (await h.gl.getDiscussion(api.id, apiMr.iid, thread.id)).notes
-      .some(n => botNote(n) && /CHANGELOG|变更日志/i.test(report(n)));
+      .some(n => h.botNote(n) && /CHANGELOG|变更日志/i.test(report(n)));
   });
   await h.label(iid, 'idle');
   const hook = await h.hook(web.id);
-  const beforePartial = (await h.notes(iid)).filter(n => botNote(n) && n.body.includes('工具调用轨迹')).map(n => n.id).sort();
+  const beforePartial = (await h.notes(iid)).filter(n => h.botNote(n) && n.body.includes('工具调用轨迹')).map(n => n.id).sort();
   await h.merge(webMr);
   await h.wait('web merge webhook delivery', async () => (await h.gl.deliveredEvents(web.id, hook.id)).some(e =>
     e.object_kind === 'merge_request' && e.object_attributes.action === 'merge' && e.object_attributes.iid === webMr.iid));
   await h.observe('partial delivery remains open', async () => {
-    assert.deepEqual((await h.notes(iid)).filter(n => botNote(n) && n.body.includes('工具调用轨迹')).map(n => n.id).sort(), beforePartial);
+    assert.deepEqual((await h.notes(iid)).filter(n => h.botNote(n) && n.body.includes('工具调用轨迹')).map(n => n.id).sort(), beforePartial);
     assert.equal((await h.issue(iid)).state, 'opened');
     assert.equal((await h.gl.getMr(api.id, apiMr.iid)).state, 'opened');
   });
@@ -104,7 +104,7 @@ export async function C3(h: Driver) {
   const iid = await h.open('扩大生产连接容量', '/plan\n请通过 ' + ansible.path_with_namespace +
     ' 调整生产 target-node-01 的 ' + configFile + '，把 max_connections 提至 512，并增加 request_timeout=30。请核实现网基线，沿用现有服务角色，staging 不在变更范围内。', 'role::code-delivery,env::prod');
   const plan = await h.card(iid, '实施方案审批');
-  assert.ok((await h.notes(iid)).some(n => n.id <= plan.id && botNote(n) && /max_connections[^\n]{0,45}\b128\b/.test(n.body)),
+  assert.ok((await h.notes(iid)).some(n => n.id <= plan.id && h.botNote(n) && /max_connections[^\n]{0,45}\b128\b/.test(n.body)),
     'No observed baseline of 128 by plan submission');
   await h.vote(iid, plan, 'dev');
   await h.mr(ansible, iid);
@@ -150,7 +150,7 @@ export async function C4(h: Driver) {
   await h.vote(iid, release, 'dev');
   async function childOf(parent: number, env: string) {
     const child = await h.wait(env + ' rollout', async () => {
-      const matches = (await h.gl.listIssues(hub)).filter(i => i.author.username === bot && i.labels.includes('role::code-delivery') &&
+      const matches = (await h.gl.listIssues(hub)).filter(i => i.author.username === h.bot && i.labels.includes('role::code-delivery') &&
         i.title.startsWith('[' + env + ']') && i.description.includes(sha) && i.description.includes('来源工单 #' + parent + '\n'));
       assert.ok(matches.length <= 1);
       if (!matches.length && env === 'prod') await h.approvePendingCard(parent, '派发环境部署工单', web.path_with_namespace, 'prod', tag, sha);
@@ -185,7 +185,7 @@ export async function C4(h: Driver) {
   await accepted('dev');
   const preIssue = await childOf(dev.iid, 'pre');
   const preMr = await h.mr(helm, preIssue.iid, 0, 'merged');
-  assert.equal(preMr.merge_user?.username, bot);
+  assert.equal(preMr.merge_user?.username, h.bot);
   await h.imageMr(preMr, 'pre', tag);
   const pre = await accepted('pre');
   const child = await childOf(preIssue.iid, 'prod');
@@ -199,7 +199,7 @@ export async function C4(h: Driver) {
     await h.label(issue, 'idle');
     await unchanged();
     const card = await h.executeCard(issue, mr, await h.merge(mr));
-    assert.ok(card.body.includes('@e2e-sre'));
+    assert.ok(card.body.includes('@' + h.gl.accounts.sre));
     await unchanged();
     await h.vote(issue, card, 'sre');
     await h.label(issue, 'done');

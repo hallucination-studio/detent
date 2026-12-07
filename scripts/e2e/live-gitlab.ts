@@ -64,10 +64,13 @@ export function caseRepositories(gl: E2EGitLabDriver, name: string) {
   } };
 }
 
-export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver {
+export function liveGitLab(baseUrl: string, adminToken: string, caseId?: string): E2EGitLabDriver {
   const url = baseUrl.replace(/\/$/, '');
   const api = gitlabApi(url, adminToken);
   const namespace = 'e2e-' + randomUUID();
+  const prefix = caseId ? 'e2e-' + caseId + '-' : 'e2e-';
+  const accounts = { dev: prefix + 'dev', dev2: prefix + 'dev2', sre: prefix + 'sre', reporter: prefix + 'reporter',
+    bot: caseId ? prefix + 'bot' : 'detent-bot' };
   const tokens = { dev: '', dev2: '', sre: '', reporter: '' };
   const humanMembers = new Map<number, number>();
   const pats = new Map<number, string>();
@@ -112,9 +115,9 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
     const owned = await api.lookup<{ id: number; full_path: string; parent_id: number | null }>(path);
     if (!owned) return;
     assert.ok(owned.id === id && owned.parent_id === null && owned.full_path === namespace, 'Unexpected case group');
-    const accounts = new Set(['detent-bot', ...Object.keys(tokens).map(actor => 'e2e-' + actor)]);
+    const membersOfCase = new Set(Object.values(accounts));
     const members = async (resource: string) =>
-      (await api.all<{ id: number; username: string }>(resource)).filter(user => accounts.has(user.username));
+      (await api.all<{ id: number; username: string }>(resource)).filter(user => membersOfCase.has(user.username));
     const remove = async (resource: string, user: number) => {
       await api.request(resource + '/members/' + user + '?skip_subresources=false', 'DELETE', undefined, adminToken, [404]);
     };
@@ -169,7 +172,7 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
   }
 
   return {
-    ...projectActions(api, tokens),
+    ...projectActions(api, tokens, accounts.sre), accounts,
     groupPath: namespace,
     get groupId() { assert.ok(group); return group.id; },
     hubProjectPath: namespace + '/workspace-hub',
@@ -184,7 +187,7 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
       const roles = { dev: 30, dev2: 30, sre: sreAccess, reporter: 20 } as const;
       for (const actor of ['dev', 'dev2', 'sre', 'reporter'] as const) {
         if (tokens[actor]) continue;
-        const user = await identity('e2e-' + actor);
+        const user = await identity(accounts[actor]);
         const members = '/groups/' + group.id + '/members';
         const member: { access_level: number } = await api.lookup<{ access_level: number }>(members + '/' + user.id) ??
           await api.json(members, 'POST', { user_id: user.id, access_level: roles[actor] });
@@ -193,7 +196,7 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
         tokens[actor] = await createPat(user.id);
       }
       if (!botCredentials) {
-        const bot = await identity('detent-bot');
+        const bot = await identity(accounts.bot);
         const members = '/groups/' + group.id + '/members';
         const member = await api.lookup<{ access_level: number }>(members + '/' + bot.id) ??
           await api.json<{ access_level: number }>(members, 'POST', { user_id: bot.id, access_level: 40 });

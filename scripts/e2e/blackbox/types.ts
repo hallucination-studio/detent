@@ -13,6 +13,7 @@ export interface Pod {
 }
 
 export interface Context {
+  caseId: string;
   gl: E2EGitLabDriver;
   hub: number;
   database: string;

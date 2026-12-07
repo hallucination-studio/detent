@@ -13,6 +13,7 @@ import { caseRepositories, liveGitLab, purgeScheduledGroups } from './live-gitla
 import { gitlabApi } from './gitlab-driver.js';
 import { clusterAccess, loadStackState, stackEnvironments, stopCaseJobs, UnconfirmedCaseShutdown, resetTargetNode } from './stack.js';
 import { buildCaseImage, reserveCasePort, startCasePod } from './case-pod.js';
+import { scheduleCases } from './blackbox/scheduler.js';
 import { Driver, fixture, run } from './blackbox/driver.js';
 import { startMcpServer } from './blackbox/mcp-mock-server.js';
 import * as autonomy from './blackbox/suite-autonomy.js';
@@ -46,12 +47,11 @@ function select() {
     selected = selected.filter(c => ids.includes(c.id));
   }
   const fixedPort = !!(Number(process.env.E2E_POD_PORT) || process.env.E2E_DETENT_PUBLIC_URL);
-  const parallelSuite = !fixedPort && selected.every(c => c.suite === 'autonomy' || c.suite === 'promotion');
-  const concurrency = Number(values.concurrency ?? (parallelSuite ? 2 : 1));
+  const independentSuite = !fixedPort && selected.every(c => c.suite === 'autonomy' || c.suite === 'promotion');
+  const concurrency = Number(values.concurrency ?? (values.suite === 'all' ? 3 : independentSuite ? 2 : 1));
   assert.ok(Number.isSafeInteger(concurrency) && concurrency > 0, '--concurrency must be a positive integer');
   if (selected.length > 1 && concurrency > 1) {
     assert.ok(!fixedPort, 'Parallel runs require a distinct webhook port per case. Unset E2E_POD_PORT and E2E_DETENT_PUBLIC_URL.');
-    assert.ok(selected.filter(c => ['C3', 'R1', 'S3'].includes(c.id)).length < 2, 'Cases sharing the target configuration require --concurrency=1');
   }
   return { selected, concurrency };
 }
@@ -106,7 +106,7 @@ class Audit {
 }
 
 
-function podHandle(env: Record<string, string>, audit: Audit, signal: AbortSignal, image: string, groupPath: string): Pod {
+function podHandle(caseId: string, env: Record<string, string>, audit: Audit, signal: AbortSignal, image: string, groupPath: string): Pod {
   let active: ReturnType<typeof startCasePod> | undefined;
   const tail: string[] = [];
   const handle: Pod = {
@@ -125,7 +125,7 @@ function podHandle(env: Record<string, string>, audit: Audit, signal: AbortSigna
       for (const [stream, name] of [[child.stdout, 'stdout'], [child.stderr, 'stderr']] as const) {
         createInterface({ input: stream }).on('line', line => {
           audit.scan(line, id + ' ' + name);
-          if (name === 'stdout' && line.startsWith('[detent:turn-summary] ')) console.log(audit.redact(line));
+          if (name === 'stdout' && line.startsWith('[detent:turn-summary] ')) console.log(caseId + ' ' + audit.redact(line));
           tail.push(audit.redact(line).slice(-500));
           if (tail.length > 20) tail.shift();
         });
@@ -168,7 +168,8 @@ async function seed(gl: ReturnType<typeof liveGitLab>, id: number, name: string)
   })));
 }
 
-async function runCase(test: TestCase, signal: AbortSignal, image: string) {
+async function runCase(test: TestCase, stop: AbortController, image: string) {
+  const signal = stop.signal;
   const promote = test.suite === 'promotion';
   if (promote) await run('ocr', ['--version'], { timeout: 10000, signal });
   const stack = loadStackState();
@@ -182,7 +183,7 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
   if (['S3', 'AUTO3', 'AUTO4'].includes(test.id)) assert.ok(['bailian', 'typesafe', 'custom'].includes(models.JEV_PROVIDER ?? ''), test.id + ' requires a real Jev provider');
   const timeout = Number(process.env.E2E_PHASE_TIMEOUT_MS ?? 240000);
   assert.ok(Number.isSafeInteger(timeout) && timeout > 0);
-  const gl = liveGitLab(stack.gitlabUrl, stack.gitlabAdminToken);
+  const gl = liveGitLab(stack.gitlabUrl, stack.gitlabAdminToken, test.id.toLowerCase());
   const hookSecret = randomBytes(32).toString('hex');
   const audit = new Audit();
   const token = test.id === 'E1' ? file.DETENT_SECRET_CUSTOM_MCP_TOKEN || randomBytes(32).toString('hex') : undefined;
@@ -221,7 +222,7 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
     const lifecycle = test.id === 'L1';
     const repos = caseRepositories(gl, test.id);
     const bootstrapEnv: Record<string, string> = {
-      GITLAB_BASE_URL: stack.gitlabUrl, GITLAB_ADMIN_TOKEN: stack.gitlabAdminToken, GITLAB_TOKEN: botToken, GITLAB_WEBHOOK_SECRET: hookSecret,
+      GITLAB_BASE_URL: stack.gitlabUrl, GITLAB_ADMIN_TOKEN: stack.gitlabAdminToken, GITLAB_TOKEN: botToken, DETENT_BOT_USERNAME: gl.accounts.bot, GITLAB_WEBHOOK_SECRET: hookSecret,
       DETENT_PUBLIC_URL: publicUrl, DETENT_HUB_PROJECT: gl.hubProjectPath,
       DETENT_TARGET_PROJECTS: repos.paths.join(','),
     };
@@ -263,9 +264,9 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
     const hub = hubProject.id;
     assert.equal(Number(config.GITLAB_HUB_PROJECT_ID), hub);
     await Promise.all([hubProject, ...targets].map(project => gl.syncProjectMembers(project.id, botId)));
-    const users = { version: 1, users: ['sre', 'dev', 'dev2'].map(name => ({
+    const users = { version: 1, users: (['sre', 'dev', 'dev2'] as const).map(name => ({
       id: 'e2e-' + name, display_name: name, active: true, roles: name === 'sre' ? ['prod_approver', 'mr_approver'] : [],
-      gitlab: { username: 'e2e-' + name },
+      gitlab: { username: gl.accounts[name] },
     })), groups: { sre: ['e2e-sre'], reviewers: ['e2e-sre'] } };
     await gl.upsertFile(hub, 'users.json', JSON.stringify(users), 'Configure platform approval owners');
     if (api.id) await gl.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Import service configuration');
@@ -299,12 +300,12 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
       ...(test.id === 'R4' && { WATCHDOG_INTERVAL_MS: '15000' }),
     };
     await reservation.close();
-    pod = podHandle(env, audit, signal, image, gl.groupPath);
+    pod = podHandle(test.id, env, audit, signal, image, gl.groupPath);
     try { await pod.start(test.id === 'R3' ? 'pod-a' : 'pod-' + hub); }
     catch (e) {
       throw Error('Pod startup failed (WATCHDOG_INTERVAL_MS=' + env.WATCHDOG_INTERVAL_MS + '): ' + errorText(e), { cause: e });
     }
-    driver = new Driver({ gl, hub, db: caseDb, database: stack.mysql.database, web, api, ansible, helm, botId, tmp, hookSecret, hookUrl: publicUrl + '/webhooks/gitlab',
+    driver = new Driver({ caseId: test.id, gl, hub, db: caseDb, database: stack.mysql.database, web, api, ansible, helm, botId, tmp, hookSecret, hookUrl: publicUrl + '/webhooks/gitlab',
       target: stack.targetContainerName, pod, timeout, cleanup, addSecrets: (...values) => audit.add(...values), mcp, upgrade: lifecycle ? bootstrap : undefined });
     if (test.suite === 'autonomy') {
       // GitLab publishes new private projects before inherited access is visible to the members' PATs.
@@ -312,11 +313,13 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
       await Promise.all([hub, ...targets.map(p => p.id)].flatMap(id => actors.map(actor =>
         driver!.wait('project ' + id + ' visible to e2e-' + actor, () => gl.projectVisibleTo(id, actor), 60000))));
     }
+    signal.throwIfAborted();
     const hook = await driver.hook(hub);
     assert.ok(hook.issues_events && hook.note_events && hook.emoji_events, 'Hub webhook lacks required events');
     await test.execute(driver);
     pod.check();
   } catch (e) {
+    stop.abort(Error('Stopped at ' + test.id));
     errors.push(errorText(e));
     if (pod?.diagnostic()) errors.push(pod.diagnostic());
     await finish('Read Hub Issue for failure diagnosis', async () => {
@@ -365,30 +368,24 @@ async function main() {
   const interrupt = () => stop.abort(Error('Interrupted'));
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
-  const failures: string[] = [];
   const image = 'detent-blackbox:run-' + randomBytes(16).toString('hex');
   let built = false;
   try {
     await buildCaseImage(image, stop.signal);
     built = true;
     console.log('Built shared case image ' + image);
-    const queue = selected.values();
-    const worker = async () => {
-      for (const test of queue) {
-        if (stop.signal.aborted) return;
-        const started = performance.now();
-        try {
-          await runCase(test, stop.signal, image);
-          console.log('PASS ' + test.id + ' (' + ((performance.now() - started) / 1000).toFixed(1) + 's)');
-        }
-        catch (e) {
-          if (e instanceof UnconfirmedCaseShutdown) stop.abort(e);
-          failures.push(test.id);
-          console.error('FAIL ' + test.id + '\n' + (e instanceof Error ? e.message : String(e)));
-        }
+    const byId = new Map(selected.map(test => [test.id, test]));
+    await scheduleCases([...byId.keys()], concurrency, stop.signal, async id => {
+      const started = performance.now();
+      const duration = () => ((performance.now() - started) / 1000).toFixed(1) + 's';
+      try {
+        await runCase(byId.get(id)!, stop, image);
+        console.log('PASS ' + id + ' (' + duration() + ')');
+      } catch (e) {
+        stop.abort(Error('Stopped at ' + id));
+        console.error('FAIL ' + id + ' (' + duration() + ')\n' + (e instanceof Error ? e.message : String(e)));
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(concurrency, selected.length) }, worker));
+    });
     stop.signal.throwIfAborted();
   } finally {
     process.off('SIGINT', interrupt);
@@ -396,6 +393,5 @@ async function main() {
     try { await purgeScheduledGroups(); }
     finally { if (built) await run('docker', ['image', 'rm', image], { timeout: 45000 }); }
   }
-  if (failures.length) throw Error('Failed cases: ' + failures.join(', '));
 }
 main().catch(e => { console.error(e.message); process.exitCode = 1; });

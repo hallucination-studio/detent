@@ -52,7 +52,7 @@ export function gitlabApi(baseUrl: string, defaultToken: string) {
   return { request, json, all, lookup };
 }
 
-export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record<Actor, string>) {
+export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record<Actor, string>, sreUsername: string) {
   const project = (id: number) => '/projects/' + id;
   const issues = (id: number, iid: number) => project(id) + '/issues/' + iid;
   const mr = (id: number, iid: number) => project(id) + '/merge_requests/' + iid;
@@ -243,7 +243,7 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       if (!res.ok) return;
       const merged: MR = await res.json();
       assert.equal(merged.state, 'merged');
-      assert.equal(merged.merge_user?.username, 'e2e-sre');
+      assert.equal(merged.merge_user?.username, sreUsername);
       assert.match(merged.merge_commit_sha, /^[a-f0-9]{40}$/);
       return merged.merge_commit_sha;
     },
@@ -306,6 +306,7 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
 }
 
 export interface E2EGitLabDriver extends ReturnType<typeof projectActions> {
+  readonly accounts: Readonly<Record<Actor | 'bot', string>>;
   readonly hubProjectPath: string;
   readonly groupPath: string;
   readonly groupId: number;

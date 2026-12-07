@@ -27,7 +27,7 @@ it('normalizes provider-specific endpoints and defaults', () => {
   expect(loadConfig(typesafe)).toMatchObject({ jevBaseUrl: 'https://api.typesafe.ai/v1/systemone', jevModel: 'jev-latest' });
   expect(loadConfig({ ...typesafe, JEV_BASE_URL: base }).jevBaseUrl).toBe(base);
   expect(loadConfig({ JEV_PROVIDER: 'custom', JEV_BASE_URL: base, JEV_API_KEY: ' ' })).toMatchObject({
-    jevApiKey: undefined, jevModel: 'jev-latest', jevTimeoutMs: 6000,
+    jevApiKey: undefined, jevModel: 'jev-latest', jevTimeoutMs: 10000,
   });
   expect(loadConfig({ ...bailian, JEV_PROVIDER: 'custom', JEV_MODEL: ' override ' }).jevModel).toBe('override');
 });
@@ -106,4 +106,15 @@ it('keeps upstream HTTP details in logs and exceptions while redacting credentia
     expect(logs.mock.calls.flat()).toContainEqual(expect.stringContaining('GET /user HTTP 403'));
     expect(await gitlab.hasApprovalPermission(1, 2)).toBe(false);
   } finally { logs.mockRestore(); }
+});
+
+it('retries a transient transport timeout once and preserves denial on persistent timeout', async () => {
+  const timeout = new DOMException('Timed out', 'TimeoutError');
+  const http = vi.fn<typeof fetch>().mockRejectedValueOnce(timeout).mockResolvedValueOnce(Response.json({ answers: answers() }));
+  const client = createDecisionClient(loadConfig(bailian), http)!;
+  expect(await client.decide('state', questions)).toEqual(answers());
+  expect(http).toHaveBeenCalledTimes(2);
+  http.mockClear().mockRejectedValue(timeout);
+  await expect(client.decide('state', questions)).rejects.toThrow('System One decision unavailable');
+  expect(http).toHaveBeenCalledTimes(2);
 });

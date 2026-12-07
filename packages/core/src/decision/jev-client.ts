@@ -52,10 +52,16 @@ class HttpJevDecisionClient implements DecisionClient {
   }
 
   async decide(state: string | Record<string, unknown>, questions: Record<string, DecisionQuestion>) {
+    return this.request(state, questions, true);
+  }
+
+  private async request(state: string | Record<string, unknown>, questions: Record<string, DecisionQuestion>,
+    retryTimeout: boolean): Promise<Record<string, DecisionAnswer>> {
     let detail: string;
+    const signal = AbortSignal.timeout(this.timeoutMs);
     try {
       const res = await this.http(this.endpoint, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(this.timeoutMs),
+        method: 'POST', redirect: 'error', signal,
         headers: { 'Content-Type': 'application/json', ...(this.#apiKey && { Authorization: 'Bearer ' + this.#apiKey }) },
         body: JSON.stringify(scrubJson({ model: this.model, state, questions }, value => redactGitUrl(value, this.#secrets))),
       });
@@ -73,6 +79,8 @@ class HttpJevDecisionClient implements DecisionClient {
       logError('jev', 'Jev HTTP ' + res.status, this.#secrets, body);
       detail = formatHttpError('Jev', res.status, body, this.#secrets);
     } catch (error) {
+      if (retryTimeout && (signal.aborted || error instanceof Error && error.name === 'TimeoutError'))
+        return this.request(state, questions, false);
       detail = logError('jev', error, this.#secrets);
     }
     throw Error('System One decision unavailable or invalid: ' + detail);

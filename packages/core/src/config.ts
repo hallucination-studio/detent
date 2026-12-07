@@ -51,7 +51,7 @@ const ConfigSchema = z.object({
   jevBaseUrl: serviceUrl.optional(),
   jevApiKey: z.string().optional(),
   jevModel: z.string().optional(),
-  jevTimeoutMs: z.coerce.number().int().positive().max(30000).default(6000),
+  jevTimeoutMs: z.coerce.number().int().positive().max(30000).default(10000),
 });
 
 export type AppConfig = z.infer<typeof ConfigSchema> & { additionalSecrets?: readonly string[] };

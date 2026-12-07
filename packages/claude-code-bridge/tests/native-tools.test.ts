@@ -315,7 +315,7 @@ it.each([
   expect(opening).toContain('Verify release inputs');
   expect(opening).not.toContain('Private skill body marker');
   expect(opening).toContain('Plan the rollout');
-  expect(planningInstructions).toContain('下游工单的验收条件列为交接项');
+  expect(planningInstructions).toContain('ExitPlanMode');
   expect(run.mock.calls[0][0].controller.signal.reason).toMatchObject({ submittedPlan: plan });
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_PLAN', lockedByPod: null });
   expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'PLAN', gitlabNoteId: 7 });

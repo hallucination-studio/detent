@@ -152,27 +152,3 @@ it('updates one board from interleaved native tasks and groups child calls by th
   expect(body).toContain('⬜ reviewer · Verify links');
   expect(body).not.toMatch(/private|Background shell|Shell finished|Publish|Draft text/);
 });
-
-it.each([['plan', false, true], ['default', false, false], ['plan', true, false]] as const)(
-  'delivers two read reminders in eligible turns (mode %s, read-only role %s)', async (mode, readonly, reminders) => {
-    const { ctx: { config, session, controller }, gate } = await setup(mode, 'readonly', { readonly });
-    const sandbox = { workspaceRoot: '/workspace', rootDir: '/turn', agentHome: '/turn/home' };
-    const drainInbox = vi.fn();
-    await new ClaudeCodeRunner(config).run({ gate, session, controller, sandbox, resume: false, prompt: 'Check releases',
-      systemPrompt: '', extensionTools: [], externalMcpServers: [], progress: vi.fn(), drainInbox });
-    const hook = vi.mocked(query).mock.lastCall![0].options!.hooks!.PostToolUse![0].hooks[0];
-    const fire = (id: string, toolName = 'Read', agentId?: string) => hook({ hook_event_name: 'PostToolUse',
-      session_id: 'session', cwd: '/workspace', transcript_path: '', tool_use_id: id, tool_name: toolName,
-      tool_input: {}, tool_response: 'ok', agent_id: agentId }, undefined, { signal: controller.signal });
-    const received: number[] = [];
-    expect(await fire('nested', 'Read', 'child')).toEqual({});
-    expect(await fire('draft', 'Write')).toEqual({});
-    for (let i = 1; i <= 25; i++) {
-      if (i === 6) drainInbox.mockResolvedValueOnce([{ senderUsername: 'sre', content: 'Use the stable branch' }]);
-      const result = JSON.stringify(await fire('read-' + i, i % 2 ? 'mcp__detent__detent_gitlab_api' : 'Glob'));
-      if (result.includes('ExitPlanMode')) received.push(i);
-      if (i === 6) expect(result).toContain('Use the stable branch');
-      expect(await fire('read-' + i)).toEqual({});
-    }
-    expect(received).toEqual(reminders ? [6, 12] : []);
-  });

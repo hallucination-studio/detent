@@ -36,3 +36,19 @@ it('matches blocked identifiers, whole labels and node subtrees case-insensitive
   expect(matchAssets([host], ['/default/prod/d', '/default/prod/db/prim', 'label:tier:co', 'env:prod', 'db'])).toEqual([]);
   expect(matchAssets(['Web', 'api'], [' web '])).toEqual(['Web']);
 });
+
+it('requires an individual passing verdict for every command in a single Jev request', async () => {
+  const commands = ['uptime', 'date'];
+  const decide = vi.fn<DecisionClient['decide']>();
+  const decision = { provider: 'custom' as const, decide };
+  const verdict = {
+    effect_0: { type: 'choice', choice: 'pure_readonly' }, zero_side_effect_0: { type: 'noul', noul: 1 }, impact_0: { type: 'score', score: 0 },
+    effect_1: { type: 'choice', choice: 'pure_readonly' }, zero_side_effect_1: { type: 'noul', noul: 1 }, impact_1: { type: 'score', score: 0 },
+  } as const;
+  for (const [answers, allowed] of [[verdict, true], [{ ...verdict, impact_1: { type: 'score', score: 2 } }, false],
+    [{ ...verdict, effect_1: { type: 'choice', choice: 'ambiguous' } }, false], [{}, false]] as const) {
+    decide.mockClear().mockResolvedValue(answers);
+    expect((await validateShellCommands(commands, decision)).ok).toBe(allowed);
+    expect(decide).toHaveBeenCalledExactlyOnceWith({ surface: 'remote_jumpserver_readonly_inspect', commands }, expect.anything());
+  }
+});

@@ -143,15 +143,6 @@ export class ClaudeCodeRunner implements AgentRunner {
     const trace = new ToolTrace(t.progress, redact, sandbox.workspaceRoot);
     const tasks = new TaskProgress(t.onSubagentUpdate);
     const failed = new Set<string>();
-    const planReads = new Set<string>();
-    function planningReminder(id: string, name: string) {
-      if (session.permissionMode !== 'plan' || gate.readonly || failed.has(id) || planReads.has(id) || planReads.size >= 12) return;
-      // Successful MCP calls in plan mode have passed the read-only gate. Closing an issue is a separate decision.
-      if (!['Read', 'Glob', 'Grep'].includes(name) && (!name.startsWith('mcp__') || name === 'mcp__detent__detent_close_issue')) return;
-      planReads.add(id);
-      if (planReads.size === 6) return '已有一轮取证。若证据足以决定本单交付路径，直接用 ExitPlanMode 提交方案。仅补查会改变本单方案或准入结论的事实。';
-      if (planReads.size === 12) return '请收束调查。把后续工单各自负责的核验列为交接条件，依据现有证据用 ExitPlanMode 提交本单方案。已证实无法准入时，直接报告阻断事实。';
-    }
     const calls = new Map<string, { name: string; input: unknown; parentId?: string }>();
     let messages: ReturnType<typeof query>;
     const permissions = new TurnPermissions(t, secrets, () => messages.mcpServerStatus());
@@ -275,7 +266,6 @@ export class ClaudeCodeRunner implements AgentRunner {
       messages = query({
         prompt: redact(t.resume || session.resetAt ? t.prompt : [
           `当前 Hub 工单 #${session.hubIssueIid}。下文是本轮任务。工作区规范和当前角色规程已加载，可以直接使用。`,
-          '从与任务匹配的 skills/<name>/SKILL.md 或已知目标仓入口开始。未知入口用限定目标目录的 Glob 或 Grep 定位，已加载的规范、角色和本工单描述直接引用。',
           await openingSkills(sandbox.workspaceRoot), t.prompt,
         ].filter(Boolean).join('\n\n')),
         options: {
@@ -322,11 +312,9 @@ export class ClaudeCodeRunner implements AgentRunner {
                 try { await t.checkpointWorkspace?.(); }
                 catch (error) { t.controller.abort(error); throw error; }
               }
-              const reminder = planningReminder(step.id, input.tool_name);
               const items = await drainInbox?.();
-              const context = [reminder, items?.length && formatInboxMessages(items, secrets)].filter(Boolean).join('\n\n');
-              return context ? { hookSpecificOutput: {
-                hookEventName: 'PostToolUse', additionalContext: context,
+              return items?.length ? { hookSpecificOutput: {
+                hookEventName: 'PostToolUse', additionalContext: formatInboxMessages(items, secrets),
               } } : {};
             }] }],
           },

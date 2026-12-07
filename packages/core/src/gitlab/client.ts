@@ -1,4 +1,5 @@
 import { gitlabApiResource, isManagedHookWrite, manualGitLabWrite } from './api-path.js';
+import { protectedRepositoryPath } from '../workspace/hub-paths.js';
 import { DETENT_WEBHOOK_EVENTS } from './webhook.js';
 import { renderNote } from './note-streamer.js';
 import { configuredSecrets, formatHttpError, logError, redactGitUrl, scrubJson } from './redact.js';
@@ -63,6 +64,7 @@ interface MergeRequest {
 }
 export type LiveMr = Awaited<ReturnType<GitLabClient['getMergeRequest']>>;
 interface Pipeline {
+  iid?: number;
   sha?: string;
   project_id?: number;
   web_url?: string;
@@ -206,6 +208,22 @@ export class GitLabClient {
       project = /^\d+$/.test(target) ? Number(target) : (await this.getProject(target)).id;
       const ordinary = !parts.length || /^(issues|merge_requests|repository|milestones|pipelines|jobs|releases|labels)$/.test(parts[0]);
       let level = ordinary ? 20 : 40;
+      if (!write) {
+        const [endpoint, item, sub] = parts;
+        const basic = ['users', 'events', 'forks', 'badges', 'members'];
+        const developer = ['protected_branches', 'protected_tags', 'environments', 'deployments', 'approvals', 'approval_rules'];
+        const detail = parts.length === 1 || parts.length === 2 && /^\d+$/.test(item);
+        if (basic.includes(endpoint) && (detail || endpoint === 'members' && item === 'all' &&
+            (parts.length === 2 || parts.length === 3 && /^\d+$/.test(sub)))) level = 20;
+        if (developer.includes(endpoint) && (detail || ['protected_branches', 'protected_tags'].includes(endpoint) && parts.length === 2))
+          level = 30;
+        if (parts.some(part => ['hooks', 'integrations', 'services', 'variables', 'access_tokens', 'deploy_tokens', 'deploy_keys',
+          'runners', 'remote_mirrors', 'export'].includes(part))) level = 40;
+        if (endpoint === 'repository' && item === 'files') {
+          const file = parts.slice(2).join('/');
+          if ([file, file + '.json'].some(name => protectedRepositoryPath(name, project === hub))) level = 40;
+        }
+      }
       if (write) level = executing ? 30 : 20;
       if (write && executing && manualGitLabWrite(method, path, body)) level = 40;
       permitted = id => this.hasApprovalPermission(project!, id, level);
@@ -611,11 +629,12 @@ export class GitLabClient {
       return existing;
     }
   }
-  listPipelines(p: number, ref: string | number, scope?: 'tags') {
+  listPipelines(p: number, ref?: string | number, scope?: 'tags') {
     const path =
       typeof ref === 'number'
         ? '/merge_requests/' + ref + '/pipelines'
-        : '/pipelines?ref=' + encodeURIComponent(ref) + (scope ? '&scope=tags&order_by=id&sort=desc&per_page=1' : '');
+        : ref === undefined ? '/pipelines?order_by=id&sort=desc&per_page=20'
+          : '/pipelines?ref=' + encodeURIComponent(ref) + (scope ? '&scope=tags&order_by=id&sort=desc&per_page=1' : '');
     return this.json<Pipeline[]>(this.project(p) + path);
   }
   createPipeline(project: number, { ref, variables }: { ref: string; variables?: Record<string, string> }) {

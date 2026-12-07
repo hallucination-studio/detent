@@ -17,6 +17,21 @@ import { loadConfig } from '../src/config.js';
 import { createWebhookApp } from '../src/gitlab/webhook.js';
 
 const actor = { username: 'dev', userId: 7 };
+it('checks ordinary project metadata and privileged resources against the current Developer', async () => {
+  const client = new GitLabClient(loadConfig({}));
+  vi.spyOn(client, 'hasApprovalPermission').mockImplementation(async (_p, _u, level = 30) => level <= 30);
+  for (const route of ['members', 'members/all/7', 'users', 'protected_branches', 'protected_tags', 'deployments', 'environments', 'events', 'approvals', 'approval_rules', 'forks', 'badges']) {
+    const path = '/api/v4/projects/9/' + route;
+    await expect(client.apiScope('GET', path, undefined, [7], true, 1)).resolves.toMatchObject({ project: 9 });
+    await expect(client.apiScope('DELETE', path, undefined, [7], true, 1)).rejects.toThrow('访问权限');
+  }
+  for (const route of ['hooks', 'variables', 'integrations', 'services', 'access_tokens', 'deploy_tokens', 'deploy_keys', 'runners', 'remote_mirrors', 'export', 'pipelines/8/variables']) {
+    await expect(client.apiScope('GET', '/api/v4/projects/9/' + route, undefined, [7], true, 1)).rejects.toThrow('访问权限');
+  }
+  for (const file of ['users.json', 'capabilities.json', '.claude%2Fsettings.json']) {
+    await expect(client.apiScope('GET', '/api/v4/projects/1/repository/files/' + file, undefined, [7], true, 1)).rejects.toThrow('访问权限');
+  }
+});
 it('filters bot and unsupported events before dispatching validated webhook data', async () => {
   const submit = vi.fn();
   const app = createWebhookApp(loadConfig({ GITLAB_WEBHOOK_SECRET: 'test' }), { isBotUser: id => id === 99 }, submit);

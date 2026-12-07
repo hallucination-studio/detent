@@ -79,6 +79,21 @@ it('returns a pre-satisfied target immediately through the readonly tool', async
   expect(await repo.listSessionWatches(ctx.session.id)).toEqual([]);
 });
 
+it('resolves pipeline_id and diagnoses a project-local pipeline IID', async () => {
+  const { engine, gitlab, ctx, repo } = await setup();
+  const p = { id: 201, iid: 4, status: 'running', ref: 'feature' };
+  vi.spyOn(gitlab, 'getPipeline').mockImplementation(async (_, id) => {
+    if (id !== p.id) throw new GitLabError(404);
+    return p;
+  });
+  vi.spyOn(gitlab, 'listPipelines').mockResolvedValue([p]);
+  for (const ref of [undefined, 'feature']) {
+    await expect(engine.registerWatches(ctx, { kind: 'pipeline', project, iid: 4, ref, reason })).rejects.toThrow(/pipeline.id.*201/);
+  }
+  await engine.registerWatches(ctx, { kind: 'pipeline', project, pipeline_id: 201, reason });
+  expect(await repo.listSessionWatches(ctx.session.id)).toMatchObject([{ resourceIid: 201 }]);
+});
+
 it('commits all-group progress without waking and delivers one aggregate when the last dependency closes', async () => {
   const { engine, ctx, repo, gitlab, wakeQueuedIssue } = await setup();
   const id = ctx.session.id;

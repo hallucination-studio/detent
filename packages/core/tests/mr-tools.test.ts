@@ -4,6 +4,7 @@ import path from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { EphemeralSandbox, git } from '../src/workspace/ephemeral-sandbox.js';
 import { createMrTools } from '../src/workspace/mr-tools.js';
+import { createWorkspaceTools } from '../src/workspace/mcp-tools.js';
 import { createRelayTools } from '../src/workspace/relay-tools.js';
 import { type LiveMr } from '../src/gitlab/client.js';
 import { setup } from './mr-fixture.js';
@@ -13,6 +14,21 @@ function register(repo: Awaited<ReturnType<typeof setup>>['repo'], sessionId: st
     mrIid: mr.iid, mrTitle: mr.title, mrWebUrl: mr.web_url, sourceBranch: mr.source_branch, targetBranch: mr.target_branch,
     mrState: mr.state, latestPipelineId: null, latestPipelineStatus: null });
 }
+
+it('looks up a full commit SHA and returns the global pipeline ID and jobs', async () => {
+  const { gitlab, config, repo } = await setup();
+  const sha = 'a'.repeat(40);
+  const session = await repo.getOrCreateSession(1, 2, 'Release');
+  const listPipelinesBySha = vi.fn().mockResolvedValue([{ id: 75, sha, ref: 'main', status: 'success' }]);
+  const host = new EphemeralSandbox(config, repo, { ...gitlab, listPipelinesBySha });
+  const tool = createWorkspaceTools(host, undefined, session.id, true).find(t => t.name === 'detent_get_pipeline_status')!;
+  for (const input of [{ sha }, { ref_or_mr_iid: sha }]) {
+    expect(await tool.execute({ project: 2, ...input }, { session, repo, workspaceRoot: '', permissionMode: session.permissionMode }))
+      .toMatchObject({ pipelineId: 75, jobs: [{ id: 33 }] });
+  }
+  expect(listPipelinesBySha).toHaveBeenCalledWith(2, sha);
+  expect(gitlab.listPipelines).not.toHaveBeenCalled();
+});
 
 it('allows repeated edits to registered open MRs in auto', async () => {
   const { root, config, repo, gitlab, mr } = await setup();

@@ -72,9 +72,13 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
       }),
     }),
     defineExtensionTool({
-      name: 'detent_spawn_issue', policy: 'write', description: '将已定版交付移交给下一环境的一张独立 Hub 工单。project 是定版 Tag 所在的源项目 ID，每个环境沿用同一组 project、tag 和 commit_sha。',
-      schema: { project, commit_sha: commit, environment: station, tag: z.string().trim().min(1).max(128) },
-      async guard(input, ctx) {
+      name: 'detent_spawn_issue', policy: 'write', description: '将已定版交付移交给下一环境的一张独立 Hub 工单。project 是定版 Tag 所在的源项目 ID 或完整路径，每个环境沿用同一组 project、tag 和 commit_sha。',
+      schema: { project: z.union([project, z.string().trim().min(1).max(255)]), commit_sha: commit, environment: station, tag: z.string().trim().min(1).max(128) },
+      async bindApprovalInput(input) {
+        return typeof input.project === 'string' ? { ...input, project: (await host.gitlab.getProject(input.project)).id } : input;
+      },
+      async guard(raw, ctx) {
+        const input = { ...raw, project: (await host.gitlab.getProject(raw.project)).id };
         nextStation(input, ctx);
         await host.requireProjectRead(input.project);
         const speakers = ctx.speakerIds?.() ?? [];
@@ -92,7 +96,10 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
           facts: [['源仓库', escapeTableCell(source.path_with_namespace)], ['目标环境', input.environment],
             ['发布 Tag', escapeTableCell(input.tag, 'code')], ['提交 SHA', input.commit_sha]] };
       },
-      async execute(input, ctx) {
+      async execute(raw, ctx) {
+        const application = await host.gitlab.getProject(raw.project);
+        const input = { ...raw, project: application.id };
+        await host.requireProjectRead(input.project);
         const root = nextStation(input, ctx);
         const actors = ctx.speakerIds?.() ?? [];
         const senderId = actors.length === 1 ? actors[0] : null;
@@ -110,7 +117,7 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
         }
         const key = encodeRolloutSourceKey({ project: input.project, root, sha: input.commit_sha, tagHash: sourceHash(input.tag), environment: input.environment });
         const marker = sourceHash(key);
-        const [hub, application] = await Promise.all([gitlab.getProject(ctx.session.hubProjectId), gitlab.getProject(input.project)]);
+        const hub = await gitlab.getProject(ctx.session.hubProjectId);
         const next = nextRolloutStation[input.environment];
         const handoff = next ? '本工单的交接目标：验收通过后由本单派发 ' + next + ' 环境工单并登记链接。'
           : '本工单为发布末站，验收通过后记录结果并结单。';

@@ -13,7 +13,7 @@
     {
       "path": "packages/core/src/agent/**/*.ts",
       "merge_system_rule": true,
-      "rule": "权限与轮次：每次调用先验根规则、真实路径、角色原生/扩展工具交集及 Hub deny。readonly/plan/disableBash 禁止 Bash；方案草稿限本轮私有目录。防穿越、越界/悬空符号链接和 .git、.agent、.claude、.mcp.json 写入。原生写限登记工作树和轮次临时目录。离线 Bash、本地文件与候选分支在 auto 下通过身份、资源及 Hub 规则后执行，ask 对受控操作逐次发卡。MR 回复和元数据更新限本工单登记且实时开放的 MR。普通 GitLab 写、外部 coding_auto 及 Bot 独自负责的非生产受控写记入 detent:auto。生产、人类负责环境的合并及作业、远端变更直执、分支回流、发版、GitLab 管理写、外部 always_approve 强制人工。\n方案和单题提问先保存检查点再冷挂起。恢复执行绑定 approvalId。主线程接热消息；按 seq 增量水合/追加脱敏 JSONL。单条进度评论汇总 Todo，子工具按父 ID 折叠并收口。"
+      "rule": "权限与轮次：每次调用先验根规则、真实路径、角色原生/扩展工具交集及 Hub deny。readonly/plan/disableBash 禁止 Bash；方案草稿限本轮私有目录，空参提交核验普通文件、链接、大小与凭证。防穿越、越界/悬空符号链接和 .git、.agent、.claude、.mcp.json 写入。原生写限登记工作树和轮次临时目录。离线 Bash、本地文件与候选分支在 auto 下通过身份、资源及 Hub 规则后执行，ask 对受控操作逐次发卡。MR 回复和元数据更新限本工单登记且实时开放的 MR。普通 GitLab 写、外部 coding_auto 及 Bot 独自负责的非生产受控写记入 detent:auto。生产、人类负责环境的合并及作业、远端变更直执、分支回流、发版、GitLab 管理写、外部 always_approve 强制人工。\n方案和单题提问先保存检查点再冷挂起。恢复执行绑定 approvalId。主线程接热消息；按 seq 增量水合/追加脱敏 JSONL。单条进度评论汇总 Todo，子工具按父 ID 折叠并收口。"
     },
     {
       "path": "packages/core/src/db/**/*.ts",
@@ -28,7 +28,7 @@
     {
       "path": "packages/core/src/workspace/**/*.ts",
       "merge_system_rule": true,
-      "rule": "工作树限 ephemeralRoot；凭证临时注入 Git 环境，保护 Git 元数据、治理文件及宿主路径。全部并行检出结束后清理。冷恢复保留本地分支、远端基准与含二进制改动的统一补丁，区分新本地分支与远端快照。传播 AbortSignal。plan 禁止远端写及归档。git_integrate 仅操作登记工作树，冲突中止并脱敏返回。\n目标仓访问核对发言人 Reporter，跨 Fork 推送另验源仓 Developer、目录及分支；禁止直推默认/受保护分支。Hub 特性分支可提 MR，治理合入由人工处理。detent_read_hub_issue 限有权读取的同 Hub 正文与公开评论。托管 hook 地址/密钥由父进程固定，当前工单写入走编排器。\n讨论回复与元数据写限定本工单登记且实时开放的 MR，auto 下可回复与更新。verifyAndMergeMr 核验已登记 MR、审批源/目标、实时状态、完整差异的新旧路径、head 及最新 SHA 的流水线，并绑定预期 SHA 合并。非生产合并在有界快检后按流水线 ID 监听终态，恢复时复核授权。生产路径/分支人工合并。回流核验受保护默认分支、开发分支、实时双亲 SHA 与无冲突。Tag 锁定完整 SHA；派单出卡前及执行时复核源项目、Tag、SHA 和 dev→pre→prod，部署站共用关单验收守卫。Watch 登记前检查 webhook 覆盖，终态直接返回，未决释放租约。\n合并后仅归档无其他开放 MR 引用的工作树；多 MR 共同交付按组等待。跨 Fork 写入锁定已登记源仓与源分支。目标项目访问与 Git 凭证分开校验。"
+      "rule": "工作树限 ephemeralRoot；凭证临时注入 Git 环境，保护 Git 元数据、治理文件及宿主路径。全部并行检出结束后清理。冷恢复保留本地分支、远端基准与含二进制改动的统一补丁，区分新本地分支与远端快照。传播 AbortSignal。plan 禁止远端写及归档。git_integrate 仅操作登记工作树，冲突中止并脱敏返回。\n目标仓访问核对发言人 Reporter，跨 Fork 推送另验源仓 Developer、目录及分支；禁止直推默认/受保护分支。Hub 特性分支可提 MR，治理合入由人工处理。路径派单按解析出的项目 ID 复核来源链；SHA 查询及监听使用全局流水线 ID。detent_read_hub_issue 限有权读取的同 Hub 正文与公开评论。托管 hook 地址/密钥由父进程固定，当前工单写入走编排器。\n讨论回复与元数据写限定本工单登记且实时开放的 MR，auto 下可回复与更新。verifyAndMergeMr 核验已登记 MR、审批源/目标、实时状态、完整差异的新旧路径、head 及最新 SHA 的流水线，并绑定预期 SHA 合并。非生产合并在有界快检后按流水线 ID 监听终态，恢复时复核授权。生产路径/分支人工合并。回流核验受保护默认分支、开发分支、实时双亲 SHA 与无冲突。Tag 锁定完整 SHA；派单出卡前及执行时复核源项目、Tag、SHA 和 dev→pre→prod，部署站共用关单验收守卫。Watch 登记前检查 webhook 覆盖，终态直接返回，未决释放租约。\n合并后仅归档无其他开放 MR 引用的工作树；多 MR 共同交付按组等待。跨 Fork 写入锁定已登记源仓与源分支。目标项目访问与 Git 凭证分开校验。"
     },
     {
       "path": "packages/*-bridge/src/**/*.ts",

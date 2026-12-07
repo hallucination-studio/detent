@@ -223,8 +223,12 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
       async requiresHumanApproval(approval) {
         if (approval.toolName === 'detent_create_release' || (approval.toolName === 'detent_close_issue' && selected.closePolicy === 'approve')) return true;
         const name = approval.toolInput?.environment;
-        if (approval.toolName === 'detent_spawn_issue' && (!botOwner(name) ||
-            !rolloutRootForNextStation(ctx.session, approval.toolInput))) return true;
+        if (approval.toolName === 'detent_spawn_issue') {
+          if (!botOwner(name)) return true;
+          const ref = approval.toolInput?.project;
+          const project = typeof ref === 'string' ? (await ctx.gitlab.getProject?.(ref))?.id : ref;
+          if (!rolloutRootForNextStation(ctx.session, { ...approval.toolInput, project })) return true;
+        }
         if (approval.toolName === 'detent_merge_mr' && !botOwner(name) && !(name === undefined && parseProjectRoleSourceKey(ctx.session.sourceKey)?.role === 'branch-promote')) return true;
         if (approval.toolName === 'jms_job' && (!botOwner(name) || !await jobs?.validJobTargets?.(approval.toolInput))) return true;
         const env = environmentConfig(environments, name);

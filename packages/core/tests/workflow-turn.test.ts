@@ -143,7 +143,15 @@ it('honors an explicit plan for a unified change and keeps ordinary diagnostic r
       expect(await gate.preflight(name, { command: 'touch file', file_path: 'file' }))
         .toMatchObject({ behavior: 'deny', message: expect.stringContaining('ExitPlanMode') });
     expect(await gate.canUseTool('ExitPlanMode', { plan: 'server-only-value' })).toMatchObject({ behavior: 'deny', message: expect.stringContaining('凭证') });
-    await expect(gate.canUseTool('ExitPlanMode', { plan: 'Change the config and run tests.' }))
+    expect(await gate.preflight('ExitPlanMode', {})).toMatchObject({ behavior: 'deny' });
+    const draft = path.join(plans, 'draft.md');
+    for (const body of [' '.repeat(12), 'x'.repeat(16001), 'server-only-value']) {
+      await writeFile(draft, body);
+      expect(await gate.preflight('ExitPlanMode', {})).toMatchObject({ behavior: 'deny' });
+    }
+    await writeFile(draft, 'Change the config and run tests.');
+    await writeFile(path.join(plans, 'empty.md'), '');
+    await expect(gate.canUseTool('ExitPlanMode', {}))
       .rejects.toMatchObject({ approval: { approvalType: 'PLAN' } });
     return 'Waiting for review.';
   });

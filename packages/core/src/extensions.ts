@@ -107,6 +107,7 @@ export interface DetentExtensionTool<S extends z.ZodRawShape = z.ZodRawShape> {
   directExecuteOnApproval?: 'handoff' | 'resume';
   rejectionMessage?: string;
   formatDirectResult?: (result: unknown, input: ToolInput<S>, ctx: ExtensionToolContext) => string;
+  bindApprovalInput?: (input: ToolInput<S>) => Promise<ToolInput<S>>;
   guard?: (input: ToolInput<S>, ctx: ExtensionToolContext) => Promise<{ ok: true; policy?: 'readonly' | 'manual' } | { ok: false; reason: string }>;
   describeApproval?: (input: ToolInput<S>, ctx: ExtensionToolContext) => ApprovalCardSpec | Promise<ApprovalCardSpec>;
   execute: (input: ToolInput<S>, ctx: ExtensionToolContext) => Promise<unknown>;

@@ -2,7 +2,7 @@
 
 运行时契约、持久化路由、会话租约与安全边界见[架构设计](docs/DESIGN.md)。交互文案和黑盒验收遵循[设计第十章](docs/DESIGN.md#十-产品交互与用户体验准则user-first-principles)。配置入口见[环境示例](.env.example)和 [Hub 工作区](examples/hub-workspace/AGENTS.md)。
 
-开单正文与评论的 `/plan` 均校验 Hub 权限，可规划会话使用 ExitPlanMode。auto 模式的候选分支与 MR 协作核对实际源分支、项目权限和原讨论串。生产级操作核验人工审批卡、prod_approver 和适用的资产约束。交付 Agent 按环境绑定执行，技能指导部署后复验。
+开单正文与评论的 `/plan` 均校验 Hub 权限，可规划会话使用 ExitPlanMode 提交正文或本轮私有目录的方案草稿。项目元数据读取按端点校验 Reporter 或 Developer，管理资源及写入复核原有审批等级。auto 模式的候选分支与 MR 协作核对实际源分支、项目权限和原讨论串。生产级操作核验人工审批卡、prod_approver 和适用的资产约束。交付 Agent 按环境绑定执行，技能指导部署后复验。
 
 ## 开发与 E2E 验收
 

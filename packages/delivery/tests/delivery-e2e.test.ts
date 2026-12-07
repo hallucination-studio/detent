@@ -252,7 +252,10 @@ it('creates one independent Hub Issue per rollout station and rejects skipped or
   expect(await tool.guard!(args, { ...ctx, speakerIds: () => [] })).toMatchObject({ ok: false });
   expect(await tool.guard!({ ...args, commit_sha: 'b'.repeat(40) }, ctx)).toMatchObject({ ok: false });
   expect(api.findOrCreateRoleIssue).not.toHaveBeenCalled();
-  const first = await tool.execute(args, ctx);
+  const resolve = vi.spyOn(api, 'getProject');
+  const application = await gitlab.getProject(2);
+  resolve.mockImplementation(ref => ref === application.path_with_namespace ? Promise.resolve(application) : gitlab.getProject(ref));
+  const first = await tool.execute({ ...args, project: application.path_with_namespace }, ctx);
   expect(await tool.execute(args, ctx)).toEqual(first);
   expect(await tool.guard!({ ...args, environment: 'prod' }, ctx).catch(() => false)).toBe(false);
   const dev = (await repo.getSessionByIssue(1, 101))!;

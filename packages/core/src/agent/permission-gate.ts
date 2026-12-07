@@ -2,7 +2,8 @@ import { readonlyMayClose } from '../orchestrator/close-issue.js';
 import { z } from 'zod';
 import { matchGlob } from '../workflows/ocr-runner.js';
 import path from 'node:path';
-import { realpath } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { lstat, open, readdir, realpath } from 'node:fs/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { AppConfig } from '../config.js';
 import type { AgentRunner } from './runner.js';
@@ -19,6 +20,29 @@ import type { SessionChannel } from '../orchestrator/channel.js';
 import { InteractionGateway } from '../orchestrator/interaction-gateway.js';
 
 type Input = Record<string, unknown>;
+async function latestDraft(directory: string) {
+  if (await realpath(directory) !== directory) return;
+  const candidates = [];
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    if (!entry.isFile() || !entry.name.endsWith('.md')) continue;
+    const file = path.join(directory, entry.name);
+    candidates.push({ file, stat: await lstat(file) });
+  }
+  for (const { file, stat } of candidates.sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || a.file.localeCompare(b.file))) {
+    if (!await contained(directory, file, false)) return;
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const opened = await handle.stat();
+      if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== stat.dev || opened.ino !== stat.ino ||
+          await realpath(file) !== file || opened.size > 64000) return;
+      const buffer = Buffer.alloc(opened.size + 1);
+      const { bytesRead } = await handle.read(buffer);
+      if (bytesRead !== opened.size) return;
+      const plan = buffer.toString('utf8', 0, bytesRead);
+      if (plan.trim()) return plan;
+    } finally { await handle.close(); }
+  }
+}
 function targetsProduction(value: unknown, key = ''): boolean {
   if (Array.isArray(value)) return value.some(item => targetsProduction(item, key));
   if (value && typeof value === 'object')
@@ -300,9 +324,8 @@ export class PermissionGate {
       return policy === 'readonly' ? allow : policy === 'always_approve' ? 'manual' : 'ask';
     }
     if (name === 'ExitPlanMode') {
-      if (s.permissionMode !== 'plan' || this.readonly || !this.ctx.openPlan) return deny('当前不允许提交方案');
-      return typeof input.plan === 'string' && input.plan.trim() && input.plan.length <= 16000
-        ? 'manual' : deny('请先写好精炼方案（最多 16000 字符）再提交。');
+      const result = await this.planInput(input);
+      return result.behavior === 'allow' ? 'manual' : result;
     }
     if (name === 'Bash') {
       if (this.disableBash || input.dangerouslyDisableSandbox) return deny('当前角色或沙箱策略禁止此 Bash 调用');
@@ -386,6 +409,7 @@ export class PermissionGate {
       const server = this.externalMcpServers.find(server => name.startsWith(server.name + '__'));
       if (!extension && !server) return;
       try {
+        if (extension?.bindApprovalInput) input = await extension.bindApprovalInput(input);
         const blocker = await this.writeBlocker(name, input, extension, server);
         if (blocker) {
           console.info('[detent:approval]', name, blocker);
@@ -416,14 +440,27 @@ export class PermissionGate {
     if (this.ctx.interactive === false) return Promise.resolve(deny('此后台步骤不申请工具审批，请依据已有证据完成工作。'));
     return this.serialize(() => this.humanDecision(name, input, promptHint, remoteToolName));
   }
+  private async planInput(input: Input): Promise<PermissionDecision> {
+    if (this.ctx.session.permissionMode !== 'plan' || this.readonly || !this.ctx.openPlan) return deny('当前不允许提交方案');
+    let plan = input.plan;
+    if ((plan === undefined || typeof plan === 'string' && !plan.trim()) && this.ctx.planDirectory) {
+      try { plan = await latestDraft(this.ctx.planDirectory); }
+      catch { return deny('请确认本轮方案目录中的 Markdown 草稿可读。'); }
+    }
+    if (typeof plan !== 'string' || !plan.trim() || plan.length > 16000) return deny('请先写好精炼方案（最多 16000 字符）再提交。');
+    if (containsCredential(plan, this.secrets)) return deny('方案中含有服务端凭证，请移除后再试。');
+    return { behavior: 'allow', updatedInput: { ...input, plan: plan.trim() } };
+  }
   private async humanDecision(name: string, input: Input, promptHint?: PermissionPromptHint, remoteToolName?: string): Promise<GateResult> {
     const { session: s, repo, controller } = this.ctx;
     controller.signal.throwIfAborted();
     const extension = this.extensionTools.get(name);
     if (name === 'ExitPlanMode') {
+      const checked = await this.planInput(input);
+      if (checked.behavior === 'deny') return checked;
       await this.ctx.checkpoint();
       controller.signal.throwIfAborted();
-      const plan = String(input.plan).trim();
+      const plan = String(checked.updatedInput.plan);
       const approval = await this.ctx.openPlan!(plan);
       return this.parkOnCard(approval, plan);
     }
@@ -443,6 +480,7 @@ export class PermissionGate {
       return { behavior: 'allow', updatedInput: { ...input, answers } };
     }
     if (this.consumeNativeGrant(name, input)) return { behavior: 'allow', updatedInput: input };
+    if (extension?.bindApprovalInput) input = await extension.bindApprovalInput(input);
     await this.ctx.checkpoint();
     const type = name === 'AskUserQuestion' ? 'ASK_USER' : 'TOOL_USE';
     const isProd = !!this.productionTier(extension, server) || targetsProduction(input);

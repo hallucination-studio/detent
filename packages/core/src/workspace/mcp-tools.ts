@@ -257,14 +257,19 @@ export function createWorkspaceTools(
     ...createMrTools(host, sandbox, sessionId, canBotMergeMr),
     ...createRelayTools(host, sandbox),
     defineExtensionTool({
-      name: 'detent_get_pipeline_status', policy: 'readonly', description: '按源分支名或数字 MR IID 查询目标项目的最新流水线及任务。后续按流水线查询或监听时使用返回的 pipeline.id，读取任务日志用 jobs[].id。',
-      schema: { project, ref_or_mr_iid: project },
+      name: 'detent_get_pipeline_status', policy: 'readonly', description: '按源分支、数字 MR IID 或完整提交 SHA 查询最新流水线及任务。监听使用返回的 pipelineId，读取任务日志用 jobs[].id。',
+      schema: { project, ref_or_mr_iid: project.optional(), sha: z.string().regex(/^[a-f0-9]{40}$/i).optional() },
       execute: async i => {
         const p = await gitlab.getProject(i.project);
         await host.requireProjectRead(p.id);
-        const [pipeline] = await gitlab.listPipelines(p.id, i.ref_or_mr_iid);
+        const ref = i.ref_or_mr_iid;
+        const sha = i.sha ?? (typeof ref === 'string' && /^[a-f0-9]{40}$/i.test(ref) ? ref : undefined);
+        if (i.sha && ref !== undefined && ref !== i.sha) throw Error('请按 sha 或 ref_or_mr_iid 选择单个查询条件。');
+        if (!sha && ref === undefined) throw Error('请填写分支名、MR IID 或完整提交 SHA。');
+        if (sha && !gitlab.listPipelinesBySha) throw Error('当前连接缺少提交 SHA 查询接口。');
+        const [pipeline] = sha ? await gitlab.listPipelinesBySha!(p.id, sha.toLowerCase()) : await gitlab.listPipelines(p.id, ref!);
         if (pipeline?.project_id) await host.requireProjectRead(pipeline.project_id);
-        return pipeline ? { pipeline, jobs: await gitlab.getPipelineJobs(pipeline.project_id ?? p.id, pipeline.id) } : null;
+        return pipeline ? { pipelineId: pipeline.id, pipeline, jobs: await gitlab.getPipelineJobs(pipeline.project_id ?? p.id, pipeline.id) } : null;
       },
     }),
     defineExtensionTool({

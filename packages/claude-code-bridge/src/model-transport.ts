@@ -38,6 +38,11 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
   if (!base || !['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash)
     throw Error('Invalid AGENT_BASE_URL');
   const credentials = [apiKey, ...secrets].filter(Boolean);
+  const compatible = base.hostname !== 'api.anthropic.com';
+  const messageFields = new Set(['model', 'messages', 'max_tokens', 'system', 'tools', 'tool_choice', 'stream',
+    'metadata', 'stop_sequences', 'temperature', 'top_k', 'top_p', 'thinking', 'output_config', 'service_tier']);
+  const blockTypes = new Set(['text', 'image', 'document', 'tool_use', 'tool_result', 'thinking', 'redacted_thinking',
+    'server_tool_use', 'web_search_tool_result', 'search_result', 'container_upload']);
   const server = createServer(async (req, res) => {
     const path = req.url ?? '';
     if (req.method !== 'POST' || !/^\/v1\/messages(?:\/count_tokens)?(?:\?[^#]*)?$/.test(path) ||
@@ -48,18 +53,25 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
     // The CLI can add file contents and earlier tool results after our turn prompt was redacted.
     // Scrub its assembled Messages payload before sending it to the model.
     let body: string;
+    let shape = '';
     try {
       const chunks: Buffer[] = [];
       for await (const chunk of req) chunks.push(Buffer.from(chunk));
       const message = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (compatible) for (const key of Object.keys(message)) {
+        if (!messageFields.has(key)) delete message[key];
+      }
       if (Array.isArray(message.messages)) {
         for (const turn of message.messages) {
           if (!Array.isArray(turn?.content)) continue;
           // Empty sibling text blocks can accompany tool results in resumed CLI messages.
           const blocks = turn.content.filter((block: { type?: string; text?: string } | null) =>
-            block?.type !== 'text' || block.text !== '');
-          if (blocks.length) turn.content = blocks;
+            (!compatible || typeof block?.type === 'string' && !!block.type) &&
+            (block?.type !== 'text' || (compatible ? typeof block.text === 'string' && !!block.text.trim() : block.text !== '')));
+          if (blocks.length || compatible) turn.content = blocks;
         }
+        if (compatible) message.messages = message.messages.filter((turn: { content?: unknown } | null) =>
+          !!turn && (!Array.isArray(turn.content) || turn.content.length > 0));
       }
       if (Array.isArray(message.tools)) {
         message.tools = message.tools.filter((tool: { name?: string } | null) => {
@@ -75,6 +87,15 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
         if (Object.hasOwn(message, key)) message[key] = scrubJson(message[key], value => redactGitUrl(value, credentials));
       }
       if (typeof modelName === 'string' && modelName.trim()) message.model = modelName;
+      // Only controlled labels enter error logs. Upstream validation errors can echo the submitted prompt.
+      const types = new Set<string>();
+      for (const turn of Array.isArray(message.messages) ? message.messages : []) {
+        if (typeof turn?.content === 'string') types.add('text');
+        if (Array.isArray(turn?.content)) for (const block of turn.content)
+          types.add(blockTypes.has(block?.type) ? block.type : 'other');
+      }
+      shape = 'keys=' + Object.keys(message).map(key => messageFields.has(key) ? key : 'other').join(',') +
+        ' tools=' + (Array.isArray(message.tools) ? message.tools.length : 0) + ' blocks=' + [...types].join(',');
       body = JSON.stringify(message);
     } catch (error) {
       const detail = logError('model-transport', error, credentials);
@@ -84,6 +105,7 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
     const headers: Record<string, string> = { 'content-type': 'application/json' };
     if (apiKey) headers['x-api-key'] = apiKey;
     for (const name of ['anthropic-version', 'anthropic-beta', 'accept']) {
+      if (compatible && name === 'anthropic-beta') continue;
       const value = req.headers[name];
       if (typeof value === 'string') headers[name] = value;
     }
@@ -108,7 +130,7 @@ export async function openModelTransport(baseUrl: string, apiKey: string, secret
           else if (retry && Number.isFinite(Date.parse(retry))) res.setHeader('Retry-After', new Date(retry).toUTCString());
         }
         const raw = await readModelError(response, status, credentials);
-        logError('model-transport', 'Model HTTP ' + status, credentials, raw);
+        logError('model-transport', 'Model HTTP ' + status, credentials, status === 400 ? shape : raw);
         res.writeHead(status).end(formatHttpError('Model', status, raw, credentials));
         return;
       }

@@ -75,11 +75,16 @@ it('returns bounded redacted model errors even if the upstream keeps the error s
 
 it('estimates unsupported token counts and preserves main request errors and meaningful message blocks', async () => {
   const upstreamBodies: unknown[] = [];
+  const headers: unknown[] = [];
+  const keys: string[][] = [];
   let status = 400;
   const upstream = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
-    upstreamBodies.push(JSON.parse(Buffer.concat(chunks).toString()).messages);
+    const body = JSON.parse(Buffer.concat(chunks).toString());
+    upstreamBodies.push(body.messages);
+    headers.push(req.headers['anthropic-beta']);
+    keys.push(Object.keys(body));
     res.writeHead(status).end('InvalidParameter: gateway-secret');
   });
   upstream.listen(0, '127.0.0.1');
@@ -89,8 +94,8 @@ it('estimates unsupported token counts and preserves main request errors and mea
   const text = { type: 'text', text: '具体要求' };
   const tool = { type: 'tool_result', tool_use_id: 't1', content: '' };
   const post = (path: string) => fetch(proxy.url + '/v1/messages' + path, { method: 'POST',
-    headers: { authorization: 'Bearer detent-local' },
-    body: JSON.stringify({ messages: [{ role: 'user', content: [{ type: 'text', text: '' }, tool, text] }] }) });
+    headers: { authorization: 'Bearer detent-local', 'anthropic-beta': 'experimental' },
+    body: JSON.stringify({ context_management: {}, messages: [{ role: 'user', content: [null, {}, { type: 'text', text: '' }, tool, text] }] }) });
   try {
     for (status of [400, 404, 405, 501]) {
       const response = await post('/count_tokens?beta=true');
@@ -104,6 +109,10 @@ it('estimates unsupported token counts and preserves main request errors and mea
     expect(response.status).toBe(400);
     expect(await response.text()).toContain('InvalidParameter: ***');
     expect(upstreamBodies.at(-1)).toEqual([{ role: 'user', content: [tool, text] }]);
+    expect(headers.every(value => value === undefined)).toBe(true);
+    expect(keys.at(-1)).toEqual(['messages']);
+    expect(logs.mock.calls.flat().join(' ')).toContain('tool_result');
+    expect(logs.mock.calls.flat().join(' ')).not.toContain(text.text);
     expect(logs.mock.calls.flat().join(' ')).toContain('Model HTTP 400');
     expect(logs.mock.calls.flat().join(' ')).not.toContain('gateway-secret');
     status = 403;

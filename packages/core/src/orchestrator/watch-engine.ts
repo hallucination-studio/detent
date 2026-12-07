@@ -19,6 +19,7 @@ const id = z.number().int().positive();
 const pipelineStatus = z.enum(gitLabPipelineStatuses);
 const targetSchema = z.object({
   kind: kinds, project: z.union([id, name]), iid: id.optional().describe('Issue 或 MR 用项目内 IID，流水线或部署用 API 返回的 id。'), ref: name.optional(),
+  pipeline_id: id.optional().describe('流水线 API 返回的全局 pipeline.id。'),
   event_kind: name.regex(/^[a-z][a-z0-9_]*$/).optional(),
   on: z.array(name).min(1).optional().describe('触发监听的具体状态。等待流水线终态可省略 on，默认监听 success、failed、canceled、skipped。'),
 });
@@ -32,7 +33,10 @@ const defaults: Record<WatchKind, string[]> = {
 };
 
 async function normalizeWatchTarget(input: z.infer<typeof targetSchema>, gitlab: WatchGitLab) {
-  const { kind, iid, ref, event_kind } = input;
+  const { kind, ref, event_kind } = input;
+  if (input.pipeline_id && (kind !== 'pipeline' || input.iid && input.iid !== input.pipeline_id))
+    throw Error('pipeline_id 仅用于流水线，与 iid 同时填写时必须一致。');
+  const iid = input.pipeline_id ?? input.iid;
   if ((kind === 'merge_request' || kind === 'issue') && !iid) throw Error(kind + ' requires iid');
   if ((kind === 'pipeline' || kind === 'deployment') && !iid && !ref) throw Error(kind + ' requires iid or ref');
   if (kind === 'pipeline' && input.on?.some(state => !pipelineStatus.safeParse(state).success))
@@ -162,7 +166,14 @@ export class WatchEngine {
         return match;
       }
       case 'pipeline': {
-        const p = iid ? await gitlab.getPipeline(project, iid) : (await gitlab.listPipelines(project, ref!))[0];
+        const p = iid ? await gitlab.getPipeline(project, iid).catch(async error => {
+          if (!(error instanceof GitLabError && error.status === 404)) throw error;
+          const recent = await gitlab.listPipelines(project, ref ?? undefined);
+          const match = recent.find(row => row.iid === iid);
+          const hint = match ? '该 IID 对应的 pipeline.id 为 ' + match.id : ref && recent[0] ?
+            '该 ref 的最新 pipeline.id 为 ' + recent[0].id : '请用 detent_get_pipeline_status 查询并传入返回的 pipelineId';
+          throw Error('项目中找不到 pipeline.id ' + iid + '。' + hint, { cause: error });
+        }) : (await gitlab.listPipelines(project, ref!))[0];
         if (!p || !on.includes(p.status)) return null;
         let failedJobs = '';
         if (p.status === 'failed') {

@@ -71,6 +71,7 @@ type GateContext = ({ channel: GateChannel } |
   capabilities?: readonly DetentCapabilityPack[];
   profile?: TurnProfile;
   watchEngine?: ExtensionToolContext['watchEngine'];
+  wakeQueuedIssue?: ExtensionToolContext['wakeQueuedIssue'];
   gateway?: InteractionGateway;
 }
 export class PermissionGate {
@@ -89,7 +90,8 @@ export class PermissionGate {
       createNote: body => ctx.gitlab.createIssueNote(session.hubProjectId, session.hubIssueIid, body),
       syncStatusLabel: status => ctx.gitlab.syncIssueStatusLabel(session.hubProjectId, session.hubIssueIid, status),
     };
-    this.extensionContext = { speakerIds: ctx.speakerIds, canCloseIssue: profile?.canCloseIssue, watchEngine: ctx.watchEngine, signal: ctx.controller.signal, workflow: profile?.workflow, session, repo, workspaceRoot, permissionMode: session.permissionMode };
+    this.extensionContext = { speakerIds: ctx.speakerIds, canCloseIssue: profile?.canCloseIssue, watchEngine: ctx.watchEngine,
+      wakeQueuedIssue: ctx.wakeQueuedIssue, signal: ctx.controller.signal, workflow: profile?.workflow, session, repo, workspaceRoot, permissionMode: session.permissionMode };
     this.readonly = profile?.readonly ?? false;
     if (profile?.name !== undefined) this.extensionContext.profileName = profile.name;
     this.enabledNativeTools = profile?.enabledNativeTools && session.permissionMode === 'plan' && !this.readonly

@@ -41,6 +41,15 @@ function closeIssue(iid: number) {
 }
 afterEach(() => vi.useRealTimers());
 
+it.each([[1000, 15000], [30000, 30000], [90000, 60000]])('aligns first reconciliation with watchdog %i', async (interval, expected) => {
+  const { engine, ctx, repo, config } = await setup();
+  config.watchdogIntervalMs = interval;
+  vi.useFakeTimers();
+  await engine.registerWatches(ctx, { ...issueTarget(1), reason });
+  const [row] = await repo.listSessionWatches(ctx.session.id);
+  expect(Number(row.nextCheckAt) - Date.now()).toBe(expected);
+});
+
 it('settles MR action-name watches from both merge webhooks and already-closed MRs', async () => {
   const { engine, gitlab, ctx, repo } = await setup();
   const request = { ...mrTarget, on: ['merge', 'close'], reason };

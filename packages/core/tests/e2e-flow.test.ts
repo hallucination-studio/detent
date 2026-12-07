@@ -246,6 +246,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
     await route.drain();
     expect((await repo.findMergeRequestByBranch(3, 'issue/42'))[0].latestPipelineStatus).toBe('failed');
     expect(runner.run.mock.lastCall?.[0].prompt).toContain('failed');
+    expect((await repo.getSession(s.id))?.continuationSpeakerId).toBe(actor.id);
     expect(await readdir(config.ephemeralRoot)).toEqual([]);
     expect(errors).toEqual([]);
     await app.close();

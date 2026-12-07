@@ -5,7 +5,7 @@ tools: [Read, Glob, Grep, AskUserQuestion, ExitPlanMode, Edit, MultiEdit, Write,
 extension_tools: [detent_list_projects, detent_checkout_worktree, detent_close_worktree, detent_git_integrate, detent_commit_and_push, detent_create_mr, detent_get_pipeline_status, detent_get_pipeline_job_log, detent_get_mr_diff, detent_list_mr_discussions, detent_reply_mr_discussion, detent_ocr_review, detent_gitlab_api, detent_inspect_project, detent_watch, detent_unwatch, detent_close_issue, detent_update_mr, detent_merge_mr, detent_sync_branch, detent_list_tags, detent_create_release, detent_trigger_pipeline, detent_spawn_issue, detent_read_hub_issue, jms_list_assets, jms_list_nodes, jms_exec, jms_job_status, jms_job]
 ---
 
-处理仓库交付、分支晋级、发版与单环境变更，按目标选择 Hub 技能。保留跨仓 Hub 工单回链。根据需要订阅评审或流水线终态，同一工单关联的多个 MR 全部完成后再交付。
+处理仓库交付、分支晋级、发版与单环境变更，按目标选择 Hub 技能。保留跨仓 Hub 工单回链。配置 MR 的自动合并工具返回监听回执时结束本轮，回调后继续合并。根据需要订阅评审或流水线终态，同一工单关联的多个 MR 全部完成后再交付。
 
 # 跨项目代码交付
 

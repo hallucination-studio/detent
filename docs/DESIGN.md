@@ -51,7 +51,7 @@ SessionOrchestrator 在 Hub Issue 上处理模型轮次、审批、重开、取�
 | session_messages | (session_id, seq) 追加；记录原始脱敏行、类型与 UUID |
 | session_worktrees / session_merge_requests | 一个会话可有多个工作树及多个关联 MR。记录合并 SHA 和流水线。外部合并发生在持租期间时，archive_after_lease 延迟归档；交还租约的事务保留最后一次检查点，并复核同一树上的开放 MR |
 | approval_requests | PENDING 经 CAS 批准、拒绝或过期。批准的派发另记 QUEUED → IN_FLIGHT → COMPLETED 或 UNCONFIRMED |
-| session_watches | 按资源、触发状态、any/all 组合等待。流水线可指定 GitLab 的具体状态，省略 on 时等待成功、失败、取消或跳过。整组目标通过校验后登记。同一会话的独立监听按资源和触发状态集合复用首次登记的期限及 ID，组合监听独立结算。超时和终态释放监听 |
+| session_watches | 按资源、触发状态、any/all 组合等待。流水线可指定 GitLab 的具体状态，省略 on 时等待成功、失败、取消或跳过。整组目标通过校验后登记。首次对账间隔取 Watchdog 周期，限制在 15 至 60 秒。同一会话的独立监听按资源和触发状态集合复用首次登记的期限及 ID，组合监听独立结算。超时和终态释放监听 |
 | delivery_executions | 每个 approval_id 唯一，预写、已发作业 ID、状态、next_poll_at 与回调完成状况 |
 | notify_deliveries | 每个渠道目标的投递、决议快照、刷新次数和下次刷新时间 |
 
@@ -61,7 +61,7 @@ SessionOrchestrator 在 Hub Issue 上处理模型轮次、审批、重开、取�
 
 `issue_sessions.reset_at` 记录最近重置时刻。重置事务清理消息、重置游标并过期未消费的收件项；后续提示词、重新指派与重开均使用这一边界。
 
-GitLab 评论和提问卡按同一会话行锁排序。发卡前的补充进入收件箱，发卡后的回答按评论 ID 定位问题，并复核发言人权限。卡片 ID 待落库时，WebhookJournal 保留事件重试。系统回调走收件箱。方案指令按 GitLab 评论 ID 去重。批准或退回方案时，持租事务同时保存下一轮输入、权限模式和审批派发状态。交接投票前保存 SDK 最后的工具状态，恢复使用工作树检查点及收件箱签收记录。
+GitLab 评论和提问卡按同一会话行锁排序。发卡前的补充进入收件箱，发卡后的回答按评论 ID 定位问题，并复核发言人权限。卡片 ID 待落库时，WebhookJournal 保留事件重试。绑定会话的系统回调和关联 MR 的无发送人 CI 事件通过收件箱延续已持久化的发言人。独立外部事件按其发起身份和绑定项目授权。方案指令按 GitLab 评论 ID 去重。批准或退回方案时，持租事务同时保存下一轮输入、权限模式和审批派发状态。交接投票前保存 SDK 最后的工具状态，恢复使用工作树检查点及收件箱签收记录。
 
 ## 五、角色、权限与生产门禁
 
@@ -93,15 +93,15 @@ GitLab 评论和提问卡按同一会话行锁排序。发卡前的补充进入�
 
 ## 六、MR、分支与定版工具
 
-detent_merge_mr 经唯一 verifyAndMergeMr 执行。核验已登记 MR、审批源/目标分支、当前状态、draft、冲突、完整 diff 与新旧路径；当前 head 流水线及按 live.sha 查询的最新流水线必须符合条件。生产分支或文件须人工合并。最终以预期 SHA 调 GitLab。跨仓建 MR 时写入完整 Hub 工单链接，工具回执返回关联工单地址。409 建 MR 竞争只复用带当前工单标记且作者为 Bot 的 MR。detent_update_mr 只更新已登记 MR 标题和标签。detent_get_mr_diff、detent_list_mr_discussions、detent_reply_mr_discussion 在已登记资源上工作。交付 Agent 在原讨论串回复修复提交。
+detent_merge_mr 经唯一 verifyAndMergeMr 执行。核验已登记 MR、审批源/目标分支、当前状态、draft、冲突、完整 diff 与新旧路径；当前 head 流水线及按 live.sha 查询的最新流水线必须符合条件。受控非生产合并短暂等待当前提交的运行中流水线；超出短等待时按流水线 ID 登记终态监听，恢复后重新核验。生产分支或文件须人工合并。最终以预期 SHA 调 GitLab。跨仓建 MR 时写入完整 Hub 工单链接，工具回执返回关联工单地址。409 建 MR 竞争只复用带当前工单标记且作者为 Bot 的 MR。detent_update_mr 只更新已登记 MR 标题和标签。detent_get_mr_diff、detent_list_mr_discussions、detent_reply_mr_discussion 在已登记资源上工作。交付 Agent 在原讨论串回复修复提交。
 
 detent_sync_branch 验证来源工单与项目，抓取受保护的项目默认分支和 DETENT_DEVELOPMENT_BRANCH 指定的开发分支（默认 develop），审批卡列出目标项目、两端分支与完整 SHA。批准后按核验过的两端创建干净合并树。第一父提交为开发分支原提交，第二父提交为默认分支提交。移动或冲突须重验。branch-promote 可使用 promote-splitter、code-reviewer、bug-fixer，把 CI、OCR 和修复证据留在同一工单。OCR 的 skipped 要求所有变更路径已显式排除，否则按错误处理。
 
-detent_create_release 原子创建 Tag；同名 Tag 必须已经指向请求 SHA。随后根据已有 Tag 创建 Release。发版能力受服务端开关和 Hub 配置共同约束。派单须核验发起人，首站读取标签流水线。detent_spawn_issue 在出卡前和派单时核对定版源项目中 Tag 指向的完整 SHA，并将项目、原发布会话、完整 SHA、Tag 摘要和环境绑定为稳定来源键，依次派发 dev、pre、prod。部署单在派单出卡前、实际派单和关单时共用同一验收判定。当前站最近一次成功部署须对应已批准的作业和已合并的配置 MR。有在途、结果待核对或回执未处理的作业时保留工单。Skill 指导部署后复验主机或集群并汇报证据。
+detent_create_release 原子创建 Tag；同名 Tag 必须已经指向请求 SHA。随后根据已有 Tag 创建 Release。发版能力受服务端开关和 Hub 配置共同约束。派单须核验发起人，首站读取标签流水线。detent_spawn_issue 在出卡前和派单时核对定版源项目中 Tag 指向的完整 SHA，并将项目、原发布会话、完整 SHA、Tag 摘要和环境绑定为稳定来源键，依次派发 dev、pre、prod。子工单入箱后立即异步唤醒，Watchdog 重领未消费事件。部署单在派单出卡前、实际派单和关单时共用同一验收判定。当前站最近一次成功部署须对应已批准的作业和已合并的配置 MR。有在途、结果待核对或回执未处理的作业时保留工单。Skill 指导部署后复验主机或集群并汇报证据。
 
 ## 七、执行审计与通知
 
-JumpServer 发包前按审批 ID 唯一预写 UNCONFIRMED。准备期的已知失败写 FAILED；发包后超时或断连保留 UNCONFIRMED。拿到作业 ID 后登记异步轮询，按 next_poll_at 分批领取。日志读取失败时立即登记终态并派发回调，按持久化的 log_retries_left 最多补查三次日志。对已关工单的回调补写评论后确认。关单检查全部在途、待核对和待回执记录，以及最新执行的有效结果。环境接力还需核对成功部署的审批参数、已登记并合并的配置 MR、应用项目、发布提交、Tag 和本环境。
+JumpServer 发包前按审批 ID 唯一预写 UNCONFIRMED。准备期的已知失败写 FAILED；发包后超时或断连保留 UNCONFIRMED。拿到作业 ID 后登记异步轮询，按 next_poll_at 公平分批领取。前 15 秒按 2 秒步进，其后从 5 秒逐分钟增加，最长 120 秒。日志读取失败时立即登记终态并派发回调，按持久化的 log_retries_left 最多补查三次日志。对已关工单的回调补写评论后确认。关单检查全部在途、待核对和待回执记录，以及最新执行的有效结果。环境接力还需核对成功部署的审批参数、已登记并合并的配置 MR、应用项目、发布提交、Tag 和本环境。
 
 资产必须满足本环境规则，黑名单取服务端与 Hub 的并集。生产写操作核对当前人类负责人及 prod_approver 身份。执行使用已合并的 MR SHA，覆盖生产文件的 MR 保留人工合并。JumpServer 批量巡检返回真实退出码。Playbook 包装器为仓库根 main.yml 保留原路径语义。
 

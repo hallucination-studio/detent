@@ -20,7 +20,7 @@ const outcome = z.discriminatedUnion('action', [
 export class TriageDispatcher {
   constructor(private sessions: SessionOrchestrator, private gitlab: GitLabClient, private runner: AgentRunner,
     private watches: WatchEngine, private extension?: WebhookExtension) {}
-  private async append(session: IssueSessionRow, events: NormalizedGitLabEvent[], signal: AbortSignal) {
+  private async append(session: IssueSessionRow, events: NormalizedGitLabEvent[], signal: AbortSignal, linked = false) {
     const { repo, config } = this.sessions;
     if (session.handedBack) return;
     const kind = sourceKeyKind(session.sourceKey);
@@ -36,7 +36,8 @@ export class TriageDispatcher {
         event.mr && 'MR ' + event.project.id + '!' + event.mr.iid,
         event.mr?.sourceBranch && 'source_branch=' + event.mr.sourceBranch,
         event.mr?.targetBranch && 'target_branch=' + event.mr.targetBranch, event.sha].filter(Boolean).join('\n');
-      await repo.enqueueSessionInbox({ sessionId: session.id, eventId: event.eventId, sourceKind: !event.actor?.id && ['pipeline','build','deployment'].includes(event.kind) ? 'system' : 'gitlab',
+      const system = !event.actor?.id && isCiStatusEvent(event.kind);
+      await repo.enqueueSessionInbox({ sessionId: session.id, eventId: event.eventId, sourceKind: system ? 'system' : 'gitlab', continuesTurn: linked && system,
         senderId: event.actor?.id, senderUsername: event.actor?.username, discussionId: event.note?.discussionId,
         content: redactGitUrl(detail, configuredSecrets(config)) });
     }
@@ -75,7 +76,7 @@ export class TriageDispatcher {
             await Promise.all(links.map(m => repo.updateMergeRequestPipeline(m.id, event.pipelineId!, event.status!)));
           if (event.kind === 'note' && (!event.actor?.id || !await this.gitlab.hasApprovalPermission(project, event.actor.id))) continue;
           if (!event.isBotActor && (event.kind === 'note' || event.status === 'failed' || ['merge','close'].includes(event.action ?? '')))
-            await Promise.all(linked.filter(s => !watched.has(s.id)).map(s => this.append(s, [event], signal)));
+            await Promise.all(linked.filter(s => !watched.has(s.id)).map(s => this.append(s, [event], signal, true)));
           continue;
         }
       }

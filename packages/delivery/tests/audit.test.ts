@@ -34,6 +34,13 @@ describe.runIf(process.env.DETENT_TEST_MYSQL === '1')('MySQL 8 delivery ledger',
     expect(await ledger.hasSessionJob(id, job.jobId)).toBe(true);
     expect(await ledger.listPendingExecutions()).toContainEqual(expect.objectContaining({ approvalId: card.id }));
     expect(await ledger.listPendingExecutions()).not.toContainEqual(expect.objectContaining({ approvalId: card.id }));
+    for (const [age, delay] of [[1, 2], [16, 5], [120, 7], [7200, 120]]) {
+      await pool.execute('UPDATE delivery_executions SET created_at=TIMESTAMPADD(SECOND,?,NOW(3)),next_poll_at=NOW(3) WHERE approval_id=?', [-age, card.id]);
+      const claims = await Promise.all([ledger.listPendingExecutions(), ledger.listPendingExecutions()]);
+      expect(claims.flat().filter(row => row.approvalId === card.id)).toHaveLength(1);
+      const [rows] = await pool.execute<RowDataPacket[]>('SELECT TIMESTAMPDIFF(SECOND,created_at,next_poll_at) AS due_age FROM delivery_executions WHERE approval_id=?', [card.id]);
+      expect(rows[0].due_age).toBe(age + delay);
+    }
     expect(await ledger.completeExecution(id, job.jobId, 'SUCCESS', 'log unavailable', true)).toBe(true);
     expect(await ledger.completeExecution(id, job.jobId, 'FAILED', 'stale')).toBe(false);
     const [completed] = await ledger.listSessionExecutions(id);

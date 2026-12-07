@@ -210,7 +210,7 @@ export function createDeliveryTurnProfileResolver(config: DeliveryConfig, option
         'capabilities.json 和 users.json 由服务端托管，工作区不包含这些文件。' +
           (currentOwner ? '当前环境与负责人：' + currentOwner + '。' : (currentEnv ? currentEnv + ' 环境尚未配置负责人' : '未配置负责人的环境') + '，沿用默认审批等级与人工合并。'),
         disabled.length && '当前未开通的能力：' + disabled.join('、') + '。若任务需要其中一项，直接告知用户缺少的能力及配置位置，保留工单等待配置完成。',
-        index.length && bot && `你使用 GitLab 账号 @${bot.username}。仅由本 Bot 负责的非生产环境在创建配置 MR 的同一轮调用 detent_merge_mr，用合并 SHA 提交执行审批。`,
+        index.length && bot && `你使用 GitLab 账号 @${bot.username}。仅由本 Bot 负责的非生产环境在创建配置 MR 的同一轮调用 detent_merge_mr，返回 watching 时结束本轮，终态回调后重新核验合并；取得 mergeCommitSha 后提交执行审批。`,
       ].filter(Boolean).join('\n'),
       async canBotMergeMr({ diffs, environment, mr, approvedBy }) {
         if (selected.workflow?.environment !== environment) return { ok: false, reason: 'MR 环境与工单不符' };

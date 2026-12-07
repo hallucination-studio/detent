@@ -1,10 +1,11 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { parseProjectRoleSourceKey } from '../orchestrator/source-key.js';
 import { ToolDenied } from '../agent/permission-gate.js';
 import { z } from 'zod';
 import { configuredSecrets, logError, redactGitUrl } from '../gitlab/redact.js';
 import { escapeTableCell } from '../gitlab/note-streamer.js';
 import { recordMergedMr } from '../db/repository.js';
-import { defineSandboxTool, defineExtensionTool, type TurnProfile } from '../extensions.js';
+import { defineSandboxTool, defineExtensionTool, type ExtensionToolContext, type TurnProfile } from '../extensions.js';
 import type { SessionMergeRequestRow } from '../types.js';
 import { EphemeralSandbox, git, type TurnSandbox } from './ephemeral-sandbox.js';
 import { hasCompleteMergePaths, hasUnsafeMergePaths } from './hub-paths.js';
@@ -16,8 +17,9 @@ const branches = { source_branch: z.string().min(1), target_branch: z.string().m
 type Snapshot = { source_branch: string; target_branch: string; environment?: string };
 
 async function verifyAndMergeMr(host: EphemeralSandbox, row: SessionMergeRequestRow, snapshot: Snapshot,
-  authorize: TurnProfile['canBotMergeMr'], signal?: AbortSignal, requirePipeline = false, approvedBy?: string) {
+  authorize: TurnProfile['canBotMergeMr'], ctx: ExtensionToolContext) {
   const { gitlab, repo } = host;
+  const { signal, approvedBy } = ctx;
   const bot = gitlab.getBotIdentity?.();
   if (!authorize || !bot || !gitlab.getMergeRequest || !gitlab.listMergeRequestDiffs ||
       !gitlab.listPipelinesBySha || !gitlab.mergeMergeRequest) throw new ToolDenied('当前流程未授权 Bot 合并 MR');
@@ -27,28 +29,75 @@ async function verifyAndMergeMr(host: EphemeralSandbox, row: SessionMergeRequest
       live.source_branch !== snapshot.source_branch || live.target_branch !== snapshot.target_branch ||
       live.target_project_id !== project) throw new ToolDenied('MR 源或目标分支与审批快照不一致');
   if (live.state !== 'opened' || live.draft || live.has_conflicts || !live.sha) throw new ToolDenied('MR 未打开、为草稿、有冲突或缺少提交 SHA');
-  if (live.head_pipeline && (live.head_pipeline.sha !== live.sha || live.head_pipeline.status !== 'success'))
-    throw new ToolDenied('等待当前 SHA 的 MR 流水线成功');
-  const [pipelines, diffs] = await Promise.all([gitlab.listPipelinesBySha(live.head_pipeline?.project_id ?? live.source_project_id ?? project, live.sha), gitlab.listMergeRequestDiffs(project, iid)]);
-  const latest = [...pipelines].sort((a, b) => b.id - a.id)[0];
-  if (latest && (latest.sha !== live.sha || latest.status !== 'success') || (requirePipeline || live.head_pipeline) && !latest)
-    throw new ToolDenied('当前提交最新的流水线未核验成功');
+  const diffs = await gitlab.listMergeRequestDiffs(project, iid);
   if (!hasCompleteMergePaths(live.changes_count, diffs))
     throw new ToolDenied('无法核验完整的 MR 文件清单');
   const production = /^(prod|production)$/i;
   if ((production.test(live.target_branch) || hasUnsafeMergePaths(diffs)) && !(approvedBy && production.test(snapshot.environment ?? '')))
     throw new ToolDenied('涉及生产文件或生产分支，请人工合并');
+  const pipelineProject = live.head_pipeline?.project_id ?? live.source_project_id ?? project;
+  const requirePipeline = parseProjectRoleSourceKey(ctx.session.sourceKey)?.role === 'branch-promote';
+  const running = ['created', 'waiting_for_resource', 'preparing', 'pending', 'running'];
+  const getMr = gitlab.getMergeRequest.bind(gitlab);
+  const listPipelines = gitlab.listPipelinesBySha.bind(gitlab);
+  const sha = live.sha;
+  async function readMr(probeSignal?: AbortSignal) {
+    const current = await getMr(project, iid, probeSignal);
+    if (current.sha !== sha || current.source_branch !== live.source_branch || current.target_branch !== live.target_branch ||
+        current.source_project_id !== live.source_project_id || current.target_project_id !== project || current.state !== 'opened' ||
+        current.draft || current.has_conflicts || (current.head_pipeline?.project_id ?? pipelineProject) !== pipelineProject)
+      throw new ToolDenied('MR 在核验期间发生变化，请重新审批');
+    return current;
+  }
+  async function pendingPipeline(current: typeof live, observed: boolean, probeSignal?: AbortSignal) {
+    const pipelines = await listPipelines(pipelineProject, sha, undefined, probeSignal);
+    const latest = [...pipelines].sort((a, b) => b.id - a.id)[0];
+    const head = current.head_pipeline;
+    if ((head && head.sha !== sha) || (latest && latest.sha !== sha) || ((head || requirePipeline || observed) && !latest))
+      throw new ToolDenied('当前提交流水线的 SHA 或记录不完整');
+    const blocked = [head, latest].find(p => p && p.status !== 'success' && !running.includes(p.status));
+    if (blocked) throw new ToolDenied('当前提交流水线状态：' + blocked.status);
+    return [latest, head].find(p => p && p.status !== 'success');
+  }
+  let pending = await pendingPipeline(live, false, signal);
+  if (pending) {
+    if (!snapshot.environment || production.test(snapshot.environment) || production.test(live.target_branch) || hasUnsafeMergePaths(diffs))
+      throw new ToolDenied('等待当前 SHA 的 MR 流水线成功');
+    const deadline = AbortSignal.timeout(6000);
+    const probeSignal = signal ? AbortSignal.any([deadline, signal]) : deadline;
+    try {
+      for (let probe = 0; pending && probe < 5; probe++) {
+        await delay(1000, undefined, { signal: probeSignal });
+        pending = await pendingPipeline(await readMr(probeSignal), true, probeSignal);
+      }
+    } catch (error) {
+      signal?.throwIfAborted();
+      if (!deadline.aborted || !(error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name))) throw error;
+    }
+    if (pending) {
+      if (!ctx.watchEngine) throw new ToolDenied('等待当前 SHA 的 MR 流水线成功');
+      const checked = await authorize({ mr: row, diffs, environment: snapshot.environment, approvedBy });
+      if (!checked.ok) throw new ToolDenied(checked.reason);
+      await host.requireProjectRead(pipelineProject);
+      signal?.throwIfAborted();
+      const watch = await ctx.watchEngine.registerWatches(ctx, { kind: 'pipeline', project: pipelineProject,
+        iid: pending.id, reason: '等待配置 MR 当前提交的流水线完成后继续合并与部署。' });
+      if (!watch.alreadySatisfied) return { merged: false, pendingPipelineId: pending.id, status: pending.status,
+        watching: !!watch.watching, asyncCallback: true, nextAction: watch.nextAction };
+      if (await pendingPipeline(await readMr(signal), true, signal)) throw new ToolDenied('等待当前 SHA 的 MR 流水线成功');
+    }
+  }
   const checked = await authorize({ mr: row, diffs, environment: snapshot.environment, approvedBy });
   if (!checked.ok) throw new ToolDenied(checked.reason);
-  const current = await gitlab.getMergeRequest(project, iid);
-  if (current.sha !== live.sha || current.source_branch !== live.source_branch || current.target_branch !== live.target_branch)
+  const final = await readMr(signal);
+  if (final.head_pipeline && (final.head_pipeline.sha !== sha || final.head_pipeline.status !== 'success'))
     throw new ToolDenied('MR 在核验期间发生变化，请重新审批');
   signal?.throwIfAborted();
   const merged = await gitlab.mergeMergeRequest(project, iid, live.sha, signal);
-  const sha = merged.merge_commit_sha || merged.squash_commit_sha || merged.sha;
-  if (merged.state !== 'merged' || !sha) throw Error('GitLab 尚未确认合并结果');
-  await recordMergedMr(repo, row, sha, bot.username);
-  return { merged: true, mrIid: iid, targetProjectPath: row.targetProjectPath, mergeCommitSha: sha, mergedBy: bot.username };
+  const mergeCommitSha = merged.merge_commit_sha || merged.squash_commit_sha || merged.sha;
+  if (merged.state !== 'merged' || !mergeCommitSha) throw Error('GitLab 尚未确认合并结果');
+  await recordMergedMr(repo, row, mergeCommitSha, bot.username);
+  return { merged: true, mrIid: iid, targetProjectPath: row.targetProjectPath, mergeCommitSha, mergedBy: bot.username };
 }
 
 export function createMrTools(host: EphemeralSandbox, sandbox: TurnSandbox | undefined, sessionId: string, authorize?: TurnProfile['canBotMergeMr']) {
@@ -96,7 +145,7 @@ export function createMrTools(host: EphemeralSandbox, sandbox: TurnSandbox | und
       },
       async execute(input, ctx) {
         const row = await linked(input);
-        return host.serialize(() => verifyAndMergeMr(host, row, input, authorize, ctx.signal, parseProjectRoleSourceKey(ctx.session.sourceKey)?.role === 'branch-promote', ctx.approvedBy));
+        return host.serialize(() => verifyAndMergeMr(host, row, input, authorize, ctx));
       },
     }),
     defineExtensionTool({

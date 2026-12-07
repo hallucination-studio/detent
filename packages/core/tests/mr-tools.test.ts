@@ -130,6 +130,27 @@ it('refuses stale branch approvals, unsafe renames, incomplete diffs and a green
   } finally { await host.destroy(sandbox); }
 });
 
+it.each(['success', 'running', 'failed'])('handles a current-SHA pipeline reaching %s', async status => {
+  const { gitlab, mr, config, repo } = await setup(false);
+  const session = await repo.getOrCreateSession(1, 10, 'Deploy');
+  await register(repo, session.id, mr);
+  const start = Date.now();
+  const pipeline = () => ({ ...mr.head_pipeline, sha: mr.sha, status: Date.now() >= start + 2000 ? status : 'running' });
+  const api = { ...gitlab, getMergeRequest: async () => ({ ...mr, changes_count: '1', has_conflicts: false, head_pipeline: pipeline() }),
+    listPipelinesBySha: async () => [pipeline()] };
+  api.mergeMergeRequest.mockResolvedValue({ state: 'merged', merge_commit_sha: 'green' });
+  const host = new EphemeralSandbox(config, repo, api);
+  const merge = createMrTools(host, undefined, session.id, async () => ({ ok: true }))[0];
+  const registerWatches = vi.fn().mockResolvedValue({ watching: true });
+  const ctx = { session, repo, workspaceRoot: '', permissionMode: session.permissionMode, watchEngine: { registerWatches } };
+  const call = merge.execute({ project: 2, mr_iid: mr.iid, source_branch: mr.source_branch, target_branch: mr.target_branch, environment: 'dev' }, ctx);
+  if (status === 'failed') await expect(call).rejects.toThrow('failed');
+  else expect(await call).toMatchObject(status === 'success' ? { merged: true, mergeCommitSha: 'green' }
+    : { merged: false, pendingPipelineId: mr.head_pipeline.id, status: 'running', watching: true, asyncCallback: true });
+  expect(api.mergeMergeRequest).toHaveBeenCalledTimes(status === 'success' ? 1 : 0);
+  if (status === 'running') expect(registerWatches).toHaveBeenCalledWith(ctx, expect.objectContaining({ project: 2, iid: mr.head_pipeline.id, kind: 'pipeline' }));
+}, 15000);
+
 it('syncs only the clean remote merge tree, preserves both ordered parents and rejects stale tips', async () => {
   const { root, config, repo, gitlab } = await setup();
   const seed = path.join(root, 'seed');

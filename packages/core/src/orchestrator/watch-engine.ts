@@ -238,7 +238,7 @@ export class WatchEngine {
     if (!(expiresAt.getUTCFullYear() <= 9999)) throw Error('timeout_hours exceeds the supported date range');
     const rows = await repo.createSessionWatches(targets.map(({ projectPath: _path, ...target }) => ({
       ...target, groupId, waitMode: input.wait_mode, sessionId: ctx.session.id, reason: redactGitUrl(input.reason, this.secrets),
-      nextCheckAt: target.watchKind === 'webhook' ? null : new Date(now + 60_000), expiresAt,
+      nextCheckAt: target.watchKind === 'webhook' ? null : new Date(now + Math.min(60_000, Math.max(15_000, config.watchdogIntervalMs || 60_000))), expiresAt,
     })));
     // Preserve pre-satisfied members of an all group even if their live state changes during registration.
     const after = await Promise.all(rows.map((w, i) => before[i] ?? this.checkWatchLiveState(w).catch(error => {

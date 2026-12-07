@@ -336,7 +336,7 @@ it('resolves core tool policies without touching the ephemeral root', async () =
 it.each([
   ['detent_reply_mr_discussion', { project: 2, mr_iid: 3, discussion_id: 'thread', body: 'ready' }, 1],
   ['detent_merge_mr', { project: 2, mr_iid: 3, source_branch: 'feature', target_branch: 'main' }, 1],
-  ['detent_spawn_issue', { project: 2, commit_sha: 'a'.repeat(40), environment: 'dev', tag: 'v1' }, 1],
+  ['detent_spawn_issue', { project: 2, commit_sha: 'a'.repeat(40), environment: 'dev', tag: 'v1' }, 2],
   ['detent_commit_and_push', { directory_name: 'app', commit_message: 'ready' }, 2],
 ] as const)('hydrates only the required workspace for approved %s', async (name, input, expectedSandboxes) => {
   const { repo, session, gitlab, mr, config, run } = await turnFixture();
@@ -364,8 +364,12 @@ it.each([
   expect(await repo.getApproval(card.id)).toMatchObject({ dispatchState: 'COMPLETED' });
   if (name === 'detent_reply_mr_discussion') expect(gitlab.createMergeRequestDiscussionNote).toHaveBeenCalledWith(2, 3, 'thread', 'ready');
   if (name === 'detent_merge_mr') expect(gitlab.mergeMergeRequest).toHaveBeenCalledOnce();
-  if (name === 'detent_spawn_issue') expect(await repo.getSessionByIssue(1, 77)).toBeTruthy();
-  expect(run).toHaveBeenCalledOnce();
+  await worker.drain();
+  if (name === 'detent_spawn_issue') {
+    expect(await repo.getSessionByIssue(1, 77)).toMatchObject({ continuationSpeakerId: 7, status: 'IDLE' });
+    expect(run.mock.calls.some(([turn]) => turn.session.hubIssueIid === 77 && turn.prompt.includes('来源工单 #2'))).toBe(true);
+  }
+  expect(run).toHaveBeenCalledTimes(name === 'detent_spawn_issue' ? 2 : 1);
   expect(hydrated).toHaveBeenCalledTimes(expectedSandboxes); // The resumed agent owns the last sandbox.
 });
 

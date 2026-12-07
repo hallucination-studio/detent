@@ -122,6 +122,7 @@ export function createRelayTools(host: EphemeralSandbox, sandbox: TurnSandbox | 
           'code-delivery', marker, '[' + input.environment + '] ' + input.tag, body, previous, ctx.signal), marker);
         if (session.status !== 'DONE') {
           await repo.enqueueSessionInbox({ sessionId: session.id, eventId: marker, sourceKind: 'system', senderId, content: body });
+          ctx.wakeQueuedIssue?.(session);
         }
         return { issueIid: session.hubIssueIid, project: input.project, environment: input.environment, sha: input.commit_sha };
       },

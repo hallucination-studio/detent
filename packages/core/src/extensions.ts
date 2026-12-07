@@ -74,6 +74,7 @@ export interface DetentInteractionExtension {
 type ApproverTarget = string | { hint: string; refs?: readonly string[]; isProd?: boolean } | undefined;
 
 export interface ExtensionToolContext {
+  wakeQueuedIssue?: (session: IssueSessionRow) => void;
   speakerIds?: () => readonly number[];
   canCloseIssue?: TurnProfile['canCloseIssue'];
   watchEngine?: Pick<WatchEngine, 'registerWatches'>;

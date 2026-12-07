@@ -454,9 +454,9 @@ export class GitLabClient {
     const path = this.project(project) + '/repository/commits/' + encodeURIComponent(sha);
     return onNotFound(this.json<{ id: string; title: string }>(path), null);
   }
-  listPipelinesBySha(project: number, sha: string, ref?: string) {
+  listPipelinesBySha(project: number, sha: string, ref?: string, signal?: AbortSignal) {
     const params = new URLSearchParams({ sha, order_by: 'id', sort: 'desc', ...(ref && { ref }) });
-    return this.json<Pipeline[]>(this.project(project) + '/pipelines?' + params);
+    return this.json<Pipeline[]>(this.project(project) + '/pipelines?' + params, 'GET', undefined, signal);
   }
   createTag(project: number, input: { tag_name: string; ref: string; message?: string }) {
     return this.json<Tag>(this.project(project) + '/repository/tags', 'POST', {
@@ -475,14 +475,14 @@ export class GitLabClient {
   private mrPath(project: number, iid: number) {
     return this.project(project) + '/merge_requests/' + iid;
   }
-  getMergeRequest(project: number, mrIid: number) {
+  getMergeRequest(project: number, mrIid: number, signal?: AbortSignal) {
     return this.json<MergeRequest & {
       description: string | null; draft?: boolean; source_project_id: number; target_project_id: number;
       sha?: string; merge_user?: GitLabUser; author?: GitLabUser; assignees?: GitLabUser[]; has_conflicts?: boolean;
       labels?: string[]; merge_status?: string; merge_commit_sha?: string | null; squash_commit_sha?: string | null;
       diff_refs?: { base_sha: string; head_sha: string } | null;
       detailed_merge_status?: string; head_pipeline?: Pipeline | null; changes_count?: string;
-    }>(this.mrPath(project, mrIid));
+    }>(this.mrPath(project, mrIid), 'GET', undefined, signal);
   }
   updateMergeRequest(project: number, mrIid: number, input: {
     title?: string; description?: string; add_labels?: string; remove_labels?: string; target_branch?: string;

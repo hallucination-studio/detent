@@ -152,7 +152,9 @@ export class MySqlDeliveryAuditRepository implements DeliveryAuditRepository {
     try {
       await cx.beginTransaction();
       const due = await this.listExecutions("WHERE needs_poll=TRUE AND next_poll_at<=NOW(3) ORDER BY next_poll_at,id LIMIT 50 FOR UPDATE SKIP LOCKED", [], cx);
-      if (due.length) await cx.query('UPDATE delivery_executions SET next_poll_at=TIMESTAMPADD(SECOND,LEAST(120,5+TIMESTAMPDIFF(MINUTE,created_at,NOW(3))),NOW(3)) WHERE id IN (?)', [due.map(row => row.id)]);
+      if (due.length) await cx.query(`UPDATE delivery_executions SET next_poll_at=TIMESTAMPADD(SECOND,
+        CASE WHEN created_at > NOW(3) - INTERVAL 15 SECOND THEN 2 ELSE LEAST(120,5+TIMESTAMPDIFF(MINUTE,created_at,NOW(3))) END,NOW(3))
+        WHERE id IN (?)`, [due.map(row => row.id)]);
       await cx.commit();
       return due;
     } catch (error) { await cx.rollback(); throw error; }

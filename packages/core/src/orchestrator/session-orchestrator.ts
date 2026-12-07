@@ -121,7 +121,7 @@ export class SessionOrchestrator extends TurnRuntime {
     const session = await this.repo.getSession(sessionId);
     if (!session || session.status === 'DONE') return false;
     const queued = await this.repo.enqueueSessionInbox({
-      sessionId, eventId, sourceKind: 'system', senderId: options?.senderId, senderUsername: options?.sender ?? 'detent',
+      sessionId, eventId, sourceKind: 'system', continuesTurn: true, senderId: options?.senderId, senderUsername: options?.sender ?? 'detent',
       content: redactGitUrl(content, this.secrets),
     });
     if (!queued) return false;
@@ -131,7 +131,12 @@ export class SessionOrchestrator extends TurnRuntime {
   async drain() {
     for (const { timer } of this.debounce.values()) clearTimeout(timer);
     this.debounce.clear();
-    await Promise.all(this.waking);
+    while (this.waking.size) await Promise.all(this.waking);
+  }
+  private scheduleWake(session: IssueSessionRow) {
+    const work = this.wakeQueuedIssue(session).catch(error => { logError('event-wake', error, this.secrets); })
+      .finally(() => this.waking.delete(work));
+    this.waking.add(work);
   }
   async wakeQueuedIssue(session: IssueSessionRow, debounceSeconds = 0) {
     if (session.status === 'DONE') return;
@@ -142,9 +147,7 @@ export class SessionOrchestrator extends TurnRuntime {
       const deadline = pending?.deadline ?? now + Math.min(debounceSeconds * 3, 300) * 1000;
       const timer = setTimeout(() => {
         this.debounce.delete(session.id);
-        const work = this.wakeQueuedIssue(session).catch(error => { logError('event-wake', error, this.secrets); })
-          .finally(() => this.waking.delete(work));
-        this.waking.add(work);
+        this.scheduleWake(session);
       }, Math.min(debounceSeconds * 1000, deadline - now)).unref();
       this.debounce.set(session.id, { timer, deadline });
       return;
@@ -379,6 +382,7 @@ export class SessionOrchestrator extends TurnRuntime {
       speakerIds: () => active.principal.speakerIds,
       speakerAuthorized: () => this.speakerAuthorized(active, this.gitlab, s.hubProjectId),
       watchEngine: this.watchEngine,
+      wakeQueuedIssue: (session: IssueSessionRow) => this.scheduleWake(session),
       extensionTools: [...(this.extensions.tools ?? []), ...turnTools],
       profile,
       getProject: this.gitlab.getProject.bind(this.gitlab),

@@ -78,7 +78,7 @@
     {
       "path": "scripts/**/*.ts",
       "merge_system_rule": true,
-      "rule": "脚本幂等、错误可见且脱敏，外部调用有界。bootstrap 以固定 SHA 三方合并模板并提升级 MR，保留团队内容、push_events、自定义 .env；冲突交维护者。目标群组授 Developer(30)。CI 用 MySQL 8 验证租约、收件箱和审批恢复。"
+      "rule": "脚本幂等、错误可见且脱敏，外部调用有界。bootstrap 确认 Bot 可读取刚初始化的 README 后生成模板操作；以固定 SHA 三方合并模板并提升级 MR，保留团队内容、push_events、自定义 .env；冲突交维护者。目标群组授 Developer(30)。CI 用 MySQL 8 验证租约、收件箱和审批恢复。"
     },
     {
       "path": "examples/hub-workspace/**/*.md",

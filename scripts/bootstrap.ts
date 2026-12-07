@@ -117,9 +117,10 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2),
     check(res, path);
     return res.json();
   }
-  async function lookup<T>(path: string, credential?: string): Promise<T | undefined> {
-    const res = await request(path, 'GET', undefined, credential);
-    if (res.status === 404) return;
+  async function lookup<T>(path: string, credential?: string, knownPresent = false): Promise<T | undefined> {
+    const get = () => request(path, 'GET', undefined, credential);
+    const res = knownPresent ? await waitForGitLab(get) : await get();
+    if (!knownPresent && res.status === 404) return;
     check(res, path);
     return res.json();
   }
@@ -181,11 +182,12 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2),
     }
     return pending;
   }
-  async function project(ref: string, initializeWithReadme: boolean): Promise<{ project: Project; created: boolean }> {
+  async function project(ref: string, initializeWithReadme: boolean) {
     const found = await lookup<Project & { empty_repo?: boolean }>('/projects/' + encodeURIComponent(ref));
     if (found) {
-      if (initializeWithReadme && (found.empty_repo || !found.default_branch)) await initializeRepository(found);
-      return { project: found, created: false };
+      const readmeInitialized = initializeWithReadme && (found.empty_repo === true || !found.default_branch);
+      if (readmeInitialized) await initializeRepository(found);
+      return { project: found, created: false, readmeInitialized };
     }
     const parts = ref.split('/');
     if (parts.length < 2 || parts.some(p => !/^[\w-][\w.-]*$/.test(p)))
@@ -201,7 +203,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2),
       name, path: name, namespace_id: parent, initialize_with_readme: false,
     });
     if (initializeWithReadme) await initializeRepository(created);
-    return { project: created, created: true };
+    return { project: created, created: true, readmeInitialized: initializeWithReadme };
   }
   async function member(resource: string, u: User, level: number, reconcileGroup = false) {
     const path = resource + '/members';
@@ -215,7 +217,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2),
     return true;
   }
 
-  const { project: hub, created } = await project(env.GITLAB_HUB_PROJECT_ID || env.DETENT_HUB_PROJECT || 'ai/workspace-hub', true);
+  const { project: hub, created, readmeInitialized } = await project(env.GITLAB_HUB_PROJECT_ID || env.DETENT_HUB_PROJECT || 'ai/workspace-hub', true);
   const root = '/projects/' + hub.id;
   hub.default_branch ||= 'main';
   if (admin) {
@@ -238,9 +240,9 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2),
   const manifestPath = '.detent-template-baseline.json';
   files.delete(manifestPath);
   type RemoteFile = { content: string; last_commit_id: string };
-  const readAt = (path: string, ref: string) => lookup<RemoteFile>(root + '/repository/files/' +
-    encodeURIComponent(path) + '?ref=' + encodeURIComponent(ref), token);
   const at = head ?? hub.default_branch;
+  const readAt = (path: string, ref: string) => lookup<RemoteFile>(root + '/repository/files/' +
+    encodeURIComponent(path) + '?ref=' + encodeURIComponent(ref), token, readmeInitialized && path === 'README.md' && ref === at);
   const manifest = created ? null : await readAt(manifestPath, at);
   const previousTemplates = new Map<string, string>();
   if (manifest) {

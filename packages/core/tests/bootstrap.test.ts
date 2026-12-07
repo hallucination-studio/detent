@@ -19,10 +19,15 @@ it('combines independent documentation additions and stops on overlapping config
     .rejects.toThrow('Cannot safely combine');
 });
 
-it.each([false, true])('bootstraps both webhook matrices and probes templates only on existing hubs (fresh=%s)', async fresh => {
+it.each(['existing', 'fresh', 'empty', 'denied', 'missing'])('seeds the Hub and configures both webhook matrices (%s)', async installation => {
+  const fresh = ['fresh', 'denied', 'missing'].includes(installation);
+  const initialized = fresh || installation === 'empty';
+  const head = 'a'.repeat(40);
   const dir = await mkdtemp(path.join(tmpdir(), 'detent-bootstrap-'));
   await writeFile(path.join(dir, 'AGENT.md'), 'team rules');
+  if (initialized) await writeFile(path.join(dir, 'README.md'), 'hub readme');
   let attempts = 0;
+  let readmeReads = 0;
   const probes: string[] = [];
   let seeded = '';
   const hooks = new Map<string, object>();
@@ -33,11 +38,23 @@ it.each([false, true])('bootstraps both webhook matrices and probes templates on
     if (endpoint === '/projects' && init.method === 'POST')
       return Response.json({ id: 1, path_with_namespace: 'apps/hub', default_branch: 'main' });
     if (endpoint.endsWith('/repository/files/README.md') && init.method === 'POST') return Response.json({});
+    if (endpoint.endsWith('/repository/files/README.md') && init.method === 'GET') {
+      expect(new URL(input).searchParams.get('ref')).toBe(head);
+      expect((init.headers as Record<string, string>)['PRIVATE-TOKEN']).toBe('example');
+      if (installation === 'denied') return new Response(null, { status: 403 });
+      if (installation === 'missing') {
+        vi.spyOn(Date, 'now').mockReturnValueOnce(Date.now() + 16000);
+        return new Response(null, { status: 404 });
+      }
+      if (++readmeReads === 1) return new Response(null, { status: 404 });
+      return Response.json({ content: Buffer.from('initialized').toString('base64'), last_commit_id: head });
+    }
     if (endpoint.includes('/repository/files/') && init.method === 'GET') probes.push(endpoint);
     if (endpoint === '/user') return Response.json({ id: 8, username: 'bot' });
     if (/^\/projects\/[12]$/.test(endpoint)) return Response.json({ id: Number(endpoint.at(-1)),
-      path_with_namespace: 'apps/p' + endpoint.at(-1), default_branch: 'main' });
-    if (endpoint === '/projects/1/repository/branches/main') return Response.json({ name: 'main' });
+      path_with_namespace: 'apps/p' + endpoint.at(-1), default_branch: 'main', empty_repo: installation === 'empty' && endpoint === '/projects/1' });
+    if (endpoint === '/projects/1/repository/branches/main') return Response.json({ name: 'main', commit: { id: head } });
+    if (endpoint === '/projects/1/repository/commits' && init.method === 'GET') return Response.json([]);
     if (endpoint === '/projects/1/members/all/8') return new Response(null, { status: 404 });
     if (endpoint === '/projects/1/members' && init.method === 'POST') return Response.json({});
     if (endpoint === '/projects/1/repository/files/.detent-template-baseline.json' ||
@@ -47,8 +64,10 @@ it.each([false, true])('bootstraps both webhook matrices and probes templates on
       if (++attempts === 1) return new Response(null, { status: 404 });
       const { actions } = JSON.parse(String(init.body));
       expect(actions).toMatchObject([{ action: 'create', file_path: 'AGENTS.md' },
+        ...(fresh ? [{ action: 'update', file_path: 'README.md', last_commit_id: head }] : []),
         { action: 'create', file_path: '.detent-template-baseline.json' }]);
-      expect(JSON.parse(Buffer.from(actions[1].content, 'base64').toString())).toEqual({ 'AGENTS.md': actions[0].content });
+      expect(JSON.parse(Buffer.from(actions.at(-1).content, 'base64').toString())).toEqual({ 'AGENTS.md': actions[0].content,
+        ...(fresh && { 'README.md': Buffer.from('hub readme').toString('base64') }) });
       seeded = Buffer.from(actions[0].content, 'base64').toString();
       return Response.json({});
     }
@@ -58,14 +77,22 @@ it.each([false, true])('bootstraps both webhook matrices and probes templates on
     throw Error('Unexpected bootstrap request ' + endpoint);
   });
   try {
-    await bootstrap({ GITLAB_BASE_URL: 'https://git.example', DETENT_PUBLIC_URL: publicUrl, GITLAB_TOKEN: 'example', GITLAB_ADMIN_TOKEN: 'admin', DETENT_BOT_USERNAME: 'bot',
+    const install = bootstrap({ GITLAB_BASE_URL: 'https://git.example', DETENT_PUBLIC_URL: publicUrl, GITLAB_TOKEN: 'example', GITLAB_ADMIN_TOKEN: 'admin', DETENT_BOT_USERNAME: 'bot',
       GITLAB_HUB_PROJECT_ID: fresh ? 'apps/hub' : '1', DETENT_TARGET_PROJECTS: '2', DETENT_HUB_TEMPLATE_DIR: dir }, ['--env-out', path.join(dir, '.env')]);
+    if (installation === 'denied' || installation === 'missing') {
+      await expect(install).rejects.toThrow('GitLab HTTP ' + (installation === 'denied' ? 403 : 404));
+      expect(attempts).toBe(0);
+      return;
+    }
+    await install;
+    expect(readmeReads).toBe(initialized ? 2 : 0);
     expect(probes.length === 0).toBe(fresh);
     expect(seeded).toBe('team rules');
     expect(attempts).toBe(2);
     expect([...hooks.keys()].sort()).toEqual(['/projects/1/hooks', '/projects/2/hooks']);
     for (const hook of hooks.values()) expect(hook).toMatchObject({ url, ...DETENT_WEBHOOK_EVENTS });
   } finally {
+    vi.restoreAllMocks();
     vi.unstubAllGlobals();
     await rm(dir, { recursive: true, force: true });
   }

@@ -743,6 +743,17 @@ async function sop7(h: Scenario) {
   const plan = await h.state(iid, 'WAITING_PLAN');
   const planCard = await h.card(plan, 'PLAN');
   console.log('SOP7 initial Issue to plan card: ' + (Date.now() - started) + ' ms');
+  const toolIds = new Set<string>();
+  const opening = { tools: 0, contextReads: 0, fullGlobs: 0, currentIssueReads: 0 };
+  for await (const { block } of h.transcriptBlocks(plan)) {
+    if (block.type !== 'tool_use' || toolIds.has(block.id)) continue;
+    toolIds.add(block.id);
+    opening.tools++;
+    if (block.name === 'Read' && /(?:^|\/)(?:AGENTS|CLAUDE|code-delivery)\.md$/.test(block.input?.file_path)) opening.contextReads++;
+    if (block.name === 'Glob' && block.input?.pattern === '**/*') opening.fullGlobs++;
+    if (block.name.endsWith('detent_read_hub_issue') && Number(block.input?.issue_iid) === iid) opening.currentIssueReads++;
+  }
+  console.log('SOP7 planning tools ' + JSON.stringify(opening));
   await h.approve(iid, planCard, 'dev');
   const { issue, mr } = await h.openedMr(iid, plan, helm);
   assert.deepEqual(await h.gl.fileBytes(helm.id, legacy, mr.sha), original);

@@ -28,6 +28,9 @@ const composeFile = fileURLToPath(new URL('./docker-compose.e2e.yml', import.met
 const target = 'target-node-01';
 const targetContainer = 'detent-e2e-' + target;
 
+export const clusterAccess = '发布机通过 Kubernetes API 访问 K3s 服务。HTTP 复验在发布机运行 kubectl get --raw ' +
+  '"/api/v1/namespaces/<namespace>/services/<service>:<port>/proxy/<path>"。命名空间、Service 端口和健康路径从实际部署配置与应用约定读取。';
+
 export function stackEnvironments(owner?: string) {
   const ownership = owner ? { owner } : {};
   return {
@@ -250,18 +253,18 @@ export async function stopCaseJobs(state: RealE2EStackState) {
     if (sessions.length) {
       // Job Center hides instant jobs from its list API. Resolve only ad-hoc jobs tagged
       // by the server with a session UUID belonging to this isolated database.
-      const query = [
-        'import json,sys',
-        'from ops.models import JobExecution',
-        'sessions=json.load(sys.stdin)',
-        'jobs=JobExecution.objects.filter(job__type="adhoc", job__comment__in=["Detent session "+s for s in sessions], date_finished__isnull=True)',
-        'print(json.dumps([str(x) for x in jobs.values_list("id",flat=True)]))',
-      ].join('\n');
-      const output = compose(['exec', '-T', 'jms-core', 'python3', '/opt/jumpserver/apps/manage.py', 'shell', '-c', query],
-        { input: JSON.stringify(sessions.map(s => s.id)), timeout: 30000 });
-      const ids: unknown = JSON.parse(output.trim().split('\n').at(-1)!);
-      if (!Array.isArray(ids) || !ids.every(id => typeof id === 'string')) throw Error('Invalid JumpServer task listing');
-      for (const id of ids) tasks.add(id);
+      const ids = sessions.map(s => String(s.id));
+      const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+      if (!ids.every(id => uuid.test(id))) throw Error('Invalid case session UUID');
+      const query = "SELECT e.id FROM ops_jobexecution e JOIN ops_job j ON e.job_id=j.id " +
+        "WHERE e.date_finished IS NULL AND j.type='adhoc' AND j.comment IN " +
+        "(SELECT 'Detent session ' || value FROM jsonb_array_elements_text(:'sessions'::jsonb));";
+      const output = compose(['exec', '-T', 'jms-postgres', 'psql', '-X', '-U', 'jumpserver', '-d', 'jumpserver',
+        '-At', '-v', 'ON_ERROR_STOP=1', '-v', 'sessions=' + JSON.stringify(ids)], { input: query, timeout: 30000 });
+      for (const task of output.trim().split('\n').filter(Boolean)) {
+        if (!uuid.test(task)) throw Error('Invalid JumpServer task listing');
+        tasks.add(task);
+      }
     }
     const results = await Promise.allSettled([...tasks].map(async task => {
       // Placeholder IDs identify submissions whose remote identity was never confirmed.

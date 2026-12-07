@@ -111,9 +111,9 @@ JumpServer 发包前按审批 ID 唯一预写 UNCONFIRMED。准备期的已知�
 
 ## 八、安装与验证
 
-Hub 初始化把已安装模板的原始内容记录在受保护的 .detent-template-baseline.json。后续 bootstrap 以固定的默认分支提交为起点，将官方变更与团队修改三方合并，提交升级 MR。缺少基线清单的安装从模板种子提交恢复基线。冲突由维护者处理。
+新建 Hub 初始化 README 后批量提交模板，标签、目标仓及 Webhook 各以最多四项并发配置。Hub 初始化把已安装模板的原始内容记录在受保护的 .detent-template-baseline.json。后续 bootstrap 以固定的默认分支提交为起点，将官方变更与团队修改三方合并，提交升级 MR。缺少基线清单的安装从模板种子提交恢复基线。冲突由维护者处理。
 
-bootstrap 为目标群组授予 Developer，保留已有推送订阅和本地自定义环境项。服务端变量见 [.env.example](../.env.example)。真实 MySQL 8 测试覆盖 UTC、租约围栏、两阶段收件箱、审批派发与作业轮询。实现与验收索引见 [实施计划](IMPLEMENTATION_PLAN.md)。
+bootstrap 为目标群组授予 Developer，保留已有推送订阅和本地自定义环境项。服务端变量见 [.env.example](../.env.example)。真实 MySQL 8 测试覆盖 UTC、租约围栏、两阶段收件箱、审批派发与作业轮询。E2E 的共用测试身份在每例退出时吊销本例 PAT，并从本例组及项目移除成员权限。套件随后按已登记的顶级组和删除计划集中回收。实现与验收索引见 [实施计划](IMPLEMENTATION_PLAN.md)。
 
 ## 十、 产品交互与用户体验准则（User-First Principles）
 

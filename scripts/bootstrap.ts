@@ -60,7 +60,20 @@ async function templateFiles(root: string, dir = ''): Promise<string[]> {
   return paths;
 }
 
-export async function bootstrap(env = process.env, args = process.argv.slice(2)) {
+async function inBatches<T, R>(items: T[], apply: (item: T) => Promise<R>) {
+  const values: R[] = [];
+  for (let start = 0; start < items.length; start += 4) {
+    const batch = await Promise.allSettled(items.slice(start, start + 4).map(apply));
+    for (const result of batch) {
+      if (result.status === 'rejected') throw result.reason;
+      values.push(result.value);
+    }
+  }
+  return values;
+}
+
+export async function bootstrap(env = process.env, args = process.argv.slice(2),
+  options: { signal?: AbortSignal; log?: (line: string) => void } = {}) {
   const { DETENT_WEBHOOK_EVENTS } = await import('@detent/core');
   const { values } = parseArgs({ args, options: { 'env-out': { type: 'string' }, 'welcome-issue': { type: 'boolean' } } });
   const out = resolve(values['env-out'] ?? env.DETENT_ENV_OUT ?? '.env');
@@ -90,9 +103,10 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
   if (!admin && !token) throw Error('Set GITLAB_ADMIN_TOKEN or GITLAB_TOKEN');
 
   async function request(path: string, method = 'GET', body?: object, credential = admin || token) {
+    const deadline = AbortSignal.timeout(30000);
     return fetch(base + '/api/v4' + path, {
       method, headers: { 'PRIVATE-TOKEN': credential!, 'Content-Type': 'application/json' },
-      body: body && JSON.stringify(body), signal: AbortSignal.timeout(30000), redirect: 'error',
+      body: body && JSON.stringify(body), signal: options.signal ? AbortSignal.any([deadline, options.signal]) : deadline, redirect: 'error',
     });
   }
   function check(res: Response, path: string) {
@@ -157,6 +171,16 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     await written.body?.cancel();
     p.default_branch = branch;
   }
+  const namespaces = new Map<string, Promise<{ id: number }>>();
+  function namespace(fullPath: string, path: string, parent_id?: number) {
+    let pending = namespaces.get(fullPath);
+    if (!pending) {
+      pending = lookup<{ id: number }>('/namespaces/' + encodeURIComponent(fullPath)).then(existing =>
+        existing ?? json<{ id: number }>('/groups', 'POST', { name: path, path, parent_id }));
+      namespaces.set(fullPath, pending);
+    }
+    return pending;
+  }
   async function project(ref: string, initializeWithReadme: boolean): Promise<{ project: Project; created: boolean }> {
     const found = await lookup<Project & { empty_repo?: boolean }>('/projects/' + encodeURIComponent(ref));
     if (found) {
@@ -171,10 +195,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     let groupPath = '';
     for (const path of parts) {
       groupPath = groupPath ? groupPath + '/' + path : path;
-      const existing = await lookup<{ id: number }>('/namespaces/' + encodeURIComponent(groupPath));
-      const namespace = existing ??
-        await json<{ id: number }>('/groups', 'POST', { name: path, path, parent_id: parent });
-      parent = namespace.id;
+      parent = (await namespace(groupPath, path, parent)).id;
     }
     const created = await json<Project>('/projects', 'POST', {
       name, path: name, namespace_id: parent, initialize_with_readme: false,
@@ -233,7 +254,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
   const current = new Map<string, RemoteFile | null>();
   const official = new Map<string, string>();
   for (const path of [...files].sort()) {
-    const existing = await readAt(path, at);
+    const existing = created && path !== 'README.md' ? null : await readAt(path, at);
     if (path === 'AGENTS.md' && !existing && !created && await readAt('AGENT.md', at)) continue;
     const source = path === 'AGENTS.md' ? override ?? resolve(templateDir, templateInstructions) : resolve(templateDir, path);
     current.set(path, existing ?? null);
@@ -333,9 +354,9 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     'detent::planning': '#428BCA', 'detent::waiting-approval': '#E67E22', 'detent::coding': '#1F75CB',
     'detent::idle': '#7F8C8D', 'detent::failed': '#D9534F', 'detent::done': '#1AAA55',
   };
-  for (const name of [...Object.keys(palette), 'role::audit', 'role::code-delivery', 'env::dev', 'env::pre', 'env::prod']) {
+  await inBatches([...Object.keys(palette), 'role::audit', 'role::code-delivery', 'env::dev', 'env::pre', 'env::prod'], async name => {
     if (!labels.some(l => l.name === name)) await json(root + '/labels', 'POST', { name, color: palette[name] ?? '#6B4FBB' }, token);
-  }
+  });
   for (const entry of list(env.DETENT_HUB_MEMBERS)) {
     const match = /^([^:]+):(10|15|20|30|40|50)$/.exec(entry);
     if (!match) throw Error('Expected username:access_level in DETENT_HUB_MEMBERS');
@@ -350,14 +371,15 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     projects.set(p.id, p);
     targets.add(p.id);
   }
-  for (const ref of list(env.DETENT_TARGET_PROJECTS)) addTarget((await project(ref, true)).project);
+  const refs = [...new Set(list(env.DETENT_TARGET_PROJECTS))];
+  for (const result of await inBatches(refs, ref => project(ref, true))) addTarget(result.project);
   for (const id of groupIds) {
     const path = '/groups/' + id;
     await member(path, bot, 30, true);
     for (const p of await all<Project>(path + '/projects?include_subgroups=true&archived=false'))
       addTarget(p);
   }
-  for (const p of projects.values()) {
+  await inBatches([...projects.values()], async p => {
     const isHub = p.id === hub.id;
     if (!isHub) await member('/projects/' + p.id, bot, 30);
     const credential = isHub ? token : admin || token;
@@ -366,7 +388,7 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
     await json(hook ? path + '/' + hook.id : path, hook ? 'PUT' : 'POST', {
       ...DETENT_WEBHOOK_EVENTS, push_events: hook?.push_events ?? DETENT_WEBHOOK_EVENTS.push_events, url: hookUrl, token: secret, enable_ssl_verification: ssl === 'true',
     }, credential);
-  }
+  });
 
   const template = await readFile(new URL('../.env.example', import.meta.url), 'utf8');
   const defaults = parseEnv(template);
@@ -416,9 +438,10 @@ export async function bootstrap(env = process.env, args = process.argv.slice(2))
       check(await request(path, 'POST', { title: '🎉 Detent 已就绪 — 1 分钟上手与接入自检', description }, token), path);
     }
   }
-  console.log('Bot @' + bot.username);
-  for (const p of projects.values()) console.log(p.path_with_namespace + ' (#' + p.id + ') → ' + hookUrl);
-  console.log('Environment written to ' + out);
+  const log = options.log ?? console.log;
+  log('Bot @' + bot.username);
+  for (const p of projects.values()) log(p.path_with_namespace + ' (#' + p.id + ') → ' + hookUrl);
+  log('Environment written to ' + out);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href)

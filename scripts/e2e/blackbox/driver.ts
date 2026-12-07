@@ -46,13 +46,23 @@ export class Driver {
     await this.vote(iid, pending[0], 'sre');
   }
 
-  async wait<T>(what: string, probe: () => Promise<T | false | undefined>, timeout = this.ctx.timeout) {
+  async wait<T>(what: string, probe: () => Promise<T | false | undefined>, timeout = this.ctx.timeout, expectFailed = false) {
     this.waitingFor = what;
     const until = Date.now() + timeout;
     do {
       this.ctx.pod.check();
       const value = await probe();
       if (value && Date.now() <= until) return value;
+      if (!expectFailed && this.currentIssue !== undefined) {
+        const iid = this.currentIssue;
+        const issue = await this.gl.getIssue(this.ctx.hub, iid);
+        if (issue.labels.includes('detent::failed')) {
+          const notes = (await this.gl.listIssueNotes(this.ctx.hub, iid)).filter(botNote);
+          const latest = notes.find(n => /失败|错误|异常|failed|error/i.test(report(n))) ?? notes[0];
+          throw Error('Hub Issue #' + iid + ' detent::failed while waiting for ' + what + '\n' +
+            (latest ? report(latest).slice(0, 800) : '(no bot comment)'));
+        }
+      }
       await delay(Math.min(600, Math.max(0, until - Date.now())));
     } while (Date.now() < until);
     throw Error('Timed out after ' + timeout + 'ms waiting for ' + what);
@@ -83,9 +93,9 @@ export class Driver {
     await this.gl.postNote(this.ctx.hub, iid, text, actor);
     return before;
   }
-  note(iid: number, meaning: string, match: (n: Note) => boolean, before = new Map<number, string>(), timeout?: number) {
+  note(iid: number, meaning: string, match: (n: Note) => boolean, before = new Map<number, string>(), timeout?: number, expectFailed = false) {
     return this.wait('#' + iid + ' ' + meaning, async () => (await this.notes(iid)).find(n =>
-      botNote(n) && before.get(n.id) !== n.body && match(n)), timeout);
+      botNote(n) && before.get(n.id) !== n.body && match(n)), timeout, expectFailed);
   }
   async label(iid: number, expected: string | string[], timeout?: number) {
     const labels = (Array.isArray(expected) ? expected : [expected]).map(s => 'detent::' + s);
@@ -98,7 +108,7 @@ export class Driver {
       const states = issue.labels.filter(s => /^detent::(?:planning|coding|idle|failed|waiting-approval|done)$/.test(s));
       assert.deepEqual(states, [matched], 'Conflicting lifecycle labels on #' + iid);
       return issue;
-    }, timeout);
+    }, timeout, labels.includes('detent::failed'));
   }
   async card(iid: number, title: string | RegExp, after = 0) {
     await this.label(iid, 'waiting-approval');
@@ -208,9 +218,15 @@ export class Driver {
   async absent(ns: string) {
     assert.equal(await this.host('kubectl', 'get', 'namespace', ns, '--ignore-not-found', '-o', 'name'), '', ns + ' already exists');
   }
-  async reserveNamespace(ns: string) {
-    await this.absent(ns);
-    this.ctx.cleanup.push(() => this.host('kubectl', 'delete', 'namespace', ns, '--ignore-not-found', '--timeout=75s'));
+  async reserveNamespace(...names: string[]) {
+    const reserved: string[] = [];
+    this.ctx.cleanup.push(async () => {
+      if (reserved.length) await this.host('kubectl', 'delete', 'namespace', ...reserved, '--ignore-not-found', '--timeout=75s');
+    });
+    for (const ns of names) {
+      await this.absent(ns);
+      reserved.push(ns);
+    }
   }
   async topology() {
     const { hub, web, helm } = this.ctx;
@@ -220,7 +236,7 @@ export class Driver {
       pre: { match: ['label:env:pre'], approver_tier: 'standard', owner: 'bot' },
       prod: { match: ['/DEFAULT/prod/app'], approver_tier: 'prod', owner: 'user:e2e-sre' },
     };
-    for (const env of ['dev', 'pre', 'prod']) await this.reserveNamespace(this.ns(env));
+    await this.reserveNamespace(...['dev', 'pre', 'prod'].map(env => this.ns(env)));
     await this.gl.upsertFile(hub, 'capabilities.json', JSON.stringify(caps), 'Set environment owners');
     const path = 'skills/env-topology/SKILL.md';
     await this.gl.upsertFile(hub, path, (await this.gl.getFile(hub, path)) + [

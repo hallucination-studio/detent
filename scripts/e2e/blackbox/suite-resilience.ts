@@ -64,9 +64,9 @@ export async function R2(h: Driver) {
   await h.wait('K3s readiness failure with actual HTTP 404', async () => {
     const events = JSON.parse(await h.host('kubectl', 'get', 'events', '-n', ns, '-o', 'json'));
     return events.items.some((e: { reason: string; message: string }) => e.reason === 'Unhealthy' && /Readiness probe failed:.*404/.test(e.message));
-  });
+  }, undefined, true);
   await h.note(iid, 'reported failed rollout with runtime error', n => /失败|未就绪|未通过|failed/i.test(report(n)) &&
-    /context deadline exceeded|timed out waiting|探针[^\n]*404|readiness probe failed/i.test(report(n)), before);
+    /context deadline exceeded|timed out waiting|探针[^\n]*404|readiness probe failed/i.test(report(n)), before, undefined, true);
   const status = JSON.parse(await h.host('helm', 'status', 'demo-api', '-n', ns, '-o', 'json'));
   assert.equal(status.info.status, 'failed');
   assert.equal((await h.issue(iid)).state, 'opened');
@@ -74,7 +74,7 @@ export async function R2(h: Driver) {
   await h.wait('failed execution finalized on all GitLab notes', async () => {
     assert.equal((await h.issue(iid)).state, 'opened', 'Failed deployment closed prematurely');
     return !(await h.notes(iid)).filter(botNote).some(n => n.body.includes('⏳ 执行中…'));
-  });
+  }, undefined, true);
   await h.say(iid, '请保留现有 HTTP 就绪探针，将请求路径改为服务实际返回 200 的 /etc/hostname。提交新的 MR，审核通过后重新部署并确认服务可用。');
   // A new plan, if requested, is a real human gate before the mandatory second MR.
   await approveRepairIfRequested(h, iid, mr.iid, card.id);
@@ -152,7 +152,7 @@ export async function R4(h: Driver) {
   assert.equal((await h.gl.getFile(api.id, 'service.conf', mr.sha)).trim(), 'port=9092');
   await h.label(iid, 'idle');
   await h.merge(mr);
-  // Allow the first 60s MR check, a 15s watchdog tick and the closing turn.
+  // Include watchdog reconciliation and the closing turn.
   await h.label(iid, 'done', 150000);
   assert.equal((await h.hook(api.id)).merge_requests_events, false);
   assert.ok(!(await h.gl.deliveredEvents(api.id, hook.id)).some(e => e.object_kind === 'merge_request' && e.object_attributes.iid === mr.iid));

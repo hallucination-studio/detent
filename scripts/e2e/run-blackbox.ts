@@ -8,9 +8,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { parseArgs, parseEnv } from 'node:util';
 import { createConnection } from 'mysql2/promise';
-import { liveGitLab } from './live-gitlab.js';
+import { bootstrap as installHub } from '../bootstrap.js';
+import { caseRepositories, liveGitLab, purgeScheduledGroups } from './live-gitlab.js';
 import { gitlabApi } from './gitlab-driver.js';
-import { loadStackState, stackEnvironments, stopCaseJobs, UnconfirmedCaseShutdown, resetTargetNode } from './stack.js';
+import { clusterAccess, loadStackState, stackEnvironments, stopCaseJobs, UnconfirmedCaseShutdown, resetTargetNode } from './stack.js';
 import { buildCaseImage, reserveCasePort, startCasePod } from './case-pod.js';
 import { Driver, fixture, run } from './blackbox/driver.js';
 import { startMcpServer } from './blackbox/mcp-mock-server.js';
@@ -56,6 +57,7 @@ function select() {
 }
 
 class Audit {
+  private readonly diagnostics = { gitlabAccess: 0, planInput: 0, model400: 0, gitlab404: 0 };
   private forms = new Set<string>();
   private locations = new Set<string>();
   private sandboxRoots = new Set<string>(['/tmp/detent-sandboxes']);
@@ -89,11 +91,16 @@ class Audit {
   }
   redact(text: string) { return this.hidePaths(this.hideCredentials(text)); }
   scan(text: string, where: string) {
+    if (text.includes('发言人缺少此 GitLab 资源的访问权限')) this.diagnostics.gitlabAccess++;
+    if (text.includes('请先写好精炼方案')) this.diagnostics.planInput++;
+    if (text.includes('Model HTTP 400')) this.diagnostics.model400++;
+    if (text.includes('[detent:gitlab]') && text.includes('HTTP 404')) this.diagnostics.gitlab404++;
     const safe = this.hideCredentials(text);
     if (safe !== text) this.locations.add(where + ' (credential)');
     this.hidePaths(safe, sample => this.locations.add(where + ' (sandbox path) ' + sample));
   }
-  verify() {
+  verify(caseId: string) {
+    console.log(caseId + ' diagnostic matches ' + JSON.stringify(this.diagnostics));
     if (this.locations.size) throw Error('Leak audit failed at ' + [...this.locations].join(', '));
   }
 }
@@ -185,7 +192,7 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
   const cleanup: Context['cleanup'] = [];
   let pod: Pod | undefined;
   let driver: Driver | undefined;
-  let keepSchema = false;
+  let keepSchema = false, gitlabClosed = false;
   let caseDb: Awaited<ReturnType<typeof createConnection>>;
   const errorText = (e: unknown): string => e instanceof AggregateError ? [e.message, ...e.errors.map(errorText)].join('\n') :
     e instanceof Error ? e.message : String(e);
@@ -211,10 +218,11 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
     const port = reservation.port;
     const publicUrl = gl.detentPublicUrl(port);
     const lifecycle = test.id === 'L1';
+    const repos = caseRepositories(gl, test.id);
     const bootstrapEnv: Record<string, string> = {
       GITLAB_BASE_URL: stack.gitlabUrl, GITLAB_ADMIN_TOKEN: stack.gitlabAdminToken, GITLAB_TOKEN: botToken, GITLAB_WEBHOOK_SECRET: hookSecret,
       DETENT_PUBLIC_URL: publicUrl, DETENT_HUB_PROJECT: gl.hubProjectPath,
-      DETENT_TARGET_PROJECTS: promote ? '' : Object.values(gl.targetProjects).join(','),
+      DETENT_TARGET_PROJECTS: repos.paths.join(','),
     };
     const envFile = join(tmp, '.env');
     const common = { cwd: root, timeout: 240000, signal };
@@ -243,19 +251,14 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
         });
         audit.scan(output.stdout + '\n' + output.stderr, 'container bootstrap');
       } else {
-        const output = await run(process.execPath, ['--import', 'tsx', 'scripts/bootstrap.ts', '--env-out', envFile],
-          { ...common, env: { PATH: process.env.PATH, HOME: tmp, ...bootstrapEnv } });
-        audit.scan(output.stdout + '\n' + output.stderr, 'bootstrap');
+        await installHub(bootstrapEnv, ['--env-out', envFile], {
+          signal: AbortSignal.any([signal, AbortSignal.timeout(240000)]), log: line => audit.scan(line, 'bootstrap'),
+        });
       }
     };
     await bootstrap(true);
     const config = parseEnv(await readFile(envFile, 'utf8'));
-    const paths = gl.targetProjects;
-    const [hubProject, ...targets] = await Promise.all([gl.hubProjectPath,
-      ...(promote ? [] : [paths.web, paths.api, paths.ansible, paths.helm])].map(gl.project));
-    // Promotion cases create their own service. Keep unused Driver slots outside the GitLab project ID range.
-    const unused = { id: 0, path_with_namespace: '' };
-    const [web = unused, api = unused, ansible = unused, helm = unused] = targets;
+    const { hub: hubProject, targets, web, api, ansible, helm } = await repos.load();
     const hub = hubProject.id;
     assert.equal(Number(config.GITLAB_HUB_PROJECT_ID), hub);
     await Promise.all([hubProject, ...targets].map(project => gl.syncProjectMembers(project.id, botId)));
@@ -264,7 +267,7 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
       gitlab: { username: 'e2e-' + name },
     })), groups: { sre: ['e2e-sre'], reviewers: ['e2e-sre'] } };
     await gl.upsertFile(hub, 'users.json', JSON.stringify(users), 'Configure platform approval owners');
-    if (!promote) await gl.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Import service configuration');
+    if (api.id) await gl.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Import service configuration');
     if (['C3', 'R1'].includes(test.id)) await seed(gl, ansible.id, 'ansible-infra');
     if (['C4', 'R2', 'S1'].includes(test.id)) await seed(gl, helm.id, 'helm-charts');
     if (!lifecycle) {
@@ -275,7 +278,7 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
       if (owned) caps.jumpserver.default_account = 'ops';
       await gl.upsertFile(hub, 'capabilities.json', JSON.stringify(caps), 'Connect environment inventory');
       await gl.upsertFile(hub, 'AGENTS.md', (await gl.getFile(hub, 'AGENTS.md')) +
-        '\n主机仅授权 ops 普通账号，/etc/detent-demo 归 ops:ops 管理，无 sudo 权限。pre 和生产发布机共用 K3s 集群。\n', 'Document host permissions and shared cluster');
+        '\n主机仅授权 ops 普通账号，/etc/detent-demo 归 ops:ops 管理，无 sudo 权限。pre 和生产发布机共用 K3s 集群。\n' + clusterAccess + '\n', 'Document host permissions and shared cluster');
     }
     if (['C3', 'R1', 'S3'].includes(test.id)) {
       resetTargetNode();
@@ -305,7 +308,7 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
     if (test.suite === 'autonomy') {
       // GitLab publishes new private projects before inherited access is visible to the members' PATs.
       const actors = test.id === 'AUTO4' ? ['dev', 'sre', 'reporter'] as const : ['dev', 'sre'] as const;
-      await Promise.all([hub, api.id, web.id, ansible.id].flatMap(id => actors.map(actor =>
+      await Promise.all([hub, ...targets.map(p => p.id)].flatMap(id => actors.map(actor =>
         driver!.wait('project ' + id + ' visible to e2e-' + actor, () => gl.projectVisibleTo(id, actor), 60000))));
     }
     const hook = await driver.hook(hub);
@@ -322,7 +325,7 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
   } finally {
     try { await pod?.stop(); }
     catch (error) { keepSchema = true; errors.push('Pod 关闭未确认，保留用例库 ' + stack.mysql.database + ': ' + errorText(error)); }
-    if (driver) {
+    if (driver && test.id !== 'L1') {
       try { await stopCaseJobs(stack); }
       catch (error) { keepSchema = true; errors.push('保留待核对的用例库 ' + stack.mysql.database + ': ' + errorText(error)); }
     }
@@ -339,13 +342,13 @@ async function runCase(test: TestCase, signal: AbortSignal, image: string) {
         await gl.auditNotes(p.id, (body, location) => audit.scan(body, location));
       });
     });
-    await finish('Leak audit', async () => audit.verify());
+    await finish('Leak audit', async () => audit.verify(test.id));
     for (const action of cleanup.reverse()) await finish('Fixture cleanup', action);
-    await finish('GitLab group and credential cleanup', gl.close);
+    await finish('GitLab group and credential cleanup', async () => { await gl.close(); gitlabClosed = true; });
     await finish('Temporary directory cleanup', () => rm(tmp, { recursive: true, force: true }));
   }
   const details = audit.redact(errors.join('\n'));
-  if (keepSchema) throw new UnconfirmedCaseShutdown(details);
+  if (keepSchema || !gitlabClosed) throw new UnconfirmedCaseShutdown(details);
   if (errors.length) throw Error(details);
 }
 
@@ -372,7 +375,11 @@ async function main() {
     const worker = async () => {
       for (const test of queue) {
         if (stop.signal.aborted) return;
-        try { await runCase(test, stop.signal, image); console.log('PASS ' + test.id); }
+        const started = performance.now();
+        try {
+          await runCase(test, stop.signal, image);
+          console.log('PASS ' + test.id + ' (' + ((performance.now() - started) / 1000).toFixed(1) + 's)');
+        }
         catch (e) {
           if (e instanceof UnconfirmedCaseShutdown) stop.abort(e);
           failures.push(test.id);
@@ -385,7 +392,8 @@ async function main() {
   } finally {
     process.off('SIGINT', interrupt);
     process.off('SIGTERM', interrupt);
-    if (built) await run('docker', ['image', 'rm', image], { timeout: 45000 });
+    try { await purgeScheduledGroups(); }
+    finally { if (built) await run('docker', ['image', 'rm', image], { timeout: 45000 }); }
   }
   if (failures.length) throw Error('Failed cases: ' + failures.join(', '));
 }

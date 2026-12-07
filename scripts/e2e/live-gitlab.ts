@@ -13,6 +13,57 @@ const railsRunner = ['compose', '-f', compose, '-p', 'detent-e2e', 'exec', '-T',
   'flock', '-w', '180', '/tmp/detent-e2e-rails.lock', 'gitlab-rails', 'runner'];
 const pendingIdentities = new Map<string, Promise<{ id: number }>>();
 
+const scheduledGroups = new Map<number, { namespace: string; verify: () => Promise<void> }>();
+
+export async function purgeScheduledGroups() {
+  const entries = [...scheduledGroups];
+  if (!entries.length) return;
+  const groups = entries.map(([id, { namespace }]) => ({ id, namespace }));
+  const script = [
+    'groups = JSON.parse(ARGV.fetch(0)).filter_map do |row|',
+    '  g = Group.find_by(id: row.fetch("id")); next unless g',
+    '  ns = row.fetch("namespace")',
+    '  abort "unexpected group" unless g.parent_id.nil? && g.self_deletion_scheduled? &&',
+    '    (g.full_path == ns || g.full_path.start_with?(ns + "-"))',
+    '  g',
+    'end',
+    'groups.each do |g|',
+    '  Groups::DestroyService.new(g, g.deletion_schedule.deleting_user).execute',
+    '  abort "group retained" if Group.exists?(g.id)',
+    'end',
+  ].join('\n');
+  await run('docker', [...railsRunner, script, JSON.stringify(groups)], { timeout: 360000 + 30000 * groups.length });
+  for (const [id, { verify }] of entries) {
+    await verify();
+    scheduledGroups.delete(id);
+  }
+}
+
+type Repo = keyof E2EGitLabDriver['targetProjects'];
+const allRepos: Repo[] = ['web', 'api', 'ansible', 'helm'];
+const caseRepos: Record<string, Repo[]> = {
+  C1: ['api'], C2: ['web', 'api'], C3: ['ansible'], C4: ['web', 'helm'], C5: [],
+  R1: ['ansible'], R2: ['helm'], R3: ['api'], R4: ['api'], R5: ['web', 'api'],
+  S1: allRepos, S3: allRepos, L1: ['web', 'api'], E1: [], E2: ['web'],
+  AUTO1: ['api'], AUTO2: ['web', 'api'], AUTO3: ['ansible'], AUTO4: ['api', 'ansible'], AUTO5: ['api'],
+  P1: [], P2: [], P3: [], P4: [],
+  sop1: ['api'], sop2: [], sop3: ['web', 'api'], sop4: ['ansible'], sop5: ['web'], sop6: [],
+  sop7: ['helm'], sop8: [], sop9: [], sop10: ['web', 'helm'], sop11: ['web', 'helm'],
+  sop12: ['web', 'helm'], sop13: ['web', 'helm'], sop15: [], sop16: ['web'],
+};
+
+export function caseRepositories(gl: E2EGitLabDriver, name: string) {
+  const names = caseRepos[name];
+  assert.ok(names, 'Missing GitLab fixture selection for ' + name);
+  const paths = names.map(key => gl.targetProjects[key]);
+  return { paths, async load() {
+    const [hub, ...targets] = await Promise.all([gl.hubProjectPath, ...paths].map(gl.project));
+    const byPath = new Map(targets.map(p => [p.path_with_namespace, p]));
+    const slot = (key: Repo) => byPath.get(gl.targetProjects[key]) ?? { id: 0, path_with_namespace: '' };
+    return { hub, targets, web: slot('web'), api: slot('api'), helm: slot('helm'), ansible: slot('ansible') };
+  } };
+}
+
 export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver {
   const url = baseUrl.replace(/\/$/, '');
   const api = gitlabApi(url, adminToken);
@@ -58,18 +109,35 @@ export function liveGitLab(baseUrl: string, adminToken: string): E2EGitLabDriver
 
   async function deleteGroup(id: number) {
     const path = '/groups/' + id;
-    await api.request(path, 'DELETE', undefined, adminToken, [404]);
-    // GitLab CE 18.3's REST API only schedules top-level groups for deletion.
-    // Complete the scheduled deletion in the same Compose stack and verify
-    // both the ID and the run-specific namespace before invoking GitLab's service.
-    await run('docker', [...railsRunner,
-      'g = Group.find_by(id: ARGV[0]); exit unless g; ' +
-      'abort "unexpected group" unless g.parent_id.nil? && g.self_deletion_scheduled? && ' +
-      '(g.full_path == ARGV[1] || g.full_path.start_with?(ARGV[1] + "-")); ' +
-      'Groups::DestroyService.new(g, g.deletion_schedule.deleting_user).execute; ' +
-      'abort "group retained" if Group.exists?(ARGV[0])',
-      String(id), namespace], { timeout: 360000 });
-    assert.equal(await api.lookup(path), null, 'GitLab retained the run group after deletion');
+    const owned = await api.lookup<{ id: number; full_path: string; parent_id: number | null }>(path);
+    if (!owned) return;
+    assert.ok(owned.id === id && owned.parent_id === null && owned.full_path === namespace, 'Unexpected case group');
+    const accounts = new Set(['detent-bot', ...Object.keys(tokens).map(actor => 'e2e-' + actor)]);
+    const members = async (resource: string) =>
+      (await api.all<{ id: number; username: string }>(resource)).filter(user => accounts.has(user.username));
+    const remove = async (resource: string, user: number) => {
+      await api.request(resource + '/members/' + user + '?skip_subresources=false', 'DELETE', undefined, adminToken, [404]);
+    };
+    try {
+      // The next case issues fresh tokens for the same accounts. A scheduled group
+      // still has effective members until they are removed or the Rails purge runs.
+      for (const user of await members(path + '/members')) await remove(path, user.id);
+      assert.equal((await members(path + '/members/all')).length, 0, 'Shared account retained access to group ' + id);
+      const projects = await api.all<{ id: number; path_with_namespace: string }>(path + '/projects?with_shared=false&include_subgroups=true');
+      for (const project of projects) {
+        assert.ok(project.path_with_namespace.startsWith(namespace + '/'), 'Unexpected project in case group');
+        const resource = '/projects/' + project.id;
+        const remaining = await members(resource + '/members/all');
+        if (!remaining.length) continue;
+        for (const user of remaining) await remove(resource, user.id);
+        assert.equal((await members(resource + '/members/all')).length, 0, 'Shared account retained access to project ' + project.id);
+      }
+    } finally {
+      await api.request(path, 'DELETE', undefined, adminToken, [404]);
+      scheduledGroups.set(id, { namespace, verify: async () => {
+        assert.equal(await api.lookup(path), null, 'GitLab retained group ' + id + ' after deletion');
+      } });
+    }
   }
 
   async function syncProjectMembers(projectId: number, botId: number) {

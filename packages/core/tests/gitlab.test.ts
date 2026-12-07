@@ -516,3 +516,101 @@ it('projects bounded, redacted overview fields from the project default branch',
   expect(result.rootEntries).toHaveLength(40);
   expect(JSON.stringify(result)).not.toMatch(/credential-value|private field/);
 });
+
+it('reuses short-lived metadata, expires it, invalidates writes, and reads live votes', async () => {
+  let level = 40, revision = 'old';
+  const http = vi.fn(async (url: string | URL | Request) =>
+    Response.json(String(url).includes('/members/') ? { access_level: level } : { id: 2, default_branch: revision }));
+  const client = new GitLabClient(loadConfig({}), http);
+  vi.useFakeTimers();
+  try {
+    await client.getProject(2, 'metadata');
+    await client.getProjectMemberAccess(2, 7);
+    level = 10;
+    revision = 'new';
+    expect(await client.getProjectMemberAccess(2, 7)).toBe(40);
+    expect((await client.getProject(2, 'metadata')).default_branch).toBe('old');
+    expect(http).toHaveBeenCalledTimes(2);
+    expect(await client.hasApprovalPermission(2, 7, 20)).toBe(false);
+    await client.api('POST', '/api/v4/projects/2/issues', { title: 'change' });
+    expect(await client.getProjectMemberAccess(2, 7)).toBe(10);
+    expect((await client.getProject(2, 'metadata')).default_branch).toBe('new');
+    level = 30;
+    vi.setSystemTime(Date.now() + 10001);
+    expect(await client.getProjectMemberAccess(2, 7)).toBe(30);
+  } finally { vi.useRealTimers(); }
+});
+
+it('holds at most five GET slots until their bodies settle and releases canceled waiters', async () => {
+  const bodies: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const http = vi.fn(async () => new Response(new ReadableStream({ start(controller) { bodies.push(controller); } })));
+  const client = new GitLabClient(loadConfig({}), http);
+  const reads = Array.from({ length: 9 }, (_, i) => client.getProject(i + 1));
+  await vi.waitFor(() => expect(bodies).toHaveLength(5));
+  const aborted = new AbortController();
+  const queued = client.getBranch(42, 'main', aborted.signal);
+  aborted.abort(Error('case canceled'));
+  await expect(queued).rejects.toThrow('case canceled');
+  const finish = (c: ReadableStreamDefaultController<Uint8Array>) => { c.enqueue(Buffer.from('{}')); c.close(); };
+  bodies.slice().forEach(finish);
+  await vi.waitFor(() => expect(bodies).toHaveLength(9));
+  bodies.slice(5).forEach(finish);
+  await Promise.all(reads);
+  expect(http).toHaveBeenCalledTimes(9);
+});
+
+it('checks files as one batch per distinct actor, retaining protected path and route validation', async () => {
+  const http = vi.fn(async (url: string | URL | Request) => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/projects/2')) return Response.json({ id: 2, default_branch: 'main' });
+    if (path.includes('/members/all/')) return Response.json({ access_level: 20 });
+    return new Response('data');
+  });
+  const client = new GitLabClient(loadConfig({ GITLAB_HUB_PROJECT_ID: '2' }), http);
+  await client.readRepoFiles(2, 'main', ['a','b','c'], [7,7,8]);
+  expect(http.mock.calls.filter(([url]) => String(url).includes('/members/all/'))).toHaveLength(2);
+  for (const file of ['capabilities.json', 'ci/hooks/config', '.git/config', 'sub/%2F', 'terraform/state/value']) {
+    await expect(client.readRepoFiles(2, 'main', ['a',file], [7])).rejects.toThrow();
+  }
+  await expect(client.readRepoFiles(2, 'main', ['a'], [7,null])).rejects.toThrow();
+  expect(http.mock.calls.filter(([url]) => String(url).includes('/raw?'))).toHaveLength(3);
+});
+
+it('reads configuration presence from paginated tree entries, including a rules directory without a rule file', async () => {
+  let rules = false;
+  const http = vi.fn(async (url: string | URL | Request) => {
+    const u = new URL(String(url)), route = u.pathname;
+    if (route.endsWith('/projects/2')) return Response.json({ id: 2, default_branch: 'main', path_with_namespace: 'test/app' });
+    if (route.endsWith('/user')) return Response.json({ id: 1, username: 'bot' });
+    if (route.includes('/members/all/')) return Response.json({ access_level: 30 });
+    if (route.includes('/projects/1/repository/files/') || route.endsWith('/branches/main')) return new Response(null, { status: 404 });
+    if (route.includes('/repository/files/')) throw Error('Unexpected configuration file fetch');
+    if (route.endsWith('/tree')) {
+      if (u.searchParams.get('path')) return Response.json([{ name: rules ? 'rule.json' : 'README.md', type: 'blob' }]);
+      if (u.searchParams.get('page') === '1') return Response.json(Array(100).fill({ name: 'src', type: 'tree' }), { headers: { 'x-next-page': '2' } });
+      return Response.json([{ name: '.gitlab-ci.yml', type: 'blob' }, { name: '.opencodereview', type: 'tree' }]);
+    }
+    return Response.json([]);
+  });
+  const client = new GitLabClient(loadConfig({ GITLAB_HUB_PROJECT_ID: '1' }), http);
+  await client.initBotIdentity();
+  for (rules of [false, true]) {
+    const view = await client.inspectProject(2, [7]);
+    expect(view).toMatchObject({ hasCI: true, hasOcrRules: rules });
+    expect(view.rootEntries).toHaveLength(40);
+  }
+});
+
+it('does not restore a stale in-flight metadata read after a concurrent write or cache a failed GET', async () => {
+  let done!: (r: Response) => void;
+  const http = vi.fn<typeof fetch>().mockImplementationOnce(() => new Promise(resolve => { done = resolve; }))
+    .mockResolvedValueOnce(Response.json({ id: 1 })).mockResolvedValueOnce(new Response('', { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ id: 2, default_branch: 'new' }));
+  const client = new GitLabClient(loadConfig({}), http);
+  const old = client.getProject(2, 'metadata');
+  await client.api('PUT', '/api/v4/projects/2', { name: 'rename' });
+  done(Response.json({ id: 2, default_branch: 'old' }));
+  await old;
+  await expect(client.getProject(2, 'metadata')).rejects.toThrow('503');
+  expect((await client.getProject(2, 'metadata')).default_branch).toBe('new');
+});

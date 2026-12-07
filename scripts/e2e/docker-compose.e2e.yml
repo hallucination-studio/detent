@@ -36,10 +36,10 @@ services:
         external_url "http://127.0.0.1:${E2E_GITLAB_PORT:-18080}"
         nginx['listen_port'] = 80
         nginx['worker_processes'] = 1
-        puma['worker_processes'] = 0
+        puma['worker_processes'] = 2
         # Concurrent repository writes call back into Rails for Git hooks.
-        puma['max_threads'] = 12
-        sidekiq['concurrency'] = 4
+        puma['max_threads'] = 6
+        sidekiq['concurrency'] = 8
         postgresql['shared_buffers'] = '128MB'
         prometheus_monitoring['enable'] = false
         gitlab_kas['enable'] = false

@@ -48,7 +48,7 @@ function select() {
   }
   const fixedPort = !!(Number(process.env.E2E_POD_PORT) || process.env.E2E_DETENT_PUBLIC_URL);
   const independentSuite = !fixedPort && selected.every(c => c.suite === 'autonomy' || c.suite === 'promotion');
-  const concurrency = Number(values.concurrency ?? (values.suite === 'all' ? 3 : independentSuite ? 2 : 1));
+  const concurrency = Number(values.concurrency ?? (values.suite === 'all' || independentSuite ? 2 : 1));
   assert.ok(Number.isSafeInteger(concurrency) && concurrency > 0, '--concurrency must be a positive integer');
   if (selected.length > 1 && concurrency > 1) {
     assert.ok(!fixedPort, 'Parallel runs require a distinct webhook port per case. Unset E2E_POD_PORT and E2E_DETENT_PUBLIC_URL.');

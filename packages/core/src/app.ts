@@ -16,13 +16,12 @@ import { WatchEngine } from './orchestrator/watch-engine.js';
 import { Watchdog } from './orchestrator/watchdog.js';
 import { normalizeHubValue } from './workflows/hub-frontmatter.js';
 
-export function createDetentApp(config: AppConfig, extensions: DetentExtensions = {}): FastifyInstance {
+export function createDetentApp(config: AppConfig, extensions: DetentExtensions = {}, client = new GitLabClient(config)): FastifyInstance {
   if (!config.gitlabWebhookSecret) throw Error('GITLAB_WEBHOOK_SECRET is required');
   if (config.leaseTtlSeconds < 1) throw Error('Invalid lease duration');
   const { runner } = extensions;
   if (!runner) throw Error('AgentRunner is required');
   const pool = createMySqlPool(config);
-  const client = new GitLabClient(config);
   const repo = new MySqlDetentRepository(pool, config.approvalMode);
   const capabilities = [...(extensions.capabilities ?? [])];
   const watchEngine: WatchEngine = new WatchEngine({ config, repo, gitlab: client,

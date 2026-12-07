@@ -62,7 +62,8 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
       await tracker.updateExecutionResult?.(sessionId, jobId, result.status, result.outputSummary);
     }
   }
-  const api = gitlabClient ?? new GitLabClient(config);
+  const clientForCore = new GitLabClient(config);
+  const api = gitlabClient ?? clientForCore;
   const release: DetentCapabilityPack = deliveryConfig.enableReleaseTools
     ? {
         ...createGitLabReleaseCapability({ gitlab: api, blockFailedPipeline: deliveryConfig.blockFailedPipeline }),
@@ -196,5 +197,5 @@ export function createDeliveryApp(config: AppConfig = loadConfig(), options: Del
       const extra = await extensions.renderStatusExtra?.(session);
       return [rows && formatDeliveryExecutionsStatus(rows), extra?.trim()].filter(Boolean).join('\n\n') || null;
     },
-  });
+  }, clientForCore);
 }

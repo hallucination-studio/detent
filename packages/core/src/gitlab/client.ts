@@ -147,21 +147,74 @@ function redactApiField(key: string, value: unknown) {
   return value;
 }
 
+function apiRoute(path: string, body?: unknown) {
+  const resource = decodeURI(gitlabApiResource(path, body).split('?')[0]).replace(/\.json$/, '');
+  const [, kind, ref, ...encoded] = resource.split('/');
+  // Preserve namespace and file identifiers. Policy checks see the same route segments as GitLab.
+  const parts = encoded.flatMap(part => part.split(/%2f/i));
+  return { resource, kind, ref, parts };
+}
+
+function projectReadLevel(parts: string[], hub: boolean) {
+  const ordinary = !parts.length || /^(issues|merge_requests|repository|milestones|pipelines|jobs|releases|labels)$/.test(parts[0]);
+  let level = ordinary ? 20 : 40;
+  const [endpoint, item, sub] = parts;
+  const basic = ['users', 'events', 'forks', 'badges', 'members'];
+  const developer = ['protected_branches', 'protected_tags', 'environments', 'deployments', 'approvals', 'approval_rules'];
+  const detail = parts.length === 1 || parts.length === 2 && /^\d+$/.test(item);
+  if (basic.includes(endpoint) && (detail || endpoint === 'members' && item === 'all' &&
+      (parts.length === 2 || parts.length === 3 && /^\d+$/.test(sub)))) level = 20;
+  if (developer.includes(endpoint) && (detail || ['protected_branches', 'protected_tags'].includes(endpoint) && parts.length === 2))
+    level = 30;
+  if (parts.some(part => ['hooks', 'integrations', 'services', 'variables', 'access_tokens', 'deploy_tokens', 'deploy_keys',
+    'runners', 'remote_mirrors', 'export'].includes(part))) level = 40;
+  if (endpoint === 'repository' && item === 'files') {
+    const file = parts.slice(2).join('/');
+    if ([file, file + '.json'].some(name => protectedRepositoryPath(name, hub))) level = 40;
+  }
+  return level;
+}
+
 export class GitLabClient {
   private readonly secrets: string[];
   private identity?: GitLabUser;
   private readonly reads = new Map<string, { until: number; result: Promise<unknown> }>();
+  private availableReads = 5;
+  private readonly queue = new Set<() => void>();
   constructor(
     private config: AppConfig,
     private http: typeof fetch = fetch,
   ) { this.secrets = configuredSecrets(config); }
-  private sharedRead<T>(path: string, read: () => Promise<T>): Promise<T> {
+  private async read<T>(path: string, consume: (response: Response) => Promise<T>,
+    options: { signal?: AbortSignal; generic?: boolean; optional?: boolean } = {}) {
+    const timeout = AbortSignal.timeout(30000);
+    const signal = options.signal ? AbortSignal.any([timeout, options.signal]) : timeout;
+    signal.throwIfAborted();
+    if (this.availableReads > 0) this.availableReads--;
+    else await new Promise<void>((resolve, reject) => {
+      const grant = () => { signal.removeEventListener('abort', abort); resolve(); };
+      const abort = () => { this.queue.delete(grant); reject(signal.reason); };
+      this.queue.add(grant);
+      signal.addEventListener('abort', abort, { once: true });
+    });
+    try {
+      signal.throwIfAborted();
+      return await consume(await this.request(path, 'GET', undefined, options.generic, signal, options.optional));
+    } finally {
+      const next = this.queue.values().next().value;
+      if (next) { this.queue.delete(next); next(); }
+      else this.availableReads++;
+    }
+  }
+  private sharedRead<T>(path: string, read: () => Promise<T>, ttl = 0): Promise<T> {
     const existing = this.reads.get(path);
     if (existing && existing.until > Date.now()) return existing.result as Promise<T>;
-    const result = read().finally(() => {
-      if (this.reads.get(path)?.result === result) this.reads.delete(path);
-    });
-    this.reads.set(path, { until: Date.now() + 1000, result });
+    const result = read();
+    const entry = { until: Infinity, result };
+    if (this.reads.size >= 256) this.reads.delete(this.reads.keys().next().value!);
+    this.reads.set(path, entry);
+    const forget = () => { if (this.reads.get(path) === entry) this.reads.delete(path); };
+    result.then(() => { if (ttl) entry.until = Date.now() + ttl; else forget(); }, forget);
     return result;
   }
   private async request(path: string, method = 'GET', body?: unknown, generic = false, signal?: AbortSignal, optional = false) {
@@ -172,11 +225,10 @@ export class GitLabClient {
       redirect: 'error',
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
       body: JSON.stringify(body),
-    }).catch(error => {
+    }).finally(() => { if (method !== 'GET') this.reads.clear(); }).catch(error => {
       signal?.throwIfAborted();
       throw Error(logError('gitlab', error, this.secrets, method + ' ' + path));
     });
-    if (method !== 'GET') this.reads.clear();
     if (optional && response.status === 404) {
       await response.body?.cancel();
       throw new GitLabError(404);
@@ -208,16 +260,14 @@ export class GitLabClient {
     return response;
   }
   private async json<T>(path: string, method = 'GET', body?: object, signal?: AbortSignal): Promise<T> {
+    if (method === 'GET') return this.read(path, response => response.json(), { signal });
     return (await this.request(path, method, body, false, signal)).json();
   }
   private optionalJson<T>(path: string, signal?: AbortSignal) {
-    return onNotFound(this.request(path, 'GET', undefined, false, signal, true).then(response => response.json() as Promise<T>), null);
+    return onNotFound(this.read(path, response => response.json() as Promise<T>, { signal, optional: true }), null);
   }
   async apiScope(method: string, path: string, body: unknown, actors: readonly (number | null)[], executing: boolean, hub: number) {
-    const resource = decodeURI(gitlabApiResource(path, body).split('?')[0]).replace(/\.json$/, '');
-    const [, kind, ref, ...encoded] = resource.split('/');
-    // Preserve namespace and file identifiers. Policy checks see the same route segments as GitLab.
-    const parts = encoded.flatMap(part => part.split(/%2f/i));
+    const { resource, kind, ref, parts } = apiRoute(path, body);
     const ids = actors.filter((id): id is number => id !== null);
     if (!ids.length || ids.length !== actors.length) throw Error('请由已验证身份的项目成员发起 GitLab 请求');
     const write = method !== 'GET';
@@ -226,24 +276,7 @@ export class GitLabClient {
     let permitted: (id: number) => Promise<boolean>;
     if (kind === 'projects' && target) {
       project = /^\d+$/.test(target) ? Number(target) : (await this.getProject(target)).id;
-      const ordinary = !parts.length || /^(issues|merge_requests|repository|milestones|pipelines|jobs|releases|labels)$/.test(parts[0]);
-      let level = ordinary ? 20 : 40;
-      if (!write) {
-        const [endpoint, item, sub] = parts;
-        const basic = ['users', 'events', 'forks', 'badges', 'members'];
-        const developer = ['protected_branches', 'protected_tags', 'environments', 'deployments', 'approvals', 'approval_rules'];
-        const detail = parts.length === 1 || parts.length === 2 && /^\d+$/.test(item);
-        if (basic.includes(endpoint) && (detail || endpoint === 'members' && item === 'all' &&
-            (parts.length === 2 || parts.length === 3 && /^\d+$/.test(sub)))) level = 20;
-        if (developer.includes(endpoint) && (detail || ['protected_branches', 'protected_tags'].includes(endpoint) && parts.length === 2))
-          level = 30;
-        if (parts.some(part => ['hooks', 'integrations', 'services', 'variables', 'access_tokens', 'deploy_tokens', 'deploy_keys',
-          'runners', 'remote_mirrors', 'export'].includes(part))) level = 40;
-        if (endpoint === 'repository' && item === 'files') {
-          const file = parts.slice(2).join('/');
-          if ([file, file + '.json'].some(name => protectedRepositoryPath(name, project === hub))) level = 40;
-        }
-      }
+      let level = projectReadLevel(parts, project === hub);
       if (write) level = executing ? 30 : 20;
       if (write && executing && manualGitLabWrite(method, path, body)) level = 40;
       permitted = id => this.hasApprovalPermission(project!, id, level);
@@ -260,7 +293,7 @@ export class GitLabClient {
       // Global routes have no project ACL. Only a verified GitLab administrator may delegate them.
       permitted = async id => (await this.json<{ is_admin?: boolean }>('/users/' + id)).is_admin === true;
     }
-    if (!(await Promise.all(ids.map(permitted))).every(Boolean)) throw Error('发言人缺少此 GitLab 资源的访问权限');
+    if (!(await Promise.all([...new Set(ids)].map(permitted))).every(Boolean)) throw Error('发言人缺少此 GitLab 资源的访问权限');
     return { project, parts };
   }
   async api(method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE', path: string, body?: unknown) {
@@ -285,7 +318,10 @@ export class GitLabClient {
       body = { ...DETENT_WEBHOOK_EVENTS, ...(typeof push === 'boolean' && { push_events: push }), url: this.config.detentPublicUrl + '/webhooks/gitlab', token: this.config.gitlabWebhookSecret,
         enable_ssl_verification: true };
     }
-    const response = await this.request(resource, method, body, true);
+    if (method === 'GET') return this.read(resource, res => this.apiResult(res, method, resource), { generic: true });
+    return this.apiResult(await this.request(resource, method, body, true), method, resource);
+  }
+  private async apiResult(response: Response, method: string, resource: string) {
     if (!response.body) return null;
     const mime = response.headers.get('content-type')?.split(';')[0].toLowerCase();
     if (mime && !mime.includes('json') && !mime.startsWith('text/')) {
@@ -349,7 +385,7 @@ export class GitLabClient {
   }
   async hasApprovalPermission(project: number, user: number, minAccessLevel = this.config.gitlabMinAccessLevel): Promise<boolean> {
     try {
-      const access = await this.getProjectMemberAccess(project, user);
+      const access = await this.getProjectMemberAccess(project, user, true);
       return access !== null && access >= minAccessLevel;
     } catch (error) {
       if (error instanceof GitLabError && error.status === 403) return false;
@@ -400,25 +436,27 @@ export class GitLabClient {
       remove: Object.values(labels).filter(l => l !== label),
     });
   }
-  getProject(p: string | number) {
+  getProject(p: string | number, usage: 'live' | 'metadata' = 'live') {
     const path = this.project(p);
-    return this.sharedRead(path, () => this.json<Project>(path));
+    // Clone destinations, default-branch guards and path-based authorization use live metadata.
+    return this.sharedRead(usage + ':' + path, () => this.json<Project>(path), usage === 'metadata' ? 5000 : 0);
   }
   private async pages<T>(resource: string, params: Record<string, string> = {}, optional = false) {
     const rows: T[] = [];
     let page = '1';
     while (page) {
       const query = new URLSearchParams({ ...params, per_page: '100', page });
-      const res = await this.request(resource + '?' + query, 'GET', undefined, false, undefined, optional);
-      const batch: T[] = await res.json();
-      rows.push(...batch);
-      page = res.headers.get('x-next-page') ?? '';
+      await this.read(resource + '?' + query, async res => {
+        rows.push(...await res.json() as T[]);
+        page = res.headers.get('x-next-page') ?? '';
+      }, { optional });
     }
     return rows;
   }
-  async getProjectMemberAccess(project: number, user: number) {
+  async getProjectMemberAccess(project: number, user: number, live = false) {
     const path = this.project(project) + '/members/all/' + user;
-    const member = await this.sharedRead(path, () => this.optionalJson<{ access_level: number }>(path));
+    const read = () => this.optionalJson<{ access_level: number }>(path);
+    const member = live ? await read() : await this.sharedRead(path, read, 5000);
     return member?.access_level ?? null;
   }
   async listProjectApprovers(project: number, minAccessLevel: number, limit = 10): Promise<string[]> {
@@ -436,16 +474,44 @@ export class GitLabClient {
     return hooks.map(h => ({ id: h.id, url: h.url, ...Object.fromEntries(Object.entries(h)
       .filter(([key, value]) => key.endsWith('_events') && typeof value === 'boolean')) }));
   }
+  private async inspectTree(id: number, ref: string) {
+    const deadline = AbortSignal.timeout(30000);
+    const root: TreeEntry[] = [];
+    let ci = false, rulesDir = false, ocr = false;
+    // GitLab sorts directories before files. CI and OCR entries can both fall beyond the displayed page.
+    const scan = async (dir: string) => {
+      let page = '1';
+      while (page) {
+        const query = new URLSearchParams({ ref, per_page: '100', page, ...(dir && { path: dir }) });
+        await this.read(this.project(id) + '/repository/tree?' + query, async res => {
+          const entries: TreeEntry[] = await res.json();
+          for (const entry of entries) {
+            if (dir) ocr ||= entry.name === 'rule.json' && entry.type === 'blob';
+            else {
+              if (root.length < 40) root.push(entry);
+              ci ||= entry.name === '.gitlab-ci.yml' && entry.type === 'blob';
+              rulesDir ||= entry.name === '.opencodereview' && entry.type === 'tree';
+            }
+          }
+          page = res.headers.get('x-next-page') ?? '';
+        }, { optional: true, signal: deadline });
+        if (dir ? ocr : ci && rulesDir && root.length === 40) break;
+      }
+    };
+    if (ref) await onNotFound(scan(''), null);
+    if (rulesDir) await onNotFound(scan('.opencodereview'), null);
+    return { root, ci, ocr };
+  }
   async inspectProject(ref: string | number, actors: readonly (number | null)[]) {
-    const project = await this.getProject(ref);
+    const project = await this.getProject(ref, 'metadata');
     const { id, default_branch, path_with_namespace } = project;
     const hub = this.config.gitlabHubProjectId;
     const branch = this.config.gitlabHubDefaultBranch;
     const bot = this.getBotIdentity();
     if (!bot) throw Error('GitLab Bot 身份未就绪');
     if (!actors.length || actors.includes(null)) throw Error('请由已验证身份的项目成员发起盘点');
-    const [levels] = await Promise.all([Promise.all([...new Set(actors)].map(actor => this.getProjectMemberAccess(id, actor!))),
-      this.apiScope('GET', '/api/v4/projects/' + hub + '/repository/files', undefined, actors, false, hub)]);
+    const [levels] = await Promise.all([Promise.all([...new Set(actors)].map(actor => this.getProjectMemberAccess(id, actor!, true))),
+      id === hub ? undefined : this.apiScope('GET', '/api/v4/projects/' + hub + '/repository/files', undefined, actors, false, hub)]);
     if (levels.some(level => (level ?? 0) < Math.max(20, this.config.gitlabMinAccessLevel))) throw Error('发言人缺少目标项目的接入盘点权限');
     const canReadHooks = levels.every(level => (level ?? 0) >= 40);
     const base = this.project(id);
@@ -454,17 +520,16 @@ export class GitLabClient {
       const rows = await this.json<T[]>(base + '/' + route + separator + 'per_page=' + count);
       return rows.slice(0, count);
     };
-    const [access, branches, hooks, ci, ocr, events, conventions, head, tags, releases, pipelines, mrs, root] = await Promise.all([
+    const [access, branches, hooks, events, conventions, head, tags, releases, pipelines, mrs, tree] = await Promise.all([
       this.getProjectMemberAccess(id, bot.id), page<{ name: string; protected: boolean }>('repository/branches', 40),
       canReadHooks ? this.listProjectHooks(id).catch(error => {
         if (error instanceof GitLabError && error.status === 403) return null;
         throw error;
-      }) : null, this.getRepositoryFile(id, '.gitlab-ci.yml', default_branch),
-      this.getRepositoryFile(id, '.opencodereview/rule.json', default_branch),
+      }) : null,
       this.getRepositoryFile(hub, 'skills/triage/SKILL.md', branch), this.getRepositoryFile(hub, 'projects/' + path_with_namespace + '.md', branch),
       default_branch ? this.getBranch(id, default_branch) : null, page<Tag>('repository/tags', 5), page<Release>('releases', 5),
       page<Pipeline>('pipelines', 3), page<MergeRequest>('merge_requests?state=opened', 10),
-      default_branch ? onNotFound(page<TreeEntry>('repository/tree?ref=' + encodeURIComponent(default_branch), 40), []) : [],
+      this.inspectTree(id, default_branch),
     ]);
     const text = (value: string | null | undefined, limit = 200) => typeof value !== 'string' ? undefined :
       redactGitUrl(value, this.secrets).slice(0, limit);
@@ -472,31 +537,36 @@ export class GitLabClient {
       branches: branches.map(b => ({ name: text(b.name), protected: b.protected })),
       hooks: hooks?.filter(h => h.url === this.config.detentPublicUrl + '/webhooks/gitlab').slice(0, 10).map(h => ({
         ...h, url: text(h.url, 512),
-      })) ?? null, hasCI: ci !== null, hasOcrRules: ocr !== null,
+      })) ?? null, hasCI: tree.ci, hasOcrRules: tree.ocr,
       triageInstructions: events === null ? null : text(events, 2000), conventions: conventions === null ? null : text(conventions, 2000),
       head: head ? { sha: text(head.commit.id), title: text(head.commit.title) } : null,
       tags: tags.map(t => ({ name: text(t.name), sha: text(t.commit.id) })),
       releases: releases.map(r => ({ tag: text(r.tag_name), name: text(r.name) })),
       pipelines: pipelines.map(p => ({ id: p.id, status: text(p.status), ref: text(p.ref), sha: text(p.sha) })),
       openMergeRequests: mrs.map(m => ({ iid: m.iid, title: text(m.title), source: text(m.source_branch), target: text(m.target_branch) })),
-      rootEntries: root.map(r => ({ name: text(r.name), type: r.type })) };
+      rootEntries: tree.root.map(r => ({ name: text(r.name), type: r.type })) };
   }
   async readRepoFiles(project: string | number, ref: string | undefined, paths: readonly string[],
     actors: readonly (number | null)[], boundProject?: number, signal?: AbortSignal) {
     if (!paths.length || paths.length > 8 || paths.some(p => !p || p.length > 512 ||
         p.split('/').some(part => !part || part === '..' || part === '.'))) throw Error('须提供 1 至 8 个仓库内相对文件路径');
-    const target = await this.getProject(project);
+    const target = await this.getProject(project, 'metadata');
     if (boundProject !== undefined && target.id !== boundProject) throw Error('晋级工单仅可查询登记的来源仓库');
     const resources = paths.map(p => this.project(target.id) + '/repository/files/' + encodeURIComponent(p));
-    await Promise.all(resources.map(resource => this.apiScope('GET', '/api/v4' + resource, undefined, actors, false, this.config.gitlabHubProjectId)));
+    const level = Math.max(...resources.map(resource =>
+      projectReadLevel(apiRoute('/api/v4' + resource).parts, target.id === this.config.gitlabHubProjectId)));
+    const ids = [...new Set(actors)];
+    if (!ids.length || ids.includes(null)) throw Error('请由已验证身份的项目成员发起 GitLab 请求');
+    if (!(await Promise.all(ids.map(id => this.hasApprovalPermission(target.id, id!, level)))).every(Boolean))
+      throw Error('发言人缺少此 GitLab 资源的访问权限');
     const revision = encodeURIComponent(ref ?? target.default_branch ?? 'HEAD');
     return Promise.all(resources.map(async (resource, index) => {
       const path = redactGitUrl(paths[index], this.secrets);
-      const response = await onNotFound(this.request(resource + '/raw?ref=' + revision, 'GET', undefined, true, signal, true), null);
-      if (!response) return { path, status: 'not_found' };
       // Read one extra byte to distinguish exact-size files. Omit over-limit data before redaction
       // so a secret split at the byte boundary can never be published as a partial credential.
-      const content = await apiResponseText(response, 4097, true);
+      const content = await onNotFound(this.read(resource + '/raw?ref=' + revision, res => apiResponseText(res, 4097, true),
+        { signal, generic: true, optional: true }), null);
+      if (content === null) return { path, status: 'not_found' };
       if (Buffer.byteLength(content) > 4096) return { path, status: 'too_large', truncated: true };
       if (content.includes('\0')) return { path, status: 'binary' };
       const clean = redactGitUrl(content, this.secrets);
@@ -733,7 +803,7 @@ export class GitLabClient {
       }
     }
     return redactGitUrl(
-      await (await this.request(this.project(p) + '/jobs/' + id + '/trace')).text(), this.secrets,
+      await this.read(this.project(p) + '/jobs/' + id + '/trace', res => res.text()), this.secrets,
     ).slice(-16000);
   }
   buildAuthenticatedCloneUrl(httpUrl: string) {

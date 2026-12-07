@@ -184,6 +184,7 @@ packages/notify/
 2. **Hub `notify.json`（加入 `hubGovernancePaths` 写保护，热生效）**：
    - 声明渠道实例（密钥用 `$secret:NAME` 引用服务端 `DETENT_SECRET_*`，绝不落盘明文）、按事件类别路由策略、项目群通配符映射（`projects["apps/*"]`）。
    - 升级已有 Hub 时，删除 `notify.json` 中的 `routes.mr_approval` 和 `mr_policy`。配置采用严格校验，旧字段会使整个文件失效。
+   - 出站配置的读取间隔为五秒，按内容哈希复用解析结果。入站卡片操作实时读取渠道配置与用户绑定。
    - 未配置 Hub `notify.json` 时，若服务端提供 `DINGTALK_CLIENT_ID` / `DINGTALK_CLIENT_SECRET` / `DINGTALK_CARD_TEMPLATE_ID` 等环境变量，自动以默认路由启用。
 3. **智能混合路由与降级**：
    - `approval` / `ask_user`：默认 **机器人私聊（DM）** 直达每位有权审批人/提问对象，支持配置 `cc_groups` 同步群卡；任一人处理后，`notify_deliveries` 驱动全部已发卡片原地刷新为终态。

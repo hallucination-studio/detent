@@ -237,7 +237,11 @@ export class ClaudeCodeRunner implements AgentRunner {
         network: { allowedDomains: [], deniedDomains: ['*'], strictAllowlist: true },
       } : undefined;
       messages = query({
-        prompt: redact(t.prompt),
+        prompt: redact(t.resume || session.resetAt ? t.prompt : [
+          `当前 Hub 工单 #${session.hubIssueIid}。下文是本轮任务。工作区规范和当前角色规程已加载，可以直接使用。`,
+          '从与任务匹配的 skills/<name>/SKILL.md 或已知目标仓入口开始。跳过根目录扫描、规范与角色文件复读，以及对当前工单的回查。',
+          t.prompt,
+        ].join('\n\n')),
         options: {
           hooks: {
             PreToolUse: [{ onFailure: 'block', hooks: [async (input, id, ctx) => {

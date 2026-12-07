@@ -7,6 +7,7 @@ import type { AppConfig } from '../config.js';
 import type { DetentRepository } from '../db/repository.js';
 import type { GitLabClient } from '../gitlab/client.js';
 import { redactGitUrl } from '../gitlab/client.js';
+import { logError } from '../gitlab/redact.js';
 import type { IssueSessionRow, SessionWorktreeRow } from '../types.js';
 import { hubPermissions } from './hub-permissions.js';
 import { projectDirectory } from './contained-path.js';
@@ -132,10 +133,46 @@ export class EphemeralSandbox {
     const auth = new URL(this.gitlab.buildAuthenticatedCloneUrl(url));
     return git(args, cwd, s.agentHome, '', auth, signal ?? this.signal);
   }
-  async clone(s: TurnSandbox, url: string, branch: string, dir: string, signal?: AbortSignal) {
+  private async reference(s: TurnSandbox, project: number, url: string, branch: string, signal?: AbortSignal) {
+    const parent = path.join(await fs.realpath(this.config.ephemeralRoot), '.repo-cache');
+    await fs.mkdir(parent, { mode: 0o700, recursive: true });
+    const info = await fs.lstat(parent);
+    if (!info.isDirectory() || info.uid !== process.getuid?.() || (info.mode & 0o077) !== 0 || await fs.realpath(parent) !== parent)
+      throw Error('Git 对象缓存目录不符合隔离要求');
+    const key = createHash('sha256').update(project + '/' + url).digest('hex');
+    const bare = path.join(parent, key);
+    try { await fs.access(path.join(bare, 'HEAD')); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      const temp = await fs.mkdtemp(path.join(parent, 'init-'));
+      try {
+        await git(['init', '--bare', '.'], temp, s.agentHome, '', undefined, signal);
+        try { await fs.rename(temp, bare); }
+        catch (race) {
+          if (!['EEXIST', 'ENOTEMPTY'].includes((race as NodeJS.ErrnoException).code ?? '')) throw race;
+        }
+      } finally { await fs.rm(temp, { recursive: true, force: true }); }
+    }
+    if (await fs.realpath(bare) !== bare) throw Error('Git 对象缓存路径无效');
+    // Git locks the ref transaction and publishes immutable objects before moving refs.
+    // Concurrent readers can safely borrow them until their clone finishes repacking.
+    const ref = 'refs/heads/' + branch;
+    await this.remote(s, bare, url, ['fetch', '--atomic', '--no-tags', '--no-write-fetch-head', '--no-auto-maintenance',
+      '--', url, '+' + ref + ':' + ref], signal);
+    return bare;
+  }
+  async clone(s: TurnSandbox, url: string, branch: string, dir: string, signal = this.signal, project = 0) {
     await this.local(s, s.workspaceRoot, ['check-ref-format', '--branch', branch]);
+    const remote = new URL(url);
+    if (remote.username || remote.password || remote.search || remote.hash) throw Error('Git 远端地址必须使用无凭证的项目 URL');
+    const reference = await this.reference(s, project, url, branch, signal).catch(() => {
+      signal?.throwIfAborted();
+      logError('git-cache', '对象缓存更新未完成，本轮从源仓检出');
+      return undefined;
+    });
     await this.remote(s, s.workspaceRoot, url, [
       'clone',
+      ...(reference ? ['--reference-if-able', reference, '--dissociate'] : []),
       '--depth=1',
       '--single-branch',
       '--branch',
@@ -179,7 +216,7 @@ export class EphemeralSandbox {
     const dir = await this.projectDir(s, directoryName, false);
     await fs.mkdir(dir); // Never remove an existing directory on a failed clone.
     try {
-      await this.clone(s, url, exists ? branch : base, dir);
+      await this.clone(s, url, exists ? branch : base, dir, this.signal, p.id);
       if (!exists) {
         await this.local(s, dir, ['switch', '-c', branch]);
         await this.local(s, dir, ['update-ref', 'refs/remotes/origin/' + branch, 'HEAD']);
@@ -245,7 +282,7 @@ export class EphemeralSandbox {
     const hub = await this.gitlab.getProject(project);
     if (!hub) throw Error('无法读取 Hub 权限配置');
     const dir = path.join(s.rootDir, 'hub');
-    await this.clone(s, hub.http_url_to_repo, this.config.gitlabHubDefaultBranch, dir);
+    await this.clone(s, hub.http_url_to_repo, this.config.gitlabHubDefaultBranch, dir, this.signal, project);
     const entries = await fs.readdir(dir, { withFileTypes: true });
     const claude = entries.find(entry => entry.name === '.claude');
     if (claude && !claude.isDirectory()) throw Error('Invalid Hub .claude directory');
@@ -276,7 +313,7 @@ export class EphemeralSandbox {
     const target = await this.projectDir(s, t.directoryName, false);
     // A feature branch is local until the first approved push.
     const localOnly = t.uncommittedDiff?.startsWith(localBranchHeader);
-    await this.clone(s, t.repoHttpUrl, localOnly ? t.baseBranch : t.branchName, target);
+    await this.clone(s, t.repoHttpUrl, localOnly ? t.baseBranch : t.branchName, target, this.signal, t.targetProjectId);
     if (localOnly) {
       await this.local(s, target, ['switch', '-c', t.branchName]);
       await this.local(s, target, ['update-ref', 'refs/remotes/origin/' + t.branchName, 'HEAD']);

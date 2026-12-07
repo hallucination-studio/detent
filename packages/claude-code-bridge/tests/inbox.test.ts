@@ -45,7 +45,7 @@ it('delivers busy comments through PostToolUse and starts a final follow-up unde
     expect(run.mock.calls.map(([t]) => t.prompt)).toEqual(['go', '@dev: last ***']);
     expect(owners).toEqual([expect.any(String), owners[0]]);
     expect(await repo.getSession(s.id)).toMatchObject({ status: 'IDLE', lockedByPod: null });
-    expect(await readdir(config.ephemeralRoot)).toEqual([]);
+    expect(await readdir(config.ephemeralRoot)).toEqual(['.repo-cache']);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -87,7 +87,7 @@ it('runs a tool past 30 seconds through the real Claude CLI with one correlated,
       extensionTools, externalMcpServers: [], progress,
     });
     expect(result).toBe('Done.');
-    expect(gitlab.listProjects).toHaveBeenCalledExactlyOnceWith('sample');
+    expect(gitlab.listProjects).toHaveBeenCalledExactlyOnceWith('sample', 25);
     expect(inputs.at(-1)).toContain('matched ***');
     expect(new Set(progress.mock.calls.map(([step]) => step.id))).toEqual(new Set([toolId]));
     expect(JSON.stringify(progress.mock.calls)).not.toContain(secret);
@@ -280,9 +280,11 @@ it.each([
   const root = await mkdtemp(join(tmpdir(), 'detent-native-plan-'));
   onTestFinished(() => rm(root, { recursive: true, force: true }));
   const plan = 'Update the configuration and verify the rollout.';
+  let opening = '';
   let calls = 0;
   const baseUrl = await localModel((messages, system) => {
     if (++calls === 1) {
+      opening = messages;
       const file = (messages + system).match(/\/[^\s"'<>\\]*\/\.agent\/plans\/[^\s"'<>\\]+?\.md/)?.[0];
       if (file) return { type: 'tool_use', id: 'toolu_write', name: 'Write', input: { file_path: file, content: plan } };
       return { type: 'text', text: 'Missing native plan path' };
@@ -301,6 +303,8 @@ it.each([
     resolveTurnProfile: () => ({ enabledNativeTools: tools }),
   } : {});
   await pod.handleUserIntent(1, 42, { type: 'PLAN', username: 'dev', userId: 7, comment: 'Plan the rollout' });
+  expect(opening).toContain('当前 Hub 工单 #42');
+  expect(opening).toContain('Plan the rollout');
   expect(run.mock.calls[0][0].controller.signal.reason).toMatchObject({ submittedPlan: plan });
   expect(await repo.getSession(session.id)).toMatchObject({ status: 'WAITING_PLAN', lockedByPod: null });
   expect(await repo.getLatestPendingApproval(session.id)).toMatchObject({ approvalType: 'PLAN', gitlabNoteId: 7 });

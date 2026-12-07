@@ -216,7 +216,7 @@ it.each([false, true])('binds Coding approval to the discovered remote tool (rep
     expect(notes.join('\n')).toContain('Approved change applied');
     expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE' });
     expect(await repo.getLatestApproval(session.id)).toMatchObject({ status: 'APPROVED', toolName: writeName });
-    expect(await readdir(ephemerals)).toEqual([]);
+    expect(await readdir(ephemerals)).toEqual(['.repo-cache']);
   } finally {
     await app.close();
     await server.close();

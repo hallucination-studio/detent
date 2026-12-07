@@ -60,17 +60,38 @@ async function setup(options: { settings?: object; users?: object[]; store?: Mem
   };
   const hub = createNotifyExtension({ store, adapters: { stream: factory, mail: factory } });
   const pool = createPool({}); // Lazy pool. The injected store does not open a connection.
+  const getRepositoryFile = vi.fn(async (_project: number, path: string) => files[path as keyof typeof files] ?? null);
   const stop = await hub.onReady({ pool, config: loadConfig({ DETENT_SECRET_TEST: 'server-password' }), report: error => { throw error; },
-    gitlab: { getRepositoryFile: async (_project, path) => files[path as keyof typeof files] ?? null },
+    gitlab: { getRepositoryFile },
     dispatchInteraction: async action => {
       actions.push(action);
       return options.dispatch ? options.dispatch(action) : { ok: true, message: '已处理' };
     },
   });
   cleanups.push(async () => { await stop(); await pool.end(); });
-  return { hub, files, store, messages, attempts, faults, actions, inboxes,
+  return { hub, files, store, messages, attempts, faults, actions, inboxes, getRepositoryFile,
     delayReceipt(wait: () => Promise<void>) { beforeReceipt = wait; } };
 }
+
+it('coalesces notification reads, reports a disabled config once, and observes its replacement', async () => {
+  const t = await setup();
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  vi.useFakeTimers();
+  try {
+    t.files['notify.json'] = '{';
+    vi.advanceTimersByTime(5500);
+    await Promise.all([t.hub.onEvent(opened), t.hub.onEvent(opened)]);
+    vi.advanceTimersByTime(5500);
+    await t.hub.onEvent(opened);
+    expect(t.getRepositoryFile.mock.calls.filter(([, file]) => file === 'notify.json')).toHaveLength(3);
+    expect(log.mock.calls.filter(([line]) => String(line).includes('notify-config'))).toHaveLength(1);
+    expect(t.messages.size).toBe(0);
+    t.files['notify.json'] = JSON.stringify(settings);
+    vi.advanceTimersByTime(5500);
+    await t.hub.onEvent(opened);
+    expect(t.messages.size).toBeGreaterThan(0);
+  } finally { vi.useRealTimers(); }
+});
 
 it('honors category and default DM preferences, project groups and notification fan-out', async () => {
   const t = await setup({ users: [

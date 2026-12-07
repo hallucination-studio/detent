@@ -235,7 +235,7 @@ it('governs Issue #88 through inspection, Plan, MR !205, production approval, ex
     'code-delivery', 'SUCCESS', playbook, rows[0].jumpserverJobUrl, approval.id]) expect(notes.at(-1)).toContain(value);
   expect(report).not.toHaveBeenCalled();
   expect(run).toHaveBeenCalledTimes(4);
-  expect(await readdir(config.ephemeralRoot)).toEqual([]);
+  expect(await readdir(config.ephemeralRoot)).toEqual(['.repo-cache']);
 }, 15000);
 
 it('creates one independent Hub Issue per rollout station and rejects skipped or changed releases', async () => {

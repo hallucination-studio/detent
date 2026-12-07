@@ -1,6 +1,6 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import { expect, it, onTestFinished, vi } from 'vitest';
-import { mkdir, mkdtemp, writeFile, readFile, rm, readdir, stat, symlink } from 'node:fs/promises';
+import { mkdir, mkdtemp, writeFile, readFile, rename, rm, readdir, stat, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { tmpdir } from 'node:os';
 import { git, EphemeralSandbox } from '../src/workspace/ephemeral-sandbox.js';
@@ -70,8 +70,26 @@ it('restores two projects and binary, staged and untracked changes in another po
     expect(await git(['branch', '--list', 'feat/42'], path.join(root, '2.git'), root)).toBe('');
     const [t] = await repo.listActiveWorktrees(session.id);
     const dir = await host.projectDir(first, t.directoryName);
-    await writeFile(path.join(dir, 'tracked'), 'modified');
-    await git(['commit', '-am', 'local edit'], dir, first.agentHome);
+    const cache = path.join(host.config.ephemeralRoot, '.repo-cache');
+    expect((await stat(cache)).mode & 0o777).toBe(0o700);
+    await expect(stat(path.join(dir, '.git/objects/info/alternates'))).rejects.toMatchObject({ code: 'ENOENT' });
+    expect(await readFile(path.join(dir, '.git/config'), 'utf8')).not.toContain(cache);
+    const bare = await readdir(cache);
+    expect(bare).toHaveLength(3);
+    for (const name of bare) {
+      const repo = path.join(cache, name);
+      expect(await git(['rev-parse', '--is-bare-repository'], repo, root)).toBe('true\n');
+      expect(await git(['show-ref', '--heads'], repo, root)).toContain('refs/heads/main');
+      expect(await readFile(path.join(repo, 'config'), 'utf8')).not.toMatch(/extraheader|url\s*=/i);
+    }
+    await rename(cache, cache + '-offline');
+    try {
+      expect(await git(['fsck', '--full'], dir, first.agentHome)).toBe('');
+      await writeFile(path.join(dir, 'tracked'), 'modified');
+      expect(await git(['diff'], dir, first.agentHome)).toContain('+modified');
+      await git(['commit', '-am', 'local edit'], dir, first.agentHome);
+      expect(await git(['status', '--porcelain'], dir, first.agentHome)).toBe('');
+    } finally { await rename(cache + '-offline', cache); }
     const binary = Buffer.from([0, 1, 0, 255]);
     await writeFile(path.join(dir, 'binary'), binary);
     const oversized = path.join(dir, 'oversized.bin');
@@ -79,7 +97,7 @@ it('restores two projects and binary, staged and untracked changes in another po
     const original = randomBytes(0x1000000);
     await writeFile(oversized, original);
     await host.checkpointAndDestroySandbox(first, session.id);
-    expect(await readdir(host.config.ephemeralRoot)).toEqual([]);
+    expect(await readdir(host.config.ephemeralRoot)).toEqual(['.repo-cache']);
     expect((await repo.listActiveWorktrees(session.id))[0].uncommittedDiff).toContain('GIT binary patch');
     const podB = new EphemeralSandbox(host.config, repo, gitlab);
     const next = await podB.prepareTurnSandbox(session);
@@ -104,7 +122,7 @@ it('restores two projects and binary, staged and untracked changes in another po
     });
     await podB.checkpointAndDestroySandbox(next, session.id);
     expect((await repo.listActiveWorktrees(session.id))[0].uncommittedDiff).toBeNull();
-    expect(await readdir(host.config.ephemeralRoot)).toEqual([]);
+    expect(await readdir(host.config.ephemeralRoot)).toEqual(['.repo-cache']);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

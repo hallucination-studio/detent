@@ -27,12 +27,14 @@ export class NotifyHub implements DetentInteractionExtension {
   private baseSecrets: string[] = [];
   private secrets: string[] = [];
   private readonly running = new Map<string, { config: NotifyChannelConfig; adapter: NotifyChannelAdapter }>();
+  private cachedConfig?: { hash: string; parsed: ReturnType<typeof parseNotifyConfig>; until: number };
   private refreshQueue = Promise.resolve();
 
   constructor(private readonly options: NotifyOptions = {}) {}
 
   async onReady(ctx: Context) {
     this.ctx = ctx;
+    this.cachedConfig = undefined;
     this.store = this.options.store ?? new MySqlNotifyDeliveryStore(ctx.pool);
     this.baseSecrets = [...configuredSecrets(ctx.config), process.env.DINGTALK_CLIENT_SECRET?.trim() ?? ''].filter(Boolean);
     this.secrets = this.baseSecrets;
@@ -56,10 +58,17 @@ export class NotifyHub implements DetentInteractionExtension {
     };
   }
 
-  private async readConfig() {
+  private async readConfig(fresh = false) {
+    if (!fresh && this.cachedConfig && Date.now() < this.cachedConfig.until) return this.cachedConfig.parsed;
     const { gitlab, config } = this.ctx;
     const raw = await gitlab.getRepositoryFile(config.gitlabHubProjectId, 'notify.json', config.gitlabHubDefaultBranch);
+    const hash = createHash('sha256').update(JSON.stringify(raw)).digest('hex');
+    if (this.cachedConfig?.hash === hash) {
+      this.cachedConfig.until = Date.now() + 5000;
+      return this.cachedConfig.parsed;
+    }
     const parsed = parseNotifyConfig(raw, config.secrets);
+    this.cachedConfig = { hash, parsed, until: Date.now() + 5000 };
     const channelSecrets = Object.values(parsed.channels).flatMap(c => [c.client_secret, c.secret, c.webhook_url])
       .filter((v): v is string => typeof v === 'string' && !!v);
     this.secrets = [...new Set([...this.baseSecrets, ...channelSecrets])].sort((a, b) => b.length - a.length);
@@ -110,7 +119,7 @@ export class NotifyHub implements DetentInteractionExtension {
 
   private async inbound(instance: string, original: NotifyChannelConfig, ids: ExternalActorIds, action?: InboundAction): Promise<ActionAck> {
     try {
-      const [config, users] = await Promise.all([this.readConfig(), this.readUsers()]);
+      const [config, users] = await Promise.all([this.readConfig(true), this.readUsers()]);
       const current = this.running.get(instance);
       if (!current?.adapter.interactive || current.config !== original || !isDeepStrictEqual(original, config.channels[instance])) {
         return { ok: false, message: '此渠道已停用或配置已变更' };

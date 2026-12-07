@@ -111,7 +111,7 @@ it('mounts Hub playbooks without symlinks and protects only root governance path
     await orchestrator.resumeSession(session.id, 'verify', { permissionMode: 'default' });
     expect(gitlab.updateIssueNote.mock.lastCall?.[3]).toContain('verified');
     expect(await repo.getSession(session.id)).toMatchObject({ status: 'IDLE' });
-    expect(await readdir(config.ephemeralRoot)).toEqual([]);
+    expect(await readdir(config.ephemeralRoot)).toEqual(['.repo-cache']);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

@@ -17,6 +17,36 @@ import { loadConfig } from '../src/config.js';
 import { createWebhookApp } from '../src/gitlab/webhook.js';
 
 const actor = { username: 'dev', userId: 7 };
+it('bounds project discovery and merges concurrent reads while observing membership changes', async () => {
+  const http = vi.fn(async (url: string | URL | Request) => {
+    const path = new URL(String(url));
+    if (path.pathname.endsWith('/projects')) return Response.json([{ id: 2 }, { id: 3 }], { headers: { 'x-next-page': path.searchParams.get('page') === '1' ? '2' : '' } });
+    if (path.pathname.includes('/members/')) return Response.json({ access_level: 30 });
+    return Response.json({ id: 2 });
+  });
+  const client = new GitLabClient(loadConfig({}), http);
+  expect(await client.listProjects('', 2)).toHaveLength(2);
+  expect(http.mock.calls).toHaveLength(1);
+  expect(String(http.mock.calls[0][0])).toContain('per_page=2');
+  await Promise.all([client.getProject(2), client.getProject(2)]);
+  await Promise.all([client.getProjectMemberAccess(2, 7), client.getProjectMemberAccess(2, 7)]);
+  expect(http).toHaveBeenCalledTimes(3);
+  http.mockResolvedValueOnce(Response.json({ access_level: 10 }));
+  expect(await client.hasApprovalPermission(2, 7, 20)).toBe(false);
+});
+
+it('keeps expected missing GitLab resources quiet and logs unexpected failures', async () => {
+  const client = new GitLabClient(loadConfig({}), async () => new Response('', { status: 404 }));
+  const logs = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    expect(await client.getRepositoryFile(1, 'optional.md', 'main')).toBeNull();
+    expect(await client.getTag(1, 'optional')).toBeNull();
+    expect(await client.getBranch(1, 'feature')).toBeNull();
+    expect(logs).not.toHaveBeenCalled();
+    await expect(client.getProject(1)).rejects.toThrow('404');
+    expect(logs).toHaveBeenCalledOnce();
+  } finally { logs.mockRestore(); }
+});
 it('checks ordinary project metadata and privileged resources against the current Developer', async () => {
   const client = new GitLabClient(loadConfig({}));
   vi.spyOn(client, 'hasApprovalPermission').mockImplementation(async (_p, _u, level = 30) => level <= 30);

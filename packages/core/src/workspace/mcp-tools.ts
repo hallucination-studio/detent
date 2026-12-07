@@ -54,10 +54,11 @@ export function createWorkspaceTools(
   const tools = [
     defineExtensionTool({
       name: 'detent_list_projects', policy: 'readonly', description: '按仓库名或命名空间查找当前发言人与 Bot 均可读取的 GitLab 项目。',
-      schema: { search: z.string().optional() },
-      async execute({ search }) {
+      schema: { search: z.string().optional(), limit: z.number().int().min(1).max(100).default(25) },
+      async execute({ search, limit = 25 }) {
         const visible = [];
-        const projects = await gitlab.listProjects(search);
+        const candidates = await gitlab.listProjects(search, limit);
+        const projects = [...new Map(candidates.slice(0, limit).map(p => [p.id, p])).values()];
         for (let start = 0; start < projects.length; start += 8) {
           const batch = projects.slice(start, start + 8);
           const allowed = await Promise.all(batch.map(project => host.canReadProject(project.id)));
@@ -68,7 +69,7 @@ export function createWorkspaceTools(
       },
     }),
     defineExtensionTool({
-      name: 'detent_read_hub_issue', policy: 'readonly', description: '读取当前 Hub 中被明确引用的工单正文、状态及近期公开评论。使用工单正文、评论或派单交接中给出的编号。变更须依当前工单授权。',
+      name: 'detent_read_hub_issue', policy: 'readonly', description: '读取同一 Hub 中被明确引用的其他工单的正文、状态及近期公开评论。使用交接或评论给出的上游编号，当前工单的任务已载入会话。变更须依当前工单授权。',
       schema: { issue_iid: z.number().int().positive() },
       async execute({ issue_iid }, ctx) {
         const project = ctx.session.hubProjectId;

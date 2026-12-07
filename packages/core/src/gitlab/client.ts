@@ -150,11 +150,22 @@ function redactApiField(key: string, value: unknown) {
 export class GitLabClient {
   private readonly secrets: string[];
   private identity?: GitLabUser;
+  private readonly reads = new Map<string, { until: number; result: Promise<unknown> }>();
   constructor(
     private config: AppConfig,
     private http: typeof fetch = fetch,
   ) { this.secrets = configuredSecrets(config); }
-  private async request(path: string, method = 'GET', body?: unknown, generic = false, signal?: AbortSignal) {
+  private sharedRead<T>(path: string, read: () => Promise<T>): Promise<T> {
+    const existing = this.reads.get(path);
+    if (existing && existing.until > Date.now()) return existing.result as Promise<T>;
+    const result = read().finally(() => {
+      if (this.reads.get(path)?.result === result) this.reads.delete(path);
+    });
+    this.reads.set(path, { until: Date.now() + 1000, result });
+    return result;
+  }
+  private async request(path: string, method = 'GET', body?: unknown, generic = false, signal?: AbortSignal, optional = false) {
+    if (method !== 'GET') this.reads.clear();
     const response = await this.http(this.config.gitlabBaseUrl.replace(/\/$/, '') + '/api/v4' + path, {
       method,
       headers: { 'PRIVATE-TOKEN': this.config.gitlabToken, 'Content-Type': 'application/json' },
@@ -162,8 +173,14 @@ export class GitLabClient {
       signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30000)]) : AbortSignal.timeout(30000),
       body: JSON.stringify(body),
     }).catch(error => {
+      signal?.throwIfAborted();
       throw Error(logError('gitlab', error, this.secrets, method + ' ' + path));
     });
+    if (method !== 'GET') this.reads.clear();
+    if (optional && response.status === 404) {
+      await response.body?.cancel();
+      throw new GitLabError(404);
+    }
     if (!response.ok) {
       const context = method + ' ' + path + ' HTTP ' + response.status;
       if (generic) {
@@ -192,6 +209,9 @@ export class GitLabClient {
   }
   private async json<T>(path: string, method = 'GET', body?: object, signal?: AbortSignal): Promise<T> {
     return (await this.request(path, method, body, false, signal)).json();
+  }
+  private optionalJson<T>(path: string, signal?: AbortSignal) {
+    return onNotFound(this.request(path, 'GET', undefined, false, signal, true).then(response => response.json() as Promise<T>), null);
   }
   async apiScope(method: string, path: string, body: unknown, actors: readonly (number | null)[], executing: boolean, hub: number) {
     const resource = decodeURI(gitlabApiResource(path, body).split('?')[0]).replace(/\.json$/, '');
@@ -231,7 +251,7 @@ export class GitLabClient {
       const group = target || String((body as { namespace_id: unknown }).namespace_id);
       const level = write || (parts.length > 0 && parts[0] !== 'projects') ? 40 : 20;
       permitted = async id => {
-        const member = await onNotFound(this.json<{ access_level: number }>('/groups/' + encodeURIComponent(group) + '/members/all/' + id), null);
+        const member = await this.optionalJson<{ access_level: number }>('/groups/' + encodeURIComponent(group) + '/members/all/' + id);
         return !!member && member.access_level >= level;
       };
     } else if (resource === '/user' && !write) {
@@ -381,14 +401,15 @@ export class GitLabClient {
     });
   }
   getProject(p: string | number) {
-    return this.json<Project>(this.project(p));
+    const path = this.project(p);
+    return this.sharedRead(path, () => this.json<Project>(path));
   }
-  private async pages<T>(resource: string, params: Record<string, string> = {}) {
+  private async pages<T>(resource: string, params: Record<string, string> = {}, optional = false) {
     const rows: T[] = [];
     let page = '1';
     while (page) {
       const query = new URLSearchParams({ ...params, per_page: '100', page });
-      const res = await this.request(resource + '?' + query);
+      const res = await this.request(resource + '?' + query, 'GET', undefined, false, undefined, optional);
       const batch: T[] = await res.json();
       rows.push(...batch);
       page = res.headers.get('x-next-page') ?? '';
@@ -396,7 +417,8 @@ export class GitLabClient {
     return rows;
   }
   async getProjectMemberAccess(project: number, user: number) {
-    const member = await onNotFound(this.json<{ access_level: number }>(this.project(project) + '/members/all/' + user), null);
+    const path = this.project(project) + '/members/all/' + user;
+    const member = await this.sharedRead(path, () => this.optionalJson<{ access_level: number }>(path));
     return member?.access_level ?? null;
   }
   async listProjectApprovers(project: number, minAccessLevel: number, limit = 10): Promise<string[]> {
@@ -442,19 +464,22 @@ export class GitLabClient {
       hasCI: ci !== null, hasOcrRules: ocr !== null,
       triageInstructions: events, conventions };
   }
-  listProjects(search = '') {
-    return this.pages<Pick<Project, 'id' | 'path_with_namespace' | 'default_branch' | 'web_url'>>('/projects', {
-      membership: 'true', simple: 'true', search_namespaces: 'true', search,
-    });
+  async listProjects(search = '', limit = 25) {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw Error('项目查询 limit 须为 1 至 100 的整数');
+    const query = new URLSearchParams({ membership: 'true', simple: 'true', search_namespaces: 'true', search,
+      page: '1', per_page: String(limit) });
+    const projects = await this.json<Pick<Project, 'id' | 'path_with_namespace' | 'default_branch' | 'web_url'>[]>('/projects?' + query);
+    return projects.slice(0, limit);
   }
   listRepositoryTree(project: number, dirPath: string, ref: string, recursive = false): Promise<TreeEntry[]> {
     return onNotFound(this.pages<TreeEntry>(this.project(project) + '/repository/tree', {
       path: dirPath, ref, ...(recursive && { recursive: 'true' }),
-    }), []);
+    }, true), []);
   }
   async getRepositoryFile(project: number, filePath: string, ref: string) {
     const path = this.project(project) + '/repository/files/' + encodeURIComponent(filePath);
-    const file = await onNotFound(this.json<{ content: string }>(path + '?ref=' + encodeURIComponent(ref)), null);
+    const resource = path + '?ref=' + encodeURIComponent(ref);
+    const file = await this.sharedRead(resource, () => this.optionalJson<{ content: string }>(resource));
     return file && Buffer.from(file.content, 'base64').toString('utf8');
   }
   listTags(project: number, search?: string) {
@@ -463,14 +488,14 @@ export class GitLabClient {
     return this.json<Tag[]>(this.project(project) + '/repository/tags?' + query);
   }
   getTag(project: number, tagName: string) {
-    return onNotFound(this.json<Tag>(this.project(project) + '/repository/tags/' + encodeURIComponent(tagName)), null);
+    return this.optionalJson<Tag>(this.project(project) + '/repository/tags/' + encodeURIComponent(tagName));
   }
   getBranch(project: number, name: string, signal?: AbortSignal) {
-    return onNotFound(this.json<{ protected: boolean; commit: { id: string } }>(this.project(project) + '/repository/branches/' + encodeURIComponent(name), 'GET', undefined, signal), null);
+    return this.optionalJson<{ protected: boolean; commit: { id: string } }>(this.project(project) + '/repository/branches/' + encodeURIComponent(name), signal);
   }
   getCommit(project: number, sha: string) {
     const path = this.project(project) + '/repository/commits/' + encodeURIComponent(sha);
-    return onNotFound(this.json<{ id: string; title: string }>(path), null);
+    return this.optionalJson<{ id: string; title: string }>(path);
   }
   listPipelinesBySha(project: number, sha: string, ref?: string, signal?: AbortSignal) {
     const params = new URLSearchParams({ sha, order_by: 'id', sort: 'desc', ...(ref && { ref }) });
@@ -482,7 +507,7 @@ export class GitLabClient {
     });
   }
   getRelease(project: number, tag: string) {
-    return onNotFound(this.json<Release>(this.project(project) + '/releases/' + encodeURIComponent(tag)), null);
+    return this.optionalJson<Release>(this.project(project) + '/releases/' + encodeURIComponent(tag));
   }
   createRelease(project: number, input: { tag_name: string; name?: string; description?: string }) {
     return this.json<Release>(this.project(project) + '/releases', 'POST', {

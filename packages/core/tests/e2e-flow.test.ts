@@ -186,7 +186,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
     await route.drain();
     const s = (await repo.getSessionByIssue(1, 42))!;
     expect(s.status).toBe('WAITING_PLAN');
-    expect(await readdir(config.ephemeralRoot)).toEqual([]);
+    expect(await readdir(config.ephemeralRoot)).toEqual(['.repo-cache']);
     const plan = (await repo.getLatestPendingApproval(s.id))!;
     expect(plan.toolInput).toEqual({});
     expect(gitlab.notes[plan.gitlabNoteId! - 1]).toContain('方案：修改两个服务。');
@@ -207,7 +207,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
     expect(await repo.getLatestPendingApproval(s.id)).toMatchObject({ approvalType: 'TOOL_USE' });
     expect(gitlab.notes.some(body => body.startsWith('📋 已提交操作审批，请在下方的审批卡中点 👍 放行或 👎 拒绝。\n\n已核对两个仓库。保留本轮依据。\n\n<details><summary>🔍'))).toBe(true);
     expect(runner.run.mock.calls[1][0].prompt).toBe('实施方案已获批准，请按方案开始实施。');
-    expect(await readdir(config.ephemeralRoot)).toEqual([]);
+    expect(await readdir(config.ephemeralRoot)).toEqual(['.repo-cache']);
     await send(note('请调整命令'));
     await route.drain();
     expect(gitlab.notes.at(-1)).toContain('当前正在等待上方审批卡确认');
@@ -217,7 +217,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
     await route.drain();
     expect(await repo.getLatestPendingApproval(s.id)).toMatchObject({ approvalType: 'ASK_USER' });
     expect(gitlab.notes.some(body => body.startsWith('💬 需要你的确认，请查看下方问题并直接回复。\n\n已核对两个仓库。保留本轮依据。\n\n<details><summary>🔍'))).toBe(true);
-    expect(await readdir(config.ephemeralRoot)).toEqual([]);
+    expect(await readdir(config.ephemeralRoot)).toEqual(['.repo-cache']);
     route = pod('C');
     await send(note('main'));
     await route.drain();
@@ -247,7 +247,7 @@ it('auto-allows local development, resumes an extension approval and a user ques
     expect((await repo.findMergeRequestByBranch(3, 'issue/42'))[0].latestPipelineStatus).toBe('failed');
     expect(runner.run.mock.lastCall?.[0].prompt).toContain('failed');
     expect((await repo.getSession(s.id))?.continuationSpeakerId).toBe(actor.id);
-    expect(await readdir(config.ephemeralRoot)).toEqual([]);
+    expect(await readdir(config.ephemeralRoot)).toEqual(['.repo-cache']);
     expect(errors).toEqual([]);
     await app.close();
   } finally {
@@ -399,7 +399,7 @@ it('revises plans, ignores superseded cards, resets transcript context and repor
     expect(gitlab.notes.at(-1)).toBe(reopenNote);
     expect(await repo.getSession(reset.id)).toMatchObject({ status: 'IDLE', agentSessionId: null, lastMessageSeq: 0 });
     expect(runner.run).toHaveBeenCalledTimes(count);
-    expect(await readdir(config.ephemeralRoot)).toEqual([]);
+    expect(await readdir(config.ephemeralRoot)).toEqual(['.repo-cache']);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -653,7 +653,7 @@ it('applies turn profiles and approval hooks across pods and resumes under the e
       expect.objectContaining({ id: session.id, lastMessageSeq: 4, status: 'WAITING_PLAN' }), 'external',
     );
     expect((await repo.getSession(session.id))?.lockedByPod).toBeNull();
-    expect(await readdir(config.ephemeralRoot)).toEqual([]);
+    expect(await readdir(config.ephemeralRoot)).toEqual(['.repo-cache']);
   } finally {
     await rm(root, { recursive: true, force: true });
   }
@@ -664,8 +664,9 @@ it('publishes readonly results directly and includes extension status before app
   try {
     const repo = new InMemoryDetentRepository();
     const gitlab = await mockGitLab(root);
+    const run = vi.fn(async (_turn: TurnInput) => 'Inspection complete');
     const app = new SessionOrchestrator(loadConfig({ EPHEMERAL_ROOT: path.join(root, 'turns') }), repo, gitlab,
-      { run: async () => 'Inspection complete' }, {
+      { run }, {
         resolveTurnProfile: () => ({ readonly: true }),
         renderStatusExtra: async s => 'Review for #' + s.hubIssueIid,
       });
@@ -682,6 +683,8 @@ it('publishes readonly results directly and includes extension status before app
     await dispatchWebhook(app, note('/status'));
     expect(gitlab.notes.at(-1)?.split('\n')[0]).toBe('⏳ **等待外部条件** · 正在监听关联资源，条件达成后自动继续');
     expect(gitlab.notes.at(-1)).toContain('等待评审');
+    await app.resumeSession(s.id, 'Inspect the latest revision.');
+    expect(run.mock.lastCall?.[0].systemPrompt).toMatch(/2!1.*merged.*源分支更新后继续有效/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

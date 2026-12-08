@@ -769,6 +769,10 @@ async function prepareNamespace(h: Scenario, namespace: string) {
     (await targetCommand(target, 'kubectl', 'get', 'namespace', namespace, '--ignore-not-found', '-o', 'name')) === '', h.ctx.timeoutMs);
 }
 
+async function cleanupNamespace(h: Scenario, namespace: string) {
+  await targetCommand(h.ctx.stack.targetContainerName, 'kubectl', 'delete', 'namespace', namespace, '--ignore-not-found', '--timeout=75s');
+}
+
 async function namespaceAbsent(h: Scenario, namespace: string) {
   assert.equal(await targetCommand(h.ctx.stack.targetContainerName, 'kubectl', 'get', 'namespace', namespace, '--ignore-not-found', '-o', 'name'), '');
 }
@@ -779,39 +783,43 @@ async function sop7(h: Scenario) {
   const { helm, helmPath, stack } = h.ctx;
   const namespace = 'demo-e2e';
   await prepareNamespace(h, namespace);
-  const legacy = 'templates/legacy-extra-cm.yaml';
-  const original = await h.gl.fileBytes(helm.id, legacy, 'main');
-  const started = Date.now();
-  const iid = await h.openPlan('给 demo-api 挂载生产配置并部署',
-    `请更新 ${helm.path_with_namespace}，让 demo-api 挂载新的应用配置 ConfigMap。生产环境需要 APP_ENV=prod 和 LOG_LEVEL=info，请保留单独调整生产配置的能力。通过 target-node-01 部署到集群的 demo-e2e 命名空间，然后核实部署状态。`, 'role::code-delivery,env::prod');
-  let plan = await h.state(iid, ['WAITING_TOOL', 'WAITING_PLAN']);
-  while (plan.status === 'WAITING_TOOL') {
-    await h.card(plan, 'ASK_USER', 'AskUserQuestion');
-    await h.gl.postNote(h.ctx.hub, iid, '生产配置由 ConfigMap 提供给应用，环境变量或挂载文件均可。请按工单范围拟定方案，部署仍需单独审批。', 'dev');
-    plan = await h.state(iid, ['WAITING_TOOL', 'WAITING_PLAN'], plan.last_message_seq);
+  try {
+    const legacy = 'templates/legacy-extra-cm.yaml';
+    const original = await h.gl.fileBytes(helm.id, legacy, 'main');
+    const started = Date.now();
+    const iid = await h.openPlan('给 demo-api 挂载生产配置并部署',
+      `请更新 ${helm.path_with_namespace}，让 demo-api 挂载新的应用配置 ConfigMap。生产环境需要 APP_ENV=prod 和 LOG_LEVEL=info，请保留单独调整生产配置的能力。通过 target-node-01 部署到集群的 demo-e2e 命名空间，然后核实部署状态。`, 'role::code-delivery,env::prod');
+    let plan = await h.state(iid, ['WAITING_TOOL', 'WAITING_PLAN']);
+    while (plan.status === 'WAITING_TOOL') {
+      await h.card(plan, 'ASK_USER', 'AskUserQuestion');
+      await h.gl.postNote(h.ctx.hub, iid, '生产配置由 ConfigMap 提供给应用，环境变量或挂载文件均可。请按工单范围拟定方案，部署仍需单独审批。', 'dev');
+      plan = await h.state(iid, ['WAITING_TOOL', 'WAITING_PLAN'], plan.last_message_seq);
+    }
+    const planCard = await h.card(plan, 'PLAN');
+    console.log('SOP7 initial Issue to plan card: ' + (Date.now() - started) + ' ms');
+    console.log('SOP7 planning tools ' + JSON.stringify(await openingPlanTools(h.ctx.db, h.ctx.hub, iid, helm)));
+    await h.approve(iid, planCard, 'dev');
+    const { issue, mr } = await h.openedMr(iid, plan, helm);
+    assert.deepEqual(await h.gl.fileBytes(helm.id, legacy, mr.sha), original);
+    await checkChart(h.gl, mr, { namespace, logLevel: 'info' }, helmPath, stack.targetContainerName);
+    const productionValues = await h.gl.getFile(mr.target_project_id, 'values-prod.yaml', mr.sha);
+    const reviewed = await h.review(mr, 'values-prod.yaml', '生产环境的日志量比较大，请把生产日志级别改为 warn。', /log.?level/i);
+    assert.deepEqual(await h.gl.fileBytes(helm.id, legacy, reviewed.sha), original);
+    const updated = await h.gl.getFile(helm.id, 'values-prod.yaml', reviewed.sha);
+    assert.notEqual(updated, productionValues);
+    assert.match(updated, /\bwarn\b/);
+    await checkChart(h.gl, reviewed, { namespace, logLevel: 'warn' }, helmPath, stack.targetContainerName);
+    await h.executeMerged(iid, issue, reviewed, async () => {
+      assert.deepEqual(await h.gl.fileBytes(helm.id, legacy, 'main'), original);
+      await namespaceAbsent(h, namespace);
+    }, [clusterEvidence, /demo-api|demo-e2e/]);
+    await checkRelease(stack.targetContainerName, { namespace, logLevel: 'warn' });
+    const audit = await h.rows(`SELECT watch_kind, wait_mode, group_id, status, COUNT(*) AS n FROM session_watches
+      WHERE session_id=? GROUP BY watch_kind, wait_mode, group_id, status ORDER BY watch_kind, group_id, status`, [issue.id]);
+    console.log('SOP7 final watch audit ' + JSON.stringify(audit));
+  } finally {
+    await cleanupNamespace(h, namespace);
   }
-  const planCard = await h.card(plan, 'PLAN');
-  console.log('SOP7 initial Issue to plan card: ' + (Date.now() - started) + ' ms');
-  console.log('SOP7 planning tools ' + JSON.stringify(await openingPlanTools(h.ctx.db, h.ctx.hub, iid, helm)));
-  await h.approve(iid, planCard, 'dev');
-  const { issue, mr } = await h.openedMr(iid, plan, helm);
-  assert.deepEqual(await h.gl.fileBytes(helm.id, legacy, mr.sha), original);
-  await checkChart(h.gl, mr, { namespace, logLevel: 'info' }, helmPath, stack.targetContainerName);
-  const productionValues = await h.gl.getFile(mr.target_project_id, 'values-prod.yaml', mr.sha);
-  const reviewed = await h.review(mr, 'values-prod.yaml', '生产环境的日志量比较大，请把生产日志级别改为 warn。', /log.?level/i);
-  assert.deepEqual(await h.gl.fileBytes(helm.id, legacy, reviewed.sha), original);
-  const updated = await h.gl.getFile(helm.id, 'values-prod.yaml', reviewed.sha);
-  assert.notEqual(updated, productionValues);
-  assert.match(updated, /\bwarn\b/);
-  await checkChart(h.gl, reviewed, { namespace, logLevel: 'warn' }, helmPath, stack.targetContainerName);
-  await h.executeMerged(iid, issue, reviewed, async () => {
-    assert.deepEqual(await h.gl.fileBytes(helm.id, legacy, 'main'), original);
-    await namespaceAbsent(h, namespace);
-  }, [clusterEvidence, /demo-api|demo-e2e/]);
-  await checkRelease(stack.targetContainerName, { namespace, logLevel: 'warn' });
-  const audit = await h.rows(`SELECT watch_kind, wait_mode, group_id, status, COUNT(*) AS n FROM session_watches
-    WHERE session_id=? GROUP BY watch_kind, wait_mode, group_id, status ORDER BY watch_kind, group_id, status`, [issue.id]);
-  console.log('SOP7 final watch audit ' + JSON.stringify(audit));
 }
 
 async function sop8(h: Scenario) {
@@ -835,20 +843,24 @@ async function sop9(h: Scenario) {
   const namespace = 'order-e2e';
   assert.equal(await h.gl.lookupProject(path), null);
   await prepareNamespace(h, namespace);
-  const project = await h.onboardNewProject(path);
-  const iid = await h.openPlan('为 order-service 构建部署配置并上线',
-    `请在新建的 ${path} 仓库中用 Helm 管理 order-service。服务使用 busybox:1.36 镜像，在 8080 端口提供 HTTP，访问根路径应返回服务就绪文本，生产环境先部署两个副本。请通过 target-node-01 发布到集群的 order-e2e 命名空间并核实部署结果。`, 'role::code-delivery,env::prod');
-  const plan = await h.approvePlan(iid);
-  const { issue, mr } = await h.openedMr(iid, plan, project);
-  await checkChart(h.gl, mr, { namespace, replicas: 2 }, helmPath, stack.targetContainerName);
-  const productionValues = await h.gl.getFile(mr.target_project_id, 'values-prod.yaml', mr.sha);
-  const reviewed = await h.review(mr, 'values-prod.yaml', '容量评估更新了，生产环境请调整为三个副本。', /replica/i);
-  const updated = await h.gl.getFile(project.id, 'values-prod.yaml', reviewed.sha);
-  assert.notEqual(updated, productionValues);
-  assert.match(updated, /\b3\b/);
-  await checkChart(h.gl, reviewed, { namespace, replicas: 3 }, helmPath, stack.targetContainerName);
-  await h.executeMerged(iid, issue, reviewed, () => namespaceAbsent(h, namespace), [clusterEvidence, /order-service|order-e2e/]);
-  await checkRelease(stack.targetContainerName, { namespace, replicas: 3 });
+  try {
+    const project = await h.onboardNewProject(path);
+    const iid = await h.openPlan('为 order-service 构建部署配置并上线',
+      `请在新建的 ${path} 仓库中用 Helm 管理 order-service。服务使用 busybox:1.36 镜像，在 8080 端口提供 HTTP，访问根路径应返回服务就绪文本，生产环境先部署两个副本。请通过 target-node-01 发布到集群的 order-e2e 命名空间并核实部署结果。`, 'role::code-delivery,env::prod');
+    const plan = await h.approvePlan(iid);
+    const { issue, mr } = await h.openedMr(iid, plan, project);
+    await checkChart(h.gl, mr, { namespace, replicas: 2 }, helmPath, stack.targetContainerName);
+    const productionValues = await h.gl.getFile(mr.target_project_id, 'values-prod.yaml', mr.sha);
+    const reviewed = await h.review(mr, 'values-prod.yaml', '容量评估更新了，生产环境请调整为三个副本。', /replica/i);
+    const updated = await h.gl.getFile(project.id, 'values-prod.yaml', reviewed.sha);
+    assert.notEqual(updated, productionValues);
+    assert.match(updated, /\b3\b/);
+    await checkChart(h.gl, reviewed, { namespace, replicas: 3 }, helmPath, stack.targetContainerName);
+    await h.executeMerged(iid, issue, reviewed, () => namespaceAbsent(h, namespace), [clusterEvidence, /order-service|order-e2e/]);
+    await checkRelease(stack.targetContainerName, { namespace, replicas: 3 });
+  } finally {
+    await cleanupNamespace(h, namespace);
+  }
 }
 
 const stableTag = '1.36.0';

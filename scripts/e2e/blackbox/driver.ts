@@ -11,7 +11,7 @@ export const run = promisify(execFile);
 export const report = (n: Note) => n.body.split(/<details\b/i)[0];
 const decided = /(?:✅ \*\*已批准|❌ \*\*已拒绝|⏹️ \*\*已失效|💬 \*\*已回答)/;
 export const configFile = '/etc/detent-demo/app.conf';
-export const fixture = (name: string) => fileURLToPath(new URL('../fixtures/' + name, import.meta.url));
+export { fixtureDir as fixture } from '../fixtures.js';
 const compose = fileURLToPath(new URL('../docker-compose.e2e.yml', import.meta.url));
 
 export class Driver {

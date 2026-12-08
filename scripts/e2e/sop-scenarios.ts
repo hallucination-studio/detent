@@ -1,4 +1,5 @@
 import { healthCheck, passedHealthCheck, repositoryCheck, seedHealthCheck } from './repository-check.js';
+import { fixtureDir } from './fixtures.js';
 import assert from 'node:assert/strict';
 import { encodeRolloutSourceKey, sourceHash } from '../../packages/core/src/orchestrator/source-key.js';
 import { randomUUID } from 'node:crypto';
@@ -1125,7 +1126,7 @@ async function sop12(h: Scenario) {
   const { stack, hub, helm } = h.ctx;
   const target = stack.targetContainerName;
   const pre = releaseNamespace(hub, 'pre');
-  const fixture = fileURLToPath(new URL('./fixtures/helm-charts', import.meta.url));
+  const fixture = fixtureDir('helm-charts');
   const dir = await targetCommand(target, 'mktemp', '-d');
   try {
     await run('docker', ['cp', fixture + '/.', target + ':' + dir], { timeout: 30000 });

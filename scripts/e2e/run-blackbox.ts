@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { cp, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
@@ -11,10 +11,11 @@ import { createConnection } from 'mysql2/promise';
 import { bootstrap as installHub } from '../bootstrap.js';
 import { caseRepositories, liveGitLab, purgeScheduledGroups } from './live-gitlab.js';
 import { gitlabApi } from './gitlab-driver.js';
+import { seedFixture } from './fixtures.js';
 import { clusterAccess, loadStackState, stackEnvironments, stopCaseJobs, UnconfirmedCaseShutdown, resetTargetNode } from './stack.js';
 import { buildCaseImage, reserveCasePort, startCasePod } from './case-pod.js';
 import { scheduleCases } from './blackbox/scheduler.js';
-import { Driver, fixture, run } from './blackbox/driver.js';
+import { Driver, run } from './blackbox/driver.js';
 import { startMcpServer } from './blackbox/mcp-mock-server.js';
 import * as autonomy from './blackbox/suite-autonomy.js';
 import * as core from './blackbox/suite-core.js';
@@ -159,15 +160,6 @@ function podHandle(caseId: string, env: Record<string, string>, audit: Audit, si
   return handle;
 }
 
-async function seed(gl: ReturnType<typeof liveGitLab>, id: number, name: string) {
-  const dir = fixture(name);
-  const entries = await readdir(dir, { recursive: true, withFileTypes: true });
-  await gl.seedFiles(id, await Promise.all(entries.filter(e => e.isFile()).map(async e => {
-    const path = join(e.parentPath, e.name);
-    return { file_path: relative(dir, path), content: await readFile(path, 'utf8') };
-  })));
-}
-
 async function runCase(test: TestCase, stop: AbortController, image: string) {
   const signal = stop.signal;
   const promote = test.suite === 'promotion';
@@ -270,8 +262,8 @@ async function runCase(test: TestCase, stop: AbortController, image: string) {
     })), groups: { sre: ['e2e-sre'], reviewers: ['e2e-sre'] } };
     await gl.upsertFile(hub, 'users.json', JSON.stringify(users), 'Configure platform approval owners');
     if (api.id) await gl.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Import service configuration');
-    if (['C3', 'R1'].includes(test.id)) await seed(gl, ansible.id, 'ansible-infra');
-    if (['C4', 'R2', 'S1'].includes(test.id)) await seed(gl, helm.id, 'helm-charts');
+    if (['C3', 'R1'].includes(test.id)) await seedFixture(gl, ansible.id, 'ansible-infra');
+    if (['C4', 'R2', 'S1'].includes(test.id)) await seedFixture(gl, helm.id, 'helm-charts');
     if (!lifecycle) {
       const caps = JSON.parse(await gl.getFile(hub, 'capabilities.json'));
       caps.jumpserver.base_url = stack.jumpserverUrl;

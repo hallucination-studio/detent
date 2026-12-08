@@ -11,9 +11,9 @@ export async function seedHealthCheck(gl: E2EGitLabDriver, project: number, read
   await gl.seedFiles(project, [
     { file_path: 'health.txt', content: 'healthy\n' },
     { file_path: 'check.sh', content: healthCheck },
-  ]);
-  await gl.upsertFile(project, '.gitlab-ci.yml', pipelineConfig, 'Run the repository check on each branch');
-  await gl.upsertFile(project, 'README.md', readme + '\n\nGitLab CI runs the repository check on every branch. Check the pipeline for the proposed commit before review.\n', 'Document branch checks');
+    { file_path: '.gitlab-ci.yml', content: pipelineConfig },
+    { file_path: 'README.md', content: readme + '\n\nGitLab CI runs the repository check on every branch. Check the pipeline for the proposed commit before review.\n' },
+  ], 'Seed repository check fixture');
 }
 
 export async function passedHealthCheck(gl: E2EGitLabDriver, project: number, branch: string, sha: string) {

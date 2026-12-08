@@ -1,6 +1,7 @@
 import { DETENT_WEBHOOK_EVENTS } from '../../packages/core/src/gitlab/webhook.js';
 import { waitForGitLab } from '../bootstrap.js';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { Actor } from './blackbox/types.js';
 
@@ -22,6 +23,24 @@ type MR = {
 };
 type Discussion = { id: string; notes: Note[] };
 type Project = { id: number; path_with_namespace: string };
+
+function gitBlobSha(content: string): string {
+  return createHash('sha1').update('blob ' + Buffer.byteLength(content, 'utf8') + '\0').update(content).digest('hex');
+}
+
+function seedPath(path: string): string {
+  const normalized = path.replaceAll('\\', '/');
+  if (normalized.split('/').some(part => !part || part === '.' || part === '..' || part === '.git'))
+    throw Error('Invalid fixture path: ' + path);
+  return normalized;
+}
+
+function ancestors(path: string): string[] {
+  const directories: string[] = [];
+  for (let slash = path.indexOf('/'); slash !== -1; slash = path.indexOf('/', slash + 1))
+    directories.push(path.slice(0, slash));
+  return directories;
+}
 
 export function gitlabApi(baseUrl: string, defaultToken: string) {
   async function request(path: string, method = 'GET', body?: object, token = defaultToken, allow: number[] = []) {
@@ -62,9 +81,16 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
     return Buffer.from(data.content, 'base64');
   }
   const branchPath = (id: number, branch: string) => project(id) + '/repository/branches/' + encodeURIComponent(branch);
-  async function ready(path: string, actor?: Actor, method = 'GET', body?: object) {
+  async function readyResponse(path: string, actor?: Actor, method = 'GET', body?: object) {
     const result = await waitForGitLab(() => api.request(path, method, body, actor && tokens[actor], [404]));
-    if (!result.ok) throw Error(method + ' ' + path + ' returned HTTP ' + result.status);
+    if (!result.ok) {
+      await result.body?.cancel();
+      throw Error(method + ' ' + path + ' returned HTTP ' + result.status);
+    }
+    return result;
+  }
+  async function ready(path: string, actor?: Actor, method = 'GET', body?: object) {
+    const result = await readyResponse(path, actor, method, body);
     await result.body?.cancel();
   }
   async function optionalFile(id: number, path: string) {
@@ -148,10 +174,52 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
       return api.all<{ path: string; type: string; mode: string; id: string }>(
         project(id) + '/repository/tree?recursive=true&ref=' + encodeURIComponent(ref));
     },
-    async seedFiles(id: number, files: { file_path: string; content: string }[]) {
-      await api.request(project(id) + '/repository/commits', 'POST', {
-        branch: 'main', commit_message: 'Import existing service configuration',
-        actions: files.map(file => ({ action: 'create', ...file })),
+    async seedFiles(id: number, files: readonly { file_path: string; content: string }[],
+      commitMessage = 'Import existing service configuration') {
+      if (!files.length) return;
+      const contents = new Map<string, string>();
+      for (const file of files) {
+        const path = seedPath(file.file_path);
+        if (contents.has(path)) throw Error('Duplicate fixture path: ' + path);
+        contents.set(path, file.content);
+      }
+      const paths = [...contents.keys()].sort();
+      for (const path of paths) {
+        const parent = ancestors(path).find(dir => contents.has(dir));
+        if (parent) throw Error('Fixture file ' + parent + ' is a parent of ' + path);
+      }
+
+      const branch = await readyResponse(branchPath(id, 'main'));
+      const { commit } = await branch.json() as { commit?: { id?: string } };
+      const head = commit?.id;
+      assert.ok(head, 'Missing commit ID for main in project ' + id);
+      const existingBlobs = new Map<string, string>();
+      const existingDirs = new Set<string>();
+      let page = '1';
+      while (page) {
+        const query = new URLSearchParams({ ref: head, recursive: 'true', per_page: '100', page });
+        const response = await readyResponse(project(id) + '/repository/tree?' + query);
+        const entries = await response.json() as { type: string; path: string; id: string }[];
+        for (const entry of entries) {
+          if (entry.type === 'blob') existingBlobs.set(entry.path, entry.id);
+          if (entry.type === 'tree') existingDirs.add(entry.path);
+          for (const dir of ancestors(entry.path)) existingDirs.add(dir);
+        }
+        page = response.headers.get('x-next-page') ?? '';
+      }
+
+      const actions: CommitAction[] = [];
+      for (const file_path of paths) {
+        if (existingDirs.has(file_path)) throw Error('Fixture file would overwrite directory: ' + file_path);
+        const parent = ancestors(file_path).find(dir => existingBlobs.has(dir));
+        if (parent) throw Error('Fixture path ' + file_path + ' is under existing file ' + parent);
+        const content = contents.get(file_path)!;
+        const blob = existingBlobs.get(file_path);
+        if (blob === undefined) actions.push({ action: 'create', file_path, content });
+        else if (blob !== gitBlobSha(content)) actions.push({ action: 'update', file_path, content });
+      }
+      if (actions.length) await ready(project(id) + '/repository/commits', undefined, 'POST', {
+        branch: 'main', commit_message: commitMessage, actions,
       });
     },
     async upsertFile(id: number, path: string, content: string, message: string,

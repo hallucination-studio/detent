@@ -2,9 +2,9 @@ import { buildCaseImage, reserveCasePort, startCasePod } from './case-pod.js';
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -13,6 +13,7 @@ import { redactGitUrl } from '../../packages/core/src/gitlab/redact.js';
 import { createPool, createConnection, type Pool, type RowDataPacket } from 'mysql2/promise';
 import { bootstrap } from '../bootstrap.js';
 import { caseRepositories, liveGitLab, purgeScheduledGroups } from './live-gitlab.js';
+import { seedFixture } from './fixtures.js';
 import { Scenario, runScenario, sopNames, withReleaseTopology, type SopName } from './sop-scenarios.js';
 import { seedReleasePipeline } from './scenario-checks.js';
 import { clusterAccess, loadStackState, stackEnvironments, stopCaseJobs, UnconfirmedCaseShutdown, type RealE2EStackState } from './stack.js';
@@ -149,16 +150,6 @@ function message(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function seedRepository(gitlab: ReturnType<typeof liveGitLab>, id: number, fixture: string) {
-  const dir = join(root, 'scripts/e2e/fixtures', fixture);
-  const entries = await readdir(dir, { withFileTypes: true, recursive: true });
-  const files = await Promise.all(entries.filter(entry => entry.isFile()).map(async entry => {
-    const path = join(entry.parentPath, entry.name);
-    return { file_path: relative(dir, path), content: await readFile(path, 'utf8') };
-  }));
-  await gitlab.seedFiles(id, files);
-}
-
 async function runIsolated(name: SopName, signal: AbortSignal, image: string) {
   const selected: SopName[] = name === 'sop11' ? ['sop10','sop11'] : [name];
   const models = await modelConfig();
@@ -233,8 +224,8 @@ async function runIsolated(name: SopName, signal: AbortSignal, image: string) {
     }, null, 2) + '\n', 'Seed E2E approval identities');
     if (api.id) await gitlab.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Seed service port configuration');
     await Promise.all([
-      ansible.id && seedRepository(gitlab, ansible.id, 'ansible-infra'),
-      helm.id && seedRepository(gitlab, helm.id, 'helm-charts'),
+      ansible.id && seedFixture(gitlab, ansible.id, 'ansible-infra'),
+      helm.id && seedFixture(gitlab, helm.id, 'helm-charts'),
     ]);
     const capabilities = JSON.parse(await gitlab.getFile(hub.id, 'capabilities.json'));
     capabilities.jumpserver.base_url = stack.jumpserverUrl;

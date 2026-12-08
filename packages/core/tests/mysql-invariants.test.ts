@@ -97,7 +97,7 @@ describe.runIf(process.env.DETENT_TEST_MYSQL === '1')('MySQL 8 session recovery'
     const target = { sessionId: id, groupId: null, waitMode: 'any' as const, watchKind: 'merge_request' as const,
       targetProjectId: project, resourceIid: 1, refName: null, targetStates: ['merged', 'closed'], reason: 'After review',
       nextCheckAt: new Date(), expiresAt: new Date(Date.now() + 60000) };
-    const [[first], [second]] = await Promise.all([writer.createSessionWatches([target]),
+    const [{ rows: [first] }, { rows: [second] }] = await Promise.all([writer.createSessionWatches([target]),
       successor.createSessionWatches([{ ...target, waitMode: 'all', targetStates: ['close', 'merge'] }])]);
     expect(first.id).toBe(second.id);
     expect(await writer.listSessionWatches(id, true)).toHaveLength(1);
@@ -114,6 +114,17 @@ describe.runIf(process.env.DETENT_TEST_MYSQL === '1')('MySQL 8 session recovery'
     await writer.appendIncrementalMessages(id, [message], 'watch-consumer', claims.map(c => c.id));
     expect((await scenario.mrWatch(issue, mr, 'RESOLVED')).id).toBe(first.id);
     await writer.releaseSessionLease(id, 'watch-consumer');
+  });
+
+  it('rolls back supersession if MySQL rejects the replacement insert', async () => {
+    const { id } = await writer.getOrCreateSession(project, 20, 'Rejected replacement');
+    const target = { sessionId: id, groupId: null, waitMode: 'any' as const, watchKind: 'merge_request' as const,
+      targetProjectId: project, resourceIid: 1, refName: null, targetStates: ['merged', 'closed'], reason: 'After review',
+      nextCheckAt: null, expiresAt: null };
+    const { rows } = await writer.createSessionWatches([target]);
+    await expect(successor.createSessionWatches([{ ...target, targetStates: ['merged'], reason: 'x'.repeat(513) }]))
+      .rejects.toMatchObject({ code: 'ER_DATA_TOO_LONG' });
+    expect(await writer.listSessionWatches(id)).toEqual(rows);
   });
 
   it('retains a committed webhook across worker death and fences the first consumer after takeover', async () => {

@@ -684,7 +684,7 @@ it('publishes readonly results directly and includes extension status before app
     expect(gitlab.notes.at(-1)?.split('\n')[0]).toBe('⏳ **等待外部条件** · 正在监听关联资源，条件达成后自动继续');
     expect(gitlab.notes.at(-1)).toContain('等待评审');
     await app.resumeSession(s.id, 'Inspect the latest revision.');
-    expect(run.mock.lastCall?.[0].systemPrompt).toMatch(/2!1.*merged.*源分支更新后继续有效/);
+    expect(run.mock.lastCall?.[0].systemPrompt).toMatch(/2!1.*merged.*单条.*等待评审/);
   } finally {
     await rm(root, { recursive: true, force: true });
   }

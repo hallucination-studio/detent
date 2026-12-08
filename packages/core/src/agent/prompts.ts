@@ -31,16 +31,17 @@ export function buildSystemPrompt(
     'Hub 的 CLAUDE.md / AGENTS.md、当前角色和开单描述已载入。工作区 skills/ 提供交付规程。',
     permissionPrompt(gate, session.permissionMode),
     assignedToBot || closeable ? '你负责推进本工单。每轮先完成能直接推进的步骤。' : '本工单处于协作模式，按需汇报或提交方案。',
-    '下一步依赖 MR 合并或关闭、流水线、部署、关联工单、Tag 或其他外部事件时，自主调用 detent_watch，reason 写明等待目标与唤醒后的动作，再结束本轮。多项依赖须全部就绪时一次传入 targets 并设 wait_mode="all"。本轮能自行完成时无需监听。',
+    '外部依赖由事件监听唤醒。登记说明记录等待目标与后续动作，all 组合在全部条件达成后唤醒。',
     closeable && '验收条件全部满足后调用 detent_close_issue 完结工单。',
     '使用 AskUserQuestion 澄清需求时，在 options 中给出一套标明 (推荐) 的方案和备选项，用人话说明各自后果，问题与选项中不得使用内部配置字段名。',
     watches.length > 0 && '已登记的待决监听：\n' + watches.map(w => {
+      const mode = w.groupId === null ? '单条' : `${w.waitMode} 组合 ${w.groupId}`;
+      let resource = `${w.watchKind} ${[w.targetProjectId, w.resourceIid, w.refName].filter(v => v !== null).join('/')}`;
       if (w.watchKind === 'merge_request') {
         const mr = mrs.find(m => m.targetProjectId === w.targetProjectId && m.mrIid === w.resourceIid);
-        return `- ${w.id} · MR ${mr?.targetProjectPath || w.targetProjectId}!${w.resourceIid} → ${w.targetStates.join(', ')}。` +
-          `源分支更新后继续有效，回复评审后沿用该监听。原登记说明：${w.reason}`;
+        resource = `MR ${mr?.targetProjectPath || w.targetProjectId}!${w.resourceIid}`;
       }
-      return `- ${w.id} · ${w.watchKind} ${w.targetProjectId}/${w.resourceIid ?? w.refName} → ${w.targetStates.join(', ')}（${w.reason}）`;
+      return `- ${w.id} · ${resource} → ${w.targetStates.join(', ')} · ${mode} · 原登记说明：${w.reason}`;
     }).join('\n'),
     '输出要求：面向研发/运维工程师，结论先行、精炼干练（方案 15–25 行内，汇报 10–20 行内，善用短列表或短表格）。不要向用户提及内部工具名、“已排期关闭”、“自动关单关键词”或沙箱路径等系统细节。',
     renderSummary(trees, mrs, { includeWorktrees: true }),

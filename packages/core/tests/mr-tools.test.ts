@@ -157,12 +157,12 @@ it.each(['success', 'running', 'failed'])('handles a current-SHA pipeline reachi
   api.mergeMergeRequest.mockResolvedValue({ state: 'merged', merge_commit_sha: 'green' });
   const host = new EphemeralSandbox(config, repo, api);
   const merge = createMrTools(host, undefined, session.id, async () => ({ ok: true }))[0];
-  const registerWatches = vi.fn().mockResolvedValue({ watching: true });
+  const registerWatches = vi.fn().mockResolvedValue({ watching: true, supersededCount: 1, activeWatchCount: 2 });
   const ctx = { session, repo, workspaceRoot: '', permissionMode: session.permissionMode, watchEngine: { registerWatches } };
   const call = merge.execute({ project: 2, mr_iid: mr.iid, source_branch: mr.source_branch, target_branch: mr.target_branch, environment: 'dev' }, ctx);
   if (status === 'failed') await expect(call).rejects.toThrow('failed');
   else expect(await call).toMatchObject(status === 'success' ? { merged: true, mergeCommitSha: 'green' }
-    : { merged: false, pendingPipelineId: mr.head_pipeline.id, status: 'running', watching: true, asyncCallback: true });
+    : { merged: false, pendingPipelineId: mr.head_pipeline.id, status: 'running', watching: true, asyncCallback: true, supersededCount: 1, activeWatchCount: 2 });
   expect(api.mergeMergeRequest).toHaveBeenCalledTimes(status === 'success' ? 1 : 0);
   if (status === 'running') expect(registerWatches).toHaveBeenCalledWith(ctx, expect.objectContaining({ project: 2, iid: mr.head_pipeline.id, kind: 'pipeline' }));
 }, 15000);

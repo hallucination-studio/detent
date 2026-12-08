@@ -83,7 +83,7 @@ async function verifyAndMergeMr(host: EphemeralSandbox, row: SessionMergeRequest
       const watch = await ctx.watchEngine.registerWatches(ctx, { kind: 'pipeline', project: pipelineProject,
         iid: pending.id, reason: '等待配置 MR 当前提交的流水线完成后继续合并与部署。' });
       if (!watch.alreadySatisfied) return { merged: false, pendingPipelineId: pending.id, status: pending.status,
-        watching: !!watch.watching, asyncCallback: true, nextAction: watch.nextAction };
+        ...watch, asyncCallback: true };
       if (await pendingPipeline(await readMr(signal), true, signal)) throw new ToolDenied('等待当前 SHA 的 MR 流水线成功');
     }
   }

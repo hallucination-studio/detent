@@ -1,9 +1,13 @@
-import { afterEach, expect, it, vi } from 'vitest';
+import { randomInt } from 'node:crypto';
+import type { Pool } from 'mysql2/promise';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { loadConfig } from '../src/config.js';
+import { createMySqlPool, initMySqlSchema } from '../src/db/mysql.js';
+import { MySqlDetentRepository, type DetentRepository } from '../src/db/repository.js';
 import { GitLabClient, GitLabError } from '../src/gitlab/client.js';
 import { createWatchTools, WatchEngine } from '../src/orchestrator/watch-engine.js';
 import { Watchdog } from '../src/orchestrator/watchdog.js';
-import type { NormalizedGitLabEvent } from '../src/types.js';
+import type { IssueSessionRow, NormalizedGitLabEvent } from '../src/types.js';
 import { InMemoryDetentRepository } from './memory-repository.js';
 
 const project = 42;
@@ -16,7 +20,7 @@ const mr = { iid: 1, source_project_id: project, target_project_id: project, sou
 const issueTarget = (iid: number) => ({ kind: 'issue' as const, project, iid });
 const mrTarget = { kind: 'merge_request' as const, project, iid: 1 };
 
-async function setup(publicUrl?: string) {
+function watchContext(repo: DetentRepository, session: IssueSessionRow, publicUrl?: string) {
   const config = loadConfig({ DETENT_PUBLIC_URL: publicUrl });
   const gitlab = new GitLabClient(config, async () => { throw Error('Unexpected GitLab request'); });
   vi.spyOn(gitlab, 'getProject').mockResolvedValue({ id: project, path_with_namespace: 'org/repo',
@@ -25,12 +29,16 @@ async function setup(publicUrl?: string) {
   vi.spyOn(gitlab, 'getMergeRequest').mockResolvedValue(mr);
   vi.spyOn(gitlab, 'listProjectHooks').mockResolvedValue([hook]);
   vi.spyOn(gitlab, 'createIssueNote').mockResolvedValue({ id: 123 });
-  const repo = new InMemoryDetentRepository();
-  const session = await repo.getOrCreateSession(7, 9, 'Monitor external release');
   const ctx = { session, repo, permissionMode: session.permissionMode, workspaceRoot: '/tmp' };
   const wakeQueuedIssue = vi.fn(async () => {});
   const engine = new WatchEngine({ gitlab, repo, config, wakeQueuedIssue });
   return { engine, gitlab, config, repo, session, ctx, wakeQueuedIssue };
+}
+
+async function setup(publicUrl?: string) {
+  const repo = new InMemoryDetentRepository();
+  const session = await repo.getOrCreateSession(7, 9, 'Monitor external release');
+  return { ...watchContext(repo, session, publicUrl), repo };
 }
 
 function event(kind: string, patch: Partial<NormalizedGitLabEvent> = {}): NormalizedGitLabEvent {
@@ -57,7 +65,7 @@ it('settles MR action-name watches from both merge webhooks and already-closed M
   await engine.handleNormalizedEvent(event('merge_request', { action: 'merge', mr: { iid: 1, assignees: [] } }));
   expect(await repo.drainSessionInbox(ctx.session.id)).toHaveLength(1);
   vi.mocked(gitlab.getMergeRequest).mockResolvedValue({ ...mr, state: 'closed' });
-  expect(await engine.registerWatches(ctx, request)).toEqual({ alreadySatisfied: true, results: ['42!1 · closed'] });
+  expect(await engine.registerWatches(ctx, request)).toEqual({ alreadySatisfied: true, supersededCount: 0, activeWatchCount: 0, results: ['42!1 · closed'] });
 });
 
 it('rejects unreachable pipeline states before persisting a watch group', async () => {
@@ -75,7 +83,7 @@ it('returns a pre-satisfied target immediately through the readonly tool', async
   vi.mocked(gitlab.getIssue).mockResolvedValue({ ...issue, state: 'closed' });
   const [watch, unwatch] = createWatchTools(engine);
   expect([watch, unwatch].map(t => [t.name, t.policy])).toEqual([['detent_watch', 'readonly'], ['detent_unwatch', 'readonly']]);
-  expect(await watch.execute({ ...issueTarget(1), reason }, ctx)).toEqual({ alreadySatisfied: true, results: ['42#1 · closed'] });
+  expect(await watch.execute({ ...issueTarget(1), reason }, ctx)).toEqual({ alreadySatisfied: true, supersededCount: 0, activeWatchCount: 0, results: ['42#1 · closed'] });
   expect(await repo.listSessionWatches(ctx.session.id)).toEqual([]);
 });
 
@@ -115,10 +123,21 @@ it('retains pre-satisfied all-group members and catches a second target changing
   vi.mocked(gitlab.getIssue).mockResolvedValueOnce({ ...issue, state: 'closed' }).mockResolvedValueOnce(issue)
     .mockResolvedValue({ ...issue, state: 'closed' });
   expect(await engine.registerWatches(ctx, { targets: [issueTarget(1), issueTarget(2)], reason, wait_mode: 'all' }))
-    .toMatchObject({ watching: false, watches: [] });
+    .toMatchObject({ watching: false, watches: [], supersededCount: 0, activeWatchCount: 0 });
   expect((await repo.listSessionWatches(ctx.session.id)).map(w => w.status)).toEqual(['RESOLVED', 'RESOLVED']);
   expect(await repo.drainSessionInbox(ctx.session.id)).toMatchObject([{ content: expect.stringMatching(/#1.*closed[\s\S]*#2.*closed/) }]);
   expect(wakeQueuedIssue).toHaveBeenCalledTimes(1);
+});
+
+it('reports the surviving watch when another registration supersedes it during the live check', async () => {
+  const { engine, ctx, repo, gitlab } = await setup();
+  vi.mocked(gitlab.getIssue).mockResolvedValueOnce(issue).mockImplementationOnce(async () => {
+    await engine.registerWatches(ctx, { ...issueTarget(1), on: ['closed', 'commented'], reason });
+    return issue;
+  });
+  const receipt = await engine.registerWatches(ctx, { ...issueTarget(1), reason });
+  expect(receipt).toMatchObject({ watching: false, watches: [], activeWatchCount: 1, supersededCount: 0 });
+  expect(await repo.drainSessionInbox(ctx.session.id)).toEqual([]);
 });
 
 it('cancels any-group siblings and routes the winner to the owning Issue inbox', async () => {
@@ -283,22 +302,133 @@ it('returns failed job names, deployment status, approved MR state and tag commi
   expect(await repo.listSessionWatches(ctx.session.id)).toEqual([]);
 });
 
-it('reuses an outstanding single MR subscription after review without duplicating its wake-up', async () => {
-  const { engine, ctx, repo } = await setup();
-  const initial = await engine.registerWatches(ctx, { ...mrTarget, reason });
-  const again = await engine.registerWatches(ctx, { ...mrTarget, reason: '等待行内修订后的合并', on: ['close', 'merge'], wait_mode: 'all' });
-  expect(again.watches?.[0].id).toEqual(initial.watches?.[0].id);
-  expect(await repo.listSessionWatches(ctx.session.id, true)).toHaveLength(1);
-  await engine.registerWatches(ctx, { ...mrTarget, on: ['merged'], reason });
-  expect(await repo.listSessionWatches(ctx.session.id, true)).toHaveLength(2);
-});
+for (const backend of ['memory', 'MySQL']) {
+  describe.skipIf(backend === 'MySQL' && process.env.DETENT_TEST_MYSQL !== '1')(backend + ' watch registration', () => {
+    let pool: Pool | undefined;
+    let repo: DetentRepository;
+    const hub = randomInt(1, 2 ** 30);
+    let iid = 0;
+    let session: IssueSessionRow;
+
+    beforeAll(async () => {
+      if (backend === 'MySQL') {
+        pool = createMySqlPool(loadConfig(process.env));
+        await initMySqlSchema(pool);
+        repo = new MySqlDetentRepository(pool);
+      } else repo = new InMemoryDetentRepository();
+    }, 120000);
+    afterEach(async () => { await repo.expireSessionWatches(session.id); });
+    afterAll(async () => { await pool?.end(); });
+
+    async function fixture() {
+      session = await repo.getOrCreateSession(hub, ++iid, 'Watch registration');
+      return watchContext(repo, session);
+    }
+
+    it.each(['single', 'all'])('replaces the old %s wait and wakes only after the new pipeline and MR finish', async oldMode => {
+      const { engine, ctx, gitlab, wakeQueuedIssue } = await fixture();
+      const pipeline = (id: number) => ({ kind: 'pipeline' as const, project, pipeline_id: id });
+      vi.spyOn(gitlab, 'getPipeline').mockImplementation(async (_, id) => ({ id, ref: 'main', status: 'running' }));
+      const old = await engine.registerWatches(ctx, oldMode === 'single' ? { ...mrTarget, reason } :
+        { targets: [pipeline(1), mrTarget], wait_mode: 'all', reason });
+      const next = await engine.registerWatches(ctx, { targets: [pipeline(2), mrTarget], wait_mode: 'all', reason });
+      expect(next).toMatchObject({ watching: true, supersededCount: oldMode === 'single' ? 1 : 2, activeWatchCount: 2 });
+      const history = await repo.listSessionWatches(ctx.session.id);
+      for (const row of old.watches!) {
+        expect(history).toContainEqual(expect.objectContaining({ id: row.id, status: 'CANCELED', resolvedAt: expect.any(Date) }));
+        expect(await repo.resolveSessionWatches([{ watchId: row.id, eventKey: 'stale', resultSummary: 'old event' }])).toEqual([]);
+      }
+      await engine.handleNormalizedEvent(event('pipeline', { pipelineId: 1, status: 'success' }));
+      await engine.handleNormalizedEvent(event('merge_request', { action: 'merge', mr: { iid: 1, assignees: [] } }));
+      expect(await repo.listSessionWatches(ctx.session.id, true)).toMatchObject([{ groupId: next.groupId, resourceIid: 2 }]);
+      expect(wakeQueuedIssue).not.toHaveBeenCalled();
+      await repo.acquireSessionLease(ctx.session.id, 'reader', 60);
+      expect(await repo.drainSessionInbox(ctx.session.id, 'reader')).toEqual([]);
+      await engine.handleNormalizedEvent(event('pipeline', { pipelineId: 2, status: 'success' }));
+      expect(await repo.drainSessionInbox(ctx.session.id, 'reader')).toMatchObject([{ eventId: 'watch-group:' + next.groupId }]);
+      expect(wakeQueuedIssue).toHaveBeenCalledTimes(1);
+      await repo.releaseSessionLease(ctx.session.id, 'reader');
+    });
+
+    it('reuses an equivalent single with its original dates and replaces intersecting states only', async () => {
+      const { engine, ctx } = await fixture();
+      const initial = await engine.registerWatches(ctx, { ...mrTarget, reason });
+      const again = await engine.registerWatches(ctx, { ...mrTarget, reason: 'Revised', on: ['close', 'merge', 'merge'],
+        wait_mode: 'all', timeout_hours: 1 });
+      expect(again).toMatchObject({ watches: initial.watches, supersededCount: 0, activeWatchCount: 1 });
+      const narrowed = await engine.registerWatches(ctx, { ...mrTarget, on: ['merged'], reason });
+      expect(narrowed).toMatchObject({ supersededCount: 1, activeWatchCount: 1 });
+      expect(await repo.listSessionWatches(ctx.session.id)).toContainEqual(expect.objectContaining({
+        id: initial.watches![0].id, status: 'CANCELED', resolvedAt: expect.any(Date),
+      }));
+      await engine.registerWatches(ctx, { ...mrTarget, reason });
+      expect(await engine.registerWatches(ctx, { ...mrTarget, on: ['commented'], reason }))
+        .toMatchObject({ supersededCount: 0, activeWatchCount: 2 });
+      const pending = await repo.listSessionWatches(ctx.session.id, true);
+      expect(pending.map(w => w.targetStates)).toEqual(expect.arrayContaining([['commented'], ['merged', 'closed']]));
+    });
+
+    it.each([true, false])('supersedes only the matching any member with wildcard on the old side = %s', async oldWildcard => {
+      const { engine, ctx } = await fixture();
+      const target = { kind: 'webhook' as const, project, event_kind: 'release' };
+      const old = await engine.registerWatches(ctx, { targets: [{ ...target, on: [oldWildcard ? '*' : 'create'] }, mrTarget], reason });
+      const next = await engine.registerWatches(ctx, { ...target, on: [oldWildcard ? 'create' : '*'], reason });
+      expect(next).toMatchObject({ supersededCount: 1, activeWatchCount: 2 });
+      expect(await repo.listSessionWatches(ctx.session.id, true)).toContainEqual(expect.objectContaining({
+        watchKind: 'merge_request', groupId: old.groupId, status: 'PENDING',
+      }));
+    });
+
+    it('keeps settled group history and confines supersession to the registering session', async () => {
+      const { engine, ctx } = await fixture();
+      const other = await repo.getOrCreateSession(hub, ++iid, 'Separate session');
+      const old = await engine.registerWatches(ctx, { targets: [issueTarget(1), mrTarget], reason, wait_mode: 'all' });
+      const independent = await engine.registerWatches({ session: other }, { ...mrTarget, reason });
+      await engine.handleNormalizedEvent(closeIssue(1));
+      const next = await engine.registerWatches(ctx, { ...mrTarget, reason });
+      expect(next).toMatchObject({ supersededCount: 1, activeWatchCount: 1 });
+      const history = (await repo.listSessionWatches(ctx.session.id)).filter(w => w.groupId === old.groupId);
+      expect(history.map(w => w.status).sort()).toEqual(['CANCELED', 'RESOLVED']);
+      expect(await repo.listSessionWatches(other.id, true)).toMatchObject([{ id: independent.watches![0].id }]);
+      await repo.expireSessionWatches(other.id);
+    });
+
+    it('checks quota after replacement and leaves the old watch intact on overflow', async () => {
+      const { engine, ctx } = await fixture();
+      const targets = Array.from({ length: 20 }, (_, i) => issueTarget(i + 1));
+      await engine.registerWatches(ctx, { targets, reason });
+      const before = await repo.listSessionWatches(ctx.session.id);
+      await expect(engine.registerWatches(ctx, { targets: [issueTarget(1), issueTarget(21)], reason })).rejects.toThrow('20');
+      expect(await repo.listSessionWatches(ctx.session.id)).toEqual(before);
+      expect(await engine.registerWatches(ctx, { ...issueTarget(1), reason })).toMatchObject({ supersededCount: 1, activeWatchCount: 20 });
+      expect(await repo.listSessionWatches(ctx.session.id, true)).toHaveLength(20);
+    });
+
+    it('settles disjoint groups independently', async () => {
+      const { engine, ctx, wakeQueuedIssue } = await fixture();
+      const first = await engine.registerWatches(ctx, { targets: [issueTarget(1), issueTarget(2)], wait_mode: 'all', reason });
+      const second = await engine.registerWatches(ctx, { targets: [issueTarget(3), issueTarget(4)], wait_mode: 'all', reason });
+      expect(second).toMatchObject({ supersededCount: 0, activeWatchCount: 4 });
+      await repo.acquireSessionLease(ctx.session.id, 'reader', 60);
+      for (const iid of [1, 3, 2]) await engine.handleNormalizedEvent(closeIssue(iid));
+      expect(await repo.drainSessionInbox(ctx.session.id, 'reader')).toMatchObject([{ eventId: 'watch-group:' + first.groupId }]);
+      expect(await repo.listSessionWatches(ctx.session.id, true)).toMatchObject([{ groupId: second.groupId, resourceIid: 4 }]);
+      await repo.consumeClaimedInbox(ctx.session.id, 'reader');
+      await engine.handleNormalizedEvent(closeIssue(4));
+      expect(await repo.drainSessionInbox(ctx.session.id, 'reader')).toMatchObject([{ eventId: 'watch-group:' + second.groupId }]);
+      expect(wakeQueuedIssue).toHaveBeenCalledTimes(2);
+      await repo.releaseSessionLease(ctx.session.id, 'reader');
+    });
+  });
+}
 
 it('enforces the per-session quota atomically and scopes cancellation to its owner', async () => {
   const { engine, ctx, repo } = await setup();
   const [watch, unwatch] = createWatchTools(engine);
   const target = { kind: 'webhook', project, event_kind: 'release' };
   const request = { reason, targets: Array.from({ length: 12 }, () => target) };
-  const attempts = await Promise.allSettled([watch.execute(request, ctx), watch.execute(request, ctx)]);
+  const disjoint = { ...request, targets: request.targets.map(t => ({ ...t, event_kind: 'deployment' })) };
+  const attempts = await Promise.allSettled([watch.execute(request, ctx), watch.execute(disjoint, ctx)]);
   expect(attempts.map(a => a.status).sort()).toEqual(['fulfilled', 'rejected']);
   const rows = await repo.listSessionWatches(ctx.session.id, true);
   expect(rows).toHaveLength(12);

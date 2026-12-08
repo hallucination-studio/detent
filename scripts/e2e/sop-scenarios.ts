@@ -809,6 +809,9 @@ async function sop7(h: Scenario) {
     await namespaceAbsent(h, namespace);
   }, [clusterEvidence, /demo-api|demo-e2e/]);
   await checkRelease(stack.targetContainerName, { namespace, logLevel: 'warn' });
+  const audit = await h.rows(`SELECT watch_kind, wait_mode, group_id, status, COUNT(*) AS n FROM session_watches
+    WHERE session_id=? GROUP BY watch_kind, wait_mode, group_id, status ORDER BY watch_kind, group_id, status`, [issue.id]);
+  console.log('SOP7 final watch audit ' + JSON.stringify(audit));
 }
 
 async function sop8(h: Scenario) {

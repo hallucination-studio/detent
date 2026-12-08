@@ -60,23 +60,38 @@ export function watchedStates(w: Pick<NewSessionWatch, 'watchKind' | 'targetStat
   return w.watchKind === 'merge_request' ? w.targetStates.map(mrActionState) : w.targetStates;
 }
 
-// A single outstanding subscription has one wake-up even when a later turn restates the reason.
-export function existingSingleWatch(input: NewSessionWatch, pending: SessionWatchRow[]) {
-  if (input.groupId !== null) return;
-  const states = new Set(watchedStates(input));
-  return pending.find(w => w.groupId === null && w.status === 'PENDING' && w.sessionId === input.sessionId &&
-    w.watchKind === input.watchKind && w.targetProjectId === input.targetProjectId && w.resourceIid === input.resourceIid &&
-    w.refName === input.refName && new Set(watchedStates(w)).size === states.size && watchedStates(w).every(state => states.has(state)));
+function sameWatchResource(a: NewSessionWatch, b: NewSessionWatch) {
+  return a.watchKind === b.watchKind && a.targetProjectId === b.targetProjectId &&
+    a.resourceIid === b.resourceIid && a.refName === b.refName;
 }
 
-export function newWatchRows(inputs: NewSessionWatch[], pending: Map<string, number>): SessionWatchRow[] {
-  const createdAt = new Date();
-  return inputs.map(input => {
-    const count = (pending.get(input.sessionId) ?? 0) + 1;
-    if (count > 20) throw Error('A session can have at most 20 pending watches');
-    pending.set(input.sessionId, count);
-    return { ...input, id: randomUUID(), status: 'PENDING', createdAt, resolvedAt: null, resultSummary: null };
-  });
+export function planSessionWatchRegistration(inputs: readonly NewSessionWatch[], pendingRows: readonly SessionWatchRow[], now: Date) {
+  const canceledIds: string[] = [];
+  for (const sessionId of new Set(inputs.map(w => w.sessionId))) {
+    const pending = pendingRows.filter(w => w.sessionId === sessionId && w.status === 'PENDING');
+    const targets = inputs.filter(w => w.sessionId === sessionId).map(input => ({ input, states: new Set(watchedStates(input)) }));
+    const hits = new Set<string>();
+    const allGroups = new Set<string>();
+    for (const row of pending) {
+      const states = watchedStates(row);
+      for (const target of targets) {
+        if (!sameWatchResource(row, target.input)) continue;
+        if (inputs.length === 1 && target.input.groupId === null && row.groupId === null &&
+            new Set(states).size === target.states.size && states.every(s => target.states.has(s)))
+          return { reused: row, canceledIds: [], inserts: [] };
+        if (states.includes('*') || target.states.has('*') || states.some(s => target.states.has(s))) {
+          hits.add(row.id);
+          if (row.waitMode === 'all' && row.groupId !== null) allGroups.add(row.groupId);
+          break;
+        }
+      }
+    }
+    const canceled = pending.filter(w => hits.has(w.id) || (w.groupId !== null && allGroups.has(w.groupId)));
+    if (pending.length - canceled.length + targets.length > 20) throw Error('A session can have at most 20 pending watches');
+    canceledIds.push(...canceled.map(w => w.id));
+  }
+  const inserts = inputs.map(input => ({ ...input, status: 'PENDING' as const, createdAt: now, resolvedAt: null, resultSummary: null }));
+  return { reused: null, canceledIds, inserts };
 }
 
 // Apply matches to a locked snapshot. A sibling canceled by an earlier match cannot win again.
@@ -126,7 +141,7 @@ export interface DetentRepository {
   claimWebhooks(key: string, owner: string): Promise<NormalizedGitLabEvent[]>;
   renewWebhooks(owner: string): Promise<boolean>;
   finishWebhooks(owner: string, ok: boolean): Promise<void>;
-  createSessionWatches(inputs: NewSessionWatch[]): Promise<SessionWatchRow[]>;
+  createSessionWatches(inputs: NewSessionWatch[]): Promise<{ rows: SessionWatchRow[]; supersededCount: number }>;
   listSessionWatches(sessionId: string, onlyPending?: boolean): Promise<SessionWatchRow[]>;
   listProjectPendingWatches(projectId: number, kind?: WatchKind): Promise<SessionWatchRow[]>;
   resolveSessionWatches(matches: WatchMatchResolution[]): Promise<WatchResolutionOutcome[]>;
@@ -350,24 +365,23 @@ export class MySqlDetentRepository implements DetentRepository {
     if (values.length) await cx.query('INSERT IGNORE INTO session_inbox(session_id,event_id,source_kind,continues_turn,content) VALUES ?', [values]);
   }
   async createSessionWatches(inputs: NewSessionWatch[]) {
-    if (!inputs.length) return [];
-    const ids = inputs.map(input => input.sessionId);
+    if (!inputs.length) return { rows: [], supersededCount: 0 };
+    const ids = [...new Set(inputs.map(input => input.sessionId))];
     return this.transaction(async cx => {
       const active = await this.lockWatchSessions(cx, ids);
       if (ids.some(id => !active.has(id))) throw Error('Cannot register watches on a closed session');
-      if (inputs.length === 1 && inputs[0].groupId === null) {
-        const pending = await this.watches("session_id=? AND status='PENDING' AND group_id IS NULL", [ids[0]], cx);
-        const existing = existingSingleWatch(inputs[0], pending);
-        if (existing) return [existing];
-      }
-      const [counts] = await cx.query<RowDataPacket[]>(`SELECT session_id, COUNT(*) AS n FROM session_watches
-        WHERE session_id IN (?) AND status='PENDING' GROUP BY session_id`, [ids]);
-      const rows = newWatchRows(inputs, new Map(counts.map(row => [row.session_id, Number(row.n)])));
+      const pending = await this.watches("session_id IN (?) AND status='PENDING'", [ids], cx);
+      const now = new Date();
+      const { reused, canceledIds, inserts } = planSessionWatchRegistration(inputs, pending, now);
+      if (reused) return { rows: [reused], supersededCount: 0 };
+      if (canceledIds.length) await cx.query(
+        "UPDATE session_watches SET status='CANCELED',resolved_at=? WHERE id IN (?) AND status='PENDING'", [now, canceledIds]);
+      const rows = inserts.map(w => ({ ...w, id: randomUUID() }));
       await cx.query(`INSERT INTO session_watches
         (id,session_id,group_id,wait_mode,watch_kind,target_project_id,resource_iid,ref_name,target_states,reason,next_check_at,expires_at,created_at)
         VALUES ?`, [rows.map(w => [w.id, w.sessionId, w.groupId, w.waitMode, w.watchKind, w.targetProjectId, w.resourceIid,
           w.refName, JSON.stringify(w.targetStates), w.reason, w.nextCheckAt, w.expiresAt, w.createdAt])]);
-      return rows;
+      return { rows, supersededCount: canceledIds.length };
     });
   }
   listSessionWatches(sessionId: string, onlyPending = false) {
@@ -403,13 +417,19 @@ export class MySqlDetentRepository implements DetentRepository {
     if (!watchId && !groupId && !all) throw Error('Specify a watch ID, group ID or all');
     const join = watchId ? ` JOIN session_watches picked ON picked.id=? AND picked.session_id=w.session_id
       AND picked.status='PENDING' AND (picked.id=w.id OR (picked.wait_mode='all' AND picked.group_id=w.group_id))` : '';
-    const [result] = await this.pool.query<ResultSetHeader>(
-      `UPDATE session_watches w${join} SET w.status='CANCELED',w.resolved_at=NOW(3) WHERE w.session_id=? AND w.status='PENDING'` +
-      (groupId ? ' AND w.group_id=?' : ''), [...(watchId ? [watchId] : []), sessionId, ...(groupId ? [groupId] : [])]);
-    return result.affectedRows;
+    return this.transaction(async cx => {
+      await this.lockWatchSessions(cx, [sessionId]);
+      const [result] = await cx.query<ResultSetHeader>(
+        `UPDATE session_watches w${join} SET w.status='CANCELED',w.resolved_at=NOW(3) WHERE w.session_id=? AND w.status='PENDING'` +
+        (groupId ? ' AND w.group_id=?' : ''), [...(watchId ? [watchId] : []), sessionId, ...(groupId ? [groupId] : [])]);
+      return result.affectedRows;
+    });
   }
   async expireSessionWatches(sessionId: string) {
-    await this.change("UPDATE session_watches SET status='EXPIRED',resolved_at=NOW(3) WHERE session_id=? AND status='PENDING'", [sessionId]);
+    await this.transaction(async cx => {
+      await this.lockWatchSessions(cx, [sessionId]);
+      await cx.query("UPDATE session_watches SET status='EXPIRED',resolved_at=NOW(3) WHERE session_id=? AND status='PENDING'", [sessionId]);
+    });
   }
   listDueWatches(limit = 20) {
     return this.watches("status='PENDING' AND next_check_at<=NOW(3) AND (expires_at IS NULL OR expires_at>NOW(3)) ORDER BY next_check_at,id LIMIT ?", [limit]);

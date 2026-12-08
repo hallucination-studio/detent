@@ -3,7 +3,7 @@ import {
   validateSequence, LeaseLostError,
   type InboxInput,
   type ReopenNote,
-  newWatchRows, existingSingleWatch,
+  planSessionWatchRegistration,
   settleWatchMatches,
   watchTimeoutInbox,
   type NewSessionWatch,
@@ -75,15 +75,15 @@ export class InMemoryDetentRepository implements DetentRepository {
       const s = this.sessions.get(input.sessionId);
       if (!s || s.status === 'DONE') throw Error('Cannot register watches on a closed session');
     }
-    if (inputs.length === 1) {
-      const existing = existingSingleWatch(inputs[0], this.watches);
-      if (existing) return [structuredClone(existing)];
+    const now = new Date();
+    const { reused, canceledIds, inserts } = planSessionWatchRegistration(inputs, this.watches, now);
+    if (reused) return { rows: [structuredClone(reused)], supersededCount: 0 };
+    for (const w of this.watches) {
+      if (canceledIds.includes(w.id)) Object.assign(w, { status: 'CANCELED', resolvedAt: now });
     }
-    const counts = new Map<string, number>();
-    for (const w of this.watches) if (w.status === 'PENDING') counts.set(w.sessionId, (counts.get(w.sessionId) ?? 0) + 1);
-    const rows = newWatchRows(structuredClone(inputs), counts);
-    this.watches.push(...rows);
-    return structuredClone(rows);
+    const rows = inserts.map(w => ({ ...w, id: randomUUID() }));
+    this.watches.push(...structuredClone(rows));
+    return { rows, supersededCount: canceledIds.length };
   }
   async listSessionWatches(sessionId: string, onlyPending = false) {
     return structuredClone(this.watches.filter(w => w.sessionId === sessionId && (!onlyPending || w.status === 'PENDING')));

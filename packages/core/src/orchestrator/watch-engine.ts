@@ -241,13 +241,16 @@ export class WatchEngine {
     const targets = await Promise.all((input.targets ?? [targetSchema.parse(input)]).map(t => normalizeWatchTarget(t, gitlab)));
     const before = await Promise.all(targets.map(t => this.checkWatchLiveState(t)));
     const results = before.filter((s): s is string => s !== null);
-    if (input.wait_mode === 'all' ? results.length === targets.length : results.length > 0) return { alreadySatisfied: true, results };
+    if (input.wait_mode === 'all' ? results.length === targets.length : results.length > 0) {
+      const active = await repo.listSessionWatches(ctx.session.id, true);
+      return { alreadySatisfied: true, results, supersededCount: 0, activeWatchCount: active.length };
+    }
 
     const groupId = targets.length > 1 ? randomUUID() : null;
     const now = Date.now();
     const expiresAt = new Date(now + input.timeout_hours * 3600_000);
     if (!(expiresAt.getUTCFullYear() <= 9999)) throw Error('timeout_hours exceeds the supported date range');
-    const rows = await repo.createSessionWatches(targets.map(({ projectPath: _path, ...target }) => ({
+    const { rows, supersededCount } = await repo.createSessionWatches(targets.map(({ projectPath: _path, ...target }) => ({
       ...target, groupId, waitMode: input.wait_mode, sessionId: ctx.session.id, reason: redactGitUrl(input.reason, this.secrets),
       nextCheckAt: target.watchKind === 'webhook' ? null : new Date(now + Math.min(60_000, Math.max(15_000, config.watchdogIntervalMs || 60_000))), expiresAt,
     })));
@@ -261,10 +264,11 @@ export class WatchEngine {
     const warnings = publicUrl ? await Promise.all([...new Set(targets.map(t => t.targetProjectId))].map(project =>
       inspectWebhookCoverage(gitlab, publicUrl, project, targets.filter(t => t.targetProjectId === project)))) : [];
     const paths = new Map(rows.map((w, i) => [w.id, targets[i].projectPath]));
-    const watches = (await repo.listSessionWatches(ctx.session.id, true)).filter(w => paths.has(w.id))
+    const active = await repo.listSessionWatches(ctx.session.id, true);
+    const watches = active.filter(w => paths.has(w.id))
       .map(w => ({ ...w, projectPath: paths.get(w.id) }));
-    return { watching: watches.length > 0, groupId, watches, webhookWarnings: warnings.filter(Boolean),
-      nextAction: watches.length ? '已登记监听，请结束本轮等待自动唤醒。' : '监听已结算，请检查会话收件箱。' };
+    return { watching: watches.length > 0, groupId, watches, supersededCount, activeWatchCount: active.length, webhookWarnings: warnings.filter(Boolean),
+      nextAction: watches.length ? '已登记监听，请结束本轮等待自动唤醒。' : '本次登记已无待决监听。' };
   }
 
   async handleNormalizedEvent(event: NormalizedGitLabEvent) {

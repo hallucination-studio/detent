@@ -134,7 +134,7 @@ it('keeps the approved mode when a watch settles during the final note update', 
   const { repo, session, gitlab, run, turn } = await setup({ closePolicy: 'manual' });
   const modes: string[] = [];
   run.mockImplementationOnce(async ({ session }) => {
-    const [watch] = await repo.createSessionWatches([pipelineTarget(session.id, 2, 42, 'main')]);
+    const { rows: [watch] } = await repo.createSessionWatches([pipelineTarget(session.id, 2, 42, 'main')]);
     gitlab.updateIssueNote.mockImplementationOnce(async () => {
       await repo.resolveSessionWatches([{ watchId: watch.id, eventKey: 'terminal', resultSummary: 'success' }]);
     });

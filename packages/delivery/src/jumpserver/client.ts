@@ -1,6 +1,6 @@
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { loadConfig, type AppConfig } from '@detent/core';
+import { isSocketReset, loadConfig, type AppConfig } from '@detent/core';
 import { z } from 'zod';
 import { redactDeliveryOutput, type DeliveryConfig } from '../config.js';
 import { buildBatchShellScript } from './guards.js';
@@ -202,8 +202,13 @@ export class HttpJumpServerClient implements JumpServerClient {
       const headers = this.authHeaders(auth, method, url);
 
       if (body && !(body instanceof FormData)) headers.set('Content-Type', 'application/json');
-      const response = await fetch(url, {
+      const send = () => fetch(url, {
         method, headers, signal, redirect: 'error', body: body instanceof FormData ? body : JSON.stringify(body),
+      });
+      const response = await send().catch(error => {
+        if (body || signal.aborted || !isSocketReset(error)) throw error;
+        console.error('[detent:jumpserver]', 'GET', this.redact(url.pathname), 'retry socket_reset');
+        return send();
       });
       if (!response.ok) {
         const safeSnippet = await this.errorBody(response, path === connectionTokenPath).catch(error => {
@@ -490,10 +495,11 @@ export class HttpJumpServerClient implements JumpServerClient {
       ...(sessionId && { comment: 'Detent session ' + sessionId }),
       runas: account, runas_policy: 'skip', timeout: Math.ceil(this.config.jumpserverTimeoutMs / 1000),
     }, signal);
-    for (;;) {
+    const intervals = [300, 500, 1000];
+    for (let poll = 0; ; poll++) {
       const result = await this.result(auth, job.jobId, signal);
       if (result.status === 'SUCCESS' || result.status === 'FAILED') return result;
-      try { await delay(1000, undefined, { signal }); }
+      try { await delay(intervals[Math.min(poll, intervals.length - 1)], undefined, { signal }); }
       catch (error) { signal.throwIfAborted(); throw error; }
     }
   }

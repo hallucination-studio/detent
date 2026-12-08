@@ -512,7 +512,7 @@ it('evaluates eligible remote diagnostics once, preserves quoted arguments and c
   const tool = asTool('exec');
   const command = "ps -ef | grep -Ei 'sudo|two  words'";
   await gate.invokeExtension(tool, { asset_ids: ['web01'], commands: [command], intent: 'inspect' });
-  expect(decide).toHaveBeenCalledExactlyOnceWith({ surface: 'remote_jumpserver_readonly_inspect', command }, expect.anything());
+  expect(decide).toHaveBeenCalledExactlyOnceWith({ surface: 'remote_jumpserver_readonly_inspect', command }, expect.anything(), expect.any(AbortSignal));
   for (const [choice, noul, score] of [['state_mutating', 1, 0], ['pure_readonly', 0.74, 0], ['pure_readonly', 1, 1.4]] as const) {
     decide.mockResolvedValueOnce({ effect: { type: 'choice', choice }, zero_side_effect: { type: 'noul', noul }, impact: { type: 'score', score } });
     await expect(gate.invokeExtension(tool, { asset_ids: ['web01'], commands: ['date'], intent: 'inspect' })).rejects.toThrow();

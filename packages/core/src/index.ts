@@ -37,6 +37,7 @@ export type {
   EventNotification, WorkflowApproverTier, IssueClosePolicy, TurnProfile, TurnProfileResolver, WebhookExtension,
 } from './extensions.js';
 export { createDecisionClient, resolveJevEndpoint, type DecisionClient, type DecisionQuestion, type DecisionAnswer, type JevProvider } from './decision/jev-client.js';
+export { isSocketReset } from './socket-reset.js';
 export { requiresShellApproval } from './agent/shell-permissions.js';
 export { encodeRolloutSourceKey, parseRolloutSourceKey, encodeEnvOpsSourceKey, parseEnvOpsSourceKey,
   encodeProjectRoleSourceKey, parseProjectRoleSourceKey, sourceKeyKind, sourceHash, nextRolloutStation, rolloutRootForNextStation } from './orchestrator/source-key.js';

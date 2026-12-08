@@ -446,3 +446,34 @@ it('finds authorized nodes on later pages before applying the search and limit',
   ]);
   expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([base + path, base + path + '?offset=1']);
 });
+
+it('retries a GET on a socket reset once and never resubmits a POST', async () => {
+  const { client, fetch } = setup();
+  const reset = TypeError('fetch failed', { cause: Error('other side closed') });
+  fetch.mockRejectedValueOnce(reset);
+  await expect(client.listAssetAccounts('web01')).resolves.toBeDefined();
+  expect(fetch.mock.calls.map(call => call[1]?.method)).toEqual(['GET', 'GET']);
+  fetch.mockClear().mockRejectedValue(reset);
+  await expect(client.listAssetAccounts('another')).rejects.toThrow();
+  expect(fetch).toHaveBeenCalledTimes(2);
+  fetch.mockClear().mockResolvedValueOnce(Response.json(['root'])).mockRejectedValue(reset);
+  await expect(client.runShell({ assetIds: ['web04'], commands: ['uptime'] })).rejects.toThrow();
+  expect(fetch.mock.calls.map(call => call[1]?.method)).toEqual(['GET', 'POST']);
+});
+
+it.each([false, true])('polls a running inspection and honors cancellation (%s)', async cancel => {
+  const { client, fetch, server } = setup();
+  const controller = new AbortController();
+  let polls = 0;
+  fetch.mockImplementation(async (url, init) => {
+    if (String(url).includes('/task-detail/') && ++polls === 1) {
+      if (cancel) setTimeout(() => controller.abort(Error('inspection stopped')), 10);
+      return Response.json({ status: 'running', summary: {} });
+    }
+    return server.handle(new Request(url, init));
+  });
+  const pending = client.runShell({ assetIds: ['web01'], commands: ['uptime'], signal: controller.signal });
+  if (cancel) await expect(pending).rejects.toThrow('inspection stopped');
+  else await expect(pending).resolves.toMatchObject({ status: 'SUCCESS' });
+  expect(polls).toBe(cancel ? 1 : 2);
+});

@@ -118,3 +118,44 @@ it('retries a transient transport timeout once and preserves denial on persisten
   await expect(client.decide('state', questions)).rejects.toThrow('System One decision unavailable');
   expect(http).toHaveBeenCalledTimes(2);
 });
+
+it('propagates caller cancellation and never retries a caller abort', async () => {
+  const controller = new AbortController();
+  const http = vi.fn<typeof fetch>(async (_url, init) => {
+    const signal = init!.signal!;
+    return new Promise((_resolve, reject) => signal.addEventListener('abort', () =>
+      reject(Object.assign(Error('socket reset'), { code: 'ECONNRESET' })), { once: true }));
+  });
+  const client = createDecisionClient(loadConfig(bailian), http)!;
+  const pending = client.decide('state', questions, controller.signal);
+  controller.abort();
+  expect(http.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  await expect(pending).rejects.toThrow();
+  await expect(client.decide('state', questions, controller.signal)).rejects.toThrow();
+  expect(http).toHaveBeenCalledTimes(1);
+});
+
+it('retries a reset before response once and records only safe measurements', async () => {
+  const reset = TypeError('fetch failed', { cause: Object.assign(Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
+  const http = vi.fn<typeof fetch>().mockRejectedValueOnce(reset).mockResolvedValueOnce(Response.json({ answers: answers() }));
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+  try {
+    const client = createDecisionClient(loadConfig(bailian), http)!;
+    expect(await client.decide('unconfigured-command-secret', questions)).toEqual(answers());
+    const metrics = (calls: unknown[][]) => calls.map(call => JSON.parse(String(call[0]).replace('[detent:jev] ', '')));
+    expect(metrics(error.mock.calls)).toContainEqual(expect.objectContaining({
+      event: 'retry', reason: 'socket_reset', attempt: 1, questions: 3, elapsedMs: expect.any(Number),
+    }));
+    expect(metrics(info.mock.calls)).toContainEqual(expect.objectContaining({
+      event: 'success', attempts: 2, questions: 3, elapsedMs: expect.any(Number),
+    }));
+    expect(JSON.stringify([info.mock.calls, error.mock.calls])).not.toMatch(/unconfigured-command-secret|decision-secret/);
+    http.mockClear().mockRejectedValue(reset);
+    await expect(client.decide('state', questions)).rejects.toThrow();
+    expect(http).toHaveBeenCalledTimes(2);
+    http.mockClear().mockResolvedValue(new Response(new ReadableStream({ start(controller) { controller.error(reset); } })));
+    await expect(client.decide('state', questions)).rejects.toThrow();
+    expect(http).toHaveBeenCalledTimes(1);
+  } finally { info.mockRestore(); error.mockRestore(); }
+});

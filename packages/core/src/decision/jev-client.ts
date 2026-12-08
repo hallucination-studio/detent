@@ -1,3 +1,4 @@
+import { isSocketReset } from '../socket-reset.js';
 import { z } from 'zod';
 import { configuredSecrets, formatHttpError, logError, redactGitUrl, scrubJson } from '../gitlab/redact.js';
 import type { AppConfig } from '../config.js';
@@ -22,7 +23,7 @@ const response = z.object({
 export type DecisionAnswer = z.infer<typeof response>['answers'][string];
 export interface DecisionClient {
   readonly provider: Provider;
-  decide(state: string | Record<string, unknown>, questions: Record<string, DecisionQuestion>): Promise<Record<string, DecisionAnswer>>;
+  decide(state: string | Record<string, unknown>, questions: Record<string, DecisionQuestion>, signal?: AbortSignal): Promise<Record<string, DecisionAnswer>>;
 }
 
 export function resolveJevEndpoint(provider: Provider, baseUrl: string) {
@@ -51,39 +52,49 @@ class HttpJevDecisionClient implements DecisionClient {
     this.endpoint = resolveJevEndpoint(provider, config.jevBaseUrl);
   }
 
-  async decide(state: string | Record<string, unknown>, questions: Record<string, DecisionQuestion>) {
-    return this.request(state, questions, true);
-  }
-
-  private async request(state: string | Record<string, unknown>, questions: Record<string, DecisionQuestion>,
-    retryTimeout: boolean): Promise<Record<string, DecisionAnswer>> {
-    let detail: string;
-    const signal = AbortSignal.timeout(this.timeoutMs);
-    try {
-      const res = await this.http(this.endpoint, {
-        method: 'POST', redirect: 'error', signal,
-        headers: { 'Content-Type': 'application/json', ...(this.#apiKey && { Authorization: 'Bearer ' + this.#apiKey }) },
-        body: JSON.stringify(scrubJson({ model: this.model, state, questions }, value => redactGitUrl(value, this.#secrets))),
-      });
-      if (res.ok) {
-        const { answers } = response.parse(await res.json());
-        for (const [id, question] of Object.entries(questions)) {
-          const answer = answers[id];
-          if (answer?.type !== question.type) throw Error('Missing or invalid answer type for ' + id);
-          if (answer.type === 'choice' && question.type === 'choice' && !Object.hasOwn(question.criteria, answer.choice))
-            throw Error('Unexpected choice for ' + id);
+  async decide(state: string | Record<string, unknown>, questions: Record<string, DecisionQuestion>, caller?: AbortSignal) {
+    const start = Date.now();
+    const count = Object.keys(questions).length;
+    const body = JSON.stringify(scrubJson({ model: this.model, state, questions }, value => redactGitUrl(value, this.#secrets)));
+    for (let attempt = 1; ; attempt++) {
+      const attemptStart = Date.now();
+      const timeout = AbortSignal.timeout(this.timeoutMs);
+      const signal = caller ? AbortSignal.any([caller, timeout]) : timeout;
+      let res: Response | undefined;
+      let detail: string;
+      try {
+        signal.throwIfAborted();
+        res = await this.http(this.endpoint, {
+          method: 'POST', redirect: 'error', signal, body,
+          headers: { 'Content-Type': 'application/json', ...(this.#apiKey && { Authorization: 'Bearer ' + this.#apiKey }) },
+        });
+        if (res.ok) {
+          const { answers } = response.parse(await res.json());
+          for (const [id, question] of Object.entries(questions)) {
+            const answer = answers[id];
+            if (answer?.type !== question.type) throw Error('Missing or invalid answer type for ' + id);
+            if (answer.type === 'choice' && question.type === 'choice' && !Object.hasOwn(question.criteria, answer.choice))
+              throw Error('Unexpected choice for ' + id);
+          }
+          signal.throwIfAborted();
+          console.info('[detent:jev] ' + redactGitUrl(JSON.stringify({ event: 'success', questions: count, attempts: attempt,
+            elapsedMs: Date.now() - start, attemptMs: Date.now() - attemptStart }), this.#secrets));
+          return answers;
         }
-        return answers;
+        const errorBody = await res.text().catch(error => logError('jev', error, this.#secrets));
+        logError('jev', 'Jev HTTP ' + res.status, this.#secrets, errorBody);
+        detail = formatHttpError('Jev', res.status, errorBody, this.#secrets);
+      } catch (error) {
+        const timedOut = timeout.aborted || error instanceof Error && error.name === 'TimeoutError';
+        if (!caller?.aborted && attempt === 1 && (timedOut || !res && isSocketReset(error))) {
+          logError('jev', JSON.stringify({ event: 'retry', reason: timedOut ? 'timeout' : 'socket_reset',
+            questions: count, attempt, elapsedMs: Date.now() - attemptStart }), this.#secrets);
+          continue;
+        }
+        detail = logError('jev', caller?.aborted ? 'Caller aborted' : error, this.#secrets);
       }
-      const body = await res.text().catch(error => logError('jev', error, this.#secrets));
-      logError('jev', 'Jev HTTP ' + res.status, this.#secrets, body);
-      detail = formatHttpError('Jev', res.status, body, this.#secrets);
-    } catch (error) {
-      if (retryTimeout && (signal.aborted || error instanceof Error && error.name === 'TimeoutError'))
-        return this.request(state, questions, false);
-      detail = logError('jev', error, this.#secrets);
+      throw Error('System One decision unavailable or invalid: ' + detail);
     }
-    throw Error('System One decision unavailable or invalid: ' + detail);
   }
 }
 

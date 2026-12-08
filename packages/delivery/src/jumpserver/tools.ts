@@ -169,7 +169,7 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
       async guard(input, ctx) {
         if (input.intent === 'inspect') {
           if (!decision || input.commands.some(cmd => requiresShellApproval(cmd, true))) return deny('只读巡检无法核验该命令');
-          const checked = await validateShellCommands(input.commands, decision);
+          const checked = await validateShellCommands(input.commands, decision, { signal: ctx.signal });
           if (!checked.ok) return checked;
           const targets = await resolveTargetAssets(options, input.asset_ids, 'readonly', input.environment, ctx.signal);
           return targets.ok ? { ok: true, policy: 'readonly' } : targets;

@@ -62,7 +62,7 @@ export function matchGlob(pattern: string, value: string): boolean {
 
 const globs = z.array(z.string().min(1));
 export const OcrRuleFileSchema = z.object({
-  rules: z.array(OcrRuleEntrySchema).optional(), exclude: globs.optional(), excludes: globs.optional(),
+  rules: z.array(OcrRuleEntrySchema).optional(), include: globs.optional(), exclude: globs.optional(), excludes: globs.optional(),
 });
 type RuleFile = z.infer<typeof OcrRuleFileSchema>;
 type Hub = Partial<Pick<GitLabClient, 'getRepositoryFile'>>;
@@ -116,6 +116,7 @@ export function composeOcrRules(input: {
 }) {
   if (input.repoRules && 'error' in input.repoRules) throw new Error(input.repoRules.error);
   const layers = [['Target Repo', input.repoRules], ['Hub Project', input.hubProject], ['Hub Global', input.hubGlobal]] as const;
+  const include = [...new Set(layers.flatMap(([, layer]) => layer?.include ?? []))];
   const excludes = new Set(layers.flatMap(([, layer]) => [...(layer?.exclude ?? []), ...(layer?.excludes ?? [])]));
   const rules: OcrRuleEntry[] = [];
   for (const file of new Set(input.changedFiles)) {
@@ -129,7 +130,7 @@ export function composeOcrRules(input: {
     }
     if (sections.length) rules.push({ path: file, rule: sections.join('\n\n'), merge_system_rule: mergeSystemRule });
   }
-  return { rules, excludes: [...excludes] };
+  return { rules, ...(include.length ? { include } : {}), excludes: [...excludes] };
 }
 
 const stdoutLimit = 4 * 1024 * 1024;

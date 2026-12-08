@@ -110,7 +110,7 @@ describe('native OCR review', () => {
     expect(low.message).toContain('oauth2:***@');
     const audit = JSON.parse(high.message);
     expect(audit.rules.include).toEqual(['src/a.ts']);
-    expect(OcrRuleFileSchema.parse(audit.rules)).toEqual({ rules, exclude: ['vendor/**', 'out/**'] });
+    expect(OcrRuleFileSchema.parse(audit.rules)).toEqual({ rules, include: ['src/a.ts'], exclude: ['vendor/**', 'out/**'] });
     expect(audit).toMatchObject({ mode: 0o600,
       config: { provider: 'openai', model: 'example', providers: { openai: { api_key: '***', url: config.baseUrl } } },
       args: ['review', '--from', 'base', '--to', 'head', '--format', 'json', '--audience', 'agent',

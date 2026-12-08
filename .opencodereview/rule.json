@@ -1,4 +1,9 @@
 {
+  "include": [
+    "examples/hub-workspace/.claude/agents/**/*.md",
+    "examples/hub-workspace/skills/**/SKILL.md",
+    "examples/hub-workspace/AGENTS.md"
+  ],
   "rules": [
     {
       "path": "packages/*/tests/**/*.ts",
@@ -9,6 +14,11 @@
       "path": "**/*.{test,spec}.ts",
       "merge_system_rule": true,
       "rule": "覆盖成功与拒绝、边界及失败恢复，用可观察结果验证契约。相同判定优先表驱动。"
+    },
+    {
+      "path": "packages/core/src/agent/prompts.ts",
+      "merge_system_rule": true,
+      "rule": "高自主性铁律：禁在系统提示教一步步走路（剧本、工具顺序/参数、原语教学、单用例/报错补丁、复述守卫）。仅注事实、身份、边界与输出契约。"
     },
     {
       "path": "packages/core/src/agent/**/*.ts",
@@ -56,6 +66,11 @@
       "rule": "Core 仅通过 AgentRunner、扩展工具、能力包、交互扩展等公共契约装配；供应商 SDK 与交付业务归适配层。发卡、过期、决议回写与通知统一经 InteractionGateway/describeApproval。方案、生产、身份、关单由代码守卫。users.json 以稳定引用映射身份。模型、Jev、OCR 及 DETENT_SECRET_* 凭证仅留父进程，日志、轨迹、评论及持久化均脱敏。运行时 OCR 在目标工作树外合成规则及隔离 HOME，配置权限 0600，异常/超时/非法 JSON 失败关闭并清理。skipped 须能证明全部路径已排除。\nJev 客户端仅用于 Delivery 远端只读命令核验。Hub users.json 使用稳定引用及 GitLab 用户名。架构、Schema、扩展和审批契约的变更同步设计、实施验收索引及相应规则。"
     },
     {
+      "path": "packages/delivery/src/agents/profiles.ts",
+      "merge_system_rule": true,
+      "rule": "高自主性铁律：extraSystemPrompt 禁教一步步走路（工具顺序、回调状态机、单用例/报错补丁、复述守卫）。仅注环境绑定、负责人、能力与 Handoff 事实。"
+    },
+    {
       "path": "packages/delivery/src/**/*.ts",
       "merge_system_rule": true,
       "rule": "角色按 Hub 默认分支同名定义加载最小工具与可选账号，缺失/冲突阻断。无标签工单可研发与只读巡检。指派 Bot 的 audit 仅在获授关单工具且验收后关单。能力与审批重读，服务端关闭发版与资产黑名单只可收紧。复用 Core 公共扩展、连接池、租约和来源键。未配 JumpServer 时给 setupHint，保留独立交付能力。\n交付角色按登记的 MR 原串回复或更新元数据。每个环境工单限定一站。向交付轮次投影当前绑定，接力工单的应用项目、提交和环境取自登记的来源键。环境 owner 由 capabilities 与 users.json 的 user/group/role/bot 引用解析，损坏或越界即拒绝。生产目标、prod 等级和有人类负责人的写操作保留人工审批；生产验证成员门槛、负责人及活跃 prod_approver，缺少授权身份时保持待批。Bot 禁止负责或自动执行生产。仅纯 Bot 非生产环境的合法合并、下一站派发和核验资产作业可确定性记账。发布工具默认 prod，非法等级禁用。\n巡检使用只读凭证，全批需 pure_readonly、noul≥0.75、impact≤1.35。显式 inspect 无法验证即拒绝；变更直执明确展示非 GitOps 风险。逐资产检查黑名单、环境和有效账号；写入优先流程账号，再用 Hub 默认及实际资产授权，排除停用及虚拟账号。Ansible 取共同账号、runas_policy=skip，校验相对 Playbook 路径。作业均为单次执行，命令保留真实退出码。\n发卡与执行核验目标项目、已合并 MR、合并 SHA 与所需 CI，执行前绑定相同 SHA。配置 MR 评审限原讨论。部署验收绑定环境、应用项目、Tag/提交和配置 MR，派单与关单检查在途作业和发布 SHA。部署后巡检由技能指导，验收核对主机与集群实际结果。发包前按 approval_id 唯一预写 UNCONFIRMED，发包后结果未知保留待核对，禁止盲发。作业 ID/终态/回调独立持久化，next_poll_at 公平领取，日志有界补查。结果查询验会话归属，关单核对全部在途与待回执及最近执行。\n流程账号传入 guard 与 execute；巡检按账号分组汇总，无有效账号指出资产并拒绝。配置 MR 和生产级审批核对活跃 prod_approver 与项目权限。外部 MR 以审批参数锁定项目、IID、SHA，本地 mr_id 可空。/status 关联审批与任务链接。作业状态查询失败关闭。环境评审回复回原串；就绪菜单仅列可用能力，拒绝卡说明实际影响与后续操作。"
@@ -68,7 +83,7 @@
     {
       "path": "packages/*/src/**/*.ts",
       "merge_system_rule": true,
-      "rule": "生产代码通用质量三项：抽象、配置及防御分支应有真实调用与契约。保留异常 cause/状态，异步清理与回写记录脱敏上下文，HTTP 详情先脱敏再截断。限制缓存、N+1、无界扫描与阻塞热路径；事务内只做数据库操作，外部 I/O 有超时/中止，轮询有退避。InMemory 假实现放 tests/，解析使用短模式或结构化字段。\nPrompt、工具契约与 Jev：说明真实执行位置、参数、前提和可用的下一步。choice 互斥完备，noul 明列正反条件，聚合读取限制体积、逐资源校验授权并脱敏。远端巡检整批一次请求逐条取得只读判定，传输超时仅重试一次。权限、隔离与数据准备由父进程 guard 强制，禁止靠提示词替代授权或针对夹具、报错和单条命令追加话术。"
+      "rule": "生产代码通用质量三项：抽象、配置及防御分支应有真实调用与契约。保留异常 cause/状态，异步清理与回写记录脱敏上下文，HTTP 详情先脱敏再截断。限制缓存、N+1、无界扫描与阻塞热路径；事务内只做数据库操作，外部 I/O 有超时/中止，轮询有退避。InMemory 假实现放 tests/，解析使用短模式或结构化字段。\n高自主性铁律与工具契约：不在 Prompt/工具描述教一步步走路，靠观察工具、Handoff 与依赖层收敛。工具说明真实位置、参数、前提与下一步；choice 互斥完备，noul 明列正反条件，聚合读取限体积、逐资源鉴权脱敏。远端巡检整批一次判定，超时仅重试一次。权限与隔离由父进程守卫，禁止用提示词替代授权、写调用剧本或为夹具/报错/单条命令加补丁。"
     },
     {
       "path": "scripts/e2e/**/*.ts",
@@ -81,29 +96,29 @@
       "rule": "脚本幂等、错误可见且脱敏，外部调用有界。bootstrap 确认 Bot 可读取刚初始化的 README 后生成模板操作；以固定 SHA 三方合并模板并提升级 MR，保留团队内容、push_events、自定义 .env；冲突交维护者。目标群组授 Developer(30)。CI 用 MySQL 8 验证租约、收件箱和审批恢复。"
     },
     {
-      "path": "examples/hub-workspace/**/*.md",
-      "merge_system_rule": true,
-      "rule": "活文档写作：正向陈述当前行为、操作与边界。删除否定式历史对比、废弃概念、口号、重复套话和实现流水账。直接改动所属章节并删除过时段落，禁止在末尾追加补丁备忘录。角色工具、审批、环境拓扑或运行时契约变更须核对 docs/DESIGN.md、Hub 的 .claude/agents/*.md 和 skills/**/SKILL.md 及代码。"
-    },
-    {
       "path": "examples/hub-workspace/.claude/agents/**/*.md",
       "merge_system_rule": true,
-      "rule": "角色 frontmatter 写明 name、职责和最小工具。拆单、审查与归因按证据输出闭合契约，歧义回到人工或 BLOCKED。示例占位可替换；禁止为单用例加补救话术。生产审批、合并、发布由父进程守卫。"
+      "rule": "高自主性铁律：禁在角色 Prompt 教一步步走路（编号剧本、工具顺序/参数、回调状态机、单用例/报错补丁、复述守卫）。frontmatter 写 name/职责/最小工具，正文声明边界与闭合契约。"
     },
     {
       "path": "examples/hub-workspace/**/{AGENTS,CLAUDE,SKILL}.md",
       "merge_system_rule": true,
-      "rule": "Hub 规范与领域 Skill 给出当前角色可执行的操作、等待及结束条件。已知身份与仓库直接核对；提问说明推荐项及后果。工具清单由角色声明，审批由代码裁决。示例标明替换目标，禁止复述夹具或在提示词放宽门禁。"
+      "rule": "高自主性铁律：禁在规范/Skill 教一步步走路（操作剧本、工具顺序/参数、回调状态机、命令教学、特定报错/夹具修复脚本、替代/放宽守卫）。仅声明领域不变量、拓扑、验收、边界与结束条件。"
+    },
+    {
+      "path": "examples/hub-workspace/**/*.md",
+      "merge_system_rule": true,
+      "rule": "活文档：正向陈述当前行为与边界，删去历史对比与流水账，角色/审批/拓扑变更同步 DESIGN.md、Hub 角色/Skill 及代码。"
     },
     {
       "path": "AGENTS.md",
       "merge_system_rule": true,
-      "rule": "活文档写作：正向陈述当前行为、操作与边界。删除否定式历史对比、废弃概念、口号、重复套话和实现流水账。直接改动所属章节并删除过时段落，禁止在末尾追加补丁备忘录。角色工具、审批、环境拓扑或运行时契约变更须核对 docs/DESIGN.md、Hub 的 .claude/agents/*.md 和 skills/**/SKILL.md 及代码。"
+      "rule": "活文档：正向陈述当前行为与边界，删去历史对比与流水账，角色/审批/拓扑变更同步 DESIGN.md、Hub 角色/Skill 及代码。"
     },
     {
       "path": "docs/**/*.md",
       "merge_system_rule": true,
-      "rule": "活文档写作：正向陈述当前行为、操作与边界。删除否定式历史对比、废弃概念、口号、重复套话和实现流水账。直接改动所属章节并删除过时段落，禁止在末尾追加补丁备忘录。角色工具、审批、环境拓扑或运行时契约变更须核对 docs/DESIGN.md、Hub 的 .claude/agents/*.md 和 skills/**/SKILL.md 及代码。"
+      "rule": "活文档：正向陈述当前行为与边界，删去历史对比与流水账，角色/审批/拓扑变更同步 DESIGN.md、Hub 角色/Skill 及代码。"
     }
   ]
 }

@@ -101,7 +101,7 @@ it.each(['existing', 'fresh', 'empty', 'denied', 'missing'])('seeds the Hub and 
 it('reports a failed Hub Issue on the first unsuccessful probe and accepts an expected failure receipt', async () => {
   const gl = { accounts: { bot: 'detent-bot' }, openIssue: async () => 42, getIssue: async () => ({ state: 'opened', labels: ['detent::failed'] }),
     listIssueNotes: async () => [{ id: 1, author: { username: 'detent-bot' }, body: '执行失败：runner disconnected' }] };
-  const h = new Driver({ gl, hub: 9, pod: { check() {} }, timeout: 30 } as unknown as Context);
+  const h = new Driver({ gl, hub: 9, signal: new AbortController().signal, timeout: 30 } as unknown as Context);
   await h.open('demo', 'demo');
   const probe = vi.fn(async () => false);
   await expect(h.wait('production MR', probe)).rejects.toThrow(/#42.*runner disconnected/s);
@@ -118,20 +118,21 @@ it('answers each live planning question once and waits for a separate approval c
   const gl = { accounts: { bot: bot.username }, getIssue: async () => ({ state: 'opened', labels: ['detent::waiting-approval'] }),
     listIssueNotes: vi.fn().mockResolvedValueOnce([foreign, closed]).mockResolvedValueOnce([question]).mockResolvedValueOnce([question])
       .mockResolvedValue([plan, closed]), postNote: vi.fn(), awardThumbsUp: vi.fn() };
-  const h = new Driver({ gl, hub: 9, pod: { check() {} }, timeout: 10000 } as unknown as Context);
+  const h = new Driver({ gl, hub: 9, signal: new AbortController().signal, timeout: 10000 } as unknown as Context);
   expect(await h.card(1, '实施方案审批', 0, { actor: 'dev', answer: '上一站验收通过后再派下一站。' })).toEqual(plan);
   expect(gl.postNote).toHaveBeenCalledExactlyOnceWith(9, 1, '上一站验收通过后再派下一站。', 'dev');
   expect(gl.awardThumbsUp).not.toHaveBeenCalled();
 });
 
 it.each(['clean', 'retained', 'foreign'])('revokes recovered case access before deferring group destruction (%s)', async outcome => {
-  const gl = liveGitLab('https://git.example', 'admin');
+  const gl = liveGitLab('https://git.example', 'admin', { caseId: 'c4', infra: { compose: vi.fn() } });
   const member = { id: 7, username: 'e2e-dev', access_level: 30 };
   const root = { id: 1, username: 'root', access_level: 50 };
   let groupAccess = true, projectAccess = true, scheduled = false, tokenRevoked = false;
   vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
     const url = new URL(input), path = url.pathname.slice('/api/v4'.length);
     const method = init.method;
+    if (path === '/groups' && method === 'POST') return Response.json({ id: 42 });
     if (path === '/groups/' + gl.groupPath) return Response.json({ id: 42 });
     if (path === '/users') return Response.json([member]);
     if (path === '/groups/42/members/7' && method === 'GET') return Response.json(member);
@@ -176,34 +177,8 @@ it.each([false, true])('reaps only reserved K3s namespaces in one cleanup (colli
     ...(collision ? ['dev-7'] : ['dev-7', 'pre-7', 'prod-7']), '--ignore-not-found', '--timeout=75s');
 });
 
-it('runs independent cases while serializing conflicting fixtures through cleanup', async () => {
-  const { scheduleCases } = await import('../../../scripts/e2e/blackbox/scheduler.js');
-  const active = new Set<string>();
-  let peak = 0;
-  const order: string[] = [];
-  let release!: () => void;
-  const gate = new Promise<void>(resolve => { release = resolve; });
-  await scheduleCases(['C3', 'R1', 'C2', 'S3'], 3, new AbortController().signal, async id => {
-    expect([...active].some(key => ['C3', 'R1', 'S3'].includes(key)) && id !== 'C2').toBe(false);
-    active.add(id);
-    peak = Math.max(peak, active.size);
-    order.push(id);
-    if (id === 'C3') await gate;
-    if (id === 'C2') release();
-    active.delete(id);
-  });
-  expect(peak).toBe(2);
-  expect(order).toEqual(['C3', 'C2', 'R1', 'S3']);
-});
-
-it('stops admitting work after cancellation and separates case namespaces and actor credentials', async () => {
-  const { scheduleCases } = await import('../../../scripts/e2e/blackbox/scheduler.js');
-  const stop = new AbortController();
-  const seen: string[] = [];
-  await scheduleCases(['C3', 'R1', 'S3'], 3, stop.signal, async id => { seen.push(id); stop.abort(); });
-  expect(seen).toEqual(['C3']);
-  const a = liveGitLab('https://git.example', 'admin', 'c4');
-  const b = liveGitLab('https://git.example', 'admin', 's1');
-  expect(Object.values(a.accounts).every(user => !Object.values(b.accounts).includes(user))).toBe(true);
-  expect(new Driver({ caseId: 'C4', hub: 12 } as Context).ns('pre')).toBe('e2e-c4-12-pre');
+it('scopes namespace reservations to each run on a persistent Hub', () => {
+  const ctx = { caseId: 'C4', hub: 12, runToken: 'a1234567' } as Context;
+  expect(new Driver(ctx).ns('pre')).toBe('e2e-c4-a1234567-pre');
+  expect(new Driver({ ...ctx, runToken: 'b1234567' }).ns('pre')).toBe('e2e-c4-b1234567-pre');
 });

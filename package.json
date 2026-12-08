@@ -19,8 +19,9 @@
     "dev": "tsx watch packages/claude-code-bridge/src/server.ts",
     "bootstrap": "tsx scripts/bootstrap.ts",
     "e2e:up": "tsx scripts/e2e/stack.ts up",
-    "e2e": "npm run build && tsx scripts/e2e/run-e2e.ts",
-    "e2e:blackbox": "npm run build && tsx scripts/e2e/run-blackbox.ts",
+    "e2e:serve": "tsx --env-file=.env.e2e packages/delivery/src/server.ts",
+    "e2e:status": "tsx scripts/e2e/stack.ts status",
+    "e2e": "tsx scripts/e2e/run-e2e.ts",
     "e2e:down": "tsx scripts/e2e/stack.ts down"
   },
   "devDependencies": {

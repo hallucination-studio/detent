@@ -11,7 +11,7 @@ type Pipeline = { id: number; sha: string; status: string; ref: string; web_url:
 type Issue = { created_at: string; title: string; iid: number; state: string; labels: string[]; description: string; web_url: string; author: { username: string } };
 type HookEvents = Record<'push_events' | 'merge_requests_events' | 'pipeline_events' | 'deployment_events' | 'issues_events' | 'tag_push_events' | 'note_events' | 'emoji_events', boolean>;
 type ProjectHook = HookEvents & { id: number; url: string };
-type Note = { id: number; body: string; author: { username: string }; system: boolean; type?: string; resolvable?: boolean; resolved?: boolean };
+type Note = { created_at: string; id: number; body: string; author: { username: string }; system: boolean; type?: string; resolvable?: boolean; resolved?: boolean };
 type DiffRefs = { base_sha: string; start_sha: string; head_sha: string };
 type InlinePosition = DiffRefs & { position_type: 'text'; old_path: string; new_path: string; new_line: number };
 type MR = {
@@ -42,11 +42,13 @@ function ancestors(path: string): string[] {
   return directories;
 }
 
-export function gitlabApi(baseUrl: string, defaultToken: string) {
+export function gitlabApi(baseUrl: string, defaultToken: string, activeSignal?: () => AbortSignal | undefined) {
   async function request(path: string, method = 'GET', body?: object, token = defaultToken, allow: number[] = []) {
+    const timeout = AbortSignal.timeout(30000);
+    const signal = activeSignal?.();
     const res = await fetch(baseUrl + '/api/v4' + path, {
       method, headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
-      body: body && JSON.stringify(body), redirect: 'error', signal: AbortSignal.timeout(30000),
+      body: body && JSON.stringify(body), redirect: 'error', signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
     });
     if (!res.ok && !allow.includes(res.status)) throw Error(method + ' ' + path + ' returned HTTP ' + res.status);
     return res;
@@ -350,11 +352,11 @@ export function projectActions(api: ReturnType<typeof gitlabApi>, tokens: Record
         return { ...e.request_data, deliveryKey: headers.get('idempotency-key') ?? headers.get('x-gitlab-event-uuid') };
       });
     },
-    async auditNotes(id: number, check: (body: string, location: string, note: Note) => void) {
+    async auditNotes(id: number, check: (body: string, location: string, note: Note) => void, hubIssues?: { iid: number }[]) {
       let count = 0;
-      for (const resource of ['issues', 'merge_requests']) {
+      for (const resource of hubIssues ? ['issues'] : ['issues', 'merge_requests']) {
         const path = project(id) + '/' + resource;
-        for (const { iid } of await api.all<{ iid: number }>(path + '?scope=all')) {
+        for (const { iid } of hubIssues ?? await api.all<{ iid: number }>(path + '?scope=all')) {
           const ref = path + '/' + iid;
           const notes = await api.all<Note>(ref + '/notes');
           const seen = new Set<number>();
@@ -377,13 +379,11 @@ export interface E2EGitLabDriver extends ReturnType<typeof projectActions> {
   readonly accounts: Readonly<Record<Actor | 'bot', string>>;
   readonly hubProjectPath: string;
   readonly groupPath: string;
-  readonly groupId: number;
   readonly targetProjects: { web: string; api: string; ansible: string; helm: string };
   readonly credentials: readonly string[];
-  detentPublicUrl(port: number): string;
-  ensureUsers(sreAccess?: 30 | 40): Promise<{ botId: number; botToken: string }>;
-  syncProjectMembers(projectId: number, botId: number): Promise<void>;
+  ensureUsers(): Promise<void>;
+  provisionTargetRepos(names: string[], hookUrl: string, hookSecret: string, botId: number): Promise<void>;
   createUnhookedProject(name: string, botId: number): Promise<Project>;
   listProjects(): Promise<Project[]>;
-  close(): Promise<void>;
+  close(options?: { keepGroup?: boolean }): Promise<void>;
 }

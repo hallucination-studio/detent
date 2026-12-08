@@ -1,437 +1,220 @@
-import { buildCaseImage, reserveCasePort, startCasePod } from './case-pod.js';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { setTimeout as delay } from 'node:timers/promises';
-import { parseArgs, parseEnv, promisify } from 'node:util';
-import { redactGitUrl } from '../../packages/core/src/gitlab/redact.js';
-import { createPool, createConnection, type Pool, type RowDataPacket } from 'mysql2/promise';
-import { bootstrap } from '../bootstrap.js';
+import { parseArgs, parseEnv } from 'node:util';
 import { caseRepositories, liveGitLab, purgeScheduledGroups } from './live-gitlab.js';
+import { gitlabApi } from './gitlab-driver.js';
 import { seedFixture } from './fixtures.js';
-import { Scenario, runScenario, sopNames, withReleaseTopology, type SopName } from './sop-scenarios.js';
-import { seedReleasePipeline } from './scenario-checks.js';
-import { clusterAccess, loadStackState, stackEnvironments, stopCaseJobs, UnconfirmedCaseShutdown, type RealE2EStackState } from './stack.js';
-import { ensureLocalHelmPath } from './toolchain.js';
+import { loadStackState, stackEnvironments, verifyLiveStackAndDetent, resetTargetNode, type RealE2EStackState } from './stack.js';
+import { Driver, run } from './blackbox/driver.js';
+import { startMcpServer } from './blackbox/mcp-mock-server.js';
+import * as autonomy from './blackbox/suite-autonomy.js';
+import * as core from './blackbox/suite-core.js';
+import * as resilience from './blackbox/suite-resilience.js';
+import * as security from './blackbox/suite-security.js';
+import * as extensibility from './blackbox/suite-extensibility.js';
+import * as promotion from './blackbox/suite-promotion.js';
+import { infraFromState } from './infra.js';
+import type { Context } from './blackbox/types.js';
 
+const suites = { core, resilience, security, extensibility, autonomy, promotion };
 const root = fileURLToPath(new URL('../../', import.meta.url));
-const run = promisify(execFile);
+const cases = Object.entries(suites).flatMap(([suite, entries]) =>
+  Object.entries(entries).map(([id, execute]) => ({ suite, id, execute })));
+type TestCase = typeof cases[number];
 
-function selectedSops(): SopName[] {
-  const { values } = parseArgs({ options: { sop: { type: 'string', default: 'all' }, help: { type: 'boolean', short: 'h' } } });
+function select() {
+  const { values } = parseArgs({ options: { suite: { type: 'string' }, case: { type: 'string' }, keep: { type: 'boolean' }, help: { type: 'boolean', short: 'h' } } });
   if (values.help) {
-    console.log('Usage: npm run e2e -- --sop=all|' + sopNames.join(','));
-    console.log('sop11 first runs sop10 to deploy the release used by the production rollback.');
-    return [];
+    console.log('npm run e2e -- [--suite=core|resilience|security|extensibility|autonomy|promotion|all] [--case=C1,C3] [--keep]\nDefault suite: core. --case alone selects across all suites.');
+    for (const [name, entries] of Object.entries(suites)) console.log(name + '  ' + Object.keys(entries).join(', '));
+    return { selected: [], keep: false };
   }
-  if (values.sop === 'all') return sopNames;
-  const names = values.sop!.split(',').map(s => s.trim());
-  for (const name of names) {
-    if (!sopNames.includes(name as SopName)) throw Error('Expected --sop=all or a selection from ' + sopNames.join(','));
+  const groups = (values.suite ?? (values.case === undefined ? 'core' : 'all')).split(',').map(s => s.trim());
+  for (const name of groups) if (name !== 'all' && !Object.hasOwn(suites, name)) throw Error('Unknown suite: ' + name);
+  let selected = cases.filter(c => groups.includes('all') || groups.includes(c.suite));
+  if (values.case !== undefined) {
+    const ids = values.case.split(',').map(s => s.trim());
+    for (const id of ids) if (!selected.some(c => c.id === id)) throw Error('Unknown case or case outside selected suites: ' + id);
+    selected = selected.filter(c => ids.includes(c.id));
   }
-  return [...new Set(names as SopName[])];
+  return { selected, keep: values.keep ?? false };
 }
 
-async function modelConfig() {
-  const file = join(root, '.env');
-  const env = parseEnv(await readFile(file, 'utf8').catch(error => {
-    if (error.code === 'ENOENT') throw Error('Missing .env. Configure AGENT_API_KEY and JEV_API_KEY for the real E2E run.');
-    throw error;
-  }));
-  const required = ['AGENT_API_KEY', 'JEV_API_KEY', 'AGENT_BASE_URL', 'AGENT_MODEL', 'JEV_PROVIDER', 'JEV_BASE_URL', 'JEV_MODEL'];
-  const missing = required.filter(key => !env[key]?.trim());
-  if (missing.length) throw Error('Missing real model configuration in .env: ' + missing.join(', '));
-  assert.ok(['bailian', 'typesafe', 'custom'].includes(env.JEV_PROVIDER!.trim().toLowerCase()), 'Enable a real JEV_PROVIDER in .env');
-  const keys = [...required, 'AGENT_MAX_TURNS', 'JEV_TIMEOUT_MS',
-    'OCR_API_KEY'];
-  if (process.env.AGENT_MAX_TURNS) env.AGENT_MAX_TURNS = process.env.AGENT_MAX_TURNS;
-  return Object.fromEntries(keys.filter(key => env[key]?.trim()).map(key => [key, env[key]!]));
-}
-
-class CredentialAudit {
+class Audit {
+  private readonly diagnostics = { gitlabAccess: 0, planInput: 0, model400: 0, gitlab404: 0 };
   private forms = new Set<string>();
-  add(...values: string[]) {
-    for (const value of values.filter(Boolean)) {
-      for (const form of [value, encodeURIComponent(value), JSON.stringify(value).slice(1, -1),
-        Buffer.from(value).toString('base64'), Buffer.from('oauth2:' + value).toString('base64')]) this.forms.add(form);
+  private locations = new Set<string>();
+  add(...secrets: (string | undefined)[]) {
+    for (const s of secrets) if (s) {
+      for (const v of [s, encodeURIComponent(s), JSON.stringify(s).slice(1, -1), Buffer.from(s).toString('base64'),
+        Buffer.from('oauth2:' + s).toString('base64')]) this.forms.add(v);
     }
   }
-  check(text: string, location: string) {
-    if (/\bglpat-[\w-]{20,}|https?:\/\/oauth2:(?!\*{3}@)[^\s/@]+@/i.test(text)) throw Error('Exposed GitLab credential in ' + location);
-    for (const form of this.forms) {
-      if (text.includes(form)) throw Error('Credential leak in ' + location);
-    }
+  private hideCredentials(text: string) {
+    for (const s of this.forms) text = text.replaceAll(s, '[REDACTED]');
+    return text.replace(/\bglpat-[\w-]{16,}|https?:\/\/oauth2:(?!\*\*\*@)[^\s/@]+@/gi, '[REDACTED]');
   }
-  redact(text: string) {
-    for (const form of this.forms) text = text.replaceAll(form, '[redacted]');
-    return redactGitUrl(text).replace(/\bglpat-[\w-]{20,}/gi, '[redacted]');
+  private hidePaths(text: string) {
+    return text.replaceAll('/tmp/detent-sandboxes', '[SANDBOX]')
+      .replace(/\/(?:private\/)?(?:var|tmp)\/[^\s"'<>]*?\/turn-[a-f\d-]{36}\b/gi, '[SANDBOX]');
+  }
+  redact(text: string) { return this.hidePaths(this.hideCredentials(text)); }
+  scan(text: string, where: string) {
+    if (text.includes('发言人缺少此 GitLab 资源的访问权限')) this.diagnostics.gitlabAccess++;
+    if (text.includes('请先写好精炼方案')) this.diagnostics.planInput++;
+    if (text.includes('Model HTTP 400')) this.diagnostics.model400++;
+    if (text.includes('[detent:gitlab]') && text.includes('HTTP 404')) this.diagnostics.gitlab404++;
+    const safe = this.hideCredentials(text);
+    if (safe !== text) this.locations.add(where + ' (credential)');
+    if (this.hidePaths(safe) !== safe) this.locations.add(where + ' (sandbox path)');
+  }
+  verify(caseId: string) {
+    console.log(caseId + ' diagnostic matches ' + JSON.stringify(this.diagnostics));
+    if (this.locations.size) throw Error('Leak audit failed at ' + [...this.locations].join(', '));
   }
 }
 
+const hubFiles = ['users.json', 'capabilities.json', 'AGENTS.md', 'skills/env-topology/SKILL.md', 'skills/triage/SKILL.md',
+  '.claude/agents/code-delivery.md', 'skills/release-notes/SKILL.md', '.claude/agents/change-manager.md'];
 
-
-async function auditRows(db: Pool, projects: number[], audit: CredentialAudit) {
-  let count = 0;
-  const diagnostics = { gitlabAccess: 0, planInput: 0, model400: 0 };
-  const toolIds = new Set<string>();
-  if (!projects.length) return count;
-  const [sessions] = await db.query<RowDataPacket[]>('SELECT id FROM issue_sessions WHERE hub_project_id IN (?)', [projects]);
-  for (const session of sessions) {
-    let seq = 0;
-    for (;;) {
-      const [rows] = await db.execute<RowDataPacket[]>(
-        'SELECT * FROM session_messages WHERE session_id=? AND seq>? ORDER BY seq LIMIT 100', [session.id, seq]);
-      if (!rows.length) break;
-      for (const row of rows) {
-        const location = 'session_messages row ' + row.id;
-        audit.check(row.raw_json_line, location);
-        audit.check(JSON.stringify(row), location);
-        // Scan decoded string fields too, including JSON-escaped Unicode and slashes.
-        const entry = JSON.parse(row.raw_json_line, (key, value) => {
-          audit.check(key, location);
-          if (typeof value === 'string') audit.check(value, location);
-          return value;
-        });
-        if (Array.isArray(entry.message?.content)) for (const block of entry.message.content) {
-          if (block.type === 'tool_use') toolIds.add(block.id);
-          if (block.type !== 'tool_result') continue;
-          const content = JSON.stringify(block.content) ?? '';
-          if (content.includes('发言人缺少此 GitLab 资源的访问权限')) diagnostics.gitlabAccess++;
-          if (content.includes('请先写好精炼方案')) diagnostics.planInput++;
-          if (content.includes('Model HTTP 400')) diagnostics.model400++;
-        }
-        seq = row.seq;
-        count++;
-      }
-    }
-    const [executions] = await db.execute<RowDataPacket[]>('SELECT * FROM delivery_executions WHERE session_id=?', [session.id]);
-    for (const row of executions) {
-      for (const field of Object.values(row)) {
-        audit.check(typeof field === 'string' ? field : JSON.stringify(field), 'delivery_executions row ' + row.id);
-      }
-      count++;
-    }
+async function runCase(test: TestCase, stack: RealE2EStackState, env: NodeJS.ProcessEnv, keep: boolean, signal: AbortSignal) {
+  let currentSignal: AbortSignal | undefined = signal;
+  const activeSignal = () => currentSignal;
+  const infra = infraFromState(stack, activeSignal);
+  const gl = liveGitLab(stack.gitlabUrl, stack.gitlabAdminToken, { caseId: test.id, hubProjectPath: stack.hubProjectPath, infra, activeSignal });
+  const hub = stack.hubProjectId, hookUrl = stack.detentPublicUrl + '/webhooks/gitlab';
+  const groupLink = stack.gitlabUrl + '/' + gl.groupPath;
+  const audit = new Audit();
+  audit.add(stack.gitlabAdminToken, stack.mysql.password, stack.jumpserverAccessKeyId, stack.jumpserverAccessKeySecret,
+    stack.botToken, stack.webhookSecret, stack.customMcpToken, env.AGENT_API_KEY, env.JEV_API_KEY, env.OCR_API_KEY);
+  const cleanup: Context['cleanup'] = [];
+  const errors: string[] = [];
+  const detail = (e: unknown): string => e instanceof AggregateError ? [e.message, ...e.errors.map(detail)].join('\n') :
+    e instanceof Error ? e.message : String(e);
+  async function finish(name: string, fn: () => Promise<unknown>) {
+    try { await fn(); } catch (error) { errors.push(name + ': ' + detail(error)); }
   }
-  const [watches] = await db.query<RowDataPacket[]>(
-    'SELECT w.id, w.reason, w.result_summary FROM session_watches w JOIN issue_sessions s ON s.id=w.session_id WHERE s.hub_project_id IN (?)', [projects]);
-  for (const row of watches) {
-    audit.check(row.reason, 'session_watches reason ' + row.id);
-    audit.check(row.result_summary ?? '', 'session_watches result_summary ' + row.id);
-    count++;
-  }
-  console.log('SOP transcript tools=' + toolIds.size + ' diagnostic matches ' + JSON.stringify(diagnostics));
-  return count;
-}
-
-async function deleteSessions(db: Pool, projects: number[]) {
-  if (!projects.length) return;
-  const conn = await db.getConnection();
+  const timeout = Number(process.env.E2E_PHASE_TIMEOUT_MS ?? 240000);
+  assert.ok(Number.isSafeInteger(timeout) && timeout > 0, 'Invalid E2E_PHASE_TIMEOUT_MS');
+  const hubBaselineIid = (await gl.listIssues(hub)).reduce((max, i) => Math.max(max, i.iid), 0);
+  const restoreHub = await gl.snapshotFiles(hub, hubFiles);
+  let driver: Driver | undefined;
+  let mcp: Context['mcp'];
+  const reset = ['C3', 'R1', 'S3'].includes(test.id);
+  let resetStarted = false;
+  const issuesLink = stack.gitlabUrl + '/' + stack.hubProjectPath + '/-/issues';
+  console.log(test.id + '  ' + groupLink);
   try {
-    await conn.beginTransaction();
-    const owned = 'SELECT id FROM issue_sessions WHERE hub_project_id IN (?)';
-    for (const table of ['delivery_executions', 'session_watches', 'session_merge_requests', 'approval_requests', 'session_worktrees', 'session_inbox', 'session_messages']) {
-      await conn.query('DELETE FROM ' + table + ' WHERE session_id IN (' + owned + ')', [projects]);
+    signal.throwIfAborted();
+    await gl.ensureUsers();
+    audit.add(...gl.credentials);
+    const repos = caseRepositories(gl, test.id);
+    await gl.provisionTargetRepos(repos.names, hookUrl, stack.webhookSecret, stack.botUserId);
+    const { hub: project, targets, api, web, ansible, helm } = await repos.load();
+    assert.equal(project.id, hub, 'Saved Hub project ID differs from its GitLab path');
+    if (api.id) await gl.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Import service configuration');
+    if (['C3', 'R1'].includes(test.id)) await seedFixture(gl, ansible.id, 'ansible-infra');
+    if (['C4', 'R2', 'S1'].includes(test.id)) await seedFixture(gl, helm.id, 'helm-charts');
+    if (test.id === 'AUTO3') {
+      const caps = JSON.parse(await gl.getFile(hub, 'capabilities.json'));
+      caps.jumpserver.environments = stackEnvironments('user:e2e-sre');
+      caps.jumpserver.default_account = 'ops';
+      await gl.upsertFile(hub, 'capabilities.json', JSON.stringify(caps), 'Configure release owners');
     }
-    await conn.query('DELETE FROM issue_sessions WHERE hub_project_id IN (?)', [projects]);
-    await conn.commit();
+    if (reset) { resetStarted = true; resetTargetNode(stack); }
+    if (test.id === 'E1') mcp = await startMcpServer(stack.customMcpToken);
+    driver = new Driver({ gl, hub, infra, caseId: test.id, hubBaselineIid, runToken: gl.groupPath.split('-').at(-1)!,
+      signal, timeout, botId: stack.botUserId, web, api, ansible, helm, hookUrl, hookSecret: stack.webhookSecret,
+      target: stack.targetContainerName, mcp, cleanup, addSecrets: (...values) => audit.add(...values) });
+    if (test.suite === 'autonomy') {
+      for (const id of [hub, ...targets.map(p => p.id)]) {
+        for (const actor of ['dev', 'sre'] as const)
+          await driver.wait('project visible to ' + actor, () => gl.projectVisibleTo(id, actor), 60000);
+      }
+    }
+    const hook = await driver.hook(hub);
+    assert.ok(hook.issues_events && hook.note_events && hook.emoji_events, 'Hub webhook lacks required events');
+    signal.throwIfAborted();
+    await test.execute(driver);
+    signal.throwIfAborted();
   } catch (error) {
-    await conn.rollback();
-    throw error;
-  } finally { conn.release(); }
-}
-
-function message(error: unknown): string {
-  if (error instanceof AggregateError) return [error.message, ...error.errors.map(message)].join('\n');
-  return error instanceof Error ? error.message : String(error);
-}
-
-async function runIsolated(name: SopName, signal: AbortSignal, image: string) {
-  const selected: SopName[] = name === 'sop11' ? ['sop10','sop11'] : [name];
-  const models = await modelConfig();
-  let stack: RealE2EStackState;
-  try { stack = await loadStackState(); }
-  catch (cause) { throw Error('Cannot load the real E2E stack state. Run npm run e2e:up first.', { cause }); }
-  const timeoutMs = Number(process.env.E2E_PHASE_TIMEOUT_MS ?? 150000);
-  assert.ok(Number.isSafeInteger(timeoutMs) && timeoutMs > 0, 'Invalid E2E_PHASE_TIMEOUT_MS');
-  const sopTimeoutMs = Number(process.env.E2E_SOP_TIMEOUT_MS ?? 420000);
-  assert.ok(Number.isSafeInteger(sopTimeoutMs) && sopTimeoutMs > 0 && sopTimeoutMs <= 600000,
-    'E2E_SOP_TIMEOUT_MS must be between 1 and 600000');
-  const gitlab = liveGitLab(stack.gitlabUrl, stack.gitlabAdminToken);
-  const audit = new CredentialAudit();
-  const hookSecret = randomBytes(32).toString('hex');
-  audit.add(models.AGENT_API_KEY, models.JEV_API_KEY, models.OCR_API_KEY ?? '', stack.gitlabAdminToken, stack.mysql.password,
-    stack.jumpserverAccessKeyId, stack.jumpserverAccessKeySecret, hookSecret);
-  const tmp = await mkdtemp(join(tmpdir(), 'detent-real-e2e-'));
-  const schema = 'detent-e2e-sop-' + randomBytes(16).toString('hex');
-  const adminConfig = { ...stack.mysql };
-  let admin: Awaited<ReturnType<typeof createConnection>> | undefined;
-  let keepSchema = false, gitlabClosed = false;
-  stack.mysql.database = schema;
-  const db = createPool({ ...stack.mysql, timezone: 'Z', connectTimeout: 5000, connectionLimit: 3 });
-  const errors: unknown[] = [];
-  const timings: { sop: SopName; result: string; seconds: string }[] = [];
-  const projectIds = new Set<number>();
-  let pod: ReturnType<typeof startCasePod> | undefined;
-  let reservation: Awaited<ReturnType<typeof reserveCasePort>> | undefined;
-  let restoreHub: (() => Promise<void>) | undefined;
-  let ready = false;
-  const checkRunning = () => { signal.throwIfAborted(); pod?.check(); };
-
-  try {
-    admin = await createConnection(adminConfig);
-    await admin.query('CREATE DATABASE ??', [schema]);
-    console.log('Provisioning ' + name + ' in ' + gitlab.hubProjectPath);
-    await db.query('SELECT 1').catch(() => { throw Error('Cannot reach stack MySQL. Run npm run e2e:up first.'); });
-    const { botId, botToken } = await gitlab.ensureUsers();
-    audit.add(...gitlab.credentials);
-    checkRunning();
-    reservation = await reserveCasePort();
-    const { port } = reservation;
-    const publicUrl = gitlab.detentPublicUrl(port);
-    const envFile = join(tmp, '.env');
-    const repos = caseRepositories(gitlab, name);
-    await bootstrap({
-      GITLAB_BASE_URL: stack.gitlabUrl, GITLAB_ADMIN_TOKEN: stack.gitlabAdminToken,
-      GITLAB_TOKEN: botToken, GITLAB_WEBHOOK_SECRET: hookSecret, DETENT_BOT_USERNAME: 'detent-bot',
-      DETENT_PUBLIC_URL: publicUrl, DETENT_HUB_PROJECT: gitlab.hubProjectPath, DETENT_TARGET_PROJECTS: repos.paths.join(','),
-    }, ['--env-out', envFile], { signal: AbortSignal.any([signal, AbortSignal.timeout(240000)]), log: line => audit.check(line, 'bootstrap') });
-    const config = parseEnv(await readFile(envFile, 'utf8'));
-    const { hub, targets, web, api, ansible, helm } = await repos.load();
-    for (const p of [hub, ...targets]) projectIds.add(p.id);
-    await Promise.all([...projectIds].map(id => gitlab.syncProjectMembers(id, botId)));
-    if (['sop10','sop11','sop13'].includes(name)) await seedReleasePipeline(gitlab, web.id);
-    assert.equal(hub.id, Number(config.GITLAB_HUB_PROJECT_ID));
-    const webhookUrl = publicUrl + '/webhooks/gitlab';
-    const hubHooks = (await gitlab.hooks(hub.id)).filter(h => h.url === webhookUrl);
-    assert.equal(hubHooks.length, 1, 'Bootstrap must install one Detent webhook on the Hub');
-    for (const event of ['merge_requests_events', 'pipeline_events', 'deployment_events', 'issues_events', 'tag_push_events', 'note_events', 'emoji_events'] as const)
-      assert.equal(hubHooks[0][event], true, 'Bootstrap did not enable Hub webhook ' + event);
-    restoreHub = await gitlab.snapshotFiles(hub.id, ['users.json', 'capabilities.json', 'AGENTS.md']);
-    await gitlab.upsertFile(hub.id, 'users.json', JSON.stringify({
-      version: 1,
-      users: [
-        { id: 'e2e-sre', display_name: 'E2E SRE', active: true, roles: ['prod_approver', 'mr_approver'],
-          gitlab: { username: 'e2e-sre' }, channels: { email: 'sre@e2e.local' } },
-        { id: 'e2e-dev', display_name: 'E2E Dev', active: true, roles: [],
-          gitlab: { username: 'e2e-dev' }, channels: { email: 'dev@e2e.local' } },
-      ],
-      groups: { sre: ['e2e-sre'], reviewers: ['e2e-sre'] },
-    }, null, 2) + '\n', 'Seed E2E approval identities');
-    if (api.id) await gitlab.upsertFile(api.id, 'service.conf', 'port=19092\n', 'Seed service port configuration');
-    await Promise.all([
-      ansible.id && seedFixture(gitlab, ansible.id, 'ansible-infra'),
-      helm.id && seedFixture(gitlab, helm.id, 'helm-charts'),
-    ]);
-    const capabilities = JSON.parse(await gitlab.getFile(hub.id, 'capabilities.json'));
-    capabilities.jumpserver.base_url = stack.jumpserverUrl;
-    capabilities.jumpserver.environments = stackEnvironments();
-    await gitlab.upsertFile(hub.id, 'capabilities.json', JSON.stringify(capabilities, null, 2) + '\n', 'Connect the local JumpServer');
-    const hubInstructions = await gitlab.getFile(hub.id, 'AGENTS.md');
-    await gitlab.upsertFile(hub.id, 'AGENTS.md', [
-      hubInstructions, '',
-      '目标机仅授权 ops 普通账号。/etc/detent-demo 和其中的 app.conf 归 ops:ops 管理。维护此目录及文件时沿用现有属主和权限，以 ops 直接执行，作业不使用 sudo 或 become。',
-      '本栈的 JumpServer 作业会掩码名为 key 的模板字段。Playbook 请使用业务含义明确的变量名。',
-      '所有发布机共用 K3s 验证集群。部署后检查 Helm 状态、Deployment 可用副本与实际运行镜像。', clusterAccess, '',
-    ].join('\n'), 'Document the E2E host permissions and verification cluster');
-    checkRunning();
-
-    const helmPath = await ensureLocalHelmPath();
-    console.log('Starting Delivery on port ' + port);
-    await reservation.close();
-    const podId = 'delivery-' + hub.id;
-    pod = startCasePod(image, {
-      ...config, ...models, TZ: 'UTC', POD_ID: podId, HOST: '0.0.0.0', PORT: String(port),
-      EPHEMERAL_ROOT: '/tmp/detent-sandboxes', MYSQL_HOST: stack.mysql.host, MYSQL_PORT: String(stack.mysql.port),
-      MYSQL_USER: stack.mysql.user, MYSQL_PASSWORD: stack.mysql.password, MYSQL_DATABASE: stack.mysql.database,
-      DETENT_SECRET_JMS_AK_ID: stack.jumpserverAccessKeyId, DETENT_SECRET_JMS_AK_SECRET: stack.jumpserverAccessKeySecret,
-      ...(selected.includes('sop16') && { WATCHDOG_INTERVAL_MS: '15000' }),
-      DELIVERY_JOB_POLL_INTERVAL_MS: '1000',
-    }, signal, gitlab.groupPath);
-    const child = await pod.started;
-    for (const stream of [child.stdout, child.stderr])
-      createInterface({ input: stream }).on('line', line => console.log('[delivery] ' + audit.redact(line)));
-    const context = { db, gitlab, stack, hub: hub.id, web, api, ansible, helm, groupPath: gitlab.groupPath, helmPath, botId, timeoutMs,
-      redact: (text: string) => audit.redact(text), webhookUrl, checkRunning, registerProject: (id: number) => projectIds.add(id) };
-    const h = new Scenario(context);
-    let lastHealth = 'no response';
-    try {
-      await h.until('healthy Delivery Pod ' + podId, async () => {
-        const health = await fetch('http://127.0.0.1:' + port + '/healthz', { signal: AbortSignal.timeout(2000) }).catch(error => {
-          lastHealth = message(error);
-          return undefined;
-        });
-        if (!health) return;
-        lastHealth = 'HTTP ' + health.status;
-        return health.ok && (await health.json()).podId === podId;
-      }, 60000);
-      ready = true;
-    } catch (cause) { throw Error(message(cause) + ' (last health probe: ' + lastHealth + ')', { cause }); }
-
-    async function runSop(name: SopName) {
-      checkRunning();
-      const start = performance.now();
-      console.log('Starting ' + name);
-      let result = 'FAILED';
-      try {
-        // The release loops and SOP16 each exercise multiple Issue lifecycles.
-        const budget = ['sop10', 'sop13', 'sop16'].includes(name) && process.env.E2E_SOP_TIMEOUT_MS === undefined ? 600000 : sopTimeoutMs;
-        await runScenario(name, { ...context, sopDeadline: start + budget });
-        checkRunning();
-        result = 'passed';
-      } catch (error) {
-        const summary = name + ' failed: ' + audit.redact(message(error));
-        errors.push(Error(summary));
-        console.error(summary);
-        checkRunning();
-      } finally {
-        const seconds = ((performance.now() - start) / 1000).toFixed(1);
-        timings.push({ sop: name, result, seconds });
-        console.log(name + ' ' + result + ' (' + seconds + 's)');
-      }
-      return result === 'passed';
-    }
-    for (const name of selected) {
-      if (name === 'sop11' && selected.includes('sop10')) continue;
-      if (name === 'sop10' || name === 'sop11') {
-        await withReleaseTopology(context, async () => {
-          const deployed = await runSop('sop10');
-          if (selected.includes('sop11')) {
-            if (deployed) await runSop('sop11');
-            else timings.push({ sop: 'sop11', result: 'skipped (sop10 failed)', seconds: '0' });
-          }
-        });
-      } else if (name === 'sop12') await withReleaseTopology(context, async () => { await runSop(name); });
-      else await runSop(name);
-    }
-  } catch (error) { errors.push(error); }
-  finally {
-    async function finish(label: string, fn: () => Promise<void>) {
-      try { await fn(); }
-      catch (error) { errors.push(Error(label + ': ' + message(error))); }
-    }
-    try { await pod?.stop(); }
-    catch (error) { keepSchema = true; errors.push(Error('Pod 关闭未确认，保留用例库 ' + schema + ': ' + message(error))); }
-    await finish('Close reserved port', async () => { await reservation?.close(); });
-    if (ready) {
-      try { await stopCaseJobs(stack); }
-      catch (error) { keepSchema = true; errors.push(Error('保留待核对的用例库 ' + schema + ': ' + message(error))); }
-    }
-    if (restoreHub) await finish('Restore Hub configuration', restoreHub);
-    audit.add(...gitlab.credentials);
-    await finish('Discover run projects', async () => {
-      for (const p of await gitlab.listProjects()) projectIds.add(p.id);
+    currentSignal = undefined;
+    errors.push(detail(error));
+    await finish('Hub diagnosis', async () => {
+      const info = await driver?.issueDiagnostic(text => audit.redact(text));
+      if (info) errors.push(info);
     });
-    if (projectIds.size) {
-      console.log('Auditing GitLab notes and MySQL records');
-      let notes = 0;
-      const samples = new Set<string>();
-      for (const id of projectIds) {
-        await finish('Audit GitLab project ' + id, async () => {
-          const [cards] = ready ? await db.query<RowDataPacket[]>(`SELECT a.id, a.gitlab_note_id, a.approval_type, a.tool_name, a.status, a.decided_by
-            FROM approval_requests a JOIN issue_sessions s ON s.id=a.session_id WHERE s.hub_project_id=? AND
-            a.approval_type IN ('PLAN','TOOL_USE') AND a.status IN ('APPROVED','REJECTED') AND a.gitlab_note_id IS NOT NULL`, [id]) : [[]];
-          const expected = new Map(cards.map(card => [Number(card.gitlab_note_id), card]));
-          let traces = 0, holds = 0;
-          notes += await gitlab.auditNotes(id, (body, location, note) => {
-            audit.check(body, location);
-            if (note.system || note.author.username !== 'detent-bot') return;
-            assert.doesNotMatch(body, /\/(?:private\/)?(?:var|tmp)\/[^\s"`]*\/turn-[\da-f-]{36}\//i, 'Sandbox path in ' + location);
-            assert.ok(!body.includes('⏳ 执行中…'), 'Unfinished tool step in ' + location);
-            if (body.includes('🔍 工具调用轨迹')) {
-              traces++;
-              assert.doesNotMatch(body, /↳ `+\[\{"type":"text","text":/, 'Raw MCP result in ' + location);
-              if (!samples.has('trace')) {
-                samples.add('trace');
-                console.log('  Trace sample ' + location + ' · ' + body.split('\n').find(line => line.includes('↳'))?.trim());
-              }
-              assert.doesNotMatch(body.split('\n')[0], /上方审批卡/, 'Reversed ColdHold direction in ' + location);
-            }
-            if (body.startsWith('📋 已提交操作审批') || body.startsWith('💬 需要你的确认')) {
-              assert.match(body.split('\n')[0], /下方/, 'Approval direction in ' + location);
-              holds++;
-              if (!samples.has('hold')) {
-                samples.add('hold');
-                console.log('  ColdHold sample ' + location + ' · ' + body.split('\n')[0]);
-              }
-            }
-            const card = expected.get(note.id);
-            if (!card) return;
-            const status = card.status === 'APPROVED' ? '✅ **已批准**' : '❌ **已拒绝**';
-            assert.ok(body.includes(status + ' · 由 @' + card.decided_by), 'Missing decision on ' + location);
-            assert.ok(body.includes('| 项目 | 内容 |') && body.includes('<sub>审批单 `' + card.id + '`</sub>'), 'Approval layout on ' + location);
-            console.log('  Card ' + location + ' · ' + card.tool_name + ' · ' + status + ' @' + card.decided_by);
-            const role = body.split('\n').find(line => line.startsWith('> 请') && line.includes('/approve'));
-            assert.ok(role, 'Missing approver instructions on ' + location);
-            if (!samples.has(card.tool_name + role)) {
-              samples.add(card.tool_name + role);
-              console.log('    ' + body.split('\n')[0] + ' · ' + role + ' · ' + body.split('\n').at(-1));
-            }
-            expected.delete(note.id);
-          });
-          assert.equal(expected.size, 0, 'Decided cards missing from GitLab');
-          if (traces || holds) console.log('  Project #' + id + ' · ' + traces + ' finalized traces · ' + holds + ' holds point to the following card');
-        });
+  } finally {
+    currentSignal = undefined;
+    audit.add(...gl.credentials);
+    await finish('Hub audit', async () => {
+      const issues = (await gl.listIssues(hub)).filter(i => i.iid > hubBaselineIid);
+      for (const issue of issues) {
+        audit.scan(issue.title + '\n' + issue.description, hub + '#' + issue.iid);
+        if (errors.length) console.error(test.id + '  ' + issue.web_url);
       }
-      if (ready) {
-        await finish('Audit MySQL', async () => {
-          const rows = await auditRows(db, [...projectIds], audit);
-          console.log('Inspected ' + notes + ' GitLab notes and ' + rows + ' MySQL rows');
-          if (!errors.length) assert.ok(notes > 0 && rows > 0, 'The completed run had no auditable evidence');
-        });
-        if (!keepSchema) await finish('Delete run sessions', () => deleteSessions(db, [...projectIds]));
-      }
-    }
-    console.log('Removing E2E credentials, group and working directory');
-    await finish('Close MySQL', () => db.end());
-    if (!keepSchema && admin) await finish('Drop case schema', async () => { await admin!.query('DROP DATABASE IF EXISTS ??', [schema]); });
-    if (admin) await finish('Close schema connection', () => admin!.end());
-    await finish('Clean up GitLab', async () => { await gitlab.close(); gitlabClosed = true; });
-    await finish('Clean up temporary files', () => rm(tmp, { recursive: true, force: true }));
-    if (timings.length) console.table(timings);
+      await gl.auditNotes(hub, (body, ref) => audit.scan(body, ref), issues);
+    });
+    await finish('Target repository audit', async () => {
+      for (const p of await gl.listProjects()) await finish('Audit project ' + p.id, async () => {
+        for (const i of await gl.listIssues(p.id)) audit.scan(i.title + '\n' + i.description, p.id + '#' + i.iid);
+        for (const { iid } of await gl.listMrs(p.id)) {
+          const mr = await gl.getMr(p.id, iid), ref = p.id + '!' + iid;
+          audit.scan(mr.title + '\n' + mr.description, ref);
+          for (const diff of await gl.mrDiffs(p.id, iid)) audit.scan([diff.old_path, diff.new_path, diff.diff].join('\n'), ref + ' diff');
+        }
+        await gl.auditNotes(p.id, (body, ref) => audit.scan(body, ref));
+      });
+    });
+    await finish('Leak audit', async () => audit.verify(test.id));
+    await finish('Restore Hub', restoreHub);
+    for (const action of cleanup.reverse()) await finish('Fixture cleanup', action);
+    if (resetStarted) await finish('Reset host', async () => resetTargetNode(stack));
+    if (mcp) await finish('Close MCP', mcp.close);
+    const keepGroup = keep || errors.length > 0 || signal.aborted;
+    await finish('GitLab cleanup', () => gl.close({ keepGroup }));
+    if (keepGroup || errors.length) console.log(test.id + '  ' + groupLink + '  ' + issuesLink);
   }
-  const details = audit.redact(errors.map(message).join('\n'));
-  if (keepSchema || !gitlabClosed) throw new UnconfirmedCaseShutdown(details);
-  if (errors.length) throw Error(details);
-  signal.throwIfAborted();
-  console.log('All selected SOPs passed and the secret audit passed.');
+  if (errors.length) throw Error(audit.redact(errors.join('\n')));
 }
 
 async function main() {
-  const selected = selectedSops();
+  const { selected, keep } = select();
   if (!selected.length) return;
-  const image = 'detent-sop:run-' + randomBytes(16).toString('hex');
-  let built = false;
-  const failures: unknown[] = [];
-  const controller = new AbortController();
-  const interrupt = () => controller.abort(Error('E2E run interrupted'));
+  const stack = loadStackState();
+  const env = parseEnv(await readFile(join(root, '.env.e2e'), 'utf8'));
+  if (selected.some(c => ['S3', 'AUTO3'].includes(c.id)))
+    assert.ok(['bailian', 'typesafe', 'custom'].includes(env.JEV_PROVIDER ?? ''), 'S3/AUTO3 require JEV_PROVIDER=bailian, typesafe or custom in .env.e2e');
+  const stop = new AbortController();
+  const interrupt = () => stop.abort(Error('Interrupted'));
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', interrupt);
   try {
-    await buildCaseImage(image, controller.signal);
-    built = true;
-    for (const name of selected) {
-      controller.signal.throwIfAborted();
-      try { await runIsolated(name, controller.signal, image); }
-      catch (error) {
-        const detail = name + ': ' + message(error);
-        failures.push(detail);
-        console.error('FAIL ' + detail.split('\n', 1)[0]);
-        if (error instanceof UnconfirmedCaseShutdown) break;
+    await verifyLiveStackAndDetent(stack);
+    if (selected.some(c => c.suite === 'promotion')) {
+      const runners = await gitlabApi(stack.gitlabUrl, stack.gitlabAdminToken).all<{ paused: boolean }>('/runners/all?type=instance_type&status=online');
+      assert.ok(runners.some(r => !r.paused), 'Promotion requires an online, unpaused GitLab instance runner');
+      await run('ocr', ['--version'], { timeout: 10000, signal: stop.signal });
+    }
+    const failures: string[] = [];
+    for (const test of selected) {
+      stop.signal.throwIfAborted();
+      try {
+        await runCase(test, stack, env, keep, stop.signal);
+        console.log('PASS ' + test.id);
+      } catch (error) {
+        failures.push(test.id);
+        console.error('FAIL ' + test.id + '\n' + (error instanceof Error ? error.message : String(error)));
       }
     }
+    stop.signal.throwIfAborted();
+    if (failures.length) throw Error('Failed cases: ' + failures.join(', '));
   } finally {
-    process.off('SIGINT', interrupt);
-    process.off('SIGTERM', interrupt);
-    try { await purgeScheduledGroups(); }
-    finally { if (built) await run('docker', ['image', 'rm', image], { timeout: 45000 }); }
+    try { await purgeScheduledGroups(infraFromState(stack)); }
+    finally { process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt); }
   }
-  controller.signal.throwIfAborted();
-  if (failures.length) throw Error(failures.map(message).join('\n'));
 }
-
-main().catch(error => { console.error(message(error)); process.exitCode = 1; });
+main().catch(error => { console.error(error.message); process.exitCode = 1; });

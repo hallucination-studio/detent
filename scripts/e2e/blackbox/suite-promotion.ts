@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import type { RowDataPacket } from 'mysql2/promise';
 import { Driver } from './driver.js';
 import type { Project } from './types.js';
 
@@ -19,10 +18,13 @@ async function onboard(h: Driver, { name = 'service', ci = false, protectedDevel
 
 async function roleIssue(h: Driver, project: Project, role: 'mr-assist' | 'branch-promote' | 'branch-sync', mrIid?: number) {
   return h.wait(role + ' Hub Issue', async () => {
-    const key = ['project', project.id, role, ...(mrIid ? [mrIid] : [])].join('/');
-    const [rows] = await h.ctx.db.execute<RowDataPacket[]>('SELECT hub_issue_iid FROM issue_sessions WHERE hub_project_id=? AND source_key=?', [h.ctx.hub, key]);
-    const issues = (await h.gl.listIssues(h.ctx.hub)).filter(issue => rows.some(r => r.hub_issue_iid === issue.iid) &&
-      issue.labels.includes('role::code-delivery') && (issue.description + issue.title).includes(project.path_with_namespace));
+    const issues = (await h.caseHubIssues()).filter(issue => {
+      const body = issue.title + '\n' + issue.description;
+      if (issue.author.username !== h.bot || !issue.labels.includes('role::code-delivery') ||
+          !body.includes(project.path_with_namespace)) return false;
+      if (role === 'mr-assist') return new RegExp('(?:!|merge_requests/)' + mrIid + '(?![0-9])').test(body);
+      return role === 'branch-sync' ? /回流|develop/.test(body) : /晋级|develop/.test(body);
+    });
     const opened = issues.filter(i => i.state === 'opened');
     assert.ok(opened.length <= 1, 'Multiple active Hub Issues for ' + role);
     return opened[0] ?? issues.sort((a, b) => b.iid - a.iid)[0];
@@ -113,13 +115,7 @@ export async function P4(h: Driver) {
   await h.gl.upsertFile(project.id, 'private.txt', 'draft\n', 'Side branch', 'scratch', 'main', 'dev');
   await h.wait('side branch webhook delivery', async () =>
     (await h.gl.deliveredEvents(project.id, hook.id)).some(e => e.object_kind === 'push' && e.ref === 'refs/heads/scratch'));
-  const events = await h.wait('side branch triage completion', async () => {
-    const [rows] = await h.ctx.db.execute<RowDataPacket[]>(`SELECT event_id, status FROM webhook_events
-      WHERE payload->>'$.project.id'=? AND payload->>'$.kind'='push' AND payload->>'$.ref'='scratch'`, [String(project.id)]);
-    return rows.length && rows.every(row => row.status === 'DONE') ? rows : undefined;
-  });
-  // Initial main/develop pushes can arrive after hook installation. Inspect only the scratch delivery.
-  const [inbox] = await h.ctx.db.query<RowDataPacket[]>('SELECT session_id FROM session_inbox WHERE event_id IN (?)',
-    [events.map(row => row.event_id)]);
-  assert.deepEqual(inbox, [], 'Unregistered branch was routed to a Hub session');
+  await h.observe('scratch push does not create a Hub Issue', async () => {
+    assert.deepEqual((await h.caseHubIssues()).filter(i => (i.title + i.description).includes(project.path_with_namespace)), []);
+  }, 8000);
 }

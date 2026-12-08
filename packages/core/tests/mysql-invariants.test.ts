@@ -1,4 +1,3 @@
-import { Scenario } from '../../../scripts/e2e/sop-scenarios.js';
 import { randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
@@ -106,13 +105,19 @@ describe.runIf(process.env.DETENT_TEST_MYSQL === '1')('MySQL 8 session recovery'
     expect(await writer.acquireSessionLease(id, 'watch-consumer', 60)).toBe(true);
     const claims = await writer.drainSessionInbox(id, 'watch-consumer');
     expect(claims).toHaveLength(1);
-    const scenario = new Scenario({ db: pool, checkRunning() {}, timeoutMs: 5000 } as Scenario['ctx']);
-    const issue = { id } as Parameters<Scenario['mrWatch']>[0];
-    const mr = { target_project_id: project, iid: 1 } as Parameters<Scenario['mrWatch']>[1];
-    await expect(scenario.mrWatch(issue, mr, 'RESOLVED')).rejects.toThrow('Missing consumed merge wake');
+    async function consumedMergeWake() {
+      const [watches] = await pool.execute<RowDataPacket[]>(`SELECT w.id,w.status,w.result_summary, EXISTS (
+        SELECT 1 FROM session_inbox i WHERE i.session_id=w.session_id AND i.source_kind='system' AND i.status='CONSUMED'
+        AND i.continues_turn=1 AND i.consumed_at>=w.resolved_at AND LOCATE(w.result_summary, i.content)>0
+        ) AS woke FROM session_watches w WHERE w.session_id=? AND w.watch_kind='merge_request'
+        AND w.target_project_id=? AND w.resource_iid=?`, [id, project, 1]);
+      expect(watches.filter(w => w.status === 'PENDING')).toHaveLength(0);
+      return watches.find(w => w.status === 'RESOLVED' && w.woke && w.result_summary?.split(' · ').includes('merged'));
+    }
+    expect(await consumedMergeWake()).toBeUndefined();
     const message = { seq: 1, messageUuid: null, messageType: 'user', rawJsonLine: '{"type":"user"}' };
     await writer.appendIncrementalMessages(id, [message], 'watch-consumer', claims.map(c => c.id));
-    expect((await scenario.mrWatch(issue, mr, 'RESOLVED')).id).toBe(first.id);
+    expect((await consumedMergeWake())?.id).toBe(first.id);
     await writer.releaseSessionLease(id, 'watch-consumer');
   });
 

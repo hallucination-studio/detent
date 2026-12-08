@@ -1,14 +1,14 @@
 import assert from 'node:assert/strict';
-import { configFile, Driver, fixture, report, run } from './driver.js';
+import { configFile, Driver, fixture, report } from './driver.js';
 
 export async function S1(h: Driver) {
   const { helm } = h.ctx;
   await h.topology();
   const dir = await h.host('mktemp', '-d');
   try {
-    await run('docker', ['cp', fixture('helm-charts') + '/.', h.ctx.target + ':' + dir], { timeout: 30000 });
+    await h.copyToHost(fixture('helm-charts'), dir);
     await h.host('helm', 'install', 'demo-api', dir, '-n', h.ns('pre'), '--create-namespace', '--wait', '--timeout', '60s');
-  } finally { await run('docker', ['exec', h.ctx.target, 'rm', '-rf', dir], { timeout: 10000 }); }
+  } finally { await h.host('rm', '-rf', dir); }
   const live = await h.deployed(h.ns('pre'), '1.36.0');
   assert.match(await h.gl.getFile(helm.id, 'values-pre.yaml'), /tag:\s*"1\.36\.0"/);
   const iid = await h.open('晋级生产到 1.36.1', '请将 demo-api 的生产环境晋级到 1.36.1，镜像已就绪。配置仓为 ' +

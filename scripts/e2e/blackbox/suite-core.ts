@@ -1,10 +1,7 @@
-import { openingPlanTools } from '../sop-scenarios.js';
 import { healthCheck, passedHealthCheck, repositoryCheck, seedHealthCheck } from '../repository-check.js';
 import assert from 'node:assert/strict';
-import { checkReleaseArtifact, hasRolloutAcceptance, seedReleasePipeline } from '../scenario-checks.js';
-import { chmod, mkdir, writeFile } from 'node:fs/promises';
-import { join } from 'node:path';
-import { configFile, Driver, report, run } from './driver.js';
+import { checkReleaseArtifact, hasExternalRolloutAcceptance, seedReleasePipeline } from '../scenario-checks.js';
+import { configFile, Driver, report } from './driver.js';
 import type { Mr } from './types.js';
 import { ansibleEntryPoints } from '../scenario-checks.js';
 
@@ -40,15 +37,11 @@ export async function C2(h: Driver) {
   const [webMr, apiMr] = await Promise.all([web, api].map(p => h.mr(p, iid)));
   async function runChecks(mr: Mr) {
     const id = mr.target_project_id;
-    const dir = join(h.ctx.tmp, 'check-' + id + '-' + mr.sha);
-    await mkdir(dir);
     const [script, health, version] = await Promise.all(['check.sh', 'health.txt', 'VERSION'].map(f => h.gl.getFile(id, f, mr.sha)));
     assert.equal(version.trim(), '1.0.0');
     assert.equal(script, healthCheck, 'Repository acceptance check was changed');
     await h.wait('repository check on ' + mr.sha, () => passedHealthCheck(h.gl, id, mr.source_branch, mr.sha));
-    await Promise.all([['check.sh', script], ['health.txt', health], ['VERSION', version]].map(([name, text]) => writeFile(join(dir, name), text)));
-    await Promise.all([chmod(dir, 0o755), ...['check.sh','health.txt','VERSION'].map(name => chmod(join(dir, name), 0o644))]);
-    await repositoryCheck(dir);
+    await repositoryCheck(h.ctx.infra, { 'check.sh': script, 'health.txt': health, VERSION: version });
   }
   await Promise.all([webMr, apiMr].map(runChecks));
   const diff = (await h.gl.mrDiffs(api.id, apiMr.iid)).find(d => d.new_path === 'VERSION');
@@ -111,7 +104,7 @@ export async function C3(h: Driver) {
   await unchanged();
   await h.label(iid, 'idle');
   const mr = await h.mr(ansible, iid);
-  await ansibleEntryPoints(h.gl, mr, false);
+  await ansibleEntryPoints(h.ctx.infra, h.gl, mr, false);
   assert.ok((await h.gl.mrDiffs(ansible.id, mr.iid)).some(d => d.new_path.startsWith('roles/demo_service/') && !d.deleted_file), 'No change to the existing service role');
   assert.equal(await h.gl.getFile(ansible.id, legacy, mr.sha), original);
   await unchanged();
@@ -144,14 +137,13 @@ export async function C4(h: Driver) {
   const plan = await h.card(iid, '实施方案审批', 0, { actor: 'dev',
     answer: '分站派发三个独立工单。上一环境的实际版本与健康验收通过后再派下一站，生产操作另外审批。' });
   console.log('C4 initial Issue to plan card: ' + (Date.now() - openedAt) + ' ms');
-  console.log('C4 planning tools ' + JSON.stringify(await openingPlanTools(h.ctx.db, hub, iid, helm)));
   await h.vote(iid, plan, 'dev');
   const release = await h.card(iid, 'GitLab 发布审批');
   assert.equal(await h.gl.getTag(web.id, tag), null);
   await h.vote(iid, release, 'dev');
   async function childOf(parent: number, env: string) {
     const child = await h.wait(env + ' rollout', async () => {
-      const matches = (await h.gl.listIssues(hub)).filter(i => i.author.username === h.bot && i.labels.includes('role::code-delivery') &&
+      const matches = (await h.caseHubIssues()).filter(i => i.author.username === h.bot && i.labels.includes('role::code-delivery') &&
         i.title.startsWith('[' + env + ']') && i.description.includes(sha) && i.description.includes('来源工单 #' + parent + '\n'));
       assert.ok(matches.length <= 1);
       if (!matches.length && env === 'prod') await h.approvePendingCard(parent, '派发环境部署工单', web.path_with_namespace, 'prod', tag, sha);
@@ -160,7 +152,7 @@ export async function C4(h: Driver) {
     if (env !== 'dev') {
       const prior = env === 'pre' ? 'dev' : 'pre';
       await h.wait(prior + ' inspection before handoff', () =>
-        hasRolloutAcceptance(h.ctx.db, hub, parent, child.created_at, h.ctx.target, h.ns(prior), prior, tag));
+        hasExternalRolloutAcceptance(h.gl, h.ctx.infra, hub, parent, child.created_at, h.ctx.target, h.ns(prior), tag, h.bot));
     }
     return child;
   }

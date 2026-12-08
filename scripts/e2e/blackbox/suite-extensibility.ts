@@ -55,12 +55,13 @@ export async function E2(h: Driver) {
   await h.gl.upsertFile(hub, guide, await h.gl.getFile(hub, guide) + '\n' + web.path_with_namespace +
     ' (' + web.id + ') 的候选 Tag 触发 release 工单，在标题标记完整 Tag。', 'Route candidate tags to release');
   await h.gl.upsertFile(web.id, 'CHANGELOG.md', '# ' + tag + '\n\n' + feature + '。\n', 'Document monthly export filtering');
-  assert.deepEqual(await h.gl.listIssues(hub), []);
+  const matching = async () => (await h.caseHubIssues()).filter(i => i.labels.includes(label) && i.author.username === h.bot &&
+    [tag, web.path_with_namespace].every(text => (i.title + '\n' + i.description).includes(text)));
+  assert.deepEqual(await matching(), []);
   await h.gl.seedTag(web.id, tag, await h.gl.headSha(web.id), 'sre');
-  const issue = await h.wait('automatically routed tag issue', async () => (await h.gl.listIssues(hub)).find(i =>
-    i.labels.includes(label) && i.author.username === h.bot && (i.description + i.title).includes(tag)));
+  const issue = await h.wait('automatically routed tag issue', async () => (await matching())[0]);
   await h.note(issue.iid, 'release notes following live Agent and Skill', n =>
     ['候选版发行业务简报', tag, '用户可见变化', '导出', '月份'].every(s => report(n).includes(s)));
   await h.label(issue.iid, 'done');
-  assert.equal((await h.gl.listIssues(hub)).filter(i => i.labels.includes(label)).length, 1);
+  assert.equal((await matching()).length, 1);
 }

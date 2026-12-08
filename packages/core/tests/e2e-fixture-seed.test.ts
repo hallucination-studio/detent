@@ -37,7 +37,7 @@ function repository(pages: (typeof readme)[][] = [[]], intercept?: (route: strin
     throw Error('Unexpected request ' + route);
   });
   onTestFinished(() => { vi.unstubAllGlobals(); });
-  return { gl: liveGitLab('https://gitlab.test', 'fixture'), requests, commits };
+  return { gl: liveGitLab('https://gitlab.test', 'fixture', { caseId: 'c2', infra: { compose: vi.fn() } }), requests, commits };
 }
 
 it.each([false, true])('reconciles a paginated snapshot in one sorted commit (delayed visibility: %s)', async delayed => {

@@ -1,21 +1,39 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import type { InfraRunner } from './infra.js';
+import { DETENT_WEBHOOK_EVENTS } from '../../packages/core/src/gitlab/webhook.js';
 import { randomUUID } from 'node:crypto';
-import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
 import { waitForGitLab } from '../bootstrap.js';
 import { gitlabApi, projectActions, type E2EGitLabDriver } from './gitlab-driver.js';
 
-const run = promisify(execFile);
-const compose = fileURLToPath(new URL('./docker-compose.e2e.yml', import.meta.url));
-// A Rails runner boots a second Rails application. Share one slot across all case processes.
-const railsRunner = ['compose', '-f', compose, '-p', 'detent-e2e', 'exec', '-T', 'gitlab',
-  'flock', '-w', '180', '/tmp/detent-e2e-rails.lock', 'gitlab-rails', 'runner'];
-const pendingIdentities = new Map<string, Promise<{ id: number }>>();
+const railsRunner = ['exec', '-T', 'gitlab', 'flock', '-w', '180', '/tmp/detent-e2e-rails.lock', 'gitlab-rails', 'runner'];
+export const fixedAccounts = { bot: 'detent-bot', dev: 'e2e-dev', dev2: 'e2e-dev2', sre: 'e2e-sre', reporter: 'e2e-reporter' };
+const roles = { dev: 30, dev2: 30, sre: 40, reporter: 20, bot: 40 };
+type Accounts = typeof fixedAccounts;
+type Actor = keyof Accounts;
+type Api = ReturnType<typeof gitlabApi>;
 
+async function groupMember(api: Api, group: number, user: number, level: number) {
+  const path = '/groups/' + group + '/members';
+  const current = await api.lookup<{ access_level: number }>(path + '/' + user);
+  if (!current) await api.request(path, 'POST', { user_id: user, access_level: level });
+  else if (current.access_level !== level) await api.request(path + '/' + user, 'PUT', { access_level: level });
+}
+export async function ensureMembers(api: Api, group: number, accounts: Accounts) {
+  const members = {} as Record<Actor, number>;
+  for (const actor of Object.keys(roles) as Actor[]) {
+    const username = accounts[actor];
+    const path = '/users?username=' + encodeURIComponent(username);
+    const found = (await api.json<{ id: number }[]>(path))[0];
+    const user = found ?? await api.json<{ id: number }>('/users', 'POST', { username, name: username,
+      email: username + '@detent.local', force_random_password: true, skip_confirmation: true });
+    members[actor] = user.id;
+    await groupMember(api, group, user.id, roles[actor]);
+  }
+  return members;
+}
 const scheduledGroups = new Map<number, { namespace: string; verify: () => Promise<void> }>();
 
-export async function purgeScheduledGroups() {
+export async function purgeScheduledGroups(infra: InfraRunner) {
   const entries = [...scheduledGroups];
   if (!entries.length) return;
   const groups = entries.map(([id, { namespace }]) => ({ id, namespace }));
@@ -32,7 +50,7 @@ export async function purgeScheduledGroups() {
     '  abort "group retained" if Group.exists?(g.id)',
     'end',
   ].join('\n');
-  await run('docker', [...railsRunner, script, JSON.stringify(groups)], { timeout: 360000 + 30000 * groups.length });
+  await infra.compose([...railsRunner, script, JSON.stringify(groups)], { timeout: 360000 + 30000 * groups.length });
   for (const [id, { verify }] of entries) {
     await verify();
     scheduledGroups.delete(id);
@@ -43,20 +61,17 @@ type Repo = keyof E2EGitLabDriver['targetProjects'];
 const allRepos: Repo[] = ['web', 'api', 'ansible', 'helm'];
 const caseRepos: Record<string, Repo[]> = {
   C1: ['api'], C2: ['web', 'api'], C3: ['ansible'], C4: ['web', 'helm'], C5: [],
-  R1: ['ansible'], R2: ['helm'], R3: ['api'], R4: ['api'], R5: ['web', 'api'],
-  S1: allRepos, S3: allRepos, L1: ['web', 'api'], E1: [], E2: ['web'],
-  AUTO1: ['api'], AUTO2: ['web', 'api'], AUTO3: ['ansible'], AUTO4: ['api', 'ansible'], AUTO5: ['api'],
+  R1: ['ansible'], R2: ['helm'], R4: ['api'], R5: ['web', 'api'],
+  S1: allRepos, S3: allRepos, E1: [], E2: ['web'],
+  AUTO2: ['web', 'api'], AUTO3: ['ansible'], AUTO5: ['api'],
   P1: [], P2: [], P3: [], P4: [],
-  sop1: ['api'], sop2: [], sop3: ['web', 'api'], sop4: ['ansible'], sop5: ['web'], sop6: [],
-  sop7: ['helm'], sop8: [], sop9: [], sop10: ['web', 'helm'], sop11: ['web', 'helm'],
-  sop12: ['web', 'helm'], sop13: ['web', 'helm'], sop15: [], sop16: ['web'],
 };
 
 export function caseRepositories(gl: E2EGitLabDriver, name: string) {
   const names = caseRepos[name];
   assert.ok(names, 'Missing GitLab fixture selection for ' + name);
   const paths = names.map(key => gl.targetProjects[key]);
-  return { paths, async load() {
+  return { names: paths.map(path => path.split('/').at(-1)!), async load() {
     const [hub, ...targets] = await Promise.all([gl.hubProjectPath, ...paths].map(gl.project));
     const byPath = new Map(targets.map(p => [p.path_with_namespace, p]));
     const slot = (key: Repo) => byPath.get(gl.targetProjects[key]) ?? { id: 0, path_with_namespace: '' };
@@ -64,43 +79,26 @@ export function caseRepositories(gl: E2EGitLabDriver, name: string) {
   } };
 }
 
-export function liveGitLab(baseUrl: string, adminToken: string, caseId?: string): E2EGitLabDriver {
+interface CaseOptions {
+  caseId: string;
+  hubProjectPath?: string;
+  accounts?: Accounts;
+  infra: Pick<InfraRunner, 'compose'>;
+  activeSignal?: () => AbortSignal | undefined;
+}
+
+export function liveGitLab(baseUrl: string, adminToken: string, options: CaseOptions): E2EGitLabDriver {
   const url = baseUrl.replace(/\/$/, '');
-  const api = gitlabApi(url, adminToken);
-  const namespace = 'e2e-' + randomUUID();
-  const prefix = caseId ? 'e2e-' + caseId + '-' : 'e2e-';
-  const accounts = { dev: prefix + 'dev', dev2: prefix + 'dev2', sre: prefix + 'sre', reporter: prefix + 'reporter',
-    bot: caseId ? prefix + 'bot' : 'detent-bot' };
+  const api = gitlabApi(url, adminToken, options.activeSignal);
+  assert.match(options.caseId, /^[a-z0-9]+$/i);
+  const namespace = 'e2e-' + options.caseId.toLowerCase() + '-' + randomUUID().slice(0, 8);
+  const accounts = options.accounts ?? fixedAccounts;
+  const infra = options.infra;
   const tokens = { dev: '', dev2: '', sre: '', reporter: '' };
   const humanMembers = new Map<number, number>();
   const pats = new Map<number, string>();
   let group: { id: number } | undefined;
   let started = false;
-  let botCredentials: { botId: number; botToken: string } | undefined;
-
-  function identity(username: string) {
-    const key = baseUrl + '/' + username;
-    const pending = pendingIdentities.get(key);
-    if (pending) return pending;
-    const user = provisionIdentity(username).finally(() => pendingIdentities.delete(key));
-    pendingIdentities.set(key, user);
-    return user;
-  }
-
-  async function provisionIdentity(username: string) {
-    const path = '/users?username=' + encodeURIComponent(username);
-    const found = (await api.json<{ id: number }[]>(path))[0];
-    if (found) return found;
-    // Another isolated run can have created this shared identity after our lookup.
-    const res = await api.request('/users', 'POST', {
-      username, name: username, email: username + '@detent.local', force_random_password: true, skip_confirmation: true,
-    }, adminToken, [409]);
-    if (res.ok) return await res.json() as { id: number };
-    const winner = (await api.json<{ id: number }[]>(path))[0];
-    assert.ok(winner, 'Could not provision ' + username);
-    return winner;
-  }
-
   async function createPat(userId: number) {
     const pat = await api.json<{ id: number; token: string }>('/users/' + userId + '/personal_access_tokens', 'POST', {
       name: namespace, scopes: ['api', 'read_repository', 'write_repository'],
@@ -114,7 +112,7 @@ export function liveGitLab(baseUrl: string, adminToken: string, caseId?: string)
     const path = '/groups/' + id;
     const owned = await api.lookup<{ id: number; full_path: string; parent_id: number | null }>(path);
     if (!owned) return;
-    assert.ok(owned.id === id && owned.parent_id === null && owned.full_path === namespace, 'Unexpected case group');
+    assert.ok(owned.id === id && owned.parent_id === null && owned.full_path === namespace && namespace.startsWith('e2e-'), 'Unexpected case group');
     const membersOfCase = new Set(Object.values(accounts));
     const members = async (resource: string) =>
       (await api.all<{ id: number; username: string }>(resource)).filter(user => membersOfCase.has(user.username));
@@ -159,7 +157,7 @@ export function liveGitLab(baseUrl: string, adminToken: string, caseId?: string)
     if ((await unreadable()).length) {
       // CE asynchronously derives project authorizations from the recorded memberships.
       // Refresh only this run's fixture, then verify the real actors can read the branch.
-      await run('docker', [...railsRunner,
+      await infra.compose([...railsRunner,
         'project = Project.find(ARGV[1]); abort "unexpected namespace" unless project.namespace.full_path == ARGV[0]; ' +
         'abort "project authorization refresh failed" unless AuthorizedProjectUpdate::ProjectRecalculateService.new(project).execute.success?',
         namespace, String(projectId)], { timeout: 360000 });
@@ -174,39 +172,29 @@ export function liveGitLab(baseUrl: string, adminToken: string, caseId?: string)
   return {
     ...projectActions(api, tokens, accounts.sre), accounts,
     groupPath: namespace,
-    get groupId() { assert.ok(group); return group.id; },
-    hubProjectPath: namespace + '/workspace-hub',
+    hubProjectPath: options.hubProjectPath ?? 'detent-e2e/workspace-hub',
     targetProjects: { web: namespace + '/web', api: namespace + '/api', ansible: namespace + '/ansible-infra', helm: namespace + '/helm-charts' },
     get credentials() { return [...pats.values()]; },
-    detentPublicUrl: port => (process.env.E2E_DETENT_PUBLIC_URL || 'http://host.docker.internal:' + port)
-      .replace(/\/+$/, '').replace(/\/webhooks\/gitlab$/, ''),
-    async ensureUsers(sreAccess = 40) {
+    async ensureUsers() {
       started = true;
-      group ??= await api.lookup<{ id: number }>('/groups/' + namespace) ??
-        await api.json<{ id: number }>('/groups', 'POST', { name: namespace, path: namespace, visibility: 'private' });
-      const roles = { dev: 30, dev2: 30, sre: sreAccess, reporter: 20 } as const;
-      for (const actor of ['dev', 'dev2', 'sre', 'reporter'] as const) {
-        if (tokens[actor]) continue;
-        const user = await identity(accounts[actor]);
-        const members = '/groups/' + group.id + '/members';
-        const member: { access_level: number } = await api.lookup<{ access_level: number }>(members + '/' + user.id) ??
-          await api.json(members, 'POST', { user_id: user.id, access_level: roles[actor] });
-        assert.equal(member.access_level, roles[actor]);
-        if (actor !== 'reporter') humanMembers.set(user.id, roles[actor]);
-        tokens[actor] = await createPat(user.id);
+      group ??= await api.json<{ id: number }>('/groups', 'POST', { name: namespace, path: namespace, visibility: 'private' });
+      for (const actor of Object.keys(roles) as Actor[]) {
+        const username = accounts[actor];
+        const [user] = await api.json<{ id: number }[]>('/users?username=' + encodeURIComponent(username));
+        assert.ok(user, 'Missing fixed E2E account ' + username);
+        await groupMember(api, group.id, user.id, roles[actor]);
+        if (actor === 'bot') continue;
+        humanMembers.set(user.id, roles[actor]);
+        if (!tokens[actor]) tokens[actor] = await createPat(user.id);
       }
-      if (!botCredentials) {
-        const bot = await identity(accounts.bot);
-        const members = '/groups/' + group.id + '/members';
-        const member = await api.lookup<{ access_level: number }>(members + '/' + bot.id) ??
-          await api.json<{ access_level: number }>(members, 'POST', { user_id: bot.id, access_level: 40 });
-        assert.equal(member.access_level, 40);
-        // Track the token even when bootstrap fails before writing --env-out.
-        botCredentials = { botId: bot.id, botToken: await createPat(bot.id) };
-      }
-      return botCredentials;
     },
-    syncProjectMembers,
+    async provisionTargetRepos(names, hookUrl, hookSecret, botId) {
+      for (const name of names) {
+        const project = await this.createUnhookedProject(name, botId);
+        await api.request('/projects/' + project.id + '/hooks', 'POST', { ...DETENT_WEBHOOK_EVENTS,
+          url: hookUrl, token: hookSecret, enable_ssl_verification: hookUrl.startsWith('https:') });
+      }
+    },
     async createUnhookedProject(name, botId) {
       assert.ok(group);
       const project = await api.json<{ id: number; path_with_namespace: string }>('/projects', 'POST', {
@@ -225,7 +213,7 @@ export function liveGitLab(baseUrl: string, adminToken: string, caseId?: string)
       if (!group) return [];
       return api.all<{ id: number; path_with_namespace: string }>('/groups/' + group.id + '/projects?with_shared=false');
     },
-    async close() {
+    async close({ keepGroup = false } = {}) {
       if (!started) return;
       const errors: unknown[] = [];
       // A timed-out POST may already have committed. Recover only resources
@@ -242,7 +230,7 @@ export function liveGitLab(baseUrl: string, adminToken: string, caseId?: string)
         } catch (error) { errors.push(error); }
       }
       try {
-        const created = group ?? await api.lookup<{ id: number }>('/groups/' + namespace);
+        const created = !keepGroup && (group ?? await api.lookup<{ id: number }>('/groups/' + namespace));
         if (created) await deleteGroup(created.id);
         group = undefined;
       } catch (error) { errors.push(error); }

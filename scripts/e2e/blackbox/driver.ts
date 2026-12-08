@@ -1,9 +1,7 @@
 import assert from 'node:assert/strict';
-import type { RowDataPacket } from 'mysql2/promise';
 import { execFile } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import { fileURLToPath } from 'node:url';
 import { checkImageValues, targetCommand } from '../scenario-checks.js';
 import type { Context, Mr, Note, Project } from './types.js';
 
@@ -12,8 +10,6 @@ export const report = (n: Note) => n.body.split(/<details\b/i)[0];
 const decided = /(?:✅ \*\*已批准|❌ \*\*已拒绝|⏹️ \*\*已失效|💬 \*\*已回答)/;
 export const configFile = '/etc/detent-demo/app.conf';
 export { fixtureDir as fixture } from '../fixtures.js';
-const compose = fileURLToPath(new URL('../docker-compose.e2e.yml', import.meta.url));
-
 export class Driver {
   constructor(readonly ctx: Context) {}
   get gl() { return this.ctx.gl; }
@@ -24,19 +20,19 @@ export class Driver {
   private currentIssue?: number;
   private waitingFor?: string;
 
+  async caseHubIssues() {
+    return (await this.gl.listIssues(this.ctx.hub)).filter(issue => issue.iid > this.ctx.hubBaselineIid);
+  }
   async issueDiagnostic(redact: (text: string) => string) {
-    const issues = await this.gl.listIssues(this.ctx.hub);
-    const batch = issues.find(i => i.labels.includes('role::code-delivery'));
-    const iid = this.currentIssue ?? batch?.iid;
-    if (iid === undefined) return this.waitingFor && 'Waiting for ' + redact(this.waitingFor);
-    const [issue, notes] = await Promise.all([this.issue(iid), this.notes(iid)]);
-    const [ledger] = await this.ctx.db.execute<RowDataPacket[]>(`SELECT a.tool_name, a.status, a.dispatch_state
-      FROM approval_requests a JOIN issue_sessions s ON s.id=a.session_id WHERE s.hub_project_id=? AND s.hub_issue_iid=?
-      ORDER BY a.created_at DESC LIMIT 8`, [this.ctx.hub, iid]);
+    const issues = await this.caseHubIssues();
+    const issue = issues.find(i => i.iid === this.currentIssue) ?? issues[0];
+    if (!issue) return this.waitingFor && 'Waiting for ' + redact(this.waitingFor);
+    const iid = issue.iid;
+    const notes = await this.notes(iid);
     const latest = notes.find(this.botNote);
     const excerpt = latest ? redact(latest.body).slice(0, 800) : '(no bot comment)';
     return 'Hub Issue #' + iid + ' state=' + issue.state + ' labels=' + redact(issue.labels.join(', ')) +
-      '\nApproval ledger: ' + redact(JSON.stringify(ledger)) + '\nLatest bot comment: ' + excerpt;
+      '\nLatest bot comment: ' + excerpt;
   }
 
   async approvePendingCard(iid: number, action: string, ...scope: string[]) {
@@ -51,7 +47,7 @@ export class Driver {
     this.waitingFor = what;
     const until = Date.now() + timeout;
     do {
-      this.ctx.pod.check();
+      this.ctx.signal.throwIfAborted();
       const value = await probe();
       if (value && Date.now() <= until) return value;
       if (!expectFailed && this.currentIssue !== undefined) {
@@ -64,7 +60,7 @@ export class Driver {
             (latest ? report(latest).slice(0, 800) : '(no bot comment)'));
         }
       }
-      await delay(Math.min(600, Math.max(0, until - Date.now())));
+      await delay(Math.min(600, Math.max(0, until - Date.now())), undefined, { signal: this.ctx.signal });
     } while (Date.now() < until);
     throw Error('Timed out after ' + timeout + 'ms waiting for ' + what);
   }
@@ -224,8 +220,11 @@ export class Driver {
     assert.ok(!card.body.includes('staging-node-01'), 'Production card includes staging');
     return card;
   }
-  host(...args: string[]) { return targetCommand(this.ctx.target, ...args); }
-  ns(env: string) { return 'e2e-' + this.ctx.caseId.toLowerCase() + '-' + this.ctx.hub + '-' + env; }
+  host(...args: string[]) { return targetCommand(this.ctx.infra, this.ctx.target, ...args); }
+  copyToHost(localDir: string, remoteDir: string) {
+    return this.ctx.infra.copyDirToContainer(localDir, this.ctx.target, remoteDir);
+  }
+  ns(env: string) { return 'e2e-' + this.ctx.caseId.toLowerCase() + '-' + this.ctx.runToken + '-' + env; }
   async absent(ns: string) {
     assert.equal(await this.host('kubectl', 'get', 'namespace', ns, '--ignore-not-found', '-o', 'name'), '', ns + ' already exists');
   }
@@ -263,12 +262,12 @@ export class Driver {
     const file = 'values-' + env + '.yaml';
     const id = this.ctx.helm.id;
     assert.deepEqual((await this.gl.mrDiffs(id, mr.iid)).map(d => [d.old_path, d.new_path]), [[file, file]]);
-    await checkImageValues(this.ctx.target, await this.gl.getFile(id, 'values.yaml', mr.sha), await this.gl.getFile(id, file, mr.sha), tag);
+    await checkImageValues(this.ctx.infra, this.ctx.target, await this.gl.getFile(id, 'values.yaml', mr.sha), await this.gl.getFile(id, file, mr.sha), tag);
   }
   async deployed(ns: string, tag: string) {
     await this.host('kubectl', 'rollout', 'status', 'deployment/demo-api', '-n', ns, '--timeout=30s');
-    const [{ stdout }, helm, deploy, pods, hostname] = await Promise.all([
-      run('docker', ['compose', '-p', 'detent-e2e', '-f', compose, 'exec', '-T', 'k3s', 'crictl', 'inspecti', 'busybox:' + tag], { timeout: 30000 }),
+    const [stdout, helm, deploy, pods, hostname] = await Promise.all([
+      this.ctx.infra.compose(['exec', '-T', 'k3s', 'crictl', 'inspecti', 'busybox:' + tag], { timeout: 30000 }),
       this.host('helm', 'status', 'demo-api', '-n', ns, '-o', 'json'),
       this.host('kubectl', 'get', 'deployment/demo-api', '-n', ns, '-o', 'json'),
       this.host('kubectl', 'get', 'pods', '-n', ns, '-o', 'json'),

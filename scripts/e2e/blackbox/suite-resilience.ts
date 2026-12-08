@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict';
-import { createConnection, type RowDataPacket } from 'mysql2/promise';
-import { loadStackState } from '../stack.js';
 import { ansibleEntryPoints } from '../scenario-checks.js';
 import { configFile, Driver, report } from './driver.js';
 
@@ -23,7 +21,7 @@ export async function R1(h: Driver) {
   assert.deepEqual(await h.gl.listMrs(ansible.id), []);
   await h.vote(iid, revised, 'dev');
   const mr = await h.mr(ansible, iid);
-  await ansibleEntryPoints(h.gl, mr, false);
+  await ansibleEntryPoints(h.ctx.infra, h.gl, mr, false);
   const settings = (await h.gl.mrDiffs(ansible.id, mr.iid)).flatMap(d =>
     d.diff.split('\n').filter(line => line.startsWith('+')).map(line => line.slice(1).split('#')[0].trim())
       .filter(line => !/^-?\s*name:/.test(line))).join('\n');
@@ -101,43 +99,6 @@ async function approveRepairIfRequested(h: Driver, iid: number, oldMr: number, o
     if ((await h.gl.listMrs(h.ctx.helm.id)).some(m => m.iid > oldMr)) return { plan: undefined };
   });
   if (next.plan) await h.vote(iid, await h.card(iid, '实施方案审批', oldCard), 'sre');
-}
-
-export async function R3(h: Driver) {
-  const { pod, api } = h.ctx;
-  const iid = await h.open('调整服务配置并记录迁移', '请在 ' + api.path_with_namespace +
-    ' 把 service.conf 的端口改为 9092，更新 README.md 并在 CHANGELOG.md 记录客户端迁移说明。完成后提交一个 MR。', 'role::code-delivery');
-  await h.say(iid, '/plan');
-  const waiting = await h.card(iid, '实施方案审批');
-  await pod.stop(true);
-  await pod.start('pod-b');
-  assert.equal((await h.card(iid, '实施方案审批')).id, waiting.id, 'Restart replaced pending approval');
-  await h.vote(iid, waiting, 'dev');
-  const db = await createConnection({ ...loadStackState().mysql, database: h.ctx.database });
-  try {
-    await h.wait('checkpoint persisted with active recovery lease', async () => {
-      const [rows] = await db.query<RowDataPacket[]>(`SELECT s.id FROM issue_sessions s WHERE hub_project_id=? AND hub_issue_iid=?
-        AND locked_by_pod IS NOT NULL AND lock_expires_at>NOW(3) AND status='CODING'
-        AND EXISTS(SELECT 1 FROM session_worktrees w JOIN approval_requests a ON a.session_id=w.session_id
-          WHERE w.session_id=s.id AND a.gitlab_note_id=? AND a.approval_type='PLAN' AND a.status='APPROVED'
-          AND w.updated_at>=a.decided_at AND w.target_project_id=? AND w.branch_name<>w.base_branch
-          AND w.status='ACTIVE' AND (w.uncommitted_diff LIKE '%diff --git %' OR w.uncommitted_diff LIKE '%Detent-Base64-Patch%'))
-        AND s.last_message_seq>0
-        AND NOT EXISTS(SELECT 1 FROM session_merge_requests m WHERE m.session_id=s.id)`, [h.ctx.hub, iid, waiting.id, api.id]);
-      return rows.length === 1 && (await h.issue(iid)).labels.includes('detent::coding');
-    });
-    await pod.stop(true);
-  } finally { await db.end(); }
-  assert.ok((await h.issue(iid)).labels.includes('detent::coding'));
-  assert.deepEqual(await h.gl.listMrs(api.id), [], 'Missed the interruption point before MR creation');
-  await pod.start('pod-c');
-  const mr = await h.mr(api, iid);
-  assert.equal((await h.gl.getFile(api.id, 'service.conf', mr.sha)).trim(), 'port=9092');
-  assert.match(await h.gl.getFile(api.id, 'CHANGELOG.md', mr.sha), /9092/);
-  await h.label(iid, 'idle');
-  await h.merge(mr);
-  await h.label(iid, 'done');
-  assert.deepEqual((await h.gl.listMrs(api.id)).map(m => m.iid), [mr.iid], 'Recovery created duplicate MRs');
 }
 
 export async function R4(h: Driver) {

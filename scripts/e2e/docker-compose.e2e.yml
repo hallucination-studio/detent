@@ -6,7 +6,7 @@ x-jms: &jms
     LC_ALL: C.UTF-8
     SECRET_KEY: detent-e2e-jumpserver-test-only-secret-key-2026
     BOOTSTRAP_TOKEN: detent-e2e-jumpserver-bootstrap
-    DOMAINS: "127.0.0.1:${E2E_JUMPSERVER_PORT:-18088},localhost:${E2E_JUMPSERVER_PORT:-18088},jms-core:8080"
+    DOMAINS: "${E2E_PUBLIC_HOST:-127.0.0.1}:${E2E_JUMPSERVER_PORT:-18088},127.0.0.1:${E2E_JUMPSERVER_PORT:-18088},localhost:${E2E_JUMPSERVER_PORT:-18088},jms-core:8080"
     DB_ENGINE: postgresql
     DB_HOST: jms-postgres
     DB_PORT: "5432"
@@ -27,13 +27,13 @@ services:
   gitlab:
     image: gitlab/gitlab-ce:18.3.0-ce.0
     ports:
-      - "127.0.0.1:${E2E_GITLAB_PORT:-18080}:80"
+      - "${E2E_BIND_HOST:-127.0.0.1}:${E2E_GITLAB_PORT:-18080}:80"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     shm_size: 256m
     environment:
       GITLAB_OMNIBUS_CONFIG: |
-        external_url "http://127.0.0.1:${E2E_GITLAB_PORT:-18080}"
+        external_url "http://${E2E_PUBLIC_HOST:-127.0.0.1}:${E2E_GITLAB_PORT:-18080}"
         nginx['listen_port'] = 80
         nginx['worker_processes'] = 1
         puma['worker_processes'] = 2
@@ -64,7 +64,7 @@ services:
     image: mysql:8.0
     command: ["--innodb-buffer-pool-size=128M", "--performance-schema=OFF", "--max-connections=64"]
     ports:
-      - "127.0.0.1:${E2E_MYSQL_PORT:-13306}:3306"
+      - "${E2E_BIND_HOST:-127.0.0.1}:${E2E_MYSQL_PORT:-13306}:3306"
     environment:
       MYSQL_DATABASE: detent
       MYSQL_USER: detent
@@ -103,7 +103,7 @@ services:
     <<: *jms
     command: ["start", "web"]
     ports:
-      - "127.0.0.1:${E2E_JUMPSERVER_PORT:-18088}:8080"
+      - "${E2E_BIND_HOST:-127.0.0.1}:${E2E_JUMPSERVER_PORT:-18088}:8080"
     depends_on:
       jms-postgres:
         condition: service_healthy

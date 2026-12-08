@@ -517,6 +517,39 @@ it('projects bounded, redacted overview fields from the project default branch',
   expect(JSON.stringify(result)).not.toMatch(/credential-value|private field/);
 });
 
+it('samples six distinct visible directories on their first page, caps paths and scopes OCR discovery', async () => {
+  const dirs = ['.hidden', 'templates', 'templates', 'playbooks', 'c', 'd', 'e', 'f', 'g', '.opencodereview'];
+  const visited: string[] = [];
+  const http = vi.fn<typeof fetch>(async url => {
+    const u = new URL(String(url));
+    const route = u.pathname;
+    if (route.endsWith('/user')) return Response.json({ id: 1, username: 'bot' });
+    if (route.endsWith('/projects/2')) return Response.json({ id: 2, default_branch: 'main', path_with_namespace: 'team/app' });
+    if (route.includes('/members/all/')) return Response.json({ access_level: 30 });
+    if (route.includes('/files/') || route.endsWith('/branches/main')) return new Response(null, { status: 404 });
+    if (!route.endsWith('/tree')) return Response.json([]);
+    const dir = u.searchParams.get('path');
+    if (!dir) return Response.json(dirs.map(name => ({ name, type: 'tree' })));
+    if (dir === '.opencodereview') return Response.json([]);
+    visited.push(dir);
+    expect(u.searchParams.get('ref')).toBe('main');
+    expect(u.searchParams.get('per_page')).toBe('20');
+    expect(u.searchParams.get('page')).toBe('1');
+    return Response.json([{ name: 'rule.json', type: 'blob' }, { name: 'alias', path: dir + '/credential-value', type: 'tree' },
+      ...Array.from({ length: 21 }, (_, i) => ({ name: 'entry-' + i, type: 'blob' }))], { headers: { 'x-next-page': '2' } });
+  });
+  const client = new GitLabClient(loadConfig({ GITLAB_TOKEN: 'credential-value', GITLAB_HUB_PROJECT_ID: '2' }), http);
+  await client.initBotIdentity();
+  const view = await client.inspectProject(2, [7]);
+  expect(visited.sort()).toEqual(['c','d','e','f','playbooks','templates']);
+  expect(view.hasOcrRules).toBe(false);
+  expect(view.shallowEntries).toHaveLength(60);
+  expect(view.shallowEntries).toContainEqual({ path: 'templates/rule.json', type: 'blob' });
+  expect(view.shallowEntries).toContainEqual({ path: 'playbooks/***', type: 'tree' });
+  expect(view.shallowEntries.filter(entry => entry.path?.startsWith('templates/')).length).toBeLessThanOrEqual(20);
+  expect(JSON.stringify(view)).not.toContain('credential-value');
+});
+
 it('reuses short-lived metadata, expires it, invalidates writes, and reads live votes', async () => {
   let level = 40, revision = 'old';
   const http = vi.fn(async (url: string | URL | Request) =>

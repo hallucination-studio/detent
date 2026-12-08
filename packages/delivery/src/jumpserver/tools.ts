@@ -155,9 +155,25 @@ export function createJumpServerTools(options: JumpServerOptions): AnyDetentExte
       execute: async input => client.listNodes ? client.listNodes({ search: input.search, limit: input.limit }) : [],
     }),
     defineExtensionTool({
-      name: 'jms_list_assets', description: '查询当前凭证获授权的活跃 JumpServer 资产，支持按关键词、节点 ID（node_id）与标签（labels，如 ["env:prod"]）筛选', policy: 'readonly',
-      schema: { search: text(128).optional(), node_id: text(128).optional(), labels: z.array(text(128)).max(20).optional(), limit: id.max(200).optional() },
-      execute: input => client.listAssets({ search: input.search, nodeId: input.node_id, labels: input.labels, limit: input.limit }),
+      name: 'jms_list_assets', description: '查询凭证获授权的活跃资产，支持关键词、节点、标签及环境过滤，指定 environment 时仅返回匹配该环境且未命中黑名单的资产。', policy: 'readonly',
+      schema: { environment: jobSchema.environment, search: text(128).optional(), node_id: text(128).optional(),
+        labels: z.array(text(128)).max(20).optional(), limit: id.max(200).optional() },
+      async guard(input) {
+        if (!input.environment) return allow;
+        if (!config.environments || !Object.keys(config.environments).length) return deny('尚未配置环境资产规则');
+        return environmentConfig(config.environments, input.environment) ? allow :
+          deny('请选择已配置的环境：' + Object.keys(config.environments).join('、'));
+      },
+      async execute(input) {
+        const query = { search: input.search, nodeId: input.node_id, labels: input.labels, limit: input.limit };
+        if (!input.environment) return client.listAssets(query);
+        const limit = input.limit ?? 50;
+        const rows = await client.listAssets({ ...query, limit: Math.max(limit, 200) });
+        const scope = environmentConfig(config.environments, input.environment);
+        const matched = new Set(matchAssets(rows, scope?.match ?? []));
+        const blocked = new Set(matchAssets(rows, config.blockedAssets));
+        return rows.filter(row => row.isActive !== false && matched.has(row.id) && !blocked.has(row.id)).slice(0, limit);
+      },
     }),
     defineExtensionTool({
       name: 'jms_exec', askInManualMode: true, description: '在授权资产上执行命令。巡检和变更后的核验使用 intent=inspect，以系统自带的状态查询读取所需证据。批次中的命令须全部可只读核验，可将独立检查分开执行。实际请求的一次性维护使用 intent=change，按环境审批并记录审计。',

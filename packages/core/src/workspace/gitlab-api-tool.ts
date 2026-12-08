@@ -112,7 +112,7 @@ export function createGitLabApiTool(gitlab: Pick<GitLabClient, 'api' | 'apiScope
 export function createInspectProjectTool(inspect: GitLabClient['inspectProject'], actors: () => readonly (number | null)[]) {
   return defineExtensionTool({
     name: 'detent_inspect_project', policy: 'readonly',
-    description: '项目接入信息、默认分支 HEAD、近期 Tag、Release、流水线、开放 MR 和根目录概览。',
+    description: '项目接入信息、默认分支 HEAD、近期 Tag、Release、流水线、开放 MR、根目录与浅层子目录概览。',
     schema: { project: z.union([z.string().min(1), z.number().int().positive()]) },
     execute: ({ project }) => inspect(project, actors()),
   });

@@ -478,29 +478,37 @@ export class GitLabClient {
     const deadline = AbortSignal.timeout(30000);
     const root: TreeEntry[] = [];
     let ci = false, rulesDir = false, ocr = false;
+    const readPage = (dir: string, page: string, limit: number) => {
+      const query = new URLSearchParams({ ref, per_page: String(limit), page, ...(dir && { path: dir }) });
+      return this.read(this.project(id) + '/repository/tree?' + query, async res => ({
+        entries: await res.json() as TreeEntry[], next: res.headers.get('x-next-page') ?? '',
+      }), { optional: true, signal: deadline });
+    };
     // GitLab sorts directories before files. CI and OCR entries can both fall beyond the displayed page.
-    const scan = async (dir: string) => {
+    const scan = async (dir: '' | '.opencodereview') => {
       let page = '1';
       while (page) {
-        const query = new URLSearchParams({ ref, per_page: '100', page, ...(dir && { path: dir }) });
-        await this.read(this.project(id) + '/repository/tree?' + query, async res => {
-          const entries: TreeEntry[] = await res.json();
-          for (const entry of entries) {
-            if (dir) ocr ||= entry.name === 'rule.json' && entry.type === 'blob';
-            else {
-              if (root.length < 40) root.push(entry);
-              ci ||= entry.name === '.gitlab-ci.yml' && entry.type === 'blob';
-              rulesDir ||= entry.name === '.opencodereview' && entry.type === 'tree';
-            }
+        const { entries, next } = await readPage(dir, page, 100);
+        for (const entry of entries) {
+          if (dir === '.opencodereview') ocr ||= entry.name === 'rule.json' && entry.type === 'blob';
+          else {
+            if (root.length < 40) root.push(entry);
+            ci ||= entry.name === '.gitlab-ci.yml' && entry.type === 'blob';
+            rulesDir ||= entry.name === '.opencodereview' && entry.type === 'tree';
           }
-          page = res.headers.get('x-next-page') ?? '';
-        }, { optional: true, signal: deadline });
+        }
         if (dir ? ocr : ci && rulesDir && root.length === 40) break;
+        page = next;
       }
     };
     if (ref) await onNotFound(scan(''), null);
-    if (rulesDir) await onNotFound(scan('.opencodereview'), null);
-    return { root, ci, ocr };
+    const dirs = [...new Set(root.filter(entry => entry.type === 'tree' && !entry.name.startsWith('.')).map(entry => entry.name))].slice(0, 6);
+    const firstPages = dirs.map(async dir => {
+      const page = await onNotFound(readPage(dir, '1', 20), null);
+      return (page?.entries ?? []).slice(0, 20).map(entry => ({ path: entry.path ?? dir + '/' + entry.name, type: entry.type }));
+    });
+    const [children] = await Promise.all([Promise.all(firstPages), rulesDir && onNotFound(scan('.opencodereview'), null)]);
+    return { root, ci, ocr, shallow: children.flat().slice(0, 60) };
   }
   async inspectProject(ref: string | number, actors: readonly (number | null)[]) {
     const project = await this.getProject(ref, 'metadata');
@@ -544,7 +552,8 @@ export class GitLabClient {
       releases: releases.map(r => ({ tag: text(r.tag_name), name: text(r.name) })),
       pipelines: pipelines.map(p => ({ id: p.id, status: text(p.status), ref: text(p.ref), sha: text(p.sha) })),
       openMergeRequests: mrs.map(m => ({ iid: m.iid, title: text(m.title), source: text(m.source_branch), target: text(m.target_branch) })),
-      rootEntries: tree.root.map(r => ({ name: text(r.name), type: r.type })) };
+      rootEntries: tree.root.map(r => ({ name: text(r.name), type: r.type })),
+      shallowEntries: tree.shallow.map(r => ({ path: text(r.path), type: r.type })) };
   }
   async readRepoFiles(project: string | number, ref: string | undefined, paths: readonly string[],
     actors: readonly (number | null)[], boundProject?: number, signal?: AbortSignal) {

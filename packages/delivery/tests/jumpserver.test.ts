@@ -360,6 +360,27 @@ it.each(['plan', 'default'] as const)('gates readonly inspection and lists asset
   expect(gitlab.createIssueNote).not.toHaveBeenCalled();
 });
 
+it('filters active assets by environment and blacklist before limiting the result', async () => {
+  const config = loadDeliveryConfig(env);
+  config.environments = { prod: { match: ['/prod'], approverTier: 'prod' } };
+  config.blockedAssets = ['label:restricted'];
+  const { client, gate } = await setup('plan', config);
+  const asset = (id: string, node: string, labels: string[] = [], isActive = true) =>
+    ({ id, name: id, address: id, nodes: [node], labels, isActive });
+  const target = asset('web01', '/prod/apps');
+  client.listAssets.mockResolvedValue([asset('blocked', '/prod', ['restricted']), asset('pre', '/pre'),
+    asset('inactive', '/prod', [], false), target, asset('web02', '/prod')]);
+  const tool = asTool('list_assets');
+  expect(await gate.invokeExtension(tool, { environment: 'prod', limit: 1, search: 'web' })).toEqual([target]);
+  expect(client.listAssets).toHaveBeenCalledWith(expect.objectContaining({ search: 'web', limit: 200 }));
+  await expect(gate.invokeExtension(tool, { environment: 'pre' })).rejects.toThrow('请选择已配置的环境：prod');
+  for (const absent of [undefined, {}]) {
+    config.environments = absent;
+    await expect(gate.invokeExtension(tool, { environment: 'prod' })).rejects.toThrow('尚未配置环境资产规则');
+  }
+  expect(client.listAssets).toHaveBeenCalledTimes(1);
+});
+
 it('requires an environment card for explicit shell changes even for a Bot-owned nonproduction asset', async () => {
   const config = loadDeliveryConfig(env);
   config.environments = { pre: { match: ['web01'], approverTier: 'standard', ownerRefs: ['bot'], ownerBot: true } };

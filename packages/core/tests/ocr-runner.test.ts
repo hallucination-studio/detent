@@ -1,7 +1,10 @@
+import { readFileSync, statSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { buildComposedRuleFile, collectPromptSurfaceFiles, parsePreviewPaths } from '../../../scripts/review-rules.js';
 import { composeOcrRules, loadHubGlobalOcrRules, loadHubProjectOcrRules, matchGlob, OcrRuleFileSchema, readRepoOcrRules, runOcrReview } from '../src/workflows/ocr-runner.js';
 
 let root: string, repoDir: string, scratchDir: string;
@@ -76,6 +79,104 @@ describe('OCR rules', () => {
     await writeFile(path.join(root, 'outside'), '{}');
     await symlink(path.join(root, 'outside'), file);
     expect(await readRepoOcrRules(repoDir)).toMatchObject({ error: expect.stringContaining('outside repository') });
+  });
+});
+
+describe('repository OCR prompt & tool rule coverage', () => {
+  const repoRoot = fileURLToPath(new URL('../../../', import.meta.url));
+  const repoRules = OcrRuleFileSchema.parse(JSON.parse(readFileSync(path.join(repoRoot, '.opencodereview/rule.json'), 'utf8')));
+  const surface = collectPromptSurfaceFiles(repoRoot);
+  const composed = buildComposedRuleFile(surface, repoRules);
+  const hub = 'examples/hub-workspace/';
+  const future = [hub + 'CLAUDE.md', hub + 'skills/demo/AGENTS.md'];
+
+  it('deduplicates both delegate lists and selects scan entries unless explicitly skipped', () => {
+    const a = { path: 'a.ts' }, b = { path: 'b.md' };
+    expect(parsePreviewPaths(JSON.stringify({ reviewable_files: [a], excluded_files: [b, a] }))).toEqual(['a.ts', 'b.md']);
+    expect(parsePreviewPaths(JSON.stringify({ reviewable_files: [a] }))).toEqual(['a.ts']);
+    expect(parsePreviewPaths(JSON.stringify({ files: [
+      { ...a, will_review: true }, { ...b, will_review: false }, a, { path: 'c.md' },
+    ] }))).toEqual(['a.ts', 'c.md']);
+  });
+
+  it('rejects malformed previews and invalid paths even in skipped entries', () => {
+    expect(() => parsePreviewPaths('{')).toThrow(SyntaxError);
+    for (const doc of [null, {}, { files: {} }])
+      expect(() => parsePreviewPaths(JSON.stringify(doc))).toThrow(/reviewable_files or files/);
+    for (const doc of [{ reviewable_files: [null] }, { reviewable_files: [], excluded_files: [{ path: ' ' }] },
+      { files: [{ path: 42, will_review: false }] }])
+      expect(() => parsePreviewPaths(JSON.stringify(doc))).toThrow(/non-empty path/);
+    expect(() => parsePreviewPaths('{"reviewable_files":[],"excluded_files":{}}')).toThrow(/array.*excluded_files/);
+  });
+
+  it('discovers Hub Markdown and composes both the autonomy and live-document rules', () => {
+    const markdown = surface.filter(file => file.endsWith('.md'));
+    expect(markdown).toEqual(expect.arrayContaining([
+      hub + 'AGENTS.md',
+      ...['audit', 'bug-fixer', 'code-delivery', 'code-reviewer', 'promote-splitter', 'triage']
+        .map(role => hub + '.claude/agents/' + role + '.md'),
+      ...['ansible-conventions', 'env-topology', 'gitlab-mr-conventions', 'helm-conventions', 'image-sync', 'mirror-to-harbor', 'triage']
+        .map(skill => hub + 'skills/' + skill + '/SKILL.md'),
+    ]));
+    const files = [...markdown, ...future];
+    const { rules } = buildComposedRuleFile(files, repoRules);
+    for (const file of files) {
+      expect(repoRules.include?.some(glob => matchGlob(glob, file)), file).toBe(true);
+      const rule = rules.find(entry => entry.path === file)?.rule;
+      expect(rule, file).toContain('高自主性铁律');
+      expect(rule, file).toContain('活文档');
+    }
+  });
+
+  it('picks up new Hub instruction files and leaves unrelated files outside the Markdown includes', async () => {
+    const unrelated = ['capabilities.json', 'users.json', 'README.md', '.gitlab/issue_templates/env-ops.md'].map(file => hub + file);
+    for (const file of [...future, ...unrelated]) {
+      const target = path.join(repoDir, file);
+      await mkdir(path.dirname(target), { recursive: true });
+      await writeFile(target, '');
+    }
+    expect(collectPromptSurfaceFiles(repoDir).filter(file => file.startsWith(hub))).toEqual(future);
+    for (const file of unrelated) expect(repoRules.include?.some(glob => matchGlob(glob, file)), file).toBe(false);
+  });
+
+  it('emits one included exact-path rule for each file in the sorted preset', () => {
+    expect(surface).toEqual([...new Set(surface)].sort());
+    expect(composed.rules.map(rule => rule.path)).toEqual(surface);
+    expect(composed.include).toEqual(expect.arrayContaining(surface));
+    for (const file of surface) expect(statSync(path.join(repoRoot, file)).isFile(), file).toBe(true);
+  });
+
+  it.each([
+    ['packages/core/src/agent/prompts.ts', '权限与轮次'],
+    ['packages/delivery/src/agents/profiles.ts', 'prod_approver'],
+    ['packages/core/src/workspace/mcp-tools.ts', 'verifyAndMergeMr'],
+    ['packages/core/src/workspace/mr-tools.ts', 'verifyAndMergeMr'],
+    ['packages/core/src/workspace/release-tools.ts', 'verifyAndMergeMr'],
+    ['packages/core/src/workspace/relay-tools.ts', 'verifyAndMergeMr'],
+    ['packages/core/src/workspace/gitlab-api-tool.ts', 'verifyAndMergeMr'],
+    ['packages/core/src/orchestrator/watch-engine.ts', 'SessionOrchestrator'],
+    ['packages/core/src/orchestrator/close-issue.ts', 'SessionOrchestrator'],
+    ['packages/core/src/orchestrator/turn-runtime.ts', 'SessionOrchestrator'],
+    ['packages/core/src/router/triage-dispatcher.ts', 'triage'],
+    ['packages/claude-code-bridge/src/runner.ts', 'PreToolUse'],
+    ['packages/delivery/src/jumpserver/tools.ts', 'pure_readonly'],
+  ])('keeps the domain rule and autonomy rule together for %s', (file, marker) => {
+    const rule = composed.rules.find(entry => entry.path === file)?.rule;
+    expect(rule).toContain(marker);
+    expect(rule).toContain('高自主性铁律');
+  });
+
+  it('escapes exact paths in both CLI lists and preserves include and exclude globs', () => {
+    const file = 'src/[group]*?{x}\\file.ts';
+    const escaped = 'src/\\[group]\\*\\?\\{x}\\\\file.ts';
+    const doc = buildComposedRuleFile([file, file], {
+      rules: [{ path: 'src/**', rule: 'domain' }], include: ['docs/**', escaped], exclude: ['build/**'], excludes: ['vendor/**'],
+    });
+    expect(doc).toEqual({
+      rules: [{ path: escaped, rule: '[Target Repo]\ndomain', merge_system_rule: true }],
+      include: ['docs/**', escaped], exclude: ['build/**', 'vendor/**'],
+    });
+    expect(buildComposedRuleFile([], {})).toEqual({ rules: [] });
   });
 });
 

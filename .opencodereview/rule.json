@@ -1,8 +1,9 @@
 {
   "include": [
     "examples/hub-workspace/.claude/agents/**/*.md",
-    "examples/hub-workspace/skills/**/SKILL.md",
-    "examples/hub-workspace/AGENTS.md"
+    "examples/hub-workspace/**/AGENTS.md",
+    "examples/hub-workspace/**/CLAUDE.md",
+    "examples/hub-workspace/**/SKILL.md"
   ],
   "rules": [
     {

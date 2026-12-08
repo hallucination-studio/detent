@@ -4,6 +4,7 @@ import { PermissionGate } from '../../core/src/agent/permission-gate.js';
 import { input, setup, toolId } from '../../core/tests/extension-fixture.js';
 import { ClaudeCodeRunner } from '../src/runner.js';
 import { sdkPermission, turnMcpClient } from './turn-mcp-client.js';
+import { createTurnSandbox } from './turn-sandbox.js';
 
 // The SDK query is scripted in this suite, so it has no model HTTP peer.
 vi.mock('../src/model-transport.js', () => ({ openModelTransport: async () => ({ url: 'http://model.invalid', close() {} }) }));
@@ -50,13 +51,13 @@ it('registers only enabled extensions with the SDK and disables Bash in both lay
 it('correlates SDK permissions, MCP handlers, hooks and streamed errors without an inbox', async () => {
   const { ctx, execute, guard } = await setup('default', 'readonly');
   const { session, controller, config } = ctx;
-  const gate = new PermissionGate({ ...ctx, workspaceRoot: process.cwd() });
+  const sandbox = await createTurnSandbox();
+  const gate = new PermissionGate({ ...ctx, workspaceRoot: sandbox.workspaceRoot });
   config.additionalSecrets = ['private-value'];
-  const sandbox = { workspaceRoot: ctx.workspaceRoot, rootDir: '/turn', agentHome: '/home' };
   const progress = vi.fn();
   vi.mocked(query).mockImplementationOnce(({ options }) => (async function* () {
     const signal = { signal: controller.signal };
-    const hookInput = { cwd: ctx.workspaceRoot, transcript_path: '', session_id: 'session' };
+    const hookInput = { cwd: sandbox.workspaceRoot, transcript_path: '', session_id: 'session' };
     const before = (id: string, name: string, input: unknown) => options!.hooks!.PreToolUse![0].hooks[0]({
       ...hookInput, hook_event_name: 'PreToolUse', tool_use_id: id, tool_name: name, tool_input: input,
     }, id, signal);

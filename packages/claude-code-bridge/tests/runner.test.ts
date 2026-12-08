@@ -9,6 +9,7 @@ import { PermissionGate } from '../../core/src/agent/permission-gate.js';
 import { input, setup, toolId } from '../../core/tests/extension-fixture.js';
 import { InMemoryDetentRepository } from '../../core/tests/memory-repository.js';
 import { ClaudeCodeRunner } from '../src/runner.js';
+import { createTurnSandbox } from './turn-sandbox.js';
 
 // The SDK query is scripted in this suite, so it has no model HTTP peer.
 vi.mock('../src/model-transport.js', () => ({ openModelTransport: async () => ({ url: 'http://model.invalid', close() {} }) }));
@@ -81,8 +82,8 @@ it('records an external write after three SDK-native Bash failures', async () =>
   session.approvalMode = 'auto';
   await ctx.repo.acquireSessionLease(session.id, 'worker', 30);
   session.lockedByPod = 'worker';
-  const gate = new PermissionGate({ ...ctx, speakerAuthorized: true });
-  const sandbox = { workspaceRoot: '/workspace', rootDir: '/turn', agentHome: '/turn/home' };
+  const sandbox = await createTurnSandbox();
+  const gate = new PermissionGate({ ...ctx, workspaceRoot: sandbox.workspaceRoot, speakerAuthorized: true });
   vi.mocked(query).mockImplementationOnce(() => (async function* () {
     for (let i = 0; i < 3; i++) {
       const id = 'bash-' + i;

@@ -1,12 +1,12 @@
 # Detent 开发与审查
 
-运行时契约、持久化路由、会话租约与安全边界见[架构设计](docs/DESIGN.md)。高自主性 Agent 铁律与交互体验遵循[设计第九章](docs/DESIGN.md#九高自主性-agent-设计原则)与[第十章](docs/DESIGN.md#十-产品交互与用户体验准则user-first-principles)。配置入口见[环境示例](.env.example)和 [Hub 工作区](examples/hub-workspace/AGENTS.md)。
+当前生产运行时契约、持久化路由、会话租约与安全边界见[架构设计](docs/DESIGN.md)。面向薄内核与自演化（RSI）的冻结目标总纲见[核心架构总纲](docs/rsi/CORE.md)，分模块工程落地设计依次为：[01 受控写底线](docs/rsi/01-controlled-write-floor.md)、[02 委托四态与唤醒](docs/rsi/02-mission-lifecycle-and-wakeup.md)、[03 控制面与事实账本](docs/rsi/03-control-plane-forges-and-facts.md)、[04 声明式资产与版本化](docs/rsi/04-declarative-assets-and-versioning.md)、[05 RSI 演化与独立验证](docs/rsi/05-rsi-evolution-and-verification.md)。高自主性 Agent 铁律与交互体验遵循[设计第九章](docs/DESIGN.md#九高自主性-agent-设计原则)与[第十章](docs/DESIGN.md#十-产品交互与用户体验准则user-first-principles)。配置入口见[环境示例](.env.example)和 [Hub 工作区](examples/hub-workspace/AGENTS.md)。
 
-开单正文与评论的 `/plan` 均校验 Hub 权限，可规划会话使用 ExitPlanMode 提交正文或本轮私有目录的方案草稿。项目元数据读取按端点校验 Reporter 或 Developer，管理资源及写入复核原有审批等级。auto 模式的候选分支与 MR 协作核对实际源分支、项目权限和原讨论串。生产级操作核验人工审批卡、prod_approver 和适用的资产约束。交付 Agent 按环境绑定执行，技能指导部署后复验。
+薄内核与三类副作用边界：父进程内核持有外部写凭据、实时鉴权、审批 CAS、受控目标世界写的发前占位/冲突锁/`UNCONFIRMED` 止血及接缝契约；各 Provider 自持远端版本核验、回执解释与对账逻辑。治理配置（`users.json`、`capabilities.json`、`.claude/settings.json`）由人维护、配置异常 fail-closed，与 Hub 声明式资产（`.claude/agents/*.md`、`skills/**/SKILL.md` 等）彻底正交。开单正文与评论的 `/plan` 均校验 Hub 权限，可规划会话使用 `ExitPlanMode` 提交正文或本轮私有目录的方案草稿；项目元数据读取按端点校验 Reporter/Developer/Maintainer；`auto` 模式的本地沙箱与非受保护候选分支/MR 协作核对实际源分支、项目权限和原讨论串；生产级操作核验人工审批卡、`prod_approver` 和适用的资产约束；交付 Agent 按环境绑定执行，技能指导部署后复验。
 
 ## 开发与 E2E 验收
 
-每批聚焦一个主题，建议控制在 20 个文件内。先用单测固定不变量，再用目标 E2E 验证跨系统结果。修改已有契约时同步文档、规则与验收断言，保留真实业务结果、隔离边界和授权检查。需要改变尚未授权的业务或安全边界时，说明根因与影响，等待人工决定。用 `npm run e2e:up` 准备基础设施与常驻 Hub，在本机运行 `npm run e2e:serve`。每个栈同时运行一个 `npm run e2e` 驱动，串行验收临时目标组，逐例复原 Hub 配置并回收夹具。
+每批聚焦一个主题，建议控制在 20 个文件内。先用单测固定不变量，再用目标 E2E 验证跨系统结果。接缝一致性与反例测试套件由 `@detent/core` 导出，在各 Provider 归属包内运行（避免包间循环依赖）。修改已有契约时同步文档、规则与验收断言，保留真实业务结果、隔离边界和授权检查。需要改变尚未授权的业务或安全边界时，说明根因与影响，等待人工决定。用 `npm run e2e:up` 准备基础设施与常驻 Hub，在本机运行 `npm run e2e:serve`。每个栈同时运行一个 `npm run e2e` 驱动，串行验收临时目标组，逐例复原 Hub 配置并回收夹具。
 
 ## 三级审查
 
@@ -54,4 +54,4 @@ rm -f "$rules"
 
 - 生产 `packages/*/src/` 的 `InMemory*` 假实现归入测试目录。来源键解析集中在 Core 的 `source-key.ts`。超过 80 字符的正则改用结构化解析。空捕获限有理由的探测，长正则豁免限必需的标准格式校验。豁免写在命中行正上一行，独立注明 `// lint-guard:ignore <理由>`。
 - 文档正向描述当前行为、操作和边界。删去否定式历史对比、废弃概念、空泛口号、重复说明和实现流水账。直接更新所属章节并删去过时段落，禁止在文末追加补丁备忘录。
-- 表结构、状态机、扩展接口、审批或工具清单改动，在同一提交同步[设计](docs/DESIGN.md)、[实施与验收索引](docs/IMPLEMENTATION_PLAN.md)及 [OCR 规则](.opencodereview/rule.json)。入口或门禁变化同步本文件。涉及角色工具、审批、环境拓扑或运行时契约时，逐项核对设计、实现、Hub 的 `.claude/agents/*.md` 与 `skills/**/SKILL.md`。
+- 表结构、状态机、接缝契约、审批或工具清单改动，在同一提交同步[架构设计](docs/DESIGN.md)、[实施与验收索引](docs/IMPLEMENTATION_PLAN.md)、[OCR 规则](.opencodereview/rule.json)及对应的 `docs/rsi/01`–`05` 模块设计文档；涉及冻结目标总纲变更时同步[核心架构总纲](docs/rsi/CORE.md)。入口或门禁变化同步本文件。涉及角色工具、审批、环境拓扑或运行时契约时，逐项核对设计、实现、Hub 的 `.claude/agents/*.md` 与 `skills/**/SKILL.md`。

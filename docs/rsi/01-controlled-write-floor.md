@@ -59,17 +59,16 @@ ALTER TABLE delivery_executions
   ADD COLUMN reconcile_deadline_at DATETIME(3) NULL,
   ADD COLUMN settled_reason VARCHAR(255) NULL;
 
--- 去重与查询索引：同一 approval_id 最多允许一条“非 ABANDONED”执行行，允许 ABANDONED 后受控重派新行
+-- 去重与查询索引：每个 approval_id 永久至多一条执行记录（ABANDONED 即该许可终结，禁止同许可重派）
 ALTER TABLE delivery_executions
-  ADD COLUMN active_approval_id CHAR(36) AS (IF(status = 'ABANDONED', NULL, approval_id)) VIRTUAL,
-  ADD UNIQUE INDEX uniq_active_execution_per_approval (active_approval_id),
   ADD UNIQUE INDEX uniq_channel_idempotency (hub_scope, channel, idempotency_key),
+  ADD INDEX idx_exec_session_status (session_id, status),
   ADD INDEX idx_exec_orphan_lease (status, dispatch_lease_until),
   ADD INDEX idx_exec_reconcile_deadline (status, reconcile_deadline_at);
 ```
 
 - **存量兼容迁移**：
-  - 删除旧唯一索引 `one_execution_per_approval(approval_id)`，由 `uniq_active_execution_per_approval` 接替（确保每许可至多一次活跃/成功远端受理，且 `ABANDONED` 后可新建执行行重派）。
+  - 保留既有唯一索引 `one_execution_per_approval(approval_id)`（每许可至多一条执行记录；`ABANDONED` 后若需重做，须在当前 `mission_epoch` 申请新许可）。
   - 存量行的 `status = 'SUCCESS'` 迁移为 `'SUCCEEDED'`，`'PENDING'`/`'RUNNING'` 映射为 `'ACCEPTED'`，空 `idempotency_key` 回填 `CONCAT('legacy:', id)`，空 `external_ref` 回填 `jumpserver_job_id`。
   - `approval_requests.dispatch_state` 收敛为仅保留交互裁决消费状态（`PLAN` / `ASK_USER`）；原 `TOOL_USE` 的存量 `UNCERTAIN_RESET` 保留审计只读，新 `TOOL_USE` / `detent:auto` 不再写 `dispatch_state = 'UNCONFIRMED'`，统一由 `delivery_executions` 承载。
 
@@ -93,18 +92,19 @@ CREATE TABLE IF NOT EXISTS execution_locks (
 
 **锁键规范与兼容语义**：
 - 环境级全量写：`[{ key: "env:<hub_scope>:<env>", mode: "X" }]`
-- 单/多主机写：`[{ key: "env:<hub_scope>:<env>", mode: "IS" }, { key: "asset:<hub_scope>:<env>:<asset_id>", mode: "X" }, ...]`（扁平两级，不依赖 JumpServer 多父节点树）
+- 单/多主机写：`[{ key: "asset:<hub_scope>:<asset_id>", mode: "X" }, ...]`（**锁键不含 `<env>`**，防止同一资产归属多环境时绕过互斥），并对目标资产在 `capabilities.json` 中匹配到的**全部**已配置环境均取 `[{ key: "env:<hub_scope>:<matched_env>", mode: "IS" }]`（扁平两级，不依赖 JumpServer 多父节点树）。
 - 受保护分支 / Tag / Release 写：`[{ key: "ref:<authority>:<repo_key>:<ref>", mode: "X" }]`
 
-**单事务无死锁获取算法（InnoDB ACID）**：
+**单事务无死锁获取算法（InnoDB ACID，杜绝 S→X 锁升级死锁）**：
 1. 对本次调用的全部 `lock_key` 去重并按**字典序升序排列**。
-2. 在发前占位短事务内执行：`INSERT IGNORE INTO execution_lock_keys (lock_key) VALUES ...`。
-3. 按相同字典序加行锁：`SELECT lock_key FROM execution_lock_keys WHERE lock_key IN (...) ORDER BY lock_key ASC FOR UPDATE`。
-4. 查询冲突：`SELECT lock_key, lock_mode, execution_id FROM execution_locks WHERE lock_key IN (...)`：
+2. 遵循全局无环锁序：`issue_sessions` → `approval_requests` → `execution_lock_keys(字典序)` → `delivery_executions` → `execution_locks`。
+3. 校验会话无未决 `UNCONFIRMED` 执行（`NOT EXISTS (SELECT 1 FROM delivery_executions WHERE session_id=? AND status='UNCONFIRMED')`；Phase 1 零前向依赖，Phase 2 起同步校验 `lifecycle_state NOT IN ('BLOCKED','TERMINAL')` 与 `approval.mission_epoch = session.mission_epoch`）。
+4. 对每个 `lock_key` 按字典序逐条执行：`INSERT INTO execution_lock_keys (lock_key) VALUES (?) ON DUPLICATE KEY UPDATE lock_key = lock_key`——已存在键直接获取 **X 锁**（绝不使用 `INSERT IGNORE` + `FOR UPDATE` 避免并发 S→X 锁升级死锁）。
+5. 查询冲突：`SELECT lock_key, lock_mode, execution_id FROM execution_locks WHERE lock_key IN (...)`：
    - 请求 `X`：同 `lock_key` 存在任意行（`X` 或 `IS`）即冲突拒绝；
    - 请求 `IS`：同 `lock_key` 存在 `lock_mode = 'X'` 行即冲突拒绝（与同 `lock_key` 其他 `IS` 兼容）。
-5. 全部兼容则在同一事务内校验 `mission_epoch` 与非 `Blocked/Terminal` → 认领许可 → 插入 `delivery_executions(status='INTENT')` → 批量插入 `execution_locks` → `COMMIT`。
-6. 任何执行转入终态（`SUCCEEDED` / `FAILED` / `ABANDONED`）时，在**同一短事务**内 `DELETE FROM execution_locks WHERE execution_id = ?`。
+6. 全部兼容则在同一事务内认领许可 → 插入 `delivery_executions(status='INTENT', dispatch_lease_until=...)` → 批量插入 `execution_locks` → `COMMIT`。
+7. 任何执行转入终态（`SUCCEEDED` / `FAILED` / `ABANDONED`）时，在**同一短事务**内 `DELETE FROM execution_locks WHERE execution_id = ?`。
 
 ---
 
@@ -112,18 +112,21 @@ CREATE TABLE IF NOT EXISTS execution_locks (
 
 ### 4.1 执行状态转移表
 
+> **分阶段解耦声明**：Phase 1 本身不依赖 Phase 2 的 `lifecycle_state`/`mission_epoch` 列与 Phase 3 的 `rsi_facts` 表——Phase 1 靠 `delivery_executions` 派生阻断守卫并在终态后写 `session_inbox` 唤醒；Phase 2 起 `UNCONFIRMED` 入态同事务锁 `issue_sessions` 置 `BLOCKED` + `mission_epoch + 1`；Phase 3 起终态同步追加 `rsi_facts`。
+
 | 当前状态 | 触发事件 / 执行者 | 守卫条件 | 目标状态 | 锁与委托联动 |
 | --- | --- | --- | --- | --- |
-| *(无)* | 父进程发前占位事务 | 治理快照通过、许可有效、匹配 `mission_epoch`、非 `Blocked/Terminal`、冲突锁全兼容 | `INTENT` | 同事务写入 `execution_locks` 与 `dispatch_lease_until` |
-| `INTENT` | Provider 同步成功（如 `merge_mr` / `create_release`） | 远端明确返回成功与回执 | `SUCCEEDED` | 同事务释放 `execution_locks`；写外部终态事实 |
-| `INTENT` | Provider 同步确定失败（`PreparationError` / 远端明确拒绝且无副作用） | 远端权威拒绝或发前准备明确失败 | `FAILED` | 同事务释放 `execution_locks`；允许立即修复/重试 |
+| *(无)* | 父进程发前占位事务 | 治理快照通过、许可有效、本会话无 `UNCONFIRMED` 执行（Phase 2 起加验匹配 `mission_epoch` 且非 `BLOCKED/TERMINAL`）、冲突锁全兼容 | `INTENT` | 同事务写入 `execution_locks` 与 `dispatch_lease_until`；派发者仅可在租约余量内发起网络调用并设硬超时 |
+| `INTENT` | Provider 同步成功（如 `merge_mr` / `create_release`） | 远端明确返回成功与回执 | `SUCCEEDED` | 同事务释放 `execution_locks`；Phase 3 起写外部终态事实 |
+| `INTENT` | Provider 同步确定失败（`PreparationError` / 远端明确拒绝且无副作用） | 远端权威拒绝或发前准备明确失败 | `FAILED` | 同事务释放 `execution_locks`；允许申请新许可修复 |
 | `INTENT` | Provider 异步受理（如 `jms_job` 返回 `jobId`） | 拿到远端 `external_ref` | `ACCEPTED` | 保持 `execution_locks`；写入 `reconcile_deadline_at` 进入轮询 |
-| `INTENT` | 发包后断连/超时/崩溃、或 `dispatch_lease_until` 过期失联 | 无确定回执 | `UNCONFIRMED` | 保持 `execution_locks`；委托转 `Blocked` 并单次推进 `mission_epoch` |
-| `ACCEPTED` | 轮询/回调收到远端明确成功或失败 | `job.status IN ('SUCCESS','FAILED')` | `SUCCEEDED` / `FAILED` | 同事务释放 `execution_locks`；入箱唤醒委托 |
-| `ACCEPTED` | 超过 `reconcile_deadline_at` 仍无远端终态 | 对账未取得终态 | `UNCONFIRMED` | 保持 `execution_locks`；委托转 `Blocked` 并单次推进 `mission_epoch` |
-| `UNCONFIRMED` | 对账器权威确认远端已受理/运行中/已终态 | `reconcile()` 返回明确状态 | `ACCEPTED` / `SUCCEEDED` / `FAILED` | 若为终态则释放 `execution_locks` 并检查是否可解阻 |
-| `UNCONFIRMED` | 对账器权威确认原请求未受理且不可再生效（幂等确认/版本前提已失效） | 非仅靠本地租约判断；提供远端证据 | `ABANDONED` | 释放该执行 `execution_locks`；若需重派则经实时重鉴权**新开执行行** |
-| `UNCONFIRMED` | 人工核实目标后执行 `/reset` 或确认结清 | 项目成员实时权限校验通过 | `ABANDONED` | 记录 `human.override`（及原审计行）并释放**该执行**的锁；仅当其余阻断与未决 `UNCONFIRMED` 全清零才离开 `Blocked` |
+| `INTENT` | 发包后断连/超时/崩溃、或超过 `dispatch_lease_until + 硬超时余量` 仍失联 | 无确定回执 | `UNCONFIRMED` | 保持 `execution_locks`；Phase 2 起同事务先锁 `issue_sessions` 转 `BLOCKED` 并单次 `mission_epoch + 1` |
+| `ACCEPTED` | 轮询/回调收到远端明确成功或失败 | `job.status IN ('SUCCESS','FAILED')` | `SUCCEEDED` / `FAILED` | 同事务释放 `execution_locks`；入箱唤醒委托（Phase 3 起写终态事实） |
+| `ACCEPTED` | 超过 `reconcile_deadline_at` 仍无远端终态 | 对账未取得终态 | `UNCONFIRMED` | 保持 `execution_locks`；Phase 2 起同事务先锁 `issue_sessions` 转 `BLOCKED` 并单次 `mission_epoch + 1` |
+| `UNCONFIRMED` | 对账器权威确认远端已受理/运行中 | `reconcile()` 返回 `accepted` | `ACCEPTED` | 保持 `execution_locks` 继续轮询追踪 |
+| `UNCONFIRMED` | 对账器权威确认远端已终态 | `reconcile()` 返回 `succeeded`/`failed` | `SUCCEEDED` / `FAILED` | 立即释放该执行 `execution_locks` 并回报 Hub 通知；委托保持 `BLOCKED` 等待人工确认恢复（与 [CORE §3.2](./CORE.md#32-核心运行时边界) 一致） |
+| `UNCONFIRMED` | 对账器确认**远端版本前提已永久失效**（如 `expectedHeadSha` 已移动） | 不接受“此刻未查到作业”或“本地租约过期”作为证据 | `ABANDONED` | 立即释放该执行 `execution_locks`；该许可永久终结，禁止同许可重派；委托保持 `BLOCKED` 待人工确认恢复 |
+| `UNCONFIRMED` | 人工核实目标后按 `execution_id` 执行结清（`/reset` 或执行级结清命令） | 项目/环境成员实时权限校验通过（不受工单是否关闭限制） | `ABANDONED` | 记录人工覆盖审计并释放**该执行**的锁；委托仅在人工确认恢复且全部其余 `UNCONFIRMED` 与阻断清零后离开 `BLOCKED` |
 
 ### 4.2 执行通道接缝与一致性套件（`packages/core/src/seams/execution.ts`）
 
@@ -137,15 +140,15 @@ export type ReconcileOutcome =
   | { kind: 'accepted'; externalRef: string; externalUrl?: string }
   | { kind: 'succeeded'; externalRef: string; summary: string; remoteVersion?: string }
   | { kind: 'failed'; externalRef?: string; summary: string }
-  | { kind: 'definitely_not_applied'; reason: string } // 仅远端幂等或版本前提失效可返回
+  | { kind: 'precondition_permanently_invalid'; reason: string } // 仅远端版本前提永久失效可返回
   | { kind: 'unknown'; reason: string };
 
 export interface ExecutionChannelProvider<TInput, TResult> {
   readonly channel: string;
   readonly providerVersion: string;
   declareLocks(input: TInput, hubScope: string): ConflictLockSpec[];
-  buildIdempotencyKey(approvalId: string, attempt: number, input: TInput): string;
-  dispatch(input: TInput, ctx: { idempotencyKey: string; signal: AbortSignal }): Promise<
+  buildIdempotencyKey(approvalId: string, input: TInput): string;
+  dispatch(input: TInput, ctx: { idempotencyKey: string; deadlineMs: number; signal: AbortSignal }): Promise<
     | { kind: 'succeeded'; externalRef: string; result: TResult }
     | { kind: 'accepted'; externalRef: string; externalUrl?: string; reconcileTimeoutMs: number }
     | { kind: 'failed'; summary: string }
@@ -167,14 +170,14 @@ export interface ExecutionChannelProvider<TInput, TResult> {
 | **1.3** | `delivery` 接入与受保护一致性套件：`delivery/src/db/audit.ts`、`jumpserver/tools.ts`、`job-poller.ts`、`core` conformance 套件及双包测试 | JumpServer 作业接入 `(env, asset_id)` 两级锁、有界对账超时与 `reconcile()`；双包跑通共享黑盒反例套件 |
 
 ### 必过验收用例（单测 + 真 MySQL 8 + E2E）
-1. **两级锁兼容性（真 MySQL 双连接并发）**：
-   - `host:pre/h1 (IS env:pre + X h1)` 与 `host:pre/h2 (IS env:pre + X h2)` 并发均成功；
-   - `env:pre (X env:pre)` 与任一主机写互斥，无论谁先到达；
-   - 交叉顺序多主机写（`[h2, h1]` vs `[h1, h2]`）按字典序加锁零死锁。
-2. **发后断连与 `ABANDONED` 重派**：
-   - 提交 `INTENT` 后模拟崩溃/断连 → 转 `UNCONFIRMED`，锁保持不放，同目标后续写被拒；
-   - 本地租约过期但远端返回 `unknown` → 禁止释锁与重派；
-   - 远端返回 `definitely_not_applied` 或人工 `/reset` → 原行转 `ABANDONED` 并释锁，重派生成新执行行，且每许可最多 1 次远端受理。
-3. **多 `UNCONFIRMED` 隔离解阻**：同一委托两笔互不重叠作业均 `UNCONFIRMED`，结清第一笔只释放第一笔锁，委托维持 `Blocked` 直到第二笔也结清。
+1. **两级锁兼容性与零死锁（真 MySQL 双连接并发）**：
+   - `h1 (IS env:pre + X asset:h1)` 与 `h2 (IS env:pre + X asset:h2)` 并发均成功；
+   - 同时归属 `pre` 与 `staging` 的共享主机 `h1`：写 `pre/h1` 与写 `staging/h1` 因共享 `asset:<scope>:h1` 严格互斥，且 `X env:pre` 与 `staging/h1` 互斥；
+   - 同键已存在场景与交叉顺序多主机写（`[h2, h1]` vs `[h1, h2]`）按 `ON DUPLICATE KEY UPDATE` 字典序加锁零 InnoDB 死锁。
+2. **发后断连、`ABANDONED` 终结与僵尸派发防护**：
+   - 提交 `INTENT` 后模拟崩溃/断连（超过租约 + 硬超时余量）→ 转 `UNCONFIRMED`，锁保持不放，同会话与同目标后续写均被拒；
+   - 本地租约过期且远端仅返回 `unknown` → 禁止释锁；
+   - 远端返回 `precondition_permanently_invalid` 或人工按 `execution_id` 结清 → 原行转 `ABANDONED` 并释锁，同一 `approval_id` 不可再插入新执行行（`UNIQUE(approval_id)` 强制每许可至多一次远端受理）。
+3. **多 `UNCONFIRMED` 隔离解阻与原子阻断**：同一委托两笔互不重叠作业均 `UNCONFIRMED`，结清第一笔只释放第一笔锁，第二笔未清零前不得离开 `BLOCKED`；对账器转 `UNCONFIRMED` 时并发持租轮次不可凭旧状态覆写阻断。
 4. **副作用分级拦截**：未分级外部 MCP 工具与推向受保护/部署触发分支的候选推送一律被拒或升级受控写。
 5. **既有回归零倒退**：`npm run check`（L1）与现有 `npm run e2e -- --suite=core`（含 `C1`–`C4`、`S3`、`AUTO3`）全绿。

@@ -1,6 +1,6 @@
 # 03 · 控制面端口、多 Forge 接缝、实体/事实账本与自由观察
 
-本文是 [CORE.md](./CORE.md) **Phase 3（实体/事实与自由观察）** 的工程落地设计，覆盖 [CORE.md §3.1](./CORE.md#31-分域单一权威operational-state-vs-append-only-evidence)、[§4](./CORE.md#四控制面操作面与极简治理权限)、[§5.1](./CORE.md#51-三类接缝契约)、[§6.3](./CORE.md#63-自由观察授权-handoff-与上下文留痕) 与 [§11.1–11.2](./CORE.md#111-新增三类逻辑存储随对应阶段引入)。目标是将 `GitLabClient` 按“Hub 控制面端口”与“操作面 Forge Provider”解耦，落地 `rsi_entities` 与 `rsi_facts` 只追加证据账本、诚实因果序投影、JumpServer 全量分页，以及上下文入口证据留痕与版本化 Handoff 授权投影。
+本文是 [CORE.md](./CORE.md) **Phase 3（实体/事实与自由观察）** 的工程落地设计，覆盖 [CORE.md §3.1](./CORE.md#31-分域单一权威operational-state-vs-append-only-evidence)、[§4](./CORE.md#四控制面操作面与极简治理权限)、[§5.1](./CORE.md#51-三类接缝契约)、[§6.3](./CORE.md#63-自由观察授权-handoff-与上下文留痕) 与 [§11.1–11.2](./CORE.md#111-新增逻辑存储随对应阶段引入)。目标是将 `GitLabClient` 按“Hub 控制面端口”与“操作面 Forge Provider”解耦，落地 `rsi_entities` 与 `rsi_facts` 只追加证据账本、诚实因果序投影、JumpServer 全量分页，以及上下文入口证据留痕与版本化 Handoff 授权投影。
 
 ---
 
@@ -142,12 +142,12 @@ ALTER TABLE session_merge_requests
    - `detent_inspect_project` / `detent_read_repo_files`（已有，统一输出 `EvidenceObservation` 元信息与缺口）；
    - `detent_observe_mr_bundle`：汇总关联 MR 集合、head SHA、CI 状态、OCR 状态与缺口；
    - `detent_observe_env_state`：聚合目标环境配置 MR、前置环境实测证据、可恢复版本与 JumpServer 巡检摘要（`listAssetPage` 全量分页，每页 `limit=200` 跨页按 UUID 去重，若无快照保证或中途失败显式标 `partial`）。
-2. **上下文入口统一留痕（`TurnRuntime` / `PermissionGate`）**：
-   - 凡进入轮次决策上下文的外部证据——包括结构化观察投影、原生只读工具输出摘要、经裁剪的上游 Handoff——在返回模型前记录域内不可变引用 `fact_key = 'observation.projection'`（含引用的输入事实 ID 集、查询参数、当前主体可见域集合、资产摘要与脱敏内容哈希）。
+2. **上下文入口统一留痕与会话污点更新（`TurnRuntime` / `PermissionGate`）**：
+   - 凡进入轮次决策上下文的外部证据——包括结构化观察投影、原生只读工具输出摘要、经裁剪的上游 Handoff——在返回模型前记录域内不可变引用 `fact_key = 'observation.projection'`（含引用的输入事实 ID 集、查询参数、当前主体可见域集合、资产摘要与脱敏内容哈希），并同步将对应私域并入该会话的 `tainted_visibility_domains`（支撑 Phase 2 发言人切换污点校验）。
    - 提案与审批卡记录 `context_turn_seq`，事后可确定性回溯“模型当时看见的世界”。
 3. **版本化 `HandoffPayload/v1` 与跨单授权投影**：
    - 升级 `relay-tools.ts` 载荷结构为 `{ schemaVersion: 1, releaseRoot, upstreamReported, serverVerified, gaps, sourceVisibilityDomains }`。
-   - 原件作为不可变事实保存在源可见域；下游工单加载 Handoff 时，按**当前下游有效主体实时权限**逐字段过滤——无权读取的上游私仓字段替换为 `{ redacted: true, status: 'UNKNOWN' }`，确保零跨仓越权透传。
+   - 原件作为不可变事实保存在源可见域；下游工单加载 Handoff 时，按**当前下游有效主体实时权限**逐字段过滤——无权读取的上游私仓字段与缺失字段**采用完全一致的 `UNKNOWN` 缺口形态（不输出 `redacted: true` 标记）**，且跨会话 `rsi_entities`/`rsi_facts` 查询直接略去无权行，确保“不可见”与“不存在”完全不可区分。
 4. **委托结果与事后纠正事实**：
    - 委托转入 `TERMINAL` 的同一事务内写入 `fact_key = 'mission.outcome'`（含首次验收通过、人工介入次数、轮次与净耗时）；后续人工纠正追加 `fact_key = 'human.correction'` 并引用该 outcome 事实 ID。
 

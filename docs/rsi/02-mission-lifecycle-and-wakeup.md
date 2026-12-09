@@ -27,11 +27,15 @@ ALTER TABLE issue_sessions
   ADD COLUMN hub_scope VARCHAR(128) NOT NULL DEFAULT 'default',
   ADD COLUMN lifecycle_state VARCHAR(16) NOT NULL DEFAULT 'RUNNABLE',
   ADD COLUMN mission_epoch INT UNSIGNED NOT NULL DEFAULT 1,
+  ADD COLUMN close_requested BOOLEAN NOT NULL DEFAULT FALSE,
+  ADD COLUMN tainted_visibility_domains JSON NULL,
   ADD COLUMN wait_reason VARCHAR(512) NULL,
   ADD COLUMN block_reason VARCHAR(255) NULL,
   ADD COLUMN terminal_outcome VARCHAR(32) NULL,
   ADD INDEX idx_sessions_lifecycle (lifecycle_state, updated_at);
 ```
+
+- **并发写会话态 CAS**：持租轮次更新 `issue_sessions.lifecycle_state` 时必须同时校验 `WHERE id=? AND locked_by_pod=? AND lock_expires_at>NOW(3) AND lifecycle_state=? AND mission_epoch=?`；后台对账器触发 `UNCONFIRMED` 时按全局锁序先锁 `issue_sessions` 再改 `delivery_executions`，在同一短事务内原子置 `BLOCKED` 并推进 `mission_epoch + 1`，杜绝在途轮次轮末写回 `WAITING` 覆写 `BLOCKED`。
 
 **存量 7 态 → 委托四态平滑映射**：
 
@@ -76,10 +80,11 @@ ALTER TABLE approval_requests
 | `WAITING` | 审批**通过** / 提问**已回答** / Watch 命中 / 异步作业终态 | 审批 CAS 胜出且实时鉴权通过 | `RUNNABLE` | 不变 | 写入收件箱唤醒项（动作许可由父进程进入 Phase 1 执行链路） |
 | `WAITING` | 方案或动作审批**被拒** | 审批 CAS 胜出 | `RUNNABLE` | 不变 | 将拒绝理由入箱交 Agent 调整方案（**不直接 `FAILED`**） |
 | `WAITING` | 审批卡或 Watch 超期未决 | `expires_at <= NOW(3)` | `BLOCKED` | `+1` | 标记旧审批 `EXPIRED`（迟到投票安全幂等忽略），写 `block_reason` |
-| `RUNNABLE` / `WAITING` | 执行转 `UNCONFIRMED` / 发起人失权 / 策略拦截 / 恢复耗尽 | 对应故障条件命中 | `BLOCKED` | `+1` | 写 `block_reason`，自动作废旧代际未认领动作许可；阻断期间到达的外部事实照常入账保留 |
-| `BLOCKED` | 人工核实并触发 `/reset` 或有权限人员接管恢复 | 实时鉴权通过、**且该会话全部 `UNCONFIRMED` 执行与其余阻断已清零** | `RUNNABLE` | 不变 | 清理 `block_reason`，保留/重评阻断期间入账的事实，重新允许调度 |
-| 任意非 `TERMINAL` | Hub Issue 被人工关闭 / 取消 Bot 指派 | 持租实时读回 GitLab 确认状态 | `TERMINAL`（关单）或 `BLOCKED`（交回人工） | 交回时 `+1` | 清理未决 Watch 与待发审批卡；关单记 `terminal_outcome = 'CANCELLED'` |
-| `TERMINAL` | 用户在 GitLab 重开已关 Issue 或在终结工单下评论 | 实时核验发言人 Hub 审批权限与 Issue `opened` 状态 | `RUNNABLE`（仅显式重开） | `+1` | 保留原终结结果事实不可篡改；普通已关闭工单下评论记入审计提示先重开或新开单，不静默唤醒 |
+| `RUNNABLE` / `WAITING` | 执行转 `UNCONFIRMED` / 发起人失权 / 发言人切换未覆盖污点域 / 策略拦截 / 恢复耗尽 | 对应故障条件命中 | `BLOCKED` | `+1` | **同事务先锁 `issue_sessions`** 写 `block_reason` 并推进代际，作废旧代际未认领动作许可；阻断期间到达的外部事件与 `session_inbox` 待消费项照常保留待恢复重评 |
+| `BLOCKED` | 人工核实并触发 `/reset` 或有权限人员接管恢复 | 实时鉴权通过（接管者须覆盖 `tainted_visibility_domains` 全部私域）、**且该会话全部 `UNCONFIRMED` 执行与其余阻断已清零** | `RUNNABLE` | 不变 | 清理 `block_reason`，保留/重评阻断期间入账的事件与事实，重新允许调度 |
+| 任意非 `TERMINAL` | Hub Issue 被人工关闭 | 持租实时读回 GitLab 确认 `closed`；**检查是否存在 `INTENT`/`ACCEPTED`/`UNCONFIRMED` 执行** | 无未决执行 → `TERMINAL`；有未决执行 → 保持/转入 `BLOCKED` 或 `WAITING` | 有 `UNCONFIRMED` 时 `+1` | 无未决执行时清理 Watch/审批卡并写 `TERMINAL(CANCELLED)`；**有未决执行时写 `close_requested = TRUE`**，严禁带着占锁执行直接终结，待全部执行结清后再自动/人工收口 `TERMINAL(CANCELLED)` |
+| 任意非 `TERMINAL` | Hub 取消 Bot 指派（交回人工） | 持租实时读回 GitLab 确认已移除 Bot 指派 | 保持原态 + `handed_back = TRUE`（正交标记，不混同 `BLOCKED`） | 不变 | 清理未决 Watch 与待发审批卡；`handed_back=TRUE` 期间自动事件入箱返回 `target_unavailable(handed_back)`，重新指派 Bot 后恢复 |
+| `TERMINAL` | 用户在 GitLab 重开已关 Issue 或在终结工单下评论 | 实时核验发言人 Hub 审批权限与 Issue `opened` 状态 | 显式重开：存在未决阻断 → `BLOCKED`，否则 → `RUNNABLE` | `+1` | 保留原终结结果事实不可篡改；清除 `close_requested`；已关闭工单下的普通评论记入审计提示先重开或新开单，不静默唤醒 |
 
 ---
 
@@ -103,7 +108,9 @@ export type EnqueueInboxResult =
 
 1. **`WatchEngine.registerWatches`**：解析整批目标项目后，在执行**任何** `checkWatchLiveState` / `syncMr` / `listProjectHooks` 之前，逐目标调用 `requireProjectRead(targetProjectId)` 核验当前主体实时权限；任一目标越权直接整批拒绝，零业务 GET、零写库。
 2. **评论 `/plan`**：在 `SessionOrchestrator.handleIssueNote` 中，先执行实时 `hasApprovalPermission(hubProjectId, userId)`，拒绝时仅回复无权限提示，绝不触发 `requestStop`、改主体或抢占租约。
-3. **系统回调续跑**：Watch 命中、CI 终态或作业回调唤醒时，用 `continuation_speaker_id` 实时复核目标仓权限；若已失权，委托转 `BLOCKED(SPEAKER_REVOKED)` 并提示有权限成员接管，绝不以失权主体继续注入私仓数据。
+3. **上下文污点集与发言人切换/失权保护**：
+   - 会话单调维护 `tainted_visibility_domains`（所有已载入工作树、关联 MR 与已注入上下文证据的私有域 `(authority, repo_key)` 并集）。
+   - 每轮切换人类发言人、系统回调沿用 `continuation_speaker_id` 续跑、或失权后由新成员接管时，均须实时核验该主体对 `tainted_visibility_domains` 内**全部**私域拥有读权；任一不满足即拒绝回放历史上下文并将委托置为 `BLOCKED(SPEAKER_REVOKED)`，等待具备全集读权的成员接管（或由无权方另开新单）。
 
 ### 4.3 `HubGovernanceCache`（`packages/core/src/workflows/hub-governance-cache.ts`）
 

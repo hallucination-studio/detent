@@ -24,7 +24,7 @@
 | **治理配置与模板基线（排除）** | `users.json`、`capabilities.json`、`.claude/settings.json`、`.detent-template-baseline.json` | 仅人（治理配置按缓存策略实时生效，绝不随资产回退） | **否** |
 | **声明式资产（纳入）** | `AGENTS.md`、`.claude/agents/**/*.md`、`skills/**/SKILL.md`、`assets/manifest.json`、`assets/handoffs/**/*.json`、`assets/observations/**/*.json`、`assets/deployments/**/*.json`、`assets/counterexamples/**/*.json` | 经评审与 `expectedHeadSha` CAS 合入 Hub 默认分支对后续新委托生效 | **是** |
 
-> Hub 默认分支中未列入上述两类的文件不得参与运行时策略裁决或资产装载。
+> Hub 默认分支中未列入上述两类的文件不得参与运行时策略裁决或资产装载。声明式资产虽沿用 `.claude/agents/**/*.md` 与 `skills/**/SKILL.md` 目录布局，但语义保持**运行器中立**：仅表达纯数据业务目标、领域不变量、硬边界与验收契约，不耦合特定 `AgentRunner` 的私有 Hook、内置提示词或非标准运行时行为。
 
 ### 2.2 确定性 `asset_tree_digest`（`packages/core/src/workflows/asset-manifest.ts`）
 

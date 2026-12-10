@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS rsi_facts (
   completeness ENUM('complete', 'partial', 'unknown') NOT NULL,
   visibility_domain VARCHAR(255) NOT NULL,
   asset_tree_digest CHAR(64) NULL,
+  runner_id VARCHAR(64) NULL,
+  runner_version VARCHAR(64) NULL,
   model_id VARCHAR(128) NULL,
   payload_json JSON NOT NULL,
   created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
@@ -143,13 +145,13 @@ ALTER TABLE session_merge_requests
    - `detent_observe_mr_bundle`：汇总关联 MR 集合、head SHA、CI 状态、OCR 状态与缺口；
    - `detent_observe_env_state`：聚合目标环境配置 MR、前置环境实测证据、可恢复版本与 JumpServer 巡检摘要（`listAssetPage` 全量分页，每页 `limit=200` 跨页按 UUID 去重，若无快照保证或中途失败显式标 `partial`）。
 2. **上下文入口统一留痕与会话污点更新（`TurnRuntime` / `PermissionGate`）**：
-   - 凡进入轮次决策上下文的外部证据——包括结构化观察投影、原生只读工具输出摘要、经裁剪的上游 Handoff——在返回模型前记录域内不可变引用 `fact_key = 'observation.projection'`（含引用的输入事实 ID 集、查询参数、当前主体可见域集合、资产摘要与脱敏内容哈希），并同步将对应私域并入该会话的 `tainted_visibility_domains`（支撑 Phase 2 发言人切换污点校验）。
+   - 凡进入轮次决策上下文的外部证据——包括结构化观察投影、原生只读工具输出摘要、经裁剪的上游 Handoff——在返回模型前记录域内不可变引用 `fact_key = 'observation.projection'`（含引用的输入事实 ID 集、查询参数、当前主体可见域集合、资产摘要、实际 `runner_id` / `runner_version` 与脱敏内容哈希），并同步将对应私域并入该会话的 `tainted_visibility_domains`（支撑 Phase 2 发言人切换污点校验）。
    - 提案与审批卡记录 `context_turn_seq`，事后可确定性回溯“模型当时看见的世界”。
 3. **版本化 `HandoffPayload/v1` 与跨单授权投影**：
    - 升级 `relay-tools.ts` 载荷结构为 `{ schemaVersion: 1, releaseRoot, upstreamReported, serverVerified, gaps, sourceVisibilityDomains }`。
    - 原件作为不可变事实保存在源可见域；下游工单加载 Handoff 时，按**当前下游有效主体实时权限**逐字段过滤——无权读取的上游私仓字段与缺失字段**采用完全一致的 `UNKNOWN` 缺口形态（不输出 `redacted: true` 标记）**，且跨会话 `rsi_entities`/`rsi_facts` 查询直接略去无权行，确保“不可见”与“不存在”完全不可区分。
 4. **委托结果与事后纠正事实**：
-   - 委托转入 `TERMINAL` 的同一事务内写入 `fact_key = 'mission.outcome'`（含首次验收通过、人工介入次数、轮次与净耗时）；后续人工纠正追加 `fact_key = 'human.correction'` 并引用该 outcome 事实 ID。
+   - 委托转入 `TERMINAL` 的同一事务内写入 `fact_key = 'mission.outcome'`（含首次验收通过、人工介入次数、轮次、净耗时及实际 `runner_id` / `runner_version`）；后续人工纠正追加 `fact_key = 'human.correction'` 并引用该 outcome 事实 ID。
 
 ---
 

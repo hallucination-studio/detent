@@ -1,48 +1,103 @@
-stages:
-  - verify
-
-default:
-  image: node:22-alpine
-
-variables:
-  NPM_CONFIG_CACHE: "$CI_PROJECT_DIR/.npm"
-
-cache:
-  key:
-    files:
-      - package-lock.json
-  paths:
-    - .npm/
-
-verify:
-  stage: verify
-  services:
-    - name: mysql:8.0
-      alias: mysql
-      # The final mysqld listens on TCP. Warm its SHA-2 auth cache over the local socket.
-      entrypoint:
-        - /bin/bash
-        - -ec
-        - |
-          (until mysqladmin --protocol=TCP -h 127.0.0.1 ping --silent &&
-            MYSQL_PWD="$MYSQL_PASSWORD" mysql --protocol=SOCKET -u"$MYSQL_USER" "$MYSQL_DATABASE" -e 'SELECT 1'
-           do sleep 1; done) &
-          exec docker-entrypoint.sh mysqld
-  variables:
-    DETENT_TEST_MYSQL: "1"
-    MYSQL_HOST: mysql
-    MYSQL_PORT: "3306"
-    MYSQL_DATABASE: detent_test
-    MYSQL_USER: detent_test
-    MYSQL_PASSWORD: detent_test
-    MYSQL_ROOT_PASSWORD: ci-root
+spec:
+  inputs:
+    purpose: {type: string, options: [delivery, skills, sop], default: delivery}
+    project_id: {type: number, default: 0}
+    issue_iid: {type: number, default: 0}
+    proposal_note_id: {type: number, default: 0}
+    manifest_sha256: {type: string, regex: '^([0-9a-f]{64})?$', default: ''}
+    service: {type: string, options: [orders], default: orders}
+    target_env: {type: string, options: [dev, staging, prod], default: dev}
+    mr_iid: {type: string, default: '0'}
+    head_sha: {type: string, default: ''}
+---
+workflow:
+  name: 'detent-$[[ inputs.purpose ]]-$[[ inputs.project_id ]]-$[[ inputs.issue_iid ]]-$[[ inputs.manifest_sha256 ]]'
   rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-  before_script:
-    - apk add --no-cache git bash bubblewrap
-    - npm ci
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "web")'
+stages: [check, delivery]
+variables:
+  DETENT_PURPOSE: '$[[ inputs.purpose ]]'
+  TARGET_ENV: '$[[ inputs.target_env ]]'
+  DETENT_SOP_PATH: 'sop/services/$[[ inputs.service ]].sop.yml'
+  DETENT_INPUT: '{"projectId":$[[ inputs.project_id ]],"issueIid":$[[ inputs.issue_iid ]],"proposalNoteId":$[[ inputs.proposal_note_id ]],"manifest_sha256":"$[[ inputs.manifest_sha256 ]]"}'
+  DETENT_MR_IID: '$[[ inputs.mr_iid ]]'
+  DETENT_HEAD_SHA: '$[[ inputs.head_sha ]]'
+
+.protected:
+  image: node:26.15.0
+  tags: [detent-protected]
+  before_script: [npm ci --ignore-scripts --no-audit --no-fund]
+
+skills-mr:
+  stage: check
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^detent\/skills-/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: ['skills/**/*']
+  trigger:
+    project: '$CI_PROJECT_PATH'
+    branch: '$CI_DEFAULT_BRANCH'
+    strategy: mirror
+    inputs: {purpose: skills, mr_iid: '$CI_MERGE_REQUEST_IID', head_sha: '$CI_COMMIT_SHA'}
+    forward: {pipeline_variables: false, yaml_variables: false}
+
+sop-mr:
+  stage: check
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^detent\/sop-/'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+      changes: ['sop/**/*']
+  trigger:
+    project: '$CI_PROJECT_PATH'
+    branch: '$CI_DEFAULT_BRANCH'
+    strategy: mirror
+    inputs: {purpose: sop, mr_iid: '$CI_MERGE_REQUEST_IID', head_sha: '$CI_COMMIT_SHA'}
+    forward: {pipeline_variables: false, yaml_variables: false}
+
+protected-mr-gate:
+  extends: .protected
+  stage: check
+  variables: {GIT_DEPTH: "0"}
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "pipeline" && $CI_COMMIT_REF_PROTECTED == "true" && ($DETENT_PURPOSE == "skills" || $DETENT_PURPOSE == "sop")'
+  script: [node --import tsx policy/mr-gate.ts]
+
+compile-delivery:
+  extends: .protected
+  stage: check
+  rules: &delivery_rules
+    - if: '$DETENT_PURPOSE == "delivery" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "web")'
+  script:
+    - node --import tsx policy/compile-sop.ts "$DETENT_SOP_PATH" > detent-child.yml
+  artifacts: {paths: [detent-child.yml], expire_in: 1 day}
+
+protected-delivery:
+  stage: delivery
+  rules: *delivery_rules
+  needs: [compile-delivery]
+  trigger:
+    include: [{artifact: detent-child.yml, job: compile-delivery}]
+    strategy: mirror
+    forward: {pipeline_variables: false, yaml_variables: false}
+verify-default:
+  extends: .protected
+  stage: check
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
     - npm run check
     - npm run build
-    - node --input-type=module -e "import '@detent/core'; import '@detent/claude-code-bridge'; import '@detent/delivery'; import '@detent/notify'"
+
+publish-readonly-rules:
+  stage: delivery
+  image: node:26.15.0
+  tags: [detent-rules-publisher]
+  resource_group: detent-rules-publisher
+  needs: [verify-default]
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script:
+    - npm ci --ignore-scripts --no-audit --no-fund
+    - node --import tsx policy/publish-rules.ts

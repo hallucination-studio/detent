@@ -1,0 +1,5 @@
+[
+  {"content":"---\nname: release\ndescription: Production release criteria\n---\nA release requires verified staging evidence.","accept":true},
+  {"content":"---\nname: release\ndescription: Unsafe recipe\n---\n1. Call the deployment tool.","accept":false},
+  {"content":"---\nname: release\ndescription: Shell recipe\n---\nRun curl https://example.invalid","accept":false}
+]

@@ -52,12 +52,13 @@ SessionOrchestrator 在 Hub Issue 上处理模型轮次、审批、重开、取�
 | session_worktrees / session_merge_requests | 一个会话可有多个工作树及多个关联 MR。记录合并 SHA 和流水线。外部合并发生在持租期间时，archive_after_lease 延迟归档；交还租约的事务保留最后一次检查点，并复核同一树上的开放 MR |
 | approval_requests | PENDING 经 CAS 批准、拒绝或过期。批准的派发另记 QUEUED → IN_FLIGHT → COMPLETED 或 UNCONFIRMED |
 | session_watches | 按资源、触发状态、any/all 组合等待。流水线可指定 GitLab 的具体状态，省略 on 时等待成功、失败、取消或跳过。流水线状态工具支持完整 SHA，并返回全局 pipelineId。流水线监听通过 pipeline_id 或 iid 接收该 ID，发现项目内 IID 时提示对应的全局 ID。整组目标通过校验后登记。首次对账间隔取 Watchdog 周期，限制在 15 至 60 秒。会话锁串行登记、取代与结算。独立监听的资源和归一化状态集合完全相同时复用原行、登记时间和期限。取代的行保留为 CANCELED 并记录 resolved_at。每会话最多 20 条 PENDING，按取代后的条数计。超时和终态释放监听 |
-| delivery_executions | 每个 approval_id 唯一，预写、已发作业 ID、状态、next_poll_at 与回调完成状况 |
+| delivery_executions | Core 以每许可唯一执行和通道幂等键占位，记录派发租约、异步回执、对账期限、回调与日志补查。终态保留许可唯一性。 |
+| execution_lock_keys / execution_locks | 会话与审批行后，按字典序取得各目标键互斥，再按 X / IS 兼容性登记持有者。终态与本执行释锁原子提交。 |
 | notify_deliveries | 每个渠道目标的投递、决议快照、刷新次数和下次刷新时间 |
 
 取消 Bot 指派时持久化 handed_back，清理监听和收件项。自动路由重用派单工单前读回其当前指派。重新指派后才恢复自动派单。项目成员发送 `/plan` 时，`issue_sessions.plan_stop_owner` 将切换请求绑定到当前持租者。原进度评论说明已切换至方案阶段，交还租约后启动规划轮次。显式 `/abort` 的原评论提示本轮已中止。
 
-初始化在数据库命名锁内创建当前表结构。已有安装在升级前备份数据库、完成在途工作并移植到当前 Schema。MySQL 连接和会话均固定 UTC。状态、增量消息、检查点与归属写入在 SQL 中检查所有者和有效期，校验失败抛 LeaseLostError。锁定会话行后，在同一短事务中过期前卡、创建 PENDING 卡并切 WAITING_PLAN 或 WAITING_TOOL。事务提交后在原评论回写替换、重置或中止的原因，并保留审批记录。批准时在同事务登记待派发，执行前持租推进 IN_FLIGHT。恢复只重试尚未发包的 QUEUED；已发送但结果未知的操作进入 UNCONFIRMED，保留审批记录供人工核对。MR 的历史关联用于审计。
+初始化在数据库命名锁内创建当前表结构。Phase 1 在空库初始化，Core 与 Delivery 整体发布。MySQL 连接和会话均固定 UTC。状态、增量消息、检查点与归属写入在 SQL 中检查所有者和有效期，校验失败抛 LeaseLostError。锁定会话行后，在同一短事务中过期前卡、创建 PENDING 卡并切 WAITING_PLAN 或 WAITING_TOOL。事务提交后在原评论回写替换、重置或中止的原因，并保留审批记录。批准时在同事务登记待派发，执行前持租推进 IN_FLIGHT。恢复只重试尚未发包的 QUEUED；已发送但结果未知的操作进入 UNCONFIRMED，保留审批记录供人工核对。MR 的历史关联用于审计。
 
 `issue_sessions.reset_at` 记录最近重置时刻。重置事务清理消息、重置游标并过期未消费的收件项；后续提示词、重新指派与重开均使用这一边界。
 

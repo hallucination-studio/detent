@@ -38,39 +38,18 @@ export type SideEffectClass = 'local_sandbox' | 'collaboration' | 'target_write'
 
 ---
 
-## 三、MySQL 8 Schema 与存量平滑切换
+## 三、MySQL 8 执行账本与冲突锁
 
 ### 3.1 `delivery_executions`（迁入 `packages/core/src/db/mysql.ts`）
 
-在保留存量 JumpServer 兼容列的前提下，演进为通道中立表（初始化仍在命名锁 `detent-schema` 内以幂等 `ALTER` 补齐缺失列）：
+Core 在空 MySQL 8 库的 `detent-schema` 命名锁内用 `CREATE TABLE IF NOT EXISTS` 创建三张表。Phase 1 三个批次独立验收，Core 与 Delivery 完成接线后整体发布。
 
-```sql
--- 新增核心列（均带平滑默认值，兼容存量行）
-ALTER TABLE delivery_executions
-  ADD COLUMN hub_scope VARCHAR(128) NOT NULL DEFAULT 'default',
-  ADD COLUMN channel VARCHAR(64) NOT NULL DEFAULT 'jumpserver',
-  ADD COLUMN provider_version VARCHAR(64) NOT NULL DEFAULT 'legacy',
-  ADD COLUMN idempotency_key VARCHAR(128) NOT NULL DEFAULT '',
-  ADD COLUMN target_entity_ref VARCHAR(255) NOT NULL DEFAULT '',
-  ADD COLUMN external_ref VARCHAR(255) NOT NULL DEFAULT '',
-  ADD COLUMN payload_json JSON NULL,
-  ADD COLUMN dispatch_owner VARCHAR(192) NULL,
-  ADD COLUMN dispatch_lease_until DATETIME(3) NULL,
-  ADD COLUMN reconcile_deadline_at DATETIME(3) NULL,
-  ADD COLUMN settled_reason VARCHAR(255) NULL;
-
--- 去重与查询索引：每个 approval_id 永久至多一条执行记录（ABANDONED 即该许可终结，禁止同许可重派）
-ALTER TABLE delivery_executions
-  ADD UNIQUE INDEX uniq_channel_idempotency (hub_scope, channel, idempotency_key),
-  ADD INDEX idx_exec_session_status (session_id, status),
-  ADD INDEX idx_exec_orphan_lease (status, dispatch_lease_until),
-  ADD INDEX idx_exec_reconcile_deadline (status, reconcile_deadline_at);
-```
-
-- **存量兼容迁移**：
-  - 保留既有唯一索引 `one_execution_per_approval(approval_id)`（每许可至多一条执行记录；`ABANDONED` 后若需重做，须在当前 `mission_epoch` 申请新许可）。
-  - 存量行的 `status = 'SUCCESS'` 迁移为 `'SUCCEEDED'`，`'PENDING'`/`'RUNNING'` 映射为 `'ACCEPTED'`，空 `idempotency_key` 回填 `CONCAT('legacy:', id)`，空 `external_ref` 回填 `jumpserver_job_id`。
-  - `approval_requests.dispatch_state` 收敛为仅保留交互裁决消费状态（`PLAN` / `ASK_USER`）；原 `TOOL_USE` 的存量 `UNCERTAIN_RESET` 保留审计只读，新 `TOOL_USE` / `detent:auto` 不再写 `dispatch_state = 'UNCONFIRMED'`，统一由 `delivery_executions` 承载。
+| 列组 | 约束与用途 |
+| --- | --- |
+| 身份 | `id` 主键。`session_id`、`approval_id` 分别引用会话与许可。唯一索引 `one_execution_per_approval(approval_id)` 在所有终态持续生效。 |
+| 通道与目标 | `hub_scope`、`channel`、`provider_version`、`idempotency_key`、`target_entity_ref` 和 `payload_json` 均必填。`(hub_scope, channel, idempotency_key)` 唯一。Provider 专属数据存入 JSON。 |
+| 派发与回执 | `status` 采用第四节六态，`dispatch_owner` 和 `dispatch_lease_until` 绑定派发窗口。`external_ref`、`external_url` 保存远端回执，`reconcile_deadline_at` 限定异步对账期限。 |
+| 终态与回调 | `output_summary`、`settled_reason` 保存结果和结清原因。时间使用 UTC 毫秒精度。`needs_poll` 由已受理、待回调或待补查日志派生，按 `(needs_poll, next_poll_at, id)` 领取；会话状态、失联租约和对账截止分别建索引。 |
 
 ### 3.2 扁平两级冲突锁集表（`execution_lock_keys` + `execution_locks`）
 
@@ -165,7 +144,7 @@ export interface ExecutionChannelProvider<TInput, TResult> {
 
 | 批次 | 主题与文件范围（每批 ≤20 文件） | 核心交付 |
 | --- | --- | --- |
-| **1.1** | `core` 执行账本与两级冲突锁：`mysql.ts`、`execution-ledger.ts`、`seams/execution.ts`、`types.ts`、`mysql-invariants.test.ts` | `delivery_executions` 迁入 core + `execution_lock_keys`/`execution_locks` + 完整状态机与存量列迁移 |
+| **1.1** | `core` 执行账本与两级冲突锁：`mysql.ts`、`execution-ledger.ts`、`seams/execution.ts`、`types.ts`、`mysql-invariants.test.ts` | `delivery_executions` 迁入 core + `execution_lock_keys`/`execution_locks` + 完整六态执行账本与许可唯一约束 |
 | **1.2** | 副作用强制分级与父进程统一收口：`extensions.ts`、`permission-gate.ts`、`mcp-config.ts`、`mr-tools.ts`、`release-tools.ts`、`relay-tools.ts`、`session-orchestrator.ts` | 所有受控目标世界写统一走 `ExecutionLedger`；剥离 `approval_requests.dispatch_state` 的 `UNCONFIRMED` 双轨；外部 MCP 未分级 fail-closed |
 | **1.3** | `delivery` 接入与受保护一致性套件：`delivery/src/db/audit.ts`、`jumpserver/tools.ts`、`job-poller.ts`、`core` conformance 套件及双包测试 | JumpServer 作业接入 `(env, asset_id)` 两级锁、有界对账超时与 `reconcile()`；双包跑通共享黑盒反例套件 |
 

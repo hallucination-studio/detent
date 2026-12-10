@@ -1,31 +1,14 @@
 {
   "compilerOptions": {
-    "target": "ES2022",
+    "target": "ES2024",
+    "lib": ["ES2024", "ESNext.Disposable", "DOM"],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "strict": true,
-    "esModuleInterop": true,
     "skipLibCheck": true,
-    "forceConsistentCasingInFileNames": true,
-    "resolveJsonModule": true,
-    "declaration": true,
-    "sourceMap": true,
-    "paths": {
-      "@detent/notify": [
-        "./packages/notify/src/index.ts"
-      ],
-      "@detent/core": [
-        "./packages/core/src/index.ts"
-      ],
-      "@detent/claude-code-bridge": [
-        "./packages/claude-code-bridge/src/index.ts"
-      ]
-    }
+    "types": ["node"],
+    "rootDir": ".",
+    "outDir": "dist"
   },
-  "include": [
-    "packages/*/src/**/*.ts",
-    "packages/*/tests/**/*.ts",
-    "scripts/**/*.ts",
-    "vitest.config.ts"
-  ]
+  "include": ["bot/**/*.ts", "constitution/**/*.ts", "policy/**/*.ts", "vitest.config.ts"]
 }

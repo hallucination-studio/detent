@@ -1,0 +1,5 @@
+{
+  "extends": "./tsconfig.json",
+  "include": ["bot/src/**/*.ts", "constitution/**/*.ts", "policy/**/*.ts"],
+  "exclude": ["**/tests/**"]
+}

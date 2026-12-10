@@ -1,25 +1,14 @@
 {
-  "$schema": "https://unpkg.com/knip@5/schema.json",
   "workspaces": {
     ".": {
-      "project": ["scripts/**/*.ts"]
+      "entry": [
+        "policy/deploy-verify.ts",
+        "policy/mr-gate.ts",
+        "policy/publish-rules.ts",
+        "{constitution,policy}/tests/**/*.test.ts"
+      ],
+      "project": ["{constitution,policy}/**/*.ts"]
     },
-    "packages/core": {
-      "entry": ["tests/**/*.test.ts"],
-      "project": ["src/**/*.ts", "tests/**/*.ts"]
-    },
-    "packages/claude-code-bridge": {
-      "entry": ["tests/**/*.test.ts"],
-      "project": ["src/**/*.ts", "tests/**/*.ts"]
-    },
-    "packages/notify": {
-      "entry": ["tests/**/*.test.ts"],
-      "project": ["src/**/*.ts", "tests/**/*.ts"]
-    },
-    "packages/delivery": {
-      "entry": ["tests/**/*.test.ts"],
-      "project": ["src/**/*.ts", "tests/**/*.ts"]
-    }
-  },
-  "ignoreBinaries": ["ocr"]
+    "bot": { "entry": ["src/worker.ts", "tests/**/*.test.ts"], "project": ["src/**/*.ts", "tests/**/*.ts"] }
+  }
 }

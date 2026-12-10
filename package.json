@@ -1,43 +1,33 @@
 {
   "name": "detent",
-  "version": "1.0.0",
-  "description": "Stateless GitLab CE v18.3.0 Agent Orchestration Runtime & Governed AI Change Delivery Control Plane",
+  "private": true,
   "type": "module",
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1"
+  },
+  "workspaces": [
+    "bot"
+  ],
   "scripts": {
-    "build": "npm run build -w @detent/core && npm run build -w @detent/claude-code-bridge && npm run build -w @detent/notify && npm run build -w @detent/delivery",
     "typecheck": "tsc --noEmit",
-    "deadcode": "knip",
+    "build": "tsc -p tsconfig.build.json",
     "test": "vitest run",
-    "lint-guard": "node --import tsx scripts/lint-guard.ts",
-    "check": "npm run typecheck && npm run deadcode && npm run lint-guard && npm test",
-    "review:rules": "node --import tsx scripts/review-rules.ts",
-    "review": "ocr review --audience agent",
-    "prepare": "git config core.hooksPath .githooks || true",
-    "start": "node packages/claude-code-bridge/dist/server.js",
-    "start:delivery": "node packages/delivery/dist/server.js",
-    "dev:delivery": "tsx watch packages/delivery/src/server.ts",
-    "dev": "tsx watch packages/claude-code-bridge/src/server.ts",
-    "bootstrap": "tsx scripts/bootstrap.ts",
-    "e2e:up": "tsx scripts/e2e/stack.ts up",
-    "e2e:serve": "tsx --env-file=.env.e2e packages/delivery/src/server.ts",
-    "e2e:status": "tsx scripts/e2e/stack.ts status",
-    "e2e": "tsx scripts/e2e/run-e2e.ts",
-    "e2e:down": "tsx scripts/e2e/stack.ts down"
+    "deadcode": "knip",
+    "check": "npm run typecheck && npm run deadcode && npm test",
+    "start:bot": "node --import tsx bot/src/server.ts",
+    "sop:verify": "node --import tsx constitution/verify-sop-dag.ts",
+    "sop:compile": "node --import tsx policy/compile-sop.ts"
+  },
+  "dependencies": {
+    "cron-parser": "5.4.0",
+    "yaml": "2.9.1",
+    "zod": "4.6.7"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
-    "knip": "^6.49.0",
-    "mysql2": "^3.26.0",
-    "oxc-parser": "0.160.0",
-    "tsx": "^4.23.15",
-    "typescript": "^7.0.2",
-    "vitest": "^5.1.2"
-  },
-  "engines": {
-    "node": ">=22.12.0"
-  },
-  "private": true,
-  "workspaces": [
-    "packages/*"
-  ]
+    "@types/node": "26.6.11",
+    "knip": "6.49.0",
+    "tsx": "4.23.15",
+    "typescript": "7.0.2",
+    "vitest": "5.1.2"
+  }
 }

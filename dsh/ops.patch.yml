@@ -1,0 +1,90 @@
+# dsh/ops.patch.yml — 由 Runner/Worker 只读加载已发布版本
+# 1. 关闭宿主插件安装、运行时自省与遥测
+- id: plugin-manager
+  disabled: true
+- id: tool-plugin-manager
+  disabled: true
+- id: tool-cordis
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
+
+# 2. 关闭本地 Shell、后台作业与脚本编排执行
+- id: tool-bash
+  disabled: true
+- id: tool-pwsh
+  disabled: true
+- id: tool-jobs
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: workflow-ptc
+  disabled: true
+- id: ptc-runtime
+  disabled: true
+
+# 3. 关闭宿主定时调度与自主多轮目标循环（所有唤醒必须由 bot/ 验权并按单串行驱动）
+- id: schedule
+  disabled: true
+- id: tool-schedule
+  disabled: true
+- id: goal
+  disabled: true
+- id: goal-round-driver
+  disabled: true
+- id: command-goal
+  disabled: true
+- id: tool-goal
+  disabled: true
+
+# 4. 关闭外网直连、桌面 UI 交互与 Office/推荐噪声套件
+- id: tool-web
+  disabled: true
+- id: tool-ask-user
+  disabled: true
+- id: present
+  disabled: true
+- id: action-cards
+  disabled: true
+- id: creation-recommendations
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: office-kit
+  disabled: true
+- id: tool-document
+  disabled: true
+- id: skill-office
+  disabled: true
+- id: workspace-dependencies
+  disabled: true
+- id: tool-agent-team
+  disabled: true
+- id: agent-team
+  disabled: true
+- id: tool-todo
+  disabled: true
+
+# 5. 收口本地文件系统为只读
+- id: tool-fs
+  config:
+    read: true
+    readImage: false
+    write: false
+    edit: false
+    applyPatch: false
+
+# 6. 接管只读团队技能与受控交付 MCP 服务
+- id: skill-filesystem
+  config:
+    includeDefaultRoots: false
+    customSkillDirs:
+      - !!js process.env.BOT_SKILLS_DIR || '/srv/ops-release/skills'
+- id: mcp-manager
+  config:
+    servers:
+      delivery:
+        transport: streamable-http
+        url: !!js process.env.BOT_MCP_URL
+        headers:
+          Authorization: 'Bearer ${credential:BOT_TURN_TOKEN}'

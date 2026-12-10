@@ -53,7 +53,7 @@ export async function runIssue(job: IssueRunJob) {
    - `dsh.session(id)` 仅构造内存句柄，首次 `run()` 物化前磁盘无日志；POSIX 下 `session.lock` 在进程正常退出后仍保留在磁盘上（DSH 通过内核进程级文件锁判断占用）。
    - 判定是否走 `resumeSession` 必须依据 `session.v4.jsonl.zstd`（或本地 SQLite 的 `session_materialized` 标记），**严禁通过 `session.lock` 是否存在做判断，也严禁手动删除 `session.lock`**。
 3. **显式白名单构造 `workerEnv`**
-   - 传入 `env: job.workerEnv` 会**完整替换父进程环境**（而非继承合并）。`workerEnv` 必须仅包含本轮所需变量：模型凭据、`BOT_MCP_URL`、`BOT_TURN_TOKEN`，以及运行必需的基础变量（`PATH`、`HOME`、`LANG`、CA 证书路径）。
+   - 传入 `env: job.workerEnv` 会**完整替换父进程环境**（而非继承合并）。`workerEnv` 必须仅包含本轮所需变量：模型凭据、`BOT_MCP_URL`、`BOT_TURN_TOKEN`（及可选只读 `BOT_SKILLS_DIR`），以及运行必需的基础变量（`PATH`、`HOME`、`LANG`、CA 证书路径）。
    - 启动前确认 `job.sessionHome` 下不存在同名 `.credentials.yaml` 或 `.env`，避免托管凭据覆盖本轮传入的 `BOT_TURN_TOKEN`。
 4. **同单串行 + 外层硬超时 + 终态检查**
    - DSH 的 `session.lock` 对“活着但卡住”的子进程没有租约超时；`bot/` 必须为 `session.run()` 施加上限硬超时（超时释放 `dsh` 并终止子进程），同时通过按 `issue_key` 串行队列避免双进程并发争抢同一 `sessionHome`。
@@ -96,29 +96,91 @@ DSH 调用 MCP 仅发送工具名与模型生成的参数。为杜绝模型通�
 
 ## 五、只读 `dsh/ops.patch.yml` 生产基线配置
 
-出厂 `sdk` profile 默认启用了 `tool-plugin-manager`（可申请越出沙箱安装宿主插件）及本地 Shell/写文件工具，且 DSH 文件沙箱仅限制写入根、不充当读取边界。生产运行时必须通过只读挂载的 `dsh/ops.patch.yml` 封口并接管 `skills/` 与 MCP：
+出厂 `sdk` profile（由 `dsh-base` + `dsh-sdk-app` 叠合）除 `tool-plugin-manager` 和本地 Shell/写文件工具外，还默认挂载了宿主任务调度（`schedule` / `tool-schedule`，允许模型直接创建/修改后续会话任务绕过 `bot/` 验权与串行队列）、JS 工作流执行（`tool-workflow` / `ptc-runtime`）、自主多轮目标循环（`goal` / `tool-goal`）、外网抓取（`tool-web`）、桌面交互/推荐/Office 套件及遥测导出。生产运行时必须通过只读挂载的 `dsh/ops.patch.yml` 将这些越权与无关平面全部显式封口，只保留**只读文件检索 + 只读团队技能 + 原生子代理 + 受控 MCP 服务**：
 
 ```yaml
 # dsh/ops.patch.yml — 由 Runner/Worker 只读加载已发布版本
+# 1. 关闭宿主插件安装、运行时自省与遥测
+- id: plugin-manager
+  disabled: true
 - id: tool-plugin-manager
   disabled: true
 - id: tool-cordis
   disabled: true
+- id: session-telemetry-otel
+  disabled: true
+
+# 2. 关闭本地 Shell、后台作业与脚本编排执行
 - id: tool-bash
   disabled: true
 - id: tool-pwsh
   disabled: true
+- id: tool-jobs
+  disabled: true
+- id: tool-workflow
+  disabled: true
+- id: workflow-ptc
+  disabled: true
+- id: ptc-runtime
+  disabled: true
+
+# 3. 关闭宿主定时调度与自主多轮目标循环（所有唤醒必须由 bot/ 验权并按单串行驱动）
+- id: schedule
+  disabled: true
+- id: tool-schedule
+  disabled: true
+- id: goal
+  disabled: true
+- id: goal-round-driver
+  disabled: true
+- id: command-goal
+  disabled: true
+- id: tool-goal
+  disabled: true
+
+# 4. 关闭外网直连、桌面 UI 交互与 Office/推荐噪声套件
+- id: tool-web
+  disabled: true
+- id: tool-ask-user
+  disabled: true
+- id: present
+  disabled: true
+- id: action-cards
+  disabled: true
+- id: creation-recommendations
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: office-kit
+  disabled: true
+- id: tool-document
+  disabled: true
+- id: skill-office
+  disabled: true
+- id: workspace-dependencies
+  disabled: true
+- id: tool-agent-team
+  disabled: true
+- id: agent-team
+  disabled: true
+- id: tool-todo
+  disabled: true
+
+# 5. 收口本地文件系统为只读
 - id: tool-fs
   config:
     read: true
+    readImage: false
     write: false
     edit: false
     applyPatch: false
+
+# 6. 接管只读团队技能与受控交付 MCP 服务
 - id: skill-filesystem
   config:
     includeDefaultRoots: false
     customSkillDirs:
-      - /srv/ops-release/skills
+      - !!js process.env.BOT_SKILLS_DIR || '/srv/ops-release/skills'
 - id: mcp-manager
   config:
     servers:
@@ -129,7 +191,8 @@ DSH 调用 MCP 仅发送工具名与模型生成的参数。为杜绝模型通�
           Authorization: 'Bearer ${credential:BOT_TURN_TOKEN}'
 ```
 
-关键部署边界：
+关键部署与验证边界：
+- **最小工具面不变量（必须单测实证）**：加载 `dsh/ops.patch.yml` 启动真实 `DeepSeekHarness` 后，模型实际可见工具列表中**严禁出现** `schedule_*`、`bash`/`pwsh`、`write`/`edit`/`apply_patch`、`workflow`、`web_fetch`/`web_search`、`ask_user_question`、插件安装或文档生成工具；仅保留只读文件/搜索、Skill、子代理与 `delivery` MCP 工具。
 - **只读发布平面**：`dsh/ops.patch.yml` 与 `/srv/ops-release/`（包含只读发布的 `skills/`、`constitution/`、`sop/` 及 `policy/blocks/` 清册）由受保护默认分支 CI 以只读方式发布到工作区外；Worker 操作系统账号仅对各自 `worktree` 与 `sessionHome` 可写，绝不共享 `bot/` 服务端密钥目录或任何生产凭据。
 - **Skill 与规则热生效**：DSH 的 `skill-filesystem` 在每次 `agent/pre-step` 自动校验只读 `skills/` 目录摘要并在调用 `skill(name)` 时实时读取最新正文；团队合入新的 Skill 或 SOP 发布后，新旧 Issue 均可直接读取最新契约，无需重启服务。
 - **按需放开代码编辑能力**：当后续扩展需要让 Bot 在独立工作树编辑业务代码（如内环自动提 Fix Commit）时，再针对特定隔离容器单独启用受控工作树写工具，不破坏核心交付 Worker 的最小权限边界。

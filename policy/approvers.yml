@@ -1,0 +1,11 @@
+version: 1
+roles:
+  prod_approver: [orders-release, orders-lead]
+  dba: [orders-dba]
+  tech-lead: [orders-lead]
+  on-call: [orders-oncall]
+environments:
+  dev: []
+  staging: []
+  prod: [prod_approver]
+skills: {allowed: "skills/**/*.md", low_risk_requires_regression: true}

@@ -1,0 +1,139 @@
+import { describe, it, expect } from 'vitest';
+import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { parse, stringify } from 'yaml';
+import { requireSop, verifySop } from '../verify-sop-dag.js';
+import { compileSop, renderSopMermaidDiff, runShadowReplay } from '../../policy/compile-sop.js';
+const standard = 'sop/blueprints/standard-cd.sop.yml',
+  orders = 'sop/services/orders.sop.yml';
+const change = (fn: (doc: ReturnType<typeof parse>) => void) => {
+  const doc = parse(readFileSync(standard, 'utf8'));
+  fn(doc);
+  return { content: stringify(doc) };
+};
+
+describe('protected graph proof', () => {
+  it.each([
+    standard,
+    'sop/blueprints/high-risk-cd.sop.yml',
+    'sop/blueprints/break-glass-hotfix.sop.yml',
+    orders,
+  ])('compiles and replays %s', (path) => {
+    const sop = requireSop(path);
+    expect(runShadowReplay(sop).results.filter((r) => !r.pass)).toEqual([]);
+    const ci = parse(compileSop(path));
+    expect(ci.detent_prod_gate).toMatchObject({ when: 'manual', allow_failure: false });
+    expect(ci.detent_prod_canary).toMatchObject({
+      resource_group: 'deploy-${TARGET_SERVICE}-${TARGET_ENV}',
+      needs: [{ job: 'detent_prod_gate', artifacts: true }],
+    });
+    expect(ci.detent_prod_canary.environment.name).toBe('orders/prod');
+  });
+  it('identifies every missing certified block without creating a pipeline', () => {
+    const options = change((s) => {
+      s.stages[2].uses = 'block/chaos_inject';
+      s.stages[3].uses = 'block/nonexistent';
+    });
+    expect(verifySop(standard, options)).toMatchObject({
+      ok: false,
+      reason: 'missing_block',
+      missing_blocks: ['block/chaos_inject', 'block/nonexistent'],
+    });
+    expect(() => compileSop(standard, options)).toThrow(/missing_block/);
+  });
+  it.each([
+    ['missing approval', (s: any): unknown => s.stages.splice(4, 1), 1],
+    ['bypass at a join', (s: any): unknown => (s.stages[5].needs = ['scan', 'prod_gate']), 1],
+    ['cycle', (s: any): unknown => (s.stages[0].needs = ['prod_canary']), 2],
+    ['inline command', (s: any): unknown => (s.stages[0].with = { command: 'pwd' }), 2],
+    ['SOP script', (s: any): unknown => (s.before_script = ['true']), 2],
+    ['conditional expression', (s: any): unknown => (s.stages[5].if = '$CI_JOB_ID'), 2],
+    ['jump', (s: any): unknown => (s.stages[5].goto = 'build'), 2],
+    ['arbitrary threshold', (s: any): unknown => (s.stages[5].with.auto_rollback_on.error_rate_gt = 1), 2],
+    ['overflow', (s: any): unknown => s.stages.push(...s.stages), 2],
+    ['missing staging proof', (s: any): unknown => s.stages.splice(2, 1), 3],
+    ['production-capable block in staging', (s: any): unknown => (s.stages[5].env = 'staging'), 2],
+  ] as const)('rejects %s', (_name, mutate, article) => {
+    expect(verifySop(standard, change(mutate))).toMatchObject({
+      ok: false,
+      reason: 'constitution_violation',
+      violated_articles: [article],
+    });
+  });
+  it('rejects an unapproved high-risk gate', () => {
+    expect(
+      verifySop(
+        standard,
+        change((s) => (s.risk = 'high')),
+      ),
+    ).toMatchObject({ ok: false, violated_articles: [1] });
+  });
+  it('rejects symlinked policies and missing constitution files', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sop-verify-'));
+    try {
+      cpSync('sop', join(root, 'sop'), { recursive: true });
+      cpSync('constitution', join(root, 'constitution'), { recursive: true });
+      symlinkSync(join(process.cwd(), 'policy'), join(root, 'policy'));
+      expect(verifySop(orders, { root }).ok).toBe(false);
+      rmSync(join(root, 'constitution/articles.yml'));
+      expect(verifySop(orders, { root }).ok).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('isolates protected parents and exposes a parameter-only change on the review card', () => {
+    const doc = parse(readFileSync(orders, 'utf8'));
+    doc.overrides = { prod_canary: { steps: [5, 30, 100] } };
+    doc.freeze_windows[0].cron = '0 19-23 * * *';
+    const after = requireSop(orders, { content: stringify(doc) });
+    const diff = renderSopMermaidDiff(requireSop(orders), after);
+    expect(diff).toContain('19-23');
+    expect(diff).toContain('mermaid');
+    expect(runShadowReplay(after).passed).toBe(true);
+    expect(
+      verifySop(orders, { content: stringify({ ...doc, extends: 'sop/services/orders.sop.yml' }) }).ok,
+    ).toBe(false);
+    expect(
+      verifySop(orders, {
+        content: stringify({ ...doc, overrides: { prod_gate: { forbid_self_approve: false } } }),
+      }).ok,
+    ).toBe(false);
+  });
+  it('fails shadow replay when an existing approval can be bypassed', () => {
+    const candidate = requireSop(orders);
+    candidate.stages.find((s) => s.env === 'prod')!.needs = ['scan'];
+    expect(runShadowReplay(candidate)).toMatchObject({
+      passed: false,
+      results: [{ name: 'constitution', pass: false }],
+    });
+  });
+  it('uses the approved fallback for shadow and only activates scoped changes for matching services', () => {
+    const root = mkdtempSync(join(tmpdir(), 'sop-rollout-'));
+    try {
+      for (const dir of ['sop', 'constitution', 'policy']) cpSync(dir, join(root, dir), { recursive: true });
+      const doc = parse(readFileSync(orders, 'utf8'));
+      doc.mode = 'shadow';
+      doc.overrides = { prod_canary: { steps: [5, 30, 100] } };
+      const resolved = () => requireSop(orders, { root }).stages.find((s) => s.env === 'prod')!.with.steps;
+      writeFileSync(join(root, orders), stringify(doc));
+      expect(resolved()).toEqual([20, 100]);
+      doc.mode = 'scoped';
+      doc.scope = ['orders'];
+      writeFileSync(join(root, orders), stringify(doc));
+      expect(resolved()).toEqual([5, 30, 100]);
+      doc.scope = ['other'];
+      writeFileSync(join(root, orders), stringify(doc));
+      expect(resolved()).toEqual([20, 100]);
+      rmSync(join(root, 'policy/blocks/build_and_attest.yml'));
+      expect(verifySop(orders, { root }).ok).toBe(false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+  it('compiles a dev-only pipeline without any production-bound job', () => {
+    const ci = parse(compileSop(orders, { target: 'dev' }));
+    expect(ci.detent_dev_smoke.environment.name).toBe('orders/dev');
+    expect(ci.detent_prod_canary).toBeUndefined();
+  });
+});

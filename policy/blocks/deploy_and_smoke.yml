@@ -1,0 +1,6 @@
+script:
+  - node --import tsx policy/deploy-verify.ts deploy_and_smoke
+artifacts:
+  when: always
+  paths: [detent-evidence/]
+  expire_in: 7 days

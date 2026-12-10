@@ -1,0 +1,30 @@
+apiVersion: detent.sop/v1
+risk_escalation:
+  - when: {diff_matches: ["migrations/**/*.sql", "src/payment/**"]}
+    add_approvers: ["role:dba", "role:tech-lead"]
+    override_rollout: [5, 25, 100]
+stages:
+  - id: build
+    uses: block/build_and_attest
+  - id: dev_smoke
+    env: dev
+    autonomy: agent_loop
+    uses: block/deploy_and_smoke
+    with: {smoke_suite: orders-core, evidence_ttl: 24h}
+  - id: staging_verify
+    env: staging
+    autonomy: agent_loop
+    uses: block/deploy_and_smoke
+    with: {smoke_suite: orders-core, evidence_ttl: 24h}
+  - id: scan
+    uses: block/blast_radius_scan
+  - id: prod_gate
+    uses: block/human_approval_gate
+    with: {min_approvals: 1, forbid_self_approve: true}
+  - id: prod_canary
+    env: prod
+    uses: block/progressive_canary
+    with:
+      steps: [20, 100]
+      bake_minutes: 15
+      auto_rollback_on: {error_rate_gt: 0.005, p99_ms_gt: 800}

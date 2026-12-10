@@ -1,6 +1,8 @@
 import { randomInt } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Pool, RowDataPacket } from 'mysql2/promise';
+import { MySqlExecutionLedger } from '../src/db/execution-ledger.js';
+import { assetLockKey, envLockKey, type ConflictLockSpec } from '../src/seams/execution.js';
 import { loadConfig } from '../src/config.js';
 import { createMySqlPool, initMySqlSchema } from '../src/db/mysql.js';
 import { LeaseLostError, MySqlDetentRepository } from '../src/db/repository.js';
@@ -18,6 +20,72 @@ describe.runIf(process.env.DETENT_TEST_MYSQL === '1')('MySQL 8 session recovery'
     successor = new MySqlDetentRepository(pool);
   }, 120000);
   afterAll(async () => { await pool?.end(); });
+
+  const channel = 'deployment-' + project;
+  async function permit(iid: number, locks: ConflictLockSpec[]) {
+    const { id } = await writer.getOrCreateSession(project, iid, 'Target write');
+    await writer.acquireSessionLease(id, 'worker', 60);
+    const approvalId = await writer.recordAutoApproval(id, 'deploy', {}, 'auto', 'worker');
+    return { sessionId: id, approvalId, toolName: 'deploy', dispatchOwner: 'worker', leaseMs: 15000,
+      hubScope: String(project), channel, providerVersion: '1', idempotencyKey: approvalId,
+      targetEntityRef: 'service', payload: {}, locks };
+  }
+
+  it('serializes crossed asset sets across sessions and permits compatible environment intentions', async () => {
+    const ledger = new MySqlExecutionLedger(pool);
+    const other = new MySqlExecutionLedger(pool);
+    const host = (name: string): ConflictLockSpec => ({ key: assetLockKey(String(project), name), mode: 'X' });
+    const env = (name: string, mode: 'X' | 'IS'): ConflictLockSpec => ({ key: envLockKey(String(project), name), mode });
+    const h1 = [host('one'), env('pre', 'IS'), env('staging', 'IS')], h2 = [host('two'), env('pre', 'IS')];
+    const [left, right, whole, shared] = await Promise.all([permit(70,h1), permit(71,h2), permit(72,[env('pre','X')]), permit(73,h1)]);
+    const [a,b] = await Promise.all([ledger.reserveExecution(left), other.reserveExecution(right)]);
+    await expect(ledger.reserveExecution(whole)).rejects.toThrow(/conflict/i);
+    await expect(other.reserveExecution(shared)).rejects.toThrow(/conflict/i);
+    await Promise.all([ledger.settleExecution(a,'SUCCEEDED','done'), other.settleExecution(b,'FAILED','rejected')]);
+    for (let i=0; i<5; i++) {
+      const [first,second] = await Promise.all([permit(74,[...h1,...h2]), permit(75,[...h2,...h1])]);
+      const results = await Promise.allSettled([ledger.reserveExecution(first), other.reserveExecution(second)]);
+      expect(results.map(result => result.status).sort()).toEqual(['fulfilled','rejected']);
+      for (const result of results) {
+        if (result.status === 'rejected') expect(result.reason.message).toMatch(/lock conflict/i);
+        else expect(await ledger.settleExecution(result.value,'SUCCEEDED','done')).toBe(true);
+      }
+    }
+  });
+
+  it('retains two uncertain writes independently through human settlement and never reuses a permit', async () => {
+    const ledger = new MySqlExecutionLedger(pool);
+    const lock = (name: string): ConflictLockSpec[] => [{ key: assetLockKey(String(project), name), mode: 'X' }];
+    const first = await permit(76,lock('a')), second = await permit(76,lock('b'));
+    await expect(ledger.reserveExecution({ ...first, payload: { otherTarget: true } })).rejects.toThrow(/permit/i);
+    const a = await ledger.reserveExecution(first), b = await ledger.reserveExecution(second);
+    expect(await ledger.settleExecution(a, 'ACCEPTED' as 'SUCCEEDED', 'invalid terminal')).toBe(false);
+    await pool.query('UPDATE delivery_executions SET dispatch_lease_until=NOW(3)-INTERVAL 2 MINUTE WHERE id=?',[a.id]);
+    expect((await ledger.listOrphanIntents(1000)).map(row => row.id)).toContain(a.id);
+    expect(await ledger.markAccepted(b, 'job', '', 1)).toBe(true);
+    const [accepted] = await ledger.claimPollBatch(channel);
+    expect(accepted).toMatchObject({ id:b.id, externalRef:'job', status:'ACCEPTED' });
+    expect((await ledger.listOverdueAccepted()).map(row => row.id)).toContain(b.id);
+    await Promise.all([ledger.markUnconfirmed(a,'lost reply'),ledger.markUnconfirmed(accepted,'no terminal result')]);
+    const challenger = await permit(77,lock('b'));
+    await expect(ledger.reserveExecution(challenger)).rejects.toThrow(/lock conflict/i);
+    expect(await ledger.abandonExecutionByHuman(a.sessionId,a.id,'operator verified A')).toBe(true);
+    await expect(ledger.reserveExecution(await permit(76,lock('c')))).rejects.toThrow(/unconfirmed/i);
+    await expect(ledger.reserveExecution(challenger)).rejects.toThrow(/lock conflict/i);
+    expect(await ledger.abandonExecutionByHuman(b.sessionId,b.id,'operator verified B')).toBe(true);
+    expect(await ledger.hasPendingExecution(a.sessionId)).toBe(false);
+    await expect(ledger.reserveExecution(first)).rejects.toThrow();
+    const last = await ledger.reserveExecution(challenger);
+    const result = { callbackPending:true, logRetries:2, externalRef:'verified-job' };
+    expect(await ledger.settleExecution(last,'SUCCEEDED','done',result)).toBe(true);
+    expect(await ledger.markUnconfirmed(last,'late stale reply')).toBe(false);
+    const due = await ledger.claimPollBatch(channel);
+    expect(due.find(row => row.id === last.id)).toMatchObject({ status:'SUCCEEDED',logRetriesLeft:2,callbackPending:true });
+    expect(await Promise.all([ledger.claimLogAttempt(last.id,2),ledger.claimLogAttempt(last.id,2)]).then(rows => rows.sort())).toEqual([false,true]);
+    await ledger.storeJobLog(last.id,'complete log');
+    await ledger.acknowledgeCallback(last.id);
+    expect(await ledger.getExecution(last.id)).toMatchObject({ status:'SUCCEEDED',outputSummary:'complete log',callbackPending:false,logRetriesLeft:0 });
+  });
 
   it('uses UTC on each connection and compares deadlines on the database clock', async () => {
     const [rows] = await pool.query<RowDataPacket[]>("SELECT @@session.time_zone AS zone, NOW(3) AS clock, UNIX_TIMESTAMP(NOW(3)) AS epoch");

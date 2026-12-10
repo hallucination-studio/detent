@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
+import { normalizeLocks, type ExecutionRecord, type ConflictLockSpec } from '../src/seams/execution.js';
+import type { ExecutionLedger, ExecutionReservation } from '../src/db/execution-ledger.js';
 import { randomUUID } from 'node:crypto';
 import {
   validateSequence, LeaseLostError,
@@ -48,6 +51,17 @@ export class InMemoryDetentRepository implements DetentRepository {
   async finishWebhooks(owner: string, ok: boolean) {
     for (const event of this.events.values()) if (event.owner === owner) Object.assign(event, { done: ok, owner: undefined });
   }
+  readonly executionLedger = new MemoryExecutionLedger(input => {
+    const session = this.sessions.get(input.sessionId);
+    const approval = this.approvals.get(input.approvalId);
+    if (!session || session.lockedByPod !== input.dispatchOwner || Number(session.lockExpiresAt) <= Date.now() ||
+        session.handedBack || session.status === 'DONE') throw Error('Execution session lease lost');
+    if (approval?.sessionId !== session.id || approval.toolName !== input.toolName || approval.status !== 'APPROVED' ||
+        approval.approvalType !== 'TOOL_USE' || !isDeepStrictEqual(approval.toolInput,input.payload))
+      throw Error('Invalid target write permit');
+    return Number(session.lockExpiresAt);
+  });
+
   private stops = new Map<string, string>();
   async requestStop(id: string, owner: string, reason: 'abort' | 'plan' = 'abort') {
     const session = this.sessions.get(id);
@@ -515,4 +529,86 @@ export class InMemoryDetentRepository implements DetentRepository {
     Object.assign(a, { status, decidedBy: user, decisionComment: comment, decidedAt: new Date() });
     return true;
   }
+}
+
+class MemoryExecutionLedger implements ExecutionLedger {
+  private rows = new Map<string,ExecutionRecord>();
+  private locks = new Map<string,ConflictLockSpec[]>();
+  constructor(private checkPermit: (input: ExecutionReservation) => number) {}
+  async reserveExecution(input: ExecutionReservation) {
+    const expiry = this.checkPermit(input);
+    const locks = normalizeLocks(input.locks);
+    for (const row of this.rows.values()) {
+      if (row.sessionId === input.sessionId && row.status === 'UNCONFIRMED') throw Error('Unconfirmed execution in session');
+      if (row.approvalId === input.approvalId || (row.hubScope === input.hubScope && row.channel === input.channel &&
+        row.idempotencyKey === input.idempotencyKey)) throw Error('Duplicate execution');
+    }
+    for (const held of this.locks.values()) {
+      if (held.some(a => locks.some(b => a.key === b.key && (a.mode === 'X' || b.mode === 'X')))) throw Error('Execution lock conflict');
+    }
+    const now = new Date();
+    const row: ExecutionRecord = { ...structuredClone(input), id:randomUUID(), status:'INTENT', externalRef:'', externalUrl:'',
+      dispatchLeaseUntil:new Date(Math.min(expiry,+now+input.leaseMs)),reconcileDeadlineAt:null,settledReason:null,
+      outputSummary:null,callbackPending:false,logRetriesLeft:0,nextPollAt:now,createdAt:now,updatedAt:now,finishedAt:null };
+    this.rows.set(row.id,row);
+    this.locks.set(row.id,locks);
+    return structuredClone(row);
+  }
+  private current(snapshot: ExecutionRecord) {
+    const row = this.rows.get(snapshot.id);
+    return row?.sessionId === snapshot.sessionId && row.status === snapshot.status &&
+      Number(row.reconcileDeadlineAt) === Number(snapshot.reconcileDeadlineAt) ? row : undefined;
+  }
+  async markAccepted(snapshot: ExecutionRecord, ref: string, url: string, timeoutMs: number) {
+    const row = this.current(snapshot);
+    if (!row || !ref || (row.externalRef && row.externalRef !== ref) || !['INTENT','UNCONFIRMED'].includes(row.status)) return false;
+    Object.assign(row,{ status:'ACCEPTED',externalRef:ref,externalUrl:url,reconcileDeadlineAt:new Date(Date.now()+timeoutMs),updatedAt:new Date() });
+    return true;
+  }
+  async markUnconfirmed(snapshot: ExecutionRecord, reason: string) {
+    const row = this.current(snapshot);
+    if (!row || !['INTENT','ACCEPTED'].includes(row.status)) return false;
+    Object.assign(row,{status:'UNCONFIRMED',outputSummary:reason,updatedAt:new Date()});
+    return true;
+  }
+  async settleExecution(snapshot: ExecutionRecord, status: 'ABANDONED'|'SUCCEEDED'|'FAILED', summary: string,
+    options: { externalRef?:string; callbackPending?:boolean; logRetries?:number } = {}) {
+    const row = this.current(snapshot);
+    if (!['SUCCEEDED','FAILED','ABANDONED'].includes(status) || (row?.externalRef && options.externalRef && row.externalRef !== options.externalRef)) return false;
+    if (!row || !['INTENT','UNCONFIRMED','ACCEPTED'].includes(row.status) || (status==='ABANDONED' && row.status!=='UNCONFIRMED')) return false;
+    Object.assign(row,{ status,outputSummary:summary,externalRef:options.externalRef ?? row.externalRef,finishedAt:new Date(),
+      settledReason:status==='ABANDONED'?summary:null,callbackPending:!!options.callbackPending,logRetriesLeft:options.logRetries ?? 0 });
+    this.locks.delete(row.id);
+    return true;
+  }
+  async abandonExecutionByHuman(session: string,id: string,reason: string) {
+    const row = this.rows.get(id);
+    return !!reason.trim() && !!row && row.sessionId===session && this.settleExecution(row,'ABANDONED',reason);
+  }
+  async getExecution(id:string) { return structuredClone(this.rows.get(id) ?? null); }
+  private matching(match: (row: ExecutionRecord) => boolean) { return structuredClone([...this.rows.values()].filter(match)); }
+  async listSessionExecutions(id:string) { return this.matching(row => row.sessionId===id); }
+  async listOrphanIntents(graceMs:number, channel?:string) {
+    return this.matching(row => (!channel || row.channel===channel) && row.status==='INTENT' && Number(row.dispatchLeaseUntil)+graceMs<=Date.now());
+  }
+  async listOverdueAccepted(channel?:string) {
+    return this.matching(row => (!channel || row.channel===channel) && row.status==='ACCEPTED' && Number(row.reconcileDeadlineAt)<=Date.now());
+  }
+  async listUnconfirmed(channel?:string) { return this.matching(row => (!channel || row.channel===channel) && row.status==='UNCONFIRMED'); }
+  async hasUnconfirmedExecution(id:string) { return this.matching(row=>row.sessionId===id && row.status==='UNCONFIRMED').length>0; }
+  async hasPendingExecution(id:string) { return this.matching(row=>row.sessionId===id && ['INTENT','ACCEPTED','UNCONFIRMED'].includes(row.status)).length>0; }
+  async claimPollBatch(channel:string) {
+    const due = this.matching(row=>row.channel===channel && (row.status==='ACCEPTED' || row.callbackPending || row.logRetriesLeft>0) && +row.nextPollAt<=Date.now())
+      .sort((a,b)=>+a.nextPollAt - +b.nextPollAt || a.id.localeCompare(b.id)).slice(0,50);
+    for (const row of due) this.rows.get(row.id)!.nextPollAt=new Date(Date.now()+2000);
+    return due;
+  }
+  async claimLogAttempt(id:string, remaining:number) {
+    const row = this.rows.get(id);
+    if (!row || remaining<=0 || row.logRetriesLeft!==remaining) return false;
+    row.logRetriesLeft--;
+    return true;
+  }
+  async storeJobLog(id:string, output:string) { Object.assign(this.rows.get(id)!,{outputSummary:output,logRetriesLeft:0}); }
+  async acknowledgeCallback(id:string) { this.rows.get(id)!.callbackPending=false; }
 }

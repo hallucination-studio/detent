@@ -311,3 +311,5 @@ export type GitLabWebhookPayload =
   | GitLabNoteEvent
   | GitLabEmojiEvent
   | GitLabPipelineEvent;
+
+export type ExecutionStatus = 'INTENT' | 'ACCEPTED' | 'SUCCEEDED' | 'FAILED' | 'UNCONFIRMED' | 'ABANDONED';

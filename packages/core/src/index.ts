@@ -42,3 +42,5 @@ export { requiresShellApproval } from './agent/shell-permissions.js';
 export { encodeRolloutSourceKey, parseRolloutSourceKey, encodeEnvOpsSourceKey, parseEnvOpsSourceKey,
   encodeProjectRoleSourceKey, parseProjectRoleSourceKey, sourceKeyKind, sourceHash, nextRolloutStation, rolloutRootForNextStation } from './orchestrator/source-key.js';
 export { readonlyMayClose } from './orchestrator/close-issue.js';
+export * from './seams/execution.js';
+export * from './db/execution-ledger.js';

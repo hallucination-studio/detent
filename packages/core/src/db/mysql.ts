@@ -77,6 +77,23 @@ async function createTables(pool: PoolConnection) {
       dispatch_state VARCHAR(16), INDEX(dispatch_state,session_id),
       created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), decided_at DATETIME(3),
       INDEX(session_id, status, created_at), INDEX(gitlab_note_id))`,
+    `delivery_executions (id CHAR(36) PRIMARY KEY, hub_scope VARCHAR(128) NOT NULL, ${sessionFK},
+      approval_id CHAR(36) NOT NULL, FOREIGN KEY (approval_id) REFERENCES approval_requests(id),
+      UNIQUE KEY one_execution_per_approval (approval_id), channel VARCHAR(64) NOT NULL, provider_version VARCHAR(64) NOT NULL,
+      idempotency_key VARCHAR(128) NOT NULL, UNIQUE KEY uniq_channel_idempotency (hub_scope,channel,idempotency_key),
+      target_entity_ref VARCHAR(255) NOT NULL, external_ref VARCHAR(255) NOT NULL DEFAULT '', external_url VARCHAR(512) NOT NULL DEFAULT '',
+      status ENUM('INTENT','ACCEPTED','SUCCEEDED','FAILED','UNCONFIRMED','ABANDONED') NOT NULL, payload_json JSON NOT NULL,
+      output_summary MEDIUMTEXT, callback_pending BOOLEAN NOT NULL DEFAULT FALSE, log_retries_left TINYINT UNSIGNED NOT NULL DEFAULT 0,
+      next_poll_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      needs_poll BOOLEAN AS (status='ACCEPTED' OR callback_pending OR log_retries_left>0) VIRTUAL,
+      dispatch_owner VARCHAR(192), dispatch_lease_until DATETIME(3), reconcile_deadline_at DATETIME(3),
+      settled_reason VARCHAR(255), ${timestamps}, finished_at DATETIME(3),
+      INDEX idx_exec_session_status(session_id,status), INDEX idx_exec_orphan_lease(status,dispatch_lease_until),
+      INDEX idx_exec_reconcile_deadline(status,reconcile_deadline_at), INDEX idx_exec_pending_due(needs_poll,next_poll_at,id))`,
+    `execution_lock_keys (lock_key VARCHAR(255) PRIMARY KEY)`,
+    `execution_locks (lock_key VARCHAR(255) NOT NULL, execution_id CHAR(36) NOT NULL, lock_mode ENUM('X','IS') NOT NULL,
+      created_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3), PRIMARY KEY(lock_key,execution_id),
+      INDEX idx_locks_execution(execution_id), FOREIGN KEY(execution_id) REFERENCES delivery_executions(id))`,
   ];
   for (const table of tables)
     await pool.query(

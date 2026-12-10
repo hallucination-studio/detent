@@ -1,88 +1,36 @@
-<div align="center">
-
 # Detent
 
-**Stateless GitLab Agent Orchestration Runtime & Governed AI Delivery Control Plane**
+Detent uses a GitLab Issue as the work surface for releases, approvals, verification and retrospectives. Each Issue has a persistent DeepSeek Harness session. A protected GitLab child pipeline owns deployment, canary monitoring and rollback.
 
-*Named after the mechanical stop on an aircraft throttle before ignition — in Detent, production changes require explicit human confirmation before execution.*
+## Run locally
 
-[![CI](https://github.com/hallucination-studio/detent/actions/workflows/ci.yml/badge.svg)](https://github.com/hallucination-studio/detent/actions/workflows/ci.yml)
-![Node.js](https://img.shields.io/badge/node-%3E%3D20.0.0-brightgreen)
-![TypeScript](https://img.shields.io/badge/TypeScript-5.7-3178C6?logo=typescript&logoColor=white)
-![Architecture](https://img.shields.io/badge/pods-100%25%20stateless-0ea5e9)
+Use Node `^24.22.3 || >=26.13.1`. The Bot uses built-in SQLite with FTS5. Install the locked dependencies and run the repository checks from the root.
 
-**English** | [简体中文](./README.zh-CN.md)
-
-[Overview](#overview) • [SOP Scenarios](#sop-scenarios) • [Quick Start](#quick-start) • [Commands](#commands--reactions) • [Documentation](#documentation)
-
-</div>
-
----
-
-## Overview
-
-Detent runs engineering and delivery work in a central GitLab Hub Issue. Authenticated webhooks reach a durable MySQL journal before acknowledgment. Linked MRs, watches and Hub interactions reach their existing Issue. A read-only triage agent classifies remaining events using the Hub's Markdown guide.
-
-## SOP Scenarios
-
-The default `code-delivery` agent handles cross-project development, MR reviews, repository onboarding, branch promotion and releases. Use one `env::<env>` label for a standalone environment change. Each release handoff binds its Issue to a single environment and revision. Choose `role::audit` for a read-only inspection. The `triage` agent routes incoming events. [Operator guides](docs/sops/README.md)
-
-## Quick Start
-
-### Prerequisites
-Node.js `>= 20.0.0`, MySQL 8.0, GitLab CE v18.3.0+, an API key for a Messages-compatible model service, and optionally JumpServer.
-
-### Build, Bootstrap & Run
-
-```bash
-git clone https://github.com/hallucination-studio/detent.git
-cd detent
-npm ci && npm run build
-
-# Provision bot, Hub SOPs/labels/templates, memberships, and webhooks
-GITLAB_BASE_URL=https://gitlab.example.com \
-DETENT_PUBLIC_URL=https://detent.example.com \
-DETENT_TARGET_PROJECTS=apps/web,ops/ansible-infra DETENT_HUB_MEMBERS=dev:30,sre:40 \
-npm run bootstrap -- --env-out .env
-
-# Start the delivery service with settings from .env
-node --env-file=.env packages/delivery/dist/server.js
+```sh
+npm ci
+npm run check
+npm run build
+npm run sop:verify -- sop/services/orders.sop.yml
+npm run sop:compile -- sop/services/orders.sop.yml
 ```
 
-With service variables exported, `npm start` runs Core with the bundled bridge. To embed Core, pass your `AgentRunner` to `createDetentApp(config, { runner })`.
+The tests start loopback services, including a model endpoint that captures the tools advertised by the real DSH SDK. The vertical fixture follows Issues #320, #321 and #322 through MCP, signed callbacks, scoped Lesson recall and SOP review.
 
-For full installation steps, Docker Compose, secrets vault (`DETENT_SECRET_*`), Jev verification of read-only host commands, and Hub setup, see [**`INSTALL.md`**](./INSTALL.md), [`.env.example`](./.env.example), and [`examples/hub-workspace/`](./examples/hub-workspace/).
+## Bot service
 
----
+Configure the service manager from [.env.example](.env.example), then run `npm run start:bot`. Send GitLab Issue, Note, Pipeline, Job and Deployment webhooks to `POST /webhooks/gitlab`. The worker uses `POST /mcp`. Protected verification jobs send signed JSON to `POST /callbacks/verification`. Liveness is available at `GET /healthz`.
 
-## Commands & Reactions
+Give the collaboration account Issue, note and emoji access. Use a separate read-only API credential for identity, membership, release artifacts and native freeze periods. The MR account needs candidate-branch write access in the experience repository. A pipeline trigger token starts typed-input pipelines on the protected default branch. Keep protected deployment, monitoring and JumpServer credentials in CI.
 
-| Action | Effect |
-| :--- | :--- |
-| **👍 / 👎 on an approval card** | Approve or reject a plan, release, onboarding, or JumpServer job card |
-| `/approve [note]` · `/reject <reason>` | Text equivalents for approval / rejection with optional context |
-| `/help` · `/status` | List live Hub SOPs & readiness (no LLM call) · Show active worktrees, MRs, jobs & pending approvals |
-| `/plan` · `/abort` · `/reset` | Re-enter read-only planning · Abort current turn · Reset session history |
-| **Regular comment** | Continue the same agent session (`--resume`) |
+Run the Bot and workers on a POSIX host with separate access controls. Reserve the configured worker UID range exclusively for Detent and use an unprivileged worker GID. The Bot launcher needs permission to assign these identities and own the issue directories. Keep `BOT_DATA_ROOT/bot` private to the Bot. Grant workers traversal to their issue directories and read access to the SDK and published rules. Mount only worker-visible files in that runtime. Keep service secrets and other projects outside its readable filesystem.
 
----
+## Release and review
 
-## Quality Gates & E2E
+- The source project supplies successful default-branch jobs named `build_and_attest` and `staging_verify`. Their artifacts are `detent/build.json` and `detent/staging.json`, containing `service`, `git_sha` and `image_digest`. Staging also supplies `environment: staging` and `green: true`. The initial CAS anchor comes from the latest successful deployment to `orders/prod`.
+- The Bot binds an Issue approval to the hash printed on the release card. The CI job independently checks the card, GitLab evidence, actual approver identities and current baseline. A manual protected environment job gates production. The same resource-group job holds the deployment lock during rollout, observation and rollback.
+- Configure real owners and assets in [the protected policy](policy/environments.yml), [approver roles](policy/approvers.yml) and [CODEOWNERS](.gitlab/CODEOWNERS). Require successful pipelines, protected default-branch merges, CODEOWNERS approval and protected production environments. Pin the MR pipeline configuration to the protected baseline in the project's CI settings or an enforced pipeline policy. Disable caller overrides of pipeline variables and use the declared inputs.
+- Use protected `detent-protected` runners. Configure a durable, provisioned SQLite file at `DETENT_RECONCILE_DB`, shared by jobs for the same target with reliable SQLite locking. Provision an environment-scoped JumpServer playbook, static inventory, live probe and callback endpoint. The playbook accepts the external key, action, service, environment, commit, digest and rollback anchor. The probe reports the actual SHA, digest, readiness, restart count, error rate, P99, environment, service and observation time.
+- Protected jobs use `DETENT_GITLAB_TOKEN`, `DETENT_ORDERS_PROJECT_IDS`, `DETENT_BOT_ID`, `DETENT_ATTESTATION_KEY`, `DETENT_CALLBACK_URL` and `DETENT_CALLBACK_SECRET`. Scope `JMS_URL`, `JMS_JOB_ID`, `JMS_TOKEN`, `DETENT_PROBE_URL` and `DETENT_PROBE_TOKEN` to the appropriate deployment environment. The independent MR gate uses `DETENT_REVIEW_TOKEN`. Match the callback secret across CI and the receiving Bot.
+- Protected default-branch publication uses a `detent-rules-publisher` runner with a shared publish mount. It installs immutable rule bundles under `/srv/.detent-rules` and switches the `/srv/ops-release` symlink atomically. Mount the result read-only on worker hosts.
 
-```bash
-npm run check     # tsc --noEmit + knip + lint-guard + vitest run (also in .githooks/pre-commit)
-npm run e2e:up    # Start local GitLab + MySQL + JumpServer + K3s test stack
-npm run e2e       # Run real-stack SOP E2E scenarios
-npm run e2e:down  # Tear down test stack
-```
-
----
-
-## Documentation
-
-- **SOP Scenarios, Flowcharts & Customization (English)**: [`docs/sops/README.md`](./docs/sops/README.md)
-- **Installation & Operations Guide**: [`INSTALL.md`](./INSTALL.md) · [`Dockerfile`](./Dockerfile) · [`docker-compose.yml`](./docker-compose.yml)
-- **Example Workspace Hub Templates**: [`examples/hub-workspace/`](./examples/hub-workspace/)
-- **System Design & MySQL Schema**: [`docs/DESIGN.md`](./docs/DESIGN.md) *(Chinese)*
-- **Roadmap & Acceptance Criteria**: [`docs/IMPLEMENTATION_PLAN.md`](./docs/IMPLEMENTATION_PLAN.md) *(Chinese)*
-- **Architectural Invariants & Review Rules**: [`AGENTS.md`](./AGENTS.md) *(Chinese)* · [`.opencodereview/rule.json`](./.opencodereview/rule.json)
+The [architecture](docs/CORE.md) and [MVP acceptance criteria](docs/MVP.md) describe the contracts for `constitution/`, `policy/`, `sop/`, `skills/`, `dsh/` and `bot/`.

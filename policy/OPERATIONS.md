@@ -2,6 +2,8 @@
 
 ## GitLab project
 
+For isolated intranet installations, set the protected CI variable `DETENT_ALLOW_PRIVATE_HTTP=true` to permit HTTP endpoints on loopback or RFC 1918 IPv4 addresses, localhost, and single-label container hosts.
+
 Pin the project CI configuration to the protected default branch (for example, `.gitlab-ci.yml@group/project:main`). Require successful pipelines for merge, restrict direct pushes and changes to approval rules, and set the minimum role for pipeline variable overrides to `no_one_allowed`. On CE, disable force pushes and grant merge access only to Maintainers or higher. When push access levels are configured, require at least one entry and restrict them to No access or Maintainer and above. Keep the proposal account below Maintainer and exclude it from direct push grants. On EE with required CODEOWNERS enabled, configure a required code-owner rule for SOP changes. Replace the sample identities in `approvers.yml` and CODEOWNERS with the installation's GitLab identities.
 
 Enable merge request webhooks for the experience repository. Candidate creation and MR open, reopen and update events trigger a same-project pipeline on the protected default branch with the track, MR IID and head SHA as inputs. The gate reads Git blobs at that SHA and posts the native Commit Status `detent/protected-mr-gate` with a link to the protected job. Review the successful status on the current head before merging. Give `DETENT_REVIEW_TOKEN` read access to candidates, protected branches, users, effective memberships and enabled approval rules, plus access to CI Lint, commit status writes and source Issue review notes.

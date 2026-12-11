@@ -7,6 +7,7 @@ import { parse } from 'yaml';
 import { requireSop } from '../../constitution/verify-sop-dag.js';
 import { compileSop } from '../compile-sop.js';
 import { runProtectedBlock } from '../deploy-verify.js';
+import { trustedUrl } from '../gitlab-client.js';
 import { createReleaseManifest, loadPolicy, manifestSha256 } from '../release.js';
 
 afterEach(() => {
@@ -17,6 +18,25 @@ afterEach(() => {
 });
 const root = process.cwd(),
   sopPath = 'sop/services/orders.sop.yml';
+
+it('requires an explicit opt-in for private HTTP endpoints', () => {
+  for (const setting of [undefined, 'false', 'TRUE']) {
+    vi.stubEnv('DETENT_ALLOW_PRIVATE_HTTP', setting);
+    expect(() => trustedUrl('http://192.168.242.116:18080')).toThrow('invalid protected endpoint');
+    expect(trustedUrl('https://example.com').hostname).toBe('example.com');
+  }
+});
+
+it('limits opted-in HTTP to internal hosts and rejects credentials and fragments on either transport', () => {
+  vi.stubEnv('DETENT_ALLOW_PRIVATE_HTTP', 'true');
+  for (const host of ['192.168.242.116:18080', 'jms-core:8080', 'localhost', '127.0.0.2', '10.0.0.1', '172.16.0.1', '172.31.255.255'])
+    expect(trustedUrl('http://' + host).host).toBe(host);
+  for (const host of ['example.com', '8.8.8.8', '172.15.255.255', '172.32.0.0', '192.169.0.1', '[::1]', 'invalid_host', '-host', 'host-'])
+    expect(() => trustedUrl('http://' + host)).toThrow('invalid protected endpoint');
+  for (const url of ['https://user@localhost', 'http://:pass@localhost', 'http://localhost/#frag', 'https://localhost/#frag', 'ftp://localhost'])
+    expect(() => trustedUrl(url)).toThrow('invalid protected endpoint');
+});
+
 const sha = 'a'.repeat(40),
   base = 'b'.repeat(40),
   image = 'sha256:' + 'c'.repeat(64);

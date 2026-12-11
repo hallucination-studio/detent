@@ -45,6 +45,11 @@ describe('TypeScript architecture checks', () => {
     ['host path', bot, 'const dir = `/opt/homebrew/${version}`', 'forbidden host path /opt/homebrew'],
     ['unbounded tree', bot, 'const url = `${base}/repository/tree?recursive=true&ref=${ref}`', 'unbounded repository/tree?recursive=true traversal'],
     ['unbounded policy tree', policy, 'get("/repository/tree?recursive=true")', 'unbounded repository/tree?recursive=true traversal'],
+    ['worker slots', bot, 'db.exec("CREATE TABLE sessions(x)")', 'SQLite table outside infrastructure allowlist: sessions'],
+    ['UID base', bot, 'process.env.BOT_WORKER_UID_BASE', 'forbidden worker identity setting BOT_WORKER_UID_BASE'],
+    ['UID count', bot, 'process.env["BOT_WORKER_UID_COUNT"]', 'forbidden worker identity setting BOT_WORKER_UID_COUNT'],
+    ['worker GID', bot, 'get("BOT_WORKER_GID")', 'forbidden worker identity setting BOT_WORKER_GID'],
+    ['development bypass', bot, 'get("BOT_ALLOW_" + "UNPRIVILEGED_DEV")', 'forbidden worker identity setting BOT_ALLOW_UNPRIVILEGED_DEV'],
     ['second table', bot, 'db.exec(`CREATE TABLE inbox(x); create virtual table if not exists main.[jobs] USING fts5(x)`)', 'SQLite table outside infrastructure allowlist: jobs'],
     ['case-sensitive table allowlist', bot, 'db.exec(\'CREATE TABLE "Inbox"(x)\')', 'SQLite table outside infrastructure allowlist: Inbox'],
     ['unknown table', bot, 'db.exec(`CREATE TABLE ${name}(x)`)', 'SQLite table outside infrastructure allowlist'],
@@ -54,6 +59,7 @@ describe('TypeScript architecture checks', () => {
   });
 
   it.each([
+    ['worker configuration', bot, 'get("BOT_REASONING_EFFORT", process.env.BOT_MAX_TOKENS)'],
     ['ordinary prose', bot, 'const message = "调整流程或改变冻结窗"'],
     ['concatenated allowed table', bot, 'db.exec("CREATE " + "TABLE " + "inbox(x)")'],
     ['non-routing layer', 'constitution/check.ts', 'const pattern = /冻结窗/'],
@@ -70,7 +76,7 @@ describe('TypeScript architecture checks', () => {
     ['scoped prohibitions', policy, 'log("sandbox-exec", "/opt/homebrew", "sop_change_request", {sop_source: 1})'],
     ['bounded GitLab path', bot, 'client.get("/repository/tree?path=sop&per_page=10")'],
     ['all SQLite infrastructure', bot,
-      'db.exec(\'CREATE TABLE IF NOT EXISTS inbox(x); CREATE TABLE sessions(x); CREATE TABLE "proposals"(x); ' +
+      'db.exec(\'CREATE TABLE IF NOT EXISTS inbox(x); CREATE TABLE "proposals"(x); ' +
       'CREATE TABLE main.lessons(x); CREATE VIRTUAL TABLE lesson_search USING fts5(x)\')'],
     ['SQL comments and data', bot, 'db.exec(`-- CREATE TABLE secret(x)\nINSERT INTO lessons VALUES (\'CREATE TABLE bad(x)\'); /* CREATE TABLE no(x) */`)'],
     ['policy storage', policy, 'db.exec("CREATE TABLE receipts(x)")'],
@@ -102,12 +108,10 @@ const disabled = [
   'tool-jobs', 'tool-workflow', 'workflow-ptc', 'ptc-runtime', 'schedule', 'tool-schedule', 'goal',
   'goal-round-driver', 'command-goal', 'tool-goal', 'tool-web', 'tool-ask-user', 'present', 'action-cards',
   'creation-recommendations', 'plugin-recommendations', 'office-kit', 'tool-document', 'skill-office',
-  'workspace-dependencies', 'tool-agent-team', 'agent-team', 'mcp-resources',
+  'workspace-dependencies', 'tool-agent-team', 'agent-team', 'mcp-resources', 'tool-fs', 'tool-fs-search',
 ];
-const fsConfig = { read: true, readImage: false, write: false, edit: false, applyPatch: false };
 const rows = disabled.map((id) => ({ id, disabled: true }));
-const fsRow = { id: 'tool-fs', config: fsConfig };
-const validPatch = stringify([...rows, fsRow]);
+const validPatch = stringify(rows);
 
 describe('DSH patch', () => {
   it.each(['', '- id: tool-todo\n  disabled: false\n', '- id: skill-filesystem\n  config: {root: !!js process.env.BOT_SKILLS_DIR}\n',
@@ -115,17 +119,12 @@ describe('DSH patch', () => {
     'accepts the read-only profile with %j', (extra) => expect(checkDshPatch(patch, validPatch + extra)).toEqual([]));
   it.each(disabled)('requires explicit disabling of %s', (id) => {
     const message = ' ' + id + ' must be disabled';
-    expect(checkDshPatch(patch, stringify([...rows.filter((r) => r.id !== id), fsRow]))).toEqual([patch + ':1' + message]);
+    expect(checkDshPatch(patch, stringify(rows.filter((r) => r.id !== id)))).toEqual([patch + ':1' + message]);
     expect(checkDshPatch(patch, validPatch + stringify([{ id, disabled: false }]))).toEqual([patch + ':' + validPatch.split('\n').length + message]);
-  });
-  it.each(Object.entries(fsConfig))('checks tool-fs %s', (flag, enabled) => {
-    const content = stringify([...rows, { id: 'tool-fs', config: { ...fsConfig, [flag]: !enabled } }]);
-    expect(checkDshPatch(patch, content)).toEqual([expect.stringContaining('tool-fs must be enabled')]);
   });
   it.each([
     [validPatch + '- {id: tool-todo, disabled: true}', 'tool-todo must remain enabled'],
-    [stringify(rows), 'tool-fs must be enabled'],
-    [stringify([...rows, { ...fsRow, disabled: true }]), 'tool-fs must be enabled'],
+    [validPatch + '- {id: tool-fs, config: {read: true}}', 'tool-fs must be disabled'],
     ['- id: [', 'invalid DSH patch YAML'],
     ['- id: *missing', 'invalid DSH patch YAML'],
     ['patch: {}', 'expected DSH patch rows with IDs'],
@@ -134,40 +133,37 @@ describe('DSH patch', () => {
 });
 
 const runner = 'bot/src/runner.ts';
-const dirs = ['constitution', 'sop', 'policy', 'skills', 'AGENTS.md'];
-const entries = 'const entries = ' + JSON.stringify(dirs) + ' as const;';
-const link = 'await symlink(join(bundle, name), join(cwd, name))';
-
+const link = 'await symlink(join(bundle, "dsh/AGENTS.md"), join(cwd, "AGENTS.md"))';
 describe('worker rule visibility', () => {
   it.each([
-    ['direct links', dirs.map((p) => 'fs.symlinkSync("/published/' + p + '", join(worktree, "' + p + '"))').join('\n')],
-    ['read-only blocks subtree', dirs.map((p) => p === 'policy' ? 'policy/blocks' : p)
-      .map((p) => 'symlink("/rules/' + p + '", join(cwd, "' + p + '"))').join('\n')],
-    ['loop with aliases', entries + 'for (const name of entries) { const dest = join(cwd, name); await symlink(join(bundle, name), dest) }'],
-    ['mapped entries', entries + 'await Promise.all(entries.map(async (name) => { ' + link + ' }))'],
-    ['copied domain instructions', 'for (const name of ["constitution","sop","policy","skills"]) ' + link +
-      '; await copyFile(resolve(bundle, "AGENTS.md"), resolve(cwd, "AGENTS.md"))'],
-    ['written domain instructions', 'for (const name of ["constitution","sop","policy","skills"]) ' + link +
-      '; await writeFile(join(cwd, "AGENTS.md"), domainInstructions)'],
-    ['actual fork workspace', entries + 'const dir = join(root, "issue"); for (const name of entries) await symlink(join(bundle, name), join(dir, name)); fork(worker, [], { cwd: dir })'],
-    ['read-only mounts', entries + 'for (const name of entries) spawnSync("bwrap", ["--ro-bind", join(bundle, name), join(cwd, name)])'],
-  ])('accepts %s', (_label, source) => expect(checkWorkerRulesVisibility(runner, source)).toEqual([]));
-
+    link,
+    link + '; fork(worker, [], { cwd })',
+    'const dir = join(root, "issue"); const dest = join(dir, "AGENTS.md"); fs.symlinkSync("/bundle/dsh/AGENTS.md", dest); fork(worker, [], { cwd: dir })',
+    'for (const name of ["AGENTS.md"]) await symlink(join(bundle, "dsh", name), join(worktree, name))',
+  ])('accepts the published instructions in the worker cwd %#', (source) =>
+    expect(checkWorkerRulesVisibility(runner, source)).toEqual([]));
   it.each([
-    ['empty worktree', 'await mkdir(join(root, "worktree"))', dirs],
-    ['names in comments', '/* symlink constitution sop policy AGENTS.md */', dirs],
-    ['unrelated symlink', entries + 'await symlink("a", "b")', dirs],
-    ['outside actual cwd', entries + 'for (const name of entries) ' + link + '; fork(worker, [], {cwd: home})', dirs],
-    ['unlinked entry', entries + 'for (const name of ["sop", "constitution", "policy", "skills"]) ' + link, ['AGENTS.md']],
-    ['missing skills link', 'for (const name of ["constitution","sop","policy","AGENTS.md"]) ' + link, ['skills']],
-    ['wrong source', entries + 'for (const name of entries) await symlink("/rules/sop", join(cwd, name))', ['constitution', 'policy', 'skills', 'AGENTS.md']],
-    ['worker-writable sources', entries + 'for (const name of entries) await symlink(join(cwd, "mutable", name), join(cwd, name))', dirs],
-    ['relative self-links', entries + 'for (const name of entries) await symlink(name, join(cwd, name))', dirs],
-    ['writable mounts', entries + 'for (const name of entries) spawn("bwrap", ["--bind", join(bundle, name), join(cwd, name)])', dirs],
-    ['printed mount arguments', entries + 'for (const name of entries) spawn("echo", ["--ro-bind", join(bundle, name), join(cwd, name)])', dirs],
-  ] as const)('detects %s', (_label, source, missing) => {
-    expect(checkWorkerRulesVisibility(runner, source)).toEqual([runner + ' worker worktree missing read-only rules: ' + missing.join(', ')]);
-  });
+    'await mkdir(cwd)',
+    '/* symlink dsh/AGENTS.md */',
+    link + '; fork(worker, [], { cwd: home })',
+    'await symlink(join(cwd, "dsh/AGENTS.md"), join(cwd, "AGENTS.md"))',
+    'await symlink("AGENTS.md", join(cwd, "AGENTS.md"))',
+    'await symlink("/bundle/AGENTS.md", join(cwd, "AGENTS.md"))',
+    'await writeFile(join(cwd, "AGENTS.md"), domainInstructions)',
+    'await copyFile(join(bundle, "dsh/AGENTS.md"), join(cwd, "AGENTS.md"))',
+    'spawn("echo", ["--ro-bind", "/bundle/dsh/AGENTS.md", join(cwd, "AGENTS.md")])',
+  ])('requires a link from the published dsh instructions %#', (source) =>
+    expect(checkWorkerRulesVisibility(runner, source)).toContain(runner + ' worker worktree missing dsh/AGENTS.md link'));
+  it.each([
+    ...['constitution', 'sop', 'policy', 'skills', 'policy/blocks', 'renamed'].map((dir) =>
+      `await symlink("/bundle/policy", join(cwd, "${dir}"))`),
+    'for (const name of ["constitution","sop","policy","skills"]) await symlink(join(bundle, name), join(cwd, name))',
+    '["AGENTS.md","skills"].map((name) => symlink(join(bundle, "dsh", name), join(cwd, name)))',
+    'await cp(join(bundle, "policy"), join(cwd, "policy"))',
+    'spawnSync("bwrap", ["--ro-bind", "/bundle/sop", join(cwd, "sop")])',
+    'spawnSync("bwrap", ["--bind", "/bundle/policy", cwd])',
+  ])('rejects additional workspace exposure %#', (extra) =>
+    expect(checkWorkerRulesVisibility(runner, link + ';' + extra)).toEqual([expect.stringContaining('unexpected worker rule exposure')]));
 });
 
 const ci = '.gitlab-ci.yml';
@@ -264,7 +260,7 @@ it('scans only the requested production trees in deterministic path order', () =
     writeFileSync(join(root, path), value);
   };
   try {
-    put(runner, entries + 'for (const name of entries) ' + link);
+    put(runner, link);
     put(patch, validPatch);
     put(ci, header + '{regex: slug}');
     put(ocr, liveOcr);

@@ -1,12 +1,15 @@
+import { lstatSync, readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { readCommitEvidence } from '../../policy/gitlab-facts.js';
 import { gitlabFreezeActive } from '../../policy/freeze.js';
 import { z } from 'zod';
-import { requireSop } from '../../constitution/verify-sop-dag.js';
-import { freezeActive, loadPolicy, type ReleaseFacts, type ReleaseRequest } from '../../policy/release.js';
+import { readProtected, requireSop } from '../../constitution/verify-sop-dag.js';
+import { freezeActive, loadPolicy, sha, type Evidence, type ReleaseFacts, type ReleaseRequest } from '../../policy/release.js';
 import type { Binding } from './auth.js';
 import { GitLab, issuePath, type Project } from './gitlab.js';
 import { redact } from './issue-ux.js';
 
-export type FactsReader = (request: ReleaseRequest) => Promise<ReleaseFacts>;
+export type FactsReader = (request: Omit<ReleaseRequest, 'image_digest'> & { image_digest?: string }) => Promise<ReleaseFacts>;
 type MergeRequest = {
   iid: number;
   project_id: number;
@@ -17,15 +20,37 @@ type MergeRequest = {
   head_pipeline?: { id?: number; status: string };
 };
 export const contextInput = z.object({
+  include_rules: z.boolean().default(false),
   include_linked_mrs: z.boolean().default(true),
   include_recent_releases: z.int().min(0).max(10).default(5),
 });
+
+function rulePaths(root: string) {
+  const paths: string[] = [];
+  // Check each directory component before inspecting its children.
+  const directories = ['constitution', 'policy', 'policy/blocks', 'sop/blueprints', 'sop/services'];
+  for (const dir of directories) {
+    let parent = root;
+    if (!dir.split('/').every((part) => {
+      parent = join(parent, part);
+      return lstatSync(parent, { throwIfNoEntry: false })?.isDirectory();
+    })) continue;
+    for (const file of readdirSync(parent, { withFileTypes: true })) {
+      if (!file.isFile()) continue;
+      const path = dir + '/' + file.name;
+      if (['constitution/articles.yml', 'policy/environments.yml', 'policy/approvers.yml',
+        'policy/blocks/catalog.yml'].includes(path) ||
+        (dir.startsWith('sop/') && /^[a-z0-9][a-z0-9_-]*\.sop\.yml$/.test(file.name)))
+        paths.push(path);
+    }
+  }
+  return paths.sort();
+}
 
 export class ContextReader {
   constructor(
     private gl: GitLab,
     private root: string,
-    private facts: FactsReader,
   ) {}
   async read(actor: Binding, options: z.input<typeof contextInput>) {
     const settings = contextInput.parse(options);
@@ -36,7 +61,8 @@ export class ContextReader {
       issue.description,
       ...timeline.filter((n) => n.author.id !== this.gl.botId).map((n) => n.body),
     ].join('\n');
-    const services = Object.keys(loadPolicy(this.root).environments.services);
+    const policy = loadPolicy(this.root);
+    const services = Object.keys(policy.environments.services);
     const service =
       services.find((s) => text.includes(s)) ?? (services.length === 1 ? services[0] : undefined);
     const linked: Record<string, unknown>[] = [];
@@ -101,26 +127,26 @@ export class ContextReader {
     }
     const sopPath = service && `sop/services/${service}.sop.yml`;
     const sop = sopPath ? requireSop(sopPath, { root: this.root }) : undefined;
-    const project = await this.gl.project(actor.projectId);
-    const head = project.default_branch ? await this.gl.api<{ protected: boolean; commit: { id: string } }>(
-      `/projects/${project.id}/repository/branches/${encodeURIComponent(project.default_branch)}`,
-    ) : { protected: false, commit: { id: '' } };
-    const recent = await this.gl.api<
-      {
-        id: number;
-        sha: string;
-        status: string;
-        environment: { name: string };
-        deployable?: { web_url: string };
-      }[]
-    >(
-      `/projects/${actor.projectId}/deployments?order_by=id&sort=desc&per_page=${Math.max(settings.include_recent_releases, 1)}`,
-    );
-    const current = service
-      ? await this.gl.api<Array<{ sha: string }>>(
-          `/projects/${actor.projectId}/deployments?environment=${encodeURIComponent(service + '/prod')}&status=success&order_by=id&sort=desc&per_page=1`,
-        )
-      : [];
+    const getBranch = async (projectId: number) => {
+      const project = await this.gl.project(projectId);
+      const head = project.default_branch ? await this.gl.api<{ protected: boolean; commit: { id: string } }>(
+        `/projects/${projectId}/repository/branches/${encodeURIComponent(project.default_branch)}`,
+      ) : null;
+      return { project, head };
+    };
+    const branches = new Map([[actor.projectId, getBranch(actor.projectId)]]);
+    const prefix = '/projects/' + actor.projectId;
+    const [{ project, head }, recent, periods, current] = await Promise.all([
+      branches.get(actor.projectId)!,
+      this.gl.api<{
+        id: number; sha: string; status: string; environment: { name: string }; deployable?: { web_url: string };
+      }[]>(prefix + '/deployments?order_by=id&sort=desc&per_page=' + Math.max(settings.include_recent_releases, 1)),
+      this.gl.list(prefix + '/freeze_periods'),
+      service ? this.gl.api<Array<{ sha: string }>>(
+        prefix + '/deployments?environment=' + encodeURIComponent(service + '/prod') + '&status=success&order_by=id&sort=desc&per_page=1',
+      ) : [],
+    ]);
+    const available_rule_paths = rulePaths(this.root);
     const result = {
       issue: {
         title: issue.title,
@@ -131,17 +157,28 @@ export class ContextReader {
         url: issue.web_url,
         timeline: timeline.map((n) => n.body),
       },
+      ...(settings.include_rules && {
+        rules: Object.fromEntries(available_rule_paths.map((path) => [path, readProtected(this.root, path)])),
+      }),
       linked_items: linked,
-      pre_env_evidence: [] as unknown[],
+      pre_env_evidence: [] as Evidence[],
       service_context: {
         service,
+        ...(service ? {
+          policy_context: {
+            targets: policy.environments.services[service].targets,
+            deny_assets: policy.environments.services[service].deny_assets,
+            approvers: { environments: policy.approvers.environments, roles: policy.approvers.roles },
+            available_rule_paths,
+          },
+        } : { available_rule_paths }),
         sop,
         sop_path: sopPath ?? null,
-        protected_default_head: head.protected ? { ref: project.default_branch, sha: head.commit.id } : null,
+        protected_default_head: head?.protected === true ? { ref: project.default_branch, sha: head.commit.id } : null,
         current_prod_sha: current[0]?.sha ?? null,
         freeze:
           (!!sop && freezeActive(sop, new Date())) ||
-          gitlabFreezeActive(await this.gl.list('/projects/' + actor.projectId + '/freeze_periods')),
+          gitlabFreezeActive(periods),
       },
       recent_releases: recent.slice(0, settings.include_recent_releases).map((d) => ({
         id: d.id,
@@ -152,55 +189,42 @@ export class ContextReader {
       })),
     };
     if (service) {
-      for (const mr of linked.filter(
-        (x) => x.kind === 'mr' && x.state === 'merged' && typeof x.git_sha === 'string',
-      )) {
-        // Evidence discovery uses the protected branch's jobs, never an MR author's note.
+      const commits = new Map<string, typeof linked>();
+      for (const mr of linked) {
+        if (mr.kind !== 'mr' || mr.state !== 'merged' || typeof mr.git_sha !== 'string') continue;
+        const key = mr.project_id + ':' + mr.git_sha;
+        const group = commits.get(key);
+        if (group) group.push(mr);
+        else commits.set(key, [mr]);
+      }
+      const stagingJobs = await Promise.all([...commits.values()].map(async (mrs) => {
+        const p = Number(mrs[0].project_id);
+        const gitSha = String(mrs[0].git_sha);
         try {
-          const p = Number(mr.project_id);
-          if (p === actor.projectId && head.protected) {
-            const refs = new URLSearchParams([
-              ['refs[]', String(mr.git_sha)],
-              ['refs[]', head.commit.id],
-            ]);
-            const base = await this.gl.api<{ id: string }>(`/projects/${p}/repository/merge_base?${refs}`);
-            mr.included_in_default_head = base.id === mr.git_sha;
+          if (!branches.has(p)) branches.set(p, getBranch(p));
+          const { project: targetProject, head: targetHead } = await branches.get(p)!;
+          if (targetHead?.protected !== true) throw Error('unprotected_default_branch');
+          const refs = new URLSearchParams([['refs[]', sha.parse(gitSha)], ['refs[]', sha.parse(targetHead.commit.id)]]);
+          const base = await this.gl.api<{ id: string }>(`/projects/${p}/repository/merge_base?${refs}`);
+          for (const mr of mrs) mr.included_in_default_head = base.id === gitSha;
+          if (base.id !== gitSha) throw Error('commit_outside_default_branch');
+          const { build, staging } = await readCommitEvidence(this.gl, p, targetProject.default_branch, service, gitSha, true);
+          if (!build) throw Error('missing_build');
+          for (const mr of mrs) {
+            mr.image_digest = build.digest;
+            mr.build_url = build.url;
+            if (staging) mr.staging_url = staging.url;
           }
-          const project = await this.gl.project(p);
-          if (!project.default_branch) throw Error('missing default branch');
-          const pipes = await this.gl.list<{ id: number }>(
-            `/projects/${p}/pipelines?sha=${mr.git_sha}&ref=${encodeURIComponent(project.default_branch)}`,
-          );
-          let digest;
-          for (const pipe of pipes) {
-            const jobs = await this.gl.list<{ id: number; name: string; status: string }>(
-              `/projects/${p}/pipelines/${pipe.id}/jobs?scope%5B%5D=success`,
-            );
-            const job = jobs.find((j) => j.name === 'build_and_attest' && j.status === 'success');
-            if (!job) continue;
-            const proof = await this.gl.api<{ git_sha: string; service: string; image_digest: string }>(
-              `/projects/${p}/jobs/${job.id}/artifacts/detent/build.json`,
-            );
-            if (proof.git_sha === mr.git_sha && proof.service === service) {
-              digest = proof.image_digest;
-              break;
-            }
-          }
-          if (!digest) throw Error('missing_build');
-          const facts = await this.facts({
-            projectId: p,
-            issueIid: actor.issueIid,
-            speakerId: actor.speakerId,
-            service,
-            target_env: 'prod',
-            git_sha: String(mr.git_sha),
-            image_digest: digest,
-            linked_issues: [],
-          });
-          mr.image_digest = facts.build.digest;
-          if (facts.staging) result.pre_env_evidence.push(facts.staging);
+          return staging;
         } catch {
-          mr.evidence_status = 'unknown';
+          for (const mr of mrs) mr.evidence_status = 'unknown';
+        }
+      }));
+      const seenJobs = new Set<number>();
+      for (const staging of stagingJobs) {
+        if (staging && !seenJobs.has(staging.job_id)) {
+          seenJobs.add(staging.job_id);
+          result.pre_env_evidence.push(staging);
         }
       }
     }

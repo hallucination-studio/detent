@@ -12,8 +12,8 @@
 
 | 子组件 | 核心职责 |
 | --- | --- |
-| **Webhook 入口** | 校验 `X-Gitlab-Token`；过滤 Bot 自身账号回声；受理两类事件——① 人工事件（Issue 评论、批准动作、SOP 变更诉求），按 GitLab API 实时校验发言人身份与项目权限；② 系统事件（GitLab Pipeline / Job / Deployment / Environment 状态变更、灰度熔断告警、固定验收回调），验签来源并关联 `projectId:issueIid`；受理后快速返回 `202` |
-| **同单串行调度器** | 按 `issue_key = <projectId>:<issueIid>` 分桶维护持久化收件箱；**同单严格串行，跨单并行执行**；验收与复盘回调按 `(projectId, issueIid, executionId)` 唯一键去重 |
+| **Webhook 入口** | 校验 `X-Gitlab-Token`；过滤 Bot 自身账号回声；受理两类事件——① 人工事件（有正文的 Issue 打开或重开、评论、批准动作、SOP 变更诉求），按 GitLab API 实时校验发言人身份与项目权限；② 系统事件（GitLab Pipeline / Job / Deployment / Environment 状态变更、灰度熔断告警、固定验收回调），验签来源并关联 `projectId:issueIid`；受理后快速返回 `202` |
+| **同单串行调度器** | 按 `issue_key = <projectId>:<issueIid>` 分桶维护持久化收件箱；同单串行、跨单并行。同一发言人连续排队的普通评论按时间合并，重复正文保留一次，绑定最后一个事件。批准、回调及带执行 ID 的事件单独消费；验收与复盘回调按 `(projectId, issueIid, executionId)` 唯一键去重 |
 | **DSH Worker 启动器** | 分配固定 `worktree` 与 `sessionHome`；签发本轮短期 `BOT_TURN_TOKEN`；白名单构造 `workerEnv`；执行 `runIssue(job)` 并施加外层硬超时与结果收口 |
 | **MCP 服务端** | 通过 Streamable HTTP 暴露五个高内聚交付与进化工具；验签 `Authorization: Bearer <BOT_TURN_TOKEN>` 锁定调用者与工单边界 |
 
@@ -51,9 +51,9 @@ export async function runIssue(job: IssueRunJob) {
    - 每张 Issue 必须使用固定 `job.worktree` 路径（不在每次唤醒时生成随机临时目录），确保跨轮次恢复稳定命中同一会话目录。
 2. **正确判定 `hasPersistedSession` 与 `session.lock`**
    - `dsh.session(id)` 仅构造内存句柄，首次 `run()` 物化前磁盘无日志；POSIX 下 `session.lock` 在进程正常退出后仍保留在磁盘上（DSH 通过内核进程级文件锁判断占用）。
-   - 判定是否走 `resumeSession` 必须依据 `session.v4.jsonl.zstd`（或本地 SQLite 的 `session_materialized` 标记），**严禁通过 `session.lock` 是否存在做判断，也严禁手动删除 `session.lock`**。
+   - 判定是否走 `resumeSession` 必须依据 `session.v4.jsonl.zstd`，**严禁通过 `session.lock` 是否存在做判断，也严禁手动删除 `session.lock`**。
 3. **显式白名单构造 `workerEnv`**
-   - 传入 `env: job.workerEnv` 会**完整替换父进程环境**（而非继承合并）。`workerEnv` 必须仅包含本轮所需变量：模型凭据、`BOT_MCP_URL`、`BOT_TURN_TOKEN`（及可选只读 `BOT_SKILLS_DIR`），以及运行必需的基础变量（`PATH`、`HOME`、`LANG`、CA 证书路径）。
+   - 传入 `env: job.workerEnv` 会**完整替换父进程环境**（而非继承合并）。`workerEnv` 必须仅包含本轮所需变量：模型凭据、`BOT_MCP_URL`、`BOT_TURN_TOKEN`（及可选只读 `BOT_SKILLS_DIR`），可选的原生推理档位 `BOT_REASONING_EFFORT`、正整数输出上限 `BOT_MAX_TOKENS`、兼容网关格式 `BOT_THINKING_FORMAT`，以及运行必需的基础变量（`PATH`、`HOME`、`LANG`、CA 证书路径）。
    - 启动前确认 `job.sessionHome` 下不存在同名 `.credentials.yaml` 或 `.env`，避免托管凭据覆盖本轮传入的 `BOT_TURN_TOKEN`。
 4. **同单串行 + 外层硬超时 + 终态检查**
    - DSH 的 `session.lock` 对“活着但卡住”的子进程没有租约超时；`bot/` 必须为 `session.run()` 施加上限硬超时（超时释放 `dsh` 并终止子进程），同时通过按 `issue_key` 串行队列避免双进程并发争抢同一 `sessionHome`。
@@ -77,7 +77,7 @@ export async function runIssue(job: IssueRunJob) {
 3. **低风险内环无人值守自愈**
    - 在 SOP 标记为 `autonomy: agent_loop` 的低风险阶段（如 Dev/Test/Staging），构建或冒烟失败由 GitLab Webhook 自动唤醒同一 DSH 会话；DSH 自主诊断根因、协助补齐缺口或驱动重试，直至跨过客观绿灯实证门禁，再带着干净的双栏确认卡请人类审批。
 4. **只读全域规则感知**
-   - 每单工作目录的 `AGENTS.md` 指向发布包中的 `dsh/AGENTS.md`。`constitution/`、`sop/`、`policy/` 与 `skills/` 指向同一发布目录。新回合与恢复回合均可读取当前契约。
+   - 每单工作目录只链接发布包中的 `dsh/AGENTS.md`。原生 `skill-filesystem` 加载只读领域技能。经本轮鉴权的 `read_issue_context` 提供策略摘要和规则路径，`include_rules: true` 返回白名单内的声明式 YAML。
 
 ---
 
@@ -96,105 +96,10 @@ DSH 调用 MCP 仅发送工具名与模型生成的参数。为杜绝模型通�
 
 ## 五、只读 `dsh/ops.patch.yml` 生产基线配置
 
-出厂 `sdk` profile（由 `dsh-base` + `dsh-sdk-app` 叠合）除 `tool-plugin-manager` 和本地 Shell/写文件工具外，还默认挂载了宿主任务调度（`schedule` / `tool-schedule`，允许模型直接创建/修改后续会话任务绕过 `bot/` 验权与串行队列）、JS 工作流执行（`tool-workflow` / `ptc-runtime`）、自主多轮目标循环（`goal` / `tool-goal`）、外网抓取（`tool-web`）、桌面交互/推荐/Office 套件及遥测导出。生产运行时必须通过只读挂载的 `dsh/ops.patch.yml` 将这些越权与无关平面全部显式封口，只保留**只读文件检索、只读团队技能、原生子代理、会话内规划与受控 MCP 服务**：
+Bot 与 Worker 在 Linux 和 macOS 上以非特权账号运行。每单目录、工作目录和会话目录均为 `0700`。CI 原子发布只读规则包。
 
-```yaml
-# dsh/ops.patch.yml — 由 Runner/Worker 只读加载已发布版本
-# 1. 关闭宿主插件安装、运行时自省与遥测
-- id: plugin-manager
-  disabled: true
-- id: tool-plugin-manager
-  disabled: true
-- id: tool-cordis
-  disabled: true
-- id: session-telemetry-otel
-  disabled: true
+模型工具面由 [生产补丁](../../dsh/ops.patch.yml) 确定。`tool-fs` 与 `tool-fs-search` 显式关闭。真实 SDK 测试核验模型仅获得只读技能、原生子代理、会话内规划 `todo_write` 与令牌鉴权的 delivery MCP 工具。
 
-# 2. 关闭本地 Shell、后台作业与脚本编排执行
-- id: tool-bash
-  disabled: true
-- id: tool-pwsh
-  disabled: true
-- id: tool-jobs
-  disabled: true
-- id: tool-workflow
-  disabled: true
-- id: workflow-ptc
-  disabled: true
-- id: ptc-runtime
-  disabled: true
-
-# 3. 关闭宿主定时调度与自主多轮目标循环（所有唤醒必须由 bot/ 验权并按单串行驱动）
-- id: schedule
-  disabled: true
-- id: tool-schedule
-  disabled: true
-- id: goal
-  disabled: true
-- id: goal-round-driver
-  disabled: true
-- id: command-goal
-  disabled: true
-- id: tool-goal
-  disabled: true
-
-# 4. 关闭外网直连、桌面 UI 交互与 Office/推荐噪声套件
-- id: tool-web
-  disabled: true
-- id: tool-ask-user
-  disabled: true
-- id: present
-  disabled: true
-- id: action-cards
-  disabled: true
-- id: creation-recommendations
-  disabled: true
-- id: plugin-recommendations
-  disabled: true
-- id: office-kit
-  disabled: true
-- id: tool-document
-  disabled: true
-- id: skill-office
-  disabled: true
-- id: workspace-dependencies
-  disabled: true
-- id: tool-agent-team
-  disabled: true
-- id: agent-team
-  disabled: true
-- id: mcp-resources
-  disabled: true
-
-# 5. 收口本地文件系统为只读
-- id: tool-fs
-  config:
-    read: true
-    readImage: false
-    write: false
-    edit: false
-    applyPatch: false
-
-# 6. 接管只读团队技能与受控交付 MCP 服务
-- id: skill-filesystem
-  config:
-    includeDefaultRoots: false
-    customSkillDirs:
-      - !!js process.env.BOT_SKILLS_DIR || '/srv/ops-release/skills'
-- id: mcp-manager
-  config:
-    servers:
-      delivery:
-        transport: streamable-http
-        url: !!js process.env.BOT_MCP_URL
-        headers:
-          Authorization: 'Bearer ${credential:BOT_TURN_TOKEN}'
-```
-
-关键部署与验证边界
-
-- **模型可见工具**包括只读文件检索、Skill、原生子代理、会话内规划 `todo_write` 与 `delivery` MCP 工具。工具清单由真实 SDK 测试核验。生产补丁关闭 `mcp-resources`。
-- **发布与运行身份**由受保护默认分支 CI 和宿主提供。CI 原子发布只读规则包。root 启动器为每单分配独立 UID，配置 UID 范围时，非特权 Linux 启动器须显式设置 `BOT_ALLOW_UNPRIVILEGED_DEV=1` 才可在开发环境共用当前账号。非特权 macOS 启动器使用当前账号。工作目录与会话目录权限均为 `0700`。
 - **流水线诊断**随失败、取消或等待手动操作的流水线事件进入同单会话。每次最多五个作业，失败或取消的作业附最多 4,000 字符的脱敏日志尾部。每个作业流式保留末尾 32 KiB。读取超过 4 MiB 或滚动窗口无法保留日志尾部所需的脱敏上下文时，返回 `[trace truncated]`。日志不可读时保留作业元数据。
 - **Skill 与规则热生效**：DSH 的 `skill-filesystem` 在每次 `agent/pre-step` 自动校验只读 `skills/` 目录摘要并在调用 `skill(name)` 时实时读取最新正文；团队合入新的 Skill 或 SOP 发布后，新旧 Issue 均可直接读取最新契约，无需重启服务。
 - **按需放开代码编辑能力**：当后续扩展需要让 Bot 在独立工作树编辑业务代码（如内环自动提 Fix Commit）时，再针对特定隔离容器单独启用受控工作树写工具，不破坏核心交付 Worker 的最小权限边界。

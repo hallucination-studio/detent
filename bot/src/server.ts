@@ -53,7 +53,7 @@ async function readBody(req: IncomingMessage) {
 export function createBot(cfg: Config, gl: GitLab, run: Runner) {
   const audit =
     cfg.audit ?? ((entry: ToolAudit) => console.info(JSON.stringify({ event: 'mcp_call', ...entry })));
-  mkdirSync(cfg.dataRoot, { recursive: true, mode: 0o711 });
+  mkdirSync(cfg.dataRoot, { recursive: true, mode: 0o700 });
   mkdirSync(join(cfg.dataRoot, 'bot'), { recursive: true, mode: 0o700 });
   const progress = (job: Job) => 'turn:' + job.actor.triggerEventId;
   const queue = new Inbox(join(cfg.dataRoot, 'bot', 'inbox.sqlite'), consume, async (job, reason) => {
@@ -133,6 +133,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       noteId;
     if (issueEvent) {
       if (issue.author.id !== id && obj.action === 'open') throw Error('access_denied');
+      if (!message.trim()) return;
     } else {
       noteId = positive.parse(obj.id);
       const note = await gl.api<Note>(issuePath(key) + '/notes/' + noteId);
@@ -409,8 +410,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     )
   )
     throw Error('protected CI credential in Bot environment');
-  const useUidPool = process.getuid?.() === 0 || (process.platform === 'linux' &&
-    ['BOT_WORKER_UID_BASE', 'BOT_WORKER_UID_COUNT', 'BOT_WORKER_GID'].some((key) => process.env[key] !== undefined));
   const bot = createBot(
     {
       dataRoot,
@@ -428,11 +427,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       dataRoot,
       rulesRoot: root,
       patch: join(root, 'dsh/ops.patch.yml'),
-      users: useUidPool ? {
-        first: positive.parse(Number(must('BOT_WORKER_UID_BASE'))),
-        count: positive.parse(Number(must('BOT_WORKER_UID_COUNT'))),
-        gid: positive.parse(Number(must('BOT_WORKER_GID'))),
-      } : undefined,
       mcpUrl: must('BOT_MCP_URL'),
       timeoutMs: Math.min(850_000, positive.parse(Number(process.env.BOT_TIMEOUT_MS ?? 600_000))),
       env: process.env,

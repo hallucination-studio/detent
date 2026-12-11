@@ -1,7 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { Job } from './auth.js';
 
-type Row = { seq: number; payload: string; phase: string };
+type Row = { seq: number; payload: string; phase: string; execution_id: string | null };
 export class Inbox {
   readonly db: DatabaseSync;
   private readonly owner: DatabaseSync;
@@ -66,12 +66,32 @@ export class Inbox {
     while (!this.stopped) {
       const row = this.db
         .prepare(
-          "SELECT seq,payload,phase FROM inbox WHERE issue_key=? AND phase IN ('ready','interrupted') ORDER BY seq LIMIT 1",
+          "SELECT seq,payload,phase,execution_id FROM inbox WHERE issue_key=? AND phase IN ('ready','interrupted') ORDER BY seq LIMIT 1",
         )
         .get(key) as Row | undefined;
       if (!row) return;
-      const job = JSON.parse(row.payload) as Job;
-      this.db.prepare("UPDATE inbox SET phase='running' WHERE seq=?").run(row.seq);
+      let job = JSON.parse(row.payload) as Job;
+      const seqs = [row.seq];
+      if (row.phase === 'ready' && row.execution_id === null && job.actor.eventKind === 'issue_comment') {
+        const messages = new Set([job.event.message]);
+        const following = this.db.prepare(
+          "SELECT seq,payload,phase,execution_id FROM inbox WHERE issue_key=? AND phase='ready' AND seq>? ORDER BY seq",
+        );
+        for (const next of following.iterate(key, row.seq)) {
+          if (next.execution_id !== null) break;
+          const comment = JSON.parse(String(next.payload)) as Job;
+          if (comment.actor.eventKind !== 'issue_comment' || comment.actor.speakerId !== job.actor.speakerId) break;
+          seqs.push(Number(next.seq));
+          messages.add(comment.event.message);
+          job = comment;
+        }
+        if (seqs.length > 1)
+          job.event.message = [...messages].filter((m) => typeof m === 'string' && m.trim()).join('\n\n');
+      }
+      // Each UPDATE transitions the whole batch in a single SQLite transaction.
+      const batch = JSON.stringify(seqs);
+      const members = ' WHERE seq IN (SELECT value FROM json_each(?))';
+      this.db.prepare("UPDATE inbox SET phase='running'" + members).run(batch);
       try {
         if (row.phase === 'interrupted') throw new Error('worker interrupted');
         await this.consume(job);
@@ -79,12 +99,12 @@ export class Inbox {
         try {
           await this.blocked(job, error instanceof Error ? error.message : 'worker failed');
         } catch {
-          this.db.prepare("UPDATE inbox SET phase='interrupted' WHERE seq=?").run(row.seq);
+          this.db.prepare("UPDATE inbox SET phase='interrupted'" + members).run(batch);
           await new Promise((resolve) => setTimeout(resolve, 1000));
           continue;
         }
       }
-      this.db.prepare("UPDATE inbox SET phase='done',payload='{}' WHERE seq=?").run(row.seq);
+      this.db.prepare("UPDATE inbox SET phase='done',payload='{}'" + members).run(batch);
     }
   }
 

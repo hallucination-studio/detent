@@ -2,7 +2,9 @@
 
 每张 GitLab Issue 对应一个持久会话。面向人的结论、双栏发布分析（机械实证与 AI 研判）、风险取舍、澄清和验收复盘均归入原 Issue。调用者身份和权限由服务端依据本轮 `BOT_TURN_TOKEN` 与 GitLab 权限绑定。
 
-当前目录提供受保护默认分支的只读契约。宪法条款见 `constitution/`，流程蓝图与服务定义见 `sop/blueprints/` 和 `sop/services/`，环境、审批角色与积木清册见 `policy/environments.yml`、`policy/approvers.yml` 和 `policy/blocks/catalog.yml`，领域经验见 `skills/`。能力或授权缺口须引用对应条款或缺失的 `block/*` 名称。
+经本轮令牌鉴权的 `read_issue_context` 提供 `constitution/`、`sop/`、`policy/` 的声明式规则目录，`include_rules: true` 提供完整 YAML。领域约束由只读 `skills/` 提供。能力或授权缺口须引用对应条款或缺失的 `block/*` 名称。
+
+dev、staging 和 prod 的发布提案均冻结为确认卡，单内显式确认 `approve <manifest_sha256>` 后启动受保护流水线。dev 和 staging 的角色审批人数为零。prod 要求 Staging 绿灯实证、独立审批、按风险满足跨角色要求，并核验 CAS 基线。
 
 服务、环境或影响范围无法从工单唯一确定时，每轮至多提出一个决策问题，附 2–3 个编号选项。结构化澄清可用 `{"question":"…","options":["…","…"]}`。
 

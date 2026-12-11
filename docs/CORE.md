@@ -11,7 +11,7 @@
 | 层次与位置 | 职责 | 维护与演进权限 | 生产凭据 |
 | --- | --- | --- | --- |
 | **`bot/`** | 接入 GitLab Webhook（评论/审批/流水线与部署事件），验明身份，按单串行唤醒 DSH，并提供极薄高内聚 MCP 工具服务（**零业务状态机**） | 人 | 无（仅持 GitLab 常规协作/只读与受限 MR 凭据） |
-| **`dsh/ops.patch.yml`** | 为官方 `sdk` profile 挂载只读规则与 `bot/` MCP 服务，关闭宿主机插件与高危内置工具 | 人 | 无 |
+| **`dsh/ops.patch.yml`** | 配置官方 `sdk` profile 的只读技能根、模型工具与受控 MCP 服务 | 人 | 无 |
 | **L0 · `constitution/`** | 不可变安全宪法与静态图校验器，以数学规则约束所有通往生产的路径不得绕过核心安全底线 | **仅人（受保护分支，Bot 永不可提 MR）** | 无 |
 | **L1 · `policy/blocks/` 与根 `.gitlab-ci.yml`** | 平台认证的参数化 CI 执行积木、环境与审批人策略、以及无状态 SOP-to-CI 编译器（生成 GitLab 原生动态子流水线） | **仅人（受保护分支，Bot 永不可提 MR）** | **唯一持有生产部署凭据的平面** |
 | **L2 · `sop/`** | **声明式持续交付 SOP**（初始开箱预置蓝图与服务覆盖；严禁内联任意 Shell，仅组合 L1 白名单积木与声明参数） | 初始预置；**用户可发 Issue 由 DSH 提受控 MR，经宪法/回放门禁与人审合入** | 无 |
@@ -29,7 +29,7 @@ flowchart TB
     ISSUE -->|"Webhook（评论 / 批准 / 改流程指令）"| BOT["极薄 bot/（鉴权 + 同单串行队列 + MCP）"]
     BOT <-->|"短期作用域令牌 · 长周期持久会话 · Zstd 恢复"| DSH["原版 DSH Worker（零源码改动 · 每单独立 worktree 与 sessionHome）"]
     DSH -.->|"自主委派原生子代理"| SUB["专家子代理团（红队审计 / SRE 排障 / SOP 推演）"]
-    DSH <-->|"只读加载"| RULES["只读发布版 L0 宪法 + L1 积木目录 + L2 SOP + L3 Skills"]
+    BOT <-->|"read_issue_context 声明式 YAML 白名单"| RULES["发布版 L0 宪法、L1 目录与 L2 SOP"]
 
     subgraph CD_RING ["渐进式持续交付环（GitLab 原生动态子流水线 · 零自研编排引擎）"]
         COMPILER["SOP-to-CI 编译器 + L0 宪法校验"] -->|"Dynamic Child Pipeline"| INNER["内环（L4 自治）：构建签名 + Dev/Staging 自主排障与固定冒烟"]
@@ -49,7 +49,7 @@ flowchart TB
 
     DSH -->|"验收复盘：record_lesson"| LESSONS
     DSH -->|"用户发 Issue / 证据提案：propose_sop_change"| SOPMR
-    SKILLS_PUB --> RULES
+    SKILLS_PUB -->|"只读 skill-filesystem"| DSH
     SOP_PUB --> RULES
 ```
 
@@ -65,10 +65,11 @@ flowchart TB
 
 2. **原版 DSH 零改动 + 零自研编排引擎**
    - 模型循环、上下文压缩、子代理委派、Skill 热发现与 Zstd 崩溃恢复完全交给原版 DSH；DAG 编排、手动门禁、环境审批、冻结窗与并发锁完全交给 GitLab 原生能力，项目只维护极薄胶水层与无状态 SOP-to-CI 编译器。
-   - 通过受控只读 `dsh/ops.patch.yml` 封禁宿主机插件与高危本地工具，仅向模型暴露只读规则视角与高内聚 MCP 工具。
+   - Bot 与 Worker 以非特权账号运行。每单工作目录只链接 `dsh/AGENTS.md`。受保护补丁关闭 `tool-fs` 与 `tool-fs-search`，领域技能由只读 `skill-filesystem` 提供。鉴权的 `read_issue_context` 可按 `include_rules: true` 返回声明式规则。
 
 3. **凭据物理隔离与防幻觉机械安全锁**
    - `bot/` 与 DSH Worker 永不持有生产执行凭据；只有受保护默认分支上的 L1 CI 积木可读取生产凭据。
+   - 三个环境均由 `propose_release` 根据受保护构建、前置实证和策略检查项冻结确认卡。原单的 `approve <manifest_sha256>` 启动受保护流水线，dev 和 staging 角色审批人数为零。
    - 跨入生产执行由五道机械锁兜底：**携证跃迁**（直查 GitLab 实证链，不信 AI 口述）、**机械爆炸半径扫描**（DDL/核心域/冻窗自动升档）、**双栏确认卡**（机械实证区与 AI 研判区物理分离）、**CAS 基线防漂移 + 独立双重验签**、**灰度指标越线秒级机械回滚**（绝不等待 LLM 推理止血），配合 `resource_group` 串行与 JumpServer 待对账止血，确保零有效批准即零生产执行。
 
 4. **调用者身份由服务端强制绑定**
@@ -101,7 +102,7 @@ flowchart TB
 | 文档 | 模块范围 | 关键设计要点 |
 | --- | --- | --- |
 | [01 · GitLab Issue 所见即所得体验](modules/01-gitlab-issue-ux.md) | 人类交互面与状态呈现 | 5 标签封顶状态投影、双栏防幻觉发布确认卡、SOP 变更审查卡（含流程图 Diff 与回放报告）、旧卡/漂移作废与脱敏 |
-| [02 · Bot 入口与零改 DSH 运行时](modules/02-dsh-runtime-and-bot.md) | `bot/` 与 `dsh/ops.patch.yml` | 零业务状态机、评论/流水线/部署事件路由、长周期会话、原生专家子代理团、只读规则挂载、短期令牌与 Zstd 恢复 |
+| [02 · Bot 入口与零改 DSH 运行时](modules/02-dsh-runtime-and-bot.md) | `bot/` 与 `dsh/ops.patch.yml` | 零业务状态机、评论/流水线/部署事件路由、长周期会话、原生专家子代理团、鉴权规则视图、短期令牌与 Zstd 恢复 |
 | [03 · 交付与进化 MCP 工具集](modules/03-delivery-mcp-tools.md) | 5 个高内聚 MCP 工具契约 | `read_issue_context` / `find_lessons` / `propose_release`（事实锚定与爆炸半径扫描）/ `record_lesson` / `propose_sop_change` |
 | [04 · 宪政式持续交付与状态机治理](modules/04-protected-deployment.md) | `constitution/`、`policy/blocks/`、`sop/` 与 `.gitlab-ci.yml` | L0/L1/L2 宪政分层、SOP-to-CI 动态子流水线、五道防幻觉机械锁、灰度秒级熔断、JumpServer 对账、**状态机防膨胀决策矩阵** |
 | [05 · 双轨自进化与受保护门禁](modules/05-self-evolution-rsi.md) | 知识（`Lesson`/`skills/`）与流程（`sop/`）演进 | 验收触发复盘、无证据不入库、发 Issue 改 SOP 闭环、宪法图校验与历史回放门禁、SOP Shadow/灰度生效与防膨胀路由纪律 |

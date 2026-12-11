@@ -134,7 +134,7 @@ function constExpression(node: Expression, lookup: Lookup) {
 }
 
 // Unknown substitutions stay unknown. For workspace paths an opaque root can still have a known suffix.
-function textReader(lookup: Lookup, workspaceEntry?: string) {
+function textReader(lookup: Lookup, workspace = false) {
   const cache = new Map<Expression, string | undefined>();
   function read(arg: Argument | null | undefined): string | undefined {
     if (!arg || arg.type === 'SpreadElement') return;
@@ -155,12 +155,12 @@ function textReader(lookup: Lookup, workspaceEntry?: string) {
         value += part + node.quasis[index + 1].value.cooked;
       }
     }
-    if (workspaceEntry !== undefined) {
+    if (workspace) {
       if (node.type === 'Identifier') {
         const iterable = lookup(node)?.iterable;
         const array = iterable && constExpression(iterable, lookup);
-        value = array?.type === 'ArrayExpression' && array.elements.some((e) => read(e) === workspaceEntry)
-          ? workspaceEntry : '/{' + node.name + '}';
+        value = array?.type === 'ArrayExpression' && array.elements.length === 1
+          ? read(array.elements[0]) : '/{' + node.name + '}';
       } else if (node.type === 'CallExpression' && ['join', 'resolve'].includes(callName(node) ?? '')) {
         const parts = node.arguments.map(read);
         if (parts.every((p) => p !== undefined))
@@ -176,7 +176,7 @@ function textReader(lookup: Lookup, workspaceEntry?: string) {
   return read;
 }
 
-const infraTables = new Set(['inbox', 'sessions', 'proposals', 'lessons', 'lesson_search']);
+const infraTables = new Set(['inbox', 'proposals', 'lessons', 'lesson_search']);
 
 // Tokenize SQLite names, strings and comments so quoted prose cannot introduce a second CREATE.
 function createdTables(sql: string): string[] {
@@ -236,11 +236,13 @@ export function checkTsSource(file: string, source: string): string[] {
     if (value !== undefined) pattern(node, [value]);
     else if (expr.type === 'TemplateLiteral') pattern(node, expr.quasis.map((q) => q.value.cooked ?? q.value.raw));
   }
-  function sopPatch(node: Span, text: string) {
+  function forbiddenKey(node: Span, text: string) {
+    if (bot && ['BOT_WORKER_UID_BASE', 'BOT_WORKER_UID_COUNT', 'BOT_WORKER_GID', 'BOT_ALLOW_UNPRIVILEGED_DEV'].includes(text))
+      report(node, 'forbidden worker identity setting ' + text);
     if (bot && (text === 'sop_source' || text === 'sop_change_request')) report(node, 'forbidden SOP turn marker ' + text);
   }
   function literal(node: Span, text: string) {
-    sopPatch(node, text);
+    forbiddenKey(node, text);
     if (delivery && text.includes('repository/tree?recursive=true'))
       report(node, 'unbounded repository/tree?recursive=true traversal');
     if (bot) {
@@ -268,7 +270,7 @@ export function checkTsSource(file: string, source: string): string[] {
           (node.init?.type === 'ArrowFunctionExpression' || node.init?.type === 'FunctionExpression'))
         redactBody = node.init.body ?? undefined;
     },
-    Identifier(node) { sopPatch(node, node.name); },
+    Identifier(node) { forbiddenKey(node, node.name); },
     BinaryExpression(node) {
       if (node.operator === '+') {
         const value = read(node);
@@ -308,12 +310,8 @@ const disabledTools = [
   'tool-pwsh', 'tool-jobs', 'tool-workflow', 'workflow-ptc', 'ptc-runtime', 'schedule', 'tool-schedule',
   'goal', 'goal-round-driver', 'command-goal', 'tool-goal', 'tool-web', 'tool-ask-user', 'present',
   'action-cards', 'creation-recommendations', 'plugin-recommendations', 'office-kit', 'tool-document',
-  'skill-office', 'workspace-dependencies', 'tool-agent-team', 'agent-team', 'mcp-resources',
+  'skill-office', 'workspace-dependencies', 'tool-agent-team', 'agent-team', 'mcp-resources', 'tool-fs', 'tool-fs-search',
 ];
-const fsConfig = z.object({
-  read: z.literal(true), readImage: z.literal(false), write: z.literal(false),
-  edit: z.literal(false), applyPatch: z.literal(false),
-});
 const patchRows = z.array(z.object({
   id: z.string(), disabled: z.unknown().optional(), config: z.unknown().optional(),
 }));
@@ -333,10 +331,6 @@ export function checkDshPatch(file: string, content: string): string[] {
   }
   const todo = rows.data.findIndex((r) => r.id === 'tool-todo' && r.disabled === true);
   if (todo >= 0) issues.push(at(todo) + ' tool-todo must remain enabled');
-  const fs = rows.data.findIndex((r) => r.id === 'tool-fs' &&
-    (r.disabled === true || !fsConfig.safeParse(r.config).success));
-  if (fs >= 0 || !rows.data.some((r) => r.id === 'tool-fs'))
-    issues.push(at(fs) + ' tool-fs must be enabled with read=true, readImage/write/edit/applyPatch=false');
   return issues;
 }
 
@@ -346,11 +340,10 @@ export function checkWorkerRulesVisibility(runnerFile: string, runnerSource: str
   const lookup = lexicalBindings(parsed.program);
   const readCommand = textReader(lookup);
   const roots: Expression[] = [];
-  const instructions: Argument[] = [];
-  const exposures: { kind: 'link' | 'mount' | 'copy'; from: Argument; to: Argument }[] = [];
-  const readOnlyBinds = (args: Argument[]) => {
+  const exposures: { kind: 'link' | 'mount' | 'copy' | 'write'; from?: Argument; to: Argument }[] = [];
+  const bindMounts = (args: Argument[]) => {
     for (const [i, arg] of args.entries()) {
-      if (arg.type === 'Literal' && arg.value === '--ro-bind' && args[i + 1] && args[i + 2])
+      if (arg.type === 'Literal' && ['--ro-bind', '--bind'].includes(String(arg.value)) && args[i + 1] && args[i + 2])
         exposures.push({ kind: 'mount', from: args[i + 1], to: args[i + 2] });
     }
   };
@@ -360,10 +353,9 @@ export function checkWorkerRulesVisibility(runnerFile: string, runnerSource: str
       const [src, dest] = node.arguments;
       if ((name === 'symlink' || name === 'symlinkSync') && src && dest)
         exposures.push({ kind: 'link', from: src, to: dest });
-      if ((name === 'copyFile' || name === 'copyFileSync') && src && dest)
+      if (['copyFile', 'copyFileSync', 'cp', 'cpSync'].includes(name ?? '') && src && dest)
         exposures.push({ kind: 'copy', from: src, to: dest });
-      if ((name === 'writeFile' || name === 'writeFileSync') && src && dest &&
-          !(dest.type === 'Literal' && dest.value === '')) instructions.push(src);
+      if ((name === 'writeFile' || name === 'writeFileSync') && src) exposures.push({ kind: 'write', to: src });
       if (name === 'fork') {
         const options = node.arguments.at(-1);
         const obj = options && options.type !== 'SpreadElement' && constExpression(options, lookup);
@@ -378,33 +370,28 @@ export function checkWorkerRulesVisibility(runnerFile: string, runnerSource: str
         const command = readCommand(src);
         if (command && !['bwrap', 'bubblewrap'].includes(posix.basename(command))) return;
         const args = constExpression(dest, lookup);
-        if (args.type === 'ArrayExpression') readOnlyBinds(args.elements.filter((e) => e !== null));
+        if (args.type === 'ArrayExpression') bindMounts(args.elements.filter((e) => e !== null));
       }
     },
   }).visit(parsed.program);
-  function exposes(entry: string) {
-    const read = textReader(lookup, entry);
-    const worktrees = roots.length ? roots.map(read) : ['/{cwd}', '/{worktree}'];
-    const inWorktree = (path: string) => worktrees.some((root) => root && path.startsWith(posix.resolve('/', root) + '/')) ||
-      (!roots.length && /(?:^|\/)worktree\//.test(path));
-    if (entry === 'AGENTS.md' && instructions.some((arg) => {
-      const path = read(arg);
-      return path && path.endsWith('/AGENTS.md') && inWorktree(posix.resolve('/', path));
-    })) return true;
-    return exposures.some(({ kind, from, to }) => {
-      if (kind === 'copy' && entry !== 'AGENTS.md') return false;
-      const target = read(to), source = read(from);
-      if (!target || !source) return false;
-      const dest = posix.resolve('/', target);
-      // Relative symlink targets are interpreted from the directory containing the link.
-      const src = posix.resolve(kind === 'link' ? posix.dirname(dest) : '/', source);
-      return src !== dest && src.endsWith('/' + entry) && dest.endsWith('/' + entry) &&
-        inWorktree(dest) && (kind === 'mount' || !inWorktree(src));
-    });
+  const read = textReader(lookup, true);
+  const worktrees = roots.length ? roots.map(read) : ['/{cwd}', '/{worktree}'];
+  let instructions = false;
+  const issues = new Set<string>();
+  for (const { kind, from, to } of exposures) {
+    const target = read(to);
+    if (!target) continue;
+    const dest = posix.resolve('/', target);
+    const cwd = worktrees.find((root) => root && (dest === root || dest.startsWith(root + '/')));
+    if (!cwd) continue;
+    const source = read(from);
+    const src = source && posix.resolve(posix.dirname(dest), source);
+    if (kind === 'link' && dest === posix.join(cwd, 'AGENTS.md') && src?.endsWith('/dsh/AGENTS.md') &&
+        !src.startsWith(cwd + '/')) instructions = true;
+    else issues.add(runnerFile + ' unexpected worker rule exposure: ' + (posix.relative(cwd, dest) || '.'));
   }
-  const missing = ['constitution', 'sop', 'policy', 'skills', 'AGENTS.md'].filter((entry) =>
-    !exposes(entry) && !(entry === 'policy' && exposes('policy/blocks')));
-  return missing.length ? [runnerFile + ' worker worktree missing read-only rules: ' + missing.join(', ')] : [];
+  if (!instructions) issues.add(runnerFile + ' worker worktree missing dsh/AGENTS.md link');
+  return [...issues];
 }
 
 export function checkGitlabCi(file: string, content: string): string[] {

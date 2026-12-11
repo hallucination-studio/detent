@@ -1,10 +1,10 @@
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, mkdir, readFile, rm, symlink, unlink } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, readlink, rm, symlink, unlink } from 'node:fs/promises';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
 import { hasPersistedSession } from '../src/worker.js';
@@ -14,9 +14,6 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 const patch = fileURLToPath(new URL('../../dsh/ops.patch.yml', import.meta.url));
 const deliveryTool = 'mcp__delivery__read_issue_context';
 const allowed = new Set([
-  'read',
-  'glob',
-  'grep',
   'skill',
   'subagent',
   'subagent_fork',
@@ -57,7 +54,7 @@ describe('production DSH profile', () => {
   const mcpRequests: Array<{ method: string; authenticated: boolean }> = [];
   const modelRequests: string[][] = [];
   const requestedModels: string[] = [];
-  const completions: Array<{ model: string; authenticated: boolean }> = [];
+  const completions: Array<{ model: string; authenticated: boolean; effort: string; tokens: number }> = [];
   let root: string;
   const server = createServer(async (request, response) => {
     if (request.method !== 'POST') {
@@ -102,6 +99,8 @@ describe('production DSH profile', () => {
       if (request.url === '/gateway/v1/chat/completions') {
         completions.push({
           model: body.model,
+          effort: body.reasoning_effort,
+          tokens: body.max_completion_tokens ?? body.max_tokens,
           authenticated: request.headers.authorization === 'Bearer test-only',
         });
         modelRequests.push(body.tools.map((t: { function: { name: string } }) => t.function.name));
@@ -199,10 +198,6 @@ describe('production DSH profile', () => {
       patch,
       mcpUrl: url + '/mcp',
       timeoutMs: 15000,
-      users:
-        process.platform === 'darwin' && process.getuid?.() !== 0
-          ? { first: 200000, count: 2, gid: 200000 }
-          : undefined,
     };
     const worktree = join(root, 'issues/1-7/worktree');
     for (const model of ['deepseek-flash', 'deepseek-v4-pro']) {
@@ -218,10 +213,10 @@ describe('production DSH profile', () => {
       });
       await run({ actor, event: { message: 'Ready?' } }, token);
       expect(requestedModels.at(-1)).toBe(model);
-      for (const path of ['constitution/articles.yml', 'sop/blueprints/standard-cd.sop.yml',
-        'policy/blocks/catalog.yml', 'skills/release/SKILL.md', 'AGENTS.md']) {
-        expect((await readFile(join(worktree, path), 'utf8')).length).toBeGreaterThan(0);
-      }
+      expect(await readlink(join(worktree, 'AGENTS.md'))).toBe(join(dirname(patch), 'AGENTS.md'));
+      expect(await readFile(join(worktree, 'AGENTS.md'), 'utf8')).toContain('Issue 工作契约');
+      for (const path of ['constitution', 'sop', 'policy', 'skills'])
+        await expect(lstat(join(worktree, path))).rejects.toMatchObject({ code: 'ENOENT' });
       if (model === 'deepseek-flash') {
         await unlink(join(worktree, 'AGENTS.md'));
         await symlink(join(root, 'old-bundle/AGENTS.md'), join(worktree, 'AGENTS.md'));
@@ -233,26 +228,29 @@ describe('production DSH profile', () => {
       env: {
         PATH: process.env.PATH,
         provider: 'openai-compatible',
+        BOT_REASONING_EFFORT: 'low',
+        BOT_MAX_TOKENS: '1024',
+        BOT_THINKING_FORMAT: 'openai',
         model,
         DEEPSEEK_BASE_URL: url + '/gateway/v1',
         DEEPSEEK_API_KEY: 'test-only',
       },
     });
     expect(await run({ actor, event: { message: 'Ready?' } }, token)).toBe('OK');
-    expect(completions.at(-1)).toEqual({ model, authenticated: true });
+    expect(completions.at(-1)).toEqual({ model, authenticated: true, effort: 'low', tokens: 1024 });
   }, 40000);
 
-  it('excludes shell, file mutation, schedulers, workflow, web, UI, plugin and Office tools', () => {
+  it('excludes shell, host filesystem, schedulers, workflow, web, UI, plugin and Office tools', () => {
     expect(modelRequests.length).toBeGreaterThan(0);
     const forbidden =
-      /^(schedule_.*|bash|pwsh|write|edit|apply_patch|workflow|web_fetch|web_search|ask_user_question|.*mcp_resource.*|.*plugin.*|.*office.*|document_.*)$/;
+      /^(schedule_.*|bash|pwsh|read|glob|grep|write|edit|apply_patch|workflow|web_fetch|web_search|ask_user_question|.*mcp_resource.*|.*plugin.*|.*office.*|document_.*)$/;
     for (const names of modelRequests) {
-      expect(names).toEqual(expect.arrayContaining(['read', 'skill', 'subagent', 'todo_write', deliveryTool]));
+      expect(names).toEqual(expect.arrayContaining(['skill', 'subagent', 'todo_write', deliveryTool]));
       expect(names.filter((name) => forbidden.test(name))).toEqual([]);
     }
   });
 
-  it('advertises the exact file search, skills, planning, delegation and delivery tool set', () => {
+  it('advertises the exact skills, planning, delegation and delivery tool set', () => {
     expect(modelRequests.length).toBeGreaterThan(0);
     for (const names of modelRequests) expect([...names].sort()).toEqual([...allowed].sort());
   });

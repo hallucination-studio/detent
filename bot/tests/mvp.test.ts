@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -18,11 +18,8 @@ const proposal = {
   service: 'orders',
   target_env: 'dev' as const,
   git_sha: sha,
-  image_digest: digest,
   linked_issues: ['#301', '#306'],
-  pre_env_evidence: [],
   analysis_summary: '核对就绪探针',
-  checks: ['readiness'],
   rollback_plan: '恢复已锁定版本',
 };
 it('delivers #320, cites its verified retrospective in #321, and reviews both requests in #322', async () => {
@@ -120,8 +117,9 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
           });
         } else if (a.issueIid === 322) {
           const file = 'sop/services/orders.sop.yml';
-          const candidate = parse(await readFile(join(root, file), 'utf8'));
-          const base = parse(await readFile(join(root, candidate.extends), 'utf8'));
+          const { rules } = await call(t, 'read_issue_context', { include_rules: true });
+          const candidate = parse(rules[file]);
+          const base = parse(rules[candidate.extends]);
           const stages = structuredClone(base.stages);
           const canary = stages.find((s: { env: string }) => s.env === 'prod');
           canary.with.steps = [5, 30, 100];
@@ -363,6 +361,43 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     await rm(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+it('wakes on a described issue or human note and quietly accepts empty open/reopen events', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'detent-wakeups-'));
+  const f = new Fixture();
+  const messages: unknown[] = [];
+  const bot = createBot({ dataRoot: dir, root, projectIds: [1], repo: 1, turnKey: 'turn',
+    callbackKey: 'callback', webhookKey: 'hook' }, f.gl, async (job) => {
+    messages.push(job.event.message);
+    return 'OK';
+  });
+  try {
+    bot.http.listen(0, '127.0.0.1');
+    await once(bot.http, 'listening');
+    const endpoint = 'http://127.0.0.1:' + (bot.http.address() as AddressInfo).port + '/webhooks/gitlab';
+    let id = 0;
+    async function send(kind: string, iid: number, user: number, attributes: object) {
+      const response = await fetch(endpoint, { method: 'POST',
+        headers: { 'x-gitlab-token': 'hook', 'x-gitlab-event-uuid': 'event-' + ++id, 'content-type': 'application/json' },
+        body: JSON.stringify({ object_kind: kind, project: { id: 1 }, user: { id: user },
+          issue: { iid }, object_attributes: { iid, ...attributes } }),
+      });
+      expect(response.status).toBe(202);
+      await bot.queue.idle();
+    }
+    for (const action of ['open', 'reopen']) await send('issue', 321, 2, { action, description: '' });
+    expect(messages).toEqual([]);
+    expect(f.requests.some((r) => r.endsWith('/award_emoji'))).toBe(false);
+    const note = f.note(321, 2, '发到 dev');
+    await send('note', 321, 2, { id: note.id, action: 'create', noteable_type: 'Issue', note: note.body });
+    await send('issue', 320, 1, { action: 'open', description: '带上 #301 和 #306' });
+    expect(messages).toEqual([note.body, '带上 #301 和 #306']);
+    expect(f.requests.filter((r) => r.endsWith('/award_emoji'))).toHaveLength(2);
+  } finally {
+    await bot.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('deduplicates rollback alerts and still accepts the terminal verification for that execution', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'detent-rollback-alert-'));

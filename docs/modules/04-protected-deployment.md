@@ -17,6 +17,8 @@
 - **条款 3（实证链不可跳过）**：任意 `prod` 变更必须绑定受保护主干 `commit_sha`、对应构建产物 `image_digest`、CAS 线上基线锁 `expected_prod_base_sha` 以及未过期的 Staging 绿灯实证。
 - **条款 4（串行与可回滚必选）**：任意 `prod` 变更阶段必须绑定目标级 `resource_group` 串行锁、发前待对账机制以及确定可执行的 `rollback` 锚点。
 
+dev、staging 与 prod 均通过 `propose_release` 冻结确认卡。服务端从 GitLab 取得 `image_digest` 与前置实证，从目标策略取得完整 `checks`。显式提供的摘要、实证链接与检查项均须核实。原单 `approve <manifest_sha256>` 触发受保护流水线。dev 和 staging 的 `min_approvals` 为零。prod 独立核验 Staging 绿灯、审批角色与 CAS 基线。
+
 EE 使用受保护环境 `orders/prod`，CE 将受保护默认分支的写入与合并限于 Maintainer 及以上角色并关闭强推，生产手动作业由受保护 Runner 执行并按 `policy/approvers.yml` 核验独立审批人。
 
 ### 2. L1 · 认证执行积木与极薄编译器（`policy/blocks/` + 根 `.gitlab-ci.yml` · 仅人维护）

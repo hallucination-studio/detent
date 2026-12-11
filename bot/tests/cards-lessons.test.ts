@@ -1,8 +1,11 @@
 import { DatabaseSync } from 'node:sqlite';
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { readBaselineSha, readReleaseFacts } from '../../policy/gitlab-facts.js';
+import { loadPolicy } from '../../policy/release.js';
+import { stringify } from 'yaml';
 import { GitLab } from '../src/gitlab.js';
 import { DeliveryTools } from '../src/tools/index.js';
 import { Lessons } from '../src/lessons.js';
@@ -196,6 +199,111 @@ it('reads a UTF-8 trace tail across chunks and cancels an oversized stream', asy
   expect(await gl.text('/projects/1/jobs/1/trace')).toBe('[redacted]\nfailure at probe');
   expect(await gl.text('/projects/1/jobs/2/trace')).toBe('[trace truncated]');
   expect(cancel).toHaveBeenCalledOnce();
+});
+
+it('anchors optional proposal fields to protected evidence and fixed policy checks', async () => {
+  const db = new DatabaseSync(':memory:');
+  const f = new Fixture();
+  const tools = new DeliveryTools(db, f.gl, root, 1);
+  try {
+    const { image_digest, pre_env_evidence, checks, ...slim } = release;
+    const first = await tools.call(alice, 'propose_release', slim);
+    const fixed = loadPolicy(root).environments.services.orders.targets.dev.checks;
+    expect(JSON.parse(tools.active(alice)!.manifest)).toMatchObject({ image_digest: digest, checks: fixed });
+    const full = await tools.call(alice, 'propose_release', { ...release, checks: fixed, pre_env_evidence: [url + '/-/jobs/7'] });
+    expect(full).toMatchObject({ manifest_sha256: first.manifest_sha256, status: 'already_exists' });
+    for (const [extra, reason] of [
+      [{ image_digest: 'sha256:' + '0'.repeat(64) }, 'build_mismatch'],
+      [{ pre_env_evidence: [url + '/-/jobs/999'] }, 'unverified staging evidence'],
+      [{ checks: ['unverified'] }, 'unverified release check'],
+    ] as const)
+      await expect(tools.call(alice, 'propose_release', { ...slim, ...extra })).rejects.toThrow(reason);
+    expect(tools.active(alice)?.hash).toBe(first.manifest_sha256);
+  } finally {
+    db.close();
+  }
+});
+
+it('serves policy and optional declarative YAML, reading shared linked commit evidence once', async () => {
+  const db = new DatabaseSync(':memory:');
+  const f = new Fixture();
+  const tools = new DeliveryTools(db, f.gl, root, 1);
+  try {
+    const context = await tools.call(alice, 'read_issue_context', {});
+    const policy = loadPolicy(root);
+    const paths = ['constitution/articles.yml', 'policy/approvers.yml', 'policy/blocks/catalog.yml',
+      'policy/environments.yml', 'sop/blueprints/break-glass-hotfix.sop.yml', 'sop/blueprints/high-risk-cd.sop.yml',
+      'sop/blueprints/standard-cd.sop.yml', 'sop/services/orders.sop.yml'];
+    expect(context.service_context.policy_context).toEqual({
+      ...policy.environments.services.orders,
+      approvers: { roles: policy.approvers.roles, environments: policy.approvers.environments },
+      available_rule_paths: paths,
+    });
+    expect(context).not.toHaveProperty('rules');
+    const mrs = context.linked_items.filter((x: { kind: string }) => x.kind === 'mr');
+    expect(mrs).toHaveLength(2);
+    for (const mr of mrs)
+      expect(mr).toMatchObject({ image_digest: digest, build_url: url + '/-/jobs/7', staging_url: url + '/-/jobs/8' });
+    expect(context.pre_env_evidence).toEqual([expect.objectContaining({ job_id: 8 })]);
+    for (const path of ['pipelines', 'pipelines/12/jobs', 'jobs/7/artifacts/detent/build.json',
+      'jobs/8/artifacts/detent/staging.json', 'repository/branches/main', 'repository/merge_base', 'freeze_periods'])
+      expect(f.requests.filter((r) => r === 'GET /projects/1/' + path)).toHaveLength(1);
+    const expanded = await tools.call(alice, 'read_issue_context', { include_rules: true });
+    expect(expanded.rules).toEqual(Object.fromEntries(paths.map((path) => [path, readFileSync(join(root, path), 'utf8')])));
+  } finally {
+    db.close();
+  }
+});
+
+it('confines rule discovery without a service, including symlinked files and directories', async () => {
+  const db = new DatabaseSync(':memory:');
+  const dir = mkdtempSync(join(tmpdir(), 'detent-rules-'));
+  try {
+    cpSync(join(root, 'policy'), join(dir, 'policy'), { recursive: true });
+    const config = loadPolicy(dir).environments;
+    config.services.billing = structuredClone(config.services.orders);
+    writeFileSync(join(dir, 'policy/environments.yml'), stringify(config));
+    mkdirSync(join(dir, 'sop/services'), { recursive: true });
+    symlinkSync(join(root, 'sop/blueprints'), join(dir, 'sop/blueprints'));
+    symlinkSync(join(root, 'sop/services/orders.sop.yml'), join(dir, 'sop/services/link.sop.yml'));
+    writeFileSync(join(dir, 'sop/services/sample.sop.yml'), 'service: sample');
+    writeFileSync(join(dir, 'sop/services/extra.ts'), 'source');
+    const tools = new DeliveryTools(db, new Fixture().gl, dir, 1);
+    const context = await tools.call({ ...alice, issueIid: 321 }, 'read_issue_context', { include_rules: true });
+    expect(context.service_context.available_rule_paths).toEqual([
+      'policy/approvers.yml', 'policy/blocks/catalog.yml', 'policy/environments.yml', 'sop/services/sample.sop.yml',
+    ]);
+    expect(Object.keys(context.rules)).toEqual(context.service_context.available_rule_paths);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(['unprotected', 'unmerged', 'missing_build'])('reports unknown evidence for %s linked commits', async (failure) => {
+  const f = new Fixture();
+  const db = new DatabaseSync(':memory:');
+  const gl = new GitLab(f.gl.base, 'fixture', 99, 'fixture', async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (failure === 'unprotected' && path.endsWith('/branches/main'))
+      return Response.json({ protected: false, commit: { id: sha } });
+    if (failure === 'unmerged' && path.endsWith('/merge_base')) return Response.json({ id: 'd'.repeat(40) });
+    if (failure === 'missing_build' && path.endsWith('/pipelines')) return Response.json([]);
+    return f.transport(url, init);
+  });
+  try {
+    const tools = new DeliveryTools(db, gl, root, 1);
+    const context = await tools.call(alice, 'read_issue_context', {});
+    expect(context.pre_env_evidence).toEqual([]);
+    const mrs = context.linked_items.filter((item: { kind: string }) => item.kind === 'mr');
+    expect(mrs).toHaveLength(2);
+    for (const mr of mrs) {
+      expect(mr.evidence_status).toBe('unknown');
+      expect(mr).not.toHaveProperty('build_url');
+    }
+  } finally {
+    db.close();
+  }
 });
 
 it('reports an empty default branch without reading a branch or commit', async () => {

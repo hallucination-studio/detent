@@ -1,7 +1,8 @@
-import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
+import { DeepSeekHarness, type DeepSeekHarnessOptions } from '@deepseek-ai/dsh-sdk-client';
 import { lstat, readdir } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { z } from 'zod';
 import type { Job } from './auth.js';
 
 export interface WorkerJob {
@@ -55,11 +56,23 @@ export async function runIssue(input: WorkerJob) {
     'DEEPSEEK_BASE_URL',
     'model',
     'BOT_SKILLS_DIR',
+    'BOT_REASONING_EFFORT',
+    'BOT_MAX_TOKENS',
+    'BOT_THINKING_FORMAT',
     'BOT_MCP_URL',
     'BOT_TURN_TOKEN',
   ]) {
     if (process.env[key]) env[key] = process.env[key];
   }
+  const reasoningEffort = env.BOT_REASONING_EFFORT
+    ? z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'], {
+        error: 'invalid BOT_REASONING_EFFORT',
+      }).parse(env.BOT_REASONING_EFFORT) as DeepSeekHarnessOptions['reasoningEffort']
+    : undefined;
+  const maxTokens = env.BOT_MAX_TOKENS
+    ? z.int({ error: 'BOT_MAX_TOKENS must be a positive integer' })
+        .positive('BOT_MAX_TOKENS must be a positive integer').parse(Number(env.BOT_MAX_TOKENS))
+    : undefined;
   const patches = [patch];
   if (process.env.provider === 'openai-compatible') {
     if (!env.model || !env.DEEPSEEK_BASE_URL || !env.DEEPSEEK_API_KEY)
@@ -70,6 +83,8 @@ export async function runIssue(input: WorkerJob) {
     profile: 'sdk',
     provider: process.env.provider,
     model: process.env.model,
+    reasoningEffort,
+    maxTokens,
     patches,
     cwd,
     processCwd: cwd,

@@ -43,31 +43,23 @@ export async function readBaselineSha(
   return await installedSha(targetEnv) ?? sha.parse(fallbackSha);
 }
 
-export async function readReleaseFacts(
+export async function readCommitEvidence(
   gl: GitLabRead,
-  request: ReleaseRequest,
-  gitlabFreeze = false,
-): Promise<ReleaseFacts> {
-  const prefix = '/projects/' + request.projectId;
-  const project = await gl.api<{ default_branch: string }>(prefix);
-  const ref = project.default_branch;
-  const branch = await gl.api<{ protected: boolean; commit: { id: string } }>(
-    prefix + '/repository/branches/' + segment(ref),
-  );
-  if (branch.protected !== true) throw Error('unprotected_default_branch');
-  const baseQuery = new URLSearchParams();
-  baseQuery.append('refs[]', request.git_sha);
-  baseQuery.append('refs[]', sha.parse(branch.commit.id));
-  const base = await gl.api<{ id: string }>(prefix + '/repository/merge_base?' + baseQuery);
-  if (base.id !== request.git_sha) throw Error('commit_outside_default_branch');
+  projectId: number,
+  ref: string,
+  service: string,
+  gitSha: string,
+  needStaging: boolean,
+): Promise<{ build: Evidence | null; staging: Evidence | null }> {
+  const prefix = '/projects/' + projectId;
   const pipelines = await gl.list<{ id: number; sha: string; ref: string; source: string }>(
-    prefix + '/pipelines?sha=' + request.git_sha + '&ref=' + segment(ref),
+    prefix + '/pipelines?sha=' + gitSha + '&ref=' + segment(ref),
   );
   let build: Evidence | null = null;
   let staging: Evidence | null = null;
   for (const pipeline of pipelines) {
     if (
-      pipeline.sha !== request.git_sha ||
+      pipeline.sha !== gitSha ||
       pipeline.ref !== ref ||
       !['push', 'web', 'api', 'pipeline', 'parent_pipeline', 'schedule'].includes(pipeline.source)
     )
@@ -79,7 +71,7 @@ export async function readReleaseFacts(
       if (
         job.status !== 'success' ||
         job.ref !== ref ||
-        job.commit.id !== request.git_sha ||
+        job.commit.id !== gitSha ||
         job.pipeline.id !== pipeline.id ||
         !job.finished_at
       )
@@ -89,7 +81,7 @@ export async function readReleaseFacts(
       if (!kind) continue;
       const raw = await gl.api(prefix + '/jobs/' + job.id + '/artifacts/detent/' + kind + '.json');
       const proof = attestation.parse(raw);
-      if (proof.service !== request.service || proof.git_sha !== request.git_sha) continue;
+      if (proof.service !== service || proof.git_sha !== gitSha) continue;
       if (kind === 'staging') {
         const smoke = z.object({ green: z.literal(true), environment: z.literal('staging') }).parse(raw);
         if (!smoke.green) continue;
@@ -105,8 +97,31 @@ export async function readReleaseFacts(
       if (kind === 'build' && !build) build = item;
       if (kind === 'staging' && !staging) staging = item;
     }
-    if (build && (staging || request.target_env !== 'prod')) break;
+    if (build && (staging || !needStaging)) break;
   }
+  return { build, staging };
+}
+
+export async function readReleaseFacts(
+  gl: GitLabRead,
+  request: Omit<ReleaseRequest, 'image_digest'> & { image_digest?: string },
+  gitlabFreeze = false,
+): Promise<ReleaseFacts> {
+  const prefix = '/projects/' + request.projectId;
+  const project = await gl.api<{ default_branch: string }>(prefix);
+  const ref = project.default_branch;
+  const branch = await gl.api<{ protected: boolean; commit: { id: string } }>(
+    prefix + '/repository/branches/' + segment(ref),
+  );
+  if (branch.protected !== true) throw Error('unprotected_default_branch');
+  const baseQuery = new URLSearchParams();
+  baseQuery.append('refs[]', request.git_sha);
+  baseQuery.append('refs[]', sha.parse(branch.commit.id));
+  const base = await gl.api<{ id: string }>(prefix + '/repository/merge_base?' + baseQuery);
+  if (base.id !== request.git_sha) throw Error('commit_outside_default_branch');
+  const { build, staging } = await readCommitEvidence(
+    gl, request.projectId, ref, request.service, request.git_sha, request.target_env === 'prod',
+  );
   if (!build) throw Error('missing_build');
   const installedSha = await readBaselineSha(
     gl, request.projectId, ref, request.service, request.target_env, request.git_sha,

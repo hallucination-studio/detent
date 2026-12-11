@@ -14,12 +14,12 @@
     {
       "path": "bot/src/**/*.ts",
       "merge_system_rule": true,
-      "rule": "Bot 只承担入口与 MCP 服务，模型调用、会话与子代理交给原版 DSH SDK。SQLite 仅存 inbox、sessions、proposals、lessons、lesson_search，业务状态机留在交付平面，顶层互斥标签限五个。人类回合和系统回调依据已验签 BOT_TURN_TOKEN 的 speakerId 与实时 GitLab 权限裁决，校验异常时拒绝。检查自然语言关键词路由、按 eventKind 锁死 propose_sop_change、向 context.ts 注入单份 SOP YAML 的分支。每单 Worker 均可只读访问 constitution/、sop/、policy/blocks/、skills/ 和反剧本领域 AGENTS.md。入口与 Worker 隔离生产凭据，解除对 sandbox-exec 和宿主绝对路径的依赖。流水线失败唤醒和上下文读取提供有界、脱敏的失败作业日志。外部写入使用确定性幂等键，record_lesson 须核实客观证据并按 (projectId, issueIid, executionId) 去重。发布确认卡、SOP 流程图 Diff、回放与验收证据在原 Issue 脱敏呈现。"
+      "rule": "Bot 只承担入口与 MCP 服务，模型调用、会话与子代理交给原版 DSH SDK。SQLite 仅存 inbox、proposals、lessons、lesson_search，业务状态机留在交付平面，顶层互斥标签限五个。人类回合和系统回调依据已验签 BOT_TURN_TOKEN 的 speakerId 与实时 GitLab 权限裁决，校验异常时拒绝。检查自然语言关键词路由、按 eventKind 锁死 propose_sop_change、向 context.ts 注入单份 SOP YAML 的分支。Bot 和 Worker 以非特权账号运行。工作目录只链接 dsh/AGENTS.md，read_issue_context 的 include_rules 仅返回白名单声明式 YAML。空正文打开或重开不唤醒，同单连续排队的同人普通评论合并，保留最新身份绑定。入口与 Worker 隔离生产凭据。流水线失败唤醒和上下文读取提供有界、脱敏的失败作业日志。外部写入使用确定性幂等键，record_lesson 须核实客观证据并按 (projectId, issueIid, executionId) 去重。发布确认卡、SOP 流程图 Diff、回放与验收证据在原 Issue 脱敏呈现。"
     },
     {
       "path": "dsh/**/*.yml",
       "merge_system_rule": true,
-      "rule": "运行时通过只读补丁配置原版 DSH。显式关闭插件安装、Cordis 自省、OTel 外发、本地 Shell 与文件写入、宿主 schedule/goal 循环、tool-web、阻塞式 tool-ask-user、桌面与 Office 噪音套件，以及未注册资源的 mcp-resources。tool-fs 仅允许读文本，保留原生子代理、会话内规划 tool-todo 和携带 BOT_TURN_TOKEN 的 delivery MCP。"
+      "rule": "运行时通过只读补丁配置原版 DSH。显式关闭插件安装、Cordis 自省、OTel 外发、本地 Shell 与文件写入、宿主 schedule/goal 循环、tool-web、阻塞式 tool-ask-user、桌面与 Office 噪音套件，以及未注册资源的 mcp-resources。关闭 tool-fs 与 tool-fs-search，领域技能经只读 skill-filesystem 提供。BOT_REASONING_EFFORT、BOT_MAX_TOKENS 传入原生 Harness，BOT_THINKING_FORMAT 配置兼容网关。保留原生子代理、会话内规划 tool-todo 和携带 BOT_TURN_TOKEN 的 delivery MCP。"
     },
     {
       "path": "constitution/**",
@@ -29,7 +29,7 @@
     {
       "path": "policy/**/*.ts",
       "merge_system_rule": true,
-      "rule": "L1 受保护交付、门禁和对账平面独占生产执行凭据。发生产前独立复核确认卡 manifest_sha256、批准者真实身份及跨角色要求、GitLab 实证链与 CAS 现网基线。新服务可在缺少 prod 部署历史时启动 dev/staging。compileSop 按目标环境编译，prod 复验签名实证，避免经 JumpServer 重发 dev/staging。PENDING_RECONCILE 必须先对账，发前占位，超时止血，探针越线由机器秒级回滚。候选 MR 按知识与流程分轨校验全部变更路径，仅允许对应的 skills/**/*.md 或 sop/**/*.sop.yml。Git 变更路径走有界 Compare/Diff API，超时或截断时拒绝，常规路径禁用无界 repository/tree?recursive=true 全仓遍历。verifySkill 拦截步骤化操作剧本、Shell 执行命令和敏感信息，同时放行普通编号约束与声明式 YAML 示例。"
+      "rule": "L1 受保护交付、门禁和对账平面独占生产执行凭据。propose_release 从保护实证与策略锚定摘要、证据和检查项，显式值须核实。dev、staging、prod 均以原单 approve <manifest_sha256> 确认启动，前两者角色审批数为零。发生产前独立复核确认卡 manifest_sha256、批准者真实身份及跨角色要求、GitLab 实证链与 CAS 现网基线。新服务可在缺少 prod 部署历史时启动 dev/staging。compileSop 按目标环境编译，prod 复验签名实证，避免经 JumpServer 重发 dev/staging。PENDING_RECONCILE 必须先对账，发前占位，超时止血，探针越线由机器秒级回滚。候选 MR 按知识与流程分轨校验全部变更路径，仅允许对应的 skills/**/*.md 或 sop/**/*.sop.yml。Git 变更路径走有界 Compare/Diff API，超时或截断时拒绝，常规路径禁用无界 repository/tree?recursive=true 全仓遍历。verifySkill 拦截步骤化操作剧本、Shell 执行命令和敏感信息，同时放行普通编号约束与声明式 YAML 示例。"
     },
     {
       "path": ".gitlab-ci.yml",

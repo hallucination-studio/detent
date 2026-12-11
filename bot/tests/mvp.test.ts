@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { AddressInfo } from 'node:net';
@@ -18,11 +18,8 @@ const proposal = {
   service: 'orders',
   target_env: 'dev' as const,
   git_sha: sha,
-  image_digest: digest,
   linked_issues: ['#301', '#306'],
-  pre_env_evidence: [],
   analysis_summary: '核对就绪探针',
-  checks: ['readiness'],
   rollback_plan: '恢复已锁定版本',
 };
 it('delivers #320, cites its verified retrospective in #321, and reviews both requests in #322', async () => {
@@ -32,6 +29,7 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
   const errors: string[] = [];
   const audit: ToolAudit[] = [];
   let origin = '';
+  let clarificationReply: string | undefined;
   async function call(token: string, name: string, args: object) {
     const response = await fetch(origin + '/mcp', {
       method: 'POST',
@@ -69,6 +67,12 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     async (job, t) => {
       try {
         const a = job.actor;
+        if (a.eventKind === 'pipeline_event') {
+          (seen.wakeups ??= []).push([a.issueIid, job.event.status]);
+          seen.failedJobs = job.event.failed_jobs;
+          return '已检查流水线。';
+        }
+        if (a.issueIid === 323 && clarificationReply) return clarificationReply;
         if (a.eventKind === 'verification_result') {
           seen.callbacks = (seen.callbacks ?? 0) + 1;
           const lesson = {
@@ -79,6 +83,10 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
             conclusion: '连接池预热后探针稳定',
             applicability: '同一连接池配置',
             evidence_urls: job.event.evidence_urls,
+            skill_proposal: {
+              target_path: 'skills/orders/SKILL.md', title: '连接池预热', rationale: '探针验证',
+              content: '---\nname: orders\ndescription: 预热约束\n---\n连接池预热后验证探针。',
+            },
           };
           await expect(call(t, 'record_lesson', { ...lesson, evidence_urls: [] })).rejects.toThrow();
           await expect(
@@ -109,8 +117,9 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
           });
         } else if (a.issueIid === 322) {
           const file = 'sop/services/orders.sop.yml';
-          const candidate = parse(await readFile(join(root, file), 'utf8'));
-          const base = parse(await readFile(join(root, candidate.extends), 'utf8'));
+          const { rules } = await call(t, 'read_issue_context', { include_rules: true });
+          const candidate = parse(rules[file]);
+          const base = parse(rules[candidate.extends]);
           const stages = structuredClone(base.stages);
           const canary = stages.find((s: { env: string }) => s.env === 'prod');
           canary.with.steps = [5, 30, 100];
@@ -119,7 +128,7 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
           ];
           const input = {
             target_sop_path: file,
-            rationale: '晚高峰冻结，灰度调整至 5%、30%、100%',
+            rationale: '晚高峰冻结，灰度调整至 5%、30%、100%。'.repeat(16) + '\n仅对本服务生效。',
             rollout_mode: 'scoped',
           };
           await expect(
@@ -140,11 +149,17 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
             ...input,
             yaml_content: stringify({ ...candidate, stages: unknown }),
           });
-          expect(fixture.proposals).toHaveLength(0);
-          seen.change = await call(t, 'propose_sop_change', {
+          expect(fixture.proposals.filter((mr) => mr.source_branch.startsWith('detent/sop-'))).toHaveLength(0);
+          const first = { ...input, yaml_content: stringify({ ...candidate, stages }) };
+          seen.change = await call(t, 'propose_sop_change', first);
+          canary.with.steps = [5, 35, 100];
+          seen.replacement = await call(t, 'propose_sop_change', {
             ...input,
             yaml_content: stringify({ ...candidate, stages }),
           });
+          const previous = fixture.proposals.find((mr) => mr.web_url === seen.change.sop_mr_url)!;
+          fixture.files.delete(previous.source_branch);
+          seen.historical = await call(t, 'propose_sop_change', first);
         }
         return '本轮实证已记录。';
       } catch (e) {
@@ -159,6 +174,14 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
       headers: { 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body),
     });
+  let eventId = 0;
+  async function webhook(payload: object) {
+    const res = await post('/webhooks/gitlab', { project: { id: 1 }, ...payload }, {
+      'x-gitlab-token': 'webhook', 'x-gitlab-event-uuid': 'hook-' + ++eventId,
+    });
+    expect(res.status).toBe(202);
+    await bot.queue.idle();
+  }
   const note = async (iid: number, author: number, body: string) => {
     const n = fixture.note(iid, author, body);
     const payload = {
@@ -186,13 +209,28 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     expect((await fetch(origin + '/healthz')).status).toBe(200);
     expect((await post('/webhooks/gitlab', {}, {})).status).toBe(403);
     expect((await post('/mcp', {}, {})).status).toBe(403);
+    await note(323, 1, '需要补充哪些信息？');
+    expect(fixture.labels.get(323)).toEqual(['bot::waiting-approval']);
+    const decision = JSON.stringify({ question: '哪个环境？', options: ['dev', 'staging'] });
+    for (const reply of [decision, '```json\n' + decision + '\n```']) {
+      clarificationReply = reply;
+      await note(323, 1, '请列出选项');
+    }
+    expect(fixture.notes.get(323)?.filter((n) => n.body.includes('1. dev\n2. staging'))).toHaveLength(2);
     await note(320, 1, '把 orders 发到 dev，带上 #301 和 #306');
     expect(seen.context.issue.url).toBe(url + '/-/issues/320');
+    expect(seen.context.service_context.protected_default_head).toEqual({ ref: 'main', sha });
     expect(
       seen.context.linked_items
         .filter((x: { kind: string }) => x.kind === 'mr')
-        .map((x: { image_digest: string }) => x.image_digest),
-    ).toEqual([digest, digest]);
+        .map((x: { image_digest: string; included_in_default_head: boolean }) => [
+          x.image_digest,
+          x.included_in_default_head,
+        ]),
+    ).toEqual([
+      [digest, true],
+      [digest, true],
+    ]);
     expect(seen.duplicate.status).toBe('already_exists');
     const card = bot.tools.active({ projectId: 1, issueIid: 320 })!;
     const manifest = JSON.parse(card.manifest) as Manifest;
@@ -209,6 +247,25 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
       manifest_sha256: card.hash,
       target_env: 'dev',
     });
+    const noteCount = fixture.notes.get(320)!.length;
+    for (const status of ['created', 'pending', 'running', 'waiting_for_resource', 'preparing', 'scheduled', 'skipped', 'success']) {
+      await webhook({ object_kind: 'pipeline', object_attributes: { id: 100, status } });
+      await webhook({ object_kind: 'build', pipeline_id: 100, build_status: status });
+      await webhook({ object_kind: 'deployment', pipeline_id: 100, status });
+    }
+    expect(seen.wakeups).toBeUndefined();
+    expect(fixture.notes.get(320)).toHaveLength(noteCount);
+    await webhook({ object_kind: 'pipeline', object_attributes: { id: 100, status: 'failed' } });
+    expect(seen.wakeups).toEqual([[320, 'failed']]);
+    expect(seen.failedJobs).toHaveLength(5);
+    expect(seen.failedJobs[0].log_tail).toMatch(/failed \[redacted\] \[host-path\]$/);
+    fixture.closesIssues = [301, 306, 307];
+    fixture.closedIssues.add(301);
+    fixture.labels.set(301, ['bot::deploying']);
+    fixture.labels.set(307, ['bot::working']);
+    await webhook({ object_kind: 'build', pipeline_id: 12, build_status: 'manual' });
+    expect(seen.wakeups).toEqual([[320, 'failed'], [307, 'manual']]);
+    fixture.closesIssues = [];
     const callback = await runApprovedDev(fixture, dir, origin);
     expect(callback.status).toBe('SUCCEEDED');
     expect(fixture.notes.get(320)?.some((n) => n.body.includes('实测版本') && n.body.includes(sha))).toBe(
@@ -226,6 +283,11 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     expect(errors).toEqual([]);
     expect(seen.callbacks).toBe(1);
     expect(seen.repeat.status).toBe('already_recorded');
+    expect(fixture.labels.get(320)).toEqual(['bot::done']);
+    const skill = fixture.proposals[0];
+    expect(fixture.pipelines.slice(1)).toEqual([expect.objectContaining({
+      ref: 'main', inputs: { purpose: 'skills', mr_iid: String(skill.iid), head_sha: skill.sha },
+    })]);
     expect(fixture.notes.get(320)?.filter((n) => n.body.startsWith('### 验收复盘'))).toHaveLength(1);
     await note(321, 2, '再发一次');
     expect(seen.recall[0].lesson_id).toBe(seen.lesson.lesson_id);
@@ -240,15 +302,40 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
       eventKind: 'issue_comment',
     };
     expect((await call(signTurn(outsider, 'turn'), 'find_lessons', { speakerId: 2 })).lessons).toEqual([]);
-    fixture.baseline = 'f'.repeat(40);
-    await bot.tools.refreshAll(1);
+    fixture.deployments.set('orders/prod', 'f'.repeat(40));
+    await webhook({ object_kind: 'deployment', status: 'running', pipeline_id: 100 });
+    expect(seen.wakeups).toEqual([[320, 'failed'], [307, 'manual']]);
     expect(fixture.notes.get(321)?.some((n) => n.body.startsWith('**已作废 · drifted'))).toBe(true);
     await note(322, 2, '调整流程。新增晚高峰冻结窗，灰度改为 5、30、100，移除生产审批。');
     expect(seen.denial.reason).toBe('constitution_violation');
     expect(seen.denial.violated_articles).toContain(1);
     expect(seen.missing.missing_blocks).toEqual(['block/chaos_inject']);
     expect(seen.change.status).toBe('mr_created');
-    expect(fixture.proposals[0].description).toContain('/issues/322');
+    const [, older, newer] = fixture.proposals;
+    expect([skill.state, older.state, newer.state]).toEqual(['opened', 'closed', 'opened']);
+    expect(older.description).toContain('/issues/322');
+    expect(Array.from(older.title)).toHaveLength(255);
+    expect(older.description).toContain('\n仅对本服务生效。');
+    expect(seen.historical).toMatchObject({ status: 'already_exists', sop_mr_url: older.web_url });
+    expect(seen.historical.pipeline_url).toBeUndefined();
+    expect(fixture.pipelines.slice(2).map((p) => [p.ref, p.inputs, p.web_url])).toEqual(
+      [older, newer].map((mr, i) => ['main', {
+        purpose: 'sop', mr_iid: String(mr.iid), head_sha: mr.sha,
+      }, [seen.change.pipeline_url, seen.replacement.pipeline_url][i]]),
+    );
+    const attrs = {
+      ...newer, last_commit: { id: newer.sha },
+    };
+    const turns = bot.queue.db.prepare('SELECT count(*) AS count FROM inbox').get();
+    await webhook({ object_kind: 'merge_request', object_attributes: {
+      ...older, state: 'opened', action: 'open', last_commit: { id: older.sha },
+    } });
+    for (const action of ['open', 'update', 'reopen'])
+      await webhook({ object_kind: 'merge_request', object_attributes: { ...attrs, action } });
+    for (const change of [{ action: 'close' }, { target_branch: 'dev' }, { source_branch: 'topic' }])
+      await webhook({ object_kind: 'merge_request', object_attributes: { ...attrs, action: 'update', ...change } });
+    expect(fixture.pipelines.slice(4).map((p) => p.inputs)).toEqual(Array(3).fill(fixture.pipelines[3].inputs));
+    expect(bot.queue.db.prepare('SELECT count(*) AS count FROM inbox').get()).toEqual(turns);
     expect(
       fixture.notes
         .get(322)
@@ -274,6 +361,43 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     await rm(dir, { recursive: true, force: true });
   }
 }, 30_000);
+
+it('wakes on a described issue or human note and quietly accepts empty open/reopen events', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'detent-wakeups-'));
+  const f = new Fixture();
+  const messages: unknown[] = [];
+  const bot = createBot({ dataRoot: dir, root, projectIds: [1], repo: 1, turnKey: 'turn',
+    callbackKey: 'callback', webhookKey: 'hook' }, f.gl, async (job) => {
+    messages.push(job.event.message);
+    return 'OK';
+  });
+  try {
+    bot.http.listen(0, '127.0.0.1');
+    await once(bot.http, 'listening');
+    const endpoint = 'http://127.0.0.1:' + (bot.http.address() as AddressInfo).port + '/webhooks/gitlab';
+    let id = 0;
+    async function send(kind: string, iid: number, user: number, attributes: object) {
+      const response = await fetch(endpoint, { method: 'POST',
+        headers: { 'x-gitlab-token': 'hook', 'x-gitlab-event-uuid': 'event-' + ++id, 'content-type': 'application/json' },
+        body: JSON.stringify({ object_kind: kind, project: { id: 1 }, user: { id: user },
+          issue: { iid }, object_attributes: { iid, ...attributes } }),
+      });
+      expect(response.status).toBe(202);
+      await bot.queue.idle();
+    }
+    for (const action of ['open', 'reopen']) await send('issue', 321, 2, { action, description: '' });
+    expect(messages).toEqual([]);
+    expect(f.requests.some((r) => r.endsWith('/award_emoji'))).toBe(false);
+    const note = f.note(321, 2, '发到 dev');
+    await send('note', 321, 2, { id: note.id, action: 'create', noteable_type: 'Issue', note: note.body });
+    await send('issue', 320, 1, { action: 'open', description: '带上 #301 和 #306' });
+    expect(messages).toEqual([note.body, '带上 #301 和 #306']);
+    expect(f.requests.filter((r) => r.endsWith('/award_emoji'))).toHaveLength(2);
+  } finally {
+    await bot.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 it('deduplicates rollback alerts and still accepts the terminal verification for that execution', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'detent-rollback-alert-'));
@@ -324,4 +448,35 @@ it('deduplicates rollback alerts and still accepts the terminal verification for
     await bot.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+it('limits candidate replacement to one source Issue and track, including historical retries', async () => {
+  const f = new Fixture();
+  const source = url + '/-/issues/32';
+  function sop(issue: string, version: string) {
+    return f.gl.candidate(1, issue, 'sop/services/test.sop.yml', version, version, 'sop');
+  }
+  const skill = await f.gl.candidate(1, source, 'skills/test/SKILL.md', 'skill', 'skill', 'skills');
+  const unrelated = await sop(source + '2', 'unrelated');
+  const older = await sop(source, 'first');
+  const sibling = await f.gl.candidate(1, source, 'sop/services/other.sop.yml', 'other', 'other', 'sop');
+  expect(f.proposals.find((mr) => mr.iid === older.iid)?.state).toBe('opened');
+  const current = await sop(source, 'second');
+  const previous = f.proposals.find((mr) => mr.iid === older.iid)!;
+  expect(previous.description.split('\n')[0]).toBe('来源工单 ' + source + ' · sop/services/test.sop.yml');
+  expect(previous.state).toBe('closed');
+  f.files.delete(previous.source_branch);
+  for (const state of ['closed', 'merged']) {
+    previous.state = state;
+    const start = f.requests.length;
+    expect(await sop(source, 'first')).toMatchObject({ ...older, existed: true, state });
+    expect(f.requests.slice(start).every((request) => request.startsWith('GET '))).toBe(true);
+  }
+  expect(f.proposals.filter((mr) => mr.state === 'opened').map((mr) => mr.iid))
+    .toEqual([skill.iid, unrelated.iid, sibling.iid, current.iid]);
+  const legacy = f.proposals.find((mr) => mr.iid === current.iid)!;
+  legacy.description = '来源工单 ' + source + '\n\n原始提案';
+  await sop(source, 'third');
+  expect(legacy.state).toBe('closed');
+  expect(f.proposals.find((mr) => mr.iid === sibling.iid)?.state).toBe('opened');
 });

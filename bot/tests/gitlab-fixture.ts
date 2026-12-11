@@ -4,24 +4,27 @@ export const sha = 'a'.repeat(40);
 const initial = 'b'.repeat(40);
 export const digest = 'sha256:' + 'c'.repeat(64);
 export class Fixture {
-  baseline = initial;
+  deployments = new Map([['orders/prod', initial]]);
+  mrPipeline: { id?: number; status: string } = { status: 'success' };
   notes = new Map<number, Note[]>();
+  closedIssues = new Set<number>();
+  closesIssues: number[] = [];
   labels = new Map<number, string[]>();
   denied = new Set<string>();
   requests: string[] = [];
   proposals: {
+    sha: string;
+    iid: number;
     source_branch: string;
     target_branch: string;
+    title: string;
     web_url: string;
     description: string;
     state: string;
   }[] = [];
-  pipelines: { id: number; web_url: string; inputs: unknown }[] = [];
-  files = new Map<string, string>();
+  pipelines: { id: number; web_url: string; ref: string; inputs: Record<string, unknown> }[] = [];
+  files = new Map<string, { revision: string; path: string; content: string }>();
   next = 30;
-  candidatePath = '';
-  candidateData = '';
-  candidateSha = '9'.repeat(40);
   finished = new Date().toISOString();
   transport: typeof fetch = async (input, init) => {
     const u = new URL(String(input));
@@ -34,8 +37,18 @@ export class Fixture {
     const match = (p: RegExp) => p.exec(path);
     let m;
     if (path === '/user') return json({ id: 98 });
-    if (path.endsWith('/repository/compare')) return json({ compare_timeout: false, diffs: [] });
-    if (path.includes('/repository/commits/') && path.endsWith('/merge_requests')) return json([]);
+    if (path.endsWith('/repository/compare')) {
+      const entry = this.files.get(u.searchParams.get('to') ?? '');
+      return json({ compare_timeout: false, diffs: entry ? [{
+        old_path: entry.path, new_path: entry.path, new_file: false, deleted_file: false, b_mode: '100644',
+      }] : [] });
+    }
+    if (path.includes('/repository/commits/') && path.endsWith('/merge_requests'))
+      return json(this.closesIssues.length ? [{ iid: 1, project_id: 1 }] : []);
+    if (path.endsWith('/closes_issues'))
+      return json(this.closesIssues.map((iid) => ({ iid, project_id: 1 })));
+    if (path.endsWith('/bridges')) return json([]);
+    if (path.endsWith('/pipelines/12')) return json({ id: 12, sha });
     if ((m = match(/^\/users\/(\d+)$/)))
       return json({
         id: +m[1],
@@ -57,6 +70,7 @@ export class Fixture {
       const n = +m[1];
       return json({
         iid: n,
+        state: this.closedIssues.has(n) ? 'closed' : 'opened',
         title: n === 320 ? 'orders 发布' : n === 321 ? '再发一次' : '调整流程',
         description: n === 320 ? '带上 #301 和 #306' : '',
         web_url: url + '/-/issues/' + n,
@@ -67,15 +81,25 @@ export class Fixture {
     }
     if ((m = match(/^\/projects\/\d+\/issues\/(\d+)\/related_merge_requests$/)))
       return json([301, 306].includes(+m[1]) ? [{ project_id: 1, iid: +m[1] - 300 }] : []);
-    if ((m = match(/^\/projects\/\d+\/merge_requests\/(\d+)$/)))
+    if ((m = match(/^\/projects\/\d+\/merge_requests\/(\d+)$/))) {
+      const candidate = this.proposals.find((mr) => mr.iid === Number(m![1]));
+      if (candidate) {
+        if (method === 'PUT') {
+          if (new Headers(init?.headers).get('private-token') !== 'mr-fixture' || data.state_event !== 'close')
+            return json({}, 403);
+          candidate.state = 'closed';
+        }
+        return json(candidate);
+      }
       return json({
         iid: +m[1],
         project_id: 1,
         web_url: url + '/-/merge_requests/' + m[1],
         state: 'merged',
         merge_commit_sha: sha,
-        head_pipeline: { status: 'success' },
+        head_pipeline: this.mrPipeline,
       });
+    }
     if (path.endsWith('/award_emoji')) return json({});
     if ((m = match(/^\/projects\/\d+\/issues\/(\d+)\/notes(?:\/(\d+))?$/))) {
       const n = +m[1];
@@ -94,16 +118,25 @@ export class Fixture {
     }
     if (path.endsWith('/repository/branches/main')) return json({ protected: true, commit: { id: sha } });
     if (path.endsWith('/repository/merge_base')) return json({ id: sha });
-    if (path.includes('/repository/branches/detent/'))
-      return json({ commit: { id: this.candidateSha, parent_ids: [sha] } });
-    if (path.endsWith('/repository/tree') && u.searchParams.get('ref') === this.candidateSha)
-      return json([
-        { type: 'blob', id: sha, mode: '100644', path: 'src/orders.ts' },
-        { type: 'blob', id: this.candidateSha, mode: '100644', path: this.candidatePath },
-      ]);
-    if (path.endsWith('/repository/tree'))
-      return json([{ type: 'blob', id: u.searchParams.get('ref'), mode: '100644', path: 'src/orders.ts' }]);
+    if (path.includes('/repository/branches/detent/')) {
+      const file = this.files.get(path.split('/repository/branches/')[1]);
+      return file ? json({ commit: { id: file.revision, parent_ids: [sha] } }) : json({}, 404);
+    }
+    const file = this.files.get(u.searchParams.get('ref') ?? '');
     if (path.endsWith('/pipelines')) return json([{ id: 12, sha, ref: 'main', source: 'push' }]);
+    if (path.endsWith('/pipelines/100/jobs')) {
+      const statuses = ['success', 'failed', 'manual', 'canceled', 'manual', 'failed', 'failed'];
+      return json(statuses.map((status, id) => ({
+        id: 50 + id, status, name: 'verify-' + id, stage: 'verify', failure_reason: 'script_failure',
+        web_url: url + '/-/jobs/' + (50 + id),
+      })));
+    }
+    if (path.endsWith('/trace')) {
+      if (new Headers(init?.headers).get('private-token') !== 'read-fixture') return json({}, 403);
+      if (path.endsWith('/53/trace')) return json({}, 404);
+      if (path.endsWith('/55/trace')) return new Response('old output glpat-' + 'secret'.repeat(700) + '\nprobe failed');
+      return new Response('old output' + '.'.repeat(4500) + '\x1b[31mfailed\x1b[0m glpat-example /tmp/private');
+    }
     if (path.endsWith('/pipelines/12/jobs'))
       return json(
         [7, 8].map((id) => ({
@@ -141,33 +174,39 @@ export class Fixture {
         : json({ id: +m[1], web_url: url + '/-/jobs/' + m[1], status: 'success', user: { id: 1 } });
     if (path.endsWith('/freeze_periods')) return json([]);
     if (path.endsWith('/deployments'))
-      return json([
-        { id: 1, sha: this.baseline, ref: 'main', environment: { name: 'orders/prod' }, status: 'success' },
-      ]);
+      return json([...this.deployments.entries()]
+        .filter(([name]) => !u.searchParams.has('environment') || u.searchParams.get('environment') === name)
+        .map(([name, sha]) => ({ id: 1, sha, ref: 'main', environment: { name }, status: 'success' })));
     if (path.endsWith('/trigger/pipeline') && method === 'POST') {
       if (data.token !== 'trigger-fixture') return json({}, 403);
-      const p = { id: 100 + this.pipelines.length, web_url: url + '/-/pipelines/100', inputs: data.inputs };
+      const id = 100 + this.pipelines.length;
+      const p = { id, web_url: url + '/-/pipelines/' + id, ref: data.ref, inputs: data.inputs };
       this.pipelines.push(p);
       return json(p);
     }
     if ((m = match(/\/repository\/files\/(.+)$/))) {
       const ref = u.searchParams.get('ref')!;
-      if (ref === this.candidateSha) return json({ content_sha256: sha256(this.candidateData) });
-      if (ref === 'main' || this.files.has(ref))
-        return json({ content_sha256: sha256(this.files.get(ref) ?? 'previous') });
+      if (ref === 'main' || file) return json({ content_sha256: sha256(file?.content ?? 'previous') });
       return json({}, 404);
     }
     if (path.endsWith('/repository/commits') && method === 'POST') {
-      this.candidatePath = data.actions[0].file_path;
-      this.candidateData = data.actions[0].content;
-      this.files.set(data.branch, this.candidateData);
-      return json({ id: sha });
+      const revision = sha256(data.branch).slice(0, 40);
+      const file = { revision, path: data.actions[0].file_path, content: data.actions[0].content };
+      this.files.set(data.branch, file);
+      this.files.set(revision, file);
+      return json({ id: revision });
     }
     if (path.endsWith('/merge_requests')) {
       if (method === 'GET')
-        return json(this.proposals.filter((mr) => mr.source_branch === u.searchParams.get('source_branch')));
+        return json(this.proposals.filter((mr) =>
+          mr.target_branch === u.searchParams.get('target_branch') &&
+          (!u.searchParams.has('state') || mr.state === u.searchParams.get('state')) &&
+          (!u.searchParams.has('source_branch') || mr.source_branch === u.searchParams.get('source_branch'))
+        ));
       const mr = {
         ...data,
+        iid: 40 + this.proposals.length,
+        sha: this.files.get(data.source_branch)!.revision,
         web_url: url + '/-/merge_requests/' + (40 + this.proposals.length),
         state: 'opened',
       };

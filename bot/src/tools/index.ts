@@ -13,7 +13,7 @@ import {
   releaseRequest,
   type Manifest,
 } from '../../../policy/release.js';
-import { readReleaseFacts } from '../../../policy/gitlab-facts.js';
+import { readBaselineSha, readReleaseFacts } from '../../../policy/gitlab-facts.js';
 import type { Binding } from '../auth.js';
 import { ContextReader, contextInput, type FactsReader } from '../context.js';
 import { GitLab, sha256 } from '../gitlab.js';
@@ -25,9 +25,10 @@ const release = releaseRequest
   .strip()
   .extend({
     analysis_summary: z.string().min(1).max(5000),
-    checks: z.array(z.string()).max(20),
+    image_digest: releaseRequest.shape.image_digest.optional(),
+    checks: z.array(z.string()).max(20).optional(),
     rollback_plan: z.string().min(1).max(2000),
-    pre_env_evidence: z.array(z.url()).max(10),
+    pre_env_evidence: z.array(z.url()).max(10).optional(),
     cited_lesson_ids: z.array(z.string()).max(10).default([]),
   });
 const sopChange = z.object({
@@ -70,7 +71,7 @@ export class DeliveryTools {
     private facts: FactsReader = (r) => readReleaseFacts(gl, r),
   ) {
     this.lessons = new Lessons(db, gl, repo);
-    this.context = new ContextReader(gl, root, facts);
+    this.context = new ContextReader(gl, root);
     db.exec(`CREATE TABLE IF NOT EXISTS proposals(project INTEGER,issue INTEGER,hash TEXT,manifest TEXT NOT NULL,body TEXT NOT NULL,
       note INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL,pipeline INTEGER, PRIMARY KEY(project,issue,hash));
       CREATE UNIQUE INDEX IF NOT EXISTS one_active ON proposals(project,issue) WHERE state='active';`);
@@ -120,10 +121,18 @@ export class DeliveryTools {
     const m = JSON.parse(card.manifest) as Manifest;
     if (Date.parse(m.evidence_expires_at) <= Date.now()) return this.invalidate(key, card, 'expired');
     if (checkBase) {
-      const rows = await this.gl.api<Array<{ sha: string }>>(
-        `/projects/${key.projectId}/deployments?environment=${encodeURIComponent(m.service + '/prod')}&status=success&order_by=id&sort=desc&per_page=1`,
-      );
-      if (rows[0]?.sha !== m.expected_prod_base_sha) return this.invalidate(key, card, 'drifted');
+      const project = await this.gl.project(key.projectId);
+      let baseline;
+      try {
+        baseline = await readBaselineSha(
+          this.gl, key.projectId, project.default_branch, m.service, m.target_env, m.git_sha,
+        );
+      } catch (error) {
+        if (error instanceof Error && error.message === 'unverified_baseline')
+          return this.invalidate(key, card, 'drifted');
+        throw error;
+      }
+      if (baseline !== m.expected_prod_base_sha) return this.invalidate(key, card, 'drifted');
     }
   }
   async refreshAll(project?: number) {
@@ -135,23 +144,12 @@ export class DeliveryTools {
     }
   }
   async propose(actor: Binding, input: z.input<typeof release>) {
-    const p = release.parse(input),
-      req = releaseRequest.parse({
-        projectId: actor.projectId,
-        issueIid: actor.issueIid,
-        speakerId: actor.speakerId,
-        service: p.service,
-        target_env: p.target_env,
-        git_sha: p.git_sha,
-        image_digest: p.image_digest,
-        linked_issues: p.linked_issues,
-      });
+    const p = release.parse(input);
     const issue = await this.gl.issue(actor);
     const linkedMrs = new Set<string>();
-    for (const ref of req.linked_issues) {
+    const prefix = p.linked_issues.length ? (await this.gl.project(actor.projectId)).web_url + '/-/issues/' : '';
+    for (const ref of p.linked_issues) {
       const short = /^#([1-9]\d*)$/.exec(ref);
-      const project = await this.gl.project(actor.projectId);
-      const prefix = project.web_url + '/-/issues/';
       const iid = short ? Number(short[1]) : ref.startsWith(prefix) ? Number(ref.slice(prefix.length)) : 0;
       if (!Number.isSafeInteger(iid) || iid <= 0) throw Error('unknown linked issue');
       await this.gl.issue({ projectId: actor.projectId, issueIid: iid });
@@ -172,7 +170,7 @@ export class DeliveryTools {
           throw Error('missing merged SHA');
         const query = new URLSearchParams([
           ['refs[]', merged],
-          ['refs[]', req.git_sha],
+          ['refs[]', p.git_sha],
         ]);
         if (
           (await this.gl.api<{ id: string }>(projectPath + '/repository/merge_base?' + query)).id !== merged
@@ -181,14 +179,25 @@ export class DeliveryTools {
         linkedMrs.add(mr.web_url);
       }
     }
-    const facts = await this.facts(req);
+    const request = {
+      projectId: actor.projectId,
+      issueIid: actor.issueIid,
+      speakerId: actor.speakerId,
+      service: p.service,
+      target_env: p.target_env,
+      git_sha: p.git_sha,
+      linked_issues: p.linked_issues,
+    };
+    const facts = await this.facts(request);
+    const req = releaseRequest.parse({ ...request, image_digest: p.image_digest ?? facts.build.digest });
     const manifest = createReleaseManifest(
       requireSop('sop/services/' + p.service + '.sop.yml', { root: this.root }),
       loadPolicy(this.root),
       req,
       facts,
     );
-    if (p.pre_env_evidence.some((url) => url !== facts.staging?.url && url !== facts.build.url))
+    if (p.checks?.some((check) => !manifest.checks.includes(check))) throw Error('unverified release check');
+    if (p.pre_env_evidence?.some((url) => url !== facts.staging?.url && url !== facts.build.url))
       throw Error('unverified staging evidence');
     const hash = manifestSha256(manifest);
     const citations = await Promise.all(p.cited_lesson_ids.map((id) => this.lessons.citation(actor, id)));
@@ -287,7 +296,7 @@ export class DeliveryTools {
     });
   }
   private async change(actor: Binding, input: z.infer<typeof sopChange>) {
-    if (actor.eventKind !== 'sop_change_request') throw Error('explicit SOP request required');
+    if (actor.speakerId <= 0 || actor.eventKind !== 'issue_comment') throw Error('human turn required');
     const issue = await this.gl.issue(actor);
     const key = 'sop:' + sha256(input.target_sop_path + '\n' + input.yaml_content);
     const after = verifySop(input.target_sop_path, { root: this.root, content: input.yaml_content });
@@ -329,6 +338,16 @@ export class DeliveryTools {
       input.rationale,
       'sop',
     );
+    let pipelineUrl: string | undefined;
+    if (mr.state === 'opened') {
+      const project = await this.gl.project(this.repo);
+      const pipeline = await this.gl.launchPipeline(this.repo, project.default_branch, {
+        purpose: 'sop',
+        mr_iid: String(mr.iid),
+        head_sha: mr.sha,
+      });
+      pipelineUrl = pipeline.web_url;
+    }
     const note = await this.gl.putNote(
       actor,
       key,
@@ -344,6 +363,7 @@ export class DeliveryTools {
     return {
       status: mr.existed ? 'already_exists' : 'mr_created',
       sop_mr_url: mr.url,
+      pipeline_url: pipelineUrl,
       issue_comment_url: issue.web_url + '#note_' + note,
     };
   }
@@ -367,7 +387,7 @@ export class DeliveryTools {
     const server = new McpServer({ name: 'delivery', version: '1.0.0' });
     const schemas = [contextInput, searchInput, release, lessonInput, sopChange] as const;
     const descriptions = [
-      'Current issue, linked work and protected release evidence.',
+      'Current issue, linked work, protected release evidence and optional declarative policy/SOP rules.',
       'Verified lessons visible to this speaker.',
       'Freeze a release proposal backed by protected GitLab evidence.',
       'Record an evidence-backed deployment retrospective.',

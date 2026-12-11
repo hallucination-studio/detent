@@ -69,7 +69,7 @@ export class Lessons {
     const issue = await this.gl.issue(actor);
     const id = sha256(JSON.stringify([actor.projectId, actor.issueIid, data.execution_id]));
     let item: Lesson = data;
-    const existing = this.db.prepare('SELECT body FROM lessons WHERE id=?').get(id);
+    const existing = this.db.prepare('SELECT body,note_url FROM lessons WHERE id=?').get(id);
     if (existing) item = JSON.parse(String(existing.body));
     else {
       this.db.exec('BEGIN IMMEDIATE');
@@ -127,8 +127,18 @@ export class Lessons {
     let mr: string | undefined;
     if (item.skill_proposal) {
       const p = item.skill_proposal;
-      mr = (await this.gl.candidate(this.repo, issue.web_url, p.target_path, p.content, p.title, 'skills'))
-        .url;
+      const candidate = await this.gl.candidate(
+        this.repo, issue.web_url, p.target_path, p.content, p.title, 'skills',
+      );
+      mr = candidate.url;
+      if (candidate.state === 'opened' && !existing?.note_url) {
+        const project = await this.gl.project(this.repo);
+        await this.gl.launchPipeline(this.repo, project.default_branch, {
+          purpose: 'skills',
+          mr_iid: String(candidate.iid),
+          head_sha: candidate.sha,
+        });
+      }
       links.push(`[知识契约候选 MR](${mr})`);
     }
     if (item.sop_improvement_hint)

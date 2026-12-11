@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { stripVTControlCharacters } from 'node:util';
 import type { Binding } from './auth.js';
 import { labelChange, plain, redact, type Label } from './issue-ux.js';
 
@@ -9,6 +10,7 @@ export interface Project {
   path_with_namespace: string;
 }
 interface Issue {
+  state: string;
   iid: number;
   title: string;
   description: string | null;
@@ -29,6 +31,27 @@ interface User {
   username: string;
   state: string;
   bot: boolean;
+}
+interface PipelineJob {
+  id: number;
+  name: string;
+  status: string;
+  stage: string;
+  failure_reason?: string | null;
+  web_url: string;
+}
+
+function traceTail(trace: string) {
+  const clean = stripVTControlCharacters(trace);
+  const tail = redact(clean.slice(-4000)).slice(-4000);
+  if (clean.length <= 4000) return tail;
+  const safe = redact(clean);
+  if (safe.endsWith(tail)) return tail;
+
+  // The cut interrupted a secret. Keep the diagnostic suffix that also survived full redaction.
+  let shared = 0;
+  while (shared < tail.length && tail.at(-1 - shared) === safe.at(-1 - shared)) shared++;
+  return ('[redacted]' + tail.slice(tail.length - shared)).slice(-4000);
 }
 type Key = Pick<Binding, 'projectId' | 'issueIid'>;
 export function issuePath(k: Key) {
@@ -70,6 +93,74 @@ export class GitLab {
   async api<T>(path: string, method = 'GET', data?: unknown, proposal = false): Promise<T> {
     const response = await this.fetch(path, method, data, proposal);
     return response.status === 204 ? (undefined as T) : response.json();
+  }
+  async text(path: string): Promise<string> {
+    const reader = (await this.fetch(path)).body?.getReader();
+    if (!reader) return '';
+    const tailBytes = 32 * 1024;
+    // One retained window plus space to ingest the next window without reallocating per chunk.
+    const buffer = Buffer.allocUnsafe(2 * tailBytes);
+    let used = 0;
+    let total = 0;
+    function retainTail() {
+      if (used <= tailBytes) return true;
+      let start = used - tailBytes;
+      while (start < used && (buffer[start] & 0xc0) === 0x80) start++;
+      const complete = stripVTControlCharacters(buffer.toString('utf8', 0, used));
+      const retained = stripVTControlCharacters(buffer.toString('utf8', start, used));
+      // A token or private key can start in discarded bytes and continue into the window.
+      if (!redact(complete).endsWith(redact(retained).slice(-4000))) return false;
+      buffer.copyWithin(0, start, used);
+      used -= start;
+      return true;
+    }
+    try {
+      for (;;) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        total += value.length;
+        if (total > 4 * 1024 * 1024) {
+          await reader.cancel();
+          return '[trace truncated]';
+        }
+        for (let offset = 0; offset < value.length;) {
+          if (used === buffer.length && !retainTail()) {
+            await reader.cancel();
+            return '[trace truncated]';
+          }
+          const size = Math.min(buffer.length - used, value.length - offset);
+          buffer.set(value.subarray(offset, offset + size), used);
+          used += size;
+          offset += size;
+        }
+      }
+      // At EOF the remaining context is complete, including any secret crossing the final cut.
+      return retainTail() ? buffer.toString('utf8', 0, used) : traceTail(buffer.toString('utf8', 0, used));
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  async failedJobs(projectId: number, pipelineId: number) {
+    const root = '/projects/' + projectId;
+    const statuses = ['failed', 'canceled', 'manual'];
+    const query = new URLSearchParams(statuses.map((status) => ['scope[]', status]));
+    query.set('per_page', '5');
+    const jobs = await this.api<PipelineJob[]>(root + '/pipelines/' + pipelineId + '/jobs?' + query);
+    const selected = jobs.filter((job) => statuses.includes(job.status)).slice(0, 5);
+    return Promise.all(selected.map(async (job) => {
+      const trace = job.status === 'manual'
+        ? ''
+        : await this.text(root + '/jobs/' + job.id + '/trace').catch(() => '');
+      return {
+        id: job.id,
+        name: redact(job.name),
+        status: job.status,
+        stage: redact(job.stage),
+        failure_reason: job.failure_reason ? redact(job.failure_reason) : null,
+        web_url: redact(job.web_url),
+        log_tail: traceTail(trace),
+      };
+    }));
   }
   async list<T>(path: string): Promise<T[]> {
     const result: T[] = [];
@@ -159,9 +250,29 @@ export class GitLab {
     const rule =
       track === 'sop' ? /^sop\/(?:[\w-]+\/)*[\w-]+\.sop\.yml$/ : /^skills\/(?:[\w-]+\/)*[\w-]+\.md$/;
     if (!rule.test(path) || content !== redact(content)) throw new Error('invalid proposal path or secret');
+    const rationale = plain(title).trim();
+    const sourceLine = '来源工单 ' + source;
+    const pathLine = sourceLine + ' · ' + path;
+    const subject = Array.from(rationale.split(/\r?\n/, 1)[0] || path).slice(0, 255).join('');
     const project = await this.project(repo);
     const branch = 'detent/' + track + '-' + sha256(JSON.stringify([source, path, content])).slice(0, 32);
     const root = `/projects/${repo}`;
+    type CandidateMr = { iid: number; web_url: string; state: string; sha: string };
+    const lookup = async () => {
+      const matches = await this.list<CandidateMr>(
+        root + '/merge_requests?' + new URLSearchParams({
+          scope: 'all',
+          source_branch: branch,
+          target_branch: project.default_branch,
+        }),
+      );
+      return matches.find((candidate) => candidate.state === 'opened') ?? matches[0];
+    };
+    // GitLab may already have removed the source branch of a historical MR.
+    const existing = await lookup();
+    if (existing && ['merged', 'closed'].includes(existing.state)) {
+      return { url: existing.web_url, iid: existing.iid, sha: existing.sha, state: existing.state, existed: true };
+    }
     const file = root + '/repository/files/' + encodeURIComponent(path);
     const at = (ref: string) => file + '?ref=' + encodeURIComponent(ref);
     const matches = async () => {
@@ -189,7 +300,7 @@ export class GitLab {
           {
             branch,
             start_branch: project.default_branch,
-            commit_message: plain(title) + '\n\n' + source,
+            commit_message: subject + '\n\n' + source,
             actions: [{ action, file_path: path, content }],
           },
           true,
@@ -214,54 +325,56 @@ export class GitLab {
         ]),
     );
     if (base.id !== parents[0]) throw Error('candidate base outside protected branch');
-    const tree = async (ref: string) =>
-      new Map(
-        (
-          await this.list<{ path: string; type: string; id: string; mode: string }>(
-            root + '/repository/tree?recursive=true&ref=' + ref,
-          )
-        )
-          .filter((entry) => entry.type !== 'tree')
-          .map((entry) => [entry.path, entry.mode + ':' + entry.id]),
-      );
-    const [oldTree, newTree] = await Promise.all([tree(parents[0]), tree(revision)]);
-    const changed = [...new Set([...oldTree.keys(), ...newTree.keys()])].filter(
-      (key) => oldTree.get(key) !== newTree.get(key),
-    );
-    if (changed.length !== 1 || changed[0] !== path || !newTree.get(path)?.startsWith('100644:'))
+    const comparison = await this.api<{
+      compare_timeout?: boolean;
+      overflow?: boolean;
+      diffs: { old_path: string; new_path: string; new_file: boolean; deleted_file: boolean; b_mode?: string }[];
+    }>(root + '/repository/compare?from=' + parents[0] + '&to=' + revision + '&straight=true');
+    if (comparison.compare_timeout || comparison.overflow || !Array.isArray(comparison.diffs) ||
+        comparison.diffs.length !== 1)
+      throw Error('candidate changes exceed allowed path');
+    const [diff] = comparison.diffs;
+    if (!diff || diff.new_path !== path || (diff.old_path !== path && diff.new_file !== true) ||
+        diff.deleted_file || (diff.b_mode && diff.b_mode !== '100644'))
       throw Error('candidate changes exceed allowed path');
     const blob = await this.api<{ content_sha256: string }>(at(revision));
     if (blob.content_sha256 !== sha256(content)) throw Error('candidate content drifted');
-    const lookup = async () =>
-      (
-        await this.api<Array<{ web_url: string; state: string }>>(
-          root +
-            '/merge_requests?scope=all&source_branch=' +
-            encodeURIComponent(branch) +
-            '&target_branch=' +
-            encodeURIComponent(project.default_branch),
-        )
-      )[0];
-    const existing = await lookup();
-    if (existing) return { url: existing.web_url, existed: true };
-    try {
-      const mr = await this.api<{ web_url: string }>(
-        root + '/merge_requests',
-        'POST',
-        {
-          source_branch: branch,
-          target_branch: project.default_branch,
-          title: plain(title),
-          description: '来源工单 ' + source,
-        },
-        true,
-      );
-      return { url: mr.web_url, existed: false };
-    } catch (e) {
-      const mr = await lookup();
-      if (!mr) throw e;
-      return { url: mr.web_url, existed: true };
+    let mr = await lookup();
+    let existed = true;
+    if (!mr) {
+      try {
+        mr = await this.api<CandidateMr>(
+          root + '/merge_requests',
+          'POST',
+          {
+            source_branch: branch,
+            target_branch: project.default_branch,
+            title: subject,
+            description: pathLine + '\n\n' + rationale,
+          },
+          true,
+        );
+        existed = false;
+      } catch (error) {
+        mr = await lookup();
+        if (!mr) throw error;
+      }
     }
+    if (mr.state === 'opened') {
+      const candidates = await this.list<{ iid: number; source_branch: string; description: string | null }>(
+        root + '/merge_requests?state=opened&target_branch=' + encodeURIComponent(project.default_branch),
+      );
+      for (const other of candidates) {
+        if (
+          other.iid !== mr.iid &&
+          other.source_branch.startsWith('detent/' + track + '-') &&
+          (other.description?.startsWith(pathLine + '\n') || other.description?.startsWith(sourceLine + '\n'))
+        ) {
+          await this.api(root + '/merge_requests/' + other.iid, 'PUT', { state_event: 'close' }, true);
+        }
+      }
+    }
+    return { url: mr.web_url, iid: mr.iid, sha: revision, state: mr.state, existed };
   }
   async evidence(key: Key, url: string, trustedJobId?: number) {
     const project = await this.project(key.projectId);

@@ -7,6 +7,7 @@ import { parse } from 'yaml';
 import { requireSop } from '../../constitution/verify-sop-dag.js';
 import { compileSop } from '../compile-sop.js';
 import { runProtectedBlock } from '../deploy-verify.js';
+import { trustedUrl } from '../gitlab-client.js';
 import { createReleaseManifest, loadPolicy, manifestSha256 } from '../release.js';
 
 afterEach(() => {
@@ -17,6 +18,25 @@ afterEach(() => {
 });
 const root = process.cwd(),
   sopPath = 'sop/services/orders.sop.yml';
+
+it('requires an explicit opt-in for private HTTP endpoints', () => {
+  for (const setting of [undefined, 'false', 'TRUE']) {
+    vi.stubEnv('DETENT_ALLOW_PRIVATE_HTTP', setting);
+    expect(() => trustedUrl('http://192.168.242.116:18080')).toThrow('invalid protected endpoint');
+    expect(trustedUrl('https://example.com').hostname).toBe('example.com');
+  }
+});
+
+it('limits opted-in HTTP to internal hosts and rejects credentials and fragments on either transport', () => {
+  vi.stubEnv('DETENT_ALLOW_PRIVATE_HTTP', 'true');
+  for (const host of ['192.168.242.116:18080', 'jms-core:8080', 'localhost', '127.0.0.2', '10.0.0.1', '172.16.0.1', '172.31.255.255'])
+    expect(trustedUrl('http://' + host).host).toBe(host);
+  for (const host of ['example.com', '8.8.8.8', '172.15.255.255', '172.32.0.0', '192.169.0.1', '[::1]', 'invalid_host', '-host', 'host-'])
+    expect(() => trustedUrl('http://' + host)).toThrow('invalid protected endpoint');
+  for (const url of ['https://user@localhost', 'http://:pass@localhost', 'http://localhost/#frag', 'https://localhost/#frag', 'ftp://localhost'])
+    expect(() => trustedUrl(url)).toThrow('invalid protected endpoint');
+});
+
 const sha = 'a'.repeat(40),
   base = 'b'.repeat(40),
   image = 'sha256:' + 'c'.repeat(64);
@@ -35,9 +55,18 @@ const req = {
   linked_issues: ['#301'],
 };
 
-it.each(['dev', 'prod'] as const)(
-  'executes signed %s jobs through the real protected entry point',
-  async (target) => {
+it.each([
+  ['dev', 'protected environment', null],
+  ['prod', 'protected environment', null],
+  ['prod', 'EE unprotected', 'unprotected_environment'],
+  ['prod', 'CE Maintainer', null],
+  ['prod', 'CE Developer push', 'unprotected_environment'],
+  ['prod', 'EE hidden collection', 'unprotected_environment'],
+  ['prod', 'collection forbidden', 'GitLab HTTP 403'],
+  ['prod', 'unavailable', 'GitLab HTTP 503'],
+] as const)(
+  'executes signed %s jobs with %s through the real protected entry point',
+  async (target, protection, gateError) => {
     vi.useFakeTimers({ toFake: ['Date'] });
     vi.setSystemTime(new Date('2026-03-10T04:00:00Z'));
     const dir = mkdtempSync(join(tmpdir(), 'detent-protected-')),
@@ -175,7 +204,21 @@ it.each(['dev', 'prod'] as const)(
           if (path === '/api/v4/users/61')
             return ok({ id: 61, username: 'orders-lead', state: 'active', bot: false });
           if (suffix === '/members/all/61') return ok({ id: 61, state: 'active', access_level: 40 });
-          if (suffix === '/protected_environments/orders%2Fprod') return ok({ name: 'orders/prod' });
+          if (suffix === '/protected_environments/orders%2Fprod') {
+            if (protection === 'protected environment') return ok({ name: 'orders/prod' });
+            return new Response(null, { status: protection === 'unavailable' ? 503 : 404 });
+          }
+          if (suffix === '/protected_environments') {
+            if (protection === 'EE unprotected') return ok([]);
+            return new Response(null, { status: protection === 'collection forbidden' ? 403 : 404 });
+          }
+          if (path === '/api/v4/metadata') return ok({ enterprise: protection === 'EE hidden collection' });
+          if (suffix === '/protected_branches/main')
+            return ok({
+              allow_force_push: false,
+              merge_access_levels: [{ access_level: 40 }],
+              push_access_levels: [{ access_level: protection === 'CE Developer push' ? 30 : 40 }],
+            });
           if (suffix === '/repository/branches/main') return ok({ protected: true, commit: { id: sha } });
           if (suffix === '/repository/merge_base') return ok({ id: sha });
           if (suffix === '/pipelines') return ok([{ id: 52, sha, ref: 'main', source: 'push' }]);
@@ -252,6 +295,11 @@ it.each(['dev', 'prod'] as const)(
           ['prod_gate', 'human_approval_gate'],
         ]) {
           vi.stubEnv('DETENT_STAGE', stage);
+          if (stage === 'prod_gate' && gateError) {
+            await expect(runProtectedBlock(block!, dir)).rejects.toThrow(gateError);
+            expect(sent).toBe(0);
+            return;
+          }
           await runProtectedBlock(block!, dir);
         }
         vi.stubEnv('DETENT_STAGE', 'prod_canary');

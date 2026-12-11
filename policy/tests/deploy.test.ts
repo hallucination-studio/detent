@@ -250,4 +250,25 @@ describe('independent candidate gates', () => {
     expect(() => verifySkill('not a skill')).toThrow();
     expect(() => verifySkill('---\nname: foo\ndescription: release\n---\n1. Run deployment')).toThrow();
   });
+  const header = '---\nname: release\ndescription: 发布约束\n---\n';
+  it('accepts numbered domain constraints and declarative fenced examples', () => {
+    expect(() => verifySkill(header + '```yaml\nfreeze_windows: []\n```')).not.toThrow();
+    expect(() => verifySkill(header + '~~~~text\n~~~\n~~~~')).not.toThrow();
+    expect(() => verifySkill(header + '> ~~~yaml\n> freeze_windows: []\n> ~~~')).not.toThrow();
+    for (const lang of ['yaml', 'yml', 'json', 'mermaid', 'text']) {
+      expect(() => verifySkill(header + '1. 数据库迁移须保持新旧版本双读兼容。\n```' + lang + '\n{}\n```'))
+        .not.toThrow();
+    }
+  });
+  it.each([
+    '~~~bash\nrm -rf "$HOME"\n~~~', '```\nrm -rf /tmp/x\n```', '~~~python\npass\n~~~',
+    '```yaml\nx: 1', '```yaml\nx: 1\n~~~', '~~~~text\nexample\n~~~',
+    '> ```yaml\n```python\npass\n```', '```text\nexample\n- ```',
+    '1. Call the deployment tool.', '2、执行发布', '第三步：核对版本', 'Step 2: inspect',
+    '先调用工具', 'call deploy()', '```bash\necho ok\n```', 'Run curl https://example.invalid',
+    'npm exec worker', 'kubectl get pods', 'glpat-example', 'glrt-example', 'gldt-example', 'sk-example',
+    '-----BEGIN PRIVATE KEY-----', '10.0.1.2', '192.168.1.2', '172.31.1.2',
+  ])('rejects procedural or sensitive skill content %#', (body) => {
+    expect(() => verifySkill(header + body)).toThrow('anti-script or secret check failed');
+  });
 });

@@ -5,7 +5,7 @@ spec:
     issue_iid: {type: number, default: 0}
     proposal_note_id: {type: number, default: 0}
     manifest_sha256: {type: string, regex: '^([0-9a-f]{64})?$', default: ''}
-    service: {type: string, options: [orders], default: orders}
+    service: {type: string, regex: '^[a-z][a-z0-9_-]{0,62}$', default: orders}
     target_env: {type: string, options: [dev, staging, prod], default: dev}
     mr_iid: {type: string, default: '0'}
     head_sha: {type: string, default: ''}
@@ -30,38 +30,12 @@ variables:
   tags: [detent-protected]
   before_script: [npm ci --ignore-scripts --no-audit --no-fund]
 
-skills-mr:
-  stage: check
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^detent\/skills-/'
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      changes: ['skills/**/*']
-  trigger:
-    project: '$CI_PROJECT_PATH'
-    branch: '$CI_DEFAULT_BRANCH'
-    strategy: mirror
-    inputs: {purpose: skills, mr_iid: '$CI_MERGE_REQUEST_IID', head_sha: '$CI_COMMIT_SHA'}
-    forward: {pipeline_variables: false, yaml_variables: false}
-
-sop-mr:
-  stage: check
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event" && $CI_MERGE_REQUEST_SOURCE_BRANCH_NAME =~ /^detent\/sop-/'
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-      changes: ['sop/**/*']
-  trigger:
-    project: '$CI_PROJECT_PATH'
-    branch: '$CI_DEFAULT_BRANCH'
-    strategy: mirror
-    inputs: {purpose: sop, mr_iid: '$CI_MERGE_REQUEST_IID', head_sha: '$CI_COMMIT_SHA'}
-    forward: {pipeline_variables: false, yaml_variables: false}
-
 protected-mr-gate:
   extends: .protected
   stage: check
   variables: {GIT_DEPTH: "0"}
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "pipeline" && $CI_COMMIT_REF_PROTECTED == "true" && ($DETENT_PURPOSE == "skills" || $DETENT_PURPOSE == "sop")'
+    - if: '($CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "pipeline") && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($DETENT_PURPOSE == "skills" || $DETENT_PURPOSE == "sop")'
   script: [node --import tsx policy/mr-gate.ts]
 
 compile-delivery:

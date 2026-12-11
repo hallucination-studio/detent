@@ -16,7 +16,7 @@ import {
   type Manifest,
 } from './release.js';
 import { readReleaseFacts } from './gitlab-facts.js';
-import { ProtectedGitLab, required, trustedUrl } from './gitlab-client.js';
+import { GitLabHttpError, ProtectedGitLab, required, trustedUrl } from './gitlab-client.js';
 import { JumpServer } from './jumpserver.js';
 import { externalKey, ReconcileLedger, runDeployment } from './reconcile.js';
 
@@ -106,6 +106,35 @@ async function approvals(
   }
   return resolved;
 }
+const maintainerBranch = z.object({
+  allow_force_push: z.literal(false),
+  merge_access_levels: z.array(z.object({ access_level: z.int().min(40) })).nonempty(),
+  push_access_levels: z.array(z.object({ access_level: z.union([z.literal(0), z.int().min(40)]) })).nonempty(),
+});
+
+async function verifyProductionProtection(gl: ProtectedGitLab, project: number, env: string) {
+  const collection = '/projects/' + project + '/protected_environments';
+  try {
+    const protection = await gl.api<{ name: string }>(collection + '/' + encodeURIComponent(env));
+    if (protection?.name !== env) throw Error('unprotected_environment');
+    return;
+  } catch (error) {
+    if (!(error instanceof GitLabHttpError && error.status === 404)) throw error;
+  }
+  try {
+    await gl.api(collection);
+    throw Error('unprotected_environment');
+  } catch (error) {
+    if (!(error instanceof GitLabHttpError && error.status === 404)) throw error;
+  }
+
+  // GitLab may also conceal unavailable resources on EE with a 404.
+  const metadata = await gl.api<{ enterprise: boolean }>('/metadata');
+  if (metadata?.enterprise !== false) throw Error('unprotected_environment');
+  const branch = await gl.api('/projects/' + project + '/protected_branches/' + encodeURIComponent(required('CI_DEFAULT_BRANCH')));
+  if (!maintainerBranch.safeParse(branch).success) throw Error('unprotected_environment');
+}
+
 async function postCallback(
   type: 'verification_result' | 'rollback_alert',
   m: Manifest,
@@ -247,10 +276,7 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
       verifyRelease(sop, policy, check.m, input.manifest_sha256, facts, records);
       if (m.target_env === 'prod') {
         const env = m.service + '/prod';
-        const protectedEnv = await gl.api<{ name: string }>(
-          '/projects/' + ciProject + '/protected_environments/' + encodeURIComponent(env),
-        );
-        if (protectedEnv.name !== env) throw Error('unprotected_environment');
+        await verifyProductionProtection(gl, ciProject, env);
         if (
           block === 'human_approval_gate' &&
           !records.some(

@@ -1,13 +1,28 @@
+import { isIPv4 } from 'node:net';
+
 export function required(name: string) {
   const value = process.env[name];
   if (!value) throw Error('missing ' + name);
   return value;
 }
+function privateHttpHost(hostname: string) {
+  if (!isIPv4(hostname)) return /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(hostname);
+  const [first, second] = hostname.split('.').map(Number);
+  return first === 127 || first === 10 || (first === 192 && second === 168) ||
+    (first === 172 && second! >= 16 && second! <= 31);
+}
 export function trustedUrl(raw: string) {
   const url = new URL(raw);
-  if (url.protocol !== 'https:' || url.username || url.password || url.hash)
-    throw Error('invalid protected endpoint');
-  return url;
+  if (url.username || url.password || url.hash) throw Error('invalid protected endpoint');
+  if (url.protocol === 'https:') return url;
+  if (url.protocol === 'http:' && process.env.DETENT_ALLOW_PRIVATE_HTTP === 'true' && privateHttpHost(url.hostname))
+    return url;
+  throw Error('invalid protected endpoint');
+}
+export class GitLabHttpError extends Error {
+  constructor(readonly status: number) {
+    super('GitLab HTTP ' + status);
+  }
 }
 export class ProtectedGitLab {
   readonly base: URL;
@@ -26,7 +41,7 @@ export class ProtectedGitLab {
       signal: AbortSignal.timeout(12000),
       redirect: 'error',
     });
-    if (!response.ok) throw Error('GitLab HTTP ' + response.status);
+    if (!response.ok) throw new GitLabHttpError(response.status);
     return response;
   }
   async api<T>(path: string, method = 'GET', data?: unknown): Promise<T> {

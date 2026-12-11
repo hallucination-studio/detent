@@ -1,0 +1,5 @@
+/sop/ @orders-lead
+/constitution/ @orders-lead
+/policy/ @orders-lead
+/.gitlab-ci.yml @orders-lead
+/.gitlab/CODEOWNERS @orders-lead

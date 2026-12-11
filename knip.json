@@ -1,0 +1,14 @@
+{
+  "workspaces": {
+    ".": {
+      "entry": [
+        "policy/deploy-verify.ts",
+        "policy/mr-gate.ts",
+        "policy/publish-rules.ts",
+        "{constitution,policy,scripts}/tests/**/*.test.ts"
+      ],
+      "project": ["{constitution,policy,scripts}/**/*.ts"]
+    },
+    "bot": { "entry": ["src/worker.ts", "tests/**/*.test.ts"], "project": ["src/**/*.ts", "tests/**/*.ts"] }
+  }
+}

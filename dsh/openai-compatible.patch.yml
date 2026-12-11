@@ -1,0 +1,9 @@
+- id: llm-pi-ai
+  config:
+    providers:
+      openai-compatible:
+        api: openai-completions
+        apiKeyEnv: DEEPSEEK_API_KEY
+        baseURL: !!js process.env.DEEPSEEK_BASE_URL
+        models:
+          - id: !!js process.env.model

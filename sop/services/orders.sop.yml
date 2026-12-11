@@ -1,0 +1,9 @@
+apiVersion: detent.sop/v1
+service: orders
+extends: sop/blueprints/standard-cd.sop.yml
+risk_escalation:
+  - when: {diff_matches: ["src/orders/billing/**"]}
+    add_approvers: ["role:tech-lead"]
+    override_rollout: [5, 25, 100]
+freeze_windows:
+  - {cron: "0 20-22 * * *", tz: Asia/Shanghai, allow_break_glass: false}

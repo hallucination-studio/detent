@@ -1,0 +1,274 @@
+import { describe, it, expect, vi } from 'vitest';
+import { requireSop } from '../../constitution/verify-sop-dag.js';
+import {
+  createReleaseManifest,
+  loadPolicy,
+  manifestSha256,
+  verifyRelease,
+  type Approval,
+  type ReleaseFacts,
+} from '../release.js';
+import { runDeployment, ReconcileLedger, externalKey, type Transport } from '../reconcile.js';
+import { verifyTrack, verifySkill } from '../mr-gate.js';
+
+const sop = requireSop('sop/services/orders.sop.yml'),
+  policy = loadPolicy();
+const now = new Date('2026-01-10T04:00:00Z'),
+  sha = 'a'.repeat(40),
+  base = 'b'.repeat(40),
+  digest = 'sha256:' + '1'.repeat(64);
+const req = {
+  projectId: 10,
+  issueIid: 320,
+  speakerId: 100,
+  git_sha: sha,
+  image_digest: digest,
+  service: 'orders',
+  target_env: 'prod' as const,
+  linked_issues: ['#301', '#306'],
+};
+const proof = {
+  sha,
+  digest,
+  green: true as const,
+  url: 'https://gitlab.example/orders/-/jobs/14',
+  finished_at: now.toISOString(),
+  job_id: 14,
+};
+const facts: ReleaseFacts = {
+  protected_sha: sha,
+  build: proof,
+  staging: proof,
+  expected_prod_base_sha: base,
+  changed_paths: ['src/orders.ts'],
+  gitlab_freeze: false,
+};
+const m = createReleaseManifest(sop, policy, req, facts, now),
+  hash = manifestSha256(m);
+const approval: Approval = {
+  userId: 1,
+  username: 'orders-lead',
+  active: true,
+  bot: false,
+  manifest_sha256: hash,
+};
+
+describe('protected authorization', () => {
+  it('rederives every frozen field and permits a valid distinct approver', () => {
+    expect(() => verifyRelease(sop, policy, m, hash, facts, [approval], now)).not.toThrow();
+    expect(manifestSha256({ b: 1, a: { x: 2 } })).toBe(manifestSha256({ a: { x: 2 }, b: 1 }));
+  });
+  it.each(
+    [
+      [],
+      [{ ...approval, bot: true }],
+      [{ ...approval, active: false }],
+      [{ ...approval, userId: 100 }],
+      [{ ...approval, username: 'unauthorized' }],
+      [{ ...approval, manifest_sha256: 'x' }],
+    ].map((records) => ({ records })),
+  )('rejects invalid approvals', ({ records }) => {
+    expect(() => verifyRelease(sop, policy, m, hash, facts, records, now)).toThrow('approval_required');
+  });
+  it('rejects tampering, absent and expired staging, mismatched artifacts and drift', () => {
+    for (const newFacts of [
+      { ...facts, build: { ...proof, digest: 'sha256:' + '2'.repeat(64) } },
+      { ...facts, staging: null },
+      { ...facts, staging: { ...proof, finished_at: '2025-01-01T00:00:00Z' } },
+      { ...facts, expected_prod_base_sha: sha },
+    ]) {
+      expect(() => verifyRelease(sop, policy, m, hash, newFacts, [approval], now)).toThrow();
+    }
+    expect(() => verifyRelease(sop, policy, { ...m, rollout: [100] }, hash, facts, [approval], now)).toThrow(
+      'manifest_sha256_mismatch',
+    );
+    expect(() => createReleaseManifest(sop, policy, req, facts, new Date(now.getTime() + 86400000))).toThrow(
+      'evidence_expired',
+    );
+  });
+  it('binds the strictest approval and staging TTL along the production dependency chain', () => {
+    const candidate = structuredClone(sop);
+    const gate = candidate.stages.find((stage) => stage.uses === 'block/human_approval_gate')!;
+    const stage = candidate.stages.find((stage) => stage.env === 'staging')!;
+    candidate.stages.push(
+      { ...stage, id: 'fresh_smoke', needs: [stage.id], with: { ...stage.with, evidence_ttl: '1h' } },
+      { ...gate, id: 'second_review', needs: [gate.id], with: { ...gate.with, min_approvals: 2 } },
+    );
+    candidate.stages.find((stage) => stage.id === 'scan')!.needs = ['fresh_smoke'];
+    candidate.stages.find((stage) => stage.env === 'prod')!.needs = ['second_review'];
+    const manifest = createReleaseManifest(candidate, policy, req, facts, now);
+    expect(manifest.min_approvals).toBe(2);
+    expect(Date.parse(manifest.evidence_expires_at)).toBe(now.getTime() + 3_600_000);
+    const hash = manifestSha256(manifest);
+    expect(() =>
+      verifyRelease(candidate, policy, manifest, hash, facts, [{ ...approval, manifest_sha256: hash }], now),
+    ).toThrow('approval_required');
+  });
+  it('escalates DDL mechanically and counts distinct live identities', () => {
+    const f = { ...facts, changed_paths: ['migrations/new.sql'] },
+      high = createReleaseManifest(sop, policy, req, f, now),
+      h = manifestSha256(high);
+    const lead = { ...approval, manifest_sha256: h };
+    expect(high.min_approvals).toBe(2);
+    expect(() => verifyRelease(sop, policy, high, h, f, [lead, lead], now)).toThrow('approval_required');
+    expect(() =>
+      verifyRelease(sop, policy, high, h, f, [lead, { ...lead, userId: 2, username: 'orders-dba' }], now),
+    ).not.toThrow();
+  });
+  it('enforces inventory deny lists and freeze windows', () => {
+    const config = structuredClone(policy);
+    config.environments.services.orders!.deny_assets.push('orders-prod');
+    expect(() => createReleaseManifest(sop, config, req, facts, now)).toThrow('asset_denied');
+    const f = { ...facts, gitlab_freeze: true };
+    const frozen = createReleaseManifest(sop, policy, req, f, now),
+      h = manifestSha256(frozen);
+    expect(() =>
+      verifyRelease(
+        sop,
+        policy,
+        frozen,
+        h,
+        f,
+        [
+          { ...approval, manifest_sha256: h },
+          { ...approval, userId: 2, username: 'orders-release', manifest_sha256: h },
+        ],
+        now,
+      ),
+    ).toThrow('deployment_frozen');
+  });
+});
+describe('serialized JumpServer boundary', () => {
+  const snapshot = { sha, image_digest: digest, ready: true, restarts: 0, error_rate: 0, p99_ms: 120 };
+  function setup() {
+    let clock = 0;
+    const ledger = new ReconcileLedger(':memory:');
+    const transport = {
+      observe: vi.fn(async () => snapshot),
+      submit: vi.fn(async () => 'receipt'),
+      lookup: vi.fn<Transport['lookup']>(async () => 'success'),
+    };
+    const callbacks = { verifyBaseline: vi.fn(async () => {}), rollbackAlert: vi.fn(async () => {}) };
+    const time = {
+      now: () => clock,
+      sleep: async () => {
+        clock += 3600000;
+      },
+      polls: 2,
+    };
+    return {
+      ledger,
+      transport,
+      callbacks,
+      time,
+      run: () => runDeployment(m, 'exec', ledger, transport, callbacks, time),
+    };
+  }
+  it('never resubmits a lost receipt, even for a new manifest on the same target', async () => {
+    const t = setup();
+    try {
+      t.transport.submit.mockRejectedValueOnce(Error('connection lost'));
+      await expect(t.run()).rejects.toThrow('connection lost');
+      expect(t.ledger.entry(externalKey(m))).toMatchObject({
+        status: 'PENDING_RECONCILE',
+        action: 'wave-20',
+        receipt: null,
+      });
+      t.transport.lookup.mockResolvedValue('unknown');
+      await expect(t.run()).rejects.toThrow('PENDING_RECONCILE');
+      await expect(
+        runDeployment({ ...m, issueIid: 321 }, 'next', t.ledger, t.transport, t.callbacks, t.time),
+      ).rejects.toThrow('PENDING_RECONCILE');
+      expect(t.transport.submit).toHaveBeenCalledTimes(1);
+    } finally {
+      t.ledger.close();
+    }
+  });
+  it('recovers a lost nonproduction receipt using the final wave and healthy deployed digest', async () => {
+    const t = setup();
+    const dev = { ...m, target_env: 'dev' as const, rollout: [100] };
+    const run = () => runDeployment(dev, 'exec', t.ledger, t.transport, t.callbacks, t.time);
+    try {
+      t.transport.submit.mockRejectedValueOnce(Error('connection lost'));
+      await expect(run()).rejects.toThrow('connection lost');
+      t.transport.observe.mockResolvedValueOnce({ ...snapshot, sha: base });
+      await expect(run()).rejects.toThrow('PENDING_RECONCILE');
+      expect(await run()).toBe('SUCCEEDED');
+      expect(t.transport.submit).toHaveBeenCalledTimes(1);
+    } finally {
+      t.ledger.close();
+    }
+  });
+  it('keeps the reservation after bounded polling and reconciles definitive failure', async () => {
+    const t = setup();
+    try {
+      t.transport.lookup.mockResolvedValue('running');
+      await expect(t.run()).rejects.toThrow('PENDING_RECONCILE');
+      expect(t.transport.lookup).toHaveBeenCalledTimes(2);
+      t.transport.lookup.mockResolvedValue('failed');
+      t.transport.observe.mockResolvedValue({ ...snapshot, sha: base });
+      expect(await t.run()).toBe('FAILED');
+      expect(t.transport.submit).toHaveBeenCalledTimes(1);
+    } finally {
+      t.ledger.close();
+    }
+  });
+  it('rolls back on the first breached sample and emits the rollback callback', async () => {
+    const t = setup();
+    try {
+      t.transport.observe
+        .mockResolvedValueOnce({ ...snapshot, p99_ms: 900 })
+        .mockResolvedValueOnce({ ...snapshot, sha: base });
+      expect(await t.run()).toBe('ROLLED_BACK');
+      expect(t.transport.submit.mock.calls).toEqual([
+        [m, externalKey(m), 'wave-20'],
+        [m, externalKey(m), 'rollback'],
+      ]);
+      expect(t.callbacks.rollbackAlert).toHaveBeenCalledOnce();
+    } finally {
+      t.ledger.close();
+    }
+  });
+  it('replays completed delivery without sending again', async () => {
+    const t = setup();
+    try {
+      expect(await t.run()).toBe('SUCCEEDED');
+      expect(await t.run()).toBe('SUCCEEDED');
+      expect(t.transport.submit).toHaveBeenCalledTimes(2);
+    } finally {
+      t.ledger.close();
+    }
+  });
+});
+describe('independent candidate gates', () => {
+  it('denies traversals and mixed-track changes', () => {
+    expect(() => verifyTrack('sop', ['sop/services/a.sop.yml', '.gitlab-ci.yml'])).toThrow();
+    expect(() => verifyTrack('skills', ['skills/../policy/file.md'])).toThrow();
+    expect(() => verifyTrack('skills', ['skills/release/SKILL.md'])).not.toThrow();
+  });
+  it('rejects recipe skills and invalid frontmatter', () => {
+    expect(() => verifySkill('not a skill')).toThrow();
+    expect(() => verifySkill('---\nname: foo\ndescription: release\n---\n1. Run deployment')).toThrow();
+  });
+  const header = '---\nname: release\ndescription: 发布约束\n---\n';
+  it('accepts numbered domain constraints and declarative fenced examples', () => {
+    expect(() => verifySkill(header + '```yaml\nfreeze_windows: []\n```')).not.toThrow();
+    expect(() => verifySkill(header + '~~~~text\n~~~\n~~~~')).not.toThrow();
+    expect(() => verifySkill(header + '> ~~~yaml\n> freeze_windows: []\n> ~~~')).not.toThrow();
+    for (const lang of ['yaml', 'yml', 'json', 'mermaid', 'text']) {
+      expect(() => verifySkill(header + '1. 数据库迁移须保持新旧版本双读兼容。\n```' + lang + '\n{}\n```'))
+        .not.toThrow();
+    }
+  });
+  it.each([
+    '~~~bash\nrm -rf "$HOME"\n~~~', '```\nrm -rf /tmp/x\n```', '~~~python\npass\n~~~',
+    '```yaml\nx: 1', '```yaml\nx: 1\n~~~', '~~~~text\nexample\n~~~',
+    '> ```yaml\n```python\npass\n```', '```text\nexample\n- ```',
+    '1. Call the deployment tool.', '2、执行发布', '第三步：核对版本', 'Step 2: inspect',
+    '先调用工具', 'call deploy()', '```bash\necho ok\n```', 'Run curl https://example.invalid',
+    'npm exec worker', 'kubectl get pods', 'glpat-example', 'glrt-example', 'gldt-example', 'sk-example',
+    '-----BEGIN PRIVATE KEY-----', '10.0.1.2', '192.168.1.2', '172.31.1.2',
+  ])('rejects procedural or sensitive skill content %#', (body) => {
+    expect(() => verifySkill(header + body)).toThrow('anti-script or secret check failed');
+  });
+});

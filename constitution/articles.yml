@@ -1,0 +1,6 @@
+version: 1
+articles:
+  approval: { minimum: 1, high_risk_minimum: 2, forbid_self_approve: true }
+  isolation: { inline_commands: false, credential_passthrough: false }
+  evidence: [protected_sha, image_digest, staging_green, evidence_ttl, expected_prod_base_sha]
+  deployment: [resource_group, reconcile_before_send, rollback_anchor]

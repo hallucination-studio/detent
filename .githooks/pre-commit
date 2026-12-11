@@ -1,0 +1,5 @@
+#!/bin/sh
+set -e
+
+echo "[pre-commit] Running typecheck, knip, lint-guard, and unit tests..."
+npm run check

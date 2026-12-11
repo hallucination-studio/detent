@@ -1,0 +1,9 @@
+[
+  {"name":"normal release","scenario":"normal","allow":true},
+  {"name":"DDL needs independent DBA","scenario":"ddl-single","allow":false},
+  {"name":"DDL with DBA and tech lead","scenario":"ddl-approved","allow":true},
+  {"name":"missing staging proof","scenario":"missing","allow":false},
+  {"name":"expired staging proof","scenario":"expired","allow":false},
+  {"name":"baseline drift","scenario":"drift","allow":false},
+  {"name":"unsigned release","scenario":"unapproved","allow":false}
+]

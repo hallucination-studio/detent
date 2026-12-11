@@ -1,0 +1,309 @@
+import { createHmac } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { afterEach, expect, it, vi } from 'vitest';
+import { parse } from 'yaml';
+import { requireSop } from '../../constitution/verify-sop-dag.js';
+import { compileSop } from '../compile-sop.js';
+import { runProtectedBlock } from '../deploy-verify.js';
+import { createReleaseManifest, loadPolicy, manifestSha256 } from '../release.js';
+
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+const root = process.cwd(),
+  sopPath = 'sop/services/orders.sop.yml';
+const sha = 'a'.repeat(40),
+  base = 'b'.repeat(40),
+  image = 'sha256:' + 'c'.repeat(64);
+const jobId = '1420',
+  jmsJob = '874aa756-d9ca-4af8-bc44-14ddadd170af',
+  asset = '04767eb7-1891-4cdf-ae19-25a76531956d',
+  receipt = 'b174d253-01d2-4430-959d-8ee3598df50f';
+const req = {
+  projectId: 23,
+  issueIid: 320,
+  speakerId: 7,
+  service: 'orders',
+  target_env: 'dev' as const,
+  git_sha: sha,
+  image_digest: image,
+  linked_issues: ['#301'],
+};
+
+it.each([
+  ['dev', 'protected environment', null],
+  ['prod', 'protected environment', null],
+  ['prod', 'EE unprotected', 'unprotected_environment'],
+  ['prod', 'CE Maintainer', null],
+  ['prod', 'CE Developer push', 'unprotected_environment'],
+  ['prod', 'EE hidden collection', 'unprotected_environment'],
+  ['prod', 'collection forbidden', 'GitLab HTTP 403'],
+  ['prod', 'unavailable', 'GitLab HTTP 503'],
+] as const)(
+  'executes signed %s jobs with %s through the real protected entry point',
+  async (target, protection, gateError) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(new Date('2026-03-10T04:00:00Z'));
+    const dir = mkdtempSync(join(tmpdir(), 'detent-protected-')),
+      db = join(dir, 'ledger.sqlite');
+    writeFileSync(db, '');
+    const when = new Date();
+    const proof = {
+      sha,
+      digest: image,
+      green: true as const,
+      finished_at: when.toISOString(),
+      job_id: 17,
+      url: 'https://gitlab.example/orders/-/jobs/17',
+    };
+    const m = createReleaseManifest(
+      requireSop(sopPath),
+      loadPolicy(),
+      { ...req, target_env: target },
+      {
+        build: proof,
+        staging: target === 'prod' ? { ...proof, job_id: 18, url: proof.url.replace('17', '18') } : null,
+        protected_sha: sha,
+        expected_prod_base_sha: base,
+        changed_paths: [],
+        gitlab_freeze: false,
+      },
+      when,
+    );
+    const hash = manifestSha256(m),
+      input = { projectId: 23, issueIid: 320, proposalNoteId: 100, manifest_sha256: hash };
+    const pipeline = parse(compileSop(sopPath, { target, input }));
+    for (const [key, val] of Object.entries({
+      ...pipeline.variables,
+      CI_COMMIT_REF_PROTECTED: 'true',
+      CI_COMMIT_REF_NAME: 'main',
+      CI_DEFAULT_BRANCH: 'main',
+      CI_PIPELINE_SOURCE: 'parent_pipeline',
+      CI_API_V4_URL: 'https://gitlab.example/api/v4',
+      DETENT_GITLAB_TOKEN: 'only-ci',
+      DETENT_ORDERS_PROJECT_IDS: '23',
+      DETENT_BOT_ID: '9',
+      CI_JOB_URL: 'https://gitlab.example/orders/-/jobs/' + jobId,
+      CI_JOB_ID: jobId,
+      CI_PROJECT_ID: '23',
+      CI_COMMIT_SHA: 'd'.repeat(40),
+      CI_PIPELINE_ID: '32',
+      DETENT_RECONCILE_DB: db,
+      DETENT_ATTESTATION_KEY: 'attestation',
+      JMS_URL: 'https://jms.example',
+      JMS_TOKEN: 'only-jms',
+      JMS_JOB_ID: jmsJob,
+      DETENT_PROBE_URL: 'https://monitor.example/health',
+      DETENT_PROBE_TOKEN: 'only-probe',
+      DETENT_CALLBACK_URL: 'https://bot.example/callbacks/verification',
+      DETENT_CALLBACK_SECRET: 'only-callback',
+    }))
+      vi.stubEnv(key, String(val));
+    const proposal = {
+      id: 100,
+      body:
+        '### 发布确认\n<details><summary>冻结清单 JSON</summary><pre>' +
+        JSON.stringify(m) +
+        '</pre></details>',
+      author: { id: 9 },
+      system: false,
+    };
+    let sent = 0,
+      observed = false;
+    let parameters: Record<string, string> = {};
+    const callbacks: Record<string, unknown>[] = [];
+    const issues: string[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string | URL, options: RequestInit) => {
+        const u = new URL(url),
+          path = u.pathname,
+          body = options.body ? JSON.parse(String(options.body)) : undefined;
+        const ok = (value: unknown) =>
+          new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } });
+        if (u.hostname === 'bot.example') {
+          expect(new Headers(options.headers).get('X-Detent-Signature')).toBe(
+            createHmac('sha256', 'only-callback').update(String(options.body)).digest('hex'),
+          );
+          callbacks.push(body);
+          return ok({});
+        }
+        if (u.hostname === 'monitor.example') {
+          observed = true;
+          return ok({
+            sha: target === 'prod' ? base : sha,
+            image_digest: image,
+            ready: true,
+            restarts: 0,
+            error_rate: 0,
+            p99_ms: target === 'prod' && sent === 1 ? 1000 : 80,
+            observed_at: new Date().toISOString(),
+            service: 'orders',
+            environment: target,
+          });
+        }
+        if (u.hostname === 'jms.example') {
+          expect(new Headers(options.headers).get('Authorization')).toBe('Bearer only-jms');
+          if (path === '/api/v1/ops/jobs/' + jmsJob + '/')
+            return ok({ type: 'playbook', assets: [asset], nodes: [] });
+          if (path === '/api/v1/assets/assets/' + asset + '/') return ok({ name: 'orders-' + target });
+          if (path === '/api/v1/ops/job-executions/' && options.method === 'POST') {
+            sent++;
+            parameters = body.parameters;
+            return ok({ id: receipt });
+          }
+          if (path.endsWith('/' + receipt + '/'))
+            return ok({ id: receipt, job: jmsJob, is_finished: true, is_success: true, parameters });
+        }
+        if (u.hostname === 'gitlab.example') {
+          expect(new Headers(options.headers).get('PRIVATE-TOKEN')).toBe('only-ci');
+          const suffix = path.replace(/^\/api\/v4\/projects\/23/, '');
+          if (path === '/api/v4/user') return ok({ id: 9 });
+          if (suffix === '') return ok({ default_branch: 'main' });
+          if (suffix === '/issues/320')
+            return ok({ labels: [], web_url: 'https://gitlab.example/orders/-/issues/320' });
+          if (suffix === '/issues/320/notes') {
+            if (options.method === 'POST') {
+              issues.push(body.body);
+              return ok({ id: 222 });
+            }
+            return ok([proposal, { id: 101, body: 'approve ' + hash, author: { id: 61 }, system: false }]);
+          }
+          if (suffix === '/jobs/' + jobId)
+            return ok({
+              name: 'detent_' + process.env.DETENT_STAGE,
+              ref: 'main',
+              pipeline: { id: 32, sha: 'd'.repeat(40) },
+              user: { id: 61 },
+            });
+          if (path === '/api/v4/users/61')
+            return ok({ id: 61, username: 'orders-lead', state: 'active', bot: false });
+          if (suffix === '/members/all/61') return ok({ id: 61, state: 'active', access_level: 40 });
+          if (suffix === '/protected_environments/orders%2Fprod') {
+            if (protection === 'protected environment') return ok({ name: 'orders/prod' });
+            return new Response(null, { status: protection === 'unavailable' ? 503 : 404 });
+          }
+          if (suffix === '/protected_environments') {
+            if (protection === 'EE unprotected') return ok([]);
+            return new Response(null, { status: protection === 'collection forbidden' ? 403 : 404 });
+          }
+          if (path === '/api/v4/metadata') return ok({ enterprise: protection === 'EE hidden collection' });
+          if (suffix === '/protected_branches/main')
+            return ok({
+              allow_force_push: false,
+              merge_access_levels: [{ access_level: 40 }],
+              push_access_levels: [{ access_level: protection === 'CE Developer push' ? 30 : 40 }],
+            });
+          if (suffix === '/repository/branches/main') return ok({ protected: true, commit: { id: sha } });
+          if (suffix === '/repository/merge_base') return ok({ id: sha });
+          if (suffix === '/pipelines') return ok([{ id: 52, sha, ref: 'main', source: 'push' }]);
+          if (suffix === '/pipelines/52/jobs')
+            return ok([
+              {
+                id: 17,
+                name: 'build_and_attest',
+                ref: 'main',
+                status: 'success',
+                web_url: proof.url,
+                finished_at: proof.finished_at,
+                commit: { id: sha },
+                pipeline: { id: 52 },
+              },
+              {
+                id: 18,
+                name: 'staging_verify',
+                ref: 'main',
+                status: 'success',
+                web_url: proof.url.replace('17', '18'),
+                finished_at: proof.finished_at,
+                commit: { id: sha },
+                pipeline: { id: 52 },
+              },
+            ]);
+          if (suffix === '/jobs/18/artifacts/detent/staging.json')
+            return ok({
+              service: 'orders',
+              git_sha: sha,
+              image_digest: image,
+              green: true,
+              environment: 'staging',
+            });
+          if (suffix === '/jobs/17/artifacts/detent/build.json')
+            return ok({ service: 'orders', git_sha: sha, image_digest: image });
+          if (suffix === '/freeze_periods') return ok([]);
+          if (suffix === '/deployments') {
+            if (options.method === 'POST') {
+              expect(body).toMatchObject({ environment: 'orders/dev', sha });
+              return ok({ id: 3 });
+            }
+            return ok([
+              {
+                sha: base,
+                ref: 'main',
+                status: 'success',
+                environment: { name: u.searchParams.get('environment') },
+              },
+            ]);
+          }
+          if (suffix === '/repository/compare') return ok({ diffs: [], compare_timeout: false });
+          if (suffix === '/repository/tree' || suffix.endsWith('/merge_requests')) return ok([]);
+          if (suffix === '/jobs/17') return ok({ user: { id: 60 } });
+        }
+        throw Error('unexpected fixture endpoint ' + path);
+      }),
+    );
+    try {
+      vi.stubEnv('DETENT_STAGE', 'build');
+      await runProtectedBlock('build_and_attest', dir);
+      const proofPath = join(dir, 'build-attestation.json');
+      const signed = readFileSync(proofPath, 'utf8');
+      vi.stubEnv('DETENT_STAGE', 'dev_smoke');
+      writeFileSync(proofPath, signed.replace('"signature":"', '"signature":"0'));
+      await expect(runProtectedBlock('deploy_and_smoke', dir)).rejects.toThrow();
+      expect(sent).toBe(0);
+      writeFileSync(proofPath, signed);
+      await runProtectedBlock('deploy_and_smoke', dir);
+      if (target === 'prod') {
+        for (const [stage, block] of [
+          ['staging_verify', 'deploy_and_smoke'],
+          ['scan', 'blast_radius_scan'],
+          ['prod_gate', 'human_approval_gate'],
+        ]) {
+          vi.stubEnv('DETENT_STAGE', stage);
+          if (stage === 'prod_gate' && gateError) {
+            await expect(runProtectedBlock(block!, dir)).rejects.toThrow(gateError);
+            expect(sent).toBe(0);
+            return;
+          }
+          await runProtectedBlock(block!, dir);
+        }
+        vi.stubEnv('DETENT_STAGE', 'prod_canary');
+        await expect(runProtectedBlock('progressive_canary', dir)).rejects.toThrow('ROLLED_BACK');
+        expect(sent).toBe(2);
+        expect(parameters.action).toBe('rollback');
+        expect(callbacks.map((c) => c.type)).toEqual(['rollback_alert', 'verification_result']);
+        expect(callbacks[1]!.status).toBe('ROLLED_BACK');
+        return;
+      }
+      expect(sent).toBe(1);
+      expect(observed).toBe(true);
+      expect(callbacks).toEqual([
+        expect.objectContaining({
+          type: 'verification_result',
+          status: 'SUCCEEDED',
+          projectId: 23,
+          issueIid: 320,
+        }),
+      ]);
+      expect(issues.at(-1)).toContain(sha);
+      expect(JSON.parse(readFileSync(join(dir, 'dev_smoke.json'), 'utf8')).status).toBe('SUCCEEDED');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);

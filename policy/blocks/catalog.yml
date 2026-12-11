@@ -1,0 +1,24 @@
+block/build_and_attest:
+  environments: [none]
+  parameters: {}
+  guarantees: [protected_sha, image_digest]
+block/deploy_and_smoke:
+  environments: [dev, staging]
+  parameters: {smoke_suite: suite, evidence_ttl: ttl}
+  guarantees: [smoke_evidence]
+block/blast_radius_scan:
+  environments: [none]
+  parameters: {}
+  guarantees: [risk_scan, expected_prod_base_sha]
+block/human_approval_gate:
+  environments: [none]
+  parameters: {min_approvals: approvals, forbid_self_approve: enabled}
+  guarantees: [approval]
+block/progressive_canary:
+  environments: [prod]
+  parameters: {steps: percentages, bake_minutes: minutes, auto_rollback_on: thresholds}
+  guarantees: [resource_group, reconcile_before_send, rollback_anchor]
+block/jms_reconcile_deploy:
+  environments: [prod]
+  parameters: {steps: percentages, bake_minutes: minutes, auto_rollback_on: thresholds}
+  guarantees: [resource_group, reconcile_before_send, rollback_anchor]

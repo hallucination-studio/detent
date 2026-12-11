@@ -62,17 +62,14 @@
   disabled: true
 - id: agent-team
   disabled: true
-- id: tool-todo
+- id: mcp-resources
   disabled: true
 
-# 5. 收口本地文件系统为只读
+# 5. 关闭模型的宿主文件读取与搜索，声明式规则经受控 MCP 提供
 - id: tool-fs
-  config:
-    read: true
-    readImage: false
-    write: false
-    edit: false
-    applyPatch: false
+  disabled: true
+- id: tool-fs-search
+  disabled: true
 
 # 6. 接管只读团队技能与受控交付 MCP 服务
 - id: skill-filesystem

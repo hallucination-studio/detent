@@ -1,0 +1,14 @@
+- id: llm-pi-ai
+  config:
+    providers:
+      openai-compatible:
+        api: openai-completions
+        apiKeyEnv: DEEPSEEK_API_KEY
+        baseURL: !!js process.env.DEEPSEEK_BASE_URL
+        compat: !!js >-
+          process.env.BOT_THINKING_FORMAT ? { thinkingFormat: process.env.BOT_THINKING_FORMAT } : undefined
+        models:
+          - id: !!js process.env.model
+            reasoningEfforts: !!js >-
+              process.env.BOT_REASONING_EFFORT ? { off: null, minimal: 'minimal', low: 'low',
+              medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' } : undefined

@@ -1,7 +1,6 @@
 import { fork } from 'node:child_process';
-import { DatabaseSync } from 'node:sqlite';
-import { chmod, chown, lstat, mkdir } from 'node:fs/promises';
-import { resolve, join } from 'node:path';
+import { chmod, lstat, mkdir, readlink, symlink, unlink } from 'node:fs/promises';
+import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Job } from './auth.js';
 import type { WorkerJob } from './worker.js';
@@ -10,44 +9,48 @@ export type Runner = (job: Job, turnToken: string) => Promise<string>;
 type Config = {
   dataRoot: string;
   patch: string;
+  rulesRoot?: string;
   mcpUrl: string;
   timeoutMs: number;
   env: NodeJS.ProcessEnv;
-  users?: { first: number; count: number; gid: number };
 };
+async function needsRuleLink(path: string, target: string) {
+  try {
+    if (!(await lstat(path)).isSymbolicLink()) throw Error('occupied worker rule path: ' + path);
+    if ((await readlink(path)) === target) return false;
+    await unlink(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  return true;
+}
+
 export function issueRunner(cfg: Config): Runner {
+  const patch = resolve(cfg.patch);
+  const { rulesRoot: published = dirname(dirname(patch)) } = cfg;
+  const rulesRoot = resolve(published);
   return async (job, token) => {
-    const id = job.actor.projectId + '-' + job.actor.issueIid;
+    const id = `${job.actor.projectId}-${job.actor.issueIid}`;
     const root = resolve(cfg.dataRoot, 'issues', id),
       cwd = join(root, 'worktree'),
       home = join(root, 'session-home');
-    await mkdir(root, { recursive: true, mode: 0o711 });
-    const users = cfg.users;
-    let uid: number | undefined;
-    if (users) {
-      // Stable, non-recycled OS identities keep one issue's files private from every other worker.
-      const sessions = new DatabaseSync(join(cfg.dataRoot, 'bot', 'inbox.sqlite'));
-      try {
-        sessions.exec(
-          'CREATE TABLE IF NOT EXISTS sessions(slot INTEGER PRIMARY KEY, issue_key TEXT NOT NULL UNIQUE)',
-        );
-        sessions.prepare('INSERT OR IGNORE INTO sessions(issue_key) VALUES(?)').run(id);
-        const slot = Number(sessions.prepare('SELECT slot FROM sessions WHERE issue_key=?').get(id)!.slot);
-        uid = users.first + slot - 1;
-        if (slot > users.count || uid === process.getuid?.() || uid < 1)
-          throw Error('worker UID allocation unavailable');
-      } finally {
-        sessions.close();
-      }
-    }
-    for (const dir of [cwd, home]) {
+    for (const dir of [dirname(root), root, cwd, home]) {
       await mkdir(dir, { recursive: true, mode: 0o700 });
       if (!(await lstat(dir)).isDirectory()) throw Error('invalid issue directory');
-      if (uid !== undefined) {
-        await chown(dir, uid, users!.gid);
-        await chmod(dir, 0o700);
-      }
+      await chmod(dir, 0o700);
     }
+    for (const entry of ['constitution', 'sop', 'policy', 'skills']) {
+      // Remove links left by older worktrees without touching their targets.
+      const path = join(cwd, entry);
+      const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== 'ENOENT') throw error;
+      });
+      if (!existing) continue;
+      if (!existing.isSymbolicLink()) throw Error('occupied worker rule path: ' + path);
+      await unlink(path);
+    }
+    if (await needsRuleLink(join(cwd, 'AGENTS.md'), join(rulesRoot, 'dsh/AGENTS.md')))
+      await symlink(join(rulesRoot, 'dsh/AGENTS.md'), join(cwd, 'AGENTS.md'));
     const env: NodeJS.ProcessEnv = { HOME: home, BOT_MCP_URL: cfg.mcpUrl, BOT_TURN_TOKEN: token };
     for (const key of [
       'PATH',
@@ -55,15 +58,20 @@ export function issueRunner(cfg: Config): Runner {
       'NODE_EXTRA_CA_CERTS',
       'SSL_CERT_FILE',
       'DEEPSEEK_API_KEY',
+      'DEEPSEEK_BASE_URL',
+      'provider',
+      'model',
       'BOT_SKILLS_DIR',
+      'BOT_REASONING_EFFORT',
+      'BOT_MAX_TOKENS',
+      'BOT_THINKING_FORMAT',
     ]) {
       if (cfg.env[key]) env[key] = cfg.env[key];
     }
     const ts = import.meta.url.endsWith('.ts');
-    const child = fork(fileURLToPath(new URL(ts ? './worker.ts' : './worker.js', import.meta.url)), [], {
+    const workerPath = fileURLToPath(new URL(ts ? './worker.ts' : './worker.js', import.meta.url));
+    const child = fork(workerPath, [], {
       cwd,
-      uid,
-      gid: users?.gid,
       env,
       detached: true,
       stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
@@ -72,7 +80,7 @@ export function issueRunner(cfg: Config): Runner {
     const request: WorkerJob = {
       cwd,
       home,
-      patch: resolve(cfg.patch),
+      patch,
       sessionId: id,
       job,
       timeoutMs: cfg.timeoutMs,

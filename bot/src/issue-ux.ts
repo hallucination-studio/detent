@@ -25,7 +25,7 @@ export function redact(input: string): string {
     .replace(/\beyJ[\w-]+\.eyJ[\w-]+\.[\w-]+/g, '[redacted]')
     .replace(/\bBearer\s+[^\s"'<>]+/gi, 'Bearer [redacted]')
     .replace(
-      /(["']?[\w-]*(?:token|password|passwd|secret|api[_-]?key|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;<>]+)/gi,
+      /(?<![\w-])(["']?[\w-]*(?:token|password|passwd|secret|api[_-]?key|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;<>]+)/gi,
       '$1[redacted]',
     )
     .replace(/(https?:\/\/)[^/\s@]+:[^/\s@]+@/gi, '$1[redacted]@')
@@ -93,7 +93,7 @@ export function releaseCard(
   ].join('\n\n');
 }
 export function sopCard(summary: string, graph: string, replay: string, mode: string, url: string) {
-  return `### SOP 变更审查\n\n${plain(summary)}\n\n${graph}\n\nL0 宪法校验通过。历史回放 ${plain(replay)}。建议生效范围 ${plain(mode)}。\n\n由 SOP CODEOWNERS 审批。 [候选 MR](${url})`;
+  return `### SOP 变更审查\n\n${plain(summary)}\n\n${graph}\n\nL0 宪法校验通过。历史回放 ${plain(replay)}。建议生效范围 ${plain(mode)}。\n\n等待受保护分支 Maintainer 或 CODEOWNERS 审批。 [候选 MR](${url})`;
 }
 export function clarification(question: string, options: string[]) {
   if (options.length < 2 || options.length > 3) throw new Error('expected 2–3 choices');

@@ -1,5 +1,6 @@
 import { createServer, type IncomingMessage } from 'node:http';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, readFileSync } from 'node:fs';
+import { getCACertificates, setDefaultCACertificates } from 'node:tls';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
@@ -52,7 +53,7 @@ async function readBody(req: IncomingMessage) {
 export function createBot(cfg: Config, gl: GitLab, run: Runner) {
   const audit =
     cfg.audit ?? ((entry: ToolAudit) => console.info(JSON.stringify({ event: 'mcp_call', ...entry })));
-  mkdirSync(cfg.dataRoot, { recursive: true, mode: 0o711 });
+  mkdirSync(cfg.dataRoot, { recursive: true, mode: 0o700 });
   mkdirSync(join(cfg.dataRoot, 'bot'), { recursive: true, mode: 0o700 });
   const progress = (job: Job) => 'turn:' + job.actor.triggerEventId;
   const queue = new Inbox(join(cfg.dataRoot, 'bot', 'inbox.sqlite'), consume, async (job, reason) => {
@@ -79,9 +80,11 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     const response = await run(job, signTurn(a, cfg.turnKey));
     let body = plain(response);
     try {
+      const reply = response.trim();
+      const fenced = /^```json[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/i.exec(reply);
       const decision = z
         .strictObject({ question: z.string().min(1), options: z.array(z.string().min(1)).min(2).max(3) })
-        .parse(JSON.parse(response));
+        .parse(JSON.parse(fenced?.[1] ?? reply));
       body = clarification(decision.question, decision.options);
       await gl.state(a, 'bot::waiting-approval');
     } catch {
@@ -99,9 +102,9 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
           ? 'bot::blocked'
           : a.eventKind === 'pipeline_event'
             ? 'bot::deploying'
-            : tools.active(a)
-              ? 'bot::waiting-approval'
-              : 'bot::done',
+            : a.eventKind === 'verification_result' && !tools.active(a)
+              ? 'bot::done'
+              : 'bot::waiting-approval',
       );
     }
   }
@@ -130,6 +133,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       noteId;
     if (issueEvent) {
       if (issue.author.id !== id && obj.action === 'open') throw Error('access_denied');
+      if (!message.trim()) return;
     } else {
       noteId = positive.parse(obj.id);
       const note = await gl.api<Note>(issuePath(key) + '/notes/' + noteId);
@@ -137,32 +141,12 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       message = note.body;
     }
     const approval = /^approve\s+([a-f0-9]{64})$/.exec(message.trim());
-    let isSop =
-      /(?:^\/sop\b|调整流程|改流程|(?:调整|修改|新增|增加|加).{0,20}(?:冻结窗|冻窗|灰度|SOP)|\b(?:change|adjust|update|add|remove)\b.{0,40}\b(?:SOP|freeze window|canary|approval gate)\b)/i.test(
-        message + ' ' + (issueEvent ? issue.title : ''),
-      );
-    if (
-      !isSop &&
-      id === issue.author.id &&
-      /^(?:同意|确认|接受|approve|accept)\s*(?:这[条项])?\s*(?:流程建议|SOP 建议|SOP suggestion)(?:[。.!！]|\s|$)/iu.test(
-        message.trim(),
-      )
-    ) {
-      const hints = queue.db
-        .prepare(
-          "SELECT note_url FROM lessons WHERE source_project=? AND issue=? AND state='active' AND note_url IS NOT NULL AND json_extract(body,'$.sop_improvement_hint') IS NOT NULL",
-        )
-        .all(key.projectId, key.issueIid);
-      isSop =
-        hints.some((h) => message.includes(String(h.note_url))) ||
-        (hints.length === 1 && !message.includes('://'));
-    }
     const actor = binding.parse({
       ...key,
       speakerId: id,
       speakerUsername: author.username,
       triggerEventId: eventId,
-      eventKind: approval ? 'approval_event' : isSop ? 'sop_change_request' : 'issue_comment',
+      eventKind: approval ? 'approval_event' : 'issue_comment',
     });
     if (
       queue.put({
@@ -178,13 +162,41 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     }
   }
 
+  async function mergeRequest(payload: Record<string, any>) {
+    const mr = payload.object_attributes;
+    if (!mr || !['open', 'update', 'reopen'].includes(mr.action)) return;
+    const track = /^detent\/(sop|skills)-/.exec(mr.source_branch)?.[1];
+    if (!track) return;
+    const project = await gl.project(cfg.repo);
+    if (mr.target_branch !== project.default_branch) return;
+    const iid = positive.parse(mr.iid);
+    const sha = z.string().regex(/^[a-f0-9]{40}$/).parse(mr.last_commit?.id);
+    const current = await gl.api<{ state: string; sha: string; source_branch: string; target_branch: string }>(
+      `/projects/${cfg.repo}/merge_requests/${iid}`,
+    );
+    if (
+      current.state !== 'opened' ||
+      current.sha !== sha ||
+      current.source_branch !== mr.source_branch ||
+      current.target_branch !== project.default_branch
+    )
+      return;
+    await gl.launchPipeline(cfg.repo, project.default_branch, {
+      purpose: track,
+      mr_iid: String(iid),
+      head_sha: sha,
+    });
+  }
+
   async function system(payload: Record<string, any>, eventId: string) {
     const project = positive.parse(payload.project?.id ?? payload.project_id);
+    if (['deployment', 'environment'].includes(String(payload.object_kind))) await tools.refreshAll(project);
+    const status = String(payload.object_attributes?.status ?? payload.build_status ?? payload.status ?? '');
+    if (!['failed', 'canceled', 'manual'].includes(status)) return;
     let pipelineId =
       payload.object_kind === 'pipeline'
         ? payload.object_attributes?.id
         : (payload.pipeline_id ?? payload.deployable?.pipeline?.id);
-    if (['deployment', 'environment'].includes(String(payload.object_kind))) await tools.refreshAll(project);
     if (!pipelineId) {
       let jobId = payload.deployable_id ?? payload.build_id;
       if (
@@ -234,12 +246,21 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
         const issues = await gl.list<{ iid: number; project_id: number }>(
           `/projects/${project}/merge_requests/${mr.iid}/closes_issues`,
         );
-        for (const issue of issues)
-          if (issue.project_id === project) keys.push({ project, issue: issue.iid });
+        for (const linked of issues) {
+          if (linked.project_id !== project) continue;
+          const issue = await gl.issue({ projectId: project, issueIid: linked.iid });
+          if (
+            issue.state === 'opened' &&
+            issue.labels.some((label) => label === 'bot::working' || label === 'bot::deploying')
+          )
+            keys.push({ project, issue: linked.iid });
+        }
       }
     }
-    for (const k of keys) {
-      if (Number(k.project) !== project && project !== cfg.repo) continue;
+    const targets = keys.filter((k) => Number(k.project) === project || project === cfg.repo);
+    if (!targets.length) return;
+    const failedJobs = await gl.failedJobs(project, pipelineId).catch(() => []);
+    for (const k of targets) {
       const actor = binding.parse({
         projectId: k.project,
         issueIid: k.issue,
@@ -252,8 +273,9 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
         actor,
         event: {
           kind: payload.object_kind,
-          status: payload.object_attributes?.status ?? payload.build_status ?? payload.status,
+          status,
           pipeline_id: pipelineId,
+          failed_jobs: failedJobs,
         },
       });
     }
@@ -328,6 +350,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
           .max(200)
           .parse(req.headers['x-gitlab-event-uuid'] ?? req.headers['idempotency-key']);
         if (['issue', 'note'].includes(payload.object_kind)) await human(payload, eventId);
+        else if (payload.object_kind === 'merge_request' && project === cfg.repo) await mergeRequest(payload);
         else if (['pipeline', 'build', 'deployment', 'environment'].includes(payload.object_kind))
           await system(payload, eventId);
       }
@@ -361,6 +384,13 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  if (process.env.NODE_EXTRA_CA_CERTS && !getCACertificates('extra').length) {
+    // Node initializes TLS before loading --env-file on some versions.
+    setDefaultCACertificates([
+      ...getCACertificates('default'),
+      readFileSync(process.env.NODE_EXTRA_CA_CERTS),
+    ]);
+  }
   const must = (name: string) => z.string().min(1).parse(process.env[name]);
   const root = resolve(process.env.DETENT_RULES_ROOT ?? '.');
   const dataRoot = resolve(must('BOT_DATA_ROOT'));
@@ -395,12 +425,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     gitlab,
     issueRunner({
       dataRoot,
+      rulesRoot: root,
       patch: join(root, 'dsh/ops.patch.yml'),
-      users: {
-        first: positive.parse(Number(must('BOT_WORKER_UID_BASE'))),
-        count: positive.parse(Number(must('BOT_WORKER_UID_COUNT'))),
-        gid: positive.parse(Number(must('BOT_WORKER_GID'))),
-      },
       mcpUrl: must('BOT_MCP_URL'),
       timeoutMs: Math.min(850_000, positive.parse(Number(process.env.BOT_TIMEOUT_MS ?? 600_000))),
       env: process.env,

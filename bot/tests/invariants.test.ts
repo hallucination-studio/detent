@@ -1,11 +1,12 @@
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, readlink, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { expect, it } from 'vitest';
+import { join, resolve } from 'node:path';
+import { expect, it, vi } from 'vitest';
 import { type Binding, type Job, signTurn, verifyTurn, verifyCallback } from '../src/auth.js';
 import { clarification, labelChange, labels, plain, redact } from '../src/issue-ux.js';
 import { Inbox } from '../src/queue.js';
 import { issueRunner } from '../src/runner.js';
+import { runIssue } from '../src/worker.js';
 
 const actor: Binding = {
   projectId: 1,
@@ -107,12 +108,93 @@ it('recovers interrupted turns into a blocked outcome before the next turn', asy
     await rm(root, { recursive: true, force: true });
   }
 });
+it('coalesces queued comments within speaker and event boundaries using the latest binding', async () => {
+  const consume = vi.fn(async (_job: Job) => {});
+  const blocked = vi.fn(async () => {});
+  const q = new Inbox(':memory:', consume, blocked);
+  try {
+    const put = (id: string, speakerId: number, message: string, eventKind = actor.eventKind, execution?: string) =>
+      q.put({ actor: { ...actor, speakerId, speakerUsername: 'user' + speakerId, triggerEventId: id, eventKind },
+        event: { message, id } }, execution);
+    put('a', 1, 'first');
+    put('b', 1, 'second');
+    put('c', 1, 'first');
+    put('d', 1, '  ');
+    put('e', 2, 'other speaker');
+    put('f', 2, 'approval', 'approval_event');
+    put('g', 2, 'comment');
+    put('h', 2, 'verification', 'verification_result', 'verify');
+    put('i', 2, 'before execution');
+    put('j', 2, 'execution', 'issue_comment', 'other');
+    put('k', 2, 'after execution');
+    q.start();
+    await q.idle();
+    expect(blocked).not.toHaveBeenCalled();
+    expect(consume.mock.calls.map(([job]) => [job.actor.triggerEventId, job.actor.speakerId, job.event.id, job.event.message]))
+      .toEqual([
+        ['d', 1, 'd', 'first\n\nsecond'], ['e', 2, 'e', 'other speaker'], ['f', 2, 'f', 'approval'],
+        ['g', 2, 'g', 'comment'], ['h', 2, 'h', 'verification'], ['i', 2, 'i', 'before execution'],
+        ['j', 2, 'j', 'execution'], ['k', 2, 'k', 'after execution'],
+      ]);
+    expect(q.db.prepare("SELECT count(*) AS n FROM inbox WHERE phase='done' AND payload='{}'").get()?.n).toBe(11);
+  } finally {
+    await q.close();
+  }
+});
+
+it('recovers every running comment separately if a coalesced turn cannot report its failure', async () => {
+  const statuses: string[][] = [];
+  const consume = vi.fn(async () => {
+    statuses.push(q.db.prepare('SELECT phase FROM inbox ORDER BY seq').all().map((row) => String(row.phase)));
+    throw Error('turn failed');
+  });
+  const blocked = vi.fn(async (_job: Job, reason: string) => {
+    if (reason === 'turn failed') throw Error('note unavailable');
+  });
+  const q = new Inbox(':memory:', consume, blocked);
+  try {
+    for (const id of ['one', 'two'])
+      q.put({ actor: { ...actor, triggerEventId: id }, event: { message: id } });
+    q.start();
+    await q.idle();
+    expect(statuses).toEqual([['running', 'running']]);
+    expect(blocked.mock.calls.map(([job, reason]) => [job.actor.triggerEventId, job.event.message, reason])).toEqual([
+      ['two', 'one\n\ntwo', 'turn failed'],
+      ['one', 'one', 'worker interrupted'],
+      ['two', 'two', 'worker interrupted'],
+    ]);
+    expect(q.db.prepare("SELECT count(*) AS n FROM inbox WHERE phase='done' AND payload='{}'").get()?.n).toBe(2);
+  } finally {
+    await q.close();
+  }
+});
+
+it.each([
+  ['BOT_REASONING_EFFORT', 'unknown'], ['BOT_MAX_TOKENS', 'many'], ['BOT_MAX_TOKENS', '-1'], ['BOT_MAX_TOKENS', '1.5'],
+])('rejects invalid %s=%s before booting DSH', async (key, value) => {
+  const root = await mkdtemp(join(tmpdir(), 'detent-worker-options-'));
+  try {
+    vi.stubEnv(key, value);
+    await expect(runIssue({ cwd: root, home: root, patch: 'dsh/ops.patch.yml',
+      sessionId: 'invalid', job: { actor, event: {} }, timeoutMs: 1000 })).rejects.toThrow(key);
+  } finally {
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  }
+});
 it('rejects a worker credential override before launching DSH', async () => {
   const root = await mkdtemp(join(tmpdir(), 'detent-isolation-'));
   try {
     const dir = join(root, 'issues/1-320/session-home');
+    const cwd = join(root, 'issues/1-320/worktree');
     await mkdir(dir, { recursive: true });
+    await mkdir(cwd);
     await writeFile(join(dir, '.credentials.yaml'), '{}');
+    const stale = join(root, 'old-instructions');
+    await writeFile(stale, 'old rules');
+    const instructions = join(cwd, 'AGENTS.md');
+    await symlink(stale, instructions);
+    await symlink(resolve('policy'), join(cwd, 'policy'));
     const run = issueRunner({
       dataRoot: root,
       patch: 'dsh/ops.patch.yml',
@@ -121,6 +203,20 @@ it('rejects a worker credential override before launching DSH', async () => {
       env: {},
     });
     await expect(run({ actor, event: {} }, 'test')).rejects.toThrow('unexpected credential file');
+    expect(await readlink(instructions)).toBe(resolve('dsh/AGENTS.md'));
+    expect(await readFile(stale, 'utf8')).toBe('old rules');
+    expect(await readFile(instructions, 'utf8')).toContain('Issue 工作契约');
+    for (const path of ['constitution', 'sop', 'policy', 'skills'])
+      await expect(lstat(join(cwd, path))).rejects.toMatchObject({ code: 'ENOENT' });
+    for (const path of [join(root, 'issues'), join(root, 'issues/1-320'), cwd, dir])
+      expect((await lstat(path)).mode & 0o777).toBe(0o700);
+    const original = await lstat(instructions);
+    await expect(run({ actor, event: {} }, 'test')).rejects.toThrow('unexpected credential file');
+    expect((await lstat(instructions)).ino).toBe(original.ino);
+    await rm(instructions);
+    await writeFile(instructions, 'existing file');
+    await expect(run({ actor, event: {} }, 'test')).rejects.toThrow('occupied worker rule path');
+    expect(await readFile(instructions, 'utf8')).toBe('existing file');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

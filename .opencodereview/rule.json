@@ -1,125 +1,70 @@
 {
   "include": [
-    "examples/hub-workspace/.claude/agents/**/*.md",
-    "examples/hub-workspace/**/AGENTS.md",
-    "examples/hub-workspace/**/CLAUDE.md",
-    "examples/hub-workspace/**/SKILL.md"
+    "AGENTS.md",
+    "docs/**/*.md",
+    "skills/**/*.md",
+    "sop/**/*.sop.yml",
+    "dsh/**/*.yml",
+    "constitution/**/*.yml",
+    "policy/**/*.yml",
+    ".gitlab-ci.yml",
+    ".gitlab/CODEOWNERS"
   ],
   "rules": [
     {
-      "path": "packages/*/tests/**/*.ts",
+      "path": "bot/src/**/*.ts",
       "merge_system_rule": true,
-      "rule": "用可观测输出、持久状态、权限拒绝和故障恢复验证业务不变量。使用真实组件或边界替身，表驱动覆盖同构边界。避免复述 Mock 调用、SQL 拼装、静态类型、透传或生产公式。辅助代码应暴露意外异常，保持夹具简单。"
+      "rule": "Bot 只承担入口与 MCP 服务，模型调用、会话与子代理交给原版 DSH SDK。SQLite 仅存 inbox、proposals、lessons、lesson_search，业务状态机留在交付平面，顶层互斥标签限五个。人类回合和系统回调依据已验签 BOT_TURN_TOKEN 的 speakerId 与实时 GitLab 权限裁决，校验异常时拒绝。检查自然语言关键词路由、按 eventKind 锁死 propose_sop_change、向 context.ts 注入单份 SOP YAML 的分支。Bot 和 Worker 以非特权账号运行。工作目录只链接 dsh/AGENTS.md，read_issue_context 的 include_rules 仅返回白名单声明式 YAML。空正文打开或重开不唤醒，同单连续排队的同人普通评论合并，保留最新身份绑定。入口与 Worker 隔离生产凭据。流水线失败唤醒和上下文读取提供有界、脱敏的失败作业日志。外部写入使用确定性幂等键，record_lesson 须核实客观证据并按 (projectId, issueIid, executionId) 去重。发布确认卡、SOP 流程图 Diff、回放与验收证据在原 Issue 脱敏呈现。"
     },
     {
-      "path": "**/*.{test,spec}.ts",
+      "path": "dsh/**/*.yml",
       "merge_system_rule": true,
-      "rule": "覆盖成功与拒绝、边界及失败恢复，用可观察结果验证契约。相同判定优先表驱动。"
+      "rule": "运行时通过只读补丁配置原版 DSH。显式关闭插件安装、Cordis 自省、OTel 外发、本地 Shell 与文件写入、宿主 schedule/goal 循环、tool-web、阻塞式 tool-ask-user、桌面与 Office 噪音套件，以及未注册资源的 mcp-resources。关闭 tool-fs 与 tool-fs-search，领域技能经只读 skill-filesystem 提供。BOT_REASONING_EFFORT、BOT_MAX_TOKENS 传入原生 Harness，BOT_THINKING_FORMAT 配置兼容网关。保留原生子代理、会话内规划 tool-todo 和携带 BOT_TURN_TOKEN 的 delivery MCP。"
     },
     {
-      "path": "packages/core/src/agent/prompts.ts",
+      "path": "constitution/**",
       "merge_system_rule": true,
-      "rule": "高自主性铁律：禁在系统提示教一步步走路（剧本、工具顺序/参数、原语教学、单用例/报错补丁、复述守卫）。仅注事实、身份、边界与输出契约。"
+      "rule": "L0 安全宪法由人在受保护默认分支维护。DAG 可达性证明采用纯确定性计算，无外部网络依赖，遇到未知积木、缺失证据或异常时拒绝。逐条证明所有通往 prod 的路径经过制品溯源、有效期内的 Staging 实证、风险扫描、人类独立审批、目标级 resource_group 串行锁、发前对账与回滚锚点。"
     },
     {
-      "path": "packages/core/src/agent/**/*.ts",
+      "path": "policy/**/*.ts",
       "merge_system_rule": true,
-      "rule": "权限与轮次：每次调用先验根规则、真实路径、角色原生/扩展工具交集及 Hub deny。readonly/plan/disableBash 禁止 Bash；方案草稿限本轮私有目录，空参提交核验普通文件、链接、大小与凭证。防穿越、越界/悬空符号链接和 .git、.agent、.claude、.mcp.json 写入。原生写限登记工作树和轮次临时目录。离线 Bash、本地文件与候选分支在 auto 下通过身份、资源及 Hub 规则后执行，ask 对受控操作逐次发卡。MR 回复和元数据更新限本工单登记且实时开放的 MR。普通 GitLab 写、外部 coding_auto 及 Bot 独自负责的非生产受控写记入 detent:auto。生产、人类负责环境的合并及作业、远端变更直执、分支回流、发版、GitLab 管理写、外部 always_approve 强制人工。\n方案和单题提问先保存检查点再冷挂起。恢复执行绑定 approvalId。主线程接热消息；按 seq 增量水合/追加脱敏 JSONL。单条进度评论汇总 Todo，子工具按父 ID 折叠并收口。"
+      "rule": "L1 受保护交付、门禁和对账平面独占生产执行凭据。propose_release 从保护实证与策略锚定摘要、证据和检查项，显式值须核实。dev、staging、prod 均以原单 approve <manifest_sha256> 确认启动，前两者角色审批数为零。发生产前独立复核确认卡 manifest_sha256、批准者真实身份及跨角色要求、GitLab 实证链与 CAS 现网基线。新服务可在缺少 prod 部署历史时启动 dev/staging。compileSop 按目标环境编译，prod 复验签名实证，避免经 JumpServer 重发 dev/staging。PENDING_RECONCILE 必须先对账，发前占位，超时止血，探针越线由机器秒级回滚。候选 MR 按知识与流程分轨校验全部变更路径，仅允许对应的 skills/**/*.md 或 sop/**/*.sop.yml。Git 变更路径走有界 Compare/Diff API，超时或截断时拒绝，常规路径禁用无界 repository/tree?recursive=true 全仓遍历。verifySkill 拦截步骤化操作剧本、Shell 执行命令和敏感信息，同时放行普通编号约束与声明式 YAML 示例。"
     },
     {
-      "path": "packages/core/src/db/**/*.ts",
+      "path": ".gitlab-ci.yml",
       "merge_system_rule": true,
-      "rule": "MySQL：会话→许可→有序键→执行→锁。X 互斥，IS 兼容；未知保锁，终态原子释锁，每许可唯一。会话关联多树多 MR，消息按 (session_id,seq) 追加。JSON 列兼容对象和字符串。命名锁内初始化当前 Schema。连接/会话 UTC，写验 owner 与 NOW(3)。规划停轮原因绑定当前租约所有者。普通查询免行锁，外部 I/O 在事务外。\nPENDING→CLAIMED 的收件项随检查点或免模型处理确认，失租可重领。重开与评论去重同事务；reset_at 隔离历史。方案决定、权限模式、下轮输入原子写入。锁会话行过期旧卡、创建新卡并进入 WAITING；投票 CAS 与 QUEUED 同事务，IN_FLIGHT 不明结果转待核对，UNCONFIRMED 禁止自动重发，重置留审计。\n工作树远端 SHA 与统一补丁持租原子更新。外部合并与持租交错时保存最终检查点，释放时复核同树开放 MR。按来源键串行创建并复核活动工单。Watch 登记共用纯规划器。会话锁内按类型、项目、IID、ref 及归一化状态集复用等价独立行。重叠（含 *）取代命中行，旧 all 组取消全部未决成员，any 保留其余成员。批内目标共同生效，扣减后每会话限 20 行。取消留时间戳，插入同事务。独立组合分别结算，结算与入箱同事务，按会话顺序加锁。资源、状态、分组及到期查询有索引；终态、重置、中止与超时处理未决监听。"
+      "rule": "根流水线绑定受保护分支与 Runner tag，spec.inputs.service 采用服务标识符正则，避免将服务范围写死在 options 枚举中。调用方不能覆盖流水线变量，只转发最小类型化 inputs。生产门禁和部署串行控制使用 GitLab 原生能力。"
     },
     {
-      "path": "packages/core/src/orchestrator/**/*.ts",
+      "path": "sop/**/*.sop.yml",
       "merge_system_rule": true,
-      "rule": "唯一 Hub Issue 会话由 SessionOrchestrator 编排。TurnRuntime 统一租约、收件箱、工作树、transcript、进度与 finally 清理。停机只在复核租约后限时写回本轮工具终态，保留恢复条件。开单正文的独立 /plan 验 Hub 权限后直接规划，跨 Pod 区分 /plan 与 /abort。发布交接绑定应用版本和环境，引用配置仓复核读权，上游报告与已核验的部署凭据分列。接力入箱后异步唤醒子会话，关联 CI 保留续跑主体。忙时入箱，重开、取消指派及关闭持租复核实时状态与权限；重复评论只消费一次。裸 /reset 与 /abort 过期积压并待命，重置隔离历史。首轮、审批和指令持租设置 TurnPrincipal，取当前发言人或受信接力主体。无主体限绑定项目，自动写要求明确主体与 Hub 权限。首轮无资源或历史的 /plan 抢占舍弃半截轨迹，已有进展保留上下文。\n首轮技能索引使用本轮 Hub 副本的元数据。耗时与用量只聚合数值，区分连接就绪、首字节、流式首个生成增量、累计请求耗时和真实墙钟，工具事件按调用归并。规划读取当前交付物所需证据，跨工单验收按交接范围在责任工单实测。方案统一通过 ExitPlanMode 提交，避免回灌整份方案 JSON。发卡前存检查点，原卡落库后冷挂起。提前答复按评论 ID、身份、审批权限排序处理；系统事件走收件箱。卡片替换/重置/拒绝经网关回写，通知顺序独立于租约释放。\n角色不可用先发 blockedMessage 并回 IDLE。审批按 purpose=approval、原目标与参数重读角色、能力、权限、Hub 规则、Schema 与 guard，执行信号继承超时与租约。关单只在成功轮末复核、归档工作树、刷新原评论后提交。Watchdog 有界并发，默认 30 秒加抖动、最短 15 秒、0 关闭；恢复前复核租约，保留待人工审批状态。source-key 统一编解码派单来源。\n工具策略查询仅访问内存；按 requiresSandbox 水合工作树，缺少文件 API 时仅取 Hub 规则。获批默认以脱敏结果续跑，jms_job 通过 handoff 交还租约。已结束会话的 MR 事件仅更新关联记录。监听回执报告取代行数与对账后会话活跃总数，续跑提示展示资源、状态、分组、原说明。关闭、中止及恢复耗尽时释放监听；超时唤醒携原因。"
+      "rule": "L2 SOP 仅组合 policy/blocks/catalog.yml 白名单积木与类型化参数，拒绝内联 Shell 和任意表达式。按四层漏斗审查状态扩张，认知排障归 L3，阈值、冻窗与升档归 SOP 参数，重试与协议归 L1 积木，顶层阶段最多八个并保持有限无环 DAG。流程候选需经 L0 图校验、历史回放与独立人审。"
     },
     {
-      "path": "packages/core/src/workspace/**/*.ts",
+      "path": "skills/**/*.md",
       "merge_system_rule": true,
-      "rule": "宿主裸仓对象缓存私有，引用更新加锁；检出使用 --dissociate，轮次结束清理所有工作树。工作树限 ephemeralRoot；凭证临时注入 Git 环境，保护 Git 元数据、治理文件及宿主路径。全部并行检出结束后清理。冷恢复保留本地分支、远端基准与含二进制改动的统一补丁，区分新本地分支与远端快照。传播 AbortSignal。plan 禁止远端写及归档。git_integrate 仅操作登记工作树，冲突中止并脱敏返回。\n目标仓访问核对发言人 Reporter，跨 Fork 推送另验源仓 Developer、目录及分支；禁止直推默认/受保护分支。Hub 特性分支可提 MR，治理合入由人工处理。路径派单按解析出的项目 ID 复核来源链；SHA 查询及监听使用全局流水线 ID。detent_read_hub_issue 限有权读取的同 Hub 正文与公开评论。托管 hook 地址/密钥由父进程固定，当前工单写入走编排器。\n讨论回复与元数据写限定本工单登记且实时开放的 MR，auto 下可回复与更新。verifyAndMergeMr 核验已登记 MR、审批源/目标、实时状态、完整差异的新旧路径、head 及最新 SHA 的流水线，并绑定预期 SHA 合并。非生产合并在有界快检后按流水线 ID 监听终态，恢复时复核授权。生产路径/分支人工合并。回流核验受保护默认分支、开发分支、实时双亲 SHA 与无冲突。Tag 锁定完整 SHA；派单出卡前及执行时复核源项目、Tag、SHA 和 dev→pre→prod，部署站共用关单验收守卫。Watch 登记前检查 webhook 覆盖，终态直接返回，未决释放租约。\n合并后仅归档无其他开放 MR 引用的工作树；多 MR 共同交付按组等待。跨 Fork 写入锁定已登记源仓与源分支。目标项目访问与 Git 凭证分开校验。"
-    },
-    {
-      "path": "packages/*-bridge/src/**/*.ts",
-      "merge_system_rule": true,
-      "rule": "运行器仅经 Core 公共 API 对接 SDK。父进程认证，子进程仅使用单轮目录、受限环境与角色工具集，AGENT_MODEL 非空才覆盖模型名。兼容网关续跑使用顶层完整工具清单。计数端点的 400/404/405/501 按字节估算，主消息错误保留状态并脱敏。Linux Bash 经 bubblewrap 探测并按工作树挂载、只读绑定 Git 元数据；网络命名空间隔离出站，探测失败即阻断。macOS Seatbelt 拒绝出站，保护工作区根和元数据，按轮更新活动工作树写入授权。严禁环境开关跳过隔离。\nPreToolUse 每次执行根守卫，Bash 交 SDK 核验 Hub deny/ask 与 blockedPath，人工卡保留风险标注。workspace 放行须验证主体及目标资源，write 自动审批绑定账本；PermissionRequest 与 canUseTool 按调用 ID 共享决定，避免重复 preflight。进程内 MCP 仅消费与 ID、工具名及实参匹配的一次授权，恢复 Bash 限本轮同命令和选项。外部 HTTP/SSE 经 SDK initialize，保留审批提示。仅顶层 PostToolUse 取热消息。规划轮依工单目标自主取证。"
-    },
-    {
-      "path": "packages/core/src/gitlab/**/*.ts",
-      "merge_system_rule": true,
-      "rule": "每 Pod 至多 5 个 GET 读完响应体。根目录与有界浅层概览按实际路径识别配置。文件批次逐路径核定最高等级并按主体实时授权。只读元数据缓存 5 秒，写请求失效，审批与治理读取实时。流水线监听按具体 GitLab 状态匹配，整组参数通过校验后写入。常量时间校验 webhook 密钥，过滤 Bot 自环，保留受监听的终态。WebhookJournal 先幂等落库再回 202，按资源续租、退避和有界恢复，独立于 Watchdog；仅外部 push 按项目/分支有限防抖。扩展入口匹配并持久化 route，重放按 route 分发。409 创建 MR 仅认领本工单 Bot 回链。bootstrap 与托管 hook 共用事件清单，保留已有推送订阅。\n通用 API 仅接收 /api/v4 相对路径，拒绝编码穿越与身份覆盖；管理写、Hub 治理写和受保护目标强制人工。非方案冷挂起收口保留已发布正文与向下指引。IDLE 状态按待决监听提示，模式切换回执说明审批边界。评论中和 quick action；卡片呈现业务影响、审批人、可选操作，参数折叠脱敏。提问保留编号、标题、说明、推荐标记，收件人与审批授权独立。"
-    },
-    {
-      "path": "packages/core/src/router/**/*.ts",
-      "merge_system_rule": true,
-      "rule": "先处理 Hub 指令、关联 MR 与监听。其余事件由无写工具的 triage 读取 Hub 默认分支 AGENTS.md、triage 角色和 Skill；父进程校验结构化决策、来源项目权限与工单归属，校验 MR 指派或点名。按来源键串行创建或复用工单，尊重交回人工与实际指派。"
-    },
-    {
-      "path": "packages/core/src/extensions/mcp-config.ts",
-      "merge_system_rule": true,
-      "rule": "外部 MCP 默认 always_approve。校验传输类型、URL、原始工具名及规范化重名。审批绑定发现的原名与端点，恢复直执复核实时定义，身份不完整需重新审批。仅父进程展开 secret 引用，自定义认证头纳入脱敏和入参凭据检查。协议连接与执行由适配器承担。"
-    },
-    {
-      "path": "packages/core/src/**/*.ts",
-      "merge_system_rule": true,
-      "rule": "Core 仅通过 AgentRunner、扩展工具、能力包、交互扩展等公共契约装配；供应商 SDK 与交付业务归适配层。发卡、过期、决议回写与通知统一经 InteractionGateway/describeApproval。方案、生产、身份、关单由代码守卫。users.json 以稳定引用映射身份。模型、Jev、OCR 及 DETENT_SECRET_* 凭证仅留父进程，日志、轨迹、评论及持久化均脱敏。运行时 OCR 在目标工作树外合成规则及隔离 HOME，配置权限 0600，异常/超时/非法 JSON 失败关闭并清理。skipped 须能证明全部路径已排除。\nJev 仅核验远端巡检。Hub users.json 使用稳定引用及 GitLab 用户名。架构、Schema、扩展及审批变更同步设计、验收索引和规则。"
-    },
-    {
-      "path": "packages/delivery/src/agents/profiles.ts",
-      "merge_system_rule": true,
-      "rule": "高自主性铁律：extraSystemPrompt 禁教一步步走路（工具顺序、回调状态机、单用例/报错补丁、复述守卫）。仅注环境绑定、负责人、能力与 Handoff 事实。"
-    },
-    {
-      "path": "packages/delivery/src/**/*.ts",
-      "merge_system_rule": true,
-      "rule": "角色按 Hub 默认分支同名定义加载最小工具与可选账号，缺失/冲突阻断。无标签工单可研发与只读巡检。指派 Bot 的 audit 仅在获授关单工具且验收后关单。能力与审批重读，服务端关闭发版与资产黑名单只可收紧。复用 Core 公共扩展、连接池、租约和来源键。未配 JumpServer 时给 setupHint，保留独立交付能力。\n交付角色按登记的 MR 原串回复或更新元数据。每个环境工单限定一站。向交付轮次投影当前绑定，接力工单的应用项目、提交和环境取自登记的来源键。环境 owner 由 capabilities 与 users.json 的 user/group/role/bot 引用解析，损坏或越界即拒绝。生产目标、prod 等级和有人类负责人的写操作保留人工审批；生产验证成员门槛、负责人及活跃 prod_approver，缺少授权身份时保持待批。Bot 禁止负责或自动执行生产。仅纯 Bot 非生产环境的合法合并、下一站派发和核验资产作业可确定性记账。发布工具默认 prod，非法等级禁用。\n巡检用只读凭证；逐条需 pure_readonly、noul≥0.75、impact≤1.35，否则拒绝；变更直执明确展示非 GitOps 风险。资产查询按环境过滤并排黑；执行逐资产核验环境、黑名单和账号；写入优先流程账号，再用 Hub 默认及实际资产授权，排除停用及虚拟账号。Ansible 取共同账号、runas_policy=skip，校验相对 Playbook 路径。作业均为单次执行，命令保留真实退出码。\n发卡与执行核验目标项目、已合并 MR、合并 SHA 与所需 CI，执行前绑定相同 SHA。配置 MR 评审限原讨论。部署验收绑定环境、应用项目、Tag/提交和配置 MR，派单与关单检查在途作业和发布 SHA。部署后巡检由技能指导，验收核对主机与集群实际结果。发包前按 approval_id 唯一预写 UNCONFIRMED，发包后结果未知保留待核对，禁止盲发。作业 ID/终态/回调独立持久化，next_poll_at 公平领取，日志有界补查。结果查询验会话归属，关单核对全部在途与待回执及最近执行。\n流程账号传入 guard 与 execute；巡检按账号分组汇总，无有效账号指出资产并拒绝。配置 MR 和生产级审批核对活跃 prod_approver 与项目权限。外部 MR 以审批参数锁定项目、IID、SHA，本地 mr_id 可空。/status 关联审批与任务链接。作业状态查询失败关闭。环境评审回复回原串；就绪菜单仅列可用能力，拒绝卡说明实际影响与后续操作。"
-    },
-    {
-      "path": "packages/notify/src/**/*.ts",
-      "merge_system_rule": true,
-      "rule": "Notify 按配置哈希复用解析结果，短期合并出站配置读取；入站身份和渠道权限实时复核。Notify 仅依赖 Core 公共接口。渠道适配器翻译协议，权限裁决归网关；投票返回该动作的 CAS 结果。出站携带项目路径，每目标保存回执、决议快照和有界退避，点击已决卡立即刷新，同卡顺序投递。平台错误记录脱敏状态与响应。"
-    },
-    {
-      "path": "packages/*/src/**/*.ts",
-      "merge_system_rule": true,
-      "rule": "生产代码通用质量三项：抽象、配置及防御分支应有真实调用与契约。保留异常 cause/状态，异步清理与回写记录脱敏上下文，HTTP 详情先脱敏再截断。限制缓存、N+1、无界扫描与阻塞热路径；事务内只做数据库操作，外部 I/O 有超时/中止，轮询有退避。InMemory 假实现放 tests/，解析使用短模式或结构化字段。\n高自主性铁律与工具契约：不在 Prompt/工具描述教一步步走路，靠观察工具、Handoff 与依赖层收敛。工具说明真实位置、参数、前提与下一步；choice 互斥完备，noul 明列正反条件，聚合读取限体积、逐资源鉴权脱敏。Jev 每片≤16题、有界并发；超时或无响应断连重试一次。JumpServer 仅 GET 断连重试一次，取消即止。权限与隔离由父进程守卫，禁止用提示词替代授权、写调用剧本或为夹具/报错/单条命令加补丁。"
-    },
-    {
-      "path": "scripts/e2e/**/*.ts",
-      "merge_system_rule": true,
-      "rule": "夹具导入按默认分支现有树幂等调和新增、更新与跳过。单机 Compose 栈通过 SSH 或本机传输层管理，本机常驻 Detent。SSH 参数与远端目录安全引用，凭据文件原子写入且权限 0600。运行前核验双向连通；用例串行，在常驻 Hub 以 IID 基线定位本轮工单，目标组与 K3s 命名空间按用例和运行标识隔离。验收读取 GitLab 与目标环境的真实结果。清理先扫描 GitLab 凭证泄露，再恢复 Hub 配置、回收夹具；保留现场时同样吊销临时 PAT。仅删除核实由本轮拥有并标记的临时组，保持常驻身份、凭据与 Hub。仓库脚本在只读无网络容器内执行。C4 只对有效的规划提问回复工单业务范围，每张提问卡答复一次，方案与执行仍独立验卡。部署验收核对实际 Ready、健康请求、巡检回执与子单创建时间；模型 JSONL 不能证明远端执行。业务流、放宽断言、权限边界、用例话术和点状正则改动，按 AGENTS.md 停顿升级。"
+      "rule": "L3 知识契约只声明业务目标、领域约束、红队反例审视视角、硬边界和可观测验收判据。拒绝步骤化工具调用顺序、参数套路，以及针对单一报错或夹具的补丁话术。编号约束和声明式示例按内容审查。"
     },
     {
       "path": "scripts/**/*.ts",
       "merge_system_rule": true,
-      "rule": "脚本幂等、错误可见且脱敏，外部调用有界。bootstrap 确认 Bot 可读取刚初始化的 README 后生成模板操作；以固定 SHA 三方合并模板并提升级 MR，保留团队内容、push_events、自定义 .env；冲突交维护者。目标群组授 Developer(30)。CI 用 MySQL 8 验证租约、收件箱和审批恢复。"
+      "rule": "静态护栏与工程脚本须保持确定性，复用现有依赖，诊断应指明文件与可定位的行号。通过正反例同时验证漂移检出与合法输入放行。"
     },
     {
-      "path": "examples/hub-workspace/.claude/agents/**/*.md",
+      "path": "**/*.test.ts",
       "merge_system_rule": true,
-      "rule": "高自主性铁律：禁在角色 Prompt 教一步步走路（编号剧本、工具顺序/参数、回调状态机、单用例/报错补丁、复述守卫）。frontmatter 写 name/职责/最小工具，正文声明边界与闭合契约。"
-    },
-    {
-      "path": "examples/hub-workspace/**/{AGENTS,CLAUDE,SKILL}.md",
-      "merge_system_rule": true,
-      "rule": "高自主性铁律：禁在规范/Skill 教一步步走路（操作剧本、工具顺序/参数、回调状态机、命令教学、特定报错/夹具修复脚本、替代/放宽守卫）。仅声明领域不变量、拓扑、验收、边界与结束条件。"
-    },
-    {
-      "path": "examples/hub-workspace/**/*.md",
-      "merge_system_rule": true,
-      "rule": "活文档：正向陈述当前行为与边界，删去历史对比与流水账，角色/审批/拓扑变更同步 DESIGN.md、Hub 角色/Skill 及代码。"
+      "rule": "用真实组件或边界替身验证权限拒绝、幂等、manifest_sha256 与 CAS 验签、L0 图证明、无证据拒收和故障恢复。相同边界优先表驱动，通过可观察结果断言契约，禁止为过测试弱化断言。"
     },
     {
       "path": "AGENTS.md",
       "merge_system_rule": true,
-      "rule": "活文档：正向陈述当前行为与边界，删去历史对比与流水账，角色/审批/拓扑变更同步 DESIGN.md、Hub 角色/Skill 及代码。"
+      "rule": "正向、简洁描述当前架构边界和不变量。架构、工具或门禁契约变更须在同一提交同步本文件与对应模块文档，删除历史对比与实现流水账。"
     },
     {
       "path": "docs/**/*.md",
       "merge_system_rule": true,
-      "rule": "活文档：正向陈述当前行为与边界，删去历史对比与流水账，角色/审批/拓扑变更同步 DESIGN.md、Hub 角色/Skill 及代码。"
+      "rule": "正向描述当前模块的行为、契约与不变量。架构、工具或门禁变化须在同一提交同步模块文档与 AGENTS.md，删除历史对比与实现流水账。"
     }
   ]
 }

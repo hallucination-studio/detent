@@ -10,5 +10,5 @@
     "rootDir": ".",
     "outDir": "dist"
   },
-  "include": ["bot/**/*.ts", "constitution/**/*.ts", "policy/**/*.ts", "vitest.config.ts"]
+  "include": ["bot/**/*.ts", "constitution/**/*.ts", "policy/**/*.ts", "scripts/**/*.ts", "vitest.config.ts"]
 }

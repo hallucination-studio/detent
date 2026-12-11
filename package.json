@@ -13,8 +13,9 @@
     "build": "tsc -p tsconfig.build.json",
     "test": "vitest run",
     "deadcode": "knip",
-    "check": "npm run typecheck && npm run deadcode && npm test",
-    "start:bot": "node --import tsx bot/src/server.ts",
+    "lint:guard": "node --import tsx scripts/lint-guard.ts",
+    "check": "npm run typecheck && npm run deadcode && npm run lint:guard && npm test",
+    "start:bot": "node --env-file-if-exists=.env --import tsx bot/src/server.ts",
     "sop:verify": "node --import tsx constitution/verify-sop-dag.ts",
     "sop:compile": "node --import tsx policy/compile-sop.ts"
   },
@@ -26,6 +27,7 @@
   "devDependencies": {
     "@types/node": "26.6.11",
     "knip": "6.49.0",
+    "oxc-parser": "0.160.0",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vitest": "5.1.2"

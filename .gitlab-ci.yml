@@ -28,7 +28,7 @@ variables:
 .protected:
   image: node:26.15.0
   tags: [detent-protected]
-  before_script: [npm ci --ignore-scripts --no-audit --no-fund]
+  before_script: [npm ci --workspaces=false --ignore-scripts --no-audit --no-fund]
 
 protected-mr-gate:
   extends: .protected
@@ -58,6 +58,7 @@ protected-delivery:
     forward: {pipeline_variables: false, yaml_variables: false}
 verify-default:
   extends: .protected
+  before_script: [npm ci --ignore-scripts --no-audit --no-fund]
   stage: check
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
@@ -74,5 +75,5 @@ publish-readonly-rules:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
-    - npm ci --ignore-scripts --no-audit --no-fund
+    - npm ci --workspaces=false --ignore-scripts --no-audit --no-fund
     - node --import tsx policy/publish-rules.ts

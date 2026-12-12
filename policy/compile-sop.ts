@@ -56,7 +56,7 @@ export function compileSop(
     default: {
       image: 'node:26.15.0',
       tags: ['detent-protected'],
-      before_script: ['npm ci --ignore-scripts --no-audit --no-fund'],
+      before_script: ['npm ci --workspaces=false --ignore-scripts --no-audit --no-fund'],
       interruptible: false,
     },
     stages: ['delivery'],

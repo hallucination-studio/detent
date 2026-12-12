@@ -398,7 +398,7 @@ export class DeliveryTools {
       'Current issue, linked work, protected release evidence and declarative policy/SOP rules.',
       'Browse active verified lessons visible to this speaker.',
       'Freeze a release proposal backed by protected GitLab evidence.',
-      'Record an evidence-backed deployment retrospective.',
+      'Settle a verification_result turn into an evidence-backed Issue retrospective card and indexed lesson.',
       'Propose a constitutional declarative SOP change for owner review.',
     ];
     names.forEach((name, i) =>

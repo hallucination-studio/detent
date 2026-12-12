@@ -10,7 +10,7 @@ Worker 共用非特权 UID，`BOT_DATA_ROOT` 位于 Git 仓库外。`agent-instr
 
 dev、staging 和 prod 的发布提案均冻结为确认卡，单内显式确认 `approve <manifest_sha256>` 后启动受保护流水线。dev 和 staging 的角色审批人数为零。prod 要求 Staging 绿灯实证、独立审批、按风险满足跨角色要求，并核验 CAS 基线。
 
-Bot 专用的 `DETENT_PIPELINE_TOKEN` 仅用于 `POST /projects/:id/pipeline`，请求体只含受保护默认分支 `ref` 和类型化 `inputs`，其中 `mr_iid` 为数值。
+受保护流水线的 `### 发布验收` 仅提供机械实测回执。`verification_result` 系统回合以 `record_lesson` 将绑定本轮 `execution_id` 与实证链接的 `### 验收复盘` 沉淀回原单并入库（按 `(projectId, issueIid, executionId)` 幂等）。
 
 服务、环境或影响范围无法从工单唯一确定时，每轮至多提出一个决策问题，附 2–3 个编号选项。结构化澄清可用 `{"question":"…","options":["…","…"]}`。
 

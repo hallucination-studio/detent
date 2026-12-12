@@ -396,7 +396,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
         }
       }
       const marker = '<!-- detent-capability-gap:v1:' + gapId + ' -->';
-      if (!notes.get(key)!.some((n) => n.author.id === gl.botId &&
+      if (!notes.get(key)!.some((n) => !n.system && n.author.id === gl.botId &&
           n.body.startsWith('### 平台能力缺口 · ') && n.body.endsWith(marker))) continue;
       queue.put({
         actor: {

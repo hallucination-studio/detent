@@ -48,9 +48,9 @@ export function extractPublishedGaps(messages: string[], options: GapOptions = {
   const origin = options.serverOrigin && URL.parse(options.serverOrigin)?.origin;
   for (const message of messages) {
     for (const match of message.matchAll(/\bDetent-Gap:\s*([1-9]\d*)#([1-9]\d*):([a-f0-9]{24})\b/gi))
-      add(Number(match[1]), Number(match[2]), match[3]);
+      add(Number(match[1]), Number(match[2]), match[3].toLowerCase());
     if (!origin || !projects.size) continue;
-    const markers = [...message.matchAll(/\b(?:detent-capability-gap:v1:|gap_id[:=]\s*)([a-f0-9]{24})\b/g)];
+    const markers = [...message.matchAll(/\b(?:detent-capability-gap:v1:|gap_id[:=]\s*)([a-f0-9]{24})\b/gi)];
     if (!markers.length) continue;
     for (const match of message.matchAll(/\bhttps?:\/\/[^\s<>()]+?\/-\/issues\/[1-9]\d*\b/gi)) {
       const url = URL.parse(match[0]);
@@ -59,7 +59,7 @@ export function extractPublishedGaps(messages: string[], options: GapOptions = {
       if (!issue) continue;
       const ids = projects.get(issue[1].toLowerCase());
       if (ids?.size !== 1) continue;
-      for (const marker of markers) add([...ids][0], Number(issue[2]), marker[1]);
+      for (const marker of markers) add([...ids][0], Number(issue[2]), marker[1].toLowerCase());
     }
   }
   return [...sources.values()].sort((a, b) =>

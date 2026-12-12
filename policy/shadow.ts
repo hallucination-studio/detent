@@ -49,12 +49,20 @@ export function evaluateShadowExperiments(
     const path = 'sop/experiments/' + file;
     try {
       const content = readProtected(root, path);
-      const raw = decodeYaml(content) as { service?: unknown; scope?: unknown } | null;
-      if (Array.isArray(raw?.scope) && raw.scope.length
-        ? !raw.scope.includes(service) : raw?.service !== undefined && raw.service !== service) continue;
+      const raw = decodeYaml(content) as { service?: unknown; scope?: unknown; extends?: unknown } | null;
+      // Filter direct bindings before validation so another service never sees their errors.
+      if (Array.isArray(raw?.scope) && raw.scope.length) {
+        if (!raw.scope.includes(service)) continue;
+      } else if (raw?.service !== undefined) {
+        if (raw.service !== service) continue;
+      } else if (typeof raw?.extends === 'string') {
+        const inherited = /^sop\/services\/([a-z][a-z0-9_-]*)\.sop\.yml$/.exec(raw.extends)?.[1];
+        if (inherited && inherited !== service) continue;
+      }
       const verification = verifySop(path, { root, content });
       if (!verification.ok) throw Error(verification.message);
       const sop = verification.sop;
+      if (sop.scope?.length ? !sop.scope.includes(service) : sop.service !== undefined && sop.service !== service) continue;
       if (sop.baseline_sop_sha256 && sop.baseline_sop_sha256 !== liveManifest.sop_sha256) {
         results.push({
           path, verdict: 'stale_baseline', expected_baseline_sha256: sop.baseline_sop_sha256,

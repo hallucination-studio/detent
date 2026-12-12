@@ -105,12 +105,19 @@ async function latestReceipt(gl: GitLabRead, ciProjectId: number, name: string) 
     !job || job.status !== 'success' || !z.int().positive().safeParse(job.id).success ||
     !z.url({ protocol: /^https?$/ }).safeParse(job.web_url).success) throw Error('invalid_deployment');
   const ci = '/projects/' + ciProjectId;
-  const { default_branch: ref } = await gl.api<{ default_branch: string }>(ci);
+  const ref = (await gl.api<{ default_branch: string }>(ci))?.default_branch;
   if (!ref || dep.ref !== ref || job.ref !== ref) throw Error('invalid_deployment');
   const branch = await gl.api<{ protected: boolean }>(ci + '/repository/branches/' + segment(ref));
-  if (branch.protected !== true) throw Error('invalid_deployment');
+  if (branch?.protected !== true) throw Error('invalid_deployment');
   const raw = await gl.api<PromotionReceipt>(ci + '/jobs/' + job.id + '/artifacts/detent-evidence/receipt.json');
   return { job, raw };
+}
+
+function isTransientError(error: unknown): boolean {
+  if (error instanceof TypeError || error instanceof DOMException) return true;
+  if (error instanceof Error && ['AbortError', 'TimeoutError'].includes(error.name)) return true;
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === 'number' && status !== 404;
 }
 
 export async function readDependencyReceipts(
@@ -128,7 +135,7 @@ export async function readDependencyReceipts(
       if (!ciProjectId || !z.int().positive().safeParse(ciProjectId).success || !target?.tier)
         throw Error('dependency_unmet');
       const latest = await latestReceipt(gl, ciProjectId, name);
-      if (!latest) throw Error('dependency_unmet');
+      if (!latest?.raw) throw Error('dependency_unmet');
       const { job, raw } = latest;
       const receipt = verifyPromotionReceipt(raw, {
         sourceProjectId: raw.source_project_id, service, targetEnv: target_env, tier: target.tier,
@@ -136,14 +143,15 @@ export async function readDependencyReceipts(
       }, { key: options.attestationKey, now: options.now });
       const projectId = receipt.source_project_id;
       const source = await gl.api<{ path_with_namespace: string; default_branch: string }>('/projects/' + projectId);
+      if (!source?.default_branch) throw Error('dependency_unmet');
       requireServiceBinding(policy, { projectId, pathWithNamespace: source.path_with_namespace }, service);
-      if (!source.default_branch) throw Error('dependency_unmet');
       live = await installedSha(gl, projectId, source.default_branch, name);
       proof = {
         service, target_env, git_sha: receipt.git_sha, artifact_digest: receipt.artifact_digest,
         job_id: job.id, url: job.web_url, verified_at: receipt.verified_at, expires_at: receipt.expires_at,
       };
     } catch (cause) {
+      if (isTransientError(cause)) throw cause;
       throw Error('dependency_unmet', { cause });
     }
     if (live !== proof.git_sha) throw Error('dependency_drifted');
@@ -260,12 +268,20 @@ function inScope(path: string, prefixes?: string[]) {
   return !prefixes?.length || prefixes.some((p) => path === p || path.startsWith(p.endsWith('/') ? p : p + '/'));
 }
 
+const ident = /(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[a-zA-Z_][\w$.]*)/.source;
+const alterTable = /\bALTER\s+TABLE\b[^;]*\b/.source;
+const nonColumnDrop = 'CONSTRAINT|INDEX|KEY|PRIMARY|FOREIGN|UNIQUE|CHECK|DEFAULT|NOT\\s+NULL|' +
+  'TRIGGER|RULE|POLICY|PARTITION|EXPRESSION|IDENTITY|GENERATED|STATISTICS|STORAGE';
 const contractDdl: [string, RegExp][] = [
   ['DROP TABLE', /\bDROP\s+TABLE\b/i],
-  ['DROP COLUMN', /\bDROP\s+COLUMN\b/i],
-  ['TRUNCATE', /\bTRUNCATE\s+(?:TABLE\s+)?[a-zA-Z_"`]/i],
-  ['ALTER TYPE', /\bALTER\s+(?:COLUMN\s+)?[\w."`]+\s+(?:SET\s+DATA\s+)?TYPE\b/i],
-  ['RENAME COLUMN', /\bRENAME\s+COLUMN\b/i],
+  ['DROP COLUMN', new RegExp(
+    String.raw`\bDROP\s+COLUMN\b|${alterTable}DROP\s+(?:IF\s+EXISTS\s+)?(?!(?:${nonColumnDrop})\b)${ident}`, 'i')],
+  ['TRUNCATE', new RegExp(String.raw`\bTRUNCATE\s+(?:TABLE\s+)?${ident}`, 'i')],
+  ['ALTER TYPE', new RegExp(
+    String.raw`\bALTER\s+(?:COLUMN\s+)?${ident}\s+(?:SET\s+DATA\s+)?TYPE\b|` +
+    String.raw`${alterTable}(?:MODIFY|CHANGE)\s+(?:COLUMN\s+)?${ident}`, 'i')],
+  ['RENAME COLUMN', new RegExp(
+    String.raw`\bRENAME\s+COLUMN\b|${alterTable}RENAME\s+(?!(?:TO|CONSTRAINT|INDEX)\b)${ident}\s+TO\b`, 'i')],
   ['RENAME TABLE', /\bRENAME\s+TABLE\b|\bALTER\s+TABLE\b[^;]*\bRENAME\s+TO\b/i],
 ];
 export function detectIrreversibleDdl(
@@ -326,18 +342,19 @@ export async function readReleaseFacts(
   );
   const installedSha = baselines.expected_prod_base_sha;
   const comparison = await gl.api<{
-    diffs: { old_path: string; new_path: string; diff?: string; too_large?: boolean }[];
+    diffs: { old_path: string; new_path: string; diff?: string; too_large?: boolean; collapsed?: boolean }[];
     compare_timeout?: boolean;
     compare_same_ref?: boolean;
     commits?: unknown[];
     overflow?: boolean;
   }>(prefix + '/repository/compare?from=' + installedSha + '&to=' + request.git_sha + '&straight=true');
+  const prefixes = binding?.path_prefixes;
   if (comparison.compare_timeout || comparison.overflow || !Array.isArray(comparison.diffs) ||
-      comparison.diffs.length >= 1000 || comparison.diffs.some((diff) => diff.too_large === true) ||
+      comparison.diffs.length >= 1000 || comparison.diffs.some((diff) => diff.too_large === true ||
+        (diff.collapsed === true && [diff.old_path, diff.new_path].some((p) => p && migrationPath.test(p) && inScope(p, prefixes)))) ||
       (installedSha !== request.git_sha && comparison.compare_same_ref !== true &&
        !comparison.diffs.length && Array.isArray(comparison.commits) && comparison.commits.length > 0))
     throw Error('incomplete_git_diff');
-  const prefixes = binding?.path_prefixes;
   const paths = comparison.diffs.flatMap((diff) => [diff.old_path, diff.new_path])
     .filter((path) => path && inScope(path, prefixes));
   const irreversible_ddl = detectIrreversibleDdl(comparison.diffs, prefixes);

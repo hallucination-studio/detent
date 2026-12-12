@@ -324,8 +324,35 @@ describe('Expand and Contract SQL', () => {
     expect(manifest.min_approvals).toBeGreaterThanOrEqual(2);
     expect(manifest.rollout).toEqual([5, 25, 100]);
   });
+  it('keeps constraint, index and column attribute changes eligible for DDL review', () => {
+    const changes = [
+      'DROP CONSTRAINT fk_a', 'DROP INDEX idx_a', 'DROP KEY k_a', 'DROP PRIMARY KEY', 'DROP FOREIGN KEY fk_a',
+      'DROP UNIQUE u', 'DROP CHECK valid', 'ALTER COLUMN c DROP DEFAULT', 'ALTER COLUMN c DROP NOT NULL',
+      'ALTER COLUMN c DROP EXPRESSION', 'ALTER COLUMN c DROP IDENTITY', 'RENAME CONSTRAINT a TO b',
+      'RENAME INDEX a TO b',
+    ];
+    const diff = changes.map((change) => '+ALTER TABLE t ' + change + ';').join('\n');
+    const irreversible_ddl = detectIrreversibleDdl([{ new_path: path, diff }]);
+    expect(irreversible_ddl).toEqual([]);
+    const live = createReleaseManifest(sop, policy, req, { ...facts, changed_paths: [path], irreversible_ddl }, now);
+    expect(live.risk_tier).toBe('high');
+    expect(live.escalation_flags).toContain('ddl');
+  });
   it.each([
     ['DROP TABLE records;', 'DROP TABLE'], ['ALTER TABLE t\n  DROP COLUMN c;', 'DROP COLUMN'],
+    ['ALTER TABLE t DROP legacy_col', 'DROP COLUMN'],
+    ['ALTER TABLE t DROP IF EXISTS legacy_col', 'DROP COLUMN'],
+    ['ALTER TABLE t DROP "constraint"', 'DROP COLUMN'],
+    ['ALTER TABLE t RENAME legacy_col TO new_col', 'RENAME COLUMN'],
+    ['ALTER TABLE t RENAME `old name` TO `new name`', 'RENAME COLUMN'],
+    ['ALTER TABLE t MODIFY COLUMN col BIGINT', 'ALTER TYPE'],
+    ['ALTER TABLE t MODIFY col BIGINT', 'ALTER TYPE'],
+    ['ALTER TABLE t CHANGE old_col new_col BIGINT', 'ALTER TYPE'],
+    ['ALTER TABLE t CHANGE COLUMN `old-col` new_col BIGINT', 'ALTER TYPE'],
+    ['ALTER TABLE t ALTER COLUMN "order-id" TYPE BIGINT', 'ALTER TYPE'],
+    ['ALTER TABLE t ALTER COLUMN "order id" SET DATA TYPE TEXT', 'ALTER TYPE'],
+    ['ALTER TABLE t ALTER [order id] TYPE TEXT', 'ALTER TYPE'],
+    ['TRUNCATE [old orders]', 'TRUNCATE'],
     ['TRUNCATE "orders";', 'TRUNCATE'], ['TRUNCATE TABLE t;', 'TRUNCATE'],
     ['ALTER TABLE t ALTER COLUMN c SET DATA TYPE int;', 'ALTER TYPE'],
     ['ALTER TABLE t ALTER c TYPE int;', 'ALTER TYPE'], ['ALTER TABLE t RENAME COLUMN c TO d;', 'RENAME COLUMN'],

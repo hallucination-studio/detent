@@ -254,6 +254,26 @@ it('rejects an invalid production anchor and checks the target environment befor
   await expect(baseline()).rejects.toThrow('read unavailable');
 });
 
+it('rejects collapsed migration diffs on either side of an in-scope rename only', async () => {
+  const f = new Fixture();
+  const policy = loadPolicy(root);
+  policy.environments.services.orders.sources = [{ project_id: 1, path_prefixes: ['apps/orders'] }];
+  const read = (old_path: string, new_path: string, collapsed?: boolean) => {
+    f.reads.set('/projects/1/repository/compare', {
+      diffs: [{ old_path, new_path, collapsed, too_large: false, diff: '' }],
+    });
+    return readReleaseFacts(f.gl, { ...release, projectId: 1, issueIid: 320, speakerId: 1, target_env: 'prod' },
+      false, { policy });
+  };
+  const migration = 'apps/orders/db/migrations/001.ts';
+  const lock = 'apps/orders/package-lock.json';
+  await expect(read(migration, lock, true)).rejects.toThrow('incomplete_git_diff');
+  await expect(read(lock, 'apps/orders/002.sql', true)).rejects.toThrow('incomplete_git_diff');
+  expect((await read(lock, lock, true)).changed_paths).toEqual([lock]);
+  expect((await read('apps/billing/002.sql', lock, true)).changed_paths).toEqual([lock]);
+  expect((await read(migration, migration)).changed_paths).toEqual([migration]);
+});
+
 it('checks old and new release paths and refuses incomplete or out-of-scope candidate comparisons', async () => {
   const f = new Fixture();
   let comparison: Record<string, unknown> = {
@@ -1863,6 +1883,18 @@ it('updates one trusted gap card, folds canonical details, and rejects forged, m
   expect(f.labels.get(320)).toEqual(['bot::done']);
 });
 
+it('excludes system notes bearing a real Bot gap card from context and publication wakeups', async () => {
+  const { bot, f, human, post, turns } = gapBot();
+  await human();
+  const card = f.notes.get(320)!.find((note) => note.body.endsWith(marker))!;
+  card.system = true;
+  const context = await bot.tools.call(alice, 'read_issue_context', { include_linked_mrs: false });
+  expect(context.open_capability_gaps).toEqual([]);
+  expect(await post({ type: 'rules_published', revision: sha, sources: [{ projectId: 1, issueIid: 320, gapId }] }))
+    .toBe(202);
+  expect(turns).toHaveLength(1);
+});
+
 it('skips missing Issues in a publication batch and propagates transient note lookup failures', async () => {
   const { f, human, post, respond, turns } = gapBot();
   await human();
@@ -2034,7 +2066,7 @@ it('keeps live proposal bytes unchanged through all shadow verdicts, including u
   expect(tools.active(alice)!.body).toBe(frozen.body);
 });
 
-it('reports each dependency once, freezes its verified job, and invalidates the card on source drift or rollback', async () => {
+function dependencyFixture() {
   const { dir, db, orders } = isolatedRules();
   const dep = { service: 'billing', target_env: 'pre' };
   const billing = { projects: ['team/billing'], targets: { pre: { ...orders.targets.staging, requires: [] } } };
@@ -2054,10 +2086,63 @@ it('reports each dependency once, freezes its verified job, and invalidates the 
     verified_at: f.finished, expires_at: new Date(Date.now() + 3600000).toISOString(),
   };
   f.reads.set('/projects/2/jobs/23/artifacts/detent-evidence/receipt.json', receipt);
+  f.deployments.set('billing/pre', sha);
+  return { f, db, dir, dep, receipt, web_url };
+}
+
+it('preserves the active proposal on transient dependency errors but invalidates a missing receipt', async () => {
+  const { f, db, dir, dep } = dependencyFixture();
+  let failure: number | Error | undefined;
+  const gl = new GitLab(f.gl.base, 'fixture', 99, 'mr-fixture', async (input, init) => {
+    if (failure && new URL(String(input)).pathname.endsWith('/artifacts/detent-evidence/receipt.json')) {
+      if (typeof failure === 'number') return Response.json({}, { status: failure });
+      throw failure;
+    }
+    return f.transport(input, init);
+  });
+  const tools = new DeliveryTools(db, gl, dir, 2);
+  await tools.call(alice, 'propose_release', release);
+  const active = tools.active(alice)!;
+  expect(JSON.parse(active.manifest).dependency_receipts).toHaveLength(1);
+  for (failure of [502, new TypeError('fetch failed'), new DOMException('timed out', 'TimeoutError'),
+    Object.assign(new Error('aborted'), { name: 'AbortError' })]) {
+    if (typeof failure === 'number') await expect(tools.refresh(alice)).rejects.toMatchObject({ status: failure });
+    else await expect(tools.refresh(alice)).rejects.toBe(failure);
+    expect(tools.active(alice)).toEqual(active);
+    expect(f.labels.get(320)).toEqual(['bot::waiting-approval']);
+    expect(f.notes.get(320)!.some((note) => note.body.includes('已作废 · drifted'))).toBe(false);
+    const context = await tools.call(alice, 'read_issue_context', { include_linked_mrs: false });
+    expect(context.service_context.dependency_receipts).toEqual([{ ...dep, status: 'unmet' }]);
+  }
+  failure = undefined;
+  await tools.refresh(alice);
+  expect(tools.active(alice)).toEqual(active);
+  failure = 404;
+  await tools.refresh(alice);
+  expect(tools.active(alice)).toBeUndefined();
+  expect(f.labels.get(320)).toEqual(['bot::blocked']);
+  expect(f.notes.get(320)![0].body).toContain('已作废 · drifted');
+});
+
+it.each([
+  '/projects/2', '/projects/2/repository/branches/main',
+  '/projects/2/jobs/23/artifacts/detent-evidence/receipt.json', '/projects/3',
+])('invalidates the card when a successful dependency read returns null at %s', async (path) => {
+  const { f, db, dir } = dependencyFixture();
+  const tools = new DeliveryTools(db, f.gl, dir, 2);
+  await tools.call(alice, 'propose_release', release);
+  expect(tools.active(alice)).toBeDefined();
+  f.reads.set(path, null);
+  await tools.refresh(alice);
+  expect(tools.active(alice)).toBeUndefined();
+  expect(f.labels.get(320)).toEqual(['bot::blocked']);
+});
+
+it('reports each dependency once, freezes its verified job, and invalidates the card on source drift or rollback', async () => {
+  const { f, db, dir, dep, receipt, web_url } = dependencyFixture();
   const tools = new DeliveryTools(db, f.gl, dir, 2);
   const context = async () => (await tools.call(alice, 'read_issue_context', { include_linked_mrs: false }))
     .service_context.dependency_receipts;
-  f.deployments.set('billing/pre', sha);
   expect(await context()).toMatchObject([{ ...dep, status: 'verified', receipt: { job_id: 23, url: web_url } }]);
   expect(f.requests.filter((r) => r === 'GET /projects/2/deployments')).toHaveLength(1);
   await tools.call(alice, 'propose_release', release);

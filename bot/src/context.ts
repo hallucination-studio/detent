@@ -104,7 +104,7 @@ export function readSkillSource(root: string, path: string) {
 function openCapabilityGaps(actor: Binding, botId: number, url: string, notes: Note[]) {
   const seen = new Set<string>();
   return notes.flatMap((note) => {
-    if (note.author.id !== botId || !note.body.startsWith('### 平台能力缺口 · ')) return [];
+    if (note.system || note.author.id !== botId || !note.body.startsWith('### 平台能力缺口 · ')) return [];
     const gap_id = /\n<!-- detent-capability-gap:v1:([a-f0-9]{24}) -->\s*$/.exec(note.body)?.[1];
     if (!gap_id || seen.has(gap_id)) return [];
     const json = /<details><summary>能力缺口 JSON<\/summary>\s*<pre>([\s\S]*?)<\/pre>\s*<\/details>/.exec(note.body)?.[1];

@@ -362,6 +362,34 @@ it('replays each service risk rule in isolation including its escalation limits'
   });
 });
 
+it('isolates direct and transitive service experiments before reporting verdicts or errors', () => {
+  const policy = sharedDatabase([]);
+  const folder = join(root, 'sop/experiments');
+  mkdirSync(folder);
+  const orders = 'sop/services/orders.sop.yml';
+  const parent = 'sop/blueprints/orders-layer.sop.yml';
+  writeFileSync(join(root, parent), stringify({ apiVersion: 'detent.sop/v1', extends: orders }));
+  const experiment = { apiVersion: 'detent.sop/v1', mode: 'shadow', extends: orders };
+  for (const [name, changes] of [
+    ['direct', {}],
+    ['invalid', { overrides: { prod_gate: { min_approvals: 0 } } }],
+    ['stale', { baseline_sop_sha256: '0'.repeat(64) }],
+    ['transitive', { extends: parent }],
+  ] as const) {
+    writeFileSync(join(folder, name + '.sop.yml'), stringify({ ...experiment, ...changes }));
+  }
+  const evaluate = (service: string) => {
+    const req = { ...request, service, target_env: 'prod' };
+    const { sop } = resolveEffectiveSop(root, service, policy);
+    const live = createReleaseManifest(sop, policy, req, facts, now);
+    return evaluateShadowExperiments(root, service, live, policy, req, facts, now);
+  };
+  expect(evaluate('orders').map((r) => r.verdict)).toEqual([
+    'equivalent', 'evaluation_error', 'stale_baseline', 'equivalent',
+  ]);
+  expect(evaluate('billing')).toEqual([]);
+});
+
 it('reports a shadow freeze as blocking only for the production tier', () => {
   const policy = configure({ cart: { project_ids: [7], targets: {
     sandbox: { ...pre, tier: 'dev' }, pre, 'prod-cn': prod,

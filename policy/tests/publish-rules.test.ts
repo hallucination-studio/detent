@@ -23,6 +23,18 @@ const options = () => {
   return { policy, serverOrigin };
 };
 
+it('normalizes uppercase hexadecimal IDs in trailers and both Issue URL marker formats', () => {
+  expect(extractPublishedGaps([
+    'Detent-Gap: 7#319:' + a.toUpperCase(),
+    link + ' detent-capability-gap:v1:' + a.toUpperCase(),
+    link + ' gap_id=' + b.toUpperCase(),
+  ], options())).toEqual([
+    { projectId: 7, issueIid: 319, gapId: a },
+    { projectId: 7, issueIid: 320, gapId: a },
+    { projectId: 7, issueIid: 320, gapId: b },
+  ]);
+});
+
 it('pairs markers within a single commit and requires a unique same-origin project mapping', () => {
   const config = options();
   const messages = [

@@ -1181,12 +1181,12 @@ function problemFixture(repo = 2, dir = root) {
     return hash;
   }
   let nextPipeline = 400;
-  function receipt(status: string, iid = 320) {
+  function receipt(status: string, iid = 320, jobStatus = status === 'SUCCEEDED' ? 'success' : 'failed') {
     const parent = nextPipeline++;
     const hash = proposal(parent, sha, iid);
     const child = parent + 100;
     f.bridges.set(parent, [{ downstream_pipeline: { id: child, project_id: repo } }]);
-    const job = run(repo, status === 'SUCCEEDED' ? 'success' : 'failed', parent + 200, child);
+    const job = run(repo, jobStatus, parent + 200, child);
     const note = f.note(iid, 98, [
       '### 发布验收 · ' + status, '实测版本 ' + sha,
       `[受保护作业](${job}) · [来源工单](${url}/-/issues/${iid})`,
@@ -1352,8 +1352,53 @@ it.each([1, 2])('binds the full receipt execution ID to its own proposal and pro
   await expect(record(input)).rejects.toThrow('unverifiable evidence');
 });
 
-it('rejects copied receipts from the speaker, a colluding human and the collaboration bot', async () => {
+it('accepts an active CE CI Maintainer on the experience repo and rechecks membership on retry', async () => {
+  const { f, receipt, record } = problemFixture();
+  const membership = '/projects/2/members/all/98';
+  f.reads.set('/users/98', { id: 98, state: 'active', bot: false });
+  f.reads.set(membership, { id: 98, state: 'active', access_level: 40 });
+  const input = {
+    ...postmortem, evidence_urls: [receipt('FAILED'), receipt('CANCELED', 320, 'canceled')],
+    resolution_evidence_urls: [receipt('SUCCEEDED')],
+  };
+  expect(await record(input)).toMatchObject({ status: 'recorded' });
+  expect(f.requests.filter((r) => r === 'GET ' + membership)).toHaveLength(1);
+  expect(f.requests).not.toContain('GET /projects/1/members/all/98');
+  f.reads.set(membership, { id: 98, state: 'active', access_level: 30 });
+  await expect(record(input)).rejects.toThrow('unverifiable evidence');
+});
+
+it.each([
+  ['Developer', {}, { access_level: 30 }],
+  ['blocked Maintainer membership', {}, { state: 'blocked' }],
+  ['blocked Maintainer account', { state: 'blocked' }, {}],
+  ['blocked CI bot', { bot: true, state: 'blocked' }, {}],
+  ['mismatched membership', {}, { id: 97 }],
+  ['missing membership identity', {}, { id: undefined }],
+] as const)('rejects receipt author with %s', async (_case, user, member) => {
   const { f, receipt, record, writes } = problemFixture();
+  f.reads.set('/users/98', { id: 98, state: 'active', bot: false, ...user });
+  f.reads.set('/projects/2/members/all/98', { id: 98, state: 'active', access_level: 40, ...member });
+  await expect(record({ ...problem, evidence_urls: [receipt('FAILED')] })).rejects.toThrow('unverifiable evidence');
+  await expect(record({ ...postmortem, resolution_evidence_urls: [receipt('SUCCEEDED')] }))
+    .rejects.toThrow('unverifiable evidence');
+  expect(writes()).toEqual([]);
+});
+
+it.each([
+  ['SUCCEEDED', 'failed'], ['SUCCEEDED', 'canceled'], ['FAILED', 'success'], ['BLOCKED', 'running'],
+])('rejects a %s receipt linked to a %s protected job', async (status, jobStatus) => {
+  const { receipt, record, writes } = problemFixture();
+  const proof = receipt(status, 320, jobStatus);
+  const input = status === 'SUCCEEDED' ? { ...postmortem, resolution_evidence_urls: [proof] } :
+    { ...problem, evidence_urls: [proof] };
+  await expect(record(input)).rejects.toThrow('unverifiable evidence');
+  expect(writes()).toEqual([]);
+});
+
+it('rejects copied receipts from the speaker, a Developer and the collaboration bot', async () => {
+  const { f, receipt, record, writes } = problemFixture();
+  f.reads.set('/projects/2/members/all/1', { id: alice.speakerId, state: 'active', access_level: 40 });
   for (const status of ['FAILED', 'SUCCEEDED']) {
     receipt(status);
     const valid = f.notes.get(320)!.at(-1)!;
@@ -1379,6 +1424,7 @@ it('rejects mismatched receipt statuses, proposal identifiers and unowned or sub
   await expect(record({ ...postmortem, resolution_evidence_urls: [recovery] })).rejects.toThrow('unverifiable evidence');
   const job = ci + '/-/jobs/600';
   const otherJob = run(2, 'failed', 800, 850);
+  receipt('FAILED'); // Same status, different proposal on this Issue.
   for (const body of [
     original.replace(':FAILED -->', ':ROLLED_BACK -->'),
     original.replace(':FAILED -->', ':SUCCEEDED -->'),
@@ -1388,7 +1434,7 @@ it('rejects mismatched receipt statuses, proposal identifiers and unowned or sub
     original.replace(job, url + '/-/jobs/600'),
     original.replace(job, ci + '/-/jobs/999'),
     original.replace(job, otherJob),
-    original.replace(job, ci + '/-/jobs/601'), // Another verified proposal on this Issue.
+    original.replace(job, ci + '/-/jobs/602'),
   ]) {
     note.body = body;
     await expect(record({ ...problem, evidence_urls: [proof] })).rejects.toThrow('unverifiable evidence');
@@ -1623,12 +1669,52 @@ it('reuses the skill candidate after a redacted launch failure', async () => {
   expect(f.pipelines).toHaveLength(1);
 });
 
+const legacySkill = { title: '知识审查', rationale: '复核', target_path: releasePath, content: baseline };
+const pipelineActor: Binding = { ...alice, speakerId: 0, eventKind: 'pipeline_event', triggerEventId: 'failure' };
+const pipelineEvent = { pipeline_id: 71, origin: 'mr_pipeline', failed_jobs: [{ id: 81, web_url: failure }] };
+
+it('denies a pipeline incident with a legacy skill proposal before any SQLite or GitLab write', async () => {
+  const { db, record, running, writes } = problemFixture();
+  running(pipelineActor, pipelineEvent);
+  const changes = db.prepare('SELECT total_changes() AS count');
+  const before = changes.get();
+  await expect(record({ ...problem, skill_proposal: legacySkill }, pipelineActor)).rejects.toThrow('access_denied');
+  expect(changes.get()).toEqual(before);
+  expect(writes()).toEqual([]);
+  expect(await record(problem, pipelineActor)).toMatchObject({ status: 'recorded' });
+});
+
+it('keeps the retrospective searchable when the configured tenant policy denies a legacy skill MR', async () => {
+  const { dir, tools, record, running, f, writes } = skillFixture();
+  const policy = loadPolicy(dir).environments;
+  policy.services = { orders: { ...policy.services.orders, projects: ['team/payments'] } };
+  writeFileSync(join(dir, 'policy/environments.yml'), stringify(policy));
+  const candidate = vi.spyOn(f.gl, 'skillCandidate');
+  await expect(record({ ...problem, skill_proposal: legacySkill })).rejects.toThrow('service_project_denied');
+  const { lessons } = await tools.call(alice, 'find_lessons', {});
+  expect(lessons).toMatchObject([{ conclusion: problem.conclusion, verification_level: 'incident' }]);
+  expect(f.notes.get(320)?.[0].body).toContain('### 验收复盘');
+  expect(writes()).toEqual(['POST /projects/1/issues/320/notes']);
+  expect(f.proposals).toEqual([]);
+  expect(candidate).not.toHaveBeenCalled();
+
+  // Re-admitting the tenant does not authorize a pipeline event to retry a stored human proposal.
+  policy.services.orders.projects = ['team/orders'];
+  writeFileSync(join(dir, 'policy/environments.yml'), stringify(policy));
+  running(pipelineActor, pipelineEvent);
+  expect(await record(problem, pipelineActor)).toMatchObject({ status: 'already_recorded', lesson_id: lessons[0].lesson_id });
+  expect(candidate).not.toHaveBeenCalled();
+  expect(writes()).toEqual(['POST /projects/1/issues/320/notes']);
+  expect(await record(problem)).toMatchObject({ status: 'already_recorded', skill_mr_url: expect.any(String) });
+  expect(candidate).toHaveBeenCalledTimes(1);
+});
+
 it('settles a replacement before optional MR creation and reuses the stored proposal on retry', async () => {
   const { tools, record, f, db } = problemFixture(1);
   const old = await record(problem);
   const input = {
     ...problem, supersedes_lesson_id: old.lesson_id, conclusion: '修订',
-    skill_proposal: { title: '知识审查', rationale: '复核', target_path: releasePath, content: baseline },
+    skill_proposal: legacySkill,
   };
   vi.spyOn(f.gl, 'candidate').mockRejectedValueOnce(Error('candidate failed glpat-test'));
   await expect(record(input)).rejects.toThrow('candidate failed [redacted]');

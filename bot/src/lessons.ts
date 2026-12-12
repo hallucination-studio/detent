@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
 import { SKILL_PATH_PATTERN } from '../../policy/skill-verify.js';
-import { sha } from '../../policy/release.js';
+import { loadPolicy, servicesForProject, sha } from '../../policy/release.js';
 import type { Binding } from './auth.js';
 import { GitLab, issuePath, sha256, type Note } from './gitlab.js';
 import { lessonCard, plain, redact } from './issue-ux.js';
@@ -65,6 +65,10 @@ type Run = Pipeline & { web_url: string; status: string; pipeline?: Pipeline };
 
 function requireEvidence(condition: unknown): asserts condition {
   if (!condition) throw Error('unverifiable evidence');
+}
+
+function requireRunStatus(status: string, recovery: boolean) {
+  requireEvidence(recovery ? status === 'success' : ['failed', 'canceled'].includes(status));
 }
 
 function ignoreMissingReference(error: unknown) {
@@ -241,13 +245,21 @@ async function verifyProblemEvidence(
     const jobUrl = links[0][1];
     const jobId = /\/-\/jobs\/([1-9]\d*)$/.exec(jobUrl);
     requireEvidence(jobId);
-    // A second human can copy a genuine marker and job link into a new comment.
+    // Multi-project CE installations can use a Maintainer service account for protected CI.
     if (!ciAuthors.has(authorId)) {
       const author = await gl.user(authorId);
-      requireEvidence(author.id === authorId && author.bot === true);
+      requireEvidence(author.id === authorId && author.state === 'active');
+      if (author.bot !== true) {
+        const member = await gl.api<{ id: number; state: string; access_level: number }>(
+          `/projects/${repo}/members/all/${authorId}`,
+        );
+        requireEvidence(member.id === authorId && member.state === 'active' &&
+          Number.isSafeInteger(member.access_level) && member.access_level >= 40);
+      }
       ciAuthors.add(authorId);
     }
-    const { pipeline } = await readRun(await deliveryProject(), jobUrl, Number(jobId[1]), true);
+    const { object, pipeline } = await readRun(await deliveryProject(), jobUrl, Number(jobId[1]), true);
+    requireRunStatus(object.status, recovery);
     requireEvidence(await ownsDelivery(pipeline.id, parent));
     return `note:${projectId}:${issueIid}:${noteId}`;
   }
@@ -261,7 +273,7 @@ async function verifyProblemEvidence(
     if (run) {
       const job = run[1] === 'jobs';
       const { object, pipeline } = await readRun(owner, url, Number(run[2]), job);
-      requireEvidence(recovery ? object.status === 'success' : ['failed', 'canceled'].includes(object.status));
+      requireRunStatus(object.status, recovery);
       if (owner.id === repo && await ownsDelivery(pipeline.id))
         return job ? `gate:${repo}:${object.id}` : `gate:${repo}:pipeline:${object.id}`;
       requireEvidence(owner.id === projectId);
@@ -304,11 +316,17 @@ async function verifyProblemEvidence(
   return { issue, execution: base + revision };
 }
 
+export function isSkillProposalTurn(actor: Binding) {
+  return (actor.speakerId === 0 && actor.eventKind === 'verification_result') ||
+    (actor.speakerId > 0 && actor.eventKind === 'issue_comment');
+}
+
 export class Lessons {
   constructor(
     private db: DatabaseSync,
     private gl: GitLab,
     private repo: number,
+    private root = process.cwd(),
   ) {
     db.exec(`CREATE TABLE IF NOT EXISTS lessons (
       id TEXT PRIMARY KEY, source_project INTEGER NOT NULL, issue INTEGER NOT NULL, execution TEXT NOT NULL,
@@ -335,7 +353,14 @@ export class Lessons {
     return urls.data;
   }
 
+  async requireSkillProject(actor: Binding) {
+    const project = await this.gl.project(actor.projectId);
+    const source = { projectId: actor.projectId, pathWithNamespace: project.path_with_namespace };
+    if (!servicesForProject(loadPolicy(this.root), source).length) throw Error('service_project_denied');
+  }
+
   private async verify(actor: Binding, data: Lesson, evidenceAllowlist?: string[]) {
+    if (data.skill_proposal && !isSkillProposalTurn(actor)) throw Error('access_denied');
     if (data.verification_level === 'execution') {
       if (actor.speakerId !== 0 || actor.eventKind !== 'verification_result' || !data.execution_id ||
         actor.triggerEventId !== 'execution:' + data.execution_id) throw Error('access_denied');
@@ -448,7 +473,8 @@ export class Lessons {
       }
     }
     // The verified retrospective remains visible even if the optional candidate needs a retry.
-    if (item.skill_proposal && !item.skill_mr_url) {
+    if (item.skill_proposal && !item.skill_mr_url && isSkillProposalTurn(actor)) {
+      await this.requireSkillProject(actor);
       const p = item.skill_proposal;
       const { mr } = await this.gl.skillCandidate(this.repo, issue.web_url, p.target_path, p.content, p.title);
       url = await publish(mr.url);

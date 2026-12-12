@@ -1,7 +1,10 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
+import { publish } from '../publish-rules.js';
 import {
   checkSkillContracts, evaluateSkillProposal, loadSkillContracts, MAX_SKILL_BYTES, SKILL_PATH_PATTERN,
   summarizeSkillDiff, verifySkill, verifySkillCorpus,
@@ -92,6 +95,40 @@ it('verifies the protected corpus and fails when an expected outcome changes', (
     writeFileSync(join(dir, 'policy/fixtures/skills.json'), JSON.stringify([{ content: valid, accept: false }]));
     expect(() => verifySkillCorpus(dir)).toThrow('skill regression');
   } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('keeps the published revision intact when raw or JSON-escaped skill content would be redacted', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'detent-skill-publish-'));
+  const source = join(dir, 'source');
+  const link = join(dir, 'current');
+  const store = join(dir, '.detent-rules');
+  const first = 'a'.repeat(40), next = 'b'.repeat(40);
+  try {
+    mkdirSync(join(source, 'skills/release'), { recursive: true });
+    for (const name of ['constitution', 'policy', 'sop', 'dsh'])
+      cpSync(join(root, name), join(source, name), { recursive: true });
+    writeFileSync(join(source, path), valid);
+    publish(source, link, first);
+    expect(readlinkSync(link)).toBe(join(store, first));
+    for (const body of ['password=example', '/home/example/private', 'Probe C:\ntext']) {
+      const candidate = header + body;
+      expect(() => verifySkill(candidate)).not.toThrow();
+      writeFileSync(join(source, path), candidate);
+      expect(() => publish(source, link, next)).toThrow('anti-script or secret check failed');
+      expect(readdirSync(store)).toEqual([first]);
+      expect(readlinkSync(link)).toBe(join(store, first));
+      expect(readFileSync(join(link, path), 'utf8')).toBe(valid);
+    }
+    const safe = valid + '\nAdditional criterion.';
+    writeFileSync(join(source, path), safe);
+    publish(source, link, next);
+    expect(readlinkSync(link)).toBe(join(store, next));
+    expect(readFileSync(join(link, path), 'utf8')).toBe(safe);
+  } finally {
+    for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true }))
+      if (entry.isDirectory()) chmodSync(join(entry.parentPath, entry.name), 0o700);
     rmSync(dir, { recursive: true, force: true });
   }
 });

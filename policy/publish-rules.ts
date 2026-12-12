@@ -16,10 +16,10 @@ import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { requireSop } from '../constitution/verify-sop-dag.js';
 import { loadPolicy, resolveEffectiveSop } from './release.js';
-import { verifySkill } from './skill-verify.js';
+import { sensitiveSkillContent, verifySkill } from './skill-verify.js';
 import { readProtected } from '../constitution/verify-sop-dag.js';
 
-function publish(root: string, link: string, sha: string) {
+export function publish(root: string, link: string, sha: string) {
   const store = join(dirname(link), '.detent-rules');
   mkdirSync(store, { recursive: true, mode: 0o755 });
   const dest = join(store, sha);
@@ -39,7 +39,11 @@ function publish(root: string, link: string, sha: string) {
           chmodSync(target, 0o555);
         } else if (info.isFile() && /\.(md|yml|json)$/.test(path)) {
           if (path.endsWith('.sop.yml')) requireSop(path, { root });
-          if (path.startsWith('skills/')) verifySkill(readProtected(root, path));
+          if (path.startsWith('skills/')) {
+            const content = readProtected(root, path);
+            verifySkill(content);
+            if (sensitiveSkillContent(content)) throw Error('anti-script or secret check failed');
+          }
           copyFileSync(src, target);
           chmodSync(target, 0o444);
         }

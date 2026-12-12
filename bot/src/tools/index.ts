@@ -23,7 +23,7 @@ import { evaluateSkillProposal, MAX_SKILL_BYTES, sensitiveSkillContent, SKILL_PA
 import type { Binding } from '../auth.js';
 import { ContextReader, contextInput, readSkillSource, type FactsReader } from '../context.js';
 import { GitLab, sha256 } from '../gitlab.js';
-import { Lessons, lessonInput, searchInput } from '../lessons.js';
+import { isSkillProposalTurn, Lessons, lessonInput, searchInput } from '../lessons.js';
 import { plain, redact, releaseCard, skillProposalCard, sopCard } from '../issue-ux.js';
 
 const release = releaseRequest
@@ -95,7 +95,7 @@ export class DeliveryTools {
     private repo: number,
     private facts: FactsReader = (r) => readReleaseFacts(gl, r, false, { policy: loadPolicy(root), ciProjectId: repo }),
   ) {
-    this.lessons = new Lessons(db, gl, repo);
+    this.lessons = new Lessons(db, gl, repo, root);
     this.context = new ContextReader(gl, root, (key) => this.active(key), repo);
     db.exec(`CREATE TABLE IF NOT EXISTS proposals(project INTEGER,issue INTEGER,hash TEXT,manifest TEXT NOT NULL,body TEXT NOT NULL,
       note INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL,pipeline INTEGER, PRIMARY KEY(project,issue,hash));
@@ -451,14 +451,9 @@ export class DeliveryTools {
     };
   }
   private async proposeSkill(actor: Binding, input: z.infer<typeof skillChange>) {
-    const system = actor.speakerId === 0 && actor.eventKind === 'verification_result';
-    if (!system && !(actor.speakerId > 0 && actor.eventKind === 'issue_comment'))
-      throw Error('human or verification turn required');
-    const policy = loadPolicy(this.root);
-    const project = await this.gl.project(actor.projectId);
-    if (!servicesForProject(policy, { projectId: actor.projectId, pathWithNamespace: project.path_with_namespace }).length)
-      throw Error('service_project_denied');
-    if (system) {
+    if (!isSkillProposalTurn(actor)) throw Error('human or verification turn required');
+    await this.lessons.requireSkillProject(actor);
+    if (actor.speakerId === 0) {
       const attested = this.lessons.verificationEvidence(actor);
       if (input.cited_evidence_urls.some((url) => !attested.includes(url)))
         throw Error('evidence not attested for execution');

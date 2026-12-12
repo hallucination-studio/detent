@@ -20,7 +20,11 @@ type MergeRequest = {
   head_pipeline?: { id?: number; status: string };
 };
 export const contextInput = z.object({
+  service: z.string().trim().min(1).max(63).optional()
+    .describe('Optional service slug from available_services; auto-selected only when a single service is configured.'),
   include_rules: z.boolean().default(false),
+  rule_paths: z.array(z.string().min(1).max(180)).max(32).optional()
+    .describe('Optional subset of available_rule_paths to read; include_rules=true returns all allowlisted rules.'),
   include_linked_mrs: z.boolean().default(true),
   include_recent_releases: z.int().min(0).max(10).default(5),
 });
@@ -62,9 +66,20 @@ export class ContextReader {
       ...timeline.filter((n) => n.author.id !== this.gl.botId).map((n) => n.body),
     ].join('\n');
     const policy = loadPolicy(this.root);
-    const services = Object.keys(policy.environments.services);
-    const service =
-      services.find((s) => text.includes(s)) ?? (services.length === 1 ? services[0] : undefined);
+    const available_services = Object.keys(policy.environments.services).sort();
+    let service: string | undefined;
+    if (settings.service !== undefined) {
+      if (!Object.hasOwn(policy.environments.services, settings.service)) throw Error('unknown_service');
+      service = settings.service;
+    } else if (available_services.length === 1) {
+      service = available_services[0];
+    }
+    const available_rule_paths = rulePaths(this.root);
+    for (const path of settings.rule_paths ?? []) {
+      if (!available_rule_paths.includes(path)) throw Error('unknown_rule_path');
+    }
+    const selectedPaths = settings.include_rules ? available_rule_paths :
+      settings.rule_paths?.length ? [...new Set(settings.rule_paths)] : undefined;
     const linked: Record<string, unknown>[] = [];
     const seen = new Set<string>();
     const visit = async (p: number, kind: string, iid: number) => {
@@ -146,7 +161,6 @@ export class ContextReader {
         prefix + '/deployments?environment=' + encodeURIComponent(service + '/prod') + '&status=success&order_by=id&sort=desc&per_page=1',
       ) : [],
     ]);
-    const available_rule_paths = rulePaths(this.root);
     const result = {
       issue: {
         title: issue.title,
@@ -157,21 +171,22 @@ export class ContextReader {
         url: issue.web_url,
         timeline: timeline.map((n) => n.body),
       },
-      ...(settings.include_rules && {
-        rules: Object.fromEntries(available_rule_paths.map((path) => [path, readProtected(this.root, path)])),
+      ...(selectedPaths && {
+        rules: Object.fromEntries(selectedPaths.map((path) => [path, readProtected(this.root, path)])),
       }),
       linked_items: linked,
       pre_env_evidence: [] as Evidence[],
       service_context: {
-        service,
+        service: service ?? null,
+        available_services,
+        available_rule_paths,
         ...(service ? {
           policy_context: {
             targets: policy.environments.services[service].targets,
             deny_assets: policy.environments.services[service].deny_assets,
             approvers: { environments: policy.approvers.environments, roles: policy.approvers.roles },
-            available_rule_paths,
           },
-        } : { available_rule_paths }),
+        } : {}),
         sop,
         sop_path: sopPath ?? null,
         protected_default_head: head?.protected === true ? { ref: project.default_branch, sha: head.commit.id } : null,

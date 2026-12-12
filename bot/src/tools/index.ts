@@ -26,7 +26,8 @@ const release = releaseRequest
   .extend({
     analysis_summary: z.string().min(1).max(5000),
     image_digest: releaseRequest.shape.image_digest.optional(),
-    checks: z.array(z.string()).max(20).optional(),
+    checks: z.array(z.string()).max(20).optional()
+      .describe('Optional fixed check names declared by target policy; omitted values are auto-filled by the server.'),
     rollback_plan: z.string().min(1).max(2000),
     pre_env_evidence: z.array(z.url()).max(10).optional(),
     cited_lesson_ids: z.array(z.string()).max(10).default([]),
@@ -36,7 +37,8 @@ const sopChange = z.object({
   yaml_content: z.string().min(1).max(64000),
   rationale: z.string().min(1).max(4000),
   rollout_mode: z.enum(['scoped', 'shadow', 'default']),
-  cited_evidence_urls: z.array(z.url()).max(10).default([]),
+  cited_evidence_urls: z.array(z.url()).max(10).default([])
+    .describe('Optional verifiable GitLab URLs in this project: pipeline, completed job, commit, or current-issue bot/verification comment (#note_<id>).'),
 });
 type ActiveCard = {
   project: number;
@@ -256,7 +258,7 @@ export class DeliveryTools {
       if (card.pipeline === -1) {
         const name = 'detent-delivery-' + actor.projectId + '-' + actor.issueIid + '-' + hash;
         const candidates = await this.gl.list<{ id: number; ref: string }>(
-          '/projects/' + this.repo + '/pipelines?source=trigger&name=' + encodeURIComponent(name),
+          '/projects/' + this.repo + '/pipelines?source=api&name=' + encodeURIComponent(name),
         );
         if (
           candidates.length !== 1 ||
@@ -341,12 +343,17 @@ export class DeliveryTools {
     let pipelineUrl: string | undefined;
     if (mr.state === 'opened') {
       const project = await this.gl.project(this.repo);
-      const pipeline = await this.gl.launchPipeline(this.repo, project.default_branch, {
-        purpose: 'sop',
-        mr_iid: String(mr.iid),
-        head_sha: mr.sha,
-      });
-      pipelineUrl = pipeline.web_url;
+      try {
+        const pipeline = await this.gl.launchPipeline(this.repo, project.default_branch, {
+          purpose: 'sop',
+          mr_iid: mr.iid,
+          head_sha: mr.sha,
+        });
+        pipelineUrl = pipeline.web_url;
+      } catch (error) {
+        const reason = redact(error instanceof Error ? error.message : 'unknown');
+        throw Error(`candidate MR ${mr.url} created, but launching protected gate pipeline failed: ${reason}`);
+      }
     }
     const note = await this.gl.putNote(
       actor,
@@ -367,9 +374,10 @@ export class DeliveryTools {
       issue_comment_url: issue.web_url + '#note_' + note,
     };
   }
-  async call(actor: Binding, name: Name, args: unknown) {
+  async call(actor: Binding, name: Name, args: unknown, options?: { readVerified?: boolean }) {
     const write = name === 'propose_release' || name === 'propose_sop_change';
-    if (!(await this.gl.actorPermitted(actor, write))) throw Error('access_denied');
+    if ((write || !options?.readVerified) && !(await this.gl.actorPermitted(actor, write)))
+      throw Error('access_denied');
     return this.serial(actor, async () => {
       if (name === 'read_issue_context') return this.context.read(actor, contextInput.parse(args));
       if (name === 'find_lessons') return this.lessons.find(actor, searchInput.parse(args));
@@ -383,12 +391,12 @@ export class DeliveryTools {
       return this.lessons.record(actor, lessonInput.parse(args), z.array(z.url()).parse(event.evidence_urls));
     });
   }
-  mcp(actor: Binding, audit: (entry: ToolAudit) => void) {
+  mcp(actor: Binding, audit: (entry: ToolAudit) => void, options?: { readVerified?: boolean }) {
     const server = new McpServer({ name: 'delivery', version: '1.0.0' });
     const schemas = [contextInput, searchInput, release, lessonInput, sopChange] as const;
     const descriptions = [
-      'Current issue, linked work, protected release evidence and optional declarative policy/SOP rules.',
-      'Verified lessons visible to this speaker.',
+      'Current issue, linked work, protected release evidence and declarative policy/SOP rules.',
+      'Browse active verified lessons visible to this speaker.',
       'Freeze a release proposal backed by protected GitLab evidence.',
       'Record an evidence-backed deployment retrospective.',
       'Propose a constitutional declarative SOP change for owner review.',
@@ -408,7 +416,7 @@ export class DeliveryTools {
             });
             return {
               content: [
-                { type: 'text' as const, text: redact(JSON.stringify(await this.call(actor, name, args))) },
+                { type: 'text' as const, text: redact(JSON.stringify(await this.call(actor, name, args, options))) },
               ],
             };
           } catch (e) {

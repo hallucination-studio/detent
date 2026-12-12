@@ -182,6 +182,34 @@ it.each([
     await rm(root, { recursive: true, force: true });
   }
 });
+it.each([
+  ['.git directory', '.git', true], ['.git file', '.git', false],
+] as const)('rejects a data root under %s at startup', async (_case, marker, directory) => {
+  const root = await mkdtemp(join(tmpdir(), 'detent-ancestor-'));
+  const error = 'BOT_DATA_ROOT must be outside any Git repository';
+  const runner = (dataRoot: string) => issueRunner({
+    dataRoot, patch: 'dsh/ops.patch.yml', mcpUrl: 'http://unused', timeoutMs: 1000, env: {},
+  });
+  try {
+    const marked = join(root, 'marked');
+    const nested = join(marked, 'subdir');
+    const alias = join(root, 'alias');
+    const safe = join(root, 'safe');
+    await mkdir(nested, { recursive: true });
+    await mkdir(safe);
+    await symlink(nested, alias);
+    await symlink(safe, join(marked, 'outside'));
+    const missing = join(alias, 'future/data');
+    if (directory) await mkdir(join(marked, marker));
+    else await writeFile(join(marked, marker), 'fixture');
+    for (const path of [marked, join(nested, 'data'), missing, join(marked, 'outside/data')])
+      expect(() => runner(path)).toThrow(error);
+    await expect(lstat(missing)).rejects.toMatchObject({ code: 'ENOENT' });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 it('rejects a worker credential override before launching DSH', async () => {
   const root = await mkdtemp(join(tmpdir(), 'detent-isolation-'));
   try {
@@ -189,12 +217,12 @@ it('rejects a worker credential override before launching DSH', async () => {
     const cwd = join(root, 'issues/1-320/worktree');
     await mkdir(dir, { recursive: true });
     await mkdir(cwd);
+    await writeFile(join(root, 'AGENTS.md'), 'parent instructions');
     await writeFile(join(dir, '.credentials.yaml'), '{}');
     const stale = join(root, 'old-instructions');
     await writeFile(stale, 'old rules');
     const instructions = join(cwd, 'AGENTS.md');
     await symlink(stale, instructions);
-    await symlink(resolve('policy'), join(cwd, 'policy'));
     const run = issueRunner({
       dataRoot: root,
       patch: 'dsh/ops.patch.yml',
@@ -206,8 +234,6 @@ it('rejects a worker credential override before launching DSH', async () => {
     expect(await readlink(instructions)).toBe(resolve('dsh/AGENTS.md'));
     expect(await readFile(stale, 'utf8')).toBe('old rules');
     expect(await readFile(instructions, 'utf8')).toContain('Issue 工作契约');
-    for (const path of ['constitution', 'sop', 'policy', 'skills'])
-      await expect(lstat(join(cwd, path))).rejects.toMatchObject({ code: 'ENOENT' });
     for (const path of [join(root, 'issues'), join(root, 'issues/1-320'), cwd, dir])
       expect((await lstat(path)).mode & 0o777).toBe(0o700);
     const original = await lstat(instructions);

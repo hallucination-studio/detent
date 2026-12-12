@@ -54,13 +54,14 @@ function traceTail(trace: string) {
   return ('[redacted]' + tail.slice(tail.length - shared)).slice(-4000);
 }
 type Key = Pick<Binding, 'projectId' | 'issueIid'>;
+type Auth = 'default' | 'mr' | 'pipeline';
 export function issuePath(k: Key) {
   return `/projects/${k.projectId}/issues/${k.issueIid}`;
 }
 export const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 class ApiError extends Error {
-  constructor(readonly status: number) {
-    super(`GitLab HTTP ${status}`);
+  constructor(readonly status: number, detail?: string) {
+    super(detail ? `GitLab HTTP ${status}: ${detail}` : `GitLab HTTP ${status}`);
   }
 }
 
@@ -72,26 +73,40 @@ export class GitLab {
     private mrToken = token,
     private transport: typeof fetch = fetch,
     private readToken = token,
-    private triggerToken?: string,
+    private pipelineToken?: string,
   ) {}
-  private async fetch(path: string, method = 'GET', data?: unknown, proposal = false) {
+  private async fetch(path: string, method = 'GET', data?: unknown, auth: Auth = 'default') {
     const url = new URL(this.base.href.replace(/\/$/, '') + '/api/v4' + path);
     if (url.origin !== this.base.origin || !path.startsWith('/')) throw new Error('invalid GitLab resource');
     const response = await this.transport(url, {
       method,
       headers: {
-        'PRIVATE-TOKEN': proposal ? this.mrToken : method === 'GET' ? this.readToken : this.token,
+        'PRIVATE-TOKEN': auth === 'pipeline' ? this.pipelineToken! : auth === 'mr' ? this.mrToken :
+          method === 'GET' ? this.readToken : this.token,
         'Content-Type': 'application/json',
       },
       redirect: 'error',
       signal: AbortSignal.timeout(12_000),
       body: data === undefined ? undefined : JSON.stringify(data),
     });
-    if (!response.ok) throw new ApiError(response.status);
+    if (!response.ok) {
+      const raw = await response.text().catch(() => '');
+      let detail = raw;
+      try {
+        const body = JSON.parse(raw);
+        const message = body?.message ?? body?.error;
+        if (typeof message === 'string') detail = message;
+        else if (message && typeof message === 'object') detail = JSON.stringify(message);
+      } catch {
+        /* GitLab and proxies can return plain text. */
+      }
+      detail = Array.from(redact(detail).replace(/\s+/g, ' ').trim()).slice(0, 200).join('');
+      throw new ApiError(response.status, detail || undefined);
+    }
     return response;
   }
-  async api<T>(path: string, method = 'GET', data?: unknown, proposal = false): Promise<T> {
-    const response = await this.fetch(path, method, data, proposal);
+  async api<T>(path: string, method = 'GET', data?: unknown, auth: Auth = 'default'): Promise<T> {
+    const response = await this.fetch(path, method, data, auth);
     return response.status === 204 ? (undefined as T) : response.json();
   }
   async text(path: string): Promise<string> {
@@ -206,12 +221,10 @@ export class GitLab {
     return this.permits(actor.speakerId, actor.projectId, write);
   }
   async launchPipeline(repo: number, ref: string, inputs: Record<string, string | number>) {
-    if (!this.triggerToken) throw Error('pipeline trigger unavailable');
-    return this.api<{ id: number; web_url: string }>('/projects/' + repo + '/trigger/pipeline', 'POST', {
-      token: this.triggerToken,
-      ref,
-      inputs,
-    });
+    if (!this.pipelineToken) throw Error('pipeline launch token unavailable');
+    return this.api<{ id: number; web_url: string }>(
+      '/projects/' + repo + '/pipeline', 'POST', { ref, inputs }, 'pipeline',
+    );
   }
   notes(key: Key) {
     return this.list<Note>(issuePath(key) + '/notes?order_by=created_at&sort=desc');
@@ -303,7 +316,7 @@ export class GitLab {
             commit_message: subject + '\n\n' + source,
             actions: [{ action, file_path: path, content }],
           },
-          true,
+          'mr',
         );
       } catch (e) {
         if (!(await matches())) throw e;
@@ -352,7 +365,7 @@ export class GitLab {
             title: subject,
             description: pathLine + '\n\n' + rationale,
           },
-          true,
+          'mr',
         );
         existed = false;
       } catch (error) {
@@ -370,7 +383,7 @@ export class GitLab {
           other.source_branch.startsWith('detent/' + track + '-') &&
           (other.description?.startsWith(pathLine + '\n') || other.description?.startsWith(sourceLine + '\n'))
         ) {
-          await this.api(root + '/merge_requests/' + other.iid, 'PUT', { state_event: 'close' }, true);
+          await this.api(root + '/merge_requests/' + other.iid, 'PUT', { state_event: 'close' }, 'mr');
         }
       }
     }

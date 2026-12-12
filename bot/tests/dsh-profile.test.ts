@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { lstat, mkdtemp, mkdir, readFile, readlink, rm, symlink, unlink } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, readlink, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -53,6 +53,7 @@ describe('production DSH profile', () => {
   const token = randomBytes(24).toString('hex');
   const mcpRequests: Array<{ method: string; authenticated: boolean }> = [];
   const modelRequests: string[][] = [];
+  const instructions: string[] = [];
   const requestedModels: string[] = [];
   const completions: Array<{ model: string; authenticated: boolean; effort: string; tokens: number }> = [];
   let root: string;
@@ -96,6 +97,7 @@ describe('production DSH profile', () => {
         return;
       }
       requestedModels.push(body.model);
+      instructions.push(JSON.stringify([body.system, body.messages]));
       if (request.url === '/gateway/v1/chat/completions') {
         completions.push({
           model: body.model,
@@ -133,9 +135,15 @@ describe('production DSH profile', () => {
 
   beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(), 'detent-sdk-test-'));
-    const worktree = join(root, 'worktree');
+    const project = join(root, 'project');
+    const worktree = join(project, 'worktree');
     const sessionHome = join(root, 'session-home');
-    await Promise.all([mkdir(worktree), mkdir(sessionHome)]);
+    await mkdir(project);
+    await Promise.all([mkdir(join(project, '.git')), mkdir(worktree), mkdir(sessionHome)]);
+    await writeFile(join(project, 'AGENTS.md'), 'parent-instruction-marker');
+    await writeFile(join(worktree, 'AGENTS.md'), 'workspace-instruction-marker');
+    await writeFile(join(worktree, 'CLAUDE.md'), 'alternate-instruction-marker');
+    await writeFile(join(worktree, 'AGENTS.local.md'), 'overlay-instruction-marker');
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -183,6 +191,14 @@ describe('production DSH profile', () => {
     expect(mcpRequests.every((r) => r.authenticated)).toBe(true);
   });
 
+  it('loads workspace instructions only from cwd/AGENTS.md, including on resume', () => {
+    expect(instructions.length).toBeGreaterThanOrEqual(2);
+    for (const prompt of instructions.slice(0, 2)) {
+      expect(prompt).toContain('workspace-instruction-marker');
+      expect(prompt).not.toMatch(/(parent|alternate|overlay)-instruction-marker/);
+    }
+  });
+
   it('uses the configured endpoint and the selected SDK model when resuming a worker', async () => {
     const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
     const actor = {
@@ -213,6 +229,7 @@ describe('production DSH profile', () => {
       });
       await run({ actor, event: { message: 'Ready?' } }, token);
       expect(requestedModels.at(-1)).toBe(model);
+      expect(instructions.at(-1)).toContain('Issue 工作契约');
       expect(await readlink(join(worktree, 'AGENTS.md'))).toBe(join(dirname(patch), 'AGENTS.md'));
       expect(await readFile(join(worktree, 'AGENTS.md'), 'utf8')).toContain('Issue 工作契约');
       for (const path of ['constitution', 'sop', 'policy', 'skills'])

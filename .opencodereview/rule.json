@@ -1,6 +1,7 @@
 {
   "include": [
     "AGENTS.md",
+    "design.md",
     "docs/**/*.md",
     "skills/**/*.md",
     "sop/**/*.sop.yml",
@@ -14,12 +15,12 @@
     {
       "path": "bot/src/**/*.ts",
       "merge_system_rule": true,
-      "rule": "Bot 只承担入口与 MCP 服务，模型调用、会话与子代理交给原版 DSH SDK。SQLite 仅存 inbox、proposals、lessons、lesson_search，业务状态机留在交付平面，顶层互斥标签限五个。人类回合和系统回调依据已验签 BOT_TURN_TOKEN 的 speakerId 与实时 GitLab 权限裁决，校验异常时拒绝。检查自然语言关键词路由、按 eventKind 锁死 propose_sop_change、向 context.ts 注入单份 SOP YAML 的分支。Bot 和 Worker 以非特权账号运行。工作目录只链接 dsh/AGENTS.md，read_issue_context 的 include_rules 仅返回白名单声明式 YAML。空正文打开或重开不唤醒，同单连续排队的同人普通评论合并，保留最新身份绑定。入口与 Worker 隔离生产凭据。流水线失败唤醒和上下文读取提供有界、脱敏的失败作业日志。外部写入使用确定性幂等键，record_lesson 须核实客观证据并按 (projectId, issueIid, executionId) 去重。发布确认卡、SOP 流程图 Diff、回放与验收证据在原 Issue 脱敏呈现。"
+      "rule": "Bot 负责入口、同单串行与 MCP，DSH 负责模型、会话和子代理。SQLite 仅存 inbox、proposals、lessons，顶层互斥标签限五个。身份仅取自验签的 BOT_TURN_TOKEN，实时 GitLab 权限校验异常时拒绝。自然语言意图由 DSH 判断。BOT_DATA_ROOT 配置与真实路径均在 Git 仓库外，启动时核验。read_issue_context 仅按唯一配置或显式 service 确定服务。service_context 始终含 available_services 和 available_rule_paths。rule_paths 选读白名单 YAML，include_rules 为真时返回全部，所有指定路径均须校验。find_lessons 仅按游标分页浏览已回写的有效经验，可精确筛选 service，当前项目优先、组内 rowid 降序。各 source_project 的发言人实时读权仅在单次调用内复用，获准的跨项目经验脱敏后进入 Issue 会话，系统回合仅限本项目。Bot 仅用 DETENT_PIPELINE_TOKEN 调用 POST /projects/:id/pipeline，传受保护默认分支 ref 和类型化 inputs，mr_iid 为 number。空正文打开或重开不唤醒，同单连续排队的同人普通评论合并，保留最新身份绑定。入口与 Worker 隔离生产凭据。流水线失败唤醒和上下文读取提供有界、脱敏的失败作业日志。外部写入使用确定性幂等键，record_lesson 须核实客观证据并按 (projectId, issueIid, executionId) 去重。发布确认卡、SOP 流程图 Diff、回放与验收证据在原 Issue 脱敏呈现。"
     },
     {
       "path": "dsh/**/*.yml",
       "merge_system_rule": true,
-      "rule": "运行时通过只读补丁配置原版 DSH。显式关闭插件安装、Cordis 自省、OTel 外发、本地 Shell 与文件写入、宿主 schedule/goal 循环、tool-web、阻塞式 tool-ask-user、桌面与 Office 噪音套件，以及未注册资源的 mcp-resources。关闭 tool-fs 与 tool-fs-search，领域技能经只读 skill-filesystem 提供。BOT_REASONING_EFFORT、BOT_MAX_TOKENS 传入原生 Harness，BOT_THINKING_FORMAT 配置兼容网关。保留原生子代理、会话内规划 tool-todo 和携带 BOT_TURN_TOKEN 的 delivery MCP。"
+      "rule": "运行时通过只读补丁配置原版 DSH。显式关闭插件安装、Cordis 自省、OTel 外发、本地 Shell 与文件写入、宿主 schedule/goal 循环、tool-web、阻塞式 tool-ask-user、桌面与 Office 噪音套件，以及未注册资源的 mcp-resources。共用非特权 UID 的 Worker 关闭 tool-fs 和 tool-fs-search，隔离共享 SQLite 和其他 Issue 会话。agent-instructions 保留 maxBytes 65536，projectRootMarkers 与 localInstructionFileCandidates 均为空数组，仅加载 cwd/AGENTS.md 指向的发布版 dsh/AGENTS.md。领域技能经只读 skill-filesystem 提供。BOT_REASONING_EFFORT、BOT_MAX_TOKENS 传入原生 Harness，BOT_THINKING_FORMAT 配置兼容网关。保留原生子代理、会话内规划 tool-todo 和携带 BOT_TURN_TOKEN 的 delivery MCP。"
     },
     {
       "path": "constitution/**",
@@ -34,7 +35,7 @@
     {
       "path": ".gitlab-ci.yml",
       "merge_system_rule": true,
-      "rule": "根流水线绑定受保护分支与 Runner tag，spec.inputs.service 采用服务标识符正则，避免将服务范围写死在 options 枚举中。调用方不能覆盖流水线变量，只转发最小类型化 inputs。生产门禁和部署串行控制使用 GitLab 原生能力。"
+      "rule": "根流水线绑定受保护分支与 Runner tag，spec.inputs.service 采用服务标识符正则，避免将服务范围写死在 options 枚举中。发布与候选门禁接受来自受保护默认分支的 api 流水线，使用类型化 inputs，禁止调用方覆盖流水线变量。spec.inputs.mr_iid 类型为 number，默认值为 0。protected-mr-gate 按 MR IID 设置 resource_group。生产门禁和部署串行控制使用 GitLab 原生能力。"
     },
     {
       "path": "sop/**/*.sop.yml",

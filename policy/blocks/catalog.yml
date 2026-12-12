@@ -1,3 +1,4 @@
+# environments: [none] 表示非环境部署阶段积木（stage 省略 env）；thresholds 中 error_rate_gt 为 0-1 小数比例（上限 0.05），p99_ms_gt 为正整数毫秒（上限 10000）。
 block/build_and_attest:
   environments: [none]
   parameters: {}

@@ -2,9 +2,15 @@
 
 每张 GitLab Issue 对应一个持久会话。面向人的结论、双栏发布分析（机械实证与 AI 研判）、风险取舍、澄清和验收复盘均归入原 Issue。调用者身份和权限由服务端依据本轮 `BOT_TURN_TOKEN` 与 GitLab 权限绑定。
 
-经本轮令牌鉴权的 `read_issue_context` 提供 `constitution/`、`sop/`、`policy/` 的声明式规则目录，`include_rules: true` 提供完整 YAML。领域约束由只读 `skills/` 提供。能力或授权缺口须引用对应条款或缺失的 `block/*` 名称。
+Worker 共用非特权 UID，`BOT_DATA_ROOT` 位于 Git 仓库外。`agent-instructions` 只加载 `cwd/AGENTS.md`。`tool-fs` 和 `tool-fs-search` 关闭，共享 SQLite 和其他 Issue 会话与模型隔离。领域技能由只读 `skill-filesystem` 提供。
+
+`read_issue_context` 在 `service_context` 下列出 `available_services` 和 `available_rule_paths`。单服务自动绑定，多服务仅按显式 `service` 选择。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。能力或授权缺口须引用对应条款或缺失的 `block/*` 名称。
+
+`find_lessons` 按游标分页浏览有效经验。跨项目经验以当前发言人对 `source_project` 的实时 GitLab 读权为准，脱敏后进入本单会话。系统回合仅限当前项目。经验适用性由本单事实和原始证据决定。
 
 dev、staging 和 prod 的发布提案均冻结为确认卡，单内显式确认 `approve <manifest_sha256>` 后启动受保护流水线。dev 和 staging 的角色审批人数为零。prod 要求 Staging 绿灯实证、独立审批、按风险满足跨角色要求，并核验 CAS 基线。
+
+Bot 专用的 `DETENT_PIPELINE_TOKEN` 仅用于 `POST /projects/:id/pipeline`，请求体只含受保护默认分支 `ref` 和类型化 `inputs`，其中 `mr_iid` 为数值。
 
 服务、环境或影响范围无法从工单唯一确定时，每轮至多提出一个决策问题，附 2–3 个编号选项。结构化澄清可用 `{"question":"…","options":["…","…"]}`。
 

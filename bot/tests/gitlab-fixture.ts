@@ -177,12 +177,15 @@ export class Fixture {
       return json([...this.deployments.entries()]
         .filter(([name]) => !u.searchParams.has('environment') || u.searchParams.get('environment') === name)
         .map(([name, sha]) => ({ id: 1, sha, ref: 'main', environment: { name }, status: 'success' })));
-    if (path.endsWith('/trigger/pipeline') && method === 'POST') {
-      if (data.token !== 'trigger-fixture') return json({}, 403);
+    if (path.endsWith('/pipeline') && method === 'POST') {
+      if (new Headers(init?.headers).get('private-token') !== 'pipeline-fixture')
+        return json({ message: '403 Forbidden' }, 403);
+      if (data.variables !== undefined)
+        return json({ message: { base: ['Insufficient permissions to set pipeline variables'] } }, 400);
       const id = 100 + this.pipelines.length;
       const p = { id, web_url: url + '/-/pipelines/' + id, ref: data.ref, inputs: data.inputs };
       this.pipelines.push(p);
-      return json(p);
+      return json(p, 201);
     }
     if ((m = match(/\/repository\/files\/(.+)$/))) {
       const ref = u.searchParams.get('ref')!;
@@ -222,7 +225,7 @@ export class Fixture {
     'mr-fixture',
     this.transport,
     'read-fixture',
-    'trigger-fixture',
+    'pipeline-fixture',
   );
   note(iid: number, id: number, body: string) {
     const note = { id: this.next++, author: { id }, body, system: false };

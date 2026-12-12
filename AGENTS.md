@@ -16,9 +16,17 @@
 4. **GitLab Issue 所见即所得**：所有进度状态、双栏防幻觉发布确认卡、SOP 变更审查卡（含流程图 Diff 与回放报告）、实测验收证据与复盘经验均在原 Issue 清晰呈现；顶层互斥状态标签严格封顶 5 个，首屏用业务语言、细节进折叠、输出强制脱敏。
 5. **无证据不入库、双轨路径隔离与状态机防膨胀**：`record_lesson` 强制校验客观证据存在且按 `(projectId, issueIid, executionId)` 幂等；Bot 提起的受控候选 MR 仅允许经对应独立门禁触碰 `skills/**/*.md`（知识契约）与零任意 Shell 的 `sop/**/*.sop.yml`（声明式流程，须过 L0 宪法图校验、历史回放与人审合入），绝不触碰 `constitution/`、`policy/`、`.gitlab-ci.yml`、`dsh/` 或 `bot/`。状态机严格遵循四层防膨胀决策漏斗，`bot/` 保持零业务状态机，`sop/` 保持非图灵完备有限 DAG。
 
-Bot 与 Worker 以非特权账号运行，每单目录权限为 `0700`，工作目录只链接发布版 `dsh/AGENTS.md`。模型的 `tool-fs` 与 `tool-fs-search` 均关闭，领域技能由只读 `skill-filesystem` 提供。经令牌鉴权的 `read_issue_context` 提供规则路径、服务目标、固定检查项与审批角色，`include_rules: true` 返回白名单内的声明式 YAML。空正文的 Issue 打开或重开事件静默受理，同单连续排队的同人评论合为一轮，绑定最后一条事件。可选 `BOT_REASONING_EFFORT`、`BOT_MAX_TOKENS` 控制原生推理与输出预算，兼容网关支持 `BOT_THINKING_FORMAT`。
+Bot 与 Worker 共用非特权 UID。启动时核验 `BOT_DATA_ROOT` 的配置路径与真实路径均位于 Git 仓库之外。每单目录权限为 `0700`，`agent-instructions` 只加载链接到发布版 `dsh/AGENTS.md` 的 `cwd/AGENTS.md`。关闭 `tool-fs` 和 `tool-fs-search`，隔离共享 SQLite 与其他 Issue 会话。只读 `skill-filesystem` 提供领域技能。
+
+`read_issue_context` 始终在 `service_context` 下列出 `available_services` 和 `available_rule_paths`。服务仅由显式 `service` 或唯一配置确定。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。继承规则和参数约束见蓝图与积木清册注释。
+
+`find_lessons` 按游标分页浏览已回写原单的有效经验，可按 `service` 精确筛选。每次调用按发言人对 `source_project` 的实时 GitLab 读权过滤，授权的跨项目经验经脱敏进入当前 Issue 会话。系统回合仅限本项目。
+
+空正文的 Issue 打开或重开事件静默受理，同单连续排队的同人评论合为一轮，绑定最后一条事件。可选 `BOT_REASONING_EFFORT`、`BOT_MAX_TOKENS` 控制原生推理与输出预算，兼容网关支持 `BOT_THINKING_FORMAT`。
 
 三个环境的 `propose_release` 均由服务端锚定制品摘要、前置实证与验收项，冻结确认卡。原单显式确认 `approve <manifest_sha256>` 后启动受保护流水线。dev 和 staging 的 `min_approvals` 为零，prod 要求 Staging 绿灯、独立审批、满足升档角色和 CAS 基线复验。
+
+Bot 通过经验仓的 `POST /projects/:id/pipeline` 启动发布和候选 MR 门禁。专用 Maintainer 项目令牌 `DETENT_PIPELINE_TOKEN` 仅用于该端点，请求体只含受保护默认分支 `ref` 和类型化 `inputs`。`mr_iid` 为 `number`，候选门禁按 MR 串行执行。流水线来源为 `api`。
 
 SOP 变更提案要求真实用户评论及 Developer 或更高权限。流水线失败诊断最多包含五个作业，单作业读取上限为 4 MiB，每段脱敏日志尾部限 4,000 字符。生产基线来自默认分支上的成功生产部署，尚无生产部署时，dev 与 staging 采用本环境最近的有效部署，仅在目标环境也无部署记录时采用请求 SHA。
 

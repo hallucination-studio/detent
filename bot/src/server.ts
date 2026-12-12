@@ -183,7 +183,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       return;
     await gl.launchPipeline(cfg.repo, project.default_branch, {
       purpose: track,
-      mr_iid: String(iid),
+      mr_iid: iid,
       head_sha: sha,
     });
   }
@@ -301,7 +301,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
           sessionIdGenerator: undefined,
           enableJsonResponse: true,
         });
-        const server = tools.mcp(actor, audit);
+        const server = tools.mcp(actor, audit, { readVerified: true });
         res.once('close', () => {
           void server.close();
         });
@@ -402,7 +402,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     must('GITLAB_MR_TOKEN'),
     fetch,
     must('GITLAB_READ_TOKEN'),
-    must('DETENT_PIPELINE_TRIGGER_TOKEN'),
+    must('DETENT_PIPELINE_TOKEN'),
   );
   if (
     ['JMS_TOKEN', 'DETENT_PROBE_TOKEN', 'DETENT_GITLAB_TOKEN', 'DETENT_ATTESTATION_KEY'].some(

@@ -2,6 +2,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { expect, it, vi } from 'vitest';
 import { readBaselineSha, readReleaseFacts } from '../../policy/gitlab-facts.js';
 import { loadPolicy } from '../../policy/release.js';
@@ -9,6 +11,7 @@ import { stringify } from 'yaml';
 import { GitLab } from '../src/gitlab.js';
 import { DeliveryTools } from '../src/tools/index.js';
 import { Lessons } from '../src/lessons.js';
+import { Inbox } from '../src/queue.js';
 import type { Binding } from '../src/auth.js';
 import { Fixture, url, sha, digest } from './gitlab-fixture.js';
 
@@ -32,6 +35,116 @@ const release = {
   rollback_plan: 'rollback',
   checks: [],
 };
+
+it('launches with typed API inputs and recovers a lost receipt by API source and pipeline name', async () => {
+  const db = new DatabaseSync(':memory:');
+  const f = new Fixture();
+  const transport = vi.fn<typeof fetch>(async (input, init) => {
+    const endpoint = new URL(String(input));
+    const token = new Headers(init?.headers).get('private-token');
+    if (endpoint.pathname === '/api/v4/projects/1/pipeline') {
+      expect(init?.method).toBe('POST');
+      expect(token).toBe('pipeline-fixture');
+      const response = await f.transport(input, init);
+      expect(response.status).toBe(201);
+      throw Error('lost receipt');
+    }
+    expect(token).toBe(init?.method === 'GET' ? 'read-fixture' : 'fixture');
+    if (endpoint.pathname.endsWith('/pipelines') && endpoint.searchParams.has('name')) {
+      const [pipeline] = f.pipelines;
+      expect(endpoint.searchParams.get('source')).toBe('api');
+      expect(endpoint.searchParams.get('name')).toBe('detent-delivery-1-320-' + pipeline.inputs.manifest_sha256);
+      return Response.json([pipeline]);
+    }
+    return f.transport(input, init);
+  });
+  try {
+    const withoutToken = new GitLab(f.gl.base, 'fixture', 99, 'mr-fixture', transport, 'read-fixture');
+    await expect(withoutToken.launchPipeline(1, 'main', {})).rejects.toThrow('pipeline launch token unavailable');
+    expect(transport).not.toHaveBeenCalled();
+    const gl = new GitLab(f.gl.base, 'fixture', 99, 'mr-fixture', transport, 'read-fixture', 'pipeline-fixture');
+    const tools = new DeliveryTools(db, gl, root, 1);
+    const { manifest_sha256 } = await tools.call(alice, 'propose_release', release);
+    await expect(tools.approve(alice, manifest_sha256)).rejects.toThrow('lost receipt');
+    expect(await tools.approve(alice, manifest_sha256)).toBe(f.pipelines[0].id);
+    expect(f.pipelines).toHaveLength(1);
+    const launch = transport.mock.calls.find(([input]) => new URL(String(input)).pathname.endsWith('/pipeline'))!;
+    expect(JSON.parse(String(launch[1]?.body))).toEqual({
+      ref: 'main', inputs: { purpose: 'delivery', project_id: 1, issue_iid: 320, manifest_sha256,
+        proposal_note_id: tools.active(alice)!.note, service: 'orders', target_env: 'dev' },
+    });
+  } finally {
+    db.close();
+  }
+});
+
+it.each([
+  [400, '{"message":"invalid inputs","error":"fallback"}', 'invalid inputs'],
+  [400, '{"message":{"base":["invalid ref"]}}', '{"base":["invalid ref"]}'],
+  [403, '{"error":["insufficient_scope"]}', '["insufficient_scope"]'],
+  [502, '  upstream\n  failed at /Users/operator/private using glpat-test-only', 'upstream failed at [host-path] using [redacted]'],
+  [500, 'glpat-' + 'x'.repeat(220) + ' ' + '😀'.repeat(210), '[redacted] ' + '😀'.repeat(189)],
+  [503, '', ''],
+] as const)('extracts safe GitLab HTTP %i details (%#)', async (status, raw, detail) => {
+  const gl = new GitLab(new URL(url), 'fixture', 99, 'mr-fixture', async () => new Response(raw, { status }));
+  await expect(gl.api('/projects/1')).rejects.toMatchObject({
+    status, message: 'GitLab HTTP ' + status + (detail ? ': ' + detail : ''),
+  });
+});
+
+it.each(['propose_sop_change', 'record_lesson'] as const)(
+  '%s reports the created MR and redacted gate failure, then reuses the MR on retry', async (name) => {
+    const f = new Fixture();
+    let gateUnavailable = true;
+    const gl = new GitLab(f.gl.base, 'fixture', 99, 'mr-fixture', async (input, init) => {
+      const path = new URL(String(input)).pathname;
+      if (path.endsWith('/pipeline') && gateUnavailable)
+        return Response.json({ message: { base: ['rejected glpat-test-only'] } }, { status: 400 });
+      if (init?.method === 'POST' && (path.endsWith('/merge_requests') || path.endsWith('/repository/commits')))
+        expect(new Headers(init.headers).get('private-token')).toBe('mr-fixture');
+      return f.transport(input, init);
+    }, 'read-fixture', 'pipeline-fixture');
+    const skill = name === 'record_lesson';
+    const evidence_urls = [url + '/-/jobs/7'];
+    const actor: Binding = skill ? {
+      ...alice, speakerId: 0, eventKind: 'verification_result', triggerEventId: 'execution:7',
+    } : alice;
+    const path = 'sop/services/orders.sop.yml';
+    const args = skill ? {
+      execution_id: '7', service: 'orders', env: 'dev', task_type: 'release',
+      conclusion: 'Verified', applicability: 'orders', evidence_urls,
+      skill_proposal: { target_path: 'skills/orders/SKILL.md', title: 'Review', rationale: 'Verified', content: 'Rule' },
+    } : { target_sop_path: path, yaml_content: readFileSync(resolve(root, path), 'utf8'),
+      rationale: 'Review', rollout_mode: 'scoped' };
+    const blocked = vi.fn();
+    const inbox = new Inbox(':memory:', async () => {
+      const call = () => tools.call(actor, name, args);
+      const mr = url + '/-/merge_requests/40';
+      const prefix = skill ? 'skill candidate MR ' : 'candidate MR ';
+      await expect(call()).rejects.toMatchObject({
+        message: prefix + mr + ' created, but launching protected gate pipeline failed: ' +
+          'GitLab HTTP 400: {"base":["rejected [redacted]"]}',
+      });
+      expect(f.proposals.map((proposal) => proposal.web_url)).toEqual([mr]);
+      if (skill) expect(await tools.call(alice, 'find_lessons', {})).toEqual({ lessons: [], next_cursor: null });
+      gateUnavailable = false;
+      expect(await call()).toMatchObject(skill ? { skill_mr_url: mr } : { sop_mr_url: mr });
+    }, blocked);
+    const tools = new DeliveryTools(inbox.db, gl, root, 1);
+    try {
+      inbox.put({ actor, event: { evidence_urls } });
+      inbox.start();
+      await inbox.idle();
+      expect(blocked.mock.calls).toEqual([]);
+      expect(f.proposals).toHaveLength(1);
+      expect(f.pipelines).toHaveLength(1);
+      expect(f.pipelines[0].inputs.mr_iid).toBe(f.proposals[0].iid);
+    } finally {
+      await inbox.close();
+    }
+  },
+);
+
 it('invalidates superseded and expired cards in place and rejects approval of the old hash', async () => {
   const db = new DatabaseSync(':memory:');
   try {
@@ -224,6 +337,67 @@ it('anchors optional proposal fields to protected evidence and fixed policy chec
   }
 });
 
+it('advertises the optional parameter contracts and carries verified reads through MCP', async () => {
+  const db = new DatabaseSync(':memory:');
+  const f = new Fixture();
+  const tools = new DeliveryTools(db, f.gl, root, 1);
+  const server = tools.mcp(alice, vi.fn(), { readVerified: true });
+  const client = new Client({ name: 'fixture', version: '1' });
+  const [caller, receiver] = InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(receiver);
+    await client.connect(caller);
+    const { tools: advertised } = await client.listTools();
+    for (const [name, field, type] of [
+      ['read_issue_context', 'service', 'string'],
+      ['read_issue_context', 'rule_paths', 'array'],
+      ['find_lessons', 'service', 'string'],
+      ['find_lessons', 'cursor', 'string'],
+      ['propose_release', 'checks', 'array'],
+      ['propose_sop_change', 'cited_evidence_urls', 'array'],
+    ]) {
+      const schema = advertised.find((tool) => tool.name === name)!.inputSchema;
+      expect(schema.properties?.[field]).toMatchObject({ type });
+      expect(schema.required ?? []).not.toContain(field);
+    }
+    const permitted = vi.spyOn(f.gl, 'actorPermitted');
+    const result = await client.callTool({ name: 'read_issue_context', arguments: {} });
+    expect(result.isError).toBeFalsy();
+    expect(result.content).toEqual([expect.objectContaining({ text: expect.stringContaining(url + '/-/issues/320') })]);
+    expect(permitted).not.toHaveBeenCalled();
+  } finally {
+    await client.close();
+    await server.close();
+    db.close();
+  }
+});
+
+it('reuses verified reads and checks every direct call and every proposal', async () => {
+  const db = new DatabaseSync(':memory:');
+  const f = new Fixture();
+  const tools = new DeliveryTools(db, f.gl, root, 1);
+  const permitted = vi.spyOn(f.gl, 'actorPermitted').mockResolvedValue(false);
+  try {
+    for (const name of ['read_issue_context', 'find_lessons'] as const) {
+      await tools.call(alice, name, {}, { readVerified: true });
+      expect(permitted).not.toHaveBeenCalled();
+      await expect(tools.call(alice, name, { readVerified: true })).rejects.toThrow('access_denied');
+      expect(permitted.mock.calls).toEqual([[alice, false]]);
+      permitted.mockClear();
+    }
+    await expect(tools.call(alice, 'record_lesson', {})).rejects.toThrow('access_denied');
+    expect(permitted.mock.calls).toEqual([[alice, false]]);
+    for (const name of ['propose_release', 'propose_sop_change'] as const) {
+      permitted.mockClear();
+      await expect(tools.call(alice, name, {}, { readVerified: true })).rejects.toThrow('access_denied');
+      await expect(tools.call(alice, name, {})).rejects.toThrow('access_denied');
+      expect(permitted.mock.calls).toEqual([[alice, true], [alice, true]]);
+    }
+  } finally {
+    db.close();
+  }
+});
+
 it('serves policy and optional declarative YAML, reading shared linked commit evidence once', async () => {
   const db = new DatabaseSync(':memory:');
   const f = new Fixture();
@@ -234,10 +408,12 @@ it('serves policy and optional declarative YAML, reading shared linked commit ev
     const paths = ['constitution/articles.yml', 'policy/approvers.yml', 'policy/blocks/catalog.yml',
       'policy/environments.yml', 'sop/blueprints/break-glass-hotfix.sop.yml', 'sop/blueprints/high-risk-cd.sop.yml',
       'sop/blueprints/standard-cd.sop.yml', 'sop/services/orders.sop.yml'];
+    expect(context.service_context).toMatchObject({
+      service: 'orders', available_services: ['orders'], available_rule_paths: paths,
+    });
     expect(context.service_context.policy_context).toEqual({
       ...policy.environments.services.orders,
       approvers: { roles: policy.approvers.roles, environments: policy.approvers.environments },
-      available_rule_paths: paths,
     });
     expect(context).not.toHaveProperty('rules');
     const mrs = context.linked_items.filter((x: { kind: string }) => x.kind === 'mr');
@@ -252,6 +428,42 @@ it('serves policy and optional declarative YAML, reading shared linked commit ev
     expect(expanded.rules).toEqual(Object.fromEntries(paths.map((path) => [path, readFileSync(join(root, path), 'utf8')])));
   } finally {
     db.close();
+  }
+});
+
+it('binds one of several services explicitly and reads only allowlisted rules', async () => {
+  const db = new DatabaseSync(':memory:');
+  const dir = mkdtempSync(join(tmpdir(), 'detent-services-'));
+  try {
+    for (const path of ['policy', 'constitution', 'sop'])
+      cpSync(join(root, path), join(dir, path), { recursive: true });
+    const config = loadPolicy(dir).environments;
+    config.services.billing = structuredClone(config.services.orders);
+    writeFileSync(join(dir, 'policy/environments.yml'), stringify(config));
+    const f = new Fixture();
+    f.note(320, alice.speakerId, 'billing-report 引用了 preorders。');
+    const tools = new DeliveryTools(db, f.gl, dir, 1);
+    const read = (input: object) => tools.call(alice, 'read_issue_context', input);
+    const { service_context: context } = await read({});
+    expect(context).toMatchObject({ service: null, sop_path: null, available_services: ['billing', 'orders'] });
+    expect(context).not.toHaveProperty('policy_context');
+    const path = 'constitution/articles.yml';
+    expect(context.available_rule_paths).toContain(path);
+    const selected = await read({ service: 'orders', rule_paths: [path] });
+    expect(selected.service_context).toMatchObject({
+      service: 'orders', sop_path: 'sop/services/orders.sop.yml',
+      available_services: context.available_services, available_rule_paths: context.available_rule_paths,
+      policy_context: config.services.orders,
+    });
+    expect(selected.rules).toEqual({ [path]: readFileSync(join(dir, path), 'utf8') });
+    const expanded = await read({ include_rules: true, rule_paths: [path] });
+    expect(Object.keys(expanded.rules)).toEqual(context.available_rule_paths);
+    await expect(read({ service: 'nonexistent' })).rejects.toThrow('unknown_service');
+    for (const include_rules of [false, true])
+      await expect(read({ include_rules, rule_paths: [path, 'policy/mr-gate.ts'] })).rejects.toThrow('unknown_rule_path');
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });
 
@@ -350,6 +562,82 @@ it.each(['failed', 'canceled', 'manual'])('attaches bounded, redacted job traces
     db.close();
   }
 });
+it('browses active lessons by project and row, paging only across authorized results', async () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const f = new Fixture();
+    const index = new Lessons(db, f.gl, 1);
+    const record = async (projectId: number, execution_id: string, service = 'orders') => {
+      const evidence_urls = [url + '/-/jobs/7'];
+      const result = await index.record({
+        ...alice, projectId, speakerId: 0, eventKind: 'verification_result', triggerEventId: 'execution:' + execution_id,
+      }, {
+        execution_id, service, env: 'dev', task_type: 'release', conclusion: execution_id,
+        applicability: '后续发布', evidence_urls,
+      }, evidence_urls);
+      return result.lesson_id;
+    };
+    await record(3, 'hidden-old');
+    const local = await record(1, 'local');
+    const recent = await record(1, 'local-new');
+    const cross = await record(2, 'cross');
+    await record(3, 'hidden');
+    const billing = await record(2, 'billing', 'billing');
+    await record(3, 'hidden-new');
+    const newest = await record(2, 'cross-new');
+    const reader = { ...alice, issueIid: 321 };
+    f.denied.add('3:1');
+    const permits = vi.spyOn(f.gl, 'permits');
+    const first = await index.find(reader, { limit: 2 });
+    expect(first.next_cursor).toBe('1:2');
+    const second = await index.find(reader, { limit: 2, cursor: first.next_cursor! });
+    expect(second.next_cursor).toBe('0:6');
+    const third = await index.find(reader, { limit: 2, cursor: second.next_cursor! });
+    expect(third.next_cursor).toBeNull();
+    expect([first, second, third].flatMap((page) => page.lessons.map((l) => l.lesson_id)))
+      .toEqual([recent, local, newest, billing, cross]);
+    expect(first.lessons[0]).toEqual({
+      lesson_id: recent, source_issue_url: url + '/-/issues/320',
+      issue_comment_url: expect.stringContaining('/issues/320#note_'), updated_at: expect.any(String),
+      service: 'orders', env: 'dev', task_type: 'release', conclusion: 'local-new',
+      applicability: '后续发布', evidence_urls: [url + '/-/jobs/7'],
+    });
+
+    permits.mockClear();
+    const orders = await index.find(reader, { service: 'orders', limit: 4 });
+    expect(orders.lessons.map((l) => l.lesson_id)).toEqual([recent, local, newest, cross]);
+    expect(orders.next_cursor).toBeNull();
+    expect(permits.mock.calls).toEqual([[1, 1], [1, 2], [1, 3]]);
+    expect((await index.find(reader, { service: 'order' })).lessons).toEqual([]);
+    f.denied.add('2:1');
+    expect(await index.find(reader, { cursor: first.next_cursor! })).toEqual({ lessons: [], next_cursor: null });
+
+    const outsider = { ...reader, projectId: 4, speakerId: 4, speakerUsername: 'outsider' };
+    for (const project of [1, 2, 3]) f.denied.add(project + ':4');
+    expect(await index.find(outsider, {})).toEqual({ lessons: [], next_cursor: null });
+    permits.mockClear();
+    const system = await index.find({ ...reader, speakerId: 0, eventKind: 'pipeline_event' }, {});
+    expect(system.lessons.map((l) => l.lesson_id)).toEqual([recent, local]);
+    expect(system.next_cursor).toBeNull();
+    expect(permits).not.toHaveBeenCalled();
+    for (const cursor of ['bad', '2:1', '1:0', '0:01', '1:-2', '0:1.5'])
+      await expect(index.find(reader, { cursor })).rejects.toThrow('invalid_cursor');
+  } finally {
+    db.close();
+  }
+});
+
+it('drops a pre-existing lesson_search virtual table at initialization', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec('CREATE VIRTUAL TABLE lesson_search USING fts5(x)');
+    new Lessons(db, new Fixture().gl, 1);
+    expect(db.prepare("SELECT name FROM sqlite_schema WHERE name='lesson_search'").get()).toBeUndefined();
+  } finally {
+    db.close();
+  }
+});
+
 it('supersedes only an active lesson in the same permission and service domain', async () => {
   const db = new DatabaseSync(':memory:');
   try {

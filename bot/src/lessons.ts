@@ -26,11 +26,11 @@ export const lessonInput = z.object({
     .optional(),
 });
 export const searchInput = z.object({
-  service: word.optional(),
-  env: word.optional(),
-  task_type: word.optional(),
-  query: word.optional(),
-  limit: z.int().min(1).max(10).default(5),
+  service: word.optional()
+    .describe('Optional exact service slug; omit to browse all authorized active lessons.'),
+  limit: z.int().min(1).max(50).default(20),
+  cursor: z.string().min(1).max(120).optional()
+    .describe('Opaque pagination cursor from next_cursor.'),
 });
 type Lesson = z.infer<typeof lessonInput>;
 export class Lessons {
@@ -43,7 +43,7 @@ export class Lessons {
       id TEXT PRIMARY KEY, source_project INTEGER NOT NULL, issue INTEGER NOT NULL, execution TEXT NOT NULL,
       service TEXT NOT NULL, env TEXT NOT NULL, task TEXT NOT NULL, body TEXT NOT NULL, url TEXT NOT NULL,
       note_url TEXT, replaces TEXT UNIQUE, state TEXT NOT NULL, updated TEXT NOT NULL, UNIQUE(source_project,issue,execution));
-      CREATE VIRTUAL TABLE IF NOT EXISTS lesson_search USING fts5(conclusion,applicability,service,env,task, tokenize='trigram');`);
+      DROP TABLE IF EXISTS lesson_search;`);
   }
   async record(actor: Binding, raw: Lesson, evidenceAllowlist: string[]) {
     const data = lessonInput.parse(raw);
@@ -61,7 +61,7 @@ export class Lessons {
         await this.gl.evidence(actor, url);
         verified.push(url);
       } catch {
-        /* Only verified evidence may enter the index. */
+        /* Only verified evidence may enter a lesson. */
       }
     }
     if (!verified.length) throw Error('unverifiable evidence');
@@ -82,7 +82,7 @@ export class Lessons {
             .get(data.supersedes_lesson_id, actor.projectId, data.service, data.env, data.task_type);
           if (!old) throw new Error('supersedes domain mismatch');
         }
-        const row = this.db
+        this.db
           .prepare(
             "INSERT INTO lessons(id,source_project,issue,execution,service,env,task,body,url,replaces,state,updated) VALUES(?,?,?,?,?,?,?,?,?,?,'active',?)",
           )
@@ -98,18 +98,6 @@ export class Lessons {
             issue.web_url,
             data.supersedes_lesson_id ?? null,
             new Date().toISOString(),
-          );
-        this.db
-          .prepare(
-            'INSERT INTO lesson_search(rowid,conclusion,applicability,service,env,task) VALUES(?,?,?,?,?,?)',
-          )
-          .run(
-            row.lastInsertRowid,
-            data.conclusion,
-            data.applicability,
-            data.service,
-            data.env,
-            data.task_type,
           );
         this.db.exec('COMMIT');
       } catch (e) {
@@ -133,11 +121,16 @@ export class Lessons {
       mr = candidate.url;
       if (candidate.state === 'opened' && !existing?.note_url) {
         const project = await this.gl.project(this.repo);
-        await this.gl.launchPipeline(this.repo, project.default_branch, {
-          purpose: 'skills',
-          mr_iid: String(candidate.iid),
-          head_sha: candidate.sha,
-        });
+        try {
+          await this.gl.launchPipeline(this.repo, project.default_branch, {
+            purpose: 'skills',
+            mr_iid: candidate.iid,
+            head_sha: candidate.sha,
+          });
+        } catch (error) {
+          const reason = redact(error instanceof Error ? error.message : 'unknown');
+          throw Error(`skill candidate MR ${mr} created, but launching protected gate pipeline failed: ${reason}`);
+        }
       }
       links.push(`[知识契约候选 MR](${mr})`);
     }
@@ -173,48 +166,44 @@ export class Lessons {
   }
   async find(actor: Binding, raw: z.input<typeof searchInput>) {
     const q = searchInput.parse(raw);
-    const tokens = q.query
-      ?.trim()
-      .split(/\s+/)
-      .map((t) => '"' + t.replaceAll('"', '""') + '"')
-      .join(' AND ');
-    const clauses = ["l.state='active'", 'l.note_url IS NOT NULL'];
+    const clauses = ["state='active'", 'note_url IS NOT NULL'];
     const args: (string | number)[] = [];
-    for (const [col, val] of [
-      ['l.service', q.service],
-      ['l.env', q.env],
-      ['l.task', q.task_type],
-    ]) {
-      if (val) {
-        clauses.push(col + '=?');
-        args.push(val);
+    if (q.service) {
+      clauses.push('service=?');
+      args.push(q.service);
+    }
+    if (q.cursor !== undefined) {
+      const cursor = /^([01]):([1-9]\d*)$/.exec(q.cursor);
+      if (!cursor) throw Error('invalid_cursor');
+      const [, rank, rowid] = cursor;
+      clauses.push('((source_project=?) < ? OR ((source_project=?) = ? AND rowid < ?))');
+      args.push(actor.projectId, Number(rank), actor.projectId, Number(rank), Number(rowid));
+    }
+    const sql = `SELECT rowid, id, source_project, body, url, note_url, updated FROM lessons
+      WHERE ${clauses.join(' AND ')} ORDER BY (source_project=?) DESC, rowid DESC`;
+    const permitted = new Map<number, Promise<boolean>>();
+    const rows = [];
+    for (const row of this.db.prepare(sql).iterate(...args, actor.projectId)) {
+      const sourceProject = Number(row.source_project);
+      if (actor.speakerId === 0) {
+        if (sourceProject !== actor.projectId) continue;
+      } else {
+        if (!permitted.has(sourceProject))
+          permitted.set(sourceProject, this.gl.permits(actor.speakerId, sourceProject));
+        if (!(await permitted.get(sourceProject))) continue;
       }
+      rows.push(row);
+      if (rows.length > q.limit) break;
     }
-    const fts =
-      !!tokens &&
-      q
-        .query!.trim()
-        .split(/\s+/)
-        .every((t) => [...t].length >= 3);
-    if (fts) {
-      clauses.push('lesson_search MATCH ?');
-      args.push(tokens!);
-    } else if (q.query) {
-      clauses.push('instr(l.body, ?) > 0');
-      args.push(q.query);
+    let next_cursor = null;
+    if (rows.length > q.limit) {
+      rows.pop();
+      const last = rows.at(-1)!;
+      next_cursor = `${Number(last.source_project) === actor.projectId ? 1 : 0}:${last.rowid}`;
     }
-    const sql = `SELECT l.* FROM lessons l ${fts ? 'JOIN lesson_search ON lesson_search.rowid=l.rowid' : ''}
-      WHERE ${clauses.join(' AND ')} ORDER BY (l.source_project=?) DESC, ${fts ? 'rank,' : ''} l.updated DESC`;
-    const result = [];
-    for (const row of this.db.prepare(sql).all(...args, actor.projectId)) {
-      if (
-        actor.speakerId === 0
-          ? Number(row.source_project) !== actor.projectId
-          : !(await this.gl.permits(actor.speakerId, Number(row.source_project)))
-      )
-        continue;
+    const lessons = rows.map((row) => {
       const data: Lesson = JSON.parse(String(row.body));
-      result.push({
+      return {
         lesson_id: String(row.id),
         source_issue_url: String(row.url),
         issue_comment_url: String(row.note_url),
@@ -225,10 +214,9 @@ export class Lessons {
         conclusion: data.conclusion,
         applicability: data.applicability,
         evidence_urls: data.evidence_urls,
-      });
-      if (result.length === q.limit) break;
-    }
-    return { lessons: result };
+      };
+    });
+    return { lessons, next_cursor };
   }
   async citation(actor: Binding, id: string) {
     const row = this.db

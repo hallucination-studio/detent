@@ -1,4 +1,5 @@
 import { fork } from 'node:child_process';
+import { lstatSync, realpathSync } from 'node:fs';
 import { chmod, lstat, mkdir, readlink, symlink, unlink } from 'node:fs/promises';
 import { resolve, join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +15,21 @@ type Config = {
   timeoutMs: number;
   env: NodeJS.ProcessEnv;
 };
+function assertIsolatedDataRoot(dataRoot: string) {
+  const resolved = resolve(dataRoot);
+  let probe = resolved;
+  while (!lstatSync(probe, { throwIfNoEntry: false })) probe = dirname(probe);
+  for (let dir of new Set([resolved, realpathSync(probe)])) {
+    for (;;) {
+      if (lstatSync(join(dir, '.git'), { throwIfNoEntry: false }))
+        throw Error('BOT_DATA_ROOT must be outside any Git repository');
+      const parent = dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+}
+
 async function needsRuleLink(path: string, target: string) {
   try {
     if (!(await lstat(path)).isSymbolicLink()) throw Error('occupied worker rule path: ' + path);
@@ -26,6 +42,7 @@ async function needsRuleLink(path: string, target: string) {
 }
 
 export function issueRunner(cfg: Config): Runner {
+  assertIsolatedDataRoot(cfg.dataRoot);
   const patch = resolve(cfg.patch);
   const { rulesRoot: published = dirname(dirname(patch)) } = cfg;
   const rulesRoot = resolve(published);
@@ -38,16 +55,6 @@ export function issueRunner(cfg: Config): Runner {
       await mkdir(dir, { recursive: true, mode: 0o700 });
       if (!(await lstat(dir)).isDirectory()) throw Error('invalid issue directory');
       await chmod(dir, 0o700);
-    }
-    for (const entry of ['constitution', 'sop', 'policy', 'skills']) {
-      // Remove links left by older worktrees without touching their targets.
-      const path = join(cwd, entry);
-      const existing = await lstat(path).catch((error: NodeJS.ErrnoException) => {
-        if (error.code !== 'ENOENT') throw error;
-      });
-      if (!existing) continue;
-      if (!existing.isSymbolicLink()) throw Error('occupied worker rule path: ' + path);
-      await unlink(path);
     }
     if (await needsRuleLink(join(cwd, 'AGENTS.md'), join(rulesRoot, 'dsh/AGENTS.md')))
       await symlink(join(rulesRoot, 'dsh/AGENTS.md'), join(cwd, 'AGENTS.md'));

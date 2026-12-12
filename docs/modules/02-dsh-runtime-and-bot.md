@@ -6,7 +6,7 @@
 
 ## 一、`bot/` 服务职责边界（零业务状态机铁律）
 
-首版将 **Webhook 入口、按单串行调度器、DSH Worker 启动器与 Streamable HTTP MCP 服务端** 合在同一个轻量化 Node.js 服务中（Node 版本遵循 DSH 要求 `^24.22.3 || >=26.13.1`），使用本地轻量 SQLite 仅持久化**基础设施级状态**（事件去重记录、按单收件箱、确认卡有效/作废索引与 Lesson 索引）。
+首版将 **Webhook 入口、按单串行调度器、DSH Worker 启动器与 Streamable HTTP MCP 服务端** 合在同一个轻量化 Node.js 服务中（Node 版本遵循 DSH 要求 `^24.22.3 || >=26.13.1`），SQLite 仅持久化按单收件箱与事件去重记录 `inbox`、确认卡 `proposals` 和经验 `lessons`。
 
 > **防膨胀硬约束**：`bot/` 严禁维护业务交付状态机（如追踪“当前处于灰度第几步”“等待某角色签字倒计时”）或实现定时任务编排引擎。业务流水线的执行态唯一真相源在 **GitLab Pipeline / Deployment**，长周期认知上下文的唯一承载在 **原版 DSH 持久化会话**。
 
@@ -16,6 +16,8 @@
 | **同单串行调度器** | 按 `issue_key = <projectId>:<issueIid>` 分桶维护持久化收件箱；同单串行、跨单并行。同一发言人连续排队的普通评论按时间合并，重复正文保留一次，绑定最后一个事件。批准、回调及带执行 ID 的事件单独消费；验收与复盘回调按 `(projectId, issueIid, executionId)` 唯一键去重 |
 | **DSH Worker 启动器** | 分配固定 `worktree` 与 `sessionHome`；签发本轮短期 `BOT_TURN_TOKEN`；白名单构造 `workerEnv`；执行 `runIssue(job)` 并施加外层硬超时与结果收口 |
 | **MCP 服务端** | 通过 Streamable HTTP 暴露五个高内聚交付与进化工具；验签 `Authorization: Bearer <BOT_TURN_TOKEN>` 锁定调用者与工单边界 |
+
+Bot 启动发布与候选 MR 门禁时，使用专用 `DETENT_PIPELINE_TOKEN` 调用 `POST /projects/:id/pipeline`。请求体只含受保护默认分支 `ref` 和类型化 `inputs`，其中 `mr_iid` 为 `number`。该令牌仅保留在 Bot 进程。
 
 ---
 
@@ -54,7 +56,7 @@ export async function runIssue(job: IssueRunJob) {
    - 判定是否走 `resumeSession` 必须依据 `session.v4.jsonl.zstd`，**严禁通过 `session.lock` 是否存在做判断，也严禁手动删除 `session.lock`**。
 3. **显式白名单构造 `workerEnv`**
    - 传入 `env: job.workerEnv` 会**完整替换父进程环境**（而非继承合并）。`workerEnv` 必须仅包含本轮所需变量：模型凭据、`BOT_MCP_URL`、`BOT_TURN_TOKEN`（及可选只读 `BOT_SKILLS_DIR`），可选的原生推理档位 `BOT_REASONING_EFFORT`、正整数输出上限 `BOT_MAX_TOKENS`、兼容网关格式 `BOT_THINKING_FORMAT`，以及运行必需的基础变量（`PATH`、`HOME`、`LANG`、CA 证书路径）。
-   - 启动前确认 `job.sessionHome` 下不存在同名 `.credentials.yaml` 或 `.env`，避免托管凭据覆盖本轮传入的 `BOT_TURN_TOKEN`。
+   - 启动前确认 `cwd` 与 `job.sessionHome` 下均不存在 `.credentials.yaml` 或 `.env`，避免托管凭据覆盖本轮传入的 `BOT_TURN_TOKEN`。
 4. **同单串行 + 外层硬超时 + 终态检查**
    - DSH 的 `session.lock` 对“活着但卡住”的子进程没有租约超时；`bot/` 必须为 `session.run()` 施加上限硬超时（超时释放 `dsh` 并终止子进程），同时通过按 `issue_key` 串行队列避免双进程并发争抢同一 `sessionHome`。
    - `session.run()` resolve 后必须检查 `RunResult.finishReason`（如区分正常收口、`max-tokens`、错误或取消），不得仅凭 Promise 成功认定交付成功。
@@ -76,8 +78,9 @@ export async function runIssue(job: IssueRunJob) {
      - **流程推演子代理**：用户发 Issue 调整 SOP 时，独立对照 L0 宪法与历史工单推演流程副作用与边界漏洞。
 3. **低风险内环无人值守自愈**
    - 在 SOP 标记为 `autonomy: agent_loop` 的低风险阶段（如 Dev/Test/Staging），构建或冒烟失败由 GitLab Webhook 自动唤醒同一 DSH 会话；DSH 自主诊断根因、协助补齐缺口或驱动重试，直至跨过客观绿灯实证门禁，再带着干净的双栏确认卡请人类审批。
-4. **只读全域规则感知**
-   - 每单工作目录只链接发布包中的 `dsh/AGENTS.md`。原生 `skill-filesystem` 加载只读领域技能。经本轮鉴权的 `read_issue_context` 提供策略摘要和规则路径，`include_rules: true` 返回白名单内的声明式 YAML。
+4. **规则与经验可见性**
+   - `read_issue_context` 在 `service_context` 下列出 `available_services` 与 `available_rule_paths`。单服务自动绑定，多服务仅按显式 `service` 选择。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。
+   - `find_lessons` 按游标分页浏览有效经验。每次调用按当前发言人对 `source_project` 的实时 GitLab 读权过滤。获准的跨项目经验经脱敏进入本单会话，系统回合仅限当前项目。
 
 ---
 
@@ -96,10 +99,9 @@ DSH 调用 MCP 仅发送工具名与模型生成的参数。为杜绝模型通�
 
 ## 五、只读 `dsh/ops.patch.yml` 生产基线配置
 
-Bot 与 Worker 在 Linux 和 macOS 上以非特权账号运行。每单目录、工作目录和会话目录均为 `0700`。CI 原子发布只读规则包。
+在 Linux 和 macOS 上，Bot 与 Worker 共用非特权 UID。Runner 初始化时检查 `BOT_DATA_ROOT` 配置路径和真实路径的各级目录，遇 `.git` 文件或目录即拒绝启动。数据根须位于 Git 仓库外，每单目录、工作目录和会话目录权限均为 `0700`。
 
-模型工具面由 [生产补丁](../../dsh/ops.patch.yml) 确定。`tool-fs` 与 `tool-fs-search` 显式关闭。真实 SDK 测试核验模型仅获得只读技能、原生子代理、会话内规划 `todo_write` 与令牌鉴权的 delivery MCP 工具。
+[生产补丁](../../dsh/ops.patch.yml) 将 `agent-instructions` 的 `projectRootMarkers` 和本地覆盖候选设为空列表，工作区指令仅取 `cwd/AGENTS.md`，链接到发布版 `dsh/AGENTS.md`。`maxBytes` 为 65536。关闭 `tool-fs` 和 `tool-fs-search`，防止模型读取共享 SQLite 和其他 Issue 会话。真实 SDK 测试核验工作区指令及模型可用的只读技能、原生子代理、`todo_write` 与 delivery MCP 工具。
 
 - **流水线诊断**随失败、取消或等待手动操作的流水线事件进入同单会话。每次最多五个作业，失败或取消的作业附最多 4,000 字符的脱敏日志尾部。每个作业流式保留末尾 32 KiB。读取超过 4 MiB 或滚动窗口无法保留日志尾部所需的脱敏上下文时，返回 `[trace truncated]`。日志不可读时保留作业元数据。
 - **Skill 与规则热生效**：DSH 的 `skill-filesystem` 在每次 `agent/pre-step` 自动校验只读 `skills/` 目录摘要并在调用 `skill(name)` 时实时读取最新正文；团队合入新的 Skill 或 SOP 发布后，新旧 Issue 均可直接读取最新契约，无需重启服务。
-- **按需放开代码编辑能力**：当后续扩展需要让 Bot 在独立工作树编辑业务代码（如内环自动提 Fix Commit）时，再针对特定隔离容器单独启用受控工作树写工具，不破坏核心交付 Worker 的最小权限边界。

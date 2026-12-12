@@ -101,15 +101,18 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
           seen.lesson = await call(t, 'record_lesson', lesson);
           seen.repeat = await call(t, 'record_lesson', lesson);
         } else if (a.issueIid === 320) {
+          const start = fixture.requests.length;
           seen.context = await call(t, 'read_issue_context', {
             speakerId: 999,
             projectId: 999,
             issueIid: 777,
           });
+          expect(fixture.requests.slice(start).filter((path) => path.includes('/members/all/')))
+            .toEqual(['GET /projects/1/members/all/' + a.speakerId]);
           seen.p320 = await call(t, 'propose_release', { ...proposal, speakerId: 99, admin: true });
           seen.duplicate = await call(t, 'propose_release', proposal);
         } else if (a.issueIid === 321) {
-          const { lessons } = await call(t, 'find_lessons', { service: 'orders', query: '连接池' });
+          const { lessons } = await call(t, 'find_lessons', { service: 'orders' });
           seen.recall = lessons;
           seen.p321 = await call(t, 'propose_release', {
             ...proposal,
@@ -286,7 +289,7 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     expect(fixture.labels.get(320)).toEqual(['bot::done']);
     const skill = fixture.proposals[0];
     expect(fixture.pipelines.slice(1)).toEqual([expect.objectContaining({
-      ref: 'main', inputs: { purpose: 'skills', mr_iid: String(skill.iid), head_sha: skill.sha },
+      ref: 'main', inputs: { purpose: 'skills', mr_iid: skill.iid, head_sha: skill.sha },
     })]);
     expect(fixture.notes.get(320)?.filter((n) => n.body.startsWith('### 验收复盘'))).toHaveLength(1);
     await note(321, 2, '再发一次');
@@ -320,7 +323,7 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     expect(seen.historical.pipeline_url).toBeUndefined();
     expect(fixture.pipelines.slice(2).map((p) => [p.ref, p.inputs, p.web_url])).toEqual(
       [older, newer].map((mr, i) => ['main', {
-        purpose: 'sop', mr_iid: String(mr.iid), head_sha: mr.sha,
+        purpose: 'sop', mr_iid: mr.iid, head_sha: mr.sha,
       }, [seen.change.pipeline_url, seen.replacement.pipeline_url][i]]),
     );
     const attrs = {

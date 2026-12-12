@@ -21,9 +21,13 @@
 
 | 层次 | 载体与存储 | 沉淀内容 | 生效时机 | 变更门禁 |
 | --- | --- | --- | --- | --- |
-| **L3a · 实例级经验（Lesson）** | 原 Issue 复盘评论（审计权威）+ `bot/` 结构化索引（SQLite FTS5） | 具体服务、环境、任务下的实测踩坑、前置条件、回退观察与有效做法 | **立即生效**（下一张同类 Issue 调 `find_lessons` 即命中） | 服务端强制“无证据不入库” + 跨项目读权裁剪 |
+| **L3a · 实例级经验（Lesson）** | 原 Issue 复盘评论与 SQLite `lessons` 表 | 服务、环境、任务、结论、适用条件与实证链接 | 原单复盘卡回写成功后可浏览 | 签名执行绑定、GitLab 实证回查与来源项目读权核验 |
 | **L3b · 程序级契约（Skill）** | 经验仓 `skills/**/SKILL.md` | 跨工单反复出现的领域约束、风险审视视角、红队审计原则与验收判据 | 关联原单 MR 通过受保护门禁合入并发布只读版本后热生效 | 路径白名单 + 反剧本门禁 + 独立回归验证（低风险可自动合入，高风险人审） |
 | **L2 · 声明式交付流程（SOP）** | 经验仓 `sop/**/*.sop.yml` | 不可逆风险边界的机械门禁组合、风险自动升档规则、冻结窗、灰度梯队与 SLO 熔断阈值（零 Shell） | 候选 MR 通过宪法/回放门禁并经受保护分支人审合入后生效（支持 Shadow / 单服务灰度） | 路径白名单 + 零 Shell/积木校验 + L0 宪法图校验 + 流程图 Diff + 历史回放 + **强制人审** |
+
+Worker 共用非特权 UID，`BOT_DATA_ROOT` 位于 Git 仓库外。`agent-instructions` 只加载 `cwd/AGENTS.md`，关闭 `tool-fs` 和 `tool-fs-search` 以隔离共享 SQLite 和其他 Issue 会话。
+
+`read_issue_context` 在 `service_context` 下列出 `available_services` 和 `available_rule_paths`。单服务自动绑定，多服务仅按显式 `service` 选择。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。
 
 ### 进化落点防膨胀路由纪律
 
@@ -37,12 +41,13 @@
 ## 三、四条进化卫生纪律（防止知识库与流程腐化）
 
 1. **无证据不入库**
-   - `record_lesson` 强制要求至少一条经服务端回查 GitLab 真实存在的客观证据 URL（流水线、部署作业、熔断指标、Commit 或验收评论）；没有客观实测支撑的臆测一律拒收。
-2. **显式新陈代谢（`supersedes` 与临时规则退场）**
-   - 历史 Lesson 被新架构或新事实推翻时，通过 `supersedes_lesson_id` 将旧记录置为 `superseded`（原 Issue 评论保留作审计，索引不再召回），`find_lessons` 默认只返回 `active` 的 Top-K 条目；
-   - 为专项大促或临时治理追加的 SOP 规则须标注有效期或归档说明，到期后通过 SOP 变更清理，防止临时特例永久沉淀。
-3. **跨项目权限零泄密**
-   - 每条 Lesson 记录 `source_project_id` 与 `source_issue_url`。`find_lessons` 返回前由服务端依据 `BOT_TURN_TOKEN` 里的当前发言人实时核验其对来源项目的 GitLab 读权限，无权访问或查询异常一律 fail-closed 过滤。
+   - `record_lesson` 绑定系统验收事件和执行 ID，证据须来自该次签名回执。至少一条链接通过 GitLab 回查，入库仅保留已核实证据。
+2. **显式替代**
+   - `supersedes_lesson_id` 仅指向同项目、服务、环境和任务类型的有效经验。新复盘卡回写成功后，旧记录转为 `superseded`，原单评论保留供审计。
+   - 临时 SOP 规则标注有效期或归档说明，到期通过 SOP 变更清理。
+3. **经验可见性（2B）**
+   - `find_lessons` 按发言人对 `source_project` 的实时 GitLab 读权筛选，每次调用对每个来源项目只核验一次。无权或查询失败的记录跳过，获准的跨项目经验经脱敏进入当前 Issue 会话。系统回合仅限本项目。
+   - 仅浏览已回写的 `active` 经验，可按 `service` 精确筛选。本项目优先，组内按 `rowid` 降序。`cursor` 与 `next_cursor` 分页，末页 `next_cursor` 为 `null`。
 4. **反剧本与非图灵完备铁律**
    - `skills/` 只声明领域目标、约束边界与验收判据，严禁步骤化操作剧本或单报错补丁话术；
    - `sop/**/*.sop.yml` 只声明有限无环有向图（DAG）与白名单积木参数，严禁内联 Shell、循环跳转与单报错异常跳转边。
@@ -51,7 +56,7 @@
 
 ## 四、双轨受保护独立门禁（裁判不可被篡改）
 
-Bot 创建开放候选 MR，或收到该 MR 打开、重新打开、更新事件时，在同仓受保护默认分支触发对应轨道的门禁。校验器和样本来自默认分支，门禁读取指定 MR head 的 Git 对象，并向该 SHA 写入 `detent/protected-mr-gate` Commit Status。新候选按来源工单、轨道和目标文件路径取代旧候选。同一工单可以分别审查多个文件。重试已关闭或已合入的候选时，保留其历史记录和当前开放候选。
+Bot 在创建候选 MR 或收到打开、重新打开、更新事件时，使用专用 `DETENT_PIPELINE_TOKEN` 调用同仓 `POST /projects/:id/pipeline`。请求体只含受保护默认分支 `ref` 和类型化 `inputs`，包括 `purpose`、数值型 `mr_iid` 和 `head_sha`。流水线来源为 `api`。`protected-mr-gate` 按 MR IID 设置 `resource_group`，同一 MR 的门禁串行执行，不同 MR 可并行。校验器和样本来自默认分支，门禁读取指定 MR head 的 Git 对象，并向该 SHA 写入 `detent/protected-mr-gate` Commit Status。新候选按来源工单、轨道和目标文件路径取代旧候选。同一工单可以分别审查多个文件。重试已关闭或已合入的候选时，保留其历史记录和当前开放候选。
 
 ### 轨道 A · `skills/**` 候选 MR 门禁
 

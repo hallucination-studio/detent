@@ -10,7 +10,7 @@
 
 | 层次与位置 | 职责 | 维护与演进权限 | 生产凭据 |
 | --- | --- | --- | --- |
-| **`bot/`** | 接入 GitLab Webhook（评论/审批/流水线与部署事件），验明身份，按单串行唤醒 DSH，并提供极薄高内聚 MCP 工具服务（**零业务状态机**） | 人 | 无（仅持 GitLab 常规协作/只读与受限 MR 凭据） |
+| **`bot/`** | 接入 GitLab Webhook（评论/审批/流水线与部署事件），验明身份，按单串行唤醒 DSH，并提供极薄高内聚 MCP 工具服务（**零业务状态机**） | 人 | 无（仅持协作、只读、候选 MR 与专用流水线启动凭据） |
 | **`dsh/ops.patch.yml`** | 配置官方 `sdk` profile 的只读技能根、模型工具与受控 MCP 服务 | 人 | 无 |
 | **L0 · `constitution/`** | 不可变安全宪法与静态图校验器，以数学规则约束所有通往生产的路径不得绕过核心安全底线 | **仅人（受保护分支，Bot 永不可提 MR）** | 无 |
 | **L1 · `policy/blocks/` 与根 `.gitlab-ci.yml`** | 平台认证的参数化 CI 执行积木、环境与审批人策略、以及无状态 SOP-to-CI 编译器（生成 GitLab 原生动态子流水线） | **仅人（受保护分支，Bot 永不可提 MR）** | **唯一持有生产部署凭据的平面** |
@@ -43,11 +43,12 @@ flowchart TB
     CANARY -.->|"验收回执 / 熔断事件唤醒"| BOT
 
     subgraph EVO_RING ["双轨受控进化环（知识 + 流程）"]
-        LESSONS["L3 Lesson 索引 + skills/** 候选 MR"] -->|"路径白名单 + 反剧本 + 回归门禁"| SKILLS_PUB["发布只读 skills/"]
+        LESSONS["L3 已验证经验 + skills/** 候选 MR"] -->|"路径白名单 + 反剧本 + 回归门禁"| SKILLS_PUB["发布只读 skills/"]
         SOPMR["L2 sop/**/*.sop.yml 候选 MR（零 Shell）"] -->|"Schema + 宪法图校验 + 流程图 Diff + 历史回放"| SOP_PUB["人审合入（支持 Shadow / 单服务灰度）"]
     end
 
     DSH -->|"验收复盘：record_lesson"| LESSONS
+    LESSONS -->|"find_lessons 按发言人读权分页"| DSH
     DSH -->|"用户发 Issue / 证据提案：propose_sop_change"| SOPMR
     SKILLS_PUB -->|"只读 skill-filesystem"| DSH
     SOP_PUB --> RULES
@@ -65,16 +66,19 @@ flowchart TB
 
 2. **原版 DSH 零改动 + 零自研编排引擎**
    - 模型循环、上下文压缩、子代理委派、Skill 热发现与 Zstd 崩溃恢复完全交给原版 DSH；DAG 编排、手动门禁、环境审批、冻结窗与并发锁完全交给 GitLab 原生能力，项目只维护极薄胶水层与无状态 SOP-to-CI 编译器。
-   - Bot 与 Worker 以非特权账号运行。每单工作目录只链接 `dsh/AGENTS.md`。受保护补丁关闭 `tool-fs` 与 `tool-fs-search`，领域技能由只读 `skill-filesystem` 提供。鉴权的 `read_issue_context` 可按 `include_rules: true` 返回声明式规则。
+   - Bot 与 Worker 共用非特权 UID。`BOT_DATA_ROOT` 的配置路径与真实路径均在 Git 仓库外。`agent-instructions` 只加载 `cwd/AGENTS.md` 指向的发布版工作契约。关闭 `tool-fs` 和 `tool-fs-search`，隔离共享 SQLite 和其他 Issue 会话。领域技能由只读 `skill-filesystem` 提供。
+   - `read_issue_context` 在 `service_context` 下列出 `available_services` 和 `available_rule_paths`。单服务自动绑定，多服务仅按显式 `service` 选择。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。
 
 3. **凭据物理隔离与防幻觉机械安全锁**
    - `bot/` 与 DSH Worker 永不持有生产执行凭据；只有受保护默认分支上的 L1 CI 积木可读取生产凭据。
+   - Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`，请求体仅含受保护默认分支 `ref` 和类型化 `inputs`。候选门禁以数值型 `mr_iid` 绑定 MR 并按 MR 串行执行。
    - 三个环境均由 `propose_release` 根据受保护构建、前置实证和策略检查项冻结确认卡。原单的 `approve <manifest_sha256>` 启动受保护流水线，dev 和 staging 角色审批人数为零。
    - 跨入生产执行由五道机械锁兜底：**携证跃迁**（直查 GitLab 实证链，不信 AI 口述）、**机械爆炸半径扫描**（DDL/核心域/冻窗自动升档）、**双栏确认卡**（机械实证区与 AI 研判区物理分离）、**CAS 基线防漂移 + 独立双重验签**、**灰度指标越线秒级机械回滚**（绝不等待 LLM 推理止血），配合 `resource_group` 串行与 JumpServer 待对账止血，确保零有效批准即零生产执行。
 
 4. **调用者身份由服务端强制绑定**
    - DSH 调 MCP 仅传工具名与参数；`bot/` 在每次唤醒时按已验明的工单与当前触发主体签发短期 `BOT_TURN_TOKEN`，经传输层注入请求头。
    - MCP 服务端一律只依据验签令牌与 GitLab 实时权限判定调用者身份与访问边界，绝不采信模型入参中的身份声明，异常一律 fail-closed。
+   - `find_lessons` 按游标分页浏览有效经验。每次调用按发言人对各 `source_project` 的实时 GitLab 读权筛选。获准的跨项目经验经脱敏进入当前 Issue 会话，系统回合仅限当前项目。
 
 5. **高自主（反剧本）与宪政双轨进化**
    - 不在 Prompt、Skill 或工具描述里教 Agent 一步步走路；只声明目标、约束、边界与验收判据，把低风险内环交给 DSH 自主闭环，把风险盲区交给原生子代理红蓝对抗。
@@ -91,7 +95,7 @@ flowchart TB
    - **第二优先 · 调整 L2 SOP 参数与 `risk_escalation` 规则**：阈值、冻窗、灰度比例、审批角色、高危路径匹配等策略微调，仅改数据不改状态图。
    - **第三优先 · 封装进 L1 认证积木内部**：某阶段内新增探测协议、扫描规则或有界抖动重试，全部内聚在积木内部，对外只吐标准终态信号。
    - **最后手段 · 真正更新状态机拓扑**：**仅当出现新的跨安全域 / 跨凭据边界 / 跨权责主体人工挂起点 / 不可逆变更阶段**时，才允许增删或重构 SOP 顶层阶段（且同步审视合并冗余旧阶段）。
-2. **三项硬预算**：`bot/` **零业务状态机**（仅存基础设施队列/幂等/对账占位）；Issue 顶层互斥状态标签**封顶 5 个**；`sop/*.sop.yml` 严格限定为**非图灵完备有限 DAG**（禁循环跳转、禁任意表达式、禁单报错分支）。详见 [04 · 宪政式持续交付与状态机治理](modules/04-protected-deployment.md)。
+2. **三项硬预算**：`bot/` **零业务状态机**（SQLite 仅存 `inbox`、`proposals`、`lessons`）；Issue 顶层互斥状态标签**封顶 5 个**；`sop/*.sop.yml` 严格限定为**非图灵完备有限 DAG**（禁循环跳转、禁任意表达式、禁单报错分支）。详见 [04 · 宪政式持续交付与状态机治理](modules/04-protected-deployment.md)。
 
 ---
 

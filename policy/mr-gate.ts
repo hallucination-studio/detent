@@ -118,7 +118,7 @@ async function humanReview(gl: ProtectedGitLab, project: number, path: string, m
 export async function runProtectedMrGate(root = process.cwd()) {
   if (
     required('CI_COMMIT_REF_PROTECTED') !== 'true' ||
-    !['trigger', 'pipeline'].includes(required('CI_PIPELINE_SOURCE')) ||
+    !['api', 'trigger', 'pipeline'].includes(required('CI_PIPELINE_SOURCE')) ||
     required('CI_COMMIT_REF_NAME') !== required('CI_DEFAULT_BRANCH')
   )
     throw Error('protected branch required');
@@ -142,14 +142,14 @@ export async function runProtectedMrGate(root = process.cwd()) {
       name: 'detent/protected-mr-gate',
       target_url: required('CI_JOB_URL'),
     });
+  await report('running');
   try {
-    await report('running');
     await review(root, gl, project, iid, mr, track);
-    await report('success');
   } catch (error) {
     await report('failed').catch(() => {});
     throw error;
   }
+  await report('success');
 }
 
 async function review(

@@ -287,6 +287,16 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     expect(seen.callbacks).toBe(1);
     expect(seen.repeat.status).toBe('already_recorded');
     expect(fixture.labels.get(320)).toEqual(['bot::done']);
+    const inboxCount = bot.queue.db.prepare('SELECT count(*) AS count FROM inbox');
+    const completedTurns = inboxCount.get();
+    for (const receipt of [
+      '### 发布验收 · SUCCEEDED\n\n实测通过\n\n<!-- detent-verification:abc:dev_smoke:SUCCEEDED -->',
+      '### SOP 变更审查\n\n回放通过\n\n<!-- detent-sop-review:2:1:aaaa -->',
+    ]) {
+      await note(320, 98, receipt);
+      expect(inboxCount.get()).toEqual(completedTurns);
+      expect(fixture.labels.get(320)).toEqual(['bot::done']);
+    }
     const skill = fixture.proposals[0];
     expect(fixture.pipelines.slice(1)).toEqual([expect.objectContaining({
       ref: 'main', inputs: { purpose: 'skills', mr_iid: skill.iid, head_sha: skill.sha },
@@ -329,7 +339,7 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     const attrs = {
       ...newer, last_commit: { id: newer.sha },
     };
-    const turns = bot.queue.db.prepare('SELECT count(*) AS count FROM inbox').get();
+    const turns = inboxCount.get();
     await webhook({ object_kind: 'merge_request', object_attributes: {
       ...older, state: 'opened', action: 'open', last_commit: { id: older.sha },
     } });
@@ -338,7 +348,7 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     for (const change of [{ action: 'close' }, { target_branch: 'dev' }, { source_branch: 'topic' }])
       await webhook({ object_kind: 'merge_request', object_attributes: { ...attrs, action: 'update', ...change } });
     expect(fixture.pipelines.slice(4).map((p) => p.inputs)).toEqual(Array(3).fill(fixture.pipelines[3].inputs));
-    expect(bot.queue.db.prepare('SELECT count(*) AS count FROM inbox').get()).toEqual(turns);
+    expect(inboxCount.get()).toEqual(turns);
     expect(
       fixture.notes
         .get(322)
@@ -368,10 +378,10 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
 it('wakes on a described issue or human note and quietly accepts empty open/reopen events', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'detent-wakeups-'));
   const f = new Fixture();
-  const messages: unknown[] = [];
+  const messages: [number | undefined, unknown][] = [];
   const bot = createBot({ dataRoot: dir, root, projectIds: [1], repo: 1, turnKey: 'turn',
     callbackKey: 'callback', webhookKey: 'hook' }, f.gl, async (job) => {
-    messages.push(job.event.message);
+    messages.push([job.noteId, job.event.message]);
     return 'OK';
   });
   try {
@@ -394,7 +404,7 @@ it('wakes on a described issue or human note and quietly accepts empty open/reop
     const note = f.note(321, 2, '发到 dev');
     await send('note', 321, 2, { id: note.id, action: 'create', noteable_type: 'Issue', note: note.body });
     await send('issue', 320, 1, { action: 'open', description: '带上 #301 和 #306' });
-    expect(messages).toEqual([note.body, '带上 #301 和 #306']);
+    expect(messages).toEqual([[note.id, note.body], [undefined, '带上 #301 和 #306']]);
     expect(f.requests.filter((r) => r.endsWith('/award_emoji'))).toHaveLength(2);
   } finally {
     await bot.close();

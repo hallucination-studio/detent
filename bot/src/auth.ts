@@ -18,7 +18,7 @@ export const binding = z.strictObject({
 });
 export type Binding = z.infer<typeof binding>;
 export type Turn = Binding & { exp: number };
-export type Job = { actor: Binding; event: Record<string, unknown> };
+export type Job = { actor: Binding; event: Record<string, unknown>; noteId?: number };
 
 export function equalSecret(actual: string | undefined, expected: string): boolean {
   if (!actual || !expected) return false;

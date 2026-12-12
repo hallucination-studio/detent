@@ -142,6 +142,47 @@ it('coalesces queued comments within speaker and event boundaries using the late
   }
 });
 
+it('orders queued notes by GitLab ID before coalescing without crossing non-note, execution or interrupted rows', async () => {
+  const turns: [string, unknown][] = [];
+  const q = new Inbox(
+    ':memory:',
+    async (job) => { turns.push([job.actor.triggerEventId, job.event.message]); },
+    async (job, reason) => { turns.push([job.actor.triggerEventId, reason]); },
+  );
+  try {
+    const put = (noteId: number | undefined, speakerId: number, message: string, execution?: string) =>
+      q.put({
+        actor: { ...actor, speakerId, speakerUsername: 'user' + speakerId, triggerEventId: 'event-' + (noteId ?? 'open') },
+        event: { message },
+        noteId,
+      }, execution);
+    put(10, 1, 'first');
+    put(12, 2, 'lead');
+    put(11, 1, 'second');
+    put(undefined, 1, 'opened');
+    put(9, 2, 'before execution');
+    put(8, 2, 'execution', 'run');
+    put(7, 2, 'before interruption');
+    put(6, 2, 'interrupted');
+    put(5, 2, 'after interruption');
+    q.db.exec("UPDATE inbox SET phase='interrupted' WHERE event_id='event-6'");
+    q.start();
+    await q.idle();
+    expect(turns).toEqual([
+      ['event-11', 'first\n\nsecond'],
+      ['event-12', 'lead'],
+      ['event-open', 'opened'],
+      ['event-9', 'before execution'],
+      ['event-8', 'execution'],
+      ['event-7', 'before interruption'],
+      ['event-6', 'worker interrupted'],
+      ['event-5', 'after interruption'],
+    ]);
+  } finally {
+    await q.close();
+  }
+});
+
 it('recovers every running comment separately if a coalesced turn cannot report its failure', async () => {
   const statuses: string[][] = [];
   const consume = vi.fn(async () => {

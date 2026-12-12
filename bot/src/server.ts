@@ -138,6 +138,11 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       noteId = positive.parse(obj.id);
       const note = await gl.api<Note>(issuePath(key) + '/notes/' + noteId);
       if (note.author.id !== id || note.system || note.body !== obj.note) throw Error('access_denied');
+      if (
+        (note.body.startsWith('### 发布验收 · ') && /\n<!-- detent-verification:[\w:-]+ -->\s*$/.test(note.body)) ||
+        (note.body.startsWith('### SOP 变更审查\n') && /\n<!-- detent-sop-review:[\w:-]+ -->\s*$/.test(note.body))
+      )
+        return;
       message = note.body;
     }
     const approval = /^approve\s+([a-f0-9]{64})$/.exec(message.trim());
@@ -151,6 +156,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     if (
       queue.put({
         actor,
+        ...(noteId ? { noteId } : {}),
         event: { message, issue_url: issue.web_url, ...(approval ? { hash: approval[1] } : {}) },
       })
     ) {

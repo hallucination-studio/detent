@@ -64,26 +64,42 @@ export class Inbox {
 
   private async drain(key: string) {
     while (!this.stopped) {
-      const row = this.db
+      const pending = this.db
         .prepare(
-          "SELECT seq,payload,phase,execution_id FROM inbox WHERE issue_key=? AND phase IN ('ready','interrupted') ORDER BY seq LIMIT 1",
+          "SELECT seq,payload,phase,execution_id FROM inbox WHERE issue_key=? AND phase IN ('ready','interrupted') ORDER BY seq",
         )
-        .get(key) as Row | undefined;
-      if (!row) return;
-      let job = JSON.parse(row.payload) as Job;
-      const seqs = [row.seq];
-      if (row.phase === 'ready' && row.execution_id === null && job.actor.eventKind === 'issue_comment') {
+        .all(key) as Row[];
+      const rows = pending.map(({ payload, ...row }) => ({ ...row, job: JSON.parse(payload) as Job }));
+      if (!rows.length) return;
+
+      // Concurrent webhooks can arrive out of order. Only reorder contiguous runs of fresh notes.
+      let start = 0;
+      for (let end = 0; end <= rows.length; end++) {
+        const row = rows[end];
+        if (row?.phase === 'ready' && row.execution_id === null && typeof row.job.noteId === 'number') continue;
+        if (end - start > 1) {
+          const notes = rows.slice(start, end).sort((a, b) => a.job.noteId! - b.job.noteId! || a.seq - b.seq);
+          for (let i = start; i < end; i++) rows[i] = notes[i - start];
+        }
+        start = end + 1;
+      }
+
+      const first = rows[0];
+      let job = first.job;
+      const seqs = [first.seq];
+      if (first.phase === 'ready' && first.execution_id === null && job.actor.eventKind === 'issue_comment') {
         const messages = new Set([job.event.message]);
-        const following = this.db.prepare(
-          "SELECT seq,payload,phase,execution_id FROM inbox WHERE issue_key=? AND phase='ready' AND seq>? ORDER BY seq",
-        );
-        for (const next of following.iterate(key, row.seq)) {
-          if (next.execution_id !== null) break;
-          const comment = JSON.parse(String(next.payload)) as Job;
-          if (comment.actor.eventKind !== 'issue_comment' || comment.actor.speakerId !== job.actor.speakerId) break;
-          seqs.push(Number(next.seq));
-          messages.add(comment.event.message);
-          job = comment;
+        for (let i = 1; i < rows.length; i++) {
+          const next = rows[i];
+          if (
+            next.phase !== 'ready' ||
+            next.execution_id !== null ||
+            next.job.actor.eventKind !== 'issue_comment' ||
+            next.job.actor.speakerId !== first.job.actor.speakerId
+          ) break;
+          seqs.push(next.seq);
+          messages.add(next.job.event.message);
+          job = next.job;
         }
         if (seqs.length > 1)
           job.event.message = [...messages].filter((m) => typeof m === 'string' && m.trim()).join('\n\n');
@@ -93,7 +109,7 @@ export class Inbox {
       const members = ' WHERE seq IN (SELECT value FROM json_each(?))';
       this.db.prepare("UPDATE inbox SET phase='running'" + members).run(batch);
       try {
-        if (row.phase === 'interrupted') throw new Error('worker interrupted');
+        if (first.phase === 'interrupted') throw new Error('worker interrupted');
         await this.consume(job);
       } catch (error) {
         try {

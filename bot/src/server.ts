@@ -5,7 +5,7 @@ import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import type { Manifest } from '../../policy/release.js';
+import { allowedProjectIds, loadPolicy, requireServiceBinding, type Manifest } from '../../policy/release.js';
 import {
   binding,
   equalSecret,
@@ -76,6 +76,9 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
         const latest = await gl.issue(a);
         if (latest.labels.includes('bot::blocked') || latest.labels.includes('bot::done')) return;
         const manifest: Manifest = JSON.parse(card.manifest);
+        requireServiceBinding(loadPolicy(cfg.root), {
+          projectId: a.projectId, pathWithNamespace: (await gl.project(a.projectId)).path_with_namespace,
+        }, manifest.service);
         const jobs = (job.event.manual_jobs ?? []) as { name: string; web_url: string }[];
         const links = jobs.map((j) => `[${plain(j.name)}](${j.web_url})`).join(' · ');
         const roles = manifest.required_roles.join('、') || '受保护环境授权';
@@ -480,9 +483,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     {
       dataRoot,
       root,
-      projectIds: must('GITLAB_PROJECT_IDS')
-        .split(',')
-        .map((s) => positive.parse(Number(s))),
+      projectIds: allowedProjectIds(),
       repo: positive.parse(Number(must('DETENT_PROJECT_ID'))),
       turnKey: must('BOT_TURN_KEY'),
       callbackKey: must('DETENT_CALLBACK_SECRET'),

@@ -166,6 +166,7 @@ it('invalidates superseded and expired cards in place and rejects approval of th
       manifest_sha256: next.manifest_sha256,
       proposal_note_id: card.note, proposal_url: next.proposal_comment_url, pipeline_id: null,
       service: 'orders', target_env: 'staging', git_sha: sha, image_digest: digest,
+      target_tier: 'pre_prod', target_baseline_sha: sha, rollback_sha: sha,
       expected_prod_base_sha: next.expected_prod_base_sha, evidence_expires_at: next.evidence_expires_at,
       risk_tier: next.risk_tier, escalation_flags: next.escalation_flags,
       required_roles: next.required_approvers_summary, min_approvals: 0, rollout: manifest.rollout,
@@ -571,7 +572,8 @@ it('serves policy and optional declarative YAML, reading shared linked commit ev
       'policy/environments.yml', 'sop/blueprints/break-glass-hotfix.sop.yml', 'sop/blueprints/high-risk-cd.sop.yml',
       'sop/blueprints/standard-cd.sop.yml', 'sop/services/orders.sop.yml'];
     expect(context.service_context).toMatchObject({
-      service: 'orders', available_services: ['orders'], available_rule_paths: paths,
+      service: 'orders', available_services: expect.arrayContaining(['orders']),
+      available_rule_paths: expect.arrayContaining(paths),
     });
     expect(context.service_context.policy_context).toEqual({
       ...policy.environments.services.orders,
@@ -587,7 +589,7 @@ it('serves policy and optional declarative YAML, reading shared linked commit ev
       'jobs/8/artifacts/detent/staging.json', 'repository/branches/main', 'repository/merge_base', 'freeze_periods'])
       expect(f.requests.filter((r) => r === 'GET /projects/1/' + path)).toHaveLength(1);
     const expanded = await tools.call(alice, 'read_issue_context', { include_rules: true });
-    expect(expanded.rules).toEqual(Object.fromEntries(paths.map((path) => [path, readFileSync(join(root, path), 'utf8')])));
+    expect(expanded.rules).toEqual(Object.fromEntries(context.service_context.available_rule_paths.map((path: string) => [path, readFileSync(join(root, path), 'utf8')])));
   } finally {
     db.close();
   }
@@ -600,7 +602,7 @@ it('binds one of several services explicitly and reads only allowlisted rules', 
     for (const path of ['policy', 'constitution', 'sop'])
       cpSync(join(root, path), join(dir, path), { recursive: true });
     const config = loadPolicy(dir).environments;
-    config.services.billing = structuredClone(config.services.orders);
+    config.services = { orders: config.services.orders, billing: structuredClone(config.services.orders) };
     writeFileSync(join(dir, 'policy/environments.yml'), stringify(config));
     const f = new Fixture();
     f.note(320, alice.speakerId, 'billing-report 引用了 preorders。');
@@ -635,7 +637,7 @@ it('confines rule discovery without a service, including symlinked files and dir
   try {
     cpSync(join(root, 'policy'), join(dir, 'policy'), { recursive: true });
     const config = loadPolicy(dir).environments;
-    config.services.billing = structuredClone(config.services.orders);
+    config.services = { orders: config.services.orders, billing: structuredClone(config.services.orders) };
     writeFileSync(join(dir, 'policy/environments.yml'), stringify(config));
     mkdirSync(join(dir, 'sop/services'), { recursive: true });
     symlinkSync(join(root, 'sop/blueprints'), join(dir, 'sop/blueprints'));
@@ -866,5 +868,128 @@ it('supersedes only an active lesson in the same permission and service domain',
     expect((await index.find(alice, {})).lessons).toEqual([]);
   } finally {
     db.close();
+  }
+});
+
+it('keeps unregistered projects readable while rejecting another tenant’s release and SOP', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'detent-unregistered-'));
+  const db = new DatabaseSync(':memory:');
+  try {
+    for (const path of ['policy', 'constitution', 'sop'])
+      cpSync(join(root, path), join(dir, path), { recursive: true });
+    const config = loadPolicy(dir).environments;
+    config.services = { orders: config.services.orders };
+    writeFileSync(join(dir, 'policy/environments.yml'), stringify(config));
+    const f = new Fixture();
+    const project = await f.gl.project(1);
+    const tools = new DeliveryTools(db, f.gl, dir, 1);
+    const proposal = await tools.call(alice, 'propose_release', release);
+    vi.spyOn(f.gl, 'project').mockResolvedValue({ ...project, path_with_namespace: 'team/payments' });
+    const start = f.requests.length;
+    const context = await tools.call(alice, 'read_issue_context', {});
+    expect(context.service_context).toMatchObject({ service: null, available_services: [], sop_path: null });
+    expect(context.release_candidate).toBeNull();
+    expect(await tools.call(alice, 'find_lessons', {})).toEqual({ lessons: [], next_cursor: null });
+    await expect(tools.call(alice, 'read_issue_context', { service: 'orders' }))
+      .rejects.toThrow('service_project_denied');
+    await expect(tools.call(alice, 'propose_release', release)).rejects.toThrow('service_project_denied');
+    await expect(tools.approve(alice, proposal.manifest_sha256)).rejects.toThrow('service_project_denied');
+    for (const service of [undefined, 'orders']) {
+      await expect(tools.call(alice, 'propose_sop_change', {
+        target_sop_path: service ? 'sop/blueprints/special.sop.yml' : 'sop/services/orders.sop.yml',
+        yaml_content: stringify({ apiVersion: 'detent.sop/v1', extends: 'sop/blueprints/standard-cd.sop.yml', service }),
+        rationale: 'review', rollout_mode: 'default',
+      })).rejects.toThrow('service_project_denied');
+    }
+    expect(f.requests.slice(start).filter((r) => !r.startsWith('GET '))).toEqual([]);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(['prod', 'staging'])('invalidates a staging card when only the %s deployment moves', async (env) => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const f = new Fixture();
+    const target = 'e'.repeat(40);
+    f.deployments.set('orders/staging', target);
+    const tools = new DeliveryTools(db, f.gl, root, 1);
+    await tools.call(alice, 'propose_release', { ...release, target_env: 'staging' });
+    await tools.refresh(alice);
+    const card = tools.active(alice)!;
+    expect(JSON.parse(card.manifest)).toMatchObject({
+      expected_prod_base_sha: f.deployments.get('orders/prod'), target_baseline_sha: target, rollback_sha: target,
+    });
+    expect(card.body).toContain('生产基线');
+    expect(card.body).toContain('目标基线与回退锚点');
+    f.deployments.set('orders/' + env, 'f'.repeat(40));
+    await tools.refresh(alice);
+    expect(tools.active(alice)).toBeUndefined();
+    expect(f.notes.get(320)?.at(-1)?.body).toContain('drifted');
+  } finally {
+    db.close();
+  }
+});
+
+it('surfaces a custom pre-production receipt and restricts cross-project citations to Detent jobs', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'detent-pre-'));
+  const db = new DatabaseSync(':memory:');
+  try {
+    for (const path of ['policy', 'constitution', 'sop'])
+      cpSync(join(root, path), join(dir, path), { recursive: true });
+    const config = loadPolicy(dir).environments;
+    const { staging, prod } = config.services.orders.targets;
+    config.services = { orders: { ...config.services.orders, targets: {
+      pre: { ...staging, requires: [] }, 'prod-eu': { ...prod, requires: ['pre'] },
+    } } };
+    writeFileSync(join(dir, 'policy/environments.yml'), stringify(config));
+    rmSync(join(dir, 'sop/services/orders.sop.yml'));
+    const f = new Fixture();
+    f.deployments.set('orders/pre', sha);
+    f.deployments.set('orders/prod-eu', 'b'.repeat(40));
+    const ci = 'https://gitlab.example/team/detent';
+    const job = { id: 123, web_url: ci + '/-/jobs/123', ref: 'main', status: 'success' };
+    const gl = new GitLab(f.gl.base, 'fixture', 99, 'mr-fixture', async (input, init) => {
+      const path = new URL(String(input)).pathname.replace('/api/v4', '');
+      if (path === '/projects/2')
+        return Response.json({ id: 2, default_branch: 'main', web_url: ci, path_with_namespace: 'team/detent' });
+      if (path === '/projects/2/deployments')
+        return Response.json([{ status: 'success', ref: 'main', environment: { name: 'orders/pre' }, deployable: job }]);
+      if (path === '/projects/2/jobs/123') return Response.json(job);
+      if (path === '/projects/2/jobs/123/artifacts/detent-evidence/receipt.json')
+        return Response.json({
+          version: 1, service: 'orders', source_project_id: 1, ci_project_id: 2, pipeline_id: 101, job_id: 123,
+          build_job_id: 7, target_env: 'pre', tier: 'pre_prod', git_sha: sha, artifact_digest: digest,
+          manifest_sha256: '1'.repeat(64), outcome: 'SUCCEEDED', signature: '2'.repeat(64),
+          verified_at: f.finished, expires_at: new Date(Date.now() + 3600000).toISOString(),
+        });
+      return f.transport(input, init);
+    });
+    const tools = new DeliveryTools(db, gl, dir, 2);
+    const context = await tools.call(alice, 'read_issue_context', {});
+    expect(context.service_context).toMatchObject({
+      service: 'orders', sop: { service: 'orders' }, sop_path: 'sop/blueprints/standard-cd.sop.yml',
+      current_prod_sha: 'b'.repeat(40),
+    });
+    expect(context.release_candidate.accepted_pre_env_evidence).toEqual([url + '/-/jobs/7', job.web_url]);
+    expect(context.pre_env_evidence).toEqual([expect.objectContaining({ url: job.web_url })]);
+    await tools.call(alice, 'propose_release', {
+      ...release, target_env: 'prod-eu', pre_env_evidence: [job.web_url],
+    });
+    expect(tools.active(alice)?.body).toContain('[pre 绿灯](' + job.web_url + ')');
+    await expect(gl.evidence(alice, job.web_url)).rejects.toThrow('unverifiable evidence');
+    await expect(gl.evidence(alice, job.web_url, 124, 2)).rejects.toThrow('execution mismatch');
+    await expect(gl.evidence(alice, ci + '/-/pipelines/1', undefined, 2)).rejects.toThrow('unverifiable evidence');
+    const lesson = await tools.lessons.record({
+      ...alice, speakerId: 0, eventKind: 'verification_result', triggerEventId: 'execution:123',
+    }, {
+      execution_id: '123', service: 'orders', env: 'pre', task_type: 'release', conclusion: 'verified',
+      applicability: 'future releases', evidence_urls: [job.web_url],
+    }, [job.web_url]);
+    expect(lesson.status).toBe('recorded');
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

@@ -1,10 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parse, parseAllDocuments, stringify } from 'yaml';
-import { runProtectedMrGate } from '../mr-gate.js';
+import { gitEnvironment, runProtectedMrGate } from '../mr-gate.js';
 
 describe('protected MR gate', () => {
   let root: string, base: string, head: string, file: string;
@@ -24,7 +24,7 @@ describe('protected MR gate', () => {
       author: { id: 42 },
       state: 'opened',
       source_project_id: 14,
-      description: 'https://gitlab.example/apps/orders/-/issues/322',
+      description: 'https://gitlab.example/team/orders/-/issues/322',
       web_url: 'https://gitlab.example/policy/-/merge_requests/4',
     };
   }
@@ -32,13 +32,22 @@ describe('protected MR gate', () => {
   function git(...args: string[]) {
     return execFileSync('git', ['-c', 'core.hooksPath=/dev/null', '-c', 'commit.gpgsign=false', ...args], {
       cwd: root,
+      env: gitEnvironment(),
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim();
   }
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), 'detent-gate-repo-'));
-    for (const dir of ['constitution', 'policy', 'sop']) cpSync(dir, join(root, dir), { recursive: true });
+    for (const dir of ['constitution', 'policy', 'sop/blueprints']) cpSync(dir, join(root, dir), { recursive: true });
+    mkdirSync(join(root, 'sop/services'));
+    const policy = join(root, 'policy/environments.yml');
+    const config = parse(readFileSync(policy, 'utf8'));
+    config.services = {
+      orders: config.services.orders,
+      other: { ...structuredClone(config.services.orders), projects: ['team/other'] },
+    };
+    writeFileSync(policy, stringify(config));
     file = join(root, 'sop/services/orders.sop.yml');
     writeFileSync(
       file,
@@ -84,7 +93,7 @@ describe('protected MR gate', () => {
       DETENT_PURPOSE: 'sop',
       DETENT_MR_IID: '4',
       DETENT_HEAD_SHA: head,
-      DETENT_ORDERS_PROJECT_IDS: '23',
+      DETENT_PROJECT_IDS: '23',
     }))
       vi.stubEnv(key, value);
     mr = candidate();
@@ -125,7 +134,8 @@ describe('protected MR gate', () => {
         approvalReads++;
         return json({ rules: [{ rule_type: 'code_owner', approvals_required: approvalsRequired }] });
       }
-      if (path === '/projects/apps%2Forders') return json({ id: 23 });
+      if (path === '/projects/team%2Fother') return json({ id: 24, path_with_namespace: 'team/other' });
+      if (path === '/projects/team%2Forders') return json({ id: 23 });
       if (path === '/user') return json({ id: 11 });
       if (path === '/projects/23/issues/322/notes') {
         if (init.method === 'GET') return json([]);
@@ -140,6 +150,31 @@ describe('protected MR gate', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+  });
+
+  it('isolates Git hook repository paths while preserving the parent environment and transport settings', () => {
+    const pointers = [
+      'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+      'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_PREFIX',
+    ];
+    for (const name of pointers) vi.stubEnv(name, join(root, 'outer', name));
+    vi.stubEnv('GIT_SSL_CAINFO', 'fixture-ca.pem');
+    const env = gitEnvironment();
+    for (const name of pointers) {
+      expect(env[name]).toBeUndefined();
+      expect(process.env[name]).toBe(join(root, 'outer', name));
+    }
+    expect(env.PATH).toBe(process.env.PATH);
+    expect(env.GIT_SSL_CAINFO).toBe('fixture-ca.pem');
+    expect(git('rev-parse', 'HEAD')).toBe(base);
+  });
+
+  it('denies a project authorized for a different service before lint or review', async () => {
+    vi.stubEnv('DETENT_PROJECT_IDS', '23,24');
+    mr.description = 'https://gitlab.example/team/other/-/issues/322';
+    await expect(runProtectedMrGate(root)).rejects.toThrow('service_project_denied');
+    expect(states).toEqual(['running', 'failed']);
+    expect(notes).toHaveLength(0);
   });
 
   it('serializes protected gate jobs by candidate MR IID', () => {

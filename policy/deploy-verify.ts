@@ -3,8 +3,11 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { isAbsolute, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { requireSop } from '../constitution/verify-sop-dag.js';
+import { signPromotionReceipt } from './evidence.js';
 import {
+  allowedProjectIds,
+  requireServiceBinding,
+  resolveEffectiveSop,
   canonicalJson,
   createReleaseManifest,
   loadPolicy,
@@ -81,7 +84,7 @@ async function approvals(
       note.system ||
       note.id <= proposal.id ||
       note.body.trim() !== 'approve ' + hash ||
-      (m.target_env === 'prod' && excluded.has(note.author.id))
+      (m.target_tier === 'prod' && excluded.has(note.author.id))
     )
       continue;
     const [user, member] = await Promise.all([
@@ -168,21 +171,28 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
     throw Error('protected_child_pipeline_required');
   const input = trigger.parse(JSON.parse(required('DETENT_INPUT')));
   const gl = new ProtectedGitLab(required('CI_API_V4_URL'), required('DETENT_GITLAB_TOKEN'));
-  if (!required('DETENT_ORDERS_PROJECT_IDS').split(',').includes(String(input.projectId)))
-    throw Error('project_denied');
+  if (!allowedProjectIds().includes(input.projectId)) throw Error('project_denied');
   const bot = z.coerce.number().int().positive().parse(required('DETENT_BOT_ID'));
   const project = '/projects/' + input.projectId,
     issue = project + '/issues/' + input.issueIid;
   const jobUrl = trustedUrl(required('CI_JOB_URL')).href;
-  const issueData = await gl.api<{ web_url: string; labels: string[] }>(issue);
   const policy = loadPolicy();
-  const path = required('DETENT_SOP_PATH');
-  const sop = requireSop(path);
+  const targetService = required('TARGET_SERVICE');
+  const sourceProject = await gl.api<{ id: number; default_branch: string; path_with_namespace?: string }>(project);
+  const binding = requireServiceBinding(policy, {
+    projectId: input.projectId, pathWithNamespace: sourceProject.path_with_namespace,
+  }, targetService);
+  const { sop, path } = resolveEffectiveSop(process.cwd(), targetService, policy);
+  if (required('DETENT_SOP_PATH') !== path) throw Error('target_denied');
+  const issueData = await gl.api<{ web_url: string; labels: string[] }>(issue);
   const stage = sop.stages.find((s) => s.id === required('DETENT_STAGE') && s.uses === 'block/' + block);
   if (!stage) throw Error('uncertified_job');
   const me = await gl.api<{ id: number }>('/user');
   const jobId = z.coerce.number().int().positive().parse(required('CI_JOB_ID'));
   const ciProject = z.coerce.number().int().positive().parse(required('CI_PROJECT_ID'));
+  const ciPipelineId = z.coerce.number().int().positive().parse(required('CI_PIPELINE_ID'));
+  const attestationKey = required('DETENT_ATTESTATION_KEY');
+  const factOptions = { policy, ciProjectId: ciProject, attestationKey };
   const ciJob = await gl.api<{
     name: string;
     ref: string;
@@ -193,7 +203,7 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
     ciJob.name !== 'detent_' + stage.id ||
     ciJob.ref !== required('CI_DEFAULT_BRANCH') ||
     ciJob.pipeline.sha !== required('CI_COMMIT_SHA') ||
-    ciJob.pipeline.id !== Number(required('CI_PIPELINE_ID'))
+    ciJob.pipeline.id !== ciPipelineId
   )
     throw Error('untrusted_ci_context');
   async function report(status: string, message: string) {
@@ -235,7 +245,8 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
     if (
       m.service !== sop.service ||
       m.target_env !== required('TARGET_ENV') ||
-      path !== 'sop/services/' + m.service + '.sop.yml'
+      m.service !== targetService ||
+      binding.contract.targets[m.target_env]?.tier !== m.target_tier
     )
       throw Error('target_denied');
     const req = releaseRequest.parse(
@@ -243,9 +254,11 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
     );
     return { notes, note, m, req };
   }
+  let settled = false;
+  let status: 'PASS' | Awaited<ReturnType<typeof runDeployment>> = 'PASS';
   try {
     const { m, req } = await load();
-    const isMutation = stage.id === stageForTarget(sop, m.target_env).id;
+    const isMutation = stage.id === stageForTarget(sop, m.target_env, policy).id;
     const attestation = canonicalJson({
       projectId: m.projectId,
       manifest_sha256: input.manifest_sha256,
@@ -253,7 +266,7 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
       image_digest: m.image_digest,
       build_job: m.build.job_id,
     });
-    const signature = createHmac('sha256', required('DETENT_ATTESTATION_KEY'))
+    const signature = createHmac('sha256', attestationKey)
       .update(attestation)
       .digest('hex');
     const attestationPath = resolve(evidenceDir, 'build-attestation.json');
@@ -270,12 +283,12 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
     async function recheck() {
       const check = await load();
       const records = await approvals(gl, project, check.notes, check.note, check.m, input.manifest_sha256);
-      const facts = await readReleaseFacts(gl, check.req, freeze);
-      if (check.m.target_env !== 'prod' && !records.some((a) => a.active))
+      const facts = await readReleaseFacts(gl, check.req, freeze, factOptions);
+      if (check.m.target_tier !== 'prod' && !records.some((a) => a.active))
         throw Error('issue_approval_required');
       verifyRelease(sop, policy, check.m, input.manifest_sha256, facts, records);
-      if (m.target_env === 'prod') {
-        const env = m.service + '/prod';
+      if (m.target_tier === 'prod') {
+        const env = m.service + '/' + m.target_env;
         await verifyProductionProtection(gl, ciProject, env);
         if (
           block === 'human_approval_gate' &&
@@ -301,13 +314,33 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
         }
       }
     }
-    let status = 'PASS';
     if (block === 'human_approval_gate') await recheck();
     if (!isMutation && block !== 'human_approval_gate') {
-      const facts = await readReleaseFacts(gl, req, freeze);
+      const facts = await readReleaseFacts(gl, req, freeze, factOptions);
       const live = createReleaseManifest(sop, policy, req, facts);
       if (manifestSha256(live) !== input.manifest_sha256) throw Error('evidence_or_baseline_drift');
     }
+    const writeStage = () => {
+      writeFileSync(
+        resolve(evidenceDir, stage.id + '.json'),
+        JSON.stringify(
+          {
+            projectId: m.projectId,
+            issueIid: m.issueIid,
+            service: m.service,
+            environment: m.target_env,
+            git_sha: m.git_sha,
+            image_digest: m.image_digest,
+            manifest_sha256: input.manifest_sha256,
+            status,
+            job: jobUrl,
+            source: issueData.web_url,
+          },
+          null,
+          2,
+        ),
+      );
+    };
     if (isMutation) {
       const db = required('DETENT_RECONCILE_DB');
       if (!isAbsolute(db) || !existsSync(db)) throw Error('durable_reconciliation_store_required');
@@ -318,7 +351,7 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
           async verifyBaseline() {
             await recheck();
             if (sop.break_glass) {
-              for (const previous of ledger.overdueHotfixes(m.service + '/' + m.target_env)) {
+              for (const previous of ledger.overdueHotfixes(m.lock_domain)) {
                 const old = previous.manifest;
                 const notes = await gl.list<Note>(
                   '/projects/' + old.projectId + '/issues/' + old.issueIid + '/notes',
@@ -344,7 +377,7 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
                   throw Error('overdue_P0_retrospective');
               }
             }
-            if (m.target_env === 'prod' && (await transport.observe(m)).sha !== m.expected_prod_base_sha)
+            if (m.target_tier === 'prod' && (await transport.observe(m)).sha !== m.expected_prod_base_sha)
               throw Error('live_baseline_drift');
           },
           async rollbackAlert() {
@@ -362,8 +395,31 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
         (status === 'ROLLED_BACK' && (observed.sha !== m.rollback_sha || !observed.ready))
       )
         throw Error('post_deploy_probe_mismatch');
+      const ttl = binding.contract.targets[m.target_env].evidence_ttl ?? stage.with.evidence_ttl ?? '24h';
+      const verified = new Date();
+      const receipt = signPromotionReceipt({
+        version: 1,
+        source_project_id: m.projectId,
+        service: m.service,
+        target_env: m.target_env,
+        tier: m.target_tier,
+        git_sha: m.git_sha,
+        artifact_digest: m.image_digest,
+        build_job_id: m.build.job_id,
+        ci_project_id: ciProject,
+        pipeline_id: ciPipelineId,
+        job_id: jobId,
+        manifest_sha256: input.manifest_sha256,
+        outcome: status,
+        verified_at: verified.toISOString(),
+        expires_at: new Date(verified.getTime() + parseInt(String(ttl), 10) * 3_600_000).toISOString(),
+      }, attestationKey);
+      mkdirSync(evidenceDir, { recursive: true });
+      writeFileSync(resolve(evidenceDir, 'receipt.json'), JSON.stringify(receipt));
+      writeStage();
+      settled = true;
+      const environment = m.service + '/' + m.target_env;
       if (status === 'SUCCEEDED' || status === 'ROLLED_BACK') {
-        const environment = m.service + '/' + m.target_env;
         const previous = await gl.api<{ sha: string }[]>(
           project +
             '/deployments?environment=' +
@@ -371,15 +427,25 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
             '&status=success&order_by=id&sort=desc&per_page=1',
         );
         if (previous[0]?.sha !== observed.sha) {
-          const source = await gl.api<{ default_branch: string }>(project);
           await gl.api(project + '/deployments', 'POST', {
             environment,
             sha: observed.sha,
-            ref: source.default_branch,
+            ref: sourceProject.default_branch,
             tag: false,
             status: 'success',
           });
         }
+      }
+      if (ciProject !== input.projectId && status === 'SUCCEEDED') {
+        const endpoint = '/projects/' + ciProject + '/deployments';
+        const deployments = await gl.api<{ deployable?: { id: number } }[]>(
+          endpoint + '?environment=' + encodeURIComponent(environment) + '&order_by=id&sort=desc&per_page=5',
+        );
+        if (!deployments.some((d) => d.deployable?.id === jobId))
+          await gl.api(endpoint, 'POST', {
+            environment, sha: required('CI_COMMIT_SHA'), ref: required('CI_DEFAULT_BRANCH'),
+            tag: false, status: 'success',
+          });
       }
       const url = await report(
         status,
@@ -402,30 +468,18 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
           ' · 回退锚点 ' +
           m.rollback_sha,
       );
-      await postCallback('verification_result', m, status, [url, jobUrl]);
+      try {
+        await postCallback('verification_result', m, status, [url, jobUrl]);
+      } catch (cause) {
+        throw Error(status === 'SUCCEEDED' ? 'callback_delivery_failed' : status, { cause });
+      }
     }
-    mkdirSync(evidenceDir, { recursive: true });
-    if (block === 'build_and_attest')
-      writeFileSync(attestationPath, JSON.stringify({ attestation, signature }));
-    writeFileSync(
-      resolve(evidenceDir, stage.id + '.json'),
-      JSON.stringify(
-        {
-          projectId: m.projectId,
-          issueIid: m.issueIid,
-          service: m.service,
-          environment: m.target_env,
-          git_sha: m.git_sha,
-          image_digest: m.image_digest,
-          manifest_sha256: input.manifest_sha256,
-          status,
-          job: jobUrl,
-          source: issueData.web_url,
-        },
-        null,
-        2,
-      ),
-    );
+    if (!isMutation) {
+      mkdirSync(evidenceDir, { recursive: true });
+      if (block === 'build_and_attest')
+        writeFileSync(attestationPath, JSON.stringify({ attestation, signature }));
+      writeStage();
+    }
     if (status === 'ROLLED_BACK' || status === 'FAILED') throw Error(status);
   } catch (error) {
     // Only explicitly public reasons leave the runner. Provider/validator diagnostics can contain private data.
@@ -434,6 +488,8 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
       /^[a-z_A-Z0-9 -]{1,80}$/.test(raw) || /^PENDING_RECONCILE: detent-[0-9]+-[0-9]+-[a-f0-9]+$/.test(raw)
         ? raw
         : 'protected_verification_failed';
+    // Notification retries cannot change a verified physical outcome.
+    if (settled && status === 'SUCCEEDED') throw Error(safe);
     await report('BLOCKED', safe);
     const fresh = await gl.api<{ labels: string[] }>(issue);
     await gl.api(issue, 'PUT', {

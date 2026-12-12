@@ -5,8 +5,8 @@ spec:
     issue_iid: {type: number, default: 0}
     proposal_note_id: {type: number, default: 0}
     manifest_sha256: {type: string, regex: '^([0-9a-f]{64})?$', default: ''}
-    service: {type: string, regex: '^[a-z][a-z0-9_-]{0,62}$', default: orders}
-    target_env: {type: string, options: [dev, staging, prod], default: dev}
+    service: {type: string, regex: '^([a-z][a-z0-9_-]{0,62})?$', default: ''}
+    target_env: {type: string, regex: '^([a-z][a-z0-9_-]{0,62})?$', default: ''}
     mr_iid: {type: number, default: 0}
     head_sha: {type: string, default: ''}
 ---
@@ -20,7 +20,7 @@ stages: [check, delivery]
 variables:
   DETENT_PURPOSE: '$[[ inputs.purpose ]]'
   TARGET_ENV: '$[[ inputs.target_env ]]'
-  DETENT_SOP_PATH: 'sop/services/$[[ inputs.service ]].sop.yml'
+  DETENT_SERVICE: '$[[ inputs.service ]]'
   DETENT_INPUT: '{"projectId":$[[ inputs.project_id ]],"issueIid":$[[ inputs.issue_iid ]],"proposalNoteId":$[[ inputs.proposal_note_id ]],"manifest_sha256":"$[[ inputs.manifest_sha256 ]]"}'
   DETENT_MR_IID: '$[[ inputs.mr_iid ]]'
   DETENT_HEAD_SHA: '$[[ inputs.head_sha ]]'
@@ -45,7 +45,7 @@ compile-delivery:
   rules: &delivery_rules
     - if: '$DETENT_PURPOSE == "delivery" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "web")'
   script:
-    - node --import tsx policy/compile-sop.ts "$DETENT_SOP_PATH" > detent-child.yml
+    - node --import tsx policy/compile-sop.ts > detent-child.yml
   artifacts: {paths: [detent-child.yml], expire_in: 1 day}
 
 protected-delivery:

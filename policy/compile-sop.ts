@@ -9,7 +9,7 @@ import {
   readProtected,
   type VerifyOptions,
   type Sop,
-  type Environment,
+  stageTier,
 } from '../constitution/verify-sop-dag.js';
 import {
   createReleaseManifest,
@@ -17,7 +17,11 @@ import {
   manifestSha256,
   verifyRelease,
   loadPolicy,
-  stageForTarget,
+  stageForTier,
+  prodTargetForService,
+  resolveEffectiveSop,
+  resolveLockDomain,
+  type Policy,
   type Approval,
   type ReleaseFacts,
 } from './release.js';
@@ -32,12 +36,25 @@ export type PipelineInput = z.infer<typeof runInput>;
 
 export function compileSop(
   path: string,
-  options: VerifyOptions & { target?: Environment; input?: PipelineInput } = {},
+  options: VerifyOptions & { target?: string; input?: PipelineInput; policy?: Policy } = {},
 ): string {
-  const sop = requireSop(path, options);
   const root = options.root ?? process.cwd();
-  const target = options.target ?? 'prod';
-  const mutation = stageForTarget(sop, target);
+  const policy = options.policy ?? loadPolicy(root);
+  const { path: resolvedPath, sop } = options.service && !path
+    ? resolveEffectiveSop(root, options.service, policy)
+    : { path, sop: requireSop(path, options) };
+  const service = options.service ?? sop.service;
+  if (options.input && !service) throw Error('service_required');
+  if (sop.service && sop.service !== service) throw Error('sop_service_mismatch');
+  const contract = service ? policy.environments.services[service] : undefined;
+  if (service && !contract?.targets) throw Error('unknown_service');
+  const target = options.target ?? (contract ? prodTargetForService(contract) : 'prod');
+  if (!target || (contract && !Object.hasOwn(contract.targets, target))) throw Error('unknown_target');
+  const config = contract?.targets[target];
+  const tier = config?.tier ?? (target === 'prod' ? 'prod' : target === 'dev' ? 'dev' : 'pre_prod');
+  const name = service ?? 'blueprint';
+  const lockDomain = config ? resolveLockDomain(name, target, config) : 'blueprint/' + target;
+  const mutation = stageForTier(sop, tier);
   const included = new Set<string>();
   function include(id: string) {
     if (included.has(id)) return;
@@ -62,8 +79,9 @@ export function compileSop(
     },
     stages: ['delivery'],
     variables: {
-      DETENT_SOP_PATH: path,
-      TARGET_SERVICE: sop.service ?? 'orders',
+      DETENT_SOP_PATH: resolvedPath,
+      TARGET_SERVICE: name,
+      DETENT_LOCK_DOMAIN: lockDomain,
       TARGET_ENV: target,
       ...(options.input ? { DETENT_INPUT: JSON.stringify(runInput.parse(options.input)) } : {}),
     },
@@ -82,15 +100,15 @@ export function compileSop(
       ...(deploy || approval
         ? {
             environment: {
-              name: `${sop.service ?? 'orders'}/${target}`,
+              name: `${name}/${target}`,
               action: deploy ? 'start' : 'prepare',
               deployment_tier:
-                target === 'prod' ? 'production' : target === 'dev' ? 'development' : 'staging',
+                tier === 'prod' ? 'production' : tier === 'dev' ? 'development' : 'staging',
             },
           }
         : {}),
       ...(approval ? { when: 'manual', allow_failure: false } : {}),
-      ...(deploy ? { resource_group: 'deploy-${TARGET_SERVICE}-${TARGET_ENV}' } : {}),
+      ...(deploy ? { resource_group: 'deploy-' + lockDomain } : {}),
     };
   }
   // Canary promotion, monitoring and any compensating rollback are one protected resource-group job.
@@ -117,8 +135,8 @@ export function compileSop(
       throw Error('compiled approval is optional');
     if (
       stage.id === mutation.id &&
-      (job.resource_group !== 'deploy-${TARGET_SERVICE}-${TARGET_ENV}' ||
-        job.environment?.name !== `${sop.service ?? 'orders'}/${target}`)
+      (job.resource_group !== 'deploy-' + lockDomain ||
+        job.environment?.name !== `${name}/${target}`)
     )
       throw Error('compiled deployment lost lock or environment');
   }
@@ -127,7 +145,7 @@ export function compileSop(
 function graph(sop: Sop) {
   function parameters(stage: Sop['stages'][number]) {
     if (stage.uses === 'block/human_approval_gate') return ' · approvals ≥ ' + stage.with.min_approvals;
-    if (stage.env === 'prod')
+    if (stageTier(stage) === 'prod')
       return ' · ' + (stage.with.steps as number[]).join('% → ') + '% · ' + stage.with.bake_minutes + ' min';
     if (stage.uses === 'block/blast_radius_scan' && sop.freeze_windows.length)
       return ' · ' + sop.freeze_windows.map((w) => w.cron.split(' ')[1] + ' ' + w.tz).join(', ');
@@ -135,7 +153,7 @@ function graph(sop: Sop) {
     return '';
   }
   const nodes = sop.stages.map(
-    (s) => `  ${s.id}["${s.id} · ${s.uses}${s.env ? ' · ' + s.env : ''}${parameters(s)}"]`,
+    (s) => `  ${s.id}["${s.id} · ${s.uses}${stageTier(s) ? ' · ' + stageTier(s) : ''}${parameters(s)}"]`,
   );
   const edges = sop.stages.flatMap((s) => s.needs.map((n) => `  ${n} --> ${s.id}`));
   return ['```mermaid', 'flowchart LR', ...nodes, ...edges, '```'].join('\n');
@@ -225,6 +243,7 @@ export function runShadowReplay(
   sop: Sop,
   fixtures?: ShadowFixtures,
   root = process.cwd(),
+  options: { service?: string; target?: string } = {},
 ): ShadowReplayReport {
   const proofResult = verifyResolvedSop(sop, root);
   if (!proofResult.ok)
@@ -239,6 +258,13 @@ export function runShadowReplay(
     fixtures ?? JSON.parse(readProtected(root, 'policy/fixtures/shadow.json')),
   );
   const policy = loadPolicy(root);
+  const services = policy.environments.services;
+  const service = options.service ?? sop.service ??
+    Object.keys(services).sort().find((s) => prodTargetForService(services[s]));
+  if (!service || !services[service]?.targets) throw Error('unknown_service');
+  const target = options.target ?? prodTargetForService(services[service]);
+  if (!target || !Object.hasOwn(services[service].targets, target)) throw Error('unknown_target');
+  const { requires } = services[service].targets[target];
   const baseline = new Date('2026-01-10T04:00:00Z');
   const unfrozenNow = unfrozenTime(sop, baseline);
   const now = freezeActive(sop, baseline) ? unfrozenNow : baseline;
@@ -249,8 +275,8 @@ export function runShadowReplay(
     projectId: 1,
     issueIid: 320,
     speakerId: 99,
-    service: sop.service ?? 'orders',
-    target_env: 'prod' as const,
+    service,
+    target_env: target,
     git_sha: sha,
     image_digest: digest,
     linked_issues: [],
@@ -268,6 +294,7 @@ export function runShadowReplay(
       protected_sha: sha,
       build: proof,
       staging: proof,
+      pre_env_evidence: Object.fromEntries(requires.map((env) => [env, proof])),
       expected_prod_base_sha: base,
       changed_paths: ddl ? ['migrations/new.sql'] : ['src/view.ts'],
       gitlab_freeze: false,
@@ -294,8 +321,15 @@ export function runShadowReplay(
         bot: false,
         manifest_sha256: hash,
       }));
-      if (scenario === 'missing') facts.staging = null;
-      if (scenario === 'expired') facts.staging = { ...facts.build, finished_at: '2025-01-01T00:00:00Z' };
+      if (scenario === 'missing') {
+        facts.staging = null;
+        facts.pre_env_evidence = {};
+      }
+      if (scenario === 'expired') {
+        const expired = { ...facts.build, finished_at: '2025-01-01T00:00:00Z' };
+        facts.staging = expired;
+        facts.pre_env_evidence = Object.fromEntries(requires.map((env) => [env, expired]));
+      }
       if (scenario === 'drift') facts.expected_prod_base_sha = 'd'.repeat(40);
       verifyRelease(candidate, policy, manifest, hash, facts, approvals, time);
       return { allowed: true, reason: 'accepted' };
@@ -316,13 +350,16 @@ export function runShadowReplay(
       boundary_checks.push({ name, pass: false, detail: replayError(error) });
     }
   }
-  const canary = sop.stages.find((s) => s.env === 'prod');
+  const canary = sop.stages.find((s) => stageTier(s) === 'prod');
   if (canary) {
     const highRiskSteps = [5, 25, 100];
     const percentages = (steps: number[]) => steps.map((n) => n + '%').join(' → ');
     check('prod_rollout_default', () => {
       const normal = createReleaseManifest(sop, policy, request, factsAt(unfrozenNow, false), unfrozenNow);
-      const expected = sop.risk === 'high' ? highRiskSteps : canary.with.steps;
+      const base = canary.with.steps as number[];
+      const expected = sop.risk !== 'high' ? base :
+        base.length <= highRiskSteps.length && base.every((n, i) => highRiskSteps[i] <= n)
+          ? highRiskSteps : [...new Set([...base, ...highRiskSteps])].sort((a, b) => a - b);
       return {
         pass: JSON.stringify(normal.rollout) === JSON.stringify(expected),
         detail: percentages(normal.rollout),
@@ -363,6 +400,10 @@ export function runShadowReplay(
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const input = process.env.DETENT_INPUT ? runInput.parse(JSON.parse(process.env.DETENT_INPUT)) : undefined;
-  const target = z.enum(['dev', 'staging', 'prod']).default('prod').parse(process.env.TARGET_ENV);
-  process.stdout.write(compileSop(process.argv[2] ?? '', { target, input }));
+  const slug = z.string().regex(/^[a-z][a-z0-9_-]{0,62}$/);
+  const delivery = process.env.DETENT_PURPOSE === 'delivery' || process.env.DETENT_SERVICE !== undefined;
+  const service = delivery ? slug.parse(process.env.DETENT_SERVICE) : undefined;
+  const target = !delivery && process.argv[2] && process.env.TARGET_ENV === undefined
+    ? undefined : slug.parse(process.env.TARGET_ENV);
+  process.stdout.write(compileSop(process.argv[2] ?? '', { service, target, input }));
 }

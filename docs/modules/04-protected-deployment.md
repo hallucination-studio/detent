@@ -12,68 +12,53 @@
 
 存放在受保护默认分支，Bot 永无权修改也无权提 MR。宪法由一组确定性静态规则与 DAG 图可达性校验器组成，缺失或解析异常一律 **fail-closed**：
 
-- **条款 1（生产必人类审批）**：SOP 图中任意通往 `env.tier == prod` 变更节点的执行路径，数学上必须前置经过 `block/human_approval_gate`（至少 1 名合规人类审批，高危升档至少 2 名，禁止 Bot 或单一提交者自批）。
+- **条款 1（生产必人类审批）**：SOP 图中任意通往 `tier: prod` 变更节点的执行路径，数学上必须前置经过 `block/human_approval_gate`（至少 1 名合规人类审批，高危升档至少 2 名，禁止 Bot 或单一提交者自批）。
 - **条款 2（凭据物理隔离）**：生产部署与 JumpServer 凭据仅存在于受保护分支/环境 CI 变量，L2 SOP 参数严禁声明凭据透传或原始命令注入。
-- **条款 3（实证链不可跳过）**：任意 `prod` 变更必须绑定受保护主干 `commit_sha`、对应构建产物 `image_digest`、CAS 线上基线锁 `expected_prod_base_sha` 以及未过期的 Staging 绿灯实证。
+- **条款 3（实证链不可跳过）**：任意 `prod` 变更必须绑定受保护主干 `commit_sha`、对应构建产物 `image_digest`、CAS 线上基线锁 `expected_prod_base_sha` 以及未过期的预生产绿灯实证。
 - **条款 4（串行与可回滚必选）**：任意 `prod` 变更阶段必须绑定目标级 `resource_group` 串行锁、发前待对账机制以及确定可执行的 `rollback` 锚点。
 
-dev、staging 与 prod 均通过 `propose_release` 冻结确认卡。服务端从 GitLab 取得 `image_digest` 与前置实证，从目标策略取得完整 `checks`。显式提供的摘要、实证链接与检查项均须核实。原单 `approve <manifest_sha256>` 触发受保护流水线。dev 和 staging 的 `min_approvals` 为零。prod 独立核验 Staging 绿灯、审批角色与 CAS 基线。
+SOP 阶段以 `tier` 绑定安全层级，兼容 `env: dev | staging | prod`。`staging` 对应 `pre_prod`，两个字段同时声明时须一致。`agent_loop` 仅适用于 `dev`、`pre_prod`。L0 在每条入边核验实证与审批，整张图恰有一个生产变更阶段。
 
-EE 使用受保护环境 `orders/prod`，CE 将受保护默认分支的写入与合并限于 Maintainer 及以上角色并关闭强推，生产手动作业由受保护 Runner 执行并按 `policy/approvers.yml` 核验独立审批人。
+所有目标通过 `propose_release` 冻结确认卡。原单 `approve <manifest_sha256>` 触发受保护流水线。非生产角色审批人数为零。生产另需独立审批。EE 保护各生产环境 `<service>/<env>`，CE 将默认分支写入与合并限于 Maintainer 及以上并关闭强推。受保护 Runner 按 `policy/approvers.yml` 核验手动作业操作者。
 
 ### 2. L1 · 认证执行积木与极薄编译器（`policy/blocks/` + 根 `.gitlab-ci.yml` · 仅人维护）
 
 **唯一持有生产部署凭据的平面**，包含三类受保护资产：
 - **策略基线**：`policy/environments.yml`（服务/环境拓扑、资产白名单与黑名单、晋级顺序）与 `policy/approvers.yml`（各环境审批角色与人数、低风险 `skills/` MR 策略）。
-- **认证 CI 积木库（`policy/blocks/`）**：经过测试、参数化的受保护 GitLab CI 作业模板，封装全部执行脚本与凭据调用，对外只暴露清晰输入参数与标准终态（`PASS` / `FAIL` / `ROLLED_BACK`）：
+- **认证 CI 积木库（`policy/blocks/`）**：经过测试、参数化的受保护 GitLab CI 作业模板，封装全部执行脚本与凭据调用，对外只暴露清晰输入参数与标准终态（`PASS` / `SUCCEEDED` / `FAILED` / `ROLLED_BACK`）：
   - `block/build_and_attest`（构建与制品摘要签名）
   - `block/deploy_and_smoke`（目标环境部署与固定冒烟验收）
   - `block/blast_radius_scan`（`git diff` 与冻结窗机械扫描）
   - `block/human_approval_gate`（受保护环境审批与清单双重验签）
   - `block/progressive_canary`（渐进灰度放量、SLO 机械守卫与自动熔断回滚）
   - `block/jms_reconcile_deploy`（JumpServer 待对账部署与回退）
-- **极薄 SOP-to-CI 无状态编译器**：根 `.gitlab-ci.yml` 启动后读取命中的 `sop/*.sop.yml`，先跑 L0 宪法图校验，再将声明式 SOP 直接编译为 **GitLab 原生 Dynamic Child Pipeline（`trigger:include:artifact`）**。由此直接复用 GitLab 原生的 DAG 编排、`when: manual`、Protected Environments、Deploy Freezes、`resource_group` 与 Artifact 审计，**零自研工作流编排引擎**。
+- **无状态编译器**接收 `service`、`target_env` 两个类型化输入，发布时均须符合 `^[a-z][a-z0-9_-]{0,62}$`。编译器按安全层级选择变更阶段及其依赖，生成 GitLab 原生动态子流水线。实际环境名为 `<service>/<env>`，`deployment_tier` 分别为 `development`、`staging`、`production`。
+
+`policy/environments.yml` v2 以 `projects`（GitLab 命名空间路径）、`project_ids` 或 `sources` 绑定服务。路径忽略大小写，单条来源同时配置的路径和 ID 均须匹配。`sources[].build` 可指定作业名和制品路径。`path_prefixes` 按目录边界限定新旧路径。每个服务至少有一个授权来源和一个目标。发布作业与 SOP 候选门禁独立回查来源项目。
+
+目标的 `requires` 仅引用同服务的同级或较低层级目标，依赖图无环。每个生产目标须直接或间接依赖预生产目标。生产发布逐项核验直接依赖，取 SOP 链、目标与预生产依赖的最短有效期，并受回执到期时间限制。`prod-cn`、`prod-eu` 可共用 `pre`，各自保留部署记录与回退锚点。
 
 受保护门禁、发布编译、动态子流水线和只读规则发布作业通过 `scripts/ensure-deps.ts` 按 Node 版本、ABI、平台、架构和根目录依赖清单内容复用只读依赖，`verify-default` 始终独立安装全工作区依赖。每个作业在独立可写目录中硬链接只读文件，跨文件系统时复制，缓存不可用时直接安装。
 
 ### 3. L2 · 声明式交付 SOP（`sop/` · 初始开箱即用，可发 Issue 演进）
 
-纯声明式 YAML，**严禁内联任何 Shell 脚本或任意表达式**，只允许继承基础蓝图、组合 L1 白名单积木并声明参数与风险升档规则：
+`resolveEffectiveSop` 优先使用服务契约的 `sop`，其次使用 `sop/services/<service>.sop.yml`，其余服务共用 `sop/blueprints/standard-cd.sop.yml` 并注入服务名。显式路径缺失、已有文件无效、符号链接或身份不符均阻断发布。SOP 仅组合认证积木与声明式参数。
+
+`risk_escalation` 只能收紧门禁。生产审批角色按目标名、`tiers.prod`、`environments.prod` 依次取首个已配置集合，再并入风险规则与应急角色。人数和观察分钟数取最大值，错误率与 P99 阈值分别取最小值。高风险至少两人审批。升档波次去重升序后，若数量不少于基础波次且对应百分比逐项不大于基础值，则采用升档波次。其余情况取两组波次的有序并集。
+
+以下服务沿用标准阶段，按迁移路径收紧发布条件。
 
 ```yaml
-# sop/services/order.sop.yml（示例：声明式 SOP，零 Shell）
 apiVersion: detent.sop/v1
-service: order-service
+service: cart
 extends: sop/blueprints/standard-cd.sop.yml
-
 risk_escalation:
-  - when: { diff_matches: ["migrations/**/*.sql", "src/payment/**"] }
+  - when: {diff_matches: ["apps/cart/migrations/**/*.sql"]}
     add_approvers: ["role:dba", "role:tech-lead"]
+    min_approvals: 2
     override_rollout: [5, 25, 100]
-
-freeze_windows:
-  - cron: "0 19-23 * * *"
-    tz: "Asia/Shanghai"
-    allow_break_glass: true
-
-stages:
-  - id: staging_verify
-    env: staging
-    autonomy: agent_loop
-    uses: block/deploy_and_smoke
-    with: { smoke_suite: "order-core-smoke", evidence_ttl: "24h" }
-
-  - id: prod_gate
-    uses: block/human_approval_gate
-    with: { min_approvals: 1, forbid_self_approve: true }
-
-  - id: prod_canary
-    env: prod
-    uses: block/progressive_canary
-    with:
-      steps: [10, 50, 100]
-      bake_minutes: 15
-      auto_rollback_on: { error_rate_gt: 0.005, p99_ms_gt: 800 }
+    override_bake_minutes: 30
+    override_auto_rollback_on: {error_rate_gt: 0.003, p99_ms_gt: 600}
 ```
 
 经验仓初始即预置三套开箱 SOP 蓝图（`sop/blueprints/`）：
@@ -87,16 +72,15 @@ stages:
 
 系统按风险等级将交付拆分为**内环自治**与**生产机械执行**，以五道互锁机制确保 AI 幻觉无法穿透到生产：
 
-1. **内环 L4 高度自治（`autonomy: agent_loop`）**：在 Dev/Test/Staging 阶段，构建、冒烟失败事件直接由 Webhook 唤醒原 Issue 的 DSH 会话；DSH 自主排障、协作修复并重跑，直至产出真实绿灯实证，避免低级琐事打扰审批人。
-2. **携证跃迁 + 机械爆炸半径扫描**：`propose_release` 与受保护作业均不采信模型口述，独立反查 GitLab 实证链（受保护主干 `git_sha` ↔ 构建产物 `image_digest` ↔ 未过期 Staging 绿灯），并直接扫描 `git diff` 与冻结窗触发 `risk_escalation` 自动升档。
+1. **内环 L4 高度自治（`autonomy: agent_loop`）**：在 `dev` 与 `pre_prod` 阶段，构建、冒烟失败事件直接由 Webhook 唤醒原 Issue 的 DSH 会话；DSH 自主排障、协作修复并重跑，直至产出真实绿灯实证，避免低级琐事打扰审批人。
+2. **携证跃迁 + 机械爆炸半径扫描**：`propose_release` 与受保护作业均不采信模型口述，独立反查 GitLab 实证链（受保护主干 `git_sha` ↔ 构建产物 `image_digest` ↔ 未过期的前置环境绿灯），并直接扫描 `git diff` 与冻结窗触发 `risk_escalation` 自动升档。
 3. **双栏确认卡 + 作业侧独立双重验签**：确认卡将服务端直出的机械实证区与 DSH 研判区物理隔离；人工批准触发受保护作业后，作业启动第一步独立复核：
    - 目标 `(service, target_env)` 命中受保护分支 `policy/environments.yml` 白名单且未命中黑名单；
    - 批准者真实身份命中 `policy/approvers.yml`（含动态升档追加角色）且非 Bot 自身；
    - 重新计算冻结清单摘要与批准绑定的 `manifest_sha256` 完全一致；
-   - **CAS 乐观锁防漂移**：核验现网实际运行版本仍等于清单锁定的 `expected_prod_base_sha` 且未超 `evidence_ttl`。
-   任一核验失败，作业立即非零退出并将阻断原因写回原 Issue（标签置 `bot::blocked`），绝不执行部署。
-4. **同目标串行与 JumpServer 回执丢失对账**：
-   - 生产作业声明 `resource_group: deploy-${TARGET_SERVICE}-${TARGET_ENV}`，由 GitLab 原生保证同服务同环境严格串行，跨服务/环境天然并行。
+   - 确认卡与受保护作业复验 `expected_prod_base_sha`、`target_baseline_sha` 与实证有效期。生产目标两条基线相同，发送前另核生产探针。非生产目标以生产基线计算风险，`rollback_sha` 取本环境的目标基线。
+4. **同锁域串行与 JumpServer 对账**
+   - `lock_domain` 默认 `<service>/<env>`。GitLab 的 `resource_group` 为 `deploy-<lock_domain>`，`ReconcileLedger` 以相同锁域索引未结清动作和逾期应急复盘。共用基础设施的服务可声明同一锁域。
    - 面向 JumpServer 等外部异步通道，严格执行**先对账、发前占位、超时止血、终态结清**：
      1. 进入 `resource_group` 后先检查是否存在未结清的 `PENDING_RECONCILE` 记录；若存在，以确定性外部标识 `detent-<projectId>-<issueIid>-<short_manifest_sha>` 核查 JumpServer 实际作业与现网版本——可权威确认安全终态则结清续跑，否则立即中止并回写线索置 `bot::blocked` 等人工核实；
      2. 调用外部接口前先落盘 `PENDING_RECONCILE`（绑定 `execution_id`、`manifest_sha256`、目标资产与动作标识）；
@@ -104,7 +88,9 @@ stages:
      4. 拿到明确终态（`SUCCEEDED` / `FAILED` / `ROLLED_BACK`）后结清记录。
 5. **脊髓反射式灰度熔断 + 固定验收回写**：
    - Prod 灰度观察窗由 `block/progressive_canary` 机械轮询客观 SLO（错误率、P99 延迟、探活/重启）；一旦越线，**机械层秒级直接触发回滚**（绝不等待 LLM 推理完再止血），同步向 `bot/` 发送 `rollback_alert` 唤醒 DSH 查根因。
-   - 部署终态后自动执行固定验收复验现网版本与探针，回写所见即所得验收摘要，并向 `bot/` 投递签名 `verification_result` 事件，按 `(projectId, issueIid, executionId)` 去重唤醒原会话复盘。
+   - 结清后复测版本与就绪状态，写入 `detent-evidence/<stage>.json` 与 `detent-evidence/receipt.json`。业务仓部署记录反映实际版本，回滚时记录恢复的 SHA。Detent 经验仓优先使用 GitLab 原生作业关联部署。原单验收评论按清单、阶段和结果幂等更新，随后投递签名 `verification_result`。成功后的回调失败可重试，账本复用物理结果，保留成功验收。失败与回滚将工单标为 `bot::blocked`。
+
+`PromotionReceipt` 用 `DETENT_ATTESTATION_KEY` 对规范 JSON 做 HMAC-SHA256 签名。受保护作业核验来源项目、服务、目标与层级、提交与制品、经验仓及作业身份、有效期和签名。只有 `SUCCEEDED` 且业务部署仍匹配、经验仓受保护默认分支部署与作业均成功时才采信回执。`staging` 还可使用业务仓 `staging_verify` 的 `detent/staging.json`。已知的部署漂移、失败与回滚均阻断晋级。
 
 ---
 
@@ -140,7 +126,7 @@ stages:
 3. **SOP 非图灵完备有限 DAG 预算**：
    - `sop/*.sop.yml` 严格限定为**有限无环有向图（DAG）**：严禁循环跳转（`goto`/`while`）、严禁任意条件表达式脚本、严禁针对单类报错编写异常分支跳转；
    - **重试与修复永不画成 SOP 回路**：瞬时网络/环境抖动重试封装在 **L1 积木内部**；业务/配置/测试失败后的诊断修复循环留在 **DSH 内环自治（`autonomy: agent_loop`）**；
-   - 单条 SOP 顶层阶段数**软上限 ≤ 6–8 个**，超限须架构复审并优先合并冗余阶段。
+   - 单条 SOP 最多 8 个顶层阶段。
 4. **SOP 变体收敛与新陈代谢预算**：
    - 服务定制必须优先通过 `extends` 继承基础蓝图 + `risk_escalation` 动态升档表达，**严禁复制粘贴出碎片化 SOP 文件**；
    - 临时大促/专项流程规则必须带有效期或归档标记，过期即清理淘汰，防止历史特例永久沉积。

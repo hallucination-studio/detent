@@ -151,18 +151,26 @@ describe('worker rule visibility', () => {
 });
 
 const ci = '.gitlab-ci.yml';
-const header = 'spec:\n  inputs:\n    service: ';
+const header = 'spec:\n  inputs:\n    target_env: {regex: slug}\n    service: ';
 describe('GitLab service input', () => {
+  it.each([
+    ['', 'missing spec.inputs.target_env'],
+    ['{regex: " "}', 'spec.inputs.target_env must define'],
+    ['{regex: slug, options: [dev]}', 'spec.inputs.target_env must omit hardcoded options'],
+  ])('guards target_env %s', (input, reason) => {
+    const yaml = 'spec:\n  inputs:\n    service: {regex: slug}\n' + (input ? '    target_env: ' + input : '');
+    expect(checkGitlabCi(ci, yaml)).toEqual([expect.stringContaining(reason)]);
+  });
   it('reads only the first YAML document', () =>
     expect(checkGitlabCi(ci, header + "{regex: '^[a-z][a-z0-9-]+$'}\n---\n" + header + '{options: [orders]}')).toEqual([]));
   it('locates the service options on its own line', () => {
     const content = header + "\n      regex: slug\n      options: [orders]";
-    expect(checkGitlabCi(ci, content)).toEqual([ci + ':5 spec.inputs.service must omit hardcoded options']);
+    expect(checkGitlabCi(ci, content)).toEqual([ci + ':6 spec.inputs.service must omit hardcoded options']);
   });
   it('resolves service definitions referenced by a YAML alias', () =>
     expect(checkGitlabCi(ci, 'slug: &slug {regex: "^[a-z]+$"}\n' + header + '*slug')).toEqual([]));
   it.each([
-    ['---\njobs: {}\n---\n' + header + '{regex: ok}', ['missing spec.inputs.service']],
+    ['---\njobs: {}\n---\n' + header + '{regex: ok}', ['missing spec.inputs.service', 'missing spec.inputs.target_env']],
     [header + '{regex: " "}', ['must define a service-slug regex']],
     [header + '{options: [orders]}', ['must define a service-slug regex', 'must omit hardcoded options']],
     [header + '{regex: ok, options: []}', ['must omit hardcoded options']],

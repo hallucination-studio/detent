@@ -380,16 +380,21 @@ export function checkGitlabCi(file: string, content: string): string[] {
     return [location(file, content, doc?.errors[0]?.pos[0] ?? 0) + ' invalid GitLab CI spec header'];
   let data: unknown;
   try { data = doc.toJS(); } catch { return [file + ':1 invalid GitLab CI spec header']; }
-  const header = z.object({ spec: z.object({ inputs: z.object({ service: z.record(z.string(), z.unknown()) }) }) });
-  const result = header.safeParse(data);
-  const service = ['spec', 'inputs', 'service'];
-  if (!result.success) return [location(file, content, nodeOffset(doc, service)) + ' missing spec.inputs.service'];
-  const { regex, options } = result.data.spec.inputs.service;
-  const prefix = (key: string) => location(file, content, nodeOffset(doc, [...service, key]) ||
-    nodeOffset(doc, service)) + ' spec.inputs.service';
-  const issues = [];
-  if (typeof regex !== 'string' || !regex.trim()) issues.push(prefix('regex') + ' must define a service-slug regex');
-  if (options !== undefined) issues.push(prefix('options') + ' must omit hardcoded options');
+  const header = z.object({ spec: z.object({ inputs: z.record(z.string(), z.unknown()) }) }).safeParse(data);
+  const issues: string[] = [];
+  for (const name of ['service', 'target_env']) {
+    const path = ['spec', 'inputs', name];
+    const input = z.record(z.string(), z.unknown()).safeParse(header.data?.spec.inputs[name]);
+    if (!input.success) {
+      issues.push(location(file, content, nodeOffset(doc, path)) + ' missing spec.inputs.' + name);
+      continue;
+    }
+    const prefix = (key: string) => location(file, content, nodeOffset(doc, [...path, key]) ||
+      nodeOffset(doc, path)) + ' spec.inputs.' + name;
+    if (typeof input.data.regex !== 'string' || !input.data.regex.trim())
+      issues.push(prefix('regex') + ' must define a ' + name + '-slug regex');
+    if (Object.hasOwn(input.data, 'options')) issues.push(prefix('options') + ' must omit hardcoded options');
+  }
   return issues;
 }
 

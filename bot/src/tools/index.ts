@@ -10,10 +10,14 @@ import {
   createReleaseManifest,
   loadPolicy,
   manifestSha256,
+  prodTargetForService,
+  requireServiceBinding,
+  resolveEffectiveSop,
+  sopTargetService,
   releaseRequest,
   type Manifest,
 } from '../../../policy/release.js';
-import { readBaselineSha, readReleaseFacts } from '../../../policy/gitlab-facts.js';
+import { readBaselines, readReleaseFacts } from '../../../policy/gitlab-facts.js';
 import type { Binding } from '../auth.js';
 import { ContextReader, contextInput, type FactsReader } from '../context.js';
 import { GitLab, sha256 } from '../gitlab.js';
@@ -40,7 +44,7 @@ const sopChange = z.object({
   dry_run: z.boolean().default(false)
     .describe('Optional pure validation mode. Verifies L0 constitution and shadow replay without creating an MR or posting to the Issue.'),
   cited_evidence_urls: z.array(z.url()).max(10).default([])
-    .describe('Optional verifiable GitLab URLs in this project: pipeline, completed job, commit, or current-issue bot/verification comment (#note_<id>).'),
+    .describe('Optional GitLab evidence from this project (pipeline, completed job, commit, current-issue bot or verification comment) or a completed Detent job.'),
 });
 type ActiveCard = {
   project: number;
@@ -72,10 +76,10 @@ export class DeliveryTools {
     readonly gl: GitLab,
     private root: string,
     private repo: number,
-    private facts: FactsReader = (r) => readReleaseFacts(gl, r),
+    private facts: FactsReader = (r) => readReleaseFacts(gl, r, false, { policy: loadPolicy(root), ciProjectId: repo }),
   ) {
     this.lessons = new Lessons(db, gl, repo);
-    this.context = new ContextReader(gl, root, (key) => this.active(key));
+    this.context = new ContextReader(gl, root, (key) => this.active(key), repo);
     db.exec(`CREATE TABLE IF NOT EXISTS proposals(project INTEGER,issue INTEGER,hash TEXT,manifest TEXT NOT NULL,body TEXT NOT NULL,
       note INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL,pipeline INTEGER, PRIMARY KEY(project,issue,hash));
       CREATE UNIQUE INDEX IF NOT EXISTS one_active ON proposals(project,issue) WHERE state='active';`);
@@ -126,17 +130,25 @@ export class DeliveryTools {
     if (Date.parse(m.evidence_expires_at) <= Date.now()) return this.invalidate(key, card, 'expired');
     if (checkBase) {
       const project = await this.gl.project(key.projectId);
+      const policy = loadPolicy(this.root);
+      const contract = policy.environments.services[m.service];
+      const target = contract?.targets?.[m.target_env];
+      if (!target?.tier || (m.target_tier && m.target_tier !== target.tier))
+        return this.invalidate(key, card, 'drifted');
       let baseline;
       try {
-        baseline = await readBaselineSha(
+        baseline = await readBaselines(
           this.gl, key.projectId, project.default_branch, m.service, m.target_env, m.git_sha,
+          { targetTier: target.tier, prodTargetEnv: prodTargetForService(contract) },
         );
       } catch (error) {
         if (error instanceof Error && error.message === 'unverified_baseline')
           return this.invalidate(key, card, 'drifted');
         throw error;
       }
-      if (baseline !== m.expected_prod_base_sha) return this.invalidate(key, card, 'drifted');
+      if (baseline.expected_prod_base_sha !== m.expected_prod_base_sha ||
+        baseline.target_baseline_sha !== (m.target_baseline_sha ?? m.expected_prod_base_sha))
+        return this.invalidate(key, card, 'drifted');
     }
   }
   async refreshAll(project?: number) {
@@ -149,9 +161,14 @@ export class DeliveryTools {
   }
   async propose(actor: Binding, input: z.input<typeof release>) {
     const p = release.parse(input);
+    const policy = loadPolicy(this.root);
+    const project = await this.gl.project(actor.projectId);
+    requireServiceBinding(policy, {
+      projectId: actor.projectId, pathWithNamespace: project.path_with_namespace,
+    }, p.service);
     const issue = await this.gl.issue(actor);
     const linkedMrs = new Set<string>();
-    const prefix = p.linked_issues.length ? (await this.gl.project(actor.projectId)).web_url + '/-/issues/' : '';
+    const prefix = p.linked_issues.length ? project.web_url + '/-/issues/' : '';
     for (const ref of p.linked_issues) {
       const short = /^#([1-9]\d*)$/.exec(ref);
       const iid = short ? Number(short[1]) : ref.startsWith(prefix) ? Number(ref.slice(prefix.length)) : 0;
@@ -195,15 +212,18 @@ export class DeliveryTools {
     const facts = await this.facts(request);
     const req = releaseRequest.parse({ ...request, image_digest: p.image_digest ?? facts.build.digest });
     const manifest = createReleaseManifest(
-      requireSop('sop/services/' + p.service + '.sop.yml', { root: this.root }),
-      loadPolicy(this.root),
+      resolveEffectiveSop(this.root, p.service, policy).sop,
+      policy,
       req,
       facts,
     );
     if (p.checks?.some((check) => !manifest.checks.includes(check))) throw Error('unverified release check');
-    const badUrl = p.pre_env_evidence?.find((url) => url !== facts.staging?.url && url !== facts.build.url);
+    const evidenceUrls = new Set([
+      facts.build.url, facts.staging?.url, ...Object.values(facts.pre_env_evidence ?? {}).map((e) => e.url),
+    ].filter(Boolean));
+    const badUrl = p.pre_env_evidence?.find((url) => !evidenceUrls.has(url));
     if (badUrl) {
-      const accepted = [facts.build.url, facts.staging?.url].filter(Boolean).join(', ');
+      const accepted = [...evidenceUrls].join(', ');
       throw Error(`unverified staging evidence: ${badUrl} does not match candidate ${p.git_sha} evidence (${accepted})`);
     }
     const hash = manifestSha256(manifest);
@@ -252,11 +272,16 @@ export class DeliveryTools {
       const card = this.active(actor);
       if (!card || card.hash !== hash || !card.note) throw Error('inactive proposal');
       const manifest: Manifest = JSON.parse(card.manifest);
+      const policy = loadPolicy(this.root);
+      const source = await this.gl.project(actor.projectId);
+      requireServiceBinding(policy, {
+        projectId: actor.projectId, pathWithNamespace: source.path_with_namespace,
+      }, manifest.service);
       if (
-        manifest.target_env === 'prod' &&
+        (manifest.target_tier ? manifest.target_tier === 'prod' : manifest.target_env === 'prod') &&
         (manifest.speakerId === actor.speakerId ||
           !manifest.required_roles.some((r) =>
-            loadPolicy(this.root).approvers.roles[r]?.includes(actor.speakerUsername),
+            policy.approvers.roles[r]?.includes(actor.speakerUsername),
           ))
       )
         throw Error('ineligible approver');
@@ -322,7 +347,14 @@ export class DeliveryTools {
     const after = verifySop(input.target_sop_path, { root: this.root, content });
     if (!after.ok) return { status: 'rejected' as const, ...after };
     const proposed = requireSop(input.target_sop_path, { root: this.root, content });
-    const replay = runShadowReplay(proposed, undefined, this.root);
+    const service = sopTargetService(input.target_sop_path, proposed);
+    if (service) {
+      const project = await this.gl.project(actor.projectId);
+      requireServiceBinding(loadPolicy(this.root), {
+        projectId: actor.projectId, pathWithNamespace: project.path_with_namespace,
+      }, service);
+    }
+    const replay = runShadowReplay(proposed, undefined, this.root, { service });
     const effective_rollout = {
       mode: proposed.mode ?? 'default',
       scope: proposed.scope ?? (proposed.service ? [proposed.service] : []),
@@ -341,7 +373,7 @@ export class DeliveryTools {
         return { status: 'rejected' as const, reason: 'shadow_replay_failed' as const, effective_rollout, preflight };
       throw Error('shadow replay failed');
     }
-    for (const url of input.cited_evidence_urls) await this.gl.evidence(actor, url);
+    for (const url of input.cited_evidence_urls) await this.gl.evidence(actor, url, undefined, this.repo);
     if (input.dry_run) return { status: 'validated' as const, effective_rollout, preflight };
 
     const issue = await this.gl.issue(actor);

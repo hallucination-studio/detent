@@ -1,9 +1,21 @@
-version: 1
-promotion: [dev, staging, prod]
+version: 2
 services:
   orders:
+    projects: [team/orders]
     deny_assets: [orders-db-primary]
     targets:
-      dev: {assets: [orders-dev], checks: [version, readiness, restarts]}
-      staging: {assets: [orders-staging], checks: [version, readiness, restarts]}
-      prod: {assets: [orders-prod], checks: [version, readiness, restarts]}
+      dev:
+        tier: dev
+        requires: []
+        assets: [orders-dev]
+        checks: [version, readiness, restarts]
+      staging:
+        tier: pre_prod
+        requires: [dev]
+        assets: [orders-staging]
+        checks: [version, readiness, restarts]
+      prod:
+        tier: prod
+        requires: [staging]
+        assets: [orders-prod]
+        checks: [version, readiness, restarts]

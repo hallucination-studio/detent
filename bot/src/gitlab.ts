@@ -428,19 +428,25 @@ export class GitLab {
     }
     return { url: mr.web_url, iid: mr.iid, sha: revision, state: mr.state, existed };
   }
-  async evidence(key: Key, url: string, trustedJobId?: number) {
+  async evidence(key: Key, url: string, trustedJobId?: number, ciProjectId?: number) {
     const project = await this.project(key.projectId);
-    const prefix = project.web_url + '/-/';
+    let prefix = project.web_url + '/-/';
+    let jobProject = key.projectId;
+    if (!url.startsWith(prefix) && ciProjectId && ciProjectId !== key.projectId) {
+      prefix = (await this.project(ciProjectId)).web_url + '/-/';
+      jobProject = ciProjectId;
+    }
     if (!url.startsWith(prefix)) throw new Error('unverifiable evidence');
     const tail = url.slice(prefix.length);
     const job = /^jobs\/(\d+)$/.exec(tail);
     const commit = /^commit\/([a-f0-9]{40})$/.exec(tail);
     const pipeline = /^pipelines\/(\d+)$/.exec(tail);
     const note = /^issues\/(\d+)#note_(\d+)$/.exec(tail);
+    if (jobProject !== key.projectId && !job) throw new Error('unverifiable evidence');
     if (job) {
       if (trustedJobId && Number(job[1]) !== trustedJobId) throw new Error('execution mismatch');
       const obj = await this.api<{ web_url: string; status: string }>(
-        `/projects/${key.projectId}/jobs/${job[1]}`,
+        `/projects/${jobProject}/jobs/${job[1]}`,
       );
       if (obj.web_url === url && ['success', 'failed'].includes(obj.status)) return;
     } else if (commit || pipeline) {

@@ -15,6 +15,7 @@ import { dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { requireSop } from '../constitution/verify-sop-dag.js';
+import { loadPolicy, resolveEffectiveSop } from './release.js';
 import { verifySkill } from './mr-gate.js';
 import { readProtected } from '../constitution/verify-sop-dag.js';
 
@@ -25,6 +26,8 @@ function publish(root: string, link: string, sha: string) {
   if (!existsSync(dest)) {
     const stage = mkdtempSync(join(store, 'publish-'));
     try {
+      const policy = loadPolicy(root);
+      for (const service of Object.keys(policy.environments.services)) resolveEffectiveSop(root, service, policy);
       const copy = (path: string) => {
         const src = resolve(root, path),
           info = lstatSync(src),

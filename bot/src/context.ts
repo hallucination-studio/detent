@@ -3,8 +3,11 @@ import { join } from 'node:path';
 import { readCommitEvidence } from '../../policy/gitlab-facts.js';
 import { gitlabFreezeActive } from '../../policy/freeze.js';
 import { z } from 'zod';
-import { readProtected, requireSop } from '../../constitution/verify-sop-dag.js';
-import { freezeActive, loadPolicy, sha, type Evidence, type Manifest, type ReleaseFacts, type ReleaseRequest } from '../../policy/release.js';
+import { readProtected } from '../../constitution/verify-sop-dag.js';
+import {
+  freezeActive, loadPolicy, prodTargetForService, resolveEffectiveSop, resolveServiceBinding,
+  servicesForProject, sha, type Evidence, type Manifest, type ReleaseFacts, type ReleaseRequest,
+} from '../../policy/release.js';
 import type { Binding } from './auth.js';
 import { GitLab, issuePath, sha256, type Project } from './gitlab.js';
 import { redact } from './issue-ux.js';
@@ -78,6 +81,9 @@ function proposalSnapshot(active: ActiveCard | undefined, url: string) {
     pipeline_id: active.pipeline && active.pipeline > 0 ? active.pipeline : null,
     service: m.service,
     target_env: m.target_env,
+    target_tier: m.target_tier,
+    target_baseline_sha: m.target_baseline_sha,
+    rollback_sha: m.rollback_sha,
     git_sha: m.git_sha,
     image_digest: m.image_digest,
     expected_prod_base_sha: m.expected_prod_base_sha,
@@ -95,10 +101,13 @@ export class ContextReader {
     private gl: GitLab,
     private root: string,
     private activeCard?: (key: Pick<Binding, 'projectId' | 'issueIid'>) => ActiveCard | undefined,
+    private ciProjectId?: number,
   ) {}
   async read(actor: Binding, options: z.input<typeof contextInput>) {
     const settings = contextInput.parse(options);
-    const [issue, notes] = await Promise.all([this.gl.issue(actor), this.gl.notes(actor)]);
+    const [issue, notes, sourceProject] = await Promise.all([
+      this.gl.issue(actor), this.gl.notes(actor), this.gl.project(actor.projectId),
+    ]);
     const progressTag = '<!-- detent:' + sha256('turn:' + actor.triggerEventId) + ' -->';
     const timeline = notes.filter((n) => !n.system && !(
       n.author.id === this.gl.botId && n.body.endsWith(progressTag) && n.body.startsWith('已受理，正在处理本次工单。')
@@ -109,14 +118,11 @@ export class ContextReader {
       ...timeline.filter((n) => n.author.id !== this.gl.botId).map((n) => n.body),
     ].join('\n');
     const policy = loadPolicy(this.root);
-    const available_services = Object.keys(policy.environments.services).sort();
-    let service: string | undefined;
-    if (settings.service !== undefined) {
-      if (!Object.hasOwn(policy.environments.services, settings.service)) throw Error('unknown_service');
-      service = settings.service;
-    } else if (available_services.length === 1) {
-      service = available_services[0];
-    }
+    const projectRef = { projectId: actor.projectId, pathWithNamespace: sourceProject.path_with_namespace };
+    const available_services = servicesForProject(policy, projectRef);
+    const binding = resolveServiceBinding(policy, projectRef, settings.service);
+    const service = binding?.service;
+    const prodEnv = binding && prodTargetForService(binding.contract);
     const available_rule_paths = rulePaths(this.root);
     for (const path of settings.rule_paths ?? []) {
       if (!available_rule_paths.includes(path)) throw Error('unknown_rule_path');
@@ -190,10 +196,10 @@ export class ContextReader {
       for (const mr of await this.gl.list<MergeRequest>(issuePath(actor) + '/related_merge_requests'))
         await visit(mr.project_id, '!', mr.iid);
     }
-    const sopPath = service && `sop/services/${service}.sop.yml`;
-    const sop = sopPath ? requireSop(sopPath, { root: this.root }) : undefined;
+    const effective = service ? resolveEffectiveSop(this.root, service, policy) : undefined;
+    const sop = effective?.sop;
     const getBranch = async (projectId: number) => {
-      const project = await this.gl.project(projectId);
+      const project = projectId === actor.projectId ? sourceProject : await this.gl.project(projectId);
       const head = project.default_branch ? await this.gl.api<{ protected: boolean; commit: { id: string } }>(
         `/projects/${projectId}/repository/branches/${encodeURIComponent(project.default_branch)}`,
       ) : null;
@@ -207,8 +213,8 @@ export class ContextReader {
         id: number; sha: string; status: string; environment: { name: string }; deployable?: { web_url: string };
       }[]>(prefix + '/deployments?order_by=id&sort=desc&per_page=' + Math.max(settings.include_recent_releases, 1)),
       this.gl.list(prefix + '/freeze_periods'),
-      service ? this.gl.api<Array<{ sha: string }>>(
-        prefix + '/deployments?environment=' + encodeURIComponent(service + '/prod') + '&status=success&order_by=id&sort=desc&per_page=1',
+      prodEnv ? this.gl.api<Array<{ sha: string }>>(
+        prefix + '/deployments?environment=' + encodeURIComponent(service + '/' + prodEnv) + '&status=success&order_by=id&sort=desc&per_page=1',
       ) : [],
     ]);
     const result = {
@@ -240,15 +246,14 @@ export class ContextReader {
         service: service ?? null,
         available_services,
         available_rule_paths,
-        ...(service ? {
+        ...(binding ? {
           policy_context: {
-            targets: policy.environments.services[service].targets,
-            deny_assets: policy.environments.services[service].deny_assets,
+            ...binding.contract,
             approvers: { environments: policy.approvers.environments, roles: policy.approvers.roles },
           },
         } : {}),
         sop,
-        sop_path: sopPath ?? null,
+        sop_path: effective?.path ?? null,
         protected_default_head: head?.protected === true ? { ref: project.default_branch, sha: head.commit.id } : null,
         current_prod_sha: current[0]?.sha ?? null,
         freeze:
@@ -263,7 +268,10 @@ export class ContextReader {
         url: d.deployable?.web_url,
       })),
     };
-    if (service) {
+    if (service && binding) {
+      const preProdTargets = Object.entries(binding.contract.targets)
+        .filter(([, config]) => config.tier === 'pre_prod')
+        .map(([env, config]) => ({ env, tier: config.tier }));
       const commits = new Map<string, typeof linked>();
       for (const mr of linked) {
         if (mr.kind !== 'mr' || mr.state !== 'merged' || typeof mr.git_sha !== 'string') continue;
@@ -287,7 +295,14 @@ export class ContextReader {
             mr.matches_default_head = matchesHead;
           }
           if (base.id !== gitSha) throw Error('commit_outside_default_branch');
-          const { build, staging } = await readCommitEvidence(this.gl, p, targetProject.default_branch, service, gitSha, true);
+          const source = p === actor.projectId ? binding : resolveServiceBinding(policy, {
+            projectId: p, pathWithNamespace: targetProject.path_with_namespace,
+          }, service);
+          if (!source) throw Error('service_project_denied');
+          const { build, staging, pre_env_evidence } = await readCommitEvidence(
+            this.gl, p, targetProject.default_branch, service, gitSha, true,
+            { build: source.build, ciProjectId: this.ciProjectId, requiredPreEnvs: preProdTargets },
+          );
           if (!build) throw Error('missing_build');
           for (const mr of mrs) {
             mr.image_digest = build.digest;
@@ -296,14 +311,15 @@ export class ContextReader {
           }
           // Only one (project, SHA) group can match this Issue's protected default head.
           if (p === actor.projectId && matchesHead) {
+            const proofs = Object.values(pre_env_evidence);
             result.release_candidate = {
               git_sha: gitSha,
               image_digest: build.digest,
               build_url: build.url,
               staging_url: staging?.url ?? null,
-              accepted_pre_env_evidence: staging ? [build.url, staging.url] : [build.url],
+              accepted_pre_env_evidence: [build.url, ...proofs.map((proof) => proof.url)],
             };
-            if (staging) result.pre_env_evidence.push(staging);
+            result.pre_env_evidence.push(...proofs);
           }
         } catch {
           for (const mr of mrs) mr.evidence_status = 'unknown';

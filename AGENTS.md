@@ -18,7 +18,7 @@
 
 Bot 与 Worker 共用非特权 UID。启动时核验 `BOT_DATA_ROOT` 的配置路径与真实路径均位于 Git 仓库之外。每单目录权限为 `0700`，`agent-instructions` 只加载链接到发布版 `dsh/AGENTS.md` 的 `cwd/AGENTS.md`。关闭 `tool-fs` 和 `tool-fs-search`，隔离共享 SQLite 与其他 Issue 会话。只读 `skill-filesystem` 提供领域技能。
 
-`read_issue_context` 始终在 `service_context` 下列出 `available_services` 和 `available_rule_paths`。服务仅由显式 `service` 或唯一配置确定。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。继承规则和参数约束见蓝图与积木清册注释。
+`read_issue_context` 始终在 `service_context` 下列出 `available_services` 和 `available_rule_paths`。`available_services` 仅列出当前项目获准的服务。唯一服务自动绑定，多服务按显式 `service` 选择。未绑定时 `service` 与 `sop_path` 为 `null`，经验检索仍按读权开放。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。继承规则和参数约束见蓝图与积木清册注释。
 
 `issue.timeline` 按时间正序呈现最近 20 条带作者和链接的有效评论，过滤本轮受理占位并折叠历史卡片的 JSON 与流程图。`active_proposal` 取自原单当前有效确认卡。`linked_items` 保留各 MR 的实证和 `matches_default_head`，`release_candidate` 与 `pre_env_evidence` 仅复用本项目受保护默认分支头的关联 MR 实证。同次读取按项目和流水线 ID 复用失败诊断。
 
@@ -28,7 +28,11 @@ Bot 与 Worker 共用非特权 UID。启动时核验 `BOT_DATA_ROOT` 的配置�
 
 `BOT_REASONING_EFFORT`、`BOT_MAX_TOKENS` 控制原生推理与输出上限。兼容网关支持 `BOT_THINKING_FORMAT`、`BOT_MAX_TOKENS_FIELD` 和显式指定的 `BOT_THINKING_BUDGET_FIELD`。DashScope 自动采用 `qwen` 和 `max_tokens`，`deepseek-*` 的启用档位映射为 `low`、`high` 或 `max`。
 
-三个环境的 `propose_release` 均由服务端锚定制品摘要、前置实证与验收项，冻结确认卡。原单显式确认 `approve <manifest_sha256>` 后启动受保护流水线。dev 和 staging 的 `min_approvals` 为零，prod 要求 Staging 绿灯、独立审批、满足升档角色和 CAS 基线复验。
+`policy/environments.yml` v2 通过 `projects`、`project_ids` 或 `sources` 绑定来源项目。Bot、受保护作业和候选门禁共用项目与服务授权。单仓多服务可各自指定构建作业、制品路径和风险扫描前缀。有效 SOP 按服务指定路径、`sop/services/<service>.sop.yml`、标准蓝图解析，并注入服务身份。指定路径或已有文件校验失败即阻断。
+
+目标名独立于 `dev`、`pre_prod`、`prod` 安全层级。`requires` 在服务内构成无环图，生产目标须可追溯到预生产目标。各目标均由 `propose_release` 冻结确认卡，原单 `approve <manifest_sha256>` 启动受保护流水线。非生产目标 `min_approvals` 为零。生产核验全部直接前置实证与独立审批，风险升档只收紧角色、人数、放量、观察期和回滚阈值。
+
+GitLab `resource_group` 与 `ReconcileLedger` 共用 `lock_domain`，默认 `<service>/<env>`。受保护作业结清物理状态并复测后写入签名 `detent-evidence/receipt.json` 和阶段实证，更新部署记录和原单，再投递回调。仅 `SUCCEEDED` 可作晋级实证。回调重试复用已结清的执行。
 
 Bot 通过经验仓的 `POST /projects/:id/pipeline` 启动发布和候选 MR 门禁。专用 Maintainer 项目令牌 `DETENT_PIPELINE_TOKEN` 仅用于该端点，请求体只含受保护默认分支 `ref` 和类型化 `inputs`。`mr_iid` 为 `number`，候选门禁按 MR 串行执行。流水线来源为 `api`。
 
@@ -40,7 +44,7 @@ Bot 通过经验仓的 `POST /projects/:id/pipeline` 启动发布和候选 MR �
 
 SOP 变更提案要求真实用户评论及 Developer 或更高权限。`propose_sop_change` 按规范化的生效模式和范围计算候选幂等键并校验，返回 `effective_rollout` 与 `preflight`。七项历史回放和候选放量、冻结时刻的边界核验分别计数，均须通过。`dry_run: true` 与候选拒绝仅返回校验结果，保留原单评论、标签和 MR 状态。
 
-流水线失败诊断最多包含五个作业，单作业读取上限为 4 MiB，每段脱敏日志尾部限 4,000 字符。生产基线来自默认分支上的成功生产部署，尚无生产部署时，dev 与 staging 采用本环境最近的有效部署，仅在目标环境也无部署记录时采用请求 SHA。
+流水线失败诊断最多包含五个作业，单作业读取上限为 4 MiB，每段脱敏日志尾部限 4,000 字符。确认卡冻结生产比较基线 `expected_prod_base_sha` 与目标基线 `target_baseline_sha`，任一漂移即作废。`rollback_sha` 取目标基线。生产目标使用自身最近的有效部署。非生产目标缺少部署时以请求 SHA 为目标基线，缺少生产部署时以目标基线为比较基线。
 
 ## 高自主性 Agent 与活文档铁律
 

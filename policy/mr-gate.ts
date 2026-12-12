@@ -8,7 +8,7 @@ import { z } from 'zod';
 import { requireSop, readProtected, decodeYaml, verifySop } from '../constitution/verify-sop-dag.js';
 import { compileSop, renderReplayCounts, renderSopMermaidDiff, runShadowReplay } from './compile-sop.js';
 import { ProtectedGitLab, required } from './gitlab-client.js';
-import { sha } from './release.js';
+import { allowedProjectIds, loadPolicy, requireServiceBinding, servicesForProject, sha, sopTargetService } from './release.js';
 
 const allowed = { skills: /^skills\/(?:[\w-]+\/)*[\w-]+\.md$/, sop: /^sop\/(?:[\w-]+\/)*[\w-]+\.sop\.yml$/ };
 type Track = keyof typeof allowed;
@@ -152,6 +152,16 @@ export async function runProtectedMrGate(root = process.cwd()) {
   await report('success');
 }
 
+// Git hooks export repository paths that override discovery from the child process's cwd.
+export function gitEnvironment() {
+  const env = { ...process.env };
+  for (const key of [
+    'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_OBJECT_DIRECTORY',
+    'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_PREFIX',
+  ]) delete env[key];
+  return env;
+}
+
 async function review(
   root: string,
   gl: ProtectedGitLab,
@@ -165,6 +175,7 @@ async function review(
   function git(...args: string[]) {
     return execFileSync('git', args, {
       cwd: root,
+      env: gitEnvironment(),
       encoding: 'utf8',
       maxBuffer: 2_000_000,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -183,6 +194,19 @@ async function review(
   try {
     for (const dir of ['constitution', 'policy', 'sop'])
       cpSync(join(root, dir), join(candidateRoot, dir), { recursive: true });
+    const policy = loadPolicy(candidateRoot);
+    const linked = /https?:\/\/[^\s<>]+\/-\/issues\/[0-9]+/.exec(mr.description)?.[0];
+    if (!linked) throw Error('missing source issue');
+    const source = new URL(linked);
+    if (source.origin !== new URL(required('CI_SERVER_URL')).origin) throw Error('invalid source issue');
+    const [group, number] = source.pathname.slice(1).split('/-/issues/');
+    if (!group || !/^\d+$/.test(number ?? '')) throw Error('invalid source issue');
+    const originProject = await gl.api<{ id: number; path_with_namespace?: string }>(
+      '/projects/' + encodeURIComponent(group),
+    );
+    const origin = { projectId: originProject.id, pathWithNamespace: originProject.path_with_namespace ?? group };
+    if (!allowedProjectIds().includes(origin.projectId) || !servicesForProject(policy, origin).length)
+      throw Error('unapproved source project');
     const frozen = z
       .record(z.string(), z.array(z.object({ scenario: z.string(), criteria: z.array(z.string()) })))
       .parse(JSON.parse(readProtected(root, 'policy/fixtures/skill-contracts.json')));
@@ -211,8 +235,10 @@ async function review(
       const content = readProtected(candidateRoot, file);
       const before = existsSync(join(root, file)) ? requireSop(file, { root }) : null;
       const after = requireSop(file, { content, root: candidateRoot });
-      const replay = runShadowReplay(after, undefined, candidateRoot);
-      const yaml = compileSop(file, { content, root: candidateRoot });
+      const service = sopTargetService(file, after);
+      if (service) requireServiceBinding(policy, origin, service);
+      const replay = runShadowReplay(after, undefined, candidateRoot, { service });
+      const yaml = compileSop(file, { content, root: candidateRoot, service, policy });
       const lint = await gl.api<{ valid: boolean }>('/projects/' + project + '/ci/lint', 'POST', {
         content: yaml,
         ref: mr.target_branch,
@@ -250,20 +276,13 @@ async function review(
         if (!entry.endsWith('.sop.yml')) continue;
         const path = 'sop/' + entry;
         const result = verifySop(path, { root: candidateRoot });
-        if (!result.ok || !runShadowReplay(result.sop, undefined, candidateRoot).passed)
+        if (!result.ok) throw Error('affected SOP failed: ' + path);
+        const service = sopTargetService(path, result.sop);
+        if (!runShadowReplay(result.sop, undefined, candidateRoot, { service }).passed)
           throw Error('affected SOP failed: ' + path);
-        compileSop(path, { root: candidateRoot });
+        compileSop(path, { root: candidateRoot, service, policy });
       }
       const reviewer = await humanReview(gl, project, path, mr);
-      const linked = /https?:\/\/[^\s<>]+\/-\/issues\/[0-9]+/.exec(mr.description)?.[0];
-      if (!linked) throw Error('missing source issue');
-      const source = new URL(linked);
-      if (source.origin !== new URL(required('CI_SERVER_URL')).origin) throw Error('invalid source issue');
-      const [group, number] = source.pathname.slice(1).split('/-/issues/');
-      if (!group || !/^\d+$/.test(number ?? '')) throw Error('invalid source issue');
-      const originProject = await gl.api<{ id: number }>('/projects/' + encodeURIComponent(group));
-      if (!required('DETENT_ORDERS_PROJECT_IDS').split(',').includes(String(originProject.id)))
-        throw Error('unapproved source project');
       const endpoint = '/projects/' + originProject.id + '/issues/' + number + '/notes';
       const marker = '<!-- detent-sop-review:' + project + ':' + iid + ':' + head + ' -->';
       const me = await gl.api<{ id: number }>('/user');

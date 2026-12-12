@@ -125,7 +125,7 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
           const candidate = parse(rules[file]);
           const base = parse(rules[candidate.extends]);
           const stages = structuredClone(base.stages);
-          const canary = stages.find((s: { env: string }) => s.env === 'prod');
+          const canary = stages.find((s: { tier: string }) => s.tier === 'prod');
           canary.with.steps = [5, 30, 100];
           candidate.freeze_windows = [
             { cron: '0 19-23 * * *', tz: 'Asia/Shanghai', allow_break_glass: false },

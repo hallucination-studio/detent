@@ -67,12 +67,15 @@ flowchart TB
 2. **原版 DSH 零改动 + 零自研编排引擎**
    - 模型循环、上下文压缩、子代理委派、Skill 热发现与 Zstd 崩溃恢复完全交给原版 DSH；DAG 编排、手动门禁、环境审批、冻结窗与并发锁完全交给 GitLab 原生能力，项目只维护极薄胶水层与无状态 SOP-to-CI 编译器。
    - Bot 与 Worker 共用非特权 UID。`BOT_DATA_ROOT` 的配置路径与真实路径均在 Git 仓库外。`agent-instructions` 只加载 `cwd/AGENTS.md` 指向的发布版工作契约。关闭 `tool-fs` 和 `tool-fs-search`，隔离共享 SQLite 和其他 Issue 会话。领域技能由只读 `skill-filesystem` 提供。
-   - `read_issue_context` 在 `service_context` 下列出 `available_services` 和 `available_rule_paths`。单服务自动绑定，多服务仅按显式 `service` 选择。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。
+   - `read_issue_context` 在 `service_context` 下列出 `available_services` 和 `available_rule_paths`。可选服务以当前 GitLab 项目的授权为准。唯一服务自动绑定，多服务按显式 `service` 选择，未登记项目仍可读取工单与获准经验。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。
 
 3. **凭据物理隔离与防幻觉机械安全锁**
    - `bot/` 与 DSH Worker 永不持有生产执行凭据；只有受保护默认分支上的 L1 CI 积木可读取生产凭据。
    - Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`，请求体仅含受保护默认分支 `ref` 和类型化 `inputs`。候选门禁以数值型 `mr_iid` 绑定 MR 并按 MR 串行执行。
-   - 三个环境均由 `propose_release` 根据受保护构建、前置实证和策略检查项冻结确认卡。原单的 `approve <manifest_sha256>` 启动受保护流水线，dev 和 staging 角色审批人数为零。
+   - `policy/environments.yml` v2 声明来源项目与服务绑定、构建实证位置、单仓路径范围和环境目标。Bot、发布作业和候选门禁按 GitLab 项目身份独立核验。服务可指定 SOP，默认使用同名服务文件或注入服务名的标准蓝图。
+   - 目标名与 `dev`、`pre_prod`、`prod` 安全层级分离。服务内的 `requires` 图无环，每个生产目标直接或间接依赖预生产目标。`propose_release` 冻结制品、前置实证、验收项与生产和目标两条基线。原单 `approve <manifest_sha256>` 启动受保护流水线，非生产目标的角色审批人数为零。
+   - 生产晋级绑定同一提交与制品。受保护作业验签 Detent 部署回执，`staging` 也支持来源仓的 `staging_verify` 实证。回滚和失败回执均阻断晋级。`rollback_sha` 取目标基线，区域生产目标各自复验基线。
+   - `lock_domain` 决定 GitLab 串行锁和 JumpServer 对账范围，默认 `<service>/<env>`。作业在原单回调前落盘阶段实证和签名回执，重试沿用已结清的物理结果。
    - 跨入生产执行由五道机械锁兜底：**携证跃迁**（直查 GitLab 实证链，不信 AI 口述）、**机械爆炸半径扫描**（DDL/核心域/冻窗自动升档）、**双栏确认卡**（机械实证区与 AI 研判区物理分离）、**CAS 基线防漂移 + 独立双重验签**、**灰度指标越线秒级机械回滚**（绝不等待 LLM 推理止血），配合 `resource_group` 串行与 JumpServer 待对账止血，确保零有效批准即零生产执行。
 
 4. **调用者身份由服务端强制绑定**

@@ -3,7 +3,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
-import { requireSop, verifySop } from '../verify-sop-dag.js';
+import { requireSop, stageTier, verifySop } from '../verify-sop-dag.js';
 import { compileSop, renderSopMermaidDiff, runShadowReplay } from '../../policy/compile-sop.js';
 const standard = 'sop/blueprints/standard-cd.sop.yml',
   orders = 'sop/services/orders.sop.yml';
@@ -38,10 +38,28 @@ describe('protected graph proof', () => {
     const ci = parse(compileSop(path));
     expect(ci.detent_prod_gate).toMatchObject({ when: 'manual', allow_failure: false });
     expect(ci.detent_prod_canary).toMatchObject({
-      resource_group: 'deploy-${TARGET_SERVICE}-${TARGET_ENV}',
+      resource_group: path === orders ? 'deploy-orders/prod' : 'deploy-blueprint/prod',
       needs: [{ job: 'detent_prod_gate', artifacts: true }],
     });
-    expect(ci.detent_prod_canary.environment.name).toBe('orders/prod');
+    expect(ci.detent_prod_canary.environment.name).toBe(path === orders ? 'orders/prod' : 'blueprint/prod');
+  });
+  it('normalizes legacy stages and rejects conflicting tier aliases under Article 2', () => {
+    const legacy = change((doc) => {
+      for (const stage of doc.stages) {
+        if (stage.tier) stage.env = stage.tier === 'pre_prod' ? 'staging' : stage.tier;
+        delete stage.tier;
+      }
+    });
+    expect(requireSop(standard, legacy).stages.map(stageTier)).toEqual(
+      [undefined, 'dev', 'pre_prod', undefined, undefined, 'prod'],
+    );
+    expect(verifySop(standard, change((doc) => { doc.stages[2].env = 'staging'; })).ok).toBe(true);
+    expect(verifySop(standard, change((doc) => { doc.stages[2].env = 'dev'; })))
+      .toMatchObject({ ok: false, violated_articles: [2] });
+    expect(verifySop(standard, change((doc) => { doc.stages[5].autonomy = 'agent_loop'; })))
+      .toMatchObject({ ok: false, violated_articles: [2] });
+    expect(verifySop(standard, change((doc) => { doc.stages.splice(5); })))
+      .toMatchObject({ ok: false, violated_articles: [4] });
   });
   it('identifies every missing certified block without creating a pipeline', () => {
     const options = change((s) => {
@@ -66,7 +84,7 @@ describe('protected graph proof', () => {
     ['arbitrary threshold', (s: any): unknown => (s.stages[5].with.auto_rollback_on.error_rate_gt = 1), 2],
     ['overflow', (s: any): unknown => s.stages.push(...s.stages), 2],
     ['missing staging proof', (s: any): unknown => s.stages.splice(2, 1), 3],
-    ['production-capable block in staging', (s: any): unknown => (s.stages[5].env = 'staging'), 2],
+    ['production-capable block in staging', (s: any): unknown => (s.stages[5].tier = 'pre_prod'), 2],
   ] as const)('rejects %s', (_name, mutate, article) => {
     expect(verifySop(standard, change(mutate))).toMatchObject({
       ok: false,
@@ -116,7 +134,7 @@ describe('protected graph proof', () => {
   });
   it('fails shadow replay when an existing approval can be bypassed', () => {
     const candidate = requireSop(orders);
-    candidate.stages.find((s) => s.env === 'prod')!.needs = ['scan'];
+    candidate.stages.find((s) => stageTier(s) === 'prod')!.needs = ['scan'];
     expect(runShadowReplay(candidate)).toMatchObject({
       passed: false,
       results: [{ name: 'constitution', pass: false }],
@@ -158,7 +176,7 @@ describe('protected graph proof', () => {
     try {
       for (const dir of ['sop', 'constitution', 'policy']) cpSync(dir, join(root, dir), { recursive: true });
       const steps = (path: string) =>
-        requireSop(path, { root }).stages.find((s) => s.env === 'prod')!.with.steps;
+        requireSop(path, { root }).stages.find((s) => stageTier(s) === 'prod')!.with.steps;
       const fallback = steps(standard);
       writeFileSync(join(root, orders), stringify({ ...ordersCandidate, mode: 'shadow' }));
       expect(steps(orders)).toEqual(fallback);

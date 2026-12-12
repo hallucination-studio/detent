@@ -58,7 +58,7 @@ export class Lessons {
     for (const url of data.evidence_urls) {
       if (!evidenceAllowlist.includes(url)) throw new Error('evidence not attested for execution');
       try {
-        await this.gl.evidence(actor, url);
+        await this.gl.evidence(actor, url, undefined, this.repo);
         verified.push(url);
       } catch {
         /* Only verified evidence may enter a lesson. */

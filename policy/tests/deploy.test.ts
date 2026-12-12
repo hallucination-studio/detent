@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { requireSop } from '../../constitution/verify-sop-dag.js';
+import { requireSop, stageTier } from '../../constitution/verify-sop-dag.js';
 import {
   createReleaseManifest,
   loadPolicy,
@@ -89,13 +89,13 @@ describe('protected authorization', () => {
   it('binds the strictest approval and staging TTL along the production dependency chain', () => {
     const candidate = structuredClone(sop);
     const gate = candidate.stages.find((stage) => stage.uses === 'block/human_approval_gate')!;
-    const stage = candidate.stages.find((stage) => stage.env === 'staging')!;
+    const stage = candidate.stages.find((stage) => stageTier(stage) === 'pre_prod')!;
     candidate.stages.push(
       { ...stage, id: 'fresh_smoke', needs: [stage.id], with: { ...stage.with, evidence_ttl: '1h' } },
       { ...gate, id: 'second_review', needs: [gate.id], with: { ...gate.with, min_approvals: 2 } },
     );
     candidate.stages.find((stage) => stage.id === 'scan')!.needs = ['fresh_smoke'];
-    candidate.stages.find((stage) => stage.env === 'prod')!.needs = ['second_review'];
+    candidate.stages.find((stage) => stageTier(stage) === 'prod')!.needs = ['second_review'];
     const manifest = createReleaseManifest(candidate, policy, req, facts, now);
     expect(manifest.min_approvals).toBe(2);
     expect(Date.parse(manifest.evidence_expires_at)).toBe(now.getTime() + 3_600_000);
@@ -103,6 +103,36 @@ describe('protected authorization', () => {
     expect(() =>
       verifyRelease(candidate, policy, manifest, hash, facts, [{ ...approval, manifest_sha256: hash }], now),
     ).toThrow('approval_required');
+  });
+  it.each([
+    [[5, 30, 100], [5, 25, 100]],
+    [[1, 10, 50, 100], [1, 5, 10, 25, 50, 100]],
+  ])('only tightens rollout, roles, approvals, bake and thresholds from %j', (steps, expected) => {
+    const candidate = structuredClone(sop);
+    const gate = candidate.stages.find((s) => s.id === 'prod_gate')!;
+    gate.with.min_approvals = 4;
+    const canary = candidate.stages.find((s) => stageTier(s) === 'prod')!;
+    canary.with = { steps, bake_minutes: 45, auto_rollback_on: { error_rate_gt: 0.001, p99_ms_gt: 400 } };
+    const rule = candidate.risk_escalation[0];
+    rule.min_approvals = 3;
+    rule.override_bake_minutes = 20;
+    rule.override_auto_rollback_on = { error_rate_gt: 0.02, p99_ms_gt: 500 };
+    const create = () => createReleaseManifest(candidate, policy, req,
+      { ...facts, changed_paths: ['migrations/new.sql', 'apps/foo/src/billing/tax.ts'] }, now);
+    expect(create()).toMatchObject({
+      rollout: expected, min_approvals: 4, bake_minutes: 45,
+      required_roles: expect.arrayContaining(['prod_approver', 'dba', 'tech-lead']),
+      escalation_flags: expect.arrayContaining(['ddl', 'core', 'sop_path']),
+      auto_rollback_on: { error_rate_gt: 0.001, p99_ms_gt: 400 },
+    });
+    rule.min_approvals = 5;
+    rule.override_bake_minutes = 50;
+    rule.override_auto_rollback_on = { error_rate_gt: 0.0005, p99_ms_gt: 350 };
+    expect(create()).toMatchObject({ min_approvals: 5, bake_minutes: 50,
+      auto_rollback_on: { error_rate_gt: 0.0005, p99_ms_gt: 350 } });
+    const nested = createReleaseManifest(candidate, policy, req,
+      { ...facts, changed_paths: ['apps/foo/db/migrations/index.ts'] }, now);
+    expect(nested.escalation_flags).toContain('ddl');
   });
   it('escalates DDL mechanically and counts distinct live identities', () => {
     const f = { ...facts, changed_paths: ['migrations/new.sql'] },
@@ -186,7 +216,7 @@ describe('serialized JumpServer boundary', () => {
   });
   it('recovers a lost nonproduction receipt using the final wave and healthy deployed digest', async () => {
     const t = setup();
-    const dev = { ...m, target_env: 'dev' as const, rollout: [100] };
+    const dev = createReleaseManifest(sop, policy, { ...req, target_env: 'dev' }, facts, now);
     const run = () => runDeployment(dev, 'exec', t.ledger, t.transport, t.callbacks, t.time);
     try {
       t.transport.submit.mockRejectedValueOnce(Error('connection lost'));

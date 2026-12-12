@@ -61,13 +61,18 @@ export function releaseCard(
       return `[工单 #${url.split('/').at(-1)}](${url})`;
     })
     .join(' · ');
+  const baseline = m.rollback_sha !== m.expected_prod_base_sha
+    ? `生产基线 \`${m.expected_prod_base_sha}\` · 目标基线与回退锚点 \`${m.rollback_sha}\``
+    : `线上基线与回退锚点 \`${m.expected_prod_base_sha}\``;
+  const proofs = Object.entries(m.pre_env_evidence ?? (m.staging ? { staging: m.staging } : {}));
   const fields = [
     `**${plain(m.service)} → ${m.target_env}** · 风险 ${m.risk_tier === 'high' ? '高' : '常规'}`,
     `[发起工单](${source}) · ${linked}`,
     mrUrls.map((url) => `[已合入 MR !${url.split('/').at(-1)}](${url})`).join(' · '),
     `[构建实证](${m.build.url}) · 提交 \`${m.git_sha}\` · 制品 \`${m.image_digest}\``,
-    `线上基线与回退锚点 \`${m.expected_prod_base_sha}\`，证据有效至 ${m.evidence_expires_at}。`,
-    m.staging ? `[Staging 绿灯](${m.staging.url})` : '当前目标无需 Staging 绿灯。',
+    `${baseline}，证据有效至 ${m.evidence_expires_at}。`,
+    proofs.map(([env, proof]) => `[${env === 'staging' ? 'Staging' : plain(env)} 绿灯](${proof.url})`)
+      .join(' · ') || '当前目标无需前置环境绿灯。',
     `风险命中 · ${m.escalation_flags.join('、') || '无'}。审批 · ${m.required_roles.join('、') || '工单确认'}。`,
     `放量 ${m.rollout.map((n) => n + '%').join(' → ')}。错误率上限 ${100 * m.auto_rollback_on.error_rate_gt}%，P99 上限 ${m.auto_rollback_on.p99_ms_gt} ms。`,
     `固定验收 · ${m.checks.join('、')}。摘要 \`${hash}\``,

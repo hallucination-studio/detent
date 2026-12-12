@@ -16,9 +16,9 @@ export async function runApprovedDev(f: Fixture, dir: string, botOrigin: string)
     proposal_note_id: number;
     manifest_sha256: string;
   };
-  const path = 'sop/services/orders.sop.yml';
   const child = parse(
-    compileSop(path, {
+    compileSop('', {
+      service: 'orders',
       target: 'dev',
       input: {
         issueIid: issue_iid,
@@ -43,7 +43,7 @@ export async function runApprovedDev(f: Fixture, dir: string, botOrigin: string)
     CI_PIPELINE_SOURCE: 'parent_pipeline',
     CI_API_V4_URL: 'https://gitlab.example/api/v4',
     DETENT_GITLAB_TOKEN: 'ci',
-    DETENT_ORDERS_PROJECT_IDS: '1',
+    DETENT_PROJECT_IDS: '1',
     DETENT_BOT_ID: '99',
     CI_JOB_ID: '42',
     CI_JOB_URL: url + '/-/jobs/42',

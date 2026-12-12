@@ -90,6 +90,7 @@ export async function runIssue(input: WorkerJob) {
     processCwd: cwd,
     dshHome: home,
     env,
+    initializeTimeoutMs: Math.min(input.timeoutMs, 60_000),
     requestTimeoutMs: input.timeoutMs,
   });
   const session = persisted ? await harness.resumeSession(sessionId) : harness.session(sessionId);

@@ -6,9 +6,9 @@
 
 ## 一、触发边界：事实驱动与明确授权
 
-1. **知识进化（`Lesson` / `skills/`）由客观验收结果触发**
-   - 受保护流水线将成功、失败或机械回滚的实测证据写回原 Issue。签名 `verification_result` 触发复盘，`rollback_alert` 用于即时告警。
-   - `bot/` 按 **`(projectId, issueIid, executionId)`** 严格幂等去重，唤醒原 Issue 的持久化 DSH Session，由 DSH 对照原目标、冻结清单与最终实测结果自主判断沉淀与淘汰。
+1. **知识进化覆盖验收、故障和恢复**
+   - 签名 `verification_result` 支持验收经验，`rollback_alert` 用于即时告警。关联流水线事件与 Developer 及以上用户评论支持故障经验。具备恢复实证的完整复盘由 Developer 及以上用户评论发起。
+   - `propose_skill_change` 独立接受已登记项目的 Developer 及以上用户评论或验收系统回合。依据为可读的有效经验或可回查的实证。系统回合限本项目经验和本次验收实证。
 2. **流程进化（`sop/`）由两类受控源触发**
    - **用户主动发 Issue 改流程**：团队成员在 GitLab Issue 中提出交付流程调整诉求（如调整冻结窗、灰度步长、熔断阈值或高危升档规则），DSH 结合 `constitution/`、`policy/blocks/` 与现有 `sop/` 进行推演并调用 `propose_sop_change`；
    - **证据驱动的主动提案（须人类确认）**：当多次同源 Lesson 实证反复指向同一流程机械缺口（例如某服务多次在灰度观察窗结束后才暴露连接池抖动），DSH 可在复盘卡提出附带实证链接的 SOP 改进建议；**只有获得人类在 Issue 中明确同意后**，DSH 才可调用 `propose_sop_change` 提交候选 MR，绝不擅自改动流程。
@@ -21,13 +21,13 @@
 
 | 层次 | 载体与存储 | 沉淀内容 | 生效时机 | 变更门禁 |
 | --- | --- | --- | --- | --- |
-| **L3a · 实例级经验（Lesson）** | 原 Issue 复盘评论与 SQLite `lessons` 表 | 服务、环境、任务、结论、适用条件与实证链接 | 原单复盘卡回写成功后可浏览 | 签名执行绑定、GitLab 实证回查与来源项目读权核验 |
-| **L3b · 程序级契约（Skill）** | 经验仓 `skills/**/SKILL.md` | 跨工单反复出现的领域约束、风险审视视角、红队审计原则与验收判据 | 关联原单 MR 通过受保护门禁合入并发布只读版本后热生效 | 路径白名单 + 反剧本门禁 + 独立回归验证（低风险可自动合入，高风险人审） |
+| **L3a · 实例级经验（Lesson）** | 原 Issue 复盘评论与 SQLite `lessons` 表 | 服务、环境、任务、结论、适用条件与实证链接 | 原单复盘卡回写成功后可浏览 | 按来源核验执行回执或故障与恢复归属，读取受来源项目权限约束 |
+| **L3b · 知识契约（Skill）** | 经验仓 `skills/**/*.md` | 跨工单反复出现的领域约束、风险审视视角、红队审计原则与验收判据 | 关联原单 MR 通过受保护门禁合入并发布只读版本后热生效 | 路径白名单 + 反剧本门禁 + 独立回归验证 + 强制人审 |
 | **L2 · 声明式交付流程（SOP）** | 经验仓 `sop/**/*.sop.yml` | 不可逆风险边界的机械门禁组合、风险自动升档规则、冻结窗、灰度梯队与 SLO 熔断阈值（零 Shell） | 候选 MR 通过宪法/回放门禁并经受保护分支人审合入后生效（支持 Shadow / 单服务灰度） | 路径白名单 + 零 Shell/积木校验 + L0 宪法图校验 + 流程图 Diff + 历史回放 + **强制人审** |
 
 Worker 共用非特权 UID，`BOT_DATA_ROOT` 位于 Git 仓库外。`agent-instructions` 只加载 `cwd/AGENTS.md`，关闭 `tool-fs` 和 `tool-fs-search` 以隔离共享 SQLite 和其他 Issue 会话。
 
-`read_issue_context` 在 `service_context` 下列出 `available_services` 和 `available_rule_paths`。单服务自动绑定，多服务仅按显式 `service` 选择。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。
+`read_issue_context` 在 `service_context` 下列出 `available_services`、`available_rule_paths` 和 `available_skill_paths`。单服务自动绑定，多服务仅按显式 `service` 选择。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。非空 `skill_paths` 最多选读 8 个发布版 Markdown 文件，`skill_sources` 保留含前言的 UTF-8 原文和 SHA-256 基线。
 
 ### 进化落点防膨胀路由纪律
 
@@ -41,7 +41,9 @@ Worker 共用非特权 UID，`BOT_DATA_ROOT` 位于 Git 仓库外。`agent-instr
 ## 三、四条进化卫生纪律（防止知识库与流程腐化）
 
 1. **无证据不入库**
-   - `record_lesson` 绑定系统验收事件和执行 ID，证据须来自该次签名回执。至少一条链接通过 GitLab 回查，入库仅保留已核实证据。
+   - `record_lesson` 的 `execution` 绑定系统验收事件与执行 ID，证据均来自本次签名回执，至少一条通过 GitLab 回查，仅保留已核实证据。`incident` 要求所有故障链接均归属本单，`postmortem` 同时要求每条恢复实证可核验。归属和状态条件见 [MCP 契约](03-delivery-mcp-tools.md)。
+   - 经验键包含项目、工单与执行锚点。故障锚点来自去重排序的作业、流水线或验收评论标识。单条直接使用，多条用 `+` 连接，超过 96 字符时使用 `incident:` 和换行连接后 SHA-256 的前 32 位。完整复盘使用 `postmortem:` 和故障标识集合的完整 SHA-256。两类修订追加 `:rev:` 和被替代经验 ID 摘要的前 16 位。
+   - 原单复盘卡与经验索引独立结清。可选 `skill_proposal` 的 MR 或门禁失败时，已发布经验保持可见。成功回执保存在原经验中，重试复用原卡和候选。
 2. **显式替代**
    - `supersedes_lesson_id` 仅指向同项目、服务、环境和任务类型的有效经验。新复盘卡回写成功后，旧记录转为 `superseded`，原单评论保留供审计。
    - 临时 SOP 规则标注有效期或归档说明，到期通过 SOP 变更清理。
@@ -60,10 +62,14 @@ Bot 在创建候选 MR 或收到打开、重新打开、更新事件时，使用
 
 ### 轨道 A · `skills/**` 候选 MR 门禁
 
-1. **路径硬白名单**：强制校验 MR 差异全部位于 `skills/**/*.md`；一旦触碰 `constitution/`、`policy/`、`sop/`、`.gitlab-ci.yml`、`dsh/` 或 `bot/`，CI 立即红灯阻断。
-2. **结构与反剧本检查**：校验 `SKILL.md` Frontmatter（合法 `name`、`description`）及反剧本规则，拦截步骤化剧本、凭据/内网敏感信息与无关膨胀。
-3. **独立回归验证**：使用冻结的合成与历史用例对照新旧 `skills/`，确认发布、提案与拒绝边界不退化。
-4. **分级合入与只读热发布**：符合 `policy/approvers.yml` 的低风险约束微调通过门禁后可自动合入并发布只读版；关键约束或较大结构改动由维护者人工评审合入。发布后 DSH `skill-filesystem` 自动感知生效，无需重启。
+`propose_skill_change` 将完整候选与发布版原文摘要进行 CAS 比对，新文件基线为 `null`。基线漂移、无变化、预检拒绝与试跑均保持 GitLab 原状。正式提案在原单展示知识契约提案卡。
+
+Bot 预检和受保护门禁共用 `policy/skill-verify.ts`。门禁只接受 `skills/**/*.md` 的 `100644` 普通文件，校验 32 KiB 上限、YAML 前言、声明式围栏、反剧本与敏感信息规则，并复验默认分支的 `policy/fixtures/skills.json` 样本。冻结契约由人维护在 `policy/fixtures/skill-contracts.json`。
+
+- `covered` 按场景逐项匹配候选。原文满足而候选丢失的条款记为 `regressed`，原文也缺失的条款记为 `missing`。两类均阻断。
+- `new_unfrozen` 表示目标路径尚无冻结条件。新技能可直接进入人审，审查卡突出 Maintainer 对新增约束的审查责任。
+
+每个候选均须人审。CE 受保护默认分支关闭强推，合入权限限 Maintainer 及以上，Bot 提案账户低于 Maintainer 且无直接推送授权。启用 CODEOWNERS 的 EE 要求匹配的所有者审批规则。门禁按项目、MR 和头 SHA 在原单更新知识契约变更审查卡，列出冻结契约覆盖、删改条款及折叠 Diff，并复核 MR 头。合入后通过只读发布版供 DSH 加载。
 
 ### 轨道 B · `sop/**/*.sop.yml` 候选 MR 门禁
 

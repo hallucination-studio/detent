@@ -15,17 +15,19 @@
 | **Webhook 入口** | 校验 `X-Gitlab-Token`；过滤 Bot 自身账号回声；受理两类事件——① 人工事件（有正文的 Issue 打开或重开、评论、批准动作、SOP 变更诉求），按 GitLab API 实时校验发言人身份与项目权限；② 系统事件（GitLab Pipeline / Job / Deployment / Environment 状态变更、灰度熔断告警、固定验收回调），验签来源并关联 `projectId:issueIid`；受理后快速返回 `202` |
 | **同单串行调度器** | 按 `issue_key = <projectId>:<issueIid>` 分桶维护持久化收件箱；同单串行、跨单并行。同一发言人连续排队的普通评论按时间合并，重复正文保留一次，绑定最后一个事件。批准、回调及带执行 ID 的事件单独消费；验收与复盘回调按 `(projectId, issueIid, executionId)` 唯一键去重 |
 | **DSH Worker 启动器** | 分配固定 `worktree` 与 `sessionHome`；签发本轮短期 `BOT_TURN_TOKEN`；白名单构造 `workerEnv`；执行 `runIssue(job)` 并施加外层硬超时与结果收口 |
-| **MCP 服务端** | 通过 Streamable HTTP 暴露五个高内聚交付与进化工具；验签 `Authorization: Bearer <BOT_TURN_TOKEN>` 锁定调用者与工单边界 |
+| **MCP 服务端** | 通过 Streamable HTTP 暴露六个交付与进化工具；验签 `Authorization: Bearer <BOT_TURN_TOKEN>` 锁定调用者与工单边界 |
 
 Bot 启动发布与候选 MR 门禁时，使用专用 `DETENT_PIPELINE_TOKEN` 调用 `POST /projects/:id/pipeline`。请求体只含受保护默认分支 `ref` 和类型化 `inputs`，其中 `mr_iid` 为 `number`。该令牌仅保留在 Bot 进程。
 
-`propose_sop_change`、`record_lesson` 与候选 MR 的 `open` 在同一进程内按仓库、默认分支、轨道、MR 编号和头 SHA 共享门禁请求及成功回执。创建失败可重试。外部首次打开触发门禁，`update` 和 `reopen` 即使头 SHA 相同也重新验证。
+`propose_sop_change`、`propose_skill_change`、附带知识提案的 `record_lesson` 与候选 MR 的 `open` 在同一进程内按仓库、默认分支、轨道、MR 编号和头 SHA 共享门禁请求及成功回执。创建失败可重试。外部首次打开触发门禁，`update` 和 `reopen` 即使头 SHA 相同也重新验证。
 
 `pipeline_event` 的 `origin` 取自有效发布卡的父流水线（`delivery_parent`）、其 GitLab 桥接的子流水线（`delivery_child`）或业务 MR 关联（`mr_pipeline`）。存在子流水线时只消费子流水线通知。同一工单、流水线、来源和状态的待处理通知合并，失败或取消在同一事务内清除该流水线排队的手动通知。
 
 子流水线的 `manual` 经确认卡与基线复验后直接更新授权评论，保持 `bot::deploying`。其余关联的 `manual` 和所有关联的 `failed`、`canceled` 触发 DSH 研判。轮末更新进度评论，复查 Issue 标签后保留已有的 `bot::blocked` 或 `bot::done`。
 
 ---
+
+系统回合以运行中的 `inbox` 事件锁定证据范围。签名验收回调提供执行实证，关联流水线事件提供流水线 ID、来源和作业诊断。`record_lesson` 用已有 `proposals` 的发布记录、桥接关系和 GitLab 关联事实核实故障及恢复归属。`lessons.execution` 保存执行或故障锚点，正文保存核验来源、恢复实证与可选知识 MR 回执。原单复盘回写后即开放检索。验收、SOP 和知识契约审查卡按标题与尾部标记过滤回声。
 
 ## 二、零改 DSH 启动契约与五项底层不变量
 
@@ -89,7 +91,8 @@ export async function runIssue(job: IssueRunJob) {
 3. **低风险内环无人值守自愈**
    - 在 SOP 标记为 `autonomy: agent_loop` 的低风险阶段（如 Dev/Test/Staging），构建或冒烟失败由 GitLab Webhook 自动唤醒同一 DSH 会话；DSH 自主诊断根因、协助补齐缺口或驱动重试，直至跨过客观绿灯实证门禁，再带着干净的双栏确认卡请人类审批。
 4. **规则与经验可见性**
-   - `read_issue_context` 在 `service_context` 下列出 `available_services` 与 `available_rule_paths`。单服务自动绑定，多服务仅按显式 `service` 选择。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。
+   - `read_issue_context` 在 `service_context` 下列出 `available_services`、`available_rule_paths` 与 `available_skill_paths`。单服务自动绑定，多服务仅按显式 `service` 选择。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。非空 `skill_paths` 最多选读 8 个发布版 Markdown 文件，`skill_sources` 保留含前言的 UTF-8 原文和 SHA-256 基线。
+   - 技能原文只来自发布根下的普通 Markdown 文件，逐级排除符号链接。单文件最大 32 KiB，UTF-8 解码失败或内容触发脱敏时拒绝返回。
    - `find_lessons` 按游标分页浏览有效经验。每次调用按当前发言人对 `source_project` 的实时 GitLab 读权过滤。获准的跨项目经验经脱敏进入本单会话，系统回合仅限当前项目。
 
 ---

@@ -174,7 +174,8 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       if (note.author.id !== id || note.system || note.body !== obj.note) throw Error('access_denied');
       if (
         (note.body.startsWith('### 发布验收 · ') && /\n<!-- detent-verification:[\w:-]+ -->\s*$/.test(note.body)) ||
-        (note.body.startsWith('### SOP 变更审查\n') && /\n<!-- detent-sop-review:[\w:-]+ -->\s*$/.test(note.body))
+        (note.body.startsWith('### SOP 变更审查\n') && /\n<!-- detent-sop-review:[\w:-]+ -->\s*$/.test(note.body)) ||
+        (note.body.startsWith('### 知识契约变更审查\n') && /\n<!-- detent-skill-review:[\w:-]+ -->\s*$/.test(note.body))
       )
         return;
       message = note.body;

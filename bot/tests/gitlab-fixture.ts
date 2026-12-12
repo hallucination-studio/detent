@@ -13,6 +13,7 @@ export class Fixture {
   labels = new Map<number, string[]>();
   denied = new Set<string>();
   requests: string[] = [];
+  reads = new Map<string, unknown>();
   proposals: {
     sha: string;
     iid: number;
@@ -35,6 +36,7 @@ export class Fixture {
     const json = (val: unknown, status = 200) =>
       Response.json(val, { status, headers: { 'x-next-page': '' } });
     this.requests.push(method + ' ' + path);
+    if (method === 'GET' && this.reads.has(path)) return json(this.reads.get(path));
     const match = (p: RegExp) => p.exec(path);
     let m;
     if (path === '/user') return json({ id: 98 });
@@ -90,7 +92,7 @@ export class Fixture {
             return json({}, 403);
           candidate.state = 'closed';
         }
-        return json(candidate);
+        return json({ ...candidate, project_id: Number(path.split('/')[2]) });
       }
       return json({
         iid: +m[1],

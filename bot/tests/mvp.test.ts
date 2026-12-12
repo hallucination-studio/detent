@@ -286,9 +286,9 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     fixture.closesIssues = [];
     const callback = await runApprovedDev(fixture, dir, origin);
     expect(callback.status).toBe('SUCCEEDED');
-    expect(fixture.notes.get(320)?.some((n) => n.body.includes('实测版本') && n.body.includes(sha))).toBe(
-      true,
-    );
+    const successNote = fixture.notes.get(320)!.find((n) => n.body.startsWith('### 发布验收 · SUCCEEDED'))!;
+    expect(successNote.body).toContain('实测版本 ' + sha);
+    expect(callback.evidence_urls).toContain(url + '/-/issues/320#note_' + successNote.id);
     const signature = createHmac('sha256', 'callback').update(JSON.stringify(callback)).digest('hex');
     expect((await post('/callbacks/verification', callback, { 'x-detent-signature': 'wrong' })).status).toBe(
       403,
@@ -305,7 +305,8 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
     const inboxCount = bot.queue.db.prepare('SELECT count(*) AS count FROM inbox');
     const completedTurns = inboxCount.get();
     for (const receipt of [
-      '### 发布验收 · SUCCEEDED\n\n实测通过\n\n<!-- detent-verification:abc:dev_smoke:SUCCEEDED -->',
+      successNote.body,
+      '### 知识契约变更审查\n\n契约通过\n\n<!-- detent-skill-review:1:40:abcd -->',
       '### SOP 变更审查\n\n回放通过\n\n<!-- detent-sop-review:2:1:aaaa -->',
     ]) {
       await note(320, 98, receipt);
@@ -408,11 +409,58 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
         ),
     ).toBe(true);
     expect(manifestSha256(manifest)).toBe(card.hash);
+
+    const reviewer = (issueIid: number) => signTurn({
+      projectId: 1, issueIid, speakerId: 2, speakerUsername: 'orders-lead',
+      triggerEventId: 'retrospective-' + issueIid, eventKind: 'issue_comment',
+    }, 'turn');
+    const author = reviewer(320);
+    fixture.reads.set('/users/98', { id: 98, username: 'protected-ci', state: 'active', bot: true });
+    const failedJob = url + '/-/jobs/43';
+    fixture.reads.set('/projects/1/jobs/43', {
+      id: 43, name: 'detent_dev_smoke', status: 'failed', web_url: failedJob,
+      pipeline: { id: fixture.pipelines[0].id, project_id: 1, sha },
+    });
+    const failedNote = fixture.note(320, 98, [
+      '### 发布验收 · FAILED', '实测版本 ' + sha,
+      `[受保护作业](${failedJob}) · [来源工单](${url}/-/issues/320)`,
+      `<!-- detent-verification:${card.hash.slice(0, 24)}:dev_smoke:FAILED -->`,
+    ].join('\n\n'));
+    const problem = {
+      service: 'orders', env: 'dev', task_type: 'diagnosis', conclusion: '探针超时', applicability: '预热期间',
+      evidence_urls: [url + '/-/issues/320#note_' + failedNote.id], verification_level: 'incident',
+    };
+    const copied = fixture.note(320, 1, failedNote.body);
+    await expect(call(author, 'record_lesson', {
+      ...problem, evidence_urls: [url + '/-/issues/320#note_' + copied.id],
+    })).rejects.toThrow('unverifiable evidence');
+    const incident = await call(author, 'record_lesson', problem);
+    const recovery = [url + '/-/issues/320#note_' + successNote.id];
+    const postmortem = await call(author, 'record_lesson', {
+      ...problem, verification_level: 'postmortem', resolution_evidence_urls: recovery,
+    });
+    const results = await call(author, 'find_lessons', {});
+    expect(results.lessons).toEqual(expect.arrayContaining([
+      expect.objectContaining({ lesson_id: incident.lesson_id, verification_level: 'incident' }),
+      expect.objectContaining({ lesson_id: postmortem.lesson_id, verification_level: 'postmortem', resolution_evidence_urls: recovery }),
+    ]));
+    const target = 'skills/release/SKILL.md';
+    const proposer = reviewer(324);
+    const { skill_sources: [source] } = await call(proposer, 'read_issue_context', { skill_paths: [target] });
+    const change = await call(proposer, 'propose_skill_change', {
+      title: '预热约束', rationale: '探针须覆盖预热期', target_path: target,
+      base_content_sha256: source.content_sha256, content: source.content_utf8 + '\n探针覆盖预热期。\n',
+      cited_lesson_ids: [postmortem.lesson_id],
+    });
+    expect(change).toMatchObject({ status: 'mr_created', contract_coverage: 'covered' });
+    expect(fixture.notes.get(324)?.some((n) => n.body.startsWith('### 知识契约提案'))).toBe(true);
+    expect(fixture.labels.get(324)).toEqual(['bot::waiting-approval']);
     expect(audit).toEqual(
       expect.arrayContaining([
         expect.objectContaining({ projectId: 1, issueIid: 320, speakerId: 1, tool: 'read_issue_context' }),
         expect.objectContaining({ projectId: 1, issueIid: 321, speakerId: 2, tool: 'propose_release' }),
         expect.objectContaining({ projectId: 1, issueIid: 320, speakerId: 0, tool: 'record_lesson' }),
+        expect.objectContaining({ projectId: 1, issueIid: 324, speakerId: 2, tool: 'propose_skill_change' }),
       ]),
     );
     expect(audit.some((entry) => entry.speakerId === 999 || entry.issueIid === 777)).toBe(false);

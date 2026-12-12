@@ -19,11 +19,12 @@ import {
   type Manifest,
 } from '../../../policy/release.js';
 import { readBaselines, readReleaseFacts } from '../../../policy/gitlab-facts.js';
+import { evaluateSkillProposal, MAX_SKILL_BYTES, sensitiveSkillContent, SKILL_PATH_PATTERN } from '../../../policy/skill-verify.js';
 import type { Binding } from '../auth.js';
-import { ContextReader, contextInput, type FactsReader } from '../context.js';
+import { ContextReader, contextInput, readSkillSource, type FactsReader } from '../context.js';
 import { GitLab, sha256 } from '../gitlab.js';
 import { Lessons, lessonInput, searchInput } from '../lessons.js';
-import { plain, redact, releaseCard, sopCard } from '../issue-ux.js';
+import { plain, redact, releaseCard, skillProposalCard, sopCard } from '../issue-ux.js';
 
 const release = releaseRequest
   .omit({ projectId: true, issueIid: true, speakerId: true })
@@ -47,6 +48,20 @@ const sopChange = z.object({
   cited_evidence_urls: z.array(z.url()).max(10).default([])
     .describe('Optional GitLab evidence from this project (pipeline, completed job, commit, current-issue bot or verification comment) or a completed Detent job.'),
 });
+const skillChange = z.object({
+  target_path: z.string().regex(SKILL_PATH_PATTERN),
+  base_content_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable()
+    .describe('Published skill content SHA-256, or null for a new file.'),
+  content: z.string().min(1).refine((s) => Buffer.byteLength(s, 'utf8') <= MAX_SKILL_BYTES,
+    'skill content exceeds 32768 bytes'),
+  title: z.string().trim().min(1).max(120),
+  rationale: z.string().trim().min(1).max(4000),
+  cited_lesson_ids: z.array(z.string().trim().min(1).max(120)).max(10).default([]),
+  cited_evidence_urls: z.array(z.url()).max(10).default([]),
+  dry_run: z.boolean().default(false).describe('Read-only validation with contract coverage and line diff.'),
+}).refine((input) => input.cited_lesson_ids.length + input.cited_evidence_urls.length >= 1,
+  'at least one cited lesson or evidence URL is required');
+
 type ActiveCard = {
   project: number;
   issue: number;
@@ -64,6 +79,7 @@ const names = [
   'propose_release',
   'record_lesson',
   'propose_sop_change',
+  'propose_skill_change',
 ] as const;
 type Name = (typeof names)[number];
 export type ToolAudit = Pick<Binding, 'projectId' | 'issueIid' | 'speakerId' | 'eventKind'> & { tool: Name };
@@ -434,8 +450,56 @@ export class DeliveryTools {
       preflight,
     };
   }
+  private async proposeSkill(actor: Binding, input: z.infer<typeof skillChange>) {
+    const system = actor.speakerId === 0 && actor.eventKind === 'verification_result';
+    if (!system && !(actor.speakerId > 0 && actor.eventKind === 'issue_comment'))
+      throw Error('human or verification turn required');
+    const policy = loadPolicy(this.root);
+    const project = await this.gl.project(actor.projectId);
+    if (!servicesForProject(policy, { projectId: actor.projectId, pathWithNamespace: project.path_with_namespace }).length)
+      throw Error('service_project_denied');
+    if (system) {
+      const attested = this.lessons.verificationEvidence(actor);
+      if (input.cited_evidence_urls.some((url) => !attested.includes(url)))
+        throw Error('evidence not attested for execution');
+    }
+    const citations = await Promise.all(input.cited_lesson_ids.map((id) => this.lessons.citation(actor, id)));
+    for (const url of input.cited_evidence_urls) await this.gl.evidence(actor, url, undefined, this.repo);
+
+    const { target_path, content, base_content_sha256 } = input;
+    const source = readSkillSource(this.root, target_path);
+    const actual = source?.content_sha256 ?? null;
+    if (base_content_sha256 !== actual)
+      return { status: 'base_changed' as const, target_path, expected_base_sha256: base_content_sha256, actual_base_sha256: actual };
+    const content_sha256 = sha256(content);
+    if (actual === content_sha256)
+      return { status: 'rejected' as const, reason: 'no_changes', message: 'proposed content matches current baseline' };
+    if ([content, input.title, input.rationale].some(sensitiveSkillContent))
+      return { status: 'rejected' as const, reason: 'anti_script_or_secret', message: 'anti-script or secret check failed' };
+
+    const preflight = evaluateSkillProposal(this.root, target_path, content, source?.content_utf8 ?? null);
+    if (!preflight.ok) return { status: 'rejected' as const, ...preflight };
+    const result = { target_path, content_sha256, contract_coverage: preflight.contract_coverage, preflight };
+    if (input.dry_run) return { status: 'validated' as const, base_content_sha256, ...result };
+
+    const issue = await this.gl.issue(actor);
+    const { mr, pipelineUrl } = await this.gl.skillCandidate(
+      this.repo, issue.web_url, target_path, content, input.title + '\n\n' + input.rationale,
+    );
+    const note = await this.gl.putNote(
+      actor, 'skill:' + sha256(target_path + '\n' + content), skillProposalCard(input, preflight, citations, mr.url),
+    );
+    await this.gl.state(actor, 'bot::waiting-approval');
+    return {
+      status: mr.existed ? 'already_exists' : 'mr_created',
+      skill_mr_url: mr.url, pipeline_url: pipelineUrl, issue_comment_url: issue.web_url + '#note_' + note,
+      ...result,
+    };
+  }
+
   async call(actor: Binding, name: Name, args: unknown, options?: { readVerified?: boolean }) {
-    const write = name === 'propose_release' || name === 'propose_sop_change';
+    const write = name === 'propose_release' || name === 'propose_sop_change' ||
+      ((name === 'record_lesson' || name === 'propose_skill_change') && actor.speakerId > 0);
     if ((write || !options?.readVerified) && !(await this.gl.actorPermitted(actor, write)))
       throw Error('access_denied');
     return this.serial(actor, async () => {
@@ -443,23 +507,20 @@ export class DeliveryTools {
       if (name === 'find_lessons') return this.lessons.find(actor, searchInput.parse(args));
       if (name === 'propose_release') return this.propose(actor, release.parse(args));
       if (name === 'propose_sop_change') return this.change(actor, sopChange.parse(args));
-      const job = this.db
-        .prepare("SELECT payload FROM inbox WHERE issue_key=? AND event_id=? AND phase='running'")
-        .get(actor.projectId + ':' + actor.issueIid, actor.triggerEventId);
-      if (!job) throw Error('verification callback required');
-      const event = JSON.parse(String(job.payload)).event;
-      return this.lessons.record(actor, lessonInput.parse(args), z.array(z.url()).parse(event.evidence_urls));
+      if (name === 'propose_skill_change') return this.proposeSkill(actor, skillChange.parse(args));
+      return this.lessons.record(actor, lessonInput.parse(args));
     });
   }
   mcp(actor: Binding, audit: (entry: ToolAudit) => void, options?: { readVerified?: boolean }) {
     const server = new McpServer({ name: 'delivery', version: '1.0.0' });
-    const schemas = [contextInput, searchInput, release, lessonInput, sopChange] as const;
+    const schemas = [contextInput, searchInput, release, lessonInput, sopChange, skillChange] as const;
     const descriptions = [
-      'Current issue, linked work, protected release evidence and declarative policy/SOP rules.',
+      'Current issue, linked work, protected release evidence, declarative policy/SOP rules and read-only raw skill sources with SHA-256 baselines.',
       'Browse active verified lessons visible to this speaker.',
       'Freeze a release proposal backed by protected GitLab evidence.',
-      'Settle a verification_result turn into an evidence-backed Issue retrospective card and indexed lesson.',
+      'Evidence-backed execution, incident or postmortem lesson with an indexed Issue retrospective card.',
       'Propose a constitutional declarative SOP change for owner review.',
+      'Evidence-backed declarative skill change against a published baseline, with contract checks and mandatory human review.',
     ];
     names.forEach((name, i) =>
       server.registerTool(

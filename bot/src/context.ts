@@ -1,5 +1,6 @@
-import { lstatSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { join, sep } from 'node:path';
+import { MAX_SKILL_BYTES, sensitiveSkillContent, SKILL_PATH_PATTERN } from '../../policy/skill-verify.js';
 import { readCommitEvidence } from '../../policy/gitlab-facts.js';
 import { gitlabFreezeActive } from '../../policy/freeze.js';
 import { z } from 'zod';
@@ -36,6 +37,8 @@ export const contextInput = z.object({
   include_rules: z.boolean().default(false),
   rule_paths: z.array(z.string().min(1).max(180)).max(32).optional()
     .describe('Optional subset of available_rule_paths to read; include_rules=true returns all allowlisted rules.'),
+  skill_paths: z.array(z.string().min(1).max(180)).max(8).optional()
+    .describe('Optional subset of available_skill_paths to read raw UTF-8 content and SHA-256 baseline.'),
   include_linked_mrs: z.boolean().default(true),
   include_recent_releases: z.int().min(0).max(10).default(5),
 });
@@ -62,10 +65,47 @@ function rulePaths(root: string) {
   return paths.sort();
 }
 
+function skillPaths(root: string) {
+  const base = realpathSync(root);
+  const paths: string[] = [];
+  function visit(path: string) {
+    const full = join(base, path);
+    const stat = lstatSync(full, { throwIfNoEntry: false });
+    if (!stat || stat.isSymbolicLink() || !realpathSync(full).startsWith(base + sep)) return;
+    if (stat.isDirectory()) {
+      for (const name of readdirSync(full)) visit(path + '/' + name);
+    } else if (stat.isFile() && SKILL_PATH_PATTERN.test(path)) paths.push(path);
+  }
+  visit('skills');
+  return paths.sort();
+}
+
+// A missing component denotes a new file. An unsafe component never does.
+export function readSkillSource(root: string, path: string) {
+  if (!SKILL_PATH_PATTERN.test(path)) throw Error('unknown_skill_path');
+  const base = realpathSync(root);
+  let full = base;
+  const parts = path.split('/');
+  for (const [i, part] of parts.entries()) {
+    full = join(full, part);
+    const entry = lstatSync(full, { throwIfNoEntry: false });
+    if (!entry) return null;
+    if (!(i === parts.length - 1 ? entry.isFile() : entry.isDirectory()) ||
+        !realpathSync(full).startsWith(base + sep)) throw Error('unknown_skill_path');
+    if (entry.isFile() && entry.size > MAX_SKILL_BYTES) throw Error('skill_file_too_large');
+  }
+  const bytes = readFileSync(full);
+  if (bytes.length > MAX_SKILL_BYTES) throw Error('skill_file_too_large');
+  const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+  if (sensitiveSkillContent(raw)) throw Error('sensitive_skill_content');
+  return { path, content_sha256: sha256(raw), content_utf8: raw };
+}
+
 function summarizeNoteBody(raw: string, isBotNote: boolean) {
   const body = raw.replace(/\r?\n\r?\n<!-- detent[:\w-]+ -->\s*$/, '');
   if (!isBotNote && !raw.includes('<!-- detent-')) return body;
   return body
+    .replace(/<details><summary>知识契约 Diff<\/summary>[\s\S]*?<\/details>/g, '[知识契约 Diff 已折叠]')
     .replace(/<details><summary>冻结清单 JSON<\/summary>[\s\S]*?<\/details>/g, '[冻结清单 JSON 已折叠]')
     .replace(/<details><summary>Policy parameters<\/summary>[\s\S]*?<\/details>/g, '[SOP 参数 JSON 已折叠]')
     .replace(/```mermaid[\s\S]*?```/g, '[Mermaid 流程图已折叠]');
@@ -124,6 +164,13 @@ export class ContextReader {
     const service = binding?.service;
     const prodEnv = binding && prodTargetForService(binding.contract);
     const available_rule_paths = rulePaths(this.root);
+    const available_skill_paths = skillPaths(this.root);
+    const skill_sources = [...new Set(settings.skill_paths)].map((path) => {
+      if (!available_skill_paths.includes(path)) throw Error('unknown_skill_path');
+      const source = readSkillSource(this.root, path);
+      if (!source) throw Error('unknown_skill_path');
+      return source;
+    });
     for (const path of settings.rule_paths ?? []) {
       if (!available_rule_paths.includes(path)) throw Error('unknown_rule_path');
     }
@@ -239,6 +286,7 @@ export class ContextReader {
       ...(selectedPaths && {
         rules: Object.fromEntries(selectedPaths.map((path) => [path, readProtected(this.root, path)])),
       }),
+      ...(skill_sources.length && { skill_sources }),
       linked_items: linked,
       release_candidate: null as ReleaseCandidate | null,
       pre_env_evidence: [] as Evidence[],
@@ -246,6 +294,7 @@ export class ContextReader {
         service: service ?? null,
         available_services,
         available_rule_paths,
+        available_skill_paths,
         ...(binding ? {
           policy_context: {
             ...binding.contract,

@@ -8,7 +8,7 @@ import type {
 } from 'oxc-parser';
 import { isNode, parseAllDocuments, parseDocument, type Document } from 'yaml';
 import { z } from 'zod';
-import { verifySkill } from '../policy/mr-gate.js';
+import { verifySkill } from '../policy/skill-verify.js';
 import { labels } from '../bot/src/issue-ux.js';
 
 function location(file: string, source: string, offset: number) {
@@ -411,11 +411,11 @@ const forbiddenSamples = [
 export function checkSkillGatePrecision(verify: (content: string) => void): string[] {
   const issues = [];
   try { verify(skillHeader + declarativeSkill); } catch {
-    issues.push('policy/mr-gate.ts verifySkill over-hardened: rejected valid declarative numbered constraints or YAML block');
+    issues.push('policy/skill-verify.ts verifySkill over-hardened: rejected valid declarative numbered constraints or YAML block');
   }
   for (const sample of forbiddenSamples) {
     try { verify(skillHeader + sample); } catch { continue; }
-    issues.push('policy/mr-gate.ts verifySkill missed anti-script/secret sample: ' + sample);
+    issues.push('policy/skill-verify.ts verifySkill missed anti-script/secret sample: ' + sample);
   }
   return issues;
 }

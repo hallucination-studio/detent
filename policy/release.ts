@@ -82,6 +82,7 @@ const approvers = z.strictObject({
   skills: z.strictObject({
     allowed: z.literal('skills/**/*.md'),
     low_risk_requires_regression: z.literal(true),
+    require_human_review: z.literal(true).optional(),
   }),
 }).refine((a) => !!(a.environments.prod?.length || a.tiers?.prod?.length), 'missing production roles');
 export function loadPolicy(root = process.cwd()) {

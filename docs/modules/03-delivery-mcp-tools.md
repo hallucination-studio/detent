@@ -1,6 +1,6 @@
 # 03 · 交付与进化 MCP 工具集
 
-本模块定义 `bot/` 向 DSH 暴露的五个高内聚 MCP 工具。设计遵循三项铁律：**权限与身份由服务端绑定令牌裁决**、**工具只提供事实锚定与受控边界，不在描述里编写操作剧本**、以及**绝不把细粒度状态机步进暴露成碎片化工具**（保持工具面克制，防止状态机膨胀）。
+本模块定义 `bot/` 向 DSH 暴露的六个高内聚 MCP 工具。设计遵循三项铁律：**权限与身份由服务端绑定令牌裁决**、**工具只提供事实锚定与受控边界，不在描述里编写操作剧本**、以及**绝不把细粒度状态机步进暴露成碎片化工具**（保持工具面克制，防止状态机膨胀）。
 
 ---
 
@@ -18,7 +18,7 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
 
 ---
 
-## 二、五个高内聚工具契约
+## 二、六个高内聚工具契约
 
 ### 1. `read_issue_context` 读取工单、实证与发布规则
 
@@ -29,16 +29,19 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
 | `service` | 仅在当前项目有唯一获准服务时自动绑定。零个或多个且省略时 `service`、`sop_path` 为 `null`。显式指定未知服务返回 `unknown_service`，项目未获授权返回 `service_project_denied`。 |
 | `rule_paths` | 最多 32 个白名单路径，每个 1–180 字符。逐项核验，去重后选读。任一路径越界即返回 `unknown_rule_path`。 |
 | `include_rules` | 默认 `false`。为 `true` 时返回全部白名单 YAML，仍校验显式 `rule_paths`。 |
+| `skill_paths` | 最多 8 个路径，每个 1–180 字符。只接受 `available_skill_paths` 中的路径，去重后按请求顺序返回。越界返回 `unknown_skill_path`。 |
 | `include_linked_mrs` | 默认 `true`。解析显式 Issue、MR 引用与关联 MR，跨项目读取须通过发言人权限核验。 |
 | `include_recent_releases` | `recent_releases` 返回的近期部署数量，默认 5，范围 0–10。 |
 
-`service_context` 始终包含 `service`、排序后的 `available_services` 与 `available_rule_paths`、`protected_default_head`、`sop_path`、`current_prod_sha` 和 `freeze`。未登记项目返回 `available_services: []`，可按读权检索经验。绑定后 `policy_context` 包含服务契约，`policy_context.approvers` 包含 `environments`、`roles` 和已配置的 `tiers`。`sop_path` 按契约指定路径、同名服务文件、标准蓝图解析，`sop` 包含所选服务身份。`current_prod_sha` 优先取生产层级的 `prod`，否则取按名称排序的首个生产目标。冻结窗约束发布准入，机械回滚由指标越线触发。
+`service_context` 始终包含 `service`、排序后的 `available_services`、`available_rule_paths` 与 `available_skill_paths`、`protected_default_head`、`sop_path`、`current_prod_sha` 和 `freeze`。未登记项目返回 `available_services: []`，可按读权检索经验。绑定后 `policy_context` 包含服务契约，`policy_context.approvers` 包含 `environments`、`roles` 和已配置的 `tiers`。`sop_path` 按契约指定路径、同名服务文件、标准蓝图解析，`sop` 包含所选服务身份。`current_prod_sha` 优先取生产层级的 `prod`，否则取按名称排序的首个生产目标。冻结窗约束发布准入，机械回滚由指标越线触发。
 
 选读或全量读取时，顶层 `rules` 按路径返回声明式 YAML 原文，范围为宪法条款、环境策略、审批角色、积木清册和 `sop/blueprints/`、`sop/services/` 下的直接 SOP 文件。标准蓝图注释说明继承合并，积木清册注释说明环境绑定与阈值单位。
 
+仅当 `skill_paths` 非空时，顶层 `skill_sources` 返回各文件的 `path`、`content_utf8` 和 `content_sha256`。白名单递归覆盖发布根内 `skills/**/*.md` 普通文件，逐级排除符号链接。原文保留 YAML 前言与换行。超过 32 KiB 返回 `skill_file_too_large`，UTF-8 解码失败即拒绝，原文或 JSON 序列化触发脱敏时返回 `sensitive_skill_content`。
+
 | 事实视图 | 返回内容 |
 | --- | --- |
-| 工单历史 | `issue.timeline` 过滤系统评论和本轮受理占位后，按时间正序列出最近 20 条评论。每条含 `id`、`author_role`（`human` 或 `bot`）、`author_id`、`url`、`body`，可选 `created_at` 和 `author_username`。历史卡片折叠清单、参数 JSON 和 Mermaid，保留摘要、确认指令、回放结论和实证链接。 |
+| 工单历史 | `issue.timeline` 过滤系统评论和本轮受理占位后，按时间正序列出最近 20 条评论。每条含 `id`、`author_role`（`human` 或 `bot`）、`author_id`、`url`、`body`，可选 `created_at` 和 `author_username`。历史卡片折叠清单、参数 JSON、Mermaid 和知识契约 Diff，保留摘要、确认指令、回放结论和实证链接。 |
 | 当前确认卡 | `active_proposal` 来自原单有效的冻结清单，含 `manifest_sha256`、评论 ID 与链接、已确认的流水线 ID、服务、目标名、`target_tier`、提交、制品、`expected_prod_base_sha`、`target_baseline_sha`、`rollback_sha`、有效期、风险、审批和放量。无有效卡时为 `null`。 |
 | 当前发布候选 | `release_candidate` 仅复用本项目关联 MR 中与 `protected_default_head` 完全相同的已核实构建，含 `git_sha`、`image_digest`、`build_url`、`staging_url` 和可引用的链接数组 `accepted_pre_env_evidence`。顶层 `pre_env_evidence` 收录该提交的有效前置实证，`staging_url` 指向首个有效预生产作业。无匹配构建时分别为 `null` 和 `[]`。 |
 
@@ -54,7 +57,7 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
 
 返回 `{ lessons, next_cursor }`。仅当还有授权记录时，`next_cursor` 指向本页最后一条返回记录的位置，可作为下页 `cursor`。末页为 `null`，格式错误返回 `invalid_cursor`。
 
-每项包含 `lesson_id`、`source_issue_url`、`issue_comment_url`、`updated_at`、`service`、`env`、`task_type`、`conclusion`、`applicability` 和 `evidence_urls`。
+每项包含 `lesson_id`、`source_issue_url`、`issue_comment_url`、`updated_at`、`service`、`env`、`task_type`、`conclusion`、`applicability`、`verification_level` 和 `evidence_urls`。验收经验默认标为 `execution`，完整复盘另含 `resolution_evidence_urls`。
 
 ### 3. `propose_release` —— 事实锚定、爆炸半径扫描与双栏确认卡冻结
 
@@ -83,29 +86,21 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
 - **结构化输出**：
   - `manifest_sha256`、`expected_prod_base_sha`、`evidence_expires_at`、`risk_tier`、`escalation_flags[]`、`proposal_comment_url`、`required_approvers_summary`、`approval_action_hint`、`status: 'created' | 'already_exists'`。
 
-### 4. `record_lesson` —— 证据驱动的经验沉淀与受限 Skill 提案
+### 4. `record_lesson` 多来源经验复盘
 
-在业务验收或灰度熔断结果回写后，将可复用结论沉淀为结构化 Lesson，并在出现跨工单共性规律时向 `skills/**` 发起关联原单的候选 MR。
+必填字段为 `service`、`env`、`task_type`、`conclusion`、`applicability` 和 1–15 条 `evidence_urls`。可选 `sop_improvement_hint` 作为待确认的建议展示。`verification_level` 决定授权和证据契约。
 
-- **输入参数**：
-  - `execution_id: string`（本次验收/熔断回执对应的唯一执行标识）
-  - `service: string`
-  - `env: string`
-  - `task_type: string`
-  - `conclusion: string`（精炼、可复用的客观结论）
-  - `applicability: string`（生效前提与适用边界）
-  - `evidence_urls: string[]`（必填，至少 1 条真实外部证据 URL）
-  - `supersedes_lesson_id?: string`（可选，标记本次新经验取代的过期旧经验）
-  - `skill_proposal?: { target_path: string; title: string; rationale: string; content: string }`
-  - `sop_improvement_hint?: string`（可选，当多次实证指向流程机械缺口时，仅在复盘卡呈现实证建议，绝不直接修改 SOP）
-- **服务端执行逻辑**：
-  1. **执行与实证绑定**。仅接受 `speakerId=0` 的 `verification_result`，事件 ID 须为 `execution:<execution_id>`。证据链接须在本次执行的签名回执中，至少一条通过 GitLab 回查，仅保留核实的链接。允许业务仓实证与 Detent 经验仓已结束的作业链接。
-  2. **按执行幂等**。以 `(projectId, issueIid, execution_id)` 去重，重复验收返回 `already_recorded`。
-  3. **双写与替代**。原 Issue 复盘卡发布成功后记录 `note_url`。`supersedes_lesson_id` 须指向同项目、服务、环境和任务类型下已发布的有效经验，回写成功后旧经验转为 `superseded`。
-  4. **受限 `skills/**` 候选 MR**：当包含 `skill_proposal` 时，服务端强制校验 `target_path` 规范化后严格落在 `skills/**/*.md` 白名单内（拒绝 `..`、`constitution/`、`policy/`、`sop/`、`.gitlab-ci.yml`、`dsh/`、`bot/` 等一切越界路径），使用低权仅提 MR 身份创建关联原 Issue URL 的 MR，**绝不执行合入**。
-- **结构化输出**：
-  - `lesson_id`、`issue_comment_url`、`skill_mr_url?`、`status: 'recorded' | 'already_recorded'`。
-  - 知识候选 MR 创建后若受保护门禁流水线启动失败，工具错误包含已创建的 MR URL 和脱敏后的失败原因。
+| 来源 | 允许的回合 | 核验条件 |
+| --- | --- | --- |
+| `execution`（默认） | 系统 `verification_result` | 必填 `execution_id` 与触发事件匹配。所有链接均来自本次签名回执，至少一条通过 GitLab 回查，保留已核实链接。 |
+| `incident` | 正在处理的系统 `pipeline_event` 或 Developer 及以上用户的 `issue_comment` | 所有链接均为本单失败或取消的作业、流水线，或本单异常验收评论。 |
+| `postmortem` | Developer 及以上用户的 `issue_comment` | 满足全部故障证据条件，另有 1–15 条 `resolution_evidence_urls`，每条均为本单已核实的恢复实证。该字段仅适用于完整复盘。 |
+
+业务项目以本单及引用工单的关联 MR、显式引用或关闭本单的 MR、发布清单 SHA 和本轮 MR 流水线核实归属。交付作业以本单历次发布父流水线、同仓桥接子流水线和当前交付事件核实归属。服务端回查 GitLab 的原始链接和状态。验收评论须来自本单，具有发布验收标题与末尾 `detent-verification` 标记。故障状态包括 `FAILED`、`ROLLED_BACK`、`BLOCKED`、`CANCELED`、`PENDING_RECONCILE`。恢复证据包括 `SUCCEEDED` 评论、成功的作业或流水线、已合入修复 MR 或提交。修复合入 SHA 和提交均须经合并基点验证在受保护默认分支可达。故障与恢复任一证据核验失败即拒绝。
+
+经验按项目、工单和执行锚点幂等。故障与完整复盘的锚点由服务端从去重排序的故障证据生成。`supersedes_lesson_id` 仅可引用同项目、服务、环境和任务类型的已发布有效经验，修订锚点包含旧经验 ID 摘要。原单回写成功后旧记录转为 `superseded`。
+
+返回 `lesson_id`、`issue_comment_url`、可选 `skill_mr_url` 和 `recorded` 或 `already_recorded`。可选 `skill_proposal` 包含 `target_path`、`title`、`rationale`、`content`。候选创建或门禁启动失败时，已发布的复盘仍可检索。错误包含脱敏原因和已创建的 MR 链接。重试复用候选并原地补充复盘卡，成功回执随经验保存。
 
 ### 5. `propose_sop_change` —— 受控声明式 SOP 演进提案
 
@@ -128,3 +123,18 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
   - L0 通过后，结果含 `effective_rollout`（`mode`、`scope`）及 `preflight`。其中 `l0_ok: true`，`shadow_replay` 含历史通过数 `passed`、总数 `total`、逐项 `boundary_checks` 和综合结论 `all_passed`。
   - 试跑成功返回 `validated`，回放失败返回 `rejected` 和 `shadow_replay_failed`。正式提案回放失败报错，成功返回 `mr_created` 或 `already_exists`、`sop_mr_url`、`issue_comment_url` 和可用的 `pipeline_url`。
   - SOP 候选 MR 创建后若受保护门禁流水线启动失败，工具错误包含已创建的 MR URL 和脱敏后的失败原因。
+
+### 6. `propose_skill_change` 知识契约提案
+
+来源项目至少绑定一个获准服务。真实用户须在 `issue_comment` 回合拥有 Developer 或更高权限。系统仅接受运行中的 `verification_result` 回合。
+
+| 字段 | 契约 |
+| --- | --- |
+| `target_path`、`base_content_sha256` | 目标限 `skills/**/*.md`，既有文件绑定发布版原文的 64 位小写十六进制摘要，新文件绑定 `null`。 |
+| `content`、`title`、`rationale` | 完整 UTF-8 Markdown 最多 32 KiB。标题和理由去除首尾空白后分别为 1–120、1–4,000 字符。 |
+| `cited_lesson_ids`、`cited_evidence_urls` | 各最多 10 条，合计至少一条。经验须有效且可读，实证逐项回查 GitLab。系统限本项目经验和本轮回执实证。 |
+| `dry_run` | 默认 `false`，试跑与正式提案共用授权、实证、基线和契约校验。 |
+
+基线漂移返回 `base_changed` 和预期、实际摘要。相同内容、文档违规、敏感内容或冻结契约缺失返回 `rejected`。试跑成功返回 `validated`。上述结果均保持 GitLab 原状。`preflight` 提供契约计数、回归或缺失项、行级 Diff 和删改的正文条款。`covered` 要求全部冻结条件通过，`new_unfrozen` 允许直接进入人工重点审核。
+
+正式提案按原单、路径和内容复用候选，打开的 MR 触发受保护门禁。原单的知识契约提案卡关联引用、Diff 与候选，标签为 `bot::waiting-approval`。返回 `mr_created` 或 `already_exists`，包括 `skill_mr_url`、可用的 `pipeline_url`、`issue_comment_url`、`target_path`、`content_sha256`、`contract_coverage` 和 `preflight`。合入须通过独立门禁和人工审核。

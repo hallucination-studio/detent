@@ -12,7 +12,10 @@ import { issueRunner } from '../src/runner.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
 const patch = fileURLToPath(new URL('../../dsh/ops.patch.yml', import.meta.url));
-const deliveryTool = 'mcp__delivery__read_issue_context';
+const deliveryTools = [
+  'read_issue_context', 'find_lessons', 'propose_release', 'record_lesson', 'propose_sop_change', 'propose_skill_change',
+];
+const deliveryNames = deliveryTools.map((name) => 'mcp__delivery__' + name);
 const allowed = new Set([
   'skill',
   'subagent',
@@ -21,7 +24,7 @@ const allowed = new Set([
   'wait_agent',
   'list_agents',
   'todo_write',
-  deliveryTool,
+  ...deliveryNames,
 ]);
 
 it('preserves the root analysis across a subagent-settled splice without exposing tool steps or thinking', () => {
@@ -102,13 +105,9 @@ describe('production DSH profile', () => {
                 serverInfo: { name: 'delivery', version: '1' },
               }
             : {
-                tools: [
-                  {
-                    name: 'read_issue_context',
-                    description: 'Issue facts',
-                    inputSchema: { type: 'object', properties: {} },
-                  },
-                ],
+                tools: deliveryTools.map((name) => ({
+                  name, description: name, inputSchema: { type: 'object', properties: {} },
+                })),
               };
         response
           .writeHead(200, { 'Content-Type': 'application/json' })
@@ -346,7 +345,7 @@ describe('production DSH profile', () => {
     const forbidden =
       /^(schedule_.*|bash|pwsh|read|glob|grep|write|edit|apply_patch|workflow|web_fetch|web_search|ask_user_question|.*mcp_resource.*|.*plugin.*|.*office.*|document_.*)$/;
     for (const names of modelRequests) {
-      expect(names).toEqual(expect.arrayContaining(['skill', 'subagent', 'todo_write', deliveryTool]));
+      expect(names).toEqual(expect.arrayContaining(['skill', 'subagent', 'todo_write', ...deliveryNames]));
       expect(names.filter((name) => forbidden.test(name))).toEqual([]);
     }
   });

@@ -13,16 +13,20 @@
 1. **原版 DSH 零源码改动 & 零自研编排引擎**：模型调用、Agent Loop、上下文压缩、子代理委派与会话持久化直接使用原版 `@deepseek-ai/dsh-sdk-client`（经只读 `dsh/ops.patch.yml` 收口模型可用工具）；持续交付 DAG 编排、手动审批门禁、冻结窗与串行锁直接使用 GitLab 原生动态子流水线与受保护环境，绝不二次封装私有 Agent 引擎或自研工作流编排平台。
 2. **凭据物理隔离与宪政防幻觉护栏**：`bot/` 与 DSH Worker 永不持有生产执行凭据；`constitution/`、`policy/blocks/` 与根 `.gitlab-ci.yml` 仅由人在受保护默认分支维护，且是唯一持有生产部署凭据的平面。跨入生产必须经过实证链核验、爆炸半径自动升档、CAS 基线防漂移、独立批准与 `manifest_sha256` 双重验签及灰度指标越线秒级机械回滚。
 3. **身份由服务端令牌绑定**：MCP 服务端仅信任入口签发的短期 `BOT_TURN_TOKEN`，绝不信任模型入参中的用户名、角色或免审声明；权限与策略校验异常一律 fail-closed。
-4. **GitLab Issue 所见即所得**：所有进度状态、双栏防幻觉发布确认卡、SOP 变更审查卡（含流程图 Diff 与回放报告）、实测验收证据与复盘经验均在原 Issue 清晰呈现；顶层互斥状态标签严格封顶 5 个，首屏用业务语言、细节进折叠、输出强制脱敏。
-5. **无证据不入库、双轨路径隔离与状态机防膨胀**：`record_lesson` 强制校验客观证据存在且按 `(projectId, issueIid, executionId)` 幂等；Bot 提起的受控候选 MR 仅允许经对应独立门禁触碰 `skills/**/*.md`（知识契约）与零任意 Shell 的 `sop/**/*.sop.yml`（声明式流程，须过 L0 宪法图校验、历史回放与人审合入），绝不触碰 `constitution/`、`policy/`、`.gitlab-ci.yml`、`dsh/` 或 `bot/`。状态机严格遵循四层防膨胀决策漏斗，`bot/` 保持零业务状态机，`sop/` 保持非图灵完备有限 DAG。
+4. **GitLab Issue 所见即所得**：所有进度状态、双栏防幻觉发布确认卡、知识契约提案和审查卡、SOP 变更审查卡（含流程图 Diff 与回放报告）、实测验收证据与复盘经验均在原 Issue 清晰呈现；顶层互斥状态标签严格封顶 5 个，首屏用业务语言、细节进折叠、输出强制脱敏。
+5. **无证据不入库、双轨路径隔离与状态机防膨胀**：`record_lesson` 按来源核实实证，以项目、工单和服务端核验的执行或故障锚点幂等；Bot 提起的受控候选 MR 仅允许经对应独立门禁触碰 `skills/**/*.md`（知识契约，须过回归门禁与人审合入）与零任意 Shell 的 `sop/**/*.sop.yml`（声明式流程，须过 L0 宪法图校验、历史回放与人审合入），绝不触碰 `constitution/`、`policy/`、`.gitlab-ci.yml`、`dsh/` 或 `bot/`。状态机严格遵循四层防膨胀决策漏斗，`bot/` 保持零业务状态机，`sop/` 保持非图灵完备有限 DAG。
 
 Bot 与 Worker 共用非特权 UID。启动时核验 `BOT_DATA_ROOT` 的配置路径与真实路径均位于 Git 仓库之外。每单目录权限为 `0700`，`agent-instructions` 只加载链接到发布版 `dsh/AGENTS.md` 的 `cwd/AGENTS.md`。关闭 `tool-fs` 和 `tool-fs-search`，隔离共享 SQLite 与其他 Issue 会话。只读 `skill-filesystem` 提供领域技能。
 
-`read_issue_context` 始终在 `service_context` 下列出 `available_services` 和 `available_rule_paths`。`available_services` 仅列出当前项目获准的服务。唯一服务自动绑定，多服务按显式 `service` 选择。未绑定时 `service` 与 `sop_path` 为 `null`，经验检索仍按读权开放。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。继承规则和参数约束见蓝图与积木清册注释。
+`read_issue_context` 始终在 `service_context` 下列出 `available_services`、`available_rule_paths` 和 `available_skill_paths`。`available_services` 仅列出当前项目获准的服务。唯一服务自动绑定，多服务按显式 `service` 选择。未绑定时 `service` 与 `sop_path` 为 `null`，经验检索仍按读权开放。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。非空 `skill_paths` 最多选读 8 个发布版 Markdown 文件，`skill_sources` 保留含前言的 UTF-8 原文和 SHA-256 基线。继承规则和参数约束见蓝图与积木清册注释。
 
-`issue.timeline` 按时间正序呈现最近 20 条带作者和链接的有效评论，过滤本轮受理占位并折叠历史卡片的 JSON 与流程图。`active_proposal` 取自原单当前有效确认卡。`linked_items` 保留各 MR 的实证和 `matches_default_head`，`release_candidate` 与 `pre_env_evidence` 仅复用本项目受保护默认分支头的关联 MR 实证。同次读取按项目和流水线 ID 复用失败诊断。
+`issue.timeline` 按时间正序呈现最近 20 条带作者和链接的有效评论，过滤本轮受理占位并折叠历史卡片的 JSON、流程图与知识契约 Diff。`active_proposal` 取自原单当前有效确认卡。`linked_items` 保留各 MR 的实证和 `matches_default_head`，`release_candidate` 与 `pre_env_evidence` 仅复用本项目受保护默认分支头的关联 MR 实证。同次读取按项目和流水线 ID 复用失败诊断。
 
 `find_lessons` 按游标分页浏览已回写原单的有效经验，可按 `service` 精确筛选。每次调用按发言人对 `source_project` 的实时 GitLab 读权过滤，授权的跨项目经验经脱敏进入当前 Issue 会话。系统回合仅限本项目。
+
+交付 MCP 固定六个工具。`record_lesson` 的 `execution` 绑定签名验收回调，`incident` 接受关联流水线系统事件或 Developer 及以上用户评论，`postmortem` 仅接受此类用户评论。故障和恢复链接逐条核验原单归属，修复 MR 与提交还须在受保护默认分支可达。经验与原单复盘卡独立于可选知识 MR 持久化。
+
+`propose_skill_change` 接受获准项目的 Developer 及以上用户评论或验收系统回合，引用可读经验或可核验实证。系统引用限本项目经验与本轮回执。技能路径逐级排除符号链接，单文件上限 32 KiB，原文或其 JSON 表示触发脱敏即拒读。内容基线漂移、预检拒绝和试跑均保持 GitLab 原状。知识门禁与 Bot 共用 `policy/skill-verify.ts`，逐项核验冻结契约，`new_unfrozen` 进入重点人审。两轨均要求 CE 受保护分支 Maintainer 合入或 EE CODEOWNERS 审批。
 
 空正文的 Issue 打开或重开事件静默受理，同单连续排队的同人评论合为一轮，绑定最后一条事件。每轮合并根会话的纯文本答复，整轮为单个澄清 JSON 时渲染选项卡。只读子代理负责高风险或生产发布与重要 SOP 取舍的反例审查，以及多作业或原因不明的故障诊断，发现仅在结束答复中返回。
 

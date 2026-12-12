@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { requireSop } from '../constitution/verify-sop-dag.js';
 import { loadPolicy, resolveEffectiveSop } from './release.js';
-import { verifySkill } from './mr-gate.js';
+import { verifySkill } from './skill-verify.js';
 import { readProtected } from '../constitution/verify-sop-dag.js';
 
 function publish(root: string, link: string, sha: string) {

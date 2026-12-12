@@ -5,56 +5,19 @@ import { tmpdir } from 'node:os';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { requireSop, readProtected, decodeYaml, verifySop } from '../constitution/verify-sop-dag.js';
+import { requireSop, readProtected, verifySop } from '../constitution/verify-sop-dag.js';
 import { compileSop, renderReplayCounts, renderSopMermaidDiff, runShadowReplay } from './compile-sop.js';
 import { ProtectedGitLab, required } from './gitlab-client.js';
 import { allowedProjectIds, loadPolicy, requireServiceBinding, servicesForProject, sha, sopTargetService } from './release.js';
+import { evaluateSkillProposal, renderSkillReview, SKILL_PATH_PATTERN, verifySkillCorpus } from './skill-verify.js';
+export { verifySkill } from './skill-verify.js';
 
-const allowed = { skills: /^skills\/(?:[\w-]+\/)*[\w-]+\.md$/, sop: /^sop\/(?:[\w-]+\/)*[\w-]+\.sop\.yml$/ };
+const allowed = { skills: SKILL_PATH_PATTERN, sop: /^sop\/(?:[\w-]+\/)*[\w-]+\.sop\.yml$/ };
 type Track = keyof typeof allowed;
 export function verifyTrack(track: Track, paths: string[]) {
   if (!paths.length || !paths.every((p) => allowed[track].test(p)))
     throw Error('candidate changes exceed ' + track + ' path allowlist');
 }
-export function verifySkill(content: string) {
-  const parts = /^---\r?\n([\s\S]+?)\r?\n---\r?\n([\s\S]+)$/.exec(content);
-  if (!parts || Buffer.byteLength(content) > 32768) throw Error('invalid skill document');
-  z.strictObject({
-    name: z.string().regex(/^[a-z0-9-]+$/),
-    description: z.string().trim().min(1).max(500),
-  }).parse(decodeYaml(parts[1]!));
-  const declarative = new Set(['yaml', 'yml', 'json', 'mermaid', 'text']);
-  let fence: { delimiter: string; quoteDepth: number; indent: number } | undefined;
-  for (const line of parts[2].split(/\r?\n/)) {
-    const quotes = /^(?:[ \t]*>[ \t]?)*/.exec(line)![0];
-    const quoteDepth = quotes.split('>').length - 1;
-    const body = line.slice(quotes.length);
-    if (fence) {
-      if (quoteDepth < fence.quoteDepth || (body.trim() && body.search(/\S/) < fence.indent))
-        throw Error('anti-script or secret check failed');
-      const close = /^[ \t]*(`{3,}|~{3,})[ \t]*$/.exec(body);
-      if (quoteDepth === fence.quoteDepth && close?.[1].startsWith(fence.delimiter)) fence = undefined;
-      continue;
-    }
-    const marker = /^([ \t]*(?:(?:[-+*]|\d+[.)])[ \t]+)*)(`{3,}|~{3,})(.*)$/.exec(body);
-    if (!marker) continue;
-    const [, prefix, delimiter, info] = marker;
-    if (!declarative.has(info.trim().toLowerCase())) throw Error('anti-script or secret check failed');
-    fence = { delimiter, quoteDepth, indent: prefix.trim() ? prefix.length : 0 };
-  }
-  if (fence) throw Error('anti-script or secret check failed');
-  const forbidden = [
-    /^\s*(?:第[一二三四五六七八九十\d]+步|步骤\s*\d+|step\s+\d+\b)/im,
-    /(?:先调用|然后调用|再调用|\bcall\s+[a-z_]\w*\s*\()/i,
-    /^\s*\d+[.)、]\s*(?:(?:run|call|invoke|execute|trigger|deploy)\b|调用|执行|运行|触发)/im,
-    /\b(?:curl|wget|sudo|npm\s+exec|kubectl|ssh)\s+/i,
-    /\b(?:glpat-|glrt-|gldt-|sk-)[\w-]+/i,
-    /-----BEGIN [^-]*PRIVATE KEY-----/i,
-    /\b(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+\b/,
-  ];
-  if (forbidden.some((pattern) => pattern.test(content))) throw Error('anti-script or secret check failed');
-}
-
 type Candidate = {
   sha: string;
   target_branch: string;
@@ -207,25 +170,15 @@ async function review(
     const origin = { projectId: originProject.id, pathWithNamespace: originProject.path_with_namespace ?? group };
     if (!allowedProjectIds().includes(origin.projectId) || !servicesForProject(policy, origin).length)
       throw Error('unapproved source project');
-    const frozen = z
-      .record(z.string(), z.array(z.object({ scenario: z.string(), criteria: z.array(z.string()) })))
-      .parse(JSON.parse(readProtected(root, 'policy/fixtures/skill-contracts.json')));
     for (const file of changed) {
       if (!git('ls-tree', head, '--', file).startsWith('100644 blob '))
         throw Error('candidate must contain a regular file');
       const content = git('show', head + ':' + file);
       if (track === 'skills') {
-        verifySkill(content);
-        const before = existsSync(join(root, file)) ? readProtected(root, file) : '';
-        for (const test of frozen[file] ?? []) {
-          for (const criterion of test.criteria) {
-            const pattern = new RegExp(criterion, 'iu');
-            if (!pattern.test(content))
-              throw Error(
-                test.scenario + ': knowledge contract ' + (pattern.test(before) ? 'regressed' : 'missing'),
-              );
-          }
-        }
+        const before = existsSync(join(root, file)) ? readProtected(root, file) : null;
+        const evaluation = evaluateSkillProposal(root, file, content, before);
+        if (!evaluation.ok) throw Error(evaluation.message ?? 'skill validation failed');
+        bodies.push(renderSkillReview(file, evaluation));
         continue;
       }
       mkdirSync(dirname(join(candidateRoot, file)), { recursive: true });
@@ -259,19 +212,7 @@ async function review(
       );
     }
     if (track === 'skills') {
-      // Frozen examples are loaded from this job's protected checkout.
-      const corpus = z
-        .array(z.object({ content: z.string(), accept: z.boolean() }))
-        .parse(JSON.parse(readProtected(root, 'policy/fixtures/skills.json')));
-      for (const test of corpus) {
-        let accepted = true;
-        try {
-          verifySkill(test.content);
-        } catch {
-          accepted = false;
-        }
-        if (accepted !== test.accept) throw Error('skill regression');
-      }
+      verifySkillCorpus(root);
     } else {
       for (const entry of readdirSync(join(candidateRoot, 'sop'), { recursive: true, encoding: 'utf8' })) {
         if (!entry.endsWith('.sop.yml')) continue;
@@ -283,21 +224,21 @@ async function review(
           throw Error('affected SOP failed: ' + path);
         compileSop(path, { root: candidateRoot, service, policy });
       }
-      const reviewer = await humanReview(gl, project, path, mr);
-      const endpoint = '/projects/' + originProject.id + '/issues/' + number + '/notes';
-      const marker = '<!-- detent-sop-review:' + project + ':' + iid + ':' + head + ' -->';
-      const me = await gl.api<{ id: number }>('/user');
-      const notes = await gl.list<{ id: number; body: string; author: { id: number } }>(endpoint);
-      const existing = notes.find((n) => n.author.id === me.id && n.body.endsWith(marker));
-      const body =
-        '### SOP 变更审查\n\n' +
-        bodies.join('\n\n') +
-        '\n\n[候选 MR](' +
-        mr.web_url +
-        ') · ' + reviewer + '\n\n' +
-        marker;
-      await gl.api(existing ? endpoint + '/' + existing.id : endpoint, existing ? 'PUT' : 'POST', { body });
     }
+    const reviewer = await humanReview(gl, project, path, mr);
+    const endpoint = '/projects/' + originProject.id + '/issues/' + number + '/notes';
+    const kind = track === 'skills' ? 'skill' : 'sop';
+    const marker = '<!-- detent-' + kind + '-review:' + project + ':' + iid + ':' + head + ' -->';
+    const me = await gl.api<{ id: number }>('/user');
+    const notes = await gl.list<{ id: number; body: string; author: { id: number } }>(endpoint);
+    const existing = notes.find((n) => n.author.id === me.id && n.body.endsWith(marker));
+    const body = [
+      track === 'skills' ? '### 知识契约变更审查' : '### SOP 变更审查',
+      ...bodies,
+      '[候选 MR](' + mr.web_url + ') · ' + reviewer,
+      marker,
+    ].join('\n\n');
+    await gl.api(existing ? endpoint + '/' + existing.id : endpoint, existing ? 'PUT' : 'POST', { body });
     if ((await gl.api<{ sha: string }>(path)).sha !== head) throw Error('MR head changed');
   } finally {
     rmSync(candidateRoot, { recursive: true, force: true });

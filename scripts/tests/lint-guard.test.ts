@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { stringify } from 'yaml';
-import { verifySkill } from '../../policy/mr-gate.js';
+import { verifySkill } from '../../policy/skill-verify.js';
 import {
   checkDshPatch, checkGitlabCi, checkLabels, checkOcrRules, checkSkillGatePrecision,
   checkTsSource, checkWorkerRulesVisibility, runLintGuard,
@@ -199,12 +199,12 @@ describe('skill gate precision', () => {
   });
   it('reports over-hardening', () => {
     expect(checkSkillGatePrecision(() => { throw Error('reject everything'); })).toEqual([
-      'policy/mr-gate.ts verifySkill over-hardened: rejected valid declarative numbered constraints or YAML block',
+      'policy/skill-verify.ts verifySkill over-hardened: rejected valid declarative numbered constraints or YAML block',
     ]);
   });
   it.each(samples)('names the missed sample %s', (sample) => {
     expect(checkSkillGatePrecision((s) => { if (!s.includes(sample)) sampleGate(s); })).toEqual([
-      'policy/mr-gate.ts verifySkill missed anti-script/secret sample: ' + sample,
+      'policy/skill-verify.ts verifySkill missed anti-script/secret sample: ' + sample,
     ]);
   });
 });

@@ -1,5 +1,8 @@
 import { renderReplayCounts, type ShadowReplayReport } from '../../policy/compile-sop.js';
+import { redact, renderSkillReview } from '../../policy/skill-verify.js';
 import { canonicalJson } from '../../policy/release.js';
+export { redact };
+
 export const labels = [
   'bot::working',
   'bot::waiting-approval',
@@ -16,26 +19,6 @@ export function labelChange(label: Label, current: string[]) {
   };
 }
 
-export function redact(input: string): string {
-  return input
-    .replace(
-      /-----BEGIN [^-\r\n]*PRIVATE KEY-----[\s\S]*?(?:-----END [^-\r\n]*PRIVATE KEY-----|$)/gi,
-      '[redacted]',
-    )
-    .replace(/\b(?:glpat-|glrt-|gldt-|glcbt-|ghp_|github_pat_|sk-)[\w.-]+/gi, '[redacted]')
-    .replace(/\beyJ[\w-]+\.eyJ[\w-]+\.[\w-]+/g, '[redacted]')
-    .replace(/\bBearer\s+[^\s"'<>]+/gi, 'Bearer [redacted]')
-    .replace(
-      /(?<![\w-])(["']?[\w-]*(?:token|password|passwd|secret|api[_-]?key|private[_-]?key)["']?\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s,;<>]+)/gi,
-      '$1[redacted]',
-    )
-    .replace(/(https?:\/\/)[^/\s@]+:[^/\s@]+@/gi, '$1[redacted]@')
-    .replace(
-      /(?<![\w/:])\/(?:Users|home|private|tmp|srv|workspace|builds|var\/folders)\/[^\s<>"'`]+/g,
-      '[host-path]',
-    )
-    .replace(/\b[A-Z]:\\[^\s<>"'`]+/gi, '[host-path]');
-}
 export function plain(text: string): string {
   return redact(text)
     .replaceAll('&', '&amp;')
@@ -105,6 +88,36 @@ export function clarification(question: string, options: string[]) {
   if (options.length < 2 || options.length > 3) throw new Error('expected 2–3 choices');
   return `### 请确认\n\n${plain(question)}\n\n${options.map((o, i) => `${i + 1}. ${plain(o)}`).join('\n')}`;
 }
-export function lessonCard(conclusion: string, scope: string, urls: string[], links: string[]) {
-  return `### 验收复盘\n\n${plain(conclusion)}\n\n适用范围 · ${plain(scope)}\n\n${urls.map((u, i) => `[验收证据 ${i + 1}](${u})`).join(' · ')}\n\n${links.join('\n')}`;
+function evidenceLinks(label: string, urls: string[]) {
+  return urls.map((url, i) => `[${label} ${i + 1}](${url})`).join(' · ');
+}
+
+export function lessonCard(
+  conclusion: string, scope: string, urls: string[], links: string[], level = 'execution', recovery: string[] = [],
+) {
+  return [
+    '### 验收复盘',
+    plain(conclusion),
+    '核验来源 · ' + level + ' · 适用范围 · ' + plain(scope),
+    evidenceLinks(level === 'execution' ? '验收证据' : '故障证据', urls),
+    evidenceLinks('恢复证据', recovery),
+    ...links,
+  ].filter(Boolean).join('\n\n');
+}
+
+export function skillProposalCard(
+  input: { title: string; target_path: string; rationale: string; cited_evidence_urls: string[] },
+  review: Parameters<typeof renderSkillReview>[1],
+  citations: { note: string; conclusion: string }[],
+  mr: string,
+) {
+  return [
+    '### 知识契约提案',
+    '**' + plain(input.title) + '**',
+    plain(input.rationale),
+    ...citations.map((c, i) => `[历史复盘 ${i + 1}](${c.note}) · ${plain(c.conclusion)}`),
+    evidenceLinks('实证', input.cited_evidence_urls),
+    renderSkillReview(input.target_path, review),
+    '[候选 MR](' + mr + ') · 等待人工审核',
+  ].filter(Boolean).join('\n\n');
 }

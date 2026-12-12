@@ -8,6 +8,10 @@ import { gitEnvironment, runProtectedMrGate } from '../mr-gate.js';
 
 describe('protected MR gate', () => {
   let root: string, base: string, head: string, scopedHead: string, file: string;
+  const skillHeads = new Map<number, string>();
+  const skill = 'skills/release/SKILL.md';
+  const skillHeader = '---\nname: release\ndescription: release criteria\n---\n';
+  const covered = skillHeader + 'Protected evidence, rollback, permission and lesson.\n';
   const maintainerOnly = { merge_access_levels: [{ access_level: 40 }], allow_force_push: false };
   let mr: ReturnType<typeof candidate>, branch: object;
   let accessLevel: number, approvalsRequired: number, approvalReads: number, lintCalls: number;
@@ -58,6 +62,8 @@ describe('protected MR gate', () => {
         freeze_windows: [{ cron: '0 20-22 * * *', tz: 'Asia/Shanghai', allow_break_glass: false }],
       }),
     );
+    mkdirSync(join(root, 'skills/release'), { recursive: true });
+    writeFileSync(join(root, skill), covered + 'old <constraint> & risk');
     git('init', '-b', 'main');
     git('config', 'user.name', 'Fixture');
     git('config', 'user.email', 'fixture@example.test');
@@ -83,6 +89,22 @@ describe('protected MR gate', () => {
     scopedHead = git('rev-parse', 'HEAD');
     git('update-ref', 'refs/merge-requests/5/head', scopedHead);
     git('checkout', 'main');
+    for (const [iid, path, body] of [
+      [6, skill, covered + '```text\nnew <constraint>\n```'],
+      [7, 'skills/unfrozen.md', skillHeader + 'Review needed'],
+      [8, skill, covered.replace('rollback', 'fix')],
+      [9, skill, covered + '1. Run command'],
+      [10, skill, covered + 'glpat-sample'],
+      [11, skill, covered + 'password=private'],
+      [12, skill, covered + 'x'.repeat(32768)],
+    ] as const) {
+      writeFileSync(join(root, path), body);
+      git('add', path);
+      const revision = git('commit-tree', git('write-tree'), '-p', base, '-m', 'skill fixture');
+      skillHeads.set(iid, revision);
+      git('update-ref', 'refs/merge-requests/' + iid + '/head', revision);
+      git('restore', '--staged', '--worktree', path);
+    }
     git('remote', 'add', 'origin', root);
   });
 
@@ -149,9 +171,14 @@ describe('protected MR gate', () => {
       if (path === '/projects/team%2Forders') return json({ id: 23 });
       if (path === '/user') return json({ id: 11 });
       if (path === '/projects/23/issues/322/notes') {
-        if (init.method === 'GET') return json([]);
+        if (init.method === 'GET') return json(notes.map((body) => ({ id: 5, author: { id: 11 }, body })));
         expect(init.method).toBe('POST');
         notes.push(JSON.parse(String(init.body)).body);
+        return json({ id: 5 });
+      }
+      if (path === '/projects/23/issues/322/notes/5') {
+        expect(init.method).toBe('PUT');
+        notes[0] = JSON.parse(String(init.body)).body;
         return json({ id: 5 });
       }
       throw Error('unexpected endpoint ' + path);
@@ -161,6 +188,80 @@ describe('protected MR gate', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
+  });
+
+  describe('skills track', () => {
+    function select(iid: number) {
+      mr.sha = skillHeads.get(iid)!;
+      mr.source_branch = 'detent/skills-fixture';
+      mr.web_url = 'https://gitlab.example/policy/-/merge_requests/' + iid;
+      vi.stubEnv('DETENT_HEAD_SHA', mr.sha);
+      vi.stubEnv('DETENT_MR_IID', String(iid));
+      vi.stubEnv('DETENT_PURPOSE', 'skills');
+    }
+
+    it.each(['CE', 'EE'])('posts one pinned %s review with coverage, deleted clauses and an escaped diff', async (edition) => {
+      select(6);
+      if (edition === 'EE') {
+        branch = { code_owner_approval_required: true };
+        approvalsRequired = 1;
+      }
+      await runProtectedMrGate(root);
+      const first = notes[0];
+      await runProtectedMrGate(root);
+      expect(states).toEqual(['running', 'success', 'running', 'success']);
+      expect(notes).toEqual([first]);
+      expect(approvalReads).toBe(edition === 'EE' ? 2 : 0);
+      for (const part of ['### 知识契约变更审查', '更新', skill, '冻结契约回归通过 5/5', 'covered',
+        '删改的既有条款', 'old &lt;constraint&gt; &amp; risk', '<details><summary>知识契约 Diff</summary>',
+        '<pre>--- before', 'new &lt;constraint&gt;', mr.web_url,
+        edition === 'EE' ? '等待 CODEOWNERS 审批' : '等待受保护分支 Maintainer 审批'])
+        expect(first).toContain(part);
+      expect(first.endsWith('<!-- detent-skill-review:14:6:' + mr.sha + ' -->')).toBe(true);
+      expect(first).not.toContain('<constraint>');
+      expect(lintCalls).toBe(0);
+    });
+
+    it('admits a new skill without frozen contracts for explicit Maintainer review', async () => {
+      select(7);
+      await runProtectedMrGate(root);
+      expect(notes[0]).toContain('新增');
+      expect(notes[0]).toContain('无既有冻结契约（new_unfrozen），请人工 Maintainer 重点审核新增约束');
+      expect(states).toEqual(['running', 'success']);
+    });
+
+    it.each([
+      [8, 'knowledge contract regressed'], [9, 'anti-script or secret check failed'],
+      [10, 'anti-script or secret check failed'], [11, 'anti-script or secret check failed'],
+      [12, 'invalid skill document'],
+    ] as const)('blocks unsafe skill MR %i before posting', async (iid, error) => {
+      select(iid);
+      await expect(runProtectedMrGate(root)).rejects.toThrow(error);
+      expect(states).toEqual(['running', 'failed']);
+      expect(notes).toEqual([]);
+    });
+
+    it.each(['Developer merge', 'force push', 'Maintainer bot'])('blocks CE %s', async (risk) => {
+      select(7);
+      if (risk === 'Developer merge') branch = { ...maintainerOnly, merge_access_levels: [{ access_level: 30 }] };
+      if (risk === 'force push') branch = { ...maintainerOnly, allow_force_push: true };
+      if (risk === 'Maintainer bot') {
+        bot = true;
+        accessLevel = 40;
+      }
+      await expect(runProtectedMrGate(root)).rejects.toThrow('protected branch human merge required');
+      expect(states).toEqual(['running', 'failed']);
+      expect(notes).toEqual([]);
+    });
+
+    it('rejects missing owner rules and unrelated source projects', async () => {
+      select(6);
+      branch = { code_owner_approval_required: true };
+      await expect(runProtectedMrGate(root)).rejects.toThrow('CODEOWNERS approval required');
+      mr.description = 'https://gitlab.example/team/other/-/issues/322';
+      await expect(runProtectedMrGate(root)).rejects.toThrow('unapproved source project');
+      expect(notes).toEqual([]);
+    });
   });
 
   it('isolates Git hook repository paths while preserving the parent environment and transport settings', () => {

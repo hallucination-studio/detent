@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { expect, it, vi } from 'vitest';
+import { expect, it, onTestFinished, vi } from 'vitest';
 import { readBaselineSha, readReleaseFacts } from '../../policy/gitlab-facts.js';
 import { loadPolicy } from '../../policy/release.js';
 import { stringify } from 'yaml';
@@ -131,9 +131,20 @@ it.each(['propose_sop_change', 'record_lesson'] as const)(
           'GitLab HTTP 400: {"base":["rejected [redacted]"]}',
       });
       expect(f.proposals.map((proposal) => proposal.web_url)).toEqual([mr]);
-      if (skill) expect(await tools.call(alice, 'find_lessons', {})).toEqual({ lessons: [], next_cursor: null });
+      if (skill) {
+        const found = await tools.call(alice, 'find_lessons', {});
+        expect(found.lessons).toMatchObject([{ verification_level: 'execution', conclusion: 'Verified' }]);
+        expect(f.notes.get(320)?.[0].body).not.toContain(mr);
+      }
       gateUnavailable = false;
       expect(await call()).toMatchObject(skill ? { skill_mr_url: mr } : { sop_mr_url: mr });
+      if (skill) {
+        const gate = vi.spyOn(gl, 'ensureCandidateGate');
+        expect(await call()).toMatchObject({ status: 'already_recorded', skill_mr_url: mr });
+        expect(gate).not.toHaveBeenCalled();
+        expect(f.notes.get(320)).toHaveLength(1);
+        expect(f.notes.get(320)?.[0].body).toContain('[知识契约候选 MR](' + mr + ')');
+      }
     }, blocked);
     const tools = new DeliveryTools(inbox.db, gl, root, 1);
     try {
@@ -406,7 +417,15 @@ it('advertises the optional parameter contracts and carries verified reads throu
     await server.connect(receiver);
     await client.connect(caller);
     const { tools: advertised } = await client.listTools();
+    expect(advertised.map((tool) => tool.name)).toEqual([
+      'read_issue_context', 'find_lessons', 'propose_release', 'record_lesson', 'propose_sop_change', 'propose_skill_change',
+    ]);
     for (const [name, field, type] of [
+      ['read_issue_context', 'skill_paths', 'array'],
+      ['record_lesson', 'verification_level', 'string'],
+      ['record_lesson', 'resolution_evidence_urls', 'array'],
+      ['propose_skill_change', 'cited_lesson_ids', 'array'],
+      ['propose_skill_change', 'dry_run', 'boolean'],
       ['read_issue_context', 'service', 'string'],
       ['read_issue_context', 'rule_paths', 'array'],
       ['find_lessons', 'service', 'string'],
@@ -444,9 +463,13 @@ it('reuses verified reads and checks every direct call and every proposal', asyn
       expect(permitted.mock.calls).toEqual([[alice, false]]);
       permitted.mockClear();
     }
-    await expect(tools.call(alice, 'record_lesson', {})).rejects.toThrow('access_denied');
-    expect(permitted.mock.calls).toEqual([[alice, false]]);
-    for (const name of ['propose_release', 'propose_sop_change'] as const) {
+    const system = { ...alice, speakerId: 0, eventKind: 'verification_result' as const };
+    for (const name of ['record_lesson', 'propose_skill_change'] as const) {
+      permitted.mockClear();
+      await expect(tools.call(system, name, {})).rejects.toThrow('access_denied');
+      expect(permitted.mock.calls).toEqual([[system, false]]);
+    }
+    for (const name of ['propose_release', 'propose_sop_change', 'record_lesson', 'propose_skill_change'] as const) {
       permitted.mockClear();
       await expect(tools.call(alice, name, {}, { readVerified: true })).rejects.toThrow('access_denied');
       await expect(tools.call(alice, name, {})).rejects.toThrow('access_denied');
@@ -797,7 +820,7 @@ it('browses active lessons by project and row, paging only across authorized res
       lesson_id: recent, source_issue_url: url + '/-/issues/320',
       issue_comment_url: expect.stringContaining('/issues/320#note_'), updated_at: expect.any(String),
       service: 'orders', env: 'dev', task_type: 'release', conclusion: 'local-new',
-      applicability: '后续发布', evidence_urls: [url + '/-/jobs/7'],
+      verification_level: 'execution', applicability: '后续发布', evidence_urls: [url + '/-/jobs/7'],
     });
 
     permits.mockClear();
@@ -1108,5 +1131,558 @@ it('surfaces a custom pre-production receipt and restricts cross-project citatio
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+const ci = 'https://gitlab.example/team/detent';
+const unrelated = 'd'.repeat(40);
+const failure = url + '/-/jobs/81';
+const recovered = url + '/-/jobs/82';
+const problem = {
+  verification_level: 'incident' as const, service: 'orders', env: 'dev', task_type: 'diagnosis',
+  conclusion: '探针超时', applicability: '连接池预热期间', evidence_urls: [failure],
+};
+const postmortem = {
+  ...problem, verification_level: 'postmortem' as const, resolution_evidence_urls: [recovered],
+};
+const callback: Binding = { ...alice, speakerId: 0, eventKind: 'verification_result', triggerEventId: 'execution:42' };
+
+function problemFixture(repo = 2, dir = root) {
+  const f = new Fixture();
+  const inbox = new Inbox(':memory:', vi.fn(), vi.fn());
+  onTestFinished(() => inbox.close());
+  const { db } = inbox;
+  const tools = new DeliveryTools(db, f.gl, dir, repo);
+  f.reads.set('/projects/2', { id: 2, web_url: ci, default_branch: 'main', path_with_namespace: 'team/detent' });
+  f.reads.set('/users/98', { id: 98, state: 'active', bot: true, username: 'protected-ci' });
+  function run(project: number, status: string, id: number, pipelineId?: number, commit = sha) {
+    const path = (pipelineId ? '/jobs/' : '/pipelines/') + id;
+    const web_url = (project === 1 ? url : ci) + '/-' + path;
+    f.reads.set('/projects/' + project + path, {
+      id, project_id: project, status, web_url, sha: commit,
+      ...(pipelineId && { pipeline: { id: pipelineId, sha: commit, project_id: project } }),
+    });
+    return web_url;
+  }
+  run(1, 'failed', 81, 71);
+  run(1, 'success', 82, 72);
+  run(1, 'canceled', 71);
+  run(1, 'success', 72);
+  for (const id of [sha, unrelated])
+    f.reads.set('/projects/1/repository/commits/' + id, { id, web_url: url + '/-/commit/' + id });
+  function running(actor: Binding, event: Record<string, unknown>) {
+    inbox.put({ actor, event });
+    db.prepare("UPDATE inbox SET phase='running' WHERE event_id=?").run(actor.triggerEventId);
+  }
+  function proposal(pipeline: number, git_sha = sha, issue = 320) {
+    const hash = sha256(JSON.stringify([issue, pipeline, git_sha]));
+    db.prepare("INSERT INTO proposals(project,issue,hash,manifest,body,state,pipeline) VALUES(1,?,?,?,'','superseded',?)")
+      .run(issue, hash, JSON.stringify({ git_sha }), pipeline);
+    return hash;
+  }
+  let nextPipeline = 400;
+  function receipt(status: string, iid = 320) {
+    const parent = nextPipeline++;
+    const hash = proposal(parent, sha, iid);
+    const child = parent + 100;
+    f.bridges.set(parent, [{ downstream_pipeline: { id: child, project_id: repo } }]);
+    const job = run(repo, status === 'SUCCEEDED' ? 'success' : 'failed', parent + 200, child);
+    const note = f.note(iid, 98, [
+      '### 发布验收 · ' + status, '实测版本 ' + sha,
+      `[受保护作业](${job}) · [来源工单](${url}/-/issues/${iid})`,
+      `<!-- detent-verification:${hash.slice(0, 24)}:dev_smoke:${status} -->`,
+    ].join('\n\n'));
+    return url + '/-/issues/' + iid + '#note_' + note.id;
+  }
+  const record = (data: object, actor = alice) => tools.call(actor, 'record_lesson', data);
+  const execution = (id: string) => db.prepare('SELECT execution FROM lessons WHERE id=?').get(id)?.execution;
+  const writes = () => f.requests.filter((r) => !r.startsWith('GET '));
+  return { f, db, tools, run, running, receipt, proposal, record, execution, writes };
+}
+
+it('binds incidents to verified business failures and sorted anchors, ignoring model execution IDs', async () => {
+  const { record, execution, receipt, f, tools } = problemFixture();
+  const pipeline = url + '/-/pipelines/71';
+  const a = await record({ ...problem, execution_id: 'untrusted' });
+  expect(execution(a.lesson_id)).toBe('ci:1:71:81');
+  expect(await record(problem)).toMatchObject({ status: 'already_recorded', lesson_id: a.lesson_id });
+  const b = await record({ ...problem, evidence_urls: [pipeline, failure, failure] });
+  expect(execution(b.lesson_id)).toBe('ci:1:71+ci:1:71:81');
+  expect(await record({ ...problem, evidence_urls: [failure, pipeline] })).toMatchObject({ lesson_id: b.lesson_id });
+  const failed = receipt('FAILED');
+  const note = await record({ ...problem, evidence_urls: [failed] });
+  expect(execution(note.lesson_id)).toBe('note:1:320:' + failed.split('_').at(-1));
+  const urls = ['ROLLED_BACK', 'CANCELED', 'PENDING_RECONCILE', 'BLOCKED', 'FAILED', 'FAILED', 'FAILED']
+    .map((status) => receipt(status));
+  const combined = await record({ ...problem, evidence_urls: urls });
+  const anchors = urls.map((link) => 'note:1:320:' + link.split('_').at(-1)).sort();
+  expect(execution(combined.lesson_id)).toBe('incident:' + sha256(anchors.join('\n')).slice(0, 32));
+  expect((await tools.call(alice, 'find_lessons', {})).lessons[0]).toMatchObject({ verification_level: 'incident' });
+  expect(f.notes.get(320)?.at(-1)?.body).toContain('[故障证据 1](' + urls[0] + ')');
+});
+
+it.each(['mr_pipeline', 'delivery_parent', 'delivery_child'])('binds system incident to running %s', async (origin) => {
+  const { record, execution, running, run, db } = problemFixture();
+  const actor: Binding = { ...alice, speakerId: 0, eventKind: 'pipeline_event', triggerEventId: 'failure' };
+  const project = origin === 'mr_pipeline' ? 1 : 2;
+  const evidence = run(project, 'canceled', 85, 201, unrelated);
+  const data = { ...problem, evidence_urls: [evidence] };
+  await expect(record(data, actor)).rejects.toThrow('access_denied');
+  running(actor, { pipeline_id: 201, origin, failed_jobs: [{ id: 85, web_url: evidence }] });
+  const saved = await record(data, actor);
+  expect(execution(saved.lesson_id)).toBe(project === 1 ? 'ci:1:201:85' : 'gate:2:85');
+  await expect(record({ ...data, evidence_urls: [run(project, 'failed', 87, 202, unrelated)] }, actor))
+    .rejects.toThrow('unverifiable evidence');
+  await expect(record(postmortem, actor)).rejects.toThrow('access_denied');
+  db.exec("UPDATE inbox SET phase='done'");
+  await expect(record(data, actor)).rejects.toThrow('access_denied');
+});
+
+it.each([1, 2])('recognizes settled delivery proposals and their own bridges in project %i', async (repo) => {
+  const { record, execution, proposal, run, f } = problemFixture(repo);
+  proposal(90);
+  proposal(91, unrelated, 321);
+  f.bridges.set(90, [
+    { downstream_pipeline: { id: 92, project_id: repo } }, { downstream_pipeline: { id: 93, project_id: 3 } },
+  ]);
+  const parent = run(repo, 'failed', 90);
+  const child = run(repo, 'failed', 90, 92);
+  const pipelineLesson = await record({ ...problem, evidence_urls: [parent] });
+  const jobLesson = await record({ ...problem, evidence_urls: [child] });
+  expect(execution(pipelineLesson.lesson_id)).toBe(`gate:${repo}:pipeline:90`);
+  expect(execution(jobLesson.lesson_id)).toBe(`gate:${repo}:90`);
+  expect(jobLesson.lesson_id).not.toBe(pipelineLesson.lesson_id);
+  const saved = await record({ ...problem, evidence_urls: [parent, child] });
+  expect(execution(saved.lesson_id)).toBe(`gate:${repo}:90+gate:${repo}:pipeline:90`);
+  const green = run(repo, 'success', 182, 92);
+  expect(await record({ ...postmortem, evidence_urls: [child], resolution_evidence_urls: [green] }))
+    .toMatchObject({ status: 'recorded' });
+  for (const pipeline of [91, 93])
+    await expect(record({ ...problem, evidence_urls: [run(repo, 'failed', pipeline, undefined, unrelated)] }))
+      .rejects.toThrow('unverifiable evidence');
+});
+
+it('skips missing discussion references while requiring the current Issue and all explicit evidence', async () => {
+  const { f, db } = problemFixture();
+  f.note(320, 2, 'Earlier discussion mentioned #9999 and !9999');
+  const missingIssue = '/projects/1/issues/9999/related_merge_requests';
+  const missingMr = '/projects/1/merge_requests/9999';
+  const errors = new Map([[missingIssue, 404], [missingMr, 404]]);
+  const lookedUp: string[] = [];
+  const gl = new GitLab(f.gl.base, 'fixture', 99, 'mr-fixture', async (input, init) => {
+    const path = new URL(String(input)).pathname.replace('/api/v4', '');
+    lookedUp.push(path);
+    if (errors.has(path)) return new Response(null, { status: errors.get(path) });
+    return f.transport(input, init);
+  });
+  const tools = new DeliveryTools(db, gl, root, 2);
+  const record = (data: object) => tools.call(alice, 'record_lesson', data);
+  expect(await record(problem)).toMatchObject({ status: 'recorded' });
+  expect(lookedUp).toEqual(expect.arrayContaining([missingIssue, missingMr]));
+  expect(await record(postmortem)).toMatchObject({ status: 'recorded' });
+  await expect(record({ ...postmortem, resolution_evidence_urls: [url + '/-/merge_requests/9999'] }))
+    .rejects.toThrow('unverifiable evidence');
+  for (const [path, status] of [
+    ['/projects/1/issues/320/related_merge_requests', 404], ['/projects/1/jobs/81', 404],
+    [missingIssue, 403], [missingMr, 503],
+  ] as const) {
+    const previous = errors.get(path);
+    lookedUp.length = 0;
+    errors.set(path, status);
+    await expect(record(problem)).rejects.toThrow('unverifiable evidence');
+    expect(lookedUp).toContain(path);
+    if (previous === undefined) errors.delete(path);
+    else errors.set(path, previous);
+  }
+});
+
+it('verifies each failure against linked or closing MRs, including explicit references and proposal SHAs', async () => {
+  const { f, run, proposal, record } = problemFixture();
+  const actor = { ...alice, issueIid: 321 };
+  const input = { ...problem, evidence_urls: [run(1, 'failed', 333, 777, unrelated)] };
+  await expect(record(input, actor)).rejects.toThrow('unverifiable evidence');
+  f.reads.set('/projects/1/repository/commits/' + unrelated + '/merge_requests', [{ project_id: 1, iid: 17 }]);
+  f.reads.set('/projects/1/merge_requests/17/closes_issues', [{ project_id: 2, iid: 321 }]);
+  await expect(record(input, actor)).rejects.toThrow('unverifiable evidence');
+  f.reads.set('/projects/1/merge_requests/17/closes_issues', [{ project_id: 1, iid: 321 }]);
+  expect(await record(input, actor)).toMatchObject({ status: 'recorded' });
+  f.reads.set('/projects/1/merge_requests/17/closes_issues', []);
+  f.note(321, 2, 'See !17 and ' + url + '/-/merge_requests/19');
+  expect(await record(input, actor)).toMatchObject({ status: 'already_recorded' });
+  f.reads.set('/projects/1/merge_requests/19', { project_id: 1, iid: 19, head_pipeline: { id: 778 } });
+  expect(await record({ ...problem, evidence_urls: [run(1, 'failed', 778, undefined, 'f'.repeat(40))] }, actor))
+    .toMatchObject({ status: 'recorded' });
+  proposal(19, 'e'.repeat(40), 321);
+  expect(await record({ ...problem, evidence_urls: [run(1, 'failed', 779, undefined, 'e'.repeat(40))] }, actor))
+    .toMatchObject({ status: 'recorded' });
+});
+
+it('refuses mixed, forged, unrelated or non-failing evidence and disallowed recording turns without writing', async () => {
+  const { f, record, receipt, run, writes } = problemFixture();
+  const fake = f.note(320, 1, '### 发布验收 · FAILED\n\nno marker');
+  const system = receipt('FAILED');
+  f.notes.get(320)!.at(-1)!.system = true;
+  const misdirected = run(1, 'failed', 92, 71);
+  f.reads.set('/projects/1/jobs/92', { web_url: failure, id: 92, status: 'failed', pipeline: { id: 71, sha } });
+  for (const invalid of [
+    recovered, failure + '?fake', failure.replace('gitlab.example', 'example.org'), url + '/-/jobs/999',
+    run(1, 'failed', 91, 151, unrelated), run(1, 'failed', 151, undefined, unrelated), run(2, 'failed', 88, 71),
+    receipt('FAILED', 321), receipt('SUCCEEDED'), receipt('FAILED_EXTRA'), url + '/-/issues/320#note_' + fake.id,
+    system, misdirected, url + '/-/commit/' + sha, url + '/-/merge_requests/1',
+  ]) await expect(record({ ...problem, evidence_urls: [failure, invalid] })).rejects.toThrow('unverifiable evidence');
+  await expect(record({ ...problem, resolution_evidence_urls: [recovered] })).rejects.toThrow('postmortem required');
+  for (const actor of [callback, { ...alice, eventKind: 'approval_event' as const }]) {
+    await expect(record(problem, actor)).rejects.toThrow('access_denied');
+    await expect(record(postmortem, actor)).rejects.toThrow('access_denied');
+  }
+  f.reads.set('/projects/1/members/all/1', { state: 'active', access_level: 20 });
+  await expect(record(problem)).rejects.toThrow('access_denied');
+  await expect(record(postmortem)).rejects.toThrow('access_denied');
+  expect(writes()).toEqual([]);
+});
+
+it.each([1, 2])('binds the full receipt execution ID to its own proposal and protected job in repo %i', async (repo) => {
+  const { record, receipt, f, db } = problemFixture(repo);
+  const proof = receipt('FAILED');
+  const note = f.notes.get(320)!.at(-1)!;
+  note.body = note.body.replace('detent-verification:', 'detent-verification:detent-1-320-');
+  const input = { ...problem, evidence_urls: [proof] };
+  expect(await record(input)).toMatchObject({ status: 'recorded' });
+  db.exec('UPDATE proposals SET pipeline=0');
+  await expect(record(input)).rejects.toThrow('unverifiable evidence');
+});
+
+it('rejects copied receipts from the speaker, a colluding human and the collaboration bot', async () => {
+  const { f, receipt, record, writes } = problemFixture();
+  for (const status of ['FAILED', 'SUCCEEDED']) {
+    receipt(status);
+    const valid = f.notes.get(320)!.at(-1)!;
+    for (const author of [alice.speakerId, 2, f.gl.botId]) {
+      const copy = f.note(320, author, valid.body);
+      const proof = url + '/-/issues/320#note_' + copy.id;
+      const input = status === 'FAILED' ? { ...problem, evidence_urls: [proof] } :
+        { ...postmortem, resolution_evidence_urls: [proof] };
+      await expect(record(input)).rejects.toThrow('unverifiable evidence');
+    }
+  }
+  expect(writes()).toEqual([]);
+});
+
+it('rejects mismatched receipt statuses, proposal identifiers and unowned or substituted job links', async () => {
+  const { f, receipt, record, run, writes } = problemFixture();
+  const proof = receipt('FAILED');
+  const note = f.notes.get(320)!.at(-1)!;
+  const original = note.body;
+  const recovery = receipt('SUCCEEDED');
+  const success = f.notes.get(320)!.at(-1)!;
+  success.body = success.body.replace(':SUCCEEDED -->', ':FAILED -->');
+  await expect(record({ ...postmortem, resolution_evidence_urls: [recovery] })).rejects.toThrow('unverifiable evidence');
+  const job = ci + '/-/jobs/600';
+  const otherJob = run(2, 'failed', 800, 850);
+  for (const body of [
+    original.replace(':FAILED -->', ':ROLLED_BACK -->'),
+    original.replace(':FAILED -->', ':SUCCEEDED -->'),
+    original.replace(/verification:[a-f0-9]+:/, 'verification:' + 'a'.repeat(24) + ':'),
+    original.replace('verification:', 'verification:detent-1-321-'),
+    original.replace('[受保护作业]', '[其他作业]'),
+    original.replace(job, url + '/-/jobs/600'),
+    original.replace(job, ci + '/-/jobs/999'),
+    original.replace(job, otherJob),
+    original.replace(job, ci + '/-/jobs/601'), // Another verified proposal on this Issue.
+  ]) {
+    note.body = body;
+    await expect(record({ ...problem, evidence_urls: [proof] })).rejects.toThrow('unverifiable evidence');
+  }
+  note.body = original;
+  f.reads.set('/projects/2/jobs/600', { id: 600, web_url: otherJob, pipeline: { id: 500 } });
+  await expect(record({ ...problem, evidence_urls: [proof] })).rejects.toThrow('unverifiable evidence');
+  expect(writes()).toEqual([]);
+});
+
+it('grounds recovery in protected commits, merged fixes, green runs and signed-format success notes', async () => {
+  const { execution, receipt, tools, f, record } = problemFixture();
+  const resolution_evidence_urls = [
+    url + '/-/merge_requests/1', url + '/-/commit/' + sha, recovered, url + '/-/pipelines/72', receipt('SUCCEEDED'),
+  ];
+  const data = { ...postmortem, resolution_evidence_urls };
+  const saved = await record(data);
+  expect(execution(saved.lesson_id)).toBe('postmortem:' + sha256('ci:1:71:81'));
+  expect(await record({ ...data, execution_id: 'ignored' })).toMatchObject({ status: 'already_recorded' });
+  expect((await tools.call(alice, 'find_lessons', {})).lessons).toMatchObject([data]);
+  const body = f.notes.get(320)?.at(-1)?.body;
+  for (const text of ['### 验收复盘', 'postmortem', '[故障证据 1](' + failure + ')',
+    ...resolution_evidence_urls.map((u, i) => `[恢复证据 ${i + 1}](${u})`)]) expect(body).toContain(text);
+});
+
+it('requires every recovery proof to be successful, reachable and owned by this Issue', async () => {
+  const { f, record, writes, receipt, run } = problemFixture();
+  await expect(record({ ...problem, verification_level: 'postmortem' })).rejects.toThrow('resolution_evidence_urls');
+  await expect(record({ ...postmortem, resolution_evidence_urls: [] })).rejects.toThrow();
+  await expect(record({ ...postmortem, evidence_urls: [failure, recovered] })).rejects.toThrow('unverifiable evidence');
+  const fix = url + '/-/merge_requests/1';
+  f.reads.set('/projects/1/merge_requests/1', { iid: 1, project_id: 1, web_url: fix, state: 'opened', sha });
+  const reject = (proof: string) => expect(record({ ...postmortem, resolution_evidence_urls: [recovered, proof] }))
+    .rejects.toThrow('unverifiable evidence');
+  for (const invalid of [failure, fix, receipt('FAILED'), receipt('SUCCEEDED', 321), url + '/-/merge_requests/77',
+    run(1, 'success', 96, 160, unrelated), url + '/-/commit/' + unrelated]) await reject(invalid);
+  f.reads.set('/projects/1/repository/merge_base', { id: unrelated });
+  await reject(url + '/-/commit/' + sha);
+  f.reads.set('/projects/1/repository/branches/main', { protected: false, commit: { id: sha } });
+  await reject(url + '/-/merge_requests/6');
+  expect(writes()).toEqual([]);
+});
+
+it.each([problem, postmortem])('revises a $verification_level in the same Issue idempotently', async (data) => {
+  const { record, tools, execution } = problemFixture();
+  const old = await record(data);
+  const input = { ...data, supersedes_lesson_id: old.lesson_id, conclusion: '修正' };
+  await expect(record({ ...input, service: 'other' })).rejects.toThrow('supersedes domain mismatch');
+  const next = await record(input);
+  expect(execution(next.lesson_id)).toBe(execution(old.lesson_id) + ':rev:' + sha256(old.lesson_id).slice(0, 16));
+  expect(await record(input)).toMatchObject({ status: 'already_recorded', lesson_id: next.lesson_id });
+  expect((await tools.call(alice, 'find_lessons', {})).lessons).toMatchObject([{ lesson_id: next.lesson_id }]);
+  await expect(tools.lessons.citation(alice, old.lesson_id)).rejects.toThrow('access_denied');
+});
+
+const releasePath = 'skills/release/SKILL.md';
+const skillHeader = '---\r\nname: release\r\ndescription: 发布复核\r\n---\r\n';
+const baseline = skillHeader + 'Protected evidence, rollback, permission, lesson.\r\n旧条款 <a> & b\r\n';
+const skillInput = {
+  target_path: releasePath, base_content_sha256: sha256(baseline),
+  content: baseline.replace('旧条款 <a> & b', '新条款\r\n```text\r\n<a> & b\r\n```'),
+  title: '发布知识约束', rationale: '补充预热证据', cited_evidence_urls: [recovered],
+};
+function skillFixture() {
+  const dir = mkdtempSync(join(tmpdir(), 'detent-raw-skill-'));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  for (const name of ['policy', 'constitution', 'sop']) cpSync(join(root, name), join(dir, name), { recursive: true });
+  mkdirSync(join(dir, 'skills/release'), { recursive: true });
+  writeFileSync(join(dir, releasePath), baseline);
+  const fixture = problemFixture(1, dir);
+  const read = (skill_paths?: string[]) =>
+    fixture.tools.call(alice, 'read_issue_context', { skill_paths, include_linked_mrs: false });
+  const propose = (input: object, actor = alice) => fixture.tools.call(actor, 'propose_skill_change', input);
+  return { ...fixture, dir, read, propose };
+}
+
+it('lists published skill paths without exposing sources by default', async () => {
+  const { tools } = problemFixture();
+  const context = await tools.call(alice, 'read_issue_context', {});
+  expect(context.service_context.available_skill_paths).toEqual(expect.arrayContaining([releasePath]));
+  expect(context.skill_sources).toBeUndefined();
+});
+
+it('round-trips exact UTF-8 sources and hashes, rejecting unlisted, unsafe and sensitive paths', async () => {
+  const { dir, read, propose, writes } = skillFixture();
+  const write = (path: string, content: string | Buffer) => writeFileSync(join(dir, 'skills', path), content);
+  write('bad.name.md', 'ignored');
+  write('regular', 'file');
+  write('nested.md', baseline);
+  write('large.md', '字'.repeat(11000));
+  write('secret.md', 'token=hidden');
+  write('escaped.md', 'C:\ntext');
+  write('invalid.md', Buffer.from([0xff, 0xfe]));
+  symlinkSync(join(dir, releasePath), join(dir, 'skills/link.md'));
+  symlinkSync(join(dir, 'skills/release'), join(dir, 'skills/alias'));
+  symlinkSync(join(dir, 'policy'), join(dir, 'skills/out'));
+  expect((await read([])).service_context.available_skill_paths).toEqual([
+    'skills/escaped.md', 'skills/invalid.md', 'skills/large.md', 'skills/nested.md', releasePath, 'skills/secret.md',
+  ]);
+  expect((await read([])).skill_sources).toBeUndefined();
+  const sources = (await read([releasePath, releasePath])).skill_sources;
+  expect(sources).toEqual([{ path: releasePath, content_utf8: baseline, content_sha256: sha256(baseline) }]);
+  for (const path of ['skills/unknown.md', 'skills/../AGENTS.md', 'skills/alias/SKILL.md', 'skills/link.md',
+    'skills/out/OPERATIONS.md', 'skills/bad.name.md'])
+    await expect(read([releasePath, path])).rejects.toThrow('unknown_skill_path');
+  for (const target_path of ['skills/link.md', 'skills/alias/new.md', 'skills/out/new.md', 'skills/regular/new.md'])
+    await expect(propose({ ...skillInput, target_path, base_content_sha256: null })).rejects.toThrow('unknown_skill_path');
+  await expect(read(['skills/large.md'])).rejects.toThrow('skill_file_too_large');
+  await expect(read(['skills/secret.md'])).rejects.toThrow('sensitive_skill_content');
+  await expect(read(['skills/escaped.md'])).rejects.toThrow('sensitive_skill_content');
+  await expect(read(['skills/invalid.md'])).rejects.toThrow();
+  await expect(read(Array(9).fill(releasePath))).rejects.toThrow();
+  expect(writes()).toEqual([]);
+});
+
+it('enforces admission, grounding, live Developer authority and turn kind on skills', async () => {
+  const { propose, f, writes } = skillFixture();
+  await expect(propose({ ...skillInput, cited_evidence_urls: [] })).rejects.toThrow('at least one cited lesson');
+  await expect(propose({ ...skillInput, cited_evidence_urls: [recovered, url + '/-/jobs/999'] })).rejects.toThrow();
+  await expect(propose({ ...skillInput, cited_lesson_ids: ['absent'] })).rejects.toThrow('access_denied');
+  await expect(propose({ ...skillInput, target_path: 'policy/other.md' })).rejects.toThrow();
+  await expect(propose({ ...skillInput, content: '中'.repeat(11000) })).rejects.toThrow('32768 bytes');
+  for (const eventKind of ['pipeline_event', 'rollback_alert'] as const)
+    await expect(propose(skillInput, { ...callback, eventKind })).rejects.toThrow('human or verification turn required');
+  await expect(propose(skillInput, { ...alice, eventKind: 'approval_event' })).rejects.toThrow('human or verification turn required');
+  f.reads.set('/projects/1/members/all/1', { state: 'active', access_level: 20 });
+  await expect(propose(skillInput)).rejects.toThrow('access_denied');
+  f.reads.delete('/projects/1/members/all/1');
+  f.reads.set('/projects/1', { id: 1, path_with_namespace: 'other/team' });
+  await expect(propose(skillInput)).rejects.toThrow('service_project_denied');
+  expect(writes()).toEqual([]);
+});
+
+it('keeps skill CAS conflicts, preflight failures and validation free of GitLab writes', async () => {
+  const { propose, writes } = skillFixture();
+  for (const expected_base_sha256 of [null, 'f'.repeat(64)])
+    expect(await propose({ ...skillInput, base_content_sha256: expected_base_sha256 })).toEqual({
+      status: 'base_changed', target_path: releasePath, expected_base_sha256, actual_base_sha256: sha256(baseline),
+    });
+  expect(await propose({ ...skillInput, target_path: 'skills/new.md' })).toMatchObject({
+    status: 'base_changed', expected_base_sha256: sha256(baseline), actual_base_sha256: null,
+  });
+  for (const [override, reason] of [
+    [{ content: baseline }, 'no_changes'], [{ content: 'invalid' }, 'invalid_skill_document'],
+    [{ content: skillHeader + 'other' }, 'contract_regression'],
+    [{ content: baseline + '1. Run deployment' }, 'anti_script_or_secret'],
+    [{ content: baseline + 'glpat-test' }, 'anti_script_or_secret'],
+    [{ title: 'token=hidden' }, 'anti_script_or_secret'], [{ rationale: 'Bearer private' }, 'anti_script_or_secret'],
+    [{ content: baseline + 'Probe C:\ntext' }, 'anti_script_or_secret'],
+    [{ title: 'C:\ntext' }, 'anti_script_or_secret'], [{ rationale: 'C:\ntext' }, 'anti_script_or_secret'],
+  ] as const)
+    expect(await propose({ ...skillInput, ...override })).toMatchObject({ status: 'rejected', reason });
+  expect(await propose({ ...skillInput, dry_run: true })).toMatchObject({
+    status: 'validated', target_path: releasePath, base_content_sha256: sha256(baseline),
+    content_sha256: sha256(skillInput.content), contract_coverage: 'covered',
+    preflight: { ok: true, contracts: { passed: 5, total: 5 }, diff: { removed_clauses: ['旧条款 <a> & b'] } },
+  });
+  expect(writes()).toEqual([]);
+});
+
+it('publishes one grounded MR and escaped proposal card, then folds its diff in the Issue timeline', async () => {
+  const { f, record, propose, read } = skillFixture();
+  const lesson = await record(postmortem);
+  const input = { ...skillInput, cited_lesson_ids: [lesson.lesson_id] };
+  const result = await propose(input);
+  expect(result).toMatchObject({
+    status: 'mr_created', target_path: releasePath, contract_coverage: 'covered',
+    skill_mr_url: f.proposals[0].web_url, pipeline_url: f.pipelines[0].web_url, content_sha256: sha256(input.content),
+  });
+  expect(await propose(input)).toEqual({ ...result, status: 'already_exists' });
+  expect(f.proposals).toHaveLength(1);
+  const [mr] = f.proposals;
+  expect(mr.title).toBe(input.title);
+  expect(mr.description).toContain(input.rationale);
+  expect(f.pipelines).toMatchObject([{ ref: 'main', inputs: { purpose: 'skills', mr_iid: mr.iid, head_sha: mr.sha } }]);
+  expect(f.labels.get(320)).toEqual(['bot::waiting-approval']);
+  const notes = f.notes.get(320)!.filter((note) => note.body.startsWith('### 知识契约提案'));
+  expect(notes).toHaveLength(1);
+  expect(result.issue_comment_url).toBe(url + '/-/issues/320#note_' + notes[0].id);
+  for (const part of [input.title, input.rationale, releasePath, lesson.issue_comment_url, recovered, '删改的既有条款',
+    '旧条款 &lt;a&gt; &amp; b', '冻结契约回归通过 5/5', '[候选 MR](' + mr.web_url + ')',
+    '<details><summary>知识契约 Diff</summary>', '<pre>--- before', '+```text', '+&lt;a&gt; &amp; b'])
+    expect(notes[0].body).toContain(part);
+  const body = (await read()).issue.timeline.at(-1).body;
+  expect(body).toContain('[知识契约 Diff 已折叠]');
+  expect(body).not.toContain('--- before');
+});
+
+it('limits verification turns to attested URLs and local lessons, with live read checks for human citations', async () => {
+  const { tools, f, running, record, propose, run, writes } = skillFixture();
+  const local = await record(problem);
+  const evidence_urls = [run(2, 'success', 84, 77)];
+  const cross = await tools.lessons.record({ ...callback, projectId: 2 }, {
+    ...problem, verification_level: 'execution', execution_id: '42', evidence_urls,
+  }, evidence_urls);
+  const input = {
+    ...skillInput, target_path: 'skills/diagnosis/SKILL.md', base_content_sha256: null,
+    cited_lesson_ids: [cross.lesson_id], cited_evidence_urls: [], dry_run: true,
+  };
+  const prior = writes();
+  expect(await propose(input)).toMatchObject({ status: 'validated', contract_coverage: 'new_unfrozen' });
+  f.denied.add('2:1');
+  await expect(propose(input)).rejects.toThrow('access_denied');
+  f.denied.clear();
+  await expect(propose(input, callback)).rejects.toThrow('verification callback required');
+  running(callback, { evidence_urls: [recovered] });
+  const permissions = vi.spyOn(f.gl, 'permits');
+  await expect(propose(input, callback)).rejects.toThrow('access_denied');
+  await expect(propose({ ...skillInput, cited_evidence_urls: [failure] }, callback))
+    .rejects.toThrow('evidence not attested for execution');
+  await expect(tools.call(callback, 'record_lesson', { ...problem, verification_level: 'execution', execution_id: '42' }))
+    .rejects.toThrow('evidence not attested for execution');
+  expect(writes()).toEqual(prior);
+  const result = await propose({
+    ...input, dry_run: false, cited_lesson_ids: [local.lesson_id], cited_evidence_urls: [recovered],
+  }, callback);
+  expect(result).toMatchObject({ status: 'mr_created', contract_coverage: 'new_unfrozen' });
+  expect(permissions).not.toHaveBeenCalled();
+  expect(f.notes.get(320)?.at(-1)?.body).toContain('无既有冻结契约（new_unfrozen），请人工 Maintainer 重点审核新增约束');
+});
+
+it('reuses the skill candidate after a redacted launch failure', async () => {
+  const { propose, f } = skillFixture();
+  vi.spyOn(f.gl, 'launchPipeline').mockRejectedValueOnce(Error('failed glpat-sample'));
+  await expect(propose(skillInput)).rejects.toThrow(
+    'skill candidate MR ' + url + '/-/merge_requests/40 created, but launching protected gate pipeline failed: failed [redacted]',
+  );
+  expect(f.notes.size).toBe(0);
+  expect(f.labels.size).toBe(0);
+  expect(await propose(skillInput)).toMatchObject({ status: 'already_exists' });
+  expect(f.proposals).toHaveLength(1);
+  expect(f.pipelines).toHaveLength(1);
+});
+
+it('settles a replacement before optional MR creation and reuses the stored proposal on retry', async () => {
+  const { tools, record, f, db } = problemFixture(1);
+  const old = await record(problem);
+  const input = {
+    ...problem, supersedes_lesson_id: old.lesson_id, conclusion: '修订',
+    skill_proposal: { title: '知识审查', rationale: '复核', target_path: releasePath, content: baseline },
+  };
+  vi.spyOn(f.gl, 'candidate').mockRejectedValueOnce(Error('candidate failed glpat-test'));
+  await expect(record(input)).rejects.toThrow('candidate failed [redacted]');
+  const found = await tools.call(alice, 'find_lessons', {});
+  expect(found.lessons).toMatchObject([{ conclusion: '修订', verification_level: 'incident' }]);
+  expect(f.proposals).toEqual([]);
+  const saved = await record({ ...input, skill_proposal: undefined });
+  expect(saved).toMatchObject({
+    status: 'already_recorded', lesson_id: found.lessons[0].lesson_id, issue_comment_url: found.lessons[0].issue_comment_url,
+    skill_mr_url: f.proposals[0].web_url,
+  });
+  const restarted = new DeliveryTools(db, f.gl, root, 1);
+  const gate = vi.spyOn(f.gl, 'ensureCandidateGate');
+  expect(await restarted.call(alice, 'record_lesson', input)).toEqual(saved);
+  expect(gate).not.toHaveBeenCalled();
+  expect(f.notes.get(320)).toHaveLength(2);
+});
+
+it('requires explicit true if human review policy is present and supports older protected rules', () => {
+  const { dir } = skillFixture();
+  const path = join(dir, 'policy/approvers.yml');
+  const policy = loadPolicy(dir).approvers;
+  expect(policy.skills.require_human_review).toBe(true);
+  delete policy.skills.require_human_review;
+  writeFileSync(path, stringify(policy));
+  expect(loadPolicy(dir).approvers.skills.require_human_review).toBeUndefined();
+  writeFileSync(path, stringify({ ...policy, skills: { ...policy.skills, require_human_review: false } }));
+  expect(() => loadPolicy(dir)).toThrow();
+});
+
+it('round-trips raw skills, both problem origins and a grounded proposal through the MCP SDK', async () => {
+  const { tools } = skillFixture();
+  const server = tools.mcp(alice, vi.fn(), { readVerified: true });
+  const client = new Client({ name: 'issue-mcp', version: '1' });
+  const [caller, receiver] = InMemoryTransport.createLinkedPair();
+  try {
+    await server.connect(receiver);
+    await client.connect(caller);
+    const call = async (name: string, args: Record<string, unknown>) => {
+      const result = await client.callTool({ name, arguments: args });
+      expect(result.isError).toBeFalsy();
+      const [content] = result.content as { text: string }[];
+      return JSON.parse(content.text);
+    };
+    const context = await call('read_issue_context', { skill_paths: [releasePath] });
+    expect(context.skill_sources[0].content_utf8).toBe(baseline);
+    const incident = await call('record_lesson', problem);
+    const fixed = await call('record_lesson', postmortem);
+    const cited_lesson_ids = [incident.lesson_id, fixed.lesson_id];
+    expect(await call('propose_skill_change', { ...skillInput, cited_lesson_ids })).toMatchObject({
+      status: 'mr_created', contract_coverage: 'covered',
+    });
+  } finally {
+    await client.close();
+    await server.close();
   }
 });

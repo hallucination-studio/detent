@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
+import { SKILL_PATH_PATTERN } from '../../policy/skill-verify.js';
 import type { Binding } from './auth.js';
 import { labelChange, plain, redact, type Label } from './issue-ux.js';
 
@@ -300,7 +301,7 @@ export class GitLab {
     track: 'sop' | 'skills',
   ) {
     const rule =
-      track === 'sop' ? /^sop\/(?:[\w-]+\/)*[\w-]+\.sop\.yml$/ : /^skills\/(?:[\w-]+\/)*[\w-]+\.md$/;
+      track === 'sop' ? /^sop\/(?:[\w-]+\/)*[\w-]+\.sop\.yml$/ : SKILL_PATH_PATTERN;
     if (!rule.test(path) || content !== redact(content)) throw new Error('invalid proposal path or secret');
     const rationale = plain(title).trim();
     const sourceLine = '来源工单 ' + source;
@@ -427,6 +428,22 @@ export class GitLab {
       }
     }
     return { url: mr.web_url, iid: mr.iid, sha: revision, state: mr.state, existed };
+  }
+  async skillCandidate(repo: number, source: string, path: string, content: string, title: string) {
+    const mr = await this.candidate(repo, source, path, content, title, 'skills').catch((error) => {
+      throw Error(redact(error instanceof Error ? error.message : 'skill candidate MR failed'));
+    });
+    if (mr.state !== 'opened') return { mr, pipelineUrl: undefined };
+    try {
+      const project = await this.project(repo);
+      const pipeline = await this.ensureCandidateGate(repo, project.default_branch, {
+        purpose: 'skills', mr_iid: mr.iid, head_sha: mr.sha,
+      });
+      return { mr, pipelineUrl: pipeline.web_url };
+    } catch (error) {
+      const reason = redact(error instanceof Error ? error.message : 'unknown');
+      throw Error(`skill candidate MR ${mr.url} created, but launching protected gate pipeline failed: ${reason}`);
+    }
   }
   async evidence(key: Key, url: string, trustedJobId?: number, ciProjectId?: number) {
     const project = await this.project(key.projectId);

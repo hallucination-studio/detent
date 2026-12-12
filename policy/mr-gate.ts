@@ -6,7 +6,7 @@ import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { requireSop, readProtected, decodeYaml, verifySop } from '../constitution/verify-sop-dag.js';
-import { compileSop, renderSopMermaidDiff, runShadowReplay } from './compile-sop.js';
+import { compileSop, renderReplayCounts, renderSopMermaidDiff, runShadowReplay } from './compile-sop.js';
 import { ProtectedGitLab, required } from './gitlab-client.js';
 import { sha } from './release.js';
 
@@ -223,9 +223,7 @@ async function review(
           '\n\n' +
           renderSopMermaidDiff(before ?? { ...after, stages: [] }, after) +
           '\n\nL0 通过。历史回放通过 ' +
-          replay.results.length +
-          '/' +
-          replay.results.length +
+          renderReplayCounts(replay) +
           '。生效模式 ' +
           (after.mode ?? 'default') +
           ' · ' +

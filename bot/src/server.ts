@@ -5,6 +5,7 @@ import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import type { Manifest } from '../../policy/release.js';
 import {
   binding,
   equalSecret,
@@ -67,9 +68,28 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     if (a.eventKind === 'pipeline_event' && job.event.status === 'manual') {
       const existing = await gl.issue(a);
       if (existing.labels.includes('bot::blocked') || existing.labels.includes('bot::done')) return;
+      if (job.event.origin === 'delivery_child') {
+        await tools.serial(a, () => tools.refresh(a));
+        const card = tools.active(a);
+        const release = job.event.release as { manifest_sha256: string } | undefined;
+        if (!card || (release && release.manifest_sha256 !== card.hash)) return;
+        const latest = await gl.issue(a);
+        if (latest.labels.includes('bot::blocked') || latest.labels.includes('bot::done')) return;
+        const manifest: Manifest = JSON.parse(card.manifest);
+        const jobs = (job.event.manual_jobs ?? []) as { name: string; web_url: string }[];
+        const links = jobs.map((j) => `[${plain(j.name)}](${j.web_url})`).join(' · ');
+        const roles = manifest.required_roles.join('、') || '受保护环境授权';
+        await gl.putNote(a, 'approval:' + card.hash, [
+          `[受保护发布流水线](${job.event.pipeline_url}) 正等待手动操作。`,
+          links || (job.event.jobs_query_status === 'query_failed' ? '作业暂时无法查询，请查看流水线。' : ''),
+          `审批要求 · ${roles} · ${manifest.min_approvals} 人独立审批。最终授权和基线复验由受保护作业执行。`,
+        ].filter(Boolean).join('\n\n'));
+        await gl.state(a, 'bot::deploying', { preserveSettled: true });
+        return;
+      }
     }
     await gl.putNote(a, progress(job), '已受理，正在处理本次工单。');
-    await gl.state(a, 'bot::working');
+    await gl.state(a, 'bot::working', { preserveSettled: a.eventKind === 'pipeline_event' });
     await tools.serial(a, async () => {
       if (a.eventKind === 'verification_result')
         await tools.settle(a, String(job.event.executionId), String(job.event.status));
@@ -80,9 +100,10 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       await gl.putNote(a, progress(job), '已受理确认，后续进度请查看本单受保护流水线。');
       return;
     }
-    if (a.eventKind === 'pipeline_event') await gl.state(a, 'bot::deploying');
+    if (a.eventKind === 'pipeline_event') await gl.state(a, 'bot::deploying', { preserveSettled: true });
     const response = await run(job, signTurn(a, cfg.turnKey));
     let body = plain(response);
+    let needsClarification = false;
     try {
       const reply = response.trim();
       const fenced = /^```json[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/i.exec(reply);
@@ -90,13 +111,16 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
         .strictObject({ question: z.string().min(1), options: z.array(z.string().min(1)).min(2).max(3) })
         .parse(JSON.parse(fenced?.[1] ?? reply));
       body = clarification(decision.question, decision.options);
-      await gl.state(a, 'bot::waiting-approval');
+      needsClarification = true;
     } catch {
       /* DSH ordinarily returns plain conversation text. */
     }
     await gl.putNote(a, progress(job), body || '本轮处理完成。');
     const current = await gl.issue(a);
-    if (current.labels.includes('bot::working') || current.labels.includes('bot::deploying')) {
+    const externallySettled = current.labels.includes('bot::blocked') || current.labels.includes('bot::done');
+    if (externallySettled) return;
+    if (needsClarification) await gl.state(a, 'bot::waiting-approval', { preserveSettled: true });
+    else if (current.labels.includes('bot::working') || current.labels.includes('bot::deploying')) {
       const blocked =
         a.eventKind === 'rollback_alert' ||
         ['failed', 'canceled', 'rolled_back', 'FAILED', 'CANCELED', 'ROLLED_BACK'].includes(
@@ -111,6 +135,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
             : a.eventKind === 'verification_result' && !tools.active(a)
               ? 'bot::done'
               : 'bot::waiting-approval',
+        { preserveSettled: true },
       );
     }
   }
@@ -178,7 +203,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     const mr = payload.object_attributes;
     if (!mr || !['open', 'update', 'reopen'].includes(mr.action)) return;
     const track = /^detent\/(sop|skills)-/.exec(mr.source_branch)?.[1];
-    if (!track) return;
+    if (track !== 'sop' && track !== 'skills') return;
     const project = await gl.project(cfg.repo);
     if (mr.target_branch !== project.default_branch) return;
     const iid = positive.parse(mr.iid);
@@ -193,11 +218,11 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       current.target_branch !== project.default_branch
     )
       return;
-    await gl.launchPipeline(cfg.repo, project.default_branch, {
+    await gl.ensureCandidateGate(cfg.repo, project.default_branch, {
       purpose: track,
       mr_iid: iid,
       head_sha: sha,
-    });
+    }, { force: mr.action !== 'open' });
   }
 
   async function system(payload: Record<string, any>, eventId: string) {
@@ -226,11 +251,12 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
           .pipeline.id;
     }
     if (!Number.isSafeInteger(pipelineId)) return;
-    const keys = queue.db
-      .prepare("SELECT project,issue FROM proposals WHERE pipeline=? AND state='active'")
-      .all(pipelineId);
+    const keys = project === cfg.repo ? queue.db
+      .prepare("SELECT project,issue,hash FROM proposals WHERE pipeline=? AND state='active'")
+      .all(pipelineId) : [];
+    const parentMatched = keys.length > 0;
     type Bridge = { downstream_pipeline?: { id: number; project_id: number } };
-    if (keys.length && project === cfg.repo) {
+    if (parentMatched) {
       // Once the child exists, the parent mirrors its status without the child's job traces.
       const bridges = await gl.list<Bridge>('/projects/' + project + '/pipelines/' + pipelineId + '/bridges');
       if (
@@ -239,9 +265,9 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
         )
       )
         return;
-    } else if (!keys.length && project === cfg.repo) {
+    } else if (project === cfg.repo) {
       const parents = queue.db
-        .prepare("SELECT project,issue,pipeline FROM proposals WHERE state='active' AND pipeline>0")
+        .prepare("SELECT project,issue,hash,pipeline FROM proposals WHERE state='active' AND pipeline>0")
         .all();
       for (const parent of parents) {
         const bridges = await gl.list<Bridge>(
@@ -256,6 +282,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       }
     }
     const proposalMatched = keys.length > 0;
+    const origin = parentMatched ? 'delivery_parent' : proposalMatched ? 'delivery_child' : 'mr_pipeline';
     if (proposalMatched && payload.object_kind !== 'pipeline') return;
     if (!proposalMatched && cfg.projectIds.includes(project)) {
       const pipeline = await gl.api<{ sha: string }>(`/projects/${project}/pipelines/${pipelineId}`);
@@ -283,7 +310,8 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     }
     const targets = keys.filter((k) => Number(k.project) === project || project === cfg.repo);
     if (!targets.length) return;
-    const failedJobs = await gl.failedJobs(project, pipelineId).catch(() => []);
+    const pipelineUrl = (await gl.project(project)).web_url + '/-/pipelines/' + pipelineId;
+    const jobs = await gl.inspectPipelineJobs(project, pipelineId);
     for (const k of targets) {
       const actor = binding.parse({
         projectId: k.project,
@@ -293,13 +321,27 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
         triggerEventId: eventId,
         eventKind: 'pipeline_event',
       });
+      const active = proposalMatched ? tools.active(actor) : undefined;
+      let release;
+      if (active && active.hash === k.hash) {
+        const { service, target_env, risk_tier, escalation_flags, required_roles, min_approvals }: Manifest =
+          JSON.parse(active.manifest);
+        release = {
+          manifest_sha256: active.hash, service, target_env, risk_tier, escalation_flags,
+          required_roles, min_approvals, proposal_note_id: active.note,
+        };
+      }
+      if (proposalMatched && status === 'manual' && !release) continue;
       queue.put({
         actor,
         event: {
           kind: payload.object_kind,
           status,
           pipeline_id: pipelineId,
-          failed_jobs: failedJobs,
+          origin,
+          pipeline_url: pipelineUrl,
+          ...jobs,
+          ...(release ? { release } : {}),
         },
       });
     }

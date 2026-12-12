@@ -36,7 +36,13 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
 
 选读或全量读取时，顶层 `rules` 按路径返回声明式 YAML 原文，范围为宪法条款、环境策略、审批角色、积木清册和 `sop/blueprints/`、`sop/services/` 下的直接 SOP 文件。标准蓝图注释说明继承合并，积木清册注释说明环境绑定与阈值单位。
 
-`linked_items` 包含关联工单、MR 合入 SHA、流水线状态和实证缺口。`failed`、`canceled` 或 `manual` 的 MR 流水线附最多五个作业，每段脱敏日志尾部最多 4,000 字符。服务确定后，同项目同 SHA 共享受保护分支、构建摘要和 Staging 实证查询。`pre_env_evidence` 按作业 ID 去重。
+| 事实视图 | 返回内容 |
+| --- | --- |
+| 工单历史 | `issue.timeline` 过滤系统评论和本轮受理占位后，按时间正序列出最近 20 条评论。每条含 `id`、`author_role`（`human` 或 `bot`）、`author_id`、`url`、`body`，可选 `created_at` 和 `author_username`。历史卡片折叠清单、参数 JSON 和 Mermaid，保留摘要、确认指令、回放结论和实证链接。 |
+| 当前确认卡 | `active_proposal` 来自原单有效的冻结清单，含 `manifest_sha256`、评论 ID 与链接、已确认的流水线 ID、服务、环境、提交、制品、基线、有效期、风险、审批和放量。无有效卡时为 `null`。 |
+| 当前发布候选 | `release_candidate` 仅复用本项目关联 MR 中与 `protected_default_head` 完全相同的已核实构建，含 `git_sha`、`image_digest`、`build_url`、`staging_url` 和可引用的链接数组 `accepted_pre_env_evidence`。顶层 `pre_env_evidence` 仅收录该提交的 Staging 实证。无匹配构建时分别为 `null` 和 `[]`。 |
+
+`linked_items` 保留关联工单、各 MR 的合入 SHA、流水线状态、构建和 Staging 链接或实证缺口。`included_in_default_head` 表示主干包含该提交，`matches_default_head` 表示该提交即主干头。服务确定后，同一项目和 SHA 共用实证查询。同次读取按项目和流水线 ID 复用 `failed`、`canceled`、`manual` 作业诊断，最多五个作业，每段脱敏日志尾部最多 4,000 字符。
 
 ### 2. `find_lessons` 按发言人读权分页浏览经验
 
@@ -60,7 +66,7 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
   - `git_sha: string`（完整 40 位提交 SHA）
   - `image_digest?: string`（来自受保护构建，显式值必须匹配）
   - `linked_issues?: string[]`（本次覆盖的业务 Issue 引用）
-  - `pre_env_evidence?: string[]`（来自 GitLab 实证，显式链接须逐一核实）
+  - `pre_env_evidence?: string[]`（显式链接须匹配候选的构建或 Staging 实证。`unverified staging evidence` 错误列出不匹配的链接、候选 SHA 和可用链接。）
   - `analysis_summary: string`（业务影响研判与红队风险提示，仅填入确认卡下栏）
   - `checks?: string[]`（可选，名称须来自目标环境策略。服务端自动补齐，清单始终包含完整固定检查项。）
   - `rollback_plan: string`（明确可执行的回退目标与步骤摘要）
@@ -106,12 +112,15 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
   - `yaml_content: string`（完整声明式 SOP YAML）
   - `rationale: string`（变更背景与影响说明）
   - `rollout_mode: 'shadow' | 'scoped' | 'default'`（建议生效模式）
+  - `dry_run?: boolean`（默认 `false`。设为 `true` 时只读校验，权限与实证要求相同。）
   - `cited_evidence_urls?: string[]`（可选，本项目可核实的流水线、已成功或失败的作业、提交，或当前 Issue 的 Bot 评论或验收评论链接 `#note_<id>`。）
 - **服务端执行逻辑**：
   1. **权限与路径硬白名单**：服务端验证本轮为真实用户的 `issue_comment`，且 `speakerId` 具有项目 Developer 或更高权限；强制校验 `target_sop_path` 规范化后严格命中 `sop/**/*.sop.yml`（拒绝触碰 `constitution/`、`policy/`、`.gitlab-ci.yml`、`dsh/`、`bot/`、`skills/`）。
-  2. **零 Shell 与 L1 积木白名单校验**：解析 `yaml_content` 校验 Schema 合法性与**非图灵完备有限 DAG 约束**（禁止任意内联 Shell、循环跳转、任意表达式与超预算阶段膨胀）；逐项核验引用的 `uses: block/*` 均存在于受保护默认分支 `policy/blocks/` 清册中，若引用了不存在的积木，立即返回 `status: 'rejected', reason: 'missing_block', missing_blocks: [...]`（迫使 Agent 诚实披露能力缺口而非编造假步骤）。
-  3. **前置 L0 安全宪法图校验**：直接加载受保护默认分支 `constitution/` 规则对新 SOP 执行静态图可达性校验；一旦发现任一通往 `prod` 的路径绕过制品溯源、Staging 实证、人工审批、串行锁或回滚定义，立即返回 `status: 'rejected', reason: 'constitution_violation', violated_articles: [...]`，**绝不创建违规 MR**。
-  4. **幂等创建候选 MR**：以 `(projectId, issueIid, target_sop_path, content_sha256)` 幂等推送独立候选分支并创建关联原 Issue URL 的 MR，触发受保护 CI 门禁执行二次独立宪法验审、SOP-to-CI 编译干跑、Before/After Mermaid 流程图 Diff 生成与历史工单回放，最终将审查卡回写原 Issue。
+  2. **候选规范化**。显式 `mode` 须与 `rollout_mode` 一致。`scoped` 缺少 `scope` 时按 `service` 或服务文件名补齐。幂等键、校验与候选分支使用同一份规范化 YAML。
+  3. **受保护校验**。有限 DAG 仅允许认证积木和声明式参数。L0 在每条生产路径上核验制品溯源、Staging 实证、人工审批、串行锁与回滚锚点。历史回放、候选边界核验和引用实证须全部通过。
+  4. **候选交付**。正式提案按原单、目标路径和内容摘要复用 MR，触发受保护门禁，回写含 Before/After Mermaid 和两组核验计数的审查卡。试跑与拒绝均保留原单评论、标签和 MR 状态。
 - **结构化输出**：
-  - `status: 'mr_created' | 'already_exists' | 'rejected'`、`sop_mr_url?`、`pipeline_url?`、`reason?`、`missing_blocks?`、`violated_articles?`。
+  - L0 拒绝返回 `status: 'rejected'`、`reason`（`missing_block` 或 `constitution_violation`）、`missing_blocks`、`violated_articles` 和 `message`。
+  - L0 通过后，结果含 `effective_rollout`（`mode`、`scope`）及 `preflight`。其中 `l0_ok: true`，`shadow_replay` 含历史通过数 `passed`、总数 `total`、逐项 `boundary_checks` 和综合结论 `all_passed`。
+  - 试跑成功返回 `validated`，回放失败返回 `rejected` 和 `shadow_replay_failed`。正式提案回放失败报错，成功返回 `mr_created` 或 `already_exists`、`sop_mr_url`、`issue_comment_url` 和可用的 `pipeline_url`。
   - SOP 候选 MR 创建后若受保护门禁流水线启动失败，工具错误包含已创建的 MR URL 和脱敏后的失败原因。

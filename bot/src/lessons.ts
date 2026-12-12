@@ -122,7 +122,7 @@ export class Lessons {
       if (candidate.state === 'opened' && !existing?.note_url) {
         const project = await this.gl.project(this.repo);
         try {
-          await this.gl.launchPipeline(this.repo, project.default_branch, {
+          await this.gl.ensureCandidateGate(this.repo, project.default_branch, {
             purpose: 'skills',
             mr_iid: candidate.iid,
             head_sha: candidate.sha,

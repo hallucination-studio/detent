@@ -28,7 +28,7 @@ variables:
 .protected:
   image: node:26.15.0
   tags: [detent-protected]
-  before_script: [npm ci --workspaces=false --ignore-scripts --no-audit --no-fund]
+  before_script: [node scripts/ensure-deps.ts]
 
 protected-mr-gate:
   extends: .protected
@@ -75,5 +75,5 @@ publish-readonly-rules:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
-    - npm ci --workspaces=false --ignore-scripts --no-audit --no-fund
+    - node scripts/ensure-deps.ts
     - node --import tsx policy/publish-rules.ts

@@ -65,4 +65,8 @@
 6. **服务与规则选择**。`read_issue_context` 的 `service_context` 始终列出 `available_services` 和 `available_rule_paths`。单服务自动绑定，多服务仅由显式 `service` 选择。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。未知服务与越界路径均拒绝。
 7. **发 Issue 安全改流程**。`#322` 合法流程变更通过 `propose_sop_change` 产出零 Shell 的 `sop/**/*.sop.yml` 候选 MR，CI 自动回贴 Before/After 流程图 Diff 与历史回放通过报告，门禁在同仓受保护默认分支执行并将 Commit Status 写回候选 SHA，CE 由 Maintainer 人审合入，启用 CODEOWNERS 的 EE 由代码所有者审批；任何试图取消 Prod 审批、内联 Shell、引用未认证积木或触碰 `constitution/`/`policy/` 的变更 100% 在服务端与 CI 双重硬阻断。
 
-交付回合仅消费关联的 `failed`、`canceled`、`manual` 流水线或作业状态。部署与环境通知即时刷新基线。普通文字答复等待用户输入，成功验收的签名回调完成复盘后标记 `bot::done`。
+受保护子流水线的 `manual` 在原授权评论展示流水线、手动作业和审批要求，保持 `bot::deploying`，DSH 唤醒次数为零。业务 MR 或尚无子流水线的发布父流水线等待手动操作，以及关联流水线失败或取消时，DSH 收到来源、链接、作业查询结果与适用的发布摘要。同单同流水线的失败或取消取代排队的手动通知。部署与环境通知即时刷新基线。
+
+轮末合并根会话正文与补充结论，单个澄清 JSON 渲染为选项卡。普通文字答复后等待用户输入。回复更新原进度评论并保留并发写入的 `bot::blocked` 或 `bot::done`。成功验收的签名回调完成复盘后标记 `bot::done`。
+
+Skill 与 SOP 候选 MR 在同一 Bot 进程内创建并收到同一头 SHA 的 `open` 时只启动一次门禁。外部首次打开、更新和重开均触发验证。真实 SDK 的本地模拟网关测试核对 OpenAI、DashScope 和 DeepSeek 的推理与输出字段。

@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { parseDocument } from 'yaml';
+import { isMap, parseDocument } from 'yaml';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { requireSop, verifySop } from '../../../constitution/verify-sop-dag.js';
 import { renderSopMermaidDiff, runShadowReplay } from '../../../policy/compile-sop.js';
@@ -37,6 +37,8 @@ const sopChange = z.object({
   yaml_content: z.string().min(1).max(64000),
   rationale: z.string().min(1).max(4000),
   rollout_mode: z.enum(['scoped', 'shadow', 'default']),
+  dry_run: z.boolean().default(false)
+    .describe('Optional pure validation mode. Verifies L0 constitution and shadow replay without creating an MR or posting to the Issue.'),
   cited_evidence_urls: z.array(z.url()).max(10).default([])
     .describe('Optional verifiable GitLab URLs in this project: pipeline, completed job, commit, or current-issue bot/verification comment (#note_<id>).'),
 });
@@ -73,7 +75,7 @@ export class DeliveryTools {
     private facts: FactsReader = (r) => readReleaseFacts(gl, r),
   ) {
     this.lessons = new Lessons(db, gl, repo);
-    this.context = new ContextReader(gl, root);
+    this.context = new ContextReader(gl, root, (key) => this.active(key));
     db.exec(`CREATE TABLE IF NOT EXISTS proposals(project INTEGER,issue INTEGER,hash TEXT,manifest TEXT NOT NULL,body TEXT NOT NULL,
       note INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL,pipeline INTEGER, PRIMARY KEY(project,issue,hash));
       CREATE UNIQUE INDEX IF NOT EXISTS one_active ON proposals(project,issue) WHERE state='active';`);
@@ -199,8 +201,11 @@ export class DeliveryTools {
       facts,
     );
     if (p.checks?.some((check) => !manifest.checks.includes(check))) throw Error('unverified release check');
-    if (p.pre_env_evidence?.some((url) => url !== facts.staging?.url && url !== facts.build.url))
-      throw Error('unverified staging evidence');
+    const badUrl = p.pre_env_evidence?.find((url) => url !== facts.staging?.url && url !== facts.build.url);
+    if (badUrl) {
+      const accepted = [facts.build.url, facts.staging?.url].filter(Boolean).join(', ');
+      throw Error(`unverified staging evidence: ${badUrl} does not match candidate ${p.git_sha} evidence (${accepted})`);
+    }
     const hash = manifestSha256(manifest);
     const citations = await Promise.all(p.cited_lesson_ids.map((id) => this.lessons.citation(actor, id)));
     const hint = `在本单评论 \`approve ${hash}\` 确认此版本。生产作业还需受保护环境授权。`;
@@ -299,29 +304,47 @@ export class DeliveryTools {
   }
   private async change(actor: Binding, input: z.infer<typeof sopChange>) {
     if (actor.speakerId <= 0 || actor.eventKind !== 'issue_comment') throw Error('human turn required');
-    const issue = await this.gl.issue(actor);
-    const key = 'sop:' + sha256(input.target_sop_path + '\n' + input.yaml_content);
-    const after = verifySop(input.target_sop_path, { root: this.root, content: input.yaml_content });
-    if (!after.ok) {
-      await this.gl.putNote(
-        actor,
-        key,
-        `### SOP 提案已阻断\n\n${plain(after.message)}\n\n缺失积木 · ${after.missing_blocks.join(', ') || '无'}\n\n可保留生产审批，调整冻结窗或灰度参数。平台积木缺口须由维护者补齐。`,
-      );
-      await this.gl.state(actor, 'bot::blocked');
-      return { status: 'rejected', ...after };
-    }
     const doc = parseDocument(input.yaml_content);
-    if (doc.has('mode') && doc.get('mode') !== input.rollout_mode) throw Error('rollout mode mismatch');
-    if (input.rollout_mode !== 'default') {
-      doc.set('mode', input.rollout_mode);
+    let content = input.yaml_content;
+    if (!doc.errors.length && !doc.warnings.length && isMap(doc.contents)) {
+      if (doc.has('mode') && doc.get('mode') !== input.rollout_mode) throw Error('rollout mode mismatch');
+      if (input.rollout_mode !== 'default') doc.set('mode', input.rollout_mode);
       if (input.rollout_mode === 'scoped' && !doc.has('scope')) {
-        if (!after.sop.service) throw Error('scoped rollout requires a named service');
-        doc.set('scope', [after.sop.service]);
+        const service = doc.get('service') ??
+          /^sop\/services\/([a-z][a-z0-9_-]*)\.sop\.yml$/.exec(input.target_sop_path)?.[1];
+        if (typeof service !== 'string' || !service) throw Error('scoped rollout requires a named service');
+        doc.set('scope', [service]);
       }
+      // Preserve unresolved aliases for verifySop to reject with a structured violation.
+      content = doc.toString({ verifyAliasOrder: false });
     }
-    const content = doc.toString();
+    const key = 'sop:' + sha256(input.target_sop_path + '\n' + content);
+    const after = verifySop(input.target_sop_path, { root: this.root, content });
+    if (!after.ok) return { status: 'rejected' as const, ...after };
     const proposed = requireSop(input.target_sop_path, { root: this.root, content });
+    const replay = runShadowReplay(proposed, undefined, this.root);
+    const effective_rollout = {
+      mode: proposed.mode ?? 'default',
+      scope: proposed.scope ?? (proposed.service ? [proposed.service] : []),
+    };
+    const preflight = {
+      l0_ok: true,
+      shadow_replay: {
+        passed: replay.results.filter((r) => r.pass).length,
+        total: replay.results.length,
+        all_passed: replay.passed,
+        boundary_checks: replay.boundary_checks,
+      },
+    };
+    if (!replay.passed) {
+      if (input.dry_run)
+        return { status: 'rejected' as const, reason: 'shadow_replay_failed' as const, effective_rollout, preflight };
+      throw Error('shadow replay failed');
+    }
+    for (const url of input.cited_evidence_urls) await this.gl.evidence(actor, url);
+    if (input.dry_run) return { status: 'validated' as const, effective_rollout, preflight };
+
+    const issue = await this.gl.issue(actor);
     let before;
     try {
       before = requireSop(input.target_sop_path, { root: this.root });
@@ -329,9 +352,6 @@ export class DeliveryTools {
       if (existsSync(resolve(this.root, input.target_sop_path))) throw error;
       before = { ...proposed, stages: [] };
     }
-    const replay = runShadowReplay(proposed, undefined, this.root);
-    if (!replay.passed) throw Error('shadow replay failed');
-    for (const url of input.cited_evidence_urls) await this.gl.evidence(actor, url);
     const mr = await this.gl.candidate(
       this.repo,
       issue.web_url,
@@ -344,7 +364,7 @@ export class DeliveryTools {
     if (mr.state === 'opened') {
       const project = await this.gl.project(this.repo);
       try {
-        const pipeline = await this.gl.launchPipeline(this.repo, project.default_branch, {
+        const pipeline = await this.gl.ensureCandidateGate(this.repo, project.default_branch, {
           purpose: 'sop',
           mr_iid: mr.iid,
           head_sha: mr.sha,
@@ -361,8 +381,8 @@ export class DeliveryTools {
       sopCard(
         input.rationale + ' · ' + input.target_sop_path,
         renderSopMermaidDiff(before, proposed),
-        replay.results.filter((r) => r.pass).length + '/' + replay.results.length,
-        input.rollout_mode,
+        replay,
+        effective_rollout.mode,
         mr.url,
       ),
     );
@@ -372,6 +392,8 @@ export class DeliveryTools {
       sop_mr_url: mr.url,
       pipeline_url: pipelineUrl,
       issue_comment_url: issue.web_url + '#note_' + note,
+      effective_rollout,
+      preflight,
     };
   }
   async call(actor: Binding, name: Name, args: unknown, options?: { readVerified?: boolean }) {

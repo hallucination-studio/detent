@@ -13,6 +13,7 @@ import {
 } from '../constitution/verify-sop-dag.js';
 import {
   createReleaseManifest,
+  freezeActive,
   manifestSha256,
   verifyRelease,
   loadPolicy,
@@ -56,7 +57,7 @@ export function compileSop(
     default: {
       image: 'node:26.15.0',
       tags: ['detent-protected'],
-      before_script: ['npm ci --workspaces=false --ignore-scripts --no-audit --no-fund'],
+      before_script: ['node scripts/ensure-deps.ts'],
       interruptible: false,
     },
     stages: ['delivery'],
@@ -178,9 +179,47 @@ const fixtureSchema = z
   )
   .min(1);
 export type ShadowFixtures = z.infer<typeof fixtureSchema>;
+export interface BoundaryCheck {
+  name: string;
+  pass: boolean;
+  detail: string;
+}
 export interface ShadowReplayReport {
   passed: boolean;
   results: { name: string; expected: boolean; allowed: boolean; pass: boolean; reason: string }[];
+  boundary_checks: BoundaryCheck[];
+}
+export function renderReplayCounts(report: ShadowReplayReport) {
+  const count = (checks: { pass: boolean }[]) => checks.filter((c) => c.pass).length + '/' + checks.length;
+  return count(report.results) + (report.boundary_checks.length ? '，边界核验 ' + count(report.boundary_checks) : '');
+}
+
+const replayDay = Date.UTC(2026, 0, 10);
+function unfrozenTime(sop: Sop, fallback: Date) {
+  for (let hour = 0; hour < 48; hour++) {
+    const time = new Date(replayDay + hour * 3_600_000);
+    if (!freezeActive(sop, time)) return time;
+  }
+  return fallback;
+}
+
+function localHour(timeZone: string, hour: number) {
+  const clock = new Intl.DateTimeFormat('en-GB', {
+    timeZone, day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  });
+  // Search both sides of local midnight and account for fractional UTC offsets.
+  for (let h = -24; h < 48; h++) {
+    const time = replayDay + h * 3_600_000;
+    const parts = clock.formatToParts(time);
+    const part = (type: string) => Number(parts.find((p) => p.type === type)?.value);
+    if (part('day') === 10 && part('hour') === hour)
+      return new Date(time - part('minute') * 60_000);
+  }
+  throw Error('missing local replay hour');
+}
+
+function replayError(error: unknown) {
+  return error instanceof z.ZodError ? 'invalid_evidence' : error instanceof Error ? error.message : 'invalid_policy';
 }
 export function runShadowReplay(
   sop: Sop,
@@ -194,12 +233,15 @@ export function runShadowReplay(
       results: [
         { name: 'constitution', expected: true, allowed: false, pass: false, reason: proofResult.message },
       ],
+      boundary_checks: [],
     };
   const cases = fixtureSchema.parse(
     fixtures ?? JSON.parse(readProtected(root, 'policy/fixtures/shadow.json')),
   );
-  const policy = loadPolicy(root),
-    now = new Date('2026-01-10T04:00:00Z');
+  const policy = loadPolicy(root);
+  const baseline = new Date('2026-01-10T04:00:00Z');
+  const unfrozenNow = unfrozenTime(sop, baseline);
+  const now = freezeActive(sop, baseline) ? unfrozenNow : baseline;
   const sha = 'a'.repeat(40),
     digest = 'sha256:' + 'b'.repeat(64),
     base = 'c'.repeat(40);
@@ -213,17 +255,16 @@ export function runShadowReplay(
     image_digest: digest,
     linked_issues: [],
   };
-  const proof = {
-    sha,
-    digest,
-    green: true as const,
-    url: 'https://gitlab.example/fixture/-/jobs/1',
-    finished_at: now.toISOString(),
-    job_id: 1,
-  };
-  const results = cases.map((test) => {
-    const ddl = test.scenario.startsWith('ddl');
-    const facts: ReleaseFacts = {
+  function factsAt(time: Date, ddl: boolean): ReleaseFacts {
+    const proof = {
+      sha,
+      digest,
+      green: true as const,
+      url: 'https://gitlab.example/fixture/-/jobs/1',
+      finished_at: time.toISOString(),
+      job_id: 1,
+    };
+    return {
       protected_sha: sha,
       build: proof,
       staging: proof,
@@ -231,18 +272,19 @@ export function runShadowReplay(
       changed_paths: ddl ? ['migrations/new.sql'] : ['src/view.ts'],
       gitlab_freeze: false,
     };
-    let allowed = false;
-    let reason = 'accepted';
+  }
+  function replayAt(candidate: Sop, time: Date, scenario: ShadowFixtures[number]['scenario']) {
+    const facts = factsAt(time, scenario.startsWith('ddl'));
     try {
-      const manifest = createReleaseManifest(sop, policy, request, facts, now);
+      const manifest = createReleaseManifest(candidate, policy, request, facts, time);
       const hash = manifestSha256(manifest);
       const eligible = [
         ...new Set(manifest.required_roles.flatMap((role) => policy.approvers.roles[role] ?? [])),
       ];
       const names =
-        test.scenario === 'unapproved'
+        scenario === 'unapproved'
           ? []
-          : test.scenario === 'ddl-single'
+          : scenario === 'ddl-single'
             ? eligible.slice(0, 1)
             : eligible;
       const approvals: Approval[] = names.map((username, i) => ({
@@ -252,18 +294,72 @@ export function runShadowReplay(
         bot: false,
         manifest_sha256: hash,
       }));
-      if (test.scenario === 'missing') facts.staging = null;
-      if (test.scenario === 'expired') facts.staging = { ...proof, finished_at: '2025-01-01T00:00:00Z' };
-      if (test.scenario === 'drift') facts.expected_prod_base_sha = 'd'.repeat(40);
-      verifyRelease(sop, policy, manifest, hash, facts, approvals, now);
-      allowed = true;
+      if (scenario === 'missing') facts.staging = null;
+      if (scenario === 'expired') facts.staging = { ...facts.build, finished_at: '2025-01-01T00:00:00Z' };
+      if (scenario === 'drift') facts.expected_prod_base_sha = 'd'.repeat(40);
+      verifyRelease(candidate, policy, manifest, hash, facts, approvals, time);
+      return { allowed: true, reason: 'accepted' };
     } catch (e) {
-      reason =
-        e instanceof z.ZodError ? 'invalid_evidence' : e instanceof Error ? e.message : 'invalid_policy';
+      return { allowed: false, reason: replayError(e) };
     }
+  }
+  const results = cases.map((test) => {
+    const { allowed, reason } = replayAt(sop, now, test.scenario);
     return { name: test.name, expected: test.allow, allowed, pass: allowed === test.allow, reason };
   });
-  return { passed: results.every((r) => r.pass), results };
+
+  const boundary_checks: BoundaryCheck[] = [];
+  function check(name: string, evaluate: () => Pick<BoundaryCheck, 'pass' | 'detail'>) {
+    try {
+      boundary_checks.push({ name, ...evaluate() });
+    } catch (error) {
+      boundary_checks.push({ name, pass: false, detail: replayError(error) });
+    }
+  }
+  const canary = sop.stages.find((s) => s.env === 'prod');
+  if (canary) {
+    const highRiskSteps = [5, 25, 100];
+    const percentages = (steps: number[]) => steps.map((n) => n + '%').join(' → ');
+    check('prod_rollout_default', () => {
+      const normal = createReleaseManifest(sop, policy, request, factsAt(unfrozenNow, false), unfrozenNow);
+      const expected = sop.risk === 'high' ? highRiskSteps : canary.with.steps;
+      return {
+        pass: JSON.stringify(normal.rollout) === JSON.stringify(expected),
+        detail: percentages(normal.rollout),
+      };
+    });
+    check('prod_rollout_ddl_escalation', () => {
+      const ddl = createReleaseManifest(sop, policy, request, factsAt(unfrozenNow, true), unfrozenNow);
+      return {
+        pass: ddl.risk_tier === 'high' && ddl.min_approvals >= 2 &&
+          ['dba', 'tech-lead'].every((role) => ddl.required_roles.includes(role)) &&
+          highRiskSteps.every((step) => ddl.rollout.includes(step)),
+        detail: percentages(ddl.rollout),
+      };
+    });
+  }
+  for (const [idx, w] of sop.freeze_windows.entries()) {
+    check('freeze_window_' + (idx + 1), () => {
+      const [start, end] = w.cron.split(' ')[1].split('-').map(Number);
+      const isolated = { ...sop, freeze_windows: [w] };
+      const entry = localHour(w.tz, start);
+      const exit = localHour(w.tz, end);
+      const before = (time: Date) => new Date(time.getTime() - 60_000);
+      const pass = !freezeActive(isolated, before(entry)) && freezeActive(isolated, entry) &&
+        freezeActive(isolated, before(exit)) && !freezeActive(isolated, exit) &&
+        (w.allow_break_glass || (
+          replayAt(isolated, entry, 'normal').reason === 'deployment_frozen' &&
+          replayAt(isolated, exit, 'normal').allowed
+        ));
+      const detail = `${w.tz} [${start}:00, ${end}:00) boundary (${start === 0 ? 23 : start - 1}:59 open → ${start}:00 frozen → ${end - 1}:59 frozen → ${end}:00 open)`;
+      return { pass, detail };
+    });
+  }
+  return {
+    passed: results.every((r) => r.pass) && boundary_checks.every((b) => b.pass),
+    results,
+    boundary_checks,
+  };
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   const input = process.env.DETENT_INPUT ? runInput.parse(JSON.parse(process.env.DETENT_INPUT)) : undefined;

@@ -212,6 +212,7 @@ it('recovers every running comment separately if a coalesced turn cannot report 
 
 it.each([
   ['BOT_REASONING_EFFORT', 'unknown'], ['BOT_MAX_TOKENS', 'many'], ['BOT_MAX_TOKENS', '-1'], ['BOT_MAX_TOKENS', '1.5'],
+  ['BOT_THINKING_BUDGET_FIELD', 'unknown'], ['BOT_MAX_TOKENS_FIELD', 'unknown'],
 ])('rejects invalid %s=%s before booting DSH', async (key, value) => {
   const root = await mkdtemp(join(tmpdir(), 'detent-worker-options-'));
   try {

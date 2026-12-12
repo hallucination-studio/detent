@@ -34,11 +34,35 @@ export class Inbox {
 
   put(job: Job, executionId?: string): boolean {
     const { projectId, issueIid, triggerEventId } = job.actor;
-    return !!this.db
+    const key = `${projectId}:${issueIid}`;
+    const insert = () => !!this.db
       .prepare(
         "INSERT OR IGNORE INTO inbox(issue_key,event_id,execution_id,payload,phase) VALUES(?,?,?,?,'ready')",
       )
-      .run(`${projectId}:${issueIid}`, triggerEventId, executionId ?? null, JSON.stringify(job)).changes;
+      .run(key, triggerEventId, executionId ?? null, JSON.stringify(job)).changes;
+    const { pipeline_id, status, origin } = job.event;
+    if (job.actor.eventKind !== 'pipeline_event' || typeof pipeline_id !== 'number') return insert();
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const ready = this.db.prepare(`
+        SELECT seq, json_extract(payload,'$.event.status') AS status, json_extract(payload,'$.event.origin') AS origin
+        FROM inbox WHERE issue_key=? AND phase='ready' AND json_extract(payload,'$.actor.eventKind')='pipeline_event'
+          AND json_extract(payload,'$.event.pipeline_id')=?`).all(key, pipeline_id);
+      if (status === 'failed' || status === 'canceled') {
+        for (const row of ready) {
+          if (row.status === 'manual')
+            this.db.prepare("UPDATE inbox SET phase='done',payload='{}' WHERE seq=?").run(row.seq);
+        }
+      }
+      const duplicate = ready.some((row) => row.status === status && row.origin === (origin ?? null));
+      const inserted = !duplicate && insert();
+      this.db.exec('COMMIT');
+      return inserted;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 
   start(): void {

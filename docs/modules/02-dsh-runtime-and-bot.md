@@ -19,6 +19,12 @@
 
 Bot 启动发布与候选 MR 门禁时，使用专用 `DETENT_PIPELINE_TOKEN` 调用 `POST /projects/:id/pipeline`。请求体只含受保护默认分支 `ref` 和类型化 `inputs`，其中 `mr_iid` 为 `number`。该令牌仅保留在 Bot 进程。
 
+`propose_sop_change`、`record_lesson` 与候选 MR 的 `open` 在同一进程内按仓库、默认分支、轨道、MR 编号和头 SHA 共享门禁请求及成功回执。创建失败可重试。外部首次打开触发门禁，`update` 和 `reopen` 即使头 SHA 相同也重新验证。
+
+`pipeline_event` 的 `origin` 取自有效发布卡的父流水线（`delivery_parent`）、其 GitLab 桥接的子流水线（`delivery_child`）或业务 MR 关联（`mr_pipeline`）。存在子流水线时只消费子流水线通知。同一工单、流水线、来源和状态的待处理通知合并，失败或取消在同一事务内清除该流水线排队的手动通知。
+
+子流水线的 `manual` 经确认卡与基线复验后直接更新授权评论，保持 `bot::deploying`。其余关联的 `manual` 和所有关联的 `failed`、`canceled` 触发 DSH 研判。轮末更新进度评论，复查 Issue 标签后保留已有的 `bot::blocked` 或 `bot::done`。
+
 ---
 
 ## 二、零改 DSH 启动契约与五项底层不变量
@@ -33,7 +39,7 @@ import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client'
 export async function runIssue(job: IssueRunJob) {
   await using dsh = new DeepSeekHarness({
     profile: 'sdk',
-    patches: [job.trustedProfilePath],
+    patches: job.patches,
     cwd: job.worktree,
     processCwd: job.worktree,
     dshHome: job.sessionHome,
@@ -42,7 +48,9 @@ export async function runIssue(job: IssueRunJob) {
   const session = job.hasPersistedSession
     ? await dsh.resumeSession(job.sessionId)
     : dsh.session(job.sessionId)
-  return await session.run(JSON.stringify(job.event))
+  const result = await session.run(JSON.stringify({ eventKind: job.actor.eventKind, ...job.event }))
+  if (result.finishReason !== 'completed') throw Error('worker ended')
+  return extractTurnResponse(result.events, result.finalResponse)
 }
 ```
 
@@ -55,11 +63,15 @@ export async function runIssue(job: IssueRunJob) {
    - `dsh.session(id)` 仅构造内存句柄，首次 `run()` 物化前磁盘无日志；POSIX 下 `session.lock` 在进程正常退出后仍保留在磁盘上（DSH 通过内核进程级文件锁判断占用）。
    - 判定是否走 `resumeSession` 必须依据 `session.v4.jsonl.zstd`，**严禁通过 `session.lock` 是否存在做判断，也严禁手动删除 `session.lock`**。
 3. **显式白名单构造 `workerEnv`**
-   - 传入 `env: job.workerEnv` 会**完整替换父进程环境**（而非继承合并）。`workerEnv` 必须仅包含本轮所需变量：模型凭据、`BOT_MCP_URL`、`BOT_TURN_TOKEN`（及可选只读 `BOT_SKILLS_DIR`），可选的原生推理档位 `BOT_REASONING_EFFORT`、正整数输出上限 `BOT_MAX_TOKENS`、兼容网关格式 `BOT_THINKING_FORMAT`，以及运行必需的基础变量（`PATH`、`HOME`、`LANG`、CA 证书路径）。
+   - `env: job.workerEnv` 完整替换父进程环境。白名单包含运行基础变量、模型配置、`BOT_MCP_URL`、`BOT_TURN_TOKEN`、可选只读 `BOT_SKILLS_DIR`、原生推理档位 `BOT_REASONING_EFFORT` 和正整数输出上限 `BOT_MAX_TOKENS`。
+   - 兼容网关的 `BOT_THINKING_FORMAT` 默认由 pi-ai 识别。启用推理时，`openai` 使用 `reasoning_effort`，`qwen` 使用 `enable_thinking: true` 和 `reasoning_effort`，`deepseek` 使用 `thinking: { type: 'enabled' }`。
+   - `dashscope.aliyuncs.com` 及其子域默认使用 `qwen` 和 `max_tokens`。DashScope 的 `deepseek-*` 将 `minimal/low` 映射为 `low`，`medium/high/xhigh` 映射为 `high`，`max` 保持原值，`off` 发送 `enable_thinking: false`。
+   - `BOT_MAX_TOKENS_FIELD` 可指定 `max_tokens` 或 `max_completion_tokens`。仅显式配置 `BOT_THINKING_BUDGET_FIELD` 时指定预算字段，取值为 `thinking_budget`、`thinking_token_budget` 或 `thinking_budget_tokens`。
    - 启动前确认 `cwd` 与 `job.sessionHome` 下均不存在 `.credentials.yaml` 或 `.env`，避免托管凭据覆盖本轮传入的 `BOT_TURN_TOKEN`。
 4. **同单串行 + 外层硬超时 + 终态检查**
    - DSH 的 `session.lock` 对“活着但卡住”的子进程没有租约超时；`bot/` 必须为 `session.run()` 施加上限硬超时（超时释放 `dsh` 并终止子进程），同时通过按 `issue_key` 串行队列避免双进程并发争抢同一 `sessionHome`。
    - `session.run()` resolve 后必须检查 `RunResult.finishReason`（如区分正常收口、`max-tokens`、错误或取消），不得仅凭 Promise 成功认定交付成功。
+   - 批处理回合按顺序合并根会话中无工具调用的回复，只取文本块，相邻重复正文保留一次。没有正文时使用 SDK 的 `finalResponse`。子代理结束通知后的补充结论与主答复一起回写，整轮为单个澄清 JSON（可带单个 `json` 围栏）时渲染选项卡。
 5. **崩溃自动修复与外部写幂等**
    - Worker 异常崩溃后，下一次 `resumeSession()` 会由 DSH 自动截断撕裂的 Zstd 尾帧，并将悬空工具调用补记为 `TOOL_OUTCOME_UNKNOWN`。DSH 本身不提供 GitLab 副作用恰好一次保证，因此所有有写副作用的 MCP 工具（评论、提案卡、经验写入、提 MR）必须在 `bot/` 服务端按确定性幂等键防重。
 
@@ -72,10 +84,8 @@ export async function runIssue(job: IssueRunJob) {
 1. **长生命周期“交付总控大脑”**
    - 借助原版 DSH 的持久化会话、Zstd 恢复与自动上下文压缩，一张 Issue 跨越数小时乃至数天的“开发 → Staging 内环排障 → 审批 → 灰度值守 → 复盘”全周期，始终唤醒同一会话大脑。GitLab 的流水线与部署 Webhook 充当事件脉冲，彻底免除自研业务状态机。
 2. **原生子代理专家团（破除单模型盲区与上下文膨胀）**
-   - 通过只读 `skills/` 声明角色目标与约束边界（不写操作剧本），主 Agent 在关键风险节点自主委派隔离上下文的 DSH 只读子代理：
-     - **红队审计子代理**：发起 Prod 确认卡前独立审查变更 Diff、配置改动与历史 Lesson，专职提出反例与潜在线上失效模式，抵消单模型确认偏误；
-     - **SRE 排障子代理**：Staging 冒烟失败或 Prod 灰度触发机械熔断时，在独立上下文消化大段日志与监控快照，向主会话返回精炼根因与修复建议；
-     - **流程推演子代理**：用户发 Issue 调整 SOP 时，独立对照 L0 宪法与历史工单推演流程副作用与边界漏洞。
+   - 高风险或生产发布、涉及重要取舍的 SOP 变更，均需在提案前由只读子代理独立审查反例。多作业失败或根因不明时，子代理独立分析证据。具备明确机械错误码的单点拒绝可由根会话直接诊断。
+   - 子代理仅在结束答复中一次性返回发现、证据和未知项，写入和提案由根会话负责。
 3. **低风险内环无人值守自愈**
    - 在 SOP 标记为 `autonomy: agent_loop` 的低风险阶段（如 Dev/Test/Staging），构建或冒烟失败由 GitLab Webhook 自动唤醒同一 DSH 会话；DSH 自主诊断根因、协助补齐缺口或驱动重试，直至跨过客观绿灯实证门禁，再带着干净的双栏确认卡请人类审批。
 4. **规则与经验可见性**
@@ -103,5 +113,6 @@ DSH 调用 MCP 仅发送工具名与模型生成的参数。为杜绝模型通�
 
 [生产补丁](../../dsh/ops.patch.yml) 将 `agent-instructions` 的 `projectRootMarkers` 和本地覆盖候选设为空列表，工作区指令仅取 `cwd/AGENTS.md`，链接到发布版 `dsh/AGENTS.md`。`maxBytes` 为 65536。关闭 `tool-fs` 和 `tool-fs-search`，防止模型读取共享 SQLite 和其他 Issue 会话。真实 SDK 测试核验工作区指令及模型可用的只读技能、原生子代理、`todo_write` 与 delivery MCP 工具。
 
-- **流水线诊断**随失败、取消或等待手动操作的流水线事件进入同单会话。每次最多五个作业，失败或取消的作业附最多 4,000 字符的脱敏日志尾部。每个作业流式保留末尾 32 KiB。读取超过 4 MiB 或滚动窗口无法保留日志尾部所需的脱敏上下文时，返回 `[trace truncated]`。日志不可读时保留作业元数据。
+- **流水线诊断**包含 `kind`、`status`、`origin`、`pipeline_id`、`pipeline_url`、`jobs_query_status`（`ok` 或 `query_failed`）、`failed_jobs` 与 `manual_jobs`。关联发布的 `release` 包含清单摘要、服务、目标环境、风险等级、升档标记、审批角色、最低人数与确认卡评论 ID。
+- **作业证据**在 `failed_jobs` 中保留最多五个失败、取消或手动作业，`manual_jobs` 单列手动作业元数据。失败或取消作业附最多 4,000 字符的脱敏日志尾部。每个作业流式保留末尾 32 KiB。读取超过 4 MiB 或滚动窗口无法保留脱敏上下文时返回 `[trace truncated]`。日志不可读时保留作业元数据，作业查询失败时两个数组均为空。
 - **Skill 与规则热生效**：DSH 的 `skill-filesystem` 在每次 `agent/pre-step` 自动校验只读 `skills/` 目录摘要并在调用 `skill(name)` 时实时读取最新正文；团队合入新的 Skill 或 SOP 发布后，新旧 Issue 均可直接读取最新契约，无需重启服务。

@@ -34,6 +34,8 @@ EE 使用受保护环境 `orders/prod`，CE 将受保护默认分支的写入与
   - `block/jms_reconcile_deploy`（JumpServer 待对账部署与回退）
 - **极薄 SOP-to-CI 无状态编译器**：根 `.gitlab-ci.yml` 启动后读取命中的 `sop/*.sop.yml`，先跑 L0 宪法图校验，再将声明式 SOP 直接编译为 **GitLab 原生 Dynamic Child Pipeline（`trigger:include:artifact`）**。由此直接复用 GitLab 原生的 DAG 编排、`when: manual`、Protected Environments、Deploy Freezes、`resource_group` 与 Artifact 审计，**零自研工作流编排引擎**。
 
+受保护门禁、发布编译、动态子流水线和只读规则发布作业通过 `scripts/ensure-deps.ts` 按 Node 版本、ABI、平台、架构和根目录依赖清单内容复用只读依赖，`verify-default` 始终独立安装全工作区依赖。每个作业在独立可写目录中硬链接只读文件，跨文件系统时复制，缓存不可用时直接安装。
+
 ### 3. L2 · 声明式交付 SOP（`sop/` · 初始开箱即用，可发 Issue 演进）
 
 纯声明式 YAML，**严禁内联任何 Shell 脚本或任意表达式**，只允许继承基础蓝图、组合 L1 白名单积木并声明参数与风险升档规则：

@@ -8,7 +8,7 @@ import { expect, it, vi } from 'vitest';
 import { readBaselineSha, readReleaseFacts } from '../../policy/gitlab-facts.js';
 import { loadPolicy } from '../../policy/release.js';
 import { stringify } from 'yaml';
-import { GitLab } from '../src/gitlab.js';
+import { GitLab, sha256 } from '../src/gitlab.js';
 import { DeliveryTools } from '../src/tools/index.js';
 import { Lessons } from '../src/lessons.js';
 import { Inbox } from '../src/queue.js';
@@ -66,13 +66,18 @@ it('launches with typed API inputs and recovers a lost receipt by API source and
     const tools = new DeliveryTools(db, gl, root, 1);
     const { manifest_sha256 } = await tools.call(alice, 'propose_release', release);
     await expect(tools.approve(alice, manifest_sha256)).rejects.toThrow('lost receipt');
+    const read = () => tools.call(alice, 'read_issue_context', { include_linked_mrs: false });
+    expect((await read()).active_proposal.pipeline_id).toBeNull();
     expect(await tools.approve(alice, manifest_sha256)).toBe(f.pipelines[0].id);
+    expect((await read()).active_proposal.pipeline_id).toBe(f.pipelines[0].id);
     expect(f.pipelines).toHaveLength(1);
     const launch = transport.mock.calls.find(([input]) => new URL(String(input)).pathname.endsWith('/pipeline'))!;
     expect(JSON.parse(String(launch[1]?.body))).toEqual({
       ref: 'main', inputs: { purpose: 'delivery', project_id: 1, issue_iid: 320, manifest_sha256,
         proposal_note_id: tools.active(alice)!.note, service: 'orders', target_env: 'dev' },
     });
+    await tools.settle(alice, 'detent-1-320-' + manifest_sha256.slice(0, 24), 'success');
+    expect((await read()).active_proposal).toBeNull();
   } finally {
     db.close();
   }
@@ -154,6 +159,17 @@ it('invalidates superseded and expired cards in place and rejects approval of th
     const first = await tools.call(alice, 'propose_release', p);
     const next = await tools.call(alice, 'propose_release', { ...p, target_env: 'staging' });
     expect(next.manifest_sha256).not.toBe(first.manifest_sha256);
+    const card = tools.active(alice)!;
+    const manifest = JSON.parse(card.manifest);
+    const read = () => tools.call(alice, 'read_issue_context', { include_linked_mrs: false });
+    expect((await read()).active_proposal).toEqual({
+      manifest_sha256: next.manifest_sha256,
+      proposal_note_id: card.note, proposal_url: next.proposal_comment_url, pipeline_id: null,
+      service: 'orders', target_env: 'staging', git_sha: sha, image_digest: digest,
+      expected_prod_base_sha: next.expected_prod_base_sha, evidence_expires_at: next.evidence_expires_at,
+      risk_tier: next.risk_tier, escalation_flags: next.escalation_flags,
+      required_roles: next.required_approvers_summary, min_approvals: 0, rollout: manifest.rollout,
+    });
     expect(f.notes.get(320)?.filter((n) => n.body.startsWith('**已作废 · superseded'))).toHaveLength(1);
     await expect(tools.approve(alice, first.manifest_sha256)).rejects.toThrow('inactive');
     db.prepare(
@@ -161,6 +177,7 @@ it('invalidates superseded and expired cards in place and rejects approval of th
     ).run(new Date(0).toISOString());
     await tools.refreshAll();
     expect(tools.active(alice)).toBeUndefined();
+    expect((await read()).active_proposal).toBeNull();
     expect(f.notes.get(320)?.filter((n) => n.body.startsWith('**已作废 · expired'))).toHaveLength(1);
     expect(f.labels.get(320)).toEqual(['bot::blocked']);
   } finally {
@@ -284,6 +301,46 @@ it('accepts a SOP proposal from a Developer comment and rejects system and unaut
   }
 });
 
+it('validates normalized SOPs, cited evidence and rejected candidates without GitLab writes', async () => {
+  const db = new DatabaseSync(':memory:');
+  const f = new Fixture();
+  const tools = new DeliveryTools(db, f.gl, root, 1);
+  const candidate = {
+    apiVersion: 'detent.sop/v1', extends: 'sop/blueprints/standard-cd.sop.yml', mode: 'scoped',
+  };
+  const validate = (yaml_content: string, extra: object = {}) => tools.call(alice, 'propose_sop_change', {
+    target_sop_path: 'sop/services/orders.sop.yml', rationale: 'Review', rollout_mode: 'scoped',
+    dry_run: true, yaml_content, ...extra,
+  });
+  try {
+    const yaml = stringify(candidate);
+    expect(await validate(yaml, { cited_evidence_urls: [url + '/-/jobs/7'] })).toMatchObject({
+      status: 'validated', effective_rollout: { mode: 'scoped', scope: ['orders'] },
+      preflight: { l0_ok: true, shadow_replay: { passed: 7, total: 7, all_passed: true } },
+    });
+    expect(f.requests).toContain('GET /projects/1/jobs/7');
+    await expect(validate(yaml, { cited_evidence_urls: [url + '/-/jobs/999'] })).rejects.toThrow('404');
+    await expect(validate(yaml, { rollout_mode: 'shadow' })).rejects.toThrow('rollout mode mismatch');
+    await expect(validate(yaml, { target_sop_path: 'sop/blueprints/custom.sop.yml' }))
+      .rejects.toThrow('scoped rollout requires a named service');
+    for (const invalid of ['[', 'scalar', '[]', 'stages: *missing', yaml + 'mode: scoped\n'])
+      expect(await validate(invalid, { dry_run: false })).toMatchObject({
+        status: 'rejected', reason: 'constitution_violation', ok: false,
+      });
+    const impossible = stringify({ ...candidate, overrides: { prod_gate: { min_approvals: 8 } } });
+    expect(await validate(impossible)).toMatchObject({
+      status: 'rejected', reason: 'shadow_replay_failed', effective_rollout: { mode: 'scoped', scope: ['orders'] },
+      preflight: { l0_ok: true, shadow_replay: { all_passed: false, total: 7 } },
+    });
+    await expect(validate(impossible, { dry_run: false })).rejects.toThrow('shadow replay failed');
+    f.denied.add('1:1');
+    await expect(validate(yaml)).rejects.toThrow('access_denied');
+    expect(f.requests.filter((r) => !r.startsWith('GET '))).toEqual([]);
+  } finally {
+    db.close();
+  }
+});
+
 it('reads a UTF-8 trace tail across chunks and cancels an oversized stream', async () => {
   const f = new Fixture();
   const bytes = Buffer.from('错'.repeat(24000) + '\n构建失败');
@@ -355,6 +412,7 @@ it('advertises the optional parameter contracts and carries verified reads throu
       ['find_lessons', 'cursor', 'string'],
       ['propose_release', 'checks', 'array'],
       ['propose_sop_change', 'cited_evidence_urls', 'array'],
+      ['propose_sop_change', 'dry_run', 'boolean'],
     ]) {
       const schema = advertised.find((tool) => tool.name === name)!.inputSchema;
       expect(schema.properties?.[field]).toMatchObject({ type });
@@ -393,6 +451,110 @@ it('reuses verified reads and checks every direct call and every proposal', asyn
       await expect(tools.call(alice, name, {})).rejects.toThrow('access_denied');
       expect(permitted.mock.calls).toEqual([[alice, true], [alice, true]]);
     }
+  } finally {
+    db.close();
+  }
+});
+
+it('attributes the latest 20 notes in chronological order and folds only generated card details', async () => {
+  const db = new DatabaseSync(':memory:');
+  const f = new Fixture();
+  const tools = new DeliveryTools(db, f.gl, root, 1);
+  try {
+    f.note(321, 1, 'outside the latest 20 !91');
+    for (let i = 0; i < 16; i++) f.note(321, 1, 'note ' + i);
+    const human = f.note(321, 1, '检查 !1\n```mermaid\nflowchart LR\n```');
+    const created_at = '2026-01-10T01:00:00Z';
+    Object.assign(human, { created_at, author: { id: 1, username: 'alice' } });
+    const hash = 'e'.repeat(64);
+    const summary = `manifest_sha256 ${hash}\napprove ${hash}\n验收复盘 !92\n${url}/-/jobs/8`;
+    const card = f.note(321, f.gl.botId, [
+      summary,
+      '<details><summary>冻结清单 JSON</summary>\n<pre>' + 'x'.repeat(8000) + '</pre>\n</details>',
+      '```mermaid\nflowchart LR\n```',
+      '历史回放 7/7',
+      '<!-- detent:card -->',
+    ].join('\n\n'));
+    f.note(321, 98, '### Before\n```mermaid\nflowchart LR\n```\n\n<!-- detent-sop-review:1:2:abc -->');
+    const progress = '已受理，正在处理本次工单。';
+    await f.gl.putNote({ projectId: 1, issueIid: 321 }, 'turn:older', progress);
+    f.note(321, 1, 'system !93').system = true;
+    f.note(321, f.gl.botId, progress + '\n\n<!-- detent:' + sha256('turn:' + alice.triggerEventId) + ' -->');
+    const context = await tools.call({ ...alice, issueIid: 321 }, 'read_issue_context', {});
+    const timeline = context.issue.timeline;
+    expect(timeline).toHaveLength(20);
+    expect(timeline[0].body).toBe('note 0');
+    expect(timeline.slice(-4)).toEqual([
+      { id: human.id, author_role: 'human', author_id: 1, author_username: 'alice', created_at,
+        url: url + '/-/issues/321#note_' + human.id, body: human.body },
+      { id: card.id, author_role: 'bot', author_id: 99, url: url + '/-/issues/321#note_' + card.id,
+        body: summary + '\n\n[冻结清单 JSON 已折叠]\n\n[Mermaid 流程图已折叠]\n\n历史回放 7/7' },
+      expect.objectContaining({ body: '### Before\n[Mermaid 流程图已折叠]' }),
+      expect.objectContaining({ body: progress }),
+    ]);
+    expect(context.linked_items).toEqual([expect.objectContaining({ url: url + '/-/merge_requests/1' })]);
+    expect(context.active_proposal).toBeNull();
+  } finally {
+    db.close();
+  }
+});
+
+it('keeps ancestor evidence on its MR and accepts only evidence for the protected default head', async () => {
+  const db = new DatabaseSync(':memory:');
+  const f = new Fixture();
+  const ancestor = 'd'.repeat(40);
+  const oldDigest = 'sha256:' + 'f'.repeat(64);
+  const pipelines: string[] = [];
+  const job = (id: number) => url + '/-/jobs/' + id;
+  const gl = new GitLab(f.gl.base, 'fixture', 99, 'fixture', async (input, init) => {
+    const { pathname, searchParams } = new URL(String(input));
+    if (pathname.endsWith('/merge_requests/1'))
+      return Response.json({ ...(await (await f.transport(input, init)).json()), merge_commit_sha: ancestor });
+    if (pathname.endsWith('/merge_base')) return Response.json({ id: searchParams.get('refs[]') });
+    if (pathname.endsWith('/pipelines')) {
+      const commit = searchParams.get('sha')!;
+      pipelines.push(commit);
+      return Response.json([{ id: commit === ancestor ? 20 : 21, sha: commit, ref: 'main', source: 'push' }]);
+    }
+    if (pathname.endsWith('/jobs')) {
+      const old = pathname.endsWith('/20/jobs');
+      return Response.json((old ? [9, 10] : [11, 12]).map((id) => ({
+        id, name: id % 2 ? 'build_and_attest' : 'staging_verify', ref: 'main', status: 'success',
+        web_url: job(id), finished_at: f.finished, commit: { id: old ? ancestor : sha }, pipeline: { id: old ? 20 : 21 },
+      })));
+    }
+    if (/\/jobs\/(9|10)\/artifacts/.test(pathname))
+      return Response.json({ service: 'orders', git_sha: ancestor, image_digest: oldDigest, green: true, environment: 'staging' });
+    return f.transport(input, init);
+  });
+  try {
+    const tools = new DeliveryTools(db, gl, root, 1);
+    const context = await tools.call(alice, 'read_issue_context', {});
+    expect(pipelines.sort()).toEqual([sha, ancestor]);
+    expect(context.linked_items.filter((item: { kind: string }) => item.kind === 'mr')).toMatchObject([
+      { git_sha: ancestor, included_in_default_head: true, matches_default_head: false,
+        image_digest: oldDigest, build_url: job(9), staging_url: job(10) },
+      { git_sha: sha, included_in_default_head: true, matches_default_head: true,
+        image_digest: digest, build_url: job(11), staging_url: job(12) },
+    ]);
+    expect(context.pre_env_evidence).toEqual([expect.objectContaining({ sha, job_id: 12, url: job(12) })]);
+    expect(context.release_candidate).toEqual({
+      git_sha: sha, image_digest: digest, build_url: job(11), staging_url: job(12),
+      accepted_pre_env_evidence: [job(11), job(12)],
+    });
+    await expect(tools.call(alice, 'propose_release', { ...release, pre_env_evidence: [job(11), job(10)] }))
+      .rejects.toThrow(`unverified staging evidence: ${job(10)} does not match candidate ${sha} evidence (${job(11)}, ${job(12)})`);
+    expect(tools.active(alice)).toBeUndefined();
+
+    pipelines.length = 0;
+    f.note(321, 1, '!1');
+    const historical = await tools.call({ ...alice, issueIid: 321 }, 'read_issue_context', {});
+    expect(pipelines).toEqual([ancestor]);
+    expect(historical.release_candidate).toBeNull();
+    expect(historical.pre_env_evidence).toEqual([]);
+    pipelines.length = 0;
+    expect((await tools.call(alice, 'read_issue_context', { include_linked_mrs: false })).release_candidate).toBeNull();
+    expect(pipelines).toEqual([]);
   } finally {
     db.close();
   }
@@ -507,6 +669,7 @@ it.each(['unprotected', 'unmerged', 'missing_build'])('reports unknown evidence 
     const tools = new DeliveryTools(db, gl, root, 1);
     const context = await tools.call(alice, 'read_issue_context', {});
     expect(context.pre_env_evidence).toEqual([]);
+    expect(context.release_candidate).toBeNull();
     const mrs = context.linked_items.filter((item: { kind: string }) => item.kind === 'mr');
     expect(mrs).toHaveLength(2);
     for (const mr of mrs) {
@@ -528,6 +691,37 @@ it('reports an empty default branch without reading a branch or commit', async (
     const context = await tools.call(alice, 'read_issue_context', {});
     expect(context.service_context.protected_default_head).toBeNull();
     expect(f.requests.some((r) => r.includes('/repository/branches/') || r.includes('/repository/merge_base'))).toBe(false);
+  } finally {
+    db.close();
+  }
+});
+
+it('isolates the same pipeline ID across projects and across context reads', async () => {
+  const db = new DatabaseSync(':memory:');
+  const f = new Fixture();
+  f.mrPipeline = { id: 100, status: 'failed' };
+  const gl = new GitLab(f.gl.base, 'fixture', 99, 'fixture', async (input, init) => {
+    if (new URL(String(input)).pathname.endsWith('/issues/321/related_merge_requests'))
+      return Response.json([{ project_id: 2, iid: 1 }, { project_id: 2, iid: 6 }]);
+    return f.transport(input, init);
+  }, 'read-fixture');
+  const jobs = vi.spyOn(gl, 'failedJobs');
+  const tools = new DeliveryTools(db, gl, root, 1);
+  const read = () => tools.call({ ...alice, issueIid: 321 }, 'read_issue_context', {});
+  try {
+    const remote = await read();
+    expect(remote.linked_items).toHaveLength(2);
+    expect(remote.linked_items[0]).toMatchObject({ project_id: 2, matches_default_head: true, image_digest: digest });
+    expect(remote.release_candidate).toBeNull();
+    expect(remote.pre_env_evidence).toEqual([]);
+    expect(jobs.mock.calls).toEqual([[2, 100]]);
+
+    f.note(321, 1, '!1 !6');
+    jobs.mockRejectedValueOnce(Error('jobs unavailable'));
+    const mixed = await read();
+    expect(jobs.mock.calls).toEqual([[2, 100], [1, 100], [2, 100]]);
+    expect(mixed.linked_items.map((mr: { failed_jobs: unknown[] }) => mr.failed_jobs.length)).toEqual([0, 0, 5, 5]);
+    expect(mixed.release_candidate.git_sha).toBe(sha);
   } finally {
     db.close();
   }
@@ -555,8 +749,9 @@ it.each(['failed', 'canceled', 'manual'])('attaches bounded, redacted job traces
       expect(mr.failed_jobs[2].log_tail).toBe('');
       expect(mr.failed_jobs[4].log_tail).toBe('[redacted]\nprobe failed');
     }
+    expect(f.requests.filter((r) => r.endsWith('/pipelines/100/jobs'))).toHaveLength(1);
     expect(f.requests.filter((r) => r.endsWith('/trace'))).toEqual(
-      [51, 53, 55, 51, 53, 55].map((id) => 'GET /projects/1/jobs/' + id + '/trace'),
+      [51, 53, 55].map((id) => 'GET /projects/1/jobs/' + id + '/trace'),
     );
   } finally {
     db.close();

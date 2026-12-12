@@ -1,3 +1,4 @@
+import { renderReplayCounts, type ShadowReplayReport } from '../../policy/compile-sop.js';
 import { canonicalJson } from '../../policy/release.js';
 export const labels = [
   'bot::working',
@@ -92,8 +93,8 @@ export function releaseCard(
     '</details>',
   ].join('\n\n');
 }
-export function sopCard(summary: string, graph: string, replay: string, mode: string, url: string) {
-  return `### SOP 变更审查\n\n${plain(summary)}\n\n${graph}\n\nL0 宪法校验通过。历史回放 ${plain(replay)}。建议生效范围 ${plain(mode)}。\n\n等待受保护分支 Maintainer 或 CODEOWNERS 审批。 [候选 MR](${url})`;
+export function sopCard(summary: string, graph: string, replay: ShadowReplayReport, mode: string, url: string) {
+  return `### SOP 变更审查\n\n${plain(summary)}\n\n${graph}\n\nL0 宪法校验通过。历史回放 ${renderReplayCounts(replay)}。建议生效范围 ${plain(mode)}。\n\n等待受保护分支 Maintainer 或 CODEOWNERS 审批。 [候选 MR](${url})`;
 }
 export function clarification(question: string, options: string[]) {
   if (options.length < 2 || options.length > 3) throw new Error('expected 2–3 choices');

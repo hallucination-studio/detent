@@ -72,6 +72,8 @@ export function issueRunner(cfg: Config): Runner {
       'BOT_REASONING_EFFORT',
       'BOT_MAX_TOKENS',
       'BOT_THINKING_FORMAT',
+      'BOT_THINKING_BUDGET_FIELD',
+      'BOT_MAX_TOKENS_FIELD',
     ]) {
       if (cfg.env[key]) env[key] = cfg.env[key];
     }

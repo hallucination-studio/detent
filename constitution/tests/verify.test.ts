@@ -27,7 +27,14 @@ describe('protected graph proof', () => {
     orders,
   ])('compiles and replays %s', (path) => {
     const sop = requireSop(path);
-    expect(runShadowReplay(sop).results.filter((r) => !r.pass)).toEqual([]);
+    const replay = runShadowReplay(sop);
+    expect(replay.passed).toBe(true);
+    expect(replay.results).toHaveLength(7);
+    expect(replay.results.filter((r) => !r.pass)).toEqual([]);
+    if (sop.risk === 'high')
+      expect(replay.boundary_checks[0]).toEqual({
+        name: 'prod_rollout_default', pass: true, detail: '5% → 25% → 100%',
+      });
     const ci = parse(compileSop(path));
     expect(ci.detent_prod_gate).toMatchObject({ when: 'manual', allow_failure: false });
     expect(ci.detent_prod_canary).toMatchObject({
@@ -113,6 +120,37 @@ describe('protected graph proof', () => {
     expect(runShadowReplay(candidate)).toMatchObject({
       passed: false,
       results: [{ name: 'constitution', pass: false }],
+      boundary_checks: [],
+    });
+  });
+  it('replays overlapping local windows independently, including midnight and fractional UTC offsets', () => {
+    const candidate = requireSop(orders);
+    candidate.freeze_windows = [
+      { cron: '0 11-13 * * *', tz: 'Asia/Shanghai', allow_break_glass: false },
+      { cron: '0 0-10 * * *', tz: 'Asia/Kathmandu', allow_break_glass: false },
+      { cron: '0 3-4 * * *', tz: 'UTC', allow_break_glass: true },
+    ];
+    const replay = runShadowReplay(candidate);
+    expect(replay.passed).toBe(true);
+    expect(replay.results).toHaveLength(7);
+    expect(replay.boundary_checks.slice(2)).toEqual([
+      { name: 'freeze_window_1', pass: true, detail: expect.stringContaining('10:59 open → 11:00 frozen → 12:59 frozen → 13:00 open') },
+      { name: 'freeze_window_2', pass: true, detail: expect.stringContaining('23:59 open → 0:00 frozen → 9:59 frozen → 10:00 open') },
+      { name: 'freeze_window_3', pass: true, detail: expect.stringContaining('2:59 open → 3:00 frozen → 3:59 frozen → 4:00 open') },
+    ]);
+  });
+  it('fails a rollout boundary independently of the seven historical results', () => {
+    const candidate = requireSop(orders);
+    candidate.risk_escalation.push({
+      when: { diff_matches: ['src/view.ts'] },
+      add_approvers: ['role:tech-lead'],
+      override_rollout: [10, 100],
+    });
+    const replay = runShadowReplay(candidate);
+    expect(replay.results.filter((r) => r.pass)).toHaveLength(7);
+    expect(replay.passed).toBe(false);
+    expect(replay.boundary_checks[0]).toEqual({
+      name: 'prod_rollout_default', pass: false, detail: '5% → 10% → 25% → 100%',
     });
   });
   it('uses the approved fallback for shadow and only activates scoped changes for matching services', () => {

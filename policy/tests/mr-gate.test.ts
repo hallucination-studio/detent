@@ -225,7 +225,8 @@ describe('protected MR gate', () => {
     await runProtectedMrGate(root);
     expect(states).toEqual(['running', 'success']);
     expect(notes).toHaveLength(1);
-    for (const expected of ['等待 CODEOWNERS 审批', 'mermaid', '19-23', '30%', '历史回放通过 7/7', head])
+    for (const expected of ['等待 CODEOWNERS 审批', '### Before', '### After', '```mermaid', '19-23', '30%',
+      '历史回放通过 7/7', '边界核验 3/3', head])
       expect(notes[0]).toContain(expected);
   });
 

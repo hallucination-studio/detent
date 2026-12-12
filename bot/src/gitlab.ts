@@ -24,7 +24,9 @@ export interface Note {
   id: number;
   body: string;
   system: boolean;
-  author: { id: number };
+  created_at?: string;
+  updated_at?: string;
+  author: { id: number; username?: string };
 }
 interface User {
   id: number;
@@ -66,6 +68,8 @@ class ApiError extends Error {
 }
 
 export class GitLab {
+  private readonly candidateGates = new Map<string, ReturnType<GitLab['launchPipeline']>>();
+
   constructor(
     readonly base: URL,
     private token: string,
@@ -177,6 +181,20 @@ export class GitLab {
       };
     }));
   }
+  async inspectPipelineJobs(projectId: number, pipelineId: number) {
+    try {
+      const jobs = await this.failedJobs(projectId, pipelineId);
+      return {
+        jobs_query_status: 'ok' as const,
+        failed_jobs: jobs,
+        manual_jobs: jobs
+          .filter((job) => job.status === 'manual')
+          .map(({ id, name, status, stage, web_url }) => ({ id, name, status, stage, web_url })),
+      };
+    } catch {
+      return { jobs_query_status: 'query_failed' as const, failed_jobs: [], manual_jobs: [] };
+    }
+  }
   async list<T>(path: string): Promise<T[]> {
     const result: T[] = [];
     for (let page = 1; page <= 50; page++) {
@@ -226,6 +244,25 @@ export class GitLab {
       '/projects/' + repo + '/pipeline', 'POST', { ref, inputs }, 'pipeline',
     );
   }
+  async ensureCandidateGate(
+    repo: number,
+    ref: string,
+    inputs: { purpose: 'sop' | 'skills'; mr_iid: number; head_sha: string },
+    options?: { force?: boolean },
+  ) {
+    const key = `${repo}:${ref}:${inputs.purpose}:${inputs.mr_iid}:${inputs.head_sha}`;
+    const existing = this.candidateGates.get(key);
+    if (existing && !options?.force) return existing;
+    // The MR open webhook can race the API response to the creating tool.
+    const launch = this.launchPipeline(repo, ref, inputs).then(({ id, web_url }) => ({ id, web_url }));
+    this.candidateGates.set(key, launch);
+    try {
+      return await launch;
+    } catch (error) {
+      if (this.candidateGates.get(key) === launch) this.candidateGates.delete(key);
+      throw error;
+    }
+  }
   notes(key: Key) {
     return this.list<Note>(issuePath(key) + '/notes?order_by=created_at&sort=desc');
   }
@@ -240,8 +277,10 @@ export class GitLab {
     });
     return note.id;
   }
-  async state(key: Key, label: Label) {
+  async state(key: Key, label: Label, options?: { preserveSettled?: boolean }) {
     const issue = await this.issue(key);
+    if (options?.preserveSettled && (issue.labels.includes('bot::blocked') || issue.labels.includes('bot::done')))
+      return;
     await this.api(issuePath(key), 'PUT', labelChange(label, issue.labels));
   }
   async eyes(key: Key, noteId?: number) {

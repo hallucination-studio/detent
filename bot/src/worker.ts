@@ -36,6 +36,21 @@ export async function hasPersistedSession(home: string, sessionId: string) {
   }
   return false;
 }
+
+export function extractTurnResponse(events: readonly unknown[], fallback: string): string {
+  const segments: string[] = [];
+  for (const event of events) {
+    const entry = event as { type?: string; data?: { message?: { content?: unknown } } } | null;
+    if (entry?.type !== 'assistant/message') continue;
+    const content = entry.data?.message?.content;
+    if (!Array.isArray(content) || content.some((b) => b?.type === 'tool-call' || b?.type === 'tool_use'))
+      continue;
+    const text = content.map((b) => b?.type === 'text' && typeof b.text === 'string' ? b.text : '').join('');
+    if (text.trim() && text.trim() !== segments.at(-1)?.trim()) segments.push(text);
+  }
+  return segments.length ? segments.join('\n\n') : fallback;
+}
+
 export async function runIssue(input: WorkerJob) {
   const { cwd, home, patch, sessionId, job } = input;
   for (const directory of [cwd, home]) {
@@ -59,6 +74,8 @@ export async function runIssue(input: WorkerJob) {
     'BOT_REASONING_EFFORT',
     'BOT_MAX_TOKENS',
     'BOT_THINKING_FORMAT',
+    'BOT_THINKING_BUDGET_FIELD',
+    'BOT_MAX_TOKENS_FIELD',
     'BOT_MCP_URL',
     'BOT_TURN_TOKEN',
   ]) {
@@ -73,6 +90,12 @@ export async function runIssue(input: WorkerJob) {
     ? z.int({ error: 'BOT_MAX_TOKENS must be a positive integer' })
         .positive('BOT_MAX_TOKENS must be a positive integer').parse(Number(env.BOT_MAX_TOKENS))
     : undefined;
+  z.enum(['thinking_budget', 'thinking_token_budget', 'thinking_budget_tokens'], {
+    error: 'invalid BOT_THINKING_BUDGET_FIELD',
+  }).optional().parse(env.BOT_THINKING_BUDGET_FIELD);
+  z.enum(['max_tokens', 'max_completion_tokens'], {
+    error: 'invalid BOT_MAX_TOKENS_FIELD',
+  }).optional().parse(env.BOT_MAX_TOKENS_FIELD);
   const patches = [patch];
   if (process.env.provider === 'openai-compatible') {
     if (!env.model || !env.DEEPSEEK_BASE_URL || !env.DEEPSEEK_API_KEY)
@@ -101,7 +124,7 @@ export async function runIssue(input: WorkerJob) {
     const detail = typeof code === 'string' && /^[A-Z0-9_]{1,64}$/.test(code) ? ' · ' + code : '';
     throw Error('worker ended: ' + (result.finishReason ?? 'unknown') + detail);
   }
-  return result.finalResponse;
+  return extractTurnResponse(result.events, result.finalResponse);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const parentExited = () => process.kill(-process.pid, 'SIGKILL');

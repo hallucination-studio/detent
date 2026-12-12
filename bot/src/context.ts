@@ -4,12 +4,20 @@ import { readCommitEvidence } from '../../policy/gitlab-facts.js';
 import { gitlabFreezeActive } from '../../policy/freeze.js';
 import { z } from 'zod';
 import { readProtected, requireSop } from '../../constitution/verify-sop-dag.js';
-import { freezeActive, loadPolicy, sha, type Evidence, type ReleaseFacts, type ReleaseRequest } from '../../policy/release.js';
+import { freezeActive, loadPolicy, sha, type Evidence, type Manifest, type ReleaseFacts, type ReleaseRequest } from '../../policy/release.js';
 import type { Binding } from './auth.js';
-import { GitLab, issuePath, type Project } from './gitlab.js';
+import { GitLab, issuePath, sha256, type Project } from './gitlab.js';
 import { redact } from './issue-ux.js';
 
 export type FactsReader = (request: Omit<ReleaseRequest, 'image_digest'> & { image_digest?: string }) => Promise<ReleaseFacts>;
+type ActiveCard = { hash: string; manifest: string; note: number; pipeline: number | null };
+type ReleaseCandidate = {
+  git_sha: string;
+  image_digest: string;
+  build_url: string;
+  staging_url: string | null;
+  accepted_pre_env_evidence: string[];
+};
 type MergeRequest = {
   iid: number;
   project_id: number;
@@ -51,15 +59,50 @@ function rulePaths(root: string) {
   return paths.sort();
 }
 
+function summarizeNoteBody(raw: string, isBotNote: boolean) {
+  const body = raw.replace(/\r?\n\r?\n<!-- detent[:\w-]+ -->\s*$/, '');
+  if (!isBotNote && !raw.includes('<!-- detent-')) return body;
+  return body
+    .replace(/<details><summary>冻结清单 JSON<\/summary>[\s\S]*?<\/details>/g, '[冻结清单 JSON 已折叠]')
+    .replace(/<details><summary>Policy parameters<\/summary>[\s\S]*?<\/details>/g, '[SOP 参数 JSON 已折叠]')
+    .replace(/```mermaid[\s\S]*?```/g, '[Mermaid 流程图已折叠]');
+}
+
+function proposalSnapshot(active: ActiveCard | undefined, url: string) {
+  if (!active) return null;
+  const m = JSON.parse(active.manifest) as Manifest;
+  return {
+    manifest_sha256: active.hash,
+    proposal_note_id: active.note,
+    proposal_url: active.note ? `${url}#note_${active.note}` : null,
+    pipeline_id: active.pipeline && active.pipeline > 0 ? active.pipeline : null,
+    service: m.service,
+    target_env: m.target_env,
+    git_sha: m.git_sha,
+    image_digest: m.image_digest,
+    expected_prod_base_sha: m.expected_prod_base_sha,
+    evidence_expires_at: m.evidence_expires_at,
+    risk_tier: m.risk_tier,
+    escalation_flags: m.escalation_flags,
+    required_roles: m.required_roles,
+    min_approvals: m.min_approvals,
+    rollout: m.rollout,
+  };
+}
+
 export class ContextReader {
   constructor(
     private gl: GitLab,
     private root: string,
+    private activeCard?: (key: Pick<Binding, 'projectId' | 'issueIid'>) => ActiveCard | undefined,
   ) {}
   async read(actor: Binding, options: z.input<typeof contextInput>) {
     const settings = contextInput.parse(options);
     const [issue, notes] = await Promise.all([this.gl.issue(actor), this.gl.notes(actor)]);
-    const timeline = notes.filter((n) => !n.system).slice(0, 20);
+    const progressTag = '<!-- detent:' + sha256('turn:' + actor.triggerEventId) + ' -->';
+    const timeline = notes.filter((n) => !n.system && !(
+      n.author.id === this.gl.botId && n.body.endsWith(progressTag) && n.body.startsWith('已受理，正在处理本次工单。')
+    )).slice(0, 20);
     const text = [
       issue.title,
       issue.description,
@@ -82,6 +125,13 @@ export class ContextReader {
       settings.rule_paths?.length ? [...new Set(settings.rule_paths)] : undefined;
     const linked: Record<string, unknown>[] = [];
     const seen = new Set<string>();
+    const pipelineTraces = new Map<string, ReturnType<GitLab['failedJobs']>>();
+    const failedJobs = (project: number, pipeline: number) => {
+      const key = project + ':' + pipeline;
+      if (!pipelineTraces.has(key))
+        pipelineTraces.set(key, this.gl.failedJobs(project, pipeline).catch(() => []));
+      return pipelineTraces.get(key)!;
+    };
     const visit = async (p: number, kind: string, iid: number) => {
       const key = p + kind + iid;
       if (
@@ -113,7 +163,7 @@ export class ContextReader {
             pipeline_status: mr.head_pipeline?.status ?? 'unknown',
             ...(mr.head_pipeline && ['failed', 'canceled', 'manual'].includes(mr.head_pipeline.status) &&
               Number.isSafeInteger(mr.head_pipeline.id)
-              ? { failed_jobs: await this.gl.failedJobs(p, mr.head_pipeline.id!).catch(() => []) }
+              ? { failed_jobs: await failedJobs(p, mr.head_pipeline.id!) }
               : {}),
           });
         }
@@ -169,12 +219,22 @@ export class ContextReader {
         author: issue.author.id,
         speaker: actor.speakerUsername,
         url: issue.web_url,
-        timeline: timeline.map((n) => n.body),
+        timeline: timeline.toReversed().map((n) => ({
+          id: n.id,
+          ...(n.created_at && { created_at: n.created_at }),
+          author_role: n.author.id === this.gl.botId ? 'bot' as const : 'human' as const,
+          author_id: n.author.id,
+          ...(n.author.username && { author_username: n.author.username }),
+          url: `${issue.web_url}#note_${n.id}`,
+          body: summarizeNoteBody(n.body, n.author.id === this.gl.botId),
+        })),
       },
+      active_proposal: proposalSnapshot(this.activeCard?.(actor), issue.web_url),
       ...(selectedPaths && {
         rules: Object.fromEntries(selectedPaths.map((path) => [path, readProtected(this.root, path)])),
       }),
       linked_items: linked,
+      release_candidate: null as ReleaseCandidate | null,
       pre_env_evidence: [] as Evidence[],
       service_context: {
         service: service ?? null,
@@ -212,7 +272,7 @@ export class ContextReader {
         if (group) group.push(mr);
         else commits.set(key, [mr]);
       }
-      const stagingJobs = await Promise.all([...commits.values()].map(async (mrs) => {
+      await Promise.all([...commits.values()].map(async (mrs) => {
         const p = Number(mrs[0].project_id);
         const gitSha = String(mrs[0].git_sha);
         try {
@@ -221,7 +281,11 @@ export class ContextReader {
           if (targetHead?.protected !== true) throw Error('unprotected_default_branch');
           const refs = new URLSearchParams([['refs[]', sha.parse(gitSha)], ['refs[]', sha.parse(targetHead.commit.id)]]);
           const base = await this.gl.api<{ id: string }>(`/projects/${p}/repository/merge_base?${refs}`);
-          for (const mr of mrs) mr.included_in_default_head = base.id === gitSha;
+          const matchesHead = gitSha === targetHead.commit.id;
+          for (const mr of mrs) {
+            mr.included_in_default_head = base.id === gitSha;
+            mr.matches_default_head = matchesHead;
+          }
           if (base.id !== gitSha) throw Error('commit_outside_default_branch');
           const { build, staging } = await readCommitEvidence(this.gl, p, targetProject.default_branch, service, gitSha, true);
           if (!build) throw Error('missing_build');
@@ -230,18 +294,21 @@ export class ContextReader {
             mr.build_url = build.url;
             if (staging) mr.staging_url = staging.url;
           }
-          return staging;
+          // Only one (project, SHA) group can match this Issue's protected default head.
+          if (p === actor.projectId && matchesHead) {
+            result.release_candidate = {
+              git_sha: gitSha,
+              image_digest: build.digest,
+              build_url: build.url,
+              staging_url: staging?.url ?? null,
+              accepted_pre_env_evidence: staging ? [build.url, staging.url] : [build.url],
+            };
+            if (staging) result.pre_env_evidence.push(staging);
+          }
         } catch {
           for (const mr of mrs) mr.evidence_status = 'unknown';
         }
       }));
-      const seenJobs = new Set<number>();
-      for (const staging of stagingJobs) {
-        if (staging && !seenJobs.has(staging.job_id)) {
-          seenJobs.add(staging.job_id);
-          result.pre_env_evidence.push(staging);
-        }
-      }
     }
     return JSON.parse(
       JSON.stringify(result, (_key, value) => (typeof value === 'string' ? redact(value) : value)),

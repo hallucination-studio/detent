@@ -39,6 +39,16 @@ describe('protected MR gate', () => {
   beforeAll(() => {
     root = mkdtempSync(join(tmpdir(), 'detent-gate-repo-'));
     for (const dir of ['constitution', 'policy', 'sop']) cpSync(dir, join(root, dir), { recursive: true });
+    file = join(root, 'sop/services/orders.sop.yml');
+    writeFileSync(
+      file,
+      stringify({
+        apiVersion: 'detent.sop/v1',
+        service: 'orders',
+        extends: 'sop/blueprints/standard-cd.sop.yml',
+        freeze_windows: [{ cron: '0 20-22 * * *', tz: 'Asia/Shanghai', allow_break_glass: false }],
+      }),
+    );
     git('init', '-b', 'main');
     git('config', 'user.name', 'Fixture');
     git('config', 'user.email', 'fixture@example.test');
@@ -46,7 +56,6 @@ describe('protected MR gate', () => {
     git('commit', '-m', 'protected policy');
     base = git('rev-parse', 'HEAD');
     git('checkout', '-b', 'candidate');
-    file = join(root, 'sop/services/orders.sop.yml');
     const proposal = parse(readFileSync(file, 'utf8'));
     proposal.overrides = { prod_canary: { steps: [5, 30, 100] } };
     proposal.freeze_windows[0].cron = '0 19-23 * * *';

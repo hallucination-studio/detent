@@ -1,4 +1,4 @@
-# extends 继承合并：risk_escalation 按基类在前、子 SOP 在后追加；overrides 按阶段 id 合并 with 参数；stages 与 freeze_windows 若在子 SOP 声明则整体替换基类。
+# extends 继承合并：risk_escalation 按基类在前、子 SOP 在后追加；overrides 按阶段 id 合并 with 参数；stages 与 freeze_windows 若在子 SOP 声明则整体替换基类；freeze_windows[].cron 形如 "0 start-end * * *"，表示半开小时区间 [start:00, end:00)。
 apiVersion: detent.sop/v1
 risk_escalation:
   - when: {diff_matches: ["migrations/**/*.sql", "src/payment/**"]}

@@ -375,6 +375,84 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
   }
 }, 30_000);
 
+it.each(['failed', 'canceled'])('wakes only for the delivery child pipeline on manual then %s', async (status) => {
+  const dir = await mkdtemp(join(tmpdir(), 'detent-mirror-'));
+  const f = new Fixture();
+  const turns: unknown[] = [];
+  const bot = createBot({ dataRoot: dir, root, projectIds: [1], repo: 1, turnKey: 'turn',
+    callbackKey: 'callback', webhookKey: 'hook' }, f.gl, async (job) => {
+    turns.push({ issue: job.actor.issueIid, ...job.event });
+    return '已检查流水线。';
+  });
+  try {
+    const actor: Binding = {
+      projectId: 1, issueIid: 320, speakerId: 1, speakerUsername: 'user1',
+      triggerEventId: 'proposal', eventKind: 'issue_comment',
+    };
+    const card = await bot.tools.propose(actor, proposal);
+    const parent = await bot.tools.approve({ ...actor, eventKind: 'approval_event' }, card.manifest_sha256);
+    f.bridges.set(parent, [{ downstream_pipeline: { id: 101, project_id: 1 } }]);
+    bot.http.listen(0, '127.0.0.1');
+    await once(bot.http, 'listening');
+    const endpoint = 'http://127.0.0.1:' + (bot.http.address() as AddressInfo).port + '/webhooks/gitlab';
+    let id = 0;
+    async function send(payload: object) {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'x-gitlab-token': 'hook', 'x-gitlab-event-uuid': 'event-' + ++id },
+        body: JSON.stringify({ project: { id: 1 }, ...payload }),
+      });
+      expect(response.status).toBe(202);
+      await bot.queue.idle();
+    }
+    for (const transition of ['manual', status]) {
+      await send({ object_kind: 'build', pipeline_id: 101, build_status: transition });
+      await send({ object_kind: 'pipeline', object_attributes: { id: 101, status: transition } });
+      await send({ object_kind: 'pipeline', object_attributes: { id: parent, status: transition } });
+    }
+    expect(turns).toMatchObject([
+      { issue: 320, kind: 'pipeline', pipeline_id: 101, status: 'manual' },
+      { issue: 320, kind: 'pipeline', pipeline_id: 101, status,
+        failed_jobs: expect.arrayContaining([expect.objectContaining({ log_tail: expect.stringContaining('probe failed') })]),
+      },
+    ]);
+    expect(bot.queue.db.prepare('SELECT count(*) AS count FROM inbox').get()).toEqual({ count: 2 });
+    expect(f.labels.get(320)).toEqual(['bot::blocked']);
+  } finally {
+    await bot.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(['bot::blocked', 'bot::done'])('ignores a queued manual pipeline event after %s', async (label) => {
+  const dir = await mkdtemp(join(tmpdir(), 'detent-late-manual-'));
+  const f = new Fixture();
+  let turns = 0;
+  const bot = createBot({ dataRoot: dir, root, projectIds: [1], repo: 1, turnKey: 'turn',
+    callbackKey: 'callback', webhookKey: 'hook' }, f.gl, async () => {
+    turns++;
+    return 'OK';
+  });
+  try {
+    bot.queue.put({
+      actor: {
+        projectId: 1, issueIid: 320, speakerId: 0, speakerUsername: 'system:pipeline_event',
+        triggerEventId: 'late-manual', eventKind: 'pipeline_event',
+      },
+      event: { kind: 'pipeline', pipeline_id: 101, status: 'manual' },
+    });
+    f.labels.set(320, [label]);
+    bot.queue.start();
+    await bot.queue.idle();
+    expect(f.labels.get(320)).toEqual([label]);
+    expect(f.requests).toEqual(['GET /projects/1/issues/320']);
+    expect(turns).toBe(0);
+  } finally {
+    await bot.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it('wakes on a described issue or human note and quietly accepts empty open/reopen events', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'detent-wakeups-'));
   const f = new Fixture();

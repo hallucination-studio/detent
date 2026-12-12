@@ -64,6 +64,10 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
   async function consume(job: Job) {
     const a = job.actor;
     if (!(await gl.actorPermitted(a))) throw Error('access_denied');
+    if (a.eventKind === 'pipeline_event' && job.event.status === 'manual') {
+      const existing = await gl.issue(a);
+      if (existing.labels.includes('bot::blocked') || existing.labels.includes('bot::done')) return;
+    }
     await gl.putNote(a, progress(job), '已受理，正在处理本次工单。');
     await gl.state(a, 'bot::working');
     await tools.serial(a, async () => {
@@ -95,7 +99,9 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     if (current.labels.includes('bot::working') || current.labels.includes('bot::deploying')) {
       const blocked =
         a.eventKind === 'rollback_alert' ||
-        ['failed', 'rolled_back', 'FAILED', 'ROLLED_BACK'].includes(String(job.event.status));
+        ['failed', 'canceled', 'rolled_back', 'FAILED', 'CANCELED', 'ROLLED_BACK'].includes(
+          String(job.event.status),
+        );
       await gl.state(
         a,
         blocked
@@ -223,12 +229,22 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     const keys = queue.db
       .prepare("SELECT project,issue FROM proposals WHERE pipeline=? AND state='active'")
       .all(pipelineId);
-    if (!keys.length && project === cfg.repo) {
+    type Bridge = { downstream_pipeline?: { id: number; project_id: number } };
+    if (keys.length && project === cfg.repo) {
+      // Once the child exists, the parent mirrors its status without the child's job traces.
+      const bridges = await gl.list<Bridge>('/projects/' + project + '/pipelines/' + pipelineId + '/bridges');
+      if (
+        bridges.some(
+          (b) => b.downstream_pipeline?.project_id === project && Number.isSafeInteger(b.downstream_pipeline.id),
+        )
+      )
+        return;
+    } else if (!keys.length && project === cfg.repo) {
       const parents = queue.db
         .prepare("SELECT project,issue,pipeline FROM proposals WHERE state='active' AND pipeline>0")
         .all();
       for (const parent of parents) {
-        const bridges = await gl.list<{ downstream_pipeline?: { id: number; project_id: number } }>(
+        const bridges = await gl.list<Bridge>(
           '/projects/' + project + '/pipelines/' + parent.pipeline + '/bridges',
         );
         if (
@@ -239,7 +255,9 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
           keys.push(parent);
       }
     }
-    if (!keys.length && cfg.projectIds.includes(project)) {
+    const proposalMatched = keys.length > 0;
+    if (proposalMatched && payload.object_kind !== 'pipeline') return;
+    if (!proposalMatched && cfg.projectIds.includes(project)) {
       const pipeline = await gl.api<{ sha: string }>(`/projects/${project}/pipelines/${pipelineId}`);
       const commit = z
         .string()

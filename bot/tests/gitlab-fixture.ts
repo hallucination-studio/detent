@@ -9,6 +9,7 @@ export class Fixture {
   notes = new Map<number, Note[]>();
   closedIssues = new Set<number>();
   closesIssues: number[] = [];
+  bridges = new Map<number, { downstream_pipeline: { id: number; project_id: number } }[]>();
   labels = new Map<number, string[]>();
   denied = new Set<string>();
   requests: string[] = [];
@@ -47,7 +48,7 @@ export class Fixture {
       return json(this.closesIssues.length ? [{ iid: 1, project_id: 1 }] : []);
     if (path.endsWith('/closes_issues'))
       return json(this.closesIssues.map((iid) => ({ iid, project_id: 1 })));
-    if (path.endsWith('/bridges')) return json([]);
+    if ((m = match(/\/pipelines\/(\d+)\/bridges$/))) return json(this.bridges.get(+m[1]) ?? []);
     if (path.endsWith('/pipelines/12')) return json({ id: 12, sha });
     if ((m = match(/^\/users\/(\d+)$/)))
       return json({
@@ -124,7 +125,7 @@ export class Fixture {
     }
     const file = this.files.get(u.searchParams.get('ref') ?? '');
     if (path.endsWith('/pipelines')) return json([{ id: 12, sha, ref: 'main', source: 'push' }]);
-    if (path.endsWith('/pipelines/100/jobs')) {
+    if (path.endsWith('/pipelines/100/jobs') || path.endsWith('/pipelines/101/jobs')) {
       const statuses = ['success', 'failed', 'manual', 'canceled', 'manual', 'failed', 'failed'];
       return json(statuses.map((status, id) => ({
         id: 50 + id, status, name: 'verify-' + id, stage: 'verify', failure_reason: 'script_failure',

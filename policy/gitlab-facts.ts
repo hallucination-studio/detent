@@ -28,9 +28,9 @@ interface BaselineOptions {
   targetTier?: SecurityTier;
   prodTargetEnv?: string;
 }
-function deployments(projectId: number, name: string) {
+function deployments(projectId: number, name: string, successOnly = true) {
   return '/projects/' + projectId + '/deployments?environment=' + segment(name) +
-    '&status=success&order_by=id&sort=desc&per_page=1';
+    (successOnly ? '&status=success' : '') + '&order_by=id&sort=desc&per_page=1';
 }
 async function installedSha(gl: GitLabRead, projectId: number, ref: string, name: string) {
   const rows = await gl.api<{ sha: string; ref: string; environment: { name: string }; status: string }[]>(
@@ -90,33 +90,33 @@ interface ReceiptLookup {
   now?: Date;
 }
 
-// Only an absent deployment permits legacy staging evidence. An invalid one vetoes promotion.
+// Only an empty Detent deployment history permits legacy staging evidence.
 async function probePromotion(gl: GitLabRead, opts: ReceiptLookup): Promise<Evidence | null | undefined> {
   const { sourceProjectId, sourceDefaultBranch, ciProjectId, service, targetEnv } = opts;
   const name = service + '/' + targetEnv;
   try {
-    const current = await installedSha(gl, sourceProjectId, sourceDefaultBranch, name);
-    if (!current) return undefined;
-    if (current !== opts.gitSha) return null;
-    const ci = '/projects/' + ciProjectId;
-    const { default_branch: ref } = await gl.api<{ default_branch: string }>(ci);
-    if (!ref || (await gl.api<{ protected: boolean }>(ci + '/repository/branches/' + segment(ref))).protected !== true)
-      return null;
-    // A newer unsuccessful deployment vetoes both older receipts and legacy evidence.
     const rows = await gl.api<{
       status: string; environment: { name: string }; ref: string;
       deployable?: { id: number; status: string; ref: string; web_url: string };
-    }[]>(ci + '/deployments?environment=' + segment(name) + '&order_by=id&sort=desc&per_page=1');
-    if (Array.isArray(rows) && !rows.length) return undefined;
+    }[]>(deployments(ciProjectId, name, false));
+    if (!Array.isArray(rows)) return null;
+    if (!rows.length) return undefined;
     const [dep] = rows;
     const job = dep?.deployable;
-    if (dep?.status !== 'success' || dep.environment?.name !== name || dep.ref !== ref ||
-      !job || job.status !== 'success' || job.ref !== ref || !z.int().positive().safeParse(job.id).success ||
+    if (dep?.status !== 'success' || dep.environment?.name !== name ||
+      !job || job.status !== 'success' || !z.int().positive().safeParse(job.id).success ||
       !z.url().safeParse(job.web_url).success) return null;
+    const ci = '/projects/' + ciProjectId;
+    const { default_branch: ref } = await gl.api<{ default_branch: string }>(ci);
+    if (!ref || dep.ref !== ref || job.ref !== ref) return null;
+    const branch = await gl.api<{ protected: boolean }>(ci + '/repository/branches/' + segment(ref));
+    if (branch.protected !== true) return null;
     const raw = await gl.api(ci + '/jobs/' + job.id + '/artifacts/detent-evidence/receipt.json');
     const receipt = verifyPromotionReceipt(raw, { ...opts, jobId: job.id }, {
       key: opts.attestationKey, now: opts.now,
     });
+    const current = await installedSha(gl, sourceProjectId, sourceDefaultBranch, name);
+    if (current !== opts.gitSha) return null;
     return {
       sha: receipt.git_sha, digest: receipt.artifact_digest, green: true,
       job_id: job.id, url: job.web_url, finished_at: receipt.verified_at, expires_at: receipt.expires_at,

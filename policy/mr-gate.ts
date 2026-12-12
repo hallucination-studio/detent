@@ -236,7 +236,8 @@ async function review(
       const before = existsSync(join(root, file)) ? requireSop(file, { root }) : null;
       const after = requireSop(file, { content, root: candidateRoot });
       const service = sopTargetService(file, after);
-      if (service) requireServiceBinding(policy, origin, service);
+      const targets = new Set([service, ...(after.scope ?? [])].filter((s): s is string => !!s));
+      for (const target of targets) requireServiceBinding(policy, origin, target);
       const replay = runShadowReplay(after, undefined, candidateRoot, { service });
       const yaml = compileSop(file, { content, root: candidateRoot, service, policy });
       const lint = await gl.api<{ valid: boolean }>('/projects/' + project + '/ci/lint', 'POST', {

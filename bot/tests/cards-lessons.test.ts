@@ -901,7 +901,72 @@ it('keeps unregistered projects readable while rejecting another tenant’s rele
         rationale: 'review', rollout_mode: 'default',
       })).rejects.toThrow('service_project_denied');
     }
+    const blueprint = 'sop/blueprints/standard-cd.sop.yml';
+    for (const dry_run of [true, false])
+      await expect(tools.call(alice, 'propose_sop_change', {
+        target_sop_path: blueprint, yaml_content: readFileSync(join(dir, blueprint), 'utf8'),
+        rationale: 'review', rollout_mode: 'default', dry_run,
+      })).rejects.toThrow('service_project_denied');
+    expect(f.proposals).toEqual([]);
     expect(f.requests.slice(start).filter((r) => !r.startsWith('GET '))).toEqual([]);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('checks every service in a shared SOP scope before validation or MR creation', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'detent-scope-'));
+  const db = new DatabaseSync(':memory:');
+  try {
+    for (const path of ['policy', 'constitution', 'sop'])
+      cpSync(join(root, path), join(dir, path), { recursive: true });
+    const config = loadPolicy(dir).environments;
+    config.services = {
+      orders: config.services.orders,
+      billing: { ...structuredClone(config.services.orders), projects: ['team/billing'] },
+    };
+    writeFileSync(join(dir, 'policy/environments.yml'), stringify(config));
+    const f = new Fixture();
+    const project = await f.gl.project(1);
+    vi.spyOn(f.gl, 'project').mockResolvedValue({ ...project, path_with_namespace: 'team/billing' });
+    const tools = new DeliveryTools(db, f.gl, dir, 1);
+    const change = (scope: string[], dry_run: boolean) => tools.call(alice, 'propose_sop_change', {
+      target_sop_path: 'sop/custom.sop.yml',
+      yaml_content: stringify({ apiVersion: 'detent.sop/v1', extends: 'sop/blueprints/standard-cd.sop.yml', scope }),
+      rationale: 'review', rollout_mode: 'scoped', dry_run,
+    });
+    expect(await change(['billing'], true)).toMatchObject({ status: 'validated' });
+    for (const dry_run of [true, false]) {
+      await expect(change(['orders'], dry_run)).rejects.toThrow('service_project_denied');
+      await expect(change(['billing', 'orders'], dry_run)).rejects.toThrow('service_project_denied');
+    }
+    expect(f.proposals).toEqual([]);
+    expect(f.requests.filter((r) => !r.startsWith('GET '))).toEqual([]);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each(['binding', 'service'])('invalidates an active card when its %s is removed', async (removed) => {
+  const dir = mkdtempSync(join(tmpdir(), 'detent-revoked-'));
+  const db = new DatabaseSync(':memory:');
+  try {
+    for (const path of ['policy', 'constitution', 'sop'])
+      cpSync(join(root, path), join(dir, path), { recursive: true });
+    const f = new Fixture();
+    const tools = new DeliveryTools(db, f.gl, dir, 1);
+    const proposal = await tools.call(alice, 'propose_release', release);
+    expect(tools.active(alice)?.hash).toBe(proposal.manifest_sha256);
+    const config = loadPolicy(dir).environments;
+    if (removed === 'service') delete config.services.orders;
+    else config.services.orders.projects = ['team/other'];
+    writeFileSync(join(dir, 'policy/environments.yml'), stringify(config));
+    await tools.refresh(alice);
+    expect(tools.active(alice)).toBeUndefined();
+    expect(f.notes.get(320)?.at(-1)?.body).toContain('drifted');
+    expect(f.labels.get(320)).toEqual(['bot::blocked']);
   } finally {
     db.close();
     rmSync(dir, { recursive: true, force: true });
@@ -932,6 +997,75 @@ it.each(['prod', 'staging'])('invalidates a staging card when only the %s deploy
   }
 });
 
+function regionalReceipts(f: Fixture) {
+  const ci = 'https://gitlab.example/team/detent';
+  const probes: string[] = [];
+  const jobs = [
+    { id: 123, target_env: 'pre', tier: 'pre_prod' },
+    { id: 124, target_env: 'prod-cn', tier: 'prod' },
+  ].map((j) => ({ ...j, web_url: ci + '/-/jobs/' + j.id, ref: 'main', status: 'success' }));
+  const gl = new GitLab(f.gl.base, 'fixture', 99, 'mr-fixture', async (input, init) => {
+    const u = new URL(String(input));
+    const path = u.pathname.replace('/api/v4', '');
+    if (path === '/projects/2')
+      return Response.json({ id: 2, default_branch: 'main', web_url: ci, path_with_namespace: 'team/detent' });
+    if (path === '/projects/2/deployments') {
+      const name = u.searchParams.get('environment')!;
+      probes.push(name);
+      const job = jobs.find((j) => 'orders/' + j.target_env === name);
+      return Response.json(job ? [{ status: 'success', ref: 'main', environment: { name }, deployable: job }] : []);
+    }
+    for (const job of jobs) {
+      const endpoint = '/projects/2/jobs/' + job.id;
+      if (path === endpoint) return Response.json(job);
+      if (path === endpoint + '/artifacts/detent-evidence/receipt.json')
+        return Response.json({
+          version: 1, service: 'orders', source_project_id: 1, ci_project_id: 2, pipeline_id: 101, job_id: job.id,
+          build_job_id: 7, target_env: job.target_env, tier: job.tier, git_sha: sha, artifact_digest: digest,
+          manifest_sha256: '1'.repeat(64), outcome: 'SUCCEEDED', signature: '2'.repeat(64),
+          verified_at: f.finished, expires_at: new Date(Date.now() + 3600000).toISOString(),
+        });
+    }
+    return f.transport(input, init);
+  });
+  return { gl, ci, jobs, probes };
+}
+
+it('exposes tier approvers and probes each prerequisite once across pre → prod-cn → prod-eu', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'detent-regions-'));
+  const db = new DatabaseSync(':memory:');
+  try {
+    for (const path of ['policy', 'constitution', 'sop'])
+      cpSync(join(root, path), join(dir, path), { recursive: true });
+    const { environments, approvers } = loadPolicy(dir);
+    const { staging, prod } = environments.services.orders.targets;
+    environments.services.orders.targets = {
+      'prod-eu': { ...prod, requires: ['prod-cn'] },
+      'prod-cn': { ...structuredClone(prod), requires: ['pre'] },
+      pre: { ...staging, requires: [] },
+    };
+    const tiers = { pre_prod: [], prod: ['prod_approver'] };
+    writeFileSync(join(dir, 'policy/environments.yml'), stringify(environments));
+    writeFileSync(join(dir, 'policy/approvers.yml'), stringify({ ...approvers, tiers }));
+    const f = new Fixture();
+    f.deployments.set('orders/pre', sha);
+    f.deployments.set('orders/prod-cn', sha);
+    const { gl, jobs: [pre, cn], probes } = regionalReceipts(f);
+    const tools = new DeliveryTools(db, gl, dir, 2);
+    const context = await tools.call(alice, 'read_issue_context', {});
+    expect(probes).toEqual(['orders/pre', 'orders/prod-cn']);
+    expect(context.service_context.policy_context.approvers.tiers).toEqual(tiers);
+    expect(context.release_candidate.staging_url).toBe(pre.web_url);
+    expect(context.release_candidate.accepted_pre_env_evidence).toEqual([url + '/-/jobs/7', pre.web_url, cn.web_url]);
+    expect(context.pre_env_evidence).toEqual([
+      expect.objectContaining({ url: pre.web_url }), expect.objectContaining({ url: cn.web_url }),
+    ]);
+  } finally {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it('surfaces a custom pre-production receipt and restricts cross-project citations to Detent jobs', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'detent-pre-'));
   const db = new DatabaseSync(':memory:');
@@ -948,24 +1082,7 @@ it('surfaces a custom pre-production receipt and restricts cross-project citatio
     const f = new Fixture();
     f.deployments.set('orders/pre', sha);
     f.deployments.set('orders/prod-eu', 'b'.repeat(40));
-    const ci = 'https://gitlab.example/team/detent';
-    const job = { id: 123, web_url: ci + '/-/jobs/123', ref: 'main', status: 'success' };
-    const gl = new GitLab(f.gl.base, 'fixture', 99, 'mr-fixture', async (input, init) => {
-      const path = new URL(String(input)).pathname.replace('/api/v4', '');
-      if (path === '/projects/2')
-        return Response.json({ id: 2, default_branch: 'main', web_url: ci, path_with_namespace: 'team/detent' });
-      if (path === '/projects/2/deployments')
-        return Response.json([{ status: 'success', ref: 'main', environment: { name: 'orders/pre' }, deployable: job }]);
-      if (path === '/projects/2/jobs/123') return Response.json(job);
-      if (path === '/projects/2/jobs/123/artifacts/detent-evidence/receipt.json')
-        return Response.json({
-          version: 1, service: 'orders', source_project_id: 1, ci_project_id: 2, pipeline_id: 101, job_id: 123,
-          build_job_id: 7, target_env: 'pre', tier: 'pre_prod', git_sha: sha, artifact_digest: digest,
-          manifest_sha256: '1'.repeat(64), outcome: 'SUCCEEDED', signature: '2'.repeat(64),
-          verified_at: f.finished, expires_at: new Date(Date.now() + 3600000).toISOString(),
-        });
-      return f.transport(input, init);
-    });
+    const { gl, ci, jobs: [job] } = regionalReceipts(f);
     const tools = new DeliveryTools(db, gl, dir, 2);
     const context = await tools.call(alice, 'read_issue_context', {});
     expect(context.service_context).toMatchObject({

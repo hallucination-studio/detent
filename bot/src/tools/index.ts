@@ -13,6 +13,7 @@ import {
   prodTargetForService,
   requireServiceBinding,
   resolveEffectiveSop,
+  servicesForProject,
   sopTargetService,
   releaseRequest,
   type Manifest,
@@ -131,18 +132,21 @@ export class DeliveryTools {
     if (checkBase) {
       const project = await this.gl.project(key.projectId);
       const policy = loadPolicy(this.root);
-      const contract = policy.environments.services[m.service];
-      const target = contract?.targets?.[m.target_env];
-      if (!target?.tier || (m.target_tier && m.target_tier !== target.tier))
-        return this.invalidate(key, card, 'drifted');
       let baseline;
       try {
+        const { contract } = requireServiceBinding(policy, {
+          projectId: key.projectId, pathWithNamespace: project.path_with_namespace,
+        }, m.service);
+        const target = contract.targets[m.target_env];
+        if (!target?.tier || (m.target_tier && m.target_tier !== target.tier))
+          return this.invalidate(key, card, 'drifted');
         baseline = await readBaselines(
           this.gl, key.projectId, project.default_branch, m.service, m.target_env, m.git_sha,
           { targetTier: target.tier, prodTargetEnv: prodTargetForService(contract) },
         );
       } catch (error) {
-        if (error instanceof Error && error.message === 'unverified_baseline')
+        if (error instanceof Error &&
+          ['service_project_denied', 'unknown_service', 'unverified_baseline'].includes(error.message))
           return this.invalidate(key, card, 'drifted');
         throw error;
       }
@@ -268,7 +272,6 @@ export class DeliveryTools {
   async approve(actor: Binding, hash: string) {
     return this.serial(actor, async () => {
       if (!(await this.gl.actorPermitted(actor, true))) throw Error('access_denied');
-      await this.refresh(actor);
       const card = this.active(actor);
       if (!card || card.hash !== hash || !card.note) throw Error('inactive proposal');
       const manifest: Manifest = JSON.parse(card.manifest);
@@ -277,6 +280,9 @@ export class DeliveryTools {
       requireServiceBinding(policy, {
         projectId: actor.projectId, pathWithNamespace: source.path_with_namespace,
       }, manifest.service);
+      // Refresh may write to the Issue, so authorize the service first.
+      await this.refresh(actor);
+      if (this.active(actor)?.hash !== hash) throw Error('inactive proposal');
       if (
         (manifest.target_tier ? manifest.target_tier === 'prod' : manifest.target_env === 'prod') &&
         (manifest.speakerId === actor.speakerId ||
@@ -347,13 +353,13 @@ export class DeliveryTools {
     const after = verifySop(input.target_sop_path, { root: this.root, content });
     if (!after.ok) return { status: 'rejected' as const, ...after };
     const proposed = requireSop(input.target_sop_path, { root: this.root, content });
+    const policy = loadPolicy(this.root);
+    const project = await this.gl.project(actor.projectId);
+    const projectRef = { projectId: actor.projectId, pathWithNamespace: project.path_with_namespace };
+    if (!servicesForProject(policy, projectRef).length) throw Error('service_project_denied');
     const service = sopTargetService(input.target_sop_path, proposed);
-    if (service) {
-      const project = await this.gl.project(actor.projectId);
-      requireServiceBinding(loadPolicy(this.root), {
-        projectId: actor.projectId, pathWithNamespace: project.path_with_namespace,
-      }, service);
-    }
+    const targets = new Set([service, ...(proposed.scope ?? [])].filter((s): s is string => !!s));
+    for (const target of targets) requireServiceBinding(policy, projectRef, target);
     const replay = runShadowReplay(proposed, undefined, this.root, { service });
     const effective_rollout = {
       mode: proposed.mode ?? 'default',

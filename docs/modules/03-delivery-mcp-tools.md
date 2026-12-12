@@ -32,7 +32,7 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
 | `include_linked_mrs` | 默认 `true`。解析显式 Issue、MR 引用与关联 MR，跨项目读取须通过发言人权限核验。 |
 | `include_recent_releases` | `recent_releases` 返回的近期部署数量，默认 5，范围 0–10。 |
 
-`service_context` 始终包含 `service`、排序后的 `available_services` 与 `available_rule_paths`、`protected_default_head`、`sop_path`、`current_prod_sha` 和 `freeze`。未登记项目返回 `available_services: []`，可按读权检索经验。绑定后 `policy_context` 包含服务契约与审批配置。`sop_path` 按契约指定路径、同名服务文件、标准蓝图解析，`sop` 包含所选服务身份。`current_prod_sha` 优先取生产层级的 `prod`，否则取按名称排序的首个生产目标。冻结窗约束发布准入，机械回滚由指标越线触发。
+`service_context` 始终包含 `service`、排序后的 `available_services` 与 `available_rule_paths`、`protected_default_head`、`sop_path`、`current_prod_sha` 和 `freeze`。未登记项目返回 `available_services: []`，可按读权检索经验。绑定后 `policy_context` 包含服务契约，`policy_context.approvers` 包含 `environments`、`roles` 和已配置的 `tiers`。`sop_path` 按契约指定路径、同名服务文件、标准蓝图解析，`sop` 包含所选服务身份。`current_prod_sha` 优先取生产层级的 `prod`，否则取按名称排序的首个生产目标。冻结窗约束发布准入，机械回滚由指标越线触发。
 
 选读或全量读取时，顶层 `rules` 按路径返回声明式 YAML 原文，范围为宪法条款、环境策略、审批角色、积木清册和 `sop/blueprints/`、`sop/services/` 下的直接 SOP 文件。标准蓝图注释说明继承合并，积木清册注释说明环境绑定与阈值单位。
 
@@ -40,7 +40,9 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
 | --- | --- |
 | 工单历史 | `issue.timeline` 过滤系统评论和本轮受理占位后，按时间正序列出最近 20 条评论。每条含 `id`、`author_role`（`human` 或 `bot`）、`author_id`、`url`、`body`，可选 `created_at` 和 `author_username`。历史卡片折叠清单、参数 JSON 和 Mermaid，保留摘要、确认指令、回放结论和实证链接。 |
 | 当前确认卡 | `active_proposal` 来自原单有效的冻结清单，含 `manifest_sha256`、评论 ID 与链接、已确认的流水线 ID、服务、目标名、`target_tier`、提交、制品、`expected_prod_base_sha`、`target_baseline_sha`、`rollback_sha`、有效期、风险、审批和放量。无有效卡时为 `null`。 |
-| 当前发布候选 | `release_candidate` 仅复用本项目关联 MR 中与 `protected_default_head` 完全相同的已核实构建，含 `git_sha`、`image_digest`、`build_url`、`staging_url` 和可引用的链接数组 `accepted_pre_env_evidence`。顶层 `pre_env_evidence` 仅收录该提交的预生产实证，`staging_url` 指向首个有效预生产作业。无匹配构建时分别为 `null` 和 `[]`。 |
+| 当前发布候选 | `release_candidate` 仅复用本项目关联 MR 中与 `protected_default_head` 完全相同的已核实构建，含 `git_sha`、`image_digest`、`build_url`、`staging_url` 和可引用的链接数组 `accepted_pre_env_evidence`。顶层 `pre_env_evidence` 收录该提交的有效前置实证，`staging_url` 指向首个有效预生产作业。无匹配构建时分别为 `null` 和 `[]`。 |
+
+实证查询覆盖全部 `pre_prod` 目标和各生产目标 `requires` 中的直接依赖，按目标名去重、排序，按实际层级核验。对于 `pre → prod-cn → prod-eu`，`pre_env_evidence` 收录 `pre` 和 `prod-cn` 的有效回执，`accepted_pre_env_evidence` 包含构建与两项回执的作业链接，`staging_url` 指向 `pre`。
 
 `linked_items` 保留关联工单、各 MR 的合入 SHA、流水线状态、构建和预生产作业链接或实证缺口。`included_in_default_head` 表示主干包含该提交，`matches_default_head` 表示该提交即主干头。服务确定后，同一项目和 SHA 共用实证查询。同次读取按项目和流水线 ID 复用 `failed`、`canceled`、`manual` 作业诊断，最多五个作业，每段脱敏日志尾部最多 4,000 字符。
 
@@ -58,9 +60,9 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
 
 服务端从授权项目的受保护构建和目标策略生成冻结清单与双栏确认卡。目标名称遵循 `^[a-z][a-z0-9_-]{0,62}$`，执行约束由 `tier` 决定。各目标均由原单 `approve <manifest_sha256>` 启动受保护流水线。`dev` 与 `pre_prod` 的 `min_approvals` 为零。`prod` 另需独立审批、风险角色覆盖与 CAS 复验。
 
-确认卡同时锁定生产比较基线 `expected_prod_base_sha` 和目标基线 `target_baseline_sha`。生产目标使用自身最近的默认分支成功部署。非生产目标使用本环境最近的成功部署，缺失时取请求 SHA。生产部署缺失时比较基线取目标基线。`rollback_sha` 始终取目标基线。两条基线任一漂移时原卡标记 `drifted`。
+确认卡同时锁定生产比较基线 `expected_prod_base_sha` 和目标基线 `target_baseline_sha`。生产目标使用自身最近的默认分支成功部署。非生产目标使用本环境最近的成功部署，缺失时取请求 SHA。生产部署缺失时比较基线取目标基线。`rollback_sha` 始终取目标基线。刷新时复核项目与服务绑定，授权撤销、服务移除或任一基线漂移均使原卡标记为 `drifted`。
 
-`pre_env_evidence` 在清单内按前置目标名索引。生产目标的每个直接依赖均须具备同 SHA、同摘要的有效绿灯，`staging` 保留首个预生产实证。Detent 受保护作业的签名回执优先，`staging` 支持业务仓 `staging_verify`。业务部署漂移、失败或回滚回执均阻断晋级。Bot 校验 GitLab 来源、字段与时效，受保护 CI 另行验签。
+`pre_env_evidence` 在清单内按前置目标名索引。生产目标的每个直接依赖均须具备同 SHA、同摘要的有效绿灯，`staging` 保留首个预生产实证。Detent 最新部署与关联作业须成功，签名回执须为 `SUCCEEDED`，业务仓部署须匹配请求 SHA。仅当 Detent 确认该目标的部署记录为空时，`staging` 可使用业务仓 `staging_verify` 实证。Bot 校验 GitLab 来源、字段与时效，受保护 CI 另行验签。
 
 - **输入参数**：
   - `service: string`
@@ -118,7 +120,7 @@ Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`
   - `cited_evidence_urls?: string[]`（可选，本项目可核实的流水线、已成功或失败的作业、提交，或当前 Issue 的 Bot 评论或验收评论链接 `#note_<id>`，也支持 Detent 经验仓已结束的作业链接。）
 - **服务端执行逻辑**：
   1. **权限与路径硬白名单**：服务端验证本轮为真实用户的 `issue_comment`，且 `speakerId` 具有项目 Developer 或更高权限；强制校验 `target_sop_path` 规范化后严格命中 `sop/**/*.sop.yml`（拒绝触碰 `constitution/`、`policy/`、`.gitlab-ci.yml`、`dsh/`、`bot/`、`skills/`）。
-  2. **候选规范化**。候选声明的服务与服务文件名须一致，目标服务须授权给来源项目。显式 `mode` 须与 `rollout_mode` 一致。`scoped` 缺少 `scope` 时按 `service` 或服务文件名补齐。幂等键、校验与候选分支使用同一份规范化 YAML。
+  2. **候选规范化与服务授权**。来源项目须至少绑定一个服务，蓝图提案同样适用。候选声明的服务与服务文件名须一致。显式 `mode` 须与 `rollout_mode` 一致。`scoped` 缺少 `scope` 时按 `service` 或服务文件名补齐。试跑、正式提案和受保护 MR 门禁均逐项核验来源项目对目标服务及 `scope` 内每个服务的授权。幂等键、校验与候选分支使用同一份规范化 YAML。
   3. **受保护校验**。有限 DAG 仅允许认证积木和声明式参数。L0 在每条生产路径上核验制品溯源、预生产实证、人工审批、串行锁与回滚锚点。历史回放、候选边界核验和引用实证须全部通过。
   4. **候选交付**。正式提案按原单、目标路径和内容摘要复用 MR，触发受保护门禁，回写含 Before/After Mermaid 和两组核验计数的审查卡。试跑与拒绝均保留原单评论、标签和 MR 状态。
 - **结构化输出**：

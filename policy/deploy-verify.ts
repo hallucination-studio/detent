@@ -436,17 +436,6 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
           });
         }
       }
-      if (ciProject !== input.projectId && status === 'SUCCEEDED') {
-        const endpoint = '/projects/' + ciProject + '/deployments';
-        const deployments = await gl.api<{ deployable?: { id: number } }[]>(
-          endpoint + '?environment=' + encodeURIComponent(environment) + '&order_by=id&sort=desc&per_page=5',
-        );
-        if (!deployments.some((d) => d.deployable?.id === jobId))
-          await gl.api(endpoint, 'POST', {
-            environment, sha: required('CI_COMMIT_SHA'), ref: required('CI_DEFAULT_BRANCH'),
-            tag: false, status: 'success',
-          });
-      }
       const url = await report(
         status,
         '实测版本 ' +

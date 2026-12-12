@@ -60,7 +60,6 @@ const req = {
 it.each([
   ['dev', 'protected environment', null],
   ['dev', 'callback retry', null],
-  ['dev', 'CI fallback', null],
   ['dev', 'wrong tenant', 'service_project_denied'],
   ['prod', 'protected environment', null],
   ['prod', 'alert unavailable', null],
@@ -104,9 +103,9 @@ it.each([
     const hash = manifestSha256(m),
       input = { projectId: 23, issueIid: 320, proposalNoteId: 100, manifest_sha256: hash };
     const retry = protection === 'callback retry';
-    const cross = retry || protection === 'CI fallback';
-    const ciProject = cross ? 24 : 23;
+    const ciProject = retry ? 24 : 23;
     const pipeline = parse(compileSop(sopPath, { target, input }));
+    if (retry) expect(pipeline.detent_dev_smoke.environment).toMatchObject({ name: 'orders/dev', action: 'start' });
     for (const [key, val] of Object.entries({
       ...pipeline.variables,
       CI_COMMIT_REF_PROTECTED: 'true',
@@ -211,13 +210,8 @@ it.each([
             default_branch: 'main',
           });
           if (path === '/api/v4/projects/24/deployments') {
-            if (options.method === 'POST') {
-              writes.push('ci');
-              expect(body).toEqual({ environment: 'orders/dev', sha: 'd'.repeat(40), ref: 'main', tag: false, status: 'success' });
-              return ok({ id: 4 });
-            }
-            expect(u.searchParams.get('per_page')).toBe('5');
-            return ok(retry ? [{ deployable: { id: Number(jobId) } }] : []);
+            if (options.method === 'POST') writes.push('ci');
+            return ok([]);
           }
           if (suffix === '/issues/320' && options.method === 'PUT') {
             writes.push(body.add_labels);
@@ -388,7 +382,8 @@ it.each([
       }
       expect(sent).toBe(1);
       expect(observed).toBe(true);
-      expect(writes.slice(before.writes)).toEqual(protection === 'CI fallback' ? ['source', 'ci'] : ['source']);
+      expect(writes.slice(before.writes)).toEqual(['source']);
+      expect(writes).not.toContain('ci');
       expect(issues.slice(before.issues)).toHaveLength(1);
       if (retry) expect(callbackAttempts).toBe(2);
       expect(callbacks).toEqual([

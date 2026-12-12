@@ -28,7 +28,7 @@ const request = {
 };
 function fixture(options: {
   source?: string | null; protected?: boolean; ci?: object | null; receipt?: PromotionReceipt | null; legacy?: boolean;
-  newerStatus?: string;
+  newerStatus?: string; ciHistory?: 'malformed' | 'unavailable';
 } = {}) {
   const api = vi.fn().mockImplementation(async (path: string) => {
     const u = new URL(path, 'https://gitlab.example');
@@ -50,6 +50,8 @@ function fixture(options: {
         sha: name === 'orders/prod' ? base : options.source ?? sha }];
     }
     if (u.pathname === '/projects/8/deployments' && name === 'orders/staging') {
+      if (options.ciHistory === 'malformed') return { length: 0 };
+      if (options.ciHistory === 'unavailable') throw Error('GitLab HTTP 404');
       if (options.newerStatus) {
         const history = [
           { ...ciDeployment, id: 2, sha, status: options.newerStatus, deployable: { ...job, id: 15 } },
@@ -102,6 +104,13 @@ it('accepts protected Detent verification without a source smoke job and prefers
     expect(evidence).toEqual({
       sha, digest, green: true, job_id: 14, url, finished_at: receipt.verified_at, expires_at: receipt.expires_at,
     });
+    expect(gl.api.mock.calls.map(([path]) => path)).toEqual([
+      '/projects/8/deployments?environment=orders%2Fstaging&order_by=id&sort=desc&per_page=1',
+      '/projects/8',
+      '/projects/8/repository/branches/stable',
+      '/projects/8/jobs/14/artifacts/detent-evidence/receipt.json',
+      '/projects/7/deployments?environment=orders%2Fstaging&status=success&order_by=id&sort=desc&per_page=1',
+    ]);
     const facts = await readReleaseFacts(gl, request, false, { policy, ciProjectId: 8, attestationKey: key, now });
     expect(facts).toMatchObject({ staging: evidence, pre_env_evidence: { staging: evidence } });
     const m = createReleaseManifest(resolveEffectiveSop(process.cwd(), 'orders').sop, policy, request, facts, now);
@@ -115,6 +124,7 @@ it('keeps invalid evidence out of the manifest even when the source has a green 
   const { sop } = resolveEffectiveSop(process.cwd(), 'orders');
   const { signature, ...payload } = receipt;
   const invalid = [
+    { ciHistory: 'malformed' as const }, { ciHistory: 'unavailable' as const },
     { receipt: signPromotionReceipt({ ...payload, outcome: 'ROLLED_BACK' }, key) },
     { receipt: signPromotionReceipt({ ...payload, outcome: 'FAILED' }, key) },
     { receipt: { ...receipt, signature: '0'.repeat(64) } },
@@ -148,7 +158,8 @@ it.each(['failed', 'canceled', 'running'])(
     expect(Object.fromEntries(ci.searchParams)).toEqual({
       environment: 'orders/staging', order_by: 'id', sort: 'desc', per_page: '1',
     });
-    expect(queries.find((u) => u.pathname === '/projects/7/deployments')?.searchParams.get('status')).toBe('success');
+    expect(queries.some((u) => u.pathname === '/projects/7/deployments')).toBe(false);
+    expect(gl.api).not.toHaveBeenCalledWith('/projects/8');
     expect(result.build).toMatchObject({ digest, sha, job_id: 11 });
     expect(result.staging).toBeNull();
     expect(result.pre_env_evidence).toEqual({});
@@ -157,10 +168,28 @@ it.each(['failed', 'canceled', 'running'])(
   },
 );
 
-it.each([{ source: null }, { ci: null }])('accepts legacy staging once for absent deployments %j', async (missing) => {
-  const gl = fixture({ ...missing, legacy: true });
-  const result = await readCommitEvidence(gl, 7, 'main', 'orders', sha, true, { ciProjectId: 8, now });
-  expect(result.staging?.job_id).toBe(12);
-  expect(result.pre_env_evidence.staging).toEqual(result.staging);
-  expect(gl.api.mock.calls.filter(([p]) => p.endsWith('detent/staging.json'))).toHaveLength(1);
+it.each([{ ci: null, source: null }, { ci: null, source: base }, { ci: null, source: sha }])(
+  'accepts legacy staging only when Detent has no deployment %j',
+  async (missing) => {
+    const gl = fixture({ ...missing, legacy: true });
+    const result = await readCommitEvidence(gl, 7, 'main', 'orders', sha, true, { ciProjectId: 8, now });
+    expect(result.staging?.job_id).toBe(12);
+    expect(result.pre_env_evidence.staging).toEqual(result.staging);
+    expect(gl.api.mock.calls.map(([path]) => path)).toEqual([
+      '/projects/7/jobs/11/artifacts/detent/build.json',
+      '/projects/8/deployments?environment=orders%2Fstaging&order_by=id&sort=desc&per_page=1',
+      '/projects/7/jobs/12/artifacts/detent/staging.json',
+    ]);
+  },
+);
+
+it.each(['failed', 'success'])('vetoes legacy staging when Detent reports %s and the source has no deployment', async (status) => {
+  const gl = fixture({ source: null, ci: { ...ciDeployment, status }, legacy: true });
+  const result = await readCommitEvidence(gl, 7, 'main', 'orders', sha, true, {
+    ciProjectId: 8, attestationKey: key, now,
+  });
+  expect(result.staging).toBeNull();
+  expect(result.pre_env_evidence).toEqual({});
+  expect(gl.api).not.toHaveBeenCalledWith('/projects/7/jobs/12/artifacts/detent/staging.json');
+  expect(gl.api.mock.calls.some(([path]) => path.startsWith('/projects/7/deployments?'))).toBe(status === 'success');
 });

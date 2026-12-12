@@ -88,9 +88,11 @@ risk_escalation:
      4. 拿到明确终态（`SUCCEEDED` / `FAILED` / `ROLLED_BACK`）后结清记录。
 5. **脊髓反射式灰度熔断 + 固定验收回写**：
    - Prod 灰度观察窗由 `block/progressive_canary` 机械轮询客观 SLO（错误率、P99 延迟、探活/重启）；一旦越线，**机械层秒级直接触发回滚**（绝不等待 LLM 推理完再止血），同步向 `bot/` 发送 `rollback_alert` 唤醒 DSH 查根因。
-   - 结清后复测版本与就绪状态，写入 `detent-evidence/<stage>.json` 与 `detent-evidence/receipt.json`。业务仓部署记录反映实际版本，回滚时记录恢复的 SHA。Detent 经验仓优先使用 GitLab 原生作业关联部署。原单验收评论按清单、阶段和结果幂等更新，随后投递签名 `verification_result`。成功后的回调失败可重试，账本复用物理结果，保留成功验收。失败与回滚将工单标为 `bot::blocked`。
+   - 结清后复测版本与就绪状态，写入 `detent-evidence/<stage>.json` 与 `detent-evidence/receipt.json`。部署 API 仅向业务仓写入实测 SHA，回滚时记录恢复的版本。Detent 经验仓的部署记录仅由 GitLab 通过 `environment.action: start` 创建，关联执行作业及其制品。原单验收评论按清单、阶段和结果幂等更新，随后投递签名 `verification_result`。成功后的回调失败可重试，账本复用物理结果，保留成功验收。失败与回滚将工单标为 `bot::blocked`。
 
-`PromotionReceipt` 用 `DETENT_ATTESTATION_KEY` 对规范 JSON 做 HMAC-SHA256 签名。受保护作业核验来源项目、服务、目标与层级、提交与制品、经验仓及作业身份、有效期和签名。只有 `SUCCEEDED` 且业务部署仍匹配、经验仓受保护默认分支部署与作业均成功时才采信回执。`staging` 还可使用业务仓 `staging_verify` 的 `detent/staging.json`。已知的部署漂移、失败与回滚均阻断晋级。
+`PromotionReceipt` 用 `DETENT_ATTESTATION_KEY` 对规范 JSON 做 HMAC-SHA256 签名。受保护作业核验来源项目、服务、目标与层级、提交与制品、经验仓及作业身份、有效期和签名。
+
+晋级先查经验仓中该目标所有状态下的最新部署。部署与关联作业均须在受保护默认分支成功，回执须为 `SUCCEEDED`，业务仓最近一次成功部署的 SHA 须与请求一致。任一核验失败即阻断晋级。仅当经验仓确认该目标的部署记录为空时，`staging` 可采信业务仓 `staging_verify` 的匹配实证 `detent/staging.json`，此时业务仓的历史部署不参与判定。
 
 ---
 

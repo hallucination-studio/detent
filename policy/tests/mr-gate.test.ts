@@ -7,10 +7,10 @@ import { parse, parseAllDocuments, stringify } from 'yaml';
 import { gitEnvironment, runProtectedMrGate } from '../mr-gate.js';
 
 describe('protected MR gate', () => {
-  let root: string, base: string, head: string, file: string;
+  let root: string, base: string, head: string, scopedHead: string, file: string;
   const maintainerOnly = { merge_access_levels: [{ access_level: 40 }], allow_force_push: false };
   let mr: ReturnType<typeof candidate>, branch: object;
-  let accessLevel: number, approvalsRequired: number, approvalReads: number;
+  let accessLevel: number, approvalsRequired: number, approvalReads: number, lintCalls: number;
   let bot: boolean, lintValid: boolean, failureStatusAvailable: boolean;
   let runningStatusAvailable: boolean;
   let notes: string[], states: string[];
@@ -73,6 +73,15 @@ describe('protected MR gate', () => {
     git('commit', '-m', 'candidate SOP');
     head = git('rev-parse', 'HEAD');
     git('update-ref', 'refs/merge-requests/4/head', head);
+    git('checkout', '-b', 'scoped', base);
+    writeFileSync(join(root, 'sop/custom.sop.yml'), stringify({
+      apiVersion: 'detent.sop/v1', extends: 'sop/blueprints/standard-cd.sop.yml',
+      mode: 'scoped', scope: ['orders'],
+    }));
+    git('add', 'sop/custom.sop.yml');
+    git('commit', '-m', 'scoped SOP');
+    scopedHead = git('rev-parse', 'HEAD');
+    git('update-ref', 'refs/merge-requests/5/head', scopedHead);
     git('checkout', 'main');
     git('remote', 'add', 'origin', root);
   });
@@ -104,14 +113,15 @@ describe('protected MR gate', () => {
     approvalReads = 0;
     states = [];
     lintValid = true;
+    lintCalls = 0;
     runningStatusAvailable = true;
     failureStatusAvailable = true;
     notes = [];
     vi.stubGlobal('fetch', async (input: string, init: RequestInit) => {
       const path = new URL(input).pathname.replace('/api/v4', '');
       const json = (value: unknown) => Response.json(value);
-      if (path === '/projects/14/merge_requests/4') return json(mr);
-      if (path === '/projects/14/statuses/' + head) {
+      if (path === '/projects/14/merge_requests/' + process.env.DETENT_MR_IID) return json(mr);
+      if (path === '/projects/14/statuses/' + mr.sha) {
         const status = JSON.parse(String(init.body));
         expect(init.method).toBe('POST');
         expect(status.name).toBe('detent/protected-mr-gate');
@@ -122,6 +132,7 @@ describe('protected MR gate', () => {
         return json({});
       }
       if (path === '/projects/14/ci/lint') {
+        lintCalls++;
         const body = JSON.parse(String(init.body));
         expect(body.ref).toBe('main');
         expect(parse(body.content).detent_prod_gate).toMatchObject({ when: 'manual', allow_failure: false });
@@ -174,6 +185,20 @@ describe('protected MR gate', () => {
     mr.description = 'https://gitlab.example/team/other/-/issues/322';
     await expect(runProtectedMrGate(root)).rejects.toThrow('service_project_denied');
     expect(states).toEqual(['running', 'failed']);
+    expect(lintCalls).toBe(0);
+    expect(notes).toHaveLength(0);
+  });
+
+  it('denies another tenant’s service in the scope of a shared SOP before lint or review', async () => {
+    vi.stubEnv('DETENT_PROJECT_IDS', '23,24');
+    vi.stubEnv('DETENT_MR_IID', '5');
+    vi.stubEnv('DETENT_HEAD_SHA', scopedHead);
+    mr.sha = scopedHead;
+    mr.web_url = 'https://gitlab.example/policy/-/merge_requests/5';
+    mr.description = 'https://gitlab.example/team/other/-/issues/322';
+    await expect(runProtectedMrGate(root)).rejects.toThrow('service_project_denied');
+    expect(states).toEqual(['running', 'failed']);
+    expect(lintCalls).toBe(0);
     expect(notes).toHaveLength(0);
   });
 

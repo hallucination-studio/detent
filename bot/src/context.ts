@@ -249,7 +249,11 @@ export class ContextReader {
         ...(binding ? {
           policy_context: {
             ...binding.contract,
-            approvers: { environments: policy.approvers.environments, roles: policy.approvers.roles },
+            approvers: {
+              environments: policy.approvers.environments,
+              roles: policy.approvers.roles,
+              ...(policy.approvers.tiers ? { tiers: policy.approvers.tiers } : {}),
+            },
           },
         } : {}),
         sop,
@@ -269,9 +273,15 @@ export class ContextReader {
       })),
     };
     if (service && binding) {
-      const preProdTargets = Object.entries(binding.contract.targets)
-        .filter(([, config]) => config.tier === 'pre_prod')
-        .map(([env, config]) => ({ env, tier: config.tier }));
+      const { targets } = binding.contract;
+      const required = new Set<string>();
+      for (const [env, config] of Object.entries(targets)) {
+        if (config.tier === 'pre_prod') required.add(env);
+        if (config.tier === 'prod') {
+          for (const req of config.requires) required.add(req);
+        }
+      }
+      const requiredPreEnvs = [...required].sort().map((env) => ({ env, tier: targets[env].tier }));
       const commits = new Map<string, typeof linked>();
       for (const mr of linked) {
         if (mr.kind !== 'mr' || mr.state !== 'merged' || typeof mr.git_sha !== 'string') continue;
@@ -301,7 +311,7 @@ export class ContextReader {
           if (!source) throw Error('service_project_denied');
           const { build, staging, pre_env_evidence } = await readCommitEvidence(
             this.gl, p, targetProject.default_branch, service, gitSha, true,
-            { build: source.build, ciProjectId: this.ciProjectId, requiredPreEnvs: preProdTargets },
+            { build: source.build, ciProjectId: this.ciProjectId, requiredPreEnvs },
           );
           if (!build) throw Error('missing_build');
           for (const mr of mrs) {

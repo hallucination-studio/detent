@@ -1,17 +1,17 @@
 import { lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { join, sep } from 'node:path';
 import { MAX_SKILL_BYTES, sensitiveSkillContent, SKILL_PATH_PATTERN } from '../../policy/skill-verify.js';
-import { readCommitEvidence } from '../../policy/gitlab-facts.js';
+import { readCommitEvidence, readDependencyReceipts } from '../../policy/gitlab-facts.js';
 import { gitlabFreezeActive } from '../../policy/freeze.js';
 import { z } from 'zod';
 import { readProtected } from '../../constitution/verify-sop-dag.js';
 import {
   freezeActive, loadPolicy, prodTargetForService, resolveEffectiveSop, resolveServiceBinding,
-  servicesForProject, sha, type Evidence, type Manifest, type ReleaseFacts, type ReleaseRequest,
+  servicesForProject, sha, sortedDependencies, type Evidence, type Manifest, type ReleaseFacts, type ReleaseRequest,
 } from '../../policy/release.js';
 import type { Binding } from './auth.js';
-import { GitLab, issuePath, sha256, type Project } from './gitlab.js';
-import { redact } from './issue-ux.js';
+import { GitLab, issuePath, sha256, type Note, type Project } from './gitlab.js';
+import { capabilityGapId, capabilityGapSchema, redact } from './issue-ux.js';
 
 export type FactsReader = (request: Omit<ReleaseRequest, 'image_digest'> & { image_digest?: string }) => Promise<ReleaseFacts>;
 type ActiveCard = { hash: string; manifest: string; note: number; pipeline: number | null };
@@ -46,7 +46,7 @@ export const contextInput = z.object({
 function rulePaths(root: string) {
   const paths: string[] = [];
   // Check each directory component before inspecting its children.
-  const directories = ['constitution', 'policy', 'policy/blocks', 'sop/blueprints', 'sop/services'];
+  const directories = ['constitution', 'policy', 'policy/blocks', 'sop/blueprints', 'sop/services', 'sop/experiments'];
   for (const dir of directories) {
     let parent = root;
     if (!dir.split('/').every((part) => {
@@ -101,10 +101,32 @@ export function readSkillSource(root: string, path: string) {
   return { path, content_sha256: sha256(raw), content_utf8: raw };
 }
 
+function openCapabilityGaps(actor: Binding, botId: number, url: string, notes: Note[]) {
+  const seen = new Set<string>();
+  return notes.flatMap((note) => {
+    if (note.author.id !== botId || !note.body.startsWith('### 平台能力缺口 · ')) return [];
+    const gap_id = /\n<!-- detent-capability-gap:v1:([a-f0-9]{24}) -->\s*$/.exec(note.body)?.[1];
+    if (!gap_id || seen.has(gap_id)) return [];
+    const json = /<details><summary>能力缺口 JSON<\/summary>\s*<pre>([\s\S]*?)<\/pre>\s*<\/details>/.exec(note.body)?.[1];
+    if (!json) return [];
+    try {
+      const gap = capabilityGapSchema.parse(JSON.parse(json.replaceAll('&lt;', '<').replaceAll('&gt;', '>')
+        .replaceAll('&#47;', '/').replaceAll('&amp;', '&')));
+      if (capabilityGapId(actor.projectId, actor.issueIid, gap) !== gap_id) return [];
+      seen.add(gap_id);
+      return [{ gap_id, note_id: note.id, url: url + '#note_' + note.id, ...gap }];
+    } catch {
+      return [];
+    }
+  }).reverse();
+}
+
 function summarizeNoteBody(raw: string, isBotNote: boolean) {
   const body = raw.replace(/\r?\n\r?\n<!-- detent[:\w-]+ -->\s*$/, '');
   if (!isBotNote && !raw.includes('<!-- detent-')) return body;
   return body
+    .replace(/<details><summary>能力缺口 JSON<\/summary>[\s\S]*?<\/details>/g, '[能力缺口 JSON 已折叠]')
+    .replace(/<details><summary>Shadow SOP 旁路对账<\/summary>[\s\S]*?<\/details>/g, '[Shadow SOP 旁路对账已折叠]')
     .replace(/<details><summary>知识契约 Diff<\/summary>[\s\S]*?<\/details>/g, '[知识契约 Diff 已折叠]')
     .replace(/<details><summary>冻结清单 JSON<\/summary>[\s\S]*?<\/details>/g, '[冻结清单 JSON 已折叠]')
     .replace(/<details><summary>Policy parameters<\/summary>[\s\S]*?<\/details>/g, '[SOP 参数 JSON 已折叠]')
@@ -163,6 +185,16 @@ export class ContextReader {
     const binding = resolveServiceBinding(policy, projectRef, settings.service);
     const service = binding?.service;
     const prodEnv = binding && prodTargetForService(binding.contract);
+    const dependencies = sortedDependencies(Object.values(binding?.contract.targets ?? {})
+      .flatMap((target) => target.dependencies ?? []));
+    const dependency_receipts = await Promise.all(dependencies.map(async (dep) => {
+      try {
+        const [receipt] = await readDependencyReceipts(this.gl, policy, this.ciProjectId, [dep]);
+        return { ...dep, status: 'verified', receipt };
+      } catch (error) {
+        return { ...dep, status: error instanceof Error && error.message === 'dependency_drifted' ? 'drifted' : 'unmet' };
+      }
+    }));
     const available_rule_paths = rulePaths(this.root);
     const available_skill_paths = skillPaths(this.root);
     const skill_sources = [...new Set(settings.skill_paths)].map((path) => {
@@ -283,6 +315,7 @@ export class ContextReader {
         })),
       },
       active_proposal: proposalSnapshot(this.activeCard?.(actor), issue.web_url),
+      open_capability_gaps: openCapabilityGaps(actor, this.gl.botId, issue.web_url, notes),
       ...(selectedPaths && {
         rules: Object.fromEntries(selectedPaths.map((path) => [path, readProtected(this.root, path)])),
       }),
@@ -291,6 +324,7 @@ export class ContextReader {
       release_candidate: null as ReleaseCandidate | null,
       pre_env_evidence: [] as Evidence[],
       service_context: {
+        ...(dependencies.length && { dependency_receipts }),
         service: service ?? null,
         available_services,
         available_rule_paths,

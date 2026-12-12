@@ -236,7 +236,7 @@ export class GitLab {
   }
   async actorPermitted(actor: Binding, write = false) {
     if (actor.speakerId === 0)
-      return !write && ['pipeline_event', 'verification_result', 'rollback_alert'].includes(actor.eventKind);
+      return !write && ['pipeline_event', 'verification_result', 'rollback_alert', 'rules_published'].includes(actor.eventKind);
     return this.permits(actor.speakerId, actor.projectId, write);
   }
   async launchPipeline(repo: number, ref: string, inputs: Record<string, string | number>) {
@@ -267,8 +267,8 @@ export class GitLab {
   notes(key: Key) {
     return this.list<Note>(issuePath(key) + '/notes?order_by=created_at&sort=desc');
   }
-  async putNote(key: Key, marker: string, body: string) {
-    const tag = `<!-- detent:${sha256(marker)} -->`;
+  async putNote(key: Key, marker: string, body: string, options?: { rawTag?: string }) {
+    const tag = options?.rawTag ?? `<!-- detent:${sha256(marker)} -->`;
     const existing = (await this.notes(key)).find((n) => n.author.id === this.botId && n.body.endsWith(tag));
     const text = redact(body).replace(/^\s*\/(?=[a-z])/gim, '&#47;') + '\n\n' + tag;
     if (existing?.body === text) return existing.id;
@@ -278,8 +278,9 @@ export class GitLab {
     });
     return note.id;
   }
-  async state(key: Key, label: Label, options?: { preserveSettled?: boolean }) {
+  async state(key: Key, label: Label, options?: { preserveSettled?: boolean; preserveDoneOnly?: boolean }) {
     const issue = await this.issue(key);
+    if (options?.preserveDoneOnly && issue.labels.includes('bot::done')) return;
     if (options?.preserveSettled && (issue.labels.includes('bot::blocked') || issue.labels.includes('bot::done')))
       return;
     await this.api(issuePath(key), 'PUT', labelChange(label, issue.labels));

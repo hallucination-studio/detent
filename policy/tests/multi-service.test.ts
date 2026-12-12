@@ -10,6 +10,7 @@ import {
   requireServiceBinding, resolveEffectiveSop, resolveServiceBinding, servicesForProject, stageForTarget,
   verifyRelease, type ServiceSource,
 } from '../release.js';
+import { evaluateShadowExperiments } from '../shadow.js';
 import { externalKey, ReconcileLedger, runDeployment } from '../reconcile.js';
 
 const checks = ['version', 'readiness', 'restarts'];
@@ -93,7 +94,7 @@ it('scopes build attestations and both sides of a rename to the selected service
     if (path.includes('/merge_base')) return { id: sha };
     if (path.includes('/deployments?')) return [];
     if (path.includes('/compare?')) return { diffs: [
-      { old_path: 'apps/cart/src/view.ts', new_path: 'apps/tax/db/migrations/file' },
+      { old_path: 'apps/cart/src/view.ts', new_path: 'apps/tax/db/migrations/file', diff: '+DROP TABLE tax;' },
       { old_path: 'apps/cartoon/x.sql', new_path: 'apps/cart/src/payment/card.ts' },
     ] };
     const cart = path === '/projects/7/jobs/1/artifacts/build/cart.json';
@@ -112,9 +113,11 @@ it('scopes build attestations and both sides of a rename to the selected service
   const read = (service: string) => readReleaseFacts({ api, list },
     { ...request, service, target_env: 'pre' }, false, { policy });
   const cart = await read('cart');
+  expect(cart.irreversible_ddl).toBeUndefined();
   expect(cart.build.job_id).toBe(1);
   expect(cart.changed_paths).toEqual(['apps/cart/src/payment/card.ts', 'apps/cart/src/view.ts']);
   const tax = await read('tax');
+  expect(tax.irreversible_ddl).toEqual(['apps/tax/db/migrations/file: DROP TABLE']);
   expect(tax.build.job_id).toBe(2);
   expect(tax.changed_paths).toEqual(['apps/tax/db/migrations/file']);
   expect(tax.build.digest).not.toBe(cart.build.digest);
@@ -172,7 +175,11 @@ it('uses the effective blueprint and fails closed on explicit or existing invali
   expect(resolve).toThrow();
   rmSync(file);
   writeFileSync(file, stringify({ apiVersion: 'detent.sop/v1', extends: standard, mode: 'shadow' }));
-  expect(resolve()).toMatchObject({ path: local, sop: { service: 'cart' } });
+  expect(resolve).toThrow('shadow mode must live under sop/experiments/');
+  contract.sop = 'sop/experiments/preview.sop.yml';
+  expect(resolve).toThrow('experiment cannot be a live SOP');
+  expect(() => configure({ cart: contract })).toThrow();
+  configure({ cart: { ...contract, sop: standard } });
   contract.sop = 'sop/blueprints/high-risk-cd.sop.yml';
   expect(resolve()).toMatchObject({ path: contract.sop, sop: { service: 'cart', risk: 'high' } });
   expect(() => compileSop(standard, { root, input: {
@@ -263,4 +270,140 @@ it('checks both anchors even for a non-production release', () => {
     rollback_sha: f.target_baseline_sha, min_approvals: 0, rollout: [100] });
   for (const key of ['expected_prod_base_sha', 'target_baseline_sha'])
     expect(() => verifyRelease(sop, policy, m, manifestSha256(m), { ...f, [key]: sha }, [], now)).toThrow('baseline_drift');
+});
+
+const dependency = (service: string, target_env = 'prod') => ({ service, target_env });
+function sharedDatabase(orders: ReturnType<typeof dependency>[], billing: ReturnType<typeof dependency>[] = []) {
+  const live = { ...prod, lock_domain: 'shared-db-prod' };
+  return configure({
+    orders: { projects: ['team/orders'], targets: { pre, prod: { ...live, dependencies: orders } } },
+    billing: { projects: ['team/billing'], targets: { pre, prod: { ...live, dependencies: billing } } },
+  });
+}
+
+it('validates dependency uniqueness, references and cycles across both edge types', () => {
+  const billing = dependency('billing'), orders = dependency('orders');
+  expect(() => sharedDatabase([orders])).toThrow('self dependency');
+  expect(() => sharedDatabase([billing, billing])).toThrow('duplicate dependency');
+  expect(() => sharedDatabase([dependency('other')])).toThrow('unknown dependency');
+  expect(() => sharedDatabase([dependency('billing', 'qa')])).toThrow('unknown dependency');
+  expect(() => sharedDatabase([billing], [orders])).toThrow('cyclic dependencies');
+  expect(() => configure({
+    orders: { projects: ['team/orders'], targets: { pre: { ...pre, dependencies: [billing] }, prod } },
+    billing: { projects: ['team/billing'], targets: { pre, prod: { ...prod, dependencies: [orders] } } },
+  })).toThrow('cyclic dependencies');
+});
+
+it('freezes dependency proofs in canonical order, rechecks drift and respects the earliest expiry', () => {
+  const live = dependency('billing'), test = dependency('billing', 'pre');
+  const policy = sharedDatabase([live, test]);
+  const { sop } = resolveEffectiveSop(root, 'orders', policy);
+  const req = { ...request, service: 'orders', target_env: 'prod' };
+  const proof = {
+    ...live, git_sha: base, artifact_digest: digest, job_id: 9, url: 'https://example.org/jobs/9',
+    verified_at: now.toISOString(), expires_at: '2026-01-10T06:00:00.000Z',
+  };
+  const early = { ...proof, ...test, job_id: 8, expires_at: '2026-01-10T05:00:00.000Z' };
+  const create = (dependency_receipts: typeof proof[]) =>
+    createReleaseManifest(sop, policy, req, { ...facts, dependency_receipts }, now);
+  expect(() => create([proof])).toThrow('dependency_unmet');
+  expect(() => create([proof, { ...early, verified_at: early.expires_at }])).toThrow('evidence_expired');
+  expect(() => create([proof, { ...early, expires_at: now.toISOString() }])).toThrow('evidence_expired');
+  const m = create([proof, early]);
+  expect(m.dependency_receipts).toEqual([early, proof]);
+  expect(m.evidence_expires_at).toBe(early.expires_at);
+  const hash = manifestSha256(m);
+  expect(manifestSha256(create([early, proof]))).toEqual(hash);
+  const verify = (dependency_receipts: typeof proof[]) => verifyRelease(sop, policy, m, hash,
+    { ...facts, dependency_receipts }, [{ username: 'orders-lead', userId: 1, bot: false, active: true,
+      manifest_sha256: hash }], now);
+  verify([early, proof]);
+  expect(() => verify([])).toThrow('dependency_unmet');
+  expect(() => verify([early, { ...proof, git_sha: sha }])).toThrow('release_facts_changed');
+  expect(() => verify([early, { ...proof, job_id: 10 }])).toThrow('release_facts_changed');
+  expect(runShadowReplay(sop, undefined, root, { service: 'orders' }).passed).toBe(true);
+});
+
+it('serializes orders and billing on shared-db-prod in GitLab and the durable reconciliation ledger', async () => {
+  const policy = sharedDatabase([]);
+  const manifests = ['orders', 'billing'].map((service) => {
+    const ci = parse(compileSop('', { root, service, policy }));
+    expect(ci.detent_prod_canary.resource_group).toBe('deploy-shared-db-prod');
+    const m = createReleaseManifest(resolveEffectiveSop(root, service, policy).sop, policy,
+      { ...request, service, target_env: 'prod' }, facts, now);
+    expect(m.lock_domain).toBe('shared-db-prod');
+    expect(m).not.toHaveProperty('dependency_receipts');
+    return m;
+  });
+  const ledger = new ReconcileLedger(join(root, 'shared.sqlite'));
+  const submit = vi.fn();
+  try {
+    ledger.start(manifests[0], externalKey(manifests[0]), 'orders-job');
+    await expect(runDeployment(manifests[1], 'billing-job', ledger, {
+      submit, lookup: vi.fn().mockResolvedValue('unknown'), observe: vi.fn(),
+    }, { verifyBaseline: vi.fn(), rollbackAlert: vi.fn() })).rejects.toThrow('PENDING_RECONCILE');
+    expect(submit).not.toHaveBeenCalled();
+  } finally {
+    ledger.close();
+  }
+});
+
+it('replays each service risk rule in isolation including its escalation limits', () => {
+  const { sop } = resolveEffectiveSop(root, 'cart');
+  sop.risk_escalation.push({
+    when: { diff_matches: ['apps/cart/**/schema*.yml'] },
+    add_approvers: ['role:dba'], min_approvals: 2, override_rollout: [1, 10, 100],
+    override_bake_minutes: 60, override_auto_rollback_on: { error_rate_gt: 0.001, p99_ms_gt: 100 },
+  });
+  const replay = runShadowReplay(sop, undefined, root, { service: 'cart' });
+  expect(replay.passed).toBe(true);
+  expect(replay.boundary_checks.at(-1)).toEqual({
+    name: 'risk_escalation_2', pass: true, detail: 'apps/cart/nested/schemaitem.yml vs docs/non-matching-control.txt',
+  });
+});
+
+it('reports a shadow freeze as blocking only for the production tier', () => {
+  const policy = configure({ cart: { project_ids: [7], targets: {
+    sandbox: { ...pre, tier: 'dev' }, pre, 'prod-cn': prod,
+  } } });
+  const { sop } = resolveEffectiveSop(root, 'cart', policy);
+  mkdirSync(join(root, 'sop/experiments'));
+  const path = 'sop/experiments/freeze.sop.yml';
+  writeFileSync(join(root, path), stringify({
+    apiVersion: 'detent.sop/v1', extends: 'sop/blueprints/standard-cd.sop.yml', mode: 'shadow',
+    freeze_windows: [{ cron: '0 4-6 * * *', tz: 'UTC', allow_break_glass: false }],
+  }));
+  const evaluate = (target_env: string) => {
+    const req = { ...request, target_env };
+    const live = createReleaseManifest(sop, policy, req, facts, now);
+    return evaluateShadowExperiments(root, 'cart', live, policy, req, facts, now);
+  };
+  for (const env of ['sandbox', 'pre']) expect(evaluate(env)).toEqual([{ path, verdict: 'equivalent' }]);
+  expect(evaluate('prod-cn')).toEqual([{ path, verdict: 'would_have_blocked', detail: 'deployment_frozen' }]);
+});
+
+it('isolates a malformed experiment and evaluates scoped overrides on the live service and evidence clock', () => {
+  const policy = loadPolicy(root);
+  const { sop } = resolveEffectiveSop(root, 'cart', policy);
+  const staging = { ...proof, finished_at: '2026-01-10T02:00:00.000Z' };
+  const liveFacts = { ...facts, staging };
+  const live = createReleaseManifest(sop, policy, request, liveFacts, now);
+  const original = structuredClone({ request, liveFacts, live });
+  const folder = join(root, 'sop/experiments');
+  mkdirSync(folder);
+  writeFileSync(join(folder, 'bad.sop.yml'), '[invalid');
+  const add = (name: string, content: object) => writeFileSync(join(folder, name + '.sop.yml'), stringify({
+    apiVersion: 'detent.sop/v1', extends: 'sop/blueprints/standard-cd.sop.yml', mode: 'shadow', ...content,
+  }));
+  add('mixed', { overrides: { prod_gate: { min_approvals: 2 }, prod_canary: { bake_minutes: 5 } } });
+  add('scoped', { service: 'tax', scope: ['cart'], overrides: { staging_verify: { evidence_ttl: '1h' } } });
+  add('other', { service: 'cart', scope: ['tax'] });
+  add('strict', { overrides: { prod_canary: { auto_rollback_on: { error_rate_gt: 0.002, p99_ms_gt: 400 } } } });
+  add('twin', { service: 'cart' });
+  const results = evaluateShadowExperiments(root, 'cart', live, policy, request, liveFacts, now);
+  expect(results.map((r) => r.verdict)).toEqual([
+    'evaluation_error', 'not_observable', 'would_have_blocked', 'more_restrictive', 'equivalent',
+  ]);
+  expect(results[2]).toMatchObject({ path: 'sop/experiments/scoped.sop.yml', detail: 'evidence_expired' });
+  expect({ request, liveFacts, live }).toEqual(original);
 });

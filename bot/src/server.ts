@@ -16,20 +16,27 @@ import {
   type Binding,
 } from './auth.js';
 import { GitLab, issuePath, type Note } from './gitlab.js';
-import { clarification, plain } from './issue-ux.js';
+import { capabilityGapCard, capabilityGapId, capabilityGapReply, clarification, plain } from './issue-ux.js';
 import { Inbox } from './queue.js';
 import { issueRunner, type Runner } from './runner.js';
 import { DeliveryTools, type ToolAudit } from './tools/index.js';
 
 const positive = z.int().positive();
-const callbackSchema = z.object({
+const published = z.strictObject({
+  type: z.literal('rules_published'),
+  revision: z.string().regex(/^[a-f0-9]{40}$/),
+  sources: z.array(z.strictObject({
+    projectId: positive, issueIid: positive, gapId: z.string().regex(/^[a-f0-9]{24}$/),
+  })).min(1).max(50),
+});
+const callbackSchema = z.union([published, z.object({
   type: z.enum(['verification_result', 'rollback_alert']),
   projectId: positive,
   issueIid: positive,
   executionId: z.string().min(1).max(120),
   evidence_urls: z.array(z.url()).min(1).max(15),
   status: z.string().min(1).max(80),
-});
+})]);
 type Config = {
   dataRoot: string;
   root: string;
@@ -59,7 +66,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
   const progress = (job: Job) => 'turn:' + job.actor.triggerEventId;
   const queue = new Inbox(join(cfg.dataRoot, 'bot', 'inbox.sqlite'), consume, async (job, reason) => {
     await gl.putNote(job.actor, progress(job), '本轮已阻断。' + plain(reason));
-    await gl.state(job.actor, 'bot::blocked');
+    await gl.state(job.actor, 'bot::blocked', { preserveDoneOnly: job.actor.eventKind === 'rules_published' });
   });
   const tools = new DeliveryTools(queue.db, gl, cfg.root, cfg.repo);
   async function consume(job: Job) {
@@ -92,12 +99,17 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       }
     }
     await gl.putNote(a, progress(job), '已受理，正在处理本次工单。');
-    await gl.state(a, 'bot::working', { preserveSettled: a.eventKind === 'pipeline_event' });
+    const resuming = a.eventKind === 'rules_published';
+    if (!resuming) await gl.state(a, 'bot::working', {
+      preserveSettled: a.eventKind === 'pipeline_event', preserveDoneOnly: a.eventKind === 'issue_comment',
+    });
     await tools.serial(a, async () => {
       if (a.eventKind === 'verification_result')
         await tools.settle(a, String(job.event.executionId), String(job.event.status));
       else await tools.refresh(a);
     });
+    // A stale proposal is invalidated before the read-only review starts.
+    if (resuming) await gl.state(a, 'bot::working', { preserveDoneOnly: true });
     if (a.eventKind === 'approval_event') {
       await tools.approve(a, String(job.event.hash));
       await gl.putNote(a, progress(job), '已受理确认，后续进度请查看本单受保护流水线。');
@@ -107,19 +119,36 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     const response = await run(job, signTurn(a, cfg.turnKey));
     let body = plain(response);
     let needsClarification = false;
+    let gap: z.infer<typeof capabilityGapReply>['capability_gap'] | undefined;
     try {
       const reply = response.trim();
       const fenced = /^```json[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/i.exec(reply);
-      const decision = z
-        .strictObject({ question: z.string().min(1), options: z.array(z.string().min(1)).min(2).max(3) })
-        .parse(JSON.parse(fenced?.[1] ?? reply));
-      body = clarification(decision.question, decision.options);
-      needsClarification = true;
+      const parsed = JSON.parse(fenced?.[1] ?? reply);
+      const result = capabilityGapReply.safeParse(parsed);
+      if (result.success) gap = result.data.capability_gap;
+      else {
+        const decision = z.strictObject({
+          question: z.string().min(1), options: z.array(z.string().min(1)).min(2).max(3),
+        }).parse(parsed);
+        body = clarification(decision.question, decision.options);
+        needsClarification = true;
+      }
     } catch {
       /* DSH ordinarily returns plain conversation text. */
     }
+    if (gap) {
+      const gapId = capabilityGapId(a.projectId, a.issueIid, gap);
+      const card = capabilityGapCard(gap, gapId, a.projectId, a.issueIid);
+      await gl.putNote(a, 'gap:' + gapId, card, { rawTag: '<!-- detent-capability-gap:v1:' + gapId + ' -->' });
+      body = '已记录平台能力缺口 `' + gapId + '`（' + plain(gap.kind) + ' · ' +
+        plain(gap.capability_id) + '），等待平台侧补齐规则后自动复验。';
+    }
     await gl.putNote(a, progress(job), body || '本轮处理完成。');
     const current = await gl.issue(a);
+    if (gap) {
+      if (!current.labels.includes('bot::done')) await gl.state(a, 'bot::blocked', { preserveDoneOnly: true });
+      return;
+    }
     const externallySettled = current.labels.includes('bot::blocked') || current.labels.includes('bot::done');
     if (externallySettled) return;
     if (needsClarification) await gl.state(a, 'bot::waiting-approval', { preserveSettled: true });
@@ -352,6 +381,33 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     queue.start();
   }
 
+  async function resumeGaps(cb: z.infer<typeof published>) {
+    if (cb.sources.some((source) => !cfg.projectIds.includes(source.projectId))) throw Error('access_denied');
+    const notes = new Map<string, Note[]>();
+    for (const { projectId, issueIid, gapId } of cb.sources) {
+      const key = projectId + ':' + issueIid;
+      if (!notes.has(key)) {
+        try {
+          notes.set(key, await gl.notes({ projectId, issueIid }));
+        } catch (error) {
+          if (!(error instanceof Error && 'status' in error && error.status === 404)) throw error;
+          notes.set(key, []);
+          continue;
+        }
+      }
+      const marker = '<!-- detent-capability-gap:v1:' + gapId + ' -->';
+      if (!notes.get(key)!.some((n) => n.author.id === gl.botId &&
+          n.body.startsWith('### 平台能力缺口 · ') && n.body.endsWith(marker))) continue;
+      queue.put({
+        actor: {
+          projectId, issueIid, speakerId: 0, speakerUsername: 'system:rules_published',
+          triggerEventId: 'rules:' + cb.revision + ':' + gapId, eventKind: cb.type,
+        },
+        event: { type: cb.type, revision: cb.revision, gap_id: gapId },
+      });
+    }
+  }
+
   const http = createServer(async (req, res) => {
     try {
       const path = req.url?.split('?')[0];
@@ -393,22 +449,25 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
         if (!verifyCallback(body, req.headers['x-detent-signature'] as string, cfg.callbackKey))
           throw Error('access_denied');
         const cb = callbackSchema.parse(JSON.parse(body.toString()));
-        if (!cfg.projectIds.includes(cb.projectId)) throw Error('access_denied');
-        const actor: Binding = {
-          projectId: cb.projectId,
-          issueIid: cb.issueIid,
-          speakerId: 0,
-          speakerUsername: 'system:verify_callback',
-          triggerEventId: (cb.type === 'rollback_alert' ? 'rollback:' : 'execution:') + cb.executionId,
-          eventKind: cb.type,
-        };
-        const alreadyVerified =
-          cb.type === 'rollback_alert' &&
-          queue.db
-            .prepare('SELECT 1 FROM inbox WHERE issue_key=? AND execution_id=?')
-            .get(cb.projectId + ':' + cb.issueIid, cb.executionId);
-        if (!alreadyVerified)
-          queue.put({ actor, event: cb }, cb.type === 'verification_result' ? cb.executionId : undefined);
+        if (cb.type === 'rules_published') await resumeGaps(cb);
+        else {
+          if (!cfg.projectIds.includes(cb.projectId)) throw Error('access_denied');
+          const actor: Binding = {
+            projectId: cb.projectId,
+            issueIid: cb.issueIid,
+            speakerId: 0,
+            speakerUsername: 'system:verify_callback',
+            triggerEventId: (cb.type === 'rollback_alert' ? 'rollback:' : 'execution:') + cb.executionId,
+            eventKind: cb.type,
+          };
+          const alreadyVerified =
+            cb.type === 'rollback_alert' &&
+            queue.db
+              .prepare('SELECT 1 FROM inbox WHERE issue_key=? AND execution_id=?')
+              .get(cb.projectId + ':' + cb.issueIid, cb.executionId);
+          if (!alreadyVerified)
+            queue.put({ actor, event: cb }, cb.type === 'verification_result' ? cb.executionId : undefined);
+        }
         queue.start();
       } else {
         const payload = JSON.parse(body.toString());

@@ -22,6 +22,10 @@ Use a protected runner tagged `detent-protected`. JumpServer and probe settings 
 
 A protected publisher tagged `detent-rules-publisher` atomically updates `/srv/ops-release` to a read-only revision on its mounted release volume. Provision the link's parent for the publisher. Worker accounts must only have read access to this volume. Mount the volume containing the link and revisions so workers observe atomic updates. The publisher uses a dedicated resource group.
 
+The publisher records the protected commit in a read-only `.revision` file. After the atomic link swap it scans new commit messages since the previous revision, or the current commit alone when the prior commit is unavailable. The trailer `Detent-Gap: <project_id>#<issue_iid>:<24-hex-gap-id>` identifies the original Issue. MR text must survive in a commit message. A same-origin Issue URL with a `detent-capability-gap:v1:` or `gap_id=` marker in the same message requires an unambiguous numeric project binding.
+
+With `DETENT_CALLBACK_URL` and `DETENT_CALLBACK_SECRET` configured, the publisher sends up to 50 distinct sources in an HMAC-SHA256 signed `rules_published` callback. A delivery failure logs `rules_published_callback_failed` and keeps the revision active. The Bot checks the project allowlist and exact Bot-authored gap marker. Each revision and gap can wake one read-only review per Issue. A successful review awaits confirmation and preserves completed Issues and invalidated proposals.
+
 ## Source projects and targets
 
 The Bot and protected jobs take the first configured outer project allowlist from `DETENT_PROJECT_IDS`, `GITLAB_PROJECT_IDS` and `DETENT_ORDERS_PROJECT_IDS`. Values are comma-separated positive GitLab project IDs. Admission to this list allows Issue handling. Each service also needs a binding in `policy/environments.yml` version 2.
@@ -31,11 +35,17 @@ The Bot and protected jobs take the first configured outer project allowlist fro
 - Service and target names match `^[a-z][a-z0-9_-]{0,62}$`. Each target declares `tier` (`dev`, `pre_prod` or `prod`), assets and fixed checks. The `requires` graph is acyclic within each service. Every production target reaches a pre-production target. Production roles come from the target entry, `tiers.prod` or `environments.prod` in that order. Risk rules only tighten roles, approval counts, waves, bake time and rollback thresholds.
 - Regional production targets use their own latest successful default-branch deployments for both baselines and require a matching live probe. Other targets use the production baseline for GitLab Compare and their own latest deployment for rollback. A new target uses the requested SHA until its first deployment. Without a production deployment, the comparison baseline equals the target baseline. Drift in either SHA invalidates the card.
 
+`sop/experiments/*.sop.yml` files use `mode: shadow` and extend a blueprint or service SOP. Optional `scope` takes precedence over the experiment's `service`. `baseline_sop_sha256` pins the live policy for comparison. The Issue and stage evidence report independent results outside the signed manifest. Different waves are `not_observable`. Shared blueprint changes require replay and compilation for every registered service.
+
 ## Evidence and execution
 
 The source project's protected build defaults to `build_and_attest` and `detent/build.json`. The JSON binds `service`, `git_sha` and `image_digest`. GitLab supplies job identity, completion time, ref, pipeline, commit and status. Compare checks both old and new paths within the selected prefixes.
 
-Each direct production prerequisite requires matching green evidence. A Detent `PromotionReceipt` binds source project, service, target and tier, commit, digest, build job, CI project, pipeline, job, manifest hash, outcome and validity interval.
+SQL and migration paths raise DDL risk. Compatible Expand changes require independent DBA and tech-lead approvals in production. Destructive additions that drop tables or columns, truncate data, change column types or rename tables or columns block every production target with `irreversible_ddl_blocked`. Development and pre-production retain the risk flag.
+
+Each target accepts up to eight `dependencies` entries containing `service` and `target_env`. The combined graph with `requires` must be acyclic. Each dependency freezes its own latest verified Detent job, SHA, digest, link and validity interval in `dependency_receipts`. The source project must match the dependency service binding and its installed SHA must match the signed receipt. The Bot read identity and protected CI need access to the relevant source deployments and Detent artifacts. A rollback or drift invalidates the proposal. Services sharing `lock_domain` serialize on the same GitLab resource group and reconciliation ledger.
+
+Each direct same-service production prerequisite requires matching green evidence. A Detent `PromotionReceipt` binds source project, service, target and tier, commit, digest, build job, CI project, pipeline, job, manifest hash, outcome and validity interval.
 
 Promotion checks the latest Detent deployment for the target across all statuses. That deployment and its linked job must both have succeeded on the protected default branch. The receipt must verify as `SUCCEEDED` and the source project's latest successful deployment must match the requested SHA. An incomplete or failed check blocks promotion. Only an empty Detent deployment history permits `staging` to use a matching source `staging_verify` artifact at `detent/staging.json` with `environment: staging` and `green: true`. This path is independent of the source project's deployment history.
 

@@ -1,9 +1,10 @@
 import { gitlabFreezeActive } from './freeze.js';
 import { z } from 'zod';
 import type { SecurityTier } from '../constitution/verify-sop-dag.js';
-import { verifyPromotionReceipt } from './evidence.js';
+import { verifyPromotionReceipt, type PromotionReceipt } from './evidence.js';
 import {
-  sha, digest, requireServiceBinding, prodTargetForService,
+  sha, digest, requireServiceBinding, prodTargetForService, sortedDependencies, migrationPath,
+  type DependencyReceipt, type TargetContract,
   type Evidence, type Policy, type ReleaseFacts, type ReleaseRequest, type ResolvedServiceBinding,
 } from './release.js';
 
@@ -91,27 +92,73 @@ interface ReceiptLookup {
 }
 
 // Only an empty Detent deployment history permits legacy staging evidence.
+async function latestReceipt(gl: GitLabRead, ciProjectId: number, name: string) {
+  const rows = await gl.api<{
+    status: string; environment: { name: string }; ref: string;
+    deployable?: { id: number; status: string; ref: string; web_url: string };
+  }[]>(deployments(ciProjectId, name, false));
+  if (!Array.isArray(rows)) throw Error('invalid_deployment');
+  if (!rows.length) return undefined;
+  const [dep] = rows;
+  const job = dep?.deployable;
+  if (dep?.status !== 'success' || dep.environment?.name !== name ||
+    !job || job.status !== 'success' || !z.int().positive().safeParse(job.id).success ||
+    !z.url({ protocol: /^https?$/ }).safeParse(job.web_url).success) throw Error('invalid_deployment');
+  const ci = '/projects/' + ciProjectId;
+  const { default_branch: ref } = await gl.api<{ default_branch: string }>(ci);
+  if (!ref || dep.ref !== ref || job.ref !== ref) throw Error('invalid_deployment');
+  const branch = await gl.api<{ protected: boolean }>(ci + '/repository/branches/' + segment(ref));
+  if (branch.protected !== true) throw Error('invalid_deployment');
+  const raw = await gl.api<PromotionReceipt>(ci + '/jobs/' + job.id + '/artifacts/detent-evidence/receipt.json');
+  return { job, raw };
+}
+
+export async function readDependencyReceipts(
+  gl: GitLabRead, policy: Policy, ciProjectId: number | undefined,
+  dependencies: NonNullable<TargetContract['dependencies']>,
+  options: { attestationKey?: string; now?: Date } = {},
+): Promise<DependencyReceipt[]> {
+  const receipts: DependencyReceipt[] = [];
+  for (const { service, target_env } of sortedDependencies(dependencies)) {
+    const name = service + '/' + target_env;
+    let live: string | undefined;
+    let proof: DependencyReceipt;
+    try {
+      const target = policy.environments.services[service]?.targets?.[target_env];
+      if (!ciProjectId || !z.int().positive().safeParse(ciProjectId).success || !target?.tier)
+        throw Error('dependency_unmet');
+      const latest = await latestReceipt(gl, ciProjectId, name);
+      if (!latest) throw Error('dependency_unmet');
+      const { job, raw } = latest;
+      const receipt = verifyPromotionReceipt(raw, {
+        sourceProjectId: raw.source_project_id, service, targetEnv: target_env, tier: target.tier,
+        gitSha: raw.git_sha, artifactDigest: raw.artifact_digest, ciProjectId, jobId: job.id,
+      }, { key: options.attestationKey, now: options.now });
+      const projectId = receipt.source_project_id;
+      const source = await gl.api<{ path_with_namespace: string; default_branch: string }>('/projects/' + projectId);
+      requireServiceBinding(policy, { projectId, pathWithNamespace: source.path_with_namespace }, service);
+      if (!source.default_branch) throw Error('dependency_unmet');
+      live = await installedSha(gl, projectId, source.default_branch, name);
+      proof = {
+        service, target_env, git_sha: receipt.git_sha, artifact_digest: receipt.artifact_digest,
+        job_id: job.id, url: job.web_url, verified_at: receipt.verified_at, expires_at: receipt.expires_at,
+      };
+    } catch (cause) {
+      throw Error('dependency_unmet', { cause });
+    }
+    if (live !== proof.git_sha) throw Error('dependency_drifted');
+    receipts.push(proof);
+  }
+  return receipts;
+}
+
 async function probePromotion(gl: GitLabRead, opts: ReceiptLookup): Promise<Evidence | null | undefined> {
   const { sourceProjectId, sourceDefaultBranch, ciProjectId, service, targetEnv } = opts;
   const name = service + '/' + targetEnv;
   try {
-    const rows = await gl.api<{
-      status: string; environment: { name: string }; ref: string;
-      deployable?: { id: number; status: string; ref: string; web_url: string };
-    }[]>(deployments(ciProjectId, name, false));
-    if (!Array.isArray(rows)) return null;
-    if (!rows.length) return undefined;
-    const [dep] = rows;
-    const job = dep?.deployable;
-    if (dep?.status !== 'success' || dep.environment?.name !== name ||
-      !job || job.status !== 'success' || !z.int().positive().safeParse(job.id).success ||
-      !z.url().safeParse(job.web_url).success) return null;
-    const ci = '/projects/' + ciProjectId;
-    const { default_branch: ref } = await gl.api<{ default_branch: string }>(ci);
-    if (!ref || dep.ref !== ref || job.ref !== ref) return null;
-    const branch = await gl.api<{ protected: boolean }>(ci + '/repository/branches/' + segment(ref));
-    if (branch.protected !== true) return null;
-    const raw = await gl.api(ci + '/jobs/' + job.id + '/artifacts/detent-evidence/receipt.json');
+    const latest = await latestReceipt(gl, ciProjectId, name);
+    if (!latest) return undefined;
+    const { job, raw } = latest;
     const receipt = verifyPromotionReceipt(raw, { ...opts, jobId: job.id }, {
       key: opts.attestationKey, now: opts.now,
     });
@@ -140,7 +187,7 @@ export async function readCommitEvidence(
     attestationKey?: string;
     now?: Date;
   } = {},
-) {
+): Promise<{ build: Evidence | null; staging: Evidence | null; pre_env_evidence: Record<string, Evidence> }> {
   const prefix = '/projects/' + projectId;
   const buildJob = options.build?.job ?? 'build_and_attest';
   const buildPath = options.build?.artifact_path ?? 'detent/build.json';
@@ -209,6 +256,38 @@ export async function readCommitEvidence(
   return { build, staging, pre_env_evidence };
 }
 
+function inScope(path: string, prefixes?: string[]) {
+  return !prefixes?.length || prefixes.some((p) => path === p || path.startsWith(p.endsWith('/') ? p : p + '/'));
+}
+
+const contractDdl: [string, RegExp][] = [
+  ['DROP TABLE', /\bDROP\s+TABLE\b/i],
+  ['DROP COLUMN', /\bDROP\s+COLUMN\b/i],
+  ['TRUNCATE', /\bTRUNCATE\s+(?:TABLE\s+)?[a-zA-Z_"`]/i],
+  ['ALTER TYPE', /\bALTER\s+(?:COLUMN\s+)?[\w."`]+\s+(?:SET\s+DATA\s+)?TYPE\b/i],
+  ['RENAME COLUMN', /\bRENAME\s+COLUMN\b/i],
+  ['RENAME TABLE', /\bRENAME\s+TABLE\b|\bALTER\s+TABLE\b[^;]*\bRENAME\s+TO\b/i],
+];
+export function detectIrreversibleDdl(
+  diffs: Array<{ old_path?: string; new_path?: string; diff?: string }>, prefixes?: string[],
+): string[] {
+  const findings = new Set<string>();
+  for (const file of diffs) {
+    const path = [file.new_path, file.old_path].find((p) => p && migrationPath.test(p) && inScope(p, prefixes));
+    if (!path || !file.diff) continue;
+    // A migration script can carry the executable SQL inside a host-language string.
+    const ignored = /\.sql$/i.test(path) ? /--[^\n]*|\/\*[\s\S]*?\*\/|'(?:''|[^'])*'/g : /--[^\n]*|\/\*[\s\S]*?\*\//g;
+    const added = file.diff.split('\n').filter((line) => line.startsWith('+') && !line.startsWith('+++'))
+      .map((line) => line.slice(1)).join('\n').replace(ignored, ' ')
+      .replace(/\s+/g, ' ');
+    for (const statement of added.split(';')) {
+      for (const [label, pattern] of contractDdl)
+        if (pattern.test(statement)) findings.add(path + ': ' + label);
+    }
+  }
+  return [...findings].sort();
+}
+
 export async function readReleaseFacts(
   gl: GitLabRead,
   request: Omit<ReleaseRequest, 'image_digest'> & { image_digest?: string },
@@ -247,7 +326,7 @@ export async function readReleaseFacts(
   );
   const installedSha = baselines.expected_prod_base_sha;
   const comparison = await gl.api<{
-    diffs: { old_path: string; new_path: string; too_large?: boolean }[];
+    diffs: { old_path: string; new_path: string; diff?: string; too_large?: boolean }[];
     compare_timeout?: boolean;
     compare_same_ref?: boolean;
     commits?: unknown[];
@@ -259,9 +338,15 @@ export async function readReleaseFacts(
        !comparison.diffs.length && Array.isArray(comparison.commits) && comparison.commits.length > 0))
     throw Error('incomplete_git_diff');
   const prefixes = binding?.path_prefixes;
-  const paths = comparison.diffs.flatMap((diff) => [diff.old_path, diff.new_path]).filter((path) =>
-    path && (!prefixes?.length || prefixes.some((p) => path === p || path.startsWith(p.endsWith('/') ? p : p + '/'))));
+  const paths = comparison.diffs.flatMap((diff) => [diff.old_path, diff.new_path])
+    .filter((path) => path && inScope(path, prefixes));
+  const irreversible_ddl = detectIrreversibleDdl(comparison.diffs, prefixes);
+  const dependencies = target?.dependencies;
+  const dependency_receipts = dependencies?.length
+    ? await readDependencyReceipts(gl, options.policy!, options.ciProjectId, dependencies, options) : undefined;
   return {
+    ...(dependency_receipts && { dependency_receipts }),
+    ...(irreversible_ddl.length && { irreversible_ddl }),
     protected_sha: request.git_sha,
     build,
     staging,

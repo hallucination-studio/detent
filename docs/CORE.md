@@ -75,13 +75,15 @@ flowchart TB
    - `bot/` 与 DSH Worker 永不持有生产执行凭据；只有受保护默认分支上的 L1 CI 积木可读取生产凭据。
    - Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`，请求体仅含受保护默认分支 `ref` 和类型化 `inputs`。候选门禁以数值型 `mr_iid` 绑定 MR 并按 MR 串行执行。
    - `policy/environments.yml` v2 声明来源项目与服务绑定、构建实证位置、单仓路径范围和环境目标。Bot、发布作业和候选门禁按 GitLab 项目身份独立核验。服务可指定 SOP，默认使用同名服务文件或注入服务名的标准蓝图。
-   - 目标名与 `dev`、`pre_prod`、`prod` 安全层级分离。服务内的 `requires` 图无环，每个生产目标直接或间接依赖预生产目标。`propose_release` 冻结制品、前置实证、验收项与生产和目标两条基线。原单 `approve <manifest_sha256>` 启动受保护流水线，非生产目标的角色审批人数为零。
-   - 生产晋级绑定同一提交与制品。受保护作业验签 Detent 部署回执，`staging` 也支持来源仓的 `staging_verify` 实证。回滚和失败回执均阻断晋级。`rollback_sha` 取目标基线，区域生产目标各自复验基线。
-   - `lock_domain` 决定 GitLab 串行锁和 JumpServer 对账范围，默认 `<service>/<env>`。作业在原单回调前落盘阶段实证和签名回执，重试沿用已结清的物理结果。
+   - 目标名与 `dev`、`pre_prod`、`prod` 安全层级分离。服务内 `requires` 与跨服务 `dependencies` 构成全局无环图，每个生产目标沿同服务依赖链可达预生产目标。`propose_release` 冻结制品、前置实证、验收项与生产和目标两条基线。原单 `approve <manifest_sha256>` 启动受保护流水线，非生产目标的角色审批人数为零。
+   - 同服务生产晋级绑定同一提交与制品。跨服务依赖分别绑定授权来源的当前部署 SHA 与最新成功验收回执，受保护作业复验签名与有效期。受保护作业验签 Detent 部署回执，`staging` 也支持来源仓的 `staging_verify` 实证。回滚和失败回执均阻断晋级。`rollback_sha` 取目标基线，区域生产目标各自复验基线。
+   - `lock_domain` 决定 GitLab 串行锁和 JumpServer 对账范围，默认 `<service>/<env>`。共享同一域的服务相互排斥。兼容性 Expand DDL 触发高风险审批，破坏性 Contract DDL 在生产一律阻断。作业在原单回调前落盘阶段实证和签名回执，重试沿用已结清的物理结果。
    - 跨入生产执行由五道机械锁兜底：**携证跃迁**（直查 GitLab 实证链，不信 AI 口述）、**机械爆炸半径扫描**（DDL/核心域/冻窗自动升档）、**双栏确认卡**（机械实证区与 AI 研判区物理分离）、**CAS 基线防漂移 + 独立双重验签**、**灰度指标越线秒级机械回滚**（绝不等待 LLM 推理止血），配合 `resource_group` 串行与 JumpServer 待对账止血，确保零有效批准即零生产执行。
 
 4. **调用者身份由服务端强制绑定**
    - DSH 调 MCP 仅传工具名与参数；`bot/` 在每次唤醒时按已验明的工单与当前触发主体签发短期 `BOT_TURN_TOKEN`，经传输层注入请求头。
+   - L1 能力缺口在原单按稳定 ID 更新。受保护规则发布后，验签并核实原单卡片的 `rules_published` 回合只读复验，发布权始终绑定独立的人类确认。
+   - Shadow SOP 限于 `sop/experiments/`。旁路对账与真实发布清单隔离，候选波次差异标为 `not_observable`。共享蓝图候选按全部登记服务的有效流程回放。
    - MCP 服务端一律只依据验签令牌与 GitLab 实时权限判定调用者身份与访问边界，绝不采信模型入参中的身份声明，异常一律 fail-closed。
    - `find_lessons` 按游标分页浏览有效经验。每次调用按发言人对各 `source_project` 的实时 GitLab 读权筛选。获准的跨项目经验经脱敏进入当前 Issue 会话，系统回合仅限当前项目。
 

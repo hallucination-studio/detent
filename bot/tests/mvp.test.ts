@@ -227,6 +227,20 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
       await note(323, 1, '请列出选项');
     }
     expect(fixture.notes.get(323)?.filter((n) => n.body.includes('1. dev\n2. staging'))).toHaveLength(2);
+    clarificationReply = JSON.stringify({ capability_gap: {
+      kind: 'missing_environment', capability_id: 'qa', objective: '联调', observed_gap: '环境缺失',
+    } });
+    await note(323, 1, '需要联调环境');
+    expect(fixture.labels.get(323)).toEqual(['bot::blocked']);
+    const gapCard = fixture.notes.get(323)!.find((n) => n.body.startsWith('### 平台能力缺口 · missing_environment'))!;
+    const gapId = /<!-- detent-capability-gap:v1:([a-f0-9]{24}) -->$/.exec(gapCard.body)![1];
+    const published = { type: 'rules_published', revision: sha, sources: [{ projectId: 1, issueIid: 323, gapId }] };
+    clarificationReply = '联调环境已登记。';
+    expect((await post('/callbacks/verification', published, {
+      'x-detent-signature': createHmac('sha256', 'callback').update(JSON.stringify(published)).digest('hex'),
+    })).status).toBe(202);
+    await bot.queue.idle();
+    expect(fixture.labels.get(323)).toEqual(['bot::waiting-approval']);
     await note(320, 1, '把 orders 发到 dev，带上 #301 和 #306');
     expect(seen.context.issue.url).toBe(url + '/-/issues/320');
     expect(seen.context.service_context.protected_default_head).toEqual({ ref: 'main', sha });
@@ -351,6 +365,8 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
             { name: 'prod_rollout_ddl_escalation', pass: true, detail: '5% → 25% → 100%' },
             { name: 'freeze_window_1', pass: true,
               detail: 'Asia/Shanghai [19:00, 23:00) boundary (18:59 open → 19:00 frozen → 22:59 frozen → 23:00 open)' },
+            { name: 'risk_escalation_1', pass: true, detail: 'migrations/nested/item.sql vs docs/non-matching-control.txt' },
+            { name: 'risk_escalation_2', pass: true, detail: 'src/orders/billing/nested vs docs/non-matching-control.txt' },
           ],
         },
       },
@@ -405,7 +421,7 @@ it('delivers #320, cites its verified retrospective in #321, and reviews both re
             n.body.includes('### Before') && n.body.includes('### After') && n.body.includes('```mermaid') &&
             n.body.includes('5% → 30% → 100%') &&
             n.body.includes('19-23 Asia/Shanghai') &&
-            n.body.includes('历史回放 7/7') && n.body.includes('边界核验 3/3'),
+            n.body.includes('历史回放 7/7') && n.body.includes('边界核验 5/5'),
         ),
     ).toBe(true);
     expect(manifestSha256(manifest)).toBe(card.hash);

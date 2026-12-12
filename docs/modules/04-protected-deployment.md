@@ -36,13 +36,15 @@ SOP 阶段以 `tier` 绑定安全层级，兼容 `env: dev | staging | prod`。`
 
 `policy/environments.yml` v2 以 `projects`（GitLab 命名空间路径）、`project_ids` 或 `sources` 绑定服务。路径忽略大小写，单条来源同时配置的路径和 ID 均须匹配。`sources[].build` 可指定作业名和制品路径。`path_prefixes` 按目录边界限定新旧路径。每个服务至少有一个授权来源和一个目标。发布作业与 SOP 候选门禁独立回查来源项目。
 
-目标的 `requires` 仅引用同服务的同级或较低层级目标，依赖图无环。每个生产目标须直接或间接依赖预生产目标。生产发布逐项核验直接依赖，取 SOP 链、目标与预生产依赖的最短有效期，并受回执到期时间限制。`prod-cn`、`prod-eu` 可共用 `pre`，各自保留部署记录与回退锚点。
+目标的 `requires` 仅引用同服务的同级或较低层级目标，依赖图无环。每个生产目标须直接或间接依赖预生产目标。生产发布逐项核验同服务直接依赖，取 SOP 链、目标与预生产依赖的最短有效期，并受回执到期时间限制。`prod-cn`、`prod-eu` 可共用 `pre`，各自保留部署记录与回退锚点。
+
+每个目标可声明最多八个 `dependencies`，每项为 `{service, target_env}`。目标必须存在，禁止重复、自依赖及跨 `requires` 和 `dependencies` 两类边的环。不同服务可共享 `lock_domain`，例如 `orders/prod` 与 `billing/prod` 共享 `shared-db-prod` 时，两者共用 `deploy-shared-db-prod` 串行组与同一持久账本的排他对账域。
 
 受保护门禁、发布编译、动态子流水线和只读规则发布作业通过 `scripts/ensure-deps.ts` 按 Node 版本、ABI、平台、架构和根目录依赖清单内容复用只读依赖，`verify-default` 始终独立安装全工作区依赖。每个作业在独立可写目录中硬链接只读文件，跨文件系统时复制，缓存不可用时直接安装。
 
 ### 3. L2 · 声明式交付 SOP（`sop/` · 初始开箱即用，可发 Issue 演进）
 
-`resolveEffectiveSop` 优先使用服务契约的 `sop`，其次使用 `sop/services/<service>.sop.yml`，其余服务共用 `sop/blueprints/standard-cd.sop.yml` 并注入服务名。显式路径缺失、已有文件无效、符号链接或身份不符均阻断发布。SOP 仅组合认证积木与声明式参数。
+`resolveEffectiveSop` 优先使用服务契约的 `sop`，其次使用 `sop/services/<service>.sop.yml`，其余服务共用 `sop/blueprints/standard-cd.sop.yml` 并注入服务名。显式路径缺失、已有文件无效、符号链接或身份不符均阻断发布。SOP 仅组合认证积木与声明式参数。`sop/experiments/` 仅供影子对账，生产及非生产的有效 SOP 均排除此目录。
 
 `risk_escalation` 只能收紧门禁。生产审批角色按目标名、`tiers.prod`、`environments.prod` 依次取首个已配置集合，再并入风险规则与应急角色。人数和观察分钟数取最大值，错误率与 P99 阈值分别取最小值。高风险至少两人审批。升档波次去重升序后，若数量不少于基础波次且对应百分比逐项不大于基础值，则采用升档波次。其余情况取两组波次的有序并集。
 
@@ -73,7 +75,9 @@ risk_escalation:
 系统按风险等级将交付拆分为**内环自治**与**生产机械执行**，以五道互锁机制确保 AI 幻觉无法穿透到生产：
 
 1. **内环 L4 高度自治（`autonomy: agent_loop`）**：在 `dev` 与 `pre_prod` 阶段，构建、冒烟失败事件直接由 Webhook 唤醒原 Issue 的 DSH 会话；DSH 自主排障、协作修复并重跑，直至产出真实绿灯实证，避免低级琐事打扰审批人。
-2. **携证跃迁 + 机械爆炸半径扫描**：`propose_release` 与受保护作业均不采信模型口述，独立反查 GitLab 实证链（受保护主干 `git_sha` ↔ 构建产物 `image_digest` ↔ 未过期的前置环境绿灯），并直接扫描 `git diff` 与冻结窗触发 `risk_escalation` 自动升档。
+2. **数据库兼容性与机械升档**。GitLab Compare 按服务前缀检查迁移文件和 `.sql` 文件的新旧路径。扫描仅取新增行，忽略注释与删除行，支持跨行语句。Expand 变更触发 `ddl`，生产要求 DBA 和技术负责人独立批准，至少两人，默认高风险波次为 `[5, 25, 100]`。删表、删列、截断、改变列类型及表列重命名属于破坏性 Contract DDL，生产无条件以 `irreversible_ddl_blocked` 阻断，`dev` 与 `pre_prod` 保留高风险标记供验证。
+
+   **携证跃迁 + 机械爆炸半径扫描**：`propose_release` 与受保护作业均不采信模型口述，独立反查 GitLab 实证链（受保护主干 `git_sha` ↔ 构建产物 `image_digest` ↔ 未过期的前置环境绿灯），并直接扫描 `git diff` 与冻结窗触发 `risk_escalation` 自动升档。
 3. **双栏确认卡 + 作业侧独立双重验签**：确认卡将服务端直出的机械实证区与 DSH 研判区物理隔离；人工批准触发受保护作业后，作业启动第一步独立复核：
    - 目标 `(service, target_env)` 命中受保护分支 `policy/environments.yml` 白名单且未命中黑名单；
    - 批准者真实身份命中 `policy/approvers.yml`（含动态升档追加角色）且非 Bot 自身；
@@ -92,7 +96,9 @@ risk_escalation:
 
 `PromotionReceipt` 用 `DETENT_ATTESTATION_KEY` 对规范 JSON 做 HMAC-SHA256 签名。受保护作业核验来源项目、服务、目标与层级、提交与制品、经验仓及作业身份、有效期和签名。
 
-晋级先查经验仓中该目标所有状态下的最新部署。部署与关联作业均须在受保护默认分支成功，回执须为 `SUCCEEDED`，业务仓最近一次成功部署的 SHA 须与请求一致。任一核验失败即阻断晋级。仅当经验仓确认该目标的部署记录为空时，`staging` 可采信业务仓 `staging_verify` 的匹配实证 `detent/staging.json`，此时业务仓的历史部署不参与判定。
+跨服务依赖按 `service/target_env` 查询经验仓所有状态下的最新部署。部署和作业须在受保护默认分支成功，作业制品 `detent-evidence/receipt.json` 须在有效期内，结果为 `SUCCEEDED`，来源项目须获准交付依赖服务。受保护作业复验 HMAC，来源仓默认分支的当前部署 SHA 须与该依赖回执一致。清单独立冻结各依赖的版本、摘要、作业、链接与验证和到期时间。最早的证据到期时间约束整张确认卡。回滚、丢失、漂移或复算差异阻断交付。
+
+同服务晋级先查经验仓中该目标所有状态下的最新部署。部署与关联作业均须在受保护默认分支成功，回执须为 `SUCCEEDED`，业务仓最近一次成功部署的 SHA 须与请求一致。任一核验失败即阻断晋级。仅当经验仓确认该目标的部署记录为空时，`staging` 可采信业务仓 `staging_verify` 的匹配实证 `detent/staging.json`，此时业务仓的历史部署不参与判定。
 
 ---
 

@@ -20,9 +20,11 @@ const source = z.strictObject({
     artifact_path: relativePath.optional(),
   }).optional(),
 }).refine((s) => s.project !== undefined || s.project_id !== undefined, 'missing project binding');
+const dependency = z.strictObject({ service: slug, target_env: slug });
 const target = z.strictObject({
   tier: securityTier,
   requires: z.array(slug).default([]),
+  dependencies: z.array(dependency).max(8).optional(),
   assets: nonempty,
   checks: z.tuple([z.literal('version'), z.literal('readiness'), z.literal('restarts')]),
   lock_domain: z.string().regex(/^[a-z][a-z0-9_-]{0,62}(?:\/[a-z][a-z0-9_-]{0,62}){0,2}$/).optional(),
@@ -32,7 +34,7 @@ const contract = z.strictObject({
   projects: z.array(pathNamespace).optional(),
   project_ids: z.array(z.int().positive()).optional(),
   sources: z.array(source).optional(),
-  sop: z.string().regex(/^sop\/(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.sop\.yml$/).optional(),
+  sop: z.string().regex(/^sop\/(?!experiments\/)(?:[a-zA-Z0-9_-]+\/)*[a-zA-Z0-9_-]+\.sop\.yml$/).optional(),
   deny_assets: z.array(slug).default([]),
   targets: z.record(slug, target),
 }).superRefine(({ projects, project_ids, sources, targets }, ctx) => {
@@ -69,6 +71,34 @@ const contract = z.strictObject({
 const environments = z.strictObject({
   version: z.literal(2),
   services: z.record(slug, contract),
+}).superRefine(({ services }, ctx) => {
+  const reject = (message: string) => ctx.addIssue({ code: 'custom', message });
+  const graph = new Map<string, string[]>();
+  for (const [service, contract] of Object.entries(services)) {
+    for (const [env, target] of Object.entries(contract.targets)) {
+      const node = service + '/' + env;
+      const edges = new Set(target.requires.map((req) => service + '/' + req));
+      for (const dep of target.dependencies ?? []) {
+        const key = dep.service + '/' + dep.target_env;
+        if (!Object.hasOwn(services, dep.service) || !Object.hasOwn(services[dep.service].targets, dep.target_env))
+          reject('unknown dependency: ' + key);
+        if (key === node) reject('self dependency: ' + key);
+        if (edges.has(key)) reject('duplicate dependency: ' + key);
+        edges.add(key);
+      }
+      graph.set(node, [...edges]);
+    }
+  }
+  const visiting = new Set<string>(), visited = new Set<string>();
+  function visit(node: string) {
+    if (visited.has(node)) return;
+    if (visiting.has(node)) return reject('cyclic dependencies');
+    visiting.add(node);
+    for (const edge of graph.get(node) ?? []) visit(edge);
+    visiting.delete(node);
+    visited.add(node);
+  }
+  for (const node of graph.keys()) visit(node);
 });
 const approvers = z.strictObject({
   version: z.literal(1),
@@ -158,6 +188,7 @@ export function resolveLockDomain(service: string, targetEnv: string, target: Ta
   return target.lock_domain ?? service + '/' + targetEnv;
 }
 export function sopTargetService(path: string, sop: Sop) {
+  if (sop.mode === 'shadow' && sop.scope?.length) return sop.scope[0];
   const named = /^sop\/services\/([a-z][a-z0-9_-]{0,62})\.sop\.yml$/.exec(path)?.[1];
   if (named && sop.service && named !== sop.service) throw Error('sop_service_mismatch');
   return sop.service ?? named;
@@ -168,6 +199,7 @@ export function resolveEffectiveSop(root: string, service: string, policy = load
   const local = 'sop/services/' + service + '.sop.yml';
   const path = services[service].sop ?? (lstatSync(join(root, local), { throwIfNoEntry: false })
     ? local : 'sop/blueprints/standard-cd.sop.yml');
+  if (path.startsWith('sop/experiments/')) throw Error('experiment cannot be a live SOP');
   const sop = requireSop(path, { root, service });
   if (sop.service && sop.service !== service) throw Error('sop_service_mismatch');
   return { path, sop: { ...sop, service } };
@@ -196,7 +228,23 @@ const evidence = z.strictObject({
   job_id: z.number().int().positive(),
 });
 export type Evidence = z.infer<typeof evidence>;
+export const dependencyReceipt = dependency.extend({
+  git_sha: sha,
+  artifact_digest: digest,
+  job_id: z.int().positive(),
+  url: z.url({ protocol: /^https?$/ }),
+  verified_at: z.iso.datetime({ offset: true }),
+  expires_at: z.iso.datetime({ offset: true }),
+});
+export type DependencyReceipt = z.infer<typeof dependencyReceipt>;
+export function sortedDependencies<T extends z.infer<typeof dependency>>(items: T[]) {
+  const byName = new Map(items.map((d) => [d.service + '/' + d.target_env, d]));
+  return [...byName.keys()].sort().map((key) => byName.get(key)!);
+}
+export const migrationPath = /(?:^|\/)(?:migrations\/|db\/migrations\/)|\.sql$/i;
 export interface ReleaseFacts {
+  dependency_receipts?: DependencyReceipt[];
+  irreversible_ddl?: string[];
   protected_sha: string;
   build: Evidence;
   staging: Evidence | null;
@@ -207,6 +255,7 @@ export interface ReleaseFacts {
   gitlab_freeze: boolean;
 }
 export interface Manifest extends ReleaseRequest {
+  dependency_receipts?: DependencyReceipt[];
   target_tier: SecurityTier;
   lock_domain: string;
   target_baseline_sha: string;
@@ -271,9 +320,17 @@ export function createReleaseManifest(
       (sop.service && sop.service !== request.service))
     throw Error('target_denied');
   const destination = config.targets[request.target_env];
+  const prod = destination.tier === 'prod';
+  if (prod && facts.irreversible_ddl?.length) throw Error('irreversible_ddl_blocked');
   if (destination.assets.some((a) => config.deny_assets.includes(a))) throw Error('asset_denied');
   const build = evidence.parse(facts.build);
-  const prod = destination.tier === 'prod';
+  const dependencies = sortedDependencies(destination.dependencies ?? []).map(({ service, target_env }) => {
+    const matching = facts.dependency_receipts?.filter((r) => r?.service === service && r.target_env === target_env);
+    const receipt = dependencyReceipt.safeParse(matching?.[0]);
+    if (matching?.length !== 1 || !receipt.success) throw Error('dependency_unmet');
+    if (Date.parse(receipt.data.verified_at) > now.getTime()) throw Error('evidence_expired');
+    return receipt.data;
+  });
   if (
     facts.protected_sha !== request.git_sha ||
     build.sha !== request.git_sha ||
@@ -313,11 +370,12 @@ export function createReleaseManifest(
     if (target.tier === 'pre_prod' && target.evidence_ttl) ttls.push(target.evidence_ttl);
   }
   const ttlMs = Math.min(...ttls.map((ttl) => parseInt(String(ttl), 10))) * 3_600_000;
-  const expiry = Math.min(...(prod ? Object.values(proofs) : [build]).map((proof) => {
+  const deadlines = (prod ? Object.values(proofs) : [build]).map((proof) => {
     const timestamp = Date.parse(proof.finished_at);
     if (!(timestamp <= now.getTime())) throw Error('evidence_expired');
     return Math.min(timestamp + ttlMs, proof.expires_at ? Date.parse(proof.expires_at) : Infinity);
-  }));
+  });
+  const expiry = Math.min(...deadlines, ...dependencies.map((d) => Date.parse(d.expires_at)));
   if (!Number.isFinite(expiry) || expiry <= now.getTime()) throw Error('evidence_expired');
   const prodBaseline = sha.parse(facts.expected_prod_base_sha);
   const targetBaseline = sha.parse(facts.target_baseline_sha ?? facts.expected_prod_base_sha);
@@ -327,7 +385,7 @@ export function createReleaseManifest(
   const matching = sop.risk_escalation.filter((rule) =>
     facts.changed_paths.some((path) => rule.when.diff_matches.some((glob) => matchesGlob(path, glob))),
   );
-  const ddl = facts.changed_paths.some((p) => /(?:^|\/)(?:migrations\/|db\/migrations\/)|\.sql$/i.test(p));
+  const ddl = !!facts.irreversible_ddl?.length || facts.changed_paths.some((p) => migrationPath.test(p));
   const core = facts.changed_paths.some((p) => /(?:^|\/)src\/(payment|billing)\//.test(p));
   const freeze = facts.gitlab_freeze || freezeActive(sop, now);
   const flags = [
@@ -364,6 +422,7 @@ export function createReleaseManifest(
     lock_domain: resolveLockDomain(request.service, request.target_env, destination),
     expected_prod_base_sha: prodBaseline,
     target_baseline_sha: targetBaseline,
+    ...(dependencies.length && { dependency_receipts: dependencies }),
     ...(prod && { pre_env_evidence: Object.fromEntries(Object.keys(proofs).sort().map((k) => [k, proofs[k]])) }),
     evidence_expires_at: new Date(expiry).toISOString(),
     build,

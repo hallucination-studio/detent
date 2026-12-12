@@ -1,5 +1,8 @@
+import { createHash } from 'node:crypto';
+import { z } from 'zod';
 import { renderReplayCounts, type ShadowReplayReport } from '../../policy/compile-sop.js';
-import { redact, renderSkillReview } from '../../policy/skill-verify.js';
+import type { ShadowExperimentResult } from '../../policy/shadow.js';
+import { redact, renderSkillReview, sensitiveSkillContent } from '../../policy/skill-verify.js';
 import { canonicalJson } from '../../policy/release.js';
 export { redact };
 
@@ -24,9 +27,52 @@ export function plain(text: string): string {
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')
     .replaceAll('>', '&gt;')
-    .replace(/^(\s*)\//gm, '$1&#47;')
-    .replace(/([\\`*_\[\]~|#!])/g, '\\$1');
+    .replace(/([\\`*_\[\]~|#!])/g, '\\$1')
+    .replace(/^(\s*)\//gm, '$1&#47;');
 }
+const slug = z.string().trim().regex(/^[a-z][a-z0-9_-]{0,62}$/);
+const criteria = z.array(z.string().trim().min(1).max(300)).max(10).default([]);
+export const capabilityGapSchema = z.strictObject({
+  kind: z.enum(['service_onboarding', 'missing_block', 'missing_role', 'missing_environment', 'missing_target_binding']),
+  capability_id: z.string().trim().min(1).max(120),
+  service: slug.optional(),
+  target_env: slug.optional(),
+  objective: z.string().trim().min(1).max(500),
+  observed_gap: z.string().trim().min(1).max(1000),
+  requirements: criteria,
+  acceptance_cases: criteria,
+}).refine((gap) => !sensitiveSkillContent(JSON.stringify(gap)) &&
+  !Object.values(gap).flat().some((field) => typeof field === 'string' && (sensitiveSkillContent(field) ||
+    /```|~~~|\b(?:curl|wget|sudo|kubectl|ssh|bash|sh\s+-c)\b/i.test(field))), 'unsafe capability gap');
+export const capabilityGapReply = z.strictObject({ capability_gap: capabilityGapSchema });
+type Gap = z.infer<typeof capabilityGapSchema>;
+export function capabilityGapId(projectId: number, issueIid: number, gap: Gap) {
+  return createHash('sha256').update(JSON.stringify([
+    projectId, issueIid, gap.kind, gap.capability_id, gap.service ?? '', gap.target_env ?? '',
+  ])).digest('hex').slice(0, 24);
+}
+
+function escapedJson(value: unknown) {
+  return JSON.stringify(JSON.parse(canonicalJson(value)), null, 2)
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replace(/^(\s*)\//gm, '$1&#47;');
+}
+export function capabilityGapCard(gap: Gap, gapId: string, projectId: number, issueIid: number) {
+  const bullets = (items: string[]) => items.map((item) => '- ' + plain(item)).join('\n') || '- 暂无';
+  return [
+    '### 平台能力缺口 · ' + gap.kind,
+    '缺口 ID `' + gapId + '` · 能力标识 `' + plain(gap.capability_id) + '`',
+    gap.service && '服务 · ' + plain(gap.service),
+    gap.target_env && '目标环境 · ' + plain(gap.target_env),
+    '**目标** · ' + plain(gap.objective),
+    '**观察到的缺口** · ' + plain(gap.observed_gap),
+    '**需求清单**\n' + bullets(gap.requirements),
+    '**验收用例**\n' + bullets(gap.acceptance_cases),
+    '平台侧合入规则后在提交或 MR 描述附 `Detent-Gap: ' + projectId + '#' + issueIid + ':' + gapId + '` 即可自动唤醒本单复验。',
+    '<details><summary>能力缺口 JSON</summary>\n<pre>' + escapedJson(gap) + '</pre>\n</details>',
+  ].filter(Boolean).join('\n\n');
+}
+
 type CardManifest = import('../../policy/release.js').Manifest;
 export function releaseCard(
   m: CardManifest,
@@ -36,6 +82,8 @@ export function releaseCard(
   source: string,
   citations: Array<{ conclusion: string; note: string; evidence: string[] }> = [],
   mrUrls: string[] = [],
+  shadow: ShadowExperimentResult[] = [],
+  existingBody?: string,
 ) {
   const project = source.split('/-/issues/')[0];
   const linked = m.linked_issues
@@ -55,7 +103,9 @@ export function releaseCard(
     `[构建实证](${m.build.url}) · 提交 \`${m.git_sha}\` · 制品 \`${m.image_digest}\``,
     `${baseline}，证据有效至 ${m.evidence_expires_at}。`,
     proofs.map(([env, proof]) => `[${env === 'staging' ? 'Staging' : plain(env)} 绿灯](${proof.url})`)
-      .join(' · ') || '当前目标无需前置环境绿灯。',
+      .join(' · ') || '当前目标无需同服务前置环境绿灯。',
+    m.dependency_receipts?.map((d) => '[跨服务实证 ' + plain(d.service + '/' + d.target_env) + '](' + d.url + ')')
+      .join(' · '),
     `风险命中 · ${m.escalation_flags.join('、') || '无'}。审批 · ${m.required_roles.join('、') || '工单确认'}。`,
     `放量 ${m.rollout.map((n) => n + '%').join(' → ')}。错误率上限 ${100 * m.auto_rollback_on.error_rate_gt}%，P99 上限 ${m.auto_rollback_on.p99_ms_gt} ms。`,
     `固定验收 · ${m.checks.join('、')}。摘要 \`${hash}\``,
@@ -65,11 +115,8 @@ export function releaseCard(
     (c) =>
       `[历史复盘](${c.note}) · ${plain(c.conclusion)} · ${c.evidence.map((u, i) => `[实证 ${i + 1}](${u})`).join(' · ')}`,
   );
-  const json = JSON.stringify(JSON.parse(canonicalJson(m)), null, 2).replace(
-    /[<>&]/g,
-    (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;' })[c]!,
-  );
-  return [
+  const summary = '<details><summary>Shadow SOP 旁路对账</summary>';
+  const frozen = existingBody?.split('\n\n' + summary)[0] ?? [
     '### 发布确认',
     '**机械实证**',
     ...fields.filter(Boolean),
@@ -77,9 +124,10 @@ export function releaseCard(
     plain(analysis),
     ...refs,
     '<details><summary>冻结清单 JSON</summary>',
-    `<pre>${json}</pre>`,
+    '<pre>' + escapedJson(m) + '</pre>',
     '</details>',
   ].join('\n\n');
+  return shadow.length ? frozen + '\n\n' + summary + '\n<pre>' + escapedJson(shadow) + '</pre>\n</details>' : frozen;
 }
 export function sopCard(summary: string, graph: string, replay: ShadowReplayReport, mode: string, url: string) {
   return `### SOP 变更审查\n\n${plain(summary)}\n\n${graph}\n\nL0 宪法校验通过。历史回放 ${renderReplayCounts(replay)}。建议生效范围 ${plain(mode)}。\n\n等待受保护分支 Maintainer 或 CODEOWNERS 审批。 [候选 MR](${url})`;

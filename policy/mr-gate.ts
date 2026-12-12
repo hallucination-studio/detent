@@ -5,10 +5,12 @@ import { tmpdir } from 'node:os';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { requireSop, readProtected, verifySop } from '../constitution/verify-sop-dag.js';
+import { requireSop, readProtected, verifyResolvedSop, verifySop } from '../constitution/verify-sop-dag.js';
 import { compileSop, renderReplayCounts, renderSopMermaidDiff, runShadowReplay } from './compile-sop.js';
 import { ProtectedGitLab, required } from './gitlab-client.js';
-import { allowedProjectIds, loadPolicy, requireServiceBinding, servicesForProject, sha, sopTargetService } from './release.js';
+import {
+  allowedProjectIds, loadPolicy, requireServiceBinding, resolveEffectiveSop, servicesForProject, sha, sopTargetService,
+} from './release.js';
 import { evaluateSkillProposal, renderSkillReview, SKILL_PATH_PATTERN, verifySkillCorpus } from './skill-verify.js';
 export { verifySkill } from './skill-verify.js';
 
@@ -189,10 +191,11 @@ async function review(
       const before = existsSync(join(root, file)) ? requireSop(file, { root }) : null;
       const after = requireSop(file, { content, root: candidateRoot });
       const service = sopTargetService(file, after);
-      const targets = new Set([service, ...(after.scope ?? [])].filter((s): s is string => !!s));
+      const targets = new Set([service, after.service, ...(after.scope ?? [])].filter((s): s is string => !!s));
       for (const target of targets) requireServiceBinding(policy, origin, target);
-      const replay = runShadowReplay(after, undefined, candidateRoot, { service });
-      const yaml = compileSop(file, { content, root: candidateRoot, service, policy });
+      const replayService = service ?? after.scope?.[0];
+      const replay = runShadowReplay(after, undefined, candidateRoot, { service: replayService });
+      const yaml = compileSop(file, { content, root: candidateRoot, service: replayService, policy });
       const lint = await gl.api<{ valid: boolean }>('/projects/' + project + '/ci/lint', 'POST', {
         content: yaml,
         ref: mr.target_branch,
@@ -219,10 +222,22 @@ async function review(
         const path = 'sop/' + entry;
         const result = verifySop(path, { root: candidateRoot });
         if (!result.ok) throw Error('affected SOP failed: ' + path);
-        const service = sopTargetService(path, result.sop);
-        if (!runShadowReplay(result.sop, undefined, candidateRoot, { service }).passed)
-          throw Error('affected SOP failed: ' + path);
-        compileSop(path, { root: candidateRoot, service, policy });
+        const scoped = result.sop.mode === 'shadow' && result.sop.scope;
+        const replayService = sopTargetService(path, result.sop) ?? result.sop.scope?.[0];
+        for (const service of new Set(scoped || [replayService])) {
+          if (!runShadowReplay(result.sop, undefined, candidateRoot, { service }).passed)
+            throw Error('affected SOP failed: ' + path);
+          compileSop(path, { root: candidateRoot, service, policy });
+        }
+      }
+      if (changed.some((file) => file.startsWith('sop/blueprints/'))) {
+        for (const service of Object.keys(policy.environments.services).sort()) {
+          const effective = resolveEffectiveSop(candidateRoot, service, policy);
+          if (!verifyResolvedSop(effective.sop, candidateRoot).ok ||
+              !runShadowReplay(effective.sop, undefined, candidateRoot, { service }).passed)
+            throw Error('affected service replay failed: ' + service);
+          compileSop(effective.path, { root: candidateRoot, service, policy });
+        }
       }
     }
     const reviewer = await humanReview(gl, project, path, mr);

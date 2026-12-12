@@ -17,7 +17,9 @@ import {
   verifyRelease,
   type Approval,
   type Manifest,
+  type ReleaseFacts,
 } from './release.js';
+import { evaluateShadowExperiments, type ShadowExperimentResult } from './shadow.js';
 import { readReleaseFacts } from './gitlab-facts.js';
 import { GitLabHttpError, ProtectedGitLab, required, trustedUrl } from './gitlab-client.js';
 import { JumpServer } from './jumpserver.js';
@@ -280,13 +282,16 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
       )
         throw Error('build_attestation_mismatch');
     }
+    let verificationSnapshot: { facts: ReleaseFacts; time: Date } | undefined;
     async function recheck() {
       const check = await load();
       const records = await approvals(gl, project, check.notes, check.note, check.m, input.manifest_sha256);
       const facts = await readReleaseFacts(gl, check.req, freeze, factOptions);
       if (check.m.target_tier !== 'prod' && !records.some((a) => a.active))
         throw Error('issue_approval_required');
-      verifyRelease(sop, policy, check.m, input.manifest_sha256, facts, records);
+      const time = new Date();
+      verifyRelease(sop, policy, check.m, input.manifest_sha256, facts, records, time);
+      verificationSnapshot = { facts, time };
       if (m.target_tier === 'prod') {
         const env = m.service + '/' + m.target_env;
         await verifyProductionProtection(gl, ciProject, env);
@@ -317,10 +322,21 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
     if (block === 'human_approval_gate') await recheck();
     if (!isMutation && block !== 'human_approval_gate') {
       const facts = await readReleaseFacts(gl, req, freeze, factOptions);
-      const live = createReleaseManifest(sop, policy, req, facts);
+      const time = new Date();
+      const live = createReleaseManifest(sop, policy, req, facts, time);
       if (manifestSha256(live) !== input.manifest_sha256) throw Error('evidence_or_baseline_drift');
+      verificationSnapshot = { facts, time };
     }
     const writeStage = () => {
+      let shadow_experiments: ShadowExperimentResult[] = [];
+      try {
+        // A long canary can cross a freeze boundary. Compare at the same instant as the live check.
+        if (verificationSnapshot) shadow_experiments = evaluateShadowExperiments(
+          process.cwd(), m.service, m, policy, req, verificationSnapshot.facts, verificationSnapshot.time,
+        );
+      } catch {
+        // Side-by-side diagnostics cannot delay settlement or invalidate a protected result.
+      }
       writeFileSync(
         resolve(evidenceDir, stage.id + '.json'),
         JSON.stringify(
@@ -335,6 +351,7 @@ export async function runProtectedBlock(block: string, evidenceDir = 'detent-evi
             status,
             job: jobUrl,
             source: issueData.web_url,
+            ...(shadow_experiments.length && { shadow_experiments }),
           },
           null,
           2,

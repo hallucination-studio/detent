@@ -4,10 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { parse, parseAllDocuments, stringify } from 'yaml';
+import * as compiler from '../compile-sop.js';
 import { gitEnvironment, runProtectedMrGate } from '../mr-gate.js';
 
 describe('protected MR gate', () => {
-  let root: string, base: string, head: string, scopedHead: string, file: string;
+  let root: string, base: string, head: string, scopedHead: string, blueprintHead: string, experimentHead: string, file: string;
   const skillHeads = new Map<number, string>();
   const skill = 'skills/release/SKILL.md';
   const skillHeader = '---\nname: release\ndescription: release criteria\n---\n';
@@ -51,6 +52,8 @@ describe('protected MR gate', () => {
       orders: config.services.orders,
       other: { ...structuredClone(config.services.orders), projects: ['team/other'] },
     };
+    const { staging, prod } = config.services.orders.targets;
+    config.services.orders.targets = { pre: { ...staging, requires: [] }, 'prod-cn': { ...prod, requires: ['pre'] } };
     writeFileSync(policy, stringify(config));
     file = join(root, 'sop/services/orders.sop.yml');
     writeFileSync(
@@ -105,6 +108,22 @@ describe('protected MR gate', () => {
       git('update-ref', 'refs/merge-requests/' + iid + '/head', revision);
       git('restore', '--staged', '--worktree', path);
     }
+    const blueprint = 'sop/blueprints/standard-cd.sop.yml';
+    const experiment = 'sop/experiments/scoped.sop.yml';
+    mkdirSync(join(root, 'sop/experiments'));
+    function sopCandidate(path: string, content: string, iid: number) {
+      writeFileSync(join(root, path), content);
+      git('add', path);
+      const sha = git('commit-tree', git('write-tree'), '-p', base, '-m', 'candidate ' + path);
+      git('update-ref', 'refs/merge-requests/' + iid + '/head', sha);
+      git('restore', '--staged', '--worktree', path);
+      return sha;
+    }
+    blueprintHead = sopCandidate(blueprint, readFileSync(join(root, blueprint), 'utf8') + '\n# reviewed\n', 13);
+    experimentHead = sopCandidate(experiment, stringify({
+      apiVersion: 'detent.sop/v1', extends: 'sop/services/orders.sop.yml', mode: 'shadow', scope: ['orders'],
+      overrides: { prod_canary: { bake_minutes: 60 } },
+    }), 14);
     git('remote', 'add', 'origin', root);
   });
 
@@ -303,6 +322,56 @@ describe('protected MR gate', () => {
     expect(notes).toHaveLength(0);
   });
 
+  it('uses the scope-only service for shared SOP replay, CI lint and affected-file validation', async () => {
+    vi.stubEnv('DETENT_MR_IID', '5');
+    vi.stubEnv('DETENT_HEAD_SHA', scopedHead);
+    mr.sha = scopedHead;
+    const replay = vi.spyOn(compiler, 'runShadowReplay');
+    const compile = vi.spyOn(compiler, 'compileSop');
+    try {
+      await runProtectedMrGate(root);
+      const scoped = replay.mock.calls.filter(([sop]) => sop.mode === 'scoped');
+      expect(scoped.map(([, , , options]) => options?.service)).toEqual(['orders', 'orders']);
+      const compiled = compile.mock.calls.flatMap(([path], i) =>
+        path === 'sop/custom.sop.yml' ? [parse(compile.mock.results[i].value).variables] : []);
+      expect(compiled).toMatchObject(Array(2).fill({ TARGET_SERVICE: 'orders', TARGET_ENV: 'prod-cn' }));
+      expect(states).toEqual(['running', 'success']);
+    } finally {
+      replay.mockRestore();
+      compile.mockRestore();
+    }
+  });
+
+  it('replays and compiles every registered service for a shared blueprint, including an implicit inheritor', async () => {
+    const replay = vi.spyOn(compiler, 'runShadowReplay');
+    const compile = vi.spyOn(compiler, 'compileSop');
+    try {
+      vi.stubEnv('DETENT_MR_IID', '13');
+      vi.stubEnv('DETENT_HEAD_SHA', blueprintHead);
+      mr.sha = blueprintHead;
+      await runProtectedMrGate(root);
+      expect(replay.mock.calls.slice(-2).map(([sop, , , options]) => [sop.service, options?.service]))
+        .toEqual([['orders', 'orders'], ['other', 'other']]);
+      expect(compile.mock.calls.slice(-2).map(([path, options]) => [path, options?.service]))
+        .toEqual([['sop/services/orders.sop.yml', 'orders'], ['sop/blueprints/standard-cd.sop.yml', 'other']]);
+      expect(states).toEqual(['running', 'success']);
+    } finally {
+      replay.mockRestore();
+      compile.mockRestore();
+    }
+  });
+
+  it('gates a scoped shadow candidate using its own parameters and target service', async () => {
+    vi.stubEnv('DETENT_MR_IID', '14');
+    vi.stubEnv('DETENT_HEAD_SHA', experimentHead);
+    mr.sha = experimentHead;
+    await runProtectedMrGate(root);
+    expect(states).toEqual(['running', 'success']);
+    expect(notes[0]).toContain('shadow · orders');
+    expect(notes[0]).toContain('60 min');
+    expect(lintCalls).toBe(1);
+  });
+
   it('serializes protected gate jobs by candidate MR IID', () => {
     const documents = parseAllDocuments(readFileSync('.gitlab-ci.yml', 'utf8'));
     expect(documents.flatMap((doc) => doc.errors)).toEqual([]);
@@ -387,7 +456,7 @@ describe('protected MR gate', () => {
     expect(states).toEqual(['running', 'success']);
     expect(notes).toHaveLength(1);
     for (const expected of ['等待 CODEOWNERS 审批', '### Before', '### After', '```mermaid', '19-23', '30%',
-      '历史回放通过 7/7', '边界核验 3/3', head])
+      '历史回放通过 7/7', '边界核验 4/4', head])
       expect(notes[0]).toContain(expected);
   });
 

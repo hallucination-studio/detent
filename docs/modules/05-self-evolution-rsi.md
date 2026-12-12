@@ -77,7 +77,7 @@ Bot 预检和受保护门禁共用 `policy/skill-verify.ts`。门禁只接受 `s
 
 1. **路径硬白名单 + 零 Shell 与有限 DAG 预算校验**：
    - 差异路径严格限定在 `sop/**/*.sop.yml`，绝不越界触碰 `constitution/`、`policy/`、`.gitlab-ci.yml`、`dsh/` 或 `bot/`；
-   - 校验 Schema 合法性、零任意 Shell 注入、引用的 `uses: block/*` 100% 命中受保护默认分支 `policy/blocks/` 清册，且满足有限 DAG（无环、无循环、阶段数符合软上限预算）。
+   - 校验 Schema 合法性、零任意 Shell 注入、引用的 `uses: block/*` 100% 命中受保护默认分支 `policy/blocks/` 清册，且满足有限 DAG（无环、无循环、阶段数最多八个）。
 2. **L0 安全宪法二次独立图校验**：
    - 使用受保护分支 `constitution/` 校验器对编译前后的完整 DAG 做静态可达性证明，确保任意通往 `prod` 的路径绝未绕过制品溯源、Staging 实证、人类审批、串行锁与回滚锚点。
 3. **SOP-to-CI 编译干跑 + 可视化 Diff 回写**：
@@ -86,7 +86,21 @@ Bot 预检和受保护门禁共用 `policy/skill-verify.ts`。门禁只接受 `s
 4. **历史回放与候选边界核验（Shadow Replay）**
    - 七个历史样本独立计数，覆盖常规发布、DDL 独立审批、Staging 实证缺失或过期、基线漂移和未审批发布。回放时刻优先选用非冻结时段。
    - `boundary_checks` 校验默认生产放量和 DDL 高风险升档的审批人数、角色及放量梯队。每个冻结窗按自身时区独立核验起止时刻及各自前一分钟。禁止紧急放行的窗口还须验证入口拒绝原因为 `deployment_frozen`，出口允许合规发布。
+   - 每条 `risk_escalation_N` 独立验证命中路径和非命中对照路径，覆盖 `sop_path`、附加角色、最低审批数、放量、观察时长和回滚阈值。共享蓝图变更还按服务名顺序对全部登记服务的有效 SOP 进行 L0 校验、回放与编译，覆盖直接使用标准蓝图的服务。
    - 两组结果均通过才可进入人审。原单审查卡分别展示历史回放与边界核验通过数。
 5. **强制人审与渐进灰度生效**：
    - CE 受保护分支关闭强推，仅允许 Maintainer 及以上角色合入，直接推送权限限于 No access 或 Maintainer 及以上。Bot 提案账户角色低于 Maintainer，且须排除对该账户的直接推送授权。EE 启用 CODEOWNERS 时，由匹配的代码所有者批准。
-   - 支持渐进式生效：新流程可先以 `mode: shadow`（影子模式：跑完整校验并记录差异但不阻断真实交付）或单服务 `scoped` 范围试跑，攒够客观实测数据后再提升为默认蓝图。
+   - `scoped` 模式按显式范围生效。`mode: shadow` 专属于 `sop/experiments/*.sop.yml`，允许继承蓝图或服务 SOP，`scope` 优先于实验声明的 `service`，两者都省略时适用于全部服务。可选 `baseline_sop_sha256` 绑定真实 SOP 摘要。
+
+### 影子实验对账
+
+真实清单先冻结。每个适用实验在同一请求和实证的副本上独立推演，结果进入原单折叠区和阶段实证 `shadow_experiments`。真实部署路径、审批、波次与 `manifest_sha256` 保持原值。
+
+| 结论 | 判据 |
+| --- | --- |
+| `equivalent` | 波次、人数、角色、观察时长和回滚阈值相同 |
+| `more_restrictive` / `less_restrictive` | 波次相同，全部差异同向收紧或放宽 |
+| `not_observable` | 收紧与放宽并存，或候选波次与实际波次不同。不同波次仅展示推演差异 |
+| `would_have_blocked` | 候选拒绝同一份实证或新增冻结阻断 |
+| `stale_baseline` | 实验绑定的基线与真实 SOP 摘要不同 |
+| `evaluation_error` | 单个实验解析或验证失败，其余对账与真实交付独立继续 |

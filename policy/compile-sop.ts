@@ -1,4 +1,4 @@
-import { resolve } from 'node:path';
+import { matchesGlob, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { stringify } from 'yaml';
 import { z } from 'zod';
@@ -44,8 +44,9 @@ export function compileSop(
     ? resolveEffectiveSop(root, options.service, policy)
     : { path, sop: requireSop(path, options) };
   const service = options.service ?? sop.service;
+  if (options.input && sop.mode === 'shadow') throw Error('experiment cannot be a live SOP');
   if (options.input && !service) throw Error('service_required');
-  if (sop.service && sop.service !== service) throw Error('sop_service_mismatch');
+  if (sop.service && sop.service !== service && sop.mode !== 'shadow') throw Error('sop_service_mismatch');
   const contract = service ? policy.environments.services[service] : undefined;
   if (service && !contract?.targets) throw Error('unknown_service');
   const target = options.target ?? (contract ? prodTargetForService(contract) : 'prod');
@@ -264,7 +265,8 @@ export function runShadowReplay(
   if (!service || !services[service]?.targets) throw Error('unknown_service');
   const target = options.target ?? prodTargetForService(services[service]);
   if (!target || !Object.hasOwn(services[service].targets, target)) throw Error('unknown_target');
-  const { requires } = services[service].targets[target];
+  const { requires, dependencies } = services[service].targets[target];
+  if (sop.mode === 'shadow') sop = { ...sop, service };
   const baseline = new Date('2026-01-10T04:00:00Z');
   const unfrozenNow = unfrozenTime(sop, baseline);
   const now = freezeActive(sop, baseline) ? unfrozenNow : baseline;
@@ -295,6 +297,10 @@ export function runShadowReplay(
       build: proof,
       staging: proof,
       pre_env_evidence: Object.fromEntries(requires.map((env) => [env, proof])),
+      dependency_receipts: dependencies?.map((dep) => ({
+        ...dep, git_sha: sha, artifact_digest: digest, job_id: proof.job_id, url: proof.url,
+        verified_at: proof.finished_at, expires_at: new Date(time.getTime() + 3_600_000).toISOString(),
+      })),
       expected_prod_base_sha: base,
       changed_paths: ddl ? ['migrations/new.sql'] : ['src/view.ts'],
       gitlab_freeze: false,
@@ -390,6 +396,29 @@ export function runShadowReplay(
         ));
       const detail = `${w.tz} [${start}:00, ${end}:00) boundary (${start === 0 ? 23 : start - 1}:59 open → ${start}:00 frozen → ${end - 1}:59 frozen → ${end}:00 open)`;
       return { pass, detail };
+    });
+  }
+  for (const [index, rule] of sop.risk_escalation.entries()) {
+    check('risk_escalation_' + (index + 1), () => {
+      const patterns = rule.when.diff_matches;
+      const sample = patterns[0].replaceAll('**', 'nested').replaceAll('*', 'item');
+      const control = ['docs/non-matching-control.txt', 'control.txt', '.detent/control.txt']
+        .find((path) => !patterns.some((pattern) => matchesGlob(path, pattern)));
+      if (!matchesGlob(sample, patterns[0]) || !control) throw Error('missing risk boundary sample');
+      const isolated = { ...sop, risk_escalation: [rule] };
+      const simulate = (path: string) => createReleaseManifest(isolated, policy, request,
+        { ...factsAt(unfrozenNow, false), changed_paths: [path] }, unfrozenNow);
+      const hit = simulate(sample);
+      const thresholds = rule.override_auto_rollback_on;
+      const pass = hit.escalation_flags.includes('sop_path') &&
+        !simulate(control).escalation_flags.includes('sop_path') &&
+        rule.add_approvers.every((role) => hit.required_roles.includes(role.slice(5))) &&
+        hit.min_approvals >= (rule.min_approvals ?? 2) &&
+        hit.bake_minutes >= (rule.override_bake_minutes ?? 0) &&
+        rule.override_rollout.every((step, i) => hit.rollout[i] <= step) &&
+        hit.auto_rollback_on.error_rate_gt <= (thresholds?.error_rate_gt ?? Infinity) &&
+        hit.auto_rollback_on.p99_ms_gt <= (thresholds?.p99_ms_gt ?? Infinity);
+      return { pass, detail: sample + ' vs ' + control };
     });
   }
   return {

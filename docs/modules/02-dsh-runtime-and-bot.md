@@ -27,6 +27,10 @@ Bot 启动发布与候选 MR 门禁时，使用专用 `DETENT_PIPELINE_TOKEN` �
 
 ---
 
+`/callbacks/verification` 对原始请求体验证 HMAC-SHA256。`rules_published` 含 40 位小写十六进制 `revision` 和 1–50 个 `{projectId, issueIid, gapId}`。任一项目越权整批拒绝。每条来源须命中原单 Bot 发布的缺口标题和精确尾标，缺失或冒用的条目跳过。`inbox` 按工单和 `rules:<revision>:<gapId>` 去重。
+
+`system:rules_published` 的 `speakerId` 为零，仅开放上下文和本项目经验读取。复验刷新活动卡并作废过期或漂移的清单。既有失效卡保持失效，已完成标签保持原状。普通答复等待人工确认，缺口和运行失败均显示阻断。
+
 系统回合以运行中的 `inbox` 事件锁定证据范围。签名验收回调提供执行实证，关联流水线事件提供流水线 ID、来源和作业诊断。`record_lesson` 用已有 `proposals` 的发布记录、桥接关系和 GitLab 关联事实核实故障及恢复归属。`lessons.execution` 保存执行或故障锚点，正文保存核验来源、恢复实证与可选知识 MR 回执。原单复盘回写后即开放检索。验收、SOP 和知识契约审查卡按标题与尾部标记过滤回声。
 
 ## 二、零改 DSH 启动契约与五项底层不变量
@@ -73,7 +77,7 @@ export async function runIssue(job: IssueRunJob) {
 4. **同单串行 + 外层硬超时 + 终态检查**
    - DSH 的 `session.lock` 对“活着但卡住”的子进程没有租约超时；`bot/` 必须为 `session.run()` 施加上限硬超时（超时释放 `dsh` 并终止子进程），同时通过按 `issue_key` 串行队列避免双进程并发争抢同一 `sessionHome`。
    - `session.run()` resolve 后必须检查 `RunResult.finishReason`（如区分正常收口、`max-tokens`、错误或取消），不得仅凭 Promise 成功认定交付成功。
-   - 批处理回合按顺序合并根会话中无工具调用的回复，只取文本块，相邻重复正文保留一次。没有正文时使用 SDK 的 `finalResponse`。子代理结束通知后的补充结论与主答复一起回写，整轮为单个澄清 JSON（可带单个 `json` 围栏）时渲染选项卡。
+   - 批处理回合按顺序合并根会话中无工具调用的回复，只取文本块，相邻重复正文保留一次。没有正文时使用 SDK 的 `finalResponse`。子代理结束通知后的补充结论与主答复一起回写，整轮为单个澄清 JSON（可带单个 `json` 围栏）时渲染选项卡。整轮 `capability_gap` 对象同样接受单个 `json` 围栏。严格结构、脱敏或声明式检查失败时按普通脱敏文本显示。
 5. **崩溃自动修复与外部写幂等**
    - Worker 异常崩溃后，下一次 `resumeSession()` 会由 DSH 自动截断撕裂的 Zstd 尾帧，并将悬空工具调用补记为 `TOOL_OUTCOME_UNKNOWN`。DSH 本身不提供 GitLab 副作用恰好一次保证，因此所有有写副作用的 MCP 工具（评论、提案卡、经验写入、提 MR）必须在 `bot/` 服务端按确定性幂等键防重。
 
@@ -104,7 +108,7 @@ DSH 调用 MCP 仅发送工具名与模型生成的参数。为杜绝模型通�
 1. 每次启动 `runIssue(job)` 前，`bot/` 使用本地密钥签发一枚短有效期（如 15 分钟）的 `BOT_TURN_TOKEN`（HMAC-SHA256 / JWT），内嵌不可篡改载荷：
    - `projectId`、`issueIid`（限定本工单）；
    - `speakerId`、`speakerUsername`（本次已验明的触发人，或受限系统事件主体 `system:pipeline_event` / `system:verify_callback`）；
-   - `triggerEventId`、`eventKind`（`issue_comment` / `approval_event` / `pipeline_event` / `rollback_alert` / `verification_result`）、`exp`。
+   - `triggerEventId`、`eventKind`（`issue_comment` / `approval_event` / `pipeline_event` / `rollback_alert` / `verification_result` / `rules_published`）、`exp`。
 2. 令牌仅通过 `workerEnv.BOT_TURN_TOKEN` 传入 DSH 的 `mcp-manager` 连接头；普通子进程即便开启也会被 DSH 过滤掉名称含 `TOKEN/SECRET/KEY/PASSWORD` 的环境变量。
 3. 详见 [03 · 交付与进化 MCP 工具集](03-delivery-mcp-tools.md) 的服务端验签规则。
 

@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -326,7 +326,20 @@ it.each([
         expect(issues).toEqual([]);
         return;
       }
+      if (protection === 'CE Maintainer') {
+        for (const path of ['policy', 'constitution', 'sop']) cpSync(join(root, path), join(dir, path), { recursive: true });
+        mkdirSync(join(dir, 'sop/experiments'), { recursive: true });
+        writeFileSync(join(dir, 'sop/experiments/twin.sop.yml'),
+          'apiVersion: detent.sop/v1\nmode: shadow\nextends: ' + sopPath);
+        vi.spyOn(process, 'cwd').mockReturnValue(dir);
+      }
       await runProtectedBlock('build_and_attest', dir);
+      if (protection === 'CE Maintainer') {
+        expect(JSON.parse(readFileSync(join(dir, 'build.json'), 'utf8'))).toMatchObject({
+          manifest_sha256: hash,
+          shadow_experiments: expect.arrayContaining([{ path: 'sop/experiments/twin.sop.yml', verdict: 'equivalent' }]),
+        });
+      }
       const proofPath = join(dir, 'build-attestation.json');
       const signed = readFileSync(proofPath, 'utf8');
       vi.stubEnv('DETENT_STAGE', 'dev_smoke');

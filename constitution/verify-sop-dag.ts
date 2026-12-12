@@ -87,10 +87,11 @@ const sourceSchema = z.strictObject({
   apiVersion: z.literal('detent.sop/v1'),
   extends: z
     .string()
-    .regex(/^sop\/blueprints\/[a-z0-9-]+\.sop\.yml$/)
+    .regex(/^sop\/(?:blueprints|services)\/[a-z0-9_-]+\.sop\.yml$/)
     .optional(),
   service: id.optional(),
   mode: z.enum(['default', 'scoped', 'shadow']).optional(),
+  baseline_sop_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   scope: z.array(id).min(1).max(64).optional(),
   risk: z.enum(['normal', 'high']).optional(),
   break_glass: z
@@ -114,6 +115,7 @@ export interface Sop {
   apiVersion: 'detent.sop/v1';
   service?: string;
   mode?: 'default' | 'scoped' | 'shadow';
+  baseline_sop_sha256?: string;
   scope?: string[];
   risk: 'normal' | 'high';
   break_glass?: Source['break_glass'];
@@ -210,15 +212,18 @@ function merge(
     throw Error('invalid SOP path or cyclic inheritance');
   parents.add(path);
   const source = sourceSchema.parse(decodeYaml(content ?? readProtected(root, path)));
+  const isExperiment = /^sop\/experiments\/[a-z0-9][a-z0-9_-]*\.sop\.yml$/.test(path);
+  if (source.mode === 'shadow' && !isExperiment) throw Error('shadow mode must live under sop/experiments/');
+  if (path.startsWith('sop/experiments/') && (!isExperiment || source.mode !== 'shadow'))
+    throw Error('experiments must use shadow mode');
+  if (source.baseline_sop_sha256 && source.mode !== 'shadow') throw Error('baseline requires shadow rollout');
   const base = source.extends ? merge(source.extends, root, undefined, parents, effectiveFor) : undefined;
   if (source.mode && source.mode !== 'default' && !source.extends)
     throw Error('gradual rollout requires a fallback blueprint');
-  if ((source.mode === 'scoped') !== !!source.scope) throw Error('scoped rollout requires explicit scope');
-  if (
-    effectiveFor &&
-    base &&
-    (source.mode === 'shadow' || (source.mode === 'scoped' && !source.scope?.includes(effectiveFor)))
-  )
+  if (source.mode === 'scoped' && !source.scope) throw Error('scoped rollout requires explicit scope');
+  if (source.scope && !['scoped', 'shadow'].includes(source.mode ?? ''))
+    throw Error('scope requires scoped or shadow rollout');
+  if (effectiveFor && base && source.mode === 'scoped' && !source.scope?.includes(effectiveFor))
     return { ...base, service: effectiveFor };
   const stages = source.stages ?? base?.stages;
   if (!stages?.length) throw Error('missing stages');
@@ -227,7 +232,8 @@ function merge(
   return {
     apiVersion: source.apiVersion,
     mode: source.mode ?? base?.mode,
-    scope: source.scope ?? base?.scope,
+    ...(source.baseline_sop_sha256 && { baseline_sop_sha256: source.baseline_sop_sha256 }),
+    scope: isExperiment ? source.scope : source.scope ?? base?.scope,
     service: source.service ?? base?.service,
     risk: source.risk ?? base?.risk ?? 'normal',
     break_glass: source.break_glass ?? base?.break_glass,
@@ -356,6 +362,7 @@ export function verifySop(path: string, options: VerifyOptions = {}): Verificati
 export function requireSop(path: string, options: VerifyOptions = {}): Sop {
   const result = verifySop(path, options);
   if (!result.ok) throw Error(JSON.stringify(result));
+  if (result.sop.mode === 'shadow') return result.sop;
   const effectiveService = options.service ?? result.sop.service;
   if (options.content === undefined && effectiveService) {
     if (result.sop.service && result.sop.service !== effectiveService) throw Error('sop_service_mismatch');
@@ -369,7 +376,7 @@ export function requireSop(path: string, options: VerifyOptions = {}): Sop {
 export function verifyResolvedSop(sop: Sop, root = process.cwd()): Verification {
   return verifySop('sop/blueprints/replay.sop.yml', {
     root,
-    content: JSON.stringify({ ...sop, mode: 'default', scope: undefined }),
+    content: JSON.stringify({ ...sop, mode: 'default', scope: undefined, baseline_sop_sha256: undefined }),
   });
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { cpSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { parse, stringify } from 'yaml';
@@ -151,7 +151,7 @@ describe('protected graph proof', () => {
     const replay = runShadowReplay(candidate);
     expect(replay.passed).toBe(true);
     expect(replay.results).toHaveLength(7);
-    expect(replay.boundary_checks.slice(2)).toEqual([
+    expect(replay.boundary_checks.filter((c) => c.name.startsWith('freeze_window_'))).toEqual([
       { name: 'freeze_window_1', pass: true, detail: expect.stringContaining('10:59 open → 11:00 frozen → 12:59 frozen → 13:00 open') },
       { name: 'freeze_window_2', pass: true, detail: expect.stringContaining('23:59 open → 0:00 frozen → 9:59 frozen → 10:00 open') },
       { name: 'freeze_window_3', pass: true, detail: expect.stringContaining('2:59 open → 3:00 frozen → 3:59 frozen → 4:00 open') },
@@ -171,7 +171,7 @@ describe('protected graph proof', () => {
       name: 'prod_rollout_default', pass: false, detail: '5% → 10% → 25% → 100%',
     });
   });
-  it('uses the approved fallback for shadow and only activates scoped changes for matching services', () => {
+  it('isolates shadow experiments and activates scoped changes only for matching services', () => {
     const root = mkdtempSync(join(tmpdir(), 'sop-rollout-'));
     try {
       for (const dir of ['sop', 'constitution', 'policy']) cpSync(dir, join(root, dir), { recursive: true });
@@ -179,7 +179,19 @@ describe('protected graph proof', () => {
         requireSop(path, { root }).stages.find((s) => stageTier(s) === 'prod')!.with.steps;
       const fallback = steps(standard);
       writeFileSync(join(root, orders), stringify({ ...ordersCandidate, mode: 'shadow' }));
-      expect(steps(orders)).toEqual(fallback);
+      expect(() => steps(orders)).toThrow('shadow mode must live under sop/experiments/');
+      const experiment = 'sop/experiments/canary.sop.yml';
+      mkdirSync(join(root, 'sop/experiments'), { recursive: true });
+      const shadow = { ...ordersCandidate, mode: 'shadow', scope: ['orders'], baseline_sop_sha256: 'a'.repeat(64) };
+      expect(verifySop(standard, { root, content: stringify(shadow) }).ok).toBe(false);
+      expect(verifySop(orders, { root, content: stringify({ ...shadow, mode: 'scoped' }) }).ok).toBe(false);
+      expect(verifySop(experiment, { root, content: stringify(ordersCandidate) }).ok).toBe(false);
+      writeFileSync(join(root, orders), stringify(ordersCandidate));
+      for (const parent of [standard, orders]) {
+        writeFileSync(join(root, experiment), stringify({ ...shadow, extends: parent }));
+        expect(steps(experiment)).toEqual([5, 30, 100]);
+        expect(runShadowReplay(requireSop(experiment, { root }), undefined, root).passed).toBe(true);
+      }
       const scoped = { ...ordersCandidate, mode: 'scoped' };
       writeFileSync(join(root, orders), stringify({ ...scoped, scope: ['orders'] }));
       expect(steps(orders)).toEqual([5, 30, 100]);

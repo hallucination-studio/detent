@@ -1,7 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { signPromotionReceipt, verifyPromotionReceipt, type PromotionReceipt } from '../evidence.js';
-import { readCommitEvidence, readPromotionReceipt, readReleaseFacts } from '../gitlab-facts.js';
-import { createReleaseManifest, loadPolicy, resolveEffectiveSop } from '../release.js';
+import { readCommitEvidence, readDependencyReceipts, readPromotionReceipt, readReleaseFacts } from '../gitlab-facts.js';
+import { createReleaseManifest, dependencyReceipt, loadPolicy, resolveEffectiveSop } from '../release.js';
 
 const key = 'fixture-attestation';
 const sha = 'a'.repeat(40);
@@ -192,4 +192,33 @@ it.each(['failed', 'success'])('vetoes legacy staging when Detent reports %s and
   expect(result.pre_env_evidence).toEqual({});
   expect(gl.api).not.toHaveBeenCalledWith('/projects/7/jobs/12/artifacts/detent/staging.json');
   expect(gl.api.mock.calls.some(([path]) => path.startsWith('/projects/7/deployments?'))).toBe(status === 'success');
+});
+
+it('requires the latest cross-service job, signature, authorized source, and currently installed version', async () => {
+  const policy = loadPolicy();
+  const dep = { service: 'orders', target_env: 'staging' };
+  const read = (gl: ReturnType<typeof fixture>, ci?: number) =>
+    readDependencyReceipts(gl, policy, ci, [dep, dep], { attestationKey: key, now });
+  const gl = fixture();
+  const proof = dependencyReceipt.parse({
+    ...dep, git_sha: sha, artifact_digest: digest, job_id: 14, url,
+    verified_at: receipt.verified_at, expires_at: receipt.expires_at,
+  });
+  expect(await read(gl, 8)).toEqual([proof]);
+  expect(gl.api.mock.calls.filter(([p]) => p.startsWith('/projects/8/deployments'))).toHaveLength(1);
+  await expect(read(fixture())).rejects.toThrow('dependency_unmet');
+  const { signature, ...payload } = receipt;
+  for (const broken of [
+    { ci: null }, { receipt: null }, { newerStatus: 'failed' }, { protected: false },
+    { ci: { ...ciDeployment, deployable: { ...job, ref: 'topic' } } },
+    { receipt: { ...receipt, signature: '0'.repeat(64) } },
+    { receipt: signPromotionReceipt({ ...payload, outcome: 'FAILED' }, key) },
+    { receipt: signPromotionReceipt({ ...payload, outcome: 'ROLLED_BACK' }, key) },
+    { receipt: signPromotionReceipt({ ...payload, expires_at: now.toISOString() }, key) },
+  ]) await expect(read(fixture(broken), 8)).rejects.toThrow('dependency_unmet');
+  for (const source of [base, null])
+    await expect(read(fixture({ source }), 8)).rejects.toThrow('dependency_drifted');
+  policy.environments.services.orders = { ...policy.environments.services.orders, projects: ['other/app'],
+    sources: [], project_ids: [] };
+  await expect(read(fixture(), 8)).rejects.toThrow('dependency_unmet');
 });

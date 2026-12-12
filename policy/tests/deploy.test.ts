@@ -9,6 +9,7 @@ import {
   type ReleaseFacts,
 } from '../release.js';
 import { runDeployment, ReconcileLedger, externalKey, type Transport } from '../reconcile.js';
+import { detectIrreversibleDdl } from '../gitlab-facts.js';
 import { verifyTrack, verifySkill } from '../mr-gate.js';
 
 const sop = requireSop('sop/services/orders.sop.yml'),
@@ -300,5 +301,48 @@ describe('independent candidate gates', () => {
     '-----BEGIN PRIVATE KEY-----', '10.0.1.2', '192.168.1.2', '172.31.1.2',
   ])('rejects procedural or sensitive skill content %#', (body) => {
     expect(() => verifySkill(header + body)).toThrow('anti-script or secret check failed');
+  });
+});
+
+describe('Expand and Contract SQL', () => {
+  const path = 'db/migrations/002.sql';
+  it('includes SQL embedded in a migration script', () => {
+    expect(detectIrreversibleDdl([{ new_path: 'migrations/step.ts', diff: "+db.execute('DROP TABLE old')" }]))
+      .toEqual(['migrations/step.ts: DROP TABLE']);
+  });
+  it('keeps additive SQL high risk and ignores headers, comments, literals and removed statements', () => {
+    const diff = [
+      '+++ b/db/migrations/002.sql', '-DROP TABLE old;', '+-- DROP COLUMN test',
+      '+CREATE TABLE example (id INTEGER);', '+ALTER TABLE example ADD COLUMN status TEXT NULL;',
+      '+CREATE INDEX CONCURRENTLY ix ON example(id);', '+/* DROP TABLE foo;', '+TRUNCATE bar; */',
+      "+INSERT INTO logs VALUES ('DROP TABLE');", '+SELECT 1;',
+    ].join('\n');
+    expect(detectIrreversibleDdl([{ new_path: path, diff }, { new_path: 'docs/note.md', diff: '+DROP TABLE x' }])).toEqual([]);
+    const manifest = createReleaseManifest(sop, policy, req, { ...facts, changed_paths: [path] }, now);
+    expect(manifest.escalation_flags).toContain('ddl');
+    expect(manifest.required_roles).toEqual(expect.arrayContaining(['dba', 'tech-lead']));
+    expect(manifest.min_approvals).toBeGreaterThanOrEqual(2);
+    expect(manifest.rollout).toEqual([5, 25, 100]);
+  });
+  it.each([
+    ['DROP TABLE records;', 'DROP TABLE'], ['ALTER TABLE t\n  DROP COLUMN c;', 'DROP COLUMN'],
+    ['TRUNCATE "orders";', 'TRUNCATE'], ['TRUNCATE TABLE t;', 'TRUNCATE'],
+    ['ALTER TABLE t ALTER COLUMN c SET DATA TYPE int;', 'ALTER TYPE'],
+    ['ALTER TABLE t ALTER c TYPE int;', 'ALTER TYPE'], ['ALTER TABLE t RENAME COLUMN c TO d;', 'RENAME COLUMN'],
+    ['RENAME TABLE x TO y;', 'RENAME TABLE'], ['ALTER TABLE t RENAME TO old;', 'RENAME TABLE'],
+    ['drop /* reason */\ntable old;', 'DROP TABLE'],
+  ])('blocks production for %s and allows non-production verification', (sql, kind) => {
+    const diff = '+' + sql.replaceAll('\n', '\n+');
+    const irreversible_ddl = detectIrreversibleDdl([
+      { old_path: path, new_path: 'other/script', diff }, { new_path: 'db2/other.sql', diff },
+    ], ['db']);
+    expect(irreversible_ddl).toEqual([path + ': ' + kind]);
+    const unsafe = { ...facts, irreversible_ddl, changed_paths: [path] };
+    expect(() => createReleaseManifest(sop, policy, req, unsafe, now)).toThrow('irreversible_ddl_blocked');
+    expect(() => verifyRelease(sop, policy, m, hash, unsafe, [approval], now)).toThrow('irreversible_ddl_blocked');
+    for (const target_env of ['dev', 'staging']) {
+      const review = createReleaseManifest(sop, policy, { ...req, target_env }, unsafe, now);
+      expect(review.escalation_flags).toContain('ddl');
+    }
   });
 });

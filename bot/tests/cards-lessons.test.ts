@@ -1,3 +1,6 @@
+import { createHmac } from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
 import { DatabaseSync } from 'node:sqlite';
 import { cpSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,10 +12,11 @@ import { readBaselineSha, readReleaseFacts } from '../../policy/gitlab-facts.js'
 import { loadPolicy } from '../../policy/release.js';
 import { stringify } from 'yaml';
 import { GitLab, sha256 } from '../src/gitlab.js';
+import { createBot } from '../src/server.js';
 import { DeliveryTools } from '../src/tools/index.js';
 import { Lessons } from '../src/lessons.js';
 import { Inbox } from '../src/queue.js';
-import type { Binding } from '../src/auth.js';
+import type { Binding, Job } from '../src/auth.js';
 import { Fixture, url, sha, digest } from './gitlab-fixture.js';
 
 const alice: Binding = {
@@ -1771,4 +1775,308 @@ it('round-trips raw skills, both problem origins and a grounded proposal through
     await client.close();
     await server.close();
   }
+});
+
+const gap = {
+  kind: 'missing_block', capability_id: 'block/check_data', service: 'orders', target_env: 'prod',
+  objective: '比较 <订单> & 库存', observed_gap: '缺少只读校验积木',
+  requirements: ['校验数量'], acceptance_cases: ['一致时通过', '/close'],
+};
+const gapId = sha256(JSON.stringify([1, 320, gap.kind, gap.capability_id, 'orders', 'prod'])).slice(0, 24);
+const marker = '<!-- detent-capability-gap:v1:' + gapId + ' -->';
+function gapBot() {
+  const dir = mkdtempSync(join(tmpdir(), 'detent-gap-'));
+  const f = new Fixture();
+  let reply = JSON.stringify({ capability_gap: gap });
+  const turns: Job[] = [];
+  const during: string[][] = [];
+  const bot = createBot({ dataRoot: dir, root, projectIds: [1], repo: 1, turnKey: 'turn',
+    callbackKey: 'callback', webhookKey: 'hook' }, f.gl, async (job) => {
+    turns.push(job);
+    during.push(f.labels.get(320)!);
+    if (reply === 'fail') throw Error('worker unavailable');
+    return reply;
+  });
+  onTestFinished(async () => {
+    await bot.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const human = async (body = reply) => {
+    reply = body;
+    bot.queue.put({ actor: { ...alice, triggerEventId: 'request-' + turns.length }, event: {} });
+    bot.queue.start();
+    await bot.queue.idle();
+  };
+  const post = async (body: object, secret = 'callback') => {
+    const raw = JSON.stringify(body);
+    const req = Object.assign(Readable.from([Buffer.from(raw)]), {
+      method: 'POST', url: '/callbacks/verification',
+      headers: { 'x-detent-signature': createHmac('sha256', secret).update(raw).digest('hex') },
+    });
+    const status = await new Promise<number>((resolve) => {
+      let status = 0;
+      bot.http.emit('request', req as unknown as IncomingMessage, {
+        writeHead(code: number) { status = code; return this; },
+        end() { resolve(status); },
+      } as unknown as ServerResponse);
+    });
+    await bot.queue.idle();
+    return status;
+  };
+  return { f, bot, turns, during, human, post, respond: (text: string) => { reply = text; } };
+}
+
+it('updates one trusted gap card, folds canonical details, and rejects forged, malformed and unsafe gaps', async () => {
+  const { f, bot, human } = gapBot();
+  await human();
+  const cards = () => f.notes.get(320)!.filter((note) => note.body.startsWith('### 平台能力缺口 · missing_block'));
+  expect(cards()).toHaveLength(1);
+  const id = cards()[0].id;
+  const updated = { ...gap, observed_gap: '尚未认证' };
+  await human('```json\n' + JSON.stringify({ capability_gap: updated }) + '\n```');
+  expect(cards()).toHaveLength(1);
+  expect(cards()[0].id).toBe(id);
+  const { body } = cards()[0];
+  expect(body.endsWith('\n' + marker)).toBe(true);
+  for (const text of ['Detent-Gap: 1#320:' + gapId, '比较 &lt;订单&gt; &amp; 库存', '尚未认证',
+    '需求清单', '验收用例', '&#47;close', '<details><summary>能力缺口 JSON</summary>']) expect(body).toContain(text);
+  expect(f.notes.get(320)!.filter((n) => n.body.includes('已记录平台能力缺口'))).toHaveLength(2);
+  expect(f.notes.get(320)!.some((n) => n.body.includes('正在处理'))).toBe(false);
+  expect(f.labels.get(320)).toEqual(['bot::blocked']);
+  const read = () => bot.tools.call(alice, 'read_issue_context', { include_linked_mrs: false });
+  const context = await read();
+  expect(context.open_capability_gaps).toEqual([{ ...updated, gap_id: gapId, note_id: id, url: url + '/-/issues/320#note_' + id }]);
+  expect(context.issue.timeline.find((n: { id: number }) => n.id === id).body).toContain('[能力缺口 JSON 已折叠]');
+  f.note(320, 2, body);
+  f.note(320, 99, body.replaceAll(gapId, 'b'.repeat(24)));
+  f.note(320, 99, body.replace('<pre>', '<pre>?'));
+  expect((await read()).open_capability_gaps).toEqual(context.open_capability_gaps);
+  for (const value of ['curl example.org', '```sql', '~~~', 'sh -c foo', 'sudo', 'kubectl', 'glpat-abc12345678']) {
+    await human(JSON.stringify({ capability_gap: { ...gap, acceptance_cases: [value] } }));
+    const fallback = f.notes.get(320)!.at(-1)!.body;
+    expect(fallback).toContain('capability\\_gap');
+    expect(fallback).not.toContain('glpat-');
+    expect(fallback).not.toContain(marker);
+  }
+  f.labels.set(320, ['bot::done']);
+  await human(JSON.stringify({ capability_gap: gap }));
+  expect(f.labels.get(320)).toEqual(['bot::done']);
+});
+
+it('skips missing Issues in a publication batch and propagates transient note lookup failures', async () => {
+  const { f, human, post, respond, turns } = gapBot();
+  await human();
+  respond('复验完成');
+  const source = { projectId: 1, issueIid: 320, gapId };
+  const missing = { ...source, issueIid: 319 };
+  const cb = { type: 'rules_published', revision: sha, sources: [missing, source] };
+  const notes = vi.spyOn(f.gl, 'notes');
+  const failedLookup = (status: number) => new GitLab(f.gl.base, 'fixture', 99, 'fixture',
+    async () => Response.json({ message: 'Issue lookup failed' }, { status })).notes(missing);
+  notes.mockImplementationOnce(() => failedLookup(502));
+  expect(await post(cb)).toBe(503);
+  notes.mockRejectedValueOnce(new TypeError('network unavailable'));
+  expect(await post(cb)).toBe(503);
+  expect(turns).toHaveLength(1);
+  notes.mockImplementationOnce(() => failedLookup(404));
+  expect(await post(cb)).toBe(202);
+  expect(turns.slice(1)).toMatchObject([{ actor: { issueIid: 320, eventKind: 'rules_published' } }]);
+  expect(f.labels.get(320)).toEqual(['bot::waiting-approval']);
+});
+
+it('authenticates publication sources and resumes only once per revision and bot gap, strictly read-only', async () => {
+  const { bot, f, human, turns, post, respond, during } = gapBot();
+  const source = { projectId: 1, issueIid: 320, gapId };
+  const cb = { type: 'rules_published', revision: sha, sources: [source] };
+  expect(await post(cb, 'wrong')).toBe(403);
+  expect(await post({ ...cb, extra: 1 })).toBe(400);
+  expect(await post({ ...cb, sources: Array(51).fill(source) })).toBe(400);
+  expect(await post(cb)).toBe(202);
+  f.note(320, 2, '### 平台能力缺口 · missing_block\n\n' + marker);
+  expect(await post(cb)).toBe(202);
+  expect(turns).toHaveLength(0);
+  await human();
+  expect(await post({ ...cb, sources: [source, { ...source, projectId: 2 }] })).toBe(403);
+  expect(turns).toHaveLength(1);
+  await bot.tools.call(alice, 'propose_release', release);
+  bot.queue.db.exec("UPDATE proposals SET manifest=json_set(manifest,'$.evidence_expires_at','2000-01-01T00:00:00Z')");
+  f.labels.set(320, ['bot::blocked']);
+  respond('重新核验通过，请确认。');
+  expect(await post(cb)).toBe(202);
+  expect(await post(cb)).toBe(202);
+  expect(turns).toHaveLength(2);
+  const triggerEventId = 'rules:' + sha + ':' + gapId;
+  const actor: Binding = { projectId: 1, issueIid: 320, speakerId: 0, speakerUsername: 'system:rules_published',
+    triggerEventId, eventKind: 'rules_published' };
+  expect(turns[1]).toEqual({ actor, event: { type: cb.type, revision: sha, gap_id: gapId } });
+  expect(during[1]).toEqual(['bot::working']);
+  expect(f.labels.get(320)).toEqual(['bot::waiting-approval']);
+  expect(bot.tools.active(alice)).toBeUndefined();
+  expect(bot.queue.db.prepare('SELECT state FROM proposals').get()?.state).toBe('expired');
+  expect(await f.gl.actorPermitted(actor, true)).toBe(false);
+  expect((await bot.tools.call(actor, 'read_issue_context', {})).open_capability_gaps).toHaveLength(1);
+  for (const tool of ['propose_release', 'propose_skill_change', 'propose_sop_change', 'record_lesson'] as const)
+    await expect(bot.tools.call(actor, tool, {}, { readVerified: true })).rejects.toThrow('access_denied');
+  respond(JSON.stringify({ capability_gap: gap }));
+  await post({ ...cb, revision: 'b'.repeat(40) });
+  expect(f.labels.get(320)).toEqual(['bot::blocked']);
+  respond('fail');
+  await post({ ...cb, revision: 'c'.repeat(40) });
+  expect(f.labels.get(320)).toEqual(['bot::blocked']);
+  f.labels.set(320, ['bot::done']);
+  for (const [rev, reply] of [['d', 'verified'], ['e', JSON.stringify({ capability_gap: gap })], ['f', 'fail']]) {
+    respond(reply);
+    await post({ ...cb, revision: rev.repeat(40) });
+    expect(during.at(-1)).toEqual(['bot::done']);
+    expect(f.labels.get(320)).toEqual(['bot::done']);
+  }
+  expect(bot.tools.active(alice)).toBeUndefined();
+  expect(f.pipelines).toEqual([]);
+});
+
+function isolatedRules() {
+  const dir = mkdtempSync(join(tmpdir(), 'detent-m3-'));
+  const db = new DatabaseSync(':memory:');
+  onTestFinished(() => {
+    db.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  for (const path of ['policy', 'constitution', 'sop/blueprints']) cpSync(join(root, path), join(dir, path), { recursive: true });
+  mkdirSync(join(dir, 'sop/services'));
+  const { orders } = loadPolicy(dir).environments.services;
+  writeFileSync(join(dir, 'policy/environments.yml'), stringify({ version: 2, services: { orders } }));
+  return { dir, db, orders };
+}
+
+it.each(['scoped', 'shadow'])('preflights a %s SOP against its scope-only service and regional approvals', async (mode) => {
+  const { dir, db, orders } = isolatedRules();
+  const { staging, prod } = orders.targets;
+  const billing = { projects: ['team/orders'], targets: {
+    pre: { ...staging, requires: [] }, 'prod-cn': { ...prod, requires: ['pre'] },
+  } };
+  writeFileSync(join(dir, 'policy/environments.yml'), stringify(
+    { version: 2, services: { accounts: orders, billing } }, { aliasDuplicateObjects: false },
+  ));
+  const { approvers } = loadPolicy(dir);
+  // Only the regional target has fewer eligible approvers than the candidate requires.
+  approvers.environments['prod-cn'] = ['regional'];
+  approvers.roles.regional = ['regional-lead'];
+  writeFileSync(join(dir, 'policy/approvers.yml'), stringify(approvers));
+  const tools = new DeliveryTools(db, new Fixture().gl, dir, 2);
+  const validate = (service: string) => tools.call(alice, 'propose_sop_change', {
+    target_sop_path: mode === 'shadow' ? 'sop/experiments/gate.sop.yml' : 'sop/gate.sop.yml',
+    rationale: 'Review regional approval coverage', rollout_mode: mode, dry_run: true,
+    yaml_content: stringify({
+      apiVersion: 'detent.sop/v1', extends: 'sop/blueprints/standard-cd.sop.yml', scope: [service],
+      overrides: { prod_gate: { min_approvals: 2 } },
+    }),
+  });
+  expect(await validate('accounts')).toMatchObject({ status: 'validated' });
+  expect(await validate('billing')).toMatchObject({ status: 'rejected', reason: 'shadow_replay_failed' });
+});
+
+it('keeps live proposal bytes unchanged through all shadow verdicts, including unexecuted waves and invalid files', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-01-10T04:00:00Z'));
+  onTestFinished(() => { vi.useRealTimers(); });
+  const { dir, db } = isolatedRules();
+  const f = new Fixture();
+  const tools = new DeliveryTools(db, f.gl, dir, 2);
+  const parent = 'sop/services/orders.sop.yml';
+  writeFileSync(join(dir, parent), stringify({
+    apiVersion: 'detent.sop/v1', extends: 'sop/blueprints/standard-cd.sop.yml',
+    service: 'orders', overrides: { prod_canary: { bake_minutes: 30 } },
+  }));
+  const propose = () => tools.call(alice, 'propose_release', { ...release, target_env: 'prod' });
+  const original = await propose();
+  const frozen = tools.active(alice)!;
+  const base = { apiVersion: 'detent.sop/v1', extends: parent, mode: 'shadow', scope: ['orders'],
+    baseline_sop_sha256: JSON.parse(frozen.manifest).sop_sha256 };
+  const folder = join(dir, 'sop/experiments');
+  symlinkSync(join(dir, 'sop/services'), folder);
+  await propose();
+  expect(tools.active(alice)!.body).toBe(frozen.body);
+  rmSync(folder);
+  mkdirSync(folder);
+  symlinkSync(join(dir, parent), join(folder, 'link.sop.yml'));
+  const add = (name: string, content: object) => writeFileSync(join(folder, name + '.sop.yml'), stringify({ ...base, ...content }));
+  add('other', { scope: ['billing'] });
+  add('elsewhere', { scope: undefined, service: 'billing' });
+  const title = '<details><summary>Shadow SOP 旁路对账</summary>';
+  const cases = [
+    ['equivalent', {}],
+    ['more_restrictive', { overrides: { prod_gate: { min_approvals: 2 } } }],
+    ['less_restrictive', { overrides: { prod_canary: { bake_minutes: 5 } } }],
+    ['not_observable', { overrides: { prod_canary: { steps: [5, 100] } } }],
+    ['would_have_blocked', { freeze_windows: [{ cron: '0 4-6 * * *', tz: 'UTC', allow_break_glass: false }] }],
+    ['stale_baseline', { baseline_sop_sha256: '0'.repeat(64) }],
+    ['evaluation_error', { overrides: { prod_gate: { min_approvals: 0 } } }],
+  ] as const;
+  for (const [verdict, content] of cases) {
+    add(verdict, content);
+    expect((await propose()).manifest_sha256).toBe(original.manifest_sha256);
+    const active = tools.active(alice)!;
+    expect(active.manifest).toBe(frozen.manifest);
+    expect(active.note).toBe(frozen.note);
+    expect(active.body.split('\n\n' + title)[0]).toBe(frozen.body);
+    expect(active.body).toContain('"verdict": "' + verdict + '"');
+  }
+  const body = f.notes.get(320)![0].body;
+  expect(body).toContain('live waves [20,100], counterfactual waves [5,100]');
+  expect(body).toContain('"rollout_observability": "not_observable"');
+  expect(body.match(/"verdict":/g)).toHaveLength(cases.length);
+  const ctx = await tools.call(alice, 'read_issue_context', { include_linked_mrs: false });
+  expect(ctx.service_context.available_rule_paths).toContain('sop/experiments/equivalent.sop.yml');
+  expect(ctx.issue.timeline[0].body).toContain('[Shadow SOP 旁路对账已折叠]');
+  expect(ctx.issue.timeline[0].body).not.toContain('counterfactual');
+  rmSync(folder, { recursive: true });
+  await propose();
+  expect(tools.active(alice)!.body).toBe(frozen.body);
+});
+
+it('reports each dependency once, freezes its verified job, and invalidates the card on source drift or rollback', async () => {
+  const { dir, db, orders } = isolatedRules();
+  const dep = { service: 'billing', target_env: 'pre' };
+  const billing = { projects: ['team/billing'], targets: { pre: { ...orders.targets.staging, requires: [] } } };
+  orders.targets.dev.dependencies = [dep];
+  orders.targets.prod.dependencies = [dep];
+  writeFileSync(join(dir, 'policy/environments.yml'), stringify({ version: 2, services: { orders, billing } },
+    { aliasDuplicateObjects: false }));
+  const f = new Fixture();
+  const web_url = 'https://gitlab.example/team/detent/-/jobs/23';
+  const job = { id: 23, ref: 'main', web_url, status: 'success' };
+  f.reads.set('/projects/3', { id: 3, default_branch: 'main', path_with_namespace: 'team/billing' });
+  f.reads.set('/projects/2/deployments', [{ ref: 'main', environment: { name: 'billing/pre' }, status: 'success', deployable: job }]);
+  const receipt = {
+    version: 1, ...dep, source_project_id: 3, ci_project_id: 2, pipeline_id: 27, job_id: job.id,
+    build_job_id: 9, tier: 'pre_prod', git_sha: sha, artifact_digest: digest,
+    manifest_sha256: 'a'.repeat(64), outcome: 'SUCCEEDED', signature: 'c'.repeat(64),
+    verified_at: f.finished, expires_at: new Date(Date.now() + 3600000).toISOString(),
+  };
+  f.reads.set('/projects/2/jobs/23/artifacts/detent-evidence/receipt.json', receipt);
+  const tools = new DeliveryTools(db, f.gl, dir, 2);
+  const context = async () => (await tools.call(alice, 'read_issue_context', { include_linked_mrs: false }))
+    .service_context.dependency_receipts;
+  f.deployments.set('billing/pre', sha);
+  expect(await context()).toMatchObject([{ ...dep, status: 'verified', receipt: { job_id: 23, url: web_url } }]);
+  expect(f.requests.filter((r) => r === 'GET /projects/2/deployments')).toHaveLength(1);
+  await tools.call(alice, 'propose_release', release);
+  const active = tools.active(alice)!;
+  expect(active.body).toContain('[跨服务实证 billing/pre](' + web_url + ')');
+  expect(JSON.parse(active.manifest).dependency_receipts).toMatchObject([{ ...dep, git_sha: sha, artifact_digest: digest }]);
+  await tools.refresh(alice);
+  expect(tools.active(alice)).toBeDefined();
+  f.deployments.set('billing/pre', 'b'.repeat(40));
+  expect(await context()).toEqual([{ ...dep, status: 'drifted' }]);
+  await tools.refreshAll(3);
+  expect(tools.active(alice)).toBeUndefined();
+  expect(f.notes.get(320)![0].body).toContain('已作废 · drifted');
+  f.deployments.set('billing/pre', sha);
+  const next = { ...alice, issueIid: 321 };
+  await tools.call(next, 'propose_release', release);
+  receipt.outcome = 'ROLLED_BACK';
+  expect(await context()).toEqual([{ ...dep, status: 'unmet' }]);
+  await tools.refresh(next);
+  expect(tools.active(next)).toBeUndefined();
+  await expect(tools.call(alice, 'propose_release', release)).rejects.toThrow('dependency_unmet');
 });

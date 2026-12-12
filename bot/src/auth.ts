@@ -7,6 +7,7 @@ const eventKind = z.enum([
   'pipeline_event',
   'rollback_alert',
   'verification_result',
+  'rules_published',
 ]);
 export const binding = z.strictObject({
   projectId: z.int().positive(),

@@ -171,7 +171,7 @@ describe('serialized JumpServer boundary', () => {
       await expect(t.run()).rejects.toThrow('connection lost');
       expect(t.ledger.entry(externalKey(m))).toMatchObject({
         status: 'PENDING_RECONCILE',
-        action: 'wave-20',
+        action: 'wave-' + m.rollout[0],
         receipt: null,
       });
       t.transport.lookup.mockResolvedValue('unknown');
@@ -221,7 +221,7 @@ describe('serialized JumpServer boundary', () => {
         .mockResolvedValueOnce({ ...snapshot, sha: base });
       expect(await t.run()).toBe('ROLLED_BACK');
       expect(t.transport.submit.mock.calls).toEqual([
-        [m, externalKey(m), 'wave-20'],
+        [m, externalKey(m), 'wave-' + m.rollout[0]],
         [m, externalKey(m), 'rollback'],
       ]);
       expect(t.callbacks.rollbackAlert).toHaveBeenCalledOnce();
@@ -234,7 +234,7 @@ describe('serialized JumpServer boundary', () => {
     try {
       expect(await t.run()).toBe('SUCCEEDED');
       expect(await t.run()).toBe('SUCCEEDED');
-      expect(t.transport.submit).toHaveBeenCalledTimes(2);
+      expect(t.transport.submit).toHaveBeenCalledTimes(m.rollout.length);
     } finally {
       t.ledger.close();
     }

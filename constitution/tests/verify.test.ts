@@ -7,6 +7,12 @@ import { requireSop, verifySop } from '../verify-sop-dag.js';
 import { compileSop, renderSopMermaidDiff, runShadowReplay } from '../../policy/compile-sop.js';
 const standard = 'sop/blueprints/standard-cd.sop.yml',
   orders = 'sop/services/orders.sop.yml';
+const ordersCandidate = {
+  apiVersion: 'detent.sop/v1',
+  service: 'orders',
+  extends: standard,
+  overrides: { prod_canary: { steps: [5, 30, 100] } },
+};
 const change = (fn: (doc: ReturnType<typeof parse>) => void) => {
   const doc = parse(readFileSync(standard, 'utf8'));
   fn(doc);
@@ -83,11 +89,12 @@ describe('protected graph proof', () => {
     }
   });
   it('isolates protected parents and exposes a parameter-only change on the review card', () => {
-    const doc = parse(readFileSync(orders, 'utf8'));
-    doc.overrides = { prod_canary: { steps: [5, 30, 100] } };
-    doc.freeze_windows[0].cron = '0 19-23 * * *';
+    const doc = {
+      ...ordersCandidate,
+      freeze_windows: [{ cron: '0 19-23 * * *', tz: 'Asia/Shanghai', allow_break_glass: false }],
+    };
     const after = requireSop(orders, { content: stringify(doc) });
-    const diff = renderSopMermaidDiff(requireSop(orders), after);
+    const diff = renderSopMermaidDiff(requireSop(standard), after);
     expect(diff).toContain('19-23');
     expect(diff).toContain('mermaid');
     expect(runShadowReplay(after).passed).toBe(true);
@@ -112,19 +119,16 @@ describe('protected graph proof', () => {
     const root = mkdtempSync(join(tmpdir(), 'sop-rollout-'));
     try {
       for (const dir of ['sop', 'constitution', 'policy']) cpSync(dir, join(root, dir), { recursive: true });
-      const doc = parse(readFileSync(orders, 'utf8'));
-      doc.mode = 'shadow';
-      doc.overrides = { prod_canary: { steps: [5, 30, 100] } };
-      const resolved = () => requireSop(orders, { root }).stages.find((s) => s.env === 'prod')!.with.steps;
-      writeFileSync(join(root, orders), stringify(doc));
-      expect(resolved()).toEqual([20, 100]);
-      doc.mode = 'scoped';
-      doc.scope = ['orders'];
-      writeFileSync(join(root, orders), stringify(doc));
-      expect(resolved()).toEqual([5, 30, 100]);
-      doc.scope = ['other'];
-      writeFileSync(join(root, orders), stringify(doc));
-      expect(resolved()).toEqual([20, 100]);
+      const steps = (path: string) =>
+        requireSop(path, { root }).stages.find((s) => s.env === 'prod')!.with.steps;
+      const fallback = steps(standard);
+      writeFileSync(join(root, orders), stringify({ ...ordersCandidate, mode: 'shadow' }));
+      expect(steps(orders)).toEqual(fallback);
+      const scoped = { ...ordersCandidate, mode: 'scoped' };
+      writeFileSync(join(root, orders), stringify({ ...scoped, scope: ['orders'] }));
+      expect(steps(orders)).toEqual([5, 30, 100]);
+      writeFileSync(join(root, orders), stringify({ ...scoped, scope: ['other'] }));
+      expect(steps(orders)).toEqual(fallback);
       rmSync(join(root, 'policy/blocks/build_and_attest.yml'));
       expect(verifySop(orders, { root }).ok).toBe(false);
     } finally {

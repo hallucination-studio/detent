@@ -1,5 +1,5 @@
 {
   "extends": "./tsconfig.json",
-  "include": ["bot/src/**/*.ts", "constitution/**/*.ts", "policy/**/*.ts"],
+  "include": ["clearinghouse/src/**/*.ts", "effects/src/**/*.ts", "verification/src/**/*.ts", "scripts/**/*.ts"],
   "exclude": ["**/tests/**"]
 }

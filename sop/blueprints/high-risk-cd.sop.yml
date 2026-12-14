@@ -1,6 +1,0 @@
-apiVersion: detent.sop/v1
-extends: sop/blueprints/standard-cd.sop.yml
-risk: high
-overrides:
-  prod_gate: {min_approvals: 2}
-  prod_canary: {steps: [5, 25, 100], bake_minutes: 30}

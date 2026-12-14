@@ -1,14 +1,12 @@
 {
-  "workspaces": {
-    ".": {
-      "entry": [
-        "policy/deploy-verify.ts",
-        "policy/mr-gate.ts",
-        "policy/publish-rules.ts",
-        "{constitution,policy,scripts}/tests/**/*.test.ts"
-      ],
-      "project": ["{constitution,policy,scripts}/**/*.ts"]
-    },
-    "bot": { "entry": ["src/worker.ts", "tests/**/*.test.ts"], "project": ["src/**/*.ts", "tests/**/*.ts"] }
-  }
+  "entry": [
+    "clearinghouse/src/index.ts",
+    "effects/src/index.ts",
+    "verification/src/index.ts",
+    "scripts/lint-guard.ts",
+    "scripts/ensure-deps.ts",
+    "{clearinghouse,effects,verification,scripts}/tests/**/*.test.ts"
+  ],
+  "project": ["{clearinghouse,effects,verification,scripts}/**/*.ts"],
+  "ignoreDependencies": ["@deepseek-ai/dsh-sdk-client", "@modelcontextprotocol/sdk", "cron-parser"]
 }

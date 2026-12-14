@@ -1,0 +1,97 @@
+export interface Grant {
+  grantId: string;
+  issueRef: string;
+  resourceScope: string;
+  changeDigest: string;
+  authorizedTargetsDigest: string;
+  grantedBudget: number;
+  expiresAt: string;
+  approverId: string;
+  authorization?: string;
+  singleUse?: boolean;
+}
+
+export interface Reservation {
+  reservationId: string;
+  grantId: string;
+  resourceScope: string;
+  requestedBudget: number;
+  fencingEpoch: number;
+  consumed: number;
+  released: number;
+  free: number;
+  state: 'RESERVED' | 'RELEASED';
+}
+
+export interface Preparation extends Pick<Reservation, 'grantId' | 'resourceScope' | 'reservationId' | 'fencingEpoch'> {
+  attemptId: string;
+  effectId: string;
+  targetDigest: string;
+  totalCount?: number;
+}
+
+export type Outcome = 'CONFIRMED' | 'PROVEN_NO_EFFECT' | 'PARTIAL' | 'CLOSED_WITH_REMAINDER';
+export type AttemptState = 'RESERVED' | 'PREPARED' | 'MAY_HAVE_APPLIED' | Outcome | 'ABORTED' | 'RELEASED';
+export interface Attempt extends Required<Preparation> {
+  state: AttemptState;
+  appliedCount: number;
+}
+export interface Settlement {
+  attemptId: string;
+  outcome: Outcome;
+  appliedCount: number;
+  totalCount: number;
+  evidenceDigest: string;
+  evidenceSummary: string;
+}
+export type Signed<T> = T & { signature: string };
+export type Receipt = Signed<Settlement & {
+  seq: number;
+  grantId: string;
+  resourceScope: string;
+  reservationId: string;
+  effectId: string;
+  targetDigest: string;
+  fencingEpoch: number;
+  changeDigest: string;
+  authorizedTargetsDigest: string;
+}>;
+export interface Anchor {
+  sequence: number;
+  previousCheckpointDigest: string | null;
+  receiptDigests: string[];
+  exceptionDigests: string[];
+}
+
+export type ExceptionKind = 'SKIPPED' | 'UNCERTAIN' | 'RECONCILED_CONFIRMED' | 'RECONCILED_NO_EFFECT'
+  | 'PARTIAL' | 'FAILED';
+
+export interface ExceptionInput {
+  grantId: string;
+  attemptId: string;
+  effectId: string;
+  targetDigest: string;
+  kind: ExceptionKind;
+  reasonCode: string;
+  detail: string;
+}
+
+export type ItemException = Signed<Omit<ExceptionInput, 'targetDigest'> & {
+  resourceScope: string;
+  seq: number;
+  targetRef: string;
+}>;
+
+export interface AggregateReceipt {
+  resourceScope: string;
+  expected: number;
+  confirmed: number;
+  pending: number;
+  settled: boolean;
+  signedReceipts: { count: number; confirmed: number; digest: string };
+  exceptions: ItemException[];
+  checkpointDigest: string;
+  checkpointSignature: string;
+  sequence: number;
+  signature: string;
+}

@@ -1,5 +1,0 @@
-apiVersion: detent.sop/v1
-extends: sop/blueprints/high-risk-cd.sop.yml
-break_glass: {required_label: "severity::P0", required_role: on-call, retrospective_hours: 24}
-overrides:
-  prod_canary: {steps: [5, 100], bake_minutes: 2}

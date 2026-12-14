@@ -5,21 +5,17 @@
   "engines": {
     "node": "^24.22.3 || >=26.13.1"
   },
-  "workspaces": [
-    "bot"
-  ],
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "test": "vitest run",
     "deadcode": "knip",
     "lint:guard": "node --import tsx scripts/lint-guard.ts",
-    "check": "npm run typecheck && npm run deadcode && npm run lint:guard && npm test",
-    "start:bot": "node --env-file-if-exists=.env --import tsx bot/src/server.ts",
-    "sop:verify": "node --import tsx constitution/verify-sop-dag.ts",
-    "sop:compile": "node --import tsx policy/compile-sop.ts"
+    "check": "npm run typecheck && npm run deadcode && npm run lint:guard && npm test"
   },
   "dependencies": {
+    "@deepseek-ai/dsh-sdk-client": "0.2.3-alpha.4",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "cron-parser": "5.4.0",
     "yaml": "2.9.1",
     "zod": "4.6.7"

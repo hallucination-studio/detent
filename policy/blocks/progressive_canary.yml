@@ -1,6 +1,0 @@
-script:
-  - node --import tsx policy/deploy-verify.ts progressive_canary
-artifacts:
-  when: always
-  paths: [detent-evidence/]
-  expire_in: 7 days

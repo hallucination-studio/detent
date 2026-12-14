@@ -5,10 +5,27 @@
         api: openai-completions
         apiKeyEnv: DEEPSEEK_API_KEY
         baseURL: !!js process.env.DEEPSEEK_BASE_URL
-        compat: !!js >-
-          process.env.BOT_THINKING_FORMAT ? { thinkingFormat: process.env.BOT_THINKING_FORMAT } : undefined
+        compat: !!js |-
+          (() => {
+            const env = process.env
+            const dashscope = /(^|\.)dashscope\.aliyuncs\.com$/.test(URL.parse(env.DEEPSEEK_BASE_URL)?.hostname)
+            const thinkingFormat = env.BOT_THINKING_FORMAT || (dashscope ? 'qwen' : undefined)
+            const maxTokensField = env.BOT_MAX_TOKENS_FIELD || (dashscope ? 'max_tokens' : undefined)
+            const compat = {}
+            if (thinkingFormat) compat.thinkingFormat = thinkingFormat
+            if (thinkingFormat === 'qwen') compat.supportsReasoningEffort = true
+            if (maxTokensField) compat.maxTokensField = maxTokensField
+            if (env.BOT_THINKING_BUDGET_FIELD) compat.thinkingTokenBudgetField = env.BOT_THINKING_BUDGET_FIELD
+            return Object.keys(compat).length ? compat : undefined
+          })()
         models:
           - id: !!js process.env.model
-            reasoningEfforts: !!js >-
-              process.env.BOT_REASONING_EFFORT ? { off: null, minimal: 'minimal', low: 'low',
-              medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' } : undefined
+            reasoningEfforts: !!js |-
+              (() => {
+                const env = process.env
+                if (!env.BOT_REASONING_EFFORT) return undefined
+                const dashscope = /(^|\.)dashscope\.aliyuncs\.com$/.test(URL.parse(env.DEEPSEEK_BASE_URL)?.hostname)
+                return dashscope && /^deepseek-/i.test(env.model)
+                  ? { off: null, minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'high', max: 'max' }
+                  : { off: null, minimal: 'minimal', low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: 'max' }
+              })()

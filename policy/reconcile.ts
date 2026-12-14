@@ -36,6 +36,13 @@ interface Callbacks {
   rollbackAlert(manifest: Manifest): Promise<void>;
   verifyBaseline(manifest: Manifest): Promise<void>;
 }
+function lockDomainOf(m: Manifest) {
+  return m.lock_domain || m.service + '/' + m.target_env;
+}
+function isProdManifest(m: Manifest) {
+  return m.target_tier ? m.target_tier === 'prod' : m.target_env === 'prod';
+}
+
 export class ReconcileLedger {
   private db: DatabaseSync;
   constructor(path: string) {
@@ -72,7 +79,7 @@ export class ReconcileLedger {
       .prepare("INSERT INTO receipts VALUES(?,?,?,?,?,'reserved',NULL,'PENDING_RECONCILE',?)")
       .run(
         key,
-        manifest.service + '/' + manifest.target_env,
+        lockDomainOf(manifest),
         execution,
         manifestSha256(manifest),
         canonicalJson(manifest),
@@ -122,7 +129,7 @@ export async function runDeployment(
   const sleep = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
   const now = options.now ?? Date.now;
   const key = externalKey(manifest),
-    target = manifest.service + '/' + manifest.target_env;
+    target = lockDomainOf(manifest);
   const pending = ledger.pending(target);
   if (pending) {
     const old = JSON.parse(pending.manifest) as Manifest;
@@ -141,7 +148,7 @@ export async function runDeployment(
       ledger.settle(pending.key, 'FAILED');
     } else if (
       remote === 'success' &&
-      (pending.action === 'verified' || (old.target_env !== 'prod' && pending.action === 'wave-100')) &&
+      (pending.action === 'verified' || (!isProdManifest(old) && pending.action === 'wave-100')) &&
       live.sha === old.git_sha &&
       live.image_digest === old.image_digest &&
       healthy(old, live)
@@ -157,12 +164,11 @@ export async function runDeployment(
   }
   await callbacks.verifyBaseline(manifest);
   ledger.start(manifest, key, execution);
-  async function send(action: string, dispatched?: () => Promise<void>): Promise<'success' | 'failed'> {
+  async function send(action: string, dispatched?: () => void): Promise<'success' | 'failed'> {
     ledger.record(key, action, null);
     const receipt = await transport.submit(manifest, key, action);
     ledger.record(key, action, receipt);
-    // Observe asynchronous notification failure only after the physical action settles.
-    if (dispatched) void dispatched().catch(() => {});
+    dispatched?.();
     for (let attempt = 0; attempt < (options.polls ?? 120); attempt++) {
       const terminal = await transport.lookup(manifest, key, action, receipt);
       if (terminal === 'success' || terminal === 'failed') return terminal;
@@ -174,8 +180,8 @@ export async function runDeployment(
     // The external rollback is dispatched before notification and does not wait for a model.
     let alert: Promise<void> | undefined;
     const result = await send('rollback', () => {
-      alert = callbacks.rollbackAlert(manifest);
-      return alert;
+      // Alert delivery must not suppress the terminal rollback receipt.
+      alert = callbacks.rollbackAlert(manifest).catch(() => console.warn('rollback_alert_delivery_failed'));
     });
     const observed = await transport.observe(manifest);
     if (result !== 'success' || observed.sha !== manifest.rollback_sha || !observed.ready)
@@ -186,7 +192,7 @@ export async function runDeployment(
   }
   for (const step of manifest.rollout) {
     if ((await send('wave-' + step)) === 'failed') return rollback();
-    const deadline = now() + (manifest.target_env === 'prod' ? manifest.bake_minutes * 60_000 : 0);
+    const deadline = now() + (isProdManifest(manifest) ? manifest.bake_minutes * 60_000 : 0);
     for (;;) {
       let sample: Snapshot;
       try {

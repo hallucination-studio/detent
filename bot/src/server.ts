@@ -5,6 +5,7 @@ import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { allowedProjectIds, loadPolicy, requireServiceBinding, type Manifest } from '../../policy/release.js';
 import {
   binding,
   equalSecret,
@@ -15,20 +16,27 @@ import {
   type Binding,
 } from './auth.js';
 import { GitLab, issuePath, type Note } from './gitlab.js';
-import { clarification, plain } from './issue-ux.js';
+import { capabilityGapCard, capabilityGapId, capabilityGapReply, clarification, plain } from './issue-ux.js';
 import { Inbox } from './queue.js';
 import { issueRunner, type Runner } from './runner.js';
 import { DeliveryTools, type ToolAudit } from './tools/index.js';
 
 const positive = z.int().positive();
-const callbackSchema = z.object({
+const published = z.strictObject({
+  type: z.literal('rules_published'),
+  revision: z.string().regex(/^[a-f0-9]{40}$/),
+  sources: z.array(z.strictObject({
+    projectId: positive, issueIid: positive, gapId: z.string().regex(/^[a-f0-9]{24}$/),
+  })).min(1).max(50),
+});
+const callbackSchema = z.union([published, z.object({
   type: z.enum(['verification_result', 'rollback_alert']),
   projectId: positive,
   issueIid: positive,
   executionId: z.string().min(1).max(120),
   evidence_urls: z.array(z.url()).min(1).max(15),
   status: z.string().min(1).max(80),
-});
+})]);
 type Config = {
   dataRoot: string;
   root: string;
@@ -58,44 +66,98 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
   const progress = (job: Job) => 'turn:' + job.actor.triggerEventId;
   const queue = new Inbox(join(cfg.dataRoot, 'bot', 'inbox.sqlite'), consume, async (job, reason) => {
     await gl.putNote(job.actor, progress(job), '本轮已阻断。' + plain(reason));
-    await gl.state(job.actor, 'bot::blocked');
+    await gl.state(job.actor, 'bot::blocked', { preserveDoneOnly: job.actor.eventKind === 'rules_published' });
   });
   const tools = new DeliveryTools(queue.db, gl, cfg.root, cfg.repo);
   async function consume(job: Job) {
     const a = job.actor;
     if (!(await gl.actorPermitted(a))) throw Error('access_denied');
+    if (a.eventKind === 'pipeline_event' && job.event.status === 'manual') {
+      const existing = await gl.issue(a);
+      if (existing.labels.includes('bot::blocked') || existing.labels.includes('bot::done')) return;
+      if (job.event.origin === 'delivery_child') {
+        await tools.serial(a, () => tools.refresh(a));
+        const card = tools.active(a);
+        const release = job.event.release as { manifest_sha256: string } | undefined;
+        if (!card || (release && release.manifest_sha256 !== card.hash)) return;
+        const latest = await gl.issue(a);
+        if (latest.labels.includes('bot::blocked') || latest.labels.includes('bot::done')) return;
+        const manifest: Manifest = JSON.parse(card.manifest);
+        requireServiceBinding(loadPolicy(cfg.root), {
+          projectId: a.projectId, pathWithNamespace: (await gl.project(a.projectId)).path_with_namespace,
+        }, manifest.service);
+        const jobs = (job.event.manual_jobs ?? []) as { name: string; web_url: string }[];
+        const links = jobs.map((j) => `[${plain(j.name)}](${j.web_url})`).join(' · ');
+        const roles = manifest.required_roles.join('、') || '受保护环境授权';
+        await gl.putNote(a, 'approval:' + card.hash, [
+          `[受保护发布流水线](${job.event.pipeline_url}) 正等待手动操作。`,
+          links || (job.event.jobs_query_status === 'query_failed' ? '作业暂时无法查询，请查看流水线。' : ''),
+          `审批要求 · ${roles} · ${manifest.min_approvals} 人独立审批。最终授权和基线复验由受保护作业执行。`,
+        ].filter(Boolean).join('\n\n'));
+        await gl.state(a, 'bot::deploying', { preserveSettled: true });
+        return;
+      }
+    }
     await gl.putNote(a, progress(job), '已受理，正在处理本次工单。');
-    await gl.state(a, 'bot::working');
+    const resuming = a.eventKind === 'rules_published';
+    if (!resuming) await gl.state(a, 'bot::working', {
+      preserveSettled: a.eventKind === 'pipeline_event', preserveDoneOnly: a.eventKind === 'issue_comment',
+    });
     await tools.serial(a, async () => {
       if (a.eventKind === 'verification_result')
         await tools.settle(a, String(job.event.executionId), String(job.event.status));
       else await tools.refresh(a);
     });
+    // A stale proposal is invalidated before the read-only review starts.
+    if (resuming) await gl.state(a, 'bot::working', { preserveDoneOnly: true });
     if (a.eventKind === 'approval_event') {
       await tools.approve(a, String(job.event.hash));
       await gl.putNote(a, progress(job), '已受理确认，后续进度请查看本单受保护流水线。');
       return;
     }
-    if (a.eventKind === 'pipeline_event') await gl.state(a, 'bot::deploying');
+    if (a.eventKind === 'pipeline_event') await gl.state(a, 'bot::deploying', { preserveSettled: true });
     const response = await run(job, signTurn(a, cfg.turnKey));
     let body = plain(response);
+    let needsClarification = false;
+    let gap: z.infer<typeof capabilityGapReply>['capability_gap'] | undefined;
     try {
       const reply = response.trim();
       const fenced = /^```json[^\S\r\n]*\r?\n([\s\S]*?)\r?\n```$/i.exec(reply);
-      const decision = z
-        .strictObject({ question: z.string().min(1), options: z.array(z.string().min(1)).min(2).max(3) })
-        .parse(JSON.parse(fenced?.[1] ?? reply));
-      body = clarification(decision.question, decision.options);
-      await gl.state(a, 'bot::waiting-approval');
+      const parsed = JSON.parse(fenced?.[1] ?? reply);
+      const result = capabilityGapReply.safeParse(parsed);
+      if (result.success) gap = result.data.capability_gap;
+      else {
+        const decision = z.strictObject({
+          question: z.string().min(1), options: z.array(z.string().min(1)).min(2).max(3),
+        }).parse(parsed);
+        body = clarification(decision.question, decision.options);
+        needsClarification = true;
+      }
     } catch {
       /* DSH ordinarily returns plain conversation text. */
     }
+    if (gap) {
+      const gapId = capabilityGapId(a.projectId, a.issueIid, gap);
+      const card = capabilityGapCard(gap, gapId, a.projectId, a.issueIid);
+      await gl.putNote(a, 'gap:' + gapId, card, { rawTag: '<!-- detent-capability-gap:v1:' + gapId + ' -->' });
+      body = '已记录平台能力缺口 `' + gapId + '`（' + plain(gap.kind) + ' · ' +
+        plain(gap.capability_id) + '），等待平台侧补齐规则后自动复验。';
+    }
     await gl.putNote(a, progress(job), body || '本轮处理完成。');
     const current = await gl.issue(a);
-    if (current.labels.includes('bot::working') || current.labels.includes('bot::deploying')) {
+    if (gap) {
+      if (!current.labels.includes('bot::done')) await gl.state(a, 'bot::blocked', { preserveDoneOnly: true });
+      return;
+    }
+    const externallySettled = current.labels.includes('bot::blocked') || current.labels.includes('bot::done');
+    if (externallySettled) return;
+    if (needsClarification) await gl.state(a, 'bot::waiting-approval', { preserveSettled: true });
+    else if (current.labels.includes('bot::working') || current.labels.includes('bot::deploying')) {
       const blocked =
         a.eventKind === 'rollback_alert' ||
-        ['failed', 'rolled_back', 'FAILED', 'ROLLED_BACK'].includes(String(job.event.status));
+        ['failed', 'canceled', 'rolled_back', 'FAILED', 'CANCELED', 'ROLLED_BACK'].includes(
+          String(job.event.status),
+        );
       await gl.state(
         a,
         blocked
@@ -105,6 +167,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
             : a.eventKind === 'verification_result' && !tools.active(a)
               ? 'bot::done'
               : 'bot::waiting-approval',
+        { preserveSettled: true },
       );
     }
   }
@@ -138,6 +201,12 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       noteId = positive.parse(obj.id);
       const note = await gl.api<Note>(issuePath(key) + '/notes/' + noteId);
       if (note.author.id !== id || note.system || note.body !== obj.note) throw Error('access_denied');
+      if (
+        (note.body.startsWith('### 发布验收 · ') && /\n<!-- detent-verification:[\w:-]+ -->\s*$/.test(note.body)) ||
+        (note.body.startsWith('### SOP 变更审查\n') && /\n<!-- detent-sop-review:[\w:-]+ -->\s*$/.test(note.body)) ||
+        (note.body.startsWith('### 知识契约变更审查\n') && /\n<!-- detent-skill-review:[\w:-]+ -->\s*$/.test(note.body))
+      )
+        return;
       message = note.body;
     }
     const approval = /^approve\s+([a-f0-9]{64})$/.exec(message.trim());
@@ -151,6 +220,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     if (
       queue.put({
         actor,
+        ...(noteId ? { noteId } : {}),
         event: { message, issue_url: issue.web_url, ...(approval ? { hash: approval[1] } : {}) },
       })
     ) {
@@ -166,7 +236,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     const mr = payload.object_attributes;
     if (!mr || !['open', 'update', 'reopen'].includes(mr.action)) return;
     const track = /^detent\/(sop|skills)-/.exec(mr.source_branch)?.[1];
-    if (!track) return;
+    if (track !== 'sop' && track !== 'skills') return;
     const project = await gl.project(cfg.repo);
     if (mr.target_branch !== project.default_branch) return;
     const iid = positive.parse(mr.iid);
@@ -181,11 +251,11 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
       current.target_branch !== project.default_branch
     )
       return;
-    await gl.launchPipeline(cfg.repo, project.default_branch, {
+    await gl.ensureCandidateGate(cfg.repo, project.default_branch, {
       purpose: track,
-      mr_iid: String(iid),
+      mr_iid: iid,
       head_sha: sha,
-    });
+    }, { force: mr.action !== 'open' });
   }
 
   async function system(payload: Record<string, any>, eventId: string) {
@@ -214,15 +284,26 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
           .pipeline.id;
     }
     if (!Number.isSafeInteger(pipelineId)) return;
-    const keys = queue.db
-      .prepare("SELECT project,issue FROM proposals WHERE pipeline=? AND state='active'")
-      .all(pipelineId);
-    if (!keys.length && project === cfg.repo) {
+    const keys = project === cfg.repo ? queue.db
+      .prepare("SELECT project,issue,hash FROM proposals WHERE pipeline=? AND state='active'")
+      .all(pipelineId) : [];
+    const parentMatched = keys.length > 0;
+    type Bridge = { downstream_pipeline?: { id: number; project_id: number } };
+    if (parentMatched) {
+      // Once the child exists, the parent mirrors its status without the child's job traces.
+      const bridges = await gl.list<Bridge>('/projects/' + project + '/pipelines/' + pipelineId + '/bridges');
+      if (
+        bridges.some(
+          (b) => b.downstream_pipeline?.project_id === project && Number.isSafeInteger(b.downstream_pipeline.id),
+        )
+      )
+        return;
+    } else if (project === cfg.repo) {
       const parents = queue.db
-        .prepare("SELECT project,issue,pipeline FROM proposals WHERE state='active' AND pipeline>0")
+        .prepare("SELECT project,issue,hash,pipeline FROM proposals WHERE state='active' AND pipeline>0")
         .all();
       for (const parent of parents) {
-        const bridges = await gl.list<{ downstream_pipeline?: { id: number; project_id: number } }>(
+        const bridges = await gl.list<Bridge>(
           '/projects/' + project + '/pipelines/' + parent.pipeline + '/bridges',
         );
         if (
@@ -233,7 +314,10 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
           keys.push(parent);
       }
     }
-    if (!keys.length && cfg.projectIds.includes(project)) {
+    const proposalMatched = keys.length > 0;
+    const origin = parentMatched ? 'delivery_parent' : proposalMatched ? 'delivery_child' : 'mr_pipeline';
+    if (proposalMatched && payload.object_kind !== 'pipeline') return;
+    if (!proposalMatched && cfg.projectIds.includes(project)) {
       const pipeline = await gl.api<{ sha: string }>(`/projects/${project}/pipelines/${pipelineId}`);
       const commit = z
         .string()
@@ -259,7 +343,8 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
     }
     const targets = keys.filter((k) => Number(k.project) === project || project === cfg.repo);
     if (!targets.length) return;
-    const failedJobs = await gl.failedJobs(project, pipelineId).catch(() => []);
+    const pipelineUrl = (await gl.project(project)).web_url + '/-/pipelines/' + pipelineId;
+    const jobs = await gl.inspectPipelineJobs(project, pipelineId);
     for (const k of targets) {
       const actor = binding.parse({
         projectId: k.project,
@@ -269,17 +354,58 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
         triggerEventId: eventId,
         eventKind: 'pipeline_event',
       });
+      const active = proposalMatched ? tools.active(actor) : undefined;
+      let release;
+      if (active && active.hash === k.hash) {
+        const { service, target_env, risk_tier, escalation_flags, required_roles, min_approvals }: Manifest =
+          JSON.parse(active.manifest);
+        release = {
+          manifest_sha256: active.hash, service, target_env, risk_tier, escalation_flags,
+          required_roles, min_approvals, proposal_note_id: active.note,
+        };
+      }
+      if (proposalMatched && status === 'manual' && !release) continue;
       queue.put({
         actor,
         event: {
           kind: payload.object_kind,
           status,
           pipeline_id: pipelineId,
-          failed_jobs: failedJobs,
+          origin,
+          pipeline_url: pipelineUrl,
+          ...jobs,
+          ...(release ? { release } : {}),
         },
       });
     }
     queue.start();
+  }
+
+  async function resumeGaps(cb: z.infer<typeof published>) {
+    if (cb.sources.some((source) => !cfg.projectIds.includes(source.projectId))) throw Error('access_denied');
+    const notes = new Map<string, Note[]>();
+    for (const { projectId, issueIid, gapId } of cb.sources) {
+      const key = projectId + ':' + issueIid;
+      if (!notes.has(key)) {
+        try {
+          notes.set(key, await gl.notes({ projectId, issueIid }));
+        } catch (error) {
+          if (!(error instanceof Error && 'status' in error && error.status === 404)) throw error;
+          notes.set(key, []);
+          continue;
+        }
+      }
+      const marker = '<!-- detent-capability-gap:v1:' + gapId + ' -->';
+      if (!notes.get(key)!.some((n) => !n.system && n.author.id === gl.botId &&
+          n.body.startsWith('### 平台能力缺口 · ') && n.body.endsWith(marker))) continue;
+      queue.put({
+        actor: {
+          projectId, issueIid, speakerId: 0, speakerUsername: 'system:rules_published',
+          triggerEventId: 'rules:' + cb.revision + ':' + gapId, eventKind: cb.type,
+        },
+        event: { type: cb.type, revision: cb.revision, gap_id: gapId },
+      });
+    }
   }
 
   const http = createServer(async (req, res) => {
@@ -301,7 +427,7 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
           sessionIdGenerator: undefined,
           enableJsonResponse: true,
         });
-        const server = tools.mcp(actor, audit);
+        const server = tools.mcp(actor, audit, { readVerified: true });
         res.once('close', () => {
           void server.close();
         });
@@ -323,22 +449,25 @@ export function createBot(cfg: Config, gl: GitLab, run: Runner) {
         if (!verifyCallback(body, req.headers['x-detent-signature'] as string, cfg.callbackKey))
           throw Error('access_denied');
         const cb = callbackSchema.parse(JSON.parse(body.toString()));
-        if (!cfg.projectIds.includes(cb.projectId)) throw Error('access_denied');
-        const actor: Binding = {
-          projectId: cb.projectId,
-          issueIid: cb.issueIid,
-          speakerId: 0,
-          speakerUsername: 'system:verify_callback',
-          triggerEventId: (cb.type === 'rollback_alert' ? 'rollback:' : 'execution:') + cb.executionId,
-          eventKind: cb.type,
-        };
-        const alreadyVerified =
-          cb.type === 'rollback_alert' &&
-          queue.db
-            .prepare('SELECT 1 FROM inbox WHERE issue_key=? AND execution_id=?')
-            .get(cb.projectId + ':' + cb.issueIid, cb.executionId);
-        if (!alreadyVerified)
-          queue.put({ actor, event: cb }, cb.type === 'verification_result' ? cb.executionId : undefined);
+        if (cb.type === 'rules_published') await resumeGaps(cb);
+        else {
+          if (!cfg.projectIds.includes(cb.projectId)) throw Error('access_denied');
+          const actor: Binding = {
+            projectId: cb.projectId,
+            issueIid: cb.issueIid,
+            speakerId: 0,
+            speakerUsername: 'system:verify_callback',
+            triggerEventId: (cb.type === 'rollback_alert' ? 'rollback:' : 'execution:') + cb.executionId,
+            eventKind: cb.type,
+          };
+          const alreadyVerified =
+            cb.type === 'rollback_alert' &&
+            queue.db
+              .prepare('SELECT 1 FROM inbox WHERE issue_key=? AND execution_id=?')
+              .get(cb.projectId + ':' + cb.issueIid, cb.executionId);
+          if (!alreadyVerified)
+            queue.put({ actor, event: cb }, cb.type === 'verification_result' ? cb.executionId : undefined);
+        }
         queue.start();
       } else {
         const payload = JSON.parse(body.toString());
@@ -402,7 +531,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     must('GITLAB_MR_TOKEN'),
     fetch,
     must('GITLAB_READ_TOKEN'),
-    must('DETENT_PIPELINE_TRIGGER_TOKEN'),
+    must('DETENT_PIPELINE_TOKEN'),
   );
   if (
     ['JMS_TOKEN', 'DETENT_PROBE_TOKEN', 'DETENT_GITLAB_TOKEN', 'DETENT_ATTESTATION_KEY'].some(
@@ -414,9 +543,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     {
       dataRoot,
       root,
-      projectIds: must('GITLAB_PROJECT_IDS')
-        .split(',')
-        .map((s) => positive.parse(Number(s))),
+      projectIds: allowedProjectIds(),
       repo: positive.parse(Number(must('DETENT_PROJECT_ID'))),
       turnKey: must('BOT_TURN_KEY'),
       callbackKey: must('DETENT_CALLBACK_SECRET'),

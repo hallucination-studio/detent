@@ -35,6 +35,8 @@ const guarantee = z.enum([
   'reconcile_before_send',
   'rollback_anchor',
 ]);
+export const securityTier = z.enum(['dev', 'pre_prod', 'prod']);
+export type SecurityTier = z.infer<typeof securityTier>;
 const tier = z.enum(['dev', 'staging', 'prod']);
 export type Environment = z.infer<typeof tier>;
 const record = z.record(id, z.unknown());
@@ -42,6 +44,7 @@ const stageSchema = z.strictObject({
   id,
   uses: z.string().regex(/^block\/[a-z][a-z0-9_]{0,62}$/),
   env: tier.optional(),
+  tier: securityTier.optional(),
   autonomy: z.literal('agent_loop').optional(),
   needs: z.array(id).max(8).optional(),
   with: record.default({}),
@@ -55,6 +58,9 @@ const riskRule = z.strictObject({
   }),
   add_approvers: z.array(role).min(1),
   override_rollout: percentages,
+  min_approvals: params.approvals.optional(),
+  override_bake_minutes: params.minutes.optional(),
+  override_auto_rollback_on: params.thresholds.optional(),
 });
 const window = z.strictObject({
   cron: z
@@ -81,10 +87,11 @@ const sourceSchema = z.strictObject({
   apiVersion: z.literal('detent.sop/v1'),
   extends: z
     .string()
-    .regex(/^sop\/blueprints\/[a-z0-9-]+\.sop\.yml$/)
+    .regex(/^sop\/(?:blueprints|services)\/[a-z0-9_-]+\.sop\.yml$/)
     .optional(),
   service: id.optional(),
   mode: z.enum(['default', 'scoped', 'shadow']).optional(),
+  baseline_sop_sha256: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   scope: z.array(id).min(1).max(64).optional(),
   risk: z.enum(['normal', 'high']).optional(),
   break_glass: z
@@ -101,10 +108,14 @@ const sourceSchema = z.strictObject({
 });
 type Source = z.infer<typeof sourceSchema>;
 export type Stage = z.infer<typeof stageSchema> & { needs: string[] };
+export function stageTier(stage: Pick<Stage, 'env' | 'tier'>): SecurityTier | undefined {
+  return stage.tier ?? (stage.env === 'staging' ? 'pre_prod' : stage.env);
+}
 export interface Sop {
   apiVersion: 'detent.sop/v1';
   service?: string;
   mode?: 'default' | 'scoped' | 'shadow';
+  baseline_sop_sha256?: string;
   scope?: string[];
   risk: 'normal' | 'high';
   break_glass?: Source['break_glass'];
@@ -141,7 +152,7 @@ const articles = z.strictObject({
 const catalogSchema = z.record(
   z.string().regex(/^block\/[a-z_]+$/),
   z.strictObject({
-    environments: z.array(z.enum(['none', 'dev', 'staging', 'prod'])).min(1),
+    environments: z.array(z.enum(['none', 'dev', 'staging', 'pre_prod', 'prod'])).min(1),
     parameters: z.record(id, parameterKind),
     guarantees: z.array(guarantee),
   }),
@@ -167,6 +178,7 @@ export function decodeYaml(input: string): unknown {
 export interface VerifyOptions {
   root?: string;
   content?: string;
+  service?: string;
 }
 export interface Violation {
   ok: false;
@@ -200,15 +212,18 @@ function merge(
     throw Error('invalid SOP path or cyclic inheritance');
   parents.add(path);
   const source = sourceSchema.parse(decodeYaml(content ?? readProtected(root, path)));
+  const isExperiment = /^sop\/experiments\/[a-z0-9][a-z0-9_-]*\.sop\.yml$/.test(path);
+  if (source.mode === 'shadow' && !isExperiment) throw Error('shadow mode must live under sop/experiments/');
+  if (path.startsWith('sop/experiments/') && (!isExperiment || source.mode !== 'shadow'))
+    throw Error('experiments must use shadow mode');
+  if (source.baseline_sop_sha256 && source.mode !== 'shadow') throw Error('baseline requires shadow rollout');
   const base = source.extends ? merge(source.extends, root, undefined, parents, effectiveFor) : undefined;
   if (source.mode && source.mode !== 'default' && !source.extends)
     throw Error('gradual rollout requires a fallback blueprint');
-  if ((source.mode === 'scoped') !== !!source.scope) throw Error('scoped rollout requires explicit scope');
-  if (
-    effectiveFor &&
-    base &&
-    (source.mode === 'shadow' || (source.mode === 'scoped' && !source.scope?.includes(effectiveFor)))
-  )
+  if (source.mode === 'scoped' && !source.scope) throw Error('scoped rollout requires explicit scope');
+  if (source.scope && !['scoped', 'shadow'].includes(source.mode ?? ''))
+    throw Error('scope requires scoped or shadow rollout');
+  if (effectiveFor && base && source.mode === 'scoped' && !source.scope?.includes(effectiveFor))
     return { ...base, service: effectiveFor };
   const stages = source.stages ?? base?.stages;
   if (!stages?.length) throw Error('missing stages');
@@ -217,7 +232,8 @@ function merge(
   return {
     apiVersion: source.apiVersion,
     mode: source.mode ?? base?.mode,
-    scope: source.scope ?? base?.scope,
+    ...(source.baseline_sop_sha256 && { baseline_sop_sha256: source.baseline_sop_sha256 }),
+    scope: isExperiment ? source.scope : source.scope ?? base?.scope,
     service: source.service ?? base?.service,
     risk: source.risk ?? base?.risk ?? 'normal',
     break_glass: source.break_glass ?? base?.break_glass,
@@ -259,9 +275,11 @@ function prove(sop: Sop, root: string): void {
     // Intersection proves a property on every incoming path, including at joins.
     const safe = new Set([...(inputs[0] ?? [])].filter((f) => inputs.every((input) => input.has(f))));
     const block = catalog[stage.uses]!;
+    const bound = stageTier(stage);
     if (
-      !block.environments.includes(stage.env ?? 'none') ||
-      (stage.autonomy && !['dev', 'staging'].includes(stage.env ?? ''))
+      (stage.env && stageTier({ env: stage.env }) !== bound) ||
+      !block.environments.some((env) => (env === 'staging' ? 'pre_prod' : env) === (bound ?? 'none')) ||
+      (stage.autonomy && bound !== 'dev' && bound !== 'pre_prod')
     )
       throw new Rejection([2], 'block environment mismatch');
     const shape = Object.fromEntries(
@@ -272,7 +290,7 @@ function prove(sop: Sop, root: string): void {
         stage.uses === 'block/human_approval_gate' ? [1] : [2],
         'invalid certified parameters for ' + stage.id,
       );
-    if (stage.env === 'staging' && !['protected_sha', 'image_digest'].every((v) => safe.has(v)))
+    if (bound === 'pre_prod' && !['protected_sha', 'image_digest'].every((v) => safe.has(v)))
       throw new Rejection([3], 'staging verification requires build attestation');
     if (
       stage.uses === 'block/human_approval_gate' &&
@@ -285,7 +303,7 @@ function prove(sop: Sop, root: string): void {
       Number(stage.with.min_approvals) < 2
     )
       throw new Rejection([1], 'high risk requires two approvals');
-    if (stage.env === 'prod') {
+    if (bound === 'prod') {
       if (!safe.has('approval'))
         throw new Rejection([1], 'Article 1: production requires independent human approval on every path');
       if (
@@ -311,14 +329,14 @@ function prove(sop: Sop, root: string): void {
       if (block.guarantees.includes('approval')) safe.add('approval');
     }
     for (const fact of block.guarantees) if (fact !== 'approval') safe.add(fact);
-    if (stage.env === 'staging' && block.guarantees.includes('smoke_evidence')) safe.add('staging_green');
+    if (bound === 'pre_prod' && block.guarantees.includes('smoke_evidence')) safe.add('staging_green');
     visiting.delete(stage.id);
     proved.set(stage.id, safe);
     return safe;
   }
   for (const stage of sop.stages) walk(stage);
   // A release has a single target mutation under one resource_group, including its rollback.
-  if (sop.stages.filter((s) => s.env === 'prod').length !== 1)
+  if (sop.stages.filter((s) => stageTier(s) === 'prod').length !== 1)
     throw new Rejection([4], 'exactly one production block required');
 }
 export function verifySop(path: string, options: VerifyOptions = {}): Verification {
@@ -344,18 +362,21 @@ export function verifySop(path: string, options: VerifyOptions = {}): Verificati
 export function requireSop(path: string, options: VerifyOptions = {}): Sop {
   const result = verifySop(path, options);
   if (!result.ok) throw Error(JSON.stringify(result));
-  if (options.content === undefined && result.sop.service) {
+  if (result.sop.mode === 'shadow') return result.sop;
+  const effectiveService = options.service ?? result.sop.service;
+  if (options.content === undefined && effectiveService) {
+    if (result.sop.service && result.sop.service !== effectiveService) throw Error('sop_service_mismatch');
     const root = options.root ?? process.cwd();
-    const effective = merge(path, root, undefined, new Set(), result.sop.service);
+    const effective = merge(path, root, undefined, new Set(), effectiveService);
     prove(effective, root);
-    return effective;
+    return { ...effective, service: effective.service ?? effectiveService };
   }
   return result.sop;
 }
 export function verifyResolvedSop(sop: Sop, root = process.cwd()): Verification {
   return verifySop('sop/blueprints/replay.sop.yml', {
     root,
-    content: JSON.stringify({ ...sop, mode: 'default', scope: undefined }),
+    content: JSON.stringify({ ...sop, mode: 'default', scope: undefined, baseline_sop_sha256: undefined }),
   });
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {

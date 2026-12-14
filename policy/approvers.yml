@@ -8,4 +8,4 @@ environments:
   dev: []
   staging: []
   prod: [prod_approver]
-skills: {allowed: "skills/**/*.md", low_risk_requires_regression: true}
+skills: {allowed: "skills/**/*.md", low_risk_requires_regression: true, require_human_review: true}

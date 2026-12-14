@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -7,6 +7,8 @@ import { parse } from 'yaml';
 import { requireSop } from '../../constitution/verify-sop-dag.js';
 import { compileSop } from '../compile-sop.js';
 import { runProtectedBlock } from '../deploy-verify.js';
+import { verifyPromotionReceipt } from '../evidence.js';
+import { externalKey, ReconcileLedger } from '../reconcile.js';
 import { trustedUrl } from '../gitlab-client.js';
 import { createReleaseManifest, loadPolicy, manifestSha256 } from '../release.js';
 
@@ -57,7 +59,10 @@ const req = {
 
 it.each([
   ['dev', 'protected environment', null],
+  ['dev', 'callback retry', null],
+  ['dev', 'wrong tenant', 'service_project_denied'],
   ['prod', 'protected environment', null],
+  ['prod', 'alert unavailable', null],
   ['prod', 'EE unprotected', 'unprotected_environment'],
   ['prod', 'CE Maintainer', null],
   ['prod', 'CE Developer push', 'unprotected_environment'],
@@ -97,7 +102,10 @@ it.each([
     );
     const hash = manifestSha256(m),
       input = { projectId: 23, issueIid: 320, proposalNoteId: 100, manifest_sha256: hash };
+    const retry = protection === 'callback retry';
+    const ciProject = retry ? 24 : 23;
     const pipeline = parse(compileSop(sopPath, { target, input }));
+    if (retry) expect(pipeline.detent_dev_smoke.environment).toMatchObject({ name: 'orders/dev', action: 'start' });
     for (const [key, val] of Object.entries({
       ...pipeline.variables,
       CI_COMMIT_REF_PROTECTED: 'true',
@@ -106,11 +114,11 @@ it.each([
       CI_PIPELINE_SOURCE: 'parent_pipeline',
       CI_API_V4_URL: 'https://gitlab.example/api/v4',
       DETENT_GITLAB_TOKEN: 'only-ci',
-      DETENT_ORDERS_PROJECT_IDS: '23',
+      DETENT_PROJECT_IDS: '23',
       DETENT_BOT_ID: '9',
       CI_JOB_URL: 'https://gitlab.example/orders/-/jobs/' + jobId,
       CI_JOB_ID: jobId,
-      CI_PROJECT_ID: '23',
+      CI_PROJECT_ID: String(ciProject),
       CI_COMMIT_SHA: 'd'.repeat(40),
       CI_PIPELINE_ID: '32',
       DETENT_RECONCILE_DB: db,
@@ -138,6 +146,10 @@ it.each([
     let parameters: Record<string, string> = {};
     const callbacks: Record<string, unknown>[] = [];
     const issues: string[] = [];
+    const writes: string[] = [];
+    let installed = base;
+    let callbackAttempts = 0;
+    const readReceipt = () => JSON.parse(readFileSync(join(dir, 'receipt.json'), 'utf8'));
     vi.stubGlobal(
       'fetch',
       vi.fn(async (url: string | URL, options: RequestInit) => {
@@ -150,7 +162,16 @@ it.each([
           expect(new Headers(options.headers).get('X-Detent-Signature')).toBe(
             createHmac('sha256', 'only-callback').update(String(options.body)).digest('hex'),
           );
+          if (body.type === 'verification_result') {
+            const signed = readReceipt();
+            expect(signed.outcome).toBe(body.status);
+            expect(JSON.parse(readFileSync(join(dir, process.env.DETENT_STAGE + '.json'), 'utf8')).status)
+              .toBe(body.status);
+            if (retry && callbackAttempts++ === 0) return new Response(null, { status: 503 });
+          }
           callbacks.push(body);
+          if (body.type === 'rollback_alert' && protection === 'alert unavailable')
+            return new Response(null, { status: 503 });
           return ok({});
         }
         if (u.hostname === 'monitor.example') {
@@ -184,17 +205,33 @@ it.each([
           expect(new Headers(options.headers).get('PRIVATE-TOKEN')).toBe('only-ci');
           const suffix = path.replace(/^\/api\/v4\/projects\/23/, '');
           if (path === '/api/v4/user') return ok({ id: 9 });
-          if (suffix === '') return ok({ default_branch: 'main' });
+          if (suffix === '') return ok({
+            id: 23, path_with_namespace: protection === 'wrong tenant' ? 'team/other' : 'team/orders',
+            default_branch: 'main',
+          });
+          if (path === '/api/v4/projects/24/deployments') {
+            if (options.method === 'POST') writes.push('ci');
+            return ok([]);
+          }
+          if (suffix === '/issues/320' && options.method === 'PUT') {
+            writes.push(body.add_labels);
+            return ok({});
+          }
           if (suffix === '/issues/320')
             return ok({ labels: [], web_url: 'https://gitlab.example/orders/-/issues/320' });
+          if (suffix === '/issues/320/notes/222' && options.method === 'PUT') {
+            issues[issues.length - 1] = body.body;
+            return ok({ id: 222 });
+          }
           if (suffix === '/issues/320/notes') {
             if (options.method === 'POST') {
               issues.push(body.body);
               return ok({ id: 222 });
             }
-            return ok([proposal, { id: 101, body: 'approve ' + hash, author: { id: 61 }, system: false }]);
+            return ok([proposal, { id: 101, body: 'approve ' + hash, author: { id: 61 }, system: false },
+              ...issues.map((body) => ({ id: 222, body, author: { id: 9 }, system: false }))]);
           }
-          if (suffix === '/jobs/' + jobId)
+          if (path === '/api/v4/projects/' + ciProject + '/jobs/' + jobId)
             return ok({
               name: 'detent_' + process.env.DETENT_STAGE,
               ref: 'main',
@@ -205,7 +242,8 @@ it.each([
             return ok({ id: 61, username: 'orders-lead', state: 'active', bot: false });
           if (suffix === '/members/all/61') return ok({ id: 61, state: 'active', access_level: 40 });
           if (suffix === '/protected_environments/orders%2Fprod') {
-            if (protection === 'protected environment') return ok({ name: 'orders/prod' });
+            if (protection === 'protected environment' || protection === 'alert unavailable')
+              return ok({ name: 'orders/prod' });
             return new Response(null, { status: protection === 'unavailable' ? 503 : 404 });
           }
           if (suffix === '/protected_environments') {
@@ -257,13 +295,16 @@ it.each([
             return ok({ service: 'orders', git_sha: sha, image_digest: image });
           if (suffix === '/freeze_periods') return ok([]);
           if (suffix === '/deployments') {
+            if (u.searchParams.get('environment') === 'orders/staging') return ok([]);
             if (options.method === 'POST') {
-              expect(body).toMatchObject({ environment: 'orders/dev', sha });
+              expect(body).toEqual({ environment: 'orders/dev', sha, ref: 'main', tag: false, status: 'success' });
+              installed = body.sha;
+              writes.push('source');
               return ok({ id: 3 });
             }
             return ok([
               {
-                sha: base,
+                sha: installed,
                 ref: 'main',
                 status: 'success',
                 environment: { name: u.searchParams.get('environment') },
@@ -279,7 +320,26 @@ it.each([
     );
     try {
       vi.stubEnv('DETENT_STAGE', 'build');
+      if (protection === 'wrong tenant') {
+        await expect(runProtectedBlock('build_and_attest', dir)).rejects.toThrow('service_project_denied');
+        expect(sent).toBe(0);
+        expect(issues).toEqual([]);
+        return;
+      }
+      if (protection === 'CE Maintainer') {
+        for (const path of ['policy', 'constitution', 'sop']) cpSync(join(root, path), join(dir, path), { recursive: true });
+        mkdirSync(join(dir, 'sop/experiments'), { recursive: true });
+        writeFileSync(join(dir, 'sop/experiments/twin.sop.yml'),
+          'apiVersion: detent.sop/v1\nmode: shadow\nextends: ' + sopPath);
+        vi.spyOn(process, 'cwd').mockReturnValue(dir);
+      }
       await runProtectedBlock('build_and_attest', dir);
+      if (protection === 'CE Maintainer') {
+        expect(JSON.parse(readFileSync(join(dir, 'build.json'), 'utf8'))).toMatchObject({
+          manifest_sha256: hash,
+          shadow_experiments: expect.arrayContaining([{ path: 'sop/experiments/twin.sop.yml', verdict: 'equivalent' }]),
+        });
+      }
       const proofPath = join(dir, 'build-attestation.json');
       const signed = readFileSync(proofPath, 'utf8');
       vi.stubEnv('DETENT_STAGE', 'dev_smoke');
@@ -287,6 +347,27 @@ it.each([
       await expect(runProtectedBlock('deploy_and_smoke', dir)).rejects.toThrow();
       expect(sent).toBe(0);
       writeFileSync(proofPath, signed);
+      const before = { issues: issues.length, writes: writes.length };
+      if (retry) {
+        await expect(runProtectedBlock('deploy_and_smoke', dir)).rejects.toThrow('callback_delivery_failed');
+        expect(sent).toBe(1);
+        expect(callbacks).toEqual([]);
+        expect(issues.slice(before.issues)).toEqual([expect.stringContaining('### 发布验收 · SUCCEEDED')]);
+        expect(writes.slice(before.writes)).toEqual(['source']);
+        const ledger = new ReconcileLedger(db);
+        try {
+          expect(ledger.entry(externalKey(m))?.status).toBe('SUCCEEDED');
+        } finally {
+          ledger.close();
+        }
+        expect(verifyPromotionReceipt(readReceipt(), {
+          sourceProjectId: req.projectId, service: req.service, targetEnv: target, tier: 'dev',
+          gitSha: sha, artifactDigest: image, ciProjectId: ciProject, jobId: Number(jobId),
+        }, { key: 'attestation', now: when })).toMatchObject({
+          manifest_sha256: hash, build_job_id: 17, pipeline_id: 32,
+          expires_at: new Date(when.getTime() + 86400000).toISOString(),
+        });
+      }
       await runProtectedBlock('deploy_and_smoke', dir);
       if (target === 'prod') {
         for (const [stage, block] of [
@@ -308,10 +389,16 @@ it.each([
         expect(parameters.action).toBe('rollback');
         expect(callbacks.map((c) => c.type)).toEqual(['rollback_alert', 'verification_result']);
         expect(callbacks[1]!.status).toBe('ROLLED_BACK');
+        expect(readReceipt().outcome).toBe('ROLLED_BACK');
+        expect(writes.at(-1)).toBe('bot::blocked');
         return;
       }
       expect(sent).toBe(1);
       expect(observed).toBe(true);
+      expect(writes.slice(before.writes)).toEqual(['source']);
+      expect(writes).not.toContain('ci');
+      expect(issues.slice(before.issues)).toHaveLength(1);
+      if (retry) expect(callbackAttempts).toBe(2);
       expect(callbacks).toEqual([
         expect.objectContaining({
           type: 'verification_result',

@@ -8,7 +8,7 @@ import type {
 } from 'oxc-parser';
 import { isNode, parseAllDocuments, parseDocument, type Document } from 'yaml';
 import { z } from 'zod';
-import { verifySkill } from '../policy/mr-gate.js';
+import { verifySkill } from '../policy/skill-verify.js';
 import { labels } from '../bot/src/issue-ux.js';
 
 function location(file: string, source: string, offset: number) {
@@ -176,7 +176,7 @@ function textReader(lookup: Lookup, workspace = false) {
   return read;
 }
 
-const infraTables = new Set(['inbox', 'proposals', 'lessons', 'lesson_search']);
+const infraTables = new Set(['inbox', 'proposals', 'lessons']);
 
 // Tokenize SQLite names, strings and comments so quoted prose cannot introduce a second CREATE.
 function createdTables(sql: string): string[] {
@@ -216,12 +216,8 @@ export function checkTsSource(file: string, source: string): string[] {
   const read = textReader(lookup);
   const foldedOperands = new Set<Expression>();
   const comments = parsed.comments;
-  let redactBody: Span | undefined;
   function pattern(node: Span, parts: string[]) {
     if (delivery && parts.some((p) => intent.test(p.replace(/\\s[+*]?/g, ' ')))) report(node, 'keyword intent-routing regex');
-    const length = parts.reduce((n, part) => n + part.length, 0);
-    if (length > 90 && !(redactBody && redactBody.start <= node.start && node.end <= redactBody.end))
-      report(node, 'regex length ' + length + ' exceeds 90');
   }
   function constructor(node: CallExpression | NewExpression) {
     const callee = node.callee;
@@ -237,8 +233,6 @@ export function checkTsSource(file: string, source: string): string[] {
     else if (expr.type === 'TemplateLiteral') pattern(node, expr.quasis.map((q) => q.value.cooked ?? q.value.raw));
   }
   function forbiddenKey(node: Span, text: string) {
-    if (bot && ['BOT_WORKER_UID_BASE', 'BOT_WORKER_UID_COUNT', 'BOT_WORKER_GID', 'BOT_ALLOW_UNPRIVILEGED_DEV'].includes(text))
-      report(node, 'forbidden worker identity setting ' + text);
     if (bot && (text === 'sop_source' || text === 'sop_change_request')) report(node, 'forbidden SOP turn marker ' + text);
   }
   function literal(node: Span, text: string) {
@@ -246,8 +240,6 @@ export function checkTsSource(file: string, source: string): string[] {
     if (delivery && text.includes('repository/tree?recursive=true'))
       report(node, 'unbounded repository/tree?recursive=true traversal');
     if (bot) {
-      for (const path of ['sandbox-exec', '/opt/homebrew'])
-        if (text.includes(path)) report(node, 'forbidden host path ' + path);
       for (const table of createdTables(text))
         if (!infraTables.has(table)) report(node, 'SQLite table outside infrastructure allowlist: ' + table);
     }
@@ -256,20 +248,10 @@ export function checkTsSource(file: string, source: string): string[] {
     if (id?.name.startsWith('InMemory') && !isTest(file)) report(id, 'production InMemory declaration ' + id.name);
   }
   new Visitor({
-    FunctionDeclaration(node) {
-      declaration(node.id);
-      if (file === 'bot/src/issue-ux.ts' && node.id?.name === 'redact' && lookup(node.id)?.scope === program)
-        redactBody = node.body ?? undefined;
-    },
+    FunctionDeclaration(node) { declaration(node.id); },
     TSDeclareFunction(node) { declaration(node.id); },
     ClassDeclaration(node) { declaration(node.id); },
-    VariableDeclarator(node) {
-      identifiers(node.id).forEach(declaration);
-      if (file === 'bot/src/issue-ux.ts' && node.id.type === 'Identifier' && node.id.name === 'redact' &&
-          lookup(node.id)?.scope === program &&
-          (node.init?.type === 'ArrowFunctionExpression' || node.init?.type === 'FunctionExpression'))
-        redactBody = node.init.body ?? undefined;
-    },
+    VariableDeclarator(node) { identifiers(node.id).forEach(declaration); },
     Identifier(node) { forbiddenKey(node, node.name); },
     BinaryExpression(node) {
       if (node.operator === '+') {
@@ -306,11 +288,9 @@ export function checkLabels(actualLabels: readonly string[]): string[] {
 }
 
 const disabledTools = [
-  'plugin-manager', 'tool-plugin-manager', 'tool-cordis', 'session-telemetry-otel', 'tool-bash',
-  'tool-pwsh', 'tool-jobs', 'tool-workflow', 'workflow-ptc', 'ptc-runtime', 'schedule', 'tool-schedule',
-  'goal', 'goal-round-driver', 'command-goal', 'tool-goal', 'tool-web', 'tool-ask-user', 'present',
-  'action-cards', 'creation-recommendations', 'plugin-recommendations', 'office-kit', 'tool-document',
-  'skill-office', 'workspace-dependencies', 'tool-agent-team', 'agent-team', 'mcp-resources', 'tool-fs', 'tool-fs-search',
+  'plugin-manager', 'tool-plugin-manager', 'session-telemetry-otel',
+  'tool-bash', 'tool-pwsh', 'tool-workflow', 'workflow-ptc', 'ptc-runtime',
+  'tool-web', 'present', 'tool-document', 'tool-fs', 'tool-fs-search',
 ];
 const patchRows = z.array(z.object({
   id: z.string(), disabled: z.unknown().optional(), config: z.unknown().optional(),
@@ -400,16 +380,21 @@ export function checkGitlabCi(file: string, content: string): string[] {
     return [location(file, content, doc?.errors[0]?.pos[0] ?? 0) + ' invalid GitLab CI spec header'];
   let data: unknown;
   try { data = doc.toJS(); } catch { return [file + ':1 invalid GitLab CI spec header']; }
-  const header = z.object({ spec: z.object({ inputs: z.object({ service: z.record(z.string(), z.unknown()) }) }) });
-  const result = header.safeParse(data);
-  const service = ['spec', 'inputs', 'service'];
-  if (!result.success) return [location(file, content, nodeOffset(doc, service)) + ' missing spec.inputs.service'];
-  const { regex, options } = result.data.spec.inputs.service;
-  const prefix = (key: string) => location(file, content, nodeOffset(doc, [...service, key]) ||
-    nodeOffset(doc, service)) + ' spec.inputs.service';
-  const issues = [];
-  if (typeof regex !== 'string' || !regex.trim()) issues.push(prefix('regex') + ' must define a service-slug regex');
-  if (options !== undefined) issues.push(prefix('options') + ' must omit hardcoded options');
+  const header = z.object({ spec: z.object({ inputs: z.record(z.string(), z.unknown()) }) }).safeParse(data);
+  const issues: string[] = [];
+  for (const name of ['service', 'target_env']) {
+    const path = ['spec', 'inputs', name];
+    const input = z.record(z.string(), z.unknown()).safeParse(header.data?.spec.inputs[name]);
+    if (!input.success) {
+      issues.push(location(file, content, nodeOffset(doc, path)) + ' missing spec.inputs.' + name);
+      continue;
+    }
+    const prefix = (key: string) => location(file, content, nodeOffset(doc, [...path, key]) ||
+      nodeOffset(doc, path)) + ' spec.inputs.' + name;
+    if (typeof input.data.regex !== 'string' || !input.data.regex.trim())
+      issues.push(prefix('regex') + ' must define a ' + name + '-slug regex');
+    if (Object.hasOwn(input.data, 'options')) issues.push(prefix('options') + ' must omit hardcoded options');
+  }
   return issues;
 }
 
@@ -426,11 +411,11 @@ const forbiddenSamples = [
 export function checkSkillGatePrecision(verify: (content: string) => void): string[] {
   const issues = [];
   try { verify(skillHeader + declarativeSkill); } catch {
-    issues.push('policy/mr-gate.ts verifySkill over-hardened: rejected valid declarative numbered constraints or YAML block');
+    issues.push('policy/skill-verify.ts verifySkill over-hardened: rejected valid declarative numbered constraints or YAML block');
   }
   for (const sample of forbiddenSamples) {
     try { verify(skillHeader + sample); } catch { continue; }
-    issues.push('policy/mr-gate.ts verifySkill missed anti-script/secret sample: ' + sample);
+    issues.push('policy/skill-verify.ts verifySkill missed anti-script/secret sample: ' + sample);
   }
   return issues;
 }

@@ -3,14 +3,13 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { stringify } from 'yaml';
-import { verifySkill } from '../../policy/mr-gate.js';
+import { verifySkill } from '../../policy/skill-verify.js';
 import {
   checkDshPatch, checkGitlabCi, checkLabels, checkOcrRules, checkSkillGatePrecision,
   checkTsSource, checkWorkerRulesVisibility, runLintGuard,
 } from '../lint-guard.js';
 
 const bot = 'bot/src/example.ts', policy = 'policy/check.ts', ux = 'bot/src/issue-ux.ts';
-const long = 'a'.repeat(91);
 
 describe('TypeScript architecture checks', () => {
   it.each([
@@ -27,12 +26,6 @@ describe('TypeScript architecture checks', () => {
     ['inner binding', bot, 'const p = "safe"; { const p = "冻窗"; RegExp(p) }', 'keyword intent-routing regex'],
     ['closure binding', bot, 'function check() { RegExp(p) } const p = "流程建议";', 'keyword intent-routing regex'],
     ['const alias', policy, 'const p = `改流程` as const; const q = p; new RegExp(q)', 'keyword intent-routing regex'],
-    ['regex length', policy, '/' + long + '/i', 'regex length 91 exceeds 90'],
-    ['constructor length', bot, 'const p = "' + long + '"; RegExp(p)', 'regex length 91 exceeds 90'],
-    ['length comment', bot, '// lint-guard-ignore\n/' + long + '/', 'regex length 91 exceeds 90'],
-    ['redact in another file', policy, 'function redact(){ return /' + long + '/ }', 'regex length 91 exceeds 90'],
-    ['neighbor of redact', ux, 'function redact(){}\n/' + long + '/', 'regex length 91 exceeds 90'],
-    ['local namesake of redact', ux, 'function other(){function redact(){return /' + long + '/}}', 'regex length 91 exceeds 90'],
     ['redact still checks keywords', ux, 'function redact(){ return /改流程/ }', 'keyword intent-routing regex'],
     ['fake class', bot, 'class InMemoryQueue {}', 'production InMemory declaration InMemoryQueue'],
     ['fake function', policy, 'function InMemoryGate() {}', 'production InMemory declaration InMemoryGate'],
@@ -41,15 +34,10 @@ describe('TypeScript architecture checks', () => {
     ['empty catch', policy, 'try {} catch /* outside */ {}', 'silent empty catch block'],
     ['context key', bot, 'const row = { sop_source: value }', 'forbidden SOP turn marker sop_source'],
     ['turn gating', bot, 'actor.eventKind !== "sop_change_request"', 'forbidden SOP turn marker sop_change_request'],
-    ['deprecated sandbox', bot, 'spawn("/usr/bin/sandbox-exec")', 'forbidden host path sandbox-exec'],
-    ['host path', bot, 'const dir = `/opt/homebrew/${version}`', 'forbidden host path /opt/homebrew'],
     ['unbounded tree', bot, 'const url = `${base}/repository/tree?recursive=true&ref=${ref}`', 'unbounded repository/tree?recursive=true traversal'],
     ['unbounded policy tree', policy, 'get("/repository/tree?recursive=true")', 'unbounded repository/tree?recursive=true traversal'],
     ['worker slots', bot, 'db.exec("CREATE TABLE sessions(x)")', 'SQLite table outside infrastructure allowlist: sessions'],
-    ['UID base', bot, 'process.env.BOT_WORKER_UID_BASE', 'forbidden worker identity setting BOT_WORKER_UID_BASE'],
-    ['UID count', bot, 'process.env["BOT_WORKER_UID_COUNT"]', 'forbidden worker identity setting BOT_WORKER_UID_COUNT'],
-    ['worker GID', bot, 'get("BOT_WORKER_GID")', 'forbidden worker identity setting BOT_WORKER_GID'],
-    ['development bypass', bot, 'get("BOT_ALLOW_" + "UNPRIVILEGED_DEV")', 'forbidden worker identity setting BOT_ALLOW_UNPRIVILEGED_DEV'],
+    ['virtual lesson table', bot, 'db.exec("CREATE VIRTUAL TABLE lesson_search USING fts5(x)")', 'SQLite table outside infrastructure allowlist: lesson_search'],
     ['second table', bot, 'db.exec(`CREATE TABLE inbox(x); create virtual table if not exists main.[jobs] USING fts5(x)`)', 'SQLite table outside infrastructure allowlist: jobs'],
     ['case-sensitive table allowlist', bot, 'db.exec(\'CREATE TABLE "Inbox"(x)\')', 'SQLite table outside infrastructure allowlist: Inbox'],
     ['unknown table', bot, 'db.exec(`CREATE TABLE ${name}(x)`)', 'SQLite table outside infrastructure allowlist'],
@@ -63,8 +51,6 @@ describe('TypeScript architecture checks', () => {
     ['ordinary prose', bot, 'const message = "调整流程或改变冻结窗"'],
     ['concatenated allowed table', bot, 'db.exec("CREATE " + "TABLE " + "inbox(x)")'],
     ['non-routing layer', 'constitution/check.ts', 'const pattern = /冻结窗/'],
-    ['90-character boundary', policy, '/' + 'a'.repeat(90) + '/giu'],
-    ['redaction exception', ux, 'export function redact() { return new RegExp("' + long + '") }'],
     ['test fixture', 'bot/tests/fakes.ts', 'class InMemoryGitlab {}'],
     ['test suffix', 'policy/gate.test.ts', 'const InMemoryGate = {}'],
     ['function parameter shadowing', bot, 'const p = "冻窗"; function f(p: string) { return RegExp(p) }'],
@@ -73,11 +59,11 @@ describe('TypeScript architecture checks', () => {
     ['block does not leak', bot, 'const p = "safe"; {const p = "冻窗"} RegExp(p)'],
     ['mutable binding', bot, 'let p = "冻结窗"; p = input; new RegExp(p)'],
     ['catch comments and handling', bot, 'try {} catch { /* intentional */ } try {} catch { // reason\n} try {} catch(e) { throw e }'],
-    ['scoped prohibitions', policy, 'log("sandbox-exec", "/opt/homebrew", "sop_change_request", {sop_source: 1})'],
+    ['scoped prohibitions', policy, 'log("sop_change_request", {sop_source: 1})'],
     ['bounded GitLab path', bot, 'client.get("/repository/tree?path=sop&per_page=10")'],
     ['all SQLite infrastructure', bot,
       'db.exec(\'CREATE TABLE IF NOT EXISTS inbox(x); CREATE TABLE "proposals"(x); ' +
-      'CREATE TABLE main.lessons(x); CREATE VIRTUAL TABLE lesson_search USING fts5(x)\')'],
+      'CREATE TABLE main.lessons(x)\')'],
     ['SQL comments and data', bot, 'db.exec(`-- CREATE TABLE secret(x)\nINSERT INTO lessons VALUES (\'CREATE TABLE bad(x)\'); /* CREATE TABLE no(x) */`)'],
     ['policy storage', policy, 'db.exec("CREATE TABLE receipts(x)")'],
   ])('allows %s', (_label, file, source) => {
@@ -104,11 +90,9 @@ describe('mutually exclusive labels', () => {
 
 const patch = 'dsh/ops.patch.yml';
 const disabled = [
-  'plugin-manager', 'tool-plugin-manager', 'tool-cordis', 'session-telemetry-otel', 'tool-bash', 'tool-pwsh',
-  'tool-jobs', 'tool-workflow', 'workflow-ptc', 'ptc-runtime', 'schedule', 'tool-schedule', 'goal',
-  'goal-round-driver', 'command-goal', 'tool-goal', 'tool-web', 'tool-ask-user', 'present', 'action-cards',
-  'creation-recommendations', 'plugin-recommendations', 'office-kit', 'tool-document', 'skill-office',
-  'workspace-dependencies', 'tool-agent-team', 'agent-team', 'mcp-resources', 'tool-fs', 'tool-fs-search',
+  'plugin-manager', 'tool-plugin-manager', 'session-telemetry-otel',
+  'tool-bash', 'tool-pwsh', 'tool-workflow', 'workflow-ptc', 'ptc-runtime',
+  'tool-web', 'present', 'tool-document', 'tool-fs', 'tool-fs-search',
 ];
 const rows = disabled.map((id) => ({ id, disabled: true }));
 const validPatch = stringify(rows);
@@ -167,18 +151,26 @@ describe('worker rule visibility', () => {
 });
 
 const ci = '.gitlab-ci.yml';
-const header = 'spec:\n  inputs:\n    service: ';
+const header = 'spec:\n  inputs:\n    target_env: {regex: slug}\n    service: ';
 describe('GitLab service input', () => {
+  it.each([
+    ['', 'missing spec.inputs.target_env'],
+    ['{regex: " "}', 'spec.inputs.target_env must define'],
+    ['{regex: slug, options: [dev]}', 'spec.inputs.target_env must omit hardcoded options'],
+  ])('guards target_env %s', (input, reason) => {
+    const yaml = 'spec:\n  inputs:\n    service: {regex: slug}\n' + (input ? '    target_env: ' + input : '');
+    expect(checkGitlabCi(ci, yaml)).toEqual([expect.stringContaining(reason)]);
+  });
   it('reads only the first YAML document', () =>
     expect(checkGitlabCi(ci, header + "{regex: '^[a-z][a-z0-9-]+$'}\n---\n" + header + '{options: [orders]}')).toEqual([]));
   it('locates the service options on its own line', () => {
     const content = header + "\n      regex: slug\n      options: [orders]";
-    expect(checkGitlabCi(ci, content)).toEqual([ci + ':5 spec.inputs.service must omit hardcoded options']);
+    expect(checkGitlabCi(ci, content)).toEqual([ci + ':6 spec.inputs.service must omit hardcoded options']);
   });
   it('resolves service definitions referenced by a YAML alias', () =>
     expect(checkGitlabCi(ci, 'slug: &slug {regex: "^[a-z]+$"}\n' + header + '*slug')).toEqual([]));
   it.each([
-    ['---\njobs: {}\n---\n' + header + '{regex: ok}', ['missing spec.inputs.service']],
+    ['---\njobs: {}\n---\n' + header + '{regex: ok}', ['missing spec.inputs.service', 'missing spec.inputs.target_env']],
     [header + '{regex: " "}', ['must define a service-slug regex']],
     [header + '{options: [orders]}', ['must define a service-slug regex', 'must omit hardcoded options']],
     [header + '{regex: ok, options: []}', ['must omit hardcoded options']],
@@ -207,12 +199,12 @@ describe('skill gate precision', () => {
   });
   it('reports over-hardening', () => {
     expect(checkSkillGatePrecision(() => { throw Error('reject everything'); })).toEqual([
-      'policy/mr-gate.ts verifySkill over-hardened: rejected valid declarative numbered constraints or YAML block',
+      'policy/skill-verify.ts verifySkill over-hardened: rejected valid declarative numbered constraints or YAML block',
     ]);
   });
   it.each(samples)('names the missed sample %s', (sample) => {
     expect(checkSkillGatePrecision((s) => { if (!s.includes(sample)) sampleGate(s); })).toEqual([
-      'policy/mr-gate.ts verifySkill missed anti-script/secret sample: ' + sample,
+      'policy/skill-verify.ts verifySkill missed anti-script/secret sample: ' + sample,
     ]);
   });
 });

@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { requireSop } from '../../constitution/verify-sop-dag.js';
+import { requireSop, stageTier } from '../../constitution/verify-sop-dag.js';
 import {
   createReleaseManifest,
   loadPolicy,
@@ -9,6 +9,7 @@ import {
   type ReleaseFacts,
 } from '../release.js';
 import { runDeployment, ReconcileLedger, externalKey, type Transport } from '../reconcile.js';
+import { detectIrreversibleDdl } from '../gitlab-facts.js';
 import { verifyTrack, verifySkill } from '../mr-gate.js';
 
 const sop = requireSop('sop/services/orders.sop.yml'),
@@ -89,13 +90,13 @@ describe('protected authorization', () => {
   it('binds the strictest approval and staging TTL along the production dependency chain', () => {
     const candidate = structuredClone(sop);
     const gate = candidate.stages.find((stage) => stage.uses === 'block/human_approval_gate')!;
-    const stage = candidate.stages.find((stage) => stage.env === 'staging')!;
+    const stage = candidate.stages.find((stage) => stageTier(stage) === 'pre_prod')!;
     candidate.stages.push(
       { ...stage, id: 'fresh_smoke', needs: [stage.id], with: { ...stage.with, evidence_ttl: '1h' } },
       { ...gate, id: 'second_review', needs: [gate.id], with: { ...gate.with, min_approvals: 2 } },
     );
     candidate.stages.find((stage) => stage.id === 'scan')!.needs = ['fresh_smoke'];
-    candidate.stages.find((stage) => stage.env === 'prod')!.needs = ['second_review'];
+    candidate.stages.find((stage) => stageTier(stage) === 'prod')!.needs = ['second_review'];
     const manifest = createReleaseManifest(candidate, policy, req, facts, now);
     expect(manifest.min_approvals).toBe(2);
     expect(Date.parse(manifest.evidence_expires_at)).toBe(now.getTime() + 3_600_000);
@@ -103,6 +104,36 @@ describe('protected authorization', () => {
     expect(() =>
       verifyRelease(candidate, policy, manifest, hash, facts, [{ ...approval, manifest_sha256: hash }], now),
     ).toThrow('approval_required');
+  });
+  it.each([
+    [[5, 30, 100], [5, 25, 100]],
+    [[1, 10, 50, 100], [1, 5, 10, 25, 50, 100]],
+  ])('only tightens rollout, roles, approvals, bake and thresholds from %j', (steps, expected) => {
+    const candidate = structuredClone(sop);
+    const gate = candidate.stages.find((s) => s.id === 'prod_gate')!;
+    gate.with.min_approvals = 4;
+    const canary = candidate.stages.find((s) => stageTier(s) === 'prod')!;
+    canary.with = { steps, bake_minutes: 45, auto_rollback_on: { error_rate_gt: 0.001, p99_ms_gt: 400 } };
+    const rule = candidate.risk_escalation[0];
+    rule.min_approvals = 3;
+    rule.override_bake_minutes = 20;
+    rule.override_auto_rollback_on = { error_rate_gt: 0.02, p99_ms_gt: 500 };
+    const create = () => createReleaseManifest(candidate, policy, req,
+      { ...facts, changed_paths: ['migrations/new.sql', 'apps/foo/src/billing/tax.ts'] }, now);
+    expect(create()).toMatchObject({
+      rollout: expected, min_approvals: 4, bake_minutes: 45,
+      required_roles: expect.arrayContaining(['prod_approver', 'dba', 'tech-lead']),
+      escalation_flags: expect.arrayContaining(['ddl', 'core', 'sop_path']),
+      auto_rollback_on: { error_rate_gt: 0.001, p99_ms_gt: 400 },
+    });
+    rule.min_approvals = 5;
+    rule.override_bake_minutes = 50;
+    rule.override_auto_rollback_on = { error_rate_gt: 0.0005, p99_ms_gt: 350 };
+    expect(create()).toMatchObject({ min_approvals: 5, bake_minutes: 50,
+      auto_rollback_on: { error_rate_gt: 0.0005, p99_ms_gt: 350 } });
+    const nested = createReleaseManifest(candidate, policy, req,
+      { ...facts, changed_paths: ['apps/foo/db/migrations/index.ts'] }, now);
+    expect(nested.escalation_flags).toContain('ddl');
   });
   it('escalates DDL mechanically and counts distinct live identities', () => {
     const f = { ...facts, changed_paths: ['migrations/new.sql'] },
@@ -171,7 +202,7 @@ describe('serialized JumpServer boundary', () => {
       await expect(t.run()).rejects.toThrow('connection lost');
       expect(t.ledger.entry(externalKey(m))).toMatchObject({
         status: 'PENDING_RECONCILE',
-        action: 'wave-20',
+        action: 'wave-' + m.rollout[0],
         receipt: null,
       });
       t.transport.lookup.mockResolvedValue('unknown');
@@ -186,7 +217,7 @@ describe('serialized JumpServer boundary', () => {
   });
   it('recovers a lost nonproduction receipt using the final wave and healthy deployed digest', async () => {
     const t = setup();
-    const dev = { ...m, target_env: 'dev' as const, rollout: [100] };
+    const dev = createReleaseManifest(sop, policy, { ...req, target_env: 'dev' }, facts, now);
     const run = () => runDeployment(dev, 'exec', t.ledger, t.transport, t.callbacks, t.time);
     try {
       t.transport.submit.mockRejectedValueOnce(Error('connection lost'));
@@ -221,7 +252,7 @@ describe('serialized JumpServer boundary', () => {
         .mockResolvedValueOnce({ ...snapshot, sha: base });
       expect(await t.run()).toBe('ROLLED_BACK');
       expect(t.transport.submit.mock.calls).toEqual([
-        [m, externalKey(m), 'wave-20'],
+        [m, externalKey(m), 'wave-' + m.rollout[0]],
         [m, externalKey(m), 'rollback'],
       ]);
       expect(t.callbacks.rollbackAlert).toHaveBeenCalledOnce();
@@ -234,7 +265,7 @@ describe('serialized JumpServer boundary', () => {
     try {
       expect(await t.run()).toBe('SUCCEEDED');
       expect(await t.run()).toBe('SUCCEEDED');
-      expect(t.transport.submit).toHaveBeenCalledTimes(2);
+      expect(t.transport.submit).toHaveBeenCalledTimes(m.rollout.length);
     } finally {
       t.ledger.close();
     }
@@ -270,5 +301,75 @@ describe('independent candidate gates', () => {
     '-----BEGIN PRIVATE KEY-----', '10.0.1.2', '192.168.1.2', '172.31.1.2',
   ])('rejects procedural or sensitive skill content %#', (body) => {
     expect(() => verifySkill(header + body)).toThrow('anti-script or secret check failed');
+  });
+});
+
+describe('Expand and Contract SQL', () => {
+  const path = 'db/migrations/002.sql';
+  it('includes SQL embedded in a migration script', () => {
+    expect(detectIrreversibleDdl([{ new_path: 'migrations/step.ts', diff: "+db.execute('DROP TABLE old')" }]))
+      .toEqual(['migrations/step.ts: DROP TABLE']);
+  });
+  it('keeps additive SQL high risk and ignores headers, comments, literals and removed statements', () => {
+    const diff = [
+      '+++ b/db/migrations/002.sql', '-DROP TABLE old;', '+-- DROP COLUMN test',
+      '+CREATE TABLE example (id INTEGER);', '+ALTER TABLE example ADD COLUMN status TEXT NULL;',
+      '+CREATE INDEX CONCURRENTLY ix ON example(id);', '+/* DROP TABLE foo;', '+TRUNCATE bar; */',
+      "+INSERT INTO logs VALUES ('DROP TABLE');", '+SELECT 1;',
+    ].join('\n');
+    expect(detectIrreversibleDdl([{ new_path: path, diff }, { new_path: 'docs/note.md', diff: '+DROP TABLE x' }])).toEqual([]);
+    const manifest = createReleaseManifest(sop, policy, req, { ...facts, changed_paths: [path] }, now);
+    expect(manifest.escalation_flags).toContain('ddl');
+    expect(manifest.required_roles).toEqual(expect.arrayContaining(['dba', 'tech-lead']));
+    expect(manifest.min_approvals).toBeGreaterThanOrEqual(2);
+    expect(manifest.rollout).toEqual([5, 25, 100]);
+  });
+  it('keeps constraint, index and column attribute changes eligible for DDL review', () => {
+    const changes = [
+      'DROP CONSTRAINT fk_a', 'DROP INDEX idx_a', 'DROP KEY k_a', 'DROP PRIMARY KEY', 'DROP FOREIGN KEY fk_a',
+      'DROP UNIQUE u', 'DROP CHECK valid', 'ALTER COLUMN c DROP DEFAULT', 'ALTER COLUMN c DROP NOT NULL',
+      'ALTER COLUMN c DROP EXPRESSION', 'ALTER COLUMN c DROP IDENTITY', 'RENAME CONSTRAINT a TO b',
+      'RENAME INDEX a TO b',
+    ];
+    const diff = changes.map((change) => '+ALTER TABLE t ' + change + ';').join('\n');
+    const irreversible_ddl = detectIrreversibleDdl([{ new_path: path, diff }]);
+    expect(irreversible_ddl).toEqual([]);
+    const live = createReleaseManifest(sop, policy, req, { ...facts, changed_paths: [path], irreversible_ddl }, now);
+    expect(live.risk_tier).toBe('high');
+    expect(live.escalation_flags).toContain('ddl');
+  });
+  it.each([
+    ['DROP TABLE records;', 'DROP TABLE'], ['ALTER TABLE t\n  DROP COLUMN c;', 'DROP COLUMN'],
+    ['ALTER TABLE t DROP legacy_col', 'DROP COLUMN'],
+    ['ALTER TABLE t DROP IF EXISTS legacy_col', 'DROP COLUMN'],
+    ['ALTER TABLE t DROP "constraint"', 'DROP COLUMN'],
+    ['ALTER TABLE t RENAME legacy_col TO new_col', 'RENAME COLUMN'],
+    ['ALTER TABLE t RENAME `old name` TO `new name`', 'RENAME COLUMN'],
+    ['ALTER TABLE t MODIFY COLUMN col BIGINT', 'ALTER TYPE'],
+    ['ALTER TABLE t MODIFY col BIGINT', 'ALTER TYPE'],
+    ['ALTER TABLE t CHANGE old_col new_col BIGINT', 'ALTER TYPE'],
+    ['ALTER TABLE t CHANGE COLUMN `old-col` new_col BIGINT', 'ALTER TYPE'],
+    ['ALTER TABLE t ALTER COLUMN "order-id" TYPE BIGINT', 'ALTER TYPE'],
+    ['ALTER TABLE t ALTER COLUMN "order id" SET DATA TYPE TEXT', 'ALTER TYPE'],
+    ['ALTER TABLE t ALTER [order id] TYPE TEXT', 'ALTER TYPE'],
+    ['TRUNCATE [old orders]', 'TRUNCATE'],
+    ['TRUNCATE "orders";', 'TRUNCATE'], ['TRUNCATE TABLE t;', 'TRUNCATE'],
+    ['ALTER TABLE t ALTER COLUMN c SET DATA TYPE int;', 'ALTER TYPE'],
+    ['ALTER TABLE t ALTER c TYPE int;', 'ALTER TYPE'], ['ALTER TABLE t RENAME COLUMN c TO d;', 'RENAME COLUMN'],
+    ['RENAME TABLE x TO y;', 'RENAME TABLE'], ['ALTER TABLE t RENAME TO old;', 'RENAME TABLE'],
+    ['drop /* reason */\ntable old;', 'DROP TABLE'],
+  ])('blocks production for %s and allows non-production verification', (sql, kind) => {
+    const diff = '+' + sql.replaceAll('\n', '\n+');
+    const irreversible_ddl = detectIrreversibleDdl([
+      { old_path: path, new_path: 'other/script', diff }, { new_path: 'db2/other.sql', diff },
+    ], ['db']);
+    expect(irreversible_ddl).toEqual([path + ': ' + kind]);
+    const unsafe = { ...facts, irreversible_ddl, changed_paths: [path] };
+    expect(() => createReleaseManifest(sop, policy, req, unsafe, now)).toThrow('irreversible_ddl_blocked');
+    expect(() => verifyRelease(sop, policy, m, hash, unsafe, [approval], now)).toThrow('irreversible_ddl_blocked');
+    for (const target_env of ['dev', 'staging']) {
+      const review = createReleaseManifest(sop, policy, { ...req, target_env }, unsafe, now);
+      expect(review.escalation_flags).toContain('ddl');
+    }
   });
 });

@@ -72,6 +72,13 @@
   disabled: true
 
 # 6. 接管只读团队技能与受控交付 MCP 服务
+- id: agent-instructions
+  config:
+    maxBytes: 65536
+    projectRootMarkers: []
+    instructionFileCandidates:
+      - AGENTS.md
+    localInstructionFileCandidates: []
 - id: skill-filesystem
   config:
     includeDefaultRoots: false

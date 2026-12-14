@@ -9,9 +9,11 @@ export class Fixture {
   notes = new Map<number, Note[]>();
   closedIssues = new Set<number>();
   closesIssues: number[] = [];
+  bridges = new Map<number, { downstream_pipeline: { id: number; project_id: number } }[]>();
   labels = new Map<number, string[]>();
   denied = new Set<string>();
   requests: string[] = [];
+  reads = new Map<string, unknown>();
   proposals: {
     sha: string;
     iid: number;
@@ -34,6 +36,7 @@ export class Fixture {
     const json = (val: unknown, status = 200) =>
       Response.json(val, { status, headers: { 'x-next-page': '' } });
     this.requests.push(method + ' ' + path);
+    if (method === 'GET' && this.reads.has(path)) return json(this.reads.get(path));
     const match = (p: RegExp) => p.exec(path);
     let m;
     if (path === '/user') return json({ id: 98 });
@@ -47,7 +50,7 @@ export class Fixture {
       return json(this.closesIssues.length ? [{ iid: 1, project_id: 1 }] : []);
     if (path.endsWith('/closes_issues'))
       return json(this.closesIssues.map((iid) => ({ iid, project_id: 1 })));
-    if (path.endsWith('/bridges')) return json([]);
+    if ((m = match(/\/pipelines\/(\d+)\/bridges$/))) return json(this.bridges.get(+m[1]) ?? []);
     if (path.endsWith('/pipelines/12')) return json({ id: 12, sha });
     if ((m = match(/^\/users\/(\d+)$/)))
       return json({
@@ -89,7 +92,7 @@ export class Fixture {
             return json({}, 403);
           candidate.state = 'closed';
         }
-        return json(candidate);
+        return json({ ...candidate, project_id: Number(path.split('/')[2]) });
       }
       return json({
         iid: +m[1],
@@ -124,7 +127,7 @@ export class Fixture {
     }
     const file = this.files.get(u.searchParams.get('ref') ?? '');
     if (path.endsWith('/pipelines')) return json([{ id: 12, sha, ref: 'main', source: 'push' }]);
-    if (path.endsWith('/pipelines/100/jobs')) {
+    if (path.endsWith('/pipelines/100/jobs') || path.endsWith('/pipelines/101/jobs')) {
       const statuses = ['success', 'failed', 'manual', 'canceled', 'manual', 'failed', 'failed'];
       return json(statuses.map((status, id) => ({
         id: 50 + id, status, name: 'verify-' + id, stage: 'verify', failure_reason: 'script_failure',
@@ -177,12 +180,15 @@ export class Fixture {
       return json([...this.deployments.entries()]
         .filter(([name]) => !u.searchParams.has('environment') || u.searchParams.get('environment') === name)
         .map(([name, sha]) => ({ id: 1, sha, ref: 'main', environment: { name }, status: 'success' })));
-    if (path.endsWith('/trigger/pipeline') && method === 'POST') {
-      if (data.token !== 'trigger-fixture') return json({}, 403);
+    if (path.endsWith('/pipeline') && method === 'POST') {
+      if (new Headers(init?.headers).get('private-token') !== 'pipeline-fixture')
+        return json({ message: '403 Forbidden' }, 403);
+      if (data.variables !== undefined)
+        return json({ message: { base: ['Insufficient permissions to set pipeline variables'] } }, 400);
       const id = 100 + this.pipelines.length;
       const p = { id, web_url: url + '/-/pipelines/' + id, ref: data.ref, inputs: data.inputs };
       this.pipelines.push(p);
-      return json(p);
+      return json(p, 201);
     }
     if ((m = match(/\/repository\/files\/(.+)$/))) {
       const ref = u.searchParams.get('ref')!;
@@ -222,7 +228,7 @@ export class Fixture {
     'mr-fixture',
     this.transport,
     'read-fixture',
-    'trigger-fixture',
+    'pipeline-fixture',
   );
   note(iid: number, id: number, body: string) {
     const note = { id: this.next++, author: { id }, body, system: false };

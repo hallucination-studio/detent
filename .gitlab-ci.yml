@@ -5,9 +5,9 @@ spec:
     issue_iid: {type: number, default: 0}
     proposal_note_id: {type: number, default: 0}
     manifest_sha256: {type: string, regex: '^([0-9a-f]{64})?$', default: ''}
-    service: {type: string, regex: '^[a-z][a-z0-9_-]{0,62}$', default: orders}
-    target_env: {type: string, options: [dev, staging, prod], default: dev}
-    mr_iid: {type: string, default: '0'}
+    service: {type: string, regex: '^([a-z][a-z0-9_-]{0,62})?$', default: ''}
+    target_env: {type: string, regex: '^([a-z][a-z0-9_-]{0,62})?$', default: ''}
+    mr_iid: {type: number, default: 0}
     head_sha: {type: string, default: ''}
 ---
 workflow:
@@ -20,7 +20,7 @@ stages: [check, delivery]
 variables:
   DETENT_PURPOSE: '$[[ inputs.purpose ]]'
   TARGET_ENV: '$[[ inputs.target_env ]]'
-  DETENT_SOP_PATH: 'sop/services/$[[ inputs.service ]].sop.yml'
+  DETENT_SERVICE: '$[[ inputs.service ]]'
   DETENT_INPUT: '{"projectId":$[[ inputs.project_id ]],"issueIid":$[[ inputs.issue_iid ]],"proposalNoteId":$[[ inputs.proposal_note_id ]],"manifest_sha256":"$[[ inputs.manifest_sha256 ]]"}'
   DETENT_MR_IID: '$[[ inputs.mr_iid ]]'
   DETENT_HEAD_SHA: '$[[ inputs.head_sha ]]'
@@ -28,14 +28,15 @@ variables:
 .protected:
   image: node:26.15.0
   tags: [detent-protected]
-  before_script: [npm ci --ignore-scripts --no-audit --no-fund]
+  before_script: [node scripts/ensure-deps.ts]
 
 protected-mr-gate:
   extends: .protected
   stage: check
+  resource_group: 'detent-mr-gate-$[[ inputs.mr_iid ]]'
   variables: {GIT_DEPTH: "0"}
   rules:
-    - if: '($CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "pipeline") && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($DETENT_PURPOSE == "skills" || $DETENT_PURPOSE == "sop")'
+    - if: '($CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "pipeline") && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($DETENT_PURPOSE == "skills" || $DETENT_PURPOSE == "sop")'
   script: [node --import tsx policy/mr-gate.ts]
 
 compile-delivery:
@@ -44,7 +45,7 @@ compile-delivery:
   rules: &delivery_rules
     - if: '$DETENT_PURPOSE == "delivery" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "web")'
   script:
-    - node --import tsx policy/compile-sop.ts "$DETENT_SOP_PATH" > detent-child.yml
+    - node --import tsx policy/compile-sop.ts > detent-child.yml
   artifacts: {paths: [detent-child.yml], expire_in: 1 day}
 
 protected-delivery:
@@ -57,6 +58,7 @@ protected-delivery:
     forward: {pipeline_variables: false, yaml_variables: false}
 verify-default:
   extends: .protected
+  before_script: [npm ci --ignore-scripts --no-audit --no-fund]
   stage: check
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
@@ -73,5 +75,5 @@ publish-readonly-rules:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
-    - npm ci --ignore-scripts --no-audit --no-fund
+    - node scripts/ensure-deps.ts
     - node --import tsx policy/publish-rules.ts

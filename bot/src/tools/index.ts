@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { parseDocument } from 'yaml';
+import { isMap, parseDocument } from 'yaml';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { requireSop, verifySop } from '../../../constitution/verify-sop-dag.js';
 import { renderSopMermaidDiff, runShadowReplay } from '../../../policy/compile-sop.js';
@@ -10,15 +10,22 @@ import {
   createReleaseManifest,
   loadPolicy,
   manifestSha256,
+  prodTargetForService,
+  requireServiceBinding,
+  resolveEffectiveSop,
+  servicesForProject,
+  sopTargetService,
   releaseRequest,
   type Manifest,
 } from '../../../policy/release.js';
-import { readBaselineSha, readReleaseFacts } from '../../../policy/gitlab-facts.js';
+import { readBaselines, readDependencyReceipts, readReleaseFacts } from '../../../policy/gitlab-facts.js';
+import { evaluateShadowExperiments, type ShadowExperimentResult } from '../../../policy/shadow.js';
+import { evaluateSkillProposal, MAX_SKILL_BYTES, sensitiveSkillContent, SKILL_PATH_PATTERN } from '../../../policy/skill-verify.js';
 import type { Binding } from '../auth.js';
-import { ContextReader, contextInput, type FactsReader } from '../context.js';
+import { ContextReader, contextInput, readSkillSource, type FactsReader } from '../context.js';
 import { GitLab, sha256 } from '../gitlab.js';
-import { Lessons, lessonInput, searchInput } from '../lessons.js';
-import { plain, redact, releaseCard, sopCard } from '../issue-ux.js';
+import { isSkillProposalTurn, Lessons, lessonInput, searchInput } from '../lessons.js';
+import { plain, redact, releaseCard, skillProposalCard, sopCard } from '../issue-ux.js';
 
 const release = releaseRequest
   .omit({ projectId: true, issueIid: true, speakerId: true })
@@ -26,7 +33,8 @@ const release = releaseRequest
   .extend({
     analysis_summary: z.string().min(1).max(5000),
     image_digest: releaseRequest.shape.image_digest.optional(),
-    checks: z.array(z.string()).max(20).optional(),
+    checks: z.array(z.string()).max(20).optional()
+      .describe('Optional fixed check names declared by target policy; omitted values are auto-filled by the server.'),
     rollback_plan: z.string().min(1).max(2000),
     pre_env_evidence: z.array(z.url()).max(10).optional(),
     cited_lesson_ids: z.array(z.string()).max(10).default([]),
@@ -36,8 +44,25 @@ const sopChange = z.object({
   yaml_content: z.string().min(1).max(64000),
   rationale: z.string().min(1).max(4000),
   rollout_mode: z.enum(['scoped', 'shadow', 'default']),
-  cited_evidence_urls: z.array(z.url()).max(10).default([]),
+  dry_run: z.boolean().default(false)
+    .describe('Optional pure validation mode. Verifies L0 constitution and shadow replay without creating an MR or posting to the Issue.'),
+  cited_evidence_urls: z.array(z.url()).max(10).default([])
+    .describe('Optional GitLab evidence from this project (pipeline, completed job, commit, current-issue bot or verification comment) or a completed Detent job.'),
 });
+const skillChange = z.object({
+  target_path: z.string().regex(SKILL_PATH_PATTERN),
+  base_content_sha256: z.string().regex(/^[a-f0-9]{64}$/).nullable()
+    .describe('Published skill content SHA-256, or null for a new file.'),
+  content: z.string().min(1).refine((s) => Buffer.byteLength(s, 'utf8') <= MAX_SKILL_BYTES,
+    'skill content exceeds 32768 bytes'),
+  title: z.string().trim().min(1).max(120),
+  rationale: z.string().trim().min(1).max(4000),
+  cited_lesson_ids: z.array(z.string().trim().min(1).max(120)).max(10).default([]),
+  cited_evidence_urls: z.array(z.url()).max(10).default([]),
+  dry_run: z.boolean().default(false).describe('Read-only validation with contract coverage and line diff.'),
+}).refine((input) => input.cited_lesson_ids.length + input.cited_evidence_urls.length >= 1,
+  'at least one cited lesson or evidence URL is required');
+
 type ActiveCard = {
   project: number;
   issue: number;
@@ -55,6 +80,7 @@ const names = [
   'propose_release',
   'record_lesson',
   'propose_sop_change',
+  'propose_skill_change',
 ] as const;
 type Name = (typeof names)[number];
 export type ToolAudit = Pick<Binding, 'projectId' | 'issueIid' | 'speakerId' | 'eventKind'> & { tool: Name };
@@ -68,10 +94,10 @@ export class DeliveryTools {
     readonly gl: GitLab,
     private root: string,
     private repo: number,
-    private facts: FactsReader = (r) => readReleaseFacts(gl, r),
+    private facts: FactsReader = (r) => readReleaseFacts(gl, r, false, { policy: loadPolicy(root), ciProjectId: repo }),
   ) {
-    this.lessons = new Lessons(db, gl, repo);
-    this.context = new ContextReader(gl, root);
+    this.lessons = new Lessons(db, gl, repo, root);
+    this.context = new ContextReader(gl, root, (key) => this.active(key), repo);
     db.exec(`CREATE TABLE IF NOT EXISTS proposals(project INTEGER,issue INTEGER,hash TEXT,manifest TEXT NOT NULL,body TEXT NOT NULL,
       note INTEGER NOT NULL DEFAULT 0,state TEXT NOT NULL,pipeline INTEGER, PRIMARY KEY(project,issue,hash));
       CREATE UNIQUE INDEX IF NOT EXISTS one_active ON proposals(project,issue) WHERE state='active';`);
@@ -96,7 +122,7 @@ export class DeliveryTools {
     this.db
       .prepare('UPDATE proposals SET state=? WHERE project=? AND issue=? AND hash=?')
       .run(state, key.projectId, key.issueIid, card.hash);
-    if (state !== 'superseded') await this.gl.state(key, 'bot::blocked');
+    if (state !== 'superseded') await this.gl.state(key, 'bot::blocked', { preserveDoneOnly: true });
   }
   async settle(key: Key, execution: string, status: string) {
     const card = this.active(key);
@@ -122,32 +148,55 @@ export class DeliveryTools {
     if (Date.parse(m.evidence_expires_at) <= Date.now()) return this.invalidate(key, card, 'expired');
     if (checkBase) {
       const project = await this.gl.project(key.projectId);
+      const policy = loadPolicy(this.root);
       let baseline;
       try {
-        baseline = await readBaselineSha(
+        const { contract } = requireServiceBinding(policy, {
+          projectId: key.projectId, pathWithNamespace: project.path_with_namespace,
+        }, m.service);
+        const target = contract.targets[m.target_env];
+        if (!target?.tier || (m.target_tier && m.target_tier !== target.tier))
+          return this.invalidate(key, card, 'drifted');
+        if (m.dependency_receipts?.length || target.dependencies?.length) {
+          const live = await readDependencyReceipts(this.gl, policy, this.repo, target.dependencies ?? []);
+          if (manifestSha256(live) !== manifestSha256(m.dependency_receipts ?? []))
+            return this.invalidate(key, card, 'drifted');
+        }
+        baseline = await readBaselines(
           this.gl, key.projectId, project.default_branch, m.service, m.target_env, m.git_sha,
+          { targetTier: target.tier, prodTargetEnv: prodTargetForService(contract) },
         );
       } catch (error) {
-        if (error instanceof Error && error.message === 'unverified_baseline')
+        if (error instanceof Error &&
+          ['service_project_denied', 'unknown_service', 'unverified_baseline',
+            'dependency_unmet', 'dependency_drifted'].includes(error.message))
           return this.invalidate(key, card, 'drifted');
         throw error;
       }
-      if (baseline !== m.expected_prod_base_sha) return this.invalidate(key, card, 'drifted');
+      if (baseline.expected_prod_base_sha !== m.expected_prod_base_sha ||
+        baseline.target_baseline_sha !== (m.target_baseline_sha ?? m.expected_prod_base_sha))
+        return this.invalidate(key, card, 'drifted');
     }
   }
   async refreshAll(project?: number) {
-    const cards = this.db.prepare("SELECT project,issue FROM proposals WHERE state='active'").all();
+    const cards = this.db.prepare(`SELECT project,issue,json_array_length(manifest,'$.dependency_receipts') AS deps
+      FROM proposals WHERE state='active'`).all();
     for (const row of cards) {
-      if (project && row.project !== project) continue;
+      if (project && row.project !== project && !row.deps) continue;
       const k = { projectId: Number(row.project), issueIid: Number(row.issue) };
       await this.serial(k, () => this.refresh(k, !!project));
     }
   }
   async propose(actor: Binding, input: z.input<typeof release>) {
     const p = release.parse(input);
+    const policy = loadPolicy(this.root);
+    const project = await this.gl.project(actor.projectId);
+    requireServiceBinding(policy, {
+      projectId: actor.projectId, pathWithNamespace: project.path_with_namespace,
+    }, p.service);
     const issue = await this.gl.issue(actor);
     const linkedMrs = new Set<string>();
-    const prefix = p.linked_issues.length ? (await this.gl.project(actor.projectId)).web_url + '/-/issues/' : '';
+    const prefix = p.linked_issues.length ? project.web_url + '/-/issues/' : '';
     for (const ref of p.linked_issues) {
       const short = /^#([1-9]\d*)$/.exec(ref);
       const iid = short ? Number(short[1]) : ref.startsWith(prefix) ? Number(ref.slice(prefix.length)) : 0;
@@ -190,18 +239,38 @@ export class DeliveryTools {
     };
     const facts = await this.facts(request);
     const req = releaseRequest.parse({ ...request, image_digest: p.image_digest ?? facts.build.digest });
+    const now = new Date();
     const manifest = createReleaseManifest(
-      requireSop('sop/services/' + p.service + '.sop.yml', { root: this.root }),
-      loadPolicy(this.root),
+      resolveEffectiveSop(this.root, p.service, policy).sop,
+      policy,
       req,
       facts,
+      now,
     );
-    if (p.checks?.some((check) => !manifest.checks.includes(check))) throw Error('unverified release check');
-    if (p.pre_env_evidence?.some((url) => url !== facts.staging?.url && url !== facts.build.url))
-      throw Error('unverified staging evidence');
     const hash = manifestSha256(manifest);
+    let shadow: ShadowExperimentResult[] = [];
+    try {
+      shadow = evaluateShadowExperiments(this.root, p.service, manifest, policy, req, facts, now);
+    } catch {
+      // Optional experiment discovery cannot veto a live proposal.
+    }
+    if (p.checks?.some((check) => !manifest.checks.includes(check))) throw Error('unverified release check');
+    const evidenceUrls = new Set([
+      facts.build.url, facts.staging?.url, ...Object.values(facts.pre_env_evidence ?? {}).map((e) => e.url),
+    ].filter(Boolean));
+    const badUrl = p.pre_env_evidence?.find((url) => !evidenceUrls.has(url));
+    if (badUrl) {
+      const accepted = [...evidenceUrls].join(', ');
+      throw Error(`unverified staging evidence: ${badUrl} does not match candidate ${p.git_sha} evidence (${accepted})`);
+    }
     const citations = await Promise.all(p.cited_lesson_ids.map((id) => this.lessons.citation(actor, id)));
     const hint = `在本单评论 \`approve ${hash}\` 确认此版本。生产作业还需受保护环境授权。`;
+    const old = this.active(actor);
+    if (old && old.hash !== hash) await this.invalidate(actor, old, 'superseded');
+    const stored = this.db
+      .prepare('SELECT * FROM proposals WHERE project=? AND issue=? AND hash=?')
+      .get(actor.projectId, actor.issueIid, hash) as ActiveCard | undefined;
+    if (stored && stored.state !== 'active') throw Error('proposal ' + stored.state);
     const body = releaseCard(
       manifest,
       hash,
@@ -210,21 +279,17 @@ export class DeliveryTools {
       issue.web_url,
       citations,
       [...linkedMrs],
+      shadow,
+      stored?.body,
     );
-    const old = this.active(actor);
-    if (old && old.hash !== hash) await this.invalidate(actor, old, 'superseded');
-    const stored = this.db
-      .prepare('SELECT * FROM proposals WHERE project=? AND issue=? AND hash=?')
-      .get(actor.projectId, actor.issueIid, hash) as ActiveCard | undefined;
-    if (stored && stored.state !== 'active') throw Error('proposal ' + stored.state);
     if (!stored)
       this.db
         .prepare("INSERT INTO proposals(project,issue,hash,manifest,body,state) VALUES(?,?,?,?,?,'active')")
         .run(actor.projectId, actor.issueIid, hash, JSON.stringify(manifest), body);
-    const note = await this.gl.putNote(actor, 'release:' + hash, stored?.body ?? body);
+    const note = await this.gl.putNote(actor, 'release:' + hash, body);
     this.db
-      .prepare('UPDATE proposals SET note=? WHERE project=? AND issue=? AND hash=?')
-      .run(note, actor.projectId, actor.issueIid, hash);
+      .prepare('UPDATE proposals SET note=?,body=? WHERE project=? AND issue=? AND hash=?')
+      .run(note, body, actor.projectId, actor.issueIid, hash);
     await this.gl.state(actor, 'bot::waiting-approval');
     return {
       manifest_sha256: hash,
@@ -241,22 +306,29 @@ export class DeliveryTools {
   async approve(actor: Binding, hash: string) {
     return this.serial(actor, async () => {
       if (!(await this.gl.actorPermitted(actor, true))) throw Error('access_denied');
-      await this.refresh(actor);
       const card = this.active(actor);
       if (!card || card.hash !== hash || !card.note) throw Error('inactive proposal');
       const manifest: Manifest = JSON.parse(card.manifest);
+      const policy = loadPolicy(this.root);
+      const source = await this.gl.project(actor.projectId);
+      requireServiceBinding(policy, {
+        projectId: actor.projectId, pathWithNamespace: source.path_with_namespace,
+      }, manifest.service);
+      // Refresh may write to the Issue, so authorize the service first.
+      await this.refresh(actor);
+      if (this.active(actor)?.hash !== hash) throw Error('inactive proposal');
       if (
-        manifest.target_env === 'prod' &&
+        (manifest.target_tier ? manifest.target_tier === 'prod' : manifest.target_env === 'prod') &&
         (manifest.speakerId === actor.speakerId ||
           !manifest.required_roles.some((r) =>
-            loadPolicy(this.root).approvers.roles[r]?.includes(actor.speakerUsername),
+            policy.approvers.roles[r]?.includes(actor.speakerUsername),
           ))
       )
         throw Error('ineligible approver');
       if (card.pipeline === -1) {
         const name = 'detent-delivery-' + actor.projectId + '-' + actor.issueIid + '-' + hash;
         const candidates = await this.gl.list<{ id: number; ref: string }>(
-          '/projects/' + this.repo + '/pipelines?source=trigger&name=' + encodeURIComponent(name),
+          '/projects/' + this.repo + '/pipelines?source=api&name=' + encodeURIComponent(name),
         );
         if (
           candidates.length !== 1 ||
@@ -297,29 +369,55 @@ export class DeliveryTools {
   }
   private async change(actor: Binding, input: z.infer<typeof sopChange>) {
     if (actor.speakerId <= 0 || actor.eventKind !== 'issue_comment') throw Error('human turn required');
-    const issue = await this.gl.issue(actor);
-    const key = 'sop:' + sha256(input.target_sop_path + '\n' + input.yaml_content);
-    const after = verifySop(input.target_sop_path, { root: this.root, content: input.yaml_content });
-    if (!after.ok) {
-      await this.gl.putNote(
-        actor,
-        key,
-        `### SOP 提案已阻断\n\n${plain(after.message)}\n\n缺失积木 · ${after.missing_blocks.join(', ') || '无'}\n\n可保留生产审批，调整冻结窗或灰度参数。平台积木缺口须由维护者补齐。`,
-      );
-      await this.gl.state(actor, 'bot::blocked');
-      return { status: 'rejected', ...after };
-    }
     const doc = parseDocument(input.yaml_content);
-    if (doc.has('mode') && doc.get('mode') !== input.rollout_mode) throw Error('rollout mode mismatch');
-    if (input.rollout_mode !== 'default') {
-      doc.set('mode', input.rollout_mode);
+    let content = input.yaml_content;
+    if (!doc.errors.length && !doc.warnings.length && isMap(doc.contents)) {
+      if (doc.has('mode') && doc.get('mode') !== input.rollout_mode) throw Error('rollout mode mismatch');
+      if (input.rollout_mode !== 'default') doc.set('mode', input.rollout_mode);
       if (input.rollout_mode === 'scoped' && !doc.has('scope')) {
-        if (!after.sop.service) throw Error('scoped rollout requires a named service');
-        doc.set('scope', [after.sop.service]);
+        const service = doc.get('service') ??
+          /^sop\/services\/([a-z][a-z0-9_-]*)\.sop\.yml$/.exec(input.target_sop_path)?.[1];
+        if (typeof service !== 'string' || !service) throw Error('scoped rollout requires a named service');
+        doc.set('scope', [service]);
       }
+      // Preserve unresolved aliases for verifySop to reject with a structured violation.
+      content = doc.toString({ verifyAliasOrder: false });
     }
-    const content = doc.toString();
+    const key = 'sop:' + sha256(input.target_sop_path + '\n' + content);
+    const after = verifySop(input.target_sop_path, { root: this.root, content });
+    if (!after.ok) return { status: 'rejected' as const, ...after };
     const proposed = requireSop(input.target_sop_path, { root: this.root, content });
+    const policy = loadPolicy(this.root);
+    const project = await this.gl.project(actor.projectId);
+    const projectRef = { projectId: actor.projectId, pathWithNamespace: project.path_with_namespace };
+    if (!servicesForProject(policy, projectRef).length) throw Error('service_project_denied');
+    const service = sopTargetService(input.target_sop_path, proposed);
+    const targets = new Set([service, proposed.service, ...(proposed.scope ?? [])].filter((s): s is string => !!s));
+    for (const target of targets) requireServiceBinding(policy, projectRef, target);
+    const replayService = service ?? proposed.scope?.[0];
+    const replay = runShadowReplay(proposed, undefined, this.root, { service: replayService });
+    const effective_rollout = {
+      mode: proposed.mode ?? 'default',
+      scope: proposed.scope ?? (proposed.service ? [proposed.service] : []),
+    };
+    const preflight = {
+      l0_ok: true,
+      shadow_replay: {
+        passed: replay.results.filter((r) => r.pass).length,
+        total: replay.results.length,
+        all_passed: replay.passed,
+        boundary_checks: replay.boundary_checks,
+      },
+    };
+    if (!replay.passed) {
+      if (input.dry_run)
+        return { status: 'rejected' as const, reason: 'shadow_replay_failed' as const, effective_rollout, preflight };
+      throw Error('shadow replay failed');
+    }
+    for (const url of input.cited_evidence_urls) await this.gl.evidence(actor, url, undefined, this.repo);
+    if (input.dry_run) return { status: 'validated' as const, effective_rollout, preflight };
+
+    const issue = await this.gl.issue(actor);
     let before;
     try {
       before = requireSop(input.target_sop_path, { root: this.root });
@@ -327,9 +425,6 @@ export class DeliveryTools {
       if (existsSync(resolve(this.root, input.target_sop_path))) throw error;
       before = { ...proposed, stages: [] };
     }
-    const replay = runShadowReplay(proposed, undefined, this.root);
-    if (!replay.passed) throw Error('shadow replay failed');
-    for (const url of input.cited_evidence_urls) await this.gl.evidence(actor, url);
     const mr = await this.gl.candidate(
       this.repo,
       issue.web_url,
@@ -341,12 +436,17 @@ export class DeliveryTools {
     let pipelineUrl: string | undefined;
     if (mr.state === 'opened') {
       const project = await this.gl.project(this.repo);
-      const pipeline = await this.gl.launchPipeline(this.repo, project.default_branch, {
-        purpose: 'sop',
-        mr_iid: String(mr.iid),
-        head_sha: mr.sha,
-      });
-      pipelineUrl = pipeline.web_url;
+      try {
+        const pipeline = await this.gl.ensureCandidateGate(this.repo, project.default_branch, {
+          purpose: 'sop',
+          mr_iid: mr.iid,
+          head_sha: mr.sha,
+        });
+        pipelineUrl = pipeline.web_url;
+      } catch (error) {
+        const reason = redact(error instanceof Error ? error.message : 'unknown');
+        throw Error(`candidate MR ${mr.url} created, but launching protected gate pipeline failed: ${reason}`);
+      }
     }
     const note = await this.gl.putNote(
       actor,
@@ -354,8 +454,8 @@ export class DeliveryTools {
       sopCard(
         input.rationale + ' · ' + input.target_sop_path,
         renderSopMermaidDiff(before, proposed),
-        replay.results.filter((r) => r.pass).length + '/' + replay.results.length,
-        input.rollout_mode,
+        replay,
+        effective_rollout.mode,
         mr.url,
       ),
     );
@@ -365,33 +465,78 @@ export class DeliveryTools {
       sop_mr_url: mr.url,
       pipeline_url: pipelineUrl,
       issue_comment_url: issue.web_url + '#note_' + note,
+      effective_rollout,
+      preflight,
     };
   }
-  async call(actor: Binding, name: Name, args: unknown) {
-    const write = name === 'propose_release' || name === 'propose_sop_change';
-    if (!(await this.gl.actorPermitted(actor, write))) throw Error('access_denied');
+  private async proposeSkill(actor: Binding, input: z.infer<typeof skillChange>) {
+    if (!isSkillProposalTurn(actor)) throw Error('human or verification turn required');
+    await this.lessons.requireSkillProject(actor);
+    if (actor.speakerId === 0) {
+      const attested = this.lessons.verificationEvidence(actor);
+      if (input.cited_evidence_urls.some((url) => !attested.includes(url)))
+        throw Error('evidence not attested for execution');
+    }
+    const citations = await Promise.all(input.cited_lesson_ids.map((id) => this.lessons.citation(actor, id)));
+    for (const url of input.cited_evidence_urls) await this.gl.evidence(actor, url, undefined, this.repo);
+
+    const { target_path, content, base_content_sha256 } = input;
+    const source = readSkillSource(this.root, target_path);
+    const actual = source?.content_sha256 ?? null;
+    if (base_content_sha256 !== actual)
+      return { status: 'base_changed' as const, target_path, expected_base_sha256: base_content_sha256, actual_base_sha256: actual };
+    const content_sha256 = sha256(content);
+    if (actual === content_sha256)
+      return { status: 'rejected' as const, reason: 'no_changes', message: 'proposed content matches current baseline' };
+    if ([content, input.title, input.rationale].some(sensitiveSkillContent))
+      return { status: 'rejected' as const, reason: 'anti_script_or_secret', message: 'anti-script or secret check failed' };
+
+    const preflight = evaluateSkillProposal(this.root, target_path, content, source?.content_utf8 ?? null);
+    if (!preflight.ok) return { status: 'rejected' as const, ...preflight };
+    const result = { target_path, content_sha256, contract_coverage: preflight.contract_coverage, preflight };
+    if (input.dry_run) return { status: 'validated' as const, base_content_sha256, ...result };
+
+    const issue = await this.gl.issue(actor);
+    const { mr, pipelineUrl } = await this.gl.skillCandidate(
+      this.repo, issue.web_url, target_path, content, input.title + '\n\n' + input.rationale,
+    );
+    const note = await this.gl.putNote(
+      actor, 'skill:' + sha256(target_path + '\n' + content), skillProposalCard(input, preflight, citations, mr.url),
+    );
+    await this.gl.state(actor, 'bot::waiting-approval');
+    return {
+      status: mr.existed ? 'already_exists' : 'mr_created',
+      skill_mr_url: mr.url, pipeline_url: pipelineUrl, issue_comment_url: issue.web_url + '#note_' + note,
+      ...result,
+    };
+  }
+
+  async call(actor: Binding, name: Name, args: unknown, options?: { readVerified?: boolean }) {
+    if (actor.eventKind === 'rules_published' && name !== 'read_issue_context' && name !== 'find_lessons')
+      throw Error('access_denied');
+    const write = name === 'propose_release' || name === 'propose_sop_change' ||
+      ((name === 'record_lesson' || name === 'propose_skill_change') && actor.speakerId > 0);
+    if ((write || !options?.readVerified) && !(await this.gl.actorPermitted(actor, write)))
+      throw Error('access_denied');
     return this.serial(actor, async () => {
       if (name === 'read_issue_context') return this.context.read(actor, contextInput.parse(args));
       if (name === 'find_lessons') return this.lessons.find(actor, searchInput.parse(args));
       if (name === 'propose_release') return this.propose(actor, release.parse(args));
       if (name === 'propose_sop_change') return this.change(actor, sopChange.parse(args));
-      const job = this.db
-        .prepare("SELECT payload FROM inbox WHERE issue_key=? AND event_id=? AND phase='running'")
-        .get(actor.projectId + ':' + actor.issueIid, actor.triggerEventId);
-      if (!job) throw Error('verification callback required');
-      const event = JSON.parse(String(job.payload)).event;
-      return this.lessons.record(actor, lessonInput.parse(args), z.array(z.url()).parse(event.evidence_urls));
+      if (name === 'propose_skill_change') return this.proposeSkill(actor, skillChange.parse(args));
+      return this.lessons.record(actor, lessonInput.parse(args));
     });
   }
-  mcp(actor: Binding, audit: (entry: ToolAudit) => void) {
+  mcp(actor: Binding, audit: (entry: ToolAudit) => void, options?: { readVerified?: boolean }) {
     const server = new McpServer({ name: 'delivery', version: '1.0.0' });
-    const schemas = [contextInput, searchInput, release, lessonInput, sopChange] as const;
+    const schemas = [contextInput, searchInput, release, lessonInput, sopChange, skillChange] as const;
     const descriptions = [
-      'Current issue, linked work, protected release evidence and optional declarative policy/SOP rules.',
-      'Verified lessons visible to this speaker.',
+      'Current issue, linked work, protected release evidence, declarative policy/SOP rules and read-only raw skill sources with SHA-256 baselines.',
+      'Browse active verified lessons visible to this speaker.',
       'Freeze a release proposal backed by protected GitLab evidence.',
-      'Record an evidence-backed deployment retrospective.',
+      'Evidence-backed execution, incident or postmortem lesson with an indexed Issue retrospective card.',
       'Propose a constitutional declarative SOP change for owner review.',
+      'Evidence-backed declarative skill change against a published baseline, with contract checks and mandatory human review.',
     ];
     names.forEach((name, i) =>
       server.registerTool(
@@ -408,7 +553,7 @@ export class DeliveryTools {
             });
             return {
               content: [
-                { type: 'text' as const, text: redact(JSON.stringify(await this.call(actor, name, args))) },
+                { type: 'text' as const, text: redact(JSON.stringify(await this.call(actor, name, args, options))) },
               ],
             };
           } catch (e) {

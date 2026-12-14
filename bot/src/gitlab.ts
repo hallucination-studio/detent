@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { stripVTControlCharacters } from 'node:util';
+import { SKILL_PATH_PATTERN } from '../../policy/skill-verify.js';
 import type { Binding } from './auth.js';
 import { labelChange, plain, redact, type Label } from './issue-ux.js';
 
@@ -24,7 +25,9 @@ export interface Note {
   id: number;
   body: string;
   system: boolean;
-  author: { id: number };
+  created_at?: string;
+  updated_at?: string;
+  author: { id: number; username?: string };
 }
 interface User {
   id: number;
@@ -54,17 +57,20 @@ function traceTail(trace: string) {
   return ('[redacted]' + tail.slice(tail.length - shared)).slice(-4000);
 }
 type Key = Pick<Binding, 'projectId' | 'issueIid'>;
+type Auth = 'default' | 'mr' | 'pipeline';
 export function issuePath(k: Key) {
   return `/projects/${k.projectId}/issues/${k.issueIid}`;
 }
 export const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 class ApiError extends Error {
-  constructor(readonly status: number) {
-    super(`GitLab HTTP ${status}`);
+  constructor(readonly status: number, detail?: string) {
+    super(detail ? `GitLab HTTP ${status}: ${detail}` : `GitLab HTTP ${status}`);
   }
 }
 
 export class GitLab {
+  private readonly candidateGates = new Map<string, ReturnType<GitLab['launchPipeline']>>();
+
   constructor(
     readonly base: URL,
     private token: string,
@@ -72,26 +78,40 @@ export class GitLab {
     private mrToken = token,
     private transport: typeof fetch = fetch,
     private readToken = token,
-    private triggerToken?: string,
+    private pipelineToken?: string,
   ) {}
-  private async fetch(path: string, method = 'GET', data?: unknown, proposal = false) {
+  private async fetch(path: string, method = 'GET', data?: unknown, auth: Auth = 'default') {
     const url = new URL(this.base.href.replace(/\/$/, '') + '/api/v4' + path);
     if (url.origin !== this.base.origin || !path.startsWith('/')) throw new Error('invalid GitLab resource');
     const response = await this.transport(url, {
       method,
       headers: {
-        'PRIVATE-TOKEN': proposal ? this.mrToken : method === 'GET' ? this.readToken : this.token,
+        'PRIVATE-TOKEN': auth === 'pipeline' ? this.pipelineToken! : auth === 'mr' ? this.mrToken :
+          method === 'GET' ? this.readToken : this.token,
         'Content-Type': 'application/json',
       },
       redirect: 'error',
       signal: AbortSignal.timeout(12_000),
       body: data === undefined ? undefined : JSON.stringify(data),
     });
-    if (!response.ok) throw new ApiError(response.status);
+    if (!response.ok) {
+      const raw = await response.text().catch(() => '');
+      let detail = raw;
+      try {
+        const body = JSON.parse(raw);
+        const message = body?.message ?? body?.error;
+        if (typeof message === 'string') detail = message;
+        else if (message && typeof message === 'object') detail = JSON.stringify(message);
+      } catch {
+        /* GitLab and proxies can return plain text. */
+      }
+      detail = Array.from(redact(detail).replace(/\s+/g, ' ').trim()).slice(0, 200).join('');
+      throw new ApiError(response.status, detail || undefined);
+    }
     return response;
   }
-  async api<T>(path: string, method = 'GET', data?: unknown, proposal = false): Promise<T> {
-    const response = await this.fetch(path, method, data, proposal);
+  async api<T>(path: string, method = 'GET', data?: unknown, auth: Auth = 'default'): Promise<T> {
+    const response = await this.fetch(path, method, data, auth);
     return response.status === 204 ? (undefined as T) : response.json();
   }
   async text(path: string): Promise<string> {
@@ -162,6 +182,20 @@ export class GitLab {
       };
     }));
   }
+  async inspectPipelineJobs(projectId: number, pipelineId: number) {
+    try {
+      const jobs = await this.failedJobs(projectId, pipelineId);
+      return {
+        jobs_query_status: 'ok' as const,
+        failed_jobs: jobs,
+        manual_jobs: jobs
+          .filter((job) => job.status === 'manual')
+          .map(({ id, name, status, stage, web_url }) => ({ id, name, status, stage, web_url })),
+      };
+    } catch {
+      return { jobs_query_status: 'query_failed' as const, failed_jobs: [], manual_jobs: [] };
+    }
+  }
   async list<T>(path: string): Promise<T[]> {
     const result: T[] = [];
     for (let page = 1; page <= 50; page++) {
@@ -202,22 +236,39 @@ export class GitLab {
   }
   async actorPermitted(actor: Binding, write = false) {
     if (actor.speakerId === 0)
-      return !write && ['pipeline_event', 'verification_result', 'rollback_alert'].includes(actor.eventKind);
+      return !write && ['pipeline_event', 'verification_result', 'rollback_alert', 'rules_published'].includes(actor.eventKind);
     return this.permits(actor.speakerId, actor.projectId, write);
   }
   async launchPipeline(repo: number, ref: string, inputs: Record<string, string | number>) {
-    if (!this.triggerToken) throw Error('pipeline trigger unavailable');
-    return this.api<{ id: number; web_url: string }>('/projects/' + repo + '/trigger/pipeline', 'POST', {
-      token: this.triggerToken,
-      ref,
-      inputs,
-    });
+    if (!this.pipelineToken) throw Error('pipeline launch token unavailable');
+    return this.api<{ id: number; web_url: string }>(
+      '/projects/' + repo + '/pipeline', 'POST', { ref, inputs }, 'pipeline',
+    );
+  }
+  async ensureCandidateGate(
+    repo: number,
+    ref: string,
+    inputs: { purpose: 'sop' | 'skills'; mr_iid: number; head_sha: string },
+    options?: { force?: boolean },
+  ) {
+    const key = `${repo}:${ref}:${inputs.purpose}:${inputs.mr_iid}:${inputs.head_sha}`;
+    const existing = this.candidateGates.get(key);
+    if (existing && !options?.force) return existing;
+    // The MR open webhook can race the API response to the creating tool.
+    const launch = this.launchPipeline(repo, ref, inputs).then(({ id, web_url }) => ({ id, web_url }));
+    this.candidateGates.set(key, launch);
+    try {
+      return await launch;
+    } catch (error) {
+      if (this.candidateGates.get(key) === launch) this.candidateGates.delete(key);
+      throw error;
+    }
   }
   notes(key: Key) {
     return this.list<Note>(issuePath(key) + '/notes?order_by=created_at&sort=desc');
   }
-  async putNote(key: Key, marker: string, body: string) {
-    const tag = `<!-- detent:${sha256(marker)} -->`;
+  async putNote(key: Key, marker: string, body: string, options?: { rawTag?: string }) {
+    const tag = options?.rawTag ?? `<!-- detent:${sha256(marker)} -->`;
     const existing = (await this.notes(key)).find((n) => n.author.id === this.botId && n.body.endsWith(tag));
     const text = redact(body).replace(/^\s*\/(?=[a-z])/gim, '&#47;') + '\n\n' + tag;
     if (existing?.body === text) return existing.id;
@@ -227,8 +278,11 @@ export class GitLab {
     });
     return note.id;
   }
-  async state(key: Key, label: Label) {
+  async state(key: Key, label: Label, options?: { preserveSettled?: boolean; preserveDoneOnly?: boolean }) {
     const issue = await this.issue(key);
+    if (options?.preserveDoneOnly && issue.labels.includes('bot::done')) return;
+    if (options?.preserveSettled && (issue.labels.includes('bot::blocked') || issue.labels.includes('bot::done')))
+      return;
     await this.api(issuePath(key), 'PUT', labelChange(label, issue.labels));
   }
   async eyes(key: Key, noteId?: number) {
@@ -248,7 +302,7 @@ export class GitLab {
     track: 'sop' | 'skills',
   ) {
     const rule =
-      track === 'sop' ? /^sop\/(?:[\w-]+\/)*[\w-]+\.sop\.yml$/ : /^skills\/(?:[\w-]+\/)*[\w-]+\.md$/;
+      track === 'sop' ? /^sop\/(?:[\w-]+\/)*[\w-]+\.sop\.yml$/ : SKILL_PATH_PATTERN;
     if (!rule.test(path) || content !== redact(content)) throw new Error('invalid proposal path or secret');
     const rationale = plain(title).trim();
     const sourceLine = '来源工单 ' + source;
@@ -303,7 +357,7 @@ export class GitLab {
             commit_message: subject + '\n\n' + source,
             actions: [{ action, file_path: path, content }],
           },
-          true,
+          'mr',
         );
       } catch (e) {
         if (!(await matches())) throw e;
@@ -352,7 +406,7 @@ export class GitLab {
             title: subject,
             description: pathLine + '\n\n' + rationale,
           },
-          true,
+          'mr',
         );
         existed = false;
       } catch (error) {
@@ -370,25 +424,47 @@ export class GitLab {
           other.source_branch.startsWith('detent/' + track + '-') &&
           (other.description?.startsWith(pathLine + '\n') || other.description?.startsWith(sourceLine + '\n'))
         ) {
-          await this.api(root + '/merge_requests/' + other.iid, 'PUT', { state_event: 'close' }, true);
+          await this.api(root + '/merge_requests/' + other.iid, 'PUT', { state_event: 'close' }, 'mr');
         }
       }
     }
     return { url: mr.web_url, iid: mr.iid, sha: revision, state: mr.state, existed };
   }
-  async evidence(key: Key, url: string, trustedJobId?: number) {
+  async skillCandidate(repo: number, source: string, path: string, content: string, title: string) {
+    const mr = await this.candidate(repo, source, path, content, title, 'skills').catch((error) => {
+      throw Error(redact(error instanceof Error ? error.message : 'skill candidate MR failed'));
+    });
+    if (mr.state !== 'opened') return { mr, pipelineUrl: undefined };
+    try {
+      const project = await this.project(repo);
+      const pipeline = await this.ensureCandidateGate(repo, project.default_branch, {
+        purpose: 'skills', mr_iid: mr.iid, head_sha: mr.sha,
+      });
+      return { mr, pipelineUrl: pipeline.web_url };
+    } catch (error) {
+      const reason = redact(error instanceof Error ? error.message : 'unknown');
+      throw Error(`skill candidate MR ${mr.url} created, but launching protected gate pipeline failed: ${reason}`);
+    }
+  }
+  async evidence(key: Key, url: string, trustedJobId?: number, ciProjectId?: number) {
     const project = await this.project(key.projectId);
-    const prefix = project.web_url + '/-/';
+    let prefix = project.web_url + '/-/';
+    let jobProject = key.projectId;
+    if (!url.startsWith(prefix) && ciProjectId && ciProjectId !== key.projectId) {
+      prefix = (await this.project(ciProjectId)).web_url + '/-/';
+      jobProject = ciProjectId;
+    }
     if (!url.startsWith(prefix)) throw new Error('unverifiable evidence');
     const tail = url.slice(prefix.length);
     const job = /^jobs\/(\d+)$/.exec(tail);
     const commit = /^commit\/([a-f0-9]{40})$/.exec(tail);
     const pipeline = /^pipelines\/(\d+)$/.exec(tail);
     const note = /^issues\/(\d+)#note_(\d+)$/.exec(tail);
+    if (jobProject !== key.projectId && !job) throw new Error('unverifiable evidence');
     if (job) {
       if (trustedJobId && Number(job[1]) !== trustedJobId) throw new Error('execution mismatch');
       const obj = await this.api<{ web_url: string; status: string }>(
-        `/projects/${key.projectId}/jobs/${job[1]}`,
+        `/projects/${jobProject}/jobs/${job[1]}`,
       );
       if (obj.web_url === url && ['success', 'failed'].includes(obj.status)) return;
     } else if (commit || pipeline) {

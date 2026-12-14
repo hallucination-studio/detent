@@ -1,18 +1,21 @@
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import { lstat, mkdtemp, mkdir, readFile, readlink, rm, symlink, unlink } from 'node:fs/promises';
+import { lstat, mkdtemp, mkdir, readFile, readlink, rm, symlink, unlink, writeFile } from 'node:fs/promises';
 import { createServer, type IncomingMessage } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
-import { hasPersistedSession } from '../src/worker.js';
+import { extractTurnResponse, hasPersistedSession } from '../src/worker.js';
 import { issueRunner } from '../src/runner.js';
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 
 const patch = fileURLToPath(new URL('../../dsh/ops.patch.yml', import.meta.url));
-const deliveryTool = 'mcp__delivery__read_issue_context';
+const deliveryTools = [
+  'read_issue_context', 'find_lessons', 'propose_release', 'record_lesson', 'propose_sop_change', 'propose_skill_change',
+];
+const deliveryNames = deliveryTools.map((name) => 'mcp__delivery__' + name);
 const allowed = new Set([
   'skill',
   'subagent',
@@ -21,8 +24,27 @@ const allowed = new Set([
   'wait_agent',
   'list_agents',
   'todo_write',
-  deliveryTool,
+  ...deliveryNames,
 ]);
+
+it('preserves the root analysis across a subagent-settled splice without exposing tool steps or thinking', () => {
+  const message = (...content: unknown[]) => ({ type: 'assistant/message', data: { message: { content } } });
+  const text = (text: string) => ({ type: 'text', text });
+  const steps = [
+    message(text('intermediate'), { type: 'tool-call' }),
+    message({ type: 'tool_use' }, text('tool step')),
+    message({ type: 'reasoning', text: 'internal' }, text('   ')),
+  ];
+  const primary = '根因分析。'.repeat(800);
+  const analysis = message({ type: 'thinking', text: 'private' }, text(primary), text('结论。'));
+  expect(extractTurnResponse(steps, 'fallback')).toBe('fallback');
+  expect(extractTurnResponse([...steps, analysis], 'fallback')).toBe(primary + '结论。');
+  expect(extractTurnResponse([
+    ...steps, analysis, message(text(' ' + primary + '结论。\n')),
+    { type: 'agent/inbox/spliced', data: { inserted: [{ type: 'subagent-settled' }] } },
+    message({ type: 'reasoning', text: 'internal' }, text('补充证据。')),
+  ], '补充证据。')).toBe(primary + '结论。\n\n补充证据。');
+});
 
 async function jsonBody(req: IncomingMessage) {
   const chunks: Buffer[] = [];
@@ -53,8 +75,9 @@ describe('production DSH profile', () => {
   const token = randomBytes(24).toString('hex');
   const mcpRequests: Array<{ method: string; authenticated: boolean }> = [];
   const modelRequests: string[][] = [];
+  const instructions: string[] = [];
   const requestedModels: string[] = [];
-  const completions: Array<{ model: string; authenticated: boolean; effort: string; tokens: number }> = [];
+  const completions: Record<string, unknown>[] = [];
   let root: string;
   const server = createServer(async (request, response) => {
     if (request.method !== 'POST') {
@@ -82,13 +105,9 @@ describe('production DSH profile', () => {
                 serverInfo: { name: 'delivery', version: '1' },
               }
             : {
-                tools: [
-                  {
-                    name: 'read_issue_context',
-                    description: 'Issue facts',
-                    inputSchema: { type: 'object', properties: {} },
-                  },
-                ],
+                tools: deliveryTools.map((name) => ({
+                  name, description: name, inputSchema: { type: 'object', properties: {} },
+                })),
               };
         response
           .writeHead(200, { 'Content-Type': 'application/json' })
@@ -96,11 +115,10 @@ describe('production DSH profile', () => {
         return;
       }
       requestedModels.push(body.model);
+      instructions.push(JSON.stringify([body.system, body.messages]));
       if (request.url === '/gateway/v1/chat/completions') {
         completions.push({
-          model: body.model,
-          effort: body.reasoning_effort,
-          tokens: body.max_completion_tokens ?? body.max_tokens,
+          ...body,
           authenticated: request.headers.authorization === 'Bearer test-only',
         });
         modelRequests.push(body.tools.map((t: { function: { name: string } }) => t.function.name));
@@ -133,9 +151,15 @@ describe('production DSH profile', () => {
 
   beforeAll(async () => {
     root = await mkdtemp(join(tmpdir(), 'detent-sdk-test-'));
-    const worktree = join(root, 'worktree');
+    const project = join(root, 'project');
+    const worktree = join(project, 'worktree');
     const sessionHome = join(root, 'session-home');
-    await Promise.all([mkdir(worktree), mkdir(sessionHome)]);
+    await mkdir(project);
+    await Promise.all([mkdir(join(project, '.git')), mkdir(worktree), mkdir(sessionHome)]);
+    await writeFile(join(project, 'AGENTS.md'), 'parent-instruction-marker');
+    await writeFile(join(worktree, 'AGENTS.md'), 'workspace-instruction-marker');
+    await writeFile(join(worktree, 'CLAUDE.md'), 'alternate-instruction-marker');
+    await writeFile(join(worktree, 'AGENTS.local.md'), 'overlay-instruction-marker');
     server.listen(0, '127.0.0.1');
     await once(server, 'listening');
     const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -183,6 +207,14 @@ describe('production DSH profile', () => {
     expect(mcpRequests.every((r) => r.authenticated)).toBe(true);
   });
 
+  it('loads workspace instructions only from cwd/AGENTS.md, including on resume', () => {
+    expect(instructions.length).toBeGreaterThanOrEqual(2);
+    for (const prompt of instructions.slice(0, 2)) {
+      expect(prompt).toContain('workspace-instruction-marker');
+      expect(prompt).not.toMatch(/(parent|alternate|overlay)-instruction-marker/);
+    }
+  });
+
   it('uses the configured endpoint and the selected SDK model when resuming a worker', async () => {
     const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
     const actor = {
@@ -213,6 +245,7 @@ describe('production DSH profile', () => {
       });
       await run({ actor, event: { message: 'Ready?' } }, token);
       expect(requestedModels.at(-1)).toBe(model);
+      expect(instructions.at(-1)).toContain('Issue 工作契约');
       expect(await readlink(join(worktree, 'AGENTS.md'))).toBe(join(dirname(patch), 'AGENTS.md'));
       expect(await readFile(join(worktree, 'AGENTS.md'), 'utf8')).toContain('Issue 工作契约');
       for (const path of ['constitution', 'sop', 'policy', 'skills'])
@@ -237,15 +270,82 @@ describe('production DSH profile', () => {
       },
     });
     expect(await run({ actor, event: { message: 'Ready?' } }, token)).toBe('OK');
-    expect(completions.at(-1)).toEqual({ model, authenticated: true, effort: 'low', tokens: 1024 });
+    expect(completions.at(-1)).toMatchObject({
+      model, authenticated: true, reasoning_effort: 'low', max_completion_tokens: 1024,
+    });
+    expect(completions.at(-1)).not.toHaveProperty('max_tokens');
+    expect(completions.at(-1)).not.toHaveProperty('enable_thinking');
+    expect(completions.at(-1)).not.toHaveProperty('thinking');
   }, 40000);
+
+  it('sends DashScope and DeepSeek thinking controls through the real SDK', async () => {
+    const url = 'http://127.0.0.1:' + (server.address() as AddressInfo).port;
+    // Route only the transport to loopback. Keep the real hostname in the worker environment for detection.
+    const gateway = 'openai-compatible.patch.yml';
+    const config = await readFile(join(dirname(patch), gateway), 'utf8');
+    const base = 'baseURL: !!js process.env.DEEPSEEK_BASE_URL';
+    expect(config).toContain(base);
+    await writeFile(join(root, gateway), config.replace(base, 'baseURL: ' + url + '/gateway/v1'));
+    const ops = join(root, 'ops.patch.yml');
+    await symlink(patch, ops);
+    const actor = {
+      projectId: 1, issueIid: 8, speakerId: 2, speakerUsername: 'operator',
+      triggerEventId: 'thinking', eventKind: 'issue_comment' as const,
+    };
+    const model = 'deepseek-v4-flash';
+    async function request(env: NodeJS.ProcessEnv) {
+      const run = issueRunner({
+        dataRoot: root, patch: ops, rulesRoot: dirname(dirname(patch)), mcpUrl: url + '/mcp', timeoutMs: 15000,
+        env: {
+          PATH: process.env.PATH, provider: 'openai-compatible', model, DEEPSEEK_API_KEY: 'test-only',
+          DEEPSEEK_BASE_URL: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+          BOT_MAX_TOKENS: '8192', BOT_REASONING_EFFORT: 'medium', ...env,
+        },
+      });
+      const count = completions.length;
+      expect(await run({ actor, event: { message: 'Ready?' } }, token)).toBe('OK');
+      expect(completions).toHaveLength(count + 1);
+      return completions[count];
+    }
+    const dashscope = await request({});
+    expect(dashscope).toMatchObject({
+      model, authenticated: true, enable_thinking: true, reasoning_effort: 'high', max_tokens: 8192,
+    });
+    for (const field of ['thinking', 'thinking_budget', 'thinking_token_budget', 'thinking_budget_tokens', 'max_completion_tokens'])
+      expect(dashscope).not.toHaveProperty(field);
+    expect(await request({ BOT_REASONING_EFFORT: 'minimal' })).toMatchObject({
+      enable_thinking: true, reasoning_effort: 'low',
+    });
+    expect(await request({ BOT_REASONING_EFFORT: 'max' })).toMatchObject({
+      enable_thinking: true, reasoning_effort: 'max',
+    });
+    const off = await request({ BOT_REASONING_EFFORT: 'off' });
+    expect(off).toMatchObject({ enable_thinking: false, max_tokens: 8192 });
+    expect(off).not.toHaveProperty('reasoning_effort');
+    const override = await request({
+      model: 'qwen-test', BOT_THINKING_FORMAT: 'openai', BOT_MAX_TOKENS_FIELD: 'max_completion_tokens',
+    });
+    expect(override).toMatchObject({ reasoning_effort: 'medium', max_completion_tokens: 8192 });
+    expect(override).not.toHaveProperty('enable_thinking');
+    expect(override).not.toHaveProperty('max_tokens');
+    const deepseek = await request({
+      DEEPSEEK_BASE_URL: url + '/gateway/v1', BOT_THINKING_FORMAT: 'deepseek',
+      BOT_MAX_TOKENS_FIELD: 'max_tokens', BOT_THINKING_BUDGET_FIELD: 'thinking_budget_tokens',
+    });
+    expect(deepseek).toMatchObject({
+      thinking: { type: 'enabled' }, reasoning_effort: 'medium', max_tokens: 8192,
+      thinking_budget_tokens: expect.any(Number),
+    });
+    expect(deepseek).not.toHaveProperty('enable_thinking');
+    expect(deepseek).not.toHaveProperty('max_completion_tokens');
+  }, 60000);
 
   it('excludes shell, host filesystem, schedulers, workflow, web, UI, plugin and Office tools', () => {
     expect(modelRequests.length).toBeGreaterThan(0);
     const forbidden =
       /^(schedule_.*|bash|pwsh|read|glob|grep|write|edit|apply_patch|workflow|web_fetch|web_search|ask_user_question|.*mcp_resource.*|.*plugin.*|.*office.*|document_.*)$/;
     for (const names of modelRequests) {
-      expect(names).toEqual(expect.arrayContaining(['skill', 'subagent', 'todo_write', deliveryTool]));
+      expect(names).toEqual(expect.arrayContaining(['skill', 'subagent', 'todo_write', ...deliveryNames]));
       expect(names.filter((name) => forbidden.test(name))).toEqual([]);
     }
   });

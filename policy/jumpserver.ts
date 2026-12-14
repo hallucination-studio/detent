@@ -16,7 +16,7 @@ const snapshot = z.object({
 });
 const receipt = z.object({
   id: z.uuid(),
-  job: z.uuid(),
+  job: z.union([z.uuid(), z.object({ id: z.uuid() }).transform(({ id }) => id)]),
   parameters: z.record(z.string(), z.unknown()),
   is_finished: z.boolean(),
   is_success: z.boolean().nullable(),

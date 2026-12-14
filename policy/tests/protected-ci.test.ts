@@ -59,6 +59,7 @@ const req = {
 
 it.each([
   ['dev', 'protected environment', null],
+  ['dev', 'expanded JumpServer job', null],
   ['dev', 'callback retry', null],
   ['dev', 'wrong tenant', 'service_project_denied'],
   ['prod', 'protected environment', null],
@@ -198,8 +199,10 @@ it.each([
             parameters = body.parameters;
             return ok({ id: receipt });
           }
-          if (path.endsWith('/' + receipt + '/'))
-            return ok({ id: receipt, job: jmsJob, is_finished: true, is_success: true, parameters });
+          if (path.endsWith('/' + receipt + '/')) {
+            const job = protection === 'expanded JumpServer job' ? { id: jmsJob, name: 'orders-dev' } : jmsJob;
+            return ok({ id: receipt, job, is_finished: true, is_success: true, parameters });
+          }
         }
         if (u.hostname === 'gitlab.example') {
           expect(new Headers(options.headers).get('PRIVATE-TOKEN')).toBe('only-ci');

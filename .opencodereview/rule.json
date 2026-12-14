@@ -1,71 +1,100 @@
 {
   "include": [
-    "AGENTS.md",
-    "design.md",
-    "docs/**/*.md",
-    "skills/**/*.md",
-    "sop/**/*.sop.yml",
-    "dsh/**/*.yml",
-    "constitution/**/*.yml",
-    "policy/**/*.yml",
-    ".gitlab-ci.yml",
-    ".gitlab/CODEOWNERS"
+    "clearinghouse/**", "effects/**", "verification/**", "runtime/**", "gitlab/**",
+    "solutions/**", "trust/**", "dsh/**", "skills/**", "evaluations/**", "knowledge/**",
+    "scripts/**", ".gitlab-ci.yml", ".gitlab/CODEOWNERS", "design.md", "AGENTS.md",
+    "docs/**/*.md", "**/*.test.ts"
   ],
   "rules": [
     {
-      "path": "bot/src/**/*.ts",
+      "path": "clearinghouse/**",
       "merge_system_rule": true,
-      "rule": "Bot 负责入口、同单串行与 MCP，DSH 负责模型、会话和子代理。SQLite 仅存 inbox、proposals、lessons，顶层互斥标签限五个。身份仅取自验签的 BOT_TURN_TOKEN，实时 GitLab 权限校验异常时拒绝。自然语言意图由 DSH 判断。BOT_DATA_ROOT 配置与真实路径均在 Git 仓库外，启动时核验。read_issue_context 仅按唯一配置或显式 service 确定服务。service_context 始终含 available_services 和 available_rule_paths。rule_paths 选读白名单 YAML，include_rules 为真时返回全部，所有指定路径均须校验。find_lessons 仅按游标分页浏览已回写的有效经验，可精确筛选 service，当前项目优先、组内 rowid 降序。各 source_project 的发言人实时读权仅在单次调用内复用，获准的跨项目经验脱敏后进入 Issue 会话，系统回合仅限本项目。Bot 仅用 DETENT_PIPELINE_TOKEN 调用 POST /projects/:id/pipeline，传受保护默认分支 ref 和类型化 inputs，mr_iid 为 number。空正文打开或重开不唤醒，同单连续排队的同人普通评论合并，保留最新身份绑定。入口与 Worker 隔离生产凭据。流水线失败唤醒和上下文读取提供有界、脱敏的失败作业日志。外部写入使用确定性幂等键，record_lesson 须核实客观证据并按 (projectId, issueIid, executionId) 去重。发布确认卡、SOP 流程图 Diff、回放与验收证据在原 Issue 脱敏呈现。"
+      "rule": "Keep the ledger passive and domain independent. Check atomic budget conservation, stable effect IDs, monotonic fencing, signed checkpoints and exception references. An uncertain send requires independent reconciliation."
     },
     {
-      "path": "dsh/**/*.yml",
+      "path": "effects/**",
       "merge_system_rule": true,
-      "rule": "运行时通过只读补丁配置原版 DSH。显式关闭插件安装、Cordis 自省、OTel 外发、本地 Shell 与文件写入、宿主 schedule/goal 循环、tool-web、阻塞式 tool-ask-user、桌面与 Office 噪音套件，以及未注册资源的 mcp-resources。共用非特权 UID 的 Worker 关闭 tool-fs 和 tool-fs-search，隔离共享 SQLite 和其他 Issue 会话。agent-instructions 保留 maxBytes 65536，projectRootMarkers 与 localInstructionFileCandidates 均为空数组，仅加载 cwd/AGENTS.md 指向的发布版 dsh/AGENTS.md。领域技能经只读 skill-filesystem 提供。BOT_REASONING_EFFORT、BOT_MAX_TOKENS 传入原生 Harness，BOT_THINKING_FORMAT 配置兼容网关。保留原生子代理、会话内规划 tool-todo 和携带 BOT_TURN_TOKEN 的 delivery MCP。"
+      "rule": "Validate the seven effect families against owner contracts, frozen digests, fresh grants and target bounds. Enforce data flow and Issue audience limits. Authority increases require independent review. Emergency controls may only reduce capability."
     },
     {
-      "path": "constitution/**",
+      "path": "verification/**",
       "merge_system_rule": true,
-      "rule": "L0 安全宪法由人在受保护默认分支维护。DAG 可达性证明采用纯确定性计算，无外部网络依赖，遇到未知积木、缺失证据或异常时拒绝。逐条证明所有通往 prod 的路径经过制品溯源、有效期内的 Staging 实证、风险扫描、人类独立审批、目标级 resource_group 串行锁、发前对账与回滚锚点。"
+      "rule": "Keep protected facts independent of candidate claims. Require six-dimensional observations with explicit unknowns, seven independent checks, 5/5 mutation detection, negative evidence and boundary samples. Never expose hidden cases."
     },
     {
-      "path": "policy/**/*.ts",
+      "path": "runtime/**",
       "merge_system_rule": true,
-      "rule": "L1 受保护交付、门禁和对账平面独占生产执行凭据。propose_release 从保护实证与策略锚定摘要、证据和检查项，显式值须核实。dev、staging、prod 均以原单 approve <manifest_sha256> 确认启动，前两者角色审批数为零。发生产前独立复核确认卡 manifest_sha256、批准者真实身份及跨角色要求、GitLab 实证链与 CAS 现网基线。新服务可在缺少 prod 部署历史时启动 dev/staging。compileSop 按目标环境编译，prod 复验签名实证，避免经 JumpServer 重发 dev/staging。PENDING_RECONCILE 必须先对账，发前占位，超时止血，探针越线由机器秒级回滚。候选 MR 按知识与流程分轨校验全部变更路径，仅允许对应的 skills/**/*.md 或 sop/**/*.sop.yml。Git 变更路径走有界 Compare/Diff API，超时或截断时拒绝，常规路径禁用无界 repository/tree?recursive=true 全仓遍历。verifySkill 拦截步骤化操作剧本、Shell 执行命令和敏感信息，同时放行普通编号约束与声明式 YAML 示例。"
+      "rule": "Preserve native DSH sessions, delegated work and compression. Lab shell and filesystem access depend on physical isolation. Bind MCP identity to the short-lived server token. Separate sessions by authority and audience."
+    },
+    {
+      "path": "gitlab/**",
+      "merge_system_rule": true,
+      "rule": "Use native pipelines and locks, current identity, one overview writer and bounded notifications. Bind merge, job and effect decisions separately. Check the entire frozen MR revision, including paired evidence, before admitting evolution."
+    },
+    {
+      "path": "solutions/**",
+      "merge_system_rule": true,
+      "rule": "Require a maintained manifest, rationale, TTL and independent evaluations. Maturity never grants production authority. Verify provenance, live CAS, stable external keys, independent reconciliation and deterministic rollback for progressive delivery."
+    },
+    {
+      "path": "trust/**",
+      "merge_system_rule": true,
+      "rule": "Resource owners review protected contracts and grants independently. Check positive evidence, scope, four hard budgets, expiry, automatic revocation and retained audit records. Protect hidden verification inputs."
+    },
+    {
+      "path": "dsh/**",
+      "merge_system_rule": true,
+      "rule": "Keep upstream DSH unchanged. Check allowlisted environment, read-only profiles, scoped skills, short-lived MCP identity and the separation of hot chat from the isolated engineering lab."
+    },
+    {
+      "path": "skills/**",
+      "merge_system_rule": true,
+      "rule": "Require declarative boundaries and observable acceptance criteria in small UTF-8 Markdown files. Reject tool scripts, credentials and private addresses. Preserve numbered constraints and declarative YAML."
+    },
+    {
+      "path": "evaluations/**",
+      "merge_system_rule": true,
+      "rule": "Check reproducible counterexamples and owner invariants. Public fixtures cannot weaken the protected verifier or disclose holdouts."
+    },
+    {
+      "path": "knowledge/**",
+      "merge_system_rule": true,
+      "rule": "Check human confirmation, source evidence, owner, applicability, classification and review date. Knowledge carries no execution privilege."
+    },
+    {
+      "path": "scripts/**",
+      "merge_system_rule": true,
+      "rule": "Check deterministic validation, explicit diagnostics and isolation of live experiments. Keep dependency materialization bound to locked inputs."
     },
     {
       "path": ".gitlab-ci.yml",
       "merge_system_rule": true,
-      "rule": "根流水线绑定受保护分支与 Runner tag，spec.inputs.service 采用服务标识符正则，避免将服务范围写死在 options 枚举中。发布与候选门禁接受来自受保护默认分支的 api 流水线，使用类型化 inputs，禁止调用方覆盖流水线变量。spec.inputs.mr_iid 类型为 number，默认值为 0。protected-mr-gate 按 MR IID 设置 resource_group。生产门禁和部署串行控制使用 GitLab 原生能力。"
+      "rule": "Use typed inputs, purpose-specific OIDC audiences and protected Runner bindings. Resource locks must agree with the executing scope. Keep candidate jobs isolated from secrets and protected providers."
     },
     {
-      "path": "sop/**/*.sop.yml",
+      "path": ".gitlab/CODEOWNERS",
       "merge_system_rule": true,
-      "rule": "L2 SOP 仅组合 policy/blocks/catalog.yml 白名单积木与类型化参数，拒绝内联 Shell 和任意表达式。按四层漏斗审查状态扩张，认知排障归 L3，阈值、冻窗与升档归 SOP 参数，重试与协议归 L1 积木，顶层阶段最多八个并保持有限无环 DAG。流程候选需经 L0 图校验、历史回放与独立人审。"
+      "rule": "Require accountable human reviewers for all protected paths and evolution assets."
     },
     {
-      "path": "skills/**/*.md",
+      "path": "design.md",
       "merge_system_rule": true,
-      "rule": "L3 知识契约只声明业务目标、领域约束、红队反例审视视角、硬边界和可观测验收判据。拒绝步骤化工具调用顺序、参数套路，以及针对单一报错或夹具的补丁话术。编号约束和声明式示例按内容审查。"
-    },
-    {
-      "path": "scripts/**/*.ts",
-      "merge_system_rule": true,
-      "rule": "静态护栏与工程脚本须保持确定性，复用现有依赖，诊断应指明文件与可定位的行号。通过正反例同时验证漂移检出与合法输入放行。"
-    },
-    {
-      "path": "**/*.test.ts",
-      "merge_system_rule": true,
-      "rule": "用真实组件或边界替身验证权限拒绝、幂等、manifest_sha256 与 CAS 验签、L0 图证明、无证据拒收和故障恢复。相同边界优先表驱动，通过可观察结果断言契约，禁止为过测试弱化断言。"
+      "rule": "Preserve open engineering in isolation, independent verification and enforceable limits on real effects, information flow and authority."
     },
     {
       "path": "AGENTS.md",
       "merge_system_rule": true,
-      "rule": "正向、简洁描述当前架构边界和不变量。架构、工具或门禁契约变更须在同一提交同步本文件与对应模块文档，删除历史对比与实现流水账。"
+      "rule": "Keep repository guidance aligned with the architecture, current package boundaries and verifiable invariants."
     },
     {
       "path": "docs/**/*.md",
       "merge_system_rule": true,
-      "rule": "正向描述当前模块的行为、契约与不变量。架构、工具或门禁变化须在同一提交同步模块文档与 AGENTS.md，删除历史对比与实现流水账。"
+      "rule": "Document current contracts and distinguish verified observations from unknowns. Keep module boundaries and acceptance criteria consistent."
+    },
+    {
+      "path": "**/*.test.ts",
+      "merge_system_rule": true,
+      "rule": "Use independent fixtures and observable outcomes. Include rejection, drift, retry, rollback, uncertainty and reconciliation cases with real component boundaries."
     }
   ]
 }

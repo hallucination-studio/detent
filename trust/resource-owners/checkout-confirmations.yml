@@ -1,0 +1,22 @@
+resourceScope: checkout/confirmations
+owner: checkout
+riskTier: T3-B
+dataClassification: internal
+destinationMaxClassification: internal
+authoritySensitiveKeys: [recipientOverride, routeOverride]
+invariants:
+  - Only eligible checkouts with current consent and no prior confirmation
+  - One stable external key per checkout and recipient
+baseline: Reconcile consent and delivery history against the current checkout snapshot
+recovery: Pause dispatch and reconcile every uncertain invocation before retry
+indirectEffects: [Recipient-visible confirmation]
+unknowns: [Delivery after downstream acceptance]
+families:
+  external.invoke:
+    routes:
+      - host: confirmations.example.org
+        method: POST
+        path: /v1/confirmations
+        schemaId: checkout-confirmation-v1
+        fields: {checkoutRef: string, recipientRef: string}
+    maxTotalInvocations: 100

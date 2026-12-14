@@ -5,10 +5,11 @@
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "strict": true,
+    "resolveJsonModule": true,
     "skipLibCheck": true,
     "types": ["node"],
     "rootDir": ".",
     "outDir": "dist"
   },
-  "include": ["clearinghouse/**/*.ts", "effects/**/*.ts", "gitlab/**/*.ts", "runtime/**/*.ts", "verification/**/*.ts", "scripts/**/*.ts", "vitest.config.ts"]
+  "include": ["clearinghouse/**/*.ts", "effects/**/*.ts", "gitlab/**/*.ts", "runtime/**/*.ts", "verification/**/*.ts", "solutions/**/*.ts", "scripts/**/*.ts", "vitest.config.ts"]
 }

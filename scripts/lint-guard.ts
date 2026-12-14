@@ -1,10 +1,12 @@
-import { existsSync, globSync, readFileSync } from 'node:fs';
+import { existsSync, globSync, lstatSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { parse, parseAllDocuments } from 'yaml';
 import { z } from 'zod';
 import { parseSync, Visitor, type CallExpression, type NewExpression } from 'oxc-parser';
+import { parseResourceOwnerContract } from '../effects/src/contracts.js';
+import { evaluateEvolutionMr } from '../gitlab/src/evolution-gate.js';
 
 const maxim = '给原版 DSH 接近无限的隔离工程创造力，让它在任务发生时临时发明程序、实验与解决方案；把安全刀刃从“限制 AI 能写什么语言/组合什么积木”彻底转向“限制现实世界实际发生的副作用、信息流与权力增量”。';
 const domain = /order|notification|membership|email|opt_out|unsubscribe|reminder|container|canary|image_digest|kube|jumpserver|订单|通知|会员|容器/i;
@@ -152,6 +154,80 @@ function inspectCi(source: string) {
   return failures;
 }
 
+const standingRule = z.strictObject({
+  ruleId: z.string().trim().min(1), resourceScope: z.string().min(1), tier: z.literal('T3-A'),
+  issuedAt: z.iso.datetime(), expiresAt: z.iso.datetime(), revoked: z.boolean(),
+  ttlMinutes: z.int().min(5).max(15), maxPerHour: z.int().positive(), maxPerDay: z.int().positive(),
+  maxUnfinishedObservations: z.int().positive(), maxCumulativeImpact: z.number().positive(),
+  requires: z.strictObject({
+    sourceProven: z.literal(true), buildProven: z.literal(true), deltaAuthority: z.literal(false),
+    infoFlowOk: z.literal(true), unknownExternalDependencies: z.literal(0),
+    targetCapAndKillSwitchActive: z.literal(true), verificationDepth: z.enum(['V3', 'V4', 'V5']),
+    hasPendingReconcile: z.literal(false),
+  }),
+}).refine(rule => {
+  const duration = Date.parse(rule.expiresAt) - Date.parse(rule.issuedAt);
+  return duration > 0 && duration <= 30 * 86_400_000;
+});
+
+function inspectGovernance(root: string) {
+  const failures: string[] = [];
+  function read(path: string) {
+    const full = join(root, path);
+    if (!lstatSync(full).isFile()) throw Error('REGULAR_FILE_REQUIRED');
+    return readFileSync(full);
+  }
+  const owners = new Map<string, string>();
+  const contracts = globSync('trust/resource-owners/*.{yml,yaml}', { cwd: root });
+  if (!contracts.length) failures.push('trust/resource-owners missing contracts');
+  for (const path of contracts) {
+    try {
+      const contract = parseResourceOwnerContract(read(path).toString('utf8'));
+      if (owners.has(contract.resourceScope)) failures.push(path + ' duplicate resource scope');
+      owners.set(contract.resourceScope, contract.riskTier);
+    } catch { failures.push(path + ' invalid resource owner contract'); }
+  }
+  const grants = 'trust/authorization/standing-grants.yml';
+  try {
+    const data = parse(read(grants).toString('utf8'), { maxAliasCount: 0 });
+    const { standingGrants } = z.strictObject({ standingGrants: z.array(standingRule) }).parse(data);
+    if (new Set(standingGrants.map(g => g.ruleId)).size !== standingGrants.length ||
+        standingGrants.some(g => owners.get(g.resourceScope) !== 'T3-A'))
+      failures.push(grants + ' duplicate rule or ineligible scope');
+  } catch { failures.push(grants + ' invalid standing grant'); }
+
+  const files: Record<string, Buffer> = {};
+  const candidates = globSync(['skills/**/*.md', 'solutions/*/manifest.json',
+    'knowledge/**/*.{yml,yaml}', 'evaluations/**/*.{json,ts,md}'], { cwd: root });
+  for (const path of candidates) {
+    try { files[path] = read(path); }
+    catch { failures.push(path + ' regular file required'); }
+  }
+  const result = evaluateEvolutionMr({ changedFiles: Object.keys(files), fileContents: files,
+    nowIso: new Date().toISOString() });
+  for (const { path, reason } of result.failures) failures.push(path + ' ' + reason);
+  for (const path of globSync('solutions/*/src', { cwd: root })) {
+    const manifest = join(path, '..', 'manifest.json');
+    if (!files[manifest]) failures.push(manifest + ' missing');
+  }
+
+  const review = '.opencodereview/rule.json';
+  try {
+    const bytes = read(review);
+    if (bytes.length > 24 * 1024) failures.push(review + ' exceeds 24 KiB');
+    const data = JSON.parse(bytes.toString('utf8'));
+    if (/\b(?:bot|constitution|policy|sop)\//i.test(JSON.stringify(data))) failures.push(review + ' retired path');
+    const { include, rules } = z.object({
+      include: z.array(z.string()), rules: z.array(z.object({ path: z.string(), rule: z.string().min(1) })),
+    }).parse(data);
+    for (const path of ['clearinghouse/**', 'effects/**', 'verification/**', 'runtime/**', 'gitlab/**',
+      'solutions/**', 'trust/**', 'dsh/**', 'skills/**', 'scripts/**', '.gitlab-ci.yml',
+      'design.md', 'AGENTS.md', 'docs/**/*.md', '**/*.test.ts'])
+      if (!include.includes(path) || !rules.some(rule => rule.path === path)) failures.push(review + ' missing ' + path);
+  } catch { failures.push(review + ' invalid configuration'); }
+  return failures;
+}
+
 export function checkArchitecture(root: string) {
   const failures: string[] = [];
   for (const dir of ['constitution', 'policy', 'sop', 'bot'])
@@ -174,7 +250,9 @@ export function checkArchitecture(root: string) {
   const ci = join(root, '.gitlab-ci.yml');
   if (!existsSync(ci)) failures.push('.gitlab-ci.yml missing');
   else failures.push(...inspectCi(readFileSync(ci, 'utf8')));
-  for (const file of globSync('{clearinghouse,effects,verification,runtime,gitlab}/src/**/*.ts', { cwd: root }))
+  failures.push(...inspectGovernance(root));
+  for (const file of globSync(['{clearinghouse,effects,verification,runtime,gitlab}/src/**/*.ts',
+    'solutions/**/src/**/*.ts'], { cwd: root }))
     failures.push(...inspectSource(file, readFileSync(join(root, file), 'utf8')));
   return failures;
 }

@@ -1,0 +1,9 @@
+# Illustrative owner-confirmed record. Replace the example evidence with the owner's decision.
+constraints:
+  - id: checkout-confirmation-consent
+    constraint: A withdrawn delivery preference excludes the recipient even if the checkout was eligible at snapshot time.
+    resourceScope: checkout/confirmations
+    owner: checkout
+    evidenceUrls: ["https://gitlab.example.org/platform/detent/-/issues/1#note_1"]
+    reviewDate: "2027-03-14"
+    status: confirmed

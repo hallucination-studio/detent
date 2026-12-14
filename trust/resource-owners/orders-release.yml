@@ -1,0 +1,25 @@
+resourceScope: orders/prod
+owner: platform-delivery
+riskTier: T3-A
+dataClassification: internal
+destinationMaxClassification: internal
+authoritySensitiveKeys: [registryVisibility, serviceAccount]
+invariants:
+  - Protected build and matching pre-production receipt for the same image
+  - Fresh CAS baseline and healthy canary before each increase
+  - DDL requires T4 review by independent DBA and technical lead
+baseline: Owner-observed deployment SHA and immutable registry digest
+recovery: Hold writes and restore the verified baseline on SLO breach
+indirectEffects: [Traffic shifts to the new revision]
+unknowns: [Delayed work beyond the observation window]
+families:
+  artifact.publish:
+    namespaces: [orders]
+    visibility: [private]
+    allowAutoConsumption: false
+  pointer.switch:
+    keys: [orders/prod]
+    currentVersion: "1111111111111111111111111111111111111111"
+    recoveryAnchor: "1111111111111111111111111111111111111111"
+    maxTtlSeconds: 600
+    maxStepPercent: 5

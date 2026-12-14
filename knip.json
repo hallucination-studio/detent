@@ -1,15 +1,9 @@
 {
   "entry": [
-    "clearinghouse/src/index.ts",
-    "effects/src/index.ts",
-    "verification/src/index.ts",
-    "runtime/src/index.ts",
-    "gitlab/src/index.ts",
-    "gitlab/src/server.ts",
+    "{clearinghouse,effects,verification,runtime,gitlab}/src/index.ts",
+    "solutions/*/src/index.ts",
     "scripts/run-live-323-324.ts",
-    "scripts/ensure-deps.ts",
-    "{clearinghouse,effects,verification,runtime,gitlab,scripts}/tests/**/*.test.ts"
+    "scripts/ensure-deps.ts"
   ],
-  "project": ["{clearinghouse,effects,verification,runtime,gitlab,scripts}/**/*.ts"],
-  "ignoreDependencies": ["cron-parser"]
+  "project": ["{clearinghouse,effects,verification,runtime,gitlab,solutions,scripts}/**/*.ts"]
 }

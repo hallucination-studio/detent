@@ -9,6 +9,15 @@ const runtime = 'runtime/src/a/b.ts';
 const effects = 'effects/src/families/file.ts';
 const verification = 'verification/src/oracles.ts';
 const gitlab = 'gitlab/src/control/entry.ts';
+const release = 'solutions/release/src/nested/adapter.ts';
+const review = '.opencodereview/rule.json';
+const orders = 'trust/resource-owners/orders-release.yml';
+const checkout = 'trust/resource-owners/checkout-confirmations.yml';
+const standing = 'trust/authorization/standing-grants.yml';
+const skill = 'skills/release/SKILL.md';
+const manifest = 'solutions/release/manifest.json';
+const evaluation = 'evaluations/invariants/release-invariants.json';
+const knowledge = 'knowledge/constraints.yml';
 
 it.each(['order', 'notification', 'membership', 'email', 'opt_out', 'unsubscribe', 'reminder', 'container',
   'canary', 'image_digest', 'kube', 'jumpserver'])('checks comments and strings for %s', word => {
@@ -21,7 +30,7 @@ it.each(['setTimeout(fn, 5)', 'globalThis.setInterval(fn)', 'globalThis["setImme
     expect(inspectSource(ledger, code).join()).toContain('active scheduling');
   });
 
-it.each([ledger, effects, verification, runtime, gitlab])('inspects production declarations and catches in %s', path => {
+it.each([ledger, effects, verification, runtime, gitlab, release])('inspects production declarations and catches in %s', path => {
   for (const text of ['class InMemoryStore {}','const myInMemoryAdapter = 1','type InMemoryDB = {}'])
     expect(inspectSource(path, text).join()).toContain('InMemory');
   for (const text of ['try {} catch {}','try {} catch (err) { /* skip */ }', 'p.catch(() => {})'])
@@ -40,10 +49,12 @@ it.each([effects, verification, runtime, gitlab])('blocks regex routing but acce
 let root: string;
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'guard-'));
-  mkdirSync(join(root, 'docs'));
-  mkdirSync(join(root, 'dsh'));
-  copyFileSync('.gitlab-ci.yml', join(root, '.gitlab-ci.yml'));
-  for (const path of ['docs/CORE.md', 'design.md', 'dsh/lab.patch.yml', 'dsh/hot-chat.patch.yml', 'dsh/LAB_AGENTS.md']) copyFileSync(path, join(root, path));
+  for (const path of ['.gitlab-ci.yml', 'docs/CORE.md', 'design.md', 'dsh/lab.patch.yml',
+    'dsh/hot-chat.patch.yml', 'dsh/LAB_AGENTS.md', review, orders, checkout, standing, skill, manifest,
+    evaluation, knowledge]) {
+    mkdirSync(join(root, dirname(path)), { recursive: true });
+    copyFileSync(path, join(root, path));
+  }
 });
 afterEach(() => rmSync(root, { recursive: true }));
 
@@ -91,14 +102,64 @@ it.each(['docs/CORE.md', 'design.md'])('requires the core maxim in %s', path => 
   rmSync(join(root, path));
   expect(checkArchitecture(root)).toEqual([path + ' missing maxim']);
 });
-it('finds nested production files and leaves later waves and test fixtures alone', () => {
-  for (const path of ['skills/x.ts','experiments/x.ts','runtime/x.ts','effects/tests/x.ts','README.md',ledger]) {
+it('finds nested production files and leaves test fixtures alone', () => {
+  for (const path of ['skills/x.ts','experiments/x.ts','runtime/x.ts','effects/tests/x.ts','README.md',ledger,
+    'solutions/release/tests/example.ts']) {
     mkdirSync(join(root, dirname(path)), { recursive: true });
     writeFileSync(join(root, path), 'class InMemoryStore {}');
   }
   expect(checkArchitecture(root)).toEqual([ledger + ':1 InMemory production binding']);
   writeFileSync(join(root, ledger), 'const budget = 3');
   expect(checkArchitecture(root)).toEqual([]);
+});
+
+it('includes nested solution production code and requires a manifest', () => {
+  mkdirSync(join(root, dirname(release)), { recursive: true });
+  writeFileSync(join(root, release), 'class InMemoryStore {}\ntry {} catch {}');
+  const failures = checkArchitecture(root);
+  expect(failures).toContain(release + ':1 InMemory production binding');
+  expect(failures).toContain(release + ':2 empty catch');
+  rmSync(join(root, manifest));
+  expect(checkArchitecture(root)).toContain(manifest + ' missing');
+});
+
+it.each([
+  [checkout, 'maxTotalInvocations: 100', 'maxTotalInvocations: -1', 'invalid resource owner contract'],
+  [orders, 'maxStepPercent: 5', 'maxStepPercent: 101', 'invalid resource owner contract'],
+  [standing, 'deltaAuthority: false', 'deltaAuthority: true', 'invalid standing grant'],
+  [standing, '2027-01-13', '2027-01-14', 'invalid standing grant'],
+  [standing, 'maxPerDay: 6', 'maxPerDay: 0', 'invalid standing grant'],
+  [standing, 'orders/prod', 'checkout/confirmations', 'ineligible scope'],
+  [skill, 'description:', 'unknown:', 'INVALID_FRONTMATTER'],
+  [skill, '1. ', 'Step 1: call ', 'SCRIPTED_SKILL'],
+  [skill, '1. ', 'glpat-unsafe ', 'SENSITIVE_CONTENT'],
+  [manifest, '"grantsProductionAuthority": false', '"grantsProductionAuthority": true', 'MATURITY_AUTHORITY_VIOLATION'],
+  [manifest, '"grantsProductionAuthority": false,', '', 'MATURITY_AUTHORITY_VIOLATION'],
+  [evaluation, '"id":', 'id:', 'INVALID_EVALUATION'],
+  [knowledge, 'status: confirmed', 'status: automated', 'INVALID_KNOWLEDGE'],
+  [review, 'solutions/**', 'unknown/**', 'missing solutions/**'],
+])('detects governance drift in %s for %s', (file, before, after, message) => {
+  writeFileSync(join(root, file), readFileSync(file, 'utf8').replace(before, after));
+  expect(checkArchitecture(root).join()).toContain(message);
+});
+
+it.each(['bot', 'constitution', 'policy', 'sop'])('rejects retired review references to %s', name => {
+  const data = JSON.parse(readFileSync(review, 'utf8'));
+  data.rules.push({ path: '/' + name + '/**', rule: 'stale' });
+  writeFileSync(join(root, review), JSON.stringify(data));
+  expect(checkArchitecture(root)).toContain(review + ' retired path');
+});
+
+it('uses byte size for review rules and fails closed on malformed JSON and missing evaluations', () => {
+  const data = JSON.parse(readFileSync(review, 'utf8'));
+  data.rules[0].rule = '文'.repeat(8192);
+  writeFileSync(join(root, review), JSON.stringify(data));
+  expect(checkArchitecture(root)).toContain(review + ' exceeds 24 KiB');
+  writeFileSync(join(root, review), '{');
+  rmSync(join(root, evaluation));
+  expect(checkArchitecture(root)).toEqual(expect.arrayContaining([
+    review + ' invalid configuration', evaluation + ' MISSING_FILE',
+  ]));
 });
 
 it('checks nested runtime code for scenario coupling', () => {

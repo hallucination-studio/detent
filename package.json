@@ -6,6 +6,7 @@
     "node": "^24.22.3 || >=26.13.1"
   },
   "scripts": {
+    "start:detent": "node --env-file-if-exists=.env --import tsx gitlab/src/server.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "test": "vitest run",

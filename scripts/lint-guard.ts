@@ -2,7 +2,7 @@ import { existsSync, globSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { parse } from 'yaml';
+import { parse, parseAllDocuments } from 'yaml';
 import { z } from 'zod';
 import { parseSync, Visitor, type CallExpression, type NewExpression } from 'oxc-parser';
 
@@ -54,6 +54,7 @@ function inspectProfile(file: string, source: string) {
 export function inspectSource(file: string, source: string) {
   const failures: string[] = [];
   const ledger = file.startsWith('clearinghouse/src/');
+  const gitlab = file.startsWith('gitlab/src/');
   const fail = (offset: number, rule: string) => {
     failures.push(file + ':' + source.slice(0, offset).split(/\r?\n/).length + ' ' + rule);
   };
@@ -69,6 +70,14 @@ export function inspectSource(file: string, source: string) {
   }
   const { program, errors } = parseSync(file, source);
   for (const error of errors) fail(error.labels[0]?.start ?? 0, 'syntax ' + error.message);
+  const inspectSql = (text: string, offset: number) => {
+    const ddl = /\bcreate\s+(?:(?:temporary|temp|virtual)\s+)?table\s+(?:if\s+not\s+exists\s+)?(?:\w+\.)?([^\s(;]*)/gi;
+    for (const match of text.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, ' ').matchAll(ddl)) {
+      const table = match[1].toLowerCase().replace(/^["'`\[]|["'`\]]$/g, '');
+      if (!['inbox','approval_proposals','approval_votes'].includes(table))
+        fail(offset + match.index, 'forbidden GitLab table');
+    }
+  };
   const checkCall = (node: CallExpression | NewExpression) => {
     const callee = node.callee;
     const name = callee.type === 'Identifier' ? callee.name :
@@ -80,7 +89,8 @@ export function inspectSource(file: string, source: string) {
         /\b(?:intent|prompt|userIntent|userInput|issueText|issueBody|userMessage)\b/i.test(source.slice(node.start, node.end)))
       fail(node.start, 'intent routing');
     if (name === 'catch' && arg && (arg.type === 'ArrowFunctionExpression' || arg.type === 'FunctionExpression') &&
-        arg.body?.type === 'BlockStatement' && !arg.body.body.length) fail(node.start, 'empty catch');
+        arg.body?.type === 'BlockStatement' && !arg.body.body.some(s => s.type !== 'EmptyStatement'))
+      fail(node.start, 'empty catch');
   };
   new Visitor({
     Identifier(node) {
@@ -91,13 +101,55 @@ export function inspectSource(file: string, source: string) {
       if (!node.body.body.some(statement => statement.type !== 'EmptyStatement')) fail(node.start, 'empty catch');
     },
     Literal(node) {
-      if (!ledger && 'regex' in node && intentKeyword.test(node.regex.pattern)) fail(node.start, 'intent routing');
+      if (!ledger && 'regex' in node && intentKeyword.test(node.regex.pattern)) {
+        const locator = /(?:^|\n)[ \t]*(?:同意|approve)[ \t]+(D-[A-F0-9]{8})\b[ \t]*(?=\r?$|\n)/gi;
+        if (file !== 'gitlab/src/approvals.ts' || node.regex.pattern !== locator.source) fail(node.start, 'intent routing');
+      }
+      if (gitlab && typeof node.value === 'string') inspectSql(node.value, node.start);
       if (ledger && typeof node.value === 'string' && scheduling.test(node.value)) fail(node.start, 'active scheduling');
+    },
+    TemplateLiteral(node) {
+      if (gitlab) inspectSql(node.quasis.map(q => q.value.cooked ?? q.value.raw).join('?'), node.start);
+    },
+    ArrayExpression(node) {
+      if (!gitlab) return;
+      const values = node.elements.map(e => e?.type === 'Literal' ? e.value :
+        e?.type === 'TemplateLiteral' ? e.quasis[0].value.cooked : null);
+      if (values.some(v => typeof v === 'string' && v.startsWith('bot::')) && !isDeepStrictEqual(values,
+        ['bot::working','bot::waiting-approval','bot::deploying','bot::done','bot::blocked']))
+        fail(node.start, 'invalid coarse labels');
     },
     CallExpression: checkCall,
     NewExpression: checkCall,
   }).visit(program);
   return [...new Set(failures)];
+}
+
+function inspectCi(source: string) {
+  const file = '.gitlab-ci.yml';
+  const failures: string[] = [];
+  try {
+    const docs = parseAllDocuments(source);
+    if (docs.length !== 2 || docs.some(d => d.errors.length)) throw Error('invalid YAML');
+    const [header, ci] = docs.map(doc => doc.toJS({ maxAliasCount: 0 }));
+    const name = '^(|[a-z][a-z0-9_-]{0,62})$';
+    const inputs = header?.spec?.inputs;
+    const regex: Record<string, string> = { resource_scope: '^(|[a-z][a-z0-9_/-]{0,126})$',
+      change_digest: '^(|[a-f0-9]{64})$', service: name, target_env: name };
+    for (const key of ['purpose','issue_ref','unit_id','grant_id','mr_iid','service','target_env','resource_scope','change_digest']) {
+      const input = inputs?.[key];
+      if (input?.type !== (key === 'mr_iid' ? 'number' : 'string') ||
+          input.default !== (key === 'mr_iid' ? 0 : key === 'purpose' ? 'default' : '') ||
+          (regex[key] && input.regex !== regex[key]) || (key === 'service' && 'options' in input))
+        failures.push(file + ' invalid input ' + key);
+    }
+    for (const job of ['independent-verify','protected-execute','scheduled-reconcile','scheduled-evolution-audit','protected-evolution-gate'])
+      if (!ci?.[job]?.id_tokens?.DETENT_OIDC_TOKEN?.aud) failures.push(file + ' missing id_tokens in ' + job);
+    for (const [job, group] of [['protected-execute', 'effect-$[[ inputs.resource_scope ]]'],
+      ['protected-evolution-gate', 'evolution-mr-$[[ inputs.mr_iid ]]']])
+      if (ci?.[job]?.resource_group !== group) failures.push(file + ' invalid resource_group in ' + job);
+  } catch { failures.push(file + ' invalid YAML'); }
+  return failures;
 }
 
 export function checkArchitecture(root: string) {
@@ -119,7 +171,10 @@ export function checkArchitecture(root: string) {
         failures.push(file + ' scenario script');
     }
   }
-  for (const file of globSync('{clearinghouse,effects,verification,runtime}/src/**/*.ts', { cwd: root }))
+  const ci = join(root, '.gitlab-ci.yml');
+  if (!existsSync(ci)) failures.push('.gitlab-ci.yml missing');
+  else failures.push(...inspectCi(readFileSync(ci, 'utf8')));
+  for (const file of globSync('{clearinghouse,effects,verification,runtime,gitlab}/src/**/*.ts', { cwd: root }))
     failures.push(...inspectSource(file, readFileSync(join(root, file), 'utf8')));
   return failures;
 }

@@ -8,6 +8,7 @@ const ledger = 'clearinghouse/src/nested/file.ts';
 const runtime = 'runtime/src/a/b.ts';
 const effects = 'effects/src/families/file.ts';
 const verification = 'verification/src/oracles.ts';
+const gitlab = 'gitlab/src/control/entry.ts';
 
 it.each(['order', 'notification', 'membership', 'email', 'opt_out', 'unsubscribe', 'reminder', 'container',
   'canary', 'image_digest', 'kube', 'jumpserver'])('checks comments and strings for %s', word => {
@@ -20,7 +21,7 @@ it.each(['setTimeout(fn, 5)', 'globalThis.setInterval(fn)', 'globalThis["setImme
     expect(inspectSource(ledger, code).join()).toContain('active scheduling');
   });
 
-it.each([ledger, effects, verification, runtime])('inspects production declarations and catches in %s', path => {
+it.each([ledger, effects, verification, runtime, gitlab])('inspects production declarations and catches in %s', path => {
   for (const text of ['class InMemoryStore {}','const myInMemoryAdapter = 1','type InMemoryDB = {}'])
     expect(inspectSource(path, text).join()).toContain('InMemory');
   for (const text of ['try {} catch {}','try {} catch (err) { /* skip */ }', 'p.catch(() => {})'])
@@ -29,7 +30,7 @@ it.each([ledger, effects, verification, runtime])('inspects production declarati
   expect(inspectSource(path, 'try { db.run() } catch (err) { throw err }')).toEqual([]);
 });
 
-it.each([effects, verification, runtime])('blocks regex routing but accepts structural validation in %s', path => {
+it.each([effects, verification, runtime, gitlab])('blocks regex routing but accepts structural validation in %s', path => {
   for (const code of ['if (/发布|上线/.test(s)) run()', "new RegExp('deploy|restart')",
     'const pattern = /rollback/i', 'router.test(userIntent)', 'prompt.match(/foo/)'])
     expect(inspectSource(path, code).join()).toContain('intent routing');
@@ -41,9 +42,44 @@ beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'guard-'));
   mkdirSync(join(root, 'docs'));
   mkdirSync(join(root, 'dsh'));
+  copyFileSync('.gitlab-ci.yml', join(root, '.gitlab-ci.yml'));
   for (const path of ['docs/CORE.md', 'design.md', 'dsh/lab.patch.yml', 'dsh/hot-chat.patch.yml', 'dsh/LAB_AGENTS.md']) copyFileSync(path, join(root, path));
 });
 afterEach(() => rmSync(root, { recursive: true }));
+
+it('allows only transport and approval storage under gitlab/src', () => {
+  for (const name of ['inbox','approval_proposals','approval_votes'])
+    expect(inspectSource(gitlab, 'db.exec("CREATE TABLE IF NOT EXISTS ' + name + ' (id TEXT) STRICT")')).toEqual([]);
+  for (const text of ['CREATE TABLE jobs', 'create TEMP table if not exists "business"', 'CREATE TABLE main.steps',
+    'CREATE TABLE "inbox-extra"', 'CREATE TABLE ${name}', 'CREATE TABLE inbox (id TEXT); CREATE TABLE IF NOT EXISTS runs']) {
+    expect(inspectSource(gitlab, 'db.exec(`' + text + '`)').join()).toContain('forbidden GitLab table');
+  }
+  mkdirSync(join(root, dirname(gitlab)), { recursive: true });
+  writeFileSync(join(root, gitlab), "db.exec('create table workflow')");
+  expect(checkArchitecture(root).join()).toContain('forbidden GitLab table');
+  expect(inspectSource('gitlab/src/approvals.ts', 'const match = /approve|deploy/').join()).toContain('intent routing');
+});
+
+it('pins the five ordered coarse labels', () => {
+  const labels = ['bot::working','bot::waiting-approval','bot::deploying','bot::done','bot::blocked'];
+  expect(inspectSource(gitlab, 'const states = ' + JSON.stringify(labels))).toEqual([]);
+  for (const changed of [labels.slice(0,4), labels.toReversed(), [...labels, 'bot::other']])
+    expect(inspectSource(gitlab, 'const states = ' + JSON.stringify(changed)).join()).toContain('invalid coarse labels');
+});
+
+it.each([
+  ['mr_iid: {type: number', 'mr_iid: {type: string', 'input mr_iid'],
+  ['[a-z0-9_/-]', '[A-Z]', 'input resource_scope'],
+  ['[a-f0-9]{64}', '[a-f0-9]{8}', 'input change_digest'],
+  ['service: {type:', 'service: {options: [only], type:', 'input service'],
+  ['[a-z0-9_-]', '[0-9]', 'input service'],
+  ['id_tokens:', 'tokens:', 'missing id_tokens'],
+  ['resource_group:', 'resource:', 'invalid resource_group'],
+])('rejects CI drift in %s', (before, after, reason) => {
+  const path = join(root, '.gitlab-ci.yml');
+  writeFileSync(path, readFileSync(path, 'utf8').replace(before, after));
+  expect(checkArchitecture(root).join()).toContain(reason);
+});
 
 it.each(['bot','constitution','policy','sop'])('rejects even an empty %s directory', dir => {
   mkdirSync(join(root, dir));

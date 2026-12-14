@@ -4,10 +4,12 @@
     "effects/src/index.ts",
     "verification/src/index.ts",
     "runtime/src/index.ts",
+    "gitlab/src/index.ts",
+    "gitlab/src/server.ts",
     "scripts/run-live-323-324.ts",
     "scripts/ensure-deps.ts",
-    "{clearinghouse,effects,verification,runtime,scripts}/tests/**/*.test.ts"
+    "{clearinghouse,effects,verification,runtime,gitlab,scripts}/tests/**/*.test.ts"
   ],
-  "project": ["{clearinghouse,effects,verification,runtime,scripts}/**/*.ts"],
+  "project": ["{clearinghouse,effects,verification,runtime,gitlab,scripts}/**/*.ts"],
   "ignoreDependencies": ["cron-parser"]
 }

@@ -1,79 +1,101 @@
 spec:
   inputs:
-    purpose: {type: string, options: [delivery, skills, sop], default: delivery}
-    project_id: {type: number, default: 0}
-    issue_iid: {type: number, default: 0}
-    proposal_note_id: {type: number, default: 0}
-    manifest_sha256: {type: string, regex: '^([0-9a-f]{64})?$', default: ''}
-    service: {type: string, regex: '^([a-z][a-z0-9_-]{0,62})?$', default: ''}
-    target_env: {type: string, regex: '^([a-z][a-z0-9_-]{0,62})?$', default: ''}
+    purpose: {type: string, default: "default"}
+    issue_ref: {type: string, default: ""}
+    unit_id: {type: string, default: ""}
+    resource_scope: {type: string, default: "", regex: '^(|[a-z][a-z0-9_/-]{0,126})$'}
+    change_digest: {type: string, default: "", regex: '^(|[a-f0-9]{64})$'}
+    grant_id: {type: string, default: ""}
     mr_iid: {type: number, default: 0}
-    head_sha: {type: string, default: ''}
+    service: {type: string, default: "", regex: '^(|[a-z][a-z0-9_-]{0,62})$'}
+    target_env: {type: string, default: "", regex: '^(|[a-z][a-z0-9_-]{0,62})$'}
 ---
 workflow:
-  name: 'detent-$[[ inputs.purpose ]]-$[[ inputs.project_id ]]-$[[ inputs.issue_iid ]]-$[[ inputs.manifest_sha256 ]]'
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "pipeline" || $CI_PIPELINE_SOURCE == "web")'
-stages: [check, delivery]
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "schedule")'
+
+stages: [verify, execute, reconcile, audit]
+default:
+  image: node:26.15.0
+
 variables:
   DETENT_PURPOSE: '$[[ inputs.purpose ]]'
-  TARGET_ENV: '$[[ inputs.target_env ]]'
+  DETENT_ISSUE_REF: '$[[ inputs.issue_ref ]]'
+  DETENT_UNIT_ID: '$[[ inputs.unit_id ]]'
+  DETENT_RESOURCE_SCOPE: '$[[ inputs.resource_scope ]]'
+  DETENT_CHANGE_DIGEST: '$[[ inputs.change_digest ]]'
+  DETENT_GRANT_ID: '$[[ inputs.grant_id ]]'
   DETENT_SERVICE: '$[[ inputs.service ]]'
-  DETENT_INPUT: '{"projectId":$[[ inputs.project_id ]],"issueIid":$[[ inputs.issue_iid ]],"proposalNoteId":$[[ inputs.proposal_note_id ]],"manifest_sha256":"$[[ inputs.manifest_sha256 ]]"}'
-  DETENT_MR_IID: '$[[ inputs.mr_iid ]]'
-  DETENT_HEAD_SHA: '$[[ inputs.head_sha ]]'
+  DETENT_TARGET_ENV: '$[[ inputs.target_env ]]'
 
-.protected:
-  image: node:26.15.0
-  tags: [detent-protected]
-  before_script: [node scripts/ensure-deps.ts]
-
-protected-mr-gate:
-  extends: .protected
-  stage: check
-  resource_group: 'detent-mr-gate-$[[ inputs.mr_iid ]]'
-  variables: {GIT_DEPTH: "0"}
-  rules:
-    - if: '($CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "pipeline") && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($DETENT_PURPOSE == "skills" || $DETENT_PURPOSE == "sop")'
-  script: [node --import tsx policy/mr-gate.ts]
-
-compile-delivery:
-  extends: .protected
-  stage: check
-  rules: &delivery_rules
-    - if: '$DETENT_PURPOSE == "delivery" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "trigger" || $CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "web")'
-  script:
-    - node --import tsx policy/compile-sop.ts > detent-child.yml
-  artifacts: {paths: [detent-child.yml], expire_in: 1 day}
-
-protected-delivery:
-  stage: delivery
-  rules: *delivery_rules
-  needs: [compile-delivery]
-  trigger:
-    include: [{artifact: detent-child.yml, job: compile-delivery}]
-    strategy: mirror
-    forward: {pipeline_variables: false, yaml_variables: false}
 verify-default:
-  extends: .protected
-  before_script: [npm ci --ignore-scripts --no-audit --no-fund]
-  stage: check
+  stage: verify
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
+    - npm ci --ignore-scripts --no-audit --no-fund
     - npm run check
     - npm run build
 
-publish-readonly-rules:
-  stage: delivery
-  image: node:26.15.0
-  tags: [detent-rules-publisher]
-  resource_group: detent-rules-publisher
-  needs: [verify-default]
+.protected:
+  tags: [detent-protected]
+  before_script: [node scripts/ensure-deps.ts]
+  dependencies: []
+  artifacts:
+    access: maintainer
+    paths: [detent-evidence.json]
+
+independent-verify:
+  extends: .protected
+  stage: verify
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "verify"'
+  id_tokens:
+    DETENT_OIDC_TOKEN: {aud: "detent:verify"}
+  script: [node --import tsx gitlab/src/dispatcher.ts verify]
+
+protected-execute:
+  extends: .protected
+  stage: execute
+  environment: detent-protected
+  resource_group: 'effect-$[[ inputs.resource_scope ]]'
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "execute" && $DETENT_RESOURCE_SCOPE != ""'
+  id_tokens:
+    DETENT_OIDC_TOKEN: {aud: "detent:execute"}
   script:
-    - node scripts/ensure-deps.ts
-    - node --import tsx policy/publish-rules.ts
+    - node --import tsx gitlab/src/dispatcher.ts execute '$[[ inputs.resource_scope ]]'
+
+scheduled-reconcile:
+  extends: .protected
+  stage: reconcile
+  resource_group: detent-reconcile
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || ($CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "reconcile")'
+  id_tokens:
+    DETENT_OIDC_TOKEN: {aud: "detent:reconcile"}
+  script: [node --import tsx gitlab/src/dispatcher.ts reconcile]
+
+scheduled-evolution-audit:
+  extends: .protected
+  stage: audit
+  needs: []
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  id_tokens:
+    DETENT_OIDC_TOKEN: {aud: "detent:audit"}
+  script: [node --import tsx gitlab/src/dispatcher.ts audit]
+
+protected-evolution-gate:
+  extends: .protected
+  stage: verify
+  resource_group: 'evolution-mr-$[[ inputs.mr_iid ]]'
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "evolution_gate"'
+  id_tokens:
+    DETENT_OIDC_TOKEN: {aud: "detent:evolution_gate"}
+  script:
+    - node --import tsx gitlab/src/dispatcher.ts evolution_gate '$[[ inputs.mr_iid ]]'

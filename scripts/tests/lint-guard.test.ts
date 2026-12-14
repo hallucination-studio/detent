@@ -1,10 +1,11 @@
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { checkArchitecture, inspectSource } from '../lint-guard.js';
 
 const ledger = 'clearinghouse/src/nested/file.ts';
+const runtime = 'runtime/src/a/b.ts';
 const effects = 'effects/src/families/file.ts';
 const verification = 'verification/src/oracles.ts';
 
@@ -19,7 +20,7 @@ it.each(['setTimeout(fn, 5)', 'globalThis.setInterval(fn)', 'globalThis["setImme
     expect(inspectSource(ledger, code).join()).toContain('active scheduling');
   });
 
-it.each([ledger, effects, verification])('inspects production declarations and catches in %s', path => {
+it.each([ledger, effects, verification, runtime])('inspects production declarations and catches in %s', path => {
   for (const text of ['class InMemoryStore {}','const myInMemoryAdapter = 1','type InMemoryDB = {}'])
     expect(inspectSource(path, text).join()).toContain('InMemory');
   for (const text of ['try {} catch {}','try {} catch (err) { /* skip */ }', 'p.catch(() => {})'])
@@ -28,7 +29,7 @@ it.each([ledger, effects, verification])('inspects production declarations and c
   expect(inspectSource(path, 'try { db.run() } catch (err) { throw err }')).toEqual([]);
 });
 
-it.each([effects, verification])('blocks regex routing but accepts structural validation in %s', path => {
+it.each([effects, verification, runtime])('blocks regex routing but accepts structural validation in %s', path => {
   for (const code of ['if (/发布|上线/.test(s)) run()', "new RegExp('deploy|restart')",
     'const pattern = /rollback/i', 'router.test(userIntent)', 'prompt.match(/foo/)'])
     expect(inspectSource(path, code).join()).toContain('intent routing');
@@ -39,7 +40,8 @@ let root: string;
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), 'guard-'));
   mkdirSync(join(root, 'docs'));
-  for (const path of ['docs/CORE.md', 'design.md']) copyFileSync(path, join(root, path));
+  mkdirSync(join(root, 'dsh'));
+  for (const path of ['docs/CORE.md', 'design.md', 'dsh/lab.patch.yml', 'dsh/hot-chat.patch.yml', 'dsh/LAB_AGENTS.md']) copyFileSync(path, join(root, path));
 });
 afterEach(() => rmSync(root, { recursive: true }));
 
@@ -61,4 +63,56 @@ it('finds nested production files and leaves later waves and test fixtures alone
   expect(checkArchitecture(root)).toEqual([ledger + ':1 InMemory production binding']);
   writeFileSync(join(root, ledger), 'const budget = 3');
   expect(checkArchitecture(root)).toEqual([]);
+});
+
+it('checks nested runtime code for scenario coupling', () => {
+  mkdirSync(join(root, dirname(runtime)), { recursive: true });
+  writeFileSync(join(root, runtime), 'const subject = "membership";');
+  expect(checkArchitecture(root)).toEqual([runtime + ':1 scenario word']);
+});
+
+it.each(['tool-bash', 'tool-fs', 'tool-fs-search', 'tool-todo', 'tool-subagent'])(
+  'keeps %s enabled in the lab', plugin => {
+    const file = 'dsh/lab.patch.yml';
+    const path = join(root, file);
+    writeFileSync(path, readFileSync(path, 'utf8') + '\n- id: ' + plugin + '\n  disabled: true\n');
+    expect(checkArchitecture(root)).toContain(file + ' ' + plugin + ' must stay enabled');
+  });
+
+it.each(['lab', 'hot-chat'])('locks %s plugin, instruction, skills and MCP boundaries', mode => {
+  const file = 'dsh/' + mode + '.patch.yml';
+  const path = join(root, file);
+  const original = readFileSync(path, 'utf8');
+  for (const [before, after, rule] of [
+    ['tool-web\n  disabled: true', 'tool-web\n  disabled: false', 'tool-web must be disabled'],
+    ['projectRootMarkers: []', 'projectRootMarkers: [".git"]', 'agent-instructions configuration drift'],
+    ['["AGENTS.md"]', '["CLAUDE.md"]', 'agent-instructions configuration drift'],
+    ['includeDefaultRoots: false', 'includeDefaultRoots: true', 'skill-filesystem configuration drift'],
+    ['BOT_TURN_TOKEN', 'UNTRUSTED', 'mcp-manager configuration drift'],
+  ]) {
+    writeFileSync(path, original.replace(before, after));
+    expect(checkArchitecture(root)).toContain(file + ' ' + rule);
+  }
+  writeFileSync(path, original + '\n- id: tool-todo\n  disabled: true\n');
+  expect(checkArchitecture(root)).toContain(file + ' tool-todo must stay enabled');
+  writeFileSync(path, original + '\n- id: tool-web\n  disabled: false\n');
+  expect(checkArchitecture(root)).toContain(file + ' duplicate plugin');
+  rmSync(path);
+  expect(checkArchitecture(root)).toContain(file + ' missing');
+});
+
+it.each(['tool-bash', 'tool-fs', 'tool-fs-search'])('keeps %s out of fast chat', plugin => {
+  const file = 'dsh/hot-chat.patch.yml';
+  const path = join(root, file);
+  writeFileSync(path, readFileSync(path, 'utf8').replace(plugin + '\n  disabled: true', plugin + '\n  disabled: false'));
+  expect(checkArchitecture(root)).toContain(file + ' ' + plugin + ' must be disabled');
+});
+
+it('rejects verbose and scenario-specific engineering contracts', () => {
+  const file = 'dsh/LAB_AGENTS.md';
+  for (const text of ['order', 'notification', 'membership', 'email', 'opt-out', 'deduplication',
+    '订单', '退订', '1. Inspect the workspace', 'Step 1', 'boundary\n'.repeat(40)]) {
+    writeFileSync(join(root, file), text);
+    expect(checkArchitecture(root).join()).toContain(file);
+  }
 });

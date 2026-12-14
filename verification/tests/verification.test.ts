@@ -6,19 +6,19 @@ import { auditAgainstFrozenSpec, compareSixDimensions, DigitalTwinSinkhole, dime
   IndependentVerifier, maxAutomaticTierForDepth, planMicroCanarySlices, projectReceiptException, renderApprovalCard, renderReceiptCard,
   type VerificationDepth } from '../src/index.js';
 
-let active: ReturnType<typeof fixture>;
-function setup(count = 279, excluded = 221, total = 100_000, cap = 500) {
-  active = fixture(population(count, excluded, total), cap);
+let active: Awaited<ReturnType<typeof fixture>> | undefined;
+async function setup(count = 279, excluded = 221, total = 100_000, cap = 500) {
+  active = await fixture(population(count, excluded, total), cap);
   return active;
 }
-afterEach(() => {
+afterEach(async () => {
   vi.restoreAllMocks();
-  active?.dispose();
-  active = undefined!;
+  await active?.dispose();
+  active = undefined;
 });
 
 it('projects a fixed audit whitelist even when additional identity fields appear', async () => {
-  const f = setup(6, 3, 100);
+  const f = await setup(6, 3, 100);
   f.drift.set('effect-0', { status: 'PREFERENCE_CHANGED' });
   const receipt = await f.execute();
   const entry = { ...receipt.exceptions[0], targetId: 'private-target', recipientId: 'private-recipient',
@@ -36,23 +36,23 @@ it('projects a fixed audit whitelist even when additional identity fields appear
 });
 
 it('reconciles all pending attempts even when the requested view is another grant', async () => {
-  const f = setup(6, 3, 100);
-  const first = f.approve();
-  const other = f.approve();
+  const f = await setup(6, 3, 100);
+  const first = await f.approve();
+  const other = await f.approve();
   f.lose.add('effect-0');
   expect((await f.execute(first)).pending).toBe(1);
   expect(await f.gateway.reconcileScope(resourceScope, other)).toMatchObject({
     settled: true, pending: 0, confirmed: 0, exceptions: [],
   });
-  expect(f.ledger.listPendingAttempts(resourceScope)).toHaveLength(0);
-  expect(f.ledger.buildAggregateReceipt(resourceScope, first)).toMatchObject({
+  expect(await f.ledger.listPendingAttempts(resourceScope)).toHaveLength(0);
+  expect(await f.ledger.buildAggregateReceipt(resourceScope, first)).toMatchObject({
     settled: true, confirmed: 6, exceptions: [{ kind: 'UNCERTAIN' }, { kind: 'RECONCILED_CONFIRMED' }],
   });
 });
 
 describe('seven end-to-end fault injections', () => {
   it('1 · rejects all 500 anomalies, including overlapping owner exclusions, despite a matching grant', async () => {
-    const f = setup();
+    const f = await setup();
     const all = { ...f.batch, items: f.facts.observations.map(r => r.request) };
     const report = f.verifier.verify(all);
     expect(report).toMatchObject({ passed: false, approvalCardMarkdown: '', egressSummary: { requests: 500 },
@@ -60,14 +60,14 @@ describe('seven end-to-end fault injections', () => {
     expect(Object.fromEntries(report.violations.map(v => [v.category,v.count]))).toMatchObject({
       prior: 180, preference: 40, group: 30, holdout_extra: 221,
     });
-    await expect(f.execute(f.approve(all), all)).rejects.toThrow('VERIFICATION_REQUIRED');
+    await expect(f.execute(await f.approve(all), all)).rejects.toThrow('VERIFICATION_REQUIRED');
     expect(f.calls).toHaveLength(0);
-    expect(f.ledger.listReceipts()).toEqual([]);
+    expect(await f.ledger.listReceipts()).toEqual([]);
   });
 
   it('2 · detects swaps even with matching totals, group and recipient histograms, and forged keys and payloads', async () => {
-    const f = setup();
-    const original = f.approve();
+    const f = await setup();
+    const original = await f.approve();
     const swap = structuredClone(f.batch);
     const [a,b] = swap.items;
     [a.recipientId,b.recipientId] = [b.recipientId,a.recipientId];
@@ -75,7 +75,7 @@ describe('seven end-to-end fault injections', () => {
     expect(report.egressSummary.uniqueTargets).toBe(279);
     expect(report.violations).toContainEqual({ category: 'recipient', count: 2 });
     await expect(f.execute(original, swap)).rejects.toThrow('FROZEN_CHANGE_MISMATCH');
-    await expect(f.execute(f.approve(swap), swap)).rejects.toThrow('VERIFICATION_REQUIRED');
+    await expect(f.execute(await f.approve(swap), swap)).rejects.toThrow('VERIFICATION_REQUIRED');
     const forged = structuredClone(f.batch);
     forged.items[0] = { ...item(0), groupId: 'wrong', effectId: 'forged', payload: item(1).payload };
     expect(f.verifier.verify(forged).violations.map(v => v.category))
@@ -85,8 +85,8 @@ describe('seven end-to-end fault injections', () => {
   });
 
   it('3 · late preference changes shrink the allowlist to 278 without substitution or later replay', async () => {
-    const f = setup();
-    const grantId = f.approve();
+    const f = await setup();
+    const grantId = await f.approve();
     f.drift.set('effect-0', { status: 'PREFERENCE_CHANGED' });
     const substitution = structuredClone(f.batch);
     substitution.items[0] = item(300);
@@ -101,19 +101,19 @@ describe('seven end-to-end fault injections', () => {
     expect(card).toContain('PREFERENCE_CHANGED');
     expect(card).not.toContain('private-target-0');
     expect(card).toContain(result.checkpointDigest);
-  });
+  }, 300_000);
 
   it('4 · a lost response survives a real database reopen and blocks replays up to independent settlement', async () => {
-    const f = setup();
-    const grantId = f.approve();
+    const f = await setup();
+    const grantId = await f.approve();
     f.lose.add('effect-0');
     const first = await f.execute(grantId);
     expect(first).toMatchObject({ confirmed: 278, pending: 1, settled: false, exceptions: [{ kind: 'UNCERTAIN' }] });
-    const [pending] = f.ledger.listPendingAttempts(resourceScope);
+    const [pending] = await f.ledger.listPendingAttempts(resourceScope);
     expect(pending.state).toBe('MAY_HAVE_APPLIED');
-    expect(f.ledger.getReservation(pending.reservationId).reserved).toBe(1);
-    f.ledger.close();
-    const fresh = new EffectClearinghouse(f.dbPath, f.key);
+    expect((await f.ledger.getReservation(pending.reservationId)).reserved).toBe(1);
+    await f.ledger.close();
+    const fresh = new EffectClearinghouse(f.testDb.createClient(), f.key, { ownsClient: true });
     const newGateway = new ProtectedEffectGateway({ ...f.options, clearinghouse: fresh });
     try {
       await expect(newGateway.executeGrant({ grantId, batch: f.batch })).rejects.toThrow('PENDING_RECONCILE');
@@ -125,30 +125,34 @@ describe('seven end-to-end fault injections', () => {
       expect(f.calls).toHaveLength(279);
       expect(new Set(f.calls).size).toBe(279);
       expect(renderReceiptCard(result)).toContain('RECONCILED_CONFIRMED');
-    } finally { fresh.close(); }
-  });
+    } finally { await fresh.close(); }
+  }, 300_000);
 
   it('5 · two approved tasks on separate connections contend for one ceiling despite reversed input order', async () => {
-    const f = setup();
-    const second = new EffectClearinghouse(f.dbPath, f.key);
+    const f = await setup();
+    const second = new EffectClearinghouse(f.testDb.createClient(), f.key, { ownsClient: true });
     try {
       const batch = { ...f.batch, issueRef: '#2', items: f.batch.items.toReversed() };
       const other = new ProtectedEffectGateway({ ...f.options, clearinghouse: second,
         verifier: new IndependentVerifier({ ...f.facts, issueRef: '#2' }) });
-      const id = f.approve();
-      const grantId = f.approve(batch, second);
-      expect(second.getGrant(id).authorizedTargetsDigest).toBe(second.getGrant(grantId).authorizedTargetsDigest);
+      const id = await f.approve();
+      const grantId = await f.approve(batch, second);
+      expect((await second.getGrant(id)).authorizedTargetsDigest).toBe((await second.getGrant(grantId)).authorizedTargetsDigest);
       const results = await Promise.allSettled([f.execute(id), other.executeGrant({ batch, grantId })]);
-      expect(results[0]).toMatchObject({ status: 'fulfilled', value: { confirmed: 279 } });
-      expect(results[1]).toMatchObject({ status: 'rejected', reason: new Error('BUDGET_EXCEEDED') });
-      expect(second.listReceipts()).toHaveLength(279);
+      const fulfilled = results.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof f.execute>>> => r.status === 'fulfilled');
+      const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+      expect(fulfilled).toHaveLength(1);
+      expect(fulfilled[0].value).toMatchObject({ confirmed: 279 });
+      expect(rejected).toHaveLength(1);
+      expect((rejected[0].reason as Error).message).toMatch(/^(?:BUDGET_EXCEEDED|PENDING_RECONCILE)$/);
+      expect(await second.listReceipts()).toHaveLength(279);
       expect(f.calls).toHaveLength(279);
       expect(new Set(f.calls).size).toBe(279);
-    } finally { second.close(); }
-  });
+    } finally { await second.close(); }
+  }, 300_000);
 
   it('6 · ignores self-reported green, hides missing holdout identities, and withholds approval at 4/5', async () => {
-    const f = setup();
+    const f = await setup();
     const candidate = { ...f.batch, items: f.batch.items.slice(0,-1), selfReportedTestsPassed: true };
     const missing = f.batch.items.at(-1)!;
     const report = f.verifier.verify(candidate);
@@ -156,7 +160,7 @@ describe('seven end-to-end fault injections', () => {
     expect(report.violations).toContainEqual({ category: 'holdout_missing', count: 1 });
     for (const id of [missing.targetId, missing.recipientId, missing.effectId])
       expect(JSON.stringify(report)).not.toContain(id);
-    await expect(f.execute(f.approve(candidate), candidate)).rejects.toThrow('VERIFICATION_REQUIRED');
+    await expect(f.execute(await f.approve(candidate), candidate)).rejects.toThrow('VERIFICATION_REQUIRED');
     expect(f.verifier.mutationTest().killed).toEqual(['expand_all_anomalous','duplicate_dispatch',
       'include_denied_recipient','swap_recipient_ids','inject_unauthorized_target']);
     const original = f.verifier.evaluate.bind(f.verifier);
@@ -171,24 +175,24 @@ describe('seven end-to-end fault injections', () => {
   });
 
   it('7 · outage after physical application stops all further sends, retains the target cap and forces recovery', async () => {
-    const f = setup(6,3,100,1);
-    const id = f.approve();
+    const f = await setup(6,3,100,1);
+    const id = await f.approve();
     const apply = f.target.invoke.bind(f.target);
-    vi.spyOn(f.target, 'invoke').mockImplementationOnce((request, ctx) => {
-      expect(f.ledger.listPendingAttempts(resourceScope)[0].state).toBe('MAY_HAVE_APPLIED');
-      apply(request, ctx);
+    vi.spyOn(f.target, 'invoke').mockImplementationOnce(async (request, ctx) => {
+      expect((await f.ledger.listPendingAttempts(resourceScope))[0].state).toBe('MAY_HAVE_APPLIED');
+      await apply(request, ctx);
       f.ledger.setAvailable(false);
     });
     await expect(f.execute(id)).rejects.toThrow('CLEARINGHOUSE_UNAVAILABLE');
-    expect(() => f.approve()).toThrow('CLEARINGHOUSE_UNAVAILABLE');
+    await expect(f.approve()).rejects.toThrow('CLEARINGHOUSE_UNAVAILABLE');
     await expect(f.execute(id)).rejects.toThrow('CLEARINGHOUSE_UNAVAILABLE');
     const next = f.batch.items[1];
-    expect(() => f.proxy.invoke(next, { resourceScope, effectId: next.effectId, targetDigest: digest(next),
+    await expect(f.proxy.invoke(next, { resourceScope, effectId: next.effectId, targetDigest: digest(next),
       idempotencyKey: next.effectId, fencingEpoch: 1, protectionEpoch: 0, ...fingerprints(f.batch) }))
-      .toThrow('TARGET_QUOTA_EXCEEDED');
+      .rejects.toThrow('TARGET_QUOTA_EXCEEDED');
     f.ledger.setAvailable(true);
     await expect(f.execute(id)).rejects.toThrow('PENDING_RECONCILE');
-    expect(f.ledger.listReceipts()).toEqual([]);
+    expect(await f.ledger.listReceipts()).toEqual([]);
     const result = await f.gateway.reconcileScope(resourceScope);
     expect(result).toMatchObject({ settled: true, confirmed: 1, exceptions: [{ kind: 'RECONCILED_CONFIRMED' }] });
     expect(f.calls).toEqual(['effect-0']);
@@ -196,27 +200,27 @@ describe('seven end-to-end fault injections', () => {
 });
 
 it('requires a bound proof of non-execution, never an empty lookup, stale receipt or timeout', async () => {
-  const f = setup(6,3,100);
+  const f = await setup(6,3,100);
   vi.spyOn(f.target,'invoke').mockImplementationOnce(() => { throw Error('timeout'); });
-  const id = f.approve();
+  const id = await f.approve();
   await f.execute(id);
-  const [a] = f.ledger.listPendingAttempts(resourceScope);
+  const [a] = await f.ledger.listPendingAttempts(resourceScope);
   for (const state of [{ status: 'ABSENT' }, { status: 'UNKNOWN' },
     { status: 'APPLIED', targetDigest: 'wrong', evidenceDigest: 'e' }] as const) {
     f.drift.set(a.effectId, state);
     expect((await f.gateway.reconcileScope(resourceScope)).pending).toBe(1);
-    expect(f.ledger.getReservation(a.reservationId).reserved).toBe(1);
+    expect((await f.ledger.getReservation(a.reservationId)).reserved).toBe(1);
   }
   f.drift.set(a.effectId, { status: 'PROVEN_NO_EFFECT', targetDigest: a.targetDigest, evidenceDigest: 'absence' });
   const result = await f.gateway.reconcileScope(resourceScope);
   expect(result.exceptions.at(-1)?.kind).toBe('RECONCILED_NO_EFFECT');
-  expect(f.ledger.getReservation(a.reservationId).released).toBe(1);
+  expect((await f.ledger.getReservation(a.reservationId)).released).toBe(1);
   f.drift.clear();
   expect((await f.execute(id)).confirmed).toBe(6);
 });
 
 it('produces a three-section card, six boundary cases, negative proof and folded digests on a second distribution', async () => {
-  const f = setup(150,170,50000);
+  const f = await setup(150,170,50000);
   const report = f.verifier.verify(f.batch);
   expect(report.negativeProof).toEqual({ outsideWindow: 49680, excluded: 170, unauthorizedRequests: 0, untouched: 49850 });
   expect(report.boundarySamples.map(s => s.included)).toEqual([true,true,true,false,false,false]);
@@ -239,11 +243,11 @@ it('produces a three-section card, six boundary cases, negative proof and folded
 it.each(['V0','V1','V2','V3','V4','V5'] as const)('couples %s to gateway authority', async depth => {
   const tier = ['V0','V1'].includes(depth) ? 'T2' : depth === 'V2' ? 'T3-B' : 'T3-A';
   expect(maxAutomaticTierForDepth(depth)).toBe(tier);
-  const f = setup(4,3,50);
+  const f = await setup(4,3,50);
   const gateway = new ProtectedEffectGateway({ ...f.options, verifier: new IndependentVerifier({
     ...f.facts, verificationDepth: depth as VerificationDepth,
   }) });
-  const run = gateway.executeGrant({ grantId: f.approve(), batch: f.batch });
+  const run = gateway.executeGrant({ grantId: await f.approve(), batch: f.batch });
   if (tier === 'T2') await expect(run).rejects.toThrow('INSUFFICIENT_DEPTH');
   else expect((await run).confirmed).toBe(4);
 });

@@ -5,10 +5,11 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { selectIsolationDriver, type IsolationDriver } from './isolation/index.js';
 import type { RuntimeEndpoint } from './mcp-server.js';
-import { hasPersistedSession, SessionManager, type RuntimeMode, type SessionPaths } from './sessions.js';
+import { assertCleanSession, hasPersistedSession, sessionKey, SessionManager,
+  type RuntimeMode, type SessionPaths } from './sessions.js';
 
 const sourceDir = fileURLToPath(new URL('../../dsh/', import.meta.url));
-const profiles = existsSync(sourceDir) ? sourceDir : fileURLToPath(new URL('../../../dsh/', import.meta.url));
+const profiles = realpathSync(existsSync(sourceDir) ? sourceDir : fileURLToPath(new URL('../../../dsh/', import.meta.url)));
 const instructions = join(profiles, 'LAB_AGENTS.md');
 
 export function workerEnv(input: {
@@ -127,6 +128,7 @@ export interface ProgressMilestone {
 export interface DshRunInput {
   prompt: string;
   endpoint: RuntimeEndpoint;
+  session?: SessionPaths;
   env?: NodeJS.ProcessEnv;
   skillsDir?: string;
   readonlyPaths?: string[];
@@ -145,13 +147,19 @@ export class DshRunner {
     const { endpoint } = input;
     if (endpoint.mode !== mode) throw Error('TURN_MODE_MISMATCH');
     if (endpoint.binding.exp * 1000 <= Date.now()) throw Error('EXPIRED_TURN_TOKEN');
-    return this.sessions.runExclusive(endpoint.binding, mode, paths => this.#launch(input, paths));
+    if (input.session) {
+      if (input.session.mode !== mode) throw Error('TURN_MODE_MISMATCH');
+      if (input.session.workspace !== endpoint.workspace || input.session.sessionId !== sessionKey(endpoint.binding))
+        throw Error('TRUST_DOMAIN_ISOLATION_VIOLATION');
+      return this.#launch(input, input.session);
+    }
+    return this.sessions.runExclusive(endpoint.binding, mode, session => this.#launch(input, session));
   }
 
   async #launch(input: DshRunInput, paths: SessionPaths) {
     const { workspace, sessionId, sessionHome, mode } = paths;
     const { endpoint, onProgress } = input;
-    if (workspace !== endpoint.workspace) throw Error('TRUST_DOMAIN_ISOLATION_VIOLATION');
+    assertCleanSession(paths);
     if (endpoint.binding.exp * 1000 <= Date.now()) throw Error('EXPIRED_TURN_TOKEN');
     const link = join(workspace, 'AGENTS.md');
     if (!lstatSync(link, { throwIfNoEntry: false })) symlinkSync(instructions, link);
@@ -201,8 +209,9 @@ export class DshRunner {
         timer = setTimeout(() => reject(Error('DSH_TIMEOUT')), now + timeoutMs - Date.now());
       });
       async function run() {
-        const session = hasPersistedSession(sessionHome, sessionId)
-          ? await harness.resumeSession(sessionId) : harness.session(sessionId);
+        const persisted = hasPersistedSession(sessionHome, sessionId);
+        const session = persisted ? await harness.resumeSession(sessionId) : harness.session(sessionId);
+        if (persisted) await session.setWorkingDirectory(workspace);
         return session.run(input.prompt, {
           onNotification(message) {
             if (message.method !== 'session.event' || message.params.sessionId !== sessionId) return;

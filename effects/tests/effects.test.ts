@@ -1,4 +1,6 @@
+import { randomUUID } from 'node:crypto';
 import { stringify } from 'yaml';
+import { StorageError } from '../../storage/src/index.js';
 import { IndependentVerifier, auditAgainstFrozenSpec, freezeBlindExpectation } from '../../verification/src/index.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { deriveExplorationGrant, detectAuthorityDelta, digest, EgressCapabilityProxy, enforceInfoFlow,
@@ -167,59 +169,104 @@ it('derives exact 5–15 minute standing grants only from current rules', () => 
     expect(evaluateStandingAdmission({ ...standing, ...change }, evidence, batch, now).admitted).toBe(false);
 });
 
-let active: ReturnType<typeof fixture> | undefined;
-afterEach(() => { active?.dispose(); active = undefined; vi.restoreAllMocks(); vi.useRealTimers(); });
+let active: Awaited<ReturnType<typeof fixture>> | undefined;
+afterEach(async () => { await active?.dispose(); active = undefined; vi.restoreAllMocks(); vi.useRealTimers(); });
 
-it('applies only preauthorized P0 reductions during outages with independent persistent epochs', () => {
-  const f = active = fixture();
+it('applies only preauthorized P0 reductions during outages with independent persistent epochs', async () => {
+  const f = active = await fixture();
   f.ledger.setAvailable(false);
   const actions = ['throttle_rate','pause_consumer','disable_non_critical_feature','block_new_writes','degrade_readonly'] as const;
-  const holds = new ShrinkOnlyKillSwitch(f.targetPath, { a: actions, b: ['pause_consumer'] });
+  const holds = new ShrinkOnlyKillSwitch(f.testDb.client, { a: actions, b: ['pause_consumer'] });
   try {
     for (const action of ['enable_writes','expand','admin','pause_other'])
-      expect(() => holds.trigger('a', action as never)).toThrow('SHRINK_ONLY_VIOLATION');
-    expect(() => holds.trigger('b','throttle_rate')).toThrow('SHRINK_ONLY_VIOLATION');
-    actions.forEach((action,i) => expect(holds.trigger('a', action).protectionEpoch).toBe(i+1));
-    expect(holds.assertNotHeld('b')).toBe(0);
-    expect(() => holds.assertNotHeld('a', 1)).toThrow('STALE_PROTECTION_EPOCH');
-  } finally { holds.close(); }
-  const reopened = new ShrinkOnlyKillSwitch(f.targetPath, {});
+      await expect(holds.trigger('a', action as never)).rejects.toThrow('SHRINK_ONLY_VIOLATION');
+    await expect(holds.trigger('b','throttle_rate')).rejects.toThrow('SHRINK_ONLY_VIOLATION');
+    for (let i = 0; i < actions.length; i++)
+      expect((await holds.trigger('a', actions[i])).protectionEpoch).toBe(i + 1);
+    expect(await holds.assertNotHeld('b')).toBe(0);
+    await expect(holds.assertNotHeld('a', 1)).rejects.toThrow('STALE_PROTECTION_EPOCH');
+  } finally { await holds.close(); }
+  const secondClient = f.testDb.createClient();
+  const reopened = new ShrinkOnlyKillSwitch(secondClient, {});
   try {
-    expect(() => reopened.assertNotHeld('a')).toThrow('PROTECTION_HELD');
-    expect(reopened.protections('a').map(entry => entry.action)).toEqual(actions);
-  } finally { reopened.close(); }
+    await expect(reopened.assertNotHeld('a')).rejects.toThrow('PROTECTION_HELD');
+    expect((await reopened.protections('a')).map(entry => entry.action)).toEqual(actions);
+  } finally { await reopened.close(); }
 });
 
+it('allocates 100 unique contiguous P0 epochs under concurrency and preserves requestId idempotency', async () => {
+  const f = active = await fixture();
+  const c1 = f.testDb.createClient({ connectionLimit: 10, queueLimit: 200 });
+  const c2 = f.testDb.createClient({ connectionLimit: 10, queueLimit: 200 });
+  const h1 = new ShrinkOnlyKillSwitch(c1, { burst: ['degrade_readonly', 'block_new_writes'] });
+  const h2 = new ShrinkOnlyKillSwitch(c2, { burst: ['degrade_readonly', 'block_new_writes'] });
+  const results = await Promise.all(Array.from({ length: 100 }, (_, i) =>
+    (i % 2 === 0 ? h1 : h2).trigger('burst', 'degrade_readonly')));
+  const epochs = results.map(r => r.protectionEpoch).sort((a, b) => a - b);
+  expect(epochs).toEqual(Array.from({ length: 100 }, (_, i) => i + 1));
+
+  const reqId = randomUUID();
+  const first = await h1.trigger('burst', 'degrade_readonly', reqId);
+  const replayed = await h2.trigger('burst', 'degrade_readonly', reqId);
+  expect(replayed).toEqual(first);
+  await expect(h2.trigger('burst', 'block_new_writes', reqId)).rejects.toThrow('PROTECTION_REQUEST_CONFLICT');
+  expect(await h1.protectionEpoch('burst')).toBe(101);
+}, 30_000);
+
 it('rechecks a racing P0 hold between the live query and physical write', async () => {
-  const f = active = fixture();
-  vi.spyOn(f.target, 'queryLiveReality').mockImplementationOnce(() => {
-    f.killSwitch.trigger(resourceScope, 'pause_consumer');
+  const f = active = await fixture();
+  vi.spyOn(f.target, 'queryLiveReality').mockImplementationOnce(async () => {
+    await f.killSwitch.trigger(resourceScope, 'pause_consumer');
     return { status: 'ABSENT' };
   });
   await expect(f.execute()).rejects.toThrow('STALE_PROTECTION_EPOCH');
   expect(f.calls).toEqual([]);
-  expect(f.ledger.listExceptions()).toMatchObject([{ kind: 'FAILED' }]);
+  expect(await f.ledger.listExceptions()).toMatchObject([{ kind: 'FAILED' }]);
   await expect(f.execute()).rejects.toThrow('PROTECTION_HELD');
 });
 
-it('binds egress digest, full payload, stable key, monotonic epoch and durable target quota', () => {
-  const f = active = fixture(population(), 1);
+it('binds egress digest, full payload, stable key, monotonic epoch and durable target quota', async () => {
+  const f = active = await fixture(population(), 1);
   const { authorizedTargetsDigest } = fingerprints(f.batch);
   const ctx = { resourceScope, authorizedTargetsDigest, targetDigest: digest(item(0)), effectId: 'effect-0',
     protectionEpoch: 0, idempotencyKey: 'effect-0', fencingEpoch: 3 };
-  expect(() => new EgressCapabilityProxy(f.targetPath, f.rules, f.batch, 'bad', f.target)).toThrow('TARGET_SET_MISMATCH');
-  expect(() => f.proxy.invoke(item(0), { ...ctx, idempotencyKey: 'random' })).toThrow('IDEMPOTENCY_KEY_MISMATCH');
-  expect(() => f.proxy.invoke({ ...item(0), recipientId: 'fake' }, ctx)).toThrow('TARGET_SET_MISMATCH');
-  f.proxy.invoke(item(0), ctx);
-  const second = new EgressCapabilityProxy(f.targetPath, f.rules, f.batch, authorizedTargetsDigest, f.target);
+  expect(() => new EgressCapabilityProxy(f.testDb.client, f.rules, f.batch, 'bad', f.target)).toThrow('TARGET_SET_MISMATCH');
+  await expect(f.proxy.invoke(item(0), { ...ctx, idempotencyKey: 'random' })).rejects.toThrow('IDEMPOTENCY_KEY_MISMATCH');
+  await expect(f.proxy.invoke({ ...item(0), recipientId: 'fake' }, ctx)).rejects.toThrow('TARGET_SET_MISMATCH');
+  await f.proxy.invoke(item(0), ctx);
+  const secondClient = f.testDb.createClient();
+  const second = new EgressCapabilityProxy(secondClient, f.rules, f.batch, authorizedTargetsDigest, f.target);
   try {
-    expect(() => second.invoke(item(0), { ...ctx, fencingEpoch: 2 })).toThrow('STALE_FENCING_EPOCH');
-    expect(() => second.invoke(item(0), ctx)).toThrow('TARGET_QUOTA_EXCEEDED');
-  } finally { second.close(); }
+    await expect(second.invoke(item(0), { ...ctx, fencingEpoch: 2 })).rejects.toThrow('STALE_FENCING_EPOCH');
+    await expect(second.invoke(item(0), ctx)).rejects.toThrow('TARGET_QUOTA_EXCEEDED');
+  } finally { await second.close(); }
 });
 
+it('enforces maxTotalInvocations=10 under 100 concurrent egress invocations without overspending', async () => {
+  const f = active = await fixture(population(100, 0, 100), 10);
+  const { authorizedTargetsDigest } = fingerprints(f.batch);
+  const c1 = f.testDb.createClient({ connectionLimit: 10, queueLimit: 200 });
+  const c2 = f.testDb.createClient({ connectionLimit: 10, queueLimit: 200 });
+  let invoked = 0;
+  const noopTarget = {
+    queryLiveReality: () => ({ status: 'ABSENT' as const }),
+    invoke: () => { invoked++; },
+  };
+  const p1 = new EgressCapabilityProxy(c1, f.rules, f.batch, authorizedTargetsDigest, noopTarget);
+  const p2 = new EgressCapabilityProxy(c2, f.rules, f.batch, authorizedTargetsDigest, noopTarget);
+  const settled = await Promise.allSettled(f.batch.items.map((entry, i) => (i % 2 === 0 ? p1 : p2).invoke(entry, {
+    resourceScope, authorizedTargetsDigest, targetDigest: digest(entry), effectId: entry.effectId,
+    protectionEpoch: 0, idempotencyKey: entry.effectId, fencingEpoch: 1,
+  })));
+  expect(settled.filter(r => r.status === 'fulfilled')).toHaveLength(10);
+  const rejected = settled.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+  expect(rejected).toHaveLength(90);
+  for (const r of rejected) expect((r.reason as Error).message).toBe('TARGET_QUOTA_EXCEEDED');
+  expect(invoked).toBe(10);
+}, 30_000);
+
 it('records all drift reasons and recovers a lost receipt without another send', async () => {
-  const f = active = fixture();
+  const f = active = await fixture();
   f.drift.set('effect-0', { status: 'PREFERENCE_CHANGED' });
   f.drift.set('effect-1', { status: 'UNKNOWN' });
   f.drift.set('effect-2', { status: 'APPLIED', targetDigest: digest(item(2)), evidenceDigest: 'proof' });
@@ -235,8 +282,8 @@ it('records all drift reasons and recovers a lost receipt without another send',
 });
 
 it('rejects proxy bypass and low audience ceilings before allocation', async () => {
-  const f = active = fixture();
-  const request = { batch: f.batch, grantId: f.approve() };
+  const f = active = await fixture();
+  const request = { batch: f.batch, grantId: await f.approve() };
   await expect(new ProtectedEffectGateway({ ...f.options, adapter: f.target }).executeGrant(request))
     .rejects.toThrow('EGRESS_PROXY_REQUIRED');
   await expect(new ProtectedEffectGateway({ ...f.options, issueAudienceMaxClassification: 'public' }).executeGrant(request))
@@ -244,7 +291,7 @@ it('rejects proxy bypass and low audience ceilings before allocation', async () 
   expect(f.calls).toEqual([]);
 });
 
-function singleItem(input: EffectEnvelope, withBlindAudit = false) {
+async function singleItem(input: EffectEnvelope, withBlindAudit = false) {
   const base = population(1);
   base.batch.items = [input];
   base.facts.observations.forEach((row, i) => {
@@ -260,14 +307,14 @@ function singleItem(input: EffectEnvelope, withBlindAudit = false) {
     }, key);
     base.facts.blindAudit = (candidate, diff) => auditAgainstFrozenSpec(spec, spec.specDigest, candidate, diff, key);
   }
-  const f = active = fixture(base);
+  const f = active = await fixture(base);
   const options = { ...f.options, contract: rules, adapter: f.target, egress: f.proxy };
   return { ...f, options, gateway: new ProtectedEffectGateway(options) };
 }
 
 it.each(cases)('executes verified family %# through the same protected gateway and confirms by live lookup', async valid => {
-  const f = singleItem(valid);
-  const receipt = await f.gateway.executeGrant({ grantId: f.approve(), batch: f.batch });
+  const f = await singleItem(valid);
+  const receipt = await f.gateway.executeGrant({ grantId: await f.approve(), batch: f.batch });
   expect(receipt).toMatchObject({ expected: 1, confirmed: 1, pending: 0, settled: true, exceptions: [] });
   expect(f.calls).toEqual([valid.effectId]);
 });
@@ -275,16 +322,16 @@ it.each(cases)('executes verified family %# through the same protected gateway a
 it('rejects a forged low-risk classification for a sensitive pointer, requires T4 and the blind audit', async () => {
   vi.setSystemTime(now);
   const sensitive = { ...pointer, payload: { ...pointer.payload, key: 'tenant_isolation_enabled' } };
-  const f = singleItem(sensitive, true);
+  const f = await singleItem(sensitive, true);
   const admission = evaluateStandingAdmission(standing, evidence, f.batch);
   if (!admission.admitted) throw Error('fixture');
-  f.ledger.issueGrant(admission.grant);
+  await f.ledger.issueGrant(admission.grant);
   const request = { batch: f.batch, grantId: admission.grant.grantId };
   await expect(f.gateway.executeGrant(request)).rejects.toThrow('AUTHORITY_REVIEW');
-  await expect(f.gateway.executeGrant({ ...request, grantId: f.approve() })).rejects.toThrow('AUTHORITY_REVIEW');
+  await expect(f.gateway.executeGrant({ ...request, grantId: await f.approve() })).rejects.toThrow('AUTHORITY_REVIEW');
   const t4 = validateExactApproval({ ...approval(f.batch), tier: 'T4',
     approvers: [approver, { ...approver, id: 'security' }] }, f.batch);
-  f.ledger.issueGrant(t4);
+  await f.ledger.issueGrant(t4);
   const noAudit = new ProtectedEffectGateway({ ...f.options,
     verifier: new IndependentVerifier({ ...f.facts, blindAudit: undefined }) });
   await expect(noAudit.executeGrant({ ...request, grantId: t4.grantId })).rejects.toThrow('BLIND_AUDIT_REQUIRED');
@@ -294,10 +341,10 @@ it('rejects a forged low-risk classification for a sensitive pointer, requires T
 
 it('spends a one-use T3-A grant only after live budget and depth checks on a routine pointer', async () => {
   vi.setSystemTime(now);
-  const f = singleItem(pointer);
+  const f = await singleItem(pointer);
   const admission = evaluateStandingAdmission(standing, evidence, f.batch);
   if (!admission.admitted) throw Error('fixture');
-  f.ledger.issueGrant(admission.grant);
+  await f.ledger.issueGrant(admission.grant);
   const request = { batch: f.batch, grantId: admission.grant.grantId };
   const current = { rule: standing, evidence: { ...evidence } };
   const options = { ...f.options, contract: { ...rules, riskTier: 'T3-A' as const }, standing: () => current };
@@ -310,15 +357,15 @@ it('spends a one-use T3-A grant only after live budget and depth checks on a rou
   expect(f.calls).toEqual([]);
   current.evidence.unfinishedObservations = 0;
   expect((await gateway.executeGrant(request)).confirmed).toBe(1);
-  expect(() => f.ledger.reserveAndAcquireEpoch({ grantId: request.grantId, resourceScope,
-    reservationId: 'extra', requestedBudget: 1 })).toThrow('GRANT_SPENT');
+  await expect(f.ledger.reserveAndAcquireEpoch({ grantId: request.grantId, resourceScope,
+    reservationId: 'extra', requestedBudget: 1 })).rejects.toThrow('GRANT_SPENT');
 });
 
 it('stops a type B change if live metrics vanish during the reality lookup', async () => {
   vi.setSystemTime(now);
-  const f = singleItem(pointer);
+  const f = await singleItem(pointer);
   const grant = deriveExplorationGrant(exploration, f.batch, step);
-  f.ledger.issueGrant(grant);
+  await f.ledger.issueGrant(grant);
   const observation = structuredClone(step);
   const gateway = new ProtectedEffectGateway({ ...f.options, exploration: () => ({ rule: exploration, observation }) });
   vi.spyOn(f.target, 'queryLiveReality').mockImplementationOnce(() => {
@@ -327,32 +374,83 @@ it('stops a type B change if live metrics vanish during the reality lookup', asy
   });
   await expect(gateway.executeGrant({ grantId: grant.grantId, batch: f.batch })).rejects.toThrow('METRIC_UNAVAILABLE');
   expect(f.calls).toEqual([]);
-  expect(f.ledger.hasPendingReconcile(resourceScope)).toBe(false);
+  expect(await f.ledger.hasPendingReconcile(resourceScope)).toBe(false);
   const second = deriveExplorationGrant(exploration, f.batch, step);
-  f.ledger.issueGrant(second);
+  await f.ledger.issueGrant(second);
   observation.metrics = step.metrics;
   expect((await gateway.executeGrant({ grantId: second.grantId, batch: f.batch })).confirmed).toBe(1);
 });
 
 it('itemizes a grant revoked while querying a target and does not transmit', async () => {
-  const f = active = fixture();
-  const grantId = f.approve();
-  vi.spyOn(f.target, 'queryLiveReality').mockImplementationOnce(() => {
-    f.ledger.revokeGrant(grantId);
+  const f = active = await fixture();
+  const grantId = await f.approve();
+  vi.spyOn(f.target, 'queryLiveReality').mockImplementationOnce(async () => {
+    await f.ledger.revokeGrant(grantId);
     return { status: 'ABSENT' };
   });
   await expect(f.execute(grantId)).rejects.toThrow('GRANT_REVOKED');
-  expect(f.ledger.listExceptions()).toMatchObject([{ kind: 'FAILED', reasonCode: 'GRANT_REVOKED' }]);
+  expect(await f.ledger.listExceptions()).toMatchObject([{ kind: 'FAILED', reasonCode: 'GRANT_REVOKED' }]);
   expect(f.calls).toEqual([]);
 });
 
 it('cannot publish internal data through a public artifact even when visibility is allowlisted', async () => {
   const artifact = cases[1][0];
   if (artifact.family !== 'artifact.publish') throw Error();
-  const f = singleItem({ ...artifact, payload: { ...artifact.payload, visibility: 'public' } });
+  const f = await singleItem({ ...artifact, payload: { ...artifact.payload, visibility: 'public' } });
   const contract = structuredClone(rules);
   contract.families['artifact.publish']!.visibility.push('public');
   const gateway = new ProtectedEffectGateway({ ...f.options, contract });
-  await expect(gateway.executeGrant({ grantId: f.approve(), batch: f.batch })).rejects.toThrow('INFO_FLOW_DENIED');
+  await expect(gateway.executeGrant({ grantId: await f.approve(), batch: f.batch })).rejects.toThrow('INFO_FLOW_DENIED');
+  expect(f.calls).toEqual([]);
+});
+
+it.each([true, false])('never aborts or invokes on AMBIGUOUS_COMMIT (durable write = %s)', async committed => {
+  const f = active = await fixture();
+  const mark = f.ledger.markMayHaveApplied.bind(f.ledger);
+  const error = new StorageError('AMBIGUOUS_COMMIT');
+  const boundary = vi.spyOn(f.ledger, 'markMayHaveApplied').mockImplementationOnce(async (attemptId, epoch) => {
+    if (committed) await mark(attemptId, epoch);
+    throw error;
+  });
+  const abort = vi.spyOn(f.ledger, 'markAborted');
+  const invoke = vi.spyOn(f.target, 'invoke');
+  await expect(f.execute()).rejects.toBe(error);
+  expect(abort).not.toHaveBeenCalled();
+  expect(invoke).not.toHaveBeenCalled();
+  expect(f.calls).toEqual([]);
+  const attempt = await f.ledger.getAttempt(boundary.mock.calls[0][0]);
+  expect(attempt?.state).toBe(committed ? 'MAY_HAVE_APPLIED' : 'PREPARED');
+  expect(await f.ledger.getReservation(attempt!.reservationId)).toMatchObject({ reserved: 1, free: 0 });
+});
+
+it('keeps free units available while a sibling attempt is prepared during reconciliation', async () => {
+  const f = active = await fixture();
+  const grantId = await f.approve();
+  const reservationId = randomUUID();
+  const fencingEpoch = await f.ledger.reserveAndAcquireEpoch({ grantId, resourceScope, reservationId, requestedBudget: 3 });
+  const binding = { grantId, resourceScope, reservationId, fencingEpoch };
+  const [first, second, third] = f.batch.items;
+  for (const item of [first, second]) {
+    await f.ledger.prepareAttempt({ ...binding, attemptId: item.effectId, effectId: item.effectId, targetDigest: digest(item) });
+  }
+  await f.ledger.markMayHaveApplied(first.effectId, fencingEpoch);
+  f.applied.set(first.effectId, digest(first));
+  await f.gateway.reconcileScope(resourceScope);
+  expect(await f.ledger.getReservation(reservationId)).toMatchObject({ state: 'RESERVED', consumed: 1, free: 1 });
+  await f.ledger.prepareAttempt({ ...binding, attemptId: third.effectId, effectId: third.effectId, targetDigest: digest(third) });
+});
+
+it('aborts a prepared attempt when the grant is revoked at the send boundary', async () => {
+  const f = active = await fixture();
+  const grantId = await f.approve();
+  const mark = f.ledger.markMayHaveApplied.bind(f.ledger);
+  const boundary = vi.spyOn(f.ledger, 'markMayHaveApplied').mockImplementationOnce(async (attemptId, epoch) => {
+    await f.ledger.revokeGrant(grantId);
+    await mark(attemptId, epoch);
+  });
+  await expect(f.execute(grantId)).rejects.toThrow('GRANT_REVOKED');
+  const attemptId = boundary.mock.calls[0][0];
+  expect(await f.ledger.getAttempt(attemptId)).toMatchObject({ state: 'ABORTED' });
+  expect(await f.ledger.listExceptions()).toMatchObject([{ attemptId, kind: 'FAILED', reasonCode: 'PRE_SEND_REJECTED' }]);
   expect(f.calls).toEqual([]);
 });

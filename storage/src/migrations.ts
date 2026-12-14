@@ -1,0 +1,78 @@
+import { lstatSync, readdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { decodeUtf8, encodeUtf8 } from './codecs.js';
+import type { MysqlClient } from './mysql.js';
+
+export type SqlMigration = { id: string; statements: readonly string[] };
+
+export function splitSqlStatements(sql: string): string[] {
+  const statements: string[] = [];
+  let statement = '';
+  let quote = '';
+  function flush() {
+    const text = statement.trim();
+    if (text) statements.push(text);
+    statement = '';
+  }
+  for (let i = 0; i < sql.length; i++) {
+    const char = sql[i];
+    const next = sql[i + 1];
+    if (quote) {
+      statement += char;
+      if (char === '\\' && quote !== '`' && next !== undefined) statement += sql[++i];
+      else if (char === quote && next === quote) statement += sql[++i];
+      else if (char === quote) quote = '';
+    } else if (char === "'" || char === '"' || char === '`') {
+      quote = char;
+      statement += char;
+    } else if (char === ';') {
+      flush();
+    } else if ((char === '-' && next === '-' && /\s/.test(sql[i + 2] ?? ' ')) || char === '#') {
+      while (i < sql.length && sql[i] !== '\n' && sql[i] !== '\r') i++;
+      statement += ' ';
+    } else if (char === '/' && next === '*') {
+      const end = sql.indexOf('*/', i + 2);
+      if (end === -1) throw Error('INVALID_MIGRATION_SQL');
+      statement += ' ';
+      i = end + 1;
+    } else {
+      statement += char;
+    }
+  }
+  if (quote) throw Error('INVALID_MIGRATION_SQL');
+  flush();
+  return statements;
+}
+
+export function loadSqlMigrations(dir: string): SqlMigration[] {
+  if (!lstatSync(dir).isDirectory()) throw Error('INVALID_MIGRATION_DIRECTORY');
+  return readdirSync(dir).filter(name => name.endsWith('.sql')).sort().map(name => {
+    const path = join(dir, name);
+    if (!/^[0-9]{3}_[a-z0-9_]+\.sql$/.test(name) || !lstatSync(path).isFile())
+      throw Error('INVALID_MIGRATION_FILE');
+    return { id: name.slice(0, -4), statements: splitSqlStatements(decodeUtf8(readFileSync(path))) };
+  });
+}
+
+export async function applyMigrations(client: MysqlClient, domain: string,
+  migrations: readonly SqlMigration[]): Promise<string[]> {
+  const key = encodeUtf8(domain, 64);
+  await client.execute(`CREATE TABLE IF NOT EXISTS detent_schema_migrations (
+    domain VARBINARY(64) NOT NULL,
+    migration_id VARBINARY(128) NOT NULL,
+    applied_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+    PRIMARY KEY (domain, migration_id)
+  )`);
+  const rows = await client.query('SELECT migration_id FROM detent_schema_migrations WHERE domain = ?', [key]);
+  const applied = new Set(rows.map(row => decodeUtf8(row.migration_id)));
+  const added: string[] = [];
+  for (const { id, statements } of migrations) {
+    if (applied.has(id)) continue;
+    const encoded = encodeUtf8(id, 128);
+    for (const statement of statements) await client.execute(statement);
+    await client.execute('INSERT INTO detent_schema_migrations (domain, migration_id) VALUES (?, ?)', [key, encoded]);
+    applied.add(id);
+    added.push(id);
+  }
+  return added;
+}

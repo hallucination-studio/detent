@@ -109,6 +109,7 @@ detent/
 │   ├── authorization/          # T3-A 常设滚动授权预算、审批角色、ΔAuthority 红线
 │   ├── verification/           # 受保护独立验证器与隐藏历史事故回归集（Holdout）
 │   └── execution/              # 七类操作族受保护适配与 OIDC 身份映射
+├── storage/                    # MySQL 8 通用基础设施（分角色连接、严格 UTC 会话、事务、编解码与分域迁移）
 ├── clearinghouse/              # 极简被动式 ACID 副作用清算账本（零定时器、零业务词）
 ├── effects/                    # 七类物理副作用原语契约、资源契约加载与出站能力代理
 ├── verification/               # 多维孪生差分引擎、七重去相关预言机与三栏确认卡渲染
@@ -129,6 +130,8 @@ detent/
 | **`verification/`** | 六维差分（V0–V5）、七重预言机、变异自检与确认卡生成 | 放宽受保护门禁或向候选泄露隐藏真值 |
 | **`clearinghouse/`** | 授权消费、累计预算原子扣减、冲突围栏代次与签名回执 | 定时器、主动调度、DAG 边或任何业务概念 |
 | **`effects/` + 目标资源侧** | 七类操作族执行、资源所有者契约强制、真实基线 CAS 与仅缩权止血 | 依赖模型口头承诺维持生产安全 |
+
+[运行时存储](../runtime/migrations/001_init.sql) 使用 MySQL 8 控制库的独立迁移域。`runtime_units` 固定单元权限域，`runtime_domains` 维护密级高水位与租约，`runtime_sessions` 按模式保存原生快照，`liquid_artifacts` 追加脱敏先例。MCP 与 DSH 共用本轮临时工作区，轮末清理，跨 Pod 恢复无需持久本地目录。
 
 ---
 

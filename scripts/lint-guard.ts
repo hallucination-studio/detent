@@ -56,6 +56,21 @@ function inspectProfile(file: string, source: string) {
   return failures;
 }
 
+function inspectGitlabSql(sql: string, fail: (offset: number) => void) {
+  // Preserve offsets through multiline comments for diagnostics in migration files.
+  const text = sql.replace(/'(?:''|\\[\s\S]|[^'\\])*'|"(?:""|\\[\s\S]|[^"\\])*"|`(?:``|[^`])*`|\/\*[\s\S]*?\*\/|--(?=\s|$)[^\n]*|#[^\n]*/g,
+    token => {
+      if (token.startsWith('/*') || token.startsWith('--') || token.startsWith('#')) return ' '.repeat(token.length);
+      // A quoted identifier containing whitespace can never match the allowlist.
+      return token.replace(/\s/g, '?');
+    });
+  const ddl = /\bcreate\s+(?:(?:temporary|temp|virtual)\s+)?table\s+(?:if\s+not\s+exists\s+)?(?:(?:\w+|`[^`]+`)\s*\.\s*)?([^\s(;]*)/gi;
+  for (const match of text.matchAll(ddl)) {
+    const table = match[1].toLowerCase().replace(/^["'`\[]|["'`\]]$/g, '');
+    if (!['inbox','approval_proposals','approval_votes'].includes(table)) fail(match.index);
+  }
+}
+
 export function inspectSource(file: string, source: string) {
   const failures: string[] = [];
   const ledger = file.startsWith('clearinghouse/src/');
@@ -75,14 +90,8 @@ export function inspectSource(file: string, source: string) {
   }
   const { program, errors } = parseSync(file, source);
   for (const error of errors) fail(error.labels[0]?.start ?? 0, 'syntax ' + error.message);
-  const inspectSql = (text: string, offset: number) => {
-    const ddl = /\bcreate\s+(?:(?:temporary|temp|virtual)\s+)?table\s+(?:if\s+not\s+exists\s+)?(?:\w+\.)?([^\s(;]*)/gi;
-    for (const match of text.replace(/\/\*[\s\S]*?\*\/|--[^\n]*/g, ' ').matchAll(ddl)) {
-      const table = match[1].toLowerCase().replace(/^["'`\[]|["'`\]]$/g, '');
-      if (!['inbox','approval_proposals','approval_votes'].includes(table))
-        fail(offset + match.index, 'forbidden GitLab table');
-    }
-  };
+  const inspectSql = (text: string, offset: number) =>
+    inspectGitlabSql(text, index => fail(offset + index, 'forbidden GitLab table'));
   const checkCall = (node: CallExpression | NewExpression) => {
     const callee = node.callee;
     const name = callee.type === 'Identifier' ? callee.name :
@@ -223,7 +232,7 @@ function inspectGovernance(root: string) {
     const { include, rules } = z.object({
       include: z.array(z.string()), rules: z.array(z.object({ path: z.string(), rule: z.string().min(1) })),
     }).parse(data);
-    for (const path of ['clearinghouse/**', 'effects/**', 'verification/**', 'runtime/**', 'gitlab/**',
+    for (const path of ['clearinghouse/**', 'effects/**', 'verification/**', 'runtime/**', 'gitlab/**', 'storage/**',
       'solutions/**', 'trust/**', 'dsh/**', 'skills/**', 'scripts/**', '.gitlab-ci.yml',
       'design.md', 'AGENTS.md', 'docs/**/*.md', '**/*.test.ts'])
       if (!include.includes(path) || !rules.some(rule => rule.path === path)) failures.push(review + ' missing ' + path);
@@ -254,7 +263,15 @@ export function checkArchitecture(root: string) {
   if (!existsSync(ci)) failures.push('.gitlab-ci.yml missing');
   else failures.push(...inspectCi(readFileSync(ci, 'utf8')));
   failures.push(...inspectGovernance(root));
-  for (const file of globSync(['{clearinghouse,effects,verification,runtime,gitlab}/src/**/*.ts',
+  for (const file of globSync('gitlab/migrations/*.sql', { cwd: root })) {
+    const path = join(root, file);
+    if (!lstatSync(path).isFile()) { failures.push(file + ' regular file required'); continue; }
+    const sql = readFileSync(path, 'utf8');
+    inspectGitlabSql(sql, offset => {
+      failures.push(file + ':' + sql.slice(0, offset).split(/\r?\n/).length + ' forbidden GitLab table');
+    });
+  }
+  for (const file of globSync(['{clearinghouse,effects,verification,runtime,gitlab,storage}/src/**/*.ts',
     'solutions/**/src/**/*.ts'], { cwd: root }))
     failures.push(...inspectSource(file, readFileSync(join(root, file), 'utf8')));
   return failures;

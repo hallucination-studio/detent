@@ -25,6 +25,11 @@
 
 ## 运行与验收契约
 
+- `storage/` 提供中性 MySQL 8 基础设施。生产配置仅取角色专属变量，连接使用 TLS 与严格 UTC 会话。仅在确认回滚后有界重试锁冲突，提交结果不确定时禁止自动重放。集成测试仅创建和清理本次生成的 `detent_test_*` 库。
+- GitLab 控制面使用 `control` 角色的 MySQL 8 连接池，仅维护 `inbox`、`approval_proposals`、`approval_votes` 三张业务表。队列按数据库时间续租，接管只重放已领取前缀，完成时核对持有者与租约代次。审批按版本与投票人集合复核，漂移先提交失效再拒绝。多 Pod 总览写入须在共享的 Issue 互斥区内重读 Note。
+- `EffectClearinghouse` 接收 `MysqlClient` 和至少 32 字节的显式签名密钥。资源域行锁保护预算与围栏，全局审计行锁保护连续序号与 SHA-256 滚动摘要。聚合回执复用已验签且两条链均未变化的检查点。`markMayHaveApplied` 提交结果不确定时禁止发送和中止，保留持久状态供独立核查。
+- 运行时通过 `control` 连接池使用独立的 `runtime` 迁移。每轮 MCP 与 DSH 共用一次 `runExclusive`，退出清空临时目录。按单元、权限域、模式快照依次加锁，续租仅写 `runtime_domains`。轮末仅在摘要变化时校验租约与版本并写一次 `runtime_sessions`，保留原始项目目录名与主、子会话 Zstd 日志。
+- `liquid_artifacts` 仅追加，脚本与实证各限 512 KiB。按受众筛选先例时只读标识和最多 2048 字节的索引，授权文件仅在当前轮只读展开。
 - 原版 DSH `0.2.3-alpha.4` 的两套配置均禁用桌面提示插件 `deliverable-file-references` 和 `file-reference-local`，保留时间上下文、待办和原生子代理。工程池 `lab-bash` 仅前台执行（`enableRunInBackground: false`），默认 30 秒，显式 `timeoutMs` 上限 600 秒。
 - `hot-chat` 的令牌有效期为 120 秒，仅注册 `read_task_context`。`lab` 的令牌有效期为 1800 秒。运行期限受令牌到期时间约束，余量充足时预留关闭时间。
 - `verify_effect` 仅接受 `candidate_file_path`、`batch` 二者之一。`reconcile_and_read_receipt` 对整个资源域对账，执行前返回资源视图，执行后以 `receiptScope: 'grant'` 和 `change_digest` 标定当前授权。异常仅投影审计白名单，以 `targetRef` 和 `attemptId` 关联，遵守 `referencePolicy: 'OPAQUE_AUDIT_ONLY'`。

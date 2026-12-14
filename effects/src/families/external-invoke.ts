@@ -1,5 +1,5 @@
-import { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
+import { encodeUtf8, isRetryableLockError, MAX_TEXT_ID_BYTES, safeNumber, type MysqlClient } from '../../../storage/src/index.js';
 import { digest, fingerprints } from './fingerprints.js';
 import { type EffectBatch, type EffectEnvelope,
   type EffectExecutionAdapter, type ExecutionContext, type LiveReference } from './types.js';
@@ -29,18 +29,28 @@ export function validateExternalInvoke(input: z.infer<typeof externalPayload>, p
   if (!allowed) throw Error('EGRESS_DENIED');
 }
 
+export interface EgressProxyOptions {
+  ownsClient?: boolean;
+}
+
 // The target owns this separate quota database. Lost responses still spend an invocation.
 export class EgressCapabilityProxy implements EffectExecutionAdapter {
-  readonly #db: DatabaseSync;
+  readonly #client: MysqlClient;
+  readonly #ownsClient: boolean;
   readonly #approved = new Map<string, string>();
   readonly #scope: string;
+  readonly #scopeBytes: Buffer;
   readonly #rules: z.infer<typeof externalRules>;
   readonly #targets: string;
 
-  constructor(file: string, rules: z.infer<typeof externalRules>, batch: EffectBatch,
-    authorizedTargetsDigest: string, private readonly target: EffectExecutionAdapter) {
+  constructor(client: MysqlClient, rules: z.infer<typeof externalRules>, batch: EffectBatch,
+    authorizedTargetsDigest: string, private readonly target: EffectExecutionAdapter,
+    options: EgressProxyOptions = {}) {
     const frozen = structuredClone(batch);
+    this.#client = client;
+    this.#ownsClient = options.ownsClient === true;
     this.#scope = frozen.resourceScope;
+    this.#scopeBytes = encodeUtf8(frozen.resourceScope, MAX_TEXT_ID_BYTES);
     this.#rules = externalRules.parse(rules);
     this.#targets = fingerprints(frozen).authorizedTargetsDigest;
     if (authorizedTargetsDigest !== this.#targets) throw Error('TARGET_SET_MISMATCH');
@@ -50,14 +60,11 @@ export class EgressCapabilityProxy implements EffectExecutionAdapter {
       if (this.#approved.has(item.effectId)) throw Error('DUPLICATE_EFFECT');
       this.#approved.set(item.effectId, digest(item));
     }
-    this.#db = new DatabaseSync(file);
-    this.#db.exec(`PRAGMA busy_timeout=5000;
-      CREATE TABLE IF NOT EXISTS usage (
-        scope TEXT PRIMARY KEY, spent INTEGER NOT NULL, epoch INTEGER NOT NULL
-      ) STRICT;`);
   }
 
-  close() { this.#db.close(); }
+  async close(): Promise<void> {
+    if (this.#ownsClient) await this.#client.close();
+  }
 
   assertBound(scope: string, rules: z.infer<typeof externalRules>, targetsDigest: string) {
     if (this.#scope !== scope || this.#targets !== targetsDigest || digest(this.#rules) !== digest(rules))
@@ -73,7 +80,7 @@ export class EgressCapabilityProxy implements EffectExecutionAdapter {
     return this.target.queryLiveReality(ref);
   }
 
-  invoke(item: EffectEnvelope, context: ExecutionContext) {
+  async invoke(item: EffectEnvelope, context: ExecutionContext) {
     const { resourceScope, targetDigest, effectId, fencingEpoch, idempotencyKey } = context;
     if (item.family !== 'external.invoke' || resourceScope !== this.#scope ||
         this.#targets !== context.authorizedTargetsDigest || this.#approved.get(item.effectId) !== digest(item) ||
@@ -81,14 +88,32 @@ export class EgressCapabilityProxy implements EffectExecutionAdapter {
     if (idempotencyKey !== item.effectId || effectId !== item.effectId) throw Error('IDEMPOTENCY_KEY_MISMATCH');
     validateExternalInvoke(item.payload, this.#rules);
     if (!Number.isSafeInteger(fencingEpoch) || fencingEpoch < 1) throw Error('STALE_FENCING_EPOCH');
-    const result = this.#db.prepare(`INSERT INTO usage VALUES (?,1,?)
-      ON CONFLICT(scope) DO UPDATE SET spent=spent+1,epoch=excluded.epoch
-      WHERE spent < ? AND epoch <= excluded.epoch`)
-      .run(resourceScope, fencingEpoch, this.#rules.maxTotalInvocations);
-    if (!result.changes) {
-      const epoch = this.#db.prepare('SELECT epoch FROM usage WHERE scope=?').get(resourceScope)!.epoch;
-      throw Error(Number(epoch) > fencingEpoch ? 'STALE_FENCING_EPOCH' : 'TARGET_QUOTA_EXCEEDED');
+
+    const debitSql = 'UPDATE egress_usage SET spent = spent + 1, fencing_epoch = CAST(? AS UNSIGNED) ' +
+      'WHERE resource_scope = ? AND spent < CAST(? AS UNSIGNED) AND fencing_epoch <= CAST(? AS UNSIGNED)';
+    const debitParams = [String(fencingEpoch), this.#scopeBytes, String(this.#rules.maxTotalInvocations), String(fencingEpoch)];
+    // Fast path: 1-RTT atomic autocommit row-locked UPDATE when the scope row already exists.
+    let debited = false;
+    try {
+      debited = (await this.#client.execute(debitSql, debitParams)).affectedRows === 1;
+    } catch (error) {
+      if (!isRetryableLockError(error)) throw error;
     }
-    return this.target.invoke(item, context);
+    if (!debited) {
+      await this.#client.transaction(async tx => {
+        await tx.execute(
+          'INSERT INTO egress_usage (resource_scope, spent, fencing_epoch) VALUES (?, 0, 0) ON DUPLICATE KEY UPDATE resource_scope = resource_scope',
+          [this.#scopeBytes]);
+        const updated = await tx.execute(debitSql, debitParams);
+        if (updated.affectedRows !== 1) {
+          const [row] = await tx.query<{ fencing_epoch: unknown }>(
+            'SELECT fencing_epoch FROM egress_usage WHERE resource_scope = ?', [this.#scopeBytes]);
+          throw Error(row && safeNumber(row.fencing_epoch) > fencingEpoch ? 'STALE_FENCING_EPOCH' : 'TARGET_QUOTA_EXCEEDED');
+        }
+      }, { retries: 5 });
+    }
+
+    // Only transmit after the quota debit transaction is durably committed.
+    return await this.target.invoke(item, context);
   }
 }

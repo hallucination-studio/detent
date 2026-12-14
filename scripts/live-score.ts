@@ -14,7 +14,7 @@ export function parseScenarioSelector(value?: string): ('323' | '324')[] {
 // Snapshot the ledger before scoring. Scoring never creates a checkpoint or queries a target.
 export function scoreExecution({ world, live, receipts: history, aggregate, trace }: {
   world: Pick<TargetWorld, 'issueRef' | 'groundTruthTargets'>;
-  live: Pick<ReturnType<typeof prepareScenario>['live'], 'applied' | 'denied' | 'faults'>;
+  live: Pick<Awaited<ReturnType<typeof prepareScenario>>['live'], 'applied' | 'denied' | 'faults'>;
   receipts: readonly Receipt[];
   aggregate: AggregateReceipt;
   trace: Trace;

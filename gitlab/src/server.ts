@@ -1,10 +1,10 @@
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer } from 'node:http';
-import { join, resolve } from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
+import { createRoleMysqlClient, decodeUtf8, encodeJsonBlob, encodeUtf8, fromMysqlUtcDatetime, isDuplicateKey,
+  safeNumber, unsignedBigInt, type MysqlClient, type MysqlExecutor } from '../../storage/src/index.js';
 import { classificationSchema, digest, ShrinkOnlyKillSwitch, type EffectBatch } from '../../effects/src/index.js';
 import { defaultTurnExp, DshRunner, SessionManager, signTurnToken, type ProgressMilestone, type RuntimeMode,
   type TurnBinding } from '../../runtime/src/index.js';
@@ -50,71 +50,155 @@ type PipelineEvent = Context & {
 type Signal = { type: 'signal'; eventId: string; projectId: number; source: PipelineIdentity };
 type Event = Comment | ReceiptEvent | PipelineEvent | Signal;
 
+type PendingEvent = { seq: string; record_key: Buffer; payload: Buffer };
+interface Claim {
+  leaseOwner: Buffer;
+  leaseEpoch: number;
+  batch: Event[];
+  eventIds: Buffer[];
+}
+
+async function clearLease(tx: MysqlExecutor, queue: Buffer) {
+  await tx.execute(`UPDATE inbox SET lease_owner=NULL, lease_until=NULL, claimed_through=NULL
+    WHERE row_kind=0 AND record_key=?`, [queue]);
+}
+
 export class ControlPlaneInbox {
-  readonly #db: DatabaseSync;
-  constructor(file: string) {
-    this.#db = new DatabaseSync(file);
-    this.#db.exec(`PRAGMA journal_mode=WAL;
-      PRAGMA busy_timeout=5000;
-      CREATE TABLE IF NOT EXISTS inbox (
-        seq INTEGER PRIMARY KEY, event_id TEXT UNIQUE NOT NULL, queue TEXT NOT NULL, payload TEXT,
-        failure TEXT
-      ) STRICT;
-      CREATE INDEX IF NOT EXISTS inbox_pending ON inbox(queue,seq) WHERE payload IS NOT NULL;`);
-  }
-  close() { this.#db.close(); }
-  enqueue(event: Event) {
-    const queue = JSON.stringify(event.type === 'signal' ? [event.projectId, event.source.type, event.source.id]
-      : [event.projectId, event.issueIid, event.unitId]);
-    return this.#db.prepare(`INSERT INTO inbox(event_id,queue,payload) VALUES (?,?,?)
-      ON CONFLICT(event_id) DO NOTHING`).run(event.eventId, queue, JSON.stringify(event)).changes === 1;
-  }
-  #pending(queue: string) {
-    const rows = this.#db.prepare(`SELECT seq,payload FROM inbox WHERE queue=? AND payload IS NOT NULL
-      AND failure IS NULL ORDER BY seq LIMIT 32`).all(queue);
-    const batch: Event[] = [];
-    for (const row of rows) {
-      const event = JSON.parse(String(row.payload)) as Event;
-      const prior = batch[0];
-      if (prior && (Number(row.seq) !== Number(rows[0].seq) + batch.length ||
-          prior.type !== 'comment' || event.type !== 'comment' ||
-          prior.speakerId !== event.speakerId || prior.discussionId !== event.discussionId)) break;
-      batch.push(event);
-      if (event.type !== 'comment') break;
-    }
-    return batch;
-  }
+  readonly #client: MysqlClient;
+  readonly #ownsClient: boolean;
+  readonly #leaseSeconds: number;
+  readonly #renewIntervalMs: number;
   readonly #active = new Map<string, Promise<void>>();
-  async drain(handle: (event: Event) => Promise<void>, onError: (error: unknown) => void) {
-    const queues = this.#db.prepare('SELECT DISTINCT queue FROM inbox WHERE payload IS NOT NULL AND failure IS NULL').all();
-    await Promise.all(queues.map(({ queue }) => {
-      const key = String(queue);
+
+  constructor(client: MysqlClient, options: { ownsClient?: boolean; leaseSeconds?: number; renewIntervalMs?: number } = {}) {
+    this.#client = client;
+    this.#ownsClient = options.ownsClient ?? false;
+    this.#leaseSeconds = id.parse(options.leaseSeconds ?? 60);
+    this.#renewIntervalMs = id.parse(options.renewIntervalMs ?? Math.max(1000, Math.floor(this.#leaseSeconds * 1000 / 3)));
+  }
+
+  async close() { if (this.#ownsClient) await this.#client.close(); }
+
+  async enqueue(event: Event): Promise<boolean> {
+    const queue = encodeUtf8(JSON.stringify(event.type === 'signal' ? [event.projectId, event.source.type, event.source.id]
+      : [event.projectId, event.issueIid, event.unitId]), 1664);
+    const key = encodeUtf8(event.eventId, 1664);
+    const payload = encodeJsonBlob(event, 65536);
+    const payloadDigest = createHash('sha256').update(payload).digest();
+    return this.#client.transaction(async tx => {
+      // An unconditional queue upsert would consume an auto-increment value between adjacent comments.
+      const lock = () => tx.query('SELECT seq FROM inbox WHERE row_kind=0 AND record_key=? FOR UPDATE', [queue]);
+      if (!(await lock()).length) {
+        try {
+          await tx.execute('INSERT INTO inbox (row_kind, record_key, queue_key) VALUES (0, ?, ?)', [queue, queue]);
+        } catch (error) {
+          if (!isDuplicateKey(error)) throw error;
+          await lock();
+        }
+      }
+      try {
+        await tx.execute('INSERT INTO inbox (row_kind, record_key, queue_key, payload, payload_digest) VALUES (1, ?, ?, ?, ?)',
+          [key, queue, payload, payloadDigest]);
+        return true;
+      } catch (error) {
+        if (isDuplicateKey(error)) return false;
+        throw error;
+      }
+    }, { retries: 5 });
+  }
+
+  async #claim(queue: Buffer): Promise<Claim | null> {
+    return this.#client.transaction(async tx => {
+      const [row] = await tx.query(`SELECT seq, lease_owner, lease_epoch, lease_until, claimed_through, UTC_TIMESTAMP(3) AS db_now
+        FROM inbox WHERE row_kind=0 AND record_key=? FOR UPDATE SKIP LOCKED`, [queue]);
+      if (!row || (row.lease_owner !== null && fromMysqlUtcDatetime(row.lease_until) > fromMysqlUtcDatetime(row.db_now)))
+        return null;
+
+      // A takeover must replay the original prefix even if more coalescible comments have since arrived.
+      const pending = 'SELECT seq, record_key, payload FROM inbox WHERE queue_key=? AND pending=1';
+      const order = ' ORDER BY seq LIMIT 32 FOR UPDATE';
+      let rows = row.claimed_through === null ? [] : await tx.query<PendingEvent>(pending + ' AND seq <= CAST(? AS UNSIGNED)' + order,
+        [queue, row.claimed_through]);
+      if (!rows.length) rows = await tx.query<PendingEvent>(pending + order, [queue]);
+      if (!rows.length) {
+        await clearLease(tx, queue);
+        return null;
+      }
+
+      const batch: Event[] = [];
+      const eventIds: Buffer[] = [];
+      const first = unsignedBigInt(rows[0].seq);
+      for (const item of rows) {
+        const event = JSON.parse(decodeUtf8(item.payload)) as Event;
+        const prior = batch[0];
+        if (prior && (unsignedBigInt(item.seq) !== first + BigInt(batch.length) ||
+            prior.type !== 'comment' || event.type !== 'comment' ||
+            prior.speakerId !== event.speakerId || prior.discussionId !== event.discussionId)) break;
+        batch.push(event);
+        eventIds.push(item.record_key);
+        if (event.type !== 'comment') break;
+      }
+      const leaseOwner = randomBytes(16);
+      const leaseEpoch = safeNumber(unsignedBigInt(row.lease_epoch) + 1n);
+      await tx.execute(`UPDATE inbox SET lease_owner=?, lease_epoch=?, lease_until=TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(3)),
+        claimed_through=? WHERE row_kind=0 AND record_key=?`,
+      [leaseOwner, leaseEpoch, this.#leaseSeconds, rows[batch.length - 1].seq, queue]);
+      return { leaseOwner, leaseEpoch, batch, eventIds };
+    }, { retries: 5 });
+  }
+
+  async #finish(queue: Buffer, claim: Claim, failure: string | null) {
+    await this.#client.transaction(async tx => {
+      const [row] = await tx.query<{ lease_owner: Buffer | null; lease_epoch: string }>(
+        'SELECT lease_owner, lease_epoch FROM inbox WHERE row_kind=0 AND record_key=? FOR UPDATE', [queue]);
+      if (!row?.lease_owner || !claim.leaseOwner.equals(row.lease_owner) ||
+          safeNumber(row.lease_epoch) !== claim.leaseEpoch) return;
+      for (const key of claim.eventIds) {
+        await tx.execute(`UPDATE inbox SET failure=?, payload=CASE WHEN ? IS NULL THEN NULL ELSE payload END
+          WHERE row_kind=1 AND record_key=?`, [failure, failure, key]);
+      }
+      await clearLease(tx, queue);
+    }, { retries: 5 });
+  }
+
+  async #deliver(queue: Buffer, handle: (event: Event) => Promise<void>, onError: (error: unknown) => void) {
+    for (;;) {
+      const claim = await this.#claim(queue);
+      if (!claim) return;
+      const { leaseOwner, leaseEpoch, batch } = claim;
+      let renewal: Promise<void> | undefined;
+      const timer = setInterval(() => {
+        renewal ??= this.#client.execute(`UPDATE inbox SET lease_until=TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(3))
+          WHERE row_kind=0 AND record_key=? AND lease_owner=? AND lease_epoch=? AND lease_until > UTC_TIMESTAMP(3)`,
+        [this.#leaseSeconds, queue, leaseOwner, leaseEpoch])
+          .then(({ affectedRows }) => { if (!affectedRows) clearInterval(timer); })
+          .catch(onError)
+          .catch(() => console.error('LEASE_RENEWAL_REPORT_FAILED'))
+          .finally(() => { renewal = undefined; });
+      }, this.#renewIntervalMs).unref();
+      let failure: string | null = null;
+      try {
+        const event = batch[0];
+        if (event.type === 'comment') event.body = batch.map(e => (e as Comment).body).join('\n\n');
+        await handle(event);
+      } catch (error) {
+        failure = 'DELIVERY_FAILED';
+        onError(error);
+      } finally {
+        clearInterval(timer);
+        await renewal;
+      }
+      await this.#finish(queue, claim, failure);
+    }
+  }
+
+  async drain(handle: (event: Event) => Promise<void>, onError: (error: unknown) => void): Promise<void> {
+    const queues = await this.#client.query<{ queue_key: Buffer }>('SELECT DISTINCT queue_key FROM inbox WHERE pending=1');
+    await Promise.all(queues.map(({ queue_key: queue }) => {
+      const key = decodeUtf8(queue);
       const running = this.#active.get(key);
       if (running) return running;
-      const worker = Promise.resolve().then(async () => {
-        for (;;) {
-          const batch = this.#pending(key);
-          const event = batch[0];
-          if (!event) return;
-          if (event.type === 'comment') event.body = batch.map(e => (e as Comment).body).join('\n\n');
-          let failure: string | null = null;
-          try { await handle(event); }
-          catch (error) {
-            failure = 'DELIVERY_FAILED';
-            onError(error);
-          }
-          this.#db.exec('BEGIN IMMEDIATE');
-          try {
-            const finish = this.#db.prepare(`UPDATE inbox SET failure=?, payload=CASE WHEN ? IS NULL THEN NULL
-              ELSE payload END WHERE event_id=?`);
-            for (const item of batch) finish.run(failure, failure, item.eventId);
-            this.#db.exec('COMMIT');
-          } catch (error) {
-            this.#db.exec('ROLLBACK');
-            throw error;
-          }
-        }
-      }).finally(() => this.#active.delete(key));
+      const worker = this.#deliver(queue, handle, onError).finally(() => this.#active.delete(key));
       this.#active.set(key, worker);
       return worker;
     }));
@@ -126,7 +210,10 @@ interface PipelineIdentity {
 }
 type PipelineProjection = Omit<PipelineEvent, 'projectId' | 'type' | 'eventId' | 'unitId'>;
 export interface ControlPlaneProviders {
-  resolveBatch?: (proposal: ApprovalProposal) => EffectBatch;
+  serializeIssue?: <T>(ctx: IssueContext, work: () => Promise<T>) => Promise<T>;
+  resolveBatch?: (proposal: ApprovalProposal) => EffectBatch | Promise<EffectBatch>;
+  onApprovalRecorded?: (result: { approved: boolean; remainingApprovals: number; proposal: ApprovalProposal;
+    voters: number[] }) => Promise<void>;
   approvalEvidence?: (proposal: ApprovalProposal, actorId: number, capabilities: Awaited<ReturnType<GitLabClient['probeCapabilities']>>) =>
     Promise<{ roles: string[]; independent: boolean; isBot: boolean; baselineDigest: string }>;
   resolvePipeline?: (event: PipelineIdentity) => Promise<PipelineProjection | undefined>;
@@ -175,7 +262,7 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
       const projection = await options.resolvePipeline(event.source);
       if (projection) {
         const { unit, resourceScope } = projection;
-        inbox.enqueue({ projectId, eventId: 'projection-' + event.eventId, type: event.source.type,
+        await inbox.enqueue({ projectId, eventId: 'projection-' + event.eventId, type: event.source.type,
           issueIid: id.parse(projection.issueIid), unitId: str.parse(unit.unitId),
           baselineDigest: hash.parse(projection.baselineDigest), resourceScope, unit });
       }
@@ -198,8 +285,8 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
       return;
     }
     if (event.type === 'pipeline' || event.type === 'deployment') {
-      approvals.invalidateByDrift(event.unitId, event.baselineDigest, ctx);
-      if (event.resourceScope) approvals.invalidateByDrift(event.resourceScope, event.baselineDigest, ctx);
+      await approvals.invalidateByDrift(event.unitId, event.baselineDigest, ctx);
+      if (event.resourceScope) await approvals.invalidateByDrift(event.resourceScope, event.baselineDigest, ctx);
       await projector.updateUnit(ctx, event.unit);
       return;
     }
@@ -207,22 +294,32 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     if (!await client.checkSpeakerAccess(projectId, event.speakerId)) throw Error('SPEAKER_ACCESS_DENIED');
     const audienceLevel = await client.resolveIssueAudience(projectId, issueIid);
     if (event.type === 'approval') {
-      const proposal = approvals.getProposal(event.shortCode!);
-      const evidence = await options.approvalEvidence?.(proposal, event.speakerId, await capabilities);
-      if (evidence?.isBot !== false || evidence.independent !== true) throw Error('APPROVER_EVIDENCE_REQUIRED');
-      for (const prior of approvals.voters(proposal.shortCode)) {
-        if (prior === event.speakerId) continue;
-        if (!await client.checkSpeakerAccess(projectId, prior)) throw Error('SPEAKER_ACCESS_DENIED');
-        const live = await options.approvalEvidence?.(proposal, prior, await capabilities);
-        if (live?.independent !== true || live.isBot !== false || live.baselineDigest !== evidence.baselineDigest ||
-            !proposal.requiredRoles.every(role => live.roles.includes(role))) throw Error('APPROVER_EVIDENCE_REQUIRED');
+      for (let attempt = 1; ; attempt++) {
+        const { proposal, revision, voters } = await approvals.getProposalState(event.shortCode!);
+        const evidence = await options.approvalEvidence?.(proposal, event.speakerId, await capabilities);
+        if (evidence?.isBot !== false || evidence.independent !== true) throw Error('APPROVER_EVIDENCE_REQUIRED');
+        for (const prior of voters) {
+          if (prior === event.speakerId) continue;
+          if (!await client.checkSpeakerAccess(projectId, prior)) throw Error('SPEAKER_ACCESS_DENIED');
+          const live = await options.approvalEvidence?.(proposal, prior, await capabilities);
+          if (live?.independent !== true || live.isBot !== false || live.baselineDigest !== evidence.baselineDigest ||
+              !proposal.requiredRoles.every(role => live.roles.includes(role))) throw Error('APPROVER_EVIDENCE_REQUIRED');
+        }
+        let decision;
+        try {
+          decision = await approvals.recordApproval({
+            ...ctx, unitId: event.unitId, discussionId: event.discussionId, shortCode: proposal.shortCode, kind: proposal.kind,
+            actorId: event.speakerId, actorUsername: event.username, botUserId, actorRoles: evidence.roles,
+            currentBaselineDigest: evidence.baselineDigest, nowIso: now(), independent: evidence.independent, isBot: evidence.isBot,
+            expectedRevision: revision, expectedVoters: voters,
+          });
+        } catch (error) {
+          if (attempt < 3 && error instanceof Error && error.message === 'APPROVAL_STATE_CHANGED') continue;
+          throw error;
+        }
+        await options.onApprovalRecorded?.({ ...decision, voters: await approvals.voters(proposal.shortCode) });
+        return;
       }
-      approvals.recordApproval({
-        ...ctx, unitId: event.unitId, discussionId: event.discussionId, shortCode: proposal.shortCode, kind: proposal.kind,
-        actorId: event.speakerId, actorUsername: event.username, botUserId, actorRoles: evidence.roles,
-        currentBaselineDigest: evidence.baselineDigest, nowIso: now(), independent: evidence.independent, isBot: evidence.isBot,
-      });
-      return;
     }
 
     const mode = z.enum(['hot-chat', 'lab']).parse(await options.selectMode?.(event) ?? 'hot-chat');
@@ -252,26 +349,32 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
   }
 
   let scheduled: NodeJS.Immediate | undefined;
-  async function drain() {
-    clearImmediate(scheduled);
-    scheduled = undefined;
+  const background = new Set<Promise<void>>();
+  async function deliver() {
     await inbox.drain(processEvent, report);
     // Deliver any newly bound pipeline events under the same unit lock as receipts and approvals.
     await inbox.drain(processEvent, report);
   }
+  async function drain() {
+    clearImmediate(scheduled);
+    scheduled = undefined;
+    await Promise.all([...background, deliver()]);
+  }
   function wake() {
     scheduled ??= setImmediate(() => {
-      void drain().catch(report);
+      scheduled = undefined;
+      const worker = deliver().catch(report).finally(() => background.delete(worker));
+      background.add(worker);
     });
   }
   wake(); // Recover deliveries committed before a process restart.
-  function accept(event: Event) {
+  async function accept(event: Event) {
     if (event.projectId !== projectId) return response(403);
-    if (inbox.enqueue(event)) wake();
+    if (await inbox.enqueue(event)) wake();
     return response(202);
   }
 
-  function webhook(payload: unknown, eventId: string) {
+  async function webhook(payload: unknown, eventId: string) {
     const hook = z.object({
       object_kind: z.string(), project: z.object({ id }), user: z.object({ id, username: str.optional() }).optional(),
       issue: z.object({ iid: id }).optional(), deployment_id: id.optional(),
@@ -295,7 +398,7 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     const body = (type === 'note' ? attrs.note : attrs.description)?.trim();
     if (!body) return response(202);
     const shortCode = type === 'note' ? parseShortCodeReply(body) : undefined;
-    const proposal = shortCode ? approvals.getProposal(shortCode) : undefined;
+    const proposal = shortCode ? await approvals.getProposal(shortCode) : undefined;
     if (proposal && (proposal.projectId !== projectId || proposal.issueIid !== issueIid)) return response(403);
     const discussionId = attrs.type === 'DiscussionNote' || proposal?.discussionId ? attrs.discussion_id ?? undefined : undefined;
     const speakerId = hook.user.id;
@@ -325,18 +428,19 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
       const payload: unknown = JSON.parse(raw.toString('utf8'));
       if (emergency) {
         // P0 deliberately has no dependency on the inbox, GitLab, approval store or clearinghouse.
-        const { resourceScope, action } = z.strictObject({ resourceScope: str, action: z.enum([
+        const { resourceScope, action, requestId } = z.strictObject({ resourceScope: str, action: z.enum([
           'throttle_rate', 'pause_consumer', 'disable_non_critical_feature', 'block_new_writes', 'degrade_readonly',
-        ]) }).parse(payload);
-        return Response.json(options.killSwitch.trigger(resourceScope, action));
+        ]), requestId: z.uuid().optional() }).parse(payload);
+        return Response.json(await options.killSwitch.trigger(resourceScope, action, requestId));
       }
       if (webhookRequest) {
         const uuid = headers.get('idempotency-key') ?? headers.get('x-gitlab-event-uuid') ?? sha(raw.toString()).toString('hex');
-        return webhook(payload, 'gitlab-' + str.max(240).parse(uuid));
+        return await webhook(payload, 'gitlab-' + str.max(240).parse(uuid));
       }
       const callback = callbackSchema.parse(payload);
-      return accept({ ...callback, type: 'receipt', eventId: 'receipt-' + callback.eventId });
+      return await accept({ ...callback, type: 'receipt', eventId: 'receipt-' + callback.eventId });
     } catch (error) {
+      if (error instanceof Error && error.message === 'STORAGE_PAYLOAD_TOO_LARGE') return response(413);
       if (error instanceof SyntaxError || error instanceof z.ZodError) return response(400);
       if (error instanceof Error && ['SHRINK_ONLY_VIOLATION', 'UNKNOWN_PROPOSAL', 'PROPOSAL_SUPERSEDED',
         'BASELINE_DRIFTED'].includes(error.message)) return response(403);
@@ -373,8 +477,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     if (!env[key]) throw Error('Missing ' + key);
     return env[key]!;
   };
-  const root = resolve(env.BOT_DATA_ROOT ?? '.cache/detent');
-  mkdirSync(root, { recursive: true, mode: 0o700 });
   const projectId = id.parse(Number(required('DETENT_PROJECT_ID')));
   const botUserId = id.parse(Number(required('GITLAB_BOT_ID')));
   const client = new GitLabClient({
@@ -385,27 +487,50 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   });
   const providers: ControlPlaneProviders = env.DETENT_CONTROL_PROVIDER ?
     (await import(pathToFileURL(resolve(env.DETENT_CONTROL_PROVIDER)).href)).default : {};
-  const sessions = new SessionManager(join(root, 'sessions'));
-  const runner = new DshRunner(sessions);
   const secrets = {
     webhookToken: required('GITLAB_WEBHOOK_TOKEN'), callbackSecret: required('DETENT_CALLBACK_SECRET'),
     turnSecret: required('BOT_TURN_KEY'), killSwitchSecret: required('DETENT_KILL_SWITCH_SECRET'),
   };
+  const key = env.DETENT_SESSION_ENCRYPTION_KEY;
+  if (key !== undefined && !/^[a-fA-F0-9]{64}$/.test(key)) throw Error('INVALID_SESSION_ENCRYPTION_KEY');
+  const controlClient = createRoleMysqlClient('control', env);
+  const sessions = new SessionManager(controlClient, { encryptionKey: key ? Buffer.from(key, 'hex') : undefined });
+  const runner = new DshRunner(sessions);
+  const inbox = new ControlPlaneInbox(controlClient);
+  const approvals = new ApprovalRegistry(controlClient, providers.resolveBatch);
+  const killSwitch = new ShrinkOnlyKillSwitch(createRoleMysqlClient('kill_switch', env),
+    JSON.parse(env.DETENT_SHRINK_ACTIONS ?? '{}'), { ownsClient: true });
   const server = createControlPlaneServer({
     ...providers, ...secrets, botUserId, projectId, client,
-    inbox: new ControlPlaneInbox(join(root, 'inbox.sqlite')),
-    approvals: new ApprovalRegistry(join(root, 'approvals.sqlite'), providers.resolveBatch),
-    killSwitch: new ShrinkOnlyKillSwitch(env.DETENT_KILL_SWITCH_DB ?? join(root, 'protections.sqlite'),
-      JSON.parse(env.DETENT_SHRINK_ACTIONS ?? '{}')),
-    projector: new OverviewProjector(client, { extraSecrets: [...Object.values(secrets), env.DEEPSEEK_API_KEY ?? ''] }),
+    inbox, approvals, killSwitch,
+    projector: new OverviewProjector(client, { refreshBeforeWrite: true, serializeIssue: providers.serializeIssue,
+      extraSecrets: [...Object.values(secrets), env.DEEPSEEK_API_KEY ?? ''] }),
     selectMode: providers.selectMode ?? (() => z.enum(['lab', 'hot-chat']).parse(env.DETENT_MODE ?? 'hot-chat')),
-    onTurn: async ({ binding, mode, token, body, onProgress }) => {
-      const { workspace } = sessions.open(binding, mode);
+    onTurn: ({ binding, mode, token, body, onProgress }) => sessions.runExclusive(binding, mode, async session => {
+      const { workspace } = session;
       const endpoint = { binding, mode, workspace, token, url: required('BOT_MCP_URL'), readonlyPaths: [] };
-      const input = { prompt: body, endpoint, onProgress };
+      const input = { prompt: body, endpoint, session, onProgress };
       const result = await (mode === 'lab' ? runner.runIsolatedLab(input) : runner.runHotChat(input));
       return result.finalText;
-    },
+    }),
   });
-  server.listen(id.max(65535).parse(Number(env.PORT ?? 3000)));
+  const host = env.HOST ?? '0.0.0.0';
+  server.listen(id.max(65535).parse(Number(env.PORT ?? 3000)), host);
+  async function shutdown() {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+    try {
+      await server.drain();
+    } finally {
+      await Promise.all([inbox.close(), approvals.close(), killSwitch.close(), sessions.close(), controlClient.close()]);
+    }
+  }
+  let closing: Promise<void> | undefined;
+  function stop() {
+    closing ??= shutdown().catch(() => {
+      console.error('CONTROL_PLANE_SHUTDOWN_FAILED');
+      process.exitCode = 1;
+    });
+  }
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
 }

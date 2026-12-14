@@ -5,5 +5,6 @@ export * from './batch.js';
 export * from './canary.js';
 export * from './ddl-scanner.js';
 export * from './freeze.js';
+export * from './http-jumpserver.js';
 export * from './jumpserver.js';
 export * from './provenance.js';

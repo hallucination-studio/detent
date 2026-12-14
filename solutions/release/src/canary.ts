@@ -29,7 +29,7 @@ export async function triggerMechanicalRollback(input: {
   switchPointer: (rollbackSha: string, protectionEpoch: number) => void | Promise<void>;
   action?: 'degrade_readonly' | 'disable_non_critical_feature';
 }) {
-  const hold = input.killSwitch.trigger(input.resourceScope, input.action ?? 'degrade_readonly');
+  const hold = await input.killSwitch.trigger(input.resourceScope, input.action ?? 'degrade_readonly');
   await input.switchPointer(gitSha.parse(input.rollbackSha), hold.protectionEpoch);
   return hold;
 }

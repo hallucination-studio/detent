@@ -9,6 +9,7 @@ const runtime = 'runtime/src/a/b.ts';
 const effects = 'effects/src/families/file.ts';
 const verification = 'verification/src/oracles.ts';
 const gitlab = 'gitlab/src/control/entry.ts';
+const storage = 'storage/src/mysql.ts';
 const release = 'solutions/release/src/nested/adapter.ts';
 const review = '.opencodereview/rule.json';
 const orders = 'trust/resource-owners/orders-release.yml';
@@ -30,7 +31,7 @@ it.each(['setTimeout(fn, 5)', 'globalThis.setInterval(fn)', 'globalThis["setImme
     expect(inspectSource(ledger, code).join()).toContain('active scheduling');
   });
 
-it.each([ledger, effects, verification, runtime, gitlab, release])('inspects production declarations and catches in %s', path => {
+it.each([ledger, effects, verification, runtime, gitlab, storage, release])('inspects production declarations and catches in %s', path => {
   for (const text of ['class InMemoryStore {}','const myInMemoryAdapter = 1','type InMemoryDB = {}'])
     expect(inspectSource(path, text).join()).toContain('InMemory');
   for (const text of ['try {} catch {}','try {} catch (err) { /* skip */ }', 'p.catch(() => {})'])
@@ -69,6 +70,23 @@ it('allows only transport and approval storage under gitlab/src', () => {
   writeFileSync(join(root, gitlab), "db.exec('create table workflow')");
   expect(checkArchitecture(root).join()).toContain('forbidden GitLab table');
   expect(inspectSource('gitlab/src/approvals.ts', 'const match = /approve|deploy/').join()).toContain('intent routing');
+});
+
+it('checks every CREATE TABLE in GitLab migrations and reports its original line', () => {
+  const file = 'gitlab/migrations/001_init.sql';
+  const path = join(root, file);
+  mkdirSync(dirname(path), { recursive: true });
+  const allowed = [
+    '-- CREATE TABLE ignored', '/* multiline', 'CREATE TABLE ignored */',
+    'CREATE TABLE IF NOT EXISTS `inbox` (id INT);',
+    'CREATE TABLE approval_proposals (id INT);',
+    'CREATE TABLE approval_votes (id INT);',
+  ].join('\n');
+  writeFileSync(path, allowed);
+  expect(checkArchitecture(root)).toEqual([]);
+  writeFileSync(path, [allowed, 'CREATE /* x */ TABLE jobs (id INT);',
+    'create temporary table `db`.`steps` (id INT);', 'CREATE TABLE `approval votes` (id INT);'].join('\n'));
+  expect(checkArchitecture(root)).toEqual([7, 8, 9].map(line => file + ':' + line + ' forbidden GitLab table'));
 });
 
 it('pins the five ordered coarse labels', () => {
@@ -137,6 +155,7 @@ it.each([
   [manifest, '"grantsProductionAuthority": false,', '', 'MATURITY_AUTHORITY_VIOLATION'],
   [evaluation, '"id":', 'id:', 'INVALID_EVALUATION'],
   [knowledge, 'status: confirmed', 'status: automated', 'INVALID_KNOWLEDGE'],
+  [review, 'storage/**', 'unknown/**', 'missing storage/**'],
   [review, 'solutions/**', 'unknown/**', 'missing solutions/**'],
 ])('detects governance drift in %s for %s', (file, before, after, message) => {
   writeFileSync(join(root, file), readFileSync(file, 'utf8').replace(before, after));

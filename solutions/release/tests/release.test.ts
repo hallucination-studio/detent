@@ -1,15 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
-import { EffectClearinghouse } from '../../../clearinghouse/src/index.js';
-import { batchSchema, digest, evaluateStandingAdmission, fingerprints, parseResourceOwnerContract,
-  ProtectedEffectGateway, ShrinkOnlyKillSwitch, validateExactApproval } from '../../../effects/src/index.js';
+import { CLEARINGHOUSE_MIGRATIONS_DIR, EffectClearinghouse } from '../../../clearinghouse/src/index.js';
+import { batchSchema, digest, EFFECTS_MIGRATIONS_DIR, evaluateStandingAdmission, fingerprints,
+  parseResourceOwnerContract, ProtectedEffectGateway, ShrinkOnlyKillSwitch,
+  validateExactApproval } from '../../../effects/src/index.js';
+import { createTestDatabase } from '../../../storage/tests/mysql-harness.js';
 import { IndependentVerifier } from '../../../verification/src/index.js';
 import fixture from '../../../evaluations/invariants/release-invariants.json' with { type: 'json' };
-import { buildContainerReleaseBatch, CanarySloPolicy, evaluateCanaryProbe, isInsideFreezeWindow,
-  JumpServerAdapter, JumpServerExecutionReceipt, RELEASE_SOLUTION_MANIFEST, ReleaseArtifactAttestation,
-  ReleaseTargetGraph, scanSqlDiff, triggerMechanicalRollback, type JumpServerReality,
-  type JumpServerTransport, type ReleasePlan } from '../src/index.js';
+import { buildContainerReleaseBatch, CanarySloPolicy, evaluateCanaryProbe, HttpJumpServerTransport,
+  isInsideFreezeWindow, JumpServerAdapter, JumpServerExecutionReceipt, probeCanary,
+  RELEASE_SOLUTION_MANIFEST, ReleaseArtifactAttestation, ReleaseTargetGraph, scanSqlDiff,
+  signJumpServerHeaders, triggerMechanicalRollback, type JumpServerReality, type JumpServerTransport,
+  type ReleasePlan } from '../src/index.js';
 
 const resourceScope = 'orders/prod';
 const pre = { service: 'orders', env: 'pre_prod' };
@@ -92,18 +95,22 @@ it('holds before restoring the exact anchor and retains the hold on restore fail
   for (const obs of [...fixture.counterexamples, { ...fixture.counterexamples[0], errorRate: NaN }])
     expect(evaluateCanaryProbe(policy, obs)).toMatchObject({ healthy: false, action: 'mechanical_rollback',
       breachReasons: [expect.any(String)] });
-  const killSwitch = new ShrinkOnlyKillSwitch(':memory:', { [resourceScope]: ['degrade_readonly'] });
+  const testDb = await createTestDatabase([
+    { domain: 'effects', dir: EFFECTS_MIGRATIONS_DIR },
+    { domain: 'clearinghouse', dir: CLEARINGHOUSE_MIGRATIONS_DIR },
+  ]);
+  const killSwitch = new ShrinkOnlyKillSwitch(testDb.client, { [resourceScope]: ['degrade_readonly'] });
   try {
-    const switchPointer = vi.fn((sha: string, epoch: number) => {
-      expect(killSwitch.protectionEpoch(resourceScope)).toBe(epoch);
+    const switchPointer = vi.fn(async (sha: string, epoch: number) => {
+      expect(await killSwitch.protectionEpoch(resourceScope)).toBe(epoch);
       expect(sha).toBe(plan.currentSha);
     });
     const input = { resourceScope, rollbackSha: plan.currentSha, killSwitch, switchPointer };
     await triggerMechanicalRollback(input);
     expect(switchPointer).toHaveBeenCalledOnce();
     await expect(triggerMechanicalRollback({ ...input, switchPointer: () => { throw Error('CAS'); } })).rejects.toThrow('CAS');
-    expect(() => killSwitch.assertNotHeld(resourceScope)).toThrow('PROTECTION_HELD');
-  } finally { killSwitch.close(); }
+    await expect(killSwitch.assertNotHeld(resourceScope)).rejects.toThrow('PROTECTION_HELD');
+  } finally { await killSwitch.close(); await testDb.close(); }
 });
 
 function target() {
@@ -148,8 +155,12 @@ it('raises the owner tier for DDL and rejects ordinary grants and missing blind 
   const hashes = fingerprints(candidate);
   const ddlReview = { ...hashes, tier: 'T4' as const, approvers, expiresAt, dbaId: 'alice', techLeadId: 'bob' };
   const adapter = new JumpServerAdapter(release, transport, { windows: [], ddlReview });
-  const ledger = new EffectClearinghouse(':memory:');
-  const killSwitch = new ShrinkOnlyKillSwitch(':memory:', {});
+  const testDb = await createTestDatabase([
+    { domain: 'effects', dir: EFFECTS_MIGRATIONS_DIR },
+    { domain: 'clearinghouse', dir: CLEARINGHOUSE_MIGRATIONS_DIR },
+  ]);
+  const ledger = new EffectClearinghouse(testDb.client, Buffer.alloc(32, 7));
+  const killSwitch = new ShrinkOnlyKillSwitch(testDb.client, {});
   try {
     const gateway = new ProtectedEffectGateway({ contract: adapter.executionContract(contract),
       clearinghouse: ledger, adapter, killSwitch, issueAudienceMaxClassification: 'internal',
@@ -157,14 +168,14 @@ it('raises the owner tier for DDL and rejects ordinary grants and missing blind 
         cleanRoomPassed: false, verificationDepth: 'V3' }) } });
     for (const tier of ['T3-B', 'T4'] as const) {
       const grant = validateExactApproval({ ...ddlReview, tier }, candidate);
-      ledger.issueGrant(grant);
+      await ledger.issueGrant(grant);
       await expect(gateway.executeGrant({ grantId: grant.grantId, batch: candidate }))
         .rejects.toThrow(tier === 'T3-B' ? 'AUTHORITY_REVIEW' : 'BLIND_AUDIT_REQUIRED');
     }
     expect(contract.riskTier).toBe('T3-A');
     expect(calls).toEqual([]);
-    expect(ledger.hasPendingReconcile(resourceScope)).toBe(false);
-  } finally { ledger.close(); killSwitch.close(); }
+    expect(await ledger.hasPendingReconcile(resourceScope)).toBe(false);
+  } finally { await ledger.close(); await killSwitch.close(); await testDb.close(); }
 });
 
 it('keeps reconciliation available during a freeze and requires positive no-effect evidence', async () => {
@@ -203,8 +214,12 @@ it('accepts either job shape and blocks switching after inconclusive publication
 });
 
 it('verifies, settles and reconciles a lost response from live reality across adapter restarts without reissuing', async () => {
-  const ledger = new EffectClearinghouse(':memory:');
-  const killSwitch = new ShrinkOnlyKillSwitch(':memory:', { [resourceScope]: ['degrade_readonly'] });
+  const testDb = await createTestDatabase([
+    { domain: 'effects', dir: EFFECTS_MIGRATIONS_DIR },
+    { domain: 'clearinghouse', dir: CLEARINGHOUSE_MIGRATIONS_DIR },
+  ]);
+  const ledger = new EffectClearinghouse(testDb.client, Buffer.alloc(32, 7));
+  const killSwitch = new ShrinkOnlyKillSwitch(testDb.client, { [resourceScope]: ['degrade_readonly'] });
   const { calls, records, transport } = target();
   const holdout = batchSchema.parse({ issueRef: '#42', resourceScope: fixture.resourceScope, items: fixture.expected }).items;
   const verifier = new IndependentVerifier({
@@ -222,7 +237,7 @@ it('verifies, settles and reconciles a lost response from live reality across ad
   try {
     expect(verifier.verify(batch)).toMatchObject({ passed: true, verifierMutationScore: '5/5' });
     const grant = validateExactApproval({ ...fingerprints(batch), approvers, expiresAt, tier: 'T3-B' }, batch);
-    ledger.issueGrant(grant);
+    await ledger.issueGrant(grant);
     const run = () => gateway().executeGrant({ grantId: grant.grantId, batch });
     expect(await run()).toMatchObject({ confirmed: 1, pending: 1, exceptions: [
       expect.objectContaining({ kind: 'UNCERTAIN', reasonCode: 'RECEIPT_LOST' }),
@@ -239,7 +254,7 @@ it('verifies, settles and reconciles a lost response from live reality across ad
     expect(await gateway().reconcileScope(resourceScope)).toMatchObject({ confirmed: 2, pending: 0 });
     expect((await run()).settled).toBe(true);
     expect(calls).toEqual(batch.items.map(i => i.effectId));
-  } finally { ledger.close(); killSwitch.close(); }
+  } finally { await ledger.close(); await killSwitch.close(); await testDb.close(); }
 });
 
 it('requires live positive evidence and all four budgets even with the standing template', () => {
@@ -250,4 +265,87 @@ it('requires live positive evidence and all four budgets even with the standing 
   expect(admit({})).toMatchObject({ admitted: true, grant: { singleUse: true, authorization: 'T3-A' } });
   for (const change of [{ deltaAuthority: true }, { sourceProven: false }, { hourlyCount: 2 }, { dailyCount: 6 },
     { unfinishedObservations: 1 }, { cumulativeImpact: 6 }]) expect(admit(change).admitted).toBe(false);
+});
+
+it('signs JumpServer AccessKey headers, probes live canary SLOs and combines execution + probe reality', async () => {
+  const date = 'Mon, 14 Dec 2026 10:00:00 GMT';
+  const signed = signJumpServerHeaders({
+    accessKeyId: 'ak-test-id', signingKey: 'ak-test-hmac-key',
+    method: 'POST', path: '/api/v1/ops/job-executions/', date,
+  });
+  expect(signed.Accept).toBe('application/json');
+  expect(signed.Date).toBe(date);
+  expect(signed['X-JMS-ORG']).toBe('00000000-0000-0000-0000-000000000002');
+  expect(signed.Authorization).toMatch(/^Signature keyId="ak-test-id",algorithm="hmac-sha256",headers="\(request-target\) accept date",signature="[A-Za-z0-9+/=]+"$/);
+
+  const [artifact, pointer] = batch.items;
+  let probeState = {
+    ready: true, restarts: 0, error_rate: 0, p99_ms: 35,
+    git_sha: plan.currentSha, image_digest: undefined as string | undefined,
+    published_digests: [] as string[],
+  };
+  const executions: Array<Record<string, unknown>> = [];
+  const fakeFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const method = init?.method ?? 'GET';
+    if (url === 'http://orders-prod.test:18090/probe/orders/prod') return Response.json(probeState);
+    if (url === 'http://jms.test:18088/api/v1/ops/job-executions/' && method === 'POST') {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toMatch(/^Signature keyId="ak-test-id"/);
+      const body = JSON.parse(String(init?.body));
+      executions.push({ id: 'exec-' + executions.length, job: body.job, parameters: body.parameters,
+        is_finished: false, is_success: false, status: { value: 'running' } });
+      return Response.json({ job: body.job });
+    }
+    if (url.startsWith('http://jms.test:18088/api/v1/ops/job-executions/?job=')) {
+      return Response.json({ results: executions });
+    }
+    return new Response(null, { status: 500 });
+  };
+
+  const healthy = await probeCanary('http://orders-prod.test:18090/probe/orders/prod', { fetch: fakeFetch });
+  expect(evaluateCanaryProbe({ maxErrorRate: 0.01, maxP99Ms: 500, maxRestarts: 0, requireReady: true }, healthy))
+    .toMatchObject({ healthy: true, action: 'advance' });
+
+  const transport = new HttpJumpServerTransport({
+    baseUrl: 'http://jms.test:18088', accessKeyId: 'ak-test-id', signingKey: 'ak-test-hmac-key',
+    jobId: job, probeUrl: 'http://orders-prod.test:18090/probe/orders/prod',
+    targetDigests: { [artifact.effectId]: digest(artifact), [pointer.effectId]: digest(pointer) },
+    expectedArtifacts: { [artifact.effectId]: plan.attestation.imageDigest, [pointer.effectId]: plan.attestation.imageDigest },
+    fetch: fakeFetch,
+  });
+
+  // Before execution: absent on JumpServer and absent on target probe.
+  expect(await transport.readReality({ externalKey: artifact.effectId, resourceScope, targetId: artifact.targetId }))
+    .toMatchObject({ externalKey: artifact.effectId, state: 'absent', gitSha: plan.currentSha, imageDigest: undefined });
+
+  const ctx = {
+    resourceScope, effectId: artifact.effectId, targetDigest: digest(artifact),
+    idempotencyKey: artifact.effectId, fencingEpoch: 1, protectionEpoch: 0,
+    authorizedTargetsDigest: fingerprints(batch).authorizedTargetsDigest,
+  };
+  await expect(transport.execute({
+    externalKey: artifact.effectId, item: artifact, context: ctx,
+    gitSha: plan.attestation.gitSha, imageDigest: plan.attestation.imageDigest,
+  })).resolves.toEqual({ job });
+
+  // While JumpServer reports running, reality is running.
+  expect(await transport.readReality({ externalKey: artifact.effectId, resourceScope, targetId: artifact.targetId }))
+    .toMatchObject({ state: 'running' });
+
+  // JumpServer reports success, but target probe has NOT confirmed the artifact digest yet -> stays running (fail closed).
+  executions[0] = { ...executions[0], is_finished: true, is_success: true, status: { value: 'success' } };
+  expect(await transport.readReality({ externalKey: artifact.effectId, resourceScope, targetId: artifact.targetId }))
+    .toMatchObject({ state: 'running' });
+
+  // Once live probe independently confirms the artifact digest and ready=true -> succeeded!
+  probeState = { ...probeState, image_digest: plan.attestation.imageDigest, published_digests: [plan.attestation.imageDigest] };
+  expect(await transport.readReality({ externalKey: artifact.effectId, resourceScope, targetId: artifact.targetId }))
+    .toMatchObject({ state: 'succeeded', targetDigest: digest(artifact), imageDigest: plan.attestation.imageDigest });
+
+  // Canary fault breach detected by probeCanary.
+  probeState = { ...probeState, error_rate: 0.25, p99_ms: 900, restarts: 2 };
+  const fault = await probeCanary('http://orders-prod.test:18090/probe/orders/prod', { fetch: fakeFetch });
+  expect(evaluateCanaryProbe({ maxErrorRate: 0.01, maxP99Ms: 500, maxRestarts: 0, requireReady: true }, fault))
+    .toEqual({ healthy: false, breachReasons: ['ERROR_RATE', 'P99_LATENCY', 'RESTARTS'], action: 'mechanical_rollback' });
 });

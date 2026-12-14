@@ -1,0 +1,321 @@
+import { createHmac } from 'node:crypto';
+import { z } from 'zod';
+import { digest, type EffectEnvelope, type ExecutionContext } from '../../../effects/src/index.js';
+import type { CanaryObservation } from './canary.js';
+import { JumpServerExecutionReceipt, type JumpServerReality, type JumpServerTransport } from './jumpserver.js';
+import { gitSha } from './provenance.js';
+
+const imageDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+
+const DEFAULT_JMS_ORG = '00000000-0000-0000-0000-000000000002';
+
+export interface JumpServerSigningInput {
+  accessKeyId: string;
+  signingKey: string;
+  method: string;
+  path: string;
+  date?: string;
+  orgId?: string;
+}
+
+export function signJumpServerHeaders(input: JumpServerSigningInput): Record<string, string> {
+  const keyId = z.string().trim().min(1).parse(input.accessKeyId);
+  const hmacKey = z.string().min(1).parse(input.signingKey);
+  const method = z.string().trim().min(1).parse(input.method).toLowerCase();
+  const path = z.string().startsWith('/').parse(input.path);
+  const date = input.date ?? new Date().toUTCString();
+  const accept = 'application/json';
+  const orgId = input.orgId ?? DEFAULT_JMS_ORG;
+  const signingString = `(request-target): ${method} ${path}\naccept: ${accept}\ndate: ${date}`;
+  const signature = createHmac('sha256', hmacKey).update(signingString).digest('base64');
+  return {
+    Accept: accept,
+    Date: date,
+    'X-JMS-ORG': orgId,
+    Authorization: `Signature keyId="${keyId}",algorithm="hmac-sha256",headers="(request-target) accept date",signature="${signature}"`,
+  };
+}
+
+const probeResponseSchema = z.object({
+  ready: z.boolean(),
+  restarts: z.int().nonnegative(),
+  error_rate: z.number().min(0).max(1).optional(),
+  errorRate: z.number().min(0).max(1).optional(),
+  p99_ms: z.number().nonnegative().optional(),
+  p99Ms: z.number().nonnegative().optional(),
+  git_sha: gitSha.optional(),
+  gitSha: gitSha.optional(),
+  sha: gitSha.optional(),
+  image_digest: imageDigest.optional(),
+  imageDigest: imageDigest.optional(),
+  published_digests: z.array(imageDigest).optional(),
+});
+
+export interface LiveProbeSnapshot extends CanaryObservation {
+  gitSha?: string;
+  imageDigest?: string;
+  publishedDigests?: readonly string[];
+}
+
+export async function probeCanary(
+  url: string,
+  options: { auth?: string; timeoutMs?: number; fetch?: typeof fetch } = {},
+): Promise<LiveProbeSnapshot> {
+  const endpoint = z.url().parse(url);
+  const headers: Record<string, string> = { Accept: 'application/json' };
+  if (options.auth) {
+    headers.Authorization = ['Bearer', options.auth].join(' ');
+    headers['X-Probe-Token'] = options.auth;
+  }
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  const res = await fetchImpl(endpoint, {
+    method: 'GET',
+    headers,
+    signal: AbortSignal.timeout(options.timeoutMs ?? 5000),
+  });
+  if (!res.ok) throw Error('PROBE_HTTP_' + res.status);
+  const parsed = probeResponseSchema.parse(await res.json());
+  const errorRate = parsed.errorRate ?? parsed.error_rate;
+  const p99Ms = parsed.p99Ms ?? parsed.p99_ms;
+  if (errorRate === undefined || p99Ms === undefined) throw Error('INVALID_PROBE_PAYLOAD');
+  return {
+    ready: parsed.ready,
+    restarts: parsed.restarts,
+    errorRate,
+    p99Ms,
+    gitSha: parsed.gitSha ?? parsed.git_sha ?? parsed.sha,
+    imageDigest: parsed.imageDigest ?? parsed.image_digest,
+    publishedDigests: parsed.published_digests,
+  };
+}
+
+const executionEntrySchema = z.object({
+  id: z.string().min(1),
+  job: z.union([z.string(), z.object({ id: z.string() })]).optional(),
+  is_finished: z.boolean().optional(),
+  is_success: z.boolean().optional(),
+  status: z.union([z.string(), z.object({ value: z.string() })]).optional(),
+  parameters: z.union([z.string(), z.record(z.string(), z.unknown())]).optional(),
+});
+
+function parseExecutionParameters(raw: string | Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  if (!raw) return undefined;
+  if (typeof raw === 'object') return raw;
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function executionStatusValue(entry: z.infer<typeof executionEntrySchema>) {
+  if (typeof entry.status === 'string') return entry.status.toLowerCase();
+  if (entry.status && typeof entry.status === 'object') return entry.status.value.toLowerCase();
+  if (entry.is_finished === false) return 'running';
+  if (entry.is_finished === true) return entry.is_success ? 'success' : 'failed';
+  return 'unknown';
+}
+
+export interface HttpJumpServerConfig {
+  baseUrl: string;
+  accessKeyId: string;
+  signingKey: string;
+  orgId?: string;
+  jobId: string;
+  service?: string;
+  environment?: string;
+  action?: string;
+  rollbackSha?: string;
+  probeUrl: string;
+  probeAuth?: string;
+  targetDigests?: ReadonlyMap<string, string> | Record<string, string>;
+  expectedArtifacts?: ReadonlyMap<string, string> | Record<string, string>;
+  timeoutMs?: number;
+  fetch?: typeof fetch;
+}
+
+function mapLookup(source: ReadonlyMap<string, string> | Record<string, string> | undefined, key: string): string | undefined {
+  if (!source) return undefined;
+  if (source instanceof Map) return source.get(key);
+  return Object.hasOwn(source, key) ? (source as Record<string, string>)[key] : undefined;
+}
+
+export class HttpJumpServerTransport implements JumpServerTransport {
+  readonly #baseUrl: string;
+  readonly #accessKeyId: string;
+  readonly #signingKey: string;
+  readonly #orgId: string;
+  readonly #jobId: string;
+  readonly #service: string;
+  readonly #environment: string;
+  readonly #action: string;
+  readonly #rollbackSha?: string;
+  readonly #probeUrl: string;
+  readonly #probeAuth?: string;
+  readonly #targetDigests?: ReadonlyMap<string, string> | Record<string, string>;
+  readonly #expectedArtifacts?: ReadonlyMap<string, string> | Record<string, string>;
+  readonly #timeoutMs: number;
+  readonly #fetch: typeof fetch;
+
+  constructor(config: HttpJumpServerConfig) {
+    this.#baseUrl = z.url().parse(config.baseUrl).replace(/\/+$/, '');
+    this.#accessKeyId = z.string().trim().min(1).parse(config.accessKeyId);
+    this.#signingKey = z.string().min(1).parse(config.signingKey);
+    this.#orgId = config.orgId ?? DEFAULT_JMS_ORG;
+    this.#jobId = z.uuid().parse(config.jobId);
+    this.#service = config.service ?? 'orders';
+    this.#environment = config.environment ?? 'prod';
+    this.#action = config.action ?? 'wave-100';
+    this.#rollbackSha = config.rollbackSha ? gitSha.parse(config.rollbackSha) : undefined;
+    this.#probeUrl = z.url().parse(config.probeUrl);
+    this.#probeAuth = config.probeAuth;
+    this.#targetDigests = config.targetDigests;
+    this.#expectedArtifacts = config.expectedArtifacts;
+    this.#timeoutMs = z.int().positive().max(60_000).parse(config.timeoutMs ?? 15_000);
+    this.#fetch = config.fetch ?? globalThis.fetch;
+  }
+
+  async #jmsRequest(method: 'GET' | 'POST', path: string, body?: unknown) {
+    const headers = signJumpServerHeaders({
+      accessKeyId: this.#accessKeyId,
+      signingKey: this.#signingKey,
+      method,
+      path,
+      orgId: this.#orgId,
+    });
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const res = await this.#fetch(this.#baseUrl + path, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+      signal: AbortSignal.timeout(this.#timeoutMs),
+    });
+    if (!res.ok) throw Error('JUMPSERVER_HTTP_' + res.status);
+    return res.json() as Promise<unknown>;
+  }
+
+  async execute(input: {
+    externalKey: string;
+    item: EffectEnvelope;
+    context: ExecutionContext;
+    gitSha: string;
+    imageDigest: string;
+  }) {
+    const sha = gitSha.parse(input.gitSha);
+    const digestRef = imageDigest.parse(input.imageDigest);
+    const step = input.item.family === 'pointer.switch' && 'stepPercent' in input.item.payload
+      ? `wave-${input.item.payload.stepPercent}` : this.#action;
+    const rollback = this.#rollbackSha ??
+      (input.item.family === 'pointer.switch' ? input.item.payload.expectedCurrentVersion : sha);
+    const payload = {
+      job: this.#jobId,
+      parameters: JSON.stringify({
+        jms_external_key: input.externalKey,
+        jms_action: step,
+        jms_service: this.#service,
+        jms_environment: this.#environment,
+        jms_git_sha: sha,
+        jms_image_digest: digestRef,
+        jms_rollback_sha: rollback,
+      }),
+    };
+    const response = await this.#jmsRequest('POST', '/api/v1/ops/job-executions/', payload);
+    return JumpServerExecutionReceipt.parse(response);
+  }
+
+  async rollback(input: { externalKey: string; gitSha: string; imageDigest: string; rollbackSha: string }) {
+    const payload = {
+      job: this.#jobId,
+      parameters: JSON.stringify({
+        jms_external_key: input.externalKey,
+        jms_action: 'rollback',
+        jms_service: this.#service,
+        jms_environment: this.#environment,
+        jms_git_sha: gitSha.parse(input.gitSha),
+        jms_image_digest: imageDigest.parse(input.imageDigest),
+        jms_rollback_sha: gitSha.parse(input.rollbackSha),
+      }),
+    };
+    const response = await this.#jmsRequest('POST', '/api/v1/ops/job-executions/', payload);
+    return JumpServerExecutionReceipt.parse(response);
+  }
+
+  async readReality(input: { externalKey: string; resourceScope: string; targetId: string }): Promise<JumpServerReality> {
+    const probe = await probeCanary(this.#probeUrl, {
+      auth: this.#probeAuth,
+      timeoutMs: Math.min(this.#timeoutMs, 5000),
+      fetch: this.#fetch,
+    });
+    const listPath = `/api/v1/ops/job-executions/?job=${encodeURIComponent(this.#jobId)}&limit=20`;
+    const rawList = await this.#jmsRequest('GET', listPath);
+    const entries = z.union([
+      z.array(executionEntrySchema),
+      z.object({ results: z.array(executionEntrySchema) }).transform(v => v.results),
+    ]).parse(rawList);
+
+    const match = entries.find(entry => {
+      const params = parseExecutionParameters(entry.parameters);
+      return params?.jms_external_key === input.externalKey || params?.external_key === input.externalKey;
+    });
+    const targetDigest = mapLookup(this.#targetDigests, input.externalKey);
+    const expectedArtifact = mapLookup(this.#expectedArtifacts, input.externalKey);
+    const artifactPresent = expectedArtifact !== undefined
+      ? (probe.imageDigest === expectedArtifact || probe.publishedDigests?.includes(expectedArtifact) === true)
+      : probe.imageDigest !== undefined;
+    const observedArtifact = artifactPresent ? (expectedArtifact ?? probe.imageDigest) : undefined;
+
+    if (!match) {
+      return {
+        externalKey: input.externalKey,
+        state: 'absent',
+        gitSha: probe.gitSha,
+        imageDigest: observedArtifact,
+      };
+    }
+
+    const status = executionStatusValue(match);
+    if (status === 'pending' || status === 'running' || match.is_finished === false) {
+      return {
+        externalKey: input.externalKey,
+        state: 'running',
+        targetDigest,
+        gitSha: probe.gitSha,
+        imageDigest: observedArtifact,
+      };
+    }
+
+    if (status === 'success' || match.is_success === true) {
+      if (!probe.ready || !observedArtifact) {
+        return {
+          externalKey: input.externalKey,
+          state: 'running',
+          targetDigest,
+          gitSha: probe.gitSha,
+          imageDigest: observedArtifact,
+        };
+      }
+      return {
+        externalKey: input.externalKey,
+        state: 'succeeded',
+        targetDigest,
+        gitSha: probe.gitSha,
+        imageDigest: observedArtifact,
+        evidenceDigest: digest({
+          externalKey: input.externalKey,
+          executionId: match.id,
+          gitSha: probe.gitSha,
+          imageDigest: observedArtifact,
+        }),
+      };
+    }
+
+    return {
+      externalKey: input.externalKey,
+      state: 'failed',
+      targetDigest,
+      gitSha: probe.gitSha,
+      imageDigest: observedArtifact,
+    };
+  }
+}

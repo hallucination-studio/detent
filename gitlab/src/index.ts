@@ -4,3 +4,4 @@ export * from './approvals.js';
 export * from './dispatcher.js';
 export * from './server.js';
 export * from './evolution-gate.js';
+export * from './migrations.js';

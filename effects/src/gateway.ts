@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isAmbiguousCommit } from '../../storage/src/index.js';
 import type { EffectClearinghouse, Grant } from '../../clearinghouse/src/index.js';
 import { maxAutomaticTierForDepth, type VerificationDepth } from '../../verification/src/sinkhole.js';
 import { detectAuthorityDelta, enforceInfoFlow, resourceOwnerSchema, validateFamily,
@@ -95,27 +96,28 @@ export class ProtectedEffectGateway {
 
   async executeGrant({ grantId, batch: input }: { grantId: string; batch: EffectBatch }) {
     const { clearinghouse: ledger, killSwitch } = this.options;
-    const grant = ledger.getGrant(grantId);
+    const grant = await ledger.getGrant(grantId);
     const batch = batchSchema.parse(input);
     const { resourceScope, items } = batch;
     this.#validate(grant, batch);
-    const protectionEpoch = killSwitch.assertNotHeld(resourceScope);
-    if (ledger.hasPendingReconcile(resourceScope)) throw Error('PENDING_RECONCILE');
-    const done = new Set(ledger.listReceipts(resourceScope)
+    const protectionEpoch = await killSwitch.assertNotHeld(resourceScope);
+    if (await ledger.hasPendingReconcile(resourceScope)) throw Error('PENDING_RECONCILE');
+    const done = new Set((await ledger.listReceipts(resourceScope))
       .filter(r => r.grantId === grantId && (r.outcome === 'CONFIRMED' || r.outcome === 'CLOSED_WITH_REMAINDER'))
       .map(r => r.effectId));
-    for (const e of ledger.listExceptions(resourceScope))
+    for (const e of await ledger.listExceptions(resourceScope))
       if (e.grantId === grantId && e.kind === 'SKIPPED') done.add(e.effectId);
     const remaining = items.filter(item => !done.has(item.effectId));
-    if (!remaining.length) return ledger.buildAggregateReceipt(resourceScope, grantId);
+    if (!remaining.length) return await ledger.buildAggregateReceipt(resourceScope, grantId);
     const reservationId = randomUUID();
-    const fencingEpoch = ledger.reserveAndAcquireEpoch({
+    const fencingEpoch = await ledger.reserveAndAcquireEpoch({
       grantId, resourceScope, reservationId, requestedBudget: remaining.length,
     });
+    let completed = false;
     try {
       for (const item of remaining) {
         ledger.assertAvailable();
-        killSwitch.assertNotHeld(resourceScope, protectionEpoch);
+        await killSwitch.assertNotHeld(resourceScope, protectionEpoch);
         const adapter = this.#adapter(item);
         const { effectId } = item;
         const ref = { resourceScope, effectId, targetDigest: digest(item) };
@@ -125,29 +127,40 @@ export class ProtectedEffectGateway {
         try {
           live = await adapter.queryLiveReality({ ...ref });
         } catch {
-          ledger.recordException({ ...entry, kind: 'FAILED', reasonCode: 'REALITY_UNAVAILABLE', detail: '未发出' });
+          await ledger.recordException({ ...entry, kind: 'FAILED', reasonCode: 'REALITY_UNAVAILABLE', detail: '未发出' });
           continue;
         }
         if (live.status !== 'ABSENT' && !(live.status === 'PROVEN_NO_EFFECT' && proven(live, ref))) {
           const reasonCode = live.status === 'PREFERENCE_CHANGED' ? live.status :
             live.status === 'APPLIED' && proven(live, ref) ? 'ALREADY_APPLIED' : 'REALITY_DRIFT';
-          ledger.recordException({ ...entry, kind: 'SKIPPED', reasonCode, detail: '未发出' });
+          await ledger.recordException({ ...entry, kind: 'SKIPPED', reasonCode, detail: '未发出' });
           continue;
         }
         try {
-          ledger.prepareAttempt({ ...entry, reservationId, fencingEpoch });
+          await ledger.prepareAttempt({ ...entry, reservationId, fencingEpoch });
         } catch (error) {
           const safeCodes = ['STALE_FENCING_EPOCH', 'GRANT_REVOKED', 'GRANT_EXPIRED', 'DUPLICATE_EFFECT'];
           const reasonCode = error instanceof Error && safeCodes.includes(error.message) ? error.message : 'PREPARE_REJECTED';
-          ledger.recordException({ ...entry, kind: 'FAILED', reasonCode, detail: '未发出' });
+          await ledger.recordException({ ...entry, kind: 'FAILED', reasonCode, detail: '未发出' });
           throw error;
         }
         try {
           if (grant.authorization === 'B') this.#checkExploration(grant, batch);
-          killSwitch.assertNotHeld(resourceScope, protectionEpoch);
-          ledger.markMayHaveApplied(attemptId, fencingEpoch);
+          await killSwitch.assertNotHeld(resourceScope, protectionEpoch);
         } catch (error) {
-          ledger.markAborted(attemptId, 'PRE_SEND_REJECTED');
+          await ledger.markAborted(attemptId, 'PRE_SEND_REJECTED');
+          throw error;
+        }
+        const binding = { resourceScope, grantId, reservationId };
+        try {
+          await ledger.markMayHaveApplied(attemptId, fencingEpoch, binding);
+        } catch (error) {
+          if (isAmbiguousCommit(error)) throw error;
+          if (error instanceof Error &&
+              ['STALE_FENCING_EPOCH', 'GRANT_REVOKED', 'GRANT_EXPIRED'].includes(error.message) &&
+              (await ledger.getAttempt(attemptId))?.state === 'PREPARED') {
+            await ledger.markAborted(attemptId, 'PRE_SEND_REJECTED');
+          }
           throw error;
         }
         let observed: LiveRealityCheck;
@@ -156,26 +169,33 @@ export class ProtectedEffectGateway {
             authorizedTargetsDigest: grant.authorizedTargetsDigest });
           observed = await adapter.queryLiveReality({ ...ref });
         } catch {
-          ledger.recordException({ ...entry, kind: 'UNCERTAIN', reasonCode: 'RECEIPT_LOST', detail: '等待独立对账' });
+          await ledger.recordException({ ...entry, kind: 'UNCERTAIN', reasonCode: 'RECEIPT_LOST', detail: '等待独立对账' });
           continue;
         }
         if (observed.status !== 'APPLIED' || !proven(observed, ref)) {
-          ledger.recordException({ ...entry, kind: 'UNCERTAIN', reasonCode: 'INCONCLUSIVE', detail: '等待独立对账' });
+          await ledger.recordException({ ...entry, kind: 'UNCERTAIN', reasonCode: 'INCONCLUSIVE', detail: '等待独立对账' });
           continue;
         }
-        ledger.settleAttempt({ attemptId, outcome: 'CONFIRMED', appliedCount: 1, totalCount: 1,
-          evidenceDigest: observed.evidenceDigest, evidenceSummary: 'APPLIED' });
+        await ledger.settleAttempt({ attemptId, outcome: 'CONFIRMED', appliedCount: 1, totalCount: 1,
+          evidenceDigest: observed.evidenceDigest, evidenceSummary: 'APPLIED' }, undefined, binding);
       }
+      completed = true;
     } finally {
-      ledger.releaseReservation(reservationId);
+      try {
+        await ledger.releaseReservation(reservationId);
+      } catch (error) {
+        // Preserve the original failure, especially an uncertain commit.
+        if (completed) throw error;
+      }
     }
-    return ledger.buildAggregateReceipt(resourceScope, grantId);
+    return await ledger.buildAggregateReceipt(resourceScope, grantId);
   }
 
   async reconcileScope(resourceScope: string, grantId?: string) {
     if (resourceScope !== this.#contract.resourceScope) throw Error('SCOPE_MISMATCH');
     const { clearinghouse: ledger, adapter, egress } = this.options;
-    for (const a of ledger.listPendingAttempts(resourceScope)) {
+    const settled = new Set<string>();
+    for (const a of await ledger.listPendingAttempts(resourceScope)) {
       const { attemptId, effectId, targetDigest, totalCount } = a;
       const ref = { resourceScope, effectId, targetDigest };
       let reality: LiveRealityCheck;
@@ -187,18 +207,21 @@ export class ProtectedEffectGateway {
       }
       // A temporarily empty lookup is not an authoritative negative proof.
       if (!proven(reality, a) || (a.state === 'PARTIAL' && reality.status !== 'APPLIED')) {
-        ledger.recordException({ ...a, kind: 'UNCERTAIN', reasonCode: 'INCONCLUSIVE', detail: '仍未结清' });
+        await ledger.recordException({ ...a, kind: 'UNCERTAIN', reasonCode: 'INCONCLUSIVE', detail: '仍未结清' });
         continue;
       }
       const applied = reality.status === 'APPLIED';
-      ledger.settleAttempt({
+      await ledger.settleAttempt({
         attemptId, totalCount, outcome: applied ? 'CONFIRMED' : 'PROVEN_NO_EFFECT',
         appliedCount: applied ? totalCount : 0, evidenceDigest: reality.evidenceDigest,
         evidenceSummary: reality.status,
       }, { kind: applied ? 'RECONCILED_CONFIRMED' : 'RECONCILED_NO_EFFECT',
-        reasonCode: reality.status, detail: '目标侧独立对账' });
-      ledger.releaseReservation(a.reservationId);
+        reasonCode: reality.status, detail: '目标侧独立对账' },
+      { resourceScope, grantId: a.grantId, reservationId: a.reservationId });
+      settled.add(a.reservationId);
     }
-    return ledger.buildAggregateReceipt(resourceScope, grantId);
+    // Check for outstanding attempts under the reservation lock, after all settlements.
+    for (const reservationId of settled) await ledger.releaseReservation(reservationId, { onlyIfSettled: true });
+    return await ledger.buildAggregateReceipt(resourceScope, grantId);
   }
 }

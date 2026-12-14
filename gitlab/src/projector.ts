@@ -3,7 +3,7 @@ import type { AggregateReceipt } from '../../clearinghouse/src/index.js';
 import { classificationSchema, enforceInfoFlow, type Classification } from '../../effects/src/index.js';
 import type { ProgressMilestone } from '../../runtime/src/index.js';
 import { renderReceiptCard } from '../../verification/src/index.js';
-import type { CoarseLabel, GitLabClient } from './client.js';
+import { overviewMarker, type CoarseLabel, type GitLabClient } from './client.js';
 
 export function redactOutbound(text: string, extraSecrets: readonly string[] = []) {
   for (const secret of extraSecrets) if (secret) text = text.replaceAll(secret, '[redacted]');
@@ -57,11 +57,15 @@ interface Projection {
   emitted: Map<string, Set<NotificationCategory>>;
   checkpoints: Map<string, number>;
   lastWrite: number;
+  latestBody?: string;
+  unpublished: Set<string>;
   timer?: NodeJS.Timeout;
 }
 type ProjectionClient = Pick<GitLabClient, 'resolveIssueAudience' | 'getBotOverviewNote' | 'upsertBotOverviewNote' | 'setCoarseStateLabel' |
   'createDiscussion' | 'findBotDiscussion' | 'replyDiscussion' | 'resolveDiscussion'>;
 interface Options {
+  refreshBeforeWrite?: boolean;
+  serializeIssue?: <T>(ctx: IssueContext, work: () => Promise<T>) => Promise<T>;
   throttleMs?: number;
   extraSecrets?: readonly string[];
   notify?: (ctx: IssueContext, unitId: string, category: NotificationCategory, body: string) => Promise<void>;
@@ -83,14 +87,24 @@ const snapshot = z.object({
 async function restore(view: Projection, body: string, ctx: IssueContext, client: ProjectionClient) {
   for (const match of body.matchAll(/<!-- detent:unit (.+) -->\n[^\n]*\n([\s\S]*?)\n<!-- detent:end -->/g)) {
     const { unit, thread, emitted, sequence } = snapshot.parse(JSON.parse(match[1]));
-    view.units.set(unit.unitId, unit);
+    const key = unit.unitId;
+    const local = view.checkpoints.get(key) ?? 0;
+    const remote = sequence ?? 0;
+    // Keep throttled progress until flush unless another writer advanced or finished the unit.
+    const pending = view.unpublished.has(key) && unit.status === 'working' && remote === local;
+    if (remote >= local && !pending) {
+      view.unpublished.delete(key);
+      view.units.set(key, unit);
+      if (sequence) view.checkpoints.set(key, sequence);
+      if (match[2]) view.audit.set(key, match[2]);
+      else view.audit.delete(key);
+    }
+    view.threads.delete(key);
     if (thread) {
       const id = await client.findBotDiscussion(ctx.projectId, ctx.issueIid, thread.noteId);
-      if (id) view.threads.set(unit.unitId, { id, url: thread.url });
+      if (id) view.threads.set(key, { id, url: thread.url });
     }
-    if (sequence) view.checkpoints.set(unit.unitId, sequence);
-    if (match[2]) view.audit.set(unit.unitId, match[2]);
-    view.emitted.set(unit.unitId, new Set(emitted));
+    view.emitted.set(key, new Set([...emitted, ...view.emitted.get(key) ?? []]));
   }
 }
 
@@ -106,15 +120,19 @@ export class OverviewProjector {
     this.#writers.set(key, lock.promise);
     try {
       await prior;
-      let view = this.#issues.get(key);
-      if (!view) {
-        view = { units: new Map(), audit: new Map(), threads: new Map(), emitted: new Map(),
-          checkpoints: new Map(), lastWrite: -Infinity };
-        const existing = await this.client.getBotOverviewNote(ctx.projectId, ctx.issueIid);
-        if (existing) await restore(view, existing.body, ctx, this.client);
-        this.#issues.set(key, view);
-      }
-      return await work(view);
+      const write = async () => {
+        let view = this.#issues.get(key);
+        if (!view || this.options.refreshBeforeWrite) {
+          view ??= { units: new Map(), audit: new Map(), threads: new Map(), emitted: new Map(),
+            checkpoints: new Map(), unpublished: new Set(), lastWrite: -Infinity };
+          const existing = await this.client.getBotOverviewNote(ctx.projectId, ctx.issueIid);
+          if (existing && existing.body !== view.latestBody) await restore(view, existing.body, ctx, this.client);
+          view.latestBody = existing?.body;
+          this.#issues.set(key, view);
+        }
+        return work(view);
+      };
+      return await (this.options.serializeIssue ? this.options.serializeIssue(ctx, write) : write());
     } finally {
       lock.resolve();
       if (this.#writers.get(key) === lock.promise) this.#writers.delete(key);
@@ -163,7 +181,12 @@ export class OverviewProjector {
       '| 交付单元 | 状态 | 影响 | 负责人 | 进度 |', '|---|---|---|---|---|', ...rows,
       '', '### 待决策', ...decisions.length ? decisions : ['暂无'], '',
       '<details><summary>审计与回执</summary>', '', ...audit, '</details>'].join('\n');
-    await this.client.upsertBotOverviewNote(projectId, issueIid, this.#clean(markdown));
+    const body = this.#clean(markdown);
+    if (!this.options.refreshBeforeWrite || (view.latestBody !== body && view.latestBody !== overviewMarker + '\n' + body)) {
+      const note = await this.client.upsertBotOverviewNote(projectId, issueIid, body);
+      if (this.options.refreshBeforeWrite) view.latestBody = note?.body;
+    }
+    view.unpublished.clear();
     view.lastWrite = Date.now();
     await this.client.setCoarseStateLabel(projectId, issueIid, labels[state]);
   }
@@ -173,6 +196,7 @@ export class OverviewProjector {
     return this.#write(ctx, async view => {
       if (receipt && (view.checkpoints.get(unit.unitId) ?? 0) > receipt.sequence) return false;
       view.units.set(unit.unitId, { ...unit });
+      view.unpublished.add(unit.unitId);
       if (receipt) {
         view.checkpoints.set(unit.unitId, receipt.sequence);
         view.audit.set(unit.unitId, this.#clean(renderReceiptCard(receipt)));
@@ -188,6 +212,7 @@ export class OverviewProjector {
       const { stage, step, elapsedMs } = milestone;
       unit.progressStage = stage + ' · 第 ' + step + ' 步 · ' + Math.floor(elapsedMs / 1000) + ' 秒';
       unit.updatedAt = new Date().toISOString();
+      view.unpublished.add(unitId);
       await this.#publish(ctx, view, false);
     });
   }

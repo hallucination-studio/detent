@@ -38,7 +38,8 @@
 ### 1. 严苛纯净红线
 - **仅维护四类领域对象**：`Grant`、`BudgetReservation`、`EffectAttempt`、`Receipt`（加防篡改批量 `Checkpoint`）。
 - **零编排语义**：源码中严禁出现 `setTimeout` / `setInterval`、主动回调、DAG 边、“下一步”指针或任何业务领域词（订单、通知、会员、容器等）。
-- **单写者事务一致性**：基于 ACID 事务数据库（`STRICT` 表、`WAL`、`BEGIN IMMEDIATE`），发生网络分区或故障时对新授权严格 **fail-closed**，绝不允许双节点各自独立扣减同一预算。
+- **事务一致性**。MySQL 8 InnoDB 按资源域锁定 `ledger_heads`，依次锁定授权、预留和尝试，最后锁定空资源域的全局审计行。预算与围栏变更在同一事务中提交。故障时严格 **fail-closed**。
+- **签名与检查点**。`EffectClearinghouse` 由调用方传入 `MysqlClient` 与至少 32 字节的密钥。回执和异常各自按连续序号对已签名的 UTF-8 原始字节计算 SHA-256 滚动摘要。签名检查点记录两条链的计数与摘要、检查点序号及前一检查点摘要，正文上限为 1024 字节。聚合时逐页核验全部事实、历史检查点及对应前缀。两条链均未变化时复用最新检查点，显式导出时追加一个检查点。
 
 ### 2. 副作用状态机与四条守恒规则
 
@@ -57,7 +58,7 @@ stateDiagram-v2
 ```
 
 1. **累计预算守恒**：事务内强制验证 $\text{Consumed} + \text{Reserved} + \text{Requested} \le \text{GrantedBudget}$；同一目标集合的重复授权不叠加突破天花板；`CLOSED_WITH_REMAINDER` 按保守全额扣减，不得反哺重试。
-2. **发前落不确定性**：在真正触发外部写操作之前，必须先持久化 `MAY_HAVE_APPLIED`；只有拿到目标侧权威 `PROVEN_NO_EFFECT` 证明才允许释放预留额度，网络超时/崩溃/异步队列暂查无结果一律保持不确定并禁止盲目重试。
+2. **发前落不确定性**：在真正触发外部写操作之前，必须先持久化 `MAY_HAVE_APPLIED`；`markMayHaveApplied` 提交结果不确定时，网关停止发送并保留尝试供独立核查，禁止标记为 `ABORTED`。只有拿到目标侧权威 `PROVEN_NO_EFFECT` 证明才允许释放预留额度，网络超时/崩溃/异步队列暂查无结果一律保持不确定并禁止盲目重试。
 3. **稳定 `effect_id` + 单调 `fencing_epoch`**：跨任务重试保持同一业务副作用 `effect_id` 并透传至目标幂等键；按资源域维护单调递增 `fencing_epoch`，同时在 `prepareAttempt` 与 `markMayHaveApplied` 两个边界阻断网络恢复的僵尸旧执行者。
 4. **无定时器三路对账与审计锚定**：当前作业内有界对账（秒级）+ GitLab Schedule 周期恢复（分钟级）+ 下一次同资源冲突写入前强制阻断对账；账本按批次导出 HMAC 签名链式 `Checkpoint` 锚定回 GitLab 受保护审计分支或制品，不将 Git 仓库作为高频事务库。
 

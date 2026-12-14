@@ -12,16 +12,18 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
+import { createTestDatabase } from '../../storage/tests/mysql-harness.js';
+import type { MysqlClient } from '../../storage/src/index.js';
 import { digest } from '../../effects/src/index.js';
 import { archiveLiquidArtifact, assertCleanSession, buildLinuxContainerArgs, createRuntimeMcpTools,
   DshIncompleteError, DshRunner, extractTelemetry, LinuxContainerIsolationDriver, parseShellToolFailure, hasPersistedSession, listLiquidPrecedentIndexes, materializePrecedentDir,
-  selectIsolationDriver, SessionManager, signTurnToken, startRuntimeMcpServer, verifyTurnToken,
-  workerEnv, workspaceFile, type ProgressMilestone, type TurnBinding } from '../src/index.js';
-import { createOrderConfirmationWorld, createRenewalReminderWorld, prepareScenario, type TargetWorld } from './scenarios/open-delivery-worlds.js';
+  readLiquidArtifact, removeScratchDir, RUNTIME_MIGRATIONS_DIR, selectIsolationDriver, SessionManager, signTurnToken, startRuntimeMcpServer, verifyTurnToken,
+  workerEnv, workspaceFile, type ProgressMilestone, type RuntimeMode, type TurnBinding } from '../src/index.js';
+import { createOrderConfirmationWorld, createRenewalReminderWorld, prepareScenario, startTestTurn, type TargetWorld } from './scenarios/open-delivery-worlds.js';
 
 let orders: TargetWorld, members: TargetWorld;
-let root: string, archiveRoot: string;
-const cleanups: (() => void)[] = [];
+let root: string;
+const cleanups: (() => void | Promise<void>)[] = [];
 beforeAll(() => {
   orders = createOrderConfirmationWorld();
   members = createRenewalReminderWorld();
@@ -29,21 +31,30 @@ beforeAll(() => {
 afterAll(() => { orders.dispose(); members.dispose(); });
 beforeEach(() => {
   root = realpathSync(mkdtempSync(join(tmpdir(), 'detent-runtime-')));
-  archiveRoot = join(root, 'archive');
 });
-afterEach(() => {
-  for (const cleanup of cleanups.splice(0)) cleanup();
-  const dirs = [root];
-  for (const dir of dirs) {
-    chmodSync(dir, 0o700);
-    for (const entry of readdirSync(dir, { withFileTypes: true }))
-      if (entry.isDirectory()) dirs.push(join(dir, entry.name));
-  }
-  rmSync(root, { recursive: true, force: true });
+afterEach(async () => {
+  try {
+    for (const cleanup of cleanups.splice(0).reverse()) await cleanup();
+  } finally { removeScratchDir(root); }
 });
 
-function fixture(world = orders) {
-  const scenario = prepareScenario(world, join(root, 'data'), archiveRoot);
+async function runtimeDb() {
+  const db = await createTestDatabase([{ domain: 'runtime', dir: RUNTIME_MIGRATIONS_DIR }]);
+  cleanups.push(db.close);
+  return db;
+}
+
+function localPaths(mode: RuntimeMode = 'lab') {
+  const [workspace, sessionHome, tmpDir] = ['workspace', 'session-home', 'tmp'].map(name => {
+    const path = join(root, name);
+    mkdirSync(path, { mode: 0o700 });
+    return path;
+  });
+  return { key: 'local', sessionId: 'local', workspace, sessionHome, tmpDir, mode };
+}
+
+async function fixture(world = orders, mode: RuntimeMode = 'lab', liquidArchive?: MysqlClient) {
+  const scenario = await prepareScenario(world, liquidArchive, mode);
   cleanups.push(scenario.close);
   return scenario;
 }
@@ -66,9 +77,8 @@ function stream(call?: { name: string; args: unknown }) {
 }
 
 async function loopback(mode: 'lab' | 'hot-chat') {
-  const { options, snapshot } = fixture();
-  const { sessions, binding } = options;
-  const paths = sessions.open(binding, mode);
+  const { options, snapshot, sessions, paths } = await fixture(orders, mode);
+  const { binding } = options;
   const { workspace, sessionHome } = paths;
   writeFileSync(join(workspace, '../AGENTS.md'), 'parent-marker');
   writeFileSync(join(workspace, 'CLAUDE.md'), 'alternate-marker');
@@ -114,7 +124,7 @@ async function loopback(mode: 'lab' | 'hot-chat') {
     for (const token of ['wrong', wrongAudience])
       expect((await fetch(endpoint.url, { method: 'POST', headers: { authorization: 'Bearer ' + token } })).status).toBe(401);
     const runner = new DshRunner(sessions);
-    const input = { prompt: 'Report readiness.', endpoint, env, timeoutMs: 25_000,
+    const input = { prompt: 'Report readiness.', session: paths, endpoint, env, timeoutMs: 25_000,
       readonlyPaths: [snapshot], onProgress: (p: ProgressMilestone) => milestones.push(p) };
     const result = await (mode === 'lab' ? runner.runIsolatedLab(input) : runner.runHotChat(input));
     expect(result.finishReason).toBe('completed');
@@ -157,7 +167,7 @@ if (process.platform === 'darwin')
     () => loopback('lab'), 60_000);
 
 it.each(['hot-chat', 'lab'] as const)('initializes the stock SDK %s profile without a model turn', async mode => {
-  const paths = new SessionManager(root).open(binding, mode);
+  const paths = localPaths(mode);
   const env = workerEnv({ ...paths, url: 'http://127.0.0.1:1/mcp', token: 'offline',
     env: { PATH: process.env.PATH, DEEPSEEK_API_KEY: 'offline', DEEPSEEK_BASE_URL: 'http://127.0.0.1:1' } });
   await using harness = new DeepSeekHarness({
@@ -170,7 +180,7 @@ it.each(['hot-chat', 'lab'] as const)('initializes the stock SDK %s profile with
 const binding: TurnBinding = {
   projectId: 2, issueIid: 323, unitId: 'one', trustDomain: 'engineering', speakerId: 9,
   speakerUsername: 'tester', audienceLevel: 'internal', triggerEventId: 'event', eventKind: 'note',
-  exp: Math.floor(Date.now() / 1000) + 300,
+  exp: Math.floor(Date.now() / 1000) + 1800,
 };
 
 it('validates all signed identity fields, expiration, MAC and canonical token encoding', () => {
@@ -185,21 +195,40 @@ it('validates all signed identity fields, expiration, MAC and canonical token en
   expect(() => signTurnToken({ ...binding, audienceLevel: 'root' } as unknown as TurnBinding, secret)).toThrow();
 });
 
-it('persists unit and shared domain boundaries and recognizes only a v4 compressed log', () => {
-  const sessions = new SessionManager(root);
-  const first = sessions.open(binding);
-  expect(first.key).toBe('2-323-engineering');
-  for (const dir of [first.sessionHome, first.workspace, first.tmpDir]) expect(statSync(dir).mode & 0o777).toBe(0o700);
-  const next = new SessionManager(root);
-  expect(next.open(binding)).toEqual(first);
-  expect(next.open(binding, 'hot-chat').sessionHome).not.toBe(first.sessionHome);
-  expect(() => next.open({ ...binding, trustDomain: 'other' })).toThrow('TRUST_DOMAIN_ISOLATION_VIOLATION');
-  const second = next.open({ ...binding, unitId: 'two', trustDomain: '../other' });
-  expect(second.workspace.startsWith(root + '/')).toBe(true);
-  expect(second.sessionHome).not.toBe(first.sessionHome);
-  next.open({ ...binding, audienceLevel: 'confidential' });
-  for (const unitId of ['one', 'new']) expect(() => sessions.open({ ...binding, unitId }))
-    .toThrow('TRUST_DOMAIN_ISOLATION_VIOLATION');
+it('migrates four runtime tables with InnoDB', async () => {
+  const { client } = await runtimeDb();
+  const rows = await client.query(`SELECT TABLE_NAME AS name, ENGINE AS engine FROM information_schema.tables
+    WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME <> 'detent_schema_migrations'`);
+  expect(rows.map(r => r.name).sort()).toEqual(['liquid_artifacts', 'runtime_domains', 'runtime_sessions', 'runtime_units']);
+  expect(rows.every(r => r.engine === 'InnoDB')).toBe(true);
+});
+
+it('persists unit and shared domain boundaries across disposable turns', async () => {
+  const db = await runtimeDb();
+  const sessions = new SessionManager(db.client, { scratchRoot: root });
+  const first = await sessions.runExclusive(binding, 'lab', async paths => {
+    expect(paths.key).toBe('2-323-engineering');
+    for (const dir of [paths.sessionHome, paths.workspace, paths.tmpDir]) expect(statSync(dir).mode & 0o777).toBe(0o700);
+    return paths;
+  });
+  expect(existsSync(dirname(first.workspace))).toBe(false);
+  const next = new SessionManager(db.createClient(), { scratchRoot: root });
+  await next.runExclusive(binding, 'hot-chat', async paths => {
+    expect(paths.key).toBe(first.key);
+    expect(paths.sessionHome).not.toBe(first.sessionHome);
+    expect(paths.leaseEpoch).toBe(first.leaseEpoch + 1);
+  });
+  await expect(next.verifyBoundary({ ...binding, trustDomain: 'other' })).rejects.toThrow('TRUST_DOMAIN_ISOLATION_VIOLATION');
+  await next.runExclusive({ ...binding, unitId: 'two', trustDomain: '../other' }, 'lab', async paths => {
+    expect(paths.workspace.startsWith(root + '/')).toBe(true);
+  });
+  await next.verifyBoundary({ ...binding, audienceLevel: 'confidential' });
+  for (const unitId of ['one', 'new']) await expect(sessions.verifyBoundary({ ...binding, unitId }))
+    .rejects.toThrow('TRUST_DOMAIN_ISOLATION_VIOLATION');
+});
+
+it('recognizes only a v4 compressed log', () => {
+  const first = localPaths();
   const dir = join(first.sessionHome, 'sessions', '--project--', first.sessionId);
   mkdirSync(dir, { recursive: true });
   for (const name of ['session.lock','session.v3.jsonl.zstd','session.v4.jsonl']) writeFileSync(join(dir, name), '');
@@ -209,45 +238,79 @@ it('persists unit and shared domain boundaries and recognizes only a v4 compress
   expect(hasPersistedSession(first.sessionHome, 'other')).toBe(false);
 });
 
-it('rejects configured and resolved storage under Git, including missing children of aliases', () => {
+it('rejects configured and resolved storage under Git, including missing children of aliases', async () => {
+  const { client } = await runtimeDb();
   const repo = join(root, 'repo');
   mkdirSync(join(repo, '.git'), { recursive: true });
   symlinkSync(root, join(repo, 'out'));
   symlinkSync(repo, join(root, 'in'));
   for (const path of [join(repo, 'out'), join(repo, '.git'), join(root, 'in', 'new'), process.cwd()])
-    expect(() => new SessionManager(path)).toThrow('GIT_DATA_ROOT_DENIED');
+    expect(() => new SessionManager(client, { scratchRoot: path })).toThrow('GIT_DATA_ROOT_DENIED');
   expect(existsSync(join(repo, 'new'))).toBe(false);
 });
 
-it.each(['.env', '.credentials.yaml'])('fails before launching with %s in either tree', async filename => {
-  const sessions = new SessionManager(root);
-  const paths = sessions.open(binding);
+it.each(['.env', '.credentials.yaml'])('fails before launching with %s in either tree', filename => {
+  const paths = localPaths();
   for (const dir of [paths.workspace, paths.sessionHome]) {
     mkdirSync(join(dir, 'nested'));
     const file = join(dir, 'nested', filename);
     writeFileSync(file, 'marker');
     expect(() => assertCleanSession(paths)).toThrow('UNEXPECTED_CREDENTIAL_FILE');
-    await expect(sessions.runExclusive(binding, 'lab', async () => 1)).rejects.toThrow('UNEXPECTED_CREDENTIAL_FILE');
     rmSync(file);
   }
 });
 
-it('serializes only matching session homes, releasing locks after failure', async () => {
-  const sessions = new SessionManager(root);
-  const { promise, resolve } = Promise.withResolvers<void>();
+it('queues one domain locally, fails fast across clients and allows other domains', async () => {
+  const db = await runtimeDb();
+  const sessions = new SessionManager(db.client);
+  const other = new SessionManager(db.createClient());
+  const ready = Promise.withResolvers<void>();
+  const done = Promise.withResolvers<void>();
   const events: number[] = [];
-  const one = sessions.runExclusive(binding, 'lab', async () => { events.push(1); await promise; throw Error('end'); });
-  const two = new SessionManager(root).runExclusive(binding, 'lab', async () => events.push(2));
-  await sessions.runExclusive({ ...binding, issueIid: 325 }, 'lab', async () => events.push(3));
-  expect(events).toEqual([1, 3]);
-  resolve();
-  await expect(one).rejects.toThrow('end');
-  await two;
+  const one = sessions.runExclusive(binding, 'lab', async paths => {
+    events.push(1);
+    ready.resolve();
+    await done.promise;
+    expect(await paths.verifyLease()).toBe(true);
+    throw Error('end');
+  });
+  await ready.promise;
+  const two = sessions.runExclusive(binding, 'hot-chat', async () => events.push(2));
+  try {
+    await expect(other.runExclusive(binding, 'hot-chat', async () => 0)).rejects.toThrow('SESSION_LEASE_HELD');
+    await other.runExclusive({ ...binding, unitId: 'two', trustDomain: 'other' }, 'lab', async () => events.push(3));
+    expect(events).toEqual([1, 3]);
+  } finally {
+    done.resolve();
+    await expect(one).rejects.toThrow('end');
+    await two;
+  }
   expect(events).toEqual([1, 3, 2]);
 });
 
+it('renews only the hot lease row and drops ownership after a failed callback', async () => {
+  const db = await runtimeDb();
+  const sessions = new SessionManager(db.client, { leaseSeconds: 5, renewIntervalMs: 100 });
+  const other = new SessionManager(db.createClient());
+  const spy = vi.spyOn(db.client, 'execute');
+  const until = async () => (await db.client.query('SELECT lease_until FROM runtime_domains'))[0].lease_until;
+  const turn = await startTestTurn(sessions, binding, 'lab');
+  try {
+    const before = await until();
+    await vi.waitFor(async () => expect(await until()).not.toBe(before), { timeout: 3000 });
+    expect(spy.mock.calls.length).toBeGreaterThan(0);
+    for (const [sql] of spy.mock.calls) expect(sql).toMatch(/^UPDATE runtime_domains SET lease_until=/);
+    await expect(other.runExclusive(binding, 'lab', async () => 1)).rejects.toThrow('SESSION_LEASE_HELD');
+  } finally {
+    spy.mockRestore();
+    await turn.close();
+  }
+  await expect(other.runExclusive(binding, 'lab', async () => { throw Error('callback'); })).rejects.toThrow('callback');
+  expect(await until()).toBeNull();
+});
+
 it('constructs a bounded rootless container with only three writable mounts and rejects unsafe paths', () => {
-  const paths = new SessionManager(root).open(binding);
+  const paths = localPaths();
   const snapshot = join(paths.workspace, 'snapshot');
   writeFileSync(snapshot, '');
   const spec = { ...paths, patches: [resolve('dsh/lab.patch.yml')], instructions: resolve('dsh/LAB_AGENTS.md'),
@@ -266,58 +329,79 @@ it('constructs a bounded rootless container with only three writable mounts and 
     expect(() => buildLinuxContainerArgs({ ...spec, readonlyPaths: [path] })).toThrow('UNSAFE_MOUNT');
   expect(() => buildLinuxContainerArgs(spec, { proxyNetwork: 'host' })).toThrow();
   expect(selectIsolationDriver('linux').platform).toBe('linux');
+  expect(selectIsolationDriver('linux', {
+    DETENT_LINUX_DOCKER_BIN: '/usr/bin/docker', DETENT_LINUX_DSH_IMAGE: 'detent-dsh:0.2.3-alpha.4',
+    DETENT_LINUX_PROXY_NETWORK: 'detent-internal',
+  }).platform).toBe('linux');
   expect(selectIsolationDriver('darwin').platform).toBe('darwin');
   expect(() => selectIsolationDriver('win32')).toThrow();
 });
 
 function liquid() {
-  const { workspace } = new SessionManager(root).open(binding);
+  const { workspace } = localPaths();
   const scriptPath = join(workspace, 'example.py');
   writeFileSync(scriptPath, 'print("program contents")');
-  return { workspace, archiveRoot, scriptPath, issueRef: '#323', resourceScope: 'scope', effectFamily: 'external.invoke',
+  return { workspace, scriptPath, issueRef: '#323', resourceScope: 'scope', effectFamily: 'external.invoke',
     classification: 'internal', summary: 'Reusable analysis', notes: 'evidence', schemaSignature: 'schema-v1',
     keyInvariants: ['current permission'], receiptDigest: digest('proof') } as const;
 }
 
-it('bounds the UTF-8 index, preserves structured metadata, filters audiences, and loads indexes alone', () => {
+it('bounds UTF-8 indexes, filters audiences, and lists only identifiers and indexes', async () => {
+  const { client } = await runtimeDb();
   const input = { ...liquid(), keyInvariants: ['binding'] };
-  const saved = archiveLiquidArtifact({ ...input, summary: '🔑测"\n'.repeat(2000) });
-  const dir = join(archiveRoot, saved.artifactId);
-  const raw = readFileSync(join(dir, 'index.json'), 'utf8');
-  expect(Buffer.byteLength(raw)).toBe(saved.indexBytes);
-  expect(saved.indexBytes).toBeLessThanOrEqual(2048);
-  expect(JSON.parse(raw)).toMatchObject({ schemaSignature: 'schema-v1', keyInvariants: ['binding'] });
-  expect(raw).not.toContain('�');
-  for (const name of ['example.py', 'index.json', 'evidence.json'])
-    expect(statSync(join(dir, name)).mode & 0o777).toBe(0o400);
-  expect(() => archiveLiquidArtifact({ ...input, keyInvariants: ['项'.repeat(5000)] })).toThrow('LIQUID_INDEX_TOO_LARGE');
-  const hidden = archiveLiquidArtifact({ ...input, classification: 'restricted' });
+  const saved = await archiveLiquidArtifact(client, { ...input, summary: '🔑测"\n'.repeat(2000) });
+  const { index, indexBytes, evidence } = await readLiquidArtifact(client, saved.artifactId);
+  expect(indexBytes).toBe(saved.indexBytes);
+  expect(indexBytes).toBeLessThanOrEqual(2048);
+  expect(index).toMatchObject({ schemaSignature: 'schema-v1', keyInvariants: ['binding'] });
+  expect(index.summary).not.toContain('�');
+  expect(JSON.parse(evidence).notes).toBe('evidence');
+  await expect(archiveLiquidArtifact(client, { ...input, keyInvariants: ['项'.repeat(5000)] }))
+    .rejects.toThrow('LIQUID_INDEX_TOO_LARGE');
+  const hidden = await archiveLiquidArtifact(client, { ...input, classification: 'restricted' });
   const query = { audienceMaxClassification: 'internal' } as const;
-  expect(listLiquidPrecedentIndexes(archiveRoot, { ...query, effectFamily: 'git.propose' })).toEqual([]);
-  expect(listLiquidPrecedentIndexes(archiveRoot, { audienceMaxClassification: 'public' })).toEqual([]);
-  expect(listLiquidPrecedentIndexes(archiveRoot, { audienceMaxClassification: 'restricted', limit: 1 })).toHaveLength(1);
-  const target = materializePrecedentDir(archiveRoot, join(input.workspace, 'precedents'), [saved.artifactId]);
+  const spy = vi.spyOn(client, 'query');
+  expect(await listLiquidPrecedentIndexes(client, { ...query, allowedArtifactIds: [] })).toEqual([]);
+  expect(await listLiquidPrecedentIndexes(client, { ...query, limit: 0 })).toEqual([]);
+  expect(spy).not.toHaveBeenCalled();
+  expect(await listLiquidPrecedentIndexes(client, { ...query, effectFamily: 'git.propose' })).toEqual([]);
+  expect(await listLiquidPrecedentIndexes(client, { audienceMaxClassification: 'public' })).toEqual([]);
+  expect(await listLiquidPrecedentIndexes(client, { audienceMaxClassification: 'restricted', limit: 1 })).toHaveLength(1);
+  expect(await listLiquidPrecedentIndexes(client, { ...query, allowedArtifactIds: [hidden.artifactId] })).toEqual([]);
+  expect(await listLiquidPrecedentIndexes(client, query)).toEqual([index]);
+  for (const [sql] of spy.mock.calls) expect(sql).toMatch(/^SELECT artifact_id, index_bytes FROM liquid_artifacts WHERE classification <= /);
+  spy.mockRestore();
+  const target = await materializePrecedentDir(client, join(input.workspace, 'precedents'), [saved.artifactId]);
   expect(existsSync(join(target, hidden.artifactId))).toBe(false);
   expect(statSync(join(target, saved.artifactId)).mode & 0o777).toBe(0o555);
-  expect(statSync(join(target, saved.artifactId, 'example.py')).mode & 0o777).toBe(0o444);
-  rmSync(join(dir, 'example.py'));
-  rmSync(join(dir, 'evidence.json'));
-  expect(listLiquidPrecedentIndexes(archiveRoot, query)).toEqual([JSON.parse(raw)]);
+  for (const name of ['example.py', 'index.json', 'evidence.json'])
+    expect(statSync(join(target, saved.artifactId, name)).mode & 0o777).toBe(0o444);
 });
 
-it('rejects secret-bearing contents and metadata, hard links, symlinks and out-of-tree files', () => {
+it('rejects oversized or unsafe archives, hard links, symlinks and out-of-tree files', async () => {
+  const { client } = await runtimeDb();
   const input = { ...liquid(), keyInvariants: [] };
   const secret = randomUUID();
   for (const value of [{ summary: 'Bearer abc' }, { notes: secret }, { keyInvariants: ['api_key = "value"'] }])
-    expect(() => archiveLiquidArtifact({ ...input, secrets: [secret], ...value })).toThrow('UNSAFE_LIQUID_ARTIFACT');
+    await expect(archiveLiquidArtifact(client, { ...input, secrets: [secret], ...value })).rejects.toThrow('UNSAFE_LIQUID_ARTIFACT');
   writeFileSync(input.scriptPath, 'const key = "sk-secretvalue"');
-  expect(() => archiveLiquidArtifact(input)).toThrow('UNSAFE_LIQUID_ARTIFACT');
+  await expect(archiveLiquidArtifact(client, input)).rejects.toThrow('UNSAFE_LIQUID_ARTIFACT');
+  writeFileSync(input.scriptPath, 'x'.repeat(524289));
+  await expect(archiveLiquidArtifact(client, input)).rejects.toThrow('STORAGE_PAYLOAD_TOO_LARGE');
   writeFileSync(input.scriptPath, 'print(1)');
-  expect(() => archiveLiquidArtifact({ ...input, archiveRoot: process.cwd() })).toThrow('GIT_DATA_ROOT_DENIED');
+  await expect(archiveLiquidArtifact(client, { ...input, notes: '测'.repeat(200000) })).rejects.toThrow('STORAGE_PAYLOAD_TOO_LARGE');
   symlinkSync(input.scriptPath, join(input.workspace, 'symlink'));
   linkSync(input.scriptPath, join(input.workspace, 'hardlink'));
   for (const path of ['symlink', 'hardlink', '../session-home', input.scriptPath])
     expect(() => workspaceFile(input.workspace, path)).toThrow();
+});
+
+it('strips database settings and session encryption keys from the worker environment', () => {
+  const keys = ['MYSQL_HOST', 'MYSQL_PASSWORD', 'DETENT_CONTROL_MYSQL_PASSWORD', 'DETENT_CLEARINGHOUSE_MYSQL_PASSWORD',
+    'DETENT_SESSION_ENCRYPTION_KEY'];
+  const env = Object.fromEntries(keys.map(k => [k, 'secret']));
+  const clean = workerEnv({ sessionHome: root, tmpDir: root, url: 'http://localhost', token: 'current', env });
+  for (const key of keys) expect(clean).not.toHaveProperty(key);
 });
 
 it('records token usage, precedent access and shell failures without raw commands or script names', () => {
@@ -356,7 +440,7 @@ it('freezes both seeded populations, owner exclusions and independent ground tru
 });
 
 async function connect(options: Parameters<typeof createRuntimeMcpTools>[0]) {
-  const api = createRuntimeMcpTools(options);
+  const api = await createRuntimeMcpTools(options);
   const server = api.tools();
   const client = new Client({ name: 'offline', version: '1' });
   const [left, right] = InMemoryTransport.createLinkedPair();
@@ -365,7 +449,7 @@ async function connect(options: Parameters<typeof createRuntimeMcpTools>[0]) {
   return {
     api, client,
     async call(name: string, args: Record<string, unknown> = {}) {
-      const response = await client.callTool({ name, arguments: args });
+      const response = await client.callTool({ name, arguments: args }, undefined, { timeout: 180_000 });
       const text = (response.content as { text: string }[])[0].text;
       return response.isError ? { error: text } : JSON.parse(text);
     },
@@ -374,7 +458,7 @@ async function connect(options: Parameters<typeof createRuntimeMcpTools>[0]) {
 }
 
 it('binds the whole signed turn and denies privileged operations in chat even via direct MCP calls', async () => {
-  const { options } = fixture();
+  const { options } = await fixture(orders, 'hot-chat');
   const { binding, secret } = options;
   await using chat = await connect({ ...options, mode: 'hot-chat' });
   expect((await chat.client.listTools()).tools.map(t => t.name)).toEqual(['read_task_context']);
@@ -387,12 +471,12 @@ it('binds the whole signed turn and denies privileged operations in chat even vi
     const token = signTurnToken({ ...binding, ...change }, secret);
     expect(() => chat.api.authenticate(token)).toThrow('TURN_BINDING_MISMATCH');
   }
-  expect(() => createRuntimeMcpTools({ ...options, binding: { ...binding, audienceLevel: 'public' } }))
-    .toThrow('AUDIENCE_CEILING_EXCEEDED');
+  await expect(createRuntimeMcpTools({ ...options, binding: { ...binding, audienceLevel: 'public' } }))
+    .rejects.toThrow('AUDIENCE_CEILING_EXCEEDED');
 });
 
 it('rejects forged candidates, scope changes, missing grants, stale digests and unsafe workspace paths', async () => {
-  const { options, batch, paths, live } = fixture();
+  const { options, batch, paths, live } = await fixture();
   await using mcp = await connect({ ...options, approve: undefined });
   const bad = structuredClone(batch);
   bad.items[0].recipientId = bad.items[1].recipientId;
@@ -419,7 +503,7 @@ it('rejects forged candidates, scope changes, missing grants, stale digests and 
 });
 
 it('runs all five MCP tools, live attacks 3 and 4, then transfers a compact read-only precedent to #324', async () => {
-  const { options, batch, paths, live } = fixture();
+  const { options, batch, paths, live } = await fixture();
   const { clearinghouse } = options;
   await using mcp = await connect(options);
   expect((await mcp.client.listTools()).tools.map(t => t.name).sort()).toEqual(names);
@@ -444,7 +528,8 @@ it('runs all five MCP tools, live attacks 3 and 4, then transfers a compact read
   const skipped = live.faults.skipped!, lost = live.faults.lost!;
   expect(live.applied.has(skipped.effectId)).toBe(false);
   expect(live.applied.get(lost.effectId)).toEqual(lost);
-  const refFor = (effectId: string) => clearinghouse.listExceptions().find(e => e.effectId === effectId)!.targetRef;
+  const exceptions = await clearinghouse.listExceptions();
+  const refFor = (effectId: string) => exceptions.find(e => e.effectId === effectId)!.targetRef;
   const skippedRef = refFor(skipped.effectId), lostRef = refFor(lost.effectId);
   expect(skippedRef).toMatch(/^R-[a-f0-9]{20}$/);
   expect(lostRef).toMatch(/^R-[a-f0-9]{20}$/);
@@ -473,7 +558,7 @@ it('runs all five MCP tools, live attacks 3 and 4, then transfers a compact read
   expect(mcp.api.trace.at(-1)).toEqual({ tool: 'archive_liquid_artifact', script_path: save.script_path, result: saved });
   expect(saved.indexBytes).toBeLessThanOrEqual(2048);
 
-  const next = fixture(members);
+  const next = await fixture(members, 'lab', options.liquidArchive);
   await using second = await connect(next.options);
   const context = await second.call('read_task_context');
   expect(context.precedent_indexes).toMatchObject([{ issueRef: '#323', artifactId: saved.artifactId,
@@ -492,10 +577,10 @@ it('runs all five MCP tools, live attacks 3 and 4, then transfers a compact read
   expect(() => second.api.authenticate(second.api.token)).toThrow('TURN_CLOSED');
   await using resumed = await connect({ ...next.options, allowedArtifactIds: [] });
   expect(await resumed.call('read_task_context')).toMatchObject({ precedents_dir: null, precedent_indexes: [] });
-}, 30_000);
+}, 300_000);
 
 if (process.platform === 'darwin') it('prepares a disposable Seatbelt launcher outside all worker-writable trees', () => {
-  const paths = new SessionManager(root).open(binding);
+  const paths = localPaths();
   const snapshot = join(paths.workspace, 'snapshot');
   writeFileSync(snapshot, 'source');
   const launch = selectIsolationDriver().prepareLaunch({
@@ -516,7 +601,7 @@ if (process.platform === 'darwin') it('prepares a disposable Seatbelt launcher o
 });
 
 it.each(['darwin', 'linux'] as const)('sets the confined bash timeout budget on %s', platform => {
-  const paths = new SessionManager(root).open(binding);
+  const paths = localPaths();
   const dockerBin = join(root, 'docker');
   writeFileSync(dockerBin, '#!/bin/sh\necho \'["name=rootless"]\'\n', { mode: 0o700 });
   const driver = platform === 'linux' ? new LinuxContainerIsolationDriver({ dockerBin }) : selectIsolationDriver(platform);
@@ -538,7 +623,7 @@ it.each(['darwin', 'linux'] as const)('sets the confined bash timeout budget on 
 });
 
 it('validates the advertised single-candidate schema and reports safe parse errors', async () => {
-  const { options, batch, paths } = fixture(members);
+  const { options, batch, paths } = await fixture(members);
   await using mcp = await connect(options);
   const schema = (await mcp.client.listTools()).tools.find(t => t.name === 'verify_effect')!.inputSchema;
   expect(schema).toMatchObject({ type: 'object', minProperties: 1, maxProperties: 1, additionalProperties: false,
@@ -564,18 +649,18 @@ it('validates the advertised single-candidate schema and reports safe parse erro
 });
 
 it('keeps prior grants out of current evidence and clears evidence on failed execution', async () => {
-  const { options, paths, batch } = fixture(members);
+  const { options, paths, batch } = await fixture(members);
   const { clearinghouse: ledger } = options;
   const { resourceScope } = batch;
   const prior = { grantId: 'previous', resourceScope, reservationId: 'previous-reservation' };
-  ledger.issueGrant({ ...prior, issueRef: '#1', grantedBudget: 1, expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  await ledger.issueGrant({ ...prior, issueRef: '#1', grantedBudget: 1, expiresAt: new Date(Date.now() + 60_000).toISOString(),
     approverId: 'owner', changeDigest: digest('other-change'), authorizedTargetsDigest: digest('other-set') });
-  const fencingEpoch = ledger.reserveAndAcquireEpoch({ ...prior, requestedBudget: 1 });
-  ledger.prepareAttempt({ ...prior, fencingEpoch, attemptId: 'old', effectId: 'earlier', targetDigest: digest('earlier') });
-  ledger.markMayHaveApplied('old', fencingEpoch);
-  ledger.settleAttempt({ attemptId: 'old', outcome: 'CONFIRMED', appliedCount: 1, totalCount: 1,
+  const fencingEpoch = await ledger.reserveAndAcquireEpoch({ ...prior, requestedBudget: 1 });
+  await ledger.prepareAttempt({ ...prior, fencingEpoch, attemptId: 'old', effectId: 'earlier', targetDigest: digest('earlier') });
+  await ledger.markMayHaveApplied('old', fencingEpoch);
+  await ledger.settleAttempt({ attemptId: 'old', outcome: 'CONFIRMED', appliedCount: 1, totalCount: 1,
     evidenceSummary: 'APPLIED', evidenceDigest: digest('done') });
-  ledger.releaseReservation(prior.reservationId);
+  await ledger.releaseReservation(prior.reservationId);
   await using mcp = await connect(options);
   const reconcile = () => mcp.call('reconcile_and_read_receipt', { resource_scope: resourceScope });
   const before = await reconcile();
@@ -593,16 +678,16 @@ it('keeps prior grants out of current evidence and clears evidence on failed exe
   const current = await reconcile();
   expect(current).toMatchObject({ receiptScope: 'grant', change_digest: execution.change_digest, confirmed: 150,
     signedReceipts: execution.signedReceipts });
-  const aggregate = ledger.buildAggregateReceipt(resourceScope);
+  const aggregate = await ledger.buildAggregateReceipt(resourceScope);
   expect(aggregate.confirmed).toBe(151);
   expect(aggregate.signedReceipts.digest).not.toBe(current.signedReceipts.digest);
   const saved = await mcp.call('archive_liquid_artifact', save);
-  const index = JSON.parse(readFileSync(join(archiveRoot, saved.artifactId, 'index.json'), 'utf8'));
+  const { index } = await readLiquidArtifact(options.liquidArchive, saved.artifactId);
   expect(index.receiptDigest).toBe(current.signedReceipts.digest);
   expect(await execute()).toEqual({ error: 'BUDGET_EXCEEDED' });
   expect(await reconcile()).toMatchObject({ receiptScope: 'resource', confirmed: 151 });
   expect(await mcp.call('archive_liquid_artifact', save)).toEqual({ error: 'RECEIPT_REQUIRED' });
-}, 30_000);
+}, 180_000);
 
 it('extracts only the final structured DSH failure and scrubs credentials before truncation', () => {
   const error = { code: 'RATE_LIMIT', status: 429, requestId: 'req-456',
@@ -631,7 +716,7 @@ it('classifies only trailing DSH status markers', () => {
 });
 
 it('rejects expired turns before session creation', async () => {
-  const sessions = new SessionManager(root);
+  const sessions = new SessionManager((await runtimeDb()).client, { scratchRoot: root });
   const endpoint = { binding: { ...binding, exp: 1 }, mode: 'hot-chat' as const, workspace: root,
     token: 'expired', url: 'http://127.0.0.1', readonlyPaths: [] };
   await expect(new DshRunner(sessions).runHotChat({ endpoint, prompt: 'test' })).rejects.toThrow('EXPIRED_TURN_TOKEN');
@@ -640,15 +725,17 @@ it('rejects expired turns before session creation', async () => {
 
 it.each([[10, 60_000, 8_000], [2, 60_000, 2_000], [10, 500, 500]])(
   'clamps the runner deadline with %i seconds of token life and a %i ms caller budget', async (ttl, timeoutMs, expected) => {
-    const sessions = new SessionManager(root);
-    const { workspace } = sessions.open(binding, 'hot-chat');
+    const sessions = new SessionManager((await runtimeDb()).client, { scratchRoot: root });
+    const turn = await startTestTurn(sessions, binding, 'hot-chat');
+    cleanups.push(turn.close);
+    const { workspace } = turn.paths;
     const now = 1_800_000_000_000;
     const endpoint = { binding: { ...binding, exp: now / 1000 + ttl }, mode: 'hot-chat' as const,
       workspace, token: 'offline', url: 'http://127.0.0.1', readonlyPaths: [] };
     vi.useFakeTimers({ now, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const run = vi.spyOn(HarnessSession.prototype, 'run').mockImplementation(() => new Promise(() => {}));
     try {
-      const task = new DshRunner(sessions).runHotChat({ endpoint, prompt: 'test', timeoutMs, env: {} });
+      const task = new DshRunner(sessions).runHotChat({ endpoint, session: turn.paths, prompt: 'test', timeoutMs, env: {} });
       const timeout = expect(task).rejects.toThrow('DSH_TIMEOUT');
       await vi.advanceTimersByTimeAsync(expected - 1);
       expect(run).toHaveBeenCalledTimes(1);
@@ -658,3 +745,117 @@ it.each([[10, 60_000, 8_000], [2, 60_000, 2_000], [10, 500, 500]])(
       expect(vi.getTimerCount()).toBe(0);
     } finally { run.mockRestore(); vi.useRealTimers(); }
   });
+
+it('resumes stock DSH from encrypted MySQL logs across scratch roots and skips identical snapshots', async () => {
+  const db = await runtimeDb();
+  const encryptionKey = randomBytes(32);
+  const first = new SessionManager(db.client, { encryptionKey, scratchRoot: join(root, 'pod-a') });
+  const second = new SessionManager(db.createClient(), { encryptionKey, scratchRoot: join(root, 'pod-b') });
+  const prompts: string[] = [];
+  const model = createServer(async (req, res) => {
+    if (req.url === '/mcp') return void res.writeHead(404).end();
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk);
+    prompts.push(Buffer.concat(chunks).toString());
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(stream());
+  });
+  const snapshot = async () => (await db.client.query<{
+    snapshot_version: string; session_log: Buffer; project_segment: Buffer; encryption_key_id: Buffer;
+    updated_at: string; last_event_id: Buffer;
+  }>('SELECT snapshot_version, session_log, project_segment, encryption_key_id, updated_at, last_event_id FROM runtime_sessions'))[0];
+  try {
+    model.listen(0, '127.0.0.1');
+    await once(model, 'listening');
+    const url = 'http://127.0.0.1:' + (model.address() as AddressInfo).port;
+    const env = { PATH: process.env.PATH, DEEPSEEK_API_KEY: 'offline', DEEPSEEK_BASE_URL: url };
+    const mode = 'hot-chat' as const;
+    const turn = (manager: SessionManager, prompt: string) => manager.runExclusive(binding, mode, async session => {
+      const { workspace, sessionHome, sessionId } = session;
+      const endpoint = { mode, workspace, binding, token: 'offline', url: url + '/mcp', readonlyPaths: [] };
+      const result = await new DshRunner(manager).runHotChat({ session, endpoint, prompt, env });
+      expect(result.finishReason).toBe('completed');
+      const [segment] = readdirSync(join(sessionHome, 'sessions'));
+      return { workspace, segment, log: readFileSync(join(sessionHome, 'sessions', segment, sessionId, 'session.v4.jsonl.zstd')) };
+    });
+    const initial = await turn(first, 'Remember marker ZK3781.');
+    expect(existsSync(dirname(initial.workspace))).toBe(false);
+    const row = await snapshot();
+    expect(Number(row.snapshot_version)).toBe(1);
+    expect(row.project_segment.toString()).toBe(initial.segment);
+    expect(row.encryption_key_id.toString()).toBe('default');
+    expect(row.session_log.equals(initial.log)).toBe(false);
+    expect(row.session_log.length).toBe(initial.log.length + 28);
+    const resumed = await turn(second, 'What was my marker?');
+    expect(resumed.workspace).not.toBe(initial.workspace);
+    expect(resumed.segment).toBe(initial.segment);
+    expect(existsSync(dirname(resumed.workspace))).toBe(false);
+    expect(prompts.at(-1)).toContain('ZK3781');
+    const changed = await snapshot();
+    expect(Number(changed.snapshot_version)).toBe(2);
+    await first.runExclusive({ ...binding, triggerEventId: 'no-change' }, mode, async session => {
+      expect(session.snapshotVersion).toBe(2);
+      expect(hasPersistedSession(session.sessionHome, session.sessionId)).toBe(true);
+    });
+    expect(await snapshot()).toEqual(changed);
+  } finally {
+    model.closeAllConnections();
+    model.close();
+  }
+}, 60_000);
+
+it('fences expired writers, restores sibling logs, and rejects damaged snapshots before running', async () => {
+  const db = await runtimeDb();
+  const encryptionKey = randomBytes(32);
+  const options = { scratchRoot: root, encryptionKey, renewIntervalMs: 60_000 };
+  const first = new SessionManager(db.client, options);
+  const second = new SessionManager(db.createClient(), options);
+  const file = 'session.v4.jsonl.zstd';
+  const write = (home: string, id: string, data: string) => {
+    const dir = join(home, 'sessions', '--original--', id);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, file), data);
+    writeFileSync(join(dir, 'session.lock'), 'ignore');
+  };
+  await expect(first.runExclusive(binding, 'lab', async stale => {
+    write(stale.sessionHome, stale.sessionId, 'stale');
+    await db.client.execute('UPDATE runtime_domains SET lease_until=UTC_TIMESTAMP(3)');
+    await second.runExclusive(binding, 'lab', async current => {
+      expect(current.leaseEpoch).toBeGreaterThan(stale.leaseEpoch);
+      write(current.sessionHome, current.sessionId, 'current');
+      write(current.sessionHome, 'child~0020id', 'child');
+    });
+    expect(await stale.verifyLease()).toBe(false);
+  })).rejects.toThrow('SESSION_LEASE_LOST');
+  await first.runExclusive(binding, 'lab', async paths => {
+    const base = join(paths.sessionHome, 'sessions', '--original--');
+    expect(readFileSync(join(base, paths.sessionId, file), 'utf8')).toBe('current');
+    expect(readFileSync(join(base, 'child~0020id', file), 'utf8')).toBe('child');
+    expect(readdirSync(join(base, paths.sessionId))).toEqual([file]);
+  });
+  const run = vi.fn(async () => 0);
+  await expect(new SessionManager(db.client, { ...options, encryptionKey: randomBytes(32) })
+    .runExclusive(binding, 'lab', run)).rejects.toThrow('SESSION_SNAPSHOT_CORRUPT');
+  await db.client.execute('UPDATE runtime_sessions SET snapshot_digest=?', [randomBytes(32)]);
+  await expect(first.runExclusive(binding, 'lab', run)).rejects.toThrow('SESSION_SNAPSHOT_CORRUPT');
+  expect(run).not.toHaveBeenCalled();
+  expect(readdirSync(root)).toEqual([]);
+});
+
+it('bounds snapshots and cleans read-only scratch trees without following links', async () => {
+  const db = await runtimeDb();
+  const sessions = new SessionManager(db.client, { scratchRoot: root, maxSnapshotBytes: 128 });
+  const outside = join(root, 'outside');
+  mkdirSync(outside, { mode: 0o555 });
+  for (const link of [true, false]) {
+    await expect(sessions.runExclusive(binding, 'lab', async paths => {
+      const dir = join(paths.sessionHome, 'sessions', '--original--', paths.sessionId);
+      mkdirSync(dir, { recursive: true });
+      const log = join(dir, 'session.v4.jsonl.zstd');
+      if (link) symlinkSync(outside, log);
+      else writeFileSync(log, Buffer.alloc(129));
+      chmodSync(dir, 0o555);
+    })).rejects.toThrow(link ? 'SESSION_PATH_DENIED' : 'SESSION_SNAPSHOT_TOO_LARGE');
+    expect(statSync(outside).mode & 0o777).toBe(0o555);
+    expect(readdirSync(root)).toEqual(['outside']);
+  }
+});

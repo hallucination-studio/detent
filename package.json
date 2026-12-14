@@ -7,6 +7,7 @@
   },
   "scripts": {
     "start:detent": "node --env-file-if-exists=.env --import tsx gitlab/src/server.ts",
+    "db:migrate": "node --env-file-if-exists=.env --import tsx scripts/apply-migrations.ts",
     "bench:live": "node --env-file-if-exists=.env --import tsx scripts/run-live-open-delivery.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
@@ -19,6 +20,7 @@
     "@deepseek-ai/dsh-sdk-client": "0.2.3-alpha.4",
     "@modelcontextprotocol/sdk": "1.32.2",
     "cron-parser": "5.4.0",
+    "mysql2": "3.26.6",
     "yaml": "2.9.1",
     "zod": "4.6.7"
   },

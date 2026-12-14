@@ -1,6 +1,6 @@
 {
   "include": [
-    "clearinghouse/**", "effects/**", "verification/**", "runtime/**", "gitlab/**",
+    "clearinghouse/**", "effects/**", "verification/**", "runtime/**", "gitlab/**", "storage/**",
     "solutions/**", "trust/**", "dsh/**", "skills/**", "evaluations/**", "knowledge/**",
     "scripts/**", ".gitlab-ci.yml", ".gitlab/CODEOWNERS", "design.md", "AGENTS.md",
     "docs/**/*.md", "**/*.test.ts"
@@ -30,6 +30,11 @@
       "path": "gitlab/**",
       "merge_system_rule": true,
       "rule": "Use native pipelines and locks, current identity, one overview writer and bounded notifications. Bind merge, job and effect decisions separately. Check the entire frozen MR revision, including paired evidence, before admitting evolution."
+    },
+    {
+      "path": "storage/**",
+      "merge_system_rule": true,
+      "rule": "Keep MySQL utilities domain independent. Check role isolation, TLS, strict UTC sessions, lossless codecs and sanitized errors. Retry lock conflicts only after confirmed rollback. Never replay an uncertain commit."
     },
     {
       "path": "solutions/**",

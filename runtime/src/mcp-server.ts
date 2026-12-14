@@ -11,12 +11,13 @@ import type { AggregateReceipt, EffectClearinghouse } from '../../clearinghouse/
 import { batchSchema, deriveExplorationGrant, enforceInfoFlow, evaluateStandingAdmission,
   validateExactApproval, validateFamily, type EffectBatch, type ExactApproval, type GatewayOptions,
   type ProtectedEffectGateway, type ResourceOwnerContract } from '../../effects/src/index.js';
+import type { MysqlClient } from '../../storage/src/index.js';
 import { projectReceiptException, renderReceiptCard, type IndependentVerifier } from '../../verification/src/index.js';
 import { signTurnToken, TurnBinding, verifyTurnToken, type TurnSecret } from './auth.js';
 import { archiveLiquidArtifact, listLiquidPrecedentIndexes, materializePrecedentDir,
   releasePrecedents } from './liquid-archive.js';
 import { workspaceFile } from './paths.js';
-import type { RuntimeMode, SessionManager } from './sessions.js';
+import { sessionKey, type ActiveSession, type RuntimeMode, type SessionPaths } from './sessions.js';
 
 const path = z.string().min(1).max(2048);
 // Advertise the full inline schema, but validate both sources in preview so SDK errors cannot echo batch fields.
@@ -46,10 +47,10 @@ export interface RuntimeMcpOptions {
   binding: TurnBinding;
   secret: TurnSecret;
   mode: RuntimeMode;
-  sessions: SessionManager;
+  session: SessionPaths & Partial<Pick<ActiveSession, 'verifyLease'>>;
   userIntent: string;
   contract: ResourceOwnerContract;
-  archiveRoot: string;
+  liquidArchive: MysqlClient;
   allowedArtifactIds?: readonly string[];
   verifier: IndependentVerifier;
   gateway: ProtectedEffectGateway;
@@ -79,8 +80,8 @@ function projection(receipt: AggregateReceipt) {
 }
 
 // Each instance is scoped to a single signed turn, including its proposal cache.
-export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
-  const { mode, secret, contract, archiveRoot, verifier, gateway, clearinghouse } = options;
+export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
+  const { mode, secret, contract, liquidArchive, verifier, gateway, clearinghouse } = options;
   const binding = TurnBinding.parse(options.binding);
   const token = signTurnToken(binding, secret);
   let closed = false;
@@ -88,18 +89,26 @@ export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
     if (closed) throw Error('TURN_CLOSED');
     if (!isDeepStrictEqual(verifyTurnToken(value, secret), binding)) throw Error('TURN_BINDING_MISMATCH');
   }
+  async function checkLease() {
+    const { session } = options;
+    if (session.verifyLease && !await session.verifyLease())
+      throw Error('SESSION_LEASE_LOST');
+    authenticate(token);
+  }
   authenticate(token);
   const { resourceScope } = contract;
   const issueRef = '#' + binding.issueIid;
   enforceInfoFlow({ ...contract, issueAudienceMaxClassification: binding.audienceLevel });
-  const { workspace } = options.sessions.open(binding, mode);
-  const indexes = listLiquidPrecedentIndexes(archiveRoot, {
+  const { workspace, sessionId } = options.session;
+  if (options.session.mode !== mode) throw Error('TURN_MODE_MISMATCH');
+  if (sessionId !== sessionKey(binding)) throw Error('TRUST_DOMAIN_ISOLATION_VIOLATION');
+  const indexes = await listLiquidPrecedentIndexes(liquidArchive, {
     audienceMaxClassification: binding.audienceLevel, allowedArtifactIds: options.allowedArtifactIds,
   });
   const target = join(workspace, 'precedents');
   if (mode === 'lab' && lstatSync(target, { throwIfNoEntry: false })) throw Error('PRECEDENTS_ALREADY_PRESENT');
   const precedents = mode === 'lab' && indexes.length
-    ? materializePrecedentDir(archiveRoot, target, indexes.map(i => i.artifactId)) : null;
+    ? await materializePrecedentDir(liquidArchive, target, indexes.map(i => i.artifactId)) : null;
   function dispose() {
     if (closed) return;
     closed = true;
@@ -155,8 +164,8 @@ export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
     const batch = proposals.get(input.change_digest);
     if (!batch) throw Error('VERIFIED_CHANGE_REQUIRED');
     const grant = await authorize(input, batch);
-    authenticate(token);
-    clearinghouse.issueGrant(grant);
+    await checkLease();
+    await clearinghouse.issueGrant(grant);
     proposals.delete(input.change_digest);
     const receipt = await gateway.executeGrant({ grantId: grant.grantId, batch });
     evidence = { grantId: grant.grantId, changeDigest: input.change_digest, batch, receipt };
@@ -173,11 +182,11 @@ export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
       receiptCardMarkdown: renderReceiptCard(receipt) };
   }
 
-  function save(input: z.infer<typeof archive>) {
+  async function save(input: z.infer<typeof archive>) {
     if (!evidence) throw Error('RECEIPT_REQUIRED');
     if (!evidence.receipt.settled || evidence.receipt.pending !== 0) throw Error('SETTLED_RECEIPT_REQUIRED');
-    return archiveLiquidArtifact({
-      workspace, archiveRoot, issueRef, resourceScope, effectFamily: evidence.batch.items[0].family,
+    return await archiveLiquidArtifact(liquidArchive, {
+      workspace, issueRef, resourceScope, effectFamily: evidence.batch.items[0].family,
       classification: binding.audienceLevel, receiptDigest: evidence.receipt.signedReceipts.digest,
       scriptPath: input.script_path, summary: input.summary, notes: input.notes,
       schemaSignature: input.schema_signature, keyInvariants: input.key_invariants,
@@ -199,8 +208,10 @@ export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
           const input = schema.parse(args);
           if (protectedCall) busy = true;
           let result;
-          try { result = await run(input); }
-          finally { if (protectedCall) busy = false; }
+          try {
+            if (protectedCall) await checkLease();
+            result = await run(input);
+          } finally { if (protectedCall) busy = false; }
           const origin = name === 'archive_liquid_artifact' && typeof input.script_path === 'string'
             ? { script_path: input.script_path } : {};
           trace.push({ tool: name, ...origin, result });
@@ -233,7 +244,7 @@ export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
 }
 
 export async function startRuntimeMcpServer(options: RuntimeMcpOptions) {
-  const { tools, trace, authenticate, binding, token, workspace, readonlyPaths, dispose } = createRuntimeMcpTools(options);
+  const { tools, trace, authenticate, binding, token, workspace, readonlyPaths, dispose } = await createRuntimeMcpTools(options);
   const authenticated: string[] = [];
   const http = createServer(async (req, res) => {
     if (req.url !== '/mcp') return void res.writeHead(404).end();

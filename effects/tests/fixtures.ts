@@ -1,11 +1,9 @@
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { EffectClearinghouse } from '../../clearinghouse/src/index.js';
+import { CLEARINGHOUSE_MIGRATIONS_DIR, EffectClearinghouse } from '../../clearinghouse/src/index.js';
+import { createTestDatabase } from '../../storage/tests/mysql-harness.js';
 import { IndependentVerifier, type OwnerObservation, type VerificationInputs } from '../../verification/src/index.js';
-import { digest, EgressCapabilityProxy, fingerprints, ProtectedEffectGateway, ShrinkOnlyKillSwitch,
-  validateExactApproval, type EffectBatch, type EffectEnvelope, type ExecutionContext,
-  type LiveRealityCheck, type LiveReference, type ResourceOwnerContract } from '../src/index.js';
+import { digest, EFFECTS_MIGRATIONS_DIR, EgressCapabilityProxy, fingerprints, ProtectedEffectGateway,
+  ShrinkOnlyKillSwitch, validateExactApproval, type EffectBatch, type EffectEnvelope, type EffectExecutionAdapter,
+  type ExecutionContext, type LiveRealityCheck, type LiveReference, type ResourceOwnerContract } from '../src/index.js';
 
 export const resourceScope = 'sample';
 const route = { host: 'api.test', path: '/v1/post', method: 'POST', schemaId: 'v1' } as const;
@@ -53,14 +51,15 @@ export function population(count = 6, excluded = 3, total = 100) {
   return { batch, facts };
 }
 
-export function fixture(base = population(), maxTotalInvocations = 500) {
+export async function fixture(base = population(), maxTotalInvocations = 500) {
   const { batch, facts } = base;
-  const dir = mkdtempSync(join(tmpdir(), 'detent-fault-'));
-  const dbPath = join(dir, 'ledger');
-  const targetPath = join(dir, 'target');
   const key = Buffer.alloc(32, 7);
-  const ledger = new EffectClearinghouse(dbPath, key);
-  const killSwitch = new ShrinkOnlyKillSwitch(join(dir, 'holds'), { sample: ['pause_consumer'] });
+  const testDb = await createTestDatabase([
+    { domain: 'effects', dir: EFFECTS_MIGRATIONS_DIR },
+    { domain: 'clearinghouse', dir: CLEARINGHOUSE_MIGRATIONS_DIR },
+  ]);
+  const ledger = new EffectClearinghouse(testDb.client, key);
+  const killSwitch = new ShrinkOnlyKillSwitch(testDb.client, { sample: ['pause_consumer'] });
   const contract = structuredClone(owner);
   const rules = contract.families['external.invoke']!;
   rules.maxTotalInvocations = maxTotalInvocations;
@@ -68,7 +67,7 @@ export function fixture(base = population(), maxTotalInvocations = 500) {
   const calls: string[] = [];
   const drift = new Map<string, LiveRealityCheck>();
   const lose = new Set<string>();
-  const target = {
+  const target: EffectExecutionAdapter = {
     queryLiveReality(ref: LiveReference): LiveRealityCheck {
       const changed = drift.get(ref.effectId);
       if (changed) return changed;
@@ -76,31 +75,34 @@ export function fixture(base = population(), maxTotalInvocations = 500) {
       if (targetDigest) return { status: 'APPLIED', targetDigest, evidenceDigest: digest(ref) };
       return { status: 'ABSENT' };
     },
-    invoke(request: EffectEnvelope, ctx: ExecutionContext) {
-      killSwitch.assertNotHeld(ctx.resourceScope, ctx.protectionEpoch);
+    async invoke(request: EffectEnvelope, ctx: ExecutionContext) {
+      await killSwitch.assertNotHeld(ctx.resourceScope, ctx.protectionEpoch);
       if (ctx.idempotencyKey !== request.effectId || applied.has(ctx.idempotencyKey)) throw Error('DUPLICATE');
       calls.push(request.effectId);
       applied.set(ctx.idempotencyKey, digest(request));
       if (lose.has(request.effectId)) throw Error('NETWORK_RECEIPT_LOST');
     },
   };
-  const proxy = new EgressCapabilityProxy(targetPath, rules, batch, fingerprints(batch).authorizedTargetsDigest, target);
+  const proxy = new EgressCapabilityProxy(testDb.client, rules, batch, fingerprints(batch).authorizedTargetsDigest, target);
   const verifier = new IndependentVerifier(facts);
   const options = { clearinghouse: ledger, adapter: proxy, verifier, contract, killSwitch,
     issueAudienceMaxClassification: 'internal' as const };
   const gateway = new ProtectedEffectGateway(options);
-  function approve(input = batch, store = ledger) {
+  async function approve(input = batch, store = ledger) {
     const grant = validateExactApproval(approval(input), input);
-    store.issueGrant(grant);
+    await store.issueGrant(grant);
     return grant.grantId;
   }
-  function execute(grantId = approve(), input = batch) { return gateway.executeGrant({ grantId, batch: input }); }
+  async function execute(grantId?: string, input = batch) {
+    return gateway.executeGrant({ grantId: grantId ?? await approve(input), batch: input });
+  }
   return { batch, facts, ledger, drift, target, proxy, applied, lose, calls, verifier, gateway, approve, execute,
-    options, contract, dbPath, targetPath, key, killSwitch, rules,
-    dispose() {
-      proxy.close();
-      killSwitch.close();
-      ledger.close();
-      rmSync(dir, { recursive: true });
+    options, contract, testDb, key, killSwitch, rules,
+    async dispose() {
+      try {
+        await proxy.close();
+        await killSwitch.close();
+        await ledger.close();
+      } finally { await testDb.close(); }
     } };
 }

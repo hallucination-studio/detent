@@ -59,8 +59,10 @@ export type Receipt = Signed<Settlement & {
 export interface Anchor {
   sequence: number;
   previousCheckpointDigest: string | null;
-  receiptDigests: string[];
-  exceptionDigests: string[];
+  receiptCount: number;
+  receiptChainDigest: string;
+  exceptionCount: number;
+  exceptionChainDigest: string;
 }
 
 export type ExceptionKind = 'SKIPPED' | 'UNCERTAIN' | 'RECONCILED_CONFIRMED' | 'RECONCILED_NO_EFFECT'

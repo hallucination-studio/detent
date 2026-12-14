@@ -108,11 +108,14 @@ export async function runScheduledReconciliation(gateways: Map<string, Protected
 
 type Job = 'verify' | 'execute' | 'reconcile' | 'audit' | 'evolution_gate';
 interface ExpiringAsset { id: string; kind: 'solution' | 'standing_grant'; expiresAt: string; drifted: boolean }
-export interface ProtectedRunner {
+export type ProtectedRunner = (
+  { publicKey: string; publicKeys?: Record<string, string> } |
+  { publicKey?: string; publicKeys: Record<string, string> }
+) & {
   issuer: string;
   projectId: number;
   protectedRef: string;
-  publicKey: string;
+  close?: () => Promise<void>;
   environment: string;
   // Protected providers bind OIDC identity and independently recheck access to the frozen objects.
   candidate(inputs: PipelineInputs, token: string): Promise<EffectBatch>;
@@ -131,8 +134,15 @@ export async function runProtectedJob(job: Job, raw: PipelineInputs, token: stri
     expectedIssuer: z.url().parse(runner.issuer), expectedAudience: 'detent:' + job,
     expectedProjectId: runner.projectId, expectedProtectedRef: runner.protectedRef,
     expectedEnvironment: job === 'execute' ? z.string().min(1).parse(runner.environment) : undefined,
-    verifySignature: (input, sig, header) => header.alg === 'RS256' &&
-      verify('RSA-SHA256', Buffer.from(input), runner.publicKey, sig),
+    verifySignature: (input, sig, { alg, kid }) => {
+      if (alg !== 'RS256') return false;
+      let key = runner.publicKey;
+      if (runner.publicKeys !== undefined) {
+        if (!kid || !Object.hasOwn(runner.publicKeys, kid)) return false;
+        key = runner.publicKeys[kid];
+      }
+      return !!key && verify('RSA-SHA256', Buffer.from(input), key, sig);
+    },
   });
   const scheduled = claims.pipeline_source === 'schedule';
   if (scheduled ? !['audit', 'reconcile'].includes(job) || inputs.purpose !== 'default'
@@ -175,16 +185,20 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   // Installed read-only by the protected Runner owner. Never load a provider from an MR or pipeline input.
   const provider = 'file:///etc/detent/runner.mjs';
   const { default: runner } = await import(provider);
-  const job = z.enum(['verify', 'execute', 'reconcile', 'audit', 'evolution_gate']).parse(process.argv[2]);
-  const env = process.env;
-  const inputs = pipelineInputs.parse({
-    purpose: env.DETENT_PURPOSE, issue_ref: env.DETENT_ISSUE_REF, unit_id: env.DETENT_UNIT_ID,
-    resource_scope: env.DETENT_RESOURCE_SCOPE, change_digest: env.DETENT_CHANGE_DIGEST,
-    grant_id: env.DETENT_GRANT_ID, mr_iid: job === 'evolution_gate' ? Number(process.argv[3]) : 0, service: env.DETENT_SERVICE,
-    target_env: env.DETENT_TARGET_ENV,
-  });
-  // The lock and the effective scope must agree even in the presence of higher-precedence CI variables.
-  if (job === 'execute' && inputs.resource_scope !== process.argv[3]) throw Error('RESOURCE_LOCK_MISMATCH');
-  const result = await runProtectedJob(job, inputs, z.string().min(1).parse(env.DETENT_OIDC_TOKEN), runner);
-  writeFileSync('detent-evidence.json', JSON.stringify(result), { flag: 'wx', mode: 0o600 });
+  try {
+    const job = z.enum(['verify', 'execute', 'reconcile', 'audit', 'evolution_gate']).parse(process.argv[2]);
+    const env = process.env;
+    const inputs = pipelineInputs.parse({
+      purpose: env.DETENT_PURPOSE, issue_ref: env.DETENT_ISSUE_REF, unit_id: env.DETENT_UNIT_ID,
+      resource_scope: env.DETENT_RESOURCE_SCOPE, change_digest: env.DETENT_CHANGE_DIGEST,
+      grant_id: env.DETENT_GRANT_ID, mr_iid: job === 'evolution_gate' ? Number(process.argv[3]) : 0, service: env.DETENT_SERVICE,
+      target_env: env.DETENT_TARGET_ENV,
+    });
+    // The lock and the effective scope must agree even in the presence of higher-precedence CI variables.
+    if (job === 'execute' && inputs.resource_scope !== process.argv[3]) throw Error('RESOURCE_LOCK_MISMATCH');
+    const result = await runProtectedJob(job, inputs, z.string().min(1).parse(env.DETENT_OIDC_TOKEN), runner);
+    writeFileSync('detent-evidence.json', JSON.stringify(result), { flag: 'wx', mode: 0o600 });
+  } finally {
+    await runner.close?.();
+  }
 }

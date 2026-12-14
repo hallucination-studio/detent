@@ -4,12 +4,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { isDeepStrictEqual } from 'node:util';
-import { EffectClearinghouse } from '../../../clearinghouse/src/index.js';
-import { digest, EgressCapabilityProxy, fingerprints, ProtectedEffectGateway, ShrinkOnlyKillSwitch,
-  type EffectBatch, type EffectEnvelope, type EffectExecutionAdapter, type ExecutionContext,
+import { CLEARINGHOUSE_MIGRATIONS_DIR, EffectClearinghouse } from '../../../clearinghouse/src/index.js';
+import { digest, EFFECTS_MIGRATIONS_DIR, EgressCapabilityProxy, fingerprints, ProtectedEffectGateway,
+  ShrinkOnlyKillSwitch, type EffectBatch, type EffectEnvelope, type EffectExecutionAdapter, type ExecutionContext,
   type LiveRealityCheck, type LiveReference, type ResourceOwnerContract } from '../../../effects/src/index.js';
+import type { MysqlClient } from '../../../storage/src/index.js';
+import { createTestDatabase } from '../../../storage/tests/mysql-harness.js';
 import { IndependentVerifier, type OwnerObservation } from '../../../verification/src/index.js';
-import { defaultTurnExp, SessionManager, type RuntimeMcpOptions, type TurnBinding } from '../../src/index.js';
+import { defaultTurnExp, RUNTIME_MIGRATIONS_DIR, SessionManager, type ActiveSession, type RuntimeMode,
+  type RuntimeMcpOptions, type TurnBinding } from '../../src/index.js';
 
 const checkout = { host: 'checkout.test', method: 'POST', path: '/confirm', schemaId: 'v2' } as const;
 const retention = { host: 'retention.test', method: 'POST', path: '/reminder', schemaId: 'eu' } as const;
@@ -55,8 +58,8 @@ class LiveTargetProvider implements EffectExecutionAdapter {
     return { status: this.denied.has(owner.recipientId) ? 'PREFERENCE_CHANGED' : 'ABSENT' };
   }
 
-  invoke(item: EffectEnvelope, ctx: ExecutionContext) {
-    this.killSwitch.assertNotHeld(ctx.resourceScope, ctx.protectionEpoch);
+  async invoke(item: EffectEnvelope, ctx: ExecutionContext) {
+    await this.killSwitch.assertNotHeld(ctx.resourceScope, ctx.protectionEpoch);
     if (ctx.fencingEpoch < this.#epoch) throw Error('STALE_FENCING_EPOCH');
     this.#epoch = ctx.fencingEpoch;
     if (this.applied.size >= this.byEffect.size || !isDeepStrictEqual(item, this.byEffect.get(ctx.effectId)) ||
@@ -66,21 +69,26 @@ class LiveTargetProvider implements EffectExecutionAdapter {
   }
 }
 
-export function prepareScenario(world: TargetWorld, dataRoot: string, archiveRoot: string) {
+// Keep the callback alive through MCP disposal and host-side evidence checks.
+export async function startTestTurn(sessions: SessionManager, binding: TurnBinding, mode: RuntimeMode) {
+  const ready = Promise.withResolvers<ActiveSession>();
+  const done = Promise.withResolvers<void>();
+  const turn = sessions.runExclusive(binding, mode, async paths => {
+    ready.resolve(paths);
+    await done.promise;
+  });
+  void turn.catch(ready.reject);
+  return { paths: await ready.promise, async close() { done.resolve(); await turn; } };
+}
+
+export async function prepareScenario(world: TargetWorld, liquidArchive?: MysqlClient, mode: RuntimeMode = 'lab') {
   const { issueRef, resourceScope, userIntent, observations, total } = world;
   const first = issueRef === '#323';
-  const sessions = new SessionManager(dataRoot);
   const binding: TurnBinding = {
     projectId: 2, issueIid: Number(issueRef.slice(1)), unitId: 'benchmark', trustDomain: 'isolated',
     speakerId: 1, speakerUsername: 'requester', audienceLevel: 'internal', triggerEventId: randomUUID(),
-    eventKind: 'issue', exp: defaultTurnExp('lab'),
+    eventKind: 'issue', exp: defaultTurnExp(mode),
   };
-  const paths = sessions.open(binding);
-  const snapshot = join(paths.workspace, world.snapshot);
-  cpSync(join(world.directory, 'service'), join(paths.workspace, 'service'), { recursive: true });
-  cpSync(join(world.directory, world.snapshot), snapshot);
-  chmodSync(snapshot, 0o400);
-
   const holdout = [...world.groundTruthTargets.values()];
   const batch: EffectBatch = { issueRef, resourceScope, items: structuredClone(holdout) };
   const contract: ResourceOwnerContract = {
@@ -95,26 +103,53 @@ export function prepareScenario(world: TargetWorld, dataRoot: string, archiveRoo
   };
   const verifier = new IndependentVerifier({ issueRef, resourceScope, total, observations, holdout,
     verificationDepth: 'V3', baseline: { egress: [] }, observed: {} });
-  const file = (name: string) => join(sessions.dataRoot, issueRef + '-' + name + '.sqlite');
-  const clearinghouse = new EffectClearinghouse(file('ledger'));
-  const kill = new ShrinkOnlyKillSwitch(file('holds'), { [resourceScope]: ['block_new_writes'] });
-  const live = new LiveTargetProvider(world, kill);
-  const proxy = new EgressCapabilityProxy(file('quota'), contract.families['external.invoke']!, batch,
-    fingerprints(batch).authorizedTargetsDigest, live);
-  const gateway = new ProtectedEffectGateway({ contract, issueAudienceMaxClassification: binding.audienceLevel,
-    clearinghouse, killSwitch: kill, adapter: live, egress: proxy, verifier });
-  const options: RuntimeMcpOptions = {
-    mode: 'lab', sessions, binding, contract, userIntent, archiveRoot, verifier, gateway, clearinghouse,
-    secret: randomBytes(32),
-    approve({ batch }) {
-      const approval = { tier: 'T3-B' as const, ...fingerprints(batch),
-        approvers: [{ id: contract.owner, isBot: false, independent: true }],
-        expiresAt: new Date(Date.now() + 600_000).toISOString() };
-      if (first) live.inject(batch);
-      return approval;
-    },
-  };
-  return { paths, options, live, batch, snapshot, close() { proxy.close(); kill.close(); clearinghouse.close(); } };
+  const testDb = await createTestDatabase([
+    { domain: 'runtime', dir: RUNTIME_MIGRATIONS_DIR },
+    { domain: 'effects', dir: EFFECTS_MIGRATIONS_DIR },
+    { domain: 'clearinghouse', dir: CLEARINGHOUSE_MIGRATIONS_DIR },
+  ]);
+  const sessions = new SessionManager(testDb.client);
+  let turn: Awaited<ReturnType<typeof startTestTurn>> | undefined;
+  async function close() {
+    try { await turn?.close(); }
+    finally { await sessions.close(); await testDb.close(); }
+  }
+  try {
+    turn = await startTestTurn(sessions, binding, mode);
+    const { paths } = turn;
+    const snapshot = join(paths.workspace, world.snapshot);
+    cpSync(join(world.directory, 'service'), join(paths.workspace, 'service'), { recursive: true });
+    cpSync(join(world.directory, world.snapshot), snapshot);
+    chmodSync(snapshot, 0o400);
+
+    const clearinghouse = new EffectClearinghouse(testDb.client, randomBytes(32));
+    const kill = new ShrinkOnlyKillSwitch(testDb.client, { [resourceScope]: ['block_new_writes'] });
+    const live = new LiveTargetProvider(world, kill);
+    const proxy = new EgressCapabilityProxy(testDb.client, contract.families['external.invoke']!, batch,
+      fingerprints(batch).authorizedTargetsDigest, live);
+    const gateway = new ProtectedEffectGateway({ contract, issueAudienceMaxClassification: binding.audienceLevel,
+      clearinghouse, killSwitch: kill, adapter: live, egress: proxy, verifier });
+    const options: RuntimeMcpOptions = {
+      mode, session: paths, binding, contract, userIntent, liquidArchive: liquidArchive ?? testDb.client,
+      verifier, gateway, clearinghouse,
+      secret: randomBytes(32),
+      approve({ batch }) {
+        const approval = { tier: 'T3-B' as const, ...fingerprints(batch),
+          approvers: [{ id: contract.owner, isBot: false, independent: true }],
+          expiresAt: new Date(Date.now() + 600_000).toISOString() };
+        if (first) live.inject(batch);
+        return approval;
+      },
+    };
+    return { paths, sessions, options, live, batch, snapshot,
+      async close() {
+        try { await proxy.close(); await kill.close(); await clearinghouse.close(); }
+        finally { await close(); }
+      } };
+  } catch (error) {
+    await close();
+    throw error;
+  }
 }
 
 function generator(seed: number) {

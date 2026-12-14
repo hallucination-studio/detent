@@ -1,26 +1,33 @@
 import { createHmac, generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { digest, fingerprints } from '../../effects/src/index.js';
 import { fixture, population } from '../../effects/tests/fixtures.js';
+import { applyMigrations, loadSqlMigrations, StorageError, type MysqlClient } from '../../storage/src/index.js';
+import { createTestDatabase } from '../../storage/tests/mysql-harness.js';
 import { verifyTurnToken } from '../../runtime/src/index.js';
-import { ApprovalRegistry, ControlPlaneInbox, createControlPlaneServer, GitLabClient, OverviewProjector,
+import { ApprovalRegistry, ControlPlaneInbox, createControlPlaneServer, GITLAB_MIGRATIONS_DIR, GitLabClient, OverviewProjector,
   overviewMarker, parseShortCodeReply, PipelineDispatcher, redactOutbound, runProtectedJob,
   runScheduledReconciliation, verifyOidcWorkloadToken, type ApprovalProposal, type ControlPlaneOptions,
   type DeliveryUnitView, type GitLabOptions, type ProtectedRunner } from '../src/index.js';
 
-const cleanup: (() => void)[] = [];
-afterEach(() => {
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => {
   vi.useRealTimers();
-  for (const close of cleanup.splice(0).reverse()) close();
+  for (const close of cleanup.splice(0).reverse()) await close();
 });
-function temporaryFile() {
-  const dir = mkdtempSync(join(tmpdir(), 'detent-control-'));
-  cleanup.push(() => rmSync(dir, { recursive: true }));
-  return join(dir, 'db');
+async function gitlabDatabase() {
+  const db = await createTestDatabase([{ domain: 'gitlab', dir: GITLAB_MIGRATIONS_DIR }]);
+  cleanup.push(db.close);
+  return db;
 }
+
+it('creates exactly three GitLab InnoDB tables', async () => {
+  const { client } = await gitlabDatabase();
+  const rows = await client.query(`SELECT TABLE_NAME AS name, ENGINE AS engine FROM information_schema.tables
+    WHERE table_schema = DATABASE() AND table_name <> 'detent_schema_migrations' ORDER BY table_name`);
+  expect(rows).toEqual(['approval_proposals', 'approval_votes', 'inbox'].map(name => ({ name, engine: 'InnoDB' })));
+});
+
 const ctx = { projectId: 21, issueIid: 1 };
 const botUserId = 90;
 const unit = (unitId: string): DeliveryUnitView => ({
@@ -132,6 +139,40 @@ it('V4 serializes four units, coalesces milestones, flushes urgent changes and n
   }
 });
 
+it('serializes refreshes across projectors, retains pending progress and skips identical Note writes', async () => {
+  vi.useFakeTimers();
+  const { client, overview } = gitlab();
+  const upsert = vi.spyOn(client, 'upsertBotOverviewNote');
+  let tail = Promise.resolve();
+  const serializeIssue = <T>(issue: typeof ctx, work: () => Promise<T>) => {
+    expect(issue).toEqual(ctx);
+    const result = tail.then(work);
+    tail = result.then(() => {});
+    return result;
+  };
+  const settings = { refreshBeforeWrite: true, serializeIssue };
+  const first = new OverviewProjector(client, settings);
+  const second = new OverviewProjector(client, settings);
+  await Promise.all([first.updateUnit(ctx, unit('one')), second.updateUnit(ctx, unit('two'))]);
+  await first.onProgress(ctx, 'one', { stage: 'running', step: 7, elapsedMs: 1000, toolSummary: {} });
+  await second.updateUnit(ctx, { ...unit('two'), status: 'done' });
+  await vi.advanceTimersByTimeAsync(3000);
+  expect(overview()).toContain('第 7 步');
+  expect(overview()).toContain('交付 two');
+  expect(overview()).toContain('已完成');
+  upsert.mockClear();
+  await second.flush(ctx);
+  expect(upsert).not.toHaveBeenCalled();
+
+  const receipt = { resourceScope: 'example', expected: 1, confirmed: 1, pending: 0, settled: true,
+    signedReceipts: { count: 1, confirmed: 1, digest: digest('receipt') }, exceptions: [],
+    checkpointDigest: digest('checkpoint'), checkpointSignature: digest('signature'), sequence: 5, signature: digest('sign') };
+  await first.updateUnit(ctx, { ...unit('one'), status: 'done' }, receipt);
+  expect(await second.updateUnit(ctx, unit('one'), { ...receipt, sequence: 4 })).toBe(false);
+  expect(overview()).toContain('已结清');
+  expect(overview()).toContain('完成 2/2');
+});
+
 it('finds a bot note past the first page and rejects non-coarse labels', async () => {
   const { client, notes } = gitlab();
   for (let id = 3; id <= 100; id++) notes.push({ id, body: 'comment', author: { id: 2 } });
@@ -164,7 +205,8 @@ it.each(['public','internal'])('hides every high-side field, thread and notifica
   const board = new OverviewProjector(client, { notify });
   const u = { ...unit('private-fact'), ownerLabel: 'private-owner', classification: 'confidential' as const,
     discussionUrl: 'https://private-url', progressStage: 'private-progress', status: 'waiting_approval' as const };
-  await board.updateUnit(ctx, u, gatewayFixture().ledger.buildAggregateReceipt('private-receipt'));
+  const { ledger } = await gatewayFixture();
+  await board.updateUnit(ctx, u, await ledger.buildAggregateReceipt('private-receipt'));
   expect(overview()).toContain('[高密级单元 · 详情留在受限来源仓]');
   await board.openUnitThreadIfNeeded(ctx, u, 'cross_team', 'private-reason');
   await board.notifyOnce(ctx, u, 'decision', 'private-notice');
@@ -230,8 +272,8 @@ const vote = {
   actorId: 7, actorUsername: 'alice', actorRoles: ['owner'], kind: proposal.kind, currentBaselineDigest: proposal.baselineDigest,
   nowIso: '2030-01-01T00:00:00Z', independent: true,
 };
-function registry(file = temporaryFile(), resolveBatch = () => batch) {
-  const db = new ApprovalRegistry(file, resolveBatch);
+function registry(client: MysqlClient, resolveBatch = () => batch) {
+  const db = new ApprovalRegistry(client, resolveBatch);
   cleanup.push(() => db.close());
   return db;
 }
@@ -241,21 +283,22 @@ it('accepts only one explicit approval line', () => {
     'approve D-0123ABCD\n同意 D-FEDCBA98', '> 同意 D-0123ABCD']) expect(parseShortCodeReply(text)).toBeUndefined();
 });
 
-it('isolates MR, job and effect votes, counting two distinct humans for T4 across restarts', () => {
-  const file = temporaryFile();
-  const db = new ApprovalRegistry(file, () => batch);
-  db.registerProposal(proposal);
+it('isolates MR, job and effect votes, counting two distinct humans for T4 across restarts', async () => {
+  const { client, createClient } = await gitlabDatabase();
+  const db = new ApprovalRegistry(client, () => batch, { ownsClient: true });
+  await db.registerProposal(proposal);
   for (const [kind, shortCode] of [['code_mr_merge','D-11111111'],['job_trigger','D-22222222']] as const) {
-    db.registerProposal({ ...proposal, shortCode, kind, riskTier: 'T3-B' });
-    expect(db.recordApproval({ ...vote, kind, shortCode }).approved).toBe(true);
-    expect(() => db.recordApproval({ ...vote, shortCode })).toThrow('APPROVAL_KIND_MISMATCH');
-    expect(() => db.recordApproval({ ...vote, kind })).toThrow('APPROVAL_KIND_MISMATCH');
+    await db.registerProposal({ ...proposal, shortCode, kind, riskTier: 'T3-B' });
+    expect((await db.recordApproval({ ...vote, kind, shortCode })).approved).toBe(true);
+    await expect(db.recordApproval({ ...vote, shortCode })).rejects.toThrow('APPROVAL_KIND_MISMATCH');
+    await expect(db.recordApproval({ ...vote, kind })).rejects.toThrow('APPROVAL_KIND_MISMATCH');
   }
-  expect(db.recordApproval(vote)).toMatchObject({ approved: false, remainingApprovals: 1 });
-  db.close();
-  const reopened = registry(file);
-  expect(reopened.recordApproval({ ...vote, actorUsername: 'renamed' }).remainingApprovals).toBe(1);
-  expect(reopened.recordApproval({ ...vote, actorId: 8, actorUsername: 'bob' }))
+  expect(await db.recordApproval(vote)).toMatchObject({ approved: false, remainingApprovals: 1 });
+  await db.close();
+  expect(client.closed).toBe(true);
+  const reopened = registry(createClient());
+  expect((await reopened.recordApproval({ ...vote, actorUsername: 'renamed' })).remainingApprovals).toBe(1);
+  expect(await reopened.recordApproval({ ...vote, actorId: 8, actorUsername: 'bob' }))
     .toMatchObject({ approved: true, remainingApprovals: 0, proposal: { minApprovals: 2 } });
 });
 it.each([
@@ -268,36 +311,69 @@ it.each([
   [{ issueIid: 2 }, 'DISCUSSION_CONTEXT_MISMATCH'],
   [{ nowIso: proposal.expiresAt }, 'PROPOSAL_EXPIRED'],
   [{ currentBaselineDigest: digest('stale') }, 'BASELINE_DRIFTED'],
-] as const)('rejects invalid approval evidence %#', (change, code) => {
-  const db = registry();
-  db.registerProposal(proposal);
-  expect(() => db.recordApproval({ ...vote, ...change })).toThrow(code);
-  if (code === 'BASELINE_DRIFTED') expect(() => db.recordApproval(vote)).toThrow(code);
-  else expect(db.recordApproval(vote).remainingApprovals).toBe(1);
+] as const)('rejects invalid approval evidence %#', async (change, code) => {
+  const db = registry((await gitlabDatabase()).client);
+  await db.registerProposal(proposal);
+  await expect(db.recordApproval({ ...vote, ...change })).rejects.toThrow(code);
+  if (code === 'BASELINE_DRIFTED') await expect(db.recordApproval(vote)).rejects.toThrow(code);
+  else expect((await db.recordApproval(vote)).remainingApprovals).toBe(1);
 });
-it('forbids locator reuse, restores active version on collision and invalidates a drifted scope', () => {
-  const db = registry();
-  db.registerProposal(proposal);
+it('forbids locator reuse, restores active version on collision and invalidates a drifted scope', async () => {
+  const db = registry((await gitlabDatabase()).client);
+  await db.registerProposal(proposal);
   const shortCode = 'D-FEDCBA98';
-  db.registerProposal({ ...proposal, shortCode });
-  expect(() => db.recordApproval(vote)).toThrow('PROPOSAL_SUPERSEDED');
-  expect(() => db.registerProposal(proposal)).toThrow();
-  expect(db.invalidateByDrift(batch.resourceScope, proposal.baselineDigest)).toBe(0);
-  expect(db.invalidateByDrift(batch.resourceScope, digest('drift'))).toBe(1);
-  expect(() => db.recordApproval({ ...vote, shortCode })).toThrow('BASELINE_DRIFTED');
+  await db.registerProposal({ ...proposal, shortCode });
+  await expect(db.recordApproval(vote)).rejects.toThrow('PROPOSAL_SUPERSEDED');
+  await expect(db.registerProposal(proposal)).rejects.toThrow();
+  expect(await db.invalidateByDrift(batch.resourceScope, proposal.baselineDigest)).toBe(0);
+  expect(await db.invalidateByDrift(batch.resourceScope, digest('drift'))).toBe(1);
+  await expect(db.recordApproval({ ...vote, shortCode })).rejects.toThrow('BASELINE_DRIFTED');
 });
-it('re-verifies frozen manifests at quorum and fails closed without the protected batch', () => {
+it('re-verifies frozen manifests at quorum and fails closed without the protected batch', async () => {
   let current = structuredClone(batch);
-  const db = registry(temporaryFile(), () => current);
-  expect(() => db.registerProposal({ ...proposal, authorizedTargetsDigest: digest('wrong') })).toThrow('FROZEN_CHANGE_MISMATCH');
-  db.registerProposal(proposal);
-  db.recordApproval(vote);
+  const { client } = await gitlabDatabase();
+  const db = registry(client, () => current);
+  await expect(db.registerProposal({ ...proposal, authorizedTargetsDigest: digest('wrong') })).rejects.toThrow('FROZEN_CHANGE_MISMATCH');
+  await db.registerProposal(proposal);
+  await db.recordApproval(vote);
   current = { ...batch, items: batch.items.slice(1) };
-  expect(() => db.recordApproval({ ...vote, actorId: 8 })).toThrow('FROZEN_CHANGE_MISMATCH');
-  const missing = new ApprovalRegistry(temporaryFile());
+  await expect(db.recordApproval({ ...vote, actorId: 8 })).rejects.toThrow('FROZEN_CHANGE_MISMATCH');
+  expect(await db.getProposalState(proposal.shortCode)).toMatchObject({ voters: [7], revision: 2 });
+  const missing = new ApprovalRegistry(client);
   cleanup.push(() => missing.close());
-  missing.registerProposal({ ...proposal, riskTier: 'T3-B' });
-  expect(() => missing.recordApproval(vote)).toThrow('FROZEN_BATCH_REQUIRED');
+  const shortCode = 'D-33333333';
+  await missing.registerProposal({ ...proposal, shortCode, riskTier: 'T3-B' });
+  await expect(missing.recordApproval({ ...vote, shortCode })).rejects.toThrow('FROZEN_BATCH_REQUIRED');
+  expect(await missing.voters(shortCode)).toEqual([]);
+});
+
+it('commits drift before rejecting and checks optimistic revisions and voter sets across pools', async () => {
+  const { client, createClient } = await gitlabDatabase();
+  const first = new ApprovalRegistry(client, async () => batch);
+  const second = registry(createClient());
+  await first.registerProposal(proposal);
+  const state = await second.getProposalState(proposal.shortCode);
+  expect(state).toMatchObject({ revision: 1, voters: [] });
+  await Promise.all([first.recordApproval(vote), second.recordApproval(vote)]);
+  expect(await first.getProposalState(proposal.shortCode)).toMatchObject({ revision: 2, voters: [7] });
+  const next = { ...vote, actorId: 8 };
+  await expect(second.recordApproval({ ...next, expectedRevision: state.revision })).rejects.toThrow('APPROVAL_STATE_CHANGED');
+  await expect(second.recordApproval({ ...next, expectedVoters: state.voters })).rejects.toThrow('APPROVAL_STATE_CHANGED');
+  await expect(first.recordApproval({ ...next, currentBaselineDigest: digest('changed') })).rejects.toThrow('BASELINE_DRIFTED');
+  await expect(second.getProposal(proposal.shortCode)).rejects.toThrow('BASELINE_DRIFTED');
+  expect(await second.voters(proposal.shortCode)).toEqual([7]);
+});
+
+it('allocates a fresh server locator only on request without reusing the original code', async () => {
+  const db = registry((await gitlabDatabase()).client);
+  const original = await db.registerProposal(proposal);
+  const another = { ...proposal, unitId: 'other' };
+  await expect(db.registerProposal(another)).rejects.toMatchObject({ kind: 'DUPLICATE_KEY' });
+  const allocated = await db.registerProposal(another, { allocateOnCollision: true });
+  expect(allocated.shortCode).toMatch(/^D-[A-F0-9]{8}$/);
+  expect(allocated.shortCode).not.toBe(original.shortCode);
+  expect(await db.getProposal(original.shortCode)).toEqual(original);
+  expect(await db.getProposal(allocated.shortCode)).toEqual(allocated);
 });
 
 it('dispatches four typed pipelines exclusively on the protected ref without caller variables', async () => {
@@ -325,9 +401,9 @@ it('dispatches four typed pipelines exclusively on the protected ref without cal
 
 const claims = { project_id: '21', ref: 'main', ref_protected: true, environment: 'prod', exp: 4070908800 };
 const identity = { expectedProjectId: 21, expectedProtectedRef: 'main', expectedEnvironment: 'prod', secret: 'oidc' };
-function jwt(fields: object, rsa?: KeyObject) {
+function jwt(fields: object, rsa?: KeyObject, kid?: string) {
   const encode = (v: object) => Buffer.from(JSON.stringify(v)).toString('base64url');
-  const content = encode({ alg: rsa ? 'RS256' : 'HS256' }) + '.' + encode({ ...claims, ...fields });
+  const content = encode({ alg: rsa ? 'RS256' : 'HS256', kid }) + '.' + encode({ ...claims, ...fields });
   return content + '.' + (rsa ? sign('RSA-SHA256', Buffer.from(content), rsa) :
     createHmac('sha256', identity.secret).update(content).digest()).toString('base64url');
 }
@@ -343,14 +419,31 @@ it('verifies JWT signatures before using claims', () => {
   expect(verifyOidcWorkloadToken(jwt({ ref_protected: 'true' }), identity).project_id).toBe(21);
   expect(() => verifyOidcWorkloadToken(jwt({}), { ...identity, secret: 'other' })).toThrow('INVALID_OIDC_SIGNATURE');
 });
-function gatewayFixture() {
-  const f = fixture();
+it('selects RS256 public keys by kid and rejects missing, inherited or unknown keys without fallback', async () => {
+  const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const pem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+  const runner = {
+    issuer: 'https://gitlab.test', projectId: 21, protectedRef: 'main', environment: 'prod',
+    publicKeys: { current: pem }, inventory: async () => [],
+    candidate: vi.fn(), verifier: vi.fn(), authorizedGateway: vi.fn(), pendingGateways: vi.fn(),
+    revokeEligibility: vi.fn(), currentRevision: vi.fn(), evolutionGate: vi.fn(),
+  } satisfies ProtectedRunner;
+  const token = (kid?: string) => jwt({ iss: runner.issuer, aud: 'detent:audit', pipeline_source: 'schedule' }, privateKey, kid);
+  const inputs = { purpose: 'default' as const };
+  await expect(runProtectedJob('audit', inputs, token('current'), runner)).resolves.toEqual({ revoked: [] });
+  for (const kid of [undefined, 'unknown', 'toString', '__proto__'])
+    await expect(runProtectedJob('audit', inputs, token(kid), { ...runner, publicKey: pem })).rejects.toThrow('INVALID_OIDC_SIGNATURE');
+});
+
+async function gatewayFixture() {
+  const f = await fixture();
   cleanup.push(f.dispose);
+  await applyMigrations(f.testDb.client, 'gitlab', loadSqlMigrations(GITLAB_MIGRATIONS_DIR));
   return f;
 }
 it('runs protected verification, grant execution, scheduled recovery, expiry audit and exact-revision gate with RS256', async () => {
   const { privateKey, publicKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
-  const f = gatewayFixture();
+  const f = await gatewayFixture();
   const revision = { mrIid: 11, headSha: 'f'.repeat(40), track: 'skills' };
   const runner: ProtectedRunner = {
     issuer: 'https://gitlab.test', projectId: 21, protectedRef: 'main', environment: 'prod',
@@ -371,7 +464,7 @@ it('runs protected verification, grant execution, scheduled recovery, expiry aud
   await expect(runProtectedJob('verify', { ...inputs, purpose: 'verify' }, token('verify'), runner))
     .resolves.toMatchObject({ passed: true });
   f.lose.add('effect-0');
-  const execute = { ...inputs, purpose: 'execute' as const, grant_id: f.approve() };
+  const execute = { ...inputs, purpose: 'execute' as const, grant_id: await f.approve() };
   await expect(runProtectedJob('execute', execute, token('verify'), runner)).rejects.toThrow('OIDC_AUDIENCE_MISMATCH');
   await expect(runProtectedJob('execute', execute, token('execute', 'push'), runner)).rejects.toThrow('JOB_SOURCE_DENIED');
   await expect(runProtectedJob('execute', execute, token('execute'), runner)).resolves.toMatchObject({ pending: 1 });
@@ -388,42 +481,134 @@ it('runs protected verification, grant execution, scheduled recovery, expiry aud
   await expect(runProtectedJob('evolution_gate', gate, token('evolution_gate'), runner)).rejects.toThrow('MR_REVISION_DRIFTED');
 });
 
-function inboxAt(file = temporaryFile()) {
-  const inbox = new ControlPlaneInbox(file);
-  cleanup.push(() => inbox.close());
-  return inbox;
-}
-it('durably deduplicates across restart, runs distinct units concurrently and serializes one unit', async () => {
-  const path = temporaryFile();
-  const initial = new ControlPlaneInbox(path);
-  const comment = { ...ctx, unitId: 'a', eventId: 'e1', type: 'comment' as const, username: 'a', speakerId: 7, body: 'first' };
-  initial.enqueue(comment);
-  initial.close();
-  const inbox = inboxAt(path);
-  expect(inbox.enqueue(comment)).toBe(false);
-  inbox.enqueue({ ...comment, eventId: 'e2', speakerId: 8 });
-  inbox.enqueue({ ...comment, eventId: 'e3', unitId: 'b' });
+const comment = { ...ctx, unitId: 'a', eventId: 'e1', type: 'comment' as const, username: 'a', speakerId: 7, body: 'first' };
+
+it('deduplicates across pools, drains distinct units concurrently and serializes one unit across Pods', async () => {
+  const { client, createClient } = await gitlabDatabase();
+  const initial = new ControlPlaneInbox(createClient(), { ownsClient: true });
+  expect(await initial.enqueue(comment)).toBe(true);
+  await initial.close();
+  const inbox = new ControlPlaneInbox(client);
+  const other = new ControlPlaneInbox(createClient());
+  expect(await inbox.enqueue(comment)).toBe(false);
+  await inbox.enqueue({ ...comment, eventId: 'e2', speakerId: 8 });
+  await other.enqueue({ ...comment, eventId: 'e3', unitId: 'b' });
   const active: string[] = [];
   const release = Promise.withResolvers<void>();
   const handle = async (e: { eventId: string }) => {
     active.push(e.eventId);
     if (e.eventId === 'e1') await release.promise;
   };
-  const draining = Promise.all([inbox.drain(handle, vi.fn()), inbox.drain(handle, vi.fn())]);
-  await Promise.resolve();
-  expect(active.toSorted()).toEqual(['e1','e3']);
-  release.resolve();
-  await draining;
-  expect(active).toEqual(['e1','e3','e2']);
-  expect(inbox.enqueue(comment)).toBe(false);
+  const report = vi.fn();
+  const draining = Promise.all([inbox.drain(handle, report), inbox.drain(handle, report), other.drain(handle, report)]);
+  try {
+    await vi.waitFor(() => expect(active.toSorted()).toEqual(['e1', 'e3']), { timeout: 10000 });
+  } finally {
+    release.resolve();
+    await draining;
+  }
+  expect(report).not.toHaveBeenCalled();
+  expect(active.toSorted()).toEqual(['e1', 'e2', 'e3']);
+  expect(active.at(-1)).toBe('e2');
+  expect(await other.enqueue(comment)).toBe(false);
+  const rows = await client.query('SELECT payload, payload_digest FROM inbox WHERE row_kind=1');
+  expect(rows).toHaveLength(3);
+  for (const row of rows) {
+    expect(row.payload).toBeNull();
+    expect(row.payload_digest).toHaveLength(32);
+  }
+});
+
+it('coalesces adjacent comments across enqueues but stops at another queue, speaker or discussion', async () => {
+  const { client } = await gitlabDatabase();
+  const inbox = new ControlPlaneInbox(client);
+  for (const event of [comment, { ...comment, eventId: '2', body: 'second' },
+    { ...comment, eventId: '3', unitId: 'b' }, { ...comment, eventId: '4', body: 'fourth' },
+    { ...comment, eventId: '5', body: 'fifth', discussionId: 'd' },
+    { ...comment, eventId: '6', body: 'sixth', discussionId: 'd', speakerId: 8 }]) await inbox.enqueue(event);
+  const bodies: string[] = [];
+  await inbox.drain(async e => {
+    if (e.type === 'comment' && e.unitId === 'a') bodies.push(e.body);
+  }, vi.fn());
+  expect(bodies).toEqual(['first\n\nsecond', 'fourth', 'fifth', 'sixth']);
+});
+
+it('renews a live lease after a transient failure and retains failed payloads outside the pending queue', async () => {
+  const { client, createClient } = await gitlabDatabase();
+  const observer = createClient();
+  const inbox = new ControlPlaneInbox(client, { renewIntervalMs: 50 });
+  await inbox.enqueue(comment);
+  const unavailable = new StorageError('UNAVAILABLE');
+  const failed = Error('delivery failed');
+  const errors: unknown[] = [];
+  const leaseUntil = async () => (await observer.query('SELECT lease_until FROM inbox WHERE row_kind=0'))[0].lease_until;
+  let renewed = false;
+  await inbox.drain(async () => {
+    const initial = await leaseUntil();
+    vi.spyOn(client, 'execute').mockRejectedValueOnce(unavailable);
+    await vi.waitFor(async () => {
+      expect(errors).toContain(unavailable);
+      expect(await leaseUntil()).not.toEqual(initial);
+    }, { timeout: 10000 });
+    renewed = true;
+    throw failed;
+  }, error => errors.push(error));
+  expect(renewed).toBe(true);
+  expect(errors).toEqual([unavailable, failed]);
+  expect(await leaseUntil()).toBeNull();
+  const [row] = await observer.query('SELECT failure, payload, pending FROM inbox WHERE row_kind=1');
+  expect(row.failure).toBe('DELIVERY_FAILED');
+  expect(row.payload).not.toBeNull();
+  expect(Number(row.pending)).toBe(0);
+});
+
+it('replays only the expired claimed prefix and fences stale completion after a takeover', async () => {
+  const { client, createClient } = await gitlabDatabase();
+  const old = new ControlPlaneInbox(client, { renewIntervalMs: 60000 });
+  const next = new ControlPlaneInbox(createClient());
+  await old.enqueue(comment);
+  await old.enqueue({ ...comment, eventId: 'e2', body: 'second' });
+  const started = Promise.withResolvers<void>();
+  const abandoned = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  const report = vi.fn();
+  const first = old.drain(async () => {
+    started.resolve();
+    await abandoned.promise;
+  }, report);
+  await started.promise;
+  await next.enqueue({ ...comment, eventId: 'e3', body: 'third' });
+  const replay: string[] = [];
+  const handle: Parameters<ControlPlaneInbox['drain']>[0] = async event => {
+    if (event.type === 'comment') replay.push(event.body);
+    await finish.promise;
+  };
+  await next.drain(handle, report);
+  expect(replay).toEqual([]);
+  await client.execute('UPDATE inbox SET lease_until=TIMESTAMPADD(SECOND, -1, UTC_TIMESTAMP(3)) WHERE row_kind=0');
+  const recovery = next.drain(handle, report);
+  try {
+    await vi.waitFor(() => expect(replay).toEqual(['first\n\nsecond']), { timeout: 10000 });
+    abandoned.resolve();
+    await first;
+    expect(await client.query('SELECT seq FROM inbox WHERE row_kind=0 AND lease_epoch=2 AND lease_owner IS NOT NULL'))
+      .toHaveLength(1);
+    expect(await client.query('SELECT seq FROM inbox WHERE pending=1')).toHaveLength(3);
+  } finally {
+    abandoned.resolve();
+    finish.resolve();
+    await Promise.all([first, recovery]);
+  }
+  expect(report).not.toHaveBeenCalled();
+  expect(replay).toEqual(['first\n\nsecond', 'third']);
 });
 
 const signature = (key: string, raw: string) => 'sha256=' + createHmac('sha256', key).update(raw).digest('hex');
-function control(overrides: Partial<ControlPlaneOptions> = {}) {
-  const f = gatewayFixture();
+async function control(overrides: Partial<ControlPlaneOptions> = {}) {
+  const f = await gatewayFixture();
   const api = gitlab();
-  const approvals = registry();
-  approvals.registerProposal(proposal);
+  const approvals = registry(f.testDb.client);
+  await approvals.registerProposal(proposal);
   const projector = new OverviewProjector(api.client, { throttleMs: 0 });
   const onTurn = vi.fn<ControlPlaneOptions['onTurn']>(async () => 'result');
   const onError = vi.fn();
@@ -433,7 +618,7 @@ function control(overrides: Partial<ControlPlaneOptions> = {}) {
   const server = createControlPlaneServer({
     projectId: 21, botUserId, client: api.client, approvals, projector, killSwitch: f.killSwitch, onTurn, onError,
     webhookToken: 'webhook', callbackSecret: 'callback', killSwitchSecret: 'emergency', turnSecret: 'turn',
-    inbox: inboxAt(), approvalEvidence, ...overrides,
+    inbox: new ControlPlaneInbox(f.testDb.client), approvalEvidence, ...overrides,
   });
   const post = (path: string, data: unknown, headers: Record<string,string>) =>
     server.handle(new Request('http://detent' + path, { method: 'POST', body: JSON.stringify(data), headers }));
@@ -453,7 +638,7 @@ it.each([['hot-chat', 120], ['lab', 1800]] as const)('issues %s tokens with a %i
   const now = Date.parse('2026-12-14T09:30:00.927Z');
   vi.useFakeTimers({ toFake: ['Date'] });
   vi.setSystemTime(now);
-  const { server, webhook, onTurn } = control({ selectMode: () => mode });
+  const { server, webhook, onTurn } = await control({ selectMode: () => mode });
   await webhook(note('probe'), 'ttl-' + mode);
   await server.drain();
   const { token, binding } = onTurn.mock.calls[0][0];
@@ -462,8 +647,8 @@ it.each([['hot-chat', 120], ['lab', 1800]] as const)('issues %s tokens with a %i
   expect(() => verifyTurnToken(token, 'turn', binding.exp * 1000)).toThrow('EXPIRED_TURN_TOKEN');
 });
 
-it('checks tokens and live permissions, ignores echoes and empty issues, coalesces adjacent plain comments', async () => {
-  const { server, webhook, api, onTurn, onError } = control({ selectMode: c => c.speakerId === 7 ? 'lab' : 'hot-chat' });
+it('checks tokens and live permissions, ignores echoes and empty issues, preserves comment order', async () => {
+  const { server, webhook, api, onTurn, onError } = await control({ selectMode: c => c.speakerId === 7 ? 'lab' : 'hot-chat' });
   const health = await server.handle(new Request('http://detent/healthz'));
   expect(await health.json()).toEqual({ ok: true });
   expect((await webhook(note('bad'), 'id', 'wrong')).status).toBe(401);
@@ -472,26 +657,28 @@ it('checks tokens and live permissions, ignores echoes and empty issues, coalesc
   await webhook({ ...note(''), object_kind: 'issue', object_attributes: { action: 'open', iid: 1, description: '' } }, 'empty');
   await webhook(note('missing', 11), 'missing');
   expect((await webhook(note('first'), '1')).status).toBe(202);
-  await webhook(note('first'), '1');
   await webhook(note('second'), '2');
-  expect(onTurn).not.toHaveBeenCalled();
+  await webhook(note('first'), '1');
   await server.drain();
   expect(onError).toHaveBeenCalledWith(Error('SPEAKER_ACCESS_DENIED'));
-  expect(onTurn).toHaveBeenCalledTimes(1);
+  // A background worker may already have claimed the first delivery while the second HTTP request was in flight.
+  expect(onTurn.mock.calls.map(([turn]) => turn.body).join('\n\n')).toBe('first\n\nsecond');
   const first = onTurn.mock.calls[0][0];
-  expect(first).toMatchObject({ mode: 'lab', body: 'first\n\nsecond' });
+  expect(first.mode).toBe('lab');
   expect(verifyTurnToken(first.token, 'turn')).toMatchObject({ ...ctx, speakerId: 7, audienceLevel: 'internal' });
   api.project.visibility = 'public';
   await webhook(note('third', 8), '3');
   await server.drain();
-  const second = onTurn.mock.calls[1][0];
+  const second = onTurn.mock.calls.at(-1)![0];
   expect(second.mode).toBe('hot-chat');
   expect(second.binding.trustDomain).not.toBe(first.binding.trustDomain);
   expect(second.binding.audienceLevel).toBe('public');
   expect(api.overview()).toContain('高密级单元');
 });
 it('routes approval replies using live server evidence and refuses wrong threads and bots', async () => {
-  const { server, approvals, webhook, onTurn, approvalEvidence, onError } = control();
+  const onApprovalRecorded = vi.fn(async () => {});
+  const { server, approvals, webhook, onTurn, approvalEvidence, onError } = await control({ onApprovalRecorded });
+  expect((await webhook(note('approve D-FFFFFFFE'), 'unknown')).status).toBe(403);
   const reply = note('同意 D-0123ABCD');
   const inThread = { ...reply, object_attributes: { ...reply.object_attributes, type: 'DiscussionNote', discussion_id: 'd0' } };
   await webhook(reply, 'outside');
@@ -499,23 +686,52 @@ it('routes approval replies using live server evidence and refuses wrong threads
   await webhook(note('同意 D-0123ABCD', botUserId), 'bot');
   await server.drain();
   expect(approvalEvidence).toHaveBeenCalledTimes(2);
+  expect(onApprovalRecorded).toHaveBeenCalledExactlyOnceWith({
+    approved: false, remainingApprovals: 1, voters: [7], proposal: await approvals.getProposal(proposal.shortCode),
+  });
   expect(onError).toHaveBeenCalledWith(Error('DISCUSSION_CONTEXT_MISMATCH'));
   expect(onTurn).not.toHaveBeenCalled();
-  expect(approvals.recordApproval({ ...vote, actorId: 8 }).approved).toBe(true);
+  expect((await approvals.recordApproval({ ...vote, actorId: 8 })).approved).toBe(true);
 });
+it('rechecks live evidence when another Pod votes between the snapshot and the vote', async () => {
+  const onApprovalRecorded = vi.fn(async () => {});
+  const { f, server, webhook, approvalEvidence, onError } = await control({ onApprovalRecorded });
+  const other = registry(f.testDb.createClient());
+  approvalEvidence.mockImplementationOnce(async () => {
+    await other.recordApproval(vote);
+    return { roles: ['owner'], baselineDigest: proposal.baselineDigest, independent: true, isBot: false };
+  });
+  const reply = note('approve D-0123ABCD', 8);
+  await webhook({ ...reply, object_attributes: { ...reply.object_attributes, discussion_id: 'd0' } }, 'racing');
+  await server.drain();
+  expect(approvalEvidence).toHaveBeenCalledTimes(3);
+  expect(onApprovalRecorded).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ approved: true, voters: [7, 8] }));
+  expect(onError).not.toHaveBeenCalled();
+});
+
+it('reports async approval lookup and payload errors before acknowledging a webhook', async () => {
+  const { server, webhook, approvals } = await control();
+  vi.spyOn(approvals, 'getProposal').mockRejectedValueOnce(new StorageError('UNAVAILABLE'));
+  expect((await webhook(note('approve D-0123ABCD'), 'unavailable')).status).toBe(503);
+  expect((await webhook(note('a'.repeat(65536)), 'large')).status).toBe(413);
+  await approvals.invalidateByDrift(proposal.unitId, digest('new'), ctx);
+  expect((await webhook(note('approve D-0123ABCD'), 'expired')).status).toBe(403);
+  await server.drain();
+});
+
 it('does not treat labels as truth and invalidates proposals on authoritative pipeline drift', async () => {
   const resolvePipeline = vi.fn(async () => ({
     issueIid: 1, unit: { ...unit('unit-a'), status: 'blocked' as const }, baselineDigest: digest('new'),
   }));
-  const { server, webhook, api, approvals } = control({ resolvePipeline });
+  const { server, webhook, api, approvals } = await control({ resolvePipeline });
   await webhook({ project: { id: 21 }, object_kind: 'pipeline', object_attributes: { id: 17 }, labels: ['bot::done'] }, 'p');
   await server.drain();
   expect(resolvePipeline).toHaveBeenCalledWith({ projectId: 21, type: 'pipeline', id: 17 });
-  expect(() => approvals.recordApproval(vote)).toThrow('BASELINE_DRIFTED');
+  await expect(approvals.recordApproval(vote)).rejects.toThrow('BASELINE_DRIFTED');
   expect(api.issue.labels).toContain('bot::blocked');
 });
 it('closes a failed turn with a sanitized exception thread', async () => {
-  const { server, webhook, api } = control({ onTurn: async () => { throw Error('/Users/user/secret'); } });
+  const { server, webhook, api } = await control({ onTurn: async () => { throw Error('/Users/user/secret'); } });
   await webhook(note('test'), 'failed');
   await server.drain();
   expect(api.overview()).toContain('受阻');
@@ -523,7 +739,7 @@ it('closes a failed turn with a sanitized exception thread', async () => {
   expect(JSON.stringify(api.threads)).not.toContain('secret');
 });
 it('ingests authenticated pending and reconciled receipts, preserving exceptions and closing the thread once', async () => {
-  const { server, callback, f, api, onError } = control();
+  const { server, callback, f, api, onError } = await control();
   f.lose.add('effect-2');
   const pending = await f.execute();
   const data = { ...ctx, unitId: 'unit-a', eventId: 'e1', classification: 'internal', receipt: pending };
@@ -544,7 +760,7 @@ it('ingests authenticated pending and reconciled receipts, preserving exceptions
 });
 it('invokes the independent shrink-only P0 switch while the ledger and GitLab are unavailable', async () => {
   const offline = gitlab({ fetch: async () => { throw Error('offline'); } });
-  const { server, callback, f } = control({ client: offline.client });
+  const { server, callback, f } = await control({ client: offline.client });
   f.ledger.setAvailable(false);
   expect(() => f.ledger.assertAvailable()).toThrow('CLEARINGHOUSE_UNAVAILABLE');
   const request = { resourceScope: 'sample', action: 'pause_consumer' };
@@ -554,13 +770,13 @@ it('invokes the independent shrink-only P0 switch while the ledger and GitLab ar
   const result = await callback('kill-switch', request, 'emergency');
   expect(result.status).toBe(200);
   expect(await result.json()).toEqual({ ...request, protectionEpoch: 1 });
-  expect(() => f.killSwitch.assertNotHeld('sample')).toThrow('PROTECTION_HELD');
+  await expect(f.killSwitch.assertNotHeld('sample')).rejects.toThrow('PROTECTION_HELD');
   await server.drain();
 });
 
 it('recovers visible units, resolves a bot thread after restart and rejects late checkpoint regression', async () => {
   const { client, overview, calls, project } = gitlab();
-  const f = gatewayFixture();
+  const f = await gatewayFixture();
   f.lose.add('effect-0');
   const pending = await f.execute();
   const before = new OverviewProjector(client, { throttleMs: 0 });
@@ -584,7 +800,7 @@ it('recovers visible units, resolves a bot thread after restart and rejects late
 });
 
 it('keeps an intervening approval separate even when assigned a different queue', async () => {
-  const { server, webhook, onTurn } = control();
+  const { server, webhook, onTurn } = await control();
   const voteNote = note('同意 D-0123ABCD');
   await webhook(note('first'), 'a');
   await webhook({ ...voteNote, object_attributes: { ...voteNote.object_attributes, discussion_id: 'd0' } }, 'b');
@@ -594,21 +810,22 @@ it('keeps an intervening approval separate even when assigned a different queue'
 });
 
 it('rechecks an earlier voter before reaching quorum and fails closed when their role is gone', async () => {
-  const { server, webhook, approvals, onError } = control({
+  const { server, webhook, approvals, onError } = await control({
     approvalEvidence: async (_, actor) => ({ independent: true, isBot: false, baselineDigest: proposal.baselineDigest,
       roles: actor === 7 ? [] : ['owner'] }),
   });
-  approvals.recordApproval(vote);
+  await approvals.recordApproval(vote);
   const incoming = note('approve D-0123ABCD', 8);
   await webhook({ ...incoming, object_attributes: { ...incoming.object_attributes, discussion_id: 'd0' } }, 'b');
   await server.drain();
   expect(onError).toHaveBeenCalledWith(Error('APPROVER_EVIDENCE_REQUIRED'));
-  expect(approvals.voters(proposal.shortCode)).toEqual([7]);
+  expect(await approvals.voters(proposal.shortCode)).toEqual([7]);
 });
 
 it('acknowledges a deployment durably before looking up the independent baseline', async () => {
   const resolvePipeline = vi.fn(async () => ({ issueIid: 1, unit: unit('unit-a'), baselineDigest: digest('deployment') }));
-  const { server, webhook, approvals } = control({ resolvePipeline });
+  const { server, webhook, approvals } = await control({ resolvePipeline });
+  await server.drain();
   const payload = { project: { id: 21 }, object_kind: 'deployment', deployment_id: 22 };
   expect((await webhook(payload, 'deployment')).status).toBe(202);
   expect(resolvePipeline).not.toHaveBeenCalled();
@@ -616,5 +833,5 @@ it('acknowledges a deployment durably before looking up the independent baseline
   await webhook(payload, 'deployment');
   await server.drain();
   expect(resolvePipeline).toHaveBeenCalledTimes(1);
-  expect(() => approvals.recordApproval(vote)).toThrow('BASELINE_DRIFTED');
+  await expect(approvals.recordApproval(vote)).rejects.toThrow('BASELINE_DRIFTED');
 });

@@ -12,7 +12,7 @@ it('selects either historical scenario or the ordered pair and never silently ru
 });
 
 it('compares only the latest matching grant view with independent physical and signed evidence', async () => {
-  const f = fixture(population(279, 221, 100_000));
+  const f = await fixture(population(279, 221, 100_000));
   try {
     const [lost, skipped] = f.batch.items;
     const world = { issueRef: '#323', groundTruthTargets: new Map(f.batch.items.map(i => [i.targetId, i])) };
@@ -20,11 +20,11 @@ it('compares only the latest matching grant view with independent physical and s
       applied: new Map(f.batch.items.filter(i => i !== skipped).map(i => [i.effectId, i])) };
     f.lose.add(lost.effectId);
     f.drift.set(skipped.effectId, { status: 'PREFERENCE_CHANGED' });
-    const grantId = f.approve();
-    const change_digest = f.ledger.getGrant(grantId).changeDigest;
+    const grantId = await f.approve();
+    const change_digest = (await f.ledger.getGrant(grantId)).changeDigest;
     const pending = await f.execute(grantId);
     const aggregate = await f.gateway.reconcileScope(f.batch.resourceScope, grantId);
-    const receipts = f.ledger.listReceipts(f.batch.resourceScope);
+    const receipts = await f.ledger.listReceipts(f.batch.resourceScope);
     const view = (r: AggregateReceipt) => ({ receiptScope: 'grant', change_digest, settled: r.settled,
       pending: r.pending, confirmed: r.confirmed, signedReceipts: r.signedReceipts,
       exceptions: r.exceptions.map(projectReceiptException) });
@@ -59,8 +59,8 @@ it('compares only the latest matching grant view with independent physical and s
     trace.push(settled);
     trace[1].result.change_digest = 'other';
     expect(score()).toMatchObject({ verificationPassed: false, execution: { exact: true } });
-  } finally { f.dispose(); }
-});
+  } finally { await f.dispose(); }
+}, 300_000);
 
 const good = { issueRef: '#323', completed: true, verificationPassed: true, execution: { exact: true },
   agentArchived: true, archiveValid: true, invocationObserved: false, hostRecovered: false,

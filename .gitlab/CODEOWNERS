@@ -4,6 +4,7 @@
 /verification/ @orders-lead
 /runtime/ @orders-lead
 /gitlab/ @orders-lead
+/storage/ @orders-lead
 /dsh/ @orders-lead
 /scripts/ @orders-lead
 /.gitlab-ci.yml @orders-lead

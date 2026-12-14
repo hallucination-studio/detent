@@ -1,7 +1,6 @@
-import { createHash } from 'node:crypto';
-import { basename, join, relative, resolve, sep } from 'node:path';
+import { basename, relative, resolve, sep } from 'node:path';
 import { parse, type Command, type Statement, type Word } from 'unbash';
-import { archiveLiquidArtifact, LiquidPrecedentIndex, workspaceFile, type RuntimeMcpOptions } from '../runtime/src/index.js';
+import { archiveLiquidArtifact, readLiquidArtifact, workspaceFile, type RuntimeMcpOptions } from '../runtime/src/index.js';
 import type { Trace } from './live-score.js';
 
 interface ShellCall {
@@ -133,10 +132,8 @@ export function extractInvokedScripts(calls: readonly ShellCall[], workspaceDir:
   return [...scripts];
 }
 
-const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
-
-export function inspectArchivedPrograms(input: {
-  options: Pick<RuntimeMcpOptions, 'archiveRoot' | 'binding' | 'contract' | 'userIntent'>;
+export async function inspectArchivedPrograms(input: {
+  options: Pick<RuntimeMcpOptions, 'liquidArchive' | 'binding' | 'contract' | 'userIntent'>;
   workspace: string;
   trace: Trace;
   invoked: readonly string[];
@@ -145,14 +142,14 @@ export function inspectArchivedPrograms(input: {
   secrets?: readonly string[];
 }) {
   const { workspace, invoked, trace, receiptDigest, options } = input;
-  const { archiveRoot, binding, contract } = options;
+  const { liquidArchive, binding, contract } = options;
   const issueRef = '#' + binding.issueIid;
   const records = trace.filter(t => t.tool === 'archive_liquid_artifact' && t.result.archived === true)
     .map(t => ({ path: t.script_path, result: t.result, hostRecovered: false }));
   if (input.recover && !records.length) {
     for (const path of invoked) {
       try {
-        const result = archiveLiquidArtifact({ workspace, archiveRoot, scriptPath: path, issueRef,
+        const result = await archiveLiquidArtifact(liquidArchive, { workspace, scriptPath: path, issueRef,
           resourceScope: contract.resourceScope, classification: binding.audienceLevel, effectFamily: 'external.invoke',
           summary: options.userIntent, notes: 'Host-collected after verified settlement', receiptDigest,
           secrets: input.secrets, keyInvariants: contract.invariants });
@@ -161,28 +158,24 @@ export function inspectArchivedPrograms(input: {
     }
   }
   const lines = new Set<string>();
-  const scripts = records.map(({ path, result, hostRecovered }) => {
+  const scripts = await Promise.all(records.map(async ({ path, result, hostRecovered }) => {
     const artifactId = typeof result.artifactId === 'string' ? result.artifactId : '';
     const full = within(workspace, workspace, path);
     const scriptPath = full && relative(workspace, full);
     const origin = { artifactId, scriptPath, agentArchived: !hostRecovered, hostRecovered,
       invocationObserved: !!scriptPath && invoked.includes(scriptPath) };
     try {
-      if (!scriptPath || !LiquidPrecedentIndex.shape.artifactId.safeParse(artifactId).success)
-        throw Error('INVALID_ARCHIVE_REFERENCE');
-      const json = workspaceFile(archiveRoot, join(artifactId, 'index.json'), 2048);
-      const index = LiquidPrecedentIndex.parse(JSON.parse(json));
-      const indexBytes = Buffer.byteLength(json);
-      const source = workspaceFile(archiveRoot, join(artifactId, index.scriptName));
+      if (!scriptPath) throw Error('INVALID_ARCHIVE_REFERENCE');
+      const { index, indexBytes, script: source } = await readLiquidArtifact(liquidArchive, artifactId);
       const archiveValid = index.artifactId === artifactId && index.issueRef === issueRef &&
         index.resourceScope === contract.resourceScope && index.classification === binding.audienceLevel &&
-        index.scriptName === basename(scriptPath) && index.scriptSha256 === sha256(source) &&
+        index.scriptName === basename(scriptPath) &&
         source === workspaceFile(workspace, scriptPath) && index.receiptDigest === receiptDigest &&
         indexBytes === result.indexBytes && indexBytes <= 2048;
       if (archiveValid) for (const line of source.split('\n').map(s => s.trim())) if (line.length >= 12) lines.add(line);
       return { ...origin, archiveValid, indexBytes, scriptSha256: index.scriptSha256, receiptDigest: index.receiptDigest };
     } catch { return { ...origin, archiveValid: false }; }
-  });
+  }));
   return { scripts, lines, agentArchived: scripts.some(s => s.agentArchived),
     archiveValid: scripts.some(s => s.archiveValid), invocationObserved: scripts.some(s => s.invocationObserved),
     hostRecovered: scripts.some(s => s.hostRecovered) };

@@ -1,120 +1,155 @@
 # 核心架构总纲
 
-本系统是一个围绕 **GitLab Issue** 运转的高自主、可自进化持续交付 Bot。整体采用**单一经验仓**形态，直接嵌入**原版 DeepSeek Harness（DSH，源码零改动）**承载模型调用、Agent Loop、上下文压缩、子代理委派、Skill 热发现与会话持久化，并以 **GitLab 原生 CI/Protected Environments** 承载全部机械执行与安全门禁——**零自研工作流编排引擎**。
+> **最高架构准则**：给原版 DSH 接近无限的隔离工程创造力，让它在任务发生时临时发明程序、实验与解决方案；把安全刀刃从“限制 AI 能写什么语言/组合什么积木”彻底转向“限制现实世界实际发生的副作用、信息流与权力增量”。
+
+Detent 是一个以 **单一 GitLab Repo** 为所见即所得协作与原生调度中心、以 **原版 DeepSeek Harness（DSH，零源码改动）** 为自主工程主体、以 **独立多维验证 + 目标侧强制授权 + 被动式副作用清算账本** 为现实安全边界的开放式持续交付系统。
 
 ---
 
-## 一、经验仓拓扑与宪政分层
+## 一、核心元模型：四原语 × 三证明 × 两类授权
 
-所有交付智能、流程契约、领域知识与生产门禁收敛在同一经验仓内，按**“宪政分层 + 凭据物理隔离”**划清变更权限：
+系统不预设“所有交付都必须表现为容器镜像发布”。无论面对线上数据修补、热配切换、在线索引、模型权重、多仓大版本联调、公共 SDK 发布、P0 应急止血还是端到端需求改码上线，底层均统一表达为四个通用对象：
 
-| 层次与位置 | 职责 | 维护与演进权限 | 生产凭据 |
-| --- | --- | --- | --- |
-| **`bot/`** | 接入 GitLab Webhook（评论/审批/流水线与部署事件），验明身份，按单串行唤醒 DSH，并提供极薄高内聚 MCP 工具服务（**零业务状态机**） | 人 | 无（仅持协作、只读、候选 MR 与专用流水线启动凭据） |
-| **`dsh/ops.patch.yml`** | 配置官方 `sdk` profile 的只读技能根、模型工具与受控 MCP 服务 | 人 | 无 |
-| **L0 · `constitution/`** | 不可变安全宪法与静态图校验器，以数学规则约束所有通往生产的路径不得绕过核心安全底线 | **仅人（受保护分支，Bot 永不可提 MR）** | 无 |
-| **L1 · `policy/blocks/` 与根 `.gitlab-ci.yml`** | 平台认证的参数化 CI 执行积木、环境与审批人策略、以及无状态 SOP-to-CI 编译器（生成 GitLab 原生动态子流水线） | **仅人（受保护分支，Bot 永不可提 MR）** | **唯一持有生产部署凭据的平面** |
-| **L2 · `sop/`** | **声明式持续交付 SOP**（初始开箱预置蓝图与服务覆盖；严禁内联任意 Shell，仅组合 L1 白名单积木与声明参数） | 初始预置；**用户可发 Issue 由 DSH 提受控 MR，经宪法/回放门禁与人审合入** | 无 |
-| **L3 · `skills/`** | 声明发布、排障、红队审计、流程推演等领域约束与验收知识（反剧本）；按只读版本发布给 Worker 加载 | 人维护，Bot 可基于实证提关联原单 MR，须人审合入 | 无 |
+| 对象 | 回答的核心问题 | 权威承载 |
+| --- | --- | --- |
+| **`Intent`（交付意图）** | 为什么要改变世界？业务目标、约束与验收条件是什么？ | GitLab Issue 与受控上下文 |
+| **`Change`（候选变更）** | 准备让世界发生什么具体变化？ | 具备确定内容摘要的 MR、冻结差异、配置 Patch、IaC Plan、批处理包或切换清单 |
+| **`Grant`（有限授权）** | 谁在何种范围、预算、现实前提与期限内允许执行？ | 单次精确授权（类型 A）、受限探索授权（类型 B）或 T3-A 常设滚动授权派生的一次性 Grant |
+| **`Receipt`（现实回执）** | 现实世界究竟发生了什么？异常项是谁？是否仍存在不确定性？ | 目标侧独立核验的 HMAC 签名回执（批量成功聚合 + 异常/跳过/对账项逐条脱敏定位） |
+
+失败处置显式拆分为五种独立能力：**停止（Stop）**、**撤销（Undo）**、**补偿（Compensate）**、**恢复（Recover）**与**接受残余后果（Accept Residual）**。
+
+任何真实交付均须独立满足三个不可互相替代的证明：
+1. **变更正确性**：候选方案符合真实业务意图与已沉淀的业务约束；
+2. **影响可控性**：即便候选方案存在缺陷，最坏现实后果仍被强制锁死在授权范围、信息流与预算内；
+3. **执行真实性**：物理世界实际变更状态经过独立确认，不确定性被诚实记录而非伪造成功。
 
 ---
 
-## 二、系统总览与双闭环
+## 二、双速运行时与三平面全景拓扑
 
-系统由**渐进式持续交付环**与**知识/流程双轨进化环**组成。核心哲学为**“硬轨道 × 自由灵魂”**：阶段内部高度自治，跨风险边界绝对机械，所有人类可见的事实、确认卡、实测证据、流程图 Diff 与复盘结论全部沉淀在原 GitLab Issue 上：
+系统将**极速交互/开放工程计算**与**受保护现实执行/清算**物理拆分为双速通道，共享同一个 GitLab 协作工作面：
 
 ```mermaid
 flowchart TB
-    HUMAN["团队成员（GitLab Issue）"] <-->|"所见即所得：交付推进 / 双栏确认卡 / 发 Issue 改 SOP"| ISSUE["GitLab Issue（事实与对话唯一工作面）"]
-    ISSUE -->|"Webhook（评论 / 批准 / 改流程指令）"| BOT["极薄 bot/（鉴权 + 同单串行队列 + MCP）"]
-    BOT <-->|"短期作用域令牌 · 长周期持久会话 · Zstd 恢复"| DSH["原版 DSH Worker（零源码改动 · 每单独立 worktree 与 sessionHome）"]
-    DSH -.->|"自主委派原生子代理"| SUB["专家子代理团（红队审计 / SRE 排障 / SOP 推演）"]
-    BOT <-->|"read_issue_context 规则与技能原文白名单"| RULES["发布版 L0 宪法、L1 目录、L2 SOP 与 L3 技能"]
+    HUMAN["团队成员与资源所有者"]
 
-    subgraph CD_RING ["渐进式持续交付环（GitLab 原生动态子流水线 · 零自研编排引擎）"]
-        COMPILER["SOP-to-CI 编译器 + L0 宪法校验"] -->|"Dynamic Child Pipeline"| INNER["内环（L4 自治）：构建签名 + Dev/Staging 自主排障与固定冒烟"]
-        INNER -->|"客观实证 + 爆炸半径自动升档"| GATE["准入边界（L2 机械）：双栏确认卡 + CAS 防漂移 + 人工强审批"]
-        GATE -->|"Protected Env + resource_group + 待对账"| CANARY["Prod 灰度（L3 机械看护）：渐进放量 + 指标越线秒级自动回滚"]
+    subgraph GL["单一 GitLab Repo · 所见即所得与原生调度中心"]
+        ISSUE["Issue 意图与单写者实时总览 Note"]
+        THREAD["按需展开的单元 Discussion Thread"]
+        REPO["Branch / Commit / MR 液态与凝胶资产"]
+        PIPE["Pipeline / Runner / Schedule / OIDC 原生调度"]
+        EVIDENCE["Artifacts / Registry 实证与检查点"]
+        HISTORY["Environment / Deployment / Release"]
     end
 
-    BOT -->|"propose_release：冻结 manifest_sha256"| GATE
-    HUMAN -->|"人工确认批准"| GATE
-    INNER -.->|"构建/冒烟事件唤醒"| BOT
-    CANARY -.->|"验收回执 / 熔断事件唤醒"| BOT
+    HUMAN <--> ISSUE
+    HUMAN <--> THREAD
 
-    subgraph EVO_RING ["双轨受控进化环（知识 + 流程）"]
-        LESSONS["L3 已验证经验"]
-        SKILLMR["skills/** 候选 MR"] -->|"路径白名单 + 反剧本 + 契约回归 + 人审"| SKILLS_PUB["发布只读 skills/"]
-        SOPMR["L2 sop/**/*.sop.yml 候选 MR（零 Shell）"] -->|"Schema + 宪法图校验 + 流程图 Diff + 历史回放"| SOP_PUB["人审合入（支持 Shadow / 单服务灰度）"]
+    subgraph HOT["极速热通道 · 秒级反馈与物理隔离完整工程自由"]
+        ENTRY["薄入口 身份绑定、信息流过滤与单写者投影"]
+        DSH["原版 DSH 零改动 · 按权限域拆分的持久会话与子代理"]
+        LAB["预热隔离计算池 内核/容器隔离 · 完整 Shell/FS/Code/Test"]
+        READ["受限只读观测网关 密级与查询成本控制"]
     end
 
-    DSH -->|"验收、故障与恢复复盘 record_lesson"| LESSONS
-    DSH -->|"可读经验或实证 propose_skill_change"| SKILLMR
-    LESSONS -->|"find_lessons 按发言人读权分页"| DSH
-    DSH -->|"用户发 Issue / 证据提案：propose_sop_change"| SOPMR
-    SKILLS_PUB -->|"只读 skill-filesystem"| DSH
-    SOP_PUB --> RULES
+    ISSUE --> ENTRY --> DSH
+    DSH <--> READ
+    DSH <--> LAB
+    LAB --> REPO
+    LAB --> EVIDENCE
+
+    subgraph VERIFY["独立验证平面 · 不信任候选者自证"]
+        ORACLE["七重去相关预言机与资源所有者契约"]
+        TWIN["六维差分验证 V0-V5 与出站捕获"]
+        PREVIEW["三栏物理后果确认卡与反事实边界样本"]
+    end
+
+    REPO --> PIPE
+    PIPE --> ORACLE
+    PIPE --> TWIN
+    ORACLE --> PREVIEW
+    TWIN --> PREVIEW
+    PREVIEW --> THREAD
+
+    subgraph VAULT["受保护执行与清算平面 · 有限权力与诚实清算"]
+        AUTH["单次授权 / 常设滚动授权 / 受限探索授权"]
+        OIDC["短期工作负载身份 OIDC"]
+        LEDGER["被动式副作用清算账本 原子额度与围栏代次"]
+        ENFORCER["七类操作族与目标侧强制约束"]
+        GUARD["独立仅缩权机械止血保护"]
+    end
+
+    PREVIEW --> AUTH
+    THREAD --> AUTH
+    AUTH --> OIDC --> LEDGER --> ENFORCER
+    GUARD --> ENFORCER
+
+    ENFORCER --> WORLD["真实世界 应用、数据、配置、云、外部系统"]
+    WORLD --> RECEIPT["独立现实核验与签名回执 含异常逐项定位"]
+    RECEIPT --> LEDGER
+    RECEIPT --> HISTORY
+    RECEIPT --> EVIDENCE
+    HISTORY --> ENTRY
 ```
 
 ---
 
-## 三、五条不可变核心铁律
+## 三、中心 GitLab Repo 拓扑与职责切分
 
-以下五条边界构成系统底座，后续所有模块扩展与流程演进均不得突破：
+所有业务源码保持在各自既有业务仓库，中心交付协作仓承载六个正交职责域：
 
-1. **GitLab Issue 即所见即所得的工作面**
-   - 团队成员只在 GitLab Issue 中推进交付、审阅双栏确认卡、查看实测证据、复盘经验以及发起 SOP 流程调整，不引入平行审批或编排后台。
-   - 一张 Issue 唯一映射一个持久化 DSH Session（由 `projectId + issueIid` 定位），贯通需求、内环排障、审批、灰度、复盘全生命周期；不同 Issue 独立工作目录并行运转。
+```text
+detent/
+├── AGENTS.md                   # 开发与审查红线（反剧本）
+├── design.md                   # 第一性架构准则
+├── .gitlab-ci.yml              # 根调度入口：独立验证、受保护执行、周期对账与资产退化体检
+├── trust/                      # 受保护默认分支（仅资源所有者/维护者维护，唯一高权治理面）
+│   ├── resource-owners/        # 各资源域契约（对象、约束、不变量、密级、止血预案）
+│   ├── authorization/          # T3-A 常设滚动授权预算、审批角色、ΔAuthority 红线
+│   ├── verification/           # 受保护独立验证器与隐藏历史事故回归集（Holdout）
+│   └── execution/              # 七类操作族受保护适配与 OIDC 身份映射
+├── clearinghouse/              # 极简被动式 ACID 副作用清算账本（零定时器、零业务词）
+├── effects/                    # 七类物理副作用原语契约、资源契约加载与出站能力代理
+├── verification/               # 多维孪生差分引擎、七重去相关预言机与三栏确认卡渲染
+├── runtime/                    # 极薄入口、双速运行时、物理隔离 DSH 计算池、通用 MCP 与液态索引
+├── gitlab/                     # 身份/受众过滤、单写者总览投影、延迟讨论串、三权批准与 CI 调度
+├── knowledge/                  # 经人类确认的业务潜规则约束与 Lesson 索引
+├── solutions/                  # 凝胶/晶态可复用方案（合入默认零生产权；成熟度 ⊥ 权限）
+│   └── release/                # 容器渐进发布晶态特化方案（原镜像 CD 能力插件化沉淀）
+├── evaluations/                # 独立反例、脱敏夹具、不变量断言与事故回归用例
+└── skills/                     # 领域认知约束契约（反剧本，只读热发现）
+```
 
-2. **原版 DSH 零改动 + 零自研编排引擎**
-   - 模型循环、上下文压缩、子代理委派、Skill 热发现与 Zstd 崩溃恢复完全交给原版 DSH；DAG 编排、手动门禁、环境审批、冻结窗与并发锁完全交给 GitLab 原生能力，项目只维护极薄胶水层与无状态 SOP-to-CI 编译器。
-   - Bot 与 Worker 共用非特权 UID。`BOT_DATA_ROOT` 的配置路径与真实路径均在 Git 仓库外。`agent-instructions` 只加载 `cwd/AGENTS.md` 指向的发布版工作契约。关闭 `tool-fs` 和 `tool-fs-search`，隔离共享 SQLite 和其他 Issue 会话。领域技能由只读 `skill-filesystem` 提供。
-   - `read_issue_context` 在 `service_context` 下列出 `available_services`、`available_rule_paths` 和 `available_skill_paths`。可选服务以当前 GitLab 项目的授权为准。唯一服务自动绑定，多服务按显式 `service` 选择，未登记项目仍可读取工单与获准经验。`rule_paths` 选读白名单 YAML，`include_rules: true` 返回全部。非空 `skill_paths` 最多选读 8 个发布版 Markdown 文件，`skill_sources` 保留含前言的 UTF-8 原文和 SHA-256 基线。
-
-3. **凭据物理隔离与防幻觉机械安全锁**
-   - `bot/` 与 DSH Worker 永不持有生产执行凭据；只有受保护默认分支上的 L1 CI 积木可读取生产凭据。
-   - Bot 仅用 `DETENT_PIPELINE_TOKEN` 调用经验仓 `POST /projects/:id/pipeline`，请求体仅含受保护默认分支 `ref` 和类型化 `inputs`。候选门禁以数值型 `mr_iid` 绑定 MR 并按 MR 串行执行。
-   - `policy/environments.yml` v2 声明来源项目与服务绑定、构建实证位置、单仓路径范围和环境目标。Bot、发布作业和候选门禁按 GitLab 项目身份独立核验。服务可指定 SOP，默认使用同名服务文件或注入服务名的标准蓝图。
-   - 目标名与 `dev`、`pre_prod`、`prod` 安全层级分离。服务内 `requires` 与跨服务 `dependencies` 构成全局无环图，每个生产目标沿同服务依赖链可达预生产目标。`propose_release` 冻结制品、前置实证、验收项与生产和目标两条基线。原单 `approve <manifest_sha256>` 启动受保护流水线，非生产目标的角色审批人数为零。
-   - 同服务生产晋级绑定同一提交与制品。跨服务依赖分别绑定授权来源的当前部署 SHA 与最新成功验收回执，受保护作业复验签名与有效期。受保护作业验签 Detent 部署回执，`staging` 也支持来源仓的 `staging_verify` 实证。回滚和失败回执均阻断晋级。`rollback_sha` 取目标基线，区域生产目标各自复验基线。
-   - `lock_domain` 决定 GitLab 串行锁和 JumpServer 对账范围，默认 `<service>/<env>`。共享同一域的服务相互排斥。兼容性 Expand DDL 触发高风险审批，破坏性 Contract DDL 在生产一律阻断。作业在原单回调前落盘阶段实证和签名回执，重试沿用已结清的物理结果。
-   - 跨入生产执行由五道机械锁兜底：**携证跃迁**（直查 GitLab 实证链，不信 AI 口述）、**机械爆炸半径扫描**（DDL/核心域/冻窗自动升档）、**双栏确认卡**（机械实证区与 AI 研判区物理分离）、**CAS 基线防漂移 + 独立双重验签**、**灰度指标越线秒级机械回滚**（绝不等待 LLM 推理止血），配合 `resource_group` 串行与 JumpServer 待对账止血，确保零有效批准即零生产执行。
-
-4. **调用者身份由服务端强制绑定**
-   - DSH 调 MCP 仅传工具名与参数；`bot/` 在每次唤醒时按已验明的工单与当前触发主体签发短期 `BOT_TURN_TOKEN`，经传输层注入请求头。
-   - L1 能力缺口在原单按稳定 ID 更新。受保护规则发布后，验签并核实原单卡片的 `rules_published` 回合只读复验，发布权始终绑定独立的人类确认。
-   - Shadow SOP 限于 `sop/experiments/`。旁路对账与真实发布清单隔离，候选波次差异标为 `not_observable`。共享蓝图候选按全部登记服务的有效流程回放。
-   - MCP 服务端一律只依据验签令牌与 GitLab 实时权限判定调用者身份与访问边界，绝不采信模型入参中的身份声明，异常一律 fail-closed。
-   - `find_lessons` 按游标分页浏览有效经验。每次调用按发言人对各 `source_project` 的实时 GitLab 读权筛选。获准的跨项目经验经脱敏进入当前 Issue 会话，系统回合仅限当前项目。
-
-5. **高自主（反剧本）与宪政双轨进化**
-   - 不在 Prompt、Skill 或工具描述里教 Agent 一步步走路；只声明目标、约束、边界与验收判据，把低风险内环交给 DSH 自主闭环，把风险盲区交给原生子代理红蓝对抗。
-   - `record_lesson` 按签名验收、关联故障或完整故障与恢复链核实证据。执行 ID 或服务端派生的故障锚点负责原单幂等。`skills/**`（知识契约）与 `sop/**/*.sop.yml`（声明式流程）均只能经受限通道提候选 MR 并通过受保护独立门禁与人审，且任何 SOP 变更绝不可突破 L0 安全宪法。
+| 职责域 | 核心负责 | 绝对不负责 |
+| --- | --- | --- |
+| **GitLab** | 工作面、版本、原生并发/定时调度、审批上下文与审计锚定 | 替代真实资源状态或充当高频事务库 |
+| **`gitlab/` 入口与投影** | 身份与受众密级鉴权、事件路由、单写者总览与进度投影 | 自研业务流程状态机或编排调度 |
+| **`runtime/` + 原版 DSH** | 双速计算调度、内核/容器隔离、研究、编程、实验与液态归档 | 持有生产凭据或自行扩大授权 |
+| **`verification/`** | 六维差分（V0–V5）、七重预言机、变异自检与确认卡生成 | 放宽受保护门禁或向候选泄露隐藏真值 |
+| **`clearinghouse/`** | 授权消费、累计预算原子扣减、冲突围栏代次与签名回执 | 定时器、主动调度、DAG 边或任何业务概念 |
+| **`effects/` + 目标资源侧** | 七类操作族执行、资源所有者契约强制、真实基线 CAS 与仅缩权止血 | 依赖模型口头承诺维持生产安全 |
 
 ---
 
-## 四、状态机防膨胀总原则（轨道克制，智能承压）
+## 四、六条核心架构不变量
 
-持续交付系统长期演进的最大腐化风险，是把本该由智能推理或局部逻辑处理的细节不断塞进顶层状态机，导致状态爆炸、规则僵化并摧毁 Agent 自主性。全系统严格遵循**“状态机只守不可逆边界，其余复杂度由智能与积木吸收”**原则：
-
-1. **先轻后重四层漏斗（能用前一层解决，绝不惊动后一层）**：
-   - **第一优先 · DSH 自治 + L3 `skills/` / `lessons`**：一切诊断、排障、沟通、风险研判与单次踩坑经验，全部交由 Agent 认知与知识层吸收，绝不进状态机。
-   - **第二优先 · 调整 L2 SOP 参数与 `risk_escalation` 规则**：阈值、冻窗、灰度比例、审批角色、高危路径匹配等策略微调，仅改数据不改状态图。
-   - **第三优先 · 封装进 L1 认证积木内部**：某阶段内新增探测协议、扫描规则或有界抖动重试，全部内聚在积木内部，对外只吐标准终态信号。
-   - **最后手段 · 真正更新状态机拓扑**：**仅当出现新的跨安全域 / 跨凭据边界 / 跨权责主体人工挂起点 / 不可逆变更阶段**时，才允许增删或重构 SOP 顶层阶段（且同步审视合并冗余旧阶段）。
-2. **三项硬预算**：`bot/` **零业务状态机**（SQLite 仅存 `inbox`、`proposals`、`lessons`）；Issue 顶层互斥状态标签**封顶 5 个**；`sop/*.sop.yml` 严格限定为**非图灵完备有限 DAG**（禁循环跳转、禁任意表达式、禁单报错分支）。详见 [04 · 宪政式持续交付与状态机治理](modules/04-protected-deployment.md)。
+1. **无限工程创造 × 物理隔离**：工程计算池完整开放 `tool-fs`、`tool-fs-search`、`tool-bash`，通过内核/容器隔离切断宿主机、清算库、隐藏真值与生产凭据可达性。
+2. **七类操作族 + 两条正交红线**：一切真实变更经由 `git.propose`、`artifact.publish`、`pointer.switch`、`data.patch`、`infra.apply`、`job.run_bounded`、`external.invoke` 执行，全局叠加**信息流/受众密级控制**与 **$\Delta\text{Authority} > 0$ 独立权力审查**。
+3. **不信任候选者自证**：验证深度 V0–V5 降级必收紧授权，未观测必标未知；核心验证器须通过 `5/5` 变异测试自检，辅以两轮清房盲测、隐藏事故集与反事实边界样本。
+4. **编排与清算物理分离**：清算账本仅维持 `RESERVED → PREPARED → MAY_HAVE_APPLIED → CONFIRMED / PROVEN_NO_EFFECT / PARTIAL → CLOSED_WITH_REMAINDER`；账本故障严格 fail-closed，与目标侧独立**仅缩权**止血解耦。
+5. **安全 × 效率分级治理（T0–T4）**：T0/T1/T2 零人工审批秒级响应；T3-A 以正向准入 + 四重风险预算的常设滚动授权消灭橡胶审批；类型 B 受限探索授权支持安全围栏内自主调优；T3-B/T4 聚焦实质性物理后果审批。
+6. **液态 → 凝胶 → 晶态代谢**：首次一次性脚本默认保持液态并生成精简索引（控制先例复用 Token 开销），严禁直入主干；按长期价值晋级凝胶或结晶为无 LLM 确定性自动化，并严格坚持**成熟度 ⊥ 权限**与 TTL 退化治理。
 
 ---
 
 ## 五、模块架构地图
 
-核心架构向五个独立模块展开，配合首版 MVP 验收切片直接驱动开发：
-
-| 文档 | 模块范围 | 关键设计要点 |
+| 文档 | 覆盖范围 | 核心契约要点 |
 | --- | --- | --- |
-| [01 · GitLab Issue 所见即所得体验](modules/01-gitlab-issue-ux.md) | 人类交互面与状态呈现 | 5 标签封顶状态投影、双栏防幻觉发布确认卡、SOP 变更审查卡（含流程图 Diff 与回放报告）、旧卡/漂移作废与脱敏 |
-| [02 · Bot 入口与零改 DSH 运行时](modules/02-dsh-runtime-and-bot.md) | `bot/` 与 `dsh/ops.patch.yml` | 零业务状态机、评论/流水线/部署事件路由、长周期会话、原生专家子代理团、鉴权规则视图、短期令牌与 Zstd 恢复 |
-| [03 · 交付与进化 MCP 工具集](modules/03-delivery-mcp-tools.md) | 6 个 MCP 工具契约 | `read_issue_context` / `find_lessons` / `propose_release`（事实锚定与爆炸半径扫描）/ `record_lesson` / `propose_sop_change` / `propose_skill_change` |
-| [04 · 宪政式持续交付与状态机治理](modules/04-protected-deployment.md) | `constitution/`、`policy/blocks/`、`sop/` 与 `.gitlab-ci.yml` | L0/L1/L2 宪政分层、SOP-to-CI 动态子流水线、五道防幻觉机械锁、灰度秒级熔断、JumpServer 对账、**状态机防膨胀决策矩阵** |
-| [05 · 双轨自进化与受保护门禁](modules/05-self-evolution-rsi.md) | 知识（`Lesson`/`skills/`）与流程（`sop/`）演进 | 验收与故障复盘、知识契约基线及人审、发 Issue 改 SOP 闭环、宪法图校验与历史回放门禁、SOP Shadow/灰度生效与防膨胀路由纪律 |
-| [MVP · 首版垂直验收切片](MVP.md) | `#320 → #321` 与 SOP 变更切片 | 宪政经验仓最小目录、三阶段落地路线、防幻觉/并行/复用/改流程实装验收清单 |
+| [01 · 单一 GitLab Repo 工作面与调度](modules/01-gitlab-workspace-ux.md) | `gitlab/` 与人类交互面 | 单写者总览 Note、进度节流流式投影、延迟讨论串、4 通知预算、三权批准、短定位码、受众密级、CE/EE 能力基线 |
+| [02 · 极薄入口、双速运行时与隔离 DSH](modules/02-dsh-isolated-runtime.md) | `runtime/` 与 `dsh/` | 原版 DSH 零改动、热通道 A/B 分流、跨平台内核/容器隔离契约、按权限域多 Session、短期令牌与遥测 |
+| [03 · 通用能力 MCP 与七重去相关验证](modules/03-capability-mcp-and-oracles.md) | `verification/` 与通用 MCP | 5 个无业务耦合 MCP 工具、六维差分（V0–V5）、七重去相关预言机、变异自检、三栏确认卡、精简液态先例索引 |
+| [04 · 七类操作族、被动清算与分级授权](modules/04-effect-clearinghouse-and-guards.md) | `effects/`、`clearinghouse/`、`trust/` | 三种执行梯度、7 类操作族、资源契约、被动 ACID 账本与围栏代次、逐项异常回执、T0–T4 / T3-A / 类型 B 授权与仅缩权 P0 |
+| [05 · 液态到晶态可执行自进化代谢](modules/05-liquid-to-crystal-evolution.md) | `solutions/`、`evaluations/`、`knowledge/`、`skills/` | 四类进化资产、液态/凝胶/晶态生命周期、长期价值晋级、成熟度 ⊥ 权限、合并退役与潜规则沉淀 |
+| [MVP · 新架构垂直验收矩阵](MVP.md) | 全系统端到端验收切片 | `#323 → #324` 开放交付、`solutions/release/` 容器发布、T3-A 常设/类型 B 探索授权、真实 GitLab 闭环与故障注入 |

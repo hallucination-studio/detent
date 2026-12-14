@@ -1,0 +1,58 @@
+# 02 · 极薄入口、双速运行时与物理隔离原版 DSH
+
+本模块定义 `runtime/` 的运行时拓扑、双速调度策略与原版 `@deepseek-ai/dsh-sdk-client` 的物理隔离边界。核心目标是**以物理隔离而非阉割工具守住安全**，同时兼顾日常秒级响应与开放工程创造力。
+
+---
+
+## 一、双速运行时架构
+
+所有用户事件与系统回调由轻量化入口统一验权并路由，按任务性质自动分流至两条物理边界清晰的速度通道：
+
+| 通道 | 承载场景 | 目标首响 / 启动 | 运行形态 | 允许能力 |
+| --- | --- | --- | --- | --- |
+| **热通道 A · 极速交互与观测** | 日常答疑、日志/指标诊断、流水线排查、历史经验与先例检索、方案草案 | 首响 ≤ 3–5s | 常驻轻量化 DSH 运行时 + 受控只读观测网关 | 不建分支、不启流水线；只读事实查询受发言人与受众双密级、查询成本与出站白名单限制 |
+| **热通道 B · 物理隔离工程池** | 写临时分析/修复程序、改业务代码、造测试与故障模拟、执行离线验证、Preview、提业务 MR | 首响 ≤ 8s，≤ 15s 分配隔离环境 | 预热干净基础镜像与依赖缓存、按任务重建隔离边界的计算池 | **完整开放 `tool-fs`、`tool-fs-search`、`tool-bash`、`tool-todo` 与原生子代理**；默认零生产凭据、禁连生产网 |
+| **受保护通道（GitLab Runner）** | 独立多维验证、真实资源授权执行、现实对账与签名检查点锚定 | 条件齐备后 ≤ 30–60s 启动 | 受保护默认分支 Runner + OIDC 短期身份 | 独占目标执行通道与清算账本调用权；绝不与不可信候选脚本共享高权执行上下文 |
+
+- **预热复用红线**：热通道 B 仅允许复用干净的基础镜像与只读依赖缓存；**严禁跨任务复用带有历史会话、工作区文件、环境变量或私有数据的运行实例**。
+- **进度流式投影**：热通道 B 在长周期多步探索中持续将结构化阶段事件（读取源码、编写脚本、本地测试、触发独立验证）节流上报至 `gitlab/` 单写者总览 Note。
+
+---
+
+## 二、原版 DSH 零改动与开放工程配置（`dsh/lab.patch.yml`）
+
+继续零源码改动嵌入原版 `@deepseek-ai/dsh-sdk-client`（Node `^24.22.3 || >=26.13.1`），充分发挥其原生持久会话、Zstd 恢复、上下文压缩、子代理委派与只读技能发现：
+
+1. **开放工程工具集**：
+   - 保持 `tool-fs`（`read` / `write` / `edit` / `apply_patch`）、`tool-fs-search`（`glob` / `grep`）、`tool-bash`、`tool-todo` 与原生子代理工具启用；
+   - 继续关闭宿主机无关或旁路套件：`plugin-manager`、`tool-plugin-manager`、`tool-cordis`、`session-telemetry-otel`、`tool-pwsh`、`tool-jobs`、`tool-workflow`、`workflow-ptc`、`ptc-runtime`、`schedule`、`tool-schedule`、`goal` 套件、`tool-web`、`tool-ask-user`、`present`、`office-kit`、`tool-agent-team` 与 `mcp-resources`。
+2. **指令与技能隔离**：
+   - `agent-instructions` 将 `projectRootMarkers` 与 `localInstructionFileCandidates` 置空，仅加载工作区 `cwd/AGENTS.md`（符号链接至发布版精简通用边界契约，反剧本、零单场景提示）；
+   - `skill-filesystem` 仅加载只读发布版 `skills/` 目录，支持热发现。
+3. **模型与推理透传**：
+   - 支持 `deepseek-official` 与 `openai-compatible` 双路由，透传 `BOT_REASONING_EFFORT`、`BOT_MAX_TOKENS`、`BOT_THINKING_FORMAT`、`BOT_MAX_TOKENS_FIELD` 与 `BOT_THINKING_BUDGET_FIELD`。
+
+---
+
+## 三、跨平台物理隔离契约
+
+当开放 `tool-fs` 与 `tool-bash` 后，安全底线不再依赖“不给工具”，而是依赖**操作系统/虚拟化内核级物理隔离**：
+
+| 环境 | 隔离实现驱动 | 强制物理边界 |
+| --- | --- | --- |
+| **Linux 生产 / CI** | Rootless 容器（`--read-only` 根文件系统 + 无特权能力 + 独立网络命名空间）/ gVisor / Kata / Firecracker MicroVM | 仅挂载当前任务 `0700` 可写工作区与只读快照/只读液态先例；零宿主机卷、零清算库挂载、零生产网路由、CPU/内存/磁盘/时长硬配额 |
+| **macOS 本地开发与实测** | 内核 `sandbox-exec` Seatbelt 约束整个 DSH 运行时与全部 `bash` 子进程 | 默认拒绝一切文件读写与跨进程探测；仅放行当前任务工作区/会话/临时目录可写，放行只读快照与只读液态先例，放行最小系统只读路径（`/`、`/dev`、`/bin`、`/usr`、`/System`、`/Library`、`/opt/homebrew`、`/private/etc`、`/private/var/db/timezone`、`/private/var/db/dyld`、`/private/preboot` 及运行依赖）；内核级拒绝读取清算 SQLite、隐藏真值与宿主机其他目录 |
+
+- **白名单 `workerEnv`**：完整替换父进程环境，仅传入运行基础变量、模型网关参数、`BOT_MCP_URL` 与本轮短期 `BOT_TURN_TOKEN`。清算密钥、GitLab 高权令牌、目标管理员凭据绝对禁止进入 Worker 进程环境；启动前核验工作区与会话目录不存在 `.env` 或 `.credentials.yaml`。
+- **同会话串行 + 外层硬超时 + 终态检查**：沿用 DSH 固定内部工作目录路径与 `session.v4.jsonl.zstd` 恢复判据（不以 `session.lock` 判断，不手动删锁）；施加外层硬超时并在 `session.run()` 结束后核验 `finishReason`。
+
+---
+
+## 四、按权限域拆分多 DSH Session 与短期令牌
+
+1. **一单多权限域会话模型**：
+   - 保留单张 Issue 的统一业务视角，但不再把跨越不同数据密级、不同仓库权限域或不同计算环境的任务强行塞入同一个永久 DSH Session；
+   - 普通同权限域思考与复核继续交给 DSH 原生子代理；凡涉及**不同项目读权、不同数据密级或不同计算环境**的工作单元，分配独立 DSH Session 与独立隔离工作区，由 GitLab Job 或热通道计算池承载生命周期。
+   - 任何跨会话返回中心 Issue 的结果必须经信息流密级校验，禁止低权限会话继承高权限历史上下文。
+2. **重要事实脱离 Session 可恢复**：即便清空全部 DSH Session，系统依然能仅凭 GitLab、清算账本、目标系统与签名回执完整还原“已发生什么、已授权什么、哪些未结清、当前能否继续”。
+3. **短期作用域 `BOT_TURN_TOKEN`**：每次唤醒由入口签发短期 HMAC/JWT 令牌，绑定 `{ projectId, issueIid, unitId, trustDomain, speakerId, speakerUsername, audienceLevel, triggerEventId, eventKind, exp }`，经传输层注入 MCP `Authorization` 头；服务端绝不采信模型参数中的身份声明，异常一律 fail-closed。

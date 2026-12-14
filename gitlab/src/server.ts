@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { classificationSchema, digest, ShrinkOnlyKillSwitch, type EffectBatch } from '../../effects/src/index.js';
-import { DshRunner, SessionManager, signTurnToken, type ProgressMilestone, type RuntimeMode,
+import { defaultTurnExp, DshRunner, SessionManager, signTurnToken, type ProgressMilestone, type RuntimeMode,
   type TurnBinding } from '../../runtime/src/index.js';
 import { ApprovalRegistry, parseShortCodeReply, type ApprovalProposal } from './approvals.js';
 import { GitLabClient } from './client.js';
@@ -231,7 +231,7 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     const binding: TurnBinding = {
       ...ctx, unitId, audienceLevel, speakerId: event.speakerId, speakerUsername: event.username,
       trustDomain: 'gitlab-' + digest([projectId, audienceLevel, event.speakerId, unitId]).slice(0, 32),
-      eventKind: event.type, triggerEventId: event.eventId, exp: Math.floor(Date.now() / 1000) + 300,
+      eventKind: event.type, triggerEventId: event.eventId, exp: defaultTurnExp(mode),
     };
     const unit: DeliveryUnitView = { unitId, title: mode === 'lab' ? '工程实验' : '对话',
       classification: audienceLevel, status: 'working', impactSummary: '已受理', updatedAt: now() };

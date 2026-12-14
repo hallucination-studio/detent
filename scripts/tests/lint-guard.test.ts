@@ -168,7 +168,8 @@ it('checks nested runtime code for scenario coupling', () => {
   expect(checkArchitecture(root)).toEqual([runtime + ':1 scenario word']);
 });
 
-it.each(['tool-bash', 'tool-fs', 'tool-fs-search', 'tool-todo', 'tool-subagent'])(
+it.each(['tool-bash', 'tool-fs', 'tool-fs-search', 'time-context', 'tool-todo', 'tool-subagent',
+  'tool-subagent-control', 'tool-subagent-fork'])(
   'keeps %s enabled in the lab', plugin => {
     const file = 'dsh/lab.patch.yml';
     const path = join(root, file);
@@ -182,6 +183,8 @@ it.each(['lab', 'hot-chat'])('locks %s plugin, instruction, skills and MCP bound
   const original = readFileSync(path, 'utf8');
   for (const [before, after, rule] of [
     ['tool-web\n  disabled: true', 'tool-web\n  disabled: false', 'tool-web must be disabled'],
+    ...['deliverable-file-references', 'file-reference-local'].map(id =>
+      [id + '\n  disabled: true', id + '\n  disabled: false', id + ' must be disabled']),
     ['projectRootMarkers: []', 'projectRootMarkers: [".git"]', 'agent-instructions configuration drift'],
     ['["AGENTS.md"]', '["CLAUDE.md"]', 'agent-instructions configuration drift'],
     ['includeDefaultRoots: false', 'includeDefaultRoots: true', 'skill-filesystem configuration drift'],
@@ -203,6 +206,14 @@ it.each(['tool-bash', 'tool-fs', 'tool-fs-search'])('keeps %s out of fast chat',
   const path = join(root, file);
   writeFileSync(path, readFileSync(path, 'utf8').replace(plugin + '\n  disabled: true', plugin + '\n  disabled: false'));
   expect(checkArchitecture(root)).toContain(file + ' ' + plugin + ' must be disabled');
+});
+
+it('pins the exact foreground-only bash configuration in lab', () => {
+  const file = 'dsh/lab.patch.yml';
+  for (const change of ['enableRunInBackground: true', 'other: false', 'enableRunInBackground: false\n    extra: 1']) {
+    writeFileSync(join(root, file), readFileSync(file, 'utf8').replace('enableRunInBackground: false', change));
+    expect(checkArchitecture(root)).toContain(file + ' tool-bash configuration drift');
+  }
 });
 
 it('rejects verbose and scenario-specific engineering contracts', () => {

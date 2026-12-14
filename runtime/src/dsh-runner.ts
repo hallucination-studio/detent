@@ -27,20 +27,56 @@ export function workerEnv(input: {
   return clean;
 }
 
-// Count direct invocations separately from mentions in file writes and descriptions.
-function invokedScripts(raw: string): string[] {
-  let command: unknown;
-  try { command = JSON.parse(raw)?.command; } catch { return []; }
-  if (typeof command !== 'string') return [];
-  const invoked = /(?:^|[;&|\n])\s*(?:(?:[\w./-]+\/)?(?:node|tsx|python[\d.]*|ruby|bash|sh|sqlite3)(?:\s+--?[\w=-]+)*\s+|\.[/])["']?(?:[\w.-]+\/)*([\w.-]+\.(?:[cm]?[jt]s|py|rb|sql|sh))\b/g;
-  return [...command.matchAll(invoked)].map(m => m[1]);
+export class DshIncompleteError extends Error {
+  readonly finishReason: string | null;
+  readonly code?: string;
+  readonly status?: number;
+  readonly requestId?: string;
+  readonly safeDetail?: string;
+
+  constructor(result: RunResult, secrets: readonly (string | undefined)[] = []) {
+    const reason = result.events.findLast(e => e.type === 'turn/end')?.data.reason;
+    const failure = reason?.kind === 'error' ? reason.error : undefined;
+    const sensitive = [...secrets, process.env.DEEPSEEK_API_KEY, process.env.BOT_TURN_TOKEN];
+    function clean(value: string) {
+      for (const secret of sensitive) if (secret) value = value.replaceAll(secret, '[redacted]');
+      return value.replace(/\b(?:Bearer|Basic)\s+[^\s"',]+/gi, '[redacted]')
+        .replace(/\b[\w-]{0,64}(?:token|password|secret|api[_-]?key|authorization|cookie)["']?\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,]+)/gi, '[redacted]')
+        .replace(/\b(?:sk-|glpat-|gh[pousr]_|eyJ)[\w.-]+|https?:\/\/\S+|\b[\w-]{40,}\b/g, '[redacted]')
+        .replace(/[\s\x00-\x1f\x7f]+/g, ' ').trim();
+    }
+    const identifier = (value?: string) => value && /^[\w.-]{1,128}$/.test(value) && clean(value) === value ? value : undefined;
+    const finish = result.finishReason === null ? null : identifier(result.finishReason) ?? 'unknown';
+    const code = identifier(failure?.code);
+    const status = typeof failure?.status === 'number' && Number.isInteger(failure.status) ? failure.status : undefined;
+    const detail = failure?.message ? clean(failure.message).slice(0, 256) : undefined;
+    const facts = [code, status !== undefined && 'HTTP ' + status].filter(Boolean).join(' ');
+    super('DSH_INCOMPLETE: ' + finish + (facts ? ' [' + facts + ']' : '') + (detail ? ' ' + detail : ''));
+    this.name = 'DshIncompleteError';
+    this.finishReason = finish;
+    this.code = code;
+    this.status = status;
+    this.requestId = identifier(failure?.requestId);
+    this.safeDetail = detail;
+  }
+}
+
+export function parseShellToolFailure(output: string): boolean {
+  const lines = output.trimEnd().split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const marker = /^\[(?:exit code: (\d+)|killed by signal: [^\]]+|timed out after \d+ms|stopped: [^\]]+)\]$/.exec(lines[i]);
+    if (!marker) break;
+    if (marker[1] === undefined || Number(marker[1]) !== 0) return true;
+  }
+  return false;
 }
 
 export function extractTelemetry(result: RunResult, elapsedMs: number) {
   let turns = 0, steps = 0, inputTokens = 0, outputTokens = 0, usageEvents = 0;
+  let cacheReadTokens: number | null = null, cacheWriteTokens: number | null = null;
   const toolCalls: Record<string, number> = {};
   const calls = new Map<string, {
-    name: string; step: number; failed?: boolean; referencesPrecedent: boolean; scriptNames: string[];
+    name: string; step: number; failed?: boolean; referencesPrecedent: boolean;
   }>();
   const text: string[] = [];
   for (const event of result.events) {
@@ -49,14 +85,13 @@ export function extractTelemetry(result: RunResult, elapsedMs: number) {
     if (event.type === 'tool/call') {
       const { name, step, callId, arguments: args } = event.data;
       toolCalls[name] = (toolCalls[name] ?? 0) + 1;
-      const scriptNames = name === 'bash' ? invokedScripts(args) : [];
-      calls.set(callId,{ name, step, scriptNames, referencesPrecedent: /precedents[\/\\]/.test(args) });
+      calls.set(callId, { name, step, referencesPrecedent: /precedents[\/\\]/.test(args) });
     }
     if (event.type === 'tool/result') {
       const call = calls.get(event.data.message.toolCallId);
       if (call) {
-        const failedShell = call.name === 'bash' && event.data.message.content.some(b =>
-          b.type === 'text' && /\[(exit code: [1-9]|killed by signal:|timed out after|stopped:)/.test(b.text));
+        const failedShell = call.name === 'bash' && parseShellToolFailure(
+          event.data.message.content.map(b => b.type === 'text' ? b.text : '').join(''));
         call.failed = !!event.data.message.isError || failedShell;
       }
     }
@@ -66,6 +101,8 @@ export function extractTelemetry(result: RunResult, elapsedMs: number) {
         usageEvents++;
         inputTokens += usage.inputTokens;
         outputTokens += usage.outputTokens;
+        if (usage.cacheReadTokens !== undefined) cacheReadTokens = (cacheReadTokens ?? 0) + usage.cacheReadTokens;
+        if (usage.cacheWriteTokens !== undefined) cacheWriteTokens = (cacheWriteTokens ?? 0) + usage.cacheWriteTokens;
       }
       if (message.content.some(b => b.type === 'tool-call')) continue;
       const segment = message.content.map(b => b.type === 'text' ? b.text : '').join('').trim();
@@ -75,6 +112,7 @@ export function extractTelemetry(result: RunResult, elapsedMs: number) {
   return {
     elapsedMs, turns, steps, toolCalls, calls: [...calls.values()], usageEvents,
     inputTokens: usageEvents ? inputTokens : null, outputTokens: usageEvents ? outputTokens : null,
+    cacheReadTokens, cacheWriteTokens,
     finishReason: result.finishReason, finalText: text.join('\n\n') || result.finalResponse,
   };
 }
@@ -94,6 +132,7 @@ export interface DshRunInput {
   readonlyPaths?: string[];
   timeoutMs?: number;
   onProgress?: (milestone: ProgressMilestone) => void;
+  onResult?: (result: RunResult) => void;
 }
 
 export class DshRunner {
@@ -105,6 +144,7 @@ export class DshRunner {
   async #run(input: DshRunInput, mode: RuntimeMode) {
     const { endpoint } = input;
     if (endpoint.mode !== mode) throw Error('TURN_MODE_MISMATCH');
+    if (endpoint.binding.exp * 1000 <= Date.now()) throw Error('EXPIRED_TURN_TOKEN');
     return this.sessions.runExclusive(endpoint.binding, mode, paths => this.#launch(input, paths));
   }
 
@@ -127,7 +167,7 @@ export class DshRunner {
     const reasoningEffort = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
       .optional().parse(env.BOT_REASONING_EFFORT) as DeepSeekHarnessOptions['reasoningEffort'];
     const maxTokens = env.BOT_MAX_TOKENS ? z.int().positive().parse(Number(env.BOT_MAX_TOKENS)) : undefined;
-    const timeoutMs = z.int().positive().max(2_147_483_647).parse(input.timeoutMs ?? (mode === 'lab' ? 1_800_000 : 60_000));
+    const requestedMs = z.int().positive().max(2_147_483_647).parse(input.timeoutMs ?? (mode === 'lab' ? 1_800_000 : 60_000));
     const start = Date.now();
     let step = 0, last = 0;
     const toolSummary: Record<string, number> = {};
@@ -145,6 +185,11 @@ export class DshRunner {
     }) : undefined;
     let timer: NodeJS.Timeout | undefined;
     try {
+      const now = Date.now();
+      const remaining = endpoint.binding.exp * 1000 - now;
+      if (remaining <= 0) throw Error('EXPIRED_TURN_TOKEN');
+      const timeoutMs = Math.min(requestedMs - (now - start), remaining > 4_000 ? remaining - 2_000 : remaining);
+      if (timeoutMs <= 0) throw Error('DSH_TIMEOUT');
       await using harness = new DeepSeekHarness({
         profile: 'sdk', cwd: workspace, processCwd: workspace, dshHome: sessionHome, dshBin: launch?.dshBin,
         patches: [...patches, ...launch?.extraPatches ?? []], env: { ...env, ...launch?.envOverrides },
@@ -153,7 +198,7 @@ export class DshRunner {
         shutdownTimeoutMs: 500, disposeEofGraceMs: 500, disposeGraceMs: 1_000,
       });
       const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(Error('DSH_TIMEOUT')), Math.max(1, timeoutMs - (Date.now() - start)));
+        timer = setTimeout(() => reject(Error('DSH_TIMEOUT')), now + timeoutMs - Date.now());
       });
       async function run() {
         const session = hasPersistedSession(sessionHome, sessionId)
@@ -172,7 +217,8 @@ export class DshRunner {
         });
       }
       const result = await Promise.race([run(), deadline]);
-      if (result.finishReason !== 'completed') throw Error('DSH_INCOMPLETE: ' + result.finishReason);
+      input.onResult?.(result);
+      if (result.finishReason !== 'completed') throw new DshIncompleteError(result, [env.DEEPSEEK_API_KEY, endpoint.token]);
       emit('completed');
       return extractTelemetry(result, Date.now() - start);
     } finally {

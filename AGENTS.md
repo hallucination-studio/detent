@@ -22,3 +22,10 @@
 5. **去相关独立验证与分级授权（T0–T4）**：绝不信任候选者自证。验证平面实施六维差分（V0–V5 降级阶梯，降级同步收紧授权，未观测必标未知）与七重去相关预言机（多粒度守恒、两轮清房盲测、隐藏 Holdout 事故集、验证器 `5/5` 变异自检、反事实极端样本首屏、负向未受影响实证、三类目的微切片）。授权支持单次精确授权（类型 A）、受限探索授权（类型 B）与正向准入的 T3-A 常设滚动授权预算。
 6. **液态 → 凝胶 → 晶态自进化代谢**：首次任务脚本默认保持液态（仅存任务分支/隔离归档，配精简结构化索引控制先例读取 Token，绝不直入主干）；满足长期价值评估与维护责任后经 MR 晋级为凝胶（`solutions/` + `evaluations/`），高频稳定任务结晶为无模型确定性 CI 自动化（如容器渐进发布作为 `solutions/release/` 晶态特化方案运行）。**成熟度 ⊥ 权限**，合并入仓绝不自动赋予生产执行权；TTL 到期或契约漂移时先撤销自动推荐资格并保留审计证据。
 7. **服务端身份强绑定、反剧本与活文档**：MCP 服务端仅信任入口签发的短期 `BOT_TURN_TOKEN`，异常一律 fail-closed；MCP 仅暴露通用无业务耦合原语，禁止在 Prompt、Skill 或工具描述中编写步骤化剧本；文档仅正向描述当前架构契约与不变量，架构或接口变更在同一提交同步对应文档与本文件。
+
+## 运行与验收契约
+
+- 原版 DSH `0.2.3-alpha.4` 的两套配置均禁用桌面提示插件 `deliverable-file-references` 和 `file-reference-local`，保留时间上下文、待办和原生子代理。工程池 `lab-bash` 仅前台执行（`enableRunInBackground: false`），默认 30 秒，显式 `timeoutMs` 上限 600 秒。
+- `hot-chat` 的令牌有效期为 120 秒，仅注册 `read_task_context`。`lab` 的令牌有效期为 1800 秒。运行期限受令牌到期时间约束，余量充足时预留关闭时间。
+- `verify_effect` 仅接受 `candidate_file_path`、`batch` 二者之一。`reconcile_and_read_receipt` 对整个资源域对账，执行前返回资源视图，执行后以 `receiptScope: 'grant'` 和 `change_digest` 标定当前授权。异常仅投影审计白名单，以 `targetRef` 和 `attemptId` 关联，遵守 `referencePolicy: 'OPAQUE_AUDIT_ONLY'`。
+- 临时入口脚本与复现实证须脱敏归档。`archive_liquid_artifact` 要求本次授权回执已结清，未结清返回 `SETTLED_RECEIPT_REQUIRED`。[开放交付基准](scripts/run-live-open-delivery.ts) 由 `npm run bench:live` 启动，脚本调用观测仅用于诊断，宿主补存不计入代理归档。

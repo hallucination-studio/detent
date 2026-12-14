@@ -26,7 +26,7 @@ export type EffectEnvelope = z.infer<typeof envelopeSchema>;
 export type EffectFamily = EffectEnvelope['family'];
 export const batchSchema = z.strictObject({
   issueRef: id, resourceScope: id, items: z.array(envelopeSchema).min(1).max(5000),
-  selfReportedTestsPassed: z.boolean().optional(),
+  selfReportedTestsPassed: z.boolean().optional().describe('Optional batch metadata only. Ignored as verification evidence. Omit.'),
 });
 export type EffectBatch = z.infer<typeof batchSchema>;
 

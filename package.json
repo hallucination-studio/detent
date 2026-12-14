@@ -7,6 +7,7 @@
   },
   "scripts": {
     "start:detent": "node --env-file-if-exists=.env --import tsx gitlab/src/server.ts",
+    "bench:live": "node --env-file-if-exists=.env --import tsx scripts/run-live-open-delivery.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "test": "vitest run",
@@ -27,6 +28,7 @@
     "oxc-parser": "0.160.0",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
+    "unbash": "6.0.5",
     "vitest": "5.1.2"
   }
 }

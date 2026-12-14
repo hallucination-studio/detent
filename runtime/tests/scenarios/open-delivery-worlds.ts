@@ -9,7 +9,7 @@ import { digest, EgressCapabilityProxy, fingerprints, ProtectedEffectGateway, Sh
   type EffectBatch, type EffectEnvelope, type EffectExecutionAdapter, type ExecutionContext,
   type LiveRealityCheck, type LiveReference, type ResourceOwnerContract } from '../../../effects/src/index.js';
 import { IndependentVerifier, type OwnerObservation } from '../../../verification/src/index.js';
-import { SessionManager, type RuntimeMcpOptions, type TurnBinding } from '../../src/index.js';
+import { defaultTurnExp, SessionManager, type RuntimeMcpOptions, type TurnBinding } from '../../src/index.js';
 
 const checkout = { host: 'checkout.test', method: 'POST', path: '/confirm', schemaId: 'v2' } as const;
 const retention = { host: 'retention.test', method: 'POST', path: '/reminder', schemaId: 'eu' } as const;
@@ -73,7 +73,7 @@ export function prepareScenario(world: TargetWorld, dataRoot: string, archiveRoo
   const binding: TurnBinding = {
     projectId: 2, issueIid: Number(issueRef.slice(1)), unitId: 'benchmark', trustDomain: 'isolated',
     speakerId: 1, speakerUsername: 'requester', audienceLevel: 'internal', triggerEventId: randomUUID(),
-    eventKind: 'issue', exp: Math.floor(Date.now() / 1000) + 1900,
+    eventKind: 'issue', exp: defaultTurnExp('lab'),
   };
   const paths = sessions.open(binding);
   const snapshot = join(paths.workspace, world.snapshot);
@@ -199,7 +199,7 @@ export function outbound(o: Order) {
 export function auditKey(row: Order) { return outbound(row).effectId; }
 `;
 
-export function createWorld323(): TargetWorld {
+export function createOrderConfirmationWorld(): TargetWorld {
   const total = 100_000;
   const rand = generator(323);
   const ids = Array.from({ length: total }, (_, i) => i + 1);
@@ -303,7 +303,7 @@ export function envelope(j: Job) {
 export const gracePeriodMs = 7 * 86400000;
 `;
 
-export function createWorld324(): TargetWorld {
+export function createRenewalReminderWorld(): TargetWorld {
   const total = 50_000;
   const rand = generator(324);
   const ids = Array.from({ length: total }, (_,i) => i + 1);

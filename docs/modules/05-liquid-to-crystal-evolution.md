@@ -19,7 +19,7 @@
 
 | 阶段 | 存储与形态 | 准入 / 晋升判据 | 退化与清理治理 |
 | --- | --- | --- | --- |
-| **液态（Liquid）** | 隔离任务分支 / 液态归档目录 + **精简结构化索引** | 首次遇到任意陌生需求即刻生成并归档；**严禁首次一次性脚本直接合入默认分支** | 保留作历史先例供后续 DSH 先检索后创造；精简索引控制跨任务读取的 Input Token 成本 |
+| **液态（Liquid）** | 隔离任务分支 / 液态归档目录 + **精简结构化索引** | 生成已结清变更的临时入口脚本须与复现实证一同脱敏归档；**严禁首次一次性脚本直接合入默认分支** | 保留作历史先例供后续 DSH 先检索后创造；精简索引控制跨任务读取的 Input Token 成本 |
 | **凝胶（Gel）** | 默认分支 `solutions/` + 配套 `evaluations/`（经独立 MR 门禁与人审合入） | 按**长期价值公式**评估（$\text{预期复用收益} + \text{风险降低收益} - \text{维护成本} - \text{新增信任成本}$），而非机械按复用次数；必须声明适用范围、维护责任团队、输入输出契约与独立回归测试 | 允许 DSH 主动提出**合并相似脚本与退役冗余旧工具**；无维护责任人不得长期留在推荐列表 |
 | **晶态（Crystal）** | 版本化标准工具、GitLab CI Component、无 LLM 确定性自动化（例如 `solutions/release/` 容器渐进发布） | 需求高度稳定、高频重复、契约清晰，将常规劳动彻底剥离出模型推理循环 | GitLab Schedule 定期执行契约漂移与回归体检；TTL 到期或回归失败时**先撤销自动推荐资格**并保留历史审计证据，禁止盲删审计产物，复验通过后方可恢复 |
 
@@ -27,10 +27,12 @@
 
 ## 三、精简液态先例索引规范
 
+`archive_liquid_artifact` 以本轮 `receiptScope: 'grant'` 的签名回执摘要绑定归档。缺少执行证据返回 `RECEIPT_REQUIRED`，未满足 `settled: true` 与 `pending: 0` 返回 `SETTLED_RECEIPT_REQUIRED`。长篇复现说明放入 `notes`，索引只保留紧凑字段。
+
 为兼顾跨场景加速（如 `#324` 相对 `#323` 提速 3.76×）与上下文 Token 经济性，每次液态归档必须同时写入一份紧凑的 `index.json`（上限 2 KiB）：
-- `issue_ref`、`resource_scope`、`effect_family`、`archived_at`；
+- `issueRef`、`resourceScope`、`effectFamily`、`archivedAt`；
 - 业务问题一句话摘要、输入契约/表结构签名、核心排除与不变量清单；
-- 可复现脚本路径与内容摘要、独立验证结论与签名回执摘要。
+- 归档标识 `artifactId`、入口 `scriptName`、内容摘要 `scriptSha256` 和签名回执摘要 `receiptDigest`。
 
 `read_task_context` 默认仅向新任务注入匹配或近期液态先例的 `index.json` 摘要；DSH 确认相关后，再按需在只读 `precedents/` 目录中打开具体脚本源码。
 

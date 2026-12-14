@@ -21,10 +21,12 @@
 
 ## 二、原版 DSH 零改动与开放工程配置（`dsh/lab.patch.yml`）
 
-继续零源码改动嵌入原版 `@deepseek-ai/dsh-sdk-client`（Node `^24.22.3 || >=26.13.1`），充分发挥其原生持久会话、Zstd 恢复、上下文压缩、子代理委派与只读技能发现：
+继续零源码改动嵌入原版 `@deepseek-ai/dsh-sdk-client@0.2.3-alpha.4`（Node `^24.22.3 || >=26.13.1`），充分发挥其原生持久会话、Zstd 恢复、上下文压缩、子代理委派与只读技能发现：
 
 1. **开放工程工具集**：
    - 保持 `tool-fs`（`read` / `write` / `edit` / `apply_patch`）、`tool-fs-search`（`glob` / `grep`）、`tool-bash`、`tool-todo` 与原生子代理工具启用；
+   - macOS 和 Linux 启动器均注入 `lab-bash`，默认 `timeoutMs: 30000`，显式超时上限 `maxTimeoutMs: 600000`（600 秒）。`tool-bash` 只在前台执行（`enableRunInBackground: false`）。
+   - 两套配置均保留 `time-context`、`tool-todo`、`tool-subagent`、`tool-subagent-control` 和 `tool-subagent-fork`，禁用桌面交付与本地文件引用提示插件 `deliverable-file-references`、`file-reference-local`。
    - 继续关闭宿主机无关或旁路套件：`plugin-manager`、`tool-plugin-manager`、`tool-cordis`、`session-telemetry-otel`、`tool-pwsh`、`tool-jobs`、`tool-workflow`、`workflow-ptc`、`ptc-runtime`、`schedule`、`tool-schedule`、`goal` 套件、`tool-web`、`tool-ask-user`、`present`、`office-kit`、`tool-agent-team` 与 `mcp-resources`。
 2. **指令与技能隔离**：
    - `agent-instructions` 将 `projectRootMarkers` 与 `localInstructionFileCandidates` 置空，仅加载工作区 `cwd/AGENTS.md`（符号链接至发布版精简通用边界契约，反剧本、零单场景提示）；
@@ -55,4 +57,6 @@
    - 普通同权限域思考与复核继续交给 DSH 原生子代理；凡涉及**不同项目读权、不同数据密级或不同计算环境**的工作单元，分配独立 DSH Session 与独立隔离工作区，由 GitLab Job 或热通道计算池承载生命周期。
    - 任何跨会话返回中心 Issue 的结果必须经信息流密级校验，禁止低权限会话继承高权限历史上下文。
 2. **重要事实脱离 Session 可恢复**：即便清空全部 DSH Session，系统依然能仅凭 GitLab、清算账本、目标系统与签名回执完整还原“已发生什么、已授权什么、哪些未结清、当前能否继续”。
-3. **短期作用域 `BOT_TURN_TOKEN`**：每次唤醒由入口签发短期 HMAC/JWT 令牌，绑定 `{ projectId, issueIid, unitId, trustDomain, speakerId, speakerUsername, audienceLevel, triggerEventId, eventKind, exp }`，经传输层注入 MCP `Authorization` 头；服务端绝不采信模型参数中的身份声明，异常一律 fail-closed。
+3. **短期作用域 `BOT_TURN_TOKEN`**：每次唤醒由入口签发短期 HMAC 令牌，绑定 `{ projectId, issueIid, unitId, trustDomain, speakerId, speakerUsername, audienceLevel, triggerEventId, eventKind, exp }`，经传输层注入 MCP `Authorization` 头；服务端绝不采信模型参数中的身份声明，异常一律 fail-closed。
+   - `hot-chat` 有效期 120 秒，仅注册 `read_task_context`。`lab` 有效期 1800 秒，提供[五个通用 MCP 工具](03-capability-mcp-and-oracles.md)。运行时按令牌剩余时间收紧执行期限，余量充足时预留 2 秒关闭时间。过期立即拒绝并返回 `EXPIRED_TURN_TOKEN`。
+   - 运行遥测将未缓存输入、缓存读写与输出分别计数。未完成轮次从末次 `turn/end` 提取脱敏诊断。[开放交付基准](../../scripts/run-live-open-delivery.ts) 在执行结束后离线分析根会话与子代理事件，分别统计模型重试、失败等待、工具累计时长与并发跨度。

@@ -41,6 +41,7 @@ export function launcher(label: string, shellPlugin: string,
     writeFileSync(patch, [
       '- id: bash-sandbox', '  disabled: true', '- insert:', '    - id: lab-bash',
       '      name: ' + JSON.stringify(shellPlugin),
+      '      config:', '        timeoutMs: 30000', '        maxTimeoutMs: 600000',
     ].join('\n'), { mode: 0o400 });
     const dshBin = join(dir, 'launch.mjs');
     const cmd = command(patch);

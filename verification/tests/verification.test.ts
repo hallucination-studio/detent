@@ -3,7 +3,7 @@ import { EffectClearinghouse } from '../../clearinghouse/src/index.js';
 import { digest, fingerprints, ProtectedEffectGateway, type EffectBatch } from '../../effects/src/index.js';
 import { fixture, item, population, resourceScope } from '../../effects/tests/fixtures.js';
 import { auditAgainstFrozenSpec, compareSixDimensions, DigitalTwinSinkhole, dimensions, freezeBlindExpectation,
-  IndependentVerifier, maxAutomaticTierForDepth, planMicroCanarySlices, renderApprovalCard, renderReceiptCard,
+  IndependentVerifier, maxAutomaticTierForDepth, planMicroCanarySlices, projectReceiptException, renderApprovalCard, renderReceiptCard,
   type VerificationDepth } from '../src/index.js';
 
 let active: ReturnType<typeof fixture>;
@@ -15,6 +15,39 @@ afterEach(() => {
   vi.restoreAllMocks();
   active?.dispose();
   active = undefined!;
+});
+
+it('projects a fixed audit whitelist even when additional identity fields appear', async () => {
+  const f = setup(6, 3, 100);
+  f.drift.set('effect-0', { status: 'PREFERENCE_CHANGED' });
+  const receipt = await f.execute();
+  const entry = { ...receipt.exceptions[0], targetId: 'private-target', recipientId: 'private-recipient',
+    effectRef: 'unkeyed', other: 'private-extra' };
+  const { seq, targetRef, attemptId, kind, reasonCode, detail, signature } = entry;
+  const view = projectReceiptException(entry);
+  expect(view).toEqual({ seq, targetRef, attemptId, kind, reasonCode, detail, signature });
+  const card = renderReceiptCard({ ...receipt, exceptions: [entry] });
+  expect(card).toContain('| 脱敏对象 | 尝试 | 结果 | 原因码 | 说明 |');
+  expect(card).toContain('脱敏引用仅用于审计定位和对账关联，不提供原始身份反查；原始身份由获授权的资源所有者查询。');
+  for (const field of [targetRef, attemptId, kind, reasonCode, detail, signature]) expect(card).toContain(field);
+  for (const key of ['effectRef', 'effectId', 'targetId', 'recipientId', '作用引用', entry.effectId, entry.targetId,
+    entry.recipientId, entry.effectRef, entry.other, digest(entry.effectId).slice(0, 16)])
+    expect(card + JSON.stringify(view)).not.toContain(key);
+});
+
+it('reconciles all pending attempts even when the requested view is another grant', async () => {
+  const f = setup(6, 3, 100);
+  const first = f.approve();
+  const other = f.approve();
+  f.lose.add('effect-0');
+  expect((await f.execute(first)).pending).toBe(1);
+  expect(await f.gateway.reconcileScope(resourceScope, other)).toMatchObject({
+    settled: true, pending: 0, confirmed: 0, exceptions: [],
+  });
+  expect(f.ledger.listPendingAttempts(resourceScope)).toHaveLength(0);
+  expect(f.ledger.buildAggregateReceipt(resourceScope, first)).toMatchObject({
+    settled: true, confirmed: 6, exceptions: [{ kind: 'UNCERTAIN' }, { kind: 'RECONCILED_CONFIRMED' }],
+  });
 });
 
 describe('seven end-to-end fault injections', () => {

@@ -6,15 +6,17 @@
 
 ## 一、五个通用无业务耦合 MCP 工具
 
-所有工具挂载在同一 Streamable HTTP MCP 端点，强制前置验签 `BOT_TURN_TOKEN` 并校验工作区路径安全（拒绝符号链接逃逸、硬链接、越界目录与超大文件）：
+`hot-chat` 仅注册 `read_task_context`。`lab` 注册下列五个工具。两种模式使用同一 Streamable HTTP MCP 端点，强制前置验签 `BOT_TURN_TOKEN` 并校验工作区路径安全（拒绝符号链接逃逸、硬链接、越界目录与超大文件）：
 
 | 工具名 | 职责契约 | 关键安全与效率约束 |
 | --- | --- | --- |
 | **`read_task_context`** | 返回本单意图、资源域、隔离工作区路径、获准的业务约束与**精简液态先例索引** | 按发言人与 Issue 受众双密级裁剪；先例默认只返回精简结构化索引（意图、表/契约签名、核心不变量、脚本入口与实证摘要），按需由 DSH 自行读取完整文件，防止上下文 Token 膨胀 |
-| **`verify_effect`** | 接收候选 `Change`（支持直接指向工作区内生成的 JSON 候选文件）并驱动独立验证平面执行多维差分、资源契约校验与变异自检 | 返回结构化违规分类计数、三栏确认卡 Markdown、短定位码、`change_digest` 与 `authorized_targets_digest`；**严禁在报错中泄露隐藏 Holdout 真值 ID 列表** |
+| **`verify_effect`** | 只接受工作区 JSON 文件路径 `candidate_file_path` 或内联 `batch` 之一并驱动独立验证平面执行多维差分、资源契约校验与变异自检 | 批次元数据 `selfReportedTestsPassed` 不计作证据。返回结构化违规分类计数、三栏确认卡 Markdown、短定位码、`change_digest` 与 `authorized_targets_digest`；**严禁在报错中泄露隐藏 Holdout 真值 ID 列表** |
 | **`request_grant_and_execute`** | 针对已通过验证的精确 `change_digest`（或已批准的常设/探索授权），在满足批准条件后驱动受保护执行与清算 | 核验批准者身份、权限、独立性与有效期；执行遇 `MAY_HAVE_APPLIED` 或现实漂移跳过时诚实返回未结清计数与**逐项脱敏异常定位**，绝不伪造成功 |
-| **`reconcile_and_read_receipt`** | 针对指定 `resourceScope` 触发目标侧独立现实对账，返回已结清的签名回执汇总、逐项对账明细与 Checkpoint 摘要 | 明确返回最终已验证结清状态（`settled: true`, `pending: 0`），避免 Agent 结清后重复发起无意义预检 |
-| **`archive_liquid_artifact`** | 将本次临时脚本、精简差异与实证摘要归档至隔离液态目录，并自动生成精简索引头供后续任务检索 | 出站脱敏并拒绝包含密钥/令牌的产物；**绝不直接修改默认分支或 `solutions/`** |
+| **`reconcile_and_read_receipt`** | 对资源域内全部待定尝试作目标侧独立对账。无本轮执行证据时返回 `receiptScope: 'resource'` | 有本轮执行证据时返回 `receiptScope: 'grant'` 与匹配的 `change_digest`，结清须同时满足 `settled: true`、`pending: 0` |
+| **`archive_liquid_artifact`** | 将本次临时脚本、精简差异与实证摘要归档至隔离液态目录，并自动生成精简索引头供后续任务检索 | 无本次执行回执返回 `RECEIPT_REQUIRED`，尚未结清返回 `SETTLED_RECEIPT_REQUIRED`。归档绑定当前授权回执摘要，拒绝含凭据的产物。**绝不直接修改默认分支或 `solutions/`** |
+
+候选输入互斥错误返回 `SPECIFY_ONE_CANDIDATE`。文件 JSON 解析失败返回 `INVALID_CANDIDATE_JSON`，批次结构无效返回 `INVALID_BATCH`。执行和对账只返回[逐项异常白名单](04-effect-clearinghouse-and-guards.md)，`referencePolicy: 'OPAQUE_AUDIT_ONLY'` 限定 `targetRef` 与 `attemptId` 的用途。
 
 ---
 

@@ -17,6 +17,7 @@ const scenario = /\b(?:orders?|notifications?|memberships?|emails?|unsubscribe|r
 const disabled = ['plugin-manager', 'tool-plugin-manager', 'tool-cordis', 'session-telemetry-otel',
   'tool-pwsh', 'tool-jobs', 'tool-workflow', 'workflow-ptc', 'ptc-runtime', 'schedule', 'tool-schedule',
   'goal', 'goal-round-driver', 'command-goal', 'tool-goal', 'tool-web', 'tool-ask-user', 'present',
+  'deliverable-file-references', 'file-reference-local',
   'action-cards', 'creation-recommendations', 'plugin-recommendations', 'office-kit', 'tool-document',
   'skill-office', 'workspace-dependencies', 'tool-agent-team', 'agent-team', 'mcp-resources'];
 const engineering = ['tool-fs', 'tool-fs-search', 'tool-bash'];
@@ -36,9 +37,11 @@ function inspectProfile(file: string, source: string) {
     const hot = file.endsWith('hot-chat.patch.yml');
     for (const name of [...disabled, ...hot ? engineering : []])
       if (rules.get(name)?.disabled !== true) fail(name + ' must be disabled');
-    for (const name of ['tool-todo', 'tool-subagent', 'tool-subagent-control', 'tool-subagent-fork',
+    for (const name of ['time-context', 'tool-todo', 'tool-subagent', 'tool-subagent-control', 'tool-subagent-fork',
       'agent-instructions', 'skill-filesystem', 'mcp-manager', ...hot ? [] : engineering])
       if (rules.get(name)?.disabled) fail(name + ' must stay enabled');
+    if (!hot && !isDeepStrictEqual(rules.get('tool-bash')?.config, { enableRunInBackground: false }))
+      fail('tool-bash configuration drift');
     const configs = {
       'agent-instructions': { maxBytes: 65536, projectRootMarkers: [], instructionFileCandidates: ['AGENTS.md'],
         localInstructionFileCandidates: [] },

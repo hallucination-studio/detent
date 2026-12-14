@@ -1,5 +1,4 @@
-import type { AggregateReceipt } from '../../clearinghouse/src/index.js';
-import { digest } from '../../effects/src/families/fingerprints.js';
+import type { AggregateReceipt, ItemException as ItemExceptionRecord } from '../../clearinghouse/src/index.js';
 import type { VerificationReport } from './oracles.js';
 
 const cell = (value: string) => value.replace(/&/g, '&amp;').replace(/</g, '&lt;')
@@ -23,14 +22,22 @@ export function renderApprovalCard(report: VerificationReport) {
   ].join('\n');
 }
 
+export function projectReceiptException(exception: ItemExceptionRecord) {
+  const { seq, targetRef, attemptId, kind, reasonCode, detail, signature } = exception;
+  return { seq, targetRef, attemptId, kind, reasonCode, detail, signature };
+}
+
 export function renderReceiptCard(receipt: AggregateReceipt) {
+  const exceptions = receipt.exceptions.map(projectReceiptException);
   return [
     '### ' + (receipt.settled ? '已结清' : '待对账'),
     `预期 ${receipt.expected}，已确认 ${receipt.confirmed}，未结清 ${receipt.pending}。`,
-    '', '| 脱敏对象 | 尝试 | 作用引用 | 结果 | 原因码 | 说明 |', '|---|---|---|---|---|---|',
-    ...receipt.exceptions.map(e => '| ' + [e.targetRef, e.attemptId, digest(e.effectId).slice(0,16),
-      e.kind, e.reasonCode, e.detail].map(cell).join(' | ') + ' |'),
+    '脱敏引用仅用于审计定位和对账关联，不提供原始身份反查；原始身份由获授权的资源所有者查询。',
+    '', '| 脱敏对象 | 尝试 | 结果 | 原因码 | 说明 |', '|---|---|---|---|---|',
+    ...exceptions.map(e =>
+      '| ' + [e.targetRef, e.attemptId, e.kind, e.reasonCode, e.detail].map(cell).join(' | ') + ' |'),
     '', '<details><summary>签名及检查点</summary>', '',
+    ...exceptions.map(e => '异常签名 ' + e.seq + ' · ' + cell(e.attemptId) + ' · ' + cell(e.signature)),
     '回执摘要 ' + receipt.signedReceipts.digest, '', '汇总签名 ' + receipt.signature,
     '', '检查点 ' + receipt.checkpointDigest, '', '检查点签名 ' + receipt.checkpointSignature, '', '</details>',
   ].join('\n');

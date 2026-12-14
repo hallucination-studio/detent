@@ -449,6 +449,19 @@ const note = (body: string, speaker = 7) => ({
   object_attributes: { noteable_type: 'Issue', note: body, action: 'create' },
 });
 
+it.each([['hot-chat', 120], ['lab', 1800]] as const)('issues %s tokens with a %i second TTL', async (mode, ttl) => {
+  const now = Date.parse('2026-12-14T09:30:00.927Z');
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(now);
+  const { server, webhook, onTurn } = control({ selectMode: () => mode });
+  await webhook(note('probe'), 'ttl-' + mode);
+  await server.drain();
+  const { token, binding } = onTurn.mock.calls[0][0];
+  expect(binding.exp).toBe(Math.floor(now / 1000) + ttl);
+  expect(verifyTurnToken(token, 'turn', binding.exp * 1000 - 1)).toEqual(binding);
+  expect(() => verifyTurnToken(token, 'turn', binding.exp * 1000)).toThrow('EXPIRED_TURN_TOKEN');
+});
+
 it('checks tokens and live permissions, ignores echoes and empty issues, coalesces adjacent plain comments', async () => {
   const { server, webhook, api, onTurn, onError } = control({ selectMode: c => c.speakerId === 7 ? 'lab' : 'hot-chat' });
   const health = await server.handle(new Request('http://detent/healthz'));

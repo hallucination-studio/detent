@@ -42,6 +42,10 @@
   disabled: true
 - id: tool-ask-user
   disabled: true
+- id: deliverable-file-references
+  disabled: true
+- id: file-reference-local
+  disabled: true
 - id: present
   disabled: true
 - id: action-cards

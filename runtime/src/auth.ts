@@ -2,6 +2,12 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { classificationSchema } from '../../effects/src/index.js';
 
+export const TURN_TTL_SECONDS = { 'hot-chat': 120, lab: 1800 } as const;
+
+export function defaultTurnExp(mode: 'hot-chat' | 'lab', nowMs = Date.now()): number {
+  return Math.floor(nowMs / 1000) + TURN_TTL_SECONDS[mode];
+}
+
 const id = z.string().trim().min(1).max(256);
 export const TurnBinding = z.strictObject({
   projectId: z.int().positive(), issueIid: z.int().positive(), unitId: id, trustDomain: id,

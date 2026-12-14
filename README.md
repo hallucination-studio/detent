@@ -23,11 +23,13 @@ npm run check
 npm run build
 ```
 
-`check` runs TypeScript, Knip, architecture guards and Vitest. The offline DSH tests need loopback sockets. The macOS lab uses `sandbox-exec`. Linux labs require a provisioned isolation driver and image. The separate live [#323 → #324 experiment](scripts/run-live-323-324.ts) uses real model access and an isolated workspace.
+`check` runs TypeScript, Knip, architecture guards and Vitest. The offline DSH tests need loopback sockets. The macOS lab uses `sandbox-exec`. Linux labs require a provisioned isolation driver and image. The separate live [#323 → #324 experiment](scripts/run-live-open-delivery.ts) uses real model access and an isolated workspace.
 
 ```sh
-node --env-file=.env --import tsx scripts/run-live-323-324.ts
+npm run bench:live
 ```
+
+The benchmark runs both scenarios by default. Set `DETENT_LIVE_ONLY` to `323` or `324` for a single scenario. Standalone `324` leaves reuse unevaluated. The report and detailed trace are separate files outside Git, written with mode `0600`. The trace contains scrubbed session details, including reasoning. See [.env.example](.env.example) for paths and optional host recovery. Only a verified, settled change with a valid agent archive earns archival credit.
 
 ## Control plane
 

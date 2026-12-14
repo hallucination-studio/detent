@@ -8,10 +8,10 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
 import type { AggregateReceipt, EffectClearinghouse } from '../../clearinghouse/src/index.js';
-import { batchSchema, deriveExplorationGrant, digest, enforceInfoFlow, evaluateStandingAdmission,
+import { batchSchema, deriveExplorationGrant, enforceInfoFlow, evaluateStandingAdmission,
   validateExactApproval, validateFamily, type EffectBatch, type ExactApproval, type GatewayOptions,
   type ProtectedEffectGateway, type ResourceOwnerContract } from '../../effects/src/index.js';
-import { renderReceiptCard, type IndependentVerifier } from '../../verification/src/index.js';
+import { projectReceiptException, renderReceiptCard, type IndependentVerifier } from '../../verification/src/index.js';
 import { signTurnToken, TurnBinding, verifyTurnToken, type TurnSecret } from './auth.js';
 import { archiveLiquidArtifact, listLiquidPrecedentIndexes, materializePrecedentDir,
   releasePrecedents } from './liquid-archive.js';
@@ -19,19 +19,27 @@ import { workspaceFile } from './paths.js';
 import type { RuntimeMode, SessionManager } from './sessions.js';
 
 const path = z.string().min(1).max(2048);
+// Advertise the full inline schema, but validate both sources in preview so SDK errors cannot echo batch fields.
+const { $schema: _dialect, ...inlineBatch } = z.toJSONSchema(batchSchema, { io: 'input', target: 'draft-7' });
 const verify = z.strictObject({
-  candidate_file_path: path.optional().describe('Workspace JSON file containing an EffectBatch with issueRef, resourceScope and items.'),
-  batch: batchSchema.optional(),
-});
+  candidate_file_path: path.optional().describe('Workspace path to one EffectBatch JSON file. When supplied, this is the only argument.'),
+  batch: z.unknown().optional().meta(inlineBatch)
+    .describe('One inline EffectBatch. Mutually exclusive with candidate_file_path.'),
+}).meta({ minProperties: 1, maxProperties: 1 });
 const execute = z.strictObject({
-  change_digest: z.string().regex(/^[a-f0-9]{64}$/), rationale: z.string().trim().min(1).max(4096),
+  change_digest: z.string().regex(/^[a-f0-9]{64}$/),
+  rationale: z.string().trim().min(1).max(4096).describe('Why this frozen change is justified, including bounded loss and residual uncertainty.'),
   authorization_mode: z.enum(['T3-B', 'T3-A', 'B']).default('T3-B'),
-  standing_rule_id: z.string().min(1).optional(), exploration_grant_id: z.string().min(1).optional(),
+  standing_rule_id: z.string().min(1).optional().describe('Server-issued standing rule ID for T3-A only.'),
+  exploration_grant_id: z.string().min(1).optional().describe('Server-issued bounded exploration grant ID for B only.'),
 });
 const reconcile = z.strictObject({ resource_scope: z.string().min(1) });
 const archive = z.strictObject({
-  script_path: path, summary: z.string().trim().min(1).max(8192), notes: z.string().max(8192),
-  schema_signature: z.string().trim().min(1).optional(), key_invariants: z.array(z.string().min(1)).optional(),
+  script_path: path.describe('Workspace path to the sanitized entry script that produced the settled change.'),
+  summary: z.string().trim().min(1).max(8192).describe('Brief purpose for the compact index. Put explanations in notes.'),
+  notes: z.string().max(8192).describe('Sanitized reproducibility evidence and detailed explanations outside the index.'),
+  schema_signature: z.string().trim().min(1).optional().describe('Compact schema version or fingerprint.'),
+  key_invariants: z.array(z.string().min(1)).optional().describe('Short invariant labels for the 2048-byte index. Put details in notes.'),
 });
 
 export interface RuntimeMcpOptions {
@@ -65,10 +73,9 @@ export interface RuntimeEndpoint {
 
 function projection(receipt: AggregateReceipt) {
   const { settled, expected, confirmed, pending, signedReceipts, checkpointDigest } = receipt;
-  const exceptions = receipt.exceptions.map(({ effectId, ...item }) => ({
-    ...item, effectRef: digest(effectId).slice(0, 16),
-  }));
-  return { settled, expected, confirmed, pending, signedReceipts, exceptions, checkpointDigest };
+  const exceptions = receipt.exceptions.map(projectReceiptException);
+  return { settled, expected, confirmed, pending, referencePolicy: 'OPAQUE_AUDIT_ONLY' as const,
+    signedReceipts, exceptions, checkpointDigest };
 }
 
 // Each instance is scoped to a single signed turn, including its proposal cache.
@@ -98,14 +105,22 @@ export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
     closed = true;
     if (precedents) releasePrecedents(precedents, indexes);
   }
-  const trace: { tool: string; result: Record<string, unknown> }[] = [];
+  const trace: { tool: string; script_path?: string; result: Record<string, unknown> }[] = [];
   const proposals = new Map<string, EffectBatch>();
-  let evidence: { batch: EffectBatch; receipt: AggregateReceipt } | undefined;
+  let evidence: { grantId: string; changeDigest: string; batch: EffectBatch; receipt: AggregateReceipt } | undefined;
 
   function preview(input: z.infer<typeof verify>) {
+    if (input.batch !== undefined && !input.batch) throw Error('INVALID_BATCH');
     if (!!input.candidate_file_path === !!input.batch) throw Error('SPECIFY_ONE_CANDIDATE');
-    const batch = batchSchema.parse(input.candidate_file_path
-      ? JSON.parse(workspaceFile(workspace, input.candidate_file_path)) : input.batch);
+    let candidate = input.batch;
+    if (input.candidate_file_path) {
+      const json = workspaceFile(workspace, input.candidate_file_path);
+      try { candidate = JSON.parse(json); }
+      catch { throw Error('INVALID_CANDIDATE_JSON'); }
+    }
+    const parsed = batchSchema.safeParse(candidate);
+    if (!parsed.success) throw Error('INVALID_BATCH');
+    const batch = parsed.data;
     if (batch.resourceScope !== resourceScope || batch.issueRef !== issueRef) throw Error('SCOPE_MISMATCH');
     for (const item of batch.items)
       validateFamily(item, contract, family => options.hasSeparateGrant?.(family, item) === true);
@@ -136,6 +151,7 @@ export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
 
   let busy = false;
   async function request(input: z.infer<typeof execute>) {
+    evidence = undefined;
     const batch = proposals.get(input.change_digest);
     if (!batch) throw Error('VERIFIED_CHANGE_REQUIRED');
     const grant = await authorize(input, batch);
@@ -143,20 +159,23 @@ export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
     clearinghouse.issueGrant(grant);
     proposals.delete(input.change_digest);
     const receipt = await gateway.executeGrant({ grantId: grant.grantId, batch });
-    evidence = { batch, receipt };
-    return { ...projection(receipt), change_digest: input.change_digest };
+    evidence = { grantId: grant.grantId, changeDigest: input.change_digest, batch, receipt };
+    return { ...projection(receipt), receiptScope: 'grant' as const, change_digest: input.change_digest };
   }
 
   async function settle(input: z.infer<typeof reconcile>) {
     if (input.resource_scope !== resourceScope) throw Error('SCOPE_MISMATCH');
-    const receipt = await gateway.reconcileScope(resourceScope);
+    const receipt = await gateway.reconcileScope(resourceScope, evidence?.grantId);
     if (evidence) evidence.receipt = receipt;
-    return { ...projection(receipt), checkpointSignature: receipt.checkpointSignature, sequence: receipt.sequence,
+    const scope = evidence ? { receiptScope: 'grant' as const, change_digest: evidence.changeDigest }
+      : { receiptScope: 'resource' as const };
+    return { ...projection(receipt), ...scope, checkpointSignature: receipt.checkpointSignature, sequence: receipt.sequence,
       receiptCardMarkdown: renderReceiptCard(receipt) };
   }
 
   function save(input: z.infer<typeof archive>) {
     if (!evidence) throw Error('RECEIPT_REQUIRED');
+    if (!evidence.receipt.settled || evidence.receipt.pending !== 0) throw Error('SETTLED_RECEIPT_REQUIRED');
     return archiveLiquidArtifact({
       workspace, archiveRoot, issueRef, resourceScope, effectFamily: evidence.batch.items[0].family,
       classification: binding.audienceLevel, receiptDigest: evidence.receipt.signedReceipts.digest,
@@ -177,11 +196,14 @@ export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
           authenticate(token);
           if (protectedCall && mode !== 'lab') throw Error('READ_ONLY_TURN');
           if (protectedCall && busy) throw Error('TURN_BUSY');
+          const input = schema.parse(args);
           if (protectedCall) busy = true;
           let result;
-          try { result = await run(schema.parse(args)); }
+          try { result = await run(input); }
           finally { if (protectedCall) busy = false; }
-          trace.push({ tool: name, result });
+          const origin = name === 'archive_liquid_artifact' && typeof input.script_path === 'string'
+            ? { script_path: input.script_path } : {};
+          trace.push({ tool: name, ...origin, result });
           return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
         } catch (error) {
           const code = error instanceof Error && /^[A-Z_]{3,80}$/.test(error.message)
@@ -191,16 +213,20 @@ export function createRuntimeMcpTools(options: RuntimeMcpOptions) {
         }
       });
     }
-    register('read_task_context', 'Bound task, workspace and compact indexes of authorized read-only precedents.',
+    register('read_task_context', 'Read the authenticated task, resource scope, workspace and compact indexes of authorized precedents. Detent control operations are available only through MCP.',
       z.strictObject({}), () => ({ issue_ref: issueRef, user_intent: options.userIntent, resource_scope: resourceScope,
         trust_domain: binding.trustDomain, audience_level: binding.audienceLevel, workspace_dir: workspace,
         precedent_indexes: indexes, precedents_dir: precedents }));
-    register('verify_effect', 'Independent preview of one candidate batch or workspace file.', verify, preview);
-    register('request_grant_and_execute', 'Request protected execution of an independently verified change.', execute, request);
-    register('reconcile_and_read_receipt', 'Reconcile target observations and return signed totals and itemized exceptions.',
-      reconcile, settle);
-    register('archive_liquid_artifact', 'Archive a temporary workspace program and evidence as an untrusted precedent.',
-      archive, save);
+    if (mode === 'lab') {
+      register('verify_effect', 'Independently verify one candidate without applying it. Supply exactly one argument, candidate_file_path or batch. A passing result identifies a frozen change and grants no execution authority.',
+        verify, preview);
+      register('request_grant_and_execute', 'Request protected execution of a verified change_digest under server-validated authorization. Returns confirmed counts, pending facts and itemized exceptions with opaque audit references.',
+        execute, request);
+      register('reconcile_and_read_receipt', 'Reconcile pending effects against authoritative target observations. Returns signed totals and exception history. Settlement means no pending effects. Opaque references support audit correlation only.',
+        reconcile, settle);
+      register('archive_liquid_artifact', 'Preserve the sanitized entry script and reproducibility evidence for a settled change as an untrusted liquid precedent. Required when a temporary program produced the change. Archival grants no execution authority.',
+        archive, save);
+    }
     return server;
   }
   return { tools, trace, authenticate, binding, token, workspace, readonlyPaths: precedents ? [precedents] : [], dispose };

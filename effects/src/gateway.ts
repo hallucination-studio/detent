@@ -172,7 +172,7 @@ export class ProtectedEffectGateway {
     return ledger.buildAggregateReceipt(resourceScope, grantId);
   }
 
-  async reconcileScope(resourceScope: string) {
+  async reconcileScope(resourceScope: string, grantId?: string) {
     if (resourceScope !== this.#contract.resourceScope) throw Error('SCOPE_MISMATCH');
     const { clearinghouse: ledger, adapter, egress } = this.options;
     for (const a of ledger.listPendingAttempts(resourceScope)) {
@@ -199,6 +199,6 @@ export class ProtectedEffectGateway {
         reasonCode: reality.status, detail: '目标侧独立对账' });
       ledger.releaseReservation(a.reservationId);
     }
-    return ledger.buildAggregateReceipt(resourceScope);
+    return ledger.buildAggregateReceipt(resourceScope, grantId);
   }
 }

@@ -3,10 +3,10 @@ name: open-delivery
 description: Open-ended engineering in an isolated lab, with evidence and explicit limits on real effects
 ---
 
-The lab supports local code, shell experiments, tests and independent DSH sessions. Host state, production credentials, ledger access and hidden evaluation data stay outside the workspace. Each audience and authority domain has its own session.
+Each audience and authority domain has its own session. Local experiments carry no external authority. Only Detent MCP exposes protected operations. Missing observations remain unknown.
 
-The compact liquid precedent index is the first source for reuse. A matching schema, scope and invariant set justify reading the linked artifact. Reuse conveys no execution authority.
+A compact index describes a precedent. Its scope, schema and invariants determine relevance. A settled change built by a temporary program requires a sanitized entry script and reproducibility evidence. Archival grants no trust or authority.
 
-Mode A is preferred for a frozen diff computed in isolation. Mode B fits a complete candidate world behind one bounded pointer switch. Mode C is reserved for unavoidable live interactions with enforceable target permissions, idempotency, budgets and recovery limits.
+Delivery modes describe execution shape. A uses a frozen diff, B a bounded pointer switch to an isolated candidate world, and C unavoidable live interaction with enforced permissions, idempotency, budgets and recovery limits. These labels confer no grant.
 
-A useful proposal identifies the expected change, negative proof for unaffected objects, residual unknowns and a bounded loss estimate. Missing observations remain unknown. Human decisions are relevant when ambiguity changes the target set, maximum loss, accountability or irreversible consequences.
+A proposal states expected changes, evidence for unaffected objects, unknowns and bounded loss. Human judgment matters when ambiguity affects scope, loss, accountability or irreversible consequences. Receipt references support audit correlation only.

@@ -2,7 +2,6 @@
   "entry": [
     "{clearinghouse,effects,verification,runtime,gitlab}/src/index.ts",
     "solutions/*/src/index.ts",
-    "scripts/run-live-323-324.ts",
     "scripts/ensure-deps.ts"
   ],
   "project": ["{clearinghouse,effects,verification,runtime,gitlab,solutions,scripts}/**/*.ts"]

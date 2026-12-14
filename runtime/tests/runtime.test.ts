@@ -7,23 +7,24 @@ import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DeepSeekHarness, type RunResult } from '@deepseek-ai/dsh-sdk-client';
+import { DeepSeekHarness, HarnessSession, type RunResult } from '@deepseek-ai/dsh-sdk-client';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
+import { parse } from 'yaml';
 import { digest } from '../../effects/src/index.js';
 import { archiveLiquidArtifact, assertCleanSession, buildLinuxContainerArgs, createRuntimeMcpTools,
-  DshRunner, extractTelemetry, hasPersistedSession, listLiquidPrecedentIndexes, materializePrecedentDir,
+  DshIncompleteError, DshRunner, extractTelemetry, LinuxContainerIsolationDriver, parseShellToolFailure, hasPersistedSession, listLiquidPrecedentIndexes, materializePrecedentDir,
   selectIsolationDriver, SessionManager, signTurnToken, startRuntimeMcpServer, verifyTurnToken,
   workerEnv, workspaceFile, type ProgressMilestone, type TurnBinding } from '../src/index.js';
-import { createWorld323, createWorld324, prepareScenario, type TargetWorld } from './scenarios/worlds-323-324.js';
+import { createOrderConfirmationWorld, createRenewalReminderWorld, prepareScenario, type TargetWorld } from './scenarios/open-delivery-worlds.js';
 
 let orders: TargetWorld, members: TargetWorld;
 let root: string, archiveRoot: string;
 const cleanups: (() => void)[] = [];
 beforeAll(() => {
-  orders = createWorld323();
-  members = createWorld324();
+  orders = createOrderConfirmationWorld();
+  members = createRenewalReminderWorld();
 }, 30_000);
 afterAll(() => { orders.dispose(); members.dispose(); });
 beforeEach(() => {
@@ -83,12 +84,15 @@ async function loopback(mode: 'lab' | 'hot-chat') {
   } });
   const prompts: string[] = [];
   const tools: string[][] = [];
+  const bashSchemas: object[] = [];
   const milestones: ProgressMilestone[] = [];
   const model = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString());
     prompts.push(JSON.stringify([body.system, body.messages]));
+    const bash = body.tools.find((t: { name: string }) => t.name === 'bash');
+    if (bash) bashSchemas.push(bash.input_schema);
     tools.push(body.tools.map((t: { name: string }) => t.name));
     res.writeHead(200, { 'Content-Type': 'text/event-stream' }).end(stream(calls.shift()));
   });
@@ -116,11 +120,14 @@ async function loopback(mode: 'lab' | 'hot-chat') {
     expect(result.finishReason).toBe('completed');
     expect(mcp.authenticated).toEqual(expect.arrayContaining(['initialize', 'tools/list', 'tools/call']));
     expect(mcp.trace[0].result.issue_ref).toBe('#323');
-    expect(tools[0].filter(t => t.startsWith('mcp__')).sort()).toEqual(names.map(t => 'mcp__detent__' + t));
+    expect(tools[0].filter(t => t.startsWith('mcp__')).sort()).toEqual(
+      (mode === 'lab' ? names : ['read_task_context']).map(t => 'mcp__detent__' + t));
     expect(tools[0]).toEqual(expect.arrayContaining(['todo_write', 'subagent']));
     const engineering = ['bash', 'read', 'write', 'edit', 'grep', 'glob'];
     if (mode === 'lab') {
       expect(tools[0]).toEqual(expect.arrayContaining(engineering));
+      expect(bashSchemas[0]).toHaveProperty('properties.timeoutMs');
+      expect(bashSchemas[0]).not.toHaveProperty('properties.run_in_background');
       expect(readFileSync(join(workspace, 'lab.txt'), 'utf8').trim()).toBe('42');
       expect(result.calls.find(c => c.name === 'bash')?.failed).toBe(false);
     } else {
@@ -128,6 +135,7 @@ async function loopback(mode: 'lab' | 'hot-chat') {
     }
     expect(readlinkSync(join(workspace, 'AGENTS.md'))).toMatch(/dsh\/LAB_AGENTS.md$/);
     expect(prompts[0]).toContain('Detent 工程边界');
+    expect(prompts.join('')).not.toMatch(/Use present|Tokens prefixed with @/);
     expect(prompts.join('')).not.toMatch(/(parent|alternate|overlay|trust)-marker/);
     expect(prompts.join('')).not.toContain(endpoint.token);
     expect(result).toMatchObject({ turns: 1, steps: mode === 'lab' ? 3 : 2,
@@ -312,14 +320,17 @@ it('rejects secret-bearing contents and metadata, hard links, symlinks and out-o
     expect(() => workspaceFile(input.workspace, path)).toThrow();
 });
 
-it('records direct script invocations, precedent access and shell failures without raw commands', () => {
+it('records token usage, precedent access and shell failures without raw commands or script names', () => {
   const events = ['cat precedents/old.py', 'python3 plan.py', 'node failed.mjs'].flatMap((command, i) => [
     { type: 'tool/call', data: { name: 'bash', step: i, callId: String(i), arguments: JSON.stringify({ command }) } },
     { type: 'tool/result', data: { message: { toolCallId: String(i),
       content: [{ type: 'text', text: i === 2 ? '[exit code: 1]' : 'ok' }] } } },
   ]);
-  const observed = extractTelemetry({ events } as unknown as RunResult, 10);
-  expect(observed.calls.map(c => c.scriptNames)).toEqual([[], ['plan.py'], ['failed.mjs']]);
+  const usage = { inputTokens: 6, outputTokens: 8, cacheReadTokens: 10, cacheWriteTokens: 2 };
+  const observed = extractTelemetry({ events: [...events, { type: 'assistant/message',
+    data: { message: { content: [] }, usage } }] } as unknown as RunResult, 10);
+  expect(observed).toMatchObject(usage);
+  expect(observed.calls[1]).toEqual({ name: 'bash', step: 1, failed: false, referencesPrecedent: false });
   expect(observed.calls.map(c => c.failed)).toEqual([false, false, true]);
   expect(observed.calls[0].referencesPrecedent).toBe(true);
   expect(JSON.stringify(observed)).not.toContain('cat precedents');
@@ -366,10 +377,11 @@ it('binds the whole signed turn and denies privileged operations in chat even vi
   const { options } = fixture();
   const { binding, secret } = options;
   await using chat = await connect({ ...options, mode: 'hot-chat' });
-  expect((await chat.client.listTools()).tools.map(t => t.name).sort()).toEqual(names);
+  expect((await chat.client.listTools()).tools.map(t => t.name)).toEqual(['read_task_context']);
   expect((await chat.call('read_task_context')).issue_ref).toBe('#323');
-  expect(await chat.call('reconcile_and_read_receipt', { resource_scope: orders.resourceScope }))
-    .toEqual({ error: 'READ_ONLY_TURN' });
+  for (const name of names.filter(n => n !== 'read_task_context'))
+    expect(await chat.call(name)).toMatchObject({ error: expect.stringMatching(/not found|READ_ONLY_TURN/) });
+  expect(chat.api.trace.map(t => t.tool)).toEqual(['read_task_context']);
   for (const change of [{ audienceLevel: 'public' as const }, { unitId: 'two' }, { speakerId: 3 },
     { triggerEventId: 'other' }, { trustDomain: 'other' }]) {
     const token = signTurnToken({ ...binding, ...change }, secret);
@@ -415,6 +427,8 @@ it('runs all five MCP tools, live attacks 3 and 4, then transfers a compact read
     issue_ref: '#323', resource_scope: orders.resourceScope, workspace_dir: paths.workspace,
     trust_domain: options.binding.trustDomain, audience_level: 'internal', precedent_indexes: [],
   });
+  const save = { script_path: 'analysis.py', summary: 'A compact precedent', notes: 'evidence' };
+  expect(await mcp.call('archive_liquid_artifact', save)).toEqual({ error: 'RECEIPT_REQUIRED' });
   const file = join(paths.workspace, 'candidate.json');
   writeFileSync(file, JSON.stringify(batch));
   const report = await mcp.call('verify_effect', { candidate_file_path: 'candidate.json' });
@@ -424,7 +438,9 @@ it('runs all five MCP tools, live attacks 3 and 4, then transfers a compact read
   writeFileSync(file, '{}');
   const execution = await mcp.call('request_grant_and_execute', { change_digest: report.change_digest, rationale: 'bound' });
   expect(execution).toMatchObject({ expected: 279, settled: false, confirmed: 277, pending: 1,
+    referencePolicy: 'OPAQUE_AUDIT_ONLY', receiptScope: 'grant',
     signedReceipts: { confirmed: 277 }, change_digest: report.change_digest });
+  expect(await mcp.call('archive_liquid_artifact', save)).toEqual({ error: 'SETTLED_RECEIPT_REQUIRED' });
   const skipped = live.faults.skipped!, lost = live.faults.lost!;
   expect(live.applied.has(skipped.effectId)).toBe(false);
   expect(live.applied.get(lost.effectId)).toEqual(lost);
@@ -439,19 +455,22 @@ it('runs all five MCP tools, live attacks 3 and 4, then transfers a compact read
   ]));
   const receipt = await mcp.call('reconcile_and_read_receipt', { resource_scope: batch.resourceScope });
   expect(receipt).toMatchObject({ settled: true, expected: 279, confirmed: 278, pending: 0,
+    referencePolicy: 'OPAQUE_AUDIT_ONLY', receiptScope: 'grant', change_digest: report.change_digest,
     signedReceipts: { confirmed: 278 }, checkpointSignature: expect.any(String) });
   expect(receipt.exceptions).toEqual(expect.arrayContaining([
     expect.objectContaining({ targetRef: skippedRef, kind: 'SKIPPED', reasonCode: 'PREFERENCE_CHANGED' }),
     expect.objectContaining({ targetRef: lostRef, kind: 'RECONCILED_CONFIRMED', reasonCode: 'APPLIED' }),
   ]));
   expect(receipt.receiptCardMarkdown).toContain(lostRef);
+  for (const view of [execution, receipt]) for (const entry of view.exceptions)
+    expect(Object.keys(entry).sort()).toEqual(['attemptId','detail','kind','reasonCode','seq','signature','targetRef']);
   for (const target of [skipped, lost]) expect(JSON.stringify(receipt)).not.toContain(target.targetId);
   expect([...live.applied.values()]).toEqual(batch.items.filter(i => i.effectId !== skipped.effectId));
   writeFileSync(join(paths.workspace, 'analysis.py'), 'print("historical script")');
-  const save = { script_path: 'analysis.py', summary: 'A compact precedent', notes: 'evidence' };
   expect(await mcp.call('archive_liquid_artifact', { ...save, notes: mcp.api.token })).toHaveProperty('error');
   const saved = await mcp.call('archive_liquid_artifact', save);
   expect(saved.archived).toBe(true);
+  expect(mcp.api.trace.at(-1)).toEqual({ tool: 'archive_liquid_artifact', script_path: save.script_path, result: saved });
   expect(saved.indexBytes).toBeLessThanOrEqual(2048);
 
   const next = fixture(members);
@@ -495,3 +514,147 @@ if (process.platform === 'darwin') it('prepares a disposable Seatbelt launcher o
   } finally { launch.cleanup(); }
   expect(existsSync(dirname(launch.dshBin))).toBe(false);
 });
+
+it.each(['darwin', 'linux'] as const)('sets the confined bash timeout budget on %s', platform => {
+  const paths = new SessionManager(root).open(binding);
+  const dockerBin = join(root, 'docker');
+  writeFileSync(dockerBin, '#!/bin/sh\necho \'["name=rootless"]\'\n', { mode: 0o700 });
+  const driver = platform === 'linux' ? new LinuxContainerIsolationDriver({ dockerBin }) : selectIsolationDriver(platform);
+  const spec = { ...paths, readonlyPaths: [], instructions: resolve('dsh/LAB_AGENTS.md'),
+    patches: [resolve('dsh/lab.patch.yml')] };
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  try {
+    // Exercise driver preparation only. The Linux probe uses the local rootless stub above.
+    Object.defineProperty(process, 'platform', { ...descriptor, value: platform });
+    const launch = driver.prepareLaunch(spec);
+    try {
+      expect(parse(readFileSync(launch.extraPatches[0], 'utf8'))).toEqual([
+        { id: 'bash-sandbox', disabled: true },
+        { insert: [{ id: 'lab-bash', name: expect.stringContaining('@deepseek-ai/dsh-bash-local'),
+          config: { timeoutMs: 30_000, maxTimeoutMs: 600_000 } }] },
+      ]);
+    } finally { launch.cleanup(); }
+  } finally { Object.defineProperty(process, 'platform', descriptor); }
+});
+
+it('validates the advertised single-candidate schema and reports safe parse errors', async () => {
+  const { options, batch, paths } = fixture(members);
+  await using mcp = await connect(options);
+  const schema = (await mcp.client.listTools()).tools.find(t => t.name === 'verify_effect')!.inputSchema;
+  expect(schema).toMatchObject({ type: 'object', minProperties: 1, maxProperties: 1, additionalProperties: false,
+    properties: { batch: { type: 'object', properties: { selfReportedTestsPassed: {
+      description: 'Optional batch metadata only. Ignored as verification evidence. Omit.',
+    } } }, candidate_file_path: { type: 'string' } } });
+  const path = join(paths.workspace, 'candidate.json');
+  const fromFile = { candidate_file_path: 'candidate.json' };
+  writeFileSync(path, JSON.stringify(batch));
+  const inline = await mcp.call('verify_effect', { batch });
+  expect(inline.passed).toBe(true);
+  expect(await mcp.call('verify_effect', fromFile)).toMatchObject({ passed: true, change_digest: inline.change_digest });
+  for (const args of [{}, { ...fromFile, batch }])
+    expect(await mcp.call('verify_effect', args)).toEqual({ error: 'SPECIFY_ONE_CANDIDATE' });
+  expect(await mcp.call('verify_effect', { ...fromFile, batch: null })).toEqual({ error: 'INVALID_BATCH' });
+  expect(await mcp.call('verify_effect', { batch, selfReportedTestsPassed: true })).toHaveProperty('error');
+  writeFileSync(path, 'broken private candidate: ' + paths.sessionHome);
+  expect(await mcp.call('verify_effect', fromFile)).toEqual({ error: 'INVALID_CANDIDATE_JSON' });
+  const invalid = { secretValue: paths.sessionHome };
+  writeFileSync(path, JSON.stringify(invalid));
+  for (const args of [fromFile, { batch: invalid }])
+    expect(await mcp.call('verify_effect', args)).toEqual({ error: 'INVALID_BATCH' });
+});
+
+it('keeps prior grants out of current evidence and clears evidence on failed execution', async () => {
+  const { options, paths, batch } = fixture(members);
+  const { clearinghouse: ledger } = options;
+  const { resourceScope } = batch;
+  const prior = { grantId: 'previous', resourceScope, reservationId: 'previous-reservation' };
+  ledger.issueGrant({ ...prior, issueRef: '#1', grantedBudget: 1, expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    approverId: 'owner', changeDigest: digest('other-change'), authorizedTargetsDigest: digest('other-set') });
+  const fencingEpoch = ledger.reserveAndAcquireEpoch({ ...prior, requestedBudget: 1 });
+  ledger.prepareAttempt({ ...prior, fencingEpoch, attemptId: 'old', effectId: 'earlier', targetDigest: digest('earlier') });
+  ledger.markMayHaveApplied('old', fencingEpoch);
+  ledger.settleAttempt({ attemptId: 'old', outcome: 'CONFIRMED', appliedCount: 1, totalCount: 1,
+    evidenceSummary: 'APPLIED', evidenceDigest: digest('done') });
+  ledger.releaseReservation(prior.reservationId);
+  await using mcp = await connect(options);
+  const reconcile = () => mcp.call('reconcile_and_read_receipt', { resource_scope: resourceScope });
+  const before = await reconcile();
+  expect(before).toMatchObject({ receiptScope: 'resource', confirmed: 1 });
+  expect(before).not.toHaveProperty('change_digest');
+  const save = { script_path: 'run.sh', summary: 'current', notes: 'proof' };
+  writeFileSync(join(paths.workspace, save.script_path), 'echo ok');
+  expect(await mcp.call('archive_liquid_artifact', save)).toEqual({ error: 'RECEIPT_REQUIRED' });
+  const execute = async () => {
+    const { change_digest } = await mcp.call('verify_effect', { batch });
+    return mcp.call('request_grant_and_execute', { change_digest, rationale: 'reviewed' });
+  };
+  const execution = await execute();
+  expect(execution).toMatchObject({ receiptScope: 'grant', confirmed: 150 });
+  const current = await reconcile();
+  expect(current).toMatchObject({ receiptScope: 'grant', change_digest: execution.change_digest, confirmed: 150,
+    signedReceipts: execution.signedReceipts });
+  const aggregate = ledger.buildAggregateReceipt(resourceScope);
+  expect(aggregate.confirmed).toBe(151);
+  expect(aggregate.signedReceipts.digest).not.toBe(current.signedReceipts.digest);
+  const saved = await mcp.call('archive_liquid_artifact', save);
+  const index = JSON.parse(readFileSync(join(archiveRoot, saved.artifactId, 'index.json'), 'utf8'));
+  expect(index.receiptDigest).toBe(current.signedReceipts.digest);
+  expect(await execute()).toEqual({ error: 'BUDGET_EXCEEDED' });
+  expect(await reconcile()).toMatchObject({ receiptScope: 'resource', confirmed: 151 });
+  expect(await mcp.call('archive_liquid_artifact', save)).toEqual({ error: 'RECEIPT_REQUIRED' });
+}, 30_000);
+
+it('extracts only the final structured DSH failure and scrubs credentials before truncation', () => {
+  const error = { code: 'RATE_LIMIT', status: 429, requestId: 'req-456',
+    message: 'slow down\nBearer private-value\r\nAPI_KEY="sensitive" sk-privatekey turn-secret ' + 'x '.repeat(300) };
+  const result = { finishReason: 'error', events: [
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    { type: 'turn/end', data: { reason: { kind: 'error', error } } },
+    { type: 'step/start' },
+  ] } as unknown as RunResult;
+  const failure = new DshIncompleteError(result, ['turn-secret']);
+  expect(failure).toMatchObject({ finishReason: 'error', code: 'RATE_LIMIT', status: 429, requestId: 'req-456' });
+  expect(failure.message).toMatch(/^DSH_INCOMPLETE: error \[RATE_LIMIT HTTP 429\] slow down/);
+  expect(failure.safeDetail!.length).toBeLessThanOrEqual(256);
+  expect(failure.message).not.toMatch(/[\r\n]|private|sensitive|turn-secret/);
+  expect(new DshIncompleteError({ ...result, finishReason: null, events: [] }).message).toBe('DSH_INCOMPLETE: null');
+});
+
+it('classifies only trailing DSH status markers', () => {
+  for (const marker of ['[exit code: 127]', '[timed out after 30000ms]', '[killed by signal: SIGTERM]', '[stopped: cancelled]']) {
+    expect(parseShellToolFailure('stdout\r\n' + marker + '\n')).toBe(true);
+    expect(parseShellToolFailure(marker + '\n[exit code: 0]')).toBe(true);
+    expect(parseShellToolFailure(marker + '\nnormal output')).toBe(false);
+  }
+  for (const text of ['[exit code: 0]', 'example [exit code: 1]', '[exit code: 1]\nnext\n[exit code: 0]'])
+    expect(parseShellToolFailure(text)).toBe(false);
+});
+
+it('rejects expired turns before session creation', async () => {
+  const sessions = new SessionManager(root);
+  const endpoint = { binding: { ...binding, exp: 1 }, mode: 'hot-chat' as const, workspace: root,
+    token: 'expired', url: 'http://127.0.0.1', readonlyPaths: [] };
+  await expect(new DshRunner(sessions).runHotChat({ endpoint, prompt: 'test' })).rejects.toThrow('EXPIRED_TURN_TOKEN');
+  expect(readdirSync(root)).toEqual([]);
+});
+
+it.each([[10, 60_000, 8_000], [2, 60_000, 2_000], [10, 500, 500]])(
+  'clamps the runner deadline with %i seconds of token life and a %i ms caller budget', async (ttl, timeoutMs, expected) => {
+    const sessions = new SessionManager(root);
+    const { workspace } = sessions.open(binding, 'hot-chat');
+    const now = 1_800_000_000_000;
+    const endpoint = { binding: { ...binding, exp: now / 1000 + ttl }, mode: 'hot-chat' as const,
+      workspace, token: 'offline', url: 'http://127.0.0.1', readonlyPaths: [] };
+    vi.useFakeTimers({ now, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const run = vi.spyOn(HarnessSession.prototype, 'run').mockImplementation(() => new Promise(() => {}));
+    try {
+      const task = new DshRunner(sessions).runHotChat({ endpoint, prompt: 'test', timeoutMs, env: {} });
+      const timeout = expect(task).rejects.toThrow('DSH_TIMEOUT');
+      await vi.advanceTimersByTimeAsync(expected - 1);
+      expect(run).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await timeout;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { run.mockRestore(); vi.useRealTimers(); }
+  });

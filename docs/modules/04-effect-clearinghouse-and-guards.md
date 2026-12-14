@@ -64,7 +64,9 @@ stateDiagram-v2
 ### 3. 逐项异常回执契约
 执行与对账返回结果必须同时包含：
 - **聚合实证**：总预期数、已确认数、未结清数（`pending`）、签名回执摘要与 Checkpoint 摘要；
-- **逐项异常定位列表**：对所有被前置现实 CAS 跳过（如批准后退订）、经对账从 `MAY_HAVE_APPLIED` 收敛、部分成功或失败的条目，逐项返回脱敏 `target_id`、`attempt_id`、`outcome` 与明确原因码。
+- **逐项异常定位列表**：对所有被前置现实 CAS 跳过（如批准后退订）、经对账从 `MAY_HAVE_APPLIED` 收敛、部分成功或失败的条目，MCP 仅投影 `seq`、`targetRef`、`attemptId`、`kind`、`reasonCode`、`detail` 和 `signature`。回执卡按对象、尝试、结果、原因码和说明展示。`referencePolicy: 'OPAQUE_AUDIT_ONLY'` 限定脱敏引用仅供审计定位与对账关联，原始身份由获授权的资源所有者查询。
+
+`reconcileScope(resourceScope, grantId?)` 核对整个资源域的待定尝试。指定授权时仅汇总该授权的签名回执与异常历史。`reconcile_and_read_receipt` 在本轮执行前标记 `receiptScope: 'resource'`，执行后标记 `receiptScope: 'grant'` 并返回对应的 `change_digest`。每次执行前清空旧证据，执行失败后不得沿用上次回执归档。
 
 ---
 

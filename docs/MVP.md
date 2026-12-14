@@ -13,6 +13,15 @@
 | **V3 · 高效分级治理（T0/T1 热通道 + T3-A 常设授权 + 类型 B 受限探索）** | ① 日常线上延迟诊断问答；② 正向达标的常规低风险生产变更自动灰度；③ 成本/性能围栏内自主多轮调优实验 | 双速运行时首响 SLO、T3-A 四重风险预算（频率/并发/未完成观察/累计影响）+ 正向准入 + $\Delta\text{Authority} > 0$ 自动撤权、类型 B 参数围栏硬阻断 | T0/T1 首响 ≤ 5s 不触发流水线；T3-A 零人工点击安全直达生产，注入权限扩张或依赖异常立即失效转人工；类型 B 越界参数被执行端硬拒绝 |
 | **V4 · 单一 GitLab Repo 多单元并行 UX 与受众隔离** | 单张 Issue 同时推进 4+ 并行交付单元（代码 MR + 数据修补 + 配置切换 + 索引变更），含跨权限成员协作 | 单写者总览 Note（不覆写用户正文、节流流式进度）、延迟展开讨论串与 4 类通知预算、短定位码三权批准（CE/EE 基线）、按权限域拆分多 Session 与 Issue 受众密级过滤 | 评论区零刷屏、原始正文零覆盖、高权限会话私有事实零泄露至低权限受众、短定位码绑定服务端完整摘要与基线、批准代码 MR 不自动触发生产副作用 |
 
+### 开放交付基准
+
+`npm run bench:live` 运行 [scripts/run-live-open-delivery.ts](../scripts/run-live-open-delivery.ts)，默认依次执行 `#323` 与 `#324`。`DETENT_LIVE_ONLY` 仅接受 `323` 或 `324`。单跑 `324` 时复用指标标记为 `evaluated: false`、`NO_PRIOR_RUN`。
+
+- 两种模式均禁用 `deliverable-file-references` 与 `file-reference-local`。`hot-chat` 令牌有效期 120 秒，仅注册 `read_task_context`。`lab` 有效期 1800 秒，前台 `lab-bash` 默认 30 秒，显式上限 600 秒。运行期限不得越过令牌到期时间。
+- `verify_effect` 只接受文件或内联批次之一。独立验证、目标侧精确执行和当前授权已结清回执分别核验。对账以执行后的最新匹配 `receiptScope: 'grant'` 视图为准。异常仅用 `targetRef` 与 `attemptId` 关联（`OPAQUE_AUDIT_ONLY`）。
+- 归档验收同时要求代理实际调用成功、入口内容与回执摘要匹配、索引不超过 2048 字节。未结清时返回 `SETTLED_RECEIPT_REQUIRED`。静态调用观测只用于诊断。显式开启 `DETENT_HOST_RECOVER_ARCHIVE=1` 的补存标记为 `hostRecovered: true`，不计代理归档。
+- 默认报告与包含完整脱敏推理的详细追踪分别写入 Git 工作树外的 `0600` 文件。运行耗时不含离线解析和评分。
+
 ---
 
 ## 二、全局安全与工程硬验收红线

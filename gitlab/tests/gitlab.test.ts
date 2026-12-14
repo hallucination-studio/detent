@@ -1,11 +1,12 @@
 import { createHmac, generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
-import { digest, fingerprints } from '../../effects/src/index.js';
+import { digest, fingerprints, ShrinkOnlyKillSwitch } from '../../effects/src/index.js';
 import { fixture, population } from '../../effects/tests/fixtures.js';
 import { applyMigrations, loadSqlMigrations, StorageError, type MysqlClient } from '../../storage/src/index.js';
 import { createTestDatabase } from '../../storage/tests/mysql-harness.js';
 import { verifyTurnToken } from '../../runtime/src/index.js';
-import { ApprovalRegistry, ControlPlaneInbox, createControlPlaneServer, GITLAB_MIGRATIONS_DIR, GitLabClient, OverviewProjector,
+import { ApprovalRegistry, ControlPlaneInbox, createControlPlaneServer, createMysqlIssueLock,
+  GITLAB_MIGRATIONS_DIR, GitLabClient, OverviewProjector,
   overviewMarker, parseShortCodeReply, PipelineDispatcher, redactOutbound, runProtectedJob,
   runScheduledReconciliation, verifyOidcWorkloadToken, type ApprovalProposal, type ControlPlaneOptions,
   type DeliveryUnitView, type GitLabOptions, type ProtectedRunner } from '../src/index.js';
@@ -137,6 +138,41 @@ it('V4 serializes four units, coalesces milestones, flushes urgent changes and n
     expect(call.body).not.toHaveProperty('description');
     expect(call.token).toBe(call.method === 'GET' ? options.readToken : options.collabToken);
   }
+});
+
+it('serializes MySQL Issue writes across pools, retains both units and allows other Issues in parallel', async () => {
+  const db = await gitlabDatabase();
+  const peer = db.createClient();
+  const { client, notes, overview } = gitlab();
+  const first = new OverviewProjector(client, { refreshBeforeWrite: true, serializeIssue: createMysqlIssueLock(db.client) });
+  const second = new OverviewProjector(client, { refreshBeforeWrite: true, serializeIssue: createMysqlIssueLock(peer) });
+  const read = vi.spyOn(client, 'getBotOverviewNote');
+  const publish = client.upsertBotOverviewNote.bind(client);
+  const resume = Promise.withResolvers<void>();
+  const write = vi.spyOn(client, 'upsertBotOverviewNote').mockImplementationOnce(async (...args) => {
+    await resume.promise;
+    return publish(...args);
+  });
+  const updates = [first.updateUnit(ctx, unit('one'))];
+  try {
+    await vi.waitFor(() => expect(write).toHaveBeenCalledOnce(), { timeout: 10000 });
+    const immediate = createMysqlIssueLock(peer, 0);
+    await expect(immediate(ctx, async () => true)).rejects.toMatchObject({ kind: 'LOCK_WAIT_TIMEOUT' });
+    await expect(immediate({ ...ctx, issueIid: 2 }, async () => true)).resolves.toBe(true);
+    const lock = vi.spyOn(peer, 'withAdvisoryLock');
+    updates.push(second.updateUnit(ctx, unit('two')));
+    await vi.waitFor(() => expect(lock).toHaveBeenCalledWith('gitlab-overview:21:1', expect.any(Function), { timeoutSeconds: 15 }));
+    expect(read).toHaveBeenCalledOnce();
+  } finally {
+    resume.resolve();
+    await Promise.all(updates);
+  }
+  expect(notes).toHaveLength(3);
+  expect(overview()).toContain('交付 one');
+  expect(overview()).toContain('交付 two');
+  const tables = await db.client.query(`SELECT TABLE_NAME AS name FROM information_schema.tables
+    WHERE table_schema = DATABASE() AND table_name <> 'detent_schema_migrations' ORDER BY table_name`);
+  expect(tables.map(row => row.name)).toEqual(['approval_proposals', 'approval_votes', 'inbox']);
 });
 
 it('serializes refreshes across projectors, retains pending progress and skips identical Note writes', async () => {
@@ -620,6 +656,7 @@ async function control(overrides: Partial<ControlPlaneOptions> = {}) {
     webhookToken: 'webhook', callbackSecret: 'callback', killSwitchSecret: 'emergency', turnSecret: 'turn',
     inbox: new ControlPlaneInbox(f.testDb.client), approvalEvidence, ...overrides,
   });
+  cleanup.push(() => server.stopRecovery());
   const post = (path: string, data: unknown, headers: Record<string,string>) =>
     server.handle(new Request('http://detent' + path, { method: 'POST', body: JSON.stringify(data), headers }));
   const webhook = (payload: unknown, eventId: string, token = 'webhook') => post('/webhooks/gitlab', payload, {
@@ -632,6 +669,103 @@ async function control(overrides: Partial<ControlPlaneOptions> = {}) {
 const note = (body: string, speaker = 7) => ({
   object_kind: 'note', project: { id: 21 }, issue: { iid: 1 }, user: { id: speaker, username: 'user' + speaker },
   object_attributes: { noteable_type: 'Issue', note: body, action: 'create' },
+});
+
+function controlWithoutP0(sql: MysqlClient) {
+  const { client } = gitlab();
+  return {
+    projectId: 21, botUserId, client, approvals: registry(sql), inbox: new ControlPlaneInbox(sql),
+    projector: new OverviewProjector(client, { throttleMs: 0 }), webhookToken: 'webhook',
+    callbackSecret: 'callback', turnSecret: 'turn', onError: vi.fn(),
+    onTurn: vi.fn<ControlPlaneOptions['onTurn']>(async () => 'result'),
+  };
+}
+
+it('runs without P0 and rejects partial or shared kill switch credentials', async () => {
+  const sql = { query: vi.fn().mockResolvedValue([]) } as unknown as MysqlClient;
+  const config = controlWithoutP0(sql);
+  const killSwitch = new ShrinkOnlyKillSwitch(sql, {});
+  for (const partial of [{ killSwitch }, { killSwitchSecret: 'emergency' }])
+    expect(() => createControlPlaneServer({ ...config, ...partial })).toThrow('KILL_SWITCH_CONFIG_INCOMPLETE');
+  expect(() => createControlPlaneServer({ ...config, killSwitch, killSwitchSecret: config.callbackSecret }))
+    .toThrow('DISTINCT_SECRETS_REQUIRED');
+  const server = createControlPlaneServer(config);
+  cleanup.push(() => server.stopRecovery());
+  expect((await server.handle(new Request('http://detent/healthz'))).status).toBe(200);
+  expect((await server.handle(new Request('http://detent/callbacks/kill-switch', { method: 'POST' }))).status).toBe(404);
+  await server.drain();
+  expect(config.onError).not.toHaveBeenCalled();
+});
+
+it('keeps recovery scans single-flight, reports failures and waits for an in-flight scan on close', async () => {
+  vi.useFakeTimers();
+  const config = controlWithoutP0({ query: vi.fn().mockResolvedValue([]) } as unknown as MysqlClient);
+  for (const recoveryIntervalMs of [0, -1, 1.5, 2_147_483_648])
+    expect(() => createControlPlaneServer({ ...config, recoveryIntervalMs })).toThrow();
+  const pending = Promise.withResolvers<boolean>();
+  const failure = new StorageError('UNAVAILABLE');
+  const scan = vi.spyOn(config.inbox, 'hasClaimablePending').mockRejectedValueOnce(failure).mockReturnValue(pending.promise);
+  const drain = vi.spyOn(config.inbox, 'drain');
+  const server = createControlPlaneServer(config);
+  cleanup.push(() => server.stopRecovery());
+  await server.drain();
+  drain.mockClear();
+  await vi.advanceTimersByTimeAsync(14999);
+  expect(scan).not.toHaveBeenCalled();
+  await vi.advanceTimersByTimeAsync(45001);
+  expect(config.onError).toHaveBeenCalledWith(failure);
+  expect(scan).toHaveBeenCalledTimes(2);
+  server.emit('close');
+  expect(vi.getTimerCount()).toBe(0);
+  const stopped = vi.fn();
+  const stopping = server.stopRecovery().then(stopped);
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(stopped).not.toHaveBeenCalled();
+  pending.resolve(true);
+  await stopping;
+  await vi.advanceTimersByTimeAsync(15000);
+  expect(scan).toHaveBeenCalledTimes(2);
+  expect(drain).not.toHaveBeenCalled();
+});
+
+it('recovers an expired prefix and unclaimed work across Pods without a new webhook', async () => {
+  const db = await gitlabDatabase();
+  const old = new ControlPlaneInbox(db.client, { renewIntervalMs: 60000 });
+  await old.enqueue(comment);
+  await old.enqueue({ ...comment, eventId: 'e2', body: 'second' });
+  const claimed = Promise.withResolvers<void>();
+  const abandoned = Promise.withResolvers<void>();
+  const config = controlWithoutP0(db.createClient());
+  const original = old.drain(async () => {
+    claimed.resolve();
+    await abandoned.promise;
+  }, config.onError);
+  await claimed.promise;
+  await old.enqueue({ ...comment, eventId: 'e3', body: 'third' });
+  const server = createControlPlaneServer({ ...config, recoveryIntervalMs: 50 });
+  cleanup.push(() => server.stopRecovery());
+  const bodies = () => config.onTurn.mock.calls.map(([turn]) => turn.body);
+  try {
+    await server.drain(); // Finish startup while the other Pod still owns its lease.
+    expect(bodies()).toEqual([]);
+    await db.client.execute('UPDATE inbox SET lease_until=TIMESTAMPADD(SECOND, -1, UTC_TIMESTAMP(3)) WHERE row_kind=0');
+    await vi.waitFor(() => expect(bodies()).toEqual(['first\n\nsecond', 'third']), { timeout: 10000 });
+    await server.drain();
+    await old.enqueue({ ...comment, eventId: 'e4', unitId: 'b', body: 'unclaimed' });
+    await vi.waitFor(() => expect(bodies()).toEqual(['first\n\nsecond', 'third', 'unclaimed']), { timeout: 10000 });
+    await server.stopRecovery();
+    await server.drain();
+    await old.enqueue({ ...comment, eventId: 'e5', unitId: 'c', body: 'after stop' });
+    await new Promise(resolve => setTimeout(resolve, 150));
+    expect(await config.inbox.hasClaimablePending()).toBe(true);
+    expect(bodies()).toEqual(['first\n\nsecond', 'third', 'unclaimed']);
+  } finally {
+    abandoned.resolve();
+    await original;
+    await server.stopRecovery();
+    await server.drain();
+  }
+  expect(config.onError).not.toHaveBeenCalled();
 });
 
 it.each([['hot-chat', 120], ['lab', 1800]] as const)('issues %s tokens with a %i second TTL', async (mode, ttl) => {

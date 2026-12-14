@@ -77,7 +77,7 @@ flowchart TB
         OIDC["短期工作负载身份 OIDC"]
         LEDGER["被动式副作用清算账本 原子额度与围栏代次"]
         ENFORCER["七类操作族与目标侧强制约束"]
-        GUARD["独立仅缩权机械止血保护"]
+        GUARD["目标侧独立 P0 服务 · 仅缩权机械止血保护"]
     end
 
     PREVIEW --> AUTH
@@ -111,10 +111,13 @@ detent/
 │   └── execution/              # 七类操作族受保护适配与 OIDC 身份映射
 ├── storage/                    # MySQL 8 通用基础设施（分角色连接、严格 UTC 会话、事务、编解码与分域迁移）
 ├── clearinghouse/              # 极简被动式 ACID 副作用清算账本（零定时器、零业务词）
-├── effects/                    # 七类物理副作用原语契约、资源契约加载与出站能力代理
+├── effects/                    # 七类物理副作用原语契约、资源契约加载、出站能力代理与独立 P0 服务
 ├── verification/               # 多维孪生差分引擎、七重去相关预言机与三栏确认卡渲染
 ├── runtime/                    # 极薄入口、双速运行时、物理隔离 DSH 计算池、通用 MCP 与液态索引
 ├── gitlab/                     # 身份/受众过滤、单写者总览投影、延迟讨论串、三权批准与 CI 调度
+├── docker/
+│   ├── detent.Dockerfile       # 控制面、独立 P0 服务与迁移作业共用的运行镜像
+│   └── dsh-lab.Dockerfile      # Linux rootless 隔离工程池的原版 DSH 镜像
 ├── knowledge/                  # 经人类确认的业务潜规则约束与 Lesson 索引
 ├── solutions/                  # 凝胶/晶态可复用方案（合入默认零生产权；成熟度 ⊥ 权限）
 │   └── release/                # 容器渐进发布晶态特化方案（原镜像 CD 能力插件化沉淀）
@@ -131,7 +134,11 @@ detent/
 | **`clearinghouse/`** | 授权消费、累计预算原子扣减、冲突围栏代次与签名回执 | 定时器、主动调度、DAG 边或任何业务概念 |
 | **`effects/` + 目标资源侧** | 七类操作族执行、资源所有者契约强制、真实基线 CAS 与仅缩权止血 | 依赖模型口头承诺维持生产安全 |
 
+[控制面](../gitlab/src/server.ts) 的各 Pod 共用 MySQL 8 控制库，周期扫描未领取或租约过期的队列。总览投影默认按数据库、项目和 Issue 获取 MySQL 命名锁，在锁内重读、合并和发布 Note。
+
 [运行时存储](../runtime/migrations/001_init.sql) 使用 MySQL 8 控制库的独立迁移域。`runtime_units` 固定单元权限域，`runtime_domains` 维护密级高水位与租约，`runtime_sessions` 按模式保存原生快照，`liquid_artifacts` 追加脱敏先例。MCP 与 DSH 共用本轮临时工作区，轮末清理，跨 Pod 恢复无需持久本地目录。
+
+目标侧通过 `npm run start:kill-switch` 独立启动 [P0 服务](../effects/src/kill-switch-server.ts)。服务仅使用 `kill_switch` 连接池、独立签名密钥和按资源域配置的缩权动作白名单，向 `protections` 追加保护记录。目标侧写入守卫按保护代次执行约束。
 
 ---
 

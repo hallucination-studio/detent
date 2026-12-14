@@ -33,17 +33,55 @@ The benchmark runs both scenarios by default. Set `DETENT_LIVE_ONLY` to `323` or
 
 ## Control plane
 
-Configure a private `.env` from [.env.example](.env.example). Configure separate GitLab credentials, four distinct signing or webhook secrets and a turn-authenticated MCP endpoint. The optional trusted control provider supplies current approval evidence, batch resolution and pipeline projections. Choose `hot-chat` or `lab` with `DETENT_MODE`. The lowercase `provider` and `model` settings route DSH inference.
+Configure a private `.env` from [.env.example](.env.example). Give `GITLAB_WEBHOOK_TOKEN`, `DETENT_CALLBACK_SECRET` and `BOT_TURN_KEY` distinct values. Configure separate GitLab credentials and a turn-authenticated MCP endpoint. The optional trusted control provider supplies current approval evidence, batch resolution and pipeline projections. Choose `hot-chat` or `lab` with `DETENT_MODE`. The lowercase `provider` and `model` settings route DSH inference.
 
-Before startup, apply the [GitLab](gitlab/migrations) and [runtime](runtime/migrations) migrations to the MySQL 8 control database through [storage](storage/src/migrations.ts). Use separate role credentials in production. The runtime needs only disposable local scratch space. Each turn shares one domain lease between MCP and DSH. Heartbeats update only `runtime_domains`. Changed native Zstd logs flush once at turn end to `runtime_sessions`, retaining the original project segment for cross-Pod resume. To encrypt logs, set the same 64-hex-character `DETENT_SESSION_ENCRYPTION_KEY` on every replica. Keep this key and all MySQL credentials out of workers.
+Use `npm run db:migrate -- --role <role> --domain <domain>` with migration credentials for the target MySQL 8 database. Apply both the [GitLab](gitlab/migrations) and [runtime](runtime/migrations) domains to the shared control database before starting replicas.
 
 ```sh
+npm run db:migrate -- --role control --domain gitlab
+npm run db:migrate -- --role control --domain runtime
 npm run start:detent
 ```
 
-GitLab sends Issue, Note, Pipeline and Deployment events to `POST /webhooks/gitlab`. Signed callbacks use `POST /callbacks/reconcile` and `POST /callbacks/kill-switch`. Liveness is available at `GET /healthz`.
+The server listens on `HOST` and `PORT` (defaults `0.0.0.0:3000`). GitLab sends Issue, Note, Pipeline and Deployment events to `POST /webhooks/gitlab`. Signed receipt callbacks use `POST /callbacks/reconcile`. Liveness is available at `GET /healthz`.
+
+Each replica checks the inbox at startup and every 15 seconds for unclaimed queues and expired leases. A takeover replays the claimed prefix before later events, even when no new webhook arrives. Shutdown stops the scan and drains deliveries. For overview writes, the CLI uses a database-scoped MySQL advisory lock from the `control` pool. It rereads, merges and publishes the Note under one lock per project and Issue. A trusted provider can override `serializeIssue`.
+
+The runtime needs only disposable local scratch space. Each turn shares one domain lease between MCP and DSH. Heartbeats update only `runtime_domains`. Changed native Zstd logs flush once at turn end to `runtime_sessions`, retaining the original project segment for cross-Pod resume. To encrypt logs, set the same 64-hex-character `DETENT_SESSION_ENCRYPTION_KEY` on every replica. Keep this key and all MySQL credentials out of workers.
 
 [Protected jobs](.gitlab-ci.yml) use purpose-specific OIDC tokens and a Runner-owned [provider](gitlab/src/dispatcher.ts) at `/etc/detent/runner.mjs`. The provider supplies trusted facts, a migrated MySQL 8 ledger with a persistent signing key of at least 32 bytes, and scoped target adapters. Keep these out of candidate workspaces. The [owner contracts](trust/resource-owners), [standing rules](trust/authorization/standing-grants.yml) and [knowledge records](knowledge/constraints.yml) are examples requiring owner configuration.
+
+## Standalone P0 protection
+
+Run the [shrink-only service](effects/src/kill-switch-server.ts) at the target with only `DETENT_STORAGE_PROFILE`, `DETENT_KILL_SWITCH_MYSQL_*`, a dedicated `DETENT_KILL_SWITCH_SECRET` and a scope-to-action allowlist in `DETENT_SHRINK_ACTIONS`. Apply the [effects migration](effects/migrations) with migration credentials. The service account needs only `SELECT` and `INSERT` on `protections`.
+
+```sh
+npm run db:migrate -- --role kill_switch --domain effects
+npm run start:kill-switch
+```
+
+The service exposes `GET /healthz` and `POST /callbacks/kill-switch`. Sign the exact JSON bytes (up to 64 KiB) with HMAC-SHA256 and send the hex digest in `x-detent-signature`, optionally prefixed with `sha256=`. The body contains `resourceScope`, `action` and an optional UUID `requestId`. Reuse that ID for retries to receive the same protection epoch. The control plane mounts this callback only when configured with its own copy of `DETENT_KILL_SWITCH_SECRET` and the target settings.
+
+## Kubernetes images
+
+Build the [service image](docker/detent.Dockerfile) and the [isolated lab image](docker/dsh-lab.Dockerfile) from the repository root.
+
+```sh
+docker build -f docker/detent.Dockerfile -t detent:local .
+docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .
+```
+
+The service image runs as `node` with read-only application files in `/app`. Provide writable scratch space at `/tmp` and separate role credentials for each workload.
+
+| Workload | Command in the service image |
+| --- | --- |
+| Control plane (default) | `node dist/gitlab/src/server.js` |
+| Standalone P0 | `node dist/effects/src/kill-switch-server.js` |
+| Migration Job or init container | `node dist/scripts/apply-migrations.js --role <role> --domain <domain>` |
+
+P0 listens on `HOST`. It uses `DETENT_KILL_SWITCH_PORT` first, then `PORT`, and defaults to `3001` when both are unset. The image sets `PORT=3000`. Set `DETENT_KILL_SWITCH_PORT=3001` on the P0 workload to use port 3001.
+
+For Linux labs, provision a rootless Docker daemon and CLI on the launcher, preload the lab image, and set `DETENT_LINUX_DOCKER_BIN` and `DETENT_LINUX_DSH_IMAGE` to match. Set `DETENT_LINUX_PROXY_NETWORK` to an internal network for the MCP and inference proxies. The default is isolated networking (`none`).
 
 ## Reuse and release
 

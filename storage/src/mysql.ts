@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { createPool, type ExecuteValues, type Pool, type PoolConnection, type ResultSetHeader,
   type RowDataPacket } from 'mysql2/promise';
 import { fromMysqlUtcDatetime, safeNumber, unsignedBigInt } from './codecs.js';
@@ -53,12 +54,14 @@ class ConnectionExecutor implements MysqlExecutor {
 
 export class MysqlClient implements MysqlExecutor {
   private readonly pool: Pool;
+  private readonly database: string;
   private readonly initialized = new WeakSet<PoolConnection>();
   private readonly lockWaitTimeout: number;
   private closing?: Promise<void>;
 
   constructor(config: MysqlRoleConfig) {
     const { host, port, user, password, database, connectionLimit, ssl } = config;
+    this.database = database;
     this.lockWaitTimeout = config.lockWaitTimeoutSeconds;
     this.pool = createPool({
       host, port, user, password, database, connectionLimit, ssl,
@@ -123,6 +126,48 @@ export class MysqlClient implements MysqlExecutor {
   async ping(): Promise<boolean> {
     await this.withConnection(conn => conn.ping());
     return true;
+  }
+
+  async withAdvisoryLock<T>(name: string, work: () => Promise<T>,
+    options: { timeoutSeconds?: number } = {}): Promise<T> {
+    if (typeof name !== 'string' || !name.trim().length || !name.isWellFormed())
+      throw Error('INVALID_ADVISORY_LOCK_NAME');
+    const timeoutSeconds = options.timeoutSeconds ?? this.lockWaitTimeout;
+    if (!Number.isSafeInteger(timeoutSeconds) || timeoutSeconds < 0 || timeoutSeconds > 3600)
+      throw Error('INVALID_ADVISORY_LOCK_TIMEOUT');
+    const lockKey = 'detent:' + createHash('sha256').update(JSON.stringify([this.database, name])).digest('hex').slice(0, 56);
+    // MySQL named locks are reentrant per session. Keep this session checked out until release is certain.
+    const conn = await this.checkout();
+    let acquired = false;
+    let destroyed = false;
+    try {
+      try {
+        const [rows] = await conn.execute<RowDataPacket[]>('SELECT GET_LOCK(?, ?) AS locked', [lockKey, timeoutSeconds]);
+        const locked = rows[0]?.locked;
+        if (locked === null || locked === undefined) throw new StorageError('UNAVAILABLE');
+        if (Number(locked) !== 1) throw new StorageError('LOCK_WAIT_TIMEOUT');
+        acquired = true;
+      } catch (error) {
+        const failure = classifyMysqlError(error);
+        if (failure.kind !== 'LOCK_WAIT_TIMEOUT') {
+          destroyed = true;
+          conn.destroy();
+        }
+        throw failure;
+      }
+      return await work();
+    } finally {
+      if (acquired) {
+        try {
+          const [rows] = await conn.execute<RowDataPacket[]>('SELECT RELEASE_LOCK(?) AS released', [lockKey]);
+          if (Number(rows[0]?.released) !== 1) destroyed = true;
+        } catch {
+          destroyed = true;
+        }
+        if (destroyed) conn.destroy();
+      }
+      if (!destroyed) conn.release();
+    }
   }
 
   async transaction<T>(fn: (tx: MysqlExecutor) => Promise<T>, options: TransactionOptions = {}): Promise<T> {

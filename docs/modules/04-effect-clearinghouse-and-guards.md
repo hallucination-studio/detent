@@ -91,4 +91,8 @@ stateDiagram-v2
 适用于性能优化、成本调优、容量寻优等需要多轮动态反馈的场景。授权冻结硬性数值区间（如副本数、并发数）、最大变更次数、最大费用/时长与业务不变量红线（指标不可用或作用域变化立即停止），每次尝试仍经受保护端与清算账本核验记账。
 
 ### 3. 独立仅缩权 P0 止血原则
-目标侧预置的机械止血（限流、停消费、关闭非关键开关、降级读写）独立于 DSH、GitLab 与清算账本运行；应急通道严格遵循**仅缩权原则**（只能降低活动能力止损，禁止借 P0 授予新的业务写权），且普通交付作业不得覆盖更新的紧急保护状态。
+目标侧通过 `npm run start:kill-switch` 启动 [effects/src/kill-switch-server.ts](../../effects/src/kill-switch-server.ts)，独立于 DSH、GitLab 控制面和清算账本。服务仅依赖 `kill_switch` MySQL 8 连接池、签名密钥 `DETENT_KILL_SWITCH_SECRET` 和资源域动作白名单 `DETENT_SHRINK_ACTIONS`。部署时以迁移身份运行 `npm run db:migrate -- --role kill_switch --domain effects`，服务身份仅需对 `protections` 执行 `SELECT` 与 `INSERT`。
+
+服务提供 `GET /healthz` 与 `POST /callbacks/kill-switch`。端口依次取 `DETENT_KILL_SWITCH_PORT`、`PORT`、`3001`。调用方对最多 64 KiB 的原始 JSON 正文计算 HMAC-SHA256，在 `x-detent-signature` 中发送十六进制摘要，可加 `sha256=` 前缀。正文包含 `resourceScope`、`action` 和可选的 UUID `requestId`。
+
+**仅缩权原则**限定动作集为限流、暂停消费、关闭非关键功能、阻止新写入和降级只读。服务只追加白名单内的保护记录。相同请求 ID、资源域和动作的重试返回原保护代次，复用 ID 提交冲突的已准入动作返回 HTTP 409。目标写入守卫校验保护代次与保护状态，普通交付作业受最新保护约束。

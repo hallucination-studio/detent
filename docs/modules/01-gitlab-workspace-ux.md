@@ -24,7 +24,11 @@
 
 顶层互斥状态标签继续封顶 **5 个**（`bot::working`、`bot::waiting-approval`、`bot::deploying`、`bot::done`、`bot::blocked`），仅作为 Issue 列表与看板的粗粒度投影，**严禁将标签本身作为业务事件路由或执行控制的唯一真相源**。
 
-控制面默认监听 `0.0.0.0:3000`，可用 `HOST`、`PORT` 覆盖。部署时在 `control` 角色库应用 `gitlab/migrations`。Webhook 事件写入 MySQL 8 的 `inbox` 后应答。单条载荷上限 64 KiB，成功后清空正文并保留摘要。不同单元并行，同一队列按数据库时间续租。过期接管按 `claimed_through` 重放原批次，旧持有者无法清除新租约。处理器须容忍重放。
+部署时通过 `npm run db:migrate -- --role control --domain gitlab` 和 `npm run db:migrate -- --role control --domain runtime` 在共享控制库应用两组迁移。`npm run start:detent` 默认监听 `0.0.0.0:3000`，可用 `HOST`、`PORT` 覆盖。配置 `DETENT_KILL_SWITCH_SECRET` 时，控制面复用[目标侧 P0 服务](04-effect-clearinghouse-and-guards.md)的签名回调处理器。
+
+Webhook 事件写入 MySQL 8 的 `inbox` 后应答。单条载荷上限 64 KiB，成功后清空正文并保留摘要。不同单元并行，同一队列按数据库时间续租。过期接管先按 `claimed_through` 重放已领取前缀，再处理后续事件。完成时校验持有者和租约代次，处理器须容忍重放。
+
+每个 Pod 在启动和入队时唤醒投递器，后台默认每 15 秒扫描未领取或租约过期的待办队列，即使没有新 Webhook 也能恢复投递。`recoveryIntervalMs` 控制扫描间隔。定时器使用 `.unref()`，同一 Pod 同时最多执行一次扫描，并跳过本地正在处理的队列。关闭服务时 `stopRecovery()` 清除定时器并等待在途扫描结束，CLI 排空投递后关闭连接池。
 
 受保护 Runner 支持单个 RS256 公钥或按 `kid` 索引的 `publicKeys`。配置密钥集时仅接受已知 `kid`，作业退出时调用可选的 `close()`。
 
@@ -36,7 +40,8 @@
 
 1. **单写者全局活总览与节流进度流**
    - 由独立投影组件作为唯一写者维护总览 Note（实例具备可靠条件写入或正文明确托管时可选用 Description 受控区；跨团队超大交付可开中心仓追踪单并在原单留入口）。
-   - CLI 开启 `refreshBeforeWrite`。多 Pod 部署由控制面提供方注入跨实例的 `serializeIssue`，按项目和 Issue 串行执行读取、合并及发布。保留其他单元、待发布进度和最高检查点，正文相同时跳过 Note 写入。
+   - CLI 开启 `refreshBeforeWrite`，默认以 `createMysqlIssueLock` 实现 `serializeIssue`。各 Pod 复用 `control` 连接池，按数据库、项目和 Issue 获取 MySQL 命名锁（advisory lock），默认等待上限 15 秒。锁由同一连接持有和释放，GitLab 业务表仍为 `inbox`、`approval_proposals` 和 `approval_votes`。
+   - 投影组件在锁内重读、合并和发布总览 Note，保留其他单元、待发布进度和最高检查点，正文相同时跳过 Note 写入。不同 Issue 可并行更新。受信任的控制面提供方可通过 `serializeIssue` 覆盖默认互斥实现。
    - 面对分钟级深度工程任务（如 `#323` 冷启动多步调查与自主编码），投影组件按时间窗节流更新当前里程碑摘要（如“已读取快照 → 正在运行离线对账脚本 → 已进入独立验证”），**禁止为每一步探索追加新评论**。
 2. **延迟展开讨论串与通知预算**
    - 顺利推进的交付单元仅在总览表中占一行，详情下沉至 Pipeline 与 Artifacts。

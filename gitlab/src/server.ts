@@ -5,7 +5,8 @@ import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
 import { createRoleMysqlClient, decodeUtf8, encodeJsonBlob, encodeUtf8, fromMysqlUtcDatetime, isDuplicateKey,
   safeNumber, unsignedBigInt, type MysqlClient, type MysqlExecutor } from '../../storage/src/index.js';
-import { classificationSchema, digest, ShrinkOnlyKillSwitch, type EffectBatch } from '../../effects/src/index.js';
+import { classificationSchema, digest, handleKillSwitchRequest, parseShrinkActionsConfig,
+  ShrinkOnlyKillSwitch, type EffectBatch } from '../../effects/src/index.js';
 import { defaultTurnExp, DshRunner, SessionManager, signTurnToken, type ProgressMilestone, type RuntimeMode,
   type TurnBinding } from '../../runtime/src/index.js';
 import { ApprovalRegistry, parseShortCodeReply, type ApprovalProposal } from './approvals.js';
@@ -192,6 +193,15 @@ export class ControlPlaneInbox {
     }
   }
 
+  async hasClaimablePending(): Promise<boolean> {
+    const queues = await this.#client.query<{ queue_key: Buffer }>(
+      `SELECT DISTINCT p.queue_key FROM inbox p
+       JOIN inbox q ON q.row_kind=0 AND q.record_key=p.queue_key
+       WHERE p.pending=1 AND (q.lease_owner IS NULL OR q.lease_until <= UTC_TIMESTAMP(3))`,
+    );
+    return queues.some(({ queue_key }) => !this.#active.has(decodeUtf8(queue_key)));
+  }
+
   async drain(handle: (event: Event) => Promise<void>, onError: (error: unknown) => void): Promise<void> {
     const queues = await this.#client.query<{ queue_key: Buffer }>('SELECT DISTINCT queue_key FROM inbox WHERE pending=1');
     await Promise.all(queues.map(({ queue_key: queue }) => {
@@ -203,6 +213,11 @@ export class ControlPlaneInbox {
       return worker;
     }));
   }
+}
+
+export function createMysqlIssueLock(client: MysqlClient, timeoutSeconds = 15) {
+  return <T>(ctx: IssueContext, work: () => Promise<T>): Promise<T> =>
+    client.withAdvisoryLock('gitlab-overview:' + ctx.projectId + ':' + ctx.issueIid, work, { timeoutSeconds });
 }
 
 interface PipelineIdentity {
@@ -224,13 +239,14 @@ export interface ControlPlaneOptions extends ControlPlaneProviders {
   botUserId: number;
   webhookToken: string;
   callbackSecret: string;
-  killSwitchSecret: string;
+  killSwitchSecret?: string;
   turnSecret: string;
   inbox: ControlPlaneInbox;
+  recoveryIntervalMs?: number;
   client: Pick<GitLabClient, 'checkSpeakerAccess' | 'resolveIssueAudience' | 'probeCapabilities'>;
   approvals: ApprovalRegistry;
   projector: OverviewProjector;
-  killSwitch: ShrinkOnlyKillSwitch;
+  killSwitch?: ShrinkOnlyKillSwitch;
   onTurn: (turn: { mode: RuntimeMode; binding: TurnBinding; token: string; body: string;
     onProgress: (event: ProgressMilestone) => void }) => Promise<string>;
   onError?: (error: unknown) => void;
@@ -246,8 +262,12 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
   const { client, approvals, projector, inbox, projectId, botUserId } = options;
   id.parse(projectId);
   id.parse(botUserId);
-  const secrets = [options.webhookToken, options.callbackSecret, options.killSwitchSecret, options.turnSecret];
-  if (secrets.some(s => !s) || new Set(secrets).size !== secrets.length) throw Error('DISTINCT_SECRETS_REQUIRED');
+  if ((options.killSwitch !== undefined) !== (options.killSwitchSecret !== undefined))
+    throw Error('KILL_SWITCH_CONFIG_INCOMPLETE');
+  const secrets = [options.webhookToken, options.callbackSecret, options.turnSecret,
+    ...(options.killSwitchSecret !== undefined ? [options.killSwitchSecret] : [])];
+  if (secrets.some(s => !s?.trim()) || new Set(secrets).size !== secrets.length) throw Error('DISTINCT_SECRETS_REQUIRED');
+  const recoveryIntervalMs = z.int().positive().max(2_147_483_647).parse(options.recoveryIntervalMs ?? 15_000);
   const report = options.onError ?? (() => console.error('CONTROL_PLANE_EVENT_FAILED'));
   const capabilities = client.probeCapabilities(projectId).catch(() => ({
     protectedEnvironments: false, multiApproverRules: false, codeowners: false,
@@ -368,6 +388,21 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     });
   }
   wake(); // Recover deliveries committed before a process restart.
+  let stopped = false;
+  let recovering: Promise<void> | undefined;
+  const recoveryTimer = setInterval(() => {
+    if (stopped) return;
+    recovering ??= inbox.hasClaimablePending()
+      .then(found => { if (found && !stopped) wake(); })
+      .catch(report)
+      .finally(() => { recovering = undefined; });
+  }, recoveryIntervalMs).unref();
+  async function stopRecovery() {
+    stopped = true;
+    clearInterval(recoveryTimer);
+    await recovering;
+  }
+
   async function accept(event: Event) {
     if (event.projectId !== projectId) return response(403);
     if (await inbox.enqueue(event)) wake();
@@ -412,27 +447,24 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     if (path === '/healthz' && request.method === 'GET') return response(200);
     if (request.method !== 'POST' || !['/webhooks/gitlab', '/callbacks/kill-switch', '/callbacks/reconcile'].includes(path))
       return response(404);
+    if (path === '/callbacks/kill-switch') {
+      if (!options.killSwitch || !options.killSwitchSecret) return response(404);
+      return handleKillSwitchRequest(request, {
+        secret: options.killSwitchSecret, killSwitch: options.killSwitch, onError: report,
+      });
+    }
     const webhookRequest = path === '/webhooks/gitlab';
-    const emergency = path === '/callbacks/kill-switch';
     const headers = request.headers;
     const raw = Buffer.from(await request.arrayBuffer());
     if (raw.length > limit) return response(413);
     if (webhookRequest) {
       if (!equal(headers.get('x-gitlab-token'), options.webhookToken)) return response(401);
     } else {
-      const key = emergency ? options.killSwitchSecret : options.callbackSecret;
-      const signature = createHmac('sha256', key).update(raw).digest('hex');
+      const signature = createHmac('sha256', options.callbackSecret).update(raw).digest('hex');
       if (!equal(headers.get('x-detent-signature')?.replace(/^sha256=/, '') ?? null, signature)) return response(401);
     }
     try {
       const payload: unknown = JSON.parse(raw.toString('utf8'));
-      if (emergency) {
-        // P0 deliberately has no dependency on the inbox, GitLab, approval store or clearinghouse.
-        const { resourceScope, action, requestId } = z.strictObject({ resourceScope: str, action: z.enum([
-          'throttle_rate', 'pause_consumer', 'disable_non_critical_feature', 'block_new_writes', 'degrade_readonly',
-        ]), requestId: z.uuid().optional() }).parse(payload);
-        return Response.json(await options.killSwitch.trigger(resourceScope, action, requestId));
-      }
       if (webhookRequest) {
         const uuid = headers.get('idempotency-key') ?? headers.get('x-gitlab-event-uuid') ?? sha(raw.toString()).toString('hex');
         return await webhook(payload, 'gitlab-' + str.max(240).parse(uuid));
@@ -442,7 +474,7 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     } catch (error) {
       if (error instanceof Error && error.message === 'STORAGE_PAYLOAD_TOO_LARGE') return response(413);
       if (error instanceof SyntaxError || error instanceof z.ZodError) return response(400);
-      if (error instanceof Error && ['SHRINK_ONLY_VIOLATION', 'UNKNOWN_PROPOSAL', 'PROPOSAL_SUPERSEDED',
+      if (error instanceof Error && ['UNKNOWN_PROPOSAL', 'PROPOSAL_SUPERSEDED',
         'BASELINE_DRIFTED'].includes(error.message)) return response(403);
       report(error);
       return response(503);
@@ -468,7 +500,8 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
       res.writeHead(500).end();
     }
   });
-  return Object.assign(server, { handle, drain });
+  server.on('close', () => { void stopRecovery(); });
+  return Object.assign(server, { handle, drain, stopRecovery });
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
@@ -489,8 +522,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     (await import(pathToFileURL(resolve(env.DETENT_CONTROL_PROVIDER)).href)).default : {};
   const secrets = {
     webhookToken: required('GITLAB_WEBHOOK_TOKEN'), callbackSecret: required('DETENT_CALLBACK_SECRET'),
-    turnSecret: required('BOT_TURN_KEY'), killSwitchSecret: required('DETENT_KILL_SWITCH_SECRET'),
+    turnSecret: required('BOT_TURN_KEY'),
   };
+  const killSwitchSecret = env.DETENT_KILL_SWITCH_SECRET || undefined;
   const key = env.DETENT_SESSION_ENCRYPTION_KEY;
   if (key !== undefined && !/^[a-fA-F0-9]{64}$/.test(key)) throw Error('INVALID_SESSION_ENCRYPTION_KEY');
   const controlClient = createRoleMysqlClient('control', env);
@@ -498,13 +532,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const runner = new DshRunner(sessions);
   const inbox = new ControlPlaneInbox(controlClient);
   const approvals = new ApprovalRegistry(controlClient, providers.resolveBatch);
-  const killSwitch = new ShrinkOnlyKillSwitch(createRoleMysqlClient('kill_switch', env),
-    JSON.parse(env.DETENT_SHRINK_ACTIONS ?? '{}'), { ownsClient: true });
+  const killSwitch = killSwitchSecret ? new ShrinkOnlyKillSwitch(createRoleMysqlClient('kill_switch', env),
+    parseShrinkActionsConfig(env.DETENT_SHRINK_ACTIONS), { ownsClient: true }) : undefined;
   const server = createControlPlaneServer({
     ...providers, ...secrets, botUserId, projectId, client,
-    inbox, approvals, killSwitch,
-    projector: new OverviewProjector(client, { refreshBeforeWrite: true, serializeIssue: providers.serializeIssue,
-      extraSecrets: [...Object.values(secrets), env.DEEPSEEK_API_KEY ?? ''] }),
+    inbox, approvals, killSwitch, killSwitchSecret,
+    projector: new OverviewProjector(client, { refreshBeforeWrite: true,
+      serializeIssue: providers.serializeIssue ?? createMysqlIssueLock(controlClient),
+      extraSecrets: [...Object.values(secrets), ...(killSwitchSecret ? [killSwitchSecret] : []), env.DEEPSEEK_API_KEY ?? ''] }),
     selectMode: providers.selectMode ?? (() => z.enum(['lab', 'hot-chat']).parse(env.DETENT_MODE ?? 'hot-chat')),
     onTurn: ({ binding, mode, token, body, onProgress }) => sessions.runExclusive(binding, mode, async session => {
       const { workspace } = session;
@@ -517,11 +552,14 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const host = env.HOST ?? '0.0.0.0';
   server.listen(id.max(65535).parse(Number(env.PORT ?? 3000)), host);
   async function shutdown() {
+    const stopping = server.stopRecovery();
     await new Promise<void>(resolve => server.close(() => resolve()));
     try {
+      await stopping;
       await server.drain();
     } finally {
-      await Promise.all([inbox.close(), approvals.close(), killSwitch.close(), sessions.close(), controlClient.close()]);
+      await Promise.all([inbox.close(), approvals.close(), ...(killSwitch ? [killSwitch.close()] : []),
+        sessions.close(), controlClient.close()]);
     }
   }
   let closing: Promise<void> | undefined;

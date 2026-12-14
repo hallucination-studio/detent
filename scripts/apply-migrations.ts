@@ -1,9 +1,9 @@
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { CLEARINGHOUSE_MIGRATIONS_DIR } from '../clearinghouse/src/index.js';
-import { EFFECTS_MIGRATIONS_DIR } from '../effects/src/index.js';
-import { GITLAB_MIGRATIONS_DIR } from '../gitlab/src/index.js';
-import { RUNTIME_MIGRATIONS_DIR } from '../runtime/src/index.js';
+import { CLEARINGHOUSE_MIGRATIONS_DIR } from '../clearinghouse/src/migrations.js';
+import { EFFECTS_MIGRATIONS_DIR } from '../effects/src/migrations.js';
+import { GITLAB_MIGRATIONS_DIR } from '../gitlab/src/migrations.js';
+import { RUNTIME_MIGRATIONS_DIR } from '../runtime/src/migrations.js';
 import { applyMigrations, createRoleMysqlClient, loadSqlMigrations, type StorageRole } from '../storage/src/index.js';
 
 const DOMAINS = [

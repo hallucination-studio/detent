@@ -11,4 +11,5 @@ export * from './families/job-run-bounded.js';
 export * from './families/pointer-switch.js';
 export * from './gateway.js';
 export * from './kill-switch.js';
+export * from './kill-switch-server.js';
 export { EFFECTS_MIGRATIONS_DIR } from './migrations.js';

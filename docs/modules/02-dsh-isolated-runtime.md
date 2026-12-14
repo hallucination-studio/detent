@@ -45,6 +45,14 @@
 | **Linux 生产 / CI** | Rootless 容器（`--read-only` 根文件系统 + 无特权能力 + 独立网络命名空间）/ gVisor / Kata / Firecracker MicroVM | 仅挂载当前任务 `0700` 可写工作区与只读快照/只读液态先例；零宿主机卷、零清算库挂载、零生产网路由、CPU/内存/磁盘/时长硬配额 |
 | **macOS 本地开发与实测** | 内核 `sandbox-exec` Seatbelt 约束整个 DSH 运行时与全部 `bash` 子进程 | 默认拒绝一切文件读写与跨进程探测；仅放行当前任务工作区/会话/临时目录可写，放行只读快照与只读液态先例，放行最小系统只读路径（`/`、`/dev`、`/bin`、`/usr`、`/System`、`/Library`、`/opt/homebrew`、`/private/etc`、`/private/var/db/timezone`、`/private/var/db/dyld`、`/private/preboot` 及运行依赖）；内核级拒绝读取清算数据库凭据与签名密钥、隐藏真值与宿主机其他目录 |
 
+Linux 工程池使用 [docker/dsh-lab.Dockerfile](../../docker/dsh-lab.Dockerfile) 构建独立的原版 DSH 镜像。在仓库根目录运行 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .`，将镜像预装到启动器使用的 rootless Docker 守护进程中。驱动通过当前用户的 `/run/user/<uid>/docker.sock` 核验 rootless 模式，启动时使用 `--pull=never`。
+
+| 启动器变量 | 用途与默认值 |
+| --- | --- |
+| `DETENT_LINUX_DOCKER_BIN` | Docker CLI 路径，默认 `/usr/bin/docker` |
+| `DETENT_LINUX_DSH_IMAGE` | 预装的工程池镜像，默认 `detent-dsh:0.2.3-alpha.4` |
+| `DETENT_LINUX_PROXY_NETWORK` | 仅连接 MCP 与推理代理的内部网络，如 `detent-internal`。驱动核验 `Internal=true`，留空时使用 `--network=none` |
+
 - **白名单 `workerEnv`**：完整替换父进程环境，仅传入运行基础变量、模型网关参数、`BOT_MCP_URL` 与本轮短期 `BOT_TURN_TOKEN`。清算密钥、GitLab 高权令牌、目标管理员凭据绝对禁止进入 Worker 进程环境；启动前核验工作区与会话目录不存在 `.env` 或 `.credentials.yaml`。
 - **单轮生命周期**：入口用一次 `runExclusive` 包住 MCP 和 DSH，共用权限为 `0700` 的临时工作区、会话目录和临时文件目录。外层硬超时约束 `session.run()` 并核验 `finishReason`，退出时清理全部临时目录。MySQL 凭据与快照密钥仅留在宿主侧。
 - **MySQL 8 租约**：`runtime_units` 固定单元与权限域的绑定。项目、Issue 和权限域共同标识 `runtime_domains` 热行，密级只升不降。两种模式共用租约，同一管理器排队，跨实例冲突返回 `SESSION_LEASE_HELD`。租期默认 45 秒，默认每 10 秒仅续写热行，以数据库时间、持有者和代次为准。

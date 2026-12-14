@@ -7,6 +7,7 @@
   },
   "scripts": {
     "start:detent": "node --env-file-if-exists=.env --import tsx gitlab/src/server.ts",
+    "start:kill-switch": "node --env-file-if-exists=.env --import tsx effects/src/kill-switch-server.ts",
     "db:migrate": "node --env-file-if-exists=.env --import tsx scripts/apply-migrations.ts",
     "bench:live": "node --env-file-if-exists=.env --import tsx scripts/run-live-open-delivery.ts",
     "typecheck": "tsc --noEmit",

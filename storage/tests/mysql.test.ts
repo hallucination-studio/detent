@@ -188,8 +188,78 @@ describe('transaction fault handling', () => {
       commit: vi.fn(), rollback: vi.fn(), connection: physical };
     const pool = { getConnection: vi.fn(async () => ({ ...conn })), end: vi.fn().mockResolvedValue(undefined) };
     vi.mocked(mysql.createPool).mockReturnValueOnce(pool as unknown as mysql.Pool);
-    return { conn, client: createRoleMysqlClient('control', shared) };
+    return { pool, conn, client: createRoleMysqlClient('control', shared) };
   }
+
+  it('holds one session through advisory work and unlocks before returning it', async () => {
+    const { pool, conn, client } = fixture();
+    conn.execute.mockResolvedValueOnce([[{ locked: 1 }]]).mockResolvedValueOnce([[{ released: 1 }]]);
+    const work = vi.fn(async () => {
+      expect(conn.execute).toHaveBeenCalledOnce();
+      expect(conn.release).not.toHaveBeenCalled();
+      return 42;
+    });
+    await expect(client.withAdvisoryLock('shared', work)).resolves.toBe(42);
+    expect(work).toHaveBeenCalledOnce();
+    expect(pool.getConnection).toHaveBeenCalledOnce();
+    const key = conn.execute.mock.calls[0][1][0];
+    expect(key).toMatch(/^detent:[a-f0-9]{56}$/);
+    expect(conn.execute.mock.calls).toEqual([
+      ['SELECT GET_LOCK(?, ?) AS locked', [key, 3]], ['SELECT RELEASE_LOCK(?) AS released', [key]],
+    ]);
+    expect(conn.execute.mock.invocationCallOrder[1]).toBeLessThan(conn.release.mock.invocationCallOrder[0]);
+    expect(conn.release).toHaveBeenCalledOnce();
+    expect(conn.destroy).not.toHaveBeenCalled();
+    await client.close();
+  });
+
+  it('returns the session without running work on an advisory lock timeout', async () => {
+    const { conn, client } = fixture();
+    conn.execute.mockResolvedValueOnce([[{ locked: 0 }]]);
+    const work = vi.fn();
+    await expect(client.withAdvisoryLock('shared', work, { timeoutSeconds: 0 }))
+      .rejects.toMatchObject({ kind: 'LOCK_WAIT_TIMEOUT' });
+    expect(conn.execute).toHaveBeenCalledOnce();
+    expect(conn.execute.mock.calls[0][1][1]).toBe(0);
+    expect(work).not.toHaveBeenCalled();
+    expect(conn.release).toHaveBeenCalledOnce();
+    expect(conn.destroy).not.toHaveBeenCalled();
+    await client.close();
+  });
+
+  it.each([null, undefined, 'disconnect'])('discards a session after uncertain GET_LOCK (%s)', async locked => {
+    const { conn, client } = fixture();
+    if (locked === 'disconnect') conn.execute.mockRejectedValueOnce({ code: 'ECONNRESET' });
+    else conn.execute.mockResolvedValueOnce([[{ locked }]]);
+    const work = vi.fn();
+    await expect(client.withAdvisoryLock('shared', work)).rejects.toMatchObject({ kind: 'UNAVAILABLE' });
+    expect(work).not.toHaveBeenCalled();
+    expect(conn.destroy).toHaveBeenCalledOnce();
+    expect(conn.release).not.toHaveBeenCalled();
+    await client.close();
+  });
+
+  it.each([0, null, 'disconnect'])('discards a session after uncertain RELEASE_LOCK (%s)', async released => {
+    const { conn, client } = fixture();
+    conn.execute.mockResolvedValueOnce([[{ locked: 1 }]]);
+    if (released === 'disconnect') conn.execute.mockRejectedValueOnce({ code: 'EPIPE' });
+    else conn.execute.mockResolvedValueOnce([[{ released }]]);
+    await expect(client.withAdvisoryLock('shared', async () => 'done')).resolves.toBe('done');
+    expect(conn.destroy).toHaveBeenCalledOnce();
+    expect(conn.release).not.toHaveBeenCalled();
+    await client.close();
+  });
+
+  it('rejects invalid advisory locks before checkout', async () => {
+    const { pool, client } = fixture();
+    const work = vi.fn();
+    for (const name of ['', '  ', '\ud800', 1 as unknown as string])
+      await expect(client.withAdvisoryLock(name, work)).rejects.toThrow('INVALID_ADVISORY_LOCK_NAME');
+    for (const timeoutSeconds of [-1, 0.5, 3601, NaN, Infinity])
+      await expect(client.withAdvisoryLock('shared', work, { timeoutSeconds })).rejects.toThrow('INVALID_ADVISORY_LOCK_TIMEOUT');
+    expect(pool.getConnection).not.toHaveBeenCalled();
+    await client.close();
+  });
 
   it('does not run caller work or release a partially initialized connection', async () => {
     const { conn, client } = fixture();
@@ -263,6 +333,43 @@ describe('MySQL 8 integration', () => {
     db = await createTestDatabase([{ domain: 'storage', migrations }]);
   }, 15000);
   afterAll(async () => { await db?.close(); }, 15000);
+
+  it('serializes advisory work across pools and supports immediate timeout', async () => {
+    const peer = db.createClient();
+    const order: string[] = [];
+    const contender = vi.fn(async () => { order.push('second'); });
+    let waiting: Promise<void> | undefined;
+    await db.client.withAdvisoryLock('shared', async () => {
+      order.push('first');
+      await expect(peer.withAdvisoryLock('shared', contender, { timeoutSeconds: 0 }))
+        .rejects.toMatchObject({ kind: 'LOCK_WAIT_TIMEOUT' });
+      waiting = peer.withAdvisoryLock('shared', contender);
+      await new Promise(resolve => setTimeout(resolve, 50));
+      order.push('first finished');
+    });
+    await waiting;
+    expect(order).toEqual(['first', 'first finished', 'second']);
+  });
+
+  it('allows different names and different databases to lock concurrently', async () => {
+    const peer = db.createClient();
+    const other = await createTestDatabase();
+    try {
+      await db.client.withAdvisoryLock('shared', async () => {
+        const immediate = { timeoutSeconds: 0 };
+        await expect(peer.withAdvisoryLock('distinct', async () => true, immediate)).resolves.toBe(true);
+        await expect(other.client.withAdvisoryLock('shared', async () => true, immediate)).resolves.toBe(true);
+      });
+    } finally {
+      await other.close();
+    }
+  });
+
+  it('releases advisory locks on caller failure and preserves the error', async () => {
+    const failure = Error('work failed');
+    await expect(db.client.withAdvisoryLock('shared', async () => { throw failure; })).rejects.toBe(failure);
+    await expect(db.createClient().withAdvisoryLock('shared', async () => true, { timeoutSeconds: 0 })).resolves.toBe(true);
+  });
 
   it('checks out strict UTC sessions with the configured lock timeout', async () => {
     const client = db.createClient({ connectionLimit: 2, lockWaitTimeoutSeconds: 5 });

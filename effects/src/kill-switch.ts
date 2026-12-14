@@ -4,6 +4,7 @@ import { decodeUtf8, encodeUtf8, encodeUuid, isDuplicateKey, MAX_TEXT_ID_BYTES, 
 
 const actions = ['throttle_rate', 'pause_consumer', 'disable_non_critical_feature',
   'block_new_writes', 'degrade_readonly'] as const;
+export const SHRINK_ACTIONS = actions;
 export type ShrinkAction = typeof actions[number];
 
 export interface KillSwitchOptions {

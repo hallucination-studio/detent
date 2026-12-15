@@ -33,7 +33,11 @@ The benchmark runs both scenarios by default. Set `DETENT_LIVE_ONLY` to `323` or
 
 ## Control plane
 
-Configure a private `.env` from [.env.example](.env.example). Give `GITLAB_WEBHOOK_TOKEN`, `DETENT_CALLBACK_SECRET` and `BOT_TURN_KEY` distinct values. Configure separate GitLab credentials and a turn-authenticated MCP endpoint. The optional trusted control provider supplies current approval evidence, batch resolution and pipeline projections. Choose `hot-chat` or `lab` with `DETENT_MODE`. The lowercase `provider` and `model` settings route DSH inference.
+Configure a private `.env` from [.env.example](.env.example). Give `GITLAB_WEBHOOK_TOKEN`, `DETENT_CALLBACK_SECRET` and `BOT_TURN_KEY` distinct values. Configure separate GitLab credentials. Choose `hot-chat` or `lab` with `DETENT_MODE`. The lowercase `provider` and `model` settings route DSH inference.
+
+`DETENT_CONTROL_PROVIDER` points to a trusted module whose default export is a [provider object or factory](gitlab/src/server.ts). It can supply approval evidence, batch resolution and pipeline projections. The CLI uses `BOT_MCP_URL` by default. An optional `prepareTurn` supplies the MCP endpoint and extra read-only paths under the session lease. Its `finalize` hook can return a `TurnOutcome` with a summary and status. Strings and omitted statuses mean `done`. Both `waiting_approval` and `deploying` keep the discussion open. The CLI calls the turn’s `close` on exit and the provider’s `close` after draining deliveries.
+
+[Turn-scoped MCP](runtime/src/mcp-server.ts) binds to loopback on a dynamic port by default. Use `listen.host` and `listen.port` for the bind address and `listen.publicUrl` for the full endpoint reachable through a proxy. Hot chat exposes only `read_task_context`. Only labs require a verifier, gateway and clearinghouse.
 
 Use `npm run db:migrate -- --role <role> --domain <domain>` with migration credentials for the target MySQL 8 database. Apply both the [GitLab](gitlab/migrations) and [runtime](runtime/migrations) domains to the shared control database before starting replicas.
 
@@ -64,7 +68,7 @@ The service exposes `GET /healthz` and `POST /callbacks/kill-switch`. Sign the e
 
 ## Kubernetes images
 
-Build the [service image](docker/detent.Dockerfile) and the [isolated lab image](docker/dsh-lab.Dockerfile) from the repository root.
+Build the [service image](docker/detent.Dockerfile) and the [isolated lab image](docker/dsh-lab.Dockerfile) from the repository root. Both default to `node:24-slim`. Pass `--build-arg NODE_BASE_IMAGE=node:26.15.0` to use that cached base for all stages.
 
 ```sh
 docker build -f docker/detent.Dockerfile -t detent:local .
@@ -88,5 +92,7 @@ For Linux labs, provision a rootless Docker daemon and CLI on the launcher, prel
 MySQL `liquid_artifacts` stores immutable scripts and evidence up to 512 KiB each. Audience-filtered lists read only IDs and compact indexes up to 2048 bytes. Labs receive authorized files in a temporary read-only directory. Gel and crystal solutions require a human-reviewed manifest with an owner, value rationale, TTL and paired [evaluations](evaluations). The protected provider passes the complete revision and referenced regular blobs to [evaluateEvolutionMr](gitlab/src/evolution-gate.ts) and returns its `allowed` decision. Lifecycle audits revoke automatic recommendation on expiry or drift and preserve evidence. **Maturity grants no production authority.**
 
 The release plugin builds an `EffectBatch` from trusted build and pre-production evidence, the dependency graph, SQL diff and current baseline. For execution the protected caller passes `JumpServerAdapter.executionContract(owner)` to the gateway before reservation. The adapter also supports independent reconciliation during a freeze. DDL requires T4 review, with explicit acceptance for destructive changes. Each canary increase needs fresh evidence. A failed probe calls for a target-side hold and a restore capability pinned to the approved anchor.
+
+`HttpJumpServerTransport.execute` returns the submission receipt immediately by default. For asynchronous jobs, set `settleWaitMs` (0–120000) and `pollIntervalMs` (100–10000, default 1000). The gateway independently verifies the effect after polling ends.
 
 See the [design principles](design.md), [development rules](AGENTS.md), [architecture](docs/CORE.md) and [acceptance matrix](docs/MVP.md).

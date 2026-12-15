@@ -26,9 +26,13 @@
 
 部署时通过 `npm run db:migrate -- --role control --domain gitlab` 和 `npm run db:migrate -- --role control --domain runtime` 在共享控制库应用两组迁移。`npm run start:detent` 默认监听 `0.0.0.0:3000`，可用 `HOST`、`PORT` 覆盖。配置 `DETENT_KILL_SWITCH_SECRET` 时，控制面复用[目标侧 P0 服务](04-effect-clearinghouse-and-guards.md)的签名回调处理器。
 
+`DETENT_CONTROL_PROVIDER` 指向受信模块，默认导出提供方对象或同步、异步工厂。工厂通过 [ControlPlaneProviderContext](../../gitlab/src/server.ts) 取得调度器、审批登记表和总览投影器等共享实例。`prepareTurn` 在会话租约内提供本轮 MCP 端点，默认端点取自 `BOT_MCP_URL`。运行成功后可由 `finalize` 生成 `TurnOutcome`，退出本轮时调用可选的 `close`。
+
+`onTurn` 返回字符串或带 `summary` 的对象，状态默认 `done`。总览保留 `waiting_approval` 与 `deploying`，仅在 `done` 时关闭该单元的讨论串。
+
 Webhook 事件写入 MySQL 8 的 `inbox` 后应答。单条载荷上限 64 KiB，成功后清空正文并保留摘要。不同单元并行，同一队列按数据库时间续租。过期接管先按 `claimed_through` 重放已领取前缀，再处理后续事件。完成时校验持有者和租约代次，处理器须容忍重放。
 
-每个 Pod 在启动和入队时唤醒投递器，后台默认每 15 秒扫描未领取或租约过期的待办队列，即使没有新 Webhook 也能恢复投递。`recoveryIntervalMs` 控制扫描间隔。定时器使用 `.unref()`，同一 Pod 同时最多执行一次扫描，并跳过本地正在处理的队列。关闭服务时 `stopRecovery()` 清除定时器并等待在途扫描结束，CLI 排空投递后关闭连接池。
+每个 Pod 在启动和入队时唤醒投递器，后台默认每 15 秒扫描未领取或租约过期的待办队列，即使没有新 Webhook 也能恢复投递。`recoveryIntervalMs` 控制扫描间隔。定时器使用 `.unref()`，同一 Pod 同时最多执行一次扫描，并跳过本地正在处理的队列。关闭服务时 `stopRecovery()` 清除定时器并等待在途扫描结束，CLI 排空投递后调用提供方可选的 `close()`，随后关闭连接池。
 
 受保护 Runner 支持单个 RS256 公钥或按 `kid` 索引的 `publicKeys`。配置密钥集时仅接受已知 `kid`，作业退出时调用可选的 `close()`。
 

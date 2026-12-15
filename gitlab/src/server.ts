@@ -7,10 +7,11 @@ import { createRoleMysqlClient, decodeUtf8, encodeJsonBlob, encodeUtf8, fromMysq
   safeNumber, unsignedBigInt, type MysqlClient, type MysqlExecutor } from '../../storage/src/index.js';
 import { classificationSchema, digest, handleKillSwitchRequest, parseShrinkActionsConfig,
   ShrinkOnlyKillSwitch, type EffectBatch } from '../../effects/src/index.js';
-import { defaultTurnExp, DshRunner, SessionManager, signTurnToken, type ProgressMilestone, type RuntimeMode,
-  type TurnBinding } from '../../runtime/src/index.js';
+import { defaultTurnExp, DshRunner, SessionManager, signTurnToken, type ActiveSession, type ProgressMilestone,
+  type RuntimeEndpoint, type RuntimeMode, type TurnBinding } from '../../runtime/src/index.js';
 import { ApprovalRegistry, parseShortCodeReply, type ApprovalProposal } from './approvals.js';
 import { GitLabClient } from './client.js';
+import { PipelineDispatcher } from './dispatcher.js';
 import { OverviewProjector, type DeliveryUnitView, type IssueContext } from './projector.js';
 
 const id = z.int().positive();
@@ -224,6 +225,39 @@ interface PipelineIdentity {
   projectId: number; type: 'pipeline' | 'deployment'; id: number;
 }
 type PipelineProjection = Omit<PipelineEvent, 'projectId' | 'type' | 'eventId' | 'unitId'>;
+export type TurnOutcome = string | {
+  summary: string;
+  status?: 'done' | 'waiting_approval' | 'deploying';
+};
+const turnResult = z.strictObject({
+  summary: z.string(), status: z.enum(['done', 'waiting_approval', 'deploying']).default('done'),
+});
+
+export interface PreparedTurn {
+  endpoint: RuntimeEndpoint;
+  readonlyPaths?: string[];
+  env?: NodeJS.ProcessEnv;
+  close?: () => Promise<void>;
+  finalize?: (result: { finalText: string }) => TurnOutcome | Promise<TurnOutcome>;
+}
+
+export interface ControlPlaneProviderContext {
+  projectId: number;
+  botUserId: number;
+  client: GitLabClient;
+  controlClient: MysqlClient;
+  dispatcher: PipelineDispatcher;
+  sessions: SessionManager;
+  runner: DshRunner;
+  turnSecret: string;
+  env: NodeJS.ProcessEnv;
+  getApprovals: () => ApprovalRegistry;
+  getProjector: () => OverviewProjector;
+}
+export type ControlPlaneProviderModule =
+  | ControlPlaneProviders
+  | ((context: ControlPlaneProviderContext) => ControlPlaneProviders | Promise<ControlPlaneProviders>);
+
 export interface ControlPlaneProviders {
   serializeIssue?: <T>(ctx: IssueContext, work: () => Promise<T>) => Promise<T>;
   resolveBatch?: (proposal: ApprovalProposal) => EffectBatch | Promise<EffectBatch>;
@@ -233,6 +267,9 @@ export interface ControlPlaneProviders {
     Promise<{ roles: string[]; independent: boolean; isBot: boolean; baselineDigest: string }>;
   resolvePipeline?: (event: PipelineIdentity) => Promise<PipelineProjection | undefined>;
   selectMode?: (comment: Comment) => RuntimeMode | Promise<RuntimeMode>;
+  prepareTurn?: (input: { mode: RuntimeMode; binding: TurnBinding; token: string; body: string;
+    session: ActiveSession }) => Promise<PreparedTurn>;
+  close?: () => Promise<void>;
 }
 export interface ControlPlaneOptions extends ControlPlaneProviders {
   projectId: number;
@@ -248,7 +285,7 @@ export interface ControlPlaneOptions extends ControlPlaneProviders {
   projector: OverviewProjector;
   killSwitch?: ShrinkOnlyKillSwitch;
   onTurn: (turn: { mode: RuntimeMode; binding: TurnBinding; token: string; body: string;
-    onProgress: (event: ProgressMilestone) => void }) => Promise<string>;
+    onProgress: (event: ProgressMilestone) => void }) => Promise<TurnOutcome>;
   onError?: (error: unknown) => void;
 }
 
@@ -354,12 +391,13 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
       classification: audienceLevel, status: 'working', impactSummary: '已受理', updatedAt: now() };
     try {
       await projector.updateUnit(ctx, unit);
-      const answer = await options.onTurn({
+      const outcome = await options.onTurn({
         mode, binding, token: signTurnToken(binding, options.turnSecret), body: event.body,
         onProgress: milestone => { void projector.onProgress(ctx, unitId, milestone).catch(report); },
       });
-      await projector.updateUnit(ctx, { ...unit, status: 'done', impactSummary: answer, updatedAt: now() });
-      await projector.resolveUnitThread(ctx, unitId);
+      const result = typeof outcome === 'string' ? { summary: outcome, status: 'done' as const } : turnResult.parse(outcome);
+      await projector.updateUnit(ctx, { ...unit, status: result.status, impactSummary: result.summary, updatedAt: now() });
+      if (result.status === 'done') await projector.resolveUnitThread(ctx, unitId);
     } catch (error) {
       const failed = { ...unit, status: 'blocked' as const, impactSummary: '处理未完成，请检查运行记录。', updatedAt: now() };
       await projector.updateUnit(ctx, failed);
@@ -518,7 +556,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
     pipelineToken: required('DETENT_PIPELINE_TOKEN'),
     projectClassifications: JSON.parse(env.DETENT_PROJECT_CLASSIFICATIONS ?? '{}'),
   });
-  const providers: ControlPlaneProviders = env.DETENT_CONTROL_PROVIDER ?
+  const dispatcher = new PipelineDispatcher(client);
+  const loaded: ControlPlaneProviderModule = env.DETENT_CONTROL_PROVIDER ?
     (await import(pathToFileURL(resolve(env.DETENT_CONTROL_PROVIDER)).href)).default : {};
   const secrets = {
     webhookToken: required('GITLAB_WEBHOOK_TOKEN'), callbackSecret: required('DETENT_CALLBACK_SECRET'),
@@ -531,22 +570,38 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const sessions = new SessionManager(controlClient, { encryptionKey: key ? Buffer.from(key, 'hex') : undefined });
   const runner = new DshRunner(sessions);
   const inbox = new ControlPlaneInbox(controlClient);
-  const approvals = new ApprovalRegistry(controlClient, providers.resolveBatch);
+  // Factories can obtain both instances during initialization. Resolve their hooks at call time.
+  let providers: ControlPlaneProviders = typeof loaded === 'function' ? {} : loaded;
+  const approvals = new ApprovalRegistry(controlClient, typeof loaded === 'function' ? proposal => {
+    if (!providers.resolveBatch) throw Error('FROZEN_BATCH_REQUIRED');
+    return providers.resolveBatch(proposal);
+  } : providers.resolveBatch);
+  const serializeIssue = createMysqlIssueLock(controlClient);
+  const projector = new OverviewProjector(client, { refreshBeforeWrite: true,
+    serializeIssue: (ctx, work) => (providers.serializeIssue ?? serializeIssue)(ctx, work),
+    extraSecrets: [...Object.values(secrets), ...(killSwitchSecret ? [killSwitchSecret] : []), env.DEEPSEEK_API_KEY ?? ''] });
+  if (typeof loaded === 'function') {
+    providers = await loaded({ projectId, botUserId, client, controlClient, dispatcher, sessions, runner,
+      turnSecret: secrets.turnSecret, env, getApprovals: () => approvals, getProjector: () => projector });
+  }
   const killSwitch = killSwitchSecret ? new ShrinkOnlyKillSwitch(createRoleMysqlClient('kill_switch', env),
     parseShrinkActionsConfig(env.DETENT_SHRINK_ACTIONS), { ownsClient: true }) : undefined;
   const server = createControlPlaneServer({
     ...providers, ...secrets, botUserId, projectId, client,
-    inbox, approvals, killSwitch, killSwitchSecret,
-    projector: new OverviewProjector(client, { refreshBeforeWrite: true,
-      serializeIssue: providers.serializeIssue ?? createMysqlIssueLock(controlClient),
-      extraSecrets: [...Object.values(secrets), ...(killSwitchSecret ? [killSwitchSecret] : []), env.DEEPSEEK_API_KEY ?? ''] }),
+    inbox, approvals, projector, killSwitch, killSwitchSecret,
     selectMode: providers.selectMode ?? (() => z.enum(['lab', 'hot-chat']).parse(env.DETENT_MODE ?? 'hot-chat')),
     onTurn: ({ binding, mode, token, body, onProgress }) => sessions.runExclusive(binding, mode, async session => {
-      const { workspace } = session;
-      const endpoint = { binding, mode, workspace, token, url: required('BOT_MCP_URL'), readonlyPaths: [] };
-      const input = { prompt: body, endpoint, session, onProgress };
-      const result = await (mode === 'lab' ? runner.runIsolatedLab(input) : runner.runHotChat(input));
-      return result.finalText;
+      const prepared: PreparedTurn = providers.prepareTurn
+        ? await providers.prepareTurn({ mode, binding, token, body, session })
+        : { endpoint: { binding, mode, workspace: session.workspace, token, url: required('BOT_MCP_URL'), readonlyPaths: [] } };
+      try {
+        const input = { prompt: body, endpoint: prepared.endpoint, readonlyPaths: prepared.readonlyPaths,
+          env: prepared.env, session, onProgress };
+        const result = await (mode === 'lab' ? runner.runIsolatedLab(input) : runner.runHotChat(input));
+        return prepared.finalize ? await prepared.finalize(result) : result.finalText;
+      } finally {
+        await prepared.close?.();
+      }
     }),
   });
   const host = env.HOST ?? '0.0.0.0';
@@ -558,8 +613,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       await stopping;
       await server.drain();
     } finally {
-      await Promise.all([inbox.close(), approvals.close(), ...(killSwitch ? [killSwitch.close()] : []),
-        sessions.close(), controlClient.close()]);
+      try {
+        await providers.close?.();
+      } finally {
+        await Promise.all([inbox.close(), approvals.close(), ...(killSwitch ? [killSwitch.close()] : []),
+          sessions.close(), controlClient.close()]);
+      }
     }
   }
   let closing: Promise<void> | undefined;

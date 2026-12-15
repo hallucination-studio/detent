@@ -45,7 +45,7 @@
 | **Linux 生产 / CI** | Rootless 容器（`--read-only` 根文件系统 + 无特权能力 + 独立网络命名空间）/ gVisor / Kata / Firecracker MicroVM | 仅挂载当前任务 `0700` 可写工作区与只读快照/只读液态先例；零宿主机卷、零清算库挂载、零生产网路由、CPU/内存/磁盘/时长硬配额 |
 | **macOS 本地开发与实测** | 内核 `sandbox-exec` Seatbelt 约束整个 DSH 运行时与全部 `bash` 子进程 | 默认拒绝一切文件读写与跨进程探测；仅放行当前任务工作区/会话/临时目录可写，放行只读快照与只读液态先例，放行最小系统只读路径（`/`、`/dev`、`/bin`、`/usr`、`/System`、`/Library`、`/opt/homebrew`、`/private/etc`、`/private/var/db/timezone`、`/private/var/db/dyld`、`/private/preboot` 及运行依赖）；内核级拒绝读取清算数据库凭据与签名密钥、隐藏真值与宿主机其他目录 |
 
-Linux 工程池使用 [docker/dsh-lab.Dockerfile](../../docker/dsh-lab.Dockerfile) 构建独立的原版 DSH 镜像。在仓库根目录运行 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .`，将镜像预装到启动器使用的 rootless Docker 守护进程中。驱动通过当前用户的 `/run/user/<uid>/docker.sock` 核验 rootless 模式，启动时使用 `--pull=never`。
+Linux 工程池使用 [docker/dsh-lab.Dockerfile](../../docker/dsh-lab.Dockerfile) 构建独立的原版 DSH 镜像。在仓库根目录运行 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .`，将镜像预装到启动器使用的 rootless Docker 守护进程中。工程池与[控制面镜像](../../docker/detent.Dockerfile) 均支持构建参数 `NODE_BASE_IMAGE`，默认 `node:24-slim`。驱动通过当前用户的 `/run/user/<uid>/docker.sock` 核验 rootless 模式，启动时使用 `--pull=never` 与 `--user 0:0`（在 rootless 用户命名空间内映射为宿主机非特权启动者 UID/GID，配合 `--read-only` 与 `--cap-drop=ALL` 保持 `0700` 挂载目录归属一致）。
 
 | 启动器变量 | 用途与默认值 |
 | --- | --- |
@@ -68,5 +68,6 @@ Linux 工程池使用 [docker/dsh-lab.Dockerfile](../../docker/dsh-lab.Dockerfil
    - 任何跨会话返回中心 Issue 的结果必须经信息流密级校验，禁止低权限会话继承高权限历史上下文。
 2. **重要事实脱离 Session 可恢复**：即便清空全部 DSH Session，系统依然能仅凭 GitLab、清算账本、目标系统与签名回执完整还原“已发生什么、已授权什么、哪些未结清、当前能否继续”。
 3. **短期作用域 `BOT_TURN_TOKEN`**：每次唤醒由入口签发短期 HMAC 令牌，绑定 `{ projectId, issueIid, unitId, trustDomain, speakerId, speakerUsername, audienceLevel, triggerEventId, eventKind, exp }`，经传输层注入 MCP `Authorization` 头；服务端绝不采信模型参数中的身份声明，异常一律 fail-closed。
-   - `hot-chat` 有效期 120 秒，仅注册 `read_task_context`。`lab` 有效期 1800 秒，提供[五个通用 MCP 工具](03-capability-mcp-and-oracles.md)。运行时按令牌剩余时间收紧执行期限，余量充足时预留 2 秒关闭时间。过期立即拒绝并返回 `EXPIRED_TURN_TOKEN`。
+   - `hot-chat` 有效期 120 秒，仅注册 `read_task_context`。`lab` 有效期 1800 秒，提供[五个通用 MCP 工具](03-capability-mcp-and-oracles.md)。仅 `lab` 要求同时提供 `verifier`、`gateway` 和 `clearinghouse`，缺项即返回 `LAB_DEPENDENCIES_REQUIRED`。运行时按令牌剩余时间收紧执行期限，余量充足时预留 2 秒关闭时间。过期立即拒绝并返回 `EXPIRED_TURN_TOKEN`。
+   - [单轮 MCP 服务](../../runtime/src/mcp-server.ts) 默认监听本机回环地址的动态端口。`listen.host` 和 `listen.port` 指定绑定地址，`listen.publicUrl` 指定容器或代理可达的完整 MCP 地址。控制面提供方的 `prepareTurn` 可返回该端点、额外只读路径和轮末清理函数。
    - 运行遥测将未缓存输入、缓存读写与输出分别计数。未完成轮次从末次 `turn/end` 提取脱敏诊断。[开放交付基准](../../scripts/run-live-open-delivery.ts) 在执行结束后离线分析根会话与子代理事件，分别统计模型重试、失败等待、工具累计时长与并发跨度。

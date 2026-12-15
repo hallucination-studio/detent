@@ -27,12 +27,13 @@
 
 - `storage/` 提供中性 MySQL 8 基础设施。生产配置仅取角色专属变量，连接使用 TLS 与严格 UTC 会话。`withAdvisoryLock` 按数据库名与逻辑锁名限定作用域，同一专用连接负责获取和释放锁，锁状态不确定时销毁连接。仅在确认回滚后有界重试锁冲突，提交结果不确定时禁止自动重放。集成测试仅创建和清理本次生成的 `detent_test_*` 库。
 - GitLab 控制面使用 `control` 连接池，仅维护 `inbox`、`approval_proposals`、`approval_votes` 三张业务表。各 Pod 默认每 15 秒扫描未领取和租约过期的待办队列，退出时停止扫描并排空投递。队列按数据库时间续租，接管先重放已领取前缀，完成时核对持有者与租约代次。审批按版本与投票人集合复核，漂移先提交失效再拒绝。CLI 默认复用 `control` 池的 MySQL 命名锁实现 `serializeIssue`，无需额外建表。各 Pod 在同一项目和 Issue 的锁内重读、合并和发布总览 Note。
+- `DETENT_CONTROL_PROVIDER` 指向默认导出对象或工厂的受信模块。`prepareTurn` 在会话租约内准备 MCP 端点，轮末调用可选的 `finalize` 和本轮 `close`，排空投递后调用提供方的 `close`。`TurnOutcome` 保留 `waiting_approval` 和 `deploying`，仅 `done` 关闭讨论串。
 - 目标侧独立 P0 服务 [effects/src/kill-switch-server.ts](effects/src/kill-switch-server.ts) 通过 `npm run start:kill-switch` 启动，仅依赖 `kill_switch` 连接池、`DETENT_KILL_SWITCH_SECRET` 与 `DETENT_SHRINK_ACTIONS`。控制面配置独立止血密钥时复用相同的仅缩权回调。
-- `npm run db:migrate -- --role <role> --domain <domain>` 按角色和迁移域部署。控制库应用 `gitlab`、`runtime`，止血库应用 `effects`。[docker/detent.Dockerfile](docker/detent.Dockerfile) 构建控制面、独立 P0 与迁移作业共用的非特权镜像。[docker/dsh-lab.Dockerfile](docker/dsh-lab.Dockerfile) 单独构建 Linux rootless 工程池使用的原版 DSH 镜像。
+- `npm run db:migrate -- --role <role> --domain <domain>` 按角色和迁移域部署。控制库应用 `gitlab`、`runtime`，止血库应用 `effects`。[docker/detent.Dockerfile](docker/detent.Dockerfile) 构建控制面、独立 P0 与迁移作业共用的非特权镜像。[docker/dsh-lab.Dockerfile](docker/dsh-lab.Dockerfile) 单独构建 Linux rootless 工程池使用的原版 DSH 镜像。两者均支持构建参数 `NODE_BASE_IMAGE`，默认 `node:24-slim`。
 - `EffectClearinghouse` 接收 `MysqlClient` 和至少 32 字节的显式签名密钥。资源域行锁保护预算与围栏，全局审计行锁保护连续序号与 SHA-256 滚动摘要。聚合回执复用已验签且两条链均未变化的检查点。`markMayHaveApplied` 提交结果不确定时禁止发送和中止，保留持久状态供独立核查。
 - 运行时通过 `control` 连接池使用独立的 `runtime` 迁移。每轮 MCP 与 DSH 共用一次 `runExclusive`，退出清空临时目录。按单元、权限域、模式快照依次加锁，续租仅写 `runtime_domains`。轮末仅在摘要变化时校验租约与版本并写一次 `runtime_sessions`，保留原始项目目录名与主、子会话 Zstd 日志。
 - `liquid_artifacts` 仅追加，脚本与实证各限 512 KiB。按受众筛选先例时只读标识和最多 2048 字节的索引，授权文件仅在当前轮只读展开。
 - 原版 DSH `0.2.3-alpha.4` 的两套配置均禁用桌面提示插件 `deliverable-file-references` 和 `file-reference-local`，保留时间上下文、待办和原生子代理。工程池 `lab-bash` 仅前台执行（`enableRunInBackground: false`），默认 30 秒，显式 `timeoutMs` 上限 600 秒。
-- `hot-chat` 的令牌有效期为 120 秒，仅注册 `read_task_context`。`lab` 的令牌有效期为 1800 秒。运行期限受令牌到期时间约束，余量充足时预留关闭时间。
+- `hot-chat` 的令牌有效期为 120 秒，仅注册 `read_task_context`。`lab` 的令牌有效期为 1800 秒。仅 `lab` 启动 MCP 时必须提供 `verifier`、`gateway` 和 `clearinghouse`。单轮 MCP 通过 `listen.host`、`listen.port` 绑定地址，`listen.publicUrl` 指定 DSH 可达的端点。运行期限受令牌到期时间约束，余量充足时预留关闭时间。
 - `verify_effect` 仅接受 `candidate_file_path`、`batch` 二者之一。`reconcile_and_read_receipt` 对整个资源域对账，执行前返回资源视图，执行后以 `receiptScope: 'grant'` 和 `change_digest` 标定当前授权。异常仅投影审计白名单，以 `targetRef` 和 `attemptId` 关联，遵守 `referencePolicy: 'OPAQUE_AUDIT_ONLY'`。
 - 临时入口脚本与复现实证须脱敏归档。`archive_liquid_artifact` 要求本次授权回执已结清，未结清返回 `SETTLED_RECEIPT_REQUIRED`。[开放交付基准](scripts/run-live-open-delivery.ts) 由 `npm run bench:live` 启动，脚本调用观测仅用于诊断，宿主补存不计入代理归档。

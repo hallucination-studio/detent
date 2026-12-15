@@ -267,6 +267,49 @@ it('requires live positive evidence and all four budgets even with the standing 
     { unfinishedObservations: 1 }, { cumulativeImpact: 6 }]) expect(admit(change).admitted).toBe(false);
 });
 
+const httpConfig = { baseUrl: 'https://jms.test', accessKeyId: 'test-id', signingKey: 'test-key',
+  jobId: job, probeUrl: 'https://probe.test/probe/orders/prod' };
+
+it('validates JumpServer completion polling limits', () => {
+  for (const bounds of [{ settleWaitMs: -1 }, { settleWaitMs: 120_001 }, { settleWaitMs: 1.5 },
+    { pollIntervalMs: 99 }, { pollIntervalMs: 10_001 }, { pollIntervalMs: 100.5 }])
+    expect(() => new HttpJumpServerTransport({ ...httpConfig, ...bounds })).toThrow();
+  expect(() => new HttpJumpServerTransport({ ...httpConfig, settleWaitMs: 120_000, pollIntervalMs: 10_000 })).not.toThrow();
+});
+
+it.each([
+  { scenario: 'disabled by default', options: {}, polls: 0, elapsed: 0 },
+  { scenario: 'absent then running then succeeded', options: { settleWaitMs: 5000 }, polls: 3, elapsed: 3000 },
+  { scenario: 'still running at timeout', options: { settleWaitMs: 250, pollIntervalMs: 100 }, polls: 3, elapsed: 250 },
+  { scenario: 'read failure', options: { settleWaitMs: 5000, pollIntervalMs: 100 }, polls: 1, elapsed: 100 },
+  { scenario: 'failed job', options: { settleWaitMs: 5000, pollIntervalMs: 100 }, polls: 1, elapsed: 100 },
+])('returns the original JumpServer receipt once with polling $scenario', async ({ scenario, options, polls, elapsed }) => {
+  const item = batch.items[0];
+  const externalKey = item.effectId;
+  const context = { resourceScope, effectId: externalKey, targetDigest: digest(item), idempotencyKey: externalKey,
+    fencingEpoch: 1, protectionEpoch: 0, authorizedTargetsDigest: fingerprints(batch).authorizedTargetsDigest };
+  const submit = vi.fn(async () => Response.json({ job: { id: job } }));
+  const transport = new HttpJumpServerTransport({ ...httpConfig, ...options, fetch: submit });
+  const read = vi.spyOn(transport, 'readReality').mockResolvedValue({ externalKey, state: 'running' });
+  if (scenario === 'absent then running then succeeded')
+    read.mockResolvedValueOnce({ externalKey, state: 'absent' }).mockResolvedValueOnce({ externalKey, state: 'running' })
+      .mockResolvedValueOnce({ externalKey, state: 'succeeded' });
+  if (scenario === 'read failure') read.mockRejectedValueOnce(Error('PROBE_HTTP_503'));
+  if (scenario === 'failed job') read.mockResolvedValueOnce({ externalKey, state: 'failed' });
+  vi.useFakeTimers();
+  try {
+    const start = Date.now();
+    const result = transport.execute({ externalKey, item, context, gitSha: plan.attestation.gitSha,
+      imageDigest: plan.attestation.imageDigest });
+    await vi.runAllTimersAsync();
+    await expect(result).resolves.toEqual({ job });
+    expect(Date.now() - start).toBe(elapsed);
+    expect(submit).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledTimes(polls);
+    if (polls) expect(read).toHaveBeenCalledWith({ externalKey, resourceScope, targetId: item.targetId });
+  } finally { vi.useRealTimers(); }
+});
+
 it('signs JumpServer AccessKey headers, probes live canary SLOs and combines execution + probe reality', async () => {
   const date = 'Mon, 14 Dec 2026 10:00:00 GMT';
   const signed = signJumpServerHeaders({

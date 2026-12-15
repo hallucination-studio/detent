@@ -2,7 +2,8 @@
 # Control Plane: ["node", "dist/gitlab/src/server.js"]
 # Standalone P0 Kill Switch: ["node", "dist/effects/src/kill-switch-server.js"]
 # Migrations InitContainer/Job: ["node", "dist/scripts/apply-migrations.js", "--role", "<role>", "--domain", "<domain>"]
-FROM node:24-slim AS builder
+ARG NODE_BASE_IMAGE=node:24-slim
+FROM ${NODE_BASE_IMAGE} AS builder
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --ignore-scripts --no-audit --no-fund
@@ -17,12 +18,12 @@ COPY solutions/ solutions/
 COPY scripts/ scripts/
 RUN npm run build
 
-FROM node:24-slim AS prod-deps
+FROM ${NODE_BASE_IMAGE} AS prod-deps
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 
-FROM node:24-slim
+FROM ${NODE_BASE_IMAGE}
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates \
   && rm -rf /var/lib/apt/lists/*

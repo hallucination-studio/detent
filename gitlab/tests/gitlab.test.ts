@@ -1,10 +1,16 @@
+import { spawn } from 'node:child_process';
 import { createHmac, generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
+import { once } from 'node:events';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { digest, fingerprints, ShrinkOnlyKillSwitch } from '../../effects/src/index.js';
 import { fixture, population } from '../../effects/tests/fixtures.js';
 import { applyMigrations, loadSqlMigrations, StorageError, type MysqlClient } from '../../storage/src/index.js';
 import { createTestDatabase } from '../../storage/tests/mysql-harness.js';
-import { verifyTurnToken } from '../../runtime/src/index.js';
+import { RUNTIME_MIGRATIONS_DIR, verifyTurnToken } from '../../runtime/src/index.js';
 import { ApprovalRegistry, ControlPlaneInbox, createControlPlaneServer, createMysqlIssueLock,
   GITLAB_MIGRATIONS_DIR, GitLabClient, OverviewProjector,
   overviewMarker, parseShortCodeReply, PipelineDispatcher, redactOutbound, runProtectedJob,
@@ -519,6 +525,79 @@ it('runs protected verification, grant execution, scheduled recovery, expiry aud
 
 const comment = { ...ctx, unitId: 'a', eventId: 'e1', type: 'comment' as const, username: 'a', speakerId: 7, body: 'first' };
 
+it('loads a CLI provider factory, finalizes within the lease and closes each turn before shutdown', async () => {
+  const { client, config } = await gitlabDatabase();
+  await applyMigrations(client, 'runtime', loadSqlMigrations(RUNTIME_MIGRATIONS_DIR));
+  const inbox = new ControlPlaneInbox(client);
+  await inbox.enqueue({ ...comment, type: 'issue' });
+  await inbox.enqueue({ ...comment, eventId: 'e2', body: 'second' });
+  const dir = mkdtempSync(join(tmpdir(), 'detent-provider-'));
+  cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'provider.mjs');
+  writeFileSync(path, `
+    import assert from 'node:assert/strict';
+    export default async ({ client, runner, dispatcher, getApprovals, getProjector }) => {
+      assert.equal(typeof dispatcher.dispatchIndependentVerify, 'function');
+      assert.equal(typeof getApprovals().registerProposal, 'function');
+      client.probeCapabilities = async () => ({});
+      client.checkSpeakerAccess = async () => true;
+      client.resolveIssueAudience = async () => 'internal';
+      getProjector().updateUnit = async (_, unit) => console.log(unit.status, unit.impactSummary);
+      getProjector().openUnitThreadIfNeeded = async () => {};
+      runner.runIsolatedLab = async ({ endpoint, prompt, session, readonlyPaths }) => {
+        assert.equal(endpoint.workspace, session.workspace);
+        assert.deepEqual(readonlyPaths, [session.workspace]);
+        return { finalText: prompt };
+      };
+      runner.runHotChat = async () => { throw Error('offline failure'); };
+      return {
+        selectMode: event => event.type === 'issue' ? 'lab' : 'hot-chat',
+        async prepareTurn({ mode, session, binding, token, body }) {
+          assert.ok(await session.verifyLease());
+          return {
+            endpoint: { mode, binding, token, workspace: session.workspace, url: 'http://localhost/mcp', readonlyPaths: [] },
+            readonlyPaths: [session.workspace],
+            async finalize({ finalText }) {
+              assert.ok(await session.verifyLease());
+              console.log('finalize', body);
+              return { status: 'waiting_approval', summary: finalText };
+            },
+            async close() { console.log('closed', mode); }
+          };
+        },
+        async close() { console.log('closed provider'); }
+      };
+    };
+  `);
+  const probe = createServer().listen(0, '127.0.0.1');
+  await once(probe, 'listening');
+  const address = probe.address();
+  await new Promise<void>(resolve => probe.close(() => resolve()));
+  if (!address || typeof address === 'string') throw Error('TCP_PORT_REQUIRED');
+  const child = spawn(process.execPath, ['--import', 'tsx', 'gitlab/src/server.ts'], { env: {
+    PATH: process.env.PATH, HOST: '127.0.0.1', PORT: String(address.port), DETENT_CONTROL_PROVIDER: path,
+    DETENT_PROJECT_ID: String(ctx.projectId), GITLAB_BOT_ID: String(botUserId), GITLAB_URL: options.baseUrl,
+    GITLAB_TOKEN: options.collabToken, GITLAB_READ_TOKEN: options.readToken, DETENT_PIPELINE_TOKEN: options.pipelineToken,
+    GITLAB_WEBHOOK_TOKEN: 'webhook', DETENT_CALLBACK_SECRET: 'callback', BOT_TURN_KEY: 'turn',
+    MYSQL_HOST: config.host, MYSQL_PORT: String(config.port), MYSQL_USER: config.user, MYSQL_PASSWORD: config.password,
+    MYSQL_DATABASE: config.database, MYSQL_CONNECT_TIMEOUT_MS: String(config.connectTimeoutMs),
+    MYSQL_SSL_REJECT_UNAUTHORIZED: String(config.ssl.rejectUnauthorized),
+    MYSQL_SSL_CA: config.ssl.ca ? process.env.DETENT_CONTROL_MYSQL_SSL_CA ?? process.env.MYSQL_SSL_CA : undefined,
+  } });
+  const exited = once(child, 'exit');
+  let output = '';
+  child.stdout.on('data', chunk => { output += chunk; });
+  try {
+    await vi.waitFor(() => expect(output).toContain('blocked'), { timeout: 15000 });
+    child.kill('SIGTERM');
+    await expect(exited).resolves.toEqual([0, null]);
+    expect(output.trim().split('\n').filter(line => !line.startsWith('working ') && !line.startsWith('blocked ')))
+      .toEqual(['finalize first', 'closed lab', 'waiting_approval first', 'closed hot-chat', 'closed provider']);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  }
+});
+
 it('deduplicates across pools, drains distinct units concurrently and serializes one unit across Pods', async () => {
   const { client, createClient } = await gitlabDatabase();
   const initial = new ControlPlaneInbox(createClient(), { ownsClient: true });
@@ -809,6 +888,36 @@ it('checks tokens and live permissions, ignores echoes and empty issues, preserv
   expect(second.binding.audienceLevel).toBe('public');
   expect(api.overview()).toContain('高密级单元');
 });
+it.each(['complete', { summary: 'complete', status: 'done' }, { summary: 'complete' }] as const)(
+  'keeps approval and deployment discussions open until a completed turn returns %j', async outcome => {
+    const { server, webhook, api, projector, onTurn, onError } = await control();
+    const resolve = vi.spyOn(projector, 'resolveUnitThread');
+    onTurn.mockImplementationOnce(async ({ binding }) => {
+      await projector.openUnitThreadIfNeeded(ctx, unit(binding.unitId), 'decision', 'Request');
+      return { summary: 'vote needed', status: 'waiting_approval' };
+    }).mockResolvedValueOnce({ summary: 'in progress', status: 'deploying' }).mockResolvedValueOnce(outcome);
+
+    for (const [status, summary] of [['waiting_approval', 'vote needed'], ['deploying', 'in progress'], ['done', 'complete']]) {
+      expect((await webhook(note('update'), status)).status).toBe(202);
+      await server.drain();
+      expect(onError).not.toHaveBeenCalled();
+      expect(api.overview()).toContain('"status":"' + status + '"');
+      expect(api.overview()).toContain(summary);
+      expect(api.threads).toHaveLength(1);
+      expect(resolve).toHaveBeenCalledTimes(status === 'done' ? 1 : 0);
+      expect(api.calls.filter(c => c.path === '/api/graphql')).toHaveLength(status === 'done' ? 1 : 0);
+    }
+  });
+
+it('blocks malformed structured turn results without publishing their contents', async () => {
+  const { server, webhook, api, onError } = await control({ onTurn: async () => ({ summary: 'untrusted', extra: true }) });
+  await webhook(note('test'), 'invalid');
+  await server.drain();
+  expect(onError).toHaveBeenCalledOnce();
+  expect(api.issue.labels).toContain('bot::blocked');
+  expect(api.overview()).not.toContain('untrusted');
+});
+
 it('routes approval replies using live server evidence and refuses wrong threads and bots', async () => {
   const onApprovalRecorded = vi.fn(async () => {});
   const { server, approvals, webhook, onTurn, approvalEvidence, onError } = await control({ onApprovalRecorded });

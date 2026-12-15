@@ -132,6 +132,8 @@ export interface HttpJumpServerConfig {
   targetDigests?: ReadonlyMap<string, string> | Record<string, string>;
   expectedArtifacts?: ReadonlyMap<string, string> | Record<string, string>;
   timeoutMs?: number;
+  settleWaitMs?: number;
+  pollIntervalMs?: number;
   fetch?: typeof fetch;
 }
 
@@ -156,6 +158,8 @@ export class HttpJumpServerTransport implements JumpServerTransport {
   readonly #targetDigests?: ReadonlyMap<string, string> | Record<string, string>;
   readonly #expectedArtifacts?: ReadonlyMap<string, string> | Record<string, string>;
   readonly #timeoutMs: number;
+  readonly #settleWaitMs: number;
+  readonly #pollIntervalMs: number;
   readonly #fetch: typeof fetch;
 
   constructor(config: HttpJumpServerConfig) {
@@ -173,6 +177,8 @@ export class HttpJumpServerTransport implements JumpServerTransport {
     this.#targetDigests = config.targetDigests;
     this.#expectedArtifacts = config.expectedArtifacts;
     this.#timeoutMs = z.int().positive().max(60_000).parse(config.timeoutMs ?? 15_000);
+    this.#settleWaitMs = z.int().min(0).max(120_000).default(0).parse(config.settleWaitMs);
+    this.#pollIntervalMs = z.int().min(100).max(10_000).default(1000).parse(config.pollIntervalMs);
     this.#fetch = config.fetch ?? globalThis.fetch;
   }
 
@@ -221,7 +227,22 @@ export class HttpJumpServerTransport implements JumpServerTransport {
       }),
     };
     const response = await this.#jmsRequest('POST', '/api/v1/ops/job-executions/', payload);
-    return JumpServerExecutionReceipt.parse(response);
+    const receipt = JumpServerExecutionReceipt.parse(response);
+    if (this.#settleWaitMs > 0) {
+      const deadline = Date.now() + this.#settleWaitMs;
+      while (Date.now() < deadline) {
+        await new Promise<void>(resolve => setTimeout(resolve, Math.min(this.#pollIntervalMs, deadline - Date.now())));
+        try {
+          const reality = await this.readReality({ externalKey: input.externalKey,
+            resourceScope: input.context.resourceScope, targetId: input.item.targetId });
+          if (reality.state !== 'running' && reality.state !== 'absent') break;
+        } catch {
+          // The gateway independently checks reality after submission, including uncertain outcomes.
+          break;
+        }
+      }
+    }
+    return receipt;
   }
 
   async rollback(input: { externalKey: string; gitSha: string; imageDigest: string; rollbackSha: string }) {

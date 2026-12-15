@@ -43,7 +43,10 @@ const archive = z.strictObject({
   key_invariants: z.array(z.string().min(1)).optional().describe('Short invariant labels for the 2048-byte index. Put details in notes.'),
 });
 
-export interface RuntimeMcpOptions {
+// Preserve the concrete service type for callers that supply it in a typed options literal.
+type OptionalService<Key extends string, Service> = Record<Key, Service> | Partial<Record<Key, undefined>>;
+
+export type RuntimeMcpOptions = {
   binding: TurnBinding;
   secret: TurnSecret;
   mode: RuntimeMode;
@@ -52,16 +55,16 @@ export interface RuntimeMcpOptions {
   contract: ResourceOwnerContract;
   liquidArchive: MysqlClient;
   allowedArtifactIds?: readonly string[];
-  verifier: IndependentVerifier;
-  gateway: ProtectedEffectGateway;
-  clearinghouse: EffectClearinghouse;
+  listen?: { host?: string; port?: number; publicUrl?: string };
   approve?: (request: { binding: TurnBinding; batch: EffectBatch; rationale: string }) =>
     ExactApproval | undefined | Promise<ExactApproval | undefined>;
   standing?: GatewayOptions['standing'];
   exploration?: GatewayOptions['exploration'];
   hasSeparateGrant?: GatewayOptions['hasSeparateGrant'];
   secrets?: readonly string[];
-}
+} & OptionalService<'verifier', IndependentVerifier>
+  & OptionalService<'gateway', ProtectedEffectGateway>
+  & OptionalService<'clearinghouse', EffectClearinghouse>;
 
 export interface RuntimeEndpoint {
   binding: TurnBinding;
@@ -82,6 +85,8 @@ function projection(receipt: AggregateReceipt) {
 // Each instance is scoped to a single signed turn, including its proposal cache.
 export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
   const { mode, secret, contract, liquidArchive, verifier, gateway, clearinghouse } = options;
+  const lab = mode === 'lab' && verifier && gateway && clearinghouse ? { verifier, gateway, clearinghouse } : undefined;
+  if (mode === 'lab' && !lab) throw Error('LAB_DEPENDENCIES_REQUIRED');
   const binding = TurnBinding.parse(options.binding);
   const token = signTurnToken(binding, secret);
   let closed = false;
@@ -118,7 +123,7 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
   const proposals = new Map<string, EffectBatch>();
   let evidence: { grantId: string; changeDigest: string; batch: EffectBatch; receipt: AggregateReceipt } | undefined;
 
-  function preview(input: z.infer<typeof verify>) {
+  function preview(input: z.infer<typeof verify>, verifier: IndependentVerifier) {
     if (input.batch !== undefined && !input.batch) throw Error('INVALID_BATCH');
     if (!!input.candidate_file_path === !!input.batch) throw Error('SPECIFY_ONE_CANDIDATE');
     let candidate = input.batch;
@@ -159,7 +164,7 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
   }
 
   let busy = false;
-  async function request(input: z.infer<typeof execute>) {
+  async function request(input: z.infer<typeof execute>, { gateway, clearinghouse }: NonNullable<typeof lab>) {
     evidence = undefined;
     const batch = proposals.get(input.change_digest);
     if (!batch) throw Error('VERIFIED_CHANGE_REQUIRED');
@@ -172,7 +177,7 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
     return { ...projection(receipt), receiptScope: 'grant' as const, change_digest: input.change_digest };
   }
 
-  async function settle(input: z.infer<typeof reconcile>) {
+  async function settle(input: z.infer<typeof reconcile>, gateway: ProtectedEffectGateway) {
     if (input.resource_scope !== resourceScope) throw Error('SCOPE_MISMATCH');
     const receipt = await gateway.reconcileScope(resourceScope, evidence?.grantId);
     if (evidence) evidence.receipt = receipt;
@@ -228,13 +233,13 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
       z.strictObject({}), () => ({ issue_ref: issueRef, user_intent: options.userIntent, resource_scope: resourceScope,
         trust_domain: binding.trustDomain, audience_level: binding.audienceLevel, workspace_dir: workspace,
         precedent_indexes: indexes, precedents_dir: precedents }));
-    if (mode === 'lab') {
+    if (lab) {
       register('verify_effect', 'Independently verify one candidate without applying it. Supply exactly one argument, candidate_file_path or batch. A passing result identifies a frozen change and grants no execution authority.',
-        verify, preview);
+        verify, input => preview(input, lab.verifier));
       register('request_grant_and_execute', 'Request protected execution of a verified change_digest under server-validated authorization. Returns confirmed counts, pending facts and itemized exceptions with opaque audit references.',
-        execute, request);
+        execute, input => request(input, lab));
       register('reconcile_and_read_receipt', 'Reconcile pending effects against authoritative target observations. Returns signed totals and exception history. Settlement means no pending effects. Opaque references support audit correlation only.',
-        reconcile, settle);
+        reconcile, input => settle(input, lab.gateway));
       register('archive_liquid_artifact', 'Preserve the sanitized entry script and reproducibility evidence for a settled change as an untrusted liquid precedent. Required when a temporary program produced the change. Archival grants no execution authority.',
         archive, save);
     }
@@ -244,6 +249,11 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
 }
 
 export async function startRuntimeMcpServer(options: RuntimeMcpOptions) {
+  const { host, port, publicUrl } = z.strictObject({
+    host: z.string().regex(/^\S+$/).default('127.0.0.1'),
+    port: z.int().min(0).max(65535).default(0),
+    publicUrl: z.url().optional(),
+  }).parse(options.listen ?? {});
   const { tools, trace, authenticate, binding, token, workspace, readonlyPaths, dispose } = await createRuntimeMcpTools(options);
   const authenticated: string[] = [];
   const http = createServer(async (req, res) => {
@@ -273,10 +283,12 @@ export async function startRuntimeMcpServer(options: RuntimeMcpOptions) {
       res.end();
     }
   });
-  http.listen(0, '127.0.0.1');
-  try { await once(http, 'listening'); }
-  catch (error) { dispose(); throw error; }
-  const url = 'http://127.0.0.1:' + (http.address() as AddressInfo).port + '/mcp';
+  try {
+    http.listen(port, host);
+    await once(http, 'listening');
+  } catch (error) { dispose(); throw error; }
+  const url = publicUrl ?? 'http://' + (host === '0.0.0.0' ? '127.0.0.1' : host) + ':' +
+    (http.address() as AddressInfo).port + '/mcp';
   const endpoint: RuntimeEndpoint = { url, binding, token, mode: options.mode, workspace, readonlyPaths };
   return {
     endpoint, trace, authenticated,

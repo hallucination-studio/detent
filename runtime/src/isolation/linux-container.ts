@@ -37,7 +37,9 @@ export function buildLinuxContainerArgs(spec: IsolationSpec, config: LinuxContai
     'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'model', 'BOT_SKILLS_DIR', 'BOT_REASONING_EFFORT',
     'BOT_MAX_TOKENS', 'BOT_THINKING_FORMAT', 'BOT_THINKING_BUDGET_FIELD', 'BOT_MAX_TOKENS_FIELD',
     'BOT_MCP_URL', 'BOT_TURN_TOKEN'];
-  return ['run', '--rm', '-i', '--pull=never', '--read-only', '--cap-drop=ALL',
+  // Rootless Docker maps container 0:0 to the unprivileged host launcher UID/GID with zero capabilities,
+  // preserving strict 0700 host bind-mount ownership for workspace, sessionHome and cleanup.
+  return ['run', '--rm', '-i', '--pull=never', '--read-only', '--user', '0:0', '--cap-drop=ALL',
     '--security-opt=no-new-privileges:true', '--pids-limit=256', '--memory=2g', '--cpus=2',
     '--network=' + (proxyNetwork ?? 'none'), '--workdir', spec.workspace,
     ...writable.flatMap(path => mount(path, false)),

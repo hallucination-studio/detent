@@ -9,16 +9,18 @@ import { dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DeepSeekHarness, HarnessSession, type RunResult } from '@deepseek-ai/dsh-sdk-client';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterAll, afterEach, beforeAll, beforeEach, expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
 import { createTestDatabase } from '../../storage/tests/mysql-harness.js';
 import type { MysqlClient } from '../../storage/src/index.js';
 import { digest } from '../../effects/src/index.js';
+import { owner } from '../../effects/tests/fixtures.js';
 import { archiveLiquidArtifact, assertCleanSession, buildLinuxContainerArgs, createRuntimeMcpTools,
   DshIncompleteError, DshRunner, extractTelemetry, LinuxContainerIsolationDriver, parseShellToolFailure, hasPersistedSession, listLiquidPrecedentIndexes, materializePrecedentDir,
   readLiquidArtifact, removeScratchDir, RUNTIME_MIGRATIONS_DIR, selectIsolationDriver, SessionManager, signTurnToken, startRuntimeMcpServer, verifyTurnToken,
-  workerEnv, workspaceFile, type ProgressMilestone, type RuntimeMode, type TurnBinding } from '../src/index.js';
+  sessionKey, workerEnv, workspaceFile, type ProgressMilestone, type RuntimeMode, type TurnBinding } from '../src/index.js';
 import { createOrderConfirmationWorld, createRenewalReminderWorld, prepareScenario, startTestTurn, type TargetWorld } from './scenarios/open-delivery-worlds.js';
 
 let orders: TargetWorld, members: TargetWorld;
@@ -316,7 +318,7 @@ it('constructs a bounded rootless container with only three writable mounts and 
   const spec = { ...paths, patches: [resolve('dsh/lab.patch.yml')], instructions: resolve('dsh/LAB_AGENTS.md'),
     readonlyPaths: [snapshot], skillsDir: resolve('skills') };
   const args = buildLinuxContainerArgs(spec);
-  expect(args).toEqual(expect.arrayContaining(['--rm', '--read-only', '--cap-drop=ALL',
+  expect(args).toEqual(expect.arrayContaining(['--rm', '--read-only', '--user', '0:0', '--cap-drop=ALL',
     '--security-opt=no-new-privileges:true', '--network=none', '--pids-limit=256', '--memory=2g', '--cpus=2']));
   const mounts = args.filter(s => s.startsWith('type=bind,'));
   expect(mounts.filter(m => !m.endsWith(',readonly'))).toHaveLength(3);
@@ -456,6 +458,44 @@ async function connect(options: Parameters<typeof createRuntimeMcpTools>[0]) {
     async [Symbol.asyncDispose]() { await client.close(); await server.close(); api.dispose(); },
   };
 }
+
+it('serves only authenticated hot-chat context without lab dependencies and advertises the public MCP URL', async () => {
+  const mode = 'hot-chat';
+  const options = { binding, mode, secret: randomBytes(32), contract: owner, userIntent: 'Report readiness.',
+    liquidArchive: (await runtimeDb()).client, session: { ...localPaths(mode), sessionId: sessionKey(binding) } } as const;
+  for (const listen of [{ host: '' }, { host: 'bad host' }, { port: -1 }, { port: 1.5 }, { port: 65536 },
+    { publicUrl: 'not a URL' }])
+    await expect(startRuntimeMcpServer({ ...options, listen })).rejects.toThrow();
+
+  const initial = await startRuntimeMcpServer({ ...options, listen: { host: '0.0.0.0' } });
+  const local = new URL(initial.endpoint.url);
+  await initial.close();
+  expect(local.hostname).toBe('127.0.0.1');
+  const publicUrl = 'https://proxy.test/turn/mcp';
+  const { endpoint, close } = await startRuntimeMcpServer({ ...options, listen: { port: Number(local.port), publicUrl } });
+  cleanups.push(close);
+  expect(endpoint.url).toBe(publicUrl);
+  expect((await fetch(local, { method: 'POST' })).status).toBe(401);
+  const client = new Client({ name: 'offline', version: '1' });
+  cleanups.push(() => client.close());
+  await client.connect(new StreamableHTTPClientTransport(local, {
+    requestInit: { headers: { Authorization: 'Bearer ' + endpoint.token } },
+  }));
+  expect((await client.listTools()).tools.map(t => t.name)).toEqual(['read_task_context']);
+  const response = await client.callTool({ name: 'read_task_context', arguments: {} });
+  expect(response.content).toMatchObject([{ type: 'text', text: expect.stringContaining(options.userIntent) }]);
+  for (const name of names.filter(n => n !== 'read_task_context'))
+    expect((await client.callTool({ name, arguments: {} })).isError).toBe(true);
+});
+
+it('fails with LAB_DEPENDENCIES_REQUIRED before reading precedents if any lab dependency is missing', async () => {
+  const { options } = await fixture();
+  const query = vi.spyOn(options.liquidArchive, 'query');
+  for (const missing of [{ verifier: undefined }, { gateway: undefined }, { clearinghouse: undefined },
+    { verifier: undefined, gateway: undefined, clearinghouse: undefined }])
+    await expect(createRuntimeMcpTools({ ...options, ...missing })).rejects.toThrow('LAB_DEPENDENCIES_REQUIRED');
+  expect(query).not.toHaveBeenCalled();
+});
 
 it('binds the whole signed turn and denies privileged operations in chat even via direct MCP calls', async () => {
   const { options } = await fixture(orders, 'hot-chat');

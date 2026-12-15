@@ -1,7 +1,8 @@
 # Isolated stock DeepSeek Harness (DSH) container image for Linux Rootless execution.
 # Contains only Node.js + unmodified @deepseek-ai/dsh-sdk-client@0.2.3-alpha.4 and basic CLI tools.
 # Zero host credentials, zero repository secrets, non-root runtime user.
-FROM node:24-slim
+ARG NODE_BASE_IMAGE=node:24-slim
+FROM ${NODE_BASE_IMAGE}
 
 RUN apt-get update \
   && apt-get install -y --no-install-recommends ca-certificates python3 sqlite3 jq \

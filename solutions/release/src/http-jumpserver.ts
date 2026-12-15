@@ -216,7 +216,7 @@ export class HttpJumpServerTransport implements JumpServerTransport {
       (input.item.family === 'pointer.switch' ? input.item.payload.expectedCurrentVersion : sha);
     const payload = {
       job: this.#jobId,
-      parameters: JSON.stringify({
+      parameters: {
         jms_external_key: input.externalKey,
         jms_action: step,
         jms_service: this.#service,
@@ -224,7 +224,7 @@ export class HttpJumpServerTransport implements JumpServerTransport {
         jms_git_sha: sha,
         jms_image_digest: digestRef,
         jms_rollback_sha: rollback,
-      }),
+      },
     };
     const response = await this.#jmsRequest('POST', '/api/v1/ops/job-executions/', payload);
     const receipt = JumpServerExecutionReceipt.parse(response);
@@ -248,7 +248,7 @@ export class HttpJumpServerTransport implements JumpServerTransport {
   async rollback(input: { externalKey: string; gitSha: string; imageDigest: string; rollbackSha: string }) {
     const payload = {
       job: this.#jobId,
-      parameters: JSON.stringify({
+      parameters: {
         jms_external_key: input.externalKey,
         jms_action: 'rollback',
         jms_service: this.#service,
@@ -256,7 +256,7 @@ export class HttpJumpServerTransport implements JumpServerTransport {
         jms_git_sha: gitSha.parse(input.gitSha),
         jms_image_digest: imageDigest.parse(input.imageDigest),
         jms_rollback_sha: gitSha.parse(input.rollbackSha),
-      }),
+      },
     };
     const response = await this.#jmsRequest('POST', '/api/v1/ops/job-executions/', payload);
     return JumpServerExecutionReceipt.parse(response);

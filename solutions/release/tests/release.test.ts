@@ -336,6 +336,13 @@ it('signs JumpServer AccessKey headers, probes live canary SLOs and combines exe
       const headers = new Headers(init?.headers);
       expect(headers.get('authorization')).toMatch(/^Signature keyId="ak-test-id"/);
       const body = JSON.parse(String(init?.body));
+      expect(body.parameters).toEqual(expect.objectContaining({
+        jms_external_key: expect.any(String),
+        jms_action: expect.any(String),
+        jms_service: 'orders',
+        jms_environment: 'prod',
+      }));
+      expect(typeof body.parameters).toBe('object');
       executions.push({ id: 'exec-' + executions.length, job: body.job, parameters: body.parameters,
         is_finished: false, is_success: false, status: { value: 'running' } });
       return Response.json({ job: body.job });
@@ -391,4 +398,11 @@ it('signs JumpServer AccessKey headers, probes live canary SLOs and combines exe
   const fault = await probeCanary('http://orders-prod.test:18090/probe/orders/prod', { fetch: fakeFetch });
   expect(evaluateCanaryProbe({ maxErrorRate: 0.01, maxP99Ms: 500, maxRestarts: 0, requireReady: true }, fault))
     .toEqual({ healthy: false, breachReasons: ['ERROR_RATE', 'P99_LATENCY', 'RESTARTS'], action: 'mechanical_rollback' });
+
+  // Rollback also sends structured object parameters required by JumpServer's job serializer.
+  await expect(transport.rollback({
+    externalKey: 'rollback-' + pointer.effectId, gitSha: plan.attestation.gitSha,
+    imageDigest: plan.attestation.imageDigest, rollbackSha: plan.currentSha,
+  })).resolves.toEqual({ job });
+  expect(executions.at(-1)?.parameters).toMatchObject({ jms_action: 'rollback', jms_rollback_sha: plan.currentSha });
 });

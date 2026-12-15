@@ -47,6 +47,8 @@
 
 Linux 工程池使用 [docker/dsh-lab.Dockerfile](../../docker/dsh-lab.Dockerfile) 构建独立的原版 DSH 镜像。在仓库根目录运行 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .`，将镜像预装到启动器使用的 rootless Docker 守护进程中。工程池与[控制面镜像](../../docker/detent.Dockerfile) 均支持构建参数 `NODE_BASE_IMAGE`，默认 `node:24-slim`。驱动通过当前用户的 `/run/user/<uid>/docker.sock` 核验 rootless 模式，启动时使用 `--pull=never` 与 `--user 0:0`（在 rootless 用户命名空间内映射为宿主机非特权启动者 UID/GID，配合 `--read-only` 与 `--cap-drop=ALL` 保持 `0700` 挂载目录归属一致）。
 
+控制面分别在 `prod-deps`、`builder` 和 `static-assets` 阶段冻结依赖、编译产物与静态资源的权限，最终层只设置 `/app` 目录自身的权限。工程池在安装原版 DSH 的同一层将 `/opt/dsh` 设为只读。两套镜像默认以 `node` 运行。
+
 | 启动器变量 | 用途与默认值 |
 | --- | --- |
 | `DETENT_LINUX_DOCKER_BIN` | Docker CLI 路径，默认 `/usr/bin/docker` |
@@ -59,6 +61,8 @@ Linux 工程池使用 [docker/dsh-lab.Dockerfile](../../docker/dsh-lab.Dockerfil
 - **原版会话恢复**：`runtime_sessions` 按模式分开。每轮校验清单与摘要，在新会话目录按原始 `project_segment` 还原主、子会话的 `session.v4.jsonl.zstd`，恢复后将工作目录切至本轮路径。轮末仅在明文摘要变化时复核租约、按版本条件写回一次并释放租约。清单与压缩日志默认合计上限 4 MiB。可选 `DETENT_SESSION_ENCRYPTION_KEY` 为 64 位十六进制字符串，AES-256-GCM 将日志与项目、Issue、权限域、模式、会话和版本绑定。
 
 ---
+
+运行时通过可选的 `onTiming` 或 `DETENT_TELEMETRY=1` 输出带 UTC 时间戳和白名单原因码的阶段诊断。耗时使用 `performance.now()`，单位毫秒。DSH 统计启动准备、初始化、首个根会话事件、运行、`wait_agent` 累计等待及本轮观测到的活跃子代理数与峰值。会话分别计量租约获取、快照恢复和写回。MCP 在独立的 `timings` 中记录工具总耗时及所有租约校验的累计耗时。诊断仅投影固定字段，禁止写入会话正文、推理、工具参数、原始异常或凭据。
 
 ## 四、按权限域拆分多 DSH Session 与短期令牌
 

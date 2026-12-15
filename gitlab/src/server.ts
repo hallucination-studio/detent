@@ -7,7 +7,7 @@ import { createRoleMysqlClient, decodeUtf8, encodeJsonBlob, encodeUtf8, fromMysq
   safeNumber, unsignedBigInt, type MysqlClient, type MysqlExecutor } from '../../storage/src/index.js';
 import { classificationSchema, digest, handleKillSwitchRequest, parseShrinkActionsConfig,
   ShrinkOnlyKillSwitch, type EffectBatch } from '../../effects/src/index.js';
-import { defaultTurnExp, DshRunner, SessionManager, signTurnToken, type ActiveSession, type ProgressMilestone,
+import { defaultTurnExp, DshRunner, safeReasonCode, SessionManager, signTurnToken, type ActiveSession, type ProgressMilestone,
   type RuntimeEndpoint, type RuntimeMode, type TurnBinding } from '../../runtime/src/index.js';
 import { ApprovalRegistry, parseShortCodeReply, type ApprovalProposal } from './approvals.js';
 import { GitLabClient } from './client.js';
@@ -51,6 +51,19 @@ type PipelineEvent = Context & {
 };
 type Signal = { type: 'signal'; eventId: string; projectId: number; source: PipelineIdentity };
 type Event = Comment | ReceiptEvent | PipelineEvent | Signal;
+const eventTypes = z.enum(['issue', 'comment', 'approval', 'signal', 'receipt', 'pipeline', 'deployment']);
+type ErrorContext = {
+  phase: 'delivery' | 'renew' | 'scan' | 'drain' | 'request' | 'progress' | 'shutdown';
+  eventType?: Event['type'];
+  queueWaitMs?: number | null;
+  elapsedMs?: number;
+};
+type Report = (error: unknown, context?: ErrorContext) => void;
+
+function logError(error: unknown, context: ErrorContext = { phase: 'request' }) {
+  console.error(JSON.stringify({ event: 'control_plane_error', timestamp: new Date().toISOString(),
+    ...context, reasonCode: safeReasonCode(error) }));
+}
 
 type PendingEvent = { seq: string; record_key: Buffer; payload: Buffer };
 interface Claim {
@@ -71,6 +84,8 @@ export class ControlPlaneInbox {
   readonly #leaseSeconds: number;
   readonly #renewIntervalMs: number;
   readonly #active = new Map<string, Promise<void>>();
+  // Another Pod can claim a delivery. Bound local samples and leave unobserved waits unknown.
+  readonly #enqueued = new Map<string, number>();
 
   constructor(client: MysqlClient, options: { ownsClient?: boolean; leaseSeconds?: number; renewIntervalMs?: number } = {}) {
     this.#client = client;
@@ -87,7 +102,7 @@ export class ControlPlaneInbox {
     const key = encodeUtf8(event.eventId, 1664);
     const payload = encodeJsonBlob(event, 65536);
     const payloadDigest = createHash('sha256').update(payload).digest();
-    return this.#client.transaction(async tx => {
+    const inserted = await this.#client.transaction(async tx => {
       // An unconditional queue upsert would consume an auto-increment value between adjacent comments.
       const lock = () => tx.query('SELECT seq FROM inbox WHERE row_kind=0 AND record_key=? FOR UPDATE', [queue]);
       if (!(await lock()).length) {
@@ -107,6 +122,11 @@ export class ControlPlaneInbox {
         throw error;
       }
     }, { retries: 5 });
+    if (inserted) {
+      if (this.#enqueued.size >= 4096) this.#enqueued.delete(this.#enqueued.keys().next().value!);
+      this.#enqueued.set(event.eventId, performance.now());
+    }
+    return inserted;
   }
 
   async #claim(queue: Buffer): Promise<Claim | null> {
@@ -163,29 +183,34 @@ export class ControlPlaneInbox {
     }, { retries: 5 });
   }
 
-  async #deliver(queue: Buffer, handle: (event: Event) => Promise<void>, onError: (error: unknown) => void) {
+  async #deliver(queue: Buffer, handle: (event: Event) => Promise<void>, onError: Report) {
     for (;;) {
       const claim = await this.#claim(queue);
       if (!claim) return;
       const { leaseOwner, leaseEpoch, batch } = claim;
+      const start = performance.now();
+      const event = batch[0];
+      const enqueued = this.#enqueued.get(event.eventId);
+      const queueWaitMs = enqueued === undefined ? null : start - enqueued;
+      for (const item of batch) this.#enqueued.delete(item.eventId);
+      const eventType = eventTypes.safeParse(event.type).data;
       let renewal: Promise<void> | undefined;
       const timer = setInterval(() => {
         renewal ??= this.#client.execute(`UPDATE inbox SET lease_until=TIMESTAMPADD(SECOND, ?, UTC_TIMESTAMP(3))
           WHERE row_kind=0 AND record_key=? AND lease_owner=? AND lease_epoch=? AND lease_until > UTC_TIMESTAMP(3)`,
         [this.#leaseSeconds, queue, leaseOwner, leaseEpoch])
           .then(({ affectedRows }) => { if (!affectedRows) clearInterval(timer); })
-          .catch(onError)
-          .catch(() => console.error('LEASE_RENEWAL_REPORT_FAILED'))
+          .catch(error => onError(error, { phase: 'renew', eventType, elapsedMs: performance.now() - start }))
+          .catch(error => logError(error, { phase: 'renew' }))
           .finally(() => { renewal = undefined; });
       }, this.#renewIntervalMs).unref();
       let failure: string | null = null;
       try {
-        const event = batch[0];
         if (event.type === 'comment') event.body = batch.map(e => (e as Comment).body).join('\n\n');
         await handle(event);
       } catch (error) {
         failure = 'DELIVERY_FAILED';
-        onError(error);
+        onError(error, { phase: 'delivery', eventType, queueWaitMs, elapsedMs: performance.now() - start });
       } finally {
         clearInterval(timer);
         await renewal;
@@ -203,7 +228,7 @@ export class ControlPlaneInbox {
     return queues.some(({ queue_key }) => !this.#active.has(decodeUtf8(queue_key)));
   }
 
-  async drain(handle: (event: Event) => Promise<void>, onError: (error: unknown) => void): Promise<void> {
+  async drain(handle: (event: Event) => Promise<void>, onError: Report): Promise<void> {
     const queues = await this.#client.query<{ queue_key: Buffer }>('SELECT DISTINCT queue_key FROM inbox WHERE pending=1');
     await Promise.all(queues.map(({ queue_key: queue }) => {
       const key = decodeUtf8(queue);
@@ -305,7 +330,8 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     ...(options.killSwitchSecret !== undefined ? [options.killSwitchSecret] : [])];
   if (secrets.some(s => !s?.trim()) || new Set(secrets).size !== secrets.length) throw Error('DISTINCT_SECRETS_REQUIRED');
   const recoveryIntervalMs = z.int().positive().max(2_147_483_647).parse(options.recoveryIntervalMs ?? 15_000);
-  const report = options.onError ?? (() => console.error('CONTROL_PLANE_EVENT_FAILED'));
+  const { onError } = options;
+  const report: Report = onError ? error => onError(error) : logError;
   const capabilities = client.probeCapabilities(projectId).catch(() => ({
     protectedEnvironments: false, multiApproverRules: false, codeowners: false,
     pinnableNotes: false, resolvableDiscussions: false,
@@ -393,7 +419,8 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
       await projector.updateUnit(ctx, unit);
       const outcome = await options.onTurn({
         mode, binding, token: signTurnToken(binding, options.turnSecret), body: event.body,
-        onProgress: milestone => { void projector.onProgress(ctx, unitId, milestone).catch(report); },
+        onProgress: milestone => { void projector.onProgress(ctx, unitId, milestone)
+          .catch(error => report(error, { phase: 'progress' })); },
       });
       const result = typeof outcome === 'string' ? { summary: outcome, status: 'done' as const } : turnResult.parse(outcome);
       await projector.updateUnit(ctx, { ...unit, status: result.status, impactSummary: result.summary, updatedAt: now() });
@@ -421,7 +448,7 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
   function wake() {
     scheduled ??= setImmediate(() => {
       scheduled = undefined;
-      const worker = deliver().catch(report).finally(() => background.delete(worker));
+      const worker = deliver().catch(error => report(error, { phase: 'drain' })).finally(() => background.delete(worker));
       background.add(worker);
     });
   }
@@ -432,7 +459,7 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     if (stopped) return;
     recovering ??= inbox.hasClaimablePending()
       .then(found => { if (found && !stopped) wake(); })
-      .catch(report)
+      .catch(error => report(error, { phase: 'scan' }))
       .finally(() => { recovering = undefined; });
   }, recoveryIntervalMs).unref();
   async function stopRecovery() {
@@ -567,7 +594,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const key = env.DETENT_SESSION_ENCRYPTION_KEY;
   if (key !== undefined && !/^[a-fA-F0-9]{64}$/.test(key)) throw Error('INVALID_SESSION_ENCRYPTION_KEY');
   const controlClient = createRoleMysqlClient('control', env);
-  const sessions = new SessionManager(controlClient, { encryptionKey: key ? Buffer.from(key, 'hex') : undefined });
+  const onTiming = (metric: object) => console.error(JSON.stringify(metric));
+  const sessions = new SessionManager(controlClient, { encryptionKey: key ? Buffer.from(key, 'hex') : undefined, onTiming });
   const runner = new DshRunner(sessions);
   const inbox = new ControlPlaneInbox(controlClient);
   // Factories can obtain both instances during initialization. Resolve their hooks at call time.
@@ -586,23 +614,38 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   const killSwitch = killSwitchSecret ? new ShrinkOnlyKillSwitch(createRoleMysqlClient('kill_switch', env),
     parseShrinkActionsConfig(env.DETENT_SHRINK_ACTIONS), { ownsClient: true }) : undefined;
-  const server = createControlPlaneServer({
-    ...providers, ...secrets, botUserId, projectId, client,
-    inbox, approvals, projector, killSwitch, killSwitchSecret,
-    selectMode: providers.selectMode ?? (() => z.enum(['lab', 'hot-chat']).parse(env.DETENT_MODE ?? 'hot-chat')),
-    onTurn: ({ binding, mode, token, body, onProgress }) => sessions.runExclusive(binding, mode, async session => {
+  const runTurn: ControlPlaneOptions['onTurn'] = ({ binding, mode, token, body, onProgress }) =>
+    sessions.runExclusive(binding, mode, async session => {
       const prepared: PreparedTurn = providers.prepareTurn
         ? await providers.prepareTurn({ mode, binding, token, body, session })
         : { endpoint: { binding, mode, workspace: session.workspace, token, url: required('BOT_MCP_URL'), readonlyPaths: [] } };
       try {
         const input = { prompt: body, endpoint: prepared.endpoint, readonlyPaths: prepared.readonlyPaths,
-          env: prepared.env, session, onProgress };
+          env: prepared.env, session, onProgress, onTiming };
         const result = await (mode === 'lab' ? runner.runIsolatedLab(input) : runner.runHotChat(input));
         return prepared.finalize ? await prepared.finalize(result) : result.finalText;
       } finally {
         await prepared.close?.();
       }
-    }),
+    });
+  const server = createControlPlaneServer({
+    ...providers, ...secrets, botUserId, projectId, client,
+    inbox, approvals, projector, killSwitch, killSwitchSecret,
+    selectMode: providers.selectMode ?? (() => z.enum(['lab', 'hot-chat']).parse(env.DETENT_MODE ?? 'hot-chat')),
+    async onTurn(input) {
+      const start = performance.now();
+      const { mode } = input;
+      try {
+        const result = await runTurn(input);
+        const status = typeof result === 'string' ? 'done' : turnResult.parse(result).status;
+        onTiming({ event: 'turn_complete', timestamp: now(), mode, status, elapsedMs: performance.now() - start });
+        return result;
+      } catch (error) {
+        onTiming({ event: 'turn_failed', timestamp: now(), mode, status: 'blocked',
+          elapsedMs: performance.now() - start, reasonCode: safeReasonCode(error) });
+        throw error;
+      }
+    },
   });
   const host = env.HOST ?? '0.0.0.0';
   server.listen(id.max(65535).parse(Number(env.PORT ?? 3000)), host);
@@ -623,8 +666,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   }
   let closing: Promise<void> | undefined;
   function stop() {
-    closing ??= shutdown().catch(() => {
-      console.error('CONTROL_PLANE_SHUTDOWN_FAILED');
+    closing ??= shutdown().catch(error => {
+      logError(error, { phase: 'shutdown' });
       process.exitCode = 1;
     });
   }

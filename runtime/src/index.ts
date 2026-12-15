@@ -7,3 +7,4 @@ export * from './mcp-server.js';
 export * from './sessions.js';
 export { workspaceFile } from './paths.js';
 export * from './migrations.js';
+export { safeReasonCode } from './telemetry.js';

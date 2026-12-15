@@ -12,7 +12,7 @@ WORKDIR /opt/dsh
 RUN npm init -y >/dev/null 2>&1 \
   && npm install --omit=dev --no-audit --no-fund @deepseek-ai/dsh-sdk-client@0.2.3-alpha.4 \
   && ln -s /opt/dsh/node_modules/.bin/dsh /usr/local/bin/dsh \
-  && chown -R node:node /opt/dsh
+  && chmod -R a+rX,a-w /opt/dsh
 
 USER node
 ENTRYPOINT ["dsh"]

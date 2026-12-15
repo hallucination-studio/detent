@@ -25,6 +25,9 @@
 
 ## 运行与验收契约
 
+- GitLab CE/EE 直接使用仓库 `.gitlab-ci.yml`，受保护作业证据设置 `artifacts.access: none`。`verify-default` 以 `npm ci --prefer-offline` 校验锁文件并按单调时钟分步计时，`detent-ci` 的 npm 缓存卷只供非受保护 Runner 使用，与 `detent-protected` 物理分离。Vitest 默认使用 4 个 worker。
+- 控制面与运行时的结构化诊断仅含 UTC 时间、固定事件与阶段、状态、计数、单调耗时和白名单原因码。未知错误归为 `INTERNAL_ERROR`，禁止输出错误原文、提示、推理、工具参数、路径或凭据。投递失败保留 `inbox.failure=DELIVERY_FAILED`。
+- 镜像依赖、编译产物和静态文件分别在生成阶段冻结权限。控制面最终阶段仅修改 `/app` 目录本身，工程池在安装层冻结 `/opt/dsh`。两者默认使用 `USER node`。
 - `storage/` 提供中性 MySQL 8 基础设施。生产配置仅取角色专属变量，连接使用 TLS 与严格 UTC 会话。`withAdvisoryLock` 按数据库名与逻辑锁名限定作用域，同一专用连接负责获取和释放锁，锁状态不确定时销毁连接。仅在确认回滚后有界重试锁冲突，提交结果不确定时禁止自动重放。集成测试仅创建和清理本次生成的 `detent_test_*` 库。
 - GitLab 控制面使用 `control` 连接池，仅维护 `inbox`、`approval_proposals`、`approval_votes` 三张业务表。各 Pod 默认每 15 秒扫描未领取和租约过期的待办队列，退出时停止扫描并排空投递。队列按数据库时间续租，接管先重放已领取前缀，完成时核对持有者与租约代次。审批按版本与投票人集合复核，漂移先提交失效再拒绝。CLI 默认复用 `control` 池的 MySQL 命名锁实现 `serializeIssue`，无需额外建表。各 Pod 在同一项目和 Issue 的锁内重读、合并和发布总览 Note。
 - `DETENT_CONTROL_PROVIDER` 指向默认导出对象或工厂的受信模块。`prepareTurn` 在会话租约内准备 MCP 端点，轮末调用可选的 `finalize` 和本轮 `close`，排空投递后调用提供方的 `close`。`TurnOutcome` 保留 `waiting_approval` 和 `deploying`，仅 `done` 关闭讨论串。

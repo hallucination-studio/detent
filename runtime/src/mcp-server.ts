@@ -18,6 +18,7 @@ import { archiveLiquidArtifact, listLiquidPrecedentIndexes, materializePrecedent
   releasePrecedents } from './liquid-archive.js';
 import { workspaceFile } from './paths.js';
 import { sessionKey, type ActiveSession, type RuntimeMode, type SessionPaths } from './sessions.js';
+import { emitTiming, safeReasonCode } from './telemetry.js';
 
 const path = z.string().min(1).max(2048);
 // Advertise the full inline schema, but validate both sources in preview so SDK errors cannot echo batch fields.
@@ -46,7 +47,17 @@ const archive = z.strictObject({
 // Preserve the concrete service type for callers that supply it in a typed options literal.
 type OptionalService<Key extends string, Service> = Record<Key, Service> | Partial<Record<Key, undefined>>;
 
+interface ToolTiming {
+  event: 'mcp_tool';
+  timestamp: string;
+  tool: string;
+  durationMs: number;
+  leaseCheckMs: number;
+  reasonCode?: string;
+}
+
 export type RuntimeMcpOptions = {
+  onTiming?: (timing: ToolTiming) => void;
   binding: TurnBinding;
   secret: TurnSecret;
   mode: RuntimeMode;
@@ -120,6 +131,7 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
     if (precedents) releasePrecedents(precedents, indexes);
   }
   const trace: { tool: string; script_path?: string; result: Record<string, unknown> }[] = [];
+  const timings: ToolTiming[] = [];
   const proposals = new Map<string, EffectBatch>();
   let evidence: { grantId: string; changeDigest: string; batch: EffectBatch; receipt: AggregateReceipt } | undefined;
 
@@ -164,12 +176,13 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
   }
 
   let busy = false;
-  async function request(input: z.infer<typeof execute>, { gateway, clearinghouse }: NonNullable<typeof lab>) {
+  async function request(input: z.infer<typeof execute>, { gateway, clearinghouse }: NonNullable<typeof lab>,
+    verify: () => Promise<void>) {
     evidence = undefined;
     const batch = proposals.get(input.change_digest);
     if (!batch) throw Error('VERIFIED_CHANGE_REQUIRED');
     const grant = await authorize(input, batch);
-    await checkLease();
+    await verify();
     await clearinghouse.issueGrant(grant);
     proposals.delete(input.change_digest);
     const receipt = await gateway.executeGrant({ grantId: grant.grantId, batch });
@@ -203,8 +216,16 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
   function tools() {
     const server = new McpServer({ name: 'detent', version: '1.0.0' });
     function register<T extends z.ZodObject>(name: string, description: string, schema: T,
-      run: (input: z.output<T>) => Record<string, unknown> | Promise<Record<string, unknown>>) {
+      run: (input: z.output<T>, verify: () => Promise<void>) => Record<string, unknown> | Promise<Record<string, unknown>>) {
       server.registerTool(name, { description, inputSchema: schema as z.ZodObject }, async (args: unknown) => {
+        const start = performance.now();
+        const timing: ToolTiming = { event: 'mcp_tool', timestamp: new Date().toISOString(),
+          tool: name, durationMs: 0, leaseCheckMs: 0 };
+        async function verify() {
+          const before = performance.now();
+          try { await checkLease(); }
+          finally { timing.leaseCheckMs += performance.now() - before; }
+        }
         const protectedCall = name !== 'read_task_context';
         try {
           authenticate(token);
@@ -214,18 +235,23 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
           if (protectedCall) busy = true;
           let result;
           try {
-            if (protectedCall) await checkLease();
-            result = await run(input);
+            if (protectedCall) await verify();
+            result = await run(input, verify);
           } finally { if (protectedCall) busy = false; }
           const origin = name === 'archive_liquid_artifact' && typeof input.script_path === 'string'
             ? { script_path: input.script_path } : {};
           trace.push({ tool: name, ...origin, result });
           return { content: [{ type: 'text' as const, text: JSON.stringify(result) }] };
         } catch (error) {
+          timing.reasonCode = safeReasonCode(error);
           const code = error instanceof Error && /^[A-Z_]{3,80}$/.test(error.message)
             ? error.message : 'INVALID_INPUT_OR_FILE';
           trace.push({ tool: name, result: { error: code } });
           return { isError: true, content: [{ type: 'text' as const, text: code }] };
+        } finally {
+          timing.durationMs = performance.now() - start;
+          timings.push(timing);
+          emitTiming(timing, options.onTiming);
         }
       });
     }
@@ -237,7 +263,7 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
       register('verify_effect', 'Independently verify one candidate without applying it. Supply exactly one argument, candidate_file_path or batch. A passing result identifies a frozen change and grants no execution authority.',
         verify, input => preview(input, lab.verifier));
       register('request_grant_and_execute', 'Request protected execution of a verified change_digest under server-validated authorization. Returns confirmed counts, pending facts and itemized exceptions with opaque audit references.',
-        execute, input => request(input, lab));
+        execute, (input, verify) => request(input, lab, verify));
       register('reconcile_and_read_receipt', 'Reconcile pending effects against authoritative target observations. Returns signed totals and exception history. Settlement means no pending effects. Opaque references support audit correlation only.',
         reconcile, input => settle(input, lab.gateway));
       register('archive_liquid_artifact', 'Preserve the sanitized entry script and reproducibility evidence for a settled change as an untrusted liquid precedent. Required when a temporary program produced the change. Archival grants no execution authority.',
@@ -245,7 +271,7 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
     }
     return server;
   }
-  return { tools, trace, authenticate, binding, token, workspace, readonlyPaths: precedents ? [precedents] : [], dispose };
+  return { tools, trace, timings, authenticate, binding, token, workspace, readonlyPaths: precedents ? [precedents] : [], dispose };
 }
 
 export async function startRuntimeMcpServer(options: RuntimeMcpOptions) {
@@ -254,7 +280,7 @@ export async function startRuntimeMcpServer(options: RuntimeMcpOptions) {
     port: z.int().min(0).max(65535).default(0),
     publicUrl: z.url().optional(),
   }).parse(options.listen ?? {});
-  const { tools, trace, authenticate, binding, token, workspace, readonlyPaths, dispose } = await createRuntimeMcpTools(options);
+  const { tools, trace, timings, authenticate, binding, token, workspace, readonlyPaths, dispose } = await createRuntimeMcpTools(options);
   const authenticated: string[] = [];
   const http = createServer(async (req, res) => {
     if (req.url !== '/mcp') return void res.writeHead(404).end();
@@ -291,7 +317,7 @@ export async function startRuntimeMcpServer(options: RuntimeMcpOptions) {
     (http.address() as AddressInfo).port + '/mcp';
   const endpoint: RuntimeEndpoint = { url, binding, token, mode: options.mode, workspace, readonlyPaths };
   return {
-    endpoint, trace, authenticated,
+    endpoint, trace, timings, authenticated,
     close: async () => {
       const closed = once(http, 'close');
       http.close();

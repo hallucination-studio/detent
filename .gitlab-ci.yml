@@ -36,16 +36,32 @@ verify-default:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
   script:
-    - npm ci --ignore-scripts --no-audit --no-fund
-    - npm run check
-    - npm run build
+    - |
+      # Linux uptime is monotonic across changes to the runner's wall clock.
+      timed() {
+        step=$1
+        shift
+        read -r started _ < /proc/uptime
+        rc=0
+        "$@" || rc=$?
+        read -r finished _ < /proc/uptime
+        awk -v step="$step" -v start="$started" -v end="$finished" -v rc="$rc" \
+          'BEGIN { printf "verify step=%s elapsed=%.2fs exit=%d\n", step, end-start, rc }'
+        return "$rc"
+      }
+      timed deps npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
+      timed typecheck npm run typecheck
+      timed deadcode npm run deadcode
+      timed lint:guard npm run lint:guard
+      timed test npm test
+      timed build npm run build
 
 .protected:
   tags: [detent-protected]
   before_script: [node scripts/ensure-deps.ts]
   dependencies: []
   artifacts:
-    access: maintainer
+    access: none
     paths: [detent-evidence.json]
 
 independent-verify:

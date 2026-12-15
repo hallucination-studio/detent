@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { selectIsolationDriver, type IsolationDriver } from './isolation/index.js';
 import type { RuntimeEndpoint } from './mcp-server.js';
+import { emitTiming, safeReasonCode } from './telemetry.js';
 import { assertCleanSession, hasPersistedSession, sessionKey, SessionManager,
   type RuntimeMode, type SessionPaths } from './sessions.js';
 
@@ -72,7 +73,17 @@ export function parseShellToolFailure(output: string): boolean {
   return false;
 }
 
-export function extractTelemetry(result: RunResult, elapsedMs: number) {
+interface DshPhases {
+  prepareLaunchMs?: number;
+  harnessInitMs?: number;
+  firstEventMs?: number;
+  turnMs?: number;
+  subagentWaitMs: number;
+  activeSubagents: number;
+  peakActiveSubagents: number;
+}
+
+export function extractTelemetry(result: RunResult, elapsedMs: number, phases?: DshPhases) {
   let turns = 0, steps = 0, inputTokens = 0, outputTokens = 0, usageEvents = 0;
   let cacheReadTokens: number | null = null, cacheWriteTokens: number | null = null;
   const toolCalls: Record<string, number> = {};
@@ -111,7 +122,7 @@ export function extractTelemetry(result: RunResult, elapsedMs: number) {
     }
   }
   return {
-    elapsedMs, turns, steps, toolCalls, calls: [...calls.values()], usageEvents,
+    ...phases, elapsedMs, turns, steps, toolCalls, calls: [...calls.values()], usageEvents,
     inputTokens: usageEvents ? inputTokens : null, outputTokens: usageEvents ? outputTokens : null,
     cacheReadTokens, cacheWriteTokens,
     finishReason: result.finishReason, finalText: text.join('\n\n') || result.finalResponse,
@@ -126,6 +137,7 @@ export interface ProgressMilestone {
 }
 
 export interface DshRunInput {
+  onTiming?: (metric: DshPhases & { event: 'dsh_timing'; timestamp: string; reasonCode?: string }) => void;
   prompt: string;
   endpoint: RuntimeEndpoint;
   session?: SessionPaths;
@@ -144,6 +156,19 @@ export class DshRunner {
   runIsolatedLab(input: DshRunInput) { return this.#run(input, 'lab'); }
 
   async #run(input: DshRunInput, mode: RuntimeMode) {
+    const phases: DshPhases = { subagentWaitMs: 0, activeSubagents: 0, peakActiveSubagents: 0 };
+    let reasonCode: string | undefined;
+    try {
+      return await this.#withSession(input, mode, phases);
+    } catch (error) {
+      reasonCode = safeReasonCode(error);
+      throw error;
+    } finally {
+      emitTiming({ event: 'dsh_timing' as const, timestamp: new Date().toISOString(), ...phases, reasonCode }, input.onTiming);
+    }
+  }
+
+  async #withSession(input: DshRunInput, mode: RuntimeMode, phases: DshPhases) {
     const { endpoint } = input;
     if (endpoint.mode !== mode) throw Error('TURN_MODE_MISMATCH');
     if (endpoint.binding.exp * 1000 <= Date.now()) throw Error('EXPIRED_TURN_TOKEN');
@@ -151,12 +176,12 @@ export class DshRunner {
       if (input.session.mode !== mode) throw Error('TURN_MODE_MISMATCH');
       if (input.session.workspace !== endpoint.workspace || input.session.sessionId !== sessionKey(endpoint.binding))
         throw Error('TRUST_DOMAIN_ISOLATION_VIOLATION');
-      return this.#launch(input, input.session);
+      return this.#launch(input, input.session, phases);
     }
-    return this.sessions.runExclusive(endpoint.binding, mode, session => this.#launch(input, session));
+    return this.sessions.runExclusive(endpoint.binding, mode, session => this.#launch(input, session, phases));
   }
 
-  async #launch(input: DshRunInput, paths: SessionPaths) {
+  async #launch(input: DshRunInput, paths: SessionPaths, phases: DshPhases) {
     const { workspace, sessionId, sessionHome, mode } = paths;
     const { endpoint, onProgress } = input;
     assertCleanSession(paths);
@@ -176,28 +201,37 @@ export class DshRunner {
       .optional().parse(env.BOT_REASONING_EFFORT) as DeepSeekHarnessOptions['reasoningEffort'];
     const maxTokens = env.BOT_MAX_TOKENS ? z.int().positive().parse(Number(env.BOT_MAX_TOKENS)) : undefined;
     const requestedMs = z.int().positive().max(2_147_483_647).parse(input.timeoutMs ?? (mode === 'lab' ? 1_800_000 : 60_000));
-    const start = Date.now();
+    const requestedDeadline = Date.now() + requestedMs;
+    const start = performance.now();
     let step = 0, last = 0;
     const toolSummary: Record<string, number> = {};
     function emit(stage: ProgressMilestone['stage']) {
-      const now = Date.now();
+      const now = performance.now();
       if (!onProgress || (stage === 'running' && now - last < 1500)) return;
       last = now;
       onProgress({ stage, step, toolSummary: { ...toolSummary }, elapsedMs: now - start });
     }
     emit('starting');
-    const launch = mode === 'lab' ? (this.driver ?? selectIsolationDriver()).prepareLaunch({
-      ...paths, patches, instructions, skillsDir: env.BOT_SKILLS_DIR,
-      caCerts: [env.NODE_EXTRA_CA_CERTS, env.SSL_CERT_FILE].filter((p): p is string => !!p),
-      readonlyPaths: [...endpoint.readonlyPaths, ...input.readonlyPaths ?? []],
-    }) : undefined;
+    const prepare = performance.now();
+    let launch: ReturnType<IsolationDriver['prepareLaunch']> | undefined;
+    try {
+      if (mode === 'lab') launch = (this.driver ?? selectIsolationDriver()).prepareLaunch({
+        ...paths, patches, instructions, skillsDir: env.BOT_SKILLS_DIR,
+        caCerts: [env.NODE_EXTRA_CA_CERTS, env.SSL_CERT_FILE].filter((p): p is string => !!p),
+        readonlyPaths: [...endpoint.readonlyPaths, ...input.readonlyPaths ?? []],
+      });
+    } finally { phases.prepareLaunchMs = performance.now() - prepare; }
     let timer: NodeJS.Timeout | undefined;
+    const active = new Set<string>();
+    const waits = new Map<string, number>();
     try {
       const now = Date.now();
       const remaining = endpoint.binding.exp * 1000 - now;
       if (remaining <= 0) throw Error('EXPIRED_TURN_TOKEN');
-      const timeoutMs = Math.min(requestedMs - (now - start), remaining > 4_000 ? remaining - 2_000 : remaining);
+      const timeoutMs = Math.min(requestedDeadline - now, remaining > 4_000 ? remaining - 2_000 : remaining);
       if (timeoutMs <= 0) throw Error('DSH_TIMEOUT');
+      let runStart: number | undefined, turnStart: number | undefined;
+      const init = performance.now();
       await using harness = new DeepSeekHarness({
         profile: 'sdk', cwd: workspace, processCwd: workspace, dshHome: sessionHome, dshBin: launch?.dshBin,
         patches: [...patches, ...launch?.extraPatches ?? []], env: { ...env, ...launch?.envOverrides },
@@ -212,24 +246,52 @@ export class DshRunner {
         const persisted = hasPersistedSession(sessionHome, sessionId);
         const session = persisted ? await harness.resumeSession(sessionId) : harness.session(sessionId);
         if (persisted) await session.setWorkingDirectory(workspace);
+        runStart = performance.now();
         return session.run(input.prompt, {
           onNotification(message) {
+            if (message.method === 'subagent.started' || message.method === 'subagent.finished') {
+              const child = message.params.childSessionId;
+              if (typeof child !== 'string') return;
+              if (message.method === 'subagent.started') active.add(child);
+              else active.delete(child);
+              phases.activeSubagents = active.size;
+              phases.peakActiveSubagents = Math.max(phases.peakActiveSubagents, active.size);
+              return;
+            }
             if (message.method !== 'session.event' || message.params.sessionId !== sessionId) return;
+            const now = performance.now();
+            phases.firstEventMs ??= now - init;
             const event = validatedSessionEvent(message.params.event);
-            if (event.type === 'step/start') step++;
+            if (event.type === 'turn/start') turnStart ??= now;
+            else if (event.type === 'step/start') step++;
             else if (event.type === 'tool/call') {
               const name = event.data.name;
+              if (name === 'wait_agent') waits.set(event.data.callId, now);
               toolSummary[name] = (toolSummary[name] ?? 0) + 1;
+            } else if (event.type === 'tool/result') {
+              const id = event.data.message.toolCallId;
+              const since = waits.get(id);
+              if (since !== undefined) {
+                phases.subagentWaitMs += now - since;
+                waits.delete(id);
+              }
+              return;
             } else return;
             emit('running');
           },
         });
       }
-      const result = await Promise.race([run(), deadline]);
+      const result = await Promise.race([run(), deadline]).finally(() => {
+        const end = performance.now();
+        const boundary = turnStart ?? runStart;
+        phases.harnessInitMs = (boundary ?? end) - init;
+        if (boundary !== undefined) phases.turnMs = end - boundary;
+        for (const since of waits.values()) phases.subagentWaitMs += end - since;
+      });
       input.onResult?.(result);
       if (result.finishReason !== 'completed') throw new DshIncompleteError(result, [env.DEEPSEEK_API_KEY, endpoint.token]);
       emit('completed');
-      return extractTelemetry(result, Date.now() - start);
+      return extractTelemetry(result, performance.now() - start, phases);
     } finally {
       clearTimeout(timer);
       launch?.cleanup();

@@ -9,6 +9,7 @@ import { decodeUtf8, encodeUtf8, fromMysqlUtcDatetime, safeNumber, unsignedBigIn
 import { TurnBinding } from './auth.js';
 import { storageRoot } from './paths.js';
 import { captureSnapshot, hydrateSnapshot, type SnapshotKey, type SnapshotRow } from './session-snapshot.js';
+import { emitTiming, safeReasonCode } from './telemetry.js';
 
 export type RuntimeMode = 'lab' | 'hot-chat';
 export interface SessionPaths {
@@ -59,7 +60,17 @@ export interface ActiveSession extends SessionPaths {
   verifyLease(): Promise<boolean>;
 }
 
+interface SessionTiming {
+  event: 'session_timing';
+  timestamp: string;
+  acquireLeaseMs?: number;
+  restoreMs?: number;
+  flushMs?: number;
+  reasonCode?: string;
+}
+
 export interface SessionManagerOptions {
+  onTiming?: (timing: SessionTiming) => void;
   scratchRoot?: string;
   encryptionKey?: Uint8Array;
   encryptionKeyId?: string;
@@ -137,6 +148,7 @@ async function lockBoundary(tx: MysqlExecutor, binding: TurnBinding) {
 }
 
 export class SessionManager {
+  readonly #onTiming: SessionManagerOptions['onTiming'];
   readonly #client: MysqlClient;
   readonly #ownsClient: boolean;
   readonly #base: string;
@@ -147,6 +159,7 @@ export class SessionManager {
   readonly #locks = new Map<string, Promise<void>>();
 
   constructor(client: MysqlClient, options: SessionManagerOptions = {}) {
+    this.#onTiming = options.onTiming;
     this.#client = client;
     this.#ownsClient = options.ownsClient ?? false;
     this.#base = options.scratchRoot === undefined ? realpathSync(tmpdir()) : storageRoot(options.scratchRoot);
@@ -199,13 +212,18 @@ export class SessionManager {
     const previous = this.#locks.get(lock);
     const { promise, resolve } = Promise.withResolvers<void>();
     this.#locks.set(lock, promise);
+    const timing: SessionTiming = { event: 'session_timing', timestamp: new Date().toISOString() };
     try {
       await previous;
       checkExpiry(binding);
-      return await this.#turn(binding, mode, run);
+      return await this.#turn(binding, mode, run, timing);
+    } catch (error) {
+      timing.reasonCode = safeReasonCode(error);
+      throw error;
     } finally {
       resolve();
       if (this.#locks.get(lock) === promise) this.#locks.delete(lock);
+      emitTiming(timing, this.#onTiming);
     }
   }
 
@@ -251,9 +269,10 @@ export class SessionManager {
     }, { retries: 5 });
   }
 
-  async #turn<T>(binding: TurnBinding, mode: RuntimeMode, run: (session: ActiveSession) => Promise<T>) {
+  async #turn<T>(binding: TurnBinding, mode: RuntimeMode, run: (session: ActiveSession) => Promise<T>, timing: SessionTiming) {
     const key = sessionKey(binding);
-    const lease = await this.#acquire(binding, mode, key);
+    const start = performance.now();
+    const lease = await this.#acquire(binding, mode, key).finally(() => { timing.acquireLeaseMs = performance.now() - start; });
     let dir: string | undefined;
     let released = false;
     try {
@@ -261,15 +280,20 @@ export class SessionManager {
       const base = privateDir(dir);
       const paths = { key, sessionId: key, mode, workspace: privateDir(join(base, 'workspace')),
         sessionHome: privateDir(join(base, 'session-home')), tmpDir: privateDir(join(base, 'tmp')) };
-      hydrateSnapshot(paths, binding, lease.row, lease.version, this.#max, this.#key);
-      assertCleanSession(paths);
+      const restore = performance.now();
+      try {
+        hydrateSnapshot(paths, binding, lease.row, lease.version, this.#max, this.#key);
+        assertCleanSession(paths);
+      } finally { timing.restoreMs = performance.now() - restore; }
       checkExpiry(binding);
       const renewal = this.#renew(lease.fence);
       try {
         return await run({ ...paths, leaseEpoch: lease.epoch, snapshotVersion: lease.version, verifyLease: renewal.verifyLease });
       } finally {
         await renewal.stop();
-        await this.#finish(binding, paths, lease);
+        const flush = performance.now();
+        try { await this.#finish(binding, paths, lease); }
+        finally { timing.flushMs = performance.now() - flush; }
         released = true;
       }
     } finally {

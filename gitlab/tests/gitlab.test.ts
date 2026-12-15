@@ -549,7 +549,7 @@ it('loads a CLI provider factory, finalizes within the lease and closes each tur
         assert.deepEqual(readonlyPaths, [session.workspace]);
         return { finalText: prompt };
       };
-      runner.runHotChat = async () => { throw Error('offline failure'); };
+      runner.runHotChat = async () => { throw Error('offline failure /private/log Bearer glpat-test-secret'); };
       return {
         selectMode: event => event.type === 'issue' ? 'lab' : 'hot-chat',
         async prepareTurn({ mode, session, binding, token, body }) {
@@ -586,11 +586,25 @@ it('loads a CLI provider factory, finalizes within the lease and closes each tur
   } });
   const exited = once(child, 'exit');
   let output = '';
+  let diagnostics = '';
   child.stdout.on('data', chunk => { output += chunk; });
+  child.stderr.on('data', chunk => { diagnostics += chunk; });
   try {
     await vi.waitFor(() => expect(output).toContain('blocked'), { timeout: 15000 });
     child.kill('SIGTERM');
     await expect(exited).resolves.toEqual([0, null]);
+    const records = diagnostics.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line));
+    expect(records).toEqual(expect.arrayContaining([
+      expect.objectContaining({ event: 'turn_complete', mode: 'lab', status: 'waiting_approval' }),
+      expect.objectContaining({ event: 'turn_failed', mode: 'hot-chat', status: 'blocked', reasonCode: 'INTERNAL_ERROR' }),
+      expect.objectContaining({ event: 'control_plane_error', phase: 'delivery', eventType: 'comment',
+        queueWaitMs: null, reasonCode: 'INTERNAL_ERROR' }),
+    ]));
+    for (const record of records) {
+      expect(new Date(record.timestamp).toISOString()).toBe(record.timestamp);
+      if (record.event !== 'session_timing') expect(record.elapsedMs).toBeGreaterThanOrEqual(0);
+    }
+    expect(diagnostics).not.toMatch(/offline failure|private\/log|glpat-test-secret|first|second/);
     expect(output.trim().split('\n').filter(line => !line.startsWith('working ') && !line.startsWith('blocked ')))
       .toEqual(['finalize first', 'closed lab', 'waiting_approval first', 'closed hot-chat', 'closed provider']);
   } finally {
@@ -748,6 +762,27 @@ async function control(overrides: Partial<ControlPlaneOptions> = {}) {
 const note = (body: string, speaker = 7) => ({
   object_kind: 'note', project: { id: 21 }, issue: { iid: 1 }, user: { id: speaker, username: 'user' + speaker },
   object_attributes: { noteable_type: 'Issue', note: body, action: 'create' },
+});
+
+it('reports known delivery codes and local monotonic waits without echoing unknown codes or payloads', async () => {
+  const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const onTurn = vi.fn().mockRejectedValueOnce(Error('DSH_TIMEOUT'))
+      .mockRejectedValueOnce(Object.assign(Error('PRIVATE_API_KEY'), { code: 'SECRET_VALUE' }));
+    const { server, webhook } = await control({ onError: undefined, onTurn });
+    for (const id of ['event-a', 'event-b']) {
+      await webhook(note('private prompt'), id);
+      await server.drain();
+    }
+    const records = log.mock.calls.map(([line]) => JSON.parse(line));
+    expect(records.map(r => r.reasonCode)).toEqual(['DSH_TIMEOUT', 'INTERNAL_ERROR']);
+    for (const record of records) {
+      expect(record).toMatchObject({ event: 'control_plane_error', phase: 'delivery', eventType: 'comment' });
+      expect(record.queueWaitMs).toBeGreaterThanOrEqual(0);
+      expect(record.elapsedMs).toBeGreaterThanOrEqual(0);
+    }
+    expect(JSON.stringify(records)).not.toMatch(/SECRET|PRIVATE|private prompt|event-[ab]/);
+  } finally { log.mockRestore(); }
 });
 
 function controlWithoutP0(sql: MysqlClient) {

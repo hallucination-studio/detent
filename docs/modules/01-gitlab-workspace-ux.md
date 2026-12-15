@@ -36,6 +36,10 @@ Webhook 事件写入 MySQL 8 的 `inbox` 后应答。单条载荷上限 64 KiB�
 
 受保护 Runner 支持单个 RS256 公钥或按 `kid` 索引的 `publicKeys`。配置密钥集时仅接受已知 `kid`，作业退出时调用可选的 `close()`。
 
+GitLab CE/EE 直接读取仓库 [CI 配置](../../.gitlab-ci.yml)。受保护作业用 `artifacts.access: none` 关闭证据的 UI 和 API 下载。`verify-default` 以 `npm ci --prefer-offline` 按锁文件安装，Vitest 默认并行度为 4。仅非受保护 Runner `detent-ci` 挂载专用卷并设置 `NPM_CONFIG_CACHE=/var/cache/detent-ci-npm`，与受保护作业的缓存和构建目录隔离。Linux 单调运行时间为依赖安装、类型检查、Knip、架构检查、测试和构建分别计秒，失败步骤保留退出码。
+
+投递异常在 `inbox.failure` 保留 `DELIVERY_FAILED`。默认诊断 `control_plane_error` 按阶段记录 UTC 时间、白名单原因码与投递耗时。仅同一进程观测到的排队时间可计入 `queueWaitMs`，跨 Pod 或样本淘汰后为 `null`。CLI 以 `turn_complete` 和 `turn_failed` 记录模式、状态和单调耗时，未知错误统一为 `INTERNAL_ERROR`。
+
 ---
 
 ## 二、多单元并行与反评论区灾难协议

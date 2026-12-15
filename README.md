@@ -33,6 +33,10 @@ The benchmark runs both scenarios by default. Set `DETENT_LIVE_ONLY` to `323` or
 
 ## Control plane
 
+GitLab CE and EE use the repository's [CI configuration](.gitlab-ci.yml) directly. Protected jobs set `artifacts.access: none`. On the unprotected `detent-ci` Runner, mount a dedicated npm cache at `/var/cache/detent-ci-npm` and set `NPM_CONFIG_CACHE` there. Keep it separate from every protected cache. `verify-default` uses `npm ci --prefer-offline`, four Vitest workers by default and monotonic timings for each install, check and build step.
+
+The CLI writes single-line JSON diagnostics to stderr for delivery errors, turns, sessions and DSH phases. Set `DETENT_TELEMETRY=1` to include runtime metrics without an `onTiming` callback, including MCP calls. Durations use a monotonic clock in milliseconds. Records contain UTC timestamps and allowlisted codes, with `INTERNAL_ERROR` for unknown failures. Keep prompts, reasoning, arguments, raw errors and credentials out of these records.
+
 Configure a private `.env` from [.env.example](.env.example). Give `GITLAB_WEBHOOK_TOKEN`, `DETENT_CALLBACK_SECRET` and `BOT_TURN_KEY` distinct values. Configure separate GitLab credentials. Choose `hot-chat` or `lab` with `DETENT_MODE`. The lowercase `provider` and `model` settings route DSH inference.
 
 `DETENT_CONTROL_PROVIDER` points to a trusted module whose default export is a [provider object or factory](gitlab/src/server.ts). It can supply approval evidence, batch resolution and pipeline projections. The CLI uses `BOT_MCP_URL` by default. An optional `prepareTurn` supplies the MCP endpoint and extra read-only paths under the session lease. Its `finalize` hook can return a `TurnOutcome` with a summary and status. Strings and omitted statuses mean `done`. Both `waiting_approval` and `deploying` keep the discussion open. The CLI calls the turn’s `close` on exit and the provider’s `close` after draining deliveries.
@@ -75,7 +79,7 @@ docker build -f docker/detent.Dockerfile -t detent:local .
 docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .
 ```
 
-The service image runs as `node` with read-only application files in `/app`. Provide writable scratch space at `/tmp` and separate role credentials for each workload.
+Both images default to `node`. Each service build stage freezes its own dependencies, compiled code or static assets. The final stage changes permissions only on the `/app` directory itself. The lab freezes `/opt/dsh` in its install layer. Provide writable scratch space at `/tmp` and separate role credentials for each workload.
 
 | Workload | Command in the service image |
 | --- | --- |

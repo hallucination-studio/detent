@@ -130,8 +130,15 @@ async function loopback(mode: 'lab' | 'hot-chat') {
       readonlyPaths: [snapshot], onProgress: (p: ProgressMilestone) => milestones.push(p) };
     const result = await (mode === 'lab' ? runner.runIsolatedLab(input) : runner.runHotChat(input));
     expect(result.finishReason).toBe('completed');
+    for (const ms of [result.prepareLaunchMs, result.harnessInitMs, result.firstEventMs, result.turnMs]) {
+      expect(ms).toBeGreaterThanOrEqual(0);
+      expect(ms).toBeLessThanOrEqual(result.elapsedMs);
+    }
     expect(mcp.authenticated).toEqual(expect.arrayContaining(['initialize', 'tools/list', 'tools/call']));
     expect(mcp.trace[0].result.issue_ref).toBe('#323');
+    expect(mcp.timings[0]).toMatchObject({ event: 'mcp_tool', tool: 'read_task_context', leaseCheckMs: 0 });
+    expect(mcp.timings[0].durationMs).toBeGreaterThanOrEqual(0);
+    expect(JSON.stringify(mcp.timings)).not.toContain(endpoint.token);
     expect(tools[0].filter(t => t.startsWith('mcp__')).sort()).toEqual(
       (mode === 'lab' ? names : ['read_task_context']).map(t => 'mcp__detent__' + t));
     expect(tools[0]).toEqual(expect.arrayContaining(['todo_write', 'subagent']));
@@ -184,6 +191,50 @@ const binding: TurnBinding = {
   speakerUsername: 'tester', audienceLevel: 'internal', triggerEventId: 'event', eventKind: 'note',
   exp: Math.floor(Date.now() / 1000) + 1800,
 };
+
+it('measures DSH waits and child concurrency by monotonic time without exporting identifiers or prompts', async () => {
+  const sessions = new SessionManager((await runtimeDb()).client, { scratchRoot: root });
+  const session = { ...localPaths('hot-chat'), sessionId: sessionKey(binding) };
+  const endpoint = { binding, mode: session.mode, workspace: session.workspace, readonlyPaths: [],
+    token: 'SECRET_TOKEN', url: 'http://localhost/mcp' };
+  const onTiming = vi.fn();
+  let tick = 20;
+  const clock = vi.spyOn(performance, 'now').mockImplementation(() => tick);
+  const run = vi.spyOn(HarnessSession.prototype, 'run').mockImplementation(async (_, options) => {
+    const send = (event: unknown) => options!.onNotification!({ method: 'session.event',
+      params: { sessionId: session.sessionId, event } });
+    const child = (method: string) => options!.onNotification!({ method, params: { childSessionId: 'SECRET_CHILD' } });
+    tick += 5;
+    send({ type: 'turn/start' });
+    child('subagent.started');
+    for (const n of [7, 11]) {
+      send({ type: 'tool/call', data: { name: 'wait_agent', callId: 'SECRET_CALL', arguments: 'SECRET_ARGS' } });
+      tick += n;
+      send({ type: 'tool/result', data: { message: { toolCallId: 'SECRET_CALL' } } });
+    }
+    child('subagent.finished');
+    return { events: [], notifications: [], finishReason: 'completed', finalResponse: 'SECRET_OUTPUT' } as unknown as RunResult;
+  });
+  try {
+    const result = await new DshRunner(sessions).runHotChat({ session, endpoint, prompt: 'SECRET_PROMPT', env: {}, onTiming });
+    const phases = { firstEventMs: 5, harnessInitMs: 5, turnMs: 18, subagentWaitMs: 18,
+      activeSubagents: 0, peakActiveSubagents: 1 };
+    expect(result).toMatchObject(phases);
+    expect(onTiming).toHaveBeenCalledWith(expect.objectContaining({ ...phases, event: 'dsh_timing' }));
+    expect(JSON.stringify(onTiming.mock.calls)).not.toContain('SECRET');
+  } finally { run.mockRestore(); clock.mockRestore(); }
+});
+
+it('times lease, restore and flush without exposing callback failures or changing their propagation', async () => {
+  const onTiming = vi.fn();
+  const sessions = new SessionManager((await runtimeDb()).client, { scratchRoot: root, onTiming });
+  const error = Error('DSH_TIMEOUT /private/key Bearer glpat-sentinel');
+  await expect(sessions.runExclusive(binding, 'lab', async () => { throw error; })).rejects.toBe(error);
+  const [[metric]] = onTiming.mock.calls;
+  expect(metric).toMatchObject({ event: 'session_timing', reasonCode: 'INTERNAL_ERROR' });
+  for (const ms of [metric.acquireLeaseMs, metric.restoreMs, metric.flushMs]) expect(ms).toBeGreaterThanOrEqual(0);
+  expect(JSON.stringify(metric)).not.toMatch(/DSH_TIMEOUT|private|glpat|sentinel/);
+});
 
 it('validates all signed identity fields, expiration, MAC and canonical token encoding', () => {
   const secret = randomBytes(32);
@@ -458,6 +509,20 @@ async function connect(options: Parameters<typeof createRuntimeMcpTools>[0]) {
     async [Symbol.asyncDispose]() { await client.close(); await server.close(); api.dispose(); },
   };
 }
+
+it('times failed MCP lease checks separately from the trace and omits tool inputs', async () => {
+  const { options } = await fixture();
+  const onTiming = vi.fn();
+  const session = { ...options.session, verifyLease: async () => false };
+  await using mcp = await connect({ ...options, session, onTiming });
+  expect(await mcp.call('verify_effect', { candidate_file_path: 'PRIVATE_FILE' })).toEqual({ error: 'SESSION_LEASE_LOST' });
+  const [metric] = mcp.api.timings;
+  expect(metric).toMatchObject({ event: 'mcp_tool', tool: 'verify_effect', reasonCode: 'SESSION_LEASE_LOST' });
+  expect(metric.durationMs).toBeGreaterThanOrEqual(metric.leaseCheckMs);
+  expect(metric.leaseCheckMs).toBeGreaterThan(0);
+  expect(onTiming).toHaveBeenCalledWith(metric);
+  expect(JSON.stringify(metric)).not.toContain('PRIVATE_FILE');
+});
 
 it('serves only authenticated hot-chat context without lab dependencies and advertises the public MCP URL', async () => {
   const mode = 'hot-chat';

@@ -102,19 +102,32 @@ export class ProtectedEffectGateway {
     this.#validate(grant, batch);
     const protectionEpoch = await killSwitch.assertNotHeld(resourceScope);
     if (await ledger.hasPendingReconcile(resourceScope)) throw Error('PENDING_RECONCILE');
-    const done = new Set((await ledger.listReceipts(resourceScope))
+    const receipts = await ledger.listReceipts(resourceScope);
+    const done = new Set(receipts
       .filter(r => r.grantId === grantId && (r.outcome === 'CONFIRMED' || r.outcome === 'CLOSED_WITH_REMAINDER'))
       .map(r => r.effectId));
     for (const e of await ledger.listExceptions(resourceScope))
       if (e.grantId === grantId && e.kind === 'SKIPPED') done.add(e.effectId);
-    const remaining = items.filter(item => !done.has(item.effectId));
-    if (!remaining.length) return await ledger.buildAggregateReceipt(resourceScope, grantId);
+    const pendingInGrant = items.filter(item => !done.has(item.effectId));
+    if (!pendingInGrant.length) return await ledger.buildAggregateReceipt(resourceScope, grantId);
+    const settledInScope = new Set(receipts
+      .filter(r => r.outcome === 'CONFIRMED' || r.outcome === 'CLOSED_WITH_REMAINDER')
+      .map(r => r.effectId));
+    const alreadySettled = pendingInGrant.filter(item => settledInScope.has(item.effectId));
+    const remaining = pendingInGrant.filter(item => !settledInScope.has(item.effectId));
+    if (!remaining.length) throw Error('BUDGET_EXCEEDED');
     const reservationId = randomUUID();
     const fencingEpoch = await ledger.reserveAndAcquireEpoch({
       grantId, resourceScope, reservationId, requestedBudget: remaining.length,
     });
     let completed = false;
     try {
+      for (const item of alreadySettled) {
+        await ledger.recordException({
+          grantId, attemptId: randomUUID(), effectId: item.effectId,
+          targetDigest: digest(item), kind: 'SKIPPED', reasonCode: 'ALREADY_APPLIED', detail: '未发出',
+        });
+      }
       for (const item of remaining) {
         ledger.assertAvailable();
         await killSwitch.assertNotHeld(resourceScope, protectionEpoch);

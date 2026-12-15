@@ -454,3 +454,25 @@ it('aborts a prepared attempt when the grant is revoked at the send boundary', a
   expect(await f.ledger.listExceptions()).toMatchObject([{ attemptId, kind: 'FAILED', reasonCode: 'PRE_SEND_REJECTED' }]);
   expect(f.calls).toEqual([]);
 });
+
+it('reserves only unconfirmed effects across grants and rejects a duplicate grant once the ceiling is fully settled', async () => {
+  const f = active = await fixture(population(2, 3, 5));
+  f.drift.set('effect-1', { status: 'UNKNOWN' });
+  const firstGrant = await f.approve();
+  const first = await f.execute(firstGrant);
+  expect(first).toMatchObject({ expected: 2, confirmed: 1, pending: 0, settled: true });
+  expect(first.exceptions).toMatchObject([{ effectId: 'effect-1', kind: 'SKIPPED', reasonCode: 'REALITY_DRIFT' }]);
+
+  f.drift.delete('effect-1');
+  const secondGrant = await f.approve();
+  const second = await f.execute(secondGrant);
+  expect(second).toMatchObject({ expected: 2, confirmed: 1, pending: 0, settled: true });
+  expect(second.exceptions).toMatchObject([{ effectId: 'effect-0', kind: 'SKIPPED', reasonCode: 'ALREADY_APPLIED' }]);
+  expect(await f.ledger.buildAggregateReceipt(resourceScope)).toMatchObject({ expected: 2, confirmed: 2, pending: 0, settled: true });
+  expect(f.calls).toEqual(['effect-0', 'effect-1']);
+  // Replay of the second grant stays idempotent, while a third competing grant is rejected with BUDGET_EXCEEDED.
+  expect(await f.execute(secondGrant)).toMatchObject({ expected: 2, confirmed: 1, pending: 0, settled: true });
+  const thirdGrant = await f.approve();
+  await expect(f.execute(thirdGrant)).rejects.toThrow('BUDGET_EXCEEDED');
+  expect((await f.ledger.listExceptions(resourceScope)).filter(e => e.grantId === thirdGrant)).toEqual([]);
+});

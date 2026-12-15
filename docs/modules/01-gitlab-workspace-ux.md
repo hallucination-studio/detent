@@ -40,7 +40,7 @@ Webhook 事件写入 MySQL 8 的 `inbox` 后应答。单条载荷上限 64 KiB�
 
 受保护 Runner 支持单个 RS256 公钥或按 `kid` 索引的 `publicKeys`。配置密钥集时仅接受已知 `kid`，作业退出时调用可选的 `close()`。
 
-GitLab CE/EE 直接读取仓库 [CI 配置](../../.gitlab-ci.yml)。受保护作业用 `artifacts.access: none` 关闭证据的 UI 和 API 下载。`verify-default` 以 `npm ci --prefer-offline` 按锁文件安装，Vitest 默认并行度为 4。仅非受保护 Runner `detent-ci` 挂载专用卷并设置 `NPM_CONFIG_CACHE=/var/cache/detent-ci-npm`，与受保护作业的缓存和构建目录隔离。Linux 单调运行时间为依赖安装、类型检查、Knip、架构检查、测试和构建分别计秒，失败步骤保留退出码。
+GitLab CE/EE 直接读取仓库 [CI 配置](../../.gitlab-ci.yml)。受保护作业用 `artifacts.access: none` 关闭证据的 UI 和 API 下载。`verify-default` 以 `npm ci --prefer-offline` 按锁文件安装。Vitest 的 4 个 worker 与类型检查、Knip、架构检查及构建并行运行，两路全部通过才算成功。仅非受保护 Runner `detent-ci` 挂载专用卷并设置 `NPM_CONFIG_CACHE=/var/cache/detent-ci-npm`，与受保护作业的缓存和构建目录隔离。Linux 单调运行时间为依赖安装、类型检查、Knip、架构检查、测试和构建分别计秒，失败步骤保留退出码。
 
 五类受保护作业通过 [统一入口](../../scripts/run-protected-job.ts) 启动。[专用镜像](../../docker/protected-runner.Dockerfile) 在构建阶段固定生产依赖、编译结果和清单。作业在 OIDC 身份验证前核对 Node 版本、模块 ABI、包清单、锁文件、源码和编译目录的 SHA-256，匹配后直接运行编译版 dispatcher。镜像摘要不符返回 `RUNNER_IMAGE_DIGEST_MISMATCH`。启用 `DETENT_PROTECTED_IMMUTABLE=1` 时缺失清单返回 `IMMUTABLE_RUNNER_REQUIRED`，可移植环境未配置镜像时才使用锁定依赖和 TS 入口。
 

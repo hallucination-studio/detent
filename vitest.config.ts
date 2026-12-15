@@ -6,8 +6,8 @@ class ScaleFirst extends BaseSequencer {
   override async sort(files: TestSpecification[]) {
     const priority = (file: TestSpecification) => {
       if (/\/(delivery|fault-injection-[a-z]+)\.test\.ts$/.test(file.moduleId)) return 0;
-      if (/\/(runtime|live-score|gitlab)\.test\.ts$/.test(file.moduleId)) return 1;
-      if (/\/(clearinghouse|effects|verification)\.test\.ts$/.test(file.moduleId)) return 2;
+      if (/\/(runtime|clearinghouse|gitlab)\.test\.ts$/.test(file.moduleId)) return 1;
+      if (/\/(effects|verification|receipt-projection)\.test\.ts$/.test(file.moduleId)) return 2;
       return 3;
     };
     return (await super.sort(files)).sort((a, b) => priority(a) - priority(b));

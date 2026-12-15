@@ -28,7 +28,7 @@
 - 全量验收前运行 `npm run test:contract`，60 秒内验证 JumpServer 请求与回执、跨授权累计预算、GitLab 并发投影和热会话边界。可选 `-- --live` 仅对已配置的端点发起只读检查。
 - `conversation` 按发言人、讨论串和受众绑定 `chat-*` 队列键。对话只能更新自己的状态与讨论串。审批、执行和回执归属独立的 `delivery`，可见交付单元优先决定标签。Issue 锁内正常发布只查找一次总览 Note。
 - `BOT_MODEL_COMPAT` 仅接受 `dashscope`。`hot-chat` 默认推理强度为 `low`，输出上限为 2048 token，默认轮次另给至多 20 秒初始化余量，始终受 `binding.exp` 限制。无活动子代理时首次等待默认最多 2.5 秒，重复等待立即报 `DSH_SPIN_ABORTED`。`read_task_context` 返回模式、已注册工具和可选的受众过滤只读 `task_facts`。
-- GitLab CE/EE 直接使用仓库 `.gitlab-ci.yml`，受保护作业证据设置 `artifacts.access: none`。`verify-default` 以 `npm ci --prefer-offline` 校验锁文件并按单调时钟分步计时，`detent-ci` 的 npm 缓存卷只供非受保护 Runner 使用，与 `detent-protected` 物理分离。Vitest 默认使用 4 个 worker。
+- GitLab CE/EE 直接使用仓库 `.gitlab-ci.yml`，受保护作业证据设置 `artifacts.access: none`。`verify-default` 以 `npm ci --prefer-offline` 校验锁文件，安装后并行运行测试与静态检查及构建，按单调时钟分步计时并汇合两路退出码，`detent-ci` 的 npm 缓存卷只供非受保护 Runner 使用，与 `detent-protected` 物理分离。Vitest 默认使用 4 个 worker。
 - 五类受保护作业使用 `DETENT_PROTECTED_RUNNER_IMAGE`。[不可变镜像](docker/protected-runner.Dockerfile) 按锁文件安装生产依赖，冻结编译目录与清单。入口核对 Node、ABI、包清单、锁文件、源码及编译产物摘要后直接启动编译版 dispatcher。摘要不符一律拒绝，缺少清单时仅允许未启用 `DETENT_PROTECTED_IMMUTABLE=1` 的可移植环境安装依赖并加载 TS。
 - 测试分为无数据库单测、worker 独占复用库、`{ isolated: true }` 新库三层。复用库按迁移签名分组，租约结束后关闭客户端，在单事务内逆外键清空、恢复并核验账本初始行。异常立即淘汰并删库。迁移、审计篡改、锁压力与重叠租约独立建库，套件结束清理池。三个大批量故障注入文件可并行执行。
 - 控制面与运行时的结构化诊断仅含 UTC 时间、固定事件与阶段、状态、计数、单调耗时和白名单原因码。未知错误归为 `INTERNAL_ERROR`，禁止输出错误原文、提示、推理、工具参数、路径或凭据。投递失败保留 `inbox.failure=DELIVERY_FAILED`。

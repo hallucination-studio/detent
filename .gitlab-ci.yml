@@ -51,11 +51,15 @@ verify-default:
         return "$rc"
       }
       timed deps npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
-      timed typecheck npm run typecheck
-      timed deadcode npm run deadcode
-      timed lint:guard npm run lint:guard
-      timed test npm test
-      timed build npm run build
+      timed test npm test &
+      tests=$!
+      rc_checks=0
+      (timed typecheck npm run typecheck &&
+        timed deadcode npm run deadcode &&
+        timed lint:guard npm run lint:guard &&
+        timed build npm run build) || rc_checks=$?
+      wait "$tests" || exit $?
+      exit "$rc_checks"
 
 .protected:
   tags: [detent-protected]

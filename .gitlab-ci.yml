@@ -21,6 +21,7 @@ default:
   image: node:26.15.0
 
 variables:
+  DETENT_PROTECTED_RUNNER_IMAGE: "node:26.15.0"
   DETENT_PURPOSE: '$[[ inputs.purpose ]]'
   DETENT_ISSUE_REF: '$[[ inputs.issue_ref ]]'
   DETENT_UNIT_ID: '$[[ inputs.unit_id ]]'
@@ -58,7 +59,7 @@ verify-default:
 
 .protected:
   tags: [detent-protected]
-  before_script: [node scripts/ensure-deps.ts]
+  image: $DETENT_PROTECTED_RUNNER_IMAGE
   dependencies: []
   artifacts:
     access: none
@@ -71,7 +72,7 @@ independent-verify:
     - if: '$CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "verify"'
   id_tokens:
     DETENT_OIDC_TOKEN: {aud: "detent:verify"}
-  script: [node --import tsx gitlab/src/dispatcher.ts verify]
+  script: [node scripts/run-protected-job.ts verify]
 
 protected-execute:
   extends: .protected
@@ -83,7 +84,7 @@ protected-execute:
   id_tokens:
     DETENT_OIDC_TOKEN: {aud: "detent:execute"}
   script:
-    - node --import tsx gitlab/src/dispatcher.ts execute '$[[ inputs.resource_scope ]]'
+    - node scripts/run-protected-job.ts execute '$[[ inputs.resource_scope ]]'
 
 scheduled-reconcile:
   extends: .protected
@@ -93,7 +94,7 @@ scheduled-reconcile:
     - if: '$CI_PIPELINE_SOURCE == "schedule" || ($CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "reconcile")'
   id_tokens:
     DETENT_OIDC_TOKEN: {aud: "detent:reconcile"}
-  script: [node --import tsx gitlab/src/dispatcher.ts reconcile]
+  script: [node scripts/run-protected-job.ts reconcile]
 
 scheduled-evolution-audit:
   extends: .protected
@@ -103,7 +104,7 @@ scheduled-evolution-audit:
     - if: '$CI_PIPELINE_SOURCE == "schedule"'
   id_tokens:
     DETENT_OIDC_TOKEN: {aud: "detent:audit"}
-  script: [node --import tsx gitlab/src/dispatcher.ts audit]
+  script: [node scripts/run-protected-job.ts audit]
 
 protected-evolution-gate:
   extends: .protected
@@ -114,4 +115,4 @@ protected-evolution-gate:
   id_tokens:
     DETENT_OIDC_TOKEN: {aud: "detent:evolution_gate"}
   script:
-    - node --import tsx gitlab/src/dispatcher.ts evolution_gate '$[[ inputs.mr_iid ]]'
+    - node scripts/run-protected-job.ts evolution_gate '$[[ inputs.mr_iid ]]'

@@ -5,7 +5,7 @@ import {
   type MysqlClient, type MysqlExecutor,
 } from '../../storage/src/index.js';
 import type {
-  AggregateReceipt, Anchor, Attempt, Grant, ItemException, ExceptionInput, Preparation,
+  AggregateReceipt, Anchor, Attempt, ChangeCoverage, CoverageRequirement, Grant, ItemException, ExceptionInput, Preparation,
   Receipt, Reservation, Settlement, Signed,
 } from './types.js';
 
@@ -286,6 +286,21 @@ export class EffectClearinghouse {
     return this.#read(async tx => activeGrant(await grantById(tx, grantId), nowIso));
   }
 
+  async readExecutionFacts(resourceScope: string, grantId: string, nowIso?: string) {
+    return this.#read(async tx => {
+      const grant = activeGrant(await grantById(tx, grantId), nowIso);
+      requireValid(grant.resourceScope === resourceScope, 'FROZEN_CHANGE_MISMATCH');
+      const [open] = await tx.query(`SELECT COUNT(*) AS n FROM effect_attempts WHERE resource_scope=?
+        AND state IN ('MAY_HAVE_APPLIED','PARTIAL')`, [text(resourceScope)]);
+      const head = await this.#auditHead(tx, false);
+      const include: FactFilter = r => r.resourceScope === resourceScope;
+      const receipts = await this.#facts<Receipt>(tx, 'receipts', head.receiptCount, head.receiptChainDigest, include).finish();
+      const exceptions = await this.#facts<ItemException>(tx, 'item_exceptions', head.exceptionCount,
+        head.exceptionChainDigest, include).finish();
+      return { grant, hasPendingReconcile: safeNumber(open.n) > 0, receipts, exceptions };
+    });
+  }
+
   async listPendingAttempts(resourceScope: string) {
     return this.#read(tx => pendingAttempts(tx, resourceScope));
   }
@@ -333,26 +348,61 @@ export class EffectClearinghouse {
   }
 
   async prepareAttempt(input: Preparation) {
-    const p = { ...input };
+    return this.#prepare([input]);
+  }
+
+  async prepareAttempts(inputs: readonly Preparation[]) {
+    return this.#prepare(inputs);
+  }
+
+  async #prepare(inputs: readonly Preparation[]) {
+    requireValid(inputs.length >= 1 && inputs.length <= 16, 'INVALID_WINDOW');
+    const rows = inputs.map(i => ({ ...i, totalCount: i.totalCount ?? 1 }));
+    const [p] = rows;
+    let n = 0;
+    for (const row of rows) {
+      requireValid(row.grantId === p.grantId && row.resourceScope === p.resourceScope &&
+        row.reservationId === p.reservationId && row.fencingEpoch === p.fencingEpoch, 'BINDING_MISMATCH');
+      requireValid(row.attemptId && row.effectId && row.targetDigest && units(row.totalCount), 'INVALID_ALLOCATION');
+      n += row.totalCount;
+    }
     await this.#write(async tx => {
       const { epoch, grant, reservation: r } = await lockReservationFast(tx, p.resourceScope, p.grantId, p.reservationId);
       requireValid(r.grantId === p.grantId && r.resourceScope === p.resourceScope, 'BINDING_MISMATCH');
       requireValid(r.fencingEpoch === p.fencingEpoch && epoch === p.fencingEpoch, 'STALE_FENCING_EPOCH');
       activeGrant(grant);
-      const n = p.totalCount ?? 1;
-      requireValid(r.state === 'RESERVED' && p.attemptId && p.effectId && p.targetDigest && units(n) && n <= r.free,
-        'INVALID_ALLOCATION');
+      requireValid(r.state === 'RESERVED' && units(n) && n <= r.free, 'INVALID_ALLOCATION');
       await tx.execute('UPDATE budget_reservations SET free_units=free_units-CAST(? AS UNSIGNED) WHERE reservation_id=?',
         [String(n), id(p.reservationId)]);
       try {
         await tx.execute(`INSERT INTO effect_attempts (attempt_id,reservation_id,grant_id,resource_scope,fencing_epoch,
-          effect_id,target_digest,state,total_count) VALUES (?,?,?,?,?,?,?,'PREPARED',?)`,
-        [id(p.attemptId), id(p.reservationId), id(p.grantId), text(p.resourceScope), p.fencingEpoch,
-          text(p.effectId), digest(p.targetDigest), n]);
+          effect_id,target_digest,state,total_count) VALUES ${rows.map(() => "(?,?,?,?,?,?,?,'PREPARED',?)").join(',')}`,
+        rows.flatMap(row => [id(row.attemptId), id(row.reservationId), id(row.grantId), text(row.resourceScope),
+          row.fencingEpoch, text(row.effectId), digest(row.targetDigest), row.totalCount]));
       } catch (error) {
         if (isDuplicateKey(error)) throw Error('DUPLICATE_EFFECT');
         throw error;
       }
+    });
+  }
+
+  async releasePreparedAttempts(attemptIds: readonly string[], binding: AttemptBinding) {
+    requireValid(attemptIds.length >= 1 && attemptIds.length <= 16, 'INVALID_WINDOW');
+    const { resourceScope, grantId, reservationId } = binding;
+    const ids = attemptIds.map(id);
+    await this.#write(async tx => {
+      const { reservation: r } = await lockReservationFast(tx, resourceScope, grantId, reservationId);
+      requireValid(r.resourceScope === resourceScope && r.grantId === grantId && r.state === 'RESERVED', 'BINDING_MISMATCH');
+      const where = `reservation_id=? AND grant_id=? AND resource_scope=? AND fencing_epoch=?
+        AND state='PREPARED' AND attempt_id IN (${ids.map(() => '?').join(',')})`;
+      const params = [id(reservationId), id(grantId), text(resourceScope), r.fencingEpoch, ...ids];
+      const rows = await tx.query(`SELECT total_count FROM effect_attempts WHERE ${where} FOR UPDATE`, params);
+      if (!rows.length) return;
+      const n = rows.reduce((sum, row) => safeNumber(sum + safeNumber(row.total_count)), 0);
+      const updated = await tx.execute(`UPDATE effect_attempts SET state='ABORTED',reason='WINDOW_RELEASED' WHERE ${where}`, params);
+      requireValid(updated.affectedRows === rows.length, 'BINDING_MISMATCH');
+      await tx.execute('UPDATE budget_reservations SET free_units=free_units+CAST(? AS UNSIGNED) WHERE reservation_id=?',
+        [String(n), id(reservationId)]);
     });
   }
 
@@ -598,17 +648,59 @@ export class EffectClearinghouse {
     });
   }
 
-  async buildAggregateReceipt(resourceScope: string, grantId?: string): Promise<AggregateReceipt> {
+  #coverage(requirement: CoverageRequirement, grantId: string | undefined, receipts: Receipt[],
+    unresolved: Attempt[], checkpointDigest: string): ChangeCoverage {
+    const { changeDigest, authorizedTargetsDigest, targets, liveVerifiedPriorEffectIds } = requirement;
+    const latest = new Map(receipts.map(r => [r.effectId, r]));
+    const open = new Set(unresolved.map(a => a.effectId));
+    const live = new Set(liveVerifiedPriorEffectIds);
+    const signatures: string[] = [];
+    let confirmedHere = 0, verifiedPrior = 0, pending = 0, remainder = 0, uncovered = 0;
+    for (const { effectId, targetDigest } of targets) {
+      const r = latest.get(effectId);
+      if (r?.outcome === 'CONFIRMED' && r.appliedCount === r.totalCount && r.targetDigest === targetDigest) {
+        if (grantId === undefined || r.grantId === grantId) confirmedHere++;
+        else if (live.has(effectId)) verifiedPrior++;
+        else { uncovered++; continue; }
+        signatures.push(r.signature);
+      } else if (r?.outcome === 'CLOSED_WITH_REMAINDER') remainder++;
+      else if (open.has(effectId)) pending++;
+      else uncovered++;
+    }
+    const expected = targets.length;
+    const complete = pending === 0 && remainder === 0 && uncovered === 0 && confirmedHere + verifiedPrior === expected;
+    return this.#sign({ changeDigest, authorizedTargetsDigest, expected, confirmedHere, verifiedPrior, pending,
+      remainder, uncovered, complete, evidenceDigest: sha(JSON.stringify(signatures.toSorted())), checkpointDigest });
+  }
+
+  async buildAggregateReceipt(resourceScope: string, grantId?: string,
+    coverageRequirement?: CoverageRequirement): Promise<AggregateReceipt> {
+    const requirement = structuredClone(coverageRequirement);
+    if (requirement !== undefined) {
+      const { changeDigest, authorizedTargetsDigest, targets } = requirement;
+      const valid = (s: string) => typeof s === 'string' && !!s.trim() && Buffer.byteLength(s) <= 64;
+      requireValid(valid(changeDigest) && valid(authorizedTargetsDigest) && Array.isArray(targets) && targets.length &&
+        targets.every(t => typeof t?.effectId === 'string' && t.effectId.trim() && valid(t.targetDigest)) &&
+        new Set(targets.map(t => t.effectId)).size === targets.length, 'INVALID_COVERAGE');
+    }
     return this.#write(async tx => {
       await lockScope(tx, resourceScope, true);
+      if (requirement && grantId !== undefined) {
+        const grant = await grantById(tx, grantId);
+        requireValid(grant.resourceScope === resourceScope && grant.changeDigest === requirement.changeDigest &&
+          grant.authorizedTargetsDigest === requirement.authorizedTargetsDigest, 'FROZEN_CHANGE_MISMATCH');
+      }
       const matches = (r: { resourceScope: string; grantId: string }) =>
         r.resourceScope === resourceScope && (grantId === undefined || r.grantId === grantId);
       const [budget] = await tx.query(`SELECT COALESCE(SUM(n),0) AS n FROM (
         SELECT MAX(granted_budget) AS n FROM grants WHERE resource_scope=?${grantId === undefined ? '' : ' AND grant_id=?'}
         GROUP BY authorized_targets_digest) AS ceilings`,
       grantId === undefined ? [text(resourceScope)] : [text(resourceScope), id(grantId)]);
-      const unresolved = (await pendingAttempts(tx, resourceScope)).filter(matches);
-      const { head, latest, receipts, exceptions } = await this.#history(tx, matches);
+      const scopePending = await pendingAttempts(tx, resourceScope);
+      const unresolved = scopePending.filter(matches);
+      const { head, latest, receipts: history, exceptions } = await this.#history(tx, r =>
+        requirement && 'outcome' in r ? r.resourceScope === resourceScope : matches(r));
+      const receipts = requirement ? history.filter(matches) : history;
       // A crash can separate a durable pre-send fact from the exception report.
       const reported = new Set(exceptions.map(e => e.attemptId));
       for (const a of unresolved) {
@@ -626,6 +718,7 @@ export class EffectClearinghouse {
         signedReceipts: { count: receipts.length, confirmed, digest: sha(JSON.stringify(receipts)) },
         exceptions, checkpointDigest: checkpoint.digest, checkpointSignature: checkpoint.signature,
         sequence: checkpoint.sequence,
+        ...(requirement ? { coverage: this.#coverage(requirement, grantId, history, scopePending, checkpoint.digest) } : {}),
       });
     });
   }

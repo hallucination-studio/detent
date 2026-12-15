@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { expect, it, type TestContext } from 'vitest';
 import { createTestDatabase } from '../../storage/tests/mysql-harness.js';
 import { CLEARINGHOUSE_MIGRATIONS_DIR, EffectClearinghouse, type Outcome } from '../src/index.js';
 
@@ -9,48 +9,48 @@ const grant = {
   grantedBudget: 4, expiresAt: '2099-01-01T00:00:00Z', approverId: 'actor',
 };
 const key = Buffer.alloc(32, 1);
-let ledger: EffectClearinghouse, other: EffectClearinghouse, id: number;
-let db: Awaited<ReturnType<typeof createTestDatabase>>;
-
-beforeEach(async () => {
-  id = 0;
-  db = await createTestDatabase([{ domain: 'clearinghouse', dir: CLEARINGHOUSE_MIGRATIONS_DIR }]);
-  ledger = new EffectClearinghouse(db.client, key);
-  other = new EffectClearinghouse(db.createClient(), key, { ownsClient: true });
+async function setup({ onTestFinished }: TestContext, isolated = false) {
+  let id = 0;
+  const db = await createTestDatabase([{ domain: 'clearinghouse', dir: CLEARINGHOUSE_MIGRATIONS_DIR }], { isolated });
+  const ledger = new EffectClearinghouse(db.client, key);
+  const other = new EffectClearinghouse(db.createClient(), key, { ownsClient: true });
+  onTestFinished(async () => {
+    try {
+      await ledger.close();
+      await other.close();
+    } finally { await db.close(); }
+  });
   await ledger.issueGrant(grant);
-});
-afterEach(async () => {
-  try {
-    await ledger?.close();
-    await other?.close();
-  } finally { await db?.close(); }
-});
 
-async function reserve(requestedBudget = 1, via = ledger, grantId = 'g') {
-  const r = { reservationId: String(++id), resourceScope, grantId };
-  const fencingEpoch = await via.reserveAndAcquireEpoch({ ...r, requestedBudget });
-  return { ...r, fencingEpoch };
+  async function reserve(requestedBudget = 1, via = ledger, grantId = 'g') {
+    const r = { reservationId: String(++id), resourceScope, grantId };
+    const fencingEpoch = await via.reserveAndAcquireEpoch({ ...r, requestedBudget });
+    return { ...r, fencingEpoch };
+  }
+
+  async function prepare(r: Awaited<ReturnType<typeof reserve>>, totalCount = 1) {
+    const attemptId = String(++id);
+    await ledger.prepareAttempt({ ...r, effectId: 'stable', targetDigest: 'private', attemptId, totalCount });
+    return attemptId;
+  }
+
+  async function send(n = 1) {
+    const r = await reserve(n);
+    const attemptId = await prepare(r, n);
+    await ledger.markMayHaveApplied(attemptId, r.fencingEpoch);
+    return { ...r, attemptId };
+  }
+
+  function settle(attemptId: string, outcome: Outcome = 'CONFIRMED', appliedCount = 1, totalCount = 1) {
+    return ledger.settleAttempt({ attemptId, outcome, appliedCount, totalCount,
+      evidenceDigest: 'proof', evidenceSummary: 'observed' });
+  }
+
+  return { db, ledger, other, reserve, prepare, send, settle };
 }
 
-async function prepare(r: Awaited<ReturnType<typeof reserve>>, totalCount = 1) {
-  const attemptId = String(++id);
-  await ledger.prepareAttempt({ ...r, effectId: 'stable', targetDigest: 'private', attemptId, totalCount });
-  return attemptId;
-}
-
-async function send(n = 1) {
-  const r = await reserve(n);
-  const attemptId = await prepare(r, n);
-  await ledger.markMayHaveApplied(attemptId, r.fencingEpoch);
-  return { ...r, attemptId };
-}
-
-function settle(attemptId: string, outcome: Outcome = 'CONFIRMED', appliedCount = 1, totalCount = 1) {
-  return ledger.settleAttempt({ attemptId, outcome, appliedCount, totalCount,
-    evidenceDigest: 'proof', evidenceSummary: 'observed' });
-}
-
-it('uses seven InnoDB tables and requires an explicit signing key', async () => {
+it('uses seven InnoDB tables and requires an explicit signing key', async ctx => {
+  const { db } = await setup(ctx);
   const tables = await db.client.query(`SELECT TABLE_NAME AS name, ENGINE AS engine FROM information_schema.tables
     WHERE table_schema=DATABASE() AND table_name <> 'detent_schema_migrations'`);
   expect(tables.map(t => t.name).sort()).toEqual(['budget_reservations', 'checkpoints', 'effect_attempts',
@@ -61,7 +61,8 @@ it('uses seven InnoDB tables and requires an explicit signing key', async () => 
   expect(() => new EffectClearinghouse(db.client, Buffer.alloc(31))).toThrow('INVALID_KEY');
 });
 
-it('shares cumulative consumed + reserved across independent grants and connections', async () => {
+it('shares cumulative consumed + reserved across independent grants and connections', async ctx => {
+  const { ledger, other, reserve, prepare, send, settle } = await setup(ctx);
   await other.issueGrant({ ...grant, grantId: 'second', issueRef: '#2' });
   await settle((await send(2)).attemptId, 'CONFIRMED', 2, 2);
   await reserve(1, other, 'second');
@@ -72,7 +73,8 @@ it('shares cumulative consumed + reserved across independent grants and connecti
   expect(await ledger.getReservation(last.reservationId)).toMatchObject({ free: 1, consumed: 0 });
 });
 
-it('fences at both boundaries, releases unspent units and blocks a revoked sender', async () => {
+it('fences at both boundaries, releases unspent units and blocks a revoked sender', async ctx => {
+  const { ledger, other, reserve, prepare, settle } = await setup(ctx);
   const stale = await reserve(2);
   const old = await prepare(stale);
   const fresh = await reserve(1, other);
@@ -90,7 +92,8 @@ it('fences at both boundaries, releases unspent units and blocks a revoked sende
   await expect(reserve()).rejects.toThrow('GRANT_REVOKED');
 });
 
-it('refuses invalid budgets, expiry and inconsistent bindings', async () => {
+it('refuses invalid budgets, expiry and inconsistent bindings', async ctx => {
+  const { ledger, reserve, prepare } = await setup(ctx);
   const r = { resourceScope, grantId: 'g', requestedBudget: 1, reservationId: 'r' };
   await expect(ledger.reserveAndAcquireEpoch({ ...r, resourceScope: 'x' })).rejects.toThrow('SCOPE_MISMATCH');
   await expect(ledger.reserveAndAcquireEpoch({ ...r, nowIso: grant.expiresAt })).rejects.toThrow('GRANT_EXPIRED');
@@ -102,7 +105,8 @@ it('refuses invalid budgets, expiry and inconsistent bindings', async () => {
   await expect(prepare(reserved)).rejects.toThrow('INVALID_ALLOCATION');
 });
 
-it.each(['CONFIRMED','CLOSED_WITH_REMAINDER'] as const)('PARTIAL → %s charges all units exactly once', async outcome => {
+it.for(['CONFIRMED','CLOSED_WITH_REMAINDER'] as const)('PARTIAL → %s charges all units exactly once', async (outcome, ctx) => {
+  const { ledger, other, reserve, prepare, send, settle } = await setup(ctx);
   const a = await send(3);
   await ledger.releaseReservation(a.reservationId);
   await expect(settle(a.attemptId, 'CLOSED_WITH_REMAINDER', 1, 3)).rejects.toThrow('INVALID_TRANSITION');
@@ -121,7 +125,8 @@ it.each(['CONFIRMED','CLOSED_WITH_REMAINDER'] as const)('PARTIAL → %s charges 
   expect(await other.buildAggregateReceipt(resourceScope)).toMatchObject({ confirmed: n, pending: 0, settled: true });
 });
 
-it('retains uncertainty until proven absent, then permits the same stable key', async () => {
+it('retains uncertainty until proven absent, then permits the same stable key', async ctx => {
+  const { ledger, other, send, settle } = await setup(ctx);
   const a = await send();
   await ledger.releaseReservation(a.reservationId);
   await expect(ledger.markAborted(a.attemptId, 'timeout')).rejects.toThrow('INVALID_TRANSITION');
@@ -134,7 +139,8 @@ it('retains uncertainty until proven absent, then permits the same stable key', 
   expect(await ledger.listReceipts(resourceScope)).toHaveLength(2);
 });
 
-it('signs the aggregate, redacts skipped targets and scopes the history', async () => {
+it('signs the aggregate, redacts skipped targets and scopes the history', async ctx => {
+  const { ledger, other } = await setup(ctx);
   await ledger.recordException({ ...grant, attemptId: 'id', effectId: 'k', targetDigest: 'secret',
     kind: 'SKIPPED', reasonCode: 'DRIFT', detail: 'changed' });
   expect(await ledger.listExceptions('other')).toEqual([]);
@@ -144,7 +150,8 @@ it('signs the aggregate, redacts skipped targets and scopes the history', async 
     exceptions: [{ targetRef: expect.stringMatching(/^R-/), attemptId: 'id', effectId: 'k', reasonCode: 'DRIFT' }] });
 });
 
-it.each(['receipts', 'item_exceptions', 'checkpoints'])('detects tampering in %s', async table => {
+it.concurrent.for(['receipts', 'item_exceptions', 'checkpoints'])('detects tampering in %s', async (table, ctx) => {
+  const { db, ledger, other, send, settle } = await setup(ctx, true);
   await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
   await ledger.exportSignedCheckpoint();
   await ledger.exportSignedCheckpoint();
@@ -154,14 +161,16 @@ it.each(['receipts', 'item_exceptions', 'checkpoints'])('detects tampering in %s
   await expect(other.exportSignedCheckpoint()).rejects.toThrow('AUDIT_TAMPERED');
 });
 
-it.each(['receipts', 'item_exceptions', 'checkpoints'])('detects deletion from %s on aggregate reuse', async table => {
+it.concurrent.for(['receipts', 'item_exceptions', 'checkpoints'])('detects deletion from %s on aggregate reuse', async (table, ctx) => {
+  const { db, ledger, send, settle } = await setup(ctx, true);
   await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
   await ledger.exportSignedCheckpoint();
   await db.client.execute(`DELETE FROM ${table}`);
   await expect(ledger.buildAggregateReceipt(resourceScope)).rejects.toThrow('AUDIT_TAMPERED');
 });
 
-it('fails closed through an outage including reads and settlement', async () => {
+it('fails closed through an outage including reads and settlement', async ctx => {
+  const { ledger, reserve, send, settle } = await setup(ctx);
   const a = await send();
   ledger.setAvailable(false);
   for (const action of [() => reserve(), () => settle(a.attemptId), () => ledger.issueGrant(grant),
@@ -171,7 +180,8 @@ it('fails closed through an outage including reads and settlement', async () => 
   expect(await ledger.hasPendingReconcile(resourceScope)).toBe(true);
 });
 
-it('recovers a crash gap as an itemized uncertainty exactly once before reconciliation', async () => {
+it('recovers a crash gap as an itemized uncertainty exactly once before reconciliation', async ctx => {
+  const { ledger, other, send } = await setup(ctx);
   const a = await send();
   await ledger.close();
   for (let i = 0; i < 2; i++) {
@@ -183,13 +193,15 @@ it('recovers a crash gap as an itemized uncertainty exactly once before reconcil
   expect((await other.getReservation(a.reservationId)).reserved).toBe(1);
 });
 
-it('rejects a validly signed receipt replayed at a different position', async () => {
+it.concurrent('rejects a validly signed receipt replayed at a different position', async ctx => {
+  const { db, ledger, send, settle } = await setup(ctx, true);
   await settle((await send()).attemptId);
   await db.client.execute('INSERT INTO receipts(seq,attempt_id,key_id,body) SELECT 2,attempt_id,key_id,body FROM receipts');
   await expect(ledger.listReceipts()).rejects.toThrow('AUDIT_TAMPERED');
 });
 
-it('O(1) checkpoints stay <= 1024 bytes and repeated buildAggregateReceipt writes zero extra checkpoints when unchanged', async () => {
+it('O(1) checkpoints stay <= 1024 bytes and repeated buildAggregateReceipt writes zero extra checkpoints when unchanged', async ctx => {
+  const { db, ledger, other, send, settle } = await setup(ctx);
   const initial = await ledger.buildAggregateReceipt(resourceScope);
   for (let i = 0; i < 12; i++) await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
   const changed = await ledger.buildAggregateReceipt(resourceScope);
@@ -210,7 +222,8 @@ it('O(1) checkpoints stay <= 1024 bytes and repeated buildAggregateReceipt write
     exceptionChainDigest: await chain('item_exceptions') });
 });
 
-it('50 concurrent grants/reservations against one authorized target set never exceed the budget ceiling', async () => {
+it('50 concurrent grants/reservations against one authorized target set never exceed the budget ceiling', async ctx => {
+  const { db, reserve } = await setup(ctx, true);
   const stores = [1, 2].map(() => new EffectClearinghouse(db.createClient({ connectionLimit: 6, queueLimit: 50 }), key));
   const results = await Promise.allSettled(Array.from({ length: 50 }, async (_, i) => {
     const store = stores[i % 2];
@@ -228,7 +241,8 @@ it('50 concurrent grants/reservations against one authorized target set never ex
   expect(Number(row.used)).toBe(grant.grantedBudget);
 });
 
-it('rolled-back receipt sequence allocation leaves zero gaps for the next committed receipt', async () => {
+it('rolled-back receipt sequence allocation leaves zero gaps for the next committed receipt', async ctx => {
+  const { ledger, other, send, settle } = await setup(ctx);
   await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
   const { attemptId } = await send();
   await expect(ledger.settleAttempt({ attemptId, outcome: 'CONFIRMED', appliedCount: 1, totalCount: 1,
@@ -238,4 +252,27 @@ it('rolled-back receipt sequence allocation leaves zero gaps for the next commit
   expect(await other.listReceipts()).toHaveLength(1);
   expect((await settle(attemptId)).seq).toBe(2);
   expect((await other.listReceipts()).map(r => r.seq)).toEqual([1, 2]);
+});
+
+it('prepares atomically, enforces the window and returns only still-prepared units once', async ctx => {
+  const { ledger, reserve } = await setup(ctx);
+  const binding = await reserve(4);
+  const inputs = [1, 2, 1].map((totalCount, i) => ({ ...binding, totalCount, effectId: 'e' + i,
+    targetDigest: 't' + i, attemptId: 'a' + i }));
+  await expect(ledger.prepareAttempts([])).rejects.toThrow('INVALID_WINDOW');
+  await expect(ledger.prepareAttempts(Array(17).fill(inputs[0]))).rejects.toThrow('INVALID_WINDOW');
+  await expect(ledger.prepareAttempts([inputs[0], { ...inputs[1], grantId: 'other' }])).rejects.toThrow('BINDING_MISMATCH');
+  await expect(ledger.prepareAttempts([inputs[0], inputs[0]])).rejects.toThrow('DUPLICATE_EFFECT');
+  await expect(ledger.prepareAttempts([...inputs, inputs[0]])).rejects.toThrow('INVALID_ALLOCATION');
+  expect(await ledger.getReservation(binding.reservationId)).toMatchObject({ free: 4 });
+  expect(await ledger.getAttempt('a0')).toBeUndefined();
+  await ledger.prepareAttempts(inputs);
+  await ledger.markMayHaveApplied('a0', binding.fencingEpoch, binding);
+  await expect(ledger.releasePreparedAttempts(['a1'], { ...binding, grantId: 'wrong' })).rejects.toThrow('BINDING_MISMATCH');
+  for (let i = 0; i < 2; i++) await ledger.releasePreparedAttempts(['a0', 'a1', 'a1'], binding);
+  expect(await ledger.getAttempt('a0')).toMatchObject({ state: 'MAY_HAVE_APPLIED' });
+  expect(await ledger.getAttempt('a1')).toMatchObject({ state: 'ABORTED' });
+  expect(await ledger.getAttempt('a2')).toMatchObject({ state: 'PREPARED' });
+  expect(await ledger.getReservation(binding.reservationId)).toMatchObject({ free: 2, reserved: 4 });
+  expect(await ledger.listExceptions()).toEqual([]);
 });

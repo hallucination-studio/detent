@@ -29,6 +29,8 @@
 - `conversation` 按发言人、讨论串和受众绑定 `chat-*` 队列键。对话只能更新自己的状态与讨论串。审批、执行和回执归属独立的 `delivery`，可见交付单元优先决定标签。Issue 锁内正常发布只查找一次总览 Note。
 - `BOT_MODEL_COMPAT` 仅接受 `dashscope`。`hot-chat` 默认推理强度为 `low`，输出上限为 2048 token，默认轮次另给至多 20 秒初始化余量，始终受 `binding.exp` 限制。无活动子代理时首次等待默认最多 2.5 秒，重复等待立即报 `DSH_SPIN_ABORTED`。`read_task_context` 返回模式、已注册工具和可选的受众过滤只读 `task_facts`。
 - GitLab CE/EE 直接使用仓库 `.gitlab-ci.yml`，受保护作业证据设置 `artifacts.access: none`。`verify-default` 以 `npm ci --prefer-offline` 校验锁文件并按单调时钟分步计时，`detent-ci` 的 npm 缓存卷只供非受保护 Runner 使用，与 `detent-protected` 物理分离。Vitest 默认使用 4 个 worker。
+- 五类受保护作业使用 `DETENT_PROTECTED_RUNNER_IMAGE`。[不可变镜像](docker/protected-runner.Dockerfile) 按锁文件安装生产依赖，冻结编译目录与清单。入口核对 Node、ABI、包清单、锁文件、源码及编译产物摘要后直接启动编译版 dispatcher。摘要不符一律拒绝，缺少清单时仅允许未启用 `DETENT_PROTECTED_IMMUTABLE=1` 的可移植环境安装依赖并加载 TS。
+- 测试分为无数据库单测、worker 独占复用库、`{ isolated: true }` 新库三层。复用库按迁移签名分组，租约结束后关闭客户端，在单事务内逆外键清空、恢复并核验账本初始行。异常立即淘汰并删库。迁移、审计篡改、锁压力与重叠租约独立建库，套件结束清理池。三个大批量故障注入文件可并行执行。
 - 控制面与运行时的结构化诊断仅含 UTC 时间、固定事件与阶段、状态、计数、单调耗时和白名单原因码。未知错误归为 `INTERNAL_ERROR`，禁止输出错误原文、提示、推理、工具参数、路径或凭据。投递失败保留 `inbox.failure=DELIVERY_FAILED`。
 - 镜像依赖、编译产物和静态文件分别在生成阶段冻结权限。控制面最终阶段仅修改 `/app` 目录本身，工程池在安装层冻结 `/opt/dsh`。两者默认使用 `USER node`。
 - `storage/` 提供中性 MySQL 8 基础设施。生产配置仅取角色专属变量，连接使用 TLS 与严格 UTC 会话。`withAdvisoryLock` 按数据库名与逻辑锁名限定作用域，同一专用连接负责获取和释放锁，锁状态不确定时销毁连接。仅在确认回滚后有界重试锁冲突，提交结果不确定时禁止自动重放。集成测试仅创建和清理本次生成的 `detent_test_*` 库。
@@ -37,6 +39,9 @@
 - 目标侧独立 P0 服务 [effects/src/kill-switch-server.ts](effects/src/kill-switch-server.ts) 通过 `npm run start:kill-switch` 启动，仅依赖 `kill_switch` 连接池、`DETENT_KILL_SWITCH_SECRET` 与 `DETENT_SHRINK_ACTIONS`。控制面配置独立止血密钥时复用相同的仅缩权回调。
 - `npm run db:migrate -- --role <role> --domain <domain>` 按角色和迁移域部署。控制库应用 `gitlab`、`runtime`，止血库应用 `effects`。[docker/detent.Dockerfile](docker/detent.Dockerfile) 构建控制面、独立 P0 与迁移作业共用的非特权镜像。[docker/dsh-lab.Dockerfile](docker/dsh-lab.Dockerfile) 单独构建 Linux rootless 工程池使用的原版 DSH 镜像。两者均支持构建参数 `NODE_BASE_IMAGE`，默认 `node:24-slim`。
 - `EffectClearinghouse` 接收 `MysqlClient` 和至少 32 字节的显式签名密钥。资源域行锁保护预算与围栏，全局审计行锁保护连续序号与 SHA-256 滚动摘要。聚合回执复用已验签且两条链均未变化的检查点。`markMayHaveApplied` 提交结果不确定时禁止发送和中止，保留持久状态供独立核查。
+- `readExecutionFacts` 在一次只读事务中核验授权和两条审计链。网关按操作族划分最多 16 项的准备窗口，逐项查验现实、复核止血与授权、持久化发送边界及结算。异常仅回收尚未到达发送边界的同窗 `PREPARED` 项。
+- 授权回执按已应用单位计数，资源回执汇总全域。签名 `ChangeCoverage` 按冻结目标计数，跨授权确认必须同时匹配 `effectId`、`targetDigest` 和现场已生效证据。回执已结清且完整覆盖才投影完成。偏好变化、残余、摘要漂移和历史回滚均阻断。
+- JumpServer 模板 `job` 与执行 `taskId` 分离。请求传递字符串 `jms_fencing_epoch` 和 `jms_protection_epoch`，按执行 ID 优先查证，回退列表最多 5 页、每页 50 项。轮询与探针共用绝对截止时间。
 - 运行时通过 `control` 连接池使用独立的 `runtime` 迁移。每轮 MCP 与 DSH 共用一次 `runExclusive`，退出清空临时目录。按单元、权限域、模式快照依次加锁，续租仅写 `runtime_domains`。轮末仅在摘要变化时校验租约与版本并写一次 `runtime_sessions`，保留原始项目目录名与主、子会话 Zstd 日志。
 - `liquid_artifacts` 仅追加，脚本与实证各限 512 KiB。按受众筛选先例时只读标识和最多 2048 字节的索引，授权文件仅在当前轮只读展开。
 - 原版 DSH `0.2.3-alpha.4` 的两套配置均禁用桌面提示插件 `deliverable-file-references` 和 `file-reference-local`，保留时间上下文、待办和原生子代理。工程池 `lab-bash` 仅前台执行（`enableRunInBackground: false`），默认 30 秒，显式 `timeoutMs` 上限 600 秒。

@@ -144,6 +144,7 @@ function mapLookup(source: ReadonlyMap<string, string> | Record<string, string> 
 }
 
 export class HttpJumpServerTransport implements JumpServerTransport {
+  readonly #taskIds = new Map<string, string>();
   readonly #baseUrl: string;
   readonly #accessKeyId: string;
   readonly #signingKey: string;
@@ -182,7 +183,7 @@ export class HttpJumpServerTransport implements JumpServerTransport {
     this.#fetch = config.fetch ?? globalThis.fetch;
   }
 
-  async #jmsRequest(method: 'GET' | 'POST', path: string, body?: unknown) {
+  async #jmsRequest(method: 'GET' | 'POST', path: string, body?: unknown, timeoutMs = this.#timeoutMs) {
     const headers = signJumpServerHeaders({
       accessKeyId: this.#accessKeyId,
       signingKey: this.#signingKey,
@@ -195,7 +196,7 @@ export class HttpJumpServerTransport implements JumpServerTransport {
       method,
       headers,
       body: body !== undefined ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(this.#timeoutMs),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) throw Error('JUMPSERVER_HTTP_' + res.status);
     return res.json() as Promise<unknown>;
@@ -219,6 +220,8 @@ export class HttpJumpServerTransport implements JumpServerTransport {
       parameters: {
         jms_external_key: input.externalKey,
         jms_action: step,
+        jms_fencing_epoch: String(input.context.fencingEpoch),
+        jms_protection_epoch: String(input.context.protectionEpoch),
         jms_service: this.#service,
         jms_environment: this.#environment,
         jms_git_sha: sha,
@@ -228,12 +231,16 @@ export class HttpJumpServerTransport implements JumpServerTransport {
     };
     const response = await this.#jmsRequest('POST', '/api/v1/ops/job-executions/', payload);
     const receipt = JumpServerExecutionReceipt.parse(response);
+    if (receipt.taskId) this.#taskIds.set(input.externalKey, receipt.taskId);
     if (this.#settleWaitMs > 0) {
-      const deadline = Date.now() + this.#settleWaitMs;
-      while (Date.now() < deadline) {
-        await new Promise<void>(resolve => setTimeout(resolve, Math.min(this.#pollIntervalMs, deadline - Date.now())));
+      const deadlineAt = Date.now() + this.#settleWaitMs;
+      while (Date.now() < deadlineAt) {
+        await new Promise<void>(resolve => setTimeout(resolve, Math.min(this.#pollIntervalMs, deadlineAt - Date.now())));
         try {
-          const reality = await this.readReality({ externalKey: input.externalKey,
+          const remaining = deadlineAt - Date.now();
+          if (remaining <= 0) break;
+          const reality = await this.readReality({ externalKey: input.externalKey, taskId: receipt.taskId,
+            timeoutMs: Math.min(remaining, this.#timeoutMs),
             resourceScope: input.context.resourceScope, targetId: input.item.targetId });
           if (reality.state !== 'running' && reality.state !== 'absent') break;
         } catch {
@@ -262,23 +269,45 @@ export class HttpJumpServerTransport implements JumpServerTransport {
     return JumpServerExecutionReceipt.parse(response);
   }
 
-  async readReality(input: { externalKey: string; resourceScope: string; targetId: string }): Promise<JumpServerReality> {
-    const probe = await probeCanary(this.#probeUrl, {
-      auth: this.#probeAuth,
-      timeoutMs: Math.min(this.#timeoutMs, 5000),
-      fetch: this.#fetch,
-    });
-    const listPath = `/api/v1/ops/job-executions/?job=${encodeURIComponent(this.#jobId)}&limit=20`;
-    const rawList = await this.#jmsRequest('GET', listPath);
-    const entries = z.union([
-      z.array(executionEntrySchema),
-      z.object({ results: z.array(executionEntrySchema) }).transform(v => v.results),
-    ]).parse(rawList);
-
-    const match = entries.find(entry => {
+  async readReality(input: { externalKey: string; resourceScope: string; targetId: string;
+    taskId?: string; timeoutMs?: number }): Promise<JumpServerReality> {
+    const deadlineAt = Date.now() + (input.timeoutMs ?? this.#timeoutMs);
+    const remaining = () => {
+      const ms = Math.min(this.#timeoutMs, deadlineAt - Date.now());
+      if (ms <= 0) throw Error('JUMPSERVER_TIMEOUT');
+      return ms;
+    };
+    const path = '/api/v1/ops/job-executions/';
+    const knownTaskId = input.taskId ?? this.#taskIds.get(input.externalKey);
+    type Entry = z.infer<typeof executionEntrySchema>;
+    const matches = (entry: Entry) => {
       const params = parseExecutionParameters(entry.parameters);
-      return params?.jms_external_key === input.externalKey || params?.external_key === input.externalKey;
+      return (params?.jms_external_key ?? params?.external_key) === input.externalKey;
+    };
+    let match: Entry | undefined;
+    if (knownTaskId) {
+      const exact = path + encodeURIComponent(z.uuid().parse(knownTaskId)) + '/';
+      try {
+        const entry = executionEntrySchema.parse(await this.#jmsRequest('GET', exact, undefined, remaining()));
+        if (entry.id === knownTaskId && (entry.parameters === undefined || matches(entry))) match = entry;
+      } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'JUMPSERVER_HTTP_404') throw error;
+      }
+    }
+    const limit = 50, maxPages = 5;
+    for (let page = 0; !match && page < maxPages; page++) {
+      const url = path + `?job=${encodeURIComponent(this.#jobId)}&limit=${limit}&offset=${page * limit}`;
+      const raw = await this.#jmsRequest('GET', url, undefined, remaining());
+      const list = z.union([z.array(executionEntrySchema),
+        z.object({ results: z.array(executionEntrySchema), next: z.string().nullable().optional() })]).parse(raw);
+      const entries = Array.isArray(list) ? list : list.results;
+      match = entries.find(matches);
+      if (entries.length < limit || (!Array.isArray(list) && list.next === null)) break;
+    }
+    const probe = await probeCanary(this.#probeUrl, {
+      auth: this.#probeAuth, timeoutMs: Math.min(remaining(), 5000), fetch: this.#fetch,
     });
+    remaining();
     const targetDigest = mapLookup(this.#targetDigests, input.externalKey);
     const expectedArtifact = mapLookup(this.#expectedArtifacts, input.externalKey);
     const artifactPresent = expectedArtifact !== undefined

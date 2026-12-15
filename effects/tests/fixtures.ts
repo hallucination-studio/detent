@@ -51,12 +51,14 @@ export function population(count = 6, excluded = 3, total = 100) {
   return { batch, facts };
 }
 
-export async function fixture(base = population(), maxTotalInvocations = 500) {
+export async function fixture(base = population(), maxTotalInvocations = 500,
+  extraMigrations: { domain: string; dir: string }[] = []) {
   const { batch, facts } = base;
   const key = Buffer.alloc(32, 7);
   const testDb = await createTestDatabase([
     { domain: 'effects', dir: EFFECTS_MIGRATIONS_DIR },
     { domain: 'clearinghouse', dir: CLEARINGHOUSE_MIGRATIONS_DIR },
+    ...extraMigrations,
   ]);
   const ledger = new EffectClearinghouse(testDb.client, key);
   const killSwitch = new ShrinkOnlyKillSwitch(testDb.client, { sample: ['pause_consumer'] });

@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import type { AggregateReceipt } from '../../clearinghouse/src/index.js';
 import { fixture, population } from '../../effects/tests/fixtures.js';
-import { projectReceiptException } from '../../verification/src/index.js';
+import { projectReceiptException, renderApprovalCard, renderReceiptCard } from '../../verification/src/index.js';
 import { evaluateRunPass, parseScenarioSelector, scoreExecution, type Trace } from '../live-score.js';
 
 it('selects either historical scenario or the ordered pair and never silently runs zero cases', () => {
@@ -11,7 +11,29 @@ it('selects either historical scenario or the ordered pair and never silently ru
     expect(() => parseScenarioSelector(id)).toThrow('INVALID_DETENT_LIVE_ONLY');
 });
 
-it('compares only the latest matching grant view with independent physical and signed evidence', async () => {
+it.concurrent('produces a three-section card, six boundary cases, negative proof and folded digests on a second distribution', async ({ onTestFinished }) => {
+  const f = await fixture(population(150,170,50000));
+  onTestFinished(f.dispose);
+  const report = f.verifier.verify(f.batch);
+  expect(report.negativeProof).toEqual({ outsideWindow: 49680, excluded: 170, unauthorizedRequests: 0, untouched: 49850 });
+  expect(report.boundarySamples.map(s => s.included)).toEqual([true,true,true,false,false,false]);
+  const card = renderApprovalCard(report);
+  expect(card.match(/^### /gm)).toHaveLength(3);
+  for (const heading of ['已实现的预期变化','已证实保持不变的负向范围','尚未验证的未知项'])
+    expect(card).toContain(heading);
+  expect(card).toMatch(/D-[0-9A-F]{8}/);
+  expect(card).toContain('timing 未观测');
+  expect(card).toContain('<details>');
+  expect(card).toContain(report.authorizedTargetsDigest);
+  expect(card).toContain('&#124;');
+  const receipt = await f.execute();
+  expect(receipt.confirmed).toBe(150);
+  const rendered = renderReceiptCard(receipt);
+  for (const proof of [receipt.signedReceipts.digest, receipt.signature, receipt.checkpointSignature])
+    expect(rendered).toContain(proof);
+});
+
+it.concurrent('compares only the latest matching grant view with independent physical and signed evidence', async () => {
   const f = await fixture(population(279, 221, 100_000));
   try {
     const [lost, skipped] = f.batch.items;

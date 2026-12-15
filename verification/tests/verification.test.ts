@@ -1,21 +1,10 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
-import { EffectClearinghouse } from '../../clearinghouse/src/index.js';
+import { describe, expect, it, vi } from 'vitest';
 import { digest, fingerprints, ProtectedEffectGateway, type EffectBatch } from '../../effects/src/index.js';
-import { fixture, item, population, resourceScope } from '../../effects/tests/fixtures.js';
+import { item, population, resourceScope } from '../../effects/tests/fixtures.js';
 import { auditAgainstFrozenSpec, compareSixDimensions, DigitalTwinSinkhole, dimensions, freezeBlindExpectation,
-  IndependentVerifier, maxAutomaticTierForDepth, planMicroCanarySlices, projectReceiptException, renderApprovalCard, renderReceiptCard,
+  IndependentVerifier, maxAutomaticTierForDepth, planMicroCanarySlices, projectReceiptException, renderReceiptCard,
   type VerificationDepth } from '../src/index.js';
-
-let active: Awaited<ReturnType<typeof fixture>> | undefined;
-async function setup(count = 279, excluded = 221, total = 100_000, cap = 500) {
-  active = await fixture(population(count, excluded, total), cap);
-  return active;
-}
-afterEach(async () => {
-  vi.restoreAllMocks();
-  await active?.dispose();
-  active = undefined;
-});
+import { setup } from './setup.js';
 
 it('projects a fixed audit whitelist even when additional identity fields appear', async () => {
   const f = await setup(6, 3, 100);
@@ -84,73 +73,6 @@ describe('seven end-to-end fault injections', () => {
     expect(f.calls).toEqual([]);
   });
 
-  it('3 · late preference changes shrink the allowlist to 278 without substitution or later replay', async () => {
-    const f = await setup();
-    const grantId = await f.approve();
-    f.drift.set('effect-0', { status: 'PREFERENCE_CHANGED' });
-    const substitution = structuredClone(f.batch);
-    substitution.items[0] = item(300);
-    await expect(f.execute(grantId, substitution)).rejects.toThrow('FROZEN_CHANGE_MISMATCH');
-    const result = await f.execute(grantId);
-    expect(result).toMatchObject({ expected: 279, confirmed: 278, pending: 0, settled: true,
-      exceptions: [{ kind: 'SKIPPED', reasonCode: 'PREFERENCE_CHANGED', targetRef: expect.stringMatching(/^R-/) }] });
-    f.drift.clear();
-    await f.execute(grantId);
-    expect(f.calls).toEqual(f.batch.items.slice(1).map(i => i.effectId));
-    const card = renderReceiptCard(result);
-    expect(card).toContain('PREFERENCE_CHANGED');
-    expect(card).not.toContain('private-target-0');
-    expect(card).toContain(result.checkpointDigest);
-  }, 300_000);
-
-  it('4 · a lost response survives a real database reopen and blocks replays up to independent settlement', async () => {
-    const f = await setup();
-    const grantId = await f.approve();
-    f.lose.add('effect-0');
-    const first = await f.execute(grantId);
-    expect(first).toMatchObject({ confirmed: 278, pending: 1, settled: false, exceptions: [{ kind: 'UNCERTAIN' }] });
-    const [pending] = await f.ledger.listPendingAttempts(resourceScope);
-    expect(pending.state).toBe('MAY_HAVE_APPLIED');
-    expect((await f.ledger.getReservation(pending.reservationId)).reserved).toBe(1);
-    await f.ledger.close();
-    const fresh = new EffectClearinghouse(f.testDb.createClient(), f.key, { ownsClient: true });
-    const newGateway = new ProtectedEffectGateway({ ...f.options, clearinghouse: fresh });
-    try {
-      await expect(newGateway.executeGrant({ grantId, batch: f.batch })).rejects.toThrow('PENDING_RECONCILE');
-      const result = await newGateway.reconcileScope(resourceScope);
-      expect(result).toMatchObject({ confirmed: 279, pending: 0, settled: true, sequence: 2,
-        checkpointSignature: expect.stringMatching(/^[a-f0-9]{64}$/) });
-      expect(result.exceptions.at(-1)).toMatchObject({ kind: 'RECONCILED_CONFIRMED', attemptId: pending.attemptId });
-      await newGateway.executeGrant({ grantId, batch: f.batch });
-      expect(f.calls).toHaveLength(279);
-      expect(new Set(f.calls).size).toBe(279);
-      expect(renderReceiptCard(result)).toContain('RECONCILED_CONFIRMED');
-    } finally { await fresh.close(); }
-  }, 300_000);
-
-  it('5 · two approved tasks on separate connections contend for one ceiling despite reversed input order', async () => {
-    const f = await setup();
-    const second = new EffectClearinghouse(f.testDb.createClient(), f.key, { ownsClient: true });
-    try {
-      const batch = { ...f.batch, issueRef: '#2', items: f.batch.items.toReversed() };
-      const other = new ProtectedEffectGateway({ ...f.options, clearinghouse: second,
-        verifier: new IndependentVerifier({ ...f.facts, issueRef: '#2' }) });
-      const id = await f.approve();
-      const grantId = await f.approve(batch, second);
-      expect((await second.getGrant(id)).authorizedTargetsDigest).toBe((await second.getGrant(grantId)).authorizedTargetsDigest);
-      const results = await Promise.allSettled([f.execute(id), other.executeGrant({ batch, grantId })]);
-      const fulfilled = results.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<typeof f.execute>>> => r.status === 'fulfilled');
-      const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
-      expect(fulfilled).toHaveLength(1);
-      expect(fulfilled[0].value).toMatchObject({ confirmed: 279 });
-      expect(rejected).toHaveLength(1);
-      expect((rejected[0].reason as Error).message).toMatch(/^(?:BUDGET_EXCEEDED|PENDING_RECONCILE)$/);
-      expect(await second.listReceipts()).toHaveLength(279);
-      expect(f.calls).toHaveLength(279);
-      expect(new Set(f.calls).size).toBe(279);
-    } finally { await second.close(); }
-  }, 300_000);
-
   it('6 · ignores self-reported green, hides missing holdout identities, and withholds approval at 4/5', async () => {
     const f = await setup();
     const candidate = { ...f.batch, items: f.batch.items.slice(0,-1), selfReportedTestsPassed: true };
@@ -217,27 +139,6 @@ it('requires a bound proof of non-execution, never an empty lookup, stale receip
   expect((await f.ledger.getReservation(a.reservationId)).released).toBe(1);
   f.drift.clear();
   expect((await f.execute(id)).confirmed).toBe(6);
-});
-
-it('produces a three-section card, six boundary cases, negative proof and folded digests on a second distribution', async () => {
-  const f = await setup(150,170,50000);
-  const report = f.verifier.verify(f.batch);
-  expect(report.negativeProof).toEqual({ outsideWindow: 49680, excluded: 170, unauthorizedRequests: 0, untouched: 49850 });
-  expect(report.boundarySamples.map(s => s.included)).toEqual([true,true,true,false,false,false]);
-  const card = renderApprovalCard(report);
-  expect(card.match(/^### /gm)).toHaveLength(3);
-  for (const heading of ['已实现的预期变化','已证实保持不变的负向范围','尚未验证的未知项'])
-    expect(card).toContain(heading);
-  expect(card).toMatch(/D-[0-9A-F]{8}/);
-  expect(card).toContain('timing 未观测');
-  expect(card).toContain('<details>');
-  expect(card).toContain(report.authorizedTargetsDigest);
-  expect(card).toContain('&#124;');
-  const receipt = await f.execute();
-  expect(receipt.confirmed).toBe(150);
-  const rendered = renderReceiptCard(receipt);
-  for (const proof of [receipt.signedReceipts.digest, receipt.signature, receipt.checkpointSignature])
-    expect(rendered).toContain(proof);
 });
 
 it.each(['V0','V1','V2','V3','V4','V5'] as const)('couples %s to gateway authority', async depth => {

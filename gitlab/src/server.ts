@@ -18,7 +18,15 @@ const id = z.int().positive();
 const str = z.string().trim().min(1).max(256);
 const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const count = z.int().nonnegative();
+const coverageSchema = z.strictObject({
+  changeDigest: hash, authorizedTargetsDigest: hash, expected: id, confirmedHere: count, verifiedPrior: count,
+  pending: count, remainder: count, uncovered: count, complete: z.boolean(),
+  evidenceDigest: hash, checkpointDigest: hash, signature: hash,
+}).refine(c => c.confirmedHere + c.verifiedPrior + c.pending + c.remainder + c.uncovered === c.expected &&
+  c.complete === (c.pending === 0 && c.remainder === 0 && c.uncovered === 0 &&
+    c.confirmedHere + c.verifiedPrior === c.expected), 'INCONSISTENT_COVERAGE');
 const receiptSchema = z.strictObject({
+  coverage: coverageSchema.optional(),
   resourceScope: str, expected: count, confirmed: count, pending: count, settled: z.boolean(),
   signedReceipts: z.strictObject({ count, confirmed: count, digest: hash }),
   exceptions: z.array(z.strictObject({
@@ -28,7 +36,10 @@ const receiptSchema = z.strictObject({
   })),
   checkpointDigest: hash, checkpointSignature: hash, sequence: id, signature: hash,
 }).refine(r => r.settled === (r.pending === 0) && r.confirmed === r.signedReceipts.confirmed &&
-  r.exceptions.every(e => e.resourceScope === r.resourceScope), 'INCONSISTENT_RECEIPT');
+  r.exceptions.every(e => e.resourceScope === r.resourceScope) &&
+  (!r.coverage || (r.coverage.checkpointDigest === r.checkpointDigest &&
+    r.coverage.confirmedHere <= r.confirmed && r.coverage.confirmedHere <= r.signedReceipts.count &&
+    (!r.settled || r.coverage.pending === 0))), 'INCONSISTENT_RECEIPT');
 
 const callbackSchema = z.strictObject({
   eventId: str, projectId: id, issueIid: id, unitId: str, classification: classificationSchema,
@@ -357,11 +368,15 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     const ctx = { projectId, issueIid };
     if (event.type === 'receipt') {
       const { receipt, unitId } = event;
-      const complete = receipt.settled && receipt.confirmed === receipt.expected;
+      const c = receipt.coverage;
+      const complete = receipt.settled && (c ? c.complete : receipt.confirmed === receipt.expected);
+      const summary = c && c.verifiedPrior > 0
+        ? `已完成 ${c.confirmedHere + c.verifiedPrior}/${c.expected}（本次确认 ${c.confirmedHere}，历史确认复核 ${c.verifiedPrior}，待对账 ${receipt.pending}）`
+        : `已确认 ${receipt.confirmed}/${receipt.expected} · 待对账 ${receipt.pending}`;
       const unit: DeliveryUnitView = {
         unitId, unitKind: 'delivery', source: 'receipt', title: unitId, classification: event.classification, updatedAt: now(),
-        status: complete ? 'done' : 'blocked', impactSummary:
-          '已确认 ' + receipt.confirmed + '/' + receipt.expected + ' · 待对账 ' + receipt.pending +
+        status: complete ? 'done' : 'blocked', impactSummary: summary +
+          (c && !c.complete ? ` · 残余/未覆盖 ${c.remainder}/${c.uncovered}` : '') +
           ' · 检查点 ' + receipt.checkpointDigest.slice(0, 16),
       };
       if (!await projector.updateUnit(ctx, unit, receipt)) return;

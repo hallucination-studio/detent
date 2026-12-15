@@ -42,6 +42,10 @@ Webhook 事件写入 MySQL 8 的 `inbox` 后应答。单条载荷上限 64 KiB�
 
 GitLab CE/EE 直接读取仓库 [CI 配置](../../.gitlab-ci.yml)。受保护作业用 `artifacts.access: none` 关闭证据的 UI 和 API 下载。`verify-default` 以 `npm ci --prefer-offline` 按锁文件安装，Vitest 默认并行度为 4。仅非受保护 Runner `detent-ci` 挂载专用卷并设置 `NPM_CONFIG_CACHE=/var/cache/detent-ci-npm`，与受保护作业的缓存和构建目录隔离。Linux 单调运行时间为依赖安装、类型检查、Knip、架构检查、测试和构建分别计秒，失败步骤保留退出码。
 
+五类受保护作业通过 [统一入口](../../scripts/run-protected-job.ts) 启动。[专用镜像](../../docker/protected-runner.Dockerfile) 在构建阶段固定生产依赖、编译结果和清单。作业在 OIDC 身份验证前核对 Node 版本、模块 ABI、包清单、锁文件、源码和编译目录的 SHA-256，匹配后直接运行编译版 dispatcher。镜像摘要不符返回 `RUNNER_IMAGE_DIGEST_MISMATCH`。启用 `DETENT_PROTECTED_IMMUTABLE=1` 时缺失清单返回 `IMMUTABLE_RUNNER_REQUIRED`，可移植环境未配置镜像时才使用锁定依赖和 TS 入口。
+
+无数据库单测、worker 独占复用库和独立新库分别服务于纯逻辑、常规集成和迁移或破坏性测试。复用前在同一事务中执行逆外键清理、账本初始行恢复和总数校验，清理失败立即销毁本次测试库。故障注入用例分文件并行，随机顺序验收验证隔离。
+
 投递异常在 `inbox.failure` 保留 `DELIVERY_FAILED`。默认诊断 `control_plane_error` 按阶段记录 UTC 时间、白名单原因码与投递耗时。仅同一进程观测到的排队时间可计入 `queueWaitMs`，跨 Pod 或样本淘汰后为 `null`。CLI 以 `turn_complete` 和 `turn_failed` 记录模式、状态和单调耗时，未知错误统一为 `INTERNAL_ERROR`。
 
 ---
@@ -76,6 +80,8 @@ GitLab CE/EE 直接读取仓库 [CI 配置](../../.gitlab-ci.yml)。受保护作
 - **折叠区**：完整规范变更摘要、目标集合摘要与多维差分报告链接。
 
 ### 2. 执行与对账回执卡（聚合成功 + 异常逐项定位）
+- 授权回执仅展示本授权签名事实和逐项异常。资源回执覆盖全域。冻结变更另有 [签名覆盖证明](04-effect-clearinghouse-and-guards.md)，卡片分列本次完整确认、历史现场复核、残余、未覆盖和检查点。
+- 控制面验签受保护回调，核对覆盖计数守恒、签名格式、检查点与已确认单位上界。已结清且 `coverage.complete` 为真时投影 `bot::done` 并关闭讨论串。旧回执须已结清且确认数等于预期数。偏好变化、未结清、历史目标回滚、摘要不符或接受残余均投影 `bot::blocked`。重复投递沿用原检查点，重新核验的现场结果可以变化。
 - 大批量成功项保持聚合摘要（总数、已确认数、签名回执摘要、Checkpoint 摘要、未结清数 `pending`）。
 - **逐项异常定位红线**：任何被跳过（如批准后用户突然退订）、进入 `MAY_HAVE_APPLIED` 后经对账恢复、部分成功（`PARTIAL`）或失败的异常项，必须逐条列出**脱敏 `target_id`、状态跃迁与原因码**，确保责任人明确知晓具体是哪几条对象未发或迟后确认。
 

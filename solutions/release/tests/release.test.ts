@@ -202,8 +202,8 @@ it('accepts either job shape and blocks switching after inconclusive publication
     expect(JumpServerExecutionReceipt.parse({ job: value }).job).toBe(job);
   const taskId = '5283fcd4-9711-40da-a457-1207a342fe17';
   const taskReceipt = JumpServerExecutionReceipt.parse({ task_id: taskId });
-  expect(taskReceipt).toEqual({ job: taskId, taskId });
-  expect(JumpServerExecutionReceipt.parse(taskReceipt)).toEqual({ job: taskId, taskId });
+  expect(taskReceipt).toEqual({ taskId });
+  expect(JumpServerExecutionReceipt.parse(taskReceipt)).toEqual({ taskId });
   expect(JumpServerExecutionReceipt.parse({ job: { id: job }, task_id: taskId })).toEqual({ job, taskId });
   expect(JumpServerExecutionReceipt.safeParse({ job: { id: 'not-a-uuid' } }).success).toBe(false);
   expect(JumpServerExecutionReceipt.safeParse({ job: { id: 'not-a-uuid' }, task_id: taskId }).success).toBe(false);
@@ -288,7 +288,7 @@ it('validates JumpServer completion polling limits', () => {
 it.each([
   { scenario: 'disabled by default', options: {}, polls: 0, elapsed: 0 },
   { scenario: 'absent then running then succeeded', options: { settleWaitMs: 5000 }, polls: 3, elapsed: 3000 },
-  { scenario: 'still running at timeout', options: { settleWaitMs: 250, pollIntervalMs: 100 }, polls: 3, elapsed: 250 },
+  { scenario: 'still running at timeout', options: { settleWaitMs: 250, pollIntervalMs: 100 }, polls: 2, elapsed: 250 },
   { scenario: 'read failure', options: { settleWaitMs: 5000, pollIntervalMs: 100 }, polls: 1, elapsed: 100 },
   { scenario: 'failed job', options: { settleWaitMs: 5000, pollIntervalMs: 100 }, polls: 1, elapsed: 100 },
 ])('returns the original JumpServer receipt once with polling $scenario', async ({ scenario, options, polls, elapsed }) => {
@@ -314,7 +314,10 @@ it.each([
     expect(Date.now() - start).toBe(elapsed);
     expect(submit).toHaveBeenCalledOnce();
     expect(read).toHaveBeenCalledTimes(polls);
-    if (polls) expect(read).toHaveBeenCalledWith({ externalKey, resourceScope, targetId: item.targetId });
+    for (let i = 1; i <= polls; i++) expect(read).toHaveBeenNthCalledWith(i, {
+      externalKey, resourceScope, targetId: item.targetId, taskId: undefined,
+      timeoutMs: options.settleWaitMs! - i * (options.pollIntervalMs ?? 1000),
+    });
   } finally { vi.useRealTimers(); }
 });
 
@@ -356,6 +359,8 @@ it('signs JumpServer AccessKey headers, probes live canary SLOs and combines exe
         is_finished: false, is_success: false, status: { value: 'running' } });
       return Response.json({ task_id: execId });
     }
+    const exact = executions.find(entry => url === 'http://jms.test:18088/api/v1/ops/job-executions/' + entry.id + '/');
+    if (exact && method === 'GET') return Response.json(exact);
     if (url.startsWith('http://jms.test:18088/api/v1/ops/job-executions/?job=')) {
       return Response.json({ results: executions });
     }
@@ -386,7 +391,7 @@ it('signs JumpServer AccessKey headers, probes live canary SLOs and combines exe
   await expect(transport.execute({
     externalKey: artifact.effectId, item: artifact, context: ctx,
     gitSha: plan.attestation.gitSha, imageDigest: plan.attestation.imageDigest,
-  })).resolves.toEqual({ job: '5283fcd4-9711-40da-a457-1207a342fe10', taskId: '5283fcd4-9711-40da-a457-1207a342fe10' });
+  })).resolves.toEqual({ taskId: '5283fcd4-9711-40da-a457-1207a342fe10' });
 
   // While JumpServer reports running, reality is running.
   expect(await transport.readReality({ externalKey: artifact.effectId, resourceScope, targetId: artifact.targetId }))
@@ -412,6 +417,6 @@ it('signs JumpServer AccessKey headers, probes live canary SLOs and combines exe
   await expect(transport.rollback({
     externalKey: 'rollback-' + pointer.effectId, gitSha: plan.attestation.gitSha,
     imageDigest: plan.attestation.imageDigest, rollbackSha: plan.currentSha,
-  })).resolves.toEqual({ job: '5283fcd4-9711-40da-a457-1207a342fe11', taskId: '5283fcd4-9711-40da-a457-1207a342fe11' });
+  })).resolves.toEqual({ taskId: '5283fcd4-9711-40da-a457-1207a342fe11' });
   expect(executions.at(-1)?.parameters).toMatchObject({ jms_action: 'rollback', jms_rollback_sha: plan.currentSha });
 });

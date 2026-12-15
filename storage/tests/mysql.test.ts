@@ -330,7 +330,7 @@ describe('MySQL 8 integration', () => {
     'CREATE TABLE refs_test (item INT, FOREIGN KEY (item) REFERENCES items(id))',
   ] }];
   beforeAll(async () => {
-    db = await createTestDatabase([{ domain: 'storage', migrations }]);
+    db = await createTestDatabase([{ domain: 'storage', migrations }], { isolated: true });
   }, 15000);
   afterAll(async () => { await db?.close(); }, 15000);
 
@@ -353,7 +353,7 @@ describe('MySQL 8 integration', () => {
 
   it('allows different names and different databases to lock concurrently', async () => {
     const peer = db.createClient();
-    const other = await createTestDatabase();
+    const other = await createTestDatabase([], { isolated: true });
     try {
       await db.client.withAdvisoryLock('shared', async () => {
         const immediate = { timeoutSeconds: 0 };

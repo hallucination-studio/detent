@@ -110,7 +110,7 @@ function projection(receipt: AggregateReceipt) {
   const { settled, expected, confirmed, pending, signedReceipts, checkpointDigest } = receipt;
   const exceptions = receipt.exceptions.map(projectReceiptException);
   return { settled, expected, confirmed, pending, referencePolicy: 'OPAQUE_AUDIT_ONLY' as const,
-    signedReceipts, exceptions, checkpointDigest };
+    signedReceipts, exceptions, checkpointDigest, ...(receipt.coverage ? { coverage: receipt.coverage } : {}) };
 }
 
 // Each instance is scoped to a single signed turn, including its proposal cache.
@@ -213,7 +213,7 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
 
   async function settle(input: z.infer<typeof reconcile>, gateway: ProtectedEffectGateway) {
     if (input.resource_scope !== resourceScope) throw Error('SCOPE_MISMATCH');
-    const receipt = await gateway.reconcileScope(resourceScope, evidence?.grantId);
+    const receipt = await gateway.reconcileScope(resourceScope, evidence?.grantId, evidence?.batch);
     if (evidence) evidence.receipt = receipt;
     const scope = evidence ? { receiptScope: 'grant' as const, change_digest: evidence.changeDigest }
       : { receiptScope: 'resource' as const };

@@ -29,9 +29,11 @@ export function projectReceiptException(exception: ItemExceptionRecord) {
 
 export function renderReceiptCard(receipt: AggregateReceipt) {
   const exceptions = receipt.exceptions.map(projectReceiptException);
+  const c = receipt.coverage;
   return [
     '### ' + (receipt.settled ? '已结清' : '待对账'),
     `预期 ${receipt.expected}，已确认 ${receipt.confirmed}，未结清 ${receipt.pending}。`,
+    ...(c ? [`覆盖证明：${c.complete ? '完整覆盖' : '未完整覆盖'} · 本次确认 ${c.confirmedHere}，历史复核 ${c.verifiedPrior}，残余 ${c.remainder}，未覆盖 ${c.uncovered}。`] : []),
     '脱敏引用仅用于审计定位和对账关联，不提供原始身份反查；原始身份由获授权的资源所有者查询。',
     '', '| 脱敏对象 | 尝试 | 结果 | 原因码 | 说明 |', '|---|---|---|---|---|',
     ...exceptions.map(e =>
@@ -39,6 +41,7 @@ export function renderReceiptCard(receipt: AggregateReceipt) {
     '', '<details><summary>签名及检查点</summary>', '',
     ...exceptions.map(e => '异常签名 ' + e.seq + ' · ' + cell(e.attemptId) + ' · ' + cell(e.signature)),
     '回执摘要 ' + receipt.signedReceipts.digest, '', '汇总签名 ' + receipt.signature,
+    ...(c ? ['', '覆盖摘要 ' + c.evidenceDigest, '', '覆盖签名 ' + c.signature] : []),
     '', '检查点 ' + receipt.checkpointDigest, '', '检查点签名 ' + receipt.checkpointSignature, '', '</details>',
   ].join('\n');
 }

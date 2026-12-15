@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { digest, fingerprints, ShrinkOnlyKillSwitch } from '../../effects/src/index.js';
 import { fixture, population } from '../../effects/tests/fixtures.js';
-import { applyMigrations, loadSqlMigrations, StorageError, type MysqlClient } from '../../storage/src/index.js';
+import { StorageError, type MysqlClient } from '../../storage/src/index.js';
 import { createTestDatabase } from '../../storage/tests/mysql-harness.js';
 import { RUNTIME_MIGRATIONS_DIR, verifyTurnToken } from '../../runtime/src/index.js';
 import { ApprovalRegistry, ControlPlaneInbox, createControlPlaneServer, createMysqlIssueLock,
@@ -530,9 +530,8 @@ it('selects RS256 public keys by kid and rejects missing, inherited or unknown k
 });
 
 async function gatewayFixture() {
-  const f = await fixture();
+  const f = await fixture(undefined, undefined, [{ domain: 'gitlab', dir: GITLAB_MIGRATIONS_DIR }]);
   cleanup.push(f.dispose);
-  await applyMigrations(f.testDb.client, 'gitlab', loadSqlMigrations(GITLAB_MIGRATIONS_DIR));
   return f;
 }
 it('runs protected verification, grant execution, scheduled recovery, expiry audit and exact-revision gate with RS256', async () => {
@@ -578,8 +577,10 @@ it('runs protected verification, grant execution, scheduled recovery, expiry aud
 const comment = { ...ctx, unitId: 'a', eventId: 'e1', type: 'comment' as const, username: 'a', speakerId: 7, body: 'first' };
 
 it('loads a CLI provider factory, finalizes within the lease and closes each turn before shutdown', async () => {
-  const { client, config } = await gitlabDatabase();
-  await applyMigrations(client, 'runtime', loadSqlMigrations(RUNTIME_MIGRATIONS_DIR));
+  const db = await createTestDatabase([{ domain: 'gitlab', dir: GITLAB_MIGRATIONS_DIR },
+    { domain: 'runtime', dir: RUNTIME_MIGRATIONS_DIR }], { isolated: true });
+  cleanup.push(db.close);
+  const { client, config } = db;
   const inbox = new ControlPlaneInbox(client);
   await inbox.enqueue({ ...comment, type: 'issue' });
   await inbox.enqueue({ ...comment, eventId: 'e2', body: 'second' });

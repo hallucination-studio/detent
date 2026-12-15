@@ -84,7 +84,35 @@ export type ItemException = Signed<Omit<ExceptionInput, 'targetDigest'> & {
   targetRef: string;
 }>;
 
+export interface CoverageTarget {
+  effectId: string;
+  targetDigest: string;
+}
+
+export interface CoverageRequirement {
+  changeDigest: string;
+  authorizedTargetsDigest: string;
+  targets: readonly CoverageTarget[];
+  liveVerifiedPriorEffectIds?: readonly string[];
+}
+
+export interface ChangeCoverage {
+  changeDigest: string;
+  authorizedTargetsDigest: string;
+  expected: number;
+  confirmedHere: number;
+  verifiedPrior: number;
+  pending: number;
+  remainder: number;
+  uncovered: number;
+  complete: boolean;
+  evidenceDigest: string;
+  checkpointDigest: string;
+  signature: string;
+}
+
 export interface AggregateReceipt {
+  coverage?: ChangeCoverage;
   resourceScope: string;
   expected: number;
   confirmed: number;

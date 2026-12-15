@@ -7,15 +7,13 @@ import { isInsideFreezeWindow, type FreezeWindow } from './freeze.js';
 
 const jobRef = z.union([z.uuid(), z.object({ id: z.uuid(), name: z.string().optional() })]).transform(
   job => typeof job === 'string' ? job : job.id);
-export const JumpServerExecutionReceipt = z.union([
-  z.object({ job: jobRef, task_id: z.uuid().optional(), taskId: z.uuid().optional() }).transform(
-    ({ job, task_id, taskId }) => {
-      const resolved = task_id ?? taskId;
-      return resolved ? { job, taskId: resolved } : { job };
-    }),
-  z.object({ job: z.undefined().optional(), task_id: z.uuid() }).transform(
-    ({ task_id }) => ({ job: task_id, taskId: task_id })),
-]);
+export const JumpServerExecutionReceipt = z.object({
+  job: jobRef.optional(), task_id: z.uuid().optional(), taskId: z.uuid().optional(),
+}).refine(v => !!(v.job || v.task_id || v.taskId) && (!v.task_id || !v.taskId || v.task_id === v.taskId))
+  .transform(({ job, task_id, taskId }) => {
+    const task = task_id ?? taskId;
+    return { ...(job ? { job } : {}), ...(task ? { taskId: task } : {}) };
+  });
 
 export interface JumpServerReality {
   externalKey: string;
@@ -30,7 +28,7 @@ export interface JumpServerReality {
 export interface JumpServerTransport {
   execute(input: { externalKey: string; item: EffectEnvelope; context: ExecutionContext;
     gitSha: string; imageDigest: string }): Promise<unknown>;
-  readReality(input: { externalKey: string; resourceScope: string; targetId: string }): Promise<JumpServerReality>;
+  readReality(input: { externalKey: string; resourceScope: string; targetId: string; taskId?: string; timeoutMs?: number }): Promise<JumpServerReality>;
 }
 
 export interface ReleaseControls {

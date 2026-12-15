@@ -40,6 +40,8 @@
 - **零编排语义**：源码中严禁出现 `setTimeout` / `setInterval`、主动回调、DAG 边、“下一步”指针或任何业务领域词（订单、通知、会员、容器等）。
 - **事务一致性**。MySQL 8 InnoDB 按资源域锁定 `ledger_heads`，依次锁定授权、预留和尝试，最后锁定空资源域的全局审计行。预算与围栏变更在同一事务中提交。故障时严格 **fail-closed**。
 - **签名与检查点**。`EffectClearinghouse` 由调用方传入 `MysqlClient` 与至少 32 字节的密钥。回执和异常各自按连续序号对已签名的 UTF-8 原始字节计算 SHA-256 滚动摘要。签名检查点记录两条链的计数与摘要、检查点序号及前一检查点摘要，正文上限为 1024 字节。聚合时逐页核验全部事实、历史检查点及对应前缀。两条链均未变化时复用最新检查点，显式导出时追加一个检查点。
+- **准备窗口**。网关用 `readExecutionFacts` 在同一只读事务中核验活动授权、待对账计数与两条事实链。每窗限同一操作族、授权、资源域、预留和围栏，最多 16 项。逐项目标查验后，`prepareAttempts` 以一次事务扣减可用量并写入尝试。每次发送前独立复核探索约束和止血状态，持久提交 `MAY_HAVE_APPLIED` 后才调用目标，独立观察并逐项持久结算。
+- **故障回收**。`releasePreparedAttempts` 在预留锁内仅将未到达发送边界的同窗 `PREPARED` 项转为 `ABORTED`，以 `WINDOW_RELEASED` 标记并退回可用量。随后释放预留中的空闲量。提交结果不确定的当前项保留全部占用，禁止发送或中止。对账保留活跃兄弟尝试。
 
 ### 2. 副作用状态机与四条守恒规则
 
@@ -67,7 +69,13 @@ stateDiagram-v2
 - **聚合实证**：总预期数、已确认数、未结清数（`pending`）、签名回执摘要与 Checkpoint 摘要；
 - **逐项异常定位列表**：对所有被前置现实 CAS 跳过（如批准后退订）、经对账从 `MAY_HAVE_APPLIED` 收敛、部分成功或失败的条目，MCP 仅投影 `seq`、`targetRef`、`attemptId`、`kind`、`reasonCode`、`detail` 和 `signature`。回执卡按对象、尝试、结果、原因码和说明展示。`referencePolicy: 'OPAQUE_AUDIT_ONLY'` 限定脱敏引用仅供审计定位与对账关联，原始身份由获授权的资源所有者查询。
 
-`reconcileScope(resourceScope, grantId?)` 核对整个资源域的待定尝试。指定授权时仅汇总该授权的签名回执与异常历史。`reconcile_and_read_receipt` 在本轮执行前标记 `receiptScope: 'resource'`，执行后标记 `receiptScope: 'grant'` 并返回对应的 `change_digest`。每次执行前清空旧证据，执行失败后不得沿用上次回执归档。
+`reconcileScope(resourceScope, grantId?, batch?)` 核对整个资源域的待定尝试。指定授权时仅汇总该授权的签名回执与异常历史。`reconcile_and_read_receipt` 在本轮执行前标记 `receiptScope: 'resource'`，执行后标记 `receiptScope: 'grant'` 并返回对应的 `change_digest`。每次执行前清空旧证据，执行失败后不得沿用上次回执归档。
+
+传入冻结批次时，账本在资源域已验签的全部回执中按 `effectId` 取最新事实。当前授权的 `confirmed` 和 `signedReceipts.confirmed` 都统计已应用单位，部分结算保留实际数。独立的 `ChangeCoverage` 对每个冻结目标只计一次。完整确认要求 `targetDigest` 一致、状态为 `CONFIRMED` 且全部生效。其他授权的目标在执行、重放和对账时都需独立现场复核，只有仍为 `APPLIED` 且证据有效才计入 `verifiedPrior`。历史记录无法证明当前状态时保留未覆盖。
+
+覆盖证明将变更摘要、授权对象集合摘要、五类计数、完整性、匹配回执签名排序后的 SHA-256 和检查点摘要共同签名，并纳入聚合签名。`confirmedHere + verifiedPrior + pending + remainder + uncovered = expected`。仅前两类计入完整覆盖，`CLOSED_WITH_REMAINDER` 永远计入残余。跳过项本身不能证明覆盖。
+
+JumpServer 模板标识 `job` 和执行标识 `taskId` 各自保存。执行参数以字符串携带 `jms_fencing_epoch` 和 `jms_protection_epoch`。已知执行标识时先查询 `/api/v1/ops/job-executions/{taskId}/` 并核对外部键。缺少标识、404 或条目不匹配时按模板分页检索，最多 5 页，每页 50 条。结算轮询、跳板机读取与独立探针共用剩余时间。
 
 ---
 

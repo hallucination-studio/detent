@@ -1,3 +1,6 @@
+import { createHmac, randomUUID } from 'node:crypto';
+import type { AggregateReceipt } from '../../clearinghouse/src/index.js';
+import { fixture, population, resourceScope } from '../../effects/tests/fixtures.js';
 import { expect, it, vi } from 'vitest';
 import { digest, type Classification } from '../../effects/src/index.js';
 import { decodeUtf8 } from '../../storage/src/index.js';
@@ -178,5 +181,82 @@ it('replays #4 across two writers 100 times without status, receipt, thread or a
     expect(state.resolved).toEqual([]);
     await a.resolveUnitThread(ctx, unitId, 'delivery');
     expect(state.resolved).toEqual(['1']);
+  }
+});
+
+it('projects only settled signed coverage, preserving the difference between applied units and covered targets', async () => {
+  const f = await fixture(population(2, 3, 5));
+  const db = await createTestDatabase([{ domain: 'gitlab', dir: GITLAB_MIGRATIONS_DIR }]);
+  const { state, client, pod } = issue();
+  const projector = pod();
+  const onError = vi.fn();
+  const server = createControlPlaneServer({
+    projectId: 1, client, botUserId: 9, webhookToken: 'hook', callbackSecret: 'callback', turnSecret: 'turn',
+    inbox: new ControlPlaneInbox(db.client), projector, approvals: new ApprovalRegistry(db.client),
+    onError, async onTurn() { throw Error('UNEXPECTED_TURN'); },
+  });
+  async function send(receipt: AggregateReceipt, expected = 202) {
+    const body = JSON.stringify({ ...ctx, unitId: delivery.unitId, eventId: randomUUID(), classification: 'internal', receipt });
+    const signature = createHmac('sha256', 'callback').update(body).digest('hex');
+    const result = await server.handle(new Request('http://local/callbacks/reconcile', {
+      method: 'POST', headers: { 'x-detent-signature': signature }, body,
+    }));
+    expect(result.status).toBe(expected);
+    await server.drain();
+    expect(onError).not.toHaveBeenCalled();
+  }
+  try {
+    await projector.updateUnit(ctx, delivery);
+    await projector.openUnitThreadIfNeeded(ctx, delivery, 'decision', 'review');
+    f.drift.set('effect-1', { status: 'PREFERENCE_CHANGED' });
+    await send(await f.execute());
+    expect(state.label).toBe('bot::blocked');
+    expect(state.body).toContain('残余/未覆盖 0/1');
+    f.drift.clear();
+    const second = await f.approve();
+    const complete = await f.execute(second);
+    const c = complete.coverage!;
+    expect(c).toMatchObject({ expected: 2, confirmedHere: 1, verifiedPrior: 1, complete: true });
+    for (const invalid of [{ expected: 3 }, { checkpointDigest: digest('wrong') }, { complete: false },
+      { signature: '' }, { confirmedHere: 2, verifiedPrior: 0 }, { pending: 1, verifiedPrior: 0, complete: false }])
+      await send({ ...complete, coverage: { ...c, ...invalid } }, 400);
+    for (const live of [{ status: 'ABSENT' }, { status: 'APPLIED', targetDigest: digest('wrong'), evidenceDigest: digest('ok') }] as const) {
+      f.drift.set('effect-0', live);
+      const replay = await f.execute(second);
+      expect(replay.coverage).toMatchObject({ verifiedPrior: 0, uncovered: 1, complete: false });
+      await send(replay);
+      expect(state.label).toBe('bot::blocked');
+      expect(state.resolved).toEqual([]);
+    }
+    f.drift.clear();
+    await send(await f.gateway.reconcileScope(resourceScope, second, f.batch));
+    expect(state.label).toBe('bot::done');
+    expect(state.body).toContain('已完成 2/2（本次确认 1，历史确认复核 1，待对账 0）');
+    expect(state.resolved).toEqual(['1']);
+
+    const item = { ...f.batch.items[0], effectId: 'remainder' };
+    const batch = { ...f.batch, items: [item, { ...f.batch.items[1], effectId: 'other' }] };
+    const grantId = await f.approve(batch);
+    const binding = { resourceScope, grantId, reservationId: randomUUID() };
+    const fencingEpoch = await f.ledger.reserveAndAcquireEpoch({ ...binding, requestedBudget: 2 });
+    const attemptId = randomUUID();
+    await f.ledger.prepareAttempt({ ...binding, fencingEpoch, attemptId, effectId: item.effectId,
+      targetDigest: digest(item), totalCount: 2 });
+    await f.ledger.markMayHaveApplied(attemptId, fencingEpoch, binding);
+    for (const outcome of ['PARTIAL', 'CLOSED_WITH_REMAINDER'] as const)
+      await f.ledger.settleAttempt({ attemptId, outcome, totalCount: 2, appliedCount: 1,
+        evidenceSummary: outcome, evidenceDigest: digest(outcome) });
+    await f.ledger.releaseReservation(binding.reservationId);
+    const result = await f.gateway.reconcileScope(resourceScope, grantId, batch);
+    expect(result).toMatchObject({ settled: true, confirmed: 1, signedReceipts: { confirmed: 1 },
+      coverage: { confirmedHere: 0, remainder: 1, complete: false } });
+    await send(result);
+    expect(state.label).toBe('bot::blocked');
+    expect(state.resolved).toEqual(['1']);
+  } finally {
+    await server.stopRecovery();
+    await server.drain();
+    await db.close();
+    await f.dispose();
   }
 });

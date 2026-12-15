@@ -2,9 +2,9 @@ import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { digest, fingerprints, type EffectEnvelope } from '../../../effects/src/index.js';
-import { buildContainerReleaseBatch, HttpJumpServerTransport, JumpServerAdapter, type ReleasePlan } from '../src/index.js';
+import { buildContainerReleaseBatch, HttpJumpServerTransport, JumpServerAdapter, JumpServerExecutionReceipt, type ReleasePlan } from '../src/index.js';
 
 const gitSha = '2'.repeat(40), imageDigest = 'sha256:' + 'a'.repeat(64), currentSha = '1'.repeat(40);
 const resourceScope = 'orders/staging';
@@ -23,6 +23,7 @@ const context = (item: EffectEnvelope) => ({
 
 it.each([true, false])('JumpServer CE 4.10.20 accepts object parameters and task-only receipts (paginated=%s)', async paged => {
   const jobId = randomUUID(), signingKey = randomUUID(), path = '/api/v1/ops/job-executions/';
+  const exact: string[] = [];
   const executions: { id: string; parameters: Record<string, string> }[] = [];
   const probe = { ready: true, restarts: 0, error_rate: 0, p99_ms: 1, git_sha: currentSha,
     image_digest: 'sha256:' + 'b'.repeat(64), published_digests: [] as string[] };
@@ -37,7 +38,15 @@ it.each([true, false])('JumpServer CE 4.10.20 accepts object parameters and task
         req.headers['x-jms-org'] !== '00000000-0000-0000-0000-000000000002' ||
         req.headers.authorization !== 'Signature keyId="test",algorithm="hmac-sha256",headers="(request-target) accept date",signature="' + signature + '"')
       return void json(401, {});
-    if (req.method === 'GET' && req.url === path + '?job=' + jobId + '&limit=20') {
+    if (req.method === 'GET') {
+      const found = executions.find(e => req.url === path + e.id + '/');
+      if (found) {
+        exact.push(found.id);
+        if (!paged) return void json(200, { ...found, status: { value: 'success' } });
+        return void json(404, {});
+      }
+    }
+    if (req.method === 'GET' && req.url === path + '?job=' + jobId + '&limit=50&offset=0') {
       const rows = executions.map(({ id, parameters }) => ({ id, status: { value: 'success' },
         parameters: paged ? JSON.stringify(parameters) : parameters }));
       return void json(200, paged ? { results: rows } : rows);
@@ -68,7 +77,7 @@ it.each([true, false])('JumpServer CE 4.10.20 accepts object parameters and task
     const submit = async (item: EffectEnvelope) => {
       const result = await transport.execute({ externalKey: item.effectId, item, context: context(item), gitSha, imageDigest });
       const { id } = executions.at(-1)!;
-      expect(result).toEqual({ job: id, taskId: id });
+      expect(result).toEqual({ taskId: id });
     };
     await submit(artifact);
     expect((await adapter.queryLiveReality(context(artifact))).status).toBe('UNKNOWN');
@@ -80,10 +89,67 @@ it.each([true, false])('JumpServer CE 4.10.20 accepts object parameters and task
     probe.image_digest = imageDigest;
     expect((await adapter.queryLiveReality(context(pointer))).status).toBe('APPLIED');
     const result = await transport.rollback({ externalKey: 'rollback', gitSha, imageDigest, rollbackSha: currentSha });
-    expect(result).toEqual({ job: executions[2].id, taskId: executions[2].id });
+    expect(result).toEqual({ taskId: executions[2].id });
+    expect(exact).toEqual(executions.slice(0, 2).flatMap(e => [e.id, e.id]));
     expect(executions.map(e => e.parameters)).toEqual(['wave-0', 'wave-5', 'rollback'].map((action, index) => ({
+      ...(index < 2 ? { jms_fencing_epoch: '1', jms_protection_epoch: '0' } : {}),
       jms_action: action, jms_external_key: batch.items[index]?.effectId ?? 'rollback', jms_service: 'orders',
       jms_environment: plan.targetEnv, jms_git_sha: gitSha, jms_image_digest: imageDigest, jms_rollback_sha: currentSha,
     })));
   } finally { server.closeAllConnections(); server.close(); }
+});
+
+it('keeps template identity separate from task identity and rejects conflicting task ids', () => {
+  const job = randomUUID(), taskId = randomUUID();
+  expect(JumpServerExecutionReceipt.parse({ task_id: taskId })).toEqual({ taskId });
+  expect(JumpServerExecutionReceipt.parse({ job })).toEqual({ job });
+  expect(JumpServerExecutionReceipt.parse({ job: { id: job }, taskId })).toEqual({ job, taskId });
+  expect(JumpServerExecutionReceipt.safeParse({ taskId, task_id: randomUUID() }).success).toBe(false);
+});
+
+const options = { baseUrl: 'https://jms.test', jobId: randomUUID(), probeUrl: 'https://target.test/probe',
+  accessKeyId: 'test', signingKey: randomUUID() };
+const ref = { resourceScope, externalKey: artifact.effectId, targetId: artifact.targetId };
+const observed = { ready: true, restarts: 0, error_rate: 0, p99_ms: 1, image_digest: imageDigest };
+
+it.each([2, 6])('checks task parameters then searches at most five pages (match on page %d)', async page => {
+  const taskId = randomUUID();
+  const paths: string[] = [];
+  const transport = new HttpJumpServerTransport({ ...options, async fetch(input) {
+    const url = new URL(String(input));
+    if (url.href === options.probeUrl) return Response.json(observed);
+    paths.push(url.pathname + url.search);
+    const unrelated = { id: taskId, status: 'success', parameters: { jms_external_key: 'another' } };
+    if (!url.search) return Response.json(unrelated);
+    const match = { id: randomUUID(), status: 'success', parameters: { jms_external_key: ref.externalKey } };
+    return Response.json({ results: paths.length === page + 1 ? [match] : Array(50).fill(unrelated), next: '/next' });
+  } });
+  expect((await transport.readReality({ ...ref, taskId })).state).toBe(page === 2 ? 'succeeded' : 'absent');
+  const base = '/api/v1/ops/job-executions/';
+  expect(paths).toEqual([base + taskId + '/', ...Array.from({ length: Math.min(5, page) },
+    (_, i) => base + '?job=' + options.jobId + '&limit=50&offset=' + i * 50)]);
+});
+
+it('bounds both polling and the independent probe by the original expiry', async () => {
+  vi.useFakeTimers();
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  try {
+    const taskId = randomUUID();
+    const transport = new HttpJumpServerTransport({ ...options, pollIntervalMs: 100, settleWaitMs: 250,
+      async fetch(input, init) {
+        if (init?.method === 'POST') return Response.json({ task_id: taskId });
+        if (String(input) === options.probeUrl) return Response.json(observed);
+        await new Promise(resolve => setTimeout(resolve, 115));
+        return Response.json({ id: taskId, status: 'running' });
+      } });
+    const start = Date.now();
+    const result = transport.execute({ externalKey: ref.externalKey, item: artifact, context: context(artifact), gitSha, imageDigest });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(await result).toEqual({ taskId });
+    expect(Date.now() - start).toBe(250);
+    expect(timeout.mock.calls.map(([ms]) => ms)).toEqual([15000, 150, 35]);
+  } finally {
+    timeout.mockRestore();
+    vi.useRealTimers();
+  }
 });

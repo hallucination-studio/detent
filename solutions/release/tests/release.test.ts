@@ -200,7 +200,15 @@ it('keeps reconciliation available during a freeze and requires positive no-effe
 it('accepts either job shape and blocks switching after inconclusive publication or CAS drift', async () => {
   for (const value of [job, { id: job }, { id: job, name: 'canary' }])
     expect(JumpServerExecutionReceipt.parse({ job: value }).job).toBe(job);
+  const taskId = '5283fcd4-9711-40da-a457-1207a342fe17';
+  const taskReceipt = JumpServerExecutionReceipt.parse({ task_id: taskId });
+  expect(taskReceipt).toEqual({ job: taskId, taskId });
+  expect(JumpServerExecutionReceipt.parse(taskReceipt)).toEqual({ job: taskId, taskId });
+  expect(JumpServerExecutionReceipt.parse({ job: { id: job }, task_id: taskId })).toEqual({ job, taskId });
   expect(JumpServerExecutionReceipt.safeParse({ job: { id: 'not-a-uuid' } }).success).toBe(false);
+  expect(JumpServerExecutionReceipt.safeParse({ job: { id: 'not-a-uuid' }, task_id: taskId }).success).toBe(false);
+  expect(JumpServerExecutionReceipt.safeParse({ task_id: 'not-a-uuid' }).success).toBe(false);
+  expect(JumpServerExecutionReceipt.safeParse({}).success).toBe(false);
   const { transport, records } = target();
   const adapter = new JumpServerAdapter(plan, transport, { windows: [] });
   const [artifact, pointer] = batch.items;
@@ -343,9 +351,10 @@ it('signs JumpServer AccessKey headers, probes live canary SLOs and combines exe
         jms_environment: 'prod',
       }));
       expect(typeof body.parameters).toBe('object');
-      executions.push({ id: 'exec-' + executions.length, job: body.job, parameters: body.parameters,
+      const execId = '5283fcd4-9711-40da-a457-1207a342fe1' + executions.length;
+      executions.push({ id: execId, job: body.job, parameters: body.parameters,
         is_finished: false, is_success: false, status: { value: 'running' } });
-      return Response.json({ job: body.job });
+      return Response.json({ task_id: execId });
     }
     if (url.startsWith('http://jms.test:18088/api/v1/ops/job-executions/?job=')) {
       return Response.json({ results: executions });
@@ -377,7 +386,7 @@ it('signs JumpServer AccessKey headers, probes live canary SLOs and combines exe
   await expect(transport.execute({
     externalKey: artifact.effectId, item: artifact, context: ctx,
     gitSha: plan.attestation.gitSha, imageDigest: plan.attestation.imageDigest,
-  })).resolves.toEqual({ job });
+  })).resolves.toEqual({ job: '5283fcd4-9711-40da-a457-1207a342fe10', taskId: '5283fcd4-9711-40da-a457-1207a342fe10' });
 
   // While JumpServer reports running, reality is running.
   expect(await transport.readReality({ externalKey: artifact.effectId, resourceScope, targetId: artifact.targetId }))
@@ -403,6 +412,6 @@ it('signs JumpServer AccessKey headers, probes live canary SLOs and combines exe
   await expect(transport.rollback({
     externalKey: 'rollback-' + pointer.effectId, gitSha: plan.attestation.gitSha,
     imageDigest: plan.attestation.imageDigest, rollbackSha: plan.currentSha,
-  })).resolves.toEqual({ job });
+  })).resolves.toEqual({ job: '5283fcd4-9711-40da-a457-1207a342fe11', taskId: '5283fcd4-9711-40da-a457-1207a342fe11' });
   expect(executions.at(-1)?.parameters).toMatchObject({ jms_action: 'rollback', jms_rollback_sha: plan.currentSha });
 });

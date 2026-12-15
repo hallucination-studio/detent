@@ -5,10 +5,17 @@ import { buildContainerReleaseBatch, type ReleasePlan } from './batch.js';
 import { scanSqlDiff } from './ddl-scanner.js';
 import { isInsideFreezeWindow, type FreezeWindow } from './freeze.js';
 
-export const JumpServerExecutionReceipt = z.object({
-  job: z.union([z.uuid(), z.object({ id: z.uuid(), name: z.string().optional() })]).transform(
-    job => typeof job === 'string' ? job : job.id),
-});
+const jobRef = z.union([z.uuid(), z.object({ id: z.uuid(), name: z.string().optional() })]).transform(
+  job => typeof job === 'string' ? job : job.id);
+export const JumpServerExecutionReceipt = z.union([
+  z.object({ job: jobRef, task_id: z.uuid().optional(), taskId: z.uuid().optional() }).transform(
+    ({ job, task_id, taskId }) => {
+      const resolved = task_id ?? taskId;
+      return resolved ? { job, taskId: resolved } : { job };
+    }),
+  z.object({ job: z.undefined().optional(), task_id: z.uuid() }).transform(
+    ({ task_id }) => ({ job: task_id, taskId: task_id })),
+]);
 
 export interface JumpServerReality {
   externalKey: string;

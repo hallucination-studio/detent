@@ -174,6 +174,7 @@ it('serializes MySQL Issue writes across pools, retains both units and allows ot
     await Promise.all(updates);
   }
   expect(notes).toHaveLength(3);
+  expect(read).toHaveBeenCalledTimes(2);
   expect(overview()).toContain('交付 one');
   expect(overview()).toContain('交付 two');
   const tables = await db.client.query(`SELECT TABLE_NAME AS name FROM information_schema.tables
@@ -223,6 +224,40 @@ it('finds a bot note past the first page and rejects non-coarse labels', async (
   expect(notes).toHaveLength(101);
   expect(notes[100].body).toContain('new');
   await expect(client.setCoarseStateLabel(21, 1, 'bot::extra' as never)).rejects.toThrow();
+});
+
+it('paginates once under the Issue lock and self-heals a Note deleted between read and PUT', async () => {
+  const { client, notes, calls, overview } = gitlab();
+  for (let id = 3; id <= 100; id++) notes.push({ id, body: 'comment', author: { id: 2 } });
+  notes.push({ id: 101, author: { id: botUserId }, body: overviewMarker });
+  const board = new OverviewProjector(client, { refreshBeforeWrite: true });
+  await board.updateUnit(ctx, unit('new'));
+  expect(calls.filter(c => c.path.endsWith('/notes') && c.method === 'GET')).toHaveLength(2);
+  expect(overview()).toContain('交付 new');
+  const stale = notes.pop()!;
+  const fixed = gitlab({ fetch: vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(Response.json([]))
+    .mockResolvedValueOnce(Response.json({ id: 102, body: overviewMarker + '\nrestored' })) });
+  const read = vi.spyOn(fixed.client, 'getBotOverviewNote');
+  expect(await fixed.client.upsertBotOverviewNote(21, 1, stale.body, stale)).toBe(stale);
+  expect(read).not.toHaveBeenCalled();
+  expect(await fixed.client.upsertBotOverviewNote(21, 1, 'restored', stale)).toMatchObject({ id: 102 });
+  expect(read).toHaveBeenCalledOnce();
+});
+
+it('returns only redacted visible fields under both the live audience and the bound ceiling', async () => {
+  const { client, calls, project } = gitlab();
+  const board = new OverviewProjector(client, { throttleMs: 0, extraSecrets: ['sensitive'] });
+  await board.updateUnit(ctx, { ...unit('hidden'), classification: 'confidential' });
+  await board.updateUnit(ctx, { ...unit('chat-x'), impactSummary: 'sensitive', ownerLabel: 'owner' });
+  calls.length = 0;
+  expect(await board.readVisibleUnits(ctx)).toEqual([{ unitId: 'chat-x', unitKind: 'conversation', title: '交付 chat-x',
+    status: 'working', impactSummary: '[redacted]', updatedAt: unit('chat-x').updatedAt }]);
+  expect(await board.readVisibleUnits(ctx, 'public')).toEqual([]);
+  project.visibility = 'public';
+  expect(await board.readVisibleUnits(ctx)).toEqual([]);
+  expect(calls.every(call => call.method === 'GET')).toBe(true);
 });
 
 it('shares a four-category notification budget across threads and suppresses duplicates per issue and unit', async () => {
@@ -319,6 +354,23 @@ function registry(client: MysqlClient, resolveBatch = () => batch) {
   cleanup.push(() => db.close());
   return db;
 }
+it('lists only live proposals for the exact project and Issue in code order', async () => {
+  const db = new ApprovalRegistry((await gitlabDatabase()).client);
+  const add = (suffix: string, change: Partial<ApprovalProposal> = {}) => db.registerProposal({
+    ...proposal, unitId: suffix, shortCode: 'D-' + suffix.padStart(8, '0'), ...change,
+  });
+  await add('1');
+  const later = await add('9', { unitId: '1' });
+  const first = await add('2');
+  await add('3', { issueIid: 2 });
+  await add('4', { projectId: 22 });
+  await add('5', { expiresAt: vote.nowIso });
+  await add('6');
+  await db.invalidateByDrift('6', digest('drift'), ctx);
+  expect(await db.listActiveProposals(ctx, vote.nowIso)).toEqual([first, later]);
+  expect(await db.listActiveProposals(ctx, proposal.expiresAt)).toEqual([]);
+});
+
 it('accepts only one explicit approval line', () => {
   for (const text of ['同意 D-0123ABCD','reason\n approve d-0123abcd \n']) expect(parseShortCodeReply(text)).toBe(proposal.shortCode);
   for (const text of ['同意', 'looks good', 'please approve D-0123ABCD', '同意 D-0123ABCDF', 'approve D-0123ABCD? no',

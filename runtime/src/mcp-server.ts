@@ -56,6 +56,25 @@ interface ToolTiming {
   reasonCode?: string;
 }
 
+// The provider selects audience-safe facts. None of these fields authorize an operation.
+const factId = z.string().min(1).max(256);
+const factTime = z.iso.datetime({ offset: true });
+export const runtimeTaskFactsSchema = z.strictObject({
+  units: z.array(z.strictObject({
+    unitId: factId, unitKind: z.enum(['conversation', 'delivery']), title: z.string().max(512),
+    status: z.enum(['working', 'waiting_approval', 'deploying', 'done', 'blocked']),
+    impactSummary: z.string().max(4096), updatedAt: factTime,
+  })).max(100).optional(),
+  pendingApprovals: z.array(z.strictObject({
+    unitId: factId, shortCode: z.string().regex(/^D-[A-F0-9]{8}$/), kind: factId, riskTier: factId,
+    requiredRoles: z.array(factId).min(1).max(64), minApprovals: z.int().positive(), expiresAt: factTime,
+  })).max(100).optional(),
+  observations: z.array(z.strictObject({
+    resourceScope: factId, summary: z.string().min(1).max(1024), observedAt: factTime,
+  })).max(32).optional(),
+});
+export type RuntimeTaskFacts = z.infer<typeof runtimeTaskFactsSchema>;
+
 export type RuntimeMcpOptions = {
   onTiming?: (timing: ToolTiming) => void;
   binding: TurnBinding;
@@ -63,6 +82,7 @@ export type RuntimeMcpOptions = {
   mode: RuntimeMode;
   session: SessionPaths & Partial<Pick<ActiveSession, 'verifyLease'>>;
   userIntent: string;
+  taskFacts?: RuntimeTaskFacts;
   contract: ResourceOwnerContract;
   liquidArchive: MysqlClient;
   allowedArtifactIds?: readonly string[];
@@ -99,6 +119,7 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
   const lab = mode === 'lab' && verifier && gateway && clearinghouse ? { verifier, gateway, clearinghouse } : undefined;
   if (mode === 'lab' && !lab) throw Error('LAB_DEPENDENCIES_REQUIRED');
   const binding = TurnBinding.parse(options.binding);
+  const taskFacts = runtimeTaskFactsSchema.optional().parse(options.taskFacts);
   const token = signTurnToken(binding, secret);
   let closed = false;
   function authenticate(value: string) {
@@ -215,8 +236,10 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
 
   function tools() {
     const server = new McpServer({ name: 'detent', version: '1.0.0' });
+    const availableTools: string[] = [];
     function register<T extends z.ZodObject>(name: string, description: string, schema: T,
       run: (input: z.output<T>, verify: () => Promise<void>) => Record<string, unknown> | Promise<Record<string, unknown>>) {
+      availableTools.push(name);
       server.registerTool(name, { description, inputSchema: schema as z.ZodObject }, async (args: unknown) => {
         const start = performance.now();
         const timing: ToolTiming = { event: 'mcp_tool', timestamp: new Date().toISOString(),
@@ -255,8 +278,9 @@ export async function createRuntimeMcpTools(options: RuntimeMcpOptions) {
         }
       });
     }
-    register('read_task_context', 'Read the authenticated task, resource scope, workspace and compact indexes of authorized precedents. Detent control operations are available only through MCP.',
+    register('read_task_context', 'Read the authenticated task, mode, available tools, read-only task facts, resource scope, workspace and compact indexes of authorized precedents. Detent control operations are available only through MCP.',
       z.strictObject({}), () => ({ issue_ref: issueRef, user_intent: options.userIntent, resource_scope: resourceScope,
+        mode, available_tools: availableTools, ...(taskFacts === undefined ? {} : { task_facts: taskFacts }),
         trust_domain: binding.trustDomain, audience_level: binding.audienceLevel, workspace_dir: workspace,
         precedent_indexes: indexes, precedents_dir: precedents }));
     if (lab) {

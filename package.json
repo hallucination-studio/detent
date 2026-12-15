@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "test": "vitest run",
+    "test:contract": "node --import tsx scripts/contract-smoke.ts",
     "deadcode": "knip",
     "lint:guard": "node --import tsx scripts/lint-guard.ts",
     "check": "npm run typecheck && npm run deadcode && npm run lint:guard && npm test"

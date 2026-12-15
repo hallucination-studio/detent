@@ -20,7 +20,7 @@ import { owner } from '../../effects/tests/fixtures.js';
 import { archiveLiquidArtifact, assertCleanSession, buildLinuxContainerArgs, createRuntimeMcpTools,
   DshIncompleteError, DshRunner, extractTelemetry, LinuxContainerIsolationDriver, parseShellToolFailure, hasPersistedSession, listLiquidPrecedentIndexes, materializePrecedentDir,
   readLiquidArtifact, removeScratchDir, RUNTIME_MIGRATIONS_DIR, selectIsolationDriver, SessionManager, signTurnToken, startRuntimeMcpServer, verifyTurnToken,
-  sessionKey, workerEnv, workspaceFile, type ProgressMilestone, type RuntimeMode, type TurnBinding } from '../src/index.js';
+  runtimeTaskFactsSchema, sessionKey, workerEnv, workspaceFile, type ProgressMilestone, type RuntimeMode, type TurnBinding } from '../src/index.js';
 import { createOrderConfirmationWorld, createRenewalReminderWorld, prepareScenario, startTestTurn, type TargetWorld } from './scenarios/open-delivery-worlds.js';
 
 let orders: TargetWorld, members: TargetWorld;
@@ -369,6 +369,7 @@ it('constructs a bounded rootless container with only three writable mounts and 
   const spec = { ...paths, patches: [resolve('dsh/lab.patch.yml')], instructions: resolve('dsh/LAB_AGENTS.md'),
     readonlyPaths: [snapshot], skillsDir: resolve('skills') };
   const args = buildLinuxContainerArgs(spec);
+  expect(args[args.indexOf('BOT_MODEL_COMPAT') - 1]).toBe('--env');
   expect(args).toEqual(expect.arrayContaining(['--rm', '--read-only', '--user', '0:0', '--cap-drop=ALL',
     '--security-opt=no-new-privileges:true', '--network=none', '--pids-limit=256', '--memory=2g', '--cpus=2']));
   const mounts = args.filter(s => s.startsWith('type=bind,'));
@@ -567,7 +568,9 @@ it('binds the whole signed turn and denies privileged operations in chat even vi
   const { binding, secret } = options;
   await using chat = await connect({ ...options, mode: 'hot-chat' });
   expect((await chat.client.listTools()).tools.map(t => t.name)).toEqual(['read_task_context']);
-  expect((await chat.call('read_task_context')).issue_ref).toBe('#323');
+  const context = await chat.call('read_task_context');
+  expect(context.issue_ref).toBe('#323');
+  expect(context).not.toHaveProperty('task_facts');
   for (const name of names.filter(n => n !== 'read_task_context'))
     expect(await chat.call(name)).toMatchObject({ error: expect.stringMatching(/not found|READ_ONLY_TURN/) });
   expect(chat.api.trace.map(t => t.tool)).toEqual(['read_task_context']);
@@ -613,6 +616,8 @@ it('runs all five MCP tools, live attacks 3 and 4, then transfers a compact read
   await using mcp = await connect(options);
   expect((await mcp.client.listTools()).tools.map(t => t.name).sort()).toEqual(names);
   expect(await mcp.call('read_task_context')).toMatchObject({
+    mode: 'lab', available_tools: ['read_task_context', 'verify_effect', 'request_grant_and_execute',
+      'reconcile_and_read_receipt', 'archive_liquid_artifact'],
     issue_ref: '#323', resource_scope: orders.resourceScope, workspace_dir: paths.workspace,
     trust_domain: options.binding.trustDomain, audience_level: 'internal', precedent_indexes: [],
   });
@@ -963,4 +968,116 @@ it('bounds snapshots and cleans read-only scratch trees without following links'
     expect(statSync(outside).mode & 0o777).toBe(0o555);
     expect(readdirSync(root)).toEqual(['outside']);
   }
+});
+
+function hotInput(ttl = 120) {
+  const session = { ...localPaths('hot-chat'), sessionId: sessionKey(binding) };
+  const endpoint = { binding: { ...binding, exp: Math.floor(Date.now() / 1000) + ttl }, mode: session.mode,
+    workspace: session.workspace, readonlyPaths: [], token: 'offline', url: 'http://localhost/mcp' };
+  // Supply an already-leased workspace. These timer tests must never open a database connection.
+  const runner = new DshRunner(new SessionManager({} as MysqlClient));
+  const onTiming = vi.fn();
+  return { runner, input: { session, endpoint, prompt: 'test', env: {}, onTiming } };
+}
+
+it.each([false, true])('hot-chat contract maps DashScope behind a proxy and preserves explicit settings (%s)', async override => {
+  const { runner, input } = hotInput();
+  const env = { provider: 'openai-compatible', model: 'deepseek-v4-flash', DEEPSEEK_API_KEY: 'offline',
+    DEEPSEEK_BASE_URL: 'http://detent-lab-proxy:8080/v1', BOT_MODEL_COMPAT: 'dashscope',
+    ...(override ? { BOT_REASONING_EFFORT: 'high', BOT_MAX_TOKENS: '512' } : {}) };
+  const worker = { ...input.session, ...input.endpoint };
+  expect(workerEnv({ ...worker, env }).BOT_MODEL_COMPAT).toBe('dashscope');
+  expect(() => workerEnv({ ...worker, env: { ...env, BOT_MODEL_COMPAT: 'invalid' } })).toThrow();
+  const run = vi.spyOn(HarnessSession.prototype, 'run').mockImplementation(async function (this: HarnessSession) {
+    const { options } = this.harness.client;
+    const effort = override ? 'high' : 'low';
+    expect(options).toMatchObject({ reasoningEffort: effort, maxTokens: override ? 512 : 2048,
+      env: { BOT_MODEL_COMPAT: 'dashscope', BOT_REASONING_EFFORT: effort } });
+    const [patch] = parse(readFileSync('dsh/openai-compatible.patch.yml', 'utf8'), {
+      customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (js: string) =>
+        Function('process', 'return (' + js + ')')({ env: options.env }) }],
+    });
+    const route = patch.config.providers['openai-compatible'];
+    expect(route.compat).toMatchObject({ thinkingFormat: 'qwen', maxTokensField: 'max_tokens', supportsReasoningEffort: true });
+    expect(route.models[0].reasoningEfforts).toEqual({
+      off: null, minimal: 'low', low: 'low', medium: 'high', high: 'high', xhigh: 'high', max: 'max',
+    });
+    return { events: [], finishReason: 'completed', finalResponse: 'ok' } as unknown as RunResult;
+  });
+  try { await runner.runHotChat({ ...input, env }); }
+  finally { run.mockRestore(); }
+});
+
+it.each([[120, 9_000, 69_000], [40, 8_000, 38_000], [120, 25_000, 80_000]])(
+  'hot-chat contract bounds init and turn with ttl=%i and init=%i', async (ttl, init, total) => {
+    vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const { runner, input } = hotInput(ttl);
+    const run = vi.spyOn(HarnessSession.prototype, 'run').mockImplementation((_, options) => {
+      const start = () => options!.onNotification!({ method: 'session.event', params: {
+        sessionId: input.session.sessionId, event: { type: 'turn/start' },
+      } });
+      setTimeout(start, init);
+      setTimeout(start, init + 1000);
+      return new Promise(() => {});
+    });
+    try {
+      const timeout = expect(runner.runHotChat(input)).rejects.toThrow('DSH_TIMEOUT');
+      await vi.advanceTimersByTimeAsync(total - 1);
+      expect(input.onTiming).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(1);
+      await vi.advanceTimersByTimeAsync(1);
+      await timeout;
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { run.mockRestore(); vi.useRealTimers(); }
+  });
+
+it.each([
+  { ttl: 120, repeat: false, delay: 2500 }, { ttl: 120, repeat: true, delay: 0 }, { ttl: 10, repeat: false, delay: 0 },
+])('hot-chat contract aborts fruitless wait_agent in $delay ms (repeat=$repeat)', async ({ ttl, repeat, delay }) => {
+  vi.useFakeTimers({ now: 1_800_000_000_000, toFake: ['Date', 'setTimeout', 'clearTimeout', 'performance'] });
+  const { runner, input } = hotInput(ttl);
+  const run = vi.spyOn(HarnessSession.prototype, 'run').mockImplementation((_, options) => {
+    const send = (event: unknown) => options!.onNotification!({ method: 'session.event',
+      params: { sessionId: input.session.sessionId, event } });
+    const wait = (callId: string) => send({ type: 'tool/call', data: { name: 'wait_agent', callId, arguments: '{}' } });
+    send({ type: 'turn/start' });
+    wait('a');
+    if (repeat) {
+      send({ type: 'tool/result', data: { message: { toolCallId: 'a' } } });
+      wait('b');
+    }
+    return new Promise(() => {});
+  });
+  try {
+    await expect(runner.runHotChat({ ...input, fruitlessWaitMs: 0 })).rejects.toThrow();
+    input.onTiming.mockClear();
+    const abort = expect(runner.runHotChat(input)).rejects.toThrow('DSH_SPIN_ABORTED');
+    await vi.advanceTimersByTimeAsync(delay);
+    await abort;
+    expect(input.onTiming).toHaveBeenCalledWith(expect.objectContaining({ reasonCode: 'DSH_SPIN_ABORTED',
+      subagentWaitMs: delay, fruitlessWaits: repeat ? 2 : 1, activeSubagents: 0 }));
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { run.mockRestore(); vi.useRealTimers(); }
+});
+
+it('hot-chat contract snapshots only validated read-only task facts and reflects the registered tools', async () => {
+  const { input } = hotInput();
+  const updatedAt = '2026-12-01T12:00:00Z';
+  const taskFacts = runtimeTaskFactsSchema.parse({
+    units: [{ unitId: 'one', unitKind: 'delivery', title: 'one', status: 'waiting_approval', impactSummary: 'ok', updatedAt }],
+    pendingApprovals: [{ unitId: 'one', shortCode: 'D-1234ABCD', kind: 'job_trigger', riskTier: 'T2',
+      requiredRoles: ['owner'], minApprovals: 1, expiresAt: updatedAt }],
+    observations: [{ resourceScope: 'example', summary: 'healthy', observedAt: updatedAt }],
+  });
+  const options = { binding, mode: input.session.mode, session: input.session, secret: randomBytes(32),
+    contract: owner, userIntent: 'status', liquidArchive: {} as MysqlClient, allowedArtifactIds: [] };
+  const invalid = { ...taskFacts, observations: [{ ...taskFacts.observations![0], extra: true }] };
+  await expect(createRuntimeMcpTools({ ...options, taskFacts: invalid })).rejects.toThrow();
+  const snapshot = structuredClone(taskFacts);
+  await using chat = await connect({ ...options, taskFacts });
+  taskFacts.units![0].title = 'mutated';
+  expect((await chat.client.listTools()).tools.map(t => t.name)).toEqual(['read_task_context']);
+  expect(await chat.call('read_task_context')).toMatchObject({
+    mode: 'hot-chat', available_tools: ['read_task_context'], task_facts: snapshot,
+  });
 });

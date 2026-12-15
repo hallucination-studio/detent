@@ -18,8 +18,14 @@ export function redactOutbound(text: string, extraSecrets: readonly string[] = [
 }
 
 export interface IssueContext { projectId: number; issueIid: number }
+const unitKinds = ['conversation', 'delivery'] as const;
+const projectionSources = ['turn', 'verification', 'approval', 'execution', 'receipt'] as const;
+export type UnitKind = typeof unitKinds[number];
+export type ProjectionSource = typeof projectionSources[number];
 export interface DeliveryUnitView {
   unitId: string;
+  unitKind?: UnitKind;
+  source?: ProjectionSource;
   title: string;
   status: 'working' | 'waiting_approval' | 'deploying' | 'done' | 'blocked';
   impactSummary: string;
@@ -28,6 +34,16 @@ export interface DeliveryUnitView {
   discussionUrl?: string;
   progressStage?: string;
   updatedAt: string;
+}
+export function resolveUnitKind(unit: Pick<DeliveryUnitView, 'unitId' | 'unitKind'>): UnitKind {
+  return unit.unitKind ?? (unit.unitId.startsWith('chat-') ? 'conversation' : 'delivery');
+}
+function isAuthoritativeDelivery(unit?: DeliveryUnitView, checkpoint?: number) {
+  return (checkpoint ?? 0) > 0 || !!unit &&
+    (resolveUnitKind(unit) === 'delivery' || (unit.source !== undefined && unit.source !== 'turn'));
+}
+function isConversationTurn(unit: Pick<DeliveryUnitView, 'unitId' | 'unitKind' | 'source'>) {
+  return resolveUnitKind(unit) === 'conversation' || unit.source === 'turn';
 }
 export type NotificationCategory = 'accepted' | 'decision' | 'exception' | 'completed';
 type Reason = 'decision' | 'exception' | 'high_risk' | 'cross_team';
@@ -57,6 +73,8 @@ interface Projection {
   emitted: Map<string, Set<NotificationCategory>>;
   checkpoints: Map<string, number>;
   lastWrite: number;
+  noteId?: number;
+  noteLoaded?: boolean;
   latestBody?: string;
   unpublished: Set<string>;
   timer?: NodeJS.Timeout;
@@ -76,6 +94,7 @@ interface Options {
 const snapshot = z.object({
   unit: z.object({
     unitId: z.string(), title: z.string(), classification: classificationSchema, impactSummary: z.string(),
+    unitKind: z.enum(unitKinds).optional(), source: z.enum(projectionSources).optional(),
     updatedAt: z.string(), status: z.enum(priority), discussionUrl: z.string().optional(),
     progressStage: z.string().optional(), ownerLabel: z.string().optional(),
   }),
@@ -91,7 +110,9 @@ async function restore(view: Projection, body: string, ctx: IssueContext, client
     const local = view.checkpoints.get(key) ?? 0;
     const remote = sequence ?? 0;
     // Keep throttled progress until flush unless another writer advanced or finished the unit.
-    const pending = view.unpublished.has(key) && unit.status === 'working' && remote === local;
+    const cached = view.units.get(key);
+    const pending = view.unpublished.has(key) && unit.status === 'working' && remote === local &&
+      !(cached && isConversationTurn(cached) && isAuthoritativeDelivery(unit, remote));
     if (remote >= local && !pending) {
       view.unpublished.delete(key);
       view.units.set(key, unit);
@@ -127,7 +148,9 @@ export class OverviewProjector {
             checkpoints: new Map(), unpublished: new Set(), lastWrite: -Infinity };
           const existing = await this.client.getBotOverviewNote(ctx.projectId, ctx.issueIid);
           if (existing && existing.body !== view.latestBody) await restore(view, existing.body, ctx, this.client);
+          view.noteId = existing?.id;
           view.latestBody = existing?.body;
+          view.noteLoaded = true;
           this.#issues.set(key, view);
         }
         return work(view);
@@ -155,7 +178,9 @@ export class OverviewProjector {
     const audience = await this.client.resolveIssueAudience(projectId, issueIid);
     const units = [...view.units.values()].map(unit => visible(unit, audience) ? unit : null);
     const visibleUnits = units.filter(u => u !== null);
-    const state = priority.find(s => visibleUnits.some(u => u.status === s)) ?? 'working';
+    const visibleDelivery = visibleUnits.filter(u => resolveUnitKind(u) === 'delivery');
+    const labelScope = visibleDelivery.length ? visibleDelivery : visibleUnits;
+    const state = priority.find(s => labelScope.some(u => u.status === s)) ?? 'working';
     const decisions: string[] = [], audit: string[] = [];
     const cell = (s: string) => escape(this.#clean(s));
     const rows = units.map((u, index) => {
@@ -183,8 +208,12 @@ export class OverviewProjector {
       '<details><summary>审计与回执</summary>', '', ...audit, '</details>'].join('\n');
     const body = this.#clean(markdown);
     if (!this.options.refreshBeforeWrite || (view.latestBody !== body && view.latestBody !== overviewMarker + '\n' + body)) {
-      const note = await this.client.upsertBotOverviewNote(projectId, issueIid, body);
-      if (this.options.refreshBeforeWrite) view.latestBody = note?.body;
+      const existing = view.noteId !== undefined && view.latestBody !== undefined
+        ? { id: view.noteId, body: view.latestBody }
+        : view.noteLoaded && view.noteId === undefined ? null : undefined;
+      const note = await this.client.upsertBotOverviewNote(projectId, issueIid, body, existing);
+      view.noteId = note?.id;
+      view.latestBody = note?.body;
     }
     view.unpublished.clear();
     view.lastWrite = Date.now();
@@ -192,10 +221,22 @@ export class OverviewProjector {
   }
 
   flush(ctx: IssueContext) { return this.#write(ctx, view => this.#publish(ctx, view, true)); }
+  readVisibleUnits(ctx: IssueContext, ceiling?: Classification) {
+    return this.#write(ctx, async view => {
+      const audience = await this.client.resolveIssueAudience(ctx.projectId, ctx.issueIid);
+      return [...view.units.values()].filter(u => visible(u, audience) && (!ceiling || visible(u, ceiling)))
+        .map(u => ({
+          unitId: this.#clean(u.unitId), unitKind: resolveUnitKind(u), title: this.#clean(u.title), status: u.status,
+          impactSummary: this.#clean(u.impactSummary), updatedAt: this.#clean(u.updatedAt),
+        }));
+    });
+  }
   updateUnit(ctx: IssueContext, unit: DeliveryUnitView, receipt?: AggregateReceipt) {
     return this.#write(ctx, async view => {
       if (receipt && (view.checkpoints.get(unit.unitId) ?? 0) > receipt.sequence) return false;
-      view.units.set(unit.unitId, { ...unit });
+      if (!receipt && isConversationTurn(unit) &&
+          isAuthoritativeDelivery(view.units.get(unit.unitId), view.checkpoints.get(unit.unitId))) return false;
+      view.units.set(unit.unitId, { ...unit, unitKind: resolveUnitKind(unit) });
       view.unpublished.add(unit.unitId);
       if (receipt) {
         view.checkpoints.set(unit.unitId, receipt.sequence);
@@ -205,10 +246,13 @@ export class OverviewProjector {
       return true;
     });
   }
-  onProgress(ctx: IssueContext, unitId: string, milestone: ProgressMilestone) {
+  onProgress(ctx: IssueContext, unitId: string, milestone: ProgressMilestone, callerKind?: UnitKind) {
     return this.#write(ctx, async view => {
       const unit = view.units.get(unitId);
       if (unit?.status !== 'working') return;
+      // Legacy working units can still publish their own progress before any delivery evidence.
+      if (view.checkpoints.has(unitId) || (unit.source && unit.source !== 'turn') ||
+          (callerKind === 'conversation' && isAuthoritativeDelivery(unit))) return;
       const { stage, step, elapsedMs } = milestone;
       unit.progressStage = stage + ' · 第 ' + step + ' 步 · ' + Math.floor(elapsedMs / 1000) + ' 秒';
       unit.updatedAt = new Date().toISOString();
@@ -242,6 +286,8 @@ export class OverviewProjector {
   openUnitThreadIfNeeded(ctx: IssueContext, unit: DeliveryUnitView, reason: Reason, body: string) {
     return this.#write(ctx, async view => {
       if (!['decision', 'exception', 'high_risk', 'cross_team'].includes(reason)) return;
+      if (isConversationTurn(unit) &&
+          isAuthoritativeDelivery(view.units.get(unit.unitId), view.checkpoints.get(unit.unitId))) return;
       const category = reason === 'exception' ? 'exception' : 'decision';
       const { projectId, issueIid } = ctx;
       const current = view.threads.get(unit.unitId);
@@ -262,8 +308,9 @@ export class OverviewProjector {
     });
   }
 
-  resolveUnitThread(ctx: IssueContext, unitId: string) {
+  resolveUnitThread(ctx: IssueContext, unitId: string, callerKind?: UnitKind) {
     return this.#write(ctx, async view => {
+      if (callerKind === 'conversation' && isAuthoritativeDelivery(view.units.get(unitId), view.checkpoints.get(unitId))) return;
       const thread = view.threads.get(unitId);
       if (!thread) return;
       const { projectId, issueIid } = ctx;

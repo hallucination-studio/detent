@@ -24,6 +24,7 @@ export function workerEnv(input: {
     'DEEPSEEK_BASE_URL', 'model', 'BOT_REASONING_EFFORT', 'BOT_MAX_TOKENS', 'BOT_THINKING_FORMAT',
     'BOT_THINKING_BUDGET_FIELD', 'BOT_MAX_TOKENS_FIELD'])
     if (source[key]) clean[key] = source[key];
+  if (source.BOT_MODEL_COMPAT !== undefined) clean.BOT_MODEL_COMPAT = z.literal('dashscope').parse(source.BOT_MODEL_COMPAT);
   const skills = input.skillsDir ?? source.BOT_SKILLS_DIR;
   if (skills) clean.BOT_SKILLS_DIR = skills;
   return clean;
@@ -79,6 +80,7 @@ interface DshPhases {
   firstEventMs?: number;
   turnMs?: number;
   subagentWaitMs: number;
+  fruitlessWaits: number;
   activeSubagents: number;
   peakActiveSubagents: number;
 }
@@ -145,6 +147,7 @@ export interface DshRunInput {
   skillsDir?: string;
   readonlyPaths?: string[];
   timeoutMs?: number;
+  fruitlessWaitMs?: number;
   onProgress?: (milestone: ProgressMilestone) => void;
   onResult?: (result: RunResult) => void;
 }
@@ -156,7 +159,7 @@ export class DshRunner {
   runIsolatedLab(input: DshRunInput) { return this.#run(input, 'lab'); }
 
   async #run(input: DshRunInput, mode: RuntimeMode) {
-    const phases: DshPhases = { subagentWaitMs: 0, activeSubagents: 0, peakActiveSubagents: 0 };
+    const phases: DshPhases = { subagentWaitMs: 0, fruitlessWaits: 0, activeSubagents: 0, peakActiveSubagents: 0 };
     let reasonCode: string | undefined;
     try {
       return await this.#withSession(input, mode, phases);
@@ -197,11 +200,14 @@ export class DshRunner {
       if (!env.model || !env.DEEPSEEK_BASE_URL || !env.DEEPSEEK_API_KEY) throw Error('INCOMPLETE_MODEL_ROUTE');
       patches.push(join(profiles, 'openai-compatible.patch.yml'));
     }
+    const hot = mode === 'hot-chat';
     const reasoningEffort = z.enum(['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'])
-      .optional().parse(env.BOT_REASONING_EFFORT) as DeepSeekHarnessOptions['reasoningEffort'];
-    const maxTokens = env.BOT_MAX_TOKENS ? z.int().positive().parse(Number(env.BOT_MAX_TOKENS)) : undefined;
+      .optional().parse(env.BOT_REASONING_EFFORT ?? (hot ? 'low' : undefined)) as DeepSeekHarnessOptions['reasoningEffort'];
+    const maxTokens = env.BOT_MAX_TOKENS ? z.int().positive().parse(Number(env.BOT_MAX_TOKENS)) : hot ? 2048 : undefined;
+    const fruitlessWaitMs = z.int().positive().max(2_147_483_647).parse(input.fruitlessWaitMs ?? 2_500);
     const requestedMs = z.int().positive().max(2_147_483_647).parse(input.timeoutMs ?? (mode === 'lab' ? 1_800_000 : 60_000));
-    const requestedDeadline = Date.now() + requestedMs;
+    const headroom = hot && input.timeoutMs === undefined ? 20_000 : 0;
+    const requestedDeadline = Date.now() + requestedMs + headroom;
     const start = performance.now();
     let step = 0, last = 0;
     const toolSummary: Record<string, number> = {};
@@ -222,26 +228,40 @@ export class DshRunner {
       });
     } finally { phases.prepareLaunchMs = performance.now() - prepare; }
     let timer: NodeJS.Timeout | undefined;
+    const spinAbort = Promise.withResolvers<never>();
+    let spinTimer: NodeJS.Timeout | undefined;
+    const abortSpin = () => spinAbort.reject(Error('DSH_SPIN_ABORTED'));
     const active = new Set<string>();
     const waits = new Map<string, number>();
     try {
       const now = Date.now();
-      const remaining = endpoint.binding.exp * 1000 - now;
-      if (remaining <= 0) throw Error('EXPIRED_TURN_TOKEN');
-      const timeoutMs = Math.min(requestedDeadline - now, remaining > 4_000 ? remaining - 2_000 : remaining);
+      const expires = endpoint.binding.exp * 1000;
+      const guard = (at: number) => expires - at > 4_000 ? expires - 2_000 : expires;
+      if (expires <= now) throw Error('EXPIRED_TURN_TOKEN');
+      let deadlineAt = Math.min(requestedDeadline, guard(now));
+      const timeoutMs = deadlineAt - now;
       if (timeoutMs <= 0) throw Error('DSH_TIMEOUT');
       let runStart: number | undefined, turnStart: number | undefined;
+      const childEnv = { ...env, ...launch?.envOverrides };
+      if (hot && source.provider === 'openai-compatible' && !env.BOT_REASONING_EFFORT)
+        childEnv.BOT_REASONING_EFFORT = reasoningEffort;
       const init = performance.now();
       await using harness = new DeepSeekHarness({
         profile: 'sdk', cwd: workspace, processCwd: workspace, dshHome: sessionHome, dshBin: launch?.dshBin,
-        patches: [...patches, ...launch?.extraPatches ?? []], env: { ...env, ...launch?.envOverrides },
+        patches: [...patches, ...launch?.extraPatches ?? []], env: childEnv,
         provider: source.provider, model: env.model, reasoningEffort, maxTokens,
         initializeTimeoutMs: Math.min(60_000, timeoutMs), requestTimeoutMs: timeoutMs,
         shutdownTimeoutMs: 500, disposeEofGraceMs: 500, disposeGraceMs: 1_000,
       });
-      const deadline = new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(Error('DSH_TIMEOUT')), now + timeoutMs - Date.now());
-      });
+      const deadline = Promise.withResolvers<never>();
+      function armDeadline() {
+        clearTimeout(timer);
+        const delay = deadlineAt - Date.now();
+        if (delay <= 0) deadline.reject(Error('DSH_TIMEOUT'));
+        else timer = setTimeout(() => deadline.reject(Error('DSH_TIMEOUT')), delay);
+      }
+      armDeadline();
+      let finished = false;
       async function run() {
         const persisted = hasPersistedSession(sessionHome, sessionId);
         const session = persisted ? await harness.resumeSession(sessionId) : harness.session(sessionId);
@@ -249,11 +269,14 @@ export class DshRunner {
         runStart = performance.now();
         return session.run(input.prompt, {
           onNotification(message) {
+            if (finished) return;
             if (message.method === 'subagent.started' || message.method === 'subagent.finished') {
               const child = message.params.childSessionId;
               if (typeof child !== 'string') return;
-              if (message.method === 'subagent.started') active.add(child);
-              else active.delete(child);
+              if (message.method === 'subagent.started') {
+                active.add(child);
+                clearTimeout(spinTimer);
+              } else active.delete(child);
               phases.activeSubagents = active.size;
               phases.peakActiveSubagents = Math.max(phases.peakActiveSubagents, active.size);
               return;
@@ -262,16 +285,30 @@ export class DshRunner {
             const now = performance.now();
             phases.firstEventMs ??= now - init;
             const event = validatedSessionEvent(message.params.event);
-            if (event.type === 'turn/start') turnStart ??= now;
-            else if (event.type === 'step/start') step++;
+            if (event.type === 'turn/start' && turnStart === undefined) {
+              turnStart = now;
+              if (headroom) {
+                const at = Date.now();
+                deadlineAt = Math.min(deadlineAt, at + requestedMs, guard(at));
+                armDeadline();
+              }
+            } else if (event.type === 'step/start') step++;
             else if (event.type === 'tool/call') {
               const name = event.data.name;
-              if (name === 'wait_agent') waits.set(event.data.callId, now);
+              if (name === 'wait_agent') {
+                waits.set(event.data.callId, now);
+                if (hot) {
+                  if (!active.size) phases.fruitlessWaits++;
+                  if (phases.fruitlessWaits >= 2 || deadlineAt - Date.now() < 10_000) abortSpin();
+                  else if (!active.size) spinTimer = setTimeout(abortSpin, fruitlessWaitMs);
+                }
+              }
               toolSummary[name] = (toolSummary[name] ?? 0) + 1;
             } else if (event.type === 'tool/result') {
               const id = event.data.message.toolCallId;
               const since = waits.get(id);
               if (since !== undefined) {
+                clearTimeout(spinTimer);
                 phases.subagentWaitMs += now - since;
                 waits.delete(id);
               }
@@ -281,7 +318,10 @@ export class DshRunner {
           },
         });
       }
-      const result = await Promise.race([run(), deadline]).finally(() => {
+      const result = await Promise.race([run(), deadline.promise, spinAbort.promise]).finally(() => {
+        finished = true;
+        clearTimeout(timer);
+        clearTimeout(spinTimer);
         const end = performance.now();
         const boundary = turnStart ?? runStart;
         phases.harnessInitMs = (boundary ?? end) - init;
@@ -294,6 +334,7 @@ export class DshRunner {
       return extractTelemetry(result, performance.now() - start, phases);
     } finally {
       clearTimeout(timer);
+      clearTimeout(spinTimer);
       launch?.cleanup();
     }
   }

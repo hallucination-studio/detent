@@ -6,7 +6,7 @@ import { z } from 'zod';
 import { createRoleMysqlClient, decodeUtf8, encodeJsonBlob, encodeUtf8, fromMysqlUtcDatetime, isDuplicateKey,
   safeNumber, unsignedBigInt, type MysqlClient, type MysqlExecutor } from '../../storage/src/index.js';
 import { classificationSchema, digest, handleKillSwitchRequest, parseShrinkActionsConfig,
-  ShrinkOnlyKillSwitch, type EffectBatch } from '../../effects/src/index.js';
+  ShrinkOnlyKillSwitch, type Classification, type EffectBatch } from '../../effects/src/index.js';
 import { defaultTurnExp, DshRunner, safeReasonCode, SessionManager, signTurnToken, type ActiveSession, type ProgressMilestone,
   type RuntimeEndpoint, type RuntimeMode, type TurnBinding } from '../../runtime/src/index.js';
 import { ApprovalRegistry, parseShortCodeReply, type ApprovalProposal } from './approvals.js';
@@ -36,6 +36,8 @@ const callbackSchema = z.strictObject({
 });
 interface Context extends IssueContext { unitId: string }
 interface Comment extends Context {
+  baseUnitId?: string;
+  boundAudience?: Classification;
   eventId: string;
   type: 'issue' | 'comment' | 'approval';
   body: string;
@@ -357,7 +359,7 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
       const { receipt, unitId } = event;
       const complete = receipt.settled && receipt.confirmed === receipt.expected;
       const unit: DeliveryUnitView = {
-        unitId, title: unitId, classification: event.classification, updatedAt: now(),
+        unitId, unitKind: 'delivery', source: 'receipt', title: unitId, classification: event.classification, updatedAt: now(),
         status: complete ? 'done' : 'blocked', impactSummary:
           '已确认 ' + receipt.confirmed + '/' + receipt.expected + ' · 待对账 ' + receipt.pending +
           ' · 检查点 ' + receipt.checkpointDigest.slice(0, 16),
@@ -370,7 +372,8 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     if (event.type === 'pipeline' || event.type === 'deployment') {
       await approvals.invalidateByDrift(event.unitId, event.baselineDigest, ctx);
       if (event.resourceScope) await approvals.invalidateByDrift(event.resourceScope, event.baselineDigest, ctx);
-      await projector.updateUnit(ctx, event.unit);
+      await projector.updateUnit(ctx, { ...event.unit, unitKind: event.unit.unitKind ?? 'delivery',
+        source: event.unit.source ?? (event.unit.status === 'waiting_approval' ? 'verification' : 'execution') });
       return;
     }
     if (!('speakerId' in event)) throw Error('UNKNOWN_EVENT');
@@ -407,28 +410,28 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
 
     const mode = z.enum(['hot-chat', 'lab']).parse(await options.selectMode?.(event) ?? 'hot-chat');
     // Wave 2 binds a unit to exactly one trust domain for its lifetime, including after a restart.
-    const unitId = event.unitId + '-' + audienceLevel;
+    const unitId = event.boundAudience === audienceLevel ? event.unitId : (event.baseUnitId ?? event.unitId) + '-' + audienceLevel;
     const binding: TurnBinding = {
       ...ctx, unitId, audienceLevel, speakerId: event.speakerId, speakerUsername: event.username,
       trustDomain: 'gitlab-' + digest([projectId, audienceLevel, event.speakerId, unitId]).slice(0, 32),
       eventKind: event.type, triggerEventId: event.eventId, exp: defaultTurnExp(mode),
     };
-    const unit: DeliveryUnitView = { unitId, title: mode === 'lab' ? '工程实验' : '对话',
+    const unit: DeliveryUnitView = { unitId, unitKind: 'conversation', source: 'turn', title: mode === 'lab' ? '工程实验' : '对话',
       classification: audienceLevel, status: 'working', impactSummary: '已受理', updatedAt: now() };
     try {
       await projector.updateUnit(ctx, unit);
       const outcome = await options.onTurn({
         mode, binding, token: signTurnToken(binding, options.turnSecret), body: event.body,
-        onProgress: milestone => { void projector.onProgress(ctx, unitId, milestone)
+        onProgress: milestone => { void projector.onProgress(ctx, unitId, milestone, 'conversation')
           .catch(error => report(error, { phase: 'progress' })); },
       });
       const result = typeof outcome === 'string' ? { summary: outcome, status: 'done' as const } : turnResult.parse(outcome);
-      await projector.updateUnit(ctx, { ...unit, status: result.status, impactSummary: result.summary, updatedAt: now() });
-      if (result.status === 'done') await projector.resolveUnitThread(ctx, unitId);
+      const updated = await projector.updateUnit(ctx, { ...unit, status: result.status, impactSummary: result.summary, updatedAt: now() });
+      if (updated && result.status === 'done') await projector.resolveUnitThread(ctx, unitId, 'conversation');
     } catch (error) {
       const failed = { ...unit, status: 'blocked' as const, impactSummary: '处理未完成，请检查运行记录。', updatedAt: now() };
-      await projector.updateUnit(ctx, failed);
-      await projector.openUnitThreadIfNeeded(ctx, failed, 'exception', failed.impactSummary);
+      if (await projector.updateUnit(ctx, failed))
+        await projector.openUnitThreadIfNeeded(ctx, failed, 'exception', failed.impactSummary);
       throw error;
     }
   }
@@ -502,9 +505,12 @@ export function createControlPlaneServer(options: ControlPlaneOptions) {
     if (proposal && (proposal.projectId !== projectId || proposal.issueIid !== issueIid)) return response(403);
     const discussionId = attrs.type === 'DiscussionNote' || proposal?.discussionId ? attrs.discussion_id ?? undefined : undefined;
     const speakerId = hook.user.id;
-    const unitId = proposal?.unitId ?? 'chat-' + digest([speakerId, discussionId]).slice(0, 16);
-    return accept({ projectId, issueIid, unitId, speakerId, username: str.parse(hook.user.username), eventId, body,
-      type: shortCode ? 'approval' : type === 'issue' ? 'issue' : 'comment', shortCode, discussionId });
+    const comment = { projectId, issueIid, speakerId, username: str.parse(hook.user.username), eventId, body, discussionId };
+    if (proposal) return accept({ ...comment, unitId: proposal.unitId, type: 'approval', shortCode });
+    const boundAudience = await client.resolveIssueAudience(projectId, issueIid);
+    const baseUnitId = 'chat-' + digest([speakerId, discussionId]).slice(0, 16);
+    return accept({ ...comment, baseUnitId, boundAudience, unitId: baseUnitId + '-' + boundAudience,
+      type: type === 'issue' ? 'issue' : 'comment' });
   }
 
   async function handle(request: Request) {

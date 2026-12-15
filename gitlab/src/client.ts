@@ -144,12 +144,22 @@ export class GitLabClient {
       if (note || notes.length < 100) return note;
     }
   }
-  async upsertBotOverviewNote(projectId: number, issueIid: number, markdown: string) {
+  async upsertBotOverviewNote(projectId: number, issueIid: number, markdown: string,
+    existing?: Pick<Note, 'id' | 'body'> | null): Promise<Pick<Note, 'id' | 'body'> & { author?: Note['author'] }> {
     const path = issuePath(issueIid) + '/notes';
     const body = this.#clean(markdown.startsWith(overviewMarker) ? markdown : overviewMarker + '\n' + markdown);
-    const note = await this.getBotOverviewNote(projectId, issueIid);
+    const note = existing === undefined ? await this.getBotOverviewNote(projectId, issueIid) : existing;
     if (!note) return this.#write<Note>(projectId, path, 'POST', { body });
-    return note.body === body ? note : this.#write<Note>(projectId, path + '/' + positive.parse(note.id), 'PUT', { body });
+    if (note.body === body) return note;
+    try {
+      return await this.#write<Note>(projectId, path + '/' + positive.parse(note.id), 'PUT', { body });
+    } catch (error) {
+      if (!(error instanceof Error) || error.message !== 'GITLAB_HTTP_404') throw error;
+      const replacement = await this.getBotOverviewNote(projectId, issueIid);
+      if (!replacement) return this.#write<Note>(projectId, path, 'POST', { body });
+      return replacement.body === body ? replacement :
+        this.#write<Note>(projectId, path + '/' + positive.parse(replacement.id), 'PUT', { body });
+    }
   }
   createDiscussion(projectId: number, issueIid: number, body: string) {
     return this.#write<Discussion>(projectId, issuePath(issueIid) + '/discussions', 'POST', { body: this.#clean(body) });

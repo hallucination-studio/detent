@@ -33,6 +33,9 @@
    - `skill-filesystem` 仅加载只读发布版 `skills/` 目录，支持热发现。
 3. **模型与推理透传**：
    - 支持 `deepseek-official` 与 `openai-compatible` 双路由，透传 `BOT_REASONING_EFFORT`、`BOT_MAX_TOKENS`、`BOT_THINKING_FORMAT`、`BOT_MAX_TOKENS_FIELD` 与 `BOT_THINKING_BUDGET_FIELD`。
+   - `BOT_MODEL_COMPAT` 可省略，设置时仅接受 `dashscope`。直连 DashScope 域名或显式指定该协议时，代理后仍使用 `qwen` 思考格式、`max_tokens` 和 DeepSeek 推理档位映射。Linux 工程池仅透传校验通过的值。
+   - `hot-chat` 默认推理强度为 `low`、输出上限为 2048 token，显式配置优先。`lab` 保留上游默认值。默认热会话从首次 `turn/start` 起最多运行 60 秒，含初始化总计最多 80 秒。显式 `timeoutMs` 覆盖整个调用，所有期限均受 `binding.exp` 限制。
+   - `hot-chat` 在无活动子代理时记录 `fruitlessWaits`。首次 `wait_agent` 默认等待上限为 2500 毫秒，工具返回或子代理启动时取消该计时。同轮第二次空等或调用时剩余期限不足 10 秒立即返回 `DSH_SPIN_ABORTED`。诊断分别记录 `harnessInitMs`、`turnMs` 和 `subagentWaitMs`。
 
 ---
 
@@ -73,5 +76,6 @@ Linux 工程池使用 [docker/dsh-lab.Dockerfile](../../docker/dsh-lab.Dockerfil
 2. **重要事实脱离 Session 可恢复**：即便清空全部 DSH Session，系统依然能仅凭 GitLab、清算账本、目标系统与签名回执完整还原“已发生什么、已授权什么、哪些未结清、当前能否继续”。
 3. **短期作用域 `BOT_TURN_TOKEN`**：每次唤醒由入口签发短期 HMAC 令牌，绑定 `{ projectId, issueIid, unitId, trustDomain, speakerId, speakerUsername, audienceLevel, triggerEventId, eventKind, exp }`，经传输层注入 MCP `Authorization` 头；服务端绝不采信模型参数中的身份声明，异常一律 fail-closed。
    - `hot-chat` 有效期 120 秒，仅注册 `read_task_context`。`lab` 有效期 1800 秒，提供[五个通用 MCP 工具](03-capability-mcp-and-oracles.md)。仅 `lab` 要求同时提供 `verifier`、`gateway` 和 `clearinghouse`，缺项即返回 `LAB_DEPENDENCIES_REQUIRED`。运行时按令牌剩余时间收紧执行期限，余量充足时预留 2 秒关闭时间。过期立即拒绝并返回 `EXPIRED_TURN_TOKEN`。
+   - `read_task_context` 返回 `mode` 和实际注册的 `available_tools`。提供方按本轮受众过滤单元、待批提案和观测摘要后传入 `taskFacts`，启动时经 `runtimeTaskFactsSchema` 严格校验并生成只读快照。未提供时省略 `task_facts`。这些事实不授予执行权限。
    - [单轮 MCP 服务](../../runtime/src/mcp-server.ts) 默认监听本机回环地址的动态端口。`listen.host` 和 `listen.port` 指定绑定地址，`listen.publicUrl` 指定容器或代理可达的完整 MCP 地址。控制面提供方的 `prepareTurn` 可返回该端点、额外只读路径和轮末清理函数。
    - 运行遥测将未缓存输入、缓存读写与输出分别计数。未完成轮次从末次 `turn/end` 提取脱敏诊断。[开放交付基准](../../scripts/run-live-open-delivery.ts) 在执行结束后离线分析根会话与子代理事件，分别统计模型重试、失败等待、工具累计时长与并发跨度。

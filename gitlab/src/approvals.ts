@@ -70,6 +70,7 @@ export class ApprovalRegistry {
 
   async registerProposal(input: ApprovalProposal, options: { allocateOnCollision?: boolean } = {}): Promise<ApprovalProposal> {
     const p = proposalSchema.parse(input);
+    if (p.unitId.startsWith('chat-')) throw Error('CONVERSATION_UNIT_FORBIDDEN');
     if (p.riskTier === 'T4') p.minApprovals = Math.max(p.minApprovals, 2);
     if (p.kind === 'side_effect_grant') {
       if (p.riskTier !== 'T3-B' && p.riskTier !== 'T4') throw Error('EXACT_TIER_REQUIRED');
@@ -109,6 +110,15 @@ export class ApprovalRegistry {
       AND (resource_scope=? OR (unit_id=? AND (? IS NULL OR (project_id=? AND issue_iid=?))))`,
     [baseline, key, key, context?.projectId ?? null, context?.projectId ?? null, context?.issueIid ?? null]), { retries: 5 });
     return result.affectedRows;
+  }
+
+  async listActiveProposals(ctx: { projectId: number; issueIid: number }, nowIso = new Date().toISOString()): Promise<ApprovalProposal[]> {
+    const rows = await this.#client.query(
+      "SELECT proposal FROM approval_proposals WHERE project_id=? AND issue_iid=? AND status='active' ORDER BY code",
+      [id.parse(ctx.projectId), id.parse(ctx.issueIid)]);
+    const now = Date.parse(nowIso);
+    return rows.map(row => proposalSchema.parse(JSON.parse(decodeUtf8(row.proposal))))
+      .filter(p => Date.parse(p.expiresAt) > now);
   }
 
   async getProposal(shortCode: string): Promise<ApprovalProposal> {

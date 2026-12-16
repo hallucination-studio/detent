@@ -420,3 +420,23 @@ it('signs JumpServer AccessKey headers, probes live canary SLOs and combines exe
   })).resolves.toEqual({ taskId: '5283fcd4-9711-40da-a457-1207a342fe11' });
   expect(executions.at(-1)?.parameters).toMatchObject({ jms_action: 'rollback', jms_rollback_sha: plan.currentSha });
 });
+
+it('binds each traffic transition while pinning the original recovery anchor', () => {
+  const pointers = new Set<string>();
+  for (const [currentStepPercent, stepPercent] of [[100, 5], [5, 30], [30, 100]]) {
+    const wave = { ...plan, currentStepPercent, stepPercent, rollbackSha: plan.currentSha,
+      currentSha: stepPercent === 5 ? plan.currentSha : plan.attestation.gitSha };
+    const [artifact, pointer] = buildContainerReleaseBatch(wave).items;
+    expect(artifact).toEqual(batch.items[0]);
+    expect(pointer.payload).toMatchObject({ recoveryAnchor: plan.currentSha, currentStepPercent, stepPercent });
+    pointers.add(pointer.effectId);
+    expect(buildContainerReleaseBatch({ ...wave, currentStepPercent: 0 }).items[1].effectId).not.toBe(pointer.effectId);
+  }
+  expect(pointers.size).toBe(3);
+  for (const currentStepPercent of [undefined, 5, 30])
+    expect(() => buildContainerReleaseBatch({ ...plan, currentSha: plan.attestation.gitSha, currentStepPercent }))
+      .toThrow('UNCHANGED_VERSION');
+  for (const currentStepPercent of [-1, 1.5, 101])
+    expect(() => buildContainerReleaseBatch({ ...plan, currentStepPercent })).toThrow();
+  expect(() => buildContainerReleaseBatch({ ...plan, rollbackSha: '' })).toThrow();
+});

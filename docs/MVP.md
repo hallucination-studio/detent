@@ -13,6 +13,13 @@
 | **V3 · 高效分级治理（T0/T1 热通道 + T3-A 常设授权 + 类型 B 受限探索）** | ① 日常线上延迟诊断问答；② 正向达标的常规低风险生产变更自动灰度；③ 成本/性能围栏内自主多轮调优实验 | 双速运行时首响 SLO、T3-A 四重风险预算（频率/并发/未完成观察/累计影响）+ 正向准入 + $\Delta\text{Authority} > 0$ 自动撤权、类型 B 参数围栏硬阻断 | T0/T1 首响 ≤ 5s 不触发流水线；T3-A 零人工点击安全直达生产，注入权限扩张或依赖异常立即失效转人工；类型 B 越界参数被执行端硬拒绝 |
 | **V4 · 单一 GitLab Repo 多单元并行 UX 与受众隔离** | 单张 Issue 同时推进 4+ 并行交付单元（代码 MR + 数据修补 + 配置切换 + 索引变更），含跨权限成员协作 | 单写者总览 Note（不覆写用户正文、节流流式进度）、延迟展开讨论串与 4 类通知预算、短定位码三权批准（CE/EE 基线）、按权限域拆分多 Session 与 Issue 受众密级过滤 | 评论区零刷屏、原始正文零覆盖、高权限会话私有事实零泄露至低权限受众、短定位码绑定服务端完整摘要与基线、批准代码 MR 不自动触发生产副作用 |
 
+### 可恢复验收与渐进发布
+
+- `npm run e2e:contract` 与 `npm run test:contract` 共用 60 秒本地契约套件。[统一驱动](../scripts/e2e/main.ts) 的 `--mode contract` 另查两个控制面、P0、MySQL 持久性与 TLS、遗留测试库、已配置清算库的待对账项及三套探针。
+- `npm run e2e:fast` 在 300 秒预算内执行 `recovery`、`release`、`bounded-authority`、`parallel-units`。`npm run e2e:live` 追加 `open-delivery`。两者使用隔离测试库，真实注入故障、调用 JumpServer，并以经核验的人工身份创建、评论和关闭临时 Issue。双 Pod 接收五份签名回执，单场景 GitLab API 上限 30 次，含清理。
+- 用可重复的 `--scenario` 选择场景，`--resume` 仅跳过当前 HEAD 和模式已通过的场景。`--state` 和 `--report` 默认分别指向 `/tmp/detent-e2e-state.json` 和 `/tmp/detent-e2e-report.json`，脱敏后以 `0600` 原子写入 Git 工作树及 Downloads 外。
+- V2 默认在 dev 注入四项 SLO 故障，机械回滚后清除故障并复查基线。staging 按 `wave-5 → wave-30 → wave-100` 放量，`currentStepPercent` 与现场 SHA 共同约束切换，同版本流量严格递增。`rollbackSha` 固定首波前的版本。后两波各确认一次切换、复核一份历史制品回执，冻结期零发送。退出时回滚并复查原始版本、镜像、100% 流量和就绪状态。
+
 ### 开放交付基准
 
 `npm run bench:live` 运行 [scripts/run-live-open-delivery.ts](../scripts/run-live-open-delivery.ts)，默认依次执行 `#323` 与 `#324`。`DETENT_LIVE_ONLY` 仅接受 `323` 或 `324`。单跑 `324` 时复用指标标记为 `evaluated: false`、`NO_PRIOR_RUN`。

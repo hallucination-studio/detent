@@ -153,3 +153,87 @@ it('bounds both polling and the independent probe by the original expiry', async
     vi.useRealTimers();
   }
 });
+
+it('checks both SHA and live traffic before and after every switch', async () => {
+  for (const [currentStepPercent, stepPercent] of [[100, 5], [5, 30], [30, 100]]) {
+    const wave = { ...plan, currentSha: stepPercent === 5 ? currentSha : gitSha,
+      currentStepPercent, stepPercent, rollbackSha: currentSha };
+    const items = buildContainerReleaseBatch(wave).items;
+    const [published, change] = items;
+    let switched = false;
+    let traffic: number | undefined;
+    const transport = new HttpJumpServerTransport({ ...options,
+      targetDigests: new Map(items.map(i => [i.effectId, digest(i)])),
+      async fetch(input) {
+        if (String(input) === options.probeUrl) return Response.json({ ...observed,
+          git_sha: switched ? gitSha : wave.currentSha, [switched ? 'stepPercent' : 'step_percent']: traffic });
+        return Response.json((switched ? items : [published]).map(i => ({
+          id: randomUUID(), parameters: { jms_external_key: i.effectId }, status: 'success' })));
+      },
+    });
+    const query = () => new JumpServerAdapter(wave, transport, { windows: [] }).queryLiveReality(context(change));
+    expect((await query()).status).toBe('UNKNOWN');
+    traffic = stepPercent;
+    expect((await query()).status).toBe('UNKNOWN');
+    traffic = currentStepPercent;
+    expect((await query()).status).toBe('ABSENT');
+    switched = true;
+    expect((await query()).status).toBe('UNKNOWN');
+    traffic = stepPercent;
+    expect((await query()).status).toBe('APPLIED');
+    traffic = 101;
+    await expect(query()).rejects.toThrow();
+  }
+});
+
+it('forwards the original anchor on later waves even when the observed SHA is the target', async () => {
+  const wave = { ...plan, currentSha: gitSha, currentStepPercent: 5, stepPercent: 30, rollbackSha: currentSha };
+  const item = buildContainerReleaseBatch(wave).items[1];
+  const transport = new HttpJumpServerTransport({ ...options, async fetch(_, init) {
+    expect(JSON.parse(String(init?.body)).parameters).toMatchObject({
+      jms_action: 'wave-30', jms_git_sha: gitSha, jms_rollback_sha: currentSha,
+    });
+    return Response.json({ task_id: randomUUID() });
+  } });
+  await transport.execute({ externalKey: item.effectId, item, context: context(item), gitSha, imageDigest });
+});
+
+it('blocks stale wave submissions, ambiguous probes and conflicting rollback anchors before POST', async () => {
+  const wave = { ...plan, currentSha: gitSha, currentStepPercent: 5, stepPercent: 30, rollbackSha: currentSha };
+  const candidate = buildContainerReleaseBatch(wave);
+  const [published, change] = candidate.items;
+  const ctx = { ...context(change), authorizedTargetsDigest: fingerprints(candidate).authorizedTargetsDigest };
+  let posts = 0;
+  let step = 5;
+  const transport = new HttpJumpServerTransport({ ...options, rollbackSha: gitSha,
+    targetDigests: new Map(candidate.items.map(item => [item.effectId, digest(item)])),
+    async fetch(input, init) {
+      if (init?.method === 'POST') posts++;
+      if (String(input) === options.probeUrl) return Response.json({ ...observed, git_sha: gitSha,
+        step_percent: step, stepPercent: step === 10 ? 5 : step });
+      return Response.json([{ id: randomUUID(), parameters: { jms_external_key: published.effectId }, status: 'success' }]);
+    },
+  });
+  const adapter = new JumpServerAdapter(wave, transport, { windows: [] });
+  expect((await adapter.queryLiveReality(ctx)).status).toBe('ABSENT');
+  step = 15;
+  await expect(adapter.invoke(change, ctx)).rejects.toThrow('POINTER_CAS_REJECTED');
+  step = 10;
+  await expect(adapter.queryLiveReality(ctx)).rejects.toThrow('INVALID_PROBE_PAYLOAD');
+  step = 5;
+  await expect(adapter.invoke(change, ctx)).rejects.toThrow('ROLLBACK_ANCHOR_MISMATCH');
+  expect(posts).toBe(0);
+});
+
+it('does not count a published digest as the active image for a switch', async () => {
+  const transport = new HttpJumpServerTransport({ ...options,
+    expectedArtifacts: new Map([[pointer.effectId, imageDigest]]),
+    async fetch(input) {
+      if (String(input) === options.probeUrl) return Response.json({ ...observed, git_sha: gitSha, step_percent: 5,
+        published_digests: [imageDigest], image_digest: 'sha256:' + 'b'.repeat(64) });
+      return Response.json([{ id: randomUUID(), parameters: { jms_external_key: pointer.effectId }, status: 'success' }]);
+    },
+  });
+  const reality = await transport.readReality({ resourceScope, targetId: pointer.targetId, externalKey: pointer.effectId });
+  expect(reality).toMatchObject({ state: 'running', imageDigest: undefined });
+});

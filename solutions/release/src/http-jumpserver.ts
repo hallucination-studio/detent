@@ -43,6 +43,8 @@ const probeResponseSchema = z.object({
   errorRate: z.number().min(0).max(1).optional(),
   p99_ms: z.number().nonnegative().optional(),
   p99Ms: z.number().nonnegative().optional(),
+  step_percent: z.int().min(0).max(100).optional(),
+  stepPercent: z.int().min(0).max(100).optional(),
   git_sha: gitSha.optional(),
   gitSha: gitSha.optional(),
   sha: gitSha.optional(),
@@ -53,6 +55,7 @@ const probeResponseSchema = z.object({
 
 export interface LiveProbeSnapshot extends CanaryObservation {
   gitSha?: string;
+  stepPercent?: number;
   imageDigest?: string;
   publishedDigests?: readonly string[];
 }
@@ -77,12 +80,15 @@ export async function probeCanary(
   const parsed = probeResponseSchema.parse(await res.json());
   const errorRate = parsed.errorRate ?? parsed.error_rate;
   const p99Ms = parsed.p99Ms ?? parsed.p99_ms;
-  if (errorRate === undefined || p99Ms === undefined) throw Error('INVALID_PROBE_PAYLOAD');
+  if (errorRate === undefined || p99Ms === undefined ||
+      (parsed.stepPercent !== undefined && parsed.step_percent !== undefined && parsed.stepPercent !== parsed.step_percent))
+    throw Error('INVALID_PROBE_PAYLOAD');
   return {
     ready: parsed.ready,
     restarts: parsed.restarts,
     errorRate,
     p99Ms,
+    stepPercent: parsed.stepPercent ?? parsed.step_percent,
     gitSha: parsed.gitSha ?? parsed.git_sha ?? parsed.sha,
     imageDigest: parsed.imageDigest ?? parsed.image_digest,
     publishedDigests: parsed.published_digests,
@@ -213,8 +219,9 @@ export class HttpJumpServerTransport implements JumpServerTransport {
     const digestRef = imageDigest.parse(input.imageDigest);
     const step = input.item.family === 'pointer.switch' && 'stepPercent' in input.item.payload
       ? `wave-${input.item.payload.stepPercent}` : this.#action;
-    const rollback = this.#rollbackSha ??
-      (input.item.family === 'pointer.switch' ? input.item.payload.expectedCurrentVersion : sha);
+    const rollback = input.item.family === 'pointer.switch'
+      ? gitSha.parse(input.item.payload.recoveryAnchor) : this.#rollbackSha ?? sha;
+    if (this.#rollbackSha && this.#rollbackSha !== rollback) throw Error('ROLLBACK_ANCHOR_MISMATCH');
     const payload = {
       job: this.#jobId,
       parameters: {
@@ -311,61 +318,33 @@ export class HttpJumpServerTransport implements JumpServerTransport {
     const targetDigest = mapLookup(this.#targetDigests, input.externalKey);
     const expectedArtifact = mapLookup(this.#expectedArtifacts, input.externalKey);
     const artifactPresent = expectedArtifact !== undefined
-      ? (probe.imageDigest === expectedArtifact || probe.publishedDigests?.includes(expectedArtifact) === true)
+      ? (probe.imageDigest === expectedArtifact ||
+        (input.targetId.startsWith('artifact/') && probe.publishedDigests?.includes(expectedArtifact) === true))
       : probe.imageDigest !== undefined;
     const observedArtifact = artifactPresent ? (expectedArtifact ?? probe.imageDigest) : undefined;
 
-    if (!match) {
-      return {
-        externalKey: input.externalKey,
-        state: 'absent',
-        gitSha: probe.gitSha,
-        imageDigest: observedArtifact,
-      };
-    }
+    const observed = { externalKey: input.externalKey, gitSha: probe.gitSha, imageDigest: observedArtifact,
+      ...(probe.stepPercent === undefined ? {} : { stepPercent: probe.stepPercent }) };
+    if (!match) return { ...observed, state: 'absent' };
 
     const status = executionStatusValue(match);
-    if (status === 'pending' || status === 'running' || match.is_finished === false) {
-      return {
-        externalKey: input.externalKey,
-        state: 'running',
-        targetDigest,
-        gitSha: probe.gitSha,
-        imageDigest: observedArtifact,
-      };
-    }
+    if (status === 'pending' || status === 'running' || match.is_finished === false)
+      return { ...observed, state: 'running', targetDigest };
 
     if (status === 'success' || match.is_success === true) {
-      if (!probe.ready || !observedArtifact) {
-        return {
-          externalKey: input.externalKey,
-          state: 'running',
-          targetDigest,
-          gitSha: probe.gitSha,
-          imageDigest: observedArtifact,
-        };
-      }
+      if (!probe.ready || !observedArtifact) return { ...observed, state: 'running', targetDigest };
       return {
-        externalKey: input.externalKey,
-        state: 'succeeded',
-        targetDigest,
-        gitSha: probe.gitSha,
-        imageDigest: observedArtifact,
+        ...observed, state: 'succeeded', targetDigest,
         evidenceDigest: digest({
           externalKey: input.externalKey,
           executionId: match.id,
           gitSha: probe.gitSha,
+          stepPercent: probe.stepPercent,
           imageDigest: observedArtifact,
         }),
       };
     }
 
-    return {
-      externalKey: input.externalKey,
-      state: 'failed',
-      targetDigest,
-      gitSha: probe.gitSha,
-      imageDigest: observedArtifact,
-    };
+    return { ...observed, state: 'failed', targetDigest };
   }
 }

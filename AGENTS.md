@@ -26,6 +26,7 @@
 ## 运行与验收契约
 
 - 全量验收前运行 `npm run test:contract`，60 秒内验证 JumpServer 请求与回执、跨授权累计预算、GitLab 并发投影和热会话边界。可选 `-- --live` 仅对已配置的端点发起只读检查。
+- `npm run e2e:contract` 复用上述本地契约入口。[统一验收驱动](scripts/e2e/main.ts) 的 `npm run e2e:fast` 在 300 秒内验证恢复、真实灰度与回滚、受限授权和双 Pod 并行交付。`npm run e2e:live` 追加开放交付基准。两者均会操作实测目标和临时 Issue。每个场景最多 30 次 GitLab API 请求，人工操作校验 `DETENT_E2E_HUMAN_TOKEN` 身份。`--resume` 仅复用同一 HEAD 和模式下通过的场景，脱敏状态和报告原子写入 Git 工作树及 Downloads 外的 `0600` 文件。
 - `conversation` 按发言人、讨论串和受众绑定 `chat-*` 队列键。对话只能更新自己的状态与讨论串。审批、执行和回执归属独立的 `delivery`，可见交付单元优先决定标签。Issue 锁内正常发布只查找一次总览 Note。
 - `BOT_MODEL_COMPAT` 仅接受 `dashscope`。`hot-chat` 默认推理强度为 `low`，输出上限为 2048 token，默认轮次另给至多 20 秒初始化余量，始终受 `binding.exp` 限制。无活动子代理时首次等待默认最多 2.5 秒，重复等待立即报 `DSH_SPIN_ABORTED`。`read_task_context` 返回模式、已注册工具和可选的受众过滤只读 `task_facts`。
 - GitLab CE/EE 直接使用仓库 `.gitlab-ci.yml`，受保护作业证据设置 `artifacts.access: none`。`verify-default` 以 `npm ci --prefer-offline` 校验锁文件，安装后并行运行测试与静态检查及构建，按单调时钟分步计时并汇合两路退出码，`detent-ci` 的 npm 缓存卷只供非受保护 Runner 使用，与 `detent-protected` 物理分离。Vitest 默认使用 4 个 worker。
@@ -41,6 +42,7 @@
 - `EffectClearinghouse` 接收 `MysqlClient` 和至少 32 字节的显式签名密钥。资源域行锁保护预算与围栏，全局审计行锁保护连续序号与 SHA-256 滚动摘要。聚合回执复用已验签且两条链均未变化的检查点。`markMayHaveApplied` 提交结果不确定时禁止发送和中止，保留持久状态供独立核查。
 - `readExecutionFacts` 在一次只读事务中核验授权和两条审计链。网关按操作族划分最多 16 项的准备窗口，逐项查验现实、复核止血与授权、持久化发送边界及结算。异常仅回收尚未到达发送边界的同窗 `PREPARED` 项。
 - 授权回执按已应用单位计数，资源回执汇总全域。签名 `ChangeCoverage` 按冻结目标计数，跨授权确认必须同时匹配 `effectId`、`targetDigest` 和现场已生效证据。回执已结清且完整覆盖才投影完成。偏好变化、残余、摘要漂移和历史回滚均阻断。
+- `pointer.switch` 的可选 `currentStepPercent` 必须与资源契约一致。同版本仅允许从已知流量严格递增。[容器发布](solutions/release/src/batch.ts) 按起止流量绑定切换标识，`rollbackSha` 固定原始恢复锚点。`wave-5 → wave-30 → wave-100` 逐波复核现场 SHA、流量与制品，后续波次复用首次制品回执。
 - JumpServer 模板 `job` 与执行 `taskId` 分离。请求传递字符串 `jms_fencing_epoch` 和 `jms_protection_epoch`，按执行 ID 优先查证，回退列表最多 5 页、每页 50 项。轮询与探针共用绝对截止时间。
 - 运行时通过 `control` 连接池使用独立的 `runtime` 迁移。每轮 MCP 与 DSH 共用一次 `runExclusive`，退出清空临时目录。按单元、权限域、模式快照依次加锁，续租仅写 `runtime_domains`。轮末仅在摘要变化时校验租约与版本并写一次 `runtime_sessions`，保留原始项目目录名与主、子会话 Zstd 日志。
 - `liquid_artifacts` 仅追加，脚本与实证各限 512 KiB。按受众筛选先例时只读标识和最多 2048 字节的索引，授权文件仅在当前轮只读展开。
@@ -48,3 +50,4 @@
 - `hot-chat` 的令牌有效期为 120 秒，仅注册 `read_task_context`。`lab` 的令牌有效期为 1800 秒。仅 `lab` 启动 MCP 时必须提供 `verifier`、`gateway` 和 `clearinghouse`。单轮 MCP 通过 `listen.host`、`listen.port` 绑定地址，`listen.publicUrl` 指定 DSH 可达的端点。运行期限受令牌到期时间约束，余量充足时预留关闭时间。
 - `verify_effect` 仅接受 `candidate_file_path`、`batch` 二者之一。`reconcile_and_read_receipt` 对整个资源域对账，执行前返回资源视图，执行后以 `receiptScope: 'grant'` 和 `change_digest` 标定当前授权。异常仅投影审计白名单，以 `targetRef` 和 `attemptId` 关联，遵守 `referencePolicy: 'OPAQUE_AUDIT_ONLY'`。
 - 临时入口脚本与复现实证须脱敏归档。`archive_liquid_artifact` 要求本次授权回执已结清，未结清返回 `SETTLED_RECEIPT_REQUIRED`。[开放交付基准](scripts/run-live-open-delivery.ts) 由 `npm run bench:live` 启动，脚本调用观测仅用于诊断，宿主补存不计入代理归档。
+- `bench:live` 的 Linux rootless 代理可选启用，`DETENT_LAB_PROXY_URL` 和 `DETENT_LAB_TURNS_DIR` 必须成对设置。仅在当前用户独占的目录内原子发布 `0600` 单轮路由，认证字段只存摘要，轮末清理。代理转发保留 `BOT_MODEL_COMPAT=dashscope`。

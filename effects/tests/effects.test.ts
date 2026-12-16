@@ -5,7 +5,7 @@ import { IndependentVerifier, auditAgainstFrozenSpec, freezeBlindExpectation } f
 import { afterEach, expect, it, vi } from 'vitest';
 import { deriveExplorationGrant, detectAuthorityDelta, digest, EgressCapabilityProxy, enforceInfoFlow,
   evaluateExplorationStep, evaluateStandingAdmission, fingerprints, parseResourceOwnerContract,
-  ProtectedEffectGateway, ShrinkOnlyKillSwitch, validateExactApproval, validateFamily,
+  ProtectedEffectGateway, ShrinkOnlyKillSwitch, validateExactApproval, validateFamily, validatePointerSwitch,
   type BoundedExplorationGrant, type EffectEnvelope, type ExplorationStep, type ResourceOwnerContract,
   type StandingEvidence, type StandingGrantRule } from '../src/index.js';
 import { approval, approver, fixture, item, now, owner, population, resourceScope, subject } from './fixtures.js';
@@ -66,6 +66,19 @@ it.each(cases)('validates family %# and catches a privilege expansion', (valid, 
   for (const fields of invalid) expect(() => validateFamily(replace(fields), rules)).toThrow();
   expect(detectAuthorityDelta(replace(increase), rules).deltaAuthority).toBe(true);
   expect(detectAuthorityDelta({ ...valid, authorityChanges: ['register_trust'] }, rules).deltaAuthority).toBe(true);
+});
+
+it('requires matching traffic CAS and strict progress to reuse the current version', () => {
+  const check = (currentStepPercent: number | undefined, stepPercent: number, live: number | undefined) =>
+    validatePointerSwitch({ ...pointer.payload, targetVersion: '1', currentStepPercent, stepPercent },
+      { ...rules.families['pointer.switch']!, currentStepPercent: live, maxStepPercent: 100 });
+  check(5, 30, 5);
+  check(30, 100, 30);
+  for (const [current, next, live] of [[5, 30, 10], [30, 30, 30], [30, 10, 30],
+    [undefined, 30, undefined], [undefined, 30, 5], [5, 30, undefined]] as const)
+    expect(() => check(current, next, live)).toThrow('POINTER_CAS_REJECTED');
+  expect(() => validatePointerSwitch(pointer.payload, { ...rules.families['pointer.switch']!, currentStepPercent: 100 }))
+    .toThrow('POINTER_CAS_REJECTED');
 });
 
 it('checks hard row count, separate write and egress grants, and positive protected push permission', () => {

@@ -55,6 +55,7 @@ const labels: Record<Status, CoarseLabel> = {
 };
 const priority: Status[] = ['blocked', 'waiting_approval', 'deploying', 'working', 'done'];
 const placeholder = '[高密级单元 · 详情留在受限来源仓]';
+const placeholderRow = '| ' + placeholder + ' | — | — | — | — |';
 const keyOf = (ctx: IssueContext) => ctx.projectId + '/' + ctx.issueIid;
 function visible(unit: DeliveryUnitView, audience: Classification) {
   try {
@@ -77,6 +78,8 @@ interface Projection {
   noteLoaded?: boolean;
   latestBody?: string;
   unpublished: Set<string>;
+  externalHidden: number;
+  lastLocalHidden: number;
   timer?: NodeJS.Timeout;
 }
 type ProjectionClient = Pick<GitLabClient, 'resolveIssueAudience' | 'getBotOverviewNote' | 'upsertBotOverviewNote' | 'setCoarseStateLabel' |
@@ -104,6 +107,8 @@ const snapshot = z.object({
 });
 
 async function restore(view: Projection, body: string, ctx: IssueContext, client: ProjectionClient) {
+  const remoteHidden = body.split('\n').filter(line => line === placeholderRow).length;
+  view.externalHidden = Math.max(0, remoteHidden - view.lastLocalHidden);
   for (const match of body.matchAll(/<!-- detent:unit (.+) -->\n[^\n]*\n([\s\S]*?)\n<!-- detent:end -->/g)) {
     const { unit, thread, emitted, sequence } = snapshot.parse(JSON.parse(match[1]));
     const key = unit.unitId;
@@ -145,7 +150,7 @@ export class OverviewProjector {
         let view = this.#issues.get(key);
         if (!view || this.options.refreshBeforeWrite) {
           view ??= { units: new Map(), audit: new Map(), threads: new Map(), emitted: new Map(),
-            checkpoints: new Map(), unpublished: new Set(), lastWrite: -Infinity };
+            checkpoints: new Map(), unpublished: new Set(), externalHidden: 0, lastLocalHidden: 0, lastWrite: -Infinity };
           const existing = await this.client.getBotOverviewNote(ctx.projectId, ctx.issueIid);
           if (existing && existing.body !== view.latestBody) await restore(view, existing.body, ctx, this.client);
           view.noteId = existing?.id;
@@ -183,24 +188,28 @@ export class OverviewProjector {
     const state = priority.find(s => labelScope.some(u => u.status === s)) ?? 'working';
     const decisions: string[] = [], audit: string[] = [];
     const cell = (s: string) => escape(this.#clean(s));
-    const rows = units.map((u, index) => {
-      if (!u) return '| ' + placeholder + ' | — | — | — | — |';
-      const anchor = 'unit-' + (index + 1);
-      const name = cell(u.title);
-      const url = view.threads.get(u.unitId)?.url ?? this.#clean(u.discussionUrl ?? '');
-      const link = /^(?:#note_\d+|https:\/\/[^\s()<>[\]]+)$/.test(url) ? url : '#' + anchor;
-      if (u.status === 'waiting_approval') decisions.push('- [' + name + '](' + link + ')');
-      const thread = view.threads.get(u.unitId);
-      const cached = snapshot.parse({ unit: u, thread: thread && { noteId: Number(thread.url.slice(6)), url: thread.url },
-        emitted: [...view.emitted.get(u.unitId) ?? []], sequence: view.checkpoints.get(u.unitId) });
-      const data = JSON.stringify(cached, (_, value) => typeof value === 'string' ? this.#clean(value) : value)
-        .replaceAll('<', '\\u003c').replaceAll('>', '\\u003e').replaceAll('--', '\\u002d\\u002d');
-      audit.push('<!-- detent:unit ' + data + ' -->', '- ' + cell(u.unitId) + ' · ' + cell(u.updatedAt),
-        view.audit.get(u.unitId) ?? '', '<!-- detent:end -->', '');
-      const title = '<a id="' + anchor + '"></a>' + (url ? '[' + name + '](' + link + ')' : name);
-      return '| ' + [title, statusText[u.status], cell(u.impactSummary), cell(u.ownerLabel ?? '—'),
-        cell(u.progressStage ?? '—')].join(' | ') + ' |';
-    });
+    const localHidden = units.filter(u => u === null).length;
+    const rows = [
+      ...units.map((u, index) => {
+        if (!u) return placeholderRow;
+        const anchor = 'unit-' + (index + 1);
+        const name = cell(u.title);
+        const url = view.threads.get(u.unitId)?.url ?? this.#clean(u.discussionUrl ?? '');
+        const link = /^(?:#note_\d+|https:\/\/[^\s()<>[\]]+)$/.test(url) ? url : '#' + anchor;
+        if (u.status === 'waiting_approval') decisions.push('- [' + name + '](' + link + ')');
+        const thread = view.threads.get(u.unitId);
+        const cached = snapshot.parse({ unit: u, thread: thread && { noteId: Number(thread.url.slice(6)), url: thread.url },
+          emitted: [...view.emitted.get(u.unitId) ?? []], sequence: view.checkpoints.get(u.unitId) });
+        const data = JSON.stringify(cached, (_, value) => typeof value === 'string' ? this.#clean(value) : value)
+          .replaceAll('<', '\\u003c').replaceAll('>', '\\u003e').replaceAll('--', '\\u002d\\u002d');
+        audit.push('<!-- detent:unit ' + data + ' -->', '- ' + cell(u.unitId) + ' · ' + cell(u.updatedAt),
+          view.audit.get(u.unitId) ?? '', '<!-- detent:end -->', '');
+        const title = '<a id="' + anchor + '"></a>' + (url ? '[' + name + '](' + link + ')' : name);
+        return '| ' + [title, statusText[u.status], cell(u.impactSummary), cell(u.ownerLabel ?? '—'),
+          cell(u.progressStage ?? '—')].join(' | ') + ' |';
+      }),
+      ...Array.from({ length: view.externalHidden }, () => placeholderRow),
+    ];
     const done = visibleUnits.filter(u => u.status === 'done').length;
     const markdown = ['## 交付总览 · 可见单元完成 ' + done + '/' + visibleUnits.length, '',
       '| 交付单元 | 状态 | 影响 | 负责人 | 进度 |', '|---|---|---|---|---|', ...rows,
@@ -215,6 +224,7 @@ export class OverviewProjector {
       view.noteId = note?.id;
       view.latestBody = note?.body;
     }
+    view.lastLocalHidden = localHidden;
     view.unpublished.clear();
     view.lastWrite = Date.now();
     await this.client.setCoarseStateLabel(projectId, issueIid, labels[state]);

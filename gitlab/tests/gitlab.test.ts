@@ -214,6 +214,14 @@ it('serializes refreshes across projectors, retains pending progress and skips i
   expect(await second.updateUnit(ctx, unit('one'), { ...receipt, sequence: 4 })).toBe(false);
   expect(overview()).toContain('已结清');
   expect(overview()).toContain('完成 2/2');
+
+  await second.updateUnit(ctx, { ...unit('secret-restricted'), classification: 'restricted', status: 'done' });
+  await first.updateUnit(ctx, { ...unit('three'), status: 'done' });
+  await second.updateUnit(ctx, { ...unit('four'), status: 'done' });
+  expect(overview().split('[高密级单元 · 详情留在受限来源仓]').length).toBe(2);
+  expect(overview()).not.toContain('secret-restricted');
+  expect(overview()).toContain('交付 three');
+  expect(overview()).toContain('交付 four');
 });
 
 it('finds a bot note past the first page and rejects non-coarse labels', async () => {

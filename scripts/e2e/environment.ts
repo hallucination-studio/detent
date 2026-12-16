@@ -30,9 +30,11 @@ export function loadEnvironment(env?: NodeJS.ProcessEnv) {
     get gitlabReadToken() { return required.parse(e.GITLAB_READ_TOKEN ?? e.GITLAB_TOKEN); },
     get gitlabHumanToken() { return required.parse(e.DETENT_E2E_HUMAN_TOKEN); },
     get callbackSecret() { return required.parse(e.DETENT_CALLBACK_SECRET); },
-    get jumpserver() {
+    jumpserver(target: keyof Probes) {
+      const scoped = targets.some(t => e['JUMPSERVER_JOB_ID_' + t.toUpperCase()] !== undefined);
+      const jobId = scoped ? e['JUMPSERVER_JOB_ID_' + target.toUpperCase()] : e.JUMPSERVER_JOB_ID;
       return { baseUrl: endpoint.parse(e.JUMPSERVER_URL), accessKeyId: required.parse(e.JUMPSERVER_ACCESS_KEY_ID),
-        signingKey: required.parse(e.JUMPSERVER_SIGNING_KEY), jobId: z.uuid().parse(e.JUMPSERVER_JOB_ID),
+        signingKey: required.parse(e.JUMPSERVER_SIGNING_KEY), jobId: z.uuid().parse(jobId),
         // JumpServer's default organization ID uses zero version and variant bits.
         orgId: z.guid().optional().parse(e.JUMPSERVER_ORG_ID) };
     },

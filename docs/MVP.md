@@ -20,6 +20,8 @@
 - 用可重复的 `--scenario` 选择场景，`--resume` 仅跳过当前 HEAD 和模式已通过的场景。`--state` 和 `--report` 默认分别指向 `/tmp/detent-e2e-state.json` 和 `/tmp/detent-e2e-report.json`，脱敏后以 `0600` 原子写入 Git 工作树及 Downloads 外。
 - V2 默认在 dev 注入四项 SLO 故障，机械回滚后清除故障并复查基线。staging 按 `wave-5 → wave-30 → wave-100` 放量，`currentStepPercent` 与现场 SHA 共同约束切换，同版本流量严格递增。`rollbackSha` 固定首波前的版本。后两波各确认一次切换、复核一份历史制品回执，冻结期零发送。退出时回滚并复查原始版本、镜像、100% 流量和就绪状态。
 
+- JumpServer 按目标绑定模板时，配置 `JUMPSERVER_JOB_ID_DEV`、`JUMPSERVER_JOB_ID_STAGING` 和按需使用的 `JUMPSERVER_JOB_ID_PROD`。驱动在故障注入前验证所需模板，缺项即拒绝。只有各环境共用模板时才单独设置 `JUMPSERVER_JOB_ID`。`release` 报告分别以 `canaryMs`、`wavesMs` 记录故障恢复和渐进发布（含回滚）耗时。
+
 ### 开放交付基准
 
 `npm run bench:live` 运行 [scripts/run-live-open-delivery.ts](../scripts/run-live-open-delivery.ts)，默认依次执行 `#323` 与 `#324`。`DETENT_LIVE_ONLY` 仅接受 `323` 或 `324`。单跑 `324` 时复用指标标记为 `evaluated: false`、`NO_PRIOR_RUN`。

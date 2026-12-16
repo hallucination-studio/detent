@@ -13,7 +13,7 @@ import { release } from '../e2e/scenarios/release.js';
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
-const env = loadEnvironment({
+const settings = {
   GITLAB_URL: 'https://gitlab.test', GITLAB_READ_TOKEN: randomUUID(), DETENT_E2E_HUMAN_TOKEN: randomUUID(),
   DETENT_CALLBACK_SECRET: randomUUID(), JUMPSERVER_URL: 'https://jump.test', JUMPSERVER_ACCESS_KEY_ID: randomUUID(),
   JUMPSERVER_SIGNING_KEY: randomUUID(), JUMPSERVER_JOB_ID: randomUUID(), PROBE_TOKEN: randomUUID(),
@@ -21,10 +21,12 @@ const env = loadEnvironment({
   DETENT_E2E_DEV_PROBE_URL: 'https://probe.test/probe/orders/dev',
   DETENT_E2E_STAGING_PROBE_URL: 'https://probe.test/probe/orders/staging',
   DETENT_E2E_PROD_PROBE_URL: 'https://probe.test/probe/orders/prod',
-});
+};
+const env = loadEnvironment(settings);
 
 it('accepts loopback, internal DNS and the JumpServer default organization while rejecting embedded credentials', () => {
-  expect(env.jumpserver.orgId).toBe('00000000-0000-0000-0000-000000000002');
+  expect(env.jumpserver('dev').orgId).toBe('00000000-0000-0000-0000-000000000002');
+  expect(env.jumpserver('staging').jobId).toBe(settings.JUMPSERVER_JOB_ID);
   expect(env.controlAUrl).toBe('http://127.0.0.1:3000');
   expect(loadEnvironment({ DETENT_E2E_P0_URL: 'http://p0:3001/' }).p0Url).toBe('http://p0:3001');
   for (const url of ['https://user@example.test', 'https://example.test/?query=1', 'file:///tmp/no'])
@@ -190,7 +192,16 @@ it('sends five signed receipt projections to two pods, observes one overview and
   expect(observer.queryCount).toBe(6);
 });
 
+it('rejects partial scoped templates before touching targets, even with a shared job configured', async () => {
+  const request = vi.fn<typeof fetch>();
+  vi.stubGlobal('fetch', request);
+  await expect(release(loadEnvironment({ ...settings, JUMPSERVER_JOB_ID_DEV: randomUUID() }))).rejects.toThrow();
+  expect(request).not.toHaveBeenCalled();
+});
+
 it.each([false, true])('clears faults and restores staging through simulated HTTP (SLO breach=%s)', async breach => {
+  const dev = randomUUID(), stage = randomUUID();
+  const scoped = loadEnvironment({ ...settings, JUMPSERVER_JOB_ID_DEV: dev, JUMPSERVER_JOB_ID_STAGING: stage });
   const baseline = { git_sha: 'a'.repeat(40), image_digest: 'sha256:' + 'b'.repeat(64), step_percent: 100,
     ready: true, error_rate: 0, p99_ms: 15, restarts: 0 };
   const published: string[] = [], actions: string[] = [];
@@ -207,7 +218,8 @@ it.each([false, true])('clears faults and restores staging through simulated HTT
       return Response.json({ ...baseline, ...url.pathname.endsWith('/dev') ? fault : {} });
     }
     if (init?.method === 'POST') {
-      const { parameters } = JSON.parse(String(init.body));
+      const { job, parameters } = JSON.parse(String(init.body));
+      expect(job).toBe(parameters.jms_environment === 'dev' ? dev : stage);
       const id = randomUUID();
       const action = parameters.jms_action;
       actions.push(action);
@@ -224,10 +236,10 @@ it.each([false, true])('clears faults and restores staging through simulated HTT
     return Response.json(url.search ? jobs : jobs.find(j => url.pathname.endsWith(j.id + '/')));
   }) satisfies typeof fetch);
   if (breach) {
-    await expect(release(env)).rejects.toThrow('WAVE_PROBE_FAILED');
+    await expect(release(scoped)).rejects.toThrow('WAVE_PROBE_FAILED');
     expect(actions).toEqual(['rollback', 'wave-0', 'wave-5', 'rollback']);
   } else {
-    const result = await release(env);
+    const result = await release(scoped);
     expect(result).toMatchObject({ protectionEpoch: 1, restored: true, publishes: 1, freezeCalls: 0 });
     expect(result.waves.map(c => [c.confirmedHere, c.verifiedPrior])).toEqual([[2, 0], [1, 1], [1, 1]]);
     expect(actions).toEqual(['rollback', 'wave-0', 'wave-5', 'wave-30', 'wave-100', 'rollback']);

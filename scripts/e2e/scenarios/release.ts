@@ -19,7 +19,7 @@ function clean(probe: LiveProbeSnapshot): asserts probe is Baseline {
 }
 
 function target(env: Environment, environment: Environment['faultEnv']) {
-  return { ...env.jumpserver, service: 'orders', environment, probeUrl: env.probes[environment],
+  return { ...env.jumpserver(environment), service: 'orders', environment, probeUrl: env.probes[environment],
     probeAuth: env.probeToken, settleWaitMs: 30_000, pollIntervalMs: 1000, fetch: noRedirect };
 }
 
@@ -51,10 +51,10 @@ async function restored(env: Environment, name: Environment['faultEnv'], baselin
   check(false, 'ROLLBACK_TIMEOUT');
 }
 
-async function canaryFault(env: Environment, baseline: Baseline) {
+async function canaryFault(env: Environment, baseline: Baseline, config: ReturnType<typeof target>) {
   const name = env.faultEnv;
   const resourceScope = 'orders/' + name;
-  const transport = new HttpJumpServerTransport(target(env, name));
+  const transport = new HttpJumpServerTransport(config);
   const url = env.probes[name], auth = env.probeToken;
   const db = await createTestDatabase([{ domain: 'effects', dir: EFFECTS_MIGRATIONS_DIR }], { isolated: true });
   try {
@@ -115,12 +115,11 @@ function expected(plan: ReleasePlan): EffectBatch {
   ] };
 }
 
-async function waves(env: Environment, baseline: Baseline) {
+async function waves(env: Environment, baseline: Baseline, config: ReturnType<typeof target>) {
   const seed = [baseline.gitSha, baseline.imageDigest, baseline.publishedDigests?.toSorted()];
   const gitSha = env.targetSha ?? digest(['revision', seed]).slice(0, 40);
   const imageDigest = env.targetImageDigest ?? 'sha256:' + digest(['image', seed, gitSha]);
   check(gitSha !== baseline.gitSha && imageDigest !== baseline.imageDigest, 'UNCHANGED_TARGET');
-  const config = target(env, 'staging');
   const restore = new HttpJumpServerTransport(config);
   return withTestLedger(async (clearinghouse, killSwitch) => {
     const coverage = [];
@@ -178,13 +177,19 @@ async function waves(env: Environment, baseline: Baseline) {
 }
 
 export async function release(env: Environment) {
+  // Bind both templates before injecting a fault or submitting any rollback.
+  const canary = target(env, env.faultEnv);
+  const staging = target(env, 'staging');
   const before = await captureProbeBaselines(env.probes, env.probeToken);
   const fault = before[env.faultEnv];
   clean(fault);
   clean(before.staging);
   check(before.staging.stepPercent === 100, 'STAGING_NOT_AT_BASELINE');
-  const protectionEpoch = await canaryFault(env, fault);
-  const result = await waves(env, before.staging);
+  const start = performance.now();
+  const protectionEpoch = await canaryFault(env, fault, canary);
+  const switched = performance.now();
+  const result = await waves(env, before.staging, staging);
+  const wavesMs = Math.ceil(performance.now() - switched);
   assertProbeBaselinesRestored(before, await captureProbeBaselines(env.probes, env.probeToken));
-  return { protectionEpoch, ...result, restored: true };
+  return { protectionEpoch, ...result, restored: true, canaryMs: Math.ceil(switched - start), wavesMs };
 }

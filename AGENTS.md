@@ -44,6 +44,7 @@
 - 授权回执按已应用单位计数，资源回执汇总全域。签名 `ChangeCoverage` 按冻结目标计数，跨授权确认必须同时匹配 `effectId`、`targetDigest` 和现场已生效证据。回执已结清且完整覆盖才投影完成。偏好变化、残余、摘要漂移和历史回滚均阻断。
 - `pointer.switch` 的可选 `currentStepPercent` 必须与资源契约一致。同版本仅允许从已知流量严格递增。[容器发布](solutions/release/src/batch.ts) 按起止流量绑定切换标识，`rollbackSha` 固定原始恢复锚点。`wave-5 → wave-30 → wave-100` 逐波复核现场 SHA、流量与制品，后续波次复用首次制品回执。
 - JumpServer 模板 `job` 与执行 `taskId` 分离。请求传递字符串 `jms_fencing_epoch` 和 `jms_protection_epoch`，按执行 ID 优先查证，回退列表最多 5 页、每页 50 项。轮询与探针共用绝对截止时间。
+- 发布验收在注入故障前绑定故障环境与 staging 的 JumpServer 模板。设置任一 `JUMPSERVER_JOB_ID_{DEV,STAGING,PROD}` 时按环境取值，缺项拒绝执行。仅共用模板时设置 `JUMPSERVER_JOB_ID`。报告分别记录 `canaryMs` 和 `wavesMs`。
 - 运行时通过 `control` 连接池使用独立的 `runtime` 迁移。每轮 MCP 与 DSH 共用一次 `runExclusive`，退出清空临时目录。按单元、权限域、模式快照依次加锁，续租仅写 `runtime_domains`。轮末仅在摘要变化时校验租约与版本并写一次 `runtime_sessions`，保留原始项目目录名与主、子会话 Zstd 日志。
 - `liquid_artifacts` 仅追加，脚本与实证各限 512 KiB。按受众筛选先例时只读标识和最多 2048 字节的索引，授权文件仅在当前轮只读展开。
 - 原版 DSH `0.2.3-alpha.4` 的两套配置均禁用桌面提示插件 `deliverable-file-references` 和 `file-reference-local`，保留时间上下文、待办和原生子代理。工程池 `lab-bash` 仅前台执行（`enableRunInBackground: false`），默认 30 秒，显式 `timeoutMs` 上限 600 秒。

@@ -139,7 +139,19 @@ export function inspectSource(file: string, source: string) {
   return [...new Set(failures)];
 }
 
-function inspectCi(source: string) {
+function scriptText(script: unknown): string {
+  if (Array.isArray(script)) return script.map(scriptText).join('\n');
+  return typeof script === 'string' ? script : '';
+}
+
+function invokesRunnerScript(script: string, file: string) {
+  return script.split(/\r?\n/).some(line => {
+    const [command, target] = line.trim().split(/\s+/, 2);
+    return command === 'node' && target === '/opt/detent-runner/dist/scripts/' + file;
+  });
+}
+
+export function inspectCi(source: string, options?: { hubMode?: boolean }): string[] {
   const file = '.gitlab-ci.yml';
   const failures: string[] = [];
   try {
@@ -157,16 +169,46 @@ function inspectCi(source: string) {
           (regex[key] && input.regex !== regex[key]) || (key === 'service' && 'options' in input))
         failures.push(file + ' invalid input ' + key);
     }
-    for (const job of ['independent-verify','protected-execute','scheduled-reconcile','scheduled-evolution-audit','protected-evolution-gate'])
-      if (!ci?.[job]?.id_tokens?.DETENT_OIDC_TOKEN?.aud) failures.push(file + ' missing id_tokens in ' + job);
+    for (const job of ['independent-verify','protected-execute','scheduled-reconcile','scheduled-evolution-audit','protected-evolution-gate']) {
+      const config = ci?.[job];
+      if (!config?.id_tokens?.DETENT_OIDC_TOKEN?.aud) failures.push(file + ' missing id_tokens in ' + job);
+      if (!options?.hubMode) continue;
+      const parent = [config?.extends].flat().includes('.protected') ? ci['.protected'] : undefined;
+      const { tags = parent?.tags, artifacts = {} } = config ?? {};
+      if (!artifacts || typeof artifacts !== 'object' || Array.isArray(artifacts) ||
+          { ...parent?.artifacts, ...artifacts }.access !== 'none')
+        failures.push(file + ' invalid artifacts.access in ' + job);
+      if (!Array.isArray(tags) || !tags.includes('detent-protected')) failures.push(file + ' invalid tags in ' + job);
+      const script = scriptText(config?.script);
+      if (!invokesRunnerScript(script, 'run-protected-job.js') || script.includes('scripts/run-protected-job.ts'))
+        failures.push(file + ' invalid script in ' + job);
+    }
     for (const [job, group] of [['protected-execute', 'effect-$[[ inputs.resource_scope ]]'],
       ['protected-evolution-gate', 'evolution-mr-$[[ inputs.mr_iid ]]']])
       if (ci?.[job]?.resource_group !== group) failures.push(file + ' invalid resource_group in ' + job);
+    if (options?.hubMode) {
+      const verify = ci?.['verify-hub'];
+      if (!verify) failures.push(file + ' missing verify-hub');
+      else {
+        const sources = new Set(['verify-hub']);
+        for (const name of sources)
+          for (const parent of [ci[name]?.extends].flat())
+            if (typeof parent === 'string') sources.add(parent);
+        const jobs = [...sources, 'default'].map(name => ci[name]);
+        if (jobs.some(job => job?.id_tokens !== undefined))
+          failures.push(file + ' forbidden id_tokens in verify-hub');
+        const script = scriptText(verify.script);
+        const commands = scriptText([script, ...jobs.map(job => [job?.before_script, job?.after_script])]);
+        if (!invokesRunnerScript(script, 'verify-hub-repo.js') ||
+            /\b(?:npm\s+(?:ci|t|(?:run(?:-script)?\s+)?(?:test|check|e2e))|vitest|node\s+--test)\b/.test(commands))
+          failures.push(file + ' invalid script in verify-hub');
+      }
+    }
   } catch { failures.push(file + ' invalid YAML'); }
   return failures;
 }
 
-const standingRule = z.strictObject({
+export const standingRule = z.strictObject({
   ruleId: z.string().trim().min(1), resourceScope: z.string().min(1), tier: z.literal('T3-A'),
   issuedAt: z.iso.datetime(), expiresAt: z.iso.datetime(), revoked: z.boolean(),
   ttlMinutes: z.int().min(5).max(15), maxPerHour: z.int().positive(), maxPerDay: z.int().positive(),
@@ -182,50 +224,61 @@ const standingRule = z.strictObject({
   return duration > 0 && duration <= 30 * 86_400_000;
 });
 
-function inspectGovernance(root: string) {
+export function readRegularFile(root: string, path: string) {
+  const full = join(root, path);
+  if (!lstatSync(full).isFile()) throw Error('REGULAR_FILE_REQUIRED');
+  return readFileSync(full);
+}
+
+export function inspectTrustContracts(root: string): string[] {
   const failures: string[] = [];
-  function read(path: string) {
-    const full = join(root, path);
-    if (!lstatSync(full).isFile()) throw Error('REGULAR_FILE_REQUIRED');
-    return readFileSync(full);
-  }
   const owners = new Map<string, string>();
   const contracts = globSync('trust/resource-owners/*.{yml,yaml}', { cwd: root });
   if (!contracts.length) failures.push('trust/resource-owners missing contracts');
   for (const path of contracts) {
     try {
-      const contract = parseResourceOwnerContract(read(path).toString('utf8'));
+      const contract = parseResourceOwnerContract(readRegularFile(root, path).toString('utf8'));
       if (owners.has(contract.resourceScope)) failures.push(path + ' duplicate resource scope');
       owners.set(contract.resourceScope, contract.riskTier);
     } catch { failures.push(path + ' invalid resource owner contract'); }
   }
   const grants = 'trust/authorization/standing-grants.yml';
   try {
-    const data = parse(read(grants).toString('utf8'), { maxAliasCount: 0 });
+    const data = parse(readRegularFile(root, grants).toString('utf8'), { maxAliasCount: 0 });
     const { standingGrants } = z.strictObject({ standingGrants: z.array(standingRule) }).parse(data);
     if (new Set(standingGrants.map(g => g.ruleId)).size !== standingGrants.length ||
         standingGrants.some(g => owners.get(g.resourceScope) !== 'T3-A'))
       failures.push(grants + ' duplicate rule or ineligible scope');
   } catch { failures.push(grants + ' invalid standing grant'); }
+  return failures;
+}
 
+export function inspectEvolution(root: string, options?: { optional?: boolean }) {
+  const failures: string[] = [];
   const files: Record<string, Buffer> = {};
   const candidates = globSync(['skills/**/*.md', 'solutions/*/manifest.json',
     'knowledge/**/*.{yml,yaml}', 'evaluations/**/*.{json,ts,md}'], { cwd: root });
   for (const path of candidates) {
-    try { files[path] = read(path); }
+    try { files[path] = readRegularFile(root, path); }
     catch { failures.push(path + ' regular file required'); }
   }
-  const result = evaluateEvolutionMr({ changedFiles: Object.keys(files), fileContents: files,
-    nowIso: new Date().toISOString() });
-  for (const { path, reason } of result.failures) failures.push(path + ' ' + reason);
+  if (candidates.length || !options?.optional) {
+    const result = evaluateEvolutionMr({ changedFiles: Object.keys(files), fileContents: files,
+      nowIso: new Date().toISOString() });
+    for (const { path, reason } of result.failures) failures.push(path + ' ' + reason);
+  }
   for (const path of globSync('solutions/*/src', { cwd: root })) {
     const manifest = join(path, '..', 'manifest.json');
     if (!files[manifest]) failures.push(manifest + ' missing');
   }
+  return failures;
+}
 
+function inspectGovernance(root: string) {
+  const failures = [...inspectTrustContracts(root), ...inspectEvolution(root)];
   const review = '.opencodereview/rule.json';
   try {
-    const bytes = read(review);
+    const bytes = readRegularFile(root, review);
     if (bytes.length > 24 * 1024) failures.push(review + ' exceeds 24 KiB');
     const data = JSON.parse(bytes.toString('utf8'));
     if (/\b(?:bot|constitution|policy|sop)\//i.test(JSON.stringify(data))) failures.push(review + ' retired path');

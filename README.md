@@ -2,6 +2,14 @@
 
 Detent turns work in a single GitLab repository into independently verified changes. An Issue can carry several delivery units, one overview note and focused discussions. GitLab pipelines, Runners, schedules and resource groups handle execution and concurrency. Merging code, starting a job and authorizing a real effect are separate decisions.
 
+## Engine and Collaborative Hub repositories
+
+This **Detent Engine Repo** contains the platform source, tests and OCI image builds. A standalone **Collaborative Hub Repo** hosts Issues, MRs, `trust/` contracts and optional `skills/`, `knowledge/`, `solutions/` and `evaluations/` with zero engine source. Application code stays in its own repositories.
+
+Copy [the Hub CI template](templates/hub/.gitlab-ci.yml) to the Hub root as `.gitlab-ci.yml`. Set `DETENT_PROTECTED_RUNNER_IMAGE` to a pinned digest of the [protected Runner image](docker/protected-runner.Dockerfile). Cover `/trust/` and `/.gitlab-ci.yml` in `.gitlab/CODEOWNERS`, provide at least one resource owner contract and initialize `trust/authorization/standing-grants.yml` with `standingGrants: []` if needed.
+
+From the engine checkout, run [`node scripts/verify-hub-repo.ts <hub-dir>`](scripts/verify-hub-repo.ts). Hub CI runs the compiled verifier on MRs and default-branch pushes. Protected jobs verify the frozen files under `/opt/detent-runner` and never install dependencies from the Hub.
+
 ## Six packages
 
 | Package | Responsibility |
@@ -33,7 +41,7 @@ The benchmark runs both scenarios by default. Set `DETENT_LIVE_ONLY` to `323` or
 
 ## Control plane
 
-GitLab CE and EE use the repository's [CI configuration](.gitlab-ci.yml) directly. Protected jobs set `artifacts.access: none`. On the unprotected `detent-ci` Runner, mount a dedicated npm cache at `/var/cache/detent-ci-npm` and set `NPM_CONFIG_CACHE` there. Keep it separate from every protected cache. `verify-default` uses `npm ci --prefer-offline`, four Vitest workers by default and monotonic timings for each install, check and build step.
+GitLab CE and EE use the [engine CI configuration](.gitlab-ci.yml) for this repository. Protected jobs in both repositories set `artifacts.access: none`. On the unprotected `detent-ci` Runner, mount a dedicated npm cache at `/var/cache/detent-ci-npm` and set `NPM_CONFIG_CACHE` there. Keep it separate from every protected cache. `verify-default` uses `npm ci --prefer-offline`, four Vitest workers by default and monotonic timings for each install, check and build step.
 
 The CLI writes single-line JSON diagnostics to stderr for delivery errors, turns, sessions and DSH phases. Set `DETENT_TELEMETRY=1` to include runtime metrics without an `onTiming` callback, including MCP calls. Durations use a monotonic clock in milliseconds. Records contain UTC timestamps and allowlisted codes, with `INTERNAL_ERROR` for unknown failures. Keep prompts, reasoning, arguments, raw errors and credentials out of these records.
 

@@ -95,35 +95,35 @@ flowchart TB
 
 ---
 
-## 三、中心 GitLab Repo 拓扑与职责切分
+## 三、引擎仓、协作中心仓与业务应用仓
 
-所有业务源码保持在各自既有业务仓库，中心交付协作仓承载六个正交职责域：
+“单一 GitLab Repo”指团队的交付协作中心。平台开发、协作治理和业务代码分别归属三类仓库。
+
+| 仓库 | 职责 |
+| --- | --- |
+| **Detent Engine Repo（本仓库）** | 维护 `gitlab/`、`runtime/`、`verification/`、`effects/`、`clearinghouse/`、`storage/`、DSH 配置、引擎测试与构建脚本。通过 [Dockerfile](../docker/) 构建控制面、隔离工程池和受保护 Runner 的 OCI 镜像。仓内治理与演化样例供开发和契约测试使用。 |
+| **Collaborative Hub Repo（协作中心仓）** | 团队在这里通过 Issue、讨论串和 MR 协作，维护治理契约与演化成果。GitLab 使用[轻量 CI 模板](../templates/hub/.gitlab-ci.yml)调度镜像内的校验器和受保护作业。仓内零引擎源码。 |
+| **Business Application Repos（业务应用仓）** | 各自维护业务源码、测试、构建和应用 MR。Hub 的交付单元通过 MR、提交 SHA 和制品摘要关联业务变更。 |
+
+独立 Hub 的目录布局如下。每个资源域由唯一的所有者契约定义，常设授权列表可为空，四类演化目录按需建立。
 
 ```text
-detent/
-├── AGENTS.md                   # 开发与审查红线（反剧本）
-├── design.md                   # 第一性架构准则
-├── .gitlab-ci.yml              # 根调度入口：独立验证、受保护执行、周期对账与资产退化体检
-├── trust/                      # 受保护默认分支（仅资源所有者/维护者维护，唯一高权治理面）
-│   ├── resource-owners/        # 各资源域契约（对象、约束、不变量、密级、止血预案）
-│   ├── authorization/          # T3-A 常设滚动授权预算、审批角色、ΔAuthority 红线
-│   ├── verification/           # 受保护独立验证器与隐藏历史事故回归集（Holdout）
-│   └── execution/              # 七类操作族受保护适配与 OIDC 身份映射
-├── storage/                    # MySQL 8 通用基础设施（分角色连接、严格 UTC 会话、事务、编解码与分域迁移）
-├── clearinghouse/              # 极简被动式 ACID 副作用清算账本（零定时器、零业务词）
-├── effects/                    # 七类物理副作用原语契约、资源契约加载、出站能力代理与独立 P0 服务
-├── verification/               # 多维孪生差分引擎、七重去相关预言机与三栏确认卡渲染
-├── runtime/                    # 极薄入口、双速运行时、物理隔离 DSH 计算池、通用 MCP 与液态索引
-├── gitlab/                     # 身份/受众过滤、单写者总览投影、延迟讨论串、三权批准与 CI 调度
-├── docker/
-│   ├── detent.Dockerfile       # 控制面、独立 P0 服务与迁移作业共用的运行镜像
-│   └── dsh-lab.Dockerfile      # Linux rootless 隔离工程池的原版 DSH 镜像
-├── knowledge/                  # 经人类确认的业务潜规则约束与 Lesson 索引
-├── solutions/                  # 凝胶/晶态可复用方案（合入默认零生产权；成熟度 ⊥ 权限）
-│   └── release/                # 容器渐进发布晶态特化方案（原镜像 CD 能力插件化沉淀）
-├── evaluations/                # 独立反例、脱敏夹具、不变量断言与事故回归用例
-└── skills/                     # 领域认知约束契约（反剧本，只读热发现）
+hub/
+├── README.md                           # 团队协作说明
+├── .gitlab-ci.yml                      # Hub 校验与五类受保护作业
+├── .gitlab/
+│   ├── CODEOWNERS                      # 覆盖 /trust/ 与 /.gitlab-ci.yml
+│   └── issue_templates/                # 交付意图与验收条件
+├── trust/
+│   ├── resource-owners/                # 资源域、不变量、密级与恢复契约
+│   └── authorization/standing-grants.yml  # 仅 T3-A 资源域可配置常设授权
+├── knowledge/                          # 经确认的约束与经验
+├── skills/                             # 只读发现的领域知识
+├── solutions/                          # 凝胶与晶态方案，合入不授予生产权
+└── evaluations/                        # 独立反例、脱敏夹具与回归断言
 ```
+
+[Hub 校验器](../scripts/verify-hub-repo.ts)检查 CI、CODEOWNERS、治理契约与已有演化成果。受保护作业从引擎仓构建的[不可变镜像](../docker/protected-runner.Dockerfile)启动。GitLab 与引擎各组件的职责边界如下。
 
 | 职责域 | 核心负责 | 绝对不负责 |
 | --- | --- | --- |

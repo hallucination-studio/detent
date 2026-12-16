@@ -1,0 +1,100 @@
+spec:
+  inputs:
+    purpose: {type: string, default: "default"}
+    issue_ref: {type: string, default: ""}
+    unit_id: {type: string, default: ""}
+    resource_scope: {type: string, default: "", regex: '^(|[a-z][a-z0-9_/-]{0,126})$'}
+    change_digest: {type: string, default: "", regex: '^(|[a-f0-9]{64})$'}
+    grant_id: {type: string, default: ""}
+    mr_iid: {type: number, default: 0}
+    service: {type: string, default: "", regex: '^(|[a-z][a-z0-9_-]{0,62})$'}
+    target_env: {type: string, default: "", regex: '^(|[a-z][a-z0-9_-]{0,62})$'}
+---
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "schedule")'
+
+stages: [verify, execute, reconcile, audit]
+
+variables:
+  DETENT_PROTECTED_RUNNER_IMAGE: "detent-protected-runner:latest"
+  DETENT_PURPOSE: '$[[ inputs.purpose ]]'
+  DETENT_ISSUE_REF: '$[[ inputs.issue_ref ]]'
+  DETENT_UNIT_ID: '$[[ inputs.unit_id ]]'
+  DETENT_RESOURCE_SCOPE: '$[[ inputs.resource_scope ]]'
+  DETENT_CHANGE_DIGEST: '$[[ inputs.change_digest ]]'
+  DETENT_GRANT_ID: '$[[ inputs.grant_id ]]'
+  DETENT_SERVICE: '$[[ inputs.service ]]'
+  DETENT_TARGET_ENV: '$[[ inputs.target_env ]]'
+
+verify-hub:
+  image: $DETENT_PROTECTED_RUNNER_IMAGE
+  stage: verify
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  script: [node /opt/detent-runner/dist/scripts/verify-hub-repo.js]
+
+.protected:
+  tags: [detent-protected]
+  image: $DETENT_PROTECTED_RUNNER_IMAGE
+  variables:
+    DETENT_PROTECTED_IMMUTABLE: "1"
+  dependencies: []
+  artifacts:
+    access: none
+    paths: [detent-evidence.json]
+
+independent-verify:
+  extends: .protected
+  stage: verify
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "verify"'
+  id_tokens:
+    DETENT_OIDC_TOKEN: {aud: "detent:verify"}
+  script: [node /opt/detent-runner/dist/scripts/run-protected-job.js verify]
+
+protected-execute:
+  extends: .protected
+  stage: execute
+  environment: detent-protected
+  resource_group: 'effect-$[[ inputs.resource_scope ]]'
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "execute" && $DETENT_RESOURCE_SCOPE != ""'
+  id_tokens:
+    DETENT_OIDC_TOKEN: {aud: "detent:execute"}
+  script:
+    - node /opt/detent-runner/dist/scripts/run-protected-job.js execute '$[[ inputs.resource_scope ]]'
+
+scheduled-reconcile:
+  extends: .protected
+  stage: reconcile
+  resource_group: detent-reconcile
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule" || ($CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "reconcile")'
+  id_tokens:
+    DETENT_OIDC_TOKEN: {aud: "detent:reconcile"}
+  script: [node /opt/detent-runner/dist/scripts/run-protected-job.js reconcile]
+
+scheduled-evolution-audit:
+  extends: .protected
+  stage: audit
+  needs: []
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "schedule"'
+  id_tokens:
+    DETENT_OIDC_TOKEN: {aud: "detent:audit"}
+  script: [node /opt/detent-runner/dist/scripts/run-protected-job.js audit]
+
+protected-evolution-gate:
+  extends: .protected
+  stage: verify
+  resource_group: 'evolution-mr-$[[ inputs.mr_iid ]]'
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "evolution_gate"'
+  id_tokens:
+    DETENT_OIDC_TOKEN: {aud: "detent:evolution_gate"}
+  script:
+    - node /opt/detent-runner/dist/scripts/run-protected-job.js evolution_gate '$[[ inputs.mr_iid ]]'

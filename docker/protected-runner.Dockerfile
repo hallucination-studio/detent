@@ -25,6 +25,6 @@ FROM ${NODE_BASE_IMAGE}
 WORKDIR /opt/detent-runner
 COPY --from=prod-deps /opt/detent-runner/node_modules/ node_modules/
 COPY --from=builder /opt/detent-runner/dist/ dist/
-COPY --from=builder /opt/detent-runner/manifest.json /opt/detent-runner/package.json ./
-RUN chmod a+rX,a-w /opt/detent-runner dist node_modules
+COPY --from=builder /opt/detent-runner/manifest.json /opt/detent-runner/package.json /opt/detent-runner/package-lock.json ./
+RUN chmod a+rX,a-w /opt/detent-runner dist node_modules manifest.json package.json package-lock.json
 ENV NODE_ENV=production

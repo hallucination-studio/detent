@@ -64,6 +64,27 @@ export function verifyRunnerImage(repoDir: string, runnerDir = '/opt/detent-runn
   }
 }
 
+export function verifyImmutableRunnerImage(runnerDir = '/opt/detent-runner'): true {
+  const path = join(runnerDir, 'manifest.json');
+  try {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) throw Error('IMMUTABLE_RUNNER_REQUIRED');
+    if (!stat.isFile()) throw Error();
+    const manifest = JSON.parse(readFileSync(path, 'utf8'));
+    const dist = join(runnerDir, 'dist');
+    const compiled = files(dist, '', false);
+    if (manifest.node !== process.versions.node || manifest.abi !== process.versions.modules ||
+        manifest.packageJsonSha256 !== fileHash(join(runnerDir, 'package.json')) ||
+        manifest.packageLockSha256 !== fileHash(join(runnerDir, 'package-lock.json')) ||
+        !compiled.includes('gitlab/src/dispatcher.js') || manifest.distSha256 !== treeHash(dist, compiled))
+      throw Error();
+    return true;
+  } catch (error) {
+    if (error instanceof Error && error.message === 'IMMUTABLE_RUNNER_REQUIRED') throw error;
+    throw Error('RUNNER_IMAGE_DIGEST_MISMATCH');
+  }
+}
+
 if (import.meta.main) {
   const root = process.cwd();
   writeFileSync(join(root, 'manifest.json'), JSON.stringify(runnerManifest(root, root)) + '\n', { flag: 'wx' });

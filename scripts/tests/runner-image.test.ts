@@ -2,8 +2,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, beforeEach, expect, it } from 'vitest';
-import { computeRepoFingerprint, runnerManifest, verifyRunnerImage } from '../runner-image-manifest.js';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { computeRepoFingerprint, runnerManifest, verifyImmutableRunnerImage, verifyRunnerImage } from '../runner-image-manifest.js';
+import { resolveProtectedJobLaunch } from '../run-protected-job.js';
 
 let root: string;
 beforeEach(() => {
@@ -35,4 +36,79 @@ it('refuses an absent immutable image before invoking the portable installer', (
   });
   expect(status).toBe(1);
   expect(stderr.trim()).toBe('IMMUTABLE_RUNNER_REQUIRED');
+});
+
+it('verifies a frozen runner from an empty Hub without engine sources in either directory', () => {
+  const cwd = join(root, 'hub');
+  mkdirSync(cwd);
+  for (const dir of ['clearinghouse', 'effects', 'gitlab', 'runtime', 'verification', 'solutions', 'storage', 'scripts'])
+    rmSync(join(root, dir), { recursive: true });
+  const module = new URL('../runner-image-manifest.ts', import.meta.url);
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e',
+    'import { verifyImmutableRunnerImage } from ' + JSON.stringify(module.href) +
+    '; console.log(verifyImmutableRunnerImage(process.argv[1]))', root], { cwd, encoding: 'utf8' });
+  expect(result.stderr).toBe('');
+  expect(result.status).toBe(0);
+  expect(result.stdout.trim()).toBe('true');
+});
+
+it('requires a manifest for immutable verification', () => {
+  rmSync(join(root, 'manifest.json'));
+  expect(() => verifyImmutableRunnerImage(root)).toThrow('IMMUTABLE_RUNNER_REQUIRED');
+});
+
+it.each(['package.json', 'package-lock.json', 'dist/gitlab/src/dispatcher.js', 'manifest.json'])(
+  'rejects immutable runner drift in %s', path => {
+    writeFileSync(join(root, path), 'changed');
+    expect(() => verifyImmutableRunnerImage(root)).toThrow('RUNNER_IMAGE_DIGEST_MISMATCH');
+  });
+
+it.each(['node', 'abi', 'packageJsonSha256', 'packageLockSha256', 'distSha256'])(
+  'rejects valid JSON with a mismatched %s', field => {
+    writeFileSync(join(root, 'manifest.json'), JSON.stringify({ ...runnerManifest(root, root), [field]: 'changed' }));
+    expect(() => verifyImmutableRunnerImage(root)).toThrow('RUNNER_IMAGE_DIGEST_MISMATCH');
+  });
+
+it('rejects a non-regular manifest', () => {
+  rmSync(join(root, 'manifest.json'));
+  mkdirSync(join(root, 'manifest.json'));
+  expect(() => verifyImmutableRunnerImage(root)).toThrow('RUNNER_IMAGE_DIGEST_MISMATCH');
+});
+
+function frozenLaunch() {
+  const modules = join(root, 'node_modules');
+  return {
+    argv: [join(root, 'dist/gitlab/src/dispatcher.js')],
+    env: { DETENT_RUNNER_DIST: join(root, 'dist'), DETENT_RUNNER_NODE_MODULES: modules, NODE_PATH: modules },
+  };
+}
+
+afterEach(() => vi.unstubAllEnvs());
+
+it.each(['explicit', 'compiled'])('uses only the immutable runner for the %s Hub entry', entry => {
+  vi.stubEnv('DETENT_PROTECTED_IMMUTABLE', undefined);
+  const cwd = join(root, 'hub');
+  mkdirSync(cwd);
+  const options = { cwd, runnerDir: root, ...(entry === 'explicit'
+    ? { mode: 'hub', scriptPath: join(root, 'scripts/run-protected-job.ts') }
+    : { scriptPath: join(root, 'dist/scripts/run-protected-job.js') }) };
+  expect(resolveProtectedJobLaunch(options)).toEqual(frozenLaunch());
+  writeFileSync(join(root, 'package-lock.json'), 'changed');
+  expect(() => resolveProtectedJobLaunch(options)).toThrow('RUNNER_IMAGE_DIGEST_MISMATCH');
+  rmSync(join(root, 'manifest.json'));
+  expect(() => resolveProtectedJobLaunch(options)).toThrow('IMMUTABLE_RUNNER_REQUIRED');
+});
+
+it('checks engine source drift and only permits portable launch for a missing, optional image', () => {
+  const options = { cwd: root, runnerDir: root, scriptPath: join(root, 'scripts/run-protected-job.ts') };
+  expect(resolveProtectedJobLaunch(options)).toEqual(frozenLaunch());
+  writeFileSync(join(root, 'gitlab/src/dispatcher.ts'), 'changed');
+  expect(() => resolveProtectedJobLaunch(options)).toThrow('RUNNER_IMAGE_DIGEST_MISMATCH');
+  rmSync(join(root, 'manifest.json'));
+  vi.stubEnv('DETENT_PROTECTED_IMMUTABLE', undefined);
+  expect(resolveProtectedJobLaunch(options)).toEqual({ portable: true });
+  expect(resolveProtectedJobLaunch({ ...options, scriptPath: join(root, 'dist-other/job.js') }))
+    .toEqual({ portable: true });
+  vi.stubEnv('DETENT_PROTECTED_IMMUTABLE', '1');
+  expect(() => resolveProtectedJobLaunch(options)).toThrow('IMMUTABLE_RUNNER_REQUIRED');
 });

@@ -1,6 +1,6 @@
 # 01 · 单一 GitLab Repo 所见即所得工作面与调度中心
 
-本模块定义 `gitlab/` 与团队成员的全部交互契约。单一 GitLab Repo 既是人类所见即所得（WYSIWYG）的唯一交付协作面，也是版本、审批、并发锁、周期对账与审计锚定的原生调度中心。
+本模块定义引擎仓的 `gitlab/` 与团队成员的交互契约。独立的 Collaborative Hub Repo 是团队唯一的 GitLab 交付协作面，也是版本、审批、并发锁、周期对账与审计锚定的原生调度中心。
 
 ---
 
@@ -40,9 +40,13 @@ Webhook 事件写入 MySQL 8 的 `inbox` 后应答。单条载荷上限 64 KiB�
 
 受保护 Runner 支持单个 RS256 公钥或按 `kid` 索引的 `publicKeys`。配置密钥集时仅接受已知 `kid`，作业退出时调用可选的 `close()`。
 
-GitLab CE/EE 直接读取仓库 [CI 配置](../../.gitlab-ci.yml)。受保护作业用 `artifacts.access: none` 关闭证据的 UI 和 API 下载。`verify-default` 以 `npm ci --prefer-offline` 按锁文件安装。Vitest 的 4 个 worker 与类型检查、Knip、架构检查及构建并行运行，两路全部通过才算成功。仅非受保护 Runner `detent-ci` 挂载专用卷并设置 `NPM_CONFIG_CACHE=/var/cache/detent-ci-npm`，与受保护作业的缓存和构建目录隔离。Linux 单调运行时间为依赖安装、类型检查、Knip、架构检查、测试和构建分别计秒，失败步骤保留退出码。
+**引擎仓 CI**。GitLab CE/EE 直接读取[引擎 CI 配置](../../.gitlab-ci.yml)。`verify-default` 以 `npm ci --prefer-offline` 按锁文件安装。Vitest 的 4 个 worker 与类型检查、Knip、架构检查及构建并行运行，两路全部通过才算成功。仅非受保护 Runner `detent-ci` 挂载专用卷并设置 `NPM_CONFIG_CACHE=/var/cache/detent-ci-npm`，与受保护作业的缓存和构建目录隔离。Linux 单调运行时间为依赖安装、类型检查、Knip、架构检查、测试和构建分别计秒，失败步骤保留退出码。
 
-五类受保护作业通过 [统一入口](../../scripts/run-protected-job.ts) 启动。[专用镜像](../../docker/protected-runner.Dockerfile) 在构建阶段固定生产依赖、编译结果和清单。作业在 OIDC 身份验证前核对 Node 版本、模块 ABI、包清单、锁文件、源码和编译目录的 SHA-256，匹配后直接运行编译版 dispatcher。镜像摘要不符返回 `RUNNER_IMAGE_DIGEST_MISMATCH`。启用 `DETENT_PROTECTED_IMMUTABLE=1` 时缺失清单返回 `IMMUTABLE_RUNNER_REQUIRED`，可移植环境未配置镜像时才使用锁定依赖和 TS 入口。
+**独立 Hub CI**。将 [`templates/hub/.gitlab-ci.yml`](../../templates/hub/.gitlab-ci.yml) 用作 Hub 根配置，生产环境将 `DETENT_PROTECTED_RUNNER_IMAGE` 指向引擎仓构建的[专用镜像](../../docker/protected-runner.Dockerfile)并固定镜像摘要。MR 和默认分支推送触发 `verify-hub`，直接运行 `node /opt/detent-runner/dist/scripts/verify-hub-repo.js`。该作业检查仓库边界、CI、CODEOWNERS、资源所有者契约、常设授权和可选演化资产，无需 OIDC、依赖安装或引擎测试。
+
+**五类受保护作业**。两仓均按用途签发 OIDC 令牌，使用 `detent-protected` Runner 和 `artifacts.access: none`。Hub 设置 `DETENT_PROTECTED_IMMUTABLE=1` 并调用 `/opt/detent-runner/dist/scripts/run-protected-job.js`。[统一入口](../../scripts/run-protected-job.ts)从镜像的 `dist/` 启动时，调用 [`verifyImmutableRunnerImage`](../../scripts/runner-image-manifest.ts) 对照清单核验 Node 版本、模块 ABI、镜像内 `package.json`、`package-lock.json` 和完整编译目录的 SHA-256，确认 dispatcher 存在后执行。该路径只读取镜像内的引擎文件，缺失清单即返回 `IMMUTABLE_RUNNER_REQUIRED`，始终禁止回退到仓内 TS。
+
+引擎仓从 `scripts/run-protected-job.ts` 启动，使用 `verifyRunnerImage` 核验检出源码、包清单、锁文件、Node、ABI 与编译产物。仅引擎仓缺失清单且未启用 `DETENT_PROTECTED_IMMUTABLE=1` 时可安装锁定依赖并加载 TS。两条路径遇到清单无效或摘要不符均返回 `RUNNER_IMAGE_DIGEST_MISMATCH`。
 
 无数据库单测、worker 独占复用库和独立新库分别服务于纯逻辑、常规集成和迁移或破坏性测试。复用前在同一事务中执行逆外键清理、账本初始行恢复和总数校验，清理失败立即销毁本次测试库。故障注入用例分文件并行，随机顺序验收验证隔离。
 

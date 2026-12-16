@@ -1,122 +1,36 @@
-spec:
-  inputs:
-    purpose: {type: string, default: "default"}
-    issue_ref: {type: string, default: ""}
-    unit_id: {type: string, default: ""}
-    resource_scope: {type: string, default: "", regex: '^(|[a-z][a-z0-9_/-]{0,126})$'}
-    change_digest: {type: string, default: "", regex: '^(|[a-f0-9]{64})$'}
-    grant_id: {type: string, default: ""}
-    mr_iid: {type: number, default: 0}
-    service: {type: string, default: "", regex: '^(|[a-z][a-z0-9_-]{0,62})$'}
-    target_env: {type: string, default: "", regex: '^(|[a-z][a-z0-9_-]{0,62})$'}
----
 workflow:
   rules:
     - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
-    - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH && ($CI_PIPELINE_SOURCE == "api" || $CI_PIPELINE_SOURCE == "schedule")'
 
-stages: [verify, execute, reconcile, audit]
-default:
+stages: [verify]
+
+verify:
+  stage: verify
   image: node:26.15.0
-
-variables:
-  DETENT_PROTECTED_RUNNER_IMAGE: "node:26.15.0"
-  DETENT_PURPOSE: '$[[ inputs.purpose ]]'
-  DETENT_ISSUE_REF: '$[[ inputs.issue_ref ]]'
-  DETENT_UNIT_ID: '$[[ inputs.unit_id ]]'
-  DETENT_RESOURCE_SCOPE: '$[[ inputs.resource_scope ]]'
-  DETENT_CHANGE_DIGEST: '$[[ inputs.change_digest ]]'
-  DETENT_GRANT_ID: '$[[ inputs.grant_id ]]'
-  DETENT_SERVICE: '$[[ inputs.service ]]'
-  DETENT_TARGET_ENV: '$[[ inputs.target_env ]]'
-
-verify-default:
-  stage: verify
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+  services:
+    - name: mysql:8.4
+      alias: mysql
+  variables:
+    FF_NETWORK_PER_BUILD: "true"
+    MYSQL_HOST: mysql
+    MYSQL_PORT: "3306"
+    MYSQL_DATABASE: detent_ci
+    MYSQL_ROOT_HOST: "%"
+    MYSQL_ROOT_PASSWORD: "ci-$CI_JOB_ID"
+    DETENT_STORAGE_PROFILE: development
   script:
+    - npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
     - |
-      # Linux uptime is monotonic across changes to the runner's wall clock.
-      timed() {
-        step=$1
-        shift
-        read -r started _ < /proc/uptime
-        rc=0
-        "$@" || rc=$?
-        read -r finished _ < /proc/uptime
-        awk -v step="$step" -v start="$started" -v end="$finished" -v rc="$rc" \
-          'BEGIN { printf "verify step=%s elapsed=%.2fs exit=%d\n", step, end-start, rc }'
-        return "$rc"
-      }
-      timed deps npm ci --ignore-scripts --no-audit --no-fund --prefer-offline
-      timed test npm test &
-      tests=$!
-      rc_checks=0
-      (timed typecheck npm run typecheck &&
-        timed deadcode npm run deadcode &&
-        timed lint:guard npm run lint:guard &&
-        timed build npm run build) || rc_checks=$?
-      wait "$tests" || exit $?
-      exit "$rc_checks"
-
-.protected:
-  tags: [detent-protected]
-  image: $DETENT_PROTECTED_RUNNER_IMAGE
-  dependencies: []
-  artifacts:
-    access: none
-    paths: [detent-evidence.json]
-
-independent-verify:
-  extends: .protected
-  stage: verify
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "verify"'
-  id_tokens:
-    DETENT_OIDC_TOKEN: {aud: "detent:verify"}
-  script: [node scripts/run-protected-job.ts verify]
-
-protected-execute:
-  extends: .protected
-  stage: execute
-  environment: detent-protected
-  resource_group: 'effect-$[[ inputs.resource_scope ]]'
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "execute" && $DETENT_RESOURCE_SCOPE != ""'
-  id_tokens:
-    DETENT_OIDC_TOKEN: {aud: "detent:execute"}
-  script:
-    - node scripts/run-protected-job.ts execute '$[[ inputs.resource_scope ]]'
-
-scheduled-reconcile:
-  extends: .protected
-  stage: reconcile
-  resource_group: detent-reconcile
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule" || ($CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "reconcile")'
-  id_tokens:
-    DETENT_OIDC_TOKEN: {aud: "detent:reconcile"}
-  script: [node scripts/run-protected-job.ts reconcile]
-
-scheduled-evolution-audit:
-  extends: .protected
-  stage: audit
-  needs: []
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "schedule"'
-  id_tokens:
-    DETENT_OIDC_TOKEN: {aud: "detent:audit"}
-  script: [node scripts/run-protected-job.ts audit]
-
-protected-evolution-gate:
-  extends: .protected
-  stage: verify
-  resource_group: 'evolution-mr-$[[ inputs.mr_iid ]]'
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "api" && $DETENT_PURPOSE == "evolution_gate"'
-  id_tokens:
-    DETENT_OIDC_TOKEN: {aud: "detent:evolution_gate"}
-  script:
-    - node scripts/run-protected-job.ts evolution_gate '$[[ inputs.mr_iid ]]'
+      # Give database creation privileges only to tests on this job's MySQL service.
+      MYSQL_USER=root MYSQL_PASSWORD="$MYSQL_ROOT_PASSWORD" npm test &
+      pids="$!"
+      for task in typecheck deadcode lint:guard build; do
+        npm run "$task" &
+        pids="$pids $!"
+      done
+      status=0
+      for pid in $pids; do
+        wait "$pid" || status=1
+      done
+      exit "$status"

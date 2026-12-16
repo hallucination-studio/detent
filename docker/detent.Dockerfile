@@ -1,5 +1,3 @@
-# Kubernetes entrypoints for this image
-# Control Plane: ["node", "dist/gitlab/src/server.js"]
 # Standalone P0 Kill Switch: ["node", "dist/effects/src/kill-switch-server.js"]
 # Migrations InitContainer/Job: ["node", "dist/scripts/apply-migrations.js", "--role", "<role>", "--domain", "<domain>"]
 ARG NODE_BASE_IMAGE=node:24-slim
@@ -11,10 +9,8 @@ COPY tsconfig.json tsconfig.build.json ./
 COPY storage/ storage/
 COPY clearinghouse/ clearinghouse/
 COPY effects/ effects/
-COPY verification/ verification/
 COPY runtime/ runtime/
 COPY gitlab/ gitlab/
-COPY solutions/ solutions/
 COPY scripts/ scripts/
 RUN npm run build && chmod -R a+rX,a-w /app/dist
 
@@ -27,10 +23,6 @@ RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
 FROM ${NODE_BASE_IMAGE} AS static-assets
 WORKDIR /assets
 COPY package.json ./
-COPY dsh/ dsh/
-COPY skills/ skills/
-COPY gitlab/migrations/ gitlab/migrations/
-COPY runtime/migrations/ runtime/migrations/
 COPY clearinghouse/migrations/ clearinghouse/migrations/
 COPY effects/migrations/ effects/migrations/
 # COPY of directory contents otherwise creates the destination roots as 0755.
@@ -46,6 +38,6 @@ COPY --from=static-assets /assets/ ./
 COPY --from=builder /app/dist/ dist/
 RUN chmod a+rX,a-w /app
 USER node
-ENV NODE_ENV=production HOST=0.0.0.0 PORT=3000 TMPDIR=/tmp
-EXPOSE 3000
-CMD ["node", "dist/gitlab/src/server.js"]
+ENV NODE_ENV=production HOST=0.0.0.0 PORT=3001 TMPDIR=/tmp
+EXPOSE 3001
+CMD ["node", "dist/effects/src/kill-switch-server.js"]

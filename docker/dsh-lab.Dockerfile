@@ -5,7 +5,7 @@ ARG NODE_BASE_IMAGE=node:24-slim
 FROM ${NODE_BASE_IMAGE}
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates python3 sqlite3 jq \
+  && apt-get install -y --no-install-recommends ca-certificates git python3 sqlite3 jq \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /opt/dsh

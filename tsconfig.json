@@ -1,16 +1,33 @@
 {
   "compilerOptions": {
     "target": "ES2024",
-    "lib": ["ES2024", "ESNext.Disposable", "DOM"],
+    "lib": [
+      "ES2024",
+      "ESNext.Disposable",
+      "DOM"
+    ],
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
     "strict": true,
     "rewriteRelativeImportExtensions": true,
     "resolveJsonModule": true,
     "skipLibCheck": true,
-    "types": ["node"],
+    "types": [
+      "node"
+    ],
     "rootDir": ".",
     "outDir": "dist"
   },
-  "include": ["clearinghouse/**/*.ts", "effects/**/*.ts", "gitlab/**/*.ts", "runtime/**/*.ts", "verification/**/*.ts", "solutions/**/*.ts", "storage/**/*.ts", "scripts/**/*.ts", "vitest.config.ts"]
+  "include": [
+    "storage/**/*.ts",
+    "clearinghouse/**/*.ts",
+    "effects/**/*.ts",
+    "runtime/**/*.ts",
+    "gitlab/**/*.ts",
+    "scripts/**/*.ts",
+    "colleague/**/*.ts",
+    "executor/**/*.ts",
+    "channels/**/*.ts",
+    "vitest.config.ts"
+  ]
 }

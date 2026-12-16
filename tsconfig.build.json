@@ -1,5 +1,4 @@
 {
   "extends": "./tsconfig.json",
-  "include": ["clearinghouse/src/**/*.ts", "effects/src/**/*.ts", "gitlab/src/**/*.ts", "runtime/**/*.ts", "verification/src/**/*.ts", "solutions/**/*.ts", "storage/src/**/*.ts", "scripts/**/*.ts"],
-  "exclude": ["**/tests/**"]
+  "exclude": ["**/tests/**", "**/*.test.ts", "vitest.config.ts"]
 }

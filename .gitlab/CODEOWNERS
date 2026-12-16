@@ -1,21 +1,26 @@
-/trust/ @orders-lead
+# Phase A foundations
+/storage/ @orders-lead
 /clearinghouse/ @orders-lead
 /effects/ @orders-lead
-/verification/ @orders-lead
 /runtime/ @orders-lead
 /gitlab/ @orders-lead
-/storage/ @orders-lead
-/dsh/ @orders-lead
+
+# DSH profile, trusted execution and human interfaces
+/colleague/ @orders-lead
+/executor/ @orders-lead
+/channels/ @orders-lead
+
 /scripts/ @orders-lead
+/docker/ @orders-lead
 /.gitlab-ci.yml @orders-lead
 /.gitlab/CODEOWNERS @orders-lead
 /.opencodereview/ @orders-lead
-/package.json @orders-lead
-/package-lock.json @orders-lead
-/solutions/ @orders-lead
-/evaluations/ @orders-lead
-/skills/ @orders-lead
-/knowledge/ @orders-lead
+/.env.example @orders-lead
+/package*.json @orders-lead
+/tsconfig*.json @orders-lead
+/knip.json @orders-lead
+/vitest.config.ts @orders-lead
 /docs/ @orders-lead
 /design.md @orders-lead
+/README.md @orders-lead
 /AGENTS.md @orders-lead

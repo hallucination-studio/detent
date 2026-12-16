@@ -1,0 +1,85 @@
+import { expect, it, vi } from 'vitest';
+import { GitLabClient, redactOutbound, type GitLabOptions, type Topic } from '../src/index.js';
+
+const options = { baseUrl: 'https://git.example/api/v4/', readToken: 'read-secret', collabToken: 'post-secret' };
+const issue = { kind: 'issue', iid: 7 } as const;
+function fixture(overrides: Partial<GitLabOptions> = {}) {
+  const send = vi.fn<typeof fetch>(async () => Response.json({ iid: 7 }));
+  return { send, client: new GitLabClient({ ...options, ...overrides, fetch: send }) };
+}
+
+it('reads issues and MRs with only the read credential and refuses redirects', async () => {
+  const { client, send } = fixture({ baseUrl: 'https://git.example' });
+  await client.getIssue(4, 7);
+  await client.getMergeRequest(4, 8);
+  expect(send.mock.calls.map(([url]) => url)).toEqual([
+    'https://git.example/api/v4/projects/4/issues/7', 'https://git.example/api/v4/projects/4/merge_requests/8',
+  ]);
+  for (const [, init] of send.mock.calls)
+    expect(init).toMatchObject({ method: 'GET', redirect: 'error', headers: { 'PRIVATE-TOKEN': options.readToken } });
+});
+
+it.each([['issue', 'issues'], ['mr', 'merge_requests']] as const)('keeps %s replies in place and cleans every write',
+  async (kind, resource) => {
+    const { client, send } = fixture();
+    const topic: Topic = { kind, iid: 7 };
+    const body = '复现了\n\nread-secret post-secret\r\n  /close';
+    await client.createNote(4, topic, body);
+    await client.createDiscussion(4, topic, body);
+    await client.replyDiscussion(4, topic, 'a-2', body);
+    const base = 'https://git.example/api/v4/projects/4/' + resource + '/7';
+    expect(send.mock.calls.map(([url]) => url)).toEqual([base + '/notes', base + '/discussions', base + '/discussions/a-2/notes']);
+    for (const [, init] of send.mock.calls) {
+      expect(init).toMatchObject({ method: 'POST', redirect: 'error', headers: { 'PRIVATE-TOKEN': options.collabToken } });
+      expect(JSON.parse(String(init?.body))).toEqual({ body: '复现了\n\n[redacted] [redacted]\r\n  &#47;close' });
+    }
+  });
+
+it('rejects invalid paths and missing credentials before transport', async () => {
+  const { client, send } = fixture({ collabToken: '' });
+  expect(() => client.replyDiscussion(4, issue, '../x', 'ok')).toThrow();
+  expect(() => client.getMergeRequest(4, 0)).toThrow();
+  await expect(client.getIssue(-1, 1)).rejects.toThrow();
+  await expect(client.createNote(4, issue, 'ok')).rejects.toThrow('MISSING_GITLAB_CREDENTIAL');
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('requires the active, unexpired member and fails closed on transport errors', async () => {
+  const { client, send } = fixture();
+  const member = { id: 3, access_level: 30, state: 'active', expires_at: null };
+  send.mockResolvedValueOnce(Response.json(member));
+  expect(await client.checkSpeakerAccess(4, 3)).toBe(true);
+  expect(send.mock.calls[0][0]).toMatch(/\/projects\/4\/members\/all\/3$/);
+  for (const patch of [{ id: 4 }, { access_level: 10 }, { state: 'blocked' }, { expires_at: '2001-01-01' }, { expires_at: 'bad' }]) {
+    send.mockResolvedValueOnce(Response.json({ ...member, ...patch }));
+    expect(await client.checkSpeakerAccess(4, 3)).toBe(false);
+  }
+  send.mockRejectedValueOnce(Error('offline'));
+  expect(await client.checkSpeakerAccess(4, 3)).toBe(false);
+});
+
+it('caps audience by project, topic and configured ceiling, defaulting to public on uncertainty', async () => {
+  const { client, send } = fixture({ projectClassifications: { 5: 'internal' } });
+  const project = { id: 4, visibility: 'private' };
+  const item = { iid: 7, confidential: true };
+  function respond(p: object, t: object) {
+    send.mockResolvedValueOnce(Response.json(p)).mockResolvedValueOnce(Response.json(t));
+  }
+  respond(project, item);
+  expect(await client.resolveAudience(4, issue)).toBe('restricted');
+  respond(project, item);
+  expect(await client.resolveAudience(4, { kind: 'mr', iid: 7 })).toBe('confidential');
+  respond({ ...project, id: 5 }, item);
+  expect(await client.resolveAudience(5, issue)).toBe('internal');
+  for (const [p, t] of [[project, {}], [project, { ...item, iid: 8 }], [{ ...project, id: 5 }, item], [{}, item]]) {
+    respond(p, t);
+    expect(await client.resolveAudience(4, issue)).toBe('public');
+  }
+  send.mockResolvedValueOnce(new Response('sensitive', { status: 403 }));
+  expect(await client.resolveAudience(4, issue)).toBe('public');
+});
+
+it('removes common credentials, internal addresses and local paths', () => {
+  const text = 'glpat-foo sk-foo Bearer foo https://user:foo@example.org/?key=foo 10.1.2.3 /Users/dev/file';
+  expect(redactOutbound(text)).toBe('[redacted] [redacted] [redacted] https://[redacted]@example.org/?key=[redacted] [private] [workspace]');
+});

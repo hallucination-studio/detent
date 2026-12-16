@@ -6,20 +6,14 @@
     "node": "^24.22.3 || >=26.13.1"
   },
   "scripts": {
-    "start:detent": "node --env-file-if-exists=.env --import tsx gitlab/src/server.ts",
     "start:kill-switch": "node --env-file-if-exists=.env --import tsx effects/src/kill-switch-server.ts",
     "db:migrate": "node --env-file-if-exists=.env --import tsx scripts/apply-migrations.ts",
-    "bench:live": "node --env-file-if-exists=.env --import tsx scripts/run-live-open-delivery.ts",
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json",
     "test": "vitest run",
-    "e2e:contract": "node --import tsx scripts/contract-smoke.ts",
-    "e2e:fast": "node --import tsx scripts/e2e/main.ts --mode fast",
-    "e2e:live": "node --import tsx scripts/e2e/main.ts --mode live",
-    "test:contract": "node --import tsx scripts/contract-smoke.ts",
     "deadcode": "knip",
     "lint:guard": "node --import tsx scripts/lint-guard.ts",
-    "check": "npm run typecheck && npm run deadcode && npm run lint:guard && npm test"
+    "check": "npm run typecheck && npm run deadcode && npm run lint:guard && npm run build && npm test"
   },
   "dependencies": {
     "@deepseek-ai/dsh-sdk-client": "0.2.3-alpha.4",

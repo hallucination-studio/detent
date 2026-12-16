@@ -1,105 +1,75 @@
 {
   "include": [
-    "clearinghouse/**", "effects/**", "verification/**", "runtime/**", "gitlab/**", "storage/**",
-    "solutions/**", "trust/**", "dsh/**", "skills/**", "evaluations/**", "knowledge/**",
-    "scripts/**", ".gitlab-ci.yml", ".gitlab/CODEOWNERS", "design.md", "AGENTS.md",
-    "docs/**/*.md", "**/*.test.ts"
+    "storage/**", "clearinghouse/**", "effects/**", "runtime/**", "gitlab/**",
+    "colleague/**", "executor/**", "channels/**", "scripts/**", "docker/**", "**/*.test.ts",
+    ".gitlab-ci.yml", ".gitlab/CODEOWNERS", ".env.example", "*.json", "vitest.config.ts",
+    "design.md", "AGENTS.md", "README.md", "docs/**/*.md"
   ],
   "rules": [
     {
+      "path": "storage/**",
+      "merge_system_rule": true,
+      "rule": "Keep storage independent of business logic. Check role isolation, TLS, UTC, lock ownership and retries only after confirmed rollback."
+    },
+    {
       "path": "clearinghouse/**",
       "merge_system_rule": true,
-      "rule": "Keep the ledger passive and domain independent. Check atomic budget conservation, stable effect IDs, monotonic fencing, signed checkpoints and exception references. An uncertain send requires independent reconciliation."
+      "rule": "Keep the ledger passive. Check stable effect IDs, atomic cumulative budgets, monotonic fencing, signed checkpoints and durable MAY_HAVE_APPLIED before dispatch. Reconcile uncertainty without replay."
     },
     {
       "path": "effects/**",
       "merge_system_rule": true,
-      "rule": "Validate the seven effect families against owner contracts, frozen digests, fresh grants and target bounds. Enforce data flow and Issue audience limits. Authority increases require independent review. Emergency controls may only reduce capability."
-    },
-    {
-      "path": "verification/**",
-      "merge_system_rule": true,
-      "rule": "Keep protected facts independent of candidate claims. Require six-dimensional observations with explicit unknowns, seven independent checks, 5/5 mutation detection, negative evidence and boundary samples. Never expose hidden cases."
+      "rule": "Emergency holds only reduce authority. Require authenticated, scoped, idempotent requests and independence from the model, ledger and channels."
     },
     {
       "path": "runtime/**",
       "merge_system_rule": true,
-      "rule": "Preserve native DSH sessions, delegated work and compression. Lab shell and filesystem access depend on physical isolation. Bind MCP identity to the short-lived server token. Separate sessions by authority and audience."
+      "rule": "Keep stock DSH and real engineering tools. Check physical isolation of mounts, credentials, network and host controls for all descendants."
     },
     {
       "path": "gitlab/**",
       "merge_system_rule": true,
-      "rule": "Use native pipelines and locks, current identity, one overview writer and bounded notifications. Bind merge, job and effect decisions separately. Check the entire frozen MR revision, including paired evidence, before admitting evolution."
+      "rule": "Keep transport small. Separate read and collaboration credentials, enforce audience ceilings, redact outbound text and neutralize quick actions."
     },
     {
-      "path": "storage/**",
+      "path": "colleague/**",
       "merge_system_rule": true,
-      "rule": "Keep MySQL utilities domain independent. Check role isolation, TLS, strict UTC sessions, lossless codecs and sanitized errors. Retry lock conflicts only after confirmed rollback. Never replay an uncertain commit."
+      "rule": "Use native DSH capabilities. Demand fresh evidence, independent counterexamples and outcome checks. Sessions, schedules and skills carry no write authority. Reject keyword routing."
     },
     {
-      "path": "solutions/**",
+      "path": "executor/**",
       "merge_system_rule": true,
-      "rule": "Require a maintained manifest, rationale, TTL and independent evaluations. Maturity never grants production authority. Verify provenance, live CAS, stable external keys, independent reconciliation and deterministic rollback for progressive delivery."
+      "rule": "Require physically read-only bounded observation. Bind a trusted preview and one-shot human grant to the frozen change. Verify target-side CAS, holds, fencing, unknown outcomes and independent reconciliation. Keep credentials outside the lab."
     },
     {
-      "path": "trust/**",
+      "path": "channels/**",
       "merge_system_rule": true,
-      "rule": "Resource owners review protected contracts and grants independently. Check positive evidence, scope, four hard budgets, expiry, automatic revocation and retained audit records. Protect hidden verification inputs."
-    },
-    {
-      "path": "dsh/**",
-      "merge_system_rule": true,
-      "rule": "Keep upstream DSH unchanged. Check allowlisted environment, read-only profiles, scoped skills, short-lived MCP identity and the separation of hot chat from the isolated engineering lab."
-    },
-    {
-      "path": "skills/**",
-      "merge_system_rule": true,
-      "rule": "Require declarative boundaries and observable acceptance criteria in small UTF-8 Markdown files. Reject tool scripts, credentials and private addresses. Preserve numbered constraints and declarative YAML."
-    },
-    {
-      "path": "evaluations/**",
-      "merge_system_rule": true,
-      "rule": "Check reproducible counterexamples and owner invariants. Public fixtures cannot weaken the protected verifier or disclose holdouts."
-    },
-    {
-      "path": "knowledge/**",
-      "merge_system_rule": true,
-      "rule": "Check human confirmation, source evidence, owner, applicability, classification and review date. Knowledge carries no execution privilege."
+      "rule": "Reply naturally in the original context. Recheck identity and audience at send time. Keep trusted approval cards separate from model text and prevent cross-session disclosure."
     },
     {
       "path": "scripts/**",
       "merge_system_rule": true,
-      "rule": "Check deterministic validation, explicit diagnostics and isolation of live experiments. Keep dependency materialization bound to locked inputs."
+      "rule": "Keep architecture checks focused and migrations scoped to the correct database role."
+    },
+    {
+      "path": "docker/**",
+      "merge_system_rule": true,
+      "rule": "Keep secrets out of layers, freeze installed artifacts and verify nonprivileged entrypoints."
     },
     {
       "path": ".gitlab-ci.yml",
       "merge_system_rule": true,
-      "rule": "Use typed inputs, purpose-specific OIDC audiences and protected Runner bindings. Resource locks must agree with the executing scope. Keep candidate jobs isolated from secrets and protected providers."
-    },
-    {
-      "path": ".gitlab/CODEOWNERS",
-      "merge_system_rule": true,
-      "rule": "Require accountable human reviewers for all protected paths and evolution assets."
-    },
-    {
-      "path": "design.md",
-      "merge_system_rule": true,
-      "rule": "Preserve open engineering in isolation, independent verification and enforceable limits on real effects, information flow and authority."
-    },
-    {
-      "path": "AGENTS.md",
-      "merge_system_rule": true,
-      "rule": "Keep repository guidance aligned with the architecture, current package boundaries and verifiable invariants."
-    },
-    {
-      "path": "docs/**/*.md",
-      "merge_system_rule": true,
-      "rule": "Document current contracts and distinguish verified observations from unknowns. Keep module boundaries and acceptance criteria consistent."
+      "rule": "Use locked dependencies and isolated test data. Require every parallel verification result. Keep production credentials out of verification."
     },
     {
       "path": "**/*.test.ts",
       "merge_system_rule": true,
-      "rule": "Use independent fixtures and observable outcomes. Include rejection, drift, retry, rollback, uncertainty and reconciliation cases with real component boundaries."
+      "rule": "Test observable outcomes and failure paths. Preserve database, ledger and emergency stop coverage. Distinguish launcher tests from physical containment tests."
+    },
+    {
+      "path": "docs/**/*.md",
+      "merge_system_rule": true,
+      "rule": "Distinguish implemented capabilities from planned work. Preserve the interaction contract and require verifiable acceptance criteria."
     }
   ]
 }

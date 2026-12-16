@@ -1,10 +1,5 @@
 {
-  "entry": [
-    "{clearinghouse,effects,verification,runtime,gitlab,storage}/src/index.ts",
-    "solutions/*/src/index.ts",
-    "scripts/ensure-deps.ts",
-    "scripts/run-protected-job.ts",
-    "scripts/verify-hub-repo.ts"
-  ],
-  "project": ["{clearinghouse,effects,verification,runtime,gitlab,storage,solutions,scripts}/**/*.ts"]
+  "entry": ["{clearinghouse,effects,runtime,gitlab,storage}/src/index.ts"],
+  "project": ["{clearinghouse,effects,runtime,gitlab,storage,scripts,colleague,executor,channels}/**/*.ts"],
+  "ignoreDependencies": ["@modelcontextprotocol/sdk", "cron-parser", "unbash"]
 }

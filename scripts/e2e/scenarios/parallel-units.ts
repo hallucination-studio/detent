@@ -9,10 +9,10 @@ import { check } from '../evidence.js';
 import type { BoundedGitLabObserver } from '../gitlab-observer.js';
 
 const visible = ['code-mr', 'data-patch', 'config-switch', 'index-change'];
-const description = 'Wave 4 parallel units E2E baseline description — MUST NOT BE OVERWRITTEN';
+const description = '本单跟踪代码、数据、配置和索引四项交付。请用一句话概括本单的范围。';
 const placeholder = '[高密级单元 · 详情留在受限来源仓]';
 const snapshot = z.object({
-  unit: z.object({ unitId: z.string(), unitKind: z.string(), source: z.string(), status: z.string() }),
+  unit: z.object({ unitId: z.string(), unitKind: z.string(), source: z.string(), status: z.string(), updatedAt: z.iso.datetime() }),
   thread: z.object({ noteId: z.int().positive() }).optional(),
 });
 
@@ -53,6 +53,31 @@ export async function parallelUnits(env: Environment, gitlab: BoundedGitLabObser
   try {
     const ledger = new EffectClearinghouse(db.client, randomBytes(32));
     const iid = await gitlab.createIssue('Wave 4 parallel units E2E', description);
+    async function observe() {
+      const notes = await gitlab.getNotes(iid);
+      check(!notes.some(n => n.body.includes(sentinel) || n.body.includes('secret-restricted-')), 'RESTRICTED_LEAK');
+      const overviews = notes.filter(n => n.body.startsWith(overviewMarker));
+      check(overviews.length <= 1, 'DUPLICATE_OVERVIEW');
+      const [overview] = overviews;
+      if (!overview) return;
+      check(overview.author.id === env.botUserId, 'INVALID_OVERVIEW_AUTHOR');
+      const units = [...overview.body.matchAll(/<!-- detent:unit (.+) -->/g)].map(m => snapshot.parse(JSON.parse(m[1])));
+      const chats = units.filter(({ unit }) => unit.unitId.startsWith('chat-') && unit.unitKind === 'conversation' &&
+        unit.source === 'turn');
+      check(chats.length <= 1, 'EXTRA_UNITS');
+      const [chat] = chats;
+      check(chat?.unit.status !== 'blocked', 'CHAT_BLOCKED');
+      if (chat?.unit.status !== 'done') return;
+      check(!notes.some(n => n.author.id === env.botUserId && !n.system &&
+        n.id !== overview.id && n.id !== chat.thread?.noteId), 'BOT_COMMENT_SPAM');
+      return { overview, units, chat: chat.unit };
+    }
+    // Issue-open and the human note share a queue and a single projected conversation.
+    let opening: Awaited<ReturnType<typeof observe>>;
+    await gitlab.pollUntil(async () => {
+      opening = await observe();
+      return !!opening;
+    });
     const receipts: AggregateReceipt[] = [];
     for (const id of ids) receipts.push(await mint(ledger, id, iid));
     const sent = await Promise.allSettled([
@@ -61,27 +86,20 @@ export async function parallelUnits(env: Environment, gitlab: BoundedGitLabObser
     ]);
     check(sent.every(r => r.status === 'fulfilled'), 'PARALLEL_DISPATCH_FAILED');
     await gitlab.pollUntil(async () => {
-      const notes = await gitlab.getNotes(iid);
-      check(!notes.some(n => n.body.includes(sentinel) || n.body.includes('secret-restricted-')), 'RESTRICTED_LEAK');
-      const overviews = notes.filter(n => n.body.startsWith(overviewMarker));
-      check(overviews.length <= 1, 'DUPLICATE_OVERVIEW');
-      if (!overviews.length) return false;
-      const [overview] = overviews;
-      check(overview.author.id === env.botUserId, 'INVALID_OVERVIEW_AUTHOR');
-      const units = [...overview.body.matchAll(/<!-- detent:unit (.+) -->/g)].map(m => snapshot.parse(JSON.parse(m[1])));
-      const chats = units.filter(({ unit }) => unit.unitId.startsWith('chat-') && unit.unitKind === 'conversation' &&
-        unit.source === 'turn');
+      const current = await observe();
+      if (!current || !opening) return false;
+      const { overview, units, chat } = current;
+      check(overview.id === opening.overview.id && chat.unitId === opening.chat.unitId, 'PROJECTION_REPLACED');
+      if (Date.parse(chat.updatedAt) <= Date.parse(opening.chat.updatedAt)) return false;
       if (!visible.every(id => units.some(({ unit }) => unit.unitId === id && unit.unitKind === 'delivery' &&
-          unit.source === 'receipt' && unit.status === 'done')) || !chats.length || chats[0].unit.status !== 'done' ||
+          unit.source === 'receipt' && unit.status === 'done')) ||
           !overview.body.includes(placeholder)) return false;
-      check(units.length === 5 && chats.length === 1 && overview.body.split(placeholder).length === 2, 'EXTRA_UNITS');
-      check(!notes.some(n => n.author.id === env.botUserId && !n.system &&
-        n.id !== overview.id && n.id !== chats[0].thread?.noteId), 'BOT_COMMENT_SPAM');
+      check(units.length === 5 && overview.body.split(placeholder).length === 2, 'EXTRA_UNITS');
       const issue = await gitlab.getIssue(iid);
       check(issue.description === description, 'DESCRIPTION_OVERWRITTEN');
       return issue.labels.includes('bot::done');
     });
-    return { visible: visible.length, conversations: 1, placeholders: 1, overviews: 1, callbacks: sent.length - 1 };
+    return { visible: visible.length, conversations: 1, completedTurns: 2, placeholders: 1, overviews: 1, callbacks: sent.length - 1 };
   } finally {
     try { await gitlab.closeAll(); } finally { await db.close(); }
   }

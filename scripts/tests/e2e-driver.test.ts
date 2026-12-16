@@ -151,8 +151,10 @@ it('sends five signed receipt projections to two pods, observes one overview and
   const units: string[] = [];
   const human = { id: 42 };
   let closed = false, description = '';
+  let reads = 0;
   vi.stubGlobal('fetch', (async (input, init) => {
     const url = new URL(String(input));
+    expect(reads).toBe(1);
     expect(new Headers(init?.headers).get('x-detent-signature')).toBe(
       'sha256=' + createHmac('sha256', env.callbackSecret).update(String(init?.body)).digest('hex'));
     const { receipt, classification, unitId } = JSON.parse(String(init?.body));
@@ -176,9 +178,12 @@ it('sends five signed receipt projections to two pods, observes one overview and
       return Response.json({ iid: 5 });
     }
     if (path.endsWith('/notes')) {
+      // All receipts arrive while the chat row still reflects the issue-open turn.
+      reads++;
       const snapshots = [...units, 'chat-example'].map(unitId => {
         const chat = unitId.startsWith('chat-');
-        const unit = { unitId, unitKind: chat ? 'conversation' : 'delivery', source: chat ? 'turn' : 'receipt', status: 'done' };
+        const unit = { unitId, unitKind: chat ? 'conversation' : 'delivery', source: chat ? 'turn' : 'receipt', status: 'done',
+          updatedAt: new Date(chat && reads < 3 ? 1000 : 2000).toISOString() };
         return '<!-- detent:unit ' + JSON.stringify({ unit }) + ' -->';
       });
       return Response.json([{ id: 1, author: { id: env.botUserId },
@@ -186,10 +191,11 @@ it('sends five signed receipt projections to two pods, observes one overview and
     }
     return Response.json({ iid: 5, description, labels: ['bot::done'] });
   });
-  expect(await parallelUnits(env, observer)).toMatchObject({ visible: 4, callbacks: 5 });
+  expect(await parallelUnits(env, observer)).toMatchObject({ visible: 4, callbacks: 5, completedTurns: 2 });
   expect(pods).toEqual(['3000', '3000', '3002', '3002', '3002']);
   expect(closed).toBe(true);
-  expect(observer.queryCount).toBe(6);
+  expect(reads).toBe(3);
+  expect(observer.queryCount).toBe(8);
 });
 
 it('rejects partial scoped templates before touching targets, even with a shared job configured', async () => {

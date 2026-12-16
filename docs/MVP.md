@@ -22,6 +22,8 @@
 
 - JumpServer 按目标绑定模板时，配置 `JUMPSERVER_JOB_ID_DEV`、`JUMPSERVER_JOB_ID_STAGING` 和按需使用的 `JUMPSERVER_JOB_ID_PROD`。驱动在故障注入前验证所需模板，缺项即拒绝。只有各环境共用模板时才单独设置 `JUMPSERVER_JOB_ID`。`release` 报告分别以 `canaryMs`、`wavesMs` 记录故障恢复和渐进发布（含回滚）耗时。
 
+- V4 在建单对话完成后并发提交五份回执和一条人工进度询问。同一总览和对话单元须再次完成，更新时间严格晚于建单轮次，两个轮次共用单场景的请求预算。
+
 ### 开放交付基准
 
 `npm run bench:live` 运行 [scripts/run-live-open-delivery.ts](../scripts/run-live-open-delivery.ts)，默认依次执行 `#323` 与 `#324`。`DETENT_LIVE_ONLY` 仅接受 `323` 或 `324`。单跑 `324` 时复用指标标记为 `evaluated: false`、`NO_PRIOR_RUN`。

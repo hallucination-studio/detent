@@ -1,6 +1,34 @@
 import { createHmac } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
-import { assemble, GitLabClient, outbound, redactOutbound, signedReply, verifyReply } from '../src/index.ts';
+import { assemble, GitLabClient, isPermittedServiceOrigin, outbound, redactOutbound, signedReply, verifyReply } from '../src/index.ts';
+
+it('preserves engineering tables and exempts only an explicitly trusted project link from private host redaction', () => {
+  const table = '|a|b|c|d|e|f|\n|---|---|---|---|---|---|\n|1|2|3|4|5|6|';
+  const host = 'http://192.168.242.116:18080';
+  const root = host + '/group/repo';
+  const path = root + '/-/merge_requests/1';
+  const raw = [table, '[MR !1](' + path + ')', '[other](' + host + '/other)', '[prefix](' + root + '2/private)',
+    '[bad](' + root + '/glpat-xxxx)', '[private](' + root + '/10.0.0.1)', '[escape](' + root + '/../hidden)',
+    '[query](' + root + '/x?q=1)', '[fragment](' + root + '/x#frag)', '[control](' + root + '/a\u200bb)',
+    '[forged](\0' + '0\0)', host, '10.0.0.1'].join('\n');
+  const safe = outbound.prose(raw, [root]).value;
+  expect(safe).toContain(table);
+  expect(safe).toContain('](' + path + ')');
+  expect(safe.split(host)).toHaveLength(2);
+  expect(safe).not.toMatch(/\/other|repo2|glpat-|10\.0\.0\.1|hidden|q=1|#frag/);
+  expect(outbound.prose(raw).value).not.toContain('192.168.242.116');
+});
+
+it('accepts only trusted HTTP hosts and rejects credentialed or ambiguous service origins', () => {
+  vi.stubEnv('GITLAB_BASE_URL', '');
+  vi.stubEnv('GITLAB_URL', 'http://git.corp.example:8000');
+  for (const baseUrl of ['http://git.corp.example', 'http://127.0.0.1:18088', 'http://[::1]',
+    'http://192.168.242.116:18080', 'http://10.1.2.3', 'http://172.16.0.1', 'http://172.31.255.255', 'https://example.org'])
+    expect(() => new GitLabClient({ baseUrl, readToken: 'r', collabToken: 'c' })).not.toThrow();
+  for (const baseUrl of ['http://evil.example', 'http://172.32.0.1', 'http://172.15.0.1', 'http://10.1.2.3.evil.example',
+    'http://user:pw@localhost', 'https://example.org?q', 'https://example.org#x', 'file:///tmp/repo', 'broken'])
+    expect(isPermittedServiceOrigin(baseUrl)).toBe(false);
+});
 
 it('keeps full commit IDs readable unless registered as secrets', () => {
   const sha = '0123456789abcdef'.repeat(2) + '01234567';

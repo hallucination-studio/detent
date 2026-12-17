@@ -9,7 +9,7 @@
 | [effects/](../effects/) | `executor/kill-switch/` 的独立缩权服务 |
 | [runtime/src/isolation/](../runtime/src/isolation/) 与 [Lab 镜像](../docker/dsh-lab.Dockerfile) | `executor/lab/` 的隔离驱动与 Git 工位 |
 | [gitlab/](../gitlab/) | `channels/gitlab/` 的轻客户端与基础脱敏 |
-| [scripts/](../scripts/) | 两域迁移与静态守卫 |
+| [scripts/](../scripts/) | 清算、止血、异步唤醒迁移与静态守卫 |
 
 `colleague/`、`executor/`、`channels/` 已接入只读实验和对话入口、可信变更协议与分域学习。运行链路、物理隔离和真实模型盲测分别验收。每一步先冻结被测版本，保留脱敏的输入、时间线、现场前后状态与可复核证据，明确未观测项。由验收方从目标侧独立核对。
 

@@ -1,5 +1,6 @@
 import { z } from 'zod';
-import { digest } from '../seal.ts';
+import { join } from 'node:path';
+import { digest, exclusive, Seals } from '../seal.ts';
 import { condition, crossed } from './deploy.ts';
 import { equal } from '../server.ts';
 
@@ -21,9 +22,12 @@ export type Dispatch = Readonly<z.infer<typeof dispatch>>;
 export const evidence = z.strictObject({
   effectId: sha, requestDigest: sha, applied: z.int().nonnegative(),
   result: z.enum(['applied', 'rejected', 'stale']),
+  detail: z.string().max(512).optional(),
+  perTarget: z.record(z.string(), z.enum(['applied', 'failed', 'skipped', 'unknown'])).optional(),
 });
 export type Evidence = z.infer<typeof evidence>;
 export interface Target {
+  forCandidate?(input: unknown): Target;
   read(): Promise<Baseline>;
   send(request: Dispatch): Promise<void>;
   lookup(effectId: string): Promise<Evidence | undefined>;
@@ -120,5 +124,73 @@ export function gateway(root: string, readKey: string, writeKey: string): Target
       const age = Date.now() - sampled;
       return check?.effectId === id && check.recovered === true && sampled >= since && age >= 0 && age <= 60000;
     },
+  };
+}
+
+export interface LocalOptions {
+  policy: import('./registry.ts').Policy;
+  stateDir: string;
+  signingKey: string;
+  stop?: Pick<import('../../effects/src/kill-switch.ts').ShrinkOnlyKillSwitch, 'assertNotHeld'>;
+  fetch?: typeof fetch;
+}
+
+// Native APIs have no Detent ingress. Serialize on the trusted host and never repeat an uncertain write.
+export function sealedTarget<RecordData extends object>(options: LocalOptions, hooks: {
+  read(): Promise<Baseline>;
+  prepare(r: Dispatch, live: Baseline): Promise<{
+    plan: Plan; record: RecordData;
+    execute(check: () => Promise<void>, seals: Seals): Promise<void>;
+  } | undefined>;
+  reconcile(id: string, attempt: RecordData & { requestDigest: string }, seals: Seals): Promise<Evidence | undefined>;
+}): Target {
+  const { policy: p, stateDir, signingKey, stop } = options;
+  const { resourceScope, target, operation } = p;
+  const seals = new Seals(stateDir, signingKey);
+  const scope = digest(resourceScope);
+  const held = async () => {
+    try { return await stop?.assertNotHeld(resourceScope) ?? 0; }
+    catch { return 1; }
+  };
+  return {
+    async read() {
+      if (await held()) throw Error('PROTECTION_HELD');
+      return hooks.read();
+    },
+    async send(request) {
+      const r = dispatch.parse(structuredClone(request));
+      const { effectId, fencingEpoch } = r;
+      const requestDigest = digest(r);
+      await exclusive(join(stateDir, scope + '.lock'), seals, async () => {
+        for (const name of [effectId + '.attempt', effectId + '.negative']) {
+          if (!seals.has(name)) continue;
+          if (seals.get<{ requestDigest: string }>(name).requestDigest !== requestDigest) throw Error('EFFECT_CONFLICT');
+          return;
+        }
+        const stale = () => seals.put(effectId + '.negative', { effectId, requestDigest, applied: 0, result: 'stale' });
+        const fence = seals.has(scope + '.fence') ? z.int().positive().parse(seals.get(scope + '.fence')) : 0;
+        if (r.resourceScope !== resourceScope || r.target !== target || r.operation !== operation || r.condition ||
+            effectId !== digest([resourceScope, target, operation, r.expectedVersion, digest(r.payload)]) ||
+            fencingEpoch <= fence || await held()) return stale();
+        const live = await hooks.read();
+        if (!permits(r, live, fence, await held())) return stale();
+        const prepared = await hooks.prepare(r, live);
+        if (!prepared || r.units !== prepared.plan.units || digest(r.payload) !== digest(prepared.plan.payload) ||
+            !permits(r, live, fence, await held())) return stale();
+        seals.advance(scope, fencingEpoch);
+        seals.put(effectId + '.attempt', { ...prepared.record, requestDigest });
+        await prepared.execute(async () => {
+          if (await held() || Date.parse(r.expiresAt) <= Date.now()) throw Error('PROTECTION_HELD');
+        }, seals);
+      });
+    },
+    async lookup(id) {
+      evidence.shape.effectId.parse(id);
+      for (const suffix of ['.negative', '.done']) if (seals.has(id + suffix)) return evidence.parse(seals.get(id + suffix));
+      if (!seals.has(id + '.attempt')) return;
+      return hooks.reconcile(id, seals.get(id + '.attempt'), seals);
+    },
+    // A native write receipt alone cannot prove recovery of the service.
+    async healthy() { return false; },
   };
 }

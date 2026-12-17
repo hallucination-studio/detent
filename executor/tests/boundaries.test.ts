@@ -1,9 +1,11 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createModelProxy, createObserve, openLab } from '../index.ts';
 import { listen } from '../server.ts';
-import { bash, identity, outputs, upstream, using } from './fixture.ts';
+import { bash, identity, observe, outputs, upstream, using, testDriver } from './fixture.ts';
+import { repository } from './hub-fixture.ts';
+import { git } from '../connectors/git.ts';
 
 it('reserves output before dispatch, pins route and auth, tracks usage and refuses leaked errors', async () => {
   const mock = await upstream(() => 'ok');
@@ -150,4 +152,74 @@ it('denies raw loopback authority even with a valid Lab bearer and a prepared ca
   expect(outputs(model.requests.at(-1)!)[0]).toContain('raw-denied');
   expect(eligible.mock.calls.length).toBeGreaterThanOrEqual(2);
   expect(authority).not.toHaveBeenCalled();
+});
+
+it('distinguishes missing JumpServer credentials from a visible configured source', async () => {
+  for (const jumpserver of [undefined, { level: 'public' as const }, { level: 'public' as const, readToken: 'token' },
+    { level: 'public' as const, baseUrl: 'http://localhost', readToken: ' ' }]) {
+    const gateway = using(await createObserve({ jumpserver }, async () => true));
+    expect(gateway.capabilities('internal').jumpserver).toBe(false);
+  }
+  const gateway = using(await createObserve({ jumpserver: {
+    level: 'internal', baseUrl: 'http://localhost', readToken: 'token' } }, async () => true));
+  expect(gateway.capabilities('public').jumpserver).toBe(false);
+  expect(gateway.capabilities('internal').jumpserver).toBe(true);
+});
+
+it('pins visible aliases in read-only inputs and keeps MCP usable after a scrubbed bash command', async () => {
+  const hub = repository(), app = repository();
+  const secret = crypto.randomUUID();
+  const sha = app.commit({ 'app.txt': 'pinned-app' });
+  const model = await upstream(req => {
+    switch (outputs(req).length) {
+      case 0: return bash('node -e "console.log(Object.keys(process.env).some(k=>/^DETENT_(OBSERVE_TOKEN|MODEL_SESSION_TOKEN|OBSERVE_URL|MODEL_PROXY_URL)$/.test(k)) ? 99999 : 12345)"');
+      case 1: return observe('capabilities');
+      case 2: return observe('git_read', { operation: 'file', path: 'app.txt', repo: 'app' });
+      case 3: return observe('git_read', { operation: 'tree', repo: 'hidden' });
+      case 4: return observe('git_read', { operation: 'file', path: 'README.md' });
+      default: return 'finished';
+    }
+  });
+  const lab = using(await openLab({ ...model.config, sources: {
+    git: { repo: hub.repo, level: 'internal' }, repos: {
+      app: { repo: app.repo, level: 'internal', readToken: secret },
+      hidden: { repo: '/unreachable', level: 'restricted' },
+    },
+  }, testDriver: { platform: testDriver.platform, prepareLaunch(spec) {
+    expect(spec.readonlyPaths).toEqual(expect.arrayContaining([join(spec.workspace, 'app'), join(spec.workspace, 'hub')]));
+    expect(JSON.parse(readFileSync(spec.instructions, 'utf8'))).toMatchObject({
+      revision: hub.sha, revisions: { app: sha, hub: hub.sha } });
+    return testDriver.prepareLaunch(spec);
+  } } }, identity, async () => true));
+  expect(lab.clean(secret)).toBe('[redacted]');
+  expect(existsSync(join(lab.workspace, 'hidden'))).toBe(false);
+  for (const alias of ['hub', 'app']) {
+    const dir = join(lab.workspace, alias);
+    expect(git(dir, ['remote', 'get-url', '--push', 'origin']).trim()).toBe('DISABLED');
+  }
+  app.commit({ 'app.txt': 'later revision' });
+  expect(readFileSync(join(lab.workspace, 'app', 'app.txt'), 'utf8')).toBe('pinned-app');
+  await lab.run('check snapshots');
+  expect(model.failures).toEqual([]);
+  const [shell, cap, visible, denied, fallback] = outputs(model.requests.at(-1)!);
+  expect(shell).toContain('12345');
+  expect(JSON.parse(cap).data).toMatchObject({ repos: ['app', 'hub'], git: true, jumpserver: false });
+  expect(JSON.parse(visible)).toMatchObject({ status: 'ok', data: 'pinned-app' });
+  expect(JSON.parse(denied)).toMatchObject({ status: 'unauthorized' });
+  expect(JSON.parse(fallback).data).toContain('Hub repository');
+});
+
+it('uses only a sole visible repo by default and redacts even hidden repo tokens', async () => {
+  const app = repository(), token = crypto.randomUUID();
+  app.commit({ 'sample.txt': 'sample ' + token });
+  const gateway = using(await createObserve({ repos: { app: { repo: app.repo, level: 'internal' },
+    private: { repo: app.repo, level: 'restricted', readToken: token } } }, async () => true));
+  const grant = gateway.issue({ ...identity, sessionId: 'repos', expiresAt: Date.now() + 60000 });
+  const result = await (await fetch(gateway.url + '/mcp', {
+    method: 'POST', headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+      authorization: 'Bearer ' + grant.token },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+      params: { name: 'observe_git_read', arguments: { operation: 'file', path: 'sample.txt' } } }),
+  })).json();
+  expect(JSON.parse(result.result.content[0].text)).toMatchObject({ status: 'ok', data: 'sample [redacted]' });
 });

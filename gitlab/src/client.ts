@@ -39,28 +39,40 @@ function topicPath({ kind, iid }: Topic) {
   return resource + positive.parse(iid);
 }
 
+export function isPermittedServiceOrigin(rawUrl: string): boolean {
+  const url = URL.parse(rawUrl);
+  if (!url || url.username || url.password || /[?#\\\s\u0000-\u001f\u007f]/.test(rawUrl)) return false;
+  if (url.protocol === 'https:') return true;
+  if (url.protocol !== 'http:') return false;
+  const host = url.hostname;
+  if (['127.0.0.1', 'localhost', '[::1]'].includes(host) ||
+    /^(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+$/.test(host)) return true;
+  const configured = process.env.GITLAB_BASE_URL?.trim() || process.env.GITLAB_URL?.trim() || process.env.JUMPSERVER_BASE_URL?.trim();
+  return !!configured && URL.parse(configured)?.hostname === host;
+}
+
 export class GitLabClient {
   readonly #api: string;
   readonly #options: GitLabOptions;
 
   constructor(options: GitLabOptions) {
-    const root = new URL(options.baseUrl);
-    if (root.username || root.password || root.search || root.hash || !(root.protocol === 'https:' ||
-        root.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(root.hostname)))
-      throw Error('INVALID_GITLAB_ROOT');
+    if (!isPermittedServiceOrigin(options.baseUrl)) throw Error('INVALID_GITLAB_ROOT');
     this.#options = { ...options };
     this.#api = options.baseUrl.replace(/\/(?:api\/v4\/?)?$/, '') + '/api/v4/projects/';
   }
 
-  async #request<T>(projectId: number, path: string, markdown?: Body, internal = false, method = 'POST'): Promise<T> {
+  async #request<T>(projectId: number, path: string, markdown?: Body, internal = false, method = 'POST',
+    issue?: { title: string; confidential?: boolean }): Promise<T> {
     const { readToken, collabToken, fetch: send = fetch } = this.#options;
     const token = markdown === undefined ? readToken : collabToken;
     if (!token?.trim()) throw new NotSent('MISSING_GITLAB_CREDENTIAL');
     let body: string | undefined;
     if (markdown !== undefined) {
       try {
-        body = JSON.stringify({ body: assemble(markdown, [readToken, collabToken, ...this.#options.secrets ?? []]),
-          ...(internal && { internal: true }) });
+        const secrets = [readToken, collabToken, ...this.#options.secrets ?? []];
+        const safe = assemble(markdown, secrets);
+        body = JSON.stringify(issue ? { title: assemble(issue.title, secrets), description: safe,
+          confidential: issue.confidential } : { body: safe, ...(internal && { internal: true }) });
       } catch { throw new NotSent('UNSAFE_REPLY'); }
     }
     const response = await send(this.#api + positive.parse(projectId) + path, {
@@ -78,6 +90,9 @@ export class GitLabClient {
     return await response.json() as T;
   }
 
+  createIssue(projectId: number, input: { title: string; description: Body; confidential?: boolean }): Promise<Issue> {
+    return this.#request<Issue>(projectId, '/issues', input.description, false, 'POST', input);
+  }
   getIssue(projectId: number, iid: number) {
     return this.#request<Issue>(projectId, topicPath({ kind: 'issue', iid }));
   }

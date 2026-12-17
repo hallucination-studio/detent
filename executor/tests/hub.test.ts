@@ -119,3 +119,39 @@ it('reloads optional Hub operations inside the operator grant and refuses redire
     }
   } finally { await host.close(); }
 });
+
+it('loads committed engineering Markdown and private HTTP sources while rejecting embedded credentials', () => {
+  const { repo, commit } = repository();
+  const file = 'skills/release-sop/SKILL.md';
+  const markdown = ['---', 'name: release-sop', 'description: Verify a rollout', '---',
+    'Read `/etc/app/config.yaml` and `/workspace/infra`.', '```bash', 'helm upgrade app ./chart --dry-run',
+    'curl http://127.0.0.1:8080/health', '```', '```yaml', 'host: localhost', 'token: ${APP_TOKEN}', '```'].join('\n');
+  const baseUrl = 'http://192.168.242.116:18080';
+  const sha = commit({ [file]: markdown, 'observe/one.yml': JSON.stringify({ ...source, baseUrl }) });
+  const env = { ONE_READ_TOKEN: 'configured-credential', GITLAB_TOKEN: 'other-credential' };
+  const hub = loadHubRepository(repo, sha, {}, env);
+  expect(hub.hubSkills).toEqual([{ name: 'release-sop', markdown }]);
+  expect(hub.sources.http?.[0].baseUrl).toBe(baseUrl);
+  for (const bad of ['glpat-xxxx', '-----BEGIN RSA PRIVATE KEY-----', 'https://a:b@host', 'APP_SECRET=literal-secret',
+    'eyJabc.def', 'configured-credential', 'other-credential']) {
+    const revision = commit({ [file]: markdown + '\n' + bad });
+    expect(() => loadHubRepository(repo, revision, {}, env)).toThrow('INVALID_HUB_MANIFEST');
+  }
+});
+
+it('keeps GitLab alias precedence and the default permission domain consistent across entry points', async () => {
+  const { gitlabSettings, settingAny } = await import('../../channels/config.ts');
+  for (const [name, value] of Object.entries({ GITLAB_BASE_URL: '', GITLAB_URL: 'http://127.0.0.1:18088',
+    GITLAB_PROJECT_ID: '', GITLAB_HUB_PROJECT_ID: '11', DETENT_PROJECT_ID: '22', GITLAB_BOT_ID: '3',
+    GITLAB_READ_TOKEN: 'read', GITLAB_COLLAB_TOKEN: '', GITLAB_TOKEN: 'collab', GITLAB_WEBHOOK_SECRET: '',
+    GITLAB_WEBHOOK_TOKEN: 'webhook', GITLAB_REPLY_KEY: '', BOT_TURN_KEY: 'reply', DETENT_PERMISSION_DOMAIN: '' }))
+    vi.stubEnv(name, value);
+  expect(gitlabSettings()).toMatchObject({ baseUrl: 'http://127.0.0.1:18088', readToken: 'read',
+    settings: { projectId: 11, botId: 3, signingKey: 'reply', permissionDomain: 'hub' } });
+  expect(settingAny('GITLAB_COLLAB_TOKEN', 'GITLAB_TOKEN')).toBe('collab');
+  expect(settingAny('GITLAB_WEBHOOK_SECRET', 'GITLAB_WEBHOOK_TOKEN')).toBe('webhook');
+  vi.stubEnv('GITLAB_HUB_PROJECT_ID', '');
+  expect(gitlabSettings().settings.projectId).toBe(22);
+  vi.stubEnv('GITLAB_PROJECT_ID', '33');
+  expect(gitlabSettings().settings.projectId).toBe(33);
+});

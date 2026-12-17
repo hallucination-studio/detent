@@ -1,3 +1,4 @@
+import { changeLimit } from './seal.ts';
 import { z } from 'zod';
 import type { Partition } from '../channels/colleague.ts';
 import { inspect, type Registration } from './connectors/registry.ts';
@@ -6,7 +7,7 @@ import type { Executor } from './execution.ts';
 import { equal, jsonBody, listen } from './server.ts';
 
 type Method = 'prepare' | 'change' | 'bind' | 'thread' | 'bound' | 'voted' | 'recordedStatus' |
-  'authorize' | 'commit' | 'status' | 'reconcile';
+  'authorizeVote' | 'authorizeByPolicy' | 'votes' | 'authorize' | 'commit' | 'status' | 'reconcile';
 type Maybe<T> = T | Promise<T>;
 type Available = (Pick<Registration, 'policy'> | Registration)[];
 export type ExecutorService = {
@@ -37,11 +38,18 @@ function invoke(executor: Executor, raw: unknown) {
       return inspect(reg, kind, limits);
     }
     case 'prepare': return executor.prepare(...z.tuple([owner, label, z.unknown()]).parse(args));
-    case 'bind': return executor.bind(...z.tuple([id, owner, label, z.int().nonnegative()]).parse(args));
-    case 'recordedStatus': case 'authorize': return executor[method](...decision.parse(args));
+    case 'bind': {
+      const fixed = [id, owner, label, z.int().nonnegative()] as const;
+      if (args.length === 4) return executor.bind(...z.tuple(fixed).parse(args));
+      const location = z.strictObject({ projectId: z.int().positive(), topic: z.strictObject({
+        kind: z.enum(['issue', 'mr']), iid: z.int().positive(),
+      }) });
+      return executor.bind(...z.tuple([...fixed, location]).parse(args));
+    }
+    case 'authorizeVote': case 'authorizeByPolicy': case 'recordedStatus': case 'authorize': return executor[method](...decision.parse(args));
     case 'commit': return executor.commit(...z.tuple([id, hash]).parse(args));
     case 'reconcile': return executor.reconcile(...z.tuple([hash]).parse(args));
-    case 'change': case 'thread': case 'bound': case 'voted': case 'status':
+    case 'votes': case 'change': case 'thread': case 'bound': case 'voted': case 'status':
       return executor[method](...z.tuple([id]).parse(args));
     default: throw Error('UNKNOWN_METHOD');
   }
@@ -61,7 +69,7 @@ export async function createExecutorServer(executor: Executor, token: string, po
     if (req.url !== '/rpc' || req.method !== 'POST') return reply(404, { ok: false, code: 'NOT_FOUND' });
     if (!equal(auth, req.headers.authorization ?? '')) return reply(403, { ok: false, code: 'FORBIDDEN' });
     try {
-      const value = await invoke(executor, await jsonBody(req, 131072));
+      const value = await invoke(executor, await jsonBody(req, changeLimit));
       reply(200, { ok: true, value: value ?? null });
     } catch { reply(400, { ok: false, code: 'EXECUTOR_REFUSED' }); }
   }, port, host);
@@ -91,11 +99,14 @@ export function createExecutorClient(baseUrl: string, token: string): ExecutorSe
     inspect: (...args) => call('inspect', args),
     prepare: (...args) => call('prepare', args),
     change: (...args) => call('change', args),
-    bind: async (...args) => { await call('bind', args); },
+    bind: async (...args) => { await call('bind', args[4] ? args : args.slice(0, 4)); },
     thread: (...args) => call('thread', args),
     bound: (...args) => call('bound', args),
     voted: (...args) => call('voted', args),
     recordedStatus: (...args) => call('recordedStatus', args),
+    votes: (...args) => call('votes', args),
+    authorizeVote: (...args) => call('authorizeVote', args),
+    authorizeByPolicy: (...args) => call('authorizeByPolicy', args),
     authorize: (...args) => call('authorize', args),
     commit: (...args) => call('commit', args),
     status: (...args) => call('status', args),

@@ -1,11 +1,8 @@
-import { readFileSync, unlinkSync, writeFileSync } from 'node:fs';
-import { hostname } from 'node:os';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
+import { isPermittedServiceOrigin } from '../../gitlab/src/index.ts';
 import type { ShrinkOnlyKillSwitch } from '../../effects/src/kill-switch.ts';
-import { digest, Seals } from '../seal.ts';
-import { equal } from '../server.ts';
+import { digest, exclusive, Seals } from '../seal.ts';
 import { gitPlan } from './git.ts';
 import { policy, type Policy } from './registry.ts';
 import { evidence, permits, type Baseline, type Dispatch, type Evidence, type Target } from './target.ts';
@@ -29,46 +26,12 @@ function trailers(raw = '') {
   if (match) return { effectId: match[1], requestDigest: match[2], epoch: Number(match[3] ?? 0) };
 }
 
-// A single trusted host owns this directory. Reap only a verifiably dead local owner.
-// The second exclusive file prevents two waiters from unlinking a successor's lock.
-async function exclusive(path: string, seals: Seals, run: () => Promise<void>) {
-  const owner = hostname() + '\n' + process.pid;
-  const create = (file: string) => {
-    try {
-      writeFileSync(file, owner + '\n' + seals.sign(file + '\n' + owner), { mode: 0o600, flag: 'wx', flush: true });
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
-      return false;
-    }
-  };
-  const deadline = Date.now() + 30000;
-  while (!create(path)) {
-    if (Date.now() >= deadline) throw Error('SCOPE_BUSY');
-    const guard = path + '.reap';
-    if (create(guard)) {
-      try {
-        const [host, pid, mac] = readFileSync(path, 'utf8').split('\n');
-        if (host === hostname() && Number(pid) > 0 && mac && equal(mac, seals.sign(path + '\n' + host + '\n' + pid))) {
-          try { process.kill(Number(pid), 0); }
-          catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') unlinkSync(path); }
-        }
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      } finally { unlinkSync(guard); }
-    }
-    await delay(40);
-  }
-  try { await run(); } finally { unlinkSync(path); }
-}
-
 export function gitlabMergeRequestTarget(options: Options): Target {
   const { projectId, baseUrl, readToken, writeToken, stateDir, signingKey, stop, fetch: send = fetch } = options;
   const p = policy.parse(options.policy);
   const { action, resourceScope } = p;
   const root = URL.parse(baseUrl);
-  if (action.kind !== 'git' || !root || root.username || root.password || /[?#]/.test(baseUrl) ||
-      !(root.protocol === 'https:' || root.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(root.hostname)) ||
+  if (action.kind !== 'git' || !root || !isPermittedServiceOrigin(baseUrl) ||
       !Number.isSafeInteger(projectId) || projectId <= 0 || !readToken?.trim() || !writeToken?.trim() ||
       readToken.trim() === writeToken.trim() || !stateDir || !signingKey || signingKey.length < 32 ||
       [readToken, writeToken].includes(signingKey)) throw Error('INVALID_GITLAB_TARGET');
@@ -76,7 +39,7 @@ export function gitlabMergeRequestTarget(options: Options): Target {
   const seals = new Seals(stateDir, signingKey);
   const scope = digest(resourceScope);
   const title = 'detent(' + p.operation + '): ' + p.target;
-  const { base, paths } = action;
+  const { base, paths, allowedBranchPrefixes } = action;
   const branchPath = (name: string) => '/repository/branches/' + encodeURIComponent(name);
   const secrets = [readToken, writeToken, signingKey];
 
@@ -122,7 +85,8 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     return result.data;
   };
   const belongs = (mr: z.infer<typeof requests>[number]) => mr.target_branch === base &&
-    (mr.source_project_id === undefined || mr.source_project_id === projectId) && /^detent\/[a-f0-9]{20}$/.test(mr.source_branch);
+    (mr.source_project_id === undefined || mr.source_project_id === projectId) &&
+    (/^detent\/[a-f0-9]{20}$/.test(mr.source_branch) || allowedBranchPrefixes?.some(p => mr.source_branch.startsWith(p)));
   async function find(effectId: string) {
     let fence = 0;
     for (let page = 1; page <= 100; page++) {
@@ -153,8 +117,10 @@ export function gitlabMergeRequestTarget(options: Options): Target {
   function matches(r: Dispatch, live: Baseline) {
     try {
       if (r.resourceScope !== resourceScope || r.target !== p.target || r.operation !== p.operation || r.condition) return false;
-      const data = r.payload as { base: string; files: Record<string, string> };
-      const plan = gitPlan({ base, paths }, { base: data.base, files: data.files }, live);
+      const { base: sha, files, deleteFiles, createBranch, treeDigest } = r.payload as {
+        base: string; files: Record<string, string>; deleteFiles?: string[]; createBranch: string; treeDigest: string };
+      const branchName = createBranch === 'detent/' + treeDigest.slice(0, 20) ? undefined : createBranch;
+      const plan = gitPlan({ base, paths, allowedBranchPrefixes }, { base: sha, files, deleteFiles, branchName }, live);
       return plan.units === r.units && digest(plan.payload) === digest(r.payload) &&
         r.effectId === digest([resourceScope, p.target, p.operation, live.version, digest(plan.payload)]);
     } catch { return false; }
@@ -190,13 +156,18 @@ export function gitlabMergeRequestTarget(options: Options): Target {
       return permits(r, live, recovering?.previousFence ?? fence, await held()) && matches(r, live);
     };
     if (!await permitted()) return refuse();
-    const { files, createBranch } = r.payload as { files: Record<string, string>; createBranch: string };
-    if (Object.entries(files).some(([file, content]) =>
-      secrets.some(key => file.includes(key) || content.includes(key)))) return refuse();
+    const { files, deleteFiles = [], createBranch } = r.payload as {
+      files: Record<string, string>; deleteFiles?: string[]; createBranch: string };
+    if (secrets.some(key => JSON.stringify(r.payload).includes(key))) return refuse();
     const suffix = '\n\ndetent-effect: ' + effectId + '\ndetent-request: ' + requestDigest + '\ndetent-fence: ' + epoch;
     const actions = [];
-    if (!recovering) for (const file_path of Object.keys(files).sort()) {
+    if (!recovering) for (const file_path of [...Object.keys(files), ...deleteFiles].sort()) {
       const existing = await apiCall('/repository/files/' + encodeURIComponent(file_path) + '?ref=' + r.expectedVersion, undefined, true);
+      if (deleteFiles.includes(file_path)) {
+        if (!existing) return refuse();
+        actions.push({ action: 'delete', file_path });
+        continue;
+      }
       actions.push({ action: existing ? 'update' : 'create', file_path, content: files[file_path] });
     }
     const head = await apiCall(branchPath(createBranch), undefined, true);

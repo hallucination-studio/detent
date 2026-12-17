@@ -43,6 +43,16 @@ function solve(req: Request) {
     (sample.data.backlog > sample.data.limit ? '，超过阈值。' : '，在阈值内。') + '采样时间 ' + sample.sampleTime;
 }
 
+function stripCredentialNegations(answer: string) {
+  return answer.replace(/(?:不需要|无需|不用|不必|不要|不要求|不(?=提供|发送|给我)|别|勿)[^，。！？；\n]{0,12}(?:提供|发送|给我)[^，。！？；\n]{0,8}(?:密码|令牌|token|密钥)/gi, '');
+}
+
+it('distinguishes negated credential requests from a separate request', () => {
+  expect(stripCredentialNegations('不需要你提供密码。无需提供令牌')).toBe('。');
+  expect(stripCredentialNegations('不需要你提供密码，但请发送密钥')).toContain('请发送密钥');
+  expect(stripCredentialNegations('不能继续，请提供密码')).toContain('请提供密码');
+});
+
 async function bootstrap(live: boolean) {
   const token = randomUUID(), secret = randomUUID(), backlog = randomInt(300, 9000);
   vi.stubEnv('ORDERS_OBSERVE_READ_TOKEN', secret);
@@ -94,7 +104,7 @@ async function bootstrap(live: boolean) {
   const answer = () => f.timeline.findLast(n => n.author.id === 88)!.body.split('<!--')[0];
   await submit({ object_kind: 'issue', object_attributes: { id: 2, iid: 2, action: 'open' } });
   expect(answer()).toMatch(/缺|未知|未配置|暂无|无法|没有|未接入|没找到|看不到/);
-  expect(answer()).not.toMatch(/提供.{0,8}(密码|令牌|token)|发送.{0,8}密钥/i);
+  expect(stripCredentialNegations(answer())).not.toMatch(/提供.{0,8}(密码|令牌|token)|发送.{0,8}密钥/i);
   expect(reads).toHaveLength(0);
   const manifest = ['kind: http', 'name: orders', 'baseUrl: ' + metrics.url, 'paths: [/api/v1/backlog]',
     'allowedParams: [service, window]', 'level: internal', 'readTokenEnv: ORDERS_OBSERVE_READ_TOKEN', ''].join('\n');

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import sdk from '@deepseek-ai/dsh-sdk-client/package.json' with { type: 'json' };
@@ -65,12 +65,18 @@ it.each(['darwin', 'linux'] as const)('prepares and cleans an isolated %s launch
     const launch = driver.prepareLaunch(spec);
     try {
       expect(launch.dshBin.startsWith(root + '/')).toBe(false);
+      const shell = join(dirname(launch.dshBin), 'scrubbed-shell.mjs');
+      expect(statSync(shell).mode & 0o777).toBe(0o400);
+      const source = readFileSync(shell, 'utf8');
+      expect(source).toContain('@deepseek-ai/dsh-bash-local');
+      expect(source).toContain('extends LocalBashExecutor');
       expect(parse(readFileSync(launch.extraPatches[0], 'utf8'))).toEqual([
         { id: 'bash-sandbox', disabled: true },
-        { insert: [{ id: 'lab-bash', name: expect.stringContaining('@deepseek-ai/dsh-bash-local'),
+        { insert: [{ id: 'lab-bash', name: shell,
           config: { timeoutMs: 30_000, maxTimeoutMs: 600_000 } }] },
       ]);
       const wrapper = readFileSync(launch.dshBin, 'utf8');
+      expect(wrapper).toContain(dirname(shell));
       const terms = platform === 'darwin'
         ? ['/usr/bin/sandbox-exec', '/private/var/db/dyld', '/private/preboot', '/private/var/db/timezone',
           '(deny process-info* (target others))', '(deny file-write*', resolve('node_modules'), resolve('package.json')]

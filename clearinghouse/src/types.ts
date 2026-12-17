@@ -1,3 +1,16 @@
+export interface GrantStep {
+  readonly stepOrdinal: number;
+  readonly effectId: string;
+  readonly targetDigest: string;
+  readonly dependsOnStepOrdinal?: number;
+  readonly resourceKeys?: readonly string[];
+}
+
+export interface PolicyEpochState {
+  readonly policyEpoch: number;
+  readonly policyDigest: string | null;
+}
+
 export interface Grant {
   grantId: string;
   issueRef: string;
@@ -9,6 +22,10 @@ export interface Grant {
   approverId: string;
   authorization?: string;
   singleUse?: boolean;
+  policyEpoch?: number;
+  approvalNoteRef?: string;
+  steps?: readonly GrantStep[];
+  resourceKeys?: readonly string[];
 }
 
 export interface Reservation {
@@ -28,11 +45,16 @@ export interface Preparation extends Pick<Reservation, 'grantId' | 'resourceScop
   effectId: string;
   targetDigest: string;
   totalCount?: number;
+  stepOrdinal?: number;
+  businessKey?: string;
+  intentDigest?: string;
+  resourceKeys?: readonly string[];
 }
 
 export type Outcome = 'CONFIRMED' | 'PROVEN_NO_EFFECT' | 'PARTIAL' | 'CLOSED_WITH_REMAINDER';
 export type AttemptState = 'RESERVED' | 'PREPARED' | 'MAY_HAVE_APPLIED' | Outcome | 'ABORTED' | 'RELEASED';
-export interface Attempt extends Required<Preparation> {
+export interface Attempt extends Preparation {
+  totalCount: number;
   state: AttemptState;
   appliedCount: number;
 }

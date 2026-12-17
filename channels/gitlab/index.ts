@@ -1,18 +1,21 @@
 import { createHmac } from 'node:crypto';
-import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { equal, jsonBody, listen } from '../../executor/server.ts';
 import { GitLabClient, internalNote, NotSent, signedReply, verifyReply, type Note, type Topic } from '../../gitlab/src/index.ts';
 import { partition, type Colleague, type Partition } from '../colleague.ts';
 import { parseShortCodeReply, lookupReply } from '../../gitlab/src/approvals.ts';
-import { deliveries } from './delivery.ts';
+import { deliveries, restrictedProgress } from './delivery.ts';
 
-import { hook, WebhookInbox } from './inbox.ts';
+import { relayEvents, trackBranch, type RelayOptions } from './relay.ts';
+import { hook, WebhookInbox, type PipelineEvent } from './inbox.ts';
 
 const id = z.int().positive();
 
-interface Options {
+interface Options extends RelayOptions {
+  allowedProjectIds?: (projectId: number) => boolean;
+  additionalProjectIds?: readonly number[];
   client: GitLabClient; brain: Colleague; projectId: number; botId: number; permissionDomain: string;
   secret: string; signingKey: string; receiptDir: string; port?: number; host?: string; ackTimeoutMs?: number; cardKey?: string;
 }
@@ -26,13 +29,23 @@ export function webhook(options: Options) {
   mkdirSync(receiptDir, { mode: 0o700, recursive: true });
   const ref = (purpose: string, raw: string) => createHmac('sha256', signingKey).update(purpose + '\n' + raw).digest('hex');
   const pending = new Map<string, Promise<void>>();
-  const delivery = brain.executor && deliveries({ ...options, cardKey: z.string().min(32).parse(options.cardKey) }, brain.executor);
-
+  const allowed = (pid: number) => pid === projectId || !!options.additionalProjectIds?.includes(pid) ||
+    options.allowedProjectIds?.(pid) === true;
+  const delivery = brain.executor && deliveries({ ...options, allowedProjectIds: allowed,
+    cardKey: z.string().min(32).parse(options.cardKey) }, brain.executor);
+  const events = relayEvents(options, allowed, respond);
   async function deliver(event: z.infer<typeof hook>) {
+    const projectId = event.project.id;
+    if (!allowed(projectId)) throw Error('WRONG_TARGET');
+    if (event.object_kind === 'pipeline') return events.pipeline(event);
+    if (event.object_kind === 'push') {
+      if (event.after !== '0'.repeat(40)) await options.onPushEvent?.(event);
+      return;
+    }
     const { object_attributes: attrs, object_kind: kind, user } = event;
     const note = kind === 'note';
     if (attrs.system || user.id === botId || (note ? attrs.action && attrs.action !== 'create' : attrs.action !== 'open')) return;
-    if (event.project.id !== projectId || note && !['Issue', 'MergeRequest'].includes(attrs.noteable_type ?? ''))
+    if (note && !['Issue', 'MergeRequest'].includes(attrs.noteable_type ?? ''))
       throw Error('WRONG_TARGET');
     const issue = note ? attrs.noteable_type === 'Issue' : kind === 'issue';
     const topic: Topic = { kind: issue ? 'issue' : 'mr',
@@ -42,7 +55,7 @@ export function webhook(options: Options) {
     const internal = note && (attrs.internal === true || attrs.confidential === true);
     if (note && attrs.type === 'DiscussionNote' && !discussionId) throw Error('MISSING_THREAD');
     async function access() {
-      if (!await client.checkSpeakerAccess(projectId, user.id, internal ? 30 : 20)) throw Error('INELIGIBLE');
+      if (!allowed(projectId) || !await client.checkSpeakerAccess(projectId, user.id, internal ? 30 : 20)) throw Error('INELIGIBLE');
       const target = await client.resolveWriteAudience(projectId, topic, { internal, sourceNoteId, speakerId: user.id, discussionId });
       if (!target.verified) throw Error('UNVERIFIED');
       return target.level;
@@ -69,13 +82,26 @@ export function webhook(options: Options) {
     }
     const room: Partition = { channel: 'gitlab', permissionDomain, projectId, topic: topic.kind + '/' + topic.iid,
       speakerId: String(user.id), audience, internal, threadScope: discussionId ? 'discussion/' + discussionId : 'timeline' };
-    const conversationRef = ref('conversation', partition(room));
-    const turnRef = ref('turn', JSON.stringify([conversationRef, kind, attrs.id]));
     if (delivery && note && discussionId) {
       const approval = parseShortCodeReply(input);
       const code = approval ?? lookupReply(input);
       if (code) return delivery.reply(code, !!approval, room, attrs.id, check);
     }
+
+    return respond(room, input, kind + '/' + attrs.id, verify, sourceNoteId);
+  }
+
+  async function respond(room: Partition, input: string, key: string, verify: () => Promise<boolean>, sourceNoteId?: number,
+    halt = false, repair?: PipelineEvent) {
+    const projectId = Number(room.projectId);
+    const [kind, iid] = room.topic.split('/');
+    const topic: Topic = { kind: z.enum(['issue', 'mr']).parse(kind), iid: id.parse(Number(iid)) };
+    const { internal, threadScope } = room;
+    const discussionId = threadScope === 'timeline' ? undefined : threadScope.split('/')[1];
+    const check = async () => { if (!await verify()) throw Error('AUDIENCE_CHANGED'); };
+    const conversationRef = ref('conversation', partition(room));
+    const turnRef = ref('turn', JSON.stringify([conversationRef, ...(
+      key.includes('/') ? [key.split('/')[0], Number(key.split('/')[1])] : ['wake', key])]));
 
     async function discover() {
       for (let page = 1; ; page++) {
@@ -94,13 +120,15 @@ export function webhook(options: Options) {
       }
     }
     async function publish() {
+      const privateNotice = join(receiptDir, turnRef + '.notice');
+      if (existsSync(privateNotice)) return;
       const prior = await discover();
       if (prior?.phase === 'sealed') return;
       let running = prior?.candidate;
       const reply = (body: string, phase: 'running' | 'sealed', status: 'working' | 'done' | 'blocked' | 'waiting_approval') =>
         signedReply(body, { v: 1, conversationRef, turnRef, phase, status, time: new Date().toISOString() },
           signingKey, [options.secret]);
-      async function send(parts: ReturnType<typeof reply>) {
+      async function send(parts: ReturnType<typeof reply> | string) {
         if (running) {
           await check();
           const current = await client.getNote(projectId, topic, running.id);
@@ -134,20 +162,52 @@ export function webhook(options: Options) {
       let status: 'done' | 'blocked' | 'waiting_approval' = 'done';
       const changes = new Set<string>();
       try {
-        output = await brain.ask(room, input, verify, id => changes.add(id));
+        if (halt) { output = input; status = 'blocked'; }
+        else output = await brain.ask(room, input, verify, id => changes.add(id), sourceNoteId);
       } catch {
         output = '这轮没能取得完整答案，结论仍未知。';
         status = 'blocked';
       } finally { clearTimeout(timer); }
       await progress;
-      if (delivery) for (const id of changes) {
-        const current = await delivery.preview(id, room, check);
+      let hidden = false;
+      let repaired = false;
+      if (delivery && brain.executor) for (const id of changes) {
+        const executor = brain.executor;
+        const c = await executor.change(id);
+        const { policy } = (await executor.available(room)).find(r => r.policy.operation === c.operation) ?? {};
+        const a = policy?.action;
+        const state = c.payload as Record<string, unknown>;
+        const repairable = repair && !repaired && a?.kind === 'gitlab_ops' && a.op === 'append_commit_cas' &&
+          repair.project.id === a.projectId && state.sourceSha === repair.object_attributes.sha &&
+          state.sourceBranch === repair.object_attributes.ref && (!repair.merge_request || state.mrIid === repair.merge_request.iid);
+        if (policy?.delegatedAutoApprove && (repairable || a?.kind === 'jumpserver_v4') && !await executor.voted(id)) {
+          await check();
+          const grantId = await Promise.resolve(executor.authorizeByPolicy(id, policy.operation)).catch(() => undefined);
+          if (grantId) {
+            const result = await executor.commit(id, grantId);
+            if (repairable) {
+              repaired = true;
+              if (result.execution === 'confirmed') await trackBranch(options.relay, executor, c, sourceNoteId);
+            }
+            status = result.execution === 'confirmed' ? 'done' : 'blocked';
+            output = status === 'done' ? '执行端已确认策略授权的变更，业务结果仍需复查。' :
+              '策略授权的变更尚未确认完成，请先查证执行结果。';
+            continue;
+          }
+        }
+        const current = await delivery.preview(id, room, check, false);
+        if (current === 'restricted') { hidden = true; continue; }
         if (status === 'done' || current === 'blocked') status = current;
       }
       if (progress && !running) {
         const remote = await discover();
         if (remote?.phase === 'sealed') return;
         running = remote?.candidate;
+      }
+      if (hidden) {
+        await send(restrictedProgress);
+        writeFileSync(privateNotice, '', { flag: 'wx', mode: 0o600, flush: true });
+        return;
       }
       let final;
       try { final = reply(changes.size ? '**AI 研判**\n\n' + output : output, 'sealed', status); }
@@ -160,19 +220,24 @@ export function webhook(options: Options) {
     try { await task; } finally { if (pending.get(conversationRef) === task) pending.delete(conversationRef); }
   }
 
-  return async (raw: unknown) => {
+  return Object.assign(async (raw: unknown) => {
     const parsed = hook.safeParse(raw);
     if (!parsed.success) return 400;
     try { await deliver(parsed.data); return 204; }
     catch { return 409; }
-  };
+  }, { poll: events.poll });
 }
 
 export async function createGitLabWebhookServer(options: Options) {
   const ack = z.int().min(0).max(9000).optional().parse(options.ackTimeoutMs);
-  const inbox = new WebhookInbox(options.receiptDir, webhook(options));
+  const handler = webhook(options);
+  const inbox = new WebhookInbox(options.receiptDir, handler);
   const server = await listen(async (req, res) => {
-    if (req.url !== '/webhook' || req.method !== 'POST') { res.writeHead(404).end(); return; }
+    if (req.url === '/healthz' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (!['/webhook', '/webhooks/gitlab'].includes(req.url ?? '') || req.method !== 'POST') { res.writeHead(404).end(); return; }
     if (!equal(options.secret, String(req.headers['x-gitlab-token'] ?? ''))) { res.writeHead(403).end(); return; }
     let event;
     try { event = await jsonBody(req); }
@@ -181,5 +246,9 @@ export async function createGitLabWebhookServer(options: Options) {
   }, options.port, options.host);
   try { inbox.recover(); }
   catch (error) { server.close(); await inbox.close(); throw error; }
-  return { ...server, async close() { server.close(); await inbox.close(); } };
+  let polling: Promise<void> | undefined;
+  const timer = options.relay && setInterval(() => {
+    polling ??= handler.poll().catch(() => console.error('RELAY_POLL_PENDING')).finally(() => { polling = undefined; });
+  }, 15000).unref();
+  return { ...server, async close() { clearInterval(timer); server.close(); await inbox.close(); await polling; } };
 }

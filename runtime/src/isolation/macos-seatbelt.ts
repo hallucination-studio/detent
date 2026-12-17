@@ -22,10 +22,10 @@ export class MacosSeatbeltIsolationDriver implements IsolationDriver {
     writable.push('/dev/null');
     const inputs = readOnlyInputs(spec).map(p => realpathSync(p));
     const shell = createRequire(manifest).resolve('@deepseek-ai/dsh-bash-local');
-    return launcher('macos-seatbelt', shell, patch => {
+    return launcher('macos-seatbelt', shell, (_patch, dir) => {
       const readable = [...writable, '/dev', '/bin', '/usr', '/System', '/Library', '/opt/homebrew',
         '/private/etc', '/private/var/db/timezone', '/private/var/db/dyld', '/private/preboot',
-        join(repo, 'node_modules'), join(repo, 'package.json'), ...inputs, patch];
+        join(repo, 'node_modules'), join(repo, 'package.json'), ...inputs, dir];
       const policy = [
         '(version 1)', '(allow default)', '(deny file-read-data file-write*)',
         '(allow file-read-data (literal "/") ' + paths(readable) + ')',

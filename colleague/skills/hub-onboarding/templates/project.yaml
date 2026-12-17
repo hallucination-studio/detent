@@ -1,0 +1,44 @@
+# 复制到 projects/<id>.yaml。用真实项目、已核实的成员 ID 和资产替换所有示例。
+id: example
+appProjectId: 101
+helmProjectId: 102
+ansibleProjectId: 103
+owners:
+  project: ['gitlab:41', 'gitlab:42']
+  environments:
+    dev:  { owners: ['gitlab:41'], autoApprove: true }
+    pre:  { owners: ['gitlab:42'] }
+    prod: { owners: ['gitlab:41', 'gitlab:42'], minApprovers: 1 }
+
+# GitLab 保护 main，允许 Bot 与人共同合并，禁止强推。示例作业名需与实际流水线一致。
+promotion:
+  sourceBranch: dev
+  targetBranch: main
+  autoMerge: true
+  requireGreenPipeline: true
+  requiredJobs: [test, build]
+  allowedPaths: ['src/**', 'tests/**']
+
+jumpserver:
+  defaultUpdateChannel: job_center
+  defaultInspectChannel: shell
+  environments:
+    dev:
+      assets: [dev-runner]
+      account: ops
+      updateChannel: job_center
+      command: helm upgrade --install example ./charts/example -f ./values/dev.yaml
+    pre:
+      assets: [pre-runner]
+      inspectChannel: shell
+      playbookPath: playbooks/site.yml
+    prod:
+      assets: [prod-runner]
+      updateChannel: job_center
+      # 先核对模板绑定的资产、版本来源与账号。也可换成固定的 command 或 playbookPath。
+      jobTemplateId: prod-rollout
+
+# 在 capabilities/ 中登记同名的只读来源、允许路径与最大样本年龄。
+probes:
+  dev:  { source: monitoring, path: /example/dev/health, expectedFields: { ready: true } }
+  prod: { source: monitoring, path: /example/prod/health, expectedFields: { ready: true } }

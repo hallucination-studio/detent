@@ -28,6 +28,7 @@ WORKDIR /assets
 COPY package.json ./
 COPY clearinghouse/migrations/ clearinghouse/migrations/
 COPY effects/migrations/ effects/migrations/
+COPY executor/migrations/ executor/migrations/
 # COPY of directory contents otherwise creates the destination roots as 0755.
 RUN mkdir dist node_modules && chmod -R a+rX,a-w /assets
 

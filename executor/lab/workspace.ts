@@ -9,7 +9,7 @@ import { selectIsolationDriver, type IsolationDriver, type IsolationLaunch } fro
 import { materializeReadOnlySnapshot, syncRepoMirror } from '../connectors/git.ts';
 import { loadHubRepository } from '../hub.ts';
 import { visible } from '../connectors/types.ts';
-import { createObserve, type Sources } from '../observe.ts';
+import { createObserve, type WatchTools, type Sources } from '../observe.ts';
 import { createModelProxy } from './model-proxy.ts';
 import { digest } from '../seal.ts';
 import { memoryPartition, type Principal } from './memory.ts';
@@ -24,6 +24,8 @@ export interface LabConfig {
   sources?: Sources;
   skillsDir?: string;
   memoryDir?: string;
+  sessionId?: string;
+  watchTools?: WatchTools;
   skillContracts?: SkillContracts;
   testDriver?: IsolationDriver;
 }
@@ -45,7 +47,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
   const driver = testDriver ?? selectIsolationDriver();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'detent-lab-')));
   const ttlMs = 15 * 60_000;
-  const sessionId = 'session-' + randomUUID().replaceAll('-', '');
+  const sessionId = config.sessionId ?? 'session-' + randomUUID().replaceAll('-', '');
   const expiresAt = Date.now() + ttlMs;
   let closed = false;
   const active = () => !closed && Date.now() < expiresAt;
@@ -72,13 +74,36 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const git = configured.git;
     const revision = git && visible(git.level, identity.audience) ? syncRepoMirror(git.repo, git) : undefined;
     const hub = git && revision ? loadHubRepository(git.repo, revision, { ...configured, git: { ...git, ref: revision } }) : undefined;
-    const sources = hub?.sources ?? configured;
+    const sources = { ...hub?.sources ?? configured };
+    const snapshots: string[] = [];
+    const revisions: Record<string, string> | undefined = configured.repos && Object.create(null);
     for (const skill of hub?.hubSkills ?? []) {
       const dir = join(roomSkills, skill.name);
       mkdirSync(dir, { mode: 0o700 });
       writeFileSync(join(dir, 'SKILL.md'), skill.markdown, { mode: 0o400, flag: 'wx' });
+      if (skill.scripts) {
+        const scripts = join(dir, 'scripts');
+        mkdirSync(scripts, { mode: 0o700 });
+        for (const [name, body] of Object.entries(skill.scripts))
+          writeFileSync(join(scripts, name), body, { mode: 0o400, flag: 'wx' });
+      }
     }
-    if (git && revision) materializeReadOnlySnapshot(git.repo, workspace, revision);
+    if (configured.repos && revisions) {
+      sources.repos = { ...configured.repos };
+      if (git && revision && !Object.hasOwn(configured.repos, 'hub'))
+        sources.repos.hub = { ...git, ref: revision, remoteUrl: undefined };
+      for (const [alias, source] of Object.entries(sources.repos)) {
+        if (!visible(source.level, identity.audience)) continue;
+        if (!/^[a-zA-Z0-9._-]{1,64}$/.test(alias) || ['.', '..', '.git'].includes(alias.toLowerCase()))
+          throw Error('INVALID_REPO_ALIAS');
+        const sha = syncRepoMirror(source.repo, source);
+        const dir = join(workspace, alias);
+        mkdirSync(dir, { mode: 0o700 });
+        revisions[alias] = materializeReadOnlySnapshot(source.repo, dir, sha);
+        sources.repos[alias] = { ...source, ref: sha };
+        snapshots.push(dir);
+      }
+    } else if (git && revision) materializeReadOnlySnapshot(git.repo, workspace, revision);
     const profile = installProfile(sessionHome, plugins, !testDriver && driver.platform === 'linux');
     // PTC cannot nest Seatbelt. Only the outer-driver launch receives this overlay.
     const policy = join(root, 'isolation.patch.yml');
@@ -86,11 +111,13 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       '- id: sandbox-policy', '  config:', '    mode: danger-full-access', '    workspaceRoot: !!js process.cwd()',
       '- id: approval', '  config:', '    policy: ask',
     ].join('\n'), { mode: 0o400 });
-    const observe = await createObserve(sources, eligible, tools);
+    const observe = await createObserve(sources, eligible, tools, config.watchTools);
     cleanup.push(observe.close);
     const reads = observe.issue({ ...identity, sessionId, expiresAt });
     const credentials = [config.apiKey, reads.token, git?.readToken ?? '', sources.jumpserver?.readToken ?? '',
-      ...hub?.extraSecrets ?? [], ...(configured.http ?? []).map(source => source.readToken ?? '')];
+      sources.gitlab?.readToken ?? '', sources.jumpserver?.accessKeySecret ?? '',
+      ...hub?.extraSecrets ?? [], ...(configured.http ?? []).map(source => source.readToken ?? ''),
+      ...Object.values(configured.repos ?? {}).map(source => source.readToken ?? '')];
     const proxy = await createModelProxy({ apiKey: config.apiKey, baseUrl: config.baseUrl, provider, eligible, secrets: credentials });
     cleanup.push(proxy.close);
     const inference = proxy.issue({ sessionId, allowedModels: [model], maxRequests: 64,
@@ -101,14 +128,14 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const context = join(root, 'context.json');
     function updateContext(commitments: string[]) {
       writeFileSync(context, JSON.stringify({ channel: identity.channel, speakerId: identity.speakerId,
-        audience: identity.audience, revision, capabilities: observe.capabilities(identity.audience),
+        audience: identity.audience, revision, revisions, capabilities: observe.capabilities(identity.audience),
         time: new Date().toISOString(), expiresAt: new Date(expiresAt).toISOString(), commitments }), { mode: 0o400 });
     }
     updateContext([]);
     launch = driver.prepareLaunch({ workspace, sessionHome, tmpDir, instructions: context,
       memory: memory && { root: memory.root, history: memory.history, origin: memory.origin },
       // DSH rewrites cordis.yml at boot. Protect the profile inputs individually.
-      patches: [], readonlyPaths: [plugins, policy, roomSkills, join(profile, 'package.json'), join(profile, 'cordis.patch.yml')],
+      patches: [], readonlyPaths: [...snapshots, plugins, policy, roomSkills, join(profile, 'package.json'), join(profile, 'cordis.patch.yml')],
       skillsDir: config.skillsDir,
       allowedEndpoints: [proxy, observe].map(({ port }) => ({ host: '127.0.0.1', port })) });
     cleanup.push(launch.cleanup);
@@ -131,11 +158,19 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
         && await eligible() ? 'allowed-once' : 'rejected',
     }));
     await dsh.start();
+    if (memory && config.sessionId) {
+      // A working-directory request creates an unknown session. Restore first so
+      // it cannot shadow the existing history after a Lab has been discarded.
+      try { await dsh.resumeSession(sessionId); }
+      catch (error) {
+        if (!(error instanceof Error) || error.message !== 'session "' + sessionId + '" not found') throw error;
+      }
+    }
     // Native session_search compares header.cwd. Keep that origin stable while
     // every command, edit and child starts in a fresh, disposable checkout.
     if (memory && await dsh.session(sessionId).setWorkingDirectory(workspace) !== workspace)
       throw Error('WORKSPACE_MISMATCH');
-    return { workspace, sessionHome, tmpDir, expiresAt, revision, close, clean, usage: inference.usage, isolation: launch.describe(),
+    return { sessionId, workspace, sessionHome, tmpDir, expiresAt, revision, revisions, close, clean, usage: inference.usage, isolation: launch.describe(),
       async run(input: string, commitments: string[] = []) {
         if (!await eligible()) throw Error('ACCESS_DENIED');
         chmodSync(context, 0o600);

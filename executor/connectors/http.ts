@@ -1,7 +1,8 @@
-import type { Classification } from '../../gitlab/src/index.ts';
-import { observation, queryString, readEndpoint, visible, type Limits } from './types.ts';
+import { isPermittedServiceOrigin, type Classification } from '../../gitlab/src/index.ts';
+import { observation, queryString, readEndpoint, responseBytes, visible, type Limits } from './types.ts';
 import { z } from 'zod';
-import type { Plan } from './target.ts';
+import { digest } from '../seal.ts';
+import { sealedTarget, type Baseline, type LocalOptions, type Plan, type Target } from './target.ts';
 
 export interface HttpSource {
   name: string;
@@ -106,4 +107,116 @@ export function httpPlan(policy: z.infer<typeof destination>, input: unknown): P
   const { method, quota } = policy;
   return { payload: { url: url.href, method, quota, body: parameters(policy.fields, input) }, units: 1,
     impact: '向登记地址发 1 次 ' + method + ' 请求，目标累计限额 ' + quota + ' 次。' };
+}
+
+export const httpRoutes = z.strictObject({
+  readPath: z.string(), writePath: z.string(), writeMethod: z.enum(['POST', 'PUT', 'PATCH']).optional(),
+  reconcilePath: z.string().optional(), idempotencyHeader: z.string().regex(/^[a-zA-Z][a-zA-Z0-9-]*$/).optional(),
+});
+type HttpOptions = LocalOptions & z.infer<typeof httpRoutes> & { baseUrl: string; readToken?: string; writeToken?: string };
+
+export function declarativeHttpTarget(options: HttpOptions): Target {
+  const { baseUrl, readToken, writeToken, readPath, writePath, reconcilePath, policy: { action },
+    writeMethod = 'POST', idempotencyHeader = 'Idempotency-Key', fetch: send = fetch } = options;
+  if (readToken && readToken === writeToken || !isPermittedServiceOrigin(baseUrl) || action.kind !== 'http' || action.method !== writeMethod ||
+      !/^[a-zA-Z][a-zA-Z0-9-]*$/.test(idempotencyHeader) ||
+      ['authorization', 'content-type', 'content-length', 'cookie', 'host', 'if-match', 'transfer-encoding',
+        'connection', 'proxy-authorization'].includes(idempotencyHeader.toLowerCase())) throw Error('INVALID_HTTP_TARGET');
+  const endpoint = (path: string) => {
+    if (!/^\/(?!\/)/.test(path) || /[\\?#\s\u0000-\u001f]|\.\.|%(?:25|2e|2f|5c)/i.test(path)) throw Error('INVALID_HTTP_PATH');
+    return baseUrl.replace(/\/$/, '') + path;
+  };
+  const readUrl = endpoint(readPath), writeUrl = endpoint(writePath);
+  const reconcileUrl = reconcilePath === undefined ? undefined : endpoint(reconcilePath);
+  if (new URL(writeUrl).href !== new URL(action.url).href) throw Error('HTTP_DESTINATION_MISMATCH');
+  const auth = (token?: string): Record<string, string> => token ? { Authorization: 'Bearer ' + token } : {};
+  async function get(url: string) {
+    try {
+      const response = await send(url, { method: 'GET', headers: auth(readToken), signal: AbortSignal.timeout(8000), redirect: 'error' });
+      if (response.status !== 200) { await response.body?.cancel(); throw Error('NO_PROOF'); }
+      const raw = (await responseBytes(response, 2 << 20)).toString();
+      if ([readToken, writeToken, options.signingKey].some(key => key && raw.includes(key))) throw Error('UNSAFE_RESPONSE');
+      return { data: JSON.parse(raw) as unknown, etag: response.headers.get('etag') };
+    } catch { throw Error('HTTP_READ_FAILED'); }
+  }
+  return sealedTarget(options, {
+    async read(): Promise<Baseline> {
+      const { data, etag } = await get(readUrl);
+      return { contract: 'detent-cas-v1', version: digest(data), state: data, metrics: { etag },
+        stopVerified: true, stop: '停止后续请求，通过登记的只读地址核实当前状态' };
+    },
+    async prepare(r, live) {
+      const { effectId } = r;
+      const plan = httpPlan(action, (r.payload as { body: unknown }).body);
+      const { etag } = live.metrics as { etag: string | null };
+      const body = JSON.stringify((plan.payload as { body: unknown }).body);
+      if ([readToken, writeToken, options.signingKey].some(key => key && body.includes(key))) return;
+      return { plan, record: {}, async execute(check, seals) {
+        await check();
+        const res = await send(writeUrl, { method: writeMethod, redirect: 'error', signal: AbortSignal.timeout(8000),
+          body, headers: { ...auth(writeToken), 'Content-Type': 'application/json', [idempotencyHeader]: effectId,
+            ...(etag && !etag.startsWith('W/') && { 'If-Match': etag }) } }).catch(() => { throw Error('SEND_UNCERTAIN'); });
+        await res.body?.cancel();
+        const definitive = res.status >= 400 && res.status < 500 && ![408, 409, 425, 429].includes(res.status);
+        if (!res.ok && !definitive) throw Error('SEND_UNCERTAIN');
+        if (res.status === 202) return;
+        seals.put(effectId + '.done', { effectId, requestDigest: digest(r), applied: res.ok ? 1 : 0,
+          result: res.ok ? 'applied' : res.status === 412 ? 'stale' : 'rejected' });
+      } };
+    },
+    async reconcile(effectId, { requestDigest }) {
+      if (!reconcileUrl) return;
+      const result = await get(reconcileUrl.replaceAll('{effectId}', effectId)).catch(() => undefined);
+      const proof = z.object({ effectId: z.string().optional(), applied: z.union([z.boolean(), z.number()]).optional(),
+        status: z.string().optional(), result: z.string().optional() }).safeParse(result?.data);
+      if (!proof.success || (proof.data.effectId !== undefined || !reconcileUrl.includes('{effectId}')) &&
+          proof.data.effectId !== effectId) return;
+      const status = proof.data.status ?? proof.data.result;
+      if (status && !['applied', 'success', 'rejected'].includes(status)) return;
+      if (status === 'rejected' && proof.data.applied) return;
+      if (status === 'rejected') return { effectId, requestDigest, applied: 0, result: 'rejected' };
+      if (proof.data.applied === false || proof.data.applied === 0) return;
+      if (proof.data.applied === true || proof.data.applied === 1 || status === 'applied' || status === 'success')
+        return { effectId, requestDigest, applied: 1, result: 'applied' };
+    },
+  });
+}
+
+export const probe = z.strictObject({ kind: z.literal('http_probe'), source: z.string().min(1),
+  path: z.string().startsWith('/'), expectedFields: z.record(z.string(), z.unknown()) });
+
+export function probePlan(action: z.infer<typeof probe>, input: unknown): Plan {
+  const candidate = z.strictObject({ version: z.string().min(1).max(256).optional() }).parse(input);
+  return { units: 1, payload: { ...action, ...candidate }, impact: '只读回查 ' + action.source + ' 的新鲜样本与预期字段。' };
+}
+
+export function probeTarget(options: LocalOptions, source: HttpSource): Target {
+  const action = probe.parse(options.policy.action);
+  const observer = new HttpObserver([source], { timeoutMs: 8000, maxBytes: 65536, maxRows: 100,
+    maxWindowSeconds: 86400, maxRequestsPerMinute: 30 });
+  if (action.source !== source.name || !source.paths.includes(action.path) ||
+      !visible(source.level, options.policy.level) || !Object.keys(action.expectedFields).length) throw Error('INVALID_PROBE');
+  async function sample(since: number, version?: string) {
+    const r = await observer.read(action.source, action.path, options.policy.level);
+    if (r.status !== 'ok' || r.truncated || r.stale !== false || !r.sampleTime ||
+        Date.parse(r.sampleTime) < since || !r.data || typeof r.data !== 'object') return;
+    const data = r.data as Record<string, unknown>;
+    return (!version || data.version === version) && Object.entries(action.expectedFields)
+      .every(([key, value]) => Object.hasOwn(data, key) && digest(data[key]) === digest(value));
+  }
+  const state = { ...action, origin: source.baseUrl, freshness: source.maxStalenessSeconds };
+  const target = sealedTarget<{ since: number; version?: string }>(options, {
+    async read() { return { contract: 'detent-cas-v1', state, version: digest(state), stopVerified: true, stop: '停止后续操作' }; },
+    async prepare(r) {
+      const version = z.string().optional().parse((r.payload as { version?: string }).version);
+      return { plan: probePlan(action, { version }), record: { since: Date.now(), version }, async execute(check) { await check(); } };
+    },
+    async reconcile(effectId, { since, version, requestDigest }) {
+      const ok = await sample(since, version);
+      if (ok === undefined) return;
+      return { effectId, requestDigest, applied: ok ? 1 : 0, result: ok ? 'applied' : 'rejected' };
+    },
+  });
+  target.healthy = async effectId => (await target.lookup(effectId))?.result === 'applied';
+  return target;
 }

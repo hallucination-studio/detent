@@ -1,5 +1,7 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import { closeSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { hostname } from 'node:os';
+import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import { equal } from './server.ts';
 
@@ -33,13 +35,28 @@ export class Seals {
   sign(value: string) { return createHmac('sha256', this.key).update(value).digest('hex'); }
 
   private path(id: string) {
-    if (!/^(?:D-[A-F0-9]{8}\.(change|thread|vote|stale)|[a-f0-9]{64}\.(fence|negative|attempt))$/.test(id))
+    if (!/^(?:D-[A-F0-9]{8}\.(change|thread|vote|votes|stale)|[a-f0-9]{64}\.(fence|negative|attempt|task|done|composite))$/.test(id))
       throw Error('BAD_REFERENCE');
     return join(this.dir, id);
   }
 
   put(id: string, data: unknown) {
     this.write(id, data, false);
+  }
+
+  async voting<T>(id: string, run: () => Promise<T>) {
+    let result!: T;
+    await exclusive(this.path(id + '.votes') + '.lock', this, async () => { result = await run(); });
+    return result;
+  }
+
+  appendVote(id: string, vote: import('./change.ts').Vote) {
+    const name = id + '.votes';
+    const prior = this.has(name) ? this.get<import('./change.ts').Vote[]>(name) : [];
+    if (prior.some(v => v.approver === vote.approver || v.source === vote.source)) throw Error('DUPLICATE_APPROVER');
+    const votes = [...prior, vote];
+    this.write(name, votes, true);
+    return votes;
   }
 
   // The caller owns the exclusive scope lock. Only the signed high-water mark is replaceable.
@@ -53,7 +70,7 @@ export class Seals {
   private write(id: string, data: unknown, replace: boolean) {
     const dest = this.path(id);
     const body = canonical(data);
-    if (Buffer.byteLength(body) > 131072) throw Error('TOO_LARGE');
+    if (Buffer.byteLength(body) > (id.endsWith('.change') ? changeLimit : 131072)) throw Error('TOO_LARGE');
     const temp = join(this.dir, randomBytes(16).toString('hex'));
     writeFileSync(temp, this.sign(id + '\n' + body) + '\n' + body, { flag: 'wx', mode: 0o400, flush: true });
     if (replace) renameSync(temp, dest);
@@ -78,4 +95,40 @@ export class Seals {
       throw error;
     }
   }
+}
+
+// 128 files at 256 KiB, plus JSON escaping and envelope metadata.
+export const changeLimit = 68 * 1024 * 1024;
+
+// A single trusted host owns this directory. Reap only a verifiably dead local owner.
+// The second exclusive file prevents two waiters from unlinking a successor's lock.
+export async function exclusive(path: string, seals: Seals, run: () => Promise<void>) {
+  const owner = hostname() + '\n' + process.pid;
+  const create = (file: string) => {
+    try {
+      writeFileSync(file, owner + '\n' + seals.sign(file + '\n' + owner), { mode: 0o600, flag: 'wx', flush: true });
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      return false;
+    }
+  };
+  const deadline = Date.now() + 30000;
+  while (!create(path)) {
+    if (Date.now() >= deadline) throw Error('SCOPE_BUSY');
+    const guard = path + '.reap';
+    if (create(guard)) {
+      try {
+        const [host, pid, mac] = readFileSync(path, 'utf8').split('\n');
+        if (host === hostname() && Number(pid) > 0 && mac && equal(mac, seals.sign(path + '\n' + host + '\n' + pid))) {
+          try { process.kill(Number(pid), 0); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code === 'ESRCH') unlinkSync(path); }
+        }
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      } finally { unlinkSync(guard); }
+    }
+    await delay(40);
+  }
+  try { await run(); } finally { unlinkSync(path); }
 }

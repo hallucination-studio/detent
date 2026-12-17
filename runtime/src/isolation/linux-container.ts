@@ -62,7 +62,8 @@ export class LinuxContainerIsolationDriver implements IsolationDriver {
       throw Error('PROXY_NETWORK_REQUIRED');
     // Keep the namespace offline. Each mounted socket has exactly one fixed destination.
     const relays: Server[] = [];
-    return launcher('linux-container', '@deepseek-ai/dsh-bash-local', (patch, dir) => {
+    const shell = '/opt/dsh/node_modules/@deepseek-ai/dsh-bash-local/lib/index.js';
+    return launcher('linux-container', shell, (_patch, dir) => {
       const forwards = endpoints(spec).map(({ host, port }, index) => {
         const path = join(dir, 'relay-' + index);
         const relay = createServer(client => {
@@ -76,7 +77,7 @@ export class LinuxContainerIsolationDriver implements IsolationDriver {
         relay.listen(path);
         return { path, port };
       });
-      const args = buildLinuxContainerArgs({ ...spec, patches: [...spec.patches, patch] }, this.config);
+      const args = buildLinuxContainerArgs({ ...spec, readonlyPaths: [...spec.readonlyPaths, dir] }, this.config);
       if (forwards.length) {
         const entry = join(dir, 'entry.mjs');
         writeFileSync(entry, [
@@ -92,7 +93,7 @@ export class LinuxContainerIsolationDriver implements IsolationDriver {
           '}',
           'spawn("dsh", process.argv.slice(2), { stdio: "inherit" }).on("exit", code => process.exit(code ?? 1));',
         ].join('\n'), { mode: 0o400 });
-        args.splice(-3, 3, ...mount(dir, true), '--entrypoint', 'node', args.at(-1)!, entry);
+        args.splice(-3, 3, '--entrypoint', 'node', args.at(-1)!, entry);
       }
       return [bin, '--host', socket, ...args];
     }, () => relays.forEach(server => server.close()));

@@ -57,9 +57,21 @@ export function launcher(label: string, shellPlugin: string,
   };
   try {
     const patch = join(dir, 'confined-shell.patch.yml');
+    const shell = join(dir, 'scrubbed-shell.mjs');
+    writeFileSync(shell, [
+      'import { LocalBashExecutor } from ' + JSON.stringify(shellPlugin) + ';',
+      'const keys = ["DETENT_OBSERVE_TOKEN", "DETENT_MODEL_SESSION_TOKEN", "DETENT_OBSERVE_URL", "DETENT_MODEL_PROXY_URL"];',
+      'const clean = env => Object.fromEntries(Object.entries(env ?? {}).filter(([key]) => !keys.includes(key)));',
+      'export default class ScrubbedShell extends LocalBashExecutor {',
+      '  execute(spec) {',
+      '    return this.executeArgv({ ...spec, env: clean(spec.env), dshEnv: clean(spec.dshEnv) },',
+      '      ["/usr/bin/env", ...keys.flatMap(key => ["-u", key]), "bash", "-c", spec.command]);',
+      '  }',
+      '}',
+    ].join('\n'), { mode: 0o400 });
     writeFileSync(patch, [
       '- id: bash-sandbox', '  disabled: true', '- insert:', '    - id: lab-bash',
-      '      name: ' + JSON.stringify(shellPlugin),
+      '      name: ' + JSON.stringify(shell),
       '      config:', '        timeoutMs: 30000', '        maxTimeoutMs: 600000',
     ].join('\n'), { mode: 0o400 });
     const dshBin = join(dir, 'launch.mjs');

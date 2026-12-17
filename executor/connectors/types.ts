@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { redactOutbound, type Classification } from '../../gitlab/src/index.ts';
+import { isPermittedServiceOrigin, redactOutbound, type Classification } from '../../gitlab/src/index.ts';
 
 export const classification = z.enum(['public', 'internal', 'confidential', 'restricted']);
 export function visible(level: Classification, ceiling: Classification) {
@@ -8,7 +8,7 @@ export function visible(level: Classification, ceiling: Classification) {
 
 export interface ObservationEnvelope {
   status: 'ok' | 'unconfigured' | 'unauthorized' | 'unavailable' | 'conflicting_evidence';
-  connector: 'jumpserver' | 'http' | 'git' | 'observe' | 'db' | 'deploy';
+  connector: 'jumpserver' | 'http' | 'git' | 'gitlab' | 'observe' | 'db' | 'deploy';
   source: string;
   observedAt: string;
   sampleTime?: string;
@@ -56,8 +56,7 @@ export function queryString(query: Record<string, string>) {
 export async function readEndpoint(root: string, path: string, token: string | undefined, limits: Limits,
   method: 'GET' | 'HEAD' = 'GET', query?: Record<string, string>) {
   const url = new URL(root);
-  if (url.username || url.password || url.search || url.hash ||
-      !(url.protocol === 'https:' || url.protocol === 'http:' && ['localhost', '127.0.0.1', '::1', '[::1]'].includes(url.hostname))
+  if (!isPermittedServiceOrigin(root)
       || !/^\/(?!\/)/.test(path) || /[\\?#]|\.\.|%(?:2e|2f|5c)/i.test(path)) throw Error('INVALID_SOURCE');
   url.pathname = url.pathname.replace(/\/$/, '') + path;
   if (query && Object.keys(query).length) url.search = queryString(query);
@@ -85,4 +84,14 @@ export async function readEndpoint(root: string, path: string, token: string | u
   } catch { data = clean.data; }
   return { status: response.status, data, truncated: truncated || clean.truncated,
     sample: response.headers.get('x-sample-timestamp') };
+}
+
+export async function responseBytes(response: Response, limit: number) {
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  if (response.body) for await (const chunk of response.body) {
+    if ((size += chunk.length) > limit) throw Error('RESPONSE_LIMIT');
+    parts.push(chunk);
+  }
+  return Buffer.concat(parts);
 }

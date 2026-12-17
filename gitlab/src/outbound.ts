@@ -20,14 +20,21 @@ function link(candidate: string, roots: readonly string[]) {
   if (/^#(?:note_|discussion_)[\w-]+$/.test(candidate)) return candidate;
   try {
     const url = new URL(candidate);
-    if (url.protocol !== 'https:' || url.username || url.password || url.search || url.hash ||
-        /[\\@<>[\]()\s%]/.test(candidate) || redactOutbound(candidate) !== candidate) return;
-    if (roots.some(root => url.href.startsWith(new URL(root).href.replace(/\/?$/, '/')))) return url.href;
+    if (!['https:', 'http:'].includes(url.protocol) || url.username || url.password || url.search || url.hash ||
+        /[\\@<>[\]()\s%?#\u0000-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff\ufffd]/.test(candidate)) return;
+    for (const root of roots) {
+      const base = URL.parse(root);
+      if (!base || base.username || base.password || base.search || base.hash) continue;
+      const prefix = base.href.replace(/\/?$/, '/');
+      if (!url.href.startsWith(prefix)) continue;
+      const path = url.href.slice(prefix.length - 1);
+      if (redactOutbound(path, [], true) === path) return url.href;
+    }
   } catch { return; }
 }
 
 // A bounded subset of GFM. Unknown syntax has no authority to introduce a destination.
-function parse(raw: string, roots: readonly string[]): Block[] {
+function parse(raw: string, links: ReadonlyMap<string, string>): Block[] {
   let remaining = 3000;
   function inline(line: string, depth = 0): Inline[] {
     if (depth > 8) throw Error('DEPTH');
@@ -40,7 +47,7 @@ function parse(raw: string, roots: readonly string[]): Block[] {
       const [whole, , code, image, label, path, marker, emphasis] = match;
       if (code) nodes.push({ type: 'code', value: code });
       else if (label) {
-        const target = !image && link(path, roots);
+        const target = !image && (links.get(path) ?? link(path, []));
         if (target) nodes.push({ type: 'link', children: inline(label, depth + 1), target });
         else nodes.push({ type: 'literal', value: label });
       } else nodes.push({ type: marker.length === 2 ? 'strong' : 'emphasis', children: inline(emphasis, depth + 1) });
@@ -70,7 +77,7 @@ function parse(raw: string, roots: readonly string[]): Block[] {
       blocks.push({ type: 'fence', language, value: active ? proseLine(plain(value)) : value });
     } else if (line.startsWith('|') && line.endsWith('|')) {
       const cells = line.slice(1, -1).split('|');
-      if (cells.length > 4 || ++rows > 32) throw Error('TABLE');
+      if (cells.length > 16 || ++rows > 200) throw Error('TABLE');
       blocks.push({ type: 'row', cells: cells.map(cell => inline(cell)) });
     } else {
       rows = 0;
@@ -116,17 +123,27 @@ function serialize(ast: Block[]) {
 function markdown(raw: string, roots: readonly string[]) {
   const oversized = Buffer.byteLength(raw) > maxBytes;
   const input = oversized ? Buffer.from(raw).subarray(0, maxBytes).toString() : raw;
-  const normalized = redactOutbound(input.replace(/\r\n?/g, '\n').replace(/[\u0000-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+  // Only parsed link destinations can recover a trusted private host after global redaction.
+  const links = new Map<string, string>();
+  const clean = input.replaceAll('\0', '\ufffd').replace(/\r\n?/g, '\n');
+  const masked = clean.replace(/\]\((https?:\/\/[^()\n]{1,1016})\)/gi, (whole, candidate) => {
+    const target = link(candidate, roots);
+    if (!target) return whole;
+    const slot = '\0' + links.size + '\0';
+    links.set(slot, target);
+    return '](' + slot + ')';
+  });
+  const normalized = redactOutbound(masked.replace(/[\u0001-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
     .replaceAll('<!--', '＜!--').replaceAll('-->', '--＞'), [], true);
   let safe: string;
   try {
     if (oversized || Buffer.byteLength(normalized) > maxBytes) throw Error('SIZE');
-    safe = serialize(parse(normalized, roots));
+    safe = serialize(parse(normalized, links));
   } catch {
     safe = proseLine(plain(Buffer.from(normalized).subarray(0, maxBytes / 2).toString()).replace(/([\\`*_{}[\]()#+.!|~>])/g, '\\$1'));
     if (oversized || safe.length < normalized.length) safe += '\n…（内容已裁剪）';
   }
-  return safe;
+  return safe.replace(/\0\d+\0/g, '[链接已移除]').replaceAll('\0', '');
 }
 
 const issued = new WeakSet<object>();

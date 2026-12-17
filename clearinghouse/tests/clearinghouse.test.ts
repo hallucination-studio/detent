@@ -280,3 +280,124 @@ it('prepares atomically, enforces the window and returns only still-prepared uni
   expect(await ledger.getReservation(binding.reservationId)).toMatchObject({ free: 2, reserved: 4 });
   expect(await ledger.listExceptions()).toEqual([]);
 });
+
+it('advances policy by compare-and-swap and binds new grants to the current epoch', async ctx => {
+  const { ledger, other } = await setup(ctx);
+  const first = '1'.repeat(64), second = '2'.repeat(64);
+  expect(await ledger.currentPolicyEpoch()).toEqual({ policyEpoch: 0, policyDigest: null });
+  await expect(ledger.advancePolicyEpoch(0, 'bad')).rejects.toThrow('INVALID_POLICY_DIGEST');
+  await expect(ledger.issueGrant({ ...grant, grantId: 'early', policyEpoch: 1 })).rejects.toThrow('STALE_POLICY_EPOCH');
+  expect(await other.advancePolicyEpoch(0, first)).toEqual({ policyEpoch: 1, policyDigest: first });
+  await expect(ledger.advancePolicyEpoch(0, second)).rejects.toThrow('POLICY_EPOCH_CONFLICT');
+  await ledger.issueGrant({ ...grant, grantId: 'ok', policyEpoch: 1 });
+  expect((await other.getGrant('ok')).policyEpoch).toBe(1);
+  await other.advancePolicyEpoch(1, second);
+  expect(await ledger.currentPolicyEpoch()).toEqual({ policyEpoch: 2, policyDigest: second });
+  await expect(ledger.issueGrant({ ...grant, grantId: 'old', policyEpoch: 1 })).rejects.toThrow('STALE_POLICY_EPOCH');
+});
+
+it('consumes an approval note globally even after revocation', async ctx => {
+  const { ledger, other } = await setup(ctx);
+  const input = { ...grant, grantId: 'with-note', approvalNoteRef: 'project/1/note/42' };
+  await ledger.issueGrant(input);
+  expect(await other.getGrant(input.grantId)).toMatchObject({ ...input, expiresAt: new Date(input.expiresAt).toISOString() });
+  await ledger.revokeGrant(input.grantId);
+  await expect(other.issueGrant({ ...input, resourceScope: 'another', grantId: 'again' }))
+    .rejects.toThrow('DUPLICATE_APPROVAL_NOTE');
+});
+
+it('checks the exact step and waits for confirmation within a single-use grant', async ctx => {
+  const { ledger, reserve, settle } = await setup(ctx);
+  const steps = [{ stepOrdinal: 0, effectId: 'first', targetDigest: 'x' },
+    { stepOrdinal: 1, effectId: 'second', targetDigest: 'y', dependsOnStepOrdinal: 0 }];
+  const composite = { ...grant, grantId: 'combined', singleUse: true, steps };
+  for (const invalid of [[], [steps[1]], [steps[0], { ...steps[1], dependsOnStepOrdinal: 1 }]])
+    await expect(ledger.issueGrant({ ...composite, steps: invalid })).rejects.toThrow('INVALID_GRANT_STEPS');
+  await ledger.issueGrant(composite);
+  expect((await ledger.getGrant('combined')).steps).toEqual(steps);
+  const r = await reserve(2, ledger, 'combined');
+  const [a, b] = steps.map(step => ({ ...step, ...r, attemptId: step.effectId }));
+  await expect(ledger.prepareAttempt({ ...a, stepOrdinal: undefined })).rejects.toThrow('STEP_MISMATCH');
+  await expect(ledger.prepareAttempt({ ...a, targetDigest: 'wrong' })).rejects.toThrow('STEP_MISMATCH');
+  await expect(ledger.prepareAttempt({ ...a, effectId: 'wrong' })).rejects.toThrow('STEP_MISMATCH');
+  await ledger.prepareAttempt(a);
+  await ledger.markMayHaveApplied(a.attemptId, r.fencingEpoch, r);
+  await expect(ledger.prepareAttempt(b)).rejects.toThrow('STEP_DEPENDENCY_UNMET');
+  await settle(a.attemptId);
+  await ledger.prepareAttempt(b);
+  expect(await ledger.getAttempt(b.attemptId)).toMatchObject({ stepOrdinal: 1, state: 'PREPARED' });
+});
+
+it('serializes intersecting resources across scopes and frees them on settlement', async ctx => {
+  const { ledger, other, reserve, settle } = await setup(ctx);
+  await ledger.issueGrant({ ...grant, grantId: 'different', resourceScope: 'different' });
+  const r = await reserve(2);
+  const a = { ...r, attemptId: 'a', effectId: 'a', targetDigest: 'a', resourceKeys: ['asset:b', 'asset:a', 'asset:b'] };
+  const attempt = { attemptId: 'b', effectId: 'b', targetDigest: 'b', resourceKeys: ['asset:b', 'asset:c'] };
+  const binding = { reservationId: 'other', grantId: 'different', resourceScope: 'different', requestedBudget: 1 };
+  for (const resourceKeys of [[' '], Array.from({ length: 65 }, (_, i) => String(i))])
+    await expect(ledger.prepareAttempt({ ...a, resourceKeys })).rejects.toThrow('INVALID_RESOURCE_KEYS');
+  await expect(ledger.prepareAttempts([a, { ...r, ...attempt }])).rejects.toThrow('RESOURCE_KEY_BUSY');
+  await ledger.prepareAttempt(a);
+  expect((await other.getAttempt('a'))?.resourceKeys).toEqual(['asset:a', 'asset:b']);
+  await expect(other.reserveAndAcquireEpoch(binding, attempt)).rejects.toThrow('RESOURCE_KEY_BUSY');
+  await ledger.prepareAttempt({ ...a, attemptId: 'd', effectId: 'd', resourceKeys: ['asset:c', 'asset:d'] });
+  await ledger.releasePreparedAttempts(['d'], r);
+  await ledger.markMayHaveApplied('a', r.fencingEpoch);
+  await expect(other.reserveAndAcquireEpoch(binding, attempt)).rejects.toThrow('RESOURCE_KEY_BUSY');
+  await settle('a');
+  expect(await other.reserveAndAcquireEpoch(binding, attempt)).toBe(1);
+});
+
+it('admits only one simultaneous holder of a previously unseen key', async ctx => {
+  const { ledger, other } = await setup(ctx);
+  await ledger.issueGrant({ ...grant, grantId: 'other', resourceScope: 'x' });
+  const results = await Promise.allSettled([ledger, other].map((store, i) =>
+    store.reserveAndAcquireEpoch({ reservationId: String(i), resourceScope: i ? 'x' : 's', grantId: i ? 'other' : 'g',
+      requestedBudget: 1 }, { attemptId: String(i), effectId: String(i), targetDigest: 'x', resourceKeys: ['shared'] })));
+  expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+  expect(results.find(r => r.status === 'rejected')?.reason.message).toBe('RESOURCE_KEY_BUSY');
+});
+
+it('distinguishes duplicate business effects from conflicting intents until absence is proven', async ctx => {
+  const { ledger, other, reserve, settle } = await setup(ctx);
+  const r = await reserve(2);
+  const a = { ...r, attemptId: 'a', effectId: 'one', targetDigest: 't', businessKey: 'shared', intentDigest: 'one' };
+  const b = { ...a, attemptId: 'b', effectId: 'two' };
+  await ledger.prepareAttempt(a);
+  expect(await other.getAttempt('a')).toMatchObject(a);
+  await expect(other.prepareAttempt(b)).rejects.toThrow('DUPLICATE_EFFECT');
+  await expect(other.prepareAttempt({ ...b, intentDigest: 'two' })).rejects.toThrow('BUSINESS_KEY_CONFLICT');
+  await ledger.markMayHaveApplied('a', r.fencingEpoch);
+  await settle('a', 'PROVEN_NO_EFFECT', 0);
+  await other.prepareAttempt(b);
+  expect((await ledger.getAttempt('b'))?.businessKey).toBe('shared');
+});
+
+it.for(['receipts', 'item_exceptions', 'checkpoints'])('verifies only the signed tail and detects damage in %s', async (table, ctx) => {
+  const { ledger, db, send, settle } = await setup(ctx);
+  await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
+  expect(await ledger.readFactsSinceCheckpoint()).toMatchObject({ checkpointSequence: 0, receipts: [{ seq: 1 }],
+    exceptions: [{ seq: 1 }], hasPendingReconcile: false });
+  await ledger.exportSignedCheckpoint();
+  const sent = await send();
+  expect(await ledger.readFactsSinceCheckpoint(resourceScope)).toEqual({ checkpointSequence: 1, receipts: [],
+    exceptions: [], hasPendingReconcile: true });
+  await settle(sent.attemptId, 'PROVEN_NO_EFFECT', 0);
+  expect(await ledger.readFactsSinceCheckpoint('unrelated')).toMatchObject({ receipts: [], exceptions: [] });
+  await db.client.execute("UPDATE receipts SET body='damaged-prefix' WHERE seq=1");
+  expect(await ledger.readFactsSinceCheckpoint()).toMatchObject({ checkpointSequence: 1, receipts: [{ seq: 2 }],
+    exceptions: [{ seq: 2 }], hasPendingReconcile: false });
+  await expect(ledger.exportSignedCheckpoint()).rejects.toThrow('AUDIT_TAMPERED');
+  await db.client.execute(`UPDATE ${table} SET body='damaged' WHERE seq=?`, [table === 'checkpoints' ? 1 : 2]);
+  await expect(ledger.readFactsSinceCheckpoint()).rejects.toThrow('AUDIT_TAMPERED');
+});
+
+it('checks prefix counts even when the largest sequence is intact', async ctx => {
+  const { ledger, db, send, settle } = await setup(ctx);
+  await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
+  await ledger.exportSignedCheckpoint();
+  await settle((await send()).attemptId);
+  await db.client.execute('DELETE FROM receipts WHERE seq=1');
+  await expect(ledger.readFactsSinceCheckpoint()).rejects.toThrow('AUDIT_TAMPERED');
+});

@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, realpathSync, readdirSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
+import { isPermittedServiceOrigin } from '../../gitlab/src/index.ts';
 import { bounded, observation, type Limits } from './types.ts';
 import { z } from 'zod';
 import { digest } from '../seal.ts';
@@ -29,8 +30,7 @@ export function syncRepoMirror(repo: string, options: {
   if (!remoteUrl) return resolveRepoRevision(repo, ref, timeoutMs);
   const url = URL.parse(remoteUrl);
   if (!url || url.username || url.password || url.search || url.hash ||
-      !(url.protocol === 'https:' || url.protocol === 'file:' && !url.host ||
-        url.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(url.hostname)) ||
+      !(url.protocol === 'file:' && !url.host || isPermittedServiceOrigin(remoteUrl)) ||
       /[\r\n\0]/.test(readToken ?? '') || !/^[\w][\w./-]*$/.test(ref)) throw Error('INVALID_MIRROR');
   const dest = ref === 'HEAD' || ref.startsWith('refs/') ? ref : 'refs/heads/' + ref;
   const tmp = 'refs/detent-fetch/' + randomUUID();
@@ -83,28 +83,55 @@ export function inspectGit(repo: string, op: 'status' | 'tree' | 'file' | 'log' 
   } catch { return observation('git', op, 'unavailable', '无法在限额内取得版本或内容'); }
 }
 
-const commit = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+export const commit = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+export function isValidRepoPath(path: string): boolean {
+  return !!path && path.isWellFormed() && !/[\\\u0000-\u001f\u007f]/.test(path) &&
+    path.split('/').every(part => !!part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git');
+}
+export const refName = z.string().regex(/^[a-zA-Z0-9._/-]{1,120}$/).refine(value =>
+  value !== 'HEAD' && !value.startsWith('-') && !value.includes('..') && !value.endsWith('.') &&
+  value.split('/').every(part => !!part && !part.startsWith('.') && !part.endsWith('.lock')));
 export const branch = z.strictObject({
-  base: z.string().regex(/^[\w-]+$/),
-  paths: z.array(z.string().regex(/^(?:[\w.-]+\/)*[\w.-]+(?:\/|\*\*|\/\*\*)?$/)
-    .refine(rule => !rule.split('/').some(part => part === '..' || part === '.'))).nonempty(),
+  base: refName,
+  paths: z.array(z.union([z.enum(['*', '**']), z.string().regex(/^[\w.-]+(?:\/[\w.-]+)*(?:\/|\/\*\*)?$/)
+    .refine(rule => isValidRepoPath(rule.replace(/\/(?:\*\*)?$/, '')))])).nonempty(),
+  allowedBranchPrefixes: z.array(z.string().regex(/^[a-zA-Z0-9._/-]{1,40}$/)).optional(),
 });
 export function allowsPath(rules: string[], path: string) {
+  if (rules.includes('*') || rules.includes('**')) return isValidRepoPath(path);
   return rules.includes(path) || rules.some(rule => {
     const prefix = rule.endsWith('/**') ? rule.slice(0, -2) : rule.endsWith('/') ? rule : '';
-    return prefix.length > 0 && path.startsWith(prefix);
+    // Directory grants do not implicitly grant hidden files. Name the hidden component in the policy.
+    return prefix.length > 0 && path.startsWith(prefix) && !path.slice(prefix.length).split('/').some(p => p.startsWith('.'));
   });
 }
+export const fileChanges = z.strictObject({
+  files: z.record(z.string(), z.union([z.string().max(262144), z.null()])),
+  deleteFiles: z.array(z.string()).max(128).optional(),
+});
+export function checkedFiles(input: z.infer<typeof fileChanges>, rules?: string[]) {
+  const entries = Object.entries(input.files);
+  const paths = [...Object.keys(input.files), ...input.deleteFiles ?? []].sort();
+  if (!paths.length || paths.length > 128 || new Set(paths).size !== paths.length ||
+      paths.some(path => !isValidRepoPath(path) || rules && !allowsPath(rules, path)) ||
+      entries.some(([, body]) => body !== null && (Buffer.byteLength(body) > 262144 || body.includes('\0') || !body.isWellFormed())))
+    throw Error('INVALID_TREE');
+  const files = Object.fromEntries(entries.filter((pair): pair is [string, string] => pair[1] !== null));
+  const deleteFiles = paths.filter(p => !Object.hasOwn(files, p));
+  return { files, ...(deleteFiles.length && { deleteFiles }) };
+}
 export function gitPlan(policy: z.infer<typeof branch>, input: unknown, live: Baseline): Plan {
-  const { base, files } = z.strictObject({ base: commit, files: z.record(z.string(), z.string().max(32768)) }).parse(input);
-  const paths = Object.keys(files).sort();
-  if (base !== live.version || !paths.length || paths.length > 32 || paths.some(path =>
-    path.split('/').some(part => !part || part.startsWith('.') || /[\\\u0000-\u001f\u007f]/.test(part)) ||
-    !allowsPath(policy.paths, path) ||
-    files[path].includes('\0') || !files[path].isWellFormed())) throw Error('INVALID_TREE');
-  const treeDigest = digest({ base, files });
-  return { payload: { base, files, treeDigest, createBranch: 'detent/' + treeDigest.slice(0, 20),
+  const candidate = fileChanges.extend({ base: commit, branchName: z.string().optional() }).parse(input);
+  const { base, branchName } = candidate;
+  if (base !== live.version) throw Error('INVALID_TREE');
+  if (branchName !== undefined && (!refName.safeParse(branchName).success ||
+      !policy.allowedBranchPrefixes?.some(prefix => branchName.startsWith(prefix)))) throw Error('INVALID_BRANCH_NAME');
+  const changes = checkedFiles(candidate, policy.paths);
+  const treeDigest = digest({ base, ...changes });
+  const createBranch = branchName ?? 'detent/' + treeDigest.slice(0, 20);
+  return { payload: { base, ...changes, treeDigest, createBranch,
     openRequestAgainst: policy.base, force: false, merge: false }, units: 1,
-    impact: '从 ' + policy.base + ' 的 ' + base.slice(0, 12) + ' 新建分支并提合并请求。只改 ' +
-      paths.join('、') + '。不强推、不合入。' };
+    impact: '从 ' + policy.base + ' 的 ' + base.slice(0, 12) + ' 新建分支 ' + createBranch + ' 并提合并请求。' +
+      (Object.keys(changes.files).length ? '写入 ' + Object.keys(changes.files).sort().join('、') + '。' : '') +
+      (changes.deleteFiles ? '删除 ' + changes.deleteFiles.join('、') + '。' : '') + '不强推、不合入。' };
 }

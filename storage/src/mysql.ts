@@ -16,7 +16,7 @@ export interface MysqlExecutor {
   execute(sql: string, params?: readonly unknown[]): Promise<SqlExecResult>;
 }
 
-export type TransactionOptions = { readOnly?: boolean; retries?: number };
+export type TransactionOptions = { readOnly?: boolean; retries?: number; serializable?: boolean };
 
 class ConnectionExecutor implements MysqlExecutor {
   constructor(private connection?: PoolConnection) {}
@@ -180,6 +180,7 @@ export class MysqlClient implements MysqlExecutor {
       let destroyed = false;
       try {
         try {
+          if (options.serializable) await conn.query('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE');
           await conn.query(options.readOnly ? 'START TRANSACTION READ ONLY' : 'START TRANSACTION');
         } catch (error) {
           destroyed = true;

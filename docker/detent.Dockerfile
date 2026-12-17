@@ -12,6 +12,9 @@ COPY effects/ effects/
 COPY runtime/ runtime/
 COPY gitlab/ gitlab/
 COPY scripts/ scripts/
+COPY colleague/ colleague/
+COPY executor/ executor/
+COPY channels/ channels/
 RUN npm run build && chmod -R a+rX,a-w /app/dist
 
 FROM ${NODE_BASE_IMAGE} AS prod-deps
@@ -30,7 +33,7 @@ RUN mkdir dist node_modules && chmod -R a+rX,a-w /assets
 
 FROM ${NODE_BASE_IMAGE}
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates \
+  && apt-get install -y --no-install-recommends ca-certificates git \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=prod-deps /app/node_modules/ node_modules/

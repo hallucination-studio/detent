@@ -1,7 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { launcher, readOnlyInputs, type IsolationDriver, type IsolationSpec } from './types.js';
+import { endpoints, launcher, readOnlyInputs, type IsolationDriver, type IsolationSpec } from './types.js';
 
 // Resolve the CLI and its local shell from the installed SDK's own dependency tree.
 const sdk = createRequire(import.meta.url).resolve('@deepseek-ai/dsh-sdk-client/package.json');
@@ -17,7 +17,7 @@ export class MacosSeatbeltIsolationDriver implements IsolationDriver {
     if (cli.version !== fromSdk(sdk).version) throw Error('DSH_VERSION_MISMATCH');
     const bin = join(dirname(manifest), cli.bin.dsh);
     const repo = join(dirname(sdk), '../../..');
-    const writable = [spec.workspace, spec.sessionHome, spec.tmpDir].map(p => realpathSync(p));
+    const writable = [spec.workspace, spec.sessionHome, spec.tmpDir, ...spec.memory ? [spec.memory.history] : []].map(p => realpathSync(p));
     if (writable.includes('/')) throw Error('UNSAFE_MOUNT');
     writable.push('/dev/null');
     const inputs = readOnlyInputs(spec).map(p => realpathSync(p));
@@ -29,9 +29,23 @@ export class MacosSeatbeltIsolationDriver implements IsolationDriver {
       const policy = [
         '(version 1)', '(allow default)', '(deny file-read-data file-write*)',
         '(allow file-read-data (literal "/") ' + paths(readable) + ')',
+        // Even a memory volume under a system read path must not make
+        // siblings or the host's candidate store visible to this guest.
+        ...spec.memory ? [
+          '(deny file-read-data ' + paths([spec.memory.root]) + ')',
+          '(allow file-read-data ' + paths([spec.memory.history, spec.memory.origin]) + ')',
+        ] : [],
+        '(deny file-read-data (subpath "/Library/Keychains") (subpath "/private/etc/ssh") (subpath "/opt/homebrew/etc"))',
+        // Homebrew Node loads OpenSSL before JS. Keep private keys and other service configs out.
+        '(allow file-read-data',
+        '  (literal "/opt/homebrew/etc/openssl@3/openssl.cnf") (literal "/opt/homebrew/etc/openssl@4/openssl.cnf")',
+        '  (literal "/opt/homebrew/etc/openssl@3/cert.pem") (literal "/opt/homebrew/etc/openssl@4/cert.pem")',
+        '  (literal "/opt/homebrew/etc/ca-certificates/cert.pem"))',
         '(allow file-write* ' + paths(writable) + ')',
         '(deny file-write* ' + paths([...inputs, join(spec.workspace, 'AGENTS.md')]) + ')',
-        '(deny process-info* (target others))',
+        '(deny process-info* (target others))', '(deny signal (target others))',
+        '(deny network*)',
+        ...endpoints(spec).map(({ port }) => '(allow network-outbound (remote ip "localhost:' + port + '"))'),
       ].join('\n');
       return ['/usr/bin/sandbox-exec', '-p', policy, '--', process.execPath, bin];
     });

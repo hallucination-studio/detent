@@ -12,6 +12,7 @@
     "rewriteRelativeImportExtensions": true,
     "resolveJsonModule": true,
     "skipLibCheck": true,
+    "noEmitOnError": true,
     "types": [
       "node"
     ],

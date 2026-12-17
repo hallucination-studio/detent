@@ -1,0 +1,104 @@
+import { z } from 'zod';
+import type { Partition } from '../channels/colleague.ts';
+import { inspect, type Registration } from './connectors/registry.ts';
+import { bounds, classification, type Limits } from './connectors/types.ts';
+import type { Executor } from './execution.ts';
+import { equal, jsonBody, listen } from './server.ts';
+
+type Method = 'prepare' | 'change' | 'bind' | 'thread' | 'bound' | 'voted' | 'recordedStatus' |
+  'authorize' | 'commit' | 'status' | 'reconcile';
+type Maybe<T> = T | Promise<T>;
+type Available = (Pick<Registration, 'policy'> | Registration)[];
+export type ExecutorService = {
+  [K in Method]: (...args: Parameters<Executor[K]>) => Maybe<Awaited<ReturnType<Executor[K]>>>
+} & {
+  available(owner: Partition): Maybe<Available>;
+  inspect?(owner: Partition, kind: 'db' | 'deploy', operation: string, limits: Limits): ReturnType<typeof inspect>;
+};
+
+const label = z.string().min(1).max(1024);
+const owner = z.strictObject({
+  channel: z.enum(['gitlab', 'cli']), permissionDomain: label, projectId: z.union([z.int().positive(), label]),
+  topic: label, threadScope: label, speakerId: label, audience: classification, internal: z.boolean(),
+});
+const id = z.string().regex(/^D-[0-9A-F]{8}$/);
+const hash = z.string().regex(/^[a-f0-9]{64}$/);
+const decision = z.tuple([id, z.string().min(1).max(65536)]);
+const request = z.strictObject({ method: z.string(), args: z.array(z.unknown()) });
+
+function invoke(executor: Executor, raw: unknown) {
+  const { method, args } = request.parse(raw);
+  switch (method) {
+    case 'available': return executor.available(...z.tuple([owner]).parse(args)).map(({ policy }) => ({ policy }));
+    case 'inspect': {
+      const [room, kind, operation, limits] = z.tuple([owner, z.enum(['db', 'deploy']), label, bounds]).parse(args);
+      const reg = executor.available(room).find(r => r.policy.operation === operation);
+      if (!reg) throw Error('OUT_OF_SCOPE');
+      return inspect(reg, kind, limits);
+    }
+    case 'prepare': return executor.prepare(...z.tuple([owner, label, z.unknown()]).parse(args));
+    case 'bind': return executor.bind(...z.tuple([id, owner, label, z.int().nonnegative()]).parse(args));
+    case 'recordedStatus': case 'authorize': return executor[method](...decision.parse(args));
+    case 'commit': return executor.commit(...z.tuple([id, hash]).parse(args));
+    case 'reconcile': return executor.reconcile(...z.tuple([hash]).parse(args));
+    case 'change': case 'thread': case 'bound': case 'voted': case 'status':
+      return executor[method](...z.tuple([id]).parse(args));
+    default: throw Error('UNKNOWN_METHOD');
+  }
+}
+
+function bearer(token: string) {
+  if (!token || token.trim().length < 32 || /[\r\n]/.test(token)) throw Error('INVALID_EXECUTOR_TOKEN');
+  return 'Bearer ' + token;
+}
+
+export async function createExecutorServer(executor: Executor, token: string, port = 0, host = '127.0.0.1') {
+  const auth = bearer(token);
+  return listen(async (req, res) => {
+    const reply = (status: number, body: object) => {
+      res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
+    };
+    if (req.url !== '/rpc' || req.method !== 'POST') return reply(404, { ok: false, code: 'NOT_FOUND' });
+    if (!equal(auth, req.headers.authorization ?? '')) return reply(403, { ok: false, code: 'FORBIDDEN' });
+    try {
+      const value = await invoke(executor, await jsonBody(req, 131072));
+      reply(200, { ok: true, value: value ?? null });
+    } catch { reply(400, { ok: false, code: 'EXECUTOR_REFUSED' }); }
+  }, port, host);
+}
+
+export function createExecutorClient(baseUrl: string, token: string): ExecutorService {
+  const authorization = bearer(token);
+  const root = URL.parse(baseUrl);
+  if (!root || root.username || root.password || /[?#]/.test(baseUrl) || !(root.protocol === 'https:' ||
+      root.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(root.hostname)))
+    throw Error('INVALID_EXECUTOR_URL');
+  const url = root.href.replace(/\/$/, '') + '/rpc';
+  async function call<T>(method: keyof ExecutorService, args: unknown[]): Promise<T> {
+    const result = await fetch(url, { method: 'POST', headers: { authorization, 'content-type': 'application/json' },
+      redirect: 'error', signal: AbortSignal.timeout(120000), body: JSON.stringify({ method, args }) })
+      .catch(() => { throw Error('EXECUTOR_UNAVAILABLE'); });
+    if (!result.ok) {
+      await result.body?.cancel();
+      throw Error(result.status === 403 ? 'FORBIDDEN' : 'EXECUTOR_REFUSED');
+    }
+    const data = await result.json().catch(() => undefined);
+    if (data?.ok !== true) throw Error('EXECUTOR_UNAVAILABLE');
+    return data.value;
+  }
+  return {
+    available: (...args) => call<Available>('available', args),
+    inspect: (...args) => call('inspect', args),
+    prepare: (...args) => call('prepare', args),
+    change: (...args) => call('change', args),
+    bind: async (...args) => { await call('bind', args); },
+    thread: (...args) => call('thread', args),
+    bound: (...args) => call('bound', args),
+    voted: (...args) => call('voted', args),
+    recordedStatus: (...args) => call('recordedStatus', args),
+    authorize: (...args) => call('authorize', args),
+    commit: (...args) => call('commit', args),
+    status: (...args) => call('status', args),
+    reconcile: (...args) => call('reconcile', args),
+  };
+}

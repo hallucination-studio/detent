@@ -38,14 +38,14 @@ flowchart LR
 
 ## 把工程交还给 DSH
 
-目标入口为 `dsh --profile colleague`。保持上游源码不变，使用原生模型循环、压缩、子代理、技能发现和恢复。新增代码只补上现场事实、证据收口和可信边界。
+Step 1 入口为 `dsh --profile colleague`。保持上游源码不变，使用原生模型循环、压缩、子代理、技能发现和恢复。新增代码只补上现场事实、证据收口和可信边界。
 
 | 工程问题 | 原生能力与约束 |
 | --- | --- |
 | 历史太长，凭什么相信摘要？ | `compaction-basic` 管当前注意力。`session-query` 用 `traceSession` 找源会话，用 `readEvent` 取当时的原始证据。Session Projection 从事件重建任务视图。 |
 | 如何挑战自己的判断？ | `subagent-fork` 继承上下文深挖，`subagent-spawn` 从零父上下文独立检验。`agent/turn-stopping` 核对验收，缺证时用 `agent.steer()` 纠偏。 |
 | 从没见过这套系统怎么办？ | `tool-cordis` 的 `cordis_inspect`、`mcp-resources`、`skill-filesystem` 按需发现。`tool-fs`、`tool-fs-search`、`tool-bash`、`ptc-runtime` 和 `workflow-ptc` 支持当场编程与试验。 |
-| 谁记得还欠什么？ | `goal` 默认 `disarmed`，`schedule` 唤醒复查，权限重新核定。`progress-updates`、`action-cards`、`repeat-tool-reminder` 分别处理进展、交互和空转。 |
+| 谁记得还欠什么？ | `goal` 默认 `disarmed`，`schedule` 唤醒复查，权限重新核定。`0.2.3-alpha.4` 未提供独立的 `progress-updates` 包。进展由 `todo_write`、`action-cards`、工作流的 `phase/log` 与 SDK 的 `session.event/session.status` 承载。`repeat-tool-reminder` 提醒空转。 |
 | 一次工具调用意味着什么？ | `ToolExecutionToken` 关联本次调用，`tools/pre-execute` 和 `tools.guard()` 只能收紧。`ApprovalService` 的 `allowed-once` 只覆盖该次工具请求。生产授权由执行端独立核验。 |
 
 ## 一次改变共享现实的请求

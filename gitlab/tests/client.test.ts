@@ -3,6 +3,21 @@ import { GitLabClient, redactOutbound, type GitLabOptions, type Topic } from '..
 
 const options = { baseUrl: 'https://git.example/api/v4/', readToken: 'read-secret', collabToken: 'post-secret' };
 const issue = { kind: 'issue', iid: 7 } as const;
+it('accepts omitted visibility on public human notes but requires an explicit internal marker for internal replies', async () => {
+  const { client, send } = fixture({ internalNotesVerified: true });
+  async function check(flags: object, internal: boolean) {
+    send.mockResolvedValueOnce(Response.json({ id: 4, visibility: 'public' }))
+      .mockResolvedValueOnce(Response.json({ iid: 7, confidential: false }))
+      .mockResolvedValueOnce(Response.json({ id: 1, system: false, author: { id: 2 }, ...flags }));
+    return (await client.resolveWriteAudience(4, issue, { sourceNoteId: 1, speakerId: 2, internal })).verified;
+  }
+  expect(await check({}, false)).toBe(true);
+  expect(await check({ system: true }, false)).toBe(false);
+  expect(await check({}, true)).toBe(false);
+  expect(await check({ confidential: true }, true)).toBe(true);
+  expect(await check({ internal: true }, false)).toBe(false);
+});
+
 function fixture(overrides: Partial<GitLabOptions> = {}) {
   const send = vi.fn<typeof fetch>(async () => Response.json({ iid: 7 }));
   return { send, client: new GitLabClient({ ...options, ...overrides, fetch: send }) };

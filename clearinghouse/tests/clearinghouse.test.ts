@@ -110,14 +110,16 @@ it.for(['CONFIRMED','CLOSED_WITH_REMAINDER'] as const)('PARTIAL → %s charges a
   const a = await send(3);
   await ledger.releaseReservation(a.reservationId);
   await expect(settle(a.attemptId, 'CLOSED_WITH_REMAINDER', 1, 3)).rejects.toThrow('INVALID_TRANSITION');
-  await settle(a.attemptId, 'PARTIAL', 1, 3);
+  const first = await settle(a.attemptId, 'PARTIAL', 1, 3);
+  expect(await other.latestReceipt(a.attemptId)).toEqual(first);
   expect(await ledger.getReservation(a.reservationId)).toMatchObject({ reserved: 2, consumed: 1, released: 0 });
   await expect(reserve()).rejects.toThrow('PENDING_RECONCILE');
   await expect(settle(a.attemptId, 'PROVEN_NO_EFFECT', 0, 3)).rejects.toThrow();
   const before = await ledger.buildAggregateReceipt(resourceScope);
   expect(before).toMatchObject({ confirmed: 1, pending: 1, settled: false, exceptions: [{ kind: 'PARTIAL' }] });
   const n = outcome === 'CONFIRMED' ? 3 : 1;
-  await settle(a.attemptId, outcome, n, 3);
+  const last = await settle(a.attemptId, outcome, n, 3);
+  expect(await other.latestReceipt(a.attemptId)).toEqual(last);
   await expect(settle(a.attemptId, outcome, n, 3)).rejects.toThrow('INVALID_TRANSITION');
   expect(await ledger.getReservation(a.reservationId)).toMatchObject({ reserved: 0, consumed: 3, released: 0 });
   await expect(prepare(await reserve())).rejects.toThrow('DUPLICATE_EFFECT');
@@ -158,6 +160,7 @@ it.concurrent.for(['receipts', 'item_exceptions', 'checkpoints'])('detects tampe
   const [row] = await db.client.query<{ body: Buffer }>(`SELECT body FROM ${table} WHERE seq=1`);
   const forged = { ...JSON.parse(row.body.toString()), signature: 'forged' };
   await db.client.execute(`UPDATE ${table} SET body=? WHERE seq=1`, [Buffer.from(JSON.stringify(forged))]);
+  if (table === 'receipts') await expect(other.latestReceipt(forged.attemptId)).rejects.toThrow('AUDIT_TAMPERED');
   await expect(other.exportSignedCheckpoint()).rejects.toThrow('AUDIT_TAMPERED');
 });
 
@@ -195,8 +198,9 @@ it('recovers a crash gap as an itemized uncertainty exactly once before reconcil
 
 it.concurrent('rejects a validly signed receipt replayed at a different position', async ctx => {
   const { db, ledger, send, settle } = await setup(ctx, true);
-  await settle((await send()).attemptId);
+  const receipt = await settle((await send()).attemptId);
   await db.client.execute('INSERT INTO receipts(seq,attempt_id,key_id,body) SELECT 2,attempt_id,key_id,body FROM receipts');
+  await expect(ledger.latestReceipt(receipt.attemptId)).rejects.toThrow('AUDIT_TAMPERED');
   await expect(ledger.listReceipts()).rejects.toThrow('AUDIT_TAMPERED');
 });
 

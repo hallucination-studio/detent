@@ -5,12 +5,14 @@ import { join } from 'node:path';
 export interface IsolationSpec {
   workspace: string;
   sessionHome: string;
+  memory?: { root: string; history: string; origin: string };
   tmpDir: string;
   readonlyPaths: string[];
   patches: string[];
   instructions: string;
   skillsDir?: string;
   caCerts?: string[];
+  allowedEndpoints?: readonly { host: string; port: number }[];
 }
 
 export interface IsolationLaunch {
@@ -26,16 +28,33 @@ export interface IsolationDriver {
   prepareLaunch(spec: IsolationSpec): IsolationLaunch;
 }
 
+export const labEnvironment = ['HOME', 'TMPDIR', 'LANG', 'DSH_HOME', 'DSH_TELEMETRY_DISABLED',
+  'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'DETENT_MODEL_PROXY_URL', 'DETENT_MODEL_SESSION_TOKEN',
+  'DETENT_MODEL_PROVIDER', 'DETENT_MODEL_NAME',
+  'DETENT_OBSERVE_URL', 'DETENT_OBSERVE_TOKEN', 'DETENT_CONTEXT_FILE', 'DETENT_SKILLS_DIR',
+  'DETENT_HISTORY_DIR', 'DETENT_ROOM_STORAGE', 'DETENT_ROOM_SKILLS'];
+
+export function endpoints(spec: IsolationSpec) {
+  return (spec.allowedEndpoints ?? []).map(({ host, port }) => {
+    if (!['localhost', '127.0.0.1', '::1'].includes(host) || !Number.isInteger(port) || port < 1 || port > 65535)
+      throw Error('INVALID_LAB_ENDPOINT');
+    return { host, port };
+  });
+}
+
 export function readOnlyInputs(spec: IsolationSpec) {
   return [...spec.readonlyPaths, ...spec.patches, spec.instructions,
-    ...spec.skillsDir ? [spec.skillsDir] : [], ...spec.caCerts ?? []];
+    ...spec.memory ? [spec.memory.origin] : [], ...spec.skillsDir ? [spec.skillsDir] : [], ...spec.caCerts ?? []];
 }
 
 // The SDK executes dshBin with Node. Never launch a wrapper from a worker-writable directory.
 export function launcher(label: string, shellPlugin: string,
-  command: (patch: string) => string[]): IsolationLaunch {
+  command: (patch: string, dir: string) => string[], dispose?: () => void): IsolationLaunch {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'detent-launch-')));
-  const cleanup = () => rmSync(dir, { recursive: true, force: true });
+  const cleanup = () => {
+    dispose?.();
+    rmSync(dir, { recursive: true, force: true });
+  };
   try {
     const patch = join(dir, 'confined-shell.patch.yml');
     writeFileSync(patch, [
@@ -44,9 +63,12 @@ export function launcher(label: string, shellPlugin: string,
       '      config:', '        timeoutMs: 30000', '        maxTimeoutMs: 600000',
     ].join('\n'), { mode: 0o400 });
     const dshBin = join(dir, 'launch.mjs');
-    const cmd = command(patch);
+    const cmd = command(patch, dir);
     writeFileSync(dshBin, 'const argv = ' + JSON.stringify(cmd) + ';\n' +
-      'process.execve(argv[0], [...argv, ...process.argv.slice(2)], process.env);\n', { mode: 0o400 });
+      'const allowed = new Set(' + JSON.stringify(labEnvironment) + ');\n' +
+      'const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => allowed.has(k)));\n' +
+      'env.PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin";\n' +
+      'process.execve(argv[0], [...argv, ...process.argv.slice(2)], env);\n', { mode: 0o400 });
     return { dshBin, extraPatches: [patch], describe: () => label, cleanup };
   } catch (error) {
     cleanup();

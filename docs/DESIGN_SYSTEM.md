@@ -571,7 +571,7 @@ type OutboundPart =
 
 非授权 `@` 使用全角 `＠` 或经过实例验证的无副作用表示。不得仅依赖 HTML 实体编码。
 
-对每一行行首可能触发 Quick Action 的 `/` 执行无害化，覆盖缩进、CRLF、引用和代码内容。规则依据 [GitLab Quick Actions](https://docs.gitlab.com/user/project/quick_actions/)。
+正文、缩进、引用、列表、表格及主动渲染围栏中的行首 Quick Action 均须无害化。经过重新配对的普通代码围栏和惰性行内代码保留语法字符，仍执行凭据脱敏和协议标记隔离。上线前在目标 GitLab 实例确认代码内无提及、交叉引用或命令副作用。规则依据 [GitLab Quick Actions](https://docs.gitlab.com/user/project/quick_actions/)。
 
 脱敏覆盖令牌、私钥、JWT、凭据 URL、内部网络地址、IPv4/IPv6 本机及私网地址、工作目录、宿主机和容器敏感路径、未经来源证明的长十六进制字符串。
 

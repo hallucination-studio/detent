@@ -33,4 +33,7 @@ verify:
       for pid in $pids; do
         wait "$pid" || status=1
       done
-      exit "$status"
+      test "$status" -eq 0 || exit "$status"
+      # The compiled profile must load with stock Node and carry the Cordis overlay.
+      test -s dist/colleague/cordis.patch.yml
+      node -e "Promise.all(['executor/index','colleague/profile','channels/gitlab/index'].map(p => import('./dist/'+p+'.js'))).catch(() => process.exit(1))"

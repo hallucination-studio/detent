@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { redactOutbound } from './redact.js';
+import { assemble, type OutboundPart } from './outbound.ts';
 
 const levels = ['public', 'internal', 'confidential', 'restricted'] as const;
 export type Classification = typeof levels[number];
@@ -9,13 +9,29 @@ export interface GitLabOptions {
   readToken: string;
   projectClassifications?: Record<number, Classification>;
   fetch?: typeof fetch;
+  internalNotesVerified?: boolean;
+  secrets?: string[];
 }
 
 export interface Topic { kind: 'issue' | 'mr'; iid: number }
-interface Issue { iid: number; confidential: boolean; labels: string[]; web_url: string }
-interface MergeRequest { iid: number; sha: string; state: string; target_branch: string }
-interface Note { id: number; body: string; author: { id: number } }
-interface Discussion { id: string; notes: Note[] }
+interface Item { project_id?: number; author?: { id: number }; title?: string; description?: string }
+interface Issue extends Item { iid: number; confidential: boolean; labels: string[]; web_url: string }
+interface MergeRequest extends Item { iid: number; sha: string; state: string; target_branch: string }
+export interface Note {
+  created_at?: string; updated_at?: string;
+  id: number; body: string; author: { id: number }; system?: boolean; internal?: boolean; confidential?: boolean;
+  noteable_iid?: number; noteable_type?: string; project_id?: number; type?: string | null;
+}
+type Body = string | readonly OutboundPart[];
+export class NotSent extends Error {}
+export type WriteAudience = { verified: true; level: Classification; internal: boolean } | { verified: false; reason: string };
+export function internalNote(note: Pick<Note, 'internal' | 'confidential' | 'system'>) {
+  if (note.internal === true || note.confidential === true) return true;
+  if (note.internal === false || note.confidential === false) return false;
+  if (note.internal === undefined && note.confidential === undefined && note.system === false) return false;
+  throw Error('UNKNOWN_NOTE_VISIBILITY');
+}
+interface Discussion { id: string; individual_note?: boolean; notes: Note[] }
 
 const positive = z.int().positive();
 function topicPath({ kind, iid }: Topic) {
@@ -28,21 +44,36 @@ export class GitLabClient {
   readonly #options: GitLabOptions;
 
   constructor(options: GitLabOptions) {
+    const root = new URL(options.baseUrl);
+    if (root.username || root.password || root.search || root.hash || !(root.protocol === 'https:' ||
+        root.protocol === 'http:' && ['127.0.0.1', 'localhost', '[::1]'].includes(root.hostname)))
+      throw Error('INVALID_GITLAB_ROOT');
     this.#options = { ...options };
     this.#api = options.baseUrl.replace(/\/(?:api\/v4\/?)?$/, '') + '/api/v4/projects/';
   }
 
-  async #request<T>(projectId: number, path: string, markdown?: string): Promise<T> {
+  async #request<T>(projectId: number, path: string, markdown?: Body, internal = false, method = 'POST'): Promise<T> {
     const { readToken, collabToken, fetch: send = fetch } = this.#options;
     const token = markdown === undefined ? readToken : collabToken;
-    if (!token?.trim()) throw Error('MISSING_GITLAB_CREDENTIAL');
+    if (!token?.trim()) throw new NotSent('MISSING_GITLAB_CREDENTIAL');
+    let body: string | undefined;
+    if (markdown !== undefined) {
+      try {
+        body = JSON.stringify({ body: assemble(markdown, [readToken, collabToken, ...this.#options.secrets ?? []]),
+          ...(internal && { internal: true }) });
+      } catch { throw new NotSent('UNSAFE_REPLY'); }
+    }
     const response = await send(this.#api + positive.parse(projectId) + path, {
-      method: markdown === undefined ? 'GET' : 'POST',
+      method: markdown === undefined ? 'GET' : method,
       redirect: 'error', signal: AbortSignal.timeout(10_000),
       headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
-      body: markdown === undefined ? undefined :
-        JSON.stringify({ body: redactOutbound(markdown, [readToken, collabToken]) }),
+      body,
+    }).catch(error => {
+      if (['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(error?.cause?.code))
+        throw new NotSent('GITLAB_CONNECT_FAILED');
+      throw error;
     });
+    if ([401, 403].includes(response.status)) throw new NotSent('GITLAB_HTTP_' + response.status);
     if (!response.ok) throw Error('GITLAB_HTTP_' + response.status);
     return await response.json() as T;
   }
@@ -53,15 +84,31 @@ export class GitLabClient {
   getMergeRequest(projectId: number, iid: number) {
     return this.#request<MergeRequest>(projectId, topicPath({ kind: 'mr', iid }));
   }
-  createNote(projectId: number, topic: Topic, body: string) {
-    return this.#request<Note>(projectId, topicPath(topic) + '/notes', body);
+  getNote(projectId: number, topic: Topic, id: number) {
+    return this.#request<Note>(projectId, topicPath(topic) + '/notes/' + positive.parse(id));
   }
-  createDiscussion(projectId: number, topic: Topic, body: string) {
-    return this.#request<Discussion>(projectId, topicPath(topic) + '/discussions', body);
+  listNotes(projectId: number, topic: Topic, page = 1) {
+    return this.#request<Note[]>(projectId, topicPath(topic) + '/notes?per_page=100&page=' + positive.parse(page));
   }
-  replyDiscussion(projectId: number, topic: Topic, discussionId: string, body: string) {
+  getDiscussion(projectId: number, topic: Topic, discussionId: string) {
+    return this.#request<Discussion>(projectId, topicPath(topic) + '/discussions/' + z.string().regex(/^[\w-]+$/).parse(discussionId));
+  }
+  updateNote(projectId: number, topic: Topic, id: number, body: Body, internal = false, discussionId?: string) {
+    const thread = discussionId ? '/discussions/' + z.string().regex(/^[\w-]+$/).parse(discussionId) : '';
+    return this.#request<Note>(projectId, topicPath(topic) + thread + '/notes/' + positive.parse(id), body, internal, 'PUT');
+  }
+  createNote(projectId: number, topic: Topic, body: Body, internal = false) {
+    return this.#request<Note>(projectId, topicPath(topic) + '/notes', body, internal);
+  }
+  createDiscussion(projectId: number, topic: Topic, body: Body, internal = false) {
+    return this.#request<Discussion>(projectId, topicPath(topic) + '/discussions', body, internal);
+  }
+  listDiscussions(projectId: number, topic: Topic, page = 1) {
+    return this.#request<Discussion[]>(projectId, topicPath(topic) + '/discussions?per_page=100&page=' + positive.parse(page));
+  }
+  replyDiscussion(projectId: number, topic: Topic, discussionId: string, body: Body, internal = false) {
     const id = z.string().regex(/^[\w-]+$/).parse(discussionId);
-    return this.#request<Note>(projectId, topicPath(topic) + '/discussions/' + id + '/notes', body);
+    return this.#request<Note>(projectId, topicPath(topic) + '/discussions/' + id + '/notes', body, internal);
   }
 
   async checkSpeakerAccess(projectId: number, speakerId: number, minAccessLevel = 20) {
@@ -74,20 +121,64 @@ export class GitLabClient {
     } catch { return false; }
   }
 
-  // Only a ceiling for outbound content. Always check the speaker separately.
-  async resolveAudience(projectId: number, topic: Topic): Promise<Classification> {
+  async humanMember(projectId: number, speakerId: number) {
+    const member = await this.#request<{ id: number; bot?: boolean; state: string; access_level: number; expires_at?: string | null }>(
+      projectId, '/members/all/' + positive.parse(speakerId));
+    if (member.id !== speakerId || member.state !== 'active' || !Number.isInteger(member.access_level) ||
+        member.access_level < 40 || member.expires_at != null && !(Date.parse(member.expires_at) > Date.now())) return false;
+    if (member.bot !== undefined) return member.bot === false;
+    const { readToken, fetch: send = fetch } = this.#options;
+    const response = await send(this.#api.slice(0, -'projects/'.length) + 'users/' + positive.parse(speakerId),
+      { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(5000), headers: { 'PRIVATE-TOKEN': readToken } });
+    if (!response.ok) return false;
+    const account = await response.json();
+    return account.id === speakerId && account.state === 'active' && account.bot === false;
+  }
+
+  async resolveWriteAudience(projectId: number, topic: Topic, options: {
+    internal?: boolean; discussionId?: string; sourceNoteId?: number; speakerId?: number;
+  } = {}): Promise<WriteAudience> {
     try {
       const [project, item] = await Promise.all([
         this.#request<{ id: number; visibility: string }>(projectId, ''),
-        this.#request<{ iid: number; confidential?: boolean }>(projectId, topicPath(topic)),
+        this.#request<{ iid: number; confidential?: boolean; project_id?: number }>(projectId, topicPath(topic)),
       ]);
-      if (project.id !== projectId || item.iid !== topic.iid ||
-          (topic.kind === 'issue' && typeof item.confidential !== 'boolean')) return 'public';
+      if (project.id !== projectId || item.iid !== topic.iid || (item.project_id != null && item.project_id !== projectId)
+        || !['private', 'internal', 'public'].includes(project.visibility)
+        || topic.kind === 'issue' && typeof item.confidential !== 'boolean') throw Error('UNKNOWN_TOPIC');
+      const internal = options.internal === true;
+      if (internal && (!this.#options.internalNotesVerified || !options.sourceNoteId))
+        return { verified: false, reason: 'INTERNAL_NOT_VERIFIED' };
+      let notes: Note[] = [];
+      if (options.discussionId) {
+        const discussion = await this.getDiscussion(projectId, topic, options.discussionId);
+        if (discussion.id !== options.discussionId || !discussion.notes.length ||
+            discussion.notes.some(n => internalNote(n) !== internal)) throw Error('THREAD_MISMATCH');
+        notes = discussion.notes;
+      } else if (options.sourceNoteId) notes = [await this.getNote(projectId, topic, options.sourceNoteId)];
+      if (options.sourceNoteId) {
+        const source = notes.find(n => n.id === options.sourceNoteId);
+        if (!source || source.system !== false || internalNote(source) !== internal ||
+            internal && source.internal !== true && source.confidential !== true ||
+            options.speakerId !== undefined && source.author.id !== options.speakerId ||
+            source.noteable_iid !== undefined && source.noteable_iid !== topic.iid ||
+            source.project_id !== undefined && source.project_id !== projectId ||
+            source.noteable_type !== undefined && source.noteable_type !== (topic.kind === 'issue' ? 'Issue' : 'MergeRequest'))
+          throw Error('SOURCE_MISMATCH');
+      }
       const audience = project.visibility === 'private'
         ? (topic.kind === 'issue' && item.confidential ? 'restricted' : 'confidential')
         : project.visibility === 'internal' ? 'internal' : 'public';
       const cap = this.#options.projectClassifications?.[projectId] ?? audience;
-      return levels[Math.min(levels.indexOf(cap), levels.indexOf(audience))] ?? 'public';
-    } catch { return 'public'; }
+      const level = levels[Math.min(levels.indexOf(cap), levels.indexOf(audience))];
+      if (!level) throw Error('UNKNOWN_CLASSIFICATION');
+      return { verified: true, level, internal };
+    } catch { return { verified: false, reason: 'AUDIENCE_UNKNOWN' }; }
+  }
+
+  // Legacy read ceiling. Writes require a verified audience, even for public projects.
+  async resolveAudience(projectId: number, topic: Topic): Promise<Classification> {
+    const audience = await this.resolveWriteAudience(projectId, topic);
+    return audience.verified ? audience.level : 'public';
   }
 }

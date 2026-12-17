@@ -316,13 +316,21 @@ export class EffectClearinghouse {
     });
   }
 
+  async activeAttempt(effectId: string): Promise<Attempt | undefined> {
+    return this.#read(async tx => {
+      const [row] = await tx.query('SELECT * FROM effect_attempts WHERE active_effect_id=?', [text(effectId)]);
+      return row ? attempt(row) : undefined;
+    });
+  }
+
   async getReservation(reservationId: string) {
     return this.#read(tx => reservationById(tx, reservationId));
   }
 
   async reserveAndAcquireEpoch(input: Pick<Reservation, 'reservationId' | 'grantId' | 'resourceScope' | 'requestedBudget'>
-    & { nowIso?: string }) {
+    & { nowIso?: string }, initial?: Pick<Preparation, 'attemptId' | 'effectId' | 'targetDigest'>) {
     const r = { ...input };
+    const first = initial && { ...initial };
     return this.#write(async tx => {
       const epoch = await lockScope(tx, r.resourceScope) + 1;
       requireValid(units(epoch), 'FENCING_EPOCH_OVERFLOW');
@@ -342,7 +350,12 @@ export class EffectClearinghouse {
       await tx.execute('UPDATE ledger_heads SET fencing_epoch=? WHERE resource_scope=?', [epoch, text(r.resourceScope)]);
       await tx.execute(`INSERT INTO budget_reservations
         (reservation_id,grant_id,resource_scope,fencing_epoch,requested_budget,free_units) VALUES (?,?,?,?,?,?)`,
-      [id(r.reservationId), id(r.grantId), text(r.resourceScope), epoch, r.requestedBudget, r.requestedBudget]);
+      [id(r.reservationId), id(r.grantId), text(r.resourceScope), epoch, r.requestedBudget, first ? 0 : r.requestedBudget]);
+      if (first) {
+        requireValid(first.attemptId && first.effectId && first.targetDigest, 'INVALID_ALLOCATION');
+        await this.#insert(tx, [{ ...first, grantId: r.grantId, reservationId: r.reservationId,
+          resourceScope: r.resourceScope, fencingEpoch: epoch, totalCount: r.requestedBudget }]);
+      }
       return epoch;
     });
   }
@@ -374,16 +387,20 @@ export class EffectClearinghouse {
       requireValid(r.state === 'RESERVED' && units(n) && n <= r.free, 'INVALID_ALLOCATION');
       await tx.execute('UPDATE budget_reservations SET free_units=free_units-CAST(? AS UNSIGNED) WHERE reservation_id=?',
         [String(n), id(p.reservationId)]);
-      try {
-        await tx.execute(`INSERT INTO effect_attempts (attempt_id,reservation_id,grant_id,resource_scope,fencing_epoch,
-          effect_id,target_digest,state,total_count) VALUES ${rows.map(() => "(?,?,?,?,?,?,?,'PREPARED',?)").join(',')}`,
-        rows.flatMap(row => [id(row.attemptId), id(row.reservationId), id(row.grantId), text(row.resourceScope),
-          row.fencingEpoch, text(row.effectId), digest(row.targetDigest), row.totalCount]));
-      } catch (error) {
-        if (isDuplicateKey(error)) throw Error('DUPLICATE_EFFECT');
-        throw error;
-      }
+      await this.#insert(tx, rows);
     });
+  }
+
+  async #insert(tx: MysqlExecutor, rows: Required<Preparation>[]) {
+    try {
+      await tx.execute(`INSERT INTO effect_attempts (attempt_id,reservation_id,grant_id,resource_scope,fencing_epoch,
+        effect_id,target_digest,state,total_count) VALUES ${rows.map(() => "(?,?,?,?,?,?,?,'PREPARED',?)").join(',')}`,
+      rows.flatMap(row => [id(row.attemptId), id(row.reservationId), id(row.grantId), text(row.resourceScope),
+        row.fencingEpoch, text(row.effectId), digest(row.targetDigest), row.totalCount]));
+    } catch (error) {
+      if (isDuplicateKey(error)) throw Error('DUPLICATE_EFFECT');
+      throw error;
+    }
   }
 
   async releasePreparedAttempts(attemptIds: readonly string[], binding: AttemptBinding) {
@@ -583,6 +600,19 @@ export class EffectClearinghouse {
       return items;
     };
     return { advance, finish: () => advance(count, finalDigest) };
+  }
+
+  async latestReceipt(attemptId: string): Promise<Receipt | undefined> {
+    const key = id(attemptId);
+    return this.#read(async tx => {
+      const [row] = await tx.query<{ key_id: Buffer; body: Buffer; attempt_id: Buffer; seq: string }>(
+        'SELECT key_id, body, attempt_id, seq FROM receipts WHERE attempt_id=? ORDER BY seq DESC LIMIT 1', [key]);
+      if (!row) return;
+      requireValid(this.#keyId.equals(row.key_id) && key.equals(row.attempt_id), 'AUDIT_TAMPERED');
+      const item = this.#readSigned<Receipt>(row.body);
+      requireValid(item.outcome && item.seq === safeNumber(row.seq) && item.attemptId === attemptId, 'AUDIT_TAMPERED');
+      return item;
+    });
   }
 
   async listReceipts(scope?: string) {

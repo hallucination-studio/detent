@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { realpathSync } from 'node:fs';
-import { isAbsolute, normalize } from 'node:path';
-import { launcher, readOnlyInputs, type IsolationDriver, type IsolationSpec } from './types.js';
+import { realpathSync, writeFileSync } from 'node:fs';
+import { createServer, connect, type Server } from 'node:net';
+import { join, isAbsolute, normalize } from 'node:path';
+import { endpoints, labEnvironment, launcher, readOnlyInputs, type IsolationDriver, type IsolationSpec } from './types.js';
 
 export interface MicroVMDriverConfig {
   runtime: 'firecracker' | 'kata';
@@ -32,11 +33,8 @@ export function buildLinuxContainerArgs(spec: IsolationSpec, config: LinuxContai
   if (!/^[\w][\w./:@-]*$/.test(image) || (proxyNetwork !== undefined &&
       (!/^[\w][\w.-]*$/.test(proxyNetwork) || ['host', 'bridge', 'default'].includes(proxyNetwork))))
     throw Error('UNSAFE_CONTAINER_CONFIG');
-  const writable = [spec.workspace, spec.sessionHome, spec.tmpDir];
-  const env = ['HOME', 'TMPDIR', 'LANG', 'DSH_HOME', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE',
-    'DEEPSEEK_API_KEY', 'DEEPSEEK_BASE_URL', 'model', 'BOT_SKILLS_DIR', 'BOT_REASONING_EFFORT',
-    'BOT_MAX_TOKENS', 'BOT_THINKING_FORMAT', 'BOT_THINKING_BUDGET_FIELD', 'BOT_MAX_TOKENS_FIELD',
-    'BOT_MODEL_COMPAT', 'BOT_MCP_URL', 'BOT_TURN_TOKEN'];
+  const writable = [spec.workspace, spec.sessionHome, spec.tmpDir, ...spec.memory ? [spec.memory.history] : []];
+  if (endpoints(spec).length && proxyNetwork) throw Error('LAB_REQUIRES_NETWORK_NONE');
   // Rootless Docker maps container 0:0 to the unprivileged host launcher UID/GID with zero capabilities,
   // preserving strict 0700 host bind-mount ownership for workspace, sessionHome and cleanup.
   return ['run', '--rm', '-i', '--pull=never', '--read-only', '--user', '0:0', '--cap-drop=ALL',
@@ -44,7 +42,7 @@ export function buildLinuxContainerArgs(spec: IsolationSpec, config: LinuxContai
     '--network=' + (proxyNetwork ?? 'none'), '--workdir', spec.workspace,
     ...writable.flatMap(path => mount(path, false)),
     ...[...new Set(readOnlyInputs(spec))].flatMap(path => mount(path, true)),
-    ...env.flatMap(key => ['--env', key]), '--entrypoint', 'dsh', image];
+    ...labEnvironment.flatMap(key => ['--env', key]), '--entrypoint', 'dsh', image];
 }
 
 export class LinuxContainerIsolationDriver implements IsolationDriver {
@@ -56,13 +54,47 @@ export class LinuxContainerIsolationDriver implements IsolationDriver {
     const bin = this.config.dockerBin ?? '/usr/bin/docker';
     const socket = 'unix:///run/user/' + process.getuid!() + '/docker.sock';
     const inspect = (...args: string[]) => execFileSync(bin, ['--host', socket, ...args],
-      { encoding: 'utf8', timeout: 5000 }).trim();
+      { env: { PATH: '/usr/bin:/bin', HOME: spec.sessionHome }, encoding: 'utf8', timeout: 5000 }).trim();
     if (!inspect('info', '--format', '{{json .SecurityOptions}}').includes('name=rootless'))
       throw Error('ROOTLESS_DOCKER_REQUIRED');
     const network = this.config.proxyNetwork;
     if (network && inspect('network', 'inspect', '--format', '{{.Internal}}', network) !== 'true')
       throw Error('PROXY_NETWORK_REQUIRED');
-    return launcher('linux-container', '@deepseek-ai/dsh-bash-local', patch =>
-      [bin, '--host', socket, ...buildLinuxContainerArgs({ ...spec, patches: [...spec.patches, patch] }, this.config)]);
+    // Keep the namespace offline. Each mounted socket has exactly one fixed destination.
+    const relays: Server[] = [];
+    return launcher('linux-container', '@deepseek-ai/dsh-bash-local', (patch, dir) => {
+      const forwards = endpoints(spec).map(({ host, port }, index) => {
+        const path = join(dir, 'relay-' + index);
+        const relay = createServer(client => {
+          const peer = connect(port, host === 'localhost' ? '127.0.0.1' : host);
+          peer.on('error', () => client.destroy());
+          client.on('error', () => peer.destroy());
+          client.pipe(peer).pipe(client);
+        });
+        relays.push(relay);
+        relay.on('error', () => relay.close());
+        relay.listen(path);
+        return { path, port };
+      });
+      const args = buildLinuxContainerArgs({ ...spec, patches: [...spec.patches, patch] }, this.config);
+      if (forwards.length) {
+        const entry = join(dir, 'entry.mjs');
+        writeFileSync(entry, [
+          "import { createServer, connect } from 'node:net';",
+          "import { spawn } from 'node:child_process';",
+          'for (const { path, port } of ' + JSON.stringify(forwards) + ') {',
+          '  await new Promise(resolve => createServer(client => {',
+          '    const peer = connect(path);',
+          '    peer.on("error", () => client.destroy());',
+          '    client.on("error", () => peer.destroy());',
+          '    client.pipe(peer).pipe(client);',
+          '  }).listen(port, "127.0.0.1", resolve));',
+          '}',
+          'spawn("dsh", process.argv.slice(2), { stdio: "inherit" }).on("exit", code => process.exit(code ?? 1));',
+        ].join('\n'), { mode: 0o400 });
+        args.splice(-3, 3, ...mount(dir, true), '--entrypoint', 'node', args.at(-1)!, entry);
+      }
+      return [bin, '--host', socket, ...args];
+    }, () => relays.forEach(server => server.close()));
   }
 }

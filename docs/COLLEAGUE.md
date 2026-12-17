@@ -1,6 +1,6 @@
 # 同事怎样做判断
 
-目标入口 `dsh --profile colleague`。`colleague/cordis.patch.yml` 装配原生插件，`soul.ts` 放六句话和本轮情境，`engineering/` 只放四个模块，`skills/` 留给真实任务验证过的手艺。原版 DSH 掌管循环、工具、子代理、压缩和恢复。
+隔离环境内的入口 `dsh --profile colleague`。`colleague/cordis.patch.yml` 装配原生插件，`soul.ts` 放六句话和本轮情境，`engineering/` 接入 context、evidence、completion 和 learning。`skills/` 预装采样时效检查和补丁重放两项手艺。原版 DSH 掌管循环、工具、子代理、压缩和恢复。
 
 ## 六句话
 
@@ -53,4 +53,18 @@ Session Projection 从原生事件折叠出**目标、事实、假设、验收**
 | 经验 | 适用范围、依据、最近核实时间、明确的“不适用”反例 | 前提变化先停用，反证成立就更正或废弃 |
 | 手艺 | 临时 PTC 或脚本，经复用后提炼成带测试、反例和边界的 Skill | 契约漂移就撤下，复测后再推荐 |
 
-`goal` 默认 `disarmed`，`schedule` 只带回责任。每次恢复重取现场、重验权限。**Maturity ⟂ Authority**。检验学习，计时到第一次找到能区分新旧故障的证据。
+**经历**。未设置 `DETENT_MEMORY_DIR` 时，工位关闭即清理。启用后，通道、权限域、项目、发言人、受众和内部属性共同决定 SHA-256 分区。宿主检查目录属主、`0700` 和符号链接。只把本分区的 `history/` 交给 Lab 读写，另给一个只读空目录 `origin/` 作为原生 Session 的稳定起点。新会话登记后切到全新工作区。历史能跨讨论检索，不能把旧工作区、临时文件、插件或 Profile 带回来。分区内的历史内容按不可信数据处理。
+
+**经验**。`experience_record` 要求症状、范围、区分性检查和至少一条反例。插件从本轮成功的观测或本地实验取得会话、调用标识、来源和 UTC 时间，按修订号写入 `history/learning/`。用 `experience_revise` 指定当前修订号和新证据，追加反例、停用或废弃。冲突时拒绝覆盖，修正时保留原核实时间。动态提示只取最新有效版本，最多四条、约 6000 字符。满七天提示重验，前提变化立即重新取证。历史判断不能替代本次证据。
+
+**手艺**。只有可信宿主能调用 `promoteSkill(root, principal, { markdown, check, tests }, contracts)`。Markdown 须含 `name`、`description` 和“适用范围”“边界”“反例”三个二级标题。仅接受从脚本提炼出的数值判断式，如 `sample.t > sample.prev`。筛查密钥和外联特征后，从允许的语法节点重建判断式，分别跑自带和宿主提供的正反样本。两组均通过才能进入宿主私有的 `catalog/`。通道从 `DETENT_SKILL_CONTRACTS_FILE` 按名称读取当前样本，格式见 [.env.example](../.env.example)。
+
+每次新建工位先复测。缺少契约或复测失败，宿主将候选标为 `.withdrawn`，须重新晋级。已打开的工位保留当次只读快照，最长 15 分钟。`skill-filesystem` 只读预装和分区快照，以及可选的全域核准目录 `DETENT_SKILLS_DIR`。技能不增加网络、凭据或执行权限。
+
+**Maturity ⟂ Authority**。恢复会话或定时唤醒时，`goal` 回到 `disarmed`。`schedule` 按主题和讨论串分开存放，依赖对应工位的 DSH 运行，不提供离线常驻调度。恢复时清空现场地图，通过观测网关重验资格，新观测成功后才能再次 `prepare`。提醒不会恢复一次性 Grant，批准和执行一直留在可信端。
+
+## 0.2.3-alpha.4 接线
+
+`dsh-base` 与 `dsh-sdk-app` 负责原生工具。补丁将 `session-query-sqlite` 从 `never` 改为 `first-search`。`sessions/` 与 `session-query.sqlite` 默认在临时 `DSH_HOME`，开启持久化后同在分区的 `history/`。模型通过 `session_search`、`session_event_search` 查找，通过 `session_trace`、`session_event_trace`、`session_event_read` 回到原始证据。服务方法名仍是 `traceSession` 和 `readEvent`。MCP 工具在模型侧带 `mcp__observe__` 前缀。
+
+系统前缀只放人格和核实原则。每轮情境、现场事实和投影笔记均走动态 context。收尾钩子最多提出两次不同的缺口。Shell 命令与退出状态只能证明发生过一次实验，真正的修复仍由独立重放核对。

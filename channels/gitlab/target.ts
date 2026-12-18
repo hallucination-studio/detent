@@ -21,6 +21,10 @@ const headMessage = z.object({ commit: z.object({ message: z.string() }) });
 const attemptRecord = z.strictObject({
   requestDigest: evidence.shape.requestDigest, branch: z.string(), previousFence: z.int().nonnegative(),
 });
+interface GitPayload {
+  base: string; files: Record<string, string>; deleteFiles?: string[]; createBranch: string; treeDigest: string;
+  title?: string; summary?: string;
+}
 function trailers(raw = '') {
   const match = /(?:^|\n)detent-effect: ([a-f0-9]{64})\ndetent-request: ([a-f0-9]{64})(?:\ndetent-fence: (\d+))?\s*$/.exec(raw);
   if (match) return { effectId: match[1], requestDigest: match[2], epoch: Number(match[3] ?? 0) };
@@ -95,7 +99,7 @@ export function gitlabMergeRequestTarget(options: Options): Target {
         if (!belongs(mr)) continue;
         const record = trailers(mr.description ?? '');
         if (!record) continue;
-        if (!mr.title || mr.title === title) fence = Math.max(fence, record.epoch);
+        fence = Math.max(fence, record.epoch);
         if (record.effectId === effectId) {
           const name = effectId + '.attempt';
           if (seals.has(name)) {
@@ -117,10 +121,10 @@ export function gitlabMergeRequestTarget(options: Options): Target {
   function matches(r: Dispatch, live: Baseline) {
     try {
       if (r.resourceScope !== resourceScope || r.target !== p.target || r.operation !== p.operation || r.condition) return false;
-      const { base: sha, files, deleteFiles, createBranch, treeDigest } = r.payload as {
-        base: string; files: Record<string, string>; deleteFiles?: string[]; createBranch: string; treeDigest: string };
+      const { base: sha, files, deleteFiles, createBranch, treeDigest, title, summary } = r.payload as GitPayload;
       const branchName = createBranch === 'detent/' + treeDigest.slice(0, 20) ? undefined : createBranch;
-      const plan = gitPlan({ base, paths, allowedBranchPrefixes }, { base: sha, files, deleteFiles, branchName }, live);
+      const plan = gitPlan({ base, paths, allowedBranchPrefixes }, { base: sha, files, deleteFiles, branchName,
+        ...(typeof title === 'string' && { title }), ...(typeof summary === 'string' && { summary }) }, live);
       return plan.units === r.units && digest(plan.payload) === digest(r.payload) &&
         r.effectId === digest([resourceScope, p.target, p.operation, live.version, digest(plan.payload)]);
     } catch { return false; }
@@ -156,12 +160,17 @@ export function gitlabMergeRequestTarget(options: Options): Target {
       return permits(r, live, recovering?.previousFence ?? fence, await held()) && matches(r, live);
     };
     if (!await permitted()) return refuse();
-    const { files, deleteFiles = [], createBranch } = r.payload as {
-      files: Record<string, string>; deleteFiles?: string[]; createBranch: string };
+    const payload = r.payload as GitPayload;
+    const { files, deleteFiles = [], createBranch } = payload;
     if (secrets.some(key => JSON.stringify(r.payload).includes(key))) return refuse();
+    const paths = [...Object.keys(files), ...deleteFiles].sort();
+    const mrTitle = payload.title || (paths.length ? 'chore(' + p.operation + '): update ' +
+      paths.slice(0, 2).join(', ') + (paths.length > 2 ? ' (+' + (paths.length - 2) + ')' : '') : title).slice(0, 120);
+    const mrBodyPrefix = payload.summary || '变更操作：`' + p.operation + '`\n变更文件：' +
+      (paths.map(f => '`' + f + '`').join('、') || '无');
     const suffix = '\n\ndetent-effect: ' + effectId + '\ndetent-request: ' + requestDigest + '\ndetent-fence: ' + epoch;
     const actions = [];
-    if (!recovering) for (const file_path of [...Object.keys(files), ...deleteFiles].sort()) {
+    if (!recovering) for (const file_path of paths) {
       const existing = await apiCall('/repository/files/' + encodeURIComponent(file_path) + '?ref=' + r.expectedVersion, undefined, true);
       if (deleteFiles.includes(file_path)) {
         if (!existing) return refuse();
@@ -182,7 +191,7 @@ export function gitlabMergeRequestTarget(options: Options): Target {
       seals.put(attempt, { requestDigest, branch: createBranch, previousFence: fence });
     }
     if (!head) await apiCall('/repository/commits', { branch: createBranch, start_sha: r.expectedVersion,
-      commit_message: title + suffix, actions });
+      commit_message: mrTitle + suffix, actions });
     const existing = (await list('source_branch=' + encodeURIComponent(createBranch) + '&target_branch=' + encodeURIComponent(base)))
       .filter(mr => mr.state === 'opened' || trailers(mr.description ?? '')?.effectId === effectId);
     if (existing.length) {
@@ -192,8 +201,8 @@ export function gitlabMergeRequestTarget(options: Options): Target {
       return;
     }
     if (await held() || Date.parse(r.expiresAt) <= Date.now()) throw Error('MR_BLOCKED');
-    await apiCall('/merge_requests', { source_branch: createBranch, target_branch: base, title,
-      description: 'Prepared change for ' + p.target + suffix, remove_source_branch: true });
+    await apiCall('/merge_requests', { source_branch: createBranch, target_branch: base, title: mrTitle,
+      description: mrBodyPrefix + suffix, remove_source_branch: true });
   }
 
   return {

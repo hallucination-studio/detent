@@ -147,7 +147,7 @@ export class ExchangeSession {
     if (!result.ok) {
       if (step.optional && result.status === 404) return null;
       if (result.status === 401 || result.status === 403) throw Error('UNAUTHORIZED');
-      throw Error('READ_FAILED');
+      throw Error('READ_HTTP_' + result.status);
     }
     if (result.sampleHeader) this.times.push(timestamp(result.sampleHeader));
     this.truncated ||= !!result.truncated;

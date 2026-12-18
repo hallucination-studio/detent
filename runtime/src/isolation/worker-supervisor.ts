@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { connect as connectTcp, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -28,6 +28,8 @@ interface BindPayload {
   hostWorkspace: string;
   hostOrigin?: string;
   hasMemory: boolean;
+  hasRepos?: boolean;
+  sessionKey?: string;
   hasSharedSkills: boolean;
   hasModelProxy: boolean;
   hasObserveProxy: boolean;
@@ -37,6 +39,39 @@ interface BindPayload {
 }
 
 const requireFromHere = createRequire(import.meta.url);
+
+// DSH persists the real path of the checkout. Claim a fresh directory atomically,
+// never follow or reclaim an existing session path, even if it looks stale.
+function createWorkerWorkspace(workerRoot: string, sessionKey?: string, hasRepos = false) {
+  if (sessionKey && /^[a-f0-9]{16}$/.test(sessionKey)) {
+    const parent = join(dirname(workerRoot), 'detent-session-' + sessionKey);
+    try {
+      mkdirSync(parent, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      return createWorkerWorkspace(workerRoot, undefined, hasRepos);
+    }
+    const owned = lstatSync(parent);
+    const cleanup = () => {
+      const current = lstatSync(parent, { throwIfNoEntry: false });
+      if (current?.ino !== owned.ino || current.dev !== owned.dev) return;
+      unlockTree(parent);
+      rmSync(parent, { recursive: true, force: true });
+    };
+    try {
+      const workspace = join(parent, 'workspace');
+      mkdirSync(workspace, { mode: 0o700 });
+      const reposDir = hasRepos ? join(parent, 'repos') : undefined;
+      if (reposDir) mkdirSync(reposDir, { mode: 0o700 });
+      return { workspace, reposDir, lockParent: parent, cleanup };
+    } catch (error) { cleanup(); throw error; }
+  }
+  const workspace = join(workerRoot, 'workspace');
+  mkdirSync(workspace, { mode: 0o700 });
+  const reposDir = hasRepos ? join(workerRoot, 'repos') : undefined;
+  if (reposDir) mkdirSync(reposDir, { mode: 0o700 });
+  return { workspace, reposDir, lockParent: undefined, cleanup: undefined };
+}
 
 function resolveStockDsh() {
   const sdkPkg = requireFromHere.resolve('@deepseek-ai/dsh-sdk-client/package.json');
@@ -250,12 +285,14 @@ export async function runWorkerSupervisor(options: WorkerSupervisorOptions): Pro
     if (!bindSpec || child) throw Error('INVALID_LAUNCH_STATE');
     const stock = resolveStockDsh();
     workerRoot = realpathSync(mkdtempSync(join(tmpdir(), 'detent-worker-')));
-    const [workspace, sessionHome, tmpDir, pluginsDir, roomSkills] = ['workspace', 'home', 'tmp', 'plugins', 'room-skills']
+    const [sessionHome, tmpDir, pluginsDir, roomSkills] = ['home', 'tmp', 'plugins', 'room-skills']
       .map(name => {
         const dir = join(workerRoot!, name);
         mkdirSync(dir, { mode: 0o700 });
         return dir;
       });
+    const { workspace, reposDir, lockParent, cleanup } = createWorkerWorkspace(workerRoot, bindSpec.sessionKey, !!bindSpec.hasRepos);
+    if (cleanup) cleanupTasks.push(cleanup);
     guestWorkspacePath = workspace;
     const sharedSkills = bindSpec.hasSharedSkills ? join(workerRoot, 'shared-skills') : undefined;
     if (sharedSkills) mkdirSync(sharedSkills, { mode: 0o700 });
@@ -273,6 +310,7 @@ export async function runWorkerSupervisor(options: WorkerSupervisorOptions): Pro
 
     unpackWorkerSnapshot(snapshotBytes, {
       workspace,
+      reposDir,
       roomSkills,
       sharedSkills,
       history: historyDir,
@@ -281,6 +319,8 @@ export async function runWorkerSupervisor(options: WorkerSupervisorOptions): Pro
       contextFile,
       readonlySubdirs: bindSpec.readonlySubdirs,
     });
+    if (reposDir) chmodSync(reposDir, 0o500);
+    if (lockParent) chmodSync(lockParent, 0o500);
 
     if (!existsSync(join(pluginsDir, 'node_modules'))) {
       symlinkSync(stock.modulesDir, join(pluginsDir, 'node_modules'));

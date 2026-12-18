@@ -1,6 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { assemble, internalNote, NotSent, parseShortCodeReply, signedReply, verifyReply,
   type GitLabClient, type Note, type Topic } from '../../gitlab/src/index.ts';
@@ -17,6 +18,9 @@ import { decide, reconcile } from '../executor.ts';
 export const restrictedProgress = '另有仅限授权成员可见的进展未在此展开。';
 interface Settings {
   relay?: RelayStore;
+  autoReconcileDelaysMs?: readonly number[];
+  autoResolveDiscussions?: boolean;
+  onCardSettled?: (change: PreparedChange, result: Result) => Promise<void> | void;
   currentProjects?: RelayOptions['currentProjects'];
   allowedProjectIds?: (projectId: number) => boolean;
   client: GitLabClient; projectId: number; botId: number; signingKey: string; permissionDomain: string;
@@ -79,9 +83,9 @@ export function gitlabAuthority(settings: Settings): Authority {
     const note = discussion.notes.find(n => n.id === id);
     const root = discussion.notes[0];
     const meta = signedRoot(root, c, settings);
-    // A sealed receipt replaces the original preview and carries a later timestamp.
-    const receipt = mode === 'redelivery' && meta?.phase === 'sealed' &&
-      (meta.status === 'blocked' || meta.status === 'done');
+    // Redelivery verifies a recorded vote even after the preview has become a receipt.
+    const receipt = mode === 'redelivery' && (meta?.status === 'deploying' ||
+      meta?.phase === 'sealed' && (meta.status === 'blocked' || meta.status === 'done'));
     if (discussion.id !== thread.id || discussion.individual_note !== false || root.id !== thread.root ||
         !meta || !(receipt || meta.status === 'waiting_approval' || c.condition && meta.status === 'deploying') ||
         !note || note.author.id !== speaker || note.system !== false ||
@@ -101,14 +105,20 @@ export function gitlabApprovalVerifier(settings: Settings): ApprovalSourceVerifi
 
 export function deliveries(s: Settings & { receiptDir: string; cardKey: string }, executor: ExecutorService) {
   const { client, cardKey, signingKey } = s;
+  const delays = s.autoReconcileDelaysMs ?? [2000, 3000, 5000, 5000, 8000, 8000, 10000, 10000, 15000, 15000];
+  const activeReconciles = new Map<string, Promise<void>>();
+  const controllers = new Map<string, AbortController>();
+  let stopped = false;
+  const pendingResult = (r: Result) => r.execution === 'unknown' || r.execution === 'partial';
   type Progress = { approvedCount: number; requiredCount: number };
-  const card = (c: PreparedChange, registered: boolean, result?: Result, issuedAt?: string, progress?: Progress) => signedReply(
-    result ? renderReceiptCard(c, result, cardKey) : renderApprovalCard(c, registered, cardKey, progress), {
+  const card = (c: PreparedChange, registered: boolean, result?: Result, issuedAt?: string, progress?: Progress,
+    asyncRunning = false) => signedReply(
+    result ? renderReceiptCard(c, result, cardKey, { asyncRunning }) : renderApprovalCard(c, registered, cardKey, progress), {
       v: 1, ...refs(c, signingKey), phase: result && !issuedAt ? 'sealed' : 'running', time: issuedAt ?? new Date().toISOString(),
       status: issuedAt && result ? 'deploying' : result?.delivery ?? (registered ? 'waiting_approval' : 'working'),
     }, signingKey);
 
-  async function update(c: PreparedChange, check: () => Promise<void>, result?: Result, progress?: Progress) {
+  async function update(c: PreparedChange, check: () => Promise<void>, result?: Result, progress?: Progress, asyncRunning = false) {
     const { root, id, approvalLocation } = await executor.thread(c.id);
     const { projectId, topic, internal } = await checkLocation(c, s, approvalLocation);
     const discussion = await client.getDiscussion(projectId, topic, id);
@@ -120,8 +130,11 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     const waiting = result?.execution === 'waiting';
     if (waiting && meta.status !== 'waiting_approval') return;
     if (result && meta.status === 'done') return;
-    const parts = card(c, true, result, waiting || progress ? meta.time : undefined, progress);
-    if (n.body.split('\n\n<!-- detent:reply ')[0] === assemble(parts.slice(0, -1))) return;
+    const running = asyncRunning && !!result && pendingResult(result);
+    const parts = card(c, true, result, waiting || progress || running ? meta.time : undefined, progress, running);
+    // A partial receipt can keep its prose when switching from automatic to manual checks.
+    if (meta.phase === (result && !waiting && !running ? 'sealed' : 'running') &&
+        n.body.split('\n\n<!-- detent:reply ')[0] === assemble(parts.slice(0, -1))) return;
     await check();
     await checkLocation(c, s, approvalLocation);
     await client.updateNote(projectId, topic, root, parts, internal, id);
@@ -182,7 +195,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     if ((await executor.thread(id)).id !== thread.id) throw Error('WRONG_THREAD');
     const status = await executor.status(id);
     const pending = status.execution === 'waiting' && !await executor.voted(id);
-    await update(c, check, pending ? undefined : status);
+    await update(c, check, pending ? undefined : status, undefined, activeReconciles.has(id));
     if (location) {
       if (notifyOrigin && !existsSync(path + '.notice')) {
         await check();
@@ -207,7 +220,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     if (approve && await executor.voted(id)) {
       const result = await executor.recordedStatus(id, raw);
       // A concurrent delivery may still be between recording the vote and settling.
-      if (result.execution !== 'unknown') await update(c, check, result);
+      if (result.execution !== 'unknown') await update(c, check, result, undefined, activeReconciles.has(id));
       return;
     }
     if (!approve && !await executor.voted(id)) throw Error('NO_DECISION');
@@ -215,8 +228,55 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     if (vote && !vote.ready) return update(c, check, undefined, vote);
     const result = vote ? await decide(executor, id, raw, waiting => update(c, check, waiting), vote.grantId)
       : await reconcile(executor, id);
-    await update(c, check, result);
-    if (result.execution === 'confirmed') await trackBranch(s.relay, executor, c, undefined, s.currentProjects);
+    async function settle(latest: Result) {
+      await update(c, check, latest);
+      if (latest.execution === 'confirmed') {
+        await trackBranch(s.relay, executor, c, undefined, s.currentProjects);
+        if (s.autoResolveDiscussions && latest.delivery === 'done') {
+          await check();
+          await checkLocation(c, s, thread.approvalLocation);
+          await client.resolveDiscussion(projectId, topic, thread.id, true).catch(() => undefined);
+        }
+      }
+      if (latest.execution === 'confirmed' || latest.execution === 'failed' || latest.execution === 'stale')
+        await Promise.resolve().then(() => s.onCardSettled?.(c, latest)).catch(() => undefined);
+    }
+
+    const expires = Date.parse(c.expiresAt);
+    if (stopped || !pendingResult(result) || !delays.length || !(expires > Date.now())) {
+      controllers.get(id)?.abort();
+      return settle(result);
+    }
+    await update(c, check, result, undefined, true);
+    if (stopped || activeReconciles.has(id)) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    controllers.set(id, controller);
+    async function follow() {
+      let last = result;
+      for (const ms of delays) {
+        if (expires <= Date.now()) break;
+        await delay(Math.min(ms, expires - Date.now()), undefined, { signal }).catch(() => undefined);
+        if (signal.aborted) return;
+        if (expires <= Date.now()) break;
+        const latest = await reconcile(executor, id).catch(() => undefined);
+        if (signal.aborted) return;
+        if (!latest) continue;
+        if (!pendingResult(latest)) return settle(latest);
+        last = latest;
+      }
+      await update(c, check, last, undefined, false);
+    }
+    const task = follow().catch(() => console.error('RECONCILE_UNCONFIRMED')).finally(() => {
+      controllers.delete(id);
+      activeReconciles.delete(id);
+    });
+    activeReconciles.set(id, task);
   }
-  return { preview, reply };
+  async function close() {
+    stopped = true;
+    for (const controller of controllers.values()) controller.abort();
+    await Promise.all(activeReconciles.values());
+  }
+  return { preview, reply, close };
 }

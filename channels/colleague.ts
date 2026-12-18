@@ -24,11 +24,31 @@ export function partition(p: Partition) {
 
 export function answer(result: RunResult) {
   if (result.finishReason !== 'completed') throw Error('INCOMPLETE_TURN');
-  if (result.finalResponse.trim()) return result.finalResponse;
-  const last = result.events.findLast(event => event.type === 'assistant/message');
-  if (!last || last.data.interrupted || last.data.message.content.some(b => b.type === 'tool-call')) throw Error('NO_ANSWER');
-  const body = last.data.message.content.filter(b => b.type === 'text').map(b => b.text).join('');
-  if (!body.trim()) throw Error('NO_ANSWER');
+  const { events } = result;
+  let body = result.finalResponse;
+  if (!body.trim()) {
+    const last = events.findLast(event => event.type === 'assistant/message');
+    if (!last || last.data.interrupted || last.data.message.content.some(b => b.type === 'tool-call')) throw Error('NO_ANSWER');
+    body = last.data.message.content.filter(b => b.type === 'text').map(b => b.text).join('');
+    if (!body.trim()) throw Error('NO_ANSWER');
+  }
+  const acknowledgement = /^(?:(?:重跑完成|按要求到此收尾|已按要求重跑)[\s，。！？、：；,.!:;-]*)+/;
+  if (!acknowledgement.test(body.trimStart())) return body;
+  let steered = false;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i];
+    if (event.type === 'user/message') {
+      if (event.data.source?.kind !== 'colleague-check') break;
+      steered = true;
+    }
+    if (!steered || event.type !== 'assistant/message' || event.data.interrupted ||
+        event.data.message.content.some(b => b.type === 'tool-call')) continue;
+    const prior = event.data.message.content.filter(b => b.type === 'text').map(b => b.text).join('').trim();
+    if (prior.length < 80 || acknowledgement.test(prior)) continue;
+    const update = body.trimStart().replace(acknowledgement, '');
+    if (!update || prior.endsWith(update)) return prior;
+    return update.startsWith(prior) ? update : prior + '\n\n' + update;
+  }
   return body;
 }
 

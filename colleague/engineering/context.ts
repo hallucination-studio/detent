@@ -71,7 +71,16 @@ export function apply(ctx: Context & { goals: { disarm(agent: Agent): unknown } 
   const resumed = new WeakSet<Session>();
   const awaitingSample = new WeakSet<Session>();
   const active = new Map<ToolExecutionToken, Session>();
-  const { audience } = JSON.parse(readFileSync(process.env.DETENT_CONTEXT_FILE!, 'utf8'));
+  const { audience, repoSnapshots, capabilities }: {
+    audience: string;
+    repoSnapshots?: { alias: string; project: string; role: string; projectId: number | string;
+      defaultBranch: string; revision: string; path: string }[];
+    capabilities?: { watch?: boolean };
+  } = JSON.parse(readFileSync(process.env.DETENT_CONTEXT_FILE!, 'utf8'));
+  const snapshots = repoSnapshots?.length
+    ? '本地已只读挂载关联仓快照（可直接读取或复制到 $TMPDIR 修改测试，无需逐文件调 gitlab.file）：' + JSON.stringify(repoSnapshots) + '\n' : '';
+  const watch = capabilities?.watch
+    ? '等待外部流水线、远端异步作业或人类审批时，优先用 register_watch 登记唤醒并结束本轮，切勿在单轮内用 create_goal 原地轮询等待。\n' : '';
   ctx.on('agent/created', ({ agent, source }) => {
     if (source === 'resume') resumed.add(agent.session);
   });
@@ -119,6 +128,7 @@ export function apply(ctx: Context & { goals: { disarm(agent: Agent): unknown } 
     text: ({ session }) => {
       const facts = session && maps.get(session)?.current();
       const wake = session && awaitingSample.has(session) ? '恢复只带回责任。先重新观测，不能沿用旧授权或旧结论。\n' : '';
-      return wake + (facts?.length ? '已核实的范围与缺口，矛盾时并列来源并检查环境、时间窗和采样口径。\n' + JSON.stringify(facts) : '');
+      return wake + (facts?.length ? '已核实的范围与缺口，矛盾时并列来源并检查环境、时间窗和采样口径。\n' + JSON.stringify(facts) + '\n' : '')
+        + snapshots + watch;
     } });
 }

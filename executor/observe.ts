@@ -8,7 +8,7 @@ import { EphemeralSecretStore } from './exchange/secrets.ts';
 import { AdapterObserver } from './exchange/observer.ts';
 import { inspectGit } from './connectors/git.ts';
 import { HttpObserver, type HttpSource } from './connectors/http.ts';
-import { bounds, classification, redactOutbound, type Classification, observation, visible, type ObservationEnvelope } from './connectors/types.ts';
+import { bounds, classification, redactSecretsOnly, type Classification, observation, visible, type ObservationEnvelope } from './connectors/types.ts';
 import { jsonBody, listen, Tokens } from './server.ts';
 import type { ProposalTools } from './proposals.ts';
 
@@ -80,6 +80,7 @@ export async function createObserve(sources: Sources, eligible: (scope: Scope) =
         ({ adapterId, resourceKey, binding: m.binding, resourceType: m.resourceType, description: m.description, input: m.input })),
       git: !!sources.git && visible(sources.git.level, audience),
       ...(repos.length ? { repos } : {}),
+      ...(watchTools ? { watch: true } : {}),
       ...(tools && { operations: tools.operations }),
       limits,
     };
@@ -115,7 +116,7 @@ export async function createObserve(sources: Sources, eligible: (scope: Scope) =
         observation('observe', 'scope', 'unavailable', '无法核实请求或目标')) : denied();
       const secrets = [raw, ...credentials];
       const content = JSON.stringify(await check() ? value : denied(), (_, field) =>
-        typeof field === 'string' ? redactOutbound(field, secrets, value.source === 'capabilities') : field);
+        typeof field === 'string' ? redactSecretsOnly(field, secrets) : field);
       return { content: [{ type: 'text' as const, text: content }] };
     };
     const describe = () => observation('observe', 'capabilities', 'ok', '登记范围，实际可用性待验证', { data: cap });

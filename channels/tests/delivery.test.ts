@@ -6,6 +6,10 @@ import type { Attempt, Grant, Receipt, Settlement } from '../../clearinghouse/sr
 import { GitLabClient, verifyReply, type Note } from '../../gitlab/src/index.ts';
 import { Executor, Seals, type Dispatch } from '../../executor/index.ts';
 import { digest } from '../../executor/seal.ts';
+import { proposals } from '../../executor/proposals.ts';
+import type { RelayStore } from '../../executor/relay/store.ts';
+import { trialLedger } from '../../executor/tests/delivery-fixture.ts';
+import { policy } from '../../executor/tests/hub-fixture.ts';
 import { using } from '../../executor/tests/fixture.ts';
 import type { Colleague, Partition } from '../colleague.ts';
 import { gitlabAuthority } from '../gitlab/delivery.ts';
@@ -73,6 +77,46 @@ it.each(['auth', 'lost', 'ambiguous'])('coordinates progress and final delivery 
     expect(notes[0].body).toContain('final answer');
     expect(verifyReply(notes[0].body, settings.signingKey)?.phase).toBe('sealed');
   }
+});
+
+it('refreshes one signed note after 2 seconds, every 15 seconds then every minute, and stops on completion', async () => {
+  vi.useFakeTimers();
+  const { settings, state, notes } = setup();
+  const history: [number, number, string][] = [];
+  const brain = { async ask() {
+    for (const ms of [2050, 15000, 45000, 59000, 1000]) {
+      await vi.advanceTimersByTimeAsync(ms);
+      history.push([state.post, state.updates, notes[0].body.split('\n')[0]]);
+    }
+    return 'MR !1 see #8 and other/repo#9';
+  } } as unknown as Colleague;
+  expect(await webhook({ ...settings, brain })(event)).toBe(204);
+  expect(history).toEqual([
+    [1, 0, '还在核对 · 2 秒'], [1, 1, '还在核对 · 17 秒'], [1, 4, '还在核对 · 1 分 2 秒'],
+    [1, 4, '还在核对 · 1 分 2 秒'], [1, 5, '还在核对 · 2 分 2 秒'],
+  ]);
+  await vi.advanceTimersByTimeAsync(120000);
+  expect(state).toMatchObject({ post: 1, updates: 6 });
+  expect(notes[0].body).toContain('MR !1 see #8 and other/repo＃9');
+  expect(verifyReply(notes[0].body, settings.signingKey)?.phase).toBe('sealed');
+});
+
+it.each(['confirmed', 'unknown'])('keeps the colleague diagnosis alongside a %s policy result', async execution => {
+  const { settings, notes } = setup();
+  const diagnostic = '**AI 研判**\n\n缓存未刷新，已核实上游版本。';
+  const executor = {
+    change: () => ({ operation: 'run', payload: {} }), voted: () => false,
+    available: () => [{ policy: { operation: 'run', delegatedAutoApprove: true, action: { kind: 'adapter' } } }],
+    authorizeByPolicy: () => 'grant', commit: vi.fn(async () => ({ execution })),
+  };
+  const brain = { executor, async ask(_: Partition, __: string, ___: unknown, reference: (id: string) => void) {
+    reference('D-12345678');
+    return '  ' + diagnostic + '  ';
+  } } as unknown as Colleague;
+  expect(await webhook({ ...settings, brain })(event)).toBe(204);
+  expect(executor.commit).toHaveBeenCalledExactlyOnceWith('D-12345678', 'grant');
+  const note = execution === 'confirmed' ? '执行端已确认策略授权的变更，业务结果仍需复查。' : '策略授权的变更尚未确认完成，请先查证执行结果。';
+  expect(notes[0].body.split('\n\n<!--')[0]).toBe(diagnostic + '\n\n---\n' + note);
 });
 
 it('binds the bot card to one discussion and accepts only a fresh, unedited, eligible human decision', async () => {
@@ -176,4 +220,140 @@ it('binds the bot card to one discussion and accepts only a fresh, unedited, eli
   const c = executor.change(id);
   await expect(localAuthority(c, executor.thread(id), '同意 ' + id)).rejects.toThrow();
   await expect(cli(brain, {}, { secrets: [], cardKey: settings.cardKey })('同意 ' + id)).rejects.toThrow();
+});
+
+async function asyncCard(delays: number[], options: {
+  watching?: boolean; receipts?: { receiptDir: string; signingKey: string; noteId: number };
+} = {}) {
+  const { settings: defaults, notes, thread } = setup();
+  const { receipts } = options;
+  const settings = { ...defaults, receiptDir: receipts?.receiptDir ?? defaults.receiptDir,
+    signingKey: receipts?.signingKey ?? defaults.signingKey };
+  const writes: Dispatch[] = [];
+  const { ledger } = trialLedger();
+  const base = 'a'.repeat(40);
+  let ready = false;
+  const lookup = vi.fn(async (effectId: string) => ready
+    ? { effectId, applied: 1, result: 'applied' as const, requestDigest: digest(writes[0]) } : undefined);
+  const executor = new Executor(new Seals(settings.receiptDir, crypto.randomUUID()), ledger, { assertNotHeld: async () => 0 },
+    [{ policy: { ...policy, target: policy.operation }, origin: 'gateway', endpoint: {
+      read: async () => ({ contract: 'detent-cas-v1', version: base, stop: '暂停', stopVerified: true, state: {} }),
+      send: async request => { writes.push(request); }, lookup, healthy: async () => true,
+    } }], gitlabAuthority(settings));
+  let id = '';
+  const ask = vi.fn(async (room: Partition, _: string, __: unknown, reference: (id: string) => void) => {
+    if (id) return '最终复查';
+    const change = await executor.prepare(room, policy.operation, { base, files: { 'projects/z.yml': 'value' },
+      deleteFiles: ['projects/a.yml'] });
+    id = change.id;
+    reference(id);
+    return '检查完成';
+  });
+  const brain = { executor, ask } as unknown as Colleague;
+  const resolve = vi.spyOn(settings.client, 'resolveDiscussion').mockResolvedValue(undefined);
+  const onCardSettled = vi.fn();
+  const relay = { ensureCase: async () => ({ watches: options.watching ? [{}] : [] }) } as unknown as RelayStore;
+  const handle = using(webhook({ ...settings, brain, relay, autoContinueOnSettle: true, autoResolveDiscussions: true,
+    autoReconcileDelaysMs: delays, onCardSettled }));
+  if (receipts) {
+    notes.push({ id: receipts.noteId, author: event.user, system: false, body: '继续核对' });
+    expect(await handle({ ...event, object_kind: 'note', issue: { iid: 2 },
+      object_attributes: { id: receipts.noteId, noteable_type: 'Issue' } })).toBe(204);
+  } else expect(await handle(event)).toBe(204);
+  const owner = executor.change(id).owner;
+  const tools = proposals(executor, owner, () => undefined);
+  expect(await tools.status(id)).toMatchObject({ summary: expect.stringContaining('无需轮询 receipt_status'),
+    data: { id, execution: 'waiting', total: 1, approvalState: 'awaiting_human_approval', cardDelivery: 'published_by_channel_on_turn_end' } });
+  const meta = () => verifyReply(thread[0].body, settings.signingKey);
+  const preview = thread[0].body;
+  expect(preview).toContain('确认执行 `propose`');
+  expect(preview).not.toContain('`propose` · `propose`');
+  expect(preview).toContain('涉及文件（2 项）：`projects/a.yml`、`projects/z.yml`');
+  expect(preview).toContain('<summary>查看冻结变更载荷（敏感值已隐藏）</summary>\n\n```json\n{\n  "base"');
+  expect(preview.indexOf('```json')).toBeLessThan(preview.indexOf('核对摘要与签名'));
+  const time = meta()!.time;
+  const deliver = (id: number) => handle({ ...event, object_kind: 'note', issue: { iid: 2 },
+    object_attributes: { id, discussion_id: 'thread', type: 'DiscussionNote', noteable_type: 'Issue' } });
+  function reply(action: string) {
+    const at = new Date().toISOString();
+    const note = { id: 50 + thread.length, body: action + ' ' + id, author: { id: 7 }, system: false, type: 'DiscussionNote',
+      created_at: at, updated_at: at, internal: false };
+    thread.push(note);
+    return deliver(note.id);
+  }
+  expect(await reply('同意')).toBe(204);
+  expect(meta()).toMatchObject({ phase: 'running', status: 'deploying', time });
+  expect(thread[0].body).toContain('正在后台自动跟进');
+  expect((await tools.status(id)).data).not.toHaveProperty('approvalState');
+  return { id, owner, executor, handle, notes, thread, meta, ask, onCardSettled, resolve, lookup, writes, reply, deliver,
+    finish() { ready = true; } };
+}
+
+it('reconciles an async receipt in place without another human reply, then resolves and continues once', async () => {
+  const f = await asyncCard([15, 15]);
+  expect(await f.deliver(f.thread[1].id)).toBe(204);
+  f.finish();
+  await vi.waitFor(() => expect(f.notes).toHaveLength(2));
+  expect(f.meta()).toMatchObject({ phase: 'sealed', status: 'done' });
+  expect(f.thread).toHaveLength(2);
+  expect(f.writes).toHaveLength(1);
+  expect(f.resolve).toHaveBeenCalledExactlyOnceWith(1, { kind: 'issue', iid: 2 }, 'thread', true);
+  expect(f.onCardSettled).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: f.id }),
+    expect.objectContaining({ execution: 'confirmed', delivery: 'done' }));
+  expect(f.ask.mock.calls[1][0]).toEqual(f.owner);
+  expect(f.ask.mock.calls[1][1]).toContain(f.id + '（propose）已审批并确认执行完成（已生效 1/1）');
+  expect(await f.reply('查证')).toBe(204);
+  expect(f.ask).toHaveBeenCalledTimes(2);
+});
+
+it('seals unresolved work with manual guidance after the last check and honors an existing watch', async () => {
+  const f = await asyncCard([15, 15], { watching: true });
+  await vi.waitFor(() => expect(f.meta()).toMatchObject({ phase: 'sealed', status: 'blocked' }));
+  expect(f.thread[0].body).toContain('`查证 ' + f.id + '`');
+  expect(f.lookup).toHaveBeenCalledTimes(3);
+  expect(f.resolve).not.toHaveBeenCalled();
+  expect(f.onCardSettled).not.toHaveBeenCalled();
+  f.finish();
+  expect(await f.reply('查证')).toBe(204);
+  expect(f.meta()?.status).toBe('done');
+  expect(f.ask).toHaveBeenCalledOnce();
+  expect(f.writes).toHaveLength(1);
+});
+
+it('allows manual verification during deployment and cancels outstanding timers on close', async () => {
+  const f = await asyncCard([60000]);
+  f.finish();
+  expect(await f.reply('查证')).toBe(204);
+  expect(f.meta()?.status).toBe('done');
+  expect(f.onCardSettled).toHaveBeenCalledOnce();
+  const other = await asyncCard([60000]);
+  await other.handle.close();
+  expect(other.lookup).toHaveBeenCalledOnce();
+  expect(other.onCardSettled).not.toHaveBeenCalled();
+});
+
+it('seals a partial receipt even when only the signed phase and status change', async () => {
+  const f = await asyncCard([50, 50]);
+  vi.spyOn(f.executor, 'status').mockResolvedValue({ execution: 'partial', delivery: 'blocked' });
+  expect(await f.reply('查证')).toBe(204);
+  expect(f.meta()).toMatchObject({ phase: 'running', status: 'deploying' });
+  const body = f.thread[0].body.split('\n\n<!--')[0];
+  expect(body).toContain('只有部分变更已确认');
+  await vi.waitFor(() => expect(f.meta()).toMatchObject({ phase: 'sealed', status: 'blocked' }));
+  expect(f.thread[0].body.split('\n\n<!--')[0]).toBe(body);
+  expect(f.lookup).toHaveBeenCalledTimes(4);
+  expect(f.writes).toHaveLength(1);
+  expect(f.onCardSettled).not.toHaveBeenCalled();
+});
+
+it('limits settled turns to four for the same conversation across webhook restarts', async () => {
+  const { receiptDir, signingKey } = setup().settings;
+  for (let i = 0; i < 5; i++) {
+    const f = await asyncCard([60000], { receipts: { receiptDir, signingKey, noteId: 100 + i } });
+    f.finish();
+    expect(await f.reply('查证')).toBe(204);
+    expect(f.meta()?.status).toBe('done');
+    expect(f.ask).toHaveBeenCalledTimes(i < 4 ? 2 : 1);
+    await f.handle.close();
+  }
 });

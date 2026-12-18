@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { GitLabClient, redactOutbound, type GitLabOptions, type Topic } from '../src/index.js';
+import { GitLabClient, redactOutbound, redactSecretsOnly, type GitLabOptions, type Topic } from '../src/index.js';
 
 const options = { baseUrl: 'https://git.example/api/v4/', readToken: 'read-secret', collabToken: 'post-secret' };
 const issue = { kind: 'issue', iid: 7 } as const;
@@ -97,4 +97,26 @@ it('caps audience by project, topic and configured ceiling, defaulting to public
 it('removes common credentials, internal addresses and local paths', () => {
   const text = 'glpat-foo sk-foo Bearer foo https://user:foo@example.org/?key=foo 10.1.2.3 /Users/dev/file';
   expect(redactOutbound(text)).toBe('[redacted] [redacted] [redacted] https://[redacted]@example.org/?key=[redacted] [private] [workspace]');
+});
+
+it('scrubs credentials without hiding host, network or filesystem context', () => {
+  const context = '/etc/order-api/runtime.conf 192.168.242.116 app.internal /Users/dev/x ::1';
+  const secrets = ['custom-value', 'glpat-example', 'sk-example', 'Bearer example', 'DB_PASSWORD="example with spaces"',
+    'API_KEY=example', 'BOT_TURN_TOKEN: example', 'eyJabc.example.example', 'a'.repeat(64),
+    '-----BEGIN RSA PRIVATE KEY-----\nexample\n-----END RSA PRIVATE KEY-----'];
+  const clean = redactSecretsOnly([context, ...secrets, 'https://user:example@host/?signature=example'].join('\n'), ['custom-value']);
+  expect(clean).toBe([context, ...secrets.map(() => '[redacted]'), 'https://[redacted]@host/?signature=[redacted]'].join('\n'));
+});
+
+it('uses the normalized base URL and collaboration token to resolve or reopen one discussion', async () => {
+  const { client, send } = fixture();
+  expect(client.baseUrl).toBe('https://git.example');
+  await client.resolveDiscussion(4, issue, 'a/b');
+  await client.resolveDiscussion(4, issue, 'a/b', false);
+  for (const [i, [url, init]] of send.mock.calls.entries()) {
+    expect(url).toBe('https://git.example/api/v4/projects/4/issues/7/discussions/a%2Fb');
+    expect(init).toMatchObject({ method: 'PUT', redirect: 'error', headers: { 'PRIVATE-TOKEN': options.collabToken } });
+    expect(JSON.parse(String(init?.body))).toEqual({ resolved: i === 0 });
+  }
+  expect(send).toHaveBeenCalledTimes(2);
 });

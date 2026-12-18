@@ -121,8 +121,14 @@ export function checkedFiles(input: z.infer<typeof fileChanges>, rules?: string[
   return { files, ...(deleteFiles.length && { deleteFiles }) };
 }
 export function gitPlan(policy: z.infer<typeof branch>, input: unknown, live: Baseline): Plan {
-  const candidate = fileChanges.extend({ base: commit, branchName: z.string().optional() }).parse(input);
+  const candidate = fileChanges.extend({ base: commit, branchName: z.string().optional(),
+    title: z.string().optional(), summary: z.string().optional() }).parse(input);
   const { base, branchName } = candidate;
+  const cleanTitle = candidate.title?.trim().replace(/(?:\r?\n)+/g, ' ');
+  const cleanSummary = candidate.summary?.trim().replace(/\r\n/g, '\n');
+  if (cleanTitle && (cleanTitle.length > 120 || /[\u0000-\u001f\u007f]/.test(cleanTitle))) throw Error('INVALID_MR_TITLE');
+  if (cleanSummary && (cleanSummary.length > 2000 || cleanSummary.includes('\0') ||
+      /^\s*detent-(?:effect|request|fence):/im.test(cleanSummary))) throw Error('INVALID_MR_SUMMARY');
   if (base !== live.version) throw Error('INVALID_TREE');
   if (branchName !== undefined && (!refName.safeParse(branchName).success ||
       !policy.allowedBranchPrefixes?.some(prefix => branchName.startsWith(prefix)))) throw Error('INVALID_BRANCH_NAME');
@@ -130,6 +136,7 @@ export function gitPlan(policy: z.infer<typeof branch>, input: unknown, live: Ba
   const treeDigest = digest({ base, ...changes });
   const createBranch = branchName ?? 'detent/' + treeDigest.slice(0, 20);
   return { payload: { base, ...changes, treeDigest, createBranch,
+    ...(cleanTitle && { title: cleanTitle }), ...(cleanSummary && { summary: cleanSummary }),
     openRequestAgainst: policy.base, force: false, merge: false }, units: 1,
     impact: '从 ' + policy.base + ' 的 ' + base.slice(0, 12) + ' 新建分支 ' + createBranch + ' 并提合并请求。' +
       (Object.keys(changes.files).length ? '写入 ' + Object.keys(changes.files).sort().join('、') + '。' : '') +

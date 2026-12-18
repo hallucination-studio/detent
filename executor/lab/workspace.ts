@@ -6,8 +6,10 @@ import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
 import { installProfile } from '../../colleague/profile.ts';
 import { ensureProcessWorkerBroker, selectIsolationDriver, type IsolationDriver, type IsolationLaunch } from '../../runtime/src/index.ts';
 import { materializeReadOnlySnapshot, syncRepoMirror } from '../connectors/git.ts';
-import { loadHubRepository, synthesizeHubReadAdapters } from '../hub.ts';
-import { visible, redactOutbound } from '../connectors/types.ts';
+import { loadHubRepository, synthesizeHubReadAdapters, type HubProjectSpec } from '../hub.ts';
+import { isPermittedServiceOrigin, responseBytes, visible, redactOutbound } from '../connectors/types.ts';
+import { applyAuthRecipe } from '../exchange/auth-recipes.ts';
+import type { ResolvedConnection } from '../exchange/envelope.ts';
 import { createObserve, type WatchTools, type Sources } from '../observe.ts';
 import { createModelProxy } from './model-proxy.ts';
 import { digest } from '../seal.ts';
@@ -32,6 +34,68 @@ export interface LabConfig {
 
 type LabIdentity = Omit<Principal, 'projectId' | 'internal'> & Partial<Pick<Principal, 'projectId' | 'internal'>> &
   { topic?: string; threadScope?: string };
+
+interface RepoSnapshot {
+  alias: string; project: string; role: string; projectId: number | string;
+  defaultBranch: string; revision: string; path: string;
+}
+
+function validAlias(alias: string) {
+  return /^[a-zA-Z0-9._-]{1,64}$/.test(alias) && !['.', '..', '.git'].includes(alias.toLowerCase());
+}
+
+export async function syncHubProjectSnapshots(config: Pick<LabConfig, 'memoryDir' | 'callerProjects' | 'sources'>,
+  identity: LabIdentity, root: string, projects: readonly HubProjectSpec[], gitlabConn: ResolvedConnection) {
+  const repoSnapshots: RepoSnapshot[] = [];
+  const { envelope, readAuth } = gitlabConn;
+  if (envelope.carrier !== 'http' || !envelope.read || !readAuth || !isPermittedServiceOrigin(envelope.origin) ||
+      envelope.level && !visible(envelope.level, identity.audience)) return repoSnapshots;
+  const readToken = readAuth.value ?? readAuth.token ?? config.sources?.git?.readToken;
+  if (!readToken) return repoSnapshots;
+  const caller = identity.projectId === undefined ? undefined : String(identity.projectId);
+  const selected = caller === undefined || config.callerProjects?.includes(caller) ? projects :
+    projects.filter(project => Object.values(project.repositories).some(repo => String(repo.projectId) === caller));
+  if (!selected.length) return repoSnapshots;
+  const base = envelope.origin.replace(/\/+$/, '').replace(/\/api\/v4$/, '');
+  const reposDir = join(root, 'repos');
+  let mirrorRoot: string;
+  try {
+    mirrorRoot = config.memoryDir ? join(realpathSync(config.memoryDir), '.repo-mirrors') : join(root, 'mirrors');
+    mkdirSync(mirrorRoot, { recursive: true, mode: 0o700 });
+    mkdirSync(reposDir, { mode: 0o700 });
+  } catch { return repoSnapshots; }
+
+  const entries = selected.flatMap(project => Object.entries(project.repositories).map(([role, repo]) => ({ project, role, repo })));
+  for (const { project, role, repo } of entries.slice(0, 8)) {
+    const alias = selected.length === 1 ? role : project.id + '--' + role;
+    if (!validAlias(alias) || repo.binding && repo.binding !== envelope.binding) continue;
+    try {
+      const url = new URL(base + '/api/v4/projects/' + encodeURIComponent(String(repo.projectId)));
+      const headers = applyAuthRecipe(envelope.read, readAuth, { method: 'GET', pathWithQuery: url.pathname });
+      const response = await (gitlabConn.fetch ?? fetch)(url.href,
+        { method: 'GET', headers, redirect: 'error', signal: AbortSignal.timeout(5000) });
+      if (!response.ok) { await response.body?.cancel(); continue; }
+      const { id, visibility, path_with_namespace, default_branch, empty_repo } =
+        JSON.parse((await responseBytes(response, 2 << 20)).toString());
+      const level = visibility === 'public' ? 'public' : visibility === 'internal' ? 'internal' : 'confidential';
+      if (!visible(level, identity.audience) || empty_repo === true || !Number.isSafeInteger(Number(id)) || Number(id) <= 0 ||
+          typeof path_with_namespace !== 'string' || !/^[\w./-]+$/.test(path_with_namespace)) continue;
+      const namespace = path_with_namespace.replace(/^\/+/, '').replace(/\.git$/, '');
+      if (namespace.split('/').some(part => !part || part === '.' || part === '..')) continue;
+      const remoteUrl = base + '/' + namespace + '.git';
+      const defaultBranch = repo.defaultBranch || default_branch || 'main';
+      const mirror = join(mirrorRoot, 'gitlab-' + Number(id) + '.git');
+      const revision = syncRepoMirror(mirror, { remoteUrl, ref: defaultBranch, readToken, timeoutMs: 8000 });
+      const dir = join(reposDir, alias);
+      mkdirSync(dir, { mode: 0o700 });
+      try { materializeReadOnlySnapshot(mirror, dir, revision); }
+      catch { rmSync(dir, { recursive: true, force: true }); continue; }
+      repoSnapshots.push({ alias, project: project.id, role, projectId: repo.projectId, defaultBranch, revision,
+        path: '../repos/' + alias });
+    } catch { continue; }
+  }
+  return repoSnapshots;
+}
 
 export async function openLab(config: LabConfig, identity: LabIdentity,
   verify: () => Promise<boolean>, tools?: ProposalTools) {
@@ -102,8 +166,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
         sources.repos.hub = { ...git, ref: revision, remoteUrl: undefined };
       for (const [alias, source] of Object.entries(sources.repos)) {
         if (!visible(source.level, identity.audience)) continue;
-        if (!/^[a-zA-Z0-9._-]{1,64}$/.test(alias) || ['.', '..', '.git'].includes(alias.toLowerCase()))
-          throw Error('INVALID_REPO_ALIAS');
+        if (!validAlias(alias)) throw Error('INVALID_REPO_ALIAS');
         const sha = syncRepoMirror(source.repo, source);
         const dir = join(workspace, alias);
         mkdirSync(dir, { mode: 0o700 });
@@ -112,6 +175,13 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
         snapshots.push(dir);
       }
     } else if (git && revision) materializeReadOnlySnapshot(git.repo, workspace, revision);
+    const gitlabConn = sources.connections?.get('gitlab');
+    const repoSnapshots = !configured.repos && hub?.hubProjects.length && gitlabConn
+      ? await syncHubProjectSnapshots(config, identity, root, hub.hubProjects, gitlabConn) : [];
+    if (repoSnapshots.length) {
+      const reposDir = join(root, 'repos');
+      snapshots.push(reposDir, ...repoSnapshots.map(repo => join(reposDir, repo.alias)));
+    }
     const profile = installProfile(sessionHome, plugins, !testDriver && driver.platform === 'linux');
     // PTC cannot nest Seatbelt. Only the outer-driver launch receives this overlay.
     const policy = join(root, 'isolation.patch.yml');
@@ -137,6 +207,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     function updateContext(commitments: string[]) {
       const serialized = JSON.stringify({ channel: identity.channel, speakerId: identity.speakerId,
         audience: identity.audience, revision, revisions, capabilities: observe.capabilities(identity.audience),
+        ...(repoSnapshots.length > 0 && { repoSnapshots }),
         time: new Date().toISOString(), expiresAt: new Date(expiresAt).toISOString(), commitments });
       writeFileSync(context, serialized, { mode: 0o400 });
       return serialized;
@@ -180,7 +251,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     // every command, edit and child starts in a fresh, disposable checkout.
     if (memory && await dsh.session(sessionId).setWorkingDirectory(workspace) !== workspace)
       throw Error('WORKSPACE_MISMATCH');
-    return { sessionId, workspace, sessionHome, tmpDir, expiresAt, revision, revisions, close, clean, usage: inference.usage, isolation: launch.describe(),
+    return { sessionId, workspace, sessionHome, tmpDir, expiresAt, revision, revisions, repoSnapshots, close, clean, usage: inference.usage, isolation: launch.describe(),
       async run(input: string, commitments: string[] = []) {
         if (!await eligible()) throw Error('ACCESS_DENIED');
         let nextContext = '';

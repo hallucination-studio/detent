@@ -3,6 +3,7 @@ import { chmodSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
 import { gitlabMergeRequestTarget } from '../../channels/gitlab/target.ts';
+import { collectWorkspaceProposal } from '../../colleague/engineering/proposal.ts';
 import type { Dispatch, Target } from '../index.ts';
 import { native } from './native-fixture.ts';
 import { branch, gitPlan, isValidRepoPath } from '../connectors/git.ts';
@@ -10,6 +11,7 @@ import { plan } from '../connectors/registry.ts';
 import { snapshot } from '../connectors/target.ts';
 import { digest } from '../seal.ts';
 import { gitlab, policy } from './hub-fixture.ts';
+import { scratch } from './delivery-fixture.ts';
 
 socketFree();
 
@@ -115,6 +117,8 @@ it('confirms both trailers, sorts the action list and pins updates to the frozen
   const effectId = digest([r.resourceScope, r.target, r.operation, f.sha, digest(payload)]);
   const change = { ...r, payload, effectId };
   await target.send(change);
+  expect(f.mr[0].title).toBe('chore(propose): update README.md, projects/x.yml');
+  expect(f.mr[0].description).toContain('变更操作：`propose`\n变更文件：`README.md`、`projects/x.yml`\n\ndetent-effect: ');
   expect(f.actions.map(a => [a.action, a.file_path])).toEqual([['update', 'README.md'], ['create', 'projects/x.yml']]);
   expect(f.git('rev-parse', f.mr[0].source_branch + '^')).toBe(f.sha);
   expect(f.git('rev-parse', 'main')).toBe(f.sha);
@@ -127,6 +131,46 @@ const A = 'a'.repeat(40);
 const missing = () => new Response(null, { status: 404 });
 const json = (v: unknown) => Response.json(v);
 const live = { contract: 'detent-cas-v1', version: A, state: {}, stop: 'stop', stopVerified: true } as const;
+
+it('validates semantic MR fields without changing the tree or including blank metadata', () => {
+  const rules = branch.parse({ base: 'main', paths: ['src/'] });
+  const run = (fields: object) => gitPlan(rules, { base: A, files: { 'src/config': 'x' }, ...fields }, live).payload;
+  expect(run({ title: '  ', summary: '\r\n' })).toEqual(run({}));
+  expect(run({ title: '  Fix\r\nconfig  ', summary: '  first\r\nsecond\n' }))
+    .toEqual({ ...run({}) as object, title: 'Fix config', summary: 'first\nsecond' });
+  for (const title of ['a\tb', 'a\0b', 'a\u007fb', 'x'.repeat(121)])
+    expect(() => run({ title })).toThrow('INVALID_MR_TITLE');
+  for (const summary of ['a\0b', 'x'.repeat(2001), 'detent-effect: fake', 'x\r\ndetent-request: fake', 'x\n detent-fence: 9'])
+    expect(() => run({ summary })).toThrow('INVALID_MR_SUMMARY');
+});
+
+it('keeps workspace MR metadata and authenticates commit and request trailers across restarts', async () => {
+  const f = await gitlab('semantic MR');
+  const target = gitlabMergeRequestTarget(f.options);
+  const title = '修正批处理上限', summary = '修复边界条件。\n已验证上下界。';
+  const candidate = collectWorkspaceProposal({ operation: policy.operation, base: f.sha, files: { 'projects/x.yml': 'limit: 5' },
+    title: ' ' + title + ' ', summary: '\n' + summary + '\n' });
+  expect(candidate).toMatchObject({ title, summary });
+  const { payload } = plan(policy, candidate, await target.read());
+  const requestBase = await request(target, 5);
+  const effectId = digest([policy.resourceScope, policy.target, policy.operation, f.sha, digest(payload)]);
+  const change = { ...requestBase, payload, effectId };
+  const suffix = '\n\ndetent-effect: ' + effectId + '\ndetent-request: ' + digest(change) + '\ndetent-fence: 5';
+  f.state.drop = true;
+  await expect(target.send(change)).rejects.toThrow('SEND_UNCERTAIN');
+  const restart = gitlabMergeRequestTarget(f.options);
+  expect(await restart.lookup(effectId)).toBeUndefined();
+  await restart.send(change);
+  expect(f.mr[0]).toMatchObject({ title, description: summary + suffix });
+  expect(f.git('show', '-s', '--format=%B', f.mr[0].source_branch)).toBe(title + suffix);
+  const fresh = gitlabMergeRequestTarget({ ...f.options, stateDir: scratch() });
+  expect(await fresh.lookup(effectId)).toEqual({ applied: 1, result: 'applied', effectId, requestDigest: digest(change) });
+  expect(await fresh.healthy(effectId)).toBe(true);
+  const old = await request(fresh, 4, 'older');
+  await fresh.send(old);
+  expect(await fresh.lookup(old.effectId)).toMatchObject({ result: 'stale', applied: 0 });
+  expect(f.state).toMatchObject({ commits: 1, writes: 1, wrongAuth: 0 });
+});
 
 it('preserves original digests, accepts explicit dotfiles, enforces byte, path, ref and count limits', () => {
   const rules = branch.parse({ base: 'main', paths: ['src/', '.gitlab-ci.yml', '.helmignore', '.github/workflows/'],

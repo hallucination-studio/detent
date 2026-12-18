@@ -53,6 +53,7 @@ async function main() {
   });
   const server = await createGitLabWebhookServer({
     brain, client, ...settings, ...routing, relay, ...hooks,
+    autoResolveDiscussions: true, autoContinueOnSettle: true,
     async onPushEvent(event) {
       const result = await hooks.onPushEvent(event);
       if (!result || result === 'confirmed' || result === 'pending') return;

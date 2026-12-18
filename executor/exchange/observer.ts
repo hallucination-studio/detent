@@ -44,7 +44,7 @@ export class AdapterObserver {
           const response = await run.run(group.steps, String(item ?? digest(resource)), async () => undefined);
           group.remember(run.ctx.steps!);
           if (response?.status === 401 || response?.status === 403) throw Error('UNAUTHORIZED');
-          if (!response?.ok || response.handle) throw Error('READ_FAILED');
+          if (!response?.ok || response.handle) throw Error('READ_HTTP_' + (response?.status ?? 'FAILED'));
           times.push(run.sampleTime());
           session.truncated ||= run.truncated;
           session.ctx.steps = run.ctx.steps;
@@ -85,10 +85,19 @@ export class AdapterObserver {
       return observation('adapter', source, 'ok', stale ? '无法据此判断现状' : '取得带时间的样本',
         { ...details, coverage: stopped ? '样本时间已停止推进' : source });
     } catch (error) {
-      if (error instanceof Error && ['MISSING_CONNECTION', 'MISSING_READ_IDENTITY', 'MISSING_WRITE_IDENTITY'].includes(error.message))
+      const code = error instanceof Error ? error.message : '';
+      if (['MISSING_CONNECTION', 'MISSING_READ_IDENTITY', 'MISSING_WRITE_IDENTITY'].includes(code))
         return observation('adapter', source, 'unconfigured', '尚未配置连接或凭据');
-      if (error instanceof Error && ['UNAUTHORIZED', 'OPERATION_DENIED', 'QUERY_DENIED', 'COMMAND_DENIED'].includes(error.message))
+      if (['UNAUTHORIZED', 'OPERATION_DENIED', 'QUERY_DENIED', 'COMMAND_DENIED'].includes(code))
         return observation('adapter', source, 'unauthorized', '来源或范围未获授权');
+      if (code === 'READ_HTTP_404')
+        return observation('adapter', source, 'unavailable', '目标资源不存在或仓库为空（HTTP 404）');
+      if (code === 'READ_HTTP_400' || code === 'READ_HTTP_422')
+        return observation('adapter', source, 'unavailable', '上游拒绝请求参数或引用尚未就绪（' + code.replace('READ_', '') + '）');
+      if (['INVALID_FIELD', 'MISSING_FIELD', 'UNEXPECTED_FIELD'].includes(code))
+        return observation('adapter', source, 'unavailable', '观测输入字段不符合适配器契约（' + code + '）');
+      if (code === 'SSH_UNCERTAIN')
+        return observation('adapter', source, 'unavailable', 'SSH 会话连接失败或超时（SSH_UNCERTAIN）');
       return observation('adapter', source, 'unavailable', '未能读取来源');
     }
   }

@@ -21,12 +21,21 @@ export class Review {
       const code = (value as { exitCode?: number })?.exitCode;
       const command = (args as { command?: string })?.command;
       if (!command || !Number.isInteger(code)) return;
-      if (/^\s*(?:grep|rg|ls|cat|echo|git diff)\b[^;&|\n]*$/.test(command)) return;
-      const verification = /\b(test|tests|check|verify|pytest|vitest|assert|repro(?:duce)?|probe|spec)\b/.test(command);
+      if (/^\s*(?:grep|rg|ls|cat|echo|pwd|head|tail|wc|stat|find|diff|git\s+(?:diff|status|log|show|rev-parse))\b[^;&|\n]*$/.test(command)) return;
+      const verification = /\b(test|tests|check|verify|pytest|vitest|assert|repro(?:duce)?|probe|spec|lint|template|syntax-check|validate|dry-run)\b/.test(command);
       if (code !== 0) {
         if (verification || /^\s*(?:node|deno|bun|python\d*|ruby|bash|sh|\.\/)/.test(command))
           this.failed.add(command);
       } else if ((this.failed.delete(command) || verification) && !this.failed.size) this.dirty = false;
+    }
+    if (name === 'prepare_workspace' || name === 'mcp__observe__prepare') {
+      let prepared: boolean;
+      try { prepared = JSON.parse(raw)?.status === 'ok'; }
+      catch { prepared = raw.includes('"status":"ok"'); }
+      if (prepared) {
+        this.dirty = false;
+        this.failed.clear();
+      }
     }
     if (name.startsWith('mcp__observe__') || name === 'prepare_workspace') {
       const fact = this.field.record(raw, '');
@@ -45,7 +54,7 @@ export class Review {
     const gap = gaps.join('\n');
     if (!gap || this.raised.has(gap)) return;
     this.raised.add(gap);
-    return gap + '\n只补可取得的新证据。若已解释、缺权限或没有新信息，说明边界后收尾，不要重复尝试。';
+    return gap + '\n只补可取得的新证据。若已解释、缺权限或没有新信息，请直接输出面向提问者的完整最终答复（整合此前结论与本次核查边界，切勿提及内部重跑提示或“按要求收尾”）。';
   }
 }
 

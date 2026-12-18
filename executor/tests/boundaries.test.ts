@@ -1,11 +1,186 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { expect, it, vi } from 'vitest';
-import { adapterManifest, resolveConnection, createModelProxy, createObserve, openLab } from '../index.ts';
+import { AdapterObserver, adapterManifest, resolveConnection, createModelProxy, createObserve,
+  EphemeralSecretStore, loadHubRepository, openLab, SshExchangeCarrier } from '../index.ts';
+import { packWorkerSnapshot, unpackWorkerSnapshot, unlockTree } from '../../runtime/src/isolation/bundle.js';
+import { buildLinuxContainerArgs } from '../../runtime/src/index.js';
+import { syncHubProjectSnapshots } from '../lab/workspace.ts';
+import * as gitConnector from '../connectors/git.ts';
 import { listen } from '../server.ts';
 import { bash, identity, observe, outputs, upstream, using, testDriver } from './fixture.ts';
+import { scratch } from './delivery-fixture.ts';
 import { repository } from './hub-fixture.ts';
 import { git } from '../connectors/git.ts';
+
+const configLines = '/etc/order-api/runtime.conf\n/workspace/config.yaml\n192.168.242.116';
+
+it('preserves private file and log content across exchange and MCP, with credentials removed', async () => {
+  const secret = crypto.randomUUID();
+  const raw = configLines + '\n' + secret + '\nglpat-hidden\n-----BEGIN PRIVATE KEY-----\nkey-body\n-----END PRIVATE KEY-----';
+  const expected = configLines + '\n[redacted]\n[redacted]\n[redacted]';
+  const path = '/projects/{resource.projectId}/repository/files/{input.path}/raw';
+  let status = 200;
+  const connection = resolveConnection({ carrier: 'http', binding: 'gitlab', level: 'internal', origin: 'https://git.example/api/v4',
+    read: { kind: 'header', headerName: 'PRIVATE-TOKEN', valueEnv: 'READ' },
+    operations: [{ id: 'file', method: 'GET', effect: 'read', resourceType: 'project', pathTemplate: path }] },
+  { READ: secret }, { fetch: async () => new Response(raw, { status }) });
+  const connections = new Map([['gitlab', connection]]);
+  const observer = new AdapterObserver({ connections, secrets: new EphemeralSecretStore() });
+  const slots = { projectId: 7 }, input = { path: 'example.conf' };
+  const base = { version: 1, carrier: 'http', id: 'gitlab.file', resourceType: 'project', binding: 'gitlab',
+    effect: 'read', input: { path: 'repo-path' } };
+  const step = { id: 'result', operation: 'file', path, responseMode: 'text' };
+  const manifest = adapterManifest.parse({ ...base, reads: [step] });
+  const read = (spec = manifest) => observer.read(spec, undefined, slots, input, 'internal');
+  expect(await read()).toMatchObject({ status: 'ok', data: expected });
+  expect(await read(adapterManifest.parse({ ...base, reads: [{ ...step, responseMode: 'tail' }] })))
+    .toMatchObject({ status: 'ok', data: expected });
+  const gateway = using(await createObserve({ connections, adapters: [
+    { key: 'sample', adapterId: manifest.id, manifest, resourceSlots: slots, level: 'internal' },
+  ] }, async () => true));
+  const { token } = gateway.issue({ ...identity, sessionId: 'private', expiresAt: Date.now() + 60000 });
+  const result = await (await fetch(gateway.url + '/mcp', { method: 'POST', headers: { authorization: 'Bearer ' + token,
+    accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
+  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
+    params: { name: 'observe_resource', arguments: { adapterId: manifest.id, input } } }) })).json();
+  expect(JSON.parse(result.result.content[0].text)).toMatchObject({ status: 'ok', data: expected });
+  expect(gateway.capabilities('internal')).not.toHaveProperty('watch');
+  status = 404;
+  const missing = { status: 'unavailable', summary: '目标资源不存在或仓库为空（HTTP 404）' };
+  expect(await read()).toMatchObject(missing);
+  expect(await read(adapterManifest.parse({ ...base, render: { ...step, method: 'GET' } }))).toMatchObject(missing);
+  expect(await read(adapterManifest.parse({ ...base, reads: [{ ...step, optional: true }] }))).toMatchObject({ status: 'ok', data: null });
+  for (status of [401, 403]) expect((await read()).status).toBe('unauthorized');
+  for (status of [400, 422]) expect((await read()).summary).toContain('HTTP_' + status);
+  for (status of [409, 500]) expect((await read()).summary).toBe('未能读取来源');
+});
+
+it('keeps target paths and addresses while removing one-use SSH credentials', async () => {
+  const secrets = new EphemeralSecretStore();
+  const values = { username: 'JMS-' + crypto.randomUUID(), password: crypto.randomUUID(), token: crypto.randomUUID() };
+  const handle = secrets.issue({ issuerBinding: 'api', consumerBinding: 'shell', targetId: 'node',
+    purpose: 'ssh-auth', operationId: 'inspect', ttlSeconds: 30 }, values);
+  const connection = resolveConnection({ carrier: 'ssh', binding: 'shell', host: 'example.org', issuerBindings: ['api'],
+    operations: [{ id: 'inspect', resourceType: 'host', effect: 'read', allowedCommands: ['inspect'] }] }, {},
+  { sshRunner: async ({ username, password }) => ({ exitCode: 0, output: [configLines, username, password, values.token].join('\n') }) });
+  const ssh = new SshExchangeCarrier(connection, secrets);
+  const result = await ssh.execute({ handle, targetId: 'node', operationId: 'inspect', effect: 'read',
+    resourceType: 'host', command: 'inspect', timeoutMs: 1000 });
+  expect(result.output).toBe(configLines + '\n[redacted]\n[redacted]\n[redacted]');
+});
+
+function snapshotFixture(origin: string) {
+  const hub = repository(), app = repository(), bare = join(scratch(), 'app.git');
+  const revision = app.commit({ 'config/runtime.conf': 'pinned-content\n' });
+  app.git('clone', '--bare', '--no-local', app.repo, bare);
+  const project = (id: string, repositories: Record<string, number | string>) => JSON.stringify({
+    id, owners: { project: [1] }, repositories: Object.fromEntries(Object.entries(repositories)
+      .map(([role, projectId]) => [role, { projectId }])) });
+  const sha = hub.commit({
+    'projects/one.json': project('one', { app: 11, infra: 'team/chart', hidden: 13, empty: 14, missing: 15, bad: 16 }),
+    'projects/two.json': project('two', { app: 21 }),
+  });
+  const token = crypto.randomUUID();
+  const fetchProject = vi.fn<typeof fetch>(async url => {
+    const key = decodeURIComponent(new URL(String(url)).pathname.split('/').at(-1)!);
+    if (key === '15') return new Response('unavailable', { status: 404 });
+    const id = key === 'team/chart' ? 12 : Number(key);
+    return Response.json({ id, visibility: id === 13 ? 'private' : 'internal', default_branch: 'main', empty_repo: id === 14,
+      path_with_namespace: id === 16 ? '../unsafe' : '/team/repo-' + id + '.git',
+      http_url_to_repo: 'https://other.example/untrusted.git' });
+  });
+  const connection = resolveConnection({ carrier: 'http', binding: 'gitlab', level: 'internal', origin,
+    read: { kind: 'header', headerName: 'PRIVATE-TOKEN', valueEnv: 'READ' },
+    operations: [{ id: 'project', method: 'GET', effect: 'read', resourceType: 'project',
+      pathTemplate: '/projects/{resource.projectId}' }] }, { READ: token }, { fetch: fetchProject });
+  const realSync = gitConnector.syncRepoMirror;
+  // Substitute only the remote transport. Keep the actual bare mirror, Git fetch and detached checkout.
+  const sync = vi.spyOn(gitConnector, 'syncRepoMirror').mockImplementation((repo, options) => {
+    if (!options?.remoteUrl) return realSync(repo, options);
+    return realSync(repo, { ...options, remoteUrl: pathToFileURL(bare).href });
+  });
+  return { hub, sha, revision, connection, fetchProject, token, sync };
+}
+
+it('mounts only the caller project snapshots and reads the worker bundle from a stock DSH shell', async () => {
+  const { hub, revision, connection, fetchProject, token, sync } = snapshotFixture('http://127.0.0.1:18080/api/v4/');
+  const memoryDir = scratch();
+  const probe = [
+    'const fs = require("node:fs");',
+    'const file = "../repos/app/config/runtime.conf";',
+    'console.log(fs.readFileSync(file, "utf8").trim());',
+    'for (const path of [file, "../repos/infra/new"]) {',
+    '  try { fs.writeFileSync(path, "unexpected"); } catch (e) { console.log(e.code); }',
+    '}',
+  ].join(' ');
+  const model = await upstream(req => outputs(req).length ? 'done' : bash("node -e '" + probe + "'"));
+  const lab = using(await openLab({ ...model.config, memoryDir, callerProjects: ['99'],
+    watchTools: { registerWatch: vi.fn() },
+    sources: { git: { repo: hub.repo, level: 'internal' }, connections: new Map([['gitlab', connection]]) },
+    testDriver: { platform: testDriver.platform, prepareLaunch(spec) {
+      const reposDir = join(spec.workspace, '..', 'repos');
+      expect(spec.readonlyPaths).toEqual(expect.arrayContaining([reposDir, join(reposDir, 'app'), join(reposDir, 'infra')]));
+      expect(buildLinuxContainerArgs(spec)).toContainEqual(expect.stringContaining('dst=' + reposDir + ',bind-recursive=disabled,readonly'));
+      expect(JSON.parse(readFileSync(spec.instructions, 'utf8'))).toMatchObject({ capabilities: { watch: true } });
+      // Exercise the real worker serializer and modes without a loopback socket.
+      const hooks = join(reposDir, 'app/.git/hooks');
+      mkdirSync(hooks, { recursive: true });
+      writeFileSync(join(hooks, 'pre-commit'), 'never copied');
+      const packed = packWorkerSnapshot({ workspace: spec.workspace, reposDir, contextFile: spec.instructions });
+      renameSync(reposDir, reposDir + '-host');
+      const guest = join(spec.tmpDir, 'guest');
+      const contextFile = join(guest, 'context.json');
+      mkdirSync(guest);
+      unpackWorkerSnapshot(packed, { workspace: join(guest, 'workspace'), roomSkills: join(guest, 'skills'), reposDir, contextFile });
+      const launch = testDriver.prepareLaunch(spec);
+      return { ...launch, cleanup() { unlockTree(reposDir); launch.cleanup(); } };
+    } },
+  }, { ...identity, audience: 'internal', projectId: '11', internal: false }, async () => true));
+  expect(lab.repoSnapshots).toEqual([
+    { alias: 'app', project: 'one', role: 'app', projectId: 11, defaultBranch: 'main', revision, path: '../repos/app' },
+    { alias: 'infra', project: 'one', role: 'infra', projectId: 'team/chart', defaultBranch: 'main', revision, path: '../repos/infra' },
+  ]);
+  expect(fetchProject).toHaveBeenCalledTimes(6);
+  expect(fetchProject).toHaveBeenCalledWith('http://127.0.0.1:18080/api/v4/projects/team%2Fchart',
+    expect.objectContaining({ method: 'GET', headers: { 'PRIVATE-TOKEN': token }, redirect: 'error', signal: expect.any(AbortSignal) }));
+  expect(sync).toHaveBeenCalledWith(join(memoryDir, '.repo-mirrors/gitlab-11.git'), expect.objectContaining({
+    remoteUrl: 'http://127.0.0.1:18080/team/repo-11.git', ref: 'main', readToken: token, timeoutMs: 8000 }));
+  expect(sync.mock.calls.filter(([, options]) => options?.remoteUrl)).toHaveLength(2);
+  const dir = join(lab.workspace, '../repos/app');
+  expect(git(dir, ['rev-parse', 'HEAD']).trim()).toBe(revision);
+  expect(git(dir, ['remote', 'get-url', 'origin']).trim()).toBe('DISABLED');
+  expect(existsSync(join(dir, '.git/hooks'))).toBe(false);
+  expect(statSync(dir).mode & 0o777).toBe(0o500);
+  expect(statSync(join(dir, 'config/runtime.conf')).mode & 0o777).toBe(0o444);
+  expect(existsSync(join(dir, '../hidden'))).toBe(false);
+  expect(JSON.parse(readFileSync(join(lab.tmpDir, 'guest/context.json'), 'utf8')).repoSnapshots).toEqual(lab.repoSnapshots);
+  await lab.run('inspect snapshots');
+  expect(JSON.parse(readFileSync(join(lab.workspace, '../context.json'), 'utf8')).repoSnapshots).toEqual(lab.repoSnapshots);
+  expect(model.failures).toEqual([]);
+  const [shell] = outputs(model.requests.at(-1)!);
+  expect(shell).toContain('pinned-content');
+  expect(shell.match(/EACCES|EPERM/g)).toHaveLength(2);
+  const prompt = JSON.stringify(model.requests[0]);
+  expect(prompt).toContain('本地已只读挂载关联仓快照');
+  expect(prompt).toContain('优先用 register_watch');
+  expect(prompt).not.toContain(token);
+  expect(lab.clean(configLines)).toContain('[private]');
+  expect(lab.clean(configLines)).toContain('[workspace]');
+});
+
+it('scopes aliases across hub projects and avoids fetching for unrelated callers and missing credentials', async () => {
+  const { hub, sha, connection, fetchProject } = snapshotFixture('https://git.example/subpath');
+  const { hubProjects } = loadHubRepository(hub.repo, sha);
+  const caller = { ...identity, audience: 'internal' as const, projectId: 99 };
+  expect(await syncHubProjectSnapshots({}, caller, scratch(), hubProjects, connection)).toEqual([]);
+  expect(await syncHubProjectSnapshots({}, identity, scratch(), hubProjects, { ...connection, readAuth: undefined })).toEqual([]);
+  expect(fetchProject).not.toHaveBeenCalled();
+  const selected = await syncHubProjectSnapshots({ callerProjects: ['99'] }, caller, scratch(), hubProjects, connection);
+  expect(selected.map(repo => repo.path)).toEqual(['../repos/one--app', '../repos/one--infra', '../repos/two--app']);
+  expect(fetchProject).toHaveBeenCalledWith('https://git.example/subpath/api/v4/projects/21', expect.anything());
+});
 
 it('reserves output before dispatch, pins route and auth, tracks usage and refuses leaked errors', async () => {
   const mock = await upstream(() => 'ok');

@@ -1,13 +1,14 @@
 import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
+import { DeepSeekHarness, type RunResult } from '@deepseek-ai/dsh-sdk-client';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import { expect, it } from 'vitest';
 import { FieldMap } from '../engineering/context.ts';
 import { Review } from '../engineering/completion.ts';
 import { fold } from '../engineering/evidence.ts';
 import { installProfile } from '../profile.ts';
+import { answer } from '../../channels/colleague.ts';
 
 const fact = (status: string, stale = false) => JSON.stringify({
   status, source: 'A', connector: 'http', observedAt: new Date(0).toISOString(), coverage: 'expired', summary: 'unit', stale,
@@ -88,4 +89,49 @@ it('ignores exploratory misses but requires clean reproduction and verification 
   expect(review.next()).toContain('修改');
   run('node repro.js', 0);
   expect(review.next()).toBeUndefined();
+});
+
+it.each(['helm lint .', 'helm template demo .', 'ansible-playbook --syntax-check site.yml',
+  'terraform validate', 'kubectl apply --dry-run=client -f service.yml'])('accepts successful verification with %s', command => {
+  const review = new Review();
+  review.record('write', {}, {}, '');
+  review.record('bash', { command }, { exitCode: 0 }, '');
+  expect(review.next()).toBeUndefined();
+  review.record('edit', {}, {}, '');
+  review.record('bash', { command: 'git show HEAD:tests/template.yaml' }, { exitCode: 0 }, '');
+  expect(review.next()).toContain('修改');
+});
+
+it.each(['prepare_workspace', 'mcp__observe__prepare'])('clears only verified edits and failures after %s', name => {
+  const review = new Review();
+  review.record('edit', {}, {}, '');
+  review.record('bash', { command: 'helm lint .', exitCode: 1 }, { exitCode: 1 }, '');
+  review.record(name, {}, {}, '{"status":"ok","preview":"ready"}');
+  expect(review.next()).toBeUndefined();
+  review.record('write', {}, {}, '');
+  review.record('bash', { command: 'helm template .', exitCode: 0 }, { exitCode: 0 }, '');
+  expect(review.next()).toBeUndefined();
+  review.record('edit', {}, {}, '');
+  review.record(name, {}, {}, '{"status":"unavailable","data":{"status":"ok"}}');
+  review.record(name, {}, {}, 'malformed');
+  expect(review.next()).toContain('完整最终答复');
+});
+
+it('preserves a completed answer and new evidence only across an internal review steer', () => {
+  const prose = '配置仓中声明的镜像版本和部署清单一致。已在独立副本中渲染模板并通过校验，未改动线上配置。' +
+    '目前没有权限查看目标环境中的实例，无法确认存活进程实际加载的版本，也无法据此判断线上是否已经恢复。';
+  const assistant = (text: string, interrupted = false, tool = false) => ({ type: 'assistant/message',
+    data: { interrupted, message: { content: [{ type: 'text', text }, ...tool ? [{ type: 'tool-call' }] : []] } } });
+  const steer = { type: 'user/message', data: { source: { kind: 'colleague-check' } } };
+  const run = (finalResponse: string, events: unknown[]) => answer({ finishReason: 'completed', finalResponse,
+    sessionId: 'review', notifications: [], events: events as RunResult['events'] });
+  const prior = assistant(prose);
+  const update = '补充核查后，确认第二个环境的模板也能正常渲染。';
+  expect(run('按要求到此收尾。', [prior, steer])).toBe(prose);
+  expect(run('重跑完成。\n' + update, [prior, steer])).toBe(prose + '\n\n' + update);
+  expect(run('已按要求重跑，' + prose, [prior, steer])).toBe(prose);
+  expect(run(update, [prior, steer])).toBe(update);
+  expect(run('重跑完成。', [prior])).toBe('重跑完成。');
+  for (const invalid of [assistant('过渡'), assistant(prose, true), assistant(prose, false, true)])
+    expect(run('重跑完成。', [invalid, steer])).toBe('重跑完成。');
 });

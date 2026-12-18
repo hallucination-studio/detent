@@ -2,6 +2,40 @@ import { createHmac } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { assemble, GitLabClient, isPermittedServiceOrigin, outbound, redactOutbound, signedReply, verifyReply } from '../src/index.ts';
 
+it('keeps identifiers intact while rendering standalone underscore and star emphasis', () => {
+  const ids = 'order_api.helm_repo rate_limit_rps=500 name__with__parts';
+  expect(outbound.prose(ids + ' *italic* **bold** _italic_ __bold__').value)
+    .toBe(ids + ' *italic* **bold** *italic* **bold**');
+  for (const raw of ['_ leading_', '_trailing _', 'a_embedded_', '_embedded_2', '__ spaced __'])
+    expect(outbound.prose(raw).value).toBe(raw);
+});
+
+it('redacts sensitive paths without consuming close delimiters, adjacent paths or punctuation', () => {
+  const service = '`/etc/order-api/runtime.conf`';
+  expect(outbound.prose(service + '、`/etc/ssh/sshd_config`，`/Users/dev/secret`。').value)
+    .toBe(service + '、`[workspace]`，`[workspace]`。');
+  expect(redactOutbound('[/etc/passwd](/etc/shadow),/home/me/tmp;【/private/tmp/detent-run】'))
+    .toBe('[[workspace]]([workspace]),[workspace];【[workspace]】');
+});
+
+it('permits local references only by opt-in and still neutralizes external references and mentions', () => {
+  const raw = 'MR !1 see #8 and other/repo#9 （!3） other!42 @ops';
+  expect(outbound.prose(raw, [], { allowLocalRefs: true }).value).toBe('MR !1 see #8 and other/repo＃9 （!3） other！42 ＠ops');
+  expect(outbound.prose(raw).value).toBe('MR ！1 see ＃8 and other/repo＃9 （！3） other！42 ＠ops');
+});
+
+it('builds details only from issued, non-protocol parts and neutralizes summary markup', () => {
+  const inner = [outbound.prose('ok')];
+  expect(assemble(outbound.details('查看载荷', inner))).toBe('\n\n<details>\n<summary>查看载荷</summary>\n\nok\n\n</details>');
+  expect(assemble(outbound.details('</summary>`\n', inner))).toContain('<summary>详情</summary>');
+  expect(() => outbound.details('x', [])).toThrow('UNTRUSTED_PART');
+  expect(() => outbound.details('x', [{ ...inner[0] }])).toThrow('UNTRUSTED_PART');
+  const ref = 'a'.repeat(64);
+  const signed = signedReply('ok', { v: 1, conversationRef: ref, turnRef: ref, phase: 'sealed',
+    status: 'done', time: new Date().toISOString() }, crypto.randomUUID());
+  expect(() => outbound.details('x', signed)).toThrow('UNTRUSTED_PART');
+});
+
 it('preserves engineering tables and exempts only an explicitly trusted project link from private host redaction', () => {
   const table = '|a|b|c|d|e|f|\n|---|---|---|---|---|---|\n|1|2|3|4|5|6|';
   const host = 'http://192.168.242.116:18080';

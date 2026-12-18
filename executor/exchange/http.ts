@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { assertSafeJsonValue, evaluateExpr, getJsonPointer, parseSafeJson } from '../adapters/json-safety.ts';
 import type { MultipartPartSpec, ReadStepSpec, SecretExtractSpec } from '../adapters/schema.ts';
-import { bounds, redactOutbound, responseBytes, type Limits } from '../connectors/types.ts';
+import { bounds, redactSecretsOnly, responseBytes, type Limits } from '../connectors/types.ts';
 import { commit } from '../connectors/git.ts';
 import type { PinnedGitArchiveBlob } from './archive.ts';
 import { applyAuthRecipe } from './auth-recipes.ts';
@@ -30,7 +30,7 @@ interface Runtime {
 
 export function scrub(value: unknown, secrets: readonly string[], strip = true, proofIds?: readonly string[]): unknown {
   if (typeof value === 'string') {
-    const clean = redactOutbound(value, secrets, true);
+    const clean = redactSecretsOnly(value, secrets);
     // Only restore exact sealed hashes when there was no other redaction. Observers have no proof IDs.
     if (proofIds?.length && clean !== value && !secrets.some(s => s && value.includes(s)) &&
         clean === value.replace(/\b[a-f0-9]{64}\b/g, id => proofIds.includes(id) ? '[redacted]' : id)) return value;
@@ -40,7 +40,7 @@ export function scrub(value: unknown, secrets: readonly string[], strip = true, 
   if (!value || typeof value !== 'object') return value;
   return Object.fromEntries(Object.entries(value)
     .filter(([k]) => !strip || !/(?:token|password|secret|private_key)$/i.test(k))
-    .map(([k, v]) => [redactOutbound(k, secrets, true), scrub(v, secrets, strip, proofIds)]));
+    .map(([k, v]) => [redactSecretsOnly(k, secrets), scrub(v, secrets, strip, proofIds)]));
 }
 
 function inject(body: unknown, path: string, value: string) {
@@ -128,7 +128,7 @@ export async function readTail(response: Response, maxBytes: number, secrets: re
     cursor = (cursor + bytes.length) % size;
   }
   const tail = totalSize < size ? ring.subarray(0, cursor) : Buffer.concat([ring.subarray(cursor), ring.subarray(0, cursor)]);
-  const clean = Buffer.from(redactOutbound(tail.toString(), secrets, true));
+  const clean = Buffer.from(redactSecretsOnly(tail.toString(), secrets));
   return { data: clean.subarray(-maxBytes).toString().replace(/^\ufffd+/, ''),
     truncated: totalSize > maxBytes || clean.length > maxBytes };
 }
@@ -161,7 +161,7 @@ async function page(connection: ResolvedConnection, req: HttpExchangeRequest, ru
       let data: unknown;
       if (raw?.length && !secretOutput) {
         try { data = scrub(parseSafeJson(raw.toString()), secrets); }
-        catch { data = redactOutbound(raw.toString(), secrets, true); }
+        catch { data = redactSecretsOnly(raw.toString(), secrets); }
       }
       return { result: { status, ok, definitive, data } };
     }
@@ -185,7 +185,7 @@ async function page(connection: ResolvedConnection, req: HttpExchangeRequest, ru
       const v = response.headers.get(name);
       if (!v) return undefined;
       if (name === 'etag' && !secrets.some(s => s && v.includes(s)) && /^(?:W\/)?"[A-Za-z0-9._:-]{1,128}"$/.test(v)) return v;
-      return redactOutbound(v, secrets, true);
+      return redactSecretsOnly(v, secrets);
     };
     const result: HttpExchangeResult = { status, ok, definitive, truncated, etag: clean('etag'),
       sampleHeader: clean('x-sample-timestamp'), data: scrub(data, secrets, req.stripSecretFields !== false, runtime.proofIds) };

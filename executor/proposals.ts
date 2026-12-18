@@ -18,7 +18,8 @@ function tools(executor: ExecutorService, room: Partition, reference: (id: strin
   allowed: Awaited<ReturnType<ExecutorService['available']>>) {
   return {
     operations: allowed.map(({ policy: { operation, target, action } }) => ({ operation, target, kind: action.kind,
-      input: action.kind === 'git' ? { base: action.base, paths: action.paths, fields: ['base', 'files', 'deleteFiles', 'branchName'], allowedBranchPrefixes: action.allowedBranchPrefixes }
+      input: action.kind === 'git' ? { base: action.base, paths: action.paths, fields: ['base', 'files', 'deleteFiles', 'branchName', 'title', 'summary'],
+        allowedBranchPrefixes: action.allowedBranchPrefixes }
         : action.kind === 'adapter' ? { binding: action.binding, carrier: action.carrier, effect: action.effect,
           resourceType: action.resourceType, fields: action.inputSchema }
         : action.kind === 'deploy' ? action.condition ? {} : { fields: ['weight'], artifactPrefix: action.artifact.slice(0, 12) }
@@ -40,9 +41,13 @@ function tools(executor: ExecutorService, room: Partition, reference: (id: strin
       const c = await executor.change(id);
       if (digest(room) !== digest(c.owner) || c.level && !visible(c.level, room.audience)) throw Error('NOT_VISIBLE');
       const { execution, delivery, receipt } = await executor.status(id);
+      const awaiting = execution === 'waiting' && !await executor.voted(id);
       reference(id);
-      return observation('observe', 'status', 'ok', '只读查证，不会触发执行', {
-        data: { id, execution, delivery, confirmed: receipt?.appliedCount, total: c.units },
+      const summary = awaiting ? '候选已就绪并将在本轮结束时由通道发布审批卡，等待授权人回复同意；请直接结束本轮，无需轮询 receipt_status' :
+        '只读查证，不会触发执行';
+      return observation('observe', 'status', 'ok', summary, {
+        data: { id, execution, delivery, confirmed: receipt?.appliedCount, total: c.units,
+          ...(awaiting && { approvalState: 'awaiting_human_approval', cardDelivery: 'published_by_channel_on_turn_end' }) },
       });
     },
   };

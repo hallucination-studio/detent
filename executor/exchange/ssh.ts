@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { redactOutbound } from '../connectors/types.ts';
+import { redactSecretsOnly } from '../connectors/types.ts';
 import { admitSshRequest, type ResolvedConnection } from './envelope.ts';
 import type { EphemeralSecretHandle, EphemeralSecretStore } from './secrets.ts';
 
@@ -33,7 +33,7 @@ export const execSsh: SshRunner = async args => {
         env: { DISPLAY: 'detent:0', SSH_ASKPASS: ask, SSH_ASKPASS_REQUIRE: 'force', TEMP_CREDENTIAL: password } },
       (error, stdout, stderr) => {
         if (error && (typeof error.code !== 'number' || error.code === 255 || error.killed)) return reject(Error('SSH_UNCERTAIN'));
-        resolve({ exitCode: Number(error?.code ?? 0), output: redactOutbound(stdout + stderr, [password]) });
+        resolve({ exitCode: Number(error?.code ?? 0), output: redactSecretsOnly(stdout + stderr, [password]) });
       });
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -53,7 +53,7 @@ export class SshExchangeCarrier {
     if (!username || !password) throw Error('MISSING_SECRET');
     const result = await sshRunner({ ...envelope, username, password, command: req.command, timeoutMs: req.timeoutMs });
     if (!Number.isInteger(result.exitCode) || result.exitCode === 255) throw Error('SSH_UNCERTAIN');
-    return { exitCode: result.exitCode, output: redactOutbound(result.output,
+    return { exitCode: result.exitCode, output: redactSecretsOnly(result.output,
       [username, password, token ?? '', ...this.connection.allSecrets]) };
   }
 }

@@ -1,7 +1,7 @@
 import { z } from 'zod';
-import { isPermittedServiceOrigin, redactOutbound, type Classification } from '../../gitlab/src/index.ts';
+import { isPermittedServiceOrigin, redactOutbound, redactSecretsOnly, type Classification } from '../../gitlab/src/index.ts';
 
-export { isPermittedServiceOrigin, redactOutbound, type Classification };
+export { isPermittedServiceOrigin, redactOutbound, redactSecretsOnly, type Classification };
 
 export const classification = z.enum(['public', 'internal', 'confidential', 'restricted']);
 export function visible(level: Classification, ceiling: Classification) {
@@ -42,7 +42,7 @@ export function bounded(raw: string, limits: Limits, secrets: string[] = []) {
   const bytes = Buffer.from(raw);
   const lines = bytes.subarray(0, limits.maxBytes).toString().split(/\r?\n/);
   const truncated = bytes.length > limits.maxBytes || lines.length > limits.maxRows;
-  return { data: redactOutbound(lines.slice(0, limits.maxRows).join('\n'), secrets), truncated };
+  return { data: redactSecretsOnly(lines.slice(0, limits.maxRows).join('\n'), secrets), truncated };
 }
 
 export function queryString(query: Record<string, string>) {

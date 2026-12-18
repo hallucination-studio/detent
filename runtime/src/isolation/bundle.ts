@@ -7,7 +7,7 @@ const MAX_BUNDLE_FILES = 16384;
 const MAX_BUNDLE_BYTES = 64 * 1024 * 1024;
 
 interface BundleSection {
-  section: 'workspace' | 'room-skills' | 'shared-skills' | 'history' | 'context' | 'plugins' | 'profile';
+  section: 'workspace' | 'repos' | 'room-skills' | 'shared-skills' | 'history' | 'context' | 'plugins' | 'profile';
   path: string;
   kind: 'dir' | 'file';
   mode: number;
@@ -45,7 +45,7 @@ function collectTree(
   if (!existsSync(rootDir)) return;
   const rootStat = lstatSync(rootDir);
   if (!rootStat.isDirectory()) throw Error('UNSAFE_BUNDLE_SOURCE');
-  const allowGit = section === 'workspace';
+  const allowGit = section === 'workspace' || section === 'repos';
   for (const name of readdirSync(rootDir).sort()) {
     if (!allowGit && name.toLowerCase() === '.git') continue;
     const rel = prefix ? prefix + '/' + name : name;
@@ -81,6 +81,7 @@ function collectTree(
 
 export function packWorkerSnapshot(inputs: {
   workspace: string;
+  reposDir?: string;
   roomSkills?: string;
   sharedSkills?: string;
   history?: string;
@@ -93,6 +94,7 @@ export function packWorkerSnapshot(inputs: {
   const totals = { bytes: 0 };
 
   collectTree('workspace', inputs.workspace, '', entries, chunks, totals);
+  if (inputs.reposDir) collectTree('repos', inputs.reposDir, '', entries, chunks, totals);
   if (inputs.roomSkills) collectTree('room-skills', inputs.roomSkills, '', entries, chunks, totals);
   if (inputs.sharedSkills) collectTree('shared-skills', inputs.sharedSkills, '', entries, chunks, totals);
   if (inputs.history) collectTree('history', inputs.history, '', entries, chunks, totals);
@@ -160,6 +162,7 @@ function decodeBundle(compressed: Uint8Array): { header: BundleHeader; body: Buf
 
 export function unpackWorkerSnapshot(compressed: Uint8Array, targets: {
   workspace: string;
+  reposDir?: string;
   roomSkills: string;
   sharedSkills?: string;
   history?: string;
@@ -178,8 +181,9 @@ export function unpackWorkerSnapshot(compressed: Uint8Array, targets: {
       chmodSync(targets.contextFile, 0o400);
       continue;
     }
-    const rel = validateRelativePath(entry.path, entry.section === 'workspace');
+    const rel = validateRelativePath(entry.path, entry.section === 'workspace' || entry.section === 'repos');
     const base = entry.section === 'workspace' ? targets.workspace
+      : entry.section === 'repos' ? targets.reposDir
       : entry.section === 'room-skills' ? targets.roomSkills
       : entry.section === 'shared-skills' ? targets.sharedSkills
       : entry.section === 'plugins' ? targets.pluginsDir
@@ -187,7 +191,7 @@ export function unpackWorkerSnapshot(compressed: Uint8Array, targets: {
       : entry.section === 'history' ? targets.history : undefined;
     if (!base) continue;
     const dest = join(base, rel);
-    const readonly = entry.section === 'room-skills' || entry.section === 'shared-skills' ||
+    const readonly = entry.section === 'repos' || entry.section === 'room-skills' || entry.section === 'shared-skills' ||
       entry.section === 'plugins' || entry.section === 'profile' ||
       (entry.section === 'workspace' && (targets.readonlySubdirs?.length
         ? targets.readonlySubdirs.includes(rel.split('/')[0])

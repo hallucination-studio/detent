@@ -94,7 +94,7 @@ type PreparedChange = Readonly<{
 
 ## 私人实验室的交付条件
 
-复用 [Seatbelt、Linux Rootless 与无状态一次性 Worker 池驱动](../runtime/src/isolation/)。工作区、会话目录和临时目录独占可写，受信输入只读。容器平台模式下，无特权 Worker 主动向宿主 Broker 建立单条多路复用反向连接，单次会话激活或冷挂起检查点完成后 PID 1 立即退出由平台销毁重建，无需 `docker.sock`、嵌套沙箱或编排平台 API。提供 Git、Shell、文件工具和本地实验。宿主控制套接字、生产写凭据、账本与隐藏验收集均不可达。子代理、PTC 和动态 MCP 共享同一物理上限。
+复用 [Seatbelt、Linux Rootless 与无状态一次性 Worker 池驱动](../runtime/src/isolation/)。工作区、会话目录和临时目录独占可写，受信输入只读；`hub` 项目登记的受众可见关联仓自动同步为 `../repos/<alias>` 只读快照并写入 `context.json` 的 `repoSnapshots`。容器平台模式下，无特权 Worker 主动向宿主 Broker 建立单条多路复用反向连接，单次会话激活或冷挂起检查点完成后 PID 1 立即退出由平台销毁重建，无需 `docker.sock`、嵌套沙箱或编排平台 API。提供 Git、Shell、文件工具和本地实验。宿主控制套接字、生产写凭据、账本与隐藏验收集均不可达。子代理、PTC 和动态 MCP 共享同一物理上限。
 
 默认拒绝任意外网，只放行受限观测入口与 Model Proxy。代理在实验室外注入 `DEEPSEEK_API_KEY`，固定上游、模型、请求类型、预算和有效期，拒绝任意转发。实验室只见短期会话凭据。Linux 使用断网命名空间和两个固定回环转接，macOS 用 Seatbelt 按端口放行。两者在 execve 前重建环境白名单。只读网关的部署契约见 [README](../README.md)。完成实机隔离验收前，不得把真实凭据交给启动环境。
 
@@ -124,7 +124,7 @@ type PreparedChange = Readonly<{
 | 能力 | 运营方登记内容和候选数据 |
 | --- | --- |
 | 适配器 | `resourceSlots` 固定资源，`input` 限制候选。任务编号只写一次，按登记的只读步骤查证。 |
-| Git | `base` 是目标分支，`paths` 为可写文件或以 `/`、`/**` 结尾的目录前缀。提交 `{base:完整提交号,files:路径到完整文件内容的映射}`。候选适配器从固定的 `start_sha` 创建新分支并发起 MR。默认前缀为 `detent/`。禁止跟随链接、触及保护分支、强推和合入。 |
+| Git | `base` 是目标分支，`paths` 为可写文件或以 `/`、`/**` 结尾的目录前缀。提交 `{base:完整提交号,files:路径到完整文件内容的映射}`（可选 `deleteFiles,branchName,title,summary`）。候选适配器从固定的 `start_sha` 创建新分支并发起带语义标题与签名尾注的 MR。默认前缀为 `detent/`。禁止跟随链接、触及保护分支、强推和合入。 |
 | DB | 登记 `keys` 和可选 `values`，候选为主键到新值的映射。目标返回 `{key,version,value}` 行数组。可使用 [registeredRows](../executor/connectors/db.ts) 连接具有字符串主键 id、数值 version、文本 value 的登记表。 |
 | HTTP | 固定 `url`、`method`、`quota` 和 `fields`。由登记目的地自身执行幂等和限额检查，其他地址、请求头和字段不可传入。 |
 | Deploy | 固定 `artifact` 和 `anchor` 两个 SHA-256。目标回读 `current` 和 `anchor` 的制品与权重，并从实际制品核验 `verified` 哈希集合。普通候选只需 `{weight}`。带 `condition` 的动作仅接收空对象，退路和权重完全来自核实后的锚点。 |

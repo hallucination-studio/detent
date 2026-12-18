@@ -52,31 +52,35 @@ export function isPermittedServiceOrigin(rawUrl: string): boolean {
 }
 
 export class GitLabClient {
+  readonly baseUrl: string;
   readonly #api: string;
   readonly #options: GitLabOptions;
 
   constructor(options: GitLabOptions) {
     if (!isPermittedServiceOrigin(options.baseUrl)) throw Error('INVALID_GITLAB_ROOT');
     this.#options = { ...options };
-    this.#api = options.baseUrl.replace(/\/(?:api\/v4\/?)?$/, '') + '/api/v4/projects/';
+    this.baseUrl = options.baseUrl.replace(/\/(?:api\/v4\/?)?$/, '');
+    this.#api = this.baseUrl + '/api/v4/projects/';
   }
 
-  async #request<T>(projectId: number, path: string, markdown?: Body, internal = false, method = 'POST',
+  async #request<T>(projectId: number, path: string, content?: Body | { resolved: boolean }, internal = false, method = 'POST',
     issue?: { title: string; confidential?: boolean }): Promise<T> {
     const { readToken, collabToken, fetch: send = fetch } = this.#options;
-    const token = markdown === undefined ? readToken : collabToken;
+    const token = content === undefined ? readToken : collabToken;
     if (!token?.trim()) throw new NotSent('MISSING_GITLAB_CREDENTIAL');
     let body: string | undefined;
-    if (markdown !== undefined) {
+    const resolving = typeof content === 'object' && 'resolved' in content;
+    if (resolving) body = JSON.stringify({ resolved: z.boolean().parse(content.resolved) });
+    else if (content !== undefined) {
       try {
         const secrets = [readToken, collabToken, ...this.#options.secrets ?? []];
-        const safe = assemble(markdown, secrets);
+        const safe = assemble(content, secrets);
         body = JSON.stringify(issue ? { title: assemble(issue.title, secrets), description: safe,
           confidential: issue.confidential } : { body: safe, ...(internal && { internal: true }) });
       } catch { throw new NotSent('UNSAFE_REPLY'); }
     }
     const response = await send(this.#api + positive.parse(projectId) + path, {
-      method: markdown === undefined ? 'GET' : method,
+      method: content === undefined ? 'GET' : method,
       redirect: 'error', signal: AbortSignal.timeout(10_000),
       headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
       body,
@@ -87,6 +91,7 @@ export class GitLabClient {
     });
     if ([401, 403].includes(response.status)) throw new NotSent('GITLAB_HTTP_' + response.status);
     if (!response.ok) throw Error('GITLAB_HTTP_' + response.status);
+    if (resolving) return await response.body?.cancel() as T;
     return await response.json() as T;
   }
 
@@ -107,6 +112,11 @@ export class GitLabClient {
   }
   getDiscussion(projectId: number, topic: Topic, discussionId: string) {
     return this.#request<Discussion>(projectId, topicPath(topic) + '/discussions/' + z.string().regex(/^[\w-]+$/).parse(discussionId));
+  }
+  async resolveDiscussion(projectId: number, topic: Topic, discussionId: string, resolved = true): Promise<void> {
+    if (!discussionId || discussionId === '.' || discussionId === '..') throw Error('INVALID_DISCUSSION');
+    await this.#request<void>(projectId, topicPath(topic) + '/discussions/' + encodeURIComponent(discussionId),
+      { resolved }, false, 'PUT');
   }
   updateNote(projectId: number, topic: Topic, id: number, body: Body, internal = false, discussionId?: string) {
     const thread = discussionId ? '/discussions/' + z.string().regex(/^[\w-]+$/).parse(discussionId) : '';

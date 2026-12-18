@@ -19,6 +19,8 @@ export interface WorkspaceProposalInput {
   deleteFiles?: string[];
   base?: string;
   branchName?: string;
+  title?: string;
+  summary?: string;
   mrIid?: number;
   expectedSourceSha?: string;
   commitMessage?: string;
@@ -147,7 +149,7 @@ export function collectWorkspaceProposal(
   } = {},
 ): Record<string, unknown> {
   const cwd = realpathSync(options.cwd ?? process.cwd());
-  const sessionRoot = /^detent-(?:worker|lab)-/.test(basename(dirname(cwd))) ? dirname(cwd) : undefined;
+  const sessionRoot = /^detent-(?:worker|lab|session)-/.test(basename(dirname(cwd))) ? dirname(cwd) : undefined;
   const allowedRoots = options.allowedRoots?.length
     ? [...options.allowedRoots]
     : resolveAllowedRoots([
@@ -245,6 +247,8 @@ export function collectWorkspaceProposal(
       files: fileObj,
       ...(deleteArr.length > 0 && { deleteFiles: deleteArr }),
       ...(spec.branchName && { branchName: spec.branchName }),
+      ...(spec.title?.trim() && { title: spec.title.trim() }),
+      ...(spec.summary?.trim() && { summary: spec.summary.trim() }),
     };
   }
 
@@ -304,6 +308,8 @@ export function apply(ctx: Context) {
       deleteFiles: { type: 'array', items: { type: 'string' }, description: '可选，要在目标仓删除的文件相对路径列表' },
       base: { type: 'string', description: '可选，40 位基准 commit SHA（fromWorkspace=true 时自动从 HEAD 读取，跨仓 propose_mr 时显式传入）' },
       branchName: { type: 'string', description: '可选，自定义候选分支名（须符合 allowedBranchPrefixes）' },
+      title: { type: 'string', description: '可选，合并请求标题和提交首行，简述变更目的，最多 120 个字符' },
+      summary: { type: 'string', description: '可选，合并请求说明，概述变更、影响和验证结果，最多 2000 个字符' },
       mrIid: { type: 'integer', description: 'append-commit 必填：目标合并请求 IID' },
       expectedSourceSha: { type: 'string', description: 'append-commit 必填：MR 源分支当前 40 位 HEAD SHA' },
       commitMessage: { type: 'string', description: '可选，init-empty-repo 或 append-commit 的提交说明' },

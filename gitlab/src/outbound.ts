@@ -7,11 +7,14 @@ type Inline = { type: 'literal'; value: string } | { type: 'code'; value: string
 type Block = { type: 'line'; prefix: string; children: Inline[] } |
   { type: 'fence'; language: string; value: string } | { type: 'row'; cells: Inline[][] };
 
+export interface ProseOptions { allowLocalRefs?: boolean }
+
 const maxBytes = 65536;
-function plain(raw: string) {
+function plain(raw: string, options?: ProseOptions) {
+  const refs = options?.allowLocalRefs ? /(?<=[0-9A-Za-z_./&-])([#!])(?=\d)/g : /(?<!&)([#!])(?=\d)/g;
   return raw.replace(/<\/?[a-z][^<>\n]*>/gi, '').replace(/</g, '＜').replace(/@/g, '＠')
     .replace(/(?:https?|ftp|file|javascript|data|vbscript):[^\s)<>]*/gi, '[链接已移除]')
-    .replace(/(?<!&)([#!])(?=\d)/g, char => char === '#' ? '＃' : '！')
+    .replace(refs, char => char === '#' ? '＃' : '！')
     .replace(/!\s*(?=\[)/g, '！').replace(/\]\s*(?=[(:])/g, '］')
     .replace(/(?:^|\s)www\./gi, ' www．');
 }
@@ -39,18 +42,19 @@ function parse(raw: string, links: ReadonlyMap<string, string>): Block[] {
   function inline(line: string, depth = 0): Inline[] {
     if (depth > 8) throw Error('DEPTH');
     const nodes: Inline[] = [];
-    const token = /(?<![`\\])(`{1,16})(?!`)([^\n]{1,2048}?)(?<!`)\1(?!`)|(!?)\[([^[\]\n]{1,256})\]\(([^()\n]{1,1024})\)|(\*\*|__|\*|_)([^\n]{1,1024}?)\6/g;
+    const token = /(?<![`\\])(`{1,16})(?!`)([^\n]{1,2048}?)(?<!`)\1(?!`)|(!?)\[([^[\]\n]{1,256})\]\(([^()\n]{1,1024})\)|(\*\*|\*)([^\n]{1,1024}?)\6|(?<![0-9A-Za-z_])(__|_(?!_))(?!\s)([^\n]{1,1024}?)(?<!\s)\8(?![0-9A-Za-z_])/g;
     let start = 0;
     for (const match of line.matchAll(token)) {
       if (--remaining < 0) throw Error('NODES');
       if (match.index > start) nodes.push({ type: 'literal', value: line.slice(start, match.index) });
-      const [whole, , code, image, label, path, marker, emphasis] = match;
+      const [whole, , code, image, label, path, stars, starred, underscores, underscored] = match;
       if (code) nodes.push({ type: 'code', value: code });
       else if (label) {
         const target = !image && (links.get(path) ?? link(path, []));
         if (target) nodes.push({ type: 'link', children: inline(label, depth + 1), target });
         else nodes.push({ type: 'literal', value: label });
-      } else nodes.push({ type: marker.length === 2 ? 'strong' : 'emphasis', children: inline(emphasis, depth + 1) });
+      } else nodes.push({ type: (stars ?? underscores).length === 2 ? 'strong' : 'emphasis',
+        children: inline(starred ?? underscored, depth + 1) });
       start = match.index + whole.length;
     }
     if (line.length > start) nodes.push({ type: 'literal', value: line.slice(start) });
@@ -98,13 +102,13 @@ function delimiter(value: string, min: number) {
   return '`'.repeat(Math.max(min, ...Array.from(value.matchAll(/`+/g), m => m[0].length + 1)));
 }
 
-function serialize(ast: Block[]) {
+function serialize(ast: Block[], options?: ProseOptions) {
   function render(nodes: Inline[]): string {
     return nodes.map(node => {
-      if (node.type === 'literal') return plain(node.value).replace(/`/g, 'ˋ').replace(/~{3,}/g, '…').replace(/\\+$/, '＼');
+      if (node.type === 'literal') return plain(node.value, options).replace(/`/g, 'ˋ').replace(/~{3,}/g, '…').replace(/\\+$/, '＼');
       if (node.type === 'code') {
         const ticks = delimiter(node.value, 1);
-        if (ticks.length >= 3) return plain(node.value).replace(/`/g, 'ˋ');
+        if (ticks.length >= 3) return plain(node.value, options).replace(/`/g, 'ˋ');
         return ticks + node.value + ticks;
       }
       if (node.type === 'link') return '[' + render(node.children) + '](' + node.target + ')';
@@ -120,7 +124,7 @@ function serialize(ast: Block[]) {
   }).join('\n');
 }
 
-function markdown(raw: string, roots: readonly string[]) {
+function markdown(raw: string, roots: readonly string[], options?: ProseOptions) {
   const oversized = Buffer.byteLength(raw) > maxBytes;
   const input = oversized ? Buffer.from(raw).subarray(0, maxBytes).toString() : raw;
   // Only parsed link destinations can recover a trusted private host after global redaction.
@@ -138,9 +142,9 @@ function markdown(raw: string, roots: readonly string[]) {
   let safe: string;
   try {
     if (oversized || Buffer.byteLength(normalized) > maxBytes) throw Error('SIZE');
-    safe = serialize(parse(normalized, links));
+    safe = serialize(parse(normalized, links), options);
   } catch {
-    safe = proseLine(plain(Buffer.from(normalized).subarray(0, maxBytes / 2).toString()).replace(/([\\`*_{}[\]()#+.!|~>])/g, '\\$1'));
+    safe = proseLine(plain(Buffer.from(normalized).subarray(0, maxBytes / 2).toString(), options).replace(/([\\`*_{}[\]()#+.!|~>])/g, '\\$1'));
     if (oversized || safe.length < normalized.length) safe += '\n…（内容已裁剪）';
   }
   return safe.replace(/\0\d+\0/g, '[链接已移除]').replaceAll('\0', '');
@@ -163,8 +167,9 @@ const reply = z.strictObject({
 });
 const mac = (key: string, raw: string) => createHmac('sha256', key).update('detent:reply:v1\n' + raw).digest('hex');
 
-export function signedReply(body: string | readonly OutboundPart[], fields: z.input<typeof reply>, key: string, secrets: string[] = [], roots: string[] = []) {
-  const parts = typeof body === 'string' ? [part('prose', markdown(body, roots))] : body;
+export function signedReply(body: string | readonly OutboundPart[], fields: z.input<typeof reply>, key: string,
+  secrets: string[] = [], roots: string[] = [], options?: ProseOptions) {
+  const parts = typeof body === 'string' ? [part('prose', markdown(body, roots, options))] : body;
   const raw = assemble(parts, [key, ...secrets]);
   if (key.length < 32 || parts.some(p => p.kind === 'protocol') ||
       typeof body === 'string' && [key, ...secrets].some(s => s && body.includes(s))) throw Error('UNSAFE_REPLY');
@@ -186,13 +191,20 @@ export function verifyReply(body: string, key: string) {
 }
 
 export const outbound = {
+  details(summary: string, inner: readonly OutboundPart[]): OutboundPart[] {
+    const parts = [...inner];
+    if (!parts.length || parts.some(item => !issued.has(item) || item.kind === 'protocol')) throw Error('UNTRUSTED_PART');
+    const safeSummary = proseLine(plain(summary)).replace(/[\r\n`]/g, ' ').trim().slice(0, 120) || '详情';
+    return [part('trusted-layout', '\n\n<details>\n<summary>' + safeSummary + '</summary>\n\n'), ...parts,
+      part('trusted-layout', '\n\n</details>')];
+  },
   evidence(value: string, key: string) {
     const digest = createHmac('sha256', key).update('detent:card:v1\n' + value).digest('hex');
     const signature = createHmac('sha256', key).update(digest).digest('hex');
     return [part('trusted-layout', '\n\n<details>\n<summary>核对摘要与签名</summary>\n\n```text\n'),
       ...outbound.audit(digest, signature, key), part('trusted-layout', '\n```\n\n</details>')];
   },
-  prose: (raw: string, roots: readonly string[] = []) => part('prose', markdown(raw, roots)),
+  prose: (raw: string, roots: readonly string[] = [], options?: ProseOptions) => part('prose', markdown(raw, roots, options)),
   cell: (raw: string) => part('cell', proseLine(plain(markdown(raw, []).replace(/[\r\n|`]/g, ' '))).slice(0, 128)),
   layout: (value: string) => part('trusted-layout', z.enum(['\n', '\n\n', ' | ', '\n---\n']).parse(value)),
   audit(digest: string, signature: string, key: string) {

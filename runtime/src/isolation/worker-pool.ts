@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, type Server, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -462,8 +462,12 @@ export class WorkerPoolBroker {
       if (modelPort) worker.modelTarget = { epoch: worker.epoch, port: modelPort };
       if (toolPort) worker.toolTarget = { epoch: worker.epoch, port: toolPort };
 
-      const roomSkills = spec.readonlyPaths.find(p => basename(p) === 'skills' && existsSync(p));
-      const pluginsDir = spec.readonlyPaths.find(p => basename(p) === 'plugins' && existsSync(p));
+      // A repository alias must never be treated as the profile's plugins or skills.
+      const inputs = spec.readonlyPaths.filter(p => !p.startsWith(spec.workspace + sep) &&
+        !p.startsWith(join(spec.workspace, '..', 'repos') + sep));
+      const reposDir = inputs.find(p => basename(p) === 'repos' && existsSync(p));
+      const roomSkills = inputs.find(p => basename(p) === 'skills' && existsSync(p));
+      const pluginsDir = inputs.find(p => basename(p) === 'plugins' && existsSync(p));
       const profileCandidate = join(spec.sessionHome, 'profiles', 'colleague');
       const profileDir = existsSync(join(profileCandidate, 'package.json')) ? profileCandidate : undefined;
       const readonlySubdirs = spec.readonlyPaths
@@ -473,6 +477,7 @@ export class WorkerPoolBroker {
 
       const snapshot = packWorkerSnapshot({
         workspace: spec.workspace,
+        reposDir,
         roomSkills,
         sharedSkills: spec.skillsDir,
         history: spec.memory?.history,
@@ -502,6 +507,8 @@ export class WorkerPoolBroker {
           hostWorkspace: spec.workspace,
           hostOrigin: spec.memory?.origin,
           hasMemory: !!spec.memory,
+          hasRepos: !!reposDir,
+          sessionKey: spec.memory ? createHash('sha256').update(spec.memory.history).digest('hex').slice(0, 16) : undefined,
           hasSharedSkills: !!spec.skillsDir,
           hasModelProxy: !!modelPort,
           hasObserveProxy: !!toolPort,

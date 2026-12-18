@@ -6,7 +6,7 @@ import { RELAY_MIGRATIONS_DIR, RelayStore, type CaseWatch } from '../index.ts';
 const input = { permissionDomain: 'ops', originChannel: 'gitlab', originProjectId: '12', originTopic: 'issue/9',
   threadScope: 'timeline', speakerId: '7', audience: 'internal', internal: false, sessionId: 'session-9' };
 const at = (ms: number) => new Date(Date.UTC(2026, 0, 1) + ms).toISOString();
-const watch: CaseWatch = { watchId: 'pipeline', kind: 'gitlab_pipeline', projectId: 12, targetId: '49',
+const watch: CaseWatch = { watchId: 'pipeline', kind: 'adapter', adapterId: 'gitlab.pipeline', binding: 'gitlab', projectId: 12, targetId: '49',
   targetSha: 'b'.repeat(40), createdAt: at(0), timeoutAt: at(5000) };
 const event = { kind: 'WATCH_MATCH' as const, dedupKey: 'event-49', payload: { id: 49 } };
 
@@ -37,8 +37,13 @@ it('replaces watches, rolls back failed consumption and persists one stable wake
   await store.registerWatch(caseId, { ...watch, timeoutAt: at(3000) });
   await store.registerWatch(caseId, { ...watch, watchId: 'timer', kind: 'timer', timeoutAt: at(7000) });
   expect(await other.getCase(caseId)).toMatchObject({ status: 'WATCHING', dueAt: at(3000) });
-  expect(await other.findCasesByWatch(watch.kind, watch.targetId, 5)).toEqual([]);
-  expect(await other.findCasesByWatch(watch.kind, watch.targetId, 12)).toHaveLength(1);
+  const filter = { kind: watch.kind, adapterId: watch.adapterId, binding: watch.binding, targetId: watch.targetId, projectId: 12 };
+  expect(await other.findCasesByWatch({ ...filter, projectId: 5 })).toEqual([]);
+  expect(await other.findCasesByWatch({ ...filter, binding: 'other' })).toEqual([]);
+  expect(await other.findCasesByWatch({ ...filter, adapterId: 'other' })).toEqual([]);
+  expect(await other.findCasesByWatch({ ...filter, targetId: 'other', sha: watch.targetSha })).toHaveLength(1);
+  expect(await other.findCasesByWatch({ sha: watch.targetSha })).toHaveLength(1);
+  expect(await other.findCasesByWatch(filter)).toHaveLength(1);
   await expect(store.satisfyWatch(caseId, watch.watchId, { ...event, payload: { x: 'x'.repeat(32768) } }))
     .rejects.toThrow('STORAGE_PAYLOAD_TOO_LARGE');
   expect((await other.getCase(caseId))?.watches).toHaveLength(2);

@@ -99,7 +99,7 @@ it('binds the bot card to one discussion and accepts only a fresh, unedited, eli
   const executor = new Executor(new Seals(settings.receiptDir, crypto.randomUUID()), ledger, { assertNotHeld: async () => 0 },
     [{ policy: { domain: 'ops', level: 'internal', project: '1', target: 'A', operation: 'run', resourceScope: 'unit',
       budgetKey: 'batch', ttlSeconds: 60, approvers: ['gitlab:7'], unknowns: '业务恢复',
-      action: { kind: 'jumpserver', asset: 'A', action: 'rotate', fields: {} } },
+      action: { kind: 'http', url: 'https://example.org/a', method: 'PATCH', quota: 1, fields: {} } },
       origin: 'gateway', endpoint: {
         read: async () => ({ contract: 'detent-cas-v1', version: '1', stop: '暂停', stopVerified: true, state: {} }),
         send: async r => { requests.push(r); }, healthy: async () => healthy,

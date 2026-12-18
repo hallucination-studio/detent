@@ -12,7 +12,7 @@ export function native(action: Policy['action'], send: typeof fetch) {
   async function request(t: Target, input: object = {}, fencingEpoch = 1): Promise<Dispatch> {
     const live = await t.read();
     const { target, resourceScope, operation } = policy;
-    const { payload, units } = plan(policy, input, live);
+    const { payload, units } = t.plan ? await t.plan(input, live) : plan(policy, input, live);
     return { target, resourceScope, operation, payload, units, authorizedAt: Date.now(), fencingEpoch,
       protectionEpoch: 0, expiresAt: new Date(Date.now() + 60000).toISOString(), expectedVersion: live.version,
       baselineDigest: snapshot(live), effectId: digest([resourceScope, target, operation, live.version, digest(payload)]) };

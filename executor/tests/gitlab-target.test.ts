@@ -2,7 +2,10 @@ import { socketFree } from './offline.ts';
 import { chmodSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
-import { gitlabMergeRequestTarget, type Dispatch, type Target } from '../index.ts';
+import { gitlabMergeRequestTarget } from '../../channels/gitlab/target.ts';
+import type { Dispatch, Target } from '../index.ts';
+import { native } from './native-fixture.ts';
+import { branch, gitPlan, isValidRepoPath } from '../connectors/git.ts';
 import { plan } from '../connectors/registry.ts';
 import { snapshot } from '../connectors/target.ts';
 import { digest } from '../seal.ts';
@@ -13,7 +16,7 @@ socketFree();
 async function request(target: Target, epoch = 1, body = 'sample'): Promise<Dispatch> {
   const live = await target.read();
   const { target: name, resourceScope, operation } = policy;
-  const { payload, units } = plan(policy, { base: live.version, files: { 'observe/x.yml': body } }, live);
+  const { payload, units } = plan(policy, { base: live.version, files: { 'projects/x.yml': body } }, live);
   return { target: name, resourceScope, operation, payload, units, authorizedAt: Date.now(), fencingEpoch: epoch,
     protectionEpoch: 0, expiresAt: new Date(Date.now() + 60000).toISOString(), expectedVersion: live.version,
     baselineDigest: snapshot(live), effectId: digest([resourceScope, name, operation, live.version, digest(payload)]) };
@@ -104,18 +107,68 @@ it('refuses a substituted branch after uncertain commit and protects target cred
 
 it('confirms both trailers, sorts the action list and pins updates to the frozen parent', async () => {
   const f = await gitlab('updates');
-  const expanded = { ...policy, action: { kind: 'git' as const, base: 'main', paths: ['observe/', 'README.md'] } };
+  const expanded = { ...policy, action: { kind: 'git' as const, base: 'main', paths: ['projects/', 'README.md'] } };
   const target = gitlabMergeRequestTarget({ ...f.options, policy: expanded });
   const live = await target.read();
   const r = await request(target);
-  const { payload } = plan(expanded, { base: f.sha, files: { 'observe/x.yml': 'http: []', 'README.md': 'revised' } }, live);
+  const { payload } = plan(expanded, { base: f.sha, files: { 'projects/x.yml': 'http: []', 'README.md': 'revised' } }, live);
   const effectId = digest([r.resourceScope, r.target, r.operation, f.sha, digest(payload)]);
   const change = { ...r, payload, effectId };
   await target.send(change);
-  expect(f.actions.map(a => [a.action, a.file_path])).toEqual([['update', 'README.md'], ['create', 'observe/x.yml']]);
+  expect(f.actions.map(a => [a.action, a.file_path])).toEqual([['update', 'README.md'], ['create', 'projects/x.yml']]);
   expect(f.git('rev-parse', f.mr[0].source_branch + '^')).toBe(f.sha);
   expect(f.git('rev-parse', 'main')).toBe(f.sha);
   f.mr[0].description = f.mr[0].description.replace(digest(change), 'b'.repeat(64));
   expect(await target.healthy(effectId)).toBe(false);
   await expect(target.lookup(effectId)).rejects.toThrow('MR_CONFLICT');
+});
+
+const A = 'a'.repeat(40);
+const missing = () => new Response(null, { status: 404 });
+const json = (v: unknown) => Response.json(v);
+const live = { contract: 'detent-cas-v1', version: A, state: {}, stop: 'stop', stopVerified: true } as const;
+
+it('preserves original digests, accepts explicit dotfiles, enforces byte, path, ref and count limits', () => {
+  const rules = branch.parse({ base: 'main', paths: ['src/', '.gitlab-ci.yml', '.helmignore', '.github/workflows/'],
+    allowedBranchPrefixes: ['team/'] });
+  const files = { '.gitlab-ci.yml': 'x'.repeat(262144), '.helmignore': 'tmp', '.github/workflows/ci.yml': 'ci' };
+  const treeDigest = digest({ base: A, files });
+  const run = (input: object) => gitPlan(rules, { base: A, files, ...input }, live);
+  expect(run({}).payload).toEqual({ base: A, files, treeDigest, createBranch: 'detent/' + treeDigest.slice(0, 20),
+    openRequestAgainst: 'main', force: false, merge: false });
+  for (const p of ['.git/config', 'src/.GiT/foo', './a', '../a', 'a//b', '/', 'a/', 'a\\b', 'x\0']) expect(isValidRepoPath(p)).toBe(false);
+  for (const p of ['main', 'team/..', 'team/.bad', 'team/x.lock', 'team/x/', 'team/x@{']) expect(() => run({ branchName: p })).toThrow('INVALID_BRANCH_NAME');
+  expect(() => run({ files: { 'src/x': '你'.repeat(90000) } })).toThrow();
+  const many = Object.fromEntries(Array.from({ length: 128 }, (_, n) => ['src/' + n, 'x']));
+  expect(run({ files: many }).units).toBe(1);
+  expect(() => run({ files: many, deleteFiles: ['src/extra'] })).toThrow();
+  expect(() => branch.parse({ base: 'main', paths: ['src/.git/'] })).toThrow();
+});
+
+it('preflights both deletion forms and reconciles a custom branch on the existing MR target', async () => {
+  const mrs: object[] = [], actions: object[] = [];
+  const f = native({ kind: 'git', base: 'main', paths: ['.helmignore', '.gitlab-ci.yml', 'src/'], allowedBranchPrefixes: ['team/'] },
+    async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (init?.method === 'POST') {
+        const data = JSON.parse(String(init.body));
+        if (data.actions) actions.push(...data.actions);
+        else mrs.push({ ...data, state: 'opened' });
+        return json({});
+      }
+      if (path.endsWith('/merge_requests')) return json(mrs);
+      if (path.endsWith('/main') || path.includes('/branches/') && mrs.length) return json({ commit: { id: A } });
+      if (path.includes('/files/') && !path.endsWith('missing')) return json({ id: A });
+      return missing();
+    });
+  const t = gitlabMergeRequestTarget({ ...f.options, projectId: 4 });
+  const invalid = await f.request(t, { base: A, files: {}, deleteFiles: ['src/missing'] });
+  await t.send(invalid);
+  expect(await t.lookup(invalid.effectId)).toMatchObject({ result: 'stale' });
+  const r = await f.request(t, { base: A, branchName: 'team/update', files: { '.helmignore': null, '.gitlab-ci.yml': 'ci' },
+    deleteFiles: ['src/old'] });
+  await t.send(r);
+  expect(actions).toEqual([{ file_path: '.gitlab-ci.yml', action: 'update', content: 'ci' },
+    { file_path: '.helmignore', action: 'delete' }, { file_path: 'src/old', action: 'delete' }]);
+  expect(await t.lookup(r.effectId)).toMatchObject({ applied: 1 });
 });

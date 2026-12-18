@@ -35,7 +35,7 @@ export class Seals {
   sign(value: string) { return createHmac('sha256', this.key).update(value).digest('hex'); }
 
   private path(id: string) {
-    if (!/^(?:D-[A-F0-9]{8}\.(change|thread|vote|votes|stale)|[a-f0-9]{64}\.(fence|negative|attempt|task|done|composite))$/.test(id))
+    if (!/^(?:D-[A-F0-9]{8}\.(change|thread|vote|votes|stale)|[a-f0-9]{64}\.(fence|negative|attempt|task|done|composite|resolved|output))$/.test(id))
       throw Error('BAD_REFERENCE');
     return join(this.dir, id);
   }
@@ -57,6 +57,16 @@ export class Seals {
     const votes = [...prior, vote];
     this.write(name, votes, true);
     return votes;
+  }
+
+  // The caller owns the exclusive scope lock and has proven the prior attempt had zero applied effect.
+  retire(id: string) {
+    if (!/^[a-f0-9]{64}\.(negative|attempt|task)$/.test(id)) throw Error('BAD_REFERENCE');
+    try {
+      unlinkSync(this.path(id));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
   }
 
   // The caller owns the exclusive scope lock. Only the signed high-water mark is replaceable.

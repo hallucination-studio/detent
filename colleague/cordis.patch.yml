@@ -18,6 +18,11 @@
           maxTokensField: max_tokens
         models:
           - id: !!js "process.env.DETENT_MODEL_NAME || 'deepseek-flash'"
+            maxTokens: 8192
+            contextWindow: 262144
+- id: compaction-basic
+  config:
+    maxTokens: 8192
 - id: tool-web
   disabled: true
 - id: web-search-deepseek
@@ -65,3 +70,5 @@
       name: '@engineering/completion'
     - id: colleague-learning
       name: '@engineering/learning'
+    - id: colleague-proposal
+      name: '@engineering/proposal'

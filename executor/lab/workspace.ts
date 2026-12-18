@@ -2,13 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
-import { redactOutbound } from '../../gitlab/src/index.ts';
 import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
 import { installProfile } from '../../colleague/profile.ts';
-import { selectIsolationDriver, type IsolationDriver, type IsolationLaunch } from '../../runtime/src/index.ts';
+import { ensureProcessWorkerBroker, selectIsolationDriver, type IsolationDriver, type IsolationLaunch } from '../../runtime/src/index.ts';
 import { materializeReadOnlySnapshot, syncRepoMirror } from '../connectors/git.ts';
-import { loadHubRepository } from '../hub.ts';
-import { visible } from '../connectors/types.ts';
+import { loadHubRepository, synthesizeHubReadAdapters } from '../hub.ts';
+import { visible, redactOutbound } from '../connectors/types.ts';
 import { createObserve, type WatchTools, type Sources } from '../observe.ts';
 import { createModelProxy } from './model-proxy.ts';
 import { digest } from '../seal.ts';
@@ -22,6 +21,7 @@ export interface LabConfig {
   provider?: 'deepseek-official' | 'openai-compatible';
   model?: string;
   sources?: Sources;
+  callerProjects?: string[];
   skillsDir?: string;
   memoryDir?: string;
   sessionId?: string;
@@ -44,6 +44,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     if ((skills + sep).startsWith(memory.root + sep) || (memory.root + sep).startsWith(skills + sep))
       throw Error('OVERLAPPING_SKILLS');
   }
+  if (!testDriver) await ensureProcessWorkerBroker();
   const driver = testDriver ?? selectIsolationDriver();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'detent-lab-')));
   const ttlMs = 15 * 60_000;
@@ -75,6 +76,13 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const revision = git && visible(git.level, identity.audience) ? syncRepoMirror(git.repo, git) : undefined;
     const hub = git && revision ? loadHubRepository(git.repo, revision, { ...configured, git: { ...git, ref: revision } }) : undefined;
     const sources = { ...hub?.sources ?? configured };
+    if (hub && configured.connections) {
+      const reads = synthesizeHubReadAdapters(hub, configured.connections, { callerProjects: config.callerProjects,
+        defaultLevel: git?.level });
+      sources.adapters = [...sources.adapters ?? [], ...reads];
+    }
+    if (sources.adapters && identity.projectId !== undefined) sources.adapters = sources.adapters.filter(a =>
+      a.callerProjects ? a.callerProjects.includes(String(identity.projectId)) : !a.projectId || a.projectId === String(identity.projectId));
     const snapshots: string[] = [];
     const revisions: Record<string, string> | undefined = configured.repos && Object.create(null);
     for (const skill of hub?.hubSkills ?? []) {
@@ -114,22 +122,24 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const observe = await createObserve(sources, eligible, tools, config.watchTools);
     cleanup.push(observe.close);
     const reads = observe.issue({ ...identity, sessionId, expiresAt });
-    const credentials = [config.apiKey, reads.token, git?.readToken ?? '', sources.jumpserver?.readToken ?? '',
-      sources.gitlab?.readToken ?? '', sources.jumpserver?.accessKeySecret ?? '',
+    const credentials = [config.apiKey, reads.token, git?.readToken ?? '', process.env.DETENT_WORKER_SECRET ?? '',
+      ...[...sources.connections?.values() ?? []].flatMap(c => [...c.allSecrets, ...Object.values(c.secrets)]),
       ...hub?.extraSecrets ?? [], ...(configured.http ?? []).map(source => source.readToken ?? ''),
       ...Object.values(configured.repos ?? {}).map(source => source.readToken ?? '')];
     const proxy = await createModelProxy({ apiKey: config.apiKey, baseUrl: config.baseUrl, provider, eligible, secrets: credentials });
     cleanup.push(proxy.close);
-    const inference = proxy.issue({ sessionId, allowedModels: [model], maxRequests: 64,
-      maxOutputTokensPerRequest: 8192, maxTotalOutputTokens: 131072, ttlMs });
+    const inference = proxy.issue({ sessionId, allowedModels: [model], maxRequests: 256,
+      maxOutputTokensPerRequest: 8192, maxTotalOutputTokens: 524288, ttlMs });
     cleanup.push(inference.revoke, reads.revoke);
     credentials.push(inference.token);
     const clean = (raw: string) => redactOutbound(raw, credentials, true);
     const context = join(root, 'context.json');
     function updateContext(commitments: string[]) {
-      writeFileSync(context, JSON.stringify({ channel: identity.channel, speakerId: identity.speakerId,
+      const serialized = JSON.stringify({ channel: identity.channel, speakerId: identity.speakerId,
         audience: identity.audience, revision, revisions, capabilities: observe.capabilities(identity.audience),
-        time: new Date().toISOString(), expiresAt: new Date(expiresAt).toISOString(), commitments }), { mode: 0o400 });
+        time: new Date().toISOString(), expiresAt: new Date(expiresAt).toISOString(), commitments });
+      writeFileSync(context, serialized, { mode: 0o400 });
+      return serialized;
     }
     updateContext([]);
     launch = driver.prepareLaunch({ workspace, sessionHome, tmpDir, instructions: context,
@@ -150,7 +160,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     };
     const dsh = harness = new DeepSeekHarness({ profile: 'colleague', dshHome: sessionHome, dshBin: launch.dshBin,
       processCwd: workspace, cwd: memory?.origin ?? workspace, patches: [policy, ...launch.extraPatches], env, provider,
-      model, maxTokens: 8192, initializeTimeoutMs: 20000, approvalRequests: true,
+      model, maxTokens: 8192, initializeTimeoutMs: 20000, disposeEofGraceMs: 15000, approvalRequests: true,
       onUserQuestion: async () => ({ cancelled: true }) });
     dsh.client.start();
     dsh.client.onRequest(async (method, args) => ({
@@ -173,11 +183,14 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     return { sessionId, workspace, sessionHome, tmpDir, expiresAt, revision, revisions, close, clean, usage: inference.usage, isolation: launch.describe(),
       async run(input: string, commitments: string[] = []) {
         if (!await eligible()) throw Error('ACCESS_DENIED');
+        let nextContext = '';
         chmodSync(context, 0o600);
-        try { updateContext(commitments); } finally { chmodSync(context, 0o400); }
+        try { nextContext = updateContext(commitments); } finally { chmodSync(context, 0o400); }
+        await launch?.syncContext?.(nextContext);
         const safe = credentials.reduce((raw, key) => key ? raw.replaceAll(key, '[redacted]') : raw, input);
         const result = await dsh.run(safe, { sessionId });
         if (!await eligible()) throw Error('ACCESS_DENIED');
+        await launch?.syncHistory?.();
         return result;
       } };
   } catch (error) {

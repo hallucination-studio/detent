@@ -16,7 +16,8 @@
     "check": "npm run typecheck && npm run deadcode && npm run lint:guard && npm run build && npm test",
     "colleague": "node --env-file-if-exists=.env --import tsx channels/cli/main.ts",
     "start:executor": "node --env-file-if-exists=.env --import tsx executor/main.ts",
-    "start:gitlab": "node --env-file-if-exists=.env --import tsx channels/gitlab/main.ts"
+    "start:gitlab": "node --env-file-if-exists=.env --import tsx channels/gitlab/main.ts",
+    "start:worker": "node --env-file-if-exists=.env --import tsx runtime/src/isolation/worker-supervisor.ts"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.2.0-alpha.3",

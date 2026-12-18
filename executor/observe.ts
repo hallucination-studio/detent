@@ -2,21 +2,27 @@ import { changeLimit } from './seal.ts';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { z } from 'zod';
-import { redactOutbound, type Classification } from '../gitlab/src/index.ts';
-import { GitLabObserver, gitlabQuery, type GitLabObserveSource } from './connectors/gitlab-ops.ts';
+import { validateFieldMap, type OperationAdapterManifest } from './adapters/schema.ts';
+import type { ConnectionRegistry } from './exchange/envelope.ts';
+import { EphemeralSecretStore } from './exchange/secrets.ts';
+import { AdapterObserver } from './exchange/observer.ts';
 import { inspectGit } from './connectors/git.ts';
 import { HttpObserver, type HttpSource } from './connectors/http.ts';
-import { JumpServer, type JumpServerConfig } from './connectors/jumpserver.ts';
-import { bounds, classification, observation, visible, type ObservationEnvelope } from './connectors/types.ts';
+import { bounds, classification, redactOutbound, type Classification, observation, visible, type ObservationEnvelope } from './connectors/types.ts';
 import { jsonBody, listen, Tokens } from './server.ts';
 import type { ProposalTools } from './proposals.ts';
 
 type RepoSource = { repo: string; level: Classification; ref?: string; remoteUrl?: string; readToken?: string };
+export interface BoundReadAdapter {
+  key: string; adapterId: string; projectId?: string; callerProjects?: readonly string[];
+  manifest: OperationAdapterManifest; moduleSource?: string; resourceSlots: Record<string, unknown>; level: Classification;
+}
 export interface Sources {
   http?: HttpSource[];
-  jumpserver?: JumpServerConfig & { level: Classification };
+  connections?: ConnectionRegistry;
+  adapters?: readonly BoundReadAdapter[];
+  secrets?: EphemeralSecretStore;
   git?: RepoSource;
-  gitlab?: GitLabObserveSource;
   repos?: Record<string, RepoSource>;
   limits?: z.input<typeof bounds>;
 }
@@ -38,8 +44,12 @@ export function registerProposals(mcp: McpServer, tools: ProposalTools, limits: 
       args => read(() => tools.read(kind, args.operation, limits)));
 }
 
+const adapterId = z.string().min(1).max(128);
+const resourceKey = z.string().min(1).max(256).optional();
+const input = z.record(z.string(), z.unknown()).optional();
 const watch = z.strictObject({
-  kind: z.enum(['gitlab_pipeline', 'gitlab_mr', 'jumpserver_job', 'timer']), projectId: z.int().positive().optional(),
+  kind: z.enum(['adapter', 'timer']), adapterId: adapterId.optional(), binding: adapterId.optional(), resourceKey,
+  projectId: z.union([z.int().positive(), adapterId]).optional(), input, expected: input,
   targetId: z.string().min(1).max(256), targetSha: z.string().min(1).max(64).optional(),
   timeoutSeconds: z.int().positive().max(2592000).optional(),
 });
@@ -48,22 +58,28 @@ export interface WatchTools { registerWatch(input: z.infer<typeof watch>): Promi
 export async function createObserve(sources: Sources, eligible: (scope: Scope) => Promise<boolean>, tools?: ProposalTools,
   watchTools?: WatchTools) {
   const limits = bounds.parse(sources.limits ?? {});
-  const largeChanges = tools?.operations.some(item => item.kind === 'git' || item.kind === 'gitlab_ops');
+  const largeChanges = tools?.operations.some(item => item.kind === 'git' || item.kind === 'adapter');
   const tokens = new Tokens<Scope>();
   const calls = new Map<string, { recent: number[]; expiresAt: number }>();
-  const jump = new JumpServer(sources.jumpserver ?? {}, limits);
   const monitors = new Map<string, HttpObserver>();
-  const canInspectJump = (audience: Classification) => !sources.jumpserver || visible(sources.jumpserver.level, audience);
+  const observers = new Map<string, AdapterObserver>();
+  const connections: ConnectionRegistry = sources.connections ?? new Map();
+  const credentials = [sources.git?.readToken, ...Object.values(sources.repos ?? {}).map(r => r.readToken),
+    ...sources.http?.map(s => s.readToken) ?? [], ...[...connections.values()].flatMap(c => [...c.allSecrets, ...Object.values(c.secrets)])]
+    .filter((v): v is string => !!v);
+  const adapters = sources.adapters ?? [];
+  const visibleAdapters = (audience: Classification) => adapters.filter(a => a.manifest.effect !== 'write' &&
+    visible(a.level, audience) && visible(a.manifest.level ?? a.level, audience) &&
+    visible(connections.get(a.manifest.binding)?.envelope.level ?? a.level, audience));
   const capabilities = (audience: Classification) => {
     const repos = Object.entries(sources.repos ?? {}).filter(([, s]) => visible(s.level, audience)).map(([k]) => k).sort();
     return {
       http: (sources.http ?? []).filter(s => visible(s.level, audience)).map(({ name, paths, allowedParams }) =>
         ({ name, paths, ...(allowedParams?.length ? { allowedParams } : {}) })),
-      gitlab: !!sources.gitlab?.baseUrl?.trim() && !!sources.gitlab.readToken?.trim() && visible(sources.gitlab.level, audience),
+      adapters: visibleAdapters(audience).map(({ adapterId, key: resourceKey, manifest: m }) =>
+        ({ adapterId, resourceKey, binding: m.binding, resourceType: m.resourceType, description: m.description, input: m.input })),
       git: !!sources.git && visible(sources.git.level, audience),
       ...(repos.length ? { repos } : {}),
-      jumpserver: Boolean(sources.jumpserver?.baseUrl?.trim() && (sources.jumpserver.readToken?.trim() ||
-        sources.jumpserver.apiVersion === 'v4' && sources.jumpserver.accessKeyId?.trim() && sources.jumpserver.accessKeySecret?.trim())) && canInspectJump(audience),
       ...(tools && { operations: tools.operations }),
       limits,
     };
@@ -79,6 +95,7 @@ export async function createObserve(sources: Sources, eligible: (scope: Scope) =
     for (const [id, session] of calls) if (session.expiresAt <= now) {
       calls.delete(id);
       monitors.delete(id);
+      observers.delete(id);
     }
     const previous = calls.get(key);
     const recent = (previous?.recent ?? []).filter(at => at > now - 60_000);
@@ -96,9 +113,7 @@ export async function createObserve(sources: Sources, eligible: (scope: Scope) =
     const read = async (fn: () => ObservationEnvelope | Promise<ObservationEnvelope>) => {
       const value = await check() ? await Promise.resolve().then(fn).catch(() =>
         observation('observe', 'scope', 'unavailable', '无法核实请求或目标')) : denied();
-      const secrets = [raw, sources.gitlab?.readToken, sources.git?.readToken, ...Object.values(sources.repos ?? {}).map(r => r.readToken),
-        sources.jumpserver?.readToken, sources.jumpserver?.accessKeySecret, ...sources.http?.map(s => s.readToken) ?? []]
-        .filter((v): v is string => !!v);
+      const secrets = [raw, ...credentials];
       const content = JSON.stringify(await check() ? value : denied(), (_, field) =>
         typeof field === 'string' ? redactOutbound(field, secrets, value.source === 'capabilities') : field);
       return { content: [{ type: 'text' as const, text: content }] };
@@ -110,18 +125,24 @@ export async function createObserve(sources: Sources, eligible: (scope: Scope) =
     mcp.registerResource('capabilities', 'detent://observe/capabilities', {}, async uri => ({
       contents: [{ uri: uri.href, mimeType: 'application/json', text: (await read(describe)).content[0].text }],
     }));
-    mcp.registerTool('observe_jumpserver_assets', { description: 'List readable asset IDs and operations.', inputSchema: {} },
-      () => read(() => canInspectJump(scope.audience) ? jump.listAssets() : denied()));
-    mcp.registerTool('observe_jumpserver_read', { description: 'Read one asset with an exact authorized operation.',
-      inputSchema: { asset: name, command: name } },
-    args => read(() => canInspectJump(scope.audience) ? jump.inspectAsset(args.asset, args.command) : denied()));
+    const resolveAdapter = (id: string, key?: string) => {
+      const matches = visibleAdapters(scope.audience).filter(a => a.adapterId === id && (!key || a.key === key));
+      return matches.length === 1 ? matches[0] : undefined;
+    };
+    mcp.registerTool('observe_resource', { description: 'Read a registered resource with a visible adapter.',
+      inputSchema: { adapterId, resourceKey, input } }, args => read(() => {
+      const a = resolveAdapter(args.adapterId, args.resourceKey);
+      if (!a) return adapters.length ? denied() : observation('adapter', 'resource', 'unconfigured', '尚未配置观测来源');
+      const observer = observers.get(key) ?? new AdapterObserver({ connections, limits, extraSecrets: credentials,
+        secrets: sources.secrets ?? new EphemeralSecretStore() });
+      observers.set(key, observer);
+      return observer.read({ ...a.manifest, level: a.level }, a.moduleSource, a.resourceSlots, args.input ?? {},
+        scope.audience, { extraSecrets: [raw] });
+    }));
     mcp.registerTool('observe_http', { description: 'Read a registered HTTP path. Check freshness and coverage.',
       inputSchema: { source: name, path: name, method: z.enum(['GET', 'HEAD']).optional(),
         query: z.record(z.string(), z.union([z.string(), z.number()])).optional() } },
     args => read(() => http.read(args.source, args.path, scope.audience, args.method, args.query)));
-    mcp.registerTool('observe_gitlab', { description: 'Read GitLab REST v4 project resources and bounded job logs.',
-      inputSchema: gitlabQuery.shape }, args => read(() => sources.gitlab
-        ? new GitLabObserver(sources.gitlab).read(args, scope.audience, limits) : denied()));
     mcp.registerTool('observe_git_read', { description: 'Inspect the default repository or a visible repo alias at its pinned revision.',
       inputSchema: { operation: z.enum(['status', 'tree', 'log', 'file', 'diff']), path: name.optional(), repo: name.optional() } },
     args => read(() => {
@@ -133,7 +154,18 @@ export async function createObserve(sources: Sources, eligible: (scope: Scope) =
     if (watchTools) mcp.registerTool('register_watch', {
       description: 'Check live state first. If pending, resume this case asynchronously. End this turn without polling.',
       inputSchema: watch.shape,
-    }, args => read(() => watchTools.registerWatch(args)));
+    }, args => read(() => {
+      const encoded = JSON.stringify(args);
+      if ([raw, ...credentials].some(secret => encoded.includes(secret))) return denied();
+      if (args.kind === 'timer') return watchTools.registerWatch(args);
+      if (!args.adapterId) return denied();
+      if (!sources.adapters && !connections.size) return watchTools.registerWatch(args);
+      const a = resolveAdapter(args.adapterId, args.resourceKey);
+      if (!a || args.binding && args.binding !== a.manifest.binding ||
+          args.projectId !== undefined && a.callerProjects && !a.callerProjects.includes(String(args.projectId))) return denied();
+      validateFieldMap(a.manifest.input, args.input ?? {});
+      return watchTools.registerWatch({ ...args, binding: a.manifest.binding, resourceKey: a.key });
+    }));
     if (tools) registerProposals(mcp, tools, limits, read);
     const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     res.on('close', () => void mcp.close());

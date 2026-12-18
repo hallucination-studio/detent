@@ -100,7 +100,7 @@ export function apply(ctx: Context & { goals: { disarm(agent: Agent): unknown } 
     if (exec.signal.aborted || !session || exec.parent && active.get(exec.parent.token) !== session)
       return '调用已失效，或无法确认所属会话。';
     if (exec.environment) return '实验只限当前私人副本。';
-    if (awaitingSample.has(session) && exec.name === 'mcp__observe__prepare')
+    if (awaitingSample.has(session) && (exec.name === 'mcp__observe__prepare' || exec.name === 'prepare_workspace'))
       return '恢复后先重新观测现场。历史记录和提醒没有执行权。';
     return undefined;
   });

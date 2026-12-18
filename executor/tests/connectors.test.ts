@@ -1,35 +1,38 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { HttpObserver } from '../connectors/http.ts';
-import { JumpServer } from '../connectors/jumpserver.ts';
+import { AdapterObserver, adapterManifest, EphemeralSecretStore, resolveConnection } from '../index.ts';
 import { bounds } from '../connectors/types.ts';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 const limits = bounds.parse({});
-const config = { baseUrl: 'https://source.example', readToken: 'private-token', readonlyAccount: 'readonly',
-  allowedAssets: ['a', 'b'], blockedAssets: ['b'], commands: ['snapshot'] };
-const source = { ...config, name: 'mon', level: 'internal' as const, paths: ['/metrics'], maxStalenessSeconds: 30 };
+const source = { baseUrl: 'https://source.example', readToken: 'private-token', name: 'mon', level: 'internal' as const,
+  paths: ['/metrics'], maxStalenessSeconds: 30 };
 
-it('refuses missing identities, denied assets and non-exact commands before I/O', async () => {
+it('refuses missing identities, unauthorized reads and non-exact inputs before I/O and scrubs errors', async () => {
   const send = vi.fn<typeof fetch>();
-  vi.stubGlobal('fetch', send);
-  expect(await new JumpServer({}, limits).listAssets()).toMatchObject({
-    status: 'unconfigured', missingLayers: ['JUMPSERVER_BASE_URL', 'JUMPSERVER_READ_TOKEN', 'JUMPSERVER_READONLY_ACCOUNT'],
-  });
-  const jump = new JumpServer(config, limits);
-  for (const [asset, command] of [['b', 'snapshot'], ['x', 'snapshot'], ['a', 'snapshot; echo']])
-    expect((await jump.inspectAsset(asset, command)).status).toBe('unauthorized');
+  const connection = resolveConnection({ binding: 'nodes', carrier: 'http', origin: source.baseUrl,
+    read: { kind: 'bearer', tokenEnv: 'READ' }, operations: [{ id: 'snapshot', resourceType: 'node',
+      pathTemplate: '/nodes/{resource.node}', method: 'GET', effect: 'read' }] }, { READ: source.readToken }, { fetch: send });
+  const connections = new Map<string, typeof connection>();
+  const observer = new AdapterObserver({ connections, secrets: new EphemeralSecretStore(), limits });
+  const m = adapterManifest.parse({ id: 'snapshot', version: 1, carrier: 'http', binding: 'nodes', resourceType: 'node',
+    effect: 'read', level: 'internal', reads: [{ id: 'state', operation: 'snapshot', path: '/nodes/{resource.node}' }] });
+  const read = (input = {}) => observer.read(m, undefined, { node: 'a' }, input, 'internal');
+  expect((await read()).status).toBe('unconfigured');
+  connections.set('nodes', connection);
+  expect((await observer.read(m, undefined, { node: 'a' }, {}, 'public')).status).toBe('unauthorized');
+  for (const input of [{ node: 'b' }, { asset: 'x' }, { command: 'snapshot; echo' }])
+    expect((await read(input)).status).not.toBe('ok');
   expect(send).not.toHaveBeenCalled();
-  send.mockResolvedValueOnce(Response.json(['a', 'b', 'hidden']));
-  expect((await jump.listAssets()).data).toEqual({ assets: ['a'], commands: ['snapshot'] });
   for (const status of [401, 403]) {
     send.mockResolvedValueOnce(new Response('private-token', { status }));
-    const result = await jump.inspectAsset('a', 'snapshot');
+    const result = await read();
     expect(result.status).toBe('unauthorized');
-    expect(result.missingLayers).toHaveLength(1);
     expect(JSON.stringify(result)).not.toContain('private-token');
   }
-  send.mockResolvedValueOnce(new Response('private-token\nsecond'));
-  expect((await jump.inspectAsset('a', 'snapshot')).data).toBe('[redacted]\nsecond');
+  send.mockResolvedValueOnce(Response.json({ key: 'private-token\nsecond', password: 'sensitive' }));
+  expect((await read()).data).toEqual({ key: '[redacted]\nsecond' });
+  expect(send.mock.calls[0][0]).toBe('https://source.example/nodes/a');
   expect(send.mock.calls[0][1]).toMatchObject({ method: 'GET', redirect: 'error' });
 });
 

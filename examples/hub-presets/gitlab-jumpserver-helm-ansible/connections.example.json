@@ -1,0 +1,183 @@
+[
+  {
+    "binding": "jumpserver",
+    "carrier": "http",
+    "origin": "https://jump.example",
+    "level": "confidential",
+    "read": {
+      "kind": "http-signature-hmac-sha256",
+      "keyIdEnv": "JMS_READ_KEY_ID",
+      "secretEnv": "JMS_READ_KEY_SECRET",
+      "headers": [
+        "(request-target)",
+        "accept",
+        "date"
+      ],
+      "staticHeaders": {
+        "X-JMS-ORG": "00000000-0000-0000-0000-000000000002"
+      }
+    },
+    "write": {
+      "kind": "http-signature-hmac-sha256",
+      "keyIdEnv": "JMS_WRITE_KEY_ID",
+      "secretEnv": "JMS_WRITE_KEY_SECRET",
+      "headers": [
+        "(request-target)",
+        "accept",
+        "date"
+      ],
+      "staticHeaders": {
+        "X-JMS-ORG": "00000000-0000-0000-0000-000000000002"
+      }
+    },
+    "operations": [
+      {
+        "id": "list_assets",
+        "resourceType": "jms_env",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/api/v1/perms/users/self/assets/",
+        "allowedQuery": [
+          "limit"
+        ]
+      },
+      {
+        "id": "issue_read",
+        "resourceType": "jms_env",
+        "effect": "credential-issue",
+        "method": "POST",
+        "pathTemplate": "/api/v1/authentication/connection-token/",
+        "credentialClass": "read",
+        "allowedSecretOutput": {
+          "usernamePaths": [
+            "/id"
+          ],
+          "passwordPaths": [
+            "/value",
+            "/password",
+            "/token"
+          ],
+          "usernamePrefix": "JMS-",
+          "maxTtlSeconds": 60,
+          "allowedConsumers": [
+            "jumpserver-koko"
+          ]
+        }
+      },
+      {
+        "id": "issue_write",
+        "resourceType": "jms_env",
+        "effect": "credential-issue",
+        "method": "POST",
+        "pathTemplate": "/api/v1/authentication/connection-token/",
+        "credentialClass": "write",
+        "allowedSecretOutput": {
+          "usernamePaths": [
+            "/id"
+          ],
+          "passwordPaths": [
+            "/value",
+            "/password",
+            "/token"
+          ],
+          "usernamePrefix": "JMS-",
+          "maxTtlSeconds": 60,
+          "allowedConsumers": [
+            "jumpserver-koko"
+          ]
+        }
+      },
+      {
+        "id": "task_detail",
+        "resourceType": "jms_env",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/api/v1/ops/job-execution/task-detail/{input.taskId}/"
+      },
+      {
+        "id": "job_executions",
+        "resourceType": "jms_env",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/api/v1/ops/job-executions/",
+        "allowedQuery": [
+          "job",
+          "limit"
+        ]
+      },
+      {
+        "id": "upload",
+        "resourceType": "jms_env",
+        "effect": "write",
+        "method": "POST",
+        "pathTemplate": "/api/v1/ops/playbooks/"
+      },
+      {
+        "id": "create_job",
+        "resourceType": "jms_env",
+        "effect": "write",
+        "method": "POST",
+        "pathTemplate": "/api/v1/ops/jobs/"
+      },
+      {
+        "id": "execute_job",
+        "resourceType": "jms_env",
+        "effect": "write",
+        "method": "POST",
+        "pathTemplate": "/api/v1/ops/job-executions/"
+      }
+    ]
+  },
+  {
+    "binding": "jumpserver-koko",
+    "carrier": "ssh",
+    "host": "koko.example",
+    "port": 2222,
+    "hostKey": "ssh-ed25519 <replace-with-verified-host-public-key>",
+    "requireHostKey": true,
+    "usernamePattern": "^JMS-[\\w-]+$",
+    "level": "confidential",
+    "issuerBindings": [
+      "jumpserver"
+    ],
+    "operations": [
+      {
+        "id": "ssh.exec",
+        "resourceType": "jms_env",
+        "effect": "read",
+        "allowedCommands": [
+          "uptime",
+          "df -h",
+          "systemctl is-active order-api"
+        ]
+      },
+      {
+        "id": "ssh.run",
+        "resourceType": "jms_env",
+        "effect": "write",
+        "allowedCommands": [
+          "/usr/local/bin/reload-order-api"
+        ]
+      }
+    ]
+  },
+  {
+    "binding": "monitoring",
+    "carrier": "http",
+    "origin": "https://metrics.example",
+    "level": "internal",
+    "read": {
+      "kind": "bearer",
+      "tokenEnv": "MONITORING_READ_TOKEN"
+    },
+    "operations": [
+      {
+        "id": "health",
+        "resourceType": "endpoint",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/services/{resource.service}/health"
+      }
+    ]
+  }
+]

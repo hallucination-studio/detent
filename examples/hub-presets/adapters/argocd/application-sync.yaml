@@ -1,0 +1,60 @@
+id: argocd.application-sync
+version: 1
+binding: argocd
+resourceType: argocd_app
+effect: write
+carrier: http
+freshness: { sampleTimePath: /status/reconciledAt, maxStalenessSeconds: 120 }
+input:
+  revision: git-commit
+  prune: { type: boolean, required: false, default: false }
+output: { syncedRevision: git-commit, healthStatus: string, reconciledAt: string }
+impact: 同步已批准的提交。开启 prune 会删除不再声明的资源。
+render:
+  method: POST
+  operation: sync
+  path: /api/v1/applications/{resource.appName}/sync
+  json: { revision: { $input: revision }, prune: { $input: prune } }
+interpret:
+  phasePath: /status/operationState/phase
+  map: { Running: accepted, Terminating: accepted, Succeeded: applied, Failed: rejected, Error: rejected }
+reconcile:
+  reads:
+    - id: app
+      operation: application
+      path: /api/v1/applications/{resource.appName}
+  phasePath: /status/operationState/phase
+  map: { Running: accepted, Terminating: accepted, Succeeded: applied, Failed: rejected, Error: rejected }
+  extract:
+    phase: /status/operationState/phase
+    syncStatus: /status/sync/status
+    syncedRevision: /status/sync/revision
+    healthStatus: /status/health/status
+    reconciledAt: /status/reconciledAt
+  output:
+    syncedRevision: /status/sync/revision
+    healthStatus: /status/health/status
+    reconciledAt: /status/reconciledAt
+verify:
+  $all:
+    - $eq: [{ $observed: phase }, Succeeded]
+    - $eq: [{ $observed: syncStatus }, Synced]
+    - $eq: [{ $observed: syncedRevision }, { $input: revision }]
+    - $eq: [{ $observed: healthStatus }, Healthy]
+healthy:
+  reads:
+    - id: app
+      operation: application
+      path: /api/v1/applications/{resource.appName}
+  extract:
+    phase: /status/operationState/phase
+    syncStatus: /status/sync/status
+    syncedRevision: /status/sync/revision
+    healthStatus: /status/health/status
+    reconciledAt: /status/reconciledAt
+  verify:
+    $all:
+      - $eq: [{ $observed: phase }, Succeeded]
+      - $eq: [{ $observed: syncStatus }, Synced]
+      - $eq: [{ $observed: syncedRevision }, { $input: revision }]
+      - $eq: [{ $observed: healthStatus }, Healthy]

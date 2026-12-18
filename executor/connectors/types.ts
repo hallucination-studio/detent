@@ -1,6 +1,8 @@
 import { z } from 'zod';
 import { isPermittedServiceOrigin, redactOutbound, type Classification } from '../../gitlab/src/index.ts';
 
+export { isPermittedServiceOrigin, redactOutbound, type Classification };
+
 export const classification = z.enum(['public', 'internal', 'confidential', 'restricted']);
 export function visible(level: Classification, ceiling: Classification) {
   return classification.options.indexOf(classification.parse(level)) <= classification.options.indexOf(classification.parse(ceiling));
@@ -8,7 +10,7 @@ export function visible(level: Classification, ceiling: Classification) {
 
 export interface ObservationEnvelope {
   status: 'ok' | 'unconfigured' | 'unauthorized' | 'unavailable' | 'conflicting_evidence';
-  connector: 'jumpserver' | 'http' | 'git' | 'gitlab' | 'observe' | 'db' | 'deploy';
+  connector: 'adapter' | 'http' | 'ssh' | 'git' | 'observe' | 'db' | 'deploy';
   source: string;
   observedAt: string;
   sampleTime?: string;

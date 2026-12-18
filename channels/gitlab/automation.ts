@@ -1,8 +1,8 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
-import { gitlabReader, GitLabObserver } from '../../executor/connectors/gitlab-ops.ts';
-import { bounds } from '../../executor/connectors/types.ts';
-import { commit, refName } from '../../executor/connectors/git.ts';
-import { JumpServer, type JumpServerConfig } from '../../executor/connectors/jumpserver.ts';
+import { bounds, isPermittedServiceOrigin, redactOutbound, responseBytes } from '../../executor/connectors/types.ts';
+import { allowsPath, commit, isValidRepoPath, refName } from '../../executor/connectors/git.ts';
+import { readTail } from '../../executor/exchange/http.ts';
 import type { HubProjectSpec } from '../../executor/hub.ts';
 import type { CaseWatch, RelayStore } from '../../executor/relay/store.ts';
 import type { ExecutorService } from '../../executor/service.ts';
@@ -10,29 +10,60 @@ import { digest } from '../../executor/seal.ts';
 import type { Partition } from '../colleague.ts';
 import type { PipelineEvent, PushEvent } from './inbox.ts';
 
+async function gitlabGet(baseUrl: string, readToken: string, path: string, send = fetch) {
+  if (!isPermittedServiceOrigin(baseUrl) || !readToken.trim()) throw Error('INVALID_GITLAB_SOURCE');
+  const root = baseUrl.replace(/\/(?:api\/v4\/?)?$/, '') + '/api/v4/projects';
+  const res = await send(root + path, { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(8000),
+    headers: { 'PRIVATE-TOKEN': readToken } });
+  if (res.ok && res.status !== 202) return res;
+  await res.body?.cancel();
+  throw Error('GITLAB_READ_FAILED');
+}
+
+const row = z.record(z.string(), z.unknown());
+async function json(res: Response) { return JSON.parse((await responseBytes(res, 8 << 20)).toString()); }
+
 export function automation(config: {
   baseUrl: string; readToken: string; botId: number; permissionDomain: string; currentProjects: () => HubProjectSpec[];
-  executor?: ExecutorService; relay?: RelayStore; jumpserver?: JumpServerConfig; send?: typeof fetch;
+  executor?: ExecutorService; relay?: RelayStore; send?: typeof fetch;
+  evaluateAdapterWatch?: (watch: CaseWatch) => Promise<{ terminal: boolean; summary: string; data?: unknown }>;
 }) {
   const { executor, relay, baseUrl, readToken, send } = config;
-  const reader = gitlabReader(baseUrl, readToken, send);
+  const get = (path: string) => gitlabGet(baseUrl, readToken, path, send);
+  const reader = {
+    async json(path: string) { return row.parse(await json(await get(path))); },
+    async pages(path: string, firstOnly = false) {
+      const rows: z.infer<typeof row>[] = [];
+      for (let page = 1; page <= 10; page++) {
+        const res = await get(path + (path.includes('?') ? '&' : '?') + 'per_page=100&page=' + page);
+        const batch = z.array(row).max(100).parse(await json(res));
+        rows.push(...batch);
+        const next = res.headers.get('x-next-page');
+        if (firstOnly || next === '' || next === null && batch.length < 100 && !res.headers.get('link')?.includes('rel="next"')) return rows;
+        if (next && next !== String(page + 1)) throw Error('PAGINATION_GAP');
+      }
+      throw Error('PAGINATION_LIMIT');
+    },
+  };
   const pid = z.int().positive();
   const limits = bounds.parse({});
   async function checkLiveWatch(w: CaseWatch) {
     const pending = { terminal: false, summary: '尚未核实终态' };
     if (w.kind === 'timer') return { terminal: Date.parse(w.timeoutAt) <= Date.now(), summary: '约定的复查时间已到。' };
-    if (w.kind === 'jumpserver_job') return new JumpServer(config.jumpserver ?? {}, limits).jobStatus(w.targetId);
-    const project = pid.parse(w.projectId);
+    if (config.evaluateAdapterWatch && (w.resourceKey || !['gitlab.mr', 'gitlab.pipeline'].includes(w.adapterId ?? '')))
+      return config.evaluateAdapterWatch(w);
+    if (w.binding && w.binding !== 'gitlab' || w.adapterId !== 'gitlab.mr' && w.adapterId !== 'gitlab.pipeline') return pending;
+    const project = pid.parse(Number(w.projectId));
     const base = '/' + project;
     const numeric = /^\d+$/.test(w.targetId);
-    if (w.kind === 'gitlab_mr') {
+    if (w.adapterId === 'gitlab.mr') {
       const mr = await reader.json(base + '/merge_requests/' + pid.parse(Number(w.targetId)));
       if (w.targetSha && mr?.sha !== w.targetSha) return pending;
       return { terminal: mr?.state === 'merged' || mr?.state === 'closed', summary: 'GitLab MR 状态为 ' + mr?.state };
     }
     const row = numeric ? await reader.json(base + '/pipelines/' + pid.parse(Number(w.targetId))) :
       (await reader.pages(base + '/pipelines?ref=' + encodeURIComponent(refName.parse(w.targetId)) +
-        (w.targetSha ? '&sha=' + commit.parse(w.targetSha) : ''), () => true))[0];
+        (w.targetSha ? '&sha=' + commit.parse(w.targetSha) : ''), true))[0];
     if (!row || w.metadata?.priorSha === row.sha || w.targetSha && row.sha !== w.targetSha || !numeric && row.ref !== w.targetId ||
         numeric && row.id !== Number(w.targetId) || !['success', 'failed', 'canceled'].includes(String(row.status))) return pending;
     const data: PipelineEvent = { object_kind: 'pipeline', project: { id: project }, object_attributes: {
@@ -43,20 +74,23 @@ export function automation(config: {
   async function onPipelineEvent(event: PipelineEvent) {
     if (event.object_attributes.status !== 'failed') return;
     const project = event.project.id, pipelineId = event.object_attributes.id;
-    const observer = new GitLabObserver({ baseUrl, readToken, level: 'confidential', allowedProjects: [project] }, send);
-    const jobs = await observer.read({ project, operation: 'pipeline_jobs', pipelineId }, 'confidential', limits);
-    const job = Array.isArray(jobs.data) && jobs.data.find(j => j.status === 'failed' && !j.allow_failure);
+    const base = '/' + pid.parse(project);
+    const jobs = await reader.pages(base + '/pipelines/' + pid.parse(pipelineId) + '/jobs').catch(() => []);
+    const job = jobs.find(j => j.status === 'failed' && !j.allow_failure);
     if (!job || !pid.safeParse(job.id).success) return;
-    const trace = await observer.read({ project, operation: 'job_trace', jobId: job.id }, 'confidential', limits);
+    const trace = await get(base + '/jobs/' + job.id + '/trace').then(res => readTail(res, limits.maxBytes, [readToken]))
+      .catch(() => undefined);
     const reason = typeof job.failure_reason === 'string' ? job.failure_reason : '原因未知';
-    return '失败作业 ' + String(job.name) + '，GitLab 记录为 ' + reason + '。' +
-      (typeof trace.data === 'string' && trace.data.trim() ? '已取得脱敏日志，具体根因仍需核查。' : '未取得日志，根因未知。');
+    return redactOutbound('失败作业 ' + String(job.name) + '，GitLab 记录为 ' + reason + '。' +
+      (trace?.data.trim() ? '已取得脱敏日志，具体根因仍需核查。' : '未取得日志，根因未知。'), [readToken], true);
   }
 
   async function onPushEvent(event: PushEvent) {
     const project = event.project.id;
-    const spec = config.currentProjects().find(p => p.appProjectId === project &&
-      p.promotion?.autoMerge && event.ref === 'refs/heads/' + p.promotion.sourceBranch);
+    const candidatesForPush = config.currentProjects().filter(p => p.promotion?.autoMerge &&
+      Number(p.repositories[p.promotion.repository]?.projectId) === project && event.ref === 'refs/heads/' + p.promotion.sourceBranch);
+    if (candidatesForPush.length > 1) return 'unverified';
+    const [spec] = candidatesForPush;
     if (!executor || !spec?.promotion || event.after === '0'.repeat(40)) return;
     const { sourceBranch, targetBranch, requireGreenPipeline = true, requiredJobs = [] } = spec.promotion;
     const sha = commit.parse(event.after);
@@ -68,14 +102,14 @@ export function automation(config: {
     const room: Partition = { channel: 'gitlab', permissionDomain: config.permissionDomain, projectId: project,
       topic: 'push/' + sha, speakerId: String(config.botId), audience: 'restricted', threadScope: 'timeline', internal: false };
     if (requireGreenPipeline || requiredJobs.length) {
-      const pipeline = (await reader.pages(root + '/pipelines?sha=' + sha + '&ref=' + encodeURIComponent(sourceBranch), () => true))[0];
+      const pipeline = (await reader.pages(root + '/pipelines?sha=' + sha + '&ref=' + encodeURIComponent(sourceBranch), true))[0];
       if (!pipeline || ['created', 'running', 'pending', 'preparing', 'waiting_for_resource', 'scheduled'].includes(String(pipeline.status))) {
         if (!relay) return 'pending';
         const now = Date.now();
         const c = await relay.ensureCase({ originChannel: 'policy', permissionDomain: room.permissionDomain,
           originProjectId: String(project), originTopic: room.topic, speakerId: room.speakerId, audience: room.audience,
           threadScope: room.threadScope, internal: false, sessionId: digest([project, sha]) });
-        await relay.registerWatch(c.caseId, { kind: 'gitlab_pipeline', projectId: project, targetId: sourceBranch,
+        await relay.registerWatch(c.caseId, { kind: 'adapter', adapterId: 'gitlab.pipeline', binding: 'gitlab', projectId: project, targetId: sourceBranch,
           targetSha: sha, watchId: digest([project, sourceBranch, sha]), createdAt: new Date(now).toISOString(),
           timeoutAt: new Date(now + 3600000).toISOString(), metadata: { push: event } });
         return 'pending';
@@ -85,8 +119,8 @@ export function automation(config: {
       if (!jobs.length || jobs.some(j => j.allow_failure !== true && j.status !== 'success') ||
           requiredJobs.some(name => !jobs.some(j => j.name === name && j.status === 'success'))) return 'red';
     }
-    async function run(suffix: string, mrIid?: number) {
-      const operation = spec!.id + '.app.' + suffix;
+    const { openOperation = spec.id + '.repo.gitlab.open-mr', mergeOperation = spec.id + '.repo.gitlab.merge-mr' } = spec.promotion;
+    async function run(operation: string, mrIid?: number) {
       let c, grantId;
       try {
         c = await executor!.prepare(room, operation, { expectedSourceSha: sha, ...(mrIid && { mrIid }) });
@@ -97,14 +131,31 @@ export function automation(config: {
     }
     let candidates = await mrs();
     if (!candidates.length) {
-      const opened = await run('open_mr');
+      const opened = await run(openOperation);
       if (opened !== 'confirmed') return opened;
       candidates = await mrs();
     }
-    const [mr] = candidates;
+    let [mr] = candidates;
+    if (candidates.length === 1 && mr) {
+      const checking = ['unchecked', 'preparing', 'checking'];
+      for (let attempt = 0; attempt < 15; attempt++) {
+        if (!checking.includes(String(mr.merge_status ?? '')) && !checking.includes(String(mr.detailed_merge_status ?? ''))) break;
+        await delay(500);
+        mr = await reader.json(root + '/merge_requests/' + pid.parse(mr.iid));
+      }
+    }
     if (candidates.length !== 1 || mr.source_branch !== sourceBranch || mr.target_branch !== targetBranch ||
-        mr.state !== 'opened' || mr.sha !== sha || mr.draft || mr.has_conflicts === true) return 'conflict';
-    return run('promote', pid.parse(mr.iid));
+        mr.state !== 'opened' || mr.sha !== sha || mr.draft || mr.has_conflicts !== false) return 'conflict';
+    const iid = pid.parse(mr.iid);
+    const paths = spec.promotion.allowedPaths;
+    if (paths) {
+      const changes = await reader.json(root + '/merge_requests/' + iid + '/changes');
+      const files = z.array(z.object({ old_path: z.string(), new_path: z.string() })).nonempty().safeParse(changes.changes);
+      if (changes.overflow !== false || changes.sha !== sha || !files.success ||
+          files.data.some(f => [f.old_path, f.new_path].some(path => !isValidRepoPath(path) || !allowsPath(paths, path))))
+        return 'unverified';
+    }
+    return run(mergeOperation, iid);
   }
   return { onPushEvent, onPipelineEvent, checkLiveWatch };
 }

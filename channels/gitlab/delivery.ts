@@ -6,17 +6,18 @@ import { assemble, internalNote, NotSent, parseShortCodeReply, signedReply, veri
   type GitLabClient, type Note, type Topic } from '../../gitlab/src/index.ts';
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { visible } from '../../executor/connectors/types.ts';
-import type { ApprovalLocation, Authority, PreparedChange, Result } from '../../executor/change.ts';
+import type { ApprovalSourceVerifier, ApprovalLocation, Authority, PreparedChange, Result } from '../../executor/change.ts';
 import type { ExecutorService } from '../../executor/service.ts';
 import { digest } from '../../executor/seal.ts';
 import type { Partition } from '../colleague.ts';
-import { trackBranch } from './relay.ts';
+import { trackBranch, type RelayOptions } from './relay.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
 import { decide, reconcile } from '../executor.ts';
 
 export const restrictedProgress = '另有仅限授权成员可见的进展未在此展开。';
 interface Settings {
   relay?: RelayStore;
+  currentProjects?: RelayOptions['currentProjects'];
   allowedProjectIds?: (projectId: number) => boolean;
   client: GitLabClient; projectId: number; botId: number; signingKey: string; permissionDomain: string;
 }
@@ -41,8 +42,9 @@ function destination(c: PreparedChange, s: Settings, location?: ApprovalLocation
     if (restricted(c)) throw Error('MISSING_APPROVAL_LOCATION');
     return { projectId: Number(c.owner.projectId), topic, internal: c.owner.internal };
   }
-  if (!restricted(c) || location.projectId !== s.projectId || location.topic.kind !== 'issue') throw Error('WRONG_TOPIC');
-  return { ...location, internal: false };
+  if (!restricted(c) || Number(location.projectId) !== s.projectId || location.topic.kind !== 'issue') throw Error('WRONG_TOPIC');
+  const approvalTopic: Topic = { kind: location.topic.kind, iid: z.int().positive().parse(Number(location.topic.iid)) };
+  return { projectId: s.projectId, topic: approvalTopic, internal: false };
 }
 
 async function checkLocation(c: PreparedChange, s: Settings, location?: ApprovalLocation) {
@@ -88,6 +90,13 @@ export function gitlabAuthority(settings: Settings): Authority {
         parseShortCodeReply(note.body) !== c.id) throw Error('UNVERIFIED_DECISION');
     return 'gitlab:' + speaker;
   };
+}
+
+export function gitlabApprovalVerifier(settings: Settings): ApprovalSourceVerifier {
+  const verify = gitlabAuthority(settings);
+  return { async verify({ change, thread, source, mode, challengeDigest }) {
+    return { challengeDigest, approved: true, approverId: await verify(change, thread, source, mode) };
+  } };
 }
 
 export function deliveries(s: Settings & { receiptDir: string; cardKey: string }, executor: ExecutorService) {
@@ -207,7 +216,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     const result = vote ? await decide(executor, id, raw, waiting => update(c, check, waiting), vote.grantId)
       : await reconcile(executor, id);
     await update(c, check, result);
-    if (result.execution === 'confirmed') await trackBranch(s.relay, executor, c);
+    if (result.execution === 'confirmed') await trackBranch(s.relay, executor, c, undefined, s.currentProjects);
   }
   return { preview, reply };
 }

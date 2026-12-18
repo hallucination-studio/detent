@@ -1,0 +1,13 @@
+id: jumpserver.job-status
+version: 1
+binding: jumpserver
+resourceType: jms_env
+effect: read
+carrier: http
+module: adapter.mjs
+input: { taskId: identifier }
+reads:
+  - id: detail
+    operation: task_detail
+    path: /api/v1/ops/job-execution/task-detail/{input.taskId}/
+interpret: { hook: interpretJobStatus }

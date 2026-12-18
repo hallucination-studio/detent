@@ -6,8 +6,13 @@ import {
 
 export interface CaseWatch {
   readonly watchId: string;
-  readonly kind: 'gitlab_pipeline' | 'gitlab_mr' | 'jumpserver_job' | 'timer';
-  readonly projectId?: number;
+  readonly kind: 'adapter' | 'timer';
+  readonly adapterId?: string;
+  readonly binding?: string;
+  readonly resourceKey?: string;
+  readonly projectId?: string | number;
+  readonly input?: Record<string, unknown>;
+  readonly expected?: Record<string, unknown>;
   readonly targetId: string;
   readonly targetSha?: string;
   readonly createdAt: string;
@@ -179,10 +184,14 @@ export class RelayStore {
     return (await this.client.query("SELECT * FROM cases WHERE status='WATCHING'")).map(readCase);
   }
 
-  async findCasesByWatch(kind: CaseWatch['kind'], targetId: string, projectId?: number, sha?: string) {
-    return (await this.watchingCases()).filter(c => c.watches.some(w => w.kind === kind &&
-      (w.targetId === targetId || !!sha && w.targetSha === sha) &&
-      (projectId === undefined || w.projectId === projectId)));
+  async findCasesByWatch(filter: {
+    kind?: CaseWatch['kind']; adapterId?: string; binding?: string; targetId?: string; projectId?: string | number; sha?: string;
+  }) {
+    const { kind, adapterId, binding, projectId, targetId, sha } = filter;
+    return (await this.watchingCases()).filter(c => c.watches.some(w =>
+      (kind === undefined || w.kind === kind) && (adapterId === undefined || w.adapterId === adapterId) &&
+      (binding === undefined || w.binding === binding) && (projectId === undefined || w.projectId === projectId) &&
+      (targetId === undefined && sha === undefined || w.targetId === targetId || !!sha && w.targetSha === sha)));
   }
 
   registerWatch(caseId: string, watch: CaseWatch) {

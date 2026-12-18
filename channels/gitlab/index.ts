@@ -78,6 +78,7 @@ export function webhook(options: Options) {
     } else {
       const item = issue ? await client.getIssue(projectId, topic.iid) : await client.getMergeRequest(projectId, topic.iid);
       if (item.author?.id !== user.id || item.iid !== topic.iid || !item.title) throw Error('WRONG_AUTHOR');
+      if (!issue && /(?:^|\n)detent-effect: [a-f0-9]{64}\ndetent-request: [a-f0-9]{64}(?:\ndetent-fence: \d+)?\s*$/.test(item.description ?? '')) return;
       input = [item.title, item.description].filter(Boolean).join('\n\n');
     }
     const room: Partition = { channel: 'gitlab', permissionDomain, projectId, topic: topic.kind + '/' + topic.iid,
@@ -176,18 +177,20 @@ export function webhook(options: Options) {
         const c = await executor.change(id);
         const { policy } = (await executor.available(room)).find(r => r.policy.operation === c.operation) ?? {};
         const a = policy?.action;
-        const state = c.payload as Record<string, unknown>;
-        const repairable = repair && !repaired && a?.kind === 'gitlab_ops' && a.op === 'append_commit_cas' &&
-          repair.project.id === a.projectId && state.sourceSha === repair.object_attributes.sha &&
+        const payload = c.payload as Record<string, unknown>;
+        const state = (payload.payload ?? payload.candidate ?? payload) as Record<string, unknown>;
+        const append = a?.kind === 'adapter' && a.adapterId === 'gitlab.append-commit';
+        const repairable = repair && !repaired && append &&
+          repair.project.id === Number(a.resourceSlots.projectId) && state.sourceSha === repair.object_attributes.sha &&
           state.sourceBranch === repair.object_attributes.ref && (!repair.merge_request || state.mrIid === repair.merge_request.iid);
-        if (policy?.delegatedAutoApprove && (repairable || a?.kind === 'jumpserver_v4') && !await executor.voted(id)) {
+        if (policy?.delegatedAutoApprove && (repairable || a?.kind === 'adapter' && !append) && !await executor.voted(id)) {
           await check();
           const grantId = await Promise.resolve(executor.authorizeByPolicy(id, policy.operation)).catch(() => undefined);
           if (grantId) {
             const result = await executor.commit(id, grantId);
             if (repairable) {
               repaired = true;
-              if (result.execution === 'confirmed') await trackBranch(options.relay, executor, c, sourceNoteId);
+              if (result.execution === 'confirmed') await trackBranch(options.relay, executor, c, sourceNoteId, options.currentProjects);
             }
             status = result.execution === 'confirmed' ? 'done' : 'blocked';
             output = status === 'done' ? '执行端已确认策略授权的变更，业务结果仍需复查。' :

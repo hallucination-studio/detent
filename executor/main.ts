@@ -1,19 +1,12 @@
 import { localAuthority } from '../channels/cli/index.ts';
-import { gitlabSettings, projectRouting, setting } from '../channels/config.ts';
-import { localExecutionHost } from '../channels/executor.ts';
-import { gitlabAuthority } from '../channels/gitlab/delivery.ts';
-import { GitLabClient } from '../gitlab/src/index.ts';
+import { setting } from '../channels/config.ts';
+import { localExecutionHost, channelAuthority } from '../channels/executor.ts';
 import { createExecutorServer } from './service.ts';
-
-function gitlabVerifier() {
-  const { settings, ...connection } = gitlabSettings();
-  return gitlabAuthority({ ...settings, ...projectRouting(settings.projectId), client: new GitLabClient({ ...connection, collabToken: '' }) });
-}
 
 async function main() {
   const env = process.env;
   const token = setting('DETENT_EXECUTOR_TOKEN');
-  const verify = env.DETENT_AUTHORITY_MODE === 'cli' ? localAuthority : gitlabVerifier();
+  const verify = env.DETENT_AUTHORITY_MODE === 'cli' ? localAuthority : await channelAuthority();
   const local = localExecutionHost(verify);
   if (!local) throw Error('NO_TARGETS');
   const server = await createExecutorServer(local.executor, token, Number(env.DETENT_EXECUTOR_PORT ?? 3002),

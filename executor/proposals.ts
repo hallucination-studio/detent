@@ -19,10 +19,8 @@ function tools(executor: ExecutorService, room: Partition, reference: (id: strin
   return {
     operations: allowed.map(({ policy: { operation, target, action } }) => ({ operation, target, kind: action.kind,
       input: action.kind === 'git' ? { base: action.base, paths: action.paths, fields: ['base', 'files', 'deleteFiles', 'branchName'], allowedBranchPrefixes: action.allowedBranchPrefixes }
-        : action.kind === 'jumpserver_v4' ? { channel: action.channel, mode: action.mode,
-          fields: action.fields, ...(action.ref && { ref: action.ref }) }
-        : action.kind === 'gitlab_ops' ? { op: action.op, allowedPaths: action.allowedPaths, allowedBranchPrefixes: action.allowedBranchPrefixes }
-        : action.kind === 'http_probe' ? { fields: ['version'] }
+        : action.kind === 'adapter' ? { binding: action.binding, carrier: action.carrier, effect: action.effect,
+          resourceType: action.resourceType, fields: action.inputSchema }
         : action.kind === 'deploy' ? action.condition ? {} : { fields: ['weight'], artifactPrefix: action.artifact.slice(0, 12) }
         : action.kind === 'db' ? { keys: action.keys, values: action.values } : action.fields })),
     async read(kind: 'db' | 'deploy', operation: string, limits: Limits) {

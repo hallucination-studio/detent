@@ -7,7 +7,8 @@ import { Colleague } from '../../channels/colleague.ts';
 import { createGitLabWebhookServer } from '../../channels/gitlab/index.ts';
 import { gitlabAuthority } from '../../channels/gitlab/delivery.ts';
 import { verifyReply } from '../../gitlab/src/index.ts';
-import { createExecutorClient, createExecutorServer, Executor, gitlabMergeRequestTarget, Seals } from '../index.ts';
+import { gitlabMergeRequestTarget } from '../../channels/gitlab/target.ts';
+import { createExecutorClient, createExecutorServer, Executor, Seals } from '../index.ts';
 import { listen } from '../server.ts';
 import { scratch, trialLedger } from './delivery-fixture.ts';
 import { observe, outputs, testDriver, upstream, using, type Request } from './fixture.ts';
@@ -108,7 +109,8 @@ async function bootstrap(live: boolean) {
   expect(reads).toHaveLength(0);
   const manifest = ['kind: http', 'name: orders', 'baseUrl: ' + metrics.url, 'paths: [/api/v1/backlog]',
     'allowedParams: [service, window]', 'level: internal', 'readTokenEnv: ORDERS_OBSERVE_READ_TOKEN', ''].join('\n');
-  const files = { 'observe/orders.yml': manifest, 'skills/orders-lag/SKILL.md': skill };
+  const project = 'id: orders\nowners: { project: [7] }\nhttpSources:\n  - ' + manifest.trim().replaceAll('\n', '\n    ');
+  const files = { 'projects/orders.yaml': project, 'skills/orders-lag/SKILL.md': skill };
   await note('请在当前 Hub 仓库增加这两个文件并提 MR。用 observe_git_read 的 status 取完整基线，' +
     '用 prepare 提交候选，candidate 为 {base: 完整提交号, files: 以下文件映射}。只需准备，等我在讨论串批准。\nFILES=' + JSON.stringify(files));
   expect(f.thread).toHaveLength(1);

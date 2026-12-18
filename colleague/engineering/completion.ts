@@ -28,7 +28,7 @@ export class Review {
           this.failed.add(command);
       } else if ((this.failed.delete(command) || verification) && !this.failed.size) this.dirty = false;
     }
-    if (name.startsWith('mcp__observe__')) {
+    if (name.startsWith('mcp__observe__') || name === 'prepare_workspace') {
       const fact = this.field.record(raw, '');
       if (!fact) return;
       if (fact.status === 'conflicting_evidence') this.gaps.set(fact.key, '证据矛盾，需并列来源核对采样口径');

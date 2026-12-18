@@ -56,6 +56,9 @@ export type AttemptState = 'RESERVED' | 'PREPARED' | 'MAY_HAVE_APPLIED' | Outcom
 export interface Attempt extends Preparation {
   totalCount: number;
   state: AttemptState;
+  dispatchedAt?: string;
+  verifiedOutput?: Record<string, unknown>;
+  outputDigest?: string;
   appliedCount: number;
 }
 export interface Settlement {
@@ -65,9 +68,11 @@ export interface Settlement {
   totalCount: number;
   evidenceDigest: string;
   evidenceSummary: string;
+  verifiedOutput?: Record<string, unknown>;
+  outputDigest?: string;
 }
 export type Signed<T> = T & { signature: string };
-export type Receipt = Signed<Settlement & {
+export type Receipt = Signed<Omit<Settlement, 'verifiedOutput'> & {
   seq: number;
   grantId: string;
   resourceScope: string;

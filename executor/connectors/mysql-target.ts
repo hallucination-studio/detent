@@ -19,10 +19,9 @@ export interface Mutation {
 
 function matches(p: Policy, r: Dispatch, live: Baseline) {
   if (p.resourceScope !== r.resourceScope || p.target !== r.target || p.operation !== r.operation) return false;
-  if (p.action.kind === 'http_probe' || p.action.kind === 'gitlab_ops' || p.action.kind === 'jumpserver_v4') return false;
+  if (p.action.kind === 'adapter') return false;
   const data = r.payload as Record<string, unknown>;
   const input = {
-    jumpserver: () => data.parameters,
     git: () => ({ base: data.base, files: data.files }),
     db: () => Object.fromEntries((r.payload as { key: string; value: string }[]).map(v => [v.key, v.value])),
     http: () => data.body,

@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { createModelProxy, createObserve, openLab } from '../index.ts';
+import { adapterManifest, resolveConnection, createModelProxy, createObserve, openLab } from '../index.ts';
 import { listen } from '../server.ts';
 import { bash, identity, observe, outputs, upstream, using, testDriver } from './fixture.ts';
 import { repository } from './hub-fixture.ts';
@@ -67,10 +67,10 @@ it('rechecks MCP resources, revoked rights, session rate and visibility even aft
 
 it('runs native shell, workflow PTC, independent child and SQLite search without inherited host credentials', async () => {
   const sentinel = crypto.randomUUID();
-  for (const key of ['DEEPSEEK_API_KEY', 'GITLAB_READ_TOKEN', 'JUMPSERVER_READ_TOKEN', 'MYSQL_PASSWORD',
+  for (const key of ['DEEPSEEK_API_KEY', 'GITLAB_READ_TOKEN', 'DETENT_CONNECTIONS', 'MYSQL_PASSWORD',
     'DETENT_LEDGER_KEY', 'DETENT_CARD_KEY', 'DETENT_CHANGE_KEY', 'DETENT_TARGET_WRITE_KEY'])
     vi.stubEnv(key, sentinel);
-  const command = 'node -e "console.log(Object.keys(process.env).filter(k=>/DEEPSEEK_API_KEY|GITLAB|JUMPSERVER|MYSQL|DETENT_.*KEY/.test(k)).length===0?12345:99999)"';
+  const command = 'node -e "console.log(Object.keys(process.env).filter(k=>/DEEPSEEK_API_KEY|GITLAB|DETENT_CONNECTIONS|MYSQL|DETENT_.*KEY/.test(k)).length===0?12345:99999)"';
   try {
     const mock = await upstream(req => {
       const seen = outputs(req);
@@ -154,16 +154,20 @@ it('denies raw loopback authority even with a valid Lab bearer and a prepared ca
   expect(authority).not.toHaveBeenCalled();
 });
 
-it('distinguishes missing JumpServer credentials from a visible configured source', async () => {
-  for (const jumpserver of [undefined, { level: 'public' as const }, { level: 'public' as const, readToken: 'token' },
-    { level: 'public' as const, baseUrl: 'http://localhost', readToken: ' ' }]) {
-    const gateway = using(await createObserve({ jumpserver }, async () => true));
-    expect(gateway.capabilities('internal').jumpserver).toBe(false);
-  }
-  const gateway = using(await createObserve({ jumpserver: {
-    level: 'internal', baseUrl: 'http://localhost', readToken: 'token' } }, async () => true));
-  expect(gateway.capabilities('public').jumpserver).toBe(false);
-  expect(gateway.capabilities('internal').jumpserver).toBe(true);
+it('separates visible adapters from missing and restricted connections', async () => {
+  const empty = using(await createObserve({}, async () => true));
+  expect(empty.capabilities('restricted').adapters).toEqual([]);
+  const connection = resolveConnection({ carrier: 'http', binding: 'nodes', level: 'internal', origin: 'https://nodes.example',
+    read: { kind: 'bearer', tokenEnv: 'READ' }, operations: [{ id: 'list', resourceType: 'node', pathTemplate: '/list',
+      method: 'GET', effect: 'read' }] }, { READ: 'sensitive' });
+  const manifest = adapterManifest.parse({ version: 1, carrier: 'http', id: 'list', resourceType: 'node', binding: 'nodes',
+    effect: 'read', reads: [{ id: 'all', operation: 'list', path: '/list' }] });
+  const gateway = using(await createObserve({ connections: new Map([['nodes', connection]]), adapters: [
+    { key: 'cluster', adapterId: 'list', manifest, resourceSlots: { node: 'private-id' }, level: 'public' },
+  ] }, async () => true));
+  expect(gateway.capabilities('public').adapters).toEqual([]);
+  expect(gateway.capabilities('internal').adapters).toMatchObject([{ adapterId: 'list', resourceKey: 'cluster' }]);
+  expect(JSON.stringify(gateway.capabilities('internal'))).not.toMatch(/sensitive|private-id/);
 });
 
 it('pins visible aliases in read-only inputs and keeps MCP usable after a scrubbed bash command', async () => {
@@ -203,7 +207,7 @@ it('pins visible aliases in read-only inputs and keeps MCP usable after a scrubb
   expect(model.failures).toEqual([]);
   const [shell, cap, visible, denied, fallback] = outputs(model.requests.at(-1)!);
   expect(shell).toContain('12345');
-  expect(JSON.parse(cap).data).toMatchObject({ repos: ['app', 'hub'], git: true, jumpserver: false });
+  expect(JSON.parse(cap).data).toMatchObject({ repos: ['app', 'hub'], git: true, adapters: [] });
   expect(JSON.parse(visible)).toMatchObject({ status: 'ok', data: 'pinned-app' });
   expect(JSON.parse(denied)).toMatchObject({ status: 'unauthorized' });
   expect(JSON.parse(fallback).data).toContain('Hub repository');
@@ -222,4 +226,46 @@ it('uses only a sole visible repo by default and redacts even hidden repo tokens
       params: { name: 'observe_git_read', arguments: { operation: 'file', path: 'sample.txt' } } }),
   })).json();
   expect(JSON.parse(result.result.content[0].text)).toMatchObject({ status: 'ok', data: 'sample [redacted]' });
+});
+
+it('resolves reads and watches only within one visible binding and isolates sample history by room', async () => {
+  const secret = crypto.randomUUID();
+  let timestamp = Date.now();
+  const fetchSample = vi.fn(async () => Response.json({ timestamp, note: secret }));
+  const connection = resolveConnection({ carrier: 'http', binding: 'fleet', origin: 'https://fleet.example',
+    secrets: { proof: 'SECRET' }, operations: [{ id: 'inspect', resourceType: 'node', pathTemplate: '/{resource.id}',
+      method: 'GET', effect: 'read' }] }, { SECRET: secret }, { fetch: fetchSample });
+  const manifest = adapterManifest.parse({ version: 1, carrier: 'http', id: 'inspect', resourceType: 'node', binding: 'fleet',
+    effect: 'read', reads: [{ id: 'node', operation: 'inspect', path: '/{resource.id}' }] });
+  const adapter = { adapterId: 'inspect', manifest, callerProjects: ['42'] };
+  const registerWatch = vi.fn(async () => ({ status: 'ok' as const, connector: 'observe' as const, summary: 'pending',
+    coverage: 'read', observedAt: new Date().toISOString(), truncated: false, source: 'watch' }));
+  const server = using(await createObserve({ connections: new Map([['fleet', connection]]), adapters: [
+    { ...adapter, key: 'one', resourceSlots: { id: 1 }, level: 'internal' },
+    { ...adapter, key: 'two', resourceSlots: { id: 2 }, level: 'restricted' },
+  ] }, async () => true, undefined, { registerWatch }));
+  function room(sessionId: string, audience: 'internal' | 'restricted' = 'internal') {
+    const { token } = server.issue({ sessionId, audience, permissionDomain: 'ops', speakerId: '7', expiresAt: Date.now() + 30000 });
+    return async (args = {}, name = 'observe_resource') => {
+      const result = await (await fetch(server.url + '/mcp', { method: 'POST', headers: { authorization: 'Bearer ' + token,
+        accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { adapterId: 'inspect', ...args } } }) })).json();
+      return JSON.parse(result.result.content[0].text);
+    };
+  }
+  const first = room('a'), wide = room('b', 'restricted');
+  expect((await wide()).status).toBe('unauthorized');
+  expect((await first({ resourceKey: 'two' })).status).toBe('unauthorized');
+  expect(fetchSample).not.toHaveBeenCalled();
+  expect(await first()).toMatchObject({ connector: 'adapter', status: 'ok', data: { note: '[redacted]' } });
+  timestamp -= 500;
+  expect((await first()).status).toBe('conflicting_evidence');
+  expect((await room('c')()).status).toBe('ok');
+  expect((await wide({ resourceKey: 'two' })).status).toBe('ok');
+  const watch = { kind: 'adapter', targetId: 'task' };
+  for (const patch of [{ binding: 'other' }, { resourceKey: 'two' }, { projectId: 99 }, { targetId: secret }])
+    expect((await first({ ...watch, ...patch }, 'register_watch')).status).toBe('unauthorized');
+  expect(registerWatch).not.toHaveBeenCalled();
+  expect((await first(watch, 'register_watch')).status).toBe('ok');
+  expect(registerWatch).toHaveBeenCalledExactlyOnceWith({ ...watch, adapterId: 'inspect', resourceKey: 'one', binding: 'fleet' });
 });

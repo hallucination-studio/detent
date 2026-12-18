@@ -1,0 +1,38 @@
+id: gitlab.init-empty-repo
+version: 1
+binding: gitlab
+resourceType: project
+effect: write
+carrier: http
+module: adapter.mjs
+input:
+  files: { type: file-map, maxItems: 128 }
+  commitMessage: { type: string, default: 'detent init-empty-repo', maxLength: 512 }
+  defaultBranch: { type: git-ref, required: false }
+output: { branch: git-ref, commitSha: git-commit }
+reads:
+  - id: project
+    operation: project
+    path: /projects/{resource.projectId}
+plan: { hook: planCommit }
+render:
+  operation: create_commit
+  method: POST
+  path: /projects/{resource.projectId}/repository/commits
+  json:
+    branch: { $state: branch }
+    start_sha: { $state: sourceSha }
+    actions: { $state: actions }
+    commit_message:
+      $concat:
+        - { $input: commitMessage }
+        - "\n\ndetent-effect: "
+        - { $meta: effectId }
+        - "\ndetent-request: "
+        - { $meta: requestDigest }
+reconcile:
+  reads:
+    - id: head
+      operation: branch
+      path: /projects/{resource.projectId}/repository/branches/{param.branch}
+  hook: reconcileCommit

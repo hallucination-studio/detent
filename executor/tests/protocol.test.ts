@@ -311,7 +311,7 @@ it('constrains every connector to its registered capability and rejects script, 
   const live = initial();
   const run = (action: Policy['action'], input: object) => plan({ ...base, action }, input, live);
   const fields = { n: { min: 1, max: 2 } };
-  const host = { kind: 'jumpserver' as const, action: 'rotate', asset: 'a', fields };
+  const host = { kind: 'http' as const, method: 'PATCH' as const, url: 'https://example.org/a', quota: 1, fields };
   const http = { kind: 'http' as const, method: 'POST' as const, url: 'https://example.org/x', quota: 2, fields };
   for (const cfg of [host, http]) {
     expect(run(cfg, { n: 1 }).units).toBe(1);

@@ -1,5 +1,19 @@
 import { readFileSync } from 'node:fs';
+import { parse } from 'yaml';
+import { z } from 'zod';
+import { connectionEnvelope, resolveConnection, type ResolvedConnection } from '../executor/exchange/envelope.ts';
 import { classification, loadHubRepository, syncRepoMirror, type HubProjectSpec, type LabConfig } from '../executor/index.ts';
+
+export function loadConnections(env: NodeJS.ProcessEnv = process.env) {
+  const data = env.DETENT_CONNECTIONS ? JSON.parse(env.DETENT_CONNECTIONS) : env.DETENT_CONNECTIONS_FILE
+    ? parse(readFileSync(env.DETENT_CONNECTIONS_FILE, 'utf8'), { maxAliasCount: 0 }) : [];
+  const connections = new Map<string, ResolvedConnection>();
+  for (const raw of z.array(connectionEnvelope).parse(data)) {
+    if (connections.has(raw.binding)) throw Error('DUPLICATE_CONNECTION');
+    connections.set(raw.binding, resolveConnection(raw, env));
+  }
+  return connections;
+}
 
 export function settingAny(...names: string[]) {
   for (const name of names) {
@@ -43,22 +57,7 @@ export function configuration(repo?: string): LabConfig {
     sources: {
       git: repo ? { repo, level, ref: env.DETENT_GIT_REF || undefined,
         ...(env.DETENT_GIT_REMOTE && { remoteUrl: env.DETENT_GIT_REMOTE, readToken: env.GITLAB_READ_TOKEN }) } : undefined,
-      gitlab: env.GITLAB_OBSERVE_PROJECTS && env.GITLAB_READ_TOKEN ? {
-        baseUrl: settingAny('GITLAB_BASE_URL', 'GITLAB_URL'), readToken: env.GITLAB_READ_TOKEN,
-        allowedProjects: env.GITLAB_OBSERVE_PROJECTS.split(',').map(item => item.trim()).filter(Boolean), level,
-      } : undefined,
-      jumpserver: { baseUrl: env.JUMPSERVER_BASE_URL, readToken: env.JUMPSERVER_READ_TOKEN,
-        readonlyAccount: env.JUMPSERVER_READONLY_ACCOUNT, level,
-        ...(env.JUMPSERVER_API_VERSION === 'v4' && {
-          apiVersion: 'v4', orgId: env.JUMPSERVER_ORG_ID, accessKeyId: env.JUMPSERVER_ACCESS_KEY_ID,
-          accessKeySecret: env.JUMPSERVER_ACCESS_KEY_SECRET, allowPrefixes: env.JUMPSERVER_READ_PREFIXES?.split(','),
-          shellTransport: env.JUMPSERVER_SHELL_TRANSPORT === 'adhoc' ? 'adhoc' :
-            env.JUMPSERVER_SHELL_TRANSPORT === 'koko' ? 'koko' : 'auto',
-          kokoHost: env.JUMPSERVER_KOKO_HOST, kokoPort: Number(env.JUMPSERVER_KOKO_PORT || 2222),
-          kokoHostKey: env.JUMPSERVER_KOKO_HOST_KEY,
-        }),
-        allowedAssets: env.JUMPSERVER_ASSETS?.split(','), blockedAssets: env.JUMPSERVER_BLOCKED_ASSETS?.split(','),
-        commands: env.JUMPSERVER_READ_OPERATIONS?.split(',') },
+      connections: loadConnections(env),
       http: env.MONITORING_BASE_URL && env.MONITORING_PATHS ? [{
         name: 'monitoring', baseUrl: env.MONITORING_BASE_URL, readToken: env.MONITORING_READ_TOKEN, level,
         paths: env.MONITORING_PATHS.split(','), maxStalenessSeconds: Number(env.MONITORING_MAX_AGE_SECONDS ?? 120),
@@ -86,6 +85,6 @@ export function projectRouting(hubProjectId: number) {
     return projects;
   }
   const allowedProjectIds = (id: number) => id === hubProjectId || extra.has(id) || currentProjects().some(p =>
-    [p.appProjectId, p.helmProjectId, p.ansibleProjectId].includes(id));
+    Object.values(p.repositories).some(r => Number(r.projectId) === id));
   return { currentProjects, allowedProjectIds };
 }

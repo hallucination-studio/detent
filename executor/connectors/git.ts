@@ -2,19 +2,19 @@ import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync, realpathSync, readdirSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
-import { isPermittedServiceOrigin } from '../../gitlab/src/index.ts';
-import { bounded, observation, type Limits } from './types.ts';
+import { isPermittedServiceOrigin, bounded, observation, type Limits } from './types.ts';
 import { z } from 'zod';
 import { digest } from '../seal.ts';
 import type { Baseline, Plan } from './target.ts';
 
 export function git(cwd: string, args: string[], timeout = 15000, maxBuffer = 1024 * 1024,
-  protocol = 'file', token?: string) {
+  protocol = 'file', token?: string, authHeader?: string) {
   return execFileSync('git', ['--no-optional-locks', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null',
     '-c', 'core.fsmonitor=false', ...args], { cwd, timeout, maxBuffer, encoding: 'utf8', stdio: 'pipe',
     env: { PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin', GIT_CONFIG_NOSYSTEM: '1',
       GIT_CONFIG_GLOBAL: '/dev/null', GIT_TERMINAL_PROMPT: '0', GIT_ALLOW_PROTOCOL: protocol,
-      ...(token && { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader', GIT_CONFIG_VALUE_0: 'PRIVATE-TOKEN: ' + token }) } });
+      ...(token && { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader',
+        GIT_CONFIG_VALUE_0: authHeader ?? 'Authorization: Basic ' + Buffer.from('oauth2:' + token).toString('base64') }) } });
 }
 
 export function resolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number) {
@@ -24,14 +24,14 @@ export function resolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number
 }
 
 export function syncRepoMirror(repo: string, options: {
-  remoteUrl?: string; ref?: string; readToken?: string; timeoutMs?: number;
+  remoteUrl?: string; ref?: string; readToken?: string; authHeader?: string; timeoutMs?: number;
 } = {}) {
-  const { ref = 'HEAD', remoteUrl, readToken, timeoutMs } = options;
+  const { ref = 'HEAD', remoteUrl, readToken, authHeader, timeoutMs } = options;
   if (!remoteUrl) return resolveRepoRevision(repo, ref, timeoutMs);
   const url = URL.parse(remoteUrl);
   if (!url || url.username || url.password || url.search || url.hash ||
       !(url.protocol === 'file:' && !url.host || isPermittedServiceOrigin(remoteUrl)) ||
-      /[\r\n\0]/.test(readToken ?? '') || !/^[\w][\w./-]*$/.test(ref)) throw Error('INVALID_MIRROR');
+      /[\r\n\0]/.test((readToken ?? '') + (authHeader ?? '')) || !/^[\w][\w./-]*$/.test(ref)) throw Error('INVALID_MIRROR');
   const dest = ref === 'HEAD' || ref.startsWith('refs/') ? ref : 'refs/heads/' + ref;
   const tmp = 'refs/detent-fetch/' + randomUUID();
   try {
@@ -40,7 +40,7 @@ export function syncRepoMirror(repo: string, options: {
     if (dest !== 'HEAD') git(repo, ['check-ref-format', dest], timeoutMs);
     git(repo, ['-c', 'http.followRedirects=false', '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false',
       'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', url.href, ref + ':' + tmp],
-    timeoutMs, undefined, url.protocol.slice(0, -1), url.protocol === 'file:' ? undefined : readToken);
+    timeoutMs, undefined, url.protocol.slice(0, -1), url.protocol === 'file:' ? undefined : readToken, authHeader);
     const sha = resolveRepoRevision(repo, tmp, timeoutMs);
     git(repo, ['update-ref', dest, sha], timeoutMs);
     git(repo, ['update-ref', '-d', tmp, sha], timeoutMs);

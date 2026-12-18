@@ -10,15 +10,44 @@
 
 JumpServer 只读入口在获准资产上获取有界观测。DSH 现场决定看什么。先分清集群可用性与消费进度，核对样本时间、分区副本和消费积压趋势。若跳板机未配置，换看已授权监控，明确哪些节点没核实。若只有一张过期绿图，结论仍是未知。整个回答不需要 `check_kafka`。
 
-| `connectors/` | 不可替代的能力 |
-| --- | --- |
-| `jumpserver` | 通用资产观测与独立授权执行，读写身份隔离，可用于任意技术栈 |
-| `git` | 读代码，按指定基线推分支、提 PR 或 MR |
-| `db` | 有界只读查询，按冻结行集和版本做 CAS 修补 |
-| `http` | 监控与日志观测，按目的地、内容和配额控制出站 |
-| `deploy` | 指针切换、灰度比例和固定回滚锚点 |
+用 `observe_capabilities` 发现可见资源，再以 `observe_resource({resourceKey, adapterId, input})` 请求一个已登记的读取。不同项目的同名适配器必须消歧。`observe_git_read` 读取固定修订，`observe_http` 只访问登记的只读路径。来源缺失、响应截断、样本停滞或冲突时都要说明覆盖缺口。
 
-新增产品先用现有能力解决。只有出现新的物理权限或原子性要求才扩连接器。模型提供候选数据，连接器不接收任意带权脚本。
+## 通用适配器与组合步骤
+
+[核心架构](CORE.md)规定 Commit、Authorize、Run、Exchange、Wake 五种原语及 `http`、`ssh`、`git`、`pinned-cli` 四类载体的边界。现有清单的 `pipeline` 只组合 HTTP 和 SSH。产品协议与 SOP 见[双栈预设](../examples/hub-presets/README.md)，静态守卫禁止在执行内核新增厂商分支。
+
+### L1 ConnectionEnvelope
+
+在专用清算库应用 `003_step_outputs.sql`。宿主用 `DETENT_CONNECTIONS_FILE` 读取 YAML 或 JSON 数组，或用优先级更高的 `DETENT_CONNECTIONS` 提供 JSON 数组。每个 binding 唯一。`resolveConnection` 按环境变量名解析独立的读写身份。地址、方法、资源类型、路径模板、查询名、签名配方、注入位置、凭据消费者和 SSH 命令由宿主限定。新项目可共用一个连接，项目只能选择获准的资源和操作。
+
+注册和发送都检查 `samePathTemplate`。普通参数可从输入、先前读取或任务结果中取得，按单个路径段编码。字面路径与 `{resource.*}` 必须逐字一致。候选不得覆盖资源槽。跨连接读和固定归档的 `resourceOverride` 只能映射到已有可信槽。凭据仅在出站时注入，短期凭据由指定的下一载体一次性消费。
+
+受保护的清单由 `parseAdapterManifest` 读取。以下示例从宿主指定的连接获取一个已登记资源的样本。
+
+```yaml
+id: inspect
+version: 1
+binding: metrics
+carrier: http
+effect: read
+resourceType: service
+level: internal
+reads:
+  - id: current
+    operation: sample
+    path: "/services/{resource.id}/status"
+freshness:
+  sampleTimePath: /timestamp
+  maxStalenessSeconds: 120
+```
+
+宿主的 `operations` 中须为 `sample` 登记相同的资源类型、路径模板、`GET` 与 `read`。资源标识取自可信配置的 `resourceSlots.id`。调用者的参数和模块返回值都不能覆盖它。可选的 `.mjs` 函数在限时、空环境的 Node 子进程内处理冻结的 JSON。此处的权限限制与实验室物理隔离分别验收。临时凭据只在载体之间通过一次性句柄传递。观察结果记录来源、样本时间、过期和裁剪情况。
+
+写入端用 `createAdapterTarget` 绑定受保护清单与连接。按目标协议配置版本条件、幂等头、任务编号提取和独立回查。宿主封存与围栏只能约束经过该宿主的请求，原生接口的原子条件仍需单独核实。接收请求后未能确认结果时，按已封存的请求和任务编号查证。业务恢复还需独立的带时间样本和显式核验。
+
+组合变更按零起始序号引用已确认的前序步骤。例如 `{"$fromStep":{"stepOrdinal":0,"outputPath":"/revision","type":"git-commit"}}` 读取核实过的版本，`{"$runtimeFact":{"stepOrdinal":1,"field":"dispatchedAt"}}` 读取账本进入可能已发送状态的时间。它不能证明目标已经收到了请求。模板与前序步骤的稳定标识共同决定本步的操作标识，同一计划可用于不同基线，首次解析时封存实际载荷与现场基线，回查时必须复用。回执只签署输出摘要，完整输出随确认状态原子写入尝试记录。
+
+`authorityFromVerifier` 通过 `ApprovalSourceVerifier` 让可信身份源对指定变化、讨论串和决定来源的摘要作出确认，并可核对身份保证级别与受众。`status` 始终只读。`advance` 对已授权记录执行对账，组合变更在前序已确认且授权仍有效时可继续执行尚未发送的步骤。
 
 ## prepare → authorize → commit & verify
 
@@ -65,7 +94,7 @@ type PreparedChange = Readonly<{
 
 ## 私人实验室的交付条件
 
-复用 [Seatbelt 与 Linux Rootless 驱动](../runtime/src/isolation/)。工作区、会话目录和临时目录独占可写，受信输入只读。提供 Git、Shell、文件工具和本地实验。宿主控制套接字、生产写凭据、账本与隐藏验收集均不可达。子代理、PTC 和动态 MCP 共享同一物理上限。
+复用 [Seatbelt、Linux Rootless 与无状态一次性 Worker 池驱动](../runtime/src/isolation/)。工作区、会话目录和临时目录独占可写，受信输入只读。容器平台模式下，无特权 Worker 主动向宿主 Broker 建立单条多路复用反向连接，单次会话激活或冷挂起检查点完成后 PID 1 立即退出由平台销毁重建，无需 `docker.sock`、嵌套沙箱或编排平台 API。提供 Git、Shell、文件工具和本地实验。宿主控制套接字、生产写凭据、账本与隐藏验收集均不可达。子代理、PTC 和动态 MCP 共享同一物理上限。
 
 默认拒绝任意外网，只放行受限观测入口与 Model Proxy。代理在实验室外注入 `DEEPSEEK_API_KEY`，固定上游、模型、请求类型、预算和有效期，拒绝任意转发。实验室只见短期会话凭据。Linux 使用断网命名空间和两个固定回环转接，macOS 用 Seatbelt 按端口放行。两者在 execve 前重建环境白名单。只读网关的部署契约见 [README](../README.md)。完成实机隔离验收前，不得把真实凭据交给启动环境。
 
@@ -94,7 +123,7 @@ type PreparedChange = Readonly<{
 
 | 能力 | 运营方登记内容和候选数据 |
 | --- | --- |
-| JumpServer | `asset` 和 `action` 绑定固定资产模板，`fields` 只接受枚举或有界整数。目标按结构化参数调用，不拼 Shell。 |
+| 适配器 | `resourceSlots` 固定资源，`input` 限制候选。任务编号只写一次，按登记的只读步骤查证。 |
 | Git | `base` 是目标分支，`paths` 为可写文件或以 `/`、`/**` 结尾的目录前缀。提交 `{base:完整提交号,files:路径到完整文件内容的映射}`。候选适配器从固定的 `start_sha` 创建新分支并发起 MR。默认前缀为 `detent/`。禁止跟随链接、触及保护分支、强推和合入。 |
 | DB | 登记 `keys` 和可选 `values`，候选为主键到新值的映射。目标返回 `{key,version,value}` 行数组。可使用 [registeredRows](../executor/connectors/db.ts) 连接具有字符串主键 id、数值 version、文本 value 的登记表。 |
 | HTTP | 固定 `url`、`method`、`quota` 和 `fields`。由登记目的地自身执行幂等和限额检查，其他地址、请求头和字段不可传入。 |
@@ -112,28 +141,18 @@ type PreparedChange = Readonly<{
 
 `reserveAndAcquireEpoch` 可在同一事务里写入首条 PREPARED 尝试。只有成功持久化 MAY_HAVE_APPLIED 的原调用方才能发送一次。过期且仍为 PREPARED 的尝试可在查证时中止。MAY_HAVE_APPLIED 或 PARTIAL 只按原效果标识只读对账。没有终局证据时保留占用。授权登记或卡片投递中断后禁止靠再次投票恢复执行，核查台账后重新预览。当前不提供跨进程自动恢复条件监视、密钥轮换或第三方目标的内置特权脚本。
 
-### Wave B1 原生连接器
+### 受保护的 hub 修订
 
-执行端从 `DETENT_TARGETS` 读取固定的 `origin`、`policy`、`readKey` 和 `writeKey`。后两项为宿主环境变量名。Hub 中的登记仍须落在宿主授权内。同一资源的所有写请求必须使用同一个可信宿主、持久目录和围栏。执行端先重算计划和版本，核实止血状态，再封存尝试。断线后仅凭只读证据结算。缺少独立业务探针时，写入成功仍显示交付受阻。
-
-- `git` 候选允许 128 个路径，每个文件最多 256 KiB。用 `null` 或 `deleteFiles` 删除已存在的文件。显式列出点文件或隐藏目录，例如 `.gitlab-ci.yml`、`.github/workflows/`。任何层级均禁止 `.git`。自选 `branchName` 必须匹配 `allowedBranchPrefixes`。
-- 设置 `GITLAB_OBSERVE_PROJECTS` 后，`observe_gitlab` 用只读身份按受众读取允许的项目编号或完整路径。作业日志保留脱敏后的尾部。合并门禁独立遍历每页 100 个作业，最多十页，缺页时停止。
-- `gitlab_ops` 通过 `op` 选定操作。建仓登记 `namespaceId`、`namespacePath` 和 `path`，其他操作登记 `projectId`。初始化用 `defaultBranch`，分支和标签用 `ref`，发版另登记 `tagName`，Webhook 用 `webhookUrl` 和宿主密钥，MR 用 `mrIid`。写入文件遵守 `allowedPaths`。修复默认禁止删除测试、删除 CI 或将 CI 设为允许失败或手动。对存量分支提交时复核分支头并附文件版本，回读核对父提交和双标记。GitLab 提交接口无法保证存量分支的整支原子比较更新。
-- `merge_mr` 与人工 Maintainer 共用目标分支。发送前核对两端 SHA、冲突和流水线，PUT 使用源 SHA。若目标在合并窗口前移，回执记录 `CONCURRENT_TARGET_ADVANCE` 和实际第一父提交。请复核合并结果，禁止重发。
-- `JUMPSERVER_API_VERSION=v4` 开启权限资产发现与只读探测。只读身份可用 Bearer 或 Access Key 签名。用 `JUMPSERVER_READ_OPERATIONS` 精确匹配命令，或用 `JUMPSERVER_READ_PREFIXES` 授予受限参数范围。KoKo 生产接入请配置 `JUMPSERVER_KOKO_HOST_KEY`，缺少固定公钥时无法认证 SSH 服务端。
-- `jumpserver_v4` 固定 `assetIds`、`account`、`fields` 和 `channel`。`job_center` 选 `template_job`、`playbook_job` 或 `command_job`。模板用 `jobTemplateId` 和外部键。仓库作业用 `projectId`、完整 `commitSha` 和 `playbookPath` 或 `command`。`shell` 选 `shell_command`，支持 `koko` 和 `adhoc`。命令中用 `{slot}` 引用枚举或有界整数。资产基线绑定登记范围，运行结果按任务和主机回读。只有部分主机成功时保留剩余额度，禁止整批重跑。
-- `http` 登记附加 `http` 对象后直连 REST。填写 `readPath`、`writePath`、`writeMethod`、可选的 `reconcilePath` 和 `idempotencyHeader`。写地址和方法须匹配已授权的 `action.url` 与 `action.method`。读取 JSON 按规范化摘要比对，存在强 ETag 时发送 `If-Match`。没有目标端条件更新时，读写之间仍有竞争窗口。202、回执丢失和含义不明的冲突保留未知。对账地址可包含 `{effectId}`，否则回执须返回匹配的 `effectId`。
-
-### Hub 受保护修订
-
-仅解析固定提交。保留 `observe/` 和 `targets/`。新增目录使用以下约定。
+[加载器](../executor/hub.ts)只读固定 Git 提交中的六个目录，不加载链接、内联凭据或超出 64 KiB 的文件。宿主的 `DETENT_TARGETS` 仍可登记独立静态目标。动态适配器通过 `synthesizeHubRegistrations` 与 L1 取交集，严格模式拒绝缺失连接。资源归属按绑定、类型和规范标识检查。跨项目共享需各方显式声明。
 
 | 路径 | 内容 |
 | --- | --- |
-| `projects/<id>.yml` | 业务和配置仓编号、项目和环境 Owners、晋级条件、JumpServer 资产与通道、探针。支持 YAML 和 JSON。 |
-| `skills/<name>/` | `SKILL.md` 和单层 `scripts/`。每个脚本最多 64 KiB，只读放入对应 Lab。 |
-| `capabilities/<system>/` | `http_source`、`http_target`、`jumpserver_target` 清单或 `jumpserver_template` 模板。写入口携带完整 `policy`，仅引用宿主 `*_READ_TOKEN`、`*_WRITE_TOKEN`，禁止内联密钥。 |
-| `capabilities/<system>/checks/*.mjs` | 默认导出校验函数。独立 Node 权限进程最多运行 200 毫秒，禁止网络、其他模块和动态代码。异常和非法结果均拒绝。 |
+| `projects/<id>.yaml` | 项目和环境 Owners、仓库、晋级策略、资源身份与允许的适配器。 |
+| `adapters/<system>/` | 清单和同目录纯函数模块。摘要覆盖两者，变更后须重新核准。 |
+| `policies/` | 审批规则和 `<scope>/checks/*.mjs`。检查以冻结输入独立运行，最多 200 毫秒，异常时拒绝。 |
+| `plans/<id>.yaml` | 有序的操作和候选模板。把 steps 交给 composite，计划文件本身不触发执行。 |
+| `audiences/<id>.yaml` | 受众、密级和投递目的地。通道仍需在发送前重新核实实际受众。 |
+| `skills/<name>/` | 带前置元数据的 SKILL.md 和单层 scripts/，仅向对应 Lab 只读提供。 |
 
 调用方须在采纳修订前，用可信的 GitLab 作者和审批记录调用 `verifyHubEvolution`。冷启动依赖宿主 `bootstrapOwners`。既有项目按上一版项目负责人或启动负责人核准，全局变更和新增项目按上一版根负责人或启动负责人核准。作者、Bot 和本次新添的负责人无法自行授予权限。加载仓库本身不代表批准。显式调用 `evaluateCapabilityCheck` 后，用 `tightenApprovalPolicy` 取审批资格交集和最高人数要求。检查代码不能安装宿主插件或发放执行授权。
 
@@ -141,12 +160,16 @@ type PreparedChange = Readonly<{
 
 对同一分区调用 `prepare('composite', { steps: [{ operation, candidate }, …], businessKey })`，按顺序冻结 2 至 6 个步骤。使用最严格的密级、最早的截止时间、审批人交集和最高人数要求。一个短码对应一份签名预览、一次预算预留和一份包含有序依赖的授权。每步验证资源键、围栏、版本和止血状态，发送前持久化可能生效标记。断线后按原编号查证，已确认步骤不重发，未知、部分完成、目标分支并发前移都会阻止后续写入。最后一步须独立验证业务状态。
 
-`authorizeVote` 在签名审批串中校验不同的人及原始 Note。最后一票才签发授权。原处密级不足时，在 hub 新建机密 Issue，重新验证受众后绑定审批串。原处只给受限提示。投票变化保留最初可批准的时间。执行端在准备、授权及发送前执行适用的能力检查。检查放在 `capabilities/<system>/…/checks/*.mjs`，系统名可为连接器名称、git、gitlab、jms、jumpserver、项目 id 或全局 global。检查只可收紧资格、抬高人数或拒绝。策略委托须显式启用且未被检查加严，仍须领取一次性授权。Lab 没有投票、授权或执行工具。
+`authorizeVote` 在签名审批串中校验不同的人及原始 Note。最后一票才签发授权。原处密级不足时，在 hub 新建机密 Issue，重新验证受众后绑定审批串。原处只给受限提示。投票变化保留最初可批准的时间。执行端在准备、授权及发送前执行适用的能力检查。检查放在 `policies/<scope>/checks/*.mjs`，作用域可为绑定、适配器、项目或全局 global。检查只可收紧资格、抬高人数或拒绝。策略委托须显式启用且未被检查加严，仍须领取一次性授权。Lab 没有投票、授权或执行工具。
 
 ### 已合入项目的动态入口
 
-`DETENT_GIT_REPO` 和 `GITLAB_WRITE_TOKEN` 同时配置时，从受保护的 hub 固定修订生成登记。执行端信任 GitLab 的合入保护，加载时不自行证明 MR 审核历史。仅允许业务仓和 hub 作为调用项目。应用与配置仓均可提出候选，晋级依据源与目标分支、允许路径、精确 SHA、必需作业和 MR 冲突状态。启用自动晋级后，可为已验证的源分支提出 MR。共享合并时 GitLab 的 PUT 只接受源 SHA，执行端在发送前重读两个头，合并后核对第一父提交。CI 自愈只允许 Bot 自有的失败 MR 分支，按 Case 限制为最多四次、相同失败两次和 45 分钟。
+`DETENT_GIT_REPO` 配合连接配置或 GitLab 写身份启用动态登记。通道读取受保护修订，合并保护与审核历史由可信入口核实。项目仓和配置仓按登记的调用范围工作。GitLab 通道可自动挂载 REST v4 连接，Webhook 的 `/token` 仅在发送时由宿主注入。作业日志取有界脱敏尾部。自愈提交检查源头、路径、门禁与文件版本，回读父提交和双标记。存量分支的提交接口没有整支原子比较更新。示例检查对无法安全判读的 CI 语法停止自动修复。
 
-环境更新默认使用 Job Center，巡检默认使用 shell。命令和 Playbook 从固定 GitLab 提交打包。配置 `commitSha` 或 `ref`，默认从 main 解析。需在组合变更中使用尚未合入的树时，非委托仓库作业可通过候选 `commitSha` 冻结已核准的 MR 源提交。模板作业应在 JumpServer 核对绑定资产与版本来源。配置 `probes.<env>` 的来源、路径和预期字段后，`<id>.probe.<env>` 通过已登记来源只读复查新鲜样本，可在候选传入 `version` 核对同名实际字段。
+受托晋级需在资源上明确开启，且校验两端提交、变更范围、冲突、流水线与必需作业。main 允许 Bot 和人工合入。合并接口只能锁定源 SHA，回读合并提交的第一父提交发现目标前移时，保留 `CONCURRENT_TARGET_ADVANCE` 回执并停止后续部署。
 
-`register_watch` 先查现场，已完成就返回结果，仍在等待时持久登记并在本轮结束后关闭 Lab。GitLab 流水线按项目、编号、ref 或锁定 SHA 唤醒。MR、JumpServer 作业和定时复查由通道轮询，补查错过的流水线终态。唤醒通过 control 库租约领取，重新验证原发言人、受众和讨论串，再在原时间线上签名回复。没有可验证证据时明确保留未知。
+默认更新用 JumpServer `job_center`，巡检走 `shell` 和 KoKo。固定提交归档中的生成文件默认跟随前缀，`generatedAtRoot` 可把入口留在根目录。瞬时任务有编号就封存，`saveTask.ifPresent` 允许尚未产生编号时由后续步骤封存。模板回执丢失时仅按效果标识查找唯一任务。主机别名无法逐一核对数量时保持未知，部分完成记录 `PARTIAL_HOSTS`，禁止整批重跑。
+
+Argo CD 预设既可固定合并 SHA 手动同步，也可只等待自动同步。核对 Application 的实际版本、同步状态、健康和采样时间。应用状态和业务恢复分别取证。两套计划都用 `$fromStep` 传递核实后的提交，用 `$runtimeFact` 限定样本时间，不跟随浮动分支。
+
+`register_watch` 支持 `kind: adapter` 和 `kind: timer`。前者携带资源、适配器、目标标识和输入，先查现场，仍在等待才持久登记。后者用于约定时间复查。唤醒通过 control 库租约领取，重新核实发言人、受众与讨论串。`receipt_status` 只读取执行与交付结果，不能补发写请求。

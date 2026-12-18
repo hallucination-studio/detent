@@ -1,0 +1,36 @@
+id: argocd.application-health
+version: 1
+binding: argocd
+resourceType: argocd_app
+effect: probe
+carrier: http
+freshness: { sampleTimePath: /status/reconciledAt, maxStalenessSeconds: 120 }
+input:
+  expectedRevision: git-commit
+  notBefore: { type: string, required: false }
+reads:
+  - id: app
+    operation: application
+    path: /api/v1/applications/{resource.appName}
+interpret:
+  extract:
+    phase: /status/operationState/phase
+    syncStatus: /status/sync/status
+    syncedRevision: /status/sync/revision
+    healthStatus: /status/health/status
+    reconciledAt: /status/reconciledAt
+verify:
+  $all:
+    - $eq: [{ $observed: syncStatus }, Synced]
+    - $eq: [{ $observed: syncedRevision }, { $input: expectedRevision }]
+    - $eq: [{ $observed: healthStatus }, Healthy]
+    - $any:
+        - $not: { $exists: { $input: notBefore } }
+        - $gte: [{ $timestamp: { $observed: reconciledAt } }, { $timestamp: { $input: notBefore } }]
+healthy:
+  extract:
+    phase: /status/operationState/phase
+    syncStatus: /status/sync/status
+    syncedRevision: /status/sync/revision
+    healthStatus: /status/health/status
+    reconciledAt: /status/reconciledAt

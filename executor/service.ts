@@ -7,7 +7,7 @@ import type { Executor } from './execution.ts';
 import { equal, jsonBody, listen } from './server.ts';
 
 type Method = 'prepare' | 'change' | 'bind' | 'thread' | 'bound' | 'voted' | 'recordedStatus' |
-  'authorizeVote' | 'authorizeByPolicy' | 'votes' | 'authorize' | 'commit' | 'status' | 'reconcile';
+  'authorizeVote' | 'authorizeByPolicy' | 'votes' | 'authorize' | 'commit' | 'status' | 'reconcile' | 'advance';
 type Maybe<T> = T | Promise<T>;
 type Available = (Pick<Registration, 'policy'> | Registration)[];
 export type ExecutorService = {
@@ -19,7 +19,7 @@ export type ExecutorService = {
 
 const label = z.string().min(1).max(1024);
 const owner = z.strictObject({
-  channel: z.enum(['gitlab', 'cli']), permissionDomain: label, projectId: z.union([z.int().positive(), label]),
+  channel: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/), permissionDomain: label, projectId: z.union([z.int().positive(), label]),
   topic: label, threadScope: label, speakerId: label, audience: classification, internal: z.boolean(),
 });
 const id = z.string().regex(/^D-[0-9A-F]{8}$/);
@@ -41,15 +41,15 @@ function invoke(executor: Executor, raw: unknown) {
     case 'bind': {
       const fixed = [id, owner, label, z.int().nonnegative()] as const;
       if (args.length === 4) return executor.bind(...z.tuple(fixed).parse(args));
-      const location = z.strictObject({ projectId: z.int().positive(), topic: z.strictObject({
-        kind: z.enum(['issue', 'mr']), iid: z.int().positive(),
+      const location = z.strictObject({ projectId: z.union([z.int().positive(), label]), topic: z.strictObject({
+        kind: label, iid: z.union([z.int().positive(), label]),
       }) });
       return executor.bind(...z.tuple([...fixed, location]).parse(args));
     }
     case 'authorizeVote': case 'authorizeByPolicy': case 'recordedStatus': case 'authorize': return executor[method](...decision.parse(args));
     case 'commit': return executor.commit(...z.tuple([id, hash]).parse(args));
     case 'reconcile': return executor.reconcile(...z.tuple([hash]).parse(args));
-    case 'votes': case 'change': case 'thread': case 'bound': case 'voted': case 'status':
+    case 'votes': case 'change': case 'thread': case 'bound': case 'voted': case 'status': case 'advance':
       return executor[method](...z.tuple([id]).parse(args));
     default: throw Error('UNKNOWN_METHOD');
   }
@@ -110,6 +110,7 @@ export function createExecutorClient(baseUrl: string, token: string): ExecutorSe
     authorize: (...args) => call('authorize', args),
     commit: (...args) => call('commit', args),
     status: (...args) => call('status', args),
+    advance: (...args) => call('advance', args),
     reconcile: (...args) => call('reconcile', args),
   };
 }

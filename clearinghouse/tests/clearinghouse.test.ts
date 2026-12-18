@@ -49,6 +49,28 @@ async function setup({ onTestFinished }: TestContext, isolated = false) {
   return { db, ledger, other, reserve, prepare, send, settle };
 }
 
+it('persists the dispatch instant and confirmed output atomically, signing only the digest', async ctx => {
+  const { ledger, other, reserve, prepare } = await setup(ctx);
+  const r = await reserve();
+  const attemptId = await prepare(r);
+  expect((await other.getAttempt(attemptId))?.dispatchedAt).toBeUndefined();
+  await ledger.markMayHaveApplied(attemptId, r.fencingEpoch, r);
+  const dispatchedAt = (await other.getAttempt(attemptId))!.dispatchedAt!;
+  expect(new Date(dispatchedAt).toISOString()).toBe(dispatchedAt);
+  const verifiedOutput = { value: 'x'.repeat(9000) }, outputDigest = 'b'.repeat(64);
+  const input = { attemptId, outcome: 'CONFIRMED' as const, appliedCount: 1, totalCount: 1,
+    evidenceDigest: 'proof', evidenceSummary: 'observed', verifiedOutput, outputDigest };
+  for (const invalid of [{ outputDigest: undefined }, { verifiedOutput: undefined }, { outputDigest: 'bad' },
+    { outcome: 'PROVEN_NO_EFFECT' as const, appliedCount: 0 }])
+    await expect(ledger.settleAttempt({ ...input, ...invalid })).rejects.toThrow('INVALID_SETTLEMENT');
+  expect((await other.getAttempt(attemptId))?.verifiedOutput).toBeUndefined();
+  const receipt = await ledger.settleAttempt(input, undefined, r);
+  expect(receipt.outputDigest).toBe(outputDigest);
+  expect(receipt).not.toHaveProperty('verifiedOutput');
+  expect(await other.latestReceipt(attemptId)).toEqual(receipt);
+  expect(await other.getAttempt(attemptId)).toMatchObject({ state: 'CONFIRMED', dispatchedAt, verifiedOutput, outputDigest });
+});
+
 it('uses seven InnoDB tables and requires an explicit signing key', async ctx => {
   const { db } = await setup(ctx);
   const tables = await db.client.query(`SELECT TABLE_NAME AS name, ENGINE AS engine FROM information_schema.tables

@@ -8,7 +8,7 @@ import { jsonBody, listen } from '../server.ts';
 import { scratch } from './delivery-fixture.ts';
 import { using } from './fixture.ts';
 
-export const policy: Policy = { action: { kind: 'git', base: 'main', paths: ['observe/', 'skills/'] },
+export const policy: Policy = { action: { kind: 'git', base: 'main', paths: ['projects/', 'adapters/', 'skills/'] },
   project: '1', operation: 'propose', target: 'hub', domain: 'ops', level: 'internal', resourceScope: 'hub',
   budgetKey: 'hub-review', ttlSeconds: 600, approvers: ['gitlab:7'], unknowns: '合入时间和实际观测覆盖' };
 

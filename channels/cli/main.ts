@@ -1,5 +1,6 @@
 import { parseArgs } from 'node:util';
 import { createInterface } from 'node:readline/promises';
+import { closeProcessWorkerBroker } from '../../runtime/src/index.ts';
 import { Colleague } from '../colleague.ts';
 import { configuration } from '../config.ts';
 import { cli, localAuthority } from './index.ts';
@@ -25,7 +26,7 @@ async function main() {
         }
       } finally { terminal.close(); }
     }
-  } finally { await Promise.all([brain.close(), trusted?.close()]); }
+  } finally { await Promise.all([brain.close(), closeProcessWorkerBroker(), trusted?.close()]); }
 }
 main().catch(() => {
   console.error('未能完成这轮对话。请检查本机隔离、模型入口和只读配置。');

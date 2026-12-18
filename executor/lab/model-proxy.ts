@@ -98,11 +98,20 @@ export async function createModelProxy(options: {
       : { 'x-api-key': options.apiKey, 'anthropic-version': '2023-06-01',
         ...(String(req.headers['anthropic-beta']).split(',').includes('mid-conversation-tool-changes-2026-07-01')
           ? { 'anthropic-beta': 'mid-conversation-tool-changes-2026-07-01' } : {}), 'content-type': 'application/json' };
+    const upstreamBody = compat && incoming && typeof incoming === 'object'
+      ? {
+        ...incoming as Record<string, unknown>,
+        stream_options: {
+          ...((incoming as { stream_options?: Record<string, unknown> }).stream_options ?? {}),
+          include_usage: true,
+        },
+      }
+      : incoming;
     const response = await fetch(upstream, {
       method: 'POST', redirect: 'error', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(120_000)]),
       headers,
       body: [raw, ...options.secrets ?? []].reduce((payload, secret) =>
-        secret ? payload.replaceAll(secret, '[redacted]') : payload, JSON.stringify(incoming)),
+        secret ? payload.replaceAll(secret, '[redacted]') : payload, JSON.stringify(upstreamBody)),
     });
     if (!response.ok || !response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
       await response.body?.cancel();
@@ -110,31 +119,34 @@ export async function createModelProxy(options: {
       return;
     }
     res.setHeader('content-type', 'text/event-stream');
-    let pending = '', used = -1, stopped = false;
-    for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
-      pending += chunk;
-      if (pending.length > 4_194_304) throw Error('FRAME_LIMIT');
-      let end;
-      while ((end = /\r?\n\r?\n/.exec(pending))) {
-        const frame = pending.slice(0, end.index + end[0].length);
-        pending = pending.slice(frame.length);
-        const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n');
-        if (data && data.trim() === '[DONE]') stopped = true;
-        else if (data) {
-          const event = JSON.parse(data);
-          if (event.type === 'error' || event.error || frame.includes(options.apiKey) ||
-              JSON.stringify(event).includes(options.apiKey)) throw Error('MODEL_ERROR');
-          if (event.type === 'message_delta' && Number.isSafeInteger(event.usage?.output_tokens))
-            used = Math.max(used, event.usage.output_tokens);
-          if (compat && Number.isSafeInteger(event.usage?.completion_tokens))
-            used = Math.max(used, event.usage.completion_tokens);
-          if (event.type === 'message_stop') stopped = true;
+    let pending = '', used = -1, stopped = false, failed = false;
+    try {
+      for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+        pending += chunk;
+        if (pending.length > 4_194_304) { failed = true; throw Error('FRAME_LIMIT'); }
+        let end;
+        while ((end = /\r?\n\r?\n/.exec(pending))) {
+          const frame = pending.slice(0, end.index + end[0].length);
+          pending = pending.slice(frame.length);
+          const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n');
+          if (data && data.trim() === '[DONE]') stopped = true;
+          else if (data) {
+            const event = JSON.parse(data);
+            if (event.type === 'error' || event.error || frame.includes(options.apiKey) ||
+                JSON.stringify(event).includes(options.apiKey)) { failed = true; throw Error('MODEL_ERROR'); }
+            if (event.type === 'message_delta' && Number.isSafeInteger(event.usage?.output_tokens))
+              used = Math.max(used, event.usage.output_tokens);
+            if (compat && Number.isSafeInteger(event.usage?.completion_tokens))
+              used = Math.max(used, event.usage.completion_tokens);
+            if (event.type === 'message_stop') stopped = true;
+          }
+          if (frame.includes(options.apiKey)) { failed = true; throw Error('MODEL_ERROR'); }
+          if (!res.write(frame)) await once(res, 'drain', { signal: abort.signal });
         }
-        if (frame.includes(options.apiKey)) throw Error('MODEL_ERROR');
-        if (!res.write(frame)) await once(res, 'drain', { signal: abort.signal });
       }
+    } finally {
+      if (!failed && stopped && used >= 0) grant.charged += used - requestedTokens;
     }
-    if (stopped && used >= 0) grant.charged += used - requestedTokens;
     res.end();
   });
   return { ...server, issue(input: z.input<typeof policy>) {

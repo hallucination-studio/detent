@@ -94,7 +94,7 @@ it('closes the pre-watch race, drops the Lab at turn end and resumes the same se
     return { sessionId: config.sessionId, close, expiresAt: Date.now() + 60000, clean: (v: string) => v,
       async run(input: string) {
         if (input === 'first' || input === 'second') {
-          const r = await config.watchTools!.registerWatch({ kind: 'gitlab_pipeline', targetId: 'other', targetSha: sha });
+          const r = await config.watchTools!.registerWatch({ kind: 'adapter', adapterId: 'gitlab.pipeline', binding: 'gitlab', targetId: 'other', targetSha: sha });
           return { finishReason: 'completed', finalResponse: r.summary };
         }
         return { finishReason: 'completed', finalResponse: 'resumed' };
@@ -142,7 +142,7 @@ it('coalesces matching pipeline watches without consuming a second turn or accep
   const ask = vi.fn(async () => 'ok');
   const handle = webhook({ ...settings, relay, brain: { ask } as unknown as Colleague });
   for (const [watchId, targetId, targetSha] of [['one', 'dev'], ['two', '12'], ['three', 'dev', 'b'.repeat(40)]]) {
-    watches.push({ watchId, targetId, targetSha, projectId: 2, kind: 'gitlab_pipeline',
+    watches.push({ watchId, targetId, targetSha, projectId: 2, kind: 'adapter', adapterId: 'gitlab.pipeline', binding: 'gitlab',
       createdAt: new Date().toISOString(), timeoutAt: new Date().toISOString() });
   }
   const failed = { ...pipeline, object_attributes: { ...pipeline.object_attributes, status: 'failed' } };
@@ -160,7 +160,7 @@ it('admits four repair turns, then seals the cause without starting a fifth Lab'
   const handle = webhook({ ...settings, relay, brain: { ask } as unknown as Colleague,
     onPipelineEvent: () => 'unit test failed at line 17' });
   for (let i = 1; i <= 5; i++) {
-    watches.push({ watchId: String(i), kind: 'gitlab_pipeline', projectId: 2, targetId: 'dev',
+    watches.push({ watchId: String(i), kind: 'adapter', adapterId: 'gitlab.pipeline', binding: 'gitlab', projectId: 2, targetId: 'dev',
       createdAt: new Date().toISOString(), timeoutAt: new Date().toISOString() });
     expect(await handle({ ...pipeline, object_attributes: { ...pipeline.object_attributes, status: 'failed', id: i } })).toBe(204);
   }
@@ -172,19 +172,22 @@ it('admits four repair turns, then seals the cause without starting a fifth Lab'
 
 it('accepts both webhook paths for hub and active projects, and never promotes a deletion, red job or conflict', async () => {
   const { settings } = gitlab();
-  let red = false, conflict = false;
+  let red = false, conflict = false, oldPath = 'private/a';
   const prepare = vi.fn(async () => ({ id: 'frozen' }));
   const authorizeByPolicy = vi.fn(async () => 'grant');
   const commit = vi.fn(async () => ({ execution: 'confirmed' }));
   const hooks = automation({ ...settings, baseUrl: 'https://git.example', readToken: randomUUID(),
     executor: { prepare, authorizeByPolicy, commit } as unknown as runtime.ExecutorService,
-    currentProjects: () => [{ id: 'svc', appProjectId: 2, owners: { project: ['4'] },
-      promotion: { sourceBranch: 'dev', targetBranch: 'main', autoMerge: true, requiredJobs: ['test'] } }],
+    currentProjects: () => [{ id: 'svc', repositories: { app: { projectId: 2, defaultBranch: 'main' } },
+      resources: {}, environments: {}, httpSources: [], owners: { project: ['4'] },
+      promotion: { repository: 'app', mergeOperation: 'svc.app.promote', sourceBranch: 'dev', targetBranch: 'main', autoMerge: true, requiredJobs: ['test'], allowedPaths: ['src/'] } }],
     send: async url => {
       const path = new URL(String(url)).pathname;
       if (path.endsWith('/dev')) return Response.json({ commit: { id: sha } });
       if (path.endsWith('/pipelines')) return Response.json([{ id: 12, sha, status: 'success', ref: 'dev' }]);
       if (path.endsWith('/jobs')) return Response.json([{ name: 'test', status: red ? 'failed' : 'success' }]);
+      if (path.endsWith('/changes')) return Response.json({ overflow: false, sha,
+        changes: [{ old_path: oldPath, new_path: 'src/new' }] });
       if (path.endsWith('/merge_requests')) return Response.json([{ iid: 5, sha, state: 'opened', source_branch: 'dev',
         target_branch: 'main', has_conflicts: conflict }]);
       throw Error('WRONG_PATH');
@@ -205,6 +208,9 @@ it('accepts both webhook paths for hub and active projects, and never promotes a
   expect(prepare).not.toHaveBeenCalled();
   conflict = false;
   expect(await post(push)).toBe(204);
+  expect(prepare).not.toHaveBeenCalled();
+  oldPath = 'src/old';
+  expect(await post(push)).toBe(204);
   expect(prepare).toHaveBeenCalledWith(expect.objectContaining({ projectId: 2 }), 'svc.app.promote',
     { mrIid: 5, expectedSourceSha: sha });
   expect(authorizeByPolicy).toHaveBeenCalledExactlyOnceWith('frozen', 'svc.app.promote');
@@ -220,8 +226,9 @@ it('waits for a pending promotion pipeline, rechecks the source and never opens 
   const ask = vi.fn();
   const hooks = automation({ ...settings, relay, baseUrl: 'https://git.example', readToken: randomUUID(),
     executor: { prepare, authorizeByPolicy: async () => 'grant', commit: async () => ({ execution: 'confirmed' }) } as unknown as runtime.ExecutorService,
-    currentProjects: () => [{ id: 'svc', appProjectId: 2, owners: { project: ['4'] },
-      promotion: { sourceBranch: 'dev', targetBranch: 'main', autoMerge: true } }],
+    currentProjects: () => [{ id: 'svc', repositories: { app: { projectId: 2, defaultBranch: 'main' } },
+      resources: {}, environments: {}, httpSources: [], owners: { project: ['4'] },
+      promotion: { repository: 'app', mergeOperation: 'svc.app.promote', sourceBranch: 'dev', targetBranch: 'main', autoMerge: true } }],
     send: async url => {
       const path = new URL(String(url)).pathname;
       if (path.endsWith('/dev')) return Response.json({ commit: { id: sha } });
@@ -249,8 +256,10 @@ it('keeps the complete approval, two votes and receipt in the confidential hub i
   const executor = new runtime.Executor(new runtime.Seals(scratch(), randomUUID()), ledger, { assertNotHeld: async () => 0 },
     [{ origin: 'api', policy: { target: 'private-node', level: 'confidential', operation: 'change', project: '2', domain: 'ops',
       resourceScope: 'scope', budgetKey: 'key', approvers: ['gitlab:7', 'gitlab:8'], minApprovers: 2, unknowns: 'effect',
-      ttlSeconds: 600, action: { kind: 'jumpserver', action: 'rotate', asset: 'private-node', fields: {} } },
-    endpoint: { read: async () => ({ contract: 'detent-cas-v1', version: sha, state: {}, stop: '暂停', stopVerified: true }),
+      ttlSeconds: 600, action: { kind: 'adapter', binding: 'nodes', carrier: 'http', effect: 'write',
+        adapterId: 'rotate', resourceType: 'node', resourceSlots: { node: 'private-node' }, adapterDigest: digest('rotate'),
+        inputSchema: {}, units: 1 } },
+    endpoint: { plan: async () => ({ payload: {}, units: 1, impact: 'Rotate private-node' }), read: async () => ({ contract: 'detent-cas-v1', version: sha, state: {}, stop: '暂停', stopVerified: true }),
       send: async r => { request = digest(r); }, lookup: async effectId => ({ effectId, requestDigest: request,
         result: 'applied', applied: 1 }), healthy: async () => true } }], gitlabAuthority(settings));
   const brain = { executor, async ask(p: Partition, _: string, __: unknown, ref: (id: string) => void) {
@@ -289,7 +298,7 @@ it('revokes the first Lab and recovers its native DSH history from disk across a
   const model = await upstream(() => {
     if (!first) return 'ok';
     first = false;
-    return { name: 'mcp__observe__register_watch', input: { kind: 'gitlab_pipeline', targetId: '12' } };
+    return { name: 'mcp__observe__register_watch', input: { kind: 'adapter', adapterId: 'gitlab.pipeline', binding: 'gitlab', targetId: '12' } };
   });
   const open = runtime.openLab;
   const labs: Awaited<ReturnType<typeof open>>[] = [];
@@ -313,4 +322,60 @@ it('revokes the first Lab and recovers its native DSH history from disk across a
   expect(labs[0].workspace).not.toEqual(labs[1].workspace);
   expect(JSON.stringify(model.requests.at(-1)?.messages)).toContain(marker);
   expect(model.failures).toEqual([]);
+});
+
+it('loads JSON and YAML grants without replacing a mounted connection or accepting duplicate bindings', async () => {
+  const { writeFileSync } = await import('node:fs');
+  const { join } = await import('node:path');
+  const { loadConnections } = await import('../config.ts');
+  const { ensureGitLabConnection } = await import('../gitlab/connections.ts');
+  const env = { GITLAB_BASE_URL: 'https://example.org/api/v4/', GITLAB_READ_TOKEN: randomUUID(),
+    GITLAB_WRITE_TOKEN: randomUUID(), GITLAB_WEBHOOK_TOKEN: randomUUID() };
+  const connections = ensureGitLabConnection(loadConnections({}), env);
+  const mounted = connections.get('gitlab')!;
+  expect(mounted.envelope).toMatchObject({ carrier: 'http', origin: 'https://example.org/api/v4' });
+  expect(mounted.allSecrets).toEqual([env.GITLAB_READ_TOKEN, env.GITLAB_WRITE_TOKEN, env.GITLAB_WEBHOOK_TOKEN]);
+  expect(mounted.secrets.webhookSecret).toBe(env.GITLAB_WEBHOOK_TOKEN);
+  expect(mounted.envelope.operations.map(op => op.id)).toEqual(expect.arrayContaining([
+    'project', 'hooks', 'merge_request', 'pipeline_jobs', 'job_trace', 'archive', 'merge_mr', 'update_hook',
+  ]));
+  const raw = JSON.stringify([mounted.envelope]);
+  expect(loadConnections({ DETENT_CONNECTIONS: raw, ...env }).get('gitlab')).toEqual(mounted);
+  expect(() => loadConnections({ DETENT_CONNECTIONS: JSON.stringify([mounted.envelope, mounted.envelope]) }))
+    .toThrow('DUPLICATE_CONNECTION');
+  const file = join(scratch(), 'connections.yaml');
+  writeFileSync(file, '- binding: gitlab\n  carrier: http\n  origin: https://other.example\n  operations:\n' +
+    '    - { id: status, resourceType: project, method: GET, effect: read, pathTemplate: /status }\n');
+  const configured = loadConnections({ DETENT_CONNECTIONS_FILE: file });
+  expect(ensureGitLabConnection(configured, env).get('gitlab')?.envelope).toMatchObject({ origin: 'https://other.example' });
+});
+
+it('checks bound adapters before polling, isolates timer wakes and reads only the matching pipeline or MR', async () => {
+  const evaluateAdapterWatch = vi.fn(async () => ({ terminal: true, summary: 'done' }));
+  const readToken = randomUUID();
+  const send = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+    expect(init?.redirect).toBe('error');
+    expect(new Headers(init?.headers).get('PRIVATE-TOKEN')).toBe(readToken);
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/merge_requests/12')) return Response.json({ sha, state: 'merged' });
+    if (path.endsWith('/pipelines/12')) return Response.json(pipeline.object_attributes);
+    if (path.endsWith('/jobs')) return Response.json([{ id: 15, name: readToken, status: 'failed', failure_reason: 'exit' }]);
+    if (path.endsWith('/jobs/15/trace')) return new Response(readToken + '\nend');
+    throw Error('UNEXPECTED_READ');
+  });
+  const hooks = automation({ baseUrl: 'https://example.org', botId: 1, permissionDomain: 'ops', currentProjects: () => [],
+    readToken, evaluateAdapterWatch, send });
+  const watch = { kind: 'adapter', watchId: 'a', adapterId: 'gitlab.pipeline', projectId: 2, targetId: '12', targetSha: sha,
+    createdAt: new Date(0).toISOString(), timeoutAt: new Date(1).toISOString() } as const;
+  expect((await hooks.checkLiveWatch({ ...watch, kind: 'timer' })).terminal).toBe(true);
+  expect(await hooks.checkLiveWatch({ ...watch, resourceKey: 'one' })).toEqual({ terminal: true, summary: 'done' });
+  expect(evaluateAdapterWatch).toHaveBeenCalledOnce();
+  expect(send).not.toHaveBeenCalled();
+  expect((await hooks.checkLiveWatch({ ...watch, targetSha: 'c'.repeat(40) })).terminal).toBe(false);
+  expect(await hooks.checkLiveWatch(watch)).toMatchObject({ terminal: true, data: pipeline });
+  expect((await hooks.checkLiveWatch({ ...watch, adapterId: 'gitlab.mr' })).terminal).toBe(true);
+  const cause = await hooks.onPipelineEvent({ ...pipeline, object_attributes: { ...pipeline.object_attributes, status: 'failed' } });
+  expect(cause).toContain('exit');
+  expect(cause).not.toContain(readToken);
+  expect(send).toHaveBeenCalledTimes(5);
 });

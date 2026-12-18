@@ -133,7 +133,7 @@ export function apply(ctx: Context) {
     render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] };
   ctx.tools.register(defineTool({
     name: 'experience_record', environment: 'independent', output,
-    description: '记录本轮实测经验。id 用小写字母开头的短横线名称。列出适用前提、优先核查项和至少一个不适用的反例。',
+    description: '记录本轮实测经验。id 用小写字母开头的短横线名称；所有字符串须为不含换行的单行（≤240 字），discriminatingChecks 限 1-4 条，counterexamples 限 1-12 条。',
     parameters: { id: required, title: required, pattern: required, scope: required,
       discriminatingChecks: list, counterexamples: list },
     async execute(args, exec) { return save(exec.agent, evidence => notes.record(args, evidence)); },

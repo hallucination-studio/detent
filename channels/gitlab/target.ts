@@ -2,10 +2,10 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { isPermittedServiceOrigin } from '../../gitlab/src/index.ts';
 import type { ShrinkOnlyKillSwitch } from '../../effects/src/kill-switch.ts';
-import { digest, exclusive, Seals } from '../seal.ts';
-import { gitPlan } from './git.ts';
-import { policy, type Policy } from './registry.ts';
-import { evidence, permits, type Baseline, type Dispatch, type Evidence, type Target } from './target.ts';
+import { digest, exclusive, Seals } from '../../executor/seal.ts';
+import { gitPlan } from '../../executor/connectors/git.ts';
+import { policy, type Policy } from '../../executor/connectors/registry.ts';
+import { evidence, permits, type Baseline, type Dispatch, type Evidence, type Target } from '../../executor/connectors/target.ts';
 
 interface Options {
   baseUrl: string; projectId: number; readToken: string; writeToken: string; policy: Policy;
@@ -183,7 +183,8 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     }
     if (!head) await apiCall('/repository/commits', { branch: createBranch, start_sha: r.expectedVersion,
       commit_message: title + suffix, actions });
-    const existing = await list('source_branch=' + encodeURIComponent(createBranch) + '&target_branch=' + encodeURIComponent(base));
+    const existing = (await list('source_branch=' + encodeURIComponent(createBranch) + '&target_branch=' + encodeURIComponent(base)))
+      .filter(mr => mr.state === 'opened' || trailers(mr.description ?? '')?.effectId === effectId);
     if (existing.length) {
       if (!existing.some(mr => belongs(mr) && mr.source_branch === createBranch &&
           trailers(mr.description ?? '')?.requestDigest === requestDigest &&

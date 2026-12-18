@@ -54,6 +54,9 @@ function attempt(row: Row): Attempt {
     targetDigest: decodeUtf8(row.target_digest), state: decodeUtf8(row.state) as Attempt['state'],
     totalCount: safeNumber(row.total_count), appliedCount: safeNumber(row.applied_count),
     stepOrdinal: safeNumber(row.step_ordinal),
+    ...(row.dispatched_at != null && { dispatchedAt: fromMysqlUtcDatetime(row.dispatched_at) }),
+    ...(row.output_json != null && { verifiedOutput: JSON.parse(decodeUtf8(row.output_json)) }),
+    ...(row.output_digest != null && { outputDigest: decodeUtf8(row.output_digest) }),
     ...(row.business_key === null ? {} : { businessKey: decodeUtf8(row.business_key) }),
     ...(row.intent_digest === null ? {} : { intentDigest: decodeUtf8(row.intent_digest) }),
     ...(row.resource_keys_json === null ? {} : { resourceKeys: JSON.parse(decodeUtf8(row.resource_keys_json)) }),
@@ -220,6 +223,7 @@ async function lockAttemptFast(tx: MysqlExecutor, attemptId: string, binding?: A
       g.grant_id, g.issue_ref, g.resource_scope AS g_scope, g.change_digest, g.authorized_targets_digest,
       g.granted_budget, g.expires_at, g.approver_id, g.authorization, g.single_use, g.revoked,
       g.policy_epoch, g.approval_note_ref, g.steps_json,
+      a.dispatched_at, a.output_json, a.output_digest,
       a.step_ordinal, a.business_key, a.intent_digest, a.resource_keys_json,
       a.attempt_id, a.reservation_id, a.resource_scope,
       a.fencing_epoch, a.effect_id, a.target_digest, a.state, a.total_count, a.applied_count
@@ -550,7 +554,7 @@ export class EffectClearinghouse {
       activeGrant(grant);
       if (grant.policyEpoch !== undefined)
         requireValid(grant.policyEpoch === (await policyState(tx)).policyEpoch, 'STALE_POLICY_EPOCH');
-      await tx.execute("UPDATE effect_attempts SET state='MAY_HAVE_APPLIED' WHERE attempt_id=?", [id(attemptId)]);
+      await tx.execute("UPDATE effect_attempts SET state='MAY_HAVE_APPLIED', dispatched_at=UTC_TIMESTAMP(3) WHERE attempt_id=?", [id(attemptId)]);
     });
   }
 
@@ -608,6 +612,13 @@ export class EffectClearinghouse {
   async settleAttempt(input: Settlement, exception?: Pick<ExceptionInput, 'kind' | 'reasonCode' | 'detail'>,
     binding?: AttemptBinding): Promise<Receipt> {
     const s = { ...input };
+    const output = s.verifiedOutput;
+    requireValid(output === undefined && s.outputDigest === undefined ||
+      s.outcome === 'CONFIRMED' && output !== null && typeof output === 'object' && !Array.isArray(output) &&
+      [Object.prototype, null].includes(Object.getPrototypeOf(output)) && typeof output.toJSON !== 'function' &&
+      typeof s.outputDigest === 'string' && /^[a-f0-9]{64}$/.test(s.outputDigest), 'INVALID_SETTLEMENT');
+    const outputBlob = output ? encodeJsonBlob(output, 16384) : null;
+    const outputDigestBuf = s.outputDigest ? digest(s.outputDigest) : null;
     const report = exception && { kind: exception.kind, reasonCode: exception.reasonCode, detail: exception.detail };
     return this.#write(async tx => {
       const { a, grant, head: lockedHead } = await lockAttemptFast(tx, s.attemptId, binding, true);
@@ -626,8 +637,9 @@ export class EffectClearinghouse {
       const charge = (outcome === 'CLOSED_WITH_REMAINDER' ? total : n) - a.appliedCount;
       await tx.execute(`UPDATE budget_reservations r JOIN effect_attempts a ON a.reservation_id=r.reservation_id
         SET r.consumed=r.consumed+CAST(? AS UNSIGNED), r.released=r.released+CAST(? AS UNSIGNED),
-          a.state=?, a.applied_count=? WHERE a.attempt_id=?`,
-      [String(charge), String(release), outcome, n, id(a.attemptId)]);
+          a.state=?, a.applied_count=?, a.output_json=COALESCE(?, a.output_json),
+          a.output_digest=COALESCE(?, a.output_digest) WHERE a.attempt_id=?`,
+      [String(charge), String(release), outcome, n, outputBlob, outputDigestBuf, id(a.attemptId)]);
       const head = lockedHead ?? await this.#auditHead(tx, true);
       const seq = head.receiptCount + 1;
       requireValid(units(seq), 'AUDIT_SEQUENCE_OVERFLOW');
@@ -636,6 +648,7 @@ export class EffectClearinghouse {
         effectId: a.effectId, targetDigest: a.targetDigest, reservationId: a.reservationId,
         fencingEpoch: a.fencingEpoch, changeDigest: grant.changeDigest,
         authorizedTargetsDigest: grant.authorizedTargetsDigest, outcome, appliedCount: n,
+        ...(s.outputDigest && { outputDigest: s.outputDigest }),
         totalCount: total, evidenceDigest: s.evidenceDigest, evidenceSummary: s.evidenceSummary,
       });
       const body = encodeJsonBlob(receipt, 8192);

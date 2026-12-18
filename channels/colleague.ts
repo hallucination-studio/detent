@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { CaseWatch, RelayStore } from '../executor/relay/store.ts';
-import { observation, visible } from '../executor/connectors/types.ts';
+import { observation } from '../executor/connectors/types.ts';
 import type { RunResult } from '@deepseek-ai/dsh-sdk-client';
 import { openLab, syncRepoMirror, type LabConfig } from '../executor/index.ts';
 import type { Classification } from '../gitlab/src/index.ts';
@@ -8,7 +8,7 @@ import { proposals } from '../executor/proposals.ts';
 import type { ExecutorService } from '../executor/service.ts';
 
 export interface Partition {
-  channel: 'cli' | 'gitlab';
+  channel: string;
   permissionDomain: string;
   projectId: number | string;
   topic: string;
@@ -74,15 +74,11 @@ export class Colleague {
           if (relay && record) {
             if (config.memoryDir) config.sessionId = record.sessionId;
             config.watchTools = { registerWatch: async ({ timeoutSeconds = 3600, ...args }) => {
-              const projectId = args.projectId ?? Number(p.projectId);
-              const source = config.sources?.gitlab;
-              if (args.kind.startsWith('gitlab_') && (!Number.isSafeInteger(projectId) || projectId < 1 ||
-                  projectId !== Number(p.projectId) && (!source?.allowedProjects?.map(String).includes(String(projectId)) ||
-                    !visible(source.level, p.audience)))) throw Error('OUT_OF_SCOPE');
-              if (args.kind === 'jumpserver_job' && (!config.sources?.jumpserver ||
-                  !visible(config.sources.jumpserver.level, p.audience))) throw Error('OUT_OF_SCOPE');
-              const watch: CaseWatch = { ...args, ...(args.kind.startsWith('gitlab_') && { projectId }),
-                metadata: { sourceNoteId: this.rooms.get(key)?.sourceNoteId }, watchId: randomUUID(), createdAt: new Date().toISOString(),
+              if (args.kind === 'adapter' && (!args.adapterId?.trim() ||
+                  args.projectId !== undefined && String(args.projectId) !== String(p.projectId) && !args.resourceKey))
+                throw Error('OUT_OF_SCOPE');
+              const watch: CaseWatch = { ...args, projectId: args.projectId ?? p.projectId,
+                metadata: { audience: p.audience, callerProject: p.projectId, sessionId: record.sessionId, sourceNoteId: this.rooms.get(key)?.sourceNoteId }, watchId: randomUUID(), createdAt: new Date().toISOString(),
                 timeoutAt: new Date(Date.now() + timeoutSeconds * 1000).toISOString() };
               const live = await this.checkLiveWatch?.(watch);
               if (live?.terminal) return observation('observe', 'watch', 'ok', '目标已处于终态，无需挂起等待',

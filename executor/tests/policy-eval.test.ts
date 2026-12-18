@@ -34,7 +34,8 @@ it('only intersects eligibility, counts distinct identities, retains the stronge
   expect(tightenApprovalPolicy(base, [{ verdict: 'refuse' }])).toEqual({ allowed: false, reason: 'POLICY_CHECK_REFUSED' });
 });
 
-const project = (id: string, ...owners: string[]): HubProjectSpec => ({ id, appProjectId: 3, owners: { project: owners } });
+const project = (id: string, ...owners: string[]): HubProjectSpec => ({ id, repositories: { app: { projectId: 3,
+  defaultBranch: 'main' } }, owners: { project: owners }, environments: {}, resources: {}, httpSources: [] });
 it('uses only bootstrap, prior project and prior root authorities, excluding bot and author', () => {
   const before = project('one', 'old', 'author', 'bot'), after = project('one', 'new');
   const base = { authorId: 'author', botId: 'bot', bootstrapOwners: ['boot'], nextHub: { hubProjects: [after] } };
@@ -54,31 +55,29 @@ it('uses only bootstrap, prior project and prior root authorities, excluding bot
 
 it('loads pinned projects, SOP scripts, capability checks, templates and environment-bound HTTP reads', async () => {
   const repo = repository();
-  const spec = { ...project('one', 'p'), jumpserver: { defaultUpdateChannel: 'shell',
-    environments: { test: { assets: ['a'], updateChannel: 'job_center', account: 'ops' } } } };
+  const spec = { ...project('one', 'p'), httpSources: [{ name: 'metrics', baseUrl: 'https://metrics.example',
+    paths: ['/data'], readTokenEnv: 'MON_READ_TOKEN', level: 'confidential', maxStalenessSeconds: 120 }] };
   const sha = repo.commit({
     'projects/one.yaml': JSON.stringify(spec),
     'skills/check/SKILL.md': '---\nname: check\ndescription: Verify changes\n---\nRead the result.',
     'skills/check/scripts/check.sh': 'echo ok',
-    'capabilities/git/checks/freeze.mjs': "export default () => ({verdict:'pass'})",
-    'capabilities/monitor/read.yml': JSON.stringify({ name: 'metrics', kind: 'http_source', baseUrl: 'https://metrics.example',
-      paths: ['/data'], readTokenEnv: 'MON_READ_TOKEN', level: 'confidential' }),
-    'capabilities/ops/templates/check.json': JSON.stringify({ kind: 'jumpserver_template', name: 'job',
-      action: { kind: 'jumpserver_v4', mode: 'shell_command', channel: 'shell', command: 'hostname', account: 'ops', assetIds: ['a'] } }),
+    'policies/git/checks/freeze.mjs': "export default () => ({verdict:'pass'})",
+    'adapters/ops/templates/check.json': JSON.stringify({ version: 1, resourceType: 'node', binding: 'ops',
+      id: 'inspect', carrier: 'http', effect: 'read', reads: [{ id: 'job', operation: 'inspect', path: '/node' }] }),
   });
   const hub = loadHubRepository(repo.repo, sha, {}, { MON_READ_TOKEN: 'host-only' });
   expect(hub.hubProjects).toEqual([spec]);
   expect(hub.hubSkills[0].scripts).toEqual({ 'check.sh': 'echo ok' });
-  expect(hub.hubChecks[0]).toMatchObject({ name: 'freeze', system: 'git' });
+  expect(hub.hubChecks[0]).toMatchObject({ name: 'freeze', scope: 'git' });
   expect(await evaluateCapabilityCheck(hub.hubChecks[0].source, input)).toEqual({ verdict: 'pass' });
-  expect(hub.hubCapabilities).toHaveLength(2);
+  expect(hub.hubAdapters).toHaveLength(1);
   expect(hub.sources.http?.[0].readToken).toBe('host-only');
-  expect(JSON.stringify(hub.hubCapabilities)).not.toContain('host-only');
+  expect(JSON.stringify(hub.hubAdapters)).not.toContain('host-only');
 });
 
-it.each([['skills/one/scripts/x.sh', 'Bearer secret-credential'], ['capabilities/test/checks/one.mjs', 'glpat-secret'],
-  ['capabilities/test/checks/one.mjs', 'x'.repeat(65537)], ['capabilities/test/cordis.patch.yml', '[]'],
-  ['capabilities/test/plugin.js', 'export default {}'], ['capabilities/test/api.yml', 'readToken: raw']])
+it.each([['skills/one/scripts/x.sh', 'Bearer secret-credential'], ['policies/test/checks/one.mjs', 'glpat-secret'],
+  ['policies/test/checks/one.mjs', 'x'.repeat(65537)], ['policies/test/cordis.patch.yml', '[]'],
+  ['policies/test/plugin.js', 'export default {}'], ['policies/test/api.yml', 'readToken: raw']])
 ('rejects unsafe Hub entry %s', (path, raw) => {
   const repo = repository();
   const sha = repo.commit({ [path]: raw, 'skills/one/SKILL.md': '---\nname: one\ndescription: One\n---\nBody' });

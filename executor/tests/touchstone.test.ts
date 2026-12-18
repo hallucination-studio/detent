@@ -1,6 +1,6 @@
 import { globSync, readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { openLab } from '../index.ts';
+import { openLab, adapterManifest, resolveConnection } from '../index.ts';
 import { listen } from '../server.ts';
 import { observe, outputs, upstream, using, identity } from './fixture.ts';
 
@@ -26,10 +26,10 @@ it.each(['unconfigured', 'fresh', 'stale', 'lag'])('same question follows real s
   // This deterministic model sees only the Messages wire history. It has no fixture-state input.
   const model = await upstream(req => {
     const evidence = outputs(req).map(raw => JSON.parse(raw));
-    if (!evidence.length) return observe('jumpserver_assets');
+    if (!evidence.length) return observe('resource', { adapterId: 'assets' });
     const assets = evidence[0];
     if (assets.status === 'ok' && evidence.length === 1)
-      return observe('jumpserver_read', { asset: assets.data.assets[0], command: assets.data.commands[0] });
+      return observe('resource', { adapterId: 'snapshot', resourceKey: assets.data[0].id });
     const latest = evidence.at(-1);
     if (latest.connector !== 'http') return observe('http', { source: 'metrics', path: '/health' });
     if (latest.stale) return '样本过期，当前状态未知。';
@@ -38,9 +38,17 @@ it.each(['unconfigured', 'fresh', 'stale', 'lag'])('same question follows real s
     return (assets.status === 'unconfigured' ? '跳板机未配置，broker 节点未核实。'
       : '同步副本 ' + evidence[1].data.inSync + '/' + evidence[1].data.replicas + '。') + '监控无积压。';
   });
+  const adapters = ['assets', 'snapshot'].map((adapterId, i) => ({
+    adapterId, key: i ? 'node-9' : 'inventory', level: 'internal' as const, resourceSlots: { node: 'node-9' },
+    manifest: adapterManifest.parse({ id: adapterId, binding: 'nodes', version: 1, resourceType: 'node', carrier: 'http',
+      effect: 'read', reads: [{ id: 'result', operation: adapterId,
+        path: '/accounts/reader/assets' + (i ? '/{resource.node}/read/snapshot' : '') }] }),
+  }));
+  const connection = resolveConnection({ carrier: 'http', binding: 'nodes', origin: source.url,
+    read: { kind: 'bearer', tokenEnv: 'READ' }, operations: adapters.map(a => ({ id: a.adapterId, resourceType: 'node',
+      pathTemplate: a.manifest.reads![0].path, method: 'GET', effect: 'read' })) }, { READ: 'fixture-read' });
   const lab = using(await openLab({ ...model.config, sources: {
-    jumpserver: scenario === 'unconfigured' ? undefined : { baseUrl: source.url, level: 'internal',
-      readToken: 'fixture-read', readonlyAccount: 'reader', allowedAssets: ['node-9'], commands: ['snapshot'] },
+    ...(scenario !== 'unconfigured' && { adapters, connections: new Map([['nodes', connection]]) }),
     http: [{ name: 'metrics', baseUrl: source.url, paths: ['/health'], readToken: 'fixture-read',
       level: 'internal', maxStalenessSeconds: 60 }],
   } }, identity, async () => true));

@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { digest } from '../../executor/seal.ts';
 import { classification, visible } from '../../executor/connectors/types.ts';
 import type { CaseRecord, CaseWatch, ClaimedWakeup, RelayStore } from '../../executor/relay/store.ts';
+import type { HubProjectSpec } from '../../executor/hub.ts';
 import type { PreparedChange } from '../../executor/change.ts';
 import type { ExecutorService } from '../../executor/service.ts';
 import { redactOutbound, type Classification, type GitLabClient } from '../../gitlab/src/index.ts';
@@ -12,31 +13,36 @@ import type { PipelineEvent, PushEvent } from './inbox.ts';
 export interface RelayOptions {
   relay?: RelayStore;
   traceLevel?: Classification;
+  currentProjects?: () => HubProjectSpec[];
   checkLiveWatch?: (watch: CaseWatch) => Promise<{ terminal: boolean; summary: string; data?: unknown }>;
   onPipelineEvent?: (event: PipelineEvent) => Promise<string | void> | string | void;
   onPushEvent?: (event: PushEvent) => unknown;
 }
 // Follow a confirmed Bot branch into the next pipeline, even if CI finishes before registration.
 export async function trackBranch(relay: RelayStore | undefined, executor: ExecutorService, c: PreparedChange,
-  sourceNoteId?: number) {
+  sourceNoteId?: number, currentProjects?: RelayOptions['currentProjects']) {
   if (!relay || c.owner.channel !== 'gitlab' || c.owner.internal && !sourceNoteId) return;
   const { owner } = c;
   const p = (await executor.available(owner)).find(r => r.policy.operation === c.operation)?.policy;
-  if (!p?.callerProjects || (p.action.kind !== 'git' && (p.action.kind !== 'gitlab_ops' || p.action.op !== 'append_commit_cas')))
-    return;
-  const payload = c.payload as { sourceBranch?: string; sourceSha?: string; createBranch?: string };
+  if (!p?.callerProjects || (p.action.kind !== 'git' &&
+      (p.action.kind !== 'adapter' || p.action.adapterId !== 'gitlab.append-commit'))) return;
+  type Branch = { sourceBranch?: string; sourceSha?: string; createBranch?: string };
+  const data = c.payload as Branch & { candidate?: Branch; payload?: Branch };
+  const payload = data.payload ?? data.candidate ?? data;
   const targetId = payload.createBranch ?? payload.sourceBranch;
-  if (!targetId || !targetId.startsWith('detent/') || !p.operation.endsWith('.app.propose_mr') &&
-      !p.operation.endsWith('.app.append_commit')) return;
-  const projectId = Number(p.project);
+  if (!targetId) return;
+  const project = currentProjects?.().find(spec => spec.id === p.resourceScope);
+  const repo = project && Object.entries(project.repositories).find(([role]) => p.operation === project.id + '.' + role + '.propose_mr');
+  const projectId = Number(p.action.kind === 'adapter' ? p.action.resourceSlots.projectId ?? p.project : repo?.[1].projectId ?? p.project);
+  if (!Number.isSafeInteger(projectId) || projectId < 1) return;
   const record = await relay.ensureCase({ permissionDomain: owner.permissionDomain, originChannel: owner.channel,
     originProjectId: String(owner.projectId), originTopic: owner.topic, threadScope: owner.threadScope,
     speakerId: owner.speakerId, audience: owner.audience, internal: owner.internal,
     sessionId: 'session-' + randomUUID().replaceAll('-', ''), budget: { maxRepairCommits: 4 } });
-  if (record.status === 'BLOCKED' || record.watches.some(w => w.kind === 'gitlab_pipeline' &&
+  if (record.status === 'BLOCKED' || record.watches.some(w => w.kind === 'adapter' && w.adapterId === 'gitlab.pipeline' &&
       w.targetId === targetId && w.projectId === projectId)) return;
   const now = Date.now();
-  await relay.registerWatch(record.caseId, { watchId: digest([c.effectId, targetId]), projectId, kind: 'gitlab_pipeline',
+  await relay.registerWatch(record.caseId, { watchId: digest([c.effectId, targetId]), projectId, kind: 'adapter', adapterId: 'gitlab.pipeline', binding: 'gitlab',
     targetId, createdAt: new Date(now).toISOString(), timeoutAt: new Date(now + 3600000).toISOString(),
     metadata: { sourceNoteId, priorSha: payload.sourceSha } });
 }
@@ -120,12 +126,14 @@ export function relayEvents(options: RelayOptions & { client: GitLabClient; perm
     const summary = 'GitLab 项目 ' + project + ' 流水线 ' + id + ' 的状态为 ' + status + '。';
     const hits = new Map<string, CaseRecord>();
     for (const target of [String(id), ref, sha]) {
-      for (const c of await relay.findCasesByWatch('gitlab_pipeline', target, project, sha)) hits.set(c.caseId, c);
+      for (const c of await relay.findCasesByWatch({ kind: 'adapter', adapterId: 'gitlab.pipeline',
+        targetId: target, projectId: project, sha })) hits.set(c.caseId, c);
     }
     for (const c of hits.values()) {
       if (c.permissionDomain !== options.permissionDomain) continue;
       // A branch watch and an explicit ID/SHA watch for one run consume one repair turn together.
-      const [w, ...others] = c.watches.filter(w => w.kind === 'gitlab_pipeline' && w.projectId === project &&
+      const [w, ...others] = c.watches.filter(w => w.kind === 'adapter' && w.adapterId === 'gitlab.pipeline' &&
+        (!w.binding || w.binding === 'gitlab') && w.projectId === project &&
         w.metadata?.priorSha !== sha && (w.targetSha ? w.targetSha === sha : [String(id), ref, sha].includes(w.targetId)));
       if (!w) continue;
       const safe = !options.traceLevel || visible(options.traceLevel, classification.parse(c.audience)) ? cause : undefined;
@@ -138,11 +146,11 @@ export function relayEvents(options: RelayOptions & { client: GitLabClient; perm
     if (!relay) return;
     await drain();
     for (const c of await relay.watchingCases()) for (const w of c.watches) {
-      if (c.permissionDomain !== options.permissionDomain || w.projectId && !allowed(w.projectId)) continue;
+      if (c.permissionDomain !== options.permissionDomain || w.projectId && w.binding === 'gitlab' && !allowed(Number(w.projectId))) continue;
       const due = Date.parse(w.timeoutAt) <= Date.now();
       const live = await checkLiveWatch?.(w).catch(() => undefined);
       if (!live?.terminal && !due) continue;
-      if (live?.terminal && w.kind === 'gitlab_pipeline' && live.data) await pipeline(live.data as PipelineEvent);
+      if (live?.terminal && w.kind === 'adapter' && w.adapterId === 'gitlab.pipeline' && live.data && !w.resourceKey) await pipeline(live.data as PipelineEvent);
       else await match(c, w, live?.terminal ? live.summary : w.kind === 'timer' ? '约定的复查时间已到。' : '等待超时，结果仍未知。');
     }
     await drain();

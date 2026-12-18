@@ -19,12 +19,14 @@ export interface IsolationLaunch {
   dshBin: string;
   extraPatches: string[];
   envOverrides?: NodeJS.ProcessEnv;
+  syncContext?: (content: string) => Promise<void>;
+  syncHistory?: () => Promise<void>;
   describe(): string;
   cleanup(): void;
 }
 
 export interface IsolationDriver {
-  readonly platform: 'darwin' | 'linux';
+  readonly platform: 'darwin' | 'linux' | 'worker-pool';
   prepareLaunch(spec: IsolationSpec): IsolationLaunch;
 }
 

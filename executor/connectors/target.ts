@@ -10,23 +10,27 @@ export const baseline = z.strictObject({
   state: z.unknown(), metrics: z.unknown().optional(),
 });
 export type Baseline = z.infer<typeof baseline>;
-export type Plan = { payload: unknown; impact: string; units: number; condition?: z.infer<typeof condition> };
+export type Plan = { payload: unknown; impact: string; units: number; delegateReady?: boolean; condition?: z.infer<typeof condition> };
 const sha = z.string().regex(/^[a-f0-9]{64}$/);
 const dispatch = z.strictObject({
   target: name, operation: name, resourceScope: name, expectedVersion: name, baselineDigest: sha,
   effectId: sha, fencingEpoch: z.int().positive(), protectionEpoch: z.int().nonnegative(),
   expiresAt: z.iso.datetime(), payload: z.unknown(), units: z.int().positive(),
+  lateBound: z.strictObject({ templateEffectId: sha, templatePayloadDigest: sha, templateVersion: name,
+    priorOutputDigests: z.record(z.string(), sha) }).optional(),
   condition: condition.optional(), authorizedAt: z.int().positive(),
 });
 export type Dispatch = Readonly<z.infer<typeof dispatch>>;
 export const evidence = z.strictObject({
   effectId: sha, requestDigest: sha, applied: z.int().nonnegative(),
   result: z.enum(['applied', 'rejected', 'stale']),
+  verifiedOutput: z.record(z.string(), z.unknown()).optional(),
   detail: z.string().max(512).optional(),
   perTarget: z.record(z.string(), z.enum(['applied', 'failed', 'skipped', 'unknown'])).optional(),
 });
 export type Evidence = z.infer<typeof evidence>;
 export interface Target {
+  plan?(input: unknown, live: Baseline): Promise<Plan>;
   forCandidate?(input: unknown): Target;
   read(): Promise<Baseline>;
   send(request: Dispatch): Promise<void>;
@@ -162,15 +166,29 @@ export function sealedTarget<RecordData extends object>(options: LocalOptions, h
       const { effectId, fencingEpoch } = r;
       const requestDigest = digest(r);
       await exclusive(join(stateDir, scope + '.lock'), seals, async () => {
+        const fence = seals.has(scope + '.fence') ? z.int().positive().parse(seals.get(scope + '.fence')) : 0;
         for (const name of [effectId + '.attempt', effectId + '.negative']) {
           if (!seals.has(name)) continue;
-          if (seals.get<{ requestDigest: string }>(name).requestDigest !== requestDigest) throw Error('EFFECT_CONFLICT');
-          return;
+          if (seals.get<{ requestDigest: string }>(name).requestDigest === requestDigest) return;
+          if (fencingEpoch <= fence || seals.has(effectId + '.done')) throw Error('EFFECT_CONFLICT');
+          const prior = name.endsWith('.negative')
+            ? evidence.parse(seals.get(name))
+            : await hooks.reconcile(effectId, seals.get(name), seals);
+          if (!prior || prior.applied !== 0 || (prior.result !== 'rejected' && prior.result !== 'stale'))
+            throw Error('EFFECT_CONFLICT');
+          const priorRecord = seals.has(effectId + '.attempt')
+            ? seals.get<{ items?: unknown[] }>(effectId + '.attempt')
+            : undefined;
+          for (const item of priorRecord?.items ?? []) seals.retire(digest([effectId, item]) + '.task');
+          seals.retire(effectId + '.task');
+          seals.retire(effectId + '.attempt');
+          seals.retire(effectId + '.negative');
         }
         const stale = () => seals.put(effectId + '.negative', { effectId, requestDigest, applied: 0, result: 'stale' });
-        const fence = seals.has(scope + '.fence') ? z.int().positive().parse(seals.get(scope + '.fence')) : 0;
         if (r.resourceScope !== resourceScope || r.target !== target || r.operation !== operation || r.condition ||
-            effectId !== digest([resourceScope, target, operation, r.expectedVersion, digest(r.payload)]) ||
+            (r.lateBound ? effectId !== r.lateBound.templateEffectId ||
+              effectId !== digest([resourceScope, target, operation, r.lateBound.templateVersion, r.lateBound.templatePayloadDigest])
+              : effectId !== digest([resourceScope, target, operation, r.expectedVersion, digest(r.payload)])) ||
             fencingEpoch <= fence || await held()) return stale();
         const live = await hooks.read();
         if (!permits(r, live, fence, await held())) return stale();

@@ -1,11 +1,9 @@
 import { expect, it, vi } from 'vitest';
-import { readFileSync } from 'node:fs';
 import type { Attempt, Grant, Receipt } from '../../clearinghouse/src/index.ts';
 import { assemble } from '../../gitlab/src/index.ts';
-import { Executor, Seals, renderApprovalCard, synthesizeHubProjectRegistrations, jumpserverV4Target,
-  evaluateCapabilityCheck, tightenApprovalPolicy, loadHubRepository, gitlabOpsTarget, createExecutorServer, createExecutorClient,
-  type HubProjectSpec, type Policy, type Registration } from '../index.ts';
-import { probeTarget } from '../connectors/http.ts';
+import { Executor, Seals, renderApprovalCard, synthesizeHubRegistrations, EphemeralSecretStore,
+  evaluateCapabilityCheck, tightenApprovalPolicy, loadHubRepository, resolveConnection, createExecutorServer, createExecutorClient,
+  type Policy, type Registration } from '../index.ts';
 import { allowsPath } from '../connectors/git.ts';
 import { digest } from '../seal.ts';
 import { repository } from './hub-fixture.ts';
@@ -15,17 +13,61 @@ import { scratch, trialLedger } from './delivery-fixture.ts';
 const A = 'a'.repeat(40), B = 'b'.repeat(40), C = 'c'.repeat(40), M = 'd'.repeat(40);
 const room = { channel: 'gitlab', projectId: 2, topic: 'issue/3', threadScope: 'timeline',
   permissionDomain: 'ops', speakerId: '9', audience: 'confidential', internal: false } as const;
-const host = { domain: 'ops', hubProjectId: 1, gitlabBaseUrl: 'https://git.example', gitlabReadKey: 'GL_READ',
-  gitlabWriteKey: 'GL_WRITE', jumpserverBaseUrl: 'https://jms.example', jumpserverReadKey: 'JMS_READ', jumpserverWriteKey: 'JMS_WRITE' };
-const spec: HubProjectSpec = { id: 'svc', appProjectId: 2, helmProjectId: 3, ansibleProjectId: 4,
+const host = { domain: 'ops', callerProjects: ['1'], defaultIdentityPrefix: 'gitlab:' };
+const resource = (id: string, allowedOperations: string[], resourceKeys: string[]) =>
+  ({ binding: 'svc', type: 'app', identity: { id }, allowedOperations, resourceKeys });
+const spec = { id: 'svc', repositories: { app: { projectId: 2 }, config: { projectId: 3 }, infra: { projectId: 4 } },
   owners: { project: ['4', 'gitlab:5'], environments: { prod: { owners: ['gitlab:4', 'gitlab:5'] } } },
-  promotion: { sourceBranch: 'dev', targetBranch: 'main', autoMerge: true },
-  jumpserver: { environments: { prod: { assets: ['node'], jobTemplateId: 'site', command: 'hostname' } } },
-  probes: { prod: { source: 'health', path: '/ok', expectedFields: { ready: true } } } };
-const source = { name: 'health', level: 'confidential' as const, baseUrl: 'https://metrics.example', paths: ['/ok'],
-  maxStalenessSeconds: 30 };
-const registrations = synthesizeHubProjectRegistrations({ hubProjects: [spec], sources: { http: [source] } }, host);
-const policy = (op: string) => registrations.find(r => r.policy.operation === 'svc.' + op)!.policy;
+  promotion: { sourceBranch: 'dev', targetBranch: 'main', autoMerge: true, mergeOperation: 'svc.app.promote' },
+  resources: { app: { ...resource('app', ['promote', 'append_commit'], ['branch:2:main']), autoApprove: true },
+    config: resource('config', ['merge'], ['branch:3:main']) },
+  environments: { prod: { level: 'confidential', resources: { nodes: resource('node', ['update'], ['node:node']),
+    health: resource('health', ['probe'], []) } } } };
+const base = { version: 1, binding: 'svc', resourceType: 'app', carrier: 'http', effect: 'write' };
+const merge = { ...base, id: 'merge', module: 'merge.mjs', input: { mrIid: 'integer', expectedSourceSha: 'git-commit' },
+  reads: [{ id: 'mr', operation: 'mr', path: '/merge_requests/{input.mrIid}' },
+    { id: 'head', operation: 'head', path: '/branches/main' }],
+  plan: { state: { base: { $read: 'head/commit/id' } }, version: { $read: 'mr/sha' },
+    check: { $eq: [{ $read: 'mr/sha' }, { $input: 'expectedSourceSha' }] } },
+  render: { method: 'PUT', path: '/merge_requests/{input.mrIid}/merge', json: { sha: { $input: 'expectedSourceSha' } } },
+  reconcile: { reads: [{ id: 'mr', operation: 'mr', path: '/merge_requests/{input.mrIid}' },
+    { id: 'commit', operation: 'commit', path: '/commits/{read.mr.merge_commit_sha}' }], hook: 'reconcile' } };
+const update = { ...base, id: 'update', render: { method: 'POST', path: '/job-executions/',
+  json: { target: { $resource: 'id' } }, saveTask: { idPath: '/task_id' } },
+  reconcile: { reads: [{ id: 'job', operation: 'detail', path: '/task-detail/{task.taskId}/' }],
+    phasePath: '/status', map: { success: 'applied' } } };
+const templates = {
+  'projects/svc.yaml': JSON.stringify(spec), 'adapters/test/merge.yml': JSON.stringify(merge),
+  'adapters/test/merge.mjs': "export function reconcile({state, reads:{mr,commit}}) { " +
+    "if (mr.state !== 'merged' || commit.id !== mr.merge_commit_sha) return {state:'unknown'}; " +
+    "const parent = commit.parent_ids[0]; return {state:'applied', ...(parent === state.base ? {} : " +
+    "{detail:'CONCURRENT_TARGET_ADVANCE:' + parent})}; }",
+  'adapters/test/update.yaml': JSON.stringify(update),
+  'adapters/test/probe.yaml': JSON.stringify({ ...base, id: 'probe', effect: 'probe',
+    reads: [{ id: 'health', operation: 'health', path: '/ok' }], freshness: { maxStalenessSeconds: 30 },
+    verify: { $eq: [{ $observed: 'ready' }, true] } }),
+  'adapters/test/promote.yml': JSON.stringify({ ...base, id: 'promote', input: { mrIid: 'integer' },
+    render: { method: 'POST', path: '/promote' } }),
+  'adapters/test/append.yml': JSON.stringify({ ...base, id: 'append_commit', input: { files: 'file-map' },
+    render: { method: 'POST', path: '/append' } }),
+};
+function registrations(send?: typeof fetch, extra = {}) {
+  const repo = repository();
+  const hub = loadHubRepository(repo.repo, repo.commit({ ...templates, ...extra }));
+  const read = (id: string, pathTemplate: string) => ({ id, resourceType: 'app', pathTemplate, method: 'GET' as const, effect: 'read' as const });
+  const write = (id: string, pathTemplate: string, method: 'POST' | 'PUT' = 'POST') =>
+    ({ ...read(id, pathTemplate), method, effect: 'write' as const });
+  const connection = resolveConnection({ binding: 'svc', carrier: 'http', origin: 'https://api.example',
+    read: { kind: 'bearer', tokenEnv: 'READ' }, write: { kind: 'bearer', tokenEnv: 'WRITE' }, operations: [
+      read('mr', '/merge_requests/{input.mrIid}'), read('head', '/branches/main'), read('commit', '/commits/{read.mr.merge_commit_sha}'),
+      read('detail', '/task-detail/{task.taskId}/'), read('health', '/ok'), read('changes', '/changes'), read('jobs', '/jobs'),
+      write('merge', '/merge_requests/{input.mrIid}/merge', 'PUT'), write('update', '/job-executions/'),
+      write('promote', '/promote'), write('append_commit', '/append'),
+    ] }, { READ: 'reader-key', WRITE: 'writer-key' }, { fetch: send });
+  return synthesizeHubRegistrations(hub, { ...host, connections: new Map([['svc', connection]]),
+    signingKey: crypto.randomUUID(), stateDir: scratch(), secrets: new EphemeralSecretStore() }).registrations;
+}
+const policy = (op: string) => registrations().find(r => r.policy.operation === 'svc.' + op)!.policy;
 const stop = { assertNotHeld: async () => 0 };
 
 function accounting() {
@@ -84,15 +126,8 @@ function fixture(advance = false) {
     if (path === '/ok') return json({ timestamp: Date.now() - (fresh ? 0 : 90000), ready: true });
     throw Error('UNEXPECTED_READ');
   };
-  vi.spyOn(globalThis, 'fetch').mockImplementation(send);
-  const key = crypto.randomUUID(), dir = scratch(), stateDir = scratch();
-  const regs = ['helm.merge', 'jms.prod.update', 'probe.prod'].map(op => {
-    const p = policy(op);
-    const options = { policy: p, stateDir: stateDir + '/' + op, signingKey: key, fetch: send,
-      baseUrl: 'https://api.example', readToken: 'read-value', writeToken: 'write-value' };
-    return { policy: p, origin: options.baseUrl, endpoint: op === 'helm.merge' ? gitlabOpsTarget(options) :
-      op === 'probe.prod' ? probeTarget(options, source) : jumpserverV4Target(options) };
-  });
+  const key = crypto.randomUUID(), dir = scratch();
+  const regs = registrations(send).filter(r => !r.policy.delegatedAutoApprove);
   const restart = () => new Executor(new Seals(dir, key), ledger, stop, regs, async () => 'gitlab:4');
   const input = { businessKey: 'one', steps: regs.map(({ policy }, i) =>
     ({ operation: policy.operation, candidate: i === 0 ? { mrIid: 7, expectedSourceSha: A } : {} })) };
@@ -104,7 +139,7 @@ it('binds one signed card and resumes after lost task detail without repeating e
   const f = fixture(), e = f.restart();
   const c = await e.prepare(room, 'composite', f.input);
   expect(c.id).toMatch(/^D-[A-F0-9]{8}$/);
-  expect(c).toMatchObject({ level: 'confidential', units: 3, resourceKeys: ['gitlab-branch:3:main', 'jms-asset:node'] });
+  expect(c).toMatchObject({ level: 'confidential', units: 3, resourceKeys: ['branch:3:main', 'node:node'] });
   const card = assemble(renderApprovalCard(c, true, f.key));
   for (const item of ['Step 1', 'Step 2', 'Step 3', '同意 ' + c.id]) expect(card).toContain(item);
   e.bind(c.id, room, 'thread', 5);
@@ -141,6 +176,7 @@ function single(p: Policy, options?: ConstructorParameters<typeof Executor>[5]) 
   const { ledger, grants } = trialLedger();
   let requestDigest = '';
   const reg: Registration = { policy: p, origin: 'https://git.example', endpoint: {
+    plan: async input => ({ payload: { candidate: input, delegateReady: true }, units: 1, impact: p.operation }),
     read: async () => ({ contract: 'detent-cas-v1', version: A, stop: '停止', stopVerified: true,
       state: { sourceSha: A, sourceBranch: 'dev', targetBranch: 'main', opened: true, conflictFree: true,
         allRequiredJobsGreen: true, mrIid: 7 } }),
@@ -180,7 +216,7 @@ it('refuses a new freeze after a policy vote and before sending', async () => {
 });
 
 it('uses a committed Friday check for distinct votes and rechecks before dispatch', async () => {
-  const repo = repository(), file = 'capabilities/git/team/checks/freeze.mjs';
+  const repo = repository(), file = 'policies/git/team/checks/freeze.mjs';
   const sha = repo.commit({ [file]: "export default i => new Date(i.timestampIso).getUTCDay() === 5 ? " +
     "{ verdict:'require', minDistinctApprovers:2 } : { verdict:'pass' }" });
   const [check] = loadHubRepository(repo.repo, sha).hubChecks;
@@ -229,42 +265,36 @@ it.each(['app.promote', 'app.append_commit'])('issues a single delegated grant f
 
 it('checks both sides of renamed files and the named green jobs on the trusted merge target', async () => {
   const p = policy('app.promote');
-  if (p.action.kind !== 'gitlab_ops') throw Error('UNEXPECTED_OPERATION');
-  const action = { ...p.action, requiredJobs: ['unit'], allowedPaths: ['src/**'] };
+  expect(p.action.kind).toBe('adapter');
   let oldPath = 'outside/a', job = 'other';
-  const target = gitlabOpsTarget({ policy: { ...p, action }, stateDir: scratch(), signingKey: crypto.randomUUID(),
-    baseUrl: 'https://git.example', readToken: 'reader', writeToken: 'writer', mrIid: 7,
-    fetch: async url => {
-      const path = new URL(String(url)).pathname;
-      if (path.endsWith('/merge_requests/7')) return Response.json({ source_branch: 'dev', target_branch: 'main',
-        sha: A, state: 'opened', has_conflicts: false, head_pipeline: { id: 12, status: 'success', sha: A } });
-      if (path.endsWith('/dev')) return Response.json({ commit: { id: A } });
-      if (path.endsWith('/main')) return Response.json({ commit: { id: B } });
-      if (path.endsWith('/changes')) return Response.json({ overflow: false, sha: A,
-        changes: [{ old_path: oldPath, new_path: 'src/new' }] });
-      if (path.endsWith('/jobs')) return Response.json([{ name: job, status: 'success' }]);
-      throw Error('UNEXPECTED_READ');
-    } });
-  await expect(target.read()).rejects.toThrow('OUT_OF_SCOPE');
+  const checks = { ...base, id: 'promote', module: 'check.mjs', plan: { hook: 'check' },
+    reads: [{ id: 'paths', operation: 'changes', path: '/changes' }, { id: 'jobs', operation: 'jobs', path: '/jobs' }] };
+  const regs = registrations(async url => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/changes')) return Response.json({ overflow: false, sha: A,
+      changes: [{ old_path: oldPath, new_path: 'src/new' }] });
+    if (path.endsWith('/jobs')) return Response.json([{ name: job, status: 'success' }]);
+    throw Error('UNEXPECTED_READ');
+  }, { 'adapters/test/promote.yml': JSON.stringify(checks),
+    'adapters/test/check.mjs': "export function check({reads:{paths,jobs}}) {" +
+      "if (paths.overflow || paths.changes.some(c=>![c.old_path,c.new_path].every(p=>p.startsWith('src/')))) throw Error();" +
+      "const green = jobs.some(j=>j.name==='unit' && j.status==='success'); return {state:{allRequiredJobsGreen:green},delegateReady:green} }" });
+  const target = regs.find(r => r.policy.operation === p.operation)!.endpoint;
+  await expect(target.read()).rejects.toThrow();
   oldPath = 'src/old';
-  expect((await target.read()).state).toMatchObject({ allRequiredJobsGreen: false });
+  const red = await target.read();
+  expect(red.state).toMatchObject({ allRequiredJobsGreen: false });
+  expect(await target.plan!({}, red)).toMatchObject({ delegateReady: false });
   job = 'unit';
   expect((await target.read()).state).toMatchObject({ allRequiredJobsGreen: true });
 });
 
-it('loads the supplied project template and honors edited channels and full-tree grants', () => {
-  const repo = repository();
-  const raw = readFileSync('colleague/skills/hub-onboarding/templates/project.yaml', 'utf8');
-  const sha = repo.commit({ 'projects/example.yaml': raw });
-  const hub = loadHubRepository(repo.repo, sha);
-  const list = synthesizeHubProjectRegistrations(hub, host);
-  expect(list.find(r => r.policy.operation === 'example.jms.pre.update')?.policy.action)
-    .toMatchObject({ channel: 'job_center', inspectChannel: 'shell', mode: 'playbook_job' });
-  const edited = repo.commit({ 'projects/example.yaml': raw.replace('updateChannel: job_center', 'updateChannel: shell')
-    .replace('defaultInspectChannel: shell', 'defaultInspectChannel: job_center') });
-  const changed = synthesizeHubProjectRegistrations(loadHubRepository(repo.repo, edited), host);
-  expect(changed.find(r => r.policy.operation === 'example.jms.dev.update')?.policy.action)
-    .toMatchObject({ channel: 'shell', mode: 'shell_command', inspectChannel: 'job_center' });
+it('loads edited adapter policies from a pinned project and retains full-tree path checks', () => {
+  const [before] = registrations();
+  expect(before.policy).toMatchObject({ delegatedAutoApprove: true, action: { binding: 'svc', adapterId: 'promote' } });
+  const [after] = registrations(undefined, { 'projects/svc.yaml': JSON.stringify({ ...spec,
+    resources: { ...spec.resources, app: { ...spec.resources.app, autoApprove: false } } }) });
+  expect(after.policy.delegatedAutoApprove).toBe(false);
   for (const star of ['*', '**']) {
     expect(allowsPath([star], '.gitlab-ci.yml')).toBe(true);
     expect(allowsPath([star], 'a/.git/config')).toBe(false);

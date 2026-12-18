@@ -24,7 +24,7 @@ npm run start:gitlab
 
 ### 运行边界
 
-`executor/lab/workspace.ts` 在独占的 `DSH_HOME` 下生成 `profiles/colleague`，SDK 通过启动器执行 `dsh --profile colleague`。每次复制五个 Cordis 插件，编译版从 `dist/colleague` 取相同补丁和预装技能。原版 `0.2.3-alpha.4` 默认通过 `deepseek-official` 走 `deepseek-flash`（也可设 `DETENT_MODEL_PROVIDER=openai-compatible` 与 `DETENT_MODEL_NAME`），只拿短期代理令牌。真实密钥只由代理写入固定上游请求。每个工位默认最多 64 次推理、每次 8192 个输出 token、累计 131072 个。代理在发送前预扣，流中断保留预扣。
+`executor/lab/workspace.ts` 在独占的 `DSH_HOME` 下生成 `profiles/colleague`，SDK 通过启动器执行 `dsh --profile colleague`。每次复制六个 Cordis 插件（含本地磁盘打包提案插件 `prepare_workspace`），编译版从 `dist/colleague` 取相同补丁和预装技能。原版 `0.2.3-alpha.4` 默认通过 `deepseek-official` 走 `deepseek-flash`（也可设 `DETENT_MODEL_PROVIDER=openai-compatible` 与 `DETENT_MODEL_NAME`），只拿短期代理令牌。真实密钥只由代理写入固定上游请求。每个工位默认最多 256 次推理、每次 8192 个输出 token、累计 524288 个。代理在发送前预扣，流中断保留预扣。
 
 ### 跨工位保留什么
 
@@ -34,7 +34,7 @@ npm run start:gitlab
 
 ### 隔离与观测
 
-macOS 使用 `/usr/bin/sandbox-exec`。Linux 先用 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .` 准备本机镜像和 Rootless Docker。可信启动器要能访问该用户的 Docker 套接字。容器保持 `--network=none`，经两个固定目的地的 Unix 套接字转接容器内回环端口。DSH 内层文件策略在隔离启动时允许自由实验，外层驱动约束 Shell、PTC 和子代理。不要在宿主裸跑该隔离补丁。生产启动失败即停止。
+macOS 默认使用 `/usr/bin/sandbox-exec`。Linux 单机先用 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .` 准备本机镜像和 Rootless Docker，保持 `--network=none` 并经两个固定目的地的 Unix 套接字转接回环端口。跨任意容器平台（Kubernetes、自研容器云或虚机池）部署时，设置 `DETENT_ISOLATION_DRIVER=worker-pool`、`DETENT_WORKER_BROKER_PORT` 与独立 `DETENT_WORKER_SECRET`，以 [docker/dsh-worker.Dockerfile](docker/dsh-worker.Dockerfile) 部署无特权一次性 Worker 副本主动反向连入宿主 Broker；单次租约结束或挂起后 Worker PID 1 立即退出销毁。DSH 内层文件策略在隔离启动时允许自由实验，外层边界约束 Shell、PTC 和子代理。不要在宿主裸跑该隔离补丁。生产启动失败即停止。
 
 JumpServer v4 使用 `JUMPSERVER_API_VERSION=v4` 与 `JUMPSERVER_BASE_URL` 直连原生接口，巡检按登记选择 KoKo 或只读作业。目标侧须保证巡检账号与命令物理只读，拒绝列表优先。未启用 v4 的旧入口沿用 `GET /accounts/{account}/assets` 和 `GET /accounts/{account}/assets/{id}/read/{operation}`，操作名严格匹配 `JUMPSERVER_READ_OPERATIONS`。
 
@@ -88,7 +88,7 @@ readTokenEnv: ORDERS_OBSERVE_READ_TOKEN
 | [clearinghouse/](clearinghouse/) | 持久防重放、累计预算、围栏和签名回执 |
 | [executor/relay/](executor/relay/) | 保存异步等待、修复预算与可接管的唤醒租约 |
 | [effects/](effects/) | 独立仅缩权 Kill Switch |
-| [runtime/src/isolation/](runtime/src/isolation/) | macOS Seatbelt 与 Linux Rootless 启动器 |
+| [runtime/src/isolation/](runtime/src/isolation/) | macOS Seatbelt、Linux Rootless 与跨容器平台一次性 Worker 池驱动 |
 | [gitlab/](gitlab/) | Issue / MR、Note、Discussion、成员与受众检查、基础出站脱敏 |
 
 ## 本地校验

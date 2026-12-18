@@ -2,10 +2,12 @@ import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, it, vi } from 'vitest';
-import { loadHubRepository, resolveRepoRevision, syncRepoMirror } from '../index.ts';
+import { loadHubRepository, resolveConnection, resolveRepoRevision, syncRepoMirror, synthesizeHubReadAdapters,
+  synthesizeHubRegistrations, EphemeralSecretStore, verifyHubEvolution } from '../index.ts';
 import { branch, gitPlan, inspectGit } from '../connectors/git.ts';
 import { HttpObserver } from '../connectors/http.ts';
 import { bounds } from '../connectors/types.ts';
+import { digest } from '../seal.ts';
 import { scratch } from './delivery-fixture.ts';
 import { policy, repository } from './hub-fixture.ts';
 
@@ -13,48 +15,147 @@ const source = { name: 'one', level: 'internal', paths: ['/v1'], baseUrl: 'https
   readTokenEnv: 'ONE_READ_TOKEN' };
 const skill = '---\nname: one\ndescription: Inspect fresh samples\n---\nCompare two latest samples.\n';
 
-it('reads committed HTTP and JumpServer grants, target references and clean skills, never dirty files', async () => {
+const resource = { binding: 'api', type: 'node', identity: { id: 4 }, allowedOperations: ['get', 'set', 'verify'] };
+const project = { id: 'one', owners: { project: [7, 'sso:alice'] }, repositories: { app: { projectId: 1 },
+  infra: { projectId: 'team/repo', allowedPaths: ['src/'], allowedBranchPrefixes: ['topic/'] } } };
+const base = { version: 1, resourceType: 'node', carrier: 'http', binding: 'api',
+  reads: [{ id: 'sample', operation: 'get', path: '/nodes/{resource.id}' }] };
+const files = {
+  'adapters/system/nodes/get.yaml': JSON.stringify({ ...base, id: 'get', effect: 'read', module: 'data.mjs' }),
+  'adapters/system/nodes/data.mjs': 'export const read = ({data}) => data',
+  'adapters/system/set.yml': JSON.stringify({ ...base, id: 'set', effect: 'write', units: 2,
+    render: { method: 'PATCH', path: '/nodes/{resource.id}' } }),
+  'adapters/system/verify.json': JSON.stringify({ ...base, id: 'verify', effect: 'probe', verify: true }),
+};
+function connection() {
+  const pathTemplate = '/nodes/{resource.id}';
+  return resolveConnection({ carrier: 'http', binding: 'api', origin: 'https://api.example', level: 'confidential',
+    operations: [{ id: 'get', method: 'GET', effect: 'read', resourceType: 'node', pathTemplate },
+      { id: 'set', method: 'PATCH', effect: 'write', resourceType: 'node', pathTemplate }] }, {});
+}
+
+it('reads only committed six-directory resources and links modules by exact directory and content', async () => {
   const { repo, commit } = repository();
-  const revision = commit({
-    'observe/one.yml': JSON.stringify(source),
-    'observe/two.yaml': 'name: two\nbaseUrl: https://api.example\nlevel: public\npaths: [/api]\nreadTokenEnv: TWO_READ_TOKEN\n',
-    'observe/three.json': JSON.stringify({ http: [{ ...source, name: 'three', readTokenEnv: undefined }],
-      jumpserver: { allowedAssets: ['one', 'two', 'three'], blockedAssets: ['two'], commands: ['show'], level: 'public' } }),
-    'targets/self.json': JSON.stringify({ origin: 'https://git.example', policy, gitlabProjectId: 1,
-      readKey: 'HUB_READ_KEY', writeKey: 'HUB_WRITE_KEY' }),
+  const revision = commit({ ...files,
+    'projects/one.yml': JSON.stringify({ ...project, resources: { node: resource },
+      httpSources: [source, { ...source, name: 'two', readTokenEnv: 'TWO_READ_TOKEN' }] }),
+    'policies/team/checks/freeze.mjs': "export default () => ({verdict:'pass'})",
+    'policies/quorum.yaml': 'id: quorum\nminApprovers: 2',
+    'plans/update.json': JSON.stringify({ id: 'update', steps: [{ operation: 'one.node.set', candidate: {} }] }),
+    'audiences/team.yml': 'id: team\nlevel: confidential',
     'skills/one/SKILL.md': skill,
   });
-  writeFileSync(join(repo, 'observe/one.yml'), 'password: never-read');
-  const host = { baseUrl: 'https://host.example', readToken: 'protected', level: 'internal' as const, readonlyAccount: 'ro',
-    allowedAssets: ['one', 'two'], blockedAssets: ['one'], commands: ['show'] };
-  const result = loadHubRepository(repo, revision, { jumpserver: host }, { ONE_READ_TOKEN: 'hidden' });
+  writeFileSync(join(repo, 'projects/one.yml'), 'password: never-read');
+  const result = loadHubRepository(repo, revision, {}, { ONE_READ_TOKEN: 'hidden' });
   expect(result.revision).toBe(revision);
   expect(result.extraSecrets).toEqual(['hidden']);
-  expect(result.sources.http).toHaveLength(3);
+  expect(result.sources.http).toHaveLength(2);
   expect(result.sources.http![0]).toMatchObject({ ...source, readToken: 'hidden' });
-  expect(result.sources.jumpserver).toEqual({ ...host, blockedAssets: ['one', 'two'] });
   expect(result.hubSkills).toEqual([{ name: 'one', markdown: skill }]);
-  expect(result.targets[0]).toMatchObject({ policy, gitlabProjectId: 1 });
+  expect(result.hubPolicies).toEqual([{ id: 'quorum', minApprovers: 2 }]);
+  expect(result.hubChecks[0]).toMatchObject({ scope: 'team', name: 'freeze' });
+  expect(result.hubPlans[0].steps[0].operation).toBe('one.node.set');
+  expect(result.hubAudiences[0].level).toBe('confidential');
+  const adapter = result.hubAdapters.find(a => a.manifest.id === 'get')!;
+  expect(adapter.digest).toBe(digest([adapter.manifest, result.hubAdapterModules[0].source]));
+  expect(result.hubProjects[0].owners.project).toEqual(['7', 'sso:alice']);
   const send = vi.spyOn(globalThis, 'fetch');
   const observer = new HttpObserver(result.sources.http!, bounds.parse({}));
-  expect(await observer.read('two', '/api', 'internal')).toMatchObject({ status: 'unconfigured', missingLayers: ['TWO_READ_TOKEN'] });
+  expect(await observer.read('two', '/v1', 'internal')).toMatchObject({ status: 'unconfigured', missingLayers: ['TWO_READ_TOKEN'] });
   expect(send).not.toHaveBeenCalled();
+  expect(() => loadHubRepository(repo, revision, { http: [{ ...source, level: 'internal', maxStalenessSeconds: 60 }] }))
+    .toThrow('DUPLICATE_SOURCE');
+});
+
+it('rejects an absent or adjacent module and disallows project claims without prior global approval', () => {
+  const { repo, commit } = repository();
+  const revision = commit({ 'adapters/system/nodes/get.yaml': files['adapters/system/nodes/get.yaml'],
+    'adapters/system/data.mjs': 'export const read = () => ({})' });
+  expect(() => loadHubRepository(repo, revision)).toThrow('MISSING_ADAPTER_MODULE');
+  const priorHub = { ...loadHubRepository(repo, commit({ ...files, 'projects/one.yml': JSON.stringify(project) })), rootOwners: ['root'] };
+  const nextHub = { ...loadHubRepository(repo, commit({ 'projects/one.yml': JSON.stringify({ ...project,
+    resources: { one: resource } }) })), rootOwners: ['root'] };
+  const args = { priorHub, nextHub, bootstrapOwners: ['boot'], authorId: 'other' };
+  expect(verifyHubEvolution({ ...args, approverIds: ['7'] }).ok).toBe(false);
+  expect(verifyHubEvolution({ ...args, approverIds: ['7', 'root'] }).ok).toBe(true);
+});
+
+it.each([undefined, 'shared-name'])('requires every claimant to opt into sharing for canonicalId %s', canonicalId => {
+  const { repo, commit } = repository();
+  const claim = (id: string, shared: boolean) => {
+    const r = { ...resource, shared, canonicalId };
+    return JSON.stringify({ id, owners: project.owners, ...(id === 'one' ? { resources: { a: r } }
+      : { environments: { dev: { resources: { b: r } } } }) });
+  };
+  for (const [a, b] of [[false, false], [true, false], [false, true], [true, true]]) {
+    const sha = commit({ 'projects/one.json': claim('one', a), 'projects/two.json': claim('two', b) });
+    if (a && b) expect(loadHubRepository(repo, sha).hubProjects).toHaveLength(2);
+    else expect(() => loadHubRepository(repo, sha)).toThrow('DUPLICATE_RESOURCE_OWNERSHIP');
+  }
+});
+
+it('intersects host and resource grants and never accepts an override from another project', async () => {
+  const { repo, commit } = repository();
+  const load = (patch = {}) => loadHubRepository(repo, commit({ ...files, 'projects/one.yml': JSON.stringify({ ...project,
+    owners: { ...project.owners, environments: { test: { owners: [8, 'okta:ops'], minApprovers: 2 } } },
+    environments: { test: { resources: { pool: { ...resource, ...patch } } } } }) }));
+  const hub = load();
+  const host = { domain: 'ops', callerProjects: ['9'], connections: new Map<string, ReturnType<typeof connection>>(),
+    stateDir: scratch(), signingKey: crypto.randomUUID(), secrets: new EphemeralSecretStore() };
+  expect(synthesizeHubRegistrations(hub, host)).toEqual({ registrations: [], readAdapters: [], unconfigured: ['api'] });
+  expect(() => synthesizeHubRegistrations(hub, { ...host, strictConnections: true })).toThrow('MISSING_CONNECTION');
+  host.connections.set('api', connection());
+  const result = synthesizeHubRegistrations(hub, host);
+  expect(result.readAdapters.map(a => a.adapterId)).toEqual(['get', 'verify']);
+  expect(synthesizeHubReadAdapters(hub, host.connections, { callerProjects: ['9'] })).toEqual(result.readAdapters);
+  expect(result.registrations.map(r => r.policy.operation)).toEqual(['one.test.pool.set', 'one.test.pool.verify']);
+  const [reg] = result.registrations;
+  expect(reg.policy).toMatchObject({ level: 'confidential', approvers: ['uid:8', 'okta:ops'], minApprovers: 2,
+    callerProjects: ['1', 'team/repo', '9'], action: { kind: 'adapter', units: 2, resourceSlots: { id: 4 } } });
+  expect(() => reg.endpoint.forCandidate!({ id: 5 })).toThrow('INVALID_ADAPTER_INPUT');
+  const git = synthesizeHubRegistrations(hub, { ...host, makeGitTarget: () => ({ origin: 'git', endpoint: reg.endpoint }) });
+  expect(git.registrations[1].policy).toMatchObject({ operation: 'one.infra.propose_mr',
+    action: { kind: 'git', paths: ['src/'], allowedBranchPrefixes: ['topic/'] } });
+  for (const [patch, reason] of [[{ identity: {} }, 'MISSING_RESOURCE_SLOT'], [{ type: 'other' }, 'ADAPTER_BINDING_MISMATCH'],
+    [{ allowedOperations: ['other'] }, 'UNKNOWN_ADAPTER']] as const)
+    expect(() => synthesizeHubRegistrations(load(patch), host)).toThrow(reason);
+});
+
+it('permits named secret injection but refuses literal secrets in each hub directory', () => {
+  const { repo, commit } = repository();
+  const file = 'adapters/ops/update.json';
+  const adapter = { ...base, id: 'update', effect: 'write', render: { method: 'PATCH', path: '/nodes/{resource.id}',
+    json: {}, secretInjections: { '/token': 'webhookSecret' } } };
+  const sha = commit({ [file]: JSON.stringify(adapter) });
+  expect(loadHubRepository(repo, sha).hubAdapters[0].manifest.render).toMatchObject(adapter.render);
+  const literal = { ...adapter, render: { ...adapter.render, json: { token: 'webhookSecret' } } };
+  expect(() => loadHubRepository(repo, commit({ [file]: JSON.stringify(literal) }))).toThrow('INVALID_HUB_MANIFEST');
+  for (const path of ['projects/one.json', 'policies/one.json', 'plans/one.json', 'audiences/one.json',
+    'skills/one/SKILL.md', 'adapters/ops/x.mjs']) {
+    const sample = repository();
+    const body = path.startsWith('projects/') ? JSON.stringify({ ...project, metadata: { description: 'Bearer sensitive' } }) :
+      path.endsWith('.json') ? JSON.stringify({ id: 'one', description: 'Bearer sensitive',
+      ...(path.startsWith('plans/') && { steps: [{ operation: 'read', candidate: {} }] }),
+      ...(path.startsWith('audiences/') && { level: 'internal' }) }) : path.endsWith('.md') ? skill + 'Bearer sensitive' :
+      'export const transform = () => ({ value: "Bearer sensitive" })';
+    expect(() => loadHubRepository(sample.repo, sample.commit({ [path]: body }))).toThrow('INVALID_HUB_MANIFEST');
+  }
 });
 
 it('rejects committed links, raw credentials, unsafe refs, aliases and oversized files', () => {
   const { repo, commit } = repository();
   for (const patch of [{ password: 'bad' }, { readToken: 'bad' }, { writeToken: 'bad' }, { secret: 'bad' },
     { apiKey: 'bad' }, { readTokenEnv: 'DETENT_CHANGE_KEY' }, { baseUrl: 'https://user:pw@host' }]) {
-    const sha = commit({ 'observe/x.json': JSON.stringify({ ...source, ...patch }) });
+    const sha = commit({ 'projects/one.json': JSON.stringify({ ...project, httpSources: [{ ...source, ...patch }] }) });
     expect(() => loadHubRepository(repo, sha)).toThrow('INVALID_HUB_MANIFEST');
   }
-  const alias = commit({ 'observe/x.json': JSON.stringify(source), 'observe/a.yml': 'http: [&a {}, *a]' });
+  const alias = commit({ 'projects/one.json': JSON.stringify(project), 'projects/a.yml': 'id: a\nowners: {project: [&a user, *a]}' });
   expect(() => loadHubRepository(repo, alias)).toThrow();
-  const huge = commit({ 'observe/a.yml': 'a'.repeat(65537) });
+  const huge = commit({ 'projects/a.yml': 'a'.repeat(65537) });
   expect(() => loadHubRepository(repo, huge)).toThrow('UNSAFE_HUB_ENTRY');
   mkdirSync(join(repo, 'skills'));
   symlinkSync('../README.md', join(repo, 'skills', 'link'));
-  const link = commit({ 'observe/a.yml': 'http: []' });
+  const link = commit({ 'projects/a.yml': 'id: a\nowners: {project: [user]}' });
   expect(() => loadHubRepository(repo, link)).toThrow('UNSAFE_HUB_ENTRY');
 });
 
@@ -97,7 +198,9 @@ it('reloads optional Hub operations inside the operator grant and refuses redire
   const { localExecutionHost } = await import('../../channels/executor.ts');
   const { repo, commit } = repository();
   const pinned = { origin: 'https://git.example', policy, gitlabProjectId: 1, readKey: 'HUB_READ_KEY', writeKey: 'HUB_WRITE_KEY' };
-  const narrow = { ...pinned, policy: { ...policy, operation: 'one', action: { kind: 'git', base: 'main', paths: ['observe/one.yml'] } } };
+  const registration = { ...project, resources: { node: resource } };
+  vi.stubEnv('DETENT_CONNECTIONS', JSON.stringify([{ ...connection().envelope, level: 'internal' }]));
+  vi.stubEnv('DETENT_PERMISSION_DOMAIN', 'ops');
   for (const [key, value] of Object.entries({ DETENT_GIT_REPO: repo, DETENT_GIT_REMOTE: '', DETENT_GIT_REF: 'HEAD',
     DETENT_SOURCE_LEVEL: 'internal', DETENT_CHANGE_DIR: scratch(), DETENT_TARGETS: JSON.stringify([pinned]),
     DETENT_STORAGE_PROFILE: 'development', MYSQL_HOST: '127.0.0.1', MYSQL_DATABASE: 'detent_test', MYSQL_USER: 'test',
@@ -109,14 +212,16 @@ it('reloads optional Hub operations inside the operator grant and refuses redire
     topic: 'issue/2', threadScope: 'timeline', internal: false, audience: 'internal' }).map(r => r.policy.operation);
   try {
     expect(available()).toEqual(['propose']);
-    commit({ 'targets/one.yml': JSON.stringify(narrow) });
-    expect(available()).toEqual(['propose', 'one']);
+    commit({ ...files, 'projects/one.yml': JSON.stringify(registration) });
+    expect(available()).toEqual(['propose', 'one.node.set', 'one.node.verify']);
     for (const change of [{ origin: 'https://other.example' }, { writeKey: 'DETENT_LEDGER_KEY' },
-      { policy: { ...narrow.policy, approvers: ['gitlab:9'] } },
-      { policy: { ...narrow.policy, action: { ...narrow.policy.action, paths: ['other/'] } } }]) {
-      commit({ 'targets/one.yml': JSON.stringify({ ...narrow, ...change }) });
-      expect(() => available()).toThrow('UNAPPROVED_HUB_TARGET');
+      { policy: { approvers: ['sso:other'] } }, { policy: { action: { paths: ['other/'] } } }]) {
+      commit({ 'projects/one.yml': JSON.stringify({ ...registration, ...change }) });
+      expect(() => available()).toThrow('INVALID_HUB_MANIFEST');
     }
+    commit({ 'projects/one.yml': JSON.stringify(registration),
+      'adapters/system/set.yml': files['adapters/system/set.yml'].replaceAll('/nodes/', '/users/') });
+    expect(() => available()).toThrow('OPERATION_DENIED');
   } finally { await host.close(); }
 });
 
@@ -127,7 +232,7 @@ it('loads committed engineering Markdown and private HTTP sources while rejectin
     'Read `/etc/app/config.yaml` and `/workspace/infra`.', '```bash', 'helm upgrade app ./chart --dry-run',
     'curl http://127.0.0.1:8080/health', '```', '```yaml', 'host: localhost', 'token: ${APP_TOKEN}', '```'].join('\n');
   const baseUrl = 'http://192.168.242.116:18080';
-  const sha = commit({ [file]: markdown, 'observe/one.yml': JSON.stringify({ ...source, baseUrl }) });
+  const sha = commit({ [file]: markdown, 'projects/one.yml': JSON.stringify({ ...project, httpSources: [{ ...source, baseUrl }] }) });
   const env = { ONE_READ_TOKEN: 'configured-credential', GITLAB_TOKEN: 'other-credential' };
   const hub = loadHubRepository(repo, sha, {}, env);
   expect(hub.hubSkills).toEqual([{ name: 'release-sop', markdown }]);

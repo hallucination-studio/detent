@@ -1,0 +1,31 @@
+id: jumpserver.template-job
+version: 1
+binding: jumpserver
+resourceType: jms_env
+effect: write
+carrier: http
+module: adapter.mjs
+units: { countResource: assetIds }
+perTargetAliases: true
+plan: { hook: planTemplateJob }
+render:
+  operation: execute_job
+  method: POST
+  path: /api/v1/ops/job-executions/
+  json:
+    job: { $resource: jobTemplateId }
+    parameters:
+      jms_external_key: { $meta: effectId }
+  saveTask: { idPath: /id, fallbackIdPaths: [/task_id] }
+reconcile:
+  reads:
+    - id: detail
+      operation: task_detail
+      path: /api/v1/ops/job-execution/task-detail/{task.taskId}/
+      when: { $exists: { $task: taskId } }
+    - id: search
+      operation: job_executions
+      path: /api/v1/ops/job-executions/
+      query: { job: { $resource: jobTemplateId }, limit: 50 }
+      when: { $not: { $exists: { $task: taskId } } }
+  hook: reconcileTemplateJob

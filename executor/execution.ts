@@ -6,6 +6,7 @@ import { classification, visible } from './connectors/types.ts';
 import { crossed } from './connectors/deploy.ts';
 import { plan, policy, type Registration } from './connectors/registry.ts';
 import { baseline, evidence, snapshot, type Target } from './connectors/target.ts';
+import { containsValueBindings, resolveValueBindings, type PriorStepFact } from './plan.ts';
 import { canonical, changeLimit, code, digest, Seals } from './seal.ts';
 import { dispatch, grantFor, targetDigest, type ApprovalLocation, type Authority, type CompositePreparedStep,
   type PreparedChange, type Result, type Thread, type Vote } from './change.ts';
@@ -61,8 +62,8 @@ export class Executor {
   }
 
   private resolve(owner: Partition, operation: string) {
-    // A GitLab proposal may require a separate, narrower approval audience. Never expose its read endpoint to the Lab.
-    const regs = owner.channel === 'gitlab' ? this.scoped(owner) : this.available(owner);
+    // A channel proposal may require a separate, narrower approval audience. Never expose its read endpoint to the Lab.
+    const regs = owner.channel !== 'cli' ? this.scoped(owner) : this.available(owner);
     const reg = regs.find(r => r.policy.operation === operation);
     if (!reg) throw Error('OUT_OF_SCOPE');
     return reg;
@@ -71,7 +72,8 @@ export class Executor {
   private current(c: PreparedChange) {
     const { policy, endpoint, origin } = this.resolve(c.owner, c.operation);
     if (c.policyDigest !== digest([policy, origin])) throw Error('POLICY_CHANGED');
-    const candidate = (c.payload as { candidate?: unknown })?.candidate;
+    const candidate = (c.payload as { candidate?: unknown })?.candidate ?? c.resolvedCandidate;
+    if (c.hasBindings && !c.lateBound) return { policy, endpoint };
     return { policy, endpoint: endpoint.forCandidate?.(candidate) ?? endpoint };
   }
 
@@ -90,9 +92,10 @@ export class Executor {
 
   private async freeze(id: string, owner: Partition, operation: string, input: unknown): Promise<PreparedChange> {
     const { policy: p, origin, endpoint } = this.resolve(owner, operation);
-    const live = baseline.parse(await (endpoint.forCandidate?.(input) ?? endpoint).read());
-    const proposal = plan(p, input, live);
-    if (Buffer.byteLength(canonical(proposal)) > (p.action.kind === 'git' || p.action.kind === 'gitlab_ops'
+    const scoped = endpoint.forCandidate?.(input) ?? endpoint;
+    const live = baseline.parse(await scoped.read());
+    const proposal = scoped.plan ? await scoped.plan(input, live) : plan(p, input, live);
+    if (Buffer.byteLength(canonical(proposal)) > (p.action.kind === 'git' || p.action.kind === 'adapter'
       ? changeLimit - 16384 : 48 * 1024)) throw Error('PREVIEW_LIMIT');
     const protectionEpoch = await this.stop.assertNotHeld(p.resourceScope);
     const payloadDigest = digest(proposal.payload);
@@ -119,9 +122,29 @@ export class Executor {
     owner = structuredClone(owner);
     const id = code();
     const changes: PreparedChange[] = [];
-    for (const { operation, candidate } of specs) {
+    for (const [i, { operation, candidate }] of specs.entries()) {
       if (operation === 'composite') throw Error('NESTED_COMPOSITE');
-      changes.push(await this.freeze(id, owner, operation, candidate));
+      if (!containsValueBindings(candidate, i)) {
+        changes.push(await this.freeze(id, owner, operation, candidate));
+        continue;
+      }
+      const { policy: p, origin } = this.resolve(owner, operation);
+      const { target, resourceScope, budgetKey } = p;
+      // Identical templates recur across releases. Bind their seals to the approved causal prefix, never to a grant ID.
+      const payload = { $template: candidate, priorEffects: changes.map(step => step.effectId) };
+      const expectedVersion = 'late-bound:' + i;
+      const payloadDigest = digest(payload);
+      changes.push(await this.tighten({
+        id, owner, operation, target, resourceScope, expectedVersion, payload, payloadDigest,
+        candidateTemplate: candidate, hasBindings: true,
+        effectId: digest([resourceScope, target, operation, expectedVersion, payloadDigest]),
+        units: p.action.kind === 'adapter' ? p.action.units : 1,
+        protectionEpoch: await this.stop.assertNotHeld(resourceScope),
+        baselineDigest: digest({ operation, target, expectedVersion }), policyDigest: digest([p, origin]),
+        authorizedTargetsDigest: digest([resourceScope, target, budgetKey, expectedVersion]),
+        impact: '仅使用前序步骤已核实的结果和执行记录。', stop: '前提不符就停止。', unknowns: p.unknowns,
+        level: p.level, resourceKeys: p.resourceKeys, expiresAt: new Date(Date.now() + p.ttlSeconds * 1000).toISOString(),
+      }));
     }
     const steps: CompositePreparedStep[] = changes.map(({ id, owner, ...step }, stepOrdinal) => ({ ...step, stepOrdinal }));
     if (new Set(steps.map(s => s.effectId)).size !== steps.length) throw Error('DUPLICATE_EFFECT');
@@ -231,6 +254,11 @@ export class Executor {
     }
   }
 
+  private checkDelegation(step: PreparedChange) {
+    const state = step.payload as Record<string, unknown>;
+    if (step.delegateReady === false || state.delegateReady === false) throw Error('MERGE_BLOCKED');
+  }
+
   async authorizeByPolicy(id: string, policyRef: string) {
     return this.seals.voting(id, async () => {
       const c = this.change(id);
@@ -238,14 +266,10 @@ export class Executor {
           !policyRef.trim() || Buffer.byteLength(policyRef) > 240) throw Error('INVALID_POLICY_GRANT');
       await this.delegated(c);
       for (const step of parts(c)) {
-        const { endpoint, policy: p } = this.current(step);
+        const { endpoint } = this.current(step);
+        if (step.hasBindings) continue;
         if (snapshot(await endpoint.read()) !== step.baselineDigest) throw Error('STALE');
-        const state = step.payload as Record<string, unknown>;
-        const action = p.action;
-        if (action.kind === 'gitlab_ops' && action.op === 'merge_mr' && (!state.opened || !state.conflictFree ||
-            state.draft || action.sourceBranch && action.sourceBranch !== state.sourceBranch ||
-            action.targetBranch && action.targetBranch !== state.targetBranch ||
-            !state.allRequiredJobsGreen && action.requireGreenPipeline !== false)) throw Error('MERGE_BLOCKED');
+        this.checkDelegation(step);
       }
       if (!this.bound(id)) this.bind(id, c.owner, 'policy:' + policyRef, 0);
       return this.issue(c, { policyRef, approver: 'policy:' + policyRef, source: policyRef, authorizedAt: Date.now() });
@@ -258,9 +282,13 @@ export class Executor {
     if (active.revoked || Object.entries(grant).some(([key, value]) => canonical(active[key as keyof Grant]) !== canonical(value)) ||
         (epoch || undefined) !== grant.policyEpoch)
       throw Error('GRANT_MISMATCH');
-    if (vote.policyRef) await this.delegated(c);
-    else {
-      const required = await this.requirements(c);
+    if (vote.policyRef) {
+      await this.delegated(c);
+      if (step.lateBound) await this.delegated(step);
+      this.checkDelegation(step);
+    } else {
+      const required = step.lateBound ? cohort([{ ...c, ...await this.requirements(c) }, await this.tighten(step)]) :
+        await this.requirements(c);
       const votes = this.votes(c.id);
       if (votes.length < required.minApprovers || vote.approver !== votes.map(v => v.approver).join(',')) throw Error('STALE');
       for (const v of votes) if (await this.human(c, v.source, required.eligibleApprovers, c.steps ? 'redelivery' : undefined) !== v.approver) throw Error('STALE');
@@ -304,7 +332,8 @@ export class Executor {
           resourceKeys: c.resourceKeys, businessKey: c.businessKey, intentDigest: c.payloadDigest });
     } catch (error) {
       // Another caller may own the attempt. Only that caller can abort or send.
-      if (error instanceof Error && ['BUDGET_EXCEEDED', 'DUPLICATE_EFFECT', 'PENDING_RECONCILE'].includes(error.message)) {
+      if (error instanceof Error && ['BUDGET_EXCEEDED', 'DUPLICATE_EFFECT', 'BUSINESS_KEY_CONFLICT',
+        'PENDING_RECONCILE', 'RESOURCE_KEY_BUSY'].includes(error.message)) {
         if (!this.seals.has(id + '.stale')) this.seals.put(id + '.stale', 'denied');
         await this.ledger.revokeGrant(grantId).catch(() => undefined);
         return blocked('failed');
@@ -347,8 +376,13 @@ export class Executor {
       if (!receipt || receipt.attemptId !== id || receipt.resourceScope !== c.resourceScope ||
           receipt.effectId !== c.effectId || receipt.grantId !== attempt.grantId || receipt.outcome !== attempt.state)
         return blocked('unknown');
-      return await this.result(c, receipt);
+      return await this.result(c, receipt, attempt);
     } catch { return blocked('unknown'); }
+  }
+
+  async advance(id: string): Promise<Result> {
+    const c = this.change(id);
+    return this.voted(id) ? this.reconcile(c.effectId) : this.status(id);
   }
 
   async reconcile(effectId: string): Promise<Result> {
@@ -388,9 +422,15 @@ export class Executor {
     const detail = proof.detail;
     const evidenceSummary = proof.result === 'applied' && detail &&
       (detail === 'PARTIAL_HOSTS' || /^CONCURRENT_TARGET_ADVANCE:[\w.-]{1,128}$/.test(detail)) ? detail : proof.result;
+    const evidenceDigest = digest(proof);
+    const output = outcome === 'CONFIRMED' && proof.verifiedOutput !== undefined ? {
+      verifiedOutput: proof.verifiedOutput, outputDigest: digest({ effectId, requestDigest: proof.requestDigest,
+        verifiedOutput: proof.verifiedOutput, evidenceDigest }),
+    } : undefined;
     const receipt = await this.ledger.settleAttempt({ attemptId: a.attemptId, totalCount: c.units, outcome,
-      appliedCount: proof.applied, evidenceDigest: digest(proof), evidenceSummary }, undefined, a);
-    return this.result(c, receipt);
+      appliedCount: proof.applied, evidenceDigest, evidenceSummary, ...output }, undefined, a);
+    if (output && !this.seals.has(effectId + '.output')) this.seals.put(effectId + '.output', output);
+    return this.result(c, receipt, { ...a, ...output });
   }
 
   private async compositeStatus(c: PreparedChange): Promise<Result> {
@@ -408,15 +448,66 @@ export class Executor {
       if (!r || r.attemptId !== attemptId || r.effectId !== step.effectId || r.grantId !== a.grantId ||
           r.resourceScope !== c.resourceScope || r.outcome !== a.state) return blocked('unknown');
       if (advanced(r)) return { ...blocked('partial'), receipt: r };
-      last = await this.result(step, r);
+      last = await this.result(this.savedStep(step), r, a);
       if (last.execution !== 'confirmed') return last;
     }
     return last ?? blocked('unknown');
   }
 
+  private savedStep(step: PreparedChange): PreparedChange {
+    if (!step.hasBindings) return step;
+    const data = this.seals.get<Pick<PreparedChange, 'payload' | 'payloadDigest' | 'expectedVersion' | 'baselineDigest' |
+      'lateBound' | 'resolvedCandidate' | 'condition' | 'delegateReady'> & { changeId: string }>(step.effectId + '.resolved');
+    if (data.changeId !== step.id || data.lateBound?.templateEffectId !== step.effectId ||
+        data.lateBound.templatePayloadDigest !== step.payloadDigest || digest(data.payload) !== data.payloadDigest)
+      throw Error('BINDING_MISMATCH');
+    return { ...step, ...data };
+  }
+
+  private async materializeStep(step: PreparedChange, prior: ReadonlyMap<number, PriorStepFact>) {
+    const key = step.effectId + '.resolved';
+    if (!step.hasBindings || this.seals.has(key)) return this.savedStep(step);
+    const { resolved, priorOutputDigests } = resolveValueBindings(step.candidateTemplate, prior);
+    const { policy: p, endpoint } = this.current(step);
+    const target = endpoint.forCandidate?.(resolved) ?? endpoint;
+    const live = baseline.parse(await target.read());
+    const proposal = target.plan ? await target.plan(resolved, live) : plan(p, resolved, live);
+    if (proposal.units !== step.units) throw Error('UNITS_MISMATCH');
+    const lateBound = { templateEffectId: step.effectId, templatePayloadDigest: step.payloadDigest,
+      templateVersion: step.expectedVersion, priorOutputDigests };
+    this.seals.put(key, { changeId: step.id, payload: proposal.payload, payloadDigest: digest(proposal.payload),
+      expectedVersion: live.version, baselineDigest: snapshot(live), lateBound, resolvedCandidate: resolved,
+      condition: proposal.condition, delegateReady: proposal.delegateReady });
+    return this.savedStep(step);
+  }
+
+  private output(step: PreparedChange, a: Attempt, receipt: Receipt) {
+    if (receipt.outcome !== 'CONFIRMED') return {};
+    const key = step.effectId + '.output';
+    const data = a.verifiedOutput && a.outputDigest ? a : this.seals.has(key) ? this.seals.get<Pick<PriorStepFact, 'verifiedOutput' | 'outputDigest'>>(key) : undefined;
+    if (!data?.verifiedOutput || !data.outputDigest) {
+      if (receipt.outputDigest || a.outputDigest || a.verifiedOutput) throw Error('MISSING_STEP_OUTPUT');
+      return {};
+    }
+    const { verifiedOutput, outputDigest } = data;
+    const vote = this.seals.get<Vote>(step.id + '.vote');
+    if (receipt.outputDigest && receipt.outputDigest !== outputDigest ||
+        digest({ effectId: step.effectId, requestDigest: digest(dispatch(step, vote, a.fencingEpoch)),
+          verifiedOutput, evidenceDigest: receipt.evidenceDigest }) !== outputDigest) throw Error('OUTPUT_MISMATCH');
+    return { verifiedOutput, outputDigest };
+  }
+
   private async runComposite(c: PreparedChange, vote: Vote, grant: Grant): Promise<Result> {
     const { id, resourceScope } = c;
     const binding = { reservationId: id, grantId: grant.grantId, resourceScope };
+    const prior = new Map<number, PriorStepFact>();
+    // A compatibility clock for ledgers without the timestamp column. Never replace a materialized request.
+    const clockKey = (step: PreparedChange) => (step.hasBindings ? digest([step.effectId, 'dispatch']) : step.effectId) + '.resolved';
+    const recordPrior = (i: number, step: PreparedChange, a: Attempt, receipt: Receipt) => {
+      const key = clockKey(step);
+      const dispatchedAt = a.dispatchedAt ?? (this.seals.has(key) ? this.seals.get<PriorStepFact>(key).dispatchedAt : undefined);
+      prior.set(i, { effectId: step.effectId, dispatchedAt, ...this.output(step, a, receipt) });
+    };
     let epoch: number | undefined;
     let last: Result | undefined;
     const halt = async (result: Result) => {
@@ -443,22 +534,27 @@ export class Executor {
                 receipt.grantId !== grant.grantId || receipt.outcome !== a.state || receipt.resourceScope !== resourceScope)
               return blocked('unknown');
             if (advanced(receipt)) return { ...blocked('partial'), receipt };
-            if (i === c.steps!.length - 1) last = await this.result(step, receipt);
+            const saved = this.savedStep(step);
+            recordPrior(i, saved, a, receipt);
+            if (i === c.steps!.length - 1) last = await this.result(saved, receipt, a);
             continue;
           }
           if (a.state === 'MAY_HAVE_APPLIED' || a.state === 'PARTIAL') {
-            last = await this.settle(step, vote, a);
+            const saved = this.savedStep(step);
+            last = await this.settle(saved, vote, a);
             if (last.execution !== 'confirmed') return last;
             if (advanced(last.receipt!)) return halt({ ...blocked('partial'), receipt: last.receipt });
+            recordPrior(i, saved, a, last.receipt!);
             continue;
           }
           if (a.state !== 'PREPARED') return this.status(id);
         }
         if (this.seals.has(id + '.stale')) return blocked('stale');
-        let target: Target;
+        let target: Target, materialized: PreparedChange;
         try {
-          target = this.current(step).endpoint;
-          if (!await this.preflight(c, vote, grant, target, step)) return blocked('waiting');
+          materialized = a ? this.savedStep(step) : await this.materializeStep(step, prior);
+          target = this.current(materialized).endpoint;
+          if (!await this.preflight(c, vote, grant, target, materialized)) return blocked('waiting');
         } catch {
           if (a) await this.ledger.markAborted(attemptId, 'DRIFT');
           return halt(blocked('stale'));
@@ -477,19 +573,23 @@ export class Executor {
           targetDigest: targetDigest(step), effectId: step.effectId, totalCount: step.units, resourceKeys: step.resourceKeys,
           businessKey: i === 0 ? c.businessKey : undefined, intentDigest: c.payloadDigest });
         try {
-          if (digest(this.change(id)) !== digest(c) || !await this.preflight(c, vote, grant, target, step)) throw Error('DRIFT');
+          if (digest(this.change(id)) !== digest(c) || !await this.preflight(c, vote, grant, target, materialized)) throw Error('DRIFT');
         } catch {
           await this.ledger.markAborted(attemptId, 'DRIFT');
           return halt(blocked('stale'));
         }
         await this.ledger.markMayHaveApplied(attemptId, epoch, binding);
         this.ledger.assertAvailable();
-        await target.send(dispatch(step, vote, epoch));
         const sent = await this.ledger.getAttempt(attemptId);
         if (!sent || sent.state !== 'MAY_HAVE_APPLIED') return blocked('unknown');
-        last = await this.settle(step, vote, sent);
+        if (!sent.dispatchedAt && !this.seals.has(clockKey(step)))
+          this.seals.put(clockKey(step), { dispatchedAt: new Date().toISOString() });
+        this.ledger.assertAvailable();
+        await target.send(dispatch(materialized, vote, epoch));
+        last = await this.settle(materialized, vote, sent);
         if (last.execution !== 'confirmed') return last;
         if (advanced(last.receipt!)) return halt({ ...blocked('partial'), receipt: last.receipt });
+        recordPrior(i, materialized, sent, last.receipt!);
       }
       return last ?? blocked('unknown');
     } catch (error) {
@@ -499,11 +599,11 @@ export class Executor {
     }
   }
 
-  private async result(c: PreparedChange, receipt: Receipt): Promise<Result> {
+  private async result(c: PreparedChange, receipt: Receipt, attempt: Attempt): Promise<Result> {
     const execution = receipt.outcome === 'CONFIRMED' ? 'confirmed' : receipt.outcome === 'PROVEN_NO_EFFECT'
       ? receipt.evidenceSummary === 'stale' ? 'stale' : 'failed' : 'partial';
     const recovered = execution === 'confirmed' && await this.current(c).endpoint
       .healthy(c.effectId, this.seals.get<Vote>(c.id + '.vote').authorizedAt).catch(() => false);
-    return { execution, delivery: recovered === true ? 'done' : 'blocked', receipt };
+    return { execution, delivery: recovered === true ? 'done' : 'blocked', receipt, ...this.output(c, attempt, receipt) };
   }
 }

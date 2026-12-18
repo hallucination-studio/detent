@@ -1,15 +1,16 @@
 ---
 name: release
-description: 从业务仓或 hub 的 Issue 发起跨仓发版，冻结版本、等待流水线、验证 Helm 和存活实例。
+description: 从业务仓或 hub 发版，冻结提交、等待流水线、更新配置并验证存活实例。
 ---
 
 # 一次发版
 
-1. 从业务仓或 hub 的 Issue 识别同一项目与版本。先读受保护 hub 的 projects、skills 和 capabilities，包括全部适用检查。确认发布范围、各环境 Owner 和回退锚点，查重已有分支、Tag、Release、MR 与作业。记录来源和核对时间。
-2. 读取 main 最新 SHA，按团队规则创建 release/<ver>，回读分支头。锁定同一 SHA 打 Tag 并生成 Release，复核两者内容。标签已指向别处就停。每次写入使用已登记操作和对应一次性授权。
-3. 用 register_watch 等待 gitlab_pipeline，传入 projectId、流水线编号或 ref 以及 targetSha。终态立即继续，否则结束本轮。醒来后核对 SHA、所有必需作业和镜像摘要。红灯或证据不全时停止晋级。
-4. 读懂 Helm 仓的 values 分层，只改对应环境的 image.tag。运行 helm lint 与 helm template，比对渲染前后镜像、资源和环境边界。提 dev MR，按已登记策略合入并执行 dev 更新，回读实际镜像和带时间戳的业务探针。
-5. 为 prod 单独提 Helm MR，锁定源 SHA、目标 SHA、已审核内容和作业输入。默认用一次 prepare，operation 为 composite，candidate.steps 依次列出三项，每项包含 operation 和 candidate。第一步合入 prod Helm MR，第二步通过 JumpServer Job Center 执行固定版本，第三步独立回读线上探针。核实探针能区分新旧版本。缺少任何一步的登记就停止。
-6. 默认一张三栏卡、一个短码、一次人类批准。审批人必须同时符合每步资格，检查加严时按更高人数执行。任一步未确认，或 Bot 与人工并发合并导致目标基线前移，立即停下复核。断线只按原编号查证。报告工程验证、目标回执和实际业务结果各自的证据与缺口。
+1. 用 `observe_capabilities` 核对项目和受众。按同一修订读 `projects/`、`adapters/`、`policies/`、`plans/`、`audiences/` 和 `skills/`。确认负责人、回退锚点、现有分支、Tag、Release、MR 和作业，避免重复。
+2. 用 `observe_resource` 读取 main 的完整 SHA，固定它创建 release 分支，核对分支头，再用同一 SHA 创建 Tag 和 Release。标签已指向别处就停。每项写入都需对应的预览与一次性授权。
+3. 例如等待流水线 81 时，向 `register_watch` 传入 `{"kind":"adapter","resourceKey":"example.app_repo","adapterId":"gitlab.pipeline","targetId":"81","input":{"pipelineId":81}}`。把示例换为实际值。已终态就读结果，否则结束本轮。定时复查用 `{"kind":"timer","targetId":"release-review","timeoutSeconds":600}`。醒来后重验身份、SHA、必需作业与镜像摘要。红灯或证据不足时停止晋级。
+4. 用 `observe_git_read` 核实 Helm 仓的 values 分层。只改对应环境的 image.tag。在 Lab 运行 helm lint、helm template，对照未改环境。先验证开发环境，再单独提生产 MR。main 允许 Bot 和人合并，发送前仍要检查双端基线。
+5. 读取实际计划，把 MR 编号和源、目标 SHA 填入第 0 步。调用 `prepare`，设 `operation` 为 `composite`，把有序的 `{operation, candidate}` 放入 `candidate.steps`。默认合并 Helm MR，接着用 JumpServer `job_center` 运行固定提交，最后用监控探针核对版本和时间。部署版本用 `{"$fromStep":{"stepOrdinal":0,"outputPath":"/mergeCommitSha","type":"git-commit"}}`，最早有效采样时间用 `{"$runtimeFact":{"stepOrdinal":1,"field":"dispatchedAt"}}`。不要部署浮动的 main。
+6. 使用 Argo CD 时，手动同步把同一 SHA 传给 revision，核对操作成功、Synced、Healthy 和实际版本。开启 Auto-Sync 时省去同步写入，直接查 Application，时间下限取第 0 步。两种方式都要另查业务恢复。
+7. 按卡片核对影响和退路，由同时具备各步资格的人独立决定。任何一步未确认或合并第一父提交改变，就停止后续动作。断线只用 `receipt_status` 查原编号。用 `observe_http` 或已登记的探针复验原问题，分别报告工程、执行和业务证据。
 
-把团队确认的新流程、适用范围、来源提交、最近验证时间与反例补入 hub Skill 和项目记录，走 MR 审核。下次重新获取证据和授权。
+把团队确认的流程、适用范围、来源提交、验证时间和反例写入项目记忆及受审 Skill。下次重取现场证据和授权。

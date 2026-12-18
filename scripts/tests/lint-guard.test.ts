@@ -52,3 +52,17 @@ it('requires all four documents and scans production code across the three bound
     expect(checkArchitecture(root)).toHaveLength(4);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+it('keeps vendor vocabulary outside the executor and its protocol modules', () => {
+  const file = 'executor/connectors/custom.ts';
+  for (const word of ['JumpServer', 'jumpserver_v4', 'JMS', 'Helm', 'Ansible', 'KoKo', 'argo_cd', 'GitlabOps', 'gitlab_ops', 'Jenkins', 'Harbor', 'Feishu', 'Lark'])
+    expect(inspectSource(file, '// ' + word)).toContain(file + ':1 vendor coupling in kernel');
+  for (const path of ['exchange/http', 'adapters/schema', 'relay/store', 'connectors/registry', 'hub', 'plan', 'observe',
+    'execution', 'proposals', 'service', 'change', 'seal', 'policy-eval']) {
+    const file = 'executor/' + path + '.ts';
+    expect(inspectSource(file, "const kind = 'GitHub'")).toContain(file + ':1 vendor coupling in pure kernel');
+    expect(inspectSource(file, 'class GitLabObserver {}')).toContain(file + ':1 vendor coupling in pure kernel');
+    expect(inspectSource(file, "const kind = 'adapter'; const helmet = true;")).toEqual([]);
+  }
+  expect(inspectSource('channels/gitlab/target.ts', "const kind = 'gitlab'")).toEqual([]);
+});

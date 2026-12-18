@@ -1,18 +1,19 @@
-import { parse } from 'yaml';
+import { dirname, join } from 'node:path';
+import { parseDocument, visit } from 'yaml';
 import { z } from 'zod';
-import { isPermittedServiceOrigin, type Classification } from '../gitlab/src/index.ts';
-import { httpRoutes } from './connectors/http.ts';
-import { jumpserverV4Action } from './connectors/jumpserver.ts';
-import { commit, allowsPath, branch, git, isValidRepoPath, refName, resolveRepoRevision } from './connectors/git.ts';
-import { policy } from './connectors/registry.ts';
-import { classification, visible } from './connectors/types.ts';
+import { branch, git, isValidRepoPath, refName, resolveRepoRevision } from './connectors/git.ts';
+import { policy, type Policy, type Registration } from './connectors/registry.ts';
+import type { LocalOptions, Target } from './connectors/target.ts';
+import { classification, isPermittedServiceOrigin, type Classification } from './connectors/types.ts';
+import { assertSafeJsonValue, parseSafeJson } from './adapters/json-safety.ts';
+import { computeAdapterUnits, parseAdapterManifest } from './adapters/runner.ts';
+import type { OperationAdapterManifest } from './adapters/schema.ts';
+import { samePathTemplate, type ConnectionRegistry } from './exchange/envelope.ts';
+import type { SessionOptions } from './exchange/session.ts';
+import { createAdapterTarget } from './exchange/target.ts';
 import { digest } from './seal.ts';
-import type { Sources } from './observe.ts';
+import type { BoundReadAdapter, Sources } from './observe.ts';
 
-const envKey = z.string().regex(/^[A-Z][A-Z0-9_]{1,127}$/);
-export const registration = z.strictObject({
-  http: httpRoutes.optional(), policy, origin: z.string().min(1), gitlabProjectId: z.int().positive().optional(), readKey: envKey, writeKey: envKey,
-});
 const name = z.string().regex(/^[\w.-]{1,80}$/);
 const source = z.strictObject({
   kind: z.literal('http').optional(), name, level: classification,
@@ -22,91 +23,97 @@ const source = z.strictObject({
   maxStalenessSeconds: z.int().nonnegative().default(120), windowSeconds: z.int().nonnegative().optional(),
   readTokenEnv: z.string().regex(/^[A-Z][A-Z0-9_]{1,63}_READ_TOKEN$/).optional(),
 });
-const bundle = z.strictObject({
-  http: z.array(source).default([]),
-  jumpserver: z.strictObject({
-    level: classification.optional(), allowedAssets: z.array(name).optional(), blockedAssets: z.array(name).optional(),
-    commands: z.array(name).optional(),
-  }).optional(),
-});
 const header = z.strictObject({ name: z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/), description: z.string().trim().min(1) });
 const owners = z.array(z.union([z.string().trim().min(1), z.int().positive().transform(String)])).nonempty();
-const channel = z.enum(['job_center', 'shell']);
-const projectSpec = z.strictObject({
-  id: name, appProjectId: z.int().positive(), helmProjectId: z.int().positive().optional(), ansibleProjectId: z.int().positive().optional(),
-  owners: z.strictObject({ project: owners, environments: z.record(name, z.strictObject({
-    owners, minApprovers: z.int().positive().optional(), autoApprove: z.boolean().optional(),
-  })).optional() }),
-  promotion: z.strictObject({ sourceBranch: refName, targetBranch: refName, autoMerge: z.boolean(),
-    requiredJobs: z.array(z.string().trim().min(1).max(255)).optional(), allowedPaths: branch.shape.paths.optional(), requireGreenPipeline: z.boolean().optional() }).optional(),
-  jumpserver: z.strictObject({
-    defaultUpdateChannel: channel.optional(), defaultInspectChannel: channel.optional(),
-    environments: z.record(name, z.strictObject({ assets: z.array(name).nonempty(), account: z.string().optional(),
-      autoApprove: z.boolean().optional(), minApprovers: z.int().positive().max(10).optional(),
-      projectId: z.int().positive().optional(), commitSha: commit.optional(), ref: refName.optional(),
-      updateChannel: channel.optional(), inspectChannel: channel.optional(), jobTemplateId: name.optional(),
-      playbookPath: z.string().refine(isValidRepoPath).optional(), command: z.string().optional() })).optional(),
-  }).optional(),
-  probes: z.record(name, z.strictObject({ source: name, path: z.string(), expectedFields: z.record(z.string(), z.unknown()).optional() })).optional(),
+const label = z.string().regex(/^[\w.-]{1,128}$/);
+const minimum = z.int().positive().max(10).optional();
+const resourceBinding = z.strictObject({
+  binding: label, type: label, canonicalId: z.string().min(1).max(256).optional(),
+  identity: z.record(z.string(), z.unknown()), allowedOperations: z.array(label).nonempty(),
+  level: classification.optional(), autoApprove: z.boolean().optional(), minApprovers: minimum, shared: z.boolean().optional(),
+  resourceKeys: policy.shape.resourceKeys,
 });
-const connection = z.strictObject({ name, baseUrl: source.shape.baseUrl, readTokenEnv: source.shape.readTokenEnv.unwrap(),
-  writeTokenEnv: z.string().regex(/^[A-Z][A-Z0-9_]{1,63}_WRITE_TOKEN$/), policy });
-const capability = z.union([
-  source.extend({ kind: z.enum(['http', 'http_source']) }),
-  connection.extend({ kind: z.literal('http_target'), ...httpRoutes.shape }),
-  connection.extend({ kind: z.literal('jumpserver_target') }),
-  z.strictObject({ kind: z.literal('jumpserver_template'), name, action: jumpserverV4Action }),
-]);
+const repoBinding = z.strictObject({
+  projectId: z.union([z.int().positive(), z.string().min(1).max(256)]), binding: label.optional(),
+  defaultBranch: refName.default('main'), allowedPaths: branch.shape.paths.optional(),
+  allowedBranchPrefixes: branch.shape.allowedBranchPrefixes, proposeMr: z.boolean().optional(),
+});
+const resources = z.record(name, resourceBinding).default({});
+const projectSpec = z.strictObject({
+  id: name,
+  owners: z.strictObject({ project: owners, environments: z.record(name, z.strictObject({
+    owners, minApprovers: minimum, autoApprove: z.boolean().optional(),
+  })).optional() }),
+  repositories: z.record(name, repoBinding).default({}),
+  promotion: z.strictObject({ repository: name.default('app'), sourceBranch: refName, targetBranch: refName,
+    autoMerge: z.boolean(), requiredJobs: z.array(z.string().trim().min(1).max(255)).optional(),
+    allowedPaths: branch.shape.paths.optional(), requireGreenPipeline: z.boolean().optional(),
+    openOperation: policy.shape.operation.optional(), mergeOperation: policy.shape.operation.optional() }).optional(),
+  resources, environments: z.record(name, z.strictObject({ level: classification.optional(), resources })).default({}),
+  httpSources: z.array(source).default([]), metadata: z.record(z.string(), z.unknown()).optional(),
+});
+const metadata = { id: name, description: z.string().optional() };
+const rule = z.strictObject({ ...metadata, minApprovers: minimum, requiredApprovers: owners.optional(), scopes: z.array(label).optional() });
+const plan = z.strictObject({ ...metadata, steps: z.array(z.strictObject({ operation: policy.shape.operation,
+  candidate: z.record(z.string(), z.unknown()) })).nonempty() });
+const audience = z.strictObject({ ...metadata, level: classification, destination: z.string().optional() });
+
 export type HubProjectSpec = z.infer<typeof projectSpec>;
-export interface HubCapabilityCheck { system: string; name: string; path: string; source: string }
-export interface HubCapabilityManifest { system: string; name: string; path: string; manifest: z.infer<typeof capability> }
+export type HubPolicyRule = z.infer<typeof rule>;
+export type HubPlanTemplate = z.infer<typeof plan>;
+export type HubAudiencePolicy = z.infer<typeof audience>;
+export interface HubAdapter { system: string; path: string; manifest: OperationAdapterManifest; digest: string; raw: string }
+export interface HubAdapterModule { system: string; dir: string; name: string; path: string; source: string }
+export interface HubPolicyCheck { scope: string; name: string; path: string; source: string }
 export interface HubSkill { name: string; markdown: string; scripts?: Record<string, string> }
 export interface HubRepository {
-  revision: string; sources: Sources; hubSkills: HubSkill[]; extraSecrets: string[]; targets: z.infer<typeof registration>[];
-  hubProjects: HubProjectSpec[]; hubChecks: HubCapabilityCheck[]; hubCapabilities: HubCapabilityManifest[];
+  revision: string; sources: Sources; hubSkills: HubSkill[]; extraSecrets: string[];
+  hubProjects: HubProjectSpec[]; hubAdapters: HubAdapter[]; hubAdapterModules: HubAdapterModule[];
+  hubChecks: HubPolicyCheck[]; hubPolicies: HubPolicyRule[]; hubPlans: HubPlanTemplate[]; hubAudiences: HubAudiencePolicy[];
+  rootOwners?: readonly string[];
 }
 
-// A repository may specialize an operator grant. Never resolve credentials for an unpinned destination.
-export function hubRegistrations(host: HubRepository['targets'], entries: HubRepository['targets']) {
-  const names = new Set<string>();
-  for (const entry of entries) {
-    const { operation, action, approvers, ttlSeconds, level } = entry.policy;
-    if (names.has(operation)) throw Error('DUPLICATE_OPERATION');
-    names.add(operation);
-    const pinned = host.find(r => r.policy.operation === operation);
-    const approved = (pinned ? [pinned] : host).some(candidate => {
-      const p = candidate.policy;
-      if (!visible(p.level, level) || ttlSeconds > p.ttlSeconds || approvers.some(id => !p.approvers.includes(id))) return false;
-      const permitted = p.action;
-      if (permitted.kind === 'git' && action.kind === 'git') {
-        if (action.allowedBranchPrefixes?.some(prefix => !permitted.allowedBranchPrefixes?.some(p => prefix.startsWith(p))) ||
-            action.base !== permitted.base || !action.paths.every(path => allowsPath(permitted.paths, path))) return false;
-      } else if (digest(action) !== digest(permitted)) return false;
-      return digest({ ...candidate, policy: { ...p, operation, action, approvers, ttlSeconds, level } }) === digest(entry);
-    });
-    if (!approved) throw Error('UNAPPROVED_HUB_TARGET');
+type Resource = z.infer<typeof resourceBinding>;
+function* bindings(project: HubProjectSpec) {
+  for (const [key, resource] of Object.entries(project.resources)) yield { key, resource, env: undefined };
+  for (const [env, spec] of Object.entries(project.environments))
+    for (const [key, resource] of Object.entries(spec.resources)) yield { key, resource, env };
+}
+const ownershipKey = (r: Resource) => JSON.stringify([r.binding, r.type, r.canonicalId ?? digest(r.identity)]);
+
+export function validateResourceOwnership(projects: readonly HubProjectSpec[]) {
+  const claims = new Map<string, Map<string, boolean>>();
+  for (const project of projects) for (const { resource } of bindings(project)) {
+    const key = ownershipKey(resource);
+    const owners = claims.get(key) ?? new Map<string, boolean>();
+    owners.set(project.id, resource.shared === true && owners.get(project.id) !== false);
+    if (owners.size > 1 && [...owners.values()].includes(false)) throw Error('DUPLICATE_RESOURCE_OWNERSHIP');
+    claims.set(key, owners);
   }
-  return [...host.filter(r => !names.has(r.policy.operation)), ...entries];
 }
 
 function manifest(raw: string, file: string) {
-  const data = file.endsWith('.json') ? JSON.parse(raw) : parse(raw, { maxAliasCount: 0 });
+  const doc = parseDocument(raw, { uniqueKeys: true, prettyErrors: false });
+  if (doc.errors.length || doc.warnings.length) throw Error('INVALID_YAML');
+  visit(doc, { Node(_, node) { if (node.tag) throw Error('INVALID_YAML_TAG'); } });
+  const data = file.endsWith('.json') ? parseSafeJson(raw) : doc.toJS({ maxAliasCount: 0 });
+  assertSafeJsonValue(data);
   JSON.stringify(data, (key, value) => {
     if (/(?:token|password|secret|api_?key|authorization)$/i.test(key)) throw Error('INLINE_CREDENTIAL');
     return value;
   });
   return data;
 }
-function restrict(prior?: string[], next?: string[]) {
-  return prior && next ? prior.filter(item => next.includes(item)) : prior ?? next;
-}
 
-function skillHasCredential(raw: string, secrets: readonly (string | undefined)[]) {
+function skillHasCredential(raw: string, secrets: readonly (string | undefined)[], adapter?: OperationAdapterManifest) {
   if (/-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:glpat-|sk-)[\w.-]+|\beyJ[\w-]+\.[\w-]+|https?:\/\/[^/\s@]+@|\bBearer\s+(?!<|\$)[^\s,"']+/i.test(raw))
     return true;
   const assignments = /\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)\b["']?\s*[:=]\s*["']?([^\s"',}]{8,})/gi;
+  // The parsed manifest has already rejected literal values at secret keys. Injection values name host secrets.
+  const aliases = new Set([adapter?.render, ...adapter?.pipeline ?? []].flatMap(step =>
+    step && 'secretInjections' in step ? Object.values(step.secretInjections ?? {}) : []));
   for (const [, value] of raw.matchAll(assignments)) {
-    if (!/^(?:<|\$\{|[A-Z0-9_]+$)/.test(value)) return true;
+    if (!aliases.has(value) && !/^(?:<|\$\{|[A-Z0-9_]+$)/.test(value)) return true;
   }
   return secrets.some(value => value && raw.includes(value));
 }
@@ -115,110 +122,90 @@ export function loadHubRepository(repo: string, sha: string, host: Sources = {},
   env: NodeJS.ProcessEnv = process.env): HubRepository {
   if (!/^[a-f0-9]{40}$/.test(sha) || resolveRepoRevision(repo, sha) !== sha) throw Error('INVALID_REVISION');
   const sources: Sources = { ...host, http: [...host.http ?? []] };
-  const hubSkills: HubSkill[] = [], extraSecrets: string[] = [], targets: HubRepository['targets'] = [];
-  const hubProjects: HubProjectSpec[] = [], hubChecks: HubCapabilityCheck[] = [], hubCapabilities: HubCapabilityManifest[] = [];
+  const hub: HubRepository = { revision: sha, sources, extraSecrets: [], hubSkills: [], hubProjects: [],
+    hubAdapters: [], hubAdapterModules: [], hubChecks: [], hubPolicies: [], hubPlans: [], hubAudiences: [] };
   const scripts = new Map<string, Map<string, string>>();
-  const credentials = [host.git?.readToken, host.gitlab?.readToken, host.jumpserver?.readToken, host.jumpserver?.accessKeySecret,
-    ...Object.values(host.repos ?? {}).map(r => r.readToken), ...host.http?.map(s => s.readToken) ?? [],
+  const credentials = [host.git?.readToken, ...Object.values(host.repos ?? {}).map(r => r.readToken),
+    ...host.http?.map(s => s.readToken) ?? [], ...[...host.connections?.values() ?? []].flatMap(c => c.allSecrets),
     ...Object.entries(env).filter(([key]) => /(?:TOKEN|PASSWORD|SECRET|_KEY)$/i.test(key)).map(([, value]) => value)];
-  const entries = git(repo, ['ls-tree', '-r', '-l', '-z', sha, '--', 'observe', 'targets', 'skills', 'projects', 'capabilities', 'cordis.patch.yml']).split('\0');
+  const entries = git(repo, ['ls-tree', '-r', '-l', '-z', sha], undefined, 16 << 20).split('\0');
   for (const entry of entries) {
     if (!entry) continue;
-    const item = /^(100644|100755) blob ([a-f0-9]{40}) +(\d+)\t(.+)$/u.exec(entry);
-    if (!item || Number(item[3]) > 65536) throw Error('UNSAFE_HUB_ENTRY');
-    const [, , oid, , file] = item;
-    const skill = /^skills\/([^/]+)\/SKILL\.md$/.exec(file);
+    const file = entry.slice(entry.indexOf('\t') + 1);
     if (file.split('/').includes('cordis.patch.yml')) throw Error('UNSAFE_HUB_ENTRY');
+    if (!/^(projects|adapters|policies|plans|audiences|skills)(?:\/|$)/.test(file)) continue;
+    const item = /^(?:100644|100755) blob ([a-f0-9]{40}) +(\d+)\t(.+)$/u.exec(entry);
+    if (!item || Number(item[2]) > 65536 || !isValidRepoPath(file)) throw Error('UNSAFE_HUB_ENTRY');
+    const raw = git(repo, ['cat-file', 'blob', item[1]], undefined, 65536);
+    const skill = /^skills\/([^/]+)\/SKILL\.md$/.exec(file);
     const script = /^skills\/([^/]+)\/scripts\/([a-zA-Z0-9._-]{1,64})$/.exec(file);
-    const check = /^capabilities\/([\w.-]+)\/(?:[\w.-]+\/)*checks\/([\w.-]+)\.mjs$/.exec(file);
-    const spec = /^capabilities\/([\w.-]+)\/(?:[\w.-]+\/)*[\w.-]+\.(?:yml|yaml|json)$/.exec(file);
-    const project = /^projects\/([\w.-]+)\.(?:yml|yaml|json)$/.exec(file);
-    if (!isValidRepoPath(file) || !script && /^skills\/[^/]+\/scripts\//.test(file) ||
-        !check && !spec && file.startsWith('capabilities/') && /\.(?:m?js|cjs|ts)$/.test(file)) throw Error('UNSAFE_HUB_ENTRY');
-    if (!script && !check && !project && !spec && !skill && !/^(observe|targets)\/[^/]+\.(yml|yaml|json)$/.test(file)) continue;
-    const raw = git(repo, ['cat-file', 'blob', oid], undefined, 65536);
+    const check = /^policies\/([\w.-]+)\/(?:[\w.-]+\/)*checks\/([\w.-]+)\.mjs$/.exec(file);
+    const adapter = /^adapters\/([\w.-]+)\/(?:[\w.-]+\/)*([\w.-]+)\.(yml|yaml|json|mjs)$/.exec(file);
+    const spec = /^(projects|policies|plans|audiences)\/([\w.-]+)\.(?:yml|yaml|json)$/.exec(file);
+    if (!script && !skill && !check && !adapter && !spec) throw Error('UNSAFE_HUB_ENTRY');
     try {
-      if ((script || check || project || spec) && skillHasCredential(raw, [...credentials, ...extraSecrets]))
-        throw Error('INLINE_CREDENTIAL');
+      const parsed = adapter && adapter[3] !== 'mjs' ? parseAdapterManifest(raw, file) : undefined;
+      if (skillHasCredential(raw, credentials, parsed)) throw Error('INLINE_CREDENTIAL');
       if (script) {
         const items = scripts.get(script[1]) ?? new Map<string, string>();
         items.set(script[2], raw);
         scripts.set(script[1], items);
-        continue;
-      }
-      if (check) {
-        hubChecks.push({ system: check[1], name: check[2], path: file, source: raw });
-        continue;
-      }
-      if (skill) {
+      } else if (skill) {
         const meta = /^---\r?\n([^]*?)\r?\n---(?:\r?\n|$)/.exec(raw);
         if (!meta || ['patch-replay', 'sample-freshness', 'hub-onboarding'].includes(skill[1]) ||
-            header.parse(parse(meta[1], { maxAliasCount: 0 })).name !== skill[1] ||
-            skillHasCredential(raw, [...credentials, ...extraSecrets])) throw Error('INVALID_SKILL');
-        hubSkills.push({ name: skill[1], markdown: raw });
-        continue;
-      }
-      let value = manifest(raw, file);
-      if (project) {
-        const item = projectSpec.parse(value);
-        if (item.id !== project[1] || hubProjects.some(p => p.id === item.id)) throw Error('INVALID_PROJECT');
-        hubProjects.push(item);
-        continue;
-      }
-      if (spec) {
-        const parsed = capability.parse(value);
-        hubCapabilities.push({ system: spec[1], name: parsed.name, path: file, manifest: parsed });
-        if (parsed.kind === 'jumpserver_template') continue;
-        if (parsed.kind === 'http_target' || parsed.kind === 'jumpserver_target') {
-          const { policy, baseUrl, readTokenEnv, writeTokenEnv } = parsed;
-          if (policy.action.kind !== (parsed.kind === 'http_target' ? 'http' : 'jumpserver_v4')) throw Error('INVALID_TARGET');
-          for (const key of [readTokenEnv, writeTokenEnv]) if (env[key]) extraSecrets.push(env[key]!);
-          const route = parsed.kind === 'http_target' && { readPath: parsed.readPath, writePath: parsed.writePath,
-            writeMethod: parsed.writeMethod, reconcilePath: parsed.reconcilePath, idempotencyHeader: parsed.idempotencyHeader };
-          targets.push(registration.parse({ policy, origin: baseUrl, readKey: readTokenEnv, writeKey: writeTokenEnv,
-            ...(route && { http: route }) }));
-          continue;
+            header.parse(manifest(meta[1], file)).name !== skill[1]) throw Error('INVALID_SKILL');
+        hub.hubSkills.push({ name: skill[1], markdown: raw });
+      } else if (check) {
+        hub.hubChecks.push({ scope: check[1], name: check[2], path: file, source: raw });
+      } else if (adapter) {
+        if (!parsed) hub.hubAdapterModules.push({ system: adapter[1], dir: dirname(file),
+          name: adapter[2] + '.mjs', path: file, source: raw });
+        else {
+          if (hub.hubAdapters.some(a => a.manifest.id === parsed.id)) throw Error('DUPLICATE_ADAPTER');
+          hub.hubAdapters.push({ system: adapter[1], path: file, manifest: parsed, digest: '', raw });
         }
-        value = { ...parsed, kind: 'http' };
-      }
-      if (file.startsWith('targets/')) {
-        targets.push(...z.array(registration).nonempty().parse(Array.isArray(value) ? value : [value]));
-        continue;
-      }
-      const { http, jumpserver } = bundle.parse(value?.name !== undefined ? { http: [value] } : value);
-      for (const { kind, ...spec } of http) {
-        if (sources.http!.some(item => item.name === spec.name)) throw Error('DUPLICATE_SOURCE');
-        const readToken = spec.readTokenEnv && env[spec.readTokenEnv];
-        if (readToken) extraSecrets.push(readToken);
-        sources.http!.push({ ...spec, readToken });
-      }
-      if (jumpserver) {
-        const prior = sources.jumpserver;
-        const level = jumpserver.level ?? prior?.level ?? 'confidential';
-        sources.jumpserver = { ...prior, level: prior && !visible(prior.level, level) ? prior.level : level,
-          allowedAssets: restrict(prior?.allowedAssets, jumpserver.allowedAssets),
-          commands: restrict(prior?.commands, jumpserver.commands),
-          blockedAssets: [...new Set([...prior?.blockedAssets ?? [], ...jumpserver.blockedAssets ?? []])] };
+      } else if (spec) {
+        const value = manifest(raw, file);
+        function add<T extends { id: string }>(items: T[], item: T) {
+          if (item.id !== spec![2] || items.some(p => p.id === item.id)) throw Error('INVALID_ID');
+          items.push(item);
+        }
+        switch (spec[1]) {
+          case 'projects': add(hub.hubProjects, projectSpec.parse(value)); break;
+          case 'policies': add(hub.hubPolicies, rule.parse(value)); break;
+          case 'plans': add(hub.hubPlans, plan.parse(value)); break;
+          case 'audiences': add(hub.hubAudiences, audience.parse(value)); break;
+        }
       }
     } catch { throw Error('INVALID_HUB_MANIFEST'); }
   }
+  validateResourceOwnership(hub.hubProjects);
+  for (const project of hub.hubProjects) for (const spec of project.httpSources) {
+    if (sources.http!.some(item => item.name === spec.name)) throw Error('DUPLICATE_SOURCE');
+    const readToken = spec.readTokenEnv && env[spec.readTokenEnv];
+    if (readToken) hub.extraSecrets.push(readToken);
+    sources.http!.push({ ...spec, readToken });
+  }
   for (const [name, files] of scripts) {
-    const item = hubSkills.find(s => s.name === name);
+    const item = hub.hubSkills.find(s => s.name === name);
     if (!item) throw Error('INVALID_HUB_MANIFEST');
     item.scripts = Object.fromEntries(files);
   }
-  if (sources.jumpserver && hubProjects.length) {
-    const channels = new Map<string, 'shell' | 'job_center'>();
-    for (const { jumpserver } of hubProjects) for (const spec of Object.values(jumpserver?.environments ?? {})) {
-      for (const asset of spec.assets) channels.set(asset, spec.inspectChannel ?? jumpserver?.defaultInspectChannel ?? 'shell');
-    }
-    sources.jumpserver = { ...sources.jumpserver, inspectChannels: Object.fromEntries(channels) };
-  }
-  return { revision: sha, sources, hubSkills, extraSecrets, targets, hubProjects, hubCapabilities, hubChecks };
+  for (const adapter of hub.hubAdapters) adapter.digest = digest([adapter.manifest, moduleFor(hub, adapter) ?? null]);
+  return hub;
+}
+
+function moduleFor(hub: HubRepository, adapter: HubAdapter) {
+  if (!adapter.manifest.module) return;
+  const path = join(dirname(adapter.path), adapter.manifest.module);
+  const module = hub.hubAdapterModules.find(m => m.path === path);
+  if (!module) throw Error('MISSING_ADAPTER_MODULE');
+  return module.source;
 }
 
 type Governance = Pick<HubRepository, 'hubProjects'> &
-  Partial<Pick<HubRepository, 'hubSkills' | 'hubChecks' | 'hubCapabilities' | 'targets'>> & { rootOwners?: readonly string[] };
+  Partial<Omit<HubRepository, 'revision' | 'sources' | 'extraSecrets'>>;
+
 export function verifyHubEvolution(input: {
   priorHub?: Governance; nextHub: Governance; bootstrapOwners: readonly string[];
   authorId: string; approverIds: readonly string[]; botId?: string;
@@ -229,89 +216,161 @@ export function verifyHubEvolution(input: {
   const globalOwners = prior?.rootOwners?.length ? prior.rootOwners : bootstrapOwners;
   const byId = new Map(next.hubProjects.map(p => [p.id, p]));
   if (byId.size !== next.hubProjects.length) return { ok: false, reason: 'DUPLICATE_PROJECT' };
+  try { validateResourceOwnership(next.hubProjects); }
+  catch { return { ok: false, reason: 'DUPLICATE_RESOURCE_OWNERSHIP' }; }
   for (const before of prior?.hubProjects ?? []) {
     const after = byId.get(before.id);
     if (!after || digest(before) !== digest(after)) required.push([...before.owners.project, ...bootstrapOwners]);
     byId.delete(before.id);
   }
-  const globals = (hub: Governance) => digest([hub.rootOwners, hub.hubSkills, hub.hubChecks, hub.hubCapabilities, hub.targets]);
+  const globals = (hub: Governance) => digest([hub.rootOwners, hub.hubSkills, hub.hubChecks, hub.hubAdapters,
+    hub.hubAdapterModules, hub.hubPolicies, hub.hubPlans, hub.hubAudiences,
+    hub.hubProjects.map(p => [p.id, Object.values(p.repositories).map(r => [r.binding, r.projectId]),
+      [...bindings(p)].filter(b => !b.resource.shared).map(b => [ownershipKey(b.resource), b.resource.identity])])]);
   if (!prior || !required.length || byId.size || globals(prior) !== globals(next)) required.push(globalOwners);
   if (required.some(group => !approvers.some(id => group.includes(id))))
     return { ok: false, reason: 'PRIOR_OWNER_REQUIRED' };
   return { ok: true, effectiveApprovers: approvers.filter(id => required.some(group => group.includes(id))) };
 }
 
-export function synthesizeHubProjectRegistrations(hub: Pick<HubRepository, 'hubProjects'> & Partial<Pick<HubRepository, 'sources'>>, host: {
-  domain: string; hubProjectId?: number; gitlabBaseUrl: string; gitlabReadKey: string; gitlabWriteKey: string;
-  jumpserverBaseUrl?: string; jumpserverReadKey?: string; jumpserverWriteKey?: string;
-  webhookUrl?: string; defaultLevel?: Classification; ttlSeconds?: number;
-}): z.infer<typeof registration>[] {
-  const entries: HubRepository['targets'] = [];
-  const ids = (values: string[]) => [...new Set(values.map(v => /^\d+$/.test(v) ? 'gitlab:' + v : v))];
-  for (const proj of hub.hubProjects) {
-    const { id, appProjectId: app, promotion, jumpserver, owners } = proj;
-    const hubId = host.hubProjectId ?? Number(process.env.GITLAB_PROJECT_ID || process.env.GITLAB_HUB_PROJECT_ID || process.env.DETENT_PROJECT_ID);
-    const base = { domain: host.domain, project: String(app), level: host.defaultLevel ?? 'internal',
-      callerProjects: hubId ? [String(hubId)] : [],
-      approvers: ids(owners.project), ttlSeconds: host.ttlSeconds ?? 1800,
-      unknowns: '执行结果与服务恢复情况待回读' };
-    type Policy = z.infer<typeof policy>;
-    function add(suffix: string, action: Policy['action'], options: Partial<Policy> = {}, gitlabProjectId?: number) {
-      const operation = id + '.' + suffix;
-      const connection = action.kind === 'jumpserver_v4' ?
-        { origin: host.jumpserverBaseUrl, readKey: host.jumpserverReadKey, writeKey: host.jumpserverWriteKey } :
-        { origin: host.gitlabBaseUrl, readKey: host.gitlabReadKey, writeKey: host.gitlabWriteKey, gitlabProjectId };
-      entries.push(registration.parse({ ...connection, policy: { ...base, operation, action, target: operation,
-        resourceScope: id, budgetKey: operation, ...options } }));
-    }
-    for (const [role, projectId] of [['app', app], ['helm', proj.helmProjectId], ['ansible', proj.ansibleProjectId]] as const) {
-      if (!projectId) continue;
-      add(role + '.propose_mr', { kind: 'git', base: 'main', paths: ['**'] }, {}, projectId);
-      if (role !== 'app') add(role + '.merge', { kind: 'gitlab_ops', op: 'merge_mr', projectId, targetBranch: 'main' },
-        { resourceKeys: ['gitlab-branch:' + projectId + ':main'] });
-      if (host.webhookUrl) add(role + '.configure_webhook', { kind: 'gitlab_ops', op: 'configure_webhook',
-        projectId, webhookUrl: host.webhookUrl });
-    }
-    const gitlab = { kind: 'gitlab_ops' as const, projectId: app };
-    add('app.append_commit', { ...gitlab, op: 'append_commit_cas', allowedBranchPrefixes: ['detent/'],
-      allowGateModification: false }, { delegatedAutoApprove: true });
-    if (promotion?.autoMerge) add('app.open_mr', { ...gitlab, op: 'open_mr', sourceBranch: promotion.sourceBranch,
-      targetBranch: promotion.targetBranch }, { delegatedAutoApprove: true,
-      resourceKeys: ['gitlab-mr:' + app + ':' + promotion.sourceBranch] });
-    if (promotion) add('app.promote', { ...gitlab, op: 'merge_mr', sourceBranch: promotion.sourceBranch,
-      targetBranch: promotion.targetBranch, allowedPaths: promotion.allowedPaths, requiredJobs: promotion.requiredJobs,
-      requireGreenPipeline: promotion.requiredJobs?.length ? true : promotion.requireGreenPipeline ?? true }, { delegatedAutoApprove: promotion.autoMerge,
-      resourceKeys: ['gitlab-branch:' + app + ':' + promotion.targetBranch] });
-    add('app.create_branch', { ...gitlab, op: 'create_branch' });
-    add('app.tag_release', { ...gitlab, op: 'create_tag_and_release' });
-    for (const [env, probe] of Object.entries(proj.probes ?? {})) {
-      const source = hub.sources?.http?.find(s => s.name === probe.source && s.paths.includes(probe.path));
-      if (!source || !probe.expectedFields || !Object.keys(probe.expectedFields).length) continue;
-      const group = owners.environments?.[env];
-      add('probe.' + env, { ...probe, expectedFields: probe.expectedFields, kind: 'http_probe' }, {
-        level: visible(source.level, base.level) ? base.level : source.level, approvers: ids(group?.owners ?? owners.project),
-        minApprovers: group?.minApprovers ?? 1 });
-    }
-    if (!jumpserver || !host.jumpserverBaseUrl || !host.jumpserverReadKey || !host.jumpserverWriteKey) continue;
-    for (const [env, spec] of Object.entries(jumpserver.environments ?? {})) {
-      const group = owners.environments?.[env];
-      const channel = spec.updateChannel ?? jumpserver.defaultUpdateChannel ?? 'job_center';
-      const mode = channel === 'shell' ? 'shell_command' : spec.jobTemplateId ? 'template_job' :
-        spec.playbookPath ? 'playbook_job' : 'command_job';
-      // A project can register assets for inspection before it has a trusted update command.
-      if ((mode === 'command_job' || mode === 'shell_command') && !spec.command?.trim()) continue;
-      const repo = mode === 'playbook_job' || mode === 'command_job';
-      add('jms.' + env + '.update', { kind: 'jumpserver_v4', channel, mode,
-        inspectChannel: spec.inspectChannel ?? jumpserver.defaultInspectChannel ?? 'shell',
-        assetIds: spec.assets, account: spec.account ?? 'ops', jobTemplateId: spec.jobTemplateId,
-        playbookPath: spec.playbookPath, command: spec.command,
-        ...(repo && { projectId: spec.projectId ?? (spec.playbookPath ? proj.ansibleProjectId : proj.helmProjectId) ?? app,
-          ...(spec.commitSha ? { commitSha: spec.commitSha } : { ref: spec.ref ?? 'main' }) }) },
-      { approvers: ids(group?.owners ?? owners.project), minApprovers: spec.minApprovers ?? group?.minApprovers ?? 1,
-        delegatedAutoApprove: (spec.autoApprove ?? group?.autoApprove) === true,
-        level: env === 'prod' && visible(base.level, 'confidential') ? 'confidential' : base.level,
-        resourceKeys: spec.assets.map(a => 'jms-asset:' + a) });
-    }
+interface ReadHost {
+  connections: ConnectionRegistry; callerProjects?: string[]; defaultLevel?: Classification; strictConnections?: boolean;
+}
+interface RegistrationHost extends ReadHost, SessionOptions {
+  domain: string; defaultIdentityPrefix?: string; ttlSeconds?: number;
+  makeGitTarget?: (spec: { projectId: number | string; binding?: string; policy: Policy }) =>
+    { origin: string; endpoint: Target } | undefined;
+  stateDir: string; signingKey: string; stop?: LocalOptions['stop'];
+}
+
+function callers(project: HubProjectSpec, host: ReadHost) {
+  const repos = Object.values(project.repositories).map(r => String(r.projectId));
+  return [...new Set([...repos.length ? repos : [project.id], ...host.callerProjects ?? []])];
+}
+
+// Intersect every declared step with the mounted connection. Render hooks are checked again at dispatch.
+function checkSteps(m: OperationAdapterManifest, resource: Resource, connections: ConnectionRegistry) {
+  const steps = [...m.reads ?? [], ...m.reconcile?.reads ?? [], ...m.healthy?.reads ?? [],
+    ...m.pipeline ?? [], ...(m.render && !('hook' in m.render) ? [m.render] : [])];
+  const used = new Set([m.binding]);
+  function check(binding: string, id: string, type: string, effect: string, method?: string, path?: string) {
+    used.add(binding);
+    const c = connections.get(binding)?.envelope;
+    if (!c) return;
+    const op = c.operations.find(o => o.id === id);
+    if (c.binding !== binding || !op || op.resourceType !== type || op.effect !== effect ||
+        ('method' in op ? op.method !== method || !path || !samePathTemplate(op.pathTemplate, path) : !!method)) throw Error('OPERATION_DENIED');
   }
-  return entries;
+  const slots = new Set(Object.keys(resource.identity));
+  function requireSlots(value: unknown, available: Set<string>) {
+    for (const [, key] of JSON.stringify(value).matchAll(/\{resource\.([\w.-]+)\}/g))
+      if (!available.has(key)) throw Error('MISSING_RESOURCE_SLOT');
+  }
+  function mappedSlots(mapping?: Record<string, string>) {
+    const available = new Set(slots);
+    for (const [to, from] of Object.entries(mapping ?? {})) {
+      if (!slots.has(from)) throw Error('MISSING_RESOURCE_SLOT');
+      available.add(to);
+    }
+    return available;
+  }
+  requireSlots([m.plan, m.verify, m.healthy?.verify], slots);
+  for (const s of steps) {
+    const binding = s.binding ?? m.binding, type = s.resourceType ?? m.resourceType;
+    if ('carrier' in s && s.carrier === 'ssh') check(binding, s.operation, type, m.effect === 'write' ? 'write' : 'read');
+    else {
+      const effect = 'effect' in s && s.effect || (['GET', 'HEAD'].includes(s.method) ? 'read' : 'write');
+      if (effect === 'write' && m.effect !== 'write') throw Error('WRITE_DENIED');
+      check(binding, s.operation ?? m.id, type, effect, s.method, s.path);
+      if ('multipart' in s) for (const part of s.multipart ?? []) if ('archive' in part) {
+        const a = part.archive;
+        requireSlots(a, mappedSlots(a.resourceOverride));
+        if (a.binding && a.operation) check(a.binding, a.operation, a.resourceType ?? m.resourceType, 'read', 'GET', a.path);
+      }
+    }
+    const available = mappedSlots('resourceOverride' in s ? s.resourceOverride : undefined);
+    if ('forEachResource' in s && s.forEachResource && slots.has(s.forEachResource)) {
+      available.add('item');
+      available.add(s.forEachResource + '_item');
+    }
+    requireSlots('multipart' in s ? { ...s, multipart: s.multipart?.filter(p => !('archive' in p)) } : s, available);
+  }
+  return [...used];
+}
+
+function resolveBindings(hub: HubRepository, host: ReadHost) {
+  validateResourceOwnership(hub.hubProjects);
+  const adapters = new Map(hub.hubAdapters.map(a => [a.manifest.id, a]));
+  const unconfigured = new Set<string>(), names = new Set<string>();
+  const bound = hub.hubProjects.flatMap(project => [...bindings(project)].flatMap(({ key, env, resource }) =>
+    resource.allowedOperations.flatMap(adapterId => {
+      const adapter = adapters.get(adapterId);
+      if (!adapter) throw Error('UNKNOWN_ADAPTER');
+      const { manifest } = adapter;
+      if (manifest.binding !== resource.binding || manifest.resourceType !== resource.type) throw Error('ADAPTER_BINDING_MISMATCH');
+      const used = checkSteps(manifest, resource, host.connections);
+      const missing = used.filter(id => !host.connections.has(id));
+      if (missing.length) {
+        if (host.strictConnections) throw Error('MISSING_CONNECTION');
+        for (const id of missing) unconfigured.add(id);
+        return [];
+      }
+      const connection = host.connections.get(resource.binding)!.envelope;
+      if (connection.binding !== resource.binding || connection.carrier !== 'http' && manifest.carrier === 'http')
+        throw Error('ADAPTER_BINDING_MISMATCH');
+      const levels = [host.defaultLevel ?? 'internal', env && project.environments[env].level, resource.level, manifest.level,
+        ...used.map(id => host.connections.get(id)!.envelope.level)];
+      const level = classification.options.findLast(l => levels.includes(l))!;
+      const resourceKey = [project.id, ...(env ? [env] : []), key].join('.');
+      const operation = resourceKey + '.' + adapterId;
+      if (names.has(operation)) throw Error('DUPLICATE_OPERATION');
+      names.add(operation);
+      const read: BoundReadAdapter = { key: resourceKey, adapterId, projectId: project.id, callerProjects: callers(project, host),
+        manifest, moduleSource: moduleFor(hub, adapter), resourceSlots: resource.identity, level };
+      return [{ project, env, resource, operation, adapter, read, connection }];
+    })));
+  return { bound, readAdapters: bound.filter(b => b.read.manifest.effect !== 'write').map(b => b.read),
+    unconfigured: [...unconfigured] };
+}
+
+export function synthesizeHubReadAdapters(hub: HubRepository, connections: ConnectionRegistry,
+  options: Omit<ReadHost, 'connections'> = {}) {
+  return resolveBindings(hub, { ...options, connections }).readAdapters;
+}
+
+export function synthesizeHubRegistrations(hub: HubRepository, host: RegistrationHost) {
+  const { bound, readAdapters, unconfigured } = resolveBindings(hub, host);
+  const registrations: Registration[] = [];
+  function base(project: HubProjectSpec, operation: string, owners = project.owners.project) {
+    return { domain: host.domain, operation, target: operation, budgetKey: operation, resourceScope: project.id,
+      project: String(Object.values(project.repositories)[0]?.projectId ?? project.id), callerProjects: callers(project, host),
+      approvers: [...new Set(owners.map(id => /^\d+$/.test(id) ? (host.defaultIdentityPrefix ?? 'uid:') + id : id))],
+      level: host.defaultLevel ?? 'internal', ttlSeconds: host.ttlSeconds ?? 1800, unknowns: '执行结果与服务恢复情况待回读' };
+  }
+  if (host.makeGitTarget) for (const project of hub.hubProjects) for (const [role, repo] of Object.entries(project.repositories)) {
+    if (repo.proposeMr === false) continue;
+    const p = policy.parse({ ...base(project, project.id + '.' + role + '.propose_mr'), action: {
+      kind: 'git', base: repo.defaultBranch, paths: repo.allowedPaths ?? ['**'],
+      ...(repo.allowedBranchPrefixes && { allowedBranchPrefixes: repo.allowedBranchPrefixes }) } });
+    const gitTarget = host.makeGitTarget({ projectId: repo.projectId, binding: repo.binding, policy: p });
+    if (gitTarget) registrations.push({ policy: p, ...gitTarget });
+  }
+  for (const { project, env, resource, operation, adapter, read, connection } of bound) {
+    const { manifest: m, level, moduleSource, resourceSlots } = read;
+    if (m.effect === 'read') continue;
+    const group = env ? project.owners.environments?.[env] : undefined;
+    const p = policy.parse({ ...base(project, operation, group?.owners), level,
+      minApprovers: Math.max(resource.minApprovers ?? 1, group?.minApprovers ?? 1),
+      delegatedAutoApprove: (resource.autoApprove ?? group?.autoApprove) === true && group?.autoApprove !== false,
+      resourceKeys: resource.resourceKeys ?? [digest(ownershipKey(resource))],
+      action: { kind: 'adapter', adapterId: m.id, adapterDigest: adapter.digest, binding: resource.binding,
+        carrier: m.carrier, effect: m.effect, resourceType: resource.type, resourceSlots, inputSchema: m.input,
+        units: computeAdapterUnits(m, resourceSlots) } });
+    const origin = connection.carrier === 'http' ? connection.origin : 'ssh://' + connection.host + ':' + connection.port;
+    const endpoint = createAdapterTarget({ ...host, stateDir: join(host.stateDir, digest(operation)), policy: p, manifest: m, moduleSource, resourceSlots,
+      extraSecrets: [...host.extraSecrets ?? [], ...hub.extraSecrets] });
+    registrations.push({ policy: p, origin, endpoint });
+  }
+  if (new Set(registrations.map(r => r.policy.operation)).size !== registrations.length) throw Error('DUPLICATE_OPERATION');
+  return { registrations, readAdapters, unconfigured };
 }

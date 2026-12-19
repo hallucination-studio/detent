@@ -1,5 +1,5 @@
 {
-  "entry": ["{clearinghouse,effects,runtime,gitlab,storage}/src/index.ts", "runtime/src/helper/main.ts", "executor/index.ts", "colleague/soul.ts", "colleague/engineering/*.ts", "channels/*/main.ts"],
+  "entry": ["{clearinghouse,effects,runtime,gitlab,storage}/src/index.ts", "runtime/src/helper/main.ts", "runtime/src/runtime/main.ts", "executor/index.ts", "colleague/soul.ts", "colleague/engineering/*.ts", "channels/*/main.ts"],
   "project": ["{clearinghouse,effects,runtime,gitlab,storage,scripts,colleague,executor,channels}/**/*.ts"],
   "ignoreDependencies": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-mcp-manager", "@deepseek-ai/dsh-sdk-app", "@deepseek-ai/dsh-tool-session-query", "cron-parser", "unbash"]
 }

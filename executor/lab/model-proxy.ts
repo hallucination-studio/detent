@@ -57,6 +57,7 @@ export async function createModelProxy(options: {
     if (!grant) { res.writeHead(401).end(); return; }
     const incoming = await jsonBody(req, 8 * 1024 * 1024);
     let modelName: string, requestedTokens: number;
+    let upstreamBody: Record<string, unknown>;
     if (compat) {
       const parsed = chatRequest.safeParse(incoming);
       if (!parsed.success || !grant.allowedModels.includes(parsed.data.model)) { res.writeHead(403).end(); return; }
@@ -68,6 +69,43 @@ export async function createModelProxy(options: {
       }
       modelName = parsed.data.model;
       requestedTokens = parsed.data.max_tokens ?? parsed.data.max_completion_tokens ?? grant.maxOutputTokensPerRequest;
+      // Reconstruct strictly from allowlisted fields; drop any undeclared keys (e.g. plugin inventories).
+      const d = parsed.data;
+      const streamOpts = d.stream_options && typeof d.stream_options === 'object' && !Array.isArray(d.stream_options)
+        ? { ...d.stream_options as Record<string, unknown>, include_usage: true }
+        : { include_usage: true };
+      upstreamBody = {
+        model: d.model,
+        stream: d.stream,
+        messages: d.messages.map(m => ({
+          role: m.role,
+          ...(m.content !== undefined ? { content: m.content } : {}),
+          ...('name' in m && typeof m.name === 'string' ? { name: m.name } : {}),
+          ...('tool_call_id' in m && typeof m.tool_call_id === 'string' ? { tool_call_id: m.tool_call_id } : {}),
+          ...('tool_calls' in m && Array.isArray(m.tool_calls) ? { tool_calls: m.tool_calls } : {}),
+        })),
+        stream_options: streamOpts,
+        ...(d.max_tokens !== undefined ? { max_tokens: d.max_tokens } : {}),
+        ...(d.max_completion_tokens !== undefined ? { max_completion_tokens: d.max_completion_tokens } : {}),
+        ...(d.temperature !== undefined ? { temperature: d.temperature } : {}),
+        ...(d.top_p !== undefined ? { top_p: d.top_p } : {}),
+        ...(d.stop !== undefined ? { stop: d.stop } : {}),
+        ...(d.tools !== undefined ? { tools: d.tools.map(t => ({
+          type: t.type,
+          function: {
+            name: t.function.name,
+            ...('description' in t.function && typeof t.function.description === 'string' ? { description: t.function.description } : {}),
+            ...('parameters' in t.function && t.function.parameters !== undefined ? { parameters: t.function.parameters } : {}),
+            ...('strict' in t.function && typeof t.function.strict === 'boolean' ? { strict: t.function.strict } : {}),
+          },
+        })) } : {}),
+        ...(d.tool_choice !== undefined ? { tool_choice: d.tool_choice } : {}),
+        ...(d.parallel_tool_calls !== undefined ? { parallel_tool_calls: d.parallel_tool_calls } : {}),
+        ...(d.reasoning_effort !== undefined ? { reasoning_effort: d.reasoning_effort } : {}),
+        ...(d.enable_thinking !== undefined ? { enable_thinking: d.enable_thinking } : {}),
+        ...(d.thinking_budget !== undefined ? { thinking_budget: d.thinking_budget } : {}),
+        ...(d.prompt_cache_key !== undefined ? { prompt_cache_key: d.prompt_cache_key } : {}),
+      };
     } else {
       const parsed = request.safeParse(incoming);
       if (!parsed.success || !grant.allowedModels.includes(parsed.data.model)) { res.writeHead(403).end(); return; }
@@ -84,6 +122,29 @@ export async function createModelProxy(options: {
       }
       modelName = parsed.data.model;
       requestedTokens = parsed.data.max_tokens;
+      // Reconstruct strictly from allowlisted fields; drop any undeclared keys (e.g. dsh_plugin_packages).
+      const d = parsed.data;
+      upstreamBody = {
+        model: d.model,
+        max_tokens: d.max_tokens,
+        stream: d.stream,
+        messages: d.messages.map(m => ({ role: m.role, content: m.content })),
+        ...(d.system !== undefined ? { system: d.system } : {}),
+        ...(d.thinking !== undefined ? { thinking: d.thinking } : {}),
+        ...(d.temperature !== undefined ? { temperature: d.temperature } : {}),
+        ...(d.top_p !== undefined ? { top_p: d.top_p } : {}),
+        ...(d.top_k !== undefined ? { top_k: d.top_k } : {}),
+        ...(d.stop_sequences !== undefined ? { stop_sequences: d.stop_sequences } : {}),
+        ...(d.tools !== undefined ? { tools: d.tools.map(t => ({
+          name: t.name,
+          input_schema: t.input_schema,
+          ...(t.type !== undefined ? { type: t.type } : {}),
+          ...('description' in t && typeof t.description === 'string' ? { description: t.description } : {}),
+        })) } : {}),
+        ...(d.tool_choice !== undefined ? { tool_choice: d.tool_choice } : {}),
+        ...(d.output_config !== undefined ? { output_config: d.output_config } : {}),
+        ...(d.metadata !== undefined ? { metadata: d.metadata } : {}),
+      };
     }
     if (!modelName || options.eligible && !await options.eligible() || grants.get(raw) !== grant) {
       res.writeHead(401).end();
@@ -101,15 +162,6 @@ export async function createModelProxy(options: {
       : { 'x-api-key': options.apiKey, 'anthropic-version': '2023-06-01',
         ...(String(req.headers['anthropic-beta']).split(',').includes('mid-conversation-tool-changes-2026-07-01')
           ? { 'anthropic-beta': 'mid-conversation-tool-changes-2026-07-01' } : {}), 'content-type': 'application/json' };
-    const upstreamBody = compat && incoming && typeof incoming === 'object'
-      ? {
-        ...incoming as Record<string, unknown>,
-        stream_options: {
-          ...((incoming as { stream_options?: Record<string, unknown> }).stream_options ?? {}),
-          include_usage: true,
-        },
-      }
-      : incoming;
     const response = await fetch(upstream, {
       method: 'POST', redirect: 'error', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(120_000)]),
       headers,

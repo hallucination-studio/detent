@@ -1,0 +1,149 @@
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ExecutionError } from '../execution/types.js';
+
+/** Zone 1 credentials that must NEVER exist in Zone 2 (detent-runtime). */
+export const FORBIDDEN_RUNTIME_SECRETS = [
+  'DEEPSEEK_API_KEY',
+  'GITLAB_READ_TOKEN',
+  'GITLAB_COLLAB_TOKEN',
+  'GITLAB_TOKEN',
+  'GITLAB_WEBHOOK_SECRET',
+  'GITLAB_WEBHOOK_TOKEN',
+  'JUMPSERVER_READ_TOKEN',
+  'JUMPSERVER_SECRET',
+  'MONITORING_READ_TOKEN',
+  'MYSQL_PASSWORD',
+  'DETENT_CONTROL_MYSQL_PASSWORD',
+  'DETENT_CLEARINGHOUSE_MYSQL_PASSWORD',
+  'DETENT_KILL_SWITCH_MYSQL_PASSWORD',
+  'DETENT_KILL_SWITCH_SECRET',
+  'DETENT_LEDGER_KEY',
+  'DETENT_CARD_KEY',
+  'DETENT_CHANGE_KEY',
+  'DETENT_TARGETS',
+  'DETENT_TARGET_WRITE_KEY',
+  'DETENT_WORKER_SECRET',
+  'AWS_SECRET_ACCESS_KEY',
+  'SSH_AUTH_SOCK',
+] as const;
+
+/**
+ * Fail closed if any Zone 1 credential or host signing key leaks into Zone 2 process env.
+ */
+export function assertZeroExternalSecrets(env: NodeJS.ProcessEnv = process.env): void {
+  const leaked = FORBIDDEN_RUNTIME_SECRETS.filter(key => {
+    const val = env[key];
+    return typeof val === 'string' && val.length > 0;
+  });
+  if (leaked.length > 0) {
+    throw new ExecutionError(
+      'RUNTIME_SECRET_LEAK',
+      `Zone 2 detent-runtime refused startup: forbidden env vars present: ${leaked.join(', ')}`,
+    );
+  }
+}
+
+/** Explicit allowlist of DSH plugins permitted inside Zone 2 colleague profile (no dsh-base/sdk-app blacklist). */
+export const ALLOWLIST_RUNTIME_PLUGINS = [
+  '@deepseek-ai/dsh-sdk-app',
+  '@deepseek-ai/dsh-sdk-jsonrpc-server',
+  '@deepseek-ai/dsh-session-persistence-jsonl',
+  '@deepseek-ai/dsh-session-query-sqlite',
+  '@deepseek-ai/dsh-tool-session-query',
+  '@deepseek-ai/dsh-skill-filesystem',
+  '@deepseek-ai/dsh-mcp-manager',
+  '@deepseek-ai/dsh-fs-ssh',
+  '@deepseek-ai/dsh-subprocess-ssh',
+  '@deepseek-ai/dsh-sandbox-ssh',
+] as const;
+
+export const FORBIDDEN_RUNTIME_PLUGINS = [
+  'web',
+  'web-fetch-http',
+  'tool-web',
+  'web-search-deepseek',
+  'web-deepseek-api',
+  'session-telemetry-otel',
+  'session-log-deepseek',
+  'plugin-package-inventory-deepseek',
+  'plugin-manager',
+  'tool-plugin-manager',
+  'config-editor',
+  'settings',
+  'hmr',
+  'cordis-host-runner',
+  'tool-cordis',
+  'typert',
+  'typert-loader',
+  'typert-gateway',
+  'remote-access',
+  'office-kit',
+  'tool-document',
+  'skill-office',
+  'agent-team',
+  'tool-agent-team',
+  'action-cards',
+  'creation-recommendations',
+  'plugin-recommendations',
+] as const;
+
+export interface ColleagueRuntimeProfileOptions {
+  /** Logical workspace path inside Zone 3 (always /workspace/project by default). */
+  workspaceCwd?: string;
+  /** Bundled trusted skill directory owned by Zone 2 (read-only). */
+  bundledSkillDir?: string;
+  /** Model proxy endpoint issued by Zone 1 (never direct external LLM API). */
+  modelProxyUrl: string;
+  /** Lease-scoped Observe MCP endpoint issued by Zone 1. */
+  observeUrl?: string;
+  /** Clean empty directory for Zone 2 invocation processCwd (avoids loading untrusted <cwd>/.env). */
+  processCwd?: string;
+}
+
+export interface ColleagueRuntimeProfileSpec {
+  readonly processCwd: string;
+  readonly logicalCwd: string;
+  readonly allowlistPlugins: readonly string[];
+  readonly maxTokensAsSuccess: false;
+  readonly startupWaitMs: number;
+  readonly bundledSkillDir?: string;
+  readonly modelProxyUrl: string;
+  readonly observeUrl?: string;
+  readonly resolveRemoteRg: 'remote-path-only';
+}
+
+/**
+ * Construct the explicit allowlist Zone 2 runtime profile specification.
+ * Splits `processCwd` (clean empty dir in Zone 2) from `logicalCwd` (`/workspace/project` in Zone 3),
+ * keeping `credentials-local` from ever reading `<repo>/.env` and disabling host `rg` path assumptions.
+ */
+export function buildColleagueRuntimeProfile(options: ColleagueRuntimeProfileOptions): ColleagueRuntimeProfileSpec {
+  const modelUrl = new URL(options.modelProxyUrl);
+  if (modelUrl.search || modelUrl.hash || modelUrl.username || modelUrl.password) {
+    throw new ExecutionError('INVALID_MODEL_PROXY_URL', 'modelProxyUrl must not contain query, hash, or userinfo');
+  }
+  if (options.observeUrl !== undefined) {
+    const obs = new URL(options.observeUrl);
+    if (obs.search || obs.hash || obs.username || obs.password) {
+      throw new ExecutionError('INVALID_OBSERVE_URL', 'observeUrl must not contain query, hash, or userinfo');
+    }
+  }
+  const logicalCwd = options.workspaceCwd ?? '/workspace/project';
+  if (!logicalCwd.startsWith('/') || logicalCwd.includes('..') || /[\0\r\n]/.test(logicalCwd)) {
+    throw new ExecutionError('INVALID_WORKSPACE_CWD', `Invalid Zone 3 logical cwd: ${logicalCwd}`);
+  }
+  const processCwd = options.processCwd ?? mkdtempSync(join(tmpdir(), 'detent-rt-cwd-'));
+  return {
+    processCwd,
+    logicalCwd,
+    allowlistPlugins: ALLOWLIST_RUNTIME_PLUGINS,
+    maxTokensAsSuccess: false,
+    startupWaitMs: 5000,
+    ...(options.bundledSkillDir ? { bundledSkillDir: options.bundledSkillDir } : {}),
+    modelProxyUrl: modelUrl.href,
+    ...(options.observeUrl ? { observeUrl: options.observeUrl } : {}),
+    resolveRemoteRg: 'remote-path-only',
+  };
+}

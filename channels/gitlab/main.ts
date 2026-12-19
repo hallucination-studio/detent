@@ -1,6 +1,6 @@
 import { join } from 'node:path';
 import { GitLabClient } from '../../gitlab/src/index.ts';
-import { closeProcessWorkerBroker, ensureProcessWorkerBroker } from '../../runtime/src/index.ts';
+import { assertSupportedDriver } from '../../runtime/src/index.ts';
 import { createRoleMysqlClient } from '../../storage/src/index.ts';
 import { RelayStore } from '../../executor/relay/store.ts';
 import { AdapterObserver, EphemeralSecretStore, classification, visible, loadHubRepository, synthesizeHubReadAdapters,
@@ -15,7 +15,7 @@ import { execution } from '../executor.ts';
 
 async function main() {
   const env = process.env;
-  await ensureProcessWorkerBroker(env);
+  assertSupportedDriver(env);
   const config = configuration(env.DETENT_GIT_REPO);
   const { settings, ...connection } = gitlabSettings();
   const routing = projectRouting(settings.projectId);
@@ -69,7 +69,7 @@ async function main() {
     ackTimeoutMs: Number(env.GITLAB_WEBHOOK_ACK_MS ?? 5000),
     host: env.HOST ?? '127.0.0.1', port: Number(env.PORT ?? 3000),
   });
-  const shutdown = async () => { await server.close(); await Promise.all([brain.close(), closeProcessWorkerBroker(), trusted?.close(), control && control.close()]); };
+  const shutdown = async () => { await server.close(); await Promise.all([brain.close(), trusted?.close(), control && control.close()]); };
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
 }

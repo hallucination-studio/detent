@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
 import { installProfile } from '../../colleague/profile.ts';
-import { ensureProcessWorkerBroker, selectIsolationDriver, type IsolationDriver, type IsolationLaunch } from '../../runtime/src/index.ts';
+import { assertSupportedDriver, selectIsolationDriver, type IsolationDriver, type IsolationLaunch } from '../../runtime/src/index.ts';
 import { materializeReadOnlySnapshot, syncRepoMirror } from '../connectors/git.ts';
 import { loadHubRepository, synthesizeHubReadAdapters, type HubProjectSpec } from '../hub.ts';
 import { isPermittedServiceOrigin, responseBytes, visible, redactOutbound } from '../connectors/types.ts';
@@ -29,6 +29,7 @@ export interface LabConfig {
   sessionId?: string;
   watchTools?: WatchTools;
   skillContracts?: SkillContracts;
+  maxSnapshots?: number;
   testDriver?: IsolationDriver;
 }
 
@@ -44,7 +45,7 @@ function validAlias(alias: string) {
   return /^[a-zA-Z0-9._-]{1,64}$/.test(alias) && !['.', '..', '.git'].includes(alias.toLowerCase());
 }
 
-export async function syncHubProjectSnapshots(config: Pick<LabConfig, 'memoryDir' | 'callerProjects' | 'sources'>,
+export async function syncHubProjectSnapshots(config: Pick<LabConfig, 'memoryDir' | 'callerProjects' | 'sources' | 'maxSnapshots'>,
   identity: LabIdentity, root: string, projects: readonly HubProjectSpec[], gitlabConn: ResolvedConnection) {
   const repoSnapshots: RepoSnapshot[] = [];
   const { envelope, readAuth } = gitlabConn;
@@ -66,7 +67,11 @@ export async function syncHubProjectSnapshots(config: Pick<LabConfig, 'memoryDir
   } catch { return repoSnapshots; }
 
   const entries = selected.flatMap(project => Object.entries(project.repositories).map(([role, repo]) => ({ project, role, repo })));
-  for (const { project, role, repo } of entries.slice(0, 8)) {
+  const maxSnapshots = config.maxSnapshots ?? 64;
+  if (entries.length > maxSnapshots) {
+    throw Error(`SNAPSHOT_LIMIT_EXCEEDED: ${entries.length} > ${maxSnapshots}`);
+  }
+  for (const { project, role, repo } of entries) {
     const alias = selected.length === 1 ? role : project.id + '--' + role;
     if (!validAlias(alias) || repo.binding && repo.binding !== envelope.binding) continue;
     try {
@@ -123,7 +128,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     if ((skills + sep).startsWith(memory.root + sep) || (memory.root + sep).startsWith(skills + sep))
       throw Error('OVERLAPPING_SKILLS');
   }
-  if (!testDriver) await ensureProcessWorkerBroker();
+  if (!testDriver) assertSupportedDriver();
   const driver = testDriver ?? selectIsolationDriver();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'detent-lab-')));
   const ttlMs = 15 * 60_000;

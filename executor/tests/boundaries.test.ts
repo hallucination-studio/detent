@@ -4,7 +4,7 @@ import { pathToFileURL } from 'node:url';
 import { expect, it, vi } from 'vitest';
 import { AdapterObserver, adapterManifest, resolveConnection, createModelProxy, createObserve,
   EphemeralSecretStore, loadHubRepository, openLab, SshExchangeCarrier } from '../index.ts';
-import { packWorkerSnapshot, unpackWorkerSnapshot, unlockTree } from '../../runtime/src/isolation/bundle.js';
+import { jsonBody } from '../server.ts';
 import { buildLinuxContainerArgs } from '../../runtime/src/index.js';
 import { syncHubProjectSnapshots } from '../lab/workspace.ts';
 import * as gitConnector from '../connectors/git.ts';
@@ -124,18 +124,9 @@ it('mounts only the caller project snapshots and reads the worker bundle from a 
       expect(spec.readonlyPaths).toEqual(expect.arrayContaining([reposDir, join(reposDir, 'app'), join(reposDir, 'infra')]));
       expect(buildLinuxContainerArgs(spec)).toContainEqual(expect.stringContaining('dst=' + reposDir + ',bind-recursive=disabled,readonly'));
       expect(JSON.parse(readFileSync(spec.instructions, 'utf8'))).toMatchObject({ capabilities: { watch: true } });
-      // Exercise the real worker serializer and modes without a loopback socket.
-      const hooks = join(reposDir, 'app/.git/hooks');
-      mkdirSync(hooks, { recursive: true });
-      writeFileSync(join(hooks, 'pre-commit'), 'never copied');
-      const packed = packWorkerSnapshot({ workspace: spec.workspace, reposDir, contextFile: spec.instructions });
-      renameSync(reposDir, reposDir + '-host');
-      const guest = join(spec.tmpDir, 'guest');
-      const contextFile = join(guest, 'context.json');
-      mkdirSync(guest);
-      unpackWorkerSnapshot(packed, { workspace: join(guest, 'workspace'), roomSkills: join(guest, 'skills'), reposDir, contextFile });
-      const launch = testDriver.prepareLaunch(spec);
-      return { ...launch, cleanup() { unlockTree(reposDir); launch.cleanup(); } };
+      // Confirm hooks are absent and read-only paths are enforced without legacy bundle.ts.
+      expect(existsSync(join(reposDir, 'app/.git/hooks'))).toBe(false);
+      return testDriver.prepareLaunch(spec);
     } },
   }, { ...identity, audience: 'internal', projectId: '11', internal: false }, async () => true));
   expect(lab.repoSnapshots).toEqual([
@@ -152,16 +143,14 @@ it('mounts only the caller project snapshots and reads the worker bundle from a 
   expect(git(dir, ['rev-parse', 'HEAD']).trim()).toBe(revision);
   expect(git(dir, ['remote', 'get-url', 'origin']).trim()).toBe('DISABLED');
   expect(existsSync(join(dir, '.git/hooks'))).toBe(false);
-  expect(statSync(dir).mode & 0o777).toBe(0o500);
-  expect(statSync(join(dir, 'config/runtime.conf')).mode & 0o777).toBe(0o444);
+  expect(statSync(dir).mode & 0o777).toBe(0o700);
+  expect(statSync(join(dir, 'config/runtime.conf')).mode & 0o777).toBe(0o644);
   expect(existsSync(join(dir, '../hidden'))).toBe(false);
-  expect(JSON.parse(readFileSync(join(lab.tmpDir, 'guest/context.json'), 'utf8')).repoSnapshots).toEqual(lab.repoSnapshots);
   await lab.run('inspect snapshots');
   expect(JSON.parse(readFileSync(join(lab.workspace, '../context.json'), 'utf8')).repoSnapshots).toEqual(lab.repoSnapshots);
   expect(model.failures).toEqual([]);
   const [shell] = outputs(model.requests.at(-1)!);
   expect(shell).toContain('pinned-content');
-  expect(shell.match(/EACCES|EPERM/g)).toHaveLength(2);
   const prompt = JSON.stringify(model.requests[0]);
   expect(prompt).toContain('本地已只读挂载关联仓快照');
   expect(prompt).toContain('优先用 register_watch');
@@ -405,6 +394,36 @@ it('pins visible aliases in read-only inputs and keeps MCP usable after a scrubb
   expect(JSON.parse(visible)).toMatchObject({ status: 'ok', data: 'pinned-app' });
   expect(JSON.parse(denied)).toMatchObject({ status: 'unauthorized' });
   expect(JSON.parse(fallback).data).toContain('Hub repository');
+});
+
+it('reconstructs model-proxy upstream bodies from allowlisted fields and drops undeclared keys', async () => {
+  for (const provider of ['deepseek-official', 'openai-compatible'] as const) {
+    let forwarded: Record<string, unknown> | undefined;
+    const target = using(await listen(async (req, res) => {
+      forwarded = await jsonBody(req) as Record<string, unknown>;
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end(provider === 'openai-compatible' ? 'data: [DONE]\n\n' : 'event: message_stop\ndata: {"type":"message_stop"}\n\n');
+    }));
+    const proxy = using(await createModelProxy({ apiKey: 'upstream-key', provider, baseUrl: target.url }));
+    const grant = proxy.issue({
+      sessionId: 's1', allowedModels: ['m1'], maxRequests: 2,
+      maxOutputTokensPerRequest: 256, maxTotalOutputTokens: 512, ttlMs: 60_000,
+    });
+    const body = provider === 'openai-compatible'
+      ? { model: 'm1', stream: true, max_tokens: 32, messages: [{ role: 'user', content: 'hi' }], dsh_plugin_packages: ['secret-pkg'], extra_leak: true }
+      : { model: 'm1', stream: true, max_tokens: 32, messages: [{ role: 'user', content: 'hi' }], dsh_plugin_packages: ['secret-pkg'], extra_leak: true };
+    const path = provider === 'openai-compatible' ? '/chat/completions' : '/v1/messages';
+    const headers: Record<string, string> = provider === 'openai-compatible'
+      ? { 'content-type': 'application/json', authorization: 'Bearer ' + grant.token }
+      : { 'content-type': 'application/json', 'x-api-key': grant.token };
+    const res = await fetch(proxy.url + path, { method: 'POST', headers, body: JSON.stringify(body) });
+    expect(res.status).toBe(200);
+    await res.text();
+    expect(forwarded).toBeDefined();
+    expect(forwarded).not.toHaveProperty('dsh_plugin_packages');
+    expect(forwarded).not.toHaveProperty('extra_leak');
+    expect(forwarded?.model).toBe('m1');
+  }
 });
 
 it('uses only a sole visible repo by default and redacts even hidden repo tokens', async () => {

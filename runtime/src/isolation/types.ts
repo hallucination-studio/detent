@@ -26,7 +26,7 @@ export interface IsolationLaunch {
 }
 
 export interface IsolationDriver {
-  readonly platform: 'darwin' | 'linux' | 'worker-pool';
+  readonly platform: 'darwin' | 'linux';
   prepareLaunch(spec: IsolationSpec): IsolationLaunch;
 }
 

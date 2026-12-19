@@ -51,6 +51,10 @@ it('rejects path aliases, mount injection, broad networks and unsupported platfo
   for (const proxyNetwork of ['host', 'bridge', 'default', 'net --privileged'])
     expect(() => buildLinuxContainerArgs(spec, { proxyNetwork })).toThrow('UNSAFE_CONTAINER_CONFIG');
   expect(() => selectIsolationDriver('win32')).toThrow('UNSUPPORTED_ISOLATION_PLATFORM');
+  expect(() => selectIsolationDriver('darwin', { DETENT_ISOLATION_DRIVER: 'worker-pool' })).toThrow('WORKER_POOL_DISABLED');
+  expect(() => selectIsolationDriver('linux', { DETENT_ISOLATION_DRIVER: 'worker-pool' })).toThrow('WORKER_POOL_DISABLED');
+  expect(() => selectIsolationDriver('darwin', { DETENT_ISOLATION_DRIVER: 'unknown-driver' })).toThrow('UNSUPPORTED_ISOLATION_DRIVER');
+  expect(() => selectIsolationDriver('darwin', { DETENT_ISOLATION_DRIVER: 'linux' })).toThrow('UNSUPPORTED_ISOLATION_DRIVER');
 });
 
 it.each(['darwin', 'linux'] as const)('prepares and cleans an isolated %s launcher with a bounded local shell', platform => {

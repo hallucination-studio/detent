@@ -11,31 +11,22 @@ export { computeWorkerAuthMac, WorkerPoolBroker, WorkerPoolIsolationDriver, type
 export { runWorkerSupervisor, type WorkerSupervisorOptions } from './worker-supervisor.js';
 
 let activeBroker: WorkerPoolBroker | undefined;
-let brokerOpening: Promise<WorkerPoolBroker> | undefined;
+
+function assertSupportedDriver(env: NodeJS.ProcessEnv = process.env): 'darwin' | 'linux' | undefined {
+  const raw = env.DETENT_ISOLATION_DRIVER?.trim();
+  if (!raw) return undefined;
+  if (raw === 'worker-pool') throw Error('WORKER_POOL_DISABLED');
+  if (raw === 'darwin' || raw === 'linux') return raw;
+  throw Error('UNSUPPORTED_ISOLATION_DRIVER');
+}
 
 export async function ensureProcessWorkerBroker(env: NodeJS.ProcessEnv = process.env): Promise<WorkerPoolBroker | undefined> {
-  if (env.DETENT_ISOLATION_DRIVER !== 'worker-pool') return undefined;
-  if (activeBroker) return activeBroker;
-  brokerOpening ??= WorkerPoolBroker.start({
-    secret: env.DETENT_WORKER_SECRET ?? '',
-    host: env.DETENT_WORKER_BROKER_HOST ?? '127.0.0.1',
-    port: Number(env.DETENT_WORKER_BROKER_PORT ?? 3004),
-    acquireTimeoutMs: env.DETENT_WORKER_ACQUIRE_TIMEOUT_MS ? Number(env.DETENT_WORKER_ACQUIRE_TIMEOUT_MS) : undefined,
-  }).then(broker => {
-    activeBroker = broker;
-    brokerOpening = undefined;
-    return broker;
-  }, err => {
-    brokerOpening = undefined;
-    throw err;
-  });
-  return brokerOpening;
+  assertSupportedDriver(env);
+  return undefined;
 }
 
 export async function closeProcessWorkerBroker(): Promise<void> {
-  const pending = brokerOpening;
-  brokerOpening = undefined;
-  const current = activeBroker ?? (pending ? await pending.catch(() => undefined) : undefined);
+  const current = activeBroker;
   activeBroker = undefined;
   await current?.close();
 }
@@ -44,11 +35,10 @@ export function selectIsolationDriver(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
 ): IsolationDriver {
-  if (env.DETENT_ISOLATION_DRIVER === 'worker-pool') {
-    if (!activeBroker) throw Error('WORKER_BROKER_NOT_STARTED');
-    return new WorkerPoolIsolationDriver(activeBroker);
-  }
-  switch (platform) {
+  const requested = assertSupportedDriver(env);
+  const target = requested ?? platform;
+  if (target !== platform) throw Error('UNSUPPORTED_ISOLATION_DRIVER');
+  switch (target) {
     case 'darwin': return new MacosSeatbeltIsolationDriver();
     case 'linux': return new LinuxContainerIsolationDriver({
       dockerBin: env.DETENT_LINUX_DOCKER_BIN || undefined,

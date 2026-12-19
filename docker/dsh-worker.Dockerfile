@@ -1,3 +1,5 @@
+# DEPRECATED / DISABLED (Phase 0.1): legacy 2-Zone worker-pool is fail-closed disabled.
+# Do not deploy in production; rotate any legacy DETENT_WORKER_SECRET and destroy existing workers.
 # Platform-agnostic stateless one-shot DSH Execution Worker (Single-Pool Topology 2).
 # Unprivileged, zero host credentials, zero docker.sock / nested sandbox / orchestration APIs.
 # Connects outbound to Host WorkerPoolBroker, executes at most one bound session lease, then PID 1 exits.

@@ -120,6 +120,18 @@ export function checkedFiles(input: z.infer<typeof fileChanges>, rules?: string[
   const deleteFiles = paths.filter(p => !Object.hasOwn(files, p));
   return { files, ...(deleteFiles.length && { deleteFiles }) };
 }
+export function sanitizeMrText(raw: string, multiline = false): string {
+  const cleaned = raw.replaceAll('\0', '')
+    .replace(/\r\n?/g, multiline ? '\n' : ' ')
+    .replace(/[\u0001-\u0008\u000b-\u001f\u007f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, '')
+    .replaceAll('<!--', '＜!--').replaceAll('-->', '--＞')
+    .replace(/</g, '＜').replace(/@/g, '＠')
+    .replace(/!\s*\[/g, '！[').replace(/(?:https?|ftp|file|javascript|data|vbscript):[^\s)<>]*/gi, '[链接已移除]');
+  return multiline
+    ? cleaned.replace(/^([ \t>\\]*(?:(?:[-*+]|\d+[.)])\s+)?)(\/)/gm, '$1&#47;')
+      .replace(/^(\s*)(detent-(?:effect|request|fence):)/gim, '$1\u200b$2')
+    : cleaned.replace(/\n+/g, ' ').replace(/^\s*\//, '&#47;').trim();
+}
 export function gitPlan(policy: z.infer<typeof branch>, input: unknown, live: Baseline): Plan {
   const candidate = fileChanges.extend({ base: commit, branchName: z.string().optional(),
     title: z.string().optional(), summary: z.string().optional() }).parse(input);

@@ -182,6 +182,25 @@ it('scopes aliases across hub projects and avoids fetching for unrelated callers
   expect(fetchProject).toHaveBeenCalledWith('https://git.example/subpath/api/v4/projects/21', expect.anything());
 });
 
+it('blocks confidential cross-repo snapshots when a GitLab speaker lacks target repo membership', async () => {
+  const { hub, sha, connection, fetchProject } = snapshotFixture('https://git.example/api/v4');
+  const { hubProjects } = loadHubRepository(hub.repo, sha);
+  fetchProject.mockImplementation(async url => {
+    const path = new URL(String(url)).pathname;
+    if (path.endsWith('/members/all/7')) {
+      return path.includes('/projects/11/') ? Response.json({ id: 7, state: 'active', access_level: 20 })
+        : new Response('forbidden', { status: 404 });
+    }
+    const id = Number(decodeURIComponent(path.split('/').at(-1)!));
+    return Response.json({ id: Number.isFinite(id) ? id : 12, visibility: 'private', default_branch: 'main',
+      empty_repo: false, path_with_namespace: 'team/repo-' + id });
+  });
+  const caller = { channel: 'gitlab', permissionDomain: 'ops', projectId: 11, speakerId: '7',
+    audience: 'confidential' as const, internal: false };
+  const selected = await syncHubProjectSnapshots({}, caller, scratch(), hubProjects, connection);
+  expect(selected.map(r => r.projectId)).toEqual([11]);
+});
+
 it('reserves output before dispatch, pins route and auth, tracks usage and refuses leaked errors', async () => {
   const mock = await upstream(() => 'ok');
   const proxy = using(await createModelProxy(mock.config));

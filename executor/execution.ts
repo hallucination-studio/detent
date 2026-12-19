@@ -385,6 +385,51 @@ export class Executor {
     return this.voted(id) ? this.reconcile(c.effectId) : this.status(id);
   }
 
+  async advanceAuthorized(id: string, grantId: string): Promise<Result> {
+    return this.commit(id, grantId);
+  }
+
+  async lookupOnly(effectId: string): Promise<Result> {
+    try {
+      if (this.seals.has(effectId + '.composite')) {
+        const { id } = this.seals.get<{ id: string; grantId: string }>(effectId + '.composite');
+        const c = this.change(id);
+        if (c.effectId !== effectId) throw Error('BINDING_MISMATCH');
+        if (c.steps && this.voted(id)) {
+          const vote = this.seals.get<Vote>(id + '.vote');
+          for (const [i, step] of parts(c).entries()) {
+            const a = await this.ledger.getAttempt(id + ':step:' + i);
+            if (!a) break;
+            if (a.state === 'MAY_HAVE_APPLIED' || a.state === 'PARTIAL') {
+              await this.settle(this.savedStep(step), vote, a);
+              break;
+            }
+          }
+        }
+        return this.status(id);
+      }
+      const a = await this.ledger.activeAttempt(effectId);
+      if (!a) return blocked('unknown');
+      if (a.attemptId.includes(':step:')) {
+        const c = this.change(a.reservationId);
+        const step = parts(c).find((s, i) => s.effectId === effectId && a.attemptId === c.id + ':step:' + i);
+        if (!step) throw Error('BINDING_MISMATCH');
+        const vote = this.seals.get<Vote>(c.id + '.vote');
+        if (a.state === 'MAY_HAVE_APPLIED' || a.state === 'PARTIAL') {
+          await this.settle(this.savedStep(step), vote, a);
+        }
+        return this.status(c.id);
+      }
+      const id = a.attemptId;
+      const c = this.change(id);
+      const vote = this.seals.get<Vote>(id + '.vote');
+      if (c.effectId !== effectId || grantFor(c, this.thread(id), vote).grantId !== a.grantId)
+        throw Error('BINDING_MISMATCH');
+      if (a.state !== 'MAY_HAVE_APPLIED' && a.state !== 'PARTIAL') return this.status(id);
+      return await this.settle(c, vote, a);
+    } catch { return blocked('unknown'); }
+  }
+
   async reconcile(effectId: string): Promise<Result> {
     try {
       if (this.seals.has(effectId + '.composite')) {

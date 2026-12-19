@@ -376,6 +376,7 @@ it('checks bound adapters before polling, isolates timer wakes and reads only th
   expect((await hooks.checkLiveWatch({ ...watch, adapterId: 'gitlab.mr' })).terminal).toBe(true);
   const cause = await hooks.onPipelineEvent({ ...pipeline, object_attributes: { ...pipeline.object_attributes, status: 'failed' } });
   expect(cause).toContain('exit');
+  expect(cause).toContain('end');
   expect(cause).not.toContain(readToken);
   expect(send).toHaveBeenCalledTimes(5);
 });

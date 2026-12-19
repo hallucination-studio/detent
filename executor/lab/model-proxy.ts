@@ -33,13 +33,16 @@ const chatRequest = z.object({
 
 export async function createModelProxy(options: {
   apiKey: string; baseUrl?: string; provider?: 'deepseek-official' | 'openai-compatible';
+  allowedPlaintextOrigin?: string;
   eligible?: () => Promise<boolean>; secrets?: readonly string[];
 }) {
   if (!options.apiKey?.trim()) throw Error('MISSING_MODEL_KEY');
   const compat = options.provider === 'openai-compatible';
   const upstream = new URL(options.baseUrl || 'https://api.deepseek.com/anthropic');
+  const allowHttpOrigin = options.allowedPlaintextOrigin?.trim() || process.env.DETENT_MODEL_ALLOW_HTTP_ORIGIN?.trim();
+  const explicitlyAllowedHttp = upstream.protocol === 'http:' && !!allowHttpOrigin && upstream.origin === URL.parse(allowHttpOrigin)?.origin;
   if (upstream.search || upstream.hash || upstream.username || upstream.password ||
-      !(upstream.protocol === 'https:' || upstream.protocol === 'http:' && upstream.hostname === '127.0.0.1'))
+      !(upstream.protocol === 'https:' || upstream.protocol === 'http:' && (upstream.hostname === '127.0.0.1' || explicitlyAllowedHttp)))
     throw Error('INVALID_MODEL_ROOT');
   upstream.pathname = compat ? upstream.pathname.replace(/\/$/, '') + '/chat/completions'
     : upstream.pathname.replace(/(?:\/v1)?\/?$/, '') + '/v1/messages';

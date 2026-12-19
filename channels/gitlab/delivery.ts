@@ -207,7 +207,8 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     return pending ? 'waiting_approval' : status.delivery;
   }
 
-  async function reply(id: string, approve: boolean, room: Partition, noteId: number, check: () => Promise<void>) {
+  async function reply(id: string, decision: 'approve' | 'reject' | 'inspect' | boolean, room: Partition, noteId: number, check: () => Promise<void>) {
+    const action = typeof decision === 'boolean' ? (decision ? 'approve' : 'inspect') : decision;
     const c = await executor.change(id);
     const thread = await executor.thread(id);
     const { projectId, topic, internal } = await checkLocation(c, s, thread.approvalLocation);
@@ -217,6 +218,27 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
         room.internal !== internal) throw Error('WRONG_THREAD');
     await check();
     const raw = JSON.stringify({ id: noteId, speaker: Number(room.speakerId) });
+    const rejectedPath = join(s.receiptDir, refs(c, s.signingKey).turnRef + '.rejected');
+    if (action === 'reject') {
+      const speaker = Number(room.speakerId);
+      if (speaker === s.botId || !await client.humanMember(projectId, speaker)) throw Error('NOT_HUMAN');
+      const alreadyVoted = await executor.voted(id);
+      if (!existsSync(rejectedPath)) writeFileSync(rejectedPath, JSON.stringify({ speaker, noteId, alreadyVoted, at: new Date().toISOString() }), { flag: 'wx', mode: 0o600, flush: true });
+      controllers.get(id)?.abort();
+      if (alreadyVoted) {
+        const latest = await executor.status(id);
+        await update(c, check, latest, undefined, false);
+        return;
+      }
+      await check();
+      await client.replyDiscussion(projectId, topic, thread.id,
+        signedReply('已记录人工拒绝 `'+ c.id + '`（未授权发送，不会执行）。', {
+          v: 1, ...refs(c, s.signingKey), phase: 'sealed', status: 'blocked', time: new Date().toISOString(),
+        }, s.signingKey), internal);
+      return;
+    }
+    const approve = action === 'approve';
+    if (approve && existsSync(rejectedPath)) throw Error('ALREADY_REJECTED');
     if (approve && await executor.voted(id)) {
       const result = await executor.recordedStatus(id, raw);
       // A concurrent delivery may still be between recording the vote and settling.

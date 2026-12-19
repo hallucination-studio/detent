@@ -81,8 +81,9 @@ export function automation(config: {
     const trace = await get(base + '/jobs/' + job.id + '/trace').then(res => readTail(res, limits.maxBytes, [readToken]))
       .catch(() => undefined);
     const reason = typeof job.failure_reason === 'string' ? job.failure_reason : '原因未知';
+    const tail = trace?.data ? redactOutbound(trace.data, [readToken], true).trim().slice(-1500) : '';
     return redactOutbound('失败作业 ' + String(job.name) + '，GitLab 记录为 ' + reason + '。' +
-      (trace?.data.trim() ? '已取得脱敏日志，具体根因仍需核查。' : '未取得日志，根因未知。'), [readToken], true);
+      (tail ? '脱敏日志尾段：\n' + tail : '未取得日志，根因未知。'), [readToken], true);
   }
 
   async function onPushEvent(event: PushEvent) {

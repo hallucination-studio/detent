@@ -15,11 +15,16 @@ export class Review {
   private failed = new Set<string>();
   private field = new FieldMap();
 
-  record(name: string, args: unknown, value: unknown, raw: string) {
-    if (name === 'write' || name === 'edit') this.modified = this.dirty = true;
+  record(name: string, args: unknown, value: unknown, raw: string, isError = false) {
+    if (name === 'write' || name === 'edit' || name === 'apply_patch' || name === 'str_replace_editor') {
+      this.modified = this.dirty = true;
+      if (isError) this.failed.add(name);
+      return;
+    }
     if (name === 'bash') {
       const code = (value as { exitCode?: number })?.exitCode;
       const command = (args as { command?: string })?.command;
+      if (isError && command) { this.failed.add(command); return; }
       if (!command || !Number.isInteger(code)) return;
       if (/^\s*(?:grep|rg|ls|cat|echo|pwd|head|tail|wc|stat|find|diff|git\s+(?:diff|status|log|show|rev-parse))\b[^;&|\n]*$/.test(command)) return;
       const verification = /\b(test|tests|check|verify|pytest|vitest|assert|repro(?:duce)?|probe|spec|lint|template|syntax-check|validate|dry-run)\b/.test(command);
@@ -28,14 +33,9 @@ export class Review {
           this.failed.add(command);
       } else if ((this.failed.delete(command) || verification) && !this.failed.size) this.dirty = false;
     }
-    if (name === 'prepare_workspace' || name === 'mcp__observe__prepare') {
-      let prepared: boolean;
-      try { prepared = JSON.parse(raw)?.status === 'ok'; }
-      catch { prepared = raw.includes('"status":"ok"'); }
-      if (prepared) {
-        this.dirty = false;
-        this.failed.clear();
-      }
+    if (isError && (name === 'prepare_workspace' || name === 'mcp__observe__prepare')) {
+      this.failed.add(name);
+      return;
     }
     if (name.startsWith('mcp__observe__') || name === 'prepare_workspace') {
       const fact = this.field.record(raw, '');
@@ -70,9 +70,9 @@ export function apply(ctx: Context) {
     return next();
   });
   ctx.on('tools/result', (exec, result) => {
-    if (!exec.agent || result.isError) return;
+    if (!exec.agent) return;
     reviews.get(exec.agent)?.review.record(exec.name, exec.arguments, result.value,
-      result.content.map(block => block.type === 'text' ? block.text : '').join(''));
+      result.content.map(block => block.type === 'text' ? block.text : '').join(''), !!result.isError);
   });
   ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
     const entry = reviews.get(agent);

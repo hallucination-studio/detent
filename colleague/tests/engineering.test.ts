@@ -102,19 +102,21 @@ it.each(['helm lint .', 'helm template demo .', 'ansible-playbook --syntax-check
   expect(review.next()).toContain('修改');
 });
 
-it.each(['prepare_workspace', 'mcp__observe__prepare'])('clears only verified edits and failures after %s', name => {
+it.each(['prepare_workspace', 'mcp__observe__prepare'])('does not clear edits or failed checks after %s succeeds', name => {
   const review = new Review();
   review.record('edit', {}, {}, '');
   review.record('bash', { command: 'helm lint .', exitCode: 1 }, { exitCode: 1 }, '');
   review.record(name, {}, {}, '{"status":"ok","preview":"ready"}');
+  expect(review.next()).toContain('尚未验证');
+  review.record('bash', { command: 'helm lint .', exitCode: 0 }, { exitCode: 0 }, '');
   expect(review.next()).toBeUndefined();
-  review.record('write', {}, {}, '');
-  review.record('bash', { command: 'helm template .', exitCode: 0 }, { exitCode: 0 }, '');
-  expect(review.next()).toBeUndefined();
-  review.record('edit', {}, {}, '');
-  review.record(name, {}, {}, '{"status":"unavailable","data":{"status":"ok"}}');
-  review.record(name, {}, {}, 'malformed');
-  expect(review.next()).toContain('完整最终答复');
+  const patchReview = new Review();
+  patchReview.record('apply_patch', {}, {}, '');
+  expect(patchReview.next()).toContain('尚未验证');
+  const errReview = new Review();
+  errReview.record(name, {}, {}, '{"status":"ok","preview":"ready"}', true);
+  errReview.record('edit', {}, {}, '');
+  expect(errReview.next()).toContain('尚未验证');
 });
 
 it('preserves a completed answer and new evidence only across an internal review steer', () => {

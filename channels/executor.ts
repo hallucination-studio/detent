@@ -84,6 +84,10 @@ export function localExecutionHost(verify: Authority) {
       const sha = syncRepoMirror(repo, { remoteUrl, ref: env.DETENT_GIT_REF || undefined,
         readToken: remoteUrl ? env.GITLAB_READ_TOKEN : undefined });
       if (sha !== hub?.revision) {
+        if (remoteUrl && hub && env.DETENT_HUB_ALLOW_UNVERIFIED_RELOAD !== '1') {
+          console.warn('HUB_REVISION_PINNED', hub.revision, sha);
+          return registrations;
+        }
         const next = loadHubRepository(repo, sha, { connections, http: env.MONITORING_BASE_URL && env.MONITORING_PATHS ? [{
           name: 'monitoring', baseUrl: env.MONITORING_BASE_URL, paths: env.MONITORING_PATHS.split(','),
           readToken: env.MONITORING_READ_TOKEN, level: classification.parse(env.DETENT_SOURCE_LEVEL ?? 'confidential'),
@@ -154,6 +158,7 @@ export async function reconcile(executor: ExecutorService, id: string) {
   const status = await executor.status(id);
   if (status.execution !== 'unknown' && status.execution !== 'partial') return status;
   const c = await executor.change(id);
-  await executor.reconcile(c.effectId);
+  if (executor.lookupOnly) await executor.lookupOnly(c.effectId);
+  else await executor.reconcile(c.effectId);
   return executor.status(id);
 }

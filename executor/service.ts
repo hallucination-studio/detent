@@ -14,6 +14,7 @@ export type ExecutorService = {
   [K in Method]: (...args: Parameters<Executor[K]>) => Maybe<Awaited<ReturnType<Executor[K]>>>
 } & {
   available(owner: Partition): Maybe<Available>;
+  lookupOnly?(effectId: string): Maybe<Awaited<ReturnType<Executor['lookupOnly']>>>;
   inspect?(owner: Partition, kind: 'db' | 'deploy', operation: string, limits: Limits): ReturnType<typeof inspect>;
 };
 
@@ -49,6 +50,7 @@ function invoke(executor: Executor, raw: unknown) {
     case 'authorizeVote': case 'authorizeByPolicy': case 'recordedStatus': case 'authorize': return executor[method](...decision.parse(args));
     case 'commit': return executor.commit(...z.tuple([id, hash]).parse(args));
     case 'reconcile': return executor.reconcile(...z.tuple([hash]).parse(args));
+    case 'lookupOnly': return executor.lookupOnly(...z.tuple([hash]).parse(args));
     case 'votes': case 'change': case 'thread': case 'bound': case 'voted': case 'status': case 'advance':
       return executor[method](...z.tuple([id]).parse(args));
     default: throw Error('UNKNOWN_METHOD');
@@ -112,5 +114,6 @@ export function createExecutorClient(baseUrl: string, token: string): ExecutorSe
     status: (...args) => call('status', args),
     advance: (...args) => call('advance', args),
     reconcile: (...args) => call('reconcile', args),
+    lookupOnly: (...args) => call('lookupOnly', args),
   };
 }

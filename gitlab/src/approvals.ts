@@ -1,7 +1,7 @@
 const voidTags = new Set('area base br col embed hr img input link meta param source track wbr'.split(' '));
 
 // Count both kinds together. Only top-level lines can carry a decision.
-function decision(noteBody: string, kind: '同意' | '查证') {
+function decision(noteBody: string, kind: '同意' | '拒绝' | '查证') {
   let found: RegExpExecArray | undefined;
   let fence = '', span = '', comment = false;
   const tags: string[] = [];
@@ -30,7 +30,7 @@ function decision(noteBody: string, kind: '同意' | '查证') {
       }
       continue;
     }
-    const match = /^(同意|查证) (D-[A-F0-9]{8})[ \t]*$/.exec(rawLine);
+    const match = /^(同意|拒绝|查证) (D-[A-F0-9]{8})[ \t]*$/.exec(rawLine);
     if (!match) continue;
     if (found) return;
     found = match;
@@ -40,6 +40,10 @@ function decision(noteBody: string, kind: '同意' | '查证') {
 
 export function parseShortCodeReply(noteBody: string) {
   return decision(noteBody, '同意');
+}
+
+export function rejectReply(noteBody: string) {
+  return decision(noteBody, '拒绝');
 }
 
 export function lookupReply(noteBody: string) {

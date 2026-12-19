@@ -50,6 +50,16 @@ export async function trackBranch(relay: RelayStore | undefined, executor: Execu
 type Resume = (room: Partition, input: string, key: string, verify: () => Promise<boolean>,
   sourceNoteId?: number, halt?: boolean, repair?: PipelineEvent) => Promise<void>;
 const terminal = ['success', 'failed', 'canceled'];
+function failureFingerprint(pipeline: PipelineEvent, cause: unknown) {
+  const text = typeof cause === 'string' ? cause.trim() : '';
+  const hasTrace = text.length > 0 && !text.includes('未取得日志，根因未知');
+  const normalized = hasTrace
+    ? text.replace(/\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z?\b/g, '<ts>')
+      .replace(/\b\d+(?:\.\d+)?\s*(?:ms|s|sec|seconds|min|minutes)\b/gi, '<dur>')
+      .replace(/\s+/g, ' ').trim()
+    : 'no-trace:' + pipeline.object_attributes.sha;
+  return digest([pipeline.project.id, pipeline.object_attributes.ref, normalized]);
+}
 export function relayEvents(options: RelayOptions & { client: GitLabClient; permissionDomain: string; secret: string },
   allowed: (project: number) => boolean, resume: Resume) {
   const { relay, client, checkLiveWatch } = options;
@@ -83,9 +93,10 @@ export function relayEvents(options: RelayOptions & { client: GitLabClient; perm
     };
     if (!await verify()) throw Error('ACCESS_DENIED');
     const summary = redactOutbound(String(payload.summary), [options.secret], true);
+    await relay!.markWakeupAdmitted(wake.wakeupId, worker, wake.generation);
     let halt = false, reason = '已达到自动修复上限';
     if (pipeline?.object_attributes.status === 'failed') {
-      const fingerprint = digest([pipeline.project.id, pipeline.object_attributes.ref, payload.cause || 'unknown']);
+      const fingerprint = failureFingerprint(pipeline, payload.cause);
       const result = await relay!.recordRepairAttempt(c.caseId, fingerprint, undefined, wake);
       halt = !result.allowed;
       if (!result.allowed && result.reason === 'REPEATED_FAILURE_FINGERPRINT') reason = '相同失败已多次出现';
@@ -99,13 +110,32 @@ export function relayEvents(options: RelayOptions & { client: GitLabClient; perm
 
   async function drain() {
     if (!relay) return;
+    const permanent = new Set(['OUT_OF_SCOPE', 'WRONG_CHANNEL', 'ACCESS_DENIED']);
+    const seen = new Set<string>();
     for (;;) {
       const wake = await relay.claimNextWakeup(worker, 16 * 60_000);
       if (!wake) return;
+      if (seen.has(wake.wakeupId)) return;
+      seen.add(wake.wakeupId);
       const { wakeupId, generation } = wake;
-      await relay.markWakeupAdmitted(wakeupId, worker, generation);
-      await admit(wake);
-      await relay.settleWakeup(wakeupId, worker, generation);
+      try {
+        await admit(wake);
+        await relay.settleWakeup(wakeupId, worker, generation);
+      } catch (err) {
+        const code = err instanceof Error ? err.message : 'WAKEUP_FAILED';
+        console.warn('WAKEUP_ADMIT_FAILED', wakeupId, code);
+        if (permanent.has(code)) {
+          try {
+            await relay.markWakeupAdmitted(wakeupId, worker, generation);
+            await relay.settleWakeup(wakeupId, worker, generation);
+          } catch (settleErr) {
+            console.warn('WAKEUP_SETTLE_FAILED', wakeupId, settleErr instanceof Error ? settleErr.message : 'UNKNOWN');
+          }
+          continue;
+        }
+        // Transient error: continue draining other ready wakeups instead of wedging the queue.
+        continue;
+      }
     }
   }
 

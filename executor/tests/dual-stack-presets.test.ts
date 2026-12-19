@@ -653,7 +653,9 @@ it('rejects gate weakening and scope escapes, sends a versioned commit and verif
   const resource = f.hub.hubProjects[0].resources.app_repo;
   resource.autoApprove = true;
   resource.identity.botId = 88;
-  expect((await prepare({ 'src/new.ts': 'x' })).delegateReady).toBe(true);
+  const prepared = await prepare({ 'src/new.ts': 'x' });
+  expect(prepared.delegateReady).toBe(true);
+  expect((prepared.payload as { payload?: { mrIid?: number } }).payload?.mrIid).toBe(7);
   author = 7;
   await expect(prepare({ 'src/new.ts': 'x' })).rejects.toThrow('PLAN_BLOCKED');
 });

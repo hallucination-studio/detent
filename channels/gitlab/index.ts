@@ -7,7 +7,7 @@ import { visible } from '../../executor/connectors/types.ts';
 import type { PreparedChange, Result } from '../../executor/change.ts';
 import { GitLabClient, internalNote, NotSent, signedReply, verifyReply, type Note, type Topic } from '../../gitlab/src/index.ts';
 import { partition, type Colleague, type Partition } from '../colleague.ts';
-import { parseShortCodeReply, lookupReply } from '../../gitlab/src/approvals.ts';
+import { parseShortCodeReply, rejectReply, lookupReply } from '../../gitlab/src/approvals.ts';
 import { deliveries, restrictedProgress } from './delivery.ts';
 
 import { relayEvents, trackBranch, type RelayOptions } from './relay.ts';
@@ -20,6 +20,8 @@ interface Options extends RelayOptions {
   autoReconcileDelaysMs?: readonly number[];
   autoResolveDiscussions?: boolean;
   autoContinueOnSettle?: boolean;
+  botUsername?: string;
+  requireMention?: boolean;
   onCardSettled?: (change: PreparedChange, result: Result) => Promise<void> | void;
   allowedProjectIds?: (projectId: number) => boolean;
   additionalProjectIds?: readonly number[];
@@ -128,8 +130,16 @@ export function webhook(options: Options) {
       speakerId: String(user.id), audience, internal, threadScope: discussionId ? 'discussion/' + discussionId : 'timeline' };
     if (delivery && note && discussionId) {
       const approval = parseShortCodeReply(input);
-      const code = approval ?? lookupReply(input);
-      if (code) return delivery.reply(code, !!approval, room, attrs.id, check);
+      const rejection = rejectReply(input);
+      const lookup = lookupReply(input);
+      const code = approval ?? rejection ?? lookup;
+      if (code) return delivery.reply(code, approval ? 'approve' : rejection ? 'reject' : 'inspect', room, attrs.id, check);
+    }
+    if (options.requireMention && options.botUsername && note) {
+      const escaped = options.botUsername.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const noteText = input;
+      const mentioned = new RegExp('(?:^|[^\\w@])@' + escaped + '(?![\\w-])', 'i').test(noteText);
+      if (!mentioned) return;
     }
 
     return respond(room, input, kind + '/' + attrs.id, verify, sourceNoteId);
@@ -171,7 +181,7 @@ export function webhook(options: Options) {
       let running = prior?.candidate;
       const reply = (body: string, phase: 'running' | 'sealed', status: 'working' | 'done' | 'blocked' | 'waiting_approval') =>
         signedReply(body, { v: 1, conversationRef, turnRef, phase, status, time: new Date().toISOString() },
-          signingKey, [options.secret], [], { allowLocalRefs: true });
+          signingKey, [options.secret], [client.baseUrl], { allowLocalRefs: true });
       async function send(parts: ReturnType<typeof reply> | string) {
         if (running) {
           await check();
@@ -227,10 +237,13 @@ export function webhook(options: Options) {
         const a = policy?.action;
         const payload = c.payload as Record<string, unknown>;
         const state = (payload.payload ?? payload.candidate ?? payload) as Record<string, unknown>;
+        const candidateMrIid = (payload.candidate as Record<string, unknown> | undefined)?.mrIid;
         const append = a?.kind === 'adapter' && a.adapterId === 'gitlab.append-commit';
         const repairable = repair && !repaired && append &&
           repair.project.id === Number(a.resourceSlots.projectId) && state.sourceSha === repair.object_attributes.sha &&
-          state.sourceBranch === repair.object_attributes.ref && (!repair.merge_request || state.mrIid === repair.merge_request.iid);
+          state.sourceBranch === repair.object_attributes.ref &&
+          (!repair.merge_request || state.mrIid === repair.merge_request.iid) &&
+          (candidateMrIid === undefined || candidateMrIid === state.mrIid);
         if (policy?.delegatedAutoApprove && (repairable || a?.kind === 'adapter' && !append) && !await executor.voted(id)) {
           await check();
           const grantId = await Promise.resolve(executor.authorizeByPolicy(id, policy.operation)).catch(() => undefined);
@@ -240,8 +253,9 @@ export function webhook(options: Options) {
               repaired = true;
               if (result.execution === 'confirmed') await trackBranch(options.relay, executor, c, sourceNoteId, options.currentProjects);
             }
-            status = result.execution === 'confirmed' ? 'done' : 'blocked';
-            const note = status === 'done' ? '执行端已确认策略授权的变更，业务结果仍需复查。' :
+            const confirmed = result.execution === 'confirmed';
+            if (!confirmed) status = 'blocked';
+            const note = confirmed ? '执行端已确认策略授权的变更，业务结果仍需复查。' :
               '策略授权的变更尚未确认完成，请先查证执行结果。';
             output = output.trim() ? output.trim() + '\n\n---\n' + note : note;
             continue;

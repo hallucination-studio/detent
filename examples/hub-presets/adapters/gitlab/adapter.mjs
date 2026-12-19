@@ -212,7 +212,8 @@ export function planCommit(ctx) {
     return { file_path, action: content === null ? 'delete' : existing ? 'update' : 'create',
       ...(content !== null && { content }), ...(existing && { last_commit_id: existing.last_commit_id }) };
   });
-  return { version: sourceSha ?? 'empty', state: { branch, sourceSha, actions }, payload: { sourceBranch: branch, sourceSha },
+  return { version: sourceSha ?? 'empty', state: { branch, sourceSha, actions },
+    payload: { sourceBranch: branch, sourceSha, ...(!init && input.mrIid !== undefined && { mrIid: input.mrIid }) },
     delegateReady: !init && !!(meta?.delegatedAutoApprove || resource.delegatedAutoApprove) };
 }
 

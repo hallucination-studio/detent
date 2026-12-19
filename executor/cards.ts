@@ -28,7 +28,7 @@ export function renderApprovalCard(c: PreparedChange, registered: boolean, key: 
   const condition = rule ? '仅当 ' + rule.source + ' 从授权后连续 ' + rule.windows + ' 个完整窗口都高于 ' +
     rule.threshold + '，才退回固定锚点一次。每窗 ' + rule.windowMs / 1000 + ' 秒，须有 ' + rule.samples + ' 个样本。' : '';
   const decision = registered ? '确认执行 ' + code(c.operation) + '，请在 ' + deadline + ' 前' + where +
-    '单独回复 `同意 ' + c.id + '`。' : '正在核对讨论串，暂不能批准。';
+    '单独回复 `同意 ' + c.id + '`（取消请回复 `拒绝 ' + c.id + '`）。' : '正在核对讨论串，暂不能批准。';
   const raw = canonical(c.steps?.map(s => s.payload) ?? c.payload);
   const rows = c.steps?.map((s, i) => '| Step ' + (i + 1) + ' · ' + code(s.target) +
     (s.target === s.operation ? '' : ' (' + code(s.operation) + ')') + ' | ' +

@@ -34,9 +34,9 @@ npm run start:gitlab
 
 ### 隔离与观测
 
-macOS 默认使用 `/usr/bin/sandbox-exec`。Linux 单机先用 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .` 准备本机镜像和 Rootless Docker，保持 `--network=none` 并经两个固定目的地的 Unix 套接字转接回环端口。跨任意容器平台（Kubernetes、自研容器云或虚机池）部署时，设置 `DETENT_ISOLATION_DRIVER=worker-pool`、`DETENT_WORKER_BROKER_PORT` 与独立 `DETENT_WORKER_SECRET`，以 [docker/dsh-worker.Dockerfile](docker/dsh-worker.Dockerfile) 部署无特权一次性 Worker 副本主动反向连入宿主 Broker；单次租约结束或挂起后 Worker PID 1 立即退出销毁。DSH 内层文件策略在隔离启动时允许自由实验，外层边界约束 Shell、PTC 和子代理。不要在宿主裸跑该隔离补丁。生产启动失败即停止。
+macOS 默认使用 `/usr/bin/sandbox-exec`。Linux 单机先用 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .` 准备本机镜像和 Rootless Docker，保持 `--network=none` 并经两个固定目的地的 Unix 套接字转接回环端口。旧版 2-Zone `worker-pool` 已在 Phase 0.1 fail-closed 停用（Phase 1 将以 3-Zone + `dsh-ssh` 替代）；部署过该模式的实例请立即轮换 `DETENT_WORKER_SECRET` 并销毁存量 Worker。DSH 内层文件策略在隔离启动时允许自由实验，外层边界约束 Shell、PTC 和子代理。不要在宿主裸跑该隔离补丁。生产启动失败即停止。
 
-JumpServer v4 使用 `JUMPSERVER_API_VERSION=v4` 与 `JUMPSERVER_BASE_URL` 直连原生接口，巡检按登记选择 KoKo 或只读作业。目标侧须保证巡检账号与命令物理只读，拒绝列表优先。未启用 v4 的旧入口沿用 `GET /accounts/{account}/assets` 和 `GET /accounts/{account}/assets/{id}/read/{operation}`，操作名严格匹配 `JUMPSERVER_READ_OPERATIONS`。
+JumpServer v4 通过 `DETENT_CONNECTIONS_FILE` / `DETENT_CONNECTIONS` 登记的 L1 连接直连原生接口，巡检按登记选择 KoKo 或只读作业。目标侧须保证巡检账号与命令物理只读，拒绝列表优先。
 
 监控只访问登记的固定路径，路径本身禁止查询串。窗口配置必须与实际窗口相符。时间戳按秒、毫秒或 ISO 解析，多个序列取各自末次样本中最早的一个。时间未知、过期、倒退或停采时保留覆盖缺口。`observe` 通过短期 Bearer 提供只读工具和 `detent://observe/capabilities`，每次读前、返回前重验授权。
 
@@ -88,7 +88,7 @@ readTokenEnv: ORDERS_OBSERVE_READ_TOKEN
 | [clearinghouse/](clearinghouse/) | 持久防重放、累计预算、围栏和签名回执 |
 | [executor/relay/](executor/relay/) | 保存异步等待、修复预算与可接管的唤醒租约 |
 | [effects/](effects/) | 独立仅缩权 Kill Switch |
-| [runtime/src/isolation/](runtime/src/isolation/) | macOS Seatbelt、Linux Rootless 与跨容器平台一次性 Worker 池驱动 |
+| [runtime/src/isolation/](runtime/src/isolation/) | macOS Seatbelt 与 Linux Rootless 驱动（旧 2-Zone `worker-pool` 已停用，待 Phase 1 替换为 3-Zone） |
 | [gitlab/](gitlab/) | Issue / MR、Note、Discussion、成员与受众检查、基础出站脱敏 |
 
 ## 本地校验
@@ -139,4 +139,4 @@ npm run start:kill-switch
 
 从[只读接入指南](colleague/skills/hub-onboarding/SKILL.md)复制默认模板，按项目实际情况编辑。通道和执行端应指向相同的受保护分支。执行端配置独立的 `GITLAB_WRITE_TOKEN` 后，合入 `projects/<id>.yaml` 将启用动态操作和对应委托，合入权限等同于调整授权。先在 GitLab 落实原有 Owners 审核、禁止自批和保护分支。JumpServer 更新还需配置 v4 入口及独立读写身份。详情见[执行端协议](docs/EXECUTOR.md)。
 
-异步等待需要已迁移的 control 库，运行 `npm run db:migrate -- --domain relay --role control`。配置 `DETENT_MEMORY_DIR` 后，等待期间关闭 Lab 并在原分区恢复同一会话。没有持久记忆时只能重建工作区。跨仓观测需在 `GITLAB_OBSERVE_PROJECTS` 显式登记对应项目。
+异步等待需要已迁移的 control 库，运行 `npm run db:migrate -- --domain relay --role control`。配置 `DETENT_MEMORY_DIR` 后，等待期间关闭 Lab 并在原分区恢复同一会话。没有持久记忆时只能重建工作区。跨仓观测通过 `hub` 项目清单及 `DETENT_CONNECTIONS` / `GITLAB_ADDITIONAL_PROJECT_IDS` 登记对应项目。

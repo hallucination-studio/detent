@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
-import { assemble, GitLabClient, isPermittedServiceOrigin, outbound, redactOutbound, signedReply, verifyReply } from '../src/index.ts';
+import { assemble, GitLabClient, isPermittedServiceOrigin, lookupReply, outbound, parseShortCodeReply, redactOutbound, rejectReply, signedReply, verifyReply } from '../src/index.ts';
 
 it('keeps identifiers intact while rendering standalone underscore and star emphasis', () => {
   const ids = 'order_api.helm_repo rate_limit_rps=500 name__with__parts';
@@ -142,4 +142,13 @@ it('preserves inert source in both transports without authenticating embedded co
     expect(body).toContain('`````ts');
     expect(body).not.toMatch(/hidden|<!--|-->|\/close|\/assign|<img>|bad.example/);
   }
+});
+
+it('parses approve, reject and lookup short codes without conflating them', () => {
+  expect(parseShortCodeReply('同意 D-AB12CD34')).toBe('D-AB12CD34');
+  expect(rejectReply('拒绝 D-AB12CD34')).toBe('D-AB12CD34');
+  expect(lookupReply('查证 D-AB12CD34')).toBe('D-AB12CD34');
+  expect(parseShortCodeReply('同意 D-AB12CD34\n拒绝 D-AB12CD34')).toBeUndefined();
+  expect(rejectReply('同意 D-AB12CD34\n拒绝 D-AB12CD34')).toBeUndefined();
+  expect(rejectReply('> 拒绝 D-AB12CD34')).toBeUndefined();
 });

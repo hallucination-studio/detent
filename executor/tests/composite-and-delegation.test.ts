@@ -153,6 +153,8 @@ it('binds one signed card and resumes after lost task detail without repeating e
   expect(f.attempts.get(c.id + ':step:1')?.state).toBe('MAY_HAVE_APPLIED');
   f.finish();
   f.freshness(false);
+  expect((await f.restart().lookupOnly(c.steps![1].effectId)).execution).toBe('unknown');
+  expect(f.ledger.prepareAttempt).toHaveBeenCalledTimes(2);
   expect(await f.restart().reconcile(c.steps![1].effectId)).toMatchObject({ execution: 'unknown' });
   f.freshness(true);
   expect(await f.restart().reconcile(c.effectId)).toMatchObject({ execution: 'confirmed', delivery: 'done' });

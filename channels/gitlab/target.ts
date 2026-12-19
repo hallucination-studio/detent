@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { isPermittedServiceOrigin } from '../../gitlab/src/index.ts';
 import type { ShrinkOnlyKillSwitch } from '../../effects/src/kill-switch.ts';
 import { digest, exclusive, Seals } from '../../executor/seal.ts';
-import { gitPlan } from '../../executor/connectors/git.ts';
+import { gitPlan, sanitizeMrText } from '../../executor/connectors/git.ts';
 import { policy, type Policy } from '../../executor/connectors/registry.ts';
 import { evidence, permits, type Baseline, type Dispatch, type Evidence, type Target } from '../../executor/connectors/target.ts';
 
@@ -164,10 +164,10 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     const { files, deleteFiles = [], createBranch } = payload;
     if (secrets.some(key => JSON.stringify(r.payload).includes(key))) return refuse();
     const paths = [...Object.keys(files), ...deleteFiles].sort();
-    const mrTitle = payload.title || (paths.length ? 'chore(' + p.operation + '): update ' +
-      paths.slice(0, 2).join(', ') + (paths.length > 2 ? ' (+' + (paths.length - 2) + ')' : '') : title).slice(0, 120);
-    const mrBodyPrefix = payload.summary || '变更操作：`' + p.operation + '`\n变更文件：' +
-      (paths.map(f => '`' + f + '`').join('、') || '无');
+    const mrTitle = sanitizeMrText(payload.title || (paths.length ? 'chore(' + p.operation + '): update ' +
+      paths.slice(0, 2).join(', ') + (paths.length > 2 ? ' (+' + (paths.length - 2) + ')' : '') : title), false).slice(0, 120);
+    const mrBodyPrefix = sanitizeMrText(payload.summary || '变更操作：`' + p.operation + '`\n变更文件：' +
+      (paths.map(f => '`' + f + '`').join('、') || '无'), true);
     const suffix = '\n\ndetent-effect: ' + effectId + '\ndetent-request: ' + requestDigest + '\ndetent-fence: ' + epoch;
     const actions = [];
     if (!recovering) for (const file_path of paths) {

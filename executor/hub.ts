@@ -177,7 +177,11 @@ export function loadHubRepository(repo: string, sha: string, host: Sources = {},
           case 'audiences': add(hub.hubAudiences, audience.parse(value)); break;
         }
       }
-    } catch { throw Error('INVALID_HUB_MANIFEST'); }
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : '';
+      const code = /^[A-Z0-9_]+$/.test(detail) ? detail : 'SCHEMA_OR_PARSE_ERROR';
+      throw Error('INVALID_HUB_MANIFEST: ' + file + ' (' + code + ')');
+    }
   }
   validateResourceOwnership(hub.hubProjects);
   for (const project of hub.hubProjects) for (const spec of project.httpSources) {

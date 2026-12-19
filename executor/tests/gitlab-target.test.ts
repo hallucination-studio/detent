@@ -216,3 +216,21 @@ it('preflights both deletion forms and reconciles a custom branch on the existin
     { file_path: '.helmignore', action: 'delete' }, { file_path: 'src/old', action: 'delete' }]);
   expect(await t.lookup(r.effectId)).toMatchObject({ applied: 1 });
 });
+
+it('neutralizes GitLab quick actions, mentions, HTML and external images in MR titles and summaries', async () => {
+  const f = await gitlab('mr-sanitize');
+  const target = gitlabMergeRequestTarget(f.options);
+  const { payload } = plan(policy, {
+    base: f.sha,
+    files: { 'projects/x.yml': 'limit: 9' },
+    title: '/merge @ops <script>x</script>',
+    summary: '/approve\n> /assign @team\n![img](https://evil.example/a.png)\n<details>hi</details>',
+  }, await target.read());
+  const requestBase = await request(target, 1);
+  const effectId = digest([policy.resourceScope, policy.target, policy.operation, f.sha, digest(payload)]);
+  await target.send({ ...requestBase, payload, effectId });
+  const desc = f.mr[0].description;
+  expect(f.mr[0].title).not.toMatch(/^\/|@|<script/);
+  expect(desc).not.toMatch(/(?:^|\n)\s*\/(?:approve|assign)|@team|!\[img\]|<details|https:\/\/evil\.example/);
+  expect(desc).toContain('detent-effect: ' + effectId);
+});

@@ -80,6 +80,21 @@ export async function syncHubProjectSnapshots(config: Pick<LabConfig, 'memoryDir
       const level = visibility === 'public' ? 'public' : visibility === 'internal' ? 'internal' : 'confidential';
       if (!visible(level, identity.audience) || empty_repo === true || !Number.isSafeInteger(Number(id)) || Number(id) <= 0 ||
           typeof path_with_namespace !== 'string' || !/^[\w./-]+$/.test(path_with_namespace)) continue;
+      if (identity.channel === 'gitlab' && level === 'confidential') {
+        const speakerId = Number(identity.speakerId);
+        if (!Number.isSafeInteger(speakerId) || speakerId <= 0) continue;
+        const memberUrl = new URL(base + '/api/v4/projects/' + Number(id) + '/members/all/' + speakerId);
+        const memberHeaders = applyAuthRecipe(envelope.read, readAuth, { method: 'GET', pathWithQuery: memberUrl.pathname });
+        const memberRes = await (gitlabConn.fetch ?? fetch)(memberUrl.href,
+          { method: 'GET', headers: memberHeaders, redirect: 'error', signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+        if (!memberRes?.ok) { await memberRes?.body?.cancel(); continue; }
+        const member = JSON.parse((await responseBytes(memberRes, 256 << 10)).toString()) as {
+          id?: number; state?: string; access_level?: number; expires_at?: string | null;
+        };
+        const minAccess = identity.internal ? 30 : 20;
+        if (member.id !== speakerId || member.state !== 'active' || !Number.isInteger(member.access_level) ||
+            member.access_level! < minAccess || (member.expires_at != null && !(Date.parse(member.expires_at) > Date.now()))) continue;
+      }
       const namespace = path_with_namespace.replace(/^\/+/, '').replace(/\.git$/, '');
       if (namespace.split('/').some(part => !part || part === '.' || part === '..')) continue;
       const remoteUrl = base + '/' + namespace + '.git';

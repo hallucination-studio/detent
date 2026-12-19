@@ -24,7 +24,7 @@ npm run start:gitlab
 
 ### 运行边界
 
-`executor/lab/workspace.ts` 在独占的 `DSH_HOME` 下生成 `profiles/colleague`，SDK 通过启动器执行 `dsh --profile colleague`。每次复制六个 Cordis 插件（含本地磁盘打包提案插件 `prepare_workspace`），编译版从 `dist/colleague` 取相同补丁和预装技能。原版 `0.2.3-alpha.4` 默认通过 `deepseek-official` 走 `deepseek-flash`（也可设 `DETENT_MODEL_PROVIDER=openai-compatible` 与 `DETENT_MODEL_NAME`），只拿短期代理令牌。真实密钥只由代理写入固定上游请求。每个工位默认最多 256 次推理、每次 8192 个输出 token、累计 524288 个。代理在发送前预扣，流中断保留预扣。
+`executor/lab/workspace.ts` 在独占的 `DSH_HOME` 下生成 `profiles/colleague`，SDK 通过启动器执行 `dsh --profile colleague`。每次复制六个 Cordis 插件（含本地磁盘打包提案插件 `prepare_workspace`），编译版从 `dist/colleague` 取相同补丁和预装技能。原版 `0.3.0-rc.4` 默认通过 `deepseek-official` 走 `deepseek-flash`（也可设 `DETENT_MODEL_PROVIDER=openai-compatible` 与 `DETENT_MODEL_NAME`），只拿短期代理令牌。真实密钥只由代理写入固定上游请求。每个工位默认最多 256 次推理、每次 8192 个输出 token、累计 524288 个。代理在发送前预扣，流中断保留预扣。
 
 ### 跨工位保留什么
 
@@ -34,7 +34,7 @@ npm run start:gitlab
 
 ### 隔离与观测
 
-macOS 默认使用 `/usr/bin/sandbox-exec`。Linux 单机先用 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.2.3-alpha.4 .` 准备本机镜像和 Rootless Docker，保持 `--network=none` 并经两个固定目的地的 Unix 套接字转接回环端口。旧版 2-Zone `worker-pool` 已在 Phase 0.1 fail-closed 停用（Phase 1 将以 3-Zone + `dsh-ssh` 替代）；部署过该模式的实例请立即轮换 `DETENT_WORKER_SECRET` 并销毁存量 Worker。DSH 内层文件策略在隔离启动时允许自由实验，外层边界约束 Shell、PTC 和子代理。不要在宿主裸跑该隔离补丁。生产启动失败即停止。
+macOS 默认使用 `/usr/bin/sandbox-exec`。Linux 单机先用 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.3.0-rc.4 .` 准备本机镜像和 Rootless Docker，保持 `--network=none` 并经两个固定目的地的 Unix 套接字转接回环端口。旧版 2-Zone `worker-pool` 已在 Phase 0.1 fail-closed 停用（Phase 1 将以 3-Zone + `dsh-ssh` 替代）；部署过该模式的实例请立即轮换 `DETENT_WORKER_SECRET` 并销毁存量 Worker。DSH 内层文件策略在隔离启动时允许自由实验，外层边界约束 Shell、PTC 和子代理。不要在宿主裸跑该隔离补丁。生产启动失败即停止。
 
 JumpServer v4 通过 `DETENT_CONNECTIONS_FILE` / `DETENT_CONNECTIONS` 登记的 L1 连接直连原生接口，巡检按登记选择 KoKo 或只读作业。目标侧须保证巡检账号与命令物理只读，拒绝列表优先。
 

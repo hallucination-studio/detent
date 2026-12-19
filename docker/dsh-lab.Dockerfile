@@ -1,5 +1,5 @@
 # Isolated stock DeepSeek Harness (DSH) container image for Linux Rootless execution.
-# Contains Node.js + lockfile-pinned unmodified @deepseek-ai/dsh-sdk-client@0.2.3-alpha.4 and basic CLI tools.
+# Contains Node.js + lockfile-pinned unmodified @deepseek-ai/dsh-sdk-client@0.3.0-rc.4 and basic CLI tools.
 # Zero host credentials, zero repository secrets, non-root runtime user.
 ARG NODE_BASE_IMAGE=node:24-slim
 FROM ${NODE_BASE_IMAGE}

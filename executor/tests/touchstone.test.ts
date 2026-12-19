@@ -66,9 +66,9 @@ it.each(['unconfigured', 'fresh', 'stale', 'lag'])('same question follows real s
   expect(corrections.length).toBe(scenario === 'stale' ? 1 : 0);
   const first = model.requests[0];
   expect(first.system).toContain('真诚地接住');
-  expect(first.tools.map(t => t.name)).toEqual(expect.arrayContaining(['workflow', 'bash', 'cordis_inspect', 'subagent',
+  expect(first.tools.map(t => t.name)).toEqual(expect.arrayContaining(['workflow', 'bash', 'subagent',
     'subagent_fork', 'session_trace', 'session_event_trace', 'session_event_read', 'session_search', 'session_event_search',
     'read_mcp_resource', 'todo_write', 'edit', 'write', 'read']));
-  expect(first.tools.map(t => t.name).join()).not.toMatch(/kafka|web_fetch|web_search/i);
+  expect(first.tools.map(t => t.name).join()).not.toMatch(/kafka|web_fetch|web_search|cordis_inspect|plugin_manager|remote_access/i);
   console.info({ scenario, firstReadMs: Math.round(observed - started), answerMs: Math.round(performance.now() - started) });
 });

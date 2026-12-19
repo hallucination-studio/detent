@@ -20,9 +20,29 @@
           - id: !!js "process.env.DETENT_MODEL_NAME || 'deepseek-flash'"
             maxTokens: 8192
             contextWindow: 262144
+- id: sdk-jsonrpc-server
+  config:
+    maxTokensAsSuccess: false
+    startupWaitMs: 5000
 - id: compaction-basic
   config:
     maxTokens: 8192
+- id: session-log-deepseek
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: command-feedback
+  disabled: true
+- id: deepseek-account
+  disabled: true
+- id: cli-account
+  disabled: true
+- id: upstream-skills
+  disabled: true
+- id: web
+  disabled: true
+- id: web-fetch-http
+  disabled: true
 - id: tool-web
   disabled: true
 - id: web-search-deepseek
@@ -32,6 +52,54 @@
 - id: session-telemetry-otel
   disabled: true
 - id: tool-plugin-manager
+  disabled: true
+- id: plugin-manager
+  disabled: true
+- id: config-editor
+  disabled: true
+- id: settings
+  disabled: true
+- id: hmr
+  disabled: true
+- id: cordis-host-runner
+  disabled: true
+- id: tool-cordis
+  disabled: true
+- id: typert
+  disabled: true
+- id: typert-loader
+  disabled: true
+- id: typert-gateway
+  disabled: true
+- id: remote-access
+  disabled: true
+- id: connection
+  disabled: true
+- id: file-upload
+  disabled: true
+- id: present
+  disabled: true
+- id: file-reference-local
+  disabled: true
+- id: deliverable-file-references
+  disabled: true
+- id: action-cards
+  disabled: true
+- id: creation-recommendations
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: office-kit
+  disabled: true
+- id: tool-document
+  disabled: true
+- id: workspace-dependencies
+  disabled: true
+- id: skill-office
+  disabled: true
+- id: agent-team
+  disabled: true
+- id: tool-agent-team
   disabled: true
 - id: session-persistence-jsonl
   config:

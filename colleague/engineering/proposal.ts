@@ -290,7 +290,7 @@ export function apply(ctx: Context) {
 
   ctx.tools.register(defineTool({
     name: 'prepare_workspace',
-    environment: 'independent',
+    host: 'independent',
     output,
     description:
       '从当前私人 Lab 磁盘直接打包已测试通过的文件并提交变更预览（零文件背写）。' +

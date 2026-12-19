@@ -29,7 +29,7 @@ function mount(path: string, readonly: boolean) {
 }
 
 export function buildLinuxContainerArgs(spec: IsolationSpec, config: LinuxContainerConfig = {}) {
-  const { image = 'detent-dsh:0.2.3-alpha.4', proxyNetwork } = config;
+  const { image = 'detent-dsh:0.3.0-rc.4', proxyNetwork } = config;
   if (!/^[\w][\w./:@-]*$/.test(image) || (proxyNetwork !== undefined &&
       (!/^[\w][\w.-]*$/.test(proxyNetwork) || ['host', 'bridge', 'default'].includes(proxyNetwork))))
     throw Error('UNSAFE_CONTAINER_CONFIG');

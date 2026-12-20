@@ -2,21 +2,26 @@ import { z } from 'zod';
 import type { Attempt, EffectClearinghouse, Grant, Receipt } from '../clearinghouse/src/index.ts';
 import type { ShrinkOnlyKillSwitch } from '../effects/src/kill-switch.ts';
 import type { Partition } from '../channels/colleague.ts';
+import type { ArtifactStore } from './artifact-store.ts';
 import { classification, visible } from './connectors/types.ts';
 import { crossed } from './connectors/deploy.ts';
-import { plan, policy, type Registration } from './connectors/registry.ts';
+import { inspect, plan, policy, type Registration } from './connectors/registry.ts';
 import { baseline, evidence, snapshot, type Target } from './connectors/target.ts';
 import { containsValueBindings, resolveValueBindings, type PriorStepFact } from './plan.ts';
 import { canonical, changeLimit, code, digest, Seals } from './seal.ts';
+import type { ExecutorService } from './service.ts';
 import { dispatch, grantFor, targetDigest, type ApprovalLocation, type Authority, type CompositePreparedStep,
   type PreparedChange, type Result, type Thread, type Vote } from './change.ts';
 
 type Ledger = Pick<EffectClearinghouse, 'issueGrant' | 'revokeGrant' | 'getGrant' | 'getAttempt' | 'activeAttempt' |
   'reserveAndAcquireEpoch' | 'markMayHaveApplied' | 'markAborted' | 'settleAttempt' | 'latestReceipt' | 'assertAvailable'> &
   Partial<Pick<EffectClearinghouse, 'currentPolicyEpoch' | 'prepareAttempt' | 'getReservation' | 'releaseReservation'>>;
-type Options = { policyEvaluator?: (c: PreparedChange) => Promise<
-  { allowed: true; minApprovers: number; eligibleApprovers: readonly string[]; requiresHuman?: boolean } |
-  { allowed: false; reason: string }> };
+type Options = {
+  artifactStore?: ArtifactStore;
+  policyEvaluator?: (c: PreparedChange) => Promise<
+    { allowed: true; minApprovers: number; eligibleApprovers: readonly string[]; requiresHuman?: boolean } |
+    { allowed: false; reason: string }>;
+};
 type VoteResult = { approvedCount: number; requiredCount: number } & ({ ready: false } | { ready: true; grantId: string });
 const blocked = (execution: Result['execution']): Result => ({ execution, delivery: 'blocked' });
 const expired = (c: PreparedChange) => !(Date.parse(c.expiresAt) > Date.now());
@@ -110,11 +115,13 @@ export class Executor {
     });
   }
 
+  protected get artifactStore() { return this.options.artifactStore; }
+
   async prepare(owner: Partition, operation: string, input: unknown): Promise<PreparedChange> {
     if (operation === 'composite') return this.prepareComposite(owner, input);
     const c = await this.freeze(code(), structuredClone(owner), operation, structuredClone(input));
-    this.seals.put(c.id + '.change', c);
-    return this.change(c.id);
+    await this.seals.putAsync(c.id + '.change', c);
+    return this.changeAsync(c.id);
   }
 
   async prepareComposite(owner: Partition, input: unknown) {
@@ -163,15 +170,22 @@ export class Executor {
       impact: '依次执行，任一步未确认就停止。', stop: [...new Set(steps.map(s => s.stop))].join('、'),
       unknowns: [...new Set(steps.map(s => s.unknowns))].join('、'),
     };
-    this.seals.put(id + '.change', c);
-    return this.change(id);
+    await this.seals.putAsync(id + '.change', c);
+    return this.changeAsync(id);
   }
 
-  change(id: string) {
-    const c = this.seals.get<PreparedChange>(id + '.change');
+  private validateChange(id: string, c: PreparedChange) {
     if (c.id !== id || digest(c.payload) !== c.payloadDigest || c.steps?.some(s => digest(s.payload) !== s.payloadDigest))
       throw Error('CORRUPT_CHANGE');
     return c;
+  }
+
+  change(id: string) {
+    return this.validateChange(id, this.seals.get<PreparedChange>(id + '.change'));
+  }
+
+  async changeAsync(id: string) {
+    return this.validateChange(id, await this.seals.getAsync<PreparedChange>(id + '.change'));
   }
 
   bind(id: string, owner: Partition, thread: string, root: number, approvalLocation?: ApprovalLocation) {
@@ -180,38 +194,105 @@ export class Executor {
     this.seals.put(id + '.thread', { id: thread, root, boundAt: Date.now(), approvalLocation });
   }
 
+  async bindAsync(id: string, owner: Partition, thread: string, root: number, approvalLocation?: ApprovalLocation) {
+    const c = await this.changeAsync(id);
+    if (expired(c) || digest(c.owner) !== digest(owner) || !thread) throw Error('INVALID_BINDING');
+    await this.seals.putAsync(id + '.thread', { id: thread, root, boundAt: Date.now(), approvalLocation });
+  }
+
   thread(id: string) { return this.seals.get<Thread>(id + '.thread'); }
+  threadAsync(id: string) { return this.seals.getAsync<Thread>(id + '.thread'); }
   bound(id: string) { return this.seals.has(id + '.thread'); }
+  boundAsync(id: string) { return this.seals.hasAsync(id + '.thread'); }
   voted(id: string) { return this.seals.has(id + '.vote'); }
+  votedAsync(id: string) { return this.seals.hasAsync(id + '.vote'); }
   votes(id: string): readonly Vote[] {
     if (this.seals.has(id + '.votes')) return this.seals.get(id + '.votes');
     if (!this.voted(id)) return [];
     const v = this.seals.get<Vote>(id + '.vote');
     return v.policyRef ? [] : [v];
   }
+  async votesAsync(id: string): Promise<readonly Vote[]> {
+    if (await this.seals.hasAsync(id + '.votes')) return this.seals.getAsync(id + '.votes');
+    if (!await this.votedAsync(id)) return [];
+    const v = await this.seals.getAsync<Vote>(id + '.vote');
+    return v.policyRef ? [] : [v];
+  }
+
+  async canAutoApprove(id: string): Promise<boolean> {
+    try {
+      const c = await this.changeAsync(id);
+      await this.delegated(c);
+      return true;
+    } catch { return false; }
+  }
+
+  /**
+   * Returns an async `ExecutorService` view that works identically on both
+   * local filesystem `Seals` and async `SealBackend` (e.g. `MysqlSealStore`).
+   */
+  asService(): ExecutorService {
+    return {
+      available: owner => this.available(owner),
+      inspect: (owner, kind, operation, limits) => {
+        const reg = this.available(owner).find(r => r.policy.operation === operation);
+        if (!reg) throw Error('OUT_OF_SCOPE');
+        return inspect(reg, kind, limits);
+      },
+      prepare: (owner, operation, input) => this.prepare(owner, operation, input),
+      change: id => this.changeAsync(id),
+      bind: (id, owner, thread, root, location) => this.bindAsync(id, owner, thread, root, location),
+      thread: id => this.threadAsync(id),
+      bound: id => this.boundAsync(id),
+      voted: id => this.votedAsync(id),
+      recordedStatus: (id, source) => this.recordedStatus(id, source),
+      votes: id => this.votesAsync(id),
+      authorizeVote: (id, source) => this.authorizeVote(id, source),
+      authorizeByPolicy: (id, policyRef) => this.authorizeByPolicy(id, policyRef),
+      authorize: (id, source) => this.authorize(id, source),
+      canAutoApprove: id => this.canAutoApprove(id),
+      commit: (id, grantId) => this.commit(id, grantId),
+      status: id => this.status(id),
+      advance: id => this.advance(id),
+      reconcile: effectId => this.reconcile(effectId),
+      lookupOnly: effectId => this.lookupOnly(effectId),
+    };
+  }
 
   private async human(c: PreparedChange, source: string, eligible: readonly string[], mode?: 'redelivery') {
-    const who = await this.verify(c, this.thread(c.id), source, mode);
-    if (!eligible.includes(who) || (!mode && (expired(c) || this.seals.has(c.id + '.stale')))) throw Error('INELIGIBLE');
+    const who = await this.verify(c, await this.threadAsync(c.id), source, mode);
+    if (!eligible.includes(who) || (!mode && (expired(c) || await this.seals.hasAsync(c.id + '.stale')))) throw Error('INELIGIBLE');
     return who;
   }
 
   async recordedStatus(id: string, source: string) {
-    const c = this.change(id);
-    const vote = this.votes(id).find(v => v.source === source);
+    const c = await this.changeAsync(id);
+    const vote = (await this.votesAsync(id)).find(v => v.source === source);
     if (!vote || vote.approver !== await this.human(c, source, (await this.requirements(c)).eligibleApprovers, 'redelivery'))
       throw Error('ALREADY_DECIDED');
     return this.status(id);
   }
 
+  private async putIfAbsent(id: string, data: unknown) {
+    if (await this.seals.hasAsync(id)) return;
+    try {
+      await this.seals.putAsync(id, data);
+    } catch (err) {
+      const errnoCode = (err as NodeJS.ErrnoException)?.code;
+      const errno = (err as { errno?: number })?.errno;
+      if (errnoCode === 'EEXIST' || errnoCode === 'ER_DUP_ENTRY' || errno === 1062) return;
+      throw err;
+    }
+  }
+
   private async issue(c: PreparedChange, vote: Vote) {
     const epoch = (await this.ledger.currentPolicyEpoch?.())?.policyEpoch;
     if (epoch && epoch > 0) vote.policyEpoch = epoch;
-    const grant = grantFor(c, this.thread(c.id), vote);
-    this.seals.put(c.id + '.vote', vote);
+    const grant = grantFor(c, await this.threadAsync(c.id), vote);
+    await this.seals.putAsync(c.id + '.vote', vote);
     try { await this.ledger.issueGrant(grant); }
     catch (error) {
-      this.seals.put(c.id + '.stale', true);
+      await this.putIfAbsent(c.id + '.stale', true);
       throw error;
     }
     return grant.grantId;
@@ -225,14 +306,14 @@ export class Executor {
 
   async authorizeVote(id: string, source: string): Promise<VoteResult> {
     return this.seals.voting(id, async () => {
-      const c = this.change(id);
+      const c = await this.changeAsync(id);
       const { eligibleApprovers, minApprovers } = await this.requirements(c);
       const approver = await this.human(c, source, eligibleApprovers);
-      const prior = this.votes(id);
+      const prior = await this.votesAsync(id);
       if (prior.some(v => v.approver === approver || v.source === source)) throw Error('DUPLICATE_APPROVER');
-      if (this.voted(id)) throw Error('ALREADY_DECIDED');
+      if (await this.votedAsync(id)) throw Error('ALREADY_DECIDED');
       for (const v of prior) if (v.approver !== await this.human(c, v.source, eligibleApprovers)) throw Error('INELIGIBLE');
-      const votes = this.seals.appendVote(id, { approver, source, authorizedAt: Date.now() });
+      const votes = await this.seals.appendVoteAsync(id, { approver, source, authorizedAt: Date.now() });
       const count = { approvedCount: votes.length, requiredCount: minApprovers };
       if (votes.length < minApprovers) return { ready: false, ...count };
       const notes = votes.map(v => {
@@ -261,9 +342,10 @@ export class Executor {
 
   async authorizeByPolicy(id: string, policyRef: string) {
     return this.seals.voting(id, async () => {
-      const c = this.change(id);
-      if (this.voted(id) || this.votes(id).length || expired(c) || this.seals.has(id + '.stale') ||
-          !policyRef.trim() || Buffer.byteLength(policyRef) > 240) throw Error('INVALID_POLICY_GRANT');
+      const c = await this.changeAsync(id);
+      if (await this.votedAsync(id) || (await this.votesAsync(id)).length || expired(c) ||
+          await this.seals.hasAsync(id + '.stale') || !policyRef.trim() || Buffer.byteLength(policyRef) > 240)
+        throw Error('INVALID_POLICY_GRANT');
       await this.delegated(c);
       for (const step of parts(c)) {
         const { endpoint } = this.current(step);
@@ -271,7 +353,7 @@ export class Executor {
         if (snapshot(await endpoint.read()) !== step.baselineDigest) throw Error('STALE');
         this.checkDelegation(step);
       }
-      if (!this.bound(id)) this.bind(id, c.owner, 'policy:' + policyRef, 0);
+      if (!await this.boundAsync(id)) await this.bindAsync(id, c.owner, 'policy:' + policyRef, 0);
       return this.issue(c, { policyRef, approver: 'policy:' + policyRef, source: policyRef, authorizedAt: Date.now() });
     });
   }
@@ -289,7 +371,7 @@ export class Executor {
     } else {
       const required = step.lateBound ? cohort([{ ...c, ...await this.requirements(c) }, await this.tighten(step)]) :
         await this.requirements(c);
-      const votes = this.votes(c.id);
+      const votes = await this.votesAsync(c.id);
       if (votes.length < required.minApprovers || vote.approver !== votes.map(v => v.approver).join(',')) throw Error('STALE');
       for (const v of votes) if (await this.human(c, v.source, required.eligibleApprovers, c.steps ? 'redelivery' : undefined) !== v.approver) throw Error('STALE');
     }
@@ -304,9 +386,9 @@ export class Executor {
   async commit(id: string, grantId: string): Promise<Result> {
     let c: PreparedChange, vote: Vote, grant: Grant, target: Target;
     try {
-      c = this.change(id);
-      vote = this.seals.get<Vote>(id + '.vote');
-      grant = grantFor(c, this.thread(id), vote);
+      c = await this.changeAsync(id);
+      vote = await this.seals.getAsync<Vote>(id + '.vote');
+      grant = grantFor(c, await this.threadAsync(id), vote);
       if (grantId !== grant.grantId) return blocked('stale');
       if (c.steps) return this.runComposite(c, vote, grant);
       target = this.current(c).endpoint;
@@ -319,7 +401,7 @@ export class Executor {
     try {
       if (!await this.preflight(c, vote, grant, target)) return blocked('waiting');
     } catch {
-      if (!this.seals.has(id + '.stale')) this.seals.put(id + '.stale', true);
+      await this.putIfAbsent(id + '.stale', true);
       await this.ledger.revokeGrant(grantId).catch(() => undefined);
       return blocked('stale');
     }
@@ -334,14 +416,14 @@ export class Executor {
       // Another caller may own the attempt. Only that caller can abort or send.
       if (error instanceof Error && ['BUDGET_EXCEEDED', 'DUPLICATE_EFFECT', 'BUSINESS_KEY_CONFLICT',
         'PENDING_RECONCILE', 'RESOURCE_KEY_BUSY'].includes(error.message)) {
-        if (!this.seals.has(id + '.stale')) this.seals.put(id + '.stale', 'denied');
+        await this.putIfAbsent(id + '.stale', 'denied');
         await this.ledger.revokeGrant(grantId).catch(() => undefined);
         return blocked('failed');
       }
       return error instanceof Error && error.message === 'GRANT_SPENT' ? this.status(id) : blocked('unknown');
     }
     try {
-      if (digest(this.change(id)) !== digest(c) || !await this.preflight(c, vote, grant, target))
+      if (digest(await this.changeAsync(id)) !== digest(c) || !await this.preflight(c, vote, grant, target))
         throw Error('DRIFT');
     } catch {
       try { await this.ledger.markAborted(id, 'DRIFT'); }
@@ -358,15 +440,16 @@ export class Executor {
 
   async status(id: string): Promise<Result> {
     try {
-      const c = this.change(id);
+      const c = await this.changeAsync(id);
       if (c.steps) return this.compositeStatus(c);
       const attempt = await this.ledger.getAttempt(id);
       if (!attempt) {
-        if (this.seals.has(id + '.stale')) return blocked(this.seals.get(id + '.stale') === 'denied' ? 'failed' : 'stale');
+        if (await this.seals.hasAsync(id + '.stale'))
+          return blocked(await this.seals.getAsync(id + '.stale') === 'denied' ? 'failed' : 'stale');
         if (expired(c)) return blocked('stale');
-        if (this.voted(id)) {
-          const vote = this.seals.get<Vote>(id + '.vote');
-          await this.ledger.getGrant(grantFor(c, this.thread(id), vote).grantId);
+        if (await this.votedAsync(id)) {
+          const vote = await this.seals.getAsync<Vote>(id + '.vote');
+          await this.ledger.getGrant(grantFor(c, await this.threadAsync(id), vote).grantId);
           if (!c.condition) return blocked('unknown');
         }
         return blocked('waiting');
@@ -381,8 +464,14 @@ export class Executor {
   }
 
   async advance(id: string): Promise<Result> {
-    const c = this.change(id);
-    return this.voted(id) ? this.reconcile(c.effectId) : this.status(id);
+    const c = await this.changeAsync(id);
+    if (!await this.votedAsync(id)) return this.status(id);
+    if (c.steps) {
+      const thread = await this.threadAsync(id);
+      const vote = await this.seals.getAsync<Vote>(id + '.vote');
+      return this.runComposite(c, vote, grantFor(c, thread, vote));
+    }
+    return this.reconcile(c.effectId);
   }
 
   async advanceAuthorized(id: string, grantId: string): Promise<Result> {
@@ -391,17 +480,17 @@ export class Executor {
 
   async lookupOnly(effectId: string): Promise<Result> {
     try {
-      if (this.seals.has(effectId + '.composite')) {
-        const { id } = this.seals.get<{ id: string; grantId: string }>(effectId + '.composite');
-        const c = this.change(id);
+      if (await this.seals.hasAsync(effectId + '.composite')) {
+        const { id } = await this.seals.getAsync<{ id: string; grantId: string }>(effectId + '.composite');
+        const c = await this.changeAsync(id);
         if (c.effectId !== effectId) throw Error('BINDING_MISMATCH');
-        if (c.steps && this.voted(id)) {
-          const vote = this.seals.get<Vote>(id + '.vote');
+        if (c.steps && await this.votedAsync(id)) {
+          const vote = await this.seals.getAsync<Vote>(id + '.vote');
           for (const [i, step] of parts(c).entries()) {
             const a = await this.ledger.getAttempt(id + ':step:' + i);
             if (!a) break;
             if (a.state === 'MAY_HAVE_APPLIED' || a.state === 'PARTIAL') {
-              await this.settle(this.savedStep(step), vote, a);
+              await this.settle(await this.savedStep(step), vote, a);
               break;
             }
           }
@@ -411,19 +500,19 @@ export class Executor {
       const a = await this.ledger.activeAttempt(effectId);
       if (!a) return blocked('unknown');
       if (a.attemptId.includes(':step:')) {
-        const c = this.change(a.reservationId);
+        const c = await this.changeAsync(a.reservationId);
         const step = parts(c).find((s, i) => s.effectId === effectId && a.attemptId === c.id + ':step:' + i);
         if (!step) throw Error('BINDING_MISMATCH');
-        const vote = this.seals.get<Vote>(c.id + '.vote');
+        const vote = await this.seals.getAsync<Vote>(c.id + '.vote');
         if (a.state === 'MAY_HAVE_APPLIED' || a.state === 'PARTIAL') {
-          await this.settle(this.savedStep(step), vote, a);
+          await this.settle(await this.savedStep(step), vote, a);
         }
         return this.status(c.id);
       }
       const id = a.attemptId;
-      const c = this.change(id);
-      const vote = this.seals.get<Vote>(id + '.vote');
-      if (c.effectId !== effectId || grantFor(c, this.thread(id), vote).grantId !== a.grantId)
+      const c = await this.changeAsync(id);
+      const vote = await this.seals.getAsync<Vote>(id + '.vote');
+      if (c.effectId !== effectId || grantFor(c, await this.threadAsync(id), vote).grantId !== a.grantId)
         throw Error('BINDING_MISMATCH');
       if (a.state !== 'MAY_HAVE_APPLIED' && a.state !== 'PARTIAL') return this.status(id);
       return await this.settle(c, vote, a);
@@ -432,23 +521,23 @@ export class Executor {
 
   async reconcile(effectId: string): Promise<Result> {
     try {
-      if (this.seals.has(effectId + '.composite')) {
-        const { id, grantId } = this.seals.get<{ id: string; grantId: string }>(effectId + '.composite');
-        if (this.change(id).effectId !== effectId) throw Error('BINDING_MISMATCH');
+      if (await this.seals.hasAsync(effectId + '.composite')) {
+        const { id, grantId } = await this.seals.getAsync<{ id: string; grantId: string }>(effectId + '.composite');
+        if ((await this.changeAsync(id)).effectId !== effectId) throw Error('BINDING_MISMATCH');
         return this.commit(id, grantId);
       }
       const a = await this.ledger.activeAttempt(effectId);
       if (!a) return blocked('unknown');
       if (a.attemptId.includes(':step:')) {
-        const c = this.change(a.reservationId);
+        const c = await this.changeAsync(a.reservationId);
         if (!c.steps?.some(s => s.effectId === effectId && a.attemptId === c.id + ':step:' + s.stepOrdinal))
           throw Error('BINDING_MISMATCH');
         return this.commit(c.id, a.grantId);
       }
       const id = a.attemptId;
-      const c = this.change(id);
-      const vote = this.seals.get<Vote>(id + '.vote');
-      if (c.effectId !== effectId || grantFor(c, this.thread(id), vote).grantId !== a.grantId)
+      const c = await this.changeAsync(id);
+      const vote = await this.seals.getAsync<Vote>(id + '.vote');
+      if (c.effectId !== effectId || grantFor(c, await this.threadAsync(id), vote).grantId !== a.grantId)
         throw Error('BINDING_MISMATCH');
       if (a.state === 'PREPARED' && expired(c)) await this.ledger.markAborted(id, 'EXPIRED');
       if (a.state !== 'MAY_HAVE_APPLIED' && a.state !== 'PARTIAL') return this.status(id);
@@ -474,7 +563,7 @@ export class Executor {
     } : undefined;
     const receipt = await this.ledger.settleAttempt({ attemptId: a.attemptId, totalCount: c.units, outcome,
       appliedCount: proof.applied, evidenceDigest, evidenceSummary, ...output }, undefined, a);
-    if (output && !this.seals.has(effectId + '.output')) this.seals.put(effectId + '.output', output);
+    if (output) await this.putIfAbsent(effectId + '.output', output);
     return this.result(c, receipt, { ...a, ...output });
   }
 
@@ -485,23 +574,23 @@ export class Executor {
       const attemptId = id + ':step:' + i;
       const a = await this.ledger.getAttempt(attemptId);
       if (!a) {
-        if (this.seals.has(id + '.stale') || expired(c)) return blocked('stale');
-        return blocked(this.voted(id) ? 'unknown' : 'waiting');
+        if (await this.seals.hasAsync(id + '.stale') || expired(c)) return blocked('stale');
+        return blocked(await this.votedAsync(id) ? 'unknown' : 'waiting');
       }
       if (a.state === 'ABORTED') return blocked('stale');
       const r = await this.ledger.latestReceipt(attemptId);
       if (!r || r.attemptId !== attemptId || r.effectId !== step.effectId || r.grantId !== a.grantId ||
           r.resourceScope !== c.resourceScope || r.outcome !== a.state) return blocked('unknown');
       if (advanced(r)) return { ...blocked('partial'), receipt: r };
-      last = await this.result(this.savedStep(step), r, a);
+      last = await this.result(await this.savedStep(step), r, a);
       if (last.execution !== 'confirmed') return last;
     }
     return last ?? blocked('unknown');
   }
 
-  private savedStep(step: PreparedChange): PreparedChange {
+  private async savedStep(step: PreparedChange): Promise<PreparedChange> {
     if (!step.hasBindings) return step;
-    const data = this.seals.get<Pick<PreparedChange, 'payload' | 'payloadDigest' | 'expectedVersion' | 'baselineDigest' |
+    const data = await this.seals.getAsync<Pick<PreparedChange, 'payload' | 'payloadDigest' | 'expectedVersion' | 'baselineDigest' |
       'lateBound' | 'resolvedCandidate' | 'condition' | 'delegateReady'> & { changeId: string }>(step.effectId + '.resolved');
     if (data.changeId !== step.id || data.lateBound?.templateEffectId !== step.effectId ||
         data.lateBound.templatePayloadDigest !== step.payloadDigest || digest(data.payload) !== data.payloadDigest)
@@ -511,7 +600,7 @@ export class Executor {
 
   private async materializeStep(step: PreparedChange, prior: ReadonlyMap<number, PriorStepFact>) {
     const key = step.effectId + '.resolved';
-    if (!step.hasBindings || this.seals.has(key)) return this.savedStep(step);
+    if (!step.hasBindings || await this.seals.hasAsync(key)) return this.savedStep(step);
     const { resolved, priorOutputDigests } = resolveValueBindings(step.candidateTemplate, prior);
     const { policy: p, endpoint } = this.current(step);
     const target = endpoint.forCandidate?.(resolved) ?? endpoint;
@@ -520,22 +609,25 @@ export class Executor {
     if (proposal.units !== step.units) throw Error('UNITS_MISMATCH');
     const lateBound = { templateEffectId: step.effectId, templatePayloadDigest: step.payloadDigest,
       templateVersion: step.expectedVersion, priorOutputDigests };
-    this.seals.put(key, { changeId: step.id, payload: proposal.payload, payloadDigest: digest(proposal.payload),
+    await this.seals.putAsync(key, { changeId: step.id, payload: proposal.payload, payloadDigest: digest(proposal.payload),
       expectedVersion: live.version, baselineDigest: snapshot(live), lateBound, resolvedCandidate: resolved,
       condition: proposal.condition, delegateReady: proposal.delegateReady });
     return this.savedStep(step);
   }
 
-  private output(step: PreparedChange, a: Attempt, receipt: Receipt) {
+  private async output(step: PreparedChange, a: Attempt, receipt: Receipt) {
     if (receipt.outcome !== 'CONFIRMED') return {};
     const key = step.effectId + '.output';
-    const data = a.verifiedOutput && a.outputDigest ? a : this.seals.has(key) ? this.seals.get<Pick<PriorStepFact, 'verifiedOutput' | 'outputDigest'>>(key) : undefined;
+    const data = a.verifiedOutput && a.outputDigest ? a
+      : await this.seals.hasAsync(key)
+        ? await this.seals.getAsync<Pick<PriorStepFact, 'verifiedOutput' | 'outputDigest'>>(key)
+        : undefined;
     if (!data?.verifiedOutput || !data.outputDigest) {
       if (receipt.outputDigest || a.outputDigest || a.verifiedOutput) throw Error('MISSING_STEP_OUTPUT');
       return {};
     }
     const { verifiedOutput, outputDigest } = data;
-    const vote = this.seals.get<Vote>(step.id + '.vote');
+    const vote = await this.seals.getAsync<Vote>(step.id + '.vote');
     if (receipt.outputDigest && receipt.outputDigest !== outputDigest ||
         digest({ effectId: step.effectId, requestDigest: digest(dispatch(step, vote, a.fencingEpoch)),
           verifiedOutput, evidenceDigest: receipt.evidenceDigest }) !== outputDigest) throw Error('OUTPUT_MISMATCH');
@@ -548,15 +640,16 @@ export class Executor {
     const prior = new Map<number, PriorStepFact>();
     // A compatibility clock for ledgers without the timestamp column. Never replace a materialized request.
     const clockKey = (step: PreparedChange) => (step.hasBindings ? digest([step.effectId, 'dispatch']) : step.effectId) + '.resolved';
-    const recordPrior = (i: number, step: PreparedChange, a: Attempt, receipt: Receipt) => {
+    const recordPrior = async (i: number, step: PreparedChange, a: Attempt, receipt: Receipt) => {
       const key = clockKey(step);
-      const dispatchedAt = a.dispatchedAt ?? (this.seals.has(key) ? this.seals.get<PriorStepFact>(key).dispatchedAt : undefined);
-      prior.set(i, { effectId: step.effectId, dispatchedAt, ...this.output(step, a, receipt) });
+      const dispatchedAt = a.dispatchedAt ?? (await this.seals.hasAsync(key)
+        ? (await this.seals.getAsync<PriorStepFact>(key)).dispatchedAt : undefined);
+      prior.set(i, { effectId: step.effectId, dispatchedAt, ...await this.output(step, a, receipt) });
     };
     let epoch: number | undefined;
     let last: Result | undefined;
     const halt = async (result: Result) => {
-      if (!this.seals.has(id + '.stale')) this.seals.put(id + '.stale', true);
+      await this.putIfAbsent(id + '.stale', true);
       await this.ledger.revokeGrant(grant.grantId).catch(() => undefined);
       if (epoch) await this.ledger.releaseReservation?.(id, { onlyIfSettled: true });
       return result;
@@ -564,7 +657,7 @@ export class Executor {
     try {
       this.ledger.assertAvailable();
       if (!this.ledger.prepareAttempt) throw Error('COMPOSITE_LEDGER_REQUIRED');
-      if (!this.seals.has(c.effectId + '.composite')) this.seals.put(c.effectId + '.composite', { id, grantId: grant.grantId });
+      await this.putIfAbsent(c.effectId + '.composite', { id, grantId: grant.grantId });
       for (const [i, step] of parts(c).entries()) {
         const attemptId = id + ':step:' + i;
         const a = await this.ledger.getAttempt(attemptId);
@@ -579,25 +672,25 @@ export class Executor {
                 receipt.grantId !== grant.grantId || receipt.outcome !== a.state || receipt.resourceScope !== resourceScope)
               return blocked('unknown');
             if (advanced(receipt)) return { ...blocked('partial'), receipt };
-            const saved = this.savedStep(step);
-            recordPrior(i, saved, a, receipt);
+            const saved = await this.savedStep(step);
+            await recordPrior(i, saved, a, receipt);
             if (i === c.steps!.length - 1) last = await this.result(saved, receipt, a);
             continue;
           }
           if (a.state === 'MAY_HAVE_APPLIED' || a.state === 'PARTIAL') {
-            const saved = this.savedStep(step);
+            const saved = await this.savedStep(step);
             last = await this.settle(saved, vote, a);
             if (last.execution !== 'confirmed') return last;
             if (advanced(last.receipt!)) return halt({ ...blocked('partial'), receipt: last.receipt });
-            recordPrior(i, saved, a, last.receipt!);
+            await recordPrior(i, saved, a, last.receipt!);
             continue;
           }
           if (a.state !== 'PREPARED') return this.status(id);
         }
-        if (this.seals.has(id + '.stale')) return blocked('stale');
+        if (await this.seals.hasAsync(id + '.stale')) return blocked('stale');
         let target: Target, materialized: PreparedChange;
         try {
-          materialized = a ? this.savedStep(step) : await this.materializeStep(step, prior);
+          materialized = a ? await this.savedStep(step) : await this.materializeStep(step, prior);
           target = this.current(materialized).endpoint;
           if (!await this.preflight(c, vote, grant, target, materialized)) return blocked('waiting');
         } catch {
@@ -618,7 +711,7 @@ export class Executor {
           targetDigest: targetDigest(step), effectId: step.effectId, totalCount: step.units, resourceKeys: step.resourceKeys,
           businessKey: i === 0 ? c.businessKey : undefined, intentDigest: c.payloadDigest });
         try {
-          if (digest(this.change(id)) !== digest(c) || !await this.preflight(c, vote, grant, target, materialized)) throw Error('DRIFT');
+          if (digest(await this.changeAsync(id)) !== digest(c) || !await this.preflight(c, vote, grant, target, materialized)) throw Error('DRIFT');
         } catch {
           await this.ledger.markAborted(attemptId, 'DRIFT');
           return halt(blocked('stale'));
@@ -627,14 +720,13 @@ export class Executor {
         this.ledger.assertAvailable();
         const sent = await this.ledger.getAttempt(attemptId);
         if (!sent || sent.state !== 'MAY_HAVE_APPLIED') return blocked('unknown');
-        if (!sent.dispatchedAt && !this.seals.has(clockKey(step)))
-          this.seals.put(clockKey(step), { dispatchedAt: new Date().toISOString() });
+        if (!sent.dispatchedAt) await this.putIfAbsent(clockKey(step), { dispatchedAt: new Date().toISOString() });
         this.ledger.assertAvailable();
         await target.send(dispatch(materialized, vote, epoch));
         last = await this.settle(materialized, vote, sent);
         if (last.execution !== 'confirmed') return last;
         if (advanced(last.receipt!)) return halt({ ...blocked('partial'), receipt: last.receipt });
-        recordPrior(i, materialized, sent, last.receipt!);
+        await recordPrior(i, materialized, sent, last.receipt!);
       }
       return last ?? blocked('unknown');
     } catch (error) {
@@ -648,7 +740,7 @@ export class Executor {
     const execution = receipt.outcome === 'CONFIRMED' ? 'confirmed' : receipt.outcome === 'PROVEN_NO_EFFECT'
       ? receipt.evidenceSummary === 'stale' ? 'stale' : 'failed' : 'partial';
     const recovered = execution === 'confirmed' && await this.current(c).endpoint
-      .healthy(c.effectId, this.seals.get<Vote>(c.id + '.vote').authorizedAt).catch(() => false);
-    return { execution, delivery: recovered === true ? 'done' : 'blocked', receipt, ...this.output(c, attempt, receipt) };
+      .healthy(c.effectId, (await this.seals.getAsync<Vote>(c.id + '.vote')).authorizedAt).catch(() => false);
+    return { execution, delivery: recovered === true ? 'done' : 'blocked', receipt, ...await this.output(c, attempt, receipt) };
   }
 }

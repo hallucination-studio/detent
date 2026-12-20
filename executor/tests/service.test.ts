@@ -2,9 +2,9 @@ import './offline.ts';
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { execution } from '../../channels/executor.ts';
-import { createExecutorClient, createExecutorServer, Executor, Seals } from '../index.ts';
+import { createExecutorClient, createExecutorServer, createObserve, Executor, Seals } from '../index.ts';
 import { proposals } from '../proposals.ts';
-import { bounds } from '../connectors/types.ts';
+import { bounds, observation } from '../connectors/types.ts';
 import { scenario, scratch, trialLedger } from './delivery-fixture.ts';
 import { using } from './fixture.ts';
 
@@ -55,4 +55,56 @@ it('checks RPC authorization, projects capabilities and completes an approval wi
   expect((await client.recordedStatus(id, 'human')).execution).toBe('confirmed');
   expect(f.writes).toHaveLength(1);
   expect(local).not.toHaveBeenCalled();
+});
+
+it('exposes plans in observe_capabilities, validates prepare_plan, and enforces audience ceilings', async () => {
+  const prepared: Array<{ operation: string; candidate: unknown }> = [];
+  const obs = using(await createObserve({
+    http: [{ name: 'pub', baseUrl: 'https://pub.example', paths: ['/ok'], level: 'public', maxStalenessSeconds: 60 },
+      { name: 'sec', baseUrl: 'https://sec.example', paths: ['/ok'], level: 'confidential', maxStalenessSeconds: 60 }],
+    audiences: [
+      { id: 'internal-room', level: 'confidential', maxClassification: 'internal' },
+      { id: 'public-room', level: 'public' },
+    ],
+    plans: [
+      { id: 'single-op', description: 'One step', params: { tag: 'identifier' },
+        steps: [{ operation: 'app.deploy', candidate: { tag: '{tag}' } }] },
+      { id: 'two-step', businessKey: 'rel-{tag}', params: { tag: 'identifier' }, level: 'internal',
+        steps: [{ operation: 'app.tag', candidate: { tag: '{tag}' } }, { operation: 'app.deploy', candidate: { tag: '{tag}' } }] },
+      { id: 'secret-plan', level: 'confidential', steps: [{ operation: 'app.secret', candidate: {} }] },
+    ],
+  }, async () => true, {
+    operations: [],
+    read: async () => { throw Error('UNUSED'); },
+    status: async () => { throw Error('UNUSED'); },
+    prepare: async (operation, candidate) => {
+      prepared.push({ operation, candidate });
+      return observation('observe', 'prepare', 'ok', 'ok', { data: { operation, candidate } });
+    },
+  }));
+  const bearer = obs.issue({
+    sessionId: 's1', speakerId: 'u1', permissionDomain: 'ops', audience: 'confidential',
+    audiencePolicyId: 'internal-room', expiresAt: Date.now() + 60_000,
+  }).token;
+  const callMcp = async (name: string, args: Record<string, unknown> = {}) => {
+    const res = await fetch(obs.url + '/mcp', {
+      method: 'POST',
+      headers: { authorization: 'Bearer ' + bearer, 'content-type': 'application/json', accept: 'application/json, text/event-stream' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    expect(res.status).toBe(200);
+    const body = await res.json() as { result: { content: Array<{ text: string }> } };
+    return JSON.parse(body.result.content[0].text);
+  };
+  const cap = await callMcp('observe_capabilities');
+  expect(cap.data.http).toEqual([{ name: 'pub', paths: ['/ok'], maxStalenessSeconds: 60 }]);
+  expect(cap.data.plans.map((p: { id: string }) => p.id)).toEqual(['single-op', 'two-step']);
+  expect((await callMcp('observe_http', { source: 'sec', path: '/ok' })).status).toBe('unauthorized');
+  expect((await callMcp('observe_plan', { planId: 'secret-plan' })).status).toBe('unauthorized');
+  expect((await callMcp('prepare_plan', { planId: 'two-step', vars: { tag: 'v1' } })).status).toBe('ok');
+  expect(prepared[0]).toEqual({
+    operation: 'composite',
+    candidate: { businessKey: 'rel-v1', steps: [{ operation: 'app.tag', candidate: { tag: 'v1' } }, { operation: 'app.deploy', candidate: { tag: 'v1' } }] },
+  });
+  expect((await callMcp('prepare_plan', { planId: 'single-op', vars: { tag: 'bad tag!' } })).status).toBe('unavailable');
 });

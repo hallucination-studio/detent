@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { evaluateCapabilityCheck, tightenApprovalPolicy, verifyHubEvolution, loadHubRepository,
+import { evaluateCapabilityCheck, evaluateDeclarativePolicy, evaluateHubGovernance, tightenApprovalPolicy, verifyHubEvolution, loadHubRepository,
   type HubProjectSpec } from '../index.ts';
 import { repository } from './hub-fixture.ts';
 
@@ -76,7 +76,7 @@ it('loads pinned projects, SOP scripts, capability checks, templates and environ
 });
 
 it.each([['skills/one/scripts/x.sh', 'Bearer secret-credential'], ['policies/test/checks/one.mjs', 'glpat-secret'],
-  ['policies/test/checks/one.mjs', 'x'.repeat(65537)], ['policies/test/cordis.patch.yml', '[]'],
+  ['policies/test/checks/one.mjs', 'x'.repeat(512 * 1024 + 1)], ['policies/test/cordis.patch.yml', '[]'],
   ['policies/test/plugin.js', 'export default {}'], ['policies/test/api.yml', 'readToken: raw']])
 ('rejects unsafe Hub entry %s', (path, raw) => {
   const repo = repository();
@@ -103,4 +103,62 @@ it('stages scripts with mode 0400 inside the Lab read-only skill tree', async ()
     } } }, identity, async () => true)).rejects.toThrow('END_BEFORE_LAUNCH');
   expect(mode).toBe(0o400);
   expect(content).toBe('echo pinned');
+});
+
+it('evaluates declarative hub/policies rules alongside checks and only tightens', async () => {
+  const rules = [
+    {
+      id: 'prod-guard',
+      environments: ['prod'],
+      minApprovers: 2,
+      requiredApprovers: ['a', 'b'],
+      delegation: 'deny' as const,
+      allowedPaths: ['charts/**'],
+      blockedPaths: ['charts/secrets.yaml'],
+      timeWindows: [{ days: [5], startHourUtc: 12, endHourUtc: 20, effect: 'refuse' as const, reason: 'FRIDAY_FREEZE' }],
+    },
+    { id: 'wrap-window', timeWindows: [{ startHourUtc: 22, endHourUtc: 6, effect: 'require' as const, minApprovers: 3 }] },
+  ];
+  // Friday freeze window refuses
+  expect(evaluateDeclarativePolicy(rules, {
+    operation: 'deploy', project: 'svc', environment: 'prod', timestampIso: '2026-03-06T14:00:00Z',
+    changedPaths: ['charts/values.yaml'],
+  }).some(v => v.verdict === 'refuse' && v.reason === 'FRIDAY_FREEZE')).toBe(true);
+
+  // Blocked path refuses
+  expect(evaluateDeclarativePolicy(rules, {
+    operation: 'deploy', project: 'svc', environment: 'prod', timestampIso: '2026-03-03T10:00:00Z',
+    changedPaths: ['charts/secrets.yaml'],
+  }).some(v => v.verdict === 'refuse' && v.reason === 'PATH_BLOCKED:prod-guard')).toBe(true);
+
+  // Disallowed path refuses
+  expect(evaluateDeclarativePolicy(rules, {
+    operation: 'deploy', project: 'svc', environment: 'prod', timestampIso: '2026-03-03T10:00:00Z',
+    changedPaths: ['src/app.ts'],
+  }).some(v => v.verdict === 'refuse' && v.reason === 'PATH_NOT_ALLOWED:prod-guard')).toBe(true);
+
+  // Combined governance enforces both declarative wrap-around rule and scripted check
+  const res = await evaluateHubGovernance({
+    rules,
+    checks: [{ scope: 'svc', source: "export default () => ({ verdict: 'require', requiredApprovers: ['a', 'b', 'c'] })" }],
+    matchScopes: ['svc'],
+    evalInput: {
+      operation: 'deploy', project: 'svc', environment: 'prod', timestampIso: '2026-03-03T23:00:00Z',
+      changedPaths: ['charts/values.yaml'],
+    },
+    base: { eligibleApprovers: ['a', 'b', 'c'], minDistinctApprovers: 1 },
+  });
+  expect(res).toEqual({ allowed: false, reason: 'INSUFFICIENT_ELIGIBLE_APPROVERS', verdicts: expect.any(Array) });
+
+  const allowed = await evaluateHubGovernance({
+    rules: [rules[0]],
+    checks: [{ scope: 'svc', source: "export default () => ({ verdict: 'pass' })" }],
+    matchScopes: ['svc'],
+    evalInput: {
+      operation: 'deploy', project: 'svc', environment: 'prod', timestampIso: '2026-03-03T10:00:00Z',
+      changedPaths: ['charts/values.yaml'],
+    },
+    base: { eligibleApprovers: ['a', 'b', 'c'], minDistinctApprovers: 1 },
+  });
+  expect(allowed).toMatchObject({ allowed: true, minApprovers: 2, eligibleApprovers: ['a', 'b'], requiresHuman: true });
 });

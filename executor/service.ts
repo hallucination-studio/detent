@@ -14,6 +14,7 @@ export type ExecutorService = {
   [K in Method]: (...args: Parameters<Executor[K]>) => Maybe<Awaited<ReturnType<Executor[K]>>>
 } & {
   available(owner: Partition): Maybe<Available>;
+  canAutoApprove?(id: string): Maybe<boolean>;
   lookupOnly?(effectId: string): Maybe<Awaited<ReturnType<Executor['lookupOnly']>>>;
   inspect?(owner: Partition, kind: 'db' | 'deploy', operation: string, limits: Limits): ReturnType<typeof inspect>;
 };
@@ -41,17 +42,23 @@ function invoke(executor: Executor, raw: unknown) {
     case 'prepare': return executor.prepare(...z.tuple([owner, label, z.unknown()]).parse(args));
     case 'bind': {
       const fixed = [id, owner, label, z.int().nonnegative()] as const;
-      if (args.length === 4) return executor.bind(...z.tuple(fixed).parse(args));
+      if (args.length === 4) return executor.bindAsync(...z.tuple(fixed).parse(args));
       const location = z.strictObject({ projectId: z.union([z.int().positive(), label]), topic: z.strictObject({
         kind: label, iid: z.union([z.int().positive(), label]),
       }) });
-      return executor.bind(...z.tuple([...fixed, location]).parse(args));
+      return executor.bindAsync(...z.tuple([...fixed, location]).parse(args));
     }
     case 'authorizeVote': case 'authorizeByPolicy': case 'recordedStatus': case 'authorize': return executor[method](...decision.parse(args));
     case 'commit': return executor.commit(...z.tuple([id, hash]).parse(args));
     case 'reconcile': return executor.reconcile(...z.tuple([hash]).parse(args));
     case 'lookupOnly': return executor.lookupOnly(...z.tuple([hash]).parse(args));
-    case 'votes': case 'change': case 'thread': case 'bound': case 'voted': case 'status': case 'advance':
+    case 'canAutoApprove': return executor.canAutoApprove(...z.tuple([id]).parse(args));
+    case 'votes': return executor.votesAsync(...z.tuple([id]).parse(args));
+    case 'change': return executor.changeAsync(...z.tuple([id]).parse(args));
+    case 'thread': return executor.threadAsync(...z.tuple([id]).parse(args));
+    case 'bound': return executor.boundAsync(...z.tuple([id]).parse(args));
+    case 'voted': return executor.votedAsync(...z.tuple([id]).parse(args));
+    case 'status': case 'advance':
       return executor[method](...z.tuple([id]).parse(args));
     default: throw Error('UNKNOWN_METHOD');
   }
@@ -110,6 +117,7 @@ export function createExecutorClient(baseUrl: string, token: string): ExecutorSe
     authorizeVote: (...args) => call('authorizeVote', args),
     authorizeByPolicy: (...args) => call('authorizeByPolicy', args),
     authorize: (...args) => call('authorize', args),
+    canAutoApprove: (...args) => call('canAutoApprove', args),
     commit: (...args) => call('commit', args),
     status: (...args) => call('status', args),
     advance: (...args) => call('advance', args),

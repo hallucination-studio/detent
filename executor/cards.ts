@@ -21,6 +21,27 @@ function fileSummary(payload: unknown) {
     (paths.size > 8 ? ' 等 ' + paths.size + ' 项' : '');
 }
 
+function cliSummary(payload: unknown) {
+  const candidates = [payload, (payload as { cliPreview?: unknown })?.cliPreview];
+  for (const data of candidates) {
+    if (!data || typeof data !== 'object' || Array.isArray(data)) continue;
+    const { binary, args, cwd, target } = data as {
+      binary?: unknown; args?: unknown; cwd?: unknown; target?: unknown;
+    };
+    if (typeof binary !== 'string' || !binary.startsWith('/')) continue;
+    const renderedArgs = Array.isArray(args)
+      ? args.map(a => code(typeof a === 'string' ? a : JSON.stringify(a))).join(' ')
+      : '';
+    const details = [
+      '命令：' + code(binary) + (renderedArgs ? ' ' + renderedArgs : ''),
+      ...(typeof cwd === 'string' && cwd ? ['工作目录：' + code(cwd)] : []),
+      ...(typeof target === 'string' && target ? ['目标：' + code(target)] : []),
+    ];
+    return details.join('；');
+  }
+  return '';
+}
+
 export function renderApprovalCard(c: PreparedChange, registered: boolean, key: string, progress?: { approvedCount: number; requiredCount: number }): OutboundPart[] {
   const rule = c.condition;
   const deadline = c.expiresAt.slice(0, 19).replace('T', ' ') + ' UTC';
@@ -30,14 +51,19 @@ export function renderApprovalCard(c: PreparedChange, registered: boolean, key: 
   const decision = registered ? '确认执行 ' + code(c.operation) + '，请在 ' + deadline + ' 前' + where +
     '单独回复 `同意 ' + c.id + '`（取消请回复 `拒绝 ' + c.id + '`）。' : '正在核对讨论串，暂不能批准。';
   const raw = canonical(c.steps?.map(s => s.payload) ?? c.payload);
-  const rows = c.steps?.map((s, i) => '| Step ' + (i + 1) + ' · ' + code(s.target) +
-    (s.target === s.operation ? '' : ' (' + code(s.operation) + ')') + ' | ' +
-    literal(s.impact).replaceAll('|', '｜') + ' | ' + literal(s.expectedVersion).replaceAll('|', '｜') + ' |');
+  const rows = c.steps?.map((s, i) => {
+    const cli = cliSummary(s.payload);
+    const impact = literal(s.impact + (cli ? '（' + cli + '）' : '')).replaceAll('|', '｜');
+    return '| Step ' + (i + 1) + ' · ' + code(s.target) +
+      (s.target === s.operation ? '' : ' (' + code(s.operation) + ')') + ' | ' +
+      impact + ' | ' + literal(s.expectedVersion).replaceAll('|', '｜') + ' |';
+  });
   const table = rows ? '\n\n| 步骤与目标 | 影响 | 锁定版本 |\n| --- | --- | --- |\n' + rows.join('\n') : '';
   const required = progress?.requiredCount ?? c.minApprovers ?? 1;
   const count = progress?.approvedCount ?? 0;
   const facts = [
     '**预计会发生什么**\n\n' + actionLabel(c.target, c.operation) + '。' + literal(c.impact) + condition + table,
+    cliSummary(c.payload),
     fileSummary(c.payload),
     '**哪些边界已锁定**\n\n只允许这个目标和这份内容，最多 ' + c.units + ' 项。其他目标没有授权。基线 ' +
       literal(c.expectedVersion.slice(0, 16)) + ' 或保护状态变化就停。',

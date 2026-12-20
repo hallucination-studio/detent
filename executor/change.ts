@@ -24,7 +24,7 @@ export type Thread = { id: string; root: number; boundAt: number; approvalLocati
 export type Vote = { approver: string; source: string; authorizedAt: number; policyEpoch?: number;
   approvalNoteRef?: string; policyRef?: string };
 export type Authority = (change: PreparedChange, thread: Thread, source: string, mode?: 'redelivery') => Promise<string>;
-export interface ApprovalChallenge {
+interface ApprovalChallenge {
   readonly change: PreparedChange;
   readonly thread: Thread;
   readonly source: string;
@@ -33,7 +33,7 @@ export interface ApprovalChallenge {
   readonly assurance?: string;
   readonly audienceId?: string;
 }
-export interface VerifiedDecision {
+interface VerifiedDecision {
   readonly challengeDigest: string;
   readonly approverId: string;
   readonly approved: boolean;

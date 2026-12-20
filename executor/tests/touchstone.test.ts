@@ -45,8 +45,11 @@ it.each(['unconfigured', 'fresh', 'stale', 'lag'])('same question follows real s
         path: '/accounts/reader/assets' + (i ? '/{resource.node}/read/snapshot' : '') }] }),
   }));
   const connection = resolveConnection({ carrier: 'http', binding: 'nodes', origin: source.url,
-    read: { kind: 'bearer', tokenEnv: 'READ' }, operations: adapters.map(a => ({ id: a.adapterId, resourceType: 'node',
-      pathTemplate: a.manifest.reads![0].path, method: 'GET', effect: 'read' })) }, { READ: 'fixture-read' });
+    read: { kind: 'bearer', tokenEnv: 'READ' }, operations: adapters.map(a => {
+      const readStep = a.manifest.reads![0];
+      if (!('path' in readStep)) throw Error('EXPECTED_HTTP_READ');
+      return { id: a.adapterId, resourceType: 'node', pathTemplate: readStep.path, method: 'GET', effect: 'read' };
+    }) }, { READ: 'fixture-read' });
   const lab = using(await openLab({ ...model.config, sources: {
     ...(scenario !== 'unconfigured' && { adapters, connections: new Map([['nodes', connection]]) }),
     http: [{ name: 'metrics', baseUrl: source.url, paths: ['/health'], readToken: 'fixture-read',

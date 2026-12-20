@@ -151,7 +151,7 @@ it('rejects committed links, raw credentials, unsafe refs, aliases and oversized
   }
   const alias = commit({ 'projects/one.json': JSON.stringify(project), 'projects/a.yml': 'id: a\nowners: {project: [&a user, *a]}' });
   expect(() => loadHubRepository(repo, alias)).toThrow();
-  const huge = commit({ 'projects/a.yml': 'a'.repeat(65537) });
+  const huge = commit({ 'projects/a.yml': 'a'.repeat(512 * 1024 + 1) });
   expect(() => loadHubRepository(repo, huge)).toThrow('UNSAFE_HUB_ENTRY');
   mkdirSync(join(repo, 'skills'));
   symlinkSync('../README.md', join(repo, 'skills', 'link'));
@@ -202,6 +202,7 @@ it('reloads optional Hub operations inside the operator grant and refuses redire
   vi.stubEnv('DETENT_CONNECTIONS', JSON.stringify([{ ...connection().envelope, level: 'internal' }]));
   vi.stubEnv('DETENT_PERMISSION_DOMAIN', 'ops');
   for (const [key, value] of Object.entries({ DETENT_GIT_REPO: repo, DETENT_GIT_REMOTE: '', DETENT_GIT_REF: 'HEAD',
+    DETENT_HUB_BOOTSTRAP_OWNERS: '7',
     DETENT_SOURCE_LEVEL: 'internal', DETENT_CHANGE_DIR: scratch(), DETENT_TARGETS: JSON.stringify([pinned]),
     DETENT_STORAGE_PROFILE: 'development', MYSQL_HOST: '127.0.0.1', MYSQL_DATABASE: 'detent_test', MYSQL_USER: 'test',
     MYSQL_PASSWORD: crypto.randomUUID(), HUB_READ_KEY: crypto.randomUUID(), HUB_WRITE_KEY: crypto.randomUUID(),
@@ -219,9 +220,13 @@ it('reloads optional Hub operations inside the operator grant and refuses redire
       commit({ 'projects/one.yml': JSON.stringify({ ...registration, ...change }) });
       expect(() => available()).toThrow('INVALID_HUB_MANIFEST');
     }
-    commit({ 'projects/one.yml': JSON.stringify(registration),
-      'adapters/system/set.yml': files['adapters/system/set.yml'].replaceAll('/nodes/', '/users/') });
-    expect(() => available()).toThrow('OPERATION_DENIED');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    try {
+      commit({ 'projects/one.yml': JSON.stringify(registration),
+        'adapters/system/set.yml': files['adapters/system/set.yml'].replaceAll('/nodes/', '/users/') });
+      expect(available()).toEqual(['propose', 'one.node.set', 'one.node.verify']);
+      expect(warn).toHaveBeenCalledWith('HUB_REVISION_REJECTED', expect.any(String), 'OPERATION_DENIED');
+    } finally { warn.mockRestore(); }
   } finally { await host.close(); }
 });
 
@@ -259,4 +264,104 @@ it('keeps GitLab alias precedence and the default permission domain consistent a
   expect(gitlabSettings().settings.projectId).toBe(22);
   vi.stubEnv('GITLAB_PROJECT_ID', '33');
   expect(gitlabSettings().settings.projectId).toBe(33);
+});
+
+it('supports nested skill files, 512 KiB limit, labImage, schedules, and pinned-cli synthesis', () => {
+  const { repo, commit } = repository();
+  const largeDoc = 'a'.repeat(128 * 1024);
+  const sha = commit({
+    'projects/cliapp.yaml': JSON.stringify({
+      id: 'cliapp',
+      labImage: 'registry.internal:5000/tools/builder:1.2.3',
+      schedules: [{
+        id: 'nightly-check',
+        cron: '0 2 * * *',
+        timezone: 'Asia/Shanghai',
+        prompt: 'Run nightly health check',
+        audience: 'internal',
+        target: 'issue/1',
+        enabled: true,
+      }],
+      owners: { project: ['ops:alice'] },
+      repositories: { app: { projectId: 'org/cliapp', defaultBranch: 'main' } },
+      resources: {
+        runner: { binding: 'tool', type: 'release', identity: { ns: 'prod' }, allowedOperations: ['status', 'apply'] },
+      },
+    }),
+    'adapters/tool/status.yaml': JSON.stringify({
+      id: 'status', version: 1, binding: 'tool', carrier: 'pinned-cli', effect: 'read', resourceType: 'release',
+      reads: [{ id: 'inspect', carrier: 'pinned-cli', operation: 'status', args: ['status', '{resource.ns}'] }],
+    }),
+    'adapters/tool/apply.yaml': JSON.stringify({
+      id: 'apply', version: 1, binding: 'tool', carrier: 'pinned-cli', effect: 'write', resourceType: 'release',
+      render: { carrier: 'pinned-cli', binding: 'tool', operation: 'apply', args: ['apply', '{resource.ns}'] },
+    }),
+    'skills/ops/SKILL.md': '---\nname: ops\ndescription: Ops skill\n---\nUse references.',
+    'skills/ops/scripts/sub/check.sh': 'echo ok',
+    'skills/ops/references/runbook.md': largeDoc,
+    'skills/ops/templates/values.yaml': 'replicas: 2\n',
+    'plans/rollout.yaml': JSON.stringify({
+      id: 'rollout',
+      description: 'Rollout plan',
+      params: { version: 'identifier' },
+      businessKey: 'rollout-{version}',
+      level: 'internal',
+      steps: [{ operation: 'cliapp.runner.apply', candidate: { version: '{version}' } }],
+    }),
+    'audiences/ops-team.yaml': JSON.stringify({
+      id: 'ops-team', level: 'confidential', maxClassification: 'internal',
+      includes: ['public'], allowedProjects: ['cliapp'], allowsPersistentExternalHistory: false,
+    }),
+  });
+  const hub = loadHubRepository(repo, sha);
+  expect(hub.hubProjects[0].labImage).toBe('registry.internal:5000/tools/builder:1.2.3');
+  expect(hub.hubProjects[0].schedules?.[0]).toMatchObject({ id: 'nightly-check', cron: '0 2 * * *', timezone: 'Asia/Shanghai' });
+  expect(hub.hubSkills[0].scripts).toEqual({ 'sub/check.sh': 'echo ok' });
+  expect(hub.hubSkills[0].files).toEqual({ 'references/runbook.md': largeDoc, 'templates/values.yaml': 'replicas: 2\n' });
+  expect(hub.sources.plans).toHaveLength(1);
+  expect(hub.sources.audiences).toHaveLength(1);
+
+  const cliConn = resolveConnection({
+    binding: 'tool', carrier: 'pinned-cli', binary: '/usr/bin/env', level: 'internal',
+    operations: [
+      { id: 'status', resourceType: 'release', effect: 'read', argsTemplate: [] },
+      { id: 'apply', resourceType: 'release', effect: 'write', argsTemplate: [] },
+    ],
+  }, {});
+  const synth = synthesizeHubRegistrations(hub, {
+    domain: 'ops',
+    connections: new Map([['tool', cliConn]]),
+    stateDir: scratch(),
+    signingKey: crypto.randomUUID(),
+    secrets: new EphemeralSecretStore(),
+    makeGitTarget: ({ projectId }) => ({ origin: 'git://' + projectId, endpoint: {
+      read: async () => ({ contract: 'detent-cas-v1', version: 'a'.repeat(40), state: {}, stop: 'stop', stopVerified: true }),
+      send: async () => undefined,
+      lookup: async effectId => ({ effectId, requestDigest: 'b'.repeat(64), result: 'applied', applied: 1 }),
+      healthy: async () => true,
+    } }),
+  });
+  expect(synth.readAdapters.map(a => a.adapterId)).toEqual(['status']);
+  expect(synth.registrations.map(r => [r.policy.operation, r.origin])).toEqual([
+    ['cliapp.app.propose_mr', 'git://org/cliapp'],
+    ['cliapp.runner.apply', 'cli:///usr/bin/env'],
+  ]);
+
+  // Rejects invalid labImage, invalid cron/timezone, and carrier mismatch
+  expect(() => loadHubRepository(repo, commit({
+    'projects/bad.yaml': JSON.stringify({ id: 'bad', labImage: 'img;rm -rf /', owners: { project: ['u:1'] } }),
+  }))).toThrow('INVALID_HUB_MANIFEST');
+  expect(() => loadHubRepository(repo, commit({
+    'projects/bad.yaml': JSON.stringify({ id: 'bad', owners: { project: ['u:1'] },
+      schedules: [{ id: 's', cron: 'not-a-cron', prompt: 'hi' }] }),
+  }))).toThrow('INVALID_HUB_MANIFEST');
+  expect(() => loadHubRepository(repo, commit({
+    'projects/bad.yaml': JSON.stringify({ id: 'bad', owners: { project: ['u:1'] },
+      schedules: [{ id: 's', cron: '* * * * *', timezone: 'Mars/Olympus', prompt: 'hi' }] }),
+  }))).toThrow('INVALID_HUB_MANIFEST');
+  const wrongConn = resolveConnection({
+    binding: 'tool', carrier: 'http', origin: 'https://api.example',
+    operations: [{ id: 'status', resourceType: 'release', effect: 'read', method: 'GET', pathTemplate: '/status' }],
+  }, {});
+  expect(() => synthesizeHubReadAdapters(hub, new Map([['tool', wrongConn]]))).toThrow('OPERATION_DENIED');
 });

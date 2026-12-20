@@ -302,3 +302,59 @@ it('loads edited adapter policies from a pinned project and retains full-tree pa
     expect(allowsPath([star], 'a/.git/config')).toBe(false);
   }
 });
+
+it('supports composite advance/canAutoApprove, async SealBackend, and pinned-cli approval card preview', async () => {
+  const { ledger, grants } = accounting();
+  const store = new Map<string, { body: string; mac: string }>();
+  const backend = {
+    async putOnce(id: string, body: string, mac: string) {
+      if (store.has(id)) throw Error('ALREADY_EXISTS');
+      store.set(id, { body, mac });
+    },
+    async putReplace(id: string, body: string, mac: string) { store.set(id, { body, mac }); },
+    async get(id: string) { return store.get(id); },
+    async has(id: string) { return store.has(id); },
+    async retire(id: string) { store.delete(id); },
+    async putFence(scope: string, _epoch: number, body: string, mac: string) { store.set(scope + '.fence', { body, mac }); },
+  };
+  const key = 's'.repeat(40);
+  const seals = new Seals(undefined, key, { backend });
+  const digests: Record<string, string> = {};
+  const sentOps: string[] = [];
+  const makeReg = (op: string, auto: boolean): Registration => ({
+    policy: { ...policy('app.promote'), operation: op, target: op, budgetKey: op, delegatedAutoApprove: auto, approvers: ['gitlab:4'] },
+    origin: 'cli:///usr/local/bin/tool',
+    endpoint: {
+      read: async () => ({ contract: 'detent-cas-v1', version: A, state: {}, stop: 'rollback release', stopVerified: true }),
+      plan: async input => ({ payload: { candidate: input, cliPreview: { binary: '/usr/local/bin/tool', args: ['apply', op], cwd: '/srv/app', target: 'prod' } },
+        units: 1, impact: 'apply ' + op }),
+      async send(r) { sentOps.push(r.operation); digests[r.effectId] = digest(r); },
+      async healthy() { return true; },
+      async lookup(effectId) { return { effectId, requestDigest: digests[effectId], result: 'applied', applied: 1 }; },
+    },
+  });
+  const e = new Executor(seals, ledger, stop, [makeReg('svc.step1', true), makeReg('svc.step2', true)], async () => 'gitlab:4');
+  const svc = e.asService();
+  const c = await svc.prepare(room, 'composite', { steps: [{ operation: 'svc.step1', candidate: {} }, { operation: 'svc.step2', candidate: {} }] });
+  const card = assemble(renderApprovalCard(c, true, key));
+  expect(card).toContain('/usr/local/bin/tool');
+  expect(card).toContain('apply');
+  expect(card).toContain('/srv/app');
+  expect(card).toContain('prod');
+  expect(await svc.canAutoApprove!(c.id)).toBe(true);
+  const grantId = await svc.authorizeByPolicy(c.id, 'auto-composite');
+  expect(grants).toHaveLength(1);
+  // Advance composite directly without pre-existing .composite seal
+  const res = await svc.advance(c.id);
+  expect(res).toMatchObject({ execution: 'confirmed', delivery: 'done' });
+  expect(sentOps).toEqual(['svc.step1', 'svc.step2']);
+  expect((await svc.commit(c.id, grantId)).execution).toBe('confirmed');
+  expect(sentOps).toEqual(['svc.step1', 'svc.step2']);
+
+  // Mixed delegation blocks composite auto-approve
+  const eMixed = new Executor(new Seals(undefined, key, { backend }), ledger, stop,
+    [makeReg('svc.step1', true), makeReg('svc.step2', false)], async () => 'gitlab:4');
+  const cMixed = await eMixed.asService().prepare(room, 'composite',
+    { steps: [{ operation: 'svc.step1', candidate: {} }, { operation: 'svc.step2', candidate: {} }] });
+  expect(await eMixed.asService().canAutoApprove!(cMixed.id)).toBe(false);
+});

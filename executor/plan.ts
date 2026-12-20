@@ -3,11 +3,11 @@ import { assertSafeJsonValue, getJsonPointer } from './adapters/json-safety.ts';
 import { validateFieldValue } from './adapters/schema.ts';
 import { digest } from './seal.ts';
 
-export const valueBindingType = z.enum(['string', 'number', 'integer', 'boolean', 'git-commit', 'git-ref', 'repo-path', 'identifier']);
-export const fromStepRef = z.strictObject({ $fromStep: z.strictObject({
+const valueBindingType = z.enum(['string', 'number', 'integer', 'boolean', 'git-commit', 'git-ref', 'repo-path', 'identifier']);
+const fromStepRef = z.strictObject({ $fromStep: z.strictObject({
   stepOrdinal: z.int().nonnegative(), outputPath: z.string().startsWith('/'), type: valueBindingType,
 }) });
-export const runtimeFactRef = z.strictObject({ $runtimeFact: z.strictObject({
+const runtimeFactRef = z.strictObject({ $runtimeFact: z.strictObject({
   stepOrdinal: z.int().nonnegative(), field: z.enum(['dispatchedAt', 'effectId', 'outputDigest']),
 }) });
 export interface PriorStepFact {

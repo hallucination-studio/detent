@@ -8,30 +8,76 @@ import { z } from 'zod';
 
 const states = { ok: 'verified_available', unauthorized: 'exists_no_access', unavailable: 'discovered_unverified',
   unconfigured: 'unconfigured', conflicting_evidence: 'conflicting_evidence' } as const;
-const sample = z.object({ connector: z.string(), source: z.string(), status: z.enum(['ok', 'unavailable', 'unauthorized',
-  'unconfigured', 'conflicting_evidence']), observedAt: z.iso.datetime(), summary: z.string(), coverage: z.string(),
-  stale: z.boolean().optional(), missingLayers: z.array(z.string()).optional(), data: z.unknown().optional() });
+const sample = z.object({
+  connector: z.string(), source: z.string(), status: z.enum(['ok', 'unavailable', 'unauthorized',
+    'unconfigured', 'conflicting_evidence']), observedAt: z.iso.datetime(), summary: z.string(), coverage: z.string(),
+  stale: z.boolean().optional(), missingLayers: z.array(z.string()).optional(), data: z.unknown().optional(),
+  maxStalenessSeconds: z.number().finite().nonnegative().optional(),
+  sampleTime: z.iso.datetime().optional(),
+  sampleAgeSeconds: z.number().finite().optional(),
+});
 
 interface Fact {
-  key: string; status: typeof states[keyof typeof states]; observedAt: string; validWindowMs: number;
+  key: string; status: typeof states[keyof typeof states]; observedAt: string; sampleTime?: string; validWindowMs: number;
   source: string; audience: string; summary: string; gap?: string;
 }
 
+const DEFAULT_STALENESS_MS = 60_000;
+const MAX_STALENESS_MS = 86_400_000;
+
 export class FieldMap {
   private records = new Map<string, Fact>();
+  private sourceTtls = new Map<string, number>();
+
+  setSourceStaleness(sourceKey: string, maxStalenessSeconds: number) {
+    if (!Number.isFinite(maxStalenessSeconds) || maxStalenessSeconds < 0) return;
+    this.sourceTtls.set(sourceKey, Math.min(maxStalenessSeconds * 1000, MAX_STALENESS_MS));
+  }
+
+  private resolveValidWindowMs(key: string, connector: string, source: string,
+    explicit?: number, data?: unknown): number {
+    if (explicit !== undefined && Number.isFinite(explicit) && explicit >= 0) {
+      return Math.min(explicit * 1000, MAX_STALENESS_MS);
+    }
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
+      const nested = (data as { maxStalenessSeconds?: unknown }).maxStalenessSeconds;
+      if (typeof nested === 'number' && Number.isFinite(nested) && nested >= 0) {
+        return Math.min(nested * 1000, MAX_STALENESS_MS);
+      }
+    }
+    if (this.sourceTtls.has(key)) return this.sourceTtls.get(key)!;
+    const prefix = connector + '/' + source.split('/')[0];
+    if (this.sourceTtls.has(prefix)) return this.sourceTtls.get(prefix)!;
+    return DEFAULT_STALENESS_MS;
+  }
+
   record(raw: string, audience: string) {
     let input: unknown;
     try { input = JSON.parse(raw); } catch { return; }
     const result = sample.safeParse(input);
     if (!result.success) return;
-    const { connector, source, observedAt, status, summary, coverage, stale, missingLayers, data } = result.data;
+    const { connector, source, observedAt, sampleTime, status, summary, coverage, stale, missingLayers, data, maxStalenessSeconds } = result.data;
     const key = connector + '/' + source;
-    const fact: Fact = { key, source, observedAt, audience, validWindowMs: 60000, summary: summary.slice(0, 180),
-      status: stale && status === 'ok' ? 'discovered_unverified' : states[status], gap: stale ? coverage : missingLayers?.join(', ') };
+    const validWindowMs = this.resolveValidWindowMs(key, connector, source, maxStalenessSeconds, data);
+    const fact: Fact = {
+      key, source, observedAt, ...(sampleTime ? { sampleTime } : {}), validWindowMs, audience, summary: summary.slice(0, 180),
+      status: stale && status === 'ok' ? 'discovered_unverified' : states[status], gap: stale ? coverage : missingLayers?.join(', '),
+    };
     const previous = this.records.get(key);
     if (previous && status === 'conflicting_evidence') this.records.set(key + '/' + previous.observedAt, previous);
     this.records.set(key, fact);
     if (connector === 'observe' && source === 'capabilities' && data && typeof data === 'object') {
+      const cap = data as { http?: { name?: string; maxStalenessSeconds?: number }[]; adapters?: { adapterId?: string; maxStalenessSeconds?: number }[] };
+      for (const item of cap.http ?? []) {
+        if (typeof item?.name === 'string' && typeof item.maxStalenessSeconds === 'number') {
+          this.setSourceStaleness('http/' + item.name, item.maxStalenessSeconds);
+        }
+      }
+      for (const item of cap.adapters ?? []) {
+        if (typeof item?.adapterId === 'string' && typeof item.maxStalenessSeconds === 'number') {
+          this.setSourceStaleness('adapter/' + item.adapterId, item.maxStalenessSeconds);
+        }
+      }
       for (const [name, value] of Object.entries(data))
         if (name !== 'limits' && value && !this.records.has(name))
           this.records.set(name, { ...fact, key: name, status: 'discovered_unverified', summary: '仅登记，先做最小探测' });
@@ -41,8 +87,11 @@ export class FieldMap {
   }
 
   current(now = Date.now()) {
-    return Array.from(this.records.values(), fact => now - Date.parse(fact.observedAt) >= fact.validWindowMs
-      ? { ...fact, status: 'discovered_unverified' as const, gap: '证据已过期' } : fact);
+    return Array.from(this.records.values(), fact => {
+      const baseMs = fact.sampleTime ? Math.min(Date.parse(fact.observedAt), Date.parse(fact.sampleTime)) : Date.parse(fact.observedAt);
+      return now - baseMs >= fact.validWindowMs
+        ? { ...fact, status: 'discovered_unverified' as const, gap: '证据已过期' } : fact;
+    });
   }
 }
 

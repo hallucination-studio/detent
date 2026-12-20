@@ -7,8 +7,10 @@ import { expect, it } from 'vitest';
 import { FieldMap } from '../engineering/context.ts';
 import { Review } from '../engineering/completion.ts';
 import { fold } from '../engineering/evidence.ts';
+import { Experiences } from '../engineering/learning.ts';
 import { installProfile } from '../profile.ts';
 import { answer } from '../../channels/colleague.ts';
+import { isSafeSkillRelPath, stageHubSkills } from '../../executor/lab/skills.ts';
 
 const fact = (status: string, stale = false) => JSON.stringify({
   status, source: 'A', connector: 'http', observedAt: new Date(0).toISOString(), coverage: 'expired', summary: 'unit', stale,
@@ -119,21 +121,80 @@ it.each(['prepare_workspace', 'mcp__observe__prepare'])('does not clear edits or
   expect(errReview.next()).toContain('尚未验证');
 });
 
-it('preserves a completed answer and new evidence only across an internal review steer', () => {
-  const prose = '配置仓中声明的镜像版本和部署清单一致。已在独立副本中渲染模板并通过校验，未改动线上配置。' +
-    '目前没有权限查看目标环境中的实例，无法确认存活进程实际加载的版本，也无法据此判断线上是否已经恢复。';
+it('returns structured completion text without brittle acknowledgement regex rewriting', () => {
+  const prose = '配置仓中声明的镜像版本和部署清单一致。已在独立副本中渲染模板并通过校验，未改动线上配置。';
   const assistant = (text: string, interrupted = false, tool = false) => ({ type: 'assistant/message',
     data: { interrupted, message: { content: [{ type: 'text', text }, ...tool ? [{ type: 'tool-call' }] : []] } } });
-  const steer = { type: 'user/message', data: { source: { kind: 'colleague-check' } } };
   const run = (finalResponse: string, events: unknown[]) => answer({ finishReason: 'completed', finalResponse,
     sessionId: 'review', notifications: [], events: events as RunResult['events'] });
-  const prior = assistant(prose);
-  const update = '补充核查后，确认第二个环境的模板也能正常渲染。';
-  expect(run('按要求到此收尾。', [prior, steer])).toBe(prose);
-  expect(run('重跑完成。\n' + update, [prior, steer])).toBe(prose + '\n\n' + update);
-  expect(run('已按要求重跑，' + prose, [prior, steer])).toBe(prose);
-  expect(run(update, [prior, steer])).toBe(update);
-  expect(run('重跑完成。', [prior])).toBe('重跑完成。');
-  for (const invalid of [assistant('过渡'), assistant(prose, true), assistant(prose, false, true)])
-    expect(run('重跑完成。', [invalid, steer])).toBe('重跑完成。');
+  expect(run(prose, [])).toBe(prose);
+  expect(run('', [assistant(prose)])).toBe(prose);
+  expect(() => run('', [assistant(prose, true)])).toThrow('NO_ANSWER');
+  expect(() => run('', [assistant(prose, false, true)])).toThrow('NO_ANSWER');
+});
+
+it('derives FieldMap TTL from maxStalenessSeconds, enforces CheckEvidence in Review, ranks relevant+shared experiences, and stages nested hub skill files', () => {
+  const map = new FieldMap();
+  map.record(JSON.stringify({
+    status: 'ok', source: 'metrics', connector: 'http', observedAt: new Date(0).toISOString(),
+    coverage: 'ok', summary: 'live', maxStalenessSeconds: 5,
+  }), 'internal');
+  expect(map.current(4000)[0].status).toBe('verified_available');
+  expect(map.current(5000)[0].status).toBe('discovered_unverified');
+
+  const review = new Review();
+  review.recordEvidence({
+    candidateDigest: 'workspace', checkId: 'smoke-health', executionSpecDigest: 's1',
+    environmentDigest: 'lab', result: 'fail', evidenceRef: 'ci:1',
+  });
+  expect(review.next()).toContain('smoke-health:fail');
+  review.recordEvidence({
+    candidateDigest: 'workspace', checkId: 'smoke-health', executionSpecDigest: 's1',
+    environmentDigest: 'lab', result: 'pass', evidenceRef: 'ci:2',
+  });
+  expect(review.next()).toBeUndefined();
+
+  const root = mkdtempSync(join(tmpdir(), 'detent-exp-'));
+  try {
+    const personal = new Experiences(join(root, 'personal'));
+    const teamWrite = new Experiences(join(root, 'team'));
+    const at = new Date().toISOString();
+    personal.record({
+      id: 'dns-flap', title: 'DNS flap', pattern: 'Check CoreDNS reload', scope: 'net',
+      discriminatingChecks: ['dig'], counterexamples: ['pod OOM'],
+    }, { session: 's1', source: 'bash', callId: 'c1', at });
+    teamWrite.record({
+      id: 'helm-values', title: 'Helm values drift', pattern: 'Compare helm template against live', scope: 'deploy',
+      discriminatingChecks: ['helm template'], counterexamples: ['chart missing'],
+    }, { session: 's2', source: 'bash', callId: 'c2', at });
+    const teamReadOnly = new Experiences(join(root, 'team'), { readOnly: true });
+    expect(() => teamReadOnly.record({
+      id: 'blocked', title: 'Blocked', pattern: 'no', scope: 'deploy',
+      discriminatingChecks: ['x'], counterexamples: ['y'],
+    }, { session: 's3', source: 'bash', callId: 'c3', at })).toThrow('READ_ONLY_STORE');
+    const ctx = personal.context(Date.now(), 'helm template drift', { sharedStore: teamReadOnly, fallbackRecent: false });
+    expect(ctx).toContain('helm-values');
+    expect(ctx).toContain('"origin":"team"');
+    expect(ctx).not.toContain('dns-flap');
+
+    const dest = join(root, 'skills');
+    expect(isSafeSkillRelPath('templates/release.md')).toBe(true);
+    expect(isSafeSkillRelPath('../escape.md')).toBe(false);
+    expect(isSafeSkillRelPath('.git/config')).toBe(false);
+    const staged = stageHubSkills(dest, [{
+      name: 'release-flow',
+      markdown: '---\nname: release-flow\ndescription: Guided release\n---\nBody',
+      files: {
+        'templates/checklist.md': '# checklist',
+        'references/topology.md': '# topology',
+      },
+      scripts: { 'render.sh': '#!/bin/sh\necho ok\n' },
+    }]);
+    expect(staged).toEqual(['release-flow']);
+    expect(readFileSync(join(dest, 'release-flow/templates/checklist.md'), 'utf8')).toBe('# checklist');
+    expect(readFileSync(join(dest, 'release-flow/references/topology.md'), 'utf8')).toBe('# topology');
+    expect(readFileSync(join(dest, 'release-flow/scripts/render.sh'), 'utf8')).toContain('echo ok');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

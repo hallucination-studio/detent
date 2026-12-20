@@ -418,5 +418,3 @@ export class ExecutionSshService extends Service implements SshServiceContract {
     }
   }
 }
-
-export { RemoteOperationError };

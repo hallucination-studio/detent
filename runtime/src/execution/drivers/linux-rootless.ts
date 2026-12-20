@@ -55,8 +55,8 @@ export function buildRootlessHelperArgs(
     throw new ExecutionError('UNSAFE_CONTAINER_CONFIG', `Invalid container image reference: ${config.image}`);
   }
   const helperBundleDir = config.helperBundleDir ?? '/opt/detent-helper';
-  const helperMuxEntry = config.helperMuxEntry ?? `${helperBundleDir}/helper-mux.mjs`;
-  const nodeBin = spec.helper.node || `${helperBundleDir}/node`;
+  const helperMuxEntry = config.helperMuxEntry ?? `${helperBundleDir}/app/dist/runtime/src/helper/main.js`;
+  const nodeBin = spec.helper.node || `${helperBundleDir}/bin/node`;
   const workspaceSrc = resolveSource(validateBindPath(spec.workspace));
   const helperSrc = resolveSource(validateBindPath(helperBundleDir));
   const tmpfsSize = config.tmpfsSize ?? '512m';

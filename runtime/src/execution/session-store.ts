@@ -39,20 +39,53 @@ export interface StoredSessionRecord {
   readonly payload: Buffer;
 }
 
+export interface SessionWriterLeaseBackend {
+  acquire(sessionKey: string, writerOwner: string, leaseMs: number, nowIso?: string): Promise<{ sessionWriterEpoch: number }>;
+  verify?(sessionKey: string, writerOwner: string, epoch: number, nowIso?: string): Promise<boolean>;
+  release(sessionKey: string, writerOwner: string, epoch: number, nowIso?: string): Promise<void>;
+}
+
 /**
  * Zone 1 session persistence contract with monotonic `session_writer_epoch` fencing.
  * Guarantees that a lease revoked or superseded by a new physical instance can never
  * overwrite newer session history, and different 8-dim partitions never cross-read.
+ * Optionally delegates monotonic writer leases to a durable backend (e.g. MySQL `SessionWriterLeaseStore`).
  */
 export class SessionStore {
   private readonly records = new Map<string, StoredSessionRecord>();
   private readonly epochs = new Map<string, number>();
+
+  constructor(private readonly leaseBackend?: SessionWriterLeaseBackend) {}
 
   acquireWriterEpoch(key: SessionPartitionKey): number {
     const sessionKey = computeSessionKey(key);
     const next = (this.epochs.get(sessionKey) ?? 0) + 1;
     this.epochs.set(sessionKey, next);
     return next;
+  }
+
+  async acquireLease(sessionKey: string, writerOwner: string, leaseMs: number): Promise<{ sessionWriterEpoch: number }> {
+    if (this.leaseBackend) {
+      const lease = await this.leaseBackend.acquire(sessionKey, writerOwner, leaseMs);
+      this.epochs.set(sessionKey, Math.max(this.epochs.get(sessionKey) ?? 0, lease.sessionWriterEpoch));
+      return lease;
+    }
+    const next = (this.epochs.get(sessionKey) ?? 0) + 1;
+    this.epochs.set(sessionKey, next);
+    return { sessionWriterEpoch: next };
+  }
+
+  async verifyLease(sessionKey: string, writerOwner: string, epoch: number): Promise<boolean> {
+    if (this.leaseBackend?.verify) {
+      return this.leaseBackend.verify(sessionKey, writerOwner, epoch);
+    }
+    return epoch > 0 && (this.epochs.get(sessionKey) ?? 0) === epoch;
+  }
+
+  async releaseLease(sessionKey: string, writerOwner: string, epoch: number): Promise<void> {
+    if (this.leaseBackend) {
+      await this.leaseBackend.release(sessionKey, writerOwner, epoch);
+    }
   }
 
   save(key: SessionPartitionKey, writerEpoch: number, payload: Buffer): StoredSessionRecord {

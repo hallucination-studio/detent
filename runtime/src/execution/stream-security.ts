@@ -2,7 +2,7 @@ import { connect, type ConnectionOptions, type TLSSocket } from 'node:tls';
 import type { Duplex } from 'node:stream';
 
 /** Certificate-free PSK authentication and AEAD records; matches dsh-ssh helper options with no fallback. */
-export const EXECUTION_STREAM_TLS_OPTIONS = {
+const EXECUTION_STREAM_TLS_OPTIONS = {
   ciphers: 'PSK-AES256-GCM-SHA384',
   minVersion: 'TLSv1.2',
   maxVersion: 'TLSv1.2',

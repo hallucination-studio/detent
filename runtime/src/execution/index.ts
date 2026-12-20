@@ -7,7 +7,3 @@ export * from './session-store.js';
 export * from './allocator.js';
 export * from './drivers/linux-rootless.js';
 export * from './drivers/macos-seatbelt.js';
-export * from './drivers/host-allocator.js';
-export * from './drivers/k8s-pod.js';
-export * from './drivers/reverse-pool.js';
-export * from './drivers/vm-ssh.js';

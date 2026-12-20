@@ -45,6 +45,43 @@ export function assertZeroExternalSecrets(env: NodeJS.ProcessEnv = process.env):
   }
 }
 
+const ALLOWED_RUNTIME_ENV = [
+  'PATH',
+  'HOME',
+  'TMPDIR',
+  'LANG',
+  'DSH_HOME',
+  'DSH_TELEMETRY_DISABLED',
+  'NODE_EXTRA_CA_CERTS',
+  'SSL_CERT_FILE',
+  'DETENT_MODEL_PROXY_URL',
+  'DETENT_MODEL_SESSION_TOKEN',
+  'DETENT_MODEL_PROVIDER',
+  'DETENT_MODEL_NAME',
+  'DETENT_OBSERVE_URL',
+  'DETENT_OBSERVE_TOKEN',
+  'DETENT_CONTEXT_FILE',
+  'DETENT_SKILLS_DIR',
+  'DETENT_ROOM_SKILLS',
+  'DETENT_HISTORY_DIR',
+  'DETENT_SHARED_EXPERIENCE_DIR',
+  'DETENT_ROOM_STORAGE',
+] as const;
+
+/** Build a strictly allowlisted env object for Zone 2 harness execution after verifying zero secret leaks. */
+export function buildZone2RuntimeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  assertZeroExternalSecrets(env);
+  const out: NodeJS.ProcessEnv = {
+    PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin',
+    DSH_TELEMETRY_DISABLED: '1',
+  };
+  for (const key of ALLOWED_RUNTIME_ENV) {
+    const val = env[key];
+    if (typeof val === 'string' && val.length > 0) out[key] = val;
+  }
+  return out;
+}
+
 /** Explicit allowlist of DSH plugins permitted inside Zone 2 colleague profile (no dsh-base/sdk-app blacklist). */
 export const ALLOWLIST_RUNTIME_PLUGINS = [
   '@deepseek-ai/dsh-sdk-app',
@@ -100,17 +137,23 @@ export interface ColleagueRuntimeProfileOptions {
   observeUrl?: string;
   /** Clean empty directory for Zone 2 invocation processCwd (avoids loading untrusted <cwd>/.env). */
   processCwd?: string;
+  /** Whether a custom directory was created ephemerally and should be cleaned up on close. */
+  modelProvider?: 'deepseek-official' | 'openai-compatible';
+  modelName?: string;
 }
 
 export interface ColleagueRuntimeProfileSpec {
   readonly processCwd: string;
   readonly logicalCwd: string;
   readonly allowlistPlugins: readonly string[];
+  readonly forbiddenPlugins: readonly string[];
   readonly maxTokensAsSuccess: false;
   readonly startupWaitMs: number;
   readonly bundledSkillDir?: string;
   readonly modelProxyUrl: string;
   readonly observeUrl?: string;
+  readonly modelProvider: 'deepseek-official' | 'openai-compatible';
+  readonly modelName: string;
   readonly resolveRemoteRg: 'remote-path-only';
 }
 
@@ -139,11 +182,14 @@ export function buildColleagueRuntimeProfile(options: ColleagueRuntimeProfileOpt
     processCwd,
     logicalCwd,
     allowlistPlugins: ALLOWLIST_RUNTIME_PLUGINS,
+    forbiddenPlugins: FORBIDDEN_RUNTIME_PLUGINS,
     maxTokensAsSuccess: false,
     startupWaitMs: 5000,
     ...(options.bundledSkillDir ? { bundledSkillDir: options.bundledSkillDir } : {}),
     modelProxyUrl: modelUrl.href,
     ...(options.observeUrl ? { observeUrl: options.observeUrl } : {}),
+    modelProvider: options.modelProvider ?? 'deepseek-official',
+    modelName: options.modelName ?? 'deepseek-flash',
     resolveRemoteRg: 'remote-path-only',
   };
 }

@@ -1,11 +1,27 @@
+import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Context } from '@deepseek-ai/cordis';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 
-const MAX_FILE_BYTES = 262144;
-const MAX_TOTAL_FILES = 128;
+export const MAX_FILE_BYTES = 2 * 1024 * 1024;
+export const MAX_TOTAL_FILES = 512;
+
+export type RepoFileMode = '100644' | '100755';
+
+export interface ArtifactOffloader {
+  put(bytes: Buffer, contentType?: string): Promise<{ id: string; sha256: string }> | { id: string; sha256: string };
+}
+
+export interface BinaryProposalEntry {
+  readonly encoding: 'base64' | 'artifact';
+  readonly mode: RepoFileMode;
+  readonly size: number;
+  readonly sha256: string;
+  readonly content?: string;
+  readonly artifactId?: string;
+}
 
 export interface WorkspaceProposalInput {
   operation: string;
@@ -17,6 +33,7 @@ export interface WorkspaceProposalInput {
   filesFromDisk?: Record<string, string>;
   files?: Record<string, string>;
   deleteFiles?: string[];
+  allowBinary?: boolean;
   base?: string;
   branchName?: string;
   title?: string;
@@ -34,9 +51,22 @@ interface OperationShape {
   input?: { fields?: unknown };
 }
 
+interface VerifiedFile {
+  readonly binary: boolean;
+  readonly mode: RepoFileMode;
+  readonly size: number;
+  readonly sha256: string;
+  readonly bytes: Buffer;
+  readonly text?: string;
+}
+
 function validRepoPath(repoPath: string): boolean {
   return !!repoPath && repoPath.isWellFormed() && !/[\\\u0000-\u001f\u007f]/.test(repoPath) &&
     repoPath.split('/').every(seg => !!seg && seg !== '.' && seg !== '..' && seg.toLowerCase() !== '.git');
+}
+
+function containsHardSecret(content: string): boolean {
+  return /-----BEGIN (?:RSA |EC |OPENSSH |DSA |ENCRYPTED )?PRIVATE KEY-----|\bglpat-[A-Za-z0-9_-]{16,}|\bsk-[A-Za-z0-9_-]{20,}/.test(content);
 }
 
 function matchesFilter(repoPath: string, filters?: readonly string[]): boolean {
@@ -62,9 +92,7 @@ function assertInsideAllowedRoots(localTarget: string, allowedRoots: readonly st
   const abs = isAbsolute(localTarget) ? resolve(localTarget) : resolve(cwd, localTarget);
   const root = allowedRoots.find(r => abs === r || abs.startsWith(r + sep));
   if (!root) {
-    // Also check after resolving parent in case cwd/tmpdir has /var -> /private/var alias on macOS
-    const parentExists = existsSync(abs);
-    if (!parentExists) throw Error('SOURCE_FILE_NOT_FOUND:' + localTarget);
+    if (!existsSync(abs)) throw Error('SOURCE_FILE_NOT_FOUND:' + localTarget);
     const firstStat = lstatSync(abs);
     if (firstStat.isSymbolicLink()) throw Error('SYMLINK_FORBIDDEN:' + localTarget);
     const realAbs = realpathSync(abs);
@@ -92,15 +120,22 @@ function verifyNoSymlinkChain(root: string, rel: string) {
   }
 }
 
-function readVerifiedFile(fullPath: string): string {
+function readVerifiedFile(fullPath: string, allowBinary: boolean): VerifiedFile {
   const st = lstatSync(fullPath);
   if (st.isSymbolicLink() || !st.isFile()) throw Error('NOT_REGULAR_FILE');
   if (st.size > MAX_FILE_BYTES) throw Error('FILE_TOO_LARGE');
-  const buf = readFileSync(fullPath);
-  if (buf.byteLength > MAX_FILE_BYTES) throw Error('FILE_TOO_LARGE');
-  const content = buf.toString('utf8');
-  if (content.includes('\0') || !content.isWellFormed()) throw Error('BINARY_OR_INVALID_UTF8');
-  return content;
+  const bytes = readFileSync(fullPath);
+  if (bytes.byteLength > MAX_FILE_BYTES) throw Error('FILE_TOO_LARGE');
+  const mode: RepoFileMode = (st.mode & 0o111) !== 0 ? '100755' : '100644';
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  const text = bytes.toString('utf8');
+  const isBinary = bytes.includes(0) || !text.isWellFormed();
+  if (isBinary) {
+    if (!allowBinary) throw Error('BINARY_OR_INVALID_UTF8');
+    return { binary: true, mode, size: bytes.byteLength, sha256, bytes };
+  }
+  if (containsHardSecret(text)) throw Error('SECRET_MATERIAL_FORBIDDEN');
+  return { binary: false, mode, size: bytes.byteLength, sha256, bytes, text };
 }
 
 function runGit(cwd: string, args: string[]): string {
@@ -109,8 +144,8 @@ function runGit(cwd: string, args: string[]): string {
     ['--no-optional-locks', '--no-replace-objects', '-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', ...args],
     {
       cwd,
-      timeout: 10000,
-      maxBuffer: 4 << 20,
+      timeout: 15000,
+      maxBuffer: 16 << 20,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'pipe'],
       env: {
@@ -123,7 +158,7 @@ function runGit(cwd: string, args: string[]): string {
   );
 }
 
-function walkDirectoryFiles(dir: string, relPrefix: string, files: Map<string, string>) {
+function walkDirectoryFiles(dir: string, relPrefix: string, files: Map<string, VerifiedFile>, allowBinary: boolean) {
   for (const entry of readdirSync(dir).sort()) {
     if (entry === '.git' || entry === '.DS_Store') continue;
     const full = join(dir, entry);
@@ -131,23 +166,76 @@ function walkDirectoryFiles(dir: string, relPrefix: string, files: Map<string, s
     if (st.isSymbolicLink()) throw Error('SYMLINK_FORBIDDEN:' + entry);
     const rel = relPrefix ? relPrefix + '/' + entry : entry;
     if (st.isDirectory()) {
-      walkDirectoryFiles(full, rel, files);
+      walkDirectoryFiles(full, rel, files, allowBinary);
     } else if (st.isFile()) {
       if (!validRepoPath(rel)) throw Error('INVALID_REPO_PATH:' + rel);
-      files.set(rel, readVerifiedFile(full));
+      files.set(rel, readVerifiedFile(full, allowBinary));
       if (files.size > MAX_TOTAL_FILES) throw Error('TOO_MANY_FILES');
     }
   }
 }
 
-export function collectWorkspaceProposal(
+function buildProposalPayload(
   spec: WorkspaceProposalInput,
-  options: {
-    cwd?: string;
-    allowedRoots?: readonly string[];
-    operations?: readonly OperationShape[];
-  } = {},
+  textFiles: Map<string, string>,
+  fileModes: Map<string, RepoFileMode>,
+  binaryEntries: Map<string, BinaryProposalEntry>,
+  deleted: Set<string>,
+  detectedHeadSha: string | undefined,
+  operations?: readonly OperationShape[],
 ): Record<string, unknown> {
+  const totalCount = textFiles.size + binaryEntries.size + deleted.size;
+  if (totalCount === 0) throw Error('NO_WORKSPACE_CHANGES');
+  if (totalCount > MAX_TOTAL_FILES) throw Error('TOO_MANY_FILES');
+
+  const opShape = operations?.find(o => o.operation === spec.operation);
+  const isGitMr = opShape ? opShape.kind === 'git' : !spec.mrIid && (!!spec.base || !!detectedHeadSha);
+  const fileObj = Object.fromEntries([...textFiles.entries()].sort(([a], [b]) => a.localeCompare(b)));
+  const execModes = [...fileModes.entries()].filter(([, mode]) => mode === '100755').sort(([a], [b]) => a.localeCompare(b));
+  const binaryObj = Object.fromEntries([...binaryEntries.entries()].sort(([a], [b]) => a.localeCompare(b)));
+  const deleteArr = [...deleted].sort();
+
+  const extras: Record<string, unknown> = {
+    ...(execModes.length > 0 && { fileModes: Object.fromEntries(execModes) }),
+    ...(binaryEntries.size > 0 && { binaryFiles: binaryObj }),
+    ...(deleteArr.length > 0 && { deleteFiles: deleteArr }),
+  };
+
+  if (isGitMr) {
+    const baseSha = spec.base ?? detectedHeadSha;
+    if (!baseSha || !/^[0-9a-f]{40,64}$/.test(baseSha)) throw Error('MISSING_BASE_SHA');
+    return {
+      base: baseSha,
+      files: fileObj,
+      ...extras,
+      ...(spec.branchName && { branchName: spec.branchName }),
+      ...(spec.title?.trim() && { title: spec.title.trim() }),
+      ...(spec.summary?.trim() && { summary: spec.summary.trim() }),
+    };
+  }
+
+  return {
+    ...(spec.extraFields ?? {}),
+    files: fileObj,
+    ...extras,
+    ...(spec.mrIid !== undefined && { mrIid: spec.mrIid }),
+    ...(spec.expectedSourceSha && { expectedSourceSha: spec.expectedSourceSha }),
+    ...(spec.commitMessage && { commitMessage: spec.commitMessage }),
+    ...(spec.defaultBranch && { defaultBranch: spec.defaultBranch }),
+  };
+}
+
+function collectVerifiedEntries(
+  spec: WorkspaceProposalInput,
+  options: { cwd?: string; allowedRoots?: readonly string[]; allowBinary?: boolean },
+): {
+  textFiles: Map<string, string>;
+  fileModes: Map<string, RepoFileMode>;
+  rawBinaries: Map<string, VerifiedFile>;
+  deleted: Set<string>;
+  detectedHeadSha?: string;
+} {
+  const allowBinary = spec.allowBinary ?? options.allowBinary ?? false;
   const cwd = realpathSync(options.cwd ?? process.cwd());
   const sessionRoot = /^detent-(?:worker|lab|session)-/.test(basename(dirname(cwd))) ? dirname(cwd) : undefined;
   const allowedRoots = options.allowedRoots?.length
@@ -161,9 +249,23 @@ export function collectWorkspaceProposal(
       process.env.DETENT_SKILLS_DIR,
     ]);
 
-  const files = new Map<string, string>();
+  const textFiles = new Map<string, string>();
+  const fileModes = new Map<string, RepoFileMode>();
+  const rawBinaries = new Map<string, VerifiedFile>();
   const deleted = new Set<string>();
   let detectedHeadSha: string | undefined;
+
+  const store = (repoPath: string, item: VerifiedFile) => {
+    deleted.delete(repoPath);
+    fileModes.set(repoPath, item.mode);
+    if (item.binary) {
+      textFiles.delete(repoPath);
+      rawBinaries.set(repoPath, item);
+    } else {
+      rawBinaries.delete(repoPath);
+      textFiles.set(repoPath, item.text!);
+    }
+  };
 
   if (spec.fromWorkspace) {
     const worktree = spec.worktreeDir
@@ -184,7 +286,7 @@ export function collectWorkspaceProposal(
         if (xy !== '??') deleted.add(repoPath);
       } else {
         verifyNoSymlinkChain(worktree, relative(worktree, full));
-        files.set(repoPath, readVerifiedFile(full));
+        store(repoPath, readVerifiedFile(full, allowBinary));
       }
     }
   }
@@ -194,12 +296,11 @@ export function collectWorkspaceProposal(
     if (!lstatSync(srcDir).isDirectory()) throw Error('INVALID_SOURCE_DIR');
     const prefix = spec.targetPrefix?.replace(/^\/+|\/+$/g, '') ?? '';
     if (prefix && !validRepoPath(prefix)) throw Error('INVALID_TARGET_PREFIX');
-    const walked = new Map<string, string>();
-    walkDirectoryFiles(srcDir, prefix, walked);
-    for (const [repoPath, content] of walked) {
+    const walked = new Map<string, VerifiedFile>();
+    walkDirectoryFiles(srcDir, prefix, walked, allowBinary);
+    for (const [repoPath, item] of walked) {
       if (!matchesFilter(repoPath, spec.includePaths)) continue;
-      deleted.delete(repoPath);
-      files.set(repoPath, content);
+      store(repoPath, item);
     }
   }
 
@@ -208,8 +309,7 @@ export function collectWorkspaceProposal(
       if (typeof localTarget !== 'string' || !localTarget.trim()) throw Error('INVALID_LOCAL_PATH:' + repoPath);
       if (!validRepoPath(repoPath)) throw Error('INVALID_REPO_PATH:' + repoPath);
       const full = assertInsideAllowedRoots(localTarget, allowedRoots, cwd);
-      deleted.delete(repoPath);
-      files.set(repoPath, readVerifiedFile(full));
+      store(repoPath, readVerifiedFile(full, allowBinary));
     }
   }
 
@@ -218,49 +318,85 @@ export function collectWorkspaceProposal(
       if (!validRepoPath(repoPath)) throw Error('INVALID_REPO_PATH:' + repoPath);
       if (Buffer.byteLength(content) > MAX_FILE_BYTES || content.includes('\0') || !content.isWellFormed())
         throw Error('INVALID_INLINE_FILE:' + repoPath);
+      if (containsHardSecret(content)) throw Error('SECRET_MATERIAL_FORBIDDEN');
       deleted.delete(repoPath);
-      files.set(repoPath, content);
+      rawBinaries.delete(repoPath);
+      textFiles.set(repoPath, content);
+      fileModes.set(repoPath, '100644');
     }
   }
 
   for (const repoPath of spec.deleteFiles ?? []) {
     if (!validRepoPath(repoPath)) throw Error('INVALID_REPO_PATH:' + repoPath);
-    files.delete(repoPath);
+    textFiles.delete(repoPath);
+    rawBinaries.delete(repoPath);
+    fileModes.delete(repoPath);
     deleted.add(repoPath);
   }
 
-  const totalCount = files.size + deleted.size;
-  if (totalCount === 0) throw Error('NO_WORKSPACE_CHANGES');
-  if (totalCount > MAX_TOTAL_FILES) throw Error('TOO_MANY_FILES');
+  return { textFiles, fileModes, rawBinaries, deleted, detectedHeadSha };
+}
 
-  const opShape = options.operations?.find(o => o.operation === spec.operation);
-  const isGitMr = opShape ? opShape.kind === 'git' : !spec.mrIid && (!!spec.base || !!detectedHeadSha);
-
-  const fileObj = Object.fromEntries([...files.entries()].sort(([a], [b]) => a.localeCompare(b)));
-  const deleteArr = [...deleted].sort();
-
-  if (isGitMr) {
-    const baseSha = spec.base ?? detectedHeadSha;
-    if (!baseSha || !/^[0-9a-f]{40,64}$/.test(baseSha)) throw Error('MISSING_BASE_SHA');
-    return {
-      base: baseSha,
-      files: fileObj,
-      ...(deleteArr.length > 0 && { deleteFiles: deleteArr }),
-      ...(spec.branchName && { branchName: spec.branchName }),
-      ...(spec.title?.trim() && { title: spec.title.trim() }),
-      ...(spec.summary?.trim() && { summary: spec.summary.trim() }),
-    };
+export function collectWorkspaceProposal(
+  spec: WorkspaceProposalInput,
+  options: {
+    cwd?: string;
+    allowedRoots?: readonly string[];
+    operations?: readonly OperationShape[];
+    allowBinary?: boolean;
+  } = {},
+): Record<string, unknown> {
+  const { textFiles, fileModes, rawBinaries, deleted, detectedHeadSha } = collectVerifiedEntries(spec, options);
+  const binaryEntries = new Map<string, BinaryProposalEntry>();
+  for (const [repoPath, item] of rawBinaries) {
+    binaryEntries.set(repoPath, {
+      encoding: 'base64',
+      mode: item.mode,
+      size: item.size,
+      sha256: item.sha256,
+      content: item.bytes.toString('base64'),
+    });
   }
+  return buildProposalPayload(spec, textFiles, fileModes, binaryEntries, deleted, detectedHeadSha, options.operations);
+}
 
-  return {
-    ...(spec.extraFields ?? {}),
-    files: fileObj,
-    ...(deleteArr.length > 0 && { deleteFiles: deleteArr }),
-    ...(spec.mrIid !== undefined && { mrIid: spec.mrIid }),
-    ...(spec.expectedSourceSha && { expectedSourceSha: spec.expectedSourceSha }),
-    ...(spec.commitMessage && { commitMessage: spec.commitMessage }),
-    ...(spec.defaultBranch && { defaultBranch: spec.defaultBranch }),
-  };
+/**
+ * Async variant that offloads binary blobs to an optional `ArtifactOffloader`
+ * (e.g. `ArtifactStore`) instead of embedding base64 payloads inline.
+ */
+export async function collectWorkspaceProposalAsync(
+  spec: WorkspaceProposalInput,
+  options: {
+    cwd?: string;
+    allowedRoots?: readonly string[];
+    operations?: readonly OperationShape[];
+    allowBinary?: boolean;
+    artifactOffloader?: ArtifactOffloader;
+  } = {},
+): Promise<Record<string, unknown>> {
+  const { textFiles, fileModes, rawBinaries, deleted, detectedHeadSha } = collectVerifiedEntries(spec, options);
+  const binaryEntries = new Map<string, BinaryProposalEntry>();
+  for (const [repoPath, item] of rawBinaries) {
+    if (options.artifactOffloader) {
+      const ref = await options.artifactOffloader.put(item.bytes, 'application/octet-stream');
+      binaryEntries.set(repoPath, {
+        encoding: 'artifact',
+        mode: item.mode,
+        size: item.size,
+        sha256: ref.sha256,
+        artifactId: ref.id,
+      });
+    } else {
+      binaryEntries.set(repoPath, {
+        encoding: 'base64',
+        mode: item.mode,
+        size: item.size,
+        sha256: item.sha256,
+        content: item.bytes.toString('base64'),
+      });
+    }
+  }
+  return buildProposalPayload(spec, textFiles, fileModes, binaryEntries, deleted, detectedHeadSha, options.operations);
 }
 
 function loadContextOperations(): OperationShape[] {
@@ -296,7 +432,7 @@ export function apply(ctx: Context) {
       '从当前私人 Lab 磁盘直接打包已测试通过的文件并提交变更预览（零文件背写）。' +
       '支持三种磁盘采集方式：1) fromWorkspace=true 自动读取当前 Git 工作区 HEAD 作为 base 并采集全部新增/修改/删除文件；' +
       '2) sourceDir 递归打包指定本地验证目录（自动忽略 .git）；3) filesFromDisk 传入 {"仓库目标路径":"Lab本地文件路径"} 精确打包。' +
-      '仅生成候选卡片，不直接执行。',
+      '单文件上限 2 MiB，最多 512 个文件，保留可执行位 100755。仅生成候选卡片，不直接执行。',
     parameters: {
       operation: { type: 'string', required: true, description: '已授权的操作名，如 hub.propose、*.propose_mr、*.gitlab.init-empty-repo、*.gitlab.append-commit' },
       fromWorkspace: { type: 'boolean', description: '从当前 Git 工作区（或 worktreeDir）自动提取 HEAD base 与相对 HEAD 的新增/修改/删除文件' },
@@ -306,6 +442,7 @@ export function apply(ctx: Context) {
       targetPrefix: { type: 'string', description: '可选，给 sourceDir 采集出的相对路径统一加上仓库目录前缀' },
       filesFromDisk: { type: 'object', additionalProperties: true, description: '可选，{"仓库相对路径": "Lab本地文件路径"} 映射，直接从磁盘读取已验证文件字节' },
       deleteFiles: { type: 'array', items: { type: 'string' }, description: '可选，要在目标仓删除的文件相对路径列表' },
+      allowBinary: { type: 'boolean', description: '可选，目标操作支持时允许打包二进制文件（base64）' },
       base: { type: 'string', description: '可选，40 位基准 commit SHA（fromWorkspace=true 时自动从 HEAD 读取，跨仓 propose_mr 时显式传入）' },
       branchName: { type: 'string', description: '可选，自定义候选分支名（须符合 allowedBranchPrefixes）' },
       title: { type: 'string', description: '可选，合并请求标题和提交首行，简述变更目的，最多 120 个字符' },

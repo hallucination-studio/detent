@@ -1,9 +1,9 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { collectWorkspaceProposal } from '../engineering/proposal.ts';
+import { MAX_FILE_BYTES, MAX_TOTAL_FILES, collectWorkspaceProposal, collectWorkspaceProposalAsync } from '../engineering/proposal.ts';
 
 const tempDirs: string[] = [];
 afterEach(() => {
@@ -144,5 +144,59 @@ describe('collectWorkspaceProposal', () => {
         { cwd: allowed, allowedRoots: [allowed], operations: [{ operation: 'sample.init', kind: 'adapter' }] },
       ),
     ).toThrow(/BINARY_OR_INVALID_UTF8/);
+  });
+
+  it('supports raised limits (2 MiB / 512 files), preserves 100755 executable mode, supports opt-in binary/artifact offload, and blocks hard secrets', async () => {
+    expect(MAX_FILE_BYTES).toBe(2 * 1024 * 1024);
+    expect(MAX_TOTAL_FILES).toBe(512);
+    const allowed = makeDir('detent-proposal-rich-');
+    const scriptPath = join(allowed, 'deploy.sh');
+    writeFileSync(scriptPath, '#!/bin/sh\necho hi\n');
+    chmodSync(scriptPath, 0o755);
+    const largePath = join(allowed, 'big.txt');
+    writeFileSync(largePath, 'x'.repeat(512 * 1024));
+    const binPath = join(allowed, 'asset.bin');
+    const binBytes = Buffer.from([0x00, 0x01, 0x02, 0xff]);
+    writeFileSync(binPath, binBytes);
+    const keyPath = join(allowed, 'leak.pem');
+    writeFileSync(keyPath, '-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----\n');
+
+    const base64Candidate = collectWorkspaceProposal(
+      {
+        operation: 'sample.rich',
+        allowBinary: true,
+        filesFromDisk: { 'bin/deploy.sh': scriptPath, 'data/big.txt': largePath, 'assets/asset.bin': binPath },
+      },
+      { cwd: allowed, allowedRoots: [allowed], operations: [{ operation: 'sample.rich', kind: 'adapter' }] },
+    );
+    expect(base64Candidate.fileModes).toEqual({ 'bin/deploy.sh': '100755' });
+    expect((base64Candidate.files as Record<string, string>)['data/big.txt']).toHaveLength(512 * 1024);
+    expect((base64Candidate.binaryFiles as Record<string, { encoding: string; content: string }>)['assets/asset.bin']).toMatchObject({
+      encoding: 'base64',
+      content: binBytes.toString('base64'),
+    });
+
+    const offloaded = await collectWorkspaceProposalAsync(
+      {
+        operation: 'sample.rich',
+        allowBinary: true,
+        filesFromDisk: { 'assets/asset.bin': binPath },
+      },
+      {
+        cwd: allowed,
+        allowedRoots: [allowed],
+        operations: [{ operation: 'sample.rich', kind: 'adapter' }],
+        artifactOffloader: { put: bytes => ({ id: 'art-1', sha256: `len-${bytes.length}` }) },
+      },
+    );
+    expect((offloaded.binaryFiles as Record<string, { encoding: string; artifactId: string }>)['assets/asset.bin']).toMatchObject({
+      encoding: 'artifact',
+      artifactId: 'art-1',
+    });
+
+    expect(() => collectWorkspaceProposal(
+      { operation: 'sample.rich', filesFromDisk: { 'leak.pem': keyPath } },
+      { cwd: allowed, allowedRoots: [allowed], operations: [{ operation: 'sample.rich', kind: 'adapter' }] },
+    )).toThrow(/SECRET_MATERIAL_FORBIDDEN/);
   });
 });

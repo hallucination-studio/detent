@@ -1,13 +1,18 @@
-import { existsSync, rmSync } from 'node:fs';
-import { afterEach, describe, expect, it } from 'vitest';
+import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { PassThrough } from 'node:stream';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { RunResult } from '@deepseek-ai/dsh-sdk-client';
+import { assertProfileExcludesForbiddenPlugins } from '../../colleague/profile.js';
 import {
   ALLOWLIST_RUNTIME_PLUGINS,
   FORBIDDEN_RUNTIME_PLUGINS,
   FORBIDDEN_RUNTIME_SECRETS,
   assertZeroExternalSecrets,
   buildColleagueRuntimeProfile,
+  buildZone2RuntimeEnv,
 } from '../src/runtime/colleague.js';
-import { prepareRuntimeBootstrap } from '../src/runtime/main.js';
+import { prepareRuntimeBootstrap, startRuntimeServer } from '../src/runtime/main.js';
+import type { SessionPartitionKey } from '../src/execution/session-store.js';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -15,8 +20,15 @@ afterEach(() => {
 });
 
 describe('Zone 2 detent-runtime isolation', () => {
-  it('refuses startup if any Zone 1 external secret is present in env', () => {
+  it('refuses startup if any Zone 1 external secret is present in env and strips non-allowlisted vars', () => {
     assertZeroExternalSecrets({ PATH: '/usr/bin:/bin', DETENT_MODEL_SESSION_TOKEN: 'lease-cap-only' });
+    const clean = buildZone2RuntimeEnv({
+      PATH: '/usr/bin:/bin',
+      DETENT_MODEL_SESSION_TOKEN: 'lease-cap-only',
+      UNRELATED_HOST_VAR: 'drop-me',
+    });
+    expect(clean.DETENT_MODEL_SESSION_TOKEN).toBe('lease-cap-only');
+    expect(clean.UNRELATED_HOST_VAR).toBeUndefined();
     for (const secretKey of FORBIDDEN_RUNTIME_SECRETS) {
       expect(() => assertZeroExternalSecrets({ [secretKey]: 'leaked-value' })).toThrowError(
         expect.objectContaining({ code: 'RUNTIME_SECRET_LEAK' }),
@@ -42,10 +54,91 @@ describe('Zone 2 detent-runtime isolation', () => {
       expect(ALLOWLIST_RUNTIME_PLUGINS).not.toContain(`@deepseek-ai/dsh-${forbidden}`);
       expect(ALLOWLIST_RUNTIME_PLUGINS).not.toContain(forbidden);
     }
+    const patch = readFileSync('colleague/cordis.patch.yml', 'utf8');
+    expect(() => assertProfileExcludesForbiddenPlugins(patch)).not.toThrow();
+    expect(() => assertProfileExcludesForbiddenPlugins('- id: web\n  disabled: false\n')).toThrow(/PROFILE_POLICY_DRIFT/);
     expect(() =>
       buildColleagueRuntimeProfile({
         modelProxyUrl: 'http://127.0.0.1:4321/?token=secret',
       }),
     ).toThrowError(expect.objectContaining({ code: 'INVALID_MODEL_PROXY_URL' }));
+  });
+
+  it('serves stdio JSON-RPC with RuntimeBridge dedup, lease-backed SessionStore fencing, and token redaction', async () => {
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const lines: string[] = [];
+    let buffer = '';
+    output.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      let nl: number;
+      while ((nl = buffer.indexOf('\n')) >= 0) {
+        const line = buffer.slice(0, nl).trim();
+        buffer = buffer.slice(nl + 1);
+        if (line) lines.push(line);
+      }
+    });
+    const runSpy = vi.fn(async (prompt: string, opts: { sessionId: string }): Promise<RunResult> => ({
+      finishReason: 'completed',
+      finalResponse: `echo:${prompt}:scoped-cap`,
+      sessionId: opts.sessionId,
+      notifications: [],
+      events: [],
+    }));
+    let epoch = 0;
+    const releaseSpy = vi.fn(async () => undefined);
+    const server = await startRuntimeServer({
+      env: {
+        DETENT_MODEL_PROXY_URL: 'http://127.0.0.1:4321',
+        DETENT_MODEL_SESSION_TOKEN: 'scoped-cap',
+        DETENT_OBSERVE_TOKEN: 'obs-cap',
+      },
+      input,
+      output,
+      writerOwner: 'rt-node-1',
+      leaseBackend: {
+        acquire: async () => ({ sessionWriterEpoch: ++epoch }),
+        verify: async (_sk, owner, ep) => owner === 'rt-node-1' && ep === epoch,
+        release: releaseSpy,
+      },
+      createHarness: () => ({
+        start: async () => undefined,
+        resumeSession: async () => undefined,
+        run: runSpy,
+        close: async () => undefined,
+      }),
+    });
+    const send = (payload: object) => input.write(JSON.stringify(payload) + '\n');
+    const partition: SessionPartitionKey = {
+      channel: 'cli',
+      permissionDomain: 'ops',
+      projectId: 'order_api',
+      topic: 'issue/1',
+      threadScope: 'main',
+      speakerId: 'u1',
+      audience: 'internal',
+      internal: true,
+    };
+    send({ jsonrpc: '2.0', id: 1, method: 'runtime/health' });
+    send({ jsonrpc: '2.0', id: 2, method: 'runtime/run', params: { sessionId: 's1', deliveryId: 'd1', input: 'check scoped-cap', partition } });
+    send({ jsonrpc: '2.0', id: 3, method: 'runtime/run', params: { sessionId: 's1', deliveryId: 'd1', input: 'check scoped-cap', partition } });
+    send({ jsonrpc: '2.0', id: 4, method: 'runtime/session.load', params: { partition } });
+    send({ jsonrpc: '2.0', id: 5, method: 'runtime/close' });
+    await server.closed;
+
+    const responses = lines.map(l => JSON.parse(l) as { id: number; result?: Record<string, unknown> });
+    expect(responses[0]?.result).toMatchObject({ ok: true, logicalCwd: '/workspace/project' });
+    expect(responses[1]?.result).toMatchObject({
+      ok: true,
+      deduplicated: false,
+      sessionWriterEpoch: 1,
+      outcome: { kind: 'completed', body: 'echo:check [redacted]:[redacted]' },
+    });
+    expect(responses[2]?.result).toMatchObject({ ok: true, deduplicated: true, sessionWriterEpoch: 2 });
+    expect(runSpy).toHaveBeenCalledTimes(1);
+    expect(releaseSpy).toHaveBeenCalledTimes(2);
+    expect(responses[3]?.result).toMatchObject({ writerEpoch: 1 });
+    expect(responses[4]?.result).toMatchObject({ ok: true });
+    expect(existsSync(server.spec.processCwd)).toBe(false);
   });
 });

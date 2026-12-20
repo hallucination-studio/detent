@@ -54,6 +54,25 @@ describe('SessionStore (8-dim partition + writer epoch fencing)', () => {
       expect(store.load(other)).toBeUndefined();
     }
   });
+
+  it('delegates writer leases to an optional durable SessionWriterLeaseBackend', async () => {
+    let remoteEpoch = 10;
+    let released = 0;
+    const store = new SessionStore({
+      acquire: async () => ({ sessionWriterEpoch: ++remoteEpoch }),
+      verify: async (_sk, owner, epoch) => owner === 'node-a' && epoch === remoteEpoch,
+      release: async () => { released++; },
+    });
+    const sk = computeSessionKey(baseKey);
+    const lease = await store.acquireLease(sk, 'node-a', 5000);
+    expect(lease.sessionWriterEpoch).toBe(11);
+    expect(await store.verifyLease(sk, 'node-a', 11)).toBe(true);
+    expect(await store.verifyLease(sk, 'node-b', 11)).toBe(false);
+    store.save(baseKey, 11, Buffer.from('fenced-remote'));
+    expect(store.load(baseKey)?.writerEpoch).toBe(11);
+    await store.releaseLease(sk, 'node-a', 11);
+    expect(released).toBe(1);
+  });
 });
 
 describe('LeaseTokenAuthority', () => {

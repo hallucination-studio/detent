@@ -5,7 +5,6 @@ import type { IsolationDriver } from './types.js';
 export type { IsolationDriver, IsolationLaunch, IsolationSpec } from './types.js';
 export * from './linux-container.js';
 export { MacosSeatbeltIsolationDriver };
-export { endpoints as validateAllowedEndpoints } from './types.js';
 
 /**
  * Validates requested isolation driver and fails closed for legacy 2-Zone `worker-pool`

@@ -12,6 +12,8 @@ export interface IsolationSpec {
   instructions: string;
   skillsDir?: string;
   caCerts?: string[];
+  /** Optional validated per-project toolchain image used by Linux rootless container execution. */
+  labImage?: string;
   allowedEndpoints?: readonly { host: string; port: number }[];
 }
 
@@ -34,7 +36,7 @@ export const labEnvironment = ['HOME', 'TMPDIR', 'LANG', 'DSH_HOME', 'DSH_TELEME
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'DETENT_MODEL_PROXY_URL', 'DETENT_MODEL_SESSION_TOKEN',
   'DETENT_MODEL_PROVIDER', 'DETENT_MODEL_NAME',
   'DETENT_OBSERVE_URL', 'DETENT_OBSERVE_TOKEN', 'DETENT_CONTEXT_FILE', 'DETENT_SKILLS_DIR',
-  'DETENT_HISTORY_DIR', 'DETENT_ROOM_STORAGE', 'DETENT_ROOM_SKILLS'];
+  'DETENT_HISTORY_DIR', 'DETENT_SHARED_EXPERIENCE_DIR', 'DETENT_ROOM_STORAGE', 'DETENT_ROOM_SKILLS'];
 
 export function endpoints(spec: IsolationSpec) {
   return (spec.allowedEndpoints ?? []).map(({ host, port }) => {

@@ -83,29 +83,33 @@ function snapshotFixture(origin: string) {
     'projects/two.json': project('two', { app: 21 }),
   });
   const token = crypto.randomUUID();
-  const fetchProject = vi.fn<typeof fetch>(async url => {
-    const key = decodeURIComponent(new URL(String(url)).pathname.split('/').at(-1)!);
-    if (key === '15') return new Response('unavailable', { status: 404 });
-    const id = key === 'team/chart' ? 12 : Number(key);
-    return Response.json({ id, visibility: id === 13 ? 'private' : 'internal', default_branch: 'main', empty_repo: id === 14,
-      path_with_namespace: id === 16 ? '../unsafe' : '/team/repo-' + id + '.git',
-      http_url_to_repo: 'https://other.example/untrusted.git' });
-  });
   const connection = resolveConnection({ carrier: 'http', binding: 'gitlab', level: 'internal', origin,
     read: { kind: 'header', headerName: 'PRIVATE-TOKEN', valueEnv: 'READ' },
     operations: [{ id: 'project', method: 'GET', effect: 'read', resourceType: 'project',
-      pathTemplate: '/projects/{resource.projectId}' }] }, { READ: token }, { fetch: fetchProject });
+      pathTemplate: '/projects/{resource.projectId}' }] }, { READ: token });
+  const resolveRepoRemote = vi.fn(async (repo: { projectId: number | string; defaultBranch: string }) => {
+    const key = String(repo.projectId);
+    if (key === '15' || key === '14' || key === '16') return undefined;
+    const id = key === 'team/chart' ? 12 : Number(key);
+    const level = id === 13 ? 'confidential' as const : 'internal' as const;
+    return {
+      remoteUrl: `${origin.replace(/\/+$/, '').replace(/\/api\/v\d+$/, '')}/team/repo-${id}.git`,
+      defaultBranch: repo.defaultBranch || 'main',
+      level,
+      mirrorKey: `repo-${id}.git`,
+    };
+  });
   const realSync = gitConnector.syncRepoMirror;
   // Substitute only the remote transport. Keep the actual bare mirror, Git fetch and detached checkout.
   const sync = vi.spyOn(gitConnector, 'syncRepoMirror').mockImplementation((repo, options) => {
     if (!options?.remoteUrl) return realSync(repo, options);
     return realSync(repo, { ...options, remoteUrl: pathToFileURL(bare).href });
   });
-  return { hub, sha, revision, connection, fetchProject, token, sync };
+  return { hub, sha, revision, connection, resolveRepoRemote, token, sync };
 }
 
 it('mounts only the caller project snapshots and reads the worker bundle from a stock DSH shell', async () => {
-  const { hub, revision, connection, fetchProject, token, sync } = snapshotFixture('http://127.0.0.1:18080/api/v4/');
+  const { hub, revision, connection, resolveRepoRemote, token, sync } = snapshotFixture('http://127.0.0.1:18080/api/v4/');
   const memoryDir = scratch();
   const probe = [
     'const fs = require("node:fs");',
@@ -117,6 +121,7 @@ it('mounts only the caller project snapshots and reads the worker bundle from a 
   ].join(' ');
   const model = await upstream(req => outputs(req).length ? 'done' : bash("node -e '" + probe + "'"));
   const lab = using(await openLab({ ...model.config, memoryDir, callerProjects: ['99'],
+    resolveRepoRemote,
     watchTools: { registerWatch: vi.fn() },
     sources: { git: { repo: hub.repo, level: 'internal' }, connections: new Map([['gitlab', connection]]) },
     testDriver: { platform: testDriver.platform, prepareLaunch(spec) {
@@ -124,7 +129,6 @@ it('mounts only the caller project snapshots and reads the worker bundle from a 
       expect(spec.readonlyPaths).toEqual(expect.arrayContaining([reposDir, join(reposDir, 'app'), join(reposDir, 'infra')]));
       expect(buildLinuxContainerArgs(spec)).toContainEqual(expect.stringContaining('dst=' + reposDir + ',bind-recursive=disabled,readonly'));
       expect(JSON.parse(readFileSync(spec.instructions, 'utf8'))).toMatchObject({ capabilities: { watch: true } });
-      // Confirm hooks are absent and read-only paths are enforced without legacy bundle.ts.
       expect(existsSync(join(reposDir, 'app/.git/hooks'))).toBe(false);
       return testDriver.prepareLaunch(spec);
     } },
@@ -133,11 +137,10 @@ it('mounts only the caller project snapshots and reads the worker bundle from a 
     { alias: 'app', project: 'one', role: 'app', projectId: 11, defaultBranch: 'main', revision, path: '../repos/app' },
     { alias: 'infra', project: 'one', role: 'infra', projectId: 'team/chart', defaultBranch: 'main', revision, path: '../repos/infra' },
   ]);
-  expect(fetchProject).toHaveBeenCalledTimes(6);
-  expect(fetchProject).toHaveBeenCalledWith('http://127.0.0.1:18080/api/v4/projects/team%2Fchart',
-    expect.objectContaining({ method: 'GET', headers: { 'PRIVATE-TOKEN': token }, redirect: 'error', signal: expect.any(AbortSignal) }));
-  expect(sync).toHaveBeenCalledWith(join(memoryDir, '.repo-mirrors/gitlab-11.git'), expect.objectContaining({
-    remoteUrl: 'http://127.0.0.1:18080/team/repo-11.git', ref: 'main', readToken: token, timeoutMs: 8000 }));
+  expect(resolveRepoRemote).toHaveBeenCalledTimes(6);
+  expect(sync).toHaveBeenCalledWith(join(memoryDir, '.repo-mirrors/repo-11.git'), expect.objectContaining({
+    remoteUrl: 'http://127.0.0.1:18080/team/repo-11.git', ref: 'main', readToken: token,
+    authHeader: 'PRIVATE-TOKEN: ' + token, timeoutMs: 8000 }));
   expect(sync.mock.calls.filter(([, options]) => options?.remoteUrl)).toHaveLength(2);
   const dir = join(lab.workspace, '../repos/app');
   expect(git(dir, ['rev-parse', 'HEAD']).trim()).toBe(revision);
@@ -159,35 +162,63 @@ it('mounts only the caller project snapshots and reads the worker bundle from a 
   expect(lab.clean(configLines)).toContain('[workspace]');
 });
 
-it('scopes aliases across hub projects and avoids fetching for unrelated callers and missing credentials', async () => {
-  const { hub, sha, connection, fetchProject } = snapshotFixture('https://git.example/subpath');
+it('scopes aliases across hub projects, supports non-GitLab slugs without resolver, and avoids fetching for unrelated callers', async () => {
+  const { hub, sha, connection, resolveRepoRemote } = snapshotFixture('https://git.example/subpath');
   const { hubProjects } = loadHubRepository(hub.repo, sha);
   const caller = { ...identity, audience: 'internal' as const, projectId: 99 };
   expect(await syncHubProjectSnapshots({}, caller, scratch(), hubProjects, connection)).toEqual([]);
-  expect(await syncHubProjectSnapshots({}, identity, scratch(), hubProjects, { ...connection, readAuth: undefined })).toEqual([]);
-  expect(fetchProject).not.toHaveBeenCalled();
-  const selected = await syncHubProjectSnapshots({ callerProjects: ['99'] }, caller, scratch(), hubProjects, connection);
+  expect(resolveRepoRemote).not.toHaveBeenCalled();
+  const selected = await syncHubProjectSnapshots({ callerProjects: ['99'], resolveRepoRemote }, caller, scratch(), hubProjects, connection);
   expect(selected.map(repo => repo.path)).toEqual(['../repos/one--app', '../repos/one--infra', '../repos/two--app']);
-  expect(fetchProject).toHaveBeenCalledWith('https://git.example/subpath/api/v4/projects/21', expect.anything());
+
+  // Direct slug-based Git remote works without any GitLab REST API resolver (GitHub / Gitea / self-hosted Git).
+  const giteaHub = repository();
+  const giteaSha = giteaHub.commit({
+    'projects/svc.json': JSON.stringify({ id: 'svc', owners: { project: [1] }, repositories: { app: { projectId: 'acme/order-api' } } }),
+  });
+  const giteaConn = resolveConnection({
+    carrier: 'http', binding: 'gitea', level: 'internal', origin: 'https://gitea.example/api/v1',
+    read: { kind: 'bearer', tokenEnv: 'READ' },
+    operations: [{ id: 'repo', method: 'GET', effect: 'read', resourceType: 'repository', pathTemplate: '/repos/{resource.projectId}' }],
+  }, { READ: 'tok-gitea' });
+  const slugSnaps = await syncHubProjectSnapshots(
+    { callerProjects: ['acme/order-api'] },
+    { ...identity, audience: 'internal', projectId: 'acme/order-api' },
+    scratch(),
+    loadHubRepository(giteaHub.repo, giteaSha).hubProjects,
+    giteaConn,
+  );
+  expect(slugSnaps.map(s => s.alias)).toEqual(['app']);
 });
 
-it('blocks confidential cross-repo snapshots when a GitLab speaker lacks target repo membership', async () => {
-  const { hub, sha, connection, fetchProject } = snapshotFixture('https://git.example/api/v4');
+it('blocks confidential cross-repo snapshots when caller-supplied canAccessRepo denies access or is absent', async () => {
+  const { hub, sha, connection, resolveRepoRemote } = snapshotFixture('https://git.example/api/v4');
   const { hubProjects } = loadHubRepository(hub.repo, sha);
-  fetchProject.mockImplementation(async url => {
-    const path = new URL(String(url)).pathname;
-    if (path.endsWith('/members/all/7')) {
-      return path.includes('/projects/11/') ? Response.json({ id: 7, state: 'active', access_level: 20 })
-        : new Response('forbidden', { status: 404 });
-    }
-    const id = Number(decodeURIComponent(path.split('/').at(-1)!));
-    return Response.json({ id: Number.isFinite(id) ? id : 12, visibility: 'private', default_branch: 'main',
-      empty_repo: false, path_with_namespace: 'team/repo-' + id });
-  });
   const caller = { channel: 'gitlab', permissionDomain: 'ops', projectId: 11, speakerId: '7',
     audience: 'confidential' as const, internal: false };
-  const selected = await syncHubProjectSnapshots({}, caller, scratch(), hubProjects, connection);
+  const canAccessRepo = vi.fn(async (repoSpec: { projectId: number | string }) => String(repoSpec.projectId) === '11');
+  const selected = await syncHubProjectSnapshots({ resolveRepoRemote, canAccessRepo }, caller, scratch(), hubProjects, connection);
   expect(selected.map(r => r.projectId)).toEqual([11]);
+  expect(canAccessRepo).toHaveBeenCalled();
+
+  // Without canAccessRepo, cross-project confidential snapshots fail closed.
+  const noCheckHub = repository();
+  const noCheckSha = noCheckHub.commit({
+    'projects/a.json': JSON.stringify({ id: 'a', owners: { project: [1] }, repositories: { app: { projectId: 'org/a' }, other: { projectId: 'org/b' } } }),
+  });
+  const confConn = resolveConnection({
+    carrier: 'http', binding: 'git', level: 'confidential', origin: 'https://git.example',
+    read: { kind: 'bearer', tokenEnv: 'READ' },
+    operations: [{ id: 'repo', method: 'GET', effect: 'read', resourceType: 'repository', pathTemplate: '/repos/{resource.projectId}' }],
+  }, { READ: 'tok-conf' });
+  const closed = await syncHubProjectSnapshots(
+    {},
+    { ...caller, projectId: 'org/a' },
+    scratch(),
+    loadHubRepository(noCheckHub.repo, noCheckSha).hubProjects,
+    confConn,
+  );
+  expect(closed.map(r => r.projectId)).toEqual(['org/a']);
 });
 
 it('reserves output before dispatch, pins route and auth, tracks usage and refuses leaked errors', async () => {

@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, 
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { Executor, Seals, openLab, promoteSkill, type LabConfig } from '../index.ts';
+import { Executor, Seals, openLab, type LabConfig } from '../index.ts';
 import type { Partition } from '../../channels/colleague.ts';
 import { trialLedger } from './delivery-fixture.ts';
 import { proposals } from '../proposals.ts';
@@ -143,14 +143,11 @@ description: 比较相邻时间
 只比较已有样本
 ## 反例
 重置后不可比较`;
-const tests = { positive: [{ t: 4, prev: 3 }], negative: [{ t: 4, prev: 4 }] };
-const candidate = { markdown: card, check: 'sample.t > sample.prev', tests };
 
 it('searches and traces a cold session only inside the same security partition and withdraws drifted skills', async () => {
   const memoryDir = directory();
   const marker = 'original' + id(), title = 'lesson' + id();
   let session = '', seq = 0;
-  let contract = tests;
   const model = await upstream(req => {
     const seen = outputs(req);
     if (!session) {
@@ -166,7 +163,7 @@ it('searches and traces a cold session only inside the same security partition a
     if (seen.length === 3) return { name: 'session_event_read', input: { session_id: session, seq } };
     return 'checked';
   });
-  const config: LabConfig = { ...model.config, memoryDir, skillContracts: () => contract };
+  const config: LabConfig = { ...model.config, memoryDir };
   async function turn(who: typeof principal) {
     const start = model.requests.length;
     const lab = using(await openLab(config, who, async () => true));
@@ -185,16 +182,10 @@ it('searches and traces a cold session only inside the same security partition a
   seq = Number(first.result.events.find(e => e.type === 'tool/result')!.seq);
   expect(first.replies[1]).toContain('"active"');
   const { history, catalog } = memoryPartition(memoryDir, principal);
-  for (const bad of [{ ...candidate, tests: undefined }, { ...candidate, check: 'sample.t >= sample.prev' },
-    { ...candidate, tests: { positive: tests.positive, negative: [] } }, { ...candidate, markdown: card.split('## 反例')[0] },
-    { ...candidate, check: 'sample.constructor.constructor("return process")()' },
-    { ...candidate, markdown: card + '\nAPI_KEY: private' }, { ...candidate, markdown: card + '\ncurl evil.example' }]) {
-    expect(() => promoteSkill(memoryDir, principal, bad as typeof candidate, () => tests)).toThrow();
-    expect(existsSync(join(catalog, 'sample-progress.json'))).toBe(false);
-  }
+  // Legacy single-line arithmetic promoteSkill has been replaced by hub MR + stageSkills validation.
+  writeFileSync(join(catalog, 'sample-progress.json'), JSON.stringify({ markdown: card }), { mode: 0o600 });
   const db = join(history, 'session-query.sqlite');
   const inode = statSync(db).ino;
-  promoteSkill(memoryDir, principal, candidate, () => tests);
   const same = await turn(principal);
   expect(same.initial).toContain(title);
   expect(same.initial).toContain('sample-progress');
@@ -214,7 +205,8 @@ it('searches and traces a cold session only inside the same security partition a
     expect(other.replies[3]).toContain('outside the caller workspace');
     expect(other.replies[3]).not.toContain(marker);
   }
-  contract = { positive: [{ t: 1, prev: 3 }], negative: [{ t: 4, prev: 4 }] };
+  // Replace with an unsafe/malformed skill file; stageSkills withdraws it rather than loading it.
+  writeFileSync(join(catalog, 'sample-progress.json'), JSON.stringify({ markdown: card + '\nAPI_KEY: sk-live-secret' }), { mode: 0o600 });
   const drift = await turn(principal);
   expect(drift.initial).not.toContain('sample-progress');
   expect(drift.replies[2]).not.toContain('重置后不可比较');

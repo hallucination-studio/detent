@@ -57,7 +57,7 @@ function gitRead(repoDir: string, args: string[], timeoutMs: number): string {
  * Enumerate strictly the pinned commit, its root tree, and recursive tree/blob objects.
  * Never includes unauthorized parent commit history, refs, config, hooks, or credentials.
  */
-export function enumeratePinnedCommitObjects(
+function enumeratePinnedCommitObjects(
   mirrorDir: string,
   baseSha: string,
   budgets: WorkspaceTransferBudgets = {},

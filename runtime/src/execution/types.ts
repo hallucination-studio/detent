@@ -2,7 +2,7 @@ import type { Duplex } from 'node:stream';
 
 export type IsolationLevel = 'strict-ephemeral' | 'strict-retiring-pool' | 'dedicated-domain-pool';
 
-export type ExecutionBoundary = 'container' | 'vm' | 'seatbelt' | 'process';
+type ExecutionBoundary = 'container' | 'seatbelt';
 
 export type HelperPreflightErrorCode =
   | 'HELPER_UNSUPPORTED_ABI'
@@ -11,7 +11,7 @@ export type HelperPreflightErrorCode =
   | 'HELPER_PROTOCOL_MISMATCH'
   | 'PTC_UNAVAILABLE';
 
-export const HELPER_CHANNELS = ['stdin', 'stdout', 'stderr', 'control', 'terminal'] as const;
+const HELPER_CHANNELS = ['stdin', 'stdout', 'stderr', 'control', 'terminal'] as const;
 export type HelperChannel = (typeof HELPER_CHANNELS)[number];
 
 const HELPER_CHANNEL_SET = new Set<string>(HELPER_CHANNELS);
@@ -39,7 +39,7 @@ export interface ExecutionTransport {
   close(error?: Error): Promise<void>;
 }
 
-export interface HelperLaunchSpec {
+interface HelperLaunchSpec {
   kind: 'node-script';
   node: string;
   helperPath: string;

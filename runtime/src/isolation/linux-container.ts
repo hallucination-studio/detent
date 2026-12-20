@@ -4,13 +4,6 @@ import { createServer, connect, type Server } from 'node:net';
 import { join, isAbsolute, normalize } from 'node:path';
 import { endpoints, labEnvironment, launcher, readOnlyInputs, type IsolationDriver, type IsolationSpec } from './types.js';
 
-export interface MicroVMDriverConfig {
-  runtime: 'firecracker' | 'kata';
-  image: string;
-  vcpus: number;
-  memoryMiB: number;
-}
-
 export interface LinuxContainerConfig {
   dockerBin?: string;
   image?: string;
@@ -29,7 +22,8 @@ function mount(path: string, readonly: boolean) {
 }
 
 export function buildLinuxContainerArgs(spec: IsolationSpec, config: LinuxContainerConfig = {}) {
-  const { image = 'detent-dsh:0.3.0-rc.4', proxyNetwork } = config;
+  const image = spec.labImage ?? config.image ?? 'detent-dsh:0.3.0-rc.4';
+  const { proxyNetwork } = config;
   if (!/^[\w][\w./:@-]*$/.test(image) || (proxyNetwork !== undefined &&
       (!/^[\w][\w.-]*$/.test(proxyNetwork) || ['host', 'bridge', 'default'].includes(proxyNetwork))))
     throw Error('UNSAFE_CONTAINER_CONFIG');

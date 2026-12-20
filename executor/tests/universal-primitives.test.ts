@@ -1,17 +1,26 @@
+import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer as createHttpsServer } from 'node:https';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import type { Attempt, Receipt } from '../../clearinghouse/src/index.ts';
 import {
-  AdapterObserver, EphemeralSecretStore, Executor, Seals, adapterManifest, admitHttpRequest, admitSshRequest,
-  applyAuthRecipe, authRecipe, authorityFromVerifier, buildPinnedGitArchiveFromRepo, buildPinnedGitArchiveFromZip,
-  buildZipArchive, containsValueBindings, createAdapterTarget, evaluateExpr, executeHttpExchange, expandPathTemplate,
-  extractZipArchive, finalizeArchive, getJsonPointer, parseAdapterManifest, parseSafeJson, renderCommandTemplate,
-  resolveConnection, resolveValueBindings, runIsolatedModule, validateFieldMap,
+  AdapterObserver, ArtifactStore, EphemeralSecretStore, Executor, Seals, adapterManifest, admitCliRequest,
+  admitHttpRequest, admitSshRequest, applyAuthRecipe, authRecipe, authorityFromVerifier,
+  buildPinnedGitArchiveFromRepo, buildPinnedGitArchiveFromZip, buildZipArchive,
+  containsValueBindings, createAdapterTarget, evaluateExpr, executeHttpExchange,
+  expandPathTemplate, extractZipArchive, finalizeArchive, getJsonPointer, parseAdapterManifest,
+  parseSafeJson, renderCommandTemplate, resolveConnection, resolveValueBindings, runAdapterHook,
+  runIsolatedModule, validateFieldMap,
   type AdapterTargetOptions, type Dispatch, type HttpAdmission, type OperationAdapterManifest, type Policy,
   type Registration, type Target,
 } from '../index.ts';
+import { clearOAuth2TokenCache } from '../exchange/auth-recipes.ts';
+import { executePinnedCli } from '../exchange/cli.ts';
+import { SshExchangeCarrier } from '../exchange/ssh.ts';
+import type { SealBackend } from '../seal.ts';
 import { ExchangeSession } from '../exchange/session.ts';
 import { snapshot } from '../connectors/target.ts';
 import { bounds } from '../connectors/types.ts';
@@ -29,7 +38,7 @@ it('executes only pure transforms over recursively frozen input', async () => {
 });
 it.each(["await fetch('https://outside.example')", "await import('node:fs')", 'process.env',
   "eval('1')", "new Function('return 1')", 'while(true){}', 'return {__proto__:{bad:1}}',
-  'return {["__proto__"]:{bad:1}}', 'return {nested:{__proto__:{bad:1}}}', 'return {n:Infinity}', 'return {n:9007199254740993}', 'return {v:"x".repeat(70000)}',
+  'return {["__proto__"]:{bad:1}}', 'return {nested:{__proto__:{bad:1}}}', 'return {n:Infinity}', 'return {n:9007199254740993}', 'return {v:"x".repeat(2200000)}',
   'return Array.from({length:35}).reduce(a=>({a}),{})', 'throw Error("private")',
 ])('refuses isolated module %s without disclosing details', async body => {
   const started = Date.now();
@@ -137,7 +146,7 @@ it('admits an extraction recipe for one read command and never returns the tempo
   const fetch = vi.fn(async () => Response.json({ value: 'temp-password', id: '423' }));
   const c = resolveConnection({ ...http, operations: [{ ...issue, allowedSecretOutput: { passwordPaths: ['/value'],
     usernamePaths: ['/id'], usernamePrefix: 'u-', allowedConsumers: ['shell'] } }] }, {}, { fetch });
-  const sshRunner = vi.fn(async ({ username, password }: { username: string; password: string }) =>
+  const sshRunner = vi.fn(async ({ username, password }: { username: string; password?: string }) =>
     ({ exitCode: 0, output: 'ok ' + username + ' ' + password }));
   const shell = resolveConnection({ carrier: 'ssh', host: 'shell.example', binding: 'shell', issuerBindings: ['svc'],
     operations: [{ id: 'inspect', effect: 'read', resourceType: 'app', allowedCommands: ['hostname'] }] }, {}, { sshRunner });
@@ -566,7 +575,7 @@ it('requires a fresh independent sample for probe delivery and separates watch h
   expect(await target.healthy(dispatch.effectId, dispatch.authorizedAt)).toBe(true);
   time -= 60000;
   expect((await observer.read(m, undefined, slots, {}, 'internal')).status).toBe('conflicting_evidence');
-  expect(await observer.read(m, undefined, { id: 'new' }, {}, 'internal')).toMatchObject({ status: 'ok', stale: true });
+  expect(await observer.read(m, undefined, { id: 'new' }, {}, 'internal')).toMatchObject({ status: 'ok', stale: true, maxStalenessSeconds: 30 });
   expect(await target.healthy(dispatch.effectId, dispatch.authorizedAt)).toBe(false);
 });
 
@@ -767,4 +776,406 @@ it.each([false, true])('checks alias opt-in, cardinality and applied counts with
   await expect(lookup()).rejects.toThrow('INVALID_PROOF');
   result = { ...result, applied: 1, perTarget: { a: 'applied' } };
   await expect(lookup()).rejects.toThrow('INVALID_PROOF');
+});
+
+it('executes pinned-cli subprocesses without a shell, injects only declared env secrets, and runs baseline/apply/verify', async () => {
+  const dir = scratch();
+  const stateFile = join(dir, 'state.json');
+  writeFileSync(stateFile, JSON.stringify({ version: 'v1', phase: 'ready', tag: 'old' }));
+  const bin = join(dir, 'tool.mjs');
+  writeFileSync(bin, `#!/usr/bin/env node
+import { readFileSync, writeFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+const cmd = args[0];
+if (cmd === 'status') {
+  const st = JSON.parse(readFileSync(args[1], 'utf8'));
+  console.log(JSON.stringify({ ...st, echo: process.env.CLI_SECRET ?? '', leakedHost: process.env.HOST_ONLY ?? '' }));
+} else if (cmd === 'apply') {
+  if (process.env.CLI_SECRET !== 'cli-secret-val') { console.error('bad auth ' + (process.env.CLI_SECRET ?? '')); process.exit(2); }
+  const next = { version: 'v2', phase: 'ready', tag: args[2], raw: args[2] };
+  writeFileSync(args[1], JSON.stringify(next));
+  console.log(JSON.stringify({ phase: 'applied', tag: args[2], secret: process.env.CLI_SECRET }));
+} else if (cmd === 'tail') {
+  process.stdout.write('x'.repeat(200) + 'cli-secret-val' + '\\ndone');
+} else if (cmd === 'sleep') {
+  setTimeout(() => console.log('late'), 5000);
+} else {
+  console.error('unknown ' + cmd + ' ' + (process.env.CLI_SECRET ?? ''));
+  process.exit(1);
+}
+`, { mode: 0o755 });
+  chmodSync(bin, 0o755);
+
+  const cliConn = resolveConnection({
+    carrier: 'pinned-cli',
+    binding: 'tool',
+    binary: bin,
+    allowedSubcommands: ['status', 'apply', 'tail', 'sleep'],
+    allowedArgs: ['status', 'apply', 'tail', 'sleep', '{resource.stateFile}'],
+    envSecrets: { token: 'TOOL_SECRET' },
+    staticEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    defaultTimeoutMs: 5000,
+    maxOutputBytes: 2 * 1024 * 1024,
+    operations: [
+      { id: 'status', resourceType: 'svc', effect: 'read', argsTemplate: ['status', '{resource.stateFile}'], envInjections: { CLI_SECRET: 'token' } },
+      { id: 'apply', resourceType: 'svc', effect: 'write', argsTemplate: ['apply', '{resource.stateFile}', '{input.tag}'], envInjections: { CLI_SECRET: 'token' } },
+      { id: 'tail', resourceType: 'svc', effect: 'read', argsTemplate: ['tail'], envInjections: { CLI_SECRET: 'token' } },
+      { id: 'sleep', resourceType: 'svc', effect: 'read', argsTemplate: ['sleep'] },
+    ],
+  }, { TOOL_SECRET: 'cli-secret-val', HOST_ONLY: 'must-not-leak' });
+
+  const envBackup = process.env.HOST_ONLY;
+  process.env.HOST_ONLY = 'must-not-leak';
+  try {
+    expect(() => admitCliRequest(cliConn.envelope, {
+      operationId: 'apply', effect: 'write', resourceType: 'svc',
+      resourceSlots: { stateFile }, args: ['apply', stateFile, '--evil'],
+    })).toThrow('ARG_DENIED');
+    expect(() => admitCliRequest(cliConn.envelope, {
+      operationId: 'apply', effect: 'write', resourceType: 'svc',
+      resourceSlots: { stateFile }, templateParams: { stateFile: '/etc/passwd' },
+      args: ['apply', stateFile, 'v2'],
+    })).toThrow('RESOURCE_SLOT_OVERRIDE');
+
+    const statusRes = await executePinnedCli(cliConn, {
+      operationId: 'status', effect: 'read', resourceType: 'svc',
+      resourceSlots: { stateFile }, args: ['status', stateFile],
+    });
+    expect(statusRes.ok).toBe(true);
+    expect(statusRes.data).toMatchObject({ version: 'v1', echo: '[redacted]', leakedHost: '' });
+    expect(JSON.stringify(statusRes)).not.toContain('cli-secret-val');
+    expect(JSON.stringify(statusRes)).not.toContain('must-not-leak');
+
+    const tailRes = await executePinnedCli(cliConn, {
+      operationId: 'tail', effect: 'read', resourceType: 'svc',
+      resourceSlots: { stateFile }, args: ['tail'], responseMode: 'tail', maxOutputBytes: 18,
+    });
+    expect(tailRes.truncated).toBe(true);
+    expect(tailRes.stdout).not.toContain('cli-secret-val');
+    expect(tailRes.stdout).toContain('done');
+
+    await expect(executePinnedCli(cliConn, {
+      operationId: 'sleep', effect: 'read', resourceType: 'svc',
+      resourceSlots: { stateFile }, args: ['sleep'], timeoutMs: 100,
+    })).rejects.toThrow('CLI_TIMEOUT');
+
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(), 60);
+    await expect(executePinnedCli(cliConn, {
+      operationId: 'sleep', effect: 'read', resourceType: 'svc',
+      resourceSlots: { stateFile }, args: ['sleep'], timeoutMs: 5000, signal: ac.signal,
+    })).rejects.toThrow('CLI_TIMEOUT');
+
+    const m = parseAdapterManifest(`
+id: cli-apply
+version: 1
+binding: tool
+carrier: pinned-cli
+effect: write
+resourceType: svc
+input: { tag: string }
+output: { tag: string }
+reads:
+  - id: live
+    carrier: pinned-cli
+    operation: status
+    args: [status, "{resource.stateFile}"]
+plan:
+  version: { $read: live/version }
+  state: { version: { $read: live/version } }
+render:
+  carrier: pinned-cli
+  binding: tool
+  operation: apply
+  args: [apply, "{resource.stateFile}", "{input.tag}"]
+interpret:
+  phasePath: /phase
+  output: { tag: /tag }
+reconcile:
+  reads:
+    - id: live
+      carrier: pinned-cli
+      operation: status
+      args: [status, "{resource.stateFile}"]
+  phasePath: /phase
+  map: { ready: applied }
+  extract: { tag: /tag }
+  output: { tag: /tag }
+verify: { $eq: [ { $observed: tag }, { $input: tag } ] }
+`, 'cli.yml');
+    const opts = options(m, cliConn, { stateFile });
+    opts.connections = new Map([['tool', cliConn]]);
+    const payloadTag = '$(echo PWNED); v2';
+    const { target, dispatch } = await request(opts, { tag: payloadTag });
+    await target.send(dispatch);
+    expect(await target.lookup(dispatch.effectId)).toMatchObject({ applied: 1, result: 'applied', verifiedOutput: { tag: payloadTag } });
+    expect(JSON.parse(readFileSync(stateFile, 'utf8')).raw).toBe(payloadTag);
+  } finally {
+    if (envBackup === undefined) delete process.env.HOST_ONLY;
+    else process.env.HOST_ONLY = envBackup;
+  }
+});
+
+it('exchanges and caches OAuth2 client-credentials tokens and redacts them from responses', async () => {
+  clearOAuth2TokenCache();
+  let tokenCalls = 0;
+  let apiCalls = 0;
+  const conn = resolveConnection({
+    carrier: 'http',
+    binding: 'oauth',
+    origin: 'https://api.example',
+    read: {
+      kind: 'oauth2-client-credentials',
+      tokenUrl: 'https://auth.example/oauth/token',
+      clientIdEnv: 'OAUTH_CID',
+      clientSecretEnv: 'OAUTH_CSEC',
+      scope: 'read:all',
+    },
+    operations: [{ id: 'info', resourceType: 'app', effect: 'read', method: 'GET', pathTemplate: '/info' }],
+  }, { OAUTH_CID: 'client-1', OAUTH_CSEC: 'super-secret-cs' }, {
+    fetch: async (url, init) => {
+      if (String(url) === 'https://auth.example/oauth/token') {
+        tokenCalls++;
+        expect(init?.method).toBe('POST');
+        const body = String(init?.body);
+        expect(body).toContain('grant_type=client_credentials');
+        expect(body).toContain('client_id=client-1');
+        expect(body).toContain('scope=read%3Aall');
+        return Response.json({ access_token: 'ephem-oauth-tok-' + tokenCalls, expires_in: 120 });
+      }
+      apiCalls++;
+      expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ephem-oauth-tok-1');
+      return Response.json({ ok: true, echo: 'ephem-oauth-tok-1' });
+    },
+  });
+  const req: HttpAdmission = {
+    operationId: 'info', effect: 'read', method: 'GET', pathTemplate: '/info', resourceType: 'app', resourceSlots: {},
+  };
+  const first = await executeHttpExchange(conn, req);
+  const second = await executeHttpExchange(conn, req);
+  expect(tokenCalls).toBe(1);
+  expect(apiCalls).toBe(2);
+  expect(first.data).toEqual({ ok: true, echo: '[redacted]' });
+  expect(second.data).toEqual({ ok: true, echo: '[redacted]' });
+  expect(conn.allSecrets).toContain('ephem-oauth-tok-1');
+  clearOAuth2TokenCache();
+});
+
+it('performs real mutual TLS via node:https when mtls auth is configured without a fetch override', async () => {
+  const dir = scratch();
+  const runSsl = (...args: string[]) => execFileSync('openssl', args, { cwd: dir, stdio: 'pipe' });
+  runSsl('genrsa', '-out', 'ca.key', '2048');
+  runSsl('req', '-x509', '-new', '-nodes', '-key', 'ca.key', '-sha256', '-days', '1', '-subj', '/CN=TestCA', '-out', 'ca.crt');
+  runSsl('genrsa', '-out', 'server.key', '2048');
+  runSsl('req', '-new', '-key', 'server.key', '-subj', '/CN=127.0.0.1', '-out', 'server.csr');
+  writeFileSync(join(dir, 'server.ext'), 'subjectAltName=IP:127.0.0.1,DNS:localhost\n');
+  runSsl('x509', '-req', '-in', 'server.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial',
+    '-out', 'server.crt', '-days', '1', '-sha256', '-extfile', 'server.ext');
+  runSsl('genrsa', '-out', 'client.key', '2048');
+  runSsl('req', '-new', '-key', 'client.key', '-subj', '/CN=detent-client', '-out', 'client.csr');
+  runSsl('x509', '-req', '-in', 'client.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key', '-CAcreateserial',
+    '-out', 'client.crt', '-days', '1', '-sha256');
+
+  const server = createHttpsServer({
+    key: readFileSync(join(dir, 'server.key')),
+    cert: readFileSync(join(dir, 'server.crt')),
+    ca: readFileSync(join(dir, 'ca.crt')),
+    requestCert: true,
+    rejectUnauthorized: true,
+  }, (req, res) => {
+    const socket = req.socket as import('node:tls').TLSSocket;
+    const cn = socket.getPeerCertificate().subject?.CN;
+    res.setHeader('content-type', 'application/json');
+    res.end(JSON.stringify({ authorized: socket.authorized, cn }));
+  });
+  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const { port } = server.address() as AddressInfo;
+    const conn = resolveConnection({
+      carrier: 'http',
+      binding: 'mtls-svc',
+      origin: `https://127.0.0.1:${port}`,
+      read: { kind: 'mtls', certEnv: 'MTLS_CERT', keyEnv: 'MTLS_KEY', caEnv: 'MTLS_CA' },
+      operations: [{ id: 'whoami', resourceType: 'svc', effect: 'read', method: 'GET', pathTemplate: '/whoami' }],
+    }, {
+      MTLS_CERT: readFileSync(join(dir, 'client.crt'), 'utf8'),
+      MTLS_KEY: readFileSync(join(dir, 'client.key'), 'utf8'),
+      MTLS_CA: readFileSync(join(dir, 'ca.crt'), 'utf8'),
+    });
+    const okRes = await executeHttpExchange(conn, {
+      operationId: 'whoami', effect: 'read', method: 'GET', pathTemplate: '/whoami', resourceType: 'svc', resourceSlots: {},
+    });
+    expect(okRes.ok).toBe(true);
+    expect(okRes.data).toEqual({ authorized: true, cn: 'detent-client' });
+
+    const plainConn = resolveConnection({
+      carrier: 'http',
+      binding: 'mtls-http',
+      origin: `http://127.0.0.1:${port}`,
+      read: { kind: 'mtls', certEnv: 'MTLS_CERT', keyEnv: 'MTLS_KEY', caEnv: 'MTLS_CA' },
+      operations: [{ id: 'whoami', resourceType: 'svc', effect: 'read', method: 'GET', pathTemplate: '/whoami' }],
+    }, {
+      MTLS_CERT: readFileSync(join(dir, 'client.crt'), 'utf8'),
+      MTLS_KEY: readFileSync(join(dir, 'client.key'), 'utf8'),
+      MTLS_CA: readFileSync(join(dir, 'ca.crt'), 'utf8'),
+    });
+    await expect(executeHttpExchange(plainConn, {
+      operationId: 'whoami', effect: 'read', method: 'GET', pathTemplate: '/whoami', resourceType: 'svc', resourceSlots: {},
+    })).rejects.toThrow('READ_FAILED');
+  } finally {
+    await new Promise<void>(resolve => server.close(() => resolve()));
+  }
+});
+
+it('signs SigV4 with mandatory host header and RFC3986-sorted query parameters', () => {
+  expect(() => applyAuthRecipe(
+    { kind: 'sigv4', accessKeyIdEnv: 'AK', secretAccessKeyEnv: 'SK', region: 'us-east-1', service: 's3' },
+    { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'secret' },
+    { method: 'GET', pathWithQuery: '/bucket/key?b=2&a=1', date: '2026-12-19T00:00:00.000Z' },
+  )).toThrow('HOST_REQUIRED');
+
+  const h1 = applyAuthRecipe(
+    { kind: 'sigv4', accessKeyIdEnv: 'AK', secretAccessKeyEnv: 'SK', region: 'us-east-1', service: 's3' },
+    { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY' },
+    { method: 'GET', host: 'bucket.s3.amazonaws.com', pathWithQuery: '/key?z=%21%27%28%29%2A&b=2&a=1&a=0', date: '2026-12-19T00:00:00.000Z' },
+  );
+  const h2 = applyAuthRecipe(
+    { kind: 'sigv4', accessKeyIdEnv: 'AK', secretAccessKeyEnv: 'SK', region: 'us-east-1', service: 's3' },
+    { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY' },
+    { method: 'GET', host: 'bucket.s3.amazonaws.com', pathWithQuery: '/key?a=0&a=1&b=2&z=!\'()*', date: '2026-12-19T00:00:00.000Z' },
+  );
+  expect(h1.host).toBe('bucket.s3.amazonaws.com');
+  expect(h1.Authorization).toContain('SignedHeaders=host;x-amz-content-sha256;x-amz-date');
+  expect(h1.Authorization).toBe(h2.Authorization);
+});
+
+it('supports static-key SSH connections without issuerBindings and redacts private key material', async () => {
+  const runner = vi.fn(async (args: { username: string; privateKey?: string; passphrase?: string; password?: string }) => {
+    expect(args.privateKey).toContain('PRIVATE KEY');
+    expect(args.passphrase).toBe('kp-secret');
+    expect(args.password).toBeUndefined();
+    return { exitCode: 0, output: 'ok ' + args.username + ' ' + args.privateKey + ' ' + args.passphrase };
+  });
+  const conn = resolveConnection({
+    carrier: 'ssh',
+    binding: 'static-shell',
+    host: 'host.example',
+    port: 22,
+    requireHostKey: false,
+    auth: { kind: 'static-key', privateKeyEnv: 'SSH_KEY', passphraseEnv: 'SSH_PASS', usernameEnv: 'SSH_USER' },
+    operations: [{ id: 'uptime', resourceType: 'host', effect: 'read', allowedCommands: ['uptime'] }],
+  }, { SSH_KEY: '-----BEGIN OPENSSH PRIVATE KEY-----\nabc', SSH_PASS: 'kp-secret', SSH_USER: 'deploy' }, { sshRunner: runner });
+
+  expect(conn.allSecrets).not.toContain('deploy');
+  expect(conn.allSecrets).toContain('kp-secret');
+  const res = await new SshExchangeCarrier(conn, new EphemeralSecretStore()).execute({
+    targetId: 't1', operationId: 'uptime', effect: 'read', resourceType: 'host', command: 'uptime', timeoutMs: 5000,
+  });
+  expect(res.exitCode).toBe(0);
+  expect(res.output).not.toContain('PRIVATE KEY');
+  expect(res.output).not.toContain('kp-secret');
+});
+
+it('supports page, cursor, and Link-header pagination with SSRF and loop rejection', async () => {
+  const pageConn = resolveConnection({
+    ...http,
+    operations: [{ id: 'list', resourceType: 'app', effect: 'read', method: 'GET', pathTemplate: '/items', allowAnyQuery: true }],
+  }, {}, {
+    fetch: async url => {
+      const u = new URL(String(url));
+      if (u.searchParams.get('mode') === 'cursor') {
+        const cur = u.searchParams.get('after');
+        if (!cur) return Response.json({ data: { items: [1] }, meta: { next: 'c2' } });
+        if (cur === 'c2') return Response.json({ data: { items: [2] }, meta: { next: null } });
+        return Response.json({ data: { items: [3] }, meta: { next: 'loop' } });
+      }
+      if (u.searchParams.get('mode') === 'link') {
+        const p = u.searchParams.get('p') ?? '1';
+        if (p === '1') return Response.json({ items: ['a'] }, { headers: { link: '<https://svc.example/items?mode=link&p=2>; rel="next"' } });
+        if (p === '2') return Response.json({ items: ['b'] }, { headers: { link: '<https://evil.example/items?mode=link&p=3>; rel="next"' } });
+        return Response.json({ items: ['c'] });
+      }
+      const p = u.searchParams.get('page');
+      return p === '1' ? Response.json({ items: ['x'] }, { headers: { 'x-next-page': '2' } }) : Response.json({ items: ['y'] });
+    },
+  });
+  const baseReq: HttpAdmission = {
+    operationId: 'list', effect: 'read', method: 'GET', pathTemplate: '/items', resourceType: 'app', resourceSlots: {},
+  };
+  const pageRes = await executeHttpExchange(pageConn, {
+    ...baseReq,
+    paginate: { mode: 'page', maxPages: 3, pageParam: 'page', perPageParam: 'per_page', perPage: 10, nextHeader: 'x-next-page', itemsPath: '/items' },
+  });
+  expect(pageRes.data).toEqual(['x', 'y']);
+
+  const cursorRes = await executeHttpExchange(pageConn, {
+    ...baseReq,
+    query: { mode: 'cursor' },
+    paginate: {
+      mode: 'cursor', maxPages: 3, pageParam: 'page', perPageParam: 'per_page', perPage: 10, nextHeader: 'x-next-page',
+      itemsPath: '/data/items', nextCursorPath: '/meta/next', cursorParam: 'after',
+    },
+  });
+  expect(cursorRes.data).toEqual([1, 2]);
+
+  await expect(executeHttpExchange(pageConn, {
+    ...baseReq,
+    query: { mode: 'link', p: '1' },
+    paginate: {
+      mode: 'link', maxPages: 4, pageParam: 'page', perPageParam: 'per_page', perPage: 10, nextHeader: 'x-next-page',
+      itemsPath: '/items', linkRel: 'next',
+    },
+  })).rejects.toThrow('PAGINATION_GAP');
+});
+
+it('offloads large seals to ArtifactStore, supports async SealBackend without filesystem, and lifts runner/bounds caps', async () => {
+  expect(bounds.parse({}).timeoutMs).toBe(30000);
+  expect(bounds.parse({ timeoutMs: 300000 }).timeoutMs).toBe(300000);
+  expect(() => bounds.parse({ timeoutMs: 300001 })).toThrow();
+
+  const large = await runAdapterHook('export const big = () => ({ text: "a".repeat(200000) })', 'big', {}, { timeoutMs: 2000, maxOutputBytes: 512000 });
+  expect(String(large.text).length).toBe(200000);
+
+  const key = randomUUID();
+  const attemptId = digest('attempt-big') + '.attempt';
+  const fsInline = new Seals(scratch(), key);
+  fsInline.put(attemptId, { blob: 'z'.repeat(200_000) });
+  expect(fsInline.get<{ blob: string }>(attemptId).blob.length).toBe(200_000);
+
+  const artifactDir = scratch();
+  const store = new ArtifactStore(artifactDir);
+  const sealDir = scratch();
+  const withStore = new Seals(sealDir, key, { artifactStore: store, inlineLimitBytes: 1024 });
+  withStore.put(attemptId, { blob: 'q'.repeat(4096) });
+  expect(readFileSync(join(sealDir, attemptId), 'utf8')).toContain('__detentArtifactRef');
+  expect(withStore.get<{ blob: string }>(attemptId).blob.length).toBe(4096);
+  const withoutStore = new Seals(sealDir, key, { inlineLimitBytes: 1024 });
+  expect(() => withoutStore.get(attemptId)).toThrow('ARTIFACT_STORE_REQUIRED');
+
+  const records = new Map<string, { body: string; mac: string }>();
+  const backend: SealBackend = {
+    async putOnce(id, body, mac) { if (records.has(id)) throw Error('EXISTS'); records.set(id, { body, mac }); },
+    async putReplace(id, body, mac) { records.set(id, { body, mac }); },
+    async get(id) { return records.get(id); },
+    async has(id) { return records.has(id); },
+    async retire(id) { records.delete(id); },
+    async putFence(scope, epoch, body, mac) {
+      const id = scope + '.fence';
+      const cur = records.get(id);
+      const prev = cur ? Number(JSON.parse(cur.body)) : 0;
+      if (epoch <= prev) throw Error('STALE_FENCE');
+      records.set(id, { body, mac });
+    },
+  };
+  const remote = new Seals(undefined, key, { backend, artifactStore: store, inlineLimitBytes: 1024 });
+  expect(() => remote.put(attemptId, {})).toThrow('ASYNC_BACKEND_REQUIRED');
+  await remote.putAsync(attemptId, { large: 'm'.repeat(2048) });
+  expect(await remote.hasAsync(attemptId)).toBe(true);
+  expect((await remote.getAsync<{ large: string }>(attemptId)).large.length).toBe(2048);
+  await remote.advanceAsync(digest('scope'), 3);
+  await expect(remote.advanceAsync(digest('scope'), 2)).rejects.toThrow('STALE_FENCE');
+  await remote.appendVoteAsync('D-AABBCCDD', { approver: 'u1', source: 's1', authorizedAt: Date.now() });
+  expect(await remote.getAsync('D-AABBCCDD.votes')).toHaveLength(1);
+  await remote.retireAsync(attemptId);
+  expect(await remote.hasAsync(attemptId)).toBe(false);
 });

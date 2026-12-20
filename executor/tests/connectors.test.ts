@@ -63,7 +63,7 @@ it('flags stopped series despite a fresh neighbour and never invents a timestamp
   send.mockResolvedValueOnce(Response.json({ data: { result: [
     { value: [now / 1000, '0'] }, { values: [[now / 1000 - 100, '1'], [now / 1000 - 60, '1']] },
   ] } }));
-  expect(await read()).toMatchObject({ stale: true, sampleAgeSeconds: 60 });
+  expect(await read()).toMatchObject({ stale: true, sampleAgeSeconds: 60, maxStalenessSeconds: 30 });
   const response = () => new Response('green', { headers: { 'X-Sample-Timestamp': String(now) } });
   send.mockResolvedValueOnce(response()).mockResolvedValueOnce(response()).mockResolvedValueOnce(new Response('green'));
   expect((await read()).stale).toBe(false);

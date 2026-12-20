@@ -135,6 +135,7 @@ export interface LocalOptions {
   policy: import('./registry.ts').Policy;
   stateDir: string;
   signingKey: string;
+  artifactStore?: import('../artifact-store.ts').ArtifactStore;
   stop?: Pick<import('../../effects/src/kill-switch.ts').ShrinkOnlyKillSwitch, 'assertNotHeld'>;
   fetch?: typeof fetch;
 }
@@ -148,9 +149,9 @@ export function sealedTarget<RecordData extends object>(options: LocalOptions, h
   } | undefined>;
   reconcile(id: string, attempt: RecordData & { requestDigest: string }, seals: Seals): Promise<Evidence | undefined>;
 }): Target {
-  const { policy: p, stateDir, signingKey, stop } = options;
+  const { policy: p, stateDir, signingKey, stop, artifactStore } = options;
   const { resourceScope, target, operation } = p;
-  const seals = new Seals(stateDir, signingKey);
+  const seals = new Seals(stateDir, signingKey, { artifactStore });
   const scope = digest(resourceScope);
   const held = async () => {
     try { return await stop?.assertNotHeld(resourceScope) ?? 0; }

@@ -1,8 +1,89 @@
 import { createHash, createHmac } from 'node:crypto';
+import { isPermittedServiceOrigin, responseBytes } from '../connectors/types.ts';
 import type { AuthRecipe } from './envelope.ts';
 
+function encodeRfc3986(value: string): string {
+  return encodeURIComponent(value).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+}
+
+function canonicalQueryString(rawQuery: string): string {
+  if (!rawQuery) return '';
+  const pairs: Array<[string, string]> = [];
+  for (const [k, v] of new URLSearchParams(rawQuery).entries()) {
+    pairs.push([encodeRfc3986(k), encodeRfc3986(v)]);
+  }
+  pairs.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+  return pairs.map(([k, v]) => `${k}=${v}`).join('&');
+}
+
+const oauthTokenCache = new Map<string, { accessToken: string; expiresAtMs: number }>();
+
+export function clearOAuth2TokenCache() {
+  oauthTokenCache.clear();
+}
+
+export async function exchangeOAuth2ClientCredentials(
+  recipe: Extract<AuthRecipe, { kind: 'oauth2-client-credentials' }>,
+  resolvedValues: Record<string, string>,
+  options: { fetch?: typeof fetch; now?: () => number; timeoutMs?: number } = {},
+): Promise<string> {
+  if (!isPermittedServiceOrigin(recipe.tokenUrl)) throw Error('INVALID_TOKEN_URL');
+  const clientId = resolvedValues.clientId;
+  const clientSecret = resolvedValues.clientSecret;
+  if (!clientId || /[\r\n\0]/.test(clientId) || !clientSecret || /[\r\n\0]/.test(clientSecret)) {
+    throw Error('INVALID_IDENTITY');
+  }
+  const now = options.now ?? Date.now;
+  const cacheKey = createHash('sha256')
+    .update(JSON.stringify([recipe.tokenUrl, clientId, clientSecret, recipe.scope ?? '']))
+    .digest('hex');
+  const cached = oauthTokenCache.get(cacheKey);
+  if (cached && cached.expiresAtMs > now()) return cached.accessToken;
+
+  const form = new URLSearchParams({
+    grant_type: 'client_credentials',
+    client_id: clientId,
+    client_secret: clientSecret,
+    ...(recipe.scope ? { scope: recipe.scope } : {}),
+  });
+  const doFetch = options.fetch ?? fetch;
+  let response: Response;
+  try {
+    response = await doFetch(recipe.tokenUrl, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body: form.toString(),
+      signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
+    });
+  } catch {
+    throw Error('OAUTH2_TOKEN_FAILED');
+  }
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw Error('OAUTH2_TOKEN_FAILED');
+  }
+  let parsed: Record<string, unknown>;
+  try {
+    const raw = (await responseBytes(response, 65_536)).toString('utf8');
+    parsed = JSON.parse(raw) as Record<string, unknown>;
+  } catch {
+    throw Error('OAUTH2_TOKEN_FAILED');
+  }
+  const accessToken = parsed?.access_token;
+  if (typeof accessToken !== 'string' || !accessToken || /[\r\n\0]/.test(accessToken)) {
+    throw Error('OAUTH2_TOKEN_FAILED');
+  }
+  const rawExpires = typeof parsed.expires_in === 'number' && Number.isFinite(parsed.expires_in) && parsed.expires_in > 0
+    ? Math.min(86_400, parsed.expires_in) : 300;
+  const ttlMs = rawExpires * 1000;
+  const skewMs = rawExpires > 60 ? 30_000 : Math.floor(ttlMs * 0.2);
+  oauthTokenCache.set(cacheKey, { accessToken, expiresAtMs: now() + Math.max(0, ttlMs - skewMs) });
+  return accessToken;
+}
+
 export function applyAuthRecipe(recipe: AuthRecipe, resolvedValues: Record<string, string>, req: {
-  method: string; pathWithQuery: string; bodySha256?: string; date?: string;
+  method: string; pathWithQuery: string; host?: string; bodySha256?: string; date?: string;
 }): Record<string, string> {
   function value(key: string) {
     const v = resolvedValues[key];
@@ -14,6 +95,44 @@ export function applyAuthRecipe(recipe: AuthRecipe, resolvedValues: Record<strin
     case 'bearer': return { Authorization: 'Bearer ' + value('token') };
     case 'header': return { [recipe.headerName]: value('value') };
     case 'basic': return { Authorization: 'Basic ' + Buffer.from(value('username') + ':' + value('password')).toString('base64') };
+    case 'oauth2-client-credentials': {
+      return { Authorization: 'Bearer ' + value('accessToken') };
+    }
+    case 'mtls':
+    case 'static-ssh':
+      // Transport-layer credentials are bound directly on TLS/SSH sockets, never injected as HTTP headers.
+      return {};
+    case 'sigv4': {
+      const accessKeyId = value('accessKeyId');
+      const secretAccessKey = value('secretAccessKey');
+      const host = req.host?.trim();
+      if (!host || /[\r\n\0]/.test(host)) throw Error('HOST_REQUIRED');
+      const dateIso = (req.date ? new Date(req.date) : new Date()).toISOString().replace(/[:-]|\.\d{3}/g, '');
+      const dateStamp = dateIso.slice(0, 8);
+      const bodyHash = req.bodySha256 ?? createHash('sha256').digest('hex');
+      if (!/^[a-f0-9]{64}$/.test(bodyHash)) throw Error('INVALID_BODY_HASH');
+      const qIdx = req.pathWithQuery.indexOf('?');
+      const canonicalUri = qIdx >= 0 ? req.pathWithQuery.slice(0, qIdx) : req.pathWithQuery;
+      const canonicalQuery = qIdx >= 0 ? canonicalQueryString(req.pathWithQuery.slice(qIdx + 1)) : '';
+      const sessionToken = resolvedValues.sessionToken;
+      const headers: Record<string, string> = {
+        host,
+        'x-amz-date': dateIso,
+        'x-amz-content-sha256': bodyHash,
+        ...(sessionToken ? { 'x-amz-security-token': sessionToken } : {}),
+      };
+      const signedKeys = Object.keys(headers).sort();
+      const signedHeaders = signedKeys.join(';');
+      const canonicalHeaders = signedKeys.map(k => `${k}:${headers[k].trim()}\n`).join('');
+      const canonicalReq = [req.method.toUpperCase(), canonicalUri, canonicalQuery, canonicalHeaders, signedHeaders, bodyHash].join('\n');
+      const scope = `${dateStamp}/${recipe.region}/${recipe.service}/aws4_request`;
+      const stringToSign = ['AWS4-HMAC-SHA256', dateIso, scope, createHash('sha256').update(canonicalReq).digest('hex')].join('\n');
+      const hmac = (k: Buffer | string, msg: string) => createHmac('sha256', k).update(msg).digest();
+      const kSigning = hmac(hmac(hmac(hmac('AWS4' + secretAccessKey, dateStamp), recipe.region), recipe.service), 'aws4_request');
+      const sig = createHmac('sha256', kSigning).update(stringToSign).digest('hex');
+      headers.Authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${scope}, SignedHeaders=${signedHeaders}, Signature=${sig}`;
+      return headers;
+    }
     case 'http-signature-hmac-sha256': {
       const keyId = value('keyId');
       if (!/^[\w.-]+$/.test(keyId)) throw Error('INVALID_IDENTITY');

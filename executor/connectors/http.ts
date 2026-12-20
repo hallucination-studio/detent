@@ -68,7 +68,9 @@ export class HttpObserver {
       if (response.sample) times.push(timestamp(response.sample));
       const time = Math.min(...times);
       if (!Number.isFinite(time) || Math.abs(time) > 8.64e15)
-        return observation('http', source, 'ok', '采样时间未知', { data, truncated, coverage: '仅核实 HTTP ' + status });
+        return observation('http', source, 'ok', '采样时间未知', {
+          data, truncated, maxStalenessSeconds: config.maxStalenessSeconds, coverage: '仅核实 HTTP ' + status,
+        });
       const now = Date.now();
       const sampleAgeSeconds = (now - time) / 1000;
       const previous = this.last.get(key);
@@ -76,20 +78,22 @@ export class HttpObserver {
       if (!previous || time > previous.time) this.last.set(key, { time, seen: now });
       const stale = !!stopped || sampleAgeSeconds < -5 || sampleAgeSeconds > config.maxStalenessSeconds;
       if (previous && time < previous.time) return observation('http', source, 'conflicting_evidence',
-        '样本时间比上一次更早', { truncated, sampleTime: new Date(time).toISOString(), sampleAgeSeconds, stale,
+        '样本时间比上一次更早', { truncated, sampleTime: new Date(time).toISOString(), sampleAgeSeconds,
+          maxStalenessSeconds: config.maxStalenessSeconds, stale,
           coverage: '上次采样 ' + new Date(previous.time).toISOString(), data });
       return observation('http', source, 'ok', stale ? '无法据此判断现状' : '取得带时间的样本', {
-        data, truncated, sampleTime: new Date(time).toISOString(), sampleAgeSeconds, stale,
+        data, truncated, sampleTime: new Date(time).toISOString(), sampleAgeSeconds,
+        maxStalenessSeconds: config.maxStalenessSeconds, stale,
         coverage: stopped ? '样本时间已停止推进' : stale ? '样本过期或时钟异常' : source,
       });
     } catch { return observation('http', source, 'unavailable', '未能读取来源'); }
   }
 }
 
-export const fields = z.record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,31}$/),
+const fields = z.record(z.string().regex(/^[a-zA-Z][a-zA-Z0-9_]{0,31}$/),
   z.union([z.array(z.string().min(1).max(128)).nonempty(), z.strictObject({ min: z.int(), max: z.int() })]));
 
-export function parameters(schema: z.infer<typeof fields>, input: unknown) {
+function parameters(schema: z.infer<typeof fields>, input: unknown) {
   const shape = Object.fromEntries(Object.entries(schema).map(([key, rule]) => [key, Array.isArray(rule)
     ? z.enum(rule) : z.int().min(rule.min).max(rule.max)]));
   return z.strictObject(shape).parse(input);

@@ -41,7 +41,7 @@ export function computeAdapterUnits(manifest: OperationAdapterManifest, resource
   return items.length;
 }
 
-export function normalizePhase(raw: unknown) {
+function normalizePhase(raw: unknown) {
   switch (raw) {
     case 'pending': return 'accepted' as const;
     case 'failed': return 'rejected' as const;
@@ -50,9 +50,20 @@ export function normalizePhase(raw: unknown) {
   }
 }
 
-export async function runAdapterHook(moduleSource: string | undefined, hookName: string, input: unknown, timeoutMs?: number, maxInputBytes?: number) {
+export interface AdapterHookLimits {
+  timeoutMs?: number;
+  maxInputBytes?: number;
+  maxOutputBytes?: number;
+  maxModuleBytes?: number;
+}
+
+export async function runAdapterHook(moduleSource: string | undefined, hookName: string, input: unknown,
+  limits?: number | AdapterHookLimits, maxInputBytes?: number, maxOutputBytes?: number, maxModuleBytes?: number) {
   if (!moduleSource) throw Error('MISSING_ADAPTER_MODULE');
-  return await runIsolatedModule(moduleSource, hookName, input, { timeoutMs, maxInputBytes }) as Record<string, unknown>;
+  const options = typeof limits === 'number' || limits === undefined
+    ? { timeoutMs: limits, maxInputBytes, maxOutputBytes, maxModuleBytes }
+    : limits;
+  return await runIsolatedModule(moduleSource, hookName, input, options) as Record<string, unknown>;
 }
 
 export function extractFields(doc: unknown, paths?: Record<string, string>) {

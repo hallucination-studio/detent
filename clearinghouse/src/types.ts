@@ -1,4 +1,4 @@
-export interface GrantStep {
+interface GrantStep {
   readonly stepOrdinal: number;
   readonly effectId: string;
   readonly targetDigest: string;
@@ -52,7 +52,7 @@ export interface Preparation extends Pick<Reservation, 'grantId' | 'resourceScop
 }
 
 export type Outcome = 'CONFIRMED' | 'PROVEN_NO_EFFECT' | 'PARTIAL' | 'CLOSED_WITH_REMAINDER';
-export type AttemptState = 'RESERVED' | 'PREPARED' | 'MAY_HAVE_APPLIED' | Outcome | 'ABORTED' | 'RELEASED';
+type AttemptState = 'RESERVED' | 'PREPARED' | 'MAY_HAVE_APPLIED' | Outcome | 'ABORTED' | 'RELEASED';
 export interface Attempt extends Preparation {
   totalCount: number;
   state: AttemptState;
@@ -92,7 +92,7 @@ export interface Anchor {
   exceptionChainDigest: string;
 }
 
-export type ExceptionKind = 'SKIPPED' | 'UNCERTAIN' | 'RECONCILED_CONFIRMED' | 'RECONCILED_NO_EFFECT'
+type ExceptionKind = 'SKIPPED' | 'UNCERTAIN' | 'RECONCILED_CONFIRMED' | 'RECONCILED_NO_EFFECT'
   | 'PARTIAL' | 'FAILED';
 
 export interface ExceptionInput {
@@ -111,7 +111,7 @@ export type ItemException = Signed<Omit<ExceptionInput, 'targetDigest'> & {
   targetRef: string;
 }>;
 
-export interface CoverageTarget {
+interface CoverageTarget {
   effectId: string;
   targetDigest: string;
 }

@@ -1,11 +1,13 @@
 import { createHash } from 'node:crypto';
+import { request as httpsRequest } from 'node:https';
+import { Readable } from 'node:stream';
 import { assertSafeJsonValue, evaluateExpr, getJsonPointer, parseSafeJson } from '../adapters/json-safety.ts';
-import type { MultipartPartSpec, ReadStepSpec, SecretExtractSpec } from '../adapters/schema.ts';
+import type { MultipartPartSpec, SecretExtractSpec } from '../adapters/schema.ts';
 import { bounds, redactSecretsOnly, responseBytes, type Limits } from '../connectors/types.ts';
 import { commit } from '../connectors/git.ts';
 import type { PinnedGitArchiveBlob } from './archive.ts';
-import { applyAuthRecipe } from './auth-recipes.ts';
-import { admitHttpRequest, type HttpAdmission, type ResolvedConnection } from './envelope.ts';
+import { applyAuthRecipe, exchangeOAuth2ClientCredentials } from './auth-recipes.ts';
+import { admitHttpRequest, type AuthRecipe, type HttpAdmission, type ResolvedConnection } from './envelope.ts';
 import type { EphemeralSecretHandle, EphemeralSecretStore } from './secrets.ts';
 
 export type ArchiveFetchSpec = Extract<MultipartPartSpec, { archive: unknown }>['archive'];
@@ -14,7 +16,19 @@ export interface HttpExchangeRequest extends HttpAdmission {
   form?: Record<string, unknown>;
   multipart?: MultipartPartSpec[];
   responseMode?: 'json' | 'text' | 'tail';
-  paginate?: ReadStepSpec['paginate'];
+  paginate?: {
+    mode?: 'page' | 'cursor' | 'link';
+    maxPages: number;
+    pageParam: string;
+    perPageParam: string;
+    perPage: number;
+    nextHeader: string;
+    itemsPath?: string;
+    nextCursorPath?: string;
+    cursorParam?: string;
+    linkRel?: string;
+    stopWhen?: unknown;
+  };
   stripSecretFields?: boolean;
 }
 export interface HttpExchangeResult {
@@ -133,6 +147,145 @@ export async function readTail(response: Response, maxBytes: number, secrets: re
     truncated: totalSize > maxBytes || clean.length > maxBytes };
 }
 
+async function mtlsRequest(
+  url: URL,
+  init: {
+    method: string;
+    headers: Headers;
+    body?: string | Uint8Array;
+    cert: string;
+    key: string;
+    ca?: string;
+    signal: AbortSignal;
+  },
+): Promise<Response> {
+  if (url.protocol !== 'https:') throw Error('MTLS_REQUIRES_HTTPS');
+  if (!init.cert?.trim() || !init.key?.trim()) throw Error('MISSING_MTLS_CREDENTIALS');
+  const reqHeaders: Record<string, string> = {};
+  init.headers.forEach((v, k) => { reqHeaders[k] = v; });
+  const payload = init.body === undefined ? undefined
+    : typeof init.body === 'string' ? Buffer.from(init.body, 'utf8') : Buffer.from(init.body);
+  if (payload !== undefined) reqHeaders['content-length'] = String(payload.byteLength);
+  return await new Promise<Response>((resolve, reject) => {
+    const req = httpsRequest(url, {
+      method: init.method,
+      headers: reqHeaders,
+      cert: init.cert,
+      key: init.key,
+      ...(init.ca ? { ca: init.ca } : {}),
+      rejectUnauthorized: true,
+    }, res => {
+      const status = res.statusCode ?? 502;
+      const resHeaders = new Headers();
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) for (const item of v) resHeaders.append(k, item);
+        else resHeaders.set(k, v);
+      }
+      if (status >= 300 && status < 400) {
+        res.resume();
+        reject(Error('REDIRECT_DENIED'));
+        return;
+      }
+      const noBody = status < 200 || status === 204 || status === 205 || status === 304 || init.method === 'HEAD';
+      if (noBody) {
+        res.resume();
+        resolve(new Response(null, { status, statusText: res.statusMessage, headers: resHeaders }));
+        return;
+      }
+      resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, {
+        status, statusText: res.statusMessage, headers: resHeaders,
+      }));
+    });
+    const onAbort = () => { req.destroy(init.signal.reason instanceof Error ? init.signal.reason : Error('ABORTED')); };
+    if (init.signal.aborted) { onAbort(); return; }
+    init.signal.addEventListener('abort', onAbort, { once: true });
+    req.on('close', () => init.signal.removeEventListener('abort', onAbort));
+    req.on('error', reject);
+    if (payload !== undefined) req.write(payload);
+    req.end();
+  });
+}
+
+export async function prepareAuthHeaders(
+  connection: ResolvedConnection,
+  recipe: AuthRecipe | undefined,
+  values: Record<string, string> | undefined,
+  req: { method: string; pathWithQuery: string; host: string; bodySha256?: string; date?: string },
+  extraSecrets: string[],
+  timeoutMs: number,
+): Promise<Record<string, string>> {
+  if (!recipe) return {};
+  if (!values) throw Error('MISSING_AUTH_VALUES');
+  let effectiveValues = values;
+  if (recipe.kind === 'oauth2-client-credentials' && !values.accessToken) {
+    const accessToken = await exchangeOAuth2ClientCredentials(recipe, values, {
+      fetch: connection.fetch,
+      timeoutMs: Math.min(timeoutMs, 15_000),
+    });
+    extraSecrets.push(accessToken);
+    if (!connection.allSecrets.includes(accessToken)) connection.allSecrets.push(accessToken);
+    effectiveValues = { ...values, accessToken };
+  }
+  return applyAuthRecipe(recipe, effectiveValues, req);
+}
+
+export async function dispatchHttpWithConnection(
+  connection: ResolvedConnection,
+  recipe: AuthRecipe | undefined,
+  values: Record<string, string> | undefined,
+  url: URL,
+  init: { method: string; headers: Headers; body?: string | Uint8Array; timeoutMs: number },
+): Promise<Response> {
+  const signal = AbortSignal.timeout(init.timeoutMs);
+  if (recipe?.kind === 'mtls' && !connection.fetch) {
+    return await mtlsRequest(url, {
+      method: init.method,
+      headers: init.headers,
+      body: init.body,
+      cert: values?.cert ?? '',
+      key: values?.key ?? '',
+      ca: values?.ca,
+      signal,
+    });
+  }
+  const body: BodyInit | undefined = init.body === undefined ? undefined
+    : typeof init.body === 'string' ? init.body : Uint8Array.from(init.body);
+  return await (connection.fetch ?? fetch)(url.href, {
+    method: init.method,
+    body,
+    headers: init.headers,
+    redirect: 'error',
+    signal,
+  });
+}
+
+function parseLinkHeader(header: string | null | undefined, rel: string): string | undefined {
+  if (!header) return undefined;
+  const entries: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  for (let i = 0; i < header.length; i++) {
+    const ch = header[i];
+    if (ch === '"') inQuotes = !inQuotes;
+    if (ch === ',' && !inQuotes) {
+      entries.push(current.trim());
+      current = '';
+    } else {
+      current += ch;
+    }
+  }
+  if (current.trim()) entries.push(current.trim());
+  for (const entry of entries) {
+    const urlMatch = /^<([^>]+)>/.exec(entry);
+    if (!urlMatch) continue;
+    const relMatch = /;\s*rel\s*=\s*(?:"([^"]+)"|([^;\s,]+))/i.exec(entry);
+    const relValue = (relMatch?.[1] ?? relMatch?.[2] ?? '').split(/\s+/);
+    if (relValue.includes(rel)) return urlMatch[1];
+  }
+  return undefined;
+}
+
 async function page(connection: ResolvedConnection, req: HttpExchangeRequest, runtime: Runtime) {
   const { url, pathWithQuery, recipe, values } = httpAccess(connection, req);
   const { method, effect, secretOutput, responseMode = 'json' } = req;
@@ -141,15 +294,21 @@ async function page(connection: ResolvedConnection, req: HttpExchangeRequest, ru
   const headers = new Headers(req.headers);
   const body = await serialize(req, connection, runtime, headers);
   const bodySha256 = createHash('sha256').update(body ?? '').digest('hex');
-  const auth = recipe ? applyAuthRecipe(recipe, values!, { method, pathWithQuery, bodySha256 }) : {};
-  for (const [name, v] of Object.entries(auth)) headers.set(name, v);
-  const secrets = [...connection.allSecrets, ...Object.values(connection.secrets)];
+  const dynamicSecrets: string[] = [];
+  const auth = await prepareAuthHeaders(connection, recipe, values,
+    { method, pathWithQuery, host: url.host, bodySha256 }, dynamicSecrets, limits.timeoutMs);
+  for (const [name, v] of Object.entries(auth)) {
+    if (name.toLowerCase() === 'host') continue;
+    headers.set(name, v);
+  }
+  const secrets = [...connection.allSecrets, ...Object.values(connection.secrets), ...dynamicSecrets];
   if (recipe?.kind === 'basic') secrets.push(auth.Authorization, auth.Authorization.slice(6));
   const read = effect === 'read';
   await runtime.beforeSend?.();
   try {
-    const response = await (connection.fetch ?? fetch)(url.href,
-      { method, body, headers, redirect: 'error', signal: AbortSignal.timeout(limits.timeoutMs) });
+    const response = await dispatchHttpWithConnection(connection, recipe, values, url, {
+      method, body, headers, timeoutMs: limits.timeoutMs,
+    });
     const { status, ok } = response;
     const definitive = !read && status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status);
     if (!read && !ok && !definitive) {
@@ -163,7 +322,7 @@ async function page(connection: ResolvedConnection, req: HttpExchangeRequest, ru
         try { data = scrub(parseSafeJson(raw.toString()), secrets); }
         catch { data = redactSecretsOnly(raw.toString(), secrets); }
       }
-      return { result: { status, ok, definitive, data } };
+      return { result: { status, ok, definitive, data }, url };
     }
     let data: unknown, truncated = false;
     if (responseMode === 'tail') {
@@ -179,7 +338,7 @@ async function page(connection: ResolvedConnection, req: HttpExchangeRequest, ru
         operationId: runtime.consumerOperationId ?? req.operationId, targetId: runtime.targetId!,
         purpose: password ? 'ssh-auth' : 'http-auth', ttlSeconds },
       { username: credential(data, username), password: credential(data, password), token: credential(data, token) });
-      return { result: { status, ok, definitive: false, handle } };
+      return { result: { status, ok, definitive: false, handle }, url };
     }
     const clean = (name: string) => {
       const v = response.headers.get(name);
@@ -189,8 +348,16 @@ async function page(connection: ResolvedConnection, req: HttpExchangeRequest, ru
     };
     const result: HttpExchangeResult = { status, ok, definitive, truncated, etag: clean('etag'),
       sampleHeader: clean('x-sample-timestamp'), data: scrub(data, secrets, req.stripSecretFields !== false, runtime.proofIds) };
-    return { result, next: req.paginate && response.headers.get(req.paginate.nextHeader) };
-  } catch { throw Error(read ? 'READ_FAILED' : 'SEND_UNCERTAIN'); }
+    return {
+      result,
+      url,
+      next: req.paginate && response.headers.get(req.paginate.nextHeader),
+      link: req.paginate && response.headers.get('link'),
+    };
+  } catch (err) {
+    if (err instanceof Error && err.message === 'SEND_UNCERTAIN') throw err;
+    throw Error(read ? 'READ_FAILED' : 'SEND_UNCERTAIN');
+  }
 }
 
 export async function executeHttpExchange(connection: ResolvedConnection, req: HttpExchangeRequest,
@@ -199,22 +366,64 @@ export async function executeHttpExchange(connection: ResolvedConnection, req: H
   if (!p) return (await page(connection, req, runtime)).result;
   if (req.effect !== 'read' || req.method !== 'GET' || !Number.isInteger(p.maxPages) || p.maxPages < 1 || p.maxPages > 10)
     throw Error('INVALID_PAGINATION');
+  const mode = p.mode ?? 'page';
+  const extractItems = (data: unknown) => {
+    const items = p.itemsPath ? getJsonPointer(data, p.itemsPath) : data;
+    if (!Array.isArray(items)) throw Error('INVALID_PAGE');
+    return items;
+  };
   const rows: unknown[] = [];
+  const seenCursors = new Set<string>();
+  const seenQueries = new Set<string>();
+  let cursor: string | undefined;
+  let linkQuery: Record<string, string> | undefined;
+
   for (let i = 1; i <= p.maxPages; i++) {
-    const query = { ...req.query, [p.pageParam]: String(i), [p.perPageParam]: String(p.perPage) };
-    const { result, next }: { result: HttpExchangeResult; next?: string | null } = await page(connection, { ...req, query }, runtime);
+    let query: Record<string, string>;
+    if (mode === 'page') {
+      query = { ...req.query, [p.pageParam]: String(i), [p.perPageParam]: String(p.perPage) };
+    } else if (mode === 'cursor') {
+      query = { ...req.query, ...(cursor !== undefined ? { [p.cursorParam ?? 'cursor']: cursor } : {}) };
+    } else {
+      query = linkQuery ?? { ...req.query };
+    }
+
+    const { result, url, next, link } = await page(connection, { ...req, query }, runtime);
     if (!result.ok) return result;
-    if (!Array.isArray(result.data)) throw Error('INVALID_PAGE');
-    rows.push(...result.data);
-    if (next && next !== String(i + 1)) throw Error('PAGINATION_GAP');
-    if (!next || p.stopWhen && evaluateExpr(p.stopWhen, { observed: { rows, page: result.data } }))
-      return { ...result, data: rows };
+    const items = extractItems(result.data);
+    rows.push(...items);
+    const stop = p.stopWhen && evaluateExpr(p.stopWhen, { observed: { rows, page: items } });
+
+    if (mode === 'page') {
+      if (next && next !== String(i + 1)) throw Error('PAGINATION_GAP');
+      if (!next || stop) return { ...result, data: rows };
+    } else if (mode === 'cursor') {
+      if (!p.nextCursorPath) throw Error('INVALID_PAGINATION');
+      const nextVal = getJsonPointer(result.data, p.nextCursorPath);
+      const nextCursor = typeof nextVal === 'string' && nextVal.length > 0 ? nextVal
+        : Number.isSafeInteger(nextVal) ? String(nextVal) : undefined;
+      if (!nextCursor || stop) return { ...result, data: rows };
+      if (seenCursors.has(nextCursor)) throw Error('PAGINATION_GAP');
+      seenCursors.add(nextCursor);
+      cursor = nextCursor;
+    } else {
+      const nextHref = parseLinkHeader(link, p.linkRel ?? 'next');
+      if (!nextHref || stop) return { ...result, data: rows };
+      let nextUrl: URL;
+      try {
+        nextUrl = new URL(nextHref, url);
+      } catch {
+        throw Error('PAGINATION_GAP');
+      }
+      if (nextUrl.origin !== url.origin || nextUrl.pathname !== url.pathname || nextUrl.username || nextUrl.password) {
+        throw Error('PAGINATION_GAP');
+      }
+      const nextKey = nextUrl.search;
+      if (!nextKey || seenQueries.has(nextKey)) throw Error('PAGINATION_GAP');
+      seenQueries.add(nextKey);
+      linkQuery = Object.fromEntries(nextUrl.searchParams.entries());
+    }
     if (i === p.maxPages) return { ...result, data: rows, truncated: true };
   }
   throw Error('PAGINATION_GAP');
-}
-
-export class HttpExchangeCarrier {
-  constructor(private readonly connection: ResolvedConnection, private readonly runtime: Runtime = {}) {}
-  execute(req: HttpExchangeRequest) { return executeHttpExchange(this.connection, req, this.runtime); }
 }

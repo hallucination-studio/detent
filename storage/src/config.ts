@@ -1,8 +1,8 @@
 import { lstatSync, readFileSync } from 'node:fs';
 
 export type StorageRole = 'control' | 'clearinghouse' | 'kill_switch' | 'egress';
-export type StorageProfile = 'development' | 'production';
-export interface MysqlSslConfig {
+type StorageProfile = 'development' | 'production';
+interface MysqlSslConfig {
   minVersion: 'TLSv1.2';
   rejectUnauthorized: boolean;
   ca?: string;

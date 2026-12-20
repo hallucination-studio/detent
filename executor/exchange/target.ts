@@ -39,7 +39,7 @@ export function createAdapterTarget(options: AdapterTargetOptions): Target {
   assertSafeJsonValue(slots);
   const envelopes = Object.fromEntries([...options.connections].map(([binding, c]) => [binding, c.envelope]));
   const adapter = digest([m, source, slots, a.adapterDigest, envelopes]);
-  const seals = new Seals(options.stateDir, options.signingKey);
+  const seals = new Seals(options.stateDir, options.signingKey, { artifactStore: options.artifactStore });
   const runtime = { ...options, extraSecrets: [options.signingKey, ...options.extraSecrets ?? []] };
   const create = (input: Row, resource = slots) => new ExchangeSession(runtime, m, resource, input);
   let previous: { snapshot: string; session: ExchangeSession; rules: Row } | undefined;

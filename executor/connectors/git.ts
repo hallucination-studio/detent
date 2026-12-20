@@ -105,11 +105,11 @@ export function allowsPath(rules: string[], path: string) {
     return prefix.length > 0 && path.startsWith(prefix) && !path.slice(prefix.length).split('/').some(p => p.startsWith('.'));
   });
 }
-export const fileChanges = z.strictObject({
+const fileChanges = z.strictObject({
   files: z.record(z.string(), z.union([z.string().max(262144), z.null()])),
   deleteFiles: z.array(z.string()).max(128).optional(),
 });
-export function checkedFiles(input: z.infer<typeof fileChanges>, rules?: string[]) {
+function checkedFiles(input: z.infer<typeof fileChanges>, rules?: string[]) {
   const entries = Object.entries(input.files);
   const paths = [...Object.keys(input.files), ...input.deleteFiles ?? []].sort();
   if (!paths.length || paths.length > 128 || new Set(paths).size !== paths.length ||

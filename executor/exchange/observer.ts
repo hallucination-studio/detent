@@ -70,15 +70,20 @@ export class AdapterObserver {
         if (end >= 0) { truncated = true; data = data.slice(0, end); }
       } else if (Buffer.byteLength(JSON.stringify(data)) > limits.maxBytes) { truncated = true; data = undefined; }
       const time = Math.min(...times);
+      const maxStalenessSeconds = manifest.freshness?.maxStalenessSeconds;
       if (!Number.isFinite(time) || Math.abs(time) > 8.64e15)
-        return observation('adapter', source, 'ok', '采样时间未知', { data, truncated, coverage: '仅核实读取结果' });
+        return observation('adapter', source, 'ok', '采样时间未知', {
+          data, truncated, ...(maxStalenessSeconds !== undefined && { maxStalenessSeconds }),
+          coverage: '仅核实读取结果',
+        });
       const key = digest([source, resourceSlots, validated, audience]);
       const now = Date.now(), previous = this.last.get(key);
-      const maxAge = manifest.freshness?.maxStalenessSeconds ?? 120;
+      const maxAge = maxStalenessSeconds ?? 120;
       const stopped = previous && time <= previous.time && now - previous.seen >= maxAge * 1000;
       const sampleAgeSeconds = (now - time) / 1000;
       const stale = !!stopped || sampleAgeSeconds < -5 || sampleAgeSeconds > maxAge;
-      const details = { data, truncated, sampleTime: new Date(time).toISOString(), sampleAgeSeconds, stale };
+      const details = { data, truncated, sampleTime: new Date(time).toISOString(), sampleAgeSeconds,
+        maxStalenessSeconds: maxAge, stale };
       if (previous && time < previous.time)
         return observation('adapter', source, 'conflicting_evidence', '样本时间比上一次更早', details);
       if (!previous || time > previous.time) this.last.set(key, { time, seen: now });
@@ -88,7 +93,7 @@ export class AdapterObserver {
       const code = error instanceof Error ? error.message : '';
       if (['MISSING_CONNECTION', 'MISSING_READ_IDENTITY', 'MISSING_WRITE_IDENTITY'].includes(code))
         return observation('adapter', source, 'unconfigured', '尚未配置连接或凭据');
-      if (['UNAUTHORIZED', 'OPERATION_DENIED', 'QUERY_DENIED', 'COMMAND_DENIED'].includes(code))
+      if (['UNAUTHORIZED', 'OPERATION_DENIED', 'QUERY_DENIED', 'COMMAND_DENIED', 'ARG_DENIED', 'SUBCOMMAND_DENIED', 'ENV_DENIED'].includes(code))
         return observation('adapter', source, 'unauthorized', '来源或范围未获授权');
       if (code === 'READ_HTTP_404')
         return observation('adapter', source, 'unavailable', '目标资源不存在或仓库为空（HTTP 404）');
@@ -98,6 +103,8 @@ export class AdapterObserver {
         return observation('adapter', source, 'unavailable', '观测输入字段不符合适配器契约（' + code + '）');
       if (code === 'SSH_UNCERTAIN')
         return observation('adapter', source, 'unavailable', 'SSH 会话连接失败或超时（SSH_UNCERTAIN）');
+      if (['CLI_TIMEOUT', 'CLI_NOT_EXECUTABLE', 'CLI_FAILED', 'INVALID_CLI_JSON'].includes(code) || code.startsWith('CLI_EXIT_'))
+        return observation('adapter', source, 'unavailable', '命令执行失败或超时（' + code + '）');
       return observation('adapter', source, 'unavailable', '未能读取来源');
     }
   }

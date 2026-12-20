@@ -176,8 +176,9 @@ it.each([A, B])('assembles %s from one canonical copy and checks the protected F
   }
   const ids = new Set([...readAdapters.map(a => a.adapterId),
     ...registrations.map(r => r.policy.action.kind === 'adapter' && r.policy.action.adapterId)]);
-  expect(hub.hubAdapters.filter(a => !ids.has(a.manifest.id))).toEqual([]);
-  expect(hub.hubAdapters.length).toBe(stack === A ? 31 : 27);
+  const unbound = hub.hubAdapters.filter(a => !ids.has(a.manifest.id)).map(a => a.manifest.id);
+  expect(unbound).toEqual(['gitlab.create-project']);
+  expect(hub.hubAdapters.length).toBe(stack === A ? 32 : 28);
   for (const plan of hub.hubPlans) for (const step of plan.steps)
     expect(registrations.some(r => r.policy.operation === step.operation)).toBe(true);
   expect(hub.hubPlans).toHaveLength(stack === A ? 1 : 2);

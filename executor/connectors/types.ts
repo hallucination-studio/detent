@@ -15,6 +15,7 @@ export interface ObservationEnvelope {
   observedAt: string;
   sampleTime?: string;
   sampleAgeSeconds?: number;
+  maxStalenessSeconds?: number;
   stale?: boolean;
   coverage: string;
   truncated: boolean;
@@ -24,7 +25,7 @@ export interface ObservationEnvelope {
 }
 
 export const bounds = z.object({
-  timeoutMs: z.int().positive().max(30000).default(5000),
+  timeoutMs: z.int().positive().max(300000).default(30000),
   maxBytes: z.int().positive().max(262144).default(32768),
   maxRows: z.int().positive().max(1000).default(100),
   maxWindowSeconds: z.int().positive().max(86400).default(3600),

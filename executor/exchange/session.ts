@@ -1,15 +1,16 @@
 import { z } from 'zod';
 import { evaluateExpr, getJsonPointer, type EvalContext } from '../adapters/json-safety.ts';
 import { extractFields, renderCommandTemplate, runAdapterHook } from '../adapters/runner.ts';
-import { httpStepSpec, sshStepSpec, type OperationAdapterManifest, type PipelineStepSpec,
+import { cliStepSpec, httpStepSpec, sshStepSpec, type OperationAdapterManifest, type PipelineStepSpec,
   type ReadStepSpec } from '../adapters/schema.ts';
 import { bounds, type Limits, responseBytes } from '../connectors/types.ts';
 import { commit } from '../connectors/git.ts';
 import { digest } from '../seal.ts';
 import { buildPinnedGitArchiveFromRepo, buildPinnedGitArchiveFromZip } from './archive.ts';
-import { applyAuthRecipe } from './auth-recipes.ts';
+import { executePinnedCli, expandCliArgs } from './cli.ts';
 import type { ConnectionRegistry } from './envelope.ts';
-import { executeHttpExchange, httpAccess, scrub, type ArchiveFetchSpec, type HttpExchangeResult } from './http.ts';
+import { dispatchHttpWithConnection, executeHttpExchange, httpAccess, prepareAuthHeaders, scrub,
+  type ArchiveFetchSpec, type HttpExchangeResult } from './http.ts';
 import type { EphemeralSecretHandle, EphemeralSecretStore } from './secrets.ts';
 import { SshExchangeCarrier } from './ssh.ts';
 
@@ -83,7 +84,9 @@ export async function renderSteps(m: OperationAdapterManifest, source: string | 
   if (!m.render) return [];
   if (!('hook' in m.render)) return [m.render];
   const candidate = await runAdapterHook(source, m.render.hook, ctx);
-  const step = candidate.carrier === 'ssh' ? sshStepSpec.parse(candidate) : httpStepSpec.parse(candidate);
+  const step = candidate.carrier === 'ssh' ? sshStepSpec.parse(candidate)
+    : candidate.carrier === 'pinned-cli' ? cliStepSpec.parse(candidate)
+    : httpStepSpec.parse(candidate);
   if (step.binding && step.binding !== m.binding || step.operation && step.operation !== m.id)
     throw Error('OPERATION_DENIED');
   return [step];
@@ -137,11 +140,34 @@ export class ExchangeSession {
   private async readOne(step: ReadStepSpec, item?: string) {
     const params = this.params();
     if (step.params || item !== undefined) params.param = { ...strings(step.params, this.ctx), ...(item !== undefined && { item }) };
+    const proofIds = [this.ctx.meta?.effectId, this.ctx.meta?.requestDigest].filter((v): v is string => typeof v === 'string');
+    if (step.carrier === 'pinned-cli') {
+      const resourceSlots = this.mappedSlots(step.resourceOverride);
+      const args = expandCliArgs(step.args, resourceSlots, { ...this.ctx, state: params.param }, params);
+      const result = await executePinnedCli(this.connection(step.binding), {
+        operationId: step.operation,
+        effect: 'read',
+        resourceType: step.resourceType ?? this.manifest.resourceType,
+        resourceSlots,
+        templateParams: params,
+        args,
+        env: strings(step.env, this.ctx),
+        responseMode: step.responseMode,
+        stripSecretFields: step.stripSecretFields,
+        timeoutMs: this.limits.timeoutMs,
+      }, { extraSecrets: this.redactions, proofIds });
+      if (!result.ok) {
+        if (step.optional) return null;
+        throw Error('CLI_EXIT_' + result.exitCode);
+      }
+      this.truncated ||= result.truncated;
+      const data = result.data ?? (result.stdout || null);
+      return step.select ? extractFields(data, step.select) : data;
+    }
     const req = { operationId: step.operation, method: step.method, pathTemplate: step.path, effect: 'read' as const,
       resourceType: step.resourceType ?? this.manifest.resourceType, resourceSlots: this.mappedSlots(step.resourceOverride),
       templateParams: params, query: strings(step.query, this.ctx), headers: strings(step.headers, this.ctx),
       responseMode: step.responseMode, stripSecretFields: step.stripSecretFields, paginate: step.paginate };
-    const proofIds = [this.ctx.meta?.effectId, this.ctx.meta?.requestDigest].filter((v): v is string => typeof v === 'string');
     const result = await executeHttpExchange(this.connection(step.binding), req, { limits: this.limits, proofIds });
     this.etag = result.etag;
     if (!result.ok) {
@@ -198,9 +224,17 @@ export class ExchangeSession {
     const { url, pathWithQuery, recipe, values } = httpAccess(c, { operationId: operation, method: 'GET', effect: 'read',
       pathTemplate: path, query, resourceType: resourceType ?? this.manifest.resourceType, resourceSlots: this.mappedSlots(resourceOverride),
       templateParams: { input: { commitSha: oid } } });
-    const headers = recipe && applyAuthRecipe(recipe, values!, { method: 'GET', pathWithQuery });
-    const res = await (c.fetch ?? fetch)(url.href, { method: 'GET', redirect: 'error', headers,
-      signal: AbortSignal.timeout(this.limits.timeoutMs) });
+    const dynamicSecrets: string[] = [];
+    const auth = await prepareAuthHeaders(c, recipe, values, { method: 'GET', pathWithQuery, host: url.host },
+      dynamicSecrets, this.limits.timeoutMs);
+    const headers = new Headers();
+    for (const [name, v] of Object.entries(auth)) {
+      if (name.toLowerCase() === 'host') continue;
+      headers.set(name, v);
+    }
+    const res = await dispatchHttpWithConnection(c, recipe, values, url, {
+      method: 'GET', headers, timeoutMs: this.limits.timeoutMs,
+    });
     if (!res.ok) throw Error('ARCHIVE_READ_FAILED');
     return buildPinnedGitArchiveFromZip(await responseBytes(res, 64 << 20), oid, opts);
   }
@@ -218,18 +252,54 @@ export class ExchangeSession {
         const outputs = ctx.steps!;
         if (Object.hasOwn(outputs, step.id) || this.handles.has(step.id)) throw Error('DUPLICATE_STEP');
         if (step.carrier === 'ssh') {
-          const handle = this.handles.get(step.authFromStep);
-          if (!handle) throw Error('MISSING_SECRET');
+          const isStaticKey = c.envelope.carrier === 'ssh' && c.envelope.auth?.kind === 'static-key';
+          const handle = isStaticKey ? undefined : (step.authFromStep ? this.handles.get(step.authFromStep) : undefined);
+          if (!isStaticKey && !handle) throw Error('MISSING_SECRET');
           const spec = step.command;
           const command = typeof spec === 'string' ? spec : 'fromInput' in spec ? z.string().parse(this.input[spec.fromInput]) :
             renderCommandTemplate(spec.template, { ...this.input, ...this.resource,
               ...(spec.fromResource && { value: this.resource[spec.fromResource] }) });
+          const usernameVal = step.username !== undefined ? evaluateExpr(step.username, ctx) : undefined;
+          const username = typeof usernameVal === 'string' ? usernameVal : undefined;
           await check();
-          const ssh = await new SshExchangeCarrier(c, this.options.secrets).execute({ handle, command, targetId,
+          const ssh = await new SshExchangeCarrier(c, this.options.secrets).execute({ handle, username, command, targetId,
             operationId: step.operation, effect: write ? 'write' : 'read', resourceType: step.resourceType ?? m.resourceType, timeoutMs: limits.timeoutMs });
           result = { status: 200, ok: write || ssh.exitCode === 0, definitive: false, data: ssh };
           if (step.saveTask) save?.('ssh:' + targetId, { ...outputs, [step.id]: { exitCode: ssh.exitCode } });
           if (!result.ok) return result;
+          wrote ||= write;
+        } else if (step.carrier === 'pinned-cli') {
+          const params = this.params();
+          const args = expandCliArgs(step.args, this.resource, ctx, params);
+          const proofIds = [ctx.meta?.effectId, ctx.meta?.requestDigest].filter((v): v is string => typeof v === 'string');
+          await check();
+          const cli = await executePinnedCli(c, {
+            operationId: step.operation,
+            effect: write ? 'write' : 'read',
+            resourceType: step.resourceType ?? m.resourceType,
+            resourceSlots: this.resource,
+            templateParams: params,
+            args,
+            env: strings(step.env, ctx),
+            responseMode: step.responseMode,
+            timeoutMs: limits.timeoutMs,
+          }, { beforeSend: check, extraSecrets: this.redactions, proofIds });
+          result = {
+            status: cli.ok ? 200 : (cli.exitCode > 0 ? cli.exitCode : 500),
+            ok: cli.ok,
+            definitive: cli.definitive,
+            data: cli.data ?? { exitCode: cli.exitCode, stdout: cli.stdout, stderr: cli.stderr },
+            truncated: cli.truncated,
+          };
+          if (step.saveTask) {
+            const payload = asRow(cli.data);
+            const taskId = typeof payload.taskId === 'string' ? payload.taskId
+              : typeof payload.id === 'string' || Number.isSafeInteger(payload.id) ? String(payload.id)
+              : 'cli:' + targetId;
+            ctx.task = { taskId, id: taskId };
+            save?.(taskId, { ...outputs, [step.id]: { exitCode: cli.exitCode, data: cli.data ?? null } });
+          }
+          if (!result.ok) return wrote ? { ...result, definitive: false } : result;
           wrote ||= write;
         } else {
           const effect = step.effect ?? (['GET', 'HEAD'].includes(step.method) ? 'read' : 'write');

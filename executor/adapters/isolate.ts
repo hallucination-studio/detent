@@ -44,7 +44,7 @@ writeFileSync(1, stringify(output, (_key, value) => {
 export async function runIsolatedModule(moduleSource: string, exportName: string, input: unknown, options: {
   allowArray?: boolean; timeoutMs?: number; maxInputBytes?: number; maxOutputBytes?: number; maxModuleBytes?: number;
 } = {}): Promise<unknown> {
-  const { timeoutMs = 300, maxInputBytes = 262144, maxOutputBytes = 65536, maxModuleBytes = 65536 } = options;
+  const { timeoutMs = 300, maxInputBytes = 262144, maxOutputBytes = 2 * 1024 * 1024, maxModuleBytes = 65536 } = options;
   try {
     if (!/^[a-zA-Z_$][a-zA-Z0-9_$]{0,63}$/.test(exportName) || Buffer.byteLength(moduleSource) > maxModuleBytes ||
         ![timeoutMs, maxInputBytes, maxOutputBytes, maxModuleBytes].every(n => Number.isSafeInteger(n) && n > 0))
@@ -60,7 +60,7 @@ export async function runIsolatedModule(moduleSource: string, exportName: string
       const args = ['--permission', '--allow-fs-read=' + dir, '--disallow-code-generation-from-strings',
         '--max-old-space-size=64', main];
       const raw = await new Promise<string>((resolve, reject) => {
-        const child = execFile(process.execPath, args, { cwd: dir, env: {}, timeout: Math.min(500, timeoutMs),
+        const child = execFile(process.execPath, args, { cwd: dir, env: {}, timeout: Math.min(5000, timeoutMs),
           killSignal: 'SIGKILL', maxBuffer: maxOutputBytes }, (error, stdout) => error ? reject(error) : resolve(stdout));
         child.stdin!.on('error', reject);
         child.stdin!.end('[' + JSON.stringify(exportName) + ',' + data + ',' + !!options.allowArray + ']');

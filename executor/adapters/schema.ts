@@ -3,7 +3,7 @@ import { commit, isValidRepoPath, refName } from '../connectors/git.ts';
 import { classification } from '../connectors/types.ts';
 import { assertSafeJsonValue } from './json-safety.ts';
 
-export const fieldType = z.enum(['string', 'number', 'integer', 'boolean', 'git-commit', 'git-ref', 'repo-path',
+const fieldType = z.enum(['string', 'number', 'integer', 'boolean', 'git-commit', 'git-ref', 'repo-path',
   'identifier', 'object', 'string-array', 'file-map']);
 export const fieldSpec = z.union([fieldType, z.strictObject({
   type: fieldType, required: z.boolean().optional(),
@@ -63,20 +63,35 @@ const fields = z.record(z.string(), z.unknown());
 const responseMode = z.enum(['json', 'text', 'tail']).default('json');
 const when = z.unknown().optional();
 export const secretExtractSpec = z.strictObject({ path: pointer, fallbackPaths: fallback, prefix: z.string().max(32).optional() });
-export const readStepSpec = z.strictObject({
+const httpReadStepSpec = z.strictObject({
+  carrier: z.literal('http').optional(),
   id, binding: binding.optional(), resourceType: binding.optional(), stripSecretFields: z.boolean().optional(),
   operation, method: z.enum(['GET', 'HEAD']).default('GET'), path: pointer,
   params: fields.optional(), forEachInput: z.array(id).nonempty().optional(), select: z.record(id, pointer).optional(),
   query: fields.optional(), headers: fields.optional(), optional: z.boolean().optional(), responseMode,
   paginate: z.strictObject({
+    mode: z.enum(['page', 'cursor', 'link']).default('page'),
     maxPages: z.int().min(1).max(10).default(5), pageParam: z.string().default('page'),
     perPageParam: z.string().default('per_page'), perPage: z.int().min(1).max(100).default(100),
-    nextHeader: z.string().default('x-next-page'), stopWhen: z.unknown().optional(),
+    nextHeader: z.string().default('x-next-page'),
+    itemsPath: pointer.optional(),
+    nextCursorPath: pointer.optional(),
+    cursorParam: z.string().min(1).max(64).optional(),
+    linkRel: z.string().min(1).max(32).default('next'),
+    stopWhen: z.unknown().optional(),
   }).optional(), when, resourceOverride: z.record(z.string(), z.string()).optional(),
 });
+const cliReadStepSpec = z.strictObject({
+  carrier: z.literal('pinned-cli'),
+  id, binding: binding.optional(), resourceType: binding.optional(), stripSecretFields: z.boolean().optional(),
+  operation, args: z.array(z.unknown()).max(64).default([]), env: fields.optional(),
+  params: fields.optional(), forEachInput: z.array(id).nonempty().optional(), select: z.record(id, pointer).optional(),
+  optional: z.boolean().optional(), responseMode, when, resourceOverride: z.record(z.string(), z.string()).optional(),
+});
+const readStepSpec = z.union([httpReadStepSpec, cliReadStepSpec]);
 
 const short = z.string().min(1).max(64);
-export const multipartPartSpec = z.union([z.strictObject({ name: short, value: z.unknown() }), z.strictObject({
+const multipartPartSpec = z.union([z.strictObject({ name: short, value: z.unknown() }), z.strictObject({
   name: short, filename: z.string().min(1).max(128), contentType: z.string().min(1).max(128),
   archive: z.strictObject({
     resourceType: binding.optional(), query: fields.optional(),
@@ -106,23 +121,31 @@ export const httpStepSpec = z.strictObject({
 export const sshStepSpec = z.strictObject({
   resourceType: binding.optional(), saveTask: z.boolean().optional(),
   id: id.default('ssh'), carrier: z.literal('ssh'), binding: z.string().min(1), operation: z.string().min(1),
-  authFromStep: z.string().min(1), command: z.union([z.string().min(1).max(8192),
+  authFromStep: z.string().min(1).optional(), username: z.unknown().optional(),
+  command: z.union([z.string().min(1).max(8192),
     z.strictObject({ template: z.string().min(1).max(8192), fromResource: z.string().optional() }),
     z.strictObject({ fromInput: z.string().min(1) })]),
   forEachResource: z.string().optional(), when,
 });
-export const pipelineStepSpec = z.discriminatedUnion('carrier', [httpStepSpec, sshStepSpec]);
+export const cliStepSpec = z.strictObject({
+  resourceType: binding.optional(), saveTask: z.boolean().optional(),
+  id: id.default('cli'), carrier: z.literal('pinned-cli'), binding: z.string().min(1), operation: z.string().min(1),
+  args: z.array(z.unknown()).max(64).default([]),
+  env: fields.optional(),
+  forEachResource: z.string().optional(), when, responseMode,
+});
+const pipelineStepSpec = z.discriminatedUnion('carrier', [httpStepSpec, sshStepSpec, cliStepSpec]);
 export const hookRef = z.strictObject({ hook: z.string().regex(/^[a-zA-Z_$][a-zA-Z0-9_$]{0,63}$/) });
 const extract = z.record(z.string(), pointer).optional();
 const interpretation = {
   phasePath: pointer.optional(), extract, output: extract,
   map: z.record(z.string(), z.enum(['accepted', 'applied', 'rejected', 'unknown', 'stale', 'pending', 'failed'])).optional(),
 };
-export const interpretSpec = z.union([hookRef, z.strictObject({ ...interpretation, taskIdPath: pointer.optional() })]);
+const interpretSpec = z.union([hookRef, z.strictObject({ ...interpretation, taskIdPath: pointer.optional() })]);
 const reads = z.array(readStepSpec).max(12).optional();
-export const reconcileSpec = z.strictObject({ reads, hook: z.string().optional(), ...interpretation });
+const reconcileSpec = z.strictObject({ reads, hook: z.string().optional(), ...interpretation });
 export const adapterManifest = z.strictObject({
-  id: binding, version: z.literal(1), binding, carrier: z.enum(['http', 'ssh', 'pipeline']),
+  id: binding, version: z.literal(1), binding, carrier: z.enum(['http', 'ssh', 'pinned-cli', 'pipeline']),
   effect: z.enum(['read', 'write', 'probe']), resourceType: binding,
   module: z.string().regex(/^[a-zA-Z0-9._-]{1,64}\.mjs$/).optional(), description: z.string().max(512).optional(),
   level: classification.optional(), freshness: z.strictObject({ sampleTimePath: pointer.optional(),
@@ -133,7 +156,7 @@ export const adapterManifest = z.strictObject({
   impact: z.string().max(512).optional(), stop: z.string().max(256).optional(), reads,
   plan: z.union([hookRef, z.strictObject({ version: z.unknown().optional(), state: fields.optional(),
     delegateReady: z.unknown().optional(), units: z.unknown().optional(), check: z.unknown().optional() })]).optional(),
-  render: z.union([httpStepSpec, sshStepSpec, hookRef]).optional(),
+  render: z.union([httpStepSpec, sshStepSpec, cliStepSpec, hookRef]).optional(),
   pipeline: z.array(pipelineStepSpec).min(1).max(8).optional(),
   interpret: interpretSpec.optional(), reconcile: reconcileSpec.optional(), verify: z.union([hookRef, z.unknown()]).optional(),
   healthy: z.strictObject({ reads: z.array(readStepSpec).max(8).optional(), hook: z.string().optional(), extract,
@@ -149,10 +172,8 @@ export const adapterAction = z.strictObject({
 });
 
 export type OperationAdapterManifest = z.infer<typeof adapterManifest>;
-export type AdapterAction = z.infer<typeof adapterAction>;
 export type ReadStepSpec = z.infer<typeof readStepSpec>;
 export type HttpStepSpec = z.infer<typeof httpStepSpec>;
-export type SshStepSpec = z.infer<typeof sshStepSpec>;
 export type PipelineStepSpec = z.infer<typeof pipelineStepSpec>;
 export type MultipartPartSpec = z.infer<typeof multipartPartSpec>;
 export type InterpretSpec = z.infer<typeof interpretSpec>;

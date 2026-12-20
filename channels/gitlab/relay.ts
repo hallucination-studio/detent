@@ -8,7 +8,7 @@ import type { PreparedChange } from '../../executor/change.ts';
 import type { ExecutorService } from '../../executor/service.ts';
 import { redactOutbound, type Classification, type GitLabClient } from '../../gitlab/src/index.ts';
 import type { Partition } from '../colleague.ts';
-import type { PipelineEvent, PushEvent } from './inbox.ts';
+import type { PipelineEvent, PushEvent } from './events.ts';
 
 export interface RelayOptions {
   relay?: RelayStore;
@@ -17,6 +17,8 @@ export interface RelayOptions {
   checkLiveWatch?: (watch: CaseWatch) => Promise<{ terminal: boolean; summary: string; data?: unknown }>;
   onPipelineEvent?: (event: PipelineEvent) => Promise<string | void> | string | void;
   onPushEvent?: (event: PushEvent) => unknown;
+  onPromotionHalted?: (info: { projectId: number; sha: string; outcome: string; sourceBranch?: string; targetBranch?: string; detail?: string }) => Promise<void> | void;
+  onScheduledWakeup?: (info: { caseRecord: CaseRecord; wakeup: ClaimedWakeup }) => Promise<void> | void;
 }
 // Follow a confirmed Bot branch into the next pipeline, even if CI finishes before registration.
 export async function trackBranch(relay: RelayStore | undefined, executor: ExecutorService, c: PreparedChange,
@@ -40,7 +42,7 @@ export async function trackBranch(relay: RelayStore | undefined, executor: Execu
     speakerId: owner.speakerId, audience: owner.audience, internal: owner.internal,
     sessionId: 'session-' + randomUUID().replaceAll('-', ''), budget: { maxRepairCommits: 4 } });
   if (record.status === 'BLOCKED' || record.watches.some(w => w.kind === 'adapter' && w.adapterId === 'gitlab.pipeline' &&
-      w.targetId === targetId && w.projectId === projectId)) return;
+      w.targetId === targetId && Number(w.projectId) === projectId)) return;
   const now = Date.now();
   await relay.registerWatch(record.caseId, { watchId: digest([c.effectId, targetId]), projectId, kind: 'adapter', adapterId: 'gitlab.pipeline', binding: 'gitlab',
     targetId, createdAt: new Date(now).toISOString(), timeoutAt: new Date(now + 3600000).toISOString(),
@@ -60,6 +62,22 @@ function failureFingerprint(pipeline: PipelineEvent, cause: unknown) {
     : 'no-trace:' + pipeline.object_attributes.sha;
   return digest([pipeline.project.id, pipeline.object_attributes.ref, normalized]);
 }
+function normalizePipelineEvent(data: unknown, fallbackProjectId?: number | string): PipelineEvent | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const raw = data as Record<string, unknown>;
+  if (raw.object_kind === 'pipeline' && raw.project && raw.object_attributes) {
+    return raw as PipelineEvent;
+  }
+  const id = Number(raw.id);
+  const sha = typeof raw.sha === 'string' ? raw.sha : undefined;
+  const ref = typeof raw.ref === 'string' ? raw.ref : undefined;
+  const status = typeof raw.status === 'string' ? raw.status : undefined;
+  const projectId = Number(fallbackProjectId ?? raw.project_id);
+  if (!Number.isSafeInteger(id) || id < 1 || !sha || !ref || !status || !Number.isSafeInteger(projectId) || projectId < 1) {
+    return undefined;
+  }
+  return { object_kind: 'pipeline', project: { id: projectId }, object_attributes: { id, sha, ref, status } };
+}
 export function relayEvents(options: RelayOptions & { client: GitLabClient; permissionDomain: string; secret: string },
   allowed: (project: number) => boolean, resume: Resume) {
   const { relay, client, checkLiveWatch } = options;
@@ -67,14 +85,38 @@ export function relayEvents(options: RelayOptions & { client: GitLabClient; perm
 
   async function admit(wake: ClaimedWakeup) {
     const c = await relay!.getCase(wake.caseId);
-    if (!c || c.permissionDomain !== options.permissionDomain || !allowed(Number(c.originProjectId))) throw Error('OUT_OF_SCOPE');
+    if (!c || c.permissionDomain !== options.permissionDomain || (c.originChannel !== 'schedule' && !allowed(Number(c.originProjectId)))) {
+      throw Error('OUT_OF_SCOPE');
+    }
     const { payload } = wake;
     const pipeline = payload.pipeline as PipelineEvent | undefined;
     if (pipeline && !allowed(pipeline.project.id)) throw Error('OUT_OF_SCOPE');
     if (c.originChannel === 'policy') {
       if (pipeline?.object_attributes.status === 'success' && payload.push)
         await options.onPushEvent?.(payload.push as PushEvent);
-      else console.warn('项目', c.originProjectId, '已停止自动晋级。流水线失败、取消或超时。');
+      else {
+        const push = payload.push as PushEvent | undefined;
+        const outcome = pipeline?.object_attributes.status === 'failed' ? 'red'
+          : pipeline?.object_attributes.status === 'canceled' ? 'canceled' : 'timeout';
+        const sha = pipeline?.object_attributes.sha ?? push?.after ?? c.originTopic.replace(/^push\//, '');
+        const detail = typeof payload.cause === 'string' ? payload.cause : undefined;
+        console.warn('项目', c.originProjectId, '已停止自动晋级。流水线失败、取消或超时。');
+        if (options.onPromotionHalted && /^[a-f0-9]{40,64}$/.test(sha)) {
+          await Promise.resolve(options.onPromotionHalted({
+            projectId: Number(c.originProjectId),
+            sha,
+            outcome,
+            sourceBranch: pipeline?.object_attributes.ref ?? push?.ref?.replace(/^refs\/heads\//, ''),
+            detail,
+          })).catch(err => console.warn('PROMOTION_REPORT_FAILED', err instanceof Error ? err.message : 'UNKNOWN'));
+        }
+      }
+      return;
+    }
+    if (c.originChannel === 'schedule') {
+      if (!options.onScheduledWakeup) throw Error('SCHEDULE_HANDLER_MISSING');
+      await relay!.markWakeupAdmitted(wake.wakeupId, worker, wake.generation);
+      await options.onScheduledWakeup({ caseRecord: c, wakeup: wake });
       return;
     }
     if (c.originChannel !== 'gitlab') throw Error('WRONG_CHANNEL');
@@ -163,7 +205,7 @@ export function relayEvents(options: RelayOptions & { client: GitLabClient; perm
       if (c.permissionDomain !== options.permissionDomain) continue;
       // A branch watch and an explicit ID/SHA watch for one run consume one repair turn together.
       const [w, ...others] = c.watches.filter(w => w.kind === 'adapter' && w.adapterId === 'gitlab.pipeline' &&
-        (!w.binding || w.binding === 'gitlab') && w.projectId === project &&
+        (!w.binding || w.binding === 'gitlab') && Number(w.projectId) === project &&
         w.metadata?.priorSha !== sha && (w.targetSha ? w.targetSha === sha : [String(id), ref, sha].includes(w.targetId)));
       if (!w) continue;
       const safe = !options.traceLevel || visible(options.traceLevel, classification.parse(c.audience)) ? cause : undefined;
@@ -174,14 +216,38 @@ export function relayEvents(options: RelayOptions & { client: GitLabClient; perm
 
   async function poll() {
     if (!relay) return;
+    if (typeof relay.expireOverdueWatches === 'function') {
+      await relay.expireOverdueWatches(0).catch(err =>
+        console.warn('WATCH_EXPIRE_FAILED', err instanceof Error ? err.message : 'UNKNOWN'));
+    }
+    if (typeof relay.enqueueOverdueWatchWakeups === 'function') {
+      await relay.enqueueOverdueWatchWakeups().catch(err =>
+        console.warn('OVERDUE_WATCH_ENQUEUE_FAILED', err instanceof Error ? err.message : 'UNKNOWN'));
+    }
     await drain();
     for (const c of await relay.watchingCases()) for (const w of c.watches) {
-      if (c.permissionDomain !== options.permissionDomain || w.projectId && w.binding === 'gitlab' && !allowed(Number(w.projectId))) continue;
+      if (c.permissionDomain !== options.permissionDomain || w.projectId && (!w.binding || w.binding === 'gitlab') && !allowed(Number(w.projectId))) continue;
       const due = Date.parse(w.timeoutAt) <= Date.now();
       const live = await checkLiveWatch?.(w).catch(() => undefined);
       if (!live?.terminal && !due) continue;
-      if (live?.terminal && w.kind === 'adapter' && w.adapterId === 'gitlab.pipeline' && live.data && !w.resourceKey) await pipeline(live.data as PipelineEvent);
-      else await match(c, w, live?.terminal ? live.summary : w.kind === 'timer' ? '约定的复查时间已到。' : '等待超时，结果仍未知。');
+      const normalized = live?.terminal && w.kind === 'adapter' && w.adapterId === 'gitlab.pipeline'
+        ? normalizePipelineEvent(live.data, w.projectId)
+        : undefined;
+      if (normalized) {
+        if (!w.resourceKey) {
+          await pipeline(normalized);
+        } else {
+          // Preserve failure trace extraction even when the watch originated from a hub read adapter (`resourceKey`).
+          const detail = await options.onPipelineEvent?.(normalized);
+          const cause = detail ? redactOutbound(detail.slice(-2000), [options.secret], true) : undefined;
+          const safe = !options.traceLevel || visible(options.traceLevel, classification.parse(c.audience)) ? cause : undefined;
+          const summary = 'GitLab 项目 ' + normalized.project.id + ' 流水线 ' + normalized.object_attributes.id +
+            ' 的状态为 ' + normalized.object_attributes.status + '。' + (safe ?? '');
+          await match(c, w, summary, normalized, safe);
+        }
+      } else {
+        await match(c, w, live?.terminal ? live.summary : w.kind === 'timer' ? '约定的复查时间已到。' : '等待超时，结果仍未知。');
+      }
     }
     await drain();
   }

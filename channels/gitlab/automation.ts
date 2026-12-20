@@ -7,8 +7,67 @@ import type { HubProjectSpec } from '../../executor/hub.ts';
 import type { CaseWatch, RelayStore } from '../../executor/relay/store.ts';
 import type { ExecutorService } from '../../executor/service.ts';
 import { digest } from '../../executor/seal.ts';
+import type { DeliveryOutbox } from '../../executor/relay/control-plane.ts';
+import type { GitLabClient } from '../../gitlab/src/index.ts';
 import type { Partition } from '../colleague.ts';
-import type { PipelineEvent, PushEvent } from './inbox.ts';
+import type { PipelineEvent, PushEvent } from './events.ts';
+
+const PROMOTION_FAILURE_REASONS: Record<string, string> = {
+  red: '流水线或必需作业未通过',
+  conflict: '存在冲突或无法唯一核实合并请求',
+  advanced: '合并时目标分支已前移，请复核合并结果',
+  stale: '分支或授权已变化',
+  unverified: '未能核实合并范围、门禁或策略委托',
+  unknown: '结果未知，请先查证，勿重发',
+  canceled: '流水线已取消，停止自动晋级',
+  timeout: '等待流水线超时，停止自动晋级',
+};
+
+function formatPromotionFailure(outcome: string): string {
+  return Object.hasOwn(PROMOTION_FAILURE_REASONS, outcome)
+    ? PROMOTION_FAILURE_REASONS[outcome]
+    : '执行未确认完成（' + outcome + '）';
+}
+
+export async function reportPromotionOutcome(
+  client: Pick<GitLabClient, 'createNote' | 'createCommitComment'>,
+  info: { projectId: number; sha: string; outcome: string; mrIid?: number; sourceBranch?: string; targetBranch?: string; detail?: string },
+  opts: { outbox?: DeliveryOutbox; baseUrl?: string; readToken?: string; send?: typeof fetch } = {},
+): Promise<void> {
+  const reason = formatPromotionFailure(info.outcome);
+  const label = info.sourceBranch && info.targetBranch ? `${info.sourceBranch} → ${info.targetBranch}` : '自动晋级';
+  const body = `**${label} 已停止自动晋级**\n\n原因：${reason}（提交 \`${info.sha.slice(0, 12)}\`）${info.detail ? '\n\n' + info.detail : ''}`;
+  let mrIid = info.mrIid;
+  if (!mrIid && opts.baseUrl && opts.readToken && info.sourceBranch && info.targetBranch) {
+    try {
+      const qs = `state=opened&source_branch=${encodeURIComponent(info.sourceBranch)}&target_branch=${encodeURIComponent(info.targetBranch)}`;
+      const res = await gitlabGet(opts.baseUrl, opts.readToken, `/${info.projectId}/merge_requests?${qs}`, opts.send);
+      const list = z.array(z.object({ iid: z.int().positive(), sha: z.string().optional() })).parse(await json(res));
+      const exact = list.filter(m => !m.sha || m.sha === info.sha);
+      if (exact.length === 1) mrIid = exact[0].iid;
+    } catch (err) {
+      console.warn('PROMOTION_MR_LOOKUP_FAILED', info.projectId, err instanceof Error ? err.message : 'UNKNOWN');
+    }
+  }
+  const dedupKey = digest(['promotion-report', info.projectId, info.sha, info.outcome, mrIid ?? 'commit']);
+  if (opts.outbox) {
+    const queued = await opts.outbox.enqueue({
+      dedupKey,
+      channel: 'gitlab',
+      destination: mrIid ? `project/${info.projectId}/mr/${mrIid}` : `project/${info.projectId}/commit/${info.sha}`,
+      kind: 'notice',
+      payload: { projectId: info.projectId, sha: info.sha, mrIid, body },
+    });
+    if (!queued.inserted) return;
+    // Also attempt immediate delivery in the caller path; background outbox worker retries if transient error occurs.
+    return;
+  }
+  if (mrIid) {
+    await client.createNote(info.projectId, { kind: 'mr', iid: mrIid }, body, false);
+  } else {
+    await client.createCommitComment(info.projectId, info.sha, body);
+  }
+}
 
 async function gitlabGet(baseUrl: string, readToken: string, path: string, send = fetch) {
   if (!isPermittedServiceOrigin(baseUrl) || !readToken.trim()) throw Error('INVALID_GITLAB_SOURCE');

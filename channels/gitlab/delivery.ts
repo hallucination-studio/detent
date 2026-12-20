@@ -1,7 +1,6 @@
-import { createHmac } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { assemble, internalNote, NotSent, parseShortCodeReply, signedReply, verifyReply,
   type GitLabClient, type Note, type Topic } from '../../gitlab/src/index.ts';
@@ -9,6 +8,7 @@ import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { visible } from '../../executor/connectors/types.ts';
 import type { ApprovalSourceVerifier, ApprovalLocation, Authority, PreparedChange, Result } from '../../executor/change.ts';
 import type { ExecutorService } from '../../executor/service.ts';
+import type { DeliveryOutbox, ReconcileQueue } from '../../executor/relay/control-plane.ts';
 import { digest } from '../../executor/seal.ts';
 import type { Partition } from '../colleague.ts';
 import { trackBranch, type RelayOptions } from './relay.ts';
@@ -16,15 +16,20 @@ import type { RelayStore } from '../../executor/relay/store.ts';
 import { decide, reconcile } from '../executor.ts';
 
 export const restrictedProgress = '另有仅限授权成员可见的进展未在此展开。';
+export type SettledCardResult = Result | { execution: 'rejected'; delivery: 'blocked' };
+
 interface Settings {
   relay?: RelayStore;
+  outbox?: DeliveryOutbox;
+  reconcileQueue?: ReconcileQueue;
   autoReconcileDelaysMs?: readonly number[];
   autoResolveDiscussions?: boolean;
-  onCardSettled?: (change: PreparedChange, result: Result) => Promise<void> | void;
+  onCardSettled?: (change: PreparedChange, result: SettledCardResult, meta?: { sourceNoteId?: number }) => Promise<void> | void;
   currentProjects?: RelayOptions['currentProjects'];
   allowedProjectIds?: (projectId: number) => boolean;
   client: GitLabClient; projectId: number; botId: number; signingKey: string; permissionDomain: string;
 }
+
 function refs(c: PreparedChange, key: string) {
   const ref = (kind: string, data: unknown) => createHmac('sha256', key).update(kind + '\n' + digest(data)).digest('hex');
   return { conversationRef: ref('delivery', c.owner), turnRef: ref('card', c) };
@@ -106,8 +111,9 @@ export function gitlabApprovalVerifier(settings: Settings): ApprovalSourceVerifi
 export function deliveries(s: Settings & { receiptDir: string; cardKey: string }, executor: ExecutorService) {
   const { client, cardKey, signingKey } = s;
   const delays = s.autoReconcileDelaysMs ?? [2000, 3000, 5000, 5000, 8000, 8000, 10000, 10000, 15000, 15000];
-  const activeReconciles = new Map<string, Promise<void>>();
-  const controllers = new Map<string, AbortController>();
+  const workerId = 'delivery-' + randomUUID();
+  const scheduled = new Set<string>();
+  const sourceNoteIds = new Map<string, number>();
   let stopped = false;
   const pendingResult = (r: Result) => r.execution === 'unknown' || r.execution === 'partial';
   type Progress = { approvedCount: number; requiredCount: number };
@@ -117,6 +123,61 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
       v: 1, ...refs(c, signingKey), phase: result && !issuedAt ? 'sealed' : 'running', time: issuedAt ?? new Date().toISOString(),
       status: issuedAt && result ? 'deploying' : result?.delivery ?? (registered ? 'waiting_approval' : 'working'),
     }, signingKey);
+
+  function rememberSourceNoteId(c: PreparedChange, noteId?: number) {
+    if (noteId === undefined || !Number.isSafeInteger(noteId) || noteId <= 0) return;
+    sourceNoteIds.set(c.id, noteId);
+    const path = join(s.receiptDir, refs(c, signingKey).turnRef + '.source');
+    if (!existsSync(path)) {
+      try { writeFileSync(path, String(noteId), { flag: 'wx', mode: 0o600, flush: true }); }
+      catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
+      }
+    }
+  }
+
+  async function resolveSourceNoteId(c: PreparedChange): Promise<number | undefined> {
+    const cached = sourceNoteIds.get(c.id);
+    if (cached) return cached;
+    const path = join(s.receiptDir, refs(c, signingKey).turnRef + '.source');
+    if (existsSync(path)) {
+      const parsed = Number(readFileSync(path, 'utf8').trim());
+      if (Number.isSafeInteger(parsed) && parsed > 0) {
+        sourceNoteIds.set(c.id, parsed);
+        return parsed;
+      }
+    }
+    if (!c.owner.internal) return undefined;
+    // Replica-safe recovery: scan the origin topic/discussion for the latest internal note authored by the case speaker.
+    try {
+      const origin = parent(c, s);
+      const speakerId = Number(c.owner.speakerId);
+      const discussionId = c.owner.threadScope.startsWith('discussion/') ? c.owner.threadScope.slice('discussion/'.length) : undefined;
+      const notes = discussionId
+        ? (await client.getDiscussion(Number(c.owner.projectId), origin, discussionId)).notes
+        : await client.listNotes(Number(c.owner.projectId), origin, 1);
+      const matched = notes.filter(n => !n.system && n.author.id === speakerId && internalNote(n) === true)
+        .sort((a, b) => b.id - a.id)[0];
+      if (matched) {
+        sourceNoteIds.set(c.id, matched.id);
+        return matched.id;
+      }
+    } catch (err) {
+      console.warn('SOURCE_NOTE_LOOKUP_FAILED', c.id, err instanceof Error ? err.message : 'UNKNOWN');
+    }
+    return undefined;
+  }
+
+  async function makeCheck(c: PreparedChange): Promise<() => Promise<void>> {
+    const thread = await executor.thread(c.id);
+    const { projectId, topic, internal } = await checkLocation(c, s, thread.approvalLocation);
+    return async () => {
+      const audience = await client.resolveWriteAudience(projectId, topic, { internal, discussionId: thread.id });
+      if (!audience.verified || (restricted(c) ? !visible(c.level!, audience.level) : audience.level !== c.owner.audience)) {
+        throw Error('AUDIENCE_CHANGED');
+      }
+    };
+  }
 
   async function update(c: PreparedChange, check: () => Promise<void>, result?: Result, progress?: Progress, asyncRunning = false) {
     const { root, id, approvalLocation } = await executor.thread(c.id);
@@ -140,9 +201,34 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     await client.updateNote(projectId, topic, root, parts, internal, id);
   }
 
-  async function preview(id: string, owner: Partition, check: () => Promise<void>, notifyOrigin = true) {
+  async function notifySettled(c: PreparedChange, latest: SettledCardResult, knownSourceNoteId?: number) {
+    if (!['confirmed', 'failed', 'stale', 'unknown', 'partial', 'rejected'].includes(latest.execution)) return;
+    const sourceNoteId = knownSourceNoteId ?? await resolveSourceNoteId(c);
+    await Promise.resolve().then(() => s.onCardSettled?.(c, latest, { sourceNoteId })).catch(err =>
+      console.warn('CARD_SETTLED_CALLBACK_FAILED', c.id, err instanceof Error ? err.message : 'UNKNOWN'));
+  }
+
+  async function settle(c: PreparedChange, latest: Result, check: () => Promise<void>, knownSourceNoteId?: number) {
+    const thread = await executor.thread(c.id);
+    const { projectId, topic } = await checkLocation(c, s, thread.approvalLocation);
+    const sourceNoteId = knownSourceNoteId ?? await resolveSourceNoteId(c);
+    await update(c, check, latest);
+    if (latest.execution === 'confirmed') {
+      await trackBranch(s.relay, executor, c, sourceNoteId, s.currentProjects);
+      if (s.autoResolveDiscussions && latest.delivery === 'done') {
+        await check();
+        await checkLocation(c, s, thread.approvalLocation);
+        await client.resolveDiscussion(projectId, topic, thread.id, true).catch(err =>
+          console.warn('DISCUSSION_RESOLVE_FAILED', thread.id, err instanceof Error ? err.message : 'UNKNOWN'));
+      }
+    }
+    await notifySettled(c, latest, sourceNoteId);
+  }
+
+  async function preview(id: string, owner: Partition, check: () => Promise<void>, notifyOrigin = true, sourceNoteId?: number) {
     const c = await executor.change(id);
     if (digest(owner) !== digest(c.owner)) throw Error('OWNER_CHANGED');
+    rememberSourceNoteId(c, sourceNoteId);
     const origin = parent(c, s);
     const path = join(s.receiptDir, refs(c, signingKey).turnRef);
     let location = await executor.bound(id) ? (await executor.thread(id)).approvalLocation : undefined;
@@ -195,12 +281,22 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     if ((await executor.thread(id)).id !== thread.id) throw Error('WRONG_THREAD');
     const status = await executor.status(id);
     const pending = status.execution === 'waiting' && !await executor.voted(id);
-    await update(c, check, pending ? undefined : status, undefined, activeReconciles.has(id));
+    await update(c, check, pending ? undefined : status, undefined, scheduled.has(id));
     if (location) {
       if (notifyOrigin && !existsSync(path + '.notice')) {
         await check();
         writeFileSync(path + '.notice', '', { flag: 'wx', mode: 0o600, flush: true });
-        await client.createNote(Number(owner.projectId), origin, restrictedProgress, owner.internal);
+        if (s.outbox) {
+          await s.outbox.enqueue({
+            dedupKey: 'restricted-notice:' + refs(c, signingKey).turnRef,
+            channel: 'gitlab',
+            destination: `project/${owner.projectId}/${owner.topic}`,
+            kind: 'notice',
+            payload: { projectId: Number(owner.projectId), topic: origin, internal: owner.internal, body: restrictedProgress },
+          });
+        } else {
+          await client.createNote(Number(owner.projectId), origin, restrictedProgress, owner.internal);
+        }
       }
       return 'restricted';
     }
@@ -224,7 +320,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
       if (speaker === s.botId || !await client.humanMember(projectId, speaker)) throw Error('NOT_HUMAN');
       const alreadyVoted = await executor.voted(id);
       if (!existsSync(rejectedPath)) writeFileSync(rejectedPath, JSON.stringify({ speaker, noteId, alreadyVoted, at: new Date().toISOString() }), { flag: 'wx', mode: 0o600, flush: true });
-      controllers.get(id)?.abort();
+      scheduled.delete(id);
       if (alreadyVoted) {
         const latest = await executor.status(id);
         await update(c, check, latest, undefined, false);
@@ -232,9 +328,10 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
       }
       await check();
       await client.replyDiscussion(projectId, topic, thread.id,
-        signedReply('已记录人工拒绝 `'+ c.id + '`（未授权发送，不会执行）。', {
+        signedReply('已记录人工拒绝 `' + c.id + '`（未授权发送，不会执行）。', {
           v: 1, ...refs(c, s.signingKey), phase: 'sealed', status: 'blocked', time: new Date().toISOString(),
         }, s.signingKey), internal);
+      await notifySettled(c, { execution: 'rejected', delivery: 'blocked' });
       return;
     }
     const approve = action === 'approve';
@@ -242,63 +339,86 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     if (approve && await executor.voted(id)) {
       const result = await executor.recordedStatus(id, raw);
       // A concurrent delivery may still be between recording the vote and settling.
-      if (result.execution !== 'unknown') await update(c, check, result, undefined, activeReconciles.has(id));
+      if (result.execution !== 'unknown') await update(c, check, result, undefined, scheduled.has(id));
       return;
     }
     if (!approve && !await executor.voted(id)) throw Error('NO_DECISION');
     const vote = approve && await executor.authorizeVote(id, raw);
     if (vote && !vote.ready) return update(c, check, undefined, vote);
     const result = vote ? await decide(executor, id, raw, waiting => update(c, check, waiting), vote.grantId)
-      : await reconcile(executor, id);
-    async function settle(latest: Result) {
-      await update(c, check, latest);
-      if (latest.execution === 'confirmed') {
-        await trackBranch(s.relay, executor, c, undefined, s.currentProjects);
-        if (s.autoResolveDiscussions && latest.delivery === 'done') {
-          await check();
-          await checkLocation(c, s, thread.approvalLocation);
-          await client.resolveDiscussion(projectId, topic, thread.id, true).catch(() => undefined);
-        }
-      }
-      if (latest.execution === 'confirmed' || latest.execution === 'failed' || latest.execution === 'stale')
-        await Promise.resolve().then(() => s.onCardSettled?.(c, latest)).catch(() => undefined);
-    }
-
+      : await reconcile(executor, id, { readOnly: true });
     const expires = Date.parse(c.expiresAt);
-    if (stopped || !pendingResult(result) || !delays.length || !(expires > Date.now())) {
-      controllers.get(id)?.abort();
-      return settle(result);
+    if (stopped || !pendingResult(result) || !s.reconcileQueue || !delays.length || !(expires > Date.now())) {
+      scheduled.delete(id);
+      return settle(c, result, check);
     }
     await update(c, check, result, undefined, true);
-    if (stopped || activeReconciles.has(id)) return;
-    const controller = new AbortController();
-    const { signal } = controller;
-    controllers.set(id, controller);
-    async function follow() {
-      let last = result;
-      for (const ms of delays) {
-        if (expires <= Date.now()) break;
-        await delay(Math.min(ms, expires - Date.now()), undefined, { signal }).catch(() => undefined);
-        if (signal.aborted) return;
-        if (expires <= Date.now()) break;
-        const latest = await reconcile(executor, id).catch(() => undefined);
-        if (signal.aborted) return;
-        if (!latest) continue;
-        if (!pendingResult(latest)) return settle(latest);
-        last = latest;
-      }
-      await update(c, check, last, undefined, false);
-    }
-    const task = follow().catch(() => console.error('RECONCILE_UNCONFIRMED')).finally(() => {
-      controllers.delete(id);
-      activeReconciles.delete(id);
+    if (stopped || scheduled.has(id)) return;
+    scheduled.add(id);
+    await s.reconcileQueue.enqueue({
+      effectId: c.effectId,
+      changeId: c.id,
+      mode: c.steps?.length ? 'auto' : 'lookup',
+      expiresAt: c.expiresAt,
+      nextAttemptAt: new Date(Math.min(expires, Date.now() + delays[0])).toISOString(),
     });
-    activeReconciles.set(id, task);
   }
+
+  async function drainReconciles(): Promise<number> {
+    if (!s.reconcileQueue || stopped) return 0;
+    if (typeof s.reconcileQueue.expireOverdue === 'function') {
+      await s.reconcileQueue.expireOverdue().catch(e =>
+        console.warn('RECONCILE_EXPIRE_FAILED', e instanceof Error ? e.message : 'UNKNOWN'));
+    }
+    let processed = 0;
+    for (;;) {
+      if (stopped) break;
+      const job = await s.reconcileQueue.claimNext(workerId, 30_000);
+      if (!job) break;
+      processed++;
+      try {
+        const c = await executor.change(job.changeId);
+        const expires = Date.parse(job.expiresAt);
+        if (expires <= Date.now()) {
+          const last = await executor.status(job.changeId);
+          scheduled.delete(c.id);
+          const check = await makeCheck(c);
+          await update(c, check, last, undefined, false);
+          await s.reconcileQueue.settle(job.jobId, workerId, last.execution, 'EXPIRED');
+          await notifySettled(c, last);
+          continue;
+        }
+        const latest = await reconcile(executor, job.changeId, { readOnly: job.mode === 'lookup' && !c.steps?.length });
+        if (!pendingResult(latest)) {
+          scheduled.delete(c.id);
+          const check = await makeCheck(c);
+          await settle(c, latest, check);
+          await s.reconcileQueue.settle(job.jobId, workerId, latest.execution, 'SETTLED');
+          continue;
+        }
+        const nextDelay = delays[job.attempts];
+        if (nextDelay === undefined || Date.now() + 100 >= expires) {
+          scheduled.delete(c.id);
+          const check = await makeCheck(c);
+          await update(c, check, latest, undefined, false);
+          await s.reconcileQueue.settle(job.jobId, workerId, latest.execution, 'EXPIRED');
+          await notifySettled(c, latest);
+          continue;
+        }
+        await s.reconcileQueue.reschedule(job.jobId, workerId, Math.min(nextDelay, expires - Date.now()), latest.execution);
+      } catch (err) {
+        console.warn('RECONCILE_JOB_FAILED', job.jobId, err instanceof Error ? err.message : 'UNKNOWN');
+        const fallback = delays[Math.min(Math.max(0, job.attempts - 1), delays.length - 1)] ?? 5000;
+        await s.reconcileQueue.reschedule(job.jobId, workerId, fallback, 'error').catch(e =>
+          console.warn('RECONCILE_RESCHEDULE_FAILED', job.jobId, e instanceof Error ? e.message : 'UNKNOWN'));
+      }
+    }
+    return processed;
+  }
+
   async function close() {
     stopped = true;
-    for (const controller of controllers.values()) controller.abort();
-    await Promise.all(activeReconciles.values());
+    scheduled.clear();
   }
-  return { preview, reply, close };
+  return { preview, reply, drainReconciles, close };
 }

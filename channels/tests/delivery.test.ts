@@ -8,6 +8,7 @@ import { Executor, Seals, type Dispatch } from '../../executor/index.ts';
 import { digest } from '../../executor/seal.ts';
 import { proposals } from '../../executor/proposals.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
+import type { DeliveryOutbox, ReconcileJobRecord, ReconcileQueue } from '../../executor/relay/control-plane.ts';
 import { trialLedger } from '../../executor/tests/delivery-fixture.ts';
 import { policy } from '../../executor/tests/hub-fixture.ts';
 import { using } from '../../executor/tests/fixture.ts';
@@ -222,8 +223,83 @@ it('binds the bot card to one discussion and accepts only a fresh, unedited, eli
   await expect(cli(brain, {}, { secrets: [], cardKey: settings.cardKey })('同意 ' + id)).rejects.toThrow();
 });
 
+function fakeReconcileQueue() {
+  type MutableJob = { -readonly [K in keyof ReconcileJobRecord]: ReconcileJobRecord[K] } & { dueAtMs: number };
+  const jobs = new Map<string, MutableJob>();
+  const queue = {
+    async enqueue(input: { effectId: string; changeId: string; mode: ReconcileJobRecord['mode']; expiresAt: string; nextAttemptAt?: string }) {
+      const existing = [...jobs.values()].find(j => j.effectId === input.effectId);
+      if (existing) return { inserted: false, job: existing };
+      const dueAtMs = input.nextAttemptAt ? Date.parse(input.nextAttemptAt) : Date.now();
+      const job: MutableJob = {
+        jobId: 'job-' + crypto.randomUUID(),
+        effectId: input.effectId,
+        changeId: input.changeId,
+        mode: input.mode,
+        state: 'PENDING',
+        attempts: 0,
+        nextAttemptAt: input.nextAttemptAt ?? new Date(dueAtMs).toISOString(),
+        expiresAt: input.expiresAt,
+        leaseOwner: null,
+        leaseUntil: null,
+        lastOutcome: null,
+        dueAtMs,
+      };
+      jobs.set(job.jobId, job);
+      return { inserted: true, job };
+    },
+    async claimNext(owner: string) {
+      const now = Date.now();
+      const job = [...jobs.values()].find(j => j.state === 'PENDING' && j.dueAtMs <= now);
+      if (!job) return undefined;
+      job.attempts++;
+      job.leaseOwner = owner;
+      return { ...job };
+    },
+    async settle(jobId: string, _owner: string, outcome: string, state: 'SETTLED' | 'EXPIRED' = 'SETTLED') {
+      const job = jobs.get(jobId);
+      if (job) { job.state = state; job.lastOutcome = outcome; }
+    },
+    async reschedule(jobId: string, _owner: string, delayMs: number, outcome: string) {
+      const job = jobs.get(jobId);
+      if (job) { job.dueAtMs = Date.now() + delayMs; job.lastOutcome = outcome; }
+    },
+    async expireOverdue() { return 0; },
+  } as unknown as ReconcileQueue;
+  return { queue, jobs };
+}
+
+function fakeOutbox() {
+  const rows = new Map<string, { outboxId: string; dedupKey: string; kind: string; payload: Record<string, unknown>; state: string }>();
+  const outbox = {
+    async enqueue(input: { dedupKey: string; kind: string; payload: Record<string, unknown> }) {
+      const existing = [...rows.values()].find(r => r.dedupKey === input.dedupKey);
+      if (existing) return { inserted: false, record: existing };
+      const rec = { outboxId: 'ob-' + crypto.randomUUID(), dedupKey: input.dedupKey, kind: input.kind, payload: input.payload, state: 'PENDING' };
+      rows.set(rec.outboxId, rec);
+      return { inserted: true, record: rec };
+    },
+    async claimNext() {
+      const next = [...rows.values()].find(r => r.state === 'PENDING');
+      if (!next) return undefined;
+      next.state = 'CLAIMED';
+      return { ...next };
+    },
+    async markSent(outboxId: string) {
+      const row = rows.get(outboxId);
+      if (row) row.state = 'SENT';
+    },
+    async markRetry(outboxId: string) {
+      const row = rows.get(outboxId);
+      if (row) row.state = 'FAILED';
+    },
+  } as unknown as DeliveryOutbox;
+  return { outbox, rows };
+}
+
 async function asyncCard(delays: number[], options: {
   watching?: boolean; receipts?: { receiptDir: string; signingKey: string; noteId: number };
+  outbox?: DeliveryOutbox;
 } = {}) {
   const { settings: defaults, notes, thread } = setup();
   const { receipts } = options;
@@ -252,9 +328,10 @@ async function asyncCard(delays: number[], options: {
   const brain = { executor, ask } as unknown as Colleague;
   const resolve = vi.spyOn(settings.client, 'resolveDiscussion').mockResolvedValue(undefined);
   const onCardSettled = vi.fn();
+  const { queue: reconcileQueue } = fakeReconcileQueue();
   const relay = { ensureCase: async () => ({ watches: options.watching ? [{}] : [] }) } as unknown as RelayStore;
-  const handle = using(webhook({ ...settings, brain, relay, autoContinueOnSettle: true, autoResolveDiscussions: true,
-    autoReconcileDelaysMs: delays, onCardSettled }));
+  const handle = using(webhook({ ...settings, brain, relay, reconcileQueue, outbox: options.outbox,
+    autoContinueOnSettle: true, autoResolveDiscussions: true, autoReconcileDelaysMs: delays, onCardSettled }));
   if (receipts) {
     notes.push({ id: receipts.noteId, author: event.user, system: false, body: '继续核对' });
     expect(await handle({ ...event, object_kind: 'note', issue: { iid: 2 },
@@ -286,33 +363,40 @@ async function asyncCard(delays: number[], options: {
   expect(thread[0].body).toContain('正在后台自动跟进');
   expect((await tools.status(id)).data).not.toHaveProperty('approvalState');
   return { id, owner, executor, handle, notes, thread, meta, ask, onCardSettled, resolve, lookup, writes, reply, deliver,
-    finish() { ready = true; } };
+    reconcileQueue, finish() { ready = true; } };
 }
 
-it('reconciles an async receipt in place without another human reply, then resolves and continues once', async () => {
-  const f = await asyncCard([15, 15]);
+it('reconciles an async receipt via ReconcileQueue without another human reply, then resolves and continues once', async () => {
+  const f = await asyncCard([10, 10]);
   expect(await f.deliver(f.thread[1].id)).toBe(204);
   f.finish();
+  await new Promise(r => setTimeout(r, 20));
+  await f.handle.drainReconciles();
   await vi.waitFor(() => expect(f.notes).toHaveLength(2));
   expect(f.meta()).toMatchObject({ phase: 'sealed', status: 'done' });
   expect(f.thread).toHaveLength(2);
   expect(f.writes).toHaveLength(1);
   expect(f.resolve).toHaveBeenCalledExactlyOnceWith(1, { kind: 'issue', iid: 2 }, 'thread', true);
   expect(f.onCardSettled).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: f.id }),
-    expect.objectContaining({ execution: 'confirmed', delivery: 'done' }));
+    expect.objectContaining({ execution: 'confirmed', delivery: 'done' }), expect.any(Object));
   expect(f.ask.mock.calls[1][0]).toEqual(f.owner);
   expect(f.ask.mock.calls[1][1]).toContain(f.id + '（propose）已审批并确认执行完成（已生效 1/1）');
   expect(await f.reply('查证')).toBe(204);
   expect(f.ask).toHaveBeenCalledTimes(2);
 });
 
-it('seals unresolved work with manual guidance after the last check and honors an existing watch', async () => {
-  const f = await asyncCard([15, 15], { watching: true });
+it('seals unresolved work with manual guidance after the last ReconcileQueue check and honors an existing watch', async () => {
+  const f = await asyncCard([10, 10], { watching: true });
+  for (let i = 0; i < 4; i++) {
+    await new Promise(r => setTimeout(r, 20));
+    await f.handle.drainReconciles();
+  }
   await vi.waitFor(() => expect(f.meta()).toMatchObject({ phase: 'sealed', status: 'blocked' }));
   expect(f.thread[0].body).toContain('`查证 ' + f.id + '`');
   expect(f.lookup).toHaveBeenCalledTimes(3);
   expect(f.resolve).not.toHaveBeenCalled();
-  expect(f.onCardSettled).not.toHaveBeenCalled();
+  expect(f.onCardSettled).toHaveBeenCalledWith(expect.objectContaining({ id: f.id }),
+    expect.objectContaining({ execution: 'unknown', delivery: 'blocked' }), expect.any(Object));
   f.finish();
   expect(await f.reply('查证')).toBe(204);
   expect(f.meta()?.status).toBe('done');
@@ -320,7 +404,7 @@ it('seals unresolved work with manual guidance after the last check and honors a
   expect(f.writes).toHaveLength(1);
 });
 
-it('allows manual verification during deployment and cancels outstanding timers on close', async () => {
+it('allows manual verification during queued deployment and stops draining cleanly on close', async () => {
   const f = await asyncCard([60000]);
   f.finish();
   expect(await f.reply('查证')).toBe(204);
@@ -328,32 +412,38 @@ it('allows manual verification during deployment and cancels outstanding timers 
   expect(f.onCardSettled).toHaveBeenCalledOnce();
   const other = await asyncCard([60000]);
   await other.handle.close();
+  expect(await other.handle.drainReconciles()).toBe(0);
   expect(other.lookup).toHaveBeenCalledOnce();
   expect(other.onCardSettled).not.toHaveBeenCalled();
 });
 
 it('seals a partial receipt even when only the signed phase and status change', async () => {
-  const f = await asyncCard([50, 50]);
+  const f = await asyncCard([10, 10]);
   vi.spyOn(f.executor, 'status').mockResolvedValue({ execution: 'partial', delivery: 'blocked' });
   expect(await f.reply('查证')).toBe(204);
   expect(f.meta()).toMatchObject({ phase: 'running', status: 'deploying' });
   const body = f.thread[0].body.split('\n\n<!--')[0];
   expect(body).toContain('只有部分变更已确认');
+  for (let i = 0; i < 4; i++) {
+    await new Promise(r => setTimeout(r, 20));
+    await f.handle.drainReconciles();
+  }
   await vi.waitFor(() => expect(f.meta()).toMatchObject({ phase: 'sealed', status: 'blocked' }));
   expect(f.thread[0].body.split('\n\n<!--')[0]).toBe(body);
-  expect(f.lookup).toHaveBeenCalledTimes(4);
   expect(f.writes).toHaveLength(1);
-  expect(f.onCardSettled).not.toHaveBeenCalled();
+  expect(f.onCardSettled).toHaveBeenCalledWith(expect.objectContaining({ id: f.id }),
+    expect.objectContaining({ execution: 'partial', delivery: 'blocked' }), expect.any(Object));
 });
 
-it('limits settled turns to four for the same conversation across webhook restarts', async () => {
+it('continues beyond four settled cards via DeliveryOutbox without a local-file continuation cap', async () => {
   const { receiptDir, signingKey } = setup().settings;
+  const { outbox } = fakeOutbox();
   for (let i = 0; i < 5; i++) {
-    const f = await asyncCard([60000], { receipts: { receiptDir, signingKey, noteId: 100 + i } });
+    const f = await asyncCard([60000], { receipts: { receiptDir, signingKey, noteId: 100 + i }, outbox });
     f.finish();
     expect(await f.reply('查证')).toBe(204);
     expect(f.meta()?.status).toBe('done');
-    expect(f.ask).toHaveBeenCalledTimes(i < 4 ? 2 : 1);
+    expect(f.ask).toHaveBeenCalledTimes(2);
     await f.handle.close();
   }
 });

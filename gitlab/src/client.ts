@@ -16,7 +16,15 @@ export interface GitLabOptions {
 export interface Topic { kind: 'issue' | 'mr'; iid: number }
 interface Item { project_id?: number; author?: { id: number }; title?: string; description?: string }
 interface Issue extends Item { iid: number; confidential: boolean; labels: string[]; web_url: string }
-interface MergeRequest extends Item { iid: number; sha: string; state: string; target_branch: string }
+interface MergeRequest extends Item {
+  iid: number; sha: string; state: string; target_branch: string;
+  source_branch?: string; merge_commit_sha?: string | null;
+  author?: { id: number; username?: string; bot?: boolean };
+}
+export interface MergeRequestApprovals {
+  approved?: boolean;
+  approved_by?: { user: { id: number; username?: string; bot?: boolean } }[];
+}
 export interface Note {
   created_at?: string; updated_at?: string;
   id: number; body: string; author: { id: number }; system?: boolean; internal?: boolean; confidential?: boolean;
@@ -34,6 +42,14 @@ export function internalNote(note: Pick<Note, 'internal' | 'confidential' | 'sys
 interface Discussion { id: string; individual_note?: boolean; notes: Note[] }
 
 const positive = z.int().positive();
+const shaPattern = z.string().regex(/^[a-f0-9]{40,64}$/);
+const projectSlug = z.string().min(1).max(256)
+  .regex(/^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/)
+  .refine(value => !value.split('/').some(seg => seg === '.' || seg === '..'));
+function projectSegment(projectId: number | string): string {
+  if (typeof projectId === 'number') return String(positive.parse(projectId));
+  return encodeURIComponent(projectSlug.parse(projectId));
+}
 function topicPath({ kind, iid }: Topic) {
   const resource = z.enum(['issue', 'mr']).parse(kind) === 'issue' ? '/issues/' : '/merge_requests/';
   return resource + positive.parse(iid);
@@ -63,15 +79,21 @@ export class GitLabClient {
     this.#api = this.baseUrl + '/api/v4/projects/';
   }
 
-  async #request<T>(projectId: number, path: string, content?: Body | { resolved: boolean }, internal = false, method = 'POST',
-    issue?: { title: string; confidential?: boolean }): Promise<T> {
+  async #request<T>(projectId: number | string, path: string, content?: Body | { resolved: boolean } | { json: Record<string, unknown> },
+    internal = false, method = 'POST', issue?: { title: string; confidential?: boolean }): Promise<T> {
     const { readToken, collabToken, fetch: send = fetch } = this.#options;
     const token = content === undefined ? readToken : collabToken;
     if (!token?.trim()) throw new NotSent('MISSING_GITLAB_CREDENTIAL');
     let body: string | undefined;
     const resolving = typeof content === 'object' && 'resolved' in content;
+    const rawJson = typeof content === 'object' && 'json' in content;
     if (resolving) body = JSON.stringify({ resolved: z.boolean().parse(content.resolved) });
-    else if (content !== undefined) {
+    else if (rawJson) {
+      const secrets = [readToken, collabToken, ...this.#options.secrets ?? []];
+      const serialized = JSON.stringify(content.json);
+      if (secrets.some(s => s && serialized.includes(s))) throw new NotSent('UNSAFE_REPLY');
+      body = serialized;
+    } else if (content !== undefined) {
       try {
         const secrets = [readToken, collabToken, ...this.#options.secrets ?? []];
         const safe = assemble(content, secrets);
@@ -79,7 +101,7 @@ export class GitLabClient {
           confidential: issue.confidential } : { body: safe, ...(internal && { internal: true }) });
       } catch { throw new NotSent('UNSAFE_REPLY'); }
     }
-    const response = await send(this.#api + positive.parse(projectId) + path, {
+    const response = await send(this.#api + projectSegment(projectId) + path, {
       method: content === undefined ? 'GET' : method,
       redirect: 'error', signal: AbortSignal.timeout(10_000),
       headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
@@ -101,8 +123,31 @@ export class GitLabClient {
   getIssue(projectId: number, iid: number) {
     return this.#request<Issue>(projectId, topicPath({ kind: 'issue', iid }));
   }
+  async updateIssueLabels(projectId: number, iid: number, labels: readonly string[]): Promise<Issue> {
+    const safeLabels = labels.map(label => {
+      if (typeof label !== 'string' || !label.trim() || /[\r\n\0,]/.test(label)) throw new NotSent('INVALID_LABEL');
+      return label.trim();
+    });
+    return this.#request<Issue>(projectId, topicPath({ kind: 'issue', iid }), { json: { labels: safeLabels.join(',') } }, false, 'PUT');
+  }
   getMergeRequest(projectId: number, iid: number) {
     return this.#request<MergeRequest>(projectId, topicPath({ kind: 'mr', iid }));
+  }
+  getMergeRequestApprovals(projectId: number | string, iid: number): Promise<MergeRequestApprovals> {
+    return this.#request<MergeRequestApprovals>(projectId, topicPath({ kind: 'mr', iid }) + '/approvals');
+  }
+  async listMergedMergeRequestsForCommit(projectId: number | string, sha: string): Promise<MergeRequest[]> {
+    const commitSha = shaPattern.parse(sha);
+    const mrs = await this.#request<MergeRequest[]>(projectId, '/repository/commits/' + commitSha + '/merge_requests');
+    return mrs.filter(mr => mr.state === 'merged');
+  }
+  async createCommitComment(projectId: number, sha: string, note: Body): Promise<{ note: string }> {
+    const commitSha = shaPattern.parse(sha);
+    const secrets = [this.#options.readToken, this.#options.collabToken, ...this.#options.secrets ?? []];
+    let safe: string;
+    try { safe = assemble(note, secrets); }
+    catch { throw new NotSent('UNSAFE_REPLY'); }
+    return this.#request<{ note: string }>(projectId, '/repository/commits/' + commitSha + '/comments', { json: { note: safe } }, false, 'POST');
   }
   getNote(projectId: number, topic: Topic, id: number) {
     return this.#request<Note>(projectId, topicPath(topic) + '/notes/' + positive.parse(id));

@@ -154,9 +154,10 @@ const issued = new WeakSet<object>();
 export type OutboundPart = Readonly<{
   kind: 'prose' | 'cell' | 'trusted-layout' | 'audit-digest' | 'audit-signature' | 'protocol';
   value: string;
+  provenance?: 'trusted-control' | 'verified-field' | 'model-prose';
 }>;
-function part(kind: OutboundPart['kind'], value: string): OutboundPart {
-  const result = Object.freeze({ kind, value });
+function part(kind: OutboundPart['kind'], value: string, provenance?: OutboundPart['provenance']): OutboundPart {
+  const result = Object.freeze({ kind, value, ...(provenance ? { provenance } : {}) });
   issued.add(result);
   return result;
 }
@@ -204,9 +205,16 @@ export const outbound = {
     return [part('trusted-layout', '\n\n<details>\n<summary>核对摘要与签名</summary>\n\n```text\n'),
       ...outbound.audit(digest, signature, key), part('trusted-layout', '\n```\n\n</details>')];
   },
-  prose: (raw: string, roots: readonly string[] = [], options?: ProseOptions) => part('prose', markdown(raw, roots, options)),
-  cell: (raw: string) => part('cell', proseLine(plain(markdown(raw, []).replace(/[\r\n|`]/g, ' '))).slice(0, 128)),
-  layout: (value: string) => part('trusted-layout', z.enum(['\n', '\n\n', ' | ', '\n---\n']).parse(value)),
+  prose: (raw: string, roots: readonly string[] = [], options?: ProseOptions) => part('prose', markdown(raw, roots, options), 'model-prose'),
+  verifiedField: (raw: string, allowTechnicalIdentifiers = true) => {
+    const cleaned = raw.replace(/[\r\n\u0000-\u001f\u007f]/g, ' ').trim();
+    const safe = allowTechnicalIdentifiers && /^[a-zA-Z0-9._:/@-]{1,128}$/.test(cleaned)
+      ? cleaned
+      : proseLine(plain(cleaned)).slice(0, 128);
+    return part('cell', safe, 'verified-field');
+  },
+  cell: (raw: string) => part('cell', proseLine(plain(markdown(raw, []).replace(/[\r\n|`]/g, ' '))).slice(0, 128), 'model-prose'),
+  layout: (value: string) => part('trusted-layout', z.enum(['\n', '\n\n', ' | ', '\n---\n']).parse(value), 'trusted-control'),
   audit(digest: string, signature: string, key: string) {
     const expected = createHmac('sha256', key).update(hex.parse(digest)).digest('hex');
     if (key.length < 32 || !timingSafeEqual(Buffer.from(hex.parse(signature)), Buffer.from(expected))) throw Error('INVALID_SIGNATURE');

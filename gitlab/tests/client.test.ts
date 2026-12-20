@@ -120,3 +120,36 @@ it('uses the normalized base URL and collaboration token to resolve or reopen on
   }
   expect(send).toHaveBeenCalledTimes(2);
 });
+
+it('supports label updates, commit comments and MR approval lookups with outbound redaction', async () => {
+  const { client, send } = fixture();
+  const sha = 'a'.repeat(40);
+  send.mockResolvedValueOnce(Response.json({ iid: 7, labels: ['bot::done'] }))
+    .mockResolvedValueOnce(Response.json({ note: 'ok' }))
+    .mockResolvedValueOnce(Response.json([{ iid: 9, state: 'merged', author: { id: 1 } }]))
+    .mockResolvedValueOnce(Response.json({ approved: true, approved_by: [{ user: { id: 2, bot: false } }] }));
+  await client.updateIssueLabels(4, 7, ['env::prod', 'bot::done']);
+  await client.createCommitComment(4, sha, 'stopped read-secret post-secret');
+  const mrs = await client.listMergedMergeRequestsForCommit(4, sha);
+  const approvals = await client.getMergeRequestApprovals(4, 9);
+  expect(mrs[0].iid).toBe(9);
+  expect(approvals.approved_by?.[0].user.id).toBe(2);
+  expect(send.mock.calls.map(([url]) => url)).toEqual([
+    'https://git.example/api/v4/projects/4/issues/7',
+    `https://git.example/api/v4/projects/4/repository/commits/${sha}/comments`,
+    `https://git.example/api/v4/projects/4/repository/commits/${sha}/merge_requests`,
+    'https://git.example/api/v4/projects/4/merge_requests/9/approvals',
+  ]);
+  expect(JSON.parse(String(send.mock.calls[0][1]?.body))).toEqual({ labels: 'env::prod,bot::done' });
+  expect(send.mock.calls[0][1]?.method).toBe('PUT');
+  expect(JSON.parse(String(send.mock.calls[1][1]?.body))).toEqual({ note: 'stopped [redacted] [redacted]' });
+  expect(send.mock.calls[1][1]?.method).toBe('POST');
+  expect(send.mock.calls[2][1]?.headers).toMatchObject({ 'PRIVATE-TOKEN': options.readToken });
+  expect(send.mock.calls[3][1]?.headers).toMatchObject({ 'PRIVATE-TOKEN': options.readToken });
+  send.mockResolvedValueOnce(Response.json([{ iid: 11, state: 'merged', author: { id: 3 } }]));
+  const slugMrs = await client.listMergedMergeRequestsForCommit('group/hub', sha);
+  expect(slugMrs[0].iid).toBe(11);
+  expect(send.mock.calls[4][0]).toBe(`https://git.example/api/v4/projects/group%2Fhub/repository/commits/${sha}/merge_requests`);
+  await expect(client.updateIssueLabels(4, 7, ['bad,label'])).rejects.toThrow('INVALID_LABEL');
+  await expect(client.createCommitComment(4, 'not-a-sha', 'x')).rejects.toThrow();
+});

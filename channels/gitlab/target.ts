@@ -8,7 +8,7 @@ import { policy, type Policy } from '../../executor/connectors/registry.ts';
 import { evidence, permits, type Baseline, type Dispatch, type Evidence, type Target } from '../../executor/connectors/target.ts';
 
 interface Options {
-  baseUrl: string; projectId: number; readToken: string; writeToken: string; policy: Policy;
+  baseUrl: string; projectId: number | string; readToken: string; writeToken: string; policy: Policy;
   stateDir: string; signingKey: string; stop?: Pick<ShrinkOnlyKillSwitch, 'assertNotHeld'>; fetch?: typeof fetch;
 }
 
@@ -35,11 +35,16 @@ export function gitlabMergeRequestTarget(options: Options): Target {
   const p = policy.parse(options.policy);
   const { action, resourceScope } = p;
   const root = URL.parse(baseUrl);
+  const validProject = typeof projectId === 'number'
+    ? Number.isSafeInteger(projectId) && projectId > 0
+    : typeof projectId === 'string' && /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/.test(projectId) &&
+      !projectId.split('/').some(seg => seg === '.' || seg === '..');
   if (action.kind !== 'git' || !root || !isPermittedServiceOrigin(baseUrl) ||
-      !Number.isSafeInteger(projectId) || projectId <= 0 || !readToken?.trim() || !writeToken?.trim() ||
+      !validProject || !readToken?.trim() || !writeToken?.trim() ||
       readToken.trim() === writeToken.trim() || !stateDir || !signingKey || signingKey.length < 32 ||
       [readToken, writeToken].includes(signingKey)) throw Error('INVALID_GITLAB_TARGET');
-  const api = root.href.replace(/\/(?:api\/v4\/?)?$/, '') + '/api/v4/projects/' + projectId;
+  const encodedProject = encodeURIComponent(String(projectId));
+  const api = root.href.replace(/\/(?:api\/v4\/?)?$/, '') + '/api/v4/projects/' + encodedProject;
   const seals = new Seals(stateDir, signingKey);
   const scope = digest(resourceScope);
   const title = 'detent(' + p.operation + '): ' + p.target;
@@ -89,7 +94,7 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     return result.data;
   };
   const belongs = (mr: z.infer<typeof requests>[number]) => mr.target_branch === base &&
-    (mr.source_project_id === undefined || mr.source_project_id === projectId) &&
+    (mr.source_project_id === undefined || typeof projectId !== 'number' || mr.source_project_id === projectId) &&
     (/^detent\/[a-f0-9]{20}$/.test(mr.source_branch) || allowedBranchPrefixes?.some(p => mr.source_branch.startsWith(p)));
   async function find(effectId: string) {
     let fence = 0;

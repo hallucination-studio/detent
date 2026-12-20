@@ -10,7 +10,7 @@ import { Colleague, type Partition } from '../colleague.ts';
 import { createGitLabWebhookServer, webhook } from '../gitlab/index.ts';
 import { gitlabAuthority } from '../gitlab/delivery.ts';
 import { automation } from '../gitlab/automation.ts';
-import type { PipelineEvent, PushEvent } from '../gitlab/inbox.ts';
+import type { PipelineEvent, PushEvent } from '../gitlab/events.ts';
 
 const sha = 'a'.repeat(40);
 const room: Partition = { channel: 'gitlab', permissionDomain: 'ops', projectId: 2, topic: 'issue/3',

@@ -1,0 +1,62 @@
+id: cli.service-deploy
+version: 1
+binding: deploy-cli
+resourceType: service
+effect: write
+carrier: pinned-cli
+description: Onboard any CLI-driven deployment tool (kubectl, helm, ansible, terraform, or custom binary) with zero platform code changes.
+input:
+  releaseTag: { type: identifier }
+  dryRun: { type: boolean, default: false }
+output: { revision: string, status: string }
+reads:
+  - id: current
+    carrier: pinned-cli
+    operation: status
+    args:
+      - status
+      - --namespace
+      - "{resource.namespace}"
+      - --service
+      - "{resource.service}"
+      - --output
+      - json
+plan:
+  version: { $read: current/revision }
+  state:
+    releaseTag: { $input: releaseTag }
+    dryRun: { $input: dryRun }
+render:
+  id: apply
+  carrier: pinned-cli
+  binding: deploy-cli
+  operation: apply
+  args:
+    - apply
+    - --namespace
+    - "{resource.namespace}"
+    - --service
+    - "{resource.service}"
+    - --tag
+    - "{input.releaseTag}"
+    - --output
+    - json
+  responseMode: json
+reconcile:
+  reads:
+    - id: after
+      carrier: pinned-cli
+      operation: status
+      args:
+        - status
+        - --namespace
+        - "{resource.namespace}"
+        - --service
+        - "{resource.service}"
+        - --output
+        - json
+  output: { revision: /revision, status: /status }
+verify:
+  $all:
+    - $eq: [{ $observed: status }, ready]
+    - $eq: [{ $observed: revision }, { $state: releaseTag }]

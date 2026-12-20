@@ -9,9 +9,28 @@ async function main() {
   const verify = env.DETENT_AUTHORITY_MODE === 'cli' ? localAuthority : await channelAuthority();
   const local = localExecutionHost(verify);
   if (!local) throw Error('NO_TARGETS');
+  await local.refreshHubRevision();
+  const refreshMs = Number(env.DETENT_HUB_REFRESH_MS ?? 30_000);
+  let refreshing: Promise<unknown> | undefined;
+  const refreshTimer = refreshMs > 0 && env.DETENT_GIT_REPO && env.DETENT_GIT_REMOTE
+    ? setInterval(() => {
+      refreshing ??= local.refreshHubRevision().catch(err =>
+        console.warn('HUB_REFRESH_FAILED', err instanceof Error ? err.message : 'UNKNOWN')).finally(() => { refreshing = undefined; });
+    }, refreshMs).unref()
+    : undefined;
   const server = await createExecutorServer(local.executor, token, Number(env.DETENT_EXECUTOR_PORT ?? 3002),
-    env.HOST ?? '127.0.0.1').catch(async error => { await local.close(); throw error; });
-  const shutdown = async () => { server.close(); await local.close(); };
+    env.HOST ?? '127.0.0.1').catch(async error => {
+      clearInterval(refreshTimer);
+      await refreshing;
+      await local.close();
+      throw error;
+    });
+  const shutdown = async () => {
+    clearInterval(refreshTimer);
+    server.close();
+    await refreshing;
+    await local.close();
+  };
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
 }

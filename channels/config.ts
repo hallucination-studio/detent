@@ -41,7 +41,6 @@ export function gitlabSettings() {
 
 export function configuration(repo?: string): LabConfig {
   const env = process.env;
-  const contracts = env.DETENT_SKILL_CONTRACTS_FILE;
   const level = classification.parse(env.DETENT_SOURCE_LEVEL ?? 'confidential');
   const provider = env.DETENT_MODEL_PROVIDER ?? env.provider;
   return {
@@ -50,10 +49,6 @@ export function configuration(repo?: string): LabConfig {
     model: env.DETENT_MODEL_NAME || env.model || undefined,
     skillsDir: env.DETENT_SKILLS_DIR,
     memoryDir: env.DETENT_MEMORY_DIR || undefined,
-    skillContracts: contracts ? name => {
-      const cases = JSON.parse(readFileSync(contracts, 'utf8'));
-      return Object.hasOwn(cases, name) ? cases[name] : undefined;
-    } : undefined,
     sources: {
       git: repo ? { repo, level, ref: env.DETENT_GIT_REF || undefined,
         ...(env.DETENT_GIT_REMOTE && { remoteUrl: env.DETENT_GIT_REMOTE, readToken: env.GITLAB_READ_TOKEN }) } : undefined,

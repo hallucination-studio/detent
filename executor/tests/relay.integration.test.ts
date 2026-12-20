@@ -22,7 +22,10 @@ it('isolates cases by principal and audience and preserves the original session 
   const { store, other, c, caseId, db } = await setup(ctx);
   expect((await db.client.query(`SELECT TABLE_NAME AS name FROM information_schema.tables
     WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME <> 'detent_schema_migrations' AND ENGINE='InnoDB'`))
-    .map(r => r.name).sort()).toEqual(['cases', 'inbox_wakeups']);
+    .map(r => r.name).sort()).toEqual([
+      'cases', 'control_seals', 'delivery_outbox', 'inbox_wakeups',
+      'reconcile_jobs', 'schedule_fires', 'session_writer_leases', 'watches', 'webhook_inbox',
+    ]);
   expect(c).toMatchObject({ ...input, status: 'ACTIVE', watches: [], dueAt: null, budget: { repairCommits: 0,
     maxRepairCommits: 3, maxRepeatedFingerprint: 2, maxElapsedMs: 2700000, failureFingerprints: {} } });
   expect(await other.ensureCase({ ...input, sessionId: 'new' })).toEqual(c);

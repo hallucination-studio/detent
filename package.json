@@ -11,12 +11,17 @@
     "typecheck": "tsc --noEmit",
     "build": "tsc -p tsconfig.build.json && node -e \"const fs=require('node:fs'); fs.copyFileSync('colleague/cordis.patch.yml','dist/colleague/cordis.patch.yml'); fs.cpSync('colleague/skills','dist/colleague/skills',{recursive:true})\"",
     "test": "vitest run",
+    "test:unit": "vitest run --project unit",
+    "test:integration": "vitest run --project integration",
     "deadcode": "knip",
     "lint:guard": "node --import tsx scripts/lint-guard.ts",
-    "check": "npm run typecheck && npm run deadcode && npm run lint:guard && npm run build && npm test",
+    "check": "npm run typecheck && npm run deadcode && npm run lint:guard && npm run build && npm run test:unit",
+    "check:full": "npm run check && npm run test:integration",
     "colleague": "node --env-file-if-exists=.env --import tsx channels/cli/main.ts",
     "start:executor": "node --env-file-if-exists=.env --import tsx executor/main.ts",
-    "start:gitlab": "node --env-file-if-exists=.env --import tsx channels/gitlab/main.ts"
+    "start:gitlab": "node --env-file-if-exists=.env --import tsx channels/gitlab/main.ts",
+    "start:im": "node --env-file-if-exists=.env --import tsx channels/im/main.ts",
+    "start:runtime": "node --env-file-if-exists=.env --import tsx runtime/src/runtime/main.ts"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.2.1",

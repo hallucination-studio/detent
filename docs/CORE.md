@@ -15,13 +15,13 @@
 
 内核只保留五种原语。**Commit** 冻结候选与证据，记录一次性效果。**Authorize** 核对强身份、委托与止血条件。**Run** 让代码在受限环境运行。**Exchange** 按连接上限发请求并独立回读。**Wake** 按事件或时间唤醒原任务并重新验权。
 
-四类载体描述可用的物理通道。`http` 发送受约束请求，`ssh` 只消费指定来源的一次性凭据，`git` 处理固定提交和受控候选，`pinned-cli` 表示宿主锁定的程序与参数边界。当前适配器清单只开放 HTTP、SSH 和两者的 `pipeline` 组合。Git 另有原生入口，尚无可由 hub 注册的通用 CLI 执行入口。见[双栈预设](../examples/hub-presets/README.md)。
+四类载体描述可用的物理通道。`http` 发送受约束请求，`ssh` 支持 `ephemeral` 一次性凭据与 `static-key` 公钥模式，`git` 处理固定提交和受控候选，`pinned-cli` 通过宿主锁定的绝对路径二进制（无 Shell、`envSecrets`/`envInjections` 注入与脱敏）执行 `baseline → apply → verify`。适配器清单开放 `http`、`ssh`、`pinned-cli` 及三者的 `pipeline` 组合。见[双栈预设](../examples/hub-presets/README.md)与 [`adapters/pinned-cli/`](../examples/hub-presets/adapters/pinned-cli/README.md)。
 
 ## 三块，各守一个边界
 
 ```mermaid
 flowchart LR
-  H["人"] <--> C["channels · GitLab / CLI"]
+  H["人"] <--> C["channels · GitLab / IM Webhook / CLI"]
   subgraph Lab["executor/lab · 不可信的私人工作区"]
     D["colleague · 原版 DSH + Cordis"]
     W["Git 副本、Shell、PTC、子代理"]
@@ -47,18 +47,18 @@ flowchart LR
 
 - **[colleague/](COLLEAGUE.md)** 是原版 DSH 的 Profile 和 Cordis Bundle。负责认路、提出可证伪的假设、写代码、跑实验、解释结果。陌生任务可以长出新程序，无需给平台加一个意图分支。
 - **[executor/](EXECUTOR.md)** 在实验室外持有生产钥匙。它建立隔离环境，限制信息流，独立生成预览、验明授权、执行并查证。客户流程通过受保护的 hub 适配。账本只保存事实，止血服务独立运行。
-- **`channels/`** 识别人和受众。GitLab 在 Issue 或 MR 的原时间线和讨论串自然回复，长分析保留段落与代码。CLI 让人直接喊一声“老周，帮我看看”，也用于盲测。两者走同一权限边界。通道可以在预授权范围内回复，不能拿评论凭据改代码或执行生产动作。
+- **`channels/`** 识别人和受众。GitLab 在 Issue 或 MR 的原时间线和讨论串自然回复，长分析保留段落与代码；`channels/im/main.ts` 提供通用签名 HTTP Webhook IM 适配器（默认只读/提议模式，无独立 IM 审批核验器时配置 `DETENT_EXECUTOR_URL` 会以 `IM_APPROVAL_NOT_CONFIGURED` fail-closed）；`channels/webhooks/generic.ts` 提供 `POST /webhooks/:source`；`channels/scheduler.ts` 基于 `cron-parser` 与 `schedule_fires` 驱动 `hub` 定时任务；CLI 让人直接喊一声“老周，帮我看看”，也用于盲测。各通道走同一权限边界，不能拿评论凭据改代码或执行生产动作。
 
 ## 把工程交还给 DSH
 
-Step 1 入口为 `dsh --profile colleague`。保持上游源码不变，使用原生模型循环、压缩、子代理、技能发现和恢复。新增代码只补上现场事实、证据收口和可信边界。
+Step 1 入口为 `dsh --profile colleague`；Zone 2 独立进程入口为 `npm run start:runtime`（[runtime/src/runtime/main.ts](../runtime/src/runtime/main.ts)，stdio JSON-RPC，`assertZeroExternalSecrets` 环境白名单隔离）。保持上游源码不变，使用原生模型循环、压缩、子代理、技能发现和恢复。新增代码只补上现场事实、证据收口和可信边界。
 
 | 工程问题 | 原生能力与约束 |
 | --- | --- |
 | 历史太长，凭什么相信摘要？ | `compaction-basic` 管当前注意力。`session-query` 用 `traceSession` 找源会话，用 `readEvent` 取当时的原始证据。Session Projection 从事件重建任务视图。 |
 | 如何挑战自己的判断？ | `subagent-fork` 继承上下文深挖，`subagent-spawn` 从零父上下文独立检验。`agent/turn-stopping` 核对验收，缺证时用 `agent.steer()` 纠偏。 |
-| 从没见过这套系统怎么办？ | `tool-cordis` 的 `cordis_inspect`、`mcp-resources`、`skill-filesystem` 按需发现。`tool-fs`、`tool-fs-search`、`tool-bash`、`ptc-runtime` 和 `workflow-ptc` 支持当场编程与试验。 |
-| 谁记得还欠什么？ | `goal` 默认 `disarmed`，`schedule` 唤醒复查，权限重新核定。`0.2.3-alpha.4` 未提供独立的 `progress-updates` 包。进展由 `todo_write`、`action-cards`、工作流的 `phase/log` 与 SDK 的 `session.event/session.status` 承载。`repeat-tool-reminder` 提醒空转。 |
+| 从没见过这套系统怎么办？ | `mcp-resources`、`skill-filesystem` 按需发现。`tool-fs`、`tool-fs-search`、`tool-bash`、`ptc-runtime` 和 `workflow-ptc` 支持当场编程与试验（`tool-cordis` 在 `colleague/cordis.patch.yml` 中保持禁用）。 |
+| 谁记得还欠什么？ | `goal` 默认 `disarmed`，`schedule` 唤醒复查，权限重新核定。`0.3.0-rc.4`（`cordis@4.2.1`）未提供独立的 `progress-updates` 包，且 `action-cards` 在 `colleague/cordis.patch.yml` 中保持禁用。进展由 `todo_write`、工作流的 `phase/log` 与 SDK 的 `session.event/session.status` 承载。`repeat-tool-reminder` 提醒空转。 |
 | 一次工具调用意味着什么？ | `ToolExecutionToken` 关联本次调用，`tools/pre-execute` 和 `tools.guard()` 只能收紧。`ApprovalService` 的 `allowed-once` 只覆盖该次工具请求。生产授权由执行端独立核验。 |
 
 ## 一次改变共享现实的请求

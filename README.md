@@ -14,12 +14,14 @@ Detent 要做一位可靠的工程交付同事。问它“用跳板机帮我看�
 npm run colleague
 npm run colleague -- --repo /srv/read-only/project --speaker local --domain team --audience confidential '帮我复现一下边界输入被拒绝的原因'
 npm run start:gitlab
+npm run start:im
+npm run start:runtime
 ```
 
 - CLI 绑定本机 UID。`--speaker` 和 `--domain` 只分开上下文，不能提高 `DETENT_CLI_CEILING`。`--repo` 来自本机可信只读仓，默认取 HEAD。只交付已提交的快照，私有修改随会话清理。仓内不得含凭据或隐藏验收集。
-- GitLab 支持 `POST /webhook` 和 `POST /webhooks/gitlab`，使用 `X-Gitlab-Token` 验证。探活使用 `GET /healthz`。每个进程以一个 hub、一个权限域和一套只读源为边界，接收 hub、受保护清单中的业务与配置仓以及 `GITLAB_ADDITIONAL_PROJECT_IDS` 的事件。额外接收事件不会授予写入权限。读账号和评论账号分开。配置独立的 `GITLAB_REPLY_KEY`（至少 32 个随机字符），在目标实例确认内部 Note 和 Discussion 回复可见性后才启用 `GITLAB_INTERNAL_NOTES_VERIFIED`。外部入口通过受信 TLS 反向代理接入。
+- GitLab 支持 `POST /webhook` 和 `POST /webhooks/gitlab`，使用 `X-Gitlab-Token` 验证；通用 Webhook 入口支持 `POST /webhooks/:source`（HMAC-SHA256 或 Bearer，经 `DETENT_WEBHOOK_SOURCES` / `DETENT_WEBHOOK_SOURCES_FILE` 配置，落入 `MysqlWebhookInbox` 并唤醒匹配等待项）。探活使用 `GET /healthz`。`npm run start:im` 启动通用签名 HTTP Webhook IM 通道（`channels/im/main.ts`，当前默认只读/提议模式——无独立 IM 审批核验器时配置 `DETENT_EXECUTOR_URL` 会以 `IM_APPROVAL_NOT_CONFIGURED` fail-closed）。每个进程以一个 hub、一个权限域和一套只读源为边界，接收 hub、受保护清单中的业务与配置仓以及 `GITLAB_ADDITIONAL_PROJECT_IDS` 的事件。额外接收事件不会授予写入权限。读账号和评论账号分开。配置独立的 `GITLAB_REPLY_KEY`（至少 32 个随机字符），在目标实例确认内部 Note 和 Discussion 回复可见性后才启用 `GITLAB_INTERNAL_NOTES_VERIFIED`。外部入口通过受信 TLS 反向代理接入。
 - 同一发言人、权限域、项目、主题、讨论串、密级和内部属性在当前进程复用同一工位，最长 15 分钟。进程重启或到期后新建工位。一个来源事件是一轮，超过两秒可在同一条回复显示进展，结束后定格。普通对话不建看板，不改标签，不关闭讨论。
-- `DETENT_REPLY_DIR` 存放独占创建凭据和 `inbox/` 下待处理的事件标识。使用支持原子硬链接的持久卷，按权限域单写。Webhook 默认等待 `GITLAB_WEBHOOK_ACK_MS=5000` 毫秒（可设 0–9000），快速完成返回 204 或 409，超时前已落盘的长任务返回 202 并继续处理。重启扫描未完事件，正常退出等待处理结束。投递不明时先查签名标记，未找到就停止。轮换密钥前排空旧事件。当前不支持跨 Pod 接管。
+- 控制面启用 `control` MySQL 角色后，Webhook 收件箱（`MysqlWebhookInbox`）、出站投递与跨范围卡片续跑（`DeliveryOutbox`）、异步对账（`ReconcileQueue`）、会话写者租约（`SessionWriterLeaseStore`，单调推进 `cases.session_writer_epoch`）、执行封存（`MysqlSealStore` + 可选 `DETENT_ARTIFACT_DIR` 对象卸载）与定时调度去重（`ScheduleFireStore` / `cron-parser`）全部经数据库持久化协作。本地 `channels/gitlab/inbox.ts` 已移除。`DETENT_REPLY_DIR` 存放独占回复创建凭据。Webhook 入队 `MysqlWebhookInbox` 后立即返回 `202` 并由后台轮询消费（不再同步等待内联 `204`/`409` 结果；`GITLAB_WEBHOOK_ACK_MS` 仅保留参数校验）。轮换密钥前排空旧事件。
 - 仅给允许发送到模型服务、也允许在目标协作空间展示的源配置观测权限。`DETENT_SOURCE_LEVEL` 默认 `confidential`。不得把不能约束将来受众扩大的项目用于敏感输出。
 
 ### 运行边界
@@ -30,11 +32,11 @@ npm run start:gitlab
 
 默认关掉工位就清理。要跨重启保留经历、经验和已验证的手艺，把 `DETENT_MEMORY_DIR` 设为宿主账号独占的 `0700` 目录，使用无符号链接的绝对路径，放在仓库和共享可读路径之外。按通道、权限域、项目、发言人、受众和内部属性分区。同一分区的不同讨论可以检索历史，定时任务另按主题和讨论串分开。每次重建工作区、临时目录和配置。按历史中最高密级管理备份和清理。
 
-经验只提示本次先查什么。预装技能自动只读挂载。`DETENT_SKILLS_DIR` 仅放面向所有分区的核准技能，不得与记忆目录重叠。晋级分区技能时，宿主用 `DETENT_SKILL_CONTRACTS_FILE` 提供独立正反样本。新工位挂载前复测，契约缺失或漂移就撤下。详见[学习与恢复规则](docs/COLLEAGUE.md#learning--让经验能被推翻)。恢复目标仍须重新验权、观测和取得本次变更所需的授权。
+经验只提示本次先查什么。预装技能与受保护 `hub` 仓 `skills/<name>/`（含安全嵌套的 `templates/`、`references/`、`scripts/`）由 `registerHubSkillProvider` / `stageHubSkills` 统一只读挂载。`DETENT_SKILLS_DIR` 仅放面向所有分区的核准技能，不得与记忆目录重叠。详见[学习与恢复规则](docs/COLLEAGUE.md#learning--让经验能被推翻)。恢复目标仍须重新验权、观测和取得本次变更所需的授权。
 
 ### 隔离与观测
 
-macOS 默认使用 `/usr/bin/sandbox-exec`。Linux 单机先用 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.3.0-rc.4 .` 准备本机镜像和 Rootless Docker，保持 `--network=none` 并经两个固定目的地的 Unix 套接字转接回环端口。旧版 2-Zone `worker-pool` 已在 Phase 0.1 fail-closed 停用（Phase 1 将以 3-Zone + `dsh-ssh` 替代）；部署过该模式的实例请立即轮换 `DETENT_WORKER_SECRET` 并销毁存量 Worker。DSH 内层文件策略在隔离启动时允许自由实验，外层边界约束 Shell、PTC 和子代理。不要在宿主裸跑该隔离补丁。生产启动失败即停止。
+macOS 默认使用 `/usr/bin/sandbox-exec`。Linux 单机先用 `docker build -f docker/dsh-lab.Dockerfile -t detent-dsh:0.3.0-rc.4 .` 准备本机镜像和 Rootless Docker（支持在 hub `projects/<id>.yaml` 中通过 `labImage` 按项目指定自定义工具链 OCI 镜像），保持 `--network=none` 并经两个固定目的地的 Unix 套接字转接回环端口。4 个旧占位驱动已删除，仅保留 `linux-rootless` 与 `macos-seatbelt`；独立 Zone 2 运行时由 `npm run start:runtime`（[runtime/src/runtime/main.ts](runtime/src/runtime/main.ts)）以 stdio JSON-RPC 提供。DSH 内层文件策略在隔离启动时允许自由实验，外层边界约束 Shell、PTC 和子代理。不要在宿主裸跑该隔离补丁。生产启动失败即停止。
 
 JumpServer v4 通过 `DETENT_CONNECTIONS_FILE` / `DETENT_CONNECTIONS` 登记的 L1 连接直连原生接口，巡检按登记选择 KoKo 或只读作业。目标侧须保证巡检账号与命令物理只读，拒绝列表优先。
 
@@ -46,23 +48,9 @@ GitLab 和登记的观测源优先使用 HTTPS。明文 HTTP 只允许回环地�
 
 宿主可通过 `LabConfig.sources.repos` 按别名设置 `repo`、`level` 和可选的 `ref`、`remoteUrl`、`readToken`。工位只挂载当前受众可见的快照，路径为工作区下的同名只读目录。默认仓库放在 `hub`，已配置同名别名时以别名为准。`context.json` 的 `revisions` 记录各提交。`observe_git_read` 可传 `repo`，省略时读取默认仓或唯一可见的别名仓。Bash 子进程不继承观测和模型代理的令牌与地址。
 
-`DETENT_GIT_REPO` 指向可信仓库，`DETENT_GIT_REF` 指向受保护分支，默认 HEAD。配置 `DETENT_GIT_REMOTE` 时请改用专用可写镜像目录，HTTPS 抓取使用 `GITLAB_READ_TOKEN`。每轮固定一次提交，版本变化就重建工位。仅加载已提交的普通文件，单文件上限 64 KiB。请保护合入权限，审核读取地址、凭据用途、受众与 Skill 内容。能合入清单的人可以决定指定只读令牌发往哪个地址。
+`DETENT_GIT_REPO` 指向可信仓库，`DETENT_GIT_REF` 指向受保护分支，默认 HEAD。配置 `DETENT_GIT_REMOTE` 时请改用专用可写镜像目录，HTTPS 抓取使用 `GITLAB_READ_TOKEN`。每轮固定一次提交，变更须经 GitLab 已合入 MR 审批核实后激活（失败自动回滚）。仅加载已提交的普通文件，单文件上限 512 KiB。`skills/<name>/` 允许安全嵌套 `templates/`、`references/`、`scripts/`；`projects/<id>.yaml` 支持 `labImage` 与 `schedules`（`cron-parser` 校验）。多仓快照经通用 Git 克隆（`resolveRepoRemote`/`canAccessRepo`）挂载，不再硬编码 GitLab 接口。请保护合入权限，审核读取地址、凭据用途、受众与 Skill 内容。
 
-在 `observe/orders.yml` 登记一个源，也可在 `observe/*.{yml,yaml,json}` 中用 `http` 数组登记多个源。配置只写环境变量名，真实值只注入观测宿主。缺少凭据时返回 `unconfigured`，不会发请求。
-
-```yaml
-kind: http
-name: orders
-baseUrl: https://metrics.example
-paths: [/api/v1/backlog]
-allowedParams: [service, window]
-level: confidential
-readTokenEnv: ORDERS_OBSERVE_READ_TOKEN
-```
-
-`observe_http` 可另传 `query` 对象，如 `{"service":"orders","window":"5m"}`。仅允许已登记的参数名，最多 16 个，值限字符串或有限数字。不同参数组合独立核对采样时间。JumpServer 的主机、账号与令牌由宿主固定，拒绝资产取并集。
-
-`skills/<name>/SKILL.md` 用 YAML 前置元数据声明同名 `name` 和非空 `description`，以只读方式挂载。可选的 `targets/*.{yml,yaml,json}` 沿用 `DETENT_TARGETS` 单项或数组格式。执行端也需配置可信 Hub 镜像。可为宿主登记的目标新增操作名或收窄 Git 路径、批准人、受众和期限，不能改变凭据、地址、预算或扩大授权。
+受保护 `hub` 仓由 `executor/hub.ts` 读取固定的七类入口：`rootOwners.*`、`projects/<id>.yaml`（负责人、资源身份、晋级策略、可选 `labImage` 与 `schedules`）、`adapters/<system>/`（声明式读写适配器与纯函数模块）、`policies/`（声明式审批规则与 `<scope>/checks/*.mjs`）、`plans/<id>.yaml`（参数化组合计划）、`audiences/<id>.yaml`（受众与密级上限）以及 `skills/<name>/`（`SKILL.md` 及安全嵌套的 `templates/`、`references/`、`scripts/`）。连接凭据只在宿主经 `DETENT_CONNECTIONS_FILE` / `DETENT_CONNECTIONS` 配置并只引用环境变量名，缺失凭据时返回 `unconfigured`，不会发请求。`observe_http` 可另传 `query` 对象（仅限已登记参数名，最多 16 个，值限字符串或有限数字），`observe_capabilities` 同步暴露可见 `plans`，`observe_plan` 与 `prepare_plan` 实例化计划模板。独立静态目标仍可通过宿主的 `DETENT_TARGETS` 登记；执行端与通道须指向同一受保护 `hub` 镜像。
 
 ### 分开运行执行端与通道
 
@@ -88,7 +76,7 @@ readTokenEnv: ORDERS_OBSERVE_READ_TOKEN
 | [clearinghouse/](clearinghouse/) | 持久防重放、累计预算、围栏和签名回执 |
 | [executor/relay/](executor/relay/) | 保存异步等待、修复预算与可接管的唤醒租约 |
 | [effects/](effects/) | 独立仅缩权 Kill Switch |
-| [runtime/src/isolation/](runtime/src/isolation/) | macOS Seatbelt 与 Linux Rootless 驱动（旧 2-Zone `worker-pool` 已停用，待 Phase 1 替换为 3-Zone） |
+| [runtime/src/isolation/](runtime/src/isolation/) | macOS Seatbelt 与 Linux Rootless 驱动（支持 `labImage`）及 Zone 2 `runtime/src/runtime/main.ts` |
 | [gitlab/](gitlab/) | Issue / MR、Note、Discussion、成员与受众检查、基础出站脱敏 |
 
 ## 本地校验
@@ -104,7 +92,7 @@ npm run build
 npm test
 ```
 
-`npm run check` 汇总上述五项校验。完整测试需要启用 TLS 的 MySQL 8 专用实例及本机回环端口。按 [.env.example](.env.example) 设置开发态 `MYSQL_*`，测试账号须能创建和删除临时 `detent_test_*` 库。检查无需数据库的套件可运行 `npm test -- gitlab runtime scripts colleague executor channels --exclude executor/tests/mysql-execution.test.ts --exclude executor/tests/relay.test.ts`。真实 DSH 端到端测试在回环端口启动确定性 Messages SSE、MCP 和测试源。模型端按请求历史生成工具调用，验证运行链路与证据反转。独立盲测仍需要真实模型和外部保管的未知样本。
+`npm run check` 汇总 `typecheck`、`deadcode`、`lint:guard`、`build` 与零外部依赖的 `test:unit`（`pre-commit` 运行此入口，离线/内网不可达时也可正常提交；`knip.json` 不含 `*/index.ts` barrel 入口或 `cron-parser` ignore，`scripts/lint-guard.ts` 同步强制检验 `knip.json`、`detent-cas-v1` 生产耦合、`ALLOW_UNVERIFIED_RELOAD`、占位标记与 `*.integration.test.ts` 命名）。`npm run test:integration`（以及汇总两层的 `npm run check:full`、CI 全量 `npm test`）运行 6 个真实 MySQL 8 集成测试文件（`*.integration.test.ts`），需要启用 TLS 的 MySQL 8 专用实例及按 [.env.example](.env.example) 配置的开发态 `MYSQL_*`（测试账号须能创建和删除临时 `detent_test_*` 库）。真实 DSH 端到端测试在回环端口启动确定性 Messages SSE、MCP 和测试源。独立盲测与 `order_api` 全生命周期北极星验收仍需要真实模型、真实外部系统与外部保管的未知样本。
 
 不允许监听回环端口时，可单独复跑 [Step 3 对照实验和冻结验收](docs/ROADMAP.md#step-3--证明它真的在成长)。
 

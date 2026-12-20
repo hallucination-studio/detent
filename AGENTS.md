@@ -13,7 +13,7 @@
 - [storage](storage/src/) 负责 MySQL 连接、事务、锁和迁移。仅在确认回滚后重试锁冲突。
 - [clearinghouse](clearinghouse/src/) 是被动账本。保持跨授权累计预算守恒、稳定标识、单调围栏和增量检查点。业务逻辑与调度留在账本外。
 - [effects](effects/src/) 只保留独立止血与迁移。保护只能收紧。
-- [isolation](runtime/src/isolation/) 保留两个平台驱动，实验室支持按受众只读挂载多业务/配置仓快照，保持生产钥匙、真实模型密钥与宿主控制入口在实验室之外。[gitlab](gitlab/src/) 负责 API 客户端与受众安全出站清洗。启动器测试与物理隔离验收分别报告。
+- [isolation](runtime/src/isolation/) 保留两个平台驱动（`linux-rootless` 支持按项目 `labImage`、`macos-seatbelt`）；[runtime](runtime/src/runtime/main.ts) 提供 Zone 2 stdio JSON-RPC 服务与 `RuntimeBridge`/`SessionStore`；实验室通过通用 Git 克隆（`resolveRepoRemote`/`canAccessRepo`）按受众只读挂载多业务/配置仓快照，保持生产钥匙、真实模型密钥与宿主控制入口在实验室之外。[gitlab](gitlab/src/) 负责 API 客户端与受众安全出站清洗。启动器测试与物理隔离验收分别报告。
 
 ## 防走偏铁律（禁止原地打转）
 
@@ -35,4 +35,4 @@
 
 ## 提交前
 
-运行 `npm run check`，包括类型检查、Knip、静态守卫、构建和完整 Vitest。MySQL 集成测试只在专用实例创建、清理本轮 `detent_test_*` 库。环境阻塞时分开报告通过、失败与未运行项。保留真实数据库、止血服务测试与真实环境北极星验收记录。接口与边界改变时同步文档、配置和测试。
+提交前运行 `npm run check`（零外部依赖：`typecheck`、`deadcode`、`lint:guard`、`build` 与 `test:unit`；`.githooks/pre-commit` 同此入口）。涉及数据库、账本、止血或控制面时，另在专用 MySQL 8 实例运行 `npm run test:integration`（或 `npm run check:full`），仅创建、清理本轮 `detent_test_*` 库。环境阻塞时分开报告通过、失败与未运行项。保留真实数据库、止血服务测试与真实环境北极星验收记录。接口与边界改变时同步文档、配置和测试。

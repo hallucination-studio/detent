@@ -11,6 +11,7 @@
 **版本状态**
 
 - v3 为目标呈现契约。时间线自然回复、独立交付看板、签名快照、Markdown AST 清洗、自适应对话气质与新版卡片须按第五章实施。
+- 文中早期模块路径（`verification/src/*`、`runtime/src/mcp-server.ts`、`runtime/src/dsh-runner.ts`、`dsh/LAB_AGENTS.md`）为设计稿历史引用，当前收敛实现位于 `executor/`、`channels/`、`colleague/` 与 `runtime/src/runtime/`（见[核心架构](CORE.md)与[执行端](EXECUTOR.md)）。
 - 现有三表边界、五个顶层标签、受众隔离、被动清算、审计白名单与多 Pod 命名锁持续生效。
 - 第三章是设计基准，示例中的短码、链接、时间、编号、摘要与签名仅供渲染和测试。生产值必须取自可信来源。
 - GitLab 实例能力、通知副作用、宽窄屏表现与原生折叠行为按 5.3 节实测。

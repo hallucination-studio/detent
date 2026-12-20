@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { expect, it } from 'vitest';
-import { checkArchitecture, inspectSource } from '../lint-guard.js';
+import { checkArchitecture, inspectKnipConfig, inspectSource } from '../lint-guard.js';
 
 const ledger = 'clearinghouse/src/ledger.ts';
 const agent = 'colleague/engineering/context.ts';
@@ -33,7 +33,7 @@ it('rejects production fakes, empty handlers and unparseable code', () => {
   expect(inspectSource(agent, 'try { run() } catch (err) { throw err }')).toEqual([]);
 });
 
-it('requires all four documents and scans production code across the three boundaries', () => {
+it('requires all four documents, valid knip.json, and scans production code across the three boundaries', () => {
   const root = mkdtempSync(join(tmpdir(), 'guard-'));
   function put(path: string, content: string) {
     mkdirSync(join(root, dirname(path)), { recursive: true });
@@ -41,16 +41,105 @@ it('requires all four documents and scans production code across the three bound
   }
   try {
     const docs = ['design.md', 'docs/CORE.md', 'docs/DESIGN_SYSTEM.md', 'AGENTS.md'];
-    expect(checkArchitecture(root)).toHaveLength(4);
+    expect(checkArchitecture(root)).toHaveLength(5);
     for (const file of docs) put(file, '  \n');
-    expect(checkArchitecture(root)).toHaveLength(4);
+    expect(checkArchitecture(root)).toHaveLength(5);
     for (const file of docs) put(file, '# Detent');
+    put('knip.json', JSON.stringify({ entry: ['executor/main.ts', 'channels/*/main.ts'] }));
     put('executor/tests/fake.test.ts', 'class InMemoryStore {}');
     expect(checkArchitecture(root)).toEqual([]);
     for (const file of [agent, 'channels/gitlab/client.ts', 'executor/observe.ts', ledger])
       put(file, 'try {} catch {}');
     expect(checkArchitecture(root)).toHaveLength(4);
+    put('executor/tests/rogue.test.ts', "import { createTestDatabase } from '../../storage/tests/mysql-harness.js';");
+    expect(checkArchitecture(root)).toContain('executor/tests/rogue.test.ts imports mysql-harness but is not named *.integration.test.ts');
+    put('executor/tests/ok.integration.test.ts', "import { createTestDatabase } from '../../storage/tests/mysql-harness.js';");
+    expect(checkArchitecture(root).filter(f => f.includes('ok.integration.test.ts'))).toEqual([]);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+it('rejects library-barrel knip entries and cron-parser ignoreDependencies', () => {
+  const valid = JSON.stringify({
+    entry: [
+      'channels/*/main.ts',
+      'channels/im/main.ts',
+      'executor/main.ts',
+      'effects/src/kill-switch-server.ts',
+      'runtime/src/runtime/main.ts',
+      'runtime/src/helper/main.ts',
+      'scripts/*.ts',
+      'scripts/apply-migrations.ts',
+      'colleague/soul.ts',
+      'colleague/engineering/*.ts',
+    ],
+    ignoreDependencies: ['@deepseek-ai/dsh-base'],
+  });
+  expect(inspectKnipConfig(valid)).toEqual([]);
+  expect(inspectKnipConfig('{bad')).toEqual([expect.stringContaining('invalid JSON')]);
+  expect(inspectKnipConfig(JSON.stringify({ entry: ['{clearinghouse,effects}/src/index.ts'] }))[0])
+    .toContain('library barrel');
+  expect(inspectKnipConfig(JSON.stringify({ entry: ['executor/index.ts'] }))[0])
+    .toContain('library barrel');
+  expect(inspectKnipConfig(JSON.stringify({ entry: ['channels/gitlab/index.ts'] }))[0])
+    .toContain('library barrel');
+  expect(inspectKnipConfig(JSON.stringify({ entry: ['executor/hub.ts'] }))[0])
+    .toContain('not an allowed process or dynamic Cordis entry');
+  expect(inspectKnipConfig(JSON.stringify({ entry: ['executor/main.ts'], ignoreDependencies: ['cron-parser'] }))[0])
+    .toContain('cron-parser');
+});
+
+it('blocks detent-cas-v1 gateway coupling in channels and ALLOW_UNVERIFIED_RELOAD everywhere', () => {
+  for (const code of [
+    "import { gateway } from '../executor/connectors/target.ts';",
+    "import { gateway as gw } from '../executor/connectors/target.ts';",
+    "import * as target from '../executor/connectors/target.ts';",
+    "const m = await import('../executor/connectors/target.ts');",
+    "export { gateway } from '../executor/connectors/target.ts';",
+    "const proto = 'detent-cas-v1';",
+    "const bad = { contract: 'detent-cas-v1' };",
+    'const msg = `mode: detent-cas-v1`;',
+  ]) {
+    expect(inspectSource('channels/executor.ts', code).join()).toContain('detent-cas-v1 gateway coupling');
+  }
+  expect(inspectSource('channels/gitlab/target.ts',
+    "import { evidence, type Baseline } from '../../executor/connectors/target.ts';\n" +
+    "export const b: Baseline = { contract: 'detent-cas-v1', version: '1', state: {}, stop: 's', stopVerified: true };")).toEqual([]);
+  expect(inspectSource('executor/main.ts', "import { gateway } from './connectors/target.ts';").join())
+    .toContain('detent-cas-v1 gateway coupling');
+  for (const code of [
+    'if (env.DETENT_HUB_ALLOW_UNVERIFIED_RELOAD !== "1") throw Error("pinned");',
+    "if (env['ALLOW_UNVERIFIED_RELOAD']) run();",
+    'const key = `${prefix}_ALLOW_UNVERIFIED_RELOAD`;',
+  ]) {
+    expect(inspectSource('channels/executor.ts', code).join()).toContain('ALLOW_UNVERIFIED_RELOAD');
+    expect(inspectSource(agent, code).join()).toContain('ALLOW_UNVERIFIED_RELOAD');
+  }
+  expect(inspectSource('channels/executor.ts', '// Do not re-add ALLOW_UNVERIFIED_RELOAD or detent-cas-v1 gateway.')).toEqual([]);
+});
+
+it('rejects placeholder and stub markers without flagging legitimate prose', () => {
+  for (const code of [
+    '// TODO: wire real auth',
+    '/* FIXME handle retry */',
+    '// not implemented yet',
+    '// placeholder implementation',
+    '// placeholder: replace later',
+    "throw new Error('Not implemented');",
+    "export const status = 'placeholder';",
+    "export const note = 'placeholder for future provider';",
+    "export const msg = `TODO: finish`;",
+  ]) {
+    expect(inspectSource(agent, code).join()).toContain('placeholder/stub marker');
+  }
+  for (const code of [
+    '// Pagination is not implemented by the upstream API.',
+    '// Replace the template placeholder token with the escaped value.',
+    "const text = 'This field is not implemented by the server.';",
+    "const tmpl = 'Replace placeholder {{name}}';",
+    '// placeholder text in UI inputs',
+  ]) {
+    expect(inspectSource(agent, code)).toEqual([]);
+  }
 });
 
 it('keeps vendor vocabulary outside the executor and its protocol modules', () => {

@@ -38,7 +38,8 @@
         "method": "GET",
         "pathTemplate": "/api/v1/perms/users/self/assets/",
         "allowedQuery": [
-          "limit"
+          "limit",
+          "offset"
         ]
       },
       {
@@ -102,7 +103,8 @@
         "pathTemplate": "/api/v1/ops/job-executions/",
         "allowedQuery": [
           "job",
-          "limit"
+          "limit",
+          "offset"
         ]
       },
       {

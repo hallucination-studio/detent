@@ -21,7 +21,7 @@ promotion:
   openOperation: order_api.promotion.gitlab.open-mr
   mergeOperation: order_api.promotion.gitlab.merge-mr
 resources:
-  # 仅这两个操作可受托自动执行。主仓的其余写入仍须人审。
+  # 仅开立和合并 MR 可受托自动执行。主仓的其余写入仍须人审。
   promotion:
     binding: gitlab
     type: project
@@ -34,7 +34,17 @@ resources:
       targetBranch: main
       requiredJobs: [test, build]
       allowedPaths: [src/**, tests/**]
-    allowedOperations: [gitlab.open-mr, gitlab.merge-mr]
+    allowedOperations:
+      - gitlab.branches
+      - gitlab.commit
+      - gitlab.compare
+      - gitlab.merge-requests
+      - gitlab.pipelines
+      - gitlab.pipeline
+      - gitlab.pipeline-jobs
+      - gitlab.job-trace
+      - gitlab.open-mr
+      - gitlab.merge-mr
   app_repo:
     binding: gitlab
     type: project
@@ -189,7 +199,7 @@ environments:
           allowedAssets: [dev-node-01, dev-node-02]
           blockedAssets: [dev-quarantined]
           account: ops
-          readonlyAccount: auditor
+          readonlyAccount: auditor # JumpServer v4 须填已授权账号的 UUID，不能填用户名。
           inspectCommands: [uptime, df -h, systemctl is-active order-api]
           jobTemplateId: dev-rollout
           shellCommand: /usr/local/bin/reload-order-api
@@ -242,7 +252,7 @@ environments:
           allowedAssets: [pre-node-01, pre-node-02]
           blockedAssets: [pre-quarantined]
           account: ops
-          readonlyAccount: auditor
+          readonlyAccount: auditor # JumpServer v4 须填已授权账号的 UUID，不能填用户名。
           inspectCommands: [uptime, df -h, systemctl is-active order-api]
           jobTemplateId: pre-rollout
           shellCommand: /usr/local/bin/reload-order-api
@@ -295,7 +305,7 @@ environments:
           allowedAssets: [prod-node-01, prod-node-02, prod-quarantined]
           blockedAssets: [prod-quarantined]
           account: ops
-          readonlyAccount: auditor
+          readonlyAccount: auditor # JumpServer v4 须填已授权账号的 UUID，不能填用户名。
           inspectCommands: [uptime, df -h, systemctl is-active order-api]
           jobTemplateId: prod-rollout
           shellCommand: /usr/local/bin/reload-order-api

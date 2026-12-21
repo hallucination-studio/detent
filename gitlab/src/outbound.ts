@@ -222,6 +222,19 @@ export const outbound = {
   },
 };
 
+export function signPreassembled(text: string, key: string): string {
+  if (key.length < 32) throw Error('INVALID_SIGNATURE');
+  return createHmac('sha256', key).update('detent:outbox:v1\n' + text).digest('hex');
+}
+
+export function verifyPreassembled(text: string, mac: string, key: string, secrets: readonly string[] = []): OutboundPart[] {
+  if (key.length < 32 || !/^[a-f0-9]{64}$/.test(mac)) throw Error('INVALID_SIGNATURE');
+  const expected = signPreassembled(text, key);
+  if (!timingSafeEqual(Buffer.from(mac, 'hex'), Buffer.from(expected, 'hex'))) throw Error('INVALID_SIGNATURE');
+  if (secrets.some(secret => secret && text.includes(secret)) || Buffer.byteLength(text) > 131072) throw Error('UNSAFE_REPLY');
+  return [part('trusted-layout', text, 'trusted-control')];
+}
+
 export function assemble(input: string | readonly OutboundPart[], secrets: readonly string[] = []) {
   if (typeof input === 'string') {
     const clean = markdown(redactOutbound(input, secrets, true), []);

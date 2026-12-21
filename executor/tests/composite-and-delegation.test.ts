@@ -1,8 +1,9 @@
+import { moduleSource } from './adapter-fixture.ts';
 import { expect, it, vi } from 'vitest';
 import type { Attempt, Grant, Receipt } from '../../clearinghouse/src/index.ts';
 import { assemble } from '../../gitlab/src/index.ts';
 import { Executor, Seals, renderApprovalCard, synthesizeHubRegistrations, EphemeralSecretStore,
-  evaluateCapabilityCheck, tightenApprovalPolicy, loadHubRepository, resolveConnection, createExecutorServer, createExecutorClient,
+  evaluateCapabilityCheck, evaluateHubGovernance, tightenApprovalPolicy, loadHubRepository, resolveConnection, createExecutorServer, createExecutorClient,
   type Policy, type Registration } from '../index.ts';
 import { allowsPath } from '../connectors/git.ts';
 import { digest } from '../seal.ts';
@@ -24,32 +25,31 @@ const spec = { id: 'svc', repositories: { app: { projectId: 2 }, config: { proje
   environments: { prod: { level: 'confidential', resources: { nodes: resource('node', ['update'], ['node:node']),
     health: resource('health', ['probe'], []) } } } };
 const base = { version: 1, binding: 'svc', resourceType: 'app', carrier: 'http', effect: 'write' };
-const merge = { ...base, id: 'merge', module: 'merge.mjs', input: { mrIid: 'integer', expectedSourceSha: 'git-commit' },
-  reads: [{ id: 'mr', operation: 'mr', path: '/merge_requests/{input.mrIid}' },
-    { id: 'head', operation: 'head', path: '/branches/main' }],
-  plan: { state: { base: { $read: 'head/commit/id' } }, version: { $read: 'mr/sha' },
-    check: { $eq: [{ $read: 'mr/sha' }, { $input: 'expectedSourceSha' }] } },
-  render: { method: 'PUT', path: '/merge_requests/{input.mrIid}/merge', json: { sha: { $input: 'expectedSourceSha' } } },
-  reconcile: { reads: [{ id: 'mr', operation: 'mr', path: '/merge_requests/{input.mrIid}' },
-    { id: 'commit', operation: 'commit', path: '/commits/{read.mr.merge_commit_sha}' }], hook: 'reconcile' } };
-const update = { ...base, id: 'update', render: { method: 'POST', path: '/job-executions/',
-  json: { target: { $resource: 'id' } }, saveTask: { idPath: '/task_id' } },
-  reconcile: { reads: [{ id: 'job', operation: 'detail', path: '/task-detail/{task.taskId}/' }],
-    phasePath: '/status', map: { success: 'applied' } } };
 const templates = {
-  'projects/svc.yaml': JSON.stringify(spec), 'adapters/test/merge.yml': JSON.stringify(merge),
-  'adapters/test/merge.mjs': "export function reconcile({state, reads:{mr,commit}}) { " +
-    "if (mr.state !== 'merged' || commit.id !== mr.merge_commit_sha) return {state:'unknown'}; " +
-    "const parent = commit.parent_ids[0]; return {state:'applied', ...(parent === state.base ? {} : " +
-    "{detail:'CONCURRENT_TARGET_ADVANCE:' + parent})}; }",
-  'adapters/test/update.yaml': JSON.stringify(update),
-  'adapters/test/probe.yaml': JSON.stringify({ ...base, id: 'probe', effect: 'probe',
-    reads: [{ id: 'health', operation: 'health', path: '/ok' }], freshness: { maxStalenessSeconds: 30 },
-    verify: { $eq: [{ $observed: 'ready' }, true] } }),
-  'adapters/test/promote.yml': JSON.stringify({ ...base, id: 'promote', input: { mrIid: 'integer' },
-    render: { method: 'POST', path: '/promote' } }),
-  'adapters/test/append.yml': JSON.stringify({ ...base, id: 'append_commit', input: { files: 'file-map' },
-    render: { method: 'POST', path: '/append' } }),
+  'projects/svc.yaml': JSON.stringify(spec),
+  'adapters/test/merge.mjs': moduleSource({ ...base, id: 'merge', input: { mrIid: 'integer', expectedSourceSha: 'git-commit' } }, `
+    const mr = { id: 'mr', operation: 'mr', path: '/merge_requests/{input.mrIid}' };
+    export const reads = () => [mr, { id: 'head', operation: 'head', path: '/branches/main' }];
+    export const plan = ({ input, reads }) => ({ version: reads.mr.sha, state: { base: reads.head.commit.id },
+      check: reads.mr.sha === input.expectedSourceSha });
+    export const render = ({input}) => [{ method: 'PUT', path: mr.path + '/merge', json: { sha: input.expectedSourceSha } }];
+    export const reconcileReads = () => [mr, { id: 'commit', operation: 'commit', path: '/commits/{read.mr.merge_commit_sha}' }];
+    export function reconcile({state, reads:{mr,commit}}) {
+      if (mr.state !== 'merged' || commit.id !== mr.merge_commit_sha) return {state:'unknown'};
+      const parent = commit.parent_ids[0];
+      return {state:'applied', ...(parent === state.base ? {} : {detail:'CONCURRENT_TARGET_ADVANCE:' + parent})};
+    }`),
+  'adapters/test/update.mjs': moduleSource({ ...base, id: 'update' }, `
+    export const render = ({resource}) => [{ method: 'POST', path: '/job-executions/',
+      json: { target: resource.id }, saveTask: { idPath: '/task_id' } }];
+    export const reconcileReads = () => [{ id: 'job', operation: 'detail', path: '/task-detail/{task.taskId}/' }];
+    export const reconcile = ({response}) => ({state: response.status === 'success' ? 'applied' : 'unknown'});`),
+  'adapters/test/probe.mjs': moduleSource({ ...base, id: 'probe', effect: 'probe', freshness: { maxStalenessSeconds: 30 } },
+    "export const reads = () => [{id:'health', operation:'health', path:'/ok'}]; export const verify = ({observed}) => ({passed: observed.ready})"),
+  'adapters/test/promote.mjs': moduleSource({ ...base, id: 'promote', input: { mrIid: 'integer' } },
+    "export const render = () => [{method:'POST', path:'/promote'}]"),
+  'adapters/test/append.mjs': moduleSource({ ...base, id: 'append_commit', input: { files: 'file-map' } },
+    "export const render = () => [{method:'POST', path:'/append'}]"),
 };
 function registrations(send?: typeof fetch, extra = {}) {
   const repo = repository();
@@ -75,10 +75,10 @@ function accounting() {
   const attempts = new Map<string, Attempt>(), receipts = new Map<string, Receipt>();
   ledger.getAttempt = async id => attempts.get(id);
   ledger.activeAttempt = async id => [...attempts.values()].find(a => a.effectId === id);
-  ledger.reserveAndAcquireEpoch = vi.fn(async () => 11);
-  ledger.prepareAttempt = vi.fn(async a => {
-    if (attempts.has(a.attemptId)) throw Error('DUPLICATE_ATTEMPT');
-    attempts.set(a.attemptId, { ...a, totalCount: a.totalCount!, state: 'PREPARED', appliedCount: 0 });
+  ledger.reserveAndAcquireEpoch = vi.fn<typeof ledger.reserveAndAcquireEpoch>(async (r, first) => {
+    if (!first || attempts.has(first.attemptId)) throw Error('DUPLICATE_ATTEMPT');
+    attempts.set(first.attemptId, { ...r, ...first, fencingEpoch: 11, totalCount: r.requestedBudget, state: 'PREPARED', appliedCount: 0 });
+    return 11;
   });
   ledger.markMayHaveApplied = async id => {
     const a = attempts.get(id)!;
@@ -98,7 +98,7 @@ function accounting() {
   return { ledger, grants, attempts };
 }
 
-function fixture(advance = false) {
+function fixture(advance = false, mergeStatus = 200) {
   const { ledger, grants, attempts } = accounting();
   let merged = false, complete = false, fresh = true;
   const writes: string[] = [];
@@ -107,7 +107,7 @@ function fixture(advance = false) {
     const json = Response.json;
     if (init?.method !== 'GET') {
       writes.push(path);
-      if (path.endsWith('/merge')) { merged = true; return json({}); }
+      if (path.endsWith('/merge')) { merged = mergeStatus === 200; return json({}, { status: mergeStatus }); }
       if (path.endsWith('/job-executions/')) return json({ task_id: 'task42' });
       throw Error('UNEXPECTED_WRITE');
     }
@@ -129,44 +129,59 @@ function fixture(advance = false) {
   const key = crypto.randomUUID(), dir = scratch();
   const regs = registrations(send).filter(r => !r.policy.delegatedAutoApprove);
   const restart = () => new Executor(new Seals(dir, key), ledger, stop, regs, async () => 'gitlab:4');
-  const input = { businessKey: 'one', steps: regs.map(({ policy }, i) =>
-    ({ operation: policy.operation, candidate: i === 0 ? { mrIid: 7, expectedSourceSha: A } : {} })) };
+  const input = { mrIid: 7, expectedSourceSha: A };
   return { restart, input, ledger, grants, attempts, writes, key, finish: () => { complete = true; },
     freshness: (value: boolean) => { fresh = value; } };
 }
 
-it('binds one signed card and resumes after lost task detail without repeating either native write', async () => {
+it('requires a separate grant per operation and resumes lost task detail without another send', async () => {
   const f = fixture(), e = f.restart();
-  const c = await e.prepare(room, 'composite', f.input);
-  expect(c.id).toMatch(/^D-[A-F0-9]{8}$/);
-  expect(c).toMatchObject({ level: 'confidential', units: 3, resourceKeys: ['branch:3:main', 'node:node'] });
-  const card = assemble(renderApprovalCard(c, true, f.key));
-  for (const item of ['Step 1', 'Step 2', 'Step 3', '同意 ' + c.id]) expect(card).toContain(item);
-  e.bind(c.id, room, 'thread', 5);
-  const grantId = await e.authorize(c.id, 'note');
-  expect(f.grants).toHaveLength(1);
-  expect(f.grants[0]).toMatchObject({ grantId, grantedBudget: 3, resourceKeys: c.resourceKeys, policyEpoch: 7, approvalNoteRef: expect.any(String),
-    steps: [{ stepOrdinal: 0 }, { stepOrdinal: 1, dependsOnStepOrdinal: 0 }, { stepOrdinal: 2, dependsOnStepOrdinal: 1 }] });
-  expect(await e.commit(c.id, grantId)).toMatchObject({ execution: 'unknown' });
-  expect(f.writes).toHaveLength(2);
-  expect(f.attempts.get(c.id + ':step:0')?.state).toBe('CONFIRMED');
-  expect(f.attempts.get(c.id + ':step:1')?.state).toBe('MAY_HAVE_APPLIED');
+  await expect(e.prepare(room, 'composite', { steps: [] })).rejects.toThrow('OUT_OF_SCOPE');
+  const run = async (operation: string, input = {}) => {
+    const c = await e.prepare(room, operation, input);
+    e.bind(c.id, room, 'thread', 1);
+    const grant = await e.authorize(c.id, 'note-' + c.id);
+    return { c, result: await e.commit(c.id, grant) };
+  };
+  expect((await run('svc.config.merge', f.input)).result.execution).toBe('confirmed');
+  const { c, result } = await run('svc.prod.nodes.update');
+  expect(result.execution).toBe('unknown');
+  expect((await f.restart().lookupOnly(c.effectId)).execution).toBe('unknown');
   f.finish();
+  expect((await f.restart().reconcile(c.effectId)).execution).toBe('confirmed');
   f.freshness(false);
-  expect((await f.restart().lookupOnly(c.steps![1].effectId)).execution).toBe('unknown');
-  expect(f.ledger.prepareAttempt).toHaveBeenCalledTimes(2);
-  expect(await f.restart().reconcile(c.steps![1].effectId)).toMatchObject({ execution: 'unknown' });
+  const probe = await run('svc.prod.health.probe');
+  expect(probe.result.execution).toBe('unknown');
   f.freshness(true);
-  expect(await f.restart().reconcile(c.effectId)).toMatchObject({ execution: 'confirmed', delivery: 'done' });
-  expect((await f.restart().commit(c.id, grantId)).delivery).toBe('done');
-  expect(f.ledger.reserveAndAcquireEpoch).toHaveBeenCalledOnce();
-  expect(f.ledger.prepareAttempt).toHaveBeenCalledTimes(3);
-  expect(f.writes).toHaveLength(2);
+  expect(await f.restart().advance(probe.c.id)).toMatchObject({ execution: 'confirmed', delivery: 'done' });
+  expect(f.grants).toHaveLength(3);
+  for (const grant of f.grants) expect(grant).not.toHaveProperty('steps');
+  expect(f.writes).toEqual(['/merge_requests/7/merge', '/job-executions/']);
+});
+
+it.each([
+  [403, 'failed', false], [412, 'stale', false], [403, 'failed', true], [412, 'stale', true],
+] as const)('halts a write on HTTP %i (%s), recovery=%s', async (status, execution, recovery) => {
+  const f = fixture(false, status), e = f.restart();
+  const c = await e.prepare(room, 'svc.config.merge', f.input);
+  e.bind(c.id, room, 'thread', 1);
+  const grant = await e.authorize(c.id, 'note');
+  const revoke = f.ledger.revokeGrant = vi.fn(async () => {});
+  if (recovery) vi.spyOn(f.ledger, 'settleAttempt').mockRejectedValueOnce(Error('LEDGER_UNAVAILABLE'));
+  let result = await e.commit(c.id, grant);
+  if (recovery) {
+    expect(result.execution).toBe('unknown');
+    expect(revoke).not.toHaveBeenCalled();
+    result = await f.restart().advance(c.id);
+  }
+  expect(result).toMatchObject({ execution, receipt: { outcome: 'PROVEN_NO_EFFECT' } });
+  expect(f.attempts.size).toBe(1);
+  expect(f.writes).toEqual(['/merge_requests/7/merge']);
 });
 
 it('stops at the unexpected first parent across restarts', async () => {
   const f = fixture(true), e = f.restart();
-  const c = await e.prepareComposite(room, f.input);
+  const c = await e.prepare(room, 'svc.config.merge', f.input);
   e.bind(c.id, room, 'thread', 1);
   const grant = await e.authorize(c.id, 'note');
   for (const r of [await e.commit(c.id, grant), await f.restart().reconcile(c.effectId), await e.status(c.id)])
@@ -269,15 +284,15 @@ it('checks both sides of renamed files and the named green jobs on the trusted m
   const p = policy('app.promote');
   expect(p.action.kind).toBe('adapter');
   let oldPath = 'outside/a', job = 'other';
-  const checks = { ...base, id: 'promote', module: 'check.mjs', plan: { hook: 'check' },
-    reads: [{ id: 'paths', operation: 'changes', path: '/changes' }, { id: 'jobs', operation: 'jobs', path: '/jobs' }] };
+  const checks = moduleSource({ ...base, id: 'promote' }, `export { check as plan } from './check.mjs';
+    export const reads = () => [{ id: 'paths', operation: 'changes', path: '/changes' }, { id: 'jobs', operation: 'jobs', path: '/jobs' }];`);
   const regs = registrations(async url => {
     const path = new URL(String(url)).pathname;
     if (path.endsWith('/changes')) return Response.json({ overflow: false, sha: A,
       changes: [{ old_path: oldPath, new_path: 'src/new' }] });
     if (path.endsWith('/jobs')) return Response.json([{ name: job, status: 'success' }]);
     throw Error('UNEXPECTED_READ');
-  }, { 'adapters/test/promote.yml': JSON.stringify(checks),
+  }, { 'adapters/test/promote.mjs': checks,
     'adapters/test/check.mjs': "export function check({reads:{paths,jobs}}) {" +
       "if (paths.overflow || paths.changes.some(c=>![c.old_path,c.new_path].every(p=>p.startsWith('src/')))) throw Error();" +
       "const green = jobs.some(j=>j.name==='unit' && j.status==='success'); return {state:{allRequiredJobsGreen:green},delegateReady:green} }" });
@@ -303,7 +318,7 @@ it('loads edited adapter policies from a pinned project and retains full-tree pa
   }
 });
 
-it('supports composite advance/canAutoApprove, async SealBackend, and pinned-cli approval card preview', async () => {
+it('supports atomic advance/canAutoApprove, async SealBackend, and pinned-cli approval card preview', async () => {
   const { ledger, grants } = accounting();
   const store = new Map<string, { body: string; mac: string }>();
   const backend = {
@@ -335,26 +350,99 @@ it('supports composite advance/canAutoApprove, async SealBackend, and pinned-cli
   });
   const e = new Executor(seals, ledger, stop, [makeReg('svc.step1', true), makeReg('svc.step2', true)], async () => 'gitlab:4');
   const svc = e.asService();
-  const c = await svc.prepare(room, 'composite', { steps: [{ operation: 'svc.step1', candidate: {} }, { operation: 'svc.step2', candidate: {} }] });
+  const c = await svc.prepare(room, 'svc.step1', {});
   const card = assemble(renderApprovalCard(c, true, key));
   expect(card).toContain('/usr/local/bin/tool');
   expect(card).toContain('apply');
   expect(card).toContain('/srv/app');
   expect(card).toContain('prod');
   expect(await svc.canAutoApprove!(c.id)).toBe(true);
-  const grantId = await svc.authorizeByPolicy(c.id, 'auto-composite');
+  const grantId = await svc.authorizeByPolicy(c.id, 'auto');
   expect(grants).toHaveLength(1);
-  // Advance composite directly without pre-existing .composite seal
-  const res = await svc.advance(c.id);
-  expect(res).toMatchObject({ execution: 'confirmed', delivery: 'done' });
-  expect(sentOps).toEqual(['svc.step1', 'svc.step2']);
+  expect((await svc.advance(c.id)).execution).toBe('unknown');
+  expect(sentOps).toEqual([]);
+  expect(await svc.commit(c.id, grantId)).toMatchObject({ execution: 'confirmed', delivery: 'done' });
+  expect((await svc.advance(c.id)).execution).toBe('confirmed');
   expect((await svc.commit(c.id, grantId)).execution).toBe('confirmed');
-  expect(sentOps).toEqual(['svc.step1', 'svc.step2']);
+  expect(sentOps).toEqual(['svc.step1']);
+  const denied = new Executor(new Seals(undefined, key, { backend }), ledger, stop,
+    [makeReg('svc.step2', false)], async () => 'gitlab:4');
+  const other = await denied.asService().prepare(room, 'svc.step2', {});
+  expect(await denied.asService().canAutoApprove!(other.id)).toBe(false);
+});
 
-  // Mixed delegation blocks composite auto-approve
-  const eMixed = new Executor(new Seals(undefined, key, { backend }), ledger, stop,
-    [makeReg('svc.step1', true), makeReg('svc.step2', false)], async () => 'gitlab:4');
-  const cMixed = await eMixed.asService().prepare(room, 'composite',
-    { steps: [{ operation: 'svc.step1', candidate: {} }, { operation: 'svc.step2', candidate: {} }] });
-  expect(await eMixed.asService().canAutoApprove!(cMixed.id)).toBe(false);
+it('isolates MR fences by role and honors a project hold during prepare and commit', async () => {
+  const { repo, commit } = repository();
+  const hub = loadHubRepository(repo, commit({ 'projects/svc.yaml': JSON.stringify({
+    id: 'svc', owners: spec.owners, repositories: { app: { projectId: 2 }, helm: { projectId: 3 }, ansible: { projectId: 4 } },
+  }) }));
+  const held = new Set(['svc:app']);
+  const stop = { async assertNotHeld(scope: string) {
+    if (held.has(scope)) throw Error('PROTECTION_HELD');
+    return 0;
+  } };
+  const send = vi.fn();
+  const { registrations } = synthesizeHubRegistrations(hub, {
+    ...host, connections: new Map(), signingKey: crypto.randomUUID(), stateDir: scratch(), secrets: new EphemeralSecretStore(),
+    makeGitTarget: ({ projectId }) => ({ origin: 'https://example.org/' + projectId, endpoint: {
+      read: async () => ({ contract: 'detent-cas-v1', version: A, state: {}, stop: 'stop', stopVerified: true }),
+      send, healthy: vi.fn(), lookup: vi.fn(),
+    } }),
+  });
+  expect(Object.fromEntries(registrations.map(({ policy }) => [policy.operation, policy.resourceScope]))).toEqual({
+    'svc.app.propose_mr': 'svc:app', 'svc.helm.propose_mr': 'svc:helm', 'svc.ansible.propose_mr': 'svc:ansible',
+  });
+  const { ledger } = accounting();
+  const e = new Executor(new Seals(scratch(), crypto.randomUUID()), ledger, stop, registrations, async () => 'gitlab:4');
+  const candidate = { base: A, files: { 'values.yaml': 'test' } };
+  await expect(e.prepare(room, 'svc.app.propose_mr', candidate)).rejects.toThrow('PROTECTION_HELD');
+  const change = await e.prepare(room, 'svc.helm.propose_mr', candidate);
+  e.bind(change.id, room, 'thread', 1);
+  const grant = await e.authorize(change.id, 'note');
+  held.add('svc');
+  await expect(e.prepare(room, 'svc.helm.propose_mr', candidate)).rejects.toThrow('PROTECTION_HELD');
+  expect(await e.commit(change.id, grant)).toMatchObject({ execution: 'stale', delivery: 'blocked' });
+  expect(ledger.reserveAndAcquireEpoch).not.toHaveBeenCalled();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it('scopes resourceScope per env/resource and checks parent kill-switch holds tighten-only', async () => {
+  const held = new Set<string>();
+  const scopedStop = {
+    async assertNotHeld(scope: string) {
+      if (held.has(scope)) throw Error('PROTECTION_HELD');
+      return 0;
+    },
+  };
+  const { ledger } = accounting();
+  const regs = registrations().filter(r => r.policy.operation === 'svc.prod.nodes.update');
+  expect(regs[0].policy.resourceScope).toBe('svc:prod:nodes');
+  const e = new Executor(new Seals(scratch(), crypto.randomUUID()), ledger, scopedStop, [
+    { ...regs[0], endpoint: {
+      read: async () => ({ contract: 'detent-cas-v1', version: A, state: {}, stop: 'stop', stopVerified: true }),
+      plan: async input => ({ payload: { candidate: input }, units: 1, impact: 'update' }),
+      send: async () => undefined,
+      healthy: async () => true,
+      lookup: async effectId => ({ effectId, requestDigest: A, result: 'applied', applied: 1 }),
+    } },
+  ], async () => 'gitlab:4');
+  held.add('svc:dev');
+  await expect(e.prepare(room, 'svc.prod.nodes.update', {})).resolves.toMatchObject({ resourceScope: 'svc:prod:nodes' });
+  held.add('svc:prod');
+  await expect(e.prepare(room, 'svc.prod.nodes.update', {})).rejects.toThrow('PROTECTION_HELD');
+  held.delete('svc:prod');
+  held.add('svc');
+  await expect(e.prepare(room, 'svc.prod.nodes.update', {})).rejects.toThrow('PROTECTION_HELD');
+});
+
+it('requires a human on a weak target even when the project delegates', async () => {
+  const p = policy('app.promote');
+  const { e } = single(p, { policyEvaluator: async () => evaluateHubGovernance({
+    checks: [], matchScopes: [], evalInput: { project: p.project, operation: p.operation, timestampIso: new Date().toISOString() },
+    base: { eligibleApprovers: p.approvers, minDistinctApprovers: 1 },
+    capabilities: { cas: 'none', idempotency: 'none', reconcilable: true },
+  }) });
+  const c = await e.prepare(room, p.operation, { mrIid: 7 });
+  expect(c.requiresHuman).toBe(true);
+  await expect(e.authorizeByPolicy(c.id, 'rule')).rejects.toThrow('POLICY_NOT_DELEGATED');
 });

@@ -1,6 +1,7 @@
+import { readModule } from './adapter-fixture.ts';
 import { globSync, readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
-import { openLab, adapterManifest, resolveConnection } from '../index.ts';
+import { openLab, resolveConnection } from '../index.ts';
 import { listen } from '../server.ts';
 import { observe, outputs, upstream, using, identity } from './fixture.ts';
 
@@ -40,15 +41,14 @@ it.each(['unconfigured', 'fresh', 'stale', 'lag'])('same question follows real s
   });
   const adapters = ['assets', 'snapshot'].map((adapterId, i) => ({
     adapterId, key: i ? 'node-9' : 'inventory', level: 'internal' as const, resourceSlots: { node: 'node-9' },
-    manifest: adapterManifest.parse({ id: adapterId, binding: 'nodes', version: 1, resourceType: 'node', carrier: 'http',
-      effect: 'read', reads: [{ id: 'result', operation: adapterId,
-        path: '/accounts/reader/assets' + (i ? '/{resource.node}/read/snapshot' : '') }] }),
+    adapter: readModule({ id: adapterId, binding: 'nodes', version: 1, resourceType: 'node', carrier: 'http',
+      effect: 'read' }, { id: 'result', operation: adapterId,
+        path: '/accounts/reader/assets' + (i ? '/{resource.node}/read/snapshot' : '') }),
   }));
   const connection = resolveConnection({ carrier: 'http', binding: 'nodes', origin: source.url,
     read: { kind: 'bearer', tokenEnv: 'READ' }, operations: adapters.map(a => {
-      const readStep = a.manifest.reads![0];
-      if (!('path' in readStep)) throw Error('EXPECTED_HTTP_READ');
-      return { id: a.adapterId, resourceType: 'node', pathTemplate: readStep.path, method: 'GET', effect: 'read' };
+      const path = '/accounts/reader/assets' + (a.adapterId === 'snapshot' ? '/{resource.node}/read/snapshot' : '');
+      return { id: a.adapterId, resourceType: 'node', pathTemplate: path, method: 'GET', effect: 'read' };
     }) }, { READ: 'fixture-read' });
   const lab = using(await openLab({ ...model.config, sources: {
     ...(scenario !== 'unconfigured' && { adapters, connections: new Map([['nodes', connection]]) }),

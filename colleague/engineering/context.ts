@@ -18,11 +18,10 @@ const sample = z.object({
 });
 
 interface Fact {
-  key: string; status: typeof states[keyof typeof states]; observedAt: string; sampleTime?: string; validWindowMs: number;
+  key: string; status: typeof states[keyof typeof states]; observedAt: string; sampleTime?: string; validWindowMs?: number;
   source: string; audience: string; summary: string; gap?: string;
 }
 
-const DEFAULT_STALENESS_MS = 60_000;
 const MAX_STALENESS_MS = 86_400_000;
 
 export class FieldMap {
@@ -35,7 +34,7 @@ export class FieldMap {
   }
 
   private resolveValidWindowMs(key: string, connector: string, source: string,
-    explicit?: number, data?: unknown): number {
+    explicit?: number, data?: unknown): number | undefined {
     if (explicit !== undefined && Number.isFinite(explicit) && explicit >= 0) {
       return Math.min(explicit * 1000, MAX_STALENESS_MS);
     }
@@ -45,10 +44,8 @@ export class FieldMap {
         return Math.min(nested * 1000, MAX_STALENESS_MS);
       }
     }
-    if (this.sourceTtls.has(key)) return this.sourceTtls.get(key)!;
     const prefix = connector + '/' + source.split('/')[0];
-    if (this.sourceTtls.has(prefix)) return this.sourceTtls.get(prefix)!;
-    return DEFAULT_STALENESS_MS;
+    return this.sourceTtls.get(key) ?? this.sourceTtls.get(prefix);
   }
 
   record(raw: string, audience: string) {
@@ -60,7 +57,8 @@ export class FieldMap {
     const key = connector + '/' + source;
     const validWindowMs = this.resolveValidWindowMs(key, connector, source, maxStalenessSeconds, data);
     const fact: Fact = {
-      key, source, observedAt, ...(sampleTime ? { sampleTime } : {}), validWindowMs, audience, summary: summary.slice(0, 180),
+      key, source, observedAt, ...(sampleTime ? { sampleTime } : {}), audience, summary: summary.slice(0, 180),
+      ...(validWindowMs !== undefined ? { validWindowMs } : {}),
       status: stale && status === 'ok' ? 'discovered_unverified' : states[status], gap: stale ? coverage : missingLayers?.join(', '),
     };
     const previous = this.records.get(key);
@@ -78,9 +76,6 @@ export class FieldMap {
           this.setSourceStaleness('adapter/' + item.adapterId, item.maxStalenessSeconds);
         }
       }
-      for (const [name, value] of Object.entries(data))
-        if (name !== 'limits' && value && !this.records.has(name))
-          this.records.set(name, { ...fact, key: name, status: 'discovered_unverified', summary: '仅登记，先做最小探测' });
     }
     while (this.records.size > 24) this.records.delete(this.records.keys().next().value!);
     return fact;
@@ -89,7 +84,7 @@ export class FieldMap {
   current(now = Date.now()) {
     return Array.from(this.records.values(), fact => {
       const baseMs = fact.sampleTime ? Math.min(Date.parse(fact.observedAt), Date.parse(fact.sampleTime)) : Date.parse(fact.observedAt);
-      return now - baseMs >= fact.validWindowMs
+      return fact.validWindowMs !== undefined && now - baseMs >= fact.validWindowMs
         ? { ...fact, status: 'discovered_unverified' as const, gap: '证据已过期' } : fact;
     });
   }
@@ -124,12 +119,15 @@ export function apply(ctx: Context & { goals: { disarm(agent: Agent): unknown } 
     audience: string;
     repoSnapshots?: { alias: string; project: string; role: string; projectId: number | string;
       defaultBranch: string; revision: string; path: string }[];
-    capabilities?: { watch?: boolean };
+    capabilities?: { watch?: boolean; delivery?: boolean };
   } = JSON.parse(readFileSync(process.env.DETENT_CONTEXT_FILE!, 'utf8'));
   const snapshots = repoSnapshots?.length
     ? '本地已只读挂载关联仓快照（可直接读取或复制到 $TMPDIR 修改测试，无需逐文件调 gitlab.file）：' + JSON.stringify(repoSnapshots) + '\n' : '';
+  const scratch = '私有实验可写入当前 workspace 或 $TMPDIR，沙箱外目录及共享仓只读。\n';
   const watch = capabilities?.watch
-    ? '等待外部流水线、远端异步作业或人类审批时，优先用 register_watch 登记唤醒并结束本轮，切勿在单轮内用 create_goal 原地轮询等待。\n' : '';
+    ? '等待外部结果时，优先用 register_watch 登记唤醒。多项用 register_watches，需全部完成用 all，任一完成即可用 any。\n' : '';
+  const delivery = capabilities?.delivery
+    ? '有交付任务时，用 delivery_status 核对缺口，用 record_delivery_evidence 分层记录工程、运行态和业务样本。执行层只认可信回执。\n' : '';
   ctx.on('agent/created', ({ agent, source }) => {
     if (source === 'resume') resumed.add(agent.session);
   });
@@ -158,7 +156,8 @@ export function apply(ctx: Context & { goals: { disarm(agent: Agent): unknown } 
     if (exec.signal.aborted || !session || exec.parent && active.get(exec.parent.token) !== session)
       return '调用已失效，或无法确认所属会话。';
     if (exec.host) return '实验只限当前私人副本。';
-    if (awaitingSample.has(session) && (exec.name === 'mcp__observe__prepare' || exec.name === 'prepare_workspace'))
+    if (awaitingSample.has(session) && (exec.name === 'mcp__observe__prepare' ||
+        exec.name === 'prepare_workspace'))
       return '恢复后先重新观测现场。历史记录和提醒没有执行权。';
     return undefined;
   });
@@ -175,9 +174,10 @@ export function apply(ctx: Context & { goals: { disarm(agent: Agent): unknown } 
   });
   ctx.systemPrompt.context({ name: 'field-map', order: 20, required: true, interpolate: false,
     text: ({ session }) => {
-      const facts = session && maps.get(session)?.current();
+      const alerts = session && maps.get(session)?.current().filter(fact =>
+        fact.status === 'conflicting_evidence' || Boolean(fact.gap));
       const wake = session && awaitingSample.has(session) ? '恢复只带回责任。先重新观测，不能沿用旧授权或旧结论。\n' : '';
-      return wake + (facts?.length ? '已核实的范围与缺口，矛盾时并列来源并检查环境、时间窗和采样口径。\n' + JSON.stringify(facts) + '\n' : '')
-        + snapshots + watch;
+      return wake + (alerts?.length ? '当前观测缺口与冲突\n' + JSON.stringify(alerts) + '\n' : '')
+        + snapshots + scratch + watch + delivery;
     } });
 }

@@ -31,6 +31,12 @@ export function computeSessionKey(p: SessionPartitionKey): string {
   return createHash('sha256').update(canonical).digest('hex');
 }
 
+export function computeThreadSessionKey(p: Omit<SessionPartitionKey, 'speakerId'>): string {
+  const canonical = JSON.stringify([p.channel, p.permissionDomain, String(p.projectId),
+    p.topic, p.threadScope, p.audience, p.internal]);
+  return createHash('sha256').update(canonical).digest('hex');
+}
+
 export interface StoredSessionRecord {
   readonly sessionKey: string;
   readonly writerEpoch: number;
@@ -82,6 +88,18 @@ export class SessionStore {
     return epoch > 0 && (this.epochs.get(sessionKey) ?? 0) === epoch;
   }
 
+  /**
+   * Verify an externally acquired writer lease and adopt its epoch monotonically
+   * so fenced `save()` calls succeed without re-acquiring a second lease.
+   */
+  async adoptVerifiedLease(sessionKey: string, writerOwner: string, epoch: number): Promise<boolean> {
+    if (!Number.isSafeInteger(epoch) || epoch <= 0) return false;
+    const valid = await this.verifyLease(sessionKey, writerOwner, epoch);
+    if (!valid) return false;
+    this.epochs.set(sessionKey, Math.max(this.epochs.get(sessionKey) ?? 0, epoch));
+    return true;
+  }
+
   async releaseLease(sessionKey: string, writerOwner: string, epoch: number): Promise<void> {
     if (this.leaseBackend) {
       await this.leaseBackend.release(sessionKey, writerOwner, epoch);
@@ -89,7 +107,14 @@ export class SessionStore {
   }
 
   save(key: SessionPartitionKey, writerEpoch: number, payload: Buffer): StoredSessionRecord {
-    const sessionKey = computeSessionKey(key);
+    return this.saveForKey(computeSessionKey(key), writerEpoch, payload);
+  }
+
+  saveThread(key: Omit<SessionPartitionKey, 'speakerId'>, writerEpoch: number, payload: Buffer): StoredSessionRecord {
+    return this.saveForKey(computeThreadSessionKey(key), writerEpoch, payload);
+  }
+
+  private saveForKey(sessionKey: string, writerEpoch: number, payload: Buffer): StoredSessionRecord {
     const current = this.epochs.get(sessionKey) ?? 0;
     if (writerEpoch !== current || writerEpoch <= 0) {
       throw new ExecutionError(

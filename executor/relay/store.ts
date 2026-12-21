@@ -17,6 +17,7 @@ export interface CaseWatch {
   readonly targetSha?: string;
   readonly createdAt: string;
   readonly timeoutAt: string;
+  readonly barrier?: { readonly groupId: string; readonly mode: 'all' | 'any' };
   readonly metadata?: Record<string, unknown>;
 }
 
@@ -53,6 +54,8 @@ export interface CaseRecord {
 interface WakeupRecord {
   readonly wakeupId: string;
   readonly caseId: string;
+  readonly permissionDomain: string;
+  readonly channel: string;
   readonly dedupKey: string;
   readonly kind: 'WEBHOOK' | 'WATCH_MATCH' | 'OVERDUE_POLL' | 'APPROVAL';
   readonly state: 'READY' | 'ADMITTED' | 'SETTLED';
@@ -64,6 +67,13 @@ interface WakeupRecord {
   readonly createdAt: string;
   readonly updatedAt: string;
 }
+
+export interface WakeupFilter {
+  readonly permissionDomain?: string;
+  readonly channels?: readonly string[];
+}
+
+const DEFAULT_WATCH_POLL_INTERVAL_MS = 30_000;
 
 export type ClaimedWakeup = WakeupRecord & { state: 'READY' | 'ADMITTED'; leaseOwner: string; leaseUntil: string };
 type CaseInput = Omit<CaseRecord, 'caseId' | 'status' | 'watches' | 'budget' | 'dueAt' | 'createdAt' | 'updatedAt' | 'sessionWriterEpoch'>
@@ -81,9 +91,24 @@ const clock = async (tx: MysqlExecutor, nowIso?: string) => nowIso === undefined
   ? fromMysqlUtcDatetime((await tx.query('SELECT UTC_TIMESTAMP(3) AS ts'))[0].ts)
   : fromMysqlUtcDatetime(toMysqlUtcDatetime(nowIso));
 
-function identity(c: CaseInput) {
+type CaseIdentity = Omit<CaseInput, 'caseId' | 'sessionId' | 'budget'>;
+function identity(c: CaseIdentity) {
   return JSON.stringify([c.permissionDomain, c.originChannel, c.originProjectId, c.originTopic, c.threadScope,
     c.speakerId, c.audience, c.internal]);
+}
+
+function caseScope(filter?: WakeupFilter) {
+  const conds: string[] = [];
+  const params: unknown[] = [];
+  if (filter?.permissionDomain !== undefined) {
+    conds.push('c.permission_domain=?');
+    params.push(key(filter.permissionDomain, 256));
+  }
+  if (filter?.channels) {
+    conds.push(filter.channels.length ? `c.origin_channel IN (${filter.channels.map(() => '?').join(',')})` : 'FALSE');
+    params.push(...filter.channels);
+  }
+  return { conds, params, join: conds.length ? 'JOIN cases c ON c.case_id=w.case_id' : '' };
 }
 
 function readCase(row: Row): CaseRecord {
@@ -104,7 +129,10 @@ function readCase(row: Row): CaseRecord {
 
 function readWakeup(row: Row): WakeupRecord {
   return {
-    wakeupId: decodeUtf8(row.wakeup_id), caseId: decodeUtf8(row.case_id), dedupKey: decodeUtf8(row.dedup_key),
+    wakeupId: decodeUtf8(row.wakeup_id), caseId: decodeUtf8(row.case_id),
+    permissionDomain: row.permission_domain === undefined || row.permission_domain === null ? 'hub' : decodeUtf8(row.permission_domain),
+    channel: row.channel === undefined || row.channel === null ? '' : decodeUtf8(row.channel),
+    dedupKey: decodeUtf8(row.dedup_key),
     kind: decodeUtf8(row.kind) as WakeupRecord['kind'], state: decodeUtf8(row.state) as WakeupRecord['state'],
     leaseOwner: row.lease_owner === null ? null : decodeUtf8(row.lease_owner),
     leaseUntil: row.lease_until === null ? null : fromMysqlUtcDatetime(row.lease_until),
@@ -120,8 +148,67 @@ async function lockCase(tx: MysqlExecutor, caseId: string) {
   return readCase(row);
 }
 
-async function upsertWatchRow(tx: MysqlExecutor, caseId: string, w: CaseWatch, nowIso: string) {
+function watchSemanticKey(w: CaseWatch): string {
+  return JSON.stringify([w.kind, w.adapterId ?? '', w.resourceKey ?? '', w.binding ?? '',
+    String(w.projectId ?? ''), w.targetId, w.targetSha ?? '', w.metadata?.speakerId,
+    w.barrier?.groupId, ...(w.barrier ? [w.input, w.expected] : [])]);
+}
+
+interface BarrierResult { watchId: string; summary: string }
+
+export function barrierResult(watch: CaseWatch, summary: unknown): BarrierResult {
+  return { watchId: watch.watchId, summary: typeof summary === 'string' ? summary.slice(0, 160) : '已匹配，结果需复查' };
+}
+
+function watchPayload(c: CaseRecord, w: CaseWatch, payload: Record<string, unknown>) {
+  if (c.speakerId !== 'shared-thread') return payload;
+  // Only metadata written by the registering room can identify a human on resume.
+  return { ...payload, speakerId: w.metadata?.speakerId, sourceNoteId: w.metadata?.sourceNoteId };
+}
+
+// Keep one copy of the partial results so a 16-way barrier fits the case JSON budget.
+async function attachResults(tx: MysqlExecutor, caseId: string, remaining: CaseWatch[], sibling: CaseWatch,
+  results: BarrierResult[]) {
+  const updated = { ...sibling, metadata: { ...sibling.metadata, barrierResults: results } };
+  remaining[remaining.indexOf(sibling)] = updated;
+  await tx.execute("UPDATE watches SET watch_json=? WHERE watch_id=? AND case_id=? AND status='OPEN'",
+    [encodeJsonBlob(updated, 16384), key(updated.watchId), key(caseId)]);
+}
+
+async function consumeGroup(tx: MysqlExecutor, c: CaseRecord, watches: readonly CaseWatch[], hits: CaseWatch[],
+  payload: Record<string, unknown>, now: string, status: 'EXPIRED' | 'MATCHED') {
+  const [first] = hits;
+  const barrier = first.barrier;
+  const group = barrier ? watches.filter(w => w.barrier?.groupId === barrier.groupId) : hits;
+  const closed = barrier?.mode === 'any' ? group : hits;
+  for (const w of closed) {
+    await tx.execute("UPDATE watches SET status=?, updated_at=? WHERE watch_id=? AND case_id=? AND status='OPEN'",
+      [status, toMysqlUtcDatetime(now), key(w.watchId), key(c.caseId)]);
+  }
+  const remaining = watches.filter(w => !closed.includes(w));
+  const bound = watchPayload(c, first, payload);
+  if (!barrier) return { remaining, payload: bound };
+  const results: BarrierResult[] = group.flatMap(w => Array.isArray(w.metadata?.barrierResults)
+    ? w.metadata.barrierResults : []);
+  results.push(...hits.map(w => barrierResult(w, payload.summary)));
+  const sibling = remaining.find(w => w.barrier?.groupId === barrier.groupId);
+  if (!sibling) return { remaining, payload: { ...bound, barrier, barrierResults: results } };
+  await attachResults(tx, c.caseId, remaining, sibling, results);
+  return { remaining };
+}
+
+function initialNextPollAt(w: CaseWatch, nowIso: string, pollIntervalMs: number) {
+  const timeoutMs = Date.parse(w.timeoutAt);
+  if (w.kind === 'timer') return toMysqlUtcDatetime(w.timeoutAt);
+  const pollMs = Math.min(timeoutMs, Date.parse(nowIso) + pollIntervalMs);
+  return toMysqlUtcDatetime(new Date(pollMs).toISOString());
+}
+
+async function upsertWatchRow(tx: MysqlExecutor, caseId: string, w: CaseWatch, nowIso: string,
+  pollIntervalMs = DEFAULT_WATCH_POLL_INTERVAL_MS) {
+  if (!Number.isSafeInteger(pollIntervalMs) || pollIntervalMs <= 0) throw Error('INVALID_POLL_INTERVAL');
   const timeout = toMysqlUtcDatetime(w.timeoutAt);
+  const nextPoll = initialNextPollAt(w, nowIso, pollIntervalMs);
   const created = toMysqlUtcDatetime(w.createdAt);
   const now = toMysqlUtcDatetime(nowIso);
   await tx.execute(`INSERT INTO watches
@@ -139,13 +226,13 @@ async function upsertWatchRow(tx: MysqlExecutor, caseId: string, w: CaseWatch, n
     w.projectId !== undefined ? key(String(w.projectId)) : null,
     key(w.targetId, 256),
     w.targetSha ? key(w.targetSha, 64) : null,
-    timeout, timeout, encodeJsonBlob(w, 16384), created, now,
+    nextPoll, timeout, encodeJsonBlob(w, 16384), created, now,
   ]);
 }
 
 async function saveWatches(tx: MysqlExecutor, c: CaseRecord, watches: CaseWatch[]) {
   const dueAt = watches.map(w => toMysqlUtcDatetime(w.timeoutAt)).sort()[0] ?? null;
-  const status = dueAt ? 'WATCHING' : 'ACTIVE';
+  const status = c.status === 'BLOCKED' ? 'BLOCKED' : dueAt ? 'WATCHING' : 'ACTIVE';
   await tx.execute(`UPDATE cases SET watches_json=?, status=?, due_at=?, updated_at=UTC_TIMESTAMP(3)
     WHERE case_id=?`, [encodeJsonBlob(watches, 16384), status, dueAt, key(c.caseId)]);
 }
@@ -157,9 +244,10 @@ async function enqueue(tx: MysqlExecutor, c: CaseRecord, input: Omit<WakeupInput
   let inserted = true;
   try {
     await tx.execute(`INSERT INTO inbox_wakeups
-      (wakeup_id,case_id,dedup_key,kind,dsh_message_id,payload_json,created_at,updated_at)
-      VALUES (?,?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`,
-    [key(wakeupId), key(c.caseId), dedup, input.kind, key(dshId, 64), encodeJsonBlob(input.payload, 32768)]);
+      (wakeup_id,case_id,permission_domain,channel,dedup_key,kind,dsh_message_id,payload_json,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`,
+    [key(wakeupId), key(c.caseId), key(c.permissionDomain, 256), c.originChannel,
+      dedup, input.kind, key(dshId, 64), encodeJsonBlob(input.payload, 32768)]);
   } catch (error) {
     if (!isDuplicateKey(error)) throw error;
     inserted = false;
@@ -206,8 +294,33 @@ export class RelayStore {
     return row ? readCase(row) : undefined;
   }
 
-  async watchingCases() {
-    return (await this.client.query("SELECT * FROM cases WHERE status='WATCHING'")).map(readCase);
+  findCaseByIdentity(input: CaseIdentity): Promise<CaseRecord | undefined> {
+    return this.getCase(sha(identity(input)));
+  }
+
+  async listCases(filter: {
+    permissionDomain?: string; originChannel?: string; originProjectId?: string;
+    status?: CaseRecord['status']; limit?: number;
+  } = {}): Promise<CaseRecord[]> {
+    const limit = filter.limit ?? 50;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) throw Error('INVALID_CASE_LIMIT');
+    const conds: string[] = [];
+    const params: unknown[] = [];
+    if (filter.permissionDomain !== undefined) { conds.push('permission_domain=?'); params.push(key(filter.permissionDomain, 256)); }
+    if (filter.originChannel !== undefined) { conds.push('origin_channel=?'); params.push(filter.originChannel); }
+    if (filter.originProjectId !== undefined) { conds.push('origin_project_id=?'); params.push(key(filter.originProjectId)); }
+    if (filter.status !== undefined) { conds.push('status=?'); params.push(filter.status); }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+    const rows = await this.client.query(`SELECT * FROM cases ${where} ORDER BY updated_at DESC, case_id ASC LIMIT ${limit}`, params);
+    return rows.map(readCase);
+  }
+
+  async watchingCases(filter?: WakeupFilter, limit = 100) {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw Error('INVALID_CASE_LIMIT');
+    const { conds, params } = caseScope(filter);
+    conds.push("c.status='WATCHING'");
+    return (await this.client.query(`SELECT c.* FROM cases c WHERE ${conds.join(' AND ')}
+      ORDER BY c.due_at, c.case_id LIMIT ${limit}`, params)).map(readCase);
   }
 
   async findCasesByWatch(filter: {
@@ -237,31 +350,68 @@ export class RelayStore {
     return rows.map(readCase);
   }
 
-  registerWatch(caseId: string, watch: CaseWatch) {
+  async registerWatch(caseId: string, watch: CaseWatch, options?: { pollIntervalMs?: number }) {
+    return (await this.registerWatches(caseId, [watch], options))[0];
+  }
+
+  registerWatches(caseId: string, batch: readonly CaseWatch[], options?: { pollIntervalMs?: number }) {
     return this.#write(async tx => {
       const c = await lockCase(tx, caseId);
       const now = await clock(tx);
-      const watches = c.watches.filter(w => w.watchId !== watch.watchId);
-      await upsertWatchRow(tx, c.caseId, watch, now);
-      await saveWatches(tx, c, [...watches, watch]);
+      const watches = [...c.watches], ids: string[] = [];
+      for (const watch of batch) {
+        const barrier = watch.barrier;
+        if (barrier && watches.some(w => w.barrier?.groupId === barrier.groupId &&
+            (w.barrier.mode !== barrier.mode || w.metadata?.speakerId !== watch.metadata?.speakerId)))
+          throw Error('BARRIER_BINDING_MISMATCH');
+        const semanticKey = watchSemanticKey(watch);
+        const existing = watches.find(w => w.watchId === watch.watchId) ??
+          watches.find(w => watchSemanticKey(w) === semanticKey);
+        const effective = existing ? { ...watch, watchId: existing.watchId, createdAt: existing.createdAt,
+          metadata: { ...existing.metadata, ...watch.metadata } } : watch;
+        await upsertWatchRow(tx, c.caseId, effective, now, options?.pollIntervalMs);
+        if (existing) watches[watches.indexOf(existing)] = effective;
+        else watches.push(effective);
+        ids.push(effective.watchId);
+      }
+      await saveWatches(tx, c, watches);
+      return ids;
     });
   }
 
-  satisfyWatch(caseId: string, watchId: string, input: Omit<WakeupInput, 'caseId'>, alsoMatched: readonly string[] = []) {
+  satisfyWatch(caseId: string, watchId: string, input: Omit<WakeupInput, 'caseId'>, alsoMatched: readonly string[] = []):
+    Promise<{ inserted: boolean; wakeup?: WakeupRecord }> {
     const matched = new Set([watchId, ...alsoMatched]);
     return this.#write(async tx => {
       const c = await lockCase(tx, caseId);
       const now = await clock(tx);
-      const result = await enqueue(tx, c, input);
-      if (result.inserted) {
-        if (!c.watches.some(w => w.watchId === watchId)) throw Error('WATCH_NOT_FOUND');
-        for (const id of matched) {
-          await tx.execute("UPDATE watches SET status='MATCHED', updated_at=? WHERE watch_id=? AND case_id=?",
-            [toMysqlUtcDatetime(now), key(id), key(c.caseId)]);
-        }
-        const watches = c.watches.filter(w => !matched.has(w.watchId));
-        await saveWatches(tx, c, watches);
+      const [prior] = await tx.query('SELECT * FROM inbox_wakeups WHERE dedup_key=?', [key(input.dedupKey, 256)]);
+      if (prior) {
+        if (decodeUtf8(prior.case_id) !== caseId) throw Error('WAKEUP_BINDING_MISMATCH');
+        return { inserted: false, wakeup: readWakeup(prior) };
       }
+      const first = c.watches.find(w => w.watchId === watchId);
+      if (!first) {
+        // A competing poll or another member of an any barrier may have won.
+        const [closed] = await tx.query("SELECT watch_id FROM watches WHERE watch_id=? AND case_id=? AND status='MATCHED'",
+          [key(watchId), key(caseId)]);
+        if (closed) return { inserted: false };
+        throw Error('WATCH_NOT_FOUND');
+      }
+      const hits = [first, ...c.watches.filter(w => w !== first && matched.has(w.watchId))];
+      const groups = Map.groupBy(hits, w => JSON.stringify([w.barrier?.groupId, w.metadata?.speakerId]));
+      let watches = [...c.watches];
+      let result: { inserted: boolean; wakeup?: WakeupRecord } = { inserted: false };
+      for (const group of groups.values()) {
+        const { remaining, payload } = await consumeGroup(tx, c, watches, group, input.payload, now, 'MATCHED');
+        watches = remaining;
+        if (!payload) continue;
+        const event = group[0] === first ? input : { ...input, wakeupId: undefined,
+          dedupKey: sha(JSON.stringify([input.dedupKey, group[0].watchId])) };
+        const saved = await enqueue(tx, c, { ...event, payload });
+        if (!result.wakeup) result = saved;
+      }
+      await saveWatches(tx, c, watches);
       return result;
     });
   }
@@ -281,16 +431,25 @@ export class RelayStore {
       const res = await tx.execute("UPDATE watches SET status=?, updated_at=? WHERE watch_id=? AND case_id=? AND status='OPEN'",
         [status, toMysqlUtcDatetime(now), key(watchId), key(c.caseId)]);
       const watches = c.watches.filter(w => w.watchId !== watchId);
+      const removed = c.watches.find(w => w.watchId === watchId);
+      if (removed?.barrier && Array.isArray(removed.metadata?.barrierResults)) {
+        const sibling = watches.find(w => w.barrier?.groupId === removed.barrier!.groupId);
+        if (sibling) await attachResults(tx, caseId, watches, sibling, removed.metadata.barrierResults);
+      }
       const changed = res.affectedRows > 0 || watches.length !== c.watches.length;
       if (changed) await saveWatches(tx, c, watches);
       return changed;
     });
   }
 
-  async listOpenWatches(limit = 64): Promise<Array<{ caseId: string; watch: CaseWatch; nextPollAt: string }>> {
+  async listOpenWatches(limit = 64, filter?: WakeupFilter): Promise<Array<{ caseId: string; watch: CaseWatch; nextPollAt: string }>> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw Error('INVALID_POLL_LIMIT');
+    if (filter?.channels && !filter.channels.length) return [];
+    const { conds, params, join } = caseScope(filter);
+    conds.push("w.status='OPEN'");
     const rows = await this.client.query(
-      `SELECT case_id, watch_json, next_poll_at FROM watches WHERE status='OPEN' ORDER BY next_poll_at ASC LIMIT ${limit}`,
+      `SELECT w.case_id, w.watch_json, w.next_poll_at FROM watches w ${join} WHERE ${conds.join(' AND ')} ORDER BY w.next_poll_at ASC LIMIT ${limit}`,
+      params,
     );
     return rows.map(row => ({
       caseId: decodeUtf8(row.case_id),
@@ -299,32 +458,68 @@ export class RelayStore {
     }));
   }
 
-  async expireOverdueWatches(graceMs: number, nowIso?: string, limit = 32): Promise<number> {
+  async listDueOrOverdueWatches(nowIso?: string, limit = 64, filter?: WakeupFilter):
+    Promise<Array<{ caseId: string; watch: CaseWatch; nextPollAt: string; timedOut: boolean }>> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw Error('INVALID_POLL_LIMIT');
+    if (filter?.channels && !filter.channels.length) return [];
+    const now = nowIso ? fromMysqlUtcDatetime(toMysqlUtcDatetime(nowIso))
+      : fromMysqlUtcDatetime((await this.client.query('SELECT UTC_TIMESTAMP(3) AS ts'))[0].ts);
+    const nowDb = toMysqlUtcDatetime(now);
+    const { conds, params, join } = caseScope(filter);
+    conds.push("w.status='OPEN'", '(w.next_poll_at<=? OR w.timeout_at<=?)');
+    params.push(nowDb, nowDb);
+    const rows = await this.client.query(
+      `SELECT w.case_id, w.watch_json, w.next_poll_at, w.timeout_at FROM watches w ${join}
+       WHERE ${conds.join(' AND ')} ORDER BY LEAST(w.next_poll_at, w.timeout_at) ASC, w.watch_id ASC LIMIT ${limit}`,
+      params,
+    );
+    return rows.map(row => ({
+      caseId: decodeUtf8(row.case_id),
+      watch: JSON.parse(decodeUtf8(row.watch_json)) as CaseWatch,
+      nextPollAt: fromMysqlUtcDatetime(row.next_poll_at),
+      timedOut: fromMysqlUtcDatetime(row.timeout_at) <= now,
+    }));
+  }
+
+  async expireOverdueWatches(graceMs: number, nowIso?: string, limit = 32,
+    options?: WakeupFilter & { emitWakeup?: boolean }): Promise<number> {
     if (!Number.isSafeInteger(graceMs) || graceMs < 0 || !Number.isSafeInteger(limit) || limit < 1) {
       throw Error('INVALID_WATCH_EXPIRY');
     }
+    const emitWakeup = options?.emitWakeup ?? true;
     return this.#write(async tx => {
       const now = await clock(tx, nowIso);
       const cutoff = toMysqlUtcDatetime(new Date(Date.parse(now) - graceMs).toISOString());
+      const { conds, params, join } = caseScope(options);
+      conds.push("w.status='OPEN'", 'w.timeout_at<=?');
       const rows = await tx.query(
-        `SELECT watch_id, case_id FROM watches WHERE status='OPEN' AND timeout_at<=?
-         ORDER BY timeout_at, watch_id LIMIT ${limit} FOR UPDATE SKIP LOCKED`,
-        [cutoff],
+        `SELECT w.watch_id, w.case_id, w.watch_json FROM watches w ${join} WHERE ${conds.join(' AND ')}
+         ORDER BY w.timeout_at, w.watch_id LIMIT ${limit} FOR UPDATE SKIP LOCKED`,
+        [...params, cutoff],
       );
       if (!rows.length) return 0;
-      const byCase = new Map<string, Set<string>>();
-      for (const row of rows) {
-        const cid = decodeUtf8(row.case_id);
-        const wid = decodeUtf8(row.watch_id);
-        await tx.execute("UPDATE watches SET status='EXPIRED', updated_at=? WHERE watch_id=? AND case_id=? AND status='OPEN'",
-          [toMysqlUtcDatetime(now), key(wid), key(cid)]);
-        const set = byCase.get(cid) ?? new Set<string>();
-        set.add(wid);
-        byCase.set(cid, set);
-      }
-      for (const [cid, expiredIds] of byCase) {
+      for (const [cid, expired] of Map.groupBy(rows, row => decodeUtf8(row.case_id))) {
         const c = await lockCase(tx, cid);
-        const remaining = c.watches.filter(w => !expiredIds.has(w.watchId));
+        let remaining = [...c.watches];
+        for (const row of expired) {
+          const watchId = decodeUtf8(row.watch_id);
+          const watch = remaining.find(w => w.watchId === watchId);
+          if (!watch) continue;
+          const result = await consumeGroup(tx, c, remaining, [watch], {
+            summary: watch.kind === 'timer'
+              ? `约定的复查时间已到（${watch.targetId}，截止 ${watch.timeoutAt}）。`
+              : `等待已超时（${watch.adapterId ?? watch.kind} / ${watch.targetId}，截止 ${watch.timeoutAt}），结果仍未知。`,
+            timedOut: true, expiredAt: now, watchId, kind: watch.kind, targetId: watch.targetId, timeoutAt: watch.timeoutAt,
+            adapterId: watch.adapterId, binding: watch.binding, resourceKey: watch.resourceKey,
+            projectId: watch.projectId, metadata: watch.metadata,
+          }, now, 'EXPIRED');
+          remaining = result.remaining;
+          if (emitWakeup && result.payload) await enqueue(tx, c, {
+            kind: 'OVERDUE_POLL',
+            dedupKey: 'watch-expired:' + sha(c.caseId + '\n' + watchId + '\n' + watch.timeoutAt),
+            payload: result.payload,
+          });
+        }
         if (remaining.length !== c.watches.length) await saveWatches(tx, c, remaining);
       }
       return rows.length;
@@ -333,6 +528,7 @@ export class RelayStore {
 
   recordRepairAttempt(caseId: string, failureFingerprint: string, nowIso?: string, claim?: ClaimedWakeup): Promise<RepairResult> {
     return this.#write(async tx => {
+      let persisted: WakeupRecord | undefined;
       if (claim) {
         const [row] = await tx.query('SELECT * FROM inbox_wakeups WHERE wakeup_id=? FOR UPDATE', [key(claim.wakeupId)]);
         const current = row && readWakeup(row);
@@ -340,10 +536,11 @@ export class RelayStore {
             current.state !== 'ADMITTED' || !current.leaseUntil || current.leaseUntil <= await clock(tx, nowIso))
           throw Error('STALE_WAKEUP_LEASE');
         if (current.payload.repairResult) return current.payload.repairResult as RepairResult;
+        persisted = current;
       }
       const save = async (result: RepairResult) => {
-        if (claim) await tx.execute('UPDATE inbox_wakeups SET payload_json=? WHERE wakeup_id=?',
-          [encodeJsonBlob({ ...claim.payload, repairResult: result }, 32768), key(claim.wakeupId)]);
+        if (persisted) await tx.execute('UPDATE inbox_wakeups SET payload_json=? WHERE wakeup_id=?',
+          [encodeJsonBlob({ ...persisted.payload, repairResult: result }, 32768), key(persisted.wakeupId)]);
         return result;
       };
       const { budget } = await lockCase(tx, caseId);
@@ -369,13 +566,23 @@ export class RelayStore {
     return this.#write(async tx => enqueue(tx, await lockCase(tx, input.caseId), input));
   }
 
-  async claimNextWakeup(leaseOwner: string, leaseMs: number, nowIso?: string): Promise<ClaimedWakeup | undefined> {
+  async claimNextWakeup(leaseOwner: string, leaseMs: number, nowIso?: string, filter?: WakeupFilter): Promise<ClaimedWakeup | undefined> {
     if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0) throw Error('INVALID_WAKEUP_LEASE');
+    if (filter?.channels && !filter.channels.length) return undefined;
     return this.#write(async tx => {
       const now = await clock(tx, nowIso);
-      const [row] = await tx.query(`SELECT * FROM inbox_wakeups WHERE state IN ('READY','ADMITTED')
-        AND (lease_until IS NULL OR lease_until<=?) ORDER BY created_at, wakeup_id LIMIT 1 FOR UPDATE SKIP LOCKED`,
-      [toMysqlUtcDatetime(now)]);
+      const conds = ["state IN ('READY','ADMITTED')", '(lease_until IS NULL OR lease_until<=?)'];
+      const params: unknown[] = [toMysqlUtcDatetime(now)];
+      if (filter?.permissionDomain !== undefined) {
+        conds.push('permission_domain=?');
+        params.push(key(filter.permissionDomain, 256));
+      }
+      if (filter?.channels?.length) {
+        conds.push(`channel IN (${filter.channels.map(() => '?').join(',')})`);
+        params.push(...filter.channels);
+      }
+      const [row] = await tx.query(`SELECT * FROM inbox_wakeups WHERE ${conds.join(' AND ')}
+        ORDER BY created_at, wakeup_id LIMIT 1 FOR UPDATE SKIP LOCKED`, params);
       if (!row) return;
       const w = readWakeup(row);
       if (w.state === 'SETTLED') throw Error('STALE_WAKEUP_LEASE');
@@ -395,6 +602,19 @@ export class RelayStore {
     return this.#transition(wakeupId, leaseOwner, generation, 'SETTLED', nowIso, nextCaseStatus);
   }
 
+  async releaseWakeupLease(wakeupId: string, leaseOwner: string, generation: number, backoffMs = 3000, nowIso?: string): Promise<void> {
+    if (!Number.isSafeInteger(backoffMs) || backoffMs < 0 || backoffMs > 300_000) throw Error('INVALID_WAKEUP_BACKOFF');
+    return this.#write(async tx => {
+      const [row] = await tx.query('SELECT * FROM inbox_wakeups WHERE wakeup_id=? FOR UPDATE', [key(wakeupId)]);
+      const w = row && readWakeup(row);
+      if (!w || w.state === 'SETTLED' || w.leaseOwner !== leaseOwner || w.generation !== generation) return;
+      const now = await clock(tx, nowIso);
+      const leaseUntil = new Date(Date.parse(now) + backoffMs).toISOString();
+      await tx.execute('UPDATE inbox_wakeups SET lease_owner=NULL, lease_until=?, updated_at=? WHERE wakeup_id=?',
+        [toMysqlUtcDatetime(leaseUntil), toMysqlUtcDatetime(now), key(wakeupId)]);
+    });
+  }
+
   #transition(wakeupId: string, leaseOwner: string, generation: number, state: 'ADMITTED' | 'SETTLED',
     nowIso?: string, nextCaseStatus?: CaseRecord['status']) {
     return this.#write(async tx => {
@@ -412,23 +632,63 @@ export class RelayStore {
     });
   }
 
-  async enqueueOverdueWatchWakeups(nowIso?: string, limit = 32) {
+  async enqueueOverdueWatchWakeups(nowIso?: string, limit = 32, filter?: WakeupFilter) {
     if (!Number.isSafeInteger(limit) || limit < 1) throw Error('INVALID_POLL_LIMIT');
+    if (filter?.channels && !filter.channels.length) return 0;
     return this.#write(async tx => {
       const now = await clock(tx, nowIso);
-      const rows = await tx.query(`SELECT DISTINCT c.* FROM cases c JOIN watches w ON w.case_id=c.case_id
-        WHERE c.status='WATCHING' AND w.status='OPEN' AND w.next_poll_at<=?
-        ORDER BY w.next_poll_at, c.case_id LIMIT ${limit} FOR UPDATE SKIP LOCKED`, [toMysqlUtcDatetime(now)]);
+      const nowDb = toMysqlUtcDatetime(now);
+      const watchConds = ["w.status='OPEN'", 'w.next_poll_at<=?'];
+      const params: unknown[] = [nowDb];
+      const caseConds = ["c.status='WATCHING'"];
+      if (filter?.permissionDomain !== undefined) {
+        caseConds.push('c.permission_domain=?');
+        params.push(key(filter.permissionDomain, 256));
+      }
+      if (filter?.channels?.length) {
+        caseConds.push(`c.origin_channel IN (${filter.channels.map(() => '?').join(',')})`);
+        params.push(...filter.channels);
+      }
+      const rows = await tx.query(`SELECT c.* FROM cases c
+        JOIN (SELECT w.case_id, MIN(w.next_poll_at) AS min_next_poll_at
+          FROM watches w WHERE ${watchConds.join(' AND ')} GROUP BY w.case_id) dw ON dw.case_id=c.case_id
+        WHERE ${caseConds.join(' AND ')}
+        ORDER BY dw.min_next_poll_at, c.case_id LIMIT ${limit} FOR UPDATE SKIP LOCKED`, params);
       const retryAt = toMysqlUtcDatetime(new Date(Date.parse(now) + 60_000).toISOString());
       let count = 0;
       for (const c of rows.map(readCase)) {
-        const result = await enqueue(tx, c, { kind: 'OVERDUE_POLL',
-          dedupKey: 'overdue:' + c.caseId + ':' + c.dueAt, payload: { dueAt: c.dueAt } });
-        if (result.inserted) count++;
+        const dueRows = await tx.query(
+          "SELECT watch_json, timeout_at FROM watches WHERE case_id=? AND status='OPEN' AND next_poll_at<=?",
+          [key(c.caseId), nowDb],
+        );
+        const dueWatches = dueRows.map(r => {
+          const w = JSON.parse(decodeUtf8(r.watch_json)) as CaseWatch;
+          return {
+            watchId: w.watchId,
+            kind: w.kind,
+            targetId: w.targetId,
+            timeoutAt: w.timeoutAt,
+            timedOut: fromMysqlUtcDatetime(r.timeout_at) <= now,
+            ...(w.adapterId ? { adapterId: w.adapterId } : {}),
+            ...(w.metadata ? { metadata: w.metadata } : {}),
+          };
+        });
+        // Grouped and shared deadlines are consumed atomically by expireOverdueWatches.
+        const timedOutWatches = dueWatches.filter(w => w.timedOut && c.speakerId !== 'shared-thread' &&
+          !c.watches.find(active => active.watchId === w.watchId)?.barrier);
+        if (timedOutWatches.length) {
+          const targets = timedOutWatches.slice(0, 3).map(w => `${w.adapterId ?? w.kind} / ${w.targetId}`).join('、');
+          const total = timedOutWatches.length > 3 ? `等共 ${timedOutWatches.length} 项` : '';
+          const summary = `到期复查：${targets}${total}。有等待项已超时，结果仍未知。`;
+          const result = await enqueue(tx, c, { kind: 'OVERDUE_POLL',
+            dedupKey: 'overdue:' + c.caseId + ':' + c.dueAt,
+            payload: { dueAt: c.dueAt, timedOut: true, watches: timedOutWatches, summary } });
+          if (result.inserted) count++;
+        }
         await tx.execute("UPDATE watches SET next_poll_at=?, updated_at=? WHERE case_id=? AND status='OPEN' AND next_poll_at<=?",
-          [retryAt, toMysqlUtcDatetime(now), key(c.caseId), toMysqlUtcDatetime(now)]);
+          [retryAt, nowDb, key(c.caseId), nowDb]);
         await tx.execute('UPDATE cases SET due_at=?,updated_at=? WHERE case_id=?',
-          [retryAt, toMysqlUtcDatetime(now), key(c.caseId)]);
+          [retryAt, nowDb, key(c.caseId)]);
       }
       return count;
     });

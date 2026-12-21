@@ -2,11 +2,14 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, readFileSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { Experiences } from '../../colleague/engineering/learning.ts';
+import { Experiences, matchesAllowedScope, parseAllowedScopes } from '../../colleague/engineering/learning.ts';
+import { Review, evidenceCommands } from '../../colleague/engineering/completion.ts';
 import { buildLinuxContainerArgs, MacosSeatbeltIsolationDriver, type IsolationSpec } from '../../runtime/src/index.ts';
+import { createModelProxy } from '../lab/model-proxy.ts';
 import { memoryPartition } from '../lab/memory.ts';
-import { stageSkills } from '../lab/skills.ts';
+import { stageHubSkills, stageSkills } from '../lab/skills.ts';
 import { openLab } from '../index.ts';
+import { listen } from '../server.ts';
 import { scratch } from './delivery-fixture.ts';
 import { bash, identity, outputs, upstream, using } from './fixture.ts';
 
@@ -23,6 +26,32 @@ it.each([undefined, 'false'])('refuses fixture drivers even with offline mode wh
     .rejects.toThrow('TEST_DRIVER_DISABLED');
   expect(verify).not.toHaveBeenCalled();
   expect(prepareLaunch).not.toHaveBeenCalled();
+});
+
+it('stages executable read-only scripts and keeps skill documentation owner-readable only', () => {
+  const dest = scratch(), name = 'mode-check';
+  expect(stageHubSkills(dest, [{ name, markdown: '---\nname: mode-check\ndescription: Check files\n---\n',
+    files: { 'scripts/nested/run.sh': 'exit 0', 'references/readme.md': 'docs', 'tools/check': '#!/bin/sh\nexit 0' },
+    scripts: { 'run.sh': '#!/bin/sh\nexit 0' } }])).toEqual([name]);
+  const mode = (path: string) => statSync(join(dest, name, path)).mode & 0o777;
+  for (const path of ['scripts/run.sh', 'scripts/nested/run.sh', 'tools/check']) expect(mode(path)).toBe(0o500);
+  for (const path of ['SKILL.md', 'references/readme.md']) expect(mode(path)).toBe(0o400);
+  expect(spawnSync(join(dest, name, 'scripts/run.sh')).status).toBe(0);
+});
+
+it('keeps edits dirty after trivial shell commands and excludes them from experience evidence', () => {
+  const review = new Review();
+  review.record('edit', {}, {}, '');
+  for (const command of ['echo test && true', 'echo test || :', 'echo "test && verify"; exit 0', 'true', ':', 'exit 0',
+    'pwd', 'ls', 'cat test', 'head test', 'tail test', 'stat test', 'wc test', 'grep test', 'rg test', 'find test']) {
+    expect(evidenceCommands(command)).toEqual([]);
+    review.record('bash', { command }, { exitCode: 0 }, '');
+  }
+  expect(review.evidence()).toEqual([]);
+  expect(review.next()).toContain('尚未验证');
+  review.record('bash', { command: 'echo testing && npm test' }, { exitCode: 0 }, '');
+  expect(review.evidence()).toMatchObject([{ result: 'pass' }]);
+  expect(review.next()).toBeUndefined();
 });
 
 it('rejects invalid, lost-update and retired revisions, caps active hints and keeps the original verification time', () => {
@@ -139,3 +168,123 @@ it.runIf(process.platform === 'darwin' || process.env.DETENT_PHYSICAL_LINUX === 
     expect(outputs(model.requests.at(-1)!)[0]).toContain('confined');
     expect(readFileSync(join(caller.history, 'positive'), 'utf8')).toBe('visible');
   });
+
+it('supports 2000-char multiline experiences and filters shared experiences by DETENT_EXPERIENCE_ALLOWED_SCOPES before ranking', () => {
+  const dir = scratch(), sharedDir = scratch();
+  const personal = new Experiences(dir);
+  const shared = new Experiences(sharedDir);
+  const longPattern = 'line-one\n' + 'x'.repeat(1500);
+  const saved = personal.record({
+    ...note,
+    id: 'long-note',
+    pattern: longPattern,
+    discriminatingChecks: ['check-a\ncheck-b'],
+    counterexamples: ['counter-a\ncounter-b'],
+  }, evidence);
+  expect(saved.pattern).toBe(longPattern);
+  expect(() => personal.record({ ...note, id: 'too-long', pattern: 'y'.repeat(2001) }, evidence)).toThrow();
+  expect(() => personal.record({ ...note, id: 'bad-ctrl', pattern: 'ok\u0000bad' }, evidence)).toThrow();
+
+  shared.record({ ...note, id: 'team-a-note', scope: 'domain:ops:order_api', title: 'helm drift' }, evidence);
+  shared.record({ ...note, id: 'team-b-note', scope: 'domain:finance:billing', title: 'helm drift' }, evidence);
+  const allowed = parseAllowedScopes('domain:ops:*')!;
+  expect(matchesAllowedScope('domain:ops:order_api', allowed)).toBe(true);
+  expect(matchesAllowedScope('domain:finance:billing', allowed)).toBe(false);
+  expect(parseAllowedScopes('')!.size).toBe(0);
+  const ctx = personal.context(Date.now(), 'helm drift', {
+    sharedStore: shared,
+    sharedAllowScope: n => matchesAllowedScope(n.scope, allowed),
+    fallbackRecent: false,
+  });
+  expect(ctx).toContain('team-a-note');
+  expect(ctx).not.toContain('team-b-note');
+});
+
+it('syncs native history cross-pod, honors activeLease without double-acquire, preserves structured commitments, and refunds 5xx/timeout model-proxy quota', async () => {
+  const memoryDir = scratch();
+  const order: string[] = [];
+  const savedSnapshots: string[] = [];
+  let leaseAcquired = 0;
+  let leaseReleased = 0;
+  const sessionLeaseStore = {
+    acquire: async () => { leaseAcquired++; return { sessionWriterEpoch: 99 }; },
+    verify: async (_sk: string, owner: string, epoch: number) => owner === 'pod-owner' && epoch === 7,
+    release: async () => { leaseReleased++; },
+  };
+  const model = await upstream(req => {
+    const body = JSON.stringify(req.messages);
+    return body.includes('D-CARD-1') ? 'seen-commitment' : 'ok';
+  });
+  const sharedExperienceDir = scratch();
+  const lab = using(await openLab({
+    ...model.config,
+    memoryDir,
+    sessionId: 'sess-sync-1',
+    labTtlMs: 2 * 3_600_000,
+    maxModelRequests: 10,
+    maxOutputTokensPerRequest: 2048,
+    maxTotalOutputTokens: 20_000,
+    sharedExperienceDir,
+    writerOwner: 'pod-owner',
+    sessionLeaseStore,
+    historySync: {
+      load: async (_sk, historyDir) => {
+        order.push('load');
+        mkdirSync(join(historyDir, 'sessions'), { recursive: true, mode: 0o700 });
+        writeFileSync(join(historyDir, 'restored-marker'), 'from-store', { mode: 0o600 });
+      },
+      save: async (_sk, historyDir) => {
+        order.push('save');
+        savedSnapshots.push(readFileSync(join(historyDir, 'restored-marker'), 'utf8'));
+      },
+    },
+  }, who, async () => true));
+  expect(order).toEqual(['load']);
+  const activeLease = { sessionKey: lab.sessionKey, writerOwner: 'pod-owner', epoch: 7 };
+  const commitment = JSON.stringify({ id: 'D-CARD-1', status: 'committed', target: '/workspace/app' });
+  const result = await lab.run('status check', [commitment], 'deliv-1', activeLease);
+  expect(result.finalResponse).toBe('seen-commitment');
+  expect(order).toEqual(['load', 'save']);
+  expect(savedSnapshots).toEqual(['from-store']);
+  expect(leaseAcquired).toBe(0);
+  expect(leaseReleased).toBe(0);
+  const ctx = JSON.parse(readFileSync(join(lab.workspace, '../context.json'), 'utf8')) as {
+    commitments: string[]; permissionDomain: string; projectId: string;
+  };
+  expect(ctx.commitments).toEqual([commitment]);
+  expect(ctx.permissionDomain).toBe(who.permissionDomain);
+  expect(ctx.projectId).toBe(String(who.projectId));
+
+  // Verify model-proxy refunds pre-deducted requests on upstream 5xx and timeout (not completing).
+  let mode: '500' | 'hang' | 'ok' = '500';
+  const flaky = using(await listen(async (_req, res) => {
+    if (mode === '500') { res.writeHead(500).end('boom'); return; }
+    if (mode === 'hang') { await new Promise(r => setTimeout(r, 400)); if (!res.destroyed) res.writeHead(200).end(); return; }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.end('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+  }));
+  const proxy = using(await createModelProxy({ apiKey: 'k', baseUrl: flaky.url, upstreamTimeoutMs: 80 }));
+  const grant = proxy.issue({
+    sessionId: 'refund-test',
+    allowedModels: ['m'],
+    maxRequests: 1,
+    maxOutputTokensPerRequest: 100,
+    maxTotalOutputTokens: 100,
+    ttlMs: 2 * 3_600_000,
+  });
+  const call = () => fetch(proxy.url + '/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': grant.token, 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'm', max_tokens: 50, stream: true, messages: [] }),
+  });
+  expect((await call()).status).toBe(502);
+  expect(grant.usage()).toEqual({ requests: 0, outputTokens: 0 });
+  mode = 'hang';
+  expect((await call()).status).toBe(504);
+  expect(grant.usage()).toEqual({ requests: 0, outputTokens: 0 });
+  mode = 'ok';
+  const okRes = await call();
+  expect(okRes.status).toBe(200);
+  await okRes.text();
+  expect(grant.usage().requests).toBe(1);
+});

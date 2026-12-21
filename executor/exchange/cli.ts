@@ -1,22 +1,39 @@
 import { spawn } from 'node:child_process';
-import { evaluateExpr, getJsonPointer, parseSafeJson, type EvalContext } from '../adapters/json-safety.ts';
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { getJsonPointer, parseSafeJson } from '../adapters/json-safety.ts';
 import { redactSecretsOnly } from '../connectors/types.ts';
 import { admitCliRequest, type PinnedCliConnectionEnvelope, type ResolvedConnection, type ResourceSlot } from './envelope.ts';
 import { scrub } from './http.ts';
+import type { EphemeralSecretHandle, EphemeralSecretStore, EphemeralSecretValue } from './secrets.ts';
 
 export type CliRunner = (args: {
   binary: string;
   args: readonly string[];
   env: Record<string, string>;
   cwd?: string;
+  stdin?: string | Uint8Array;
   timeoutMs: number;
   maxOutputBytes: number;
   tailPadding?: number;
   responseMode?: 'json' | 'text' | 'tail';
   signal?: AbortSignal;
-}) => Promise<{ exitCode: number; stdout: string; stderr: string; truncated: boolean; timedOut?: boolean; signal?: NodeJS.Signals | null }>;
+}) => Promise<{
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  stdoutTruncated?: boolean;
+  stderrTruncated?: boolean;
+  timedOut?: boolean;
+  signal?: NodeJS.Signals | null;
+}>;
 
 export interface CliExchangeRequest {
+  authFromStep?: EphemeralSecretHandle;
+  secretFileOverrides?: Readonly<Record<string, keyof EphemeralSecretValue>>;
+  cwdOverride?: string;
   operationId: string;
   effect: 'read' | 'write';
   resourceType: string;
@@ -24,6 +41,8 @@ export interface CliExchangeRequest {
   templateParams?: ResourceSlot;
   args: readonly unknown[];
   env?: Record<string, string>;
+  stdin?: string | Uint8Array;
+  definitiveExitCodes?: readonly number[];
   responseMode?: 'json' | 'text' | 'tail';
   stripSecretFields?: boolean;
   timeoutMs?: number;
@@ -81,13 +100,10 @@ function lookupPath(doc: unknown, path: string): unknown {
   return cur;
 }
 
-export function expandCliArgs(rawArgs: readonly unknown[], resourceSlots: ResourceSlot, ctx: EvalContext = {},
-  templateParams: Record<string, unknown> = {}): string[] {
-  const combined: Record<string, unknown> = { ...ctx, ...templateParams };
+export function expandCliArgs(rawArgs: readonly string[], resourceSlots: ResourceSlot,
+  combined: Record<string, unknown> = {}): string[] {
   return rawArgs.map(item => {
-    const evaluated = evaluateExpr(item, ctx);
-    if (typeof evaluated !== 'string') return scalarArg(evaluated);
-    const expanded = evaluated.replace(/\{(resource|input|param|read|step|task|meta)\.([\w.-]+)\}/g, (_, scope: string, key: string) => {
+    const expanded = item.replace(/\{(resource|input|param|read|step|task|meta)\.([\w.-]+)\}/g, (_, scope: string, key: string) => {
       if (scope === 'resource') {
         if (!Object.hasOwn(resourceSlots, key)) throw Error('MISSING_RESOURCE_SLOT');
         return scalarArg(resourceSlots[key]);
@@ -148,30 +164,50 @@ class BoundedCollector {
   }
 }
 
-const defaultCliRunner: CliRunner = ({ binary, args, env, cwd, timeoutMs, maxOutputBytes, tailPadding = 0, responseMode, signal }) =>
+const defaultCliRunner: CliRunner = ({ binary, args, env, cwd, stdin, timeoutMs, maxOutputBytes, tailPadding = 0, responseMode, signal }) =>
   new Promise((resolve, reject) => {
     const tail = responseMode === 'tail';
-    const stdout = new BoundedCollector(maxOutputBytes, tail, tailPadding);
-    const stderr = new BoundedCollector(maxOutputBytes, tail, tailPadding);
+    // Keep enough overlap to redact a credential spanning the output boundary.
+    const collect = () => new BoundedCollector(tail ? maxOutputBytes : maxOutputBytes + tailPadding, tail, tailPadding);
+    const stdout = collect();
+    const stderr = collect();
     let settled = false;
     let timedOut = false;
 
     const child = spawn(binary, [...args], {
       shell: false,
+      detached: true,
       cwd,
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: [stdin !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
+    if (stdin !== undefined && child.stdin) {
+      child.stdin.on('error', () => {});
+      child.stdin.end(stdin);
+    }
+
+    const killGroup = () => {
+      if (child.pid !== undefined) {
+        try { process.kill(-child.pid, 'SIGKILL'); return; }
+        catch (err) {
+          if ((err as NodeJS.ErrnoException).code === 'ESRCH') return;
+        }
+      }
+      try { child.kill('SIGKILL'); }
+      catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ESRCH') return;
+      }
+    };
 
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      killGroup();
     }, timeoutMs);
     timer.unref?.();
 
     const onAbort = () => {
       timedOut = true;
-      child.kill('SIGKILL');
+      killGroup();
     };
     if (signal) {
       if (signal.aborted) onAbort();
@@ -197,10 +233,14 @@ const defaultCliRunner: CliRunner = ({ binary, args, env, cwd, timeoutMs, maxOut
       if (settled) return;
       settled = true;
       cleanup();
+      const stdoutText = stdout.text();
+      const stderrText = stderr.text();
       resolve({
         exitCode: code ?? -1,
-        stdout: stdout.text(),
-        stderr: stderr.text(),
+        stdout: stdoutText,
+        stderr: stderrText,
+        stdoutTruncated: stdout.truncated,
+        stderrTruncated: stderr.truncated,
         truncated: stdout.truncated || stderr.truncated,
         timedOut,
         signal: exitSignal,
@@ -209,14 +249,17 @@ const defaultCliRunner: CliRunner = ({ binary, args, env, cwd, timeoutMs, maxOut
   });
 
 function buildMinimalEnv(envelope: PinnedCliConnectionEnvelope, connection: ResolvedConnection,
-  envInjections: Record<string, string> | undefined, extraEnv: Record<string, string> | undefined): Record<string, string> {
+  envInjections: Record<string, string> | undefined, extraEnv: Record<string, string> | undefined,
+  isolatedDirs: { homeDir: string; tmpDir: string }): Record<string, string> {
   const result: Record<string, string> = {
     PATH: DEFAULT_PATH,
+    HOME: isolatedDirs.homeDir,
+    TMPDIR: isolatedDirs.tmpDir,
     LANG: 'C.UTF-8',
     LC_ALL: 'C.UTF-8',
   };
   for (const [k, v] of Object.entries(envelope.staticEnv ?? {})) {
-    if (isForbiddenEnvKey(k, true) || /[\0\r\n]/.test(v)) throw Error('ENV_DENIED');
+    if (k === 'HOME' || k === 'TMPDIR' || isForbiddenEnvKey(k, true) || /[\0\r\n]/.test(v)) throw Error('ENV_DENIED');
     result[k] = v;
   }
   for (const [k, v] of Object.entries(extraEnv ?? {})) {
@@ -236,11 +279,21 @@ function buildMinimalEnv(envelope: PinnedCliConnectionEnvelope, connection: Reso
   return result;
 }
 
+export function cliTimeout(connection: ResolvedConnection, limit: number) {
+  if (connection.envelope.carrier !== 'pinned-cli') throw Error('WRONG_CARRIER');
+  return Math.min(MAX_TIMEOUT_MS, Math.max(limit, connection.envelope.defaultTimeoutMs));
+}
+
 export async function executePinnedCli(connection: ResolvedConnection, req: CliExchangeRequest,
-  runtime: { beforeSend?: () => Promise<void>; extraSecrets?: readonly string[]; proofIds?: readonly string[] } = {}): Promise<CliExchangeResult> {
+  runtime: { beforeSend?: () => Promise<void>; extraSecrets?: readonly string[]; proofIds?: readonly string[];
+    secrets?: EphemeralSecretStore; targetId?: string } = {}): Promise<CliExchangeResult> {
   const { envelope } = connection;
   if (envelope.carrier !== 'pinned-cli') throw Error('WRONG_CARRIER');
-  const stringArgs = req.args.map(scalarArg);
+  const prefixLength = envelope.operations.find(o => o.id === req.operationId)?.argsTemplate.length ?? 0;
+  const stringArgs = req.args.map((arg, i) => {
+    if (i >= prefixLength && typeof arg !== 'string') throw Error('ARG_DENIED');
+    return scalarArg(arg);
+  });
   const { op, args } = admitCliRequest(envelope, {
     operationId: req.operationId,
     effect: req.effect,
@@ -249,73 +302,121 @@ export async function executePinnedCli(connection: ResolvedConnection, req: CliE
     templateParams: req.templateParams,
     args: stringArgs,
   });
-  const env = buildMinimalEnv(envelope, connection, op.envInjections, req.env);
-  const secrets = [...connection.allSecrets, ...Object.values(connection.secrets), ...runtime.extraSecrets ?? []];
-  const timeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(1, req.timeoutMs ?? envelope.defaultTimeoutMs));
-  const maxOutputBytes = Math.min(MAX_OUTPUT_BYTES, Math.max(1, req.maxOutputBytes ?? envelope.maxOutputBytes));
-  const tailPadding = Math.max(65536, ...secrets.map(s => Buffer.byteLength(s)));
-  const responseMode = req.responseMode ?? 'json';
-  const read = req.effect === 'read';
-  await runtime.beforeSend?.();
+  if (req.cwdOverride !== undefined) {
+    if (!isAbsolute(req.cwdOverride) || req.cwdOverride.includes('\0')) throw Error('INVALID_CLI_CWD');
+    if (op.allowRepoSnapshot !== true) throw Error('REPO_SNAPSHOT_DENIED');
+  }
+  if (req.stdin !== undefined) {
+    const stdinBytes = typeof req.stdin === 'string' ? Buffer.byteLength(req.stdin) : req.stdin.byteLength;
+    if (stdinBytes > MAX_OUTPUT_BYTES) throw Error('INVALID_CLI_STDIN');
+  }
+  const isolatedRoot = mkdtempSync(join(tmpdir(), 'detent-cli-'));
+  const homeDir = join(isolatedRoot, 'home');
+  const tmpDir = join(isolatedRoot, 'tmp');
   try {
-    const run = connection.cliRunner ?? defaultCliRunner;
-    const raw = await run({
-      binary: envelope.binary,
-      args,
-      env,
-      cwd: envelope.cwd,
-      timeoutMs,
-      maxOutputBytes,
-      tailPadding,
-      responseMode,
-      signal: req.signal,
-    });
-    const trimTail = (text: string) => {
-      const redacted = Buffer.from(redactSecretsOnly(text, secrets), 'utf8');
-      if (responseMode !== 'tail') return { text: redacted.toString('utf8'), clipped: false };
-      return {
-        text: redacted.subarray(-maxOutputBytes).toString('utf8').replace(/^\ufffd+/, ''),
-        clipped: redacted.length > maxOutputBytes,
-      };
-    };
-    const stdoutClean = trimTail(raw.stdout);
-    const stderrClean = trimTail(raw.stderr);
-    const cleanStdout = stdoutClean.text;
-    const cleanStderr = stderrClean.text;
-    const truncated = raw.truncated || stdoutClean.clipped || stderrClean.clipped;
-    if (raw.timedOut || raw.signal) {
-      throw Error(read ? 'CLI_TIMEOUT' : 'SEND_UNCERTAIN');
+    chmodSync(isolatedRoot, 0o700);
+    mkdirSync(homeDir, { mode: 0o700 });
+    mkdirSync(tmpDir, { mode: 0o700 });
+    const env = buildMinimalEnv(envelope, connection, op.envInjections, req.env, { homeDir, tmpDir });
+    const secrets = [...connection.allSecrets, ...Object.values(connection.secrets), ...runtime.extraSecrets ?? []];
+    const files = Object.entries(op.secretFiles ?? {});
+    const overrides = new Map<string, string>();
+    if (req.secretFileOverrides && !req.authFromStep) throw Error('SECRET_BINDING_MISMATCH');
+    if (req.authFromStep) {
+      if (!runtime.secrets || !runtime.targetId || !files.length) throw Error('MISSING_SECRET');
+      const mapping = Object.entries(req.secretFileOverrides ?? {});
+      if (req.secretFileOverrides ? !mapping.length : files.length !== 1) throw Error('SECRET_BINDING_MISMATCH');
+      if (mapping.some(([k, field]) => !Object.hasOwn(op.secretFiles!, k) || !['username', 'password', 'token'].includes(field)))
+        throw Error('ENV_DENIED');
+      const ephemeral = runtime.secrets.consume(req.authFromStep, { consumerBinding: envelope.binding,
+        targetId: runtime.targetId, purpose: 'http-auth', operationId: req.operationId });
+      for (const v of Object.values(ephemeral)) if (v) secrets.push(v);
+      if (!mapping.length) overrides.set(files[0][0], ephemeral.token ?? ephemeral.password ?? '');
+      for (const [key, field] of mapping) overrides.set(key, ephemeral[field] ?? '');
     }
-    const ok = raw.exitCode === 0;
-    let data: unknown;
-    if (responseMode === 'json' && raw.stdout.trim() && !truncated) {
-      try {
-        data = scrub(parseSafeJson(raw.stdout, { maxBytes: maxOutputBytes }), secrets,
-          req.stripSecretFields !== false, runtime.proofIds);
-      } catch {
-        if (ok) throw Error('INVALID_CLI_JSON');
+    for (const [key, name] of files) {
+      if (isForbiddenEnvKey(key, false) || Object.hasOwn(env, key)) throw Error('ENV_DENIED');
+      const value = overrides.get(key) ?? connection.secrets[name];
+      if (!value) throw Error('MISSING_SECRET');
+      const path = join(isolatedRoot, key);
+      writeFileSync(path, value, { mode: 0o400, flag: 'wx' });
+      env[key] = path;
+      secrets.push(value, JSON.stringify(value).slice(1, -1), value.trim(), path);
+    }
+    const timeoutMs = Math.min(MAX_TIMEOUT_MS, Math.max(1, req.timeoutMs ?? envelope.defaultTimeoutMs));
+    const maxOutputBytes = Math.min(MAX_OUTPUT_BYTES, envelope.maxOutputBytes, Math.max(1, req.maxOutputBytes ?? envelope.maxOutputBytes));
+    const tailPadding = Math.max(65536, ...secrets.map(s => Buffer.byteLength(s)));
+    const responseMode = req.responseMode ?? 'json';
+    const read = req.effect === 'read';
+    await runtime.beforeSend?.();
+    try {
+      const run = connection.cliRunner ?? defaultCliRunner;
+      const raw = await run({
+        binary: envelope.binary,
+        args,
+        env,
+        cwd: req.cwdOverride ?? envelope.cwd,
+        stdin: req.stdin,
+        timeoutMs,
+        maxOutputBytes,
+        tailPadding,
+        responseMode,
+        signal: req.signal,
+      });
+      const clean = (text: string) => {
+        const redacted = Buffer.from(redactSecretsOnly(text, secrets), 'utf8');
+        if (responseMode !== 'tail') return {
+          text: redacted.subarray(0, maxOutputBytes).toString('utf8').replace(/\ufffd$/, ''),
+          clipped: redacted.length > maxOutputBytes || Buffer.byteLength(text) > maxOutputBytes,
+        };
+        return {
+          text: redacted.subarray(-maxOutputBytes).toString('utf8').replace(/^\ufffd+/, ''),
+          clipped: redacted.length > maxOutputBytes,
+        };
+      };
+      const stdoutClean = clean(raw.stdout);
+      const stderrClean = clean(raw.stderr);
+      const cleanStdout = stdoutClean.text;
+      const cleanStderr = stderrClean.text;
+      const stdoutTruncated = (raw.stdoutTruncated ?? raw.truncated) || stdoutClean.clipped;
+      const truncated = raw.truncated || stdoutClean.clipped || stderrClean.clipped;
+      if (raw.timedOut || raw.signal) {
+        throw Error(read ? 'CLI_TIMEOUT' : 'SEND_UNCERTAIN');
+      }
+      const ok = raw.exitCode === 0;
+      const definitive = !read && !ok && Boolean(req.definitiveExitCodes?.includes(raw.exitCode));
+      let data: unknown;
+      if (responseMode === 'json' && raw.stdout.trim() && !stdoutTruncated) {
+        try {
+          data = scrub(parseSafeJson(raw.stdout, { maxBytes: maxOutputBytes }), secrets,
+            req.stripSecretFields !== false, runtime.proofIds);
+        } catch {
+          if (ok) throw Error('INVALID_CLI_JSON');
+          data = cleanStdout;
+        }
+      } else if (responseMode === 'tail' || responseMode === 'text' || stdoutTruncated) {
         data = cleanStdout;
       }
-    } else if (responseMode === 'tail' || responseMode === 'text' || truncated) {
-      data = cleanStdout;
+      return {
+        exitCode: raw.exitCode,
+        ok,
+        definitive,
+        stdout: cleanStdout,
+        stderr: cleanStderr,
+        data,
+        truncated,
+        timedOut: raw.timedOut,
+      };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      const message = err instanceof Error ? err.message : '';
+      if (message === 'SEND_UNCERTAIN' || message === 'INVALID_CLI_JSON' || message === 'CLI_TIMEOUT') {
+        throw err;
+      }
+      if (code === 'ENOENT' || code === 'EACCES') throw Error('CLI_NOT_EXECUTABLE');
+      throw Error(read ? 'CLI_FAILED' : 'SEND_UNCERTAIN');
     }
-    return {
-      exitCode: raw.exitCode,
-      ok,
-      definitive: false,
-      stdout: cleanStdout,
-      stderr: cleanStderr,
-      data,
-      truncated,
-      timedOut: raw.timedOut,
-    };
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    const message = err instanceof Error ? err.message : '';
-    if (message === 'SEND_UNCERTAIN' || message === 'INVALID_CLI_JSON' || message === 'CLI_TIMEOUT') {
-      throw err;
-    }
-    if (code === 'ENOENT' || code === 'EACCES') throw Error('CLI_NOT_EXECUTABLE');
-    throw Error(read ? 'CLI_FAILED' : 'SEND_UNCERTAIN');
+  } finally {
+    rmSync(isolatedRoot, { recursive: true, force: true });
   }
 }

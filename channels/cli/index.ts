@@ -5,16 +5,27 @@ import { assemble, lookupReply, parseShortCodeReply } from '../../gitlab/src/ind
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { digest } from '../../executor/seal.ts';
 import type { Authority } from '../../executor/change.ts';
+import type { ApprovalVerifier } from '../approvals.ts';
 import { decide, reconcile } from '../executor.ts';
 import { partition, type Colleague, type Partition } from '../colleague.ts';
 
-export const localAuthority: Authority = async (c, thread, raw) => {
-  const uid = userInfo().uid;
-  if (!process.stdin.isTTY || !process.stdout.isTTY || c.owner.channel !== 'cli' ||
-      thread.id !== digest(c.owner) || thread.root !== uid || uid !== process.getuid?.() ||
-      parseShortCodeReply(raw) !== c.id || !visible(c.owner.audience,
-        classification.parse(process.env.DETENT_CLI_CEILING ?? 'confidential'))) throw Error('LOCAL_IDENTITY_REQUIRED');
-  return 'uid:' + uid;
+const cliApprovalVerifier: ApprovalVerifier = {
+  kind: 'cli',
+  async verify({ change, thread, source, challengeDigest }) {
+    const uid = userInfo().uid;
+    if (!process.stdin.isTTY || !process.stdout.isTTY || change.owner.channel !== 'cli' ||
+        thread.id !== digest(change.owner) || thread.root !== uid || uid !== process.getuid?.() ||
+        parseShortCodeReply(source) !== change.id || !visible(change.owner.audience,
+          classification.parse(process.env.DETENT_CLI_CEILING ?? 'confidential'))) throw Error('LOCAL_IDENTITY_REQUIRED');
+    return { challengeDigest, approverId: 'uid:' + uid, approved: true, assurance: 'local-tty' };
+  },
+};
+
+export const localAuthority: Authority = async (c, thread, raw, mode) => {
+  const challengeDigest = digest({ change: c, thread, source: raw });
+  const decision = await cliApprovalVerifier.verify({ change: c, thread, source: raw, mode, challengeDigest });
+  if (!decision.approved) throw Error('LOCAL_IDENTITY_REQUIRED');
+  return decision.approverId;
 };
 
 export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; domain?: string; audience?: string },

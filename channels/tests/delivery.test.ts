@@ -13,23 +13,25 @@ import { trialLedger } from '../../executor/tests/delivery-fixture.ts';
 import { policy } from '../../executor/tests/hub-fixture.ts';
 import { using } from '../../executor/tests/fixture.ts';
 import type { Colleague, Partition } from '../colleague.ts';
-import { gitlabAuthority } from '../gitlab/delivery.ts';
+import { deliveries, gitlabApprovalVerifier, gitlabAuthority, parseMinApproverAccessLevel } from '../gitlab/delivery.ts';
 import { webhook } from '../gitlab/index.ts';
 import { cli, localAuthority } from '../cli/index.ts';
 
 const event = { object_kind: 'issue', project: { id: 1 }, user: { id: 7 }, object_attributes: { id: 2, iid: 2, action: 'open' } };
 afterEach(() => vi.useRealTimers());
-function setup() {
+function setup(internalNotesVerified = false) {
   const receiptDir = mkdtempSync(join(tmpdir(), 'decisions-'));
   using({ close: () => rmSync(receiptDir, { recursive: true, force: true }) });
   const notes: Note[] = [], thread: Note[] = [];
   const state = { post: 0, updates: 0, fail: '', member: 40, bot: false, visibility: 'private', created: 0 };
-  const client = new GitLabClient({ baseUrl: 'https://git.example', readToken: 'read-secret', collabToken: 'write-secret',
+  const client = new GitLabClient({ baseUrl: 'https://git.example', readToken: 'read-secret', collabToken: 'write-secret', internalNotesVerified,
     async fetch(url, init) {
       const path = new URL(String(url)).pathname;
       if (path.includes('/members/all/')) return Response.json({ id: 7, state: 'active', access_level: state.member, bot: state.bot });
       if (path.endsWith('/projects/1')) return Response.json({ id: 1, visibility: state.visibility });
       if (path.endsWith('/issues/2')) return Response.json({ iid: 2, author: { id: 7 }, title: 'inspect', confidential: false });
+      if (path.endsWith('/issues/55')) return Response.json({ iid: 55, project_id: 1, confidential: true });
+      if (path.endsWith('/merge_requests/3')) return Response.json({ iid: 3, project_id: 1 });
       const id = Number(path.split('/').at(-1));
       const discussion = { id: 'thread', individual_note: false, notes: thread };
       if (init?.method === 'GET') {
@@ -45,7 +47,8 @@ function setup() {
         saved.body = body;
         return Response.json(saved);
       }
-      const note = { body, id: path.endsWith('/discussions') ? 10 : 11, author: { id: 88 }, internal: false, system: false };
+      const note = { body, id: path.endsWith('/discussions') ? 10 : 11, author: { id: 88 },
+        internal: JSON.parse(String(init!.body)).internal === true, system: false };
       if (path.endsWith('/discussions')) {
         state.created++;
         thread.push(note);
@@ -61,6 +64,139 @@ function setup() {
     cardKey: crypto.randomUUID(), secret: 'hook-secret', receiptDir };
   return { settings, state, notes, thread };
 }
+
+async function preparedCard(channel: string, internal = false, minApproverAccessLevel?: number) {
+  const fixture = setup(internal);
+  const settings = { ...fixture.settings, minApproverAccessLevel };
+  const owner: Partition = { channel, permissionDomain: 'ops', projectId: '1',
+    topic: channel === 'gitlab' ? 'issue/2' : channel + '/task', threadScope: 'timeline',
+    speakerId: channel === 'gitlab' ? '7' : 'system:' + channel, audience: 'confidential', internal };
+  const base = 'a'.repeat(40);
+  const { ledger } = trialLedger();
+  const executor = new Executor(new Seals(settings.receiptDir, crypto.randomUUID()), ledger, { assertNotHeld: async () => 0 },
+    [{ policy, origin: 'gateway', endpoint: {
+      read: async () => ({ contract: 'detent-cas-v1', version: base, stop: '暂停', stopVerified: true, state: {} }),
+      send: vi.fn(), lookup: async () => undefined, healthy: async () => true,
+    } }], gitlabAuthority(settings));
+  const change = await executor.prepare(owner, policy.operation, { base, files: { 'projects/z.yml': 'value' } });
+  return { ...fixture, settings, owner, executor, change, delivery: deliveries(settings, executor) };
+}
+
+it('recovers a signed discussion after a lost response on a replica with a different receipt directory', async () => {
+  const { settings, owner, executor, change, state } = await preparedCard('gitlab');
+  const seals = new Map<string, { body: string; mac: string }>();
+  const sealBackend = {
+    async putOnce(id: string, body: string, mac: string) {
+      if (seals.has(id)) throw Object.assign(Error('duplicate'), { code: 'ER_DUP_ENTRY' });
+      seals.set(id, { body, mac });
+    },
+    get: async (id: string) => seals.get(id), retire: vi.fn(), putFence: vi.fn(),
+  };
+  const create = settings.client.createDiscussion.bind(settings.client);
+  vi.spyOn(settings.client, 'createDiscussion').mockImplementationOnce(async (...args) => {
+    await create(...args);
+    throw Error('LOST');
+  });
+  const first = deliveries({ ...settings, sealBackend }, executor);
+  await expect(first.preview(change.id, owner, async () => {})).rejects.toThrow('LOST');
+  const second = deliveries({ ...settings, receiptDir: setup().settings.receiptDir, sealBackend }, executor);
+  await second.preview(change.id, owner, async () => {});
+  expect(state.created).toBe(1);
+  expect(executor.thread(change.id).id).toBe('thread');
+  expect(sealBackend.retire).not.toHaveBeenCalled();
+});
+
+it('rechecks the original internal note and the separate approval discussion on update and settlement', async () => {
+  const { settings, notes, change, owner, delivery, executor, state } = await preparedCard('gitlab', true);
+  const source = { id: 5, author: event.user, body: '核对', system: false, internal: true };
+  notes.push(source);
+  await delivery.preview(change.id, owner, async () => {}, false, source.id);
+  const replica = deliveries(settings, executor);
+  const resolve = vi.spyOn(settings.client, 'resolveWriteAudience');
+  const check = () => expect(resolve).toHaveBeenCalledWith(1, { kind: 'issue', iid: 2 },
+    expect.objectContaining({ internal: true, discussionId: 'thread', sourceNoteId: source.id }));
+  await replica.onReconcileUpdate(change, { execution: 'unknown', delivery: 'blocked' }, true);
+  check();
+  resolve.mockClear();
+  const updates = state.updates;
+  source.internal = false;
+  await expect(replica.onReconcileSettled(change, { execution: 'confirmed', delivery: 'done' })).rejects.toThrow('AUDIENCE_CHANGED');
+  expect(state.updates).toBe(updates);
+  source.internal = true;
+  resolve.mockClear();
+  await replica.onReconcileSettled(change, { execution: 'confirmed', delivery: 'done' });
+  check();
+  expect(state.updates).toBe(updates + 1);
+});
+
+it('allows a Developer to reject only at the configured minimum', async () => {
+  expect(parseMinApproverAccessLevel()).toBeUndefined();
+  expect(parseMinApproverAccessLevel(' 30 ')).toBe(30);
+  expect(parseMinApproverAccessLevel('50')).toBe(50);
+  for (const invalid of ['29', '30.5', '51', '30x']) {
+    expect(() => parseMinApproverAccessLevel(invalid)).toThrow('INVALID_MIN_ACCESS_LEVEL');
+  }
+  const { settings, state, owner, change, executor, delivery } = await preparedCard('gitlab');
+  await delivery.preview(change.id, owner, async () => {});
+  state.member = 30;
+  const room = { ...owner, threadScope: 'discussion/thread' };
+  await expect(delivery.reply(change.id, 'reject', room, 33, async () => {})).rejects.toThrow('NOT_HUMAN');
+  const configured = deliveries({ ...settings, minApproverAccessLevel: 30 }, executor);
+  await configured.reply(change.id, 'reject', room, 33, async () => {});
+  await expect(delivery.reply(change.id, 'approve', room, 34, async () => {})).rejects.toThrow('ALREADY_REJECTED');
+});
+
+it('binds one confidential webhook card without changing its owner and verifies the Developer vote there', async () => {
+  const { settings, state, thread, owner, change, executor } = await preparedCard('webhook', false, 30);
+  const create = vi.spyOn(settings.client, 'createIssue').mockResolvedValue({
+    iid: 55, project_id: 1, confidential: true, labels: [], web_url: '',
+  });
+  const handler = using(webhook({ ...settings, brain: { executor } as unknown as Colleague }));
+  await expect(handler.previewChange(change.id, owner, async () => false)).rejects.toThrow('AUDIENCE_CHANGED');
+  expect(create).not.toHaveBeenCalled();
+  for (let i = 0; i < 2; i++) expect(await handler.previewChange(change.id, owner, async () => true)).toBe('restricted');
+  expect(create).toHaveBeenCalledExactlyOnceWith(1, expect.objectContaining({ confidential: true }));
+  expect(state.created).toBe(1);
+  expect(executor.change(change.id).owner).toEqual(owner);
+  const bound = executor.thread(change.id);
+  expect(bound.approvalLocation).toEqual({ projectId: 1, topic: { kind: 'issue', iid: 55 } });
+  state.member = 30;
+  const at = new Date().toISOString();
+  thread.push({ id: 51, body: '同意 ' + change.id, author: event.user, system: false, internal: false,
+    created_at: at, updated_at: at, type: 'DiscussionNote' });
+  const raw = JSON.stringify({ id: 51, speaker: 7 });
+  await expect(gitlabAuthority({ ...settings, minApproverAccessLevel: undefined })(change, bound, raw)).rejects.toThrow('NOT_HUMAN');
+  vi.stubEnv('GITLAB_MIN_ACCESS_LEVEL', '30');
+  const verifier = gitlabApprovalVerifier({ ...settings, minApproverAccessLevel: undefined });
+  await expect(verifier.verify({ change, thread: bound, source: raw, challengeDigest: 'challenge' }))
+    .resolves.toMatchObject({ approved: true, approverId: 'gitlab:7' });
+  await expect(executor.authorizeVote(change.id, raw)).resolves.toMatchObject({ ready: true });
+});
+
+it('settles a delegated wakeup without trying to edit a nonexistent GitLab discussion', async () => {
+  const { settings, owner, change, executor } = await preparedCard('schedule');
+  executor.bind(change.id, owner, 'policy:propose', 0);
+  const onCardSettled = vi.fn();
+  const delivery = deliveries({ ...settings, onCardSettled }, executor);
+  const read = vi.spyOn(settings.client, 'getDiscussion');
+  await delivery.onReconcileUpdate(change, { execution: 'unknown', delivery: 'blocked' }, true);
+  await delivery.onReconcileSettled(change, { execution: 'confirmed', delivery: 'done' });
+  expect(onCardSettled).toHaveBeenCalledOnce();
+  expect(read).not.toHaveBeenCalled();
+});
+
+it('limits scheduled approval cards to verified, allowed destinations including MRs', async () => {
+  const { state, owner, change, delivery, executor } = await preparedCard('schedule');
+  const preview = (projectId: number) => delivery.preview(change.id, owner, async () => {}, false, undefined,
+    { projectId, topic: { kind: 'mr', iid: 3 } });
+  await expect(preview(9)).rejects.toThrow('WRONG_TOPIC');
+  state.visibility = 'public';
+  await expect(preview(1)).rejects.toThrow('WRONG_AUDIENCE');
+  expect(state.created).toBe(0);
+  state.visibility = 'private';
+  expect(await preview(1)).toBe('waiting_approval');
+  expect(executor.thread(change.id).approvalLocation).toEqual({ projectId: 1, topic: { kind: 'mr', iid: 3 } });
+});
 
 it.each(['auth', 'lost', 'ambiguous'])('coordinates progress and final delivery after %s', async fail => {
   vi.useFakeTimers();
@@ -106,7 +242,7 @@ it.each(['confirmed', 'unknown'])('keeps the colleague diagnosis alongside a %s 
   const { settings, notes } = setup();
   const diagnostic = '**AI 研判**\n\n缓存未刷新，已核实上游版本。';
   const executor = {
-    change: () => ({ operation: 'run', payload: {} }), voted: () => false,
+    change: () => ({ id: 'D-12345678', operation: 'run', payload: {}, delegateReady: true }), voted: () => false,
     available: () => [{ policy: { operation: 'run', delegatedAutoApprove: true, action: { kind: 'adapter' } } }],
     authorizeByPolicy: () => 'grant', commit: vi.fn(async () => ({ execution })),
   };
@@ -118,6 +254,36 @@ it.each(['confirmed', 'unknown'])('keeps the colleague diagnosis alongside a %s 
   expect(executor.commit).toHaveBeenCalledExactlyOnceWith('D-12345678', 'grant');
   const note = execution === 'confirmed' ? '执行端已确认策略授权的变更，业务结果仍需复查。' : '策略授权的变更尚未确认完成，请先查证执行结果。';
   expect(notes[0].body.split('\n\n<!--')[0]).toBe(diagnostic + '\n\n---\n' + note);
+});
+
+it('refuses delegated auto-approve when delegateReady is not explicitly true', async () => {
+  const { settings, thread } = setup();
+  const authorizeByPolicy = vi.fn(async () => 'grant');
+  const commit = vi.fn(async () => ({ execution: 'confirmed' }));
+  const executor = {
+    change: () => ({
+      id: 'D-12345678', operation: 'run', target: 'run', impact: 'update', units: 1,
+      expectedVersion: 'v1', unknowns: 'unknown', stop: 'revert', expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      payload: {}, owner: { channel: 'gitlab', permissionDomain: 'ops', projectId: 1, topic: 'issue/2', threadScope: 'timeline', speakerId: '7', audience: 'confidential', internal: false },
+    }),
+    bound: async () => false,
+    bind: async () => undefined,
+    thread: async () => ({ id: 'thread', root: 10, boundAt: 0 }),
+    status: async () => ({ execution: 'waiting', delivery: 'blocked' }),
+    voted: async () => false,
+    available: () => [{ policy: { operation: 'run', delegatedAutoApprove: true, action: { kind: 'adapter' } } }],
+    authorizeByPolicy,
+    commit,
+  };
+  const brain = { executor, async ask(_: Partition, __: string, ___: unknown, reference: (id: string) => void) {
+    reference('D-12345678');
+    return 'needs approval';
+  } } as unknown as Colleague;
+  expect(await webhook({ ...settings, brain })(event)).toBe(204);
+  expect(authorizeByPolicy).not.toHaveBeenCalled();
+  expect(commit).not.toHaveBeenCalled();
+  expect(thread).toHaveLength(1);
+  expect(thread[0].body).toContain('同意 D-12345678');
 });
 
 it('binds the bot card to one discussion and accepts only a fresh, unedited, eligible human decision', async () => {
@@ -227,7 +393,10 @@ function fakeReconcileQueue() {
   type MutableJob = { -readonly [K in keyof ReconcileJobRecord]: ReconcileJobRecord[K] } & { dueAtMs: number };
   const jobs = new Map<string, MutableJob>();
   const queue = {
-    async enqueue(input: { effectId: string; changeId: string; mode: ReconcileJobRecord['mode']; expiresAt: string; nextAttemptAt?: string }) {
+    async enqueue(input: {
+      effectId: string; changeId: string; mode: ReconcileJobRecord['mode']; expiresAt: string; nextAttemptAt?: string;
+      permissionDomain?: string; channel?: string;
+    }) {
       const existing = [...jobs.values()].find(j => j.effectId === input.effectId);
       if (existing) return { inserted: false, job: existing };
       const dueAtMs = input.nextAttemptAt ? Date.parse(input.nextAttemptAt) : Date.now();
@@ -235,6 +404,8 @@ function fakeReconcileQueue() {
         jobId: 'job-' + crypto.randomUUID(),
         effectId: input.effectId,
         changeId: input.changeId,
+        permissionDomain: input.permissionDomain ?? 'hub',
+        channel: input.channel ?? '',
         mode: input.mode,
         state: 'PENDING',
         attempts: 0,
@@ -279,8 +450,11 @@ function fakeOutbox() {
       rows.set(rec.outboxId, rec);
       return { inserted: true, record: rec };
     },
-    async claimNext() {
-      const next = [...rows.values()].find(r => r.state === 'PENDING');
+    async claimNext(_owner: string, _leaseMs: number, _nowIso?: string, filter?: { onlyKinds?: readonly string[]; excludeKinds?: readonly string[] }) {
+      const next = [...rows.values()].find(r =>
+        r.state === 'PENDING' &&
+        (!filter?.onlyKinds || filter.onlyKinds.includes(r.kind)) &&
+        (!filter?.excludeKinds || !filter.excludeKinds.includes(r.kind)));
       if (!next) return undefined;
       next.state = 'CLAIMED';
       return { ...next };
@@ -328,7 +502,7 @@ async function asyncCard(delays: number[], options: {
   const brain = { executor, ask } as unknown as Colleague;
   const resolve = vi.spyOn(settings.client, 'resolveDiscussion').mockResolvedValue(undefined);
   const onCardSettled = vi.fn();
-  const { queue: reconcileQueue } = fakeReconcileQueue();
+  const { queue: reconcileQueue, jobs: reconcileJobs } = fakeReconcileQueue();
   const relay = { ensureCase: async () => ({ watches: options.watching ? [{}] : [] }) } as unknown as RelayStore;
   const handle = using(webhook({ ...settings, brain, relay, reconcileQueue, outbox: options.outbox,
     autoContinueOnSettle: true, autoResolveDiscussions: true, autoReconcileDelaysMs: delays, onCardSettled }));
@@ -363,7 +537,7 @@ async function asyncCard(delays: number[], options: {
   expect(thread[0].body).toContain('正在后台自动跟进');
   expect((await tools.status(id)).data).not.toHaveProperty('approvalState');
   return { id, owner, executor, handle, notes, thread, meta, ask, onCardSettled, resolve, lookup, writes, reply, deliver,
-    reconcileQueue, finish() { ready = true; } };
+    reconcileQueue, reconcileJobs, finish() { ready = true; } };
 }
 
 it('reconciles an async receipt via ReconcileQueue without another human reply, then resolves and continues once', async () => {
@@ -385,23 +559,48 @@ it('reconciles an async receipt via ReconcileQueue without another human reply, 
   expect(f.ask).toHaveBeenCalledTimes(2);
 });
 
-it('seals unresolved work with manual guidance after the last ReconcileQueue check and honors an existing watch', async () => {
+it('continues on unknown and confirmed settlements despite a watch, without replaying the change', async () => {
   const f = await asyncCard([10, 10], { watching: true });
   for (let i = 0; i < 4; i++) {
     await new Promise(r => setTimeout(r, 20));
+    if (i === 2) {
+      expect(f.lookup).toHaveBeenCalledTimes(3);
+      for (const job of f.reconcileJobs.values()) job.expiresAt = new Date(Date.now() - 1).toISOString();
+    }
     await f.handle.drainReconciles();
   }
   await vi.waitFor(() => expect(f.meta()).toMatchObject({ phase: 'sealed', status: 'blocked' }));
   expect(f.thread[0].body).toContain('`查证 ' + f.id + '`');
-  expect(f.lookup).toHaveBeenCalledTimes(3);
+  expect(f.lookup).toHaveBeenCalledTimes(4); // Final read-only lookup at expiry.
+  expect(f.writes).toHaveLength(1);
   expect(f.resolve).not.toHaveBeenCalled();
   expect(f.onCardSettled).toHaveBeenCalledWith(expect.objectContaining({ id: f.id }),
     expect.objectContaining({ execution: 'unknown', delivery: 'blocked' }), expect.any(Object));
+  expect(f.ask).toHaveBeenCalledTimes(2);
+  expect(f.ask.mock.calls[1][0]).toEqual(f.owner);
+  expect(f.ask.mock.calls[1][1]).toContain('禁止盲目重发');
   f.finish();
   expect(await f.reply('查证')).toBe(204);
   expect(f.meta()?.status).toBe('done');
-  expect(f.ask).toHaveBeenCalledOnce();
+  expect(f.ask).toHaveBeenCalledTimes(3);
+  expect(f.ask.mock.calls[2][0]).toEqual(f.owner);
+  expect(f.ask.mock.calls[2][1]).toContain(f.id + '（propose）已审批并确认执行完成');
   expect(f.writes).toHaveLength(1);
+});
+
+it('keeps polling unresolved long-running work beyond the delay list until expiresAt', async () => {
+  const f = await asyncCard([10, 10]);
+  for (let i = 0; i < 4; i++) {
+    await new Promise(r => setTimeout(r, 20));
+    await f.handle.drainReconciles();
+  }
+  expect(f.lookup).toHaveBeenCalledTimes(5);
+  expect(f.meta()).toMatchObject({ phase: 'running', status: 'deploying' });
+  expect(f.onCardSettled).not.toHaveBeenCalled();
+  f.finish();
+  await new Promise(r => setTimeout(r, 20));
+  await f.handle.drainReconciles();
+  await vi.waitFor(() => expect(f.meta()).toMatchObject({ phase: 'sealed', status: 'done' }));
 });
 
 it('allows manual verification during queued deployment and stops draining cleanly on close', async () => {
@@ -426,6 +625,7 @@ it('seals a partial receipt even when only the signed phase and status change', 
   expect(body).toContain('只有部分变更已确认');
   for (let i = 0; i < 4; i++) {
     await new Promise(r => setTimeout(r, 20));
+    if (i === 2) for (const job of f.reconcileJobs.values()) job.expiresAt = new Date(Date.now() - 1).toISOString();
     await f.handle.drainReconciles();
   }
   await vi.waitFor(() => expect(f.meta()).toMatchObject({ phase: 'sealed', status: 'blocked' }));

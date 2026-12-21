@@ -35,3 +35,70 @@ it('skips a busy oldest room, evicts the next idle one and never allocates a sev
     await brain.close();
   }
 });
+
+const owner: Partition = { channel: 'gitlab', permissionDomain: 'ops', projectId: 'svc', speakerId: 'alice',
+  audience: 'internal', internal: false, topic: 'mr/1', threadScope: 'timeline' };
+
+function mockRooms(run: (input: string, signal?: AbortSignal) => Promise<void>) {
+  const close = vi.fn(async () => undefined);
+  const open = vi.spyOn(executor, 'openLab').mockImplementation(async () => ({
+    expiresAt: Date.now() + 60_000,
+    async run(input: string, _commitments: unknown, _deliveryId: unknown, _lease: unknown, signal?: AbortSignal) {
+      await run(input, signal);
+      return { finishReason: 'completed', finalResponse: 'answer' };
+    },
+    clean: (s: string) => s, close,
+  } as unknown as Awaited<ReturnType<typeof executor.openLab>>));
+  return { open, close };
+}
+
+it('backs off on a busy writer then verifies and releases only the acquired epoch', async () => {
+  const { open } = mockRooms(async () => {});
+  const acquire = vi.fn().mockRejectedValueOnce(Error('SESSION_WRITER_BUSY')).mockRejectedValueOnce(Error('SESSION_WRITER_BUSY'))
+    .mockResolvedValue({ sessionWriterEpoch: 5 });
+  const verify = vi.fn(async () => true), release = vi.fn(async () => {});
+  const brain = new Colleague({ apiKey: 'unused' }, undefined, undefined, undefined, {
+    writerBusyRetryMs: 5, writerBusyMaxWaitMs: 1000, writerOwner: 'owner',
+    sessionLeases: { acquire, verify, release } as unknown as import('../../executor/relay/control-plane.ts').SessionWriterLeaseStore,
+  });
+  try {
+    const start = Date.now();
+    expect(await brain.ask(owner, 'inspect', async () => true)).toBe('answer');
+    expect(Date.now() - start).toBeGreaterThanOrEqual(10);
+    expect(acquire).toHaveBeenCalledTimes(3);
+    expect(open).toHaveBeenCalledOnce();
+    expect(verify).toHaveBeenCalledWith(expect.any(String), 'owner', 5);
+    expect(release).toHaveBeenCalledExactlyOnceWith(expect.any(String), 'owner', 5);
+  } finally { await brain.close(); }
+});
+
+it('waits for Lab capacity, cancels a waiter and drops an aborted active room', async () => {
+  const ready = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+  const active = new AbortController(), queued = new AbortController();
+  const { open, close } = mockRooms(async (input, signal) => {
+    if (input !== 'hold') return;
+    expect(signal).toBe(active.signal);
+    ready.resolve();
+    await release.promise;
+  });
+  const brain = new Colleague({ apiKey: 'unused' }, undefined, undefined, undefined,
+    { maxConcurrentLabs: 1, labWaitTimeoutMs: 2000 });
+  const ask = (speakerId: string, input: string, signal?: AbortSignal) =>
+    brain.ask({ ...owner, speakerId }, input, async () => true, undefined, undefined, { signal });
+  try {
+    const first = ask('alice', 'hold', active.signal);
+    await ready.promise;
+    const next = ask('bob', 'review');
+    const cancelled = ask('carol', 'review', queued.signal);
+    await new Promise(resolve => setTimeout(resolve, 20));
+    queued.abort(Error('MR_TERMINAL'));
+    await expect(cancelled).rejects.toThrow('MR_TERMINAL');
+    expect(open).toHaveBeenCalledOnce();
+    active.abort(Error('MR_SUPERSEDED'));
+    release.resolve();
+    await expect(first).rejects.toThrow('MR_SUPERSEDED');
+    await expect(next).resolves.toBe('answer');
+    expect(open).toHaveBeenCalledTimes(2);
+    expect(close).toHaveBeenCalledOnce();
+  } finally { release.resolve(); await brain.close(); }
+});

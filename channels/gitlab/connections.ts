@@ -22,7 +22,8 @@ export function ensureGitLabConnection(connections: Map<string, ResolvedConnecti
     read: { ...auth, valueEnv: 'GITLAB_READ_TOKEN' }, write: { ...auth, valueEnv: 'GITLAB_WRITE_TOKEN' },
     secrets: { webhookSecret: env.GITLAB_WEBHOOK_SECRET ? 'GITLAB_WEBHOOK_SECRET' : 'GITLAB_WEBHOOK_TOKEN' },
     operations: [
-      read('project', root), list('groups', '/groups', 'search'), read('group', '/groups/{input.groupId}'),
+      read('project', root), list('projects', '/projects', 'search'), list('groups', '/groups', 'search'), read('group', '/groups/{input.groupId}'),
+      read('project_by_id', '/projects/{input.projectId}'),
       list('namespaces', '/namespaces', 'search'),
       list('members', root + '/members/all'), list('hooks', root + '/hooks'),
       list('branches', repo + '/branches', 'search'), read('branch', repo + '/branches/{input.branch}'),
@@ -34,7 +35,7 @@ export function ensureGitLabConnection(connections: Map<string, ResolvedConnecti
       list('merge_requests', root + '/merge_requests', 'state', 'source_branch', 'target_branch'),
       read('merge_request', mr), read('mr_changes', mr + '/changes'), read('mr_approvals', mr + '/approvals'),
       list('pipelines', root + '/pipelines', 'ref', 'sha', 'status'), read('pipeline', pipeline),
-      list('pipeline_jobs', pipeline + '/jobs', 'include_retried'), read('job_trace', root + '/jobs/{input.jobId}/trace'),
+      list('pipeline_jobs', pipeline + '/jobs', 'include_retried'), list('pipeline_bridges', pipeline + '/bridges'), read('job_trace', root + '/jobs/{input.jobId}/trace'),
       read('commit', repo + '/commits/{input.commitSha}'), list('commits', repo + '/commits', 'ref_name', 'path'),
       read('commit_mrs', repo + '/commits/{input.commitSha}/merge_requests'),
       read('archive', repo + '/archive.zip', 'sha', 'path'), write('create_project', '/projects'),

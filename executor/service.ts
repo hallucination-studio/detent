@@ -6,16 +6,32 @@ import { bounds, classification, type Limits } from './connectors/types.ts';
 import type { Executor } from './execution.ts';
 import { equal, jsonBody, listen } from './server.ts';
 
-type Method = 'prepare' | 'change' | 'bind' | 'thread' | 'bound' | 'voted' | 'recordedStatus' |
+type Method = 'prepare' | 'bind' | 'thread' | 'bound' | 'voted' | 'recordedStatus' |
   'authorizeVote' | 'authorizeByPolicy' | 'votes' | 'authorize' | 'commit' | 'status' | 'reconcile' | 'advance';
 type Maybe<T> = T | Promise<T>;
 type Available = (Pick<Registration, 'policy'> | Registration)[];
+const hubSummary = z.object({ revision: z.string(), projectIds: z.array(z.string()), rootOwners: z.array(z.string()) });
+type HubInfo = z.infer<typeof hubSummary>;
+
+const SAFE_EXECUTOR_ERRORS = new Set([
+  'OUT_OF_SCOPE', 'STALE', 'EXPIRED', 'INVALID_ADAPTER_INPUT', 'INVALID_BINDING', 'INVALID_POLICY_GRANT',
+  'POLICY_NOT_DELEGATED', 'POLICY_CHANGED', 'MERGE_BLOCKED', 'UNATTENDED_BUDGET_EXCEEDED', 'BUDGET_EXCEEDED',
+  'PENDING_RECONCILE', 'RESOURCE_KEY_BUSY', 'DUPLICATE_EFFECT', 'BUSINESS_KEY_CONFLICT', 'PROTECTION_HELD',
+  'UNSAFE_PAYLOAD', 'MISSING_REPO', 'UNKNOWN_OPERATION', 'UNKNOWN_METHOD', 'INSUFFICIENT_ELIGIBLE_APPROVERS',
+]);
+function safeError(code: unknown) {
+  return typeof code === 'string' && SAFE_EXECUTOR_ERRORS.has(code) ? code : 'EXECUTOR_REFUSED';
+}
+
 export type ExecutorService = {
   [K in Method]: (...args: Parameters<Executor[K]>) => Maybe<Awaited<ReturnType<Executor[K]>>>
 } & {
+  change(id: string): Maybe<ReturnType<Executor['change']>>;
+  hubInfo?(): Maybe<HubInfo | undefined>;
   available(owner: Partition): Maybe<Available>;
   canAutoApprove?(id: string): Maybe<boolean>;
   lookupOnly?(effectId: string): Maybe<Awaited<ReturnType<Executor['lookupOnly']>>>;
+  closePartial?(effectId: string): Maybe<Awaited<ReturnType<Executor['closePartial']>>>;
   inspect?(owner: Partition, kind: 'db' | 'deploy', operation: string, limits: Limits): ReturnType<typeof inspect>;
 };
 
@@ -29,9 +45,14 @@ const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const decision = z.tuple([id, z.string().min(1).max(65536)]);
 const request = z.strictObject({ method: z.string(), args: z.array(z.unknown()) });
 
-function invoke(executor: Executor, raw: unknown) {
+async function invoke(executor: Executor, raw: unknown, hubInfo: ExecutorService['hubInfo']) {
   const { method, args } = request.parse(raw);
   switch (method) {
+    case 'hubInfo': {
+      z.tuple([]).parse(args);
+      const info = await hubInfo?.();
+      return info === undefined ? undefined : hubSummary.parse(info);
+    }
     case 'available': return executor.available(...z.tuple([owner]).parse(args)).map(({ policy }) => ({ policy }));
     case 'inspect': {
       const [room, kind, operation, limits] = z.tuple([owner, z.enum(['db', 'deploy']), label, bounds]).parse(args);
@@ -52,6 +73,7 @@ function invoke(executor: Executor, raw: unknown) {
     case 'commit': return executor.commit(...z.tuple([id, hash]).parse(args));
     case 'reconcile': return executor.reconcile(...z.tuple([hash]).parse(args));
     case 'lookupOnly': return executor.lookupOnly(...z.tuple([hash]).parse(args));
+    case 'closePartial': return executor.closePartial(...z.tuple([hash]).parse(args));
     case 'canAutoApprove': return executor.canAutoApprove(...z.tuple([id]).parse(args));
     case 'votes': return executor.votesAsync(...z.tuple([id]).parse(args));
     case 'change': return executor.changeAsync(...z.tuple([id]).parse(args));
@@ -69,7 +91,8 @@ function bearer(token: string) {
   return 'Bearer ' + token;
 }
 
-export async function createExecutorServer(executor: Executor, token: string, port = 0, host = '127.0.0.1') {
+export async function createExecutorServer(executor: Executor, token: string, port = 0, host = '127.0.0.1',
+  options: Pick<ExecutorService, 'hubInfo'> = {}) {
   const auth = bearer(token);
   return listen(async (req, res) => {
     const reply = (status: number, body: object) => {
@@ -78,9 +101,11 @@ export async function createExecutorServer(executor: Executor, token: string, po
     if (req.url !== '/rpc' || req.method !== 'POST') return reply(404, { ok: false, code: 'NOT_FOUND' });
     if (!equal(auth, req.headers.authorization ?? '')) return reply(403, { ok: false, code: 'FORBIDDEN' });
     try {
-      const value = await invoke(executor, await jsonBody(req, changeLimit));
+      const value = await invoke(executor, await jsonBody(req, changeLimit), options.hubInfo);
       reply(200, { ok: true, value: value ?? null });
-    } catch { reply(400, { ok: false, code: 'EXECUTOR_REFUSED' }); }
+    } catch (error) {
+      reply(400, { ok: false, code: safeError(error instanceof Error ? error.message : undefined) });
+    }
   }, port, host);
 }
 
@@ -96,14 +121,20 @@ export function createExecutorClient(baseUrl: string, token: string): ExecutorSe
       redirect: 'error', signal: AbortSignal.timeout(120000), body: JSON.stringify({ method, args }) })
       .catch(() => { throw Error('EXECUTOR_UNAVAILABLE'); });
     if (!result.ok) {
-      await result.body?.cancel();
-      throw Error(result.status === 403 ? 'FORBIDDEN' : 'EXECUTOR_REFUSED');
+      const failure = await result.json().catch(() => undefined);
+      throw Error(result.status === 403 ? 'FORBIDDEN' : safeError(failure?.code));
     }
     const data = await result.json().catch(() => undefined);
     if (data?.ok !== true) throw Error('EXECUTOR_UNAVAILABLE');
+    if ((method === 'change' || method === 'prepare') && Object.hasOwn(data.value, 'steps'))
+      throw Error('CORRUPT_CHANGE');
     return data.value;
   }
   return {
+    async hubInfo() {
+      const info = await call<unknown>('hubInfo', []);
+      return info === null ? undefined : hubSummary.parse(info);
+    },
     available: (...args) => call<Available>('available', args),
     inspect: (...args) => call('inspect', args),
     prepare: (...args) => call('prepare', args),
@@ -123,5 +154,6 @@ export function createExecutorClient(baseUrl: string, token: string): ExecutorSe
     advance: (...args) => call('advance', args),
     reconcile: (...args) => call('reconcile', args),
     lookupOnly: (...args) => call('lookupOnly', args),
+    closePartial: (...args) => call('closePartial', args),
   };
 }

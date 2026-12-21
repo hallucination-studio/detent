@@ -1,6 +1,7 @@
+import { readModule } from './adapter-fixture.ts';
 import { afterEach, expect, it, vi } from 'vitest';
 import { HttpObserver } from '../connectors/http.ts';
-import { AdapterObserver, adapterManifest, EphemeralSecretStore, resolveConnection } from '../index.ts';
+import { AdapterObserver, EphemeralSecretStore, resolveConnection } from '../index.ts';
 import { bounds } from '../connectors/types.ts';
 
 afterEach(() => { vi.unstubAllGlobals(); vi.restoreAllMocks(); });
@@ -15,12 +16,12 @@ it('refuses missing identities, unauthorized reads and non-exact inputs before I
       pathTemplate: '/nodes/{resource.node}', method: 'GET', effect: 'read' }] }, { READ: source.readToken }, { fetch: send });
   const connections = new Map<string, typeof connection>();
   const observer = new AdapterObserver({ connections, secrets: new EphemeralSecretStore(), limits });
-  const m = adapterManifest.parse({ id: 'snapshot', version: 1, carrier: 'http', binding: 'nodes', resourceType: 'node',
-    effect: 'read', level: 'internal', reads: [{ id: 'state', operation: 'snapshot', path: '/nodes/{resource.node}' }] });
-  const read = (input = {}) => observer.read(m, undefined, { node: 'a' }, input, 'internal');
+  const m = readModule({ id: 'snapshot', version: 1, carrier: 'http', binding: 'nodes', resourceType: 'node',
+    effect: 'read', level: 'internal' }, { id: 'state', operation: 'snapshot', path: '/nodes/{resource.node}' });
+  const read = (input = {}) => observer.read(m, { node: 'a' }, input, 'internal');
   expect((await read()).status).toBe('unconfigured');
   connections.set('nodes', connection);
-  expect((await observer.read(m, undefined, { node: 'a' }, {}, 'public')).status).toBe('unauthorized');
+  expect((await observer.read(m, { node: 'a' }, {}, 'public')).status).toBe('unauthorized');
   for (const input of [{ node: 'b' }, { asset: 'x' }, { command: 'snapshot; echo' }])
     expect((await read(input)).status).not.toBe('ok');
   expect(send).not.toHaveBeenCalled();

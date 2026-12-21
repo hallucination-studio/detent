@@ -1,17 +1,16 @@
 import { z } from 'zod';
-import { assertSafeJsonValue, evaluateExpr } from '../adapters/json-safety.ts';
-import { computeAdapterUnits, extractFields, runAdapterHook, runInterpret, runVerify } from '../adapters/runner.ts';
-import { validateFieldMap, type OperationAdapterManifest } from '../adapters/schema.ts';
+import { assertSafeJsonValue } from '../adapters/json-safety.ts';
+import { callAdapter, computeAdapterUnits, runInterpret, runVerify } from '../adapters/runner.ts';
+import { validateFieldMap, type AdapterModule } from '../adapters/schema.ts';
 import { evidence, sealedTarget, snapshot, type Baseline, type Evidence, type LocalOptions,
   type Plan, type Target } from '../connectors/target.ts';
 import { visible } from '../connectors/types.ts';
 import { digest, Seals } from '../seal.ts';
-import { asRow, ExchangeSession, renderSteps, batches, type SessionOptions } from './session.ts';
+import { asRow, ExchangeSession, targetItems, type SessionOptions } from './session.ts';
 
 type Row = Record<string, unknown>;
 export interface AdapterTargetOptions extends LocalOptions, SessionOptions {
-  manifest: OperationAdapterManifest;
-  moduleSource?: string;
+  adapter: AdapterModule;
   resourceSlots: Row;
   candidate?: Row;
 }
@@ -21,7 +20,17 @@ type AttemptRecord = {
 };
 type Task = { taskId: string; requestDigest: string; stepOutputs: Row };
 type Interpretation = Awaited<ReturnType<typeof runInterpret>>;
+type HostOutcomes = NonNullable<Evidence['perTarget']>;
 const taskKey = (id: string, item?: unknown) => (item === undefined ? id : digest([id, item])) + '.task';
+
+function batchProof(effectId: string, requestDigest: string, units: number, perTarget: HostOutcomes): Evidence | undefined {
+  const outcomes = Object.values(perTarget);
+  const applied = outcomes.filter(v => v === 'applied').length;
+  const failed = outcomes.filter(v => v === 'failed').length;
+  if (applied + failed !== units || outcomes.length !== units) return;
+  return { effectId, requestDigest, applied, perTarget, result: applied ? 'applied' : 'rejected',
+    ...(applied && failed ? { detail: 'PARTIAL_HOSTS' } : {}) };
+}
 
 function assertClean(value: unknown, secrets: readonly string[]) {
   assertSafeJsonValue(value);
@@ -31,28 +40,33 @@ function assertClean(value: unknown, secrets: readonly string[]) {
 }
 
 export function createAdapterTarget(options: AdapterTargetOptions): Target {
-  const { policy: p, manifest: m, moduleSource: source, resourceSlots: slots, candidate } = options;
+  const { policy: p, adapter: module, resourceSlots: slots, candidate } = options;
+  const { meta: m, exports } = module;
+  const has = (name: string) => exports.includes(name);
   const a = p.action;
   if (a.kind !== 'adapter' || a.adapterId !== m.id || a.binding !== m.binding || a.effect !== m.effect ||
       a.resourceType !== m.resourceType || a.carrier !== m.carrier || digest(a.resourceSlots) !== digest(slots) ||
       m.level && !visible(m.level, p.level)) throw Error('ADAPTER_MISMATCH');
   assertSafeJsonValue(slots);
   const envelopes = Object.fromEntries([...options.connections].map(([binding, c]) => [binding, c.envelope]));
-  const adapter = digest([m, source, slots, a.adapterDigest, envelopes]);
-  const seals = new Seals(options.stateDir, options.signingKey, { artifactStore: options.artifactStore });
-  const runtime = { ...options, extraSecrets: [options.signingKey, ...options.extraSecrets ?? []] };
-  const create = (input: Row, resource = slots) => new ExchangeSession(runtime, m, resource, input);
+  const adapter = digest([m, module.moduleSource, module.extraFiles, slots, a.adapterDigest, envelopes]);
+  const seals = new Seals(options.sealBackend ? undefined : options.stateDir, options.signingKey, {
+    backend: options.sealBackend,
+    artifactStore: options.artifactStore,
+    artifactDomain: options.artifactDomain,
+  });
+  const runtime = { ...options, level: p.level, extraSecrets: [options.signingKey, ...options.extraSecrets ?? []] };
+  const create = (input: Row, resource = slots) => new ExchangeSession(runtime, module, resource, input);
   let previous: { snapshot: string; session: ExchangeSession; rules: Row } | undefined;
 
   async function read(): Promise<Baseline> {
     const session = create(candidate ?? {});
     session.ctx.meta = { delegatedAutoApprove: p.delegatedAutoApprove === true };
     assertClean(session.input, session.redactions);
-    await session.read(m.reads);
+    await session.read();
     if (session.truncated) throw Error('INCOMPLETE_BASELINE');
     const { ctx } = session;
-    const rules = asRow(m.plan && 'hook' in m.plan ? await runAdapterHook(source, m.plan.hook, ctx) :
-      evaluateExpr(m.plan ?? {}, ctx));
+    const rules = has('plan') ? asRow(await callAdapter(module, 'plan', ctx)) : {};
     const state = rules.state ?? (m.effect === 'probe' ? {} : ctx.reads);
     const version = rules.version ?? session.etag ?? digest(state);
     if (typeof version !== 'string' && !Number.isSafeInteger(version)) throw Error('INVALID_VERSION');
@@ -66,12 +80,13 @@ export function createAdapterTarget(options: AdapterTargetOptions): Target {
     const validated = validateFieldMap(m.input, input);
     const match = previous?.snapshot === snapshot(live) ? previous : undefined;
     const session = match?.session ?? create(validated);
+    if (!match) session.ctx.meta = { delegatedAutoApprove: p.delegatedAutoApprove === true };
     const ctx = { ...session.ctx, input: validated, state: asRow(live.state) };
     let rules = match?.rules;
-    if (!rules || digest(session.input) !== digest(validated)) rules = asRow(m.plan && 'hook' in m.plan ?
-      await runAdapterHook(source, m.plan.hook, ctx) : evaluateExpr(m.plan ?? {}, ctx));
+    if (!rules || digest(session.input) !== digest(validated)) rules = has('plan') ? asRow(await callAdapter(module, 'plan', ctx)) : {};
     if (rules.check !== undefined && rules.check !== true) throw Error('PLAN_BLOCKED');
-    const units = z.int().positive().parse(rules.units ?? computeAdapterUnits(m, slots));
+    const units = computeAdapterUnits(m, slots);
+    if (rules.units !== undefined && rules.units !== units) throw Error('UNITS_MISMATCH');
     const payload = { candidate: validated, adapter,
       ...(rules.delegateReady !== undefined && { delegateReady: rules.delegateReady === true }),
       ...(rules.payload !== undefined && { payload: rules.payload }) };
@@ -110,54 +125,51 @@ export function createAdapterTarget(options: AdapterTargetOptions): Target {
       age <= (m.freshness?.maxStalenessSeconds ?? 120) * 1000;
   }
   async function healthy(id: string, since = 0) {
-    if (!m.healthy && m.effect !== 'probe' || !seals.has(id + '.attempt')) return false;
-    const record = seals.get<AttemptRecord>(id + '.attempt');
+    if (!has('healthy') && m.effect !== 'probe' || !await seals.hasAsync(id + '.attempt')) return false;
+    const record = await seals.getAsync<AttemptRecord>(id + '.attempt');
     if (record.adapter !== adapter) return false;
     const session = create(record.input);
     session.ctx.state = record.state;
     session.ctx.meta = { effectId: id, since };
-    await session.read(m.healthy?.reads ?? m.reads);
+    await session.read(has('healthyReads') ? 'healthyReads' : 'reads');
     if (!fresh(session, since)) return false;
-    if (m.healthy?.extract) session.ctx.observed = extractFields(session.data, m.healthy.extract);
-    const verify = m.healthy?.hook ? { hook: m.healthy.hook } : m.healthy?.verify ?? (m.effect === 'probe' ? m.verify : undefined);
-    return verify !== undefined && runVerify(verify, source, session.ctx);
+    return has('healthy') ? runVerify(module, session.ctx, 'healthy') :
+      m.effect === 'probe' && has('verify') && runVerify(module, session.ctx);
   }
 
   async function reconcileOne(id: string, record: AttemptRecord & { requestDigest: string }, item?: unknown): Promise<Evidence | undefined> {
     const key = taskKey(id, item);
-    const task = seals.has(key) ? seals.get<Task>(key) : undefined;
+    const task = await seals.hasAsync(key) ? await seals.getAsync<Task>(key) : undefined;
     if (task && task.requestDigest !== record.requestDigest) throw Error('TASK_MISMATCH');
-    const field = m.pipeline?.find(s => s.forEachResource)?.forEachResource ??
-      (m.render && 'forEachResource' in m.render ? m.render.forEachResource : undefined);
-    const session = create(record.input, item === undefined ? slots : { ...slots, item, ...(field && { [field + '_item']: item }) });
+    const session = create(record.input, item === undefined ? slots : { ...slots, item });
     const ctx = session.ctx;
+    if (item !== undefined) Object.assign(ctx, { phase: 'target', item });
     ctx.meta = { effectId: id, requestDigest: record.requestDigest, since: record.since, units: record.units };
     ctx.state = record.state;
     if (task) {
       ctx.task = { taskId: task.taskId, id: task.taskId, stepOutputs: task.stepOutputs };
       ctx.steps = task.stepOutputs;
     }
-    await session.read(m.reconcile?.reads ?? m.reads);
+    await session.read(has('reconcileReads') ? 'reconcileReads' : 'reads');
     if (session.truncated || (m.effect === 'probe' || m.freshness) && !fresh(session, record.since)) return;
-    const spec = m.reconcile ?? m.interpret;
-    const result = await runInterpret(spec, source, session.data, ctx);
+    const hook = has('reconcile') ? 'reconcile' : 'interpret';
+    const result = await runInterpret(module, hook, session.data, ctx);
     ctx.observed = { ...asRow(session.data), ...result.extracted };
     if (result.state === 'rejected' || result.state === 'stale')
       return proof(session, id, record.requestDigest, item === undefined ? record.units : 1, result);
     if (result.state === 'accepted') {
       // A lookup can recover a lost task handle. Only follow it through the declared read steps.
-      if (!task && result.taskId && m.reconcile) {
+      if (!task && result.taskId && has('reconcile')) {
         assertClean(result.taskId, session.redactions);
-        seals.put(key, { taskId: result.taskId, requestDigest: record.requestDigest, stepOutputs: {} });
+        await seals.putAsync(key, { taskId: result.taskId, requestDigest: record.requestDigest, stepOutputs: {} });
         return reconcileOne(id, record, item);
       }
       return;
     }
-    const verified = m.verify !== undefined && await runVerify(m.verify, source, ctx);
-    if (m.verify !== undefined && !verified) return;
-    if (verified && result.state === 'unknown' && (!spec || !('hook' in spec && spec.hook) && !('phasePath' in spec && spec.phasePath)))
-      result.state = 'applied';
-    if (!spec && !verified) return;
+    if (has('verify')) {
+      if (!await runVerify(module, ctx)) return;
+      if (!has(hook)) result.state = 'applied';
+    }
     return proof(session, id, record.requestDigest, item === undefined ? record.units : 1, result);
   }
 
@@ -172,64 +184,75 @@ export function createAdapterTarget(options: AdapterTargetOptions): Target {
       assertClean(r.payload, session.redactions);
       const state = asRow(live.state);
       const meta = { effectId, requestDigest, expectedVersion: r.expectedVersion, etag: session.etag, units, fencingEpoch: r.fencingEpoch };
-      const ctx = { ...session.ctx, input, state, meta };
-      const steps = m.effect === 'probe' ? [] : await renderSteps(m, source, ctx);
-      if (!steps.length && m.effect !== 'probe') throw Error('MISSING_RENDER');
-      const { items, groups } = batches(steps, slots);
-      if (items && items.length !== units) throw Error('UNITS_MISMATCH');
+      if (m.effect === 'write' && !has('render') && !has('nextStep')) throw Error('MISSING_RENDER');
+      const targets = targetItems(module, slots);
+      const items = has('nextStep') && m.perTarget !== false ? targets : undefined;
+      if (targets && targets.length !== units) throw Error('UNITS_MISMATCH');
       const record = { input, state, units, adapter, items, since: Date.now() };
       return { plan: proposal, record, async execute(check, vault) {
         await check();
         if (m.effect === 'probe') return;
-        const completed = new Set<unknown>();
-        for (const group of groups) {
-          const { resource, item } = group;
-          const run = new ExchangeSession(runtime, m, resource, input, { state, meta, reads: ctx.reads, steps: group.outputs() });
+        const perTarget: HostOutcomes = Object.create(null);
+        const shared = new ExchangeSession(runtime, module, slots, input, { state, meta, reads: session.ctx.reads });
+        const executeGroup = async (run: ExchangeSession, item?: string | number): Promise<'applied' | 'failed' | 'next' | undefined> => {
           const key = taskKey(effectId, item);
-          const save = (taskId: string, stepOutputs: Row) => {
+          const save = async (taskId: string, stepOutputs: Row) => {
             assertClean({ taskId, stepOutputs }, run.redactions);
-            vault.put(key, { taskId, requestDigest, stepOutputs });
+            await vault.putAsync(key, { taskId, requestDigest, stepOutputs });
           };
-          const response = await run.run(group.steps, String(item ?? p.target), check, save);
-          group.remember(run.ctx.steps!);
-          if (!response) return;
+          const response = await run.run(String(item ?? p.target), check, save);
+          if (!response) return targets && item === undefined ? 'next' : undefined;
+          if (items && (response.truncated || run.truncated)) return;
           if (response.definitive) {
-            if (!items) vault.put(effectId + '.done', { effectId, requestDigest, applied: 0,
+            if (items) return 'failed';
+            await vault.putAsync(effectId + '.done', { effectId, requestDigest, applied: 0,
               result: response.status === 412 ? 'stale' : 'rejected' });
             return;
           }
           if (!response.ok || response.handle || run.truncated) return;
+          if (items && item === undefined) return 'next';
           run.ctx.meta = { ...meta, status: response.status };
-          const interpreted = await runInterpret(m.interpret, source, run.data, run.ctx);
-          if (interpreted.taskId && !vault.has(key)) save(interpreted.taskId, run.ctx.steps!);
-          if (!m.interpret || m.reconcile || ![200, 201, 204].includes(response.status) || interpreted.state !== 'applied') continue;
-          run.ctx.observed = { ...asRow(run.data), ...interpreted.extracted };
-          if (m.verify !== undefined && !await runVerify(m.verify, source, run.ctx)) return;
-          if (items) {
-            if (item !== undefined && (interpreted.applied ?? 1) === 1) completed.add(item);
-            continue;
+          const interpreted = await runInterpret(module, 'interpret', run.data, run.ctx);
+          if (interpreted.taskId && !await vault.hasAsync(key)) await save(interpreted.taskId, run.ctx.steps!);
+          if (!has('interpret') || has('reconcile') || ![200, 201, 204].includes(response.status)) return 'next';
+          if (interpreted.state !== 'applied') {
+            if (items && (interpreted.state === 'rejected' || interpreted.state === 'stale') && !interpreted.applied) return 'failed';
+            return 'next';
           }
+          run.ctx.observed = { ...asRow(run.data), ...interpreted.extracted };
+          if (has('verify') && !await runVerify(module, run.ctx)) return;
+          if (items) return (interpreted.applied ?? 1) === 1 ? 'applied' : undefined;
           const done = proof(run, effectId, requestDigest, units, interpreted);
-          if (done && done.applied === units) vault.put(effectId + '.done', done);
+          if (done && done.applied === units) await vault.putAsync(effectId + '.done', done);
+          return 'next';
+        };
+        if (await executeGroup(shared) !== 'next' || !items) return;
+        for (const item of items) {
+          const host = String(item);
+          try {
+            const scope = shared.forTarget(item);
+            const outcome = await executeGroup(scope, item);
+            if (outcome !== 'next') perTarget[host] = outcome ?? 'unknown';
+          } catch (error) {
+            if (error instanceof Error && error.message === 'PROTECTION_HELD') throw error;
+            perTarget[host] = 'unknown';
+          }
         }
-        if (items && completed.size === items.length && groups.length === items.length && !Object.keys(m.output).length)
-          vault.put(effectId + '.done', { effectId, requestDigest, applied: units, result: 'applied',
-            perTarget: Object.fromEntries(items.map(item => [String(item), 'applied'])) });
+        if (!Object.keys(m.output).length) {
+          const done = batchProof(effectId, requestDigest, units, perTarget);
+          if (done) await vault.putAsync(effectId + '.done', done);
+        }
       } };
     },
     async reconcile(id, record) {
-      if (record.adapter !== adapter || !m.reconcile && m.effect !== 'probe') return;
+      if (record.adapter !== adapter || !has('reconcile') && m.effect !== 'probe') return;
       if (!record.items) return reconcileOne(id, record);
-      const perTarget: NonNullable<Evidence['perTarget']> = Object.create(null);
-      let applied = 0;
+      const perTarget: HostOutcomes = Object.create(null);
       for (const item of record.items) {
-        const result = await reconcileOne(id, record, item);
-        if (!result) return;
-        applied += result.applied;
-        perTarget[String(item)] = result.applied ? 'applied' : 'failed';
+        const result = await reconcileOne(id, record, item).catch(() => undefined);
+        perTarget[String(item)] = !result ? 'unknown' : result.applied ? 'applied' : 'failed';
       }
-      return { effectId: id, requestDigest: record.requestDigest, applied, perTarget, result: applied ? 'applied' : 'rejected',
-        ...(applied && applied < record.units ? { detail: 'PARTIAL_HOSTS' } : {}) };
+      return batchProof(id, record.requestDigest, record.units, perTarget);
     },
   });
   return { ...target, plan, healthy, forCandidate(input) {

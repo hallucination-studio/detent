@@ -7,9 +7,9 @@ import {
   ArtifactStore,
   HubRevisionManager,
   applyAuthRecipe,
-  buildCompositeFromPlan,
+  deriveDeliveryStage,
+  type DeliveryEventRecord,
   hubAudienceNodes,
-  instantiatePlanTemplate,
   registerHubSkillProvider,
   sharedSessionKey,
   validateSymlinkTarget,
@@ -145,8 +145,6 @@ describe('Phase 2: AccessResolver, RuntimeBridge, PublicActivity, HubRevision', 
       hubAdapters: [],
       hubAdapterModules: [],
       hubChecks: [],
-      hubPolicies: [],
-      hubPlans: [],
       hubAudiences: [],
     });
     const mgr = new HubRevisionManager<{ rev: string }>(['owner-a']);
@@ -186,16 +184,6 @@ describe('Phase 2: AccessResolver, RuntimeBridge, PublicActivity, HubRevision', 
     expect(await resolver.canRead(alice, { resourceId: 'r4', permissionDomain: 'dom1', classification: 'internal', audiencePolicyId: 'other' }, session)).toBe('deny');
     expect(await resolver.canRead(alice, { resourceId: 'r5', permissionDomain: 'dom1', classification: 'internal' }, { ...session, audiencePolicyId: 'missing' })).toBe('deny');
 
-    const composite = buildCompositeFromPlan(
-      { id: 'rel', params: { ver: 'identifier', replicas: { type: 'integer', min: 1 } }, businessKey: 'rel-{ver}',
-        steps: [{ operation: 'app.deploy', candidate: { ver: '{ver}', replicas: '{replicas}' } }] },
-      { ver: 'v2', replicas: 3 },
-    );
-    expect(composite).toEqual({ businessKey: 'rel-v2', steps: [{ operation: 'app.deploy', candidate: { ver: 'v2', replicas: '3' } }] });
-    expect(() => buildCompositeFromPlan(
-      { id: 'rel', params: { replicas: { type: 'integer', min: 1 } }, steps: [{ operation: 'app.deploy', candidate: {} }] },
-      { replicas: 0 },
-    )).toThrow('INVALID_ADAPTER_INPUT');
   });
 
   it('backfills visible history without leaking internal notes', async () => {
@@ -210,7 +198,7 @@ describe('Phase 2: AccessResolver, RuntimeBridge, PublicActivity, HubRevision', 
   });
 });
 
-describe('Phase 3: ArtifactStore, three-axis auth, plan templates, ExperienceStore, IM, labels', () => {
+describe('Phase 3: ArtifactStore, three-axis auth, ExperienceStore, IM, labels', () => {
   it('stores content-addressed blobs, validates symlink policies, and builds TreeDelta', () => {
     const dir = mkdtempSync(join(tmpdir(), 'detent-art-'));
     tempDirs.push(dir);
@@ -233,7 +221,7 @@ describe('Phase 3: ArtifactStore, three-axis auth, plan templates, ExperienceSto
     expect(page.lines).toEqual(['-2: b', '+2: c']);
   });
 
-  it('signs SigV4, handles OAuth2/mTLS/static-ssh, and instantiates declarative plan templates', () => {
+  it('signs SigV4, handles OAuth2/mTLS/static-ssh', () => {
     const sigHeaders = applyAuthRecipe(
       { kind: 'sigv4', accessKeyIdEnv: 'AK', secretAccessKeyEnv: 'SK', region: 'us-east-1', service: 's3' },
       { accessKeyId: 'AKIDEXAMPLE', secretAccessKey: 'wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY' },
@@ -246,15 +234,6 @@ describe('Phase 3: ArtifactStore, three-axis auth, plan templates, ExperienceSto
       { method: 'GET', pathWithQuery: '/api' },
     )).toEqual({ Authorization: 'Bearer tok-123' });
 
-    const steps = instantiatePlanTemplate(
-      { id: 'deploy', steps: [{ operation: 'app.deploy', candidate: { tag: '{version}', env: '{env}' } }] },
-      { version: 'v1.2.3', env: 'staging' },
-    );
-    expect(steps).toEqual([{ operation: 'app.deploy', candidate: { tag: 'v1.2.3', env: 'staging' } }]);
-    expect(() => instantiatePlanTemplate(
-      { id: 'deploy', steps: [{ operation: 'app.deploy', candidate: { tag: '{missing}' } }] },
-      {},
-    )).toThrow('MISSING_PLAN_VAR:missing');
   });
 
   it('retrieves Experiences by permission filter then relevance and registers hub skills', () => {
@@ -302,4 +281,27 @@ describe('Phase 3: ArtifactStore, three-axis auth, plan templates, ExperienceSto
     expect(mergeBotLabel(['bug', 'bot::working'], 'done')).toEqual(['bug', 'bot::done']);
     expect(extractBotLabels(['bug', 'bot::done'])).toEqual(['done']);
   });
+});
+
+it('derives delivery from latest per-layer facts and never concludes from apply or runtime alone', () => {
+  const sample = (layer: DeliveryEventRecord['layer'], status: DeliveryEventRecord['status'], ms: number,
+    created = ms): DeliveryEventRecord => ({
+    caseId: 'case', eventId: layer + created, layer, status, source: 'test', summary: status,
+    observedAt: new Date(ms).toISOString(), createdAt: new Date(created).toISOString(),
+  });
+  const applied = sample('execution', 'pass', 20);
+  const healthy = sample('runtime', 'pass', 30);
+  const accepted = sample('business', 'pass', 40);
+  expect(deriveDeliveryStage([])).toBe('investigating');
+  expect(deriveDeliveryStage([sample('engineering', 'pass', 1)], true)).toBe('waiting_approval');
+  expect(deriveDeliveryStage([applied])).toBe('pending_acceptance');
+  expect(deriveDeliveryStage([healthy, applied], true)).toBe('deploying');
+  for (const status of ['unknown', 'gap'] as const)
+    expect(deriveDeliveryStage([healthy, applied, sample('business', status, 40)])).toBe('pending_acceptance');
+  expect(deriveDeliveryStage([sample('business', 'pass', 19, 60), applied])).toBe('pending_acceptance');
+  expect(deriveDeliveryStage([applied, sample('business', 'pass', 20)])).toBe('done');
+  expect(deriveDeliveryStage([accepted])).toBe('done');
+  expect(deriveDeliveryStage([accepted, healthy, applied, sample('business', 'fail', 40, 39)])).toBe('done');
+  for (const layer of ['execution', 'runtime', 'business'] as const)
+    expect(deriveDeliveryStage([sample(layer, 'fail', 40, 50), accepted, healthy, applied])).toBe('blocked');
 });

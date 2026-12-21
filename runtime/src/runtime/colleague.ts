@@ -65,8 +65,48 @@ const ALLOWED_RUNTIME_ENV = [
   'DETENT_ROOM_SKILLS',
   'DETENT_HISTORY_DIR',
   'DETENT_SHARED_EXPERIENCE_DIR',
+  'DETENT_EXPERIENCE_ALLOWED_SCOPES',
+  'DETENT_ARTIFACT_PROXY_SOCKET',
   'DETENT_ROOM_STORAGE',
 ] as const;
+
+/** Valid DSH non-escape lab tools allowed through `approval/request` inside the isolated sandbox. */
+const LAB_ALLOWED_APPROVAL_TOOLS = new Set<string>([
+  'bash', 'read', 'write', 'edit', 'apply_patch', 'str_replace_editor',
+  'grep', 'glob', 'ls', 'rg',
+  'todo_write', 'skill', 'subagent', 'subagent_fork', 'subagent_wait', 'subagent_status',
+  'ptc', 'workflow',
+  'session_query', 'session_search', 'session_trace', 'session_event_read',
+  'create_goal', 'get_goal', 'update_goal', 'disarm_goal',
+  'schedule_create', 'schedule_list', 'schedule_delete',
+  'experience_record', 'experience_revise',
+  'prepare_workspace', 'register_watch', 'receipt_status',
+  'run_observe_code', 'record_delivery_evidence', 'delivery_status', 'register_watches',
+]);
+
+function isAllowedLabApprovalTool(toolName: string): boolean {
+  return LAB_ALLOWED_APPROVAL_TOOLS.has(toolName) || toolName.startsWith('mcp__observe__');
+}
+
+/**
+ * Shared fail-closed `approval/request` handler for both `openLab` and standalone `detent-runtime`.
+ * Approves strictly `allowed-once` for allowlisted sandbox tools while `eligible()` holds.
+ */
+export function createSafeApprovalRequestHandler(
+  eligible: () => boolean | Promise<boolean>,
+): (method: string, args: Record<string, unknown>) => Promise<{ outcome: 'allowed-once' | 'rejected' }> {
+  return async (method, args) => {
+    const toolName = typeof args?.toolName === 'string' ? args.toolName : '';
+    if (method !== 'approval/request' || !toolName || !isAllowedLabApprovalTool(toolName)) {
+      return { outcome: 'rejected' };
+    }
+    try {
+      return { outcome: await eligible() ? 'allowed-once' : 'rejected' };
+    } catch {
+      return { outcome: 'rejected' };
+    }
+  };
+}
 
 /** Build a strictly allowlisted env object for Zone 2 harness execution after verifying zero secret leaks. */
 export function buildZone2RuntimeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
@@ -91,9 +131,6 @@ export const ALLOWLIST_RUNTIME_PLUGINS = [
   '@deepseek-ai/dsh-tool-session-query',
   '@deepseek-ai/dsh-skill-filesystem',
   '@deepseek-ai/dsh-mcp-manager',
-  '@deepseek-ai/dsh-fs-ssh',
-  '@deepseek-ai/dsh-subprocess-ssh',
-  '@deepseek-ai/dsh-sandbox-ssh',
 ] as const;
 
 export const FORBIDDEN_RUNTIME_PLUGINS = [

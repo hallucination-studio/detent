@@ -203,7 +203,7 @@ function buildProposalPayload(
 
   if (isGitMr) {
     const baseSha = spec.base ?? detectedHeadSha;
-    if (!baseSha || !/^[0-9a-f]{40,64}$/.test(baseSha)) throw Error('MISSING_BASE_SHA');
+    if (!baseSha || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(baseSha)) throw Error('MISSING_BASE_SHA');
     return {
       base: baseSha,
       files: fileObj,
@@ -274,20 +274,36 @@ function collectVerifiedEntries(
     if (!lstatSync(worktree).isDirectory()) throw Error('INVALID_WORKTREE');
     detectedHeadSha = runGit(worktree, ['rev-parse', '--verify', 'HEAD^{commit}']).trim();
     const statusRaw = runGit(worktree, ['status', '--porcelain=v1', '-z', '-uall', '--no-renames']);
+    const paths = new Map<string, string>();
+    const added = new Set<string>();
+    if (spec.base !== undefined) {
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(spec.base)) throw Error('MISSING_BASE_SHA');
+      const diff = runGit(worktree, ['diff', '--name-status', '-z', '--no-renames', '--no-ext-diff',
+        '--no-textconv', spec.base + '..HEAD', '--']).split('\0');
+      for (let i = 0; i < diff.length - 1; i += 2) {
+        const path = diff[i + 1];
+        if (diff[i] === 'A') added.add(path);
+        paths.set(path, diff[i]);
+      }
+    }
+    // The working tree wins over the committed snapshot, including a re-created deletion.
     for (const record of statusRaw.split('\0')) {
-      if (!record || record.length < 4) continue;
-      const xy = record.slice(0, 2);
-      const repoPath = record.slice(3);
+      if (record) paths.set(record.slice(3), record.slice(0, 2));
+    }
+    for (const [repoPath, xy] of paths) {
       if (repoPath.endsWith('.DS_Store')) continue;
       if (!matchesFilter(repoPath, spec.includePaths)) continue;
       if (!validRepoPath(repoPath)) throw Error('INVALID_REPO_PATH:' + repoPath);
       const full = join(worktree, ...repoPath.split('/'));
-      if (xy.includes('D') || !existsSync(full)) {
-        if (xy !== '??') deleted.add(repoPath);
-      } else {
+      try {
         verifyNoSymlinkChain(worktree, relative(worktree, full));
-        store(repoPath, readVerifiedFile(full, allowBinary));
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT' || !xy.includes('D')) throw err;
+        if (!added.has(repoPath)) deleted.add(repoPath);
+        continue;
       }
+      if (xy.includes('D')) deleted.add(repoPath);
+      else store(repoPath, readVerifiedFile(full, allowBinary));
     }
   }
 

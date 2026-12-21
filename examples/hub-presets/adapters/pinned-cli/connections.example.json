@@ -47,6 +47,7 @@
           "{resource.service}",
           "--tag",
           "{input.releaseTag}",
+          "--dry-run={input.dryRun}",
           "--output",
           "json"
         ],

@@ -68,7 +68,35 @@ it('keeps full commit IDs readable unless registered as secrets', () => {
   const sha = '0123456789abcdef'.repeat(2) + '01234567';
   expect(assemble([outbound.prose(sha)])).toBe(sha);
   expect(redactOutbound(sha, [sha])).toBe('[redacted]');
-  for (const length of [32, 39, 41, 64, 80]) expect(redactOutbound('a'.repeat(length))).toBe('[redacted]');
+  const trace = '0123456789abcdef'.repeat(2), oci = 'fedcba9876543210'.repeat(4);
+  const identifiers = `md5=${trace} trace_id=${trace} ${sha} sha256:${oci}`;
+  expect(redactOutbound(identifiers)).toBe(identifiers);
+  for (const secret of [trace, sha, oci]) expect(redactOutbound(secret, [secret])).toBe('[redacted]');
+});
+
+it('redacts vendor tokens, bearer credentials, private keys and sensitive parameters', () => {
+  const prefixes = ['glpat-', 'sk-', 'ghp_', 'gho_', 'ghu_', 'ghs_', 'github_pat_', 'xoxb-', 'xoxp-'];
+  for (const value of [...prefixes.map(prefix => prefix + 'a_1.test'), 'AKIA0123456789ABCDEF',
+    'eyJabc.eyJxyz.signature', 'Bearer private', '-----BEGIN PRIVATE KEY-----\nprivate\n-----END PRIVATE KEY-----'])
+    expect(redactOutbound(value)).toBe('[redacted]');
+  for (const key of ['API_KEY', 'ACCESS_TOKEN', 'AUTH_TOKEN', 'REFRESH_TOKEN', 'ID_TOKEN', 'PRIVATE_TOKEN',
+    'TOKEN', 'SECRET', 'CLIENT_SECRET', 'PASSWORD', 'PRIVATE_KEY']) {
+    expect(redactOutbound(key + '="private value"')).toBe('[redacted]');
+    expect(redactOutbound('https://example.org/?' + key + '=private')).not.toContain('private');
+  }
+  expect(redactOutbound('?signature=hidden&key=hidden')).toBe('?signature=[redacted]&key=[redacted]');
+});
+
+it('preserves pagination fields and query cursors while still filtering their values', () => {
+  const keys = ['nextToken', 'next_token', 'nextContinuationToken', 'next_continuation_token', 'continuationToken',
+    'continuation_token', 'pageToken', 'page_token', 'cursorToken', 'cursor_token', 'nextPageToken', 'next_page_token'];
+  for (const key of keys) {
+    const sample = `${key}=cursor {"${key}":"cursor"} ?${key}=cursor`;
+    expect(redactOutbound(sample)).toBe(sample);
+    expect(redactOutbound(key + '=glpat-private')).toBe(key + '=[redacted]');
+  }
+  expect(redactOutbound('?access_token=hidden&nextToken=cursor&password=hidden')).toBe('?[redacted]&nextToken=cursor&[redacted]');
+  expect(redactOutbound('nextToken="password=hidden"')).not.toContain('hidden');
 });
 
 it('retains safe structure and repairs a fence without promoting active or forged content', () => {
@@ -91,7 +119,8 @@ it('rejects forged parts and exact secrets, including across part boundaries, an
   const signature = createHmac('sha256', key).update(digest).digest('hex');
   const parts = outbound.audit(digest, signature, key);
   expect(assemble(parts)).toBe(digest + '\n' + signature);
-  expect(assemble([outbound.prose(digest)])).toBe('[redacted]');
+  expect(assemble([outbound.prose(digest)])).toBe(digest);
+  expect(() => assemble([outbound.prose(digest)], [digest])).toThrow('UNSAFE_REPLY');
   expect(() => assemble(parts, [signature])).toThrow();
   expect(() => assemble([{ kind: 'protocol', value: 'fake' }])).toThrow();
   expect(() => assemble([outbound.prose('abc'), outbound.cell('def')], ['abcdef'])).toThrow();
@@ -144,11 +173,19 @@ it('preserves inert source in both transports without authenticating embedded co
   }
 });
 
-it('parses approve, reject and lookup short codes without conflating them', () => {
+it('parses approve, reject and lookup short codes in Chinese and English without conflating them', () => {
   expect(parseShortCodeReply('同意 D-AB12CD34')).toBe('D-AB12CD34');
+  expect(parseShortCodeReply('approve D-AB12CD34')).toBe('D-AB12CD34');
+  expect(parseShortCodeReply('Approve D-AB12CD34  ')).toBe('D-AB12CD34');
   expect(rejectReply('拒绝 D-AB12CD34')).toBe('D-AB12CD34');
+  expect(rejectReply('reject D-AB12CD34')).toBe('D-AB12CD34');
   expect(lookupReply('查证 D-AB12CD34')).toBe('D-AB12CD34');
+  expect(lookupReply('INSPECT D-AB12CD34')).toBe('D-AB12CD34');
   expect(parseShortCodeReply('同意 D-AB12CD34\n拒绝 D-AB12CD34')).toBeUndefined();
+  expect(parseShortCodeReply('approve D-AB12CD34\nreject D-AB12CD34')).toBeUndefined();
+  expect(parseShortCodeReply('同意 D-AB12CD34\napprove D-AB12CD34')).toBeUndefined();
   expect(rejectReply('同意 D-AB12CD34\n拒绝 D-AB12CD34')).toBeUndefined();
   expect(rejectReply('> 拒绝 D-AB12CD34')).toBeUndefined();
+  expect(parseShortCodeReply('> approve D-AB12CD34')).toBeUndefined();
+  expect(parseShortCodeReply('`approve D-AB12CD34`')).toBeUndefined();
 });

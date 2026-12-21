@@ -10,9 +10,11 @@ import {
   assertZeroExternalSecrets,
   buildColleagueRuntimeProfile,
   buildZone2RuntimeEnv,
+  createSafeApprovalRequestHandler,
 } from '../src/runtime/colleague.js';
+import { RuntimeBridge } from '../src/runtime/bridge.js';
+import { SessionStore, type SessionPartitionKey } from '../src/execution/session-store.js';
 import { prepareRuntimeBootstrap, startRuntimeServer } from '../src/runtime/main.js';
-import type { SessionPartitionKey } from '../src/execution/session-store.js';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -140,5 +142,78 @@ describe('Zone 2 detent-runtime isolation', () => {
     expect(responses[3]?.result).toMatchObject({ writerEpoch: 1 });
     expect(responses[4]?.result).toMatchObject({ ok: true });
     expect(existsSync(server.spec.processCwd)).toBe(false);
+  });
+
+  it('supports caller-held activeLease without double-acquire or premature release and rejects unsafe approval requests', async () => {
+    let remoteEpoch = 5;
+    let verifyValid = true;
+    const store = new SessionStore({
+      acquire: async () => { throw Error('MUST_NOT_ACQUIRE'); },
+      verify: async (_sk, owner, epoch) => verifyValid && owner === 'colleague-a' && epoch === remoteEpoch,
+      release: async () => { throw Error('MUST_NOT_RELEASE'); },
+    });
+    const bridge = new RuntimeBridge('colleague-a');
+    const acquireSpy = vi.fn(async () => ({ sessionWriterEpoch: 99 }));
+    const releaseSpy = vi.fn(async () => undefined);
+    const events: string[] = [];
+    const admitted = await bridge.admitWithFlush({
+      acquireSessionLease: acquireSpy,
+      verifySessionLease: (sk, owner, epoch) => store.adoptVerifiedLease(sk, owner, epoch),
+      releaseSessionLease: releaseSpy,
+      hasMessage: async () => false,
+      admitMessage: async (_sid, _mid, _payload, epoch) => { events.push(`admit:${epoch}`); },
+      flushSession: async () => { events.push('flush'); },
+      markAdmitted: async () => { events.push('mark'); },
+    }, {
+      sessionKey: 'sk-1',
+      sessionId: 's-1',
+      deliveryId: 'd-1',
+      payload: 'hello',
+      activeLease: { sessionKey: 'sk-1', writerOwner: 'colleague-a', epoch: 5 },
+    });
+    expect(admitted).toMatchObject({ admitted: true, deduplicated: false, sessionWriterEpoch: 5 });
+    expect(events).toEqual(['admit:5', 'flush', 'mark']);
+    expect(acquireSpy).not.toHaveBeenCalled();
+    expect(releaseSpy).not.toHaveBeenCalled();
+
+    verifyValid = false;
+    await expect(bridge.admitWithFlush({
+      acquireSessionLease: acquireSpy,
+      verifySessionLease: (sk, owner, epoch) => store.adoptVerifiedLease(sk, owner, epoch),
+      releaseSessionLease: releaseSpy,
+      hasMessage: async () => false,
+      admitMessage: async () => undefined,
+      flushSession: async () => undefined,
+      markAdmitted: async () => undefined,
+    }, {
+      sessionKey: 'sk-1',
+      sessionId: 's-1',
+      deliveryId: 'd-2',
+      payload: 'hello',
+      activeLease: { sessionKey: 'sk-1', writerOwner: 'colleague-a', epoch: 5 },
+    })).rejects.toThrow('STALE_SESSION_LEASE');
+
+    await expect(bridge.admitWithFlush({
+      acquireSessionLease: acquireSpy,
+      releaseSessionLease: releaseSpy,
+      hasMessage: async () => false,
+      admitMessage: async () => undefined,
+      flushSession: async () => undefined,
+      markAdmitted: async () => undefined,
+    }, {
+      sessionKey: 'sk-other',
+      sessionId: 's-1',
+      deliveryId: 'd-3',
+      payload: 'hello',
+      activeLease: { sessionKey: 'sk-1', writerOwner: 'colleague-a', epoch: 5 },
+    })).rejects.toThrow('STALE_SESSION_LEASE');
+
+    const handler = createSafeApprovalRequestHandler(() => true);
+    expect(await handler('approval/request', { toolName: 'bash' })).toEqual({ outcome: 'allowed-once' });
+    expect(await handler('approval/request', { toolName: 'mcp__observe__observe_http' })).toEqual({ outcome: 'allowed-once' });
+    expect(await handler('approval/request', { toolName: 'dangerous_tool' })).toEqual({ outcome: 'rejected' });
+    expect(await handler('other/method', { toolName: 'bash' })).toEqual({ outcome: 'rejected' });
+    const denied = createSafeApprovalRequestHandler(() => false);
+    expect(await denied('approval/request', { toolName: 'bash' })).toEqual({ outcome: 'rejected' });
   });
 });

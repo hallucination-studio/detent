@@ -1,4 +1,4 @@
-import { createHash, createHmac } from 'node:crypto';
+import { createHash, createHmac, createPrivateKey, createSign, randomUUID } from 'node:crypto';
 import { isPermittedServiceOrigin, responseBytes } from '../connectors/types.ts';
 import type { AuthRecipe } from './envelope.ts';
 
@@ -22,10 +22,12 @@ export function clearOAuth2TokenCache() {
   oauthTokenCache.clear();
 }
 
+interface TokenOptions { fetch?: typeof fetch; now?: () => number; timeoutMs?: number; ca?: string }
+
 export async function exchangeOAuth2ClientCredentials(
   recipe: Extract<AuthRecipe, { kind: 'oauth2-client-credentials' }>,
   resolvedValues: Record<string, string>,
-  options: { fetch?: typeof fetch; now?: () => number; timeoutMs?: number } = {},
+  options: TokenOptions = {},
 ): Promise<string> {
   if (!isPermittedServiceOrigin(recipe.tokenUrl)) throw Error('INVALID_TOKEN_URL');
   const clientId = resolvedValues.clientId;
@@ -33,23 +35,54 @@ export async function exchangeOAuth2ClientCredentials(
   if (!clientId || /[\r\n\0]/.test(clientId) || !clientSecret || /[\r\n\0]/.test(clientSecret)) {
     throw Error('INVALID_IDENTITY');
   }
-  const now = options.now ?? Date.now;
-  const cacheKey = createHash('sha256')
-    .update(JSON.stringify([recipe.tokenUrl, clientId, clientSecret, recipe.scope ?? '']))
-    .digest('hex');
-  const cached = oauthTokenCache.get(cacheKey);
-  if (cached && cached.expiresAtMs > now()) return cached.accessToken;
-
-  const form = new URLSearchParams({
+  return exchangeToken(recipe.tokenUrl, [recipe.kind, clientId, clientSecret, recipe.scope], options, () => ({
     grant_type: 'client_credentials',
     client_id: clientId,
     client_secret: clientSecret,
     ...(recipe.scope ? { scope: recipe.scope } : {}),
+  }));
+}
+
+export async function exchangeOAuth2PrivateKeyJwt(
+  recipe: Extract<AuthRecipe, { kind: 'oauth2-private-key-jwt' }>,
+  resolvedValues: Record<string, string>,
+  options: TokenOptions = {},
+): Promise<string> {
+  const { issuer, privateKey, keyId, subject = issuer } = resolvedValues;
+  const { tokenUrl, audience = tokenUrl, algorithm = 'RS256', scope } = recipe;
+  if (!isPermittedServiceOrigin(tokenUrl)) throw Error('INVALID_TOKEN_URL');
+  if (!issuer || !subject || !privateKey) throw Error('INVALID_IDENTITY');
+  return exchangeToken(tokenUrl, [recipe.kind, issuer, subject, privateKey, keyId, audience, algorithm, scope], options, now => {
+    const encode = (object: object) => Buffer.from(JSON.stringify(object)).toString('base64url');
+    const iat = Math.floor(now / 1000);
+    const header = encode({ alg: algorithm, typ: 'JWT', ...(keyId && { kid: keyId }) });
+    const claims = encode({ iss: issuer, sub: subject, aud: audience, iat, exp: iat + 300, jti: randomUUID(),
+      ...(scope && { scope }) });
+    const unsigned = header + '.' + claims;
+    let signature: string;
+    try {
+      const key = createPrivateKey(privateKey);
+      if (algorithm === 'RS256' ? key.asymmetricKeyType !== 'rsa'
+        : key.asymmetricKeyType !== 'ec' || key.asymmetricKeyDetails?.namedCurve !== 'prime256v1')
+        throw Error('INVALID_KEY_TYPE');
+      signature = createSign('SHA256').update(unsigned).sign({ key, dsaEncoding: 'ieee-p1363' }, 'base64url');
+    } catch { throw Error('INVALID_IDENTITY'); }
+    return { grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer', assertion: unsigned + '.' + signature,
+      ...(scope ? { scope } : {}) };
   });
+}
+
+async function exchangeToken(tokenUrl: string, identity: unknown[], options: TokenOptions,
+  createForm: (now: number) => Record<string, string>) {
+  const now = options.now ?? Date.now;
+  const cacheKey = createHash('sha256').update(JSON.stringify([tokenUrl, options.ca, ...identity])).digest('hex');
+  const cached = oauthTokenCache.get(cacheKey);
+  if (cached && cached.expiresAtMs > now()) return cached.accessToken;
+  const form = new URLSearchParams(createForm(now()));
   const doFetch = options.fetch ?? fetch;
   let response: Response;
   try {
-    response = await doFetch(recipe.tokenUrl, {
+    response = await doFetch(tokenUrl, {
       method: 'POST',
       redirect: 'error',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
@@ -84,6 +117,7 @@ export async function exchangeOAuth2ClientCredentials(
 
 export function applyAuthRecipe(recipe: AuthRecipe, resolvedValues: Record<string, string>, req: {
   method: string; pathWithQuery: string; host?: string; bodySha256?: string; date?: string;
+  extraHeaders?: Record<string, string>;
 }): Record<string, string> {
   function value(key: string) {
     const v = resolvedValues[key];
@@ -94,7 +128,9 @@ export function applyAuthRecipe(recipe: AuthRecipe, resolvedValues: Record<strin
     case 'none': return {};
     case 'bearer': return { Authorization: 'Bearer ' + value('token') };
     case 'header': return { [recipe.headerName]: value('value') };
+    case 'headers': return Object.fromEntries(Object.keys(recipe.headers).map(name => [name, value(name)]));
     case 'basic': return { Authorization: 'Basic ' + Buffer.from(value('username') + ':' + value('password')).toString('base64') };
+    case 'oauth2-private-key-jwt':
     case 'oauth2-client-credentials': {
       return { Authorization: 'Bearer ' + value('accessToken') };
     }
@@ -121,6 +157,13 @@ export function applyAuthRecipe(recipe: AuthRecipe, resolvedValues: Record<strin
         'x-amz-content-sha256': bodyHash,
         ...(sessionToken ? { 'x-amz-security-token': sessionToken } : {}),
       };
+      for (const [name, v] of Object.entries(req.extraHeaders ?? {})) {
+        const key = name.toLowerCase();
+        if (key !== 'content-type' && !key.startsWith('x-amz-')) continue;
+        if (['x-amz-date', 'x-amz-security-token', 'x-amz-content-sha256'].includes(key)) continue;
+        if (Object.hasOwn(headers, key) || /[\r\n\0]/.test(v)) throw Error('HEADER_DENIED');
+        headers[key] = v.trim().replace(/[ \t]+/g, ' ');
+      }
       const signedKeys = Object.keys(headers).sort();
       const signedHeaders = signedKeys.join(';');
       const canonicalHeaders = signedKeys.map(k => `${k}:${headers[k].trim()}\n`).join('');

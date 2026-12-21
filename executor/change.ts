@@ -11,12 +11,9 @@ type Frozen = Readonly<Plan & {
   effectId: string; authorizedTargetsDigest: string;
   level?: Classification; minApprovers?: number; eligibleApprovers?: readonly string[]; requiresHuman?: boolean;
   resourceKeys?: readonly string[];
-  candidateTemplate?: unknown; hasBindings?: boolean; lateBound?: Dispatch['lateBound']; resolvedCandidate?: unknown;
 }>;
-export type CompositePreparedStep = Frozen & { readonly stepOrdinal: number };
 export type PreparedChange = Frozen & {
-  readonly id: string; readonly owner: Partition; readonly businessKey?: string;
-  readonly steps?: readonly CompositePreparedStep[];
+  readonly id: string; readonly owner: Partition;
 };
 
 export type ApprovalLocation = { projectId: number | string; topic: { kind: string; iid: number | string } };
@@ -70,14 +67,12 @@ export function grantFor(c: PreparedChange, thread: Thread, vote: Vote): Grant {
     authorization: vote.policyRef ? 'policy' : c.owner.channel, approverId: vote.approver, expiresAt: c.expiresAt,
     ...(vote.policyEpoch && { policyEpoch: vote.policyEpoch }),
     ...(vote.approvalNoteRef && { approvalNoteRef: vote.approvalNoteRef }),
-    ...(c.steps && { resourceKeys: c.resourceKeys, steps: c.steps.map((step, i) => ({ stepOrdinal: i, effectId: step.effectId, targetDigest: targetDigest(step), resourceKeys: step.resourceKeys ?? [],
-      ...(i > 0 && { dependsOnStepOrdinal: i - 1 }) })) }) };
+  };
 }
 
 export function dispatch(c: Frozen, vote: Vote, fencingEpoch: number): Dispatch {
   const { target, operation, resourceScope, expectedVersion, baselineDigest, effectId, protectionEpoch,
     expiresAt, payload, units, condition } = c;
   return { target, operation, resourceScope, expectedVersion, baselineDigest, effectId, protectionEpoch,
-    ...(c.lateBound && { lateBound: c.lateBound }),
     expiresAt, payload, units, condition, fencingEpoch, authorizedAt: vote.authorizedAt };
 }

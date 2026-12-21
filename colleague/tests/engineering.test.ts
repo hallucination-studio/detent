@@ -1,10 +1,11 @@
+import { createHash } from 'node:crypto';
 import { readFileSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DeepSeekHarness, type RunResult } from '@deepseek-ai/dsh-sdk-client';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
-import { expect, it } from 'vitest';
-import { FieldMap } from '../engineering/context.ts';
+import { expect, it, vi } from 'vitest';
+import { apply as applyContext, FieldMap } from '../engineering/context.ts';
 import { Review } from '../engineering/completion.ts';
 import { fold } from '../engineering/evidence.ts';
 import { Experiences } from '../engineering/learning.ts';
@@ -12,24 +13,75 @@ import { installProfile } from '../profile.ts';
 import { answer } from '../../channels/colleague.ts';
 import { isSafeSkillRelPath, stageHubSkills } from '../../executor/lab/skills.ts';
 
-const fact = (status: string, stale = false) => JSON.stringify({
-  status, source: 'A', connector: 'http', observedAt: new Date(0).toISOString(), coverage: 'expired', summary: 'unit', stale,
+const fact = (status: string, overrides: object = {}) => JSON.stringify({
+  status, source: 'A', connector: 'http', observedAt: new Date(0).toISOString(), coverage: 'expired', summary: 'unit', ...overrides,
 });
 
-it('degrades expired facts, retains conflicts, and distinguishes unavailable and denied probes', () => {
+it('keeps facts without a declared expiry, retains conflicts and distinguishes denied and unconfigured sources', () => {
   const map = new FieldMap();
-  map.record(fact('ok'), 'public');
-  expect(map.current(100)[0]).toMatchObject({ status: 'verified_available', audience: 'public' });
-  expect(map.current(60000)[0].status).toBe('discovered_unverified');
+  expect(map.record(fact('ok'), 'public')).not.toHaveProperty('validWindowMs');
+  expect(map.current(60_000)[0]).toMatchObject({ status: 'verified_available', audience: 'public' });
   map.record(fact('conflicting_evidence'), 'public');
-  expect(map.current(100)).toHaveLength(2);
+  expect(map.current(60_000).map(f => f.status)).toEqual(['conflicting_evidence', 'verified_available']);
   expect(map.record(fact('unauthorized'), 'public')?.status).toBe('exists_no_access');
   expect(map.record(fact('unconfigured'), 'public')?.status).toBe('unconfigured');
 });
 
+it('uses declared freshness windows without synthesizing capability probes', () => {
+  const map = new FieldMap();
+  map.record(fact('ok', { connector: 'observe', source: 'capabilities', data: {
+    http: [{ name: 'A', maxStalenessSeconds: 5 }], adapters: [{ adapterId: 'B', maxStalenessSeconds: 7 }],
+    git: true, plans: [], watch: true, bindings: {},
+  } }), 'public');
+  expect(map.current().map(f => f.key)).toEqual(['observe/capabilities']);
+  for (const [overrides, windowMs] of [
+    [{ source: 'A/health' }, 5000],
+    [{ connector: 'adapter', source: 'B' }, 7000],
+    [{ data: { maxStalenessSeconds: 3 } }, 3000],
+    [{ maxStalenessSeconds: 2, data: { maxStalenessSeconds: 3 } }, 2000],
+    [{ maxStalenessSeconds: 100_000 }, 86_400_000],
+  ] as const) {
+    const entry = map.record(fact('ok', overrides), 'public')!;
+    const current = (now: number) => map.current(now).find(f => f.key === entry.key);
+    expect(current(windowMs - 1)?.status).toBe('verified_available');
+    expect(current(windowMs)).toMatchObject({ status: 'discovered_unverified', gap: '证据已过期' });
+  }
+});
+
+it('adds only conflicts and active gaps to the workspace hints', async ({ onTestFinished }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'field-map-'));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'context.json');
+  writeFileSync(path, JSON.stringify({ audience: 'public' }));
+  vi.stubEnv('DETENT_CONTEXT_FILE', path);
+  const on = vi.fn(), context = vi.fn();
+  applyContext({ on, tools: { guard: vi.fn() }, systemPrompt: { context } } as unknown as Parameters<typeof applyContext>[0]);
+  const hooks = Object.fromEntries(on.mock.calls);
+  const session = {};
+  const prompt = () => context.mock.calls[0][0].text({ session });
+  const observe = async (raw: string) => {
+    const exec = { name: 'mcp__observe__observe_http', token: {}, agent: { session } };
+    await hooks['tools/pre-execute'](exec, () => {});
+    hooks['tools/result'](exec, { content: [{ type: 'text', text: raw }] });
+  };
+  const hints = prompt();
+  expect(hints).toContain('workspace');
+  expect(hints).toContain('$TMPDIR');
+  expect(hints).not.toContain('[');
+  await observe(fact('ok'));
+  expect(prompt()).toBe(hints);
+  await observe(fact('ok', { source: 'B', stale: true }));
+  await observe(fact('conflicting_evidence', { source: 'C' }));
+  expect(prompt()).toContain('expired');
+  expect(prompt()).toContain('conflicting_evidence');
+  expect(prompt()).not.toContain('http/A');
+  for (const source of ['B', 'C']) await observe(fact('ok', { source }));
+  expect(prompt()).toBe(hints);
+});
+
 it('steers once per new gap, respects a hard limit and never retries an unavailable layer', () => {
   const review = new Review();
-  const observe = (status: string, stale = false) => review.record('mcp__observe__observe_http', {}, {}, fact(status, stale));
+  const observe = (status: string, stale = false) => review.record('mcp__observe__observe_http', {}, {}, fact(status, { stale }));
   for (const status of ['unauthorized', 'unconfigured']) { observe(status); expect(review.next()).toBeUndefined(); }
   observe('ok', true);
   expect(review.next()).toContain('expired');
@@ -38,14 +90,42 @@ it('steers once per new gap, respects a hard limit and never retries an unavaila
   expect(review.next()).toContain('证据矛盾');
   review.record('write', {}, {}, '');
   expect(review.next()).toBeUndefined();
-  const experiment = new Review();
-  const run = (command: string, exitCode: number) => experiment.record('bash', { command }, { exitCode }, '');
-  run('node repro.js', 1);
-  experiment.record('edit', {}, {}, '');
-  run('ls', 0);
-  expect(experiment.next()).toContain('修改');
-  run('node repro.js', 0);
-  expect(experiment.next()).toBeUndefined();
+});
+
+it('ignores all pre-edit shell results, including failed reproductions and tool errors', () => {
+  const review = new Review();
+  for (const command of ['set -e', 'mkdir /tmp', 'node repro.js', 'git diff --quiet', 'grep test README']) {
+    review.record('bash', { command }, { exitCode: 1 }, '');
+    review.record('bash', { command }, {}, '', true);
+  }
+  review.record('bash', { command: 'npm test' }, { exitCode: 0 }, '');
+  expect(review.evidence()).toEqual([]);
+  expect(review.next()).toBeUndefined();
+});
+
+it.each(['write', 'edit', 'apply_patch', 'str_replace_editor'])('requires a non-trivial success after %s', name => {
+  const review = new Review();
+  review.record(name, {}, {}, '');
+  for (const command of ['ls', 'git show HEAD:tests/template.yaml'])
+    review.record('bash', { command }, { exitCode: 0 }, '');
+  review.record('bash', { command: 'node repro.js' }, { exitCode: 1 }, '');
+  review.record('bash', { command: 'npm test' }, { exitCode: 0 }, '', true);
+  review.record('bash', { command: 'npm test' }, {}, '');
+  expect(review.evidence()).toEqual([]);
+  expect(review.next()).toContain('最后一次修改后尚未验证');
+
+  const command = 'node example.mjs';
+  const checkId = createHash('sha256').update(command).digest('hex').slice(0, 16);
+  review.record('bash', { command }, { exitCode: 0 }, '');
+  review.record('bash', { command: 'pytest' }, { exitCode: 1 }, '');
+  expect(review.evidence()).toEqual([{
+    candidateDigest: 'workspace-r1', checkId, executionSpecDigest: checkId,
+    environmentDigest: 'lab', result: 'pass', evidenceRef: 'tool:bash',
+  }]);
+  review.record('mcp__observe__observe_http', {}, {}, fact('ok', { stale: true }));
+  const gap = review.next();
+  expect(gap).toContain('expired');
+  expect(gap).not.toContain('尚未验证');
 });
 
 it('folds committed events without changing the previous note or losing sequence and time', () => {
@@ -56,6 +136,7 @@ it('folds committed events without changing the previous note or losing sequence
   expect(next.goal).toBe('symptom');
   expect(next.facts).toMatchObject([{ seq: 4, time: 100, source: 'edit' }]);
   expect(next.acceptance).toContain('对照样本不退化');
+  expect(fold(next, event('assistant/message', { message: { content: [{ type: 'text', text: 'done' }] } }))).toBe(next);
   expect(goal.facts).toEqual([]);
 });
 
@@ -70,27 +151,29 @@ it('boots the installed profile in the stock SDK without credentials or network'
     const profile = installProfile(home, join(home, 'plugins'));
     const patch = readFileSync(join(profile, 'cordis.patch.yml'), 'utf8');
     expect(patch).not.toContain('DEEPSEEK_API_KEY');
+    expect(patch).toMatch(/^- id: permission\n  disabled: true$/m);
     for (const line of readFileSync('docs/COLLEAGUE.md', 'utf8').split('\n').filter(l => l.startsWith('> ')))
       expect(readFileSync('colleague/soul.ts', 'utf8')).toContain(line.slice(2));
     await harness.start();
   } finally { await harness.close(); rmSync(home, { recursive: true, force: true }); }
 });
 
-it('ignores exploratory misses but requires clean reproduction and verification after the last edit', () => {
+it('steers on the latest explicit evidence for each full check ID after verification', () => {
   const review = new Review();
-  const run = (command: string, exitCode: number) => review.record('bash', { command }, { exitCode }, '');
-  run('git diff --quiet', 1);
-  run('grep test README', 1);
   review.record('edit', {}, {}, '');
-  run('npm test', 0);
-  expect(review.next()).toBeUndefined();
-  run('node repro.js', 1);
-  run('pytest', 1);
-  review.record('write', {}, {}, '');
-  run('pytest', 0);
-  expect(review.next()).toContain('修改');
-  run('node repro.js', 0);
-  expect(review.next()).toBeUndefined();
+  const check = { candidateDigest: review.currentCandidateDigest(), checkId: 'smoke-health',
+    executionSpecDigest: 's1', environmentDigest: 'lab', evidenceRef: 'ci:1' };
+  const other = { ...check, checkId: 'smoke-headers', label: 'headers' };
+  review.recordEvidence({ ...check, result: 'fail' });
+  review.recordEvidence({ ...other, result: 'unknown' });
+  review.record('bash', { command: 'node example.mjs' }, { exitCode: 0 }, '');
+  const gap = review.next();
+  expect(gap).toContain('smoke-health:fail');
+  expect(gap).toContain('headers (smoke-he):unknown');
+  review.recordEvidence({ ...check, result: 'pass', evidenceRef: 'ci:2' });
+  const remaining = review.next();
+  expect(remaining).toContain('headers (smoke-he):unknown');
+  expect(remaining).not.toContain('smoke-health');
 });
 
 it.each(['helm lint .', 'helm template demo .', 'ansible-playbook --syntax-check site.yml',
@@ -104,21 +187,17 @@ it.each(['helm lint .', 'helm template demo .', 'ansible-playbook --syntax-check
   expect(review.next()).toContain('修改');
 });
 
-it.each(['prepare_workspace', 'mcp__observe__prepare'])('does not clear edits or failed checks after %s succeeds', name => {
+it.each(['prepare_workspace', 'mcp__observe__prepare'])('keeps edits dirty and tracks observation gaps from %s', name => {
   const review = new Review();
   review.record('edit', {}, {}, '');
-  review.record('bash', { command: 'helm lint .', exitCode: 1 }, { exitCode: 1 }, '');
   review.record(name, {}, {}, '{"status":"ok","preview":"ready"}');
-  expect(review.next()).toContain('尚未验证');
-  review.record('bash', { command: 'helm lint .', exitCode: 0 }, { exitCode: 0 }, '');
+  review.record(name, {}, {}, fact('ok', { stale: true }), true);
+  const gap = review.next();
+  expect(gap).toContain('尚未验证');
+  expect(gap).toContain('expired');
+  review.record('bash', { command: 'helm lint .' }, { exitCode: 0 }, '');
+  review.record(name, {}, {}, fact('ok'));
   expect(review.next()).toBeUndefined();
-  const patchReview = new Review();
-  patchReview.record('apply_patch', {}, {}, '');
-  expect(patchReview.next()).toContain('尚未验证');
-  const errReview = new Review();
-  errReview.record(name, {}, {}, '{"status":"ok","preview":"ready"}', true);
-  errReview.record('edit', {}, {}, '');
-  expect(errReview.next()).toContain('尚未验证');
 });
 
 it('returns structured completion text without brittle acknowledgement regex rewriting', () => {
@@ -133,15 +212,7 @@ it('returns structured completion text without brittle acknowledgement regex rew
   expect(() => run('', [assistant(prose, false, true)])).toThrow('NO_ANSWER');
 });
 
-it('derives FieldMap TTL from maxStalenessSeconds, enforces CheckEvidence in Review, ranks relevant+shared experiences, and stages nested hub skill files', () => {
-  const map = new FieldMap();
-  map.record(JSON.stringify({
-    status: 'ok', source: 'metrics', connector: 'http', observedAt: new Date(0).toISOString(),
-    coverage: 'ok', summary: 'live', maxStalenessSeconds: 5,
-  }), 'internal');
-  expect(map.current(4000)[0].status).toBe('verified_available');
-  expect(map.current(5000)[0].status).toBe('discovered_unverified');
-
+it('resolves an explicit failure with a matching pass', () => {
   const review = new Review();
   review.recordEvidence({
     candidateDigest: 'workspace', checkId: 'smoke-health', executionSpecDigest: 's1',
@@ -153,7 +224,9 @@ it('derives FieldMap TTL from maxStalenessSeconds, enforces CheckEvidence in Rev
     environmentDigest: 'lab', result: 'pass', evidenceRef: 'ci:2',
   });
   expect(review.next()).toBeUndefined();
+});
 
+it('ranks relevant shared experiences and stages nested hub skill files', () => {
   const root = mkdtempSync(join(tmpdir(), 'detent-exp-'));
   try {
     const personal = new Experiences(join(root, 'personal'));

@@ -1,8 +1,10 @@
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { isPermittedServiceOrigin } from '../../gitlab/src/index.ts';
 import type { ShrinkOnlyKillSwitch } from '../../effects/src/kill-switch.ts';
-import { digest, exclusive, Seals } from '../../executor/seal.ts';
+import { digest, exclusive, Seals, type SealBackend } from '../../executor/seal.ts';
+import type { ArtifactStore } from '../../executor/artifact-store.ts';
 import { gitPlan, sanitizeMrText } from '../../executor/connectors/git.ts';
 import { policy, type Policy } from '../../executor/connectors/registry.ts';
 import { evidence, permits, type Baseline, type Dispatch, type Evidence, type Target } from '../../executor/connectors/target.ts';
@@ -10,6 +12,7 @@ import { evidence, permits, type Baseline, type Dispatch, type Evidence, type Ta
 interface Options {
   baseUrl: string; projectId: number | string; readToken: string; writeToken: string; policy: Policy;
   stateDir: string; signingKey: string; stop?: Pick<ShrinkOnlyKillSwitch, 'assertNotHeld'>; fetch?: typeof fetch;
+  sealBackend?: SealBackend; artifactDomain?: string; artifactStore?: ArtifactStore;
 }
 
 const requests = z.array(z.object({
@@ -21,8 +24,12 @@ const headMessage = z.object({ commit: z.object({ message: z.string() }) });
 const attemptRecord = z.strictObject({
   requestDigest: evidence.shape.requestDigest, branch: z.string(), previousFence: z.int().nonnegative(),
 });
+type FileMode = '100644' | '100755';
+type BinaryFileEntry = { mode: FileMode; size: number; sha256: string } &
+  ({ encoding: 'base64'; content: string } | { encoding: 'artifact'; artifactId: string });
 interface GitPayload {
   base: string; files: Record<string, string>; deleteFiles?: string[]; createBranch: string; treeDigest: string;
+  fileModes?: Record<string, FileMode>; binaryFiles?: Record<string, BinaryFileEntry>;
   title?: string; summary?: string;
 }
 function trailers(raw = '') {
@@ -45,7 +52,9 @@ export function gitlabMergeRequestTarget(options: Options): Target {
       [readToken, writeToken].includes(signingKey)) throw Error('INVALID_GITLAB_TARGET');
   const encodedProject = encodeURIComponent(String(projectId));
   const api = root.href.replace(/\/(?:api\/v4\/?)?$/, '') + '/api/v4/projects/' + encodedProject;
-  const seals = new Seals(stateDir, signingKey);
+  const seals = options.sealBackend
+    ? new Seals(undefined, signingKey, { backend: options.sealBackend, artifactDomain: options.artifactDomain })
+    : new Seals(stateDir, signingKey);
   const scope = digest(resourceScope);
   const title = 'detent(' + p.operation + '): ' + p.target;
   const { base, paths, allowedBranchPrefixes } = action;
@@ -84,9 +93,12 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     return { contract: 'detent-cas-v1', version: sha, state: { branch: base, sha },
       stop: '关闭未合入的合并请求并删除候选分支', stopVerified: true };
   }
+  const [projectScope] = resourceScope.split(':');
   const held = async () => {
-    try { return await stop?.assertNotHeld(resourceScope) ?? 0; }
-    catch { return 1; }
+    try {
+      if (projectScope && projectScope !== resourceScope) await stop?.assertNotHeld(projectScope);
+      return await stop?.assertNotHeld(resourceScope) ?? 0;
+    } catch { return 1; }
   };
   const list = async (query: string) => {
     const result = requests.safeParse(await apiCall('/merge_requests?' + query));
@@ -107,8 +119,8 @@ export function gitlabMergeRequestTarget(options: Options): Target {
         fence = Math.max(fence, record.epoch);
         if (record.effectId === effectId) {
           const name = effectId + '.attempt';
-          if (seals.has(name)) {
-            const prior = attemptRecord.parse(seals.get(name));
+          if (await seals.hasAsync(name)) {
+            const prior = attemptRecord.parse(await seals.getAsync(name));
             if (record.requestDigest !== prior.requestDigest || mr.source_branch !== prior.branch)
               throw Error('MR_CONFLICT');
           }
@@ -119,16 +131,16 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     }
     throw Error('MR_LIST_LIMIT');
   }
-  function negative(id: string) {
+  async function negative(id: string) {
     const name = evidence.shape.effectId.parse(id) + '.negative';
-    return seals.has(name) ? evidence.parse(seals.get(name)) : undefined;
+    return await seals.hasAsync(name) ? evidence.parse(await seals.getAsync(name)) : undefined;
   }
   function matches(r: Dispatch, live: Baseline) {
     try {
       if (r.resourceScope !== resourceScope || r.target !== p.target || r.operation !== p.operation || r.condition) return false;
-      const { base: sha, files, deleteFiles, createBranch, treeDigest, title, summary } = r.payload as GitPayload;
+      const { base: sha, files, deleteFiles, fileModes, binaryFiles, createBranch, treeDigest, title, summary } = r.payload as GitPayload;
       const branchName = createBranch === 'detent/' + treeDigest.slice(0, 20) ? undefined : createBranch;
-      const plan = gitPlan({ base, paths, allowedBranchPrefixes }, { base: sha, files, deleteFiles, branchName,
+      const plan = gitPlan({ base, paths, allowedBranchPrefixes }, { base: sha, files, deleteFiles, fileModes, binaryFiles, branchName,
         ...(typeof title === 'string' && { title }), ...(typeof summary === 'string' && { summary }) }, live);
       return plan.units === r.units && digest(plan.payload) === digest(r.payload) &&
         r.effectId === digest([resourceScope, p.target, p.operation, live.version, digest(plan.payload)]);
@@ -138,7 +150,7 @@ export function gitlabMergeRequestTarget(options: Options): Target {
   async function propose(r: Dispatch) {
     const { effectId, fencingEpoch: epoch } = r;
     const requestDigest = digest(r);
-    const denied = negative(effectId);
+    const denied = await negative(effectId);
     if (denied) {
       if (denied.requestDigest !== requestDigest) throw Error('EFFECT_CONFLICT');
       return;
@@ -149,15 +161,15 @@ export function gitlabMergeRequestTarget(options: Options): Target {
       return;
     }
     const attempt = effectId + '.attempt';
-    const recovering = seals.has(attempt) ? attemptRecord.parse(seals.get(attempt)) : undefined;
+    const recovering = await seals.hasAsync(attempt) ? attemptRecord.parse(await seals.getAsync(attempt)) : undefined;
     const fenceId = scope + '.fence';
-    const local = seals.has(fenceId) ? z.int().positive().parse(seals.get(fenceId)) : 0;
+    const local = await seals.hasAsync(fenceId) ? z.int().positive().parse(await seals.getAsync(fenceId)) : 0;
     const fence = Math.max(local, remote.fence);
     if (recovering && (recovering.requestDigest !== requestDigest || epoch !== fence || epoch !== local))
       throw Error('UNCERTAIN_PRIOR_SEND');
-    const refuse = () => {
+    const refuse = async () => {
       if (recovering) throw Error('UNCERTAIN_PRIOR_SEND');
-      seals.put(effectId + '.negative', { effectId, requestDigest, applied: 0, result: 'stale' } satisfies Evidence);
+      await seals.putAsync(effectId + '.negative', { effectId, requestDigest, applied: 0, result: 'stale' } satisfies Evidence);
     };
     // Only the identical signed attempt may finish an existing commit. Never repeat the commit POST.
     const permitted = async () => {
@@ -166,9 +178,23 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     };
     if (!await permitted()) return refuse();
     const payload = r.payload as GitPayload;
-    const { files, deleteFiles = [], createBranch } = payload;
-    if (secrets.some(key => JSON.stringify(r.payload).includes(key))) return refuse();
-    const paths = [...Object.keys(files), ...deleteFiles].sort();
+    const { files, deleteFiles = [], fileModes, binaryFiles = {}, createBranch } = payload;
+    const text = JSON.stringify({ ...payload, binaryFiles: undefined });
+    const paths = [...new Set([...Object.keys(files), ...Object.keys(binaryFiles), ...deleteFiles])].sort();
+    if (secrets.some(key => text.includes(key) || text.includes(JSON.stringify(key).slice(1, -1)) ||
+        paths.some(path => path.includes(key)))) return refuse();
+    const domain = options.artifactDomain ?? 'seals';
+    const binaries = new Map<string, { content: string; execute_filemode: boolean }>();
+    for (const [path, entry] of Object.entries(binaryFiles)) {
+      let bytes: Buffer | undefined;
+      try {
+        bytes = entry.encoding === 'base64' ? Buffer.from(entry.content, 'base64') :
+          options.artifactStore?.get({ sha256: entry.sha256, bytes: entry.size, permissionDomain: domain, binary: true }, domain);
+      } catch { return refuse(); }
+      if (!bytes || bytes.length !== entry.size || createHash('sha256').update(bytes).digest('hex') !== entry.sha256 ||
+          secrets.some(key => bytes.includes(key))) return refuse();
+      binaries.set(path, { content: bytes.toString('base64'), execute_filemode: entry.mode === '100755' });
+    }
     const mrTitle = sanitizeMrText(payload.title || (paths.length ? 'chore(' + p.operation + '): update ' +
       paths.slice(0, 2).join(', ') + (paths.length > 2 ? ' (+' + (paths.length - 2) + ')' : '') : title), false).slice(0, 120);
     const mrBodyPrefix = sanitizeMrText(payload.summary || '变更操作：`' + p.operation + '`\n变更文件：' +
@@ -182,7 +208,14 @@ export function gitlabMergeRequestTarget(options: Options): Target {
         actions.push({ action: 'delete', file_path });
         continue;
       }
-      actions.push({ action: existing ? 'update' : 'create', file_path, content: files[file_path] });
+      const action = existing ? 'update' : 'create';
+      const binary = binaries.get(file_path);
+      if (binary) actions.push({ action, file_path, encoding: 'base64', ...binary });
+      else {
+        const mode = fileModes?.[file_path];
+        actions.push({ action, file_path, content: files[file_path],
+          ...(mode === '100755' || existing && mode === '100644' ? { execute_filemode: mode === '100755' } : {}) });
+      }
     }
     const head = await apiCall(branchPath(createBranch), undefined, true);
     if (head) {
@@ -192,8 +225,8 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     } else if (recovering) throw Error('UNCERTAIN_PRIOR_SEND');
     if (!await permitted()) return refuse();
     if (!recovering) {
-      seals.advance(scope, epoch);
-      seals.put(attempt, { requestDigest, branch: createBranch, previousFence: fence });
+      await seals.advanceAsync(scope, epoch);
+      await seals.putAsync(attempt, { requestDigest, branch: createBranch, previousFence: fence });
     }
     if (!head) await apiCall('/repository/commits', { branch: createBranch, start_sha: r.expectedVersion,
       commit_message: mrTitle + suffix, actions });
@@ -217,10 +250,14 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     },
     async send(request) {
       const r = structuredClone(request);
+      if (options.sealBackend?.withLock) {
+        await options.sealBackend.withLock(scope + '.lock', () => propose(r));
+        return;
+      }
       await exclusive(join(stateDir, scope + '.lock'), seals, () => propose(r));
     },
     async lookup(effectId) {
-      const proof = negative(effectId);
+      const proof = await negative(effectId);
       if (proof) return proof;
       const { mr, record } = await find(effectId);
       if (!mr || !record || mr.state !== 'merged' && !await apiCall(branchPath(mr.source_branch), undefined, true)) return;

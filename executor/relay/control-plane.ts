@@ -4,7 +4,7 @@ import {
   decodeUtf8, encodeUtf8, fromMysqlUtcDatetime, isDuplicateKey, safeNumber, toMysqlUtcDatetime,
   type MysqlClient, type MysqlExecutor,
 } from '../../storage/src/index.ts';
-import { canonical, changeLimit, type SealBackend } from '../seal.ts';
+import { canonical, changeLimit, REPLACEABLE_SEAL_ID_PATTERN, RETIRE_ID_PATTERN, SEAL_ID_PATTERN, type SealBackend } from '../seal.ts';
 
 type Row = Record<string, unknown>;
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -23,6 +23,7 @@ export interface OutboxRecord {
   readonly outboxId: string;
   readonly dedupKey: string;
   readonly caseId: string | null;
+  readonly permissionDomain: string;
   readonly channel: string;
   readonly destination: string;
   readonly kind: 'reply' | 'running_note' | 'approval_card' | 'notice' | 'continuation' | 'route';
@@ -36,10 +37,36 @@ export interface OutboxRecord {
   readonly lastError: string | null;
 }
 
+export interface ControlScopeFilter {
+  readonly permissionDomain?: string;
+  readonly channels?: readonly string[];
+}
+
+export interface OutboxClaimFilter extends ControlScopeFilter {
+  readonly onlyKinds?: readonly OutboxRecord['kind'][];
+  readonly excludeKinds?: readonly OutboxRecord['kind'][];
+}
+
+function controlScope(filter?: ControlScopeFilter) {
+  let sql = '';
+  const params: unknown[] = [];
+  if (filter?.permissionDomain !== undefined) {
+    sql += ' AND permission_domain=?';
+    params.push(key(filter.permissionDomain, 256));
+  }
+  if (filter?.channels) {
+    sql += filter.channels.length ? ` AND channel IN (${filter.channels.map(() => '?').join(',')})` : ' AND FALSE';
+    params.push(...filter.channels);
+  }
+  return { sql, params };
+}
+
 export interface ReconcileJobRecord {
   readonly jobId: string;
   readonly effectId: string;
   readonly changeId: string;
+  readonly permissionDomain: string;
+  readonly channel: string;
   readonly mode: 'lookup' | 'auto' | 'manual';
   readonly state: 'PENDING' | 'SETTLED' | 'EXPIRED';
   readonly attempts: number;
@@ -67,6 +94,7 @@ export class DeliveryOutbox {
   enqueue(input: {
     dedupKey: string;
     caseId?: string;
+    permissionDomain?: string;
     channel: string;
     destination: string;
     kind: OutboxRecord['kind'];
@@ -78,12 +106,18 @@ export class DeliveryOutbox {
       const outboxId = randomUUID();
       const dedup = key(input.dedupKey, 256);
       const raw = encodeUtf8(canonical(input.payload), 4 * 1024 * 1024);
+      let permissionDomain = input.permissionDomain;
+      if (permissionDomain === undefined && input.caseId) {
+        const [caseRow] = await tx.query('SELECT permission_domain FROM cases WHERE case_id=?', [key(input.caseId)]);
+        if (caseRow?.permission_domain != null) permissionDomain = decodeUtf8(caseRow.permission_domain);
+      }
+      const domainBytes = key(permissionDomain ?? 'hub', 256);
       let inserted = true;
       try {
         await tx.execute(`INSERT INTO delivery_outbox
-          (outbox_id,dedup_key,case_id,channel,destination,kind,payload_json,state,attempts,next_attempt_at,created_at,updated_at)
-          VALUES (?,?,?,?,?,?,?,'PENDING',0,?,?,?)`, [
-          key(outboxId), dedup, input.caseId ? key(input.caseId) : null, input.channel,
+          (outbox_id,dedup_key,case_id,permission_domain,channel,destination,kind,payload_json,state,attempts,next_attempt_at,created_at,updated_at)
+          VALUES (?,?,?,?,?,?,?,?,'PENDING',0,?,?,?)`, [
+          key(outboxId), dedup, input.caseId ? key(input.caseId) : null, domainBytes, input.channel,
           key(input.destination, 512), input.kind, raw, toMysqlUtcDatetime(now),
           toMysqlUtcDatetime(now), toMysqlUtcDatetime(now),
         ]);
@@ -97,18 +131,31 @@ export class DeliveryOutbox {
     });
   }
 
-  claimNext(owner: string, leaseMs: number, nowIso?: string): Promise<OutboxRecord | undefined> {
+  claimNext(owner: string, leaseMs: number, nowIso?: string, filter?: OutboxClaimFilter): Promise<OutboxRecord | undefined> {
     if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0) throw Error('INVALID_LEASE');
+    if (filter?.channels && !filter.channels.length) return Promise.resolve(undefined);
+    if (filter?.onlyKinds && !filter.onlyKinds.length) return Promise.resolve(undefined);
     return this.#write(async tx => {
       const now = await clock(tx, nowIso);
+      const nowDb = toMysqlUtcDatetime(now);
+      const scope = controlScope(filter);
+      let kindSql = '';
+      const kindParams: unknown[] = [];
+      if (filter?.onlyKinds?.length) {
+        kindSql += ` AND kind IN (${filter.onlyKinds.map(() => '?').join(',')})`;
+        kindParams.push(...filter.onlyKinds);
+      }
+      if (filter?.excludeKinds?.length) {
+        kindSql += ` AND kind NOT IN (${filter.excludeKinds.map(() => '?').join(',')})`;
+        kindParams.push(...filter.excludeKinds);
+      }
       const [row] = await tx.query(`SELECT * FROM delivery_outbox
-        WHERE state='PENDING' AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?)
-        ORDER BY next_attempt_at, created_at, outbox_id LIMIT 1 FOR UPDATE SKIP LOCKED`,
-      [toMysqlUtcDatetime(now), toMysqlUtcDatetime(now)]);
+        WHERE state='PENDING' AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?)${scope.sql}${kindSql}
+        ORDER BY next_attempt_at, created_at, outbox_id LIMIT 1 FOR UPDATE SKIP LOCKED`, [nowDb, nowDb, ...scope.params, ...kindParams]);
       if (!row) return;
       const leaseUntil = new Date(Date.parse(now) + leaseMs).toISOString();
       await tx.execute(`UPDATE delivery_outbox SET lease_owner=?, lease_until=?, attempts=attempts+1, updated_at=?
-        WHERE outbox_id=?`, [key(owner), toMysqlUtcDatetime(leaseUntil), toMysqlUtcDatetime(now), row.outbox_id]);
+        WHERE outbox_id=?`, [key(owner), toMysqlUtcDatetime(leaseUntil), nowDb, row.outbox_id]);
       const [updated] = await tx.query('SELECT * FROM delivery_outbox WHERE outbox_id=?', [row.outbox_id]);
       return readOutbox(updated);
     });
@@ -155,6 +202,7 @@ function readOutbox(row: Row): OutboxRecord {
     outboxId: decodeUtf8(row.outbox_id),
     dedupKey: decodeUtf8(row.dedup_key),
     caseId: row.case_id === null ? null : decodeUtf8(row.case_id),
+    permissionDomain: row.permission_domain === undefined || row.permission_domain === null ? 'hub' : decodeUtf8(row.permission_domain),
     channel: decodeUtf8(row.channel),
     destination: decodeUtf8(row.destination),
     kind: decodeUtf8(row.kind) as OutboxRecord['kind'],
@@ -282,6 +330,8 @@ export class ReconcileQueue {
   enqueue(input: {
     effectId: string;
     changeId: string;
+    permissionDomain?: string;
+    channel?: string;
     mode: ReconcileJobRecord['mode'];
     expiresAt: string;
     nextAttemptAt?: string;
@@ -291,12 +341,13 @@ export class ReconcileQueue {
       const now = await clock(tx, input.nowIso);
       const firstRun = input.nextAttemptAt ? toMysqlUtcDatetime(input.nextAttemptAt) : toMysqlUtcDatetime(now);
       const effect = key(input.effectId, 64);
+      const { permissionDomain = 'hub', channel = '' } = input;
       let inserted = true;
       try {
         await tx.execute(`INSERT INTO reconcile_jobs
-          (job_id,effect_id,change_id,mode,state,attempts,next_attempt_at,expires_at,created_at,updated_at)
-          VALUES (?,?,?,?,'PENDING',0,?,?,?,?)`, [
-          key(randomUUID()), effect, key(input.changeId, 32), input.mode,
+          (job_id,effect_id,change_id,permission_domain,channel,mode,state,attempts,next_attempt_at,expires_at,created_at,updated_at)
+          VALUES (?,?,?,?,?,?,'PENDING',0,?,?,?,?)`, [
+          key(randomUUID()), effect, key(input.changeId, 32), key(permissionDomain, 256), channel, input.mode,
           firstRun, toMysqlUtcDatetime(input.expiresAt),
           toMysqlUtcDatetime(now), toMysqlUtcDatetime(now),
         ]);
@@ -306,18 +357,22 @@ export class ReconcileQueue {
       }
       const [row] = await tx.query('SELECT * FROM reconcile_jobs WHERE effect_id=?', [effect]);
       if (!row) throw Error('RECONCILE_JOB_MISSING');
-      return { inserted, job: readReconcileJob(row) };
+      const job = readReconcileJob(row);
+      if (job.permissionDomain !== permissionDomain || job.channel !== channel || job.changeId !== input.changeId)
+        throw Error('RECONCILE_BINDING_MISMATCH');
+      return { inserted, job };
     });
   }
 
-  claimNext(owner: string, leaseMs: number, nowIso?: string): Promise<ReconcileJobRecord | undefined> {
+  claimNext(owner: string, leaseMs: number, nowIso?: string, filter?: ControlScopeFilter): Promise<ReconcileJobRecord | undefined> {
     if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0) throw Error('INVALID_LEASE');
     return this.#write(async tx => {
       const now = await clock(tx, nowIso);
+      const scope = controlScope(filter);
       const [row] = await tx.query(`SELECT * FROM reconcile_jobs
-        WHERE state='PENDING' AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?)
+        WHERE state='PENDING' AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?)${scope.sql}
         ORDER BY next_attempt_at, created_at, job_id LIMIT 1 FOR UPDATE SKIP LOCKED`,
-      [toMysqlUtcDatetime(now), toMysqlUtcDatetime(now)]);
+      [toMysqlUtcDatetime(now), toMysqlUtcDatetime(now), ...scope.params]);
       if (!row) return;
       const leaseUntil = new Date(Date.parse(now) + leaseMs).toISOString();
       await tx.execute(`UPDATE reconcile_jobs SET lease_owner=?, lease_until=?, attempts=attempts+1, updated_at=?
@@ -350,15 +405,16 @@ export class ReconcileQueue {
     });
   }
 
-  expireOverdue(nowIso?: string, limit = 64): Promise<number> {
+  expireOverdue(nowIso?: string, limit = 64, filter?: ControlScopeFilter): Promise<number> {
     if (!Number.isSafeInteger(limit) || limit < 1) throw Error('INVALID_POLL_LIMIT');
     return this.#write(async tx => {
       const now = await clock(tx, nowIso);
+      const scope = controlScope(filter);
       const res = await tx.execute(`UPDATE reconcile_jobs
         SET state='EXPIRED', last_outcome='expired', lease_owner=NULL, lease_until=NULL, updated_at=?
-        WHERE state='PENDING' AND expires_at<=? AND (lease_until IS NULL OR lease_until<=?)
+        WHERE state='PENDING' AND expires_at<=? AND (lease_until IS NULL OR lease_until<=?)${scope.sql}
         ORDER BY expires_at, job_id LIMIT ${limit}`,
-      [toMysqlUtcDatetime(now), toMysqlUtcDatetime(now), toMysqlUtcDatetime(now)]);
+      [toMysqlUtcDatetime(now), toMysqlUtcDatetime(now), toMysqlUtcDatetime(now), ...scope.params]);
       return res.affectedRows;
     });
   }
@@ -369,6 +425,8 @@ function readReconcileJob(row: Row): ReconcileJobRecord {
     jobId: decodeUtf8(row.job_id),
     effectId: decodeUtf8(row.effect_id),
     changeId: decodeUtf8(row.change_id),
+    permissionDomain: decodeUtf8(row.permission_domain),
+    channel: decodeUtf8(row.channel),
     mode: decodeUtf8(row.mode) as ReconcileJobRecord['mode'],
     state: decodeUtf8(row.state) as ReconcileJobRecord['state'],
     attempts: safeNumber(row.attempts),
@@ -450,9 +508,12 @@ export class SessionWriterLeaseStore {
   }
 
   async verify(sessionKey: string, writerOwner: string, epoch: number, nowIso?: string): Promise<boolean> {
-    const [row] = await this.client.query('SELECT * FROM session_writer_leases WHERE session_key=?', [key(sessionKey, 64)]);
+    const [row] = await this.client.query(
+      'SELECT writer_owner, session_writer_epoch, lease_until, UTC_TIMESTAMP(3) AS now_ts FROM session_writer_leases WHERE session_key=?',
+      [key(sessionKey, 64)],
+    );
     if (!row || row.lease_until === null) return false;
-    const now = nowIso ? fromMysqlUtcDatetime(toMysqlUtcDatetime(nowIso)) : new Date().toISOString();
+    const now = nowIso ? fromMysqlUtcDatetime(toMysqlUtcDatetime(nowIso)) : fromMysqlUtcDatetime(row.now_ts);
     return decodeUtf8(row.writer_owner) === writerOwner &&
       safeNumber(row.session_writer_epoch) === epoch &&
       fromMysqlUtcDatetime(row.lease_until) > now;
@@ -483,22 +544,74 @@ export class ScheduleFireStore {
     scheduleId: string;
     scheduledFor: string;
     owner: string;
+    permissionDomain?: string;
+    channel?: string;
     nowIso?: string;
   }): Promise<{ claimed: boolean; fireKey: string }> {
+    const permissionDomain = input.permissionDomain ?? 'hub';
+    const channel = input.channel ?? '';
     const slot = toMysqlUtcDatetime(input.scheduledFor);
-    const fireKey = sha(input.projectId + '\n' + input.scheduleId + '\n' + slot);
+    const fireKey = sha(permissionDomain + '\n' + channel + '\n' + input.projectId + '\n' + input.scheduleId + '\n' + slot);
     return this.#write(async tx => {
       const now = await clock(tx, input.nowIso);
       try {
         await tx.execute(`INSERT INTO schedule_fires
-          (fire_key,project_id,schedule_id,scheduled_for,status,owner,created_at,updated_at)
-          VALUES (?,?,?,?,'CLAIMED',?,?,?)`,
-        [key(fireKey, 256), key(input.projectId), key(input.scheduleId), slot,
+          (fire_key,permission_domain,channel,project_id,schedule_id,scheduled_for,status,owner,created_at,updated_at)
+          VALUES (?,?,?,?,?,?,'CLAIMED',?,?,?)`,
+        [key(fireKey, 256), key(permissionDomain, 256), channel, key(input.projectId), key(input.scheduleId), slot,
           key(input.owner), toMysqlUtcDatetime(now), toMysqlUtcDatetime(now)]);
         return { claimed: true, fireKey };
       } catch (err) {
         if (!isDuplicateKey(err)) throw err;
         return { claimed: false, fireKey };
+      }
+    });
+  }
+
+  async getCursor(
+    cursorKey: string,
+    scope?: { permissionDomain?: string; channel?: string },
+  ): Promise<string | undefined> {
+    const [row] = await this.client.query(
+      'SELECT permission_domain, channel, cursor_value FROM control_cursors WHERE cursor_key=?',
+      [key(cursorKey, 256)],
+    );
+    if (!row) return undefined;
+    if (scope?.permissionDomain !== undefined && decodeUtf8(row.permission_domain) !== scope.permissionDomain) {
+      throw Error('CURSOR_SCOPE_MISMATCH');
+    }
+    if (scope?.channel !== undefined && decodeUtf8(row.channel) !== scope.channel) {
+      throw Error('CURSOR_SCOPE_MISMATCH');
+    }
+    return decodeUtf8(row.cursor_value);
+  }
+
+  setCursor(
+    cursorKey: string,
+    value: string,
+    scope?: { permissionDomain?: string; channel?: string },
+    nowIso?: string,
+  ): Promise<void> {
+    const permissionDomain = scope?.permissionDomain ?? 'hub';
+    const channel = scope?.channel ?? '';
+    const k = key(cursorKey, 256);
+    const domainBytes = key(permissionDomain, 256);
+    const valBytes = encodeUtf8(value, 1024);
+    return this.#write(async tx => {
+      const now = await clock(tx, nowIso);
+      const [existing] = await tx.query(
+        'SELECT permission_domain, channel FROM control_cursors WHERE cursor_key=? FOR UPDATE',
+        [k],
+      );
+      if (existing && (decodeUtf8(existing.permission_domain) !== permissionDomain || decodeUtf8(existing.channel) !== channel)) {
+        throw Error('CURSOR_SCOPE_MISMATCH');
+      }
+      if (!existing) {
+        await tx.execute(`INSERT INTO control_cursors (cursor_key,permission_domain,channel,cursor_value,updated_at)
+          VALUES (?,?,?,?,?)`, [k, domainBytes, channel, valBytes, toMysqlUtcDatetime(now)]);
+      } else {
+        await tx.execute('UPDATE control_cursors SET cursor_value=?, updated_at=? WHERE cursor_key=?',
+          [valBytes, toMysqlUtcDatetime(now), k]);
       }
     });
   }
@@ -528,8 +641,6 @@ export class ScheduleFireStore {
 }
 
 const LOCK_PREFIX = 'lock:';
-const SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(change|thread|vote|votes|stale)|[a-f0-9]{64}\.(fence|negative|attempt|task|done|composite|resolved|output))$/;
-const RETIRE_ID_PATTERN = /^[a-f0-9]{64}\.(negative|attempt|task)$/;
 
 /**
  * MySQL-backed `SealBackend` implementation matching write-once, replaceable votes,
@@ -553,7 +664,8 @@ export class MysqlSealStore implements SealBackend {
   }
 
   async putReplace(id: string, body: string, mac: string): Promise<void> {
-    const sealId = this.checkId(id);
+    if (!REPLACEABLE_SEAL_ID_PATTERN.test(id)) throw Error('BAD_REFERENCE');
+    const sealId = key(id, 128);
     if (Buffer.byteLength(body) > changeLimit) throw Error('TOO_LARGE');
     await this.client.execute(`INSERT INTO control_seals (seal_id,mac,body_blob,version,created_at,updated_at)
       VALUES (?,?,?,1,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))
@@ -612,45 +724,56 @@ export class MysqlSealStore implements SealBackend {
     const lockId = key(LOCK_PREFIX + sha(lockKey).slice(0, 64), 128);
     const token = key(randomBytes(32).toString('hex'), 64);
     const leaseMs = 30_000;
-    const deadline = Date.now() + 30_000;
-    let acquired = false;
-    while (!acquired) {
-      const nowMs = Date.now();
-      const payload = encodeUtf8(JSON.stringify({ expiresAtMs: nowMs + leaseMs }), 256);
-      try {
-        await this.client.execute(`INSERT INTO control_seals (seal_id,mac,body_blob,version,created_at,updated_at)
-          VALUES (?,?,?,1,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`, [lockId, token, payload]);
-        acquired = true;
-        break;
-      } catch (err) {
-        if (!isDuplicateKey(err)) throw err;
-      }
-      const [row] = await this.client.query('SELECT mac, body_blob FROM control_seals WHERE seal_id=?', [lockId]);
-      if (row) {
-        let expiresAtMs = Number.POSITIVE_INFINITY;
-        try {
-          const parsed = JSON.parse(decodeUtf8(row.body_blob)) as { expiresAtMs?: unknown };
-          if (typeof parsed.expiresAtMs === 'number') expiresAtMs = parsed.expiresAtMs;
-        } catch {
-          expiresAtMs = 0;
-        }
-        if (expiresAtMs <= nowMs) {
-          const res = await this.client.execute(`UPDATE control_seals
-            SET mac=?, body_blob=?, version=version+1, updated_at=UTC_TIMESTAMP(3)
-            WHERE seal_id=? AND mac=?`, [token, payload, lockId, row.mac]);
-          if (res.affectedRows > 0) {
-            acquired = true;
-            break;
+    const deadline = Date.parse(await clock(this.client)) + leaseMs;
+    const payload = (ms: number) => encodeUtf8(JSON.stringify({ expiresAtMs: ms + leaseMs }), 256);
+    for (;;) {
+      const acquired = await this.client.transaction(async tx => {
+        const [row] = await tx.query('SELECT mac, body_blob FROM control_seals WHERE seal_id=? FOR UPDATE', [lockId]);
+        const now = Date.parse(await clock(tx));
+        if (!row) {
+          try {
+            await tx.execute(`INSERT INTO control_seals (seal_id,mac,body_blob,version,created_at,updated_at)
+              VALUES (?,?,?,1,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`, [lockId, token, payload(now)]);
+            return true;
+          } catch (err) {
+            if (!isDuplicateKey(err)) throw err;
+            return false;
           }
         }
-      }
-      if (Date.now() >= deadline) throw Error('SCOPE_BUSY');
+        const { expiresAtMs } = JSON.parse(decodeUtf8(row.body_blob));
+        if (typeof expiresAtMs === 'number' && expiresAtMs <= now) {
+          const res = await tx.execute(`UPDATE control_seals
+            SET mac=?, body_blob=?, version=version+1, updated_at=UTC_TIMESTAMP(3)
+            WHERE seal_id=? AND mac=?`, [token, payload(now), lockId, row.mac]);
+          return res.affectedRows > 0;
+        }
+        if (now >= deadline) throw Error('SCOPE_BUSY');
+        return false;
+      }, { retries: 5 });
+      if (acquired) break;
       await delay(25);
     }
+
+    let lost = false;
+    let renewing: Promise<void> | undefined;
+    const heartbeat = setInterval(() => {
+      if (lost || renewing) return;
+      renewing = this.client.transaction(async tx => {
+        const now = Date.parse(await clock(tx));
+        const res = await tx.execute(`UPDATE control_seals
+          SET body_blob=?, version=version+1, updated_at=UTC_TIMESTAMP(3)
+          WHERE seal_id=? AND mac=? AND updated_at > UTC_TIMESTAMP(3) - INTERVAL 30 SECOND`,
+        [payload(now), lockId, token]);
+        if (!res.affectedRows) lost = true;
+      }, { retries: 5 }).catch(() => { lost = true; }).finally(() => { renewing = undefined; });
+    }, 10_000).unref();
     try {
       return await run();
     } finally {
-      await this.client.execute('DELETE FROM control_seals WHERE seal_id=? AND mac=?', [lockId, token]);
+      clearInterval(heartbeat);
+      await renewing;
+      if (!lost) await this.client.execute('DELETE FROM control_seals WHERE seal_id=? AND mac=?', [lockId, token]);
+      else console.warn('SCOPE_LEASE_LOST');
     }
   }
 }

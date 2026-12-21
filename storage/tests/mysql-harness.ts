@@ -51,15 +51,14 @@ async function reset({ admin, tables }: Database) {
           checkpoint_receipt_seq=0,checkpoint_exception_seq=0,policy_epoch=0,policy_digest=NULL WHERE resource_scope=X''`);
       } else await admin.query('DELETE FROM `' + table + '`');
     }
+    // Pooled schemas are inspected after migration. Tests that change tables must use isolated databases.
     const counts = tables.map(name => 'SELECT COUNT(*) AS cnt FROM `' + name + '`');
     const genesis = tables.includes('ledger_heads');
     const [rows] = await admin.query<RowDataPacket[]>(`SELECT SUM(cnt) AS total,
-      (SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()
-        AND TABLE_NAME <> 'detent_schema_migrations') AS schema_size,
       ${genesis ? "(SELECT COUNT(*) FROM ledger_heads WHERE resource_scope=X'')" : '0'} AS heads
       FROM (${counts.join(' UNION ALL ') || 'SELECT 0 AS cnt'}) AS totals`);
-    if (Number(rows[0].total) !== Number(genesis) || rows[0].heads !== Number(genesis) ||
-        rows[0].schema_size !== tables.length) throw Error('TEST_RESET_INCOMPLETE');
+    if (Number(rows[0].total) !== Number(genesis) || rows[0].heads !== Number(genesis))
+      throw Error('TEST_RESET_INCOMPLETE');
     await admin.commit();
   } catch (error) {
     await admin.rollback().catch(() => undefined);

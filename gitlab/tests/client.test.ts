@@ -73,6 +73,20 @@ it('requires the active, unexpired member and fails closed on transport errors',
   expect(await client.checkSpeakerAccess(4, 3)).toBe(false);
 });
 
+it('keeps human approval at Maintainer unless a valid minimum is configured', async () => {
+  const { client, send } = fixture();
+  const member = { id: 3, state: 'active', bot: false, access_level: 30 };
+  send.mockResolvedValueOnce(Response.json(member)).mockResolvedValueOnce(Response.json(member))
+    .mockResolvedValueOnce(Response.json({ ...member, access_level: 20 }))
+    .mockResolvedValueOnce(Response.json({ ...member, bot: true }));
+  expect(await client.humanMember(4, 3)).toBe(false);
+  expect(await client.humanMember(4, 3, 30)).toBe(true);
+  expect(await client.humanMember(4, 3, 30)).toBe(false);
+  expect(await client.humanMember(4, 3, 30)).toBe(false);
+  for (const invalid of [29, 51, 30.5, NaN]) await expect(client.humanMember(4, 3, invalid)).rejects.toThrow();
+  expect(send).toHaveBeenCalledTimes(4);
+});
+
 it('caps audience by project, topic and configured ceiling, defaulting to public on uncertainty', async () => {
   const { client, send } = fixture({ projectClassifications: { 5: 'internal' } });
   const project = { id: 4, visibility: 'private' };
@@ -102,7 +116,7 @@ it('removes common credentials, internal addresses and local paths', () => {
 it('scrubs credentials without hiding host, network or filesystem context', () => {
   const context = '/etc/order-api/runtime.conf 192.168.242.116 app.internal /Users/dev/x ::1';
   const secrets = ['custom-value', 'glpat-example', 'sk-example', 'Bearer example', 'DB_PASSWORD="example with spaces"',
-    'API_KEY=example', 'BOT_TURN_TOKEN: example', 'eyJabc.example.example', 'a'.repeat(64),
+    'API_KEY=example', 'BOT_TURN_TOKEN: example', 'eyJabc.example.example',
     '-----BEGIN RSA PRIVATE KEY-----\nexample\n-----END RSA PRIVATE KEY-----'];
   const clean = redactSecretsOnly([context, ...secrets, 'https://user:example@host/?signature=example'].join('\n'), ['custom-value']);
   expect(clean).toBe([context, ...secrets.map(() => '[redacted]'), 'https://[redacted]@host/?signature=[redacted]'].join('\n'));

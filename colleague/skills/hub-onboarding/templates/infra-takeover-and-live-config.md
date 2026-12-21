@@ -5,7 +5,7 @@ description: 初始化或接管 Helm 和 Ansible 仓库，检查样本新鲜度�
 
 # 基础设施接管与在线改配
 
-先用 `observe_capabilities` 核实可见范围。按受保护的 hub 提交读 `projects/`、`adapters/`、`policies/`、`plans/`、`audiences/` 和 `skills/`，确认各环境负责人、受众和回退锚点。
+先用 `observe_capabilities` 核实可见范围。按受保护的 hub 提交读 `projects/`、`adapters/`、`policies/`、`audiences/` 和 `skills/`，确认各环境负责人、受众和回退锚点。
 
 ## 初始化或接管
 
@@ -30,4 +30,10 @@ description: 初始化或接管 Helm 和 Ansible 仓库，检查样本新鲜度�
 
 追踪 app、Helm、Ansible 到实际进程的加载路径和覆盖顺序。确认唯一权威源，记录修改前的有效值摘要和回退版本。配置仓 MR 固化后，由对应 Owner 拍板，按批准版本滚动生效。禁止直接改宿主文件、临时改容器或在评论贴密钥。逐实例回读进程真正加载的值、版本、探针与业务指标，复查未改实例。漂移、部分成功或失联时暂停后续批次，保留原编号查证。需要回退时重新冻结变更并取得授权。
 
-用 `prepare` 提交已登记的组合步骤。部署只取 `$fromStep` 核实的合并 SHA，探针以 `$runtimeFact` 的 dispatchedAt 为下限。Argo CD 手动同步固定 revision，自动同步只读回查。等待作业用 `register_watch` 的 adapter 类型，定时复查用 timer。断线时只用 `receipt_status` 查证，不能靠再次发送确认结果。
+用 `run_observe_code` 并行调用当前受众可用的 `observe_resource`、`observe_http`、`observe_cli`、`observe_sql`、`observe_ssh`，核实来源、时间与覆盖。用 `workflow-ptc` 或 `subagent` 分开复核改动与未改样本。只在获准的只读范围内取证。
+
+每次只用 `prepare` 或 `prepare_workspace` 提一个原子变更，传入现场核实的完整 SHA 和时间。等待单个结果用 `register_watch`，多个结果用 `register_watches`，共享 `barrier.groupId`。全部就绪用 `mode: all`，任一信号触发复查用 `mode: any`。登记后结束本轮，唤醒后重验身份、受众、基线与必需条件。
+
+用 `record_delivery_evidence` 分别登记 `engineering`、`runtime`、`business` 的来源、采样时间、结论和缺口。执行回执由可信端记录。用 `delivery_status` 检查尚缺的证据。
+
+部署版本取回读核实的配置仓合并 SHA，探针以核实的作业开始时间为下限。Argo CD 自动同步只读回查。断线后只用 `receipt_status` 查原编号。

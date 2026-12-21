@@ -1,7 +1,8 @@
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
-import { isPermittedServiceOrigin, redactOutbound } from '../../gitlab/src/index.ts';
-import { classification } from '../../executor/connectors/types.ts';
+import { isPermittedServiceOrigin, lookupReply, parseShortCodeReply, redactOutbound, rejectReply } from '../../gitlab/src/index.ts';
+import type { HubRepository } from '../../executor/hub.ts';
+import { classification, visible } from '../../executor/connectors/types.ts';
 import { equal } from '../../executor/server.ts';
 import { defaultShouldTrigger, type ImChannelAdapter, type InboundImMessage, type OutboundImMessage } from './adapter.ts';
 
@@ -16,10 +17,41 @@ export const inboundImSchema = z.strictObject({
   senderId: z.string().min(1).max(256),
   text: z.string().max(65536),
   mentionedBot: z.boolean().default(false),
+  approvalSignature: z.string().regex(/^sha256=[a-f0-9]{64}$/).optional(),
+  audiencePolicyId: z.string().min(1).max(80).optional(),
   audience: classification.default('internal'),
   internal: z.boolean().default(false),
   timestamp: z.string().min(1).max(64),
 });
+
+export function imShortCode(msg: z.infer<typeof inboundImSchema>) {
+  const approve = parseShortCodeReply(msg.text), reject = rejectReply(msg.text);
+  const changeId = approve ?? reject ?? lookupReply(msg.text);
+  if (!changeId) return;
+  // The ordinary message key alone must never confer human approval authority.
+  if (!msg.approvalSignature) throw Error('UNVERIFIED_DECISION');
+  return {
+    interactionId: msg.messageId, changeId, approverId: msg.senderId,
+    decision: approve ? 'approve' : reject ? 'reject' : 'inspect',
+    timestamp: msg.timestamp, workspaceId: msg.workspaceId, signature: msg.approvalSignature,
+  } as const;
+}
+
+export function imWorkspaceAllowed(hub: Pick<HubRepository, 'hubProjects' | 'hubAudiences'> | undefined,
+  workspaceId: string, audience: InboundImMessage['audience'], hostPolicy?: string, messagePolicy?: string) {
+  const projects = hub?.hubProjects.filter(p => p.id === workspaceId ||
+    Object.values(p.repositories).some(repo => String(repo.projectId) === workspaceId)) ?? [];
+  if ((hub?.hubProjects.length || hub?.hubAudiences.length) && projects.length !== 1) return false;
+  const project = projects[0];
+  for (const id of [hostPolicy, project?.metadata?.audiencePolicyId, messagePolicy]) {
+    if (id === undefined) continue;
+    const policy = hub?.hubAudiences.find(item => item.id === id);
+    if (!policy || !visible(audience, policy.level) ||
+        policy.maxClassification && !visible(audience, policy.maxClassification) ||
+        policy.allowedProjects?.length && !policy.allowedProjects.includes(project.id)) return false;
+  }
+  return true;
+}
 
 export interface WebhookImAdapterOptions {
   readonly channel?: string;
@@ -104,32 +136,40 @@ export class WebhookImAdapter implements ImChannelAdapter {
     if (this.#options.allowedWorkspaces?.length && !this.#options.allowedWorkspaces.includes(workspaceId)) return false;
     if (this.#options.allowedSenders?.length && !this.#options.allowedSenders.includes(senderId)) return false;
     if (this.#options.accessCheckUrl) {
-      const payload = JSON.stringify({ channel: this.channel, workspaceId, senderId, audience });
-      try {
-        const res = await this.#send(this.#options.accessCheckUrl, {
-          method: 'POST',
-          redirect: 'error',
-          signal: AbortSignal.timeout(this.#options.timeoutMs ?? 5_000),
-          headers: {
-            'content-type': 'application/json',
-            'x-detent-signature': this.signBody(payload),
-          },
-          body: payload,
-        });
-        if (!res.ok) {
-          await res.body?.cancel();
-          return false;
-        }
-        const data = await res.json() as { allowed?: unknown };
-        return data.allowed === true;
-      } catch {
-        return false;
-      }
+      return checkImDirectory(this.#options.accessCheckUrl, this.#options.signingSecret,
+        { channel: this.channel, workspaceId, senderId, audience }, this.#send, this.#options.timeoutMs);
     }
     return true;
   }
 
   shouldTrigger(msg: InboundImMessage, opts: { requireMention: boolean }): boolean {
     return defaultShouldTrigger(msg, opts);
+  }
+}
+
+export async function checkImDirectory(url: string, secret: string,
+  subject: { channel: string; workspaceId: string; senderId: string; audience: string },
+  send = fetch, timeoutMs = 5_000): Promise<boolean> {
+  if (!isPermittedServiceOrigin(url) || secret.length < 32) return false;
+  const payload = JSON.stringify(subject);
+  try {
+    const res = await send(url, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: {
+        'content-type': 'application/json',
+        'x-detent-signature': 'sha256=' + createHmac('sha256', secret).update(payload).digest('hex'),
+      },
+      body: payload,
+    });
+    if (!res.ok) {
+      await res.body?.cancel();
+      return false;
+    }
+    const data = await res.json() as { allowed?: unknown };
+    return data.allowed === true;
+  } catch {
+    return false;
   }
 }

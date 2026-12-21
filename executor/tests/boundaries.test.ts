@@ -1,8 +1,9 @@
+import { readModule, renderModule } from './adapter-fixture.ts';
 import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, it, vi } from 'vitest';
-import { AdapterObserver, adapterManifest, resolveConnection, createModelProxy, createObserve,
+import { AdapterObserver, resolveConnection, createModelProxy, createObserve,
   EphemeralSecretStore, loadHubRepository, openLab, SshExchangeCarrier } from '../index.ts';
 import { jsonBody } from '../server.ts';
 import { buildLinuxContainerArgs } from '../../runtime/src/index.js';
@@ -32,26 +33,26 @@ it('preserves private file and log content across exchange and MCP, with credent
   const base = { version: 1, carrier: 'http', id: 'gitlab.file', resourceType: 'project', binding: 'gitlab',
     effect: 'read', input: { path: 'repo-path' } };
   const step = { id: 'result', operation: 'file', path, responseMode: 'text' };
-  const manifest = adapterManifest.parse({ ...base, reads: [step] });
-  const read = (spec = manifest) => observer.read(spec, undefined, slots, input, 'internal');
+  const manifest = readModule(base, step);
+  const read = (spec = manifest) => observer.read(spec, slots, input, 'internal');
   expect(await read()).toMatchObject({ status: 'ok', data: expected });
-  expect(await read(adapterManifest.parse({ ...base, reads: [{ ...step, responseMode: 'tail' }] })))
+  expect(await read(readModule(base, { ...step, responseMode: 'tail' })))
     .toMatchObject({ status: 'ok', data: expected });
   const gateway = using(await createObserve({ connections, adapters: [
-    { key: 'sample', adapterId: manifest.id, manifest, resourceSlots: slots, level: 'internal' },
+    { key: 'sample', adapterId: manifest.meta.id, adapter: manifest, resourceSlots: slots, level: 'internal' },
   ] }, async () => true));
   const { token } = gateway.issue({ ...identity, sessionId: 'private', expiresAt: Date.now() + 60000 });
   const result = await (await fetch(gateway.url + '/mcp', { method: 'POST', headers: { authorization: 'Bearer ' + token,
     accept: 'application/json, text/event-stream', 'content-type': 'application/json' },
   body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call',
-    params: { name: 'observe_resource', arguments: { adapterId: manifest.id, input } } }) })).json();
+    params: { name: 'observe_resource', arguments: { adapterId: manifest.meta.id, input } } }) })).json();
   expect(JSON.parse(result.result.content[0].text)).toMatchObject({ status: 'ok', data: expected });
   expect(gateway.capabilities('internal')).not.toHaveProperty('watch');
   status = 404;
   const missing = { status: 'unavailable', summary: '目标资源不存在或仓库为空（HTTP 404）' };
   expect(await read()).toMatchObject(missing);
-  expect(await read(adapterManifest.parse({ ...base, render: { ...step, method: 'GET' } }))).toMatchObject(missing);
-  expect(await read(adapterManifest.parse({ ...base, reads: [{ ...step, optional: true }] }))).toMatchObject({ status: 'ok', data: null });
+  expect(await read(renderModule(base, { ...step, method: 'GET' }))).toMatchObject(missing);
+  expect(await read(readModule(base, { ...step, optional: true }))).toMatchObject({ status: 'ok', data: null });
   for (status of [401, 403]) expect((await read()).status).toBe('unauthorized');
   for (status of [400, 422]) expect((await read()).summary).toContain('HTTP_' + status);
   for (status of [409, 500]) expect((await read()).summary).toBe('未能读取来源');
@@ -139,8 +140,8 @@ it('mounts only the caller project snapshots and reads the worker bundle from a 
   ]);
   expect(resolveRepoRemote).toHaveBeenCalledTimes(6);
   expect(sync).toHaveBeenCalledWith(join(memoryDir, '.repo-mirrors/repo-11.git'), expect.objectContaining({
-    remoteUrl: 'http://127.0.0.1:18080/team/repo-11.git', ref: 'main', readToken: token,
-    authHeader: 'PRIVATE-TOKEN: ' + token, timeoutMs: 8000 }));
+    remoteUrl: 'http://127.0.0.1:18080/team/repo-11.git', ref: 'main', readToken: token, timeoutMs: 60000 }));
+  expect(sync.mock.calls.find(([p]) => p === join(memoryDir, '.repo-mirrors/repo-11.git'))?.[1]?.authHeader).toBeUndefined();
   expect(sync.mock.calls.filter(([, options]) => options?.remoteUrl)).toHaveLength(2);
   const dir = join(lab.workspace, '../repos/app');
   expect(git(dir, ['rev-parse', 'HEAD']).trim()).toBe(revision);
@@ -219,6 +220,31 @@ it('blocks confidential cross-repo snapshots when caller-supplied canAccessRepo 
     confConn,
   );
   expect(closed.map(r => r.projectId)).toEqual(['org/a']);
+
+  // Clone failures must be logged and surfaced via onSnapshotError rather than swallowed silently.
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const failures: Array<{ alias: string; error: string }> = [];
+  const failingHub = repository();
+  const failingSha = failingHub.commit({
+    'projects/fail.json': JSON.stringify({ id: 'fail', owners: { project: [1] }, repositories: { app: { projectId: 'org/fail' } } }),
+  });
+  const failingResolver = vi.fn(async () => { throw Error('clone timed out with tok-secret'); });
+  try {
+    const snaps = await syncHubProjectSnapshots(
+      { callerProjects: ['org/fail'], resolveRepoRemote: failingResolver, sources: { git: { repo: failingHub.repo, level: 'internal', readToken: 'tok-secret' } } },
+      { ...caller, projectId: 'org/fail', audience: 'internal' },
+      scratch(),
+      loadHubRepository(failingHub.repo, failingSha).hubProjects,
+      undefined,
+      f => failures.push({ alias: f.alias, error: f.error }),
+    );
+    expect(snaps).toEqual([]);
+    expect(failures).toHaveLength(1);
+    expect(failures[0]).toMatchObject({ alias: 'app', error: 'clone timed out with [redacted]' });
+    expect(warnSpy).toHaveBeenCalledWith('REPO_SNAPSHOT_FAILED', expect.stringContaining('[redacted]'));
+  } finally {
+    warnSpy.mockRestore();
+  }
 });
 
 it('reserves output before dispatch, pins route and auth, tracks usage and refuses leaked errors', async () => {
@@ -374,10 +400,10 @@ it('separates visible adapters from missing and restricted connections', async (
   const connection = resolveConnection({ carrier: 'http', binding: 'nodes', level: 'internal', origin: 'https://nodes.example',
     read: { kind: 'bearer', tokenEnv: 'READ' }, operations: [{ id: 'list', resourceType: 'node', pathTemplate: '/list',
       method: 'GET', effect: 'read' }] }, { READ: 'sensitive' });
-  const manifest = adapterManifest.parse({ version: 1, carrier: 'http', id: 'list', resourceType: 'node', binding: 'nodes',
-    effect: 'read', reads: [{ id: 'all', operation: 'list', path: '/list' }] });
+  const manifest = readModule({ version: 1, carrier: 'http', id: 'list', resourceType: 'node', binding: 'nodes',
+    effect: 'read' }, { id: 'all', operation: 'list', path: '/list' });
   const gateway = using(await createObserve({ connections: new Map([['nodes', connection]]), adapters: [
-    { key: 'cluster', adapterId: 'list', manifest, resourceSlots: { node: 'private-id' }, level: 'public' },
+    { key: 'cluster', adapterId: 'list', adapter: manifest, resourceSlots: { node: 'private-id' }, level: 'public' },
   ] }, async () => true));
   expect(gateway.capabilities('public').adapters).toEqual([]);
   expect(gateway.capabilities('internal').adapters).toMatchObject([{ adapterId: 'list', resourceKey: 'cluster' }]);
@@ -421,7 +447,7 @@ it('pins visible aliases in read-only inputs and keeps MCP usable after a scrubb
   expect(model.failures).toEqual([]);
   const [shell, cap, visible, denied, fallback] = outputs(model.requests.at(-1)!);
   expect(shell).toContain('12345');
-  expect(JSON.parse(cap).data).toMatchObject({ repos: ['app', 'hub'], git: true, adapters: [] });
+  expect(JSON.parse(cap).data).toMatchObject({ repos: ['app', 'hub'], git: true, adapterCount: 0 });
   expect(JSON.parse(visible)).toMatchObject({ status: 'ok', data: 'pinned-app' });
   expect(JSON.parse(denied)).toMatchObject({ status: 'unauthorized' });
   expect(JSON.parse(fallback).data).toContain('Hub repository');
@@ -479,9 +505,9 @@ it('resolves reads and watches only within one visible binding and isolates samp
   const connection = resolveConnection({ carrier: 'http', binding: 'fleet', origin: 'https://fleet.example',
     secrets: { proof: 'SECRET' }, operations: [{ id: 'inspect', resourceType: 'node', pathTemplate: '/{resource.id}',
       method: 'GET', effect: 'read' }] }, { SECRET: secret }, { fetch: fetchSample });
-  const manifest = adapterManifest.parse({ version: 1, carrier: 'http', id: 'inspect', resourceType: 'node', binding: 'fleet',
-    effect: 'read', reads: [{ id: 'node', operation: 'inspect', path: '/{resource.id}' }] });
-  const adapter = { adapterId: 'inspect', manifest, callerProjects: ['42'] };
+  const manifest = readModule({ version: 1, carrier: 'http', id: 'inspect', resourceType: 'node', binding: 'fleet',
+    effect: 'read' }, { id: 'node', operation: 'inspect', path: '/{resource.id}' });
+  const adapter = { adapterId: 'inspect', adapter: manifest, callerProjects: ['42'] };
   const registerWatch = vi.fn(async () => ({ status: 'ok' as const, connector: 'observe' as const, summary: 'pending',
     coverage: 'read', observedAt: new Date().toISOString(), truncated: false, source: 'watch' }));
   const server = using(await createObserve({ connections: new Map([['fleet', connection]]), adapters: [

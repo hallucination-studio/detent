@@ -1,10 +1,11 @@
+import { createServer } from 'node:net';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import sdk from '@deepseek-ai/dsh-sdk-client/package.json' with { type: 'json' };
-import { afterEach, beforeEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
-import { buildLinuxContainerArgs, LinuxContainerIsolationDriver, selectIsolationDriver } from '../src/index.js';
+import { assertAllowedLabImage, buildLinuxContainerArgs, LinuxContainerIsolationDriver, selectIsolationDriver } from '../src/index.js';
 
 let root: string;
 beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'isolation-'))); });
@@ -95,4 +96,81 @@ it.each(['darwin', 'linux'] as const)('prepares and cleans an isolated %s launch
       expect(() => driver.prepareLaunch(spec)).toThrow('ROOTLESS_DOCKER_REQUIRED');
     }
   } finally { Object.defineProperty(process, 'platform', descriptor); }
+});
+
+it('enforces DETENT_ALLOWED_LAB_IMAGES prefix/digest allowlist, preserves image PATH, and relays artifactProxySocket strictly under --network=none', async () => {
+  expect(assertAllowedLabImage('registry.internal/detent/go-lab:1.24', 'registry.internal/detent/,detent-dsh')).toBe('registry.internal/detent/go-lab:1.24');
+  expect(assertAllowedLabImage('detent-dsh:0.3.0-rc.4', 'detent-dsh')).toBe('detent-dsh:0.3.0-rc.4');
+  const digest = 'sha256:' + 'a'.repeat(64);
+  expect(assertAllowedLabImage(`registry.internal/app@${digest}`, digest)).toBe(`registry.internal/app@${digest}`);
+  expect(() => assertAllowedLabImage('detent-dsh-evil:1', 'detent-dsh')).toThrow('LAB_IMAGE_NOT_ALLOWED');
+  expect(() => assertAllowedLabImage('registry.internal/detent-evil/x:1', 'registry.internal/detent/')).toThrow('LAB_IMAGE_NOT_ALLOWED');
+  expect(() => assertAllowedLabImage('detent-dsh:1', '')).toThrow('LAB_IMAGE_NOT_ALLOWED');
+
+  const spec = fixture();
+  expect(() => buildLinuxContainerArgs({ ...spec, labImage: 'evil/image:1' }, { allowedLabImages: ['registry.internal/detent/'] }))
+    .toThrow('LAB_IMAGE_NOT_ALLOWED');
+  const args = buildLinuxContainerArgs({ ...spec, labImage: 'registry.internal/detent/go:1' }, { allowedLabImages: ['registry.internal/detent/'] });
+  expect(args).not.toContain('PATH');
+  expect(args.at(-1)).toBe('registry.internal/detent/go:1');
+
+  const badFile = join(root, 'not-a-socket');
+  writeFileSync(badFile, 'x');
+  expect(() => buildLinuxContainerArgs({ ...spec, artifactProxySocket: badFile })).toThrow('UNSAFE_ARTIFACT_PROXY_SOCKET');
+  expect(() => buildLinuxContainerArgs({ ...spec, artifactProxySocket: '/tmp/../escape.sock' })).toThrow('UNSAFE_ARTIFACT_PROXY_SOCKET');
+
+  const sockPath = join(root, 'mirror.sock');
+  const srv = createServer(socket => socket.end('mirror-ok'));
+  await new Promise<void>(r => srv.listen(sockPath, r));
+  try {
+    expect(() => buildLinuxContainerArgs({ ...spec, artifactProxySocket: sockPath }, { proxyNetwork: 'private' }))
+      .toThrow('LAB_REQUIRES_NETWORK_NONE');
+    const dockerBin = join(root, 'docker');
+    writeFileSync(dockerBin, '#!/bin/sh\necho "name=rootless"\n', { mode: 0o700 });
+    const driver = new LinuxContainerIsolationDriver({ dockerBin });
+    const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    Object.defineProperty(process, 'platform', { ...descriptor, value: 'linux' });
+    try {
+      const launch = driver.prepareLaunch({
+        ...spec,
+        labImage: 'registry.internal/detent/go:1',
+        artifactProxySocket: sockPath,
+        allowedEndpoints: [{ host: '127.0.0.1', port: 4321 }],
+      });
+      try {
+        const launchDir = dirname(launch.dshBin);
+        const entry = readFileSync(join(launchDir, 'entry.mjs'), 'utf8');
+        expect(entry).toContain('process.env.PATH');
+        expect(entry).toContain('/opt/dsh/node_modules/.bin');
+        expect(entry).toContain('/usr/local/bin');
+        const wrapper = readFileSync(launch.dshBin, 'utf8');
+        expect(wrapper).toContain('DETENT_ARTIFACT_PROXY_SOCKET=' + join(launchDir, 'artifact-relay'));
+        expect(wrapper).not.toContain('DETENT_ARTIFACT_PROXY_SOCKET=' + sockPath);
+        expect(wrapper).toContain('--network=none');
+      } finally { launch.cleanup(); }
+    } finally { Object.defineProperty(process, 'platform', descriptor); }
+  } finally {
+    await new Promise<void>(r => srv.close(() => r()));
+  }
+});
+
+it('clamps project labResources to finite host caps including fractional CPU limits', () => {
+  const spec = fixture();
+  const labResources = { cpus: 12, memoryMb: 16384, pidsLimit: 1024 };
+  for (const key of ['DETENT_MAX_LAB_CPUS', 'DETENT_MAX_LAB_MEMORY_MB', 'DETENT_MAX_LAB_PIDS']) vi.stubEnv(key, undefined);
+  expect(buildLinuxContainerArgs(spec)).toEqual(expect.arrayContaining(['--memory=2g', '--cpus=2', '--pids-limit=256']));
+  expect(buildLinuxContainerArgs({ ...spec, labResources })).toEqual(expect.arrayContaining([
+    '--memory=4096m', '--cpus=4', '--pids-limit=512',
+  ]));
+  vi.stubEnv('DETENT_MAX_LAB_CPUS', '3.5');
+  vi.stubEnv('DETENT_MAX_LAB_MEMORY_MB', '8192');
+  vi.stubEnv('DETENT_MAX_LAB_PIDS', '128');
+  expect(buildLinuxContainerArgs({ ...spec, labResources })).toEqual(expect.arrayContaining([
+    '--memory=8192m', '--cpus=3.5', '--pids-limit=128',
+  ]));
+  expect(buildLinuxContainerArgs(spec)).toContain('--pids-limit=128');
+  for (const invalid of [{ cpus: Infinity }, { memoryMb: NaN }, { pidsLimit: 0 }])
+    expect(() => buildLinuxContainerArgs({ ...spec, labResources: { ...labResources, ...invalid } })).toThrow('INVALID_LAB_RESOURCES');
+  vi.stubEnv('DETENT_MAX_LAB_CPUS', 'bad');
+  expect(() => buildLinuxContainerArgs(spec)).toThrow('INVALID_LAB_RESOURCES');
 });

@@ -25,7 +25,7 @@ const derive = (raw: string) => JSON.parse(raw.match(/PATCH=(\{[^\n]+?\})/)![1])
 // read the current baseline, and run their own experiments to get a candidate.
 function solve(req: Request) {
   const seen = outputs(req);
-  if (!seen.length) return observe('capabilities');
+  if (!seen.length) return observe('capabilities', { mode: 'detail' });
   const { operation, input } = JSON.parse(seen[0]).data.operations[0];
   if (seen.length === 1) return observe('db', { operation });
   const rows = JSON.parse(seen[1]).data as { key: string; value: string }[];

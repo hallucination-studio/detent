@@ -59,14 +59,18 @@ const TOOL_PHASE_MAP: Readonly<Record<string, PublicActivityPhase>> = {
   observe_resource: 'inspecting',
   observe_db: 'inspecting',
   observe_deploy: 'inspecting',
+  run_observe_code: 'inspecting',
   write: 'editing',
   edit: 'editing',
   apply_patch: 'editing',
   str_replace_editor: 'editing',
   prepare_workspace: 'awaiting-approval',
-  mcp__observe__prepare: 'awaiting-approval',
+  prepare: 'awaiting-approval',
   register_watch: 'awaiting-event',
+  register_watches: 'awaiting-event',
   receipt_status: 'reconciling',
+  delivery_status: 'reconciling',
+  record_delivery_evidence: 'verifying',
 };
 
 /**
@@ -84,10 +88,10 @@ export function projectPublicActivity(
   for (const event of events) {
     if (event.type === 'tool/call') {
       total++;
-      const name = event.name ?? '';
+      const name = (event.name ?? '').replace(/^mcp__observe__/, '');
       if (Object.hasOwn(TOOL_PHASE_MAP, name)) {
         phase = TOOL_PHASE_MAP[name];
-      } else if (name.startsWith('mcp__observe__')) {
+      } else if (event.name?.startsWith('mcp__observe__')) {
         phase = 'inspecting';
       } else if (name === 'bash') {
         phase = 'verifying';
@@ -140,8 +144,15 @@ export function outcomeFromRunResult(
   return { kind: 'completed', body };
 }
 
+export interface ActiveSessionLease {
+  readonly sessionKey: string;
+  readonly writerOwner: string;
+  readonly epoch: number;
+}
+
 export interface AdmissionDeps {
   readonly acquireSessionLease: (sessionKey: string, writerOwner: string, leaseMs: number) => Promise<{ sessionWriterEpoch: number }>;
+  readonly verifySessionLease?: (sessionKey: string, writerOwner: string, epoch: number) => Promise<boolean>;
   readonly releaseSessionLease: (sessionKey: string, writerOwner: string, epoch: number) => Promise<void>;
   readonly hasMessage: (sessionId: string, dshMessageId: string) => Promise<boolean>;
   readonly admitMessage: (sessionId: string, dshMessageId: string, payload: string, sessionWriterEpoch: number) => Promise<void>;
@@ -151,11 +162,12 @@ export interface AdmissionDeps {
 
 /**
  * Reliable admission protocol adapted for Detent's MySQL-authoritative control plane:
- *   1. Acquire monotonic `session_writer_epoch` lease
+ *   1. Verify caller-held `activeLease` OR acquire monotonic `session_writer_epoch` lease
  *   2. Check existing session/inbox/spliced history for `dshMessageId` (dedup)
  *   3. Admit message with stable `dshMessageId` (bypassing random ID generation)
  *   4. Await `flushSession()` durability barrier
  *   5. Mark delivery row `ADMITTED` in MySQL
+ *   6. Release lease ONLY when acquired by this call (never release caller-held `activeLease`)
  */
 export class RuntimeBridge {
   constructor(
@@ -165,14 +177,42 @@ export class RuntimeBridge {
 
   async admitWithFlush(
     deps: AdmissionDeps,
-    input: { sessionKey: string; sessionId: string; deliveryId: string; payload: string; dshMessageId?: string },
+    input: {
+      sessionKey: string;
+      sessionId: string;
+      deliveryId: string;
+      payload: string;
+      dshMessageId?: string;
+      activeLease?: ActiveSessionLease;
+    },
   ): Promise<{ admitted: boolean; deduplicated: boolean; dshMessageId: string; sessionWriterEpoch: number }> {
     const dshMessageId = input.dshMessageId ?? stableMessageId(input.sessionId, input.deliveryId);
-    const lease = await deps.acquireSessionLease(input.sessionKey, this.writerOwner, this.leaseMs);
+    const active = input.activeLease;
+    let sessionWriterEpoch: number;
+    let ownsLease = false;
+    if (active) {
+      if (
+        active.sessionKey !== input.sessionKey ||
+        active.writerOwner !== this.writerOwner ||
+        !Number.isSafeInteger(active.epoch) ||
+        active.epoch <= 0
+      ) {
+        throw Error('STALE_SESSION_LEASE');
+      }
+      if (deps.verifySessionLease) {
+        const valid = await deps.verifySessionLease(active.sessionKey, active.writerOwner, active.epoch);
+        if (!valid) throw Error('STALE_SESSION_LEASE');
+      }
+      sessionWriterEpoch = active.epoch;
+    } else {
+      const lease = await deps.acquireSessionLease(input.sessionKey, this.writerOwner, this.leaseMs);
+      sessionWriterEpoch = lease.sessionWriterEpoch;
+      ownsLease = true;
+    }
     try {
       const alreadyPresent = await deps.hasMessage(input.sessionId, dshMessageId);
       if (!alreadyPresent) {
-        await deps.admitMessage(input.sessionId, dshMessageId, input.payload, lease.sessionWriterEpoch);
+        await deps.admitMessage(input.sessionId, dshMessageId, input.payload, sessionWriterEpoch);
         await deps.flushSession(input.sessionId);
       }
       await deps.markAdmitted();
@@ -180,10 +220,12 @@ export class RuntimeBridge {
         admitted: true,
         deduplicated: alreadyPresent,
         dshMessageId,
-        sessionWriterEpoch: lease.sessionWriterEpoch,
+        sessionWriterEpoch,
       };
     } finally {
-      await deps.releaseSessionLease(input.sessionKey, this.writerOwner, lease.sessionWriterEpoch);
+      if (ownsLease) {
+        await deps.releaseSessionLease(input.sessionKey, this.writerOwner, sessionWriterEpoch);
+      }
     }
   }
 

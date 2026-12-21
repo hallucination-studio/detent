@@ -57,6 +57,9 @@
   disabled: true
 - id: config-editor
   disabled: true
+# Outer confinement is enforced by Seatbelt or a Linux rootless container.
+- id: permission
+  disabled: true
 - id: settings
   disabled: true
 - id: hmr
@@ -132,6 +135,8 @@
       name: '@soul'
     - id: colleague-context
       name: '@engineering/context'
+    - id: colleague-observe-ptc
+      name: '@engineering/observe-ptc'
     - id: colleague-evidence
       name: '@engineering/evidence'
     - id: colleague-completion

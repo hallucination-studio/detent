@@ -1,0 +1,206 @@
+import { createHmac } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
+import { pathToFileURL } from 'node:url';
+import { parseArgs } from 'node:util';
+import { z } from 'zod';
+
+const httpUrl = z.string().trim().refine(value => {
+  const url = URL.parse(value);
+  return url && ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.hash;
+});
+const baseUrl = httpUrl.refine(value => !value.includes('?') && !value.includes('#'));
+const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+const configSchema = z.strictObject({
+  webhookHealthUrl: httpUrl.optional(),
+  gitlab: z.strictObject({
+    baseUrl, tokenEnv: envName, projectIds: z.array(z.int().positive()),
+    requireHooksAccess: z.boolean().optional(), requireActiveRunner: z.boolean().optional(),
+  }).optional(),
+  jumpserver: z.strictObject({
+    baseUrl, keyIdEnv: envName.optional(), secretEnv: envName.optional(), tokenEnv: envName.optional(),
+    assetIds: z.array(z.string().min(1).refine(id => id.isWellFormed() && id !== '.' && id !== '..')).optional(),
+    orgId: z.string().regex(/^[\w.-]+$/).optional(), verifyJobLogNote: z.boolean().optional(),
+  }).optional(),
+  probes: z.array(z.strictObject({
+    name: z.string().trim().min(1), url: httpUrl, expectStatus: z.int().min(100).max(599).optional(),
+  })).optional(),
+});
+
+type Config = z.infer<typeof configSchema>;
+type Options = { env?: NodeJS.ProcessEnv; fetch?: typeof fetch; timeoutMs?: number };
+type Check = { name: string; status: 'ok' | 'warn' | 'fail'; latencyMs: number; code?: string; detail?: string };
+type Result = Pick<Check, 'status' | 'code' | 'detail'>;
+type RequestOptions = {
+  headers?: Record<string, string>;
+  expectStatus?: number;
+  forbidden?: string;
+  inspect?: (body: unknown) => Result;
+};
+
+const access = z.object({ access_level: z.int().nonnegative() }).nullish();
+const project = z.object({ permissions: z.object({ project_access: access, group_access: access }).nullish() });
+const runners = z.array(z.object({
+  online: z.boolean().optional(), status: z.string().optional(),
+  active: z.boolean().optional(), paused: z.boolean().optional(),
+}));
+const asset = z.object({ is_active: z.boolean().optional() });
+
+function validate(schema: z.ZodType) {
+  return (body: unknown): Result => {
+    schema.parse(body);
+    return { status: 'ok' };
+  };
+}
+const inspectAccount = validate(z.object({}));
+const inspectHooks = validate(z.array(z.unknown()));
+
+function inspectProject(body: unknown): Result {
+  const { permissions } = project.parse(body);
+  const level = Math.max(permissions?.project_access?.access_level ?? -1, permissions?.group_access?.access_level ?? -1);
+  return level < 0 ? { status: 'ok' } : { status: 'ok', detail: 'access_level=' + level };
+}
+
+function inspectRunners(body: unknown): Result {
+  const available = runners.parse(body).some(runner =>
+    (runner.online ?? runner.status === 'online') && runner.active !== false && !runner.paused);
+  return available ? { status: 'ok' } : { status: 'fail', code: 'NO_ACTIVE_RUNNER' };
+}
+
+function signature(path: string, keyId: string, secret: string) {
+  const date = new Date().toUTCString();
+  const canonical = `(request-target): get ${path}\naccept: application/json\ndate: ${date}`;
+  const mac = createHmac('sha256', secret).update(canonical).digest('base64');
+  return {
+    Accept: 'application/json', Date: date,
+    Authorization: `Signature keyId="${keyId}",algorithm="hmac-sha256",headers="(request-target) accept date",signature="${mac}"`,
+  };
+}
+
+function invalidConfig() {
+  const checks: Check[] = [{ name: 'config', status: 'fail', latencyMs: 0, code: 'INVALID_CONFIG' }];
+  return { ok: false, durationMs: 0, checks };
+}
+
+export async function runPreflight(config: Config, opts: Options = {}) {
+  const started = performance.now();
+  const parsed = configSchema.safeParse(config);
+  const timeout = z.int().positive().max(30_000).safeParse(opts.timeoutMs ?? 5000);
+  if (!parsed.success || !timeout.success) return invalidConfig();
+  const { webhookHealthUrl, gitlab, jumpserver, probes } = parsed.data;
+  const signal = AbortSignal.timeout(timeout.data);
+  const request = opts.fetch ?? fetch;
+  const env = opts.env ?? process.env;
+  const secrets = new Set<string>();
+  function credential(name?: string) {
+    const value = name && Object.hasOwn(env, name) ? env[name] : undefined;
+    if (value) secrets.add(value);
+    return value;
+  }
+  const checks: (Check | Promise<Check>)[] = [];
+
+  async function get(name: string, url: string, options: RequestOptions = {}): Promise<Check> {
+    const start = performance.now();
+    const finish = (result: Result): Check => ({ name, latencyMs: Math.round(performance.now() - start), ...result });
+    try {
+      let page = 1;
+      for (;;) {
+        signal.throwIfAborted();
+        const target = page === 1 ? url : url + '?page=' + page;
+        // Probes can verify a redirect status without following it.
+        const redirect = options.expectStatus === undefined ? 'error' : 'manual';
+        const response = await request(target, { method: 'GET', headers: options.headers, redirect, signal });
+        const code = 'HTTP_' + response.status;
+        const expected = options.expectStatus === undefined ? response.ok : response.status === options.expectStatus;
+        if (!expected || !options.inspect) {
+          void response.body?.cancel().catch(() => undefined);
+          const detail = response.status === 403 ? options.forbidden : undefined;
+          return finish({ status: expected ? 'ok' : 'fail', code, detail });
+        }
+        const result = options.inspect(await response.json());
+        // Only follow a numeric page on the original endpoint, never a server-supplied URL.
+        if (result.code !== 'NO_ACTIVE_RUNNER') return finish({ code, ...result });
+        const next = Number(response.headers.get('x-next-page'));
+        if (!Number.isSafeInteger(next) || next <= page) return finish(result);
+        page = next;
+      }
+    } catch (error) {
+      const invalid = error instanceof SyntaxError || error instanceof z.ZodError;
+      return finish({ status: 'fail', code: signal.aborted ? 'TIMEOUT' : invalid ? 'INVALID_RESPONSE' : 'NETWORK_ERROR' });
+    }
+  }
+
+  if (webhookHealthUrl) checks.push(get('webhook', webhookHealthUrl));
+  if (gitlab) {
+    const token = credential(gitlab.tokenEnv);
+    if (!token) checks.push({ name: 'gitlab.user', status: 'fail', latencyMs: 0, code: 'MISSING_ENV' });
+    else {
+      const headers = { 'PRIVATE-TOKEN': token };
+      const api = gitlab.baseUrl.replace(/\/+$/, '') + '/api/v4';
+      checks.push(get('gitlab.user', api + '/user', { headers, inspect: inspectAccount }));
+      for (const id of gitlab.projectIds) {
+        const name = 'gitlab.project.' + id;
+        const url = api + '/projects/' + id;
+        checks.push(get(name, url, { headers, inspect: inspectProject }));
+        if (gitlab.requireHooksAccess) checks.push(get(name + '.hooks', url + '/hooks', {
+          headers, forbidden: 'missing_hooks_access — Maintainer+ permission required',
+          inspect: inspectHooks,
+        }));
+        if (gitlab.requireActiveRunner)
+          checks.push(get(name + '.runners', url + '/runners', { headers, inspect: inspectRunners }));
+      }
+    }
+  }
+
+  if (jumpserver) {
+    const token = credential(jumpserver.tokenEnv);
+    const keyId = jumpserver.tokenEnv ? undefined : credential(jumpserver.keyIdEnv);
+    const secret = jumpserver.tokenEnv ? undefined : credential(jumpserver.secretEnv);
+    if (jumpserver.tokenEnv ? !token : !keyId || !secret)
+      checks.push({ name: 'jumpserver.profile', status: 'fail', latencyMs: 0, code: 'MISSING_ENV' });
+    else if (!token && !/^[\w.-]+$/.test(keyId!))
+      checks.push({ name: 'jumpserver.profile', status: 'fail', latencyMs: 0, code: 'INVALID_KEY_ID' });
+    else {
+      const api = jumpserver.baseUrl.replace(/\/+$/, '') + '/api/v1';
+      const check = (name: string, path: string, inspect: RequestOptions['inspect']) => {
+        const url = new URL(api + path);
+        const headers: Record<string, string> = token ? { Authorization: 'Bearer ' + token }
+          : signature(url.pathname, keyId!, secret!);
+        if (jumpserver.orgId) headers['X-JMS-ORG'] = jumpserver.orgId;
+        checks.push(get(name, url.href, { headers, inspect }));
+      };
+      check('jumpserver.profile', '/users/profile/', inspectAccount);
+      for (const id of jumpserver.assetIds ?? [])
+        check('jumpserver.asset.' + id, '/perms/users/self/assets/' + encodeURIComponent(id) + '/', body =>
+          asset.parse(body).is_active === false ? { status: 'fail', code: 'INACTIVE_ASSET' } : { status: 'ok' });
+    }
+    if (jumpserver.verifyJobLogNote !== false) checks.push({
+      name: 'jumpserver.jobLog', status: 'warn', latencyMs: 0, code: 'CREATOR_SCOPED',
+      detail: 'JumpServer v4 scopes ops/job-execution/task-detail/ to creator=request.user. Reconcile with the job creator credential.',
+    });
+  }
+
+  for (const probe of probes ?? []) checks.push(get(probe.name, probe.url, { expectStatus: probe.expectStatus ?? 200 }));
+  if (!checks.length) checks.push({ name: 'config', status: 'warn', latencyMs: 0, code: 'NO_TARGETS' });
+  const results = await Promise.all(checks);
+  // Probe names and asset identifiers are supplied by the config, never by the remote service.
+  for (const check of results) {
+    for (const secret of secrets) if (check.name.includes(secret)) check.name = '[redacted]';
+  }
+  return { ok: results.every(check => check.status !== 'fail'), durationMs: Math.round(performance.now() - started), checks: results };
+}
+
+async function main() {
+  try {
+    const { values } = parseArgs({ options: { config: { type: 'string' }, 'timeout-ms': { type: 'string', default: '5000' } } });
+    const config = values.config === undefined ? {} : JSON.parse(await readFile(values.config, 'utf8'));
+    return await runPreflight(config, { timeoutMs: Number(values['timeout-ms']) });
+  } catch {
+    return invalidConfig();
+  }
+}
+
+if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+  const report = await main();
+  console.log(JSON.stringify(report));
+  process.exitCode = report.ok ? 0 : 1;
+}

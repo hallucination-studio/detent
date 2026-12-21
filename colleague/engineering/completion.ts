@@ -11,10 +11,19 @@ declare module '@deepseek-ai/dsh-llm' {
 export interface CheckEvidence {
   readonly candidateDigest: string;
   readonly checkId: string;
+  readonly label?: string;
   readonly executionSpecDigest: string;
   readonly environmentDigest: string;
   readonly result: 'pass' | 'fail' | 'unknown';
   readonly evidenceRef: string;
+}
+
+// Ignore trivial commands and separators inside quoted arguments.
+export function evidenceCommands(command: unknown): string[] {
+  if (typeof command !== 'string') return [];
+  const parts = command.replace(/'(?:[^']*)'|"(?:\\.|[^"\\])*"|\\./gs, token => token.replace(/[;&|\n]/g, ' '));
+  return parts.split(/&&|\|\||[;&|\n]/).map(part => part.trim()).filter(part =>
+    !!part && !/^(?:(?:\/\S+\/)?(?:echo|true|exit|pwd|ls|cat|head|tail|stat|wc|grep|rg|find|diff|printf|cd)|:|git\s+(?:diff|status|log|show|rev-parse))(?:\s|$)/.test(part));
 }
 
 export class Review {
@@ -23,7 +32,6 @@ export class Review {
   private waiting = false;
   private gaps = new Map<string, string>();
   private raised = new Set<string>();
-  private failed = new Set<string>();
   private field = new FieldMap();
   private checks: CheckEvidence[] = [];
   private candidateRevision = 0;
@@ -38,70 +46,39 @@ export class Review {
 
   recordEvidence(entry: CheckEvidence): void {
     this.checks.push(entry);
-    if (entry.result === 'fail' || entry.result === 'unknown') {
-      this.failed.add(entry.checkId);
-    } else {
-      this.failed.delete(entry.checkId);
-    }
   }
 
   record(name: string, args: unknown, value: unknown, raw: string, isError = false) {
-    if (name === 'register_watch' && !isError) {
-      this.waiting = true;
+    const tool = name.replace(/^mcp__observe__/, '');
+    if (tool === 'register_watch' || tool === 'register_watches') {
+      const fact = this.field.record(raw, '');
+      if (!isError && (!fact || fact.status === 'verified_available')) this.waiting = true;
+      return;
+    }
+    if (tool === 'record_delivery_evidence') {
+      const fact = this.field.record(raw, '');
+      if (isError || fact && fact.status !== 'verified_available')
+        this.gaps.set(tool, '交付证据未确认写入，请说明缺口，执行结果以可信回执为准。');
+      else this.gaps.delete(tool);
       return;
     }
     if (name === 'write' || name === 'edit' || name === 'apply_patch' || name === 'str_replace_editor') {
-      this.modified = this.dirty = true;
+      this.modified = true;
+      this.dirty = true;
       this.candidateRevision++;
-      if (isError) this.failed.add(name);
       return;
     }
     if (name === 'bash') {
+      if (!this.modified || isError) return;
       const code = (value as { exitCode?: number })?.exitCode;
       const command = (args as { command?: string })?.command;
-      const checkId = command ? createHash('sha256').update(command).digest('hex').slice(0, 16) : 'bash';
-      const candidateDigest = this.currentCandidateDigest();
-      if (isError && command) {
-        this.failed.add(command);
-        this.checks.push({
-          candidateDigest,
-          checkId,
-          executionSpecDigest: checkId,
-          environmentDigest: 'lab',
-          result: 'fail',
-          evidenceRef: 'tool:bash',
-        });
-        return;
-      }
-      if (!command || !Number.isInteger(code)) return;
-      if (/^\s*(?:grep|rg|ls|cat|echo|pwd|head|tail|wc|stat|find|diff|git\s+(?:diff|status|log|show|rev-parse))\b[^;&|\n]*$/.test(command)) return;
-      const verification = /\b(test|tests|check|verify|pytest|vitest|assert|repro(?:duce)?|probe|spec|lint|template|syntax-check|validate|dry-run)\b/.test(command);
-      if (code !== 0) {
-        if (verification || /^\s*(?:node|deno|bun|python\d*|ruby|bash|sh|\.\/)/.test(command)) {
-          this.failed.add(command);
-          this.checks.push({
-            candidateDigest,
-            checkId,
-            executionSpecDigest: checkId,
-            environmentDigest: 'lab',
-            result: 'fail',
-            evidenceRef: 'tool:bash',
-          });
-        }
-      } else {
-        this.checks.push({
-          candidateDigest,
-          checkId,
-          executionSpecDigest: checkId,
-          environmentDigest: 'lab',
-          result: 'pass',
-          evidenceRef: 'tool:bash',
-        });
-        if ((this.failed.delete(command) || verification) && !this.failed.size) this.dirty = false;
-      }
-    }
-    if (isError && (name === 'prepare_workspace' || name === 'mcp__observe__prepare')) {
-      this.failed.add(name);
+      if (!Number.isInteger(code) || code !== 0 || !command || !evidenceCommands(command).length) return;
+      this.dirty = false;
+      const checkId = createHash('sha256').update(command).digest('hex').slice(0, 16);
+      this.recordEvidence({
+        candidateDigest: this.currentCandidateDigest(), checkId, executionSpecDigest: checkId,
+        environmentDigest: 'lab', result: 'pass', evidenceRef: 'tool:bash',
+      });
       return;
     }
     if (name.startsWith('mcp__observe__') || name === 'prepare_workspace') {
@@ -123,10 +100,11 @@ export class Review {
       item => item.result === 'fail' || item.result === 'unknown',
     );
     const gaps = [...this.gaps].map(([key, reason]) => key + ' ' + reason);
-    if (this.dirty || (this.modified && (this.failed.size > 0 || unpassedEvidence.length > 0))) {
+    if (this.dirty) {
       gaps.unshift('最后一次修改后尚未验证，请原样重跑失败样本和未受影响的对照。');
     } else if (unpassedEvidence.length > 0) {
-      const detail = unpassedEvidence.map(e => `${e.checkId}:${e.result}`).join(', ');
+      const detail = unpassedEvidence.map(e => e.label
+        ? `${e.label} (${e.checkId.slice(0, 8)}):${e.result}` : `${e.checkId}:${e.result}`).join(', ');
       gaps.push(`存在未通过或未知的检查证据（${detail}），请补齐可验证证据或说明阻塞原因。`);
     }
     const gap = gaps.join('\n');

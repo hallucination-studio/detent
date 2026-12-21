@@ -104,6 +104,32 @@ it('boots real channels/im/main.ts process, enforces HMAC on /webhooks/im, and s
   expect(code, stderr).toBe(0);
 });
 
+it('fails closed in channels/im/main.ts when DETENT_EXECUTOR_URL or dynamic hub mode is set without approval secret and independent auth', async () => {
+  for (const extraEnv of [
+    { DETENT_EXECUTOR_URL: 'http://127.0.0.1:9999' },
+    { DETENT_GIT_REPO: '/tmp/nonexistent-hub', DETENT_CONNECTIONS: '[]' },
+  ]) {
+    const port = await freePort();
+    const child = spawn(process.execPath, ['--import', 'tsx', 'channels/im/main.ts'], {
+      cwd: process.cwd(),
+      env: {
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        HOST: '127.0.0.1',
+        DETENT_IM_PORT: String(port),
+        DETENT_IM_OUTBOUND_URL: 'https://chat.example/webhook',
+        DETENT_IM_SIGNING_SECRET: 'im-e2e-secret-' + randomUUID(),
+        DEEPSEEK_API_KEY: 'unused-smoke-key-' + randomUUID(),
+        DETENT_PERMISSION_DOMAIN: 'smoke',
+        ...extraEnv,
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    children.push(child);
+    const code = await new Promise<number | null>(resolve => child.once('exit', c => resolve(c)));
+    expect(code).not.toBe(0);
+  }
+});
+
 it('boots real executor/main.ts with local Git hub + pinned-cli binary, enforces /rpc bearer auth, and returns available ops', async () => {
   const port = await freePort();
   const root = mkdtempSync(join(tmpdir(), 'exec-e2e-'));
@@ -119,8 +145,8 @@ it('boots real executor/main.ts with local Git hub + pinned-cli binary, enforces
   chmodSync(cliBin, 0o755);
   mkdirSync(join(hubDir, 'projects'), { recursive: true });
   mkdirSync(join(hubDir, 'adapters/pinned-cli'), { recursive: true });
-  writeFileSync(join(hubDir, 'adapters/pinned-cli/service-deploy.yaml'),
-    readFileSync(join(presetRoot, 'service-deploy.yaml'), 'utf8'));
+  writeFileSync(join(hubDir, 'adapters/pinned-cli/service-deploy.mjs'),
+    readFileSync(join(presetRoot, 'service-deploy.mjs'), 'utf8'));
   writeFileSync(join(hubDir, 'projects/api.yaml'), JSON.stringify({
     id: 'api',
     owners: { project: ['gitlab:7'] },

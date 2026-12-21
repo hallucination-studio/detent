@@ -47,7 +47,16 @@ function transport() {
     });
     const parts: Buffer[] = [];
     res.on('data', data => parts.push(data));
-    await handle(req as unknown as IncomingMessage, res as unknown as ServerResponse);
+    // Match fetch cancellation even when the local handler ignores the request deadline.
+    request.signal.throwIfAborted();
+    const aborted = Promise.withResolvers<never>();
+    const cancel = () => { res.destroy(); aborted.reject(request.signal.reason); };
+    request.signal.addEventListener('abort', cancel, { once: true });
+    try {
+      await Promise.race([handle(req as unknown as IncomingMessage, res as unknown as ServerResponse), aborted.promise]);
+    } finally {
+      request.signal.removeEventListener('abort', cancel);
+    }
     return new Response(parts.length ? Buffer.concat(parts) : null, { status, headers: response });
   });
   const preload = join(dir, 'local.mjs');

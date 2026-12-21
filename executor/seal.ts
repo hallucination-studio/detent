@@ -38,8 +38,9 @@ export interface SealsOptions {
   inlineLimitBytes?: number;
 }
 
-const SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(change|thread|vote|votes|stale)|[a-f0-9]{64}\.(fence|negative|attempt|task|done|composite|resolved|output))$/;
-const RETIRE_ID_PATTERN = /^[a-f0-9]{64}\.(negative|attempt|task)$/;
+export const SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(?:change|thread|vote|votes|stale|rejected|route|notice|source)|[a-f0-9]{64}\.(?:fence|negative|attempt|task|done|output|rejected|route|notice|source|cursor))$/;
+export const REPLACEABLE_SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(?:votes|route)|[a-f0-9]{64}\.(?:route|cursor))$/;
+export const RETIRE_ID_PATTERN = /^[a-f0-9]{64}\.(negative|attempt|task)$/;
 
 function isArtifactEnvelope(value: unknown): value is { __detentArtifactRef: ArtifactRef } {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -138,6 +139,18 @@ export class Seals {
     const body = this.encodeBody(id, data);
     const mac = this.sign(id + '\n' + body);
     await this.backend.putOnce(id, body, mac);
+  }
+
+  async putReplaceAsync(id: string, data: unknown): Promise<void> {
+    if (!REPLACEABLE_SEAL_ID_PATTERN.test(id)) throw Error('BAD_REFERENCE');
+    if (!this.backend) {
+      this.writeSync(id, data, true);
+      return;
+    }
+    if (!this.backend.putReplace) throw Error('SEAL_REPLACE_UNSUPPORTED');
+    const body = this.encodeBody(id, data);
+    const mac = this.sign(id + '\n' + body);
+    await this.backend.putReplace(id, body, mac);
   }
 
   async voting<T>(id: string, run: () => Promise<T>) {

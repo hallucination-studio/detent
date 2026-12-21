@@ -5,7 +5,7 @@ import { jsonBody, listen, Tokens } from '../server.ts';
 const positive = z.int().positive();
 const policy = z.object({
   sessionId: z.string().min(1), allowedModels: z.array(z.string().min(1)).nonempty(),
-  maxRequests: positive, maxOutputTokensPerRequest: positive, maxTotalOutputTokens: positive, ttlMs: positive.max(3600000),
+  maxRequests: positive, maxOutputTokensPerRequest: positive, maxTotalOutputTokens: positive, ttlMs: positive.max(4 * 3600000),
 });
 const request = z.object({
   model: z.string(), max_tokens: positive, stream: z.literal(true), messages: z.array(z.object({
@@ -34,6 +34,7 @@ const chatRequest = z.object({
 export async function createModelProxy(options: {
   apiKey: string; baseUrl?: string; provider?: 'deepseek-official' | 'openai-compatible';
   allowedPlaintextOrigin?: string;
+  upstreamTimeoutMs?: number;
   eligible?: () => Promise<boolean>; secrets?: readonly string[];
 }) {
   if (!options.apiKey?.trim()) throw Error('MISSING_MODEL_KEY');
@@ -162,19 +163,33 @@ export async function createModelProxy(options: {
       : { 'x-api-key': options.apiKey, 'anthropic-version': '2023-06-01',
         ...(String(req.headers['anthropic-beta']).split(',').includes('mid-conversation-tool-changes-2026-07-01')
           ? { 'anthropic-beta': 'mid-conversation-tool-changes-2026-07-01' } : {}), 'content-type': 'application/json' };
-    const response = await fetch(upstream, {
-      method: 'POST', redirect: 'error', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(120_000)]),
-      headers,
-      body: [raw, ...options.secrets ?? []].reduce((payload, secret) =>
-        secret ? payload.replaceAll(secret, '[redacted]') : payload, JSON.stringify(upstreamBody)),
-    });
+    const upstreamTimeoutMs = options.upstreamTimeoutMs ?? 120_000;
+    const refundReservation = () => {
+      grant.requests = Math.max(0, grant.requests - 1);
+      grant.charged = Math.max(0, grant.charged - requestedTokens);
+    };
+    let response: Response;
+    try {
+      response = await fetch(upstream, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(upstreamTimeoutMs)]),
+        headers,
+        body: [raw, ...options.secrets ?? []].reduce((payload, secret) =>
+          secret ? payload.replaceAll(secret, '[redacted]') : payload, JSON.stringify(upstreamBody)),
+      });
+    } catch (err) {
+      const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+      if (timedOut && !abort.signal.aborted) refundReservation();
+      if (!res.headersSent && !res.destroyed) res.writeHead(timedOut && !abort.signal.aborted ? 504 : 502).end();
+      return;
+    }
     if (!response.ok || !response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
       await response.body?.cancel();
-      res.writeHead(502).end();
+      if (response.status >= 500 && response.status <= 599) refundReservation();
+      if (!res.headersSent && !res.destroyed) res.writeHead(502).end();
       return;
     }
     res.setHeader('content-type', 'text/event-stream');
-    let pending = '', used = -1, stopped = false, failed = false;
+    let pending = '', used = -1, stopped = false, failed = false, upstreamTimedOut = false;
     try {
       for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
         pending += chunk;
@@ -199,8 +214,14 @@ export async function createModelProxy(options: {
           if (!res.write(frame)) await once(res, 'drain', { signal: abort.signal });
         }
       }
+    } catch (err) {
+      if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError') && !abort.signal.aborted) {
+        upstreamTimedOut = true;
+      }
+      throw err;
     } finally {
       if (!failed && stopped && used >= 0) grant.charged += used - requestedTokens;
+      else if (upstreamTimedOut && !stopped && used < 0) refundReservation();
     }
     res.end();
   });

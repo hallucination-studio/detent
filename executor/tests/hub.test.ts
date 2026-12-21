@@ -1,10 +1,12 @@
-import { mkdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { moduleSource } from './adapter-fixture.ts';
+import { ExchangeSession } from '../exchange/session.ts';
+import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { expect, it, vi } from 'vitest';
-import { loadHubRepository, resolveConnection, resolveRepoRevision, syncRepoMirror, synthesizeHubReadAdapters,
+import { loadHubRepository, resolveConnection, resolveRepoRevision, syncRepoMirror, syncRepoRefs, synthesizeHubReadAdapters,
   synthesizeHubRegistrations, EphemeralSecretStore, verifyHubEvolution } from '../index.ts';
-import { branch, gitPlan, inspectGit } from '../connectors/git.ts';
+import { branch, gitPlan, inspectGit, materializeReadOnlySnapshot } from '../connectors/git.ts';
 import { HttpObserver } from '../connectors/http.ts';
 import { bounds } from '../connectors/types.ts';
 import { digest } from '../seal.ts';
@@ -18,14 +20,16 @@ const skill = '---\nname: one\ndescription: Inspect fresh samples\n---\nCompare 
 const resource = { binding: 'api', type: 'node', identity: { id: 4 }, allowedOperations: ['get', 'set', 'verify'] };
 const project = { id: 'one', owners: { project: [7, 'sso:alice'] }, repositories: { app: { projectId: 1 },
   infra: { projectId: 'team/repo', allowedPaths: ['src/'], allowedBranchPrefixes: ['topic/'] } } };
-const base = { version: 1, resourceType: 'node', carrier: 'http', binding: 'api',
-  reads: [{ id: 'sample', operation: 'get', path: '/nodes/{resource.id}' }] };
+const base = { version: 1, resourceType: 'node', carrier: 'http', binding: 'api' };
+const reads = "export const reads = () => [{ id: 'sample', operation: 'get', path: '/nodes/{resource.id}' }];";
 const files = {
-  'adapters/system/nodes/get.yaml': JSON.stringify({ ...base, id: 'get', effect: 'read', module: 'data.mjs' }),
+  'adapters/system/nodes/get.mjs': moduleSource({ ...base, id: 'get', effect: 'read' },
+    reads + "export { read as transform } from './data.mjs'"),
   'adapters/system/nodes/data.mjs': 'export const read = ({data}) => data',
-  'adapters/system/set.yml': JSON.stringify({ ...base, id: 'set', effect: 'write', units: 2,
-    render: { method: 'PATCH', path: '/nodes/{resource.id}' } }),
-  'adapters/system/verify.json': JSON.stringify({ ...base, id: 'verify', effect: 'probe', verify: true }),
+  'adapters/system/set.mjs': moduleSource({ ...base, id: 'set', effect: 'write', units: 2 },
+    reads + "export const render = () => [{method:'PATCH',path:'/nodes/{resource.id}'}]"),
+  'adapters/system/verify.mjs': moduleSource({ ...base, id: 'verify', effect: 'probe' },
+    reads + 'export const verify = () => ({passed: true})'),
 };
 function connection() {
   const pathTemplate = '/nodes/{resource.id}';
@@ -34,14 +38,13 @@ function connection() {
       { id: 'set', method: 'PATCH', effect: 'write', resourceType: 'node', pathTemplate }] }, {});
 }
 
-it('reads only committed six-directory resources and links modules by exact directory and content', async () => {
+it('reads only committed five-directory resources and links modules by exact directory and content', async () => {
   const { repo, commit } = repository();
   const revision = commit({ ...files,
     'projects/one.yml': JSON.stringify({ ...project, resources: { node: resource },
       httpSources: [source, { ...source, name: 'two', readTokenEnv: 'TWO_READ_TOKEN' }] }),
     'policies/team/checks/freeze.mjs': "export default () => ({verdict:'pass'})",
-    'policies/quorum.yaml': 'id: quorum\nminApprovers: 2',
-    'plans/update.json': JSON.stringify({ id: 'update', steps: [{ operation: 'one.node.set', candidate: {} }] }),
+    'policies/team/nested/quorum.mjs': "export default () => ({verdict:'require',minDistinctApprovers:2})",
     'audiences/team.yml': 'id: team\nlevel: confidential',
     'skills/one/SKILL.md': skill,
   });
@@ -52,12 +55,12 @@ it('reads only committed six-directory resources and links modules by exact dire
   expect(result.sources.http).toHaveLength(2);
   expect(result.sources.http![0]).toMatchObject({ ...source, readToken: 'hidden' });
   expect(result.hubSkills).toEqual([{ name: 'one', markdown: skill }]);
-  expect(result.hubPolicies).toEqual([{ id: 'quorum', minApprovers: 2 }]);
+  expect(result.hubChecks[1]).toMatchObject({ scope: 'team', name: 'quorum' });
   expect(result.hubChecks[0]).toMatchObject({ scope: 'team', name: 'freeze' });
-  expect(result.hubPlans[0].steps[0].operation).toBe('one.node.set');
   expect(result.hubAudiences[0].level).toBe('confidential');
-  const adapter = result.hubAdapters.find(a => a.manifest.id === 'get')!;
-  expect(adapter.digest).toBe(digest([adapter.manifest, result.hubAdapterModules[0].source]));
+  const adapter = result.hubAdapters.find(a => a.meta.id === 'get')!;
+  expect(adapter.digest).toBe(digest([adapter.meta,
+    [['data.mjs', result.hubAdapterModules[0].source], ['get.mjs', adapter.moduleSource]]]));
   expect(result.hubProjects[0].owners.project).toEqual(['7', 'sso:alice']);
   const send = vi.spyOn(globalThis, 'fetch');
   const observer = new HttpObserver(result.sources.http!, bounds.parse({}));
@@ -69,9 +72,9 @@ it('reads only committed six-directory resources and links modules by exact dire
 
 it('rejects an absent or adjacent module and disallows project claims without prior global approval', () => {
   const { repo, commit } = repository();
-  const revision = commit({ 'adapters/system/nodes/get.yaml': files['adapters/system/nodes/get.yaml'],
+  const revision = commit({ 'adapters/system/nodes/get.mjs': files['adapters/system/nodes/get.mjs'],
     'adapters/system/data.mjs': 'export const read = () => ({})' });
-  expect(() => loadHubRepository(repo, revision)).toThrow('MISSING_ADAPTER_MODULE');
+  expect(() => loadHubRepository(repo, revision)).toThrow('ISOLATE_FAILED');
   const priorHub = { ...loadHubRepository(repo, commit({ ...files, 'projects/one.yml': JSON.stringify(project) })), rootOwners: ['root'] };
   const nextHub = { ...loadHubRepository(repo, commit({ 'projects/one.yml': JSON.stringify({ ...project,
     resources: { one: resource } }) })), rootOwners: ['root'] };
@@ -110,36 +113,63 @@ it('intersects host and resource grants and never accepts an override from anoth
   expect(synthesizeHubReadAdapters(hub, host.connections, { callerProjects: ['9'] })).toEqual(result.readAdapters);
   expect(result.registrations.map(r => r.policy.operation)).toEqual(['one.test.pool.set', 'one.test.pool.verify']);
   const [reg] = result.registrations;
-  expect(reg.policy).toMatchObject({ level: 'confidential', approvers: ['uid:8', 'okta:ops'], minApprovers: 2,
-    callerProjects: ['1', 'team/repo', '9'], action: { kind: 'adapter', units: 2, resourceSlots: { id: 4 } } });
+  expect(reg.policy).toMatchObject({ level: 'confidential', resourceScope: 'one:test:pool', approvers: ['uid:8', 'okta:ops'], minApprovers: 2,
+    callerProjects: ['1', 'team/repo', 'one', '9'], action: { kind: 'adapter', units: 2, resourceSlots: { id: 4 } } });
   expect(() => reg.endpoint.forCandidate!({ id: 5 })).toThrow('INVALID_ADAPTER_INPUT');
   const git = synthesizeHubRegistrations(hub, { ...host, makeGitTarget: () => ({ origin: 'git', endpoint: reg.endpoint }) });
   expect(git.registrations[1].policy).toMatchObject({ operation: 'one.infra.propose_mr',
     action: { kind: 'git', paths: ['src/'], allowedBranchPrefixes: ['topic/'] } });
-  for (const [patch, reason] of [[{ identity: {} }, 'MISSING_RESOURCE_SLOT'], [{ type: 'other' }, 'ADAPTER_BINDING_MISMATCH'],
+  const missing = synthesizeHubReadAdapters(load({ identity: {} }), host.connections)[0];
+  await expect(new ExchangeSession(host, missing.adapter, missing.resourceSlots, {}).read()).rejects.toThrow('MISSING_RESOURCE_SLOT');
+  for (const [patch, reason] of [[{ type: 'other' }, 'ADAPTER_BINDING_MISMATCH'],
     [{ allowedOperations: ['other'] }, 'UNKNOWN_ADAPTER']] as const)
     expect(() => synthesizeHubRegistrations(load(patch), host)).toThrow(reason);
 });
 
 it('permits named secret injection but refuses literal secrets in each hub directory', () => {
   const { repo, commit } = repository();
-  const file = 'adapters/ops/update.json';
-  const adapter = { ...base, id: 'update', effect: 'write', render: { method: 'PATCH', path: '/nodes/{resource.id}',
-    json: {}, secretInjections: { '/token': 'webhookSecret' } } };
-  const sha = commit({ [file]: JSON.stringify(adapter) });
-  expect(loadHubRepository(repo, sha).hubAdapters[0].manifest.render).toMatchObject(adapter.render);
-  const literal = { ...adapter, render: { ...adapter.render, json: { token: 'webhookSecret' } } };
-  expect(() => loadHubRepository(repo, commit({ [file]: JSON.stringify(literal) }))).toThrow('INVALID_HUB_MANIFEST');
-  for (const path of ['projects/one.json', 'policies/one.json', 'plans/one.json', 'audiences/one.json',
+  const file = 'adapters/ops/update.mjs';
+  const adapter = moduleSource({ ...base, id: 'update', effect: 'write' },
+    "export const render = () => [{ method: 'PATCH', path: '/nodes/{resource.id}', json: {}, secretInjections: { '/token': 'webhookSecret' } }]");
+  const sha = commit({ [file]: adapter });
+  expect(loadHubRepository(repo, sha).hubAdapters[0].exports).toContain('render');
+  const literal = adapter.replace('json: {}', "json: { token: 'webhookSecret' }");
+  expect(() => loadHubRepository(repo, commit({ [file]: literal }))).toThrow('INLINE_CREDENTIAL');
+  for (const path of ['projects/one.json', 'policies/one/check.mjs', 'audiences/one.json',
     'skills/one/SKILL.md', 'adapters/ops/x.mjs']) {
     const sample = repository();
     const body = path.startsWith('projects/') ? JSON.stringify({ ...project, metadata: { description: 'Bearer sensitive' } }) :
       path.endsWith('.json') ? JSON.stringify({ id: 'one', description: 'Bearer sensitive',
-      ...(path.startsWith('plans/') && { steps: [{ operation: 'read', candidate: {} }] }),
       ...(path.startsWith('audiences/') && { level: 'internal' }) }) : path.endsWith('.md') ? skill + 'Bearer sensitive' :
       'export const transform = () => ({ value: "Bearer sensitive" })';
     expect(() => loadHubRepository(sample.repo, sample.commit({ [path]: body }))).toThrow('INVALID_HUB_MANIFEST');
   }
+});
+
+it.each(['plans/one.json', 'plans/nested/run.mjs', 'policies/one.yml', 'policies/ops/checks/freeze.yaml',
+  'adapters/ops/read.yaml', 'adapters/ops/nested/write.json', 'adapters/ops/index.js'])
+('rejects prohibited logic file %s', path => {
+  const repo = repository();
+  expect(() => loadHubRepository(repo.repo, repo.commit({ [path]: '{}' }))).toThrow('UNSAFE_HUB_ENTRY');
+});
+
+it('rejects flow control hidden in registry metadata or identity slots', () => {
+  const { repo, commit } = repository();
+  for (const key of ['steps', 'conditions', 'variables', 'rules', 'when', '$directive']) {
+    const revision = commit({ 'projects/one.json': JSON.stringify({ ...project, metadata: { [key]: ['action'] } }) });
+    expect(() => loadHubRepository(repo, revision)).toThrow('DSL_FORBIDDEN');
+  }
+  const nested = { ...resource, identity: { nested: { steps: [] } } };
+  expect(() => loadHubRepository(repo, commit({ 'projects/one.json': JSON.stringify({ ...project,
+    resources: { node: nested } }) }))).toThrow('DSL_FORBIDDEN');
+});
+
+it('requires global approval and invalidates the adapter digest when only a helper changes', () => {
+  const repo = repository();
+  const priorHub = loadHubRepository(repo.repo, repo.commit(files));
+  const nextHub = loadHubRepository(repo.repo, repo.commit({ 'adapters/system/nodes/data.mjs': 'export const read = () => ({})' }));
+  expect(nextHub.hubAdapters[0].digest).not.toBe(priorHub.hubAdapters[0].digest);
+  expect(verifyHubEvolution({ priorHub, nextHub, authorId: '1', approverIds: ['2'], bootstrapOwners: ['3'] }).ok).toBe(false);
 });
 
 it('rejects committed links, raw credentials, unsafe refs, aliases and oversized files', () => {
@@ -180,17 +210,59 @@ it('fetches a file mirror by HEAD and named branch, preserving the full commit o
   const status = inspectGit(mirror, 'status', '', bounds.parse({}), 'main');
   expect(status.source).toBe(change.slice(0, 12));
   expect(String(status.data).split(' ')[0]).toBe(change);
-  for (const value of ['ssh://host/path', 'https://user:key@host/', 'http://external.example/', 'file://host/x'])
+  for (const value of ['ssh://host/path', 'https://user:key@host/', 'http://external.example/', 'file://host/x',
+    remoteUrl + '?secret', remoteUrl + '#fragment']) {
     expect(() => syncRepoMirror(mirror, { remoteUrl: value })).toThrow('INVALID_MIRROR');
+    expect(() => syncRepoRefs(mirror, { remoteUrl: value })).toThrow('INVALID_MIRROR');
+  }
+  expect(() => syncRepoRefs(mirror, { remoteUrl, readToken: 'bad\nvalue' })).toThrow('INVALID_MIRROR');
+  expect(() => syncRepoRefs(mirror, { remoteUrl, authHeader: 'bad\0value' })).toThrow('INVALID_MIRROR');
 });
 
-it('allows exact files and directory prefixes, rejecting lookalikes, hidden paths and traversal', () => {
+it('refreshes branches and tags for offline inspection while keeping the approved main commit detached', () => {
+  const { repo, git, commit, sha: mainSha } = repository();
+  const remoteUrl = pathToFileURL(repo).href;
+  const mirror = join(scratch(), 'mirror');
+  git('checkout', '-qb', 'feat/candidate');
+  const tagged = commit({ 'feature.txt': 'first\n' });
+  git('tag', 'v1.0.0');
+  expect(syncRepoMirror(mirror, { remoteUrl, ref: 'main', includeRefs: true })).toBe(mainSha);
+  expect(resolveRepoRevision(mirror, 'refs/remotes/origin/feat/candidate')).toBe(tagged);
+  expect(resolveRepoRevision(mirror, 'refs/tags/v1.0.0')).toBe(tagged);
+
+  const candidate = commit({ 'feature.txt': 'updated\n' });
+  git('tag', 'v1.1.0');
+  git('checkout', '-q', 'main');
+  const latest = commit({ 'README.md': 'unapproved\n' });
+  const head = git('-C', mirror, 'symbolic-ref', 'HEAD');
+  syncRepoRefs(mirror, { remoteUrl });
+  expect(git('-C', mirror, 'symbolic-ref', 'HEAD')).toBe(head);
+  expect(resolveRepoRevision(mirror, 'refs/heads/main')).toBe(mainSha);
+  expect(resolveRepoRevision(mirror, 'refs/remotes/origin/feat/candidate')).toBe(candidate);
+  expect(resolveRepoRevision(mirror, 'refs/tags/v1.1.0')).toBe(candidate);
+  expect(resolveRepoRevision(mirror, 'refs/tags/v1.0.0')).toBe(tagged);
+
+  const copy = scratch();
+  expect(materializeReadOnlySnapshot(mirror, copy, mainSha, { includeRefs: true })).toBe(mainSha);
+  const snapshot = (...args: string[]) => git('-C', copy, ...args);
+  expect(snapshot('rev-parse', 'HEAD')).toBe(mainSha);
+  expect(snapshot('branch', '--show-current')).toBe('');
+  expect(snapshot('remote', 'get-url', 'origin')).toBe('DISABLED');
+  expect(snapshot('remote', 'get-url', '--push', 'origin')).toBe('DISABLED');
+  expect(readFileSync(join(copy, '.git/config'), 'utf8')).not.toContain(mirror);
+  expect(snapshot('rev-parse', 'origin/main')).toBe(latest);
+  expect(snapshot('diff', 'HEAD..origin/feat/candidate')).toContain('+updated');
+  expect(snapshot('show', tagged + ':feature.txt')).toBe('first');
+  expect(snapshot('rev-parse', 'v1.0.0')).toBe(tagged);
+});
+
+it('allows exact files and directory prefixes including ordinary dotfiles, rejecting lookalikes, .git and traversal', () => {
   const rules = branch.parse({ base: 'main', paths: ['observe/', 'skills/**', 'config.json'] });
   const live = { version: 'a'.repeat(40), state: {}, stop: 'stop', stopVerified: true, contract: 'detent-cas-v1' } as const;
   const run = (file: string) => gitPlan(rules, { base: live.version, files: { [file]: 'contents' } }, live);
-  for (const good of ['observe/test.yml', 'skills/example/SKILL.md', 'config.json']) expect(run(good).units).toBe(1);
-  for (const bad of ['observed/x', 'skills2/x', 'observe//x', 'observe/x/', 'observe/.git/y', 'observe/.env',
-    'observe/../x', 'skills/.gitlab-ci.yml', 'skills/a\\b', '/observe/x', 'config.json/a']) expect(() => run(bad)).toThrow();
+  for (const good of ['observe/test.yml', 'observe/.env', 'skills/example/SKILL.md', 'skills/.gitlab-ci.yml', 'config.json']) expect(run(good).units).toBe(1);
+  for (const bad of ['observed/x', 'skills2/x', 'observe//x', 'observe/x/', 'observe/.git/y',
+    'observe/../x', 'skills/a\\b', '/observe/x', 'config.json/a']) expect(() => run(bad)).toThrow();
   for (const rule of ['../', '/observe', 'skills//', 'observe/../test']) expect(() => branch.parse({ base: 'main', paths: [rule] })).toThrow();
 });
 
@@ -223,9 +295,9 @@ it('reloads optional Hub operations inside the operator grant and refuses redire
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
     try {
       commit({ 'projects/one.yml': JSON.stringify(registration),
-        'adapters/system/set.yml': files['adapters/system/set.yml'].replaceAll('/nodes/', '/users/') });
+        'adapters/system/set.mjs': files['adapters/system/set.mjs'].replace('"binding":"api"', '"binding":"other"') });
       expect(available()).toEqual(['propose', 'one.node.set', 'one.node.verify']);
-      expect(warn).toHaveBeenCalledWith('HUB_REVISION_REJECTED', expect.any(String), 'OPERATION_DENIED');
+      expect(warn).toHaveBeenCalledWith('HUB_REVISION_REJECTED', expect.any(String), 'ADAPTER_BINDING_MISMATCH');
     } finally { warn.mockRestore(); }
   } finally { await host.close(); }
 });
@@ -288,26 +360,16 @@ it('supports nested skill files, 512 KiB limit, labImage, schedules, and pinned-
         runner: { binding: 'tool', type: 'release', identity: { ns: 'prod' }, allowedOperations: ['status', 'apply'] },
       },
     }),
-    'adapters/tool/status.yaml': JSON.stringify({
-      id: 'status', version: 1, binding: 'tool', carrier: 'pinned-cli', effect: 'read', resourceType: 'release',
-      reads: [{ id: 'inspect', carrier: 'pinned-cli', operation: 'status', args: ['status', '{resource.ns}'] }],
-    }),
-    'adapters/tool/apply.yaml': JSON.stringify({
-      id: 'apply', version: 1, binding: 'tool', carrier: 'pinned-cli', effect: 'write', resourceType: 'release',
-      render: { carrier: 'pinned-cli', binding: 'tool', operation: 'apply', args: ['apply', '{resource.ns}'] },
-    }),
+    'adapters/tool/status.mjs': moduleSource({
+      id: 'status', version: 1, binding: 'tool', carrier: 'pinned-cli', effect: 'read', resourceType: 'release' },
+      "export const reads = () => [{ id: 'inspect', carrier: 'pinned-cli', operation: 'status', args: ['status', '{resource.ns}'] }]"),
+    'adapters/tool/apply.mjs': moduleSource({
+      id: 'apply', version: 1, binding: 'tool', carrier: 'pinned-cli', effect: 'write', resourceType: 'release' },
+      "export const render = () => [{ carrier: 'pinned-cli', binding: 'tool', operation: 'apply', args: ['apply', '{resource.ns}'] }]"),
     'skills/ops/SKILL.md': '---\nname: ops\ndescription: Ops skill\n---\nUse references.',
     'skills/ops/scripts/sub/check.sh': 'echo ok',
     'skills/ops/references/runbook.md': largeDoc,
     'skills/ops/templates/values.yaml': 'replicas: 2\n',
-    'plans/rollout.yaml': JSON.stringify({
-      id: 'rollout',
-      description: 'Rollout plan',
-      params: { version: 'identifier' },
-      businessKey: 'rollout-{version}',
-      level: 'internal',
-      steps: [{ operation: 'cliapp.runner.apply', candidate: { version: '{version}' } }],
-    }),
     'audiences/ops-team.yaml': JSON.stringify({
       id: 'ops-team', level: 'confidential', maxClassification: 'internal',
       includes: ['public'], allowedProjects: ['cliapp'], allowsPersistentExternalHistory: false,
@@ -318,7 +380,6 @@ it('supports nested skill files, 512 KiB limit, labImage, schedules, and pinned-
   expect(hub.hubProjects[0].schedules?.[0]).toMatchObject({ id: 'nightly-check', cron: '0 2 * * *', timezone: 'Asia/Shanghai' });
   expect(hub.hubSkills[0].scripts).toEqual({ 'sub/check.sh': 'echo ok' });
   expect(hub.hubSkills[0].files).toEqual({ 'references/runbook.md': largeDoc, 'templates/values.yaml': 'replicas: 2\n' });
-  expect(hub.sources.plans).toHaveLength(1);
   expect(hub.sources.audiences).toHaveLength(1);
 
   const cliConn = resolveConnection({
@@ -363,5 +424,45 @@ it('supports nested skill files, 512 KiB limit, labImage, schedules, and pinned-
     binding: 'tool', carrier: 'http', origin: 'https://api.example',
     operations: [{ id: 'status', resourceType: 'release', effect: 'read', method: 'GET', pathTemplate: '/status' }],
   }, {});
-  expect(() => synthesizeHubReadAdapters(hub, new Map([['tool', wrongConn]]))).toThrow('OPERATION_DENIED');
+  expect(() => synthesizeHubReadAdapters(hub, new Map([['tool', wrongConn]]))).toThrow('ADAPTER_BINDING_MISMATCH');
+});
+
+it('limits project skill approval to unchanged ownership in a prior project', () => {
+  const { repo, commit } = repository();
+  const settings = { labResources: { cpus: 6.5, memoryMb: 16384, pidsLimit: 1024 }, maxWatchTimeoutSeconds: 86400 };
+  const prior = loadHubRepository(repo, commit({
+    'rootOwners.yml': '[root]',
+    'projects/one.yml': JSON.stringify({ ...project, ...settings }),
+    'projects/two.yml': JSON.stringify({ id: 'two', owners: { project: ['bob'] } }),
+  }));
+  expect(prior.hubProjects[0]).toMatchObject(settings);
+  const scoped = skill.replace('name: one', 'name: one\nproject: one');
+  const load = (body: string) => loadHubRepository(repo, commit({ 'skills/one/SKILL.md': body }));
+  const added = load(scoped);
+  expect(added.hubSkills).toEqual([{ name: 'one', markdown: scoped, project: 'one' }]);
+  const modified = load(scoped + 'Verify again.');
+  const approve = (priorHub: typeof prior, nextHub: typeof prior, approverIds = ['7']) =>
+    verifyHubEvolution({ priorHub, nextHub, bootstrapOwners: ['boot'], authorId: 'someone', approverIds }).ok;
+  expect(approve(prior, added)).toBe(true);
+  expect(approve(added, modified)).toBe(true);
+  expect(approve(modified, prior)).toBe(true);
+  expect(approve(added, modified, ['bob'])).toBe(false);
+  expect(approve(added, modified, ['boot'])).toBe(true);
+  const global = load(skill);
+  const moved = load(scoped.replace('project: one', 'project: two'));
+  const unknown = load(scoped.replace('project: one', 'project: missing'));
+  for (const next of [global, moved, unknown]) {
+    expect(approve(added, next, ['7', 'bob'])).toBe(false);
+    expect(approve(added, next, ['root'])).toBe(true);
+  }
+  expect(approve(prior, global)).toBe(false);
+  expect(approve(prior, unknown)).toBe(false);
+  expect(approve(global, added)).toBe(false);
+  expect(approve(added, { ...modified, rootOwners: ['other'] })).toBe(false);
+  expect(approve(added, { ...modified, rootOwners: ['other'] }, ['7', 'root'])).toBe(true);
+  for (const change of [{ maxWatchTimeoutSeconds: 59 }, { maxWatchTimeoutSeconds: 86401 },
+    ...[{ cpus: 33 }, { memoryMb: 255 }, { pidsLimit: 8193 }].map(v => ({ labResources: { ...settings.labResources, ...v } }))]) {
+    const sha = commit({ 'projects/one.yml': JSON.stringify({ ...project, ...settings, ...change }) });
+    expect(() => loadHubRepository(repo, sha)).toThrow('INVALID_HUB_MANIFEST');
+  }
 });

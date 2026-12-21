@@ -53,7 +53,9 @@ Session Projection 从原生事件折叠出**目标、事实、假设、验收**
 | 经验 | 适用范围、依据、最近核实时间、明确的“不适用”反例 | 前提变化先停用，反证成立就更正或废弃 |
 | 手艺 | 临时 PTC 或脚本，经复用后提炼成带测试、反例和边界的 Skill | 契约漂移就撤下，复测后再推荐 |
 
-**经历**。未设置 `DETENT_MEMORY_DIR` 时，工位关闭即清理。启用后，通道、权限域、项目、发言人、受众和内部属性共同决定 SHA-256 分区。宿主检查目录属主、`0700` 和符号链接。只把本分区的 `history/` 交给 Lab 读写，另给一个只读空目录 `origin/` 作为原生 Session 的稳定起点。新会话登记后切到全新工作区。历史能跨讨论检索，不能把旧工作区、临时文件、插件或 Profile 带回来。分区内的历史内容按不可信数据处理。
+**经历**。个人跨主题历史按通道、权限域、项目、发言人、受众和内部属性分区。宿主检查目录属主、`0700` 和符号链接。只把本分区的 `history/` 交给 Lab 读写，另给一个只读空目录 `origin/` 作为原生 Session 的稳定起点。新会话登记后切到全新工作区。分区内的历史内容按不可信数据处理。
+
+GitLab 和 IM 的共享会话按[七个维度](CORE.md#信息也会改变世界)分区，位于记忆根目录的 `threads/<sha256>/`。每个 Lab 使用独立副本。持有写租约时才保存原生 JSONL 会话，清除本轮观测与推理令牌。换人恢复时不复制工位存储、学习目录或查询缓存，也不挂载个人历史。
 
 **经验**。`experience_record` 要求症状、范围、区分性检查和至少一条反例。插件从本轮成功的观测或本地实验取得会话、调用标识、来源和 UTC 时间，按修订号写入 `history/learning/`。用 `experience_revise` 指定当前修订号和新证据，追加反例、停用或废弃。冲突时拒绝覆盖，修正时保留原核实时间。动态提示通过 `ExperienceStore.search()` 按当前查询先过权限再按相关性检索注入（并可挂载只读团队共享目录 `DETENT_SHARED_EXPERIENCE_DIR`）。满七天提示重验，前提变化立即重新取证。历史判断不能替代本次证据。
 
@@ -61,8 +63,16 @@ Session Projection 从原生事件折叠出**目标、事实、假设、验收**
 
 **Maturity ⟂ Authority**。恢复会话或定时唤醒时，`goal` 回到 `disarmed`。DSH 内置 `schedule` 按主题和讨论串存放，依赖对应工位运行；需要跨重启常驻调度时，在受保护 `hub` 项目的 `schedules` 字段声明（由 [channels/scheduler.ts](../channels/scheduler.ts) 基于 `cron-parser` 与 `ScheduleFireStore` 去重触发）。恢复时清空现场地图，通过观测网关重验资格，新观测成功后才能再次 `prepare`。提醒不会恢复一次性 Grant，批准和执行一直留在可信端。
 
+## 在 Lab 中编排和提交候选
+
+团队做法保存在 `skills/`。DSH 用 `workflow-ptc` 编排实验，用 `run_observe_code` 取得当前可见证据。hub 的 YAML 和 JSON 只登记根负责人、项目和受众，协议与门禁由 `adapters/` 和 `policies/` 下的 `.mjs` 纯函数提供。每次只申请一项操作，取得独立回读后再继续。
+
+`prepare_workspace` 选择 `fromWorkspace` 时，提供完整的 40 或 64 位十六进制 `base` 可收集 `base..HEAD` 中已提交的修改和删除，再叠加工作区修改。未指定基线时按当前 HEAD 收集未提交内容。候选文件仍须通过路径、符号链接和敏感内容检查。每个定时触发时隙使用独立 Case，续跑仍须重新验权。
+
 ## 0.3.0-rc.4 接线
 
-`dsh-base` 与 `dsh-sdk-app` 负责原生工具。补丁将 `session-query-sqlite` 从 `never` 改为 `first-search`。`sessions/` 与 `session-query.sqlite` 默认在临时 `DSH_HOME`，开启持久化后同在分区的 `history/`。模型通过 `session_search`、`session_event_search` 查找，通过 `session_trace`、`session_event_trace`、`session_event_read` 回到原始证据。服务方法名仍是 `traceSession` 和 `readEvent`。MCP 工具在模型侧带 `mcp__observe__` 前缀。
+`dsh-base` 与 `dsh-sdk-app` 负责原生工具。补丁将 `session-query-sqlite` 从 `never` 改为 `first-search`。模型通过 `session_search`、`session_event_search` 查找，通过 `session_trace`、`session_event_trace`、`session_event_read` 回到原始证据。服务方法名仍是 `traceSession` 和 `readEvent`。MCP 工具在模型侧带 `mcp__observe__` 前缀。
+
+`run_observe_code` 使用原生 TypeScript PTC 运行时，可并行读取、翻页和汇总。它只绑定当前 Agent 可见的 `observe_*`、`list_watches`、`delivery_status` 和 `receipt_status`。文件、Shell、工作流、子代理、技能和直接 MCP 调用继续使用原生入口。恢复后须先取得新样本，才可调用 `prepare` 或 `prepare_workspace`。
 
 系统前缀只放人格和核实原则。每轮情境、现场事实和投影笔记均走动态 context。收尾钩子最多提出两次不同的缺口。Shell 命令与退出状态只能证明发生过一次实验，真正的修复仍由独立重放核对。

@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { join } from 'node:path';
-import { digest, exclusive, Seals } from '../seal.ts';
+import { digest, exclusive, Seals, type SealBackend } from '../seal.ts';
 import { condition, crossed } from './deploy.ts';
 import { equal } from '../server.ts';
 
@@ -16,8 +16,6 @@ const dispatch = z.strictObject({
   target: name, operation: name, resourceScope: name, expectedVersion: name, baselineDigest: sha,
   effectId: sha, fencingEpoch: z.int().positive(), protectionEpoch: z.int().nonnegative(),
   expiresAt: z.iso.datetime(), payload: z.unknown(), units: z.int().positive(),
-  lateBound: z.strictObject({ templateEffectId: sha, templatePayloadDigest: sha, templateVersion: name,
-    priorOutputDigests: z.record(z.string(), sha) }).optional(),
   condition: condition.optional(), authorizedAt: z.int().positive(),
 });
 export type Dispatch = Readonly<z.infer<typeof dispatch>>;
@@ -135,7 +133,9 @@ export interface LocalOptions {
   policy: import('./registry.ts').Policy;
   stateDir: string;
   signingKey: string;
+  sealBackend?: SealBackend;
   artifactStore?: import('../artifact-store.ts').ArtifactStore;
+  artifactDomain?: string;
   stop?: Pick<import('../../effects/src/kill-switch.ts').ShrinkOnlyKillSwitch, 'assertNotHeld'>;
   fetch?: typeof fetch;
 }
@@ -149,13 +149,24 @@ export function sealedTarget<RecordData extends object>(options: LocalOptions, h
   } | undefined>;
   reconcile(id: string, attempt: RecordData & { requestDigest: string }, seals: Seals): Promise<Evidence | undefined>;
 }): Target {
-  const { policy: p, stateDir, signingKey, stop, artifactStore } = options;
+  const { policy: p, stateDir, signingKey, stop, sealBackend, artifactStore, artifactDomain } = options;
   const { resourceScope, target, operation } = p;
-  const seals = new Seals(stateDir, signingKey, { artifactStore });
+  const seals = new Seals(sealBackend ? undefined : stateDir, signingKey, {
+    backend: sealBackend,
+    artifactStore,
+    artifactDomain,
+  });
   const scope = digest(resourceScope);
   const held = async () => {
     try { return await stop?.assertNotHeld(resourceScope) ?? 0; }
     catch { return 1; }
+  };
+  const withScopeLock = async (run: () => Promise<void>) => {
+    if (sealBackend) {
+      if (sealBackend.withLock) return await sealBackend.withLock(scope + '.lock', run);
+      return await run();
+    }
+    return await exclusive(join(stateDir, scope + '.lock'), seals, run);
   };
   return {
     async read() {
@@ -166,38 +177,37 @@ export function sealedTarget<RecordData extends object>(options: LocalOptions, h
       const r = dispatch.parse(structuredClone(request));
       const { effectId, fencingEpoch } = r;
       const requestDigest = digest(r);
-      await exclusive(join(stateDir, scope + '.lock'), seals, async () => {
-        const fence = seals.has(scope + '.fence') ? z.int().positive().parse(seals.get(scope + '.fence')) : 0;
+      await withScopeLock(async () => {
+        const fence = await seals.hasAsync(scope + '.fence')
+          ? z.int().positive().parse(await seals.getAsync(scope + '.fence')) : 0;
         for (const name of [effectId + '.attempt', effectId + '.negative']) {
-          if (!seals.has(name)) continue;
-          if (seals.get<{ requestDigest: string }>(name).requestDigest === requestDigest) return;
-          if (fencingEpoch <= fence || seals.has(effectId + '.done')) throw Error('EFFECT_CONFLICT');
+          if (!await seals.hasAsync(name)) continue;
+          if ((await seals.getAsync<{ requestDigest: string }>(name)).requestDigest === requestDigest) return;
+          if (fencingEpoch <= fence || await seals.hasAsync(effectId + '.done')) throw Error('EFFECT_CONFLICT');
           const prior = name.endsWith('.negative')
-            ? evidence.parse(seals.get(name))
-            : await hooks.reconcile(effectId, seals.get(name), seals);
+            ? evidence.parse(await seals.getAsync(name))
+            : await hooks.reconcile(effectId, await seals.getAsync(name), seals);
           if (!prior || prior.applied !== 0 || (prior.result !== 'rejected' && prior.result !== 'stale'))
             throw Error('EFFECT_CONFLICT');
-          const priorRecord = seals.has(effectId + '.attempt')
-            ? seals.get<{ items?: unknown[] }>(effectId + '.attempt')
+          const priorRecord = await seals.hasAsync(effectId + '.attempt')
+            ? await seals.getAsync<{ items?: unknown[] }>(effectId + '.attempt')
             : undefined;
-          for (const item of priorRecord?.items ?? []) seals.retire(digest([effectId, item]) + '.task');
-          seals.retire(effectId + '.task');
-          seals.retire(effectId + '.attempt');
-          seals.retire(effectId + '.negative');
+          for (const item of priorRecord?.items ?? []) await seals.retireAsync(digest([effectId, item]) + '.task');
+          await seals.retireAsync(effectId + '.task');
+          await seals.retireAsync(effectId + '.attempt');
+          await seals.retireAsync(effectId + '.negative');
         }
-        const stale = () => seals.put(effectId + '.negative', { effectId, requestDigest, applied: 0, result: 'stale' });
+        const stale = () => seals.putAsync(effectId + '.negative', { effectId, requestDigest, applied: 0, result: 'stale' });
         if (r.resourceScope !== resourceScope || r.target !== target || r.operation !== operation || r.condition ||
-            (r.lateBound ? effectId !== r.lateBound.templateEffectId ||
-              effectId !== digest([resourceScope, target, operation, r.lateBound.templateVersion, r.lateBound.templatePayloadDigest])
-              : effectId !== digest([resourceScope, target, operation, r.expectedVersion, digest(r.payload)])) ||
-            fencingEpoch <= fence || await held()) return stale();
+            effectId !== digest([resourceScope, target, operation, r.expectedVersion, digest(r.payload)]) ||
+            fencingEpoch <= fence || await held()) { await stale(); return; }
         const live = await hooks.read();
-        if (!permits(r, live, fence, await held())) return stale();
+        if (!permits(r, live, fence, await held())) { await stale(); return; }
         const prepared = await hooks.prepare(r, live);
         if (!prepared || r.units !== prepared.plan.units || digest(r.payload) !== digest(prepared.plan.payload) ||
-            !permits(r, live, fence, await held())) return stale();
-        seals.advance(scope, fencingEpoch);
-        seals.put(effectId + '.attempt', { ...prepared.record, requestDigest });
+            !permits(r, live, fence, await held())) { await stale(); return; }
+        await seals.advanceAsync(scope, fencingEpoch);
+        await seals.putAsync(effectId + '.attempt', { ...prepared.record, requestDigest });
         await prepared.execute(async () => {
           if (await held() || Date.parse(r.expiresAt) <= Date.now()) throw Error('PROTECTION_HELD');
         }, seals);
@@ -205,9 +215,9 @@ export function sealedTarget<RecordData extends object>(options: LocalOptions, h
     },
     async lookup(id) {
       evidence.shape.effectId.parse(id);
-      for (const suffix of ['.negative', '.done']) if (seals.has(id + suffix)) return evidence.parse(seals.get(id + suffix));
-      if (!seals.has(id + '.attempt')) return;
-      return hooks.reconcile(id, seals.get(id + '.attempt'), seals);
+      for (const suffix of ['.negative', '.done']) if (await seals.hasAsync(id + suffix)) return evidence.parse(await seals.getAsync(id + suffix));
+      if (!await seals.hasAsync(id + '.attempt')) return;
+      return hooks.reconcile(id, await seals.getAsync(id + '.attempt'), seals);
     },
     // A native write receipt alone cannot prove recovery of the service.
     async healthy() { return false; },

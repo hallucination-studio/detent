@@ -7,20 +7,79 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Session } from '@deepseek-ai/dsh-session';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { z } from 'zod';
+import { evidenceCommands } from './completion.ts';
 
-const line = z.string().trim().min(1).max(240).refine(v => !/[\p{Cc}\p{Cf}]/u.test(v));
+const AUDIENCE_RANK = { public: 0, internal: 1, confidential: 2, restricted: 3 } as const;
+const audienceLevel = z.enum(['public', 'internal', 'confidential', 'restricted']);
+const shortLine = z.string().trim().min(1).max(240).refine(v => !/[\p{Cc}\p{Cf}]/u.test(v));
+const singleLine = z.string().trim().min(1).max(2000).refine(v => !/[\p{Cc}\p{Cf}]/u.test(v));
+const textLine = z.string().transform(v => v.replace(/\r\n/g, '\n').trim()).pipe(
+  z.string().min(1).max(2000).refine(v => !/[\p{Cc}\p{Cf}]/u.test(v.replaceAll('\n', ''))),
+);
 const key = z.string().regex(/^[a-z][a-z0-9-]{0,47}$/);
 const instant = z.iso.datetime({ precision: 3 });
-const basis = z.strictObject({ session: line, source: line, callId: line, at: instant });
+const basis = z.strictObject({ session: shortLine, source: shortLine, callId: shortLine, at: instant });
 const note = z.strictObject({
-  id: key, title: line, pattern: line, scope: line, basis, verifiedAt: instant,
-  discriminatingChecks: z.array(line).min(1).max(4), counterexamples: z.array(line).min(1).max(12),
-  status: z.enum(['active', 'suspended', 'deprecated']), reason: line.optional(), revision: z.int().positive(),
+  id: key, title: singleLine, pattern: textLine, scope: singleLine, basis, verifiedAt: instant,
+  discriminatingChecks: z.array(textLine).min(1).max(4), counterexamples: z.array(textLine).min(1).max(12),
+  status: z.enum(['active', 'suspended', 'deprecated']), reason: textLine.optional(), revision: z.int().positive(),
   updatedAt: instant, challenge: basis.optional(),
+  permissionDomain: shortLine.optional(),
+  projectId: shortLine.optional(),
+  audience: audienceLevel.optional(),
 }).refine(n => n.verifiedAt === n.basis.at && n.verifiedAt <= n.updatedAt &&
   (n.revision === 1 ? n.status === 'active' : !!n.reason && !!n.challenge));
 type Note = z.infer<typeof note>;
 type Basis = z.infer<typeof basis>;
+
+/**
+ * Parse `DETENT_EXPERIENCE_ALLOWED_SCOPES` (comma-separated string or JSON string array).
+ * Returns `undefined` when unset; returns an empty Set when explicitly blank/empty (fail-closed).
+ */
+export function parseAllowedScopes(raw: string | undefined): Set<string> | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return new Set();
+  if (trimmed.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (!Array.isArray(parsed)) return new Set();
+      return new Set(parsed.filter((item): item is string => typeof item === 'string').map(s => s.trim()).filter(Boolean));
+    } catch {
+      return new Set();
+    }
+  }
+  return new Set(trimmed.split(',').map(s => s.trim()).filter(Boolean));
+}
+
+export function matchesAllowedScope(scope: string, allowed: ReadonlySet<string>): boolean {
+  if (allowed.size === 0) return false;
+  if (allowed.has('*') || allowed.has(scope)) return true;
+  for (const rule of allowed) {
+    if ((rule.endsWith(':*') || rule.endsWith('/*')) && scope.startsWith(rule.slice(0, -1))) return true;
+  }
+  return false;
+}
+
+function loadContextFilter(): {
+  audience?: z.infer<typeof audienceLevel>;
+  permissionDomain?: string;
+  projectId?: string;
+} {
+  const ctxPath = process.env.DETENT_CONTEXT_FILE?.trim();
+  if (!ctxPath || !existsSync(ctxPath)) return {};
+  try {
+    const raw = JSON.parse(readFileSync(ctxPath, 'utf8')) as Record<string, unknown>;
+    const aud = audienceLevel.safeParse(raw.audience);
+    return {
+      ...(aud.success ? { audience: aud.data } : {}),
+      ...(typeof raw.permissionDomain === 'string' && raw.permissionDomain.trim() ? { permissionDomain: raw.permissionDomain.trim() } : {}),
+      ...(typeof raw.projectId === 'string' && raw.projectId.trim() ? { projectId: raw.projectId.trim() } : {}),
+    };
+  } catch {
+    return {};
+  }
+}
 
 // A revision is published once. Concurrent corrections to the same version
 // collide instead of silently overwriting each other or reactivating a note.
@@ -49,7 +108,7 @@ export class Experiences {
     const fd = openSync(join(this.dir, id + '.' + revision + '.json'), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
       const stat = fstatSync(fd);
-      if (!stat.isFile() || stat.size > 32768) throw Error('BAD_NOTE');
+      if (!stat.isFile() || stat.size > 131072) throw Error('BAD_NOTE');
       if (!this.readOnly && (stat.uid !== process.getuid?.() || stat.mode & 0o077)) throw Error('BAD_NOTE');
       const n = note.parse(JSON.parse(readFileSync(fd, 'utf8')));
       if (n.id !== id || n.revision !== revision) throw Error('BAD_NOTE');
@@ -83,9 +142,18 @@ export class Experiences {
   context(
     now = Date.now(),
     query = '',
-    opts: { sharedStore?: Experiences; allowScope?: (note: Note) => boolean; fallbackRecent?: boolean; limit?: number } = {},
+    opts: {
+      sharedStore?: Experiences;
+      allowScope?: (note: Note) => boolean;
+      sharedAllowScope?: (note: Note) => boolean;
+      fallbackRecent?: boolean;
+      limit?: number;
+    } = {},
   ) {
     const allowScope = opts.allowScope ?? (() => true);
+    const sharedAllow = opts.sharedAllowScope
+      ? (n: Note) => allowScope(n) && opts.sharedAllowScope!(n)
+      : allowScope;
     const limit = Math.max(1, Math.min(8, opts.limit ?? 4));
     const selected: { note: Note; origin?: 'personal' | 'team' }[] = [];
     const seenIds = new Set<string>();
@@ -98,12 +166,12 @@ export class Experiences {
     };
     include(this.search(query, allowScope, { limit, now }), 'personal');
     if (opts.sharedStore && selected.length < limit) {
-      include(opts.sharedStore.search(query, allowScope, { limit, now }), 'team');
+      include(opts.sharedStore.search(query, sharedAllow, { limit, now }), 'team');
     }
     if (opts.fallbackRecent !== false && query.trim().length > 0 && selected.length < limit) {
       include(this.search('', allowScope, { limit, now }), 'personal');
       if (opts.sharedStore && selected.length < limit) {
-        include(opts.sharedStore.search('', allowScope, { limit, now }), 'team');
+        include(opts.sharedStore.search('', sharedAllow, { limit, now }), 'team');
       }
     }
     const hints: string[] = [];
@@ -155,11 +223,20 @@ export const inject = ['systemPrompt', 'tools', 'agents'];
 export function apply(ctx: Context) {
   const notes = new Experiences(join(process.env.DETENT_HISTORY_DIR || process.env.DSH_HOME!, 'learning'));
   const sharedDir = process.env.DETENT_SHARED_EXPERIENCE_DIR?.trim();
+  const allowedScopes = parseAllowedScopes(process.env.DETENT_EXPERIENCE_ALLOWED_SCOPES);
+  const ctxFilter = loadContextFilter();
   let sharedStore: Experiences | undefined;
   if (sharedDir && existsSync(sharedDir)) {
     try { sharedStore = new Experiences(sharedDir, { readOnly: true }); }
     catch { sharedStore = undefined; }
   }
+  const sharedAllowScope = (n: Note): boolean => {
+    if (n.audience && ctxFilter.audience && AUDIENCE_RANK[n.audience] > AUDIENCE_RANK[ctxFilter.audience]) return false;
+    if (n.permissionDomain && ctxFilter.permissionDomain && n.permissionDomain !== ctxFilter.permissionDomain) return false;
+    if (n.projectId && ctxFilter.projectId && n.projectId !== ctxFilter.projectId) return false;
+    if (allowedScopes !== undefined) return matchesAllowedScope(n.scope, allowedScopes);
+    return true;
+  };
   const queries = new WeakMap<Session, string>();
   const observed = new WeakMap<Agent, Basis>();
   const turns = new WeakMap<Agent, number>();
@@ -186,7 +263,8 @@ export function apply(ctx: Context) {
         if (fact.status !== 'ok' || fact.truncated) return;
         source = fact.connector + '/' + fact.source;
       } catch { return; }
-    } else if (source !== 'bash' || (result.value as { exitCode?: number })?.exitCode !== 0) return;
+    } else if (source !== 'bash' || (result.value as { exitCode?: number })?.exitCode !== 0 ||
+        !evidenceCommands((exec.arguments as { command?: unknown })?.command).length) return;
     observed.set(exec.agent, { session: exec.agent.session.id, source, callId: exec.callId, at: new Date().toISOString() });
   });
   function save(agent: Agent | undefined, action: (evidence: Basis) => Note) {
@@ -203,7 +281,7 @@ export function apply(ctx: Context) {
     render: (_args: unknown, value: string) => [{ type: 'text' as const, text: value }] };
   ctx.tools.register(defineTool({
     name: 'experience_record', host: 'independent', output,
-    description: '记录本轮实测经验。id 用小写字母开头的短横线名称；所有字符串须为不含换行的单行（≤240 字），discriminatingChecks 限 1-4 条，counterexamples 限 1-12 条。',
+    description: '记录本轮实测经验。id 用小写字母开头的短横线名称；字段上限 2000 字（id/basis 为单行 ≤240 字，title/scope 为单行，pattern/reason/检查项/反例支持换行），discriminatingChecks 限 1-4 条，counterexamples 限 1-12 条。',
     parameters: { id: required, title: required, pattern: required, scope: required,
       discriminatingChecks: list, counterexamples: list },
     async execute(args, exec) { return save(exec.agent, evidence => notes.record(args, evidence)); },
@@ -222,6 +300,6 @@ export function apply(ctx: Context) {
     order: 25,
     required: true,
     interpolate: false,
-    text: ({ session }) => notes.context(Date.now(), session ? queries.get(session) ?? '' : '', { sharedStore }),
+    text: ({ session }) => notes.context(Date.now(), session ? queries.get(session) ?? '' : '', { sharedStore, sharedAllowScope }),
   });
 }

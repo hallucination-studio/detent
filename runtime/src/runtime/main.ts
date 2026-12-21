@@ -19,6 +19,7 @@ import {
   assertZeroExternalSecrets,
   buildColleagueRuntimeProfile,
   buildZone2RuntimeEnv,
+  createSafeApprovalRequestHandler,
   type ColleagueRuntimeProfileSpec,
 } from './colleague.js';
 
@@ -109,7 +110,12 @@ function isPartitionKey(value: unknown): value is SessionPartitionKey {
 function defaultCreateHarness(
   spec: ColleagueRuntimeProfileSpec,
   launch: { sessionHome: string; plugins: string; env: NodeJS.ProcessEnv },
-  opts: { container?: boolean; dshBin?: string; extraPatches?: string[] },
+  opts: {
+    container?: boolean;
+    dshBin?: string;
+    extraPatches?: string[];
+    eligible?: () => boolean | Promise<boolean>;
+  },
 ): RuntimeHarnessLike {
   installProfile(launch.sessionHome, launch.plugins, opts.container ?? false);
   const patchPath = join(launch.sessionHome, 'runtime-isolation.patch.yml');
@@ -136,6 +142,7 @@ function defaultCreateHarness(
     onUserQuestion: async () => ({ cancelled: true }),
   });
   harness.client.start();
+  harness.client.onRequest(createSafeApprovalRequestHandler(opts.eligible ?? (() => false)));
   return harness;
 }
 
@@ -173,10 +180,16 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
   let harness: RuntimeHarnessLike | undefined;
   let started = false;
   let closing = false;
+  let activeTurnCheck: (() => Promise<boolean>) | undefined;
   let resolveClosed!: () => void;
   const closed = new Promise<void>(resolveDone => {
     resolveClosed = resolveDone;
   });
+
+  const isApprovalEligible = async (): Promise<boolean> => {
+    if (closing || !activeTurnCheck) return false;
+    return activeTurnCheck();
+  };
 
   const ensureHarness = async (): Promise<RuntimeHarnessLike> => {
     if (!harness) {
@@ -186,6 +199,7 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
           container: options.container,
           dshBin: options.dshBin,
           extraPatches: options.extraPatches,
+          eligible: isApprovalEligible,
         });
     }
     if (!started) {
@@ -272,7 +286,13 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
             releaseSessionLease: (sk, owner, epoch) => sessionStore.releaseLease(sk, owner, epoch),
             hasMessage: async (sid, mid) => seenMessages.get(sid)?.has(mid) ?? false,
             admitMessage: async (sid, mid, payload) => {
-              runResult = await rt.run(payload, { sessionId: sid });
+              const turnEpoch = activeEpoch;
+              activeTurnCheck = () => sessionStore.verifyLease(sessionKey, writerOwner, turnEpoch);
+              try {
+                runResult = await rt.run(payload, { sessionId: sid });
+              } finally {
+                activeTurnCheck = undefined;
+              }
               const seen = seenMessages.get(sid) ?? new Set<string>();
               seen.add(mid);
               seenMessages.set(sid, seen);

@@ -6,19 +6,20 @@ import type { Executor } from './execution.ts';
 import { digest } from './seal.ts';
 
 // Close over a verified room. Neither the token nor the candidate can select an authority or an owner.
-export function proposals(executor: Executor, room: Partition, reference: (id: string) => void): ProposalTools;
-export function proposals(executor: ExecutorService, room: Partition, reference: (id: string) => void): ProposalTools | Promise<ProposalTools>;
-export function proposals(executor: ExecutorService, room: Partition, reference: (id: string) => void) {
+export function proposals(executor: Executor, room: Partition, reference: (id: string) => void | Promise<void>): ProposalTools;
+export function proposals(executor: ExecutorService, room: Partition, reference: (id: string) => void | Promise<void>): ProposalTools | Promise<ProposalTools>;
+export function proposals(executor: ExecutorService, room: Partition, reference: (id: string) => void | Promise<void>) {
   const allowed = executor.available(room);
   return Array.isArray(allowed) ? tools(executor, room, reference, allowed)
     : allowed.then(regs => tools(executor, room, reference, regs));
 }
 
-function tools(executor: ExecutorService, room: Partition, reference: (id: string) => void,
+function tools(executor: ExecutorService, room: Partition, reference: (id: string) => void | Promise<void>,
   allowed: Awaited<ReturnType<ExecutorService['available']>>) {
   return {
     operations: allowed.map(({ policy: { operation, target, action } }) => ({ operation, target, kind: action.kind,
-      input: action.kind === 'git' ? { base: action.base, paths: action.paths, fields: ['base', 'files', 'deleteFiles', 'branchName', 'title', 'summary'],
+      input: action.kind === 'git' ? { base: action.base, baseFieldFormat: '40- or 64-hex commit SHA on branch ' + action.base,
+        paths: action.paths, fields: ['base', 'files', 'deleteFiles', 'branchName', 'title', 'summary'],
         allowedBranchPrefixes: action.allowedBranchPrefixes }
         : action.kind === 'adapter' ? { binding: action.binding, carrier: action.carrier, effect: action.effect,
           resourceType: action.resourceType, fields: action.inputSchema }
@@ -33,7 +34,7 @@ function tools(executor: ExecutorService, room: Partition, reference: (id: strin
     },
     async prepare(operation: string, candidate: unknown) {
       const { id, impact, expiresAt, level } = await executor.prepare(room, operation, candidate);
-      reference(id);
+      await reference(id);
       if (level && !visible(level, room.audience)) return observation('observe', 'prepare', 'ok', '受限进展由可信通道单独处理');
       return observation('observe', 'prepare', 'ok', '仅生成候选，未取得执行权', { data: { id, impact, expiresAt } });
     },
@@ -42,7 +43,7 @@ function tools(executor: ExecutorService, room: Partition, reference: (id: strin
       if (digest(room) !== digest(c.owner) || c.level && !visible(c.level, room.audience)) throw Error('NOT_VISIBLE');
       const { execution, delivery, receipt } = await executor.status(id);
       const awaiting = execution === 'waiting' && !await executor.voted(id);
-      reference(id);
+      await reference(id);
       const summary = awaiting ? '候选已就绪并将在本轮结束时由通道发布审批卡，等待授权人回复同意；请直接结束本轮，无需轮询 receipt_status' :
         '只读查证，不会触发执行';
       return observation('observe', 'status', 'ok', summary, {

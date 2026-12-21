@@ -1,24 +1,25 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
-import { chmodSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 'node:fs';
-import { createServer as createHttpsServer } from 'node:https';
+import { chmodSync, existsSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
+import { duplexPair } from 'node:stream';
+import { connect as connectTls, type ConnectionOptions } from 'node:tls';
+import { globalAgent, createServer as createHttpsServer } from 'node:https';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
-import type { Attempt, Receipt } from '../../clearinghouse/src/index.ts';
+import { adapterModule, readModule, renderModule } from './adapter-fixture.ts';
 import {
-  AdapterObserver, ArtifactStore, EphemeralSecretStore, Executor, Seals, adapterManifest, admitCliRequest,
+  AdapterObserver, ArtifactStore, EphemeralSecretStore, Executor, Seals, adapterMeta, admitCliRequest,
   admitHttpRequest, admitSshRequest, applyAuthRecipe, authRecipe, authorityFromVerifier,
   buildPinnedGitArchiveFromRepo, buildPinnedGitArchiveFromZip, buildZipArchive,
-  containsValueBindings, createAdapterTarget, evaluateExpr, executeHttpExchange,
-  expandPathTemplate, extractZipArchive, finalizeArchive, getJsonPointer, parseAdapterManifest,
-  parseSafeJson, renderCommandTemplate, resolveConnection, resolveValueBindings, runAdapterHook,
-  runIsolatedModule, validateFieldMap,
-  type AdapterTargetOptions, type Dispatch, type HttpAdmission, type OperationAdapterManifest, type Policy,
-  type Registration, type Target,
+  createAdapterTarget, executeHttpExchange, expandPathTemplate, extractFields, extractZipArchive, finalizeArchive,
+  getJsonPointer, loadAdapterModuleMeta, parseSafeJson, renderCommandTemplate, resolveConnection, runAdapterHook,
+  cliStepSpec, fieldSpec, runIsolatedModule, secretExtractSpec, sshStepSpec, validateFieldMap, validateFieldValue,
+  type AdapterTargetOptions, type Dispatch, type HttpAdmission, type AdapterModule, type Policy,
 } from '../index.ts';
 import { clearOAuth2TokenCache } from '../exchange/auth-recipes.ts';
 import { executePinnedCli } from '../exchange/cli.ts';
+import { extractSafeErrorCode } from '../exchange/http.ts';
 import { SshExchangeCarrier } from '../exchange/ssh.ts';
 import type { SealBackend } from '../seal.ts';
 import { ExchangeSession } from '../exchange/session.ts';
@@ -42,27 +43,30 @@ it.each(["await fetch('https://outside.example')", "await import('node:fs')", 'p
   'return Array.from({length:35}).reduce(a=>({a}),{})', 'throw Error("private")',
 ])('refuses isolated module %s without disclosing details', async body => {
   const started = Date.now();
-  await expect(runIsolatedModule('export default async () => {' + body + '; return {}}', 'default', {}))
+  await expect(runIsolatedModule('export default async () => {' + body + '; return {}}', 'default', {}, { timeoutMs: 300 }))
     .rejects.toThrow(/^ISOLATE_FAILED$/);
   expect(Date.now() - started).toBeLessThan(1000);
 });
 
-it('checks pointers, expressions, object keys, typed defaults and YAML source limits', () => {
+it('checks pointers, object keys, typed defaults and static metadata', () => {
   for (const raw of ['{"__proto__":{}}', '{"constructor":1}', '9007199254740993', '1e999'])
     expect(() => parseSafeJson(raw)).toThrow();
   expect(() => parseSafeJson('[1,2]', { maxNodes: 2 })).toThrow();
   expect(getJsonPointer({ 'a/b': [{ '~': 1 }] }, '/a~1b/0/~0')).toBe(1);
   expect(getJsonPointer([1], '/01')).toBeUndefined();
   expect(() => getJsonPointer({}, '/x/~2')).toThrow();
-  expect(evaluateExpr({ $all: [{ $eq: [{ a: 1, b: 2 }, { b: 2, a: 1 }] },
-    { $in: [{ $read: 'x/0' }, ['a']] }] }, { reads: { x: ['a'] } })).toBe(true);
-  expect(() => evaluateExpr({ $secret: 'x' }, {})).toThrow('UNKNOWN_DIRECTIVE');
+  expect(() => validateFieldValue(fieldSpec.parse('git-commit'), 'main')).toThrow('INVALID_ADAPTER_INPUT');
+  expect(() => secretExtractSpec.parse({ path: 'not-a-pointer' })).toThrow();
+  expect(() => sshStepSpec.parse({ carrier: 'ssh', binding: 'sh', operation: 'inspect', command: '', when: true })).toThrow();
+  expect(() => cliStepSpec.parse({ carrier: 'pinned-cli', binding: 'cli', operation: 'status', args: [{}] })).toThrow();
+  expect(extractFields({ a: { b: 2 } }, { b: '/a/b', missing: '/bad' })).toEqual({ b: 2 });
   expect(validateFieldMap({ x: { type: 'integer', default: 4 }, y: { type: 'string', required: false } }, {})).toEqual({ x: 4 });
   expect(() => validateFieldMap({ x: 'file-map' }, { x: { '../bad': 'a' } })).toThrow();
   expect(() => validateFieldMap({}, { extra: 1 })).toThrow();
-  for (const suffix of ['input: {password: literal}', 'id: duplicate', 'module: !!js foo', 'input: &a {}\noutput: *a'])
-    expect(() => parseAdapterManifest('id: one\nversion: 1\nbinding: svc\ncarrier: http\neffect: read\nresourceType: app\n' +
-      suffix, 'one.yml')).toThrow();
+  for (const k of ['module','reads','plan','render','pipeline','interpret','reconcile','verify','healthy','transform'])
+    expect(() => adapterMeta.parse({ ...base, [k]: {} })).toThrow();
+  expect(loadAdapterModuleMeta('export const meta=' + JSON.stringify(base))).toMatchObject(base);
+  expect(() => loadAdapterModuleMeta('export const meta = {get id(){return "test"}}')).toThrow();
 });
 
 it('authenticates using the admitted request target and ordered signed headers', () => {
@@ -140,6 +144,30 @@ it('uses opaque expiring credentials exactly once and checks each binding', () =
   expect(() => store.consume(old, spec)).toThrow();
 });
 
+it('accepts only bounded identifiers in own upstream code fields', () => {
+  expect(extractSafeErrorCode({ code: 'perm_account_invalid', error_code: 'other' })).toBe('perm_account_invalid');
+  expect(extractSafeErrorCode({ code: 400, error_code: 'invalid.ref-2' })).toBe('invalid.ref-2');
+  expect(extractSafeErrorCode({ code: 'z'.repeat(64) })).toBe('z'.repeat(64));
+  for (const data of [null, 'message', [], Object.create({ code: 'inherited' }), { detail: 'private', message: 'private', error: 'private' },
+    { code: 'has spaces' }, { code: 'glpat-private' }, { code: 'z'.repeat(65) }, { error_code: 'invalid\nvalue' },
+    { code: 'invalid:other' }, { code: 'private-key' }])
+    expect(extractSafeErrorCode(data, ['private-key'])).toBeUndefined();
+});
+
+it.each([400, 422])('exposes only safe identifiers for HTTP %i read failures', async statusCode => {
+  const m = readModule({ ...base, level: 'internal', effect: 'read' }, status);
+  for (const error_code of ['perm_account_invalid', 'private-bearer', 'private message', 'glpat-private']) {
+    const c = service(async () => Response.json({ error_code, detail: 'private context', message: 'private stack' },
+      { status: statusCode }));
+    const sample = await new AdapterObserver(options(m, c)).read(m, slots, {}, 'internal');
+    expect(sample.status).toBe('unavailable');
+    const safe = error_code === 'perm_account_invalid';
+    expect(sample.summary).toContain('HTTP_' + statusCode + (safe ? ':' + error_code : '') + '）');
+    expect(sample.data).toEqual(safe ? { code: error_code } : undefined);
+    expect(JSON.stringify(sample)).not.toContain('private');
+  }
+});
+
 it('admits an extraction recipe for one read command and never returns the temporary password', async () => {
   const issue = { id: 'issue', method: 'POST', effect: 'credential-issue', pathTemplate: '/auth', resourceType: 'app',
     allowedSecretOutput: { passwordPaths: ['/value'], usernamePaths: ['/id'], usernamePrefix: 'u-', allowedConsumers: ['shell'] } } as const;
@@ -159,18 +187,25 @@ it('admits an extraction recipe for one read command and never returns the tempo
     { ttlSeconds: 61 }, { consumerBinding: 'evil' }, { username: { path: '/id', prefix: 'other-' } }])
     expect(() => admitHttpRequest(c.envelope, { ...read, method: 'POST', operationId: 'issue', pathTemplate: '/auth',
       effect: 'credential-issue', query: {}, secretOutput: { ...secretOutput, ...change } })).toThrow();
-  const m = parseAdapterManifest(JSON.stringify({ id: 'users', version: 1, binding: 'svc', effect: 'read', level: 'internal',
-    carrier: 'pipeline', resourceType: 'app', pipeline: [
+  const m = renderModule({ id: 'users', version: 1, binding: 'svc', effect: 'read', level: 'internal',
+    carrier: 'pipeline', resourceType: 'app' },
       { carrier: 'http', id: 'auth', operation: 'issue', method: 'POST', path: '/auth', effect: 'credential-issue', secretOutput },
       { carrier: 'ssh', binding: 'shell', authFromStep: 'auth', command: 'hostname', operation: 'inspect' },
-    ] }), 'm.json');
+  );
   const observer = new AdapterObserver({ connections: new Map([['svc', c], ['shell', shell]]), secrets: new EphemeralSecretStore() });
-  expect((await observer.read(m, undefined, slots, {}, 'public')).status).toBe('unauthorized');
+  expect((await observer.read(m, slots, {}, 'public')).status).toBe('unauthorized');
   expect(fetch).not.toHaveBeenCalled();
-  const result = await observer.read(m, undefined, slots, {}, 'internal');
+  const result = await observer.read(m, slots, {}, 'internal');
   expect(result).toMatchObject({ status: 'ok', data: { exitCode: 0, output: 'ok [redacted] [redacted]' } });
   expect(sshRunner).toHaveBeenCalledWith(expect.objectContaining({ username: 'u-423', password: 'temp-password' }));
   expect(JSON.stringify(result)).not.toContain('temp-password');
+  fetch.mockResolvedValueOnce(Response.json({ code: 'perm_account_invalid', value: 'temp-password',
+    detail: 'private account', message: 'private response' }, { status: 400 }));
+  const rejected = await observer.read(m, slots, {}, 'internal');
+  expect(rejected).toMatchObject({ status: 'unavailable', data: { code: 'perm_account_invalid' } });
+  expect(rejected.summary).toContain('HTTP_400:perm_account_invalid');
+  expect(JSON.stringify(rejected)).not.toMatch(/temp-password|private/);
+  expect(sshRunner).toHaveBeenCalledTimes(1);
 });
 
 it('builds identical archives from a pinned tree and bare mirror, refusing links and unsafe paths', () => {
@@ -202,11 +237,17 @@ it('builds identical archives from a pinned tree and bare mirror, refusing links
 const base = { id: 'sync', binding: 'svc', version: 1, effect: 'write', carrier: 'http', resourceType: 'app' } as const;
 const status = { id: 'live', operation: 'inspect', path: get.pathTemplate };
 const sync = { method: 'POST', path: '/sync' };
-function options(m: OperationAdapterManifest, c = service(), resourceSlots: Record<string, unknown> = slots): AdapterTargetOptions {
+const syncHooks = `
+  export const render = () => [${JSON.stringify(sync)}]
+  export const reconcileReads = () => [${JSON.stringify(status)}]
+  export const reconcile = ({response}) => ({state:response.state})
+`;
+function options(adapter: AdapterModule, c = service(), resourceSlots: Record<string, unknown> = slots): AdapterTargetOptions {
+  const m = adapter.meta;
   const spec: Policy = { ...policy, operation: m.id, action: { kind: 'adapter', adapterId: m.id, adapterDigest: digest(m),
     binding: m.binding, effect: m.effect === 'probe' ? 'probe' : 'write', carrier: m.carrier, resourceType: m.resourceType,
     resourceSlots, inputSchema: m.input, units: typeof m.units === 'number' ? m.units : 1 } };
-  return { manifest: m, policy: spec, stateDir: scratch(), signingKey: randomUUID(),
+  return { adapter, policy: spec, stateDir: scratch(), signingKey: randomUUID(),
     connections: new Map([['svc', c]]), resourceSlots, secrets: new EphemeralSecretStore() };
 }
 async function request(opts: AdapterTargetOptions, input: Record<string, unknown> = {}) {
@@ -221,43 +262,21 @@ async function request(opts: AdapterTargetOptions, input: Record<string, unknown
   return { target, dispatch };
 }
 
-it('checks the live revision and a separate fresh health sample after a declarative accepted write', async () => {
-  const m = parseAdapterManifest(`
-id: sync
-version: 1
-binding: svc
-carrier: http
-effect: write
-resourceType: app
-input: { revision: git-commit }
-output: { revision: git-commit }
-reads:
-  - { id: live, operation: inspect, path: "/apps/{resource.id}" }
-plan:
-  version: { $read: live/version }
-  state: { version: { $read: live/version } }
-render:
-  method: POST
-  path: /sync
-  ifMatchHeader: true
-  json: { desired: { $input: revision } }
-interpret:
-  phasePath: /state
-  map: { queued: accepted }
-reconcile:
-  reads:
-    - { id: live, operation: inspect, path: "/apps/{resource.id}" }
-  phasePath: /status/operationState/phase
-  map: { running: pending, complete: applied }
-  extract: { revision: /status/sync/revision }
-  output: { revision: /status/sync/revision }
-verify: { $eq: [ { $observed: revision }, { $input: revision } ] }
-healthy:
-  reads:
-    - { id: live, operation: inspect, path: "/apps/{resource.id}" }
-  extract: { ready: /status/healthy }
-  verify: { $eq: [ { $observed: ready }, true ] }
-`, 'sync.yml');
+it('checks the live revision and a separate fresh health sample after an accepted write', async () => {
+  const m = adapterModule({ ...base, input: { revision: 'git-commit' }, output: { revision: 'git-commit' } }, `
+    export const reads = () => [${JSON.stringify(status)}]
+    export const plan = ({reads:{live:{version}}}) => ({version,state:{version}})
+    export const render = ({input}) => [{method:'POST',path:'/sync',ifMatchHeader:true,json:{desired:input.revision}}]
+    export const interpret = ({response}) => ({state:response.state==='queued'?'accepted':'unknown'})
+    export const reconcileReads = reads
+    export const reconcile = ({response:{status}}) => ({
+      state: status.operationState.phase==='complete'?'applied':'pending',
+      extracted: status.sync, output: status.sync
+    })
+    export const verify = ({input, observed}) => ({passed:observed.revision===input.revision})
+    export const healthyReads = reads
+    export const healthy = ({observed}) => ({passed:observed.status.healthy===true})
+  `);
   let writes = 0, phase = 'running', age = 0;
   const opts = options(m, service(async (_url, init) => {
     if (init?.method === 'POST') {
@@ -284,17 +303,24 @@ healthy:
 
 it('signs exact multipart bytes, restores task context and reports nine successful targets without resending', async () => {
   const repo = repository();
-  const m = adapterManifest.parse({ ...base, id: 'batch', carrier: 'pipeline', units: { countResource: 'hosts' },
-    module: 'batch.mjs', pipeline: [
-      { carrier: 'http', id: 'upload', method: 'POST', operation: 'upload', path: '/upload',
-        multipart: [{ name: 'file', filename: 'source.zip', contentType: 'application/zip',
-          archive: { repoSlot: 'repo', commitSha: repo.sha } }] },
-      { carrier: 'http', id: 'create', method: 'POST', operation: 'create', path: '/create',
-        json: { file: { $step: 'upload/file' } } },
-      { carrier: 'http', id: 'execute', method: 'POST', operation: 'execute', path: '/execute/{step.create.id}',
-        saveTask: { idPath: '/taskId', fallbackIdPaths: ['/id'] } },
-    ], interpret: { hook: 'interpret' },
-    reconcile: { reads: [{ id: 'job', operation: 'job', path: '/tasks/{task.taskId}' }], hook: 'reconcile' } });
+  const m = adapterModule({ ...base, id: 'batch', carrier: 'pipeline', units: { countResource: 'hosts' }, perTarget: false }, `
+    export function nextStep({phase, steps}) {
+      if (phase==='target' || steps.execute) return {done:true}
+      if (!steps.upload) return {step:{id:'upload',method:'POST',operation:'upload',path:'/upload',
+        multipart:[{name:'file', filename:'source.zip', contentType:'application/zip',
+          archive:{repoSlot:'repo',commitSha:'${repo.sha}'}}]}}
+      if (!steps.create) return {step:{id:'create',method:'POST',operation:'create',path:'/create',json:{file:steps.upload.file}}}
+      return {step:{id:'execute',method:'POST',operation:'execute',path:'/execute/{step.create.id}',
+        saveTask:{idPath:'/taskId',fallbackIdPaths:['/id']}}}
+    }
+    export const reconcileReads = () => [{id:'job',operation:'job',path:'/tasks/{task.taskId}'}]
+    export function interpret({response}) { return {state:response.id === 42 ? 'accepted' : 'unknown'} }
+    export function reconcile({reads, task, steps}) {
+      if (task.taskId !== '42' || steps.create.id !== 'job3') throw Error('bad task');
+      const perTarget = reads.job.results;
+      return {state:'applied', applied:Object.values(perTarget).filter(s => s === 'applied').length,
+        detail:'PARTIAL_HOSTS', perTarget};
+    }`);
   const hosts = Array.from({ length: 10 }, (_, i) => 'host' + i);
   const writes: string[] = [];
   const operations = ['upload', 'create', 'execute'].map(id =>
@@ -327,14 +353,6 @@ it('signs exact multipart bytes, restores task context and reports nine successf
   } });
   const opts = options(m, c, { repo: 'source', hosts });
   opts.repos = new Map([['source', repo.repo]]);
-  opts.moduleSource = `
-    export function interpret({response}) { return {state:response.id === 42 ? 'accepted' : 'unknown'} }
-    export function reconcile({reads, task, steps}) {
-      if (task.taskId !== '42' || steps.create.id !== 'job3') throw Error('bad task');
-      const perTarget = reads.job.results;
-      return {state:'applied', applied:Object.values(perTarget).filter(s => s === 'applied').length,
-        detail:'PARTIAL_HOSTS', perTarget};
-    }`;
   const { target, dispatch } = await request(opts);
   await target.send(dispatch);
   const restored = createAdapterTarget(opts);
@@ -345,7 +363,7 @@ it('signs exact multipart bytes, restores task context and reports nine successf
 });
 
 it('reconciles a dropped write after restart using only the read identity', async () => {
-  const m = adapterManifest.parse({ ...base, render: sync, reconcile: { reads: [status], phasePath: '/state' } });
+  const m = adapterModule(base, syncHooks);
   let writes = 0;
   const opts = options(m, service(async (_, init) => {
     if (init?.method === 'GET') {
@@ -365,10 +383,11 @@ it('reconciles a dropped write after restart using only the read identity', asyn
 });
 
 it('fails closed on forbidden render hooks and explicit delegation refusal', async () => {
-  const m = adapterManifest.parse({ ...base, render: { hook: 'render' }, plan: { delegateReady: false } });
+  const m = adapterModule(base, `
+    export const render = () => [{method:"DELETE", path:"/sync"}]
+    export const plan = () => ({delegateReady:false})`);
   const send = vi.fn(async () => Response.json({}));
   const opts = options(m, service(send));
-  opts.moduleSource = 'export const render = () => ({method:"DELETE", path:"/sync"})';
   const { target, dispatch } = await request(opts);
   await expect(target.send(dispatch)).rejects.toThrow('OPERATION_DENIED');
   expect(send).not.toHaveBeenCalled();
@@ -379,131 +398,20 @@ it('fails closed on forbidden render hooks and explicit delegation refusal', asy
   await expect(e.authorizeByPolicy(change.id, 'policy')).rejects.toThrow('MERGE_BLOCKED');
 });
 
-const ref = { $fromStep: { stepOrdinal: 0, outputPath: '/mergeCommitSha', type: 'git-commit' } };
-const fact = { $runtimeFact: { stepOrdinal: 1, field: 'dispatchedAt' } };
-it('refuses noncausal references and missing, malformed, or incorrectly typed outputs', () => {
-  for (const v of [ref, fact, { $unknown: true }]) expect(() => containsValueBindings(v, 0)).toThrow();
-  for (const outputPath of ['/__proto__', '/x/constructor', '/~3', 'bad'])
-    expect(() => containsValueBindings({ $fromStep: { ...ref.$fromStep, outputPath } }, 1)).toThrow();
-  expect(() => resolveValueBindings(fact, new Map())).toThrow('MISSING_RUNTIME_FACT');
-  for (const verifiedOutput of [{}, { mergeCommitSha: 'nonhex' }])
-    expect(() => resolveValueBindings(ref, new Map([[0, { effectId: sha, verifiedOutput }]]))).toThrow();
-});
-
-function compositeFixture(advance = false) {
-  const { ledger, grants } = trialLedger();
-  const attempts = new Map<string, Attempt>(), receipts = new Map<string, Receipt>();
-  ledger.getAttempt = async id => attempts.get(id);
-  ledger.activeAttempt = async id => [...attempts.values()].find(a => a.effectId === id);
-  ledger.latestReceipt = async id => receipts.get(id);
-  ledger.reserveAndAcquireEpoch = vi.fn(async () => 42);
-  ledger.prepareAttempt = async a => {
-    if (attempts.has(a.attemptId)) throw Error('DUPLICATE_ATTEMPT');
-    attempts.set(a.attemptId, { ...a, totalCount: 1, state: 'PREPARED', appliedCount: 0 });
-  };
-  ledger.markMayHaveApplied = async id => {
-    const a = attempts.get(id)!;
-    if (a.state !== 'PREPARED') throw Error('REPLAY');
-    a.state = 'MAY_HAVE_APPLIED';
-    a.dispatchedAt = new Date().toISOString();
-  };
-  ledger.settleAttempt = async ({ verifiedOutput, ...s }) => {
-    const a = attempts.get(s.attemptId)!;
-    const receipt = { ...a, ...s, seq: receipts.size + 1, signature: digest(s), changeDigest: grants[0].changeDigest,
-      authorizedTargetsDigest: grants[0].authorizedTargetsDigest };
-    receipts.set(a.attemptId, receipt);
-    Object.assign(a, { state: s.outcome, verifiedOutput, outputDigest: s.outputDigest });
-    if (a.stepOrdinal === 0 && !advance) throw Error('LOST_SETTLEMENT_REPLY');
-    return receipt;
-  };
-  const sent: Dispatch[] = [], writes: unknown[] = [];
-  let version = 'v1', baselineReads = 0;
-  const first = adapterManifest.parse({ ...base, id: 'first', render: { ...sync, operation: 'sync' },
-    output: { mergeCommitSha: 'git-commit' }, interpret: { hook: 'interpret' } });
-  const second = adapterManifest.parse({ ...base, id: 'second', input: { revision: 'git-commit' },
-    reads: [status], plan: { version: { $read: 'live/version' } },
-    render: { ...sync, operation: 'sync', json: { revision: { $input: 'revision' } } },
-    reconcile: { reads: [status], phasePath: '/phase' } });
-  const third = adapterManifest.parse({ ...base, id: 'third', input: { revision: 'git-commit', since: 'string' },
-    render: { ...sync, operation: 'sync', json: { revision: { $input: 'revision' }, since: { $input: 'since' } } },
-    interpret: { phasePath: '/state' } });
-  const opts = [first, second, third].map((m, i) => {
-    const opts = options(m, service(async (_, init) => {
-      if (init?.method === 'GET') {
-        if (version === 'v1') baselineReads++;
-        return Response.json({ version, phase: 'applied' });
-      }
-      writes.push(init?.body ? JSON.parse(String(init.body)) : {});
-      if (i === 1) { version = 'v2'; throw Error('LOST_WRITE_REPLY'); }
-      return Response.json({ state: 'applied' });
-    }));
-    opts.policy = { ...opts.policy, target: m.id, resourceScope: m.id };
-    if (!i) opts.moduleSource = 'export const interpret = () => (' + JSON.stringify({ state: 'applied',
-      output: { mergeCommitSha: sha }, ...(advance && { detail: 'CONCURRENT_TARGET_ADVANCE:' + sha }) }) + ')';
-    return opts;
-  });
-  const dir = scratch(), key = randomUUID();
-  function restart() {
-    const regs: Registration[] = opts.map(opt => {
-      function wrap(endpoint: Target): Target {
-        return { ...endpoint, forCandidate: v => wrap(endpoint.forCandidate!(v)),
-          async send(r) { sent.push(r); await endpoint.send(r); } };
-      }
-      return { origin: http.origin, policy: opt.policy, endpoint: wrap(createAdapterTarget(opt)) };
-    });
-    return new Executor(new Seals(dir, key), ledger, { assertNotHeld: async () => 0 }, regs,
-      authorityFromVerifier({ async verify({ challengeDigest, source, assurance, audienceId }) {
-        return { challengeDigest, approved: source === 'note', approverId: 'gitlab:7', assurance, audienceId };
-      } }, { assurance: 'strong', audienceId: 'one' }));
-  }
-  return { restart, sent, writes, attempts, receipts, grants, baselineReads: () => baselineReads,
-    dir, seals: new Seals(dir, key), steps: [{ operation: 'first', candidate: {} }, { operation: 'second', candidate: { revision: ref } },
-      { operation: 'third', candidate: { revision: ref, since: fact } }] };
+function atomicFixture() {
+  const { ledger } = trialLedger();
+  const opts = options(adapterModule({ ...base, output: { revision: 'git-commit' } }, `
+    export const render = () => [${JSON.stringify(sync)}]
+    export const interpret = () => ({state:'applied',output:{revision:'${sha}'}})
+  `), service(async () => Response.json({})));
+  const seals = new Seals(scratch(), randomUUID());
+  const restart = () => new Executor(seals, ledger, { assertNotHeld: async () => 0 },
+    [{ endpoint: createAdapterTarget(opts), policy: opts.policy, origin: http.origin }], async () => 'gitlab:7');
+  return { ledger, restart };
 }
 
-it('keeps the original grant and sealed causal request through two restarts without replaying either write', async () => {
-  const f = compositeFixture(), e = f.restart();
-  const c = await e.prepareComposite(room, { steps: f.steps });
-  expect(f.baselineReads()).toBe(0);
-  e.bind(c.id, room, 'one', 1);
-  expect((await e.advance(c.id)).execution).toBe('waiting');
-  await expect(e.authorize(c.id, 'forged')).rejects.toThrow('UNVERIFIED_APPROVAL');
-  const grant = await e.authorize(c.id, 'note');
-  expect((await e.commit(c.id, grant)).execution).toBe('unknown');
-  const id = c.id + ':step:';
-  expect(f.attempts.get(id + 0)).toMatchObject({ state: 'CONFIRMED', verifiedOutput: { mergeCommitSha: sha } });
-  expect(f.writes).toEqual([{}]);
-  expect((await f.restart().advance(c.id)).execution).toBe('unknown');
-  const second = f.attempts.get(id + 1)!;
-  expect(second.state).toBe('MAY_HAVE_APPLIED');
-  expect(f.writes).toEqual([{}, { revision: sha }]);
-  expect(f.sent[1].lateBound).toEqual({ templateEffectId: c.steps![1].effectId, templateVersion: 'late-bound:1',
-    templatePayloadDigest: c.steps![1].payloadDigest, priorOutputDigests: { '0': f.receipts.get(id + 0)!.outputDigest } });
-  expect(f.seals.get(second.effectId + '.resolved')).toMatchObject({ expectedVersion: 'v1', payload: f.sent[1].payload });
-  expect(f.grants[0].steps![1]).toMatchObject({ effectId: second.effectId, targetDigest: second.targetDigest });
-  expect((await f.restart().advance(c.id)).execution).toBe('confirmed');
-  expect((await f.restart().status(c.id)).execution).toBe('confirmed');
-  expect((await f.restart().commit(c.id, grant)).execution).toBe('confirmed');
-  expect(f.writes).toEqual([{}, { revision: sha }, { revision: sha, since: second.dispatchedAt }]);
-  expect(f.sent.map(r => r.operation)).toEqual(['first', 'second', 'third']);
-  expect(f.receipts.get(id + 1)?.evidenceDigest).toBe(digest({ effectId: second.effectId,
-    requestDigest: digest(f.sent[1]), applied: 1, result: 'applied' }));
-});
-
-it('halts before resolving the next request on concurrent target advance', async () => {
-  const f = compositeFixture(true), e = f.restart();
-  const c = await e.prepareComposite(room, { steps: f.steps });
-  e.bind(c.id, room, 'one', 1);
-  const grant = await e.authorize(c.id, 'note');
-  for (const r of [await e.commit(c.id, grant), await f.restart().advance(c.id)])
-    expect(r).toMatchObject({ execution: 'partial', receipt: { evidenceSummary: 'CONCURRENT_TARGET_ADVANCE:' + sha } });
-  expect(f.writes).toHaveLength(1);
-  expect(f.baselineReads()).toBe(0);
-});
-
 it('requires approval to attest the exact challenge, identity assurance and audience', async () => {
-  const f = compositeFixture(), e = f.restart();
-  const c = await e.prepareComposite(room, { steps: f.steps });
+  const c = await atomicFixture().restart().prepare(room, 'sync', {});
   const thread = { id: 'one', root: 5, boundAt: Date.now() };
   for (const change of [{ audienceId: 'wrong' }, { assurance: 'weak' }, { challengeDigest: 'other' }, { approved: false }]) {
     const authority = authorityFromVerifier({ async verify({ challengeDigest }) {
@@ -513,16 +421,114 @@ it('requires approval to attest the exact challenge, identity assurance and audi
   }
 });
 
+it('allows shared mTLS roots while keeping read and write credentials distinct', () => {
+  const env = { CA: 'root-cert', READ_CERT: 'reader-cert', WRITE_CERT: 'writer-cert', READ_KEY: 'reader-key', WRITE_KEY: 'writer-key' };
+  const read = { kind: 'mtls', certEnv: 'READ_CERT', keyEnv: 'READ_KEY', caEnv: 'CA' } as const;
+  const config = { ...http, read, write: { ...read, certEnv: 'WRITE_CERT', keyEnv: 'WRITE_KEY' }, operations: [write] };
+  const c = resolveConnection(config, env);
+  expect(c.readAuth?.ca).toBe(env.CA);
+  expect(c.writeAuth?.ca).toBe(env.CA);
+  expect(c.allSecrets).not.toContain(env.CA);
+  expect(() => resolveConnection({ ...config, write: { ...config.write, keyEnv: 'READ_KEY' } }, env)).toThrow('CREDENTIAL_REUSE');
+  expect(() => resolveConnection(config, { ...env, WRITE_CERT: env.READ_CERT })).toThrow('CREDENTIAL_REUSE');
+  for (const auth of [http.write, { kind: 'http-signature-hmac-sha256', keyIdEnv: 'KEY_ID', secretEnv: 'TOKEN' }] as const)
+    expect(() => resolveConnection({ ...config, read: auth, write: auth }, { KEY_ID: 'id', TOKEN: 'same' })).toThrow('CREDENTIAL_REUSE');
+});
+
+it('reads all 512 input paths and rejects duplicates or a 513th before reading', async () => {
+  const m = adapterModule(base, `export function reads({input:{files}}) {
+    if (files.length>512 || new Set(files).size!==files.length) throw Error()
+    return files.map(id => ({...${JSON.stringify(status)},id}))
+  }`);
+  const send = vi.fn(async () => Response.json({ ok: true }));
+  const opts = options(m, service(send));
+  const read = async (files: string[]) => {
+    const session = new ExchangeSession(opts, m, slots, { files });
+    await session.read();
+    return session.ctx.reads!;
+  };
+  const paths = Array.from({ length: 512 }, (_, i) => 'file-' + i);
+  expect(Object.keys(await read(paths) as object)).toEqual(paths);
+  await expect(read([...paths, 'extra'])).rejects.toThrow('ISOLATE_FAILED');
+  await expect(read(['same', 'same'])).rejects.toThrow('ISOLATE_FAILED');
+  expect(send).toHaveBeenCalledTimes(512);
+});
+
+function hostBatch(send: typeof fetch, reconcile = false) {
+  const path = '/hosts/{resource.item}';
+  const m = adapterModule({ ...base, units: { countResource: 'hosts' } }, `
+    export const nextStep = ({phase,steps}) => phase==='shared'||steps.main ? {done:true}
+      : {step:{method:'POST',path:'${path}'}}
+    export const interpret = ({response}) => ({state:response.state})
+    ${reconcile ? `export const reconcileReads = () => [${JSON.stringify({ ...status, path })}]
+    export const reconcile = interpret` : ''}
+  `);
+  const c = resolveConnection({ ...http, operations: [
+    { ...write, pathTemplate: path }, { ...get, allowedQuery: [], pathTemplate: path },
+  ] }, { TOKEN: 'writer-key' }, { fetch: send });
+  return options(m, c, { hosts: ['a', 'b', 'c'] });
+}
+
+it('records terminal partial host evidence after a definitive denial and keeps sending to independent hosts', async () => {
+  const writes: string[] = [];
+  const opts = hostBatch(async url => {
+    const host = String(url).split('/').at(-1)!;
+    writes.push(host);
+    return host === 'b' ? Response.json({}, { status: 403 }) : Response.json({ state: 'applied' });
+  });
+  const { target, dispatch } = await request(opts);
+  await target.send(dispatch);
+  const restored = createAdapterTarget(opts);
+  await restored.send(dispatch);
+  expect(writes).toEqual(['a', 'b', 'c']);
+  expect(await restored.lookup(dispatch.effectId)).toEqual({ effectId: dispatch.effectId, requestDigest: digest(dispatch),
+    applied: 2, result: 'applied', detail: 'PARTIAL_HOSTS', perTarget: { a: 'applied', b: 'failed', c: 'applied' } });
+});
+
+it('polls every host through transient errors and pending states without settling or replaying uncertain writes', async () => {
+  const writes: string[] = [], reads: string[] = [];
+  let phase = 'offline';
+  const opts = hostBatch(async (url, init) => {
+    const host = String(url).split('/').at(-1)!;
+    if (init?.method === 'POST') {
+      writes.push(host);
+      if (host === 'b') throw Error('DROP_REPLY');
+      return Response.json({ state: 'applied' });
+    }
+    reads.push(host);
+    if (host === 'b' && phase === 'offline') throw Error('READ_FAILED');
+    return Response.json({ state: host === 'b' ? phase : 'applied' });
+  }, true);
+  const { target, dispatch } = await request(opts);
+  await target.send(dispatch);
+  const restored = createAdapterTarget(opts);
+  for (phase of ['offline', 'pending']) {
+    reads.length = 0;
+    expect(await restored.lookup(dispatch.effectId)).toBeUndefined();
+    expect(reads).toEqual(['a', 'b', 'c']);
+  }
+  phase = 'rejected';
+  await restored.send(dispatch);
+  expect(await restored.lookup(dispatch.effectId)).toMatchObject({ applied: 2, result: 'applied', detail: 'PARTIAL_HOSTS',
+    perTarget: { a: 'applied', b: 'failed', c: 'applied' } });
+  expect(writes).toEqual(['a', 'b', 'c']);
+});
+
 it('runs shared stages once, binds separate resource tasks, and resumes both probes after restart', async () => {
-  const m = adapterManifest.parse({ ...base, carrier: 'pipeline', units: { countResource: 'hosts' },
-    pipeline: [
-      { carrier: 'http', id: 'setup', method: 'POST', operation: 'setup', path: '/setup' },
-      { carrier: 'http', id: 'run', method: 'POST', operation: 'run', path: '/hosts/{resource.hosts_item}',
-        forEachResource: 'hosts', json: { job: { $step: 'setup/id' } }, saveTask: { idPath: '/id' } },
-    ], reconcile: { reads: [{ id: 'status', operation: 'status', path: '/tasks/{task.taskId}' }], phasePath: '/state' } });
+  const m = adapterModule({ ...base, carrier: 'pipeline', units: { countResource: 'hosts' } }, `
+    export function nextStep({phase,steps,item,resource}) {
+      if (phase==='shared') return steps.setup ? {done:true}
+        : {step:{id:'setup',method:'POST',operation:'setup',path:'/setup'}}
+      if (item!==resource.item) throw Error()
+      return steps.run ? {done:true} : {step:{id:'run',method:'POST',operation:'run',path:'/hosts/{resource.item}',
+        json:{job:steps.setup.id},saveTask:{idPath:'/id'}}}
+    }
+    export const reconcileReads = () => [{id:'status',operation:'status',path:'/tasks/{task.taskId}'}]
+    export const reconcile = ({response}) => ({state:response.state})
+  `);
   const writes: string[] = [];
   const c = resolveConnection({ ...http, operations: [
-    { ...write, id: 'setup', pathTemplate: '/setup' }, { ...write, id: 'run', pathTemplate: '/hosts/{resource.hosts_item}' },
+    { ...write, id: 'setup', pathTemplate: '/setup' }, { ...write, id: 'run', pathTemplate: '/hosts/{resource.item}' },
     { ...get, allowedQuery: [], id: 'status', pathTemplate: '/tasks/{task.taskId}' },
   ] }, { TOKEN: 'bearer-key' }, { fetch: async (url, init) => {
     const path = new URL(String(url)).pathname;
@@ -553,7 +559,7 @@ it('keeps uncertain writes separate from definitive denials and injects only con
     query: {}, json: { nested: {} }, secretInjections: { '/nested/proof': 'note' } };
   expect(await executeHttpExchange(c, req)).toMatchObject({ definitive: true, ok: false, data: { error: '[redacted]' } });
   for (status of [408, 409, 425, 429, 500, 503]) await expect(executeHttpExchange(c, req)).rejects.toThrow('SEND_UNCERTAIN');
-  const m = adapterManifest.parse({ ...base, render: sync });
+  const m = renderModule(base, sync);
   const opts = options(m, service(async () => new Response(null, { status: 412 })));
   const { target, dispatch } = await request(opts);
   await target.send(dispatch);
@@ -562,45 +568,33 @@ it('keeps uncertain writes separate from definitive denials and injects only con
 
 it('requires a fresh independent sample for probe delivery and separates watch histories', async () => {
   let time = Date.now() + 10;
-  const m = adapterManifest.parse({ ...base, level: 'internal', effect: 'probe', reads: [status],
-    freshness: { sampleTimePath: '/sample', maxStalenessSeconds: 30 },
-    verify: { $eq: [{ $observed: 'ready' }, true] } });
+  const m = adapterModule({ ...base, level: 'internal', effect: 'probe',
+    freshness: { sampleTimePath: '/sample', maxStalenessSeconds: 30 } }, `
+    export const reads = () => [${JSON.stringify(status)}]
+    export const verify = ({observed}) => ({passed:observed.ready===true})`);
   const opts = options(m, service(async () => Response.json({ sample: time, ready: true })));
   const observer = new AdapterObserver(opts);
-  expect((await observer.evaluateWatch(m, undefined, slots, {}, 'internal')).terminal).toBe(true);
+  expect((await observer.evaluateWatch(m, slots, {}, 'internal')).terminal).toBe(true);
   const { target, dispatch } = await request(opts);
   await target.send(dispatch);
   time = Date.now();
   expect(await target.lookup(dispatch.effectId)).toMatchObject({ applied: 1 });
   expect(await target.healthy(dispatch.effectId, dispatch.authorizedAt)).toBe(true);
   time -= 60000;
-  expect((await observer.read(m, undefined, slots, {}, 'internal')).status).toBe('conflicting_evidence');
-  expect(await observer.read(m, undefined, { id: 'new' }, {}, 'internal')).toMatchObject({ status: 'ok', stale: true, maxStalenessSeconds: 30 });
+  expect((await observer.read(m, slots, {}, 'internal')).status).toBe('conflicting_evidence');
+  expect(await observer.read(m, { id: 'new' }, {}, 'internal')).toMatchObject({ status: 'ok', stale: true, maxStalenessSeconds: 30 });
   expect(await target.healthy(dispatch.effectId, dispatch.authorizedAt)).toBe(false);
 });
 
-it('blocks causal resolution when the persisted output disagrees with its signed digest', async () => {
-  const f = compositeFixture(), e = f.restart();
-  const c = await e.prepareComposite(room, { steps: f.steps });
+it('blocks a persisted output which disagrees with its signed digest', async () => {
+  const { restart, ledger } = atomicFixture(), e = restart();
+  const c = await e.prepare(room, 'sync', {});
   e.bind(c.id, room, 'one', 1);
-  await e.commit(c.id, await e.authorize(c.id, 'note'));
-  f.attempts.get(c.id + ':step:0')!.verifiedOutput = { mergeCommitSha: 'b'.repeat(40) };
-  expect((await f.restart().advance(c.id)).execution).toBe('unknown');
-  expect(f.sent).toHaveLength(1);
-  expect(f.baselineReads()).toBe(0);
-});
-
-it('never recreates a missing resolved seal after a possible send', async () => {
-  const f = compositeFixture(), e = f.restart();
-  const c = await e.prepareComposite(room, { steps: f.steps });
-  e.bind(c.id, room, 'one', 1);
-  await e.commit(c.id, await e.authorize(c.id, 'note'));
-  await f.restart().advance(c.id);
-  const key = c.steps![1].effectId + '.resolved';
-  renameSync(join(f.dir, key), join(f.dir, 'unavailable'));
-  expect((await f.restart().advance(c.id)).execution).toBe('unknown');
-  expect(f.seals.has(key)).toBe(false);
-  expect(f.sent).toHaveLength(2);
+  const r = await e.commit(c.id, await e.authorize(c.id, 'note'));
+  expect(r.verifiedOutput).toEqual({ revision: sha });
+  const attempt = (await ledger.getAttempt(c.id))!;
+  Object.assign(attempt, { outputDigest: r.outputDigest, verifiedOutput: { revision: 'b'.repeat(40) } });
+  expect((await restart().status(c.id)).execution).toBe('unknown');
 });
 
 it('round-trips stored and deflated entries with limits, root stripping, traversal and checksum checks', () => {
@@ -620,12 +614,34 @@ it('round-trips stored and deflated entries with limits, root stripping, travers
   expect(() => extractZipArchive(broken)).toThrow();
 });
 
-it('chooses conditional expressions lazily and compares absent inputs without serialization', () => {
-  const missing = { $input: 'unset' };
-  expect(evaluateExpr({ $if: [{ $eq: [missing, missing] }, { $lower: 'READY' }, { $invalid: 1 }] }, {})).toBe('ready');
-  expect(evaluateExpr({ $ne: [null, missing] }, {})).toBe(true);
-  expect(evaluateExpr({ $if: [false, 3, 4] }, {})).toBe(4);
-  expect(() => evaluateExpr({ $if: [1] }, {})).toThrow('INVALID_EXPRESSION');
+it('requires host opt-in for an isolated read-only POST and sanitizes the returned data', async () => {
+  const fetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+    expect(new Headers(init?.headers).get('authorization')).toBeNull();
+    expect(JSON.parse(String(init?.body))).toEqual({ query: 'sample' });
+    return Response.json({ name: 'visible', password: 'secret' });
+  });
+  for (const body of ['json', 'body']) {
+    const m = readModule({ ...base, effect: 'read' }, { ...status, method: 'POST', [body]: { query: 'sample' } });
+    const run = (readOnlyPost: boolean) => {
+      const c = resolveConnection({ ...http, operations: [{ ...get, allowedQuery: [], method: 'POST', readOnlyPost }] },
+        { TOKEN: 'private-bearer' }, { fetch });
+      return new ExchangeSession(options(m, c), m, slots, {}).read();
+    };
+    await expect(run(false)).rejects.toThrow('OPERATION_DENIED');
+    await expect(run(true)).resolves.toEqual({ name: 'visible' });
+  }
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('bounds dynamic dispatch and rejects unknown descriptor keys before sending', async () => {
+  const fetch = vi.fn(async () => Response.json({ ok: true }));
+  const run = (m: AdapterModule) => new ExchangeSession(options(m, service(fetch)), m, slots, {}).run('one', async () => {});
+  await expect(run(renderModule(base, { ...sync, when: true }))).rejects.toThrow();
+  expect(fetch).not.toHaveBeenCalled();
+  const m = adapterModule(base, `export const nextStep = ({steps}) =>
+    ({step:{method:'POST',path:'/sync',id:'step'+Object.keys(steps).length}})`);
+  await expect(run(m)).rejects.toThrow('STEP_LIMIT');
+  expect(fetch).toHaveBeenCalledTimes(8);
 });
 
 it('isolates read and write credentials, keeping public usernames and signing key IDs intact', async () => {
@@ -659,25 +675,25 @@ it('streams a trace larger than eight MiB and scrubs credentials across chunk an
 
 it('bounds returned observations after optional parameters, private transforms and large JSON reads', async () => {
   const fetch = vi.fn(async (_url: string | URL | Request) => Response.json({ body: 'v'.repeat(102400), token: 'count' }));
-  const m = adapterManifest.parse({ ...base, effect: 'read', level: 'internal', input: { page: { type: 'integer', required: false } },
-    reads: [{ ...status, stripSecretFields: false, query: { page: { $input: 'page' } } }] });
+  const m = adapterModule({ ...base, effect: 'read', level: 'internal', input: { page: { type: 'integer', required: false } } },
+    `export const reads = ({input}) => [{...${JSON.stringify(status)},stripSecretFields:false,query:input}]`);
   const opts = options(m, service(fetch));
   const observer = new AdapterObserver({ ...opts, limits: bounds.parse({ maxBytes: 32 }) });
-  const result = await observer.read(m, undefined, slots, {}, 'internal');
+  const result = await observer.read(m, slots, {}, 'internal');
   expect(fetch.mock.calls[0][0]).toBe('https://svc.example/apps/trusted');
   expect(result).toMatchObject({ status: 'ok', truncated: true });
   expect(result.data).toBeUndefined();
-  const transform = { hook: 'size' };
-  const code = 'export const size = ({data}) => ({count: data.token, token: data.token})';
-  expect((await observer.read({ ...m, transform, reads: [{ ...m.reads![0], stripSecretFields: false }] },
-    code, slots, { page: 2 }, 'internal')).data).toEqual({ count: 'count' });
+  const transformed = adapterModule(m.meta, `
+    export const reads = ({input}) => [{...${JSON.stringify(status)},stripSecretFields:false,query:input}]
+    export const transform = ({data}) => ({count:data.token,token:data.token})`);
+  expect((await observer.read(transformed, slots, { page: 2 }, 'internal')).data).toEqual({ count: 'count' });
   expect(fetch.mock.calls[1][0]).toBe('https://svc.example/apps/trusted?page=2');
   const string = new AdapterObserver({ ...options(m, service(async () => Response.json('v'.repeat(100000)))),
     limits: bounds.parse({ maxBytes: 8 }) });
-  expect(await string.read(m, undefined, slots, {}, 'internal')).toMatchObject({ truncated: true, data: 'vvvvvvvv' });
+  expect(await string.read(m, slots, {}, 'internal')).toMatchObject({ truncated: true, data: 'vvvvvvvv' });
   for (const invalid of [null, {}, []]) {
-    const bad = adapterManifest.parse({ ...m, reads: [{ ...status, query: { page: invalid } }] });
-    expect((await observer.read(bad, undefined, slots, {}, 'internal')).status).toBe('unavailable');
+    const bad = readModule(m.meta, { ...status, query: { page: invalid } });
+    expect((await observer.read(bad, slots, {}, 'internal')).status).toBe('unavailable');
   }
   expect(fetch).toHaveBeenCalledTimes(2);
 });
@@ -699,12 +715,14 @@ it('admits cross-binding reads and a multipart archive only when pinned by the e
     expect(extractZipArchive(new Uint8Array(await (form.get('file') as File).arrayBuffer())).has('a')).toBe(true);
     return Response.json({ state: 'applied' });
   });
-  for (const query of [{ sha: { $input: 'commitSha' } }, { sha: '{input.commitSha}' }, { sha: 'b'.repeat(40) }]) {
-    const m = adapterManifest.parse({ ...base, input: { commitSha: 'git-commit' },
-      reads: [{ id: 'commit', resourceType: 'repository', binding: 'repo', operation: 'commit', path: '/repos/{resource.repo}/head' }],
-      render: { ...sync, multipart: [{ name: 'file', filename: 'repo.zip', contentType: 'application/zip', archive: {
-        binding: 'repo', resourceType: 'repository', operation: 'archive', path: '/repos/{resource.repo}/archive.zip',
-        query, commitSha: { $input: 'commitSha' } } }] }, interpret: { phasePath: '/state' } });
+  for (const query of [{ sha }, { sha: '{input.commitSha}' }, { sha: 'b'.repeat(40) }]) {
+    const m = adapterModule({ ...base, input: { commitSha: 'git-commit' } }, `
+      export const reads = () => [{id:'commit',resourceType:'repository',binding:'repo',operation:'commit',path:'/repos/{resource.repo}/head'}]
+      export const render = ({input}) => [{method:'POST',path:'/sync',multipart:[{
+        name:'file',filename:'repo.zip',contentType:'application/zip',archive:{
+          binding:'repo', resourceType:'repository',operation:'archive',path:'/repos/{resource.repo}/archive.zip',
+          query:${JSON.stringify(query)},commitSha:input.commitSha}}]}]
+      export const interpret = ({response}) => ({state:response.state})`);
     const opts = options(m, service(sent), { repo: 17 });
     opts.connections = new Map([...opts.connections, ['repo', repository]]);
     const { target, dispatch } = await request(opts, { commitSha: sha });
@@ -729,25 +747,25 @@ it('uses the designated write identity to issue one credential, persists only th
     const ssh = resolveConnection({ binding: 'shell', carrier: 'ssh', host: 'example.org', issuerBindings: ['svc'],
       level: 'confidential', operations: [{ id: 'run', effect, resourceType: 'node', allowedCommands: ['hostname'] }] },
     {}, { sshRunner: async () => ({ exitCode: 1, output: 'short-lived' }) });
-    const m = adapterManifest.parse({ ...base, effect, carrier: 'pipeline', pipeline: [
+    const m = renderModule({ ...base, effect, carrier: 'pipeline', level: 'confidential' },
       { id: 'get', carrier: 'http', operation: 'issue', resourceType: 'issuer', method: 'POST', path: '/auth',
         effect: 'credential-issue', secretOutput: { consumerBinding: 'shell', username: { path: '/name' }, password: { path: '/value' } } },
       { id: 'run', carrier: 'ssh', binding: 'shell', operation: 'run', resourceType: 'node', authFromStep: 'get',
         command: 'hostname', saveTask: true },
-    ] });
+    );
     const session = new ExchangeSession({ connections: new Map([['svc', issuer], ['shell', ssh]]),
       secrets: new EphemeralSecretStore() }, m, {}, {});
     const save = vi.fn();
-    const response = await session.run(m.pipeline!, 'one', async () => undefined, save);
-    expect(response?.ok).toBe(effect === 'write');
+    const response = await session.run('one', async () => undefined, save);
+    expect(response?.ok).toBe(false);
+    expect(response?.definitive).toBe(false);
     expect(save).toHaveBeenCalledExactlyOnceWith('ssh:one', { run: { exitCode: 1 } });
     expect(JSON.stringify(response)).not.toContain('short-lived');
   }
 });
 
 it.each(['rejected', 'stale', 'accepted', 'applied'])('settles %s independently of a success-only predicate', async state => {
-  const m = adapterManifest.parse({ ...base, render: sync, reconcile: { reads: [status], phasePath: '/state' },
-    verify: { $eq: [{ $observed: 'ready' }, true] } });
+  const m = adapterModule(base, syncHooks + 'export const verify = ({observed}) => ({passed:observed.ready===true})');
   let ready = state === 'accepted';
   const opts = options(m, service(async () => Response.json({ state, ready })));
   const { target, dispatch } = await request(opts);
@@ -762,11 +780,12 @@ it.each(['rejected', 'stale', 'accepted', 'applied'])('settles %s independently 
 });
 
 it.each([false, true])('checks alias opt-in, cardinality and applied counts with aliases=%s', async perTargetAliases => {
-  const m = adapterManifest.parse({ ...base, render: sync, units: { countResource: 'ids' }, perTargetAliases,
-    reconcile: { reads: [status], hook: 'result' } });
+  const m = adapterModule({ ...base, units: { countResource: 'ids' }, perTargetAliases }, `
+    export const render = () => [${JSON.stringify(sync)}]
+    export const reconcileReads = () => [${JSON.stringify(status)}]
+    export const reconcile = ({response}) => response`);
   let result = { state: 'applied', applied: 1, perTarget: { a: 'applied', b: 'failed' } as Record<string, string> };
   const opts = options(m, service(async () => Response.json(result)), { ...slots, ids: ['1', '2'] });
-  opts.moduleSource = 'export const result = ({response}) => response';
   const { target, dispatch } = await request(opts);
   await target.send(dispatch);
   const lookup = () => target.lookup(dispatch.effectId);
@@ -866,43 +885,15 @@ if (cmd === 'status') {
       resourceSlots: { stateFile }, args: ['sleep'], timeoutMs: 5000, signal: ac.signal,
     })).rejects.toThrow('CLI_TIMEOUT');
 
-    const m = parseAdapterManifest(`
-id: cli-apply
-version: 1
-binding: tool
-carrier: pinned-cli
-effect: write
-resourceType: svc
-input: { tag: string }
-output: { tag: string }
-reads:
-  - id: live
-    carrier: pinned-cli
-    operation: status
-    args: [status, "{resource.stateFile}"]
-plan:
-  version: { $read: live/version }
-  state: { version: { $read: live/version } }
-render:
-  carrier: pinned-cli
-  binding: tool
-  operation: apply
-  args: [apply, "{resource.stateFile}", "{input.tag}"]
-interpret:
-  phasePath: /phase
-  output: { tag: /tag }
-reconcile:
-  reads:
-    - id: live
-      carrier: pinned-cli
-      operation: status
-      args: [status, "{resource.stateFile}"]
-  phasePath: /phase
-  map: { ready: applied }
-  extract: { tag: /tag }
-  output: { tag: /tag }
-verify: { $eq: [ { $observed: tag }, { $input: tag } ] }
-`, 'cli.yml');
+    const m = adapterModule({ ...base, id: 'cli-apply', binding: 'tool', carrier: 'pinned-cli', resourceType: 'svc',
+      input: { tag: 'string' }, output: { tag: 'string' } }, `
+      export const reads = () => [{id:'live',carrier:'pinned-cli',operation:'status',args:['status','{resource.stateFile}']}]
+      export const plan = ({reads:{live:{version}}}) => ({version,state:{version}})
+      export const render = ({input}) => [{carrier:'pinned-cli',binding:'tool',operation:'apply',args:['apply','{resource.stateFile}',input.tag]}]
+      export const interpret = ({response}) => ({state:response.phase,output:{tag:response.tag}})
+      export const reconcileReads = reads
+      export const reconcile = ({response}) => ({state:response.phase==='ready'?'applied':'unknown',output:{tag:response.tag}})
+      export const verify = ({observed,input}) => ({passed:observed.tag===input.tag})`);
     const opts = options(m, cliConn, { stateFile });
     opts.connections = new Map([['tool', cliConn]]);
     const payloadTag = '$(echo PWNED); v2';
@@ -988,9 +979,16 @@ it('performs real mutual TLS via node:https when mtls auth is configured without
     res.setHeader('content-type', 'application/json');
     res.end(JSON.stringify({ authorized: socket.authorized, cn }));
   });
-  await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+  // In offline mode replace only the TCP wire. Both TLS peers still verify the real certificate chain.
+  const offline = process.env.DETENT_TEST_OFFLINE === '1';
+  const transport = offline ? vi.spyOn(globalAgent, 'createConnection').mockImplementationOnce(options => {
+    const [client, peer] = duplexPair();
+    server.emit('connection', peer);
+    return connectTls({ ...options as ConnectionOptions, socket: client });
+  }) : undefined;
+  if (!offline) await new Promise<void>((resolve, reject) => server.once('error', reject).listen(0, '127.0.0.1', resolve));
   try {
-    const { port } = server.address() as AddressInfo;
+    const port = offline ? 443 : (server.address() as AddressInfo).port;
     const conn = resolveConnection({
       carrier: 'http',
       binding: 'mtls-svc',
@@ -1023,7 +1021,9 @@ it('performs real mutual TLS via node:https when mtls auth is configured without
       operationId: 'whoami', effect: 'read', method: 'GET', pathTemplate: '/whoami', resourceType: 'svc', resourceSlots: {},
     })).rejects.toThrow('READ_FAILED');
   } finally {
-    await new Promise<void>(resolve => server.close(() => resolve()));
+    transport?.mockRestore();
+    server.closeAllConnections();
+    if (server.listening) await new Promise<void>(resolve => server.close(() => resolve()));
   }
 });
 
@@ -1133,8 +1133,8 @@ it('offloads large seals to ArtifactStore, supports async SealBackend without fi
   expect(bounds.parse({ timeoutMs: 300000 }).timeoutMs).toBe(300000);
   expect(() => bounds.parse({ timeoutMs: 300001 })).toThrow();
 
-  const large = await runAdapterHook('export const big = () => ({ text: "a".repeat(200000) })', 'big', {}, { timeoutMs: 2000, maxOutputBytes: 512000 });
-  expect(String(large.text).length).toBe(200000);
+  const large = await runAdapterHook('export const big = () => ({ text: "a".repeat(200000) })', undefined, 'big', {}, { timeoutMs: 2000, maxOutputBytes: 512000 });
+  expect(large).toEqual({ text: 'a'.repeat(200000) });
 
   const key = randomUUID();
   const attemptId = digest('attempt-big') + '.attempt';
@@ -1178,4 +1178,228 @@ it('offloads large seals to ArtifactStore, supports async SealBackend without fi
   expect(await remote.getAsync('D-AABBCCDD.votes')).toHaveLength(1);
   await remote.retireAsync(attemptId);
   expect(await remote.hasAsync(attemptId)).toBe(false);
+});
+
+it('covers Route B carrier fixes: rawPath, HTTP bodies/cursors/auth/origin, CLI HOME/stdin/killpg/definitive/stderr, SSH stdin/effect, and SealBackend target', async () => {
+  const { existsSync, readFileSync: readFs, statSync } = await import('node:fs');
+  // 1. expandPathTemplate rawPath allows / only on opted-in non-resource params
+  expect(expandPathTemplate('/v1/keys/{input.key}', {}, { input: { key: 'team/app/cfg v1' } }, { rawPath: true }))
+    .toBe('/v1/keys/team/app/cfg%20v1');
+  expect(expandPathTemplate('/v1/keys/{input.key}', {}, { input: { key: 'team/app' } }, { rawPath: ['input.key'] }))
+    .toBe('/v1/keys/team/app');
+  expect(() => expandPathTemplate('/v1/keys/{input.key}', {}, { input: { key: 'team/../secret' } }, { rawPath: true }))
+    .toThrow('UNSAFE_SLOT_VALUE');
+  expect(() => expandPathTemplate('/v1/{resource.id}', { id: 'a/b' }, {}, { rawPath: true }))
+    .toThrow('UNSAFE_SLOT_VALUE');
+
+  // 2. Optional *Env missing must not discard auth object; allowInsecureHttp permits internal hosts only
+  const sigv4Conn = resolveConnection({
+    carrier: 'http', binding: 'aws', origin: 'https://s3.example',
+    read: { kind: 'sigv4', accessKeyIdEnv: 'AK', secretAccessKeyEnv: 'SK', sessionTokenEnv: 'ST', region: 'us-east-1', service: 's3' },
+    operations: [{ id: 'get', resourceType: 'obj', effect: 'read', method: 'GET', pathTemplate: '/b' }],
+  }, { AK: 'ak-id', SK: 'sk-val' });
+  expect(sigv4Conn.readAuth).toEqual({ accessKeyId: 'ak-id', secretAccessKey: 'sk-val' });
+
+  const internalHttp = resolveConnection({
+    carrier: 'http', binding: 'prom', origin: 'http://prometheus:9090', allowInsecureHttp: true,
+    operations: [{ id: 'q', resourceType: 'm', effect: 'read', method: 'GET', pathTemplate: '/api/v1/query' }],
+  }, {}, { fetch: async () => Response.json({ ok: true }) });
+  expect((await executeHttpExchange(internalHttp, {
+    operationId: 'q', effect: 'read', method: 'GET', pathTemplate: '/api/v1/query', resourceType: 'm', resourceSlots: {},
+  })).ok).toBe(true);
+  const externalHttp = resolveConnection({
+    carrier: 'http', binding: 'ext', origin: 'http://external.example:80', allowInsecureHttp: true,
+    operations: [{ id: 'q', resourceType: 'm', effect: 'read', method: 'GET', pathTemplate: '/api' }],
+  }, {}, { fetch: async () => Response.json({ ok: true }) });
+  await expect(executeHttpExchange(externalHttp, {
+    operationId: 'q', effect: 'read', method: 'GET', pathTemplate: '/api', resourceType: 'm', resourceSlots: {},
+  })).rejects.toThrow('INVALID_ORIGIN');
+
+  // 3. scrub preserves pagination cursor tokens; body formats text/yaml/merge-patch+json/json-patch+json work
+  const sentHeaders: Record<string, string>[] = [];
+  const sentBodies: string[] = [];
+  const bodyConn = resolveConnection({
+    carrier: 'http', binding: 'api', origin: 'https://api.example',
+    write: { kind: 'bearer', tokenEnv: 'TOK' },
+    secrets: { apiKey: 'INJ_KEY' },
+    operations: [
+      { id: 'list', resourceType: 'r', effect: 'read', method: 'GET', pathTemplate: '/items', allowAnyQuery: true },
+      { id: 'patch', resourceType: 'r', effect: 'write', method: 'PATCH', pathTemplate: '/items/1', allowedSecretInjections: ['/token', '/0/value'] },
+    ],
+  }, { TOK: 'writer-tok', INJ_KEY: 'injected-secret' }, {
+    fetch: async (url, init) => {
+      const u = new URL(String(url));
+      if (init?.method === 'GET') {
+        if (u.searchParams.get('next_token') === 'tok2') {
+          return Response.json({ items: [2], next_page_token: null, access_token: 'strip-me' });
+        }
+        return Response.json({ items: [1], next_page_token: 'tok2', access_token: 'strip-me' });
+      }
+      sentHeaders.push(Object.fromEntries(new Headers(init?.headers).entries()));
+      sentBodies.push(String(init?.body ?? ''));
+      return Response.json({ ok: true });
+    },
+  });
+  const curRes = await executeHttpExchange(bodyConn, {
+    operationId: 'list', effect: 'read', method: 'GET', pathTemplate: '/items', resourceType: 'r', resourceSlots: {},
+    paginate: { mode: 'cursor', maxPages: 3, pageParam: 'page', perPageParam: 'per_page', perPage: 10,
+      nextHeader: 'x-next-page', itemsPath: '/items', nextCursorPath: '/next_page_token', cursorParam: 'next_token' },
+  });
+  expect(curRes.data).toEqual([1, 2]);
+  const patchBodies: Pick<import('../exchange/http.ts').HttpExchangeRequest,
+    'text' | 'yaml' | 'mergePatchJson' | 'jsonPatchJson' | 'secretInjections'>[] = [
+    { text: 'hello plain' },
+    { yaml: 'kind: ConfigMap\n' },
+    { mergePatchJson: { token: 'placeholder' }, secretInjections: { '/token': 'apiKey' } },
+    { jsonPatchJson: [{ op: 'replace', path: '/a', value: 'x' }], secretInjections: { '/0/value': 'apiKey' } },
+  ];
+  for (const body of patchBodies) {
+    await executeHttpExchange(bodyConn, {
+      operationId: 'patch', effect: 'write', method: 'PATCH', pathTemplate: '/items/1', resourceType: 'r', resourceSlots: {}, ...body,
+    });
+  }
+  expect(sentHeaders.map(h => h['content-type'])).toEqual([
+    'text/plain; charset=utf-8', 'application/yaml', 'application/merge-patch+json', 'application/json-patch+json',
+  ]);
+  expect(sentBodies[2]).toContain('injected-secret');
+  expect(sentBodies[3]).toContain('injected-secret');
+
+  // 4. CLI: isolated 0700 HOME/TMPDIR, stdin passthrough, definitiveExitCodes, stderr truncation not blocking JSON stdout, killpg
+  const cliDir = scratch();
+  const pidFile = join(cliDir, 'grandchild.pid');
+  const cliBin = join(cliDir, 'cli.mjs');
+  writeFileSync(cliBin, `#!/usr/bin/env node
+import { readFileSync, statSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+const cmd = process.argv[2];
+if (cmd === 'echo') {
+  const stdin = readFileSync(0, 'utf8');
+  console.log(JSON.stringify({ home: process.env.HOME, tmp: process.env.TMPDIR,
+    homeMode: (statSync(process.env.HOME).mode & 0o777), tmpMode: (statSync(process.env.TMPDIR).mode & 0o777), stdin }));
+} else if (cmd === 'noisy') {
+  process.stderr.write('E'.repeat(2048));
+  console.log(JSON.stringify({ ok: true }));
+} else if (cmd === 'fail2') {
+  process.exit(2);
+} else if (cmd === 'grandchild') {
+  const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{}, 15000)'], { stdio: 'ignore' });
+  writeFileSync(process.argv[3], String(child.pid));
+  setTimeout(() => {}, 15000);
+}
+`, { mode: 0o755 });
+  chmodSync(cliBin, 0o755);
+  const cliConn = resolveConnection({
+    carrier: 'pinned-cli', binding: 'cli', binary: cliBin,
+    staticEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin' },
+    operations: [
+      { id: 'echo', resourceType: 's', effect: 'read', argsTemplate: ['echo'] },
+      { id: 'noisy', resourceType: 's', effect: 'read', argsTemplate: ['noisy'] },
+      { id: 'fail2', resourceType: 's', effect: 'write', argsTemplate: ['fail2'] },
+      { id: 'grandchild', resourceType: 's', effect: 'read', argsTemplate: ['grandchild', '{resource.pidFile}'] },
+    ],
+  }, {});
+  const echoRes = await executePinnedCli(cliConn, {
+    operationId: 'echo', effect: 'read', resourceType: 's', resourceSlots: {}, args: ['echo'], stdin: 'payload-in',
+  });
+  const echoData = echoRes.data as { home: string; tmp: string; homeMode: number; tmpMode: number; stdin: string };
+  expect(echoData).toMatchObject({ homeMode: 0o700, tmpMode: 0o700, stdin: 'payload-in' });
+  expect(existsSync(echoData.home)).toBe(false);
+  expect(existsSync(echoData.tmp)).toBe(false);
+  expect(statSync(cliDir).isDirectory()).toBe(true);
+  const noisyRes = await executePinnedCli(cliConn, {
+    operationId: 'noisy', effect: 'read', resourceType: 's', resourceSlots: {}, args: ['noisy'], maxOutputBytes: 128,
+  });
+  expect(noisyRes.data).toEqual({ ok: true });
+  expect(noisyRes.truncated).toBe(true);
+  const defRes = await executePinnedCli(cliConn, {
+    operationId: 'fail2', effect: 'write', resourceType: 's', resourceSlots: {}, args: ['fail2'], definitiveExitCodes: [2],
+  });
+  expect(defRes).toMatchObject({ ok: false, exitCode: 2, definitive: true });
+  const indefRes = await executePinnedCli(cliConn, {
+    operationId: 'fail2', effect: 'write', resourceType: 's', resourceSlots: {}, args: ['fail2'],
+  });
+  expect(indefRes).toMatchObject({ ok: false, exitCode: 2, definitive: false });
+  await expect(executePinnedCli(cliConn, {
+    operationId: 'grandchild', effect: 'read', resourceType: 's', resourceSlots: { pidFile },
+    args: ['grandchild', pidFile], timeoutMs: 250,
+  })).rejects.toThrow('CLI_TIMEOUT');
+  if (existsSync(pidFile)) {
+    const grandchildPid = Number(readFs(pidFile, 'utf8').trim());
+    await new Promise(r => setTimeout(r, 100));
+    expect(() => process.kill(grandchildPid, 0)).toThrow();
+  }
+
+  // 5. Read-only SSH step inside a write adapter respects step.effect; SSH stdin passes through
+  const captured: { stdin?: string | Uint8Array } = {};
+  const sshConn = resolveConnection({
+    carrier: 'ssh', binding: 'sh', host: 'node.example', auth: { kind: 'static-key', privateKeyEnv: 'SSH_KEY', usernameEnv: 'SSH_USER' },
+    operations: [{ id: 'inspect', effect: 'read', resourceType: 'n', allowedCommands: ['cat'] }],
+  }, { SSH_KEY: 'priv-key', SSH_USER: 'ops' }, {
+    sshRunner: async args => { captured.stdin = args.stdin; return { exitCode: 0, output: 'ok' }; },
+  });
+  const mixed = renderModule({ ...base, carrier: 'pipeline' },
+    { id: 'r', carrier: 'ssh', binding: 'sh', operation: 'inspect', resourceType: 'n',
+      effect: 'read', command: 'cat', stdin: 'hello-stdin' });
+  const mixSession = new ExchangeSession({ connections: new Map([['sh', sshConn]]), secrets: new EphemeralSecretStore() }, mixed, {}, {});
+  const mixRes = await mixSession.run('n1', async () => undefined);
+  expect(mixRes?.ok).toBe(true);
+  expect(captured.stdin).toBe('hello-stdin');
+
+  // 6. createAdapterTarget / sealedTarget uses SealBackend without touching filesystem stateDir
+  const store = new Map<string, { body: string; mac: string }>();
+  const sealBackend: SealBackend = {
+    async putOnce(id, body, mac) { if (!store.has(id)) store.set(id, { body, mac }); },
+    async get(id) { return store.get(id); },
+    async has(id) { return store.has(id); },
+    async retire(id) { store.delete(id); },
+    async putFence(scope, _epoch, body, mac) { store.set(scope + '.fence', { body, mac }); },
+    async withLock(_key, fn) { return await fn(); },
+  };
+  const m = adapterModule(base, syncHooks);
+  const targetOpts: AdapterTargetOptions = {
+    ...options(m, service(async () => Response.json({ state: 'applied' }))),
+    stateDir: '/nonexistent-dir-must-not-be-used',
+    sealBackend,
+  };
+  const { target, dispatch } = await request(targetOpts);
+  await target.send(dispatch);
+  expect(await target.lookup(dispatch.effectId)).toMatchObject({ applied: 1, result: 'applied' });
+  expect([...store.keys()].some(k => k.endsWith('.attempt'))).toBe(true);
+});
+
+it('admits pinned-cli workdirRepo only for opted-in operations and cleans the read-only commit snapshot', async () => {
+  const { repo, commit } = repository();
+  const revision = commit({ 'build/target': 'pinned' });
+  commit({ 'build/target': 'newer' });
+  const binary = join(scratch(), 'inspect');
+  writeFileSync(binary, `#!/usr/bin/env node
+import { readFileSync, statSync } from 'node:fs';
+console.log(JSON.stringify({ cwd: process.cwd(), text: readFileSync('target', 'utf8'),
+  writeBits: (statSync('target').mode | statSync('.').mode) & 0o222 }));
+`, { mode: 0o755 });
+  const check = vi.fn(async () => undefined);
+  const run = (allowRepoSnapshot?: boolean, subpath = 'build', ref = revision) => {
+    const connection = resolveConnection({ binding: 'tool', carrier: 'pinned-cli', binary,
+      staticEnv: { PATH: process.env.PATH ?? '/usr/bin:/bin' }, operations: [
+        { id: 'inspect', effect: 'read', resourceType: 'tree', ...(allowRepoSnapshot !== undefined && { allowRepoSnapshot }) },
+      ] }, {});
+    const adapter = renderModule({ id: 'inspect', binding: 'tool', carrier: 'pinned-cli', version: 1,
+      effect: 'read', resourceType: 'tree' }, { carrier: 'pinned-cli', binding: 'tool', operation: 'inspect',
+        workdirRepo: { repoSlot: 'source', commitSha: ref, subpath } });
+    const session = new ExchangeSession({ connections: new Map([['tool', connection]]), secrets: new EphemeralSecretStore(),
+      repos: new Map([['repo', repo]]) }, adapter, { source: 'repo' }, { ref });
+    return session.run('target', check);
+  };
+  await expect(run()).rejects.toThrow('REPO_SNAPSHOT_DENIED');
+  await expect(run(false)).rejects.toThrow('REPO_SNAPSHOT_DENIED');
+  await expect(run(true, '../outside')).rejects.toThrow('INVALID_REPO_PATH');
+  await expect(run(true, 'build', 'HEAD')).rejects.toThrow();
+  const result = await run(true);
+  expect(result).toMatchObject({ ok: true, data: { text: 'pinned', writeBits: 0 } });
+  const cwd = (result?.data as { cwd: string }).cwd;
+  expect(cwd).toMatch(/\/build$/);
+  expect(existsSync(join(cwd, '..'))).toBe(false);
+  expect(readFileSync(join(repo, 'build/target'), 'utf8')).toBe('newer');
+  symlinkSync(scratch(), join(repo, 'escape'));
+  await expect(run(true, 'escape', commit({ 'build/target': 'linked' }))).rejects.toThrow('INVALID_REPO_PATH');
 });

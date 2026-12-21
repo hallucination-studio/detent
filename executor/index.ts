@@ -10,25 +10,23 @@ export type { Target, Dispatch, Baseline, Evidence } from './connectors/target.t
 export type { Policy, Registration } from './connectors/registry.ts';
 export { renderApprovalCard, renderReceiptCard } from './cards.ts';
 export { registerHubSkillProvider } from './lab/skills.ts';
-export { resolveRepoRevision, syncRepoMirror } from './connectors/git.ts';
+export { resolveRepoRevision, syncRepoMirror, syncRepoRefs } from './connectors/git.ts';
 export * from './hub.ts';
 export * from './hub-revision.ts';
-export { createExecutorClient, createExecutorServer, type ExecutorService } from './service.ts';
+export { createExecutorClient, createExecutorServer } from './service.ts';
 export { RELAY_MIGRATIONS_DIR } from './relay/migrations.ts';
 export * from './relay/store.ts';
+export * from './relay/delivery-store.ts';
 export * from './relay/control-plane.ts';
 export * from './access.ts';
 export * from './artifact-store.ts';
-export * from './plan-template.ts';
 export { buildZipArchive, extractZipArchive } from './connectors/zip.ts';
 export {
   evaluateCapabilityCheck,
-  evaluateDeclarativePolicy,
   evaluateHubGovernance,
   tightenApprovalPolicy,
 } from './policy-eval.ts';
 export { authorityFromVerifier } from './change.ts';
-export * from './plan.ts';
 export * from './adapters/json-safety.ts';
 export * from './adapters/isolate.ts';
 export * from './adapters/schema.ts';
@@ -38,6 +36,7 @@ export * from './exchange/auth-recipes.ts';
 export * from './exchange/secrets.ts';
 export * from './exchange/cli.ts';
 export * from './exchange/ssh.ts';
+export * from './exchange/sql.ts';
 export * from './exchange/archive.ts';
 export { executeHttpExchange } from './exchange/http.ts';
 export * from './exchange/target.ts';

@@ -66,7 +66,6 @@ it('rejects library-barrel knip entries and cron-parser ignoreDependencies', () 
       'executor/main.ts',
       'effects/src/kill-switch-server.ts',
       'runtime/src/runtime/main.ts',
-      'runtime/src/helper/main.ts',
       'scripts/*.ts',
       'scripts/apply-migrations.ts',
       'colleague/soul.ts',
@@ -82,6 +81,8 @@ it('rejects library-barrel knip entries and cron-parser ignoreDependencies', () 
     .toContain('library barrel');
   expect(inspectKnipConfig(JSON.stringify({ entry: ['channels/gitlab/index.ts'] }))[0])
     .toContain('library barrel');
+  expect(inspectKnipConfig(JSON.stringify({ entry: ['runtime/src/helper/main.ts'] }))[0])
+    .toContain('not an allowed process or dynamic Cordis entry');
   expect(inspectKnipConfig(JSON.stringify({ entry: ['executor/hub.ts'] }))[0])
     .toContain('not an allowed process or dynamic Cordis entry');
   expect(inspectKnipConfig(JSON.stringify({ entry: ['executor/main.ts'], ignoreDependencies: ['cron-parser'] }))[0])
@@ -146,12 +147,34 @@ it('keeps vendor vocabulary outside the executor and its protocol modules', () =
   const file = 'executor/connectors/custom.ts';
   for (const word of ['JumpServer', 'jumpserver_v4', 'JMS', 'Helm', 'Ansible', 'KoKo', 'argo_cd', 'GitlabOps', 'gitlab_ops', 'Jenkins', 'Harbor', 'Feishu', 'Lark'])
     expect(inspectSource(file, '// ' + word)).toContain(file + ':1 vendor coupling in kernel');
-  for (const path of ['exchange/http', 'adapters/schema', 'relay/store', 'connectors/registry', 'hub', 'plan', 'observe',
+  for (const path of ['exchange/http', 'adapters/schema', 'relay/store', 'connectors/registry', 'hub', 'adapters/runner', 'observe',
     'execution', 'proposals', 'service', 'change', 'seal', 'policy-eval']) {
     const file = 'executor/' + path + '.ts';
     expect(inspectSource(file, "const kind = 'GitHub'")).toContain(file + ':1 vendor coupling in pure kernel');
     expect(inspectSource(file, 'class GitLabObserver {}')).toContain(file + ':1 vendor coupling in pure kernel');
     expect(inspectSource(file, "const kind = 'adapter'; const helmet = true;")).toEqual([]);
   }
+  for (const path of ['channels/engine.ts', 'channels/approvals.ts']) {
+    expect(inspectSource(path, "const kind = 'gitlab'")).toContain(path + ':1 vendor coupling in shared channel layer');
+    expect(inspectSource(path, "const kind = 'jumpserver'")).toContain(path + ':1 vendor coupling in shared channel layer');
+    expect(inspectSource(path, "const kind = 'adapter'")).toEqual([]);
+  }
   expect(inspectSource('channels/gitlab/target.ts', "const kind = 'gitlab'")).toEqual([]);
+});
+
+it('prevents removed DSLs from returning in source or preset files', () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsl-guard-'));
+  try {
+    const paths = ['executor/a.ts', 'channels/b.js', 'colleague/a.mjs', 'runtime/c.ts', 'examples/hub-presets/adapters/a.mjs'];
+    for (const id of ['evaluateExpr', '$fromStep', '$runtimeFact', '$concat', '$read', '$step', 'prepareComposite', 'evaluateDeclarativePolicy',
+      'DeclarativePolicyRule', 'hubPlans', 'hubPolicies', 'prepare_plan', 'observe_plan'])
+      for (const file of paths) expect(inspectSource(file, '// ' + id).join()).toContain('forbidden DSL');
+    for (const file of ['x/hub/plans/p.json', 'adapters/api/read.yml', 'x/hub/policies/team/r.yaml',
+      'adapters/cli/connections.example.json', 'x/hub/projects/app.yaml', 'adapters/api/test.mjs']) {
+      const path = join(root, 'examples/hub-presets', file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, file.endsWith('.mjs') ? 'evaluateExpr()' : '{}');
+    }
+    expect(checkArchitecture(root).filter(s => s.includes('forbidden DSL'))).toHaveLength(4);
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

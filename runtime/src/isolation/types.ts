@@ -14,6 +14,9 @@ export interface IsolationSpec {
   caCerts?: string[];
   /** Optional validated per-project toolchain image used by Linux rootless container execution. */
   labImage?: string;
+  labResources?: { cpus: number; memoryMb: number; pidsLimit: number };
+  /** Optional host Unix domain socket relayed read-only as a single fixed destination for internal package mirrors. */
+  artifactProxySocket?: string;
   allowedEndpoints?: readonly { host: string; port: number }[];
 }
 
@@ -36,7 +39,8 @@ export const labEnvironment = ['HOME', 'TMPDIR', 'LANG', 'DSH_HOME', 'DSH_TELEME
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'DETENT_MODEL_PROXY_URL', 'DETENT_MODEL_SESSION_TOKEN',
   'DETENT_MODEL_PROVIDER', 'DETENT_MODEL_NAME',
   'DETENT_OBSERVE_URL', 'DETENT_OBSERVE_TOKEN', 'DETENT_CONTEXT_FILE', 'DETENT_SKILLS_DIR',
-  'DETENT_HISTORY_DIR', 'DETENT_SHARED_EXPERIENCE_DIR', 'DETENT_ROOM_STORAGE', 'DETENT_ROOM_SKILLS'];
+  'DETENT_HISTORY_DIR', 'DETENT_SHARED_EXPERIENCE_DIR', 'DETENT_EXPERIENCE_ALLOWED_SCOPES',
+  'DETENT_ROOM_STORAGE', 'DETENT_ROOM_SKILLS'];
 
 export function endpoints(spec: IsolationSpec) {
   return (spec.allowedEndpoints ?? []).map(({ host, port }) => {
@@ -80,10 +84,13 @@ export function launcher(label: string, shellPlugin: string,
     ].join('\n'), { mode: 0o400 });
     const dshBin = join(dir, 'launch.mjs');
     const cmd = command(patch, dir);
+    const path = label === 'macos-seatbelt'
+      ? '/opt/homebrew/bin:/usr/local/bin:/Library/Developer/CommandLineTools/usr/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+      : '/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin';
     writeFileSync(dshBin, 'const argv = ' + JSON.stringify(cmd) + ';\n' +
       'const allowed = new Set(' + JSON.stringify(labEnvironment) + ');\n' +
       'const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => allowed.has(k)));\n' +
-      'env.PATH = "/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin";\n' +
+      'env.PATH = ' + JSON.stringify(path) + ';\n' +
       'process.execve(argv[0], [...argv, ...process.argv.slice(2)], env);\n', { mode: 0o400 });
     return { dshBin, extraPatches: [patch], describe: () => label, cleanup };
   } catch (error) {

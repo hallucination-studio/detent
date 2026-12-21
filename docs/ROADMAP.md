@@ -1,6 +1,6 @@
 # 实施路线与验收
 
-**Phase A 已保留基础设施。下面三步按独立可观察的结果验收。** 工具调用次数、模型自评和一张成功截图都不能证明交付。
+**工程实现、隔离边界和真实交付分别验收。** 工具调用次数、模型自评和一张成功截图都不能证明交付。
 
 | 今天在仓内 | 目标归属 |
 | --- | --- |
@@ -15,20 +15,23 @@
 
 ## 通用原语与双栈预设
 
-已完成五种内核原语的职责拆分、L1 连接上限、六目录 hub、带类型的跨步输出和断线查证。[双栈预设](../examples/hub-presets/README.md)共用一套 GitLab 和监控适配器。默认通过 JumpServer 作业中心更新、KoKo 巡检，也可切到 Argo CD 手动同步或自动同步。载体接口的开放范围见[核心架构](CORE.md)。
+已完成五种内核原语的职责拆分、L1 连接上限、五目录 hub、原子变更回执和断线查证。[双栈预设](../examples/hub-presets/README.md)共用一套 GitLab 和监控适配器。默认通过 JumpServer 作业中心更新、KoKo 巡检，也可切到 Argo CD 手动同步或自动同步。载体接口的开放范围见[核心架构](CORE.md)。
 
 [离线双栈测试](../executor/tests/dual-stack-presets.test.ts)从临时 Git 仓加载实际清单，验证同一内核的请求、回读、隔离、故障恢复和发送次数。外部目标与账本使用故障注入夹具。真实数据库、独立止血、物理隔离和真实交付另行取证。
 
 **内网验收待接入。** 从空 hub 开始，用真实模型、沙箱、GitLab、JumpServer 和构建流水线依次核实 order_api 的项目及基础设施接入、业务 MR 与 CI 自愈、dev 到 main 晋级、跨入口发版与流程学习、Ansible 变更、巡检及存活服务改配。以目标侧状态和未受影响样本为准，六阶段尚未在内网验收。
 
-## 3-Zone 演进与控制面 HA 收敛状态
+## Phase 4 实现与待验收项
 
-已完成代码基线与架构收敛（离线/单测、MySQL 集成测试与真实内网验收严格分开报告）：
-- **载体与执行边界收敛**：实现真实零 Shell `pinned-cli` 载体（`executor/exchange/cli.ts`，`baseline → apply → verify`），修补 `oauth2-client-credentials`（真实换票 + TTL 缓存 + 脱敏）、`mtls`（真实 `node:https` 双向 TLS）、`static-ssh`（`0600` 密钥临时目录）与 `sigv4`（`host` + RFC3986 查询串），支持 `page`/`cursor`/`link` 分页；抬高隔离纯函数默认上限至 2 MiB / 5000ms、连接器超时至 300s；`Seals` 接入 `SealBackend` 与 `ArtifactStore`（512 KiB 内联阈值）；`channels/` 与 `executor/main.ts` 已移除 `gateway()`（`detent-cas-v1`）生产回退（`targetHandler`/`gateway` 仅留作安全单测夹具）。
-- **Runtime / Lab / Colleague 收敛**：删除 4 个占位驱动（`host-allocator`、`k8s-pod`、`reverse-pool`、`vm-ssh`），仅保留 `linux-rootless`（支持 `hub` 项目级 `labImage`）与 `macos-seatbelt`；`runtime/src/runtime/main.ts` 升级为真实 Zone 2 stdio JSON-RPC 服务；`executor/lab/workspace.ts` 接入 `ExecutionSshService`、`MuxSession`、`RuntimeBridge`、`SessionStore`、`stageHubSkills` 及通用 Git 快照克隆（`resolveRepoRemote`/`canAccessRepo`，与 GitLab 解耦）；接线 `ExperienceStore.search()`、`FieldMap` 元数据 TTL、`CheckEvidence` 与放宽后的提案上限（2 MiB / 512 文件 / `100755` / `allowBinary`）。
-- **Hub 治理与 HA 控制面收敛**：`hub` 文件上限提至 512 KiB，开放 `skills/<name>/` 安全嵌套目录、`labImage`、`schedules`（`cron-parser` 校验）与非数字 VCS `projectId`；强制执行 `policies`（`evaluateHubGovernance`）、`audiences`（`AccessResolver`）与 `plans`（`observe_plan`/`prepare_plan`）；新增 [003_triggers.sql](../executor/migrations/003_triggers.sql)（`schedule_fires`）；在真实入口接线 `MysqlWebhookInbox`（删除本地 `channels/gitlab/inbox.ts`）、`DeliveryOutbox`、`ReconcileQueue`（替代内存 81s 定时器）、`SessionWriterLeaseStore`（单调 `cases.session_writer_epoch`）、`MysqlSealStore` + `ArtifactStore`、`ScheduleFireStore`、`backfillVisibleHistory` 与 `channels/labels.ts`；修复组合步骤 `advance()` 续推、跨范围 `onCardSettled`、内部 Note CI 自愈 `sourceNoteId`、`dev → main` 失败回写及 GitLab MR 审批热加载（移除 `HUB_REVISION_PINNED` 与 `DETENT_HUB_ALLOW_UNVERIFIED_RELOAD`）。
-- **多通道与触发器**：上线通用 Webhook `POST /webhooks/:source`、`cron-parser` 定时调度器与签名 HTTP Webhook IM 通道（`channels/im/main.ts`、`npm run start:im`）；补充 `examples/hub-presets/adapters/gitlab/create-project.yaml` 与 `adapters/pinned-cli/` 示例；收紧 `knip.json`（移除全部 `*/index.ts` barrel 与 `cron-parser` ignore）和 `scripts/lint-guard.ts`（静态拦截 barrel entry、`cron-parser` ignore、`detent-cas-v1` 网关耦合、`ALLOW_UNVERIFIED_RELOAD` 及占位标记）。
-- **待外部环境单独验收项（诚实边界）**：本轮环境中远程 MySQL `192.168.242.116:13306` 不可达（`ETIMEDOUT`），`control-plane.integration.test.ts`、`relay.integration.test.ts`、`mysql-execution.integration.test.ts`、`clearinghouse.integration.test.ts`、`kill-switch-server.integration.test.ts` 与 `storage/tests/mysql.integration.test.ts` 需在可达的专用 MySQL 8 测试实例通过 `npm run test:integration` 重跑；Linux Rootless 物理隔离与内网真实模型 + 真实 GitLab / JumpServer / 构建流水线的 `order_api` 全生命周期北极星验收仍待单独取证。
+- hub 的 YAML 和 JSON 只用于 `rootOwners`、`projects/`、`audiences/` 静态登记。协议与门禁分别由 `adapters/` 和 `policies/` 的 `.mjs` 纯函数提供。DSH 通过 `skills/`、`run_observe_code` 和 `workflow-ptc` 编排任务。
+- 收件箱并发有界，同一会话串行。按时隙创建定时 Case，按到期时间轮询，按配置筛选终态事件。过期对账先只读查证，再更新卡片。跨副本讨论防重使用共享封存。
+- Lab 支持挂载 DSH、只读制品代理和已提交候选。远程执行端支持签名 IM 审批、只读 hub 摘要和受限错误码。
+
+| 尚未完成的验收 | 所需证据 |
+| --- | --- |
+| 专用 MySQL 8 | 运行 `npm run test:integration`，保留本轮临时库、并发租约、账本、独立止血与清理记录。 |
+| Linux Rootless 物理隔离 | 在真实容器核验只读挂载、回环转接、宿主隔离、任意外网拒绝和退出清理。启动参数测试只证明配置。 |
+| `order_api` 六阶段 | 按上文从空 hub 开始，用真实模型、沙箱、GitLab、JumpServer 和构建流水线，逐项记录目标侧结果、反例与未受影响样本。 |
 
 ## Step 1 · 证明它真的会干活
 

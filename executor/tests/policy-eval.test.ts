@@ -1,9 +1,38 @@
+import { adapterModule, moduleSource } from './adapter-fixture.ts';
 import { expect, it } from 'vitest';
-import { evaluateCapabilityCheck, evaluateDeclarativePolicy, evaluateHubGovernance, tightenApprovalPolicy, verifyHubEvolution, loadHubRepository,
+import { evaluateCapabilityCheck, evaluateHubGovernance, tightenApprovalPolicy, verifyHubEvolution, loadHubRepository,
   type HubProjectSpec } from '../index.ts';
 import { repository } from './hub-fixture.ts';
+import { adapterCapabilitiesSchema, deriveAdapterCapabilities } from '../adapters/schema.ts';
 
 const input = { operation: 'promote', project: 'one', timestampIso: '2026-03-06T14:00:00Z' };
+it('derives adapter guard semantics and clamps unsupported reconciliation claims', () => {
+  const base = { id: 'sync', binding: 'svc', version: 1, carrier: 'http', resourceType: 'app', effect: 'write' };
+  const derive = (hooks: string, fields = {}) => deriveAdapterCapabilities(adapterModule({ ...base, ...fields }, hooks));
+  const read = 'export const reads = () => []; export const plan = () => ({});';
+  const reconcile = 'export const reconcile = () => ({ state: "unknown" });';
+  expect(derive('')).toEqual({ cas: 'none', idempotency: 'none', reconcilable: false });
+  expect(derive(read + reconcile)).toEqual({ cas: 'precheck', idempotency: 'none', reconcilable: true });
+  const capabilities = { cas: 'native', idempotency: 'request-key', reconcilable: true, rollbackAdapterId: 'svc.rollback' };
+  expect(derive(read, { capabilities })).toEqual({ ...capabilities, reconcilable: false });
+  expect(derive(reconcile, { capabilities })).toEqual(capabilities);
+  expect(derive('export const verify = () => ({passed: true});', { effect: 'probe' }).reconcilable).toBe(true);
+  expect(() => adapterCapabilitiesSchema.parse({ ...capabilities, extra: true })).toThrow();
+});
+
+it('requires a human for weak target capabilities even when delegation is allowed', async () => {
+  const evaluate = (cas: 'none' | 'native', idempotency: 'none' | 'request-key', reconcilable: boolean) =>
+    evaluateHubGovernance({ checks: [], matchScopes: [],
+      evalInput: input, base: { eligibleApprovers: ['owner'], minDistinctApprovers: 1 },
+      capabilities: { cas, idempotency, reconcilable } });
+  for (const result of [await evaluate('native', 'request-key', false), await evaluate('none', 'none', true)])
+    expect(result).toMatchObject({ allowed: true, requiresHuman: true, verdicts: expect.arrayContaining([
+      { verdict: 'require', reason: 'WEAK_TARGET_CAPABILITY_REQUIRES_HUMAN' },
+    ]) });
+  for (const result of [await evaluate('native', 'none', true), await evaluate('none', 'request-key', true)])
+    expect(result).toMatchObject({ allowed: true, requiresHuman: false });
+});
+
 it('runs pass, explicit refusal and Friday quorum checks with only the frozen input', async () => {
   const check = (body: string) => evaluateCapabilityCheck('export default (input) => (' + body + ')', input);
   expect(await check(`{ verdict: Object.isFrozen(input) ? 'pass' : 'refuse' }`)).toEqual({ verdict: 'pass' });
@@ -18,7 +47,7 @@ it.each(["await fetch('http://127.0.0.1:1')", "await import('node:fs')", "await 
   'while(true){}', 'return {verdict:"pass",unknown:1}', 'return {verdict:"require",minDistinctApprovers:0}',
   'return {verdict:"unrecognized"}', 'return {verdict:"pass",reason:"x".repeat(66000)}'])('fails closed on %s', async body => {
   const start = Date.now();
-  const result = await evaluateCapabilityCheck(`export default async () => { ${body}; return {verdict:'pass'} }`, input);
+  const result = await evaluateCapabilityCheck(`export default async () => { ${body}; return {verdict:'pass'} }`, input, 300);
   expect(result).toEqual({ verdict: 'refuse', reason: 'CAPABILITY_CHECK_FAILED' });
   expect(Date.now() - start).toBeLessThan(1000);
 });
@@ -62,8 +91,9 @@ it('loads pinned projects, SOP scripts, capability checks, templates and environ
     'skills/check/SKILL.md': '---\nname: check\ndescription: Verify changes\n---\nRead the result.',
     'skills/check/scripts/check.sh': 'echo ok',
     'policies/git/checks/freeze.mjs': "export default () => ({verdict:'pass'})",
-    'adapters/ops/templates/check.json': JSON.stringify({ version: 1, resourceType: 'node', binding: 'ops',
-      id: 'inspect', carrier: 'http', effect: 'read', reads: [{ id: 'job', operation: 'inspect', path: '/node' }] }),
+    'adapters/ops/templates/check.mjs': moduleSource({ version: 1, resourceType: 'node', binding: 'ops',
+      id: 'inspect', carrier: 'http', effect: 'read' },
+      "export const reads = () => [{ id: 'job', operation: 'inspect', path: '/node' }]"),
   });
   const hub = loadHubRepository(repo.repo, sha, {}, { MON_READ_TOKEN: 'host-only' });
   expect(hub.hubProjects).toEqual([spec]);
@@ -84,7 +114,7 @@ it.each([['skills/one/scripts/x.sh', 'Bearer secret-credential'], ['policies/tes
   expect(() => loadHubRepository(repo.repo, sha)).toThrow();
 });
 
-it('stages scripts with mode 0400 inside the Lab read-only skill tree', async () => {
+it('stages scripts with mode 0500 inside the Lab read-only skill tree', async () => {
   const { statSync, readFileSync } = await import('node:fs');
   const { join } = await import('node:path');
   const { openLab } = await import('../index.ts');
@@ -101,64 +131,43 @@ it('stages scripts with mode 0400 inside the Lab read-only skill tree', async ()
       content = readFileSync(script, 'utf8');
       throw Error('END_BEFORE_LAUNCH');
     } } }, identity, async () => true)).rejects.toThrow('END_BEFORE_LAUNCH');
-  expect(mode).toBe(0o400);
+  expect(mode).toBe(0o500);
   expect(content).toBe('echo pinned');
 });
 
-it('evaluates declarative hub/policies rules alongside checks and only tightens', async () => {
-  const rules = [
-    {
-      id: 'prod-guard',
-      environments: ['prod'],
-      minApprovers: 2,
-      requiredApprovers: ['a', 'b'],
-      delegation: 'deny' as const,
-      allowedPaths: ['charts/**'],
-      blockedPaths: ['charts/secrets.yaml'],
-      timeWindows: [{ days: [5], startHourUtc: 12, endHourUtc: 20, effect: 'refuse' as const, reason: 'FRIDAY_FREEZE' }],
-    },
-    { id: 'wrap-window', timeWindows: [{ startHourUtc: 22, endHourUtc: 6, effect: 'require' as const, minApprovers: 3 }] },
+it('applies scoped path, quorum and freeze checks monotonically in isolated modules', async () => {
+  const checks = [
+    { scope: 'other', source: "export default () => ({ verdict: 'refuse' })" },
+    { scope: 'svc', source: `export default ({timestampIso, changedPaths, environment}) => {
+      if (environment !== 'prod') return { verdict: 'pass' };
+      if (changedPaths.some(p => !p.startsWith('charts/') || p === 'charts/secrets.yaml'))
+        return { verdict: 'refuse', reason: 'PATH_DENIED' };
+      const date = new Date(timestampIso), hour = date.getUTCHours();
+      return date.getUTCDay() === 5 && hour >= 12 && hour < 20 ? { verdict: 'refuse', reason: 'FRIDAY_FREEZE' } :
+        { verdict: 'require', requiredApprovers: ['a','b'], minDistinctApprovers: 2 };
+    }` },
+    { scope: 'global', source: `export default ({timestampIso}) => {
+      const hour = new Date(timestampIso).getUTCHours();
+      return hour >= 22 || hour < 6 ? { verdict: 'require', minDistinctApprovers: 3 } : { verdict: 'pass' };
+    }` },
   ];
-  // Friday freeze window refuses
-  expect(evaluateDeclarativePolicy(rules, {
-    operation: 'deploy', project: 'svc', environment: 'prod', timestampIso: '2026-03-06T14:00:00Z',
-    changedPaths: ['charts/values.yaml'],
-  }).some(v => v.verdict === 'refuse' && v.reason === 'FRIDAY_FREEZE')).toBe(true);
-
-  // Blocked path refuses
-  expect(evaluateDeclarativePolicy(rules, {
-    operation: 'deploy', project: 'svc', environment: 'prod', timestampIso: '2026-03-03T10:00:00Z',
-    changedPaths: ['charts/secrets.yaml'],
-  }).some(v => v.verdict === 'refuse' && v.reason === 'PATH_BLOCKED:prod-guard')).toBe(true);
-
-  // Disallowed path refuses
-  expect(evaluateDeclarativePolicy(rules, {
-    operation: 'deploy', project: 'svc', environment: 'prod', timestampIso: '2026-03-03T10:00:00Z',
-    changedPaths: ['src/app.ts'],
-  }).some(v => v.verdict === 'refuse' && v.reason === 'PATH_NOT_ALLOWED:prod-guard')).toBe(true);
-
-  // Combined governance enforces both declarative wrap-around rule and scripted check
-  const res = await evaluateHubGovernance({
-    rules,
-    checks: [{ scope: 'svc', source: "export default () => ({ verdict: 'require', requiredApprovers: ['a', 'b', 'c'] })" }],
-    matchScopes: ['svc'],
-    evalInput: {
-      operation: 'deploy', project: 'svc', environment: 'prod', timestampIso: '2026-03-03T23:00:00Z',
-      changedPaths: ['charts/values.yaml'],
-    },
+  const check = (timestampIso: string, path = 'charts/values.yaml') => evaluateHubGovernance({
+    checks, matchScopes: ['global', 'svc'], evalInput: { ...input, environment: 'prod', timestampIso, changedPaths: [path] },
     base: { eligibleApprovers: ['a', 'b', 'c'], minDistinctApprovers: 1 },
   });
-  expect(res).toEqual({ allowed: false, reason: 'INSUFFICIENT_ELIGIBLE_APPROVERS', verdicts: expect.any(Array) });
+  expect(await check(input.timestampIso)).toMatchObject({ allowed: false, reason: 'FRIDAY_FREEZE' });
+  const day = '2026-03-03T10:00:00Z';
+  for (const path of ['charts/secrets.yaml', 'src/app.ts'])
+    expect(await check(day, path)).toMatchObject({ allowed: false, reason: 'PATH_DENIED' });
+  expect(await check('2026-03-03T23:00:00Z')).toMatchObject({ allowed: false, reason: 'INSUFFICIENT_ELIGIBLE_APPROVERS' });
+  expect(await check(day)).toMatchObject({ allowed: true, minApprovers: 2, eligibleApprovers: ['a', 'b'], requiresHuman: true });
+});
 
-  const allowed = await evaluateHubGovernance({
-    rules: [rules[0]],
-    checks: [{ scope: 'svc', source: "export default () => ({ verdict: 'pass' })" }],
-    matchScopes: ['svc'],
-    evalInput: {
-      operation: 'deploy', project: 'svc', environment: 'prod', timestampIso: '2026-03-03T10:00:00Z',
-      changedPaths: ['charts/values.yaml'],
-    },
-    base: { eligibleApprovers: ['a', 'b', 'c'], minDistinctApprovers: 1 },
-  });
-  expect(allowed).toMatchObject({ allowed: true, minApprovers: 2, eligibleApprovers: ['a', 'b'], requiresHuman: true });
+it('honors timeoutMs up to 5000ms and outputs larger than 64 KiB up to 2 MiB', async () => {
+  const slowPass = 'export default () => { const end = Date.now() + 260; while (Date.now() < end) {} return { verdict: "pass" }; }';
+  expect(await evaluateCapabilityCheck(slowPass, input, 1500)).toEqual({ verdict: 'pass' });
+  const largeApprovers = 'export default () => ({ verdict: "require", requiredApprovers: Array.from({ length: 4000 }, (_, i) => "user-" + String(i).padStart(16, "0")) })';
+  const largeResult = await evaluateCapabilityCheck(largeApprovers, input, 1500);
+  expect(largeResult.verdict).toBe('require');
+  expect(largeResult.requiredApprovers).toHaveLength(4000);
 });

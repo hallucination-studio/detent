@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { socketFree } from './offline.ts';
 import { chmodSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -9,6 +10,7 @@ import { native } from './native-fixture.ts';
 import { branch, gitPlan, isValidRepoPath } from '../connectors/git.ts';
 import { plan } from '../connectors/registry.ts';
 import { snapshot } from '../connectors/target.ts';
+import { ArtifactStore } from '../artifact-store.ts';
 import { digest } from '../seal.ts';
 import { gitlab, policy } from './hub-fixture.ts';
 import { scratch } from './delivery-fixture.ts';
@@ -43,6 +45,22 @@ it.each(['early', 'during', 'hold', 'tamper'])('persists zero-effect proof acros
   await reboot.send(r);
   expect(f.git('branch', '--list', 'detent/*')).toBe('');
   expect(f.calls.some(c => c.startsWith('POST'))).toBe(false);
+  expect(f.mr).toHaveLength(0);
+});
+
+it('checks a new project hold again before opening a role-scoped MR', async () => {
+  const f = await gitlab('parent hold');
+  const resourceScope = 'svc:helm';
+  const target = gitlabMergeRequestTarget({ ...f.options, policy: { ...policy, resourceScope },
+    stop: { async assertNotHeld(scope) {
+      if (scope === 'svc' && f.state.commits) throw Error('PROTECTION_HELD');
+      return 0;
+    } },
+  });
+  const r = await request(target);
+  const effectId = digest([resourceScope, r.target, r.operation, r.expectedVersion, digest(r.payload)]);
+  await expect(target.send({ ...r, resourceScope, effectId })).rejects.toThrow('MR_BLOCKED');
+  expect(f.state).toMatchObject({ commits: 1, writes: 0 });
   expect(f.mr).toHaveLength(0);
 });
 
@@ -132,6 +150,60 @@ const missing = () => new Response(null, { status: 404 });
 const json = (v: unknown) => Response.json(v);
 const live = { contract: 'detent-cas-v1', version: A, state: {}, stop: 'stop', stopVerified: true } as const;
 
+it('sends sorted executable, non-executable and binary commit actions from the frozen plan', async () => {
+  const f = await gitlab('binary commit');
+  const artifactStore = new ArtifactStore(scratch());
+  const bytes = Buffer.from([0, 255, 1, 2]), artifact = Buffer.from([3, 0, 4]);
+  const ref = artifactStore.put(artifact, 'ops');
+  const expanded = { ...policy, action: { kind: 'git' as const, base: 'main', paths: ['**'] } };
+  const t = gitlabMergeRequestTarget({ ...f.options, policy: expanded, artifactStore, artifactDomain: 'ops' });
+  const script = '#!/bin/sh\nexit 0\n';
+  const { payload } = plan(expanded, { base: f.sha, files: { 'scripts/run.sh': script, 'README.md': 'updated' },
+    fileModes: { 'scripts/run.sh': '100755', 'README.md': '100644' },
+    binaryFiles: {
+      'assets/icon.bin': { encoding: 'base64', mode: '100644', size: bytes.length,
+        sha256: createHash('sha256').update(bytes).digest('hex'), content: bytes.toString('base64') },
+      'assets/tool.bin': { encoding: 'artifact', mode: '100755', size: ref.bytes, sha256: ref.sha256, artifactId: ref.sha256 },
+    } }, await t.read());
+  const r = await request(t);
+  const effectId = digest([r.resourceScope, r.target, r.operation, f.sha, digest(payload)]);
+  await t.send({ ...r, payload, effectId });
+  expect(await t.lookup(effectId)).toMatchObject({ result: 'applied', applied: 1 });
+  expect(f.actions).toEqual([
+    { action: 'update', file_path: 'README.md', content: 'updated', execute_filemode: false },
+    { action: 'create', file_path: 'assets/icon.bin', encoding: 'base64', content: bytes.toString('base64'), execute_filemode: false },
+    { action: 'create', file_path: 'assets/tool.bin', encoding: 'base64', content: artifact.toString('base64'), execute_filemode: true },
+    { action: 'create', file_path: 'scripts/run.sh', content: script, execute_filemode: true },
+  ]);
+});
+
+it('refuses missing, wrong-domain, mismatched and secret-bearing binary data before any POST', async () => {
+  const posts: string[] = [];
+  const f = native({ kind: 'git', base: 'main', paths: ['**'] }, async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    if (init?.method === 'POST') posts.push(path);
+    if (path.endsWith('/main')) return json({ commit: { id: A } });
+    return path.endsWith('/merge_requests') ? json([]) : missing();
+  });
+  const artifactStore = new ArtifactStore(scratch());
+  const bytes = Buffer.from('\0' + f.options.writeToken);
+  const ref = artifactStore.put(bytes, 'ops');
+  const artifact = { encoding: 'artifact', mode: '100755', size: ref.bytes, sha256: ref.sha256, artifactId: ref.sha256 };
+  const safe = artifactStore.put(Buffer.from([0, 1]), 'ops');
+  const clean = { ...artifact, size: safe.bytes, sha256: safe.sha256, artifactId: safe.sha256 };
+  for (const [entry, store, domain] of [
+    [clean, undefined, 'ops'], [clean, artifactStore, 'elsewhere'], [{ ...clean, size: 3 }, artifactStore, 'ops'],
+    [artifact, artifactStore, 'ops'], [{ encoding: 'base64', mode: '100644', size: bytes.length,
+      sha256: ref.sha256, content: bytes.toString('base64') }, undefined, 'ops'],
+  ] as const) {
+    const t = gitlabMergeRequestTarget({ ...f.options, projectId: 4, stateDir: scratch(), artifactStore: store, artifactDomain: domain });
+    const r = await f.request(t, { base: A, files: {}, binaryFiles: { 'data.bin': entry } });
+    await t.send(r);
+    expect(await t.lookup(r.effectId)).toMatchObject({ result: 'stale', applied: 0 });
+  }
+  expect(posts).toEqual([]);
+});
+
 it('validates semantic MR fields without changing the tree or including blank metadata', () => {
   const rules = branch.parse({ base: 'main', paths: ['src/'] });
   const run = (fields: object) => gitPlan(rules, { base: A, files: { 'src/config': 'x' }, ...fields }, live).payload;
@@ -182,11 +254,43 @@ it('preserves original digests, accepts explicit dotfiles, enforces byte, path, 
     openRequestAgainst: 'main', force: false, merge: false });
   for (const p of ['.git/config', 'src/.GiT/foo', './a', '../a', 'a//b', '/', 'a/', 'a\\b', 'x\0']) expect(isValidRepoPath(p)).toBe(false);
   for (const p of ['main', 'team/..', 'team/.bad', 'team/x.lock', 'team/x/', 'team/x@{']) expect(() => run({ branchName: p })).toThrow('INVALID_BRANCH_NAME');
-  expect(() => run({ files: { 'src/x': '你'.repeat(90000) } })).toThrow();
-  const many = Object.fromEntries(Array.from({ length: 128 }, (_, n) => ['src/' + n, 'x']));
+  expect(() => run({ files: { 'src/x': '你'.repeat(700000) } })).toThrow();
+  const many = Object.fromEntries(Array.from({ length: 512 }, (_, n) => ['src/' + n, 'x']));
   expect(run({ files: many }).units).toBe(1);
   expect(() => run({ files: many, deleteFiles: ['src/extra'] })).toThrow();
   expect(() => branch.parse({ base: 'main', paths: ['src/.git/'] })).toThrow();
+  // Directory grants now permit ordinary dotfiles while still blocking .git and traversal.
+  const dot = run({ files: { 'src/.env.example': 'K=V' } });
+  expect(dot.payload).toMatchObject({ files: { 'src/.env.example': 'K=V' } });
+  expect(() => run({ files: { 'src/.git/config': 'x' } })).toThrow('INVALID_TREE');
+  expect(() => run({ files: { 'src/../escape': 'x' } })).toThrow('INVALID_TREE');
+  // fileModes and binaryFiles validation
+  const binBytes = Buffer.from([0, 1, 2, 255]);
+  const binSha = createHash('sha256').update(binBytes).digest('hex');
+  const binPlan = run({
+    files: { 'src/run.sh': '#!/bin/sh\necho ok\n' },
+    fileModes: { 'src/run.sh': '100755' },
+    binaryFiles: {
+      'src/data.bin': { encoding: 'base64', mode: '100644', size: binBytes.byteLength, sha256: binSha, content: binBytes.toString('base64') },
+      'src/blob.bin': { encoding: 'artifact', mode: '100755', size: 1024, sha256: 'b'.repeat(64), artifactId: 'art-123' },
+    },
+  });
+  expect(binPlan.payload).toMatchObject({
+    fileModes: { 'src/run.sh': '100755' },
+    binaryFiles: {
+      'src/data.bin': { encoding: 'base64', size: 4, sha256: binSha },
+      'src/blob.bin': { encoding: 'artifact', artifactId: 'art-123' },
+    },
+  });
+  expect(() => run({ files: { 'src/a.txt': 'ok' }, fileModes: { 'src/missing.txt': '100755' } })).toThrow('INVALID_TREE');
+  expect(() => run({
+    files: {},
+    binaryFiles: { 'src/bad.bin': { encoding: 'base64', mode: '100644', size: 4, sha256: '0'.repeat(64), content: binBytes.toString('base64') } },
+  })).toThrow('INVALID_TREE');
+  expect(() => run({
+    files: {},
+    binaryFiles: { 'src/bad.bin': { encoding: 'base64', mode: '100644', size: 4, sha256: binSha, content: 'not!base64' } },
+  })).toThrow('INVALID_TREE');
 });
 
 it('preflights both deletion forms and reconciles a custom branch on the existing MR target', async () => {

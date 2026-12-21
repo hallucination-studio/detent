@@ -1,8 +1,17 @@
 const voidTags = new Set('area base br col embed hr img input link meta param source track wbr'.split(' '));
 
-// Count both kinds together. Only top-level lines can carry a decision.
-function decision(noteBody: string, kind: '同意' | '拒绝' | '查证') {
-  let found: RegExpExecArray | undefined;
+const DECISION_VERBS = new Map<string, 'approve' | 'reject' | 'inspect'>([
+  ['同意', 'approve'],
+  ['拒绝', 'reject'],
+  ['查证', 'inspect'],
+  ['approve', 'approve'],
+  ['reject', 'reject'],
+  ['inspect', 'inspect'],
+]);
+
+// Count all decision kinds together. Only top-level lines can carry a decision.
+function decision(noteBody: string, kind: 'approve' | 'reject' | 'inspect') {
+  let found: { action: 'approve' | 'reject' | 'inspect'; code: string } | undefined;
   let fence = '', span = '', comment = false;
   const tags: string[] = [];
   for (const rawLine of noteBody.replace(/\r\n?/g, '\n').split('\n')) {
@@ -30,22 +39,23 @@ function decision(noteBody: string, kind: '同意' | '拒绝' | '查证') {
       }
       continue;
     }
-    const match = /^(同意|拒绝|查证) (D-[A-F0-9]{8})[ \t]*$/.exec(rawLine);
-    if (!match) continue;
+    const match = /^(\S+) (D-[A-F0-9]{8})[ \t]*$/.exec(rawLine);
+    const action = match ? DECISION_VERBS.get(match[1].toLowerCase()) : undefined;
+    if (!match || !action) continue;
     if (found) return;
-    found = match;
+    found = { action, code: match[2] };
   }
-  return found?.[1] === kind ? found[2] : undefined;
+  return found?.action === kind ? found.code : undefined;
 }
 
 export function parseShortCodeReply(noteBody: string) {
-  return decision(noteBody, '同意');
+  return decision(noteBody, 'approve');
 }
 
 export function rejectReply(noteBody: string) {
-  return decision(noteBody, '拒绝');
+  return decision(noteBody, 'reject');
 }
 
 export function lookupReply(noteBody: string) {
-  return decision(noteBody, '查证');
+  return decision(noteBody, 'inspect');
 }

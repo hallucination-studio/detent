@@ -1,4 +1,4 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { cpSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, it } from 'vitest';
@@ -8,8 +8,8 @@ import type { Attempt, Receipt } from '../../clearinghouse/src/index.ts';
 import { AdapterObserver, EphemeralSecretStore, Executor, Seals, admitHttpRequest, authorityFromVerifier,
   buildZipArchive, connectionEnvelope, evaluateCapabilityCheck, extractZipArchive, loadHubRepository,
   samePathTemplate, synthesizeHubRegistrations, type HubRepository, type SshRunner } from '../index.ts';
-import { ExchangeSession, renderSteps } from '../exchange/session.ts';
-import { adapterManifest } from '../adapters/schema.ts';
+import { ExchangeSession } from '../exchange/session.ts';
+import { callAdapter, loadAdapterModule, runInterpret, runVerify } from '../adapters/runner.ts';
 import { bounds } from '../connectors/types.ts';
 import { digest } from '../seal.ts';
 import { scratch, trialLedger } from './delivery-fixture.ts';
@@ -59,13 +59,10 @@ function accounting() {
   ledger.getAttempt = async id => attempts.get(id);
   ledger.activeAttempt = async id => [...attempts.values()].find(a => a.effectId === id);
   ledger.latestReceipt = async id => receipts.get(id);
-  ledger.prepareAttempt = async a => {
-    if (attempts.has(a.attemptId)) throw Error('DUPLICATE_ATTEMPT');
-    attempts.set(a.attemptId, { ...a, totalCount: a.totalCount!, state: 'PREPARED', appliedCount: 0 });
-  };
   ledger.reserveAndAcquireEpoch = async (r, a) => {
     const fencingEpoch = ++epoch;
-    if (a) await ledger.prepareAttempt!({ ...r, ...a, fencingEpoch, totalCount: r.requestedBudget });
+    if (a) attempts.set(a.attemptId, { ...r, ...a, fencingEpoch, totalCount: r.requestedBudget,
+      state: 'PREPARED', appliedCount: 0 });
     return fencingEpoch;
   };
   ledger.markMayHaveApplied = async id => {
@@ -81,15 +78,28 @@ function accounting() {
       authorizedTargetsDigest: grant.authorizedTargetsDigest };
     clean([receipt, verifiedOutput]);
     receipts.set(s.attemptId, receipt);
-    Object.assign(a, { state: s.outcome, verifiedOutput, outputDigest: s.outputDigest });
+    Object.assign(a, { state: s.outcome, appliedCount: s.appliedCount, verifiedOutput, outputDigest: s.outputDigest });
     return receipt;
   };
   return { ledger, attempts, grants, receipts };
 }
 
+const snapshots = new Map<string, HubRepository>();
 type Route = (url: URL, request: Request) => Response | Promise<Response>;
 function fixture(stack: string, route: Route, sshRunner?: SshRunner) {
-  const { register, hub, host, connections } = assemble(stack);
+  // Inspect the committed modules once per stack. Each test gets separate policies, connections and seals.
+  let snapshot = snapshots.get(stack);
+  if (!snapshot) {
+    const { hub } = assemble(stack);
+    snapshots.set(stack, snapshot = { ...hub, sources: { ...hub.sources, connections: undefined } });
+  }
+  const hub = structuredClone(snapshot);
+  const connections = ensureGitLabConnection(loadConnections({ ...env,
+    DETENT_CONNECTIONS_FILE: join(root, stack, 'connections.example.json') }), env);
+  hub.sources.connections = connections;
+  const host = { connections, signingKey: randomUUID(), stateDir: scratch(), domain: 'ops', strictConnections: true,
+    defaultIdentityPrefix: 'gitlab:', secrets: new EphemeralSecretStore() };
+  const register = (current = hub) => synthesizeHubRegistrations(current, { ...host, secrets: new EphemeralSecretStore() });
   const { ledger, attempts, receipts, grants } = accounting();
   const dir = scratch(), key = randomUUID(), requests: string[] = [], errors: unknown[] = [];
   for (const c of connections.values()) {
@@ -132,7 +142,7 @@ function fixture(stack: string, route: Route, sshRunner?: SshRunner) {
   const observer = new AdapterObserver(host);
   const select = (key: string, adapter: string) => {
     const a = register().readAdapters.find(a => a.key === 'order_api.' + key && a.adapterId === adapter)!;
-    return [a.manifest, a.moduleSource, a.resourceSlots] as const;
+    return [a.adapter, a.resourceSlots] as const;
   };
   async function read(key: string, adapter: string, input = {}, limits = {}) {
     const result = await observer.read(...select(key, adapter), input, room.audience, { limits: bounds.parse(limits) });
@@ -142,9 +152,7 @@ function fixture(stack: string, route: Route, sshRunner?: SshRunner) {
   }
   async function run(operation: string, input = {}) {
     const executor = restart();
-    const plan = hub.hubPlans.find(p => p.id === operation);
-    const c = plan ? await executor.prepareComposite(room, { steps: plan.steps }) :
-      await executor.prepare(room, 'order_api.' + operation, input);
+    const c = await executor.prepare(room, 'order_api.' + operation, input);
     executor.bind(c.id, room, 'ops', 1);
     const grant = await executor.authorize(c.id, 'note');
     const result = await executor.commit(c.id, grant);
@@ -162,33 +170,28 @@ function fixture(stack: string, route: Route, sshRunner?: SshRunner) {
 }
 
 it.each([A, B])('assembles %s from one canonical copy and checks the protected Friday policy', async stack => {
-  const { register, hub } = assemble(stack);
+  const { register, hub, host: assembleHost } = assemble(stack);
   const { registrations, readAdapters, unconfigured } = register();
   expect(unconfigured).toEqual([]);
   if (stack === A) {
-    const invalid = structuredClone(hub);
-    const job = invalid.hubAdapters.find(a => a.manifest.id === 'jumpserver.playbook-job')!;
-    const step = job.manifest.pipeline![0];
-    if (step.carrier !== 'http') throw Error('NOT_HTTP');
-    const part = step.multipart!.find(part => 'archive' in part)!;
-    part.archive.resourceOverride = { projectId: 'missingSlot' };
-    expect(() => register(invalid)).toThrow('MISSING_RESOURCE_SLOT');
+    const job = hub.hubAdapters.find(a => a.meta.id === 'jumpserver.playbook-job')!;
+    const session = new ExchangeSession({ connections: assembleHost.connections, secrets: new EphemeralSecretStore() },
+      job, { playbookPath: 'site.yml' }, {}, { state: { commitSha: merged }, meta: { effectId: merged } });
+    await expect(session.run('node', async () => undefined)).rejects.toThrow('MISSING_RESOURCE_SLOT');
   }
   const ids = new Set([...readAdapters.map(a => a.adapterId),
     ...registrations.map(r => r.policy.action.kind === 'adapter' && r.policy.action.adapterId)]);
-  const unbound = hub.hubAdapters.filter(a => !ids.has(a.manifest.id)).map(a => a.manifest.id);
+  const unbound = hub.hubAdapters.filter(a => !ids.has(a.meta.id)).map(a => a.meta.id);
   expect(unbound).toEqual(['gitlab.create-project']);
   expect(hub.hubAdapters.length).toBe(stack === A ? 32 : 28);
-  for (const plan of hub.hubPlans) for (const step of plan.steps)
-    expect(registrations.some(r => r.policy.operation === step.operation)).toBe(true);
-  expect(hub.hubPlans).toHaveLength(stack === A ? 1 : 2);
-  expect(hub.hubSkills[0].name).toBe('release');
+  expect(registrations.some(r => r.policy.operation === 'order_api.helm_repo.gitlab.merge-mr')).toBe(true);
+  expect(hub.hubSkills.map(s => s.name)).toEqual(['branch-promotion', 'release']);
   expect(hub.hubAudiences[0].id).toBe('production');
   clean({ ...hub, sources: undefined });
   for (const system of ['argocd', 'monitoring'])
-    expect(readdirSync(join(root, 'adapters', system)).every(file => file.endsWith('.yaml'))).toBe(true);
+    expect(readdirSync(join(root, 'adapters', system)).every(file => file.endsWith('.mjs'))).toBe(true);
   const policy = (timestampIso: string) => evaluateCapabilityCheck(hub.hubChecks[0].source,
-    { operation: hub.hubPlans[0].steps[0].operation, project: 'order_api', timestampIso });
+    { operation: 'order_api.helm_repo.gitlab.merge-mr', project: 'order_api', timestampIso });
   expect(await policy('2026-12-18T23:59:59Z')).toMatchObject({ verdict: 'require', minDistinctApprovers: 2 });
   expect(await policy('2026-12-19T00:00:00Z')).toEqual({ verdict: 'pass' });
 });
@@ -206,7 +209,7 @@ it('normalizes only parameter slots and refuses malformed paths', () => {
     expect(samePathTemplate(invalid, invalid)).toBe(false);
 });
 
-it('shares L1 across projects, never the resource slot or unregistered methods', () => {
+it('shares L1 across projects, never the resource slot or unregistered methods', async () => {
   const { register, load, connections } = assemble(B);
   const envelope = connections.get('argocd')!.envelope;
   const before = digest(envelope);
@@ -216,7 +219,7 @@ it('shares L1 across projects, never the resource slot or unregistered methods',
   const both = load(project('billing-prod'));
   const billing = register(both).registrations.find(r => r.policy.operation === 'billing.prod.argocd.application-sync')!;
   expect(billing.policy.action).toMatchObject({ resourceSlots: { appName: 'billing-prod' } });
-  expect(billing.policy.callerProjects).toEqual(['201']);
+  expect(billing.policy.callerProjects).toEqual(['201', 'billing']);
   expect(digest(envelope)).toBe(before);
   expect(() => load(project('order-api-prod'))).toThrow('DUPLICATE_RESOURCE_OWNERSHIP');
   const pathTemplate = '/api/v1/applications/{resource.appName}/sync';
@@ -228,9 +231,10 @@ it('shares L1 across projects, never the resource slot or unregistered methods',
     ['POST', '/api/v1/account/password'], ['POST', '/api/v1/applications/{input.appName}/sync']]) {
     expect(() => admitHttpRequest(envelope, { ...request, method, pathTemplate: path })).toThrow('OPERATION_DENIED');
     const next: HubRepository = structuredClone(both);
-    const m = next.hubAdapters.find(a => a.manifest.id === 'argocd.application-sync')!.manifest;
-    Object.assign(m.render!, { method, path });
-    expect(() => register(next)).toThrow('OPERATION_DENIED');
+    const m = next.hubAdapters.find(a => a.meta.id === 'argocd.application-sync')!;
+    m.moduleSource = 'export const render = () => ' + JSON.stringify([{ method, path, operation: 'sync' }]);
+    const session = new ExchangeSession({ connections, secrets: new EphemeralSecretStore() }, m, request.resourceSlots, {});
+    await expect(session.run('billing', async () => undefined)).rejects.toThrow('OPERATION_DENIED');
   }
 });
 
@@ -263,6 +267,24 @@ it('limits signed asset reads and one-use KoKo logins, then settles both SSH exi
   expect(result).toMatchObject({ execution: 'partial', receipt: { evidenceSummary: 'PARTIAL_HOSTS', appliedCount: 1, totalCount: 2 } });
   expect(issued.slice(1)).toEqual(['prod-node-01', 'prod-node-02']);
   expect(logins.slice(1).map(x => x.command)).toEqual(['/usr/local/bin/reload-order-api', '/usr/local/bin/reload-order-api']);
+});
+
+it('surfaces only safe account error codes from the inspect-shell credential step', async () => {
+  let code = 'perm_account_invalid';
+  const f = fixture(A, async url => {
+    expect(url.pathname).toBe('/api/v1/authentication/connection-token/');
+    return json({ code, detail: 'private detail', value: ephemeral }, 400);
+  });
+  const inspect = () => f.read('prod.hosts', 'jumpserver.inspect-shell', { asset: 'prod-node-01', command: 'uptime' });
+  const sample = await inspect();
+  expect(sample).toMatchObject({ status: 'unavailable', data: { code } });
+  expect(sample.summary).toContain('HTTP_400:perm_account_invalid');
+  expect(JSON.stringify(sample)).not.toContain('private detail');
+  for (code of [env.JMS_READ_KEY_SECRET, 'glpat-private', 'invalid account']) {
+    const rejected = await inspect();
+    expect(rejected.summary).toContain('HTTP_400）');
+    expect(rejected.data).toBeUndefined();
+  }
 });
 
 it('recovers only a unique external key after a dropped POST, persists the discovered handle and never retries', async () => {
@@ -324,7 +346,8 @@ function jobApi(playbook: boolean, instant = false) {
       const body = (path: string) => Buffer.from(tree.get(path)!).toString();
       if (!playbook) {
         expect(body('repo/values/prod.yaml')).toBe('values/prod.yaml');
-        expect(body('job.sh')).toMatch(/^#!\/bin\/sh\nset -eu\n(helm upgrade|sh scripts)/);
+        expect(body('job.sh')).toMatch(/^#!\/bin\/sh\nset -eu\n(?:export [A-Za-z_][A-Za-z0-9_]*='[^']*'\n)*(helm upgrade|sh scripts)/);
+        expect(body('job.sh')).toMatch(/export environment='(?:pre|prod)'\n/);
         expect(JSON.parse(body('main.yml'))[0].tasks[1].block[2]['ansible.builtin.command'].chdir).toContain('/repo');
       } else if (instant) expect(body('main.yml')).toBe('main.yml');
       else {
@@ -358,6 +381,8 @@ it.each([true, false])('pins the archive and settles a complete 9/10 recap acros
   job.finish({ status: 'failed', summary: { ok, unreachable: { 'inventory-9': 1 } } });
   expect(await f.resume(c.id)).toMatchObject({ execution: 'partial', delivery: 'blocked',
     receipt: { evidenceSummary: 'PARTIAL_HOSTS', appliedCount: 9, totalCount: 10 } });
+  expect(await f.restart().closePartial(c.effectId)).toMatchObject({ execution: 'partial',
+    receipt: { outcome: 'CLOSED_WITH_REMAINDER', appliedCount: 9 } });
   expect(job.calls).toEqual(stages);
   expect(job.archives).toHaveLength(1);
 });
@@ -369,7 +394,8 @@ it('keeps a root entrypoint and saves the instant task without a second executio
 });
 
 function mergeApi() {
-  const state = { writes: 0, base: target, first: target, oldPath: 'values/prod.yaml', green: true, overflow: false, conflict: false };
+  const state = { writes: 0, base: target, first: target, oldPath: 'values/prod.yaml', green: true, overflow: false, conflict: false,
+    downstream: 'success' };
   const route: Route = async (url, req) => {
     const path = url.pathname.replace(/^\/api\/v4\/projects\/102/, '');
     const mr = { iid: 17, state: state.writes ? 'merged' : 'opened', sha: source, source_project_id: 102,
@@ -387,6 +413,7 @@ function mergeApi() {
         return json([{ id: 88, ref: 'detent/release', sha: source, status: 'success' }]);
       case '/pipelines/88/jobs': return json([{ name: 'lint', status: 'success' },
         { name: 'render', status: state.green ? 'success' : 'failed' }]);
+      case '/pipelines/88/bridges': return json([{ name: 'deploy', status: 'success', downstream_pipeline: { status: state.downstream } }]);
       case '/merge_requests/17/merge':
         expect(req.method).toBe('PUT');
         expect(await req.json()).toEqual({ sha: source, should_remove_source_branch: false });
@@ -398,20 +425,22 @@ function mergeApi() {
   };
   return { route, state };
 }
-function checkProbe(f: ReturnType<typeof fixture>, id: string, ordinal: number, notBefore: string) {
-  const attempt = f.attempts.get(id + ':step:' + ordinal)!;
-  expect(f.seals.get(attempt.effectId + '.resolved')).toMatchObject({
-    resolvedCandidate: { notBefore, expectedRevision: merged },
-    lateBound: { priorOutputDigests: { '0': f.receipts.get(id + ':step:0')!.outputDigest } },
-  });
-}
-function causal(f: ReturnType<typeof fixture>, id: string, ordinal: number) {
-  expect(f.attempts.get(id + ':step:0')).toMatchObject({ state: 'CONFIRMED', verifiedOutput: {
+async function mergeConfig(f: ReturnType<typeof fixture>) {
+  const { c, result } = await f.run('helm_repo.gitlab.merge-mr', { mrIid: 17,
+    expectedSourceSha: source, expectedTargetSha: target });
+  expect(result).toMatchObject({ execution: 'confirmed', verifiedOutput: {
     mergeCommitSha: merged, firstParentSha: target, sourceSha: source, targetSha: target } });
-  const attempt = f.attempts.get(id + ':step:' + ordinal)!;
-  expect(attempt.dispatchedAt).toBeTruthy();
-  expect(f.grants).toHaveLength(1);
-  return attempt.dispatchedAt!;
+  expect(result.outputDigest).toBe(f.receipts.get(c.id)?.outputDigest);
+  return { revision: result.verifiedOutput!.mergeCommitSha, since: dispatched(f, c.id) };
+}
+function dispatched(f: ReturnType<typeof fixture>, id: string) {
+  const time = f.attempts.get(id)!.dispatchedAt!;
+  expect(Date.parse(time)).toBeGreaterThan(0);
+  return time;
+}
+function preset(system: string, file: string) {
+  const read = (name: string) => readFileSync(join(root, 'adapters', system, name + '.mjs'), 'utf8');
+  return loadAdapterModule(read(file), system === 'gitlab' ? { 'adapter.mjs': read('adapter') } : {});
 }
 
 it('runs release-prod, pins the merge archive, resumes the task and checks the independent business sample', async () => {
@@ -425,16 +454,19 @@ it('runs release-prod, pins the merge archive, resumes the task and checks the i
     if (url.hostname === 'jump.example' || url.pathname.endsWith('archive.zip')) return job.route(url, req);
     return merge.route(url, req);
   });
-  const { c, result } = await f.run('release-prod');
+  const { revision } = await mergeConfig(f);
+  const { c: jobChange, result } = await f.run('prod.helm.jumpserver.command-job', { commitSha: revision });
   expect(result.execution).toBe('unknown');
-  const when = causal(f, c.id, 1);
-  expect(f.attempts.get(c.id + ':step:1')?.state).toBe('MAY_HAVE_APPLIED');
-  expect(f.attempts.has(c.id + ':step:2')).toBe(false);
+  const when = dispatched(f, jobChange.id);
+  expect(f.attempts.get(jobChange.id)?.state).toBe('MAY_HAVE_APPLIED');
+  expect(f.attempts.size).toBe(2);
   expect(job.archives).toEqual(['?sha=' + merged]);
   expect(job.calls).toEqual(stages);
   job.finish({ status: 'success' });
-  expect((await f.resume(c.id)).execution).toBe('unknown');
-  checkProbe(f, c.id, 2, when);
+  expect((await f.resume(jobChange.id)).execution).toBe('confirmed');
+  const { c, result: probe } = await f.run('prod.health.monitoring.http-probe', { notBefore: when, expectedRevision: revision });
+  expect(probe.execution).toBe('unknown');
+  expect(f.grants).toHaveLength(3);
   version = merged;
   timestamp = new Date(Date.parse(when) - 1000).toISOString();
   expect((await f.resume(c.id)).execution).toBe('unknown');
@@ -470,30 +502,33 @@ it('observes stale Application samples and resumes only the approved, healthy ma
   expect(await f.read('prod.app', 'argocd.application-get')).toMatchObject({ stale: true, sampleTime: app.reconciledAt });
   app.reconciledAt = '';
   expect(await f.read('prod.app', 'argocd.application-get')).toMatchObject({ stale: false });
-  const { c, result } = await f.run('release-prod-sync');
+  const { revision } = await mergeConfig(f);
+  const { c, result } = await f.run('prod.app.argocd.application-sync', { revision });
   expect(result.execution).toBe('unknown');
-  const when = causal(f, c.id, 1);
+  const when = dispatched(f, c.id);
   expect(app.syncs).toBe(1);
   app.phase = 'Succeeded';
   for (const [field, bad] of [['sync', 'OutOfSync'], ['health', 'Degraded'], ['revision', other]] as const) {
     const prior = app[field];
     app[field] = bad;
     expect((await f.resume(c.id)).execution).toBe('unknown');
-    expect(f.attempts.has(c.id + ':step:2')).toBe(false);
+    expect(f.attempts.size).toBe(2);
     app[field] = prior;
   }
   expect(await f.resume(c.id)).toMatchObject({ execution: 'confirmed', delivery: 'done' });
-  checkProbe(f, c.id, 2, when);
-  expect(f.attempts.get(c.id + ':step:1')?.verifiedOutput).toMatchObject({ syncedRevision: merged, healthStatus: 'Healthy' });
+  const probe = await f.run('prod.app.argocd.application-health', { notBefore: when, expectedRevision: revision });
+  expect(probe.result).toMatchObject({ execution: 'confirmed', delivery: 'done' });
+  expect(f.attempts.get(c.id)?.verifiedOutput).toMatchObject({ syncedRevision: merged, healthStatus: 'Healthy' });
   expect([merge.writes, app.syncs, f.receipts.size]).toEqual([1, 1, 3]);
 });
 
 it('settles a failed operation without continuing to the health probe', async () => {
   const { f, app } = gitops();
   app.phase = 'Failed';
-  const { c, result } = await f.run('release-prod-sync');
+  const { revision } = await mergeConfig(f);
+  const { c, result } = await f.run('prod.app.argocd.application-sync', { revision });
   expect(result).toMatchObject({ execution: 'failed', delivery: 'blocked', receipt: { outcome: 'PROVEN_NO_EFFECT' } });
-  expect(f.attempts.has(c.id + ':step:2')).toBe(false);
+  expect(f.attempts.size).toBe(2);
   expect((await f.resume(c.id)).execution).toBe('failed');
   expect(app.syncs).toBe(1);
 });
@@ -502,10 +537,9 @@ it('waits for Auto-Sync without POST even after restart, rejecting stale, wrong 
   const { f, app, merge } = gitops();
   app.phase = 'Succeeded';
   app.revision = other;
-  const { c, result } = await f.run('release-prod-autosync');
+  const { revision, since } = await mergeConfig(f);
+  const { c, result } = await f.run('prod.app.argocd.application-health', { expectedRevision: revision, notBefore: since });
   expect(result.execution).toBe('unknown');
-  const since = causal(f, c.id, 0);
-  checkProbe(f, c.id, 1, since);
   app.revision = merged;
   app.reconciledAt = new Date(Date.parse(since) - 1000).toISOString();
   expect((await f.resume(c.id)).execution).toBe('unknown');
@@ -522,6 +556,50 @@ it('waits for Auto-Sync without POST even after restart, rejecting stale, wrong 
   expect(f.requests.filter(r => r.startsWith('POST'))).toHaveLength(0);
 });
 
+it('blocks an otherwise green merge when the separate bridges endpoint reports a failed downstream pipeline', async () => {
+  const { f, merge } = gitops();
+  merge.downstream = 'failed';
+  await expect(f.restart().prepare(room, 'order_api.helm_repo.gitlab.merge-mr', { mrIid: 17, expectedSourceSha: source }))
+    .rejects.toThrow('PLAN_BLOCKED');
+  expect(f.requests.some(r => r.startsWith('GET /api/v4/projects/102/pipelines/88/bridges?'))).toBe(true);
+  expect(merge.writes).toBe(0);
+});
+
+it('recovers a cold project by saved ID or unique scoped lookup and verifies the extracted fields', async () => {
+  const m = preset('gitlab', 'create-project');
+  const connections = ensureGitLabConnection(new Map(), env);
+  const project = { id: 45, path: 'app', namespace: { id: 7 }, path_with_namespace: 'team/app', default_branch: 'main' };
+  const requests: string[] = [];
+  let rows = [project, { ...project, id: 46, namespace: { id: 8 } }];
+  connections.get('gitlab')!.fetch = async (url, init) => {
+    const { pathname, search } = new URL(String(url));
+    requests.push(init?.method + ' ' + pathname + search);
+    if (init?.method === 'POST') return json(project, 201);
+    return json(search ? rows : project);
+  };
+  const opts = { connections, secrets: new EphemeralSecretStore() };
+  const input = { name: 'app', namespaceId: 7, defaultBranch: 'main' };
+  const run = new ExchangeSession(opts, m, {}, input);
+  let id: string | undefined;
+  await run.run('cold', async () => {}, value => { id = value; });
+  expect(id).toBe('45');
+  const reconcile = async (saved?: string) => {
+    const session = new ExchangeSession(opts, m, {}, input, { state: { defaultBranch: 'main' }, ...(saved && { task: { id: saved } }) });
+    await session.read('reconcileReads');
+    const result = await runInterpret(m, 'reconcile', session.data, session.ctx);
+    session.ctx.observed = result.extracted;
+    if (result.state === 'applied') expect(await runVerify(m, session.ctx)).toBe(true);
+    return result;
+  };
+  for (const result of [await reconcile(id), await reconcile()])
+    expect(result).toMatchObject({ state: 'applied', output: { projectId: 45, pathWithNamespace: 'team/app', defaultBranch: 'main' } });
+  expect(requests).toEqual(['POST /api/v4/projects', 'GET /api/v4/projects/45', 'GET /api/v4/projects?search=app']);
+  rows = [project, { ...project, id: 47 }];
+  expect((await reconcile()).state).toBe('unknown');
+  rows = [{ ...project, default_branch: 'dev' }];
+  expect((await reconcile()).state).toBe('unknown');
+});
+
 it('blocks unsafe merge baselines, then stops at the actual first parent after a concurrent target advance', async () => {
   const { f, app, merge } = gitops();
   const prepare = () => f.restart().prepare(room, 'order_api.helm_repo.gitlab.merge-mr', { mrIid: 17, expectedSourceSha: source });
@@ -535,7 +613,7 @@ it('blocks unsafe merge baselines, then stops at the actual first parent after a
   }
   expect(merge.writes).toBe(0);
   merge.first = other;
-  const { c, result } = await f.run('release-prod-sync');
+  const { c, result } = await f.run('helm_repo.gitlab.merge-mr', { mrIid: 17, expectedSourceSha: source, expectedTargetSha: target });
   for (const r of [result, await f.resume(c.id)])
     expect(r).toMatchObject({ execution: 'partial', receipt: { evidenceSummary: 'CONCURRENT_TARGET_ADVANCE:' + other } });
   expect([app.syncs, merge.writes, f.attempts.size]).toEqual([0, 1, 1]);
@@ -630,7 +708,8 @@ it('rejects gate weakening and scope escapes, sends a versioned commit and verif
     expect(body.start_sha).toBeUndefined();
     expect(body).toMatchObject({ branch, actions: [
       { action: 'update', file_path: '.gitlab-ci.yml', last_commit_id: target },
-      { action: 'create', file_path: 'src/new.ts', content: 'export {}' },
+      { action: 'update', file_path: 'src/blob.bin', content: 'AAH/', encoding: 'base64', execute_filemode: false, last_commit_id: target },
+      { action: 'create', file_path: 'src/new.ts', content: 'export {}', execute_filemode: true },
       { action: 'delete', file_path: 'src/old.ts', last_commit_id: target }] });
     message = body.commit_message;
     return json({ id: merged }, 201);
@@ -638,27 +717,142 @@ it('rejects gate weakening and scope escapes, sends a versioned commit and verif
   const op = 'app_repo.gitlab.append-commit', input = { mrIid: 7, expectedSourceSha: source };
   const prepare = (files: object, deleteFiles?: string[]) => f.restart().prepare(room, 'order_api.' + op,
     { ...input, files, ...(deleteFiles && { deleteFiles }) });
-  for (const body of [null, 'job:\n  allow_failure: true', 'job:\n  when: manual',
-    'job:\n  "when": "manual"', 'job: { allow_failure: true }', '{"test":{"when":"manual"}}', 'job: [broken'])
-    await expect(prepare({ '.gitlab-ci.yml': body })).rejects.toThrow('ISOLATE_FAILED');
-  await expect(prepare({}, ['tests/spec.ts'])).rejects.toThrow('ISOLATE_FAILED');
-  await expect(prepare({ 'src/check.test.ts': null })).rejects.toThrow('ISOLATE_FAILED');
+  // Human-approved commits may modify CI/tests freely (verifyNoGateWeakening runs only for delegated self-repair).
+  const humanCi = await prepare({ '.gitlab-ci.yml': 'job:\n  when: manual\n  script: |\n    echo ok || true\n' });
+  expect(humanCi.delegateReady).toBe(false);
   await expect(prepare({ 'private/key': 'x' })).rejects.toThrow('ISOLATE_FAILED');
   expect(f.requests.some(r => r.startsWith('POST'))).toBe(false);
+  const binary = { encoding: 'base64', mode: '100644', size: 3, content: 'AAH/',
+    sha256: createHash('sha256').update(Buffer.from([0, 1, 255])).digest('hex') };
   const valid = { ...input, files: { 'src/new.ts': 'export {}', '.gitlab-ci.yml': 'test:\n  script: npm test\n  allow_failure: false' },
-    deleteFiles: ['src/old.ts'] };
+    fileModes: { 'src/new.ts': '100755' }, binaryFiles: { 'src/blob.bin': binary }, deleteFiles: ['src/old.ts'] };
+  await expect(f.restart().prepare(room, 'order_api.' + op, { ...valid,
+    binaryFiles: { 'src/blob.bin': { ...binary, sha256: '0'.repeat(64) } } })).rejects.toThrow('PLAN_BLOCKED');
   const { c, result } = await f.run(op, valid);
   expect(result).toMatchObject({ execution: 'confirmed', verifiedOutput: { branch, commitSha: merged } });
   expect(message).toContain('detent-effect: ' + c.effectId);
   expect(message).toMatch(/detent-request: [0-9a-f]{64}$/);
+  // Delegated self-repair enforces verifyNoGateWeakening with full YAML support.
   const resource = f.hub.hubProjects[0].resources.app_repo;
   resource.autoApprove = true;
   resource.identity.botId = 88;
-  const prepared = await prepare({ 'src/new.ts': 'x' });
-  expect(prepared.delegateReady).toBe(true);
-  expect((prepared.payload as { payload?: { mrIid?: number } }).payload?.mrIid).toBe(7);
+  for (const body of [null, 'job:\n  allow_failure: true', 'job:\n  when: manual',
+    'job:\n  "when": "manual"', 'job: { allow_failure: true }', '{"test":{"when":"manual"}}', 'job: [broken',
+    '.base: &b\n  allow_failure: true\ntest:\n  <<: *b\n  script: npm test'])
+    await expect(prepare({ '.gitlab-ci.yml': body })).rejects.toThrow('ISOLATE_FAILED');
+  await expect(prepare({}, ['tests/spec.ts'])).rejects.toThrow('ISOLATE_FAILED');
+  await expect(prepare({ 'src/check.test.ts': null })).rejects.toThrow('ISOLATE_FAILED');
+  const richValidYaml = [
+    '.base: &base',
+    '  script:',
+    '    - npm test',
+    'test:',
+    '  <<: *base',
+    '  script:',
+    '    - !reference [.base, script]',
+    '    - |',
+    '      echo "a > b" || exit 1',
+    '  allow_failure: false',
+    '  rules:',
+    '    - when: on_success',
+  ].join('\n');
+  const preparedRich = await prepare({ '.gitlab-ci.yml': richValidYaml, 'src/new.ts': 'x' });
+  expect(preparedRich.delegateReady).toBe(true);
+  expect((preparedRich.payload as { payload?: { mrIid?: number } }).payload?.mrIid).toBe(7);
   author = 7;
   await expect(prepare({ 'src/new.ts': 'x' })).rejects.toThrow('PLAN_BLOCKED');
+});
+
+it('supports MR pipelines, downstream bridge checks, squash merge, jumpserver dirs/pagination/extraVars, and cli --dry-run', async () => {
+  const { runIsolatedModule } = await import('../adapters/isolate.ts');
+  const gitlabMod = readFileSync(join(root, 'adapters/gitlab/adapter.mjs'), 'utf8');
+  const jmsMod = readFileSync(join(root, 'adapters/jumpserver/adapter.mjs'), 'utf8');
+
+  const mergeCtx = {
+    input: { mrIid: 17, expectedSourceSha: source, removeSourceBranch: false },
+    resource: {
+      projectId: 102, sourceBranch: 'dev', targetBranch: 'main', promotionOnly: true,
+      allowedPaths: ['values/', 'charts/'], requiredJobs: ['lint', 'deploy_bridge'],
+    },
+    reads: {
+      mr: { iid: 17, state: 'opened', sha: source, source_project_id: 102, target_project_id: 102,
+        source_branch: 'dev', target_branch: 'main', draft: false, has_conflicts: false,
+        head_pipeline: { sha: source, status: 'success', ref: 'refs/merge-requests/17/head' } },
+      source: { commit: { id: source } },
+      target: { commit: { id: target } },
+      lastSource: { commit: { id: source } },
+      lastTarget: { commit: { id: target } },
+      diff: { overflow: false, sha: source, changes: [{ old_path: 'charts/.helmignore', new_path: 'charts/.helmignore' }] },
+      pipelines: [{ id: 99, sha: source, status: 'success', ref: 'refs/merge-requests/17/head' }],
+      jobs: [
+        { name: 'lint', status: 'success', allow_failure: false },
+        { name: 'deploy_bridge', status: 'success', allow_failure: false, downstream_pipeline: { status: 'failed' } },
+      ],
+    },
+  };
+  expect(await runIsolatedModule(gitlabMod, 'planMergeMr', mergeCtx)).toMatchObject({ check: false });
+  mergeCtx.reads.jobs[1].downstream_pipeline!.status = 'success';
+  expect(await runIsolatedModule(gitlabMod, 'planMergeMr', mergeCtx))
+    .toMatchObject({ delegateReady: true, version: source + ':' + target });
+
+  // Squash merge commit does not list sourceSha in parent_ids.
+  expect(await runIsolatedModule(gitlabMod, 'reconcileMergeMr', {
+    resource: { projectId: 102 },
+    state: { sourceSha: source, targetSha: target, sourceBranch: 'dev', targetBranch: 'main', mrIid: 17 },
+    reads: {
+      mr: { state: 'merged', iid: 17, source_project_id: 102, target_project_id: 102,
+        source_branch: 'dev', target_branch: 'main', sha: source, squash: true,
+        merge_commit_sha: merged, squash_commit_sha: merged },
+      commit: { id: merged, parent_ids: [target] },
+    },
+  })).toMatchObject({ state: 'applied', output: { mergeCommitSha: merged, firstParentSha: target, sourceSha: source } });
+
+  // JumpServer dirs, extraVars safe quoting, and pagination arrays/envelopes.
+  const pb = await runIsolatedModule(jmsMod, 'planPlaybookJob', {
+    resource: { assetIds: ['a1'], account: 'ops', allowedAssets: ['a1'], blockedAssets: [], playbookPath: 'playbooks/site.yml' },
+    input: { commitSha: source },
+    reads: {},
+  }) as { state: { copy: { dirs: string[] } } };
+  expect(pb.state.copy.dirs).toEqual(
+    expect.arrayContaining(['roles', 'group_vars', 'host_vars', 'collections', 'templates', 'files', 'vars', 'inventory', 'requirements.yml']),
+  );
+  const cmd = await runIsolatedModule(jmsMod, 'planCommandJob', {
+    resource: {
+      assetIds: ['a1'], account: 'ops', allowedAssets: ['a1'], blockedAssets: [],
+      command: 'printenv GREETING', extraVars: { GREETING: "it's $(safe)" },
+    },
+    input: { commitSha: source },
+    reads: {},
+  }) as { state: { generatedFiles: Record<string, string> } };
+  expect(cmd.state.generatedFiles['job.sh']).toContain("export GREETING='it'\\''s $(safe)'\n");
+  for (const dangerous of ['PATH', 'IFS', 'ENV', 'BASH_ENV', 'LD_PRELOAD', 'DYLD_INSERT_LIBRARIES']) {
+    await expect(runIsolatedModule(jmsMod, 'planCommandJob', {
+      resource: {
+        assetIds: ['a1'], account: 'ops', allowedAssets: ['a1'], blockedAssets: [],
+        command: 'printenv', extraVars: { [dangerous]: '/evil' },
+      },
+      input: { commitSha: source },
+      reads: {},
+    })).rejects.toThrow('ISOLATE_FAILED');
+  }
+  expect(await runIsolatedModule(jmsMod, 'filterAssets', {
+    data: [{ id: 'a1', is_active: true }],
+    resource: { allowedAssets: ['a1'], blockedAssets: [], inspectCommands: ['uptime'] },
+  })).toMatchObject({ assets: [{ id: 'a1' }], incomplete: false });
+  expect(await runIsolatedModule(jmsMod, 'reconcileTemplateJob', {
+    reads: { search: [{ id: 't-1', parameters: { jms_external_key: 'eff-1' } }] },
+    meta: { effectId: 'eff-1' },
+  })).toEqual({ state: 'accepted', taskId: 't-1' });
+
+  const createProj = preset('gitlab', 'create-project');
+  const ctx = { resource: {}, input: { name: 'app' } };
+  expect(await callAdapter(createProj, 'reads', ctx, true)).toEqual([]);
+  expect(await callAdapter(createProj, 'reconcileReads', ctx, true)).toMatchObject([{ id: 'lookup' }]);
+  const svcDeploy = preset('pinned-cli', 'service-deploy');
+  expect(await callAdapter(svcDeploy, 'render', { input: { releaseTag: 'v2', dryRun: true },
+    resource: { service: 'svc', namespace: 'dev' } }, true)).toMatchObject([{ args: expect.arrayContaining(['--dry-run=true']) }]);
+  const cliConn = JSON.parse(readFileSync(join(root, 'adapters/pinned-cli/connections.example.json'), 'utf8'));
+  expect(cliConn[0].operations.find((o: { id: string }) => o.id === 'apply').argsTemplate).toContain('--dry-run={input.dryRun}');
 });
 
 it('checks the empty repository before initialization and omits the optional start SHA', async () => {
@@ -710,35 +904,30 @@ it('prioritizes mandatory failures across pages, redacts a bounded streaming tai
   expect(await watch()).toMatchObject({ terminal: true, state: 'applied' });
 });
 
-it('keeps stable template effects on retry and separates subsequent releases of the same plan', async () => {
+it('pins stable atomic effects to the live baseline', async () => {
   const merge = mergeApi();
   const f = fixture(B, merge.route);
-  const getIds = async () => {
-    const c = await f.restart().prepareComposite(room, { steps: f.hub.hubPlans.find(p => p.id === 'release-prod-sync')!.steps });
-    return c.steps!.map(s => s.effectId);
-  };
-  const ids = await getIds();
-  expect(await getIds()).toEqual(ids);
+  const getId = async () => (await f.restart().prepare(room, 'order_api.helm_repo.gitlab.merge-mr', { mrIid: 17 })).effectId;
+  const id = await getId();
+  expect(await getId()).toEqual(id);
   merge.state.base = other;
-  const next = await getIds();
-  expect(next.map((id, i) => id !== ids[i])).toEqual([true, true, true]);
+  expect(await getId()).not.toBe(id);
 });
 
 it('accepts a single typed render hook and the mounted create_project operation without widening L1', async () => {
   const connections = ensureGitLabConnection(new Map(), env);
-  const m = adapterManifest.parse({ id: 'create_project', binding: 'gitlab', resourceType: 'project', version: 1,
-    carrier: 'http', effect: 'write', render: { hook: 'render' } });
+  const m = loadAdapterModule(`export const meta = { id: 'create_project', binding: 'gitlab', resourceType: 'project', version: 1,
+    carrier: 'http', effect: 'write' };
+    export function render({resource}) { return [{ method:"POST", path:"/projects",
+      json:{namespace_id:resource.namespace, path:"example", visibility:"private"} }] }`);
   const session = new ExchangeSession({ connections, secrets: new EphemeralSecretStore() }, m, { namespace: 12 }, {});
-  const steps = await renderSteps(m, 'export function render({resource}) { return { method:"POST", path:"/projects",' +
-    'json:{namespace_id:resource.namespace, path:"example", visibility:"private"} } }', session.ctx);
-  expect(steps).toMatchObject([{ id: 'main', carrier: 'http', method: 'POST', responseMode: 'json' }]);
   connections.get('gitlab')!.fetch = async (url, init) => {
     expect(String(url)).toBe('https://git.example/api/v4/projects');
     expect(JSON.parse(String(init?.body))).toEqual({ namespace_id: 12, path: 'example', visibility: 'private' });
     expect(new Headers(init?.headers).get('PRIVATE-TOKEN')).toBe(env.GITLAB_WRITE_TOKEN);
     return json({ id: 101 }, 201);
   };
-  expect(await session.run(steps, 'project', async () => undefined)).toMatchObject({ ok: true, data: { id: 101 } });
+  expect(await session.run('project', async () => undefined)).toMatchObject({ ok: true, data: { id: 101 } });
 });
 
 it('does not claim zero effects or replay a tag when only the release POST is refused', async () => {

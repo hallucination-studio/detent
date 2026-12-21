@@ -8,14 +8,16 @@ import { condition, deployPlan, rollout } from './deploy.ts';
 import type { Baseline, Plan, Target } from './target.ts';
 
 const name = z.string().regex(/^[\w.-]{1,80}$/);
+const resourceScope = z.string().regex(/^[\w.:-]{1,256}$/);
 const operation = z.string().regex(/^[\w.-]{1,256}$/);
 const artifact = z.string().regex(/^[a-f0-9]{64}$/);
 export const policy = z.strictObject({
-  target: operation, operation, resourceScope: name, level: classification, domain: name,
+  target: operation, operation, resourceScope, level: classification, domain: name,
   project: z.string().min(1), approvers: z.array(z.string().regex(/^[a-z][a-z0-9_-]{0,31}:[a-zA-Z0-9._-]{1,128}$/)).nonempty(),
   minApprovers: z.int().positive().max(10).optional(), delegatedAutoApprove: z.boolean().optional(),
   resourceKeys: z.array(z.string().trim().min(1).max(256)).max(64).optional(),
   callerProjects: z.array(z.string().min(1)).optional(),
+  cumulativeBudget: z.boolean().optional(),
   ttlSeconds: z.int().positive().max(3600), budgetKey: operation, unknowns: z.string().min(1).max(256),
   action: z.discriminatedUnion('kind', [
     adapterAction, branch.extend({ kind: z.literal('git') }),

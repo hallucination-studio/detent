@@ -10,12 +10,12 @@
 | --- | --- |
 | L1 · 宿主信任锚 | 固定身份源、密钥、连接地址、允许的操作、SSH 公钥和止血入口。`ConnectionEnvelope` 给出权限上限。 |
 | K · 不变内核 | 核对身份和资源范围，冻结载荷、记账、执行、查证。平台名、环境拓扑和发布 SOP 留在内核外。 |
-| L2/L3 · 受保护的 hub | `projects/` 绑定资源和负责人，`adapters/` 描述协议，`policies/` 收紧审批，`plans/` 组合步骤，`audiences/` 记录受众，`skills/` 沉淀做法。 |
+| L2/L3 · 受保护的 hub | `projects/` 绑定资源和负责人，`adapters/` 描述协议，`policies/` 收紧审批，`audiences/` 记录受众，`skills/` 沉淀做法。 |
 | W · 私人工作区 | 原版 DSH 在物理隔离的 Lab 里读授权快照、试验、提出候选。任何脚本和对话都拿不到生产钥匙。 |
 
 内核只保留五种原语。**Commit** 冻结候选与证据，记录一次性效果。**Authorize** 核对强身份、委托与止血条件。**Run** 让代码在受限环境运行。**Exchange** 按连接上限发请求并独立回读。**Wake** 按事件或时间唤醒原任务并重新验权。
 
-四类载体描述可用的物理通道。`http` 发送受约束请求，`ssh` 支持 `ephemeral` 一次性凭据与 `static-key` 公钥模式，`git` 处理固定提交和受控候选，`pinned-cli` 通过宿主锁定的绝对路径二进制（无 Shell、`envSecrets`/`envInjections` 注入与脱敏）执行 `baseline → apply → verify`。适配器清单开放 `http`、`ssh`、`pinned-cli` 及三者的 `pipeline` 组合。见[双栈预设](../examples/hub-presets/README.md)与 [`adapters/pinned-cli/`](../examples/hub-presets/adapters/pinned-cli/README.md)。
+读操作可通过 `http`、`pinned-cli`、`sql`、`ssh` 直接调用。宿主为每个连接设定权限上限，观测端逐次核验身份与受众。`sql` 只用只读账号，内置驱动开启只读事务。`http` 发送受约束请求，`ssh` 支持 `ephemeral` 一次性凭据与 `static-key` 公钥模式，`git` 处理固定提交和受控候选，`pinned-cli` 通过宿主锁定的绝对路径二进制（无 Shell、`envSecrets`/`envInjections` 注入与脱敏）执行 `baseline → apply → verify`。适配器模块开放 `http`、`ssh`、`pinned-cli` 及三者的 `pipeline` 组合。见[双栈预设](../examples/hub-presets/README.md)与 [`adapters/pinned-cli/`](../examples/hub-presets/adapters/pinned-cli/README.md)。
 
 ## 三块，各守一个边界
 
@@ -47,7 +47,7 @@ flowchart LR
 
 - **[colleague/](COLLEAGUE.md)** 是原版 DSH 的 Profile 和 Cordis Bundle。负责认路、提出可证伪的假设、写代码、跑实验、解释结果。陌生任务可以长出新程序，无需给平台加一个意图分支。
 - **[executor/](EXECUTOR.md)** 在实验室外持有生产钥匙。它建立隔离环境，限制信息流，独立生成预览、验明授权、执行并查证。客户流程通过受保护的 hub 适配。账本只保存事实，止血服务独立运行。
-- **`channels/`** 识别人和受众。GitLab 在 Issue 或 MR 的原时间线和讨论串自然回复，长分析保留段落与代码；`channels/im/main.ts` 提供通用签名 HTTP Webhook IM 适配器（默认只读/提议模式，无独立 IM 审批核验器时配置 `DETENT_EXECUTOR_URL` 会以 `IM_APPROVAL_NOT_CONFIGURED` fail-closed）；`channels/webhooks/generic.ts` 提供 `POST /webhooks/:source`；`channels/scheduler.ts` 基于 `cron-parser` 与 `schedule_fires` 驱动 `hub` 定时任务；CLI 让人直接喊一声“老周，帮我看看”，也用于盲测。各通道走同一权限边界，不能拿评论凭据改代码或执行生产动作。
+- **`channels/`** 识别人和受众。GitLab 在 Issue 或 MR 的原时间线和讨论串自然回复，长分析保留段落与代码；`channels/im/main.ts` 提供通用签名 HTTP Webhook IM 适配器，通过 `POST /webhooks/im/approval` 验证签名决定与独立审批人身份，缺少核验配置时拒绝启动执行模式；`channels/webhooks/generic.ts` 提供 `POST /webhooks/:source`；`channels/scheduler.ts` 基于 `cron-parser` 与 `schedule_fires` 驱动 `hub` 定时任务；CLI 让人直接喊一声“老周，帮我看看”，也用于盲测。各通道走同一权限边界，不能拿评论凭据改代码或执行生产动作。
 
 ## 把工程交还给 DSH
 
@@ -60,6 +60,10 @@ Step 1 入口为 `dsh --profile colleague`；Zone 2 独立进程入口为 `npm r
 | 从没见过这套系统怎么办？ | `mcp-resources`、`skill-filesystem` 按需发现。`tool-fs`、`tool-fs-search`、`tool-bash`、`ptc-runtime` 和 `workflow-ptc` 支持当场编程与试验（`tool-cordis` 在 `colleague/cordis.patch.yml` 中保持禁用）。 |
 | 谁记得还欠什么？ | `goal` 默认 `disarmed`，`schedule` 唤醒复查，权限重新核定。`0.3.0-rc.4`（`cordis@4.2.1`）未提供独立的 `progress-updates` 包，且 `action-cards` 在 `colleague/cordis.patch.yml` 中保持禁用。进展由 `todo_write`、工作流的 `phase/log` 与 SDK 的 `session.event/session.status` 承载。`repeat-tool-reminder` 提醒空转。 |
 | 一次工具调用意味着什么？ | `ToolExecutionToken` 关联本次调用，`tools/pre-execute` 和 `tools.guard()` 只能收紧。`ApprovalService` 的 `allowed-once` 只覆盖该次工具请求。生产授权由执行端独立核验。 |
+
+### hub 与原生编排
+
+hub 不定义流程 DSL。YAML 和 JSON 仅用于 `rootOwners`、`projects/`、`audiences/` 静态登记。`adapters/` 和 `policies/` 只加载隔离执行的 `.mjs` 纯函数。DSH 从 `skills/` 读取团队做法，用 `run_observe_code` 做只读 PTC 取证，用 `workflow-ptc` 组织工程任务。每次变化单独冻结、授权与回读。
 
 ## 一次改变共享现实的请求
 
@@ -105,9 +109,23 @@ sequenceDiagram
 
 图示成功路径以每次持久化得到确认为前提。账本不可用或提交结果不明时，停止发送。明确无效的 `failed`、前提漂移的 `stale` 和可能已生效的 `unknown` 各有不同的下一步。恢复会话只能恢复调查，不能恢复一次性执行权。
 
+## 交付证据与恢复
+
+控制库的 [005_deliveries.sql](../executor/migrations/005_deliveries.sql) 为 `DeliveryStore` 增加按任务持久化的目标、验收条件、变更引用与四层事件。工程、执行、运行态和业务各取最近观测。执行成功或运行态正常仍需业务复查。存在执行记录时，业务通过样本须不早于最近执行。账本只记事实，不调度流程。
+
+`findCaseByIdentity` 用完整身份查询无人值守预算。等待和对账按权限域与通道隔离，对账间隔逐步增至 300 秒，到期先领取并对未知结果做最后一次只读查证，更新卡片并通知原会话后关闭任务。`MysqlSealStore.withLock` 按 MySQL UTC 时间持有 30 秒租约，每 10 秒按持有者令牌续租。
+
+路由、等待和工位优先使用 `trusted.currentHub()` 的生效版本。`project:` 限定既有项目的技能由上一版项目负责人或启动负责人核准，改归属、未知项目与全局技能须全局核准。Linux 宿主限制 `labResources`，项目用 `maxWatchTimeoutSeconds` 约束等待时长。宿主操作显式允许 `allowRepoSnapshot` 后，`pinned-cli` 才可将 `workdirRepo` 指向固定提交的只读副本。
+
+`audiences/*.yaml` 由观测端加载，会话可显式绑定 `audiencePolicyId`。适配器 `capabilities` 无法对账或同时缺少 CAS 和幂等保障时，策略委托必须转人工。
+
+每个进程的收件箱默认最多并发处理 4 件，`maxConcurrentInbox` 范围为 1–32。同一讨论串串行，跨副本仍由会话租约保护。定时任务以触发时隙区分 Case，同一时隙重送沿用原标识。GitLab 与 IM 各自处理本通道以及本权限域的 `schedule`、`webhook` 续跑。两个主通道应使用不同权限域，以免争抢相同的后台任务。
+
 ## 信息也会改变世界
 
-每次读取先核实发言人的资格，再取任务允许的最小范围。不同权限域、发言人或受众分开 Session、工作区和历史索引。内部评论、私有日志和隐藏样本不能借压缩、子代理、模型出口或 Skill 进入更宽的受众。
+每次读取先核实发言人的资格，再取任务允许的最小范围。GitLab 和 IM 默认允许同一通道、权限域、项目、主题、讨论串、受众与内部属性下的成员接力。共享任务与会话历史使用这七个维度，换人后先关闭旧 Lab，再按本人权限签发观测令牌并绑定候选。个人跨主题记忆始终按发言人分区。设置 `DETENT_SHARED_THREAD_SESSIONS=0` 可恢复按发言人分开的会话。定时任务、策略与通用 Webhook 保留各自身份。
+
+历史内容按不可信数据处理。内部评论、私有日志和隐藏样本不能借压缩、子代理、模型出口或 Skill 进入更宽的受众。
 
 发送前重读受众。按目的地和内容密级取交集，再做脱敏、Markdown 安全处理和 Quick Action 无害化。无法证明可发就停止，给出可公开的缺口。原始机械事实与模型研判分栏，批准卡从可信记录渲染，任何引用或复制都不产生权限。界面遵循[交互与呈现规范](DESIGN_SYSTEM.md)。
 

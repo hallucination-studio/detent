@@ -40,7 +40,7 @@ describe('collectWorkspaceProposal', () => {
     mkdirSync(join(repo, 'projects'), { recursive: true });
     mkdirSync(join(repo, 'adapters', 'gitlab'), { recursive: true });
     writeFileSync(join(repo, 'projects', 'sample.yaml'), 'id: sample\n');
-    writeFileSync(join(repo, 'adapters', 'gitlab', 'project.yaml'), 'id: gitlab.project\n');
+    writeFileSync(join(repo, 'adapters', 'gitlab', 'project.mjs'), 'export const meta = { id: \'gitlab.project\' }\n');
     writeFileSync(join(repo, '.gitlab-ci.yml'), 'stages:\n  - test\n');
 
     const candidate = collectWorkspaceProposal(
@@ -57,7 +57,7 @@ describe('collectWorkspaceProposal', () => {
       files: {
         '.gitlab-ci.yml': 'stages:\n  - test\n',
         'README.md': '# onboarded hub\n',
-        'adapters/gitlab/project.yaml': 'id: gitlab.project\n',
+        'adapters/gitlab/project.mjs': 'export const meta = { id: \'gitlab.project\' }\n',
         'projects/sample.yaml': 'id: sample\n',
       },
       deleteFiles: ['obsolete.txt'],

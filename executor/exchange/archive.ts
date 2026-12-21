@@ -44,8 +44,9 @@ export function finalizeArchive(rawEntries: ReadonlyMap<string, Uint8Array>, com
     const parent = posix.dirname(checked(copy.entryPath));
     if (!entries.has(prefix + copy.entryPath)) throw Error('MISSING_ARCHIVE_FILE');
     for (const dir of copy.dirs) {
-      const root = checked(dir) + '/';
-      for (const [path, body] of rawEntries) if (path.startsWith(root)) {
+      const entry = checked(dir);
+      const root = entry + '/';
+      for (const [path, body] of rawEntries) if (path === entry || path.startsWith(root)) {
         const dest = prefix + checked(posix.join(parent, path));
         if (!entries.has(dest)) entries.set(dest, body);
       }

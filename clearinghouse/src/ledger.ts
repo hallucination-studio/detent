@@ -40,8 +40,9 @@ type AuditHead = {
   checkpointExceptionCount: number;
 };
 
-async function policyState(tx: MysqlExecutor): Promise<PolicyEpochState> {
-  const [row] = await tx.query("SELECT policy_epoch, policy_digest FROM ledger_heads WHERE resource_scope=X'' FOR UPDATE");
+async function policyState(tx: MysqlExecutor, lockMode: 'none' | 'share' | 'update' = 'share'): Promise<PolicyEpochState> {
+  const clause = lockMode === 'update' ? ' FOR UPDATE' : lockMode === 'share' ? ' FOR SHARE' : '';
+  const [row] = await tx.query(`SELECT policy_epoch, policy_digest FROM ledger_heads WHERE resource_scope=X''${clause}`);
   return { policyEpoch: safeNumber(row.policy_epoch),
     policyDigest: row.policy_digest === null ? null : decodeHexDigest(row.policy_digest) };
 }
@@ -284,13 +285,13 @@ export class EffectClearinghouse {
   #write<T>(action: (tx: MysqlExecutor) => Promise<T>) { return this.#transaction(action, false); }
 
   currentPolicyEpoch(): Promise<PolicyEpochState> {
-    return this.#write(policyState);
+    return this.#read(tx => policyState(tx, 'none'));
   }
 
   async advancePolicyEpoch(expectedPriorEpoch: number, policyDigestHex: string): Promise<PolicyEpochState> {
     requireValid(/^[a-f0-9]{64}$/.test(policyDigestHex), 'INVALID_POLICY_DIGEST');
     return this.#write(async tx => {
-      const { policyEpoch } = await policyState(tx);
+      const { policyEpoch } = await policyState(tx, 'update');
       requireValid(policyEpoch === expectedPriorEpoch && units(policyEpoch + 1), 'POLICY_EPOCH_CONFLICT');
       await tx.execute("UPDATE ledger_heads SET policy_epoch=?,policy_digest=? WHERE resource_scope=X''",
         [policyEpoch + 1, encodeHexDigest(policyDigestHex)]);

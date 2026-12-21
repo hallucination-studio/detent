@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, realpathSync, readdirSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isPermittedServiceOrigin, bounded, observation, type Limits } from './types.ts';
@@ -23,27 +23,55 @@ export function resolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number
   return sha;
 }
 
-export function syncRepoMirror(repo: string, options: {
-  remoteUrl?: string; ref?: string; readToken?: string; authHeader?: string; timeoutMs?: number;
-} = {}) {
-  const { ref = 'HEAD', remoteUrl, readToken, authHeader, timeoutMs } = options;
-  if (!remoteUrl) return resolveRepoRevision(repo, ref, timeoutMs);
+type MirrorOptions = { remoteUrl?: string; readToken?: string; authHeader?: string; timeoutMs?: number };
+
+function mirrorUrl(remoteUrl: string, readToken?: string, authHeader?: string) {
   const url = URL.parse(remoteUrl);
   if (!url || url.username || url.password || url.search || url.hash ||
       !(url.protocol === 'file:' && !url.host || isPermittedServiceOrigin(remoteUrl)) ||
-      /[\r\n\0]/.test((readToken ?? '') + (authHeader ?? '')) || !/^[\w][\w./-]*$/.test(ref)) throw Error('INVALID_MIRROR');
+      /[\r\n\0]/.test((readToken ?? '') + (authHeader ?? ''))) throw Error('INVALID_MIRROR');
+  return url;
+}
+
+function initMirror(repo: string, timeoutMs?: number) {
+  mkdirSync(repo, { recursive: true, mode: 0o700 });
+  if (!readdirSync(repo).length) git(repo, ['init', '-q', '--bare', '--template='], timeoutMs);
+}
+
+const mirrorFetch = ['-c', 'http.followRedirects=false', '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false',
+  'fetch', '-q'];
+
+export function syncRepoRefs(repo: string, options: MirrorOptions = {}): void {
+  const { remoteUrl, readToken, authHeader, timeoutMs } = options;
+  if (!remoteUrl) return;
+  const url = mirrorUrl(remoteUrl, readToken, authHeader);
+  try {
+    initMirror(repo, timeoutMs);
+    git(repo, [...mirrorFetch, '--prune', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--',
+      url.href, '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*'],
+    timeoutMs, undefined, url.protocol.slice(0, -1), url.protocol === 'file:' ? undefined : readToken, authHeader);
+  } catch { throw Error('MIRROR_SYNC_FAILED'); }
+}
+
+export function syncRepoMirror(repo: string, options: MirrorOptions & { ref?: string; includeRefs?: boolean } = {}) {
+  const { ref = 'HEAD', remoteUrl, readToken, authHeader, timeoutMs } = options;
+  if (!remoteUrl) return resolveRepoRevision(repo, ref, timeoutMs);
+  const url = mirrorUrl(remoteUrl, readToken, authHeader);
+  if (!/^[\w][\w./-]*$/.test(ref)) throw Error('INVALID_MIRROR');
   const dest = ref === 'HEAD' || ref.startsWith('refs/') ? ref : 'refs/heads/' + ref;
   const tmp = 'refs/detent-fetch/' + randomUUID();
   try {
-    mkdirSync(repo, { recursive: true, mode: 0o700 });
-    if (!readdirSync(repo).length) git(repo, ['init', '-q', '--bare', '--template='], timeoutMs);
+    initMirror(repo, timeoutMs);
     if (dest !== 'HEAD') git(repo, ['check-ref-format', dest], timeoutMs);
-    git(repo, ['-c', 'http.followRedirects=false', '-c', 'credential.helper=', '-c', 'core.askPass=/bin/false',
-      'fetch', '-q', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', url.href, ref + ':' + tmp],
+    git(repo, [...mirrorFetch, '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', url.href, ref + ':' + tmp],
     timeoutMs, undefined, url.protocol.slice(0, -1), url.protocol === 'file:' ? undefined : readToken, authHeader);
     const sha = resolveRepoRevision(repo, tmp, timeoutMs);
     git(repo, ['update-ref', dest, sha], timeoutMs);
     git(repo, ['update-ref', '-d', tmp, sha], timeoutMs);
+    if (options.includeRefs) {
+      try { syncRepoRefs(repo, { remoteUrl, readToken, authHeader, timeoutMs }); }
+      catch { console.warn('MIRROR_REFS_REFRESH_FAILED'); }
+    }
     return sha;
   } catch { throw Error('MIRROR_SYNC_FAILED'); }
 }
@@ -54,13 +82,42 @@ function resolveRef(repo: string, ref: string, timeout?: number) {
   return sha;
 }
 
-export function materializeReadOnlySnapshot(sourceRepo: string, targetWorkspace: string, ref = 'HEAD') {
+function snapshotRefspecs(source: string) {
+  const refs = git(source, ['for-each-ref', '--format=%(refname)', 'refs/remotes/origin', 'refs/heads', 'refs/tags']);
+  const byDestination = new Map<string, string>();
+  for (const ref of refs.split('\n')) {
+    const match = /^refs\/(remotes\/origin|heads|tags)\/(\S+)$/.exec(ref);
+    if (!match || match[2] === 'HEAD' || ref.includes('..')) continue;
+    const [, namespace, name] = match;
+    const dest = namespace === 'tags' ? ref : 'refs/remotes/origin/' + name;
+    // A fresh remote-tracking branch takes precedence over a pinned local branch.
+    if (byDestination.has(dest)) {
+      if (namespace === 'heads') continue;
+    } else if (byDestination.size >= 200) continue;
+    byDestination.set(dest, ref);
+  }
+  return Array.from(byDestination, ([dest, ref]) => ref + ':' + dest);
+}
+
+export function materializeReadOnlySnapshot(sourceRepo: string, targetWorkspace: string, ref = 'HEAD',
+  options?: { includeRefs?: boolean }) {
   const source = realpathSync(sourceRepo);
   const target = realpathSync(targetWorkspace);
   if (target.startsWith(source + '/') || target === source || readdirSync(target).length) throw Error('INVALID_WORKSPACE');
   const sha = resolveRef(source, ref);
   git(target, ['init', '-q', '--template=']);
-  git(target, ['fetch', '-q', '--no-tags', '--no-write-fetch-head', '--depth=1', pathToFileURL(source).href, sha]);
+  const url = pathToFileURL(source).href;
+  const fetch = ['fetch', '-q', '--no-tags', '--no-write-fetch-head'];
+  if (options?.includeRefs) {
+    try { git(target, [...fetch, '--depth=50', url, sha]); }
+    catch { git(target, [...fetch, '--depth=1', url, sha]); }
+    try {
+      const refspecs = snapshotRefspecs(source);
+      if (refspecs.length) git(target, [...fetch, '--depth=50', url, ...refspecs]);
+    } catch { console.warn('SNAPSHOT_REFS_FETCH_FAILED'); }
+  } else {
+    git(target, [...fetch, '--depth=1', url, sha]);
+  }
   git(target, ['checkout', '-q', '--detach', sha]);
   git(target, ['remote', 'add', 'origin', 'DISABLED']);
   git(target, ['remote', 'set-url', '--push', 'origin', 'DISABLED']);
@@ -97,28 +154,82 @@ export const branch = z.strictObject({
     .refine(rule => isValidRepoPath(rule.replace(/\/(?:\*\*)?$/, '')))])).nonempty(),
   allowedBranchPrefixes: z.array(z.string().regex(/^[a-zA-Z0-9._/-]{1,40}$/)).optional(),
 });
+const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_FILES = 512;
+
 export function allowsPath(rules: string[], path: string) {
-  if (rules.includes('*') || rules.includes('**')) return isValidRepoPath(path);
+  if (!isValidRepoPath(path)) return false;
+  if (rules.includes('*') || rules.includes('**')) return true;
   return rules.includes(path) || rules.some(rule => {
     const prefix = rule.endsWith('/**') ? rule.slice(0, -2) : rule.endsWith('/') ? rule : '';
-    // Directory grants do not implicitly grant hidden files. Name the hidden component in the policy.
-    return prefix.length > 0 && path.startsWith(prefix) && !path.slice(prefix.length).split('/').some(p => p.startsWith('.'));
+    // Directory grants include ordinary dotfiles; isValidRepoPath always hard-blocks .git, .., and traversal.
+    return prefix.length > 0 && path.startsWith(prefix);
   });
 }
+const repoFileMode = z.enum(['100644', '100755']);
+const binaryFileEntry = z.discriminatedUnion('encoding', [
+  z.strictObject({
+    encoding: z.literal('base64'),
+    mode: repoFileMode,
+    size: z.int().nonnegative().max(MAX_FILE_BYTES),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    content: z.string(),
+  }),
+  z.strictObject({
+    encoding: z.literal('artifact'),
+    mode: repoFileMode,
+    size: z.int().nonnegative().max(MAX_FILE_BYTES),
+    sha256: z.string().regex(/^[a-f0-9]{64}$/),
+    artifactId: z.string().min(1).max(256).regex(/^[^\s\x00-\x1f\x7f]+$/),
+  }),
+]);
 const fileChanges = z.strictObject({
-  files: z.record(z.string(), z.union([z.string().max(262144), z.null()])),
-  deleteFiles: z.array(z.string()).max(128).optional(),
+  files: z.record(z.string(), z.union([z.string().max(MAX_FILE_BYTES), z.null()])),
+  deleteFiles: z.array(z.string()).max(MAX_TOTAL_FILES).optional(),
+  fileModes: z.record(z.string(), repoFileMode).optional(),
+  binaryFiles: z.record(z.string(), binaryFileEntry).optional(),
 });
+const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 function checkedFiles(input: z.infer<typeof fileChanges>, rules?: string[]) {
   const entries = Object.entries(input.files);
-  const paths = [...Object.keys(input.files), ...input.deleteFiles ?? []].sort();
-  if (!paths.length || paths.length > 128 || new Set(paths).size !== paths.length ||
+  const binaryEntries = Object.entries(input.binaryFiles ?? {});
+  const modeEntries = Object.entries(input.fileModes ?? {});
+  const textPaths = Object.keys(input.files);
+  const binaryPaths = binaryEntries.map(([p]) => p);
+  const deletePaths = input.deleteFiles ?? [];
+  const paths = [...textPaths, ...binaryPaths, ...deletePaths].sort();
+  if (!paths.length || paths.length > MAX_TOTAL_FILES || new Set(paths).size !== paths.length ||
       paths.some(path => !isValidRepoPath(path) || rules && !allowsPath(rules, path)) ||
-      entries.some(([, body]) => body !== null && (Buffer.byteLength(body) > 262144 || body.includes('\0') || !body.isWellFormed())))
+      entries.some(([, body]) => body !== null && (Buffer.byteLength(body) > MAX_FILE_BYTES || body.includes('\0') || !body.isWellFormed())))
     throw Error('INVALID_TREE');
+  for (const [, entry] of binaryEntries) {
+    if (entry.encoding === 'base64') {
+      if (!BASE64_PATTERN.test(entry.content)) throw Error('INVALID_TREE');
+      const buf = Buffer.from(entry.content, 'base64');
+      if (buf.byteLength !== entry.size || buf.byteLength > MAX_FILE_BYTES ||
+          createHash('sha256').update(buf).digest('hex') !== entry.sha256) throw Error('INVALID_TREE');
+    } else if (entry.size > MAX_FILE_BYTES) {
+      throw Error('INVALID_TREE');
+    }
+  }
   const files = Object.fromEntries(entries.filter((pair): pair is [string, string] => pair[1] !== null));
-  const deleteFiles = paths.filter(p => !Object.hasOwn(files, p));
-  return { files, ...(deleteFiles.length && { deleteFiles }) };
+  const binaryFiles = binaryEntries.length > 0
+    ? Object.fromEntries(binaryEntries.sort(([a], [b]) => a.localeCompare(b)))
+    : undefined;
+  const writable = new Set([...Object.keys(files), ...binaryPaths]);
+  if (modeEntries.some(([path]) => !isValidRepoPath(path) || rules && !allowsPath(rules, path) || !writable.has(path))) {
+    throw Error('INVALID_TREE');
+  }
+  const fileModes = modeEntries.length > 0
+    ? Object.fromEntries(modeEntries.sort(([a], [b]) => a.localeCompare(b)))
+    : undefined;
+  const deleteFiles = paths.filter(p => !writable.has(p));
+  return {
+    files,
+    ...(deleteFiles.length && { deleteFiles }),
+    ...(fileModes && { fileModes }),
+    ...(binaryFiles && { binaryFiles }),
+  };
 }
 export function sanitizeMrText(raw: string, multiline = false): string {
   const cleaned = raw.replaceAll('\0', '')
@@ -151,6 +262,7 @@ export function gitPlan(policy: z.infer<typeof branch>, input: unknown, live: Ba
     ...(cleanTitle && { title: cleanTitle }), ...(cleanSummary && { summary: cleanSummary }),
     openRequestAgainst: policy.base, force: false, merge: false }, units: 1,
     impact: '从 ' + policy.base + ' 的 ' + base.slice(0, 12) + ' 新建分支 ' + createBranch + ' 并提合并请求。' +
-      (Object.keys(changes.files).length ? '写入 ' + Object.keys(changes.files).sort().join('、') + '。' : '') +
+      (Object.keys(changes.files).length || changes.binaryFiles
+        ? '写入 ' + [...Object.keys(changes.files), ...Object.keys(changes.binaryFiles ?? {})].sort().join('、') + '。' : '') +
       (changes.deleteFiles ? '删除 ' + changes.deleteFiles.join('、') + '。' : '') + '不强推、不合入。' };
 }

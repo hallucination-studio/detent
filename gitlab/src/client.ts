@@ -19,6 +19,13 @@ interface Issue extends Item { iid: number; confidential: boolean; labels: strin
 interface MergeRequest extends Item {
   iid: number; sha: string; state: string; target_branch: string;
   source_branch?: string; merge_commit_sha?: string | null;
+  diff_refs?: { base_sha?: string; head_sha?: string } | null;
+  head_pipeline?: { status?: string } | null;
+  pipeline?: { status?: string } | null;
+  changes_count?: string;
+  changes?: { old_path?: string; new_path?: string; diff?: string }[];
+  diff_stats?: { additions?: number; deletions?: number; files?: number };
+  changed_paths?: string[];
   author?: { id: number; username?: string; bot?: boolean };
 }
 export interface MergeRequestApprovals {
@@ -191,11 +198,12 @@ export class GitLabClient {
     } catch { return false; }
   }
 
-  async humanMember(projectId: number, speakerId: number) {
+  async humanMember(projectId: number, speakerId: number, minAccessLevel = 40) {
+    z.int().min(30).max(50).parse(minAccessLevel);
     const member = await this.#request<{ id: number; bot?: boolean; state: string; access_level: number; expires_at?: string | null }>(
       projectId, '/members/all/' + positive.parse(speakerId));
     if (member.id !== speakerId || member.state !== 'active' || !Number.isInteger(member.access_level) ||
-        member.access_level < 40 || member.expires_at != null && !(Date.parse(member.expires_at) > Date.now())) return false;
+        member.access_level < minAccessLevel || member.expires_at != null && !(Date.parse(member.expires_at) > Date.now())) return false;
     if (member.bot !== undefined) return member.bot === false;
     const { readToken, fetch: send = fetch } = this.#options;
     const response = await send(this.#api.slice(0, -'projects/'.length) + 'users/' + positive.parse(speakerId),
@@ -207,6 +215,7 @@ export class GitLabClient {
 
   async resolveWriteAudience(projectId: number, topic: Topic, options: {
     internal?: boolean; discussionId?: string; sourceNoteId?: number; speakerId?: number;
+    internalCardOrigin?: { discussionId?: string; speakerId: number };
   } = {}): Promise<WriteAudience> {
     try {
       const [project, item] = await Promise.all([
@@ -225,12 +234,24 @@ export class GitLabClient {
         if (discussion.id !== options.discussionId || !discussion.notes.length ||
             discussion.notes.some(n => internalNote(n) !== internal)) throw Error('THREAD_MISMATCH');
         notes = discussion.notes;
+        // A new internal approval discussion and the originating human note are distinct.
+        // Ordinary decisions still require the source to belong to the decision thread.
+        if (options.internalCardOrigin) {
+          if (!internal || !options.sourceNoteId || options.speakerId !== undefined) throw Error('SOURCE_MISMATCH');
+          const origin = options.internalCardOrigin;
+          if (origin.discussionId) {
+            const original = await this.getDiscussion(projectId, topic, origin.discussionId);
+            if (original.id !== origin.discussionId || original.notes.some(n => !internalNote(n))) throw Error('THREAD_MISMATCH');
+            notes = original.notes;
+          } else notes = [await this.getNote(projectId, topic, options.sourceNoteId)];
+        }
       } else if (options.sourceNoteId) notes = [await this.getNote(projectId, topic, options.sourceNoteId)];
       if (options.sourceNoteId) {
         const source = notes.find(n => n.id === options.sourceNoteId);
         if (!source || source.system !== false || internalNote(source) !== internal ||
             internal && source.internal !== true && source.confidential !== true ||
             options.speakerId !== undefined && source.author.id !== options.speakerId ||
+            options.internalCardOrigin && source.author.id !== options.internalCardOrigin.speakerId ||
             source.noteable_iid !== undefined && source.noteable_iid !== topic.iid ||
             source.project_id !== undefined && source.project_id !== projectId ||
             source.noteable_type !== undefined && source.noteable_type !== (topic.kind === 'issue' ? 'Issue' : 'MergeRequest'))

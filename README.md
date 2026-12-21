@@ -19,8 +19,9 @@ npm run start:runtime
 ```
 
 - CLI 绑定本机 UID。`--speaker` 和 `--domain` 只分开上下文，不能提高 `DETENT_CLI_CEILING`。`--repo` 来自本机可信只读仓，默认取 HEAD。只交付已提交的快照，私有修改随会话清理。仓内不得含凭据或隐藏验收集。
-- GitLab 支持 `POST /webhook` 和 `POST /webhooks/gitlab`，使用 `X-Gitlab-Token` 验证；通用 Webhook 入口支持 `POST /webhooks/:source`（HMAC-SHA256 或 Bearer，经 `DETENT_WEBHOOK_SOURCES` / `DETENT_WEBHOOK_SOURCES_FILE` 配置，落入 `MysqlWebhookInbox` 并唤醒匹配等待项）。探活使用 `GET /healthz`。`npm run start:im` 启动通用签名 HTTP Webhook IM 通道（`channels/im/main.ts`，当前默认只读/提议模式——无独立 IM 审批核验器时配置 `DETENT_EXECUTOR_URL` 会以 `IM_APPROVAL_NOT_CONFIGURED` fail-closed）。每个进程以一个 hub、一个权限域和一套只读源为边界，接收 hub、受保护清单中的业务与配置仓以及 `GITLAB_ADDITIONAL_PROJECT_IDS` 的事件。额外接收事件不会授予写入权限。读账号和评论账号分开。配置独立的 `GITLAB_REPLY_KEY`（至少 32 个随机字符），在目标实例确认内部 Note 和 Discussion 回复可见性后才启用 `GITLAB_INTERNAL_NOTES_VERIFIED`。外部入口通过受信 TLS 反向代理接入。
+- GitLab 支持 `POST /webhook` 和 `POST /webhooks/gitlab`，使用 `X-Gitlab-Token` 验证；通用 Webhook 入口支持 `POST /webhooks/:source`（HMAC-SHA256 或 Bearer，经 `DETENT_WEBHOOK_SOURCES` / `DETENT_WEBHOOK_SOURCES_FILE` 配置，落入 `MysqlWebhookInbox` 并唤醒匹配等待项）。探活使用 `GET /healthz`。`npm run start:im` 启动通用签名 HTTP Webhook IM 通道。`POST /webhooks/im/approval` 接收签名决定。启用执行须配置至少 32 字符的 `DETENT_IM_APPROVAL_SECRET`，并通过 `DETENT_IM_ALLOWED_APPROVERS` 或 `DETENT_IM_ACCESS_CHECK_URL` 独立核验审批人。每个进程以一个 hub、一个权限域和一套只读源为边界，接收 hub、受保护清单中的业务与配置仓以及 `GITLAB_ADDITIONAL_PROJECT_IDS` 的事件。额外接收事件不会授予写入权限。读账号和评论账号分开。配置独立的 `GITLAB_REPLY_KEY`（至少 32 个随机字符），在目标实例确认内部 Note 和 Discussion 回复可见性后才启用 `GITLAB_INTERNAL_NOTES_VERIFIED`。外部入口通过受信 TLS 反向代理接入。
 - 同一发言人、权限域、项目、主题、讨论串、密级和内部属性在当前进程复用同一工位，最长 15 分钟。进程重启或到期后新建工位。一个来源事件是一轮，超过两秒可在同一条回复显示进展，结束后定格。普通对话不建看板，不改标签，不关闭讨论。
+- 控制库应用 [005_deliveries.sql](executor/migrations/005_deliveries.sql) 后，`DeliveryStore` 按会话任务保存变更编号和工程、执行、运行态、业务四层证据。执行成功后仍待业务验收。等待与对账按权限域和通道领取，长作业退避至到期。`MysqlSealStore.withLock` 使用数据库时钟，每 10 秒续租 30 秒。
 - 控制面启用 `control` MySQL 角色后，Webhook 收件箱（`MysqlWebhookInbox`）、出站投递与跨范围卡片续跑（`DeliveryOutbox`）、异步对账（`ReconcileQueue`）、会话写者租约（`SessionWriterLeaseStore`，单调推进 `cases.session_writer_epoch`）、执行封存（`MysqlSealStore` + 可选 `DETENT_ARTIFACT_DIR` 对象卸载）与定时调度去重（`ScheduleFireStore` / `cron-parser`）全部经数据库持久化协作。本地 `channels/gitlab/inbox.ts` 已移除。`DETENT_REPLY_DIR` 存放独占回复创建凭据。Webhook 入队 `MysqlWebhookInbox` 后立即返回 `202` 并由后台轮询消费（不再同步等待内联 `204`/`409` 结果；`GITLAB_WEBHOOK_ACK_MS` 仅保留参数校验）。轮换密钥前排空旧事件。
 - 仅给允许发送到模型服务、也允许在目标协作空间展示的源配置观测权限。`DETENT_SOURCE_LEVEL` 默认 `confidential`。不得把不能约束将来受众扩大的项目用于敏感输出。
 
@@ -50,7 +51,11 @@ GitLab 和登记的观测源优先使用 HTTPS。明文 HTTP 只允许回环地�
 
 `DETENT_GIT_REPO` 指向可信仓库，`DETENT_GIT_REF` 指向受保护分支，默认 HEAD。配置 `DETENT_GIT_REMOTE` 时请改用专用可写镜像目录，HTTPS 抓取使用 `GITLAB_READ_TOKEN`。每轮固定一次提交，变更须经 GitLab 已合入 MR 审批核实后激活（失败自动回滚）。仅加载已提交的普通文件，单文件上限 512 KiB。`skills/<name>/` 允许安全嵌套 `templates/`、`references/`、`scripts/`；`projects/<id>.yaml` 支持 `labImage` 与 `schedules`（`cron-parser` 校验）。多仓快照经通用 Git 克隆（`resolveRepoRemote`/`canAccessRepo`）挂载，不再硬编码 GitLab 接口。请保护合入权限，审核读取地址、凭据用途、受众与 Skill 内容。
 
-受保护 `hub` 仓由 `executor/hub.ts` 读取固定的七类入口：`rootOwners.*`、`projects/<id>.yaml`（负责人、资源身份、晋级策略、可选 `labImage` 与 `schedules`）、`adapters/<system>/`（声明式读写适配器与纯函数模块）、`policies/`（声明式审批规则与 `<scope>/checks/*.mjs`）、`plans/<id>.yaml`（参数化组合计划）、`audiences/<id>.yaml`（受众与密级上限）以及 `skills/<name>/`（`SKILL.md` 及安全嵌套的 `templates/`、`references/`、`scripts/`）。连接凭据只在宿主经 `DETENT_CONNECTIONS_FILE` / `DETENT_CONNECTIONS` 配置并只引用环境变量名，缺失凭据时返回 `unconfigured`，不会发请求。`observe_http` 可另传 `query` 对象（仅限已登记参数名，最多 16 个，值限字符串或有限数字），`observe_capabilities` 同步暴露可见 `plans`，`observe_plan` 与 `prepare_plan` 实例化计划模板。独立静态目标仍可通过宿主的 `DETENT_TARGETS` 登记；执行端与通道须指向同一受保护 `hub` 镜像。
+受保护 `hub` 仓由 `executor/hub.ts` 读取静态登记 `rootOwners.*`、`projects/*`、`audiences/*`（YAML 或 JSON）、隔离的纯函数模块 `adapters/<system>/**/*.mjs` 和 `policies/<scope>/**/*.mjs`，以及 `skills/<name>/SKILL.md` 与配套文件。连接凭据只在宿主经 `DETENT_CONNECTIONS_FILE` / `DETENT_CONNECTIONS` 配置并只引用环境变量名，缺失凭据时返回 `unconfigured`，不会发请求。`observe_http` 可另传 `query` 对象（仅限已登记参数名，最多 16 个，值限字符串或有限数字），`observe_capabilities` 列出可见资源和操作。DSH 按手册逐项取证、提议和等待。独立静态目标仍可通过宿主的 `DETENT_TARGETS` 登记；执行端与通道须指向同一受保护 `hub` 镜像。
+
+项目可用 `labResources` 申请 CPU、内存和进程数，Linux 宿主逐项限额。`maxWatchTimeoutSeconds` 默认 3600，最高 86400。`pinned-cli` 仅在宿主操作允许 `allowRepoSnapshot` 时接受固定提交的 `workdirRepo`。
+
+`SKILL.md` 可用 `project:` 指定既有项目，由上一版项目负责人或启动负责人批准。全局技能、未知项目和归属变化仍须全局核准。`audiences/*.yaml` 已接入观测，命名策略由会话显式指定 `audiencePolicyId`。适配器 `capabilities` 无法支持对账，或同时缺少 CAS 和幂等保障时，须人工审批。详见[执行端](docs/EXECUTOR.md)。
 
 ### 分开运行执行端与通道
 

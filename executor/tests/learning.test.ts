@@ -31,7 +31,7 @@ function investigate(req: Request) {
   const records = outputs(req).map(raw => JSON.parse(raw));
   const prior = hint(req);
   const cap = JSON.parse(lines(req).find(s => s.startsWith('{"channel":'))!);
-  const { name, paths } = cap.capabilities.http[0] as { name: string; paths: string[] };
+  const { name, paths } = cap.capabilitySummary.http[0] as { name: string; paths: string[] };
   const first = prior?.discriminatingChecks[0];
   const order = [...new Set([...(paths.includes(first) ? [first] : []), ...paths])];
   const facts = records.filter(r => r.connector === 'http');
@@ -151,7 +151,7 @@ it('searches and traces a cold session only inside the same security partition a
   const model = await upstream(req => {
     const seen = outputs(req);
     if (!session) {
-      if (!seen.length) return { name: 'bash', input: { command: 'echo ' + marker, description: 'sample' } };
+      if (!seen.length) return { name: 'bash', input: { command: `node -e 'console.log(${JSON.stringify(marker)})'`, description: 'sample' } };
       if (seen.length === 1) return { name: 'experience_record', input: { id: 'boundary', title, pattern: '边界',
         scope: '相同口径', discriminatingChecks: ['检查时间'], counterexamples: ['时钟回拨'] } };
       if (seen.length === 2) return { name: 'session_search', input: { query: 'previous' } };

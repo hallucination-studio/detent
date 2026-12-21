@@ -6,18 +6,24 @@ import { redactSecretsOnly } from '../connectors/types.ts';
 import { admitSshRequest, type ResolvedConnection } from './envelope.ts';
 import type { EphemeralSecretHandle, EphemeralSecretStore } from './secrets.ts';
 
+const MAX_SSH_STDIN_BYTES = 2 * 1024 * 1024;
+
 export type SshRunner = (args: {
   host: string; port: number; username: string; password?: string;
   privateKey?: string; passphrase?: string;
-  command: string; timeoutMs: number;
+  command: string; stdin?: string | Uint8Array; timeoutMs: number;
   hostKey?: string; requireHostKey?: boolean; usernamePattern?: string;
 }) => Promise<{ exitCode: number; output: string }>;
 
 const execSsh: SshRunner = async args => {
-  const { host, port, username, password, privateKey, passphrase, command, timeoutMs, hostKey, usernamePattern } = args;
+  const { host, port, username, password, privateKey, passphrase, command, stdin, timeoutMs, hostKey, usernamePattern } = args;
   if (args.requireHostKey && !hostKey) throw Error('HOST_KEY_REQUIRED');
   const validUser = usernamePattern ? new RegExp(usernamePattern) : /^[\w.][\w.=-]{0,255}$/;
   const useKey = Boolean(privateKey);
+  if (stdin !== undefined) {
+    const stdinBytes = typeof stdin === 'string' ? Buffer.byteLength(stdin) : stdin.byteLength;
+    if (stdinBytes > MAX_SSH_STDIN_BYTES) throw Error('INVALID_SSH_INPUT');
+  }
   if (!/^[\w.:][\w.:-]*$/.test(host) || !username || /[\s\0]/.test(username) || !validUser.test(username) ||
       (!useKey && (!password || /[\r\n\0]/.test(password))) ||
       (useKey && (privateKey!.includes('\0') || Boolean(passphrase && /[\r\n\0]/.test(passphrase)))) ||
@@ -31,7 +37,7 @@ const execSsh: SshRunner = async args => {
     const baseOptions = ['ForwardAgent=no', 'ClearAllForwardings=yes', 'KbdInteractiveAuthentication=no',
       'ConnectTimeout=10', 'GlobalKnownHostsFile=/dev/null', 'UserKnownHostsFile=' + (hostKey ? known : '/dev/null'),
       'StrictHostKeyChecking=' + (hostKey ? 'yes' : 'no')];
-    const sshArgs = ['-F', '/dev/null', '-n'];
+    const sshArgs = ['-F', '/dev/null', ...(stdin !== undefined ? [] : ['-n'])];
     const env: NodeJS.ProcessEnv = {};
     if (useKey) {
       const keyFile = join(dir, 'id_key');
@@ -56,11 +62,15 @@ const execSsh: SshRunner = async args => {
     sshArgs.push('-p', String(port), '-l', username, host, command);
     const redactList = [password ?? '', privateKey ?? '', passphrase ?? ''];
     return await new Promise<{ exitCode: number; output: string }>((resolve, reject) => {
-      execFile('/usr/bin/ssh', sshArgs, { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env },
+      const child = execFile('/usr/bin/ssh', sshArgs, { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env },
         (error, stdout, stderr) => {
           if (error && (typeof error.code !== 'number' || error.code === 255 || error.killed)) return reject(Error('SSH_UNCERTAIN'));
           resolve({ exitCode: Number(error?.code ?? 0), output: redactSecretsOnly(stdout + stderr, redactList) });
         });
+      if (stdin !== undefined && child.stdin) {
+        child.stdin.on('error', () => {});
+        child.stdin.end(stdin);
+      }
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 };
@@ -68,11 +78,12 @@ const execSsh: SshRunner = async args => {
 export class SshExchangeCarrier {
   constructor(private readonly connection: ResolvedConnection, private readonly secrets: EphemeralSecretStore) {}
   async execute(req: {
-    handle?: EphemeralSecretHandle; username?: string; targetId: string; operationId: string;
-    effect: 'read' | 'write'; resourceType: string; command: string; timeoutMs: number;
+    handle?: EphemeralSecretHandle; username?: string; targetHost?: string; targetId: string; operationId: string;
+    effect: 'read' | 'write'; resourceType: string; command: string; stdin?: string | Uint8Array; timeoutMs: number;
   }) {
     const { envelope, sshRunner = execSsh } = this.connection;
     if (envelope.carrier !== 'ssh') throw Error('WRONG_CARRIER');
+    const host = req.targetHost ?? envelope.host;
     const isStaticKey = envelope.auth?.kind === 'static-key';
     if (isStaticKey) {
       admitSshRequest(envelope, { ...req });
@@ -81,7 +92,7 @@ export class SshExchangeCarrier {
       const username = auth?.username ?? req.username;
       const passphrase = auth?.passphrase;
       if (!privateKey || !username) throw Error('MISSING_SECRET');
-      const result = await sshRunner({ ...envelope, username, privateKey, passphrase, command: req.command, timeoutMs: req.timeoutMs });
+      const result = await sshRunner({ ...envelope, host, username, privateKey, passphrase, command: req.command, stdin: req.stdin, timeoutMs: req.timeoutMs });
       if (!Number.isInteger(result.exitCode) || result.exitCode === 255) throw Error('SSH_UNCERTAIN');
       return { exitCode: result.exitCode, output: redactSecretsOnly(result.output,
         [username, privateKey, passphrase ?? '', ...this.connection.allSecrets]) };
@@ -91,7 +102,7 @@ export class SshExchangeCarrier {
     const { username, password, token } = this.secrets.consume(req.handle, { consumerBinding: envelope.binding,
       targetId: req.targetId, purpose: 'ssh-auth', operationId: req.operationId });
     if (!username || !password) throw Error('MISSING_SECRET');
-    const result = await sshRunner({ ...envelope, username, password, command: req.command, timeoutMs: req.timeoutMs });
+    const result = await sshRunner({ ...envelope, host, username, password, command: req.command, stdin: req.stdin, timeoutMs: req.timeoutMs });
     if (!Number.isInteger(result.exitCode) || result.exitCode === 255) throw Error('SSH_UNCERTAIN');
     return { exitCode: result.exitCode, output: redactSecretsOnly(result.output,
       [username, password, token ?? '', ...this.connection.allSecrets]) };

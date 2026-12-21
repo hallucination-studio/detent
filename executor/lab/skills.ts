@@ -8,7 +8,9 @@ const builtin = new URL('../../colleague/skills/', import.meta.url);
 const MAX_SKILL_FILE_BYTES = 512 * 1024;
 const MAX_SKILL_NESTED_FILES = 64;
 const name = z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/).max(48);
-const header = z.strictObject({ name, description: z.string().trim().min(1).max(200) });
+const header = z.strictObject({
+  name, description: z.string().trim().min(1).max(200), project: z.string().regex(/^[\w.-]{1,80}$/).optional(),
+});
 
 export interface ApprovedHubSkill {
   readonly name: string;
@@ -92,7 +94,8 @@ function writeReadOnlySkillFile(skillRoot: string, relPath: string, body: string
   const parent = dirname(full);
   mkdirSync(parent, { recursive: true, mode: 0o700 });
   if (lstatSync(parent).isSymbolicLink()) throw Error('SYMLINK_FORBIDDEN');
-  writeFileSync(full, body, { mode: 0o400, flag: 'wx' });
+  const mode = relPath.startsWith('scripts/') || body.startsWith('#!') ? 0o500 : 0o400;
+  writeFileSync(full, body, { mode, flag: 'wx' });
 }
 
 /**

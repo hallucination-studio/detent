@@ -34,7 +34,7 @@ RUN mkdir dist node_modules && chmod -R a+rX,a-w /assets
 
 FROM ${NODE_BASE_IMAGE}
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates git \
+  && apt-get install -y --no-install-recommends ca-certificates git openssh-client \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --from=prod-deps /app/node_modules/ node_modules/

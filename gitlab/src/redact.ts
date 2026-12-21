@@ -1,11 +1,19 @@
+const paginationToken = '(?:next(?:_?(?:continuation|page))?|continuation|page|cursor)_?token';
+// Exempt only the cursor key so credentials in its value still go through the same filters.
+const secretAssignment = new RegExp(
+  String.raw`\b(?!${paginationToken}\b)\w*(?:API_?KEY|PRIVATE_?KEY|TOKEN|SECRET|PASSWORD)\b["']?\s*[:=]\s*` +
+  String.raw`(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|(?<=[?&]\w+=)[^&#\s"',}]*|["']?[^\s"',}]+)`, 'gi');
+const secretQuery = new RegExp(
+  String.raw`([?&](?!${paginationToken}=)[\w.-]*(?:token|credential|signature|password|key|secret|auth)[\w.-]*=)[^&#\s"'\\<>)]*`, 'gi');
+
 export function redactSecretsOnly(text: string, extraSecrets: readonly string[] = []): string {
   for (const secret of extraSecrets) if (secret) text = text.replaceAll(secret, '[redacted]');
   return text
     .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[redacted]')
-    .replace(/\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)\b["']?\s*[:=]\s*(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|["']?[^\s"',}]+)/gi, '[redacted]')
-    .replace(/\b(?:glpat-|sk-)[\w.-]+|Bearer\s+[^\s,;"']+|BOT_TURN_TOKEN(?:["']?\s*[:=]\s*["']?[^\s"']+)?/gi, '[redacted]')
-    .replace(/\beyJ[\w-]+\.[\w-]+(?:\.[\w-]+)?|\b(?!(?:0x)?[a-f0-9]{40}\b)(?:0x)?[a-f0-9]{32,}\b/gi, '[redacted]')
-    .replace(/([?&][\w.-]*(?:token|credential|signature|password|key|secret|auth)[\w.-]*=)[^&#\s"'\\<>)]*/gi, '$1[redacted]')
+    .replace(secretAssignment, '[redacted]')
+    .replace(/\b(?:glpat-|sk-|ghp_|gho_|ghu_|ghs_|github_pat_|xox[baprs]-)[\w.-]+|\bAKIA[0-9A-Z]{16}\b|Bearer\s+[^\s,;"']+|BOT_TURN_TOKEN(?:["']?\s*[:=]\s*["']?[^\s"']+)?/gi, '[redacted]')
+    .replace(/\beyJ[\w-]+\.[\w-]+(?:\.[\w-]+)?/gi, '[redacted]')
+    .replace(secretQuery, '$1[redacted]')
     .replace(/(https?:\/\/)[^/\s@]+@/gi, '$1[redacted]@');
 }
 

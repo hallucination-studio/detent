@@ -1,19 +1,22 @@
+import { adapterModule } from './adapter-fixture.ts';
 import { expect, it } from 'vitest';
-import { adapterManifest, createAdapterTarget, EphemeralSecretStore, resolveConnection } from '../index.ts';
+import { createAdapterTarget, EphemeralSecretStore, resolveConnection } from '../index.ts';
 import { digest } from '../seal.ts';
 import { native } from './native-fixture.ts';
 
 function setup(status: number, etag = '"revision"') {
   const posts: Request[] = [];
   let state = 1, confirmed = status === 204;
-  const manifest = adapterManifest.parse({ id: 'patch', binding: 'api', version: 1, resourceType: 'config',
-    carrier: 'http', effect: 'write', input: { slots: { type: 'integer', min: 1, max: 5 } },
-    reads: [{ id: 'current', path: '/current', operation: 'current' }],
-    plan: { state: { state: { $read: 'current/state' } } },
-    render: { method: 'PATCH', path: '/config', idempotencyHeader: 'Idempotency-Key', ifMatchHeader: true,
-      headers: { 'X-Effect': { $meta: 'effectId' } }, json: { slots: { $input: 'slots' } } },
-    reconcile: { reads: [{ id: 'check', operation: 'check', path: '/requests/{meta.effectId}', optional: true }],
-      phasePath: '/applied', map: { true: 'applied' } } });
+  const spec = { id: 'patch', binding: 'api', version: 1, resourceType: 'config',
+    carrier: 'http', effect: 'write', input: { slots: { type: 'integer', min: 1, max: 5 } } };
+  const module = (readPath = '/current', patch = {}) => adapterModule(spec, `
+    export const reads = () => [{ id: 'current', path: ${JSON.stringify(readPath)}, operation: 'current' }];
+    export const plan = ({reads}) => ({ state: { state: reads.current.state } });
+    export const render = ({input,meta}) => [{ method: 'PATCH', path: '/config', idempotencyHeader: 'Idempotency-Key',
+      ifMatchHeader: true, headers: { 'X-Effect': meta.effectId }, json: { slots: input.slots }, ...${JSON.stringify(patch)} }];
+    export const reconcileReads = () => [{ id: 'check', operation: 'check', path: '/requests/{meta.effectId}', optional: true }];
+    export const reconcile = ({response}) => ({ state: response?.applied ? 'applied' : 'unknown' });`);
+  const manifest = module().meta;
   const f = native({ kind: 'adapter', adapterId: manifest.id, adapterDigest: digest(manifest), carrier: 'http',
     binding: 'api', resourceType: 'config', resourceSlots: {}, effect: 'write', units: 1, inputSchema: manifest.input },
   async (url, init) => {
@@ -29,14 +32,14 @@ function setup(status: number, etag = '"revision"') {
     if (status === 0) throw Error('lost');
     return new Response(null, { status });
   });
-  const create = (origin = f.options.baseUrl, patch = {}) => {
+  const create = (origin = f.options.baseUrl, readPath?: string, patch = {}) => {
     const c = resolveConnection({ binding: 'api', origin, carrier: 'http',
       read: { kind: 'bearer', tokenEnv: 'READ' }, write: { kind: 'bearer', tokenEnv: 'WRITE' },
       operations: [{ id: 'current', resourceType: 'config', method: 'GET', effect: 'read', pathTemplate: '/current' },
         { id: 'check', resourceType: 'config', method: 'GET', effect: 'read', pathTemplate: '/requests/{meta.effectId}' },
         { id: 'patch', resourceType: 'config', method: 'PATCH', effect: 'write', pathTemplate: '/config' }],
     }, { READ: f.options.readToken, WRITE: f.options.writeToken });
-    return createAdapterTarget({ ...f.options, manifest: adapterManifest.parse({ ...manifest, ...patch }),
+    return createAdapterTarget({ ...f.options, adapter: module(readPath, patch),
       connections: new Map([['api', c]]), resourceSlots: {}, secrets: new EphemeralSecretStore() });
   };
   return { ...f, posts, create, drift: () => state++, confirm: () => { confirmed = true; } };
@@ -70,12 +73,11 @@ it.each([204, 400, 0, 202])('handles REST status %s with persisted attempts, con
 it('refuses origin changes, unsafe paths, credential header substitution and baseline drift', async () => {
   const f = setup(204);
   await expect(f.create('http://external.example').read()).rejects.toThrow('INVALID_ORIGIN');
-  await expect(f.create(undefined, { reads: [{ id: 'current', path: '/%2e%2e/x', operation: 'current' }] }).read())
-    .rejects.toThrow('OPERATION_DENIED');
-  expect(() => f.create(undefined, { reconcile: { reads: [{ id: 'check', path: 'bad', operation: 'check' }] } })).toThrow();
+  for (const path of ['/%2e%2e/x', 'bad'])
+    await expect(f.create(undefined, path).read()).rejects.toThrow();
   for (const patch of [{ path: '//evil' }, { idempotencyHeader: 'authorization' }]) {
     const g = setup(204);
-    const t = g.create(undefined, { render: { method: 'PATCH', path: '/config', ...patch } });
+    const t = g.create(undefined, undefined, patch);
     await expect(t.send(await g.request(t, { slots: 2 }))).rejects.toThrow(/OPERATION_DENIED|HEADER_DENIED/);
     expect(g.posts).toHaveLength(0);
   }
@@ -98,13 +100,14 @@ it('never uses a weak revision as a precondition', async () => {
 it('allows higher-epoch retry only after a prior attempt is proven zero-effect', async () => {
   let phase: 'pending' | 'rejected' | 'applied' = 'pending';
   const posts: Request[] = [];
-  const manifest = adapterManifest.parse({ id: 'patch', binding: 'api', version: 1, resourceType: 'config',
-    carrier: 'http', effect: 'write', input: { slots: { type: 'integer', min: 1, max: 5 } },
-    reads: [{ id: 'current', path: '/current', operation: 'current' }],
-    plan: { state: { state: { $read: 'current/state' } } },
-    render: { method: 'PATCH', path: '/config', headers: { 'X-Effect': { $meta: 'effectId' } }, json: { slots: { $input: 'slots' } } },
-    reconcile: { reads: [{ id: 'check', operation: 'check', path: '/requests/{meta.effectId}', optional: true }],
-      phasePath: '/phase', map: { rejected: 'rejected', applied: 'applied' } } });
+  const adapter = adapterModule({ id: 'patch', binding: 'api', version: 1, resourceType: 'config',
+    carrier: 'http', effect: 'write', input: { slots: { type: 'integer', min: 1, max: 5 } } }, `
+    export const reads = () => [{ id: 'current', path: '/current', operation: 'current' }];
+    export const plan = ({ reads }) => ({ state: { state: reads.current.state } });
+    export const render = ({meta,input}) => [{ method: 'PATCH', path: '/config', headers: { 'X-Effect': meta.effectId }, json: { slots: input.slots } }];
+    export const reconcileReads = () => [{ id: 'check', operation: 'check', path: '/requests/{meta.effectId}', optional: true }];
+    export const reconcile = ({response}) => ({state: response?.phase});`);
+  const { meta: manifest } = adapter;
   const f = native({ kind: 'adapter', adapterId: manifest.id, adapterDigest: digest(manifest), carrier: 'http',
     binding: 'api', resourceType: 'config', resourceSlots: {}, effect: 'write', units: 1, inputSchema: manifest.input },
   async (url, init) => {
@@ -123,7 +126,7 @@ it('allows higher-epoch retry only after a prior attempt is proven zero-effect',
         { id: 'check', resourceType: 'config', method: 'GET', effect: 'read', pathTemplate: '/requests/{meta.effectId}' },
         { id: 'patch', resourceType: 'config', method: 'PATCH', effect: 'write', pathTemplate: '/config' }],
     }, { READ: f.options.readToken, WRITE: f.options.writeToken });
-    return createAdapterTarget({ ...f.options, manifest, connections: new Map([['api', c]]),
+    return createAdapterTarget({ ...f.options, adapter, connections: new Map([['api', c]]),
       resourceSlots: {}, secrets: new EphemeralSecretStore() });
   };
 

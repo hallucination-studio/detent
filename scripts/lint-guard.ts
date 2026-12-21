@@ -4,7 +4,8 @@ import { pathToFileURL } from 'node:url';
 import { parseSync, Visitor, type CallExpression, type NewExpression } from 'oxc-parser';
 
 const kernelVendors = /\b(?:jumpserver|jms|koko|argocd|argo_cd|gitlab_ops|gitlabops|jenkins|harbor|feishu|lark|helm|ansible)(?=\b|_|v[0-9]|observer|target|client|action|connection|source|manifest|adapter|query|runner|reader)/i;
-const pureKernelPaths = /^executor\/(?:adapters|exchange|relay)\/|^executor\/(?:plan|hub|observe|execution|proposals|service|change|seal|policy-eval)\.ts$|^executor\/connectors\/registry\.ts$/;
+const pureKernelPaths = /^executor\/(?:adapters|exchange|relay)\/|^executor\/(?:hub|observe|execution|proposals|service|change|seal|policy-eval)\.ts$|^executor\/connectors\/registry\.ts$/;
+const vendorNeutralChannelPaths = /^channels\/(?:engine|approvals)\.ts$/;
 const strictVendors = /\b(?:jumpserver|jms|koko|argocd|argo_cd|gitlab|github|jenkins|harbor|feishu|lark|helm|ansible)(?=\b|_|v[0-9]|observer|target|client|action|connection|source|manifest|adapter|query|runner|reader)/i;
 const domain = /order(?!\s+by\b)|notification|membership|email|opt_out|unsubscribe|reminder|container|canary|image_digest|kube|jumpserver|kafka|gitlab|deploy|订单|通知|会员|容器|灰度|发布/i;
 const active = /setTimeout|setInterval|setImmediate|timers?|next[_-]?step|dag[_-]?edges?|workflow|scheduler|node:(?:https?|net|child_process)|\bfetch\s*\(/i;
@@ -14,7 +15,7 @@ const allowedKnipEntries = [
   /^channels\/(?:\*|[a-z0-9_-]+)\/main\.ts$/,
   /^executor\/main\.ts$/,
   /^effects\/src\/kill-switch-server\.ts$/,
-  /^runtime\/src\/(?:runtime|helper)\/main\.ts$/,
+  /^runtime\/src\/runtime\/main\.ts$/,
   /^scripts\/(?:\*|[a-z0-9_-]+)\.ts$/,
   /^colleague\/soul\.ts$/,
   /^colleague\/engineering\/(?:\*|[a-z0-9_-]+)\.ts$/,
@@ -63,8 +64,16 @@ export function inspectKnipConfig(raw: string): string[] {
   return failures;
 }
 
+const legacyDsl = /evaluateExpr|\$fromStep|\$runtimeFact|prepareComposite|runComposite|evaluateDeclarativePolicy|DeclarativePolicyRule|hubPlans|hubPolicies|prepare_plan|observe_plan|parseAdapterManifest|adapterManifest|OperationAdapterManifest|forEachResource|forEachInput|stopWhen|materializeStep|compositeStatus|containsValueBindings|resolveValueBindings|PolicyTimeWindow|\$(?:concat|eq|all|any|gte|timestamp|observed|read|step|input|resource|item|task|meta|state)\b/;
+const cutoverRoots = /^(?:executor|channels|colleague|runtime|examples\/hub-presets)\//;
+function inspectDsl(file: string, source: string) {
+  if (!cutoverRoots.test(file) || !/\.(?:ts|m?js)$/.test(file)) return [];
+  const match = legacyDsl.exec(source);
+  return match ? [file + ':' + source.slice(0, match.index).split('\n').length + ' forbidden DSL ' + match[0]] : [];
+}
+
 export function inspectSource(file: string, source: string) {
-  const failures = new Set<string>();
+  const failures = new Set<string>(inspectDsl(file, source));
   function fail(offset: number, reason: string) {
     failures.add(file + ':' + source.slice(0, offset).split('\n').length + ' ' + reason);
   }
@@ -73,6 +82,10 @@ export function inspectSource(file: string, source: string) {
     if (vendor) fail(vendor.index, 'vendor coupling in kernel');
     const strict = pureKernelPaths.test(file) && strictVendors.exec(source);
     if (strict) fail(strict.index, 'vendor coupling in pure kernel');
+  }
+  if (vendorNeutralChannelPaths.test(file)) {
+    const strict = strictVendors.exec(source);
+    if (strict) fail(strict.index, 'vendor coupling in shared channel layer');
   }
   if (file.startsWith('clearinghouse/')) {
     for (const [pattern, reason] of [[domain, 'domain word'], [active, 'active scheduling']] as const) {
@@ -195,8 +208,16 @@ export function checkArchitecture(root: string) {
   else failures.push(...inspectKnipConfig(readFileSync(knipPath, 'utf8')));
   const sources = ['{storage,clearinghouse,effects,runtime,gitlab}/src/**/*.ts', '{clearinghouse,executor}/migrations/**/*.sql',
     '{colleague,executor,channels,scripts}/**/*.ts'];
-  for (const file of globSync(sources, { cwd: root, exclude: ['**/tests/**', '**/*.test.ts', 'scripts/lint-guard.ts'] }))
-    failures.push(...inspectSource(file, readFileSync(join(root, file), 'utf8')));
+  const inspected = new Set(globSync(sources, { cwd: root, exclude: ['**/tests/**', '**/*.test.ts', 'scripts/lint-guard.ts'] }));
+  for (const file of inspected) failures.push(...inspectSource(file, readFileSync(join(root, file), 'utf8')));
+  const cutover = '{executor,channels,colleague,runtime,examples/hub-presets}/**/*.{ts,mjs,js}';
+  for (const file of globSync(cutover, { cwd: root }))
+    if (!inspected.has(file)) failures.push(...inspectDsl(file, readFileSync(join(root, file), 'utf8')));
+  for (const file of globSync('examples/hub-presets/**/*.{yml,yaml,json}', { cwd: root })) {
+    if (/\/(?:plans|policies)\//.test(file) ||
+        /\/adapters\//.test(file) && !file.endsWith('/connections.example.json'))
+      failures.push(file + ' forbidden DSL file');
+  }
   const tests = '{clearinghouse,effects,runtime,gitlab,storage,scripts,colleague,executor,channels}/**/*.test.ts';
   for (const file of globSync(tests, { cwd: root })) {
     if (file.endsWith('.integration.test.ts')) continue;

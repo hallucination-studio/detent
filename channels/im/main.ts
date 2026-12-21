@@ -1,19 +1,31 @@
-import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHmac, randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import { createRoleMysqlClient } from '../../storage/src/index.ts';
-import { RelayStore } from '../../executor/relay/store.ts';
+import { RelayStore, type CaseRecord } from '../../executor/relay/store.ts';
 import {
-  DeliveryOutbox, MysqlWebhookInbox, ScheduleFireStore, SessionWriterLeaseStore,
+  DeliveryOutbox, MysqlSealStore, MysqlWebhookInbox, ReconcileQueue, ScheduleFireStore, SessionWriterLeaseStore,
 } from '../../executor/relay/control-plane.ts';
 import { assertSupportedDriver, RuntimeBridge, SessionStore } from '../../runtime/src/index.ts';
-import { classification, loadHubRepository, syncRepoMirror, type HubProjectSpec } from '../../executor/index.ts';
-import { listen } from '../../executor/server.ts';
-import { digest } from '../../executor/seal.ts';
-import { Colleague, type Partition } from '../colleague.ts';
-import { configuration, setting, settingAny } from '../config.ts';
-import { execution } from '../executor.ts';
+import {
+  AdapterObserver, DeliveryStore, EphemeralSecretStore, classification, loadHubRepository,
+  synthesizeHubReadAdapters, syncRepoMirror, visible, type HubProjectSpec,
+} from '../../executor/index.ts';
+import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
+import { listen, equal } from '../../executor/server.ts';
+import { canonical, digest, exclusive, Seals } from '../../executor/seal.ts';
+import { assemble } from '../../gitlab/src/index.ts';
+import { signedInteractionApprovalVerifier, type SignedInteractionEnvelope } from '../approvals.ts';
+import { caseIdentity, Colleague, type Partition } from '../colleague.ts';
+import {
+  configuration, controlDatabase, createArtifactHistorySync, createRepoRemoteResolver, dataRoot, projectConfig, setting, settingAny,
+} from '../config.ts';
+import { createChannelEngine, isCaseUnattendedBudgetAllowed, settleUnattendedChanges } from '../engine.ts';
+import { decide, execution, reconcile, wantsLocalExecution } from '../executor.ts';
 import { startScheduler } from '../scheduler.ts';
-import { dispatchGenericWebhook, ingestGenericWebhook, loadWebhookSources, type GenericWebhookEnvelope } from '../webhooks/generic.ts';
-import { inboundImSchema, WebhookImAdapter } from './webhook.ts';
+import { ingestGenericWebhook, loadWebhookSources, webhookRepoAccess } from '../webhooks/generic.ts';
+import { imShortCode, imWorkspaceAllowed, inboundImSchema, WebhookImAdapter } from './webhook.ts';
 
 async function rawRequestBody(req: NodeJS.ReadableStream, limit = 4 * 1024 * 1024): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -27,8 +39,22 @@ async function rawRequestBody(req: NodeJS.ReadableStream, limit = 4 * 1024 * 102
   return Buffer.concat(chunks);
 }
 
+const SYSTEM_PRINCIPALS = new Set(['system:scheduler']);
+
+const approvalCallbackSchema = z.strictObject({
+  interactionId: z.string().min(1).max(256),
+  changeId: z.string().regex(/^D-[A-F0-9]{8}$/),
+  approverId: z.string().min(1).max(256),
+  decision: z.enum(['approve', 'reject', 'inspect']),
+  timestamp: z.string().min(1).max(64),
+  nonce: z.string().min(1).max(128).optional(),
+  workspaceId: z.string().min(1).max(128).optional(),
+  signature: z.string().regex(/^sha256=[a-f0-9]{64}$/),
+});
+
 async function main() {
   const env = process.env;
+  const sharedThreadSessions = env.DETENT_SHARED_THREAD_SESSIONS !== '0';
   assertSupportedDriver(env);
   const permissionDomain = env.DETENT_PERMISSION_DOMAIN?.trim() || 'im';
   const requireMention = env.DETENT_IM_REQUIRE_MENTION !== 'false';
@@ -43,10 +69,16 @@ async function main() {
   });
 
   const config = configuration(env.DETENT_GIT_REPO);
-  const control = (env.DETENT_CONTROL_MYSQL_DATABASE || env.MYSQL_DATABASE) ? createRoleMysqlClient('control') : undefined;
+  const sources = config.sources!;
+  const connections = sources.connections ?? new Map();
+  const secrets = sources.secrets = new EphemeralSecretStore();
+  const observers = new Map<string, AdapterObserver>();
+  const control = controlDatabase(env) ? createRoleMysqlClient('control') : undefined;
   const relay = control ? new RelayStore(control) : undefined;
+  const deliveryStore = control ? new DeliveryStore(control) : undefined;
   const inbox = control ? new MysqlWebhookInbox(control) : undefined;
   const outbox = control ? new DeliveryOutbox(control) : undefined;
+  const reconcileQueue = control ? new ReconcileQueue(control) : undefined;
   const sessionLeases = control ? new SessionWriterLeaseStore(control) : undefined;
   const fireStore = control ? new ScheduleFireStore(control) : undefined;
   const writerOwner = 'im-' + randomUUID();
@@ -54,9 +86,11 @@ async function main() {
   const runtimeBridge = new RuntimeBridge(writerOwner);
   const webhookSources = loadWebhookSources(env);
 
-  let hubProjects: HubProjectSpec[] = [];
+  let mirrorHub: ReturnType<typeof loadHubRepository> | undefined;
   let hubRevision: string | undefined;
-  function currentProjects(): HubProjectSpec[] {
+  function currentHub() {
+    const active = trusted?.currentHub();
+    if (active) return active;
     const repo = env.DETENT_GIT_REPO;
     if (repo) {
       const sha = syncRepoMirror(repo, {
@@ -65,32 +99,238 @@ async function main() {
         readToken: env.GITLAB_READ_TOKEN,
       });
       if (sha !== hubRevision) {
-        hubProjects = loadHubRepository(repo, sha, {}, {}).hubProjects;
+        mirrorHub = loadHubRepository(repo, sha, {}, env);
         hubRevision = sha;
       }
     }
-    return hubProjects;
+    return mirrorHub;
+  }
+  function currentProjects(): HubProjectSpec[] {
+    return currentHub()?.hubProjects ?? [];
   }
 
-  // IM channel is intentionally read/propose-only until a dedicated human approval verifier is configured.
-  const trusted = env.DETENT_EXECUTOR_URL
-    ? execution(async () => { throw Error('IM_APPROVAL_NOT_CONFIGURED: read/propose-only IM channel'); })
+  async function verifyWorkspace(workspaceId: string, senderId: string, audience: Partition['audience'], policyId?: string) {
+    if (!imWorkspaceAllowed(currentHub(), workspaceId, audience, env.DETENT_IM_AUDIENCE_POLICY_ID?.trim(), policyId)) return false;
+    return adapter.verifySenderAccess(workspaceId, senderId, audience);
+  }
+
+  const approvalSecret = env.DETENT_IM_APPROVAL_SECRET?.trim() || undefined;
+  const allowedApprovers = (env.DETENT_IM_ALLOWED_APPROVERS ?? '').split(',').map(v => v.trim()).filter(Boolean);
+  const accessCheckUrl = env.DETENT_IM_ACCESS_CHECK_URL?.trim() || undefined;
+  const hasIndependentAuth = Boolean(accessCheckUrl || allowedApprovers.length);
+
+  // Full Route B parity: enable signed-interaction approval verification when properly configured;
+  // fail closed if execution mode (remote, static, or dynamic hub) is requested without approval secret + independent approver check.
+  const wantsExecution = Boolean(env.DETENT_EXECUTOR_URL || wantsLocalExecution(env));
+  if (wantsExecution && (!approvalSecret || approvalSecret.length < 32 || !hasIndependentAuth)) {
+    throw Error('IM_APPROVAL_NOT_CONFIGURED: DETENT_IM_APPROVAL_SECRET and independent approver verification required');
+  }
+  const sealBackend = control ? new MysqlSealStore(control) : undefined;
+  const receiptDir = env.DETENT_IM_REPLY_DIR?.trim() || join(dataRoot(env), 'im-replies');
+  const controlSeals = approvalSecret && approvalSecret.length >= 32
+    ? (sealBackend ? new Seals(undefined, approvalSecret, { backend: sealBackend }) : undefined)
     : undefined;
-  const brain = new Colleague(config, trusted?.service ?? trusted?.executor, relay, undefined, {
+  const botId = env.DETENT_IM_BOT_ID?.trim() || undefined;
+  const isDuplicateError = (err: unknown) => {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const errno = (err as { errno?: number })?.errno;
+    return code === 'EEXIST' || code === 'ER_DUP_ENTRY' || errno === 1062;
+  };
+  const rejectedPath = (changeId: string) => join(receiptDir, `${changeId}.rejected`);
+  const isRejected = async (changeId: string) => controlSeals
+    ? controlSeals.hasAsync(changeId + '.rejected')
+    : existsSync(rejectedPath(changeId));
+  const markRejected = async (changeId: string, record: { approverId: string; interactionId: string; at: string }) => {
+    if (controlSeals) {
+      if (!await controlSeals.hasAsync(changeId + '.rejected')) {
+        await controlSeals.putAsync(changeId + '.rejected', record).catch(err => {
+          if (!isDuplicateError(err)) throw err;
+        });
+      }
+      return;
+    }
+    mkdirSync(receiptDir, { recursive: true, mode: 0o700 });
+    const path = rejectedPath(changeId);
+    if (!existsSync(path)) {
+      writeFileSync(path, JSON.stringify(record), { flag: 'wx', mode: 0o600, flush: true });
+    }
+  };
+  const approvalVerifier = approvalSecret && approvalSecret.length >= 32 && hasIndependentAuth
+    ? signedInteractionApprovalVerifier({
+      signingSecret: approvalSecret,
+      botId,
+      async verifyApprover({ approverId, workspaceId, audience }) {
+        if (allowedApprovers.length && !allowedApprovers.includes(approverId)) return false;
+        return verifyWorkspace(workspaceId, approverId, audience);
+      },
+    })
+    : undefined;
+
+  const trusted = wantsExecution
+    ? execution(
+      async () => { throw Error('IM_APPROVAL_NOT_CONFIGURED'); },
+      {
+        controlClient: control,
+        approvalVerifier,
+        async checkUnattendedBudget(change) {
+          if (!relay) return true;
+          const matched = await relay.findCaseByIdentity(caseIdentity(change.owner, { sharedThread: sharedThreadSessions }));
+          return isCaseUnattendedBudgetAllowed(matched);
+        },
+      },
+    )
+    : undefined;
+  await trusted?.refreshHubRevision?.();
+  const executorService = trusted?.service ?? trusted?.executor;
+
+  const resolveRepoRemote = createRepoRemoteResolver({
+    baseUrl: config.gitRemoteBaseUrl,
+    readToken: env.GITLAB_READ_TOKEN,
+  });
+  const historySync = trusted && 'artifactStore' in trusted && trusted.artifactStore && fireStore
+    ? createArtifactHistorySync(trusted.artifactStore, fireStore, permissionDomain, adapter.channel)
+    : undefined;
+
+  const checkLiveWatch = async (w: import('../../executor/relay/store.ts').CaseWatch) => {
+    const pending = { terminal: false, summary: '尚未核实终态' };
+    if (w.kind === 'timer') return { terminal: Date.parse(w.timeoutAt) <= Date.now(), summary: '约定的复查时间已到。' };
+    const git = sources.git;
+    if (!git || !w.resourceKey) return pending;
+    const audience = classification.parse(w.metadata?.audience);
+    const caller = String(w.metadata?.callerProject ?? '');
+    if (!visible(git.level, audience)) return pending;
+    const hub = trusted?.currentHub() ?? loadHubRepository(git.repo, syncRepoMirror(git.repo, git), sources, env);
+    const reads = synthesizeHubReadAdapters(hub, connections, { defaultLevel: git.level, callerProjects: config.callerProjects });
+    const a = reads.find(item => item.key === w.resourceKey && item.adapterId === w.adapterId && item.adapter.meta.binding === w.binding);
+    if (!a || (caller && a.callerProjects && !a.callerProjects.includes(caller)) || !visible(a.level, audience)) return pending;
+    const key = JSON.stringify([w.metadata?.sessionId, w.metadata?.speakerId, caller, audience, hub.revision]);
+    const observer = observers.get(key) ?? new AdapterObserver({ connections, secrets, extraSecrets: hub.extraSecrets });
+    observers.set(key, observer);
+    if (observers.size > 1024) observers.delete(observers.keys().next().value!);
+    return observer.evaluateWatch({ ...a.adapter, meta: { ...a.adapter.meta, level: a.level } }, a.resourceSlots, w.input ?? {},
+      audience, w.expected);
+  };
+
+  const brain = new Colleague(config, executorService, relay, checkLiveWatch, {
+    sharedThreadSessions,
+    deliveryStore,
+    currentHub: trusted?.currentHub,
     sessionLeases,
     writerOwner,
     sessionStore,
     runtimeBridge,
-    resolveLabImage: projectId => currentProjects().find(p => p.id === String(projectId))?.labImage,
+    historySync,
+    sharedExperienceDir: config.sharedExperienceDir,
+    resolveProjectConfig: projectId => projectConfig(currentProjects(), projectId),
+    resolveRepoRemote,
+    async canAccessRepo(repoSpec, speakerId, audience) {
+      const scoped = webhookRepoAccess(webhookSources, repoSpec, speakerId);
+      if (scoped !== undefined) return scoped;
+      if (SYSTEM_PRINCIPALS.has(speakerId)) return true;
+      const project = currentProjects().find(p =>
+        Object.values(p.repositories).some(r => String(r.projectId) === String(repoSpec.projectId)));
+      if (!project) return false;
+      return adapter.verifySenderAccess(project.id, speakerId, audience);
+    },
   });
 
-  const workerId = 'im-' + randomUUID();
+  async function sendImText(workspaceId: string, threadId: string, dedupKey: string, body: string, replyToMessageId?: string, caseId?: string) {
+    if (outbox) {
+      await outbox.enqueue({
+        dedupKey,
+        caseId,
+        permissionDomain,
+        channel: adapter.channel,
+        destination: workspaceId + ':' + threadId,
+        kind: 'reply',
+        payload: {
+          workspaceId,
+          threadId,
+          ...(replyToMessageId ? { replyToMessageId } : {}),
+          body,
+        },
+      });
+      await engine.drainOutbox();
+      return;
+    }
+    await adapter.sendMessage({
+      dedupKey,
+      workspaceId,
+      threadId,
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      body,
+    });
+  }
+
+  function imTarget(room: Partition) {
+    if (room.permissionDomain !== permissionDomain) return;
+    if (room.channel === adapter.channel) return { workspaceId: String(room.projectId), threadId: room.threadScope };
+    if (room.channel !== 'schedule' && room.channel !== 'webhook') return;
+    const sep = room.threadScope.indexOf(':');
+    if (sep > 0 && sep < room.threadScope.length - 1) {
+      return { workspaceId: room.threadScope.slice(0, sep), threadId: room.threadScope.slice(sep + 1) };
+    }
+  }
+
+  async function verifyRoom(room: Partition) {
+    if (room.permissionDomain !== permissionDomain) return false;
+    const project = String(room.projectId);
+    if (room.channel === 'webhook' && !webhookRepoAccess(webhookSources,
+      { project, projectId: project }, room.speakerId)) return false;
+    if (room.channel === 'schedule') {
+      const schedule = currentProjects().find(p => p.id === project)?.schedules?.find(s => s.id === room.topic.split('/')[1]);
+      if (!schedule?.enabled || schedule.audience !== room.audience || (schedule.target ?? 'default') !== room.threadScope ||
+          room.speakerId !== 'system:scheduler') return false;
+    }
+    const target = imTarget(room);
+    return target ? verifyWorkspace(target.workspaceId, room.speakerId, room.audience)
+      : room.channel === 'schedule' || room.channel === 'webhook';
+  }
+
+  async function settleImChanges(room: Partition, threadId: string | undefined, replyToMessageId: string | undefined,
+    answer: string, changes: Set<string>, verify: () => Promise<boolean>, caseRecord?: CaseRecord) {
+    const check = async () => { if (!await verify()) throw Error('ACCESS_DENIED'); };
+    await check();
+    if (!executorService || !trusted || !changes.size) return answer;
+    caseRecord ??= await relay?.ensureCase({
+      ...caseIdentity(room, { sharedThread: sharedThreadSessions }),
+      sessionId: 'session-' + randomUUID().replaceAll('-', ''),
+      budget: { maxRepairCommits: 4 },
+    });
+    const { notes, hasRestricted } = await settleUnattendedChanges({
+      executor: executorService, changes, room, caseRecord, deliveryStore, reconcileQueue, beforeCommit: check,
+      async onPending(id) {
+        const target = imTarget(room);
+        if (!threadId || !target || target.threadId !== threadId) {
+          console.warn('IM_APPROVAL_TARGET_MISSING', caseRecord?.caseId);
+          return 'blocked';
+        }
+        const c = await executorService.change(id);
+        if (digest(c.owner) !== digest(room)) throw Error('OWNER_CHANGED');
+        if (c.level && !visible(c.level, room.audience)) return 'restricted';
+        await check();
+        if (!await executorService.bound(id)) await executorService.bind(id, room, threadId, 0);
+        const thread = await executorService.thread(id);
+        if (thread.id !== threadId || thread.root !== 0 || thread.approvalLocation) throw Error('WRONG_THREAD');
+        const cardText = assemble(renderApprovalCard(c, true, trusted.cardKey), trusted.secrets);
+        await check();
+        await sendImText(target.workspaceId, threadId, digest(['im-card', id, threadId]), cardText, replyToMessageId, caseRecord?.caseId);
+        return 'waiting_approval';
+      },
+    });
+    await check();
+    if (hasRestricted) return '另有仅限授权成员可见的进展未在此展开。';
+    return [answer, ...notes].filter(Boolean).join('\n\n---\n');
+  }
 
   async function handleImMessage(raw: unknown) {
     const msg = inboundImSchema.parse(raw);
-    if (!adapter.shouldTrigger(msg, { requireMention })) return;
-    const verify = () => adapter.verifySenderAccess(msg.workspaceId, msg.senderId, msg.audience);
+    const decision = imShortCode(msg);
+    if (!decision && !adapter.shouldTrigger(msg, { requireMention })) return;
+    if (msg.channel !== adapter.channel) throw Error('WRONG_TARGET');
+    const verify = () => verifyWorkspace(msg.workspaceId, msg.senderId, msg.audience, msg.audiencePolicyId);
     if (!await verify()) throw Error('ACCESS_DENIED');
+    if (decision) return handleImApprovalCallback(decision, msg);
     const room: Partition = {
       channel: adapter.channel,
       permissionDomain,
@@ -101,105 +341,203 @@ async function main() {
       audience: msg.audience,
       internal: msg.internal,
     };
-    const replyText = await brain.ask(room, msg.text, verify);
+    const changes = new Set<string>();
+    const replyText = await brain.ask(room, msg.text, verify, id => changes.add(id));
+    const output = await settleImChanges(room, msg.threadId, msg.messageId, replyText, changes, verify);
     const dedupKey = digest(['im-reply', msg.workspaceId, msg.threadId, msg.messageId]);
-    if (outbox) {
-      await outbox.enqueue({
-        dedupKey,
-        channel: adapter.channel,
-        destination: msg.workspaceId + ':' + msg.threadId,
-        kind: 'reply',
-        payload: {
-          workspaceId: msg.workspaceId,
-          threadId: msg.threadId,
-          replyToMessageId: msg.messageId,
-          body: replyText,
-        },
-      });
-      await drainOutbox();
-    } else {
-      await adapter.sendMessage({
-        dedupKey,
-        workspaceId: msg.workspaceId,
-        threadId: msg.threadId,
-        replyToMessageId: msg.messageId,
-        body: replyText,
-      });
-    }
+    await sendImText(msg.workspaceId, msg.threadId, dedupKey, output, msg.messageId);
   }
 
-  async function drainInbox(): Promise<number> {
-    if (!inbox) return 0;
-    const sources = [adapter.channel, ...webhookSources.keys()];
-    let processed = 0;
-    for (const source of sources) {
-      for (;;) {
-        const item = await inbox.claimNext(workerId, 60_000, undefined, source);
-        if (!item) break;
-        processed++;
-        try {
-          const raw = item.payload as Record<string, unknown>;
-          if (source !== adapter.channel || (raw?.kind === 'generic' && typeof raw.source === 'string' && raw.envelope)) {
-            const targetSource = typeof raw?.source === 'string' ? raw.source : source;
-            const spec = webhookSources.get(targetSource);
-            if (!spec || !raw?.envelope) {
-              await inbox.markDone(item.eventKey, workerId, true);
-              continue;
-            }
-            await dispatchGenericWebhook(spec, raw.envelope as GenericWebhookEnvelope, { relay, permissionDomain });
-            await inbox.markDone(item.eventKey, workerId, false);
-            continue;
-          }
-          await handleImMessage(raw?.kind === 'im' ? raw.message : raw);
-          await inbox.markDone(item.eventKey, workerId, false);
-        } catch (err) {
-          const code = err instanceof Error ? err.message : 'IM_INBOX_ERROR';
-          if (code === 'ACCESS_DENIED') {
-            await inbox.markDone(item.eventKey, workerId, true);
-          } else {
-            await inbox.markFailed(item.eventKey, workerId, code).catch(e =>
-              console.warn('IM_INBOX_FAIL_ERROR', item.eventKey, e instanceof Error ? e.message : 'UNKNOWN'));
-          }
-        }
-      }
+  async function handleImApprovalCallback(envelope: z.infer<typeof approvalCallbackSchema>,
+    reply?: z.infer<typeof inboundImSchema>) {
+    if (!executorService || !trusted || !approvalVerifier || !approvalSecret) throw Error('IM_APPROVAL_NOT_CONFIGURED');
+    // Verify HMAC signature before acting on ANY decision (approve, reject, or inspect).
+    const { signature, ...unsigned } = envelope;
+    const expectedSig = 'sha256=' + createHmac('sha256', approvalSecret).update(canonical(unsigned)).digest('hex');
+    if (!equal(expectedSig, signature)) throw Error('UNVERIFIED_DECISION');
+    const c = await executorService.change(envelope.changeId);
+    const target = imTarget(c.owner);
+    if (!target || c.level && !visible(c.level, c.owner.audience)) throw Error('WRONG_TARGET');
+    const { workspaceId, threadId } = target;
+    if (reply && (reply.threadId !== threadId || reply.audience !== c.owner.audience ||
+        reply.internal !== c.owner.internal)) throw Error('WRONG_TARGET');
+    if (envelope.workspaceId !== undefined &&
+        (envelope.workspaceId !== workspaceId || envelope.workspaceId !== String(c.owner.projectId))) {
+      throw Error('WRONG_TARGET');
     }
-    return processed;
-  }
-
-  async function drainOutbox(): Promise<number> {
-    if (!outbox) return 0;
-    let processed = 0;
-    for (;;) {
-      const item = await outbox.claimNext(workerId, 30_000);
-      if (!item) break;
-      processed++;
-      try {
-        if (item.channel !== adapter.channel) {
-          await outbox.markRetry(item.outboxId, workerId, 'WRONG_CHANNEL');
-          continue;
-        }
-        const p = item.payload;
-        const sent = await adapter.sendMessage({
-          dedupKey: item.dedupKey,
-          workspaceId: String(p.workspaceId),
-          threadId: String(p.threadId),
-          body: String(p.body ?? ''),
-          ...(typeof p.replyToMessageId === 'string' ? { replyToMessageId: p.replyToMessageId } : {}),
+    if (!await executorService.bound(c.id)) throw Error('UNREGISTERED');
+    const thread = await executorService.thread(c.id);
+    if (thread.id !== threadId || thread.root !== 0 || thread.approvalLocation) throw Error('WRONG_THREAD');
+    if (botId && envelope.approverId === botId) throw Error('NOT_HUMAN');
+    const ts = Date.parse(envelope.timestamp);
+    if (!Number.isFinite(ts) || ts < thread.boundAt || ts > Date.now() + 5 * 60_000) {
+      throw Error('UNVERIFIED_DECISION');
+    }
+    if (envelope.decision !== 'inspect' && ts > Date.parse(c.expiresAt)) {
+      throw Error('UNVERIFIED_DECISION');
+    }
+    const checkApprover = async () => {
+      if (allowedApprovers.length && !allowedApprovers.includes(envelope.approverId)) return false;
+      return verifyWorkspace(workspaceId, envelope.approverId, c.owner.audience, reply?.audiencePolicyId);
+    };
+    if (!await checkApprover()) throw Error('ACCESS_DENIED');
+    if (envelope.decision === 'inspect') {
+      const status = await reconcile(executorService, c.id, { readOnly: true });
+      const cardText = assemble(renderReceiptCard(c, status, trusted.cardKey), trusted.secrets);
+      await sendImText(workspaceId, threadId, digest(['im-inspect', c.id, envelope.interactionId]), cardText);
+      return;
+    }
+    const rawSource = JSON.stringify(envelope as SignedInteractionEnvelope);
+    const recordDecision = async () => {
+      if (await isRejected(c.id)) throw Error('ALREADY_REJECTED');
+      if (envelope.decision === 'approve') return executorService.authorizeVote(c.id, rawSource);
+      if (await executorService.voted(c.id) || (await executorService.votes(c.id)).length ||
+          (await executorService.status(c.id)).execution !== 'waiting') throw Error('ALREADY_DECIDED');
+      await markRejected(c.id, {
+        approverId: envelope.approverId, interactionId: envelope.interactionId, at: new Date().toISOString(),
+      });
+    };
+    // Serialize the rejection marker with vote admission, never with the executor's own votes lock.
+    let vote: Awaited<ReturnType<typeof recordDecision>>;
+    if (sealBackend) vote = await sealBackend.withLock(c.id + '.im-decision', recordDecision);
+    else {
+      const seals = new Seals(receiptDir, approvalSecret);
+      await exclusive(join(receiptDir, c.id + '.decision.lock'), seals, async () => { vote = await recordDecision(); });
+    }
+    if (envelope.decision === 'reject') {
+      await sendImText(workspaceId, threadId, digest(['im-reject', c.id, envelope.interactionId]),
+        `已记录人工拒绝 \`${c.id}\`（未授权发送，不会执行）。`);
+      await engine.onCardSettled(c, { execution: 'rejected', delivery: 'blocked' });
+      return;
+    }
+    if (!vote) throw Error('UNVERIFIED_DECISION');
+    if (!vote.ready) {
+      const cardText = assemble(renderApprovalCard(c, true, trusted.cardKey, vote), trusted.secrets);
+      await sendImText(workspaceId, threadId, digest(['im-vote', c.id, envelope.interactionId]), cardText);
+      return;
+    }
+    const result = await decide(executorService, c.id, rawSource, async waiting => {
+      const waitingCard = assemble(renderReceiptCard(c, waiting, trusted.cardKey), trusted.secrets);
+      await sendImText(workspaceId, threadId, digest(['im-waiting', c.id, envelope.interactionId]), waitingCard);
+    }, vote.grantId);
+    const receiptCard = assemble(renderReceiptCard(c, result, trusted.cardKey), trusted.secrets);
+    await sendImText(workspaceId, threadId, digest(['im-receipt', c.id, result.execution, result.delivery]), receiptCard);
+    if ((result.execution === 'unknown' || result.execution === 'partial') && reconcileQueue) {
+      const expiresMs = Date.parse(c.expiresAt);
+      if (expiresMs > Date.now()) {
+        await reconcileQueue.enqueue({
+          effectId: c.effectId,
+          changeId: c.id,
+          permissionDomain: c.owner.permissionDomain,
+          channel: c.owner.channel,
+          mode: 'lookup',
+          expiresAt: c.expiresAt,
+          nextAttemptAt: new Date(Math.min(expiresMs, Date.now() + 2000)).toISOString(),
         });
-        await outbox.markSent(item.outboxId, workerId, sent.externalMessageId);
-      } catch (err) {
-        const code = err instanceof Error ? err.message : 'IM_OUTBOX_ERROR';
-        await outbox.markRetry(item.outboxId, workerId, code).catch(e =>
-          console.warn('IM_OUTBOX_RETRY_ERROR', item.outboxId, e instanceof Error ? e.message : 'UNKNOWN'));
       }
+      return;
     }
-    return processed;
+    await engine.onCardSettled(c, result);
   }
+
+  const engine = createChannelEngine({
+    sharedThreadSessions,
+    channel: adapter.channel,
+    permissionDomain,
+    relay,
+    inbox,
+    outbox,
+    reconcileQueue,
+    deliveryStore,
+    executor: executorService,
+    webhookSources,
+    permanentInboxErrors: new Set(['ACCESS_DENIED', 'WRONG_TARGET', 'UNREGISTERED', 'UNVERIFIED_DECISION',
+      'WRONG_THREAD', 'ALREADY_DECIDED', 'ALREADY_REJECTED', 'NOT_HUMAN']),
+    wakeupChannels: [adapter.channel, 'schedule', 'webhook'],
+    continuationChannels: [adapter.channel, 'schedule', 'webhook'],
+    checkLiveWatch,
+    verifyOrigin: verifyRoom,
+    respondContinuation: async (owner, body, key, verify) => {
+      const target = imTarget(owner);
+      const changes = new Set<string>();
+      const replyText = await brain.ask(owner, body, verify, id => changes.add(id));
+      const output = await settleImChanges(owner, target?.threadId, undefined, replyText, changes, verify);
+      if (target) await sendImText(target.workspaceId, target.threadId, digest(['im-cont', key]), output);
+    },
+    async deliverOutboxItem(item) {
+      const p = item.payload;
+      const sent = await adapter.sendMessage({
+        dedupKey: item.dedupKey,
+        workspaceId: String(p.workspaceId),
+        threadId: String(p.threadId),
+        body: String(p.body ?? ''),
+        ...(typeof p.replyToMessageId === 'string' ? { replyToMessageId: p.replyToMessageId } : {}),
+      });
+      return sent.externalMessageId;
+    },
+    async handleInboxItem(raw) {
+      const payload = raw as Record<string, unknown>;
+      await handleImMessage(payload?.kind === 'im' ? payload.message : payload);
+    },
+    async handleWakeup(c, wake, admit) {
+      const p = wake.payload;
+      const audience = classification.parse(c.audience);
+      const room: Partition = {
+        channel: c.originChannel,
+        permissionDomain,
+        projectId: c.originProjectId,
+        topic: c.originTopic,
+        threadScope: c.threadScope,
+        speakerId: c.speakerId,
+        audience,
+        internal: c.internal,
+      };
+      await admit();
+      const prompt = String(p.prompt ?? p.summary ?? '收到外部事件唤醒。');
+      const target = imTarget(room);
+      const verify = () => verifyRoom(room);
+      if (!await verify()) throw Error('ACCESS_DENIED');
+      const changes = new Set<string>();
+      const answer = await brain.ask(room, prompt, verify, id => changes.add(id));
+      const output = await settleImChanges(room, target?.threadId, undefined, answer, changes, verify, c);
+      if (target) {
+        await sendImText(target.workspaceId, target.threadId, digest(['im-wake', wake.dedupKey]), output, undefined, c.caseId);
+      }
+    },
+    onReconcileUpdate: async (c, last) => {
+      const target = imTarget(c.owner);
+      if (!trusted || !target || c.level && !visible(c.level, c.owner.audience) ||
+          !await verifyRoom(c.owner)) return;
+      const cardText = assemble(renderReceiptCard(c, last, trusted.cardKey), trusted.secrets);
+      await sendImText(target.workspaceId, target.threadId, digest(['im-reconcile', c.id, last.execution, last.delivery]), cardText);
+    },
+  });
 
   const server = await listen(async (req, res) => {
     const urlPath = (req.url ?? '').split('?')[0];
     if (urlPath === '/healthz' && req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.method === 'POST' && urlPath === '/webhooks/im/approval') {
+      if (!approvalVerifier || !approvalSecret) {
+        res.writeHead(501).end();
+        return;
+      }
+      let rawBody: Buffer;
+      try { rawBody = await rawRequestBody(req); }
+      catch { res.writeHead(400).end(); return; }
+      let parsed;
+      try { parsed = approvalCallbackSchema.safeParse(JSON.parse(rawBody.toString('utf8'))); }
+      catch { res.writeHead(400).end(); return; }
+      if (!parsed.success) { res.writeHead(400).end(); return; }
+      try {
+        await handleImApprovalCallback(parsed.data);
+        res.writeHead(204).end();
+      } catch (err) {
+        const code = err instanceof Error ? err.message : 'APPROVAL_FAILED';
+        res.writeHead(code === 'UNVERIFIED_DECISION' || code === 'ACCESS_DENIED' ? 403 : 409).end();
+      }
       return;
     }
     if (req.method === 'POST' && urlPath.startsWith('/webhooks/') && urlPath !== '/webhooks/im') {
@@ -208,9 +546,9 @@ async function main() {
       try { rawBody = await rawRequestBody(req); }
       catch { res.writeHead(400).end(); return; }
       const result = await ingestGenericWebhook(source, rawBody, req.headers, webhookSources, {
-        inbox, relay, permissionDomain,
+        inbox, relay, permissionDomain, limiter: engine.limiter,
       });
-      if (result.status === 202) void drainInbox().catch(e => console.warn('IM_INBOX_KICK_FAILED', e instanceof Error ? e.message : 'UNKNOWN'));
+      if (result.status === 202) void engine.drainInbox().catch(e => console.warn('IM_INBOX_KICK_FAILED', e instanceof Error ? e.message : 'UNKNOWN'));
       res.writeHead(result.status).end();
       return;
     }
@@ -231,7 +569,7 @@ async function main() {
       const eventKey = digest(['im', parsed.data.workspaceId, parsed.data.threadId, parsed.data.messageId]);
       const result = await inbox.submit(eventKey, { kind: 'im', message: parsed.data }, undefined, adapter.channel);
       if (result.status === 'conflict') { res.writeHead(409).end(); return; }
-      void drainInbox().catch(e => console.warn('IM_INBOX_KICK_FAILED', e instanceof Error ? e.message : 'UNKNOWN'));
+      void engine.drainInbox().catch(e => console.warn('IM_INBOX_KICK_FAILED', e instanceof Error ? e.message : 'UNKNOWN'));
       res.writeHead(202).end();
       return;
     }
@@ -239,76 +577,29 @@ async function main() {
     catch { res.writeHead(409).end(); }
   }, Number(env.DETENT_IM_PORT ?? env.PORT ?? 3003), env.HOST ?? '127.0.0.1');
 
-  let drainingInbox: Promise<number> | undefined;
-  let drainingOutbox: Promise<number> | undefined;
-  const inboxTimer = inbox && setInterval(() => {
-    drainingInbox ??= drainInbox().catch(() => 0).finally(() => { drainingInbox = undefined; });
-  }, 1000).unref();
-  const outboxTimer = outbox && setInterval(() => {
-    drainingOutbox ??= drainOutbox().catch(() => 0).finally(() => { drainingOutbox = undefined; });
-  }, 1000).unref();
+  engine.start();
   const scheduler = startScheduler({
     currentProjects,
     fireStore,
     relay,
     permissionDomain,
+    channel: adapter.channel,
     tickMs: Number(env.DETENT_SCHEDULER_TICK_MS ?? 30_000),
-    async onTrigger(fire) {
+    async verifyOutbound(fire) {
       const target = fire.schedule.target ?? 'default';
-      let caseId: string | undefined;
-      if (relay) {
-        const c = await relay.ensureCase({
-          permissionDomain,
-          originChannel: 'schedule',
-          originProjectId: fire.projectId,
-          originTopic: 'schedule/' + fire.schedule.id,
-          threadScope: target,
-          speakerId: 'system:scheduler',
-          audience: fire.schedule.audience,
-          internal: false,
-          sessionId: 'session-' + fire.fireKey.slice(0, 32),
-        });
-        caseId = c.caseId;
-      }
-      const room: Partition = {
-        channel: 'schedule',
-        permissionDomain,
-        projectId: fire.projectId,
-        topic: 'schedule/' + fire.schedule.id,
-        threadScope: target,
-        speakerId: 'system:scheduler',
-        audience: fire.schedule.audience,
-        internal: false,
-      };
-      const result = await brain.ask(room, fire.schedule.prompt, async () => true);
       const sep = target.indexOf(':');
-      if (sep > 0 && sep < target.length - 1) {
-        const workspaceId = target.slice(0, sep);
-        const threadId = target.slice(sep + 1);
-        const dedupKey = 'schedule-im:' + fire.fireKey;
-        if (outbox) {
-          await outbox.enqueue({
-            dedupKey,
-            caseId,
-            channel: adapter.channel,
-            destination: target,
-            kind: 'reply',
-            payload: { workspaceId, threadId, body: result },
-          });
-          await drainOutbox();
-        } else {
-          await adapter.sendMessage({ dedupKey, workspaceId, threadId, body: result });
-        }
-      }
-      return caseId;
+      if (sep <= 0 || sep >= target.length - 1) return true;
+      const workspaceId = target.slice(0, sep);
+      return adapter.verifySenderAccess(workspaceId, 'system:scheduler', fire.schedule.audience);
+    },
+    onTrigger: relay ? undefined : async fire => {
+      console.warn('SCHEDULE_DUE_NO_RELAY', fire.projectId, fire.schedule.id, fire.scheduledFor);
     },
   });
 
   const shutdown = async () => {
-    clearInterval(inboxTimer);
-    clearInterval(outboxTimer);
     server.close();
-    await Promise.all([scheduler.close(), drainingInbox, drainingOutbox]);
+    await Promise.all([scheduler.close(), engine.close()]);
     await Promise.all([brain.close(), trusted?.close(), control?.close()]);
   };
   process.once('SIGTERM', shutdown);

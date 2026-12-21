@@ -24,7 +24,7 @@ const skill = '---\nname: orders-lag\ndescription: 核查 orders 积压和采样
 function solve(req: Request) {
   const seen = outputs(req).map(raw => JSON.parse(raw));
   const cap = seen.find(r => r.source === 'capabilities');
-  if (!cap) return observe('capabilities');
+  if (!cap) return observe('capabilities', { mode: 'detail' });
   const instruction = req.messages.flatMap(m => m.content).map(c => c.text ?? '').join('\n').match(/FILES=(\{[^\n]+\})/);
   if (instruction) {
     const current = seen.find(r => r.connector === 'git');

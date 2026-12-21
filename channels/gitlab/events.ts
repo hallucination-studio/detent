@@ -21,7 +21,15 @@ const pushHook = z.object({
   before: z.string(), after: z.string(), total_commits_count: z.int().nonnegative().optional(),
 });
 export const hook = z.discriminatedUnion('object_kind', [
-  baseHook.extend({ object_kind: z.literal('issue') }), baseHook.extend({ object_kind: z.literal('merge_request') }),
+  baseHook.extend({ object_kind: z.literal('issue') }),
+  baseHook.extend({
+    object_kind: z.literal('merge_request'),
+    object_attributes: baseHook.shape.object_attributes.extend({
+      last_commit: z.object({ id: z.string() }).optional(),
+      source_branch: z.string().optional(), target_branch: z.string().optional(),
+      state: z.string().optional(), oldrev: z.string().optional(),
+    }),
+  }),
   baseHook.extend({ object_kind: z.literal('note') }), pipelineHook, pushHook,
 ]);
 export type GitLabHookEvent = z.infer<typeof hook>;
@@ -35,5 +43,8 @@ export function gitlabEventKey(event: GitLabHookEvent): string {
     return digest([event.project.id, event.object_kind, id, ref, sha, status]);
   }
   const { project, object_kind, object_attributes, user } = event;
-  return digest([project.id, object_kind, object_attributes.id, object_attributes.action ?? 'create', user.id]);
+  const key = [project.id, object_kind, object_attributes.id, object_attributes.action ?? 'create', user.id];
+  if (object_kind === 'merge_request' && object_attributes.action === 'update' && object_attributes.last_commit?.id)
+    key.push(object_attributes.last_commit.id);
+  return digest(key);
 }

@@ -19,7 +19,7 @@ promotion:
   openOperation: order_api.promotion.gitlab.open-mr
   mergeOperation: order_api.promotion.gitlab.merge-mr
 resources:
-  # 仅这两个操作可受托自动执行。主仓的其余写入仍须人审。
+  # 仅开立和合并 MR 可受托自动执行。主仓的其余写入仍须人审。
   promotion:
     binding: gitlab
     type: project
@@ -32,7 +32,17 @@ resources:
       targetBranch: main
       requiredJobs: [test, build]
       allowedPaths: [src/**, tests/**]
-    allowedOperations: [gitlab.open-mr, gitlab.merge-mr]
+    allowedOperations:
+      - gitlab.branches
+      - gitlab.commit
+      - gitlab.compare
+      - gitlab.merge-requests
+      - gitlab.pipelines
+      - gitlab.pipeline
+      - gitlab.pipeline-jobs
+      - gitlab.job-trace
+      - gitlab.open-mr
+      - gitlab.merge-mr
   app_repo:
     binding: gitlab
     type: project

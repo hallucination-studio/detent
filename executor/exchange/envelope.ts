@@ -1,21 +1,35 @@
+import { readFileSync, statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { assertSafeJsonValue, expandPathTemplate } from '../adapters/json-safety.ts';
 import { httpStepSpec, type HttpStepSpec } from '../adapters/schema.ts';
 import { classification, isPermittedServiceOrigin, queryString } from '../connectors/types.ts';
 import type { CliRunner } from './cli.ts';
+import type { SqlRunner } from './sql.ts';
 import type { SshRunner } from './ssh.ts';
 
 const envName = z.string().regex(/^[A-Z][A-Z0-9_]{1,127}$/);
 const header = z.string().regex(/^[a-zA-Z][a-zA-Z0-9-]*$/);
 const label = z.string().regex(/^[\w.-]{1,128}$/);
 const names = z.array(z.string().min(1));
+const FORBIDDEN_REQUEST_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'host',
+  'content-length', 'transfer-encoding', 'connection', 'te', 'trailer', 'upgrade',
+  'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'x-http-method-override', 'x-method-override', 'x-http-method']);
 export const authRecipe = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('none') }),
   z.strictObject({ kind: z.literal('bearer'), tokenEnv: envName }),
   z.strictObject({ kind: z.literal('header'), headerName: header, valueEnv: envName }),
+  z.strictObject({ kind: z.literal('headers'), headers: z.record(header, envName).refine(map => {
+    const keys = Object.keys(map).map(k => k.toLowerCase());
+    return keys.length > 0 && new Set(keys).size === keys.length && !keys.some(k => FORBIDDEN_REQUEST_HEADERS.has(k));
+  }) }),
   z.strictObject({ kind: z.literal('basic'), usernameEnv: envName, passwordEnv: envName }),
   z.strictObject({ kind: z.literal('oauth2-client-credentials'), tokenUrl: z.string().refine(isPermittedServiceOrigin),
     clientIdEnv: envName, clientSecretEnv: envName, scope: z.string().optional() }),
+  z.strictObject({ kind: z.literal('oauth2-private-key-jwt'), tokenUrl: z.string().refine(isPermittedServiceOrigin),
+    issuerEnv: envName, subjectEnv: envName.optional(), audience: z.string().min(1).optional(),
+    privateKeyEnv: envName, keyIdEnv: envName.optional(), algorithm: z.enum(['RS256', 'ES256']).default('RS256'),
+    scope: z.string().optional() }),
   z.strictObject({ kind: z.literal('sigv4'), accessKeyIdEnv: envName, secretAccessKeyEnv: envName,
     sessionTokenEnv: envName.optional(), region: label, service: label }),
   z.strictObject({ kind: z.literal('mtls'), certEnv: envName, keyEnv: envName, caEnv: envName.optional() }),
@@ -37,6 +51,7 @@ const httpOperationEnvelope = z.strictObject({
   id: label, resourceType: label, effect: z.enum(['read', 'write', 'credential-issue']),
   credentialClass: z.enum(['read', 'write']).optional(),
   method: httpStepSpec.shape.method, pathTemplate: z.string().startsWith('/'),
+  readOnlyPost: z.boolean().optional(), allowTrustedSlashEncoding: z.boolean().optional(),
   allowedQuery: names.optional(), allowAnyQuery: z.boolean().optional(), allowedSecretInjections: names.optional(),
   allowedSecretOutput: z.strictObject({
     usernamePaths: names.optional(), passwordPaths: names.optional(), tokenPaths: names.optional(),
@@ -52,15 +67,22 @@ const pinnedCliOperationEnvelope = z.strictObject({
   id: label, resourceType: label, effect: z.enum(['read', 'write']),
   argsTemplate: z.array(z.string().min(1).max(4096)).max(64).default([]),
   envInjections: z.record(envName, label).optional(),
+  allowVariableArgs: z.boolean().optional(), secretFiles: z.record(envName, label).optional(),
+  allowRepoSnapshot: z.boolean().optional(),
 });
 const httpConnectionEnvelope = z.strictObject({
   binding: label, level: classification.optional(), carrier: z.literal('http'), origin: z.string().min(1),
+  allowInsecureHttp: z.boolean().optional(),
+  caEnv: envName.optional(), allowRedirects: z.boolean().optional(),
+  allowedRedirectOrigins: names.nonempty().optional(),
+  allowedInsecureHosts: z.array(z.string().min(1).max(255)).nonempty().optional(),
   read: authRecipe.optional(), write: authRecipe.optional(),
   operations: z.array(httpOperationEnvelope).nonempty(), secrets: z.record(label, envName).optional(),
 });
 const sshConnectionEnvelope = z.strictObject({
   binding: label, level: classification.optional(), carrier: z.literal('ssh'), host: z.string().min(1), port: z.int().min(1).max(65535).default(22),
   hostKey: z.string().optional(), requireHostKey: z.boolean().default(true), usernamePattern: z.string().optional(),
+  allowedHosts: z.array(z.string().min(1).max(255)).nonempty().optional(),
   auth: sshAuthSpec.optional(), issuerBindings: names.optional(),
   operations: z.array(sshOperationEnvelope).nonempty(),
 }).superRefine((envelope, ctx) => {
@@ -80,8 +102,16 @@ const pinnedCliConnectionEnvelope = z.strictObject({
   maxOutputBytes: z.int().positive().max(2 * 1024 * 1024).default(2 * 1024 * 1024),
   operations: z.array(pinnedCliOperationEnvelope).nonempty(),
 });
+const sqlConnectionEnvelope = z.strictObject({
+  binding: label, level: classification.optional(), carrier: z.literal('sql'), dialect: z.enum(['mysql', 'generic']),
+  host: z.string().min(1).max(255), port: z.int().min(1).max(65535).default(3306), database: z.string().min(1),
+  readUserEnv: envName, readPasswordEnv: envName, sslCaEnv: envName.optional(),
+  defaultTimeoutMs: z.int().positive().max(120000).default(15000),
+  maxRows: z.int().positive().max(5000).default(500), maxBytes: z.int().positive().max(2 * 1024 * 1024).default(262144),
+  allowedSchemas: z.array(label).nonempty().optional(),
+});
 export const connectionEnvelope = z.discriminatedUnion('carrier', [
-  httpConnectionEnvelope, sshConnectionEnvelope, pinnedCliConnectionEnvelope,
+  httpConnectionEnvelope, sshConnectionEnvelope, pinnedCliConnectionEnvelope, sqlConnectionEnvelope,
 ]);
 export type ConnectionEnvelope = z.infer<typeof connectionEnvelope>;
 export type HttpConnectionEnvelope = z.infer<typeof httpConnectionEnvelope>;
@@ -96,29 +126,71 @@ export interface ResolvedConnection {
   fetch?: typeof fetch;
   sshRunner?: SshRunner;
   cliRunner?: CliRunner;
+  sqlRunner?: SqlRunner;
+  ca?: string;
 }
 export type ConnectionRegistry = ReadonlyMap<string, ResolvedConnection>;
 
-const FORBIDDEN_REQUEST_HEADERS = new Set(['authorization', 'proxy-authorization', 'cookie', 'host',
-  'content-length', 'transfer-encoding', 'connection', 'te', 'trailer', 'upgrade',
-  'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto']);
+const PUBLIC_RECIPE_KEYS = new Set(['keyIdEnv', 'usernameEnv', 'clientIdEnv', 'caEnv', 'issuerEnv', 'subjectEnv']);
+const OPTIONAL_RECIPE_KEYS = new Set(['sessionTokenEnv', 'caEnv', 'passphraseEnv']);
 
-const PUBLIC_RECIPE_KEYS = new Set(['keyIdEnv', 'usernameEnv', 'clientIdEnv']);
-const PUBLIC_VALUE_KEYS = new Set(['keyId', 'username', 'clientId']);
+function isInternalHostname(host: string): boolean {
+  if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(host)) return true;
+  if (/\.(?:local|internal|lan|svc|cluster\.local|home\.arpa)$/i.test(host)) return true;
+  if (/^\[(?:(?:fe[89ab][0-9a-f]|f[cd][0-9a-f]{2}):|::1\])/i.test(host)) return true;
+  return false;
+}
+
+export function isPermittedConnectionOrigin(
+  rawUrl: string,
+  options: { allowInsecureHttp?: boolean; allowedInsecureHosts?: readonly string[] } = {},
+): boolean {
+  const url = URL.parse(rawUrl);
+  if (!url || url.username || url.password || /[?#\\\s\u0000-\u001f\u007f]/.test(rawUrl)) return false;
+  if (isPermittedServiceOrigin(rawUrl)) return true;
+  if (url.protocol !== 'http:') return false;
+  if (options.allowedInsecureHosts?.some(h => h === url.hostname || h === url.host)) return true;
+  return options.allowInsecureHttp === true && isInternalHostname(url.hostname);
+}
 
 export function resolveConnection(raw: z.input<typeof connectionEnvelope>, env: Readonly<Record<string, string | undefined>>,
-  hooks: Pick<ResolvedConnection, 'fetch' | 'sshRunner' | 'cliRunner'> = {}): ResolvedConnection {
+  hooks: Pick<ResolvedConnection, 'fetch' | 'sshRunner' | 'cliRunner' | 'sqlRunner'> = {}): ResolvedConnection {
   assertSafeJsonValue(raw);
   const envelope = connectionEnvelope.parse(raw);
-  if (new Set(envelope.operations.map(op => op.id)).size !== envelope.operations.length) throw Error('AMBIGUOUS_OPERATION');
+  if (envelope.carrier !== 'sql' && new Set(envelope.operations.map(op => op.id)).size !== envelope.operations.length)
+    throw Error('AMBIGUOUS_OPERATION');
   const resolved: ResolvedConnection = { ...hooks, envelope, allSecrets: [], secrets: Object.create(null) };
+  function ca(variable: string) {
+    const value = env[variable];
+    if (!value?.trim()) throw Error('MISSING_CA');
+    if (!isAbsolute(value)) return value;
+    try {
+      if (!statSync(value).isFile()) throw Error('INVALID_CA');
+      const pem = readFileSync(value, 'utf8');
+      if (!pem.trim()) throw Error('INVALID_CA');
+      return pem;
+    } catch { throw Error('INVALID_CA'); }
+  }
   if (envelope.carrier === 'http') {
+    if (envelope.caEnv) resolved.ca = ca(envelope.caEnv);
+    for (const origin of envelope.allowedRedirectOrigins ?? []) {
+      if (!isPermittedConnectionOrigin(origin, envelope) || new URL(origin).pathname !== '/') throw Error('INVALID_ORIGIN');
+    }
     function resolve(recipe?: AuthRecipe) {
       if (!recipe) return;
+      if (recipe.kind === 'headers') {
+        const entries = Object.entries(recipe.headers).map(([k, variable]) => [k, env[variable] ?? '']);
+        for (const [, v] of entries) if (v) resolved.allSecrets.push(v);
+        if (entries.some(([, v]) => !v.trim() || /[\r\n\0]/.test(v))) return;
+        return Object.fromEntries(entries) as Record<string, string>;
+      }
       const values: Record<string, string> = {};
       for (const [key, variable] of Object.entries(recipe)) if (key.endsWith('Env')) {
         const v = env[String(variable)];
-        if (!v?.trim()) return;
+        if (!v?.trim()) {
+          if (OPTIONAL_RECIPE_KEYS.has(key)) continue;
+          return;
+        }
         values[key.slice(0, -3)] = v;
         if (!PUBLIC_RECIPE_KEYS.has(key)) resolved.allSecrets.push(v);
       }
@@ -126,14 +198,19 @@ export function resolveConnection(raw: z.input<typeof connectionEnvelope>, env: 
     }
     resolved.readAuth = resolve(envelope.read);
     resolved.writeAuth = resolve(envelope.write);
-    const credentials = (values?: Record<string, string>) => Object.entries(values ?? {})
-      .filter(([k]) => !PUBLIC_VALUE_KEYS.has(k)).map(([, v]) => v);
-    const read = credentials(resolved.readAuth);
-    if (credentials(resolved.writeAuth).some(v => read.includes(v))) throw Error('CREDENTIAL_REUSE');
+    const credentials = (recipe?: AuthRecipe, values?: Record<string, string>) => Object.entries(values ?? {})
+      .filter(([k]) => recipe?.kind === 'headers' || !PUBLIC_RECIPE_KEYS.has(k + 'Env')).map(([, v]) => v);
+    const read = credentials(envelope.read, resolved.readAuth);
+    if (credentials(envelope.write, resolved.writeAuth).some(v => read.includes(v))) throw Error('CREDENTIAL_REUSE');
     for (const [name, variable] of Object.entries(envelope.secrets ?? {})) {
       const v = env[variable];
       if (v) { resolved.secrets[name] = v; resolved.allSecrets.push(v); }
     }
+  } else if (envelope.carrier === 'sql') {
+    const username = env[envelope.readUserEnv], password = env[envelope.readPasswordEnv];
+    if (password) resolved.allSecrets.push(password);
+    if (username?.trim() && password) resolved.readAuth = { username, password };
+    if (envelope.sslCaEnv) resolved.ca = ca(envelope.sslCaEnv);
   } else if (envelope.carrier === 'ssh' && envelope.auth?.kind === 'static-key') {
     const privateKey = env[envelope.auth.privateKeyEnv];
     if (privateKey?.trim()) {
@@ -164,6 +241,7 @@ export function resolveConnection(raw: z.input<typeof connectionEnvelope>, env: 
 export interface HttpAdmission {
   operationId: string; effect: 'read' | 'write' | 'credential-issue'; method: string;
   pathTemplate: string; resourceType: string; resourceSlots: ResourceSlot; templateParams?: ResourceSlot;
+  rawPath?: boolean | readonly string[];
   query?: Record<string, string>; headers?: Record<string, string>;
   secretInjections?: HttpStepSpec['secretInjections']; secretOutput?: HttpStepSpec['secretOutput'];
 }
@@ -179,22 +257,32 @@ export function admitHttpRequest(envelope: ConnectionEnvelope, params: HttpAdmis
   const op = envelope.operations.find(o => o.id === params.operationId);
   const { method, pathTemplate, effect, resourceType, resourceSlots, templateParams, query = {}, secretOutput } = params;
   if (!op || op.effect !== effect || op.method !== method || op.resourceType !== resourceType ||
-      !samePathTemplate(op.pathTemplate, pathTemplate) || effect === 'read' && method !== 'GET' && method !== 'HEAD')
+      !samePathTemplate(op.pathTemplate, pathTemplate) || effect === 'read' && method !== 'GET' && method !== 'HEAD' &&
+      !(method === 'POST' && op.readOnlyPost === true))
     throw Error('OPERATION_DENIED');
-  if (!isPermittedServiceOrigin(envelope.origin)) throw Error('INVALID_ORIGIN');
+  if (!isPermittedConnectionOrigin(envelope.origin, envelope)) throw Error('INVALID_ORIGIN');
   const url = new URL(envelope.origin);
   if (url.username || url.password || url.hash || url.search) throw Error('INVALID_ORIGIN');
   for (const [, key] of pathTemplate.matchAll(/\{resource\.([\w.-]+)\}/g)) {
     if (templateParams && [key, 'resource', 'resource.' + key].some(k => Object.hasOwn(templateParams, k)))
       throw Error('RESOURCE_SLOT_OVERRIDE');
   }
-  url.pathname = url.pathname.replace(/\/$/, '') + expandPathTemplate(pathTemplate, resourceSlots, templateParams);
+  url.pathname = url.pathname.replace(/\/$/, '') + expandPathTemplate(
+    pathTemplate,
+    resourceSlots,
+    templateParams,
+    { rawPath: params.rawPath, allowTrustedSlashEncoding: op.allowTrustedSlashEncoding },
+  );
   for (const key of Object.keys(query))
     if (!(op.allowedQuery ? op.allowedQuery.includes(key) : op.allowAnyQuery === true)) throw Error('QUERY_DENIED');
   url.search = queryString(query);
   const reserved = new Set(FORBIDDEN_REQUEST_HEADERS);
-  for (const recipe of [envelope.read, envelope.write])
+  for (const recipe of [envelope.read, envelope.write]) {
     if (recipe && 'headerName' in recipe) reserved.add(recipe.headerName.toLowerCase());
+    if (recipe?.kind === 'headers') for (const k of Object.keys(recipe.headers)) reserved.add(k.toLowerCase());
+    if (recipe?.kind === 'sigv4')
+      for (const k of ['x-amz-date', 'x-amz-security-token', 'x-amz-content-sha256']) reserved.add(k);
+  }
   for (const [k, v] of Object.entries(params.headers ?? {})) {
     if (!header.safeParse(k).success || reserved.has(k.toLowerCase()) || typeof v !== 'string' || /[\r\n\0]/.test(v))
       throw Error('HEADER_DENIED');
@@ -219,9 +307,12 @@ export function admitHttpRequest(envelope: ConnectionEnvelope, params: HttpAdmis
 }
 
 export function admitSshRequest(envelope: ConnectionEnvelope, params: {
+  targetHost?: string;
   operationId: string; effect: 'read' | 'write'; resourceType: string; command: string; issuerBinding?: string;
 }) {
   if (envelope.carrier !== 'ssh') throw Error('WRONG_CARRIER');
+  if (params.targetHost !== undefined && params.targetHost !== envelope.host && !envelope.allowedHosts?.includes(params.targetHost))
+    throw Error('HOST_DENIED');
   const isStaticKey = envelope.auth?.kind === 'static-key';
   if (!isStaticKey && (!params.issuerBinding || !envelope.issuerBindings?.includes(params.issuerBinding))) {
     throw Error('ISSUER_DENIED');
@@ -308,7 +399,8 @@ export function admitCliRequest(envelope: ConnectionEnvelope, params: {
   if (!op || op.resourceType !== params.resourceType || op.effect !== params.effect) {
     throw Error('OPERATION_DENIED');
   }
-  if (params.args.length !== op.argsTemplate.length) throw Error('ARG_DENIED');
+  if (params.args.length < op.argsTemplate.length || op.allowVariableArgs !== true && params.args.length !== op.argsTemplate.length)
+    throw Error('ARG_DENIED');
   const admittedArgs: string[] = [];
   for (let i = 0; i < op.argsTemplate.length; i++) {
     const template = op.argsTemplate[i];
@@ -317,6 +409,15 @@ export function admitCliRequest(envelope: ConnectionEnvelope, params: {
     if (envelope.allowedArgs && !isArgAllowedByList(template, envelope.allowedArgs)) throw Error('ARG_DENIED');
     if (!matchesArgTemplate(template, actual, params.resourceSlots, params.templateParams)) throw Error('ARG_DENIED');
     admittedArgs.push(actual);
+  }
+  for (const arg of params.args.slice(op.argsTemplate.length)) {
+    if (typeof arg !== 'string' || !arg.length || arg.includes('\0')) throw Error('ARG_DENIED');
+    if (envelope.allowedArgs && arg.startsWith('-')) {
+      const [flag] = arg.split('=', 1);
+      if (!envelope.allowedArgs.includes(flag) && !(arg.includes('=') && envelope.allowedArgs.includes(flag + '=')))
+        throw Error('ARG_DENIED');
+    }
+    admittedArgs.push(arg);
   }
   if (envelope.allowedSubcommands) {
     if (!admittedArgs.length || !envelope.allowedSubcommands.includes(admittedArgs[0])) {

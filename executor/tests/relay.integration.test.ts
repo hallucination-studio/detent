@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
-import { expect, it, type TestContext } from 'vitest';
+import { assert, expect, it, type TestContext } from 'vitest';
 import { createTestDatabase } from '../../storage/tests/mysql-harness.js';
-import { RELAY_MIGRATIONS_DIR, RelayStore, type CaseWatch } from '../index.ts';
+import { DeliveryStore, RELAY_MIGRATIONS_DIR, RelayStore, type CaseWatch } from '../index.ts';
 
 const input = { permissionDomain: 'ops', originChannel: 'gitlab', originProjectId: '12', originTopic: 'issue/9',
   threadScope: 'timeline', speakerId: '7', audience: 'internal', internal: false, sessionId: 'session-9' };
@@ -23,7 +23,7 @@ it('isolates cases by principal and audience and preserves the original session 
   expect((await db.client.query(`SELECT TABLE_NAME AS name FROM information_schema.tables
     WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME <> 'detent_schema_migrations' AND ENGINE='InnoDB'`))
     .map(r => r.name).sort()).toEqual([
-      'cases', 'control_seals', 'delivery_outbox', 'inbox_wakeups',
+      'case_deliveries', 'case_delivery_events', 'cases', 'control_cursors', 'control_seals', 'delivery_outbox', 'inbox_wakeups',
       'reconcile_jobs', 'schedule_fires', 'session_writer_leases', 'watches', 'webhook_inbox',
     ]);
   expect(c).toMatchObject({ ...input, status: 'ACTIVE', watches: [], dueAt: null, budget: { repairCommits: 0,
@@ -52,6 +52,7 @@ it('replaces watches, rolls back failed consumption and persists one stable wake
   expect((await other.getCase(caseId))?.watches).toHaveLength(2);
   const { inserted, wakeup } = await other.satisfyWatch(caseId, watch.watchId, event);
   expect(inserted).toBe(true);
+  assert.isDefined(wakeup);
   expect(wakeup).toMatchObject({ ...event, state: 'READY', caseId, generation: 0,
     dshMessageId: createHash('sha256').update(c.sessionId + '\n' + wakeup.wakeupId).digest('hex') });
   expect(await store.satisfyWatch(caseId, watch.watchId, event)).toEqual({ inserted: false, wakeup });
@@ -91,6 +92,32 @@ it('fences lease holders before and after admission and reuses the DSH message o
   expect(await other.claimNextWakeup('e', 500, at(2500))).toBeUndefined();
 });
 
+it('backs off released wakeups without losing admission or releasing a newer lease', async ctx => {
+  const { store, other, caseId } = await setup(ctx);
+  const args = { ...event, caseId };
+  const { wakeup: { wakeupId, dshMessageId } } = await store.enqueueWakeup(args);
+  const lease = 16 * 60_000;
+  expect(await store.claimNextWakeup('a', lease, at(0))).toMatchObject({ generation: 1 });
+  for (const invalid of [-1, 0.5, 300_001]) {
+    await expect(store.releaseWakeupLease(wakeupId, 'a', 1, invalid, at(0))).rejects.toThrow('INVALID_WAKEUP_BACKOFF');
+  }
+  await store.releaseWakeupLease(wakeupId, 'a', 1, undefined, at(100));
+  await store.releaseWakeupLease(wakeupId, 'a', 1, 0, at(200));
+  expect((await other.enqueueWakeup(args)).wakeup).toMatchObject({ leaseOwner: null, leaseUntil: at(3100), state: 'READY' });
+  expect(await other.claimNextWakeup('a', lease, at(3099))).toBeUndefined();
+  expect(await other.claimNextWakeup('a', lease, at(3100))).toMatchObject({ generation: 2, state: 'READY', dshMessageId });
+  await other.markWakeupAdmitted(wakeupId, 'a', 2, at(3200));
+  await store.releaseWakeupLease(wakeupId, 'a', 1, 0, at(3300));
+  await store.releaseWakeupLease(wakeupId, 'b', 2, 0, at(3300));
+  expect(await store.claimNextWakeup('b', lease, at(3300))).toBeUndefined();
+  await other.releaseWakeupLease(wakeupId, 'a', 2, 10_000, at(3400));
+  expect(await store.claimNextWakeup('b', lease, at(13399))).toBeUndefined();
+  expect(await store.claimNextWakeup('b', lease, at(13400))).toMatchObject({ generation: 3, state: 'ADMITTED', dshMessageId });
+  await store.settleWakeup(wakeupId, 'b', 3, 'DONE', at(13500));
+  await other.releaseWakeupLease(wakeupId, 'b', 3, 3000, at(13600));
+  expect((await other.enqueueWakeup(args)).wakeup).toMatchObject({ state: 'SETTLED', leaseUntil: null });
+});
+
 it('polls overdue cases once per due date even with competing pollers', async ctx => {
   const { store, other, caseId } = await setup(ctx);
   await store.registerWatch(caseId, watch);
@@ -119,4 +146,119 @@ it('charges repair attempts atomically and blocks at each independent limit', as
   expect(await other.recordRepairAttempt('timeout', 'a', at(2700000))).toMatchObject({ allowed: false,
     reason: 'REPAIR_TIMEOUT', budget: { repairCommits: 0 } });
   for (const id of ['repeat', 'timeout']) expect((await store.getCase(id))?.status).toBe('BLOCKED');
+});
+
+it('sets adapter watch poll interval, isolates wakeups by domain/channel, and emits wakeup on expiry', async ctx => {
+  const { store, other, caseId } = await setup(ctx);
+  const futureTimeout = new Date(Date.now() + 3_600_000).toISOString();
+  const futureCreated = new Date().toISOString();
+  await store.registerWatch(caseId, {
+    watchId: 'pollable', kind: 'adapter', adapterId: 'ci.status', targetId: '1',
+    createdAt: futureCreated, timeoutAt: futureTimeout,
+  }, { pollIntervalMs: 15_000 });
+  await store.registerWatch(caseId, {
+    watchId: 'deadline', kind: 'timer', targetId: 'reminder',
+    createdAt: futureCreated, timeoutAt: futureTimeout,
+  });
+  const open = await store.listOpenWatches(10, { permissionDomain: 'ops', channels: ['gitlab'] });
+  const adapterWatch = open.find(w => w.watch.watchId === 'pollable')!;
+  const timerWatch = open.find(w => w.watch.watchId === 'deadline')!;
+  expect(Date.parse(adapterWatch.nextPollAt) - Date.parse(futureCreated)).toBeLessThan(60_000);
+  expect(timerWatch.nextPollAt).toBe(futureTimeout);
+  expect(await store.listOpenWatches(10, { permissionDomain: 'other' })).toEqual([]);
+  expect(await store.listOpenWatches(10, { channels: [] })).toEqual([]);
+
+  const imCase = await other.ensureCase({ ...input, permissionDomain: 'other', originChannel: 'im', sessionId: 'session-im' });
+  await store.enqueueWakeup({ caseId: imCase.caseId, kind: 'WEBHOOK', dedupKey: 'im-1', payload: { from: 'im' } });
+  expect(await store.claimNextWakeup('w1', 5000, undefined, { permissionDomain: 'ops', channels: ['gitlab'] })).toBeUndefined();
+  expect(await store.claimNextWakeup('w1', 5000, undefined, { permissionDomain: 'other', channels: [] })).toBeUndefined();
+  const claimed = await store.claimNextWakeup('w1', 5000, undefined, { permissionDomain: 'other', channels: ['im'] });
+  expect(claimed).toMatchObject({ caseId: imCase.caseId, permissionDomain: 'other', channel: 'im' });
+
+  await store.registerWatch(caseId, {
+    watchId: 'expiring-timer', kind: 'timer', targetId: 't-1', createdAt: at(0), timeoutAt: at(1000),
+  });
+  expect(await store.expireOverdueWatches(0, at(1000))).toBe(1);
+  const expiredWake = await store.claimNextWakeup('w2', 5000, at(1000), { permissionDomain: 'ops', channels: ['gitlab'] });
+  expect(expiredWake).toMatchObject({
+    caseId, kind: 'OVERDUE_POLL', payload: { timedOut: true, watchId: 'expiring-timer', kind: 'timer' },
+  });
+});
+
+it('finds an older case by its full identity and isolates watch reads and expiry by domain and channel', async ctx => {
+  const { store, other, c, caseId } = await setup(ctx);
+  for (let i = 0; i < 51; i++) await store.ensureCase({ ...input, speakerId: 'another-' + i });
+  expect(await store.listCases()).toHaveLength(50);
+  expect(await other.findCaseByIdentity(input)).toEqual(c);
+  expect(await other.findCaseByIdentity({ ...input, internal: true })).toBeUndefined();
+
+  const im = await store.ensureCase({ ...input, originChannel: 'im' });
+  const separate = await store.ensureCase({ ...input, permissionDomain: 'another' });
+  for (const id of [caseId, im.caseId, separate.caseId]) await store.registerWatch(id, { ...watch, watchId: id });
+  const filter = { permissionDomain: 'ops', channels: ['gitlab'] };
+  expect((await other.watchingCases(filter)).map(record => record.caseId)).toEqual([caseId]);
+  expect(await other.watchingCases({ channels: [] })).toEqual([]);
+  expect(await other.watchingCases(undefined, 1)).toHaveLength(1);
+  await expect(other.watchingCases(undefined, 1001)).rejects.toThrow('INVALID_CASE_LIMIT');
+  expect(await other.expireOverdueWatches(0, at(6000), 32, { channels: [] })).toBe(0);
+  expect(await other.expireOverdueWatches(0, at(6000), 32, filter)).toBe(1);
+  expect(await store.getCase(caseId)).toMatchObject({ watches: [] });
+  expect(await store.getCase(im.caseId)).toMatchObject({ status: 'WATCHING' });
+  expect(await store.getCase(separate.caseId)).toMatchObject({ status: 'WATCHING' });
+});
+
+it('persists scoped change references and requires business evidence at or after execution', async ctx => {
+  const { db, caseId } = await setup(ctx);
+  const store = new DeliveryStore(db.client), other = new DeliveryStore(db.createClient());
+  const goal = { permissionDomain: 'ops', goalSummary: 'Restore service', acceptanceCriteria: ['can place request'] };
+  expect(await store.getDelivery(caseId)).toBeUndefined();
+  expect(await store.ensureDelivery(caseId, goal)).toMatchObject({ ...goal, stage: 'investigating', changeIds: [] });
+  await expect(other.linkChange(caseId, 'another', 'bad')).rejects.toThrow('CASE_BINDING_MISMATCH');
+  await Promise.all([store.linkChange(caseId, 'ops', 'change'), other.linkChange(caseId, 'ops', 'change')]);
+  expect((await other.getDelivery(caseId))?.delivery).toMatchObject({ ...goal, changeIds: ['change'], stage: 'waiting_approval' });
+  const sample = { permissionDomain: 'ops', status: 'pass' as const, source: 'check', summary: 'verified' };
+  await store.recordEvidence(caseId, { ...sample, layer: 'engineering', observedAt: at(0) });
+  const applied = { ...sample, layer: 'execution' as const, eventId: 'apply', evidenceRef: 'change', observedAt: at(200) };
+  await store.recordEvidence(caseId, applied);
+  await other.recordEvidence(caseId, applied);
+  expect((await other.getDelivery(caseId))?.delivery.stage).toBe('pending_acceptance');
+  await Promise.all([
+    store.recordEvidence(caseId, { ...sample, layer: 'runtime', observedAt: at(300) }),
+    other.recordEvidence(caseId, { ...sample, layer: 'business', observedAt: at(100) }),
+  ]);
+  expect((await store.getDelivery(caseId))?.delivery.stage).toBe('pending_acceptance');
+  await other.recordEvidence(caseId, { ...sample, layer: 'business', observedAt: at(400) });
+  const saved = await store.getDelivery(caseId);
+  expect(saved?.delivery.stage).toBe('done');
+  expect(saved?.events.map(e => e.layer)).toEqual(['engineering', 'business', 'execution', 'runtime', 'business']);
+  await expect(other.recordEvidence(caseId, { ...sample, layer: 'business', permissionDomain: 'another' }))
+    .rejects.toThrow('CASE_BINDING_MISMATCH');
+  expect(await store.getDelivery(caseId)).toEqual(saved);
+});
+
+it('creates a delivery on first link and retains the latest 64 unique changes', async ctx => {
+  const { db, caseId } = await setup(ctx);
+  const store = new DeliveryStore(db.client);
+  for (let i = 0; i <= 64; i++) await store.linkChange(caseId, 'ops', 'item-' + i);
+  expect((await store.getDelivery(caseId))?.delivery.changeIds).toEqual(Array.from({ length: 64 }, (_, i) => 'item-' + (i + 1)));
+});
+
+it('serializes concurrent barrier matches and folds timeout into the same group without a second poll wake', async ctx => {
+  const { store, other, caseId } = await setup(ctx);
+  const batch = (mode: 'all' | 'any') => ['one', 'two'].map(id => ({
+    ...watch, watchId: mode + id, targetId: id, barrier: { groupId: mode, mode },
+  }));
+  await store.registerWatches(caseId, batch('all'));
+  expect(await store.enqueueOverdueWatchWakeups(at(5000))).toBe(0);
+  expect(await store.expireOverdueWatches(0, at(5000), 1)).toBe(1);
+  expect(await store.claimNextWakeup('worker', 500, at(5001))).toBeUndefined();
+  const last = (await other.getCase(caseId))!.watches[0];
+  const done = await other.satisfyWatch(caseId, last.watchId, event);
+  expect(done.wakeup?.payload.barrierResults).toHaveLength(2);
+  await store.registerWatches(caseId, batch('any'));
+  const race = await Promise.all([store, other].map((s, i) => s.satisfyWatch(caseId, batch('any')[i].watchId,
+    { ...event, dedupKey: 'race-' + i })));
+  expect(race.filter(r => r.inserted)).toHaveLength(1);
+  expect((await store.getCase(caseId))!.watches).toEqual([]);
+  expect((await other.listOpenWatches())).toEqual([]);
 });

@@ -49,9 +49,10 @@ export class HttpObserver {
     let normalized: Record<string, string>, search: string;
     try {
       const entries = Object.entries(query);
+      // Legacy source grants retain their original value ceiling. Connection operations may carry long cursors.
       if (Array.isArray(query) || typeof query !== 'object' || entries.length > 16 ||
           entries.some(([key, value]) => !config.allowedParams?.includes(key) ||
-            typeof value !== 'string' && !Number.isFinite(value))) throw Error('INVALID_QUERY');
+            (typeof value === 'string' ? value.length > 256 : !Number.isFinite(value)))) throw Error('INVALID_QUERY');
       normalized = Object.fromEntries(entries.map(([key, value]) => [key, String(value)]));
       search = queryString(normalized);
     } catch { return observation('http', source, 'unauthorized', '查询参数未获授权'); }

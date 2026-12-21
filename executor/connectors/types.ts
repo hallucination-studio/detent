@@ -10,7 +10,7 @@ export function visible(level: Classification, ceiling: Classification) {
 
 export interface ObservationEnvelope {
   status: 'ok' | 'unconfigured' | 'unauthorized' | 'unavailable' | 'conflicting_evidence';
-  connector: 'adapter' | 'http' | 'ssh' | 'git' | 'observe' | 'db' | 'deploy';
+  connector: 'adapter' | 'http' | 'ssh' | 'git' | 'observe' | 'db' | 'deploy' | 'pinned-cli' | 'sql';
   source: string;
   observedAt: string;
   sampleTime?: string;
@@ -49,8 +49,8 @@ export function bounded(raw: string, limits: Limits, secrets: string[] = []) {
 export function queryString(query: Record<string, string>) {
   const entries = Object.entries(query);
   for (const [key, value] of entries) {
-    if (!/^[a-zA-Z][a-zA-Z0-9_.-]{0,63}$/.test(key) || typeof value !== 'string' ||
-        !value.length || value.length > 256 || /[\u0000-\u001f\u007f]/.test(value)) throw Error('INVALID_QUERY');
+    if (!/^[a-zA-Z$][a-zA-Z0-9_.\-\[\]$]{0,95}$/.test(key) || typeof value !== 'string' ||
+        !value.length || Buffer.byteLength(value) > 4096 || /[\u0000-\u001f\u007f]/.test(value)) throw Error('INVALID_QUERY');
   }
   return new URLSearchParams(entries.sort(([a], [b]) => a.localeCompare(b))).toString();
 }

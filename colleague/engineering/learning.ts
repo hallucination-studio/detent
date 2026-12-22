@@ -254,16 +254,8 @@ export function apply(ctx: Context) {
   });
   ctx.on('tools/result', (exec, result) => {
     if (!exec.agent || result.isError) return;
-    let source = exec.name;
-    if (source.startsWith('mcp__observe__observe_') && source !== 'mcp__observe__observe_capabilities') {
-      const raw = result.content.find(b => b.type === 'text')?.text;
-      if (!raw) return;
-      try {
-        const fact = JSON.parse(raw);
-        if (fact.status !== 'ok' || fact.truncated) return;
-        source = fact.connector + '/' + fact.source;
-      } catch { return; }
-    } else if (source !== 'bash' || (result.value as { exitCode?: number })?.exitCode !== 0 ||
+    const source = exec.name;
+    if (source !== 'bash' || (result.value as { exitCode?: number })?.exitCode !== 0 ||
         !evidenceCommands((exec.arguments as { command?: unknown })?.command).length) return;
     observed.set(exec.agent, { session: exec.agent.session.id, source, callId: exec.callId, at: new Date().toISOString() });
   });

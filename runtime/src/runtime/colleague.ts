@@ -56,7 +56,6 @@ export function assertZeroExternalSecrets(env: NodeJS.ProcessEnv = process.env):
 }
 
 const ALLOWED_RUNTIME_ENV = [
-  'PATH',
   'HOME',
   'TMPDIR',
   'LANG',
@@ -68,8 +67,8 @@ const ALLOWED_RUNTIME_ENV = [
   'DETENT_MODEL_SESSION_TOKEN',
   'DETENT_MODEL_PROVIDER',
   'DETENT_MODEL_NAME',
-  'DETENT_OBSERVE_URL',
-  'DETENT_OBSERVE_TOKEN',
+  'DETENT_GATEWAY_URL',
+  'DETENT_GATEWAY_TOKEN',
   'DETENT_CONTEXT_FILE',
   'DETENT_SKILLS_DIR',
   'DETENT_ROOM_SKILLS',
@@ -90,12 +89,10 @@ const LAB_ALLOWED_APPROVAL_TOOLS = new Set<string>([
   'create_goal', 'get_goal', 'update_goal', 'disarm_goal',
   'schedule_create', 'schedule_list', 'schedule_delete',
   'experience_record', 'experience_revise',
-  'prepare_workspace', 'register_watch', 'receipt_status',
-  'run_observe_code', 'record_delivery_evidence', 'delivery_status', 'register_watches', 'update_delivery_plan',
 ]);
 
 function isAllowedLabApprovalTool(toolName: string): boolean {
-  return LAB_ALLOWED_APPROVAL_TOOLS.has(toolName) || toolName.startsWith('mcp__observe__');
+  return LAB_ALLOWED_APPROVAL_TOOLS.has(toolName);
 }
 
 /**
@@ -180,11 +177,10 @@ export interface ColleagueRuntimeProfileOptions {
   bundledSkillDir?: string;
   /** Model proxy endpoint issued by Zone 1 (never direct external LLM API). */
   modelProxyUrl: string;
-  /** Lease-scoped Observe MCP endpoint issued by Zone 1. */
-  observeUrl?: string;
+  /** Session-bound gateway endpoint issued by Zone 1. */
+  gatewayUrl?: string;
   /** Clean empty directory for Zone 2 invocation processCwd (avoids loading untrusted <cwd>/.env). */
   processCwd?: string;
-  /** Whether a custom directory was created ephemerally and should be cleaned up on close. */
   modelProvider?: 'deepseek-official' | 'openai-compatible';
   modelName?: string;
 }
@@ -198,7 +194,7 @@ export interface ColleagueRuntimeProfileSpec {
   readonly startupWaitMs: number;
   readonly bundledSkillDir?: string;
   readonly modelProxyUrl: string;
-  readonly observeUrl?: string;
+  readonly gatewayUrl?: string;
   readonly modelProvider: 'deepseek-official' | 'openai-compatible';
   readonly modelName: string;
   readonly resolveRemoteRg: 'remote-path-only';
@@ -214,10 +210,11 @@ export function buildColleagueRuntimeProfile(options: ColleagueRuntimeProfileOpt
   if (modelUrl.search || modelUrl.hash || modelUrl.username || modelUrl.password) {
     throw new ExecutionError('INVALID_MODEL_PROXY_URL', 'modelProxyUrl must not contain query, hash, or userinfo');
   }
-  if (options.observeUrl !== undefined) {
-    const obs = new URL(options.observeUrl);
-    if (obs.search || obs.hash || obs.username || obs.password) {
-      throw new ExecutionError('INVALID_OBSERVE_URL', 'observeUrl must not contain query, hash, or userinfo');
+  if (options.gatewayUrl !== undefined) {
+    const gateway = new URL(options.gatewayUrl);
+    if (!['http:', 'https:'].includes(gateway.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(gateway.hostname) ||
+        gateway.search || gateway.hash || gateway.username || gateway.password) {
+      throw new ExecutionError('INVALID_GATEWAY_URL', 'gatewayUrl must be a loopback endpoint without query, hash, or userinfo');
     }
   }
   const logicalCwd = options.workspaceCwd ?? '/workspace/project';
@@ -234,7 +231,7 @@ export function buildColleagueRuntimeProfile(options: ColleagueRuntimeProfileOpt
     startupWaitMs: 5000,
     ...(options.bundledSkillDir ? { bundledSkillDir: options.bundledSkillDir } : {}),
     modelProxyUrl: modelUrl.href,
-    ...(options.observeUrl ? { observeUrl: options.observeUrl } : {}),
+    ...(options.gatewayUrl ? { gatewayUrl: options.gatewayUrl } : {}),
     modelProvider: options.modelProvider ?? 'deepseek-official',
     modelName: options.modelName ?? 'deepseek-flash',
     resolveRemoteRg: 'remote-path-only',

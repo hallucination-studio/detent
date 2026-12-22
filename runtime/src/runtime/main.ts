@@ -83,7 +83,7 @@ export function prepareRuntimeBootstrap(env: NodeJS.ProcessEnv = process.env): C
   const modelProvider = providerRaw === 'openai-compatible' ? 'openai-compatible' : 'deepseek-official';
   return buildColleagueRuntimeProfile({
     modelProxyUrl,
-    observeUrl: env.DETENT_OBSERVE_URL?.trim() || undefined,
+    gatewayUrl: env.DETENT_GATEWAY_URL?.trim() || undefined,
     workspaceCwd: env.DETENT_LOGICAL_CWD?.trim() || '/workspace/project',
     bundledSkillDir: env.DETENT_BUNDLED_SKILLS_DIR?.trim() || undefined,
     processCwd: env.DETENT_RUNTIME_PROCESS_CWD?.trim() || undefined,
@@ -166,6 +166,8 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
   if (!safeEnv.HOME) safeEnv.HOME = sessionHome;
   if (!safeEnv.TMPDIR) safeEnv.TMPDIR = ownedTmpRoot;
   if (options.lab) {
+    // The outer launcher already replaced the host PATH with the Lab image or staged Seatbelt bin directory.
+    if (env.PATH) safeEnv.PATH = env.PATH;
     // Only the offline container relay can supply these proxy variables.
     const proxy = env.HTTP_PROXY;
     if (env.DETENT_ARTIFACT_PROXY_SOCKET && proxy && /^http:\/\/127\.0\.0\.1:\d+$/.test(proxy)) {
@@ -175,7 +177,7 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
     }
   }
 
-  const secrets = [env.DETENT_MODEL_SESSION_TOKEN ?? '', env.DETENT_OBSERVE_TOKEN ?? ''].filter(Boolean);
+  const secrets = [env.DETENT_MODEL_SESSION_TOKEN ?? '', env.DETENT_GATEWAY_TOKEN ?? ''].filter(Boolean);
   const writerOwner = options.writerOwner ?? `detent-runtime-${randomUUID()}`;
   const bridge = new RuntimeBridge(writerOwner, options.leaseMs ?? 60_000);
   const sessionStore = new SessionStore(options.leaseBackend);
@@ -230,18 +232,19 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
           safeEnv.HOME = sessionHome;
           const instructions = safeEnv.DETENT_CONTEXT_FILE ?? join(ownedTmpRoot, 'context.json');
           if (!safeEnv.DETENT_CONTEXT_FILE) writeFileSync(instructions, '{}', { mode: 0o400 });
-          isolation = driver.prepareLaunch({
+          isolation = await driver.prepareLaunch({
             workspace: spec.logicalCwd, sessionHome, tmpDir, instructions, patches,
             readonlyPaths: [plugins, join(profile, 'package.json'), join(profile, 'cordis.patch.yml')],
             skillsDir: spec.bundledSkillDir ?? safeEnv.DETENT_SKILLS_DIR,
             artifactProxySocket: safeEnv.DETENT_ARTIFACT_PROXY_SOCKET,
-            allowedEndpoints: [spec.modelProxyUrl, spec.observeUrl].flatMap(raw => {
+            allowedEndpoints: [spec.modelProxyUrl, spec.gatewayUrl].flatMap(raw => {
               if (!raw) return [];
               const url = new URL(raw);
               return [{ host: url.hostname === '[::1]' ? '::1' : url.hostname,
                 port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) }];
             }),
           });
+          Object.assign(safeEnv, isolation.envOverrides);
           patches.push(...isolation.extraPatches);
         }
       }

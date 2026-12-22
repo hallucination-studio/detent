@@ -38,11 +38,33 @@ describe('Zone 2 detent-runtime isolation', () => {
     }
   });
 
+  it('retains the confined CLI and toolchain PATH only after the outer launcher has isolated the Lab', async () => {
+    const input = new PassThrough();
+    const env = {
+      PATH: '/lab/bin:/project/toolchain:/usr/bin:/bin',
+      DETENT_MODEL_PROXY_URL: 'http://127.0.0.1:4321', DETENT_MODEL_SESSION_TOKEN: 'model-cap',
+      DETENT_GATEWAY_URL: 'http://127.0.0.1:4322', DETENT_GATEWAY_TOKEN: 'gateway-cap',
+    };
+    expect(buildZone2RuntimeEnv(env).PATH).not.toContain('/lab/bin');
+    let launched: NodeJS.ProcessEnv | undefined;
+    const server = await startRuntimeServer({
+      env, input, output: new PassThrough(), lab: { workspace: '/workspace', maxTokens: 8192 },
+      createHarness: (_, launch) => {
+        launched = launch.env;
+        return { start: async () => undefined, close: async () => undefined,
+          resumeSession: async () => undefined, run: async () => { throw Error('UNEXPECTED_TURN'); } };
+      },
+    });
+    input.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'runtime/health', params: { start: true } }) + '\n');
+    await server.closed;
+    expect(launched).toMatchObject(env);
+  });
+
   it('builds an explicit allowlist profile separating clean processCwd from logical /workspace/project', () => {
     const profile = prepareRuntimeBootstrap({
       DETENT_MODEL_PROXY_URL: 'http://127.0.0.1:4321',
       DETENT_MODEL_SESSION_TOKEN: 'scoped-cap',
-      DETENT_OBSERVE_URL: 'http://127.0.0.1:4322',
+      DETENT_GATEWAY_URL: 'http://127.0.0.1:4322',
     });
     cleanups.push(() => {
       if (existsSync(profile.processCwd)) rmSync(profile.processCwd, { recursive: true, force: true });
@@ -93,7 +115,7 @@ describe('Zone 2 detent-runtime isolation', () => {
       env: {
         DETENT_MODEL_PROXY_URL: 'http://127.0.0.1:4321',
         DETENT_MODEL_SESSION_TOKEN: 'scoped-cap',
-        DETENT_OBSERVE_TOKEN: 'obs-cap',
+        DETENT_GATEWAY_TOKEN: 'gateway-cap',
       },
       input,
       output,
@@ -210,7 +232,7 @@ describe('Zone 2 detent-runtime isolation', () => {
 
     const handler = createSafeApprovalRequestHandler(() => true);
     expect(await handler('approval/request', { toolName: 'bash' })).toEqual({ outcome: 'allowed-once' });
-    expect(await handler('approval/request', { toolName: 'mcp__observe__observe_http' })).toEqual({ outcome: 'allowed-once' });
+    expect(await handler('approval/request', { toolName: 'mcp__unknown__http' })).toEqual({ outcome: 'rejected' });
     expect(await handler('approval/request', { toolName: 'dangerous_tool' })).toEqual({ outcome: 'rejected' });
     expect(await handler('other/method', { toolName: 'bash' })).toEqual({ outcome: 'rejected' });
     const denied = createSafeApprovalRequestHandler(() => false);

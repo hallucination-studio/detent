@@ -88,7 +88,7 @@ describe('LeaseTokenAuthority', () => {
       sessionId: 'sess-1',
       sessionKey: computeSessionKey(baseKey),
       principal: baseKey,
-      allowedOperations: ['model-proxy', 'observe'],
+      allowedOperations: ['model-proxy', 'gateway'],
       expiresAt: Date.now() + 60_000,
     });
     expect(auth.verifyCapabilityToken(cap, 'model-proxy').leaseId).toBe('lease-1');
@@ -106,7 +106,7 @@ describe('LeaseTokenAuthority', () => {
       sessionId: 'sess-1',
       sessionKey: computeSessionKey(baseKey),
       principal: baseKey,
-      allowedOperations: ['observe'],
+      allowedOperations: ['gateway'],
       expiresAt: Date.now() + 60_000,
     })).toThrowError(expect.objectContaining({ code: 'LEASE_REVOKED' }));
   });

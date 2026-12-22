@@ -6,12 +6,22 @@ import { request as httpsRequest } from 'node:https';
 import { BlockList, connect, isIP, type Socket } from 'node:net';
 import { isAbsolute } from 'node:path';
 import { Transform, type Duplex } from 'node:stream';
+import { diskCache } from './artifact-cache.ts';
 
-interface ProxyOptions {
+const DEFAULT_MAX_BYTES = 512 * 1024 * 1024;
+const DEFAULT_IDLE_TIMEOUT = 60_000;
+const LOCKED = 'TAINT_EGRESS_LOCKED';
+
+export interface ProxyOptions {
   socketPath: string;
   allowedOrigins: readonly string[];
   maxBytes?: number;
-  timeoutMs?: number;
+  idleTimeoutMs?: number;
+  cacheDir?: string;
+  maxCacheBytes?: number;
+  cachePrivate?: boolean;
+  internalOrigins?: readonly string[];
+  initiallyLocked?: boolean;
   allowConnect?: boolean;
   maxRedirects?: number;
   originHeaders?: Readonly<Record<string, Readonly<Record<string, string>>>>;
@@ -83,16 +93,22 @@ async function pinnedRequest(url: URL, method: string, headers: Readonly<Record<
 }
 
 export function createArtifactProxyHandler(options: Omit<ProxyOptions, 'socketPath'>) {
-  const { maxBytes = 64 << 20, timeoutMs = 30_000, maxRedirects = 3 } = options;
+  const { maxBytes = DEFAULT_MAX_BYTES, idleTimeoutMs = DEFAULT_IDLE_TIMEOUT, maxRedirects = 3,
+    maxCacheBytes = 4 * 1024 ** 3 } = options;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1 ||
       !Number.isSafeInteger(maxRedirects) || maxRedirects < 0 || maxRedirects > 5 ||
-      !Number.isSafeInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) throw Error('INVALID_PROXY_CONFIG');
+      !Number.isSafeInteger(maxCacheBytes) || maxCacheBytes < 0 ||
+      !Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1 || idleTimeoutMs > 2_147_483_647) throw Error('INVALID_PROXY_CONFIG');
   const origins = allowedOrigins(options.allowedOrigins);
+  const internal = allowedOrigins(options.internalOrigins ?? []);
+  const cache = options.cacheDir && maxCacheBytes ? diskCache(options.cacheDir, maxCacheBytes) : undefined;
+  let locked = options.initiallyLocked === true;
+  const external = new Set<() => void>();
   const auth = new Map<string, Readonly<Record<string, string>>>();
   for (const [origin, headers] of Object.entries(options.originHeaders ?? {})) {
     if (!origins.has(origin) || Object.keys(headers).some(key =>
       /^(?:host|connection|upgrade|content-length|transfer-encoding|proxy-.*)$/i.test(key))) throw Error('INVALID_PROXY_HEADERS');
-    auth.set(origin, { ...headers });
+    if (Object.keys(headers).length) auth.set(origin, { ...headers });
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse) {
@@ -100,30 +116,62 @@ export function createArtifactProxyHandler(options: Omit<ProxyOptions, 'socketPa
     if (method !== 'GET' && method !== 'HEAD') return res.writeHead(405, { allow: 'GET, HEAD' }).end();
     let url = URL.parse(req.url ?? '');
     const seen = new Set<string>();
+    let privateRedirect = false;
     const controller = new AbortController();
-    const timer = setTimeout(() => {
+    function stop(status: number, reason?: string) {
+      if (controller.signal.aborted) return;
       controller.abort();
-      if (!res.headersSent) res.writeHead(504).end();
+      if (!res.headersSent) res.writeHead(status).end(reason);
       else res.destroy();
-    }, timeoutMs).unref();
+    }
+    const block = () => stop(403, LOCKED);
+    const timer = setTimeout(() => stop(504), idleTimeoutMs).unref();
     res.once('close', () => controller.abort());
+    async function forward(chunk: Uint8Array) {
+      controller.signal.throwIfAborted();
+      if (!res.write(chunk)) await once(res, 'drain', { signal: controller.signal });
+      timer.refresh();
+    }
     try {
       for (;;) {
         if (!url || url.username || url.password || url.hash || !['http:', 'https:'].includes(url.protocol) ||
-            !origins.has(url.origin) || seen.has(url.href) || seen.size > maxRedirects) return res.writeHead(403).end();
+            seen.has(url.href) || seen.size > maxRedirects) return res.writeHead(403).end();
+        if (!origins.has(url.origin)) return res.writeHead(403).end(locked && !internal.has(url.origin) ? LOCKED : undefined);
         seen.add(url.href);
         // Construct each request afresh. Neither client credentials nor the previous hop's auth is inherited.
         const headers = auth.get(url.origin);
+        const entry = method === 'GET' && !privateRedirect && (!headers || options.cachePrivate)
+          ? cache?.(url, headers) : undefined;
+        const hit = await entry?.read();
+        if (hit) {
+          if (hit.size > maxBytes) {
+            hit.body.destroy();
+            return res.writeHead(413).end();
+          }
+          if (hit.type) res.setHeader('content-type', hit.type);
+          for await (const chunk of hit.body) await forward(chunk);
+          return res.end();
+        }
+        controller.signal.throwIfAborted();
+        if (!internal.has(url.origin)) {
+          if (locked) return block();
+          external.add(block);
+        }
         const upstream = options.fetch
           ? await options.fetch(url, { method, redirect: 'manual', credentials: 'omit', signal: controller.signal,
             ...(headers ? { headers } : {}) })
           : await pinnedRequest(url, method, headers, controller.signal, options.allowPrivateIps);
+        controller.signal.throwIfAborted();
+        timer.refresh();
         if (!upstream || upstream.redirected) return res.writeHead(403).end();
         if (upstream.status >= 300 && upstream.status < 400) {
           const location = upstream.headers.get('location');
           if (upstream.body instanceof IncomingMessage) upstream.body.destroy();
           else await upstream.body?.cancel();
           if (!location || ![301, 302, 303, 307, 308].includes(upstream.status)) return res.writeHead(403).end();
+          // A location returned to an authenticated request may itself be a signed download URL.
+          privateRedirect ||= !!headers;
+          external.delete(block);
           url = URL.parse(location, url);
           continue;
         }
@@ -135,21 +183,25 @@ export function createArtifactProxyHandler(options: Omit<ProxyOptions, 'socketPa
         const type = upstream.headers.get('content-type');
         if (type) res.setHeader('content-type', type);
         res.statusCode = upstream.status;
-        if (method === 'GET' && upstream.body) {
+        const writer = upstream.status === 200 ? await entry?.start(type).catch(() => undefined) : undefined;
+        try {
           let total = 0;
-          for await (const chunk of upstream.body) {
-            if ((total += chunk.byteLength) > maxBytes) {
-              if (upstream.body instanceof IncomingMessage) upstream.body.destroy();
-              if (res.headersSent) res.destroy();
-              else res.writeHead(413).end();
-              return;
+          if (method === 'GET' && upstream.body) {
+            for await (const chunk of upstream.body) {
+              timer.refresh();
+              if ((total += chunk.byteLength) > maxBytes) return stop(413);
+              await writer?.write(chunk);
+              await forward(chunk);
             }
-            if (!res.write(chunk)) await once(res, 'drain', { signal: controller.signal });
           }
-        }
-        return res.end();
+          controller.signal.throwIfAborted();
+          const length = upstream.headers.get('content-length');
+          if (!length || Number(length) === total) await writer?.commit().catch(writer.discard);
+          return res.end();
+        } finally { await writer?.discard(); }
       }
     } finally {
+      external.delete(block);
       clearTimeout(timer);
       controller.abort();
     }
@@ -157,11 +209,30 @@ export function createArtifactProxyHandler(options: Omit<ProxyOptions, 'socketPa
 
   const handler = (req: IncomingMessage, res: ServerResponse) =>
     handle(req, res).catch(() => {
+      if (res.writableEnded || res.destroyed) return;
       if (res.headersSent) res.destroy();
       else res.writeHead(502).end();
     });
   return Object.assign(handler, {
-    connect: (req: IncomingMessage, client: Duplex, head: Buffer) => tunnel(req, client, head, origins, options),
+    isTaintLocked: () => locked,
+    lockToInternalOrCache() {
+      locked = true;
+      for (const block of external) block();
+    },
+    connect(req: IncomingMessage, client: Duplex, head: Buffer) {
+      const url = tunnelOrigin(req.url ?? '');
+      const outside = !url || !internal.has(url.origin);
+      if (outside && locked) {
+        client.on('error', () => client.destroy());
+        return client.end('HTTP/1.1 403 ' + LOCKED + '\r\nConnection: close\r\n\r\n' + LOCKED);
+      }
+      if (outside) {
+        const block = () => client.destroy();
+        external.add(block);
+        client.once('close', () => external.delete(block));
+      }
+      tunnel(url, client, head, origins, options);
+    },
   });
 }
 
@@ -173,10 +244,10 @@ function tunnelOrigin(authority: string) {
   return url;
 }
 
-function tunnel(req: IncomingMessage, client: Duplex, head: Buffer, origins: Set<string>, options: Omit<ProxyOptions, 'socketPath'>) {
-  const { timeoutMs = 30_000, maxBytes = 64 << 20, allowConnect = [...origins].some(o => o.startsWith('https:')) } = options;
+function tunnel(url: URL | undefined, client: Duplex, head: Buffer, origins: Set<string>, options: Omit<ProxyOptions, 'socketPath'>) {
+  const { idleTimeoutMs = DEFAULT_IDLE_TIMEOUT, maxBytes = DEFAULT_MAX_BYTES, allowConnect = [...origins].some(o => o.startsWith('https:')) } = options;
   let peer: Socket | undefined, established = false, finished = false;
-  const timer = setTimeout(() => stop('504 Gateway Timeout'), timeoutMs).unref();
+  const timer = setTimeout(() => stop('504 Gateway Timeout'), idleTimeoutMs).unref();
   function stop(status?: string) {
     if (finished) return;
     finished = true;
@@ -189,12 +260,11 @@ function tunnel(req: IncomingMessage, client: Duplex, head: Buffer, origins: Set
   client.once('error', () => stop());
   client.once('close', () => stop());
   if (!allowConnect) return stop('405 Method Not Allowed');
-  const url = tunnelOrigin(req.url ?? '');
   if (!url || !origins.has(url.origin)) return stop('403 Forbidden');
   if (head.length > maxBytes) return stop('413 Payload Too Large');
   client.pause();
   void resolveAddress(url, options.allowPrivateIps).then(address => {
-    if (finished) return;
+    if (finished || client.destroyed) return;
     if (!address) return stop('403 Forbidden');
     const socket = peer = connect({ host: address, port: Number(url.port || 443) });
     socket.once('error', () => stop('502 Bad Gateway'));
@@ -202,12 +272,12 @@ function tunnel(req: IncomingMessage, client: Duplex, head: Buffer, origins: Set
     socket.once('connect', () => {
       if (finished) return;
       established = true;
-      clearTimeout(timer);
-      socket.setTimeout(timeoutMs, () => stop());
+      timer.refresh();
       client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
       let remaining = maxBytes;
       const meter = () => new Transform({
         transform(chunk: Buffer, _encoding, next) {
+          timer.refresh();
           remaining -= chunk.byteLength;
           if (remaining < 0) { stop(); next(); }
           else next(null, chunk);
@@ -225,7 +295,7 @@ export async function startArtifactProxy(options: ProxyOptions) {
   const { socketPath } = options;
   if (!isAbsolute(socketPath) || socketPath.includes('\0')) throw Error('INVALID_PROXY_CONFIG');
   const handler = createArtifactProxyHandler(options);
-  const server = createServer({ requestTimeout: options.timeoutMs ?? 30_000 }, handler);
+  const server = createServer({ requestTimeout: 0, headersTimeout: DEFAULT_IDLE_TIMEOUT }, handler);
   const tunnels = new Set<Duplex>();
   server.on('connect', (req, client, head) => {
     tunnels.add(client);
@@ -236,11 +306,13 @@ export async function startArtifactProxy(options: ProxyOptions) {
   await once(server, 'listening');
   try { chmodSync(socketPath, 0o600); }
   catch (error) { server.close(); throw error; }
-  return { socketPath, async close() {
-    const closed = once(server, 'close');
-    server.close();
-    server.closeAllConnections();
-    for (const client of tunnels) client.destroy();
-    await closed;
-  } };
+  return { socketPath, isTaintLocked: handler.isTaintLocked, lockToInternalOrCache: handler.lockToInternalOrCache,
+    async close() {
+      const closed = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      for (const client of tunnels) client.destroy();
+      await closed;
+    },
+  };
 }

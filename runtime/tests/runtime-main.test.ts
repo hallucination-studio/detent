@@ -44,8 +44,8 @@ describe('runtime/src/runtime/main.ts real subprocess stdio JSON-RPC', () => {
     const child = spawnRuntime({
       DETENT_MODEL_PROXY_URL: 'http://127.0.0.1:4321',
       DETENT_MODEL_SESSION_TOKEN: 'scoped-cap',
-      DETENT_OBSERVE_URL: 'http://127.0.0.1:4322',
-      DETENT_OBSERVE_TOKEN: 'obs-cap',
+      DETENT_GATEWAY_URL: 'http://127.0.0.1:4322',
+      DETENT_GATEWAY_TOKEN: 'gateway-cap',
     });
     const responses: Array<{ id: number; result?: Record<string, unknown>; error?: { code: number; data?: { code?: string } } }> = [];
     let buffer = '';

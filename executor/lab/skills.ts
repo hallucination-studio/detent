@@ -5,11 +5,10 @@ import { z } from 'zod';
 import { redactOutbound } from '../../gitlab/src/redact.ts';
 
 const builtin = new URL('../../colleague/skills/', import.meta.url);
-const MAX_SKILL_FILE_BYTES = 512 * 1024;
-const MAX_SKILL_NESTED_FILES = 64;
-const name = z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/).max(48);
-const header = z.strictObject({
-  name, description: z.string().trim().min(1).max(200), project: z.string().regex(/^[\w.-]{1,80}$/).optional(),
+const MAX_SKILL_FILE_BYTES = 10 * 1024 * 1024;
+const name = z.string().regex(/^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/).max(64);
+const header = z.object({
+  name, description: z.string().trim().min(1).max(1024),
 });
 
 export interface ApprovedHubSkill {
@@ -28,20 +27,19 @@ export interface SkillRegistryLike {
   }): void;
 }
 
-/** Validate a relative path inside a hub skill directory (blocks traversal, symlinks, hidden/git segments). */
+/** Validate a relative path inside a hub skill directory (blocks traversal and Git internals). */
 export function isSafeSkillRelPath(relPath: string): boolean {
-  if (!relPath || relPath.length > 256 || !relPath.isWellFormed() || relPath.startsWith('/')) return false;
+  if (!relPath || !relPath.isWellFormed() || relPath.startsWith('/')) return false;
   if (/[\\\u0000-\u001f\u007f]/.test(relPath)) return false;
   const parts = relPath.split('/');
-  if (parts.length > 8) return false;
-  if (relPath === 'SKILL.md') return false;
+  if (relPath.toLowerCase() === 'skill.md' || parts.at(-1)?.toLowerCase() === 'cordis.patch.yml') return false;
   return parts.every(part =>
     part.length > 0 && part !== '.' && part !== '..' &&
     part.toLowerCase() !== '.git' && part !== '.DS_Store',
   );
 }
 
-function validateApprovedHubSkill(skill: ApprovedHubSkill): { name: string; description: string } | undefined {
+export function validateApprovedHubSkill(skill: ApprovedHubSkill): { name: string; description: string } | undefined {
   if (!name.safeParse(skill.name).success || existsSync(new URL(skill.name, builtin))) return undefined;
   if (Buffer.byteLength(skill.markdown, 'utf8') > MAX_SKILL_FILE_BYTES) return undefined;
   const match = /^---\r?\n([^]*?)\r?\n---(?:\r?\n|$)/.exec(skill.markdown);
@@ -52,7 +50,6 @@ function validateApprovedHubSkill(skill: ApprovedHubSkill): { name: string; desc
   if (!parsed.success || parsed.data.name !== skill.name) return undefined;
   const scriptEntries = Object.entries(skill.scripts ?? {});
   const fileEntries = Object.entries(skill.files ?? {});
-  if (scriptEntries.length + fileEntries.length > MAX_SKILL_NESTED_FILES) return undefined;
   for (const [rel, body] of scriptEntries) {
     if (!isSafeSkillRelPath('scripts/' + rel) || typeof body !== 'string' ||
         Buffer.byteLength(body, 'utf8') > MAX_SKILL_FILE_BYTES) return undefined;
@@ -111,6 +108,7 @@ export function stageHubSkills(dest: string, skills: readonly ApprovedHubSkill[]
         const skill = provider.read(entry.name);
         if (!skill) continue;
         const dir = join(dest, skill.name);
+        if (existsSync(dir)) continue;
         mkdirSync(dir, { mode: 0o700 });
         writeFileSync(join(dir, 'SKILL.md'), skill.markdown, { mode: 0o400, flag: 'wx' });
         const written = new Set<string>();

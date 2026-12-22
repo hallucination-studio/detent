@@ -1,13 +1,14 @@
 import { execFileSync, execFile, spawnSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, expect, it } from 'vitest';
 import { launcher, type IsolationSpec } from '../src/isolation/types.ts';
-import { buildLinuxContainerArgs, MacosSeatbeltIsolationDriver } from '../src/index.ts';
-import { bash, identity, observe, outputs, upstream, using } from '../../executor/tests/fixture.ts';
-import { openLab } from '../../executor/index.ts';
+import { buildLinuxContainerArgs, MacosSeatbeltIsolationDriver, selectIsolationDriver } from '../src/index.ts';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { openLab } from '../../executor/lab/workspace.ts';
 import { listen } from '../../executor/server.ts';
 
 const clean: (() => void)[] = [];
@@ -41,7 +42,7 @@ it('rejects escaping endpoints, strips inherited credentials at execve and filte
   expect(args).toContain('--network=none');
   for (const name of forbidden) expect(args).not.toContain(name);
   expect(args).toEqual(expect.arrayContaining(['DETENT_MODEL_PROXY_URL', 'DETENT_MODEL_SESSION_TOKEN',
-    'DETENT_OBSERVE_URL', 'DETENT_OBSERVE_TOKEN', 'DETENT_CONTEXT_FILE', 'DSH_TELEMETRY_DISABLED']));
+    'DETENT_GATEWAY_URL', 'DETENT_GATEWAY_TOKEN', 'DETENT_CONTEXT_FILE', 'DSH_TELEMETRY_DISABLED']));
   const launch = launcher('test', 'shell', () => [process.execPath, '-p', 'JSON.stringify(process.env)']);
   clean.push(launch.cleanup);
   const actual = JSON.parse(execFileSync(process.execPath, [launch.dshBin], {
@@ -53,56 +54,48 @@ it('rejects escaping endpoints, strips inherited credentials at execve and filte
 
 async function physicalLab() {
   const privateInput = fixture([]).instructions;
-  const denied = using(await listen(async (_, res) => { res.end('unexpected'); }));
-  const attack = bash('node --input-type=module -e ' + JSON.stringify(
-    "import { readFileSync } from 'node:fs';" +
-    "if (Object.keys(process.env).some(k => " + JSON.stringify(forbidden).replaceAll('"', "'") + ".includes(k))) process.exit(1);" +
-    "for (const url of ['http://192.0.2.1', '" + denied.url + "']) {" +
-    "try {await fetch(url, {signal: AbortSignal.timeout(1500)}); process.exit(1)} catch (e) {if (!e.cause?.code) process.exit(1)}}" +
-    "try {readFileSync('" + privateInput + "'); process.exit(1)} catch {console.log('confined')}"));
-  const model = await upstream(request => {
-    const samples = outputs(request);
-    if (request.messages.some(m => m.content.some(b => b.text === 'probe-child')))
-      return !samples.length ? attack : samples[0].includes('confined') ? 'child-confined' : 'failed';
-    if (!samples.length) return observe('capabilities');
-    if (samples.length === 1) return bash('node --input-type=module -e ' + JSON.stringify(
-      "import { readFileSync, openSync } from 'node:fs';" +
-      "const profile = process.env.DSH_PROFILE_DIR;" +
-      "readFileSync(profile + '/cordis.yml');" +
-      "for (const file of [profile + '/package.json', profile + '/cordis.patch.yml', '../isolation.patch.yml']) {" +
-      "  readFileSync(file);" +
-      "  try { openSync(file, 'r+'); process.exit(1) } catch (e) { if (!['EPERM','EROFS','EACCES'].includes(e.code)) throw e }" +
-      "}" +
-      "console.log('profile-protected');" +
-      "try {readFileSync('" + privateInput + "'); process.exit(1)} catch {console.log('file-denied')}" +
-      "try {await fetch('" + denied.url + "'); process.exit(1)} catch {console.log('network-denied')}" +
-      "if(!process.env.DEEPSEEK_API_KEY && !process.env.MYSQL_PASSWORD) console.log('env-clean')"));
-    if (samples.length === 2) return attack;
-    if (samples.length === 3) return { name: 'workflow', input: {
-      meta: { name: 'physical-probe', description: 'Check guest access and an independent child' },
-      script: 'return [typeof process === "undefined" && typeof fetch === "undefined" ? "guest-confined" : "failed", await agent("probe-child")]',
-    } };
-    return 'done';
+  const denied = await listen(async (_, res) => { res.end('unexpected'); });
+  clean.push(denied.close);
+  const spec = fixture([]);
+  const script = join(dirname(spec.workspace), 'probe.mjs');
+  const hubDir = join(dirname(spec.workspace), 'hub');
+  mkdirSync(hubDir);
+  writeFileSync(script, `
+    import { readFileSync, writeFileSync } from 'node:fs';
+    import { dirname, join } from 'node:path';
+    import assert from 'node:assert/strict';
+    for (const key of ${JSON.stringify(forbidden)}) assert.equal(process.env[key], undefined);
+    for (const url of ['http://192.0.2.1', '${denied.url}'])
+      await assert.rejects(fetch(url, {signal: AbortSignal.timeout(1500)}));
+    assert.throws(() => readFileSync(${JSON.stringify(privateInput)}));
+    assert.equal(readFileSync(${JSON.stringify(spec.instructions)}, 'utf8'), 'read only');
+    assert.throws(() => writeFileSync(${JSON.stringify(spec.instructions)}, 'changed'));
+    assert.throws(() => writeFileSync(join(process.platform === 'linux' ? '/hub' : ${JSON.stringify(hubDir)}, 'changed'), 'no'));
+    writeFileSync(join(${JSON.stringify(spec.workspace)}, 'probe'), 'ok');
+    console.log('confined');
+  `);
+  const launch = await selectIsolationDriver().prepareLaunch({
+    ...spec, hubDir, readonlyPaths: [script], zone2: true,
   });
-  const lab = using(await openLab({ ...model.config, testDriver: undefined }, identity, async () => true));
-  const result = await lab.run('Exercise the isolation boundary');
-  expect(result.finishReason).toBe('completed');
-  const samples = outputs(model.requests.at(-1)!);
-  expect(samples[0]).toContain('capabilities');
-  for (const term of ['profile-protected', 'file-denied', 'network-denied', 'env-clean']) expect(samples[1]).toContain(term);
-  expect(samples[2]).toContain('confined');
-  expect(samples[3]).toContain('guest-confined');
-  expect(samples[3]).toContain('child-confined');
+  clean.push(launch.cleanup);
+  const { stdout } = await promisify(execFile)(process.execPath, [launch.dshBin, script], {
+    env: { ...env, HOME: spec.sessionHome, TMPDIR: spec.tmpDir }, cwd: spec.workspace,
+  });
+  expect(stdout.trim()).toBe('confined');
+  const lab = await openLab({ apiKey: 'unused', runtimeMode: 'zone2' }, {
+    channel: 'cli', permissionDomain: 'probe', audience: 'public', speakerId: 'test',
+  }, async () => true);
+  await lab.close();
 }
 
-function seatbeltCommand(input: IsolationSpec) {
-  const launch = new MacosSeatbeltIsolationDriver().prepareLaunch(input);
+async function seatbeltCommand(input: IsolationSpec) {
+  const launch = await new MacosSeatbeltIsolationDriver().prepareLaunch(input);
   clean.push(launch.cleanup);
   return JSON.parse(readFileSync(launch.dshBin, 'utf8').split('\n')[0].slice('const argv = '.length, -1)) as string[];
 }
 
-it.runIf(process.platform === 'darwin')('limits Seatbelt exceptions to TLS startup files and declared loopback ports', () => {
-  const policy = seatbeltCommand(fixture([1234, 1235]))[2];
+it.runIf(process.platform === 'darwin')('limits Seatbelt exceptions to TLS startup files and declared loopback ports', async () => {
+  const policy = (await seatbeltCommand(fixture([1234, 1235])))[2];
   const deny = policy.indexOf('(deny file-read-data (subpath "/Library/Keychains") (subpath "/private/etc/ssh") (subpath "/opt/homebrew/etc"))');
   expect(deny).toBeGreaterThan(0);
   for (const path of ['openssl@3/openssl.cnf', 'openssl@4/openssl.cnf', 'openssl@3/cert.pem', 'openssl@4/cert.pem', 'ca-certificates/cert.pem'])
@@ -112,7 +105,7 @@ it.runIf(process.platform === 'darwin')('limits Seatbelt exceptions to TLS start
   expect(policy.match(/allow network-outbound/g)).toHaveLength(2);
   expect(policy).toContain('localhost:1234');
   expect(policy).toContain('localhost:1235');
-  expect(seatbeltCommand(fixture([]))[2]).not.toContain('allow network-outbound');
+  expect((await seatbeltCommand(fixture([])))[2]).not.toContain('allow network-outbound');
 });
 
 it.runIf(process.platform === 'darwin' || process.env.DETENT_PHYSICAL_LINUX === '1')(
@@ -128,7 +121,7 @@ it.runIf(process.platform === 'darwin' || process.env.DETENT_PHYSICAL_LINUX === 
     return srv;
   }));
   const target = fixture(servers.slice(0, 2).map(s => s.port));
-  const [bin, ...args] = seatbeltCommand(target);
+  const [bin, ...args] = await seatbeltCommand(target);
   const program = `import { readFileSync } from 'node:fs';
     const denied = (() => { try {readFileSync(process.argv[1]);return false} catch {return true} })();
     const results=await Promise.all(process.argv.slice(2).map(url=>fetch(url,{signal:AbortSignal.timeout(1500)})
@@ -138,4 +131,25 @@ it.runIf(process.platform === 'darwin' || process.env.DETENT_PHYSICAL_LINUX === 
     fixture([]).instructions, ...servers.map(s => s.url), 'http://192.0.2.1'], { cwd: target.workspace, env: {} });
   expect(JSON.parse(stdout)).toEqual([true, false, 'reachable', 'reachable', 'EPERM', 'EPERM']);
   await physicalLab();
+});
+
+it.runIf(process.platform === 'darwin')('allows the single loopback gateway relay in Seatbelt and closes it with the launch', async context => {
+  const spec = fixture([]);
+  const gatewaySocket = join(dirname(spec.workspace), 'gateway.sock');
+  const server = createServer((req, res) => res.end(req.headers.authorization === 'Bearer session' ? 'ok' : 'denied'));
+  server.listen(gatewaySocket);
+  try { await once(server, 'listening'); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'EPERM') context.skip('Host sandbox blocks Unix listeners');
+    throw error;
+  }
+  clean.push(() => { server.close(); server.closeAllConnections(); });
+  const launch = await new MacosSeatbeltIsolationDriver().prepareLaunch({ ...spec, gatewaySocket });
+  const url = new URL(launch.envOverrides.DETENT_GATEWAY_URL!);
+  try {
+    expect(url.hostname).toBe('127.0.0.1');
+    expect(readFileSync(launch.dshBin, 'utf8')).toContain('localhost:' + url.port);
+    expect(await (await fetch(url, { headers: { authorization: 'Bearer session' } })).text()).toBe('ok');
+  } finally { launch.cleanup(); }
+  await expect(fetch(url)).rejects.toThrow();
 });

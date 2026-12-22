@@ -22,7 +22,7 @@ import { parseMinApproverAccessLevel } from './delivery.ts';
 async function main() {
   const env = process.env;
   assertSupportedDriver(env);
-  const config = configuration(env.DETENT_GIT_REPO);
+  const config = configuration();
   const { settings, ...connection } = gitlabSettings();
   const { permissionDomain } = settings;
   const gateway = remoteGateway();

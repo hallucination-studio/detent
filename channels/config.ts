@@ -57,9 +57,8 @@ export function gitlabSettings() {
   };
 }
 
-export function configuration(repo?: string): LabConfig {
+export function configuration(): LabConfig {
   const env = process.env;
-  const level = classification.parse(env.DETENT_SOURCE_LEVEL ?? 'confidential');
   const provider = env.DETENT_MODEL_PROVIDER;
   return {
     apiKey: setting('DEEPSEEK_API_KEY'), baseUrl: env.DEEPSEEK_BASE_URL,
@@ -68,11 +67,6 @@ export function configuration(repo?: string): LabConfig {
     skillsDir: env.DETENT_SKILLS_DIR,
     memoryDir: env.DETENT_MEMORY_DIR?.trim() || join(dataRoot(env), 'memory'),
     sharedExperienceDir: env.DETENT_SHARED_EXPERIENCE_DIR?.trim() || undefined,
-    gitRemoteBaseUrl: env.DETENT_GIT_REMOTE_BASE_URL?.trim() || env.GITLAB_BASE_URL?.trim() || undefined,
-    sources: {
-      git: repo ? { repo, level, ref: env.DETENT_GIT_REF || undefined,
-        ...(env.DETENT_GIT_REMOTE && { remoteUrl: env.DETENT_GIT_REMOTE, readToken: env.GITLAB_READ_TOKEN }) } : undefined,
-    },
   };
 }
 

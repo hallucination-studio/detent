@@ -15,7 +15,7 @@ async function main() {
   } });
   const gateway = remoteGateway();
   const control = gateway && createRoleMysqlClient('control');
-  const config = configuration(values.repo ?? process.env.DETENT_GIT_REPO);
+  const config = configuration();
   const hub = await openChannelHub(gateway);
   const trusted = control && { cardKey: setting('BOT_TURN_KEY'), relay: new RelayStore(control),
     reconcileQueue: new ReconcileQueue(control), secrets: [config.apiKey, setting('DETENT_EXECUTOR_TOKEN'), setting('BOT_TURN_KEY')] };

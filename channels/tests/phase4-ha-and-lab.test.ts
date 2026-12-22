@@ -56,7 +56,7 @@ it('shares the inbox bound across kicks, serializes a thread and waits for claim
 it('restricts artifact methods, origins, headers, redirects, bytes and time', async () => {
   await expect(startArtifactProxy({ socketPath: 'relative', allowedOrigins: [] })).rejects.toThrow('INVALID_PROXY_CONFIG');
   const send = vi.fn<typeof fetch>(async (_url, init) => new Response(init?.method === 'HEAD' ? null : 'ok'));
-  const handle = createArtifactProxyHandler({ allowedOrigins: ['http://mirror.test'], maxBytes: 3, timeoutMs: 200, fetch: send });
+  const handle = createArtifactProxyHandler({ allowedOrigins: ['http://mirror.test'], maxBytes: 3, idleTimeoutMs: 200, fetch: send });
   async function proxyRequest(method: string, url = 'http://mirror.test/a') {
     const req = { method, url, headers: { cookie: 'private', authorization: 'secret' } } as IncomingMessage;
     const res = Object.assign(new PassThrough(), {

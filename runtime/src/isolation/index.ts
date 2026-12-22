@@ -2,7 +2,7 @@ import { LinuxContainerIsolationDriver } from './linux-container.js';
 import { MacosSeatbeltIsolationDriver } from './macos-seatbelt.js';
 import type { IsolationDriver } from './types.js';
 
-export type { IsolationDriver, IsolationLaunch, IsolationSpec } from './types.js';
+export type { IsolationDriver, IsolationLaunch } from './types.js';
 export * from './linux-container.js';
 export { MacosSeatbeltIsolationDriver };
 

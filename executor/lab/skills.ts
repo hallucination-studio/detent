@@ -19,7 +19,7 @@ export interface ApprovedHubSkill {
   readonly files?: Readonly<Record<string, string>>;
 }
 
-export interface SkillRegistryLike {
+interface SkillRegistryLike {
   registerProvider(provider: {
     name: string;
     list: () => readonly { name: string; description: string }[];
@@ -65,7 +65,7 @@ export function validateApprovedHubSkill(skill: ApprovedHubSkill): { name: strin
  * Exposes activated `hub/skills/` via `ctx.skills.registerProvider()`.
  * Skills remain strictly orthogonal to permissions: reading a skill never grants execution authority.
  */
-export function registerHubSkillProvider(registry: SkillRegistryLike, skills: readonly ApprovedHubSkill[]): void {
+function registerHubSkillProvider(registry: SkillRegistryLike, skills: readonly ApprovedHubSkill[]): void {
   const byName = new Map<string, ApprovedHubSkill>();
   const descriptions = new Map<string, string>();
   for (const skill of skills) {

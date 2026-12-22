@@ -47,7 +47,7 @@ export async function startIm() {
   const cardKey = gateway ? setting('BOT_TURN_KEY') : '';
   if (gateway && (!approvalSecret || approvalSecret.length < 32 || approvalSecret === signingSecret ||
       !allowedApprovers.length && !accessCheckUrl)) throw Error('IM_APPROVAL_NOT_CONFIGURED');
-  const config = configuration(env.DETENT_GIT_REPO);
+  const config = configuration();
   const webhookSources = loadWebhookSources(env);
   const secrets = [config.apiKey, signingSecret, approvalSecret ?? '', cardKey, env.DETENT_EXECUTOR_TOKEN ?? '',
     ...[...webhookSources.values()].map(spec => spec.secret)];

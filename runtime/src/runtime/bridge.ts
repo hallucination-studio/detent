@@ -20,7 +20,7 @@ export interface WaitSpec {
  * Credential-free checkpoint for cross-restart handoffs.
  * Never holds tokens, passwords, connections, or cached permission snapshots.
  */
-export interface TaskCheckpoint {
+interface TaskCheckpoint {
   readonly taskId: string;
   readonly sessionId: string;
   readonly authorityRevision: number;
@@ -239,7 +239,7 @@ export class RuntimeBridge {
 /**
  * Runtime guard asserting a `TaskCheckpoint` contains zero credential material.
  */
-export function assertCleanCheckpoint(checkpoint: TaskCheckpoint): TaskCheckpoint {
+function assertCleanCheckpoint(checkpoint: TaskCheckpoint): TaskCheckpoint {
   const serialized = JSON.stringify(checkpoint);
   if (/(?:token|password|secret|api_?key|authorization|private.?key|-----BEGIN)/i.test(serialized)) {
     throw Error('CHECKPOINT_CONTAINS_CREDENTIAL');

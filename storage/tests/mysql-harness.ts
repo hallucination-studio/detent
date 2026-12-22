@@ -48,7 +48,7 @@ async function reset({ admin, tables }: Database) {
         await admin.query("DELETE FROM ledger_heads WHERE resource_scope <> X''");
         await admin.query(`UPDATE ledger_heads SET fencing_epoch=0,receipt_seq=0,exception_seq=0,checkpoint_seq=0,
           receipt_chain_digest=NULL,exception_chain_digest=NULL,checkpoint_digest=NULL,
-          checkpoint_receipt_seq=0,checkpoint_exception_seq=0,policy_epoch=0,policy_digest=NULL WHERE resource_scope=X''`);
+          checkpoint_receipt_seq=0,checkpoint_exception_seq=0 WHERE resource_scope=X''`);
       } else await admin.query('DELETE FROM `' + table + '`');
     }
     // Pooled schemas are inspected after migration. Tests that change tables must use isolated databases.

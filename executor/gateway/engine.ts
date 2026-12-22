@@ -19,7 +19,6 @@ import { assertSafeJsonValue, canonical, code, digest, getJsonPointer, type Seal
 import { grantFor, targetDigest } from './authority.ts';
 import { classifyRequest, isHubRepo, isRead, type ClassificationResult, type HubRepoIds } from './classifier.ts';
 import { executeGitAction, gitEvidence, verifyMergeRule } from './git.ts';
-export { executeGitAction };
 
 type Maybe<T> = T | Promise<T>;
 type Ledger = Pick<EffectClearinghouse, 'assertAvailable' | 'issueGrant' | 'getGrant' | 'getAttempt' |

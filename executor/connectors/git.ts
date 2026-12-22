@@ -16,15 +16,13 @@ export function git(cwd: string, args: string[], timeout = 15000, maxBuffer = 10
         GIT_CONFIG_VALUE_0: authHeader ?? 'Authorization: Basic ' + Buffer.from('oauth2:' + token).toString('base64') }) } });
 }
 
-export { EMPTY_REPO_REVISION };
-
 export function resolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number) {
   const sha = resolveRef(repo, ref, timeout);
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) throw Error('INVALID_REVISION');
   return sha;
 }
 
-export function tryResolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number): string | undefined {
+function tryResolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number): string | undefined {
   try { return resolveRepoRevision(repo, ref, timeout); }
   catch (error) {
     git(repo, ['rev-parse', '--git-dir'], timeout);
@@ -155,7 +153,7 @@ export function materializeReadOnlySnapshot(sourceRepo: string, targetWorkspace:
   return sha;
 }
 
-export function inspectGit(repo: string, op: 'status' | 'tree' | 'file' | 'log' | 'diff', path: string, limits: Limits, ref = 'HEAD') {
+function inspectGit(repo: string, op: 'status' | 'tree' | 'file' | 'log' | 'diff', path: string, limits: Limits, ref = 'HEAD') {
   try {
     const sha = resolveRef(repo, ref, limits.timeoutMs);
     if (op === 'file' && (!path || path.startsWith('/') || path.split('/').includes('..'))) throw Error('INVALID_PATH');
@@ -171,7 +169,7 @@ export function inspectGit(repo: string, op: 'status' | 'tree' | 'file' | 'log' 
   } catch { return observation('git', op, 'unavailable', '无法在限额内取得版本或内容'); }
 }
 
-export const commit = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const commit = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 export function isValidRepoPath(path: string): boolean {
   return !!path && path.isWellFormed() && !/[\\\u0000-\u001f\u007f]/.test(path) &&
     path.split('/').every(part => !!part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git');
@@ -179,7 +177,7 @@ export function isValidRepoPath(path: string): boolean {
 export const refName = z.string().regex(/^[a-zA-Z0-9._/-]{1,120}$/).refine(value =>
   value !== 'HEAD' && !value.startsWith('-') && !value.includes('..') && !value.endsWith('.') &&
   value.split('/').every(part => !!part && !part.startsWith('.') && !part.endsWith('.lock')));
-export const branch = z.strictObject({
+const branch = z.strictObject({
   base: refName,
   paths: z.array(z.union([z.enum(['*', '**']), z.string().regex(/^[\w.-]+(?:\/[\w.-]+)*(?:\/|\/\*\*)?$/)
     .refine(rule => isValidRepoPath(rule.replace(/\/(?:\*\*)?$/, '')))])).nonempty(),

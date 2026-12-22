@@ -6,7 +6,7 @@ import { URL } from 'node:url';
 
 const token = process.env.DETENT_GATEWAY_TOKEN;
 const base = URL.parse(process.env.DETENT_GATEWAY_URL ?? '');
-const usage = 'detent services | status D-XXXXXXXX | read-mark | (http|git|ssh|sql|cli) SERVICE ...';
+const usage = 'detent services | status D-XXXXXXXX | read-mark | watch (list | add JSON|@file | cancel ID) | (http|git|ssh|sql|cli) SERVICE ...';
 const text = value => value.startsWith('@') ? readFileSync(value.slice(1), 'utf8') : value;
 const json = value => JSON.parse(text(value));
 
@@ -22,6 +22,22 @@ function parse([carrier, ...args]) {
   if (carrier === 'status') {
     requireArg(args.length === 1 && /^D-[0-9A-F]{8}$/.test(args[0]));
     return { path: '/v1/receipt/' + args[0] };
+  }
+  if (carrier === 'watch') {
+    const sub = args.shift();
+    if (sub === 'list') { requireArg(!args.length); return { method: 'GET', path: '/v1/watches' }; }
+    if (sub === 'cancel') {
+      const watchId = args.shift();
+      requireArg(!args.length && watchId && /^[\w.-]{1,128}$/.test(watchId));
+      return { method: 'DELETE', path: '/v1/watches/' + watchId };
+    }
+    if (sub === 'add') {
+      requireArg(args.length === 1);
+      const parsed = json(args[0]);
+      const watches = Array.isArray(parsed) ? parsed : [parsed];
+      return { method: 'POST', path: '/v1/watches', body: { watches } };
+    }
+    throw Error('UNKNOWN_COMMAND');
   }
   const serviceId = args.shift();
   requireArg(serviceId && /^[\w.-]+$/.test(serviceId));
@@ -114,11 +130,11 @@ function parse([carrier, ...args]) {
   return { path: '/v1/dispatch', body: { request, meta } };
 }
 
-async function send({ path, body }) {
+async function send({ method, path, body }) {
   const request = base.protocol === 'https:' ? https : http;
   const response = await new Promise((resolve, reject) => {
     const req = request(new URL(path, base), {
-      method: body ? 'POST' : 'GET', agent: false,
+      method: method ?? (body ? 'POST' : 'GET'), agent: false,
       headers: { authorization: 'Bearer ' + token, ...(body && { 'content-type': 'application/json' }) },
     }, resolve);
     req.on('error', reject);
@@ -176,7 +192,7 @@ async function main() {
       print({ outcome, tier, status: 'gated', proposalId: proposal?.id ?? result.proposalId ?? receipt?.proposalId,
         autoApproved, receipt });
     } else {
-      if (call.body && !['executed', 'denied'].includes(result?.outcome)) throw Error('INVALID_RESPONSE');
+      if (call.path === '/v1/dispatch' && !['executed', 'denied'].includes(result?.outcome)) throw Error('INVALID_RESPONSE');
       print(result);
     }
     return result?.outcome === 'denied' ? 3 : 0;

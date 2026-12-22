@@ -21,7 +21,7 @@ export interface ExchangeResult {
 const PAGINATION_CURSOR_KEY = /^(?:(?:next|prev(?:ious)?|continuation|page|resume)[_-]?(?:page[_-]?)?(?:token|cursor)|(?:next[_-]?continuation|cursor)[_-]?token)$/i;
 const SAFE_CONTENT_TYPE = /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*(?:\s*;\s*[a-zA-Z0-9._-]+=[a-zA-Z0-9._-]+)*$/;
 
-export async function readTail(response: Response, maxBytes: number, secrets: readonly string[]) {
+async function readTail(response: Response, maxBytes: number, secrets: readonly string[]) {
   const size = maxBytes + Math.max(65536, ...secrets.map(s => Buffer.byteLength(s)));
   const ring = Buffer.allocUnsafe(size);
   let totalSize = 0, cursor = 0;

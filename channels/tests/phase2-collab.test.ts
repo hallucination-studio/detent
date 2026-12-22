@@ -45,11 +45,12 @@ it('serializes a handoff, invalidates stale callbacks and reopens the original c
   expect(events).toEqual(['open 11', 'run 11', 'close 11', 'open 22', 'run 22', 'run 22']);
   for (const call of ensureCase.mock.calls) expect(call[0]).toMatchObject(caseIdentity(alice, { sharedThread: true }));
   for (const [config] of open.mock.calls) expect(config).toMatchObject({ sessionId: record.sessionId, sharedThread: true });
-  const [[a, pa, checkA], [, pb, checkB]] = open.mock.calls;
+  const [[a, pa, checkA], [b, pb, checkB]] = open.mock.calls;
   expect([pa.speakerId, pb.speakerId]).toEqual(['11', '22']);
   expect(await checkA()).toBe(false);
   expect(await checkB()).toBe(true);
-  await expect(a.watchTools!.listWatches!()).rejects.toThrow('ACCESS_DENIED');
+  expect(a.sessionId).toBe(record.sessionId);
+  expect(b.sessionId).toBe(record.sessionId);
   expect(roomPartition(alice)).not.toBe(roomPartition(bob));
   expect(caseIdentity(alice)).not.toEqual(caseIdentity(bob));
 });

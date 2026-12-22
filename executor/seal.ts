@@ -293,7 +293,7 @@ export class Seals {
 
 // A single trusted host owns this directory. Reap only a verifiably dead local owner.
 // The second exclusive file prevents two waiters from unlinking a successor's lock.
-export async function exclusive(path: string, seals: Seals, run: () => Promise<void>) {
+async function exclusive(path: string, seals: Seals, run: () => Promise<void>) {
   const owner = hostname() + '\n' + process.pid;
   const create = (file: string) => {
     try {

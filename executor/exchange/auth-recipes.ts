@@ -20,7 +20,7 @@ function canonicalQueryString(rawQuery: string): string {
 
 const oauthTokenCache = new Map<string, { accessToken: string; expiresAtMs: number }>();
 
-export function clearOAuth2TokenCache() {
+function clearOAuth2TokenCache() {
   oauthTokenCache.clear();
 }
 

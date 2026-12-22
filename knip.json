@@ -6,6 +6,5 @@
     "colleague/engineering/*.ts"
   ],
   "project": ["{clearinghouse,effects,runtime,gitlab,storage,scripts,colleague,executor,channels}/**/*.ts"],
-  "ignoreDependencies": ["@deepseek-ai/dsh-base", "@deepseek-ai/dsh-mcp-manager", "@deepseek-ai/dsh-sdk-app", "@deepseek-ai/dsh-tool-registry-ptc", "@deepseek-ai/dsh-tool-session-query", "unbash"],
-  "ignoreBinaries": ["openssl"]
+  "ignoreDependencies": ["@deepseek-ai/dsh", "@deepseek-ai/dsh-base", "@deepseek-ai/dsh-mcp-manager", "@deepseek-ai/dsh-sdk-app", "@deepseek-ai/dsh-tool-session-query", "unbash"]
 }

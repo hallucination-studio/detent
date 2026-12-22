@@ -1,6 +1,5 @@
 import { z } from 'zod';
 import { isPermittedServiceOrigin, redactOutbound, redactSecretsOnly } from '../../gitlab/src/index.ts';
-export { classification, visible, ancestorScopes, type Classification } from '../contracts.ts';
 export { isPermittedServiceOrigin, redactOutbound, redactSecretsOnly };
 
 export interface ObservationEnvelope {
@@ -19,7 +18,7 @@ export interface ObservationEnvelope {
   data?: unknown;
 }
 
-export const bounds = z.object({
+const bounds = z.object({
   timeoutMs: z.int().positive().max(300000).default(30000),
   maxBytes: z.int().positive().max(262144).default(32768),
   maxRows: z.int().positive().max(1000).default(100),

@@ -1,10 +1,14 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { barrierResult, type CaseRecord, type CaseWatch, type RelayStore } from '../executor/relay/store.ts';
 import type { SessionWriterLeaseStore } from '../executor/relay/control-plane.ts';
 import type { RunResult } from '@deepseek-ai/dsh-sdk-client';
-import type { LabConfig, LabHistorySync, openLab } from '../executor/lab/workspace.ts';
-import { visible, watchSpecSchema, type GatewayService, type HubSnapshot, type Partition,
+import type { ArtifactProxy, LabConfig, LabHistorySync, openLab } from '../executor/lab/workspace.ts';
+import { startGatewaySocketServer } from '../executor/gateway/socket-server.ts';
+import { maxClassification, visible, watchSpecSchema, type GatewayService, type HubSnapshot, type Partition,
   type WatchSpec, type ActionProposal, type ExecutionReceipt, type GatewayDispatchResult } from '../executor/contracts.ts';
 import { computeSessionKey, computeThreadSessionKey, outcomeFromRunResult, RuntimeBridge, SessionStore,
   type ActiveSessionLease } from '../runtime/src/index.ts';
@@ -81,6 +85,7 @@ interface Room {
   check: Check;
   timer: NodeJS.Timeout;
   references: Map<string, Extract<GatewayDispatchResult, { outcome: 'gated' }>>;
+  closeSocket?: () => Promise<void>;
 }
 
 const MAX_TRACKED_PROPOSALS = 16;
@@ -192,7 +197,6 @@ export class Colleague {
       try {
         signal?.throwIfAborted();
         let room = this.rooms.get(key);
-        const git = this.config.sources?.git;
         const revision = this.runtimeOpts.currentHub?.()?.revision;
         if (room && (room.owner.speakerId !== p.speakerId || room.revision !== revision ||
             sharedThread && lease && room.epoch + 1 !== writerEpoch || Date.now() >= room.lab.expiresAt)) {
@@ -213,6 +217,8 @@ export class Colleague {
           signal?.throwIfAborted();
           this.opening++;
           let lab: Lab;
+          let closeSocket: (() => Promise<void>) | undefined;
+          let artifactProxy: ArtifactProxy | undefined;
           const references: Room['references'] = new Map();
           try {
             if (idle) await this.drop(idle);
@@ -226,12 +232,17 @@ export class Colleague {
             };
             const { onDispatchReceipt } = this.runtimeOpts;
             const gateway = this.gateway;
-            const scoped: Pick<GatewayService, 'dispatch' | 'listServices' | 'sessionReadMark'> | undefined = gateway && {
+            const serviceSummaries = gateway ? await gateway.listServices(p) : undefined;
+            const scoped: GatewayService | undefined = gateway && {
+              hubInfo: () => gateway.hubInfo(),
               async listServices() { await checkActive(); return gateway.listServices(p); },
               async sessionReadMark() { await checkActive(); return gateway.sessionReadMark(sessionId); },
               async dispatch(_owner, _session, request, meta) {
                 const active = await checkActive();
                 const result = await gateway.dispatch(p, sessionId, request, meta);
+                if (result.outcome === 'executed' && maxClassification(result.taintLevel, 'internal') !== 'internal') {
+                  artifactProxy?.lockToInternalOrCache();
+                }
                 if (result.outcome === 'gated') {
                   if (partition(result.proposal.owner) !== partition(p)) throw Error('OWNER_CHANGED');
                   // A stopped Lab turn must not lose a receipt already returned by the gateway.
@@ -241,6 +252,17 @@ export class Colleague {
                 }
                 return result;
               },
+              proposal: id => gateway.proposal(id),
+              bind: (...args) => gateway.bind(...args),
+              thread: id => gateway.thread(id),
+              bound: id => gateway.bound(id),
+              voted: id => gateway.voted(id),
+              votes: id => gateway.votes(id),
+              authorizeVote: (...args) => gateway.authorizeVote(...args),
+              authorizeByPolicy: (...args) => gateway.authorizeByPolicy(...args),
+              commit: (...args) => gateway.commit(...args),
+              receipt: id => gateway.receipt(id),
+              reconcile: id => gateway.reconcile(id),
             };
             const { canAccessRepo } = this.runtimeOpts;
             const projectCfg = this.runtimeOpts.resolveProjectConfig?.(p.projectId);
@@ -248,11 +270,94 @@ export class Colleague {
             const sharedExperienceDir = this.runtimeOpts.sharedExperienceDir ?? this.config.sharedExperienceDir;
             const sharedExperienceAllowedScopes = this.runtimeOpts.sharedExperienceAllowedScopes ?? this.config.sharedExperienceAllowedScopes;
             const historySync = this.runtimeOpts.historySync ?? this.config.historySync;
-            const config: LabConfig & { gateway?: typeof scoped; hub?: HubSnapshot } = {
+            const checkLiveWatch = this.checkLiveWatch;
+            const watchHandler = relay && record ? {
+              async register(inputs: WatchSpec[]) {
+                const active = await checkActive();
+                const limit = projectCfg?.maxWatchTimeoutSeconds ?? 3600;
+                if (!inputs.length || inputs.length > 1 && inputs.some(w => !w.barrier ||
+                    w.barrier.groupId !== inputs[0].barrier?.groupId || w.barrier.mode !== inputs[0].barrier.mode))
+                  throw Error('INVALID_WATCH_GROUP');
+                const watches = inputs.map((input): CaseWatch => {
+                  const { timeoutSeconds = 3600, ...args } = watchSpecSchema.parse(input);
+                  const seconds = Math.min(timeoutSeconds, limit);
+                  return { ...args, projectId: args.projectId ?? p.projectId,
+                    metadata: { priorSha: args.metadata?.priorSha, owner: p, speakerId: p.speakerId,
+                      sessionId, sourceNoteId: active.sourceNoteId },
+                    watchId: randomUUID(), createdAt: new Date().toISOString(),
+                    timeoutAt: new Date(Date.now() + seconds * 1000).toISOString() };
+                });
+                const samples = await Promise.all(watches.map(w => checkLiveWatch?.(w)));
+                await checkActive();
+                const barrier = watches[0].barrier;
+                const terminal = samples.flatMap((live, i) => live?.terminal ? [barrierResult(watches[i], live.summary)] : []);
+                const pending = watches.filter((_, i) => !samples[i]?.terminal);
+                if (!pending.length || (barrier?.mode === 'any' && terminal.length)) {
+                  return watchResult('ok', '目标已处于终态，无需挂起等待', {
+                    data: watches.length === 1 ? samples[0]?.data ?? { summary: samples[0]?.summary }
+                      : { barrier, barrierResults: terminal, watchIds: [] },
+                  });
+                }
+                if (barrier && terminal.length) pending[0] = { ...pending[0],
+                  metadata: { ...pending[0].metadata, barrierResults: terminal } };
+                const data = watches.length === 1 ? { watchId: await relay.registerWatch(record.caseId, pending[0]) }
+                  : { watchIds: await relay.registerWatches(record.caseId, pending), barrier, barrierResults: terminal };
+                active.yieldedOnWatch = true;
+                return watchResult('ok', '已登记等待，请结束本轮。目标完成或超时后会唤醒原会话。', { data });
+              },
+              async list() {
+                await checkActive();
+                const current = await relay.getCase(record.caseId);
+                const data = (current?.watches ?? []).filter(w => !sharedThread || w.metadata?.speakerId === p.speakerId).map(({ watchId, kind, serviceId, repo, projectId,
+                  targetId, targetSha, createdAt, timeoutAt, barrier }) => ({
+                  watchId, kind, serviceId, repo, projectId, targetId, targetSha, createdAt, timeoutAt, barrier,
+                }));
+                return watchResult('ok', `当前会话有 ${data.length} 个活动等待项。`, { data });
+              },
+              async cancel(watchId: string) {
+                await checkActive();
+                if (sharedThread) {
+                  const watch = (await relay.getCase(record.caseId))?.watches.find(w => w.watchId === watchId);
+                  if (watch?.metadata?.speakerId !== p.speakerId) throw Error('ACCESS_DENIED');
+                }
+                const canceled = await relay.cancelWatch(record.caseId, watchId);
+                return watchResult(canceled ? 'ok' : 'unavailable',
+                  canceled ? '已取消等待项。' : '未找到该活动等待项（可能已完成、已取消或不属于当前会话）。',
+                  { data: { watchId, canceled } });
+              },
+            } : undefined;
+            let gatewaySocket = this.config.gatewaySocket;
+            let gatewayToken = this.config.gatewayToken;
+            if (scoped && !gatewaySocket) {
+              const socketDir = mkdtempSync(join(tmpdir(), 'detent-gw-'));
+              const socketPath = join(socketDir, 'gw.sock');
+              const socketServer = await startGatewaySocketServer({
+                socketPath,
+                gateway: scoped,
+                signingKey: randomBytes(32).toString('hex'),
+                watch: watchHandler,
+              });
+              gatewaySocket = socketServer.socketPath;
+              gatewayToken = socketServer.issueSessionToken(p, sessionId);
+              closeSocket = async () => {
+                socketServer.revokeSessionToken(gatewayToken!);
+                await socketServer.close();
+                rmSync(socketDir, { recursive: true, force: true });
+              };
+            }
+            const hubSnapshot: HubSnapshot | undefined = this.runtimeOpts.currentHub?.() ?? this.config.hubSnapshot;
+            const config: LabConfig = {
               ...this.config,
               sharedThread,
-              sessionId, gateway: scoped, hub: this.runtimeOpts.currentHub?.(),
-              ...(git && revision && { sources: { ...this.config.sources, git: { ...git, ref: revision, remoteUrl: undefined } } }),
+              sessionId,
+              ...(hubSnapshot && { hubSnapshot }),
+              ...(gatewaySocket && { gatewaySocket }),
+              ...(gatewayToken && { gatewayToken }),
+              ...(serviceSummaries && { serviceSummaries }),
+              onArtifactProxyCreated: proxy => {
+                artifactProxy = proxy;
+                this.config.onArtifactProxyCreated?.(proxy);
+              },
               ...(labImage ? { labImage } : {}),
               ...(projectCfg?.labResources && { labResources: projectCfg.labResources }),
               ...(sharedExperienceDir ? { sharedExperienceDir } : {}),
@@ -270,65 +375,6 @@ export class Colleague {
               } }),
               ...(this.runtimeOpts.resolveRepoRemote ? { resolveRepoRemote: this.runtimeOpts.resolveRepoRemote } : {}),
             };
-            if (relay && record) {
-              const register = async (inputs: WatchSpec[]) => {
-                const active = await checkActive();
-                const limit = this.runtimeOpts.resolveProjectConfig?.(p.projectId)?.maxWatchTimeoutSeconds ?? 3600;
-                if (!inputs.length || inputs.length > 1 && inputs.some(w => !w.barrier ||
-                    w.barrier.groupId !== inputs[0].barrier?.groupId || w.barrier.mode !== inputs[0].barrier.mode))
-                  throw Error('INVALID_WATCH_GROUP');
-                const watches = inputs.map((input): CaseWatch => {
-                  const { timeoutSeconds = 3600, ...args } = watchSpecSchema.parse(input);
-                  const seconds = Math.min(timeoutSeconds, limit);
-                  return { ...args, projectId: args.projectId ?? p.projectId,
-                    metadata: { priorSha: args.metadata?.priorSha, owner: p, speakerId: p.speakerId,
-                      sessionId, sourceNoteId: active.sourceNoteId },
-                    watchId: randomUUID(), createdAt: new Date().toISOString(),
-                    timeoutAt: new Date(Date.now() + seconds * 1000).toISOString() };
-                });
-                const samples = await Promise.all(watches.map(w => this.checkLiveWatch?.(w)));
-                await checkActive();
-                const barrier = watches[0].barrier;
-                const terminal = samples.flatMap((live, i) => live?.terminal ? [barrierResult(watches[i], live.summary)] : []);
-                const pending = watches.filter((_, i) => !samples[i]?.terminal);
-                if (!pending.length || (barrier?.mode === 'any' && terminal.length)) {
-                  return watchResult('ok', '目标已处于终态，无需挂起等待', {
-                    data: watches.length === 1 ? samples[0]?.data ?? { summary: samples[0]?.summary }
-                      : { barrier, barrierResults: terminal, watchIds: [] },
-                  });
-                }
-                if (barrier && terminal.length) pending[0] = { ...pending[0],
-                  metadata: { ...pending[0].metadata, barrierResults: terminal } };
-                const data = watches.length === 1 ? { watchId: await relay.registerWatch(record.caseId, pending[0]) }
-                  : { watchIds: await relay.registerWatches(record.caseId, pending), barrier, barrierResults: terminal };
-                active.yieldedOnWatch = true;
-                return watchResult('ok', '已登记等待，请结束本轮。目标完成或超时后会唤醒原会话。', { data });
-              };
-              config.watchTools = {
-                registerWatch: (args: WatchSpec) => register([args]),
-                registerWatches: register,
-                listWatches: async () => {
-                  await checkActive();
-                  const current = await relay.getCase(record.caseId);
-                  const data = (current?.watches ?? []).filter(w => !sharedThread || w.metadata?.speakerId === p.speakerId).map(({ watchId, kind, serviceId, repo, projectId,
-                    targetId, targetSha, createdAt, timeoutAt, barrier }) => ({
-                    watchId, kind, serviceId, repo, projectId, targetId, targetSha, createdAt, timeoutAt, barrier,
-                  }));
-                  return watchResult('ok', `当前会话有 ${data.length} 个活动等待项。`, { data });
-                },
-                cancelWatch: async ({ watchId }: { watchId: string }) => {
-                  await checkActive();
-                  if (sharedThread) {
-                    const watch = (await relay.getCase(record.caseId))?.watches.find(w => w.watchId === watchId);
-                    if (watch?.metadata?.speakerId !== p.speakerId) throw Error('ACCESS_DENIED');
-                  }
-                  const canceled = await relay.cancelWatch(record.caseId, watchId);
-                  return watchResult(canceled ? 'ok' : 'unavailable',
-                    canceled ? '已取消等待项。' : '未找到该活动等待项（可能已完成、已取消或不属于当前会话）。',
-                    { data: { watchId, canceled } });
-                },
-              };
-            }
             signal?.throwIfAborted();
             let opening = true;
             const { openLab } = await import('../executor/lab/workspace.ts');
@@ -339,10 +385,13 @@ export class Colleague {
                 await active.check() && this.rooms.get(key) === active;
             });
             opening = false;
+          } catch (error) {
+            await closeSocket?.().catch(() => console.error('GATEWAY_SOCKET_CLOSE_FAILED'));
+            throw error;
           } finally { this.opening--; }
           const timer = setTimeout(() => void this.drop(key).catch(() => console.error('LAB_CLOSE_FAILED')),
             lab.expiresAt - Date.now()).unref();
-          room = { owner: p, epoch: writerEpoch, revision, lab, check: verify, timer, references };
+          room = { owner: p, epoch: writerEpoch, revision, lab, check: verify, timer, references, closeSocket };
           this.rooms.set(key, room);
         }
         room.epoch = writerEpoch;
@@ -392,7 +441,7 @@ export class Colleague {
     if (!room) return;
     this.rooms.delete(key);
     clearTimeout(room.timer);
-    await room.lab.close();
+    await Promise.allSettled([room.lab.close(), room.closeSocket?.()]);
   }
 
   async close() {

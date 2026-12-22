@@ -2,7 +2,7 @@ import { z } from 'zod';
 
 export const EMPTY_REPO_REVISION = '0'.repeat(40);
 export const DEFAULT_WORK_BRANCH_PREFIXES = ['detent/'] as const;
-export const DEFAULT_PROTECTED_BRANCHES = ['main', 'master', 'release/*', 'prod', 'production'] as const;
+const DEFAULT_PROTECTED_BRANCHES = ['main', 'master', 'release/*', 'prod', 'production'] as const;
 export const MAX_SELF_REPAIR_ATTEMPTS = 3;
 export const PROPOSAL_ID_RE = /^D-[0-9A-F]{8}$/;
 export const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
@@ -56,7 +56,7 @@ export const partitionSchema = z.strictObject({
 });
 export type Partition = z.infer<typeof partitionSchema>;
 
-export const authRecipeSchema = z.discriminatedUnion('kind', [
+const authRecipeSchema = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('none') }),
   z.strictObject({ kind: z.literal('bearer'), tokenEnv: envName }),
   z.strictObject({ kind: z.literal('header'), headerName, valueEnv: envName }),
@@ -117,7 +117,7 @@ export const authRecipeSchema = z.discriminatedUnion('kind', [
 ]);
 export type AuthRecipe = z.infer<typeof authRecipeSchema>;
 
-export const httpServiceSpec = z.strictObject({
+const httpServiceSpec = z.strictObject({
   kind: z.literal('http'),
   id: idString,
   origin: z.string().min(1),
@@ -136,7 +136,7 @@ export const httpServiceSpec = z.strictObject({
   secrets: z.record(idString, envName).optional(),
 });
 
-export const gitServiceSpec = z.strictObject({
+const gitServiceSpec = z.strictObject({
   kind: z.literal('git'),
   id: idString,
   provider: z.enum(['gitlab', 'github', 'generic']).default('gitlab'),
@@ -155,7 +155,7 @@ export const gitServiceSpec = z.strictObject({
   allowedInsecureHosts: z.array(z.string().min(1).max(255)).nonempty().optional(),
 });
 
-export const sshAuthSchema = z.discriminatedUnion('kind', [
+const sshAuthSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('static-key'),
     privateKeyEnv: envName,
@@ -176,7 +176,7 @@ export const sshAuthSchema = z.discriminatedUnion('kind', [
   }),
 ]);
 
-export const sshServiceSpec = z.strictObject({
+const sshServiceSpec = z.strictObject({
   kind: z.literal('ssh'),
   id: idString,
   host: z.string().min(1).max(255),
@@ -195,7 +195,7 @@ export const sshServiceSpec = z.strictObject({
   ]),
 });
 
-export const sqlServiceSpec = z.strictObject({
+const sqlServiceSpec = z.strictObject({
   kind: z.literal('sql'),
   id: idString,
   dialect: z.string().regex(/^[a-z][a-z0-9_-]{1,31}$/).default('mysql'),
@@ -214,7 +214,7 @@ export const sqlServiceSpec = z.strictObject({
   maxBytes: z.int().positive().max(2 * 1024 * 1024).default(262144),
 });
 
-export const cliServiceSpec = z.strictObject({
+const cliServiceSpec = z.strictObject({
   kind: z.literal('cli'),
   id: idString,
   binary: z.string().regex(/^\/[^\x00-\x1f\x7f\s]+$/),
@@ -231,7 +231,7 @@ export const cliServiceSpec = z.strictObject({
   maxOutputBytes: z.int().positive().max(2 * 1024 * 1024).default(2 * 1024 * 1024),
 });
 
-export const serviceSpecSchema = z.discriminatedUnion('kind', [
+const serviceSpecSchema = z.discriminatedUnion('kind', [
   httpServiceSpec, gitServiceSpec, sshServiceSpec, sqlServiceSpec, cliServiceSpec,
 ]);
 export type ServiceSpec = z.infer<typeof serviceSpecSchema>;
@@ -240,7 +240,7 @@ export const keyringConfigSchema = z.strictObject({
   version: z.literal(1).default(1),
   services: z.array(serviceSpecSchema),
 });
-export type KeyringConfig = z.infer<typeof keyringConfigSchema>;
+type KeyringConfig = z.infer<typeof keyringConfigSchema>;
 
 export interface ServiceSummary {
   readonly id: string;
@@ -255,9 +255,9 @@ export interface ServiceSummary {
 }
 
 export type RatchetTier = 'AUTO' | 'GATED' | 'DENY';
-export type GatewayCarrier = ServiceSpec['kind'];
+type GatewayCarrier = ServiceSpec['kind'];
 
-export const precheckSpecSchema = z.strictObject({
+const precheckSpecSchema = z.strictObject({
   carrier: z.enum(['http', 'git']),
   serviceId: idString,
   path: z.string().startsWith('/'),
@@ -268,7 +268,7 @@ export const precheckSpecSchema = z.strictObject({
 });
 export type PrecheckSpec = z.infer<typeof precheckSpecSchema>;
 
-export const reconcileSpecSchema = z.strictObject({
+const reconcileSpecSchema = z.strictObject({
   carrier: z.enum(['http', 'git']),
   serviceId: idString,
   path: z.string().startsWith('/'),
@@ -281,7 +281,7 @@ export const reconcileSpecSchema = z.strictObject({
 });
 export type ReconcileSpec = z.infer<typeof reconcileSpecSchema>;
 
-export const gatewayHttpRequestSchema = z.strictObject({
+const gatewayHttpRequestSchema = z.strictObject({
   carrier: z.literal('http'),
   serviceId: idString,
   method: z.enum(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']),
@@ -301,14 +301,14 @@ export const gatewayHttpRequestSchema = z.strictObject({
   responseMode: z.enum(['auto', 'json', 'text', 'tail']).default('auto'),
 });
 
-export const gitFileChangeSchema = z.strictObject({
+const gitFileChangeSchema = z.strictObject({
   path: z.string().min(1).max(512),
   content: z.string().max(2 * 1024 * 1024).nullable(),
   encoding: z.enum(['utf8', 'base64']).default('utf8'),
   mode: z.enum(['100644', '100755']).optional(),
 });
 
-export const gatewayGitRequestSchema = z.discriminatedUnion('action', [
+const gatewayGitRequestSchema = z.discriminatedUnion('action', [
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('api_get'), repo: z.union([z.int().positive(), z.string().min(1)]).optional(), path: z.string().startsWith('/'), query: z.record(z.string(), z.string()).optional() }),
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('create_branch'), repo: z.union([z.int().positive(), z.string().min(1)]), branch: refString, ref: refString }),
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('push_files'), repo: z.union([z.int().positive(), z.string().min(1)]), branch: refString, baseSha: z.string().regex(COMMIT_SHA_RE), commitMessage: z.string().min(1).max(4000), changes: z.array(gitFileChangeSchema).min(1).max(512), force: z.boolean().default(false) }),
@@ -324,7 +324,7 @@ export const gatewayGitRequestSchema = z.discriminatedUnion('action', [
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('delete_branch'), repo: z.union([z.int().positive(), z.string().min(1)]), branch: refString }),
 ]);
 
-export const gatewaySshRequestSchema = z.strictObject({
+const gatewaySshRequestSchema = z.strictObject({
   carrier: z.literal('ssh'),
   serviceId: idString,
   targetHost: z.string().min(1).max(255).optional(),
@@ -336,14 +336,14 @@ export const gatewaySshRequestSchema = z.strictObject({
   mintParams: z.record(z.string(), z.unknown()).optional(),
 });
 
-export const gatewaySqlRequestSchema = z.strictObject({
+const gatewaySqlRequestSchema = z.strictObject({
   carrier: z.literal('sql'),
   serviceId: idString,
   sql: z.string().min(1).max(65536),
   params: z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
 });
 
-export const gatewayCliRequestSchema = z.strictObject({
+const gatewayCliRequestSchema = z.strictObject({
   carrier: z.literal('cli'),
   serviceId: idString,
   args: z.array(z.string().max(4096)).max(64),
@@ -403,7 +403,7 @@ export interface ActionProposal {
   readonly createdAt: string;
 }
 
-export type ExecutionStatus = 'waiting' | 'stale' | 'failed' | 'unknown' | 'partial' | 'confirmed';
+type ExecutionStatus = 'waiting' | 'stale' | 'failed' | 'unknown' | 'partial' | 'confirmed';
 
 export interface ExecutionReceipt {
   readonly proposalId: string;
@@ -472,7 +472,7 @@ export interface ApprovalVote {
   readonly approvalNoteRef?: string;
 }
 
-export interface ApprovalChallenge {
+interface ApprovalChallenge {
   readonly proposal: ActionProposal;
   readonly thread: ApprovalThread;
   readonly source: string;
@@ -482,7 +482,7 @@ export interface ApprovalChallenge {
   readonly audienceId?: string;
 }
 
-export interface VerifiedApproval {
+interface VerifiedApproval {
   readonly challengeDigest: string;
   readonly approverId: string;
   readonly approved: boolean;
@@ -506,7 +506,7 @@ export type VoteOutcome = { approvedCount: number; requiredCount: number } & (
   | { ready: true; grantId: string }
 );
 
-export const hubWakeupSchema = z.discriminatedUnion('kind', [
+const hubWakeupSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('gitlab_push'),
     id: idString,
@@ -547,7 +547,7 @@ export const hubWakeupSchema = z.discriminatedUnion('kind', [
 ]);
 export type HubWakeupSpec = z.infer<typeof hubWakeupSchema>;
 
-export const hubAutoApproveSchema = z.discriminatedUnion('kind', [
+const hubAutoApproveSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('gitlab_mr_merge'),
     id: idString,
@@ -571,7 +571,7 @@ export const hubAutoApproveSchema = z.discriminatedUnion('kind', [
 ]);
 export type HubAutoApproveRule = z.infer<typeof hubAutoApproveSchema>;
 
-export const hubProjectSchema = z.strictObject({
+const hubProjectSchema = z.strictObject({
   owners: z.array(ownerId).nonempty(),
   minApprovers: z.int().min(1).max(10).default(1),
   audience: classification.default('internal'),
@@ -588,7 +588,7 @@ export const hubProjectSchema = z.strictObject({
   }).optional(),
   maxWatchTimeoutSeconds: z.int().min(60).max(86400).optional(),
 });
-export type HubProjectGovernance = z.infer<typeof hubProjectSchema>;
+type HubProjectGovernance = z.infer<typeof hubProjectSchema>;
 
 export const hubGovernanceSchema = z.strictObject({
   version: z.literal(1).default(1),
@@ -608,7 +608,7 @@ export interface HubSnapshot {
   readonly fileCount: number;
 }
 
-export interface HubInfo {
+interface HubInfo {
   readonly revision: string;
   readonly isBootstrap: boolean;
   readonly projectIds: readonly string[];

@@ -1,9 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { CronExpressionParser } from 'cron-parser';
-import type { HubProjectSpec, HubScheduleSpec } from '../executor/hub.ts';
+import type { HubGovernance, HubWakeupSpec } from '../executor/contracts.ts';
 import type { ScheduleFireStore } from '../executor/relay/control-plane.ts';
 import type { RelayStore } from '../executor/relay/store.ts';
 import { digest } from '../executor/seal.ts';
+
+type HubScheduleSpec = Extract<HubWakeupSpec, { kind: 'schedule' }>;
 
 interface DueScheduleFire {
   readonly projectId: string;
@@ -13,7 +15,7 @@ interface DueScheduleFire {
 }
 
 export interface SchedulerOptions {
-  currentProjects: () => readonly HubProjectSpec[];
+  currentGovernance: () => HubGovernance;
   fireStore?: ScheduleFireStore;
   relay?: RelayStore;
   permissionDomain: string;
@@ -50,14 +52,14 @@ export function findDueSlots(
 
 /**
  * Multi-replica cron scheduler powered by `cron-parser`.
- * Reads `hub` project `schedules`, claims each slot atomically via `ScheduleFireStore`
+ * Reads enabled schedule wakeups, claims each slot atomically via `ScheduleFireStore`
  * (or idempotent `RelayStore.enqueueWakeup` dedupKey), and dispatches wakeups without double-firing.
  */
 export function startScheduler(options: SchedulerOptions) {
   const owner = options.ownerId ?? 'scheduler-' + randomUUID();
   const tickMs = options.tickMs ?? 30_000;
   const nowFn = options.now ?? (() => new Date());
-  const channel = options.channel ?? '';
+  const channel = options.channel ?? 'schedule';
   const cursorScope = { permissionDomain: options.permissionDomain, channel };
   const cursorKey = `scheduler:${digest([options.permissionDomain, channel])}`;
   let lastCheck: Date | undefined;
@@ -66,7 +68,7 @@ export function startScheduler(options: SchedulerOptions) {
 
   async function resolveWindowStart(windowEnd: Date): Promise<Date> {
     if (lastCheck) return lastCheck;
-    if (options.fireStore && typeof options.fireStore.getCursor === 'function') {
+    if (options.fireStore) {
       const persisted = await options.fireStore.getCursor(cursorKey, cursorScope).catch(err => {
         console.warn('SCHEDULER_CURSOR_READ_FAILED', err instanceof Error ? err.message : 'UNKNOWN');
         return undefined;
@@ -83,95 +85,89 @@ export function startScheduler(options: SchedulerOptions) {
     const windowStart = await resolveWindowStart(windowEnd);
     let fired = 0;
     let hadFailure = false;
-    for (const project of options.currentProjects()) {
-      for (const schedule of project.schedules ?? []) {
-        if (!schedule.enabled) continue;
-        let slots: string[];
-        try {
-          slots = findDueSlots(schedule, windowStart, windowEnd);
-        } catch (err) {
-          console.warn('SCHEDULE_PARSE_FAILED', project.id, schedule.id, err instanceof Error ? err.message : 'UNKNOWN');
-          continue;
+    const governance = options.currentGovernance();
+    for (const schedule of governance.wakeups.filter(w => w.kind === 'schedule' && w.enabled)) {
+      if (schedule.kind !== 'schedule') continue;
+      const projectId = schedule.project ?? 'hub';
+      let slots: string[];
+      try {
+        slots = findDueSlots(schedule, windowStart, windowEnd);
+      } catch (err) {
+        console.warn('SCHEDULE_PARSE_FAILED', projectId, schedule.id, err instanceof Error ? err.message : 'UNKNOWN');
+        continue;
+      }
+      for (const scheduledFor of slots) {
+        const fallbackKey = digest(['schedule', options.permissionDomain, channel, projectId, schedule.id, scheduledFor]);
+        let fireKey = fallbackKey;
+        if (options.fireStore) {
+          const claim = await options.fireStore.claimFire({
+            projectId,
+            scheduleId: schedule.id,
+            scheduledFor,
+            owner,
+            permissionDomain: options.permissionDomain,
+            channel,
+            nowIso: windowEnd.toISOString(),
+          });
+          if (!claim.claimed) continue;
+          fireKey = claim.fireKey;
         }
-        for (const scheduledFor of slots) {
-          const fallbackKey = digest(['schedule', options.permissionDomain, channel, project.id, schedule.id, scheduledFor]);
-          let fireKey = fallbackKey;
-          if (options.fireStore) {
-            const claim = await options.fireStore.claimFire({
-              projectId: project.id,
-              scheduleId: schedule.id,
-              scheduledFor,
-              owner,
-              permissionDomain: options.permissionDomain,
-              channel,
-              nowIso: windowEnd.toISOString(),
-            });
-            if (!claim.claimed) continue;
-            fireKey = claim.fireKey;
-          }
-          const fire: DueScheduleFire = { projectId: project.id, schedule, scheduledFor, fireKey };
-          try {
-            if (options.verifyOutbound) {
-              const allowed = await options.verifyOutbound(fire);
-              if (!allowed) {
-                if (options.fireStore) {
-                  await options.fireStore.markFailed(fireKey, owner, 'AUDIENCE_DENIED', nowFn().toISOString());
-                }
-                continue;
+        const fire: DueScheduleFire = { projectId, schedule, scheduledFor, fireKey };
+        try {
+          if (options.verifyOutbound) {
+            const allowed = await options.verifyOutbound(fire);
+            if (!allowed) {
+              if (options.fireStore) {
+                await options.fireStore.markFailed(fireKey, owner, 'AUDIENCE_DENIED', nowFn().toISOString());
               }
+              continue;
             }
-            let caseId: string | undefined;
-            if (options.onTrigger) {
-              const result = await options.onTrigger(fire);
-              if (typeof result === 'string') caseId = result;
-            } else if (options.relay) {
-              const target = schedule.target ?? 'default';
-              const c = await options.relay.ensureCase({
-                permissionDomain: options.permissionDomain,
-                originChannel: 'schedule',
-                originProjectId: project.id,
-                originTopic: `schedule/${schedule.id}/${fireKey.slice(0, 16)}`,
-                threadScope: target,
-                speakerId: 'system:scheduler',
-                audience: schedule.audience,
-                internal: false,
-                sessionId: 'session-' + fireKey.slice(0, 32),
-              });
-              caseId = c.caseId;
-              await options.relay.enqueueWakeup({
-                caseId: c.caseId,
-                kind: 'OVERDUE_POLL',
-                dedupKey: 'schedule:' + fireKey,
-                payload: {
-                  scheduleId: schedule.id,
-                  projectId: project.id,
-                  scheduledFor,
-                  prompt: schedule.prompt,
-                  audience: schedule.audience,
-                  ...(schedule.operation ? { operation: schedule.operation } : {}),
-                  ...(schedule.target ? { target: schedule.target } : {}),
-                },
-              });
-            }
-            if (options.fireStore) {
-              await options.fireStore.markDispatched(fireKey, owner, caseId, nowFn().toISOString());
-            }
-            fired++;
-          } catch (err) {
-            hadFailure = true;
-            const code = err instanceof Error ? err.message : 'SCHEDULE_TRIGGER_FAILED';
-            console.warn('SCHEDULE_DISPATCH_FAILED', project.id, schedule.id, code);
-            if (options.fireStore) {
-              await options.fireStore.markFailed(fireKey, owner, code, nowFn().toISOString()).catch(e =>
-                console.warn('SCHEDULE_MARK_FAILED_ERROR', fireKey, e instanceof Error ? e.message : 'UNKNOWN'));
-            }
+          }
+          let caseId: string | undefined;
+          if (options.onTrigger) {
+            const result = await options.onTrigger(fire);
+            if (typeof result === 'string') caseId = result;
+          } else if (options.relay) {
+            const c = await options.relay.ensureCase({
+              permissionDomain: options.permissionDomain,
+              originChannel: 'schedule',
+              originProjectId: projectId,
+              originTopic: `schedule/${schedule.id}/${fireKey.slice(0, 16)}`,
+              threadScope: schedule.id,
+              speakerId: 'system:scheduler',
+              audience: schedule.audience,
+              internal: false,
+              sessionId: 'session-' + fireKey.slice(0, 32),
+            });
+            caseId = c.caseId;
+            await options.relay.enqueueWakeup({
+              caseId: c.caseId,
+              kind: 'OVERDUE_POLL',
+              dedupKey: 'schedule:' + fireKey,
+              payload: {
+                source: 'schedule', eventKind: 'schedule', projectId, summary: schedule.prompt,
+                data: { scheduleId: schedule.id, scheduledFor },
+              },
+            });
+          }
+          if (options.fireStore) {
+            await options.fireStore.markDispatched(fireKey, owner, caseId, nowFn().toISOString());
+          }
+          fired++;
+        } catch (err) {
+          hadFailure = true;
+          const code = err instanceof Error ? err.message : 'SCHEDULE_TRIGGER_FAILED';
+          console.warn('SCHEDULE_DISPATCH_FAILED', projectId, schedule.id, code);
+          if (options.fireStore) {
+            await options.fireStore.markFailed(fireKey, owner, code, nowFn().toISOString()).catch(e =>
+              console.warn('SCHEDULE_MARK_FAILED_ERROR', fireKey, e instanceof Error ? e.message : 'UNKNOWN'));
           }
         }
       }
     }
     if (!hadFailure) {
       lastCheck = windowEnd;
-      if (options.fireStore && typeof options.fireStore.setCursor === 'function') {
+      if (options.fireStore) {
         await options.fireStore.setCursor(cursorKey, windowEnd.toISOString(), cursorScope, windowEnd.toISOString()).catch(err =>
           console.warn('SCHEDULER_CURSOR_SAVE_FAILED', err instanceof Error ? err.message : 'UNKNOWN'));
       }

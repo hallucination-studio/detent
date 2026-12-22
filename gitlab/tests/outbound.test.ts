@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
-import { assemble, GitLabClient, isPermittedServiceOrigin, lookupReply, outbound, parseShortCodeReply, redactOutbound, rejectReply, signedReply, verifyReply } from '../src/index.ts';
+import { assemble, GitLabClient, isPermittedServiceOrigin, lookupReply, outbound, parseShortCodeReply, redactOutbound, rejectReply, OVERVIEW_MARKER, signedReply, verifyReply, renderOverviewSnapshot, verifyOverviewSnapshot } from '../src/index.ts';
 
 it('keeps identifiers intact while rendering standalone underscore and star emphasis', () => {
   const ids = 'order_api.helm_repo rate_limit_rps=500 name__with__parts';
@@ -31,7 +31,7 @@ it('builds details only from issued, non-protocol parts and neutralizes summary 
   expect(() => outbound.details('x', [])).toThrow('UNTRUSTED_PART');
   expect(() => outbound.details('x', [{ ...inner[0] }])).toThrow('UNTRUSTED_PART');
   const ref = 'a'.repeat(64);
-  const signed = signedReply('ok', { v: 1, conversationRef: ref, turnRef: ref, phase: 'sealed',
+  const signed = signedReply('ok', { v: 2, conversationRef: ref, turnRef: ref, phase: 'sealed',
     status: 'done', time: new Date().toISOString() }, crypto.randomUUID());
   expect(() => outbound.details('x', signed)).toThrow('UNTRUSTED_PART');
 });
@@ -54,8 +54,7 @@ it('preserves engineering tables and exempts only an explicitly trusted project 
 });
 
 it('accepts only trusted HTTP hosts and rejects credentialed or ambiguous service origins', () => {
-  vi.stubEnv('GITLAB_BASE_URL', '');
-  vi.stubEnv('GITLAB_URL', 'http://git.corp.example:8000');
+  vi.stubEnv('GITLAB_BASE_URL', 'http://git.corp.example:8000');
   for (const baseUrl of ['http://git.corp.example', 'http://127.0.0.1:18088', 'http://[::1]',
     'http://192.168.242.116:18080', 'http://10.1.2.3', 'http://172.16.0.1', 'http://172.31.255.255', 'https://example.org'])
     expect(() => new GitLabClient({ baseUrl, readToken: 'r', collabToken: 'c' })).not.toThrow();
@@ -126,12 +125,12 @@ it('rejects forged parts and exact secrets, including across part boundaries, an
   expect(() => assemble([outbound.prose('abc'), outbound.cell('def')], ['abcdef'])).toThrow();
   expect(() => outbound.audit(digest, digest, key)).toThrow();
   expect(() => outbound.layout('<details>')).toThrow();
-  const fields = { v: 1, conversationRef: digest, turnRef: digest, phase: 'sealed', status: 'done',
+  const fields = { v: 2, conversationRef: digest, turnRef: digest, phase: 'sealed', status: 'done',
     time: new Date().toISOString() } as const;
   const note = assemble(signedReply('safe', fields, key));
   expect(verifyReply(note, key)).toEqual(fields);
   expect(verifyReply(note.replace('safe', 'unsafe'), key)).toBeUndefined();
-  expect(verifyReply(note.replace('"v":1', '"v":1,"v":1'), key)).toBeUndefined();
+  expect(verifyReply(note.replace('"v":2', '"v":1'), key)).toBeUndefined();
   expect(() => signedReply('hidden', fields, key, ['hidden'])).toThrow();
 });
 
@@ -173,19 +172,23 @@ it('preserves inert source in both transports without authenticating embedded co
   }
 });
 
-it('parses approve, reject and lookup short codes in Chinese and English without conflating them', () => {
+it('accepts exactly one raw decision line', () => {
   expect(parseShortCodeReply('同意 D-AB12CD34')).toBe('D-AB12CD34');
-  expect(parseShortCodeReply('approve D-AB12CD34')).toBe('D-AB12CD34');
-  expect(parseShortCodeReply('Approve D-AB12CD34  ')).toBe('D-AB12CD34');
   expect(rejectReply('拒绝 D-AB12CD34')).toBe('D-AB12CD34');
-  expect(rejectReply('reject D-AB12CD34')).toBe('D-AB12CD34');
   expect(lookupReply('查证 D-AB12CD34')).toBe('D-AB12CD34');
-  expect(lookupReply('INSPECT D-AB12CD34')).toBe('D-AB12CD34');
-  expect(parseShortCodeReply('同意 D-AB12CD34\n拒绝 D-AB12CD34')).toBeUndefined();
-  expect(parseShortCodeReply('approve D-AB12CD34\nreject D-AB12CD34')).toBeUndefined();
-  expect(parseShortCodeReply('同意 D-AB12CD34\napprove D-AB12CD34')).toBeUndefined();
-  expect(rejectReply('同意 D-AB12CD34\n拒绝 D-AB12CD34')).toBeUndefined();
-  expect(rejectReply('> 拒绝 D-AB12CD34')).toBeUndefined();
-  expect(parseShortCodeReply('> approve D-AB12CD34')).toBeUndefined();
-  expect(parseShortCodeReply('`approve D-AB12CD34`')).toBeUndefined();
+  for (const body of ['同意 D-AB12CD34\n', '同意 D-AB12CD34\n拒绝 D-AB12CD34', 'approve D-AB12CD34',
+    '> 同意 D-AB12CD34', ' 同意 D-AB12CD34', '同意 D-AB12CD34 ', 'text\n同意 D-AB12CD34', '同意 D-ab12CD34'])
+    expect(parseShortCodeReply(body)).toBeUndefined();
+});
+
+it('accepts only canonical signed second-generation overview snapshots', () => {
+  const key = crypto.randomUUID(), ref = 'a'.repeat(64);
+  const snapshot = renderOverviewSnapshot('ready', [{ unitId: 'ops', unitKind: 'delivery', source: 'receipt',
+    status: 'done', audience: 'internal', threadRef: ref, digest: ref, updatedAt: new Date().toISOString(), sequence: 1 }],
+    { key, keyId: 'active' });
+  expect(OVERVIEW_MARKER).toBe('<!-- detent:overview:v2 -->');
+  expect(snapshot.startsWith(OVERVIEW_MARKER)).toBe(true);
+  expect(verifyOverviewSnapshot(snapshot, key)?.units).toHaveLength(1);
+  expect(verifyOverviewSnapshot(snapshot.replace(':v2', ':v1'), key)).toBeUndefined();
+  expect(verifyOverviewSnapshot(snapshot.replace('ready', 'edited'), key)).toBeUndefined();
 });

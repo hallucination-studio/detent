@@ -173,16 +173,16 @@ function verificationKey(ring: VerificationKey, keyId?: string) {
   if (typeof ring === 'string') key = ring;
   else if (keyId === undefined) key = ring.activeKey;
   else if (ring.verifyKeys && Object.hasOwn(ring.verifyKeys, keyId)) key = ring.verifyKeys[keyId];
-  else if (keyId === ring.activeKeyId || !ring.verifyKeys && ring.activeKeyId === undefined) key = ring.activeKey;
+  else if (keyId === ring.activeKeyId) key = ring.activeKey;
   return typeof key === 'string' && key.length >= 32 ? key : undefined;
 }
 
 const reply = z.strictObject({
-  v: z.literal(1), conversationRef: hex, turnRef: hex, phase: z.enum(['running', 'sealed']),
+  v: z.literal(2), conversationRef: hex, turnRef: hex, phase: z.enum(['running', 'sealed']),
   status: z.enum(['working', 'done', 'blocked', 'waiting_approval', 'deploying']), time: z.iso.datetime(),
   keyId: keyIdSchema.optional(),
 });
-const mac = (key: string, raw: string) => createHmac('sha256', key).update('detent:reply:v1\n' + raw).digest('hex');
+const mac = (key: string, raw: string) => createHmac('sha256', key).update('detent:reply:v2\n' + raw).digest('hex');
 
 export function signedReply(body: string | readonly OutboundPart[], fields: z.input<typeof reply>, key: string,
   secrets: string[] = [], roots: string[] = [], options?: ProseOptions) {
@@ -209,7 +209,7 @@ export function verifyReply(body: string, keyOrRing: VerificationKey) {
   } catch { return; }
 }
 
-export const OVERVIEW_MARKER = '<!-- detent:overview:v1 -->';
+export const OVERVIEW_MARKER = '<!-- detent:overview:v2 -->';
 const overviewLimit = 128 * 1024;
 const summary = z.string().max(1024).refine(s => s.isWellFormed() && !/[\x00-\x1f\x7f]/.test(s) &&
   redactOutbound(s, [], true) === s);
@@ -229,7 +229,7 @@ const manifestComment = z.strictObject({ v: z.literal(2), keyId: keyIdSchema, ma
 export type OverviewUnit = z.infer<typeof overviewUnit>;
 export type OverviewManifest = z.infer<typeof manifestComment>;
 
-export function encodeOverviewCommentJson(value: unknown) {
+function encodeOverviewCommentJson(value: unknown) {
   return JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e').replaceAll('--', '\\u002d\\u002d');
 }
 
@@ -303,12 +303,12 @@ export const outbound = {
   details(summary: string, inner: readonly OutboundPart[]): OutboundPart[] {
     const parts = [...inner];
     if (!parts.length || parts.some(item => !issued.has(item) || item.kind === 'protocol')) throw Error('UNTRUSTED_PART');
-    const safeSummary = proseLine(plain(summary)).replace(/[\r\n`]/g, ' ').trim().slice(0, 120) || '详情';
+    const safeSummary = proseLine(plain(redactOutbound(summary))).replace(/[\r\n`]/g, ' ').trim().slice(0, 120) || '详情';
     return [part('trusted-layout', '\n\n<details>\n<summary>' + safeSummary + '</summary>\n\n'), ...parts,
       part('trusted-layout', '\n\n</details>')];
   },
   evidence(value: string, key: string) {
-    const digest = createHmac('sha256', key).update('detent:card:v1\n' + value).digest('hex');
+    const digest = createHmac('sha256', key).update('detent:card:v2\n' + value).digest('hex');
     const signature = createHmac('sha256', key).update(digest).digest('hex');
     return [part('trusted-layout', '\n\n<details>\n<summary>核对摘要与签名</summary>\n\n```text\n'),
       ...outbound.audit(digest, signature, key), part('trusted-layout', '\n```\n\n</details>')];
@@ -317,7 +317,7 @@ export const outbound = {
   verifiedField: (raw: string, allowTechnicalIdentifiers = true) => {
     const cleaned = raw.replace(/[\r\n\u0000-\u001f\u007f]/g, ' ').trim();
     const safe = allowTechnicalIdentifiers && /^[a-zA-Z0-9._:/@-]{1,128}$/.test(cleaned)
-      ? cleaned
+      ? proseLine(cleaned.replaceAll('@', '＠'))
       : proseLine(plain(cleaned)).slice(0, 128);
     return part('cell', safe, 'verified-field');
   },
@@ -332,7 +332,7 @@ export const outbound = {
 
 export function signPreassembled(text: string, key: string): string {
   if (key.length < 32) throw Error('INVALID_SIGNATURE');
-  return createHmac('sha256', key).update('detent:outbox:v1\n' + text).digest('hex');
+  return createHmac('sha256', key).update('detent:outbox:v2\n' + text).digest('hex');
 }
 
 export function verifyPreassembled(text: string, mac: string, key: string, secrets: readonly string[] = []): OutboundPart[] {
@@ -345,7 +345,8 @@ export function verifyPreassembled(text: string, mac: string, key: string, secre
 
 export function assemble(input: string | readonly OutboundPart[], secrets: readonly string[] = []) {
   if (typeof input === 'string') {
-    const clean = markdown(redactOutbound(input, secrets, true), []);
+    if (secrets.some(secret => secret && input.includes(secret))) throw Error('UNSAFE_REPLY');
+    const clean = markdown(input, []);
     if (secrets.some(secret => secret && clean.includes(secret))) throw Error('UNSAFE_REPLY');
     const endings = input.match(/\r?\n/g) ?? [];
     let index = 0;

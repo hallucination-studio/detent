@@ -1,12 +1,39 @@
-import '../../executor/tests/offline.ts';
+import { createHmac } from 'node:crypto';
+import { Readable } from 'node:stream';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { expect, it, vi } from 'vitest';
 import { verifyReply } from '../../gitlab/src/index.ts';
-import { discussion } from '../../executor/tests/delivery-fixture.ts';
-import { using } from '../../executor/tests/fixture.ts';
 import type { MysqlWebhookInbox } from '../../executor/relay/control-plane.ts';
 import type { Colleague } from '../colleague.ts';
 import { gitlabEventKey } from '../gitlab/events.ts';
 import { createGitLabWebhookServer } from '../gitlab/index.ts';
+
+import { using, scratch } from './fixtures.ts';
+import type { GitLabClient, Note } from '../../gitlab/src/index.ts';
+
+function discussion(title: string) {
+  const timeline: Note[] = [];
+  const client = {
+    checkSpeakerAccess: async () => true,
+    resolveWriteAudience: async () => ({ verified: true, level: 'internal', internal: false }),
+    getIssue: async () => ({ iid: 2, title, author: { id: 7 } }),
+    listNotes: async () => timeline,
+    async createNote(_project: number, _topic: unknown, parts: { value: string }[]) {
+      const note = { id: 1, author: { id: 8 }, system: false, internal: false, body: parts.map(p => p.value).join('') };
+      timeline.push(note);
+      return note;
+    },
+  } as unknown as GitLabClient;
+  return { timeline, settings: { client, projectId: 1, botId: 8, signingKey: crypto.randomUUID(),
+    permissionDomain: 'ops', receiptDir: scratch(), secret: 'hook-secret' } };
+}
+
+// Drive the real HTTP handler with a readable request, without a port or network.
+const transport = vi.hoisted(() => ({ listen: vi.fn() }));
+vi.mock('../../executor/server.ts', async importOriginal => ({
+  ...await importOriginal<typeof import('../../executor/server.ts')>(), listen: transport.listen,
+}));
+transport.listen.mockImplementation(async () => ({ close: vi.fn() }));
 
 const event = { user: { id: 7 }, project: { id: 1 }, object_kind: 'issue', object_attributes: { id: 2, iid: 2, action: 'open' } };
 
@@ -46,8 +73,15 @@ it('persists GitLab webhooks into MysqlWebhookInbox with source=gitlab, deduplic
   const ask = vi.fn(async () => 'final observation');
   const brain = { ask } as unknown as Colleague;
   const server = using(await createGitLabWebhookServer({ ...settings, brain, inbox, drainIntervalMs: 25 }));
-  const post = async (data: unknown) => (await fetch(server.url + '/webhook', { method: 'POST',
-    headers: { 'x-gitlab-token': settings.secret }, body: JSON.stringify(data) })).status;
+  const handler = transport.listen.mock.calls.at(-1)![0];
+  const post = async (data: unknown) => {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(data))]), {
+      url: '/webhooks/gitlab', method: 'POST', headers: { 'x-gitlab-token': settings.secret },
+    });
+    const res = { status: 0, writeHead(status: number) { this.status = status; return this; }, end: vi.fn() };
+    await handler(req as unknown as IncomingMessage, res as unknown as ServerResponse);
+    return res.status;
+  };
   expect(await post({})).toBe(400);
   expect(await Promise.all([post(event), post(event)])).toEqual([202, 202]);
   const key = gitlabEventKey(event as Parameters<typeof gitlabEventKey>[0]);
@@ -85,4 +119,34 @@ it('recovers a pending inbox item on drainInbox, enforces source scoping, and ma
   await server.drainInbox();
   expect(rows.get(badKey)?.state).toBe('CONFLICT');
   await server.close();
+});
+
+it('checks inbound IM signatures in the real handler without an open network listener', async () => {
+  const secret = crypto.randomUUID();
+  const { startIm } = await import('../im/main.ts');
+  for (const name of ['DETENT_EXECUTOR_URL', 'DETENT_CONTROL_MYSQL_DATABASE', 'MYSQL_DATABASE', 'DETENT_GIT_REPO',
+    'DETENT_IM_ACCESS_CHECK_URL', 'DETENT_IM_CHANNEL', 'DETENT_WEBHOOK_SOURCES', 'DETENT_WEBHOOK_SOURCES_FILE'])
+    vi.stubEnv(name, undefined);
+  vi.stubEnv('DETENT_IM_SIGNING_SECRET', secret);
+  vi.stubEnv('DEEPSEEK_API_KEY', crypto.randomUUID());
+  vi.stubEnv('DETENT_IM_REQUIRE_MENTION', 'true');
+  vi.stubEnv('DETENT_IM_OUTBOUND_URL', 'https://chat.example/webhook');
+  let close;
+  try {
+    close = await startIm();
+    const handler = transport.listen.mock.calls.at(-1)![0];
+    const body = JSON.stringify({ workspaceId: 'one', threadId: 't', senderId: 'alice', messageId: 'm',
+      text: 'quiet', mentionedBot: false, timestamp: new Date().toISOString() });
+    async function post(signature?: string) {
+      const req = Object.assign(Readable.from([Buffer.from(body)]), {
+        url: '/webhooks/im', method: 'POST', headers: { 'x-detent-signature': signature },
+      });
+      const res = { status: 0, writeHead(status: number) { this.status = status; return this; }, end: vi.fn() };
+      await handler(req, res);
+      return res.status;
+    }
+    expect(await post()).toBe(403);
+    expect(await post('sha256=bad')).toBe(403);
+    expect(await post('sha256=' + createHmac('sha256', secret).update(body).digest('hex'))).toBe(204);
+  } finally { vi.unstubAllEnvs(); await close?.(); }
 });

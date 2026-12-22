@@ -1,13 +1,11 @@
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
 import { isPermittedServiceOrigin, lookupReply, parseShortCodeReply, redactOutbound, rejectReply } from '../../gitlab/src/index.ts';
-import type { HubRepository } from '../../executor/hub.ts';
-import { classification, visible } from '../../executor/connectors/types.ts';
+import { classification, visible, type HubGovernance } from '../../executor/contracts.ts';
 import { equal } from '../../executor/server.ts';
 import { defaultShouldTrigger, type ImChannelAdapter, type InboundImMessage, type OutboundImMessage } from './adapter.ts';
 
-const levels = ['public', 'internal', 'confidential', 'restricted'] as const;
-const levelRank = (l: typeof levels[number]) => levels.indexOf(l);
+const levels = classification.options;
 
 export const inboundImSchema = z.strictObject({
   channel: z.string().min(1).max(32).default('im'),
@@ -18,7 +16,6 @@ export const inboundImSchema = z.strictObject({
   text: z.string().max(65536),
   mentionedBot: z.boolean().default(false),
   approvalSignature: z.string().regex(/^sha256=[a-f0-9]{64}$/).optional(),
-  audiencePolicyId: z.string().min(1).max(80).optional(),
   audience: classification.default('internal'),
   internal: z.boolean().default(false),
   timestamp: z.string().min(1).max(64),
@@ -26,31 +23,22 @@ export const inboundImSchema = z.strictObject({
 
 export function imShortCode(msg: z.infer<typeof inboundImSchema>) {
   const approve = parseShortCodeReply(msg.text), reject = rejectReply(msg.text);
-  const changeId = approve ?? reject ?? lookupReply(msg.text);
-  if (!changeId) return;
+  const proposalId = approve ?? reject ?? lookupReply(msg.text);
+  if (!proposalId) return;
   // The ordinary message key alone must never confer human approval authority.
   if (!msg.approvalSignature) throw Error('UNVERIFIED_DECISION');
   return {
-    interactionId: msg.messageId, changeId, approverId: msg.senderId,
+    interactionId: msg.messageId, threadId: msg.threadId, proposalId, approverId: msg.senderId,
     decision: approve ? 'approve' : reject ? 'reject' : 'inspect',
     timestamp: msg.timestamp, workspaceId: msg.workspaceId, signature: msg.approvalSignature,
   } as const;
 }
 
-export function imWorkspaceAllowed(hub: Pick<HubRepository, 'hubProjects' | 'hubAudiences'> | undefined,
-  workspaceId: string, audience: InboundImMessage['audience'], hostPolicy?: string, messagePolicy?: string) {
-  const projects = hub?.hubProjects.filter(p => p.id === workspaceId ||
-    Object.values(p.repositories).some(repo => String(repo.projectId) === workspaceId)) ?? [];
-  if ((hub?.hubProjects.length || hub?.hubAudiences.length) && projects.length !== 1) return false;
-  const project = projects[0];
-  for (const id of [hostPolicy, project?.metadata?.audiencePolicyId, messagePolicy]) {
-    if (id === undefined) continue;
-    const policy = hub?.hubAudiences.find(item => item.id === id);
-    if (!policy || !visible(audience, policy.level) ||
-        policy.maxClassification && !visible(audience, policy.maxClassification) ||
-        policy.allowedProjects?.length && !policy.allowedProjects.includes(project.id)) return false;
-  }
-  return true;
+export function imWorkspaceAllowed(governance: HubGovernance, workspaceId: string, audience: InboundImMessage['audience']) {
+  const projects = Object.entries(governance.projects);
+  if (!projects.length) return true;
+  const matches = projects.filter(([id, p]) => id === workspaceId || p.repos.some(repo => String(repo) === workspaceId));
+  return matches.length === 1 && visible(audience, matches[0][1].audience);
 }
 
 export interface WebhookImAdapterOptions {
@@ -127,13 +115,18 @@ export class WebhookImAdapter implements ImChannelAdapter {
     return { externalMessageId };
   }
 
+  permitsWorkspace(workspaceId: string, audience: typeof levels[number]) {
+    const { maxAudience, allowedWorkspaces } = this.#options;
+    return (!maxAudience || visible(audience, maxAudience)) &&
+      (!allowedWorkspaces?.length || allowedWorkspaces.includes(workspaceId));
+  }
+
   async verifySenderAccess(
     workspaceId: string,
     senderId: string,
     audience: typeof levels[number],
   ): Promise<boolean> {
-    if (this.#options.maxAudience && levelRank(audience) > levelRank(this.#options.maxAudience)) return false;
-    if (this.#options.allowedWorkspaces?.length && !this.#options.allowedWorkspaces.includes(workspaceId)) return false;
+    if (!this.permitsWorkspace(workspaceId, audience)) return false;
     if (this.#options.allowedSenders?.length && !this.#options.allowedSenders.includes(senderId)) return false;
     if (this.#options.accessCheckUrl) {
       return checkImDirectory(this.#options.accessCheckUrl, this.#options.signingSecret,

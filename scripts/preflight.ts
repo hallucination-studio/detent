@@ -1,9 +1,13 @@
 import { execFile } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { access as checkAccess, constants, readFile } from 'node:fs/promises';
-import { pathToFileURL } from 'node:url';
+import { access as checkAccess, constants, lstat, readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
+import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
+import { hubGovernanceSchema, keyringConfigSchema } from '../executor/contracts.ts';
+import { validateArtifactProxySocket } from '../runtime/src/isolation/linux-container.ts';
+import { resolveMysqlConfig } from '../storage/src/config.ts';
 
 const httpUrl = z.string().trim().refine(value => {
   const url = URL.parse(value);
@@ -14,8 +18,9 @@ const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
 const projectId = z.union([z.int().positive(), z.string().trim().min(1).refine(s =>
   s.isWellFormed() && s !== '.' && !s.startsWith('/') && !s.endsWith('/') && !s.includes('..') &&
   !s.includes('?') && !s.includes('#'))]);
+const storageProfile = z.enum(['development', 'production']);
 const configSchema = z.strictObject({
-  profile: z.enum(['development', 'production']).optional(),
+  profile: storageProfile.optional(),
   webhookHealthUrl: httpUrl.optional(),
   gitlab: z.strictObject({
     baseUrl, tokenEnv: envName, projectIds: z.array(projectId),
@@ -170,7 +175,7 @@ async function checkIsolation(config: NonNullable<Config['isolation']>, env: Nod
   return finish('ok');
 }
 
-export async function runPreflight(config: Config, opts: Options = {}) {
+export async function runProbes(config: Config, opts: Options = {}) {
   const started = performance.now();
   const parsed = configSchema.safeParse(config);
   const timeout = z.int().positive().max(30_000).safeParse(opts.timeoutMs ?? 5000);
@@ -295,6 +300,80 @@ export async function runPreflight(config: Config, opts: Options = {}) {
   return { ok: results.every(check => check.status !== 'fail'), durationMs: Math.round(performance.now() - started), checks: results };
 }
 
+async function checkKeyring(env: NodeJS.ProcessEnv) {
+  const inline = env.DETENT_KEYRING;
+  const file = env.DETENT_KEYRING_FILE;
+  let raw: unknown;
+  if (inline !== undefined && file === undefined) raw = JSON.parse(inline);
+  else if (file !== undefined && inline === undefined)
+    raw = parseYaml(await readFile(file, 'utf8'), { maxAliasCount: 0, logLevel: 'error' });
+  else throw Error('KEYRING_SOURCE_REQUIRED');
+  const { services } = keyringConfigSchema.parse(raw);
+  if (new Set(services.map(service => service.id)).size !== services.length) throw Error('DUPLICATE_SERVICE_ID');
+}
+
+// Check a local checkout when present. Only the trusted revision manager can activate it.
+async function checkHub(repo?: string) {
+  if (!repo) return 'BOOTSTRAP_ALLOWED';
+  if (!(await lstat(repo)).isDirectory()) throw Error('INVALID_HUB');
+  const path = join(repo, 'governance.yaml');
+  const file = await lstat(path).catch((err: NodeJS.ErrnoException) => {
+    if (err.code !== 'ENOENT') throw err;
+    return undefined;
+  });
+  if (!file) return 'BOOTSTRAP_ALLOWED';
+  if (!file.isFile()) throw Error('INVALID_GOVERNANCE');
+  hubGovernanceSchema.parse(parseYaml(await readFile(path, 'utf8'), { maxAliasCount: 0, logLevel: 'error' }));
+  return 'GOVERNANCE_VALID';
+}
+
+export async function runPreflight(config: Config = {}, opts: Options = {}) {
+  const started = performance.now();
+  const env = opts.env ?? process.env;
+  const checks: Check[] = [];
+  async function check(name: string, failure: string, validate: () => void | string | Promise<void | string>) {
+    const start = performance.now();
+    let result: Result;
+    try {
+      const code = await validate();
+      result = code ? { status: 'ok', code } : { status: 'ok' };
+    } catch {
+      // Parser errors may contain key material, configuration values or absolute paths.
+      result = { status: 'fail', code: failure };
+    }
+    checks.push({ name, ...result, latencyMs: Math.round(performance.now() - start) });
+    return result.status === 'ok';
+  }
+
+  await check('keyring', 'INVALID_KEYRING', () => checkKeyring(env));
+  await check('DETENT_ROOT_OWNERS', 'INVALID_ROOT_OWNERS', () => {
+    const raw = env.DETENT_ROOT_OWNERS?.trim() ?? '';
+    const owners = raw.startsWith('[') ? JSON.parse(raw) : raw.split(',');
+    hubGovernanceSchema.shape.rootOwners.unwrap().parse(owners);
+  });
+  await check('hub', 'INVALID_HUB', () => checkHub(env.DETENT_GIT_REPO));
+  const profile = env.DETENT_STORAGE_PROFILE ?? 'development';
+  if (await check('DETENT_STORAGE_PROFILE', 'INVALID_STORAGE_PROFILE', () => storageProfile.parse(profile))) {
+    for (const role of ['control', 'clearinghouse', 'kill_switch'] as const)
+      await check('mysql.' + role, 'INVALID_STORAGE_CONFIG', () => { resolveMysqlConfig(role, env); });
+  }
+  const socket = env.DETENT_ARTIFACT_PROXY_SOCKET;
+  const images = env.DETENT_ALLOWED_LAB_IMAGES;
+  if (socket !== undefined)
+    await check('DETENT_ARTIFACT_PROXY_SOCKET', 'INVALID_ARTIFACT_SOCKET', () => {
+      validateArtifactProxySocket(socket.trim());
+    });
+  if (images !== undefined)
+    await check('DETENT_ALLOWED_LAB_IMAGES', 'INVALID_LAB_IMAGES', () => {
+      if (!images.split(',').every(validImageRule)) throw Error('INVALID_LAB_IMAGES');
+    });
+
+  // Optional network probes run only after the host configuration passes.
+  if (checks.every(c => c.status === 'ok') && Object.keys(config).length)
+    checks.push(...(await runProbes(config, opts)).checks);
+  return { ok: checks.every(c => c.status !== 'fail'), durationMs: Math.round(performance.now() - started), checks };
+}
+
 async function main() {
   try {
     const { values } = parseArgs({ options: { config: { type: 'string' }, 'timeout-ms': { type: 'string', default: '5000' } } });
@@ -305,7 +384,7 @@ async function main() {
   }
 }
 
-if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
+if (import.meta.main) {
   const report = await main();
   console.log(JSON.stringify(report));
   process.exitCode = report.ok ? 0 : 1;

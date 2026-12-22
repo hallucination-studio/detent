@@ -1,6 +1,10 @@
 import { createHmac } from 'node:crypto';
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { rootCertificates } from 'node:tls';
 import { expect, it, vi } from 'vitest';
-import { runPreflight } from '../preflight.js';
+import { runPreflight, runProbes } from '../preflight.js';
 
 const gitlab = { baseUrl: 'https://git.example/', tokenEnv: 'GIT_TOKEN', projectIds: [42] };
 const jumpserver = { baseUrl: 'https://jump.example/prefix/', keyIdEnv: 'JMS_KEY', secretEnv: 'JMS_SECRET',
@@ -25,7 +29,7 @@ it('checks every endpoint concurrently and keeps credentials and response bodies
     ['/metrics', new Response(echo, { status: 202 })],
   ]);
   const request = vi.fn<typeof fetch>(async url => responses.get(new URL(String(url)).pathname)!);
-  const pending = runPreflight({
+  const pending = runProbes({
     webhookHealthUrl: 'https://webhook.example/health',
     gitlab: { ...gitlab, requireHooksAccess: true, requireActiveRunner: true },
     jumpserver: { ...jumpserver, tokenEnv: 'JMS_TOKEN', verifyJobLogNote: false },
@@ -50,7 +54,7 @@ it('checks every endpoint concurrently and keeps credentials and response bodies
 });
 
 it('reports missing_hooks_access for a GitLab 403 without echoing the response', async () => {
-  const report = await runPreflight({ gitlab: { ...gitlab, requireHooksAccess: true } }, {
+  const report = await runProbes({ gitlab: { ...gitlab, requireHooksAccess: true } }, {
     env, fetch: async url => String(url).endsWith('/hooks') ? new Response(echo, { status: 403 }) : Response.json({ id: 1 }),
   });
   expect(report.ok).toBe(false);
@@ -62,7 +66,7 @@ it('reports missing_hooks_access for a GitLab 403 without echoing the response',
 
 it.each([[], [{ online: false, active: true }], [{ online: true, active: false }], [{ status: 'online', paused: true }]]
   .map(list => ({ list })))('fails when no runner is available in $list', async ({ list }) => {
-  const report = await runPreflight({ gitlab: { ...gitlab, requireActiveRunner: true } }, {
+  const report = await runProbes({ gitlab: { ...gitlab, requireActiveRunner: true } }, {
     env, fetch: async url => Response.json(String(url).endsWith('/runners') ? list : { id: 1 }),
   });
   expect(report.ok).toBe(false);
@@ -70,7 +74,7 @@ it.each([[], [{ online: false, active: true }], [{ online: true, active: false }
 });
 
 it('finds an online runner on the next page', async () => {
-  const report = await runPreflight({ gitlab: { ...gitlab, requireActiveRunner: true } }, { env, fetch: async url => {
+  const report = await runProbes({ gitlab: { ...gitlab, requireActiveRunner: true } }, { env, fetch: async url => {
     if (String(url).endsWith('/runners')) return Response.json([], { headers: { 'x-next-page': '2' } });
     if (String(url).endsWith('/runners?page=2')) return Response.json([{ status: 'online', paused: false }]);
     return Response.json({ id: 1 });
@@ -80,7 +84,7 @@ it('finds an online runner on the next page', async () => {
 
 it('signs each JumpServer request path, verifies the asset and warns about creator-scoped job logs', async () => {
   const request = vi.fn<typeof fetch>(async () => Response.json({ is_active: true, name: echo }));
-  const report = await runPreflight({ jumpserver }, { env, fetch: request });
+  const report = await runProbes({ jumpserver }, { env, fetch: request });
   expect(report.ok).toBe(true);
   expect(report.checks).toMatchObject([
     { name: 'jumpserver.profile', status: 'ok' },
@@ -106,13 +110,13 @@ it('signs each JumpServer request path, verifies the asset and warns about creat
 });
 
 it('accepts a granted asset when JumpServer omits is_active', async () => {
-  const report = await runPreflight({ jumpserver }, { env, fetch: async () => Response.json({ id: 'asset-a' }) });
+  const report = await runProbes({ jumpserver }, { env, fetch: async () => Response.json({ id: 'asset-a' }) });
   expect(report.ok).toBe(true);
   expect(report.checks).toContainEqual(expect.objectContaining({ name: 'jumpserver.asset.asset-a', status: 'ok' }));
 });
 
 it('fails on an inactive asset', async () => {
-  const report = await runPreflight({ jumpserver }, { env, fetch: async () => Response.json({ is_active: false }) });
+  const report = await runProbes({ jumpserver }, { env, fetch: async () => Response.json({ is_active: false }) });
   expect(report.ok).toBe(false);
   expect(report.checks).toContainEqual(expect.objectContaining({ status: 'fail', code: 'INACTIVE_ASSET' }));
 });
@@ -120,7 +124,7 @@ it('fails on an inactive asset', async () => {
 it('reports missing credentials without sending unauthenticated requests or falling back from Bearer', async () => {
   const request = vi.fn<typeof fetch>();
   for (const config of [jumpserver, { ...jumpserver, tokenEnv: 'MISSING_TOKEN' }]) {
-    const report = await runPreflight({ gitlab, jumpserver: config }, {
+    const report = await runProbes({ gitlab, jumpserver: config }, {
       env: { JMS_KEY: env.JMS_KEY, JMS_SECRET: 'tokenEnv' in config ? env.JMS_SECRET : undefined }, fetch: request,
     });
     expect(report.ok).toBe(false);
@@ -130,7 +134,7 @@ it('reports missing credentials without sending unauthenticated requests or fall
 });
 
 it('isolates probe failures and suppresses raw errors, query strings and credentials in labels', async () => {
-  const report = await runPreflight({ gitlab, probes: [
+  const report = await runProbes({ gitlab, probes: [
     { name: 'upstream', url: 'https://monitor.example/upstream' },
     { name: env.GIT_TOKEN, url: 'https://monitor.example/down?secret=' + env.GIT_TOKEN },
   ] }, { env, fetch: async url => {
@@ -147,7 +151,7 @@ it('isolates probe failures and suppresses raw errors, query strings and credent
 
 it('checks a redirect status without following its location', async () => {
   const request = vi.fn<typeof fetch>(async () => Response.redirect('https://elsewhere.example/', 302));
-  const report = await runPreflight({ probes: [
+  const report = await runProbes({ probes: [
     { name: 'redirect', url: 'https://monitor.example/', expectStatus: 302 },
   ] }, { fetch: request });
   expect(report.checks).toMatchObject([{ status: 'ok', code: 'HTTP_302' }]);
@@ -155,7 +159,7 @@ it('checks a redirect status without following its location', async () => {
 });
 
 it('aborts stalled requests at the configured timeout', async () => {
-  const report = await runPreflight({ webhookHealthUrl: 'https://webhook.example' }, {
+  const report = await runProbes({ webhookHealthUrl: 'https://webhook.example' }, {
     timeoutMs: 10, fetch: async (_, options) => new Promise((_, reject) => {
       options!.signal!.addEventListener('abort', () => reject(new Error(echo)));
     }),
@@ -170,8 +174,104 @@ it('rejects invalid URLs and out-of-range timeouts before sending anything', asy
     ['bad-url', 5], ['file:///private', 5], ['https://user:password@host.example/', 5],
     ['https://host.example/', 0], ['https://host.example/', 30_001],
   ] as const) {
-    const report = await runPreflight({ webhookHealthUrl }, { fetch: request, timeoutMs });
+    const report = await runProbes({ webhookHealthUrl }, { fetch: request, timeoutMs });
     expect(report.checks).toMatchObject([{ status: 'fail', code: 'INVALID_CONFIG' }]);
   }
   expect(request).not.toHaveBeenCalled();
+});
+
+const startup = {
+  DETENT_KEYRING: JSON.stringify({ services: [{ kind: 'git', id: 'code', origin: 'https://code.example' }] }),
+  DETENT_ROOT_OWNERS: 'gitlab:42, im:bob',
+  DETENT_STORAGE_PROFILE: 'development',
+  MYSQL_HOST: 'localhost', MYSQL_DATABASE: 'detent_test', MYSQL_USER: 'tester', MYSQL_PASSWORD: 'private-db-value',
+};
+
+it('accepts an empty hub without making any service or MySQL requests', async () => {
+  const request = vi.fn<typeof fetch>();
+  const report = await runPreflight({}, { env: startup, fetch: request });
+  expect(report.ok).toBe(true);
+  expect(report.checks).toContainEqual(expect.objectContaining({ name: 'hub', code: 'BOOTSTRAP_ALLOWED' }));
+  expect(request).not.toHaveBeenCalled();
+  expect(JSON.stringify(report)).not.toContain(startup.MYSQL_PASSWORD);
+});
+
+it('accepts a file keyring, an empty checkout, arbitrary files and the documented governance', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'preflight-'));
+  try {
+    const file = join(dir, 'services.yaml');
+    writeFileSync(file, 'services:\n  - {kind: http, id: ci, origin: https://ci.example}\n');
+    const hub = join(dir, 'hub');
+    mkdirSync(hub);
+    const env = { ...startup, DETENT_KEYRING: undefined, DETENT_KEYRING_FILE: file, DETENT_GIT_REPO: hub,
+      DETENT_ROOT_OWNERS: '["gitlab:42"]', DETENT_ALLOWED_LAB_IMAGES: 'registry.example/team/,lab:stable' };
+    const check = () => runPreflight({}, { env });
+    expect((await check()).ok).toBe(true);
+    writeFileSync(join(hub, '.gitlab-ci.yml'), 'variables: {}');
+    expect((await check()).ok).toBe(true);
+    const path = join(hub, 'governance.yaml');
+    copyFileSync(new URL('../../docs/GOVERNANCE_EXAMPLE.yaml', import.meta.url), path);
+    expect((await check()).checks).toContainEqual(expect.objectContaining({ code: 'GOVERNANCE_VALID' }));
+    writeFileSync(path, 'projects: {app: {owners: []}}');
+    expect((await check()).ok).toBe(false);
+    rmSync(path);
+    symlinkSync(file, path);
+    expect((await check()).ok).toBe(false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+it('runs explicitly configured probes after successful role-specific storage checks', async ({ onTestFinished }) => {
+  const dir = mkdtempSync(join(tmpdir(), 'preflight-ca-'));
+  onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  const ca = join(dir, 'ca.pem');
+  writeFileSync(ca, rootCertificates[0]);
+  const env: NodeJS.ProcessEnv = { ...startup, DETENT_STORAGE_PROFILE: 'production' };
+  for (const role of ['CONTROL', 'CLEARINGHOUSE', 'KILL_SWITCH']) {
+    const prefix = 'DETENT_' + role + '_MYSQL_';
+    for (const key of ['HOST', 'USER', 'PASSWORD', 'DATABASE']) env[prefix + key] = env['MYSQL_' + key];
+    env[prefix + 'SSL_CA'] = ca;
+  }
+  const request = vi.fn<typeof fetch>(async () => new Response(null, { status: 204 }));
+  const report = await runPreflight({ webhookHealthUrl: 'https://webhook.example' }, { env, fetch: request });
+  expect(report.ok).toBe(true);
+  expect(request).toHaveBeenCalledOnce();
+  expect(report.checks.at(-1)).toMatchObject({ name: 'webhook', status: 'ok', code: 'HTTP_204' });
+  expect(JSON.stringify(report)).not.toContain(startup.MYSQL_PASSWORD);
+});
+
+it('fails before optional network probes and never prints invalid keyring input', async () => {
+  const request = vi.fn<typeof fetch>();
+  const service = { id: 's', kind: 'http', origin: 'https://service.example' };
+  for (const override of [
+    { DETENT_KEYRING: undefined }, { DETENT_KEYRING: 'private-malformed' },
+    { DETENT_KEYRING: undefined, DETENT_KEYRING_FILE: '/missing/private-file' },
+    { DETENT_KEYRING_FILE: '/private-file' }, { DETENT_KEYRING: '{"services":[{"token":"private-value"}]}' },
+    { DETENT_KEYRING: JSON.stringify({ services: [service, service] }) },
+  ]) {
+    const report = await runPreflight({ webhookHealthUrl: 'https://webhook.example' }, {
+      env: { ...startup, ...override }, fetch: request,
+    });
+    expect(report.ok).toBe(false);
+    expect(report.checks).toContainEqual(expect.objectContaining({ code: 'INVALID_KEYRING' }));
+    expect(JSON.stringify(report)).not.toContain('private-');
+  }
+  expect(request).not.toHaveBeenCalled();
+});
+
+it('reports invalid owners, profile, MySQL role configuration and optional Lab settings independently', async () => {
+  for (const [name, value, code] of [
+    ['DETENT_ROOT_OWNERS', undefined, 'INVALID_ROOT_OWNERS'], ['DETENT_ROOT_OWNERS', ' , ', 'INVALID_ROOT_OWNERS'],
+    ['DETENT_ROOT_OWNERS', '[]', 'INVALID_ROOT_OWNERS'], ['DETENT_STORAGE_PROFILE', 'staging', 'INVALID_STORAGE_PROFILE'],
+    ['MYSQL_PASSWORD', ' ', 'INVALID_STORAGE_CONFIG'], ['MYSQL_PORT', '0', 'INVALID_STORAGE_CONFIG'],
+    ['DETENT_ALLOWED_LAB_IMAGES', 'bad image', 'INVALID_LAB_IMAGES'], ['DETENT_ALLOWED_LAB_IMAGES', '', 'INVALID_LAB_IMAGES'],
+    ['DETENT_ARTIFACT_PROXY_SOCKET', 'relative.sock', 'INVALID_ARTIFACT_SOCKET'],
+    ['DETENT_ARTIFACT_PROXY_SOCKET', import.meta.filename, 'INVALID_ARTIFACT_SOCKET'],
+  ] as const) {
+    const report = await runPreflight({}, { env: { ...startup, [name]: value } });
+    expect(report.ok).toBe(false);
+    expect(report.checks).toContainEqual(expect.objectContaining({ status: 'fail', code }));
+  }
+  const production = await runPreflight({}, { env: { ...startup, DETENT_STORAGE_PROFILE: 'production' } });
+  expect(production.checks.filter(c => c.status === 'fail').map(c => c.name))
+    .toEqual(['mysql.control', 'mysql.clearinghouse', 'mysql.kill_switch']);
 });

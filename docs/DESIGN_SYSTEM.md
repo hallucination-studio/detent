@@ -452,7 +452,7 @@ MySQL 命名锁不能替代外部 HTTP 请求的提交结果证明。对不可�
 
 当前受众与调用方密级上限必须同时通过。不得返回受限单元的 ID、数量、线程、负责人、签名正文或其他会话信息。
 
-`task_facts` 延续 [`runtime/src/mcp-server.ts`](../runtime/src/mcp-server.ts) 中的严格只读 Schema。
+`task_facts` 延续 `runtime/src/mcp-server.ts` 中的严格只读 Schema。
 
 - `units` 最多 100 项，保持字段长度上限。
 - `pendingApprovals` 必须与当前可见有效交付及授权范围取交集。
@@ -582,7 +582,7 @@ type OutboundPart =
 
 #### 三栏物理后果确认卡
 
-由 [`verification/src/card.ts`](../verification/src/card.ts) 的 `renderApprovalCard()` 生成。
+由 `verification/src/card.ts` 的 `renderApprovalCard()` 生成。
 
 维持三个独立、始终可见的机械证据区域。
 
@@ -722,13 +722,13 @@ type OutboundPart =
 
 #### DSH 最终回答
 
-[`runtime/src/dsh-runner.ts`](../runtime/src/dsh-runner.ts) 的 `extractTelemetry()` 优先使用 SDK 完成结果中的有效 `finalResponse`。
+`runtime/src/dsh-runner.ts` 的 `extractTelemetry()` 优先使用 SDK 完成结果中的有效 `finalResponse`。
 
 缺失时只取最后一条合格助手消息。排除工具调用、内部推理、中间过渡文本及不完整轮次。保留原有统计与诊断数据。
 
 不将多条助手中间消息拼接成人类最终回复。
 
-[`dsh/LAB_AGENTS.md`](../dsh/LAB_AGENTS.md) 保留原始工程边界，可追加以下三行极薄伙伴指令。
+`dsh/LAB_AGENTS.md` 保留原始工程边界，可追加以下三行极薄伙伴指令。
 
 ```text
 作为真诚、适应性强且略带幽默感的工程协作伙伴回应用户真实意图：兼顾同理心与坦诚，温和直接地指出关键误区而非生硬说教，自然匹配对方的语气与节奏。
@@ -744,12 +744,12 @@ type OutboundPart =
 
 | 触点 | 对应源码 | 呈现规范 |
 | --- | --- | --- |
-| Hub 校验与架构门禁 | [`verify-hub-repo.ts`](../scripts/verify-hub-repo.ts)、[`lint-guard.ts`](../scripts/lint-guard.ts) | 结论、问题位置、修复条件，保留规则与退出码 |
-| 演化 MR 审查 | [`evolution-gate.ts`](../gitlab/src/evolution-gate.ts) | 受影响文件、失败原因、可继续条件 |
-| 受保护作业 | [`run-protected-job.ts`](../scripts/run-protected-job.ts)、[`dispatcher.ts`](../gitlab/src/dispatcher.ts) | 保留机器原因码，隔离原始异常和敏感工件 |
-| 开放交付基准 | [`run-live-open-delivery.ts`](../scripts/run-live-open-delivery.ts) | 简洁呈现结果、耗时、确认和未确认情况 |
-| 验收驱动 | [`scripts/e2e/main.ts`](../scripts/e2e/main.ts) | 展示场景结果、耗时和阻断原因，保持 JSON 报告稳定 |
-| P0、健康检查和遥测 | [`kill-switch-server.ts`](../effects/src/kill-switch-server.ts)、[`telemetry.ts`](../runtime/src/telemetry.ts) | 保持原生结构化协议，不混入对话文案 |
+| Hub 校验与架构门禁 | `verify-hub-repo.ts`、[`lint-guard.ts`](../scripts/lint-guard.ts) | 结论、问题位置、修复条件，保留规则与退出码 |
+| 演化 MR 审查 | `evolution-gate.ts` | 受影响文件、失败原因、可继续条件 |
+| 受保护作业 | `run-protected-job.ts`、`dispatcher.ts` | 保留机器原因码，隔离原始异常和敏感工件 |
+| 开放交付基准 | `run-live-open-delivery.ts` | 简洁呈现结果、耗时、确认和未确认情况 |
+| 验收驱动 | `scripts/e2e/main.ts` | 展示场景结果、耗时和阻断原因，保持 JSON 报告稳定 |
+| P0、健康检查和遥测 | [`kill-switch-server.ts`](../effects/src/kill-switch-server.ts)、`telemetry.ts` | 保持原生结构化协议，不混入对话文案 |
 
 机器消费的 HTTP 状态码、JSON 协议、错误码和结构化 UTC 诊断保持稳定。
 
@@ -1263,22 +1263,22 @@ Detent 在该串回复：
 | `GitLabClient.upsertBotOverviewNote()` | 404 返回受控重发现信号，交由投影器重读合并后更新 |
 | `GitLabClient.setCoarseStateLabel()` | 写前验证受众，仅修改白名单标签差量，允许清理过期 Bot 状态 |
 | 新增 `gitlab/src/projection-snapshot.ts` | 兼容读取旧单元快照，生成签名交付快照与独立回复标记，严格限制大小和协议 |
-| [`gitlab/src/projector.ts`](../gitlab/src/projector.ts) `restore()` | 不解析人类标题、时间行和折叠结构。拒绝直接回插远端原始回执 Markdown |
+| `gitlab/src/projector.ts` `restore()` | 不解析人类标题、时间行和折叠结构。拒绝直接回插远端原始回执 Markdown |
 | `OverviewProjector.#write()` | 复用 Issue 命名锁、租约校验、一次逻辑查找和远端合并 |
 | `OverviewProjector.#publish()` | 只构造可见真实交付看板。空交付集合不创建看板 |
 | `OverviewProjector.updateUnit()` | 收紧会话与交付写入边界，阻止身份碰撞、过期写入与权威回执丢失 |
 | `OverviewProjector.readVisibleUnits()` | 合并受众允许的交付摘要及当前调用者会话摘要 |
 | `openUnitThreadIfNeeded()` | 只允许符合条件的权威交付事件创建或维护交付串 |
 | `resolveUnitThread()` | 先验证实时受众、权威完成、线程归属与能力，再 Resolve 或安全降级 |
-| [`gitlab/src/server.ts`](../gitlab/src/server.ts) `ControlPlaneInbox` | 将批次身份、领取前缀、租约持有者和代次传递至投递层，补齐跨 Pod 持久化去重 |
+| `gitlab/src/server.ts` `ControlPlaneInbox` | 将批次身份、领取前缀、租约持有者和代次传递至投递层，补齐跨 Pod 持久化去重 |
 | 新增 `gitlab/migrations/002_delivery_idempotency.sql` | 仅扩展 `inbox` 必要的传输去重字段及唯一约束，不新增表，不存展示文档 |
 | `createControlPlaneServer.webhook()` | 保留原始 Note ID、评论类型、内部属性和审批解析所需原始缩进，绑定稳定输入身份 |
 | `processEvent()` | 分离自然回复、审批、Pipeline 和回执路径。模型错误与发布错误分别捕获 |
 | `processEvent()` 回执分支 | 调用共享 `deriveReceiptOutcome()`，替换手工字符串拼接，禁止以 `unitId` 作标题 |
 | [`gitlab/src/approvals.ts`](../gitlab/src/approvals.ts) | 保留定位码正则，增加结构化有效批准行筛选，绑定真实登记结果 |
-| [`verification/src/card.ts`](../verification/src/card.ts) | 分离未登记预览和可执行批准卡。保留完整机械证明与严格异常投影 |
-| [`verification/src/oracles.ts`](../verification/src/oracles.ts) | 修复极值提取与排除原因遗漏，保留六维差分及未观测集合 |
-| [`runtime/src/mcp-server.ts`](../runtime/src/mcp-server.ts) | 区分预览与登记后的可执行文案，复用受众过滤事实，保持 MCP 机器结构与能力边界 |
+| `verification/src/card.ts` | 分离未登记预览和可执行批准卡。保留完整机械证明与严格异常投影 |
+| `verification/src/oracles.ts` | 修复极值提取与排除原因遗漏，保留六维差分及未观测集合 |
+| `runtime/src/mcp-server.ts` | 区分预览与登记后的可执行文案，复用受众过滤事实，保持 MCP 机器结构与能力边界 |
 
 回调的 HMAC 仅证明来源包络。清算账本签名及覆盖证据必须由受保护来源完成相应校验。展示快照的完整性签名不能替代清算证明。
 
@@ -1296,13 +1296,13 @@ Detent 在该串回复：
 | `server.ts` 失败兜底 | 根据白名单原因与可信影响范围选择自然、具体的失败表达 |
 | `verification/src/card.ts` `renderApprovalCard()` | 纵向三区、具体批准问题、紧凑样本和独立 AI 研判 |
 | `verification/src/card.ts` `renderReceiptCard()` | 聚合成功、异常尝试关联、空表隐藏和紧凑固定格式证据 |
-| [`verification/src/index.ts`](../verification/src/index.ts) | 导出共享结果判定及受控呈现接口 |
+| `verification/src/index.ts` | 导出共享结果判定及受控呈现接口 |
 | [`gitlab/src/index.ts`](../gitlab/src/index.ts) | 保留兼容入口，明确公开投影接口和受信构造边界 |
-| [`runtime/src/dsh-runner.ts`](../runtime/src/dsh-runner.ts) `extractTelemetry()` | 最终回答优先，禁止中间消息拼接 |
-| [`dsh/LAB_AGENTS.md`](../dsh/LAB_AGENTS.md) | 仅追加极薄自然表达约束，保留工程与安全边界 |
+| `runtime/src/dsh-runner.ts` `extractTelemetry()` | 最终回答优先，禁止中间消息拼接 |
+| `dsh/LAB_AGENTS.md` | 仅追加极薄自然表达约束，保留工程与安全边界 |
 | [`package.json`](../package.json) 与 [`package-lock.json`](../package-lock.json) | 引入并锁定必要 AST 依赖，核验构建、静态检查与镜像 |
-| [`scripts/e2e/gitlab-observer.ts`](../scripts/e2e/gitlab-observer.ts) | 支持分阶段预算、同次读取多对象判断、保留清理预算 |
-| [`scripts/e2e/scenarios/parallel-units.ts`](../scripts/e2e/scenarios/parallel-units.ts) | 切换为两条定格回复与一张纯交付看板的契约 |
+| `scripts/e2e/gitlab-observer.ts` | 支持分阶段预算、同次读取多对象判断、保留清理预算 |
+| `scripts/e2e/scenarios/parallel-units.ts` | 切换为两条定格回复与一张纯交付看板的契约 |
 
 ### 5.3 分层测试与目标实例核验
 
@@ -1320,7 +1320,7 @@ Detent 在该串回复：
 
 #### GitLab 并发与集成
 
-[`gitlab/tests/gitlab.test.ts`](../gitlab/tests/gitlab.test.ts)
+`gitlab/tests/gitlab.test.ts`
 
 - 保留三张业务表、五个互斥标签、原始正文、用户评论和非 Bot 标签不变。
 - 替换第 7 步、第 30 步、固定五列表格、空待决策和逐行高密级占位断言。
@@ -1332,7 +1332,7 @@ Detent 在该串回复：
 - 验证真实完整签名经 projector 与 client 写入后逐字保留。
 - 验证未知写入结果、失效租约、读取延迟和重复投递不产生第二条回复或第二张看板。
 
-[`gitlab/tests/receipt-projection.test.ts`](../gitlab/tests/receipt-projection.test.ts)
+`gitlab/tests/receipt-projection.test.ts`
 
 - 保留 100 次双 Pod 交错竞争、命名锁、一次逻辑查找和检查点单调。
 - 更新会话失败场景，不再自动创建额外异常串。
@@ -1348,29 +1348,29 @@ Detent 在该串回复：
 
 #### 验证与清算
 
-[`verification/tests/verification.test.ts`](../verification/tests/verification.test.ts)
+`verification/tests/verification.test.ts`
 
 - 保留七字段白名单精确相等与原始身份零泄漏。
 - 不再依赖旧五列表头及固定免责声明。
 - 验证每条异常的原因码、尝试关联、说明与签名仍然完整。
 - 覆盖未验证维度、模拟范围、负向实证与拒绝出卡。
 
-[`verification/tests/fault-injection-preference.test.ts`](../verification/tests/fault-injection-preference.test.ts)
+`verification/tests/fault-injection-preference.test.ts`
 
 - 保留跳过、不可替换、不可重放、真实原因码与检查点。
 - 已结清但未覆盖不能表达为全部完成。
 
-[`verification/tests/fault-injection-reconcile.test.ts`](../verification/tests/fault-injection-reconcile.test.ts)
+`verification/tests/fault-injection-reconcile.test.ts`
 
 - 逐项保留 `UNCERTAIN` 与 `RECONCILED_CONFIRMED`。
 - 验证同一尝试可进行可见关联，历史事件不重复计入当前待对账数。
 
-[`verification/tests/fault-injection-contention.test.ts`](../verification/tests/fault-injection-contention.test.ts)
+`verification/tests/fault-injection-contention.test.ts`
 
 - 保持并发与预算故障注入强度。
 - 呈现改动不得改变清算和执行结果。
 
-[`effects/tests/cross-grant-contract.test.ts`](../effects/tests/cross-grant-contract.test.ts)
+`effects/tests/cross-grant-contract.test.ts`
 
 - 保留跨授权累计预算和完整覆盖证明。
 - 将固定「完整覆盖」短语断言迁移到语义判定与证据完整性。
@@ -1378,7 +1378,7 @@ Detent 在该串回复：
 
 #### Runtime 与 MCP
 
-[`runtime/tests/delivery.test.ts`](../runtime/tests/delivery.test.ts)
+`runtime/tests/delivery.test.ts`
 
 - 取消必须恰好三个 `###` 标题的排版耦合。
 - 验证三个持续可见的机械区域。
@@ -1388,7 +1388,7 @@ Detent 在该串回复：
 - 无异常回执为零异常表。
 - 保留 `#323 → #324`、五工具、归档、独立评分及现场效果验证。
 
-[`runtime/tests/runtime.test.ts`](../runtime/tests/runtime.test.ts)
+`runtime/tests/runtime.test.ts`
 
 - 优先使用有效 `finalResponse`，仅在缺失时回退一次。
 - 不拼接多个助手过渡消息。
@@ -1403,7 +1403,7 @@ Detent 在该串回复：
 - 增加禁止由呈现面引入意图路由、新业务表与额外标签的反例。
 - 新增投递幂等字段不得演变为展示缓存或业务工作流状态。
 
-[`scripts/tests/e2e-driver.test.ts`](../scripts/tests/e2e-driver.test.ts)
+`scripts/tests/e2e-driver.test.ts`
 
 - 使用新的回复和看板夹具。
 - 模拟交付回执全部到达、第二轮回复尚未完成的中间状态。
@@ -1435,7 +1435,7 @@ HTML 预览不能证明真实提及、通知、审批和 Quick Action 行为。�
 
 ### 5.4 `parallel-units` 验收契约
 
-[`scripts/e2e/scenarios/parallel-units.ts`](../scripts/e2e/scenarios/parallel-units.ts) 验证真实双 Pod 并发投影和时间线协作。
+`scripts/e2e/scenarios/parallel-units.ts` 验证真实双 Pod 并发投影和时间线协作。
 
 **第一轮**
 
@@ -1567,7 +1567,7 @@ npm run e2e:live
 
 实测命令涉及真实测试目标、临时 Issue 和人工令牌。按仓库既有环境隔离、身份核验、预算和清理要求执行。
 
-[`scripts/contract-smoke.ts`](../scripts/contract-smoke.ts) 保留 JumpServer、跨授权清算、GitLab 并发投影和热会话边界。新测试必须纳入对应契约入口或全量检查，不能只提供未执行的独立样例。
+`scripts/contract-smoke.ts` 保留 JumpServer、跨授权清算、GitLab 并发投影和热会话边界。新测试必须纳入对应契约入口或全量检查，不能只提供未执行的独立样例。
 
 #### 实施顺序
 
@@ -1589,11 +1589,11 @@ npm run e2e:live
 | [`AGENTS.md`](../AGENTS.md) | 明确每轮一条自然回复、单写者交付看板、受众隔离和新版双轮 E2E |
 | [`design.md`](../design.md) | 将深度任务进度明确分配给所属回复或真实交付看板，保留单写者与零刷屏 |
 | [`docs/CORE.md`](CORE.md) | 更新协作对象职责、状态恢复及会话与交付分离 |
-| [`docs/modules/01-gitlab-workspace-ux.md`](modules/01-gitlab-workspace-ux.md) | 删除可选覆盖 Description 的表述，更新时间线、看板、Discussion、通知、恢复和卡片契约 |
-| [`docs/modules/02-dsh-isolated-runtime.md`](modules/02-dsh-isolated-runtime.md) | 更新最终回答提取、权限域和只读任务事实边界 |
-| [`docs/modules/03-capability-mcp-and-oracles.md`](modules/03-capability-mcp-and-oracles.md) | 更新验证预览、未知维度、样本覆盖与 AI 研判隔离 |
-| [`docs/modules/04-effect-clearinghouse-and-guards.md`](modules/04-effect-clearinghouse-and-guards.md) | 更新覆盖证明、异常关联、七字段白名单与结清语义 |
-| [`docs/MVP.md`](MVP.md) | 更新 V4 时间线验收、三条 Bot Note 和共享请求预算 |
+| `docs/modules/01-gitlab-workspace-ux.md` | 删除可选覆盖 Description 的表述，更新时间线、看板、Discussion、通知、恢复和卡片契约 |
+| `docs/modules/02-dsh-isolated-runtime.md` | 更新最终回答提取、权限域和只读任务事实边界 |
+| `docs/modules/03-capability-mcp-and-oracles.md` | 更新验证预览、未知维度、样本覆盖与 AI 研判隔离 |
+| `docs/modules/04-effect-clearinghouse-and-guards.md` | 更新覆盖证明、异常关联、七字段白名单与结清语义 |
+| `docs/MVP.md` | 更新 V4 时间线验收、三条 Bot Note 和共享请求预算 |
 | [`README.md`](../README.md) | 更新用户可见交互说明与部署要求 |
 | [`.env.example`](../.env.example) | 指明独立投影签名密钥、轮换与控制面配置，不写真实密钥 |
 | [`docs/DESIGN_SYSTEM.md`](DESIGN_SYSTEM.md) | 发布生效后同步实际状态，移除已经完成的迁移与待实施说明 |

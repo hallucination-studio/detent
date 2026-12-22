@@ -1,7 +1,7 @@
 import { createConnection, type RowDataPacket } from 'mysql2/promise';
-import { assertSafeJsonValue } from '../adapters/json-safety.ts';
+import { assertSafeJsonValue } from '../seal.ts';
 import type { Limits } from '../connectors/types.ts';
-import { sqlDialect, type ResolvedConnection } from './envelope.ts';
+import type { Service } from '../keyring/index.ts';
 import { scrub } from './http.ts';
 
 type Parameter = string | number | boolean | null;
@@ -24,7 +24,7 @@ const forbiddenTokens = new Set(['INSERT', 'UPDATE', 'DELETE', 'REPLACE', 'CREAT
 
 // Account grants and the read-only transaction are the authority. Reject ambiguous
 // syntax, executable comments, file I/O and locking statements before dispatch.
-function validateQuery(sql: string, database: string, schemas?: readonly string[]) {
+export function validateQuery(sql: string, database: string, schemas?: readonly string[]) {
   if (typeof sql !== 'string' || !sql.trim() || sql.includes('\0')) throw Error('INVALID_SQL');
   const tokens: string[] = [];
   const token = /\s+|\w+|./gy;
@@ -59,19 +59,9 @@ function validateQuery(sql: string, database: string, schemas?: readonly string[
     tokens.push(part === "'" ? '?' : part + content + part);
   }
   const [first] = tokens;
-  if (!first || !/^(?:SELECT|SHOW|DESCRIBE|EXPLAIN|WITH)$/i.test(first) ||
-      tokens.some(t => forbiddenTokens.has(t.toUpperCase())) ||
+  if (!first || !/^(?:SELECT|SHOW|DESCRIBE|EXPLAIN)$/i.test(first) ||
+      tokens.some(t => forbiddenTokens.has(t.replace(/^[`"]|[`"]$/g, '').toUpperCase())) ||
       /\bFOR\s+(?:SHARE|UPDATE)\b/i.test(tokens.join(' '))) throw Error('SQL_READ_ONLY');
-  if (/^WITH$/i.test(first)) {
-    // A SELECT inside the CTE alone does not make the outer statement a read.
-    let depth = 0, select = false;
-    for (const part of tokens) {
-      if (part === '(') depth++;
-      if (part === ')') depth--;
-      if (depth === 0 && /^SELECT$/i.test(part)) select = true;
-    }
-    if (!select) throw Error('SQL_READ_ONLY');
-  }
   if (!schemas) return;
   const check = (name: string) => {
     if (!schemas.includes(name)) throw Error('SCHEMA_DENIED');
@@ -105,38 +95,24 @@ const mysqlRead: SqlRunner = async ({ host, port, database, user, password, ca, 
   }
 };
 
-const drivers = new Map<string, SqlRunner>([['mysql', mysqlRead]]);
-
-export function registerSqlReadDriver(dialect: string, runner: SqlRunner): void {
-  if (!sqlDialect.safeParse(dialect).success || typeof runner !== 'function') throw Error('INVALID_SQL_DRIVER');
-  drivers.set(dialect, runner);
-}
-
-export function getSqlReadDriver(dialect: string): SqlRunner | undefined {
-  if (!sqlDialect.safeParse(dialect).success) throw Error('INVALID_SQL_DRIVER');
-  return drivers.get(dialect);
-}
-
-export async function executeSqlRead(connection: ResolvedConnection, req: SqlQueryRequest,
+export async function executeSqlRead(service: Service<'sql'>, req: SqlQueryRequest,
   options: { limits?: Partial<Limits>; extraSecrets?: readonly string[] } = {}): Promise<SqlQueryResult> {
-  const { envelope, readAuth, ca } = connection;
-  if (envelope.carrier !== 'sql') throw Error('WRONG_CARRIER');
-  const { host, port, database, allowedSchemas } = envelope;
+  const { host, port, database, allowedSchemas, username, password, ca } = service;
   validateQuery(req.sql, database, allowedSchemas);
   const params = req.params ?? [];
   if (!Array.isArray(params) || params.some(p => p !== null && typeof p !== 'boolean' && typeof p !== 'string' &&
       (typeof p !== 'number' || !Number.isFinite(p)))) throw Error('INVALID_SQL_PARAMS');
-  const run = connection.sqlRunner ?? getSqlReadDriver(envelope.dialect);
+  const run = service.sqlRunner ?? (service.dialect === 'mysql' ? mysqlRead : undefined);
   if (!run) throw Error('SQL_RUNNER_REQUIRED');
-  if (!readAuth?.username || !readAuth.password || envelope.sslCaEnv && !ca) throw Error('MISSING_READ_IDENTITY');
-  const timeoutMs = Math.min(envelope.defaultTimeoutMs, options.limits?.timeoutMs ?? Infinity);
-  const maxRows = Math.min(envelope.maxRows, options.limits?.maxRows ?? Infinity);
-  const maxBytes = Math.min(envelope.maxBytes, options.limits?.maxBytes ?? Infinity);
+  if (!username || !password || service.sslCaEnv && !ca) throw Error('MISSING_READ_IDENTITY');
+  const timeoutMs = Math.min(service.defaultTimeoutMs, options.limits?.timeoutMs ?? Infinity);
+  const maxRows = Math.min(service.maxRows, options.limits?.maxRows ?? Infinity);
+  const maxBytes = Math.min(service.maxBytes, options.limits?.maxBytes ?? Infinity);
   if (![timeoutMs, maxRows, maxBytes].every(n => Number.isSafeInteger(n) && n > 0)) throw Error('INVALID_LIMIT');
-  const secrets = [...connection.allSecrets, readAuth.password, ...options.extraSecrets ?? []];
+  const secrets = [...service.allSecrets, ...options.extraSecrets ?? []];
   try {
-    const result = await run({ sql: req.sql, params, host, port, database, user: readAuth.username, password: readAuth.password,
-      ca, requireTls: envelope.requireTls, readOnly: true, timeoutMs, maxRows, maxBytes, allowedSchemas });
+    const result = await run({ sql: req.sql, params, host, port, database, user: username, password,
+      ca, requireTls: service.requireTls, readOnly: true, timeoutMs, maxRows, maxBytes, allowedSchemas });
     if (!Array.isArray(result.rows)) throw Error('INVALID_RESULT');
     const rows: unknown[] = [];
     let bytes = 2;

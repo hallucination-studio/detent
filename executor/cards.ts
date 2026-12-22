@@ -1,96 +1,73 @@
-import { outbound, type OutboundPart } from '../gitlab/src/index.ts';
-import type { PreparedChange, Result } from './change.ts';
+import { outbound, redactOutbound, type OutboundPart } from '../gitlab/src/index.ts';
+import type { ActionProposal, ExecutionReceipt, GatewayActionRequest } from './contracts.ts';
 import { canonical } from './seal.ts';
 
-const literal = (value: string) => value.replace(/[`*<>\r\n\[\]\\]/g, ' ');
-const code = (value: string) => '`' + literal(value).trim() + '`';
-const actionLabel = (target: string, op: string) => target === op ? code(op) : code(target) + ' · ' + code(op);
+function field(value: string, signingKey: string) {
+  const clean = redactOutbound(value, [signingKey])
+    .replace(/\bBasic\s+[^\s,]+/gi, '[redacted]')
+    .replace(/(--[\w-]*(?:token|password|secret|key))\s+(?:"[^"]*"|'[^']*'|\S+)/gi, '$1 [redacted]');
+  return '`' + clean.replace(/[`\r\n<>]/g, ' ').trim() + '`';
+}
 
-function fileSummary(payload: unknown) {
-  const paths = new Set<string>();
-  for (const data of [payload, (payload as { candidate?: unknown })?.candidate]) {
-    if (!data || typeof data !== 'object') continue;
-    const { files, deleteFiles } = data as { files?: unknown; deleteFiles?: unknown };
-    if (files && typeof files === 'object' && !Array.isArray(files)) {
-      for (const path of Object.keys(files)) paths.add(path);
+function target(r: GatewayActionRequest) {
+  switch (r.carrier) {
+    case 'http': {
+      const keys = r.multipart?.map(part => part.name) ??
+        (r.body && typeof r.body === 'object' && !Array.isArray(r.body) ? Object.keys(r.body) : []);
+      return r.method + ' ' + r.path + (keys.length ? ' · ' + keys.slice(0, 16).join('、') : '');
     }
-    if (Array.isArray(deleteFiles)) for (const path of deleteFiles) if (typeof path === 'string') paths.add(path);
+    case 'ssh': return [r.targetHost ?? r.serviceId, r.assetId, r.command].filter(Boolean).join(' ');
+    case 'cli': return r.args.map((arg, i) => i && /^--[\w-]*(?:token|password|secret|key)$/i.test(r.args[i - 1])
+      ? '[redacted]' : JSON.stringify(arg)).join(' ');
+    case 'sql': return r.serviceId;
+    case 'git': {
+      const parts: (string | number)[] = [r.action];
+      if ('repo' in r && r.repo) parts.push(r.repo);
+      if ('mrIid' in r) parts.push('!' + r.mrIid);
+      if ('branch' in r) parts.push(r.branch);
+      if ('tagName' in r) parts.push(r.tagName);
+      if ('ref' in r && r.ref) parts.push(r.ref);
+      if (r.action === 'merge_mr') parts.push(r.expectedSourceSha);
+      if (r.action === 'push_files') parts.push(r.force ? '强制写入' : '写入', r.changes.length + ' 个文件',
+        ...r.changes.slice(0, 8).map(c => (c.content === null ? '删除 ' : '') + c.path));
+      if (r.action === 'create_project') parts.push(r.name);
+      if (r.action === 'configure_webhook') parts.push(new URL(r.url).host);
+      return parts.join(' ');
+    }
   }
-  if (!paths.size) return '';
-  return '涉及文件（' + paths.size + ' 项）：' + [...paths].sort().slice(0, 8).map(code).join('、') +
-    (paths.size > 8 ? ' 等 ' + paths.size + ' 项' : '');
 }
 
-function cliSummary(payload: unknown) {
-  const candidates = [payload, (payload as { cliPreview?: unknown })?.cliPreview];
-  for (const data of candidates) {
-    if (!data || typeof data !== 'object' || Array.isArray(data)) continue;
-    const { binary, args, cwd, target } = data as {
-      binary?: unknown; args?: unknown; cwd?: unknown; target?: unknown;
-    };
-    if (typeof binary !== 'string' || !binary.startsWith('/')) continue;
-    const renderedArgs = Array.isArray(args)
-      ? args.map(a => code(typeof a === 'string' ? a : JSON.stringify(a))).join(' ')
-      : '';
-    const details = [
-      '命令：' + code(binary) + (renderedArgs ? ' ' + renderedArgs : ''),
-      ...(typeof cwd === 'string' && cwd ? ['工作目录：' + code(cwd)] : []),
-      ...(typeof target === 'string' && target ? ['目标：' + code(target)] : []),
-    ];
-    return details.join('；');
-  }
-  return '';
-}
-
-export function renderApprovalCard(c: PreparedChange, registered: boolean, key: string, progress?: { approvedCount: number; requiredCount: number }): OutboundPart[] {
-  const rule = c.condition;
-  const deadline = c.expiresAt.slice(0, 19).replace('T', ' ') + ' UTC';
-  const where = c.owner.channel === 'cli' ? '在当前终端' : '在这条讨论里';
-  const condition = rule ? '仅当 ' + rule.source + ' 从授权后连续 ' + rule.windows + ' 个完整窗口都高于 ' +
-    rule.threshold + '，才退回固定锚点一次。每窗 ' + rule.windowMs / 1000 + ' 秒，须有 ' + rule.samples + ' 个样本。' : '';
-  const decision = registered ? '确认执行 ' + code(c.operation) + '，请在 ' + deadline + ' 前' + where +
-    '单独回复 `同意 ' + c.id + '`（取消请回复 `拒绝 ' + c.id + '`）。' : '正在核对讨论串，暂不能批准。';
-  const raw = canonical(c.payload);
-  const required = progress?.requiredCount ?? c.minApprovers ?? 1;
-  const count = progress?.approvedCount ?? 0;
-  const facts = [
-    '**预计会发生什么**\n\n' + actionLabel(c.target, c.operation) + '。' + literal(c.impact) + condition,
-    cliSummary(c.payload),
-    fileSummary(c.payload),
-    '**哪些边界已锁定**\n\n只允许这个目标和这份内容，最多 ' + c.units + ' 项。其他目标没有授权。基线 ' +
-      literal(c.expectedVersion.slice(0, 16)) + ' 或保护状态变化就停。',
-    '**还有哪些没验证**\n\n' + literal(c.unknowns) + '。业务恢复还要独立复查。已核实的止血或退路是' + literal(c.stop) + '。',
-    decision + (registered && required > 1 ? '\n\n已有 ' + count + ' 人同意，还差 ' + (required - count) + ' 位独立审批人。' : ''),
+export function renderApprovalCard(p: ActionProposal, registered: boolean, signingKey: string,
+  progress?: { approvedCount: number; requiredCount: number }): OutboundPart[] {
+  const safe = (s: string) => field(s, signingKey);
+  const remaining = Math.max(0, (progress?.requiredCount ?? p.minApprovers) - (progress?.approvedCount ?? 0));
+  const when = p.expiresAt.slice(0, 19).replace('T', ' ') + ' UTC';
+  const instructions = !registered ? '讨论串还未登记，暂不能批准。' : !remaining ? '已收到所需批准。' :
+    '还需要 ' + remaining + ' 位独立审批人。请在 ' + when + ' 前单独回复 ' + safe('同意 ' + p.id) +
+    ' 或 ' + safe('拒绝 ' + p.id) + '。';
+  const body = [
+    '**预计会发生什么**\n\n' + safe(p.serviceId) + ' 将执行 ' + safe(target(p.frozenRequest)) + '。\n\n申请说明为 ' + safe(p.summary) + '。',
+    '**哪些边界已锁定**\n\n范围为 ' + safe(p.resourceScope) + '，仅授权请求 ' + safe(p.requestDigest.slice(0, 16)) + ' 一次。' +
+      (p.baselineDigest ? '预检摘要为 ' + safe(p.baselineDigest.slice(0, 16)) + '，现场变化就停。' : ''),
+    '**还有哪些没验证**\n\n' + safe(p.unknowns) + (p.rollbackHint ? ' 申请方建议的退路为 ' + safe(p.rollbackHint) + '。' : ' 尚未提供退路。'),
+    instructions,
   ];
-  const preview: OutboundPart[] = [];
-  if (Buffer.byteLength(raw) <= 48 * 1024) {
-    const pretty = JSON.stringify(JSON.parse(raw), null, 2);
-    const formatted = Buffer.byteLength(pretty) <= 48 * 1024 ? pretty : raw;
-    preview.push(...outbound.details('查看冻结变更载荷（敏感值已隐藏）', [outbound.prose('~~~json\n' + formatted + '\n~~~')]));
-  } else facts.push('冻结内容较大。本卡仅列出路径和签名，请按编号核对执行端保存的完整变更后再决定。');
-  return [outbound.prose(facts.filter(Boolean).join('\n\n')), ...preview, ...outbound.evidence(canonical(c), key)];
+  return [outbound.prose(body.join('\n\n')), ...outbound.evidence(canonical(p), signingKey)];
 }
 
-export function renderReceiptCard(c: PreparedChange, result: Result, key: string, options?: { asyncRunning?: boolean }): OutboundPart[] {
-  const { execution, receipt, delivery } = result;
-  const candidate = c.payload && typeof c.payload === 'object' && 'createBranch' in c.payload &&
-    'openRequestAgainst' in c.payload && 'merge' in c.payload && c.payload.merge === false;
-  const summary = {
-    waiting: '已取得条件授权，尚未满足全部条件，没有发出请求。观察截止到 ' +
-      c.expiresAt.slice(0, 19).replace('T', ' ') + ' UTC。',
-    confirmed: candidate ? delivery === 'done' ? '**已核实合并请求。** 执行端没有合入代码，业务状态仍需独立复查。' :
-      '**已提出候选，交付未完成。** 尚未核实合并请求的当前状态。' :
-      delivery === 'done' ? '**执行成功，独立复查已确认业务恢复。**' :
-        '**执行成功，交付未完成**。独立复查还不能确认业务恢复。',
-    stale: '前提发生变化，原批准已失效。请重新核对现场和预览。',
-    failed: receipt ? '目标已明确拒绝，确认没有生效。' : '本次未取得发送资格，没有发出请求。请先核对预算和已有尝试。',
-    partial: '只有部分变更已确认，剩余部分待查证。请勿整批重发。',
-    unknown: options?.asyncRunning ? '**正在执行远端作业，宿主正在后台自动跟进回执与健康探针……** 请勿重复提交，终态确认后本卡将自动刷新。' :
-      '**还不能确认是否生效，请勿重发。** 先按原编号查证目标回执。',
-  }[execution];
-  const count = receipt ? '已确认生效 ' + receipt.appliedCount + ' / ' + receipt.totalCount + ' 项。' : '';
-  const advance = receipt?.evidenceSummary.startsWith('CONCURRENT_TARGET_ADVANCE:') ?
-    '合并时目标分支已前移，实际第一父提交为 ' + receipt.evidenceSummary.split(':')[1].slice(0, 12) + '。请复核合并结果。' : '';
-  const body = summary + advance + '\n\n' + actionLabel(c.target, c.operation) + '。' + count + '复查请单独输入 `查证 ' + c.id + '`。';
-  return [outbound.prose(body), ...outbound.evidence(canonical({ id: c.id, result }), key)];
+export function renderReceiptCard(p: ActionProposal, receipt: ExecutionReceipt, signingKey: string): OutboundPart[] {
+  if (p.id !== receipt.proposalId || p.effectId !== receipt.effectId || p.requestDigest !== receipt.requestDigest)
+    throw Error('RECEIPT_MISMATCH');
+  const status = {
+    waiting: '仍在等待执行。',
+    stale: '前提已变化，原批准已失效。请重新核对现场。',
+    failed: '执行失败。请先核对目标回执。',
+    partial: '只确认了部分变更，请勿整批重发。',
+    unknown: '还不能确认是否生效。请勿重发，先按原编号查证。',
+    confirmed: '目标已确认执行。业务结果仍需独立复查。',
+  }[receipt.status];
+  const body = '**' + status + '**\n\n' + field(p.id, signingKey) + ' · ' + field(p.serviceId, signingKey) +
+    '，已确认 ' + receipt.appliedCount + ' / ' + receipt.totalCount + ' 项。\n\n记录时间为 ' +
+    field(receipt.executedAt, signingKey) + '。';
+  return [outbound.prose(body), ...outbound.evidence(canonical({ id: p.id, receipt }), signingKey)];
 }

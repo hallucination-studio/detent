@@ -6,7 +6,7 @@ import {
 } from '../../storage/src/index.js';
 import type {
   AggregateReceipt, Anchor, Attempt, ChangeCoverage, CoverageRequirement, Grant, ItemException, ExceptionInput, Preparation,
-  PolicyEpochState, Receipt, Reservation, Settlement, Signed,
+  Receipt, Reservation, Settlement, Signed,
 } from './types.js';
 
 function requireValid(condition: unknown, code: string): asserts condition {
@@ -20,7 +20,6 @@ const nextChain = (prevHex: string, seq: number, bodyBytes: Buffer) =>
 const id = (value: string) => encodeUtf8(value, 256);
 const text = (value: string) => encodeUtf8(value, MAX_TEXT_ID_BYTES);
 const digest = (value: string) => encodeUtf8(value, 64);
-const business = (value: string) => encodeUtf8(value, 512);
 
 type Row = Record<string, unknown>;
 type StoredGrant = Grant & { revoked: boolean };
@@ -40,13 +39,6 @@ type AuditHead = {
   checkpointExceptionCount: number;
 };
 
-async function policyState(tx: MysqlExecutor, lockMode: 'none' | 'share' | 'update' = 'share'): Promise<PolicyEpochState> {
-  const clause = lockMode === 'update' ? ' FOR UPDATE' : lockMode === 'share' ? ' FOR SHARE' : '';
-  const [row] = await tx.query(`SELECT policy_epoch, policy_digest FROM ledger_heads WHERE resource_scope=X''${clause}`);
-  return { policyEpoch: safeNumber(row.policy_epoch),
-    policyDigest: row.policy_digest === null ? null : decodeHexDigest(row.policy_digest) };
-}
-
 function attempt(row: Row): Attempt {
   return {
     attemptId: decodeUtf8(row.attempt_id), reservationId: decodeUtf8(row.reservation_id),
@@ -54,13 +46,7 @@ function attempt(row: Row): Attempt {
     fencingEpoch: safeNumber(row.fencing_epoch), effectId: decodeUtf8(row.effect_id),
     targetDigest: decodeUtf8(row.target_digest), state: decodeUtf8(row.state) as Attempt['state'],
     totalCount: safeNumber(row.total_count), appliedCount: safeNumber(row.applied_count),
-    stepOrdinal: safeNumber(row.step_ordinal),
     ...(row.dispatched_at != null && { dispatchedAt: fromMysqlUtcDatetime(row.dispatched_at) }),
-    ...(row.output_json != null && { verifiedOutput: JSON.parse(decodeUtf8(row.output_json)) }),
-    ...(row.output_digest != null && { outputDigest: decodeUtf8(row.output_digest) }),
-    ...(row.business_key === null ? {} : { businessKey: decodeUtf8(row.business_key) }),
-    ...(row.intent_digest === null ? {} : { intentDigest: decodeUtf8(row.intent_digest) }),
-    ...(row.resource_keys_json === null ? {} : { resourceKeys: JSON.parse(decodeUtf8(row.resource_keys_json)) }),
   };
 }
 
@@ -70,24 +56,14 @@ function activeGrant(grant: StoredGrant, nowIso = new Date().toISOString()) {
   return grant;
 }
 
-function keysOf(steps: Grant['steps']) {
-  if (steps?.some(s => s.resourceKeys !== undefined))
-    return [...new Set(steps.flatMap(s => s.resourceKeys ?? []))];
-}
-
 function decodeGrant(row: Row, scopeColumn = 'resource_scope'): StoredGrant {
-  const policyEpoch = safeNumber(row.policy_epoch);
-  const steps: Grant['steps'] = row.steps_json === null ? undefined : JSON.parse(decodeUtf8(row.steps_json));
-  const resourceKeys = keysOf(steps);
   return {
     grantId: decodeUtf8(row.grant_id), issueRef: decodeUtf8(row.issue_ref), resourceScope: decodeUtf8(row[scopeColumn]),
     changeDigest: decodeUtf8(row.change_digest), authorizedTargetsDigest: decodeUtf8(row.authorized_targets_digest),
     grantedBudget: safeNumber(row.granted_budget), expiresAt: fromMysqlUtcDatetime(row.expires_at),
     approverId: decodeUtf8(row.approver_id), authorization: decodeUtf8(row.authorization),
     singleUse: !!safeNumber(row.single_use), revoked: !!safeNumber(row.revoked),
-    ...(policyEpoch ? { policyEpoch } : {}),
     ...(row.approval_note_ref === null ? {} : { approvalNoteRef: decodeUtf8(row.approval_note_ref) }),
-    ...(steps && { steps }), ...(resourceKeys && { resourceKeys }),
   };
 }
 
@@ -201,7 +177,7 @@ async function lockReservationFast(tx: MysqlExecutor, scope: string, grantId: st
     const [row] = await tx.query(`SELECT STRAIGHT_JOIN h.fencing_epoch AS head_epoch,
       g.grant_id, g.issue_ref, g.resource_scope AS g_scope, g.change_digest, g.authorized_targets_digest,
       g.granted_budget, g.expires_at, g.approver_id, g.authorization, g.single_use, g.revoked,
-      g.policy_epoch, g.approval_note_ref, g.steps_json,
+      g.approval_note_ref,
       r.reservation_id, r.grant_id AS r_grant_id, r.resource_scope AS r_scope, r.fencing_epoch,
       r.requested_budget, r.free_units, r.consumed, r.released, r.state
       FROM ledger_heads h
@@ -223,9 +199,8 @@ async function lockAttemptFast(tx: MysqlExecutor, attemptId: string, binding?: A
     const [row] = await tx.query(`SELECT STRAIGHT_JOIN h.fencing_epoch AS head_epoch,
       g.grant_id, g.issue_ref, g.resource_scope AS g_scope, g.change_digest, g.authorized_targets_digest,
       g.granted_budget, g.expires_at, g.approver_id, g.authorization, g.single_use, g.revoked,
-      g.policy_epoch, g.approval_note_ref, g.steps_json,
-      a.dispatched_at, a.output_json, a.output_digest,
-      a.step_ordinal, a.business_key, a.intent_digest, a.resource_keys_json,
+      g.approval_note_ref,
+      a.dispatched_at,
       a.attempt_id, a.reservation_id, a.resource_scope,
       a.fencing_epoch, a.effect_id, a.target_digest, a.state, a.total_count, a.applied_count
       ${withAuditHead ? ', ah.receipt_seq, ah.exception_seq, ah.checkpoint_seq, ah.receipt_chain_digest, ah.exception_chain_digest, ah.checkpoint_digest, ah.checkpoint_receipt_seq, ah.checkpoint_exception_seq' : ''}
@@ -295,54 +270,22 @@ export class EffectClearinghouse {
   #read<T>(action: (tx: MysqlExecutor) => Promise<T>) { return this.#transaction(action, true); }
   #write<T>(action: (tx: MysqlExecutor) => Promise<T>) { return this.#transaction(action, false); }
 
-  currentPolicyEpoch(): Promise<PolicyEpochState> {
-    return this.#read(tx => policyState(tx, 'none'));
-  }
-
-  async advancePolicyEpoch(expectedPriorEpoch: number, policyDigestHex: string): Promise<PolicyEpochState> {
-    requireValid(/^[a-f0-9]{64}$/.test(policyDigestHex), 'INVALID_POLICY_DIGEST');
-    return this.#write(async tx => {
-      const { policyEpoch } = await policyState(tx, 'update');
-      requireValid(policyEpoch === expectedPriorEpoch && units(policyEpoch + 1), 'POLICY_EPOCH_CONFLICT');
-      await tx.execute("UPDATE ledger_heads SET policy_epoch=?,policy_digest=? WHERE resource_scope=X''",
-        [policyEpoch + 1, encodeHexDigest(policyDigestHex)]);
-      return { policyEpoch: policyEpoch + 1, policyDigest: policyDigestHex };
-    });
-  }
-
   async issueGrant(input: Grant) {
     const g = structuredClone(input);
     await this.#write(async tx => {
       requireValid(units(g.grantedBudget) && Number.isFinite(Date.parse(g.expiresAt)) &&
         g.grantId && g.issueRef && g.approverId && g.changeDigest && g.authorizedTargetsDigest && g.resourceScope,
         'INVALID_GRANT');
-      if (g.steps !== undefined) {
-        requireValid(Array.isArray(g.steps) && g.steps.length, 'INVALID_GRANT_STEPS');
-        for (const [i, step] of g.steps.entries()) {
-          requireValid(step?.stepOrdinal === i && step.effectId?.trim() && step.targetDigest?.trim(), 'INVALID_GRANT_STEPS');
-          if (step.resourceKeys !== undefined) requireValid(Array.isArray(step.resourceKeys) &&
-            step.resourceKeys.length <= 64 && step.resourceKeys.every((k: unknown) => typeof k === 'string' && k.trim()),
-          'INVALID_RESOURCE_KEYS');
-          const prior = step.dependsOnStepOrdinal;
-          requireValid(prior === undefined || (Number.isInteger(prior) && prior >= 0 && prior < i), 'INVALID_GRANT_STEPS');
-        }
-      }
-      if (g.resourceKeys !== undefined)
-        requireValid(JSON.stringify(g.resourceKeys) === JSON.stringify(keysOf(g.steps)), 'INVALID_RESOURCE_KEYS');
       requireValid(g.approvalNoteRef === undefined || g.approvalNoteRef.trim(), 'INVALID_GRANT');
       const note = g.approvalNoteRef === undefined ? null : id(g.approvalNoteRef);
       await lockScope(tx, g.resourceScope, true);
-      if (g.policyEpoch !== undefined) {
-        requireValid(g.policyEpoch === (await policyState(tx)).policyEpoch, 'STALE_POLICY_EPOCH');
-      }
       try {
         await tx.execute(`INSERT INTO grants (grant_id,issue_ref,resource_scope,change_digest,authorized_targets_digest,
-          granted_budget,expires_at,approver_id,authorization,single_use,policy_epoch,approval_note_ref,steps_json)
-          VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+          granted_budget,expires_at,approver_id,authorization,single_use,approval_note_ref)
+          VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
         [id(g.grantId), text(g.issueRef), text(g.resourceScope), digest(g.changeDigest), digest(g.authorizedTargetsDigest),
           g.grantedBudget, toMysqlUtcDatetime(g.expiresAt), encodeUtf8(g.approverId, 8192),
-          g.authorization ?? '', Number(g.singleUse ?? false), g.policyEpoch ?? 0, note,
-          g.steps ? encodeJsonBlob(g.steps, 16384) : null]);
+          g.authorization ?? '', Number(g.singleUse ?? false), note]);
       } catch (error) {
         if (note && isDuplicateKey(error) &&
           (await tx.query('SELECT 1 FROM grants WHERE approval_note_ref=?', [note])).length)
@@ -430,7 +373,7 @@ export class EffectClearinghouse {
       [id(r.reservationId), id(r.grantId), text(r.resourceScope), epoch, r.requestedBudget, first ? 0 : r.requestedBudget]);
       if (first) {
         requireValid(first.attemptId && first.effectId && first.targetDigest, 'INVALID_ALLOCATION');
-        await this.#insert(tx, grant, [{ ...first, grantId: r.grantId, reservationId: r.reservationId,
+        await this.#insert(tx, [{ ...first, grantId: r.grantId, reservationId: r.reservationId,
           resourceScope: r.resourceScope, fencingEpoch: epoch, totalCount: r.requestedBudget }]);
       }
       return epoch;
@@ -464,76 +407,19 @@ export class EffectClearinghouse {
       requireValid(r.state === 'RESERVED' && units(n) && n <= r.free, 'INVALID_ALLOCATION');
       await tx.execute('UPDATE budget_reservations SET free_units=free_units-CAST(? AS UNSIGNED) WHERE reservation_id=?',
         [String(n), id(p.reservationId)]);
-      await this.#insert(tx, grant, rows);
+      await this.#insert(tx, rows);
     });
   }
 
-  async #insert(tx: MysqlExecutor, grant: Grant, rows: Allocation[]) {
-    const holders = new Map<string, string>();
-    const businesses = new Map<string, string | undefined>();
-    for (const row of rows) {
-      const ordinal = row.stepOrdinal ?? 0;
-      requireValid(Number.isInteger(ordinal) && ordinal >= 0 && ordinal <= 0xffffffff, 'INVALID_ALLOCATION');
-      if (grant.steps) {
-        const step = grant.steps[ordinal];
-        requireValid(step && step.stepOrdinal === row.stepOrdinal && step.effectId === row.effectId &&
-          step.targetDigest === row.targetDigest, 'STEP_MISMATCH');
-        if (step.resourceKeys) requireValid(JSON.stringify(step.resourceKeys) === JSON.stringify(row.resourceKeys ?? []),
-          'STEP_MISMATCH');
-        if (step.dependsOnStepOrdinal !== undefined) {
-          const prior = await tx.query(`SELECT 1 FROM effect_attempts WHERE grant_id=? AND step_ordinal=?
-            AND state='CONFIRMED' LIMIT 1`, [id(row.grantId), step.dependsOnStepOrdinal]);
-          requireValid(prior.length, 'STEP_DEPENDENCY_UNMET');
-        }
-      }
-      if (row.businessKey !== undefined) {
-        requireValid(row.businessKey.trim(), 'INVALID_ALLOCATION');
-        if (businesses.has(row.businessKey)) {
-          requireValid(businesses.get(row.businessKey) === row.intentDigest, 'BUSINESS_KEY_CONFLICT');
-          throw Error('DUPLICATE_EFFECT');
-        }
-        businesses.set(row.businessKey, row.intentDigest);
-      }
-      if (row.resourceKeys !== undefined) {
-        requireValid(Array.isArray(row.resourceKeys), 'INVALID_RESOURCE_KEYS');
-        row.resourceKeys = [...new Set(row.resourceKeys.map(key => {
-          requireValid(typeof key === 'string' && key.trim(), 'INVALID_RESOURCE_KEYS');
-          return key.trim();
-        }))].sort();
-        requireValid(row.resourceKeys.length <= 64, 'INVALID_RESOURCE_KEYS');
-        for (const key of row.resourceKeys) {
-          requireValid(!holders.has(key) || holders.get(key) === row.attemptId, 'RESOURCE_KEY_BUSY');
-          holders.set(key, row.attemptId);
-        }
-      }
-    }
-    if (holders.size) {
-      for (const key of [...holders.keys()].sort()) await lockScope(tx, 'rk:' + key, true);
-      const open = await tx.query(`SELECT attempt_id,resource_keys_json FROM effect_attempts
-        WHERE state IN ('PREPARED','MAY_HAVE_APPLIED','PARTIAL') AND resource_keys_json IS NOT NULL`);
-      for (const item of open) {
-        const keys: string[] = JSON.parse(decodeUtf8(item.resource_keys_json));
-        requireValid(!keys.some(key => holders.has(key) && holders.get(key) !== decodeUtf8(item.attempt_id)),
-          'RESOURCE_KEY_BUSY');
-      }
-    }
+  async #insert(tx: MysqlExecutor, rows: Allocation[]) {
     try {
       await tx.execute(`INSERT INTO effect_attempts (attempt_id,reservation_id,grant_id,resource_scope,fencing_epoch,
-        effect_id,target_digest,state,total_count,step_ordinal,business_key,intent_digest,resource_keys_json)
-        VALUES ${rows.map(() => "(?,?,?,?,?,?,?,'PREPARED',?,?,?,?,?)").join(',')}`,
+        effect_id,target_digest,state,total_count)
+        VALUES ${rows.map(() => "(?,?,?,?,?,?,?,'PREPARED',?)").join(',')}`,
       rows.flatMap(row => [id(row.attemptId), id(row.reservationId), id(row.grantId), text(row.resourceScope),
-        row.fencingEpoch, text(row.effectId), digest(row.targetDigest), row.totalCount, row.stepOrdinal ?? 0,
-        row.businessKey === undefined ? null : business(row.businessKey),
-        row.intentDigest === undefined ? null : digest(row.intentDigest),
-        row.resourceKeys ? encodeJsonBlob(row.resourceKeys, 8192) : null]));
+        row.fencingEpoch, text(row.effectId), digest(row.targetDigest), row.totalCount]));
     } catch (error) {
       if (!isDuplicateKey(error)) throw error;
-      for (const [key, value] of businesses) {
-        const [match] = await tx.query('SELECT intent_digest FROM effect_attempts WHERE active_business_key=?',
-          [business(key)]);
-        if (match) requireValid((match.intent_digest === null ? undefined : decodeUtf8(match.intent_digest)) === value,
-          'BUSINESS_KEY_CONFLICT');
-      }
       throw Error('DUPLICATE_EFFECT');
     }
   }
@@ -564,8 +450,6 @@ export class EffectClearinghouse {
       requireValid(a.fencingEpoch === fencingEpoch && epoch === fencingEpoch, 'STALE_FENCING_EPOCH');
       requireValid(a.state === 'PREPARED', 'INVALID_TRANSITION');
       activeGrant(grant);
-      if (grant.policyEpoch !== undefined)
-        requireValid(grant.policyEpoch === (await policyState(tx)).policyEpoch, 'STALE_POLICY_EPOCH');
       await tx.execute("UPDATE effect_attempts SET state='MAY_HAVE_APPLIED', dispatched_at=UTC_TIMESTAMP(3) WHERE attempt_id=?", [id(attemptId)]);
     });
   }
@@ -632,13 +516,6 @@ export class EffectClearinghouse {
   async settleAttempt(input: Settlement, exception?: Pick<ExceptionInput, 'kind' | 'reasonCode' | 'detail'>,
     binding?: AttemptBinding): Promise<Receipt> {
     const s = { ...input };
-    const output = s.verifiedOutput;
-    requireValid(output === undefined && s.outputDigest === undefined ||
-      s.outcome === 'CONFIRMED' && output !== null && typeof output === 'object' && !Array.isArray(output) &&
-      [Object.prototype, null].includes(Object.getPrototypeOf(output)) && typeof output.toJSON !== 'function' &&
-      typeof s.outputDigest === 'string' && /^[a-f0-9]{64}$/.test(s.outputDigest), 'INVALID_SETTLEMENT');
-    const outputBlob = output ? encodeJsonBlob(output, 16384) : null;
-    const outputDigestBuf = s.outputDigest ? digest(s.outputDigest) : null;
     const report = exception && { kind: exception.kind, reasonCode: exception.reasonCode, detail: exception.detail };
     return this.#write(async tx => {
       const { a, grant, head: lockedHead } = await lockAttemptFast(tx, s.attemptId, binding, true);
@@ -657,9 +534,8 @@ export class EffectClearinghouse {
       const charge = (outcome === 'CLOSED_WITH_REMAINDER' ? total : n) - a.appliedCount;
       await tx.execute(`UPDATE budget_reservations r JOIN effect_attempts a ON a.reservation_id=r.reservation_id
         SET r.consumed=r.consumed+CAST(? AS UNSIGNED), r.released=r.released+CAST(? AS UNSIGNED),
-          a.state=?, a.applied_count=?, a.output_json=COALESCE(?, a.output_json),
-          a.output_digest=COALESCE(?, a.output_digest) WHERE a.attempt_id=?`,
-      [String(charge), String(release), outcome, n, outputBlob, outputDigestBuf, id(a.attemptId)]);
+          a.state=?, a.applied_count=? WHERE a.attempt_id=?`,
+      [String(charge), String(release), outcome, n, id(a.attemptId)]);
       const head = lockedHead ?? await this.#auditHead(tx, true);
       const seq = head.receiptCount + 1;
       requireValid(units(seq), 'AUDIT_SEQUENCE_OVERFLOW');
@@ -668,7 +544,6 @@ export class EffectClearinghouse {
         effectId: a.effectId, targetDigest: a.targetDigest, reservationId: a.reservationId,
         fencingEpoch: a.fencingEpoch, changeDigest: grant.changeDigest,
         authorizedTargetsDigest: grant.authorizedTargetsDigest, outcome, appliedCount: n,
-        ...(s.outputDigest && { outputDigest: s.outputDigest }),
         totalCount: total, evidenceDigest: s.evidenceDigest, evidenceSummary: s.evidenceSummary,
       });
       const body = encodeJsonBlob(receipt, 8192);

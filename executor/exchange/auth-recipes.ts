@@ -1,7 +1,8 @@
 import { createHash, createHmac, createPrivateKey, createSign, randomUUID } from 'node:crypto';
 import { responseBytes } from '../connectors/types.ts';
 import { digest } from '../seal.ts';
-import { isPermittedConnectionOrigin, type AuthRecipe } from './envelope.ts';
+import type { AuthRecipe } from '../contracts.ts';
+import { isPermittedKeyringOrigin } from '../keyring/origin.ts';
 
 function encodeRfc3986(value: string): string {
   return encodeURIComponent(value).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
@@ -93,7 +94,7 @@ export async function exchangeOAuth2PrivateKeyJwt(
 async function exchangeToken(recipe: OAuthRecipe, values: Record<string, string>, options: TokenOptions,
   createForm: (now: number) => Record<string, string>, authorization?: string) {
   const { tokenUrl } = recipe;
-  if (!isPermittedConnectionOrigin(tokenUrl, options)) throw Error('INVALID_TOKEN_URL');
+  if (!isPermittedKeyringOrigin(tokenUrl, options)) throw Error('INVALID_TOKEN_URL');
   const now = options.now ?? Date.now;
   const cacheKey = tokenCacheKey(recipe, values, options);
   const cached = oauthTokenCache.get(cacheKey);

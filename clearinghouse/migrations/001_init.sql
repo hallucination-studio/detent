@@ -28,7 +28,9 @@ CREATE TABLE grants (
   granted_budget BIGINT UNSIGNED NOT NULL,
   expires_at DATETIME(3) NOT NULL,
   approver_id VARBINARY(8192) NOT NULL,
-  authorization VARCHAR(16) NOT NULL DEFAULT '',
+  authorization VARCHAR(32) NOT NULL DEFAULT '',
+  approval_note_ref VARBINARY(256) NULL,
+  UNIQUE KEY approval_once (approval_note_ref),
   single_use TINYINT UNSIGNED NOT NULL DEFAULT 0,
   revoked TINYINT UNSIGNED NOT NULL DEFAULT 0,
   UNIQUE KEY grant_binding (grant_id, resource_scope),
@@ -78,6 +80,7 @@ CREATE TABLE effect_attempts (
   total_count BIGINT UNSIGNED NOT NULL,
   applied_count BIGINT UNSIGNED NOT NULL DEFAULT 0,
   reason VARCHAR(512) NULL,
+  dispatched_at DATETIME(3) NULL,
   active_effect_id VARBINARY(1024) GENERATED ALWAYS AS
     (CASE WHEN state IN ('PROVEN_NO_EFFECT', 'ABORTED') THEN NULL ELSE effect_id END) STORED,
   UNIQUE KEY active_effect (active_effect_id),

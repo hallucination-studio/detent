@@ -1,4 +1,0 @@
-id: production
-level: confidential
-destination: order-api-ops
-description: 仅向已核实的生产负责人展示变更细节。公共讨论只报告允许公开的结论。

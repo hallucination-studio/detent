@@ -1,14 +1,20 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
-import type { ApprovalSourceVerifier, PreparedChange } from '../executor/change.ts';
-import type { HubActivationApproval } from '../executor/hub-revision.ts';
+import { COMMIT_SHA_RE, PROPOSAL_ID_RE, type ApprovalSourceVerifier, type ActionProposal,
+  type Classification } from '../executor/contracts.ts';
 import { canonical } from '../executor/seal.ts';
 import { equal } from '../executor/server.ts';
-import type { Classification } from '../executor/connectors/types.ts';
+export interface HubActivationApproval {
+  authorId: string;
+  approverIds: string[];
+  mrIid?: number;
+  sourceSha: string;
+  botId?: string;
+}
 
 /**
- * Pluggable human approval verifier (Route B: vendor-neutral).
+ * Pluggable human approval verifier.
  * Implementations include Git discussion short-codes, HMAC-signed IM/external callbacks, and local CLI.
  */
 export interface ApprovalVerifier extends ApprovalSourceVerifier {
@@ -16,7 +22,7 @@ export interface ApprovalVerifier extends ApprovalSourceVerifier {
 }
 
 /**
- * Pluggable `hub` repository revision verifier (Route B: vendor-neutral).
+ * Pluggable `hub` repository revision verifier.
  * Implementations verify independently approved PR/MR merges or trusted signed Git commits.
  */
 export interface HubRevisionVerifier {
@@ -29,14 +35,15 @@ export interface HubRevisionVerifier {
   }): Promise<HubActivationApproval | undefined>;
 }
 
-const signedInteractionPayload = z.strictObject({
+export const signedInteractionPayload = z.strictObject({
   interactionId: z.string().min(1).max(256),
-  changeId: z.string().regex(/^D-[A-F0-9]{8}$/),
+  proposalId: z.string().regex(PROPOSAL_ID_RE),
   approverId: z.string().min(1).max(256),
-  decision: z.enum(['approve', 'reject']),
+  decision: z.enum(['approve', 'reject', 'inspect']),
   timestamp: z.string().min(1).max(64),
   nonce: z.string().min(1).max(128).optional(),
-  workspaceId: z.string().min(1).max(128).optional(),
+  workspaceId: z.string().min(1).max(128),
+  threadId: z.string().min(1).max(256),
   signature: z.string().regex(/^sha256=[a-f0-9]{64}$/),
 });
 
@@ -64,7 +71,7 @@ export interface SignedInteractionVerifierOptions {
     approverId: string;
     workspaceId: string;
     audience: Classification;
-    change: PreparedChange;
+    proposal: ActionProposal;
   }) => Promise<boolean>;
 }
 
@@ -80,7 +87,7 @@ export function signedInteractionApprovalVerifier(options: SignedInteractionVeri
   const prefix = options.identityPrefix ?? 'im:';
   return {
     kind: 'signed-interaction',
-    async verify({ change, thread, source, mode, challengeDigest }) {
+    async verify({ proposal, thread, source, mode, challengeDigest }) {
       let parsed: SignedInteractionEnvelope;
       try {
         parsed = signedInteractionPayload.parse(JSON.parse(source));
@@ -90,23 +97,23 @@ export function signedInteractionApprovalVerifier(options: SignedInteractionVeri
       const { signature, ...unsigned } = parsed;
       const expected = 'sha256=' + createHmac('sha256', options.signingSecret).update(canonical(unsigned)).digest('hex');
       if (!equal(expected, signature)) throw Error('UNVERIFIED_DECISION');
-      if (parsed.decision !== 'approve' || parsed.changeId !== change.id) throw Error('UNVERIFIED_DECISION');
-      if (parsed.workspaceId !== undefined && parsed.workspaceId !== String(change.owner.projectId)) {
+      if (parsed.decision !== 'approve' || parsed.proposalId !== proposal.id) throw Error('UNVERIFIED_DECISION');
+      if (parsed.threadId !== thread.id || parsed.workspaceId !== String(thread.approvalLocation?.projectId ?? proposal.owner.projectId)) {
         throw Error('WRONG_TARGET');
       }
-      if (options.botId && parsed.approverId === options.botId) throw Error('NOT_HUMAN');
+      if (options.botId && (parsed.approverId === options.botId || parsed.approverId === prefix + options.botId)) throw Error('NOT_HUMAN');
       const ts = Date.parse(parsed.timestamp);
-      if (!Number.isFinite(ts) || ts < thread.boundAt || ts > Date.now() + maxSkewMs) {
+      if (!Number.isFinite(ts) || ts < thread.boundAt || ts > Date.now() + maxSkewMs || mode !== 'redelivery' && ts < Date.now() - maxSkewMs) {
         throw Error('UNVERIFIED_DECISION');
       }
-      if (mode !== 'redelivery' && ts > Date.parse(change.expiresAt)) {
+      if (mode !== 'redelivery' && ts > Date.parse(proposal.expiresAt)) {
         throw Error('UNVERIFIED_DECISION');
       }
       const allowed = await options.verifyApprover({
         approverId: parsed.approverId,
-        workspaceId: String(change.owner.projectId),
-        audience: change.owner.audience,
-        change,
+        workspaceId: parsed.workspaceId,
+        audience: proposal.owner.audience,
+        proposal,
       }).catch(() => false);
       if (!allowed) throw Error('INELIGIBLE');
       const approverId = parsed.approverId.includes(':')
@@ -129,15 +136,10 @@ export interface GitSignatureRevisionVerifierOptions {
   readonly gpgHome?: string;
   /** Map from signer principal / key fingerprint / key ID to canonical owner identity (e.g. `im:alice`). */
   readonly keyOwnerMap?: Readonly<Record<string, string>>;
-  /** Optional fallback secret for verifying a signed VCS approval envelope alongside a revision. */
-  readonly webhookSecret?: string;
 }
 
-const SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
-
-// Read only the signature verifier's output. Author, committer and tagger headers are not identities.
 function verifiedSigner(kind: 'commit' | 'tag', oid: string, args: string[], env: NodeJS.ProcessEnv) {
-  if (!SHA_RE.test(oid)) return;
+  if (!COMMIT_SHA_RE.test(oid)) return;
   const result = spawnSync('git', [...args, 'verify-' + kind, '--raw', oid],
     { encoding: 'utf8', env, timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] });
   if (result.status !== 0 || result.error) return;
@@ -163,7 +165,7 @@ export function createGitSignatureRevisionVerifier(options: GitSignatureRevision
   return {
     kind: 'git-signature',
     async verify({ repoPath, revision, rootOwners, botId }) {
-      if (!SHA_RE.test(revision) || !rootOwners.length) return undefined;
+      if (!COMMIT_SHA_RE.test(revision) || !rootOwners.length) return undefined;
       const args = ['--no-replace-objects', '-C', repoPath];
       const env: NodeJS.ProcessEnv = {
         PATH: process.env.PATH ?? '/usr/bin:/bin',

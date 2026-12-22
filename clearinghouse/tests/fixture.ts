@@ -8,7 +8,7 @@ export const grant = {
   grantedBudget: 4, expiresAt: '2099-01-01T00:00:00Z', approverId: 'actor',
 };
 export const key = Buffer.alloc(32, 1);
-export async function setup({ onTestFinished }: TestContext, isolated = false) {
+export async function setup({ onTestFinished }: TestContext, isolated = true) {
   let id = 0;
   const db = await createTestDatabase([{ domain: 'clearinghouse', dir: CLEARINGHOUSE_MIGRATIONS_DIR }], { isolated });
   const ledger = new EffectClearinghouse(db.client, key);

@@ -1,0 +1,124 @@
+import { createHmac, randomBytes } from 'node:crypto';
+import { once } from 'node:events';
+import { chmodSync } from 'node:fs';
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { isAbsolute } from 'node:path';
+import { z } from 'zod';
+import { gatewayActionRequestSchema, gatewayCallMetaSchema, hubGovernanceSchema, partitionSchema, visible, watchSpecSchema,
+  type GatewayService, type Partition, type WatchSpec } from '../contracts.ts';
+import { changeLimit, digest } from '../seal.ts';
+import { jsonBody } from '../server.ts';
+
+const dispatchBody = z.strictObject({ request: gatewayActionRequestSchema, meta: gatewayCallMetaSchema.optional() });
+const watchBody = z.strictObject({ watches: z.array(watchSpecSchema).min(1).max(16) });
+const safeIssues = (error: z.ZodError) => error.issues.slice(0, 8).map(issue => ({
+  path: issue.path.join('.'),
+  code: issue.code,
+  message: issue.message,
+}));
+let cachedSchema: unknown;
+function gatewaySchema() {
+  return cachedSchema ??= {
+    request: z.toJSONSchema(gatewayActionRequestSchema, { unrepresentable: 'any' }),
+    meta: z.toJSONSchema(gatewayCallMetaSchema, { unrepresentable: 'any' }),
+    watch: z.toJSONSchema(watchSpecSchema, { unrepresentable: 'any' }),
+    governance: z.toJSONSchema(hubGovernanceSchema, { unrepresentable: 'any' }),
+  };
+}
+
+export interface GatewayWatchHandler {
+  register(watches: WatchSpec[]): Promise<unknown>;
+  list(): Promise<unknown>;
+  cancel(watchId: string): Promise<unknown>;
+}
+
+export function createGatewaySocketHandler(gateway: GatewayService, signingKey: string, watch?: GatewayWatchHandler) {
+  if (signingKey.length < 32) throw Error('INVALID_SIGNING_KEY');
+  const key = (token: string) => createHmac('sha256', signingKey).update(token).digest('hex');
+  const sessions = new Map<string, { owner: Partition; sessionId: string }>();
+  async function handle(req: IncomingMessage, res: ServerResponse) {
+    const reply = (status: number, value: unknown) => {
+      res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(value ?? null));
+    };
+    const bearer = /^Bearer ([\w-]+)$/.exec(req.headers.authorization ?? '')?.[1];
+    const session = bearer && sessions.get(key(bearer));
+    if (!session) return reply(401, { error: 'UNAUTHORIZED' });
+    const { owner, sessionId } = session;
+    if (req.method === 'GET' && req.url === '/v1/services') return reply(200, await gateway.listServices(owner));
+    if (req.method === 'GET' && req.url === '/v1/schema') return reply(200, gatewaySchema());
+    if (req.method === 'GET' && req.url === '/v1/read-mark') return reply(200, await gateway.sessionReadMark(sessionId));
+    if (watch && req.url === '/v1/watches' && req.method === 'GET') return reply(200, await watch.list());
+    if (watch && req.url === '/v1/watches' && req.method === 'POST') {
+      const input = watchBody.safeParse(await jsonBody(req, 65536));
+      if (!input.success) return reply(400, { error: 'INVALID_REQUEST', issues: safeIssues(input.error) });
+      if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
+      return reply(200, await watch.register(input.data.watches));
+    }
+    const watchId = watch && /^\/v1\/watches\/([\w.-]{1,128})$/.exec(req.url ?? '')?.[1];
+    if (watch && watchId && req.method === 'DELETE') {
+      if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
+      return reply(200, await watch.cancel(watchId));
+    }
+    if (req.method === 'POST' && req.url === '/v1/dispatch') {
+      const input = dispatchBody.safeParse(await jsonBody(req, changeLimit));
+      if (!input.success) return reply(400, { error: 'INVALID_REQUEST', issues: safeIssues(input.error) });
+      const { request, meta } = input.data;
+      if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
+      const result = await gateway.dispatch(owner, sessionId, request, meta);
+      return reply(200, result);
+    }
+    const id = /^\/v1\/receipt\/(D-[0-9A-F]{8})$/.exec(req.url ?? '')?.[1];
+    if (id && req.method === 'GET') {
+      const proposal = await gateway.proposal(id);
+      if (digest(owner) === digest(proposal.owner) &&
+          (!proposal.sessionId || proposal.sessionId === sessionId) &&
+          visible(proposal.level, owner.audience))
+        return reply(200, await gateway.receipt(id));
+    }
+    return reply(404, { error: 'NOT_FOUND' });
+  }
+  return {
+    handle,
+    issueSessionToken(owner: Partition, sessionId: string) {
+      if (!sessionId.trim()) throw Error('INVALID_SESSION');
+      const token = randomBytes(32).toString('base64url');
+      sessions.set(key(token), { owner: Object.freeze(partitionSchema.parse(owner)), sessionId });
+      return token;
+    },
+    revokeSessionToken(token: string) { sessions.delete(key(token)); },
+    clear() {
+      sessions.clear();
+    },
+  };
+}
+
+export async function startGatewaySocketServer({ socketPath, gateway, signingKey, watch }: {
+  socketPath: string; gateway: GatewayService; signingKey: string; watch?: GatewayWatchHandler;
+}) {
+  if (!isAbsolute(socketPath) || socketPath.includes('\0') || Buffer.byteLength(socketPath) > (process.platform === 'darwin' ? 103 : 107))
+    throw Error('INVALID_SOCKET_PATH');
+  const handler = createGatewaySocketHandler(gateway, signingKey, watch);
+  const server = createServer({ requestTimeout: 30000, headersTimeout: 10000 }, (req, res) => {
+    handler.handle(req, res).catch(() => {
+      if (res.headersSent) res.destroy();
+      else res.writeHead(400, { 'content-type': 'application/json' }).end('{"error":"REQUEST_REFUSED"}');
+    });
+  });
+  server.listen(socketPath);
+  await once(server, 'listening');
+  try { chmodSync(socketPath, 0o600); }
+  catch (error) { server.close(); throw error; }
+  return {
+    socketPath,
+    issueSessionToken: handler.issueSessionToken,
+    revokeSessionToken: handler.revokeSessionToken,
+    async close() {
+      handler.clear();
+      if (!server.listening) return;
+      const closed = once(server, 'close');
+      server.close();
+      server.closeAllConnections();
+      await closed;
+    },
+  };
+}

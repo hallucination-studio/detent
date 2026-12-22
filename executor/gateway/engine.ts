@@ -1,0 +1,569 @@
+import { createHmac } from 'node:crypto';
+import type { EffectClearinghouse, Receipt } from '../../clearinghouse/src/index.ts';
+import {
+  ancestorScopes, gatewayActionRequestSchema, gatewayCallMetaSchema, maxClassification, partitionSchema, visible,
+  type ActionProposal, type ApprovalLocation, type ApprovalThread, type ApprovalVote, type Authority,
+  type Classification, type ExecutionReceipt, type GatewayActionRequest, type GatewayCallMeta, type GatewayDispatchResult,
+  type GatewayService, type HubSnapshot, type Partition, type PrecheckSpec, type ReconcileSpec,
+  type SessionReadMark, type VoteOutcome,
+} from '../contracts.ts';
+import { redactSecretsOnly } from '../connectors/types.ts';
+import { executeCli } from '../exchange/cli.ts';
+import { executeHttpExchange, scrub, type ExchangeResult, type WriteGuards } from '../exchange/http.ts';
+import { EphemeralSecretStore } from '../exchange/secrets.ts';
+import { executeSqlRead } from '../exchange/sql.ts';
+import { executeSsh } from '../exchange/ssh.ts';
+import { listServiceSummaries, mintEphemeralSshCredential, type CarrierHooks, type KeyringRegistry,
+  type ResolvedService } from '../keyring/index.ts';
+import { assertSafeJsonValue, canonical, code, digest, getJsonPointer, type Seals } from '../seal.ts';
+import { grantFor, targetDigest } from './authority.ts';
+import { classifyRequest, isHubRepo, isRead, type ClassificationResult, type HubRepoIds } from './classifier.ts';
+import { executeGitAction, gitEvidence, verifyMergeRule } from './git.ts';
+
+type Maybe<T> = T | Promise<T>;
+type Ledger = Pick<EffectClearinghouse, 'assertAvailable' | 'issueGrant' | 'getGrant' | 'getAttempt' |
+  'reserveAndAcquireEpoch' | 'markMayHaveApplied' | 'markAborted' | 'settleAttempt' | 'latestReceipt' | 'activeAttempt'>;
+
+export interface GatewayOptions extends CarrierHooks {
+  keyring: KeyringRegistry;
+  seals: Seals;
+  ledger: Ledger;
+  killSwitch: { assertNotHeld(scope: string, expectedEpoch?: number): Maybe<number> };
+  authority: Authority;
+  currentHub: () => Maybe<HubSnapshot | undefined>;
+  hubRepoIds?: HubRepoIds;
+  onTaint?: (sessionId: string, level: Classification) => Maybe<void>;
+  onAutoApproveBudget?: (proposal: ActionProposal) => Maybe<boolean>;
+  signingKey: string;
+  proposalTtlSeconds?: number;
+  defaultRootOwners?: readonly string[];
+}
+
+const denied = (reason: string): GatewayDispatchResult => ({ tier: 'DENY', outcome: 'denied', reason });
+const success = (status: number) => status >= 200 && status < 300;
+const expired = (p: ActionProposal) => !(Date.parse(p.expiresAt) > Date.now());
+const equalValue = (a: unknown, b: unknown) => a !== undefined && b !== undefined && canonical(a) === canonical(b);
+const SAFE_RESPONSE_HEADERS = [
+  'etag', 'last-modified', 'content-type', 'retry-after',
+  'x-total', 'x-total-pages', 'x-next-page', 'x-page', 'x-per-page', 'link',
+] as const;
+
+function safeResponseHeaders(headers: Headers, secrets: readonly string[]): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const name of SAFE_RESPONSE_HEADERS) {
+    const value = headers.get(name);
+    if (value !== null) out[name] = redactSecretsOnly(value, secrets);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function actionName(r: GatewayActionRequest) {
+  switch (r.carrier) {
+    case 'http': return r.method + ' ' + r.path;
+    case 'git': return r.action + ('repo' in r ? ' ' + r.repo : '');
+    case 'cli': return r.serviceId + ' ' + (r.args[0] ?? '');
+    case 'ssh': return r.serviceId + ' ' + r.command.split(/\s/)[0];
+    case 'sql': return r.serviceId;
+  }
+}
+
+export class RatchetGateway implements GatewayService {
+  private readonly sessionReadMarks = new Map<string, SessionReadMark>();
+  private readonly secrets = new EphemeralSecretStore();
+  private readonly seals: Seals;
+  private readonly ledger: Ledger;
+
+  constructor(private readonly options: GatewayOptions) {
+    if (options.signingKey.length < 32) throw Error('INVALID_SIGNING_KEY');
+    const ttl = options.proposalTtlSeconds ?? 900;
+    if (!Number.isSafeInteger(ttl) || ttl < 1) throw Error('INVALID_TTL');
+    this.seals = options.seals;
+    this.ledger = options.ledger;
+  }
+
+  async hubInfo() {
+    const hub = await this.options.currentHub();
+    if (hub) return { revision: hub.revision, isBootstrap: hub.isBootstrap,
+      projectIds: Object.keys(hub.governance.projects), rootOwners: [...hub.rootOwners] };
+  }
+
+  listServices(owner: Partition) {
+    return listServiceSummaries(this.options.keyring, partitionSchema.parse(owner).audience);
+  }
+
+  sessionReadMark(sessionId: string) { return this.sessionReadMarks.get(sessionId); }
+
+  private async mark(sessionId: string, level: Classification) {
+    const prev = this.sessionReadMark(sessionId);
+    const next = Object.freeze({ sessionId, lastReadAt: new Date().toISOString(),
+      maxTaintLevel: maxClassification(prev?.maxTaintLevel ?? 'public', level), readCount: (prev?.readCount ?? 0) + 1 });
+    this.sessionReadMarks.set(sessionId, next);
+    await this.options.onTaint?.(sessionId, next.maxTaintLevel);
+    return next.maxTaintLevel;
+  }
+
+  private service(id: string, owner: Partition): ResolvedService {
+    const s = this.options.keyring.get(id);
+    if (!s || !visible(s.level, owner.audience)) throw Error('AUDIENCE_DENIED');
+    const { fetch, sshRunner, cliRunner, sqlRunner } = this.options;
+    // Override transport only. A read must not enumerate or copy the host's write identity.
+    if (!fetch && !sshRunner && !cliRunner && !sqlRunner) return s;
+    return Object.assign(Object.create(s), { fetch: fetch ?? s.fetch, sshRunner: sshRunner ?? s.sshRunner,
+      cliRunner: cliRunner ?? s.cliRunner, sqlRunner: sqlRunner ?? s.sqlRunner });
+  }
+
+  private secretValues() {
+    return [...this.options.keyring.values()].flatMap(s => s.allSecrets).concat(this.options.signingKey)
+      .sort((a, b) => b.length - a.length);
+  }
+
+  private async execute(owner: Partition, r: GatewayActionRequest, guards: WriteGuards = {}): Promise<ExchangeResult> {
+    const s = this.service(r.serviceId, owner);
+    if (s.kind === 'http' && r.carrier === 'http') return executeHttpExchange(s, r, guards);
+    if (s.kind === 'git' && r.carrier === 'git') return executeGitAction(s, r, { ...guards, hubRepoIds: this.options.hubRepoIds });
+    if (s.kind === 'sql' && r.carrier === 'sql') {
+      const result = await executeSqlRead(s, r);
+      return { status: 200, data: result.rows, truncated: result.truncated };
+    }
+    if (s.kind === 'ssh' && r.carrier === 'ssh') {
+      const ephemeralSecrets: string[] = [];
+      const handle = s.auth.kind === 'http-minted-ephemeral' ? await mintEphemeralSshCredential(s,
+        this.service(s.auth.issuerServiceId, owner), { ...r.mintParams, ...(r.assetId && { assetId: r.assetId }),
+          ...(r.account && { account: r.account }), targetHost: r.targetHost ?? s.host }, this.secrets, 15000,
+        ephemeralSecrets) : undefined;
+      const result = await executeSsh(s, r, this.secrets, handle, guards.beforeSend);
+      const data = ephemeralSecrets.length
+        ? scrub(result.output, [...ephemeralSecrets].sort((a, b) => b.length - a.length))
+        : result.output;
+      return { status: result.exitCode === 0 ? 200 : 422, exitCode: result.exitCode, data };
+    }
+    if (s.kind === 'cli' && r.carrier === 'cli') {
+      const result = await executeCli(s, r, guards.beforeSend);
+      return { status: result.exitCode === 0 ? 200 : 422, exitCode: result.exitCode,
+        data: result, truncated: result.truncated };
+    }
+    throw Error('WRONG_SERVICE');
+  }
+
+  private async protection(target: Pick<ActionProposal, 'project' | 'environment' | 'resourceScope' | 'serviceId'>,
+    expected?: number) {
+    const { project, environment, resourceScope, serviceId } = target;
+    const base = [project, environment, serviceId].filter(Boolean).join(':');
+    const scopes = new Set([serviceId, ...ancestorScopes(base), base, ...ancestorScopes(resourceScope)]);
+    scopes.delete(resourceScope);
+    for (const scope of scopes) await this.options.killSwitch.assertNotHeld(scope);
+    const epoch = await this.options.killSwitch.assertNotHeld(resourceScope, expected);
+    if (expected !== undefined && epoch !== expected) throw Error('STALE_PROTECTION_EPOCH');
+    return epoch;
+  }
+
+  private async lookup(owner: Partition, spec: PrecheckSpec | ReconcileSpec) {
+    const { carrier, serviceId, path, query } = spec;
+    const res = await this.execute(owner, carrier === 'git' ? { carrier, serviceId, action: 'api_get', path, query }
+      : { carrier, serviceId, method: 'GET', path, query, responseMode: 'auto' });
+    if (!success(res.status) || res.truncated) throw Error('LOOKUP_FAILED');
+    return res;
+  }
+
+  private async baseline(owner: Partition, check?: PrecheckSpec) {
+    if (!check) return {};
+    const res = await this.lookup(owner, check);
+    const value = check.jsonPointer ? getJsonPointer(res.data, check.jsonPointer) : res.data;
+    const etag = res.headers?.get('etag') ?? undefined;
+    if (value === undefined || check.expectedValue !== undefined && !equalValue(value, check.expectedValue) ||
+        check.expectedEtag !== undefined && etag !== check.expectedEtag) throw Error('STALE');
+    if (etag && redactSecretsOnly(etag, this.secretValues()) !== etag) throw Error('INVALID_ETAG');
+    const basis = check.expectedEtag !== undefined && check.jsonPointer === undefined && check.expectedValue === undefined
+      ? { etag } : { value, etag };
+    return { baselineVersion: etag, baselineDigest: digest(basis) };
+  }
+
+  private policyDigest(hub: HubSnapshot | undefined, owner: Partition, ids: string[]) {
+    // Include host configuration changes, excluding transport functions and rotating response secrets.
+    const service = this.options.keyring.get(ids[0]);
+    if (service?.kind === 'ssh' && service.auth.kind === 'http-minted-ephemeral') ids.push(service.auth.issuerServiceId);
+    const services = ids.map(id => {
+      const s = this.options.keyring.get(id);
+      if (!s || !visible(s.level, owner.audience)) throw Error('AUDIENCE_DENIED');
+      const { allSecrets, fetch, sshRunner, cliRunner, sqlRunner, ...config } = s;
+      return config;
+    });
+    return this.seals.sign(canonical({ revision: hub?.revision, governance: hub?.governance,
+      roots: hub?.rootOwners, defaults: this.options.defaultRootOwners, services, hubRepoIds: [...this.options.hubRepoIds ?? []] }));
+  }
+
+  private approvers(hub: HubSnapshot | undefined, r: GatewayActionRequest, c: ClassificationResult) {
+    const rootOnly = r.carrier === 'git' && r.action === 'merge_mr' && isHubRepo(this.options.hubRepoIds, r.repo);
+    const projects = hub?.governance.projects;
+    const project = !rootOnly && projects && Object.hasOwn(projects, c.project) ? projects[c.project] : undefined;
+    const env = project && c.environment && Object.hasOwn(project.environments, c.environment)
+      ? project.environments[c.environment] : undefined;
+    const roots = hub && (rootOnly || hub.rootOwners.length) ? hub.rootOwners : this.options.defaultRootOwners ?? [];
+    const eligibleApprovers = [...new Set(env?.owners ?? project?.owners ?? roots)];
+    const minApprovers = env?.minApprovers ?? project?.minApprovers ?? 1;
+    return { eligibleApprovers, minApprovers };
+  }
+
+  private async ruleAllows(hub: HubSnapshot | undefined, r: GatewayActionRequest, owner: Partition,
+    ruleId?: string) {
+    if (!ruleId || !hub || hub.isBootstrap) return false;
+    const rules = hub.governance.autoApprove.filter(rule => rule.id === ruleId);
+    if (rules.length !== 1) return false;
+    const rule = rules[0];
+    if (rule.kind === 'http_rule') return r.carrier === 'http' && rule.serviceId === r.serviceId && rule.method === r.method;
+    const s = this.service(r.serviceId, owner);
+    if (r.carrier !== 'git' || r.action !== 'merge_mr' || s.kind !== 'git') return false;
+    try { return await verifyMergeRule(s, r, rule, this.options.hubRepoIds); }
+    catch { return false; }
+  }
+
+  async dispatch(rawOwner: Partition, sessionId: string, input: GatewayActionRequest,
+    rawMeta: GatewayCallMeta = {}): Promise<GatewayDispatchResult> {
+    let owner: Partition, request: GatewayActionRequest, meta: GatewayCallMeta;
+    try {
+      owner = partitionSchema.parse(rawOwner);
+      if (!sessionId?.trim()) return denied('INVALID_SESSION');
+      assertSafeJsonValue(input);
+      assertSafeJsonValue(rawMeta);
+      request = structuredClone(gatewayActionRequestSchema.parse(input));
+      meta = structuredClone(gatewayCallMetaSchema.parse(rawMeta));
+    } catch { return denied('INVALID_REQUEST'); }
+    const service = this.options.keyring.get(request.serviceId);
+    if (!service) return denied('UNKNOWN_SERVICE');
+    const hub = await this.options.currentHub();
+    const c = classifyRequest({ service, request, meta, owner, hub, hubRepoIds: this.options.hubRepoIds });
+    if (c.tier === 'DENY') return denied(c.reason);
+    if (service.kind === 'ssh' && service.auth.kind === 'http-minted-ephemeral') {
+      const issuer = this.options.keyring.get(service.auth.issuerServiceId);
+      if (!issuer || !visible(issuer.level, owner.audience)) return denied('AUDIENCE_DENIED');
+    }
+    if (!isRead(request) && !service.canWrite) return denied('MISSING_WRITE_IDENTITY');
+    if (c.tier === 'AUTO') return this.automatic(owner, sessionId, request, service, meta, c);
+    let protectionEpoch: number;
+    try { protectionEpoch = await this.protection({ ...c, serviceId: service.id }); }
+    catch { return denied('PROTECTION_HELD'); }
+    const ids = [service.id];
+    let level = service.level;
+    let baseline;
+    try {
+      for (const spec of [meta.precheck, meta.reconcile]) {
+        if (!spec) continue;
+        const target = this.service(spec.serviceId, owner);
+        if (target.kind !== spec.carrier) return denied('WRONG_SERVICE');
+        ids.push(target.id);
+        level = maxClassification(level, target.level);
+      }
+      baseline = await this.baseline(owner, meta.precheck);
+    } catch { return denied('PRECHECK_FAILED'); }
+    const { minApprovers, eligibleApprovers } = this.approvers(hub, request, c);
+    const eligible = await this.ruleAllows(hub, request, owner, c.autoApproveRuleId);
+    if (!eligible && eligibleApprovers.length < minApprovers) return denied('INSUFFICIENT_ELIGIBLE_APPROVERS');
+    const now = Date.now();
+    const requestDigest = digest(request);
+    const effectId = digest([owner.permissionDomain, service.id, meta.idempotencyKey ?? [requestDigest, baseline.baselineDigest]]);
+    const id = code();
+    const clean = (value: string) => redactSecretsOnly(value, this.secretValues());
+    const proposal: ActionProposal = {
+      id, owner, sessionId, project: c.project, environment: c.environment, resourceScope: c.resourceScope,
+      effectId, requestDigest, policyDigest: this.policyDigest(hub, owner, ids), protectionEpoch,
+      carrier: request.carrier, serviceId: service.id, frozenRequest: request,
+      summary: clean(meta.summary ?? actionName(request)), rollbackHint: meta.rollbackHint && clean(meta.rollbackHint),
+      precheck: meta.precheck, reconcile: meta.reconcile, ...baseline,
+      unknowns: meta.precheck ? '已记录预检样本，执行后仍需核实实际影响。' : '未提供现场基线，无法核实目标是否已变化。',
+      minApprovers, eligibleApprovers, autoApproveEligible: eligible, autoApproveRuleId: c.autoApproveRuleId, level,
+      createdAt: new Date(now).toISOString(), expiresAt: new Date(now + (this.options.proposalTtlSeconds ?? 900) * 1000).toISOString(),
+    };
+    await this.seals.putAsync(id + '.proposal', proposal);
+    const sealed = await this.proposal(id);
+    if (eligible && c.autoApproveRuleId) {
+      let grantId;
+      try { grantId = await this.authorizeByPolicy(id, c.autoApproveRuleId); }
+      catch (error) {
+        if (!(error instanceof Error && ['POLICY_NOT_DELEGATED', 'BUDGET_EXCEEDED'].includes(error.message))) throw error;
+      }
+      if (grantId) return { outcome: 'gated', tier: 'GATED', proposal: sealed,
+        autoApproved: true, receipt: await this.commit(id, grantId) };
+    }
+    return { outcome: 'gated', tier: 'GATED', proposal: sealed };
+  }
+
+  private async automatic(owner: Partition, sessionId: string, r: GatewayActionRequest, s: ResolvedService,
+    meta: GatewayCallMeta, c: ClassificationResult): Promise<GatewayDispatchResult> {
+    const read = isRead(r);
+    let sending = false;
+    try {
+      let autoKey: unknown = meta.idempotencyKey;
+      if (autoKey === undefined) {
+        if (r.carrier === 'git' && r.action === 'trigger_pipeline' && s.kind === 'git') {
+          const branch = await this.execute(owner, {
+            carrier: 'git', serviceId: s.id, action: 'api_get',
+            path: '/projects/' + encodeURIComponent(String(r.repo)) + '/repository/branches/' + encodeURIComponent(r.ref),
+          }).catch(() => undefined);
+          const headSha = (branch?.data as { commit?: { id?: string } } | undefined)?.commit?.id;
+          autoKey = headSha ? [r, headSha] : r;
+        } else {
+          autoKey = r;
+        }
+      }
+      const effectId = digest(['auto', owner, sessionId, s.id, autoKey]);
+      const guards = read ? {} : { effectId, beforeSend: async () => {
+        this.ledger.assertAvailable();
+        await this.protection({ ...c, serviceId: s.id });
+        await this.seals.putAsync(effectId + '.attempt', { requestDigest: digest(r) });
+        sending = true;
+      } };
+      const result = await this.execute(owner, r, guards);
+      const taintLevel = read && success(result.status) ? await this.mark(sessionId, s.level) : s.level;
+      const secrets = this.secretValues();
+      const headers = read && r.carrier === 'http' && result.headers ? safeResponseHeaders(result.headers, secrets) : undefined;
+      return { outcome: 'executed', tier: 'AUTO', read, status: result.status,
+        ...(headers && { headers }), data: scrub(result.data, secrets),
+        truncated: result.truncated, observedAt: new Date().toISOString(), taintLevel };
+    } catch { return denied(sending ? 'SEND_UNCERTAIN' : 'EXCHANGE_FAILED'); }
+  }
+
+  async proposal(id: string) {
+    const p = await this.seals.getAsync<ActionProposal>(id + '.proposal');
+    if (p.id !== id || digest(p.frozenRequest) !== p.requestDigest || p.frozenRequest.serviceId !== p.serviceId)
+      throw Error('CORRUPT_PROPOSAL');
+    return p;
+  }
+
+  async bind(id: string, owner: Partition, threadId: string, root: number, approvalLocation?: ApprovalLocation) {
+    const p = await this.proposal(id);
+    if (!threadId.trim() || !Number.isSafeInteger(root) || root < 0 || !equalValue(p.owner, owner)) throw Error('INVALID_BINDING');
+    await this.seals.putAsync(id + '.thread', { id: threadId, root, boundAt: Date.now(), approvalLocation });
+  }
+
+  private async optional<T>(name: string) {
+    if (await this.seals.hasAsync(name)) return this.seals.getAsync<T>(name);
+  }
+
+  thread(id: string) { return this.optional<ApprovalThread>(id + '.thread'); }
+  bound(id: string) { return this.seals.hasAsync(id + '.thread'); }
+  voted(id: string) { return this.seals.hasAsync(id + '.vote'); }
+  async votes(id: string) { return await this.optional<ApprovalVote[]>(id + '.votes') ?? []; }
+  receipt(id: string) { return this.optional<ExecutionReceipt>(id + '.receipt'); }
+
+  private async current(p: ActionProposal, policyRef?: string) {
+    if (expired(p)) throw Error('EXPIRED');
+    const hub = await this.options.currentHub();
+    const ids = [p.serviceId, ...[p.precheck, p.reconcile].flatMap(check => check ? [check.serviceId] : [])];
+    if (this.policyDigest(hub, p.owner, ids) !== p.policyDigest) throw Error('POLICY_CHANGED');
+    await this.protection(p, p.protectionEpoch);
+    if (policyRef) {
+      const request = p.frozenRequest;
+      const c = classifyRequest({ service: this.service(p.serviceId, p.owner), request,
+        owner: p.owner, meta: p, hub, hubRepoIds: this.options.hubRepoIds });
+      if (!p.autoApproveEligible || p.autoApproveRuleId !== policyRef || c.autoApproveRuleId !== policyRef ||
+          !await this.ruleAllows(hub, request, p.owner, policyRef)) throw Error('POLICY_NOT_DELEGATED');
+    }
+  }
+
+  private async issue(p: ActionProposal, thread: ApprovalThread, vote: ApprovalVote) {
+    const grant = grantFor(p, thread, vote);
+    try {
+      await this.ledger.issueGrant(grant);
+    } catch (error) {
+      const existing = await this.ledger.getGrant(grant.grantId).catch(() => undefined);
+      if (!existing || existing.changeDigest !== grant.changeDigest || existing.resourceScope !== grant.resourceScope) {
+        throw error;
+      }
+    }
+    await this.seals.putAsync(p.id + '.vote', vote);
+    return grant.grantId;
+  }
+
+  async authorizeVote(id: string, source: string): Promise<VoteOutcome> {
+    return this.seals.voting<VoteOutcome>(id, async lease => {
+      const p = await this.proposal(id);
+      const thread = await this.thread(id);
+      if (!thread || !source.trim() || Buffer.byteLength(source) > 65536) throw Error('INVALID_BINDING');
+      if (await this.voted(id)) throw Error('ALREADY_AUTHORIZED');
+      await this.current(p);
+      const approver = await this.options.authority(p, thread, source);
+      if (!p.eligibleApprovers.includes(approver) || expired(p)) throw Error('INELIGIBLE');
+      const prior = await this.votes(id);
+      if (prior.some(v => v.approver === approver || v.source === source)) throw Error('DUPLICATE_APPROVER');
+      const approvalNoteRef = digest([p.owner.channel, p.owner.permissionDomain, source]);
+      const vote = { approver, source, authorizedAt: Date.now(), approvalNoteRef };
+      lease?.assertHeld();
+      await this.seals.putAsync(approvalNoteRef + '.vote', { id, approver });
+      const votes = await this.seals.appendVoteAsync(id, vote, lease);
+      const progress = { approvedCount: votes.length, requiredCount: p.minApprovers };
+      if (votes.length < p.minApprovers) return { ...progress, ready: false };
+      lease?.assertHeld();
+      const group = votes.length === 1 ? vote : { ...vote, approver: canonical(votes.map(v => v.approver)), source: digest(votes) };
+      return { ...progress, ready: true, grantId: await this.issue(p, thread, group) };
+    });
+  }
+
+  async authorizeByPolicy(id: string, ruleId: string) {
+    return this.seals.voting(id, async lease => {
+      const p = await this.proposal(id);
+      if (!ruleId || !p.autoApproveEligible || p.autoApproveRuleId !== ruleId || await this.voted(id) ||
+          (await this.votes(id)).length) throw Error('POLICY_NOT_DELEGATED');
+      await this.current(p, ruleId);
+      if (this.options.onAutoApproveBudget && !await this.options.onAutoApproveBudget(p)) throw Error('BUDGET_EXCEEDED');
+      lease?.assertHeld();
+      if (!await this.bound(id)) await this.bind(id, p.owner, 'policy/' + ruleId, 0);
+      const thread = await this.seals.getAsync<ApprovalThread>(id + '.thread');
+      return this.issue(p, thread, { policyRef: ruleId, source: p.policyDigest, approver: 'policy/' + ruleId,
+        authorizedAt: Date.now() });
+    });
+  }
+
+  private async record(p: ActionProposal, status: ExecutionReceipt['status'], summary: string,
+    result?: ExchangeResult, fact?: Receipt) {
+    const output = result ? scrub(result.data, this.secretValues()) : undefined;
+    const data: ExecutionReceipt = {
+      proposalId: p.id, effectId: p.effectId, requestDigest: p.requestDigest, status, summary,
+      appliedCount: fact?.appliedCount ?? 0, totalCount: 1, executedAt: new Date().toISOString(),
+      ...(result && (result.exitCode === undefined ? { httpStatus: result.status } : { exitCode: result.exitCode })),
+      ...(output !== undefined && { output, outputDigest: digest(output) }), ...(fact && { ledgerSeq: fact.seq }),
+    };
+    const signature = createHmac('sha256', this.options.signingKey).update(canonical(data)).digest('hex');
+    const prior = await this.receipt(p.id);
+    if (prior && (prior.status !== 'unknown' || status === 'unknown')) return prior;
+    const receipt = { ...data, signature };
+    if (prior) await this.seals.putReplaceAsync(p.id + '.receipt', receipt);
+    else await this.seals.putAsync(p.id + '.receipt', receipt);
+    return receipt;
+  }
+
+  private async fromFact(p: ActionProposal, fact: Receipt, result?: ExchangeResult) {
+    if (fact.attemptId !== p.id || fact.effectId !== p.effectId || fact.targetDigest !== targetDigest(p))
+      throw Error('BINDING_MISMATCH');
+    const status = fact.outcome === 'CONFIRMED' ? 'confirmed' : fact.outcome !== 'PROVEN_NO_EFFECT' ? 'partial'
+      : result?.status === 412 ? 'stale' : 'failed';
+    return this.record(p, status, fact.evidenceSummary, result, fact);
+  }
+
+  private async settle(p: ActionProposal, result: ExchangeResult, applied: boolean, reconciled = false) {
+    const evidenceSummary = applied ? '目标已确认执行。' :
+      result.status === 412 ? '目标拒绝了已过期的版本条件。' : '目标已拒绝请求。';
+    let fact: Receipt;
+    try {
+      fact = await this.ledger.settleAttempt({ attemptId: p.id, outcome: applied ? 'CONFIRMED' : 'PROVEN_NO_EFFECT',
+        appliedCount: applied ? 1 : 0, totalCount: 1, evidenceSummary,
+        evidenceDigest: digest([p.effectId, result.status, result.exitCode, result.data]) },
+      reconciled ? { kind: applied ? 'RECONCILED_CONFIRMED' : 'RECONCILED_NO_EFFECT',
+        reasonCode: 'READ_BACK', detail: evidenceSummary } : undefined);
+    } catch {
+      // The settlement transaction may have committed before its acknowledgement was lost.
+      const durable = await this.ledger.latestReceipt(p.id).catch(() => undefined);
+      if (!durable) return this.unknown(p);
+      fact = durable;
+    }
+    return this.fromFact(p, fact, result);
+  }
+
+  private unknown(p: ActionProposal, result?: ExchangeResult) {
+    return this.record(p, 'unknown', '发送结果还未核实，只能按原编号查证。', result);
+  }
+
+  async commit(id: string, grantId: string): Promise<ExecutionReceipt> {
+    return this.seals.voting(id, async lease => {
+      const p = await this.proposal(id);
+      const vote = await this.seals.getAsync<ApprovalVote>(id + '.vote');
+      const thread = await this.seals.getAsync<ApprovalThread>(id + '.thread');
+      const grant = grantFor(p, thread, vote);
+      if (grantId !== grant.grantId) throw Error('INVALID_GRANT');
+      const existing = await this.receipt(id);
+      if (existing) return existing;
+      this.ledger.assertAvailable();
+      const attempt = await this.ledger.getAttempt(id);
+      if (attempt) {
+        const fact = await this.ledger.latestReceipt(id);
+        if (fact) return this.fromFact(p, fact);
+        if (attempt.state === 'MAY_HAVE_APPLIED') return this.unknown(p);
+        if (attempt.state === 'PREPARED') await this.ledger.markAborted(id, 'INTERRUPTED');
+        return this.record(p, 'stale', '先前准备已中断，未发送请求。');
+      }
+      if (expired(p)) return this.record(p, 'stale', '批准已过期，未发送请求。');
+      const active = await this.ledger.getGrant(grantId);
+      if (Object.entries(grant).some(([key, v]) => v !== active[key as keyof typeof grant])) throw Error('INVALID_GRANT');
+      try { await this.current(p); }
+      catch { return this.record(p, 'stale', '授权或保护状态已变化，未发送请求。'); }
+      const binding = { grantId, reservationId: id, resourceScope: p.resourceScope };
+      const epoch = await this.ledger.reserveAndAcquireEpoch({ ...binding, requestedBudget: 1 },
+        { attemptId: id, effectId: p.effectId, targetDigest: targetDigest(p) });
+      let marking = false;
+      let result: ExchangeResult;
+      try {
+        await this.seals.advanceAsync(digest(p.resourceScope), epoch);
+        const beforeSend = async () => {
+          if (marking) throw Error('GRANT_SPENT');
+          await this.current(p, vote.policyRef);
+          const baseline = await this.baseline(p.owner, p.precheck);
+          if (baseline.baselineDigest !== p.baselineDigest || baseline.baselineVersion !== p.baselineVersion)
+            throw Error('STALE');
+          await this.protection(p, p.protectionEpoch);
+          if (expired(p)) throw Error('EXPIRED');
+          lease?.assertHeld();
+          marking = true;
+          await this.ledger.markMayHaveApplied(id, epoch, binding);
+          this.ledger.assertAvailable();
+        };
+        result = await this.execute(p.owner, p.frozenRequest, { effectId: p.effectId, fencingEpoch: epoch,
+          etag: p.precheck?.serviceId === p.serviceId ? p.baselineVersion : undefined, beforeSend });
+        if (!marking) throw Error('MISSING_SEND_MARK');
+      } catch (error) {
+        if (marking) {
+          const durable = await this.ledger.getAttempt(id).catch(() => undefined);
+          if (durable?.state !== 'PREPARED') return this.unknown(p);
+        }
+        await this.ledger.markAborted(id, 'PRE_SEND_REJECTED');
+        const failed = error instanceof Error && ['UNSUPPORTED_GIT_ACTION', 'INVALID_CONTENT', 'INVALID_WEBHOOK'].includes(error.message);
+        return this.record(p, failed ? 'failed' : 'stale', '发送前核对未通过，未发送请求。');
+      }
+      // Only explicit terminal HTTP statuses establish definite application or definite non-effect.
+      // Ambiguous responses (202, 207, other 2xx, 3xx, 408, 409, 429, 5xx, non-zero exit) stay unknown for read-back.
+      const definiteApplied = result.exitCode === undefined
+        ? [200, 201, 204].includes(result.status)
+        : result.exitCode === 0;
+      const definiteNoEffect = result.exitCode === undefined &&
+        [400, 401, 403, 404, 405, 410, 412, 413, 415, 422].includes(result.status);
+      if (!definiteApplied && !definiteNoEffect) return this.unknown(p, result);
+      return this.settle(p, result, definiteApplied);
+    });
+  }
+
+  async reconcile(effectId: string): Promise<ExecutionReceipt> {
+    const attempt = await this.ledger.activeAttempt(effectId);
+    if (!attempt) throw Error('ATTEMPT_NOT_FOUND');
+    const id = attempt.attemptId;
+    return this.seals.voting(id, async () => {
+      const p = await this.proposal(id);
+      if (p.effectId !== effectId || targetDigest(p) !== attempt.targetDigest) throw Error('BINDING_MISMATCH');
+      const prior = await this.receipt(id);
+      if (prior && prior.status !== 'unknown') return prior;
+      const fact = await this.ledger.latestReceipt(id);
+      if (fact) return this.fromFact(p, fact);
+      if (attempt.state !== 'MAY_HAVE_APPLIED') throw Error('NOT_DISPATCHED');
+      let result: ExchangeResult | undefined;
+      let applied: boolean | undefined;
+      try {
+        const spec = p.reconcile;
+        if (spec) {
+          result = await this.lookup(p.owner, spec);
+          if (spec.matchPointer && !equalValue(getJsonPointer(result.data, spec.matchPointer), spec.matchValue))
+            return this.unknown(p);
+          const status = spec.statusPointer ? getJsonPointer(result.data, spec.statusPointer) : result.data;
+          const positive = spec.successValues?.some(v => equalValue(v, status)) ??
+            (!!spec.matchPointer && !spec.statusPointer && !spec.failureValues);
+          const negative = spec.failureValues?.some(v => equalValue(v, status)) ?? false;
+          if (positive !== negative) applied = positive;
+        } else {
+          const service = this.service(p.serviceId, p.owner);
+          if (service.kind === 'git' && p.frozenRequest.carrier === 'git') {
+            const data = await gitEvidence(service, p.frozenRequest, effectId);
+            if (data) { result = { status: 200, data }; applied = true; }
+          }
+        }
+      } catch { return this.unknown(p); }
+      if (!result || applied === undefined) return this.unknown(p);
+      return this.settle(p, result, applied, true);
+    });
+  }
+}

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
 import { computeThreadSessionKey } from '../../runtime/src/execution/session-store.ts';
-import { classification } from '../connectors/types.ts';
+import { classification } from '../contracts.ts';
 import { digest } from '../seal.ts';
 
 const principal = z.object({

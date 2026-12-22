@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { EffectClearinghouse } from '../src/index.js';
 import { grant, resourceScope, setup } from './fixture.js';
 
-it('persists the dispatch instant and confirmed output atomically, signing only the digest', async ctx => {
+it('persists the dispatch instant and signs the settlement evidence', async ctx => {
   const { ledger, other, reserve, prepare } = await setup(ctx);
   const r = await reserve();
   const attemptId = await prepare(r);
@@ -10,18 +10,10 @@ it('persists the dispatch instant and confirmed output atomically, signing only 
   await ledger.markMayHaveApplied(attemptId, r.fencingEpoch, r);
   const dispatchedAt = (await other.getAttempt(attemptId))!.dispatchedAt!;
   expect(new Date(dispatchedAt).toISOString()).toBe(dispatchedAt);
-  const verifiedOutput = { value: 'x'.repeat(9000) }, outputDigest = 'b'.repeat(64);
-  const input = { attemptId, outcome: 'CONFIRMED' as const, appliedCount: 1, totalCount: 1,
-    evidenceDigest: 'proof', evidenceSummary: 'observed', verifiedOutput, outputDigest };
-  for (const invalid of [{ outputDigest: undefined }, { verifiedOutput: undefined }, { outputDigest: 'bad' },
-    { outcome: 'PROVEN_NO_EFFECT' as const, appliedCount: 0 }])
-    await expect(ledger.settleAttempt({ ...input, ...invalid })).rejects.toThrow('INVALID_SETTLEMENT');
-  expect((await other.getAttempt(attemptId))?.verifiedOutput).toBeUndefined();
-  const receipt = await ledger.settleAttempt(input, undefined, r);
-  expect(receipt.outputDigest).toBe(outputDigest);
-  expect(receipt).not.toHaveProperty('verifiedOutput');
+  const receipt = await ledger.settleAttempt({ attemptId, outcome: 'CONFIRMED', appliedCount: 1, totalCount: 1,
+    evidenceDigest: 'proof', evidenceSummary: 'observed' }, undefined, r);
   expect(await other.latestReceipt(attemptId)).toEqual(receipt);
-  expect(await other.getAttempt(attemptId)).toMatchObject({ state: 'CONFIRMED', dispatchedAt, verifiedOutput, outputDigest });
+  expect(await other.getAttempt(attemptId)).toMatchObject({ state: 'CONFIRMED', dispatchedAt });
 });
 
 it('uses seven InnoDB tables and requires an explicit signing key', async ctx => {
@@ -116,19 +108,14 @@ it('prepares atomically, enforces the window and returns only still-prepared uni
   expect(await ledger.listExceptions()).toEqual([]);
 });
 
-it('advances policy by compare-and-swap and binds new grants to the current epoch', async ctx => {
-  const { ledger, other } = await setup(ctx);
-  const first = '1'.repeat(64), second = '2'.repeat(64);
-  expect(await ledger.currentPolicyEpoch()).toEqual({ policyEpoch: 0, policyDigest: null });
-  await expect(ledger.advancePolicyEpoch(0, 'bad')).rejects.toThrow('INVALID_POLICY_DIGEST');
-  await expect(ledger.issueGrant({ ...grant, grantId: 'early', policyEpoch: 1 })).rejects.toThrow('STALE_POLICY_EPOCH');
-  expect(await other.advancePolicyEpoch(0, first)).toEqual({ policyEpoch: 1, policyDigest: first });
-  await expect(ledger.advancePolicyEpoch(0, second)).rejects.toThrow('POLICY_EPOCH_CONFLICT');
-  await ledger.issueGrant({ ...grant, grantId: 'ok', policyEpoch: 1 });
-  expect((await other.getGrant('ok')).policyEpoch).toBe(1);
-  await other.advancePolicyEpoch(1, second);
-  expect(await ledger.currentPolicyEpoch()).toEqual({ policyEpoch: 2, policyDigest: second });
-  await expect(ledger.issueGrant({ ...grant, grantId: 'old', policyEpoch: 1 })).rejects.toThrow('STALE_POLICY_EPOCH');
+it('spends a single-use grant even when the attempt aborts before dispatch', async ctx => {
+  const { ledger, other, reserve } = await setup(ctx);
+  await ledger.issueGrant({ ...grant, grantId: 'once', singleUse: true });
+  await ledger.reserveAndAcquireEpoch({ grantId: 'once', resourceScope, requestedBudget: 1, reservationId: 'r' },
+    { attemptId: 'a', targetDigest: 'target', effectId: 'effect' });
+  await ledger.markAborted('a', 'drift');
+  await expect(reserve(1, other, 'once')).rejects.toThrow('GRANT_SPENT');
+  expect(await other.getReservation('r')).toMatchObject({ released: 1, reserved: 0 });
 });
 
 it('consumes an approval note globally even after revocation', async ctx => {

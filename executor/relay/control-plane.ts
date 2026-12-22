@@ -27,7 +27,7 @@ export interface OutboxRecord {
   readonly permissionDomain: string;
   readonly channel: string;
   readonly destination: string;
-  readonly kind: 'reply' | 'running_note' | 'approval_card' | 'notice' | 'continuation' | 'route';
+  readonly kind: 'reply' | 'running_note';
   readonly payload: Record<string, unknown>;
   readonly state: 'PENDING' | 'SENT' | 'FAILED';
   readonly attempts: number;
@@ -53,7 +53,7 @@ function controlScope(filter?: ControlScopeFilter) {
   const params: unknown[] = [];
   if (filter?.permissionDomain !== undefined) {
     sql += ' AND permission_domain=?';
-    params.push(key(filter.permissionDomain, 256));
+    params.push(key(filter.permissionDomain, 1024));
   }
   if (filter?.channels) {
     sql += filter.channels.length ? ` AND channel IN (${filter.channels.map(() => '?').join(',')})` : ' AND FALSE';
@@ -65,7 +65,7 @@ function controlScope(filter?: ControlScopeFilter) {
 export interface ReconcileJobRecord {
   readonly jobId: string;
   readonly effectId: string;
-  readonly changeId: string;
+  readonly proposalId: string;
   readonly permissionDomain: string;
   readonly channel: string;
   readonly mode: 'lookup' | 'auto' | 'manual';
@@ -95,7 +95,7 @@ export class DeliveryOutbox {
   enqueue(input: {
     dedupKey: string;
     caseId?: string;
-    permissionDomain?: string;
+    permissionDomain: string;
     channel: string;
     destination: string;
     kind: OutboxRecord['kind'];
@@ -107,26 +107,27 @@ export class DeliveryOutbox {
       const outboxId = randomUUID();
       const dedup = key(input.dedupKey, 256);
       const raw = encodeUtf8(canonical(input.payload), 4 * 1024 * 1024);
-      let permissionDomain = input.permissionDomain;
-      if (permissionDomain === undefined && input.caseId) {
+      const { permissionDomain } = input;
+      if (input.caseId) {
         const [caseRow] = await tx.query('SELECT permission_domain FROM cases WHERE case_id=?', [key(input.caseId)]);
-        if (caseRow?.permission_domain != null) permissionDomain = decodeUtf8(caseRow.permission_domain);
+        if (!caseRow || permissionDomain !== decodeUtf8(caseRow.permission_domain)) throw Error('OUTBOX_SCOPE_MISMATCH');
       }
-      const domainBytes = key(permissionDomain ?? 'hub', 256);
+      const domainBytes = key(permissionDomain, 1024);
       let inserted = true;
       try {
         await tx.execute(`INSERT INTO delivery_outbox
           (outbox_id,dedup_key,case_id,permission_domain,channel,destination,kind,payload_json,state,attempts,next_attempt_at,created_at,updated_at)
           VALUES (?,?,?,?,?,?,?,?,'PENDING',0,?,?,?)`, [
           key(outboxId), dedup, input.caseId ? key(input.caseId) : null, domainBytes, input.channel,
-          key(input.destination, 512), input.kind, raw, toMysqlUtcDatetime(now),
+          key(input.destination, 2048), input.kind, raw, toMysqlUtcDatetime(now),
           toMysqlUtcDatetime(now), toMysqlUtcDatetime(now),
         ]);
       } catch (err) {
         if (!isDuplicateKey(err)) throw err;
         inserted = false;
       }
-      const [row] = await tx.query('SELECT * FROM delivery_outbox WHERE dedup_key=?', [dedup]);
+      const [row] = await tx.query('SELECT * FROM delivery_outbox WHERE permission_domain=? AND channel=? AND dedup_key=?',
+        [domainBytes, input.channel, dedup]);
       if (!row) throw Error('OUTBOX_MISSING');
       return { inserted, record: readOutbox(row) };
     });
@@ -203,7 +204,7 @@ function readOutbox(row: Row): OutboxRecord {
     outboxId: decodeUtf8(row.outbox_id),
     dedupKey: decodeUtf8(row.dedup_key),
     caseId: row.case_id === null ? null : decodeUtf8(row.case_id),
-    permissionDomain: row.permission_domain === undefined || row.permission_domain === null ? 'hub' : decodeUtf8(row.permission_domain),
+    permissionDomain: decodeUtf8(row.permission_domain),
     channel: decodeUtf8(row.channel),
     destination: decodeUtf8(row.destination),
     kind: decodeUtf8(row.kind) as OutboxRecord['kind'],
@@ -218,7 +219,13 @@ function readOutbox(row: Row): OutboxRecord {
   };
 }
 
+interface ControlScope {
+  readonly permissionDomain: string;
+  readonly channel: string;
+}
+
 export interface ClaimedWebhook {
+  readonly createdAt: string;
   readonly eventKey: string;
   readonly source: string;
   readonly payload: unknown;
@@ -226,7 +233,11 @@ export interface ClaimedWebhook {
 }
 
 export class MysqlWebhookInbox {
-  constructor(private readonly client: MysqlClient) {}
+  private readonly scope: readonly [Buffer, string];
+
+  constructor(private readonly client: MysqlClient, scope: ControlScope) {
+    this.scope = [key(scope.permissionDomain, 1024), scope.channel];
+  }
 
   #write<T>(work: (tx: MysqlExecutor) => Promise<T>) {
     return this.client.transaction(work, { retries: 5 });
@@ -242,15 +253,15 @@ export class MysqlWebhookInbox {
       const h = key(hash, 64);
       try {
         await tx.execute(`INSERT INTO webhook_inbox
-          (event_key,source,payload_hash,payload_json,state,attempts,next_attempt_at,created_at,updated_at)
-          VALUES (?,?,?,?,'PENDING',0,?,?,?)`, [
-          k, source, h, encodeUtf8(serialized, 4 * 1024 * 1024),
+          (permission_domain,channel,event_key,source,payload_hash,payload_json,state,attempts,next_attempt_at,created_at,updated_at)
+          VALUES (?,?,?,?,?,?,'PENDING',0,?,?,?)`, [
+          ...this.scope, k, source, h, encodeUtf8(serialized, 4 * 1024 * 1024),
           toMysqlUtcDatetime(now), toMysqlUtcDatetime(now), toMysqlUtcDatetime(now),
         ]);
         return { status: 'accepted' as const };
       } catch (err) {
         if (!isDuplicateKey(err)) throw err;
-        const [row] = await tx.query('SELECT source, payload_hash, state FROM webhook_inbox WHERE event_key=?', [k]);
+        const [row] = await tx.query('SELECT source, payload_hash, state FROM webhook_inbox WHERE permission_domain=? AND channel=? AND event_key=?', [...this.scope, k]);
         if (!row || decodeUtf8(row.payload_hash) !== hash || String(row.source) !== source) {
           return { status: 'conflict' as const };
         }
@@ -269,14 +280,15 @@ export class MysqlWebhookInbox {
         ? [toMysqlUtcDatetime(now), toMysqlUtcDatetime(now)]
         : [toMysqlUtcDatetime(now), toMysqlUtcDatetime(now), source];
       const [row] = await tx.query(`SELECT * FROM webhook_inbox
-        WHERE state='PENDING' AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) ${cond}
-        ORDER BY next_attempt_at, created_at, event_key LIMIT 1 FOR UPDATE SKIP LOCKED`, params);
+        WHERE permission_domain=? AND channel=? AND state='PENDING' AND next_attempt_at<=? AND (lease_until IS NULL OR lease_until<=?) ${cond}
+        ORDER BY next_attempt_at, created_at, event_key LIMIT 1 FOR UPDATE SKIP LOCKED`, [...this.scope, ...params]);
       if (!row) return;
       const leaseUntil = new Date(Date.parse(now) + leaseMs).toISOString();
       await tx.execute(`UPDATE webhook_inbox SET lease_owner=?, lease_until=?, attempts=attempts+1, updated_at=?
-        WHERE event_key=?`, [key(owner), toMysqlUtcDatetime(leaseUntil), toMysqlUtcDatetime(now), row.event_key]);
+        WHERE permission_domain=? AND channel=? AND event_key=?`, [key(owner), toMysqlUtcDatetime(leaseUntil), toMysqlUtcDatetime(now), ...this.scope, row.event_key]);
       return {
         eventKey: decodeUtf8(row.event_key),
+        createdAt: fromMysqlUtcDatetime(row.created_at),
         source: String(row.source),
         payload: JSON.parse(decodeUtf8(row.payload_json)),
         attempts: safeNumber(row.attempts) + 1,
@@ -289,8 +301,8 @@ export class MysqlWebhookInbox {
       const now = await clock(tx, nowIso);
       const state = conflict ? 'CONFLICT' : 'DELIVERED';
       const res = await tx.execute(`UPDATE webhook_inbox SET state=?, lease_until=NULL, last_error=NULL, updated_at=?
-        WHERE event_key=? AND lease_owner=? AND state='PENDING' AND lease_until>?`,
-      [state, toMysqlUtcDatetime(now), key(eventKey, 64), key(owner), toMysqlUtcDatetime(now)]);
+        WHERE permission_domain=? AND channel=? AND event_key=? AND lease_owner=? AND state='PENDING' AND lease_until>?`,
+      [state, toMysqlUtcDatetime(now), ...this.scope, key(eventKey, 64), key(owner), toMysqlUtcDatetime(now)]);
       if (!res.affectedRows) throw Error('STALE_INBOX_LEASE');
     });
   }
@@ -299,23 +311,23 @@ export class MysqlWebhookInbox {
     return this.#write(async tx => {
       const now = await clock(tx, nowIso);
       const k = key(eventKey, 64);
-      const [row] = await tx.query('SELECT attempts FROM webhook_inbox WHERE event_key=? FOR UPDATE', [k]);
+      const [row] = await tx.query('SELECT attempts FROM webhook_inbox WHERE permission_domain=? AND channel=? AND event_key=? FOR UPDATE', [...this.scope, k]);
       if (!row) throw Error('INBOX_MISSING');
       const attempts = safeNumber(row.attempts);
       const safeErr = errorCode.replace(/[^\w.-]/g, '_').slice(0, 128);
       if (attempts >= maxAttempts) {
         const res = await tx.execute(`UPDATE webhook_inbox
           SET state='FAILED', lease_until=NULL, last_error=?, updated_at=?
-          WHERE event_key=? AND lease_owner=? AND state='PENDING' AND lease_until>?`,
-        [safeErr, toMysqlUtcDatetime(now), k, key(owner), toMysqlUtcDatetime(now)]);
+          WHERE permission_domain=? AND channel=? AND event_key=? AND lease_owner=? AND state='PENDING' AND lease_until>?`,
+        [safeErr, toMysqlUtcDatetime(now), ...this.scope, k, key(owner), toMysqlUtcDatetime(now)]);
         if (!res.affectedRows) throw Error('STALE_INBOX_LEASE');
         return;
       }
       const nextAt = new Date(Date.parse(now) + backoffMs(attempts)).toISOString();
       const res = await tx.execute(`UPDATE webhook_inbox
         SET next_attempt_at=?, lease_owner=NULL, lease_until=NULL, last_error=?, updated_at=?
-        WHERE event_key=? AND lease_owner=? AND state='PENDING' AND lease_until>?`,
-      [toMysqlUtcDatetime(nextAt), safeErr, toMysqlUtcDatetime(now), k, key(owner), toMysqlUtcDatetime(now)]);
+        WHERE permission_domain=? AND channel=? AND event_key=? AND lease_owner=? AND state='PENDING' AND lease_until>?`,
+      [toMysqlUtcDatetime(nextAt), safeErr, toMysqlUtcDatetime(now), ...this.scope, k, key(owner), toMysqlUtcDatetime(now)]);
       if (!res.affectedRows) throw Error('STALE_INBOX_LEASE');
     });
   }
@@ -330,9 +342,9 @@ export class ReconcileQueue {
 
   enqueue(input: {
     effectId: string;
-    changeId: string;
-    permissionDomain?: string;
-    channel?: string;
+    proposalId: string;
+    permissionDomain: string;
+    channel: string;
     mode: ReconcileJobRecord['mode'];
     expiresAt: string;
     nextAttemptAt?: string;
@@ -341,14 +353,14 @@ export class ReconcileQueue {
     return this.#write(async tx => {
       const now = await clock(tx, input.nowIso);
       const firstRun = input.nextAttemptAt ? toMysqlUtcDatetime(input.nextAttemptAt) : toMysqlUtcDatetime(now);
-      const effect = key(input.effectId, 64);
-      const { permissionDomain = 'hub', channel = '' } = input;
+      const effect = key(input.effectId, 128);
+      const { permissionDomain, channel } = input;
       let inserted = true;
       try {
         await tx.execute(`INSERT INTO reconcile_jobs
-          (job_id,effect_id,change_id,permission_domain,channel,mode,state,attempts,next_attempt_at,expires_at,created_at,updated_at)
+          (job_id,effect_id,proposal_id,permission_domain,channel,mode,state,attempts,next_attempt_at,expires_at,created_at,updated_at)
           VALUES (?,?,?,?,?,?,'PENDING',0,?,?,?,?)`, [
-          key(randomUUID()), effect, key(input.changeId, 32), key(permissionDomain, 256), channel, input.mode,
+          key(randomUUID()), effect, key(input.proposalId, 32), key(permissionDomain, 1024), channel, input.mode,
           firstRun, toMysqlUtcDatetime(input.expiresAt),
           toMysqlUtcDatetime(now), toMysqlUtcDatetime(now),
         ]);
@@ -359,7 +371,7 @@ export class ReconcileQueue {
       const [row] = await tx.query('SELECT * FROM reconcile_jobs WHERE effect_id=?', [effect]);
       if (!row) throw Error('RECONCILE_JOB_MISSING');
       const job = readReconcileJob(row);
-      if (job.permissionDomain !== permissionDomain || job.channel !== channel || job.changeId !== input.changeId)
+      if (job.permissionDomain !== permissionDomain || job.channel !== channel || job.proposalId !== input.proposalId)
         throw Error('RECONCILE_BINDING_MISMATCH');
       return { inserted, job };
     });
@@ -425,7 +437,7 @@ function readReconcileJob(row: Row): ReconcileJobRecord {
   return {
     jobId: decodeUtf8(row.job_id),
     effectId: decodeUtf8(row.effect_id),
-    changeId: decodeUtf8(row.change_id),
+    proposalId: decodeUtf8(row.proposal_id),
     permissionDomain: decodeUtf8(row.permission_domain),
     channel: decodeUtf8(row.channel),
     mode: decodeUtf8(row.mode) as ReconcileJobRecord['mode'],
@@ -545,12 +557,11 @@ export class ScheduleFireStore {
     scheduleId: string;
     scheduledFor: string;
     owner: string;
-    permissionDomain?: string;
-    channel?: string;
+    permissionDomain: string;
+    channel: string;
     nowIso?: string;
   }): Promise<{ claimed: boolean; fireKey: string }> {
-    const permissionDomain = input.permissionDomain ?? 'hub';
-    const channel = input.channel ?? '';
+    const { permissionDomain, channel } = input;
     const slot = toMysqlUtcDatetime(input.scheduledFor);
     const fireKey = sha(permissionDomain + '\n' + channel + '\n' + input.projectId + '\n' + input.scheduleId + '\n' + slot);
     return this.#write(async tx => {
@@ -559,7 +570,7 @@ export class ScheduleFireStore {
         await tx.execute(`INSERT INTO schedule_fires
           (fire_key,permission_domain,channel,project_id,schedule_id,scheduled_for,status,owner,created_at,updated_at)
           VALUES (?,?,?,?,?,?,'CLAIMED',?,?,?)`,
-        [key(fireKey, 256), key(permissionDomain, 256), channel, key(input.projectId), key(input.scheduleId), slot,
+        [key(fireKey, 64), key(permissionDomain, 1024), channel, key(input.projectId), key(input.scheduleId), slot,
           key(input.owner), toMysqlUtcDatetime(now), toMysqlUtcDatetime(now)]);
         return { claimed: true, fireKey };
       } catch (err) {
@@ -571,17 +582,17 @@ export class ScheduleFireStore {
 
   async getCursor(
     cursorKey: string,
-    scope?: { permissionDomain?: string; channel?: string },
+    scope: ControlScope,
   ): Promise<string | undefined> {
     const [row] = await this.client.query(
       'SELECT permission_domain, channel, cursor_value FROM control_cursors WHERE cursor_key=?',
       [key(cursorKey, 256)],
     );
     if (!row) return undefined;
-    if (scope?.permissionDomain !== undefined && decodeUtf8(row.permission_domain) !== scope.permissionDomain) {
+    if (decodeUtf8(row.permission_domain) !== scope.permissionDomain) {
       throw Error('CURSOR_SCOPE_MISMATCH');
     }
-    if (scope?.channel !== undefined && decodeUtf8(row.channel) !== scope.channel) {
+    if (decodeUtf8(row.channel) !== scope.channel) {
       throw Error('CURSOR_SCOPE_MISMATCH');
     }
     return decodeUtf8(row.cursor_value);
@@ -590,13 +601,12 @@ export class ScheduleFireStore {
   setCursor(
     cursorKey: string,
     value: string,
-    scope?: { permissionDomain?: string; channel?: string },
+    scope: ControlScope,
     nowIso?: string,
   ): Promise<void> {
-    const permissionDomain = scope?.permissionDomain ?? 'hub';
-    const channel = scope?.channel ?? '';
+    const { permissionDomain, channel } = scope;
     const k = key(cursorKey, 256);
-    const domainBytes = key(permissionDomain, 256);
+    const domainBytes = key(permissionDomain, 1024);
     const valBytes = encodeUtf8(value, 1024);
     return this.#write(async tx => {
       const now = await clock(tx, nowIso);
@@ -623,7 +633,7 @@ export class ScheduleFireStore {
       const res = await tx.execute(`UPDATE schedule_fires
         SET status='DISPATCHED', case_id=?, last_error=NULL, updated_at=?
         WHERE fire_key=? AND owner=? AND status='CLAIMED'`,
-      [caseId ? key(caseId) : null, toMysqlUtcDatetime(now), key(fireKey, 256), key(owner)]);
+      [caseId ? key(caseId) : null, toMysqlUtcDatetime(now), key(fireKey, 64), key(owner)]);
       if (!res.affectedRows) throw Error('STALE_SCHEDULE_FIRE');
     });
   }
@@ -635,7 +645,7 @@ export class ScheduleFireStore {
       const res = await tx.execute(`UPDATE schedule_fires
         SET status='FAILED', last_error=?, updated_at=?
         WHERE fire_key=? AND owner=? AND status='CLAIMED'`,
-      [safeErr, toMysqlUtcDatetime(now), key(fireKey, 256), key(owner)]);
+      [safeErr, toMysqlUtcDatetime(now), key(fireKey, 64), key(owner)]);
       if (!res.affectedRows) throw Error('STALE_SCHEDULE_FIRE');
     });
   }

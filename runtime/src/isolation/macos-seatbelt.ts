@@ -1,7 +1,9 @@
+import { once } from 'node:events';
+import { connect, createServer, type Socket } from 'node:net';
 import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { validateArtifactProxySocket } from './linux-container.js';
+import { validateArtifactProxySocket, validateSocket } from './linux-container.js';
 import { endpoints, launcher, readOnlyInputs, type IsolationDriver, type IsolationSpec } from './types.js';
 
 // Resolve the CLI and its local shell from the installed SDK's own dependency tree.
@@ -11,7 +13,7 @@ const paths = (items: string[]) => items.map(p => '(subpath ' + JSON.stringify(p
 
 export class MacosSeatbeltIsolationDriver implements IsolationDriver {
   readonly platform = 'darwin';
-  prepareLaunch(spec: IsolationSpec & { zone2?: boolean }) {
+  async prepareLaunch(spec: IsolationSpec) {
     if (process.platform !== this.platform) throw Error('MACOS_SANDBOX_REQUIRED');
     const manifest = fromSdk.resolve('@deepseek-ai/dsh/package.json');
     const cli = fromSdk(manifest);
@@ -21,10 +23,32 @@ export class MacosSeatbeltIsolationDriver implements IsolationDriver {
     const writable = [spec.workspace, spec.sessionHome, spec.tmpDir, ...spec.memory ? [spec.memory.history] : []].map(p => realpathSync(p));
     if (writable.includes('/')) throw Error('UNSAFE_MOUNT');
     writable.push('/dev/null');
-    const inputs = readOnlyInputs(spec).map(p => realpathSync(p));
+    const inputs = [...readOnlyInputs(spec), ...spec.hubDir ? [spec.hubDir] : [],
+      ...spec.detentCliPath ? [spec.detentCliPath] : []].map(p => realpathSync(p));
     const artifact = spec.artifactProxySocket ? validateArtifactProxySocket(spec.artifactProxySocket) : undefined;
     const shell = createRequire(manifest).resolve('@deepseek-ai/dsh-bash-local');
-    return launcher('macos-seatbelt', shell, (_patch, dir) => {
+    const allowed = endpoints(spec);
+    const gateway = spec.gatewaySocket ? validateSocket(spec.gatewaySocket) : undefined;
+    const sockets = new Set<Socket>();
+    const relay = gateway && createServer(client => {
+      const peer = connect(gateway);
+      for (const socket of [client, peer]) {
+        sockets.add(socket);
+        socket.on('close', () => sockets.delete(socket));
+        socket.on('error', () => { client.destroy(); peer.destroy(); });
+      }
+      client.pipe(peer).pipe(client);
+    });
+    const overrides: NodeJS.ProcessEnv = {};
+    if (relay) {
+      relay.listen(0, '127.0.0.1');
+      await once(relay, 'listening');
+      const address = relay.address();
+      if (!address || typeof address === 'string') throw Error('GATEWAY_RELAY_FAILED');
+      allowed.push({ host: '127.0.0.1', port: address.port });
+      overrides.DETENT_GATEWAY_URL = 'http://127.0.0.1:' + address.port;
+    }
+    const launch = launcher('macos-seatbelt', shell, (_patch, dir) => {
       const readable = [...writable, '/dev', '/bin', '/usr', '/System', '/Library', '/opt/homebrew',
         '/private/etc', '/private/var/db/timezone', '/private/var/db/dyld', '/private/preboot',
         join(repo, 'node_modules'), join(repo, 'package.json'), ...inputs, dir];
@@ -44,15 +68,19 @@ export class MacosSeatbeltIsolationDriver implements IsolationDriver {
         '  (literal "/opt/homebrew/etc/openssl@3/cert.pem") (literal "/opt/homebrew/etc/openssl@4/cert.pem")',
         '  (literal "/opt/homebrew/etc/ca-certificates/cert.pem"))',
         '(allow file-write* ' + paths(writable) + ')',
-        '(deny file-write* ' + paths([...inputs, join(spec.workspace, 'AGENTS.md')]) + ')',
+        '(deny file-write* ' + paths(inputs) + ')',
         '(deny process-info* (target others))', '(deny signal (target others))',
         '(deny network*)',
         ...artifact ? ['(allow network-outbound (remote unix-socket (path-literal ' + JSON.stringify(artifact) + ')))'] : [],
-        ...endpoints(spec).map(({ port }) => '(allow network-outbound (remote ip "localhost:' + port + '"))'),
+        ...allowed.map(({ port }) => '(allow network-outbound (remote ip "localhost:' + port + '"))'),
       ].join('\n');
       return ['/usr/bin/sandbox-exec', '-p', policy, '--',
         ...artifact ? ['/usr/bin/env', 'DETENT_ARTIFACT_PROXY_SOCKET=' + artifact] : [],
         process.execPath, ...spec.zone2 ? [] : [bin]];
-    });
+    }, () => {
+      if (relay) relay.close();
+      for (const socket of sockets) socket.destroy();
+    }, spec.detentCliPath && dirname(spec.detentCliPath));
+    return { ...launch, envOverrides: overrides };
   }
 }

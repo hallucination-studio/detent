@@ -1,32 +1,25 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { barrierResult, type CaseRecord, type CaseWatch, type RelayStore } from '../executor/relay/store.ts';
 import type { SessionWriterLeaseStore } from '../executor/relay/control-plane.ts';
-import { latestDeliveryEvents, type DeliveryStore } from '../executor/relay/delivery-store.ts';
-import { observation, redactSecretsOnly, visible } from '../executor/connectors/types.ts';
 import type { RunResult } from '@deepseek-ai/dsh-sdk-client';
-import { openLab, syncRepoMirror, syncRepoRefs, type HubRepository, type InvocationContext, type LabConfig } from '../executor/index.ts';
-import type { LabHistorySync } from '../executor/lab/workspace.ts';
-import type { WatchInput } from '../executor/observe.ts';
+import type { ArtifactProxy, LabConfig, LabHistorySync, openLab } from '../executor/lab/workspace.ts';
+import { startGatewaySocketServer } from '../executor/gateway/socket-server.ts';
+import { maxClassification, visible, watchSpecSchema, type GatewayService, type HubSnapshot, type Partition,
+  type WatchSpec, type ActionProposal, type ExecutionReceipt, type GatewayDispatchResult } from '../executor/contracts.ts';
 import { computeSessionKey, computeThreadSessionKey, outcomeFromRunResult, RuntimeBridge, SessionStore,
   type ActiveSessionLease } from '../runtime/src/index.ts';
-import type { Classification } from '../gitlab/src/index.ts';
-import { proposals, safeVerifiedOutput } from '../executor/proposals.ts';
-import type { ExecutorService } from '../executor/service.ts';
+export type { Partition } from '../executor/contracts.ts';
 
-export interface Partition {
-  channel: string;
-  permissionDomain: string;
-  projectId: number | string;
-  topic: string;
-  threadScope: string;
-  speakerId: string;
-  audience: Classification;
-  internal: boolean;
+function watchResult(status: 'ok' | 'unavailable', summary: string, details: { data: unknown }) {
+  return { status, summary, ...details };
 }
 
 function sharesThread(p: Partition, enabled?: boolean) {
-  return enabled === true && !['schedule', 'webhook', 'policy'].includes(p.channel);
+  return enabled === true && !['schedule', 'webhook'].includes(p.channel);
 }
 
 export function caseIdentity(p: Partition, options?: { sharedThread?: boolean }) {
@@ -54,8 +47,8 @@ export function answer(result: RunResult) {
 
 export interface ColleagueRuntimeOptions {
   sharedThreadSessions?: boolean;
-  deliveryStore?: DeliveryStore;
-  currentHub?: () => HubRepository | undefined;
+  currentHub?: () => HubSnapshot | undefined;
+  onDispatchReceipt?: (proposal: ActionProposal, receipt: ExecutionReceipt, sourceNoteId?: number) => Promise<void>;
   resolveProjectConfig?: (projectId: number | string) => {
     labImage?: string;
     labResources?: LabConfig['labResources'];
@@ -83,16 +76,20 @@ export interface ColleagueRuntimeOptions {
 type Lab = Awaited<ReturnType<typeof openLab>>;
 type Check = () => Promise<boolean>;
 interface Room {
-  invocation: InvocationContext;
+  owner: Partition;
+  epoch: number;
+  revision?: string;
   sourceNoteId?: number;
+  readOnly?: boolean;
   yieldedOnWatch?: boolean;
   lab: Lab;
   check: Check;
   timer: NodeJS.Timeout;
-  references: Set<string>;
+  references: Map<string, Extract<GatewayDispatchResult, { outcome: 'gated' }>>;
+  closeSocket?: () => Promise<void>;
 }
 
-const MAX_TRACKED_CHANGES = 16;
+const MAX_TRACKED_PROPOSALS = 16;
 
 async function wait(ms: number, signal?: AbortSignal) {
   try { await delay(ms, undefined, { signal }); }
@@ -103,7 +100,7 @@ export class Colleague {
   private rooms = new Map<string, Room>();
   private opening = 0;
   private queue = new Map<string, Promise<unknown>>();
-  private caseChanges = new Map<string, string[]>();
+  private caseProposals = new Map<string, string[]>();
   private readonly writerOwner: string;
   private readonly writerLeaseMs: number;
   private readonly leaseRenewIntervalMs: number;
@@ -112,7 +109,7 @@ export class Colleague {
 
   constructor(
     private readonly config: LabConfig,
-    readonly executor?: ExecutorService,
+    readonly gateway?: GatewayService,
     private readonly relay?: RelayStore,
     private readonly checkLiveWatch?: (watch: CaseWatch) => Promise<{ terminal: boolean; summary: string; data?: unknown }>,
     private readonly runtimeOpts: ColleagueRuntimeOptions = {},
@@ -124,11 +121,11 @@ export class Colleague {
     this.runtimeBridge = runtimeOpts.runtimeBridge ?? config.runtimeBridge ?? new RuntimeBridge(this.writerOwner);
   }
 
-  private trackChange(key: string, changeId: string) {
-    const existing = (this.caseChanges.get(key) ?? []).filter(id => id !== changeId);
-    existing.push(changeId);
-    if (existing.length > MAX_TRACKED_CHANGES) existing.splice(0, existing.length - MAX_TRACKED_CHANGES);
-    this.caseChanges.set(key, existing);
+  private trackProposal(key: string, proposalId: string) {
+    const existing = (this.caseProposals.get(key) ?? []).filter(id => id !== proposalId);
+    existing.push(proposalId);
+    if (existing.length > MAX_TRACKED_PROPOSALS) existing.splice(0, existing.length - MAX_TRACKED_PROPOSALS);
+    this.caseProposals.set(key, existing);
   }
 
   private async collectCommitments(key: string, p: Partition, record?: CaseRecord): Promise<string[]> {
@@ -137,48 +134,17 @@ export class Colleague {
       const resolved = await Promise.resolve(this.runtimeOpts.resolveCommitments(p, record)).catch(() => []);
       for (const entry of resolved) if (entry.trim()) items.push(entry);
     }
-    const changeIds = new Set(this.caseChanges.get(key));
-    if (record && this.runtimeOpts.deliveryStore) {
-      const saved = await this.runtimeOpts.deliveryStore.getDelivery(record.caseId).catch(() => {
-        console.warn('DELIVERY_READ_FAILED');
-        return undefined;
-      });
-      if (saved && saved.delivery.permissionDomain === p.permissionDomain) {
-        const { goalSummary, acceptanceCriteria } = saved.delivery;
-        if (goalSummary) items.push('goalSummary=' + JSON.stringify(redactSecretsOnly(goalSummary)));
-        if (acceptanceCriteria?.length) items.push('acceptanceCriteria=' +
-          JSON.stringify(acceptanceCriteria.map(value => redactSecretsOnly(value))));
-        for (const id of saved.delivery.changeIds) changeIds.add(id);
-        const latest = latestDeliveryEvents(saved.events);
-        const layers = (['engineering', 'execution', 'runtime', 'business'] as const).map(layer => {
-          const event = latest[layer];
-          return event ? `${layer}=${event.status} (${event.source}, ${event.observedAt})` : `${layer}=gap`;
-        });
-        items.push(`delivery stage=${saved.delivery.stage}, ${layers.join(', ')}`);
-      }
-    }
-    if (this.executor && changeIds.size) {
-      for (const id of changeIds) {
-        try {
-          const c = await this.executor.change(id);
-          if (partition(c.owner) !== partition(p) || c.level && !visible(c.level, p.audience)) continue;
-          const status = await this.executor.status(id);
-          const applied = status.receipt?.appliedCount;
-          const output = status.execution === 'waiting' ? undefined : safeVerifiedOutput(status, 512);
-          items.push(
-            `change ${c.id} (${c.operation}): execution=${status.execution}, delivery=${status.delivery}` +
-            (applied !== undefined ? `, applied=${applied}/${c.units}` : '') +
-            (status.outputDigest ? ', outputDigest=' + status.outputDigest : '') +
-            (output !== undefined ? ', verifiedOutput=' + JSON.stringify(output) : ''),
-          );
-        } catch {
-          items.push('change status unavailable');
-        }
-      }
+    const proposalIds = new Set(this.caseProposals.get(key));
+    if (this.gateway) for (const id of proposalIds) {
+      const proposal = await this.gateway.proposal(id);
+      if (partition(proposal.owner) !== partition(p) || !visible(proposal.level, p.audience)) continue;
+      const receipt = await this.gateway.receipt(id);
+      items.push(id + ' ' + (receipt?.status ?? 'waiting'));
     }
     if (record?.watches.length) {
-      for (const w of record.watches.slice(0, 8)) {
-        items.push(`watch ${w.watchId} (${w.kind}:${w.adapterId ?? w.targetId}): timeoutAt=${w.timeoutAt}`);
+      for (const w of record.watches.filter(w => record.speakerId !== 'shared-thread' ||
+          w.metadata?.speakerId === p.speakerId).slice(0, 8)) {
+        items.push(`watch ${w.watchId} (${w.kind}:${w.targetId}): timeoutAt=${w.timeoutAt}`);
       }
     }
     return items;
@@ -202,8 +168,8 @@ export class Colleague {
     }
   }
 
-  async ask(p: Partition, input: string, verify: Check, onChange?: (id: string) => void, sourceNoteId?: number,
-    options?: { signal?: AbortSignal; sharedThreadSessions?: boolean }) {
+  async ask(p: Partition, input: string, verify: Check, onProposal?: (id: string, result: Extract<GatewayDispatchResult, { outcome: 'gated' }>) => void, sourceNoteId?: number,
+    options?: { signal?: AbortSignal; sharedThreadSessions?: boolean; readOnly?: boolean }) {
     const signal = options?.signal;
     signal?.throwIfAborted();
     const sharedThread = sharesThread(p, options?.sharedThreadSessions ?? this.runtimeOpts.sharedThreadSessions);
@@ -212,12 +178,7 @@ export class Colleague {
       signal?.throwIfAborted();
       if (!await verify()) throw Error('ACCESS_DENIED');
       const relay = this.relay;
-      const record = await relay?.ensureCase({ ...caseIdentity(p, { sharedThread }), sessionId: 'session-' + randomUUID().replaceAll('-', ''),
-        budget: { maxRepairCommits: 4 } });
-      const delivery = this.runtimeOpts.deliveryStore;
-      if (relay && record && delivery) await delivery.ensureDelivery(record.caseId, {
-        permissionDomain: p.permissionDomain, goalSummary: redactSecretsOnly(input).slice(0, 240),
-      }).catch(() => console.warn('DELIVERY_ENSURE_FAILED'));
+      const record = await relay?.ensureCase({ ...caseIdentity(p, { sharedThread }), sessionId: 'session-' + randomUUID().replaceAll('-', '') });
       const sessionKey = sharedThread ? computeThreadSessionKey(p) : computeSessionKey(p);
       const leaseStore = this.runtimeOpts.sessionLeases;
       const lease = leaseStore ? await this.acquireWriter(leaseStore, sessionKey, record, signal) : undefined;
@@ -237,12 +198,9 @@ export class Colleague {
       try {
         signal?.throwIfAborted();
         let room = this.rooms.get(key);
-        const git = this.config.sources?.git;
         const revision = this.runtimeOpts.currentHub?.()?.revision;
-        if (room && (room.invocation.principal.speakerId !== p.speakerId ||
-            sharedThread && lease && room.invocation.authorityRevision + 1 !== writerEpoch ||
-            Date.now() >= room.lab.expiresAt ||
-            git && room.lab.revision && (revision ?? syncRepoMirror(git.repo, git)) !== room.lab.revision)) {
+        if (room && (room.owner.speakerId !== p.speakerId || room.revision !== revision ||
+            sharedThread && lease && room.epoch + 1 !== writerEpoch || Date.now() >= room.lab.expiresAt)) {
           await this.drop(key);
           room = undefined;
         }
@@ -260,50 +218,154 @@ export class Colleague {
           signal?.throwIfAborted();
           this.opening++;
           let lab: Lab;
-          const references = new Set<string>();
-          const invocation: InvocationContext = {
-            principal: {
-              channel: p.channel,
-              permissionDomain: p.permissionDomain,
-              speakerId: p.speakerId,
-              authenticated: true,
-              currentAuthValid: true,
-              executionRole: 'colleague',
-            },
-            origin: {
-              channel: p.channel,
-              projectId: p.projectId,
-              topic: p.topic,
-              threadScope: p.threadScope,
-              internal: p.internal,
-            },
-            authorityRevision: writerEpoch,
-            executionRole: 'colleague',
-            epoch: 1,
-          };
+          let closeSocket: (() => Promise<void>) | undefined;
+          let artifactProxy: ArtifactProxy | undefined;
+          const references: Room['references'] = new Map();
           try {
             if (idle) await this.drop(idle);
             signal?.throwIfAborted();
-            const tools = this.executor && await proposals(this.executor, p, async id => {
-              references.add(id);
-              this.trackChange(key, id);
-              if (record) await this.runtimeOpts.deliveryStore?.linkChange(record.caseId, p.permissionDomain, id)
-                .catch(() => console.warn('DELIVERY_LINK_FAILED'));
-            });
+            const sessionId = record?.sessionId ?? 'session-' + sessionKey.slice(0, 32);
+            const checkActive = async () => {
+              const active = this.rooms.get(key);
+              if (!active || active.references !== references || active.owner.speakerId !== p.speakerId ||
+                  !await active.check() || this.rooms.get(key) !== active) throw Error('ACCESS_DENIED');
+              return active;
+            };
+            const { onDispatchReceipt } = this.runtimeOpts;
+            const gateway = this.gateway;
+            const serviceSummaries = gateway ? await gateway.listServices(p) : undefined;
+            const scoped: GatewayService | undefined = gateway && {
+              hubInfo: () => gateway.hubInfo(),
+              async listServices() { await checkActive(); return gateway.listServices(p); },
+              async sessionReadMark() { await checkActive(); return gateway.sessionReadMark(sessionId); },
+              async dispatch(_owner, _session, request, meta) {
+                const active = await checkActive();
+                const isReadCall = request.carrier === 'http' && (request.method === 'GET' || request.method === 'HEAD') ||
+                  request.carrier === 'git' && request.action === 'api_get' ||
+                  request.carrier === 'sql' ||
+                  (request.carrier === 'ssh' || request.carrier === 'cli') && request.readOnly === true;
+                if (active.readOnly && !isReadCall) {
+                  return { outcome: 'denied', tier: 'DENY', reason: 'READ_ONLY_REVIEW' };
+                }
+                const result = await gateway.dispatch(p, sessionId, request, meta);
+                if (result.outcome === 'executed' && maxClassification(result.taintLevel, 'internal') !== 'internal') {
+                  artifactProxy?.lockToInternalOrCache();
+                }
+                if (result.outcome === 'gated') {
+                  if (partition(result.proposal.owner) !== partition(p)) throw Error('OWNER_CHANGED');
+                  // A stopped Lab turn must not lose a receipt already returned by the gateway.
+                  if (result.receipt && result.receipt.status !== 'waiting')
+                    await onDispatchReceipt?.(result.proposal, result.receipt, active.sourceNoteId);
+                  references.set(result.proposal.id, result);
+                }
+                return result;
+              },
+              proposal: id => gateway.proposal(id),
+              bind: (...args) => gateway.bind(...args),
+              thread: id => gateway.thread(id),
+              bound: id => gateway.bound(id),
+              voted: id => gateway.voted(id),
+              votes: id => gateway.votes(id),
+              authorizeVote: (...args) => gateway.authorizeVote(...args),
+              authorizeByPolicy: (...args) => gateway.authorizeByPolicy(...args),
+              commit: (...args) => gateway.commit(...args),
+              receipt: id => gateway.receipt(id),
+              reconcile: id => gateway.reconcile(id),
+            };
+            const { canAccessRepo } = this.runtimeOpts;
             const projectCfg = this.runtimeOpts.resolveProjectConfig?.(p.projectId);
             const labImage = projectCfg?.labImage ?? this.runtimeOpts.resolveLabImage?.(p.projectId) ?? this.config.labImage;
             const sharedExperienceDir = this.runtimeOpts.sharedExperienceDir ?? this.config.sharedExperienceDir;
             const sharedExperienceAllowedScopes = this.runtimeOpts.sharedExperienceAllowedScopes ?? this.config.sharedExperienceAllowedScopes;
             const historySync = this.runtimeOpts.historySync ?? this.config.historySync;
-            if (git && revision && git.remoteUrl) {
-              try { syncRepoRefs(git.repo, { remoteUrl: git.remoteUrl, readToken: git.readToken }); }
-              catch { console.warn('HUB_REFS_REFRESH_FAILED'); }
+            const checkLiveWatch = this.checkLiveWatch;
+            const watchHandler = relay && record ? {
+              async register(inputs: WatchSpec[]) {
+                const active = await checkActive();
+                const limit = projectCfg?.maxWatchTimeoutSeconds ?? 3600;
+                if (!inputs.length || inputs.length > 1 && inputs.some(w => !w.barrier ||
+                    w.barrier.groupId !== inputs[0].barrier?.groupId || w.barrier.mode !== inputs[0].barrier.mode))
+                  throw Error('INVALID_WATCH_GROUP');
+                const watches = inputs.map((input): CaseWatch => {
+                  const { timeoutSeconds = 3600, ...args } = watchSpecSchema.parse(input);
+                  const seconds = Math.min(timeoutSeconds, limit);
+                  return { ...args, projectId: args.projectId ?? p.projectId,
+                    metadata: { priorSha: args.metadata?.priorSha, owner: p, speakerId: p.speakerId,
+                      sessionId, sourceNoteId: active.sourceNoteId },
+                    watchId: randomUUID(), createdAt: new Date().toISOString(),
+                    timeoutAt: new Date(Date.now() + seconds * 1000).toISOString() };
+                });
+                const samples = await Promise.all(watches.map(w => checkLiveWatch?.(w)));
+                await checkActive();
+                const barrier = watches[0].barrier;
+                const terminal = samples.flatMap((live, i) => live?.terminal ? [barrierResult(watches[i], live.summary)] : []);
+                const pending = watches.filter((_, i) => !samples[i]?.terminal);
+                if (!pending.length || (barrier?.mode === 'any' && terminal.length)) {
+                  return watchResult('ok', '目标已处于终态，无需挂起等待', {
+                    data: watches.length === 1 ? samples[0]?.data ?? { summary: samples[0]?.summary }
+                      : { barrier, barrierResults: terminal, watchIds: [] },
+                  });
+                }
+                if (barrier && terminal.length) pending[0] = { ...pending[0],
+                  metadata: { ...pending[0].metadata, barrierResults: terminal } };
+                const data = watches.length === 1 ? { watchId: await relay.registerWatch(record.caseId, pending[0]) }
+                  : { watchIds: await relay.registerWatches(record.caseId, pending), barrier, barrierResults: terminal };
+                active.yieldedOnWatch = true;
+                return watchResult('ok', '已登记等待，请结束本轮。目标完成或超时后会唤醒原会话。', { data });
+              },
+              async list() {
+                await checkActive();
+                const current = await relay.getCase(record.caseId);
+                const data = (current?.watches ?? []).filter(w => !sharedThread || w.metadata?.speakerId === p.speakerId).map(({ watchId, kind, serviceId, repo, projectId,
+                  targetId, targetSha, createdAt, timeoutAt, barrier }) => ({
+                  watchId, kind, serviceId, repo, projectId, targetId, targetSha, createdAt, timeoutAt, barrier,
+                }));
+                return watchResult('ok', `当前会话有 ${data.length} 个活动等待项。`, { data });
+              },
+              async cancel(watchId: string) {
+                await checkActive();
+                if (sharedThread) {
+                  const watch = (await relay.getCase(record.caseId))?.watches.find(w => w.watchId === watchId);
+                  if (watch?.metadata?.speakerId !== p.speakerId) throw Error('ACCESS_DENIED');
+                }
+                const canceled = await relay.cancelWatch(record.caseId, watchId);
+                return watchResult(canceled ? 'ok' : 'unavailable',
+                  canceled ? '已取消等待项。' : '未找到该活动等待项（可能已完成、已取消或不属于当前会话）。',
+                  { data: { watchId, canceled } });
+              },
+            } : undefined;
+            let gatewaySocket = this.config.gatewaySocket;
+            let gatewayToken = this.config.gatewayToken;
+            if (scoped && !gatewaySocket) {
+              const socketDir = realpathSync(mkdtempSync(join(tmpdir(), 'detent-gw-')));
+              const socketPath = join(socketDir, 'gw.sock');
+              const socketServer = await startGatewaySocketServer({
+                socketPath,
+                gateway: scoped,
+                signingKey: randomBytes(32).toString('hex'),
+                watch: watchHandler,
+              });
+              gatewaySocket = socketServer.socketPath;
+              gatewayToken = socketServer.issueSessionToken(p, sessionId);
+              closeSocket = async () => {
+                socketServer.revokeSessionToken(gatewayToken!);
+                await socketServer.close();
+                rmSync(socketDir, { recursive: true, force: true });
+              };
             }
+            const hubSnapshot: HubSnapshot | undefined = this.runtimeOpts.currentHub?.() ?? this.config.hubSnapshot;
             const config: LabConfig = {
               ...this.config,
               sharedThread,
-              ...(sharedThread && { sessionId: record?.sessionId ?? 'session-' + sessionKey.slice(0, 32) }),
-              ...(git && revision && { sources: { ...this.config.sources, git: { ...git, ref: revision, remoteUrl: undefined } } }),
+              sessionId,
+              ...(hubSnapshot && { hubSnapshot }),
+              ...(gatewaySocket && { gatewaySocket }),
+              ...(gatewayToken && { gatewayToken }),
+              ...(serviceSummaries && { serviceSummaries }),
+              onArtifactProxyCreated: proxy => {
+                artifactProxy = proxy;
+                this.config.onArtifactProxyCreated?.(proxy);
+              },
               ...(labImage ? { labImage } : {}),
               ...(projectCfg?.labResources && { labResources: projectCfg.labResources }),
               ...(sharedExperienceDir ? { sharedExperienceDir } : {}),
@@ -314,143 +376,36 @@ export class Colleague {
               runtimeBridge: this.runtimeBridge,
               writerOwner: this.writerOwner,
               ...(leaseStore ? { sessionLeaseStore: leaseStore } : {}),
-              ...(this.runtimeOpts.canAccessRepo ? { canAccessRepo: this.runtimeOpts.canAccessRepo } : {}),
+              ...(canAccessRepo && { canAccessRepo: async (repo, speakerId, audience) => {
+                if (speakerId !== p.speakerId || audience !== p.audience ||
+                    (p.channel === 'webhook' || p.channel === 'schedule') && repo.project !== p.projectId) return false;
+                return canAccessRepo(repo, speakerId, audience);
+              } }),
               ...(this.runtimeOpts.resolveRepoRemote ? { resolveRepoRemote: this.runtimeOpts.resolveRepoRemote } : {}),
             };
-            if (relay && record) {
-              if (config.memoryDir) config.sessionId = record.sessionId;
-              const activeRoom = async () => {
-                const active = this.rooms.get(key);
-                if (!active || active.references !== references || active.invocation.principal.speakerId !== p.speakerId ||
-                    !await active.check() || this.rooms.get(key) !== active) throw Error('ACCESS_DENIED');
-                return active;
-              };
-              if (delivery) config.deliveryTools = {
-                updatePlan: async input => {
-                  await activeRoom();
-                  const { goalSummary, acceptanceCriteria, stage } = await delivery.updatePlan(record.caseId, p.permissionDomain, input);
-                  return observation('observe', 'delivery', 'ok', '已更新交付目标和验收条件。', {
-                    data: { goalSummary, acceptanceCriteria, stage },
-                  });
-                },
-                recordEvidence: async event => {
-                  await activeRoom();
-                  const now = Date.now();
-                  const at = event.observedAt ? Date.parse(event.observedAt) : now;
-                  if (!Number.isFinite(at)) throw Error('INVALID_FIELD');
-                  const observedAt = new Date(Math.min(at, now + 5000)).toISOString();
-                  await delivery.recordEvidence(record.caseId, { ...event, permissionDomain: p.permissionDomain, observedAt });
-                  return observation('observe', 'delivery', 'ok', '已记录本次观测。', {
-                    data: { layer: event.layer, status: event.status, observedAt },
-                  });
-                },
-                getDelivery: async () => {
-                  await activeRoom();
-                  const result = await delivery.getDelivery(record.caseId);
-                  if (!result) return observation('observe', 'delivery', 'unavailable', '尚无交付记录。');
-                  const { permissionDomain, goalSummary, acceptanceCriteria, stage, changeIds } = result.delivery;
-                  if (permissionDomain !== p.permissionDomain) throw Error('ACCESS_DENIED');
-                  return observation('observe', 'delivery', 'ok', '各层最近一次观测，未记录的层仍未知。', {
-                    data: { goalSummary, acceptanceCriteria, stage, changeIds, latest: latestDeliveryEvents(result.events) },
-                  });
-                },
-              };
-              const register = async (inputs: WatchInput[]) => {
-                const active = await activeRoom();
-                const { origin, authorityRevision, principal } = active.invocation;
-                const limit = this.runtimeOpts.resolveProjectConfig?.(origin.projectId)?.maxWatchTimeoutSeconds ?? 3600;
-                const watches = inputs.map(({ timeoutSeconds = 3600, ...args }): CaseWatch => {
-                  if (args.kind === 'adapter' && (!args.adapterId?.trim() ||
-                      args.projectId !== undefined && String(args.projectId) !== String(origin.projectId) && !args.resourceKey))
-                    throw Error('OUT_OF_SCOPE');
-                  const seconds = Math.min(timeoutSeconds, limit, 86400);
-                  return { ...args, projectId: args.projectId ?? origin.projectId,
-                    metadata: { audience: p.audience, callerProject: origin.projectId, speakerId: principal.speakerId,
-                      authorityRevision, sessionId: record.sessionId, sourceNoteId: active.sourceNoteId },
-                    watchId: randomUUID(), createdAt: new Date().toISOString(),
-                    timeoutAt: new Date(Date.now() + seconds * 1000).toISOString() };
-                });
-                const samples = await Promise.all(watches.map(w => this.checkLiveWatch?.(w)));
-                await activeRoom();
-                const barrier = watches[0].barrier;
-                const terminal = samples.flatMap((live, i) => live?.terminal ? [barrierResult(watches[i], live.summary)] : []);
-                const pending = watches.filter((_, i) => !samples[i]?.terminal);
-                if (!pending.length || (barrier?.mode === 'any' && terminal.length)) {
-                  return observation('observe', 'watch', 'ok', '目标已处于终态，无需挂起等待', {
-                    data: watches.length === 1 ? samples[0]?.data ?? { summary: samples[0]?.summary }
-                      : { barrier, barrierResults: terminal, watchIds: [] },
-                  });
-                }
-                if (barrier && terminal.length) pending[0] = { ...pending[0],
-                  metadata: { ...pending[0].metadata, barrierResults: terminal } };
-                const data = watches.length === 1 ? { watchId: await relay.registerWatch(record.caseId, pending[0]) }
-                  : { watchIds: await relay.registerWatches(record.caseId, pending), barrier, barrierResults: terminal };
-                active.yieldedOnWatch = true;
-                return observation('observe', 'watch', 'ok', '已登记等待，请结束本轮。目标完成或超时后会唤醒原会话。', { data });
-              };
-              config.watchTools = {
-                registerWatch: args => register([args]),
-                registerWatches: register,
-                listWatches: async () => {
-                  await activeRoom();
-                  const current = await relay.getCase(record.caseId);
-                  const data = (current?.watches ?? []).map(({ watchId, kind, adapterId, resourceKey, binding, projectId,
-                    targetId, targetSha, createdAt, timeoutAt, barrier }) => ({
-                    watchId, kind, adapterId, resourceKey, binding, projectId, targetId, targetSha, createdAt, timeoutAt, barrier,
-                  }));
-                  return observation('observe', 'watch', 'ok', `当前会话有 ${data.length} 个活动等待项。`, { data });
-                },
-                cancelWatch: async ({ watchId }) => {
-                  await activeRoom();
-                  if (sharedThread) {
-                    const watch = (await relay.getCase(record.caseId))?.watches.find(w => w.watchId === watchId);
-                    if (watch?.metadata?.speakerId !== p.speakerId) throw Error('ACCESS_DENIED');
-                  }
-                  const canceled = await relay.cancelWatch(record.caseId, watchId);
-                  return observation('observe', 'watch', canceled ? 'ok' : 'unavailable',
-                    canceled ? '已取消等待项。' : '未找到该活动等待项（可能已完成、已取消或不属于当前会话）。',
-                    { data: { watchId, canceled } });
-                },
-              };
-            }
             signal?.throwIfAborted();
             let opening = true;
+            const { openLab } = await import('../executor/lab/workspace.ts');
             lab = await openLab(config, p, async () => {
               if (opening) return verify();
               const active = this.rooms.get(key);
-              return !!active && active.references === references && active.invocation.principal.speakerId === p.speakerId &&
+              return !!active && active.references === references && active.owner.speakerId === p.speakerId &&
                 await active.check() && this.rooms.get(key) === active;
-            }, tools);
+            });
             opening = false;
+          } catch (error) {
+            await closeSocket?.().catch(() => console.error('GATEWAY_SOCKET_CLOSE_FAILED'));
+            throw error;
           } finally { this.opening--; }
           const timer = setTimeout(() => void this.drop(key).catch(() => console.error('LAB_CLOSE_FAILED')),
             lab.expiresAt - Date.now()).unref();
-          room = { invocation, lab, check: verify, timer, references };
+          room = { owner: p, epoch: writerEpoch, revision, lab, check: verify, timer, references, closeSocket };
           this.rooms.set(key, room);
         }
-        // Always refresh per-turn InvocationContext rather than keeping the opening speaker frozen in closures.
-        room.invocation = {
-          principal: {
-            channel: p.channel,
-            permissionDomain: p.permissionDomain,
-            speakerId: p.speakerId,
-            authenticated: true,
-            currentAuthValid: true,
-            executionRole: 'colleague',
-          },
-          origin: {
-            channel: p.channel,
-            projectId: p.projectId,
-            topic: p.topic,
-            threadScope: p.threadScope,
-            internal: p.internal,
-          },
-          authorityRevision: writerEpoch,
-          executionRole: 'colleague',
-          epoch: room.invocation.epoch + 1,
-        };
-        room.check = verify;
+        room.epoch = writerEpoch;
+        room.check = async () => !leaseLost && !signal?.aborted && await verify();
         room.sourceNoteId = sourceNoteId;
+        room.readOnly = options?.readOnly === true;
         room.references.clear();
         try {
           signal?.throwIfAborted();
@@ -463,9 +418,10 @@ export class Colleague {
           }
           signal?.throwIfAborted();
           const output = room.lab.clean(answer(response));
-          if (onChange) for (const id of room.references) {
+          for (const [id, result] of room.references) {
             signal?.throwIfAborted();
-            onChange(id);
+            this.trackProposal(key, id);
+            onProposal?.(id, result);
           }
           if (room.yieldedOnWatch) await this.drop(key);
           return output;
@@ -494,7 +450,7 @@ export class Colleague {
     if (!room) return;
     this.rooms.delete(key);
     clearTimeout(room.timer);
-    await room.lab.close();
+    await Promise.allSettled([room.lab.close(), room.closeSocket?.()]);
   }
 
   async close() {

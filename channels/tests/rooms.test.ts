@@ -1,5 +1,7 @@
+import type { GatewayService } from '../../executor/contracts.ts';
+vi.mock('../../executor/lab/workspace.ts', () => ({ openLab: vi.fn() }));
 import { expect, it, vi } from 'vitest';
-import * as executor from '../../executor/index.ts';
+import * as executor from '../../executor/lab/workspace.ts';
 import { Colleague, type Partition } from '../colleague.ts';
 
 it('skips a busy oldest room, evicts the next idle one and never allocates a seventeenth busy Lab', async () => {
@@ -14,7 +16,7 @@ it('skips a busy oldest room, evicts the next idle one and never allocates a sev
     clean: (s: string) => s,
     async close() { rooms.push(Number(identity.speakerId)); },
   } as Awaited<ReturnType<typeof executor.openLab>>));
-  const brain = new Colleague({ apiKey: 'unused' });
+  const brain = new Colleague({ apiKey: 'unused' }, undefined, undefined, undefined, { labWaitTimeoutMs: 10 });
   const ask = (i: number, input = 'hello') => {
     const owner: Partition = { channel: 'cli', permissionDomain: 'd', projectId: 'p', speakerId: String(i),
       audience: 'internal', internal: false, topic: 'local', threadScope: 'terminal' };
@@ -101,4 +103,75 @@ it('waits for Lab capacity, cancels a waiter and drops an aborted active room', 
     expect(open).toHaveBeenCalledTimes(2);
     expect(close).toHaveBeenCalledOnce();
   } finally { release.resolve(); await brain.close(); }
+});
+
+it('pins gateway dispatch to the active room and returns gated proposals with their receipt', async () => {
+  const { request: httpRequest } = await import('node:http');
+  const { proposal, receipt } = await import('./fixtures.ts');
+  const p = proposal({ owner });
+  const gated = { outcome: 'gated', tier: 'GATED', proposal: p, receipt: receipt(p) };
+  const dispatch = vi.fn(async () => gated);
+  const listServices = vi.fn(async () => []);
+  async function postDispatch(socketPath: string, token: string) {
+    return new Promise<{ status: number; body: unknown }>((resolve, reject) => {
+      const req = httpRequest({ socketPath, path: '/v1/dispatch', method: 'POST',
+        headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' } }, res => {
+        let raw = '';
+        res.setEncoding('utf8');
+        res.on('data', chunk => { raw += chunk; });
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, body: JSON.parse(raw) }));
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ request: p.frozenRequest }));
+    });
+  }
+  const { open } = mockRooms(async () => {
+    const config = open.mock.calls[0][0] as executor.LabConfig;
+    const res = await postDispatch(config.gatewaySocket!, config.gatewayToken!);
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(gated);
+  });
+  const onDispatchReceipt = vi.fn(async () => undefined);
+  const brain = new Colleague({ apiKey: 'unused' }, { dispatch, listServices } as unknown as GatewayService, undefined, undefined,
+    { onDispatchReceipt });
+  const onProposal = vi.fn();
+  try {
+    await brain.ask(owner, 'test', async () => true, onProposal);
+    expect(listServices).toHaveBeenCalledWith(owner);
+    expect(dispatch).toHaveBeenCalledWith(owner, open.mock.calls[0][0].sessionId, p.frozenRequest, undefined);
+    expect(onDispatchReceipt).toHaveBeenCalledExactlyOnceWith(p, gated.receipt, undefined);
+    expect(onDispatchReceipt).toHaveBeenCalledBefore(onProposal);
+    expect(onProposal).toHaveBeenCalledWith(p.id, gated);
+  } finally { await brain.close(); }
+  const config = open.mock.calls[0][0] as executor.LabConfig;
+  await expect(postDispatch(config.gatewaySocket!, config.gatewayToken!)).rejects.toThrow();
+});
+
+it('persists a GATED receipt even if the Lab fails to finish its turn', async () => {
+  const { request: httpRequest } = await import('node:http');
+  const { proposal, receipt } = await import('./fixtures.ts');
+  const p = proposal({ owner }), r = receipt(p, 'unknown');
+  const gateway = {
+    listServices: async () => [],
+    dispatch: () => ({ outcome: 'gated', tier: 'GATED', proposal: p, receipt: r }),
+  } as unknown as GatewayService;
+  const { open } = mockRooms(async () => {
+    const config = open.mock.calls[0][0] as executor.LabConfig;
+    await new Promise<void>((resolve, reject) => {
+      const req = httpRequest({ socketPath: config.gatewaySocket!, path: '/v1/dispatch', method: 'POST',
+        headers: { authorization: 'Bearer ' + config.gatewayToken!, 'content-type': 'application/json' } }, res => {
+        res.resume();
+        res.on('end', () => resolve());
+      });
+      req.on('error', reject);
+      req.end(JSON.stringify({ request: p.frozenRequest }));
+    });
+    throw Error('INTERRUPTED');
+  });
+  const onDispatchReceipt = vi.fn(async () => undefined);
+  const brain = new Colleague({ apiKey: 'unused' }, gateway, undefined, undefined, { onDispatchReceipt });
+  try {
+    await expect(brain.ask(owner, 'test', async () => true, undefined, 17)).rejects.toThrow('INTERRUPTED');
+    expect(onDispatchReceipt).toHaveBeenCalledExactlyOnceWith(p, r, 17);
+  } finally { await brain.close(); }
 });

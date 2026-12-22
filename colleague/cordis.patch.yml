@@ -122,26 +122,11 @@
 - insert:
     - id: tool-session-query
       name: '@deepseek-ai/dsh-tool-session-query'
-    - id: observe
-      name: '@deepseek-ai/dsh-mcp-manager/server'
-      disabled: !!js "!process.env.DETENT_OBSERVE_URL || !process.env.DETENT_OBSERVE_TOKEN"
-      config:
-        serverName: observe
-        transport: streamable-http
-        url: !!js process.env.DETENT_OBSERVE_URL
-        headers:
-          Authorization: !!js "'Bearer ' + process.env.DETENT_OBSERVE_TOKEN"
     - id: colleague-soul
       name: '@soul'
     - id: colleague-context
       name: '@engineering/context'
-    - id: colleague-observe-ptc
-      name: '@engineering/observe-ptc'
-    - id: colleague-evidence
-      name: '@engineering/evidence'
     - id: colleague-completion
       name: '@engineering/completion'
     - id: colleague-learning
       name: '@engineering/learning'
-    - id: colleague-proposal
-      name: '@engineering/proposal'

@@ -148,7 +148,7 @@ export class SessionStore {
   }
 }
 
-export type LeaseCapabilityOp = 'model-proxy' | 'observe' | 'session-store';
+export type LeaseCapabilityOp = 'model-proxy' | 'gateway' | 'session-store';
 
 export interface LeaseCapabilityClaims {
   readonly leaseId: string;

@@ -72,70 +72,13 @@ it('recovers a crash gap as an itemized uncertainty exactly once before reconcil
   expect((await other.getReservation(a.reservationId)).reserved).toBe(1);
 });
 
-it('checks the exact step and waits for confirmation within a single-use grant', async ctx => {
-  const { ledger, reserve, settle } = await setup(ctx);
-  const steps = [{ stepOrdinal: 0, effectId: 'first', targetDigest: 'x' },
-    { stepOrdinal: 1, effectId: 'second', targetDigest: 'y', dependsOnStepOrdinal: 0 }];
-  const composite = { ...grant, grantId: 'combined', singleUse: true, steps };
-  for (const invalid of [[], [steps[1]], [steps[0], { ...steps[1], dependsOnStepOrdinal: 1 }]])
-    await expect(ledger.issueGrant({ ...composite, steps: invalid })).rejects.toThrow('INVALID_GRANT_STEPS');
-  await ledger.issueGrant(composite);
-  expect((await ledger.getGrant('combined')).steps).toEqual(steps);
-  const r = await reserve(2, ledger, 'combined');
-  const [a, b] = steps.map(step => ({ ...step, ...r, attemptId: step.effectId }));
-  await expect(ledger.prepareAttempt({ ...a, stepOrdinal: undefined })).rejects.toThrow('STEP_MISMATCH');
-  await expect(ledger.prepareAttempt({ ...a, targetDigest: 'wrong' })).rejects.toThrow('STEP_MISMATCH');
-  await expect(ledger.prepareAttempt({ ...a, effectId: 'wrong' })).rejects.toThrow('STEP_MISMATCH');
-  await ledger.prepareAttempt(a);
-  await ledger.markMayHaveApplied(a.attemptId, r.fencingEpoch, r);
-  await expect(ledger.prepareAttempt(b)).rejects.toThrow('STEP_DEPENDENCY_UNMET');
-  await settle(a.attemptId);
-  await ledger.prepareAttempt(b);
-  expect(await ledger.getAttempt(b.attemptId)).toMatchObject({ stepOrdinal: 1, state: 'PREPARED' });
-});
-
-it('serializes intersecting resources across scopes and frees them on settlement', async ctx => {
-  const { ledger, other, reserve, settle } = await setup(ctx);
-  await ledger.issueGrant({ ...grant, grantId: 'different', resourceScope: 'different' });
-  const r = await reserve(2);
-  const a = { ...r, attemptId: 'a', effectId: 'a', targetDigest: 'a', resourceKeys: ['asset:b', 'asset:a', 'asset:b'] };
-  const attempt = { attemptId: 'b', effectId: 'b', targetDigest: 'b', resourceKeys: ['asset:b', 'asset:c'] };
-  const binding = { reservationId: 'other', grantId: 'different', resourceScope: 'different', requestedBudget: 1 };
-  for (const resourceKeys of [[' '], Array.from({ length: 65 }, (_, i) => String(i))])
-    await expect(ledger.prepareAttempt({ ...a, resourceKeys })).rejects.toThrow('INVALID_RESOURCE_KEYS');
-  await expect(ledger.prepareAttempts([a, { ...r, ...attempt }])).rejects.toThrow('RESOURCE_KEY_BUSY');
-  await ledger.prepareAttempt(a);
-  expect((await other.getAttempt('a'))?.resourceKeys).toEqual(['asset:a', 'asset:b']);
-  await expect(other.reserveAndAcquireEpoch(binding, attempt)).rejects.toThrow('RESOURCE_KEY_BUSY');
-  await ledger.prepareAttempt({ ...a, attemptId: 'd', effectId: 'd', resourceKeys: ['asset:c', 'asset:d'] });
-  await ledger.releasePreparedAttempts(['d'], r);
-  await ledger.markMayHaveApplied('a', r.fencingEpoch);
-  await expect(other.reserveAndAcquireEpoch(binding, attempt)).rejects.toThrow('RESOURCE_KEY_BUSY');
-  await settle('a');
-  expect(await other.reserveAndAcquireEpoch(binding, attempt)).toBe(1);
-});
-
-it('admits only one simultaneous holder of a previously unseen key', async ctx => {
+it('admits only one active attempt per effect across independent scopes', async ctx => {
   const { ledger, other } = await setup(ctx);
   await ledger.issueGrant({ ...grant, grantId: 'other', resourceScope: 'x' });
   const results = await Promise.allSettled([ledger, other].map((store, i) =>
-    store.reserveAndAcquireEpoch({ reservationId: String(i), resourceScope: i ? 'x' : 's', grantId: i ? 'other' : 'g',
-      requestedBudget: 1 }, { attemptId: String(i), effectId: String(i), targetDigest: 'x', resourceKeys: ['shared'] })));
+    store.reserveAndAcquireEpoch({ reservationId: String(i), resourceScope: i ? 'x' : resourceScope, grantId: i ? 'other' : 'g',
+      requestedBudget: 1 }, { attemptId: String(i), effectId: 'shared', targetDigest: 'x' })));
   expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
-  expect(results.find(r => r.status === 'rejected')?.reason.message).toBe('RESOURCE_KEY_BUSY');
-});
-
-it('distinguishes duplicate business effects from conflicting intents until absence is proven', async ctx => {
-  const { ledger, other, reserve, settle } = await setup(ctx);
-  const r = await reserve(2);
-  const a = { ...r, attemptId: 'a', effectId: 'one', targetDigest: 't', businessKey: 'shared', intentDigest: 'one' };
-  const b = { ...a, attemptId: 'b', effectId: 'two' };
-  await ledger.prepareAttempt(a);
-  expect(await other.getAttempt('a')).toMatchObject(a);
-  await expect(other.prepareAttempt(b)).rejects.toThrow('DUPLICATE_EFFECT');
-  await expect(other.prepareAttempt({ ...b, intentDigest: 'two' })).rejects.toThrow('BUSINESS_KEY_CONFLICT');
-  await ledger.markMayHaveApplied('a', r.fencingEpoch);
-  await settle('a', 'PROVEN_NO_EFFECT', 0);
-  await other.prepareAttempt(b);
-  expect((await ledger.getAttempt('b'))?.businessKey).toBe('shared');
+  expect(results.find(r => r.status === 'rejected')?.reason.message).toBe('DUPLICATE_EFFECT');
+  expect(await other.activeAttempt('shared')).toMatchObject({ state: 'PREPARED', fencingEpoch: 1 });
 });

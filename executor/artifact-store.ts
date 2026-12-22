@@ -40,7 +40,7 @@ function sha256Hex(buf: Uint8Array): string {
  * - Allows safe relative in-repo targets.
  * - Detects cycles when existing symlink map is supplied.
  */
-export function validateSymlinkTarget(
+function validateSymlinkTarget(
   linkPath: string,
   target: string,
   existingLinks: ReadonlyMap<string, string> = new Map(),

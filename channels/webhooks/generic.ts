@@ -4,9 +4,10 @@ import { parse } from 'yaml';
 import { z } from 'zod';
 import { equal } from '../../executor/server.ts';
 import { digest } from '../../executor/seal.ts';
-import { classification } from '../../executor/connectors/types.ts';
+import { visible, type HubGovernance } from '../../executor/contracts.ts';
+import { redactOutbound } from '../../gitlab/src/redact.ts';
 import type { MysqlWebhookInbox } from '../../executor/relay/control-plane.ts';
-import type { CaseRecord, RelayStore } from '../../executor/relay/store.ts';
+import type { RelayStore } from '../../executor/relay/store.ts';
 import type { UnattendedWakeLimiter } from '../engine.ts';
 
 const sourceName = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
@@ -33,9 +34,6 @@ const webhookSourceAuth = z.discriminatedUnion('kind', [
 const webhookSourceSchema = z.strictObject({
   source: sourceName.refine(s => s !== 'gitlab' && s !== 'im', 'RESERVED_WEBHOOK_SOURCE'),
   auth: webhookSourceAuth,
-  binding: z.string().min(1).max(128).optional(),
-  adapterId: z.string().min(1).max(128).optional(),
-  projectId: z.union([z.int().positive(), z.string().min(1).max(128)]).optional(),
   eventIdPath: jsonPointer.optional(),
   targetIdPath: jsonPointer.optional(),
   shaPath: jsonPointer.optional(),
@@ -43,11 +41,6 @@ const webhookSourceSchema = z.strictObject({
   terminalStatuses: z.array(z.string().min(1)).nonempty().optional(),
   ignoreStatuses: z.array(z.string().min(1)).optional(),
   summaryPath: jsonPointer.optional(),
-  /** Allow authenticated events from this source to open/resume a project Case when no watch matched. */
-  openCaseOnUnmatched: z.boolean().optional(),
-  audience: classification.optional(),
-  speakerId: z.string().min(1).max(128).optional(),
-  topicPrefix: z.string().min(1).max(64).optional(),
   maxUnattendedWakeups: z.int().positive().max(200).optional(),
   windowMs: z.int().positive().max(3_600_000).optional(),
 });
@@ -56,19 +49,6 @@ export type WebhookSourceConfig = z.infer<typeof webhookSourceSchema>;
 
 export interface ResolvedWebhookSource extends WebhookSourceConfig {
   readonly secret: string;
-}
-
-// Only unregistered human identities may fall through to channel membership checks.
-export function webhookRepoAccess(sources: ReadonlyMap<string, ResolvedWebhookSource>,
-  repo: { project: string; projectId: number | string }, speakerId: string): boolean | undefined {
-  let registered = speakerId.startsWith('system:webhook:');
-  for (const spec of sources.values()) {
-    if ((spec.speakerId ?? 'system:webhook:' + spec.source) !== speakerId) continue;
-    registered = true;
-    if (spec.projectId !== undefined && (String(spec.projectId) === String(repo.project) ||
-        String(spec.projectId) === String(repo.projectId))) return true;
-  }
-  return registered ? false : undefined;
 }
 
 export function loadWebhookSources(env: NodeJS.ProcessEnv = process.env): Map<string, ResolvedWebhookSource> {
@@ -88,7 +68,7 @@ export function loadWebhookSources(env: NodeJS.ProcessEnv = process.env): Map<st
   return map;
 }
 
-function readPointer(doc: unknown, pointer?: string): unknown {
+export function readPointer(doc: unknown, pointer?: string): unknown {
   if (!pointer) return undefined;
   let current: unknown = doc;
   for (const segment of pointer.slice(1).split('/')) {
@@ -162,117 +142,49 @@ function filteredStatus(spec: WebhookSourceConfig, payload: unknown) {
 }
 
 export async function dispatchGenericWebhook(
-  spec: WebhookSourceConfig,
+  spec: ResolvedWebhookSource,
   envelope: GenericWebhookEnvelope,
   deps: {
     relay?: RelayStore;
     permissionDomain: string;
+    governance?: HubGovernance;
     limiter?: UnattendedWakeLimiter;
     onEvent?: (spec: WebhookSourceConfig, envelope: GenericWebhookEnvelope, matched: number) => Promise<void> | void;
   },
 ): Promise<number> {
-  if (filteredStatus(spec, envelope.payload)) return 0;
+  if (spec.source !== envelope.source || filteredStatus(spec, envelope.payload)) return 0;
+  const { relay, governance, permissionDomain } = deps;
+  if (!relay || !governance) return 0;
+  const clean = (value: string) => redactOutbound(value, [spec.secret], true).slice(0, 1000).toWellFormed();
+  const rawSummary = readPointer(envelope.payload, spec.summaryPath);
+  const summary = typeof rawSummary === 'string' && rawSummary.trim() ? clean(rawSummary) : '收到 ' + spec.source + ' 事件。';
+  const target = readPointer(envelope.payload, spec.targetIdPath);
+  const targetId = typeof target === 'string' || typeof target === 'number' ? clean(String(target)) : undefined;
+  const status = readPointer(envelope.payload, spec.statusPath);
+  const sha = readPointer(envelope.payload, spec.shaPath);
   let matched = 0;
-  if (deps.relay) {
-    const binding = spec.binding ?? spec.source;
-    const rawTarget = readPointer(envelope.payload, spec.targetIdPath);
-    const targetId = typeof rawTarget === 'string' || typeof rawTarget === 'number' ? String(rawTarget) : undefined;
-    const rawSha = readPointer(envelope.payload, spec.shaPath);
-    const sha = typeof rawSha === 'string' ? rawSha : undefined;
-    const rawStatus = readPointer(envelope.payload, spec.statusPath);
-    const status = typeof rawStatus === 'string' ? rawStatus : 'updated';
-    const rawSummary = readPointer(envelope.payload, spec.summaryPath);
-    const summary = typeof rawSummary === 'string' && rawSummary.trim()
-      ? rawSummary.trim().slice(0, 1000)
-      : `收到 ${spec.source} 事件（状态：${status}${targetId ? `，目标：${targetId}` : ''}）。`;
-
-    const hits = new Map<string, CaseRecord>();
-    const found = await deps.relay.findCasesByWatch({
-      kind: 'adapter',
-      // A binding equality in SQL would hide legacy watches identified by adapter alone.
-      ...(spec.adapterId ? { adapterId: spec.adapterId } : { binding }),
-      ...(spec.projectId !== undefined ? { projectId: spec.projectId } : {}),
-      ...(targetId ? { targetId } : {}),
-      ...(sha ? { sha } : {}),
+  for (const rule of governance.wakeups.filter(w => w.kind === 'webhook')) {
+    if (rule.source !== spec.source) continue;
+    const projectId = rule.project ?? 'hub';
+    if (rule.project && (!Object.hasOwn(governance.projects, rule.project) ||
+        !visible(rule.audience, governance.projects[rule.project].audience))) continue;
+    const key = [permissionDomain, spec.source, projectId, rule.id];
+    if (deps.limiter && !deps.limiter.allow(digest(key), {
+      maxPerWindow: spec.maxUnattendedWakeups, windowMs: spec.windowMs,
+    })) continue;
+    const c = await relay.ensureCase({
+      permissionDomain, originChannel: 'webhook', originProjectId: projectId,
+      originTopic: 'webhook/' + spec.source + '/' + rule.id + '/' + digest(targetId ?? 'default'),
+      threadScope: rule.id, speakerId: 'system:webhook:' + spec.source,
+      audience: rule.audience, internal: false, sessionId: 'session-' + digest([...key, rule.audience, targetId]),
     });
-    for (const c of found) hits.set(c.caseId, c);
-
-    for (const c of hits.values()) {
-      if (c.permissionDomain !== deps.permissionDomain) continue;
-      const matching = c.watches.filter(w =>
-        w.kind === 'adapter' &&
-        (w.binding === binding || (!w.binding && spec.adapterId !== undefined && w.adapterId === spec.adapterId)) &&
-        (!spec.adapterId || w.adapterId === spec.adapterId) &&
-        (spec.projectId === undefined || String(w.projectId) === String(spec.projectId)) &&
-        (!w.targetSha || w.targetSha === sha) &&
-        ((!spec.targetIdPath && !spec.shaPath) || (targetId !== undefined && w.targetId === targetId) ||
-          (!!sha && w.targetSha === sha && !(targetId !== undefined && w.targetId !== targetId))),
-      );
-      const [first, ...others] = matching;
-      if (!first) continue;
-      await deps.relay.satisfyWatch(
-        c.caseId,
-        first.watchId,
-        {
-          dedupKey: digest(['generic', spec.source, c.caseId, first.watchId, envelope.eventKey]),
-          kind: 'WATCH_MATCH',
-          payload: {
-            source: spec.source,
-            summary,
-            status,
-            eventKey: envelope.eventKey,
-            targetId,
-            sha,
-            data: envelope.payload,
-            sourceNoteId: first.metadata?.sourceNoteId,
-          },
-        },
-        others.map(item => item.watchId),
-      );
-      matched++;
-    }
-
-    // Route B thin wake intake: allow configured authenticated event sources to open/resume a Case
-    // directly so stock DSH decides what to do (instead of only waking pre-existing watches).
-    if (matched === 0 && spec.openCaseOnUnmatched && spec.projectId !== undefined) {
-      const rateKey = JSON.stringify([deps.permissionDomain, spec.source, spec.projectId, targetId ?? 'default']);
-      const allowedRate = !deps.limiter || deps.limiter.allow(rateKey, {
-        ...(spec.maxUnattendedWakeups ? { maxPerWindow: spec.maxUnattendedWakeups } : {}),
-        ...(spec.windowMs ? { windowMs: spec.windowMs } : {}),
-      });
-      if (!allowedRate) {
-        console.warn('WEBHOOK_STORM_THROTTLED', spec.source, spec.projectId, targetId ?? 'default');
-      } else {
-        const topic = `${spec.topicPrefix ?? 'webhook/'}${spec.source}${targetId ? '/' + targetId : ''}`;
-        const threadScope = spec.adapterId ?? spec.source;
-        const c = await deps.relay.ensureCase({
-          permissionDomain: deps.permissionDomain,
-          originChannel: 'webhook',
-          originProjectId: String(spec.projectId),
-          originTopic: topic,
-          threadScope,
-          speakerId: spec.speakerId ?? ('system:webhook:' + spec.source),
-          audience: spec.audience ?? 'internal',
-          internal: false,
-          sessionId: 'session-' + digest([deps.permissionDomain, 'webhook', spec.source, spec.projectId, topic, threadScope]).slice(0, 32),
-        });
-        await deps.relay.enqueueWakeup({
-          caseId: c.caseId,
-          kind: 'WEBHOOK',
-          dedupKey: 'generic-open:' + spec.source + ':' + envelope.eventKey,
-          payload: {
-            source: spec.source,
-            summary,
-            status,
-            eventKey: envelope.eventKey,
-            targetId,
-            sha,
-            data: envelope.payload,
-          },
-        });
-        matched++;
-      }
-    }
+    const saved = await relay.enqueueWakeup({
+      caseId: c.caseId, kind: 'WEBHOOK', dedupKey: digest([rule.id, envelope.eventKey]),
+      payload: { source: spec.source, eventKind: rule.kind, projectId,
+        summary: [rule.prompt, summary].filter(Boolean).join('\n'), sha: typeof sha === 'string' ? clean(sha) : undefined,
+        data: { targetId, status: typeof status === 'string' ? clean(status) : undefined, receivedAt: envelope.receivedAt } },
+    });
+    if (saved.inserted) matched++;
   }
   await deps.onEvent?.(spec, envelope, matched);
   return matched;
@@ -287,6 +199,7 @@ export async function ingestGenericWebhook(
     inbox?: MysqlWebhookInbox;
     relay?: RelayStore;
     permissionDomain: string;
+    governance?: HubGovernance;
     limiter?: UnattendedWakeLimiter;
     onEvent?: (spec: WebhookSourceConfig, envelope: GenericWebhookEnvelope, matched: number) => Promise<void> | void;
   },
@@ -301,18 +214,13 @@ export async function ingestGenericWebhook(
   if (payload === null || typeof payload !== 'object') return { status: 400 };
   // Do not consume a stable event ID before a matching terminal event arrives.
   if (filteredStatus(spec, payload)) return { status: 204 };
-  const eventKey = genericWebhookEventKey(source, payload, spec);
-  const envelope: GenericWebhookEnvelope = {
-    source,
-    eventKey,
-    receivedAt: new Date().toISOString(),
-    payload,
-  };
+  const eventKey = digest([deps.permissionDomain, genericWebhookEventKey(source, payload, spec)]);
+  const envelope = { source, eventKey, payload };
   if (deps.inbox) {
     const res = await deps.inbox.submit(eventKey, { kind: 'generic', source, envelope }, undefined, source);
     if (res.status === 'conflict') return { status: 409 };
     return { status: 202 };
   }
-  await dispatchGenericWebhook(spec, envelope, deps);
+  await dispatchGenericWebhook(spec, { ...envelope, receivedAt: new Date().toISOString() }, deps);
   return { status: 204 };
 }

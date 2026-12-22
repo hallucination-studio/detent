@@ -1,16 +1,3 @@
-interface GrantStep {
-  readonly stepOrdinal: number;
-  readonly effectId: string;
-  readonly targetDigest: string;
-  readonly dependsOnStepOrdinal?: number;
-  readonly resourceKeys?: readonly string[];
-}
-
-export interface PolicyEpochState {
-  readonly policyEpoch: number;
-  readonly policyDigest: string | null;
-}
-
 export interface Grant {
   grantId: string;
   issueRef: string;
@@ -22,10 +9,7 @@ export interface Grant {
   approverId: string;
   authorization?: string;
   singleUse?: boolean;
-  policyEpoch?: number;
   approvalNoteRef?: string;
-  steps?: readonly GrantStep[];
-  resourceKeys?: readonly string[];
 }
 
 export interface Reservation {
@@ -45,20 +29,14 @@ export interface Preparation extends Pick<Reservation, 'grantId' | 'resourceScop
   effectId: string;
   targetDigest: string;
   totalCount?: number;
-  stepOrdinal?: number;
-  businessKey?: string;
-  intentDigest?: string;
-  resourceKeys?: readonly string[];
 }
 
 export type Outcome = 'CONFIRMED' | 'PROVEN_NO_EFFECT' | 'PARTIAL' | 'CLOSED_WITH_REMAINDER';
-type AttemptState = 'RESERVED' | 'PREPARED' | 'MAY_HAVE_APPLIED' | Outcome | 'ABORTED' | 'RELEASED';
+type AttemptState = 'PREPARED' | 'MAY_HAVE_APPLIED' | Outcome | 'ABORTED';
 export interface Attempt extends Preparation {
   totalCount: number;
   state: AttemptState;
   dispatchedAt?: string;
-  verifiedOutput?: Record<string, unknown>;
-  outputDigest?: string;
   appliedCount: number;
 }
 export interface Settlement {
@@ -68,11 +46,9 @@ export interface Settlement {
   totalCount: number;
   evidenceDigest: string;
   evidenceSummary: string;
-  verifiedOutput?: Record<string, unknown>;
-  outputDigest?: string;
 }
 export type Signed<T> = T & { signature: string };
-export type Receipt = Signed<Omit<Settlement, 'verifiedOutput'> & {
+export type Receipt = Signed<Settlement & {
   seq: number;
   grantId: string;
   resourceScope: string;

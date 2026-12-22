@@ -20,7 +20,7 @@ export interface WaitSpec {
  * Credential-free checkpoint for cross-restart handoffs.
  * Never holds tokens, passwords, connections, or cached permission snapshots.
  */
-export interface TaskCheckpoint {
+interface TaskCheckpoint {
   readonly taskId: string;
   readonly sessionId: string;
   readonly authorityRevision: number;
@@ -53,24 +53,11 @@ const TOOL_PHASE_MAP: Readonly<Record<string, PublicActivityPhase>> = {
   grep: 'inspecting',
   rg: 'inspecting',
   glob: 'inspecting',
-  observe_capabilities: 'inspecting',
-  observe_http: 'inspecting',
-  observe_git_read: 'inspecting',
-  observe_resource: 'inspecting',
-  observe_db: 'inspecting',
-  observe_deploy: 'inspecting',
-  run_observe_code: 'inspecting',
   write: 'editing',
   edit: 'editing',
   apply_patch: 'editing',
   str_replace_editor: 'editing',
-  prepare_workspace: 'awaiting-approval',
-  prepare: 'awaiting-approval',
-  register_watch: 'awaiting-event',
-  register_watches: 'awaiting-event',
-  receipt_status: 'reconciling',
-  delivery_status: 'reconciling',
-  record_delivery_evidence: 'verifying',
+  bash: 'verifying',
 };
 
 /**
@@ -88,14 +75,8 @@ export function projectPublicActivity(
   for (const event of events) {
     if (event.type === 'tool/call') {
       total++;
-      const name = (event.name ?? '').replace(/^mcp__observe__/, '');
-      if (Object.hasOwn(TOOL_PHASE_MAP, name)) {
-        phase = TOOL_PHASE_MAP[name];
-      } else if (event.name?.startsWith('mcp__observe__')) {
-        phase = 'inspecting';
-      } else if (name === 'bash') {
-        phase = 'verifying';
-      }
+      const name = event.name ?? '';
+      if (Object.hasOwn(TOOL_PHASE_MAP, name)) phase = TOOL_PHASE_MAP[name];
     } else if (event.type === 'tool/result') {
       completed++;
     }
@@ -258,7 +239,7 @@ export class RuntimeBridge {
 /**
  * Runtime guard asserting a `TaskCheckpoint` contains zero credential material.
  */
-export function assertCleanCheckpoint(checkpoint: TaskCheckpoint): TaskCheckpoint {
+function assertCleanCheckpoint(checkpoint: TaskCheckpoint): TaskCheckpoint {
   const serialized = JSON.stringify(checkpoint);
   if (/(?:token|password|secret|api_?key|authorization|private.?key|-----BEGIN)/i.test(serialized)) {
     throw Error('CHECKPOINT_CONTAINS_CREDENTIAL');

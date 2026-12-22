@@ -1,4 +1,4 @@
-import type { Classification } from '../../gitlab/src/index.ts';
+import type { Classification } from '../../executor/contracts.ts';
 
 /**
  * Thin IM channel adapter contract.

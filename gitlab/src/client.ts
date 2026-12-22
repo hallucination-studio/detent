@@ -43,13 +43,12 @@ export type WriteAudience = { verified: true; level: Classification; internal: b
 export function internalNote(note: Pick<Note, 'internal' | 'confidential' | 'system'>) {
   if (note.internal === true || note.confidential === true) return true;
   if (note.internal === false || note.confidential === false) return false;
-  if (note.internal === undefined && note.confidential === undefined && note.system === false) return false;
   throw Error('UNKNOWN_NOTE_VISIBILITY');
 }
 interface Discussion { id: string; individual_note?: boolean; notes: Note[] }
 
 const positive = z.int().positive();
-const shaPattern = z.string().regex(/^[a-f0-9]{40,64}$/);
+const shaPattern = z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/);
 const projectSlug = z.string().min(1).max(256)
   .regex(/^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)*$/)
   .refine(value => !value.split('/').some(seg => seg === '.' || seg === '..'));
@@ -70,7 +69,7 @@ export function isPermittedServiceOrigin(rawUrl: string): boolean {
   const host = url.hostname;
   if (['127.0.0.1', 'localhost', '[::1]'].includes(host) ||
     /^(?:10\.\d+|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d+\.\d+$/.test(host)) return true;
-  const configured = process.env.GITLAB_BASE_URL?.trim() || process.env.GITLAB_URL?.trim() || process.env.JUMPSERVER_BASE_URL?.trim();
+  const configured = process.env.GITLAB_BASE_URL?.trim();
   return !!configured && URL.parse(configured)?.hostname === host;
 }
 
@@ -127,6 +126,15 @@ export class GitLabClient {
   createIssue(projectId: number, input: { title: string; description: Body; confidential?: boolean }): Promise<Issue> {
     return this.#request<Issue>(projectId, '/issues', input.description, false, 'POST', input);
   }
+  async getProject(projectId: number | string) {
+    const project = z.object({
+      id: positive, path_with_namespace: projectSlug,
+      http_url_to_repo: z.string().optional(), default_branch: z.string().nullable().optional(),
+    }).parse(await this.#request(projectId, ''));
+    if (String(project.id) !== String(projectId) && project.path_with_namespace !== projectId)
+      throw Error('PROJECT_CHANGED');
+    return project;
+  }
   getIssue(projectId: number, iid: number) {
     return this.#request<Issue>(projectId, topicPath({ kind: 'issue', iid }));
   }
@@ -147,14 +155,6 @@ export class GitLabClient {
     const commitSha = shaPattern.parse(sha);
     const mrs = await this.#request<MergeRequest[]>(projectId, '/repository/commits/' + commitSha + '/merge_requests');
     return mrs.filter(mr => mr.state === 'merged');
-  }
-  async createCommitComment(projectId: number, sha: string, note: Body): Promise<{ note: string }> {
-    const commitSha = shaPattern.parse(sha);
-    const secrets = [this.#options.readToken, this.#options.collabToken, ...this.#options.secrets ?? []];
-    let safe: string;
-    try { safe = assemble(note, secrets); }
-    catch { throw new NotSent('UNSAFE_REPLY'); }
-    return this.#request<{ note: string }>(projectId, '/repository/commits/' + commitSha + '/comments', { json: { note: safe } }, false, 'POST');
   }
   getNote(projectId: number, topic: Topic, id: number) {
     return this.#request<Note>(projectId, topicPath(topic) + '/notes/' + positive.parse(id));
@@ -188,7 +188,7 @@ export class GitLabClient {
     return this.#request<Note>(projectId, topicPath(topic) + '/discussions/' + id + '/notes', body, internal);
   }
 
-  async checkSpeakerAccess(projectId: number, speakerId: number, minAccessLevel = 20) {
+  async checkSpeakerAccess(projectId: number | string, speakerId: number, minAccessLevel = 20) {
     try {
       const member = await this.#request<{ id: number; access_level: number; state: string; expires_at?: string | null }>(
         projectId, '/members/all/' + positive.parse(speakerId));
@@ -198,7 +198,7 @@ export class GitLabClient {
     } catch { return false; }
   }
 
-  async humanMember(projectId: number, speakerId: number, minAccessLevel = 40) {
+  async humanMember(projectId: number | string, speakerId: number, minAccessLevel = 40) {
     z.int().min(30).max(50).parse(minAccessLevel);
     const member = await this.#request<{ id: number; bot?: boolean; state: string; access_level: number; expires_at?: string | null }>(
       projectId, '/members/all/' + positive.parse(speakerId));

@@ -4,7 +4,7 @@ import { digest } from '../../executor/seal.ts';
 const id = z.int().positive();
 const baseHook = z.object({
   object_kind: z.enum(['issue', 'merge_request', 'note']),
-  project: z.object({ id }), user: z.object({ id }),
+  project: z.object({ id, path_with_namespace: z.string().optional() }), user: z.object({ id }),
   issue: z.object({ iid: id }).optional(), merge_request: z.object({ iid: id }).optional(),
   object_attributes: z.object({ id, iid: id.optional(), action: z.string().optional(), system: z.boolean().optional(),
     internal: z.boolean().optional(), confidential: z.boolean().optional(), discussion_id: z.string().optional(),
@@ -12,12 +12,12 @@ const baseHook = z.object({
 });
 
 const pipelineHook = z.object({
-  object_kind: z.literal('pipeline'), project: z.object({ id }), user: z.object({ id }).optional(),
+  object_kind: z.literal('pipeline'), project: z.object({ id, path_with_namespace: z.string().optional() }), user: z.object({ id }).optional(),
   object_attributes: z.object({ id, ref: z.string(), sha: z.string(), status: z.string(), source: z.string().optional() }),
   merge_request: z.object({ iid: id, source_branch: z.string().optional(), target_branch: z.string().optional() }).nullable().optional(),
 });
 const pushHook = z.object({
-  object_kind: z.literal('push'), project: z.object({ id }), user_id: id.optional(), ref: z.string(),
+  object_kind: z.literal('push'), project: z.object({ id, path_with_namespace: z.string().optional() }), user_id: id.optional(), ref: z.string(),
   before: z.string(), after: z.string(), total_commits_count: z.int().nonnegative().optional(),
 });
 export const hook = z.discriminatedUnion('object_kind', [

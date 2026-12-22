@@ -1,0 +1,35 @@
+rootOwners: ['gitlab:101']
+projects:
+  example_app:
+    owners: ['gitlab:102']
+    repos: [42]
+    environments:
+      prod:
+        owners: ['gitlab:103']
+wakeups:
+  - kind: gitlab_push
+    id: review-dev
+    project: example_app
+    repo: 42
+    branch: dev
+  - kind: gitlab_pipeline
+    id: check-ci
+    project: example_app
+    repo: 42
+    statuses: [failed]
+  - kind: schedule
+    id: daily-health
+    project: example_app
+    cron: '0 9 * * *'
+    timezone: Asia/Shanghai
+    prompt: 核实生产服务健康和最后一次采样时间。
+  - {kind: webhook, id: alert, project: example_app, source: monitor}
+autoApprove:
+  - kind: gitlab_mr_merge
+    id: promote-dev
+    project: example_app
+    repo: 42
+    sourceBranch: dev
+    targetBranch: main
+    requireGreenPipeline: true
+    allowedPaths: ['src/**']

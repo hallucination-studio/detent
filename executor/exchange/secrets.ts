@@ -6,14 +6,13 @@ export interface EphemeralSecretHandle {
   readonly consumerBinding: string;
   readonly operationId: string;
   readonly targetId: string;
-  readonly purpose: 'ssh-auth' | 'http-auth' | 'session-auth';
+  readonly purpose: 'ssh-auth';
   readonly expiresAt: string;
   readonly maxUses: 1;
 }
 export interface EphemeralSecretValue {
   readonly username?: string;
   readonly password?: string;
-  readonly token?: string;
 }
 type Binding = Pick<EphemeralSecretHandle, 'consumerBinding' | 'operationId' | 'targetId' | 'purpose'>;
 type Issue = Binding & { issuerBinding: string; ttlSeconds: number };
@@ -24,7 +23,7 @@ export class EphemeralSecretStore {
     this.sweep();
     const { issuerBinding, consumerBinding, targetId, operationId, purpose, ttlSeconds } = spec;
     if (![issuerBinding, consumerBinding, targetId, operationId].every(Boolean) || !Number.isInteger(ttlSeconds) ||
-        ttlSeconds < 1 || ttlSeconds > 300 || !value.password && !value.token) throw Error('INVALID_SECRET');
+        ttlSeconds < 1 || ttlSeconds > 300 || !value.password || !value.username) throw Error('INVALID_SECRET');
     const handle = Object.freeze({ internalId: randomUUID(), issuerBinding, consumerBinding, operationId, targetId,
       purpose, expiresAt: new Date(Date.now() + ttlSeconds * 1000).toISOString(), maxUses: 1 as const });
     this.#entries.set(handle.internalId, { handle, value: Object.freeze({ ...value }) });

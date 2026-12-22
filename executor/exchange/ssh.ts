@@ -3,7 +3,8 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { redactSecretsOnly } from '../connectors/types.ts';
-import { admitSshRequest, type ResolvedConnection } from './envelope.ts';
+import type { GatewayActionRequest } from '../contracts.ts';
+import type { Service } from '../keyring/index.ts';
 import type { EphemeralSecretHandle, EphemeralSecretStore } from './secrets.ts';
 
 const MAX_SSH_STDIN_BYTES = 2 * 1024 * 1024;
@@ -28,7 +29,7 @@ const execSsh: SshRunner = async args => {
       (!useKey && (!password || /[\r\n\0]/.test(password))) ||
       (useKey && (privateKey!.includes('\0') || Boolean(passphrase && /[\r\n\0]/.test(passphrase)))) ||
       !Number.isInteger(port) || port < 1 || port > 65535 || /[\r\n\0]/.test(hostKey ?? '') ||
-      /[;&|\x60$><\r\n\0]/.test(command)) throw Error('INVALID_SSH_TARGET');
+      command.includes('\0')) throw Error('INVALID_SSH_TARGET');
   const dir = mkdtempSync(join(tmpdir(), 'detent-ssh-'));
   try {
     chmodSync(dir, 0o700);
@@ -68,43 +69,41 @@ const execSsh: SshRunner = async args => {
           resolve({ exitCode: Number(error?.code ?? 0), output: redactSecretsOnly(stdout + stderr, redactList) });
         });
       if (stdin !== undefined && child.stdin) {
-        child.stdin.on('error', () => {});
+        child.stdin.on('error', () => reject(Error('SSH_UNCERTAIN')));
         child.stdin.end(stdin);
       }
     });
   } finally { rmSync(dir, { recursive: true, force: true }); }
 };
 
-export class SshExchangeCarrier {
-  constructor(private readonly connection: ResolvedConnection, private readonly secrets: EphemeralSecretStore) {}
-  async execute(req: {
-    handle?: EphemeralSecretHandle; username?: string; targetHost?: string; targetId: string; operationId: string;
-    effect: 'read' | 'write'; resourceType: string; command: string; stdin?: string | Uint8Array; timeoutMs: number;
-  }) {
-    const { envelope, sshRunner = execSsh } = this.connection;
-    if (envelope.carrier !== 'ssh') throw Error('WRONG_CARRIER');
-    const host = req.targetHost ?? envelope.host;
-    const isStaticKey = envelope.auth?.kind === 'static-key';
-    if (isStaticKey) {
-      admitSshRequest(envelope, { ...req });
-      const auth = this.connection.readAuth;
-      const privateKey = auth?.privateKey;
-      const username = auth?.username ?? req.username;
-      const passphrase = auth?.passphrase;
-      if (!privateKey || !username) throw Error('MISSING_SECRET');
-      const result = await sshRunner({ ...envelope, host, username, privateKey, passphrase, command: req.command, stdin: req.stdin, timeoutMs: req.timeoutMs });
-      if (!Number.isInteger(result.exitCode) || result.exitCode === 255) throw Error('SSH_UNCERTAIN');
-      return { exitCode: result.exitCode, output: redactSecretsOnly(result.output,
-        [username, privateKey, passphrase ?? '', ...this.connection.allSecrets]) };
-    }
-    if (!req.handle) throw Error('MISSING_SECRET');
-    admitSshRequest(envelope, { ...req, issuerBinding: req.handle.issuerBinding });
-    const { username, password, token } = this.secrets.consume(req.handle, { consumerBinding: envelope.binding,
-      targetId: req.targetId, purpose: 'ssh-auth', operationId: req.operationId });
-    if (!username || !password) throw Error('MISSING_SECRET');
-    const result = await sshRunner({ ...envelope, host, username, password, command: req.command, stdin: req.stdin, timeoutMs: req.timeoutMs });
-    if (!Number.isInteger(result.exitCode) || result.exitCode === 255) throw Error('SSH_UNCERTAIN');
-    return { exitCode: result.exitCode, output: redactSecretsOnly(result.output,
-      [username, password, token ?? '', ...this.connection.allSecrets]) };
+type SshRequest = Extract<GatewayActionRequest, { carrier: 'ssh' }>;
+
+export function validateSshRequest(s: Service<'ssh'>, req: SshRequest) {
+  const host = req.targetHost ?? s.host;
+  if (host !== s.host && !s.allowedHosts?.includes(host) || !/^[\w.:][\w.:-]*$/.test(host))
+    throw Error('HOST_DENIED');
+  if (s.requireHostKey && !s.hostKey || /[\r\n\0]/.test(s.hostKey ?? '')) throw Error('HOST_KEY_REQUIRED');
+  if (!req.command.trim() || req.command.includes('\0')) throw Error('INVALID_COMMAND');
+  return host;
+}
+
+export async function executeSsh(s: Service<'ssh'>, req: SshRequest, secrets: EphemeralSecretStore,
+  handle?: EphemeralSecretHandle, beforeSend?: () => Promise<void>) {
+  const host = validateSshRequest(s, req);
+  let username = s.username ?? req.account;
+  let password: string | undefined;
+  if (s.auth.kind === 'http-minted-ephemeral') {
+    if (!handle || handle.issuerBinding !== s.auth.issuerServiceId) throw Error('INVALID_ISSUER');
+    ({ username, password } = secrets.consume(handle, { consumerBinding: s.id, targetId: host,
+      purpose: 'ssh-auth', operationId: 'ssh' }));
   }
+  const validUser = s.usernamePattern ? new RegExp(s.usernamePattern) : /^[\w.][\w.=-]{0,255}$/;
+  if (!username || /[\s\0]/.test(username) || !validUser.test(username) || (!s.privateKey && !password))
+    throw Error('INVALID_IDENTITY');
+  await beforeSend?.();
+  const result = await (s.sshRunner ?? execSsh)({ host, port: s.port, username, password, privateKey: s.privateKey,
+    passphrase: s.passphrase, hostKey: s.hostKey, requireHostKey: s.requireHostKey, usernamePattern: s.usernamePattern,
+    command: req.command, stdin: req.stdin, timeoutMs: 30000 });
+  if (!Number.isInteger(result.exitCode) || result.exitCode === 255) throw Error('SSH_UNCERTAIN');
+  return { exitCode: result.exitCode, output: redactSecretsOnly(result.output, s.allSecrets) };
 }

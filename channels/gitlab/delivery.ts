@@ -1,30 +1,21 @@
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHmac } from 'node:crypto';
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { assemble, internalNote, NotSent, parseShortCodeReply, signedReply, verifyReply,
+import { assemble, internalNote, NotSent, parseShortCodeReply, rejectReply, lookupReply, signedReply, verifyReply,
   type Classification, type GitLabClient, type Note, type Topic } from '../../gitlab/src/index.ts';
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
-import { visible } from '../../executor/connectors/types.ts';
-import type { ApprovalSourceVerifier, ApprovalLocation, Authority, PreparedChange, Result } from '../../executor/change.ts';
-import type { ExecutorService } from '../../executor/service.ts';
-import type { DeliveryOutbox, ReconcileQueue } from '../../executor/relay/control-plane.ts';
-import { digest, Seals, type SealBackend } from '../../executor/seal.ts';
+import { visible, type ApprovalSourceVerifier, type ApprovalLocation, type Authority, type ActionProposal,
+  type ExecutionReceipt, type GatewayService, type Partition, type ApprovalThread } from '../../executor/contracts.ts';
+import { commitOnce } from '../engine.ts';
+import { digest, Seals, type SealBackend, type SealLockLease } from '../../executor/seal.ts';
 import type { ArtifactStore } from '../../executor/artifact-store.ts';
-import type { Partition } from '../colleague.ts';
-import type { SettledCardResult } from '../engine.ts';
-import { decide, reconcile } from '../executor.ts';
-
 export const restrictedProgress = '另有仅限授权成员可见的进展未在此展开。';
-export type { SettledCardResult };
 
 interface Settings {
   minApproverAccessLevel?: number;
-  outbox?: DeliveryOutbox;
-  reconcileQueue?: ReconcileQueue;
-  autoReconcileDelaysMs?: readonly number[];
   autoResolveDiscussions?: boolean;
-  onCardSettled?: (change: PreparedChange, result: SettledCardResult, meta?: { sourceNoteId?: number }) => Promise<void> | void;
+  onCardSettled?: (proposal: ActionProposal, receipt: ExecutionReceipt, meta?: { sourceNoteId?: number }) => Promise<void>;
   allowedProjectIds?: (projectId: number) => boolean;
   sealBackend?: SealBackend;
   artifactStore?: ArtifactStore;
@@ -32,13 +23,13 @@ interface Settings {
   client: GitLabClient; projectId: number; botId: number; signingKey: string; permissionDomain: string;
 }
 
-function refs(c: PreparedChange, key: string) {
+function refs(c: ActionProposal, key: string) {
   const ref = (kind: string, data: unknown) => createHmac('sha256', key).update(kind + '\n' + digest(data)).digest('hex');
   return { conversationRef: ref('delivery', c.owner), turnRef: ref('card', c) };
 }
 const source = z.strictObject({ id: z.int().positive(), speaker: z.int().positive() });
 
-function parent(c: PreparedChange, settings: Settings): Topic | undefined {
+function parent(c: ActionProposal, settings: Settings): Topic | undefined {
   if (c.owner.permissionDomain !== settings.permissionDomain) throw Error('WRONG_TOPIC');
   if (c.owner.channel === 'schedule' || c.owner.channel === 'webhook') return undefined;
   const [kind, iid, extra] = c.owner.topic.split('/');
@@ -48,12 +39,12 @@ function parent(c: PreparedChange, settings: Settings): Topic | undefined {
   return { kind, iid: z.int().positive().parse(Number(iid)) };
 }
 
-const restricted = (c: PreparedChange) => !!c.level && !visible(c.level, c.owner.audience);
-function matchesAudience(c: PreparedChange, level: Classification) {
+const restricted = (c: ActionProposal) => !visible(c.level, c.owner.audience);
+function matchesAudience(c: ActionProposal, level: Classification) {
   return c.owner.channel !== 'gitlab' || restricted(c)
-    ? visible(c.level ?? c.owner.audience, level) : level === c.owner.audience;
+    ? visible(c.level, level) && visible(c.owner.audience, level) : level === c.owner.audience;
 }
-function destination(c: PreparedChange, s: Settings, location?: ApprovalLocation) {
+function destination(c: ActionProposal, s: Settings, location?: ApprovalLocation) {
   const topic = parent(c, s);
   if (!location) {
     if (!topic || restricted(c)) throw Error('MISSING_APPROVAL_LOCATION');
@@ -69,7 +60,7 @@ function destination(c: PreparedChange, s: Settings, location?: ApprovalLocation
   return { projectId, topic: approvalTopic, internal: false };
 }
 
-async function checkLocation(c: PreparedChange, s: Settings, location?: ApprovalLocation) {
+async function checkLocation(c: ActionProposal, s: Settings, location?: ApprovalLocation) {
   const dest = destination(c, s, location);
   if (location) {
     const issue = dest.topic.kind === 'issue' ? await s.client.getIssue(dest.projectId, dest.topic.iid) : undefined;
@@ -83,7 +74,7 @@ async function checkLocation(c: PreparedChange, s: Settings, location?: Approval
   return dest;
 }
 
-function signedRoot(n: Note, c: PreparedChange, s: Settings) {
+function signedRoot(n: Note, c: ActionProposal, s: Settings) {
   const internal = c.owner.channel === 'gitlab' && !restricted(c) && c.owner.internal;
   if (n?.author.id !== s.botId || n.system !== false || internalNote(n) !== internal) return;
   const meta = verifyReply(n.body, s.signingKey);
@@ -93,6 +84,10 @@ function signedRoot(n: Note, c: PreparedChange, s: Settings) {
 
 // Re-read GitLab on every use. A webhook only identifies the source to inspect.
 export function gitlabAuthority(settings: Settings): Authority {
+  return verifyDecision(settings, parseShortCodeReply);
+}
+
+function verifyDecision(settings: Settings, parse: typeof parseShortCodeReply): Authority {
   return async (c, thread, raw, mode) => {
     const { client, botId } = settings;
     const { id, speaker } = source.parse(JSON.parse(raw));
@@ -106,14 +101,14 @@ export function gitlabAuthority(settings: Settings): Authority {
     const root = discussion.notes[0];
     const meta = signedRoot(root, c, settings);
     // Redelivery verifies a recorded vote even after the preview has become a receipt.
-    const receipt = mode === 'redelivery' && (meta?.status === 'deploying' ||
+    const receipt = (mode === 'redelivery' || parse === lookupReply) && (meta?.status === 'deploying' ||
       meta?.phase === 'sealed' && (meta.status === 'blocked' || meta.status === 'done'));
     if (discussion.id !== thread.id || discussion.individual_note !== false || root.id !== thread.root ||
-        !meta || !(receipt || meta.status === 'waiting_approval' || c.condition && meta.status === 'deploying') ||
+        !meta || !(receipt || meta.status === 'waiting_approval') ||
         !note || note.author.id !== speaker || note.system !== false ||
         internalNote(note) !== internal || note.created_at !== note.updated_at || id <= root.id ||
         !(Date.parse(note.created_at ?? '') >= (receipt ? thread.boundAt : Math.max(thread.boundAt, Date.parse(meta.time)))) ||
-        parseShortCodeReply(note.body) !== c.id) throw Error('UNVERIFIED_DECISION');
+        parse(note.body) !== c.id) throw Error('UNVERIFIED_DECISION');
     return 'gitlab:' + speaker;
   };
 }
@@ -129,35 +124,39 @@ export function gitlabApprovalVerifier(settings: Settings): ApprovalSourceVerifi
   // A standalone executor must opt in using its own trusted configuration.
   const verify = gitlabAuthority({ ...settings,
     minApproverAccessLevel: settings.minApproverAccessLevel ?? parseMinApproverAccessLevel(process.env.GITLAB_MIN_ACCESS_LEVEL) });
-  return { async verify({ change, thread, source, mode, challengeDigest }) {
-    return { challengeDigest, approved: true, approverId: await verify(change, thread, source, mode) };
+  return { async verify({ proposal, thread, source, mode, challengeDigest }) {
+    return { challengeDigest, approved: true, approverId: await verify(proposal, thread, source, mode) };
   } };
 }
 
-export function deliveries(s: Settings & { receiptDir: string; cardKey: string }, executor: ExecutorService) {
+export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
+  onCardSettled: NonNullable<Settings['onCardSettled']> }, gateway: GatewayService) {
   const { client, cardKey, signingKey } = s;
-  const delays = s.autoReconcileDelaysMs ?? [2000, 3000, 5000, 5000, 8000, 8000, 10000, 10000, 15000, 15000];
-  const scheduled = new Set<string>();
   const sourceNoteIds = new Map<string, number>();
   const controlSeals = s.sealBackend ? new Seals(undefined, signingKey, {
     backend: s.sealBackend, artifactStore: s.artifactStore, artifactDomain: s.artifactDomain,
   }) : undefined;
-  let stopped = false;
-  const pendingResult = (r: Result) => r.execution === 'unknown' || r.execution === 'partial';
+  async function boundThread(id: string): Promise<ApprovalThread> {
+    const thread = await gateway.thread(id);
+    if (!thread) throw Error('WRONG_THREAD');
+    return thread;
+  }
   type Progress = { approvedCount: number; requiredCount: number };
   const isDuplicateError = (err: unknown) => {
     const code = (err as NodeJS.ErrnoException)?.code;
     const errno = (err as { errno?: number })?.errno;
     return code === 'EEXIST' || code === 'ER_DUP_ENTRY' || errno === 1062;
   };
-  const card = (c: PreparedChange, registered: boolean, result?: Result, issuedAt?: string, progress?: Progress,
-    asyncRunning = false) => signedReply(
-    result ? renderReceiptCard(c, result, cardKey, { asyncRunning }) : renderApprovalCard(c, registered, cardKey, progress), {
-      v: 1, ...refs(c, signingKey), phase: result && !issuedAt ? 'sealed' : 'running', time: issuedAt ?? new Date().toISOString(),
-      status: issuedAt && result ? 'deploying' : result?.delivery ?? (registered ? 'waiting_approval' : 'working'),
+  const card = (c: ActionProposal, registered: boolean, receipt?: ExecutionReceipt, progress?: Progress, time?: string) =>
+    signedReply(receipt && receipt.status !== 'waiting'
+      ? renderReceiptCard(c, receipt, cardKey) : renderApprovalCard(c, registered, cardKey, progress), {
+      v: 2, ...refs(c, signingKey), phase: receipt && receipt.status !== 'waiting' ? 'sealed' : 'running',
+      time: time ?? new Date().toISOString(),
+      status: receipt && receipt.status !== 'waiting'
+        ? receipt.status === 'confirmed' ? 'done' : 'blocked' : registered ? 'waiting_approval' : 'working',
     }, signingKey);
 
-  async function rememberSourceNoteId(c: PreparedChange, noteId?: number) {
+  async function rememberSourceNoteId(c: ActionProposal, noteId?: number) {
     if (noteId === undefined || !Number.isSafeInteger(noteId) || noteId <= 0) return;
     sourceNoteIds.set(c.id, noteId);
     if (controlSeals) {
@@ -177,7 +176,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     }
   }
 
-  async function resolveSourceNoteId(c: PreparedChange): Promise<number | undefined> {
+  async function resolveSourceNoteId(c: ActionProposal): Promise<number | undefined> {
     const cached = sourceNoteIds.get(c.id);
     if (cached) return cached;
     if (controlSeals && await controlSeals.hasAsync(c.id + '.source')) {
@@ -196,32 +195,12 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
         return parsed;
       }
     }
-    if (!c.owner.internal) return undefined;
-    // Replica-safe recovery: scan the origin topic/discussion for the latest internal note authored by the case speaker.
-    try {
-      const origin = parent(c, s);
-      if (!origin) return undefined;
-      const speakerId = Number(c.owner.speakerId);
-      const discussionId = c.owner.threadScope.startsWith('discussion/') ? c.owner.threadScope.slice('discussion/'.length) : undefined;
-      const notes = discussionId
-        ? (await client.getDiscussion(Number(c.owner.projectId), origin, discussionId)).notes
-        : await client.listNotes(Number(c.owner.projectId), origin, 1);
-      const matched = notes.filter(n => !n.system && n.author.id === speakerId && internalNote(n) === true)
-        .sort((a, b) => b.id - a.id)[0];
-      if (matched) {
-        sourceNoteIds.set(c.id, matched.id);
-        return matched.id;
-      }
-    } catch (err) {
-      console.warn('SOURCE_NOTE_LOOKUP_FAILED', c.id, err instanceof Error ? err.message : 'UNKNOWN');
-    }
     return undefined;
   }
 
-  async function makeCheck(c: PreparedChange) {
-    const thread = await executor.thread(c.id);
-    // Policy grants bind a synthetic thread. There is no GitLab card to edit.
-    if (!parent(c, s) && !thread.approvalLocation && thread.root === 0 && thread.id.startsWith('policy:')) return;
+  async function makeCheck(c: ActionProposal) {
+    const thread = await gateway.thread(c.id);
+    if (!thread || !thread.root) return;
     const { projectId, topic, internal } = await checkLocation(c, s, thread.approvalLocation);
     return async () => {
       const sourceNoteId = c.owner.internal ? await resolveSourceNoteId(c) : undefined;
@@ -237,8 +216,8 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     };
   }
 
-  async function update(c: PreparedChange, check: () => Promise<void>, result?: Result, progress?: Progress, asyncRunning = false) {
-    const { root, id, approvalLocation } = await executor.thread(c.id);
+  async function update(c: ActionProposal, check: () => Promise<void>, result?: ExecutionReceipt, progress?: Progress) {
+    const { root, id, approvalLocation } = await boundThread(c.id);
     const { projectId, topic, internal } = await checkLocation(c, s, approvalLocation);
     const discussion = await client.getDiscussion(projectId, topic, id);
     const n = discussion.notes[0];
@@ -246,49 +225,30 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     if (!meta || discussion.id !== id || n.id !== root || discussion.individual_note !== false ||
         discussion.notes.some(item => internalNote(item) !== internal)) throw Error('CARD_CHANGED');
     if (!result && meta.status !== (progress ? 'waiting_approval' : 'working')) return;
-    const waiting = result?.execution === 'waiting';
-    if (waiting && meta.status !== 'waiting_approval') return;
-    if (result && meta.status === 'done') return;
-    const running = asyncRunning && !!result && pendingResult(result);
-    const parts = card(c, true, result, waiting || progress || running ? meta.time : undefined, progress, running);
-    // A partial receipt can keep its prose when switching from automatic to manual checks.
-    if (meta.phase === (result && !waiting && !running ? 'sealed' : 'running') &&
+    if (meta.status === 'done') return;
+    const parts = card(c, true, result, progress, progress ? meta.time : undefined);
+    if (meta.status === verifyReply(assemble(parts), signingKey)?.status &&
         n.body.split('\n\n<!-- detent:reply ')[0] === assemble(parts.slice(0, -1))) return;
     await check();
-    await checkLocation(c, s, approvalLocation);
+    const verify = await makeCheck(c);
+    if (!verify) throw Error('WRONG_THREAD');
+    await verify();
     await client.updateNote(projectId, topic, root, parts, internal, id);
-  }
-
-  async function notifySettled(c: PreparedChange, latest: SettledCardResult, knownSourceNoteId?: number) {
-    if (!['confirmed', 'failed', 'stale', 'unknown', 'partial', 'rejected'].includes(latest.execution)) return;
-    const sourceNoteId = knownSourceNoteId ?? await resolveSourceNoteId(c);
-    await Promise.resolve().then(() => s.onCardSettled?.(c, latest, { sourceNoteId })).catch(err =>
-      console.warn('CARD_SETTLED_CALLBACK_FAILED', c.id, err instanceof Error ? err.message : 'UNKNOWN'));
-  }
-
-  async function settle(c: PreparedChange, latest: Result, check: () => Promise<void>, knownSourceNoteId?: number) {
-    const thread = await executor.thread(c.id);
-    const { projectId, topic } = await checkLocation(c, s, thread.approvalLocation);
-    const sourceNoteId = knownSourceNoteId ?? await resolveSourceNoteId(c);
-    await update(c, check, latest);
-    if (latest.execution === 'confirmed' && s.autoResolveDiscussions && latest.delivery === 'done') {
-      await check();
-      await checkLocation(c, s, thread.approvalLocation);
-      await client.resolveDiscussion(projectId, topic, thread.id, true).catch(err =>
-        console.warn('DISCUSSION_RESOLVE_FAILED', thread.id, err instanceof Error ? err.message : 'UNKNOWN'));
+    if (result?.status === 'confirmed' && s.autoResolveDiscussions) {
+      await verify();
+      await client.resolveDiscussion(projectId, topic, id);
     }
-    await notifySettled(c, latest, sourceNoteId);
   }
 
   async function preview(id: string, owner: Partition, check: () => Promise<void>, notifyOrigin = true, sourceNoteId?: number,
     fallbackLocation?: ApprovalLocation) {
-    const c = await executor.change(id);
+    const c = await gateway.proposal(id);
     if (digest(owner) !== digest(c.owner)) throw Error('OWNER_CHANGED');
     const origin = parent(c, s);
     await rememberSourceNoteId(c, sourceNoteId);
     const path = join(s.receiptDir, refs(c, signingKey).turnRef);
-    const bound = await executor.bound(id);
-    let location = bound ? (await executor.thread(id)).approvalLocation : origin ? undefined : fallbackLocation;
+    const bound = await gateway.bound(id);
+    let location = bound ? (await boundThread(id)).approvalLocation : origin ? undefined : fallbackLocation;
     if (bound && !origin && !location) throw Error('MISSING_APPROVAL_LOCATION');
     if ((restricted(c) || !origin) && !location) {
       await check();
@@ -357,9 +317,9 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     const { projectId, topic, internal } = await checkLocation(c, s, location);
     const claimId = refs(c, signingKey).turnRef + '.attempt';
     const ensureDiscussion = async () => {
-      if (await executor.bound(id)) {
+      if (await gateway.bound(id)) {
         await check();
-        return client.getDiscussion(projectId, topic, (await executor.thread(id)).id);
+        return client.getDiscussion(projectId, topic, (await boundThread(id)).id);
       }
       await check();
       let claimed = false;
@@ -394,51 +354,35 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     const bindDiscussion = async () => {
       const thread = await ensureDiscussion();
       if (!thread || thread.individual_note !== false || !signedRoot(thread.notes[0], c, s)) throw Error('UNCONFIRMED');
-      if (!await executor.bound(id)) await executor.bind(id, owner, thread.id, thread.notes[0].id, location);
-      if ((await executor.thread(id)).id !== thread.id) throw Error('WRONG_THREAD');
+      if (!await gateway.bound(id)) await gateway.bind(id, owner, thread.id, thread.notes[0].id, location);
+      if ((await boundThread(id)).id !== thread.id) throw Error('WRONG_THREAD');
     };
     if (s.sealBackend?.withLock) await s.sealBackend.withLock(claimId + '.lock', bindDiscussion);
     else await bindDiscussion();
-    const status = await executor.status(id);
-    const pending = status.execution === 'waiting' && !await executor.voted(id);
-    await update(c, check, pending ? undefined : status, undefined, scheduled.has(id));
-    if (!origin && (restricted(c) || !fallbackLocation)) return 'restricted';
+    const receipt = await gateway.receipt(id);
+    const settled = receipt?.status === 'waiting' ? undefined : receipt;
+    if (settled) await s.onCardSettled(c, settled, { sourceNoteId });
+    await update(c, check, settled);
     if (location && origin) {
-      const noticeSealId = c.id + '.notice';
-      const alreadyNoticed = controlSeals
-        ? await controlSeals.hasAsync(noticeSealId)
-        : existsSync(path + '.notice');
-      if (notifyOrigin && !alreadyNoticed) {
+      if (notifyOrigin) {
         await check();
-        if (controlSeals) {
-          await controlSeals.putAsync(noticeSealId, { at: new Date().toISOString() }).catch(err => {
-            if (!isDuplicateError(err)) throw err;
-          });
-        } else {
-          writeFileSync(path + '.notice', '', { flag: 'wx', mode: 0o600, flush: true });
-        }
-        if (s.outbox) {
-          await s.outbox.enqueue({
-            dedupKey: 'restricted-notice:' + refs(c, signingKey).turnRef,
-            permissionDomain: owner.permissionDomain,
-            channel: 'gitlab',
-            destination: `project/${owner.projectId}/${owner.topic}`,
-            kind: 'notice',
-            payload: { projectId: Number(owner.projectId), topic: origin, internal: owner.internal, body: restrictedProgress },
-          });
-        } else {
-          await client.createNote(Number(owner.projectId), origin, restrictedProgress, owner.internal);
-        }
+        await client.createNote(Number(owner.projectId), origin, restrictedProgress, owner.internal);
       }
       return 'restricted';
     }
-    return pending ? 'waiting_approval' : status.delivery;
+    return !receipt || receipt.status === 'waiting' ? 'waiting_approval'
+      : receipt.status === 'confirmed' ? 'done' : 'blocked';
   }
 
-  async function reply(id: string, decision: 'approve' | 'reject' | 'inspect' | boolean, room: Partition, noteId: number, check: () => Promise<void>) {
-    const action = typeof decision === 'boolean' ? (decision ? 'approve' : 'inspect') : decision;
-    const c = await executor.change(id);
-    const thread = await executor.thread(id);
+  async function reply(id: string, action: 'approve' | 'reject' | 'inspect', room: Partition, noteId: number, check: () => Promise<void>) {
+    const decide = (lease?: SealLockLease) => applyDecision(id, action, room, noteId, check, lease);
+    return s.sealBackend?.withLock ? s.sealBackend.withLock(id + '.decision', decide) : decide();
+  }
+
+  async function applyDecision(id: string, action: 'approve' | 'reject' | 'inspect', room: Partition,
+    noteId: number, check: () => Promise<void>, lease?: SealLockLease) {
+    const c = await gateway.proposal(id);
+    const thread = await boundThread(id);
     const { projectId, topic, internal } = await checkLocation(c, s, thread.approvalLocation);
     if (room.channel !== 'gitlab' || Number(room.projectId) !== projectId || room.threadScope !== 'discussion/' + thread.id ||
         topic.kind + '/' + topic.iid !== room.topic || room.permissionDomain !== c.owner.permissionDomain ||
@@ -449,10 +393,14 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
     const rejectedSealId = c.id + '.rejected';
     const rejectedPath = join(s.receiptDir, refs(c, s.signingKey).turnRef + '.rejected');
     const isRejected = async () => controlSeals ? controlSeals.hasAsync(rejectedSealId) : existsSync(rejectedPath);
+    const previous = await gateway.receipt(id);
     if (action === 'reject') {
-      const speaker = Number(room.speakerId);
-      if (speaker === s.botId || !await client.humanMember(projectId, speaker, s.minApproverAccessLevel)) throw Error('NOT_HUMAN');
-      const alreadyVoted = await executor.voted(id);
+      const speaker = await verifyDecision(s, rejectReply)(c, thread, raw);
+      if (!c.eligibleApprovers.includes(speaker)) throw Error('INELIGIBLE');
+      const alreadyVoted = await gateway.voted(id);
+      if (previous && previous.status !== 'waiting' || alreadyVoted) throw Error('ALREADY_AUTHORIZED');
+      if (await isRejected()) return;
+      lease?.assertHeld();
       const record = { speaker, noteId, alreadyVoted, at: new Date().toISOString() };
       if (controlSeals) {
         if (!await controlSeals.hasAsync(rejectedSealId)) {
@@ -463,70 +411,53 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
       } else if (!existsSync(rejectedPath)) {
         writeFileSync(rejectedPath, JSON.stringify(record), { flag: 'wx', mode: 0o600, flush: true });
       }
-      scheduled.delete(id);
-      if (alreadyVoted) {
-        const latest = await executor.status(id);
-        await update(c, check, latest, undefined, false);
-        return;
-      }
       await check();
       await client.replyDiscussion(projectId, topic, thread.id,
         signedReply('已记录人工拒绝 `' + c.id + '`（未授权发送，不会执行）。', {
-          v: 1, ...refs(c, s.signingKey), phase: 'sealed', status: 'blocked', time: new Date().toISOString(),
+          v: 2, ...refs(c, s.signingKey), phase: 'sealed', status: 'blocked', time: new Date().toISOString(),
         }, s.signingKey), internal);
-      await notifySettled(c, { execution: 'rejected', delivery: 'blocked' });
       return;
     }
-    const approve = action === 'approve';
-    if (approve && await isRejected()) throw Error('ALREADY_REJECTED');
-    if (approve && await executor.voted(id)) {
-      const result = await executor.recordedStatus(id, raw);
-      // A concurrent delivery may still be between recording the vote and settling.
-      if (result.execution !== 'unknown') await update(c, check, result, undefined, scheduled.has(id));
-      return;
+    let receipt: ExecutionReceipt;
+    if (action === 'inspect') {
+      await verifyDecision(s, lookupReply)(c, thread, raw);
+      if (previous && previous.status !== 'waiting' && previous.status !== 'unknown' && previous.status !== 'partial') {
+        receipt = previous;
+      } else {
+        if (!previous && !await gateway.voted(id)) throw Error('NO_DECISION');
+        receipt = await gateway.reconcile(c.effectId);
+      }
+    } else if (previous && previous.status !== 'waiting') {
+      const approver = await gitlabAuthority(s)(c, thread, raw, 'redelivery');
+      if (!c.eligibleApprovers.includes(approver)) throw Error('INELIGIBLE');
+      receipt = previous;
+    } else {
+      if (await isRejected()) throw Error('ALREADY_REJECTED');
+      const approver = await gitlabAuthority(s)(c, thread, raw);
+      if (!c.eligibleApprovers.includes(approver)) throw Error('INELIGIBLE');
+      if (await gateway.voted(id)) {
+        receipt = await gateway.reconcile(c.effectId);
+      } else {
+        lease?.assertHeld();
+        const vote = await gateway.authorizeVote(id, raw);
+        if (!vote.ready) return update(c, check, undefined, vote);
+        await check();
+        if (await isRejected()) throw Error('ALREADY_REJECTED');
+        lease?.assertHeld();
+        receipt = await commitOnce(gateway, c, vote.grantId);
+      }
     }
-    if (!approve && !await executor.voted(id)) throw Error('NO_DECISION');
-    const vote = approve && await executor.authorizeVote(id, raw);
-    if (vote && !vote.ready) return update(c, check, undefined, vote);
-    const result = vote ? await decide(executor, id, raw, waiting => update(c, check, waiting), vote.grantId)
-      : await reconcile(executor, id, { readOnly: true });
-    const expires = Date.parse(c.expiresAt);
-    if (stopped || !pendingResult(result) || !s.reconcileQueue || !delays.length || !(expires > Date.now())) {
-      scheduled.delete(id);
-      return settle(c, result, check);
-    }
-    await update(c, check, result, undefined, true);
-    if (stopped || scheduled.has(id)) return;
-    scheduled.add(id);
-    await s.reconcileQueue.enqueue({
-      effectId: c.effectId,
-      changeId: c.id,
-      permissionDomain: c.owner.permissionDomain,
-      channel: c.owner.channel,
-      mode: 'lookup',
-      expiresAt: c.expiresAt,
-      nextAttemptAt: new Date(Math.min(expires, Date.now() + delays[0])).toISOString(),
-    });
+    await s.onCardSettled(c, receipt);
+    await update(c, check, receipt);
   }
 
-  async function close() {
-    stopped = true;
-    scheduled.clear();
-  }
   return {
     preview,
     reply,
     resolveSourceNoteId,
-    onReconcileCleanup: (id: string) => { scheduled.delete(id); },
-    onReconcileUpdate: async (c: PreparedChange, last: Result, asyncRunning: boolean) => {
+    async onReconcileUpdate(c: ActionProposal, receipt: ExecutionReceipt) {
       const check = await makeCheck(c);
-      if (check) await update(c, check, last, undefined, asyncRunning);
+      if (check) await update(c, check, receipt);
     },
-    onReconcileSettled: async (c: PreparedChange, latest: Result) => {
-      const check = await makeCheck(c);
-      if (!check) return notifySettled(c, latest);
-      await settle(c, latest, check);
-    },
-    close,
   };
 }

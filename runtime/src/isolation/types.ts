@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 export interface IsolationSpec {
+  zone2?: boolean;
   workspace: string;
   sessionHome: string;
   memory?: { root: string; history: string; origin: string };
@@ -11,6 +12,9 @@ export interface IsolationSpec {
   patches: string[];
   instructions: string;
   skillsDir?: string;
+  hubDir?: string;
+  gatewaySocket?: string;
+  detentCliPath?: string;
   caCerts?: string[];
   /** Optional validated per-project toolchain image used by Linux rootless container execution. */
   labImage?: string;
@@ -25,20 +29,20 @@ export interface IsolationLaunch {
   extraPatches: string[];
   envOverrides?: NodeJS.ProcessEnv;
   syncContext?: (content: string) => Promise<void>;
-  syncHistory?: () => Promise<void>;
+  syncHistory?: (beforePublish: () => Promise<void>) => Promise<void>;
   describe(): string;
   cleanup(): void;
 }
 
 export interface IsolationDriver {
   readonly platform: 'darwin' | 'linux';
-  prepareLaunch(spec: IsolationSpec): IsolationLaunch;
+  prepareLaunch(spec: IsolationSpec): IsolationLaunch | Promise<IsolationLaunch>;
 }
 
 export const labEnvironment = ['HOME', 'TMPDIR', 'LANG', 'DSH_HOME', 'DSH_TELEMETRY_DISABLED',
   'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'DETENT_MODEL_PROXY_URL', 'DETENT_MODEL_SESSION_TOKEN',
   'DETENT_MODEL_PROVIDER', 'DETENT_MODEL_NAME',
-  'DETENT_OBSERVE_URL', 'DETENT_OBSERVE_TOKEN', 'DETENT_CONTEXT_FILE', 'DETENT_SKILLS_DIR',
+  'DETENT_GATEWAY_URL', 'DETENT_GATEWAY_TOKEN', 'DETENT_CONTEXT_FILE', 'DETENT_SKILLS_DIR',
   'DETENT_HISTORY_DIR', 'DETENT_SHARED_EXPERIENCE_DIR', 'DETENT_EXPERIENCE_ALLOWED_SCOPES',
   'DETENT_ROOM_STORAGE', 'DETENT_ROOM_SKILLS'];
 
@@ -57,7 +61,7 @@ export function readOnlyInputs(spec: IsolationSpec) {
 
 // The SDK executes dshBin with Node. Never launch a wrapper from a worker-writable directory.
 export function launcher(label: string, shellPlugin: string,
-  command: (patch: string, dir: string) => string[], dispose?: () => void): IsolationLaunch {
+  command: (patch: string, dir: string) => string[], dispose?: () => void, binDir?: string): IsolationLaunch {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'detent-launch-')));
   const cleanup = () => {
     dispose?.();
@@ -68,11 +72,13 @@ export function launcher(label: string, shellPlugin: string,
     const shell = join(dir, 'scrubbed-shell.mjs');
     writeFileSync(shell, [
       'import { LocalBashExecutor } from ' + JSON.stringify(shellPlugin) + ';',
-      'const keys = ["DETENT_OBSERVE_TOKEN", "DETENT_MODEL_SESSION_TOKEN", "DETENT_OBSERVE_URL", "DETENT_MODEL_PROXY_URL"];',
+      'const keys = ["DETENT_MODEL_SESSION_TOKEN", "DETENT_MODEL_PROXY_URL"];',
+      'const gateway = Object.fromEntries(["DETENT_GATEWAY_URL", "DETENT_GATEWAY_TOKEN"]',
+      '  .filter(key => process.env[key]).map(key => [key, process.env[key]]));',
       'const clean = env => Object.fromEntries(Object.entries(env ?? {}).filter(([key]) => !keys.includes(key)));',
       'export default class ScrubbedShell extends LocalBashExecutor {',
       '  execute(spec) {',
-      '    return this.executeArgv({ ...spec, env: clean(spec.env), dshEnv: clean(spec.dshEnv) },',
+      '    return this.executeArgv({ ...spec, env: clean(spec.env), dshEnv: { ...clean(spec.dshEnv), ...gateway } },',
       '      ["/usr/bin/env", ...keys.flatMap(key => ["-u", key]), "bash", "-c", spec.command]);',
       '  }',
       '}',
@@ -90,7 +96,7 @@ export function launcher(label: string, shellPlugin: string,
     writeFileSync(dshBin, 'const argv = ' + JSON.stringify(cmd) + ';\n' +
       'const allowed = new Set(' + JSON.stringify(labEnvironment) + ');\n' +
       'const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => allowed.has(k)));\n' +
-      'env.PATH = ' + JSON.stringify(path) + ';\n' +
+      'env.PATH = ' + JSON.stringify(binDir ? binDir + ':' + path : path) + ';\n' +
       'process.execve(argv[0], [...argv, ...process.argv.slice(2)], env);\n', { mode: 0o400 });
     return { dshBin, extraPatches: [patch], describe: () => label, cleanup };
   } catch (error) {

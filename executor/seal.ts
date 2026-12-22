@@ -4,6 +4,7 @@ import { hostname } from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import type { ArtifactRef, ArtifactStore } from './artifact-store.ts';
+import type { ApprovalVote } from './contracts.ts';
 import { equal } from './server.ts';
 
 export function canonical(data: unknown): string {
@@ -16,7 +17,7 @@ export function canonical(data: unknown): string {
 export const digest = (data: unknown) => createHash('sha256').update(canonical(data)).digest('hex');
 export const code = () => 'D-' + randomBytes(4).toString('hex').toUpperCase();
 
-// 128 files at 256 KiB, plus JSON escaping and envelope metadata.
+// Aggregate ceiling for the sealed request and its JSON representation.
 export const changeLimit = 68 * 1024 * 1024;
 const DEFAULT_INLINE_LIMIT = 512 * 1024;
 
@@ -44,9 +45,9 @@ export interface SealsOptions {
   inlineLimitBytes?: number;
 }
 
-export const SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(?:change|thread|vote|votes|stale|rejected|route|notice|source)|[a-f0-9]{64}\.(?:fence|negative|attempt|task|done|output|rejected|route|notice|source|cursor))$/;
-export const REPLACEABLE_SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(?:votes|route)|[a-f0-9]{64}\.(?:route|cursor))$/;
-export const RETIRE_ID_PATTERN = /^[a-f0-9]{64}\.(negative|attempt|task)$/;
+export const SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(?:proposal|receipt|thread|vote|votes|stale|rejected|source|route)|[a-f0-9]{64}\.(?:fence|attempt|done|output|rejected|cursor|vote|source|route))$/;
+export const REPLACEABLE_SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(?:votes|receipt|route)|[a-f0-9]{64}\.(?:cursor|route))$/;
+export const RETIRE_ID_PATTERN = /^[a-f0-9]{64}\.attempt$/;
 
 function isArtifactEnvelope(value: unknown): value is { __detentArtifactRef: ArtifactRef } {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -112,7 +113,7 @@ export class Seals {
   private encodeBody(id: string, data: unknown): string {
     const body = canonical(data);
     const bytes = Buffer.byteLength(body);
-    const maxAllowed = id.endsWith('.change') || this.artifactStore ? changeLimit : this.inlineLimitBytes;
+    const maxAllowed = id.endsWith('.proposal') || id.endsWith('.receipt') || this.artifactStore ? changeLimit : this.inlineLimitBytes;
     if (bytes > maxAllowed) throw Error('TOO_LARGE');
     if (this.artifactStore && bytes > this.inlineLimitBytes) {
       const ref = this.artifactStore.put(body, this.artifactDomain);
@@ -173,22 +174,22 @@ export class Seals {
     return result;
   }
 
-  appendVote(id: string, vote: import('./change.ts').Vote) {
+  appendVote(id: string, vote: ApprovalVote) {
     if (this.backend) throw Error('ASYNC_BACKEND_REQUIRED');
     const name = id + '.votes';
-    const prior = this.has(name) ? this.get<import('./change.ts').Vote[]>(name) : [];
+    const prior = this.has(name) ? this.get<ApprovalVote[]>(name) : [];
     if (prior.some(v => v.approver === vote.approver || v.source === vote.source)) throw Error('DUPLICATE_APPROVER');
     const votes = [...prior, vote];
     this.writeSync(name, votes, true);
     return votes;
   }
 
-  async appendVoteAsync(id: string, vote: import('./change.ts').Vote, lease?: SealLockLease): Promise<import('./change.ts').Vote[]> {
+  async appendVoteAsync(id: string, vote: ApprovalVote, lease?: SealLockLease): Promise<ApprovalVote[]> {
     const name = id + '.votes';
     this.validateId(name);
     if (!this.backend) return this.appendVote(id, vote);
     if (!this.backend.putReplace) throw Error('SEAL_REPLACE_UNSUPPORTED');
-    const prior = await this.hasAsync(name) ? await this.getAsync<import('./change.ts').Vote[]>(name) : [];
+    const prior = await this.hasAsync(name) ? await this.getAsync<ApprovalVote[]>(name) : [];
     if (prior.some(v => v.approver === vote.approver || v.source === vote.source)) throw Error('DUPLICATE_APPROVER');
     const votes = [...prior, vote];
     const body = this.encodeBody(name, votes);
@@ -292,7 +293,7 @@ export class Seals {
 
 // A single trusted host owns this directory. Reap only a verifiably dead local owner.
 // The second exclusive file prevents two waiters from unlinking a successor's lock.
-export async function exclusive(path: string, seals: Seals, run: () => Promise<void>) {
+async function exclusive(path: string, seals: Seals, run: () => Promise<void>) {
   const owner = hostname() + '\n' + process.pid;
   const create = (file: string) => {
     try {
@@ -321,4 +322,41 @@ export async function exclusive(path: string, seals: Seals, run: () => Promise<v
     await delay(40);
   }
   try { await run(); } finally { unlinkSync(path); }
+}
+
+const unsafeKeys = new Set(['__proto__', 'prototype', 'constructor']);
+
+export function assertSafeJsonValue(value: unknown, depth = 0): void {
+  if (depth > 96) throw Error('JSON_DEPTH');
+  if (value === null || typeof value === 'boolean' || typeof value === 'string' ||
+      typeof value === 'number' && Number.isFinite(value)) return;
+  if (typeof value !== 'object' || !Array.isArray(value) &&
+      ![null, Object.prototype].includes(Object.getPrototypeOf(value))) throw Error('UNSAFE_JSON');
+  for (const key of Object.keys(value)) {
+    const field = Object.getOwnPropertyDescriptor(value, key)!;
+    if (unsafeKeys.has(key) || !('value' in field)) throw Error('UNSAFE_JSON');
+    assertSafeJsonValue(field.value, depth + 1);
+  }
+}
+
+export function parseSafeJson(raw: string, opts: { preserveUnsafeIntegersAsStrings?: boolean } = {}): unknown {
+  const parsed = JSON.parse(raw, opts.preserveUnsafeIntegersAsStrings
+    ? (_key, value, context?: { source?: string }) =>
+      typeof value === 'number' && !Number.isSafeInteger(value) && /^-?\d+$/.test(context?.source ?? '')
+        ? context!.source : value
+    : undefined);
+  assertSafeJsonValue(parsed);
+  return parsed;
+}
+
+export function getJsonPointer(doc: unknown, ptr: string): unknown {
+  if (!ptr) return doc;
+  if (!ptr.startsWith('/') || /~(?![01])/.test(ptr)) throw Error('INVALID_POINTER');
+  for (const segment of ptr.slice(1).split('/')) {
+    const key = segment.replaceAll('~1', '/').replaceAll('~0', '~');
+    if (unsafeKeys.has(key) || !doc || typeof doc !== 'object' || !Object.hasOwn(doc, key) ||
+        Array.isArray(doc) && !/^(0|[1-9]\d*)$/.test(key)) return undefined;
+    doc = (doc as Record<string, unknown>)[key];
+  }
+  return doc;
 }

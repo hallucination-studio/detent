@@ -1,11 +1,10 @@
 import { execFileSync } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import { mkdirSync, realpathSync, readdirSync } from 'node:fs';
 import { pathToFileURL } from 'node:url';
 import { isPermittedServiceOrigin, bounded, observation, type Limits } from './types.ts';
 import { z } from 'zod';
-import { digest } from '../seal.ts';
-import type { Baseline, Plan } from './target.ts';
+import { EMPTY_REPO_REVISION } from '../contracts.ts';
 
 export function git(cwd: string, args: string[], timeout = 15000, maxBuffer = 1024 * 1024,
   protocol = 'file', token?: string, authHeader?: string) {
@@ -17,15 +16,13 @@ export function git(cwd: string, args: string[], timeout = 15000, maxBuffer = 10
         GIT_CONFIG_VALUE_0: authHeader ?? 'Authorization: Basic ' + Buffer.from('oauth2:' + token).toString('base64') }) } });
 }
 
-export const EMPTY_REPO_REVISION = '0'.repeat(40);
-
 export function resolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number) {
   const sha = resolveRef(repo, ref, timeout);
   if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) throw Error('INVALID_REVISION');
   return sha;
 }
 
-export function tryResolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number): string | undefined {
+function tryResolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number): string | undefined {
   try { return resolveRepoRevision(repo, ref, timeout); }
   catch (error) {
     git(repo, ['rev-parse', '--git-dir'], timeout);
@@ -156,7 +153,7 @@ export function materializeReadOnlySnapshot(sourceRepo: string, targetWorkspace:
   return sha;
 }
 
-export function inspectGit(repo: string, op: 'status' | 'tree' | 'file' | 'log' | 'diff', path: string, limits: Limits, ref = 'HEAD') {
+function inspectGit(repo: string, op: 'status' | 'tree' | 'file' | 'log' | 'diff', path: string, limits: Limits, ref = 'HEAD') {
   try {
     const sha = resolveRef(repo, ref, limits.timeoutMs);
     if (op === 'file' && (!path || path.startsWith('/') || path.split('/').includes('..'))) throw Error('INVALID_PATH');
@@ -172,7 +169,7 @@ export function inspectGit(repo: string, op: 'status' | 'tree' | 'file' | 'log' 
   } catch { return observation('git', op, 'unavailable', '无法在限额内取得版本或内容'); }
 }
 
-export const commit = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
+const commit = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 export function isValidRepoPath(path: string): boolean {
   return !!path && path.isWellFormed() && !/[\\\u0000-\u001f\u007f]/.test(path) &&
     path.split('/').every(part => !!part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git');
@@ -180,15 +177,12 @@ export function isValidRepoPath(path: string): boolean {
 export const refName = z.string().regex(/^[a-zA-Z0-9._/-]{1,120}$/).refine(value =>
   value !== 'HEAD' && !value.startsWith('-') && !value.includes('..') && !value.endsWith('.') &&
   value.split('/').every(part => !!part && !part.startsWith('.') && !part.endsWith('.lock')));
-export const branch = z.strictObject({
+const branch = z.strictObject({
   base: refName,
   paths: z.array(z.union([z.enum(['*', '**']), z.string().regex(/^[\w.-]+(?:\/[\w.-]+)*(?:\/|\/\*\*)?$/)
     .refine(rule => isValidRepoPath(rule.replace(/\/(?:\*\*)?$/, '')))])).nonempty(),
   allowedBranchPrefixes: z.array(z.string().regex(/^[a-zA-Z0-9._/-]{1,40}$/)).optional(),
 });
-const MAX_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_TOTAL_FILES = 512;
-
 export function allowsPath(rules: string[], path: string) {
   if (!isValidRepoPath(path)) return false;
   if (rules.includes('*') || rules.includes('**')) return true;
@@ -197,71 +191,6 @@ export function allowsPath(rules: string[], path: string) {
     // Directory grants include ordinary dotfiles; isValidRepoPath always hard-blocks .git, .., and traversal.
     return prefix.length > 0 && path.startsWith(prefix);
   });
-}
-const repoFileMode = z.enum(['100644', '100755']);
-const binaryFileEntry = z.discriminatedUnion('encoding', [
-  z.strictObject({
-    encoding: z.literal('base64'),
-    mode: repoFileMode,
-    size: z.int().nonnegative().max(MAX_FILE_BYTES),
-    sha256: z.string().regex(/^[a-f0-9]{64}$/),
-    content: z.string(),
-  }),
-  z.strictObject({
-    encoding: z.literal('artifact'),
-    mode: repoFileMode,
-    size: z.int().nonnegative().max(MAX_FILE_BYTES),
-    sha256: z.string().regex(/^[a-f0-9]{64}$/),
-    artifactId: z.string().min(1).max(256).regex(/^[^\s\x00-\x1f\x7f]+$/),
-  }),
-]);
-const fileChanges = z.strictObject({
-  files: z.record(z.string(), z.union([z.string().max(MAX_FILE_BYTES), z.null()])),
-  deleteFiles: z.array(z.string()).max(MAX_TOTAL_FILES).optional(),
-  fileModes: z.record(z.string(), repoFileMode).optional(),
-  binaryFiles: z.record(z.string(), binaryFileEntry).optional(),
-});
-const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
-function checkedFiles(input: z.infer<typeof fileChanges>, rules?: string[]) {
-  const entries = Object.entries(input.files);
-  const binaryEntries = Object.entries(input.binaryFiles ?? {});
-  const modeEntries = Object.entries(input.fileModes ?? {});
-  const textPaths = Object.keys(input.files);
-  const binaryPaths = binaryEntries.map(([p]) => p);
-  const deletePaths = input.deleteFiles ?? [];
-  const paths = [...textPaths, ...binaryPaths, ...deletePaths].sort();
-  if (!paths.length || paths.length > MAX_TOTAL_FILES || new Set(paths).size !== paths.length ||
-      paths.some(path => !isValidRepoPath(path) || rules && !allowsPath(rules, path)) ||
-      entries.some(([, body]) => body !== null && (Buffer.byteLength(body) > MAX_FILE_BYTES || body.includes('\0') || !body.isWellFormed())))
-    throw Error('INVALID_TREE');
-  for (const [, entry] of binaryEntries) {
-    if (entry.encoding === 'base64') {
-      if (!BASE64_PATTERN.test(entry.content)) throw Error('INVALID_TREE');
-      const buf = Buffer.from(entry.content, 'base64');
-      if (buf.byteLength !== entry.size || buf.byteLength > MAX_FILE_BYTES ||
-          createHash('sha256').update(buf).digest('hex') !== entry.sha256) throw Error('INVALID_TREE');
-    } else if (entry.size > MAX_FILE_BYTES) {
-      throw Error('INVALID_TREE');
-    }
-  }
-  const files = Object.fromEntries(entries.filter((pair): pair is [string, string] => pair[1] !== null));
-  const binaryFiles = binaryEntries.length > 0
-    ? Object.fromEntries(binaryEntries.sort(([a], [b]) => a.localeCompare(b)))
-    : undefined;
-  const writable = new Set([...Object.keys(files), ...binaryPaths]);
-  if (modeEntries.some(([path]) => !isValidRepoPath(path) || rules && !allowsPath(rules, path) || !writable.has(path))) {
-    throw Error('INVALID_TREE');
-  }
-  const fileModes = modeEntries.length > 0
-    ? Object.fromEntries(modeEntries.sort(([a], [b]) => a.localeCompare(b)))
-    : undefined;
-  const deleteFiles = paths.filter(p => !writable.has(p));
-  return {
-    files,
-    ...(deleteFiles.length && { deleteFiles }),
-    ...(fileModes && { fileModes }),
-    ...(binaryFiles && { binaryFiles }),
-  };
 }
 export function sanitizeMrText(raw: string, multiline = false): string {
   const cleaned = raw.replaceAll('\0', '')
@@ -274,27 +203,4 @@ export function sanitizeMrText(raw: string, multiline = false): string {
     ? cleaned.replace(/^([ \t>\\]*(?:(?:[-*+]|\d+[.)])\s+)?)(\/)/gm, '$1&#47;')
       .replace(/^(\s*)(detent-(?:effect|request|fence):)/gim, '$1\u200b$2')
     : cleaned.replace(/\n+/g, ' ').replace(/^\s*\//, '&#47;').trim();
-}
-export function gitPlan(policy: z.infer<typeof branch>, input: unknown, live: Baseline): Plan {
-  const candidate = fileChanges.extend({ base: commit, branchName: z.string().optional(),
-    title: z.string().optional(), summary: z.string().optional() }).parse(input);
-  const { base, branchName } = candidate;
-  const cleanTitle = candidate.title?.trim().replace(/(?:\r?\n)+/g, ' ');
-  const cleanSummary = candidate.summary?.trim().replace(/\r\n/g, '\n');
-  if (cleanTitle && (cleanTitle.length > 120 || /[\u0000-\u001f\u007f]/.test(cleanTitle))) throw Error('INVALID_MR_TITLE');
-  if (cleanSummary && (cleanSummary.length > 2000 || cleanSummary.includes('\0') ||
-      /^\s*detent-(?:effect|request|fence):/im.test(cleanSummary))) throw Error('INVALID_MR_SUMMARY');
-  if (base !== live.version) throw Error('INVALID_TREE');
-  if (branchName !== undefined && (!refName.safeParse(branchName).success ||
-      !policy.allowedBranchPrefixes?.some(prefix => branchName.startsWith(prefix)))) throw Error('INVALID_BRANCH_NAME');
-  const changes = checkedFiles(candidate, policy.paths);
-  const treeDigest = digest({ base, ...changes });
-  const createBranch = branchName ?? 'detent/' + treeDigest.slice(0, 20);
-  return { payload: { base, ...changes, treeDigest, createBranch,
-    ...(cleanTitle && { title: cleanTitle }), ...(cleanSummary && { summary: cleanSummary }),
-    openRequestAgainst: policy.base, force: false, merge: false }, units: 1,
-    impact: '从 ' + policy.base + ' 的 ' + base.slice(0, 12) + ' 新建分支 ' + createBranch + ' 并提合并请求。' +
-      (Object.keys(changes.files).length || changes.binaryFiles
-        ? '写入 ' + [...Object.keys(changes.files), ...Object.keys(changes.binaryFiles ?? {})].sort().join('、') + '。' : '') +
-      (changes.deleteFiles ? '删除 ' + changes.deleteFiles.join('、') + '。' : '') + '不强推、不合入。' };
 }

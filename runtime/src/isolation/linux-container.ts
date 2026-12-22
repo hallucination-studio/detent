@@ -1,7 +1,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
-import { chmodSync, existsSync, lstatSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer, connect, type Server } from 'node:net';
 import { dirname, join, isAbsolute, normalize } from 'node:path';
 import { endpoints, labEnvironment, launcher, readOnlyInputs, type IsolationDriver, type IsolationSpec } from './types.js';
@@ -221,12 +221,12 @@ export class LinuxContainerIsolationDriver implements IsolationDriver {
   }
 }
 
-// No host directory is guest-writable. Export native history only at the session flush barrier.
+// No host directory is guest-writable. Export native history additively at the session flush barrier
+// so concurrent non-shared Labs for different topics never clobber sibling session files.
 async function syncHistory(bin: string, socket: string, container: string, history: string,
   beforePublish: () => Promise<void>) {
   const stage = mkdtempSync(join(dirname(history), '.history-'));
   const next = join(stage, 'next');
-  const old = join(stage, 'old');
   function validate(dir: string) {
     if (!lstatSync(dir).isDirectory()) throw Error('UNSAFE_HISTORY');
     chmodSync(dir, 0o700);
@@ -237,16 +237,30 @@ async function syncHistory(bin: string, socket: string, container: string, histo
       else throw Error('UNSAFE_HISTORY');
     }
   }
+  function merge(src: string, dest: string) {
+    if (!existsSync(dest)) mkdirSync(dest, { recursive: true, mode: 0o700 });
+    const destStat = lstatSync(dest);
+    if (destStat.isSymbolicLink() || !destStat.isDirectory()) throw Error('UNSAFE_HISTORY');
+    for (const item of readdirSync(src, { withFileTypes: true })) {
+      const from = join(src, item.name);
+      const to = join(dest, item.name);
+      if (item.isDirectory()) {
+        merge(from, to);
+      } else if (item.isFile()) {
+        const tmp = join(dest, '.merge-' + randomUUID());
+        copyFileSync(from, tmp);
+        chmodSync(tmp, 0o600);
+        renameSync(tmp, to);
+      }
+    }
+  }
   try {
     await promisify(execFile)(bin, ['--host', socket, 'cp', container + ':' + history, next],
       { env: { PATH: '/usr/bin:/bin' }, timeout: 60_000 });
     validate(next);
     await beforePublish();
-    renameSync(history, old);
-    try { renameSync(next, history); }
-    catch (error) { renameSync(old, history); throw error; }
+    merge(next, history);
   } finally {
-    // Keep the backup if even the restore rename failed.
-    if (existsSync(history)) rmSync(stage, { recursive: true, force: true });
+    rmSync(stage, { recursive: true, force: true });
   }
 }

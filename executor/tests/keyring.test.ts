@@ -70,7 +70,7 @@ it('mints a host-only credential for exactly one SSH consumer and one use', asyn
   const service = registry.get('jump')!;
   const handle = await mintEphemeralSshCredential(service, registry.get('api')!, { assetId: '42', protocol: 'other' }, store, 5000);
   expect(JSON.stringify(handle)).not.toContain('one-time-password');
-  expect(service.allSecrets).toContain('one-time-password');
+  expect(service.allSecrets).not.toContain('one-time-password');
   expect(() => store.consume(handle, { ...handle, targetId: 'elsewhere' })).toThrow('SECRET_BINDING_MISMATCH');
   expect(store.consume(handle, handle)).toEqual({ username: 'tmp-abc', password: 'one-time-password' });
   expect(() => store.consume(handle, handle)).toThrow('SECRET_BINDING_MISMATCH');

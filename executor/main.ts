@@ -13,9 +13,12 @@ import { ArtifactStore } from './artifact-store.ts';
 import { syncRepoMirror } from './connectors/git.ts';
 import { authorityFromVerifier } from './gateway/authority.ts';
 import { RatchetGateway } from './gateway/engine.ts';
+import { MysqlSealStore } from './relay/control-plane.ts';
 import { HubRevisionManager, loadHubSnapshot } from './hub/index.ts';
 import { loadKeyringFromEnv } from './keyring/index.ts';
-import { MysqlSealStore } from './relay/control-plane.ts';
+import { caseIdentity } from '../channels/colleague.ts';
+import { isCaseUnattendedBudgetAllowed } from '../channels/engine.ts';
+import { RelayStore } from './relay/store.ts';
 import { Seals } from './seal.ts';
 import { createGatewayServer } from './service.ts';
 
@@ -46,11 +49,18 @@ function gitlabVerifierClient(env: NodeJS.ProcessEnv) {
   return {
     projectId,
     botId: Number.isSafeInteger(botId) && botId > 0 ? botId : undefined,
-    client: new GitLabClient({ baseUrl, readToken, collabToken: '' }),
+    client: new GitLabClient({
+      baseUrl, readToken, collabToken: '',
+      internalNotesVerified: env.GITLAB_INTERNAL_NOTES_VERIFIED === 'true',
+    }),
   };
 }
 
-function resolveAuthority(env: NodeJS.ProcessEnv, gitlab?: ReturnType<typeof gitlabVerifierClient>): Authority {
+function resolveAuthority(
+  env: NodeJS.ProcessEnv,
+  gitlab: ReturnType<typeof gitlabVerifierClient>,
+  allowedProjectIds: (projectId: number) => boolean,
+): Authority {
   if (env.DETENT_AUTHORITY_MODE === 'cli') return localAuthority;
   if (env.DETENT_AUTHORITY_MODE === 'im') return imAuthority(env);
   if (!gitlab?.botId) throw Error('MISSING_GITLAB_AUTHORITY_CONFIG');
@@ -61,6 +71,7 @@ function resolveAuthority(env: NodeJS.ProcessEnv, gitlab?: ReturnType<typeof git
     permissionDomain: env.DETENT_PERMISSION_DOMAIN?.trim() || 'hub',
     signingKey: setting('GITLAB_REPLY_KEY'),
     minApproverAccessLevel: parseMinApproverAccessLevel(env.GITLAB_MIN_ACCESS_LEVEL),
+    allowedProjectIds,
   });
 }
 
@@ -72,11 +83,19 @@ async function main() {
   if (signingKey.length < 32 || ledgerKey.byteLength < 32) throw Error('INVALID_EXECUTOR_KEY');
   const rootOwners = loadRootOwners(env);
   const gitlab = gitlabVerifierClient(env);
-  const authority = resolveAuthority(env, gitlab);
+  const hubRepoPath = env.DETENT_GIT_REPO?.trim();
+  const hubRemoteUrl = env.DETENT_GIT_REMOTE?.trim();
+  const hubManager = new HubRevisionManager<true>(rootOwners);
+  const hubRepoIds = gitlab ? [gitlab.projectId] : undefined;
+  const allowedProjectIds = (projectId: number) => projectId === gitlab?.projectId ||
+    Object.values(hubManager.active?.hub.governance.projects ?? {}).some(p =>
+      p.repos.some(repo => String(repo) === String(projectId)));
+  const authority = resolveAuthority(env, gitlab, allowedProjectIds);
   const killSwitchAllowed: Record<string, readonly ('throttle_rate' | 'pause_consumer' | 'disable_non_critical_feature' | 'block_new_writes' | 'degrade_readonly')[]> = {};
   const clearinghouseClient = createRoleMysqlClient('clearinghouse');
   const killSwitchClient = createRoleMysqlClient('kill_switch');
   const controlClient = createRoleMysqlClient('control');
+  const relay = new RelayStore(controlClient);
   const ledger = new EffectClearinghouse(clearinghouseClient, ledgerKey, { ownsClient: true });
   const killSwitch = new ShrinkOnlyKillSwitch(killSwitchClient, killSwitchAllowed, { ownsClient: true });
   const artifactStore = env.DETENT_ARTIFACT_DIR?.trim() ? new ArtifactStore(env.DETENT_ARTIFACT_DIR.trim()) : undefined;
@@ -86,10 +105,6 @@ async function main() {
     artifactDomain: env.DETENT_PERMISSION_DOMAIN?.trim() || 'hub',
   });
   let keyring = loadKeyringFromEnv(env);
-  const hubRepoPath = env.DETENT_GIT_REPO?.trim();
-  const hubRemoteUrl = env.DETENT_GIT_REMOTE?.trim();
-  const hubManager = new HubRevisionManager<true>(rootOwners);
-  const hubRepoIds = gitlab ? [gitlab.projectId] : undefined;
 
   async function refreshHubRevision() {
     if (!hubRepoPath) {
@@ -145,6 +160,12 @@ async function main() {
     defaultRootOwners: rootOwners,
     hubRepoIds,
     currentHub: () => hubManager.active?.hub,
+    async onAutoApproveBudget(proposal) {
+      const sharedThread = env.DETENT_SHARED_THREAD_SESSIONS !== '0';
+      const matched = await relay.findCaseByIdentity(caseIdentity(proposal.owner, { sharedThread })) ??
+        await relay.findCaseByIdentity(caseIdentity(proposal.owner, { sharedThread: !sharedThread }));
+      return isCaseUnattendedBudgetAllowed(matched);
+    },
   });
 
   const server = await createGatewayServer(

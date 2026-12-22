@@ -113,11 +113,16 @@ export class RatchetGateway implements GatewayService {
       return { status: 200, data: result.rows, truncated: result.truncated };
     }
     if (s.kind === 'ssh' && r.carrier === 'ssh') {
+      const ephemeralSecrets: string[] = [];
       const handle = s.auth.kind === 'http-minted-ephemeral' ? await mintEphemeralSshCredential(s,
         this.service(s.auth.issuerServiceId, owner), { ...r.mintParams, ...(r.assetId && { assetId: r.assetId }),
-          ...(r.account && { account: r.account }), targetHost: r.targetHost ?? s.host }, this.secrets, 15000) : undefined;
+          ...(r.account && { account: r.account }), targetHost: r.targetHost ?? s.host }, this.secrets, 15000,
+        ephemeralSecrets) : undefined;
       const result = await executeSsh(s, r, this.secrets, handle, guards.beforeSend);
-      return { status: result.exitCode === 0 ? 200 : 422, exitCode: result.exitCode, data: result.output };
+      const data = ephemeralSecrets.length
+        ? scrub(result.output, [...ephemeralSecrets].sort((a, b) => b.length - a.length))
+        : result.output;
+      return { status: result.exitCode === 0 ? 200 : 422, exitCode: result.exitCode, data };
     }
     if (s.kind === 'cli' && r.carrier === 'cli') {
       const result = await executeCli(s, r, guards.beforeSend);
@@ -244,7 +249,7 @@ export class RatchetGateway implements GatewayService {
     const id = code();
     const clean = (value: string) => redactSecretsOnly(value, this.secretValues());
     const proposal: ActionProposal = {
-      id, owner, project: c.project, environment: c.environment, resourceScope: c.resourceScope,
+      id, owner, sessionId, project: c.project, environment: c.environment, resourceScope: c.resourceScope,
       effectId, requestDigest, policyDigest: this.policyDigest(hub, owner, ids), protectionEpoch,
       carrier: request.carrier, serviceId: service.id, frozenRequest: request,
       summary: clean(meta.summary ?? actionName(request)), rollbackHint: meta.rollbackHint && clean(meta.rollbackHint),
@@ -272,15 +277,29 @@ export class RatchetGateway implements GatewayService {
     const read = isRead(r);
     let sending = false;
     try {
-      const effectId = digest(['auto', owner, sessionId, s.id, meta.idempotencyKey ?? r]);
+      let autoKey: unknown = meta.idempotencyKey;
+      if (autoKey === undefined) {
+        if (r.carrier === 'git' && r.action === 'trigger_pipeline' && s.kind === 'git') {
+          const branch = await this.execute(owner, {
+            carrier: 'git', serviceId: s.id, action: 'api_get',
+            path: '/projects/' + encodeURIComponent(String(r.repo)) + '/repository/branches/' + encodeURIComponent(r.ref),
+          }).catch(() => undefined);
+          const headSha = (branch?.data as { commit?: { id?: string } } | undefined)?.commit?.id;
+          autoKey = headSha ? [r, headSha] : r;
+        } else {
+          autoKey = r;
+        }
+      }
+      const effectId = digest(['auto', owner, sessionId, s.id, autoKey]);
       const guards = read ? {} : { effectId, beforeSend: async () => {
+        this.ledger.assertAvailable();
         await this.protection({ ...c, serviceId: s.id });
         await this.seals.putAsync(effectId + '.attempt', { requestDigest: digest(r) });
         sending = true;
       } };
       const result = await this.execute(owner, r, guards);
       const taintLevel = read && success(result.status) ? await this.mark(sessionId, s.level) : s.level;
-      return { outcome: 'executed', tier: 'AUTO', status: result.status, data: scrub(result.data, this.secretValues()),
+      return { outcome: 'executed', tier: 'AUTO', read, status: result.status, data: scrub(result.data, this.secretValues()),
         truncated: result.truncated, observedAt: new Date().toISOString(), taintLevel };
     } catch { return denied(sending ? 'SEND_UNCERTAIN' : 'EXCHANGE_FAILED'); }
   }
@@ -325,8 +344,15 @@ export class RatchetGateway implements GatewayService {
 
   private async issue(p: ActionProposal, thread: ApprovalThread, vote: ApprovalVote) {
     const grant = grantFor(p, thread, vote);
+    try {
+      await this.ledger.issueGrant(grant);
+    } catch (error) {
+      const existing = await this.ledger.getGrant(grant.grantId).catch(() => undefined);
+      if (!existing || existing.changeDigest !== grant.changeDigest || existing.resourceScope !== grant.resourceScope) {
+        throw error;
+      }
+    }
     await this.seals.putAsync(p.id + '.vote', vote);
-    await this.ledger.issueGrant(grant);
     return grant.grantId;
   }
 
@@ -473,10 +499,15 @@ export class RatchetGateway implements GatewayService {
         const failed = error instanceof Error && ['UNSUPPORTED_GIT_ACTION', 'INVALID_CONTENT', 'INVALID_WEBHOOK'].includes(error.message);
         return this.record(p, failed ? 'failed' : 'stale', '发送前核对未通过，未发送请求。');
       }
-      // A timeout, asynchronous acceptance, or process failure may have changed the target.
-      if (result.status === 202 || result.status === 408 || result.status >= 500 ||
-          result.status >= 300 && result.status < 400 || result.exitCode) return this.unknown(p, result);
-      return this.settle(p, result, success(result.status));
+      // Only explicit terminal HTTP statuses establish definite application or definite non-effect.
+      // Ambiguous responses (202, 207, other 2xx, 3xx, 408, 409, 429, 5xx, non-zero exit) stay unknown for read-back.
+      const definiteApplied = result.exitCode === undefined
+        ? [200, 201, 204].includes(result.status)
+        : result.exitCode === 0;
+      const definiteNoEffect = result.exitCode === undefined &&
+        [400, 401, 403, 404, 405, 410, 412, 413, 415, 422].includes(result.status);
+      if (!definiteApplied && !definiteNoEffect) return this.unknown(p, result);
+      return this.settle(p, result, definiteApplied);
     });
   }
 

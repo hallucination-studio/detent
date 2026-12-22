@@ -173,7 +173,8 @@ function mintBody(value: unknown, params: Record<string, unknown>): unknown {
 }
 
 export async function mintEphemeralSshCredential(service: ResolvedService, issuerService: ResolvedService,
-  mintParams: Record<string, unknown>, secrets: EphemeralSecretStore, timeoutMs: number): Promise<EphemeralSecretHandle> {
+  mintParams: Record<string, unknown>, secrets: EphemeralSecretStore, timeoutMs: number,
+  ephemeralSecrets?: string[]): Promise<EphemeralSecretHandle> {
   if (service.kind !== 'ssh' || service.auth.kind !== 'http-minted-ephemeral' ||
       issuerService.kind !== 'http' || service.auth.issuerServiceId !== issuerService.id) throw Error('INVALID_ISSUER');
   const a = service.auth;
@@ -183,8 +184,9 @@ export async function mintEphemeralSshCredential(service: ResolvedService, issue
   if ((typeof user !== 'string' && typeof user !== 'number') || !String(user).trim() || typeof password !== 'string')
     throw Error('MISSING_CREDENTIAL');
   const username = (a.usernamePrefix ?? '') + user;
-  service.allSecrets.push(password, username);
-  return secrets.issue({ issuerBinding: issuerService.id, consumerBinding: service.id, operationId: 'ssh',
+  ephemeralSecrets?.push(password, username);
+  const handle = secrets.issue({ issuerBinding: issuerService.id, consumerBinding: service.id, operationId: 'ssh',
     targetId: String(mintParams.targetHost ?? service.host), purpose: 'ssh-auth', ttlSeconds: a.maxTtlSeconds },
   { username, password });
+  return handle;
 }

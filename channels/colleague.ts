@@ -1,5 +1,5 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -80,6 +80,7 @@ interface Room {
   epoch: number;
   revision?: string;
   sourceNoteId?: number;
+  readOnly?: boolean;
   yieldedOnWatch?: boolean;
   lab: Lab;
   check: Check;
@@ -168,7 +169,7 @@ export class Colleague {
   }
 
   async ask(p: Partition, input: string, verify: Check, onProposal?: (id: string, result: Extract<GatewayDispatchResult, { outcome: 'gated' }>) => void, sourceNoteId?: number,
-    options?: { signal?: AbortSignal; sharedThreadSessions?: boolean }) {
+    options?: { signal?: AbortSignal; sharedThreadSessions?: boolean; readOnly?: boolean }) {
     const signal = options?.signal;
     signal?.throwIfAborted();
     const sharedThread = sharesThread(p, options?.sharedThreadSessions ?? this.runtimeOpts.sharedThreadSessions);
@@ -239,6 +240,13 @@ export class Colleague {
               async sessionReadMark() { await checkActive(); return gateway.sessionReadMark(sessionId); },
               async dispatch(_owner, _session, request, meta) {
                 const active = await checkActive();
+                const isReadCall = request.carrier === 'http' && (request.method === 'GET' || request.method === 'HEAD') ||
+                  request.carrier === 'git' && request.action === 'api_get' ||
+                  request.carrier === 'sql' ||
+                  (request.carrier === 'ssh' || request.carrier === 'cli') && request.readOnly === true;
+                if (active.readOnly && !isReadCall) {
+                  return { outcome: 'denied', tier: 'DENY', reason: 'READ_ONLY_REVIEW' };
+                }
                 const result = await gateway.dispatch(p, sessionId, request, meta);
                 if (result.outcome === 'executed' && maxClassification(result.taintLevel, 'internal') !== 'internal') {
                   artifactProxy?.lockToInternalOrCache();
@@ -329,7 +337,7 @@ export class Colleague {
             let gatewaySocket = this.config.gatewaySocket;
             let gatewayToken = this.config.gatewayToken;
             if (scoped && !gatewaySocket) {
-              const socketDir = mkdtempSync(join(tmpdir(), 'detent-gw-'));
+              const socketDir = realpathSync(mkdtempSync(join(tmpdir(), 'detent-gw-')));
               const socketPath = join(socketDir, 'gw.sock');
               const socketServer = await startGatewaySocketServer({
                 socketPath,
@@ -397,6 +405,7 @@ export class Colleague {
         room.epoch = writerEpoch;
         room.check = async () => !leaseLost && !signal?.aborted && await verify();
         room.sourceNoteId = sourceNoteId;
+        room.readOnly = options?.readOnly === true;
         room.references.clear();
         try {
           signal?.throwIfAborted();

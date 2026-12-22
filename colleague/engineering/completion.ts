@@ -76,10 +76,12 @@ export class Review {
     for (const message of messages(output)) {
       this.receipt(message);
       if (!success) continue;
-      const { outcome, tier, status, observedAt, lastReadAt } = message;
+      const { outcome, tier, status, observedAt, lastReadAt, read } = message;
       if (outcome === 'executed' && (tier === 'AUTO' || tier === undefined) &&
-          (status === undefined || status === 0 || typeof status === 'number' && status >= 200 && status < 300))
-        this.lastFreshReadAt = latest(this.lastFreshReadAt, observedAt);
+          (status === undefined || status === 0 || typeof status === 'number' && status >= 200 && status < 300)) {
+        if (read === false) this.lastConfirmedMutationAt = latest(this.lastConfirmedMutationAt, observedAt);
+        else if (read === true) this.lastFreshReadAt = latest(this.lastFreshReadAt, observedAt);
+      }
       if (outcome === undefined && status === undefined)
         this.lastFreshReadAt = latest(this.lastFreshReadAt, lastReadAt);
     }

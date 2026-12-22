@@ -4,7 +4,7 @@ import { projectPublicActivity } from '../../runtime/src/runtime/bridge.ts';
 
 const at = (n: number) => new Date(n * 1000).toISOString();
 const receipt = (n: number) => ({ status: 'confirmed', executedAt: at(n) });
-const read = (n: number) => ({ outcome: 'executed', tier: 'AUTO', status: 200, observedAt: at(n) });
+const read = (n: number) => ({ outcome: 'executed', tier: 'AUTO', read: true, status: 200, observedAt: at(n) });
 function bash(review: Review, data: unknown, exitCode = 0) {
   review.record('bash', { command: 'detent status D-1234ABCD' }, { exitCode, stdout: { text: JSON.stringify(data) } }, '');
 }

@@ -57,7 +57,7 @@ export function createGatewayRpcHandler(gateway: GatewayService, token: string) 
     if (!equal(auth, req.headers.authorization ?? '')) return reply(403, { ok: false, code: 'FORBIDDEN' });
     try {
       const value = await invoke(gateway, await jsonBody(req, changeLimit));
-      reply(200, { ok: true, value });
+      reply(200, { ok: true, value: value ?? null });
     } catch (error) {
       reply(400, { ok: false, code: safeError(error instanceof Error ? error.message : undefined) });
     }
@@ -84,7 +84,7 @@ export function createGatewayClient(baseUrl: string, token: string): GatewayServ
     if (result.status === 403) throw Error('FORBIDDEN');
     const data = await result.json().catch(() => undefined);
     if (!result.ok || data?.ok !== true) throw Error(safeError(data?.code));
-    return data.value;
+    return data.value ?? undefined;
   }
   return {
     hubInfo: () => call('hubInfo', []),

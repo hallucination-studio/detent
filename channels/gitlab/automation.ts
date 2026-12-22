@@ -96,14 +96,35 @@ export async function checkLiveWatch(w: CaseWatch, opts: Partial<Reader> & { gat
         w.terminalStatuses && !w.terminalStatuses.includes(String(value))) return pending;
     return { terminal: true, summary: 'HTTP 复查条件已满足。', data: value };
   }
-  if (!opts.baseUrl || !opts.readToken || w.serviceId && w.serviceId !== opts.serviceId) return pending;
-  const reader = { ...opts, baseUrl: opts.baseUrl, readToken: opts.readToken };
   const repo = String(w.repo ?? w.projectId ?? '');
   if (!/^[\w.-]+(?:\/[\w.-]+)*$/.test(repo) || repo.split('/').some(s => s === '.' || s === '..')) return pending;
   const project = encodeURIComponent(repo);
+  const direct = opts.baseUrl && opts.readToken && (!w.serviceId || w.serviceId === opts.serviceId);
+  const getJson = async (path: string, query?: Record<string, string>) => {
+    if (direct) {
+      const qs = query && Object.keys(query).length ? '?' + new URLSearchParams(query).toString() : '';
+      return JSON.parse(await read({ ...opts, baseUrl: opts.baseUrl!, readToken: opts.readToken! }, path + qs));
+    }
+    const owner = partitionSchema.safeParse(w.metadata?.owner);
+    const session = w.metadata?.sessionId;
+    if (!owner.success || typeof session !== 'string' || !opts.gateway) return undefined;
+    const services = await opts.gateway.listServices(owner.data);
+    const gitService = w.serviceId
+      ? services.find(s => s.kind === 'git' && s.id === w.serviceId)
+      : services.find(s => s.kind === 'git');
+    if (!gitService) return undefined;
+    const res = await opts.gateway.dispatch(owner.data, session, {
+      carrier: 'git', serviceId: gitService.id, action: 'api_get',
+      path: '/projects/' + path, ...(query && Object.keys(query).length ? { query } : {}),
+    });
+    if (res.outcome !== 'executed' || res.status < 200 || res.status >= 300 || res.truncated) return undefined;
+    return res.data;
+  };
   if (w.kind === 'gitlab_mr') {
     const iid = positive.parse(Number(w.targetId));
-    const mr = row.parse(JSON.parse(await read(reader, project + '/merge_requests/' + iid)));
+    const raw = await getJson(project + '/merge_requests/' + iid);
+    if (raw === undefined) return pending;
+    const mr = row.parse(raw);
     if (mr.iid !== iid || w.targetSha && w.targetSha !== mr.sha ||
         !(w.terminalStatuses ?? ['merged', 'closed']).includes(String(mr.state))) return pending;
     return { terminal: true, summary: 'GitLab MR 状态为 ' + mr.state, data: { iid, state: mr.state, sha: mr.sha } };
@@ -113,8 +134,10 @@ export async function checkLiveWatch(w: CaseWatch, opts: Partial<Reader> & { gat
   const path = project + '/pipelines';
   const query = new URLSearchParams(bySha ? { sha: w.targetId } : { ref: w.targetId });
   if (w.targetSha) query.set('sha', w.targetSha);
-  const item = numeric ? row.parse(JSON.parse(await read(reader, path + '/' + positive.parse(Number(w.targetId)))))
-    : z.array(row).parse(JSON.parse(await read(reader, path + '?' + query)))[0];
+  const listRaw = await getJson(path + (numeric ? '/' + positive.parse(Number(w.targetId)) : ''),
+    numeric ? undefined : Object.fromEntries(query.entries()));
+  if (listRaw === undefined) return pending;
+  const item = numeric ? row.parse(listRaw) : z.array(row).parse(listRaw)[0];
   if (!item || !COMMIT_SHA_RE.test(String(item.sha)) || item.sha === w.metadata?.priorSha ||
       w.targetSha && item.sha !== w.targetSha || (numeric ? item.id !== Number(w.targetId)
         : bySha ? item.sha !== w.targetId : item.ref !== w.targetId) ||

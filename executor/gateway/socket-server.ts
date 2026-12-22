@@ -22,7 +22,6 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
   if (signingKey.length < 32) throw Error('INVALID_SIGNING_KEY');
   const key = (token: string) => createHmac('sha256', signingKey).update(token).digest('hex');
   const sessions = new Map<string, { owner: Partition; sessionId: string }>();
-  const issued = new Map<string, string>();
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const reply = (status: number, value: unknown) => {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(value ?? null));
@@ -51,13 +50,14 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
       const { request, meta } = input.data;
       if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
       const result = await gateway.dispatch(owner, sessionId, request, meta);
-      if (result.outcome === 'gated') issued.set(result.proposal.id, digest(session));
       return reply(200, result);
     }
     const id = /^\/v1\/receipt\/(D-[0-9A-F]{8})$/.exec(req.url ?? '')?.[1];
-    if (id && req.method === 'GET' && issued.get(id) === digest(session)) {
+    if (id && req.method === 'GET') {
       const proposal = await gateway.proposal(id);
-      if (digest(owner) === digest(proposal.owner) && visible(proposal.level, owner.audience))
+      if (digest(owner) === digest(proposal.owner) &&
+          (!proposal.sessionId || proposal.sessionId === sessionId) &&
+          visible(proposal.level, owner.audience))
         return reply(200, await gateway.receipt(id));
     }
     return reply(404, { error: 'NOT_FOUND' });
@@ -73,7 +73,6 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
     revokeSessionToken(token: string) { sessions.delete(key(token)); },
     clear() {
       sessions.clear();
-      issued.clear();
     },
   };
 }

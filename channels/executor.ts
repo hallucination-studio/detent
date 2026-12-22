@@ -10,11 +10,12 @@ export function createRemoteGatewayClient(baseUrl: string, token: string, send =
   if (token.trim().length < 32 || /[\r\n]/.test(token)) throw Error('INVALID_GATEWAY_TOKEN');
   const url = root.href.replace(/\/$/, '') + '/rpc';
   async function call<T>(method: keyof GatewayService, args: unknown[]): Promise<T> {
+    if (args.length && args.at(-1) === undefined) while (args.length && args.at(-1) === undefined) args.pop();
     const res = await send(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(120_000),
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
       body: JSON.stringify({ method, args }) }).catch(() => { throw Error('GATEWAY_UNAVAILABLE'); });
     const data = await res.json().catch(() => undefined);
-    if (!res.ok || data?.ok !== true || !Object.hasOwn(data, 'value')) {
+    if (!res.ok || data?.ok !== true) {
       if (res.status === 403) throw Error('FORBIDDEN');
       if (['WRONG_THREAD', 'INELIGIBLE', 'UNVERIFIED_DECISION', 'ALREADY_REJECTED', 'STALE_PROPOSAL'].includes(data?.code))
         throw Error(data.code);

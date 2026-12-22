@@ -377,6 +377,7 @@ export type GatewayCallMeta = z.infer<typeof gatewayCallMetaSchema>;
 export interface ActionProposal {
   readonly id: string;
   readonly owner: Partition;
+  readonly sessionId?: string;
   readonly project: string;
   readonly environment?: string;
   readonly resourceScope: string;
@@ -431,6 +432,7 @@ export type GatewayDispatchResult =
       readonly truncated?: boolean;
       readonly observedAt: string;
       readonly taintLevel: Classification;
+      readonly read?: boolean;
     }
   | {
       readonly outcome: 'gated';

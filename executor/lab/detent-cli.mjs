@@ -70,6 +70,7 @@ function parse([carrier, ...args]) {
     option('precheck', 'precheck', json, meta);
     option('reconcile', 'reconcile', json, meta);
     option('rollback', 'rollbackHint', String, meta);
+    option('idempotency-key', 'idempotencyKey', String, meta);
     if (carrier !== 'cli') option('env', 'environment', String, meta);
   }
   if (['http', 'ssh', 'cli'].includes(carrier)) flags.set('--read-only', () => { request.readOnly = true; });

@@ -63,6 +63,10 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
           !thread || thread.id !== digest(p) || thread.root !== owner.uid) throw Error('UNVERIFIED');
       let receipt = await gateway.receipt(id);
       if (!approve || await gateway.voted(id)) {
+        if (receipt && receipt.status !== 'waiting' && receipt.status !== 'unknown' && receipt.status !== 'partial') {
+          await engine.settleProposalAndContinue(c, receipt);
+          return assemble(renderReceiptCard(c, receipt, trusted.cardKey), trusted.secrets);
+        }
         if (!receipt && !await gateway.voted(id)) throw Error('NO_DECISION');
         receipt = await gateway.reconcile(c.effectId);
       } else if (!receipt || receipt.status === 'waiting') {

@@ -111,7 +111,7 @@ function ledgerFixture() {
   const events: string[] = [];
   let epoch = 0;
   const ledger: GatewayOptions['ledger'] = {
-    assertAvailable() { expect(grants.size).toBeGreaterThan(0); },
+    assertAvailable() {},
     async issueGrant(g) { grants.set(g.grantId, g); },
     async getGrant(id) { return { ...grants.get(id)!, revoked: false }; },
     async getAttempt(id) { return attempts.get(id); },
@@ -553,4 +553,17 @@ it('uses the configured issuer, consumes a temporary SSH identity, and redacts b
   } });
   const result = await gateway.dispatch(owner, 's', ssh('uptime', { assetId: 'asset-3' }));
   expect(result).toMatchObject({ outcome: 'executed', data: '[redacted]/[redacted]' });
+});
+
+it('stops AUTO writes when the clearinghouse is unavailable without blocking AUTO reads', async ctx => {
+  const send = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
+    if (init?.method === 'POST') return Response.json({ id: 99 });
+    return Response.json({ commit: { id: sha } });
+  });
+  const { gateway, ledger } = setup(ctx, { fetch: send });
+  ledger.assertAvailable = () => { throw Error('LEDGER_UNAVAILABLE'); };
+  expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ outcome: 'executed', status: 200 });
+  const trigger: GatewayActionRequest = { carrier: 'git', serviceId: 'git', action: 'trigger_pipeline', repo: 7, ref: 'detent/task' };
+  expect(await gateway.dispatch(owner, 's', trigger)).toMatchObject({ tier: 'DENY', outcome: 'denied', reason: 'EXCHANGE_FAILED' });
+  expect(send.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
 });

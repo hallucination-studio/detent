@@ -9,6 +9,38 @@ function field(value: string, signingKey: string) {
   return '`' + clean.replace(/[`\r\n<>]/g, ' ').trim() + '`';
 }
 
+function redactPreview(value: unknown, signingKey: string, depth = 0): unknown {
+  if (depth > 4) return '[truncated]';
+  if (typeof value === 'string') {
+    const clean = redactOutbound(value, [signingKey])
+      .replace(/\bBasic\s+[^\s,]+/gi, '[redacted]')
+      .replace(/(--[\w-]*(?:token|password|secret|key))\s+(?:"[^"]*"|'[^']*'|\S+)/gi, '$1 [redacted]');
+    return clean.length > 256 ? clean.slice(0, 256) + '…' : clean;
+  }
+  if (Array.isArray(value)) return value.slice(0, 16).map(v => redactPreview(v, signingKey, depth + 1));
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(value).slice(0, 24)) {
+    out[k] = /^(?:authorization|proxy-authorization|cookie|private-token|password|secret|token|(?:x-)?api[-_]?key|private[-_]?key)$/i.test(k)
+      ? '[redacted]' : redactPreview(v, signingKey, depth + 1);
+  }
+  return out;
+}
+
+function httpDetails(r: Extract<GatewayActionRequest, { carrier: 'http' }>, signingKey: string): OutboundPart[] {
+  const material: Record<string, unknown> = {};
+  if (r.query && Object.keys(r.query).length) material.query = redactPreview(r.query, signingKey);
+  if (r.headers && Object.keys(r.headers).length) material.headers = redactPreview(r.headers, signingKey);
+  if (r.body !== undefined) material.body = redactPreview(r.body, signingKey);
+  if (r.multipart?.length) material.multipart = r.multipart.map(part => ({
+    name: part.name, filename: part.filename, contentType: part.contentType,
+    ...(part.value !== undefined && { value: redactPreview(part.value, signingKey) }),
+    ...(part.base64 !== undefined && { base64Bytes: Math.floor(part.base64.length * 3 / 4) }),
+  }));
+  if (!Object.keys(material).length) return [];
+  const text = JSON.stringify(material, null, 2).slice(0, 4096);
+  return outbound.details('冻结请求参数（敏感值已脱敏）', [outbound.prose('~~~json\n' + text + '\n~~~')]);
+}
 function target(r: GatewayActionRequest) {
   switch (r.carrier) {
     case 'http': {
@@ -52,7 +84,8 @@ export function renderApprovalCard(p: ActionProposal, registered: boolean, signi
     '**还有哪些没验证**\n\n' + safe(p.unknowns) + (p.rollbackHint ? ' 申请方建议的退路为 ' + safe(p.rollbackHint) + '。' : ' 尚未提供退路。'),
     instructions,
   ];
-  return [outbound.prose(body.join('\n\n')), ...outbound.evidence(canonical(p), signingKey)];
+  const extra = p.frozenRequest.carrier === 'http' ? httpDetails(p.frozenRequest, signingKey) : [];
+  return [outbound.prose(body.join('\n\n')), ...extra, ...outbound.evidence(canonical(p), signingKey)];
 }
 
 export function renderReceiptCard(p: ActionProposal, receipt: ExecutionReceipt, signingKey: string): OutboundPart[] {

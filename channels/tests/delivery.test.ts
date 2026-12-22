@@ -82,7 +82,7 @@ it('publishes a signed preview, binds its real discussion and commits once befor
   expect(verifyReply(f.root.body, f.settings.signingKey)).toMatchObject({ phase: 'sealed', status: 'done' });
   await f.delivery.reply(f.p.id, 'approve', f.room, n.id, f.check);
   await f.delivery.reply(f.p.id, 'inspect', f.room, f.note('查证 ' + f.p.id).id, f.check);
-  expect(f.reconcile).toHaveBeenCalledExactlyOnceWith(f.p.effectId);
+  expect(f.reconcile).not.toHaveBeenCalled();
   expect(f.commit).toHaveBeenCalledExactlyOnceWith(f.p.id, 'single-use');
 });
 

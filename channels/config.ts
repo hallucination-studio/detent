@@ -1,4 +1,3 @@
-import { execFileSync } from 'node:child_process';
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { parse } from 'yaml';
@@ -275,21 +274,18 @@ export async function openChannelHub(gateway?: Pick<GatewayService, 'hubInfo'>, 
     if (!info) { snapshot = undefined; return; }
     if (snapshot?.revision === info.revision) return;
     if (!COMMIT_SHA_RE.test(info.revision)) throw Error('INVALID_HUB_REVISION');
-    let governance = empty;
     if (repo && info.revision !== EMPTY_REPO_REVISION) {
-      const git = (...args: string[]) => execFileSync('git', ['--no-replace-objects', '-C', repo, ...args],
-        { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'pipe'] });
       if (env.DETENT_GIT_REMOTE) {
         const { syncRepoRefs } = await import('../executor/connectors/git.ts');
         syncRepoRefs(repo, { remoteUrl: env.DETENT_GIT_REMOTE, readToken: env.GITLAB_READ_TOKEN });
       }
-      if (git('ls-tree', '--name-only', info.revision, '--', 'governance.yaml').trim())
-        governance = hubGovernanceSchema.parse(parse(git('show', info.revision + ':governance.yaml'), { maxAliasCount: 0 }));
+      const { loadHubSnapshot } = await import('../executor/hub/index.ts');
+      const loaded = loadHubSnapshot(repo, info.revision, info.rootOwners);
+      snapshot = { ...loaded, isBootstrap: info.isBootstrap, rootOwners: info.rootOwners };
+      return;
     }
     snapshot = { revision: info.revision, isBootstrap: info.isBootstrap, rootOwners: info.rootOwners,
-      governance, repoPath: repo, fileCount: repo && info.revision !== EMPTY_REPO_REVISION
-        ? execFileSync('git', ['--no-replace-objects', '-C', repo, 'ls-tree', '-rz', '--name-only', info.revision],
-          { encoding: 'utf8' }).split('\0').length - 1 : 0 };
+      governance: empty, repoPath: repo, fileCount: 0 };
   }
   await refresh();
   let active: Promise<void> | undefined;

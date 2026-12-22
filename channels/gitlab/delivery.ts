@@ -421,8 +421,12 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
     let receipt: ExecutionReceipt;
     if (action === 'inspect') {
       await verifyDecision(s, lookupReply)(c, thread, raw);
-      if (!previous && !await gateway.voted(id)) throw Error('NO_DECISION');
-      receipt = await gateway.reconcile(c.effectId);
+      if (previous && previous.status !== 'waiting' && previous.status !== 'unknown' && previous.status !== 'partial') {
+        receipt = previous;
+      } else {
+        if (!previous && !await gateway.voted(id)) throw Error('NO_DECISION');
+        receipt = await gateway.reconcile(c.effectId);
+      }
     } else if (previous && previous.status !== 'waiting') {
       const approver = await gitlabAuthority(s)(c, thread, raw, 'redelivery');
       if (!c.eligibleApprovers.includes(approver)) throw Error('INELIGIBLE');

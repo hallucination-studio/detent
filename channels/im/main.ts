@@ -190,6 +190,7 @@ export async function startIm() {
     const receipt = await backend.withLock(id + '.im-decision', async lease => {
       const prior = await gateway.receipt(id);
       if (decision === 'inspect') {
+        if (prior && prior.status !== 'waiting' && prior.status !== 'unknown' && prior.status !== 'partial') return prior;
         if (!prior && !await gateway.voted(id)) throw Error('NO_DECISION');
         return gateway.reconcile(proposal.effectId);
       }

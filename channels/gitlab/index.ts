@@ -553,7 +553,7 @@ export function webhook(options: Options) {
         const onProposal = opts?.kind === 'change_request' ? undefined :
           (id: string, result: { receipt?: ExecutionReceipt }) => proposals.set(id, result.receipt);
         output = await brain.ask(room, effectiveInput, verify, onProposal, sourceNoteId,
-          { signal, sharedThreadSessions: options.sharedThreadSessions });
+          { signal, sharedThreadSessions: options.sharedThreadSessions, readOnly: opts?.kind === 'change_request' });
       } catch (err) {
         const code = err instanceof Error ? err.message : String(err);
         proposals.clear();

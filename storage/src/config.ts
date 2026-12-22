@@ -68,6 +68,7 @@ export function resolveMysqlConfig(role: StorageRole, env: NodeJS.ProcessEnv = p
   const ca = get('SSL_CA');
   const reject = get('SSL_REJECT_UNAUTHORIZED');
   if (reject !== undefined && reject !== 'true' && reject !== 'false') throw Error('INVALID_STORAGE_CONFIG');
+  if (profile === 'production' && reject === 'false') throw Error('INVALID_STORAGE_CONFIG');
   const rejectUnauthorized = reject === undefined ? profile === 'production' || !!ca : reject === 'true';
   if (profile === 'production' && rejectUnauthorized && !ca) throw Error('MISSING_STORAGE_CONFIG');
 

@@ -40,21 +40,24 @@ describe('configuration', () => {
     }
   });
 
-  it('requires role credentials and verified TLS by default in production', () => {
+  it('requires role credentials and verified TLS in production', () => {
     const overrides = { ...production, DETENT_CONTROL_MYSQL_SSL_REJECT_UNAUTHORIZED: 'false' };
     for (const field of ['HOST', 'USER', 'PASSWORD', 'DATABASE']) {
       expect(() => resolveMysqlConfig('control', { ...overrides, ['DETENT_CONTROL_MYSQL_' + field]: undefined }))
         .toThrow(/^MISSING_STORAGE_CONFIG$/);
     }
     expect(() => resolveMysqlConfig('control', production)).toThrow(/^MISSING_STORAGE_CONFIG$/);
-    expect(resolveMysqlConfig('control', overrides)).toMatchObject({ host: 'prod.example', port: 3306,
-      user: 'control', database: 'control_db', ssl: { rejectUnauthorized: false } });
+    expect(() => resolveMysqlConfig('control', overrides)).toThrow(/^INVALID_STORAGE_CONFIG$/);
     const dir = mkdtempSync(join(tmpdir(), 'storage-ca-'));
     try {
       const path = join(dir, 'ca.pem');
       writeFileSync(path, 'test PEM');
+      expect(() => resolveMysqlConfig('control', { ...overrides, DETENT_CONTROL_MYSQL_SSL_CA: path }))
+        .toThrow(/^INVALID_STORAGE_CONFIG$/);
+      const verified = resolveMysqlConfig('control', { ...production, DETENT_CONTROL_MYSQL_SSL_CA: path });
+      expect(verified).toMatchObject({ host: 'prod.example', port: 3306, user: 'control', database: 'control_db' });
       for (const config of [resolveMysqlConfig('control', { ...shared, MYSQL_SSL_CA: path }),
-        resolveMysqlConfig('control', { ...production, DETENT_CONTROL_MYSQL_SSL_CA: path })])
+        verified])
         expect(config.ssl).toEqual({ ca: 'test PEM', rejectUnauthorized: true, minVersion: 'TLSv1.2' });
       symlinkSync(path, path + '.link');
       for (const invalid of [dir, path + '.link', join(dir, 'private')])
@@ -181,13 +184,13 @@ describe('migration files', () => {
 });
 
 describe('transaction fault handling', () => {
-  function fixture() {
+  function fixture(env: NodeJS.ProcessEnv = shared) {
     const physical = {};
     const conn = { query: vi.fn().mockResolvedValue([[]]), execute: vi.fn(), release: vi.fn(), destroy: vi.fn(),
       commit: vi.fn(), rollback: vi.fn(), connection: physical };
     const pool = { getConnection: vi.fn(async () => ({ ...conn })), end: vi.fn().mockResolvedValue(undefined) };
     vi.mocked(mysql.createPool).mockReturnValueOnce(pool as unknown as mysql.Pool);
-    return { pool, conn, client: createRoleMysqlClient('control', shared) };
+    return { pool, conn, client: createRoleMysqlClient('control', env) };
   }
 
   it('holds one session through advisory work and unlocks before returning it', async () => {
@@ -209,6 +212,24 @@ describe('transaction fault handling', () => {
     expect(conn.execute.mock.invocationCallOrder[1]).toBeLessThan(conn.release.mock.invocationCallOrder[0]);
     expect(conn.release).toHaveBeenCalledOnce();
     expect(conn.destroy).not.toHaveBeenCalled();
+    await client.close();
+  });
+
+  it('runs migrations with one checkout and invalidates the lock executor after use', async () => {
+    const { pool, conn, client } = fixture({ ...shared, MYSQL_CONNECTION_LIMIT: '1' });
+    const result = { affectedRows: 1, changedRows: 0, insertId: 0 };
+    conn.query.mockResolvedValue([result]);
+    conn.execute.mockResolvedValueOnce([[{ locked: 1 }]]).mockResolvedValueOnce([[]])
+      .mockResolvedValueOnce([result]).mockResolvedValueOnce([[{ released: 1 }]]);
+    const ddl = 'CREATE TABLE sample (id INT PRIMARY KEY)';
+    await expect(applyMigrations(client, 'storage', [{ id: '001_sample', statements: [ddl] }]))
+      .resolves.toEqual(['001_sample']);
+    expect(pool.getConnection).toHaveBeenCalledOnce();
+    expect(conn.query).toHaveBeenCalledWith(ddl);
+    expect(conn.release).toHaveBeenCalledOnce();
+    conn.execute.mockResolvedValueOnce([[{ locked: 1 }]]).mockResolvedValueOnce([[{ released: 1 }]]);
+    const expired = await client.withAdvisoryLock('shared', async tx => tx);
+    await expect(expired.query('SELECT 1')).rejects.toMatchObject({ kind: 'UNAVAILABLE' });
     await client.close();
   });
 

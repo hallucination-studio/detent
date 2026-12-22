@@ -1,6 +1,7 @@
 import { createHash, createHmac, createPrivateKey, createSign, randomUUID } from 'node:crypto';
-import { isPermittedServiceOrigin, responseBytes } from '../connectors/types.ts';
-import type { AuthRecipe } from './envelope.ts';
+import { responseBytes } from '../connectors/types.ts';
+import { digest } from '../seal.ts';
+import { isPermittedConnectionOrigin, type AuthRecipe } from './envelope.ts';
 
 function encodeRfc3986(value: string): string {
   return encodeURIComponent(value).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
@@ -22,25 +23,43 @@ export function clearOAuth2TokenCache() {
   oauthTokenCache.clear();
 }
 
-interface TokenOptions { fetch?: typeof fetch; now?: () => number; timeoutMs?: number; ca?: string }
+interface TokenOptions {
+  fetch?: typeof fetch; now?: () => number; timeoutMs?: number; forceRefresh?: boolean;
+  ca?: string; cert?: string; key?: string;
+  allowInsecureHttp?: boolean; allowedInsecureHosts?: readonly string[];
+}
+type OAuthRecipe = Extract<AuthRecipe, { tokenUrl: string }>;
+
+function tokenCacheKey(recipe: OAuthRecipe, values: Record<string, string>, { ca, cert, key }: TokenOptions) {
+  return digest([recipe, values, ca, cert, key]);
+}
+
+export function invalidateOAuth2TokenFor(recipe: OAuthRecipe, values: Record<string, string>,
+  options: TokenOptions, rejectedToken: string) {
+  const key = tokenCacheKey(recipe, values, options);
+  if (oauthTokenCache.get(key)?.accessToken === rejectedToken) oauthTokenCache.delete(key);
+}
 
 export async function exchangeOAuth2ClientCredentials(
   recipe: Extract<AuthRecipe, { kind: 'oauth2-client-credentials' }>,
   resolvedValues: Record<string, string>,
   options: TokenOptions = {},
 ): Promise<string> {
-  if (!isPermittedServiceOrigin(recipe.tokenUrl)) throw Error('INVALID_TOKEN_URL');
   const clientId = resolvedValues.clientId;
   const clientSecret = resolvedValues.clientSecret;
   if (!clientId || /[\r\n\0]/.test(clientId) || !clientSecret || /[\r\n\0]/.test(clientSecret)) {
     throw Error('INVALID_IDENTITY');
   }
-  return exchangeToken(recipe.tokenUrl, [recipe.kind, clientId, clientSecret, recipe.scope], options, () => ({
+  const basic = recipe.authMethod === 'basic';
+  if (Object.keys(recipe.extraParams ?? {}).some(k => ['grant_type', 'client_id', 'client_secret'].includes(k)))
+    throw Error('INVALID_TOKEN_PARAMS');
+  return exchangeToken(recipe, resolvedValues, options, () => ({
+    ...recipe.extraParams,
     grant_type: 'client_credentials',
-    client_id: clientId,
-    client_secret: clientSecret,
+    ...(!basic && { client_id: clientId, client_secret: clientSecret }),
     ...(recipe.scope ? { scope: recipe.scope } : {}),
-  }));
+    ...(recipe.audience ? { audience: recipe.audience } : {}),
+  }), basic ? 'Basic ' + Buffer.from(clientId + ':' + clientSecret).toString('base64') : undefined);
 }
 
 export async function exchangeOAuth2PrivateKeyJwt(
@@ -50,9 +69,8 @@ export async function exchangeOAuth2PrivateKeyJwt(
 ): Promise<string> {
   const { issuer, privateKey, keyId, subject = issuer } = resolvedValues;
   const { tokenUrl, audience = tokenUrl, algorithm = 'RS256', scope } = recipe;
-  if (!isPermittedServiceOrigin(tokenUrl)) throw Error('INVALID_TOKEN_URL');
   if (!issuer || !subject || !privateKey) throw Error('INVALID_IDENTITY');
-  return exchangeToken(tokenUrl, [recipe.kind, issuer, subject, privateKey, keyId, audience, algorithm, scope], options, now => {
+  return exchangeToken(recipe, resolvedValues, options, now => {
     const encode = (object: object) => Buffer.from(JSON.stringify(object)).toString('base64url');
     const iat = Math.floor(now / 1000);
     const header = encode({ alg: algorithm, typ: 'JWT', ...(keyId && { kid: keyId }) });
@@ -72,12 +90,14 @@ export async function exchangeOAuth2PrivateKeyJwt(
   });
 }
 
-async function exchangeToken(tokenUrl: string, identity: unknown[], options: TokenOptions,
-  createForm: (now: number) => Record<string, string>) {
+async function exchangeToken(recipe: OAuthRecipe, values: Record<string, string>, options: TokenOptions,
+  createForm: (now: number) => Record<string, string>, authorization?: string) {
+  const { tokenUrl } = recipe;
+  if (!isPermittedConnectionOrigin(tokenUrl, options)) throw Error('INVALID_TOKEN_URL');
   const now = options.now ?? Date.now;
-  const cacheKey = createHash('sha256').update(JSON.stringify([tokenUrl, options.ca, ...identity])).digest('hex');
+  const cacheKey = tokenCacheKey(recipe, values, options);
   const cached = oauthTokenCache.get(cacheKey);
-  if (cached && cached.expiresAtMs > now()) return cached.accessToken;
+  if (!options.forceRefresh && cached && cached.expiresAtMs > now()) return cached.accessToken;
   const form = new URLSearchParams(createForm(now()));
   const doFetch = options.fetch ?? fetch;
   let response: Response;
@@ -85,7 +105,8 @@ async function exchangeToken(tokenUrl: string, identity: unknown[], options: Tok
     response = await doFetch(tokenUrl, {
       method: 'POST',
       redirect: 'error',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json',
+        ...(authorization && { Authorization: authorization }) },
       body: form.toString(),
       signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
     });
@@ -111,7 +132,9 @@ async function exchangeToken(tokenUrl: string, identity: unknown[], options: Tok
     ? Math.min(86_400, parsed.expires_in) : 300;
   const ttlMs = rawExpires * 1000;
   const skewMs = rawExpires > 60 ? 30_000 : Math.floor(ttlMs * 0.2);
+  oauthTokenCache.delete(cacheKey);
   oauthTokenCache.set(cacheKey, { accessToken, expiresAtMs: now() + Math.max(0, ttlMs - skewMs) });
+  if (oauthTokenCache.size > 256) oauthTokenCache.delete(oauthTokenCache.keys().next().value!);
   return accessToken;
 }
 
@@ -134,10 +157,7 @@ export function applyAuthRecipe(recipe: AuthRecipe, resolvedValues: Record<strin
     case 'oauth2-client-credentials': {
       return { Authorization: 'Bearer ' + value('accessToken') };
     }
-    case 'mtls':
-    case 'static-ssh':
-      // Transport-layer credentials are bound directly on TLS/SSH sockets, never injected as HTTP headers.
-      return {};
+    case 'mtls': return {};
     case 'sigv4': {
       const accessKeyId = value('accessKeyId');
       const secretAccessKey = value('secretAccessKey');

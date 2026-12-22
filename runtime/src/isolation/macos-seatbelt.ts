@@ -1,6 +1,7 @@
 import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { validateArtifactProxySocket } from './linux-container.js';
 import { endpoints, launcher, readOnlyInputs, type IsolationDriver, type IsolationSpec } from './types.js';
 
 // Resolve the CLI and its local shell from the installed SDK's own dependency tree.
@@ -10,7 +11,7 @@ const paths = (items: string[]) => items.map(p => '(subpath ' + JSON.stringify(p
 
 export class MacosSeatbeltIsolationDriver implements IsolationDriver {
   readonly platform = 'darwin';
-  prepareLaunch(spec: IsolationSpec) {
+  prepareLaunch(spec: IsolationSpec & { zone2?: boolean }) {
     if (process.platform !== this.platform) throw Error('MACOS_SANDBOX_REQUIRED');
     const manifest = fromSdk.resolve('@deepseek-ai/dsh/package.json');
     const cli = fromSdk(manifest);
@@ -21,6 +22,7 @@ export class MacosSeatbeltIsolationDriver implements IsolationDriver {
     if (writable.includes('/')) throw Error('UNSAFE_MOUNT');
     writable.push('/dev/null');
     const inputs = readOnlyInputs(spec).map(p => realpathSync(p));
+    const artifact = spec.artifactProxySocket ? validateArtifactProxySocket(spec.artifactProxySocket) : undefined;
     const shell = createRequire(manifest).resolve('@deepseek-ai/dsh-bash-local');
     return launcher('macos-seatbelt', shell, (_patch, dir) => {
       const readable = [...writable, '/dev', '/bin', '/usr', '/System', '/Library', '/opt/homebrew',
@@ -45,9 +47,12 @@ export class MacosSeatbeltIsolationDriver implements IsolationDriver {
         '(deny file-write* ' + paths([...inputs, join(spec.workspace, 'AGENTS.md')]) + ')',
         '(deny process-info* (target others))', '(deny signal (target others))',
         '(deny network*)',
+        ...artifact ? ['(allow network-outbound (remote unix-socket (path-literal ' + JSON.stringify(artifact) + ')))'] : [],
         ...endpoints(spec).map(({ port }) => '(allow network-outbound (remote ip "localhost:' + port + '"))'),
       ].join('\n');
-      return ['/usr/bin/sandbox-exec', '-p', policy, '--', process.execPath, bin];
+      return ['/usr/bin/sandbox-exec', '-p', policy, '--',
+        ...artifact ? ['/usr/bin/env', 'DETENT_ARTIFACT_PROXY_SOCKET=' + artifact] : [],
+        process.execPath, ...spec.zone2 ? [] : [bin]];
     });
   }
 }

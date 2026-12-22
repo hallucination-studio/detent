@@ -7,6 +7,7 @@ import type { CaseWatch, RelayStore } from '../../executor/relay/store.ts';
 import type { DeliveryOutbox } from '../../executor/relay/control-plane.ts';
 import { digest } from '../../executor/seal.ts';
 import type { GitLabClient } from '../../gitlab/src/index.ts';
+import type { UnattendedWakeLimiter } from '../engine.ts';
 import type { PipelineEvent, PushEvent } from './events.ts';
 
 /**
@@ -67,7 +68,7 @@ async function json(res: Response) { return JSON.parse((await responseBytes(res,
 
 export function automation(config: {
   baseUrl: string; readToken: string; botId: number; permissionDomain: string; currentProjects: () => HubProjectSpec[];
-  relay?: RelayStore; send?: typeof fetch;
+  relay?: RelayStore; send?: typeof fetch; limiter?: UnattendedWakeLimiter;
   evaluateAdapterWatch?: (watch: CaseWatch) => Promise<{ terminal: boolean; summary: string; data?: unknown }>;
 }) {
   const { relay, baseUrl, readToken, send } = config;
@@ -143,11 +144,15 @@ export function automation(config: {
     if (!relay || event.after === '0'.repeat(40)) return 'ignored';
     const project = event.project.id;
     const branch = event.ref.replace(/^refs\/heads\//, '');
-    const matching = config.currentProjects().filter(p =>
+    const matching = config.currentProjects().some(p =>
       Object.values(p.repositories).some(r => Number(r.projectId) === project) &&
-      (!p.promotion || p.promotion.sourceBranch === branch));
-    if (!matching.length) return 'ignored';
+      Boolean(p.promotion && p.promotion.sourceBranch === branch));
+    if (!matching) return 'ignored';
     const sha = commit.parse(event.after);
+    if (config.limiter?.allow(JSON.stringify([config.permissionDomain, 'gitlab-push', project, branch])) === false) {
+      console.warn('GITLAB_PUSH_THROTTLED', project, branch);
+      return 'ignored';
+    }
     const c = await relay.ensureCase({
       originChannel: 'webhook',
       permissionDomain: config.permissionDomain,

@@ -28,6 +28,7 @@ interface RepairBudget {
   readonly maxRepeatedFingerprint: number;
   readonly startedAt: string;
   readonly maxElapsedMs: number;
+  readonly blockHistory?: readonly { at: string; reason: string; repairCommits: number }[];
 }
 
 export interface CaseRecord {
@@ -180,7 +181,7 @@ async function consumeGroup(tx: MysqlExecutor, c: CaseRecord, watches: readonly 
   const [first] = hits;
   const barrier = first.barrier;
   const group = barrier ? watches.filter(w => w.barrier?.groupId === barrier.groupId) : hits;
-  const closed = barrier?.mode === 'any' ? group : hits;
+  const closed = status === 'MATCHED' && barrier?.mode === 'any' ? group : hits;
   for (const w of closed) {
     await tx.execute("UPDATE watches SET status=?, updated_at=? WHERE watch_id=? AND case_id=? AND status='OPEN'",
       [status, toMysqlUtcDatetime(now), key(w.watchId), key(c.caseId)]);
@@ -296,6 +297,15 @@ export class RelayStore {
 
   findCaseByIdentity(input: CaseIdentity): Promise<CaseRecord | undefined> {
     return this.getCase(sha(identity(input)));
+  }
+
+  async latestWebhookPayload(c: CaseRecord): Promise<WakeupRecord['payload'] | undefined> {
+    const [row] = await this.client.query(`SELECT payload_json FROM inbox_wakeups
+      WHERE case_id=? AND permission_domain=? AND channel=? AND kind='WEBHOOK' AND state IN ('ADMITTED','SETTLED')
+      ORDER BY created_at DESC, wakeup_id DESC LIMIT 1`, [key(c.caseId), key(c.permissionDomain, 256), c.originChannel]);
+    if (!row) return;
+    const payload = JSON.parse(decodeUtf8(row.payload_json));
+    if (!payload.deadLettered) return payload;
   }
 
   async listCases(filter: {
@@ -526,6 +536,25 @@ export class RelayStore {
     });
   }
 
+  reopenBlockedCase(caseId: string, reason: string, nowIso?: string): Promise<CaseRecord | undefined> {
+    return this.#write(async tx => {
+      const id = key(caseId);
+      const [row] = await tx.query('SELECT * FROM cases WHERE case_id=? FOR UPDATE', [id]);
+      if (!row) return;
+      const current = readCase(row);
+      if (current.status !== 'BLOCKED') return current;
+      const now = await clock(tx, nowIso);
+      const { budget } = current;
+      const blockHistory = [...(budget.blockHistory ?? []).slice(-4),
+        { at: now, reason: reason.slice(0, 128), repairCommits: budget.repairCommits }];
+      const updated = { ...budget, repairCommits: 0, failureFingerprints: {}, startedAt: now, blockHistory };
+      while (blockHistory.length && Buffer.byteLength(JSON.stringify(updated)) > 4096) blockHistory.shift();
+      await tx.execute("UPDATE cases SET status='ACTIVE',budget_json=?,updated_at=? WHERE case_id=?",
+        [encodeJsonBlob(updated, 4096), toMysqlUtcDatetime(now), id]);
+      return { ...current, status: 'ACTIVE' as const, budget: updated, updatedAt: now };
+    });
+  }
+
   recordRepairAttempt(caseId: string, failureFingerprint: string, nowIso?: string, claim?: ClaimedWakeup): Promise<RepairResult> {
     return this.#write(async tx => {
       let persisted: WakeupRecord | undefined;
@@ -602,16 +631,33 @@ export class RelayStore {
     return this.#transition(wakeupId, leaseOwner, generation, 'SETTLED', nowIso, nextCaseStatus);
   }
 
-  async releaseWakeupLease(wakeupId: string, leaseOwner: string, generation: number, backoffMs = 3000, nowIso?: string): Promise<void> {
+  async releaseWakeupLease(wakeupId: string, leaseOwner: string, generation: number, backoffMs = 3000, nowIso?: string,
+    options?: { maxAttempts?: number; errorCode?: string }): Promise<'RELEASED' | 'DEAD_LETTER'> {
     if (!Number.isSafeInteger(backoffMs) || backoffMs < 0 || backoffMs > 300_000) throw Error('INVALID_WAKEUP_BACKOFF');
-    return this.#write(async tx => {
+    const maxAttempts = options?.maxAttempts ?? 8;
+    if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1) throw Error('INVALID_WAKEUP_MAX_ATTEMPTS');
+    const errorCode = options?.errorCode?.slice(0, 128);
+    return this.#write<'RELEASED' | 'DEAD_LETTER'>(async tx => {
       const [row] = await tx.query('SELECT * FROM inbox_wakeups WHERE wakeup_id=? FOR UPDATE', [key(wakeupId)]);
       const w = row && readWakeup(row);
-      if (!w || w.state === 'SETTLED' || w.leaseOwner !== leaseOwner || w.generation !== generation) return;
+      // A stale release is an idempotent no-op and must not consume the new owner's budget.
+      if (!w || w.state === 'SETTLED' || w.leaseOwner !== leaseOwner || w.generation !== generation) return 'RELEASED';
       const now = await clock(tx, nowIso);
+      const previous = w.payload.releaseAttempts;
+      const releaseAttempts = (typeof previous === 'number' && Number.isSafeInteger(previous) && previous >= 0 ? previous : 0) + 1;
+      if (releaseAttempts >= maxAttempts) {
+        const payload = { ...w.payload, releaseAttempts, deadLettered: true,
+          lastError: errorCode ?? 'MAX_RELEASE_ATTEMPTS', deadLetteredAt: now };
+        await tx.execute(`UPDATE inbox_wakeups SET state='SETTLED', lease_owner=NULL, lease_until=NULL,
+          payload_json=?, updated_at=? WHERE wakeup_id=?`,
+        [encodeJsonBlob(payload, 32768), toMysqlUtcDatetime(now), key(wakeupId)]);
+        return 'DEAD_LETTER';
+      }
       const leaseUntil = new Date(Date.parse(now) + backoffMs).toISOString();
-      await tx.execute('UPDATE inbox_wakeups SET lease_owner=NULL, lease_until=?, updated_at=? WHERE wakeup_id=?',
-        [toMysqlUtcDatetime(leaseUntil), toMysqlUtcDatetime(now), key(wakeupId)]);
+      const payload = { ...w.payload, releaseAttempts, ...(errorCode ? { lastError: errorCode } : {}) };
+      await tx.execute('UPDATE inbox_wakeups SET lease_owner=NULL, lease_until=?, payload_json=?, updated_at=? WHERE wakeup_id=?',
+        [toMysqlUtcDatetime(leaseUntil), encodeJsonBlob(payload, 32768), toMysqlUtcDatetime(now), key(wakeupId)]);
+      return 'RELEASED';
     });
   }
 

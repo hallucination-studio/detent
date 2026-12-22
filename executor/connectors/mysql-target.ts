@@ -2,6 +2,7 @@ import { decodeUtf8, safeNumber, type MysqlClient, type MysqlExecutor } from '..
 import { digest } from '../seal.ts';
 import { plan, type Policy } from './registry.ts';
 import { evidence, permits, type Baseline, type Dispatch, type Evidence, type Target } from './target.ts';
+import { ancestorScopes } from './types.ts';
 
 export const targetMigration = { id: '001_target', statements: [
   'CREATE TABLE target_fences (scope VARBINARY(1024) PRIMARY KEY, epoch BIGINT UNSIGNED NOT NULL, spent BIGINT UNSIGNED NOT NULL) ENGINE=InnoDB',
@@ -37,10 +38,12 @@ export function mysqlTarget(reader: MysqlClient, writer: MysqlClient, protection
   mutation: Mutation, healthy: Target['healthy']): Target {
   if (reader === writer || !/^[\w-]{1,64}$/.test(protectionDatabase)) throw Error('INVALID_TARGET');
   const scope = Buffer.from(p.resourceScope);
-  const protections = 'SELECT protection_epoch FROM `' + protectionDatabase + '`.protections WHERE resource_scope=?';
+  const scopes = [...ancestorScopes(p.resourceScope).map(parent => Buffer.from(parent)), scope];
+  const protections = 'SELECT protection_epoch FROM `' + protectionDatabase + '`.protections WHERE resource_scope IN (' +
+    scopes.map(() => '?').join(',') + ')';
   return {
     read: () => reader.transaction(async tx => {
-      if ((await tx.query(protections, [scope])).length) throw Error('PROTECTION_HELD');
+      if ((await tx.query(protections, scopes)).length) throw Error('PROTECTION_HELD');
       return mutation.snapshot(tx, false);
     }, { readOnly: true }),
     healthy,
@@ -55,7 +58,7 @@ export function mysqlTarget(reader: MysqlClient, writer: MysqlClient, protection
         await tx.execute('INSERT INTO target_fences VALUES (?,0,0) ON DUPLICATE KEY UPDATE epoch=epoch', [scope]);
         const [head] = await tx.query('SELECT epoch,spent FROM target_fences WHERE scope=? FOR UPDATE', [scope]);
         if ((await tx.query('SELECT effect FROM target_audit WHERE effect=? FOR UPDATE', [effect])).length) return;
-        const holds = await tx.query(protections + ' FOR SHARE', [scope]);
+        const holds = await tx.query(protections + ' FOR SHARE', scopes);
         const live = await mutation.snapshot(tx, true);
         const proof: Evidence = { effectId: r.effectId, requestDigest: digest(r), applied: 0, result: 'stale' };
         if (permits(r, live, safeNumber(head.epoch), holds.length) && matches(p, r, live)) {

@@ -19,6 +19,7 @@ import { deliveries, restrictedProgress } from './delivery.ts';
 import type { DeliveryOutbox, MysqlWebhookInbox, OutboxRecord, ReconcileQueue } from '../../executor/relay/control-plane.ts';
 import type { DeliveryStore } from '../../executor/relay/delivery-store.ts';
 import type { SealBackend } from '../../executor/seal.ts';
+import type { ArtifactStore } from '../../executor/artifact-store.ts';
 import { relayEvents, type RelayOptions } from './relay.ts';
 import { gitlabEventKey, hook, type GitLabHookEvent } from './events.ts';
 import {
@@ -120,6 +121,8 @@ interface Options extends RelayOptions {
   reconcileQueue?: ReconcileQueue;
   deliveryStore?: DeliveryStore;
   sealBackend?: SealBackend;
+  artifactStore?: ArtifactStore;
+  artifactDomain?: string;
   webhookSources?: ReadonlyMap<string, ResolvedWebhookSource>;
   onGenericWebhook?: (spec: WebhookSourceConfig, envelope: GenericWebhookEnvelope, matched: number) => Promise<void> | void;
   autoReconcileDelaysMs?: readonly number[];
@@ -195,17 +198,16 @@ export function webhook(options: Options) {
         await client.createCommitComment(targetProject, p.sha, body);
         return p.sha;
       }
-      if (p.mrIid) {
-        const note = await client.createNote(targetProject, { kind: 'mr', iid: id.parse(Number(p.mrIid)) }, body, false);
-        return String(note.id);
-      }
-      if (p.topic && typeof p.topic === 'object') {
+      const topic: Topic | undefined = p.mrIid ? { kind: 'mr', iid: id.parse(Number(p.mrIid)) }
+        : p.topic && typeof p.topic === 'object' ? p.topic as Topic : undefined;
+      if (topic) {
+        const internal = Boolean(p.internal);
         if (p.audience !== undefined) {
           if (!allowed(targetProject)) throw Error('OUT_OF_SCOPE');
-          const a = await client.resolveWriteAudience(targetProject, p.topic as Topic, { internal: Boolean(p.internal) });
+          const a = await client.resolveWriteAudience(targetProject, topic, { internal });
           if (!a.verified || !visible(classification.parse(p.audience), a.level)) throw Error('AUDIENCE_CHANGED');
         }
-        const note = await client.createNote(targetProject, p.topic as Topic, body, Boolean(p.internal));
+        const note = await client.createNote(targetProject, topic, body, internal);
         return String(note.id);
       }
       throw Error('INVALID_NOTICE_PAYLOAD');
@@ -255,6 +257,7 @@ export function webhook(options: Options) {
     continuationChannels: options.continueUnattended ? ['gitlab', 'schedule', 'webhook'] : ['gitlab'],
     inboxPriority: 'manual',
     permissionDomain,
+    limiter: options.limiter,
     relay: options.relay,
     inbox: options.inbox,
     outbox: options.outbox,
@@ -565,6 +568,14 @@ export function webhook(options: Options) {
         if (halt) { output = input; status = 'blocked'; }
         else {
           signal?.throwIfAborted();
+          if (options.relay && (opts?.kind === 'thread_comment' || opts?.kind === 'work_item')) {
+            const record = await options.relay.findCaseByIdentity?.(caseIdentity(room, { sharedThread: options.sharedThreadSessions }));
+            if (record?.status === 'BLOCKED') {
+              await check();
+              signal?.throwIfAborted();
+              await options.relay.reopenBlockedCase(record.caseId, 'human-turn');
+            }
+          }
           // An automatic review cannot turn proposed changes into approvals or writes.
           const onChange = opts?.kind === 'change_request' ? undefined : (id: string) => changes.add(id);
           output = await brain.ask(room, effectiveInput, verify, onChange, sourceNoteId,

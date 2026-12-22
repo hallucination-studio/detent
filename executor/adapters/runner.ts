@@ -1,23 +1,32 @@
 import { z } from 'zod';
 import { evidence } from '../connectors/target.ts';
+import { digest } from '../seal.ts';
 import { runIsolatedModule, runIsolatedModuleSync } from './isolate.ts';
 import { getJsonPointer } from './json-safety.ts';
 import { adapterMeta, type AdapterMeta, type AdapterModule } from './schema.ts';
 
 type Files = AdapterModule['extraFiles'];
-export function loadAdapterModuleMeta(moduleSource: string, extraFiles?: Files) {
-  return adapterMeta.parse(runIsolatedModuleSync(moduleSource, 'meta', null, { mode: 'export', extraFiles }));
+export function loadAdapterModuleMeta(moduleSource: string, extraFiles?: Files, entryPath?: string) {
+  return adapterMeta.parse(runIsolatedModuleSync(moduleSource, 'meta', null, { mode: 'export', extraFiles, entryPath }));
 }
 
 const description = z.strictObject({ meta: adapterMeta.optional(), exports: z.array(z.string()) });
-export function inspectAdapterModuleSync(moduleSource: string, extraFiles?: Files) {
-  return description.parse(runIsolatedModuleSync(moduleSource, 'meta', null, { mode: 'describe', extraFiles }));
+const descriptions = new Map<string, z.infer<typeof description>>();
+export function inspectAdapterModuleSync(moduleSource: string, extraFiles?: Files, entryPath = 'mod.mjs') {
+  // The same source can resolve different dependencies from different directories.
+  const key = digest(entryPath === 'mod.mjs' ? [moduleSource, extraFiles ?? {}] : [moduleSource, extraFiles ?? {}, entryPath]);
+  const cached = descriptions.get(key);
+  if (cached) return structuredClone(cached);
+  const parsed = description.parse(runIsolatedModuleSync(moduleSource, 'meta', null, { mode: 'describe', extraFiles, entryPath }));
+  if (descriptions.size >= 512) descriptions.delete(descriptions.keys().next().value!);
+  descriptions.set(key, parsed);
+  return structuredClone(parsed);
 }
 
-export function loadAdapterModule(moduleSource: string, extraFiles?: Files): AdapterModule {
-  const { meta, exports } = inspectAdapterModuleSync(moduleSource, extraFiles);
+export function loadAdapterModule(moduleSource: string, extraFiles?: Files, entryPath?: string): AdapterModule {
+  const { meta, exports } = inspectAdapterModuleSync(moduleSource, extraFiles, entryPath);
   if (!meta) throw Error('MISSING_ADAPTER_META');
-  return { meta, exports, moduleSource, extraFiles };
+  return { meta, exports, moduleSource, extraFiles, entryPath };
 }
 
 export function computeAdapterUnits(meta: AdapterMeta, resourceSlots: Record<string, unknown>): number {
@@ -38,6 +47,7 @@ function normalizePhase(raw: unknown) {
 }
 
 export interface AdapterHookLimits {
+  entryPath?: string;
   timeoutMs?: number;
   maxInputBytes?: number;
   maxOutputBytes?: number;
@@ -50,7 +60,8 @@ export function runAdapterHook(moduleSource: string, extraFiles: Files, exportNa
 }
 
 export function callAdapter(adapter: AdapterModule, name: string, ctx: unknown, allowArray = false) {
-  return runAdapterHook(adapter.moduleSource, adapter.extraFiles, name, ctx, { allowArray, maxInputBytes: 2 << 20 });
+  return runAdapterHook(adapter.moduleSource, adapter.extraFiles, name, ctx,
+    { entryPath: adapter.entryPath, allowArray, maxInputBytes: 2 << 20 });
 }
 
 export function extractFields(doc: unknown, paths?: Record<string, string>) {

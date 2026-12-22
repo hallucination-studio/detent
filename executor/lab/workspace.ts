@@ -1,14 +1,17 @@
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, sep } from 'node:path';
-import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
+import { dirname, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { DeepSeekHarness, type RunResult } from '@deepseek-ai/dsh-sdk-client';
 import { installProfile } from '../../colleague/profile.ts';
 import {
   RuntimeBridge,
   SessionStore,
   assertAllowedLabImage,
   assertSupportedDriver,
+  buildZone2RuntimeEnv,
   computeSessionKey,
   computeThreadSessionKey,
   createSafeApprovalRequestHandler,
@@ -20,12 +23,13 @@ import {
   type SessionPartitionKey,
   type SessionWriterLeaseBackend,
 } from '../../runtime/src/index.ts';
-import { git as runGit, materializeReadOnlySnapshot, syncRepoMirror } from '../connectors/git.ts';
-import { loadHubRepository, synthesizeHubReadAdapters, type HubProjectSpec, type HubSkill } from '../hub.ts';
+import { EMPTY_REPO_REVISION, git as runGit, materializeReadOnlySnapshot, syncRepoMirror } from '../connectors/git.ts';
+import { emptyHubRepository, loadHubRepository, synthesizeHubReadAdapters, type HubProjectSpec, type HubSkill } from '../hub.ts';
 import { isPermittedServiceOrigin, redactOutbound, visible, type Classification } from '../connectors/types.ts';
 import type { ConnectionRegistry, ResolvedConnection } from '../exchange/envelope.ts';
 import { createObserve, type DeliveryTools, type WatchTools, type Sources } from '../observe.ts';
 import { createModelProxy } from './model-proxy.ts';
+import { startArtifactProxy } from './artifact-proxy.ts';
 import { digest } from '../seal.ts';
 import { copyThreadSessions, memoryPartition, threadHistoryPartition, type Principal } from './memory.ts';
 import { stageHubSkills, stageSkills, type ApprovedHubSkill } from './skills.ts';
@@ -103,8 +107,9 @@ type RepoRemoteResolver = (
 
 export interface LabConfig {
   apiKey: string;
+  runtimeMode?: 'inproc' | 'zone2';
   baseUrl?: string;
-  provider?: 'deepseek-official' | 'openai-compatible';
+  provider?: 'deepseek-official' | 'anthropic' | 'openai-compatible';
   model?: string;
   sources?: Sources;
   callerProjects?: string[];
@@ -134,8 +139,11 @@ export interface LabConfig {
   maxOutputTokensPerRequest?: number;
   /** Optional per-Lab Model Proxy total output token quota (defaults to DETENT_MODEL_MAX_TOTAL_OUTPUT_TOKENS or 524288). */
   maxTotalOutputTokens?: number;
+  maxTotalInputTokens?: number;
   /** Optional host Unix domain socket relayed read-only as a fixed internal package-mirror endpoint. */
   artifactProxySocket?: string;
+  /** Host-only read credentials for exact origins of the per-Lab proxy. */
+  artifactProxyOriginHeaders?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** Optional base URL for slug-based Git remotes when no binding connection supplies an origin. */
   gitRemoteBaseUrl?: string;
   /** Optional caller-supplied repository access predicate (replaces hardcoded VCS membership checks). */
@@ -427,8 +435,125 @@ export async function syncHubProjectSnapshots(
   return repoSnapshots;
 }
 
+// Share only the runtime modules with the confined process. The profile staging
+// directory already resolves the SDK from the platform's read-only DSH installation.
+function stageRuntime(plugins: string, container: boolean) {
+  const ext = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
+  const root = new URL('../../', import.meta.url);
+  const entry = 'runtime/src/runtime/main';
+  for (const file of [entry, 'runtime/src/runtime/bridge', 'runtime/src/runtime/colleague',
+    'runtime/src/execution/session-store', 'runtime/src/execution/types', 'colleague/profile']) {
+    const path = join(plugins, file + ext);
+    mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+    copyFileSync(new URL(file + ext, root), path);
+  }
+  writeFileSync(join(plugins, 'package.json'), '{"type":"module"}', { mode: 0o400 });
+  const args: string[] = [], readonlyPaths: string[] = [];
+  if (ext === '.ts') {
+    const loader = import.meta.resolve('tsx');
+    args.push('--import', loader);
+    if (container) {
+      const modules = dirname(dirname(dirname(fileURLToPath(loader))));
+      readonlyPaths.push(...['tsx', 'esbuild', '@esbuild'].map(pkg => join(modules, pkg)));
+    }
+  }
+  return { args: [...args, join(plugins, entry + ext), '--lab'], readonlyPaths };
+}
+
+function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: NodeJS.ProcessEnv,
+  eligible: () => Promise<boolean>, expiresAt: number) {
+  const child = spawn(process.execPath, [launch.dshBin, ...args], {
+    cwd, env: buildZone2RuntimeEnv(env), stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  type Reply = Record<string, unknown>;
+  let sequence = 0, stopped = false, buffer = '';
+  const pending = new Map<number, { resolve: (value: Reply) => void; reject: (error: Error) => void }>();
+  const exited = new Promise<void>(resolve => child.once('close', () => resolve()));
+  function fail() {
+    if (stopped) return;
+    stopped = true;
+    for (const call of pending.values()) call.reject(Error('ZONE2_RUNTIME_FAILED'));
+    pending.clear();
+    if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
+  }
+  child.once('error', fail);
+  child.once('close', fail);
+  child.stdin.on('error', fail);
+  child.stdout.on('error', fail);
+  const limit = 16 * 1024 * 1024;
+  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+    buffer += chunk;
+    if (Buffer.byteLength(buffer) > limit) return fail();
+    let end;
+    while ((end = buffer.indexOf('\n')) >= 0) {
+      const line = buffer.slice(0, end);
+      buffer = buffer.slice(end + 1);
+      try {
+        const reply = JSON.parse(line);
+        if (reply.jsonrpc !== '2.0') return fail();
+        if (reply.method === 'runtime/eligible' && typeof reply.id === 'string') {
+          void eligible().catch(() => false).then(result => {
+            if (!stopped) child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: reply.id, result }) + '\n');
+          });
+          continue;
+        }
+        const call = pending.get(reply.id);
+        if (!call || reply.error || reply.result?.ok !== true) return fail();
+        pending.delete(reply.id);
+        call.resolve(reply.result);
+      } catch { return fail(); }
+    }
+  });
+  async function rpc(method: string, params: object = {}, timeout = 30_000) {
+    if (stopped) throw Error('ZONE2_RUNTIME_FAILED');
+    const id = ++sequence;
+    const frame = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+    if (Buffer.byteLength(frame) > limit) throw Error('ZONE2_FRAME_LIMIT');
+    const response = Promise.withResolvers<Reply>();
+    pending.set(id, response);
+    const timer = setTimeout(fail, timeout);
+    try {
+      child.stdin.write(frame + '\n');
+      return await response.promise;
+    } finally { clearTimeout(timer); }
+  }
+  return {
+    async start(logicalCwd: string, sessionId: string, memory: boolean, restore: boolean) {
+      const health = await rpc('runtime/health', { start: true });
+      if (health.sessionReady !== true || health.logicalCwd !== logicalCwd) throw Error('ZONE2_BOOT_FAILED');
+      if (memory) await rpc('runtime/resume', { sessionId, restore });
+    },
+    async run(input: string, sessionId: string, sessionKey: string, deliveryId: string, dshMessageId: string): Promise<RunResult> {
+      const reply = await rpc('runtime/run', { input, sessionId, sessionKey, deliveryId, dshMessageId },
+        Math.max(1, expiresAt - Date.now()));
+      if (reply.deduplicated) throw Error('DUPLICATE_DELIVERY');
+      const outcome = reply.outcome as { kind?: unknown; body?: unknown } | undefined;
+      const { finishReason } = reply;
+      if (reply.dshMessageId !== dshMessageId || !outcome ||
+          !(finishReason === null || typeof finishReason === 'string') ||
+          (outcome.kind === 'completed' && (finishReason !== 'completed' || typeof outcome.body !== 'string')))
+        throw Error('ZONE2_INVALID_RESULT');
+      // Raw DSH events and tool output stay in the Lab.
+      return { sessionId, finishReason, finalResponse: outcome.kind === 'completed' ? String(outcome.body) : '',
+        events: [], notifications: [] };
+    },
+    async close() {
+      const timer = setTimeout(fail, 20_000);
+      try {
+        if (!stopped) {
+          await rpc('runtime/close', {}, 2_000).catch(fail);
+          child.stdin.end();
+        }
+        await exited;
+      } finally { clearTimeout(timer); }
+    },
+  };
+}
+
 export async function openLab(config: LabConfig, identity: LabIdentity,
   verify: () => Promise<boolean>, tools?: ProposalTools) {
+  const runtimeMode = config.runtimeMode ?? process.env.DETENT_RUNTIME_MODE ?? 'inproc';
+  if (runtimeMode !== 'inproc' && runtimeMode !== 'zone2') throw Error('INVALID_RUNTIME_MODE');
   const { testDriver } = config;
   if (testDriver !== undefined && process.env.VITEST !== 'true') throw Error('TEST_DRIVER_DISABLED');
   if (!await verify()) throw Error('ACCESS_DENIED');
@@ -459,7 +584,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     }
   }
   const artifactProxyRaw = config.artifactProxySocket ?? (process.env.DETENT_ARTIFACT_PROXY_SOCKET?.trim() || undefined);
-  const artifactProxySocket = artifactProxyRaw ? validateArtifactProxySocket(artifactProxyRaw) : undefined;
+  let artifactProxySocket = artifactProxyRaw ? validateArtifactProxySocket(artifactProxyRaw) : undefined;
   const ttlMs = parsePositiveInt(
     config.labTtlMs ?? process.env.DETENT_LAB_TTL_MS,
     DEFAULT_LAB_TTL_MS,
@@ -492,10 +617,11 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
   const active = () => !closed && Date.now() < expiresAt;
   const eligible = async () => active() && await verify() && active();
   const configured = config.sources ?? {};
-  const provider = config.provider ?? 'deepseek-official';
+  // The stock profile uses its Messages adapter for both Anthropic-format upstreams.
+  const provider = config.provider === 'openai-compatible' ? config.provider : 'deepseek-official';
   const model = config.model ?? 'deepseek-flash';
   const cleanup: (() => void | Promise<void>)[] = [() => rmSync(root, { recursive: true, force: true })];
-  let harness: DeepSeekHarness | undefined;
+  let harness: { close(): Promise<void> } | undefined;
   let launch: IsolationLaunch | undefined;
   const writerOwner = config.writerOwner ?? config.activeLease?.writerOwner ?? 'detent-lab-' + randomUUID();
   const bridge = config.runtimeBridge ?? new RuntimeBridge(writerOwner, 60_000);
@@ -511,12 +637,24 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     closed = true;
     try { await harness?.close(); }
     finally {
+      const failures: unknown[] = [];
       for (const dispose of cleanup.splice(0).reverse()) {
-        await dispose();
+        try { await dispose(); } catch (error) { failures.push(error); }
       }
+      if (failures.length) throw new AggregateError(failures, 'LAB_CLEANUP_FAILED');
     }
   }
   try {
+    const origins = process.env.DETENT_ARTIFACT_PROXY_ORIGINS;
+    if (!artifactProxySocket && origins?.trim()) {
+      const artifact = await startArtifactProxy({
+        socketPath: join(root, 'art.sock'),
+        allowedOrigins: origins.split(',').map(origin => origin.trim()),
+        originHeaders: config.artifactProxyOriginHeaders,
+      });
+      cleanup.push(artifact.close);
+      artifactProxySocket = validateArtifactProxySocket(artifact.socketPath);
+    }
     const [workspace, sessionHome, tmpDir, plugins] = ['workspace', 'home', 'tmp', 'plugins'].map(name => {
       const path = join(root, name);
       mkdirSync(path, { mode: 0o700 });
@@ -525,12 +663,15 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const roomSkills = join(root, 'skills');
     stageSkills(roomSkills, memory?.catalog);
     const git = configured.git;
+    // A trusted host may pin the empty revision even if the mirror has since advanced.
     const revision = git && visible(git.level, identity.audience)
-      ? syncRepoMirror(git.repo, git.remoteUrl ? { ...git, includeRefs: true } : git) : undefined;
+      ? git.ref === EMPTY_REPO_REVISION ? EMPTY_REPO_REVISION
+        : syncRepoMirror(git.repo, { ...git, includeRefs: true, allowEmpty: true }) : undefined;
     // A standalone application checkout is also a valid Lab source. Only a hub can publish registries or skills.
     const pinned = git && revision ? { ...configured, git: { ...git, ref: revision } } : configured;
-    const hub = git && revision && runGit(git.repo, ['ls-tree', '-z', '--name-only', revision,
-      '--', 'projects', 'audiences', 'policies', 'adapters', 'skills', 'plans', 'rootOwners.yml', 'rootOwners.yaml', 'rootOwners.json'])
+    const hub = revision === EMPTY_REPO_REVISION ? emptyHubRepository(pinned)
+      : git && revision && runGit(git.repo, ['ls-tree', '-z', '--name-only', revision,
+      '--', 'projects', 'audiences', 'policies', 'adapters', 'skills', 'rootOwners.yml', 'rootOwners.yaml', 'rootOwners.json'])
       ? loadHubRepository(git.repo, revision, pinned) : undefined;
     const sources = { ...hub?.sources ?? pinned };
     if (hub && configured.connections) {
@@ -566,19 +707,29 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const revisions: Record<string, string> | undefined = configured.repos && Object.create(null);
     if (configured.repos && revisions) {
       sources.repos = { ...configured.repos };
-      if (git && revision && !Object.hasOwn(configured.repos, 'hub'))
+      if (git && revision && revision !== EMPTY_REPO_REVISION && !Object.hasOwn(configured.repos, 'hub'))
         sources.repos.hub = { ...git, ref: revision, remoteUrl: undefined };
       for (const [alias, source] of Object.entries(sources.repos)) {
         if (!visible(source.level, identity.audience)) continue;
         if (!validAlias(alias)) throw Error('INVALID_REPO_ALIAS');
-        const sha = syncRepoMirror(source.repo, { ...source, includeRefs: true });
+        if (alias === 'hub' && (revision === EMPTY_REPO_REVISION || source.ref === EMPTY_REPO_REVISION)) {
+          delete sources.repos[alias];
+          continue;
+        }
+        const sha = syncRepoMirror(source.repo, { ...source, includeRefs: true, allowEmpty: alias === 'hub' });
+        if (sha === EMPTY_REPO_REVISION) {
+          delete sources.repos[alias];
+          continue;
+        }
         const dir = join(workspace, alias);
         mkdirSync(dir, { mode: 0o700 });
         revisions[alias] = materializeReadOnlySnapshot(source.repo, dir, sha, { includeRefs: true });
         sources.repos[alias] = { ...source, ref: sha };
         snapshots.push(dir);
       }
-    } else if (git && revision) materializeReadOnlySnapshot(git.repo, workspace, revision, { includeRefs: true });
+    } else if (git && revision && revision !== EMPTY_REPO_REVISION) {
+      materializeReadOnlySnapshot(git.repo, workspace, revision, { includeRefs: true });
+    }
 
     const hasSnapshotSource = Boolean(
       config.canAccessRepo || config.resolveRepoRemote || config.gitRemoteBaseUrl ||
@@ -602,11 +753,14 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     }
     if (sharedExperienceDir) snapshots.push(sharedExperienceDir);
 
-    const profile = installProfile(sessionHome, plugins, !testDriver && driver.platform === 'linux');
+    const container = !testDriver && driver.platform === 'linux';
+    const profile = installProfile(sessionHome, plugins, container);
+    const runtime = runtimeMode === 'zone2' ? stageRuntime(plugins, container) : undefined;
     // PTC cannot nest Seatbelt. Only the outer-driver launch receives this overlay.
     const policy = join(root, 'isolation.patch.yml');
     writeFileSync(policy, [
-      '- id: sandbox-policy', '  config:', '    mode: danger-full-access', '    workspaceRoot: !!js process.cwd()',
+      '- id: sandbox-policy', '  config:', '    mode: danger-full-access',
+      runtime ? '    workspaceRoot: ' + JSON.stringify(workspace) : '    workspaceRoot: !!js process.cwd()',
       '- id: approval', '  config:', '    policy: ask',
       ...(shared ? ['- id: session-persistence-jsonl', '  config:', '    compression: none',
         '    root: !!js "process.env.DETENT_HISTORY_DIR ? process.env.DETENT_HISTORY_DIR + \'/sessions\' : dshHomePath(\'sessions\')"'] : []),
@@ -615,10 +769,12 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     cleanup.push(observe.close);
     const reads = observe.issue({ ...identity, sessionId, expiresAt });
     const credentials = [config.apiKey, reads.token, git?.readToken ?? '', process.env.DETENT_WORKER_SECRET ?? '',
+      ...Object.values(config.artifactProxyOriginHeaders ?? {}).flatMap(headers => Object.values(headers)),
       ...[...sources.connections?.values() ?? []].flatMap(c => [...c.allSecrets, ...Object.values(c.secrets)]),
       ...hub?.extraSecrets ?? [], ...(configured.http ?? []).map(source => source.readToken ?? ''),
       ...Object.values(configured.repos ?? {}).map(source => source.readToken ?? '')];
-    const proxy = await createModelProxy({ apiKey: config.apiKey, baseUrl: config.baseUrl, provider, eligible, secrets: credentials });
+    const proxy = await createModelProxy({ apiKey: config.apiKey, baseUrl: config.baseUrl, provider: config.provider,
+      eligible, secrets: credentials });
     cleanup.push(proxy.close);
     const inference = proxy.issue({
       sessionId,
@@ -626,6 +782,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       maxRequests: maxModelRequests,
       maxOutputTokensPerRequest,
       maxTotalOutputTokens,
+      maxTotalInputTokens: config.maxTotalInputTokens,
       ttlMs,
     });
     cleanup.push(() => { inference.revoke(); }, () => { reads.revoke(); });
@@ -665,11 +822,13 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       copyThreadSessions(memory.history, history);
     }
     launch = driver.prepareLaunch({
+      ...(runtime ? { zone2: true } : {}),
       workspace, sessionHome, tmpDir, instructions: context,
       memory: memory && history ? { root: memory.root, history, origin: memory.origin } : undefined,
       // DSH rewrites cordis.yml at boot. Protect the profile inputs individually.
       patches: [],
-      readonlyPaths: [...snapshots, plugins, policy, roomSkills, join(profile, 'package.json'), join(profile, 'cordis.patch.yml')],
+      readonlyPaths: [...snapshots, ...runtime?.readonlyPaths ?? [], plugins, policy, roomSkills,
+        join(profile, 'package.json'), join(profile, 'cordis.patch.yml')],
       skillsDir: config.skillsDir,
       labImage,
       labResources: config.labResources ?? matchedProject?.labResources,
@@ -701,25 +860,33 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       DETENT_MODEL_PROVIDER: provider, DETENT_MODEL_NAME: model,
       DETENT_OBSERVE_URL: observe.url + '/mcp', DETENT_OBSERVE_TOKEN: reads.token,
     };
-    const dsh = harness = new DeepSeekHarness({ profile: 'colleague', dshHome: sessionHome, dshBin: launch.dshBin,
-      processCwd: workspace, cwd: memory?.origin ?? workspace, patches: [policy, ...launch.extraPatches], env, provider,
-      model, maxTokens: maxOutputTokensPerRequest, initializeTimeoutMs: 20000, disposeEofGraceMs: 15000, approvalRequests: true,
-      onUserQuestion: async () => ({ cancelled: true }) });
-    dsh.client.start();
-    dsh.client.onRequest(createSafeApprovalRequestHandler(eligible));
-    await dsh.start();
-    if (memory && config.sessionId) {
-      // A working-directory request creates an unknown session. Restore first so
-      // it cannot shadow the existing history after a Lab has been discarded.
-      try { await dsh.resumeSession(sessionId); }
-      catch (error) {
-        if (!(error instanceof Error) || error.message !== 'session "' + sessionId + '" not found') throw error;
+    const logicalCwd = memory?.origin ?? workspace;
+    const patches = [policy, ...launch.extraPatches];
+    let runTurn: (input: string, sid: string, delivery: string, mid: string) => Promise<RunResult>;
+    if (runtime) {
+      const client = harness = zone2Client(launch, [...runtime.args, workspace, logicalCwd,
+        String(maxOutputTokensPerRequest), ...patches], tmpDir, { ...env, DSH_HOME: sessionHome }, eligible, expiresAt);
+      await client.start(logicalCwd, sessionId, !!memory, !!config.sessionId);
+      runTurn = (input, sid, delivery, mid) => client.run(input, sid, sessionKey, delivery, mid);
+    } else {
+      const dsh = harness = new DeepSeekHarness({ profile: 'colleague', dshHome: sessionHome, dshBin: launch.dshBin,
+        processCwd: workspace, cwd: logicalCwd, patches, env, provider,
+        model, maxTokens: maxOutputTokensPerRequest, initializeTimeoutMs: 20000, disposeEofGraceMs: 15000, approvalRequests: true,
+        onUserQuestion: async () => ({ cancelled: true }) });
+      dsh.client.start();
+      dsh.client.onRequest(createSafeApprovalRequestHandler(eligible));
+      await dsh.start();
+      if (memory && config.sessionId) {
+        // Restore before a working-directory request can shadow the existing session.
+        try { await dsh.resumeSession(sessionId); }
+        catch (error) {
+          if (!(error instanceof Error) || error.message !== 'session "' + sessionId + '" not found') throw error;
+        }
       }
+      if (memory && await dsh.session(sessionId).setWorkingDirectory(workspace) !== workspace)
+        throw Error('WORKSPACE_MISMATCH');
+      runTurn = (input, sid) => dsh.run(input, { sessionId: sid });
     }
-    // Native session_search compares header.cwd. Keep that origin stable while
-    // every command, edit and child starts in a fresh, disposable checkout.
-    if (memory && await dsh.session(sessionId).setWorkingDirectory(workspace) !== workspace)
-      throw Error('WORKSPACE_MISMATCH');
     return {
       sessionId,
       sessionKey,
@@ -771,7 +938,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
           hasMessage: async (_sid, mid) => deliveryId !== undefined && seenDeliveries.has(mid),
           admitMessage: async (sid, mid, payload) => {
             checkAbort();
-            if (!signal) result = await dsh.run(payload, { sessionId: sid });
+            if (!signal) result = await runTurn(payload, sid, turnDeliveryId, mid);
             else {
               const stopped = Promise.withResolvers<never>();
               const abort = () => {
@@ -780,7 +947,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
               };
               signal.addEventListener('abort', abort, { once: true });
               try {
-                result = await Promise.race([dsh.run(payload, { sessionId: sid }), stopped.promise]);
+                result = await Promise.race([runTurn(payload, sid, turnDeliveryId, mid), stopped.promise]);
                 checkAbort();
               } finally {
                 signal.removeEventListener('abort', abort);

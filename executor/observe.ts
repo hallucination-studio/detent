@@ -16,6 +16,7 @@ import { executeSqlRead } from './exchange/sql.ts';
 import { SshExchangeCarrier } from './exchange/ssh.ts';
 import type { HubAudiencePolicy } from './hub.ts';
 import type { ProposalTools } from './proposals.ts';
+import { deliveryPlan } from './relay/delivery-store.ts';
 import { changeLimit } from './seal.ts';
 import { jsonBody, listen, Tokens } from './server.ts';
 
@@ -118,6 +119,7 @@ const evidence = z.strictObject({
 
 export interface DeliveryTools {
   recordEvidence(input: z.infer<typeof evidence>): Promise<ObservationEnvelope>;
+  updatePlan?(input: z.infer<typeof deliveryPlan>): Promise<ObservationEnvelope>;
   getDelivery?(): Promise<ObservationEnvelope>;
 }
 
@@ -443,6 +445,14 @@ export async function createObserve(sources: Sources, eligible: (scope: Scope) =
       if (Object.values(args).some(value => typeof value === 'string' &&
           redactSecretsOnly(value, [raw, ...credentials]) !== value) || !await check()) return denied();
       return deliveryTools.recordEvidence(args);
+    }));
+    if (deliveryTools?.updatePlan) mcp.registerTool('update_delivery_plan', {
+      description: 'Replace this case’s acceptance criteria and optionally revise its goal. This does not record evidence or authorize changes.',
+      inputSchema: deliveryPlan,
+    }, args => read(async () => {
+      if ([args.goalSummary, ...args.acceptanceCriteria].some(value => value !== undefined &&
+          redactSecretsOnly(value, [raw, ...credentials]) !== value) || !await check()) return denied();
+      return deliveryTools.updatePlan!(args);
     }));
     if (deliveryTools?.getDelivery) mcp.registerTool('delivery_status', {
       description: 'Read this case’s goal, stage, change IDs and latest evidence by layer.', inputSchema: z.strictObject({}),

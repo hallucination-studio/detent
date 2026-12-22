@@ -263,7 +263,7 @@ it('reserves output before dispatch, pins route and auth, tracks usage and refus
   expect((await send(token.token, { model: 'b' })).status).toBe(403);
   expect((await send(token.token, { max_tokens: 21 })).status).toBe(429);
   expect(await (await send(token.token)).text()).toContain('message_stop');
-  expect(token.usage()).toEqual({ requests: 1, outputTokens: 12 });
+  expect(token.usage()).toEqual({ requests: 1, outputTokens: 12, inputTokens: 100 });
   await (await send(token.token)).text();
   expect((await send(token.token, { max_tokens: 1 })).status).toBe(429);
   token.revoke();

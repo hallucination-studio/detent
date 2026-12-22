@@ -9,7 +9,7 @@ export function filterAssets({ data, resource }) {
   const list = rows(data);
   const assets = list.filter(a => a.is_active !== false && allowed(resource, a.id))
     .map(({ id, name, address, platform, labels }) => ({ id, name, address, platform, labels }));
-  const incomplete = !Array.isArray(data) &&
+  const incomplete = Array.isArray(data) ? list.length >= 100 :
     (!!data.next || typeof data.count === 'number' && data.count > list.length || list.length >= 100);
   return { assets, commands: resource.inspectCommands, incomplete };
 }
@@ -114,7 +114,7 @@ export function reconcileTemplateJob(ctx) {
   if (ctx.task) return reconcileJob(ctx);
   const { search } = ctx.reads;
   const list = rows(search);
-  if (!Array.isArray(search) && (search.next || search.count > list.length)) return unknown;
+  if (Array.isArray(search) ? list.length >= 50 : (search.next || search.count > list.length)) return unknown;
   const matches = list.filter(run => (run.parameters?.jms_external_key ?? run.jms_external_key) === ctx.meta.effectId);
   if (matches.length !== 1) return unknown;
   const taskId = matches[0].task_id ?? matches[0].id;

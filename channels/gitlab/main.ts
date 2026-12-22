@@ -19,7 +19,7 @@ import {
   configuration, controlDatabase, createArtifactHistorySync, createRepoRemoteResolver,
   dataRoot, gitlabSettings, projectConfig, projectRouting, settingAny,
 } from '../config.ts';
-import { isCaseUnattendedBudgetAllowed, settleUnattendedChanges } from '../engine.ts';
+import { isCaseUnattendedBudgetAllowed, settleUnattendedChanges, UnattendedWakeLimiter } from '../engine.ts';
 import { loadWebhookSources, webhookRepoAccess } from '../webhooks/generic.ts';
 import { startScheduler } from '../scheduler.ts';
 import { createGitLabWebhookServer } from './index.ts';
@@ -29,15 +29,15 @@ import { execution } from '../executor.ts';
 const SYSTEM_PRINCIPALS = new Set(['system:scheduler', 'system:gitlab-webhook']);
 
 type ReplyTarget = { projectId: number; topic: Topic };
-function webhookTarget(c: CaseRecord, p: ClaimedWakeup['payload']): ReplyTarget | undefined {
-  const raw = p.topic ?? c.originTopic;
+export function webhookTarget(c: CaseRecord, p?: ClaimedWakeup['payload']): ReplyTarget | undefined {
+  const raw = p?.topic ?? c.originTopic;
   const match = typeof raw === 'string' ? /^(issue|mr)\/([1-9]\d*)$/.exec(raw) : undefined;
   const topic = typeof raw === 'object' && raw ? raw as Record<string, unknown> : undefined;
   const kind = match?.[1] ?? topic?.kind;
   const numericId = (value: unknown) => typeof value === 'number' || typeof value === 'string' && /^[1-9]\d*$/.test(value)
     ? Number(value) : NaN;
   const iid = numericId(match?.[2] ?? topic?.iid);
-  const projectId = numericId(p.topic !== undefined ? p.projectId ?? c.originProjectId : c.originProjectId);
+  const projectId = numericId(p?.topic !== undefined ? p.projectId ?? c.originProjectId : c.originProjectId);
   if (c.internal || !Number.isSafeInteger(projectId) || projectId < 1 || !Number.isSafeInteger(iid) || iid < 1 ||
       kind !== 'issue' && kind !== 'mr') return;
   return { projectId, topic: { kind, iid } };
@@ -89,7 +89,8 @@ async function main() {
   await trusted?.refreshHubRevision?.();
   const executorService = trusted?.service ?? trusted?.executor;
 
-  const hooks = automation({ ...connection, ...settings, ...routing, relay,
+  const limiter = new UnattendedWakeLimiter();
+  const hooks = automation({ ...connection, ...settings, ...routing, relay, limiter,
     async evaluateAdapterWatch(w) {
       const pending = { terminal: false, summary: '尚未核实终态' };
       const git = sources.git;
@@ -130,8 +131,9 @@ async function main() {
       };
     },
   });
-  const historySync = trusted && 'artifactStore' in trusted && trusted.artifactStore && fireStore
-    ? createArtifactHistorySync(trusted.artifactStore, fireStore, settings.permissionDomain, 'gitlab')
+  const artifactStore = trusted && 'artifactStore' in trusted ? trusted.artifactStore : undefined;
+  const historySync = artifactStore && fireStore
+    ? createArtifactHistorySync(artifactStore, fireStore, settings.permissionDomain, 'gitlab')
     : undefined;
 
   const brain = new Colleague(config, executorService, relay, hooks.checkLiveWatch, {
@@ -228,8 +230,9 @@ async function main() {
   }
 
   const server = await createGitLabWebhookServer({
-    sharedThreadSessions,
+    sharedThreadSessions, limiter,
     brain, client, ...settings, ...routing, relay, deliveryStore, inbox, outbox, reconcileQueue, sealBackend, webhookSources, ...hooks,
+    artifactStore, artifactDomain: settings.permissionDomain,
     minApproverAccessLevel,
     autoResolveDiscussions: true,
     autoContinueOnSettle: true,
@@ -242,7 +245,8 @@ async function main() {
     async continueUnattended(room, body, key, verify) {
       const record = await relay?.findCaseByIdentity(caseIdentity(room));
       if (!record || !isCaseUnattendedBudgetAllowed(record) || !await verify()) return;
-      const target = room.channel === 'schedule' ? scheduleTarget(room.threadScope) : webhookTarget(record, {});
+      const target = room.channel === 'schedule' ? scheduleTarget(room.threadScope)
+        : webhookTarget(record, await relay?.latestWebhookPayload(record));
       await respondUnattended(room, body, verify, record, { dedupKey: key, wakeupId: key }, target);
     },
     async onScheduledWakeup({ caseRecord, wakeup }) {
@@ -348,7 +352,7 @@ async function main() {
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
 }
-main().catch(() => {
+if (import.meta.main) main().catch(() => {
   console.error('无法启动 GitLab 协作服务，请核对配置与监听地址。');
   process.exitCode = 1;
 });

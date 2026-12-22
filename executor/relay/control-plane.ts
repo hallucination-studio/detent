@@ -4,7 +4,8 @@ import {
   decodeUtf8, encodeUtf8, fromMysqlUtcDatetime, isDuplicateKey, safeNumber, toMysqlUtcDatetime,
   type MysqlClient, type MysqlExecutor,
 } from '../../storage/src/index.ts';
-import { canonical, changeLimit, REPLACEABLE_SEAL_ID_PATTERN, RETIRE_ID_PATTERN, SEAL_ID_PATTERN, type SealBackend } from '../seal.ts';
+import { canonical, changeLimit, REPLACEABLE_SEAL_ID_PATTERN, RETIRE_ID_PATTERN, SEAL_ID_PATTERN,
+  type SealBackend, type SealLockLease } from '../seal.ts';
 
 type Row = Record<string, unknown>;
 const sha = (value: string) => createHash('sha256').update(value).digest('hex');
@@ -720,15 +721,19 @@ export class MysqlSealStore implements SealBackend {
     }, { retries: 5 });
   }
 
-  async withLock<T>(lockKey: string, run: () => Promise<T>): Promise<T> {
+  async withLock<T>(lockKey: string, run: (lease?: SealLockLease) => Promise<T>): Promise<T> {
     const lockId = key(LOCK_PREFIX + sha(lockKey).slice(0, 64), 128);
     const token = key(randomBytes(32).toString('hex'), 64);
     const leaseMs = 30_000;
     const deadline = Date.parse(await clock(this.client)) + leaseMs;
     const payload = (ms: number) => encodeUtf8(JSON.stringify({ expiresAtMs: ms + leaseMs }), 256);
+    // Start the local budget before sampling database time, so round trips consume the lease.
+    const localDeadline = () => performance.now() + Math.max(0, leaseMs - 1000);
+    let expiresLocalMs = 0;
     for (;;) {
       const acquired = await this.client.transaction(async tx => {
         const [row] = await tx.query('SELECT mac, body_blob FROM control_seals WHERE seal_id=? FOR UPDATE', [lockId]);
+        expiresLocalMs = localDeadline();
         const now = Date.parse(await clock(tx));
         if (!row) {
           try {
@@ -754,25 +759,52 @@ export class MysqlSealStore implements SealBackend {
       await delay(25);
     }
 
+    const controller = new AbortController();
     let lost = false;
+    const lose = () => {
+      if (lost) return;
+      lost = true;
+      controller.abort(Error('SCOPE_LEASE_LOST'));
+    };
+    const assertHeld = () => {
+      if (lost || controller.signal.aborted || performance.now() >= expiresLocalMs) {
+        lose();
+        throw controller.signal.reason;
+      }
+    };
+    const watchExpiry = () => setTimeout(lose, Math.max(0, Math.ceil(expiresLocalMs - performance.now()))).unref();
+    let expiry = watchExpiry();
     let renewing: Promise<void> | undefined;
     const heartbeat = setInterval(() => {
       if (lost || renewing) return;
       renewing = this.client.transaction(async tx => {
+        assertHeld();
+        const nextExpiry = localDeadline();
         const now = Date.parse(await clock(tx));
+        assertHeld();
         const res = await tx.execute(`UPDATE control_seals
           SET body_blob=?, version=version+1, updated_at=UTC_TIMESTAMP(3)
           WHERE seal_id=? AND mac=? AND updated_at > UTC_TIMESTAMP(3) - INTERVAL 30 SECOND`,
         [payload(now), lockId, token]);
-        if (!res.affectedRows) lost = true;
-      }, { retries: 5 }).catch(() => { lost = true; }).finally(() => { renewing = undefined; });
+        if (!res.affectedRows) lose();
+        return nextExpiry;
+      }, { retries: 5 }).then(nextExpiry => {
+        // A delayed commit cannot revive a lease that already expired locally.
+        assertHeld();
+        expiresLocalMs = nextExpiry;
+        clearTimeout(expiry);
+        expiry = watchExpiry();
+      }).catch(lose).finally(() => { renewing = undefined; });
     }, 10_000).unref();
     try {
-      return await run();
+      assertHeld();
+      return await run({ signal: controller.signal, assertHeld });
     } finally {
       clearInterval(heartbeat);
       await renewing;
-      if (!lost) await this.client.execute('DELETE FROM control_seals WHERE seal_id=? AND mac=?', [lockId, token]);
+      clearTimeout(expiry);
+      if (!lost) await this.client.execute('DELETE FROM control_seals WHERE seal_id=? AND mac=?', [lockId, token])
+        .catch(() => console.warn('SCOPE_LEASE_RELEASE_FAILED'));
       else console.warn('SCOPE_LEASE_LOST');
     }
   }

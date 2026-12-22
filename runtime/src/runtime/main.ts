@@ -14,6 +14,7 @@ import {
   type SessionWriterLeaseBackend,
 } from '../execution/session-store.js';
 import { ExecutionError } from '../execution/types.js';
+import type { IsolationDriver, IsolationLaunch } from '../isolation/types.js';
 import { RuntimeBridge, outcomeFromRunResult, stableMessageId } from './bridge.js';
 import {
   assertZeroExternalSecrets,
@@ -28,6 +29,7 @@ const MAX_RPC_LINE_BYTES = 16 * 1024 * 1024;
 export interface RuntimeHarnessLike {
   start(): Promise<void>;
   resumeSession(sessionId: string): Promise<unknown>;
+  session?(sessionId: string): { setWorkingDirectory(path: string): Promise<string> };
   run(input: string, options: { sessionId: string }): Promise<RunResult>;
   close(): Promise<void>;
 }
@@ -39,6 +41,9 @@ export interface RuntimeServerOptions {
   writerOwner?: string;
   leaseMs?: number;
   leaseBackend?: SessionWriterLeaseBackend;
+  isolationDriver?: IsolationDriver;
+  /** The Lab launcher has already confined this process and mounted its profile read-only. */
+  lab?: { workspace: string; maxTokens: number };
   sessionHome?: string;
   container?: boolean;
   dshBin?: string;
@@ -47,6 +52,8 @@ export interface RuntimeServerOptions {
     sessionHome: string;
     plugins: string;
     env: NodeJS.ProcessEnv;
+    dshBin?: string;
+    patches: string[];
   }) => RuntimeHarnessLike;
 }
 
@@ -55,6 +62,7 @@ interface JsonRpcRequest {
   id?: string | number | null;
   method?: unknown;
   params?: unknown;
+  result?: unknown;
 }
 
 /**
@@ -109,40 +117,28 @@ function isPartitionKey(value: unknown): value is SessionPartitionKey {
 
 function defaultCreateHarness(
   spec: ColleagueRuntimeProfileSpec,
-  launch: { sessionHome: string; plugins: string; env: NodeJS.ProcessEnv },
-  opts: {
-    container?: boolean;
-    dshBin?: string;
-    extraPatches?: string[];
-    eligible?: () => boolean | Promise<boolean>;
-  },
+  launch: Parameters<NonNullable<RuntimeServerOptions['createHarness']>>[1],
+  eligible: () => Promise<boolean>,
+  maxTokens = 8192,
 ): RuntimeHarnessLike {
-  installProfile(launch.sessionHome, launch.plugins, opts.container ?? false);
-  const patchPath = join(launch.sessionHome, 'runtime-isolation.patch.yml');
-  writeFileSync(patchPath, [
-    '- id: approval',
-    '  config:',
-    '    policy: ask',
-  ].join('\n'), { mode: 0o400 });
-  const patches = [patchPath, ...(opts.extraPatches ?? [])];
   const harness = new DeepSeekHarness({
     profile: 'colleague',
     dshHome: launch.sessionHome,
-    dshBin: opts.dshBin,
+    dshBin: launch.dshBin,
     processCwd: spec.processCwd,
     cwd: spec.logicalCwd,
-    patches,
+    patches: launch.patches,
     env: launch.env,
     provider: spec.modelProvider,
     model: spec.modelName,
-    maxTokens: 8192,
+    maxTokens,
     initializeTimeoutMs: 20_000,
     disposeEofGraceMs: 15_000,
     approvalRequests: true,
     onUserQuestion: async () => ({ cancelled: true }),
   });
   harness.client.start();
-  harness.client.onRequest(createSafeApprovalRequestHandler(opts.eligible ?? (() => false)));
+  harness.client.onRequest(createSafeApprovalRequestHandler(eligible));
   return harness;
 }
 
@@ -158,16 +154,26 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
   close(): Promise<void>;
 }> {
   const env = options.env ?? process.env;
+  if (options.lab && options.isolationDriver) throw Error('NESTED_LAB_ISOLATION');
   const spec = prepareRuntimeBootstrap(env);
   const ownsProcessCwd = !env.DETENT_RUNTIME_PROCESS_CWD?.trim();
   const safeEnv = buildZone2RuntimeEnv(env);
-  const ownedTmpRoot = options.sessionHome ? undefined : realpathSync(mkdtempSync(join(tmpdir(), 'detent-rt-')));
-  const sessionHome = options.sessionHome ?? join(ownedTmpRoot!, 'home');
-  const plugins = join(ownedTmpRoot ?? realpathSync(mkdtempSync(join(tmpdir(), 'detent-rt-plug-'))), 'plugins');
+  const ownedTmpRoot = realpathSync(mkdtempSync(join(tmpdir(), 'detent-rt-')));
+  const sessionHome = options.sessionHome ?? join(ownedTmpRoot, 'home');
+  const plugins = join(ownedTmpRoot, 'plugins');
   mkdirSync(sessionHome, { recursive: true, mode: 0o700 });
   mkdirSync(plugins, { recursive: true, mode: 0o700 });
   if (!safeEnv.HOME) safeEnv.HOME = sessionHome;
-  if (!safeEnv.TMPDIR) safeEnv.TMPDIR = ownedTmpRoot ?? tmpdir();
+  if (!safeEnv.TMPDIR) safeEnv.TMPDIR = ownedTmpRoot;
+  if (options.lab) {
+    // Only the offline container relay can supply these proxy variables.
+    const proxy = env.HTTP_PROXY;
+    if (env.DETENT_ARTIFACT_PROXY_SOCKET && proxy && /^http:\/\/127\.0\.0\.1:\d+$/.test(proxy)) {
+      for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
+        safeEnv[key] = safeEnv[key.toLowerCase()] = key === 'NO_PROXY' ? '127.0.0.1,localhost,::1' : proxy;
+      }
+    }
+  }
 
   const secrets = [env.DETENT_MODEL_SESSION_TOKEN ?? '', env.DETENT_OBSERVE_TOKEN ?? ''].filter(Boolean);
   const writerOwner = options.writerOwner ?? `detent-runtime-${randomUUID()}`;
@@ -178,6 +184,7 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
   let harness: RuntimeHarnessLike | undefined;
+  let isolation: IsolationLaunch | undefined;
   let started = false;
   let closing = false;
   let activeTurnCheck: (() => Promise<boolean>) | undefined;
@@ -186,21 +193,62 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
     resolveClosed = resolveDone;
   });
 
+  const checks = new Map<string, (ok: boolean) => void>();
   const isApprovalEligible = async (): Promise<boolean> => {
     if (closing || !activeTurnCheck) return false;
-    return activeTurnCheck();
+    const check = activeTurnCheck;
+    if (!await check()) return false;
+    if (!options.lab) return true;
+    // Recheck eligibility with the lease holder, without handing it any tool arguments.
+    const id = randomUUID();
+    const allowed = await new Promise<boolean>(resolveCheck => {
+      const timer = setTimeout(() => checks.get(id)?.(false), 10_000);
+      checks.set(id, ok => { clearTimeout(timer); checks.delete(id); resolveCheck(ok); });
+      writeMessage({ jsonrpc: '2.0', id, method: 'runtime/eligible' });
+    });
+    return allowed && !closing && check === activeTurnCheck && await check();
   };
 
   const ensureHarness = async (): Promise<RuntimeHarnessLike> => {
+    if (closing) throw Error('RUNTIME_CLOSING');
     if (!harness) {
+      const patches = [...options.extraPatches ?? []];
+      if (!options.lab && (!options.createHarness || options.isolationDriver)) {
+        const driver = options.isolationDriver;
+        const profile = installProfile(sessionHome, plugins, options.container ?? driver?.platform === 'linux');
+        const patchPath = join(ownedTmpRoot, 'runtime-isolation.patch.yml');
+        writeFileSync(patchPath, [
+          ...(driver ? ['- id: sandbox-policy', '  config:', '    mode: danger-full-access',
+            '    workspaceRoot: ' + JSON.stringify(spec.logicalCwd)] : []),
+          '- id: approval', '  config:', '    policy: ask',
+        ].join('\n'), { mode: 0o400 });
+        patches.unshift(patchPath);
+        if (driver) {
+          const tmpDir = join(ownedTmpRoot, 'tmp');
+          mkdirSync(tmpDir, { mode: 0o700 });
+          safeEnv.TMPDIR = tmpDir;
+          safeEnv.HOME = sessionHome;
+          const instructions = safeEnv.DETENT_CONTEXT_FILE ?? join(ownedTmpRoot, 'context.json');
+          if (!safeEnv.DETENT_CONTEXT_FILE) writeFileSync(instructions, '{}', { mode: 0o400 });
+          isolation = driver.prepareLaunch({
+            workspace: spec.logicalCwd, sessionHome, tmpDir, instructions, patches,
+            readonlyPaths: [plugins, join(profile, 'package.json'), join(profile, 'cordis.patch.yml')],
+            skillsDir: spec.bundledSkillDir ?? safeEnv.DETENT_SKILLS_DIR,
+            artifactProxySocket: safeEnv.DETENT_ARTIFACT_PROXY_SOCKET,
+            allowedEndpoints: [spec.modelProxyUrl, spec.observeUrl].flatMap(raw => {
+              if (!raw) return [];
+              const url = new URL(raw);
+              return [{ host: url.hostname === '[::1]' ? '::1' : url.hostname,
+                port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) }];
+            }),
+          });
+          patches.push(...isolation.extraPatches);
+        }
+      }
+      const launch = { sessionHome, plugins, env: safeEnv, dshBin: isolation?.dshBin ?? options.dshBin, patches };
       harness = options.createHarness
-        ? options.createHarness(spec, { sessionHome, plugins, env: safeEnv })
-        : defaultCreateHarness(spec, { sessionHome, plugins, env: safeEnv }, {
-          container: options.container,
-          dshBin: options.dshBin,
-          extraPatches: options.extraPatches,
-          eligible: isApprovalEligible,
-        });
+        ? options.createHarness(spec, launch)
+        : defaultCreateHarness(spec, launch, isApprovalEligible, options.lab?.maxTokens);
     }
     if (!started) {
       await harness.start();
@@ -218,12 +266,17 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
     if (closing) return closed;
     closing = true;
     try {
-      if (harness && started) await harness.close();
+      for (const finish of checks.values()) finish(false);
+      await harness?.close();
     } finally {
       rl.close();
-      if (ownedTmpRoot) rmSync(ownedTmpRoot, { recursive: true, force: true });
-      if (ownsProcessCwd) rmSync(spec.processCwd, { recursive: true, force: true });
-      resolveClosed();
+      try { isolation?.cleanup(); }
+      finally {
+        try {
+          rmSync(ownedTmpRoot, { recursive: true, force: true });
+          if (ownsProcessCwd) rmSync(spec.processCwd, { recursive: true, force: true });
+        } finally { resolveClosed(); }
+      }
     }
   };
 
@@ -237,6 +290,7 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
     try {
       switch (req.method) {
         case 'runtime/health': {
+          if (params.start === true) await ensureHarness();
           writeMessage({
             jsonrpc: '2.0',
             id,
@@ -255,7 +309,14 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
           const sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
           if (!sessionId) throw new ExecutionError('INVALID_PARAMS', 'sessionId is required');
           const rt = await ensureHarness();
-          await rt.resumeSession(sessionId);
+          if (!options.lab || params.restore === true) {
+            try { await rt.resumeSession(sessionId); }
+            catch (error) {
+              if (!options.lab || !(error instanceof Error) || error.message !== 'session "' + sessionId + '" not found') throw error;
+            }
+          }
+          if (options.lab && await rt.session?.(sessionId).setWorkingDirectory(options.lab.workspace) !== options.lab.workspace)
+            throw Error('WORKSPACE_MISMATCH');
           writeMessage({ jsonrpc: '2.0', id, result: { ok: true, sessionId } });
           return;
         }
@@ -338,6 +399,7 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
               deduplicated: false,
               dshMessageId: admitted.dshMessageId,
               sessionWriterEpoch: admitted.sessionWriterEpoch,
+              finishReason: runResult.finishReason,
               outcome,
             },
           });
@@ -411,9 +473,18 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
     }
     let parsed: JsonRpcRequest;
     try {
-      parsed = JSON.parse(line) as JsonRpcRequest;
+      parsed = JSON.parse(line) ?? {};
     } catch {
       writeMessage({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'Invalid JSON' } });
+      return;
+    }
+    if (parsed?.jsonrpc === '2.0' && typeof parsed.id === 'string' && checks.has(parsed.id)) {
+      checks.get(parsed.id)!(parsed.result === true);
+      return;
+    }
+    // Lab cancellation must be able to close a harness while its turn is still running.
+    if (options.lab && parsed.method === 'runtime/close') {
+      void handleRequest(parsed);
       return;
     }
     chain = chain.then(() => handleRequest(parsed));
@@ -425,8 +496,18 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
   return { spec, closed, close };
 }
 
+function cliOptions(): RuntimeServerOptions {
+  if (process.argv[2] !== '--lab') return { env: process.env };
+  const [, , , workspace, logicalCwd, limit, ...extraPatches] = process.argv;
+  const maxTokens = Number(limit);
+  if (!process.env.DSH_HOME || !workspace || !logicalCwd || !extraPatches.length ||
+      !Number.isSafeInteger(maxTokens) || maxTokens < 1) throw Error('INVALID_LAB_LAUNCH');
+  return { env: { ...process.env, DETENT_LOGICAL_CWD: logicalCwd },
+    sessionHome: process.env.DSH_HOME, lab: { workspace, maxTokens }, extraPatches };
+}
+
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  startRuntimeServer({ env: process.env }).then(server => {
+  startRuntimeServer(cliOptions()).then(server => {
     const shutdown = () => {
       void server.close();
     };

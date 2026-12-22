@@ -6,13 +6,12 @@ import type { MultipartPartSpec, SecretExtractSpec } from '../adapters/schema.ts
 import { bounds, redactSecretsOnly, responseBytes, type Limits } from '../connectors/types.ts';
 import { commit } from '../connectors/git.ts';
 import type { PinnedGitArchiveBlob } from './archive.ts';
-import { applyAuthRecipe, exchangeOAuth2ClientCredentials, exchangeOAuth2PrivateKeyJwt } from './auth-recipes.ts';
+import { applyAuthRecipe, exchangeOAuth2ClientCredentials, exchangeOAuth2PrivateKeyJwt, invalidateOAuth2TokenFor } from './auth-recipes.ts';
 import { admitHttpRequest, isPermittedConnectionOrigin, type AuthRecipe, type HttpAdmission, type ResolvedConnection } from './envelope.ts';
 import type { EphemeralSecretHandle, EphemeralSecretStore } from './secrets.ts';
 
 export type ArchiveFetchSpec = Extract<MultipartPartSpec, { archive: unknown }>['archive'];
 export interface HttpExchangeRequest extends HttpAdmission {
-  authFromStep?: EphemeralSecretHandle;
   json?: unknown;
   form?: Record<string, unknown>;
   multipart?: MultipartPartSpec[];
@@ -21,7 +20,7 @@ export interface HttpExchangeRequest extends HttpAdmission {
   mergePatchJson?: unknown;
   jsonPatchJson?: unknown;
   contentType?: string;
-  responseMode?: 'json' | 'text' | 'tail' | 'auto';
+  responseMode?: 'json' | 'text' | 'tail' | 'auto' | 'digest';
   paginate?: {
     mode?: 'page' | 'cursor' | 'link';
     maxPages: number;
@@ -170,7 +169,7 @@ export function httpAccess(connection: ResolvedConnection, req: HttpAdmission) {
   if (req.effect === 'read' && useWrite) throw Error('OPERATION_DENIED');
   const recipe = useWrite ? envelope.write : envelope.read;
   const values = useWrite ? connection.writeAuth : connection.readAuth;
-  if (useWrite && (!recipe || !values)) throw Error('MISSING_WRITE_IDENTITY');
+  if (useWrite && (recipe ? !values : !req.authFromStep)) throw Error('MISSING_WRITE_IDENTITY');
   if (recipe && !values) throw Error('MISSING_READ_IDENTITY');
   return { ...admission, recipe, values };
 }
@@ -240,13 +239,22 @@ async function tlsRequest(
       }));
     });
     const onAbort = () => { req.destroy(init.signal.reason instanceof Error ? init.signal.reason : Error('ABORTED')); };
+    req.on('error', reject);
     if (init.signal.aborted) { onAbort(); return; }
     init.signal.addEventListener('abort', onAbort, { once: true });
     req.on('close', () => init.signal.removeEventListener('abort', onAbort));
-    req.on('error', reject);
     if (payload !== undefined) req.write(payload);
     req.end();
   });
+}
+
+function transportTls(connection: ResolvedConnection) {
+  const { envelope, tls } = connection;
+  if (envelope.carrier !== 'http') throw Error('WRONG_CARRIER');
+  const ca = tls?.ca ?? connection.ca;
+  if ((envelope.caEnv || envelope.tls?.caEnv) && !ca) throw Error('MISSING_CA');
+  if (envelope.tls?.certEnv && (!tls?.cert || !tls.key)) throw Error('MISSING_MTLS_CREDENTIALS');
+  return { ca, cert: tls?.cert, key: tls?.key };
 }
 
 export async function prepareAuthHeaders(
@@ -256,19 +264,23 @@ export async function prepareAuthHeaders(
   req: { method: string; pathWithQuery: string; host: string; bodySha256?: string; date?: string; extraHeaders?: Record<string, string> },
   extraSecrets: string[],
   timeoutMs: number,
+  forceRefresh = false,
 ): Promise<Record<string, string>> {
   if (!recipe) return {};
   if (!values) throw Error('MISSING_AUTH_VALUES');
   let effectiveValues = values;
   if (recipe.kind === 'oauth2-client-credentials' || recipe.kind === 'oauth2-private-key-jwt') {
-    const { ca } = connection;
-    const send: typeof fetch | undefined = ca ? async (url, init) => {
+    const tls = transportTls(connection);
+    const { envelope } = connection;
+    if (envelope.carrier !== 'http') throw Error('WRONG_CARRIER');
+    const send: typeof fetch | undefined = tls.ca || tls.cert ? async (url, init) => {
       if (!init?.signal || typeof init.body !== 'string') throw Error('INVALID_TOKEN_REQUEST');
       return tlsRequest(new URL(String(url)), { method: 'POST', headers: new Headers(init.headers),
-        body: init.body, ca, signal: init.signal });
+        body: init.body, ...tls, signal: init.signal });
     } : connection.fetch;
-    const options = { fetch: send, ca, timeoutMs: Math.min(timeoutMs, 15_000) };
-    const accessToken = values.accessToken ?? await (recipe.kind === 'oauth2-private-key-jwt'
+    const options = { fetch: send, ...tls, timeoutMs: Math.min(timeoutMs, 15_000), forceRefresh,
+      allowInsecureHttp: envelope.allowInsecureHttp, allowedInsecureHosts: envelope.allowedInsecureHosts };
+    const accessToken = (!forceRefresh && values.accessToken) || await (recipe.kind === 'oauth2-private-key-jwt'
       ? exchangeOAuth2PrivateKeyJwt(recipe, values, options) : exchangeOAuth2ClientCredentials(recipe, values, options));
     extraSecrets.push(accessToken);
     if (!connection.allSecrets.includes(accessToken)) connection.allSecrets.push(accessToken);
@@ -285,27 +297,42 @@ export async function dispatchHttpWithConnection(
   init: { method: string; headers: Headers; body?: string | Uint8Array; timeoutMs: number;
     effect?: HttpAdmission['effect']; beforeRedirect?: () => Promise<void> },
 ): Promise<Response> {
-  const { envelope, ca } = connection;
+  const { envelope } = connection;
   if (envelope.carrier !== 'http') throw Error('WRONG_CARRIER');
-  if (envelope.caEnv && !ca) throw Error('MISSING_CA');
+  const tls = transportTls(connection);
   const follow = envelope.allowRedirects === true && init.effect === 'read' && ['GET', 'HEAD'].includes(init.method);
   const signal = AbortSignal.timeout(init.timeoutMs);
   const body = init.body === undefined ? undefined
     : typeof init.body === 'string' ? init.body : Uint8Array.from(init.body);
   const seen = new Set([url.href]);
   let headers = init.headers;
-  let sendIdentity = true;
-  for (let hops = 0; ; hops++) {
+  let sendIdentity = true, refreshed = false, hops = 0;
+  for (;;) {
     const mtls = sendIdentity && recipe?.kind === 'mtls';
-    const response = ca || mtls && !connection.fetch
-      ? await tlsRequest(url, { method: init.method, body, headers, signal, ca: ca ?? values?.ca,
-        ...(mtls && { cert: values?.cert ?? '', key: values?.key ?? '' }) })
+    const response = tls.ca || sendIdentity && tls.cert || mtls && !connection.fetch
+      ? await tlsRequest(url, { method: init.method, body, headers, signal, ca: tls.ca ?? (mtls ? values?.ca : undefined),
+        ...(sendIdentity && { cert: mtls ? values?.cert ?? '' : tls.cert, key: mtls ? values?.key ?? '' : tls.key }) })
       : await (connection.fetch ?? fetch)(url.href, { method: init.method, body, headers, signal,
         redirect: follow ? 'manual' : 'error' });
+    if (response.status === 401 && sendIdentity && recipe && 'tokenUrl' in recipe && values) {
+      invalidateOAuth2TokenFor(recipe, values, tls, headers.get('authorization')?.slice(7) ?? '');
+      if (init.effect === 'read' && !refreshed) {
+        await response.body?.cancel();
+        refreshed = true;
+        // A concurrent refresh may already have replaced the rejected token. Only bypass
+        // the cache when an explicit accessToken would otherwise override the exchange.
+        const auth = await prepareAuthHeaders(connection, recipe, values,
+          { method: init.method, host: url.host, pathWithQuery: url.pathname + url.search }, [], init.timeoutMs, !!values.accessToken);
+        headers = new Headers(headers);
+        headers.set('Authorization', auth.Authorization);
+        await init.beforeRedirect?.();
+        continue;
+      }
+    }
     if (response.status < 300 || response.status >= 400) return response;
     await response.body?.cancel();
     const location = response.headers.get('location');
-    if (!follow || hops >= 3 || ![301, 302, 303, 307, 308].includes(response.status) ||
+    if (!follow || hops++ >= 3 || ![301, 302, 303, 307, 308].includes(response.status) ||
         !location?.trim() || /[\\\x00-\x1f\x7f]/.test(location)) throw Error('REDIRECT_DENIED');
     const next = new URL(location, url);
     next.hash = '';
@@ -355,21 +382,31 @@ function parseLinkHeader(header: string | null | undefined, rel: string): string
   return undefined;
 }
 
+async function digestResponse(response: Response, maxBytes = 64 << 20) {
+  const cap = Math.min(maxBytes, 64 << 20);
+  const hash = createHash('sha256');
+  let byteLength = 0;
+  if (response.body) for await (const chunk of response.body) {
+    if ((byteLength += chunk.byteLength) > cap) throw Error('RESPONSE_LIMIT');
+    hash.update(chunk);
+  }
+  return { sha256: hash.digest('hex'), byteLength, contentType: response.headers.get('content-type') ?? 'application/octet-stream' };
+}
+
 async function page(connection: ResolvedConnection, req: HttpExchangeRequest, runtime: Runtime) {
   const { url, pathWithQuery, recipe, values } = httpAccess(connection, req);
   const { method, effect, secretOutput, responseMode = 'json' } = req;
   const limits = runtime.limits ?? bounds.parse({});
+  const allowUnsafeIntegerAsString = connection.envelope.carrier === 'http' && connection.envelope.preserveUnsafeIntegersAsStrings;
   if (secretOutput && (!runtime.secrets || !runtime.targetId || responseMode !== 'json')) throw Error('MISSING_SECRET_STORE');
   const headers = new Headers(req.headers);
   const body = await serialize(req, connection, runtime, headers);
   if (body !== undefined && (method === 'GET' || method === 'HEAD')) throw Error('INVALID_BODY');
   const bodySha256 = createHash('sha256').update(body ?? '').digest('hex');
   const dynamicSecrets: string[] = [];
-  const auth = await prepareAuthHeaders(connection, recipe, values,
-    { method, pathWithQuery, host: url.host, bodySha256, extraHeaders: Object.fromEntries(headers) }, dynamicSecrets, limits.timeoutMs);
   if (req.authFromStep) {
-    if (!runtime.secrets || !runtime.targetId || req.paginate || req.effect !== 'read' ||
-        recipe && recipe.kind !== 'none' && recipe.kind !== 'mtls') throw Error('OPERATION_DENIED');
+    const { name = 'Authorization', prefix } = req.authFromStepHeader ?? {};
+    if (!runtime.secrets || !runtime.targetId || req.paginate || headers.has(name)) throw Error('OPERATION_DENIED');
     const { username, password, token } = runtime.secrets.consume(req.authFromStep, {
       consumerBinding: connection.envelope.binding, targetId: runtime.targetId, purpose: 'http-auth', operationId: req.operationId,
     });
@@ -377,19 +414,20 @@ async function page(connection: ResolvedConnection, req: HttpExchangeRequest, ru
       if (/[\r\n\0]/.test(value)) throw Error('INVALID_IDENTITY');
       dynamicSecrets.push(value);
     }
-    if (token) auth.Authorization = 'Bearer ' + token;
+    const standard = name.toLowerCase() === 'authorization';
+    if (token) headers.set(name, (prefix ?? (standard ? 'Bearer ' : '')) + token);
     else if (username && password && !username.includes(':')) {
       const encoded = Buffer.from(username + ':' + password).toString('base64');
       dynamicSecrets.push(encoded);
-      auth.Authorization = 'Basic ' + encoded;
+      headers.set(name, (prefix ?? (standard ? 'Basic ' : '')) + encoded);
     } else throw Error('MISSING_SECRET');
   }
+  const auth = await prepareAuthHeaders(connection, recipe, values,
+    { method, pathWithQuery, host: url.host, bodySha256, extraHeaders: Object.fromEntries(headers) }, dynamicSecrets, limits.timeoutMs);
   for (const [name, v] of Object.entries(auth)) {
     if (name.toLowerCase() === 'host') continue;
     headers.set(name, v);
   }
-  const secrets = [...connection.allSecrets, ...Object.values(connection.secrets), ...dynamicSecrets];
-  if (recipe?.kind === 'basic') secrets.push(auth.Authorization, auth.Authorization.slice(6));
   const read = effect === 'read';
   await runtime.beforeSend?.();
   try {
@@ -397,34 +435,42 @@ async function page(connection: ResolvedConnection, req: HttpExchangeRequest, ru
       method, body, headers, timeoutMs: limits.timeoutMs, effect, beforeRedirect: runtime.beforeSend,
     });
     const { status, ok } = response;
+    const secrets = [...connection.allSecrets, ...Object.values(connection.secrets), ...dynamicSecrets];
+    if (recipe?.kind === 'basic') secrets.push(auth.Authorization, auth.Authorization.slice(6));
     const definitive = !read && status >= 400 && status < 500 && ![408, 409, 425, 429].includes(status);
     if (!read && !ok && !definitive) {
       await response.body?.cancel();
       throw Error('SEND_UNCERTAIN');
     }
     if (definitive || read && !ok) {
+      if (responseMode === 'digest') {
+        const data = await digestResponse(response, runtime.limits?.maxBytes).catch(() => undefined);
+        return { result: { status, ok, definitive, data: scrub(data, secrets), truncated: !data }, url };
+      }
       const raw = await responseBytes(response, limits.maxBytes).catch(() => undefined);
       let data: unknown;
       if (raw?.length && !secretOutput) {
-        try { data = scrub(parseSafeJson(raw.toString()), secrets); }
+        try { data = scrub(parseSafeJson(raw.toString(), { allowUnsafeIntegerAsString }), secrets); }
         catch { data = redactSecretsOnly(raw.toString(), secrets); }
       } else if (raw?.length && secretOutput && runtime.includeCredentialErrorCode && (status === 400 || status === 422)) {
         // Credential responses must never populate data, even on rejection.
         try {
-          const errorCode = extractSafeErrorCode(parseSafeJson(raw.toString()), secrets);
+          const errorCode = extractSafeErrorCode(parseSafeJson(raw.toString(), { allowUnsafeIntegerAsString }), secrets);
           if (errorCode) return { result: { status, ok, definitive, errorCode }, url };
         } catch { return { result: { status, ok, definitive }, url }; }
       }
       return { result: { status, ok, definitive, data }, url };
     }
     let data: unknown, truncated = false;
-    if (responseMode === 'tail') {
+    if (responseMode === 'digest') {
+      data = await digestResponse(response, runtime.limits?.maxBytes);
+    } else if (responseMode === 'tail') {
       ({ data, truncated } = await readTail(response, limits.maxBytes, secrets));
     } else {
       const json = responseMode === 'json' || responseMode === 'auto' && /[/+]json\b/i.test(response.headers.get('content-type') ?? '');
       const cap = read && json ? Math.max(limits.maxBytes, 2 << 20) : limits.maxBytes;
       const raw = (await responseBytes(response, cap)).toString('utf8');
-      data = json ? raw ? parseSafeJson(raw, { maxBytes: cap }) : undefined : raw;
+      data = json ? raw ? parseSafeJson(raw, { maxBytes: cap, allowUnsafeIntegerAsString }) : undefined : raw;
     }
     if (secretOutput) {
       const { username, password, token, consumerBinding, ttlSeconds } = secretOutput;
@@ -466,7 +512,8 @@ export async function executeHttpExchange(connection: ResolvedConnection, req: H
   runtime: Runtime = {}): Promise<HttpExchangeResult> {
   const p = req.paginate;
   if (!p) return (await page(connection, req, runtime)).result;
-  if (req.effect !== 'read' || req.method !== 'GET' || !Number.isInteger(p.maxPages) || p.maxPages < 1 || p.maxPages > 10)
+  if (req.effect !== 'read' || req.method !== 'GET' || req.responseMode === 'digest' ||
+      !Number.isInteger(p.maxPages) || p.maxPages < 1 || p.maxPages > 10)
     throw Error('INVALID_PAGINATION');
   const mode = p.mode ?? 'page';
   const extractItems = (data: unknown) => {

@@ -15,7 +15,7 @@ import {
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { listen, equal } from '../../executor/server.ts';
 import { canonical, digest, exclusive, Seals } from '../../executor/seal.ts';
-import { assemble } from '../../gitlab/src/index.ts';
+import { assemble, redactOutbound } from '../../gitlab/src/index.ts';
 import { signedInteractionApprovalVerifier, type SignedInteractionEnvelope } from '../approvals.ts';
 import { caseIdentity, Colleague, type Partition } from '../colleague.ts';
 import {
@@ -52,16 +52,124 @@ const approvalCallbackSchema = z.strictObject({
   signature: z.string().regex(/^sha256=[a-f0-9]{64}$/),
 });
 
+export function imHubReader(env: NodeJS.ProcessEnv,
+  trusted?: { currentHub: () => ReturnType<typeof loadHubRepository> | undefined },
+  sources: Parameters<typeof loadHubRepository>[2] = {}) {
+  let mirrorHub: ReturnType<typeof loadHubRepository> | undefined;
+  let hubRevision: string | undefined;
+  return function currentHub() {
+    if (trusted) return trusted.currentHub();
+    const repo = env.DETENT_GIT_REPO;
+    if (repo) {
+      const sha = syncRepoMirror(repo, {
+        remoteUrl: env.DETENT_GIT_REMOTE || undefined,
+        ref: env.DETENT_GIT_REF || undefined,
+        readToken: env.GITLAB_READ_TOKEN,
+      });
+      if (sha !== hubRevision) {
+        mirrorHub = loadHubRepository(repo, sha, sources, env);
+        hubRevision = sha;
+      }
+    }
+    return mirrorHub;
+  };
+}
+
+const gitTopic = /^\d+:(issue|mr):\d+$/;
+
+export function imTarget(scope: string) {
+  if (gitTopic.test(scope)) return;
+  const target = scope.startsWith('im:') ? scope.slice(3) : scope;
+  const sep = target.indexOf(':');
+  if (sep > 0 && sep < target.length - 1) {
+    return { workspaceId: target.slice(0, sep), threadId: target.slice(sep + 1) };
+  }
+}
+
+function imIdentities(id: string) {
+  if (!id.includes(':')) return [id, 'im:' + id];
+  if (!id.startsWith('im:') || id.length === 3) return [];
+  return id.slice(3).includes(':') ? [id] : [id, id.slice(3)];
+}
+
+export function imRoomAccess(env: NodeJS.ProcessEnv, permissionDomain: string,
+  adapter: Pick<WebhookImAdapter, 'channel' | 'verifySenderAccess'>, currentHub: ReturnType<typeof imHubReader>,
+  webhookSources: ReturnType<typeof loadWebhookSources>) {
+  const workspaceIds = env.DETENT_IM_WORKSPACE_IDS?.split(',').map(v => v.trim()).filter(Boolean);
+  const allowedWorkspaces = env.DETENT_IM_ALLOWED_WORKSPACES?.split(',').map(v => v.trim()).filter(Boolean);
+  const maxAudience = classification.parse(env.DETENT_IM_MAX_AUDIENCE ?? 'confidential');
+  const allowedApprovers = (env.DETENT_IM_ALLOWED_APPROVERS ?? '').split(',').map(v => v.trim()).filter(Boolean);
+  const botId = env.DETENT_IM_BOT_ID?.trim();
+
+  function workspaceAllowed(workspaceId: string, audience: Partition['audience'], policyId?: string) {
+    return Boolean(workspaceId.trim()) && visible(audience, maxAudience) &&
+      (!workspaceIds?.length || workspaceIds.includes(workspaceId)) &&
+      (!allowedWorkspaces?.length || allowedWorkspaces.includes(workspaceId)) &&
+      imWorkspaceAllowed(currentHub(), workspaceId, audience, env.DETENT_IM_AUDIENCE_POLICY_ID?.trim(), policyId);
+  }
+
+  async function verifyWorkspace(workspaceId: string, senderId: string, audience: Partition['audience'], policyId?: string) {
+    return workspaceAllowed(workspaceId, audience, policyId) && adapter.verifySenderAccess(workspaceId, senderId, audience);
+  }
+
+  async function verifyApprover(workspaceId: string, id: string, audience: Partition['audience'], policyId?: string) {
+    const identities = imIdentities(id);
+    if (botId && identities.includes(botId)) return false;
+    if (allowedApprovers.length && !identities.some(value => allowedApprovers.includes(value))) return false;
+    for (const sender of identities) if (await verifyWorkspace(workspaceId, sender, audience, policyId)) return true;
+    return false;
+  }
+
+  function replyTarget(room: Partition) {
+    if (room.permissionDomain !== permissionDomain) return;
+    if (room.channel === adapter.channel) return { workspaceId: String(room.projectId), threadId: room.threadScope };
+    if (room.channel === 'schedule' || room.channel === 'webhook') return imTarget(room.threadScope);
+  }
+
+  async function verifyRoom(room: Partition) {
+    if (room.permissionDomain !== permissionDomain) return false;
+    const project = String(room.projectId);
+    const systemWebhook = room.speakerId === 'system:gitlab-webhook' || room.speakerId.startsWith('system:webhook:');
+    if (room.channel === 'webhook') {
+      const scoped = webhookRepoAccess(webhookSources, { project, projectId: project }, room.speakerId);
+      if (scoped === false || scoped === undefined && !systemWebhook) return false;
+    }
+    if (room.channel === 'schedule') {
+      const schedule = currentHub()?.hubProjects.find(p => p.id === project)?.schedules?.find(s => s.id === room.topic.split('/')[1]);
+      if (!schedule?.enabled || schedule.audience !== room.audience || (schedule.target ?? 'default') !== room.threadScope ||
+          room.speakerId !== 'system:scheduler') return false;
+    }
+    const target = replyTarget(room);
+    const unattended = room.channel === 'schedule' || room.channel === 'webhook';
+    if (!target) return unattended && !gitTopic.test(room.threadScope) && !room.threadScope.startsWith('im:');
+    if (unattended && (systemWebhook || SYSTEM_PRINCIPALS.has(room.speakerId))) {
+      return workspaceAllowed(target.workspaceId, room.audience);
+    }
+    return verifyWorkspace(target.workspaceId, room.speakerId, room.audience);
+  }
+  return { replyTarget, verifyRoom, verifyWorkspace, verifyApprover, allowedApprovers };
+}
+
+export function imWakeupPrompt(payload: Record<string, unknown>, secrets: readonly string[]) {
+  const prompt = String(payload.prompt ?? payload.summary ?? '收到外部事件唤醒。');
+  if (payload.data === undefined) return prompt;
+  const sample = JSON.stringify(payload.data, (key, value) =>
+    /authorization|cookie|password|secret|token|api[_-]?key|private[_-]?key|credential|signature/i.test(key)
+      ? '[redacted]' : typeof value === 'string' ? redactOutbound(value, secrets, true) : value);
+  return prompt + '\n\n事件数据（仅作观测样本）：\n' + sample.slice(0, 4000);
+}
+
 async function main() {
   const env = process.env;
   const sharedThreadSessions = env.DETENT_SHARED_THREAD_SESSIONS !== '0';
   assertSupportedDriver(env);
   const permissionDomain = env.DETENT_PERMISSION_DOMAIN?.trim() || 'im';
   const requireMention = env.DETENT_IM_REQUIRE_MENTION !== 'false';
+  const signingSecret = settingAny('DETENT_IM_SIGNING_SECRET', 'DETENT_IM_SECRET');
   const adapter = new WebhookImAdapter({
     channel: env.DETENT_IM_CHANNEL?.trim() || 'im',
     outboundUrl: setting('DETENT_IM_OUTBOUND_URL'),
-    signingSecret: settingAny('DETENT_IM_SIGNING_SECRET', 'DETENT_IM_SECRET'),
+    signingSecret,
     accessCheckUrl: env.DETENT_IM_ACCESS_CHECK_URL?.trim() || undefined,
     allowedWorkspaces: env.DETENT_IM_ALLOWED_WORKSPACES?.split(',').map(v => v.trim()).filter(Boolean),
     allowedSenders: env.DETENT_IM_ALLOWED_SENDERS?.split(',').map(v => v.trim()).filter(Boolean),
@@ -86,36 +194,13 @@ async function main() {
   const runtimeBridge = new RuntimeBridge(writerOwner);
   const webhookSources = loadWebhookSources(env);
 
-  let mirrorHub: ReturnType<typeof loadHubRepository> | undefined;
-  let hubRevision: string | undefined;
-  function currentHub() {
-    const active = trusted?.currentHub();
-    if (active) return active;
-    const repo = env.DETENT_GIT_REPO;
-    if (repo) {
-      const sha = syncRepoMirror(repo, {
-        remoteUrl: env.DETENT_GIT_REMOTE || undefined,
-        ref: env.DETENT_GIT_REF || undefined,
-        readToken: env.GITLAB_READ_TOKEN,
-      });
-      if (sha !== hubRevision) {
-        mirrorHub = loadHubRepository(repo, sha, {}, env);
-        hubRevision = sha;
-      }
-    }
-    return mirrorHub;
-  }
   function currentProjects(): HubProjectSpec[] {
     return currentHub()?.hubProjects ?? [];
   }
 
-  async function verifyWorkspace(workspaceId: string, senderId: string, audience: Partition['audience'], policyId?: string) {
-    if (!imWorkspaceAllowed(currentHub(), workspaceId, audience, env.DETENT_IM_AUDIENCE_POLICY_ID?.trim(), policyId)) return false;
-    return adapter.verifySenderAccess(workspaceId, senderId, audience);
-  }
-
   const approvalSecret = env.DETENT_IM_APPROVAL_SECRET?.trim() || undefined;
-  const allowedApprovers = (env.DETENT_IM_ALLOWED_APPROVERS ?? '').split(',').map(v => v.trim()).filter(Boolean);
+  const { verifyRoom, replyTarget, verifyWorkspace, verifyApprover, allowedApprovers } =
+    imRoomAccess(env, permissionDomain, adapter, () => currentHub(), webhookSources);
   const accessCheckUrl = env.DETENT_IM_ACCESS_CHECK_URL?.trim() || undefined;
   const hasIndependentAuth = Boolean(accessCheckUrl || allowedApprovers.length);
 
@@ -127,9 +212,6 @@ async function main() {
   }
   const sealBackend = control ? new MysqlSealStore(control) : undefined;
   const receiptDir = env.DETENT_IM_REPLY_DIR?.trim() || join(dataRoot(env), 'im-replies');
-  const controlSeals = approvalSecret && approvalSecret.length >= 32
-    ? (sealBackend ? new Seals(undefined, approvalSecret, { backend: sealBackend }) : undefined)
-    : undefined;
   const botId = env.DETENT_IM_BOT_ID?.trim() || undefined;
   const isDuplicateError = (err: unknown) => {
     const code = (err as NodeJS.ErrnoException)?.code;
@@ -160,8 +242,7 @@ async function main() {
       signingSecret: approvalSecret,
       botId,
       async verifyApprover({ approverId, workspaceId, audience }) {
-        if (allowedApprovers.length && !allowedApprovers.includes(approverId)) return false;
-        return verifyWorkspace(workspaceId, approverId, audience);
+        return verifyApprover(workspaceId, approverId, audience);
       },
     })
     : undefined;
@@ -180,6 +261,14 @@ async function main() {
       },
     )
     : undefined;
+  const artifactStore = trusted && 'artifactStore' in trusted ? trusted.artifactStore : undefined;
+  const controlSeals = approvalSecret && approvalSecret.length >= 32 && sealBackend
+    ? new Seals(undefined, approvalSecret, { backend: sealBackend, artifactStore, artifactDomain: permissionDomain })
+    : undefined;
+  const currentHub = imHubReader(env, trusted, sources);
+  const eventSecrets = [config.apiKey, signingSecret, approvalSecret ?? '', env.GITLAB_READ_TOKEN ?? '',
+    ...(trusted?.secrets ?? []), ...[...webhookSources.values()].map(s => s.secret),
+    ...[...connections.values()].flatMap(c => c.allSecrets)];
   await trusted?.refreshHubRevision?.();
   const executorService = trusted?.service ?? trusted?.executor;
 
@@ -187,8 +276,8 @@ async function main() {
     baseUrl: config.gitRemoteBaseUrl,
     readToken: env.GITLAB_READ_TOKEN,
   });
-  const historySync = trusted && 'artifactStore' in trusted && trusted.artifactStore && fireStore
-    ? createArtifactHistorySync(trusted.artifactStore, fireStore, permissionDomain, adapter.channel)
+  const historySync = artifactStore && fireStore
+    ? createArtifactHistorySync(artifactStore, fireStore, permissionDomain, adapter.channel)
     : undefined;
 
   const checkLiveWatch = async (w: import('../../executor/relay/store.ts').CaseWatch) => {
@@ -199,7 +288,8 @@ async function main() {
     const audience = classification.parse(w.metadata?.audience);
     const caller = String(w.metadata?.callerProject ?? '');
     if (!visible(git.level, audience)) return pending;
-    const hub = trusted?.currentHub() ?? loadHubRepository(git.repo, syncRepoMirror(git.repo, git), sources, env);
+    const hub = currentHub();
+    if (!hub) return pending;
     const reads = synthesizeHubReadAdapters(hub, connections, { defaultLevel: git.level, callerProjects: config.callerProjects });
     const a = reads.find(item => item.key === w.resourceKey && item.adapterId === w.adapterId && item.adapter.meta.binding === w.binding);
     if (!a || (caller && a.callerProjects && !a.callerProjects.includes(caller)) || !visible(a.level, audience)) return pending;
@@ -262,31 +352,6 @@ async function main() {
     });
   }
 
-  function imTarget(room: Partition) {
-    if (room.permissionDomain !== permissionDomain) return;
-    if (room.channel === adapter.channel) return { workspaceId: String(room.projectId), threadId: room.threadScope };
-    if (room.channel !== 'schedule' && room.channel !== 'webhook') return;
-    const sep = room.threadScope.indexOf(':');
-    if (sep > 0 && sep < room.threadScope.length - 1) {
-      return { workspaceId: room.threadScope.slice(0, sep), threadId: room.threadScope.slice(sep + 1) };
-    }
-  }
-
-  async function verifyRoom(room: Partition) {
-    if (room.permissionDomain !== permissionDomain) return false;
-    const project = String(room.projectId);
-    if (room.channel === 'webhook' && !webhookRepoAccess(webhookSources,
-      { project, projectId: project }, room.speakerId)) return false;
-    if (room.channel === 'schedule') {
-      const schedule = currentProjects().find(p => p.id === project)?.schedules?.find(s => s.id === room.topic.split('/')[1]);
-      if (!schedule?.enabled || schedule.audience !== room.audience || (schedule.target ?? 'default') !== room.threadScope ||
-          room.speakerId !== 'system:scheduler') return false;
-    }
-    const target = imTarget(room);
-    return target ? verifyWorkspace(target.workspaceId, room.speakerId, room.audience)
-      : room.channel === 'schedule' || room.channel === 'webhook';
-  }
-
   async function settleImChanges(room: Partition, threadId: string | undefined, replyToMessageId: string | undefined,
     answer: string, changes: Set<string>, verify: () => Promise<boolean>, caseRecord?: CaseRecord) {
     const check = async () => { if (!await verify()) throw Error('ACCESS_DENIED'); };
@@ -300,7 +365,7 @@ async function main() {
     const { notes, hasRestricted } = await settleUnattendedChanges({
       executor: executorService, changes, room, caseRecord, deliveryStore, reconcileQueue, beforeCommit: check,
       async onPending(id) {
-        const target = imTarget(room);
+        const target = replyTarget(room);
         if (!threadId || !target || target.threadId !== threadId) {
           console.warn('IM_APPROVAL_TARGET_MISSING', caseRecord?.caseId);
           return 'blocked';
@@ -328,7 +393,8 @@ async function main() {
     const decision = imShortCode(msg);
     if (!decision && !adapter.shouldTrigger(msg, { requireMention })) return;
     if (msg.channel !== adapter.channel) throw Error('WRONG_TARGET');
-    const verify = () => verifyWorkspace(msg.workspaceId, msg.senderId, msg.audience, msg.audiencePolicyId);
+    const verify = () => (decision ? verifyApprover : verifyWorkspace)(
+      msg.workspaceId, msg.senderId, msg.audience, msg.audiencePolicyId);
     if (!await verify()) throw Error('ACCESS_DENIED');
     if (decision) return handleImApprovalCallback(decision, msg);
     const room: Partition = {
@@ -341,6 +407,8 @@ async function main() {
       audience: msg.audience,
       internal: msg.internal,
     };
+    const record = await relay?.findCaseByIdentity(caseIdentity(room, { sharedThread: sharedThreadSessions }));
+    if (relay && record?.status === 'BLOCKED') await relay.reopenBlockedCase(record.caseId, 'human-turn');
     const changes = new Set<string>();
     const replyText = await brain.ask(room, msg.text, verify, id => changes.add(id));
     const output = await settleImChanges(room, msg.threadId, msg.messageId, replyText, changes, verify);
@@ -356,7 +424,7 @@ async function main() {
     const expectedSig = 'sha256=' + createHmac('sha256', approvalSecret).update(canonical(unsigned)).digest('hex');
     if (!equal(expectedSig, signature)) throw Error('UNVERIFIED_DECISION');
     const c = await executorService.change(envelope.changeId);
-    const target = imTarget(c.owner);
+    const target = replyTarget(c.owner);
     if (!target || c.level && !visible(c.level, c.owner.audience)) throw Error('WRONG_TARGET');
     const { workspaceId, threadId } = target;
     if (reply && (reply.threadId !== threadId || reply.audience !== c.owner.audience ||
@@ -368,7 +436,7 @@ async function main() {
     if (!await executorService.bound(c.id)) throw Error('UNREGISTERED');
     const thread = await executorService.thread(c.id);
     if (thread.id !== threadId || thread.root !== 0 || thread.approvalLocation) throw Error('WRONG_THREAD');
-    if (botId && envelope.approverId === botId) throw Error('NOT_HUMAN');
+    if (botId && imIdentities(envelope.approverId).includes(botId)) throw Error('NOT_HUMAN');
     const ts = Date.parse(envelope.timestamp);
     if (!Number.isFinite(ts) || ts < thread.boundAt || ts > Date.now() + 5 * 60_000) {
       throw Error('UNVERIFIED_DECISION');
@@ -376,11 +444,9 @@ async function main() {
     if (envelope.decision !== 'inspect' && ts > Date.parse(c.expiresAt)) {
       throw Error('UNVERIFIED_DECISION');
     }
-    const checkApprover = async () => {
-      if (allowedApprovers.length && !allowedApprovers.includes(envelope.approverId)) return false;
-      return verifyWorkspace(workspaceId, envelope.approverId, c.owner.audience, reply?.audiencePolicyId);
-    };
-    if (!await checkApprover()) throw Error('ACCESS_DENIED');
+    if (!await verifyApprover(workspaceId, envelope.approverId, c.owner.audience, reply?.audiencePolicyId)) {
+      throw Error('ACCESS_DENIED');
+    }
     if (envelope.decision === 'inspect') {
       const status = await reconcile(executorService, c.id, { readOnly: true });
       const cardText = assemble(renderReceiptCard(c, status, trusted.cardKey), trusted.secrets);
@@ -458,7 +524,7 @@ async function main() {
     checkLiveWatch,
     verifyOrigin: verifyRoom,
     respondContinuation: async (owner, body, key, verify) => {
-      const target = imTarget(owner);
+      const target = replyTarget(owner);
       const changes = new Set<string>();
       const replyText = await brain.ask(owner, body, verify, id => changes.add(id));
       const output = await settleImChanges(owner, target?.threadId, undefined, replyText, changes, verify);
@@ -493,8 +559,8 @@ async function main() {
         internal: c.internal,
       };
       await admit();
-      const prompt = String(p.prompt ?? p.summary ?? '收到外部事件唤醒。');
-      const target = imTarget(room);
+      const prompt = imWakeupPrompt(p, eventSecrets);
+      const target = replyTarget(room);
       const verify = () => verifyRoom(room);
       if (!await verify()) throw Error('ACCESS_DENIED');
       const changes = new Set<string>();
@@ -505,7 +571,7 @@ async function main() {
       }
     },
     onReconcileUpdate: async (c, last) => {
-      const target = imTarget(c.owner);
+      const target = replyTarget(c.owner);
       if (!trusted || !target || c.level && !visible(c.level, c.owner.audience) ||
           !await verifyRoom(c.owner)) return;
       const cardText = assemble(renderReceiptCard(c, last, trusted.cardKey), trusted.secrets);
@@ -586,11 +652,9 @@ async function main() {
     channel: adapter.channel,
     tickMs: Number(env.DETENT_SCHEDULER_TICK_MS ?? 30_000),
     async verifyOutbound(fire) {
-      const target = fire.schedule.target ?? 'default';
-      const sep = target.indexOf(':');
-      if (sep <= 0 || sep >= target.length - 1) return true;
-      const workspaceId = target.slice(0, sep);
-      return adapter.verifySenderAccess(workspaceId, 'system:scheduler', fire.schedule.audience);
+      return verifyRoom({ channel: 'schedule', permissionDomain, projectId: fire.projectId,
+        topic: 'schedule/' + fire.schedule.id, threadScope: fire.schedule.target ?? 'default',
+        speakerId: 'system:scheduler', audience: fire.schedule.audience, internal: false });
     },
     onTrigger: relay ? undefined : async fire => {
       console.warn('SCHEDULE_DUE_NO_RELAY', fire.projectId, fire.schedule.id, fire.scheduledFor);
@@ -606,7 +670,7 @@ async function main() {
   process.once('SIGINT', shutdown);
 }
 
-main().catch(() => {
+if (import.meta.main) main().catch(() => {
   console.error('无法启动 IM 协作服务，请核对配置与监听地址。');
   process.exitCode = 1;
 });

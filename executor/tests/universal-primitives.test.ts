@@ -37,14 +37,25 @@ it('executes only pure transforms over recursively frozen input', async () => {
   expect(await runIsolatedModule('export const map = ({a}) => ({frozen:Object.isFrozen(a), n:a[0]+1})',
     'map', { a: [1] })).toEqual({ frozen: true, n: 2 });
 });
-it.each(["await fetch('https://outside.example')", "await import('node:fs')", 'process.env',
-  "eval('1')", "new Function('return 1')", 'while(true){}', 'return {__proto__:{bad:1}}',
-  'return {["__proto__"]:{bad:1}}', 'return {nested:{__proto__:{bad:1}}}', 'return {n:Infinity}', 'return {n:9007199254740993}', 'return {v:"x".repeat(2200000)}',
-  'return Array.from({length:35}).reduce(a=>({a}),{})', 'throw Error("private")',
-])('refuses isolated module %s without disclosing details', async body => {
+it.each([
+  ["await fetch('https://outside.example')", 'ISOLATE_FAILED'],
+  ["await import('node:fs')", 'IMPORT_DENIED'],
+  ['process.env', 'ISOLATE_FAILED'],
+  ["eval('1')", 'ISOLATE_FAILED'],
+  ["new Function('return 1')", 'ISOLATE_FAILED'],
+  ['while(true){}', 'ISOLATE_TIMEOUT'],
+  ['return {__proto__:{bad:1}}', 'ISOLATE_FAILED'],
+  ['return {["__proto__"]:{bad:1}}', 'ISOLATE_FAILED'],
+  ['return {nested:{__proto__:{bad:1}}}', 'ISOLATE_FAILED'],
+  ['return {n:Infinity}', 'ISOLATE_FAILED'],
+  ['return {n:9007199254740993}', 'UNSAFE_INTEGER'],
+  ['return {v:"x".repeat(2200000)}', 'JSON_LIMIT'],
+  ['return Array.from({length:35}).reduce(a=>({a}),{})', 'JSON_LIMIT'],
+  ['throw Error("private")', 'ISOLATE_FAILED'],
+])('refuses isolated module %s without disclosing details', async (body, code) => {
   const started = Date.now();
   await expect(runIsolatedModule('export default async () => {' + body + '; return {}}', 'default', {}, { timeoutMs: 300 }))
-    .rejects.toThrow(/^ISOLATE_FAILED$/);
+    .rejects.toThrow(new RegExp('^' + code + '$'));
   expect(Date.now() - started).toBeLessThan(1000);
 });
 
@@ -638,7 +649,7 @@ it('bounds dynamic dispatch and rejects unknown descriptor keys before sending',
   const run = (m: AdapterModule) => new ExchangeSession(options(m, service(fetch)), m, slots, {}).run('one', async () => {});
   await expect(run(renderModule(base, { ...sync, when: true }))).rejects.toThrow();
   expect(fetch).not.toHaveBeenCalled();
-  const m = adapterModule(base, `export const nextStep = ({steps}) =>
+  const m = adapterModule({ ...base, maxSteps: 8 }, `export const nextStep = ({steps}) =>
     ({step:{method:'POST',path:'/sync',id:'step'+Object.keys(steps).length}})`);
   await expect(run(m)).rejects.toThrow('STEP_LIMIT');
   expect(fetch).toHaveBeenCalledTimes(8);

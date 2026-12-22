@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { z } from 'zod';
 import {
   decodeUtf8, encodeJsonBlob, encodeUtf8, fromMysqlUtcDatetime, isDuplicateKey, toMysqlUtcDatetime,
   type MysqlClient, type MysqlExecutor,
@@ -53,6 +54,11 @@ export function deriveDeliveryStage(events: readonly DeliveryEventRecord[], hasP
 
 type Row = Record<string, unknown>;
 type Goal = Pick<DeliveryRecord, 'permissionDomain' | 'goalSummary'> & { acceptanceCriteria?: readonly string[] };
+export const deliveryPlan = z.strictObject({
+  goalSummary: z.string().max(1024).refine(s => s.isWellFormed() && Buffer.byteLength(s) <= 1024).optional(),
+  acceptanceCriteria: z.array(z.string().max(256).refine(s => s.isWellFormed() && Buffer.byteLength(s) <= 256))
+    .max(32).refine(items => Buffer.byteLength(JSON.stringify(items)) <= 8192),
+});
 type Evidence = Pick<DeliveryEventRecord, 'layer' | 'status' | 'source' | 'summary' | 'evidenceRef'> &
   { permissionDomain: string; observedAt?: string; eventId?: string };
 
@@ -83,7 +89,11 @@ async function lockDelivery(tx: MysqlExecutor, id: Buffer, permissionDomain: str
   if (!owner) throw Error('CASE_NOT_FOUND');
   if (decodeUtf8(owner.permission_domain) !== permissionDomain) throw Error('CASE_BINDING_MISMATCH');
   const [existing] = await tx.query('SELECT * FROM case_deliveries WHERE case_id=? FOR UPDATE', [id]);
-  if (existing) return readDelivery(existing);
+  if (existing) {
+    const delivery = readDelivery(existing);
+    if (delivery.permissionDomain !== permissionDomain) throw Error('CASE_BINDING_MISMATCH');
+    return delivery;
+  }
   await tx.execute(`INSERT INTO case_deliveries
     (case_id,permission_domain,goal_summary,acceptance_criteria_json,change_ids_json,created_at,updated_at)
     VALUES (?,?,?,?,?,UTC_TIMESTAMP(3),UTC_TIMESTAMP(3))`, [
@@ -99,6 +109,19 @@ export class DeliveryStore {
 
   ensureDelivery(caseId: string, input: Goal) {
     return this.client.transaction(tx => lockDelivery(tx, encodeUtf8(caseId, 128), input.permissionDomain, input), { retries: 5 });
+  }
+
+  async updatePlan(caseId: string, permissionDomain: string,
+    input: { goalSummary?: string; acceptanceCriteria: readonly string[] }): Promise<DeliveryRecord> {
+    const id = encodeUtf8(caseId, 128);
+    const { goalSummary, acceptanceCriteria } = deliveryPlan.parse(input);
+    return this.client.transaction(async tx => {
+      const current = await lockDelivery(tx, id, permissionDomain);
+      await tx.execute(`UPDATE case_deliveries SET goal_summary=?, acceptance_criteria_json=?, updated_at=UTC_TIMESTAMP(3)
+        WHERE case_id=?`, [encodeUtf8(goalSummary ?? current.goalSummary, 1024), encodeJsonBlob(acceptanceCriteria, 8192), id]);
+      const [row] = await tx.query('SELECT * FROM case_deliveries WHERE case_id=?', [id]);
+      return readDelivery(row);
+    }, { retries: 5 });
   }
 
   getDelivery(caseId: string) {

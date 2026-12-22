@@ -6,6 +6,11 @@ import { ExecutionError } from '../execution/types.js';
 /** Zone 1 credentials that must NEVER exist in Zone 2 (detent-runtime). */
 export const FORBIDDEN_RUNTIME_SECRETS = [
   'DEEPSEEK_API_KEY',
+  'OPENAI_API_KEY',
+  'ANTHROPIC_API_KEY',
+  'GITLAB_REPLY_KEY',
+  'BOT_TURN_KEY',
+  'GITLAB_WRITE_TOKEN',
   'GITLAB_READ_TOKEN',
   'GITLAB_COLLAB_TOKEN',
   'GITLAB_TOKEN',
@@ -16,6 +21,11 @@ export const FORBIDDEN_RUNTIME_SECRETS = [
   'MONITORING_READ_TOKEN',
   'MYSQL_PASSWORD',
   'DETENT_CONTROL_MYSQL_PASSWORD',
+  'DETENT_EGRESS_MYSQL_PASSWORD',
+  'DETENT_IM_APPROVAL_SECRET',
+  'DETENT_IM_SIGNING_SECRET',
+  'DETENT_IM_SECRET',
+  'DETENT_EXECUTOR_TOKEN',
   'DETENT_CLEARINGHOUSE_MYSQL_PASSWORD',
   'DETENT_KILL_SWITCH_MYSQL_PASSWORD',
   'DETENT_KILL_SWITCH_SECRET',
@@ -81,7 +91,7 @@ const LAB_ALLOWED_APPROVAL_TOOLS = new Set<string>([
   'schedule_create', 'schedule_list', 'schedule_delete',
   'experience_record', 'experience_revise',
   'prepare_workspace', 'register_watch', 'receipt_status',
-  'run_observe_code', 'record_delivery_evidence', 'delivery_status', 'register_watches',
+  'run_observe_code', 'record_delivery_evidence', 'delivery_status', 'register_watches', 'update_delivery_plan',
 ]);
 
 function isAllowedLabApprovalTool(toolName: string): boolean {

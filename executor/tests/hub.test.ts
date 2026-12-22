@@ -74,7 +74,7 @@ it('rejects an absent or adjacent module and disallows project claims without pr
   const { repo, commit } = repository();
   const revision = commit({ 'adapters/system/nodes/get.mjs': files['adapters/system/nodes/get.mjs'],
     'adapters/system/data.mjs': 'export const read = () => ({})' });
-  expect(() => loadHubRepository(repo, revision)).toThrow('ISOLATE_FAILED');
+  expect(() => loadHubRepository(repo, revision)).toThrow(/^IMPORT_DENIED$/);
   const priorHub = { ...loadHubRepository(repo, commit({ ...files, 'projects/one.yml': JSON.stringify(project) })), rootOwners: ['root'] };
   const nextHub = { ...loadHubRepository(repo, commit({ 'projects/one.yml': JSON.stringify({ ...project,
     resources: { one: resource } }) })), rootOwners: ['root'] };
@@ -153,15 +153,25 @@ it.each(['plans/one.json', 'plans/nested/run.mjs', 'policies/one.yml', 'policies
   expect(() => loadHubRepository(repo.repo, repo.commit({ [path]: '{}' }))).toThrow('UNSAFE_HUB_ENTRY');
 });
 
-it('rejects flow control hidden in registry metadata or identity slots', () => {
+it('keeps flow control out of free-form fields and reserves structural workflow keys', () => {
   const { repo, commit } = repository();
-  for (const key of ['steps', 'conditions', 'variables', 'rules', 'when', '$directive']) {
-    const revision = commit({ 'projects/one.json': JSON.stringify({ ...project, metadata: { [key]: ['action'] } }) });
-    expect(() => loadHubRepository(repo, revision)).toThrow('DSL_FORBIDDEN');
+  const load = (changes: object) => loadHubRepository(repo,
+    commit({ 'projects/one.json': JSON.stringify({ ...project, ...changes }) }));
+  for (const key of ['steps', 'conditions', 'condition', '$directive']) {
+    expect(() => load({ metadata: { [key]: ['action'] } })).toThrow('DSL_FORBIDDEN');
   }
   const nested = { ...resource, identity: { nested: { steps: [] } } };
-  expect(() => loadHubRepository(repo, commit({ 'projects/one.json': JSON.stringify({ ...project,
-    resources: { node: nested } }) }))).toThrow('DSL_FORBIDDEN');
+  expect(() => load({ resources: { node: nested } })).toThrow('DSL_FORBIDDEN');
+  for (const key of ['variables', 'rules', 'when']) {
+    expect(() => load({ [key]: [] })).toThrow('DSL_FORBIDDEN');
+    expect(() => load({ resources: { node: { ...resource, [key]: [] } } })).toThrow('DSL_FORBIDDEN');
+  }
+  const fields = { variables: { mode: 'fast' }, rules: ['a'], when: 'nightly' };
+  const resources = { node: { ...resource, identity: fields } };
+  expect(load({ metadata: fields, resources }).hubProjects[0]).toMatchObject({ metadata: fields, resources });
+  const unsafe = { rules: [{ password: 'bad' }] };
+  expect(() => load({ metadata: unsafe })).toThrow('INLINE_CREDENTIAL');
+  expect(() => load({ resources: { node: { ...resource, identity: unsafe } } })).toThrow('INLINE_CREDENTIAL');
 });
 
 it('requires global approval and invalidates the adapter digest when only a helper changes', () => {

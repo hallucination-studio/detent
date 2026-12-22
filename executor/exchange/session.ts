@@ -13,7 +13,8 @@ import { cliTimeout, executePinnedCli, expandCliArgs } from './cli.ts';
 import { samePathTemplate, type ConnectionRegistry } from './envelope.ts';
 import { dispatchHttpWithConnection, executeHttpExchange, extractSafeErrorCode, httpAccess, prepareAuthHeaders, scrub,
   type ArchiveFetchSpec, type HttpExchangeResult } from './http.ts';
-import type { EphemeralSecretHandle, EphemeralSecretStore } from './secrets.ts';
+import { EphemeralSecretStore, type EphemeralSecretHandle } from './secrets.ts';
+import { executeSqlRead } from './sql.ts';
 import { SshExchangeCarrier } from './ssh.ts';
 
 type Row = Record<string, unknown>;
@@ -67,6 +68,32 @@ function samples(data: unknown, times: number[]) {
 const nextResult = z.union([z.strictObject({ done: z.literal(true) }),
   z.strictObject({ step: pipelineStepSpec, done: z.literal(false).optional() })]);
 
+// A dynamic consumer may depend on intervening reads. Staged credentials cannot
+// authorize a carrier. Bind and consume the carrier handle synchronously at use.
+class SessionSecrets extends EphemeralSecretStore {
+  private consumer?: Pick<EphemeralSecretHandle, 'operationId' | 'purpose'>;
+  constructor(private readonly runtime: EphemeralSecretStore) { super(); }
+
+  selectConsumer(step: PipelineStepSpec, defaultOperation: string) {
+    this.consumer = { operationId: step.operation ?? defaultOperation, purpose: step.carrier === 'ssh' ? 'ssh-auth' : 'http-auth' };
+  }
+
+  override issue(...[spec, value]: Parameters<EphemeralSecretStore['issue']>) {
+    return super.issue({ ...spec, purpose: 'session-auth' }, value);
+  }
+
+  override consume(handle: EphemeralSecretHandle, binding: Parameters<EphemeralSecretStore['consume']>[1]) {
+    const consumer = this.consumer;
+    if (!consumer) throw Error('SECRET_BINDING_MISMATCH');
+    this.consumer = undefined;
+    const value = super.consume(handle, { ...binding, operationId: handle.operationId, purpose: 'session-auth' });
+    const bound = this.runtime.issue({ ...consumer, issuerBinding: handle.issuerBinding, consumerBinding: handle.consumerBinding,
+      targetId: handle.targetId, ttlSeconds: 1 }, value);
+    try { return this.runtime.consume(bound, binding); }
+    finally { this.runtime.revoke(bound.internalId); }
+  }
+}
+
 export function targetItems(adapter: AdapterModule, slots: Row) {
   const { units, perTarget } = adapter.meta;
   if (typeof units === 'number') {
@@ -114,7 +141,6 @@ export class ExchangeSession {
   readonly redactions: string[];
   readonly ctx: Context;
   private readonly times: number[] = [];
-  private readonly handles = new Map<string, EphemeralSecretHandle>();
   truncated = false;
   etag?: string;
   data: unknown;
@@ -143,6 +169,11 @@ export class ExchangeSession {
       if (['__proto__', 'prototype', 'constructor'].includes(step.id)) throw Error('FORBIDDEN_KEY');
       if (ids.has(step.id)) throw Error('DUPLICATE_STEP');
       ids.add(step.id);
+      if (step.carrier === 'sql') {
+        if (!reading || m.effect === 'write' || this.connection(step.binding).envelope.carrier !== 'sql')
+          throw Error('OPERATION_DENIED');
+        continue;
+      }
       const carrier = step.carrier ?? 'http';
       if (!reading && m.carrier !== 'pipeline' && (carrier !== m.carrier ||
           step.binding && step.binding !== m.binding || step.resourceType && step.resourceType !== m.resourceType))
@@ -183,6 +214,17 @@ export class ExchangeSession {
   }
 
   private async readOne(step: ReadStepSpec) {
+    if (step.carrier === 'sql') {
+      try {
+        const result = await executeSqlRead(this.connection(step.binding), { sql: step.sql, params: step.params },
+          { limits: this.options.limits, extraSecrets: this.redactions });
+        this.truncated ||= result.truncated;
+        return result.rows;
+      } catch (error) {
+        if (step.optional && error instanceof Error && error.message === 'SQL_READ_FAILED') return null;
+        throw error;
+      }
+    }
     const params = this.params();
     if (step.params) params.param = strings(step.params);
     const proofIds = [this.ctx.meta?.effectId, this.ctx.meta?.requestDigest].filter((v): v is string => typeof v === 'string');
@@ -217,7 +259,7 @@ export class ExchangeSession {
       resourceType: step.resourceType ?? this.adapter.meta.resourceType, resourceSlots: this.mappedSlots(step.resourceOverride),
       templateParams: params, rawPath: step.rawPath, query: strings(step.query), headers: strings(step.headers),
       responseMode: step.responseMode, stripSecretFields: step.stripSecretFields, paginate: step.paginate };
-    const result = await executeHttpExchange(this.connection(step.binding), req, { limits: this.limits, proofIds });
+    const result = await executeHttpExchange(this.connection(step.binding), req, { limits: this.options.limits, proofIds });
     this.etag = result.etag;
     if (!result.ok) {
       if (step.optional && result.status === 404) return null;
@@ -263,13 +305,13 @@ export class ExchangeSession {
   }
 
   private async archive(spec: ArchiveFetchSpec) {
-    const { repoSlot, binding, operation, path, commitSha, resourceType, resourceOverride, query: parameters, ...transform } = spec;
+    const { repoSlot, binding, operation, path, commitSha, resourceType, resourceOverride, query: parameters, format, ...transform } = spec;
     const oid = commit.parse(commitSha);
     const files = transform.generatedFiles;
     const generated = files && typeof files === 'object' && !Array.isArray(files)
       ? Object.fromEntries(Object.entries(files).filter(([, value]) => value !== undefined)) : files;
     const opts = {
-      ...transform, requireFiles: z.array(z.string()).optional().parse(transform.requireFiles),
+      ...transform, format, requireFiles: z.array(z.string()).optional().parse(transform.requireFiles),
       generatedFiles: z.record(z.string(), z.string()).optional().parse(generated),
       copyTopLevelDirsToParentOf: z.strictObject({ entryPath: z.string(), dirs: z.array(z.string()).nonempty() })
         .optional().parse(transform.copyTopLevelDirsToParentOf ?? undefined),
@@ -310,9 +352,14 @@ export class ExchangeSession {
     const write = m.effect === 'write';
     const dynamic = exports.includes('nextStep');
     if (dynamic && exports.includes('render')) throw Error('AMBIGUOUS_RENDER');
-    const steps = !dynamic && exports.includes('render') && ctx.phase === 'shared'
-      ? z.array(pipelineStepSpec).max(8).parse(await callAdapter(adapter, 'render', ctx, true)) : [];
+    const maxSteps = Math.min(m.maxSteps ?? 16, 64);
+    const rendered = !dynamic && exports.includes('render') && ctx.phase === 'shared'
+      ? await callAdapter(adapter, 'render', ctx, true) : [];
+    if (Array.isArray(rendered) && rendered.length > maxSteps) throw Error('STEP_LIMIT');
+    const steps = z.array(pipelineStepSpec).parse(rendered);
     this.checkSteps(steps);
+    const secrets = dynamic ? new SessionSecrets(this.options.secrets) : this.options.secrets;
+    const handles = new Map<string, EphemeralSecretHandle>();
     const issued: Row = {};
     const next = async (): Promise<PipelineStepSpec | undefined> => {
       if (!dynamic) return steps.shift();
@@ -320,18 +367,26 @@ export class ExchangeSession {
       if (!value.done) this.checkSteps([value.step]);
       return value.done ? undefined : value.step;
     };
-    let queued: PipelineStepSpec | undefined;
     try {
       for (let index = 0; ; index++) {
-        const step = queued ?? await next();
-        queued = undefined;
-        if (!step) break;
-        if (index >= 8) throw Error('STEP_LIMIT');
+        const step = await next();
+        if (!step) {
+          if (handles.size) throw Error('SECRET_BINDING_MISMATCH');
+          break;
+        }
+        if (index >= maxSteps) throw Error('STEP_LIMIT');
         const c = this.connection(step.binding);
         const outputs = ctx.steps!;
-        if (Object.hasOwn(outputs, step.id) || this.handles.has(step.id)) throw Error('DUPLICATE_STEP');
-        const authFromStep = step.authFromStep ? this.handles.get(step.authFromStep) : undefined;
-        if (step.authFromStep && !authFromStep) throw Error('MISSING_SECRET');
+        if (Object.hasOwn(outputs, step.id) || Object.hasOwn(issued, step.id)) throw Error('DUPLICATE_STEP');
+        const authFromStep = step.authFromStep ? handles.get(step.authFromStep) : undefined;
+        if (step.authFromStep && !authFromStep)
+          throw Error(Object.hasOwn(issued, step.authFromStep) ? 'SECRET_BINDING_MISMATCH' : 'MISSING_SECRET');
+        if (authFromStep && (authFromStep.consumerBinding !== c.envelope.binding || authFromStep.targetId !== targetId ||
+            c.envelope.carrier === 'ssh' && c.envelope.auth?.kind === 'static-key')) throw Error('SECRET_BINDING_MISMATCH');
+        if (authFromStep && secrets instanceof SessionSecrets) secrets.selectConsumer(step, m.id);
+        if (dynamic && handles.size && !authFromStep &&
+            (step.effect ?? ('method' in step ? ['GET', 'HEAD'].includes(step.method) ? 'read' : 'write' : m.effect)) !== 'read')
+          throw Error('SECRET_BINDING_MISMATCH');
         if (step.carrier === 'ssh') {
           const stepEffect = step.effect ?? (write ? 'write' : 'read');
           if (!write && stepEffect === 'write') throw Error('WRITE_DENIED');
@@ -344,7 +399,7 @@ export class ExchangeSession {
               ...(spec.fromResource && { value: this.resource[spec.fromResource] }) });
           const username = step.username;
           await check();
-          const ssh = await new SshExchangeCarrier(c, this.options.secrets).execute({ handle, username, command,
+          const ssh = await new SshExchangeCarrier(c, secrets).execute({ handle, username, command,
             stdin: renderStdin(step.stdin), targetId, operationId: step.operation, effect: stepEffect,
             resourceType: step.resourceType ?? m.resourceType, timeoutMs: limits.timeoutMs });
           result = {
@@ -381,7 +436,7 @@ export class ExchangeSession {
             definitiveExitCodes: step.definitiveExitCodes,
             responseMode: step.responseMode,
             timeoutMs: cliTimeout(c, limits.timeoutMs),
-          }, { beforeSend: check, extraSecrets: this.redactions, proofIds, secrets: this.options.secrets, targetId });
+          }, { beforeSend: check, extraSecrets: this.redactions, proofIds, secrets, targetId });
           const workdir = step.workdirRepo;
           let cli;
           if (workdir) {
@@ -411,14 +466,16 @@ export class ExchangeSession {
         } else {
           const effect = step.effect ?? (['GET', 'HEAD'].includes(step.method) ? 'read' : 'write');
           if (!write && effect === 'write') throw Error('WRITE_DENIED');
-          // Bind an opaque, single-use credential to its exact consumer before issuing it.
           let consumer: PipelineStepSpec | undefined;
           if (step.secretOutput) {
+            if (index >= maxSteps - 1) throw Error('SECRET_BINDING_MISMATCH');
             issued[step.id] = { issued: true };
-            if (dynamic) consumer = queued = await next();
-            else consumer = steps.find(s => s.authFromStep === step.id);
-            if (!consumer || consumer.authFromStep !== step.id || index === 7 ||
-                (consumer.binding ?? m.binding) !== step.secretOutput.consumerBinding) throw Error('SECRET_BINDING_MISMATCH');
+            if (!dynamic) {
+              const matches = steps.filter(s => s.authFromStep === step.id);
+              if (matches.length !== 1 || (matches[0].binding ?? m.binding) !== step.secretOutput.consumerBinding)
+                throw Error('SECRET_BINDING_MISMATCH');
+              consumer = matches[0];
+            }
           }
           const headers = strings(step.headers);
           if (step.idempotencyHeader) headers[step.idempotencyHeader] = digest([ctx.meta?.effectId, targetId, step.id]);
@@ -431,12 +488,16 @@ export class ExchangeSession {
             pathTemplate: step.path, rawPath: step.rawPath, contentType: step.contentType, effect,
             resourceType: step.resourceType ?? m.resourceType, resourceSlots: this.resource, templateParams: this.params(),
             query: strings(step.query), headers, responseMode: step.responseMode,
-            authFromStep, secretInjections: step.secretInjections, secretOutput: step.secretOutput },
-          { limits, secrets: this.options.secrets, targetId, consumerOperationId: consumer && (consumer.operation ?? m.id),
+            authFromStep, authFromStepHeader: step.authFromStepHeader, secretInjections: step.secretInjections, secretOutput: step.secretOutput },
+          { limits: this.options.limits, secrets, targetId, consumerOperationId: consumer && (consumer.operation ?? m.id),
             consumerPurpose: consumer && (consumer.carrier === 'ssh' ? 'ssh-auth' : 'http-auth'),
             includeCredentialErrorCode: !write,
             beforeSend: check, fetchArchive: spec => this.archive(spec) });
-          if (result.handle) { this.handles.set(step.id, result.handle); continue; }
+          if (result.handle) {
+            if (step.authFromStep) handles.delete(step.authFromStep);
+            handles.set(step.id, result.handle);
+            continue;
+          }
           // A later rejection cannot prove that an earlier mutation had no effect.
           if (!result.ok) return wrote ? { ...result, definitive: false } : result;
           wrote ||= effect === 'write';
@@ -449,6 +510,7 @@ export class ExchangeSession {
             } else if (!step.saveTask.ifPresent) throw Error('MISSING_TASK');
           }
         }
+        if (step.authFromStep) handles.delete(step.authFromStep);
         if (result.sampleHeader) this.times.push(timestamp(result.sampleHeader));
         this.truncated ||= !!result.truncated;
         this.data = outputs[step.id] = scrub(result.data ?? null, this.redactions);
@@ -456,7 +518,7 @@ export class ExchangeSession {
       }
       return result;
     } finally {
-      for (const handle of this.handles.values()) this.options.secrets.revoke(handle.internalId);
+      for (const handle of handles.values()) secrets.revoke(handle.internalId);
     }
   }
 }

@@ -56,23 +56,26 @@ export function loadSqlMigrations(dir: string): SqlMigration[] {
 
 export async function applyMigrations(client: MysqlClient, domain: string,
   migrations: readonly SqlMigration[]): Promise<string[]> {
-  const key = encodeUtf8(domain, 64);
-  await client.execute(`CREATE TABLE IF NOT EXISTS detent_schema_migrations (
-    domain VARBINARY(64) NOT NULL,
-    migration_id VARBINARY(128) NOT NULL,
-    applied_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
-    PRIMARY KEY (domain, migration_id)
-  )`);
-  const rows = await client.query('SELECT migration_id FROM detent_schema_migrations WHERE domain = ?', [key]);
-  const applied = new Set(rows.map(row => decodeUtf8(row.migration_id)));
-  const added: string[] = [];
-  for (const { id, statements } of migrations) {
-    if (applied.has(id)) continue;
-    const encoded = encodeUtf8(id, 128);
-    for (const statement of statements) await client.execute(statement);
-    await client.execute('INSERT INTO detent_schema_migrations (domain, migration_id) VALUES (?, ?)', [key, encoded]);
-    applied.add(id);
-    added.push(id);
-  }
-  return added;
+  return client.withAdvisoryLock('detent:migrate:' + domain, async tx => {
+    const exec = tx ?? client;
+    const key = encodeUtf8(domain, 64);
+    await exec.execute(`CREATE TABLE IF NOT EXISTS detent_schema_migrations (
+      domain VARBINARY(64) NOT NULL,
+      migration_id VARBINARY(128) NOT NULL,
+      applied_at DATETIME(3) NOT NULL DEFAULT CURRENT_TIMESTAMP(3),
+      PRIMARY KEY (domain, migration_id)
+    )`);
+    const rows = await exec.query('SELECT migration_id FROM detent_schema_migrations WHERE domain = ?', [key]);
+    const applied = new Set(rows.map(row => decodeUtf8(row.migration_id)));
+    const added: string[] = [];
+    for (const { id, statements } of migrations) {
+      if (applied.has(id)) continue;
+      const encoded = encodeUtf8(id, 128);
+      for (const statement of statements) await exec.execute(statement);
+      await exec.execute('INSERT INTO detent_schema_migrations (domain, migration_id) VALUES (?, ?)', [key, encoded]);
+      applied.add(id);
+      added.push(id);
+    }
+    return added;
+  });
 }

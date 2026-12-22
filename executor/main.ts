@@ -50,7 +50,13 @@ async function main() {
       await local.close();
       throw error;
     });
+  const reload = () => {
+    try { local.refreshConnections(); }
+    catch { console.warn('CONNECTION_RELOAD_FAILED'); }
+  };
+  if (env.DETENT_CONNECTIONS_FILE) process.on('SIGHUP', reload);
   const shutdown = async () => {
+    process.off('SIGHUP', reload);
     clearInterval(refreshTimer);
     server.close();
     await refreshing;

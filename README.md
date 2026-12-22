@@ -97,7 +97,7 @@ npm run build
 npm test
 ```
 
-`npm run check` 汇总 `typecheck`、`deadcode`、`lint:guard`、`build` 与零外部依赖的 `test:unit`（`pre-commit` 运行此入口，离线/内网不可达时也可正常提交；`knip.json` 不含 `*/index.ts` barrel 入口或 `cron-parser` ignore，`scripts/lint-guard.ts` 同步强制检验 `knip.json`、`detent-cas-v1` 生产耦合、`ALLOW_UNVERIFIED_RELOAD`、占位标记与 `*.integration.test.ts` 命名）。`npm run test:integration`（以及汇总两层的 `npm run check:full`、CI 全量 `npm test`）运行 6 个真实 MySQL 8 集成测试文件（`*.integration.test.ts`），需要启用 TLS 的 MySQL 8 专用实例及按 [.env.example](.env.example) 配置的开发态 `MYSQL_*`（测试账号须能创建和删除临时 `detent_test_*` 库）。真实 DSH 端到端测试在回环端口启动确定性 Messages SSE、MCP 和测试源。独立盲测与 `order_api` 全生命周期北极星验收仍需要真实模型、真实外部系统与外部保管的未知样本。
+`npm run check` 汇总 `typecheck`、`deadcode`、`lint:guard`、`build` 与零外部依赖的 `test:unit`（`pre-commit` 运行此入口，离线/内网不可达时也可正常提交；`knip.json` 不含 `*/index.ts` barrel 入口或 `cron-parser` ignore，`scripts/lint-guard.ts` 同步强制检验 `knip.json`、`detent-cas-v1` 生产耦合、`ALLOW_UNVERIFIED_RELOAD`、占位标记与 `*.integration.test.ts` 命名）。`npm run test:integration`（以及汇总两层的 `npm run check:full`、CI 全量 `npm test`）运行 9 个真实 MySQL 8 集成测试文件（`*.integration.test.ts`），需要启用 TLS 的 MySQL 8 专用实例及按 [.env.example](.env.example) 配置的开发态 `MYSQL_*`（测试账号须能创建和删除临时 `detent_test_*` 库）。真实 DSH 端到端测试在回环端口启动确定性 Messages SSE、MCP 和测试源。独立盲测与 `order_api` 全生命周期北极星验收仍需要真实模型、真实外部系统与外部保管的未知样本。
 
 不允许监听回环端口时，可单独复跑 [Step 3 对照实验和冻结验收](docs/ROADMAP.md#step-3--证明它真的在成长)。
 

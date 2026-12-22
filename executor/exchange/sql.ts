@@ -1,7 +1,7 @@
 import { createConnection, type RowDataPacket } from 'mysql2/promise';
 import { assertSafeJsonValue } from '../adapters/json-safety.ts';
 import type { Limits } from '../connectors/types.ts';
-import type { ResolvedConnection } from './envelope.ts';
+import { sqlDialect, type ResolvedConnection } from './envelope.ts';
 import { scrub } from './http.ts';
 
 type Parameter = string | number | boolean | null;
@@ -14,7 +14,7 @@ export interface SqlQueryResult {
   truncated: boolean;
 }
 export type SqlRunner = (request: SqlQueryRequest & {
-  host: string; port: number; database: string; user: string; password: string; ca?: string;
+  host: string; port: number; database: string; user: string; password: string; ca?: string; requireTls?: boolean;
   readOnly: true; timeoutMs: number; maxRows: number; maxBytes: number;
   allowedSchemas?: readonly string[];
 }) => Promise<{ rows: readonly unknown[]; truncated?: boolean }>;
@@ -59,9 +59,19 @@ function validateQuery(sql: string, database: string, schemas?: readonly string[
     tokens.push(part === "'" ? '?' : part + content + part);
   }
   const [first] = tokens;
-  if (!first || !/^(?:SELECT|SHOW|DESCRIBE|EXPLAIN)$/i.test(first) ||
+  if (!first || !/^(?:SELECT|SHOW|DESCRIBE|EXPLAIN|WITH)$/i.test(first) ||
       tokens.some(t => forbiddenTokens.has(t.toUpperCase())) ||
-      /\bFOR SHARE\b/i.test(tokens.join(' '))) throw Error('SQL_READ_ONLY');
+      /\bFOR\s+(?:SHARE|UPDATE)\b/i.test(tokens.join(' '))) throw Error('SQL_READ_ONLY');
+  if (/^WITH$/i.test(first)) {
+    // A SELECT inside the CTE alone does not make the outer statement a read.
+    let depth = 0, select = false;
+    for (const part of tokens) {
+      if (part === '(') depth++;
+      if (part === ')') depth--;
+      if (depth === 0 && /^SELECT$/i.test(part)) select = true;
+    }
+    if (!select) throw Error('SQL_READ_ONLY');
+  }
   if (!schemas) return;
   const check = (name: string) => {
     if (!schemas.includes(name)) throw Error('SCHEMA_DENIED');
@@ -79,9 +89,9 @@ function validateQuery(sql: string, database: string, schemas?: readonly string[
   }
 }
 
-const mysqlRead: SqlRunner = async ({ host, port, database, user, password, ca, timeoutMs, maxRows, sql, params }) => {
+const mysqlRead: SqlRunner = async ({ host, port, database, user, password, ca, requireTls, timeoutMs, maxRows, sql, params }) => {
   const client = await createConnection({ host, port, database, user, password, multipleStatements: false,
-    connectTimeout: timeoutMs, ssl: ca ? { ca, rejectUnauthorized: true } : undefined,
+    connectTimeout: timeoutMs, ssl: ca ? { ca, rejectUnauthorized: true } : requireTls ? { rejectUnauthorized: true } : undefined,
     supportBigNumbers: true, bigNumberStrings: true, dateStrings: true });
   const command = (sql: string) => client.query({ sql, timeout: timeoutMs });
   try {
@@ -95,6 +105,18 @@ const mysqlRead: SqlRunner = async ({ host, port, database, user, password, ca, 
   }
 };
 
+const drivers = new Map<string, SqlRunner>([['mysql', mysqlRead]]);
+
+export function registerSqlReadDriver(dialect: string, runner: SqlRunner): void {
+  if (!sqlDialect.safeParse(dialect).success || typeof runner !== 'function') throw Error('INVALID_SQL_DRIVER');
+  drivers.set(dialect, runner);
+}
+
+export function getSqlReadDriver(dialect: string): SqlRunner | undefined {
+  if (!sqlDialect.safeParse(dialect).success) throw Error('INVALID_SQL_DRIVER');
+  return drivers.get(dialect);
+}
+
 export async function executeSqlRead(connection: ResolvedConnection, req: SqlQueryRequest,
   options: { limits?: Partial<Limits>; extraSecrets?: readonly string[] } = {}): Promise<SqlQueryResult> {
   const { envelope, readAuth, ca } = connection;
@@ -104,7 +126,7 @@ export async function executeSqlRead(connection: ResolvedConnection, req: SqlQue
   const params = req.params ?? [];
   if (!Array.isArray(params) || params.some(p => p !== null && typeof p !== 'boolean' && typeof p !== 'string' &&
       (typeof p !== 'number' || !Number.isFinite(p)))) throw Error('INVALID_SQL_PARAMS');
-  const run = connection.sqlRunner ?? (envelope.dialect === 'mysql' ? mysqlRead : undefined);
+  const run = connection.sqlRunner ?? getSqlReadDriver(envelope.dialect);
   if (!run) throw Error('SQL_RUNNER_REQUIRED');
   if (!readAuth?.username || !readAuth.password || envelope.sslCaEnv && !ca) throw Error('MISSING_READ_IDENTITY');
   const timeoutMs = Math.min(envelope.defaultTimeoutMs, options.limits?.timeoutMs ?? Infinity);
@@ -114,7 +136,7 @@ export async function executeSqlRead(connection: ResolvedConnection, req: SqlQue
   const secrets = [...connection.allSecrets, readAuth.password, ...options.extraSecrets ?? []];
   try {
     const result = await run({ sql: req.sql, params, host, port, database, user: readAuth.username, password: readAuth.password,
-      ca, readOnly: true, timeoutMs, maxRows, maxBytes, allowedSchemas });
+      ca, requireTls: envelope.requireTls, readOnly: true, timeoutMs, maxRows, maxBytes, allowedSchemas });
     if (!Array.isArray(result.rows)) throw Error('INVALID_RESULT');
     const rows: unknown[] = [];
     let bytes = 2;

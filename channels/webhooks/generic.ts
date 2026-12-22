@@ -189,8 +189,8 @@ export async function dispatchGenericWebhook(
     const hits = new Map<string, CaseRecord>();
     const found = await deps.relay.findCasesByWatch({
       kind: 'adapter',
-      binding,
-      ...(spec.adapterId ? { adapterId: spec.adapterId } : {}),
+      // A binding equality in SQL would hide legacy watches identified by adapter alone.
+      ...(spec.adapterId ? { adapterId: spec.adapterId } : { binding }),
       ...(spec.projectId !== undefined ? { projectId: spec.projectId } : {}),
       ...(targetId ? { targetId } : {}),
       ...(sha ? { sha } : {}),
@@ -201,11 +201,12 @@ export async function dispatchGenericWebhook(
       if (c.permissionDomain !== deps.permissionDomain) continue;
       const matching = c.watches.filter(w =>
         w.kind === 'adapter' &&
-        (w.binding === binding || (!w.binding && w.adapterId === spec.adapterId)) &&
+        (w.binding === binding || (!w.binding && spec.adapterId !== undefined && w.adapterId === spec.adapterId)) &&
         (!spec.adapterId || w.adapterId === spec.adapterId) &&
         (spec.projectId === undefined || String(w.projectId) === String(spec.projectId)) &&
         (!w.targetSha || w.targetSha === sha) &&
-        ((!spec.targetIdPath && !spec.shaPath) || w.targetId === targetId || (!!sha && w.targetSha === sha)),
+        ((!spec.targetIdPath && !spec.shaPath) || (targetId !== undefined && w.targetId === targetId) ||
+          (!!sha && w.targetSha === sha && !(targetId !== undefined && w.targetId !== targetId))),
       );
       const [first, ...others] = matching;
       if (!first) continue;

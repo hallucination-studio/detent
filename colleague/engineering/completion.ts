@@ -30,6 +30,8 @@ export class Review {
   private modified = false;
   private dirty = false;
   private waiting = false;
+  private pendingAcceptance = false;
+  private pendingApproval = false;
   private gaps = new Map<string, string>();
   private raised = new Set<string>();
   private field = new FieldMap();
@@ -52,14 +54,24 @@ export class Review {
     const tool = name.replace(/^mcp__observe__/, '');
     if (tool === 'register_watch' || tool === 'register_watches') {
       const fact = this.field.record(raw, '');
-      if (!isError && (!fact || fact.status === 'verified_available')) this.waiting = true;
+      if (!isError && (!fact || fact.status === 'verified_available')) {
+        const data = fact && JSON.parse(raw).data;
+        if (!fact || data?.watchId || data?.watchIds?.length) {
+          this.waiting = true;
+          this.pendingAcceptance = false;
+        }
+      }
       return;
     }
     if (tool === 'record_delivery_evidence') {
       const fact = this.field.record(raw, '');
       if (isError || fact && fact.status !== 'verified_available')
         this.gaps.set(tool, '交付证据未确认写入，请说明缺口，执行结果以可信回执为准。');
-      else this.gaps.delete(tool);
+      else {
+        this.gaps.delete(tool);
+        const recorded = fact && JSON.parse(raw).data;
+        if (recorded?.layer === 'business' && recorded.status === 'pass') this.pendingAcceptance = false;
+      }
       return;
     }
     if (name === 'write' || name === 'edit' || name === 'apply_patch' || name === 'str_replace_editor') {
@@ -84,6 +96,18 @@ export class Review {
     if (name.startsWith('mcp__observe__') || name === 'prepare_workspace') {
       const fact = this.field.record(raw, '');
       if (!fact) return;
+      if (!isError && fact.status === 'verified_available' &&
+          ['update_delivery_plan', 'delivery_status', 'prepare', 'prepare_workspace'].includes(tool)) {
+        const data = JSON.parse(raw).data;
+        if (tool === 'update_delivery_plan' && Array.isArray(data?.acceptanceCriteria) && data.acceptanceCriteria.length)
+          this.pendingAcceptance = true;
+        if (tool === 'delivery_status' && data?.stage === 'pending_acceptance') this.pendingAcceptance = true;
+        if (tool === 'delivery_status' && data?.stage === 'done') this.pendingAcceptance = false;
+        if ((tool === 'prepare' || tool === 'prepare_workspace') && data?.id) {
+          this.pendingApproval = true;
+          this.pendingAcceptance = false;
+        }
+      }
       if (fact.status === 'conflicting_evidence') this.gaps.set(fact.key, '证据矛盾，需并列来源核对采样口径');
       else if (fact.status === 'discovered_unverified' && fact.gap) this.gaps.set(fact.key, fact.gap);
       else this.gaps.delete(fact.key);
@@ -100,6 +124,8 @@ export class Review {
       item => item.result === 'fail' || item.result === 'unknown',
     );
     const gaps = [...this.gaps].map(([key, reason]) => key + ' ' + reason);
+    if (this.pendingAcceptance && !this.pendingApproval)
+      gaps.push('尚有未完成验收的交付条件或待回读业务结果，请补齐独立业务/运行态验收证据，或如实说明阻塞缺口。');
     if (this.dirty) {
       gaps.unshift('最后一次修改后尚未验证，请原样重跑失败样本和未受影响的对照。');
     } else if (unpassedEvidence.length > 0) {

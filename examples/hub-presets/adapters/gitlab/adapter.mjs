@@ -74,7 +74,7 @@ function opened({ input, resource, reads: { mr, source } }) {
 export function planMergeMr(ctx) {
   const { input, resource, reads: { mr, source, target, lastSource, lastTarget, diff, pipelines, jobs, bridges } } = ctx;
   const sourceSha = source.commit.id, targetSha = target.commit.id;
-  const pipeline = pipelines[0];
+  const pipeline = pipelines?.[0];
   const mrRef = 'refs/merge-requests/' + input.mrIid + '/head';
   const validPipelineRef = ref => ref === mr.source_branch || ref === mrRef;
   if (!opened(ctx) || !oid(targetSha) || input.expectedTargetSha && targetSha !== input.expectedTargetSha ||
@@ -91,16 +91,20 @@ export function planMergeMr(ctx) {
     if (j.status !== 'success') return false;
     return !j.downstream_pipeline || j.downstream_pipeline.status === 'success';
   };
-  if (!Number.isSafeInteger(pipeline?.id) || pipeline.id < 1 || pipeline.sha !== sourceSha || pipeline.status !== 'success' ||
-      !validPipelineRef(pipeline.ref) ||
+  const requiredJobs = resource.requiredJobs ?? [];
+  const matchingPipeline = Number.isSafeInteger(pipeline?.id) && pipeline.id > 0 &&
+    pipeline.sha === sourceSha && validPipelineRef(pipeline.ref);
+  if (resource.requireGreenPipeline !== false && (!matchingPipeline || pipeline.status !== 'success' ||
       mr.head_pipeline && (mr.head_pipeline.sha !== sourceSha || mr.head_pipeline.status !== 'success' ||
         mr.head_pipeline.ref && !validPipelineRef(mr.head_pipeline.ref)) ||
-      !allJobs.length || !allJobs.every(jobOk) ||
-      !resource.requiredJobs.every(name => allJobs.some(j => j.name === name && jobOk(j) && !j.allow_failure)))
+      !allJobs.length || !allJobs.every(jobOk))) return blocked;
+  if (requiredJobs.length && (!matchingPipeline ||
+      !requiredJobs.every(name => allJobs.some(j => j.name === name && jobOk(j) && !j.allow_failure))))
     return blocked;
   const state = { sourceSha, targetSha, sourceBranch: mr.source_branch, targetBranch: mr.target_branch,
-    pipelineId: pipeline.id, mrIid: input.mrIid };
-  return { version: sourceSha + ':' + targetSha, state, payload: state, delegateReady: resource.promotionOnly === true,
+    ...(matchingPipeline && { pipelineId: pipeline.id }), mrIid: input.mrIid };
+  return { version: sourceSha + ':' + targetSha, state, payload: state,
+    delegateReady: resource.promotionOnly === true && resource.autoMerge !== false,
     impact: '合入 !' + input.mrIid + '，从 ' + mr.source_branch + ' 到 ' + mr.target_branch + '。' };
 }
 
@@ -124,7 +128,7 @@ export function planOpenMr({ resource, input, reads }) {
   if (sourceSha !== input.expectedSourceSha || reads.opened.length !== 0 ||
       (resource.promotionOnly ? sourceBranch !== resource.sourceBranch : !permittedBranch(resource, sourceBranch))) return blocked;
   return { version: sourceSha, state: { sourceBranch, sourceSha, title: input.title ?? sourceBranch + ' → ' + resource.targetBranch },
-    delegateReady: resource.promotionOnly === true && !input.title };
+    delegateReady: resource.promotionOnly === true && resource.autoMerge !== false && !input.title };
 }
 
 export function reconcileOpenMr({ resource, reads, state, meta }) {

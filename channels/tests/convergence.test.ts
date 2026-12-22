@@ -186,7 +186,7 @@ it('formats both overdue producers and safely resumes legacy wakeups with absent
   expect(inputs.join('')).not.toContain('undefined');
 });
 
-it('only looks up uncertain atomic changes across both modes', async () => {
+it('uses reconcile by default and lookupOnly in readOnly mode without advancing', async () => {
   const change = {
     id: 'D-AABBCCDD',
     effectId: 'e'.repeat(64),
@@ -201,9 +201,11 @@ it('only looks up uncertain atomic changes across both modes', async () => {
   } as unknown as ExecutorService;
 
   await reconcile(service, change.id);
+  expect(service.reconcile).toHaveBeenCalledExactlyOnceWith(change.effectId);
+  expect(service.lookupOnly).not.toHaveBeenCalled();
   await reconcile(service, change.id, { readOnly: true });
-  expect(service.lookupOnly).toHaveBeenCalledTimes(2);
-  expect(service.lookupOnly).toHaveBeenCalledWith(change.effectId);
+  expect(service.lookupOnly).toHaveBeenCalledExactlyOnceWith(change.effectId);
+  expect(service.reconcile).toHaveBeenCalledOnce();
   expect(service.advance).not.toHaveBeenCalled();
 });
 
@@ -264,7 +266,7 @@ it.each([
     expect(relay.settleWakeup).toHaveBeenCalledExactlyOnceWith('wk1', worker, 4);
     expect(relay.releaseWakeupLease).not.toHaveBeenCalled();
   } else {
-    expect(relay.releaseWakeupLease).toHaveBeenCalledExactlyOnceWith('wk1', worker, 4, backoff);
+    expect(relay.releaseWakeupLease).toHaveBeenCalledExactlyOnceWith('wk1', worker, 4, backoff, undefined, { errorCode: code });
     expect(relay.settleWakeup).not.toHaveBeenCalled();
   }
   await engine.close();

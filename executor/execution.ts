@@ -3,11 +3,11 @@ import type { Attempt, EffectClearinghouse, Grant, Receipt } from '../clearingho
 import type { ShrinkOnlyKillSwitch } from '../effects/src/kill-switch.ts';
 import type { Partition } from '../channels/colleague.ts';
 import type { ArtifactStore } from './artifact-store.ts';
-import { visible } from './connectors/types.ts';
-import { crossed } from './connectors/deploy.ts';
+import { ancestorScopes, visible } from './connectors/types.ts';
+import { condition, crossed, type Condition } from './connectors/deploy.ts';
 import { inspect, plan, policy, type Registration } from './connectors/registry.ts';
 import { baseline, evidence, snapshot, type Evidence, type Target } from './connectors/target.ts';
-import { canonical, changeLimit, code, digest, Seals } from './seal.ts';
+import { canonical, changeLimit, code, digest, Seals, type SealLockLease } from './seal.ts';
 import type { ExecutorService } from './service.ts';
 import { dispatch, grantFor, targetDigest, type ApprovalLocation, type Authority,
   type PreparedChange, type Result, type Thread, type Vote } from './change.ts';
@@ -24,6 +24,17 @@ type Options = {
 type VoteResult = { approvedCount: number; requiredCount: number } & ({ ready: false } | { ready: true; grantId: string });
 const blocked = (execution: Result['execution']): Result => ({ execution, delivery: 'blocked' });
 const expired = (c: PreparedChange) => !(Date.parse(c.expiresAt) > Date.now());
+type Rollback = { readonly forwardChangeId: string; readonly condition: Condition };
+type ReadMetrics = (rule: Readonly<Condition>, authorizedAt: number, now: number) => unknown;
+const isRollback = (c: PreparedChange): c is PreparedChange & Rollback =>
+  'forwardChangeId' in c && !!c.condition;
+
+// The trusted executor evaluates the sealed rollback condition. Native adapters receive
+// their ordinary fenced CAS request. Proofs must cover that exact wire representation.
+function targetRequest(c: PreparedChange, vote: Vote, epoch: number) {
+  return dispatch(isRollback(c) ? { ...c, condition: undefined } : c, vote, epoch);
+}
+
 const cohort = (changes: readonly PreparedChange[]) => {
   const minApprovers = Math.max(...changes.map(c => c.minApprovers ?? 1));
   const eligibleApprovers = [...new Set(changes[0].eligibleApprovers)].filter(id =>
@@ -32,16 +43,7 @@ const cohort = (changes: readonly PreparedChange[]) => {
     throw Error('INSUFFICIENT_ELIGIBLE_APPROVERS');
   return { minApprovers, eligibleApprovers, requiresHuman: changes.some(c => c.requiresHuman) };
 };
-function ancestorScopes(resourceScope: string): string[] {
-  const segments = resourceScope.split(':');
-  if (segments.length <= 1) return [];
-  const parents: string[] = [];
-  for (let i = 1; i < segments.length; i++) {
-    const parent = segments.slice(0, i).join(':');
-    if (parent) parents.push(parent);
-  }
-  return parents;
-}
+
 export class Executor {
   private readonly registry = new Map<string, Registration>();
 
@@ -102,11 +104,12 @@ export class Executor {
     return this.stop.assertNotHeld(resourceScope, expectedEpoch);
   }
 
-  private async freeze(id: string, owner: Partition, operation: string, input: unknown): Promise<PreparedChange> {
+  private async freeze(id: string, owner: Partition, operation: string, input: unknown, rollback?: Rollback): Promise<PreparedChange> {
     const { policy: p, origin, endpoint } = this.resolve(owner, operation);
     const scoped = endpoint.forCandidate?.(input) ?? endpoint;
     const live = baseline.parse(await scoped.read());
     const proposal = scoped.plan ? await scoped.plan(input, live) : plan(p, input, live);
+    if (rollback && proposal.units !== 1) throw Error('UNITS_MISMATCH');
     if (Buffer.byteLength(canonical(proposal)) > (p.action.kind === 'git' || p.action.kind === 'adapter'
       ? changeLimit - 16384 : 48 * 1024)) throw Error('PREVIEW_LIMIT');
     const protectionEpoch = await this.assertScopesNotHeld(p.resourceScope);
@@ -116,7 +119,7 @@ export class Executor {
     const authorizedTargetsDigest = digest([resourceScope, target, budgetKey,
       ...(p.callerProjects && !p.cumulativeBudget ? [id] : [])]);
     return this.tighten({
-      ...proposal, id, owner, operation, target, resourceScope, authorizedTargetsDigest, effectId,
+      ...proposal, ...rollback, id, owner, operation, target, resourceScope, authorizedTargetsDigest, effectId,
       payloadDigest, protectionEpoch, expectedVersion: live.version, baselineDigest: snapshot(live),
       policyDigest: digest([p, origin]), stop: live.stop, unknowns: p.unknowns,
       level: p.level, resourceKeys: p.resourceKeys, expiresAt: new Date(Date.now() + p.ttlSeconds * 1000).toISOString(),
@@ -129,6 +132,28 @@ export class Executor {
     const c = await this.freeze(code(), structuredClone(owner), operation, structuredClone(input));
     await this.seals.putAsync(c.id + '.change', c);
     return this.changeAsync(c.id);
+  }
+
+  async prepareRollback(owner: Partition, forwardChangeId: string, anchorCandidate: unknown, cond: Condition) {
+    const rollback = { forwardChangeId, condition: condition.parse(cond) };
+    const candidate = structuredClone(anchorCandidate);
+    const forward = await this.changeAsync(forwardChangeId);
+    if (digest(owner) !== digest(forward.owner)) throw Error('OUT_OF_SCOPE');
+    const { action } = this.current(forward).policy;
+    if (action.kind !== 'adapter' || action.effect !== 'write' || !action.rollbackOperation)
+      throw Error('ROLLBACK_NOT_CONFIGURED');
+    const { policy: p, origin } = this.resolve(forward.owner, action.rollbackOperation);
+    if (p.action.kind !== 'adapter' || p.action.effect !== 'write' || p.resourceScope !== forward.resourceScope ||
+        p.action.binding !== action.binding || p.action.resourceType !== action.resourceType ||
+        action.rollbackAdapterId && p.action.adapterId !== action.rollbackAdapterId)
+      throw Error('ADAPTER_BINDING_MISMATCH');
+    if (p.action.units !== 1) throw Error('UNITS_MISMATCH');
+    const c = await this.freeze(code(), forward.owner, action.rollbackOperation, candidate, rollback);
+    if (c.policyDigest !== digest([p, origin])) throw Error('POLICY_CHANGED');
+    await this.seals.putAsync(c.id + '.change', c);
+    const sealed = await this.changeAsync(c.id);
+    if (!isRollback(sealed)) throw Error('CORRUPT_CHANGE');
+    return sealed;
   }
 
   private validateChange(id: string, c: PreparedChange) {
@@ -180,6 +205,7 @@ export class Executor {
     try {
       const c = await this.changeAsync(id);
       await this.delegated(c);
+      this.checkDelegation(c);
       return true;
     } catch { return false; }
   }
@@ -243,12 +269,16 @@ export class Executor {
     }
   }
 
-  private async issue(c: PreparedChange, vote: Vote) {
+  private async issue(c: PreparedChange, vote: Vote, lease?: SealLockLease) {
     const epoch = (await this.ledger.currentPolicyEpoch?.())?.policyEpoch;
     if (epoch && epoch > 0) vote.policyEpoch = epoch;
     const grant = grantFor(c, await this.threadAsync(c.id), vote);
+    lease?.assertHeld();
     await this.seals.putAsync(c.id + '.vote', vote);
-    try { await this.ledger.issueGrant(grant); }
+    try {
+      lease?.assertHeld();
+      await this.ledger.issueGrant(grant);
+    }
     catch (error) {
       await this.putIfAbsent(c.id + '.stale', true);
       throw error;
@@ -263,7 +293,7 @@ export class Executor {
   }
 
   async authorizeVote(id: string, source: string): Promise<VoteResult> {
-    return this.seals.voting(id, async () => {
+    return this.seals.voting(id, async lease => {
       const c = await this.changeAsync(id);
       const { eligibleApprovers, minApprovers } = await this.requirements(c);
       const approver = await this.human(c, source, eligibleApprovers);
@@ -271,7 +301,7 @@ export class Executor {
       if (prior.some(v => v.approver === approver || v.source === source)) throw Error('DUPLICATE_APPROVER');
       if (await this.votedAsync(id)) throw Error('ALREADY_DECIDED');
       for (const v of prior) if (v.approver !== await this.human(c, v.source, eligibleApprovers)) throw Error('INELIGIBLE');
-      const votes = await this.seals.appendVoteAsync(id, { approver, source, authorizedAt: Date.now() });
+      const votes = await this.seals.appendVoteAsync(id, { approver, source, authorizedAt: Date.now() }, lease);
       const count = { approvedCount: votes.length, requiredCount: minApprovers };
       if (votes.length < minApprovers) return { ready: false, ...count };
       const notes = votes.map(v => {
@@ -279,7 +309,7 @@ export class Executor {
         catch { return digest([id, v.source]); }
       }).sort();
       const grantId = await this.issue(c, { ...votes[0], authorizedAt: votes.at(-1)!.authorizedAt,
-        approver: votes.map(v => v.approver).join(','), approvalNoteRef: digest([c.owner.permissionDomain, notes]) });
+        approver: votes.map(v => v.approver).join(','), approvalNoteRef: digest([c.owner.permissionDomain, notes]) }, lease);
       return { ready: true, grantId, ...count };
     });
   }
@@ -297,7 +327,7 @@ export class Executor {
   }
 
   async authorizeByPolicy(id: string, policyRef: string) {
-    return this.seals.voting(id, async () => {
+    return this.seals.voting(id, async lease => {
       const c = await this.changeAsync(id);
       if (await this.votedAsync(id) || (await this.votesAsync(id)).length || expired(c) ||
           await this.seals.hasAsync(id + '.stale') || !policyRef.trim() || Buffer.byteLength(policyRef) > 240)
@@ -306,12 +336,15 @@ export class Executor {
       const { endpoint } = this.current(c);
       if (snapshot(await endpoint.read()) !== c.baselineDigest) throw Error('STALE');
       this.checkDelegation(c);
-      if (!await this.boundAsync(id)) await this.bindAsync(id, c.owner, 'policy:' + policyRef, 0);
-      return this.issue(c, { policyRef, approver: 'policy:' + policyRef, source: policyRef, authorizedAt: Date.now() });
+      if (!await this.boundAsync(id)) {
+        lease?.assertHeld();
+        await this.bindAsync(id, c.owner, 'policy:' + policyRef, 0);
+      }
+      return this.issue(c, { policyRef, approver: 'policy:' + policyRef, source: policyRef, authorizedAt: Date.now() }, lease);
     });
   }
 
-  private async preflight(c: PreparedChange, vote: Vote, grant: Grant, target: Target) {
+  private async preflight(c: PreparedChange, vote: Vote, grant: Grant, target: Target, readMetrics?: ReadMetrics) {
     const active = await this.ledger.getGrant(grant.grantId);
     const epoch = (await this.ledger.currentPolicyEpoch?.())?.policyEpoch;
     if (active.revoked || Object.entries(grant).some(([key, value]) => canonical(active[key as keyof Grant]) !== canonical(value)) ||
@@ -326,17 +359,34 @@ export class Executor {
       if (votes.length < required.minApprovers || vote.approver !== votes.map(v => v.approver).join(',')) throw Error('STALE');
       for (const v of votes) if (await this.human(c, v.source, required.eligibleApprovers) !== v.approver) throw Error('STALE');
     }
+    let metrics: unknown;
+    if (isRollback(c)) {
+      this.current(await this.changeAsync(c.forwardChangeId));
+      try { metrics = await readMetrics?.(c.condition, vote.authorizedAt, Date.now()); }
+      catch { metrics = undefined; }
+    }
     const live = await target.read();
     if (snapshot(live) !== c.baselineDigest) throw Error('STALE');
     await this.assertScopesNotHeld(c.resourceScope, c.protectionEpoch);
     if (expired(c)) throw Error('EXPIRED');
-    return !c.condition || crossed(c.condition, live.metrics, vote.authorizedAt, Date.now());
+    return !c.condition || crossed(c.condition, isRollback(c) ? metrics : live.metrics, vote.authorizedAt, Date.now());
   }
 
-  async commit(id: string, grantId: string): Promise<Result> {
+  commit(id: string, grantId: string): Promise<Result> {
+    return this.commitOnce(id, grantId);
+  }
+
+  // Poll again only on waiting. Both preflights require fresh, closed windows.
+  static runPreAuthorizedRollback(executor: Executor, rollbackChangeId: string, grantId: string, readMetrics: ReadMetrics) {
+    if (typeof readMetrics !== 'function') return Promise.resolve(blocked('waiting'));
+    return executor.commitOnce(rollbackChangeId, grantId, readMetrics);
+  }
+
+  private async commitOnce(id: string, grantId: string, readMetrics?: ReadMetrics): Promise<Result> {
     let c: PreparedChange, vote: Vote, grant: Grant, target: Target;
     try {
       c = await this.changeAsync(id);
+      if (readMetrics && !isRollback(c)) return blocked('stale');
       vote = await this.seals.getAsync<Vote>(id + '.vote');
       grant = grantFor(c, await this.threadAsync(id), vote);
       if (grantId !== grant.grantId) return blocked('stale');
@@ -346,9 +396,10 @@ export class Executor {
     try {
       this.ledger.assertAvailable();
       if (await this.ledger.getAttempt(id)) return this.status(id);
+      if (isRollback(c) && await this.seals.hasAsync(id + '.stale')) return this.status(id);
     } catch { return blocked('unknown'); }
     try {
-      if (!await this.preflight(c, vote, grant, target)) return blocked('waiting');
+      if (!await this.preflight(c, vote, grant, target, readMetrics)) return blocked('waiting');
     } catch {
       await this.putIfAbsent(id + '.stale', true);
       await this.ledger.revokeGrant(grantId).catch(() => undefined);
@@ -372,7 +423,7 @@ export class Executor {
       return error instanceof Error && error.message === 'GRANT_SPENT' ? this.status(id) : blocked('unknown');
     }
     try {
-      if (digest(await this.changeAsync(id)) !== digest(c) || !await this.preflight(c, vote, grant, target))
+      if (digest(await this.changeAsync(id)) !== digest(c) || !await this.preflight(c, vote, grant, target, readMetrics))
         throw Error('DRIFT');
     } catch {
       try { await this.ledger.markAborted(id, 'DRIFT'); }
@@ -382,7 +433,7 @@ export class Executor {
     try {
       await this.ledger.markMayHaveApplied(id, epoch, binding);
       this.ledger.assertAvailable();
-      await target.send(dispatch(c, vote, epoch));
+      await target.send(targetRequest(c, vote, epoch));
     } catch { return blocked('unknown'); }
     return this.reconcile(effectId);
   }
@@ -465,7 +516,7 @@ export class Executor {
   private async verifiedProof(c: PreparedChange, vote: Vote, a: Attempt) {
     const { effectId } = c;
     const proof = evidence.parse(await this.current(c).endpoint.lookup(effectId));
-    if (proof.effectId !== effectId || proof.requestDigest !== digest(dispatch(c, vote, a.fencingEpoch)) ||
+    if (proof.effectId !== effectId || proof.requestDigest !== digest(targetRequest(c, vote, a.fencingEpoch)) ||
         (proof.result === 'applied') !== (proof.applied > 0) || proof.applied > c.units)
       throw Error('INVALID_PROOF');
     return proof;
@@ -509,7 +560,7 @@ export class Executor {
     const { verifiedOutput, outputDigest } = data;
     const vote = await this.seals.getAsync<Vote>(step.id + '.vote');
     if (receipt.outputDigest && receipt.outputDigest !== outputDigest ||
-        digest({ effectId: step.effectId, requestDigest: digest(dispatch(step, vote, a.fencingEpoch)),
+        digest({ effectId: step.effectId, requestDigest: digest(targetRequest(step, vote, a.fencingEpoch)),
           verifiedOutput, evidenceDigest: receipt.evidenceDigest }) !== outputDigest) throw Error('OUTPUT_MISMATCH');
     return { verifiedOutput, outputDigest };
   }
@@ -524,3 +575,5 @@ export class Executor {
     return { execution, delivery: recovered === true ? 'done' : 'blocked', receipt, ...await this.output(c, attempt, receipt) };
   }
 }
+
+export const runPreAuthorizedRollback = Executor.runPreAuthorizedRollback;

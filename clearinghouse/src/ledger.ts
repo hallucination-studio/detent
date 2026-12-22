@@ -252,14 +252,25 @@ export class EffectClearinghouse {
   readonly #client: MysqlClient;
   readonly #key: Buffer;
   readonly #keyId: Buffer;
+  readonly #verifyKeys = new Map<string, Buffer>();
   readonly #ownsClient: boolean;
   #available = true;
 
-  constructor(client: MysqlClient, key: Uint8Array, options: { keyId?: string; ownsClient?: boolean } = {}) {
+  constructor(client: MysqlClient, key: Uint8Array, options: {
+    keyId?: string; verifyKeys?: Readonly<Record<string, Uint8Array>>; ownsClient?: boolean;
+  } = {}) {
     requireValid(key instanceof Uint8Array && key.length >= 32, 'INVALID_KEY');
     this.#client = client;
     this.#key = Buffer.from(key);
-    this.#keyId = encodeUtf8(options.keyId ?? 'v1', 128);
+    const active = options.keyId ?? 'v1';
+    this.#keyId = encodeUtf8(active, 128);
+    this.#verifyKeys.set(active, this.#key);
+    for (const [keyId, value] of Object.entries(options.verifyKeys ?? {})) {
+      encodeUtf8(keyId, 128);
+      requireValid(value instanceof Uint8Array && value.length >= 32, 'INVALID_KEY');
+      if (keyId === active) requireValid(this.#key.equals(value), 'INVALID_KEY');
+      else this.#verifyKeys.set(keyId, Buffer.from(value));
+    }
     this.#ownsClient = options.ownsClient === true;
   }
 
@@ -590,12 +601,20 @@ export class EffectClearinghouse {
     return { ...data, signature };
   }
 
-  #readSigned<T extends object>(body: Buffer): Signed<T> {
+  #verifyKey(keyId: Buffer): Buffer {
+    let key: Buffer | undefined;
+    try { key = this.#verifyKeys.get(decodeUtf8(keyId)); }
+    catch { throw Error('AUDIT_TAMPERED'); }
+    requireValid(key, 'AUDIT_TAMPERED');
+    return key;
+  }
+
+  #readSigned<T extends object>(body: Buffer, verifyKey: Buffer): Signed<T> {
     try {
       const value = JSON.parse(decodeUtf8(body));
       const { signature, ...data } = value;
       requireValid(typeof signature === 'string' && /^[a-f0-9]{64}$/.test(signature) &&
-        timingSafeEqual(Buffer.from(this.#sign(data).signature), Buffer.from(signature)) &&
+        timingSafeEqual(createHmac('sha256', verifyKey).update(JSON.stringify(data)).digest(), Buffer.from(signature, 'hex')) &&
         body.equals(Buffer.from(JSON.stringify(value))), 'AUDIT_TAMPERED');
       return value;
     } catch { throw Error('AUDIT_TAMPERED'); }
@@ -704,8 +723,8 @@ export class EffectClearinghouse {
       rows.sort((a, b) => Number(a.seq) - Number(b.seq));
       for (const [index, row] of rows.entries()) {
         const seq = start + index;
-        requireValid(safeNumber(row.seq) === seq && this.#keyId.equals(row.key_id), 'AUDIT_TAMPERED');
-        yield { ...row, seq };
+        requireValid(safeNumber(row.seq) === seq, 'AUDIT_TAMPERED');
+        yield { ...row, seq, verifyKey: this.#verifyKey(row.key_id) };
       }
     }
   }
@@ -721,7 +740,7 @@ export class EffectClearinghouse {
         const result = await rows.next();
         requireValid(!result.done, 'AUDIT_TAMPERED');
         const row = result.value;
-        const item = this.#readSigned<T>(row.body);
+        const item = this.#readSigned<T>(row.body, row.verifyKey);
         requireValid(item.seq === row.seq && (table === 'receipts'
           ? 'outcome' in item && item.outcome && row.attempt_id?.equals(id(item.attemptId))
           : 'kind' in item && item.kind && row.grant_id?.equals(id(item.grantId))), 'AUDIT_TAMPERED');
@@ -741,8 +760,8 @@ export class EffectClearinghouse {
       const [row] = await tx.query<{ key_id: Buffer; body: Buffer; attempt_id: Buffer; seq: string }>(
         'SELECT key_id, body, attempt_id, seq FROM receipts WHERE attempt_id=? ORDER BY seq DESC LIMIT 1', [key]);
       if (!row) return;
-      requireValid(this.#keyId.equals(row.key_id) && key.equals(row.attempt_id), 'AUDIT_TAMPERED');
-      const item = this.#readSigned<Receipt>(row.body);
+      requireValid(key.equals(row.attempt_id), 'AUDIT_TAMPERED');
+      const item = this.#readSigned<Receipt>(row.body, this.#verifyKey(row.key_id));
       requireValid(item.outcome && item.seq === safeNumber(row.seq) && item.attemptId === attemptId, 'AUDIT_TAMPERED');
       return item;
     });
@@ -780,9 +799,8 @@ export class EffectClearinghouse {
       if (head.sequence) {
         const [latest] = await tx.query<{ body: Buffer; key_id: Buffer }>('SELECT * FROM checkpoints WHERE seq=?',
           [head.sequence]);
-        requireValid(latest && this.#keyId.equals(latest.key_id) && sha(latest.body) === head.checkpointDigest,
-          'AUDIT_TAMPERED');
-        anchor = this.#readSigned<Anchor>(latest.body);
+        requireValid(latest && sha(latest.body) === head.checkpointDigest, 'AUDIT_TAMPERED');
+        anchor = this.#readSigned<Anchor>(latest.body, this.#verifyKey(latest.key_id));
         requireValid(anchor.sequence === head.sequence, 'AUDIT_TAMPERED');
       }
       requireValid((anchor?.receiptCount ?? 0) === head.checkpointReceiptCount &&
@@ -806,7 +824,7 @@ export class EffectClearinghouse {
     const exceptions = this.#facts<ItemException>(tx, 'item_exceptions', head.exceptionCount, head.exceptionChainDigest, include);
     let latest: Checkpoint | undefined;
     for await (const row of this.#rows(tx, 'checkpoints', head.sequence)) {
-      const prior = this.#readSigned<Anchor>(row.body);
+      const prior = this.#readSigned<Anchor>(row.body, row.verifyKey);
       requireValid(prior.sequence === row.seq && prior.previousCheckpointDigest === (latest?.digest ?? null),
         'AUDIT_TAMPERED');
       await receipts.advance(prior.receiptCount, prior.receiptChainDigest);

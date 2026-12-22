@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { PreparedChange, Result } from '../executor/change.ts';
 import { visible } from '../executor/connectors/types.ts';
+import { safeVerifiedOutput } from '../executor/proposals.ts';
 import type {
   ClaimedWebhook, DeliveryOutbox, MysqlWebhookInbox, OutboxRecord, ReconcileQueue,
 } from '../executor/relay/control-plane.ts';
@@ -18,6 +19,15 @@ import {
 export type SettledCardResult = Result | { execution: 'rejected'; delivery: 'blocked' };
 
 function continuationBody(c: PreparedChange, result: SettledCardResult): string {
+  const body = settlementSummary(c, result);
+  if (result.execution === 'rejected' || c.level && !visible(c.level, c.owner.audience)) return body;
+  const output = safeVerifiedOutput(result, 2048);
+  if (output === undefined) return body;
+  const summary = result.outputDigest ? '\n回执输出摘要 ' + result.outputDigest : '';
+  return body + summary + '\n已核实回执输出（可信事实）：\n' + JSON.stringify(output);
+}
+
+function settlementSummary(c: PreparedChange, result: SettledCardResult): string {
   const applied = result.execution !== 'rejected' ? (result.receipt?.appliedCount ?? c.units) : 0;
   if (result.execution === 'confirmed' && result.delivery === 'done') {
     return '变更 ' + c.id + '（' + c.operation + '）已审批并确认执行完成（已生效 ' +
@@ -77,13 +87,16 @@ export class UnattendedWakeLimiter {
   }
 }
 
-export function isCaseUnattendedBudgetAllowed(record: CaseRecord | undefined, nowMs = Date.now()): boolean {
+export function isCaseUnattendedBudgetAllowed(record: CaseRecord | undefined, nowMs = Date.now(),
+  opts: { enforceElapsed?: boolean } = {}): boolean {
   if (!record) return true;
   if (record.status === 'BLOCKED') return false;
   const { repairCommits, maxRepairCommits, startedAt, maxElapsedMs } = record.budget;
   if (repairCommits >= maxRepairCommits) return false;
-  const startedMs = Date.parse(startedAt);
-  if (Number.isFinite(startedMs) && maxElapsedMs > 0 && nowMs - startedMs > maxElapsedMs) return false;
+  if (opts.enforceElapsed || repairCommits > 0) {
+    const startedMs = Date.parse(startedAt);
+    if (Number.isFinite(startedMs) && maxElapsedMs > 0 && nowMs - startedMs > maxElapsedMs) return false;
+  }
   return true;
 }
 
@@ -396,8 +409,9 @@ export function createChannelEngine(options: ChannelEngineOptions) {
         } else if (typeof relay.releaseWakeupLease === 'function') {
           const backoffMs = code === 'SESSION_WRITER_BUSY' || code === 'LAB_LIMIT' ||
             code.includes('already owned by an active write handle') ? 3000 : 10_000;
-          await relay.releaseWakeupLease(wakeupId, wakeupWorker, generation, backoffMs).catch(relErr =>
-            console.warn('WAKEUP_RELEASE_FAILED', wakeupId, relErr instanceof Error ? relErr.message : 'UNKNOWN'));
+          const result = await relay.releaseWakeupLease(wakeupId, wakeupWorker, generation, backoffMs, undefined, { errorCode: code })
+            .catch(relErr => console.warn('WAKEUP_RELEASE_FAILED', wakeupId, relErr instanceof Error ? relErr.message : 'UNKNOWN'));
+          if (result === 'DEAD_LETTER') console.warn('WAKEUP_DEAD_LETTER', wakeupId, code);
         }
       }
     }
@@ -426,35 +440,50 @@ export function createChannelEngine(options: ChannelEngineOptions) {
     } else {
       cases.push(...await relay.watchingCases(scope));
     }
+    const checks: (() => Promise<void>)[] = [];
     for (const c of cases) {
       if (c.permissionDomain !== permissionDomain) continue;
       const closedGroups = new Set<string>();
+      let writes = Promise.resolve();
       for (const w of c.watches) {
-        if (w.barrier && closedGroups.has(w.barrier.groupId)) continue;
         if (options.canPollWatch && !options.canPollWatch(c, w)) continue;
-        const due = timedOut.has(w) || Date.parse(w.timeoutAt) <= Date.now();
-        const live = await options.checkLiveWatch?.(w).catch(() => undefined);
-        if (!live?.terminal && !due) continue;
-        const formatted = options.formatWatchMatch
-          ? await options.formatWatchMatch(c, w, live, due)
-          : {
-            summary: live?.terminal ? live.summary : w.kind === 'timer' ? '约定的复查时间已到。' : '等待超时，结果仍未知。',
-            payload: live?.data !== undefined ? { data: live.data } : undefined,
-          };
-        const dedupKey = digest([c.caseId, w.watchId, w.createdAt]);
-        await relay.satisfyWatch(c.caseId, w.watchId, {
-          dedupKey,
-          kind: 'WATCH_MATCH',
-          payload: {
-            summary: formatted.summary,
-            sourceNoteId: w.metadata?.sourceNoteId,
-            ...(formatted.payload ?? {}),
-          },
+        checks.push(async () => {
+          if (w.barrier && closedGroups.has(w.barrier.groupId)) return;
+          const due = timedOut.has(w) || Date.parse(w.timeoutAt) <= Date.now();
+          const live = await options.checkLiveWatch?.(w).catch(() => undefined);
+          // An adapter timeout cannot win an any barrier. Let expireOverdueWatches record it.
+          if (!live?.terminal && (!due || w.kind === 'adapter' && w.barrier?.mode === 'any')) return;
+          // Serialize only the results within this case. Another check may have won during the read.
+          writes = writes.then(async () => {
+            if (w.barrier && closedGroups.has(w.barrier.groupId)) return;
+            const formatted = options.formatWatchMatch
+              ? await options.formatWatchMatch(c, w, live, due)
+              : {
+                summary: live?.terminal ? live.summary : w.kind === 'timer' ? '约定的复查时间已到。' : '等待超时，结果仍未知。',
+                payload: live?.data !== undefined ? { data: live.data } : undefined,
+              };
+            await relay.satisfyWatch(c.caseId, w.watchId, {
+              dedupKey: digest([c.caseId, w.watchId, w.createdAt]),
+              kind: 'WATCH_MATCH',
+              payload: {
+                summary: formatted.summary,
+                sourceNoteId: w.metadata?.sourceNoteId,
+                ...(formatted.payload ?? {}),
+              },
+            });
+            if (w.barrier?.mode === 'any') closedGroups.add(w.barrier.groupId);
+            matched++;
+          });
+          await writes;
         });
-        if (w.barrier?.mode === 'any') closedGroups.add(w.barrier.groupId);
-        matched++;
       }
     }
+    const queue = checks.values();
+    const workers = Array.from({ length: Math.min(8, checks.length) }, async () => {
+      for (const check of queue) await check();
+    });
+    const failed = (await Promise.allSettled(workers)).find(r => r.status === 'rejected');
+    if (failed) throw failed.reason;
     await drainWakeups();
 
     if (typeof relay.enqueueOverdueWatchWakeups === 'function') {
@@ -544,7 +573,29 @@ export function createChannelEngine(options: ChannelEngineOptions) {
     if (record.status === 'BLOCKED') return;
     const conversationRef = digest(['conversation', owner]);
     const key = 'settled-' + c.id + '-' + result.execution + '-' + result.delivery;
-    const body = continuationBody(c, result);
+    let body = continuationBody(c, result);
+    if (options.deliveryStore && executor) {
+      const saved = await options.deliveryStore.getDelivery(record.caseId).catch(() => {
+        console.warn('DELIVERY_READ_FAILED');
+        return undefined;
+      });
+      if (saved?.delivery.permissionDomain === owner.permissionDomain) {
+        const siblings: string[] = [];
+        for (const id of saved.delivery.changeIds) {
+          if (id === c.id) continue;
+          try {
+            const other = await executor.change(id);
+            if (other.id !== id || other.level && !visible(other.level, owner.audience) ||
+                digest(caseIdentity(other.owner, { sharedThread: options.sharedThreadSessions })) !== digest(identity)) continue;
+            const status = await executor.status(id);
+            siblings.push(`${id} ${status.execution}/${status.delivery}`);
+          } catch {
+            console.warn('SIBLING_STATUS_UNAVAILABLE');
+          }
+        }
+        if (siblings.length) body += '\n同任务其余变更：' + siblings.join('，');
+      }
+    }
     if (outbox) {
       await outbox.enqueue({
         dedupKey: 'continuation:' + conversationRef + ':' + c.id + ':' + result.execution + ':' + result.delivery,

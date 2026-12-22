@@ -17,7 +17,7 @@ export type CliRunner = (args: {
   timeoutMs: number;
   maxOutputBytes: number;
   tailPadding?: number;
-  responseMode?: 'json' | 'text' | 'tail';
+  responseMode?: 'json' | 'text' | 'tail' | 'lines';
   signal?: AbortSignal;
 }) => Promise<{
   exitCode: number;
@@ -43,7 +43,7 @@ export interface CliExchangeRequest {
   env?: Record<string, string>;
   stdin?: string | Uint8Array;
   definitiveExitCodes?: readonly number[];
-  responseMode?: 'json' | 'text' | 'tail';
+  responseMode?: 'json' | 'text' | 'tail' | 'lines';
   stripSecretFields?: boolean;
   timeoutMs?: number;
   maxOutputBytes?: number;
@@ -284,11 +284,36 @@ export function cliTimeout(connection: ResolvedConnection, limit: number) {
   return Math.min(MAX_TIMEOUT_MS, Math.max(limit, connection.envelope.defaultTimeoutMs));
 }
 
+interface CliRuntime {
+  beforeSend?: () => Promise<void>; extraSecrets?: readonly string[]; proofIds?: readonly string[];
+  secrets?: EphemeralSecretStore; targetId?: string;
+}
+
+const slots = new Map<string, { active: number; waiting: (() => void)[] }>();
+
 export async function executePinnedCli(connection: ResolvedConnection, req: CliExchangeRequest,
-  runtime: { beforeSend?: () => Promise<void>; extraSecrets?: readonly string[]; proofIds?: readonly string[];
-    secrets?: EphemeralSecretStore; targetId?: string } = {}): Promise<CliExchangeResult> {
+  runtime: CliRuntime = {}): Promise<CliExchangeResult> {
   const { envelope } = connection;
   if (envelope.carrier !== 'pinned-cli') throw Error('WRONG_CARRIER');
+  const { binding, maxConcurrent } = envelope;
+  if (!maxConcurrent) return runPinnedCli(envelope, connection, req, runtime);
+  const queue = slots.get(binding) ?? { active: 0, waiting: [] };
+  slots.set(binding, queue);
+  if (queue.active >= maxConcurrent) await new Promise<void>(resolve => queue.waiting.push(resolve));
+  else queue.active++;
+  try {
+    if (req.signal?.aborted) throw Error('CLI_TIMEOUT');
+    return await runPinnedCli(envelope, connection, req, runtime);
+  } finally {
+    // Hand the slot directly to the oldest waiter before admitting another caller.
+    const next = queue.waiting.shift();
+    if (next) next();
+    else if (--queue.active === 0) slots.delete(binding);
+  }
+}
+
+async function runPinnedCli(envelope: PinnedCliConnectionEnvelope, connection: ResolvedConnection,
+  req: CliExchangeRequest, runtime: CliRuntime): Promise<CliExchangeResult> {
   const prefixLength = envelope.operations.find(o => o.id === req.operationId)?.argsTemplate.length ?? 0;
   const stringArgs = req.args.map((arg, i) => {
     if (i >= prefixLength && typeof arg !== 'string') throw Error('ARG_DENIED');
@@ -323,15 +348,28 @@ export async function executePinnedCli(connection: ResolvedConnection, req: CliE
     const overrides = new Map<string, string>();
     if (req.secretFileOverrides && !req.authFromStep) throw Error('SECRET_BINDING_MISMATCH');
     if (req.authFromStep) {
-      if (!runtime.secrets || !runtime.targetId || !files.length) throw Error('MISSING_SECRET');
+      const injections = Object.entries(op.ephemeralEnv ?? {});
+      if (!runtime.secrets || !runtime.targetId || !files.length && !injections.length) throw Error('MISSING_SECRET');
+      for (const [key] of injections) {
+        if (isForbiddenEnvKey(key, false) || Object.hasOwn(env, key) || Object.hasOwn(op.secretFiles ?? {}, key))
+          throw Error('ENV_DENIED');
+      }
       const mapping = Object.entries(req.secretFileOverrides ?? {});
-      if (req.secretFileOverrides ? !mapping.length : files.length !== 1) throw Error('SECRET_BINDING_MISMATCH');
-      if (mapping.some(([k, field]) => !Object.hasOwn(op.secretFiles!, k) || !['username', 'password', 'token'].includes(field)))
+      if (req.secretFileOverrides ? !mapping.length : files.length > 1) throw Error('SECRET_BINDING_MISMATCH');
+      if (mapping.some(([k, field]) => !Object.hasOwn(op.secretFiles ?? {}, k) || !['username', 'password', 'token'].includes(field)))
         throw Error('ENV_DENIED');
       const ephemeral = runtime.secrets.consume(req.authFromStep, { consumerBinding: envelope.binding,
         targetId: runtime.targetId, purpose: 'http-auth', operationId: req.operationId });
-      for (const v of Object.values(ephemeral)) if (v) secrets.push(v);
-      if (!mapping.length) overrides.set(files[0][0], ephemeral.token ?? ephemeral.password ?? '');
+      for (const v of Object.values(ephemeral)) if (v) secrets.push(v, JSON.stringify(v).slice(1, -1));
+      // A username may also be a prefix of the issued credential.
+      secrets.sort((a, b) => b.length - a.length);
+      for (const [key, field] of injections) {
+        const value = ephemeral[field];
+        if (!value) throw Error('MISSING_SECRET');
+        if (value.includes('\0')) throw Error('INVALID_SECRET');
+        env[key] = value;
+      }
+      if (files.length && !mapping.length) overrides.set(files[0][0], ephemeral.token ?? ephemeral.password ?? '');
       for (const [key, field] of mapping) overrides.set(key, ephemeral[field] ?? '');
     }
     for (const [key, name] of files) {
@@ -394,6 +432,8 @@ export async function executePinnedCli(connection: ResolvedConnection, req: CliE
           if (ok) throw Error('INVALID_CLI_JSON');
           data = cleanStdout;
         }
+      } else if (responseMode === 'lines' && cleanStdout.length) {
+        data = cleanStdout.split(/\r?\n/).filter(line => line.length > 0);
       } else if (responseMode === 'tail' || responseMode === 'text' || stdoutTruncated) {
         data = cleanStdout;
       }

@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { join } from 'node:path';
-import { digest, exclusive, Seals, type SealBackend } from '../seal.ts';
+import { digest, exclusive, Seals, type SealBackend, type SealLockLease } from '../seal.ts';
 import { condition, crossed } from './deploy.ts';
+import { ancestorScopes } from './types.ts';
 import { equal } from '../server.ts';
 
 const name = z.string().min(1).max(256);
@@ -134,6 +135,7 @@ export interface LocalOptions {
   stateDir: string;
   signingKey: string;
   sealBackend?: SealBackend;
+  requireBackendLock?: boolean;
   artifactStore?: import('../artifact-store.ts').ArtifactStore;
   artifactDomain?: string;
   stop?: Pick<import('../../effects/src/kill-switch.ts').ShrinkOnlyKillSwitch, 'assertNotHeld'>;
@@ -153,17 +155,22 @@ export function sealedTarget<RecordData extends object>(options: LocalOptions, h
   const { resourceScope, target, operation } = p;
   const seals = new Seals(sealBackend ? undefined : stateDir, signingKey, {
     backend: sealBackend,
+    requireBackendLock: options.requireBackendLock,
     artifactStore,
     artifactDomain,
   });
   const scope = digest(resourceScope);
+  const parents = ancestorScopes(resourceScope);
   const held = async () => {
-    try { return await stop?.assertNotHeld(resourceScope) ?? 0; }
-    catch { return 1; }
+    try {
+      for (const parent of parents) await stop?.assertNotHeld(parent);
+      return await stop?.assertNotHeld(resourceScope) ?? 0;
+    } catch { return 1; }
   };
-  const withScopeLock = async (run: () => Promise<void>) => {
+  const withScopeLock = async (run: (lease?: SealLockLease) => Promise<void>) => {
     if (sealBackend) {
       if (sealBackend.withLock) return await sealBackend.withLock(scope + '.lock', run);
+      if (options.requireBackendLock) throw Error('LOCK_REQUIRED');
       return await run();
     }
     return await exclusive(join(stateDir, scope + '.lock'), seals, run);
@@ -177,7 +184,12 @@ export function sealedTarget<RecordData extends object>(options: LocalOptions, h
       const r = dispatch.parse(structuredClone(request));
       const { effectId, fencingEpoch } = r;
       const requestDigest = digest(r);
-      await withScopeLock(async () => {
+      await withScopeLock(async lease => {
+        lease?.assertHeld();
+        const retire = (id: string) => {
+          lease?.assertHeld();
+          return seals.retireAsync(id);
+        };
         const fence = await seals.hasAsync(scope + '.fence')
           ? z.int().positive().parse(await seals.getAsync(scope + '.fence')) : 0;
         for (const name of [effectId + '.attempt', effectId + '.negative']) {
@@ -192,24 +204,33 @@ export function sealedTarget<RecordData extends object>(options: LocalOptions, h
           const priorRecord = await seals.hasAsync(effectId + '.attempt')
             ? await seals.getAsync<{ items?: unknown[] }>(effectId + '.attempt')
             : undefined;
-          for (const item of priorRecord?.items ?? []) await seals.retireAsync(digest([effectId, item]) + '.task');
-          await seals.retireAsync(effectId + '.task');
-          await seals.retireAsync(effectId + '.attempt');
-          await seals.retireAsync(effectId + '.negative');
+          for (const item of priorRecord?.items ?? []) await retire(digest([effectId, item]) + '.task');
+          await retire(effectId + '.task');
+          await retire(effectId + '.attempt');
+          await retire(effectId + '.negative');
         }
-        const stale = () => seals.putAsync(effectId + '.negative', { effectId, requestDigest, applied: 0, result: 'stale' });
+        const stale = () => {
+          lease?.assertHeld();
+          return seals.putAsync(effectId + '.negative', { effectId, requestDigest, applied: 0, result: 'stale' });
+        };
         if (r.resourceScope !== resourceScope || r.target !== target || r.operation !== operation || r.condition ||
             effectId !== digest([resourceScope, target, operation, r.expectedVersion, digest(r.payload)]) ||
             fencingEpoch <= fence || await held()) { await stale(); return; }
         const live = await hooks.read();
         if (!permits(r, live, fence, await held())) { await stale(); return; }
+        lease?.assertHeld();
         const prepared = await hooks.prepare(r, live);
         if (!prepared || r.units !== prepared.plan.units || digest(r.payload) !== digest(prepared.plan.payload) ||
             !permits(r, live, fence, await held())) { await stale(); return; }
+        lease?.assertHeld();
         await seals.advanceAsync(scope, fencingEpoch);
+        lease?.assertHeld();
         await seals.putAsync(effectId + '.attempt', { ...prepared.record, requestDigest });
+        lease?.assertHeld();
         await prepared.execute(async () => {
+          lease?.assertHeld();
           if (await held() || Date.parse(r.expiresAt) <= Date.now()) throw Error('PROTECTION_HELD');
+          lease?.assertHeld();
         }, seals);
       });
     },

@@ -28,6 +28,7 @@ resources:
     canonicalId: '101'
     autoApprove: true
     identity:
+      # botId: 88 # 启用受托 append-commit 时须填写 Bot 的 GitLab 用户 ID
       projectId: 101
       promotionOnly: true
       sourceBranch: dev
@@ -87,6 +88,7 @@ resources:
     type: project
     canonicalId: '102'
     identity:
+      # botId: 88 # 启用受托 append-commit 时须填写 Bot 的 GitLab 用户 ID
       projectId: 102
       defaultBranch: main
       sourceBranch: detent/release
@@ -124,6 +126,7 @@ resources:
     type: project
     canonicalId: '103'
     identity:
+      # botId: 88 # 启用受托 append-commit 时须填写 Bot 的 GitLab 用户 ID
       projectId: 103
       defaultBranch: main
       sourceBranch: detent/release
@@ -224,6 +227,7 @@ environments:
           account: ops
           repoProjectId: 102
           ref: main
+          # 示例预发十台主机运行逐节点检查；如改为单一 Helm 执行机可替换为 helm upgrade --install ...
           command: sh scripts/check-node.sh
           extraVars: { environment: pre }
         allowedOperations: [jumpserver.command-job, jumpserver.job-status]
@@ -303,7 +307,7 @@ environments:
         identity:
           assetIds: [prod-node-01, prod-node-02]
           allowedAssets: [prod-node-01, prod-node-02, prod-quarantined]
-          blockedAssets: [prod-quarantined]
+          blockedAssets: [prod-quarantined] # blockedAssets 始终优先于 allowedAssets（反例演示）
           account: ops
           readonlyAccount: auditor # JumpServer v4 须填已授权账号的 UUID，不能填用户名。
           inspectCommands: [uptime, df -h, systemctl is-active order-api]

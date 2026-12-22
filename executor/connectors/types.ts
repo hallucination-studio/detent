@@ -8,6 +8,16 @@ export function visible(level: Classification, ceiling: Classification) {
   return classification.options.indexOf(classification.parse(level)) <= classification.options.indexOf(classification.parse(ceiling));
 }
 
+export function ancestorScopes(resourceScope: string): string[] {
+  const segments = resourceScope.split(':');
+  const parents: string[] = [];
+  for (let i = 1; i < segments.length; i++) {
+    const parent = segments.slice(0, i).join(':');
+    if (parent) parents.push(parent);
+  }
+  return parents;
+}
+
 export interface ObservationEnvelope {
   status: 'ok' | 'unconfigured' | 'unauthorized' | 'unavailable' | 'conflicting_evidence';
   connector: 'adapter' | 'http' | 'ssh' | 'git' | 'observe' | 'db' | 'deploy' | 'pinned-cli' | 'sql';

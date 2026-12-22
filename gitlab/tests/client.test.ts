@@ -87,7 +87,7 @@ it('keeps human approval at Maintainer unless a valid minimum is configured', as
   expect(send).toHaveBeenCalledTimes(4);
 });
 
-it('caps audience by project, topic and configured ceiling, defaulting to public on uncertainty', async () => {
+it('caps the verified write audience by project and topic and refuses uncertain evidence', async () => {
   const { client, send } = fixture({ projectClassifications: { 5: 'internal' } });
   const project = { id: 4, visibility: 'private' };
   const item = { iid: 7, confidential: true };
@@ -95,17 +95,20 @@ it('caps audience by project, topic and configured ceiling, defaulting to public
     send.mockResolvedValueOnce(Response.json(p)).mockResolvedValueOnce(Response.json(t));
   }
   respond(project, item);
-  expect(await client.resolveAudience(4, issue)).toBe('restricted');
+  expect(await client.resolveWriteAudience(4, issue)).toEqual({ verified: true, level: 'restricted', internal: false });
   respond(project, item);
-  expect(await client.resolveAudience(4, { kind: 'mr', iid: 7 })).toBe('confidential');
+  expect(await client.resolveWriteAudience(4, { kind: 'mr', iid: 7 })).toEqual({
+    verified: true, level: 'confidential', internal: false,
+  });
   respond({ ...project, id: 5 }, item);
-  expect(await client.resolveAudience(5, issue)).toBe('internal');
+  expect(await client.resolveWriteAudience(5, issue)).toEqual({ verified: true, level: 'internal', internal: false });
+  const unknown = { verified: false, reason: 'AUDIENCE_UNKNOWN' };
   for (const [p, t] of [[project, {}], [project, { ...item, iid: 8 }], [{ ...project, id: 5 }, item], [{}, item]]) {
     respond(p, t);
-    expect(await client.resolveAudience(4, issue)).toBe('public');
+    expect(await client.resolveWriteAudience(4, issue)).toEqual(unknown);
   }
-  send.mockResolvedValueOnce(new Response('sensitive', { status: 403 }));
-  expect(await client.resolveAudience(4, issue)).toBe('public');
+  send.mockResolvedValueOnce(new Response('sensitive', { status: 403 })).mockResolvedValueOnce(Response.json(item));
+  expect(await client.resolveWriteAudience(4, issue)).toEqual(unknown);
 });
 
 it('removes common credentials, internal addresses and local paths', () => {

@@ -3,23 +3,24 @@ import { join } from 'node:path';
 import { z } from 'zod';
 import { isPermittedServiceOrigin } from '../../gitlab/src/index.ts';
 import type { ShrinkOnlyKillSwitch } from '../../effects/src/kill-switch.ts';
-import { digest, exclusive, Seals, type SealBackend } from '../../executor/seal.ts';
+import { digest, exclusive, Seals, type SealBackend, type SealLockLease } from '../../executor/seal.ts';
 import type { ArtifactStore } from '../../executor/artifact-store.ts';
 import { gitPlan, sanitizeMrText } from '../../executor/connectors/git.ts';
 import { policy, type Policy } from '../../executor/connectors/registry.ts';
+import { ancestorScopes } from '../../executor/connectors/types.ts';
 import { evidence, permits, type Baseline, type Dispatch, type Evidence, type Target } from '../../executor/connectors/target.ts';
 
 interface Options {
   baseUrl: string; projectId: number | string; readToken: string; writeToken: string; policy: Policy;
   stateDir: string; signingKey: string; stop?: Pick<ShrinkOnlyKillSwitch, 'assertNotHeld'>; fetch?: typeof fetch;
-  sealBackend?: SealBackend; artifactDomain?: string; artifactStore?: ArtifactStore;
+  sealBackend?: SealBackend; requireBackendLock?: boolean; artifactDomain?: string; artifactStore?: ArtifactStore;
 }
 
 const requests = z.array(z.object({
   source_branch: z.string(), target_branch: z.string(), state: z.string(),
   description: z.string().nullish(), title: z.string().optional(), source_project_id: z.number().nullish(),
 }));
-const branchHead = z.object({ commit: z.object({ id: z.string().regex(/^[a-f0-9]{40}$/) }) });
+const branchHead = z.object({ commit: z.object({ id: z.string().regex(/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/) }) });
 const headMessage = z.object({ commit: z.object({ message: z.string() }) });
 const attemptRecord = z.strictObject({
   requestDigest: evidence.shape.requestDigest, branch: z.string(), previousFence: z.int().nonnegative(),
@@ -53,7 +54,8 @@ export function gitlabMergeRequestTarget(options: Options): Target {
   const encodedProject = encodeURIComponent(String(projectId));
   const api = root.href.replace(/\/(?:api\/v4\/?)?$/, '') + '/api/v4/projects/' + encodedProject;
   const seals = options.sealBackend
-    ? new Seals(undefined, signingKey, { backend: options.sealBackend, artifactDomain: options.artifactDomain })
+    ? new Seals(undefined, signingKey, { backend: options.sealBackend, artifactDomain: options.artifactDomain,
+      artifactStore: options.artifactStore, requireBackendLock: options.requireBackendLock })
     : new Seals(stateDir, signingKey);
   const scope = digest(resourceScope);
   const title = 'detent(' + p.operation + '): ' + p.target;
@@ -93,10 +95,10 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     return { contract: 'detent-cas-v1', version: sha, state: { branch: base, sha },
       stop: '关闭未合入的合并请求并删除候选分支', stopVerified: true };
   }
-  const [projectScope] = resourceScope.split(':');
+  const parents = ancestorScopes(resourceScope);
   const held = async () => {
     try {
-      if (projectScope && projectScope !== resourceScope) await stop?.assertNotHeld(projectScope);
+      for (const parent of parents) await stop?.assertNotHeld(parent);
       return await stop?.assertNotHeld(resourceScope) ?? 0;
     } catch { return 1; }
   };
@@ -147,7 +149,8 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     } catch { return false; }
   }
 
-  async function propose(r: Dispatch) {
+  async function propose(r: Dispatch, lease?: SealLockLease) {
+    lease?.assertHeld();
     const { effectId, fencingEpoch: epoch } = r;
     const requestDigest = digest(r);
     const denied = await negative(effectId);
@@ -169,6 +172,7 @@ export function gitlabMergeRequestTarget(options: Options): Target {
       throw Error('UNCERTAIN_PRIOR_SEND');
     const refuse = async () => {
       if (recovering) throw Error('UNCERTAIN_PRIOR_SEND');
+      lease?.assertHeld();
       await seals.putAsync(effectId + '.negative', { effectId, requestDigest, applied: 0, result: 'stale' } satisfies Evidence);
     };
     // Only the identical signed attempt may finish an existing commit. Never repeat the commit POST.
@@ -225,9 +229,12 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     } else if (recovering) throw Error('UNCERTAIN_PRIOR_SEND');
     if (!await permitted()) return refuse();
     if (!recovering) {
+      lease?.assertHeld();
       await seals.advanceAsync(scope, epoch);
+      lease?.assertHeld();
       await seals.putAsync(attempt, { requestDigest, branch: createBranch, previousFence: fence });
     }
+    lease?.assertHeld();
     if (!head) await apiCall('/repository/commits', { branch: createBranch, start_sha: r.expectedVersion,
       commit_message: mrTitle + suffix, actions });
     const existing = (await list('source_branch=' + encodeURIComponent(createBranch) + '&target_branch=' + encodeURIComponent(base)))
@@ -239,6 +246,7 @@ export function gitlabMergeRequestTarget(options: Options): Target {
       return;
     }
     if (await held() || Date.parse(r.expiresAt) <= Date.now()) throw Error('MR_BLOCKED');
+    lease?.assertHeld();
     await apiCall('/merge_requests', { source_branch: createBranch, target_branch: base, title: mrTitle,
       description: mrBodyPrefix + suffix, remove_source_branch: true });
   }
@@ -251,9 +259,10 @@ export function gitlabMergeRequestTarget(options: Options): Target {
     async send(request) {
       const r = structuredClone(request);
       if (options.sealBackend?.withLock) {
-        await options.sealBackend.withLock(scope + '.lock', () => propose(r));
+        await options.sealBackend.withLock(scope + '.lock', lease => propose(r, lease));
         return;
       }
+      if (options.sealBackend && options.requireBackendLock) throw Error('LOCK_REQUIRED');
       await exclusive(join(stateDir, scope + '.lock'), seals, () => propose(r));
     },
     async lookup(effectId) {

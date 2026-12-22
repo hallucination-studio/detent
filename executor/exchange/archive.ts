@@ -1,6 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { posix } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { commit, isValidRepoPath } from '../connectors/git.ts';
 import { buildZipArchive, extractZipArchive } from '../connectors/zip.ts';
 
@@ -12,6 +13,7 @@ export interface PinnedGitArchiveBlob {
   readonly paths: readonly string[];
 }
 export interface ArchiveTransformOptions {
+  format?: 'zip' | 'tar.gz';
   stripRoot?: boolean;
   prefix?: string;
   paths?: string[];
@@ -28,6 +30,50 @@ function checked(path: string) {
   if (typeof path !== 'string' || !isValidRepoPath(path) || /^[a-z]:/i.test(path)) throw Error('UNSAFE_ARCHIVE_PATH');
   return path;
 }
+
+// POSIX ustar stores paths in two byte-limited fields separated by an implicit slash.
+function tarPath(path: string) {
+  const length = Buffer.byteLength(checked(path));
+  if (length <= 100) return { name: path, prefix: '' };
+  if (length <= 255) {
+    for (let i = path.lastIndexOf('/'); i > 0; i = path.lastIndexOf('/', i - 1)) {
+      const prefix = path.slice(0, i), name = path.slice(i + 1);
+      if (Buffer.byteLength(prefix) <= 155 && Buffer.byteLength(name) <= 100) return { prefix, name };
+    }
+  }
+  throw Error('UNSAFE_ARCHIVE_PATH');
+}
+
+export function buildTarGzArchive(entries: ReadonlyMap<string, Uint8Array>): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  for (const [path, body] of entries) {
+    const { name, prefix } = tarPath(path);
+    const header = Buffer.alloc(512);
+    function octal(offset: number, width: number, value: number) {
+      const digits = value.toString(8);
+      if (digits.length >= width) throw Error('ARCHIVE_LIMIT');
+      header.write(digits.padStart(width - 1, '0') + '\0', offset);
+    }
+    header.write(name, 0);
+    octal(100, 8, 0o644);
+    octal(108, 8, 0); // uid
+    octal(116, 8, 0); // gid
+    octal(124, 12, body.byteLength);
+    octal(136, 12, 0); // fixed mtime
+    header.fill(0x20, 148, 156);
+    header.write('0', 156); // regular file
+    header.write('ustar\0', 257);
+    header.write('00', 263);
+    octal(329, 8, 0);
+    octal(337, 8, 0);
+    header.write(prefix, 345);
+    octal(148, 7, header.reduce((sum, byte) => sum + byte, 0));
+    chunks.push(header, body, Buffer.alloc((512 - body.byteLength % 512) % 512));
+  }
+  chunks.push(Buffer.alloc(1024));
+  return gzipSync(Buffer.concat(chunks));
+}
+
 export function finalizeArchive(rawEntries: ReadonlyMap<string, Uint8Array>, commitOid: string,
   options: ArchiveTransformOptions = {}): PinnedGitArchiveBlob {
   commit.parse(commitOid);
@@ -66,7 +112,7 @@ export function finalizeArchive(rawEntries: ReadonlyMap<string, Uint8Array>, com
     manifest.update(path + '\0' + hash(bytes) + '\n');
     sorted.set(path, bytes);
   }
-  const bytes = buildZipArchive(sorted);
+  const bytes = options.format === 'tar.gz' ? buildTarGzArchive(sorted) : buildZipArchive(sorted);
   return { commitOid, manifestDigest: manifest.digest('hex'), blobDigest: hash(bytes), bytes, paths: [...sorted.keys()] };
 }
 

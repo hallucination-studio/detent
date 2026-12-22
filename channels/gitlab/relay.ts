@@ -10,6 +10,7 @@ import type { PipelineEvent, PushEvent } from './events.ts';
 
 export interface RelayOptions {
   relay?: RelayStore;
+  limiter?: UnattendedWakeLimiter;
   traceLevel?: Classification;
   currentProjects?: () => HubProjectSpec[];
   checkLiveWatch?: (watch: CaseWatch) => Promise<{ terminal: boolean; summary: string; data?: unknown }>;
@@ -51,7 +52,7 @@ function normalizePipelineEvent(data: unknown, fallbackProjectId?: number | stri
 }
 
 export function relayEvents(
-  options: RelayOptions & { client: GitLabClient; permissionDomain: string; secret: string; limiter?: UnattendedWakeLimiter },
+  options: RelayOptions & { client: GitLabClient; permissionDomain: string; secret: string },
   allowed: (project: number) => boolean,
   resume: Resume,
   drainWakeups: () => Promise<number>,
@@ -192,10 +193,10 @@ export function relayEvents(
     }
     for (const c of hits.values()) {
       if (c.permissionDomain !== options.permissionDomain) continue;
-      // Match open watches on this project/binding regardless of adapterId so workflows aren't hardcoded.
       const [w, ...others] = c.watches.filter(w =>
         w.kind === 'adapter' &&
         (!w.binding || w.binding === 'gitlab') &&
+        (!w.adapterId || w.adapterId === 'gitlab.pipeline') &&
         Number(w.projectId) === project &&
         w.metadata?.priorSha !== sha &&
         (w.targetSha ? w.targetSha === sha : [String(id), ref, sha].includes(w.targetId)));

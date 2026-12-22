@@ -6,6 +6,7 @@ const positive = z.int().positive();
 const policy = z.object({
   sessionId: z.string().min(1), allowedModels: z.array(z.string().min(1)).nonempty(),
   maxRequests: positive, maxOutputTokensPerRequest: positive, maxTotalOutputTokens: positive, ttlMs: positive.max(4 * 3600000),
+  maxTotalInputTokens: positive.optional(),
 });
 const request = z.object({
   model: z.string(), max_tokens: positive, stream: z.literal(true), messages: z.array(z.object({
@@ -32,22 +33,29 @@ const chatRequest = z.object({
 });
 
 export async function createModelProxy(options: {
-  apiKey: string; baseUrl?: string; provider?: 'deepseek-official' | 'openai-compatible';
+  apiKey: string; baseUrl?: string; provider?: 'deepseek-official' | 'anthropic' | 'openai-compatible';
   allowedPlaintextOrigin?: string;
   upstreamTimeoutMs?: number;
   eligible?: () => Promise<boolean>; secrets?: readonly string[];
 }) {
   if (!options.apiKey?.trim()) throw Error('MISSING_MODEL_KEY');
   const compat = options.provider === 'openai-compatible';
-  const upstream = new URL(options.baseUrl || 'https://api.deepseek.com/anthropic');
+  const defaults = {
+    'deepseek-official': 'https://api.deepseek.com/anthropic',
+    anthropic: 'https://api.anthropic.com',
+    'openai-compatible': 'https://api.openai.com/v1',
+  };
+  const upstream = new URL(options.baseUrl || defaults[options.provider ?? 'deepseek-official']);
   const allowHttpOrigin = options.allowedPlaintextOrigin?.trim() || process.env.DETENT_MODEL_ALLOW_HTTP_ORIGIN?.trim();
   const explicitlyAllowedHttp = upstream.protocol === 'http:' && !!allowHttpOrigin && upstream.origin === URL.parse(allowHttpOrigin)?.origin;
   if (upstream.search || upstream.hash || upstream.username || upstream.password ||
       !(upstream.protocol === 'https:' || upstream.protocol === 'http:' && (upstream.hostname === '127.0.0.1' || explicitlyAllowedHttp)))
     throw Error('INVALID_MODEL_ROOT');
-  upstream.pathname = compat ? upstream.pathname.replace(/\/$/, '') + '/chat/completions'
+  upstream.pathname = compat ? (upstream.pathname.replace(/\/$/, '') || '/v1') + '/chat/completions'
     : upstream.pathname.replace(/(?:\/v1)?\/?$/, '') + '/v1/messages';
-  const grants = new Tokens<z.infer<typeof policy> & { expiresAt: number; requests: number; charged: number }>();
+  const grants = new Tokens<z.infer<typeof policy> & {
+    expiresAt: number; requests: number; charged: number; inputCharged: number;
+  }>();
   const server = await listen(async (req, res) => {
     const validRoute = compat ? req.url === '/chat/completions' || req.url === '/v1/chat/completions'
       : req.url === '/v1/messages';
@@ -153,6 +161,7 @@ export async function createModelProxy(options: {
     }
     // Reserve synchronously. Ambiguous or interrupted completions keep the entire charge.
     if (grant.requests >= grant.maxRequests || requestedTokens > grant.maxOutputTokensPerRequest ||
+        (grant.maxTotalInputTokens !== undefined && grant.inputCharged >= grant.maxTotalInputTokens) ||
         grant.charged + requestedTokens > grant.maxTotalOutputTokens) { res.writeHead(429).end(); return; }
     grant.requests++;
     grant.charged += requestedTokens;
@@ -182,52 +191,62 @@ export async function createModelProxy(options: {
       if (!res.headersSent && !res.destroyed) res.writeHead(timedOut && !abort.signal.aborted ? 504 : 502).end();
       return;
     }
-    if (!response.ok || !response.body || !response.headers.get('content-type')?.startsWith('text/event-stream')) {
+    const isStream = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/event-stream';
+    if (!response.ok || !response.body || !isStream) {
+      if ((!isStream && response.status === 200) || (response.status >= 400 && response.status <= 599)) refundReservation();
       await response.body?.cancel();
-      if (response.status >= 500 && response.status <= 599) refundReservation();
       if (!res.headersSent && !res.destroyed) res.writeHead(502).end();
       return;
     }
     res.setHeader('content-type', 'text/event-stream');
-    let pending = '', used = -1, stopped = false, failed = false, upstreamTimedOut = false;
-    try {
-      for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
-        pending += chunk;
-        if (pending.length > 4_194_304) { failed = true; throw Error('FRAME_LIMIT'); }
-        let end;
-        while ((end = /\r?\n\r?\n/.exec(pending))) {
-          const frame = pending.slice(0, end.index + end[0].length);
-          pending = pending.slice(frame.length);
-          const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n');
-          if (data && data.trim() === '[DONE]') stopped = true;
-          else if (data) {
-            const event = JSON.parse(data);
-            if (event.type === 'error' || event.error || frame.includes(options.apiKey) ||
-                JSON.stringify(event).includes(options.apiKey)) { failed = true; throw Error('MODEL_ERROR'); }
-            if (event.type === 'message_delta' && Number.isSafeInteger(event.usage?.output_tokens))
-              used = Math.max(used, event.usage.output_tokens);
-            if (compat && Number.isSafeInteger(event.usage?.completion_tokens))
-              used = Math.max(used, event.usage.completion_tokens);
-            if (event.type === 'message_stop') stopped = true;
+    const secrets = [...new Set([options.apiKey, ...options.secrets ?? []].filter(Boolean))];
+    const scan = (value: string) => {
+      if (secrets.some(secret => value.includes(secret))) throw Error('MODEL_ERROR');
+    };
+    let pending = '', used = -1, inputUsed = 0, stopped = false;
+    for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+      pending += chunk;
+      if (pending.length > 4_194_304) throw Error('FRAME_LIMIT');
+      let end;
+      while ((end = /\r?\n\r?\n/.exec(pending))) {
+        const frame = pending.slice(0, end.index + end[0].length);
+        pending = pending.slice(frame.length);
+        scan(frame);
+        const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n');
+        if (data && data.trim() === '[DONE]') stopped = true;
+        else if (data) {
+          const event = JSON.parse(data, (key, value) => {
+            scan(key);
+            if (typeof value === 'string') scan(value);
+            return value;
+          });
+          scan(JSON.stringify(event));
+          if (event.type === 'error' || event.error) throw Error('MODEL_ERROR');
+          const input = compat ? event.usage?.prompt_tokens : event.type === 'message_start'
+            ? event.message?.usage?.input_tokens ?? event.usage?.input_tokens : undefined;
+          // Usage events are cumulative for a single stream. Charge only the new portion.
+          if (Number.isSafeInteger(input) && input > inputUsed) {
+            grant.inputCharged += input - inputUsed;
+            inputUsed = input;
           }
-          if (frame.includes(options.apiKey)) { failed = true; throw Error('MODEL_ERROR'); }
-          if (!res.write(frame)) await once(res, 'drain', { signal: abort.signal });
+          if (event.type === 'message_delta' && Number.isSafeInteger(event.usage?.output_tokens))
+            used = Math.max(used, event.usage.output_tokens);
+          if (compat && Number.isSafeInteger(event.usage?.completion_tokens))
+            used = Math.max(used, event.usage.completion_tokens);
+          if (event.type === 'message_stop') stopped = true;
         }
+        if (!res.write(frame)) await once(res, 'drain', { signal: abort.signal });
       }
-    } catch (err) {
-      if (err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError') && !abort.signal.aborted) {
-        upstreamTimedOut = true;
-      }
-      throw err;
-    } finally {
-      if (!failed && stopped && used >= 0) grant.charged += used - requestedTokens;
-      else if (upstreamTimedOut && !stopped && used < 0) refundReservation();
     }
+    // Only settle after a clean terminal frame and EOF. Interrupted streams keep the reservation.
+    if (stopped && used >= 0 && !pending.trim() && !abort.signal.aborted) grant.charged += used - requestedTokens;
     res.end();
   });
   return { ...server, issue(input: z.input<typeof policy>) {
     const limits = policy.parse(input);
-    const grant = { ...limits, expiresAt: Date.now() + limits.ttlMs, requests: 0, charged: 0 };
-    return { ...grants.issue(grant), usage: () => ({ requests: grant.requests, outputTokens: grant.charged }) };
+    const grant = { ...limits, expiresAt: Date.now() + limits.ttlMs, requests: 0, charged: 0, inputCharged: 0 };
+    return { ...grants.issue(grant), usage: () => ({
+      requests: grant.requests, outputTokens: grant.charged, inputTokens: grant.inputCharged,
+    }) };
   } };
 }

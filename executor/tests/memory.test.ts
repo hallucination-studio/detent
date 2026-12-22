@@ -278,10 +278,10 @@ it('syncs native history cross-pod, honors activeLease without double-acquire, p
     body: JSON.stringify({ model: 'm', max_tokens: 50, stream: true, messages: [] }),
   });
   expect((await call()).status).toBe(502);
-  expect(grant.usage()).toEqual({ requests: 0, outputTokens: 0 });
+  expect(grant.usage()).toEqual({ requests: 0, outputTokens: 0, inputTokens: 0 });
   mode = 'hang';
   expect((await call()).status).toBe(504);
-  expect(grant.usage()).toEqual({ requests: 0, outputTokens: 0 });
+  expect(grant.usage()).toEqual({ requests: 0, outputTokens: 0, inputTokens: 0 });
   mode = 'ok';
   const okRes = await call();
   expect(okRes.status).toBe(200);

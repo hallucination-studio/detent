@@ -22,5 +22,14 @@ export const render = ({ input, resource }) => [{
 }];
 
 export const reconcileReads = reads;
-export const reconcile = ({ response }) => ({ state: 'applied', output: { revision: response.revision, status: response.status } });
+export function reconcile({ reads, response }) {
+  const { revision, status } = reads?.current ?? response ?? {};
+  if (typeof status !== 'string') return { state: 'unknown' };
+  const value = status.toLowerCase();
+  const state = ['ready', 'applied', 'succeeded'].includes(value) ? 'applied' :
+    ['failed', 'error', 'rejected'].includes(value) ? 'rejected' :
+    ['pending', 'running', 'in_progress'].includes(value) ? 'pending' : 'unknown';
+  if (state === 'unknown' || typeof revision !== 'string' || !revision.trim()) return { state };
+  return { state, output: { revision, status } };
+}
 export const verify = ({ observed, state }) => ({ passed: observed.status === 'ready' && observed.revision === state.releaseTag });

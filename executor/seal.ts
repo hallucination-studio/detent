@@ -20,6 +20,11 @@ export const code = () => 'D-' + randomBytes(4).toString('hex').toUpperCase();
 export const changeLimit = 68 * 1024 * 1024;
 const DEFAULT_INLINE_LIMIT = 512 * 1024;
 
+export interface SealLockLease {
+  readonly signal: AbortSignal;
+  readonly assertHeld: () => void;
+}
+
 export interface SealBackend {
   putOnce(id: string, body: string, mac: string): Promise<void>;
   putReplace?(id: string, body: string, mac: string): Promise<void>;
@@ -28,11 +33,12 @@ export interface SealBackend {
   retire(id: string): Promise<void>;
   putFence(scope: string, epoch: number, body: string, mac: string): Promise<void>;
   list?(prefix?: string): Promise<string[]>;
-  withLock?<T>(lockKey: string, run: () => Promise<T>): Promise<T>;
+  withLock?<T>(lockKey: string, run: (lease?: SealLockLease) => Promise<T>): Promise<T>;
 }
 
 export interface SealsOptions {
   backend?: SealBackend;
+  requireBackendLock?: boolean;
   artifactStore?: ArtifactStore;
   artifactDomain?: string;
   inlineLimitBytes?: number;
@@ -66,6 +72,7 @@ function freeze<T>(value: T): T {
 // Write once. A crash before link leaves no visible record, a crash afterwards never replaces one.
 export class Seals {
   private readonly backend?: SealBackend;
+  private readonly requireBackendLock: boolean;
   private readonly artifactStore?: ArtifactStore;
   private readonly artifactDomain: string;
   private readonly inlineLimitBytes: number;
@@ -73,6 +80,7 @@ export class Seals {
   constructor(private readonly dir: string | undefined, private readonly key: string, options: SealsOptions = {}) {
     if (key.length < 32) throw Error('UNSAFE_VAULT');
     this.backend = options.backend;
+    this.requireBackendLock = options.requireBackendLock ?? false;
     this.artifactStore = options.artifactStore;
     this.artifactDomain = options.artifactDomain ?? 'seals';
     this.inlineLimitBytes = options.inlineLimitBytes ?? DEFAULT_INLINE_LIMIT;
@@ -153,10 +161,11 @@ export class Seals {
     await this.backend.putReplace(id, body, mac);
   }
 
-  async voting<T>(id: string, run: () => Promise<T>) {
+  async voting<T>(id: string, run: (lease?: SealLockLease) => Promise<T>) {
     this.validateId(id + '.votes');
     if (this.backend) {
       if (this.backend.withLock) return this.backend.withLock(id + '.votes', run);
+      if (this.requireBackendLock) throw Error('LOCK_REQUIRED');
       return run();
     }
     let result!: T;
@@ -174,7 +183,7 @@ export class Seals {
     return votes;
   }
 
-  async appendVoteAsync(id: string, vote: import('./change.ts').Vote): Promise<import('./change.ts').Vote[]> {
+  async appendVoteAsync(id: string, vote: import('./change.ts').Vote, lease?: SealLockLease): Promise<import('./change.ts').Vote[]> {
     const name = id + '.votes';
     this.validateId(name);
     if (!this.backend) return this.appendVote(id, vote);
@@ -184,6 +193,7 @@ export class Seals {
     const votes = [...prior, vote];
     const body = this.encodeBody(name, votes);
     const mac = this.sign(name + '\n' + body);
+    lease?.assertHeld();
     await this.backend.putReplace(name, body, mac);
     return votes;
   }

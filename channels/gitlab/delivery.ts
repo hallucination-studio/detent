@@ -10,6 +10,7 @@ import type { ApprovalSourceVerifier, ApprovalLocation, Authority, PreparedChang
 import type { ExecutorService } from '../../executor/service.ts';
 import type { DeliveryOutbox, ReconcileQueue } from '../../executor/relay/control-plane.ts';
 import { digest, Seals, type SealBackend } from '../../executor/seal.ts';
+import type { ArtifactStore } from '../../executor/artifact-store.ts';
 import type { Partition } from '../colleague.ts';
 import type { SettledCardResult } from '../engine.ts';
 import { decide, reconcile } from '../executor.ts';
@@ -26,6 +27,8 @@ interface Settings {
   onCardSettled?: (change: PreparedChange, result: SettledCardResult, meta?: { sourceNoteId?: number }) => Promise<void> | void;
   allowedProjectIds?: (projectId: number) => boolean;
   sealBackend?: SealBackend;
+  artifactStore?: ArtifactStore;
+  artifactDomain?: string;
   client: GitLabClient; projectId: number; botId: number; signingKey: string; permissionDomain: string;
 }
 
@@ -136,7 +139,9 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string }
   const delays = s.autoReconcileDelaysMs ?? [2000, 3000, 5000, 5000, 8000, 8000, 10000, 10000, 15000, 15000];
   const scheduled = new Set<string>();
   const sourceNoteIds = new Map<string, number>();
-  const controlSeals = s.sealBackend ? new Seals(undefined, signingKey, { backend: s.sealBackend }) : undefined;
+  const controlSeals = s.sealBackend ? new Seals(undefined, signingKey, {
+    backend: s.sealBackend, artifactStore: s.artifactStore, artifactDomain: s.artifactDomain,
+  }) : undefined;
   let stopped = false;
   const pendingResult = (r: Result) => r.execution === 'unknown' || r.execution === 'partial';
   type Progress = { approvedCount: number; requiredCount: number };

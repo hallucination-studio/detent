@@ -7,7 +7,7 @@ description: 从业务仓或 hub 发版，冻结提交、等待流水线、更�
 
 1. 用 `observe_capabilities` 核对项目和受众。按同一修订读 `projects/`、`adapters/`、`policies/`、`audiences/` 和 `skills/`。确认负责人、回退锚点、现有分支、Tag、Release、MR 和作业，避免重复。
 2. 用 `observe_resource` 读取 main 的完整 SHA，固定它创建 release 分支，核对分支头，再用同一 SHA 创建 Tag 和 Release。标签已指向别处就停。每项写入都需对应的预览与一次性授权。
-3. 例如等待流水线 81 时，向 `register_watch` 传入 `{"kind":"adapter","resourceKey":"example.app_repo","adapterId":"gitlab.pipeline","targetId":"81","input":{"pipelineId":81}}`。把示例换为实际值。已终态就读结果，否则结束本轮。定时复查用 `{"kind":"timer","targetId":"release-review","timeoutSeconds":600}`。醒来后重验身份、SHA、必需作业与镜像摘要。红灯或证据不足时停止晋级。
+3. 例如等待流水线 81 时，向 `register_watch` 传入 `{"kind":"adapter","resourceKey":"order_api.app_repo","adapterId":"gitlab.pipeline","targetId":"81","input":{"pipelineId":81}}`。把示例换为实际值。已终态就读结果，否则结束本轮。定时复查用 `{"kind":"timer","targetId":"release-review","timeoutSeconds":600}`。醒来后重验身份、SHA、必需作业与镜像摘要。红灯或证据不足时停止晋级。
 4. 用 `observe_git_read` 核实 Helm 仓的 values 分层。只改对应环境的 image.tag。在 Lab 运行 helm lint、helm template，对照未改环境。先验证开发环境，再单独提生产 MR。main 允许 Bot 和人合并，发送前仍要检查双端基线。
 5. 用 `prepare_workspace` 提交验证过的文件。配置 MR 获准后，单独用 `prepare` 提议合并，传入实际 mrIid、expectedSourceSha 和 expectedTargetSha。等原编号的 `receipt_status` 确认，再从回执与 Git 回读交叉核实 mergeCommitSha、第一父提交和合并时间。目标前移或结果未知就停，禁止重发。
 6. 只执行项目已登记的更新方式。向 JumpServer 作业提交已核实的 mergeCommitSha 作为 commitSha。查原任务编号和逐主机结果，部分成功时停止后续批次，不整批重跑。确认更新后，单独用监控探针检查 expectedRevision 和 notBefore，分别传入实际合并 SHA 与刚回读的作业开始时间。

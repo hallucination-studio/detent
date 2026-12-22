@@ -1,14 +1,16 @@
-import { dirname, join } from 'node:path';
+import { dirname, join, posix } from 'node:path';
 import { CronExpressionParser } from 'cron-parser';
+import { parseSync } from 'oxc-parser';
 import { parseDocument, visit } from 'yaml';
 import { z } from 'zod';
-import { branch, git, isValidRepoPath, refName, resolveRepoRevision } from './connectors/git.ts';
+import { branch, EMPTY_REPO_REVISION, git, isValidRepoPath, refName, resolveRepoRevision } from './connectors/git.ts';
 import { policy, type Policy, type Registration } from './connectors/registry.ts';
 import type { LocalOptions, Target } from './connectors/target.ts';
 import { classification, isPermittedServiceOrigin, type Classification } from './connectors/types.ts';
 import { assertSafeJsonValue, parseSafeJson } from './adapters/json-safety.ts';
 import { computeAdapterUnits, inspectAdapterModuleSync } from './adapters/runner.ts';
 import { type AdapterModule } from './adapters/schema.ts';
+import type { ArtifactStore } from './artifact-store.ts';
 import { type ConnectionRegistry } from './exchange/envelope.ts';
 import type { SessionOptions } from './exchange/session.ts';
 import { createAdapterTarget } from './exchange/target.ts';
@@ -111,6 +113,11 @@ export interface HubRepository {
   rootOwners?: readonly string[];
 }
 
+export function emptyHubRepository(sources: Sources = {}): HubRepository {
+  return { revision: EMPTY_REPO_REVISION, sources, hubSkills: [], extraSecrets: [], hubProjects: [],
+    hubAdapters: [], hubAdapterModules: [], hubChecks: [], hubAudiences: [] };
+}
+
 type Resource = z.infer<typeof resourceBinding>;
 function* bindings(project: HubProjectSpec) {
   for (const [key, resource] of Object.entries(project.resources)) yield { key, resource, env: undefined };
@@ -136,29 +143,64 @@ function manifest(raw: string, file: string) {
   visit(doc, { Node(_, node) { if (node.tag) throw Error('INVALID_YAML_TAG'); } });
   const data = file.endsWith('.json') ? parseSafeJson(raw) : doc.toJS({ maxAliasCount: 0 });
   assertSafeJsonValue(data);
-  JSON.stringify(data, (key, value) => {
-    if (key.startsWith('$') || /^(?:steps|conditions?|variables|rules|when)$/.test(key)) throw Error('DSL_FORBIDDEN');
-    if (/(?:token|password|secret|api_?key|authorization)$/i.test(key)) throw Error('INLINE_CREDENTIAL');
-    return value;
-  });
+  function check(value: unknown, path: string[], freeForm: boolean) {
+    if (!value || typeof value !== 'object') return;
+    for (const [key, child] of Object.entries(value)) {
+      if (key.startsWith('$') || /^(?:steps|conditions?)$/.test(key) ||
+          !freeForm && /^(?:variables|rules|when)$/.test(key)) throw Error('DSL_FORBIDDEN');
+      if (/(?:token|password|secret|api_?key|authorization)$/i.test(key)) throw Error('INLINE_CREDENTIAL');
+      const identity = key === 'identity' && (path.length === 2 && path[0] === 'resources' ||
+        path.length === 4 && path[0] === 'environments' && path[2] === 'resources');
+      check(child, [...path, key], freeForm || file.startsWith('projects/') &&
+        (identity || !path.length && key === 'metadata'));
+    }
+  }
+  check(data, [], false);
   return data;
 }
 
-function skillHasCredential(raw: string, secrets: readonly (string | undefined)[], module = false) {
+function hasCredential(raw: string, secrets: readonly (string | undefined)[], mode: 'text' | 'module' | 'auxiliary' = 'text') {
   if (/-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:glpat-|sk-)[\w.-]+|\beyJ[\w-]+\.[\w-]+|https?:\/\/[^/\s@]+@|\bBearer\s+(?!<|\$)[^\s,"']+/i.test(raw))
     return true;
-  const assignments = module
+  const assignments = mode === 'module'
     ? /(?<![\/\w])[\w]*(?:API_?KEY|TOKEN|SECRET|PASSWORD|AUTHORIZATION)\b["']?\s*[:=]\s*["'\x60]([^"'\x60\n]+)["'\x60]/gi
+    : mode === 'auxiliary'
+    ? /\b[\w]*(?:API_?KEY|TOKEN|SECRET|PASSWORD|AUTHORIZATION)\b["']?[ \t]*[:=][ \t]*["']?([^\s"',}]+)/gi
     : /\b[A-Z0-9_]*(?:API_KEY|TOKEN|SECRET|PASSWORD)\b["']?\s*[:=]\s*["']?([^\s"',}]{8,})/gi;
   for (const [, value] of raw.matchAll(assignments)) {
+    if (mode === 'auxiliary' && /^\$[A-Za-z_]\w*$/.test(value)) continue;
     if (!/^(?:<[^>]+>|\$\{[^}]+\}?|[A-Z][A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD))$/.test(value)) return true;
   }
   return secrets.some(value => value && raw.includes(value));
 }
 
+function adapterImports(modules: HubAdapterModule[]) {
+  const byPath = new Map(modules.map(file => [file.path.slice('adapters/'.length), file]));
+  const imports = new Map<HubAdapterModule, HubAdapterModule[]>();
+  for (const [path, file] of byPath) {
+    const parsed = parseSync(path, file.source);
+    if (parsed.errors.length) throw Error('INVALID_HUB_MANIFEST');
+    if (parsed.module.dynamicImports.length) throw Error('IMPORT_DENIED');
+    const dependencies: HubAdapterModule[] = [];
+    for (const node of parsed.program.body) {
+      if (node.type !== 'ImportDeclaration' && node.type !== 'ExportNamedDeclaration' && node.type !== 'ExportAllDeclaration')
+        continue;
+      if (!node.source) continue;
+      const spec = node.source.value;
+      if (!/^\.\.?\//.test(spec) || !spec.endsWith('.mjs') || /[\\?#%\0]/.test(spec)) throw Error('IMPORT_DENIED');
+      const dependency = byPath.get(posix.join(posix.dirname(path), spec));
+      if (!dependency) throw Error('IMPORT_DENIED');
+      dependencies.push(dependency);
+    }
+    imports.set(file, dependencies);
+  }
+  return imports;
+}
+
 export function loadHubRepository(repo: string, sha: string, host: Sources = {},
   env: NodeJS.ProcessEnv = process.env): HubRepository {
-  if (!/^[a-f0-9]{40}$/.test(sha) || resolveRepoRevision(repo, sha) !== sha) throw Error('INVALID_REVISION');
+  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha) || sha === EMPTY_REPO_REVISION ||
+      resolveRepoRevision(repo, sha) !== sha) throw Error('INVALID_REVISION');
   const sources: Sources = { ...host, http: [...host.http ?? []] };
   const hub: HubRepository = { revision: sha, sources, extraSecrets: [], hubSkills: [], hubProjects: [],
     hubAdapters: [], hubAdapterModules: [], hubChecks: [], hubAudiences: [] };
@@ -174,15 +216,20 @@ export function loadHubRepository(repo: string, sha: string, host: Sources = {},
     const file = entry.slice(entry.indexOf('\t') + 1);
     if (file.split('/').includes('cordis.patch.yml')) throw Error('UNSAFE_HUB_ENTRY');
     const isRootOwners = /^rootOwners\.(?:yml|yaml|json)$/.test(file);
-    const item = /^(?:100644|100755) blob ([a-f0-9]{40}) +(\d+)\t(.+)$/u.exec(entry);
+    const item = /^(?:100644|100755) blob ([a-f0-9]{40}(?:[a-f0-9]{24})?) +(\d+)\t(.+)$/u.exec(entry);
     if (!item || Number(item[2]) > HUB_FILE_MAX_BYTES || !isValidRepoPath(file)) throw Error('UNSAFE_HUB_ENTRY');
-    if (file === 'README.md') continue;
     const raw = git(repo, ['cat-file', 'blob', item[1]], undefined, HUB_FILE_MAX_BYTES);
+    if (file === 'README.md' || file === '.gitignore' || file === '.gitattributes' || /^docs\/.+$/.test(file) ||
+        /^\.[a-z0-9][a-z0-9._-]*\.(?:yml|yaml|json)$/.test(file) ||
+        /^\.[a-z0-9][a-z0-9._-]*\/workflows\/[\w.-]+\.(?:yml|yaml)$/.test(file)) {
+      if (hasCredential(raw, credentials, 'auxiliary')) throw Error('INLINE_CREDENTIAL');
+      continue;
+    }
     if (isRootOwners) {
       if (hub.rootOwners) throw Error('DUPLICATE_ROOT_OWNERS');
       const parsedOwners = manifest(raw, file);
       const list = Array.isArray(parsedOwners) ? parsedOwners : z.strictObject({ owners }).parse(parsedOwners).owners;
-      if (skillHasCredential(raw, credentials)) throw Error('INLINE_CREDENTIAL');
+      if (hasCredential(raw, credentials)) throw Error('INLINE_CREDENTIAL');
       hub.rootOwners = owners.parse(list);
       continue;
     }
@@ -194,7 +241,7 @@ export function loadHubRepository(repo: string, sha: string, host: Sources = {},
     const spec = /^(projects|audiences)\/([\w.-]+)\.(?:yml|yaml|json)$/.exec(file);
     if (!script && !skill && !skillAsset && !check && !adapter && !spec) throw Error('UNSAFE_HUB_ENTRY');
     try {
-      if (skillHasCredential(raw, credentials, !!(adapter || check))) throw Error('INLINE_CREDENTIAL');
+      if (hasCredential(raw, credentials, adapter || check ? 'module' : 'text')) throw Error('INLINE_CREDENTIAL');
       if (script) {
         if (!isValidRepoPath(script[2])) throw Error('UNSAFE_HUB_ENTRY');
         const items = scripts.get(script[1]) ?? new Map<string, string>();
@@ -249,19 +296,29 @@ export function loadHubRepository(repo: string, sha: string, host: Sources = {},
     if (!item) throw Error('INVALID_HUB_MANIFEST');
     item.files = Object.fromEntries(files);
   }
-  // All siblings are scanned before any module runs. The digest pins helpers as well as entry points.
+  // Resolve every edge against the committed tree before executing any adapter.
+  const imports = adapterImports(modules);
   for (const file of modules) {
-    const siblings = modules.filter(other => other.dir === file.dir);
-    const extraFiles = Object.fromEntries(siblings.filter(other => other !== file).map(m => [m.name, m.source]));
-    const { meta, exports } = inspectAdapterModuleSync(file.source, extraFiles);
+    if (file.system === '_shared') {
+      hub.hubAdapterModules.push(file);
+      continue;
+    }
+    const bundle = new Set([file]);
+    for (const item of bundle) for (const dependency of imports.get(item)!) bundle.add(dependency);
+    const local = [...bundle].every(item => item.path.startsWith(file.dir + '/'));
+    const root = local ? file.dir + '/' : 'adapters/';
+    const entryPath = file.path.slice(root.length);
+    const sources = [...bundle].map(item => [item.path.slice(root.length), item.source])
+      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+    const extraFiles = Object.fromEntries(sources.filter(([path]) => path !== entryPath));
+    const { meta, exports } = inspectAdapterModuleSync(file.source, extraFiles, entryPath);
     if (!meta) {
       hub.hubAdapterModules.push(file);
       continue;
     }
     if (hub.hubAdapters.some(a => a.meta.id === meta.id)) throw Error('DUPLICATE_ADAPTER');
-    const sources = siblings.map(m => [m.name, m.source]).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
     hub.hubAdapters.push({ system: file.system, path: file.path, meta, exports, moduleSource: file.source,
-      extraFiles, digest: digest([meta, sources]) });
+      entryPath, extraFiles, digest: digest(local ? [meta, sources] : [meta, entryPath, sources]) });
   }
   if (hub.hubAudiences.length) sources.audiences = [...hub.hubAudiences];
   return hub;
@@ -312,11 +369,12 @@ interface ReadHost {
   connections: ConnectionRegistry; callerProjects?: string[]; defaultLevel?: Classification; strictConnections?: boolean;
 }
 interface RegistrationHost extends ReadHost, SessionOptions {
-  domain: string; defaultIdentityPrefix?: string; ttlSeconds?: number;
+  domain: string; defaultIdentityPrefix?: string | ((binding?: string) => string); ttlSeconds?: number;
   makeGitTarget?: (spec: { projectId: number | string; binding?: string; policy: Policy }) =>
     { origin: string; endpoint: Target } | undefined;
   stateDir: string; signingKey: string; stop?: LocalOptions['stop'];
-  sealBackend?: LocalOptions['sealBackend']; artifactDomain?: LocalOptions['artifactDomain'];
+  sealBackend?: LocalOptions['sealBackend']; requireBackendLock?: boolean; artifactDomain?: LocalOptions['artifactDomain'];
+  artifactStore?: ArtifactStore;
 }
 
 function callers(project: HubProjectSpec, host: ReadHost) {
@@ -324,9 +382,46 @@ function callers(project: HubProjectSpec, host: ReadHost) {
   return [...new Set([...repos, project.id, ...host.callerProjects ?? []])];
 }
 
+function intersectPaths(project: string[], resource: string[]) {
+  const covers = (rule: string, path: string) => {
+    const prefix = rule.endsWith('/**') ? rule.slice(0, -2) : rule;
+    return rule === '*' || rule === '**' || rule === path || prefix.endsWith('/') && path.startsWith(prefix);
+  };
+  const paths = new Set<string>();
+  for (const a of project) for (const b of resource) {
+    if (covers(b, a)) paths.add(a);
+    else if (covers(a, b)) paths.add(b);
+  }
+  return [...paths];
+}
+
+function slotsFor(project: HubProjectSpec, key: string, resource: Resource, adapterId: string) {
+  const { promotion } = project, { identity } = resource;
+  if (!promotion) return identity;
+  const repository = project.repositories[promotion.repository];
+  // A repository may also grant unrelated operations with their own path limits.
+  if (key !== 'promotion' && (!repository || resource.canonicalId !== String(repository.projectId) ||
+      ![promotion.openOperation, promotion.mergeOperation].some(op => op === adapterId || op?.endsWith('.' + adapterId))))
+    return identity;
+  const { sourceBranch, targetBranch, autoMerge, requireGreenPipeline = true, requiredJobs, allowedPaths } = promotion;
+  return { ...identity, sourceBranch, targetBranch, autoMerge, requireGreenPipeline,
+    ...(requiredJobs && { requiredJobs: [...new Set([...requiredJobs,
+      ...z.array(z.string()).parse(identity.requiredJobs ?? [])])] }),
+    ...(allowedPaths && { allowedPaths: identity.allowedPaths === undefined ? [...allowedPaths] :
+      intersectPaths(allowedPaths, z.array(z.string()).parse(identity.allowedPaths)) }) };
+}
+
 function resolveBindings(hub: HubRepository, host: ReadHost) {
   validateResourceOwnership(hub.hubProjects);
   const adapters = new Map(hub.hubAdapters.map(a => [a.meta.id, a]));
+  for (const { meta } of hub.hubAdapters) {
+    const id = meta.capabilities?.rollbackAdapterId;
+    if (meta.effect !== 'write' || !id) continue;
+    const rollback = adapters.get(id)?.meta;
+    if (rollback?.effect !== 'write') throw Error('UNKNOWN_ROLLBACK_ADAPTER');
+    if (rollback.binding !== meta.binding || rollback.resourceType !== meta.resourceType)
+      throw Error('ADAPTER_BINDING_MISMATCH');
+  }
   const unconfigured = new Set<string>(), names = new Set<string>();
   const bound = hub.hubProjects.flatMap(project => [...bindings(project)].flatMap(({ key, env, resource }) =>
     resource.allowedOperations.flatMap(adapterId => {
@@ -340,8 +435,8 @@ function resolveBindings(hub: HubRepository, host: ReadHost) {
         unconfigured.add(resource.binding);
         return [];
       }
-      if (connection.carrier === 'sql' || connection.binding !== resource.binding ||
-          !connection.operations.some(op => op.resourceType === resource.type) ||
+      if (connection.binding !== resource.binding ||
+          (connection.carrier === 'sql' ? meta.effect === 'write' : !connection.operations.some(op => op.resourceType === resource.type)) ||
           (meta.carrier !== 'pipeline' && connection.carrier !== meta.carrier))
         throw Error('ADAPTER_BINDING_MISMATCH');
       const levels = [host.defaultLevel ?? 'internal', env && project.environments[env].level, resource.level, meta.level,
@@ -352,7 +447,7 @@ function resolveBindings(hub: HubRepository, host: ReadHost) {
       if (names.has(operation)) throw Error('DUPLICATE_OPERATION');
       names.add(operation);
       const read: BoundReadAdapter = { key: resourceKey, adapterId, projectId: project.id, callerProjects: callers(project, host),
-        adapter, resourceSlots: resource.identity, level };
+        adapter, resourceSlots: slotsFor(project, key, resource, adapterId), level };
       return [{ project, env, key, resource, operation, adapter, read, connection }];
     })));
   return { bound, readAdapters: bound.filter(b => b.adapter.meta.effect !== 'write').map(b => b.read),
@@ -367,16 +462,18 @@ export function synthesizeHubReadAdapters(hub: HubRepository, connections: Conne
 export function synthesizeHubRegistrations(hub: HubRepository, host: RegistrationHost) {
   const { bound, readAdapters, unconfigured } = resolveBindings(hub, host);
   const registrations: Registration[] = [];
-  function base(project: HubProjectSpec, operation: string, owners = project.owners.project, resourceScope = project.id) {
+  function base(project: HubProjectSpec, operation: string, owners = project.owners.project, resourceScope = project.id,
+    binding?: string) {
+    const prefix = typeof host.defaultIdentityPrefix === 'function' ? host.defaultIdentityPrefix(binding) : host.defaultIdentityPrefix;
     return { domain: host.domain, operation, target: operation, budgetKey: operation, resourceScope,
       project: String(Object.values(project.repositories)[0]?.projectId ?? project.id), callerProjects: callers(project, host),
-      approvers: [...new Set(owners.map(id => /^\d+$/.test(id) ? (host.defaultIdentityPrefix ?? 'uid:') + id : id))],
+      approvers: [...new Set(owners.map(id => /^\d+$/.test(id) ? (prefix ?? 'uid:') + id : id))],
       level: host.defaultLevel ?? 'internal', ttlSeconds: host.ttlSeconds ?? 1800, unknowns: '执行结果与服务恢复情况待回读' };
   }
   if (host.makeGitTarget) for (const project of hub.hubProjects) for (const [role, repo] of Object.entries(project.repositories)) {
     if (repo.proposeMr === false) continue;
     const p = policy.parse({ ...base(project, project.id + '.' + role + '.propose_mr',
-      project.owners.project, project.id + ':' + role), action: {
+      project.owners.project, project.id + ':' + role, repo.binding), action: {
       kind: 'git', base: repo.defaultBranch, paths: repo.allowedPaths ?? ['**'],
       ...(repo.allowedBranchPrefixes && { allowedBranchPrefixes: repo.allowedBranchPrefixes }) } });
     const gitTarget = host.makeGitTarget({ projectId: repo.projectId, binding: repo.binding, policy: p });
@@ -387,18 +484,21 @@ export function synthesizeHubRegistrations(hub: HubRepository, host: Registratio
     const { level, resourceSlots } = read;
     if (m.effect === 'read') continue;
     const group = env ? project.owners.environments?.[env] : undefined;
+    const rollbackAdapterId = m.effect === 'write' && m.capabilities?.rollbackAdapterId;
     const resourceScope = [project.id, ...(env ? [env] : []), key].join(':');
     const p = policy.parse({ ...base(project, operation, group?.owners, resourceScope), level,
       minApprovers: Math.max(resource.minApprovers ?? 1, group?.minApprovers ?? 1),
       delegatedAutoApprove: (resource.autoApprove ?? group?.autoApprove) === true && group?.autoApprove !== false,
       resourceKeys: resource.resourceKeys ?? [digest(ownershipKey(resource))],
       action: { kind: 'adapter', adapterId: m.id, adapterDigest: adapter.digest, binding: resource.binding,
+        ...(rollbackAdapterId && { rollbackAdapterId,
+          ...(resource.allowedOperations.includes(rollbackAdapterId) && { rollbackOperation: read.key + '.' + rollbackAdapterId }) }),
         carrier: m.carrier, effect: m.effect, resourceType: resource.type, resourceSlots, inputSchema: m.input,
         units: computeAdapterUnits(m, resourceSlots) } });
     const origin = connection.carrier === 'http'
       ? connection.origin
-      : connection.carrier === 'ssh'
-        ? 'ssh://' + connection.host + ':' + connection.port
+      : connection.carrier === 'ssh' || connection.carrier === 'sql'
+        ? connection.carrier + '://' + connection.host + ':' + connection.port
         : 'cli://' + connection.binary;
     const endpoint = createAdapterTarget({ ...host, stateDir: join(host.stateDir, digest(operation)), policy: p, adapter, resourceSlots,
       extraSecrets: [...host.extraSecrets ?? [], ...hub.extraSecrets] });

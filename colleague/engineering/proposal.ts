@@ -450,7 +450,7 @@ export function apply(ctx: Context) {
       '2) sourceDir 递归打包指定本地验证目录（自动忽略 .git）；3) filesFromDisk 传入 {"仓库目标路径":"Lab本地文件路径"} 精确打包。' +
       '单文件上限 2 MiB，最多 512 个文件，保留可执行位 100755。仅生成候选卡片，不直接执行。',
     parameters: {
-      operation: { type: 'string', required: true, description: '已授权的操作名，如 hub.propose、*.propose_mr、*.gitlab.init-empty-repo、*.gitlab.append-commit' },
+      operation: { type: 'string', required: true, description: '已授权的操作名，如 hub.propose_mr、*.propose_mr、*.gitlab.init-empty-repo、*.gitlab.append-commit' },
       fromWorkspace: { type: 'boolean', description: '从当前 Git 工作区（或 worktreeDir）自动提取 HEAD base 与相对 HEAD 的新增/修改/删除文件' },
       worktreeDir: { type: 'string', description: '可选，Git 工作区本地目录，默认为当前工作目录' },
       includePaths: { type: 'array', items: { type: 'string' }, description: '可选，仅采集匹配这些前缀或精确路径的文件' },

@@ -5,6 +5,7 @@ import { join, isAbsolute, normalize } from 'node:path';
 import { endpoints, labEnvironment, launcher, readOnlyInputs, type IsolationDriver, type IsolationSpec } from './types.js';
 
 const IMAGE_REF_RE = /^[a-zA-Z0-9][\w./:@-]*$/;
+const DEFAULT_IMAGE = 'detent-dsh:0.3.0-rc.4';
 
 export interface LinuxContainerConfig {
   dockerBin?: string;
@@ -35,7 +36,10 @@ export function assertAllowedLabImage(image: string, allowlist?: readonly string
       entries = raw.split(',').map(entry => entry.trim()).filter(Boolean);
     }
   }
-  if (entries === undefined) return trimmed;
+  if (entries === undefined) {
+    if (process.env.DETENT_STORAGE_PROFILE === 'production' && trimmed !== DEFAULT_IMAGE) throw Error('LAB_IMAGE_NOT_ALLOWED');
+    return trimmed;
+  }
   if (entries.length === 0) throw Error('LAB_IMAGE_NOT_ALLOWED');
   const allowed = entries.some(entry => {
     if (trimmed === entry) return true;
@@ -74,12 +78,17 @@ function labLimit(request: number, ceiling: number, integer = true) {
   return Math.min(request, ceiling);
 }
 
+function loopbackEndpoints(spec: IsolationSpec) {
+  return endpoints({ ...spec, allowedEndpoints: spec.allowedEndpoints?.map(({ host, port }) =>
+    ({ host: host === '[::1]' ? '::1' : host, port })) });
+}
+
 export function buildLinuxContainerArgs(spec: IsolationSpec, config: LinuxContainerConfig = {}) {
   const requested = spec.labResources ?? { cpus: 2, memoryMb: 2048, pidsLimit: 256 };
   const cpus = labLimit(requested.cpus, Number(process.env.DETENT_MAX_LAB_CPUS ?? 4), false);
   const memory = labLimit(requested.memoryMb, Number(process.env.DETENT_MAX_LAB_MEMORY_MB ?? 4096));
   const pids = labLimit(requested.pidsLimit, Number(process.env.DETENT_MAX_LAB_PIDS ?? 512));
-  const rawImage = spec.labImage ?? config.image ?? 'detent-dsh:0.3.0-rc.4';
+  const rawImage = spec.labImage ?? config.image ?? DEFAULT_IMAGE;
   const image = assertAllowedLabImage(rawImage, config.allowedLabImages);
   const { proxyNetwork } = config;
   if (proxyNetwork !== undefined &&
@@ -89,7 +98,7 @@ export function buildLinuxContainerArgs(spec: IsolationSpec, config: LinuxContai
   const dshMount = dshHostDir === undefined ? [] : mount(dshHostDir, true, '/opt/dsh');
   if (dshHostDir && !lstatSync(dshHostDir).isDirectory()) throw Error('UNSAFE_MOUNT');
   const writable = [spec.workspace, spec.sessionHome, spec.tmpDir, ...spec.memory ? [spec.memory.history] : []];
-  if ((endpoints(spec).length || spec.artifactProxySocket) && proxyNetwork) throw Error('LAB_REQUIRES_NETWORK_NONE');
+  if ((loopbackEndpoints(spec).length || spec.artifactProxySocket) && proxyNetwork) throw Error('LAB_REQUIRES_NETWORK_NONE');
   if (spec.artifactProxySocket) validateArtifactProxySocket(spec.artifactProxySocket);
   const artifactEnv = spec.artifactProxySocket && config.artifactRelayPath
     ? ['--env', 'DETENT_ARTIFACT_PROXY_SOCKET=' + config.artifactRelayPath]
@@ -100,6 +109,7 @@ export function buildLinuxContainerArgs(spec: IsolationSpec, config: LinuxContai
   return ['run', '--rm', '-i', '--pull=never', '--read-only', '--user', '0:0', '--cap-drop=ALL',
     '--security-opt=no-new-privileges:true', '--pids-limit=' + pids,
     '--memory=' + (memory === 2048 ? '2g' : memory + 'm'), '--cpus=' + cpus,
+    '--memory-swap=' + memory + 'm', '--ipc=none',
     '--network=' + (proxyNetwork ?? 'none'), '--workdir', spec.workspace,
     ...dshMount, ...writable.flatMap(path => mount(path, false)),
     ...[...new Set(readOnlyInputs(spec))].flatMap(path => mount(path, true)),
@@ -107,21 +117,22 @@ export function buildLinuxContainerArgs(spec: IsolationSpec, config: LinuxContai
     '--entrypoint', dshHostDir ? '/opt/dsh/node_modules/.bin/dsh' : 'dsh', image];
 }
 
-export function linuxContainerEntry(forwards: readonly { path: string; port: number }[],
-  { artifactRelayPath, dshHostDir }: LinuxContainerConfig) {
+export function linuxContainerEntry(forwards: readonly { path: string; port: number; host?: string }[],
+  { artifactRelayPath, dshHostDir }: LinuxContainerConfig, zone2 = false) {
   return [
     "import { createServer, connect } from 'node:net';",
     "import { spawn } from 'node:child_process';",
-    'const forward = (path, port) => new Promise((resolve, reject) => {',
+    'const forward = (path, port, host) => new Promise((resolve, reject) => {',
+    '  const bind = host === "::1" || host === "[::1]" ? "::1" : "127.0.0.1";',
     '  const server = createServer(client => {',
     '    const peer = connect(path);',
     '    peer.on("error", () => client.destroy());',
     '    client.on("error", () => peer.destroy());',
     '    client.pipe(peer).pipe(client);',
     '  });',
-    '  server.once("error", reject).listen(port, "127.0.0.1", () => resolve(server.address().port));',
+    '  server.once("error", reject).listen(port, bind, () => resolve(server.address().port));',
     '});',
-    'for (const { path, port } of ' + JSON.stringify(forwards) + ') await forward(path, port);',
+    'for (const { path, port, host } of ' + JSON.stringify(forwards) + ') await forward(path, port, host);',
     'const extraBins = ["/usr/local/bin", "/opt/dsh/bin", "/opt/dsh/node_modules/.bin"];',
     'const currentPath = process.env.PATH ? process.env.PATH.split(":").filter(Boolean) : ["/usr/bin", "/bin"];',
     'const mergedPath = [...new Set([...currentPath, ...extraBins])].join(":");',
@@ -129,10 +140,11 @@ export function linuxContainerEntry(forwards: readonly { path: string; port: num
     ...(artifactRelayPath ? [
       'const proxy = "http://127.0.0.1:" + await forward(env.DETENT_ARTIFACT_PROXY_SOCKET, 0);',
       'env.HTTP_PROXY = env.HTTPS_PROXY = env.ALL_PROXY = proxy;',
-      'env.NO_PROXY = "127.0.0.1,localhost";',
+      'env.NO_PROXY = "127.0.0.1,localhost,::1";',
       'for (const name of ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"]) env[name.toLowerCase()] = env[name];',
     ] : []),
-    dshHostDir
+    zone2 ? 'spawn(process.execPath, process.argv.slice(2), { stdio: "inherit", env, cwd: env.TMPDIR })'
+      : dshHostDir
       ? 'spawn(process.execPath, ["/opt/dsh/node_modules/@deepseek-ai/dsh/lib/bin.js", ...process.argv.slice(2)], { stdio: "inherit", env })'
       : 'spawn("dsh", process.argv.slice(2), { stdio: "inherit", env })',
     '  .on("exit", code => process.exit(code ?? 1));',
@@ -143,7 +155,7 @@ export class LinuxContainerIsolationDriver implements IsolationDriver {
   readonly platform = 'linux';
   constructor(private readonly config: LinuxContainerConfig = {}) {}
 
-  prepareLaunch(spec: IsolationSpec) {
+  prepareLaunch(spec: IsolationSpec & { zone2?: boolean }) {
     if (process.platform !== this.platform) throw Error('LINUX_CONTAINER_REQUIRED');
     const bin = this.config.dockerBin ?? '/usr/bin/docker';
     const socket = 'unix:///run/user/' + process.getuid!() + '/docker.sock';
@@ -158,7 +170,7 @@ export class LinuxContainerIsolationDriver implements IsolationDriver {
     const relays: Server[] = [];
     const shell = '/opt/dsh/node_modules/@deepseek-ai/dsh-bash-local/lib/index.js';
     return launcher('linux-container', shell, (_patch, dir) => {
-      const forwards = endpoints(spec).map(({ host, port }, index) => {
+      const forwards = loopbackEndpoints(spec).map(({ host, port }, index) => {
         const path = join(dir, 'relay-' + index);
         const relay = createServer(client => {
           const peer = connect(port, host === 'localhost' ? '127.0.0.1' : host);
@@ -169,7 +181,7 @@ export class LinuxContainerIsolationDriver implements IsolationDriver {
         relays.push(relay);
         relay.on('error', () => relay.close());
         relay.listen(path);
-        return { path, port };
+        return { path, port, host };
       });
       let artifactRelayPath: string | undefined;
       if (spec.artifactProxySocket) {
@@ -192,10 +204,10 @@ export class LinuxContainerIsolationDriver implements IsolationDriver {
         { ...this.config, ...(artifactRelayPath ? { artifactRelayPath } : {}) },
       );
       const dshHostDir = this.config.dshHostDir ?? process.env.DETENT_DSH_HOST_DIR;
-      if (forwards.length || artifactRelayPath || dshHostDir) {
+      if (forwards.length || artifactRelayPath || dshHostDir || spec.zone2) {
         const entry = join(dir, 'entry.mjs');
         const node = dshHostDir && existsSync(join(dshHostDir, 'bin/node')) ? '/opt/dsh/bin/node' : 'node';
-        writeFileSync(entry, linuxContainerEntry(forwards, { artifactRelayPath, dshHostDir }), { mode: 0o400 });
+        writeFileSync(entry, linuxContainerEntry(forwards, { artifactRelayPath, dshHostDir }, spec.zone2), { mode: 0o400 });
         args.splice(-3, 3, '--entrypoint', node, args.at(-1)!, entry);
       }
       return [bin, '--host', socket, ...args];

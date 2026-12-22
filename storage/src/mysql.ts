@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { createPool, type ExecuteValues, type Pool, type PoolConnection, type ResultSetHeader,
   type RowDataPacket } from 'mysql2/promise';
 import { fromMysqlUtcDatetime, safeNumber, unsignedBigInt } from './codecs.js';
@@ -128,7 +129,7 @@ export class MysqlClient implements MysqlExecutor {
     return true;
   }
 
-  async withAdvisoryLock<T>(name: string, work: () => Promise<T>,
+  async withAdvisoryLock<T>(name: string, work: (executor: MysqlExecutor) => Promise<T>,
     options: { timeoutSeconds?: number } = {}): Promise<T> {
     if (typeof name !== 'string' || !name.trim().length || !name.isWellFormed())
       throw Error('INVALID_ADVISORY_LOCK_NAME');
@@ -138,6 +139,7 @@ export class MysqlClient implements MysqlExecutor {
     const lockKey = 'detent:' + createHash('sha256').update(JSON.stringify([this.database, name])).digest('hex').slice(0, 56);
     // MySQL named locks are reentrant per session. Keep this session checked out until release is certain.
     const conn = await this.checkout();
+    const lockExec = new ConnectionExecutor(conn);
     let acquired = false;
     let destroyed = false;
     try {
@@ -155,8 +157,9 @@ export class MysqlClient implements MysqlExecutor {
         }
         throw failure;
       }
-      return await work();
+      return await work(lockExec);
     } finally {
+      lockExec.invalidate();
       if (acquired) {
         try {
           const [rows] = await conn.execute<RowDataPacket[]>('SELECT RELEASE_LOCK(?) AS released', [lockKey]);
@@ -178,6 +181,7 @@ export class MysqlClient implements MysqlExecutor {
       const conn = await this.checkout();
       const tx = new ConnectionExecutor(conn);
       let destroyed = false;
+      let retryDelayMs = 0;
       try {
         try {
           if (options.serializable) await conn.query('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE');
@@ -200,7 +204,10 @@ export class MysqlClient implements MysqlExecutor {
             conn.destroy();
             throw error;
           }
-          if (attempt < retries && isRetryableLockError(error)) continue;
+          if (attempt < retries && isRetryableLockError(error)) {
+            retryDelayMs = Math.min(500, 15 * 2 ** attempt) + Math.floor(Math.random() * 25);
+            continue;
+          }
           throw error;
         }
 
@@ -215,6 +222,7 @@ export class MysqlClient implements MysqlExecutor {
         return result;
       } finally {
         if (!destroyed) conn.release();
+        if (retryDelayMs) await delay(retryDelayMs);
       }
     }
   }

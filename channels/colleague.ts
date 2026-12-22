@@ -11,7 +11,7 @@ import type { WatchInput } from '../executor/observe.ts';
 import { computeSessionKey, computeThreadSessionKey, outcomeFromRunResult, RuntimeBridge, SessionStore,
   type ActiveSessionLease } from '../runtime/src/index.ts';
 import type { Classification } from '../gitlab/src/index.ts';
-import { proposals } from '../executor/proposals.ts';
+import { proposals, safeVerifiedOutput } from '../executor/proposals.ts';
 import type { ExecutorService } from '../executor/service.ts';
 
 export interface Partition {
@@ -144,6 +144,10 @@ export class Colleague {
         return undefined;
       });
       if (saved && saved.delivery.permissionDomain === p.permissionDomain) {
+        const { goalSummary, acceptanceCriteria } = saved.delivery;
+        if (goalSummary) items.push('goalSummary=' + JSON.stringify(redactSecretsOnly(goalSummary)));
+        if (acceptanceCriteria?.length) items.push('acceptanceCriteria=' +
+          JSON.stringify(acceptanceCriteria.map(value => redactSecretsOnly(value))));
         for (const id of saved.delivery.changeIds) changeIds.add(id);
         const latest = latestDeliveryEvents(saved.events);
         const layers = (['engineering', 'execution', 'runtime', 'business'] as const).map(layer => {
@@ -156,15 +160,19 @@ export class Colleague {
     if (this.executor && changeIds.size) {
       for (const id of changeIds) {
         try {
-          const [c, status] = await Promise.all([this.executor.change(id), this.executor.status(id)]);
+          const c = await this.executor.change(id);
           if (partition(c.owner) !== partition(p) || c.level && !visible(c.level, p.audience)) continue;
+          const status = await this.executor.status(id);
           const applied = status.receipt?.appliedCount;
+          const output = status.execution === 'waiting' ? undefined : safeVerifiedOutput(status, 512);
           items.push(
             `change ${c.id} (${c.operation}): execution=${status.execution}, delivery=${status.delivery}` +
-            (applied !== undefined ? `, applied=${applied}/${c.units}` : ''),
+            (applied !== undefined ? `, applied=${applied}/${c.units}` : '') +
+            (status.outputDigest ? ', outputDigest=' + status.outputDigest : '') +
+            (output !== undefined ? ', verifiedOutput=' + JSON.stringify(output) : ''),
           );
         } catch {
-          items.push(`change ${id}: status unavailable`);
+          items.push('change status unavailable');
         }
       }
     }
@@ -318,6 +326,13 @@ export class Colleague {
                 return active;
               };
               if (delivery) config.deliveryTools = {
+                updatePlan: async input => {
+                  await activeRoom();
+                  const { goalSummary, acceptanceCriteria, stage } = await delivery.updatePlan(record.caseId, p.permissionDomain, input);
+                  return observation('observe', 'delivery', 'ok', '已更新交付目标和验收条件。', {
+                    data: { goalSummary, acceptanceCriteria, stage },
+                  });
+                },
                 recordEvidence: async event => {
                   await activeRoom();
                   const now = Date.now();

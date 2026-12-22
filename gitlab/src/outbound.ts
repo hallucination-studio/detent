@@ -9,7 +9,6 @@ type Block = { type: 'line'; prefix: string; children: Inline[] } |
 
 export interface ProseOptions { allowLocalRefs?: boolean }
 
-const maxBytes = 65536;
 function plain(raw: string, options?: ProseOptions) {
   const refs = options?.allowLocalRefs ? /(?<=[0-9A-Za-z_./&-])([#!])(?=\d)/g : /(?<!&)([#!])(?=\d)/g;
   return raw.replace(/<\/?[a-z][^<>\n]*>/gi, '').replace(/</g, '＜').replace(/@/g, '＠')
@@ -124,7 +123,7 @@ function serialize(ast: Block[], options?: ProseOptions) {
   }).join('\n');
 }
 
-function markdown(raw: string, roots: readonly string[], options?: ProseOptions) {
+function markdown(raw: string, roots: readonly string[], options?: ProseOptions, maxBytes = 65536) {
   const oversized = Buffer.byteLength(raw) > maxBytes;
   const input = oversized ? Buffer.from(raw).subarray(0, maxBytes).toString() : raw;
   // Only parsed link destinations can recover a trusted private host after global redaction.
@@ -162,9 +161,26 @@ function part(kind: OutboundPart['kind'], value: string, provenance?: OutboundPa
   return result;
 }
 const hex = z.string().regex(/^[a-f0-9]{64}$/);
+const keyIdSchema = z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/);
+export type VerificationKey = string | {
+  activeKey: string;
+  activeKeyId?: string;
+  verifyKeys?: Readonly<Record<string, string>>;
+};
+
+function verificationKey(ring: VerificationKey, keyId?: string) {
+  let key: string | undefined;
+  if (typeof ring === 'string') key = ring;
+  else if (keyId === undefined) key = ring.activeKey;
+  else if (ring.verifyKeys && Object.hasOwn(ring.verifyKeys, keyId)) key = ring.verifyKeys[keyId];
+  else if (keyId === ring.activeKeyId || !ring.verifyKeys && ring.activeKeyId === undefined) key = ring.activeKey;
+  return typeof key === 'string' && key.length >= 32 ? key : undefined;
+}
+
 const reply = z.strictObject({
   v: z.literal(1), conversationRef: hex, turnRef: hex, phase: z.enum(['running', 'sealed']),
   status: z.enum(['working', 'done', 'blocked', 'waiting_approval', 'deploying']), time: z.iso.datetime(),
+  keyId: keyIdSchema.optional(),
 });
 const mac = (key: string, raw: string) => createHmac('sha256', key).update('detent:reply:v1\n' + raw).digest('hex');
 
@@ -175,19 +191,111 @@ export function signedReply(body: string | readonly OutboundPart[], fields: z.in
   if (key.length < 32 || parts.some(p => p.kind === 'protocol') ||
       typeof body === 'string' && [key, ...secrets].some(s => s && body.includes(s))) throw Error('UNSAFE_REPLY');
   const meta = reply.parse(fields);
+  if (meta.keyId && [key, ...secrets].some(s => s && meta.keyId!.includes(s))) throw Error('UNSAFE_REPLY');
   const signature = mac(key, raw + '\n' + JSON.stringify(meta));
   return [...parts, part('protocol', '\n\n<!-- detent:reply ' + JSON.stringify({ ...meta, mac: signature }) + ' -->')];
 }
 
-export function verifyReply(body: string, key: string) {
+export function verifyReply(body: string, keyOrRing: VerificationKey) {
   const offset = body.lastIndexOf('\n\n<!-- detent:reply ');
-  if (offset < 0 || !body.endsWith(' -->') || key.length < 32) return;
+  if (offset < 0 || !body.endsWith(' -->')) return;
   try {
     const raw = body.slice(offset + '\n\n<!-- detent:reply '.length, -4);
     const { mac: signature, ...meta } = reply.extend({ mac: hex }).parse(JSON.parse(raw));
-    if (JSON.stringify({ ...meta, mac: signature }) !== raw) return;
+    const key = verificationKey(keyOrRing, meta.keyId);
+    if (!key || JSON.stringify({ ...meta, mac: signature }) !== raw) return;
     const expected = mac(key, body.slice(0, offset) + '\n' + JSON.stringify(meta));
     if (timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) return meta;
+  } catch { return; }
+}
+
+export const OVERVIEW_MARKER = '<!-- detent:overview:v1 -->';
+const overviewLimit = 128 * 1024;
+const summary = z.string().max(1024).refine(s => s.isWellFormed() && !/[\x00-\x1f\x7f]/.test(s) &&
+  redactOutbound(s, [], true) === s);
+const delivery = z.strictObject({
+  unitId: z.string().regex(/^(?!chat-)[\w.-]{1,128}$/), unitKind: z.literal('delivery'),
+  source: z.enum(['receipt', 'approval', 'execution']), status: reply.shape.status,
+  audience: z.enum(['public', 'internal', 'confidential', 'restricted']),
+  threadRef: hex, digest: hex, updatedAt: z.iso.datetime(),
+  title: summary.optional(), impactSummary: summary.optional(),
+  notifications: z.array(z.enum(['accepted', 'decision', 'exception', 'completed'])).max(4)
+    .refine(items => new Set(items).size === items.length).optional(),
+});
+const sequence = z.int().nonnegative();
+const overviewUnit = delivery.extend({ sequence });
+const unitComment = z.strictObject({ v: z.literal(2), unit: delivery, sequence });
+const manifestComment = z.strictObject({ v: z.literal(2), keyId: keyIdSchema, mac: hex });
+export type OverviewUnit = z.infer<typeof overviewUnit>;
+export type OverviewManifest = z.infer<typeof manifestComment>;
+
+export function encodeOverviewCommentJson(value: unknown) {
+  return JSON.stringify(value).replaceAll('<', '\\u003c').replaceAll('>', '\\u003e').replaceAll('--', '\\u002d\\u002d');
+}
+
+function overviewMac(key: string, keyId: string, payload: string) {
+  return createHmac('sha256', key).update('detent:overview:v2\n' + keyId + '\n' + payload).digest('hex');
+}
+
+function comment(kind: 'unit' | 'manifest', value: unknown) {
+  return '<!-- detent:' + kind + ' ' + encodeOverviewCommentJson(value) + ' -->';
+}
+
+export function renderOverviewSnapshot(visibleBody: string | readonly OutboundPart[], units: readonly OverviewUnit[],
+  { key, keyId, secrets = [] }: { key: string; keyId: string; secrets?: readonly string[] }) {
+  if (typeof key !== 'string' || key.length < 32 || !keyIdSchema.safeParse(keyId).success || !units.length)
+    throw Error('INVALID_OVERVIEW');
+  const hidden = [key, ...secrets].filter(Boolean);
+  const unsafe = (value: string) => hidden.some(secret => value.includes(secret));
+  if (unsafe(keyId) || typeof visibleBody === 'string' &&
+      (unsafe(visibleBody) || !visibleBody.isWellFormed() || Buffer.byteLength(visibleBody) > overviewLimit))
+    throw Error('UNSAFE_OVERVIEW');
+  const body = typeof visibleBody === 'string' ? markdown(visibleBody, [], undefined, overviewLimit) : assemble(visibleBody, hidden);
+  if (unsafe(body) || body.includes('<!--') || !body.isWellFormed()) throw Error('UNSAFE_OVERVIEW');
+  const ids = new Set<string>();
+  const lines = [OVERVIEW_MARKER, body];
+  for (const item of units) {
+    const { sequence, ...unit } = overviewUnit.parse(item);
+    if (ids.has(unit.unitId) || Object.values(unit).some(v => typeof v === 'string' && unsafe(v)))
+      throw Error('INVALID_OVERVIEW_UNIT');
+    ids.add(unit.unitId);
+    lines.push(comment('unit', { v: 2, unit, sequence }));
+  }
+  const payload = lines.join('\n');
+  const manifest = { v: 2, keyId, mac: overviewMac(key, keyId, payload) };
+  const snapshot = payload + '\n' + comment('manifest', manifest);
+  if (Buffer.byteLength(snapshot) > overviewLimit || unsafe(snapshot)) throw Error('UNSAFE_OVERVIEW');
+  return snapshot;
+}
+
+function parseComment<T>(line: string, kind: 'unit' | 'manifest', schema: z.ZodType<T>): T {
+  const prefix = '<!-- detent:' + kind + ' ';
+  if (!line.startsWith(prefix) || !line.endsWith(' -->')) throw Error('INVALID_COMMENT');
+  const value = schema.parse(JSON.parse(line.slice(prefix.length, -4)));
+  if (comment(kind, value) !== line) throw Error('NON_CANONICAL_COMMENT');
+  return value;
+}
+
+export function verifyOverviewSnapshot(body: string, keyOrRing: VerificationKey):
+  { units: OverviewUnit[]; manifest: OverviewManifest } | undefined {
+  try {
+    if (Buffer.byteLength(body) > overviewLimit || !body.isWellFormed() || !body.startsWith(OVERVIEW_MARKER + '\n')) return;
+    const end = body.lastIndexOf('\n');
+    const manifest = parseComment(body.slice(end + 1), 'manifest', manifestComment);
+    const payload = body.slice(0, end);
+    const key = verificationKey(keyOrRing, manifest.keyId);
+    if (!key || !timingSafeEqual(Buffer.from(manifest.mac), Buffer.from(overviewMac(key, manifest.keyId, payload)))) return;
+    const start = payload.indexOf('<!--', OVERVIEW_MARKER.length);
+    if (start < OVERVIEW_MARKER.length + 2 || payload[start - 1] !== '\n') return;
+    const units: OverviewUnit[] = [];
+    const ids = new Set<string>();
+    for (const line of payload.slice(start).split('\n')) {
+      const { unit, sequence } = parseComment(line, 'unit', unitComment);
+      if (ids.has(unit.unitId)) return;
+      ids.add(unit.unitId);
+      units.push({ ...unit, sequence });
+    }
+    return { units, manifest };
   } catch { return; }
 }
 

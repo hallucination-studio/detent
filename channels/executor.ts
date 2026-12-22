@@ -7,17 +7,19 @@ import { ShrinkOnlyKillSwitch } from '../effects/src/kill-switch.ts';
 import { authorityFromVerifier, type Authority, type PreparedChange, type Result } from '../executor/change.ts';
 import { ArtifactStore } from '../executor/artifact-store.ts';
 import { deriveAdapterCapabilities } from '../executor/adapters/schema.ts';
-import { loadHubRepository, synthesizeHubRegistrations, type HubRepository } from '../executor/hub.ts';
+import { emptyHubRepository, loadHubRepository, synthesizeHubRegistrations, type HubRepository } from '../executor/hub.ts';
 import { HubRevisionManager, type HubActivationApproval } from '../executor/hub-revision.ts';
-import { policy, type Registration } from '../executor/connectors/registry.ts';
+import { policy, type Policy, type Registration } from '../executor/connectors/registry.ts';
+import type { LocalOptions, Target } from '../executor/connectors/target.ts';
 import { EphemeralSecretStore } from '../executor/exchange/secrets.ts';
-import { syncRepoMirror } from '../executor/connectors/git.ts';
+import { isPermittedConnectionOrigin } from '../executor/exchange/envelope.ts';
+import { EMPTY_REPO_REVISION, syncRepoMirror } from '../executor/connectors/git.ts';
 import { evaluateHubGovernance } from '../executor/policy-eval.ts';
 import { classification } from '../executor/connectors/types.ts';
 import { createExecutorClient, type ExecutorService } from '../executor/service.ts';
 import { Executor } from '../executor/execution.ts';
 import { MysqlSealStore } from '../executor/relay/control-plane.ts';
-import { Seals } from '../executor/seal.ts';
+import { Seals, type SealBackend } from '../executor/seal.ts';
 import { createRoleMysqlClient, type MysqlClient } from '../storage/src/index.ts';
 import {
   createGitSignatureRevisionVerifier, type ApprovalVerifier, type HubRevisionVerifier,
@@ -29,7 +31,25 @@ import { GitLabClient } from '../gitlab/src/index.ts';
 
 export type { ApprovalVerifier, HubRevisionVerifier };
 
+export interface VcsTargetRegistration {
+  identityPrefix?: string;
+  create: (spec: {
+    projectId: number | string; policy: Policy; env: NodeJS.ProcessEnv; stop?: LocalOptions['stop'];
+    changeDir: string; signingKey: string; sealBackend?: SealBackend; requireBackendLock?: boolean;
+    artifactDomain?: string; artifactStore?: ArtifactStore;
+  }) => { origin: string; endpoint: Target } | undefined;
+}
+export type VcsTargetRegistry = ReadonlyMap<string, VcsTargetRegistration>;
+const registeredTargets = new Map<string, VcsTargetRegistration>();
+
+export function registerVcsTarget(binding: string, registration: VcsTargetRegistration): void {
+  if (typeof binding !== 'string' || !/^[\w.-]{1,128}$/.test(binding) || typeof registration?.create !== 'function')
+    throw Error('INVALID_VCS_TARGET');
+  registeredTargets.set(binding, registration);
+}
+
 export interface ExecutionHostOptions {
+  vcsTargets?: VcsTargetRegistry;
   repos?: ReadonlyMap<string, string>;
   controlClient?: MysqlClient;
   hubRevisionVerifier?: HubRevisionVerifier;
@@ -52,13 +72,39 @@ export function execution(verify: Authority, opts: ExecutionHostOptions = {}) {
   const token = setting('DETENT_EXECUTOR_TOKEN'), cardKey = setting('DETENT_CARD_KEY');
   if (cardKey.length < 32 || cardKey === token) throw Error('INVALID_CARD_KEY');
   const service = createExecutorClient(url, token);
+  const env = process.env;
+  const repo = env.DETENT_GIT_REPO, remoteUrl = env.DETENT_GIT_REMOTE;
+  let remoteHub: HubRepository | undefined;
+  async function refreshHubRevision(): Promise<{ ok: boolean; revision?: string; reason?: string }> {
+    if (!repo) return { ok: true, reason: 'NO_HUB_REPO' };
+    let revision: string | undefined;
+    try {
+      revision = (await service.hubInfo?.())?.revision;
+      if (!revision) {
+        remoteHub = undefined;
+        return { ok: false, reason: 'MISSING_EXECUTOR_HUB_REVISION' };
+      }
+      if (revision === EMPTY_REPO_REVISION) {
+        if (remoteHub && remoteHub.revision !== revision) return { ok: false, revision, reason: 'EMPTY_HUB_REVISION' };
+        remoteHub = emptyHubRepository();
+        return { ok: true, revision };
+      }
+      syncRepoMirror(repo, { remoteUrl, ref: env.DETENT_GIT_REF || undefined, readToken: env.GITLAB_READ_TOKEN });
+      // The mirror can be ahead of the active revision. The loader verifies the exact commit.
+      remoteHub = loadHubRepository(repo, revision, {}, env);
+      return { ok: true, revision };
+    } catch {
+      return revision ? { ok: false, revision, reason: 'EXECUTOR_HUB_REVISION_UNAVAILABLE' }
+        : { ok: false, reason: 'EXECUTOR_HUB_INFO_UNAVAILABLE' };
+    }
+  }
   return {
     executor: service,
     service,
     cardKey,
     secrets: [token, cardKey],
-    currentHub: () => undefined as HubRepository | undefined,
-    refreshHubRevision: async () => ({ ok: true, reason: 'REMOTE_EXECUTOR' }),
+    currentHub: () => remoteHub,
+    refreshHubRevision,
     close: async () => undefined,
   };
 }
@@ -81,6 +127,19 @@ const staticRegistration = z.strictObject({
 function isValidVcsProjectId(projectId: unknown): projectId is number | string {
   return vcsProjectId.safeParse(projectId).success;
 }
+
+const defaultVcsTarget = {
+  identityPrefix: 'gitlab:',
+  create({ projectId, policy, env, changeDir, ...options }) {
+    const baseUrl = env.GITLAB_BASE_URL || env.GITLAB_URL, readToken = env.GITLAB_READ_TOKEN, writeToken = env.GITLAB_WRITE_TOKEN;
+    if (!baseUrl || !readToken || !writeToken || !isValidVcsProjectId(projectId)) return;
+    return {
+      origin: baseUrl + '/projects/' + encodeURIComponent(String(projectId)),
+      endpoint: gitlabMergeRequestTarget({ policy, baseUrl, projectId, readToken, writeToken,
+        stateDir: join(changeDir, 'gitlab-targets', policy.operation), ...options }),
+    };
+  },
+} satisfies VcsTargetRegistration;
 
 async function resolveGitLabRevisionApproval(
   client: GitLabClient,
@@ -132,7 +191,7 @@ function parseKeyOwnerMap(raw: string | undefined): Record<string, string> {
 
 export function wantsLocalExecution(env: NodeJS.ProcessEnv = process.env): boolean {
   const repo = env.DETENT_GIT_REPO;
-  const dynamic = Boolean(repo && (env.GITLAB_WRITE_TOKEN || env.DETENT_CONNECTIONS || env.DETENT_CONNECTIONS_FILE));
+  const dynamic = Boolean(repo && (registeredTargets.size || env.GITLAB_WRITE_TOKEN || env.DETENT_CONNECTIONS || env.DETENT_CONNECTIONS_FILE));
   return Boolean(env.DETENT_TARGETS || dynamic);
 }
 
@@ -143,35 +202,56 @@ function cliRepos(provided: ExecutionHostOptions['repos'], raw: string | undefin
   return new Map(Object.entries(z.record(alias, path).parse(source)));
 }
 
+export function reloadConnectionsFromFile(env: NodeJS.ProcessEnv = process.env) {
+  const next = loadConnections(env);
+  for (const { envelope, readAuth, writeAuth } of next.values()) {
+    if (envelope.carrier === 'http') {
+      if (!isPermittedConnectionOrigin(envelope.origin, envelope)) throw Error('INVALID_ORIGIN');
+      if (envelope.read && !readAuth || envelope.write && !writeAuth) throw Error('MISSING_IDENTITY');
+    }
+    if (envelope.carrier === 'ssh' && envelope.auth?.kind === 'static-key' && !readAuth) throw Error('MISSING_IDENTITY');
+  }
+  return ensureGitLabConnection(next, env);
+}
+
 export function localExecutionHost(verify: Authority, opts: ExecutionHostOptions = {}) {
   const env = process.env;
   const repo = env.DETENT_GIT_REPO, remoteUrl = env.DETENT_GIT_REMOTE;
-  const dynamic = repo && (env.GITLAB_WRITE_TOKEN || env.DETENT_CONNECTIONS || env.DETENT_CONNECTIONS_FILE);
-  if (!wantsLocalExecution(env)) return;
+  if (!wantsLocalExecution(env) && !(repo && opts.vcsTargets?.size)) return;
+  const vcsTargets = new Map<string, VcsTargetRegistration>([
+    ['gitlab', defaultVcsTarget], ...registeredTargets, ...opts.vcsTargets ?? [],
+  ]);
+  const resolveTarget = (binding = 'gitlab') => vcsTargets.get(binding) ?? (binding === 'vcs' ? vcsTargets.get('gitlab') : undefined);
+  const defaultPrefix = resolveTarget()?.identityPrefix ?? defaultVcsTarget.identityPrefix;
+  const vcsEnv = Object.freeze({ ...env });
   const repos = cliRepos(opts.repos, env.DETENT_CLI_REPOS);
   const effectiveVerify = opts.approvalVerifier ? authorityFromVerifier(opts.approvalVerifier) : verify;
   const config = env.DETENT_TARGETS ? z.array(staticRegistration).nonempty().parse(JSON.parse(setting('DETENT_TARGETS'))) : [];
-  const connections = ensureGitLabConnection(loadConnections(env), env);
+  let connections = ensureGitLabConnection(loadConnections(env), env);
   const ephemeralSecrets = new EphemeralSecretStore();
   const baseUrl = env.GITLAB_BASE_URL || env.GITLAB_URL, readToken = env.GITLAB_READ_TOKEN, writeToken = env.GITLAB_WRITE_TOKEN;
-  const secrets = [setting('DETENT_LEDGER_KEY'), setting('DETENT_CHANGE_KEY'), setting('DETENT_CARD_KEY')];
-  for (const { readKey, writeKey } of config) secrets.push(setting(readKey), setting(writeKey));
-  if (dynamic && writeToken) secrets.push(writeToken);
-  const mounted = [...connections.values()].flatMap(c => c.allSecrets);
-  const protectedKeys = [env.GITLAB_REPLY_KEY, env.DEEPSEEK_API_KEY, env.GITLAB_COLLAB_TOKEN, env.DETENT_EXECUTOR_TOKEN,
-    env.BOT_TURN_KEY, env.GITLAB_TOKEN, env.DETENT_WORKER_SECRET, env.DETENT_IM_APPROVAL_SECRET];
-  if (secrets.slice(0, 3).some(k => k.length < 32 || mounted.includes(k)) || new Set(secrets).size !== secrets.length ||
-      secrets.some(s => [readToken, env.GITLAB_WEBHOOK_SECRET, env.GITLAB_WEBHOOK_TOKEN].includes(s)) ||
-      [...secrets, ...mounted].some(s => protectedKeys.includes(s))) throw Error('REUSED_KEY');
-  secrets.push(...new Set(mounted.filter(k => !secrets.includes(k))));
+  const fixedSecrets = [setting('DETENT_LEDGER_KEY'), setting('DETENT_CHANGE_KEY'), setting('DETENT_CARD_KEY')];
+  for (const { readKey, writeKey } of config) fixedSecrets.push(setting(readKey), setting(writeKey));
+  if (repo && writeToken) fixedSecrets.push(writeToken);
+  function validatedSecrets(registry: typeof connections) {
+    const mounted = [...registry.values()].flatMap(c => c.allSecrets);
+    const protectedKeys = [env.GITLAB_REPLY_KEY, env.DEEPSEEK_API_KEY, env.GITLAB_COLLAB_TOKEN, env.DETENT_EXECUTOR_TOKEN,
+      env.BOT_TURN_KEY, env.GITLAB_TOKEN, env.DETENT_WORKER_SECRET, env.DETENT_IM_APPROVAL_SECRET];
+    if (fixedSecrets.slice(0, 3).some(k => k.length < 32 || mounted.includes(k)) || new Set(fixedSecrets).size !== fixedSecrets.length ||
+        fixedSecrets.some(s => [readToken, env.GITLAB_WEBHOOK_SECRET, env.GITLAB_WEBHOOK_TOKEN].includes(s)) ||
+        [...fixedSecrets, ...mounted].some(s => protectedKeys.includes(s))) throw Error('REUSED_KEY');
+    return [...new Set([...fixedSecrets, ...mounted])];
+  }
+  const secrets = validatedSecrets(connections);
   const changeDir = setting('DETENT_CHANGE_DIR');
   const artifactDomain = env.DETENT_PERMISSION_DOMAIN?.trim() || 'hub';
   const artifactStore = new ArtifactStore(env.DETENT_ARTIFACT_DIR?.trim() || join(changeDir, 'artifacts'));
   const ownsControl = !opts.controlClient && Boolean(controlDatabase(env));
   const controlClient = opts.controlClient ?? (ownsControl ? createRoleMysqlClient('control') : undefined);
   const sealBackend = controlClient ? new MysqlSealStore(controlClient) : undefined;
+  const requireBackendLock = Boolean(controlClient);
   const seals = sealBackend
-    ? new Seals(undefined, secrets[1], { backend: sealBackend, artifactStore, artifactDomain })
+    ? new Seals(undefined, secrets[1], { backend: sealBackend, requireBackendLock, artifactStore, artifactDomain })
     : new Seals(changeDir, secrets[1], { artifactStore, artifactDomain });
   const signingKey = createHmac('sha256', secrets[1]).update('detent/gitlab-target/v1').digest('hex');
   const adapterKey = createHmac('sha256', secrets[1]).update('detent/adapter-target/v1').digest('hex');
@@ -181,7 +261,8 @@ export function localExecutionHost(verify: Authority, opts: ExecutionHostOptions
     const targetRead = setting(readKey), targetWrite = setting(writeKey);
     const stateDir = join(changeDir, 'gitlab-targets', ...(policy.callerProjects ? [policy.operation] : []));
     const endpoint = gitlabMergeRequestTarget({ policy, baseUrl: origin, projectId: gitlabProjectId,
-      readToken: targetRead, writeToken: targetWrite, stop, stateDir, signingKey, sealBackend, artifactDomain, artifactStore });
+      readToken: targetRead, writeToken: targetWrite, stop, stateDir, signingKey, sealBackend, requireBackendLock,
+      artifactDomain, artifactStore });
     return { policy, origin: origin + '/projects/' + encodeURIComponent(String(gitlabProjectId)), endpoint };
   });
   const hubId = env.GITLAB_PROJECT_ID || env.GITLAB_HUB_PROJECT_ID || env.DETENT_PROJECT_ID;
@@ -206,34 +287,64 @@ export function localExecutionHost(verify: Authority, opts: ExecutionHostOptions
   let hub: HubRepository | undefined;
   let registrations = fixed;
 
-  function loadHubAt(sha: string): HubRepository {
+  function loadHubAt(sha: string, registry = connections): HubRepository {
     if (!repo) throw Error('NO_HUB_REPO');
-    return loadHubRepository(repo, sha, { connections, http: env.MONITORING_BASE_URL && env.MONITORING_PATHS ? [{
+    const sources = { connections: registry, http: env.MONITORING_BASE_URL && env.MONITORING_PATHS ? [{
       name: 'monitoring', baseUrl: env.MONITORING_BASE_URL, paths: env.MONITORING_PATHS.split(','),
       readToken: env.MONITORING_READ_TOKEN, level: classification.parse(env.DETENT_SOURCE_LEVEL ?? 'confidential'),
       maxStalenessSeconds: Number(env.MONITORING_MAX_AGE_SECONDS ?? 120),
-    }] : [] }, env);
+    }] : [] };
+    return sha === EMPTY_REPO_REVISION ? emptyHubRepository(sources) : loadHubRepository(repo, sha, sources, env);
   }
 
-  function compileHub(loaded: HubRepository): Registration[] {
+  function compileHub(loaded: HubRepository, registry = connections, redactions = secrets): Registration[] {
+    const domain = env.DETENT_PERMISSION_DOMAIN?.trim() || 'hub';
+    const defaultLevel = classification.parse(env.DETENT_SOURCE_LEVEL ?? 'internal');
+    const createTarget = (factory: VcsTargetRegistration, projectId: number | string, policy: Policy) =>
+      factory.create({ projectId, policy, env: vcsEnv, stop, changeDir,
+        signingKey, sealBackend, requireBackendLock, artifactDomain, artifactStore });
     const generated = synthesizeHubRegistrations(loaded, {
-      domain: env.DETENT_PERMISSION_DOMAIN?.trim() || 'hub', callerProjects: hubId ? [hubId] : [],
-      defaultIdentityPrefix: 'gitlab:', defaultLevel: classification.parse(env.DETENT_SOURCE_LEVEL ?? 'internal'),
-      connections, repos, stateDir: join(changeDir, 'adapter-targets'), signingKey: adapterKey, stop,
-      secrets: ephemeralSecrets, extraSecrets: secrets, sealBackend, artifactDomain,
+      domain, callerProjects: hubId ? [hubId] : [],
+      defaultIdentityPrefix: binding => resolveTarget(binding)?.identityPrefix ?? defaultPrefix,
+      defaultLevel,
+      connections: registry, repos, stateDir: join(changeDir, 'adapter-targets'), signingKey: adapterKey, stop,
+      secrets: ephemeralSecrets, extraSecrets: redactions, sealBackend, requireBackendLock, artifactDomain, artifactStore,
       makeGitTarget({ projectId, policy, binding }) {
-        if (binding && binding !== 'gitlab' && binding !== 'vcs' || !baseUrl || !readToken || !writeToken) return;
-        if (!isValidVcsProjectId(projectId)) return;
-        return {
-          origin: baseUrl + '/projects/' + encodeURIComponent(String(projectId)),
-          endpoint: gitlabMergeRequestTarget({ policy, baseUrl, projectId, readToken, writeToken, stop,
-            stateDir: join(changeDir, 'gitlab-targets', policy.operation), signingKey, sealBackend, artifactDomain, artifactStore }),
-        };
+        const factory = resolveTarget(binding);
+        return factory && createTarget(factory, projectId, policy);
       },
     });
     const all = [...fixed, ...generated.registrations];
+    const operation = 'hub.propose_mr';
+    const factory = resolveTarget(env.DETENT_HUB_VCS_BINDING || undefined);
+    const owners = loaded.rootOwners ?? bootstrapOwners;
+    if (hubId && resolvedHubProjectId !== undefined && factory && owners.length &&
+        (factory !== defaultVcsTarget || baseUrl && readToken && writeToken) &&
+        !all.some(r => r.policy.operation === operation)) {
+      const prefix = factory.identityPrefix ?? defaultPrefix;
+      const ref = env.DETENT_GIT_REF?.replace(/^refs\/heads\//, '');
+      const p = policy.parse({ domain, operation, target: operation, budgetKey: operation, resourceScope: 'hub',
+        project: hubId, callerProjects: [...new Set([hubId, ...loaded.hubProjects.map(project => project.id)])],
+        level: defaultLevel, ttlSeconds: 1800, unknowns: '合入时间与生效版本待核实',
+        approvers: [...new Set(owners.map(id => /^\d+$/.test(id) ? prefix + id : id))], minApprovers: 1,
+        action: { kind: 'git', base: ref && ref !== 'HEAD' ? ref : 'main', paths: ['**'], allowedBranchPrefixes: ['detent/'] } });
+      const target = createTarget(factory, resolvedHubProjectId, p);
+      if (target) all.push({ policy: p, ...target });
+    }
     if (new Set(all.map(r => r.policy.operation)).size !== all.length) throw Error('DUPLICATE_OPERATION');
     return all;
+  }
+
+  function refreshConnections() {
+    const next = reloadConnectionsFromFile(env);
+    const redactions = validatedSecrets(next);
+    // Recompile the already approved revision. In-flight targets keep their original registry.
+    const loaded = hub && loadHubAt(hub.revision, next);
+    const compiled = loaded ? compileHub(loaded, next, redactions) : fixed;
+    secrets.splice(0, secrets.length, ...redactions);
+    connections = next;
+    hub = loaded;
+    registrations = compiled;
   }
 
   let lastRejectedHub: string | undefined;
@@ -272,30 +383,34 @@ export function localExecutionHost(verify: Authority, opts: ExecutionHostOptions
   }
 
   function reloadLocalSync() {
-    if (!repo) return registrations;
+    if (!repo) return { ok: true, reason: 'NO_HUB_REPO' };
     const sha = syncRepoMirror(repo, { remoteUrl, ref: env.DETENT_GIT_REF || undefined,
-      readToken: remoteUrl ? env.GITLAB_READ_TOKEN : undefined });
-    if (sha === hub?.revision) return registrations;
+      readToken: remoteUrl ? env.GITLAB_READ_TOKEN : undefined, allowEmpty: true });
+    if (sha === hub?.revision) return { ok: true, revision: sha };
+    if (sha === EMPTY_REPO_REVISION && hubManager.active) {
+      warnHubRejected(sha, 'EMPTY_HUB_REVISION');
+      return { ok: false, revision: sha, reason: 'EMPTY_HUB_REVISION' };
+    }
     const next = loadHubAt(sha);
-    activateLoaded(
+    return activateLoaded(
       next,
       { authorId: 'host', approverIds: bootstrapOwners, ...(env.GITLAB_BOT_ID ? { botId: 'gitlab:' + env.GITLAB_BOT_ID } : {}) },
-      !hubManager.active && (!remoteUrl || bootstrapOwners.length === 0),
+      !hubManager.active && (sha === EMPTY_REPO_REVISION || !remoteUrl || bootstrapOwners.length === 0),
     );
-    return registrations;
   }
 
   async function refreshHubRevision(): Promise<{ ok: boolean; revision?: string; reason?: string }> {
     if (!repo) return { ok: true, reason: 'NO_HUB_REPO' };
-    if (!remoteUrl) {
-      reloadLocalSync();
-      return { ok: true, revision: hub?.revision };
-    }
+    if (!remoteUrl) return reloadLocalSync();
     const sha = syncRepoMirror(repo, { remoteUrl, ref: env.DETENT_GIT_REF || undefined,
-      readToken: env.GITLAB_READ_TOKEN, includeRefs: revisionVerifier?.kind === 'git-signature' });
+      readToken: env.GITLAB_READ_TOKEN, includeRefs: revisionVerifier?.kind === 'git-signature', allowEmpty: true });
     if (sha === hub?.revision) return { ok: true, revision: sha };
+    if (sha === EMPTY_REPO_REVISION && hubManager.active) {
+      warnHubRejected(sha, 'EMPTY_HUB_REVISION');
+      return { ok: false, revision: sha, reason: 'EMPTY_HUB_REVISION' };
+    }
     const next = loadHubAt(sha);
-    if (!hubManager.active && bootstrapOwners.length === 0) {
+    if (!hubManager.active && (sha === EMPTY_REPO_REVISION || bootstrapOwners.length === 0)) {
       return activateLoaded(next, { authorId: 'host', approverIds: [] }, true);
     }
     if (!revisionVerifier) {
@@ -316,15 +431,16 @@ export function localExecutionHost(verify: Authority, opts: ExecutionHostOptions
       warnHubRejected(sha, 'UNVERIFIED_HUB_REVISION');
       return { ok: false, revision: sha, reason: 'UNVERIFIED_HUB_REVISION' };
     }
-    return activateLoaded(next, approval, false);
+    // A connection refresh may have completed while approval was being verified.
+    return activateLoaded(next.sources.connections === connections ? next : loadHubAt(sha), approval, false);
   }
 
   class LocalExecutor extends Executor {
     protected override registered() {
       // Remote hubs refresh asynchronously via refreshHubRevision() using the pluggable HubRevisionVerifier.
       // Local-only repos reload synchronously so tests/dev mirrors observe commits immediately.
-      if (!repo || remoteUrl) return registrations;
-      return reloadLocalSync();
+      if (repo && !remoteUrl) reloadLocalSync();
+      return registrations;
     }
 
     override async authorizeByPolicy(id: string, policyRef: string): Promise<string> {
@@ -383,6 +499,7 @@ export function localExecutionHost(verify: Authority, opts: ExecutionHostOptions
     secrets,
     artifactStore,
     currentHub: () => hub,
+    refreshConnections,
     refreshHubRevision,
     close: async () => {
       await Promise.all([ledger.close(), stop.close(), ownsControl && controlClient ? controlClient.close() : Promise.resolve()]);
@@ -408,11 +525,9 @@ export async function reconcile(executor: ExecutorService, id: string, opts: { r
   const status = await executor.status(id);
   if (status.execution !== 'unknown' && status.execution !== 'partial') return status;
   const c = await executor.change(id);
-  if (opts.readOnly) {
+  if (opts.readOnly === true) {
     if (executor.lookupOnly) await executor.lookupOnly(c.effectId);
     else throw Error('READ_ONLY_LOOKUP_UNAVAILABLE');
-  } else if (executor.lookupOnly) {
-    await executor.lookupOnly(c.effectId);
   } else {
     await executor.reconcile(c.effectId);
   }

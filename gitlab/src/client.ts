@@ -266,10 +266,4 @@ export class GitLabClient {
       return { verified: true, level, internal };
     } catch { return { verified: false, reason: 'AUDIENCE_UNKNOWN' }; }
   }
-
-  // Legacy read ceiling. Writes require a verified audience, even for public projects.
-  async resolveAudience(projectId: number, topic: Topic): Promise<Classification> {
-    const audience = await this.resolveWriteAudience(projectId, topic);
-    return audience.verified ? audience.level : 'public';
-  }
 }

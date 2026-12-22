@@ -1,7 +1,8 @@
+import { execFile } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { access as checkAccess, constants, readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
-import { parseArgs } from 'node:util';
+import { parseArgs, promisify } from 'node:util';
 import { z } from 'zod';
 
 const httpUrl = z.string().trim().refine(value => {
@@ -10,10 +11,14 @@ const httpUrl = z.string().trim().refine(value => {
 });
 const baseUrl = httpUrl.refine(value => !value.includes('?') && !value.includes('#'));
 const envName = z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/);
+const projectId = z.union([z.int().positive(), z.string().trim().min(1).refine(s =>
+  s.isWellFormed() && s !== '.' && !s.startsWith('/') && !s.endsWith('/') && !s.includes('..') &&
+  !s.includes('?') && !s.includes('#'))]);
 const configSchema = z.strictObject({
+  profile: z.enum(['development', 'production']).optional(),
   webhookHealthUrl: httpUrl.optional(),
   gitlab: z.strictObject({
-    baseUrl, tokenEnv: envName, projectIds: z.array(z.int().positive()),
+    baseUrl, tokenEnv: envName, projectIds: z.array(projectId),
     requireHooksAccess: z.boolean().optional(), requireActiveRunner: z.boolean().optional(),
   }).optional(),
   jumpserver: z.strictObject({
@@ -21,13 +26,28 @@ const configSchema = z.strictObject({
     assetIds: z.array(z.string().min(1).refine(id => id.isWellFormed() && id !== '.' && id !== '..')).optional(),
     orgId: z.string().regex(/^[\w.-]+$/).optional(), verifyJobLogNote: z.boolean().optional(),
   }).optional(),
+  mysql: z.strictObject({
+    host: z.string().trim().min(1), port: z.int().min(1).max(65535).optional(), user: z.string().trim().min(1),
+    passwordEnv: envName, database: z.string().trim().min(1).optional(), sslRejectUnauthorized: z.boolean().optional(),
+  }).optional(),
+  isolation: z.strictObject({
+    driver: z.enum(['auto', 'linux-rootless', 'macos-seatbelt']).optional(),
+    checkDocker: z.boolean().optional(), allowedLabImagesEnv: envName.optional(),
+  }).optional(),
+  model: z.strictObject({
+    provider: z.enum(['deepseek-official', 'anthropic', 'openai-compatible']).optional(),
+    baseUrl, apiKeyEnv: envName, probeModels: z.boolean().optional(),
+  }).optional(),
   probes: z.array(z.strictObject({
     name: z.string().trim().min(1), url: httpUrl, expectStatus: z.int().min(100).max(599).optional(),
   })).optional(),
 });
 
 type Config = z.infer<typeof configSchema>;
-type Options = { env?: NodeJS.ProcessEnv; fetch?: typeof fetch; timeoutMs?: number };
+type Options = {
+  env?: NodeJS.ProcessEnv; fetch?: typeof fetch; timeoutMs?: number;
+  platform?: NodeJS.Platform; dockerSecurityOptions?: (timeout: number) => Promise<string>;
+};
 type Check = { name: string; status: 'ok' | 'warn' | 'fail'; latencyMs: number; code?: string; detail?: string };
 type Result = Pick<Check, 'status' | 'code' | 'detail'>;
 type RequestOptions = {
@@ -81,12 +101,81 @@ function invalidConfig() {
   return { ok: false, durationMs: 0, checks };
 }
 
+async function checkMysql(config: NonNullable<Config['mysql']>, password: string | undefined,
+  production: boolean, timeout: number): Promise<Check> {
+  const start = performance.now();
+  const finish = (code?: string): Check => ({ name: 'mysql', latencyMs: Math.round(performance.now() - start),
+    ...(code ? { status: 'fail', code } : { status: 'ok' }) });
+  const { host, port, user, database, sslRejectUnauthorized } = config;
+  if (production && sslRejectUnauthorized === false) return finish('MYSQL_TLS_REQUIRED');
+  if (!password?.trim()) return finish('MISSING_ENV');
+  const ssl = production || sslRejectUnauthorized !== undefined
+    ? { rejectUnauthorized: sslRejectUnauthorized ?? true, verifyIdentity: sslRejectUnauthorized ?? true } : undefined;
+  try {
+    const { createConnection } = await import('mysql2/promise');
+    const connection = await createConnection({ host, port, user, password, database, ssl, connectTimeout: timeout });
+    try {
+      await connection.query({ sql: 'SELECT 1', timeout });
+      if (ssl) {
+        const [rows] = await connection.query<import('mysql2/promise').RowDataPacket[]>({
+          sql: "SHOW SESSION STATUS LIKE 'Ssl_cipher'", timeout,
+        });
+        if (!rows[0]?.Value) return finish('MYSQL_TLS_REQUIRED');
+      }
+    } finally { await connection.end(); }
+    return finish();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    return finish(code === 'HANDSHAKE_NO_SSL_SUPPORT' || code === 'HANDSHAKE_SSL_ERROR'
+      ? 'MYSQL_TLS_REQUIRED' : 'MYSQL_CONNECT_FAILED');
+  }
+}
+
+function validImageRule(raw: string) {
+  const rule = raw.trim();
+  if (rule.startsWith('sha256:')) return /^sha256:[a-f0-9]{64}$/.test(rule);
+  // The Linux launcher accepts registry, tag and digest prefixes as well as full references.
+  return /^[a-z0-9][a-z0-9._-]*(?::\d{1,5})?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?:\/|:[\w.-]{0,128}|@(?:sha256:[a-f0-9]{64})?)?$/i.test(rule);
+}
+
+async function dockerSecurityOptions(timeout: number) {
+  const { stdout } = await promisify(execFile)('docker', ['info', '--format', '{{.SecurityOptions}}'],
+    { timeout, maxBuffer: 65536 });
+  return stdout;
+}
+
+async function checkIsolation(config: NonNullable<Config['isolation']>, env: NodeJS.ProcessEnv,
+  opts: Options, timeout: number): Promise<Check> {
+  const start = performance.now();
+  const finish = (status: Check['status'], code?: string): Check =>
+    ({ name: 'isolation', latencyMs: Math.round(performance.now() - start), status, code });
+  const images = env[config.allowedLabImagesEnv ?? 'DETENT_ALLOWED_LAB_IMAGES'];
+  if (images !== undefined && !images.split(',').every(validImageRule)) return finish('fail', 'INVALID_LAB_IMAGES');
+  const platform = opts.platform ?? process.platform;
+  const driver = config.driver && config.driver !== 'auto' ? config.driver :
+    platform === 'darwin' ? 'macos-seatbelt' : platform === 'linux' ? 'linux-rootless' : undefined;
+  if (!driver) return finish('fail', 'UNSUPPORTED_PLATFORM');
+  if (driver === 'macos-seatbelt') {
+    if (platform !== 'darwin') return finish('fail', 'SEATBELT_UNAVAILABLE');
+    try { await checkAccess('/usr/bin/sandbox-exec', constants.X_OK); }
+    catch { return finish('fail', 'SEATBELT_UNAVAILABLE'); }
+  }
+  if (driver === 'linux-rootless' && config.checkDocker === false) return finish('warn', 'DOCKER_UNCHECKED');
+  if (driver === 'linux-rootless' || config.checkDocker) {
+    try {
+      const options = await (opts.dockerSecurityOptions ?? dockerSecurityOptions)(timeout);
+      if (!/(?:^|[\s[])(?:name=)?rootless(?=$|[,\s\]])/.test(options)) return finish('fail', 'DOCKER_NOT_ROOTLESS');
+    } catch { return finish('fail', 'DOCKER_UNAVAILABLE'); }
+  }
+  return finish('ok');
+}
+
 export async function runPreflight(config: Config, opts: Options = {}) {
   const started = performance.now();
   const parsed = configSchema.safeParse(config);
   const timeout = z.int().positive().max(30_000).safeParse(opts.timeoutMs ?? 5000);
   if (!parsed.success || !timeout.success) return invalidConfig();
-  const { webhookHealthUrl, gitlab, jumpserver, probes } = parsed.data;
+  const { webhookHealthUrl, gitlab, jumpserver, probes, mysql, isolation, model, profile } = parsed.data;
   const signal = AbortSignal.timeout(timeout.data);
   const request = opts.fetch ?? fetch;
   const env = opts.env ?? process.env;
@@ -139,7 +228,7 @@ export async function runPreflight(config: Config, opts: Options = {}) {
       checks.push(get('gitlab.user', api + '/user', { headers, inspect: inspectAccount }));
       for (const id of gitlab.projectIds) {
         const name = 'gitlab.project.' + id;
-        const url = api + '/projects/' + id;
+        const url = api + '/projects/' + encodeURIComponent(String(id));
         checks.push(get(name, url, { headers, inspect: inspectProject }));
         if (gitlab.requireHooksAccess) checks.push(get(name + '.hooks', url + '/hooks', {
           headers, forbidden: 'missing_hooks_access — Maintainer+ permission required',
@@ -177,6 +266,23 @@ export async function runPreflight(config: Config, opts: Options = {}) {
       name: 'jumpserver.jobLog', status: 'warn', latencyMs: 0, code: 'CREATOR_SCOPED',
       detail: 'JumpServer v4 scopes ops/job-execution/task-detail/ to creator=request.user. Reconcile with the job creator credential.',
     });
+  }
+
+  if (mysql) checks.push(checkMysql(mysql, credential(mysql.passwordEnv),
+    profile === 'production' || env.DETENT_STORAGE_PROFILE === 'production', timeout.data));
+  if (isolation) checks.push(checkIsolation(isolation, env, opts, timeout.data));
+  if (model) {
+    const key = credential(model.apiKeyEnv);
+    if (!key?.trim()) checks.push({ name: 'model', status: 'fail', latencyMs: 0, code: 'MISSING_ENV' });
+    else if (!model.probeModels) checks.push({ name: 'model', status: 'ok', latencyMs: 0, code: 'KEY_PRESENT' });
+    else {
+      const api = model.baseUrl.replace(/\/+$/, '');
+      const anthropic = model.provider === 'anthropic' ||
+        model.provider === 'deepseek-official' && /\/anthropic(?:\/v1)?$/.test(api);
+      const headers: Record<string, string> = anthropic
+        ? { 'x-api-key': key, 'anthropic-version': '2023-06-01' } : { Authorization: 'Bearer ' + key };
+      checks.push(get('model.models', api + '/models', { headers }));
+    }
   }
 
   for (const probe of probes ?? []) checks.push(get(probe.name, probe.url, { expectStatus: probe.expectStatus ?? 200 }));

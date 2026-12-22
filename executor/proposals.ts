@@ -1,9 +1,22 @@
 import type { Partition } from '../channels/colleague.ts';
 import { inspect } from './connectors/registry.ts';
-import { visible, observation, type Limits } from './connectors/types.ts';
+import { visible, observation, redactSecretsOnly, type Limits } from './connectors/types.ts';
+import type { Result } from './change.ts';
+import { scrub } from './exchange/http.ts';
 import type { ExecutorService } from './service.ts';
 import type { Executor } from './execution.ts';
 import { digest } from './seal.ts';
+
+// Call only after checking the destination audience. The executor verified the original bytes.
+export function safeVerifiedOutput({ verifiedOutput, outputDigest }: Result, maxBytes = 4096, secrets: readonly string[] = []) {
+  if (verifiedOutput === undefined) return;
+  const truncated = { _truncated: true, outputDigest };
+  if (Buffer.byteLength(JSON.stringify(verifiedOutput)) > maxBytes) return truncated;
+  const clean = scrub(verifiedOutput, secrets);
+  const json = JSON.stringify(clean);
+  if (Buffer.byteLength(json) > maxBytes) return truncated;
+  return redactSecretsOnly(json, secrets) === json ? clean : { _redacted: true };
+}
 
 // Close over a verified room. Neither the token nor the candidate can select an authority or an owner.
 export function proposals(executor: Executor, room: Partition, reference: (id: string) => void | Promise<void>): ProposalTools;
@@ -41,13 +54,17 @@ function tools(executor: ExecutorService, room: Partition, reference: (id: strin
     async status(id: string) {
       const c = await executor.change(id);
       if (digest(room) !== digest(c.owner) || c.level && !visible(c.level, room.audience)) throw Error('NOT_VISIBLE');
-      const { execution, delivery, receipt } = await executor.status(id);
+      const status = await executor.status(id);
+      const { execution, delivery, receipt, outputDigest } = status;
+      const verifiedOutput = safeVerifiedOutput(status);
       const awaiting = execution === 'waiting' && !await executor.voted(id);
       await reference(id);
       const summary = awaiting ? '候选已就绪并将在本轮结束时由通道发布审批卡，等待授权人回复同意；请直接结束本轮，无需轮询 receipt_status' :
         '只读查证，不会触发执行';
       return observation('observe', 'status', 'ok', summary, {
         data: { id, execution, delivery, confirmed: receipt?.appliedCount, total: c.units,
+          ...(receipt && { outcome: receipt.outcome }), ...(outputDigest && { outputDigest }),
+          ...(verifiedOutput !== undefined && { verifiedOutput }),
           ...(awaiting && { approvalState: 'awaiting_human_approval', cardDelivery: 'published_by_channel_on_turn_end' }) },
       });
     },

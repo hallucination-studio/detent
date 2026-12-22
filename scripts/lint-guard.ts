@@ -100,11 +100,27 @@ export function inspectSource(file: string, source: string) {
   for (const comment of comments)
     if (isStubMarker(comment.value, true)) fail(comment.start, 'placeholder/stub marker');
   const inChannels = file.startsWith('channels/') || file === 'executor/main.ts';
+  const production = !file.includes('/tests/') && !file.endsWith('.test.ts');
+  const audienceBoundary = /^(?:gitlab\/src|channels|executor)\//.test(file);
   const baselineContractOffsets = new Set<number>();
   function inspectCall(node: CallExpression | NewExpression) {
     const { callee, arguments: [arg] } = node;
     const name = callee.type === 'Identifier' ? callee.name :
       callee.type === 'MemberExpression' && !callee.computed ? callee.property.name : '';
+    if (production && file.startsWith('channels/') && node.type === 'NewExpression' && name === 'Seals') {
+      let options = node.arguments[2];
+      while (options?.type === 'TSAsExpression' || options?.type === 'TSSatisfiesExpression' ||
+          options?.type === 'ParenthesizedExpression') options = options.expression;
+      if (options?.type === 'ObjectExpression') {
+        const keys = new Set(options.properties.map(prop => {
+          if (prop.type !== 'Property') return;
+          if (!prop.computed && prop.key.type === 'Identifier') return prop.key.name;
+          if (prop.key.type === 'Literal' && typeof prop.key.value === 'string') return prop.key.value;
+        }));
+        if (keys.has('backend') && !keys.has('artifactStore'))
+          fail(node.start, 'Seals with backend in channels requires artifactStore');
+      }
+    }
     const expression = source.slice(node.start, node.end);
     if ((name === 'RegExp' && keyword.test(expression)) ||
         (['test', 'exec', 'match', 'matchAll', 'search'].includes(name) && input.test(expression)) ||
@@ -162,6 +178,7 @@ export function inspectSource(file: string, source: string) {
       }
     },
     Identifier(node) {
+      if (audienceBoundary && node.name === 'resolveAudience') fail(node.start, 'fail-open resolveAudience forbidden');
       if (/InMemory/i.test(node.name)) fail(node.start, 'InMemory production binding');
       if (reloadEscapeHatch.test(node.name)) fail(node.start, 'ALLOW_UNVERIFIED_RELOAD escape hatch');
     },

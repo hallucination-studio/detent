@@ -36,17 +36,17 @@ it('extracts frozen metadata and calls isolated modules with only staged relativ
   for (const spec of ['../x.mjs', './runner.mjs', 'node:fs', 'fs', 'data:text/javascript,export default 1',
     'https://outside.example/mod.mjs', 'file:///tmp/mod.mjs']) {
     const source = 'import ' + JSON.stringify(spec) + '; export default () => ({})';
-    expect(() => runIsolatedModuleSync(source, 'default', {})).toThrow(/^ISOLATE_FAILED$/);
+    expect(() => runIsolatedModuleSync(source, 'default', {})).toThrow(/^IMPORT_DENIED$/);
   }
   await expect(runIsolatedModule(src, 'add', 0, { extraFiles: { 'lib/index.mjs': 'import "node:fs"; export const n=2' } }))
-    .rejects.toThrow('ISOLATE_FAILED');
+    .rejects.toThrow(/^IMPORT_DENIED$/);
   for (const path of ['/abs.mjs', '../escape.mjs', '.git/a.mjs', 'a/../a.mjs', 'x\\a.mjs', 'x\0.mjs', 'mod.mjs', 'runner.mjs', 'no.js']) {
     expect(() => runIsolatedModuleSync('export default () => ({})', 'default', {}, { extraFiles: { [path]: '' } }))
-      .toThrow('ISOLATE_FAILED');
+      .toThrow(/^INVALID_MODULE_PATH$/);
   }
-  expect(() => runIsolatedModuleSync(src, 'add', 1, { extraFiles, maxModuleBytes: src.length + 1 })).toThrow('ISOLATE_FAILED');
-  expect(() => runIsolatedModuleSync('export const meta={n:Infinity}', 'meta', {}, { mode: 'export' })).toThrow('ISOLATE_FAILED');
-  expect(() => runIsolatedModuleSync('export default () => {while(true){}}', 'default', {}, { timeoutMs: 100 })).toThrow('ISOLATE_FAILED');
+  expect(() => runIsolatedModuleSync(src, 'add', 1, { extraFiles, maxModuleBytes: src.length + 1 })).toThrow(/^MODULE_LIMIT$/);
+  expect(() => runIsolatedModuleSync('export const meta={n:Infinity}', 'meta', {}, { mode: 'export' })).toThrow(/^ISOLATE_FAILED$/);
+  expect(() => runIsolatedModuleSync('export default () => {while(true){}}', 'default', {}, { timeoutMs: 100 })).toThrow(/^ISOLATE_TIMEOUT$/);
 });
 
 it('limits encoded query and trusted path slots without broadening the default', () => {

@@ -1,0 +1,99 @@
+[
+  {
+    "binding": "github",
+    "carrier": "http",
+    "origin": "https://api.github.com",
+    "level": "confidential",
+    "read": {
+      "kind": "bearer",
+      "tokenEnv": "GITHUB_READ_TOKEN"
+    },
+    "write": {
+      "kind": "bearer",
+      "tokenEnv": "GITHUB_WRITE_TOKEN"
+    },
+    "operations": [
+      {
+        "id": "repo",
+        "resourceType": "repository",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/repos/{resource.owner}/{resource.repo}"
+      },
+      {
+        "id": "pull_request",
+        "resourceType": "repository",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/repos/{resource.owner}/{resource.repo}/pulls/{input.prNumber}"
+      },
+      {
+        "id": "workflow_run",
+        "resourceType": "repository",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/repos/{resource.owner}/{resource.repo}/actions/runs/{input.runId}"
+      },
+      {
+        "id": "branch",
+        "resourceType": "repository",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/repos/{resource.owner}/{resource.repo}/branches/{param.branch}"
+      },
+      {
+        "id": "compare",
+        "resourceType": "repository",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/repos/{resource.owner}/{resource.repo}/compare/{param.range}"
+      },
+      {
+        "id": "pulls",
+        "resourceType": "repository",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/repos/{resource.owner}/{resource.repo}/pulls",
+        "allowedQuery": [
+          "state",
+          "head",
+          "base",
+          "per_page",
+          "page"
+        ]
+      },
+      {
+        "id": "check_runs",
+        "resourceType": "repository",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/repos/{resource.owner}/{resource.repo}/commits/{input.expectedHeadSha}/check-runs",
+        "allowedQuery": [
+          "filter",
+          "per_page"
+        ]
+      },
+      {
+        "id": "commit",
+        "resourceType": "repository",
+        "effect": "read",
+        "method": "GET",
+        "pathTemplate": "/repos/{resource.owner}/{resource.repo}/commits/{read.pr.merge_commit_sha}"
+      },
+      {
+        "id": "open_pr",
+        "resourceType": "repository",
+        "effect": "write",
+        "method": "POST",
+        "pathTemplate": "/repos/{resource.owner}/{resource.repo}/pulls"
+      },
+      {
+        "id": "merge_pr",
+        "resourceType": "repository",
+        "effect": "write",
+        "method": "PUT",
+        "pathTemplate": "/repos/{resource.owner}/{resource.repo}/pulls/{input.prNumber}/merge"
+      }
+    ]
+  }
+]

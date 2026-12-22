@@ -7,6 +7,29 @@ import { checkArchitecture, inspectKnipConfig, inspectSource } from '../lint-gua
 const ledger = 'clearinghouse/src/ledger.ts';
 const agent = 'colleague/engineering/context.ts';
 
+it('blocks the old audience API in the client, channels and executor', () => {
+  for (const path of ['gitlab/src/client.ts', 'channels/im/main.ts', 'executor/observe.ts']) {
+    for (const code of ['client.resolveAudience(1, topic)', 'class Client { resolveAudience() {} }',
+      'const resolveAudience = () => "public"'])
+      expect(inspectSource(path, code)).toContain(path + ':1 fail-open resolveAudience forbidden');
+    expect(inspectSource(path, 'client.resolveWriteAudience(1, topic); // resolveAudience')).toEqual([]);
+  }
+});
+
+it('requires an explicit artifact store on backend seals throughout production channels', () => {
+  for (const path of ['channels/gitlab/delivery.ts', 'channels/im/main.ts', 'channels/executor.ts']) {
+    for (const code of ['new Seals(undefined, key, { backend: store })', 'new Seals(dir, key, { backend })',
+      'new api.Seals(dir, key, { "backend": db, nested: { artifactStore } } as const)',
+      "new Seals(dir, key, { ['backend']: db, ...other })"])
+      expect(inspectSource(path, code)).toContain(path + ':1 Seals with backend in channels requires artifactStore');
+    for (const code of ['new Seals(dir, key)', 'new Seals(dir, key, { backend, artifactStore })',
+      'new Seals(dir, key, { backend: store, "artifactStore": s.artifactStore })'])
+      expect(inspectSource(path, code)).toEqual([]);
+  }
+  for (const path of ['channels/tests/fake.ts', 'channels/a.test.ts', 'executor/main.ts'])
+    expect(inspectSource(path, 'new Seals(dir, key, { backend })')).toEqual([]);
+});
+
 it('keeps scheduling, network calls and domain vocabulary out of the ledger', () => {
   for (const code of ['setTimeout(fn, 5)', 'globalThis.setInterval(fn)', 'globalThis["setImmediate"](fn)',
     "import { setTimeout as delay } from 'node:timers/promises'", 'type DagEdge = {};', 'const nextStep = 1', 'fetch(url)'])

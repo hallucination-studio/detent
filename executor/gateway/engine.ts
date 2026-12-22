@@ -43,6 +43,19 @@ const denied = (reason: string): GatewayDispatchResult => ({ tier: 'DENY', outco
 const success = (status: number) => status >= 200 && status < 300;
 const expired = (p: ActionProposal) => !(Date.parse(p.expiresAt) > Date.now());
 const equalValue = (a: unknown, b: unknown) => a !== undefined && b !== undefined && canonical(a) === canonical(b);
+const SAFE_RESPONSE_HEADERS = [
+  'etag', 'last-modified', 'content-type', 'retry-after',
+  'x-total', 'x-total-pages', 'x-next-page', 'x-page', 'x-per-page', 'link',
+] as const;
+
+function safeResponseHeaders(headers: Headers, secrets: readonly string[]): Record<string, string> | undefined {
+  const out: Record<string, string> = {};
+  for (const name of SAFE_RESPONSE_HEADERS) {
+    const value = headers.get(name);
+    if (value !== null) out[name] = redactSecretsOnly(value, secrets);
+  }
+  return Object.keys(out).length ? out : undefined;
+}
 
 function actionName(r: GatewayActionRequest) {
   switch (r.carrier) {
@@ -299,7 +312,10 @@ export class RatchetGateway implements GatewayService {
       } };
       const result = await this.execute(owner, r, guards);
       const taintLevel = read && success(result.status) ? await this.mark(sessionId, s.level) : s.level;
-      return { outcome: 'executed', tier: 'AUTO', read, status: result.status, data: scrub(result.data, this.secretValues()),
+      const secrets = this.secretValues();
+      const headers = read && r.carrier === 'http' && result.headers ? safeResponseHeaders(result.headers, secrets) : undefined;
+      return { outcome: 'executed', tier: 'AUTO', read, status: result.status,
+        ...(headers && { headers }), data: scrub(result.data, secrets),
         truncated: result.truncated, observedAt: new Date().toISOString(), taintLevel };
     } catch { return denied(sending ? 'SEND_UNCERTAIN' : 'EXCHANGE_FAILED'); }
   }

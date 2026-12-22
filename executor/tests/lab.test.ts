@@ -307,3 +307,14 @@ it('keeps authenticated redirects out of the public cache', async () => {
   lab.lockToInternalOrCache();
   expect((await lab.get(external + '/signed')).status).toBe(403);
 });
+
+it('prints self-describing CLI help without gateway env vars', () => {
+  const result = spawnSync(process.execPath, [resolve('executor/lab/detent-cli.mjs'), '--help'], {
+    encoding: 'utf8',
+    env: { PATH: process.env.PATH ?? '' },
+  });
+  expect(result.status).toBe(0);
+  for (const needle of ['detent schema', '--query k=v', '--precheck', '--reconcile', 'merge_mr', 'outcome":"gated"']) {
+    expect(result.stdout).toContain(needle);
+  }
+});

@@ -6,7 +6,44 @@ import { URL } from 'node:url';
 
 const token = process.env.DETENT_GATEWAY_TOKEN;
 const base = URL.parse(process.env.DETENT_GATEWAY_URL ?? '');
-const usage = 'detent services | status D-XXXXXXXX | read-mark | watch (list | add JSON|@file | cancel ID) | (http|git|ssh|sql|cli) SERVICE ...';
+const usage = 'detent --help | schema | services | status D-XXXXXXXX | read-mark | watch (list | add JSON|@file | cancel ID) | (http|git|ssh|sql|cli) SERVICE ...';
+const helpText = [
+  'Usage: ' + usage,
+  '',
+  'Discovery & inspection:',
+  '  detent services                List approved services visible to this session',
+  '  detent schema                  Print live JSON schemas for dispatch request, meta, and watch',
+  '  detent status D-XXXXXXXX       Fetch receipt for a proposal issued in this session',
+  '  detent read-mark               Show session taint/read mark',
+  '',
+  'Carriers (pass JSON inline or as @/path/to/file.json):',
+  '  detent http SERVICE METHOD /path [--query k=v ...] [--header k:v ...] [--data JSON|@file]',
+  '         [--content-type TYPE] [--response-mode auto|json|text|tail] [--read-only] [meta flags]',
+  '         Note: pass query params with --query k=v (do NOT append ?k=v to /path).',
+  '         Safe response headers (e.g. etag, last-modified, content-type, link) are returned in .headers.',
+  '  detent git SERVICE ACTION --json JSON|@file [meta flags]',
+  '         Actions: api_get, create_branch, push_files, open_mr, update_mr, merge_mr,',
+  '                  create_tag, create_release, trigger_pipeline, retry_pipeline,',
+  '                  configure_webhook, create_project, delete_branch',
+  '  detent ssh SERVICE COMMAND [--host H] [--asset ID] [--account A] [--mint-params JSON]',
+  '         [--stdin TEXT|@file] [--read-only] [meta flags]',
+  '  detent sql SERVICE SQL [--params JSON]',
+  '  detent cli SERVICE [--env k=v ...] [--cwd DIR] [--stdin TEXT|@file] [--read-only] [meta flags] -- ARG...',
+  '',
+  'Meta flags (for http/git/ssh/cli; optional):',
+  '  --summary TEXT --project ID --env ENV --target-scope SCOPE --rollback TEXT --idempotency-key KEY',
+  '  --precheck  \'{"carrier":"http","serviceId":"SVC","path":"/state","expectedEtag":"\\"rev-1\\""}\'',
+  '              (also supports query, jsonPointer, expectedValue)',
+  '  --reconcile \'{"carrier":"http","serviceId":"SVC","path":"/state","statusPointer":"/version","successValues":["1.1.0"],"failureValues":["1.0.0"]}\'',
+  '              (also supports query, matchPointer, matchValue)',
+  '',
+  'Watches:',
+  '  detent watch list | detent watch add JSON|@file | detent watch cancel ID',
+  '',
+  'Approval flow:',
+  '  When dispatch returns {"outcome":"gated","proposalId":"D-XXXXXXXX",...}, STOP and report',
+  '  proposalId to the human approver. Do not retry or probe alternate write paths.',
+].join('\n') + '\n';
 const text = value => value.startsWith('@') ? readFileSync(value.slice(1), 'utf8') : value;
 const json = value => JSON.parse(text(value));
 
@@ -15,7 +52,7 @@ function requireArg(ok) {
 }
 
 function parse([carrier, ...args]) {
-  if (carrier === 'services' || carrier === 'read-mark') {
+  if (carrier === 'services' || carrier === 'read-mark' || carrier === 'schema') {
     requireArg(!args.length);
     return { path: '/v1/' + carrier };
   }
@@ -142,14 +179,24 @@ async function send({ method, path, body }) {
     req.setTimeout(300_000, () => req.destroy(Error('GATEWAY_TIMEOUT')));
     req.end(body && JSON.stringify(body));
   });
-  if (response.statusCode < 200 || response.statusCode >= 300) {
-    response.destroy();
-    throw Error('GATEWAY_HTTP_ERROR');
-  }
   response.setEncoding('utf8');
   let raw = '';
   for await (const chunk of response) raw += chunk;
-  return JSON.parse(raw);
+  let parsed = null;
+  if (raw) {
+    try { parsed = JSON.parse(raw); }
+    catch {
+      if (response.statusCode < 400 || response.statusCode >= 500) throw Error('GATEWAY_HTTP_ERROR');
+      parsed = { error: 'REQUEST_REJECTED' };
+    }
+  }
+  if (response.statusCode >= 400 && response.statusCode < 500) {
+    return { __clientError: true, status: response.statusCode, data: parsed };
+  }
+  if (response.statusCode < 200 || response.statusCode >= 300) {
+    throw Error('GATEWAY_HTTP_ERROR');
+  }
+  return parsed;
 }
 
 function scrub(text) {
@@ -175,19 +222,28 @@ function print(value) {
 }
 
 async function main() {
+  const argv = process.argv.slice(2);
+  if (argv.length === 1 && ['--help', '-h', 'help'].includes(argv[0])) {
+    process.stdout.write(helpText);
+    return 0;
+  }
   if (!token?.trim() || !base || !['http:', 'https:'].includes(base.protocol) ||
       base.username || base.password || base.search || base.hash) {
     console.error('detent requires DETENT_GATEWAY_URL and DETENT_GATEWAY_TOKEN');
     return 2;
   }
   let call;
-  try { call = parse(process.argv.slice(2)); }
+  try { call = parse(argv); }
   catch {
-    console.error('Invalid arguments or input file. Usage: ' + usage);
+    console.error('Invalid arguments or input file. Run detent --help for usage.');
     return 2;
   }
   try {
     const result = await send(call);
+    if (result?.__clientError) {
+      print({ status: result.status, ...(result.data && typeof result.data === 'object' ? result.data : { error: 'REQUEST_REJECTED' }) });
+      return result.status === 400 ? 2 : 1;
+    }
     if (result?.outcome === 'gated') {
       const { outcome, tier, proposal, autoApproved, receipt } = result;
       print({ outcome, tier, status: 'gated', proposalId: proposal?.id ?? result.proposalId ?? receipt?.proposalId,

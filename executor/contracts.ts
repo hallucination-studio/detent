@@ -428,6 +428,7 @@ export type GatewayDispatchResult =
       readonly outcome: 'executed';
       readonly tier: 'AUTO';
       readonly status: number;
+      readonly headers?: Record<string, string>;
       readonly data: unknown;
       readonly truncated?: boolean;
       readonly observedAt: string;

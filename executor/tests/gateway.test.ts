@@ -407,7 +407,16 @@ it('binds Lab routes to an immutable owner and session and isolates receipts aft
       return { status: result.status, data: await result.json() };
     }
     expect((await request('services', token)).status).toBe(200);
-    expect((await request('dispatch', token, { owner: copy, sessionId: 'other', request: http() })).status).toBe(400);
+    const schema = await request('schema', token);
+    expect(schema.status).toBe(200);
+    expect(schema.data).toHaveProperty('request');
+    expect(schema.data).toHaveProperty('meta');
+    expect(schema.data).toHaveProperty('watch');
+    const bad = await request('dispatch', token, { owner: copy, sessionId: 'other', request: http(), extraSecret: 'do-not-echo' });
+    expect(bad.status).toBe(400);
+    expect(bad.data.error).toBe('INVALID_REQUEST');
+    expect(Array.isArray(bad.data.issues) && bad.data.issues.length > 0).toBe(true);
+    expect(JSON.stringify(bad.data)).not.toContain('do-not-echo');
     expect((await request('dispatch', token, { request: http() })).status).toBe(200);
     expect((await request('read-mark', token)).data).toMatchObject({ sessionId: 'bound', readCount: 1 });
     expect((await request('read-mark', other)).data).toBeNull();
@@ -566,4 +575,17 @@ it('stops AUTO writes when the clearinghouse is unavailable without blocking AUT
   const trigger: GatewayActionRequest = { carrier: 'git', serviceId: 'git', action: 'trigger_pipeline', repo: 7, ref: 'detent/task' };
   expect(await gateway.dispatch(owner, 's', trigger)).toMatchObject({ tier: 'DENY', outcome: 'denied', reason: 'EXCHANGE_FAILED' });
   expect(send.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(0);
+});
+
+it('returns allowlisted redacted response headers including ETag on AUTO HTTP reads', async ctx => {
+  const { gateway } = setup(ctx, { fetch: async () => new Response(JSON.stringify({ ok: true }), {
+    headers: { etag: '"rev-7"', 'content-type': 'application/json', 'x-secret': 'never', 'set-cookie': 'sid=1', 'x-total': env.READ_TOKEN },
+  }) });
+  const res = await gateway.dispatch(owner, 's', http());
+  expect(res).toMatchObject({ outcome: 'executed', read: true, status: 200,
+    headers: { etag: '"rev-7"', 'content-type': 'application/json', 'x-total': '[redacted]' } });
+  if (res.outcome === 'executed') {
+    expect(res.headers).not.toHaveProperty('x-secret');
+    expect(res.headers).not.toHaveProperty('set-cookie');
+  }
 });

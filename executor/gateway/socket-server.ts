@@ -11,6 +11,19 @@ import { jsonBody } from '../server.ts';
 
 const dispatchBody = z.strictObject({ request: gatewayActionRequestSchema, meta: gatewayCallMetaSchema.optional() });
 const watchBody = z.strictObject({ watches: z.array(watchSpecSchema).min(1).max(16) });
+const safeIssues = (error: z.ZodError) => error.issues.slice(0, 8).map(issue => ({
+  path: issue.path.join('.'),
+  code: issue.code,
+  message: issue.message,
+}));
+let cachedSchema: unknown;
+function gatewaySchema() {
+  return cachedSchema ??= {
+    request: z.toJSONSchema(gatewayActionRequestSchema, { unrepresentable: 'any' }),
+    meta: z.toJSONSchema(gatewayCallMetaSchema, { unrepresentable: 'any' }),
+    watch: z.toJSONSchema(watchSpecSchema, { unrepresentable: 'any' }),
+  };
+}
 
 export interface GatewayWatchHandler {
   register(watches: WatchSpec[]): Promise<unknown>;
@@ -31,11 +44,12 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
     if (!session) return reply(401, { error: 'UNAUTHORIZED' });
     const { owner, sessionId } = session;
     if (req.method === 'GET' && req.url === '/v1/services') return reply(200, await gateway.listServices(owner));
+    if (req.method === 'GET' && req.url === '/v1/schema') return reply(200, gatewaySchema());
     if (req.method === 'GET' && req.url === '/v1/read-mark') return reply(200, await gateway.sessionReadMark(sessionId));
     if (watch && req.url === '/v1/watches' && req.method === 'GET') return reply(200, await watch.list());
     if (watch && req.url === '/v1/watches' && req.method === 'POST') {
       const input = watchBody.safeParse(await jsonBody(req, 65536));
-      if (!input.success) return reply(400, { error: 'INVALID_REQUEST' });
+      if (!input.success) return reply(400, { error: 'INVALID_REQUEST', issues: safeIssues(input.error) });
       if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
       return reply(200, await watch.register(input.data.watches));
     }
@@ -46,7 +60,7 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
     }
     if (req.method === 'POST' && req.url === '/v1/dispatch') {
       const input = dispatchBody.safeParse(await jsonBody(req, changeLimit));
-      if (!input.success) return reply(400, { error: 'INVALID_REQUEST' });
+      if (!input.success) return reply(400, { error: 'INVALID_REQUEST', issues: safeIssues(input.error) });
       const { request, meta } = input.data;
       if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
       const result = await gateway.dispatch(owner, sessionId, request, meta);

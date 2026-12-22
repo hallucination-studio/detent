@@ -53,24 +53,11 @@ const TOOL_PHASE_MAP: Readonly<Record<string, PublicActivityPhase>> = {
   grep: 'inspecting',
   rg: 'inspecting',
   glob: 'inspecting',
-  observe_capabilities: 'inspecting',
-  observe_http: 'inspecting',
-  observe_git_read: 'inspecting',
-  observe_resource: 'inspecting',
-  observe_db: 'inspecting',
-  observe_deploy: 'inspecting',
-  run_observe_code: 'inspecting',
   write: 'editing',
   edit: 'editing',
   apply_patch: 'editing',
   str_replace_editor: 'editing',
-  prepare_workspace: 'awaiting-approval',
-  prepare: 'awaiting-approval',
-  register_watch: 'awaiting-event',
-  register_watches: 'awaiting-event',
-  receipt_status: 'reconciling',
-  delivery_status: 'reconciling',
-  record_delivery_evidence: 'verifying',
+  bash: 'verifying',
 };
 
 /**
@@ -88,14 +75,8 @@ export function projectPublicActivity(
   for (const event of events) {
     if (event.type === 'tool/call') {
       total++;
-      const name = (event.name ?? '').replace(/^mcp__observe__/, '');
-      if (Object.hasOwn(TOOL_PHASE_MAP, name)) {
-        phase = TOOL_PHASE_MAP[name];
-      } else if (event.name?.startsWith('mcp__observe__')) {
-        phase = 'inspecting';
-      } else if (name === 'bash') {
-        phase = 'verifying';
-      }
+      const name = event.name ?? '';
+      if (Object.hasOwn(TOOL_PHASE_MAP, name)) phase = TOOL_PHASE_MAP[name];
     } else if (event.type === 'tool/result') {
       completed++;
     }

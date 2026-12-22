@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,19 +23,18 @@ import {
   type SessionPartitionKey,
   type SessionWriterLeaseBackend,
 } from '../../runtime/src/index.ts';
-import { EMPTY_REPO_REVISION, git as runGit, materializeReadOnlySnapshot, syncRepoMirror } from '../connectors/git.ts';
-import { emptyHubRepository, loadHubRepository, synthesizeHubReadAdapters, type HubProjectSpec, type HubSkill } from '../hub.ts';
-import { isPermittedServiceOrigin, redactOutbound, visible, type Classification } from '../connectors/types.ts';
-import type { ConnectionRegistry, ResolvedConnection } from '../exchange/envelope.ts';
-import { createObserve, type DeliveryTools, type WatchTools, type Sources } from '../observe.ts';
+import { EMPTY_REPO_REVISION, maxClassification, visible, type Classification, type HubGovernance,
+  type HubSnapshot, type ServiceSummary } from '../contracts.ts';
+import { materializeReadOnlySnapshot, syncRepoMirror } from '../connectors/git.ts';
+import { discoverHubSkills, loadHubSnapshot, materializeHubSnapshot } from '../hub/index.ts';
+import { isPermittedServiceOrigin, redactOutbound } from '../connectors/types.ts';
 import { createModelProxy } from './model-proxy.ts';
 import { startArtifactProxy } from './artifact-proxy.ts';
 import { digest } from '../seal.ts';
 import { copyThreadSessions, memoryPartition, threadHistoryPartition, type Principal } from './memory.ts';
-import { stageHubSkills, stageSkills, type ApprovedHubSkill } from './skills.ts';
-import type { ProposalTools } from '../proposals.ts';
+import { stageHubSkills, stageSkills } from './skills.ts';
 
-const SLUG_RE = /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+$/;
+export type ArtifactProxy = Awaited<ReturnType<typeof startArtifactProxy>>;
 const DEFAULT_LAB_TTL_MS = 15 * 60_000;
 const MAX_LAB_TTL_MS = 4 * 3_600_000;
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 60_000;
@@ -70,7 +69,6 @@ interface RepoSnapshotSpec {
   readonly role: string;
   readonly alias: string;
   readonly projectId: number | string;
-  readonly binding?: string;
   readonly defaultBranch: string;
   readonly remoteUrl: string;
   readonly level?: Classification;
@@ -97,12 +95,10 @@ type RepoRemoteResolver = (
     role: string;
     alias: string;
     projectId: number | string;
-    binding?: string;
     defaultBranch: string;
     remoteUrl?: string;
     level?: Classification;
   },
-  connection?: ResolvedConnection,
 ) => Promise<ResolvedRepoRemote | undefined>;
 
 export interface LabConfig {
@@ -111,8 +107,16 @@ export interface LabConfig {
   baseUrl?: string;
   provider?: 'deepseek-official' | 'anthropic' | 'openai-compatible';
   model?: string;
-  sources?: Sources;
-  callerProjects?: string[];
+  hubRepo?: { path: string; revision: string; bootstrapOwners: readonly string[] };
+  hubSnapshot?: HubSnapshot;
+  gatewaySocket?: string;
+  gatewayToken?: string;
+  serviceSummaries?: readonly ServiceSummary[];
+  artifactCacheDir?: string;
+  artifactInternalOrigins?: readonly string[];
+  artifactInitiallyLocked?: boolean;
+  artifactAllowedOrigins?: readonly string[];
+  onArtifactProxyCreated?: (proxy: ArtifactProxy) => void;
   skillsDir?: string;
   memoryDir?: string;
   sharedThread?: boolean;
@@ -123,8 +127,6 @@ export interface LabConfig {
   /** Optional cross-pod persistence hooks for stock DSH native `historyDir`. */
   historySync?: LabHistorySync;
   sessionId?: string;
-  watchTools?: WatchTools;
-  deliveryTools?: DeliveryTools;
   maxSnapshots?: number;
   /** Optional multi-repo snapshot clone/fetch timeout in ms (defaults to DETENT_SNAPSHOT_TIMEOUT_MS or 60_000). */
   snapshotTimeoutMs?: number;
@@ -144,8 +146,6 @@ export interface LabConfig {
   artifactProxySocket?: string;
   /** Host-only read credentials for exact origins of the per-Lab proxy. */
   artifactProxyOriginHeaders?: Readonly<Record<string, Readonly<Record<string, string>>>>;
-  /** Optional base URL for slug-based Git remotes when no binding connection supplies an origin. */
-  gitRemoteBaseUrl?: string;
   /** Optional caller-supplied repository access predicate (replaces hardcoded VCS membership checks). */
   canAccessRepo?: RepoAccessCheck;
   /** Optional caller-supplied resolver turning project IDs/slugs into controlled Git clone URLs + metadata. */
@@ -171,13 +171,6 @@ interface RepoSnapshot {
   defaultBranch: string; revision: string; path: string;
 }
 
-type HubRepoEntry = HubProjectSpec['repositories'][string] & { remoteUrl?: string; level?: Classification };
-type HubSkillWithFiles = HubSkill & { files?: Record<string, string> };
-
-function validAlias(alias: string) {
-  return /^[a-zA-Z0-9._-]{1,64}$/.test(alias) && !['.', '..', '.git'].includes(alias.toLowerCase());
-}
-
 function validateLabImage(image: string | undefined): string | undefined {
   if (!image) return undefined;
   try {
@@ -188,14 +181,6 @@ function validateLabImage(image: string | undefined): string | undefined {
   }
 }
 
-function pickConnection(connections: ConnectionRegistry | undefined, binding?: string): ResolvedConnection | undefined {
-  if (!connections) return undefined;
-  if (binding) return connections.get(binding);
-  return connections.get('git') ?? [...connections.values()].find(
-    c => c.envelope.carrier === 'http' && c.envelope.operations.some(op => op.resourceType === 'project' || op.resourceType === 'repository'),
-  );
-}
-
 function isAllowedRemoteUrl(raw: string): boolean {
   const url = URL.parse(raw);
   if (!url || url.username || url.password || url.search || url.hash) return false;
@@ -203,41 +188,8 @@ function isAllowedRemoteUrl(raw: string): boolean {
   return isPermittedServiceOrigin(raw);
 }
 
-function deriveAuthFromConnection(conn?: ResolvedConnection): { readToken?: string; authHeader?: string } {
-  if (!conn || conn.envelope.carrier !== 'http' || !conn.readAuth) return {};
-  const token = conn.readAuth.value ?? conn.readAuth.token;
-  if (!token) return {};
-  const recipe = conn.envelope.read;
-  if (recipe?.kind === 'header') {
-    // REST API headers such as PRIVATE-TOKEN are rejected by Git HTTP smart protocol;
-    // omit authHeader so git() sends standard HTTP Basic (oauth2:<token>).
-    return recipe.headerName.toLowerCase() === 'private-token'
-      ? { readToken: token }
-      : { readToken: token, authHeader: `${recipe.headerName}: ${token}` };
-  }
-  if (recipe?.kind === 'bearer') {
-    return { readToken: token, authHeader: `Authorization: Bearer ${token}` };
-  }
-  return { readToken: token };
-}
-
-function normalizeRemoteBase(origin: string): string {
-  return origin.replace(/\/+$/, '').replace(/\/api\/v\d+$/, '');
-}
-
-function safeMirrorFileName(key: string): string {
-  const safe = key.replace(/[^a-zA-Z0-9._-]/g, '-').slice(0, 64);
-  if (!safe || safe === '.' || safe === '..') return 'repo-' + digest([key]).slice(0, 24) + '.git';
-  return safe.endsWith('.git') ? safe : safe + '.git';
-}
-
 function scrubSecrets(raw: string, secrets: readonly string[]): string {
   return secrets.reduce((text, key) => key ? text.replaceAll(key, '[redacted]') : text, raw);
-}
-
-function formatSnapshotError(err: unknown, secrets: readonly string[]): string {
-  const raw = err instanceof Error ? err.message : String(err);
-  return scrubSecrets(raw, secrets).replace(/[\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 240) || 'UNKNOWN';
 }
 
 function deriveSharedExperienceScopes(identity: LabIdentity): string[] {
@@ -256,183 +208,55 @@ function deriveSharedExperienceScopes(identity: LabIdentity): string[] {
   ];
 }
 
-/**
- * Controlled multi-repo read-only snapshot sync for ANY Git remote (GitLab, GitHub, Gitea, bare/local Git repo).
- * Uses caller-supplied `resolveRepoRemote` and `canAccessRepo` predicates with zero vendor-specific REST calls.
- */
+// Governance names repositories. Only the trusted resolver can supply a transport or credentials.
 export async function syncHubProjectSnapshots(
-  config: Pick<LabConfig, 'memoryDir' | 'callerProjects' | 'sources' | 'maxSnapshots' | 'snapshotTimeoutMs' | 'gitRemoteBaseUrl' | 'canAccessRepo' | 'resolveRepoRemote'>,
+  config: Pick<LabConfig, 'memoryDir' | 'maxSnapshots' | 'snapshotTimeoutMs' | 'canAccessRepo' | 'resolveRepoRemote'>,
   identity: LabIdentity,
   root: string,
-  projects: readonly HubProjectSpec[],
-  connectionsOrSingle?: ConnectionRegistry | ResolvedConnection,
+  projects: HubGovernance['projects'],
   onSnapshotError?: (failure: RepoSnapshotFailure) => void,
 ): Promise<RepoSnapshot[]> {
-  const repoSnapshots: RepoSnapshot[] = [];
-  const timeoutMs = parsePositiveInt(
-    config.snapshotTimeoutMs ?? process.env.DETENT_SNAPSHOT_TIMEOUT_MS,
-    DEFAULT_SNAPSHOT_TIMEOUT_MS,
-    MAX_SNAPSHOT_TIMEOUT_MS,
-    'INVALID_SNAPSHOT_TIMEOUT',
-  );
-  const reportFailure = (failure: RepoSnapshotFailure) => {
-    console.warn('REPO_SNAPSHOT_FAILED', JSON.stringify(failure));
-    onSnapshotError?.(failure);
-  };
-  const connections: ConnectionRegistry | undefined = connectionsOrSingle === undefined
-    ? undefined
-    : 'envelope' in connectionsOrSingle
-      ? new Map([[connectionsOrSingle.envelope.binding, connectionsOrSingle]])
-      : connectionsOrSingle;
-
-  const caller = identity.projectId === undefined ? undefined : String(identity.projectId);
-  const selected = caller === undefined || config.callerProjects?.includes(caller) ? projects :
-    projects.filter(project => Object.values(project.repositories).some(repo => String(repo.projectId) === caller));
-  if (!selected.length) return repoSnapshots;
-
+  const snapshots: RepoSnapshot[] = [];
+  if (!config.resolveRepoRemote || !config.canAccessRepo) return snapshots;
+  const timeoutMs = parsePositiveInt(config.snapshotTimeoutMs ?? process.env.DETENT_SNAPSHOT_TIMEOUT_MS,
+    DEFAULT_SNAPSHOT_TIMEOUT_MS, MAX_SNAPSHOT_TIMEOUT_MS, 'INVALID_SNAPSHOT_TIMEOUT');
   const reposDir = join(root, 'repos');
-  let mirrorRoot: string;
-  try {
-    mirrorRoot = config.memoryDir ? join(realpathSync(config.memoryDir), '.repo-mirrors') : join(root, 'mirrors');
-    mkdirSync(mirrorRoot, { recursive: true, mode: 0o700 });
-    mkdirSync(reposDir, { mode: 0o700 });
-  } catch (err) {
-    reportFailure({ alias: '*', project: '*', role: '*', projectId: '*', error: formatSnapshotError(err, []) });
-    return repoSnapshots;
-  }
-
-  const entries = selected.flatMap(project =>
-    Object.entries(project.repositories).map(([role, repo]) => ({ project, role, repo: repo as HubRepoEntry })),
-  );
-  const maxSnapshots = config.maxSnapshots ?? 64;
-  if (entries.length > maxSnapshots) {
-    throw Error(`SNAPSHOT_LIMIT_EXCEEDED: ${entries.length} > ${maxSnapshots}`);
-  }
-
-  for (const { project, role, repo } of entries) {
-    const alias = selected.length === 1 ? role : project.id + '--' + role;
-    if (!validAlias(alias)) continue;
-    const conn = pickConnection(connections, repo.binding);
-    if (repo.binding && conn && conn.envelope.binding !== repo.binding) continue;
-    if (conn?.envelope.level && !visible(conn.envelope.level, identity.audience)) continue;
-
-    let readToken = config.sources?.git?.readToken;
-    let authHeader: string | undefined;
-    try {
-      const defaultBranch = repo.defaultBranch || 'main';
-      let remoteUrl = repo.remoteUrl;
-      let level: Classification = repo.level ?? conn?.envelope.level ?? 'confidential';
-      let branchRef = defaultBranch;
-      let mirrorKey: string | undefined;
-
-      if (conn) {
-        const derived = deriveAuthFromConnection(conn);
-        if (derived.readToken) readToken = derived.readToken;
-        if (derived.authHeader) authHeader = derived.authHeader;
-      }
-
-      if (config.resolveRepoRemote) {
-        const resolved = await config.resolveRepoRemote({
-          project: project.id,
-          role,
-          alias,
-          projectId: repo.projectId,
-          binding: repo.binding,
-          defaultBranch,
-          remoteUrl: repo.remoteUrl,
-          level: repo.level,
-        }, conn);
-        if (!resolved) continue;
-        remoteUrl = resolved.remoteUrl;
-        branchRef = resolved.defaultBranch || branchRef;
-        level = resolved.level ?? level;
-        mirrorKey = resolved.mirrorKey;
-        if (resolved.readToken !== undefined) {
-          readToken = resolved.readToken;
-          authHeader = resolved.authHeader;
-        } else if (resolved.authHeader !== undefined) {
-          authHeader = resolved.authHeader;
-        }
-      } else if (!remoteUrl) {
-        const idStr = String(repo.projectId).trim();
-        if (isAllowedRemoteUrl(idStr)) {
-          remoteUrl = idStr;
-        } else if (SLUG_RE.test(idStr)) {
-          const origin = conn?.envelope.carrier === 'http' ? conn.envelope.origin : config.gitRemoteBaseUrl;
-          if (!origin || !isPermittedServiceOrigin(origin)) continue;
-          const cleanSlug = idStr.replace(/^\/+/, '').replace(/\.git$/, '');
-          if (cleanSlug.split('/').some(part => !part || part === '.' || part === '..')) continue;
-          remoteUrl = `${normalizeRemoteBase(origin)}/${cleanSlug}.git`;
-        } else {
-          continue;
-        }
-      }
-
-      if (!remoteUrl || !isAllowedRemoteUrl(remoteUrl)) continue;
-      if (!visible(level, identity.audience)) continue;
-
-      const snapshotSpec: RepoSnapshotSpec = {
-        project: project.id,
-        role,
-        alias,
-        projectId: repo.projectId,
-        binding: repo.binding ?? conn?.envelope.binding,
-        defaultBranch: branchRef,
-        remoteUrl,
-        level,
-      };
-      if (config.canAccessRepo) {
-        if (!await config.canAccessRepo(snapshotSpec, identity.speakerId, identity.audience)) continue;
-      } else if (level === 'confidential' && identity.channel !== 'cli' &&
-          caller !== undefined && String(repo.projectId) !== caller && !config.callerProjects?.includes(caller)) {
-        continue;
-      }
-
-      const isLocal = remoteUrl.startsWith('file:');
-      const mirror = join(mirrorRoot, mirrorKey ? safeMirrorFileName(mirrorKey) : 'repo-' + digest([remoteUrl]).slice(0, 24) + '.git');
-      const revision = syncRepoMirror(mirror, {
-        remoteUrl,
-        ref: branchRef,
-        readToken: isLocal ? undefined : readToken,
-        authHeader: isLocal ? undefined : authHeader,
-        timeoutMs,
-        includeRefs: true,
-      });
+  const mirrorRoot = config.memoryDir ? join(realpathSync(config.memoryDir), '.repo-mirrors') : join(root, 'mirrors');
+  mkdirSync(mirrorRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(reposDir, { mode: 0o700 });
+  const aliases = new Set<string>();
+  for (const [project, governance] of Object.entries(projects)) {
+    if (!visible(governance.audience, identity.audience)) continue;
+    for (const projectId of new Set(governance.repos)) {
+      if (config.maxSnapshots !== undefined && snapshots.length >= config.maxSnapshots) return snapshots;
+      const slug = String(projectId).split('/').at(-1)!.replace(/\.git$/, '');
+      const role = /^[a-zA-Z0-9_-][\w.-]{0,95}$/.test(slug) ? slug : 'repo';
+      let alias = role;
+      for (let i = 1; aliases.has(alias.toLowerCase()); i++) alias = role + '-' + i;
+      aliases.add(alias.toLowerCase());
+      const info = { project, projectId, alias, role };
       const dir = join(reposDir, alias);
-      mkdirSync(dir, { mode: 0o700 });
       try {
+        const remote = await config.resolveRepoRemote({ ...info, defaultBranch: 'HEAD', level: governance.audience });
+        if (!remote || !isAllowedRemoteUrl(remote.remoteUrl)) continue;
+        const level = maxClassification(governance.audience, remote.level ?? governance.audience);
+        const { remoteUrl, readToken, authHeader, defaultBranch = 'HEAD' } = remote;
+        if (!visible(level, identity.audience) || !await config.canAccessRepo(
+          { ...info, defaultBranch, remoteUrl, level }, identity.speakerId, identity.audience)) continue;
+        const key = digest([identity.channel, identity.permissionDomain, identity.speakerId, identity.audience,
+          identity.internal, remote.mirrorKey, remoteUrl]);
+        const mirror = join(mirrorRoot, key + '.git');
+        const revision = syncRepoMirror(mirror, { remoteUrl, ref: defaultBranch, readToken, authHeader, timeoutMs, includeRefs: true });
+        mkdirSync(dir, { mode: 0o700 });
         materializeReadOnlySnapshot(mirror, dir, revision, { includeRefs: true });
-      } catch (err) {
+        snapshots.push({ ...info, defaultBranch, revision, path: '../repos/' + alias });
+      } catch {
         rmSync(dir, { recursive: true, force: true });
-        reportFailure({
-          alias,
-          project: project.id,
-          role,
-          projectId: repo.projectId,
-          error: formatSnapshotError(err, [readToken ?? '', authHeader ?? '']),
-        });
-        continue;
+        onSnapshotError?.({ ...info, error: 'REPO_SNAPSHOT_FAILED' });
       }
-      repoSnapshots.push({
-        alias,
-        project: project.id,
-        role,
-        projectId: repo.projectId,
-        defaultBranch: branchRef,
-        revision,
-        path: '../repos/' + alias,
-      });
-    } catch (err) {
-      reportFailure({
-        alias,
-        project: project.id,
-        role,
-        projectId: repo.projectId,
-        error: formatSnapshotError(err, [readToken ?? '', authHeader ?? '']),
-      });
     }
   }
-  return repoSnapshots;
+  return snapshots;
 }
 
 // Share only the runtime modules with the confined process. The profile staging
@@ -551,7 +375,9 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
 }
 
 export async function openLab(config: LabConfig, identity: LabIdentity,
-  verify: () => Promise<boolean>, tools?: ProposalTools) {
+  verify: () => Promise<boolean>) {
+  if (!!config.gatewaySocket !== !!config.gatewayToken?.trim()) throw Error('INVALID_LAB_GATEWAY');
+  if (config.hubRepo && config.hubSnapshot) throw Error('AMBIGUOUS_HUB');
   const runtimeMode = config.runtimeMode ?? process.env.DETENT_RUNTIME_MODE ?? 'inproc';
   if (runtimeMode !== 'inproc' && runtimeMode !== 'zone2') throw Error('INVALID_RUNTIME_MODE');
   const { testDriver } = config;
@@ -567,7 +393,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
   };
   const sessionKey = shared ? computeThreadSessionKey(partitionKey) : computeSessionKey(partitionKey);
   const partition = (path: string) => shared
-    ? threadHistoryPartition(path, partitionKey) : memoryPartition(path, identity);
+    ? threadHistoryPartition(path, partitionKey) : memoryPartition(path, partitionKey);
   const memory = config.memoryDir ? partition(config.memoryDir) : undefined;
   if (memory && config.skillsDir) {
     const skills = realpathSync(config.skillsDir);
@@ -616,7 +442,6 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
   let closed = false;
   const active = () => !closed && Date.now() < expiresAt;
   const eligible = async () => active() && await verify() && active();
-  const configured = config.sources ?? {};
   // The stock profile uses its Messages adapter for both Anthropic-format upstreams.
   const provider = config.provider === 'openai-compatible' ? config.provider : 'deepseek-official';
   const model = config.model ?? 'deepseek-flash';
@@ -645,14 +470,19 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     }
   }
   try {
-    const origins = process.env.DETENT_ARTIFACT_PROXY_ORIGINS;
-    if (!artifactProxySocket && origins?.trim()) {
+    const origins = config.artifactAllowedOrigins ??
+      process.env.DETENT_ARTIFACT_PROXY_ORIGINS?.split(',').map(origin => origin.trim()).filter(Boolean);
+    if (!artifactProxySocket && origins?.length) {
       const artifact = await startArtifactProxy({
         socketPath: join(root, 'art.sock'),
-        allowedOrigins: origins.split(',').map(origin => origin.trim()),
+        allowedOrigins: origins,
+        cacheDir: config.artifactCacheDir,
+        internalOrigins: config.artifactInternalOrigins,
+        initiallyLocked: config.artifactInitiallyLocked,
         originHeaders: config.artifactProxyOriginHeaders,
       });
       cleanup.push(artifact.close);
+      config.onArtifactProxyCreated?.(artifact);
       artifactProxySocket = validateArtifactProxySocket(artifact.socketPath);
     }
     const [workspace, sessionHome, tmpDir, plugins] = ['workspace', 'home', 'tmp', 'plugins'].map(name => {
@@ -660,98 +490,40 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       mkdirSync(path, { mode: 0o700 });
       return path;
     });
+    const credentials = [config.apiKey, config.gatewayToken, process.env.DETENT_WORKER_SECRET,
+      ...Object.values(config.artifactProxyOriginHeaders ?? {}).flatMap(headers => Object.values(headers))]
+      .filter((secret): secret is string => !!secret);
+    const { hubRepo } = config;
+    const hub = config.hubSnapshot ?? loadHubSnapshot(hubRepo?.path ?? '', hubRepo?.revision ?? EMPTY_REPO_REVISION,
+      hubRepo?.bootstrapOwners ?? [], credentials);
+    const revision = hub.revision;
+    const hubDir = join(root, 'hub');
+    if (revision !== EMPTY_REPO_REVISION && !hub.repoPath) throw Error('MISSING_HUB_REPOSITORY');
+    materializeHubSnapshot(hub.repoPath ?? '', revision, hubDir);
+    const bin = join(root, 'bin');
+    mkdirSync(bin, { mode: 0o700 });
+    const detentCliPath = join(bin, 'detent');
+    const cli = new URL('./detent-cli.mjs', import.meta.url);
+    const fromDist = import.meta.url.endsWith('/dist/executor/lab/workspace.js');
+    copyFileSync(fromDist && !existsSync(cli) ? new URL('../../../executor/lab/detent-cli.mjs', import.meta.url) : cli,
+      detentCliPath);
+    chmodSync(detentCliPath, 0o555);
+
     const roomSkills = join(root, 'skills');
     stageSkills(roomSkills, memory?.catalog);
-    const git = configured.git;
-    // A trusted host may pin the empty revision even if the mirror has since advanced.
-    const revision = git && visible(git.level, identity.audience)
-      ? git.ref === EMPTY_REPO_REVISION ? EMPTY_REPO_REVISION
-        : syncRepoMirror(git.repo, { ...git, includeRefs: true, allowEmpty: true }) : undefined;
-    // A standalone application checkout is also a valid Lab source. Only a hub can publish registries or skills.
-    const pinned = git && revision ? { ...configured, git: { ...git, ref: revision } } : configured;
-    const hub = revision === EMPTY_REPO_REVISION ? emptyHubRepository(pinned)
-      : git && revision && runGit(git.repo, ['ls-tree', '-z', '--name-only', revision,
-      '--', 'projects', 'audiences', 'policies', 'adapters', 'skills', 'rootOwners.yml', 'rootOwners.yaml', 'rootOwners.json'])
-      ? loadHubRepository(git.repo, revision, pinned) : undefined;
-    const sources = { ...hub?.sources ?? pinned };
-    if (hub && configured.connections) {
-      const reads = synthesizeHubReadAdapters(hub, configured.connections, { callerProjects: config.callerProjects,
-        defaultLevel: git?.level });
-      sources.adapters = [...sources.adapters ?? [], ...reads];
-    }
-    if (sources.adapters && identity.projectId !== undefined) sources.adapters = sources.adapters.filter(a =>
-      a.callerProjects ? a.callerProjects.includes(String(identity.projectId)) : !a.projectId || a.projectId === String(identity.projectId));
-
-    const scopedProject = hub?.hubProjects.find(project => identity.projectId !== undefined &&
-      (project.id === String(identity.projectId) ||
-       Object.values(project.repositories).some(repo => String(repo.projectId) === String(identity.projectId))));
-    const matchedProject = scopedProject ?? (hub?.hubProjects.length === 1 ? hub.hubProjects[0] : undefined);
+    stageHubSkills(roomSkills, discoverHubSkills(hubDir));
+    const projects = hub.governance.projects;
+    const caller = String(partitionKey.projectId);
+    const matchedProject = Object.entries(projects).find(([id, project]) =>
+      visible(project.audience, identity.audience) && (id === caller || project.repos.some(repo => String(repo) === caller)))?.[1];
     const labImage = validateLabImage(config.labImage ?? matchedProject?.labImage);
-
-    // Stage hub skills through the single `registerHubSkillProvider`-backed loader (supports nested files).
-    if (hub?.hubSkills.length) {
-      const skills = hub.hubSkills.filter(skill => !skill.project || skill.project === scopedProject?.id);
-      const approvedSkills: ApprovedHubSkill[] = skills.map(skill => {
-        const extended = skill as HubSkillWithFiles;
-        return {
-          name: extended.name,
-          markdown: extended.markdown,
-          ...(extended.scripts ? { scripts: extended.scripts } : {}),
-          ...(extended.files ? { files: extended.files } : {}),
-        };
-      });
-      stageHubSkills(roomSkills, approvedSkills);
-    }
-
-    const snapshots: string[] = [];
-    const revisions: Record<string, string> | undefined = configured.repos && Object.create(null);
-    if (configured.repos && revisions) {
-      sources.repos = { ...configured.repos };
-      if (git && revision && revision !== EMPTY_REPO_REVISION && !Object.hasOwn(configured.repos, 'hub'))
-        sources.repos.hub = { ...git, ref: revision, remoteUrl: undefined };
-      for (const [alias, source] of Object.entries(sources.repos)) {
-        if (!visible(source.level, identity.audience)) continue;
-        if (!validAlias(alias)) throw Error('INVALID_REPO_ALIAS');
-        if (alias === 'hub' && (revision === EMPTY_REPO_REVISION || source.ref === EMPTY_REPO_REVISION)) {
-          delete sources.repos[alias];
-          continue;
-        }
-        const sha = syncRepoMirror(source.repo, { ...source, includeRefs: true, allowEmpty: alias === 'hub' });
-        if (sha === EMPTY_REPO_REVISION) {
-          delete sources.repos[alias];
-          continue;
-        }
-        const dir = join(workspace, alias);
-        mkdirSync(dir, { mode: 0o700 });
-        revisions[alias] = materializeReadOnlySnapshot(source.repo, dir, sha, { includeRefs: true });
-        sources.repos[alias] = { ...source, ref: sha };
-        snapshots.push(dir);
-      }
-    } else if (git && revision && revision !== EMPTY_REPO_REVISION) {
-      materializeReadOnlySnapshot(git.repo, workspace, revision, { includeRefs: true });
-    }
-
-    const hasSnapshotSource = Boolean(
-      config.canAccessRepo || config.resolveRepoRemote || config.gitRemoteBaseUrl ||
-      sources.connections?.size ||
-      hub?.hubProjects.some(p => Object.values(p.repositories).some(r => Boolean((r as HubRepoEntry).remoteUrl))),
-    );
     const repoSnapshotFailures: RepoSnapshotFailure[] = [];
-    const repoSnapshots = !configured.repos && hub?.hubProjects.length && hasSnapshotSource
-      ? await syncHubProjectSnapshots(
-        config,
-        identity,
-        root,
-        hub.hubProjects,
-        sources.connections,
-        failure => repoSnapshotFailures.push(failure),
-      )
-      : [];
-    if (repoSnapshots.length) {
-      const reposDir = join(root, 'repos');
-      snapshots.push(reposDir, ...repoSnapshots.map(repo => join(reposDir, repo.alias)));
-    }
+    const repoSnapshots = await syncHubProjectSnapshots(config, identity, root, projects, failure => repoSnapshotFailures.push(failure));
+    const snapshots = repoSnapshots.length ? [join(root, 'repos')] : [];
     if (sharedExperienceDir) snapshots.push(sharedExperienceDir);
+    const services = (config.serviceSummaries ?? []).filter(service => visible(service.level, identity.audience))
+      .map(({ id, kind, level, description, canWrite, origin, host, database, dialect }) =>
+        ({ id, kind, level, description, canWrite, origin, host, database, dialect }));
 
     const container = !testDriver && driver.platform === 'linux';
     const profile = installProfile(sessionHome, plugins, container);
@@ -765,14 +537,6 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       ...(shared ? ['- id: session-persistence-jsonl', '  config:', '    compression: none',
         '    root: !!js "process.env.DETENT_HISTORY_DIR ? process.env.DETENT_HISTORY_DIR + \'/sessions\' : dshHomePath(\'sessions\')"'] : []),
     ].join('\n'), { mode: 0o400 });
-    const observe = await createObserve(sources, eligible, tools, config.watchTools, config.deliveryTools);
-    cleanup.push(observe.close);
-    const reads = observe.issue({ ...identity, sessionId, expiresAt });
-    const credentials = [config.apiKey, reads.token, git?.readToken ?? '', process.env.DETENT_WORKER_SECRET ?? '',
-      ...Object.values(config.artifactProxyOriginHeaders ?? {}).flatMap(headers => Object.values(headers)),
-      ...[...sources.connections?.values() ?? []].flatMap(c => [...c.allSecrets, ...Object.values(c.secrets)]),
-      ...hub?.extraSecrets ?? [], ...(configured.http ?? []).map(source => source.readToken ?? ''),
-      ...Object.values(configured.repos ?? {}).map(source => source.readToken ?? '')];
     const proxy = await createModelProxy({ apiKey: config.apiKey, baseUrl: config.baseUrl, provider: config.provider,
       eligible, secrets: credentials });
     cleanup.push(proxy.close);
@@ -785,28 +549,25 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       maxTotalInputTokens: config.maxTotalInputTokens,
       ttlMs,
     });
-    cleanup.push(() => { inference.revoke(); }, () => { reads.revoke(); });
+    cleanup.push(() => { inference.revoke(); });
     credentials.push(inference.token);
     const clean = (raw: string) => redactOutbound(raw, credentials, true);
     const context = join(root, 'context.json');
     function updateContext(commitments: readonly string[]) {
-      const safeCommitments = commitments.map(entry => scrubSecrets(entry, credentials));
       const serialized = JSON.stringify({
         channel: identity.channel,
         permissionDomain: identity.permissionDomain,
         projectId: identity.projectId !== undefined ? String(identity.projectId) : 'hub',
         speakerId: identity.speakerId,
         audience: identity.audience,
-        revision,
-        revisions,
-        ...(labImage ? { labImage } : {}),
-        capabilities: observe.capabilities(identity.audience),
+        hub: { revision, isBootstrap: hub.isBootstrap, path: driver.platform === 'linux' ? '/hub' : hubDir },
+        services,
         ...(repoSnapshots.length > 0 && { repoSnapshots }),
         ...(repoSnapshotFailures.length > 0 && { repoSnapshotFailures }),
         time: new Date().toISOString(),
         expiresAt: new Date(expiresAt).toISOString(),
-        commitments: safeCommitments,
-      });
+        commitments,
+      }, (_, value) => typeof value === 'string' ? scrubSecrets(value, credentials) : value);
       writeFileSync(context, serialized, { mode: 0o400 });
       return serialized;
     }
@@ -821,9 +582,10 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       mkdirSync(history, { mode: 0o700 });
       copyThreadSessions(memory.history, history);
     }
-    launch = driver.prepareLaunch({
+    launch = await driver.prepareLaunch({
       ...(runtime ? { zone2: true } : {}),
       workspace, sessionHome, tmpDir, instructions: context,
+      hubDir, gatewaySocket: config.gatewaySocket, detentCliPath,
       memory: memory && history ? { root: memory.root, history, origin: memory.origin } : undefined,
       // DSH rewrites cordis.yml at boot. Protect the profile inputs individually.
       patches: [],
@@ -833,7 +595,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       labImage,
       labResources: config.labResources ?? matchedProject?.labResources,
       ...(artifactProxySocket ? { artifactProxySocket } : {}),
-      allowedEndpoints: [proxy, observe].map(({ port }) => ({ host: '127.0.0.1', port })),
+      allowedEndpoints: [{ host: '127.0.0.1', port: proxy.port }],
     });
     cleanup.push(launch.cleanup);
     const sharedExperienceAllowedScopes = sharedExperienceDir
@@ -858,7 +620,8 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       DETENT_ROOM_STORAGE: history && join(history, 'rooms', digest([identity.topic, identity.threadScope])),
       DETENT_MODEL_PROXY_URL: proxy.url, DETENT_MODEL_SESSION_TOKEN: inference.token,
       DETENT_MODEL_PROVIDER: provider, DETENT_MODEL_NAME: model,
-      DETENT_OBSERVE_URL: observe.url + '/mcp', DETENT_OBSERVE_TOKEN: reads.token,
+      DETENT_GATEWAY_TOKEN: config.gatewayToken,
+      ...launch.envOverrides,
     };
     const logicalCwd = memory?.origin ?? workspace;
     const patches = [policy, ...launch.extraPatches];
@@ -895,7 +658,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       tmpDir,
       expiresAt,
       revision,
-      revisions,
+      hubDir,
       repoSnapshots,
       repoSnapshotFailures,
       labImage,
@@ -960,13 +723,19 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
             checkAbort();
             if (!await eligible()) throw Error('ACCESS_DENIED');
             checkAbort();
-            await launch?.syncHistory?.();
+            if (launch?.syncHistory) {
+              await launch.syncHistory(async () => {
+                if (!await eligible() || !await sessionStore.verifyLease(sessionKey, writerOwner, currentEpoch))
+                  throw Error('STALE_SESSION_LEASE');
+                checkAbort();
+              });
+            }
             checkAbort();
             if (memory && history && (shared || config.historySync)) {
               const leaseOk = await sessionStore.verifyLease(sessionKey, writerOwner, currentEpoch);
               if (!leaseOk) throw Error('STALE_SESSION_LEASE');
               checkAbort();
-              if (shared) copyThreadSessions(history, memory.history, [reads.token, inference.token]);
+              if (shared) copyThreadSessions(history, memory.history, credentials);
               await config.historySync?.save(sessionKey, memory.history);
             }
             if (result) {

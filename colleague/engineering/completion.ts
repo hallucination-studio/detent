@@ -1,21 +1,11 @@
-import { createHash } from 'node:crypto';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { FieldMap } from './context.ts';
+import type {} from '@deepseek-ai/dsh-system-prompt';
+import type {} from '@deepseek-ai/dsh-tools';
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap { 'colleague-check': { kind: 'colleague-check' } }
-}
-
-export interface CheckEvidence {
-  readonly candidateDigest: string;
-  readonly checkId: string;
-  readonly label?: string;
-  readonly executionSpecDigest: string;
-  readonly environmentDigest: string;
-  readonly result: 'pass' | 'fail' | 'unknown';
-  readonly evidenceRef: string;
 }
 
 // Ignore trivial commands and separators inside quoted arguments.
@@ -26,129 +16,106 @@ export function evidenceCommands(command: unknown): string[] {
     !!part && !/^(?:(?:\/\S+\/)?(?:echo|true|exit|pwd|ls|cat|head|tail|stat|wc|grep|rg|find|diff|printf|cd)|:|git\s+(?:diff|status|log|show|rev-parse))(?:\s|$)/.test(part));
 }
 
+function latest(previous: string | undefined, value: unknown) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(value) || !Number.isFinite(Date.parse(value))) return previous;
+  return !previous || Date.parse(value) > Date.parse(previous) ? value : previous;
+}
+
+// Read whole JSON objects, including multi-line receipts mixed with shell progress.
+// Never interpret arbitrary nested service data as an execution or a new observation.
+function* messages(raw: string): Generator<Record<string, unknown>> {
+  let start = 0, depth = 0, quoted = false;
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (!depth && c !== '{') continue;
+    if (quoted && c === '\\') { i++; continue; }
+    if (c === '"') quoted = !quoted;
+    if (quoted) continue;
+    if (c === '{' && depth++ === 0) start = i;
+    if (c === '}' && --depth === 0) {
+      try { yield JSON.parse(raw.slice(start, i + 1)); }
+      catch { continue; }
+    }
+  }
+}
+
 export class Review {
-  private modified = false;
   private dirty = false;
-  private waiting = false;
-  private pendingAcceptance = false;
-  private pendingApproval = false;
-  private gaps = new Map<string, string>();
-  private raised = new Set<string>();
-  private field = new FieldMap();
-  private checks: CheckEvidence[] = [];
-  private candidateRevision = 0;
+  private lastConfirmedMutationAt?: string;
+  private lastFreshReadAt?: string;
+  private readonly raised = new Set<string>();
+  private steers = 0;
 
-  currentCandidateDigest(): string {
-    return this.candidateRevision > 0 ? `workspace-r${this.candidateRevision}` : 'workspace';
+  private receipt(message: Record<string, unknown>) {
+    const receipt = (message.receipt ?? message) as Record<string, unknown>;
+    if (receipt.status === 'confirmed')
+      this.lastConfirmedMutationAt = latest(this.lastConfirmedMutationAt, receipt.executedAt);
   }
 
-  evidence(): readonly CheckEvidence[] {
-    return this.checks;
-  }
-
-  recordEvidence(entry: CheckEvidence): void {
-    this.checks.push(entry);
+  recordMessage(raw: string) {
+    for (const message of messages(raw)) {
+      this.receipt(message);
+      if (message.payload && typeof message.payload === 'object') this.receipt(message.payload as Record<string, unknown>);
+      if (message.status === undefined && message.outcome === undefined)
+        this.lastConfirmedMutationAt = latest(this.lastConfirmedMutationAt, message.executedAt);
+    }
+    // A continuation may render the receipt as named fields instead of embedding a JSON object.
+    for (const line of raw.split('\n')) {
+      if (line.includes('{') || !/\bstatus\s*[:=]\s*confirmed\b/.test(line)) continue;
+      const time = /\bexecutedAt\s*[:=]\s*([\dT:.+Z-]+)/.exec(line)?.[1];
+      this.lastConfirmedMutationAt = latest(this.lastConfirmedMutationAt, time);
+    }
   }
 
   record(name: string, args: unknown, value: unknown, raw: string, isError = false) {
-    const tool = name.replace(/^mcp__observe__/, '');
-    if (tool === 'register_watch' || tool === 'register_watches') {
-      const fact = this.field.record(raw, '');
-      if (!isError && (!fact || fact.status === 'verified_available')) {
-        const data = fact && JSON.parse(raw).data;
-        if (!fact || data?.watchId || data?.watchIds?.length) {
-          this.waiting = true;
-          this.pendingAcceptance = false;
-        }
-      }
-      return;
+    if (['write', 'edit', 'apply_patch', 'str_replace_editor'].includes(name) && !isError) this.dirty = true;
+    if (name !== 'bash') return;
+    const { exitCode, stdout } = (value ?? {}) as { exitCode?: number; stdout?: string | { text?: string } };
+    const output = typeof stdout === 'string' ? stdout : stdout?.text ?? raw;
+    const success = !isError && (exitCode === 0 || exitCode === undefined);
+    for (const message of messages(output)) {
+      this.receipt(message);
+      if (!success) continue;
+      const { outcome, tier, status, observedAt, lastReadAt } = message;
+      if (outcome === 'executed' && (tier === 'AUTO' || tier === undefined) &&
+          (status === undefined || status === 0 || typeof status === 'number' && status >= 200 && status < 300))
+        this.lastFreshReadAt = latest(this.lastFreshReadAt, observedAt);
+      if (outcome === undefined && status === undefined)
+        this.lastFreshReadAt = latest(this.lastFreshReadAt, lastReadAt);
     }
-    if (tool === 'record_delivery_evidence') {
-      const fact = this.field.record(raw, '');
-      if (isError || fact && fact.status !== 'verified_available')
-        this.gaps.set(tool, '交付证据未确认写入，请说明缺口，执行结果以可信回执为准。');
-      else {
-        this.gaps.delete(tool);
-        const recorded = fact && JSON.parse(raw).data;
-        if (recorded?.layer === 'business' && recorded.status === 'pass') this.pendingAcceptance = false;
-      }
-      return;
-    }
-    if (name === 'write' || name === 'edit' || name === 'apply_patch' || name === 'str_replace_editor') {
-      this.modified = true;
-      this.dirty = true;
-      this.candidateRevision++;
-      return;
-    }
-    if (name === 'bash') {
-      if (!this.modified || isError) return;
-      const code = (value as { exitCode?: number })?.exitCode;
-      const command = (args as { command?: string })?.command;
-      if (!Number.isInteger(code) || code !== 0 || !command || !evidenceCommands(command).length) return;
-      this.dirty = false;
-      const checkId = createHash('sha256').update(command).digest('hex').slice(0, 16);
-      this.recordEvidence({
-        candidateDigest: this.currentCandidateDigest(), checkId, executionSpecDigest: checkId,
-        environmentDigest: 'lab', result: 'pass', evidenceRef: 'tool:bash',
-      });
-      return;
-    }
-    if (name.startsWith('mcp__observe__') || name === 'prepare_workspace') {
-      const fact = this.field.record(raw, '');
-      if (!fact) return;
-      if (!isError && fact.status === 'verified_available' &&
-          ['update_delivery_plan', 'delivery_status', 'prepare', 'prepare_workspace'].includes(tool)) {
-        const data = JSON.parse(raw).data;
-        if (tool === 'update_delivery_plan' && Array.isArray(data?.acceptanceCriteria) && data.acceptanceCriteria.length)
-          this.pendingAcceptance = true;
-        if (tool === 'delivery_status' && data?.stage === 'pending_acceptance') this.pendingAcceptance = true;
-        if (tool === 'delivery_status' && data?.stage === 'done') this.pendingAcceptance = false;
-        if ((tool === 'prepare' || tool === 'prepare_workspace') && data?.id) {
-          this.pendingApproval = true;
-          this.pendingAcceptance = false;
-        }
-      }
-      if (fact.status === 'conflicting_evidence') this.gaps.set(fact.key, '证据矛盾，需并列来源核对采样口径');
-      else if (fact.status === 'discovered_unverified' && fact.gap) this.gaps.set(fact.key, fact.gap);
-      else this.gaps.delete(fact.key);
-    }
+    const command = (args as { command?: string })?.command;
+    if (success && exitCode === 0 && evidenceCommands(command).some(part => !/^(?:\S+\/)?detent(?:\s|$)/.test(part))) this.dirty = false;
   }
 
   next() {
-    if (this.waiting || this.raised.size >= 2) return;
-    const latestByCheck = new Map<string, CheckEvidence>();
-    for (const item of this.evidence()) {
-      latestByCheck.set(item.checkId, item);
+    if (this.steers >= 2) return;
+    const gaps = [];
+    if (this.dirty && !this.raised.has('local')) {
+      this.raised.add('local');
+      gaps.push('最后一次修改后尚未验证，请原样重跑失败样本和未受影响的对照。');
     }
-    const unpassedEvidence = [...latestByCheck.values()].filter(
-      item => item.result === 'fail' || item.result === 'unknown',
-    );
-    const gaps = [...this.gaps].map(([key, reason]) => key + ' ' + reason);
-    if (this.pendingAcceptance && !this.pendingApproval)
-      gaps.push('尚有未完成验收的交付条件或待回读业务结果，请补齐独立业务/运行态验收证据，或如实说明阻塞缺口。');
-    if (this.dirty) {
-      gaps.unshift('最后一次修改后尚未验证，请原样重跑失败样本和未受影响的对照。');
-    } else if (unpassedEvidence.length > 0) {
-      const detail = unpassedEvidence.map(e => e.label
-        ? `${e.label} (${e.checkId.slice(0, 8)}):${e.result}` : `${e.checkId}:${e.result}`).join(', ');
-      gaps.push(`存在未通过或未知的检查证据（${detail}），请补齐可验证证据或说明阻塞原因。`);
+    const at = this.lastConfirmedMutationAt;
+    if (at && (!this.lastFreshReadAt || Date.parse(this.lastFreshReadAt) < Date.parse(at)) && !this.raised.has(at)) {
+      this.raised.add(at);
+      gaps.push('变更已执行。请用 detent 回读目标的最新状态。若无法核实，请明确告诉对方变更已执行，现场状态尚未验证。');
     }
-    const gap = gaps.join('\n');
-    if (!gap || this.raised.has(gap)) return;
-    this.raised.add(gap);
-    return gap + '\n只补可取得的新证据。若已解释、缺权限或没有新信息，请直接输出面向提问者的完整最终答复（整合此前结论与本次核查边界，切勿提及内部重跑提示或“按要求收尾”）。';
+    if (!gaps.length) return;
+    this.steers++;
+    return gaps.join('\n');
   }
 }
 
 export const inject = ['agents', 'tools', 'systemPrompt'];
 export function apply(ctx: Context) {
   ctx.systemPrompt.section({ name: 'verification', order: 15, interpolate: false, retirement: '本轮实验约束已结束。',
-    text: `如果这次修错了，哪个观察结果会暴露它？简单问答无需子代理。疑难问题可用 subagent_fork 继承上下文深挖主假设，
-让 subagent 从零父上下文出发，只给原问题、同等可见原始样本和验收条件，独立找反例。用可重跑实验裁决分歧。
-工程成功要原失败样本转绿、对照稳定。执行成功要可信执行端回读。交付成功要复核最初业务目标。过期绿图不能证明现状。` });
+    text: '改完后重跑原失败样本和对照。执行回执只证明执行结果，还要用新样本核实现场和最初的业务目标。' });
   const reviews = new WeakMap<Agent, { turn: number; review: Review }>();
-  ctx.on('agent/pre-step', async ({ agent, turn }, next) => {
+  ctx.on('agent/pre-step', async ({ agent, turn, messages }, next) => {
     if (reviews.get(agent)?.turn !== turn) reviews.set(agent, { turn, review: new Review() });
+    const review = reviews.get(agent)!.review;
+    for (const message of messages) {
+      review.recordMessage(message.content.map(part => part.type === 'text' ? part.text : '').join(''));
+    }
     return next();
   });
   ctx.on('tools/result', (exec, result) => {

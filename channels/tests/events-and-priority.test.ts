@@ -1,16 +1,13 @@
-import { existsSync } from 'node:fs';
+import { scratch, using } from './fixtures.ts';
 import { afterEach, expect, it, vi } from 'vitest';
-import { scratch } from '../../executor/tests/delivery-fixture.ts';
-import { identity, upstream, using } from '../../executor/tests/fixture.ts';
-import { openLab } from '../../executor/index.ts';
-import type { DeliveryOutbox, MysqlWebhookInbox } from '../../executor/relay/control-plane.ts';
+import type { MysqlWebhookInbox } from '../../executor/relay/control-plane.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
-import { SessionStore } from '../../runtime/src/index.ts';
 import { GitLabClient, verifyReply, type Note } from '../../gitlab/src/index.ts';
 import { Colleague } from '../colleague.ts';
 import { createChannelEngine } from '../engine.ts';
 import { classifyReviewTier, formatChangeRequestPrompt, TurnPriorityGate } from '../events.ts';
 import { gitlabEventKey, hook } from '../gitlab/events.ts';
+import { makeBotLabel, mergeBotLabel, extractBotLabels } from '../labels.ts';
 import { webhook } from '../gitlab/index.ts';
 
 afterEach(() => vi.useRealTimers());
@@ -66,20 +63,17 @@ it('shares the gate across continuations, watch wakeups and schedules', async ()
   const run = vi.spyOn(priorityGate, 'run');
   const relay = {
     claimNextWakeup: vi.fn().mockResolvedValueOnce({ caseId: 'gitlab', kind: 'WATCH_MATCH', wakeupId: '1' })
-      .mockResolvedValueOnce({ caseId: 'schedule', kind: 'OVERDUE_POLL', wakeupId: '2' }),
-    getCase: async (originChannel: string) => ({ permissionDomain: 'ops', originChannel }),
+      .mockResolvedValueOnce({ caseId: 'schedule', kind: 'OVERDUE_POLL', wakeupId: '2' })
+      .mockResolvedValueOnce({ caseId: 'gitlab', kind: 'APPROVAL_SETTLED', wakeupId: '3',
+        payload: { data: { level: 'internal' }, receipt: {} } }),
+    getCase: async (originChannel: string) => ({ permissionDomain: 'ops', audience: 'internal', originChannel }),
     markWakeupAdmitted: vi.fn(), settleWakeup: vi.fn(),
   } as unknown as RelayStore;
-  const outbox = {
-    claimNext: vi.fn().mockResolvedValueOnce({ payload: { owner: {}, body: 'continue' }, dedupKey: '3' }),
-    markSent: vi.fn(),
-  } as unknown as DeliveryOutbox;
   const engine = createChannelEngine({
-    priorityGate, channel: 'gitlab', permissionDomain: 'ops', relay, outbox, wakeupChannels: ['gitlab', 'schedule'],
-    handleWakeup: vi.fn(), respondContinuation: vi.fn(), handleInboxItem: vi.fn(), deliverOutboxItem: vi.fn(),
+    priorityGate, channel: 'gitlab', permissionDomain: 'ops', relay, wakeupChannels: ['gitlab', 'schedule'],
+    handleWakeup: vi.fn(), handleInboxItem: vi.fn(), deliverOutboxItem: vi.fn(),
   });
-  expect(await engine.drainWakeups()).toBe(2);
-  expect(await engine.drainContinuations()).toBe(1);
+  expect(await engine.drainWakeups()).toBe(3);
   expect(run.mock.calls.map(([tier]) => tier)).toEqual(['P1', 'P2', 'P0']);
   await engine.close();
 });
@@ -151,7 +145,7 @@ it('preserves the proposal self-loop guard', async () => {
 
 it('anchors a human MR comment without importing the review subject as an instruction', async () => {
   const { handle, notes, ask, run, item } = fixture();
-  notes.push({ id: 12, author: { id: 7 }, system: false, body: '请检查这个改动' });
+  notes.push({ id: 12, author: { id: 7 }, system: false, internal: false, body: '请检查这个改动' });
   expect(await handle({ object_kind: 'note', project: { id: 1 }, user: { id: 7 }, merge_request: { iid: 2 },
     object_attributes: { id: 12, noteable_type: 'MergeRequest' } })).toBe(204);
   const input = ask.mock.calls[0][1];
@@ -280,19 +274,10 @@ it('marks a Lab timeout delivered in the inbox instead of scheduling another tur
   expect(meta(0)).toMatchObject({ phase: 'sealed', status: 'blocked' });
 });
 
-it('closes the stock harness on abort and never saves the aborted turn', async () => {
-  const controller = new AbortController();
-  const model = await upstream(() => {
-    controller.abort(Error('MR_SUPERSEDED'));
-    return 'late answer';
-  });
-  const sessionStore = new SessionStore();
-  const save = vi.spyOn(sessionStore, 'save');
-  const lab = using(await openLab({ ...model.config, sessionStore }, identity, async () => true));
-  await expect(lab.run('cancel', [], undefined, undefined, controller.signal)).rejects.toThrow('MR_SUPERSEDED');
-  await lab.close();
-  expect(existsSync(lab.workspace)).toBe(false);
-  expect(save).not.toHaveBeenCalled();
-  await expect(lab.run('again', [], undefined, undefined, controller.signal)).rejects.toThrow('MR_SUPERSEDED');
-  expect(model.requests).toHaveLength(1);
+it('keeps human and other bot labels untouched when changing the current state', () => {
+  const labels = ['ops', 'bot::working', 'review::ready'];
+  const next = mergeBotLabel(labels, 'Waiting approval');
+  expect(next).toEqual(['ops', 'review::ready', makeBotLabel('waiting-approval')]);
+  expect(extractBotLabels(next)).toEqual(['waiting-approval']);
+  expect(extractBotLabels(next, 'review::')).toEqual(['ready']);
 });

@@ -1,13 +1,15 @@
+import { execFileSync } from 'node:child_process';
 import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
-import type { ArtifactRef, ArtifactStore } from '../executor/artifact-store.ts';
+import { type ArtifactRef, ArtifactStore } from '../executor/artifact-store.ts';
 import type { ScheduleFireStore } from '../executor/relay/control-plane.ts';
-import { connectionEnvelope, resolveConnection, type ResolvedConnection } from '../executor/exchange/envelope.ts';
-import { isPermittedServiceOrigin } from '../executor/connectors/types.ts';
-import { classification, loadHubRepository, syncRepoMirror, type HubProjectSpec, type HubRepository, type LabConfig } from '../executor/index.ts';
-import type { LabHistorySync } from '../executor/lab/workspace.ts';
+import { isPermittedServiceOrigin } from '../gitlab/src/index.ts';
+import { classification, COMMIT_SHA_RE, EMPTY_REPO_REVISION, hubGovernanceSchema, keyringConfigSchema,
+  type GatewayService, type HubGovernance, type HubSnapshot } from '../executor/contracts.ts';
+import type { LabHistorySync, LabConfig } from '../executor/lab/workspace.ts';
+import { createRemoteGatewayClient } from './executor.ts';
 
 export function controlDatabase(env: NodeJS.ProcessEnv = process.env): string | undefined {
   return env.DETENT_CONTROL_MYSQL_DATABASE?.trim() || env.MYSQL_DATABASE?.trim() || undefined;
@@ -17,37 +19,40 @@ export function dataRoot(env: NodeJS.ProcessEnv = process.env): string {
   return env.BOT_DATA_ROOT?.trim() || '.cache/detent-runtime';
 }
 
-export function loadConnections(env: NodeJS.ProcessEnv = process.env) {
-  const data = env.DETENT_CONNECTIONS ? JSON.parse(env.DETENT_CONNECTIONS) : env.DETENT_CONNECTIONS_FILE
-    ? parse(readFileSync(env.DETENT_CONNECTIONS_FILE, 'utf8'), { maxAliasCount: 0 }) : [];
-  const connections = new Map<string, ResolvedConnection>();
-  for (const raw of z.array(connectionEnvelope).parse(data)) {
-    if (connections.has(raw.binding)) throw Error('DUPLICATE_CONNECTION');
-    connections.set(raw.binding, resolveConnection(raw, env));
-  }
-  return connections;
+export function loadKeyring(env: NodeJS.ProcessEnv = process.env) {
+  const raw = env.DETENT_KEYRING ?? (env.DETENT_KEYRING_FILE ? readFileSync(env.DETENT_KEYRING_FILE, 'utf8') : undefined);
+  const config = keyringConfigSchema.parse(raw ? parse(raw, { maxAliasCount: 0 }) : { services: [] });
+  if (new Set(config.services.map(s => s.id)).size !== config.services.length) throw Error('DUPLICATE_SERVICE');
+  return config;
 }
 
-export function settingAny(...names: string[]) {
-  for (const name of names) {
-    const value = process.env[name];
-    if (value?.trim()) return value;
-  }
-  throw Error('MISSING_' + names[0]);
+export function loadRootOwners(env: NodeJS.ProcessEnv = process.env) {
+  const value = env.DETENT_ROOT_OWNERS?.trim();
+  return z.array(z.string().trim().min(1).max(256)).parse(!value ? [] :
+    value.startsWith('[') ? JSON.parse(value) : value.split(','));
 }
 
-export const setting = (name: string) => settingAny(name);
+export function remoteGateway() {
+  const url = process.env.DETENT_EXECUTOR_URL?.trim();
+  return url ? createRemoteGatewayClient(url, setting('DETENT_EXECUTOR_TOKEN')) : undefined;
+}
+
+export function setting(name: string) {
+  const value = process.env[name];
+  if (!value?.trim()) throw Error('MISSING_' + name);
+  return value;
+}
 
 export function gitlabSettings() {
   return {
-    baseUrl: settingAny('GITLAB_BASE_URL', 'GITLAB_URL'),
+    baseUrl: setting('GITLAB_BASE_URL'),
     readToken: setting('GITLAB_READ_TOKEN'),
     internalNotesVerified: process.env.GITLAB_INTERNAL_NOTES_VERIFIED === 'true',
     settings: {
-      projectId: Number(settingAny('GITLAB_PROJECT_ID', 'GITLAB_HUB_PROJECT_ID', 'DETENT_PROJECT_ID')),
+      projectId: Number(setting('GITLAB_PROJECT_ID')),
       botId: Number(setting('GITLAB_BOT_ID')),
       permissionDomain: process.env.DETENT_PERMISSION_DOMAIN?.trim() || 'hub',
-      signingKey: settingAny('GITLAB_REPLY_KEY', 'BOT_TURN_KEY'),
+      signingKey: setting('GITLAB_REPLY_KEY'),
     },
   };
 }
@@ -55,23 +60,18 @@ export function gitlabSettings() {
 export function configuration(repo?: string): LabConfig {
   const env = process.env;
   const level = classification.parse(env.DETENT_SOURCE_LEVEL ?? 'confidential');
-  const provider = env.DETENT_MODEL_PROVIDER ?? env.provider;
+  const provider = env.DETENT_MODEL_PROVIDER;
   return {
     apiKey: setting('DEEPSEEK_API_KEY'), baseUrl: env.DEEPSEEK_BASE_URL,
     provider: provider === 'openai-compatible' ? 'openai-compatible' : 'deepseek-official',
-    model: env.DETENT_MODEL_NAME || env.model || undefined,
+    model: env.DETENT_MODEL_NAME || undefined,
     skillsDir: env.DETENT_SKILLS_DIR,
     memoryDir: env.DETENT_MEMORY_DIR?.trim() || join(dataRoot(env), 'memory'),
     sharedExperienceDir: env.DETENT_SHARED_EXPERIENCE_DIR?.trim() || undefined,
-    gitRemoteBaseUrl: env.DETENT_GIT_REMOTE_BASE_URL?.trim() || env.GITLAB_BASE_URL?.trim() || env.GITLAB_URL?.trim() || undefined,
+    gitRemoteBaseUrl: env.DETENT_GIT_REMOTE_BASE_URL?.trim() || env.GITLAB_BASE_URL?.trim() || undefined,
     sources: {
       git: repo ? { repo, level, ref: env.DETENT_GIT_REF || undefined,
         ...(env.DETENT_GIT_REMOTE && { remoteUrl: env.DETENT_GIT_REMOTE, readToken: env.GITLAB_READ_TOKEN }) } : undefined,
-      connections: loadConnections(env),
-      http: env.MONITORING_BASE_URL && env.MONITORING_PATHS ? [{
-        name: 'monitoring', baseUrl: env.MONITORING_BASE_URL, readToken: env.MONITORING_READ_TOKEN, level,
-        paths: env.MONITORING_PATHS.split(','), maxStalenessSeconds: Number(env.MONITORING_MAX_AGE_SECONDS ?? 120),
-      }] : [],
     },
   };
 }
@@ -107,10 +107,9 @@ export function createRepoRemoteResolver(opts: {
 }): NonNullable<LabConfig['resolveRepoRemote']> {
   const defaultOrigin = originRoot(opts.baseUrl);
   const cache = new Map<number, { remoteUrl: string; defaultBranch?: string }>();
-  return async (repo, connection) => {
-    const connOrigin = connection?.envelope.carrier === 'http' ? originRoot(connection.envelope.origin) : undefined;
-    const base = connOrigin ?? defaultOrigin;
-    const allowedOrigins = [connOrigin, defaultOrigin];
+  return async repo => {
+    const base = defaultOrigin;
+    const allowedOrigins = [defaultOrigin];
     if (repo.remoteUrl?.trim()) {
       const remoteUrl = repo.remoteUrl.trim();
       return {
@@ -195,7 +194,7 @@ export function createArtifactHistorySync(
   artifactStore: ArtifactStore,
   cursorStore: Pick<ScheduleFireStore, 'getCursor' | 'setCursor'>,
   permissionDomain: string,
-  channel = '',
+  channel: string,
 ): LabHistorySync {
   const scope = { permissionDomain, channel };
   const cursorKeyFor = (sessionKey: string) => `history:${sessionKey}`;
@@ -260,35 +259,55 @@ export function createArtifactHistorySync(
   };
 }
 
-export function projectConfig(projects: readonly HubProjectSpec[], projectId: number | string) {
-  const project = projects.find(p => p.id === String(projectId) ||
-    Object.values(p.repositories).some(r => String(r.projectId) === String(projectId)));
-  if (!project) return;
-  const { labImage, labResources, maxWatchTimeoutSeconds } = project;
-  return { labImage, labResources, maxWatchTimeoutSeconds };
+export function channelArtifacts(store: ScheduleFireStore | undefined, permissionDomain: string, channel: string) {
+  if (!store) return {};
+  const artifactStore = new ArtifactStore(process.env.DETENT_ARTIFACT_DIR?.trim() || join(dataRoot(), 'artifacts'));
+  return { artifactStore, historySync: createArtifactHistorySync(artifactStore, store, permissionDomain, channel) };
 }
 
-// Both processes consult the same protected mirror. Never accept a project ID from the event as a registration.
-export function projectRouting(hubProjectId: number, currentHub?: () => HubRepository | undefined) {
-  const env = process.env;
-  const extra = new Set((env.GITLAB_ADDITIONAL_PROJECT_IDS ?? '').split(',').map(Number).filter(id => id > 0));
-  let revision: string | undefined;
-  let projects: HubProjectSpec[] = [];
-  function currentProjects() {
-    const active = currentHub?.();
-    if (active) return active.hubProjects;
-    const repo = env.DETENT_GIT_REPO;
-    if (repo) {
-      const sha = syncRepoMirror(repo, { remoteUrl: env.DETENT_GIT_REMOTE || undefined, ref: env.DETENT_GIT_REF || undefined,
-        readToken: env.GITLAB_READ_TOKEN });
-      if (sha !== revision) {
-        projects = loadHubRepository(repo, sha, {}, env).hubProjects;
-        revision = sha;
+function projectConfig(governance: HubGovernance, projectId: number | string) {
+  const matches = Object.entries(governance.projects).filter(([id, p]) =>
+    id === String(projectId) || p.repos.some(repo => String(repo) === String(projectId)));
+  return matches.length === 1 ? matches[0][1] : undefined;
+}
+
+// Only read the immutable commit activated by the gateway. Never follow the mirror's working tree or HEAD.
+export async function openChannelHub(gateway?: Pick<GatewayService, 'hubInfo'>, env: NodeJS.ProcessEnv = process.env) {
+  const repo = env.DETENT_GIT_REPO;
+  const empty = hubGovernanceSchema.parse({});
+  let snapshot: HubSnapshot | undefined;
+  async function refresh() {
+    const info = await gateway?.hubInfo();
+    if (!info) { snapshot = undefined; return; }
+    if (snapshot?.revision === info.revision) return;
+    if (!COMMIT_SHA_RE.test(info.revision)) throw Error('INVALID_HUB_REVISION');
+    let governance = empty;
+    if (repo && info.revision !== EMPTY_REPO_REVISION) {
+      const git = (...args: string[]) => execFileSync('git', ['--no-replace-objects', '-C', repo, ...args],
+        { encoding: 'utf8', timeout: 15_000, stdio: ['ignore', 'pipe', 'pipe'] });
+      if (env.DETENT_GIT_REMOTE) {
+        const { syncRepoRefs } = await import('../executor/connectors/git.ts');
+        syncRepoRefs(repo, { remoteUrl: env.DETENT_GIT_REMOTE, readToken: env.GITLAB_READ_TOKEN });
       }
+      if (git('ls-tree', '--name-only', info.revision, '--', 'governance.yaml').trim())
+        governance = hubGovernanceSchema.parse(parse(git('show', info.revision + ':governance.yaml'), { maxAliasCount: 0 }));
     }
-    return projects;
+    snapshot = { revision: info.revision, isBootstrap: info.isBootstrap, rootOwners: info.rootOwners,
+      governance, repoPath: repo, fileCount: repo && info.revision !== EMPTY_REPO_REVISION
+        ? execFileSync('git', ['--no-replace-objects', '-C', repo, 'ls-tree', '-rz', '--name-only', info.revision],
+          { encoding: 'utf8' }).split('\0').length - 1 : 0 };
   }
-  const allowedProjectIds = (id: number) => id === hubProjectId || extra.has(id) || currentProjects().some(p =>
-    Object.values(p.repositories).some(r => Number(r.projectId) === id));
-  return { currentProjects, allowedProjectIds };
+  await refresh();
+  let active: Promise<void> | undefined;
+  const interval = Number(env.DETENT_HUB_REFRESH_MS ?? 30_000);
+  const timer = gateway && interval > 0 ? setInterval(() => {
+    active ??= refresh().catch(() => { snapshot = undefined; console.warn('HUB_REFRESH_FAILED'); })
+      .finally(() => { active = undefined; });
+  }, interval).unref() : undefined;
+  return {
+    currentHub: () => snapshot,
+    currentGovernance: () => snapshot?.governance ?? empty,
+    resolveProjectConfig: (id: number | string) => snapshot && projectConfig(snapshot.governance, id),
+    async close() { clearInterval(timer); await active; },
+  };
 }

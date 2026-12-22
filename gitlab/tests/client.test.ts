@@ -3,7 +3,7 @@ import { GitLabClient, redactOutbound, redactSecretsOnly, type GitLabOptions, ty
 
 const options = { baseUrl: 'https://git.example/api/v4/', readToken: 'read-secret', collabToken: 'post-secret' };
 const issue = { kind: 'issue', iid: 7 } as const;
-it('accepts omitted visibility on public human notes but requires an explicit internal marker for internal replies', async () => {
+it('requires explicit note visibility before writing', async () => {
   const { client, send } = fixture({ internalNotesVerified: true });
   async function check(flags: object, internal: boolean) {
     send.mockResolvedValueOnce(Response.json({ id: 4, visibility: 'public' }))
@@ -11,7 +11,8 @@ it('accepts omitted visibility on public human notes but requires an explicit in
       .mockResolvedValueOnce(Response.json({ id: 1, system: false, author: { id: 2 }, ...flags }));
     return (await client.resolveWriteAudience(4, issue, { sourceNoteId: 1, speakerId: 2, internal })).verified;
   }
-  expect(await check({}, false)).toBe(true);
+  expect(await check({}, false)).toBe(false);
+  expect(await check({ internal: false }, false)).toBe(true);
   expect(await check({ system: true }, false)).toBe(false);
   expect(await check({}, true)).toBe(false);
   expect(await check({ confidential: true }, true)).toBe(true);
@@ -39,9 +40,11 @@ it.each([['issue', 'issues'], ['mr', 'merge_requests']] as const)('keeps %s repl
     const { client, send } = fixture();
     const topic: Topic = { kind, iid: 7 };
     const body = '复现了\n\nread-secret post-secret\r\n  /close';
-    await client.createNote(4, topic, body);
-    await client.createDiscussion(4, topic, body);
-    await client.replyDiscussion(4, topic, 'a-2', body);
+    await expect(client.createNote(4, topic, body)).rejects.toThrow('UNSAFE_REPLY');
+    const safe = redactOutbound(body, [options.readToken, options.collabToken], true);
+    await client.createNote(4, topic, safe);
+    await client.createDiscussion(4, topic, safe);
+    await client.replyDiscussion(4, topic, 'a-2', safe);
     const base = 'https://git.example/api/v4/projects/4/' + resource + '/7';
     expect(send.mock.calls.map(([url]) => url)).toEqual([base + '/notes', base + '/discussions', base + '/discussions/a-2/notes']);
     for (const [, init] of send.mock.calls) {
@@ -138,35 +141,39 @@ it('uses the normalized base URL and collaboration token to resolve or reopen on
   expect(send).toHaveBeenCalledTimes(2);
 });
 
-it('supports label updates, commit comments and MR approval lookups with outbound redaction', async () => {
+it('supports label updates, and MR approval lookups', async () => {
   const { client, send } = fixture();
   const sha = 'a'.repeat(40);
   send.mockResolvedValueOnce(Response.json({ iid: 7, labels: ['bot::done'] }))
-    .mockResolvedValueOnce(Response.json({ note: 'ok' }))
     .mockResolvedValueOnce(Response.json([{ iid: 9, state: 'merged', author: { id: 1 } }]))
     .mockResolvedValueOnce(Response.json({ approved: true, approved_by: [{ user: { id: 2, bot: false } }] }));
   await client.updateIssueLabels(4, 7, ['env::prod', 'bot::done']);
-  await client.createCommitComment(4, sha, 'stopped read-secret post-secret');
   const mrs = await client.listMergedMergeRequestsForCommit(4, sha);
   const approvals = await client.getMergeRequestApprovals(4, 9);
   expect(mrs[0].iid).toBe(9);
   expect(approvals.approved_by?.[0].user.id).toBe(2);
   expect(send.mock.calls.map(([url]) => url)).toEqual([
     'https://git.example/api/v4/projects/4/issues/7',
-    `https://git.example/api/v4/projects/4/repository/commits/${sha}/comments`,
     `https://git.example/api/v4/projects/4/repository/commits/${sha}/merge_requests`,
     'https://git.example/api/v4/projects/4/merge_requests/9/approvals',
   ]);
   expect(JSON.parse(String(send.mock.calls[0][1]?.body))).toEqual({ labels: 'env::prod,bot::done' });
   expect(send.mock.calls[0][1]?.method).toBe('PUT');
-  expect(JSON.parse(String(send.mock.calls[1][1]?.body))).toEqual({ note: 'stopped [redacted] [redacted]' });
-  expect(send.mock.calls[1][1]?.method).toBe('POST');
+  expect(send.mock.calls[1][1]?.headers).toMatchObject({ 'PRIVATE-TOKEN': options.readToken });
   expect(send.mock.calls[2][1]?.headers).toMatchObject({ 'PRIVATE-TOKEN': options.readToken });
-  expect(send.mock.calls[3][1]?.headers).toMatchObject({ 'PRIVATE-TOKEN': options.readToken });
   send.mockResolvedValueOnce(Response.json([{ iid: 11, state: 'merged', author: { id: 3 } }]));
   const slugMrs = await client.listMergedMergeRequestsForCommit('group/hub', sha);
   expect(slugMrs[0].iid).toBe(11);
-  expect(send.mock.calls[4][0]).toBe(`https://git.example/api/v4/projects/group%2Fhub/repository/commits/${sha}/merge_requests`);
+  expect(send.mock.calls[3][0]).toBe(`https://git.example/api/v4/projects/group%2Fhub/repository/commits/${sha}/merge_requests`);
   await expect(client.updateIssueLabels(4, 7, ['bad,label'])).rejects.toThrow('INVALID_LABEL');
-  await expect(client.createCommitComment(4, 'not-a-sha', 'x')).rejects.toThrow();
+});
+
+it('resolves project paths using the read credential and checks the returned project identity', async () => {
+  const { client, send } = fixture();
+  const project = { id: 42, path_with_namespace: 'group/app' };
+  send.mockResolvedValueOnce(Response.json(project)).mockResolvedValueOnce(Response.json(project));
+  expect(await client.getProject('group/app')).toEqual(project);
+  expect(send.mock.calls[0]).toMatchObject(['https://git.example/api/v4/projects/group%2Fapp',
+    { method: 'GET', headers: { 'PRIVATE-TOKEN': options.readToken } }]);
+  await expect(client.getProject(43)).rejects.toThrow('PROJECT_CHANGED');
 });

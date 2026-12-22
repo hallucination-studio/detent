@@ -31,7 +31,6 @@ export function selectIsolationDriver(
       dshHostDir: env.DETENT_DSH_HOST_DIR,
       dockerBin: env.DETENT_LINUX_DOCKER_BIN || undefined,
       image: env.DETENT_LINUX_DSH_IMAGE || undefined,
-      proxyNetwork: env.DETENT_LINUX_PROXY_NETWORK || undefined,
     });
     default: throw Error('UNSUPPORTED_ISOLATION_PLATFORM');
   }

@@ -4,7 +4,7 @@ import { chmodSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { gatewayActionRequestSchema, gatewayCallMetaSchema, partitionSchema, visible, watchSpecSchema,
+import { gatewayActionRequestSchema, gatewayCallMetaSchema, hubGovernanceSchema, partitionSchema, visible, watchSpecSchema,
   type GatewayService, type Partition, type WatchSpec } from '../contracts.ts';
 import { changeLimit, digest } from '../seal.ts';
 import { jsonBody } from '../server.ts';
@@ -22,6 +22,7 @@ function gatewaySchema() {
     request: z.toJSONSchema(gatewayActionRequestSchema, { unrepresentable: 'any' }),
     meta: z.toJSONSchema(gatewayCallMetaSchema, { unrepresentable: 'any' }),
     watch: z.toJSONSchema(watchSpecSchema, { unrepresentable: 'any' }),
+    governance: z.toJSONSchema(hubGovernanceSchema, { unrepresentable: 'any' }),
   };
 }
 

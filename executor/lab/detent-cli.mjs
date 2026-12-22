@@ -12,7 +12,7 @@ const helpText = [
   '',
   'Discovery & inspection:',
   '  detent services                List approved services visible to this session',
-  '  detent schema                  Print live JSON schemas for dispatch request, meta, and watch',
+  '  detent schema                  Print live JSON schemas for request, meta, watch, and governance',
   '  detent status D-XXXXXXXX       Fetch receipt for a proposal issued in this session',
   '  detent read-mark               Show session taint/read mark',
   '',

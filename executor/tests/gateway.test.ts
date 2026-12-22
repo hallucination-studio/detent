@@ -412,6 +412,7 @@ it('binds Lab routes to an immutable owner and session and isolates receipts aft
     expect(schema.data).toHaveProperty('request');
     expect(schema.data).toHaveProperty('meta');
     expect(schema.data).toHaveProperty('watch');
+    expect(schema.data).toHaveProperty('governance');
     const bad = await request('dispatch', token, { owner: copy, sessionId: 'other', request: http(), extraSecret: 'do-not-echo' });
     expect(bad.status).toBe(400);
     expect(bad.data.error).toBe('INVALID_REQUEST');

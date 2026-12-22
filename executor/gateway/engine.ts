@@ -173,7 +173,9 @@ export class RatchetGateway implements GatewayService {
     if (value === undefined || check.expectedValue !== undefined && !equalValue(value, check.expectedValue) ||
         check.expectedEtag !== undefined && etag !== check.expectedEtag) throw Error('STALE');
     if (etag && redactSecretsOnly(etag, this.secretValues()) !== etag) throw Error('INVALID_ETAG');
-    return { baselineVersion: etag, baselineDigest: digest({ value, etag }) };
+    const basis = check.expectedEtag !== undefined && check.jsonPointer === undefined && check.expectedValue === undefined
+      ? { etag } : { value, etag };
+    return { baselineVersion: etag, baselineDigest: digest(basis) };
   }
 
   private policyDigest(hub: HubSnapshot | undefined, owner: Partition, ids: string[]) {

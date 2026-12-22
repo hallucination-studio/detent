@@ -589,3 +589,20 @@ it('returns allowlisted redacted response headers including ETag on AUTO HTTP re
     expect(res.headers).not.toHaveProperty('set-cookie');
   }
 });
+
+it('keeps ETag-only prechecks valid across volatile body timestamps while blocking ETag drift', async ctx => {
+  let etag = '"rev-1"', tick = 0;
+  const { gateway } = setup(ctx, { fetch: async (_, init) => {
+    if (init?.method === 'POST') return Response.json({ ok: true });
+    return new Response(JSON.stringify({ version: '1.0.0', updatedAt: 't-' + ++tick }), { headers: { etag } });
+  } });
+  const precheck = { carrier: 'http' as const, serviceId: 'api', path: '/items', expectedEtag: '"rev-1"' };
+  const p1 = await propose(gateway, { precheck }, http('POST', '/items'));
+  expect((await gateway.commit(p1.id, await approve(gateway, p1))).status).toBe('confirmed');
+  const p2 = await propose(gateway, { precheck }, http('POST', '/items'));
+  await gateway.bind(p2.id, owner, 'thread', 3);
+  const v2 = await gateway.authorizeVote(p2.id, 'one/2');
+  if (!v2.ready) throw Error('MISSING_VOTE');
+  etag = '"rev-2"';
+  expect((await gateway.commit(p2.id, v2.grantId)).status).toBe('stale');
+});

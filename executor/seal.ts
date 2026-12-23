@@ -45,7 +45,7 @@ export interface SealsOptions {
   inlineLimitBytes?: number;
 }
 
-export const SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(?:proposal|receipt|thread|vote|votes|stale|rejected|source|route)|[a-f0-9]{64}\.(?:fence|attempt|done|output|rejected|cursor|vote|source|route))$/;
+export const SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(?:proposal|receipt|thread|vote|votes|stale|rejected|source|route|review)|[a-f0-9]{64}\.(?:fence|attempt|done|output|rejected|cursor|vote|source|route))$/;
 export const REPLACEABLE_SEAL_ID_PATTERN = /^(?:D-[A-F0-9]{8}\.(?:votes|receipt|route)|[a-f0-9]{64}\.(?:cursor|route))$/;
 export const RETIRE_ID_PATTERN = /^[a-f0-9]{64}\.attempt$/;
 

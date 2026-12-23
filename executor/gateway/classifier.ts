@@ -17,6 +17,7 @@ export function isHubRepo(ids: HubRepoIds | undefined, repo: string | number) {
 }
 
 export interface ClassificationResult {
+  readonly read: boolean;
   tier: RatchetTier;
   reason: string;
   project: string;
@@ -44,7 +45,9 @@ export function gitReadPath(path: string) {
 export function isRead(request: GatewayActionRequest) {
   if (request.carrier === 'http') return request.method === 'GET' || request.method === 'HEAD';
   if (request.carrier === 'git') return request.action === 'api_get';
-  return true;
+  if (request.carrier === 'sql') return true;
+  return request.readOnly !== false && request.stdin === undefined &&
+    (request.carrier !== 'cli' || !Object.keys(request.env ?? {}).length);
 }
 
 export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, meta = {} }: {
@@ -55,19 +58,24 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, m
   const projects = hub?.governance.projects ?? {};
   const matches = Object.entries(projects).filter(([, p]) => p.repos.some(id => repositoryKey(id) === repositoryKey(repo ?? owner.projectId)));
   const project = matches[0]?.[0] ?? meta.project ?? String(repo ?? owner.projectId);
-  const environment = meta.environment;
+  const serviceEnv = 'environment' in service ? service.environment : undefined;
+  const environment = meta.environment ?? serviceEnv;
   const resourceScope = meta.targetScope ?? [project, environment, service.id].filter(Boolean).join(':');
-  const result = (tier: RatchetTier, reason: string, ruleId?: string): ClassificationResult => ({
-    tier, reason, project, ...(environment && { environment }), resourceScope,
+  const result = (tier: RatchetTier, reason: string, ruleId?: string, read = false): ClassificationResult => ({
+    tier, reason, read, project, ...(environment && { environment }), resourceScope,
     ...(ruleId && { autoApproveRuleId: ruleId }),
   });
   const deny = (reason: string) => result('DENY', reason);
-  const auto = () => result('AUTO', 'READ_ONLY');
+  const auto = () => result('AUTO', 'READ_ONLY', undefined, true);
   const gated = (ruleId?: string) => result('GATED', ruleId ? 'POLICY_REVIEW' : 'APPROVAL_REQUIRED', ruleId);
   if (!visible(service.level, owner.audience)) return deny('AUDIENCE_DENIED');
   if (service.id !== r.serviceId || service.kind !== r.carrier) return deny('WRONG_SERVICE');
   if (matches.length > 1 || matches.length && meta.project && meta.project !== project)
     return deny('PROJECT_MISMATCH');
+  if (serviceEnv && meta.environment && meta.environment !== serviceEnv) return deny('ENVIRONMENT_MISMATCH');
+  if (hub && !hub.isBootstrap && environment && Object.hasOwn(projects, project) &&
+      !Object.hasOwn(projects[project].environments, environment))
+    return deny('UNKNOWN_ENVIRONMENT');
   const rules = hub?.governance.autoApprove ?? [];
   try {
     if (r.carrier === 'http' && service.kind === 'http') {
@@ -85,16 +93,17 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, m
     if (r.carrier === 'ssh' && service.kind === 'ssh') {
       validateSshRequest(service, r);
       const cmd = r.command.trim();
-      if (r.readOnly === false || r.stdin !== undefined || /[;&|><\x60$\r\n\0]|\b(?:system|exec|popen)\s*\(|--(?:exec|output|kubeconfig|server|context)\b/.test(r.command))
-        return gated();
-      return service.readCommandPrefixes.some(p => cmd === p || cmd.startsWith(p + ' ') || cmd.startsWith(p + '\t'))
-        ? auto() : gated();
+      const unsafe = /[;&|><\x60$\r\n\0]|\b(?:system|exec|popen)\s*\(|--(?:exec|output|kubeconfig|server|context)\b/.test(r.command);
+      if (isRead(r) && !unsafe && service.readCommandPrefixes.some(p => cmd === p || cmd.startsWith(p + ' ') || cmd.startsWith(p + '\t')))
+        return auto();
+      return r.readOnly === true ? deny('READ_ONLY_NOT_PERMITTED') : gated();
     }
     if (r.carrier === 'cli' && service.kind === 'cli') {
       const sub = validateCliRequest(service, r);
-      const suspicious = /[;&|><\x60\r\n]|\$\(|^--(?:exec|command|apply|write|delete|force|output|output-file|output-dir|out|post-renderer|plugin|config|kubeconfig|server|token|endpoint-url|context)(?:=|$)|^-(?:c|f|o=)/;
-      return r.readOnly !== false && !r.stdin && !Object.keys(r.env ?? {}).length && sub &&
-        service.readSubcommands.includes(sub) && !r.args.some(arg => suspicious.test(arg)) ? auto() : gated();
+      const suspicious = /[;&|><\x60\r\n]|\$\(|^--(?:exec|command|apply|write|delete|force|output|output-file|output-dir|out|post-renderer|plugin|config|kubeconfig|server|token|endpoint-url|context)(?:=|$)|^-[a-zA-Z]*[cfo]/;
+      if (isRead(r) && sub && service.readSubcommands.includes(sub) && !r.args.some(arg => suspicious.test(arg)))
+        return auto();
+      return r.readOnly === true ? deny('READ_ONLY_NOT_PERMITTED') : gated();
     }
     if (r.carrier === 'git' && service.kind === 'git') {
       if (r.action === 'api_get') { gitReadPath(r.path); return auto(); }

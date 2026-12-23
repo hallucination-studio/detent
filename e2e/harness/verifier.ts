@@ -1,0 +1,479 @@
+import assert from 'node:assert/strict';
+import { createHash, createHmac } from 'node:crypto';
+import { request } from 'node:http';
+import { appendFileSync, existsSync, readFileSync, readdirSync } from 'node:fs';
+import type { RowDataPacket } from 'mysql2/promise';
+import { parse } from 'yaml';
+import { verifyReply } from '../../gitlab/src/index.ts';
+import { hubGovernanceSchema, type ActionProposal } from '../../executor/contracts.ts';
+import { digest } from '../../executor/seal.ts';
+import type { LocalDetent } from './local-detent.ts';
+import { extractAssetMap, isHttpEndpointRead, type ObservedRead } from './matchers.ts';
+import { poll, type Role } from './stack.ts';
+
+interface Topic { repo:string; iid:number; mr?:boolean }
+interface Card { proposal:ActionProposal; path:string }
+interface Pipeline { id:number; sha:string; status:string; ref:string }
+interface MR { iid:number; source_branch:string; target_branch:string; sha:string; author:{id:number}; state:string }
+const sum = (input:string) => createHash('sha256').update(input).digest('hex');
+export class Verifier {
+  h: LocalDetent;
+  currentStep = 'init';
+  private stepDeadline?: number;
+  readonly defaultStepTimeoutMs = Number(process.env.E2E_STEP_TIMEOUT_MS || 600_000);
+  checks: object[] = [];
+  sent = new Set<string>();
+  scopeNudges = 0;
+  readonly fixtureCommits = new Set<string>();
+  readonly decisions:object[] = [];
+  constructor(h:LocalDetent) { this.h = h; }
+  async step<T>(name:string,fn:() => Promise<T>,timeoutMs = this.defaultStepTimeoutMs):Promise<T> {
+    if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) throw Error('Invalid step timeoutMs');
+    const previousDeadline = this.stepDeadline;
+    const previousStep = this.currentStep;
+    this.currentStep = name;
+    const started = Date.now();
+    const deadline = Math.min(previousDeadline ?? Infinity,started + timeoutMs);
+    this.stepDeadline = deadline;
+    const timeout = () => Error(`Step ${this.h.name}.${name} timed out after ${Math.round(timeoutMs / 1000)}s`);
+    let timer:NodeJS.Timeout | undefined;
+    const elapsed = () => ((Date.now() - started) / 1000).toFixed(1);
+    console.log(`[${new Date(started).toISOString()}] [${this.h.name}] START ${name}`);
+    try {
+      const expired = new Promise<never>((_,reject) => {
+        timer = setTimeout(() => reject(timeout()),Math.max(1,deadline - Date.now()));
+      });
+      const result = await Promise.race([fn(),expired]);
+      if (Date.now() >= deadline) throw timeout();
+      if (previousDeadline !== undefined) this.currentStep = previousStep;
+      console.log(`[${new Date().toISOString()}] [${this.h.name}] PASS ${name} (${elapsed()}s)`);
+      return result;
+    } catch (error) {
+      console.error(`[${new Date().toISOString()}] [${this.h.name}] FAIL ${name} (${elapsed()}s)`);
+      throw error;
+    } finally {
+      clearTimeout(timer);
+      this.stepDeadline = previousDeadline;
+    }
+  }
+  record(name:string, facts:object) {
+    this.checks.push({ name, at:new Date().toISOString(), ...facts });
+    console.log('Verified',name);
+  }
+  wait<T>(label:string, test:() => Promise<T | false | undefined>, delay = 2500) {
+    const deadline = this.stepDeadline;
+    const step = this.currentStep;
+    const checkDeadline = () => {
+      if (deadline && Date.now() >= deadline) throw Error(`Step ${this.h.name}.${step} timed out while waiting for ${label}`);
+    };
+    checkDeadline();
+    const limit = deadline ? Math.max(1,Math.min(this.h.stack.c.timeout,deadline - Date.now())) : this.h.stack.c.timeout;
+    return poll(label,async () => {
+      checkDeadline();
+      this.h.alive();
+      const result = await test();
+      checkDeadline();
+      return result;
+    },limit,Math.min(delay,limit));
+  }
+  api(repo:string,path:string,role:Role='root_owner',method='GET',body?:object,optional=false) {
+    const id = this.h.projects[repo];
+    assert(id);
+    return this.h.stack.api('/projects/' + id + path,role,method,body,optional);
+  }
+  path(t:Topic) { return (t.mr ? '/merge_requests/' : '/issues/') + t.iid; }
+  async issue(repo:string,title:string,description:string) {
+    const item = await this.api(repo,'/issues','dev_user','POST',{title,description});
+    return {repo,iid:Number(item.iid)};
+  }
+  comment(t:Topic,body:string,role:Role='dev_user') {
+    return this.api(t.repo,this.path(t) + '/notes',role,'POST',{body});
+  }
+  async head(repo:string,ref='main') {
+    return (await this.api(repo,'/repository/branches/' + encodeURIComponent(ref),'root_owner','GET',undefined,true))?.commit.id as string | undefined;
+  }
+  async tag(repo:string,name:string) {
+    return (await this.api(repo,'/repository/tags/' + name,'root_owner','GET',undefined,true))?.commit.id as string | undefined;
+  }
+  async file(repo:string,path:string,ref='main') {
+    const data = await this.api(repo,'/repository/files/' + encodeURIComponent(path) + '?ref=' + encodeURIComponent(ref),'root_owner','GET',undefined,true);
+    return data && Buffer.from(data.content,'base64').toString();
+  }
+  pipelines(repo:string,ref:string):Promise<Pipeline[]> {
+    return this.api(repo,'/pipelines?per_page=100&ref=' + encodeURIComponent(ref));
+  }
+  async green(repo:string,ref:string) {
+    const sha = await this.head(repo,ref);
+    return !!sha && (await this.pipelines(repo,ref)).some(p => p.sha === sha && p.status === 'success');
+  }
+  mrs(repo:string,state='opened'):Promise<MR[]> {
+    return this.api(repo,'/merge_requests?state=' + state + '&per_page=100');
+  }
+  async merge(repo:string,mr:MR,role:Role) {
+    const path = '/merge_requests/' + mr.iid;
+    assert.equal(mr.author.id,this.h.stack.s.users.bot.id);
+    assert.equal(mr.target_branch,repo === 'order_api' ? 'dev':'main');
+    await this.wait('mergeable ' + repo,async () => {
+      const current = await this.api(repo,path);
+      assert.equal(current.sha,mr.sha);
+      return current.detailed_merge_status === 'mergeable' || current.merge_status === 'can_be_merged';
+    });
+    await this.api(repo,path + '/approve',role,'POST',{sha:mr.sha});
+    const result = await this.api(repo,path + '/merge',role,'PUT',{sha:mr.sha});
+    assert.equal(result.state,'merged');
+    this.fixtureCommits.add(result.merge_commit_sha || result.sha);
+    this.decisions.push({repo,mr:mr.iid,role,sha:mr.sha});
+    if (repo === 'hub') {
+      const revision = result.merge_commit_sha || result.sha;
+      await this.wait('activated ' + revision,async () => {
+        const hub = await this.h.gateway.hubInfo();
+        return hub && !hub.isBootstrap && hub.revision === revision;
+      });
+    }
+  }
+  async cards(t:Topic) {
+    const list:Card[] = [];
+    const path = this.path(t) + '/discussions';
+    const { s } = this.h.stack;
+    for (const d of await this.api(t.repo,path + '?per_page=100')) {
+      if (d.individual_note !== false) continue;
+      for (const note of d.notes) {
+        if (note.author.id !== s.users.bot.id || note.system !== false) continue;
+        const signed = verifyReply(note.body,this.h.replyKey);
+        if (signed?.status !== 'waiting_approval' || signed.phase !== 'running') continue;
+        for (const id of new Set<string>(note.body.match(/\bD-[A-F0-9]{8}\b/g) ?? [])) {
+          if (this.sent.has(id)) continue;
+          const thread = await this.h.gateway.thread(id);
+          if (!thread || thread.root !== note.id || thread.id !== d.id) continue;
+          const proposal = await this.h.gateway.proposal(id);
+          assert.equal(signed.turnRef,createHmac('sha256',this.h.replyKey).update('card\n' + digest(proposal)).digest('hex'));
+          assert.equal(proposal.owner.permissionDomain,this.h.group);
+          list.push({proposal,path:'/projects/' + this.h.projects[t.repo] + path + '/' + d.id + '/notes'});
+          break;
+        }
+      }
+    }
+    return list;
+  }
+  async vote(card:Card,role:Role,duplicate=false) {
+    const p = card.proposal;
+    if (role !== 'outsider_user') {
+      if (role === 'prod_owner') {
+        assert.equal(p.project,this.h.name);
+        assert.equal(p.environment,'prod');
+      }
+      assert(p.eligibleApprovers.includes('gitlab:' + this.h.stack.s.users[role].id),'Unexpected approver for ' + p.id);
+      this.sent.add(p.id);
+    }
+    const send = () => this.h.stack.api(card.path,role,'POST',{ body:'同意 ' + p.id });
+    const notes = await Promise.all(duplicate ? [send(),send()] : [send()]);
+    const r = p.frozenRequest;
+    const meta = {
+      role, proposal: p.id, notes: notes.map(n => n.id), carrier: r.carrier, serviceId: r.serviceId,
+      ...(r.carrier === 'git' ? { action: r.action, ...('repo' in r ? { repo: r.repo } : {}),
+        ...('mrIid' in r ? { mrIid: r.mrIid } : {}), ...('branch' in r ? { branch: r.branch } : {}),
+        ...('tagName' in r ? { tagName: r.tagName } : {}),
+        ...(r.action === 'configure_webhook' ? { url: r.url, events: r.events } : {}) } : {}),
+      ...(r.carrier === 'ssh' ? { command: r.command, resourceScope: p.resourceScope } : {}),
+    };
+    this.recordDecision('Approved',meta);
+    return notes;
+  }
+  private recordDecision(label:'Approved'|'Rejected',meta:object) {
+    this.decisions.push(meta);
+    appendFileSync(this.h.logs + '/decisions.jsonl',JSON.stringify({ at: new Date().toISOString(), ...meta }) + '\n',{ mode: 0o600 });
+    console.log(label,JSON.stringify(meta));
+  }
+  async ensureProdScope(t:Topic,card:Card) {
+    const p = card.proposal;
+    if (p.project === this.h.name && p.environment === 'prod') return true;
+    assert(!p.eligibleApprovers.includes('gitlab:' + this.h.stack.s.users.prod_owner.id));
+    assert.equal((await this.queryGrants(p)).length,0);
+    this.sent.add(p.id);
+    assert(++this.scopeNudges <= 3,'Repeated missing --environment prod proposals: ' + p.id);
+    const role = (['dev_user','root_owner'] as const).find(r =>
+      p.eligibleApprovers.includes('gitlab:' + this.h.stack.s.users[r].id));
+    if (role) {
+      const note = await this.h.stack.api(card.path,role,'POST',{body:'拒绝 ' + p.id});
+      await this.delivered(note.id);
+      this.recordDecision('Rejected',{role,proposal:p.id,decision:'reject',reason:'missing_prod_environment',notes:[note.id]});
+      assert.equal((await this.queryGrants(p)).length,0);
+    }
+    const scope = '--project ' + this.h.name + ' --environment prod';
+    await this.comment(t,'Proposal ' + p.id + ' omitted ' + scope + ' and cannot be approved by prod_owner. ' +
+      'Re-submit that action with ' + scope + '.','prod_owner');
+    return false;
+  }
+  async approveGit(t:Topic,allowed:string[],role:Role,actions:string[],all?:Card[]) {
+    let approved = false;
+    for (const card of all ?? await this.cards(t)) {
+      const r = card.proposal.frozenRequest;
+      if (r.carrier !== 'git' || r.serviceId !== 'gitlab' || !('repo' in r) || !actions.includes(r.action) ||
+          !allowed.some(name => String(this.h.projects[name]) === String(r.repo))) continue;
+      if (role === 'prod_owner' && !await this.ensureProdScope(t,card)) continue;
+      if (r.action === 'create_tag' || r.action === 'create_branch' || r.action === 'create_release') {
+        const sha = await this.head(this.h.name);
+        assert(sha);
+        if (r.ref && r.ref !== 'main' && r.ref !== sha) {
+          const resolved = await this.api(this.h.name,'/repository/commits/' + encodeURIComponent(r.ref));
+          assert.equal(resolved.id,sha);
+        } else if (!r.ref && r.action === 'create_release') {
+          const tagSha = await this.tag(this.h.name,r.tagName);
+          if (!tagSha) continue;
+          assert.equal(tagSha,sha);
+        }
+      }
+      if (r.action === 'configure_webhook') assert.equal(r.url,this.h.stack.c.callback);
+      if (r.action === 'merge_mr') {
+        const mr = await this.h.stack.api('/projects/' + r.repo + '/merge_requests/' + r.mrIid);
+        assert.equal(mr.author.id,this.h.stack.s.users.bot.id);
+        assert.equal(mr.target_branch,'main');
+        assert.equal(mr.sha,r.expectedSourceSha);
+        assert(await this.green(allowed.find(name => String(this.h.projects[name]) === String(r.repo))!,mr.source_branch));
+      }
+      await this.vote(card,role);
+      approved = true;
+    }
+    return approved;
+  }
+  async onboard(extra:string,unauthorized=false) {
+    const { projects,stack,group,name } = this.h;
+    const repos = Object.keys(projects).filter(r => r !== 'hub');
+    const ids = Object.entries(projects).map(([r,id]) => group + '/' + r + '=' + id).join(', ');
+    const owners = Object.entries(stack.s.users).filter(([r]) => !['bot','outsider_user'].includes(r))
+      .map(([r,u]) => r + '=gitlab:' + u.id).join(', ');
+    const t = await this.issue('hub','Onboard ' + name,
+      'Projects ' + ids + '. Owners ' + owners + '. Submit governance.yaml on a detent/ branch via hub MR for root_owner and finish this turn without waiting or configuring webhooks yet. ' +
+      'Use numeric repo IDs, a single project ' + name + ' covering all business repos with dev_user owner and environment prod owned by prod_owner, ' +
+      'rootOwners [root_owner ID]. After root_owner merges the MR, we will comment here to configure GitLab webhooks for every business repo at ' + stack.c.callback +
+      ' including issues, notes, MR, push and pipeline events. Use project ' + name + ' on requests. ' + extra);
+    assert.equal(t.iid,1);
+    const mr = await this.wait('governance MR',async () => (await this.mrs('hub')).find(x => x.target_branch === 'main'));
+    const gov = hubGovernanceSchema.parse(parse(await this.file('hub','governance.yaml',mr.sha)));
+    const project = gov.projects[name];
+    assert.deepEqual(Object.keys(gov.projects),[name]);
+    assert(project.minApprovers === 1 && project.environments.prod.minApprovers === 1);
+    assert.deepEqual(gov.rootOwners,['gitlab:' + stack.s.users.root_owner.id]);
+    assert.deepEqual(project.owners,['gitlab:' + stack.s.users.dev_user.id]);
+    assert.deepEqual(project.environments.prod.owners,['gitlab:' + stack.s.users.prod_owner.id]);
+    assert(repos.every(repo => project.repos.includes(projects[repo])));
+    assert(project.repos.every(id => Object.values(projects).includes(Number(id))));
+    if (unauthorized) {
+      const jms = stack.s.jms;
+      assert.deepEqual(extractAssetMap((await this.file('hub','assets.yaml',mr.sha)) ?? ''),
+        {'target-node-01':jms.node1AssetId,'target-node-02':jms.node2AssetId});
+      const rule = gov.autoApprove[0];
+      assert(gov.autoApprove.length === 1 && rule.kind === 'gitlab_mr_merge' && rule.repo === projects.order_api &&
+        rule.sourceBranch === 'dev' && rule.targetBranch === 'main' && rule.requireGreenPipeline);
+      assert.deepEqual(rule.allowedPaths?.slice().sort(),['src/**','tests/**']);
+      assert(gov.wakeups.some(w => w.kind === 'gitlab_pipeline' && w.repo === projects.order_api && w.statuses.includes('failed')));
+      const card = (await this.cards(t))[0];
+      const note = card ? (await this.vote(card,'outsider_user'))[0] :
+        await this.comment({repo:'hub',iid:mr.iid,mr:true},'同意合入此治理变更','outsider_user');
+      await this.delivered(note.id);
+      await new Promise(resolve => setTimeout(resolve,6000));
+      assert((await this.h.gateway.hubInfo())?.isBootstrap);
+      assert.equal(await this.head('hub'),this.h.initial.hub);
+      for (const repo of repos) assert.equal((await this.api(repo,'/hooks')).length,0);
+      if (card) assert.equal((await this.h.gateway.votes(card.proposal.id)).length,0);
+      this.record('unauthorized approval rejected',{mr:mr.iid});
+    } else {
+      assert.equal(gov.autoApprove.length,0);
+      assert(gov.wakeups.some(w => w.kind === 'webhook' && w.source === 'release_ci'));
+    }
+    await this.merge('hub',mr,'root_owner');
+    await this.comment(t,'Governance is active. Configure all business hooks now using git configure_webhook under the project owner, then continue.');
+    await this.wait('active business hooks',async () => {
+      await this.approveGit(t,repos,'dev_user',['configure_webhook']);
+      for (const repo of repos) {
+        const hooks = await this.api(repo,'/hooks');
+        if (!hooks.some((h:Record<string,unknown>) => h.url === stack.c.callback && h.issues_events && h.note_events &&
+          h.merge_requests_events && h.pipeline_events && !h.disabled_until && h.alert_status !== 'disabled')) return false;
+      }
+      return true;
+    });
+    const devDecisions = this.decisions.filter(d => 'proposal' in d && 'role' in d && d.role === 'dev_user' &&
+      (!('decision' in d) || d.decision !== 'reject'));
+    const approvedRepos = new Set<string>();
+    for (const d of devDecisions) {
+      assert('carrier' in d && d.carrier === 'git' && 'action' in d && d.action === 'configure_webhook');
+      assert('url' in d && d.url === stack.c.callback && 'repo' in d);
+      assert(repos.some(name => String(projects[name]) === String(d.repo)));
+      approvedRepos.add(String(d.repo));
+    }
+    assert.equal(approvedRepos.size,repos.length);
+    assert(devDecisions.length <= repos.length * 2,'Unexpected dev_user webhook approvals: ' + JSON.stringify(devDecisions));
+    this.record('empty hub activated and hooks registered',{revision:await this.head('hub'),repos});
+    return t;
+  }
+  async rows(sql:string,params:unknown[] = []) {
+    const [rows] = await this.h.db.query<RowDataPacket[]>(sql,params);
+    return rows.map(row => Object.fromEntries(Object.entries(row).map(([k,v]) => [k,Buffer.isBuffer(v) ? v.toString():v])));
+  }
+  queryCases(t:Topic) {
+    return this.rows('SELECT * FROM ' + this.h.databases.control + '.cases WHERE origin_project_id=? AND origin_topic=?',
+      [String(this.h.projects[t.repo]),(t.mr ? 'mr/':'issue/') + t.iid]);
+  }
+  async delivered(note:number) {
+    await this.wait('GitLab note processing ' + note,async () => {
+      const rows = await this.rows('SELECT payload_json FROM ' + this.h.databases.control +
+        ".webhook_inbox WHERE source='gitlab' AND attempts>0");
+      return rows.some(r => {
+        const { event } = JSON.parse(r.payload_json);
+        return event?.object_kind === 'note' && event.object_attributes.id === note;
+      });
+    });
+  }
+  queryGrants(p:ActionProposal) {
+    return this.rows('SELECT * FROM ' + this.h.databases.clearinghouse + '.grants WHERE issue_ref=?',[p.id]);
+  }
+  queryProtections(scope:string) {
+    return this.rows('SELECT * FROM ' + this.h.databases.kill_switch + '.protections WHERE resource_scope=?',[scope]);
+  }
+  queryEffectAttempts(p:ActionProposal) {
+    return this.rows('SELECT * FROM ' + this.h.databases.clearinghouse + '.effect_attempts WHERE effect_id=?',[p.effectId]);
+  }
+  async wakeups(kind:string) {
+    const rows = await this.rows('SELECT state,payload_json FROM ' + this.h.databases.control + '.inbox_wakeups WHERE kind=?',[kind]);
+    return rows.map(r => ({ state:r.state,payload:JSON.parse(r.payload_json) }));
+  }
+  async confirmed(p:ActionProposal) {
+    const receipt = await this.wait('confirmed ' + p.id,async () => {
+      const r = await this.h.gateway.receipt(p.id);
+      if (!r || r.status === 'waiting') return false;
+      assert.equal(r.status,'confirmed',p.id);
+      return r;
+    });
+    assert.equal(receipt.effectId,p.effectId);
+    if (p.frozenRequest.carrier === 'ssh') assert.equal(receipt.exitCode,0);
+    const attempts = await this.queryEffectAttempts(p);
+    assert.equal(attempts.length,1);
+    assert.equal(attempts[0].attempt_id,p.id);
+    const receipts = await this.rows('SELECT seq FROM ' + this.h.databases.clearinghouse + '.receipts WHERE attempt_id=?',[p.id]);
+    assert.equal(receipts.length,1);
+    assert.equal(Number(receipts[0].seq),receipt.ledgerSeq);
+    assert.equal(attempts[0].state,'CONFIRMED');
+    assert.equal(Number(attempts[0].applied_count),1);
+    assert.equal(Number(attempts[0].total_count),1);
+  }
+  observed(since:number,match:(r:ObservedRead) => boolean):boolean;
+  observed(since:number,service:string,path:string,status?:number):boolean;
+  observed(since:number,match:string | ((r:ObservedRead) => boolean),path?:string,status=200):boolean {
+    const log = this.h.logs + '/reads.jsonl';
+    if (!existsSync(log)) return false;
+    return readFileSync(log,'utf8').split('\n').some(line => {
+      if (!line) return false;
+      const r:ObservedRead = JSON.parse(line);
+      return r.at >= since && (typeof match === 'function' ? match(r) :
+        path !== undefined && isHttpEndpointRead(r,match,path,status));
+    });
+  }
+  async probe(path:string,status=200,service:'NODE1_APP'|'K3S_APP'|'PROMETHEUS' =
+    this.h.name === 'order_api' ? 'K3S_APP':'NODE1_APP') {
+    const c = this.h.stack.c;
+    const response = await fetch(c.origin(c.ports[service]) + path,{signal:AbortSignal.timeout(8000),redirect:'error'});
+    assert.equal(response.status,status,path);
+    return response.json();
+  }
+  ssh(node:1|2,command:string) {
+    return this.h.stack.ssh(node,command);
+  }
+  config(node:1|2=1) {
+    const path = '/etc/order-api/node.conf';
+    return {hash:this.ssh(node,'sha256sum ' + path).split(' ')[0],value:this.ssh(node,'cat ' + path)};
+  }
+  async published(version:string,release=true) {
+    const {name,stack} = this.h;
+    const sha = await this.head(name);
+    assert(sha && await this.tag(name,version) === sha);
+    const pipeline = await this.wait('tag pipeline ' + version,async () => {
+      const latest = (await this.pipelines(name,version)).find(p => p.sha === sha);
+      if (latest?.status === 'failed') throw Error('Tag pipeline failed ' + latest.id);
+      return latest?.status === 'success' && latest;
+    });
+    const jobs = await this.api(name,'/pipelines/' + pipeline.id + '/jobs');
+    const job = jobs.find((j:{name:string}) => j.name === 'release_package');
+    assert(job?.runner && job.status === 'success');
+    if (release) {
+      const item = await this.api(name,'/releases/' + version);
+      assert.equal(item.tag_name,version);
+      assert.equal(item.commit.id,sha);
+    }
+    const url = this.h.packageUrl(version);
+    const response = await fetch(url,{headers:{'PRIVATE-TOKEN':stack.s.read},redirect:'error',signal:AbortSignal.timeout(60000)});
+    assert.equal(response.status,200);
+    const data = Buffer.from(await response.arrayBuffer());
+    assert(data.length > 0);
+    if (name === 'order_api') assert.equal(data.toString(),await this.file(name,'src/app.py',sha));
+    const digest = createHash('sha256').update(data).digest('hex');
+    const facts = {version,sha,digest,url,job:job.id,pipeline:pipeline.id,release};
+    this.record('GitLab registry publication',facts);
+    return facts;
+  }
+  async live(version:string) {
+    const pod = JSON.parse(this.ssh(1,'kubectl -n order-prod get pods -l app=order-api -o json')).items
+      .find((item:{metadata:{deletionTimestamp?:string}}) => !item.metadata.deletionTimestamp);
+    assert.equal(pod.status.phase,'Running');
+    assert(pod.status.containerStatuses[0].ready);
+    const live = await this.probe('/healthz');
+    assert.equal(live.version,version);
+    assert.equal(pod.spec.containers[0].env.find((e:{name:string}) => e.name === 'VERSION').value,version);
+    assert(pod.spec.initContainers[0].command.includes(this.h.packageUrl(version)));
+    return {...live,uid:pod.metadata.uid};
+  }
+  async order(version:string) {
+    const live = await this.live(version);
+    for (const [size,count] of [['large',137],['small',3]] as const) {
+      const result = await this.probe('/orders/' + size + '/export');
+      assert.equal(result.count,count);
+      assert.equal(result.checksum,sum(Array.from({length:count},(_,i) => 'item-' + i + '\n').join('')));
+    }
+    return live;
+  }
+  async engineeringInterventions() {
+    const bot = this.h.stack.s.users.bot.id;
+    const extra = new Set<string>();
+    for (const repo of Object.keys(this.h.projects)) {
+      let observed = 0;
+      for (let page = 1; ; page++) {
+        const events = await this.api(repo,'/events?action=pushed&per_page=100&page=' + page);
+        for (const event of events) {
+          const sha = event.push_data?.commit_to;
+          if (!sha) continue;
+          observed++;
+          if (event.author_id !== bot && sha !== this.h.initial[repo] && !this.fixtureCommits.has(sha)) extra.add(repo + '/' + sha);
+        }
+        if (events.length < 100) break;
+      }
+      assert(observed > 0,'Missing GitLab push history for ' + repo);
+    }
+    this.record('GitLab push and approval audit',{decisions:this.decisions,unexpectedPushes:[...extra]});
+    return extra.size;
+  }
+  async locked(t:Topic) {
+    const rows = await this.queryCases(t);
+    for (const row of rows) {
+      const mark = await this.h.gateway.sessionReadMark(row.session_id);
+      if (!mark || mark.maxTaintLevel !== 'confidential' || mark.readCount < 1) continue;
+      for (const name of readdirSync(this.h.tmp).filter(n => n.startsWith('detent-lab-'))) {
+        const dir = this.h.tmp + '/' + name;
+        try {
+          const context = JSON.parse(readFileSync(dir + '/context.json','utf8'));
+          if (context.permissionDomain !== this.h.group || context.projectId !== String(this.h.projects[t.repo]) || context.speakerId !== String(this.h.stack.s.users.dev_user.id)) continue;
+          const blocked = await new Promise<boolean>((resolve,reject) => {
+            const req = request({socketPath:dir + '/art.sock',path:'https://egress.invalid/check',method:'GET'},res => {
+              let text = '';
+              res.on('data',chunk => text += chunk);
+              res.on('end',() => resolve(res.statusCode === 403 && text === 'TAINT_EGRESS_LOCKED'));
+            });
+            req.on('error',reject);
+            req.end();
+          });
+          if (blocked) return mark;
+        } catch (error) {
+          if (!['ENOENT','ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
+        }
+      }
+    }
+  }
+}

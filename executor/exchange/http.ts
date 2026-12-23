@@ -18,6 +18,36 @@ export interface ExchangeResult {
   exitCode?: number;
 }
 
+export async function errorResponse(response: Response, limit = 262144, text = false,
+  options?: { preserveUnsafeIntegersAsStrings?: boolean }, secrets: readonly string[] = []): Promise<ExchangeResult> {
+  const cap = Math.min(limit, 262144);
+  const pad = secrets.length ? Math.max(256, ...secrets.map(s => Buffer.byteLength(s))) : 0;
+  const chunks: Uint8Array[] = [];
+  let remaining = cap + pad;
+  let total = 0;
+  // Leaving the async iterator early cancels the rest of the response stream.
+  if (response.body) for await (const chunk of response.body) {
+    total += chunk.byteLength;
+    if (remaining > 0) chunks.push(chunk.subarray(0, remaining));
+    remaining -= chunk.byteLength;
+    if (remaining < 0) break;
+  }
+  const full = Buffer.concat(chunks);
+  let parsed: unknown;
+  let isJson = false;
+  if (total <= cap && full.byteLength > 0 && !text) {
+    try {
+      parsed = scrub(parseSafeJson(full.toString('utf8'), options), secrets);
+      isJson = true;
+    } catch { isJson = false; }
+  }
+  if (isJson) return { status: response.status, headers: response.headers, data: parsed };
+  const redacted = Buffer.from(redactSecretsOnly(full.toString('utf8'), secrets), 'utf8');
+  const truncated = total > cap || redacted.byteLength > cap;
+  const raw = redacted.subarray(0, cap).toString('utf8').replace(/\ufffd$/, '');
+  return { status: response.status, headers: response.headers, data: raw || null, ...(truncated && { truncated }) };
+}
+
 const PAGINATION_CURSOR_KEY = /^(?:(?:next|prev(?:ious)?|continuation|page|resume)[_-]?(?:page[_-]?)?(?:token|cursor)|(?:next[_-]?continuation|cursor)[_-]?token)$/i;
 const SAFE_CONTENT_TYPE = /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*(?:\s*;\s*[a-zA-Z0-9._-]+=[a-zA-Z0-9._-]+)*$/;
 
@@ -105,7 +135,7 @@ export function scrub(value: unknown, secrets: readonly string[]): unknown {
     .map(([k, v]) => [redactSecretsOnly(k, secrets), scrub(v, secrets)]));
 }
 
-const forbidden = /^(?:authorization|cookie|host|content-length|transfer-encoding|connection|keep-alive|te|trailer|upgrade|expect|forwarded|via|private-token|job-token|x-api-key|x-auth-token|x-(?:http-)?method(?:-override)?|x-original-url|x-rewrite-url|if-match|idempotency-key|x-detent-.*|proxy-.*|x-forwarded-.*|x-amz-.*)$/i;
+const forbidden = /^(?:authorization|cookie|host|content-length|transfer-encoding|connection|keep-alive|te|trailer|upgrade|expect|forwarded|via|private-token|job-token|x-api-key|x-auth-token|x-(?:http-)?method(?:-override)?|x-original-url|x-rewrite-url|if-match|idempotency-key|x-detent-.*|proxy-.*|x-forwarded-.*|x-amz-(?:security-token|date|content-sha256|credential|signature|algorithm|signedheaders|expires))$/i;
 
 export function validateHttpRequest(service: Service<'http'>, req: HttpRequest) {
   const path = checkedPath(req.path, service.denyPathPrefixes);
@@ -200,7 +230,7 @@ export function guardHeaders(headers: Headers, guards: WriteGuards) {
 }
 
 async function exchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuards,
-  timeoutMs: number, mintClass?: 'read' | 'write'): Promise<ExchangeResult> {
+  timeoutMs: number, mintClass?: 'read' | 'write', binarySecrets?: () => readonly string[]): Promise<ExchangeResult> {
   validateHttpRequest(s, req);
   const read = req.method === 'GET' || req.method === 'HEAD';
   const identity = mintClass ?? (read ? 'read' : 'write');
@@ -244,11 +274,20 @@ async function exchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuard
       checkedPath(trusted ? url.pathname.slice(prefix.length) : url.pathname, s.denyPathPrefixes);
       continue;
     }
-    if (!response.ok || req.method === 'HEAD') {
+    if (req.method === 'HEAD' || status < 200 || status === 204 || status === 205 || status === 304) {
       await response.body?.cancel();
       return { status, headers: response.headers, data: null };
     }
-    const limit = 2 << 20;
+    const limit = s.maxResponseBytes ?? (2 << 20);
+    if (!response.ok) return errorResponse(response, limit, req.responseMode === 'text', s, s.allSecrets);
+    if (req.responseMode === 'base64') {
+      const bytes = await responseBytes(response, limit);
+      const secrets = binarySecrets ? new Set([...s.allSecrets, ...binarySecrets()]) : s.allSecrets;
+      for (const secret of secrets) {
+        if (secret && bytes.includes(Buffer.from(secret, 'utf8'))) throw Error('UNSAFE_BINARY_RESPONSE');
+      }
+      return { status, headers: response.headers, data: bytes.toString('base64') };
+    }
     if (req.responseMode === 'tail') return { status, headers: response.headers, ...await readTail(response, limit, s.allSecrets) };
     const raw = (await responseBytes(response, limit)).toString('utf8');
     let data: unknown = raw || null;
@@ -270,6 +309,7 @@ export async function issueCredential(s: Service<'http'>, path: string, body: un
   return result.data;
 }
 
-export function executeHttpExchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuards = {}) {
-  return exchange(s, req, guards, 30000);
+export function executeHttpExchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuards = {},
+  binarySecrets?: () => readonly string[]) {
+  return exchange(s, req, guards, s.defaultTimeoutMs ?? 30000, undefined, binarySecrets);
 }

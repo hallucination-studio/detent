@@ -28,7 +28,27 @@ services:
 | `git` | 提供方、实例、读写令牌、保护分支和工作分支前缀 | `action` 及对应仓库、分支、提交或 MR 信息 |
 | `ssh` | 主机、公钥、账号约束和 `auth` | `command` 及获准的主机、资产和账号 |
 | `sql` | 数据库、只读身份、可读范围和结果上限 | `sql` 与可选 `params` |
-| `cli` | 宿主绝对路径 `binary`、子命令、环境和输出上限 | `args` 与获准的输入 |
+| `cli` | 绝对路径 `binary`、子命令、环境、可选容器和输出上限 | `args` 与获准的输入，可选冻结目录 `bundle` |
+
+HTTP、SSH 和 CLI 可在 Keyring 绑定 `environment`。省略时网关采用宿主绑定的环境，显式指定其他环境会收到 `ENVIRONMENT_MISMATCH`。`detent services` 与 Lab 上下文按受众公开服务地址、环境、分支范围、可读命令和允许的子命令或数据库范围。自举完成后，上下文还列出可见项目的仓库和环境名称。
+
+HTTP、SSH 和 CLI 服务的 `defaultTimeoutMs` 默认 30000，最大 600000。HTTP 的 `maxResponseBytes` 默认 2 MiB，最多 64 MiB。HTTP 和 Git 保留脱敏错误正文，最多 256 KiB，HTTP 还受服务上限约束。超出时标记 `truncated`。重定向仍按原策略校验。
+
+```sh
+detent http delivery POST /input --data-raw @request.txt --content-type text/plain
+detent http delivery POST /files --multipart name=report --multipart file=@report.bin\;type=application/octet-stream
+detent http delivery GET /report --output report.bin
+detent git source api_get --json '{"repo":42,"path":"/repository/archive.tar.gz"}' --output source.tar.gz
+detent cli tools --environment prod --env MODE=check --bundle ./input -- plan
+```
+
+`--output` 默认请求 Base64，成功保存后返回路径、字节数与 SHA-256。错误响应不会覆盖文件。宿主在编码前检查原始凭据。Lab 可以组装输入和计算摘要，无法自行持有服务身份、约束外部网络，也无法保证批准后仍使用同一份文件。网关负责这些边界。
+
+Git 的 `api_get` 可指定 `--response-mode auto|json|text|base64`。二进制响应上限为 64 MiB，其他模式为 8 MiB。除 SQL 外，`--environment` 选择治理环境。`cli` 的 `--env` 用于进程变量，其他支持环境的载体可用它作为别名。文本输入与表单值用 `@@` 表示开头的字面量 `@`。
+
+CLI 服务显式设置 `allowBundle: true` 后接收 1 至 256 个文件，解码总量至多 16 MiB。单文件上限 4 MiB，契约中编码后内容还限 4194304 个字符，二进制文件因此至多 3 MiB。禁止链接、空目录、路径穿越和 `.git`。批准卡列出前 32 项，执行使用完整冻结请求。
+
+设置 `containerImage` 后由 `dockerBin`（默认 `/usr/bin/docker`）同步启动本地已有镜像，入口为 `binary`。`containerNetwork` 可选 `none`、`bridge`（默认）或 `host`。目录只读挂到 `/workspace`，环境变量按名称传递。无容器时，文件权限为 0400 或 0500，工作目录优先使用服务的 `cwd`。宿主文件权限无法隔离同一用户。仅为能安全处理不可信目录、已有只读身份的工具开放自动读取。
 
 SSH 支持 `static-key` 和 `http-minted-ephemeral`。后者按 `issuerServiceId` 找到签发服务，向 `mintPath` 发出 POST，通过 `usernamePath` 与 `passwordPaths` 取临时身份。`maxTtlSeconds` 默认 60，最高 300。例如 JumpServer KoKo 换票在宿主内存中完成。临时口令不得进入 Lab、提案、日志或卡片。
 
@@ -38,6 +58,7 @@ SSH 支持 `static-key` 和 `http-minted-ephemeral`。后者按 `issuerServiceId
 
 - 项目可在治理文件中申请 `labImage` 和 `labResources`，后者含 `cpus`、`memoryMb`、`pidsLimit`。宿主通过 `DETENT_ALLOWED_LAB_IMAGES` 与资源上限约束申请。
 - `model-proxy.ts` 保管真实模型密钥。`artifact-proxy.ts` 为获准依赖源提供磁盘缓存与空闲超时。按会话读取标记和最高密级实施出站锁定，禁止把敏感内容送到依赖源。可通过 `DETENT_ARTIFACT_PROXY_SOCKET` 指定制品代理。
+- `DETENT_ARTIFACT_PROXY_ORIGINS` 接受精确来源、`https://*.pkg.example` 这类限定协议和端口的子域，或 `*`。仅显式登记的精确内部来源可解析到私网。重定向每跳重查，认证头只认精确来源。Seatbelt 将制品代理转接到专属回环端口。锁定后断开外部传输与隧道，只允许缓存命中或内部来源。
 - Lab 只得到会话级 `DETENT_GATEWAY_URL` 和 `DETENT_GATEWAY_TOKEN`。中继通往 `executor/gateway/` 的 Unix 套接字服务。Lab 内的客户端和 Keyring 的宿主 `cli` 载体分属两个权限边界。
 
 ## 从请求到批准卡
@@ -58,11 +79,19 @@ SSH 支持 `static-key` 和 `http-minted-ephemeral`。后者按 `issuerServiceId
 - **DENY** 返回 `reason`，目标零写入。缺少可信身份、越权或无法满足保护条件时停止。
 - **GATED** 生成 `ActionProposal`，冻结 `frozenRequest`、`requestDigest`、`policyDigest`、`effectId`、`resourceScope`、`protectionEpoch`、审批资格与期限。`executor/cards.ts` 从可信记录直接展示目标、变化、风险、未知和退路。
 
+SSH 和 CLI 的 `--read-only` 仅接受符合自动读取条件的命令。原本需要审批的命令会返回 `READ_ONLY_NOT_PERMITTED`。确需变更时，按实际意图提交审批。
+
+`detent status D-XXXXXXXX` 查询本会话可见提案的回执。尚无回执时返回 `waiting` 或当前房间内的 `canceled`，并附项目、环境与资源范围。若误触门禁，立即执行 `detent cancel D-XXXXXXXX`，确认撤回后再更正。只能撤回本轮尚未绑定、投票或结算的待送审提案。撤回只从本轮送审列表移除该编号，保留冻结记录。审批唤醒带回项目和环境，请按已确认的提案编号回读现场。
+
 `GatewayCallMeta.precheck` 可用 HTTP 或 Git 回读核对 `expectedEtag` 或指定字段的 `expectedValue`。`reconcile` 可用 `matchPointer`、`matchValue`、`statusPointer` 与终态值查证原尝试。预读不能保证随后写入时版本仍一致。使用目标原生的条件写入、幂等与可核实状态，如实保留无法确认的范围。
+
+门禁写入优先用显式幂等键去重，其次使用请求与基线摘要。两者均缺失时，效果绑定提案编号。同一提案的回执丢失只能查证。自动写入仍受止血与账本可用性约束，未指定幂等键时，发送前失败或目标明确拒绝且未生效才可重试。
 
 ## 谁能让请求生效
 
-1. **人类决定。** 可信通道把提案绑定到原讨论串与根消息。执行端独立核实决定来源、审批人强身份和受众，对照 `eligibleApprovers` 与 `minApprovers` 去重记票。`authorizeVote` 达到票数才签发 `grantId`。短码只定位提案。
+`DETENT_AUTHORITY_MODE=auto` 按提案所属通道核验，允许同时启用 GitLab、IM 与显式开启的本机 CLI。无人值守提案优先使用绑定的 GitLab 审批位置，IM 串使用已配置的 IM 签名验证。未配置对应身份时拒绝授权。固定单一来源可指定 `gitlab`、`im` 或 `cli`。
+
+1. **人类决定。** 可信通道把提案绑定到原讨论串与根消息。执行端独立核实决定来源、审批人强身份和受众，对照 `eligibleApprovers` 与 `minApprovers` 去重记票。`authorizeVote` 达到票数才签发 `grantId`。短码只定位提案。达到票数前，可信通道核验拒绝者后调用 `rejectVote`（也可通过经执行端认证的 `POST /proposals/:id/reject` 提交 `{"approver":"…"}`）。拒绝与授权共用投票锁，拒绝后人类和策略均无法授权。
 2. **显式委托。** 仅对生效 `governance.yaml` 中明确的 `autoApprove` 规则调用 `authorizeByPolicy`。例如 `gitlab_mr_merge` 约束项目、仓库、源分支、目标分支、流水线、必需作业和允许路径。独立核对实际 SHA、冲突与检查结果。`http_rule` 限定服务、方法与路径前缀，默认要求预检。自动授权仍在 `GATED` 内，结果可带 `autoApproved` 和 `receipt`。
 3. **执行一次。** `commit(id, grantId)` 只接收冻结记录引用与一次性授权。复核摘要、期限、基线、预算、围栏和止血代次。先持久化发送边界，确认后才允许发出请求。模型、Lab 脚本、复制的卡片和历史会话都不能代投票或直接消费授权。
 

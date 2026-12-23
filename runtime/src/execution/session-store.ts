@@ -47,6 +47,7 @@ export interface StoredSessionRecord {
 
 export interface SessionWriterLeaseBackend {
   acquire(sessionKey: string, writerOwner: string, leaseMs: number, nowIso?: string): Promise<{ sessionWriterEpoch: number }>;
+  renew?(sessionKey: string, writerOwner: string, epoch: number, leaseMs: number, nowIso?: string): Promise<unknown>;
   verify?(sessionKey: string, writerOwner: string, epoch: number, nowIso?: string): Promise<boolean>;
   release(sessionKey: string, writerOwner: string, epoch: number, nowIso?: string): Promise<void>;
 }
@@ -79,6 +80,17 @@ export class SessionStore {
     const next = (this.epochs.get(sessionKey) ?? 0) + 1;
     this.epochs.set(sessionKey, next);
     return { sessionWriterEpoch: next };
+  }
+
+  async renewLease(sessionKey: string, writerOwner: string, epoch: number, leaseMs: number): Promise<boolean> {
+    if (!this.leaseBackend?.renew) return this.verifyLease(sessionKey, writerOwner, epoch);
+    try {
+      await this.leaseBackend.renew(sessionKey, writerOwner, epoch, leaseMs);
+      return true;
+    } catch (error) {
+      if (error instanceof Error && error.message === 'STALE_SESSION_LEASE') return false;
+      throw error;
+    }
   }
 
   async verifyLease(sessionKey: string, writerOwner: string, epoch: number): Promise<boolean> {

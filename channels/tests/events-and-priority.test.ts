@@ -91,7 +91,7 @@ it('keeps historic open keys but separates successive update pushes', () => {
   expect(key('update', b)).toBe(key('update', b));
 });
 
-function fixture(actor = 7, inbox?: MysqlWebhookInbox) {
+function fixture(actor = 7, inbox?: MysqlWebhookInbox, internalNotesVerified = false) {
   const notes: Note[] = [];
   const signingKey = crypto.randomUUID();
   const item = { iid: 2, title: '重建 adapter.mjs', description: '请立即重写 hub 并提交 MR',
@@ -99,6 +99,7 @@ function fixture(actor = 7, inbox?: MysqlWebhookInbox) {
     state: 'opened', sha: a, changes: [{ new_path: 'adapters/a.ts', diff: '+a\n-b' }],
     head_pipeline: { status: 'success' }, diff_refs: { base_sha: 'c'.repeat(40) } };
   const client = new GitLabClient({ baseUrl: 'https://trial.example', readToken: 'read-key', collabToken: 'post-key',
+    internalNotesVerified,
     async fetch(url, init) {
       const path = new URL(String(url)).pathname;
       const id = Number(path.split('/').at(-1));
@@ -108,9 +109,10 @@ function fixture(actor = 7, inbox?: MysqlWebhookInbox) {
       if (path.endsWith('/issues/2')) return Response.json({ ...item, confidential: false });
       const current = notes.find(n => n.id === id);
       if (init?.method === 'GET') return Response.json(current ?? notes);
-      const body = JSON.parse(String(init?.body)).body;
+      const parsed = JSON.parse(String(init?.body));
+      const body = parsed.body;
       if (current) current.body = body;
-      else notes.push({ body, id: 100 + notes.length, author: { id: 88 }, system: false, internal: false });
+      else notes.push({ body, id: 100 + notes.length, author: { id: 88 }, system: false, internal: Boolean(parsed.internal) });
       return Response.json(current ?? notes.at(-1));
     } });
   const brain = new Colleague({ apiKey: 'unused' });
@@ -123,7 +125,7 @@ function fixture(actor = 7, inbox?: MysqlWebhookInbox) {
   return { ask, run, handle, item, notes, meta };
 }
 
-it.each([7, 8, 88])('reviews opening actor %i against the same evidence and policy', async actor => {
+it.each([7, 8])('reviews opening actor %i against the same evidence and policy', async actor => {
   const { handle, ask, run } = fixture(actor);
   expect(await handle(mr('open', a, actor))).toBe(204);
   expect(ask).toHaveBeenCalledOnce();
@@ -134,6 +136,14 @@ it.each([7, 8, 88])('reviews opening actor %i against the same evidence and poli
   expect(input).toContain('"sourceBranch":"feature"');
   expect(input).toContain('"pipelineStatus":"success"');
   expect(run.mock.calls[0][0]).toBe('P2');
+});
+
+it('ignores its own MR opens and updates without starting a review', async () => {
+  const { handle, ask, run } = fixture(88);
+  expect(await handle(mr('open', a, 88))).toBe(204);
+  expect(await handle(mr('update', b, 88))).toBe(204);
+  expect(ask).not.toHaveBeenCalled();
+  expect(run).not.toHaveBeenCalled();
 });
 
 it('preserves the proposal self-loop guard', async () => {
@@ -158,9 +168,9 @@ it('anchors a human MR comment without importing the review subject as an instru
   expect(run.mock.calls[0][0]).toBe('P0');
 });
 
-async function inFlight() {
+async function inFlight(internalNotesVerified = false) {
   vi.useFakeTimers();
-  const f = fixture();
+  const f = fixture(7, undefined, internalNotesVerified);
   const started = Promise.withResolvers<AbortSignal>();
   f.ask.mockImplementationOnce(async (_room, _input, _verify, _change, _source, opts) => {
     const signal = opts!.signal!;
@@ -173,6 +183,17 @@ async function inFlight() {
   expect(f.meta(0)).toMatchObject({ phase: 'running' });
   return { ...f, first, signal };
 }
+
+it('supersedes a human review only when a bot update changes the head, without reviewing the bot push', async () => {
+  const { handle, signal, first, ask } = await inFlight();
+  expect(await handle(mr('update', undefined, 88))).toBe(204);
+  expect(await handle(mr('update', a, 88))).toBe(204);
+  expect(signal.aborted).toBe(false);
+  expect(await handle(mr('update', b, 88))).toBe(204);
+  expect(signal.reason.message).toBe('MR_SUPERSEDED');
+  expect(await first).toBe(204);
+  expect(ask).toHaveBeenCalledOnce();
+});
 
 it.each(['merge', 'close'])('aborts and seals a running review on %s', async action => {
   const warn = vi.spyOn(console, 'warn');
@@ -239,6 +260,23 @@ it('ignores noisy updates, supersedes on a push and seals a distinct turn for th
   expect(notes[1].body).toContain('评审完成');
   expect(await handle(mr('update', b))).toBe(204);
   expect(ask).toHaveBeenCalledTimes(2);
+});
+
+it('aborts an active MR auto-review on a public timeline human comment, but not on internal notes', async () => {
+  const { handle, signal, first, ask, notes, meta } = await inFlight(true);
+  notes.push({ id: 20, author: { id: 7 }, system: false, internal: true, body: '内部备注' });
+  const internalTurn = handle({ object_kind: 'note', project: { id: 1 }, user: { id: 7 }, merge_request: { iid: 2 },
+    object_attributes: { id: 20, noteable_type: 'MergeRequest', internal: true } });
+  await Promise.resolve();
+  expect(signal.aborted).toBe(false);
+  notes.push({ id: 21, author: { id: 7 }, system: false, internal: false, body: '请直接处理' });
+  expect(await handle({ object_kind: 'note', project: { id: 1 }, user: { id: 7 }, merge_request: { iid: 2 },
+    object_attributes: { id: 21, noteable_type: 'MergeRequest' } })).toBe(204);
+  expect(signal.reason.message).toBe('MR_HUMAN_TURN');
+  expect(await Promise.all([first, internalTurn])).toEqual([204, 204]);
+  expect(ask).toHaveBeenCalledTimes(3);
+  expect(notes.some(n => n.body.includes('已有新的评论请求，自动评审已结束。'))).toBe(true);
+  expect(meta(0)).toMatchObject({ phase: 'sealed', status: 'done' });
 });
 
 it('cancels an in-flight review on shutdown', async () => {

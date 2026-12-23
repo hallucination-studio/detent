@@ -1,5 +1,8 @@
 import { spawn } from 'node:child_process';
-import { isAbsolute } from 'node:path';
+import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join } from 'node:path';
+import { isValidRepoPath } from '../connectors/git.ts';
 import { redactSecretsOnly } from '../connectors/types.ts';
 import type { GatewayActionRequest } from '../contracts.ts';
 import type { Service } from '../keyring/index.ts';
@@ -25,7 +28,7 @@ export type CliRunner = (args: {
 }>;
 
 const DEFAULT_PATH = '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin';
-const MAX_TIMEOUT_MS = 300_000;
+const MAX_TIMEOUT_MS = 600_000;
 const MAX_OUTPUT_BYTES = 2 * 1024 * 1024;
 const FORBIDDEN_HOST_ENV_KEYS = new Set([
   'NODE_OPTIONS', 'NODE_PATH', 'BASH_ENV', 'ENV', 'IFS', 'SSH_ASKPASS', 'SSH_ASKPASS_REQUIRE',
@@ -47,16 +50,55 @@ export function validateCliRequest(s: Service<'cli'>, req: CliRequest) {
       req.stdin?.includes('\0') || req.cwd !== undefined && req.cwd !== s.cwd) throw Error('INVALID_CLI_REQUEST');
   const command = req.args.find(arg => !arg.startsWith('-'));
   if (s.allowedSubcommands && (!command || !s.allowedSubcommands.includes(command))) throw Error('SUBCOMMAND_DENIED');
+  if (s.containerImage && Object.hasOwn(s.envSecrets, 'PATH')) throw Error('ENV_DENIED');
   for (const [k, v] of Object.entries(req.env ?? {})) {
     if (isForbiddenEnvKey(k, false) || /[\0\r\n]/.test(v) || Object.hasOwn(s.envSecrets, k) ||
+        s.containerImage && /^(?:DOCKER_|HTTP_PROXY$|HTTPS_PROXY$|ALL_PROXY$|NO_PROXY$)/.test(k) ||
         Object.hasOwn(s.staticEnv ?? {}, k)) throw Error('ENV_DENIED');
+  }
+  if (req.bundle !== undefined) {
+    if (!s.allowBundle) throw Error('BUNDLE_DENIED');
+    if (!req.bundle.length || req.bundle.length > 256) throw Error('INVALID_BUNDLE');
+    const paths = new Set(req.bundle.map(entry => entry.path));
+    if (paths.size !== req.bundle.length) throw Error('INVALID_BUNDLE');
+    let total = 0;
+    for (const entry of req.bundle) {
+      if (!isValidRepoPath(entry.path)) throw Error('INVALID_BUNDLE');
+      for (let i = entry.path.indexOf('/'); i !== -1; i = entry.path.indexOf('/', i + 1)) {
+        if (paths.has(entry.path.slice(0, i))) throw Error('INVALID_BUNDLE');
+      }
+      const bytes = Buffer.from(entry.content, entry.encoding);
+      total += bytes.length;
+      if (bytes.length > 4 * 1024 * 1024 || total > 16 * 1024 * 1024 ||
+          entry.encoding === 'base64' && bytes.toString('base64') !== entry.content)
+        throw Error('INVALID_BUNDLE');
+    }
   }
   return command;
 }
 
+function materialize(workDir: string, bundle: CliRequest['bundle']) {
+  mkdirSync(workDir, { mode: 0o700 });
+  for (const entry of bundle ?? []) {
+    let dir = workDir;
+    const parts = entry.path.split('/');
+    for (const segment of parts.slice(0, -1)) {
+      dir = join(dir, segment);
+      const stat = lstatSync(dir, { throwIfNoEntry: false });
+      if (!stat) mkdirSync(dir, { mode: 0o700 });
+      else if (stat.isSymbolicLink() || !stat.isDirectory()) throw Error('INVALID_BUNDLE');
+    }
+    writeFileSync(join(workDir, entry.path), Buffer.from(entry.content, entry.encoding), {
+      flag: 'wx', mode: entry.mode === '100755' ? 0o500 : 0o400,
+    });
+  }
+}
+
 const runCli: CliRunner = ({ binary, args, env, cwd, stdin, timeoutMs, maxOutputBytes, tailPadding = 0 }) =>
   new Promise((resolve, reject) => {
-    const child = spawn(binary, [...args], { shell: false, detached: true, cwd, env, stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(binary, [...args], {
+      shell: false, detached: true, cwd, env: { PATH: DEFAULT_PATH, ...env }, stdio: ['pipe', 'pipe', 'pipe'],
+    });
     function collect(stream: NodeJS.ReadableStream) {
       let size = 0;
       const parts: Buffer[] = [];
@@ -88,13 +130,30 @@ const runCli: CliRunner = ({ binary, args, env, cwd, stdin, timeoutMs, maxOutput
 
 export async function executeCli(s: Service<'cli'>, req: CliRequest, beforeSend?: () => Promise<void>) {
   validateCliRequest(s, req);
-  const env = { PATH: DEFAULT_PATH, ...s.staticEnv, ...s.envSecrets, ...req.env };
+  const env = { ...(!s.containerImage && { PATH: DEFAULT_PATH }), ...s.staticEnv, ...s.envSecrets, ...req.env };
   if (Object.entries(env).some(([k, v]) => isForbiddenEnvKey(k, true) || v.includes('\0'))) throw Error('ENV_DENIED');
   const timeoutMs = Math.min(MAX_TIMEOUT_MS, s.defaultTimeoutMs);
   const maxOutputBytes = Math.min(MAX_OUTPUT_BYTES, s.maxOutputBytes);
-  await beforeSend?.();
-  const result = await (s.cliRunner ?? runCli)({ binary: s.binary, cwd: s.cwd, env, args: req.args, stdin: req.stdin,
-    timeoutMs, maxOutputBytes, tailPadding: Math.max(65536, ...s.allSecrets.map(v => Buffer.byteLength(v))) });
+  const tempRoot = req.bundle ? mkdtempSync(join(tmpdir(), 'detent-cli-')) : undefined;
+  let result: Awaited<ReturnType<CliRunner>>;
+  try {
+    const workDir = tempRoot && join(tempRoot, 'work');
+    if (workDir) materialize(workDir, req.bundle);
+    const containerWorkdir = s.cwd ?? (workDir ? '/workspace' : undefined);
+    const invocation = s.containerImage ? {
+      binary: s.dockerBin ?? '/usr/bin/docker', cwd: undefined,
+      args: ['run', '--rm', '-i', '--pull=never', '--cap-drop=ALL', '--security-opt=no-new-privileges:true',
+        '--network=' + (s.containerNetwork ?? 'bridge'),
+        ...(workDir ? ['--mount', 'type=bind,src=' + realpathSync(workDir) + ',dst=/workspace,bind-recursive=disabled,readonly'] : []),
+        ...(containerWorkdir ? ['--workdir', containerWorkdir] : []),
+        ...Object.keys(env).flatMap(k => ['--env', k]), '--entrypoint', s.binary, s.containerImage, ...req.args],
+    } : { binary: s.binary, cwd: s.cwd ?? workDir, args: req.args };
+    await beforeSend?.();
+    result = await (s.cliRunner ?? runCli)({ ...invocation, env, stdin: req.stdin,
+      timeoutMs, maxOutputBytes, tailPadding: Math.max(65536, ...s.allSecrets.map(v => Buffer.byteLength(v))) });
+  } finally {
+    if (tempRoot) rmSync(tempRoot, { recursive: true, force: true });
+  }
   if (result.timedOut || result.signal || !Number.isInteger(result.exitCode)) throw Error('CLI_UNCERTAIN');
   let left = maxOutputBytes;
   function bounded(text: string) {

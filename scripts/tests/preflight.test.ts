@@ -275,3 +275,20 @@ it('reports invalid owners, profile, MySQL role configuration and optional Lab s
   expect(production.checks.filter(c => c.status === 'fail').map(c => c.name))
     .toEqual(['mysql.control', 'mysql.clearinghouse', 'mysql.kill_switch']);
 });
+
+it('checks legacy and remote executor settings only when configured', async () => {
+  const key = 'k'.repeat(32);
+  const remote = { DETENT_EXECUTOR_URL: 'http://localhost', DETENT_EXECUTOR_TOKEN: key, BOT_TURN_KEY: key };
+  const check = (extra: NodeJS.ProcessEnv) => runPreflight({}, { env: { ...startup, ...extra } });
+  expect((await check({ ...remote, DETENT_LEDGER_KEY: '密'.repeat(11), DETENT_SIGNING_KEY: key, DETENT_CHANGE_KEY: '' })).ok).toBe(true);
+  for (const name of ['DETENT_CARD_KEY', 'DETENT_CHANGE_KEY', 'DETENT_CONNECTIONS', 'DETENT_CONNECTIONS_FILE', 'DETENT_TARGETS'])
+    expect((await check({ [name]: key })).checks).toContainEqual(expect.objectContaining({
+      name: 'legacy_env', status: 'fail', code: 'LEGACY_ENV_KEY',
+    }));
+  for (const extra of [{ BOT_TURN_KEY: 'short' }, { DETENT_EXECUTOR_TOKEN: ' ' }])
+    expect((await check({ ...remote, ...extra })).checks).toContainEqual(expect.objectContaining({
+      name: 'remote_executor', status: 'fail', code: 'INVALID_EXECUTOR_CONFIG',
+    }));
+  for (const name of ['DETENT_LEDGER_KEY', 'DETENT_SIGNING_KEY'])
+    expect((await check({ [name]: 'short' })).checks).toContainEqual(expect.objectContaining({ name, code: 'INVALID_EXECUTOR_KEY' }));
+});

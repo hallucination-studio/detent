@@ -1,0 +1,11 @@
+validate:
+  script:
+    - helm lint . -f values-prod.yaml
+    - helm template order . -f values-prod.yaml
+    - |
+      if [ "$CI_COMMIT_BRANCH" = main ]; then
+        umask 022
+        dest="/srv/ci/$CI_PROJECT_ID/$CI_COMMIT_SHA"
+        mkdir -p "$dest"
+        git archive HEAD | tar -x -C "$dest"
+      fi

@@ -54,3 +54,20 @@ Linux 使用 Rootless Docker 和[实验室镜像](docker/dsh-lab.Dockerfile)，�
 `npm run check` 运行类型检查、死代码检查、架构守卫、构建和单测。`npm run test:integration` 需要专用 MySQL 8，只使用本轮 `detent_test_*` 临时库。真实交付通过[冻结内核盲测](docs/ROADMAP.md)验收，逐项记录平台改动、人工工程介入和目标侧结果。
 
 [设计准则](design.md) · [核心架构](docs/CORE.md) · [同事](docs/COLLEAGUE.md) · [执行端](docs/EXECUTOR.md) · [交互规范](docs/DESIGN_SYSTEM.md) · [开发与审查](AGENTS.md)
+
+### 真实端到端验收
+
+Plan B 盲测从空 `hub` 启动原版 DSH。平台不预埋项目构建和发布流程。DSH 从业务仓学习如何使用原生 GitLab Tag、Release、Generic Package Registry 和 Release CI。第一轮交付 Python 服务到 K3s，第二轮在冻结内核上交付 Go 服务到 SSH 主机并验证回滚、再发布。
+
+本机运行止血、执行端和 GitLab 通道，使用真实模型与物理隔离 Lab。专用 Linux Docker 主机运行 GitLab CE、GitLab Runner、MySQL 8、K3s、JumpServer v4（Core、Celery、KoKo、PostgreSQL、Redis）、Prometheus 和 target-node-01/02。第一台节点提供 Helm 和 Ansible，第二台用于对照。GitLab 与 Runner 的 Webhook 通过远端 socat 和单条 `ssh -R` 隧道返回本机，其余端口直连。
+
+准备好 Python 3、Git、已核实主机密钥的免交互 SSH、Docker Compose 和受限测试网络。测试栈使用 HTTP、固定测试账号、特权 K3s 与 Shell Runner。请勿对公网开放或使用生产凭据。
+
+```sh
+cp e2e/.env.e2e.example e2e/.env.e2e
+# 设置 E2E_REMOTE_HOST、E2E_SSH_TARGET 和 DEEPSEEK_API_KEY
+npm run check
+npm run e2e:up && npm run e2e:run
+```
+
+[配置样例](e2e/.env.e2e.example)列出所有端口。已有的 shell 变量优先于文件，模型设置可沿用根目录的 .env。只跑一项可用 `npm run e2e:run -- --case=order_api` 或 `npm run e2e:run -- --case=quota_ledger`。本机 Docker 可设置 `E2E_MODE=local`，并将 `E2E_REMOTE_HOST` 设为容器和 Pod 能直连的宿主 IP。查看[取证与清理说明](docs/ROADMAP.md#端到端验收命令)后再运行 `npm run e2e:down`。

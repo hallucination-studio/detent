@@ -1,16 +1,16 @@
 import { expect, it, vi } from 'vitest';
-import type { ActionProposal, ApprovalThread, ExecutionReceipt, GatewayService } from '../../executor/contracts.ts';
+import type { ActionProposal, ApprovalThread, ExecutionReceipt, GatewayService, ReviewSummary } from '../../executor/contracts.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
-import { assemble, verifyReply, type GitLabClient, type Note, type OutboundPart } from '../../gitlab/src/index.ts';
-import { settleProposalAndContinue } from '../engine.ts';
+import { assemble, parseDecisionBatch, verifyReply, type GitLabClient, type Note, type OutboundPart } from '../../gitlab/src/index.ts';
+import { settleProposalAndContinue, settleRejectionAndContinue, settleBatchAndContinue, type SettlementItem } from '../engine.ts';
 import { deliveries, gitlabApprovalVerifier, gitlabAuthority } from '../gitlab/delivery.ts';
 import { owner, proposal, receipt, scratch } from './fixtures.ts';
 
 vi.mock('../../executor/cards.ts', async () => {
   const { outbound } = await import('../../gitlab/src/index.ts');
   return {
-    renderApprovalCard: (p: ActionProposal, registered: boolean) =>
-      [outbound.prose(registered ? '同意 ' + p.id : 'unregistered')],
+    renderApprovalCard: (p: ActionProposal, registered: boolean, _key: string, _progress: unknown, review?: ReviewSummary) =>
+      [outbound.prose((registered ? '同意 ' + p.id : 'unregistered') + (review ? ' ' + review.summary : ''))],
     renderReceiptCard: (_p: ActionProposal, r: ExecutionReceipt) => [outbound.prose(r.summary)],
   };
 });
@@ -36,14 +36,18 @@ function setup() {
   let saved: ExecutionReceipt | undefined;
   const bind = vi.fn((_id, _owner, id, root) => { thread = { id, root, boundAt: Date.now() }; });
   const commit = vi.fn(() => { saved = r; return r; });
-  const authorizeVote = vi.fn(() => ({ ready: true, grantId: 'single-use', approvedCount: 1, requiredCount: 1 }));
+  const rejectVote = vi.fn();
+  const authorizeVote = vi.fn<GatewayService['authorizeVote']>(() => ({ ready: true, grantId: 'single-use', approvedCount: 1, requiredCount: 1 }));
   const reconcile = vi.fn(() => r);
   const gateway = { proposal: () => p, thread: () => thread, bound: () => !!thread, voted: () => !!saved,
-    bind, receipt: () => saved, authorizeVote, commit, reconcile } as unknown as GatewayService;
+    bind, receipt: () => saved, rejectVote, authorizeVote, commit, reconcile } as unknown as GatewayService;
   const enqueueWakeup = vi.fn();
   const relay = { ensureCase: async () => ({ caseId: 'case' }), enqueueWakeup } as unknown as RelayStore;
   const settings = { client, botId: 99, projectId: 1, permissionDomain: 'ops', signingKey: crypto.randomUUID(),
     receiptDir: scratch(), cardKey: crypto.randomUUID(),
+    onCardRejected: (c: ActionProposal, rejectedBy: string, reason?: string) =>
+      settleRejectionAndContinue(c, { rejectedBy, reason, rejectedAt: new Date().toISOString() }, { relay }),
+    onBatchSettled: (items: readonly SettlementItem[]) => settleBatchAndContinue(items, { relay }),
     onCardSettled: (c: ActionProposal, receipt: ExecutionReceipt) => settleProposalAndContinue(c, receipt, { relay }) };
   const delivery = deliveries(settings, gateway);
   const check = async () => {
@@ -58,7 +62,7 @@ function setup() {
     notes.push(n);
     return n;
   }
-  return { p, r, root, note, preview, room, check, createDiscussion, updateNote, resolveWriteAudience, gateway,
+  return { p, r, root, notes, note, preview, room, check, createDiscussion, updateNote, resolveWriteAudience, gateway,
     bind, commit, authorizeVote, reconcile, settings, delivery, enqueueWakeup };
 }
 
@@ -84,6 +88,22 @@ it('publishes a signed preview, binds its real discussion and commits once befor
   await f.delivery.reply(f.p.id, 'inspect', f.room, f.note('查证 ' + f.p.id).id, f.check);
   expect(f.reconcile).not.toHaveBeenCalled();
   expect(f.commit).toHaveBeenCalledExactlyOnceWith(f.p.id, 'single-use');
+});
+
+it('retains the first independent summary through partial approval and preview retries', async () => {
+  const f = setup();
+  const review: ReviewSummary = { verdict: 'revise', allowAutoApprove: false, escalated: true,
+    batchDigest: 'd'.repeat(64), round: 2, summary: 'Review evidence', findings: [] };
+  const preview = (r: ReviewSummary) => f.delivery.preview(f.p.id, owner, f.check, true, undefined, undefined, r);
+  await preview(review);
+  expect(f.root.body).toContain(review.summary);
+  await preview({ ...review, summary: 'replacement' });
+  f.authorizeVote.mockReturnValueOnce({ ready: false, approvedCount: 1, requiredCount: 2 });
+  await f.delivery.reply(f.p.id, 'approve', f.room, f.note('同意 ' + f.p.id).id, f.check);
+  expect(f.root.body).toContain(review.summary);
+  expect(f.root.body).not.toContain('replacement');
+  expect(f.enqueueWakeup).not.toHaveBeenCalled();
+  expect(f.commit).not.toHaveBeenCalled();
 });
 
 it('persists settlement even when GitLab cannot update the receipt card', async () => {
@@ -117,14 +137,105 @@ it('fails closed for uncertain audience, wrong discussion, edited, multiline or 
   expect(f.commit).not.toHaveBeenCalled();
 });
 
-it('remembers a verified refusal and prevents a later vote', async () => {
+it.each([false, true])('remembers a verified refusal and prevents a later vote (partial approval %s)', async partial => {
   const f = setup();
   await f.preview();
+  if (partial) {
+    f.authorizeVote.mockReturnValueOnce({ ready: false, approvedCount: 1, requiredCount: 2 });
+    await f.delivery.reply(f.p.id, 'approve', f.room, f.note('同意 ' + f.p.id).id, f.check);
+  }
   await f.delivery.reply(f.p.id, 'reject', f.room, f.note('拒绝 ' + f.p.id).id, f.check);
+  expect(f.gateway.rejectVote).toHaveBeenCalledExactlyOnceWith(f.p.id, 'gitlab:12');
+  expect(verifyReply(f.root.body, f.settings.signingKey)).toMatchObject({ phase: 'sealed', status: 'blocked' });
+  expect(f.root.body).not.toContain('同意');
   await expect(f.delivery.reply(f.p.id, 'approve', f.room, f.note('同意 ' + f.p.id).id, f.check))
     .rejects.toThrow('ALREADY_REJECTED');
   expect(f.commit).not.toHaveBeenCalled();
-  expect(f.enqueueWakeup).not.toHaveBeenCalled();
+  expect(f.enqueueWakeup).toHaveBeenCalledOnce();
+  expect(f.enqueueWakeup.mock.calls[0][0]).toMatchObject({ kind: 'APPROVAL_SETTLED',
+    payload: { rejection: { proposalId: f.p.id, rejectedBy: 'gitlab:12' } } });
+});
+
+it('only accepts intact decision lines, with ordered unique codes and a reason only for rejection', () => {
+  const a = 'D-12345678', b = 'D-ABCDEF12';
+  expect(parseDecisionBatch('同意 ' + [a, b, a].join(' '))).toEqual({ kind: 'approve', proposalIds: [a, b] });
+  expect(parseDecisionBatch('拒绝 ' + a + ' ' + b + '： 未验证 ')).toEqual({
+    kind: 'reject', proposalIds: [a, b], reason: '未验证' });
+  expect(parseDecisionBatch('查证 ' + a)).toEqual({ kind: 'inspect', proposalIds: [a] });
+  for (const body of [' 同意 ' + a, '同意 ' + a + ' ', '同意 ' + a + '\n', '同意 ' + a + ': hey',
+    '查证 ' + a + '：原因', '拒绝 ' + a + ': x\ny', '同意 ' + a + '  ' + b, '同意 ' + b.toLowerCase(),
+    '> 同意 ' + a, '同意 ' + Array.from({ length: 17 }, (_, i) => 'D-' + String(i).padStart(8, '0')).join(' ')])
+    expect(parseDecisionBatch(body), body).toBeUndefined();
+});
+
+it.each(['approve', 'reject'] as const)('binds each signed card, verifies every %s slice and resumes once', async action => {
+  const f = setup(), p = f.p, q = proposal({ id: 'D-1111FFFF', effectId: 'e'.repeat(64), requestDigest: 'f'.repeat(64) });
+  const ids = [p.id, q.id];
+  const threads = new Map<string, ApprovalThread>();
+  const saved = new Map<string, ExecutionReceipt>();
+  const gateway: GatewayService = { ...f.gateway, proposal: id => id === p.id ? p : q,
+    thread: id => threads.get(id), bound: id => threads.has(id), receipt: id => saved.get(id), voted: id => saved.has(id),
+    bind(id, _owner, thread, root) { threads.set(id, { id: thread, root, boundAt: Date.now() }); },
+    commit(id) { const r = receipt(id === p.id ? p : q); saved.set(id, r); return r; } };
+  const client = f.settings.client;
+  client.updateNote = vi.fn(async (_project, _topic, root, body) => {
+    const n = f.notes.find(n => n.id === root)!;
+    n.body = assemble(body);
+    return n;
+  });
+  let lost = true;
+  client.replyDiscussion = vi.fn(async (_project, _topic, thread, body) => {
+    expect(thread).toBe('abc');
+    const n = f.note(assemble(body));
+    n.author = { id: 99 };
+    if (lost) { lost = false; throw Error('network'); }
+    return n;
+  });
+  const delivery = deliveries(f.settings, gateway);
+  const preview = () => delivery.previewBatch(ids.map(proposalId => ({ proposalId })), owner, f.check);
+  expect(await preview()).toEqual(['waiting_approval', 'waiting_approval']);
+  await preview();
+  expect(f.createDiscussion).toHaveBeenCalledOnce();
+  expect(f.notes).toHaveLength(3);
+  expect(f.notes[2].body).toContain('同意 ' + ids.join(' '));
+  expect(verifyReply(f.notes[2].body, f.settings.signingKey)).toMatchObject({ phase: 'sealed' });
+  for (const [i, id] of ids.entries()) {
+    expect(threads.get(id)).toMatchObject({ id: 'abc', root: i + 1 });
+    expect(verifyReply(f.notes[i].body, f.settings.signingKey)).toMatchObject({ status: 'waiting_approval' });
+  }
+  const authority = gitlabAuthority(f.settings);
+  const single = f.note('同意 ' + p.id);
+  await expect(authority(p, threads.get(p.id)!, JSON.stringify({ id: single.id, speaker: 12, proposalId: p.id })))
+    .rejects.toThrow('UNVERIFIED_DECISION');
+  const both = f.note('同意 ' + ids.join(' '));
+  for (const proposalId of [undefined, q.id]) {
+    await expect(authority(p, threads.get(p.id)!, JSON.stringify({ id: both.id, speaker: 12, proposalId })))
+      .rejects.toThrow('UNVERIFIED_DECISION');
+  }
+  const n = action === 'approve' ? both : f.note('拒绝 ' + ids.join(' ') + '：缺少证据');
+  const decide = () => delivery.batchReply(ids, action, f.room, n.id, f.check, action === 'reject' ? '缺少证据' : undefined);
+  const original = threads.get(q.id)!;
+  threads.set(q.id, { ...original, id: 'different' });
+  await expect(decide()).rejects.toThrow('WRONG_THREAD');
+  threads.set(q.id, { ...original, root: 1 });
+  await expect(decide()).rejects.toThrow('UNVERIFIED_DECISION');
+  expect(f.authorizeVote).not.toHaveBeenCalled();
+  expect(gateway.rejectVote).not.toHaveBeenCalled();
+  threads.set(q.id, original);
+  await decide();
+  await decide();
+  expect(f.enqueueWakeup).toHaveBeenCalledOnce();
+  const wake = f.enqueueWakeup.mock.calls[0][0];
+  expect(wake.kind).toBe('APPROVAL_SETTLED');
+  expect(wake.payload.data.batch).toMatchObject(ids.map(proposalId => action === 'approve'
+    ? { proposalId, receipt: { proposalId } } : { proposalId, rejection: { rejectedBy: 'gitlab:12', reason: '缺少证据' } }));
+  if (action === 'approve') expect(f.authorizeVote.mock.calls).toEqual(ids.map(proposalId =>
+    [proposalId, JSON.stringify({ id: n.id, speaker: 12, proposalId })]));
+  else {
+    expect(gateway.rejectVote).toHaveBeenCalledTimes(2);
+    for (const id of ids) expect(gateway.rejectVote).toHaveBeenCalledWith(id, 'gitlab:12', '缺少证据');
+    expect(saved.size).toBe(0);
+  }
 });
 
 it('recovers a signed discussion after a lost POST response without posting twice', async () => {

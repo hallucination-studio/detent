@@ -89,6 +89,8 @@ export async function createModelProxy(options: {
         messages: d.messages.map(m => ({
           role: m.role,
           ...(m.content !== undefined ? { content: m.content } : {}),
+          ...(m.role === 'assistant' && (typeof m.reasoning_content === 'string' || m.reasoning_content === null)
+            ? { reasoning_content: m.reasoning_content } : {}),
           ...('name' in m && typeof m.name === 'string' ? { name: m.name } : {}),
           ...('tool_call_id' in m && typeof m.tool_call_id === 'string' ? { tool_call_id: m.tool_call_id } : {}),
           ...('tool_calls' in m && Array.isArray(m.tool_calls) ? { tool_calls: m.tool_calls } : {}),
@@ -178,19 +180,21 @@ export async function createModelProxy(options: {
       grant.charged = Math.max(0, grant.charged - requestedTokens);
     };
     let response: Response;
+    const timeout = Error('MODEL_HEADER_TIMEOUT');
+    const headerTimer = setTimeout(() => abort.abort(timeout), upstreamTimeoutMs).unref();
     try {
       response = await fetch(upstream, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.any([abort.signal, AbortSignal.timeout(upstreamTimeoutMs)]),
+        method: 'POST', redirect: 'error', signal: abort.signal,
         headers,
         body: [raw, ...options.secrets ?? []].reduce((payload, secret) =>
           secret ? payload.replaceAll(secret, '[redacted]') : payload, JSON.stringify(upstreamBody)),
       });
-    } catch (err) {
-      const timedOut = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
-      if (timedOut && !abort.signal.aborted) refundReservation();
-      if (!res.headersSent && !res.destroyed) res.writeHead(timedOut && !abort.signal.aborted ? 504 : 502).end();
+    } catch {
+      const timedOut = abort.signal.reason === timeout;
+      if (timedOut) refundReservation();
+      if (!res.headersSent && !res.destroyed) res.writeHead(timedOut ? 504 : 502).end();
       return;
-    }
+    } finally { clearTimeout(headerTimer); }
     const isStream = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/event-stream';
     if (!response.ok || !response.body || !isStream) {
       if ((!isStream && response.status === 200) || (response.status >= 400 && response.status <= 599)) refundReservation();
@@ -204,40 +208,44 @@ export async function createModelProxy(options: {
       if (secrets.some(secret => value.includes(secret))) throw Error('MODEL_ERROR');
     };
     let pending = '', used = -1, inputUsed = 0, stopped = false;
-    for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
-      pending += chunk;
-      if (pending.length > 4_194_304) throw Error('FRAME_LIMIT');
-      let end;
-      while ((end = /\r?\n\r?\n/.exec(pending))) {
-        const frame = pending.slice(0, end.index + end[0].length);
-        pending = pending.slice(frame.length);
-        scan(frame);
-        const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n');
-        if (data && data.trim() === '[DONE]') stopped = true;
-        else if (data) {
-          const event = JSON.parse(data, (key, value) => {
-            scan(key);
-            if (typeof value === 'string') scan(value);
-            return value;
-          });
-          scan(JSON.stringify(event));
-          if (event.type === 'error' || event.error) throw Error('MODEL_ERROR');
-          const input = compat ? event.usage?.prompt_tokens : event.type === 'message_start'
-            ? event.message?.usage?.input_tokens ?? event.usage?.input_tokens : undefined;
-          // Usage events are cumulative for a single stream. Charge only the new portion.
-          if (Number.isSafeInteger(input) && input > inputUsed) {
-            grant.inputCharged += input - inputUsed;
-            inputUsed = input;
+    const idle = setTimeout(() => abort.abort(), upstreamTimeoutMs).unref();
+    try {
+      for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+        idle.refresh();
+        pending += chunk;
+        if (pending.length > 4_194_304) throw Error('FRAME_LIMIT');
+        let end;
+        while ((end = /\r?\n\r?\n/.exec(pending))) {
+          const frame = pending.slice(0, end.index + end[0].length);
+          pending = pending.slice(frame.length);
+          scan(frame);
+          const data = frame.split(/\r?\n/).filter(line => line.startsWith('data:')).map(line => line.slice(5)).join('\n');
+          if (data && data.trim() === '[DONE]') stopped = true;
+          else if (data) {
+            const event = JSON.parse(data, (key, value) => {
+              scan(key);
+              if (typeof value === 'string') scan(value);
+              return value;
+            });
+            scan(JSON.stringify(event));
+            if (event.type === 'error' || event.error) throw Error('MODEL_ERROR');
+            const input = compat ? event.usage?.prompt_tokens : event.type === 'message_start'
+              ? event.message?.usage?.input_tokens ?? event.usage?.input_tokens : undefined;
+            // Usage events are cumulative for a single stream. Charge only the new portion.
+            if (Number.isSafeInteger(input) && input > inputUsed) {
+              grant.inputCharged += input - inputUsed;
+              inputUsed = input;
+            }
+            if (event.type === 'message_delta' && Number.isSafeInteger(event.usage?.output_tokens))
+              used = Math.max(used, event.usage.output_tokens);
+            if (compat && Number.isSafeInteger(event.usage?.completion_tokens))
+              used = Math.max(used, event.usage.completion_tokens);
+            if (event.type === 'message_stop') stopped = true;
           }
-          if (event.type === 'message_delta' && Number.isSafeInteger(event.usage?.output_tokens))
-            used = Math.max(used, event.usage.output_tokens);
-          if (compat && Number.isSafeInteger(event.usage?.completion_tokens))
-            used = Math.max(used, event.usage.completion_tokens);
-          if (event.type === 'message_stop') stopped = true;
+          if (!res.write(frame)) await once(res, 'drain', { signal: abort.signal });
         }
-        if (!res.write(frame)) await once(res, 'drain', { signal: abort.signal });
       }
-    }
+    } finally { clearTimeout(idle); }
     // Only settle after a clean terminal frame and EOF. Interrupted streams keep the reservation.
     if (stopped && used >= 0 && !pending.trim() && !abort.signal.aborted) grant.charged += used - requestedTokens;
     res.end();

@@ -13,8 +13,14 @@ export function loadInitialSchema(domain?: string, role?: string, root = package
   if (role !== roles[domain]) throw Error('INVALID_STORAGE_ROLE');
   const dir = join(root, domain, 'migrations');
   if (!existsSync(join(dir, '001_init.sql'))) throw Error('MISSING_INITIAL_SCHEMA: ' + domain + '/migrations/001_init.sql');
-  const migrations = loadSqlMigrations(dir);
-  if (migrations.length !== 1 || migrations[0].id !== '001_init' || !migrations[0].statements.length)
+  let migrations;
+  try { migrations = loadSqlMigrations(dir); }
+  catch (error) {
+    if (error instanceof Error && error.message === 'INVALID_MIGRATION_FILE') throw Error('INVALID_INITIAL_SCHEMA: ' + domain);
+    throw error;
+  }
+  if (!migrations.length || migrations[0].id !== '001_init' || migrations.some(({ id, statements }, i) =>
+    !statements.length || !/^\d{3}_[a-z0-9_]+$/.test(id) || Number(id.slice(0, 3)) !== i + 1))
     throw Error('INVALID_INITIAL_SCHEMA: ' + domain);
   return { domain, role: roles[domain], migrations };
 }

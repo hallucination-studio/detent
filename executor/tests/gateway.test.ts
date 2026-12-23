@@ -1,4 +1,5 @@
-import { mkdtempSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { request as socketRequest, type IncomingMessage, type ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { join } from 'node:path';
@@ -8,10 +9,13 @@ import { renderApprovalCard, renderReceiptCard } from '../cards.ts';
 import { gatewayActionRequestSchema, hubGovernanceSchema, type ActionProposal, type GatewayActionRequest,
   type GatewayCallMeta, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
 import { authorityFromVerifier } from '../gateway/authority.ts';
-import { classifyRequest } from '../gateway/classifier.ts';
+import { executeHttpExchange } from '../exchange/http.ts';
+import { executeCli, type CliRunner } from '../exchange/cli.ts';
+import { executeGitAction } from '../gateway/git.ts';
+import { classifyRequest, isRead } from '../gateway/classifier.ts';
 import { RatchetGateway, type GatewayOptions } from '../gateway/engine.ts';
 import { createGatewaySocketHandler, startGatewaySocketServer } from '../gateway/socket-server.ts';
-import { resolveKeyring } from '../keyring/index.ts';
+import { listServiceSummaries, resolveKeyring } from '../keyring/index.ts';
 import { getJsonPointer, parseSafeJson, Seals } from '../seal.ts';
 import { createGatewayClient, createGatewayRpcHandler, createGatewayServer } from '../service.ts';
 
@@ -74,17 +78,68 @@ it('checks audience, method, path and credential boundaries before HTTP policy',
   expect(classify(http('POST'), { precheck }, hub)).toMatchObject({ tier: 'GATED', autoApproveRuleId: 'limited' });
 });
 
+it('denies undeclared environments only for projects in active governance', () => {
+  const denied = { tier: 'DENY', reason: 'UNKNOWN_ENVIRONMENT' };
+  expect(classify(http('POST'), { environment: 'production' })).toMatchObject(denied);
+  expect(classify(merge, { environment: 'production' })).toMatchObject(denied);
+  expect(classify(ssh('uptime'), { project: 'app', environment: 'staging' })).toMatchObject(denied);
+  expect(classify(http('POST'), { environment: 'prod' }).tier).toBe('GATED');
+  expect(classify(merge, { project: 'other', environment: 'staging' }).reason).toBe('PROJECT_MISMATCH');
+  const hub = snapshot();
+  const fromOutside = (project: string, environment: string) => classifyRequest({
+    service: keyring.get('ssh')!, request: ssh('uptime'), owner: { ...owner, projectId: 99 },
+    hub, meta: { project, environment },
+  });
+  expect(fromOutside('app', 'staging')).toMatchObject(denied);
+  expect(fromOutside('unknown', 'staging').tier).toBe('AUTO');
+  expect(classify(http('POST'), { environment: 'staging' }, { ...hub, isBootstrap: true }).tier).toBe('GATED');
+  hub.governance.projects.app.environments = {};
+  expect(fromOutside('app', 'prod')).toMatchObject(denied);
+  expect(classify(ssh('uptime'), { project: 'app', environment: 'prod' }, hub)).toMatchObject(denied);
+});
+
+it('binds service environments before checking active governance and projects safe capabilities', () => {
+  const services = [
+    { kind: 'http', id: 'api', origin: root },
+    { kind: 'ssh', id: 'ssh', host: 'target', hostKey: 'ssh-ed25519 test', readCommandPrefixes: ['uptime'],
+      auth: { kind: 'static-key', privateKeyEnv: 'SSH_KEY', usernameEnv: 'DB_USER' } },
+    { kind: 'cli', id: 'cli', binary: '/usr/bin/printf', readSubcommands: ['show'], allowedSubcommands: ['show', 'set'] },
+  ];
+  const bound = resolveKeyring({ services: services.map(s => ({ ...s, environment: 'prod' })) }, env);
+  expect(listServiceSummaries(bound, owner.audience)).toMatchObject([
+    { environment: 'prod', origin: root }, { environment: 'prod', readCommandPrefixes: ['uptime'] },
+    { environment: 'prod', readSubcommands: ['show'], allowedSubcommands: ['show', 'set'] },
+  ]);
+  expect(listServiceSummaries(keyring, owner.audience)).toEqual(expect.arrayContaining([
+    expect.objectContaining({ allowedSchemas: ['reports'] }),
+    expect.objectContaining({ workBranchPrefixes: expect.arrayContaining(['detent/']), protectedBranches: expect.arrayContaining(['main']) }),
+  ]));
+  for (const request of [http(), ssh('uptime'), cli('show')]) {
+    const check = (meta?: GatewayCallMeta) => classifyRequest({ service: bound.get(request.serviceId)!, owner, request, hub: snapshot(), meta });
+    const expected = { tier: 'AUTO', environment: 'prod', resourceScope: 'app:prod:' + request.serviceId };
+    expect(check()).toMatchObject(expected);
+    expect(check({ environment: 'prod' })).toMatchObject(expected);
+    expect(check({ environment: 'dev' })).toMatchObject({ tier: 'DENY', reason: 'ENVIRONMENT_MISMATCH' });
+  }
+});
+
 it('restricts SQL syntax, SSH command boundaries, hosts and CLI flags', () => {
   for (const stmt of ["SELECT 'a;b'", 'SHOW TABLES', 'DESCRIBE x', 'EXPLAIN SELECT * FROM reports.t'])
     expect(classify(sql(stmt)).tier).toBe('AUTO');
   for (const stmt of ['SELECT 1; SELECT 2', 'UPDATE t SET i=1', 'SELECT * FROM private.t', 'SELECT 1 FOR UPDATE',
     'SELECT 1 INTO OUTFILE x', 'SELECT /*!50000 1 */']) expect(classify(sql(stmt)).reason).toBe('SQL_READ_ONLY');
   for (const cmd of ['uptime', 'df -h', 'systemctl status unit']) expect(classify(ssh(cmd)).tier).toBe('AUTO');
-  for (const cmd of ['uptimex', 'df;x', 'df && x', 'df || x', 'df | x', 'df >x', 'df >>x', 'df `x`', 'df $(x)', 'df\nx', 'df\rx'])
-    expect(classify(ssh(cmd, { readOnly: true })).tier).toBe('GATED');
+  for (const cmd of ['uptimex', 'df;x', 'df && x', 'df || x', 'df | x', 'df >x', 'df >>x', 'df `x`', 'df $(x)', 'df\nx', 'df\rx']) {
+    expect(classify(ssh(cmd)).tier).toBe('GATED');
+    expect(classify(ssh(cmd, { readOnly: true }))).toMatchObject({ tier: 'DENY', reason: 'READ_ONLY_NOT_PERMITTED' });
+  }
   expect(classify(ssh('uptime', { targetHost: 'other' })).tier).toBe('DENY');
   expect(classify(cli('show', 'config')).tier).toBe('AUTO');
-  for (const args of [['set'], ['show', '--exec'], ['show', '>out']]) expect(classify(cli(...args)).tier).toBe('GATED');
+  expect(classify(action({ ...cli('show'), readOnly: true })).tier).toBe('AUTO');
+  for (const args of [['set'], ['show', '--exec'], ['show', '>out']]) {
+    expect(classify(cli(...args)).tier).toBe('GATED');
+    expect(classify(action({ ...cli(...args), readOnly: true }))).toMatchObject({ tier: 'DENY', reason: 'READ_ONLY_NOT_PERMITTED' });
+  }
   expect(classify(cli('remove')).tier).toBe('DENY');
   expect(classify(cli('show', '\0')).tier).toBe('DENY');
 });
@@ -147,7 +202,7 @@ function ledgerFixture() {
 }
 
 function setup(ctx: TestContext, overrides: Partial<GatewayOptions> = {}) {
-  const dir = mkdtempSync('/tmp/detent-test-');
+  const dir = mkdtempSync(join(tmpdir(), 'detent-test-'));
   ctx.onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
   const state = ledgerFixture();
   const options: GatewayOptions = { signingKey, keyring, seals: new Seals(dir, signingKey), ledger: state.ledger,
@@ -192,6 +247,132 @@ it('uses only read identity on arbitrary paths, follows approved redirects witho
   expect(gateway.sessionReadMark('s')).toMatchObject({ sessionId: 's', maxTaintLevel: 'confidential', readCount: 2 });
   expect(onTaint.mock.calls).toEqual([['s', 'confidential'], ['s', 'confidential']]);
   expect(gateway.sessionReadMark('other')).toBeUndefined();
+});
+
+it('keeps redacted HTTP and Git error details and cancels long error pages at the byte ceiling', async ctx => {
+  for (const req of [http('GET', '/missing', { responseMode: 'json' }), git({ action: 'api_get', path: '/missing' })]) {
+    const canceled = vi.fn();
+    const send = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ error: 'denied ' + env.READ_TOKEN, secret: 'omit' }, { status: 403 }))
+      .mockResolvedValueOnce(new Response('missing ' + env.WRITE_TOKEN, { status: 404 }))
+      .mockResolvedValueOnce(new Response(null, { status: 400 }))
+      .mockResolvedValueOnce(new Response(new ReadableStream({
+        start(c) { c.enqueue(Buffer.from('<html>')); c.enqueue(Buffer.alloc(300000, 97)); },
+        cancel: canceled,
+      }), { status: 500 }));
+    const { gateway } = setup(ctx, { fetch: send });
+    const run = () => gateway.dispatch(owner, 's', req);
+    expect(await run()).toMatchObject({ outcome: 'executed', status: 403, data: { error: 'denied [redacted]' } });
+    expect(await run()).toMatchObject({ status: 404, data: 'missing [redacted]' });
+    expect(await run()).toMatchObject({ status: 400, data: null });
+    expect(await run()).toMatchObject({ status: 500, data: '<html>' + 'a'.repeat(262144 - 6), truncated: true });
+    expect(canceled).toHaveBeenCalledOnce();
+    expect(gateway.sessionReadMark('s')?.readCount).toBe(3);
+  }
+});
+
+it('applies service limits to downloads and keeps errors textual even in binary mode', async ctx => {
+  const bytes = Buffer.from([0, 255, 128, 65]);
+  const send = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(bytes))
+    .mockResolvedValueOnce(new Response(Buffer.concat([bytes, Buffer.from(env.READ_TOKEN)])))
+    .mockResolvedValueOnce(new Response('error'.repeat(12), { status: 500 }))
+    .mockResolvedValueOnce(new Response(Buffer.alloc(33)));
+  const registry = resolveKeyring({ services: [{ kind: 'http', id: 'api', origin: root, maxResponseBytes: 32,
+    defaultTimeoutMs: 600000, read: { kind: 'bearer', tokenEnv: 'READ_TOKEN' } }] }, env, { fetch: send });
+  const { gateway } = setup(ctx, { keyring: registry, fetch: send });
+  const req = http('GET', '/blob', { responseMode: 'base64' });
+  expect(await gateway.dispatch(owner, 's', req)).toMatchObject({ status: 200, data: bytes.toString('base64') });
+  const svc = registry.get('api');
+  if (svc?.kind !== 'http' || req.carrier !== 'http') throw Error('WRONG_SERVICE');
+  await expect(executeHttpExchange(svc, req)).rejects.toThrow('UNSAFE_BINARY_RESPONSE');
+  expect(await gateway.dispatch(owner, 's', req)).toMatchObject({ status: 500, data: 'error'.repeat(6) + 'er', truncated: true });
+  await expect(executeHttpExchange(svc, req)).rejects.toThrow('RESPONSE_LIMIT');
+  const other = setup(ctx, { fetch: async () => new Response(Buffer.from(env.DB_PASSWORD)) });
+  expect(await other.gateway.dispatch(owner, 's', req)).toMatchObject({ outcome: 'denied' });
+});
+
+it('uses the host timeout for SSH and HTTP and rejects values above ten minutes', async ctx => {
+  const services = [
+    { kind: 'ssh', id: 'ssh', host: 'target', hostKey: 'ssh-ed25519 test', defaultTimeoutMs: 600000,
+      auth: { kind: 'static-key', privateKeyEnv: 'SSH_KEY', usernameEnv: 'DB_USER' } },
+    { kind: 'http', id: 'api', origin: root, defaultTimeoutMs: 420000 },
+  ];
+  const timeout = vi.spyOn(AbortSignal, 'timeout');
+  const { gateway } = setup(ctx, { keyring: resolveKeyring({ services }, env), sshRunner: async input => {
+    expect(input.timeoutMs).toBe(600000);
+    return { exitCode: 0, output: 'ok' };
+  } });
+  expect(await gateway.dispatch(owner, 's', ssh('uptime'))).toMatchObject({ data: 'ok' });
+  expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ status: 200 });
+  expect(timeout).toHaveBeenCalledWith(420000);
+  for (const service of [...services, { kind: 'cli', id: 'cli', binary: '/bin/cat' }]) {
+    expect(() => resolveKeyring({ services: [{ ...service, defaultTimeoutMs: 600001 }] }, env)).toThrow('INVALID_KEYRING');
+  }
+});
+
+it('validates frozen bundles and mounts only approved bytes with environment names on the container command', async ctx => {
+  const files = [{ path: 'dir/run', content: 'run me', mode: '100755' },
+    { path: '.input', content: 'AP8=', encoding: 'base64' }];
+  const request = (cmd: string, bundle = files, extra = {}) => action({ ...cli(cmd), bundle, ...extra });
+  expect(classify(request('show'))).toMatchObject({ tier: 'DENY', reason: 'BUNDLE_DENIED' });
+  const registry = resolveKeyring({ services: [{ id: 'cli', kind: 'cli', binary: '/bin/tool', containerImage: 'test/tool:1',
+    dockerBin: '/opt/bin/docker', containerNetwork: 'none', allowBundle: true, defaultTimeoutMs: 600000,
+    staticEnv: { REGION: 'east' }, envSecrets: { SERVICE_KEY: 'ENV_SECRET' } }] }, env);
+  const paths: string[] = [];
+  const runner = vi.fn<CliRunner>(async input => {
+    const mount = input.args[input.args.indexOf('--mount') + 1];
+    const path = /^type=bind,src=(.+),dst=\/workspace,bind-recursive=disabled,readonly$/.exec(mount)![1];
+    paths.push(path);
+    expect(input.binary).toBe('/opt/bin/docker');
+    expect(input.cwd).toBeUndefined();
+    expect(input.timeoutMs).toBe(600000);
+    expect(input.env).toEqual({ REGION: 'east', SERVICE_KEY: env.ENV_SECRET });
+    expect(input.args).toEqual(['run', '--rm', '-i', '--pull=never', '--cap-drop=ALL', '--security-opt=no-new-privileges:true',
+      '--network=none', '--mount', mount, '--workdir', '/workspace', '--env', 'REGION', '--env', 'SERVICE_KEY',
+      '--entrypoint', '/bin/tool', 'test/tool:1', paths.length === 1 ? 'plan' : 'apply']);
+    expect(readFileSync(join(path, 'dir/run'), 'utf8')).toBe('run me');
+    expect(statSync(join(path, 'dir/run')).mode & 0o777).toBe(0o500);
+    expect(statSync(join(path, '.input')).mode & 0o777).toBe(0o400);
+    expect(readFileSync(join(path, '.input'))).toEqual(Buffer.from([0, 255]));
+    return { exitCode: 0, stdout: input.env.SERVICE_KEY, stderr: '', truncated: false };
+  });
+  const { gateway, events } = setup(ctx, { keyring: registry, cliRunner: runner });
+  for (const invalid of [[files[0], files[0]], [{ ...files[0], path: '../outside' }], [{ ...files[0], path: '.git/config' }],
+    [files[0], { ...files[1], path: 'dir' }], [{ ...files[1], content: 'AP8' }]]) {
+    expect(await gateway.dispatch(owner, 's', request('plan', invalid))).toMatchObject({ tier: 'DENY', reason: 'INVALID_BUNDLE' });
+  }
+  expect(await gateway.dispatch(owner, 's', request('plan', files, { env: { DOCKER_HOST: 'other' } })))
+    .toMatchObject({ tier: 'DENY', reason: 'ENV_DENIED' });
+  expect(await gateway.dispatch(owner, 's', request('plan'))).toMatchObject({ tier: 'AUTO', data: { stdout: '[redacted]' } });
+  expect(await gateway.dispatch(owner, 's', request('plan', files, { readOnly: false }))).toMatchObject({ tier: 'GATED' });
+  const p = await propose(gateway, {}, request('apply'));
+  const card = JSON.stringify(renderApprovalCard(p, true, signingKey));
+  expect(card).toContain('冻结目录 2 个文件');
+  expect(card).toContain('dir/run');
+  expect(card).toContain('100755');
+  expect(card).toContain('2 字节');
+  expect(card).not.toContain('run me');
+  expect(runner).toHaveBeenCalledOnce();
+  files[0].content = 'changed';
+  expect((await gateway.commit(p.id, await approve(gateway, p))).status).toBe('confirmed');
+  expect(events).toContain('mark');
+  expect(paths).toHaveLength(2);
+  for (const path of paths) expect(existsSync(path)).toBe(false);
+});
+
+it('runs a local tool in the staged directory and removes it even on failure', async () => {
+  const service = resolveKeyring({ services: [{ id: 'cli', kind: 'cli', binary: '/bin/cat', allowBundle: true }] }, env).get('cli');
+  const req = action({ ...cli('input'), bundle: [{ path: 'input', content: 'from the bundle' }] });
+  if (service?.kind !== 'cli' || req.carrier !== 'cli') throw Error('WRONG_SERVICE');
+  expect((await executeCli(service, req)).stdout).toBe('from the bundle');
+  let cwd = '';
+  await expect(executeCli({ ...service, cliRunner: async input => {
+    cwd = input.cwd!;
+    expect(existsSync(join(cwd, 'input'))).toBe(true);
+    throw Error('RUN_FAILED');
+  } }, req)).rejects.toThrow('RUN_FAILED');
+  expect(cwd).toBeTruthy();
+  expect(existsSync(cwd)).toBe(false);
 });
 
 it('enforces SSH host pins and CLI env injection without returning host credentials', async ctx => {
@@ -272,10 +453,26 @@ it('never repeats an ambiguous send, even across restart, and requires affirmati
   expect(events).toEqual(['prepare', 'mark', 'send', 'settle']);
 });
 
+it('defers eligible policy execution until independent review by default', async ctx => {
+  const budget = vi.fn(() => true);
+  const { gateway, events } = setup(ctx, { currentHub: () => snapshot([httpRule]), onAutoApproveBudget: budget,
+    fetch: async (_, init) => {
+      expect(init?.method).toBe('GET');
+      return Response.json({ revision: 2 }, { headers: { etag: '"v2"' } });
+    } });
+  const result = await gateway.dispatch(owner, 's', http('POST'), { precheck });
+  expect(result).toMatchObject({ outcome: 'gated', proposal: { autoApproveEligible: true, autoApproveRuleId: 'limited' } });
+  expect(result).not.toHaveProperty('receipt');
+  expect(result).not.toHaveProperty('autoApproved');
+  expect(budget).not.toHaveBeenCalled();
+  expect(events).toEqual([]);
+});
+
 it('uses the HTTP rule only after precheck and budget, with the write identity, CAS and fence', async ctx => {
   let writes = 0;
   const budget = vi.fn(() => true);
-  const { gateway, events } = setup(ctx, { currentHub: () => snapshot([httpRule]), onAutoApproveBudget: budget,
+  const { gateway, events } = setup(ctx, { deferAutoApprove: false,
+    currentHub: () => snapshot([httpRule]), onAutoApproveBudget: budget,
     fetch: async (_, init) => {
       if (init?.method === 'GET') return Response.json({ revision: 2 }, { headers: { etag: '"v2"' } });
       const headers = new Headers(init?.headers);
@@ -327,7 +524,7 @@ it('executes a non-forced work branch push and never sends a protected force pus
 it('requires root votes for hub merges and re-proves delegated merges against live jobs and both diff paths', async ctx => {
   let oldPath = 'private/config', writes = 0;
   const hubRepoIds = new Set([7]);
-  const { gateway } = setup(ctx, { hubRepoIds, currentHub: () => snapshot([mergeRule]),
+  const { gateway } = setup(ctx, { deferAutoApprove: false, hubRepoIds, currentHub: () => snapshot([mergeRule]),
     onAutoApproveBudget: () => true, fetch: async (url, init) => {
       const path = new URL(String(url)).pathname;
       if (init?.method === 'PUT') {
@@ -364,8 +561,15 @@ it('renders mechanical cards that omit body secrets, raw responses and unregiste
   expect(JSON.stringify(card)).toContain('同意 ' + p.id);
   const receipt = await gateway.commit(p.id, grant);
   expect(receipt.status).toBe('failed');
+  expect(receipt.output).toEqual({ error: 'never-print' });
   const report = renderReceiptCard(p, receipt, signingKey);
-  for (const parts of [preview, card, report]) {
+  const reviewed = renderApprovalCard(p, true, signingKey, undefined, { verdict: 'inconclusive', summary: 'Token=hide-this',
+    findings: Array.from({ length: 10 }, (_, index) => ({ severity: 'warning', evidence: 'case-' + index,
+      recommendation: 'password=private-value' })) });
+  expect(JSON.stringify(reviewed)).toContain('独立审查未完成');
+  expect(JSON.stringify(reviewed)).toContain('case-7');
+  expect(JSON.stringify(reviewed)).not.toContain('case-8');
+  for (const parts of [preview, card, report, reviewed]) {
     expect(parts.some(part => part.kind === 'audit-signature')).toBe(true);
     for (const secret of ['hide-this', 'private-value', 'never-print', 'sensitive', signingKey])
       expect(JSON.stringify(parts)).not.toContain(secret);
@@ -423,6 +627,10 @@ it('binds Lab routes to an immutable owner and session and isolates receipts aft
     expect((await request('read-mark', other)).data).toBeNull();
     const { proposal } = (await request('dispatch', token, { request: http('POST') })).data;
     expect(proposal.owner).toEqual(owner);
+    expect(await request('receipt/' + proposal.id, token)).toEqual({ status: 200, data: {
+      proposalId: proposal.id, status: 'waiting', project: proposal.project, resourceScope: proposal.resourceScope,
+    } });
+    expect(await request('cancel/' + proposal.id, token, {})).toEqual({ status: 400, data: { error: 'CANCEL_UNSUPPORTED' } });
     await gateway.commit(proposal.id, await approve(gateway, proposal));
     expect((await request('receipt/' + proposal.id, token)).data.status).toBe('confirmed');
     expect((await request('receipt/' + proposal.id, other)).status).toBe(404);
@@ -431,8 +639,19 @@ it('binds Lab routes to an immutable owner and session and isolates receipts aft
   } finally { server.clear(); }
 });
 
+it('seals review summaries once without allowing replacement or retirement', async ctx => {
+  const { gateway, options: { seals } } = setup(ctx);
+  const key = (await propose(gateway)).id + '.review';
+  const review = { verdict: 'revise', allowAutoApprove: false };
+  await seals.putAsync(key, review);
+  await expect(seals.putAsync(key, { verdict: 'pass' })).rejects.toThrow();
+  await expect(seals.putReplaceAsync(key, { verdict: 'pass' })).rejects.toThrow('BAD_REFERENCE');
+  await expect(seals.retireAsync(key)).rejects.toThrow('BAD_REFERENCE');
+  expect(await seals.getAsync(key)).toEqual(review);
+});
+
 it('round-trips trusted RPC including optional values and verified approval methods', async ctx => {
-  const { gateway } = setup(ctx);
+  const { gateway, options: { seals } } = setup(ctx);
   const handle = createGatewayRpcHandler(gateway, signingKey);
   const server = { url: 'http://127.0.0.1' };
   const transport: typeof fetch = async (url, init) => deliver(handle, new URL(String(url)).pathname,
@@ -440,6 +659,24 @@ it('round-trips trusted RPC including optional values and verified approval meth
   vi.stubGlobal('fetch', transport);
   try {
     const client = createGatewayClient(server.url, signingKey);
+    const rejected = await propose(client);
+    await client.rejectVote(rejected.id, 'one');
+    await expect(client.authorizeVote(rejected.id, 'one/1')).rejects.toThrow('ALREADY_REJECTED');
+    const path = '/proposals/' + rejected.id + '/reject';
+    const body = JSON.stringify({ approver: 'one' });
+    expect((await deliver(handle, path, '', body)).status).toBe(403);
+    expect((await deliver(handle, path, 'Bearer ' + signingKey, body)).status).toBe(200);
+    const explained = await propose(client);
+    await expect(client.rejectVote(explained.id, 'one', 'x'.repeat(513))).rejects.toThrow();
+    const reason = 'x'.repeat(512);
+    await client.rejectVote(explained.id, 'one', reason);
+    expect(await seals.getAsync(explained.id + '.rejected')).toMatchObject({ reason });
+    const viaRoute = await propose(client);
+    const reject = (reason: string) => deliver(handle, '/proposals/' + viaRoute.id + '/reject',
+      'Bearer ' + signingKey, JSON.stringify({ approver: 'one', reason }));
+    expect((await reject('')).status).toBe(400);
+    expect((await reject('wrong scope')).status).toBe(200);
+    expect(await seals.getAsync(viaRoute.id + '.rejected')).toMatchObject({ reason: 'wrong scope' });
     const invalid = createGatewayClient(server.url, signingKey + 'x');
     await expect(invalid.listServices(owner)).rejects.toThrow('FORBIDDEN');
     expect(await client.hubInfo()).toEqual(await gateway.hubInfo());
@@ -565,6 +802,19 @@ it('uses the configured issuer, consumes a temporary SSH identity, and redacts b
   expect(result).toMatchObject({ outcome: 'executed', data: '[redacted]/[redacted]' });
 });
 
+it('never uses error payloads as branch evidence for the pipeline replay key', async ctx => {
+  let reads = 0, sends = 0;
+  const { gateway } = setup(ctx, { fetch: async (_, init) => {
+    if (init?.method === 'GET') return Response.json({ commit: { id: String(++reads).repeat(40) } }, { status: 503 });
+    sends++;
+    return Response.json({ id: 10 });
+  } });
+  const trigger = git({ action: 'trigger_pipeline', ref: 'detent/task' });
+  expect(await gateway.dispatch(owner, 's', trigger)).toMatchObject({ outcome: 'executed' });
+  expect(await gateway.dispatch(owner, 's', trigger)).toMatchObject({ outcome: 'denied' });
+  expect(sends).toBe(1);
+});
+
 it('stops AUTO writes when the clearinghouse is unavailable without blocking AUTO reads', async ctx => {
   const send = vi.fn(async (url: string | URL | Request, init?: RequestInit) => {
     if (init?.method === 'POST') return Response.json({ id: 99 });
@@ -606,4 +856,130 @@ it('keeps ETag-only prechecks valid across volatile body timestamps while blocki
   if (!v2.ready) throw Error('MISSING_VOTE');
   etag = '"rev-2"';
   expect((await gateway.commit(p2.id, v2.grantId)).status).toBe('stale');
+});
+
+it('keeps archive bytes intact on bootstrap and blocks embedded credentials before encoding', async ctx => {
+  const bytes = Buffer.from([31, 139, 8, 0, 255, 128]);
+  const send = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(bytes))
+    .mockResolvedValueOnce(new Response(Buffer.concat([bytes, Buffer.from(env.READ_TOKEN)])))
+    .mockResolvedValueOnce(new Response(env.DB_PASSWORD))
+    .mockResolvedValueOnce(new Response('plain ' + env.READ_TOKEN))
+    .mockResolvedValueOnce(new Response('plain'));
+  const { gateway } = setup(ctx, { currentHub: () => undefined, fetch: send });
+  const request = (responseMode: string) => git({ action: 'api_get', path: '/repository/archive.tar.gz', responseMode });
+  const binary = request('base64');
+  expect(await gateway.dispatch(owner, 'archive', binary)).toMatchObject({ read: true, data: bytes.toString('base64') });
+  const service = keyring.get('git');
+  if (service?.kind !== 'git' || binary.carrier !== 'git') throw Error('WRONG_SERVICE');
+  await expect(executeGitAction(service, binary, { fetch: send })).rejects.toThrow('SECRET_LEAK_BLOCKED');
+  expect(await gateway.dispatch(owner, 'archive', binary)).toMatchObject({ outcome: 'denied' });
+  expect(await gateway.dispatch(owner, 'archive', request('text'))).toMatchObject({ data: 'plain [redacted]' });
+  expect(await gateway.dispatch(owner, 'archive', request('json'))).toMatchObject({ outcome: 'denied' });
+});
+
+it('enforces command classifications against the resolved write identity and emergency holds', async ctx => {
+  const restricted = new Map([...keyring].map(([id, service]) => [id, { ...service, canWrite: false }]));
+  const { gateway } = setup(ctx, { keyring: restricted });
+  for (const req of [ssh('uptime', { stdin: '' }), ssh('uptime', { readOnly: false }),
+    action({ carrier: 'cli', serviceId: 'cli', args: ['show'], env: { MODE: 'x' } })]) expect(isRead(req)).toBe(false);
+  for (const req of [ssh('restart'), cli('set'), ...['-rf', '-ffoo', '-ofoo', '-cfoo', '-fval'].map(f => cli('show', f))]) {
+    expect(classify(req)).toMatchObject({ tier: 'GATED', read: false });
+    expect(await gateway.dispatch(owner, 's', req)).toMatchObject({ reason: 'MISSING_WRITE_IDENTITY' });
+  }
+  for (const req of [ssh('uptime'), cli('show')]) expect(classify(req)).toMatchObject({ tier: 'AUTO', read: true });
+  const send = vi.fn<typeof fetch>(async () => Response.json({ ok: true }));
+  const held = setup(ctx, { fetch: send, killSwitch: { assertNotHeld() { throw Error('PROTECTION_HELD'); } } }).gateway;
+  for (const req of [push('detent/work'), ssh('restart'), cli('set')])
+    expect(await held.dispatch(owner, 's', req)).toMatchObject({ reason: 'PROTECTION_HELD' });
+  expect(send).not.toHaveBeenCalled();
+  expect(await held.dispatch(owner, 's', http())).toMatchObject({ read: true, status: 200 });
+});
+
+it('allows metadata but reserves signing and authentication headers', () => {
+  const check = (name: string) => classify(http('GET', '/', { headers: { [name]: 'x' } }));
+  for (const key of ['x-amz-meta-tag', 'x-amz-acl']) expect(check(key).read).toBe(true);
+  for (const key of ['security-token', 'date', 'content-sha256', 'credential', 'signature', 'algorithm', 'signedheaders', 'expires'])
+    expect(check('X-Amz-' + key).reason).toBe('HEADER_DENIED');
+});
+
+it('retries unkeyed AUTO writes only after pre-send failure or definite refusal', async ctx => {
+  const send = vi.fn<typeof fetch>().mockRejectedValueOnce(Error('lookup unavailable'))
+    .mockImplementation(async (_, init) => init?.method === 'GET' ? Response.json({ commit: { id: sha } })
+      : new Response(null, { status: init?.method === 'HEAD' ? 404 : 201 }));
+  const { gateway } = setup(ctx, { fetch: send });
+  const run = () => gateway.dispatch(owner, 's', push('detent/work'));
+  expect(await run()).toMatchObject({ reason: 'EXCHANGE_FAILED' });
+  expect(await run()).toMatchObject({ status: 201 });
+  const edit = git({ action: 'open_mr', sourceBranch: 'dev', targetBranch: 'main', title: 'change' });
+  const open = (session: string, meta?: GatewayCallMeta) => gateway.dispatch(owner, session, edit, meta);
+  send.mockResolvedValueOnce(new Response(null, { status: 422 }));
+  expect(await open('retry')).toMatchObject({ status: 422 });
+  expect(await open('retry')).toMatchObject({ status: 201 });
+  expect(await open('retry')).toMatchObject({ outcome: 'denied' });
+  send.mockResolvedValueOnce(new Response(null, { status: 422 }));
+  const key = { idempotencyKey: 'stable' };
+  expect(await open('key', key)).toMatchObject({ status: 422 });
+  expect(await open('key', key)).toMatchObject({ outcome: 'denied' });
+  send.mockRejectedValueOnce(Error('connection failed', { cause: { code: 'ECONNREFUSED', syscall: 'connect' } }));
+  expect(await open('offline')).toMatchObject({ reason: 'EXCHANGE_FAILED' });
+  expect(await open('offline')).toMatchObject({ status: 201 });
+  send.mockRejectedValueOnce(Error('lost response'));
+  expect(await open('lost')).toMatchObject({ reason: 'SEND_UNCERTAIN' });
+  expect(await open('lost')).toMatchObject({ outcome: 'denied' });
+  send.mockResolvedValueOnce(new Response(null, { status: 503 }));
+  expect(await open('ambiguous')).toMatchObject({ status: 503 });
+  expect(await open('ambiguous')).toMatchObject({ outcome: 'denied' });
+});
+
+it('distinguishes fresh redeployments while preserving one attempt per proposal and explicit deduplication', async ctx => {
+  const send = vi.fn<typeof fetch>(async () => Response.json({ revision: 'v1' }));
+  const { gateway, attempts } = setup(ctx, { fetch: send });
+  const deploy = async (version: string, note: number) => {
+    const p = await propose(gateway, {}, http('POST', '/deploy', { body: { version } }));
+    await gateway.bind(p.id, owner, 'thread', 3);
+    const vote = await gateway.authorizeVote(p.id, 'one/' + note);
+    if (!vote.ready) throw Error('MISSING_VOTE');
+    const first = await gateway.commit(p.id, vote.grantId);
+    expect(first.status).toBe('confirmed');
+    expect(await gateway.commit(p.id, vote.grantId)).toEqual(first);
+    return p;
+  };
+  const first = await deploy('v2', 1);
+  await deploy('v1', 2);
+  const next = await deploy('v2', 3);
+  expect(first.requestDigest).toBe(next.requestDigest);
+  expect(first.effectId).not.toBe(next.effectId);
+  expect(attempts.size).toBe(3);
+  expect(send).toHaveBeenCalledTimes(3);
+  for (const meta of [{ idempotencyKey: 'release' }, { precheck }])
+    expect((await propose(gateway, meta)).effectId).toBe((await propose(gateway, meta)).effectId);
+});
+
+it('seals a rejection after a partial vote against human and delegated approvals across restarts', async ctx => {
+  const { gateway, options } = setup(ctx);
+  const p = await propose(gateway, { environment: 'prod' });
+  await gateway.bind(p.id, owner, 'thread', 3);
+  expect(await gateway.authorizeVote(p.id, 'one/1')).toEqual({ ready: false, approvedCount: 1, requiredCount: 2 });
+  await expect(gateway.rejectVote(p.id, 'other')).rejects.toThrow('INELIGIBLE');
+  await gateway.rejectVote(p.id, 'two');
+  const restarted = new RatchetGateway(options);
+  await restarted.rejectVote(p.id, 'two');
+  await expect(restarted.authorizeVote(p.id, 'two/2')).rejects.toThrow('ALREADY_REJECTED');
+  await expect(restarted.authorizeByPolicy(p.id, 'limited')).rejects.toThrow('ALREADY_REJECTED');
+  expect(await gateway.voted(p.id)).toBe(false);
+  const another = await propose(gateway);
+  await gateway.bind(another.id, owner, 'thread', 4);
+  await gateway.authorizeVote(another.id, 'one/3');
+  await expect(gateway.rejectVote(another.id, 'two')).rejects.toThrow('ALREADY_AUTHORIZED');
+});
+
+it('rejects unknown webhook event keys such as notes_events at schema validation time', () => {
+  expect(gatewayActionRequestSchema.safeParse({
+    carrier: 'git', serviceId: 'gitlab', action: 'configure_webhook', repo: 1,
+    url: 'https://example.org/hook', events: { notes_events: true },
+  }).success).toBe(false);
+  expect(gatewayActionRequestSchema.safeParse({
+    carrier: 'git', serviceId: 'gitlab', action: 'configure_webhook', repo: 1,
+    url: 'https://example.org/hook', events: { note_events: true, pipeline_events: true },
+  }).success).toBe(true);
 });

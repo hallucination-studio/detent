@@ -1,9 +1,10 @@
+import { z } from 'zod';
 import { EffectClearinghouse } from '../clearinghouse/src/index.ts';
 import { ShrinkOnlyKillSwitch } from '../effects/src/index.ts';
 import { GitLabClient } from '../gitlab/src/index.ts';
 import { createRoleMysqlClient } from '../storage/src/index.ts';
 import { localAuthority } from '../channels/cli/index.ts';
-import { signedInteractionApprovalVerifier } from '../channels/approvals.ts';
+import { createGitSignatureRevisionVerifier, signedInteractionApprovalVerifier } from '../channels/approvals.ts';
 import { loadRootOwners, setting } from '../channels/config.ts';
 import { resolveGitLabRevisionApproval } from '../channels/executor.ts';
 import { gitlabAuthority, parseMinApproverAccessLevel } from '../channels/gitlab/delivery.ts';
@@ -56,15 +57,32 @@ function gitlabVerifierClient(env: NodeJS.ProcessEnv) {
   };
 }
 
+export function createRoutedAuthority(routes: {
+  gitlab?: Authority; im?: { channel: string; authority: Authority }; cli?: Authority;
+}): Authority {
+  return async (proposal, thread, source, mode) => {
+    const channel = proposal.owner.channel;
+    let authority: Authority | undefined;
+    if (channel === 'gitlab') authority = routes.gitlab;
+    else if (channel === 'cli') authority = routes.cli;
+    else if (channel === 'schedule' || channel === 'webhook') {
+      authority = !thread.approvalLocation && thread.root === 0 && routes.im ? routes.im.authority : routes.gitlab;
+    } else if (routes.im?.channel === channel) authority = routes.im.authority;
+    if (!authority) throw Error('UNSUPPORTED_AUTHORITY_CHANNEL');
+    return authority(proposal, thread, source, mode);
+  };
+}
+
 function resolveAuthority(
   env: NodeJS.ProcessEnv,
   gitlab: ReturnType<typeof gitlabVerifierClient>,
   allowedProjectIds: (projectId: number) => boolean,
 ): Authority {
-  if (env.DETENT_AUTHORITY_MODE === 'cli') return localAuthority;
-  if (env.DETENT_AUTHORITY_MODE === 'im') return imAuthority(env);
-  if (!gitlab?.botId) throw Error('MISSING_GITLAB_AUTHORITY_CONFIG');
-  return gitlabAuthority({
+  const mode = env.DETENT_AUTHORITY_MODE?.trim() || 'auto';
+  if (mode === 'cli') return localAuthority;
+  if (mode === 'im') return imAuthority(env);
+  if (mode !== 'gitlab' && mode !== 'auto') throw Error('UNSUPPORTED_AUTHORITY_CHANNEL');
+  const git = gitlab?.botId && env.GITLAB_REPLY_KEY?.trim() ? gitlabAuthority({
     client: gitlab.client,
     projectId: gitlab.projectId,
     botId: gitlab.botId,
@@ -72,7 +90,17 @@ function resolveAuthority(
     signingKey: setting('GITLAB_REPLY_KEY'),
     minApproverAccessLevel: parseMinApproverAccessLevel(env.GITLAB_MIN_ACCESS_LEVEL),
     allowedProjectIds,
-  });
+  }) : undefined;
+  if (mode === 'gitlab') {
+    if (!git) throw Error('MISSING_GITLAB_AUTHORITY_CONFIG');
+    return git;
+  }
+  const im = env.DETENT_IM_APPROVAL_SECRET?.trim() &&
+    (env.DETENT_IM_ALLOWED_APPROVERS?.trim() || env.DETENT_IM_ACCESS_CHECK_URL?.trim())
+    ? { channel: env.DETENT_IM_CHANNEL?.trim() || 'im', authority: imAuthority(env) } : undefined;
+  const cli = env.DETENT_ENABLE_CLI_AUTHORITY === 'true' ? localAuthority : undefined;
+  if (!git && !im && !cli) throw Error('MISSING_GITLAB_AUTHORITY_CONFIG');
+  return createRoutedAuthority({ gitlab: git, im, cli });
 }
 
 async function main() {
@@ -86,6 +114,14 @@ async function main() {
   const hubRepoPath = env.DETENT_GIT_REPO?.trim();
   const hubRemoteUrl = env.DETENT_GIT_REMOTE?.trim();
   const hubManager = new HubRevisionManager<true>(rootOwners);
+  const allowedSignersFile = env.DETENT_HUB_ALLOWED_SIGNERS_FILE?.trim();
+  const gpgHome = env.DETENT_HUB_GPG_HOME?.trim();
+  const mr = env.DETENT_HUB_REVISION_VERIFIER === 'git-signature' ? undefined : gitlab;
+  const gitSignatureVerifier = allowedSignersFile || gpgHome ? createGitSignatureRevisionVerifier({
+    allowedSignersFile, gpgHome,
+    keyOwnerMap: env.DETENT_HUB_KEY_OWNER_MAP?.trim()
+      ? z.record(z.string(), z.string()).parse(JSON.parse(env.DETENT_HUB_KEY_OWNER_MAP)) : undefined,
+  }) : undefined;
   const hubRepoIds = gitlab ? [gitlab.projectId] : undefined;
   const allowedProjectIds = (projectId: number) => projectId === gitlab?.projectId ||
     Object.values(hubManager.active?.hub.governance.projects ?? {}).some(p =>
@@ -121,7 +157,8 @@ async function main() {
     const revision = syncRepoMirror(hubRepoPath, {
       remoteUrl: hubRemoteUrl,
       ref: env.DETENT_GIT_REF?.trim() || undefined,
-      readToken: env.GITLAB_READ_TOKEN?.trim() || undefined,
+      readToken: env.DETENT_GIT_READ_TOKEN?.trim() || env.GITLAB_READ_TOKEN?.trim() || undefined,
+      includeRefs: !mr && !!gitSignatureVerifier,
       allowEmpty: true,
     });
     if (hubManager.active?.revision === revision) return;
@@ -132,9 +169,11 @@ async function main() {
       if (!res.ok) throw Error(res.reason);
       return;
     }
-    if (!gitlab) throw Error('MISSING_HUB_APPROVAL_VERIFIER');
-    const approval = await resolveGitLabRevisionApproval(gitlab.client, gitlab.projectId, revision,
-      gitlab.botId ? String(gitlab.botId) : undefined);
+    if (!mr && !gitSignatureVerifier) throw Error('MISSING_HUB_APPROVAL_VERIFIER');
+    const approval = mr
+      ? await resolveGitLabRevisionApproval(mr.client, mr.projectId, revision, mr.botId?.toString())
+      : await gitSignatureVerifier!.verify({ repoPath: hubRepoPath, revision,
+        rootOwners: hubManager.active?.hub.rootOwners ?? rootOwners, botId: gitlab?.botId?.toString() });
     if (!approval) throw Error('UNVERIFIED_HUB_REVISION');
     const res = hubManager.activate(next, approval, () => true);
     if (!res.ok) throw Error(res.reason);
@@ -204,7 +243,7 @@ async function main() {
   process.once('SIGINT', shutdown);
 }
 
-main().catch(() => {
+if (import.meta.main) main().catch(() => {
   console.error('无法启动执行端，请核对凭据、授权来源、数据库和监听地址。');
   process.exitCode = 1;
 });

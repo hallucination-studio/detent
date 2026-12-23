@@ -6,8 +6,8 @@ import { RelayStore, type CaseWatch } from '../../executor/relay/store.ts';
 import {
   DeliveryOutbox, MysqlSealStore, MysqlWebhookInbox, ReconcileQueue, ScheduleFireStore, SessionWriterLeaseStore,
 } from '../../executor/relay/control-plane.ts';
-import { partitionSchema, visible, type ExecutionReceipt, type Partition } from '../../executor/contracts.ts';
-import { automation } from './automation.ts';
+import { partitionSchema, visible, type ExecutionReceipt, type ReviewSummary, type Partition } from '../../executor/contracts.ts';
+import { automation, deliverGitLabUnattendedReply, deliverRepairBlocked } from './automation.ts';
 import { Colleague } from '../colleague.ts';
 import {
   channelArtifacts, configuration, controlDatabase, createRepoRemoteResolver, dataRoot, gitlabSettings,
@@ -15,7 +15,7 @@ import {
 } from '../config.ts';
 import { settleProposalAndContinue, acceptsUnattended, caseOwner, tryDelegatedAutoApprove, UnattendedWakeLimiter, wakeupPrompt } from '../engine.ts';
 import { loadWebhookSources } from '../webhooks/generic.ts';
-import { startScheduler } from '../scheduler.ts';
+import { startScheduler, type SchedulerOptions } from '../scheduler.ts';
 import { createGitLabWebhookServer } from './index.ts';
 import { parseMinApproverAccessLevel } from './delivery.ts';
 
@@ -42,9 +42,17 @@ async function main() {
   const client = new GitLabClient({ ...connection, collabToken, secrets });
   const service = loadKeyring().services.find(s => s.kind === 'git' && s.provider === 'gitlab' &&
     URL.parse(s.origin)?.origin === URL.parse(connection.baseUrl)?.origin);
+  const verifiedSlugIds = new Map<number, string>();
+  const origGetProject = client.getProject.bind(client);
+  client.getProject = async idOrSlug => {
+    const data = await origGetProject(idOrSlug);
+    verifiedSlugIds.set(data.id, data.path_with_namespace);
+    return data;
+  };
   const limiter = new UnattendedWakeLimiter();
   const allowedProjectIds = (pid: number) => pid === settings.projectId ||
-    Object.values(currentGovernance().projects).some(p => p.repos.some(repo => String(repo) === String(pid)));
+    Object.values(currentGovernance().projects).some(p => p.repos.some(repo =>
+      String(repo) === String(pid) || repo === verifiedSlugIds.get(pid)));
   const sharedThreadSessions = env.DETENT_SHARED_THREAD_SESSIONS !== '0';
   const resolveRepoRemote = createRepoRemoteResolver({
     baseUrl: connection.baseUrl,
@@ -89,11 +97,19 @@ async function main() {
     if (String(room.projectId) !== String(repo) ? !projects.length : !allowedProjectIds(Number(repo))) return false;
     return client.checkSpeakerAccess(repo, Number(room.speakerId), room.internal || room.audience === 'restricted' ? 30 : 20);
   }
+  const replies = { client, settings, allowedProjectIds, secrets: [...secrets, connection.readToken, collabToken] };
+  const outbox = control && new DeliveryOutbox(control);
+  let serverRef: Awaited<ReturnType<typeof createGitLabWebhookServer>> | undefined;
   const hooks = relay && automation({ ...connection, permissionDomain, currentGovernance, relay, limiter, gateway,
+    onRepairBlocked: async info => {
+      await deliverRepairBlocked(info, { ...replies, outbox });
+      if (outbox) await serverRef?.drainOutbox();
+    },
     canReadWatch, serviceId: service?.id, workBranchPrefixes: service?.kind === 'git' ? service.workBranchPrefixes : undefined,
     traceLevel: service?.level, secrets: [...secrets, collabToken] });
   const reconcileQueue = control && new ReconcileQueue(control);
   const brain = new Colleague(config, gateway, relay, hooks?.checkLiveWatch, {
+    review: { enabled: true, maxRejections: 2, timeoutMs: 180_000, maxModelRequests: 64 },
     onDispatchReceipt: relay && ((p, r, sourceNoteId) => settleProposalAndContinue(p, r,
       { relay, reconcileQueue, sharedThreadSessions, sourceNoteId })),
     historySync, sharedThreadSessions, currentHub: hub.currentHub, resolveProjectConfig: hub.resolveProjectConfig,
@@ -105,9 +121,10 @@ async function main() {
       return client.checkSpeakerAccess(repo.projectId, Number(speakerId), audience === 'restricted' ? 30 : 20);
     },
   });
-  const server = await createGitLabWebhookServer({
+  const acceptSchedule: SchedulerOptions['acceptSchedule'] = s => !s.notifyTarget || !('imThreadId' in s.notifyTarget);
+  const server = serverRef = await createGitLabWebhookServer({
     ...settings, ...hooks, artifactStore, artifactDomain: permissionDomain, client, brain, secret, cardKey, relay, limiter, sharedThreadSessions,
-    currentGovernance, allowedProjectIds, verifyUnattended, webhookSources, canReadWatch,
+    acceptSchedule, currentGovernance, allowedProjectIds, verifyUnattended, webhookSources, canReadWatch,
     async verifyEventProject({ project }) {
       const { id, path_with_namespace: slug } = project;
       const byPath = slug && Object.values(currentGovernance().projects).some(p => p.repos.includes(slug));
@@ -115,7 +132,7 @@ async function main() {
       return !slug || (await client.getProject(id)).path_with_namespace === slug;
     },
     minApproverAccessLevel: parseMinApproverAccessLevel(env.GITLAB_MIN_ACCESS_LEVEL),
-    inbox: control && new MysqlWebhookInbox(control, { permissionDomain, channel: 'gitlab' }), outbox: control && new DeliveryOutbox(control),
+    inbox: control && new MysqlWebhookInbox(control, { permissionDomain, channel: 'gitlab' }), outbox,
     reconcileQueue, sealBackend: control && new MysqlSealStore(control),
     backfillHistory: env.DETENT_BACKFILL_HISTORY !== 'false', syncLabels: env.DETENT_SYNC_LABELS !== 'false',
     timeZone: env.DETENT_TIMEZONE?.trim() || 'Asia/Shanghai', botUsername: env.GITLAB_BOT_USERNAME?.trim(),
@@ -126,24 +143,31 @@ async function main() {
       const room = caseOwner(record);
       const verify = () => verifyUnattended(room);
       if (!await verify()) throw Error('ACCESS_DENIED');
-      const proposals = new Map<string, ExecutionReceipt | undefined>();
-      await brain.ask(room, wakeupPrompt(wake.payload), verify, (id, result) => proposals.set(id, result.receipt));
-      if (!gateway) return;
-      for (const [id, dispatched] of proposals) {
+      const proposals = new Map<string, { receipt?: ExecutionReceipt; review?: ReviewSummary }>();
+      const answer = await brain.ask(room, wakeupPrompt(wake.payload), verify, (id, { receipt, review }) => proposals.set(id, { receipt, review }));
+      if (gateway) for (const [id, { receipt: dispatched, review }] of proposals) {
         const proposal = await gateway.proposal(id);
         const receipt = dispatched ?? await gateway.receipt(id);
         if (receipt && receipt.status !== 'waiting') {
           await server.settleProposalAndContinue(proposal, receipt);
           continue;
         }
-        if (!await tryDelegatedAutoApprove({ gateway, proposal, caseRecord: record,
+        if (!await tryDelegatedAutoApprove({ gateway, proposal, review, caseRecord: record,
           reservedRepair: wake.kind === 'PIPELINE_FAILED',
           beforeCommit: async () => { if (!await verify()) throw Error('ACCESS_DENIED'); },
-          settle: server.settleProposalAndContinue })) await server.previewProposal(id, room, verify);
+          settle: server.settleProposalAndContinue })) {
+          const status = await server.previewProposal(id, room, verify, true, undefined, undefined, review);
+          if (status === 'waiting_approval' || status === 'restricted') await relay?.markCaseWaitingApproval(record.caseId);
+        }
+      }
+      if (answer.trim() && await verify()) {
+        await deliverGitLabUnattendedReply({ ...replies, room, wake, answer, proposals, gateway, currentGovernance, outbox });
+        if (outbox) await server.drainOutbox();
       }
     },
   });
   const scheduler = relay && startScheduler({ currentGovernance, fireStore, relay, permissionDomain,
+    acceptSchedule,
     channel: 'gitlab', tickMs: Number(env.DETENT_SCHEDULER_TICK_MS ?? 30_000) });
   const close = async () => {
     await Promise.all([scheduler?.close(), server.close(), hub.close()]);

@@ -1,26 +1,34 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, join, resolve } from 'node:path';
 import { request as http } from 'node:http';
 import { request as https } from 'node:https';
 import { URL } from 'node:url';
 
 const token = process.env.DETENT_GATEWAY_TOKEN;
 const base = URL.parse(process.env.DETENT_GATEWAY_URL ?? '');
-const usage = 'detent --help | schema | services | status D-XXXXXXXX | read-mark | watch (list | add JSON|@file | cancel ID) | (http|git|ssh|sql|cli) SERVICE ...';
+const usage = 'detent --help | schema | services | status D-XXXXXXXX | cancel D-XXXXXXXX | read-mark | watch (list | add JSON|@file | cancel ID) | (http|git|ssh|sql|cli) SERVICE ...';
 const helpText = [
   'Usage: ' + usage,
   '',
   'Discovery & inspection:',
   '  detent services                List approved services visible to this session',
   '  detent schema                  Print live JSON schemas for request, meta, watch, and governance',
-  '  detent status D-XXXXXXXX       Fetch receipt for a proposal issued in this session',
+  '  detent status D-XXXXXXXX       Fetch status or receipt for a proposal issued in this session',
+  '  detent cancel D-XXXXXXXX       Withdraw an unbound gated proposal created in this turn',
   '  detent read-mark               Show session taint/read mark',
   '',
   'Carriers (pass JSON inline or as @/path/to/file.json):',
-  '  detent http SERVICE METHOD /path [--query k=v ...] [--header k:v ...] [--data JSON|@file]',
-  '         [--content-type TYPE] [--response-mode auto|json|text|tail] [--read-only] [meta flags]',
+  '  detent http SERVICE METHOD /path [--query k=v ...] [--header k:v ...]',
+  '         [--data JSON|@file | --data-raw TEXT|@file | --multipart name=value ...]',
+  '         [--content-type TYPE] [--response-mode auto|json|text|tail|base64] [--output FILE]',
+  '         [--read-only] [meta flags]',
+  '         Repeat --multipart for fields or name=@file[;type=MIME]. Omit --content-type for multipart.',
+  '         --output defaults to base64 and saves only successful downloads.',
   '         Note: pass query params with --query k=v (do NOT append ?k=v to /path).',
   '         Safe response headers (e.g. etag, last-modified, content-type, link) are returned in .headers.',
+  '  detent git SERVICE api_get --json JSON|@file [--response-mode auto|json|text|base64] [--output FILE]',
   '  detent git SERVICE ACTION --json JSON|@file [meta flags]',
   '         Actions: api_get, create_branch, push_files, open_mr, update_mr, merge_mr,',
   '                  create_tag, create_release, trigger_pipeline, retry_pipeline,',
@@ -28,10 +36,12 @@ const helpText = [
   '  detent ssh SERVICE COMMAND [--host H] [--asset ID] [--account A] [--mint-params JSON]',
   '         [--stdin TEXT|@file] [--read-only] [meta flags]',
   '  detent sql SERVICE SQL [--params JSON]',
-  '  detent cli SERVICE [--env k=v ...] [--cwd DIR] [--stdin TEXT|@file] [--read-only] [meta flags] -- ARG...',
+  '  detent cli SERVICE [--env k=v ...] [--cwd DIR] [--bundle DIR] [--stdin TEXT|@file] [--read-only] [meta flags] -- ARG...',
+  '         --bundle freezes up to 256 files (4 MiB text or 3 MiB binary each, 16 MiB total). No symlinks, empty directories or .git.',
   '',
   'Meta flags (for http/git/ssh/cli; optional):',
-  '  --summary TEXT --project ID --env ENV --target-scope SCOPE --rollback TEXT --idempotency-key KEY',
+  '  --summary TEXT --project ID --environment ENV --target-scope SCOPE --rollback TEXT --idempotency-key KEY',
+  '  --env ENV is an alias except on cli. Use @@ for literal @ in text and multipart values.',
   '  --precheck  \'{"carrier":"http","serviceId":"SVC","path":"/state","expectedEtag":"\\"rev-1\\""}\'',
   '              (also supports query, jsonPointer, expectedValue)',
   '  --reconcile \'{"carrier":"http","serviceId":"SVC","path":"/state","statusPointer":"/version","successValues":["1.1.0"],"failureValues":["1.0.0"]}\'',
@@ -40,15 +50,63 @@ const helpText = [
   'Watches:',
   '  detent watch list | detent watch add JSON|@file | detent watch cancel ID',
   '',
+  'Review:',
+  '  detent review submit --json JSON|@file  Submit one verdict from a Reviewer session',
+  '',
   'Approval flow:',
-  '  When dispatch returns {"outcome":"gated","proposalId":"D-XXXXXXXX",...}, STOP and report',
-  '  proposalId to the human approver. Do not retry or probe alternate write paths.',
+  '  If {"outcome":"gated","proposalId":"D-XXXXXXXX",...} awaits approval for your intended change,',
+  '  STOP and report proposalId to the human approver. Do not retry or probe alternate write paths.',
+  '  If GATED was accidental (wrong branch name or missing --environment), immediately run',
+  '  detent cancel D-XXXXXXXX and confirm cancellation before submitting the corrected call.',
 ].join('\n') + '\n';
-const text = value => value.startsWith('@') ? readFileSync(value.slice(1), 'utf8') : value;
+const text = value => value.startsWith('@@') ? value.slice(1) : value.startsWith('@') ? readFileSync(value.slice(1), 'utf8') : value;
 const json = value => JSON.parse(text(value));
 
 function requireArg(ok) {
   if (!ok) throw Error('INVALID_ARGUMENT');
+}
+
+function multipart(spec) {
+  const pos = spec.indexOf('=');
+  requireArg(pos > 0);
+  const name = spec.slice(0, pos);
+  const value = spec.slice(pos + 1);
+  if (!value.startsWith('@') || value.startsWith('@@')) return { name, value: text(value) };
+  const suffix = value.lastIndexOf(';type=');
+  const file = value.slice(1, suffix < 0 ? undefined : suffix);
+  const contentType = suffix < 0 ? undefined : value.slice(suffix + 6);
+  requireArg(file && (suffix < 0 || contentType));
+  return { name, filename: basename(file), base64: readFileSync(file).toString('base64'),
+    ...(contentType && { contentType }) };
+}
+
+function bundle(directory) {
+  const root = resolve(directory);
+  requireArg(directory && !root.split('/').some(part => part.toLowerCase() === '.git') && lstatSync(root).isDirectory());
+  const files = [];
+  let total = 0;
+  function visit(dir, prefix) {
+    const entries = readdirSync(dir, { withFileTypes: true });
+    requireArg(entries.length);
+    for (const entry of entries) {
+      const path = prefix + entry.name;
+      requireArg(path.length <= 512 && !/[\\\0-\x1f\x7f]/.test(path) &&
+        !entry.isSymbolicLink() && entry.name.toLowerCase() !== '.git');
+      const file = join(dir, entry.name);
+      const stat = lstatSync(file);
+      if (stat.isDirectory()) { visit(file, path + '/'); continue; }
+      requireArg(stat.isFile() && files.length < 256 && stat.size <= 4 * 1024 * 1024);
+      const buf = readFileSync(file);
+      total += buf.length;
+      requireArg(buf.length <= 4 * 1024 * 1024 && total <= 16 * 1024 * 1024);
+      const encoding = buf.includes(0) || !Buffer.from(buf.toString('utf8')).equals(buf) ? 'base64' : 'utf8';
+      const content = buf.toString(encoding);
+      requireArg(content.length <= 4 * 1024 * 1024);
+      files.push({ path, content, encoding, mode: stat.mode & 0o111 ? '100755' : '100644' });
+    }
+  }
+  visit(root, '');
+  return files.sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
 }
 
 function parse([carrier, ...args]) {
@@ -59,6 +117,14 @@ function parse([carrier, ...args]) {
   if (carrier === 'status') {
     requireArg(args.length === 1 && /^D-[0-9A-F]{8}$/.test(args[0]));
     return { path: '/v1/receipt/' + args[0] };
+  }
+  if (carrier === 'cancel') {
+    requireArg(args.length === 1 && /^D-[0-9A-F]{8}$/.test(args[0]));
+    return { method: 'POST', path: '/v1/cancel/' + args[0] };
+  }
+  if (carrier === 'review') {
+    requireArg(args.length === 3 && args[0] === 'submit' && args[1] === '--json');
+    return { method: 'POST', path: '/v1/review/verdict', body: json(args[2]) };
   }
   if (carrier === 'watch') {
     const sub = args.shift();
@@ -79,6 +145,7 @@ function parse([carrier, ...args]) {
   const serviceId = args.shift();
   requireArg(serviceId && /^[\w.-]+$/.test(serviceId));
   const request = { carrier, serviceId };
+  const local = {};
   const meta = {};
   const flags = new Map();
   function option(flag, key, convert = String, dest = request) {
@@ -108,6 +175,8 @@ function parse([carrier, ...args]) {
     option('reconcile', 'reconcile', json, meta);
     option('rollback', 'rollbackHint', String, meta);
     option('idempotency-key', 'idempotencyKey', String, meta);
+    option('environment', 'environment', String, meta);
+    option('target-scope', 'targetScope', String, meta);
     if (carrier !== 'cli') option('env', 'environment', String, meta);
   }
   if (['http', 'ssh', 'cli'].includes(carrier)) flags.set('--read-only', () => { request.readOnly = true; });
@@ -120,17 +189,29 @@ function parse([carrier, ...args]) {
       pairs('query', 'query', '=');
       pairs('header', 'headers', ':');
       option('data', 'body', json);
+      option('data-raw', 'body', text);
+      flags.set('--multipart', () => {
+        requireArg(args.length);
+        (request.multipart ??= []).push(multipart(args.shift()));
+      });
+      option('output', 'output', String, local);
       option('content-type', 'contentType');
       option('response-mode', 'responseMode', value => {
-        requireArg(['auto', 'json', 'text', 'tail'].includes(value));
+        requireArg(['auto', 'json', 'text', 'tail', 'base64'].includes(value));
         return value;
       });
-      option('target-scope', 'targetScope', String, meta);
       break;
     case 'git':
       request.action = args.shift();
       requireArg(request.action && !request.action.startsWith('--'));
       option('json', 'fields', json);
+      if (request.action === 'api_get') {
+        option('output', 'output', String, local);
+        option('response-mode', 'responseMode', value => {
+          requireArg(['auto', 'json', 'text', 'base64'].includes(value));
+          return value;
+        });
+      }
       break;
     case 'ssh':
       request.command = args.shift();
@@ -151,6 +232,7 @@ function parse([carrier, ...args]) {
       request.args = args.splice(split).slice(1);
       pairs('env', 'env', '=');
       option('cwd', 'cwd');
+      option('bundle', 'bundle', bundle);
       break;
     }
     default: throw Error('UNKNOWN_COMMAND');
@@ -163,9 +245,20 @@ function parse([carrier, ...args]) {
   if (carrier === 'git') {
     const fields = request.fields;
     requireArg(fields && typeof fields === 'object' && !Array.isArray(fields));
-    return { path: '/v1/dispatch', body: { request: { ...fields, carrier, serviceId, action: request.action }, meta } };
+    delete request.fields;
+    requireArg(fields.responseMode === undefined || request.action === 'api_get' && request.responseMode === undefined);
+    if (local.output !== undefined) {
+      requireArg(local.output);
+      request.responseMode ??= fields.responseMode ?? 'base64';
+    }
+    return { path: '/v1/dispatch', body: { request: { ...fields, ...request }, meta }, ...local };
   }
-  return { path: '/v1/dispatch', body: { request, meta } };
+  if (request.multipart) requireArg(request.body === undefined && request.contentType === undefined);
+  if (local.output !== undefined) {
+    requireArg(local.output);
+    request.responseMode ??= 'base64';
+  }
+  return { path: '/v1/dispatch', body: { request, meta }, ...local };
 }
 
 async function send({ method, path, body }) {
@@ -176,7 +269,7 @@ async function send({ method, path, body }) {
       headers: { authorization: 'Bearer ' + token, ...(body && { 'content-type': 'application/json' }) },
     }, resolve);
     req.on('error', reject);
-    req.setTimeout(300_000, () => req.destroy(Error('GATEWAY_TIMEOUT')));
+    req.setTimeout(660_000, () => req.destroy(Error('GATEWAY_TIMEOUT')));
     req.end(body && JSON.stringify(body));
   });
   response.setEncoding('utf8');
@@ -250,6 +343,14 @@ async function main() {
         autoApproved, receipt });
     } else {
       if (call.path === '/v1/dispatch' && !['executed', 'denied'].includes(result?.outcome)) throw Error('INVALID_RESPONSE');
+      if (call.output && result?.outcome === 'executed' && result.status >= 200 && result.status < 300 &&
+          typeof result.data === 'string') {
+        const binary = call.body.request.responseMode === 'base64';
+        const buf = Buffer.from(result.data, binary ? 'base64' : 'utf8');
+        if (binary && buf.toString('base64') !== result.data) throw Error('INVALID_RESPONSE');
+        writeFileSync(call.output, buf);
+        result.data = { savedTo: call.output, bytes: buf.byteLength, sha256: createHash('sha256').update(buf).digest('hex') };
+      }
       print(result);
     }
     return result?.outcome === 'denied' ? 3 : 0;

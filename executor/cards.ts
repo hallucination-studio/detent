@@ -1,5 +1,5 @@
 import { outbound, redactOutbound, type OutboundPart } from '../gitlab/src/index.ts';
-import type { ActionProposal, ExecutionReceipt, GatewayActionRequest } from './contracts.ts';
+import type { ActionProposal, ExecutionReceipt, GatewayActionRequest, ReviewSummary } from './contracts.ts';
 import { canonical } from './seal.ts';
 
 function field(value: string, signingKey: string) {
@@ -41,6 +41,14 @@ function httpDetails(r: Extract<GatewayActionRequest, { carrier: 'http' }>, sign
   const text = JSON.stringify(material, null, 2).slice(0, 4096);
   return outbound.details('冻结请求参数（敏感值已脱敏）', [outbound.prose('~~~json\n' + text + '\n~~~')]);
 }
+function cliDetails(r: Extract<GatewayActionRequest, { carrier: 'cli' }>, signingKey: string): OutboundPart[] {
+  if (!r.bundle?.length) return [];
+  const lines = r.bundle.slice(0, 32).map(file => '- ' + field(file.path, signingKey) + ' · ' +
+    (file.mode ?? '100644') + ' · ' + Buffer.byteLength(file.content, file.encoding) + ' 字节');
+  if (r.bundle.length > 32) lines.push('另有 ' + (r.bundle.length - 32) + ' 个文件未列出。');
+  return outbound.details('冻结目录文件清单', [outbound.prose(lines.join('\n'))]);
+}
+
 function target(r: GatewayActionRequest) {
   switch (r.carrier) {
     case 'http': {
@@ -50,7 +58,7 @@ function target(r: GatewayActionRequest) {
     }
     case 'ssh': return [r.targetHost ?? r.serviceId, r.assetId, r.command].filter(Boolean).join(' ');
     case 'cli': return r.args.map((arg, i) => i && /^--[\w-]*(?:token|password|secret|key)$/i.test(r.args[i - 1])
-      ? '[redacted]' : JSON.stringify(arg)).join(' ');
+      ? '[redacted]' : JSON.stringify(arg)).join(' ') + (r.bundle?.length ? ' · 冻结目录 ' + r.bundle.length + ' 个文件' : '');
     case 'sql': return r.serviceId;
     case 'git': {
       const parts: (string | number)[] = [r.action];
@@ -70,7 +78,8 @@ function target(r: GatewayActionRequest) {
 }
 
 export function renderApprovalCard(p: ActionProposal, registered: boolean, signingKey: string,
-  progress?: { approvedCount: number; requiredCount: number }): OutboundPart[] {
+  progress?: { approvedCount: number; requiredCount: number },
+  review?: Pick<ReviewSummary, 'verdict' | 'summary' | 'findings' | 'escalated'>): OutboundPart[] {
   const safe = (s: string) => field(s, signingKey);
   const remaining = Math.max(0, (progress?.requiredCount ?? p.minApprovers) - (progress?.approvedCount ?? 0));
   const when = p.expiresAt.slice(0, 19).replace('T', ' ') + ' UTC';
@@ -82,9 +91,17 @@ export function renderApprovalCard(p: ActionProposal, registered: boolean, signi
     '**哪些边界已锁定**\n\n范围为 ' + safe(p.resourceScope) + '，仅授权请求 ' + safe(p.requestDigest.slice(0, 16)) + ' 一次。' +
       (p.baselineDigest ? '预检摘要为 ' + safe(p.baselineDigest.slice(0, 16)) + '，现场变化就停。' : ''),
     '**还有哪些没验证**\n\n' + safe(p.unknowns) + (p.rollbackHint ? ' 申请方建议的退路为 ' + safe(p.rollbackHint) + '。' : ' 尚未提供退路。'),
+    ...(review ? [
+      '**独立审查摘要**',
+      { pass: '独立审查通过', revise: '独立审查仍有阻塞意见（已达上限，已禁止自动放行，请人工裁决）',
+        inconclusive: '独立审查未完成（已禁止自动放行，请人工裁决）' }[review.verdict] + '。' + safe(review.summary),
+      ...review.findings.slice(0, 8).map(f => '- ' + (f.severity === 'blocking' ? '阻塞' : '提醒') +
+        (f.proposalId ? ' ' + safe(f.proposalId) : '') + ' · ' + safe(f.evidence) + '。建议 ' + safe(f.recommendation)),
+    ] : []),
     instructions,
   ];
-  const extra = p.frozenRequest.carrier === 'http' ? httpDetails(p.frozenRequest, signingKey) : [];
+  const extra = p.frozenRequest.carrier === 'http' ? httpDetails(p.frozenRequest, signingKey)
+    : p.frozenRequest.carrier === 'cli' ? cliDetails(p.frozenRequest, signingKey) : [];
   return [outbound.prose(body.join('\n\n')), ...extra, ...outbound.evidence(canonical(p), signingKey)];
 }
 

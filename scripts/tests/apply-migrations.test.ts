@@ -32,6 +32,12 @@ it('requires exactly one nonempty initial schema for the selected domain', () =>
     writeFileSync(sql, "SELECT 'a;b'; SELECT 1;");
     expect(load()).toEqual({ domain: 'executor', role: 'control',
       migrations: [{ id: '001_init', statements: ["SELECT 'a;b'", 'SELECT 1'] }] });
+    writeFileSync(join(dir, '003_next.sql'), 'SELECT 3');
+    expect(load).toThrow('INVALID_INITIAL_SCHEMA');
+    writeFileSync(join(dir, '002_add.sql'), '-- empty');
+    expect(load).toThrow('INVALID_INITIAL_SCHEMA');
+    writeFileSync(join(dir, '002_add.sql'), 'SELECT 2');
+    expect(load().migrations.map(m => m.id)).toEqual(['001_init', '002_add', '003_next']);
     writeFileSync(join(dir, '001_extra.sql'), 'SELECT 2');
     expect(load).toThrow('INVALID_INITIAL_SCHEMA');
   } finally { rmSync(root, { recursive: true, force: true }); }

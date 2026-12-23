@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DeepSeekHarness, type RunResult } from '@deepseek-ai/dsh-sdk-client';
+import { publicServiceSummary } from '../../colleague/engineering/context.ts';
 import { installProfile } from '../../colleague/profile.ts';
 import {
   RuntimeBridge,
@@ -522,8 +523,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const snapshots = repoSnapshots.length ? [join(root, 'repos')] : [];
     if (sharedExperienceDir) snapshots.push(sharedExperienceDir);
     const services = (config.serviceSummaries ?? []).filter(service => visible(service.level, identity.audience))
-      .map(({ id, kind, level, description, canWrite, origin, host, database, dialect }) =>
-        ({ id, kind, level, description, canWrite, origin, host, database, dialect }));
+      .map(publicServiceSummary);
 
     const container = !testDriver && driver.platform === 'linux';
     const profile = installProfile(sessionHome, plugins, container);
@@ -554,13 +554,18 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const clean = (raw: string) => redactOutbound(raw, credentials, true);
     const context = join(root, 'context.json');
     function updateContext(commitments: readonly string[]) {
+      const visibleProjects = !hub.isBootstrap ? Object.fromEntries(
+        Object.entries(projects).filter(([, p]) => visible(p.audience, identity.audience))
+          .map(([k, p]) => [k, { repos: p.repos, environments: Object.keys(p.environments) }]),
+      ) : undefined;
       const serialized = JSON.stringify({
         channel: identity.channel,
         permissionDomain: identity.permissionDomain,
         projectId: identity.projectId !== undefined ? String(identity.projectId) : 'hub',
         speakerId: identity.speakerId,
         audience: identity.audience,
-        hub: { revision, isBootstrap: hub.isBootstrap, path: driver.platform === 'linux' ? '/hub' : hubDir },
+        hub: { revision, isBootstrap: hub.isBootstrap, path: driver.platform === 'linux' ? '/hub' : hubDir,
+          ...(visibleProjects && Object.keys(visibleProjects).length > 0 && { projects: visibleProjects }) },
         services,
         ...(repoSnapshots.length > 0 && { repoSnapshots }),
         ...(repoSnapshotFailures.length > 0 && { repoSnapshotFailures }),
@@ -701,21 +706,33 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
           hasMessage: async (_sid, mid) => deliveryId !== undefined && seenDeliveries.has(mid),
           admitMessage: async (sid, mid, payload) => {
             checkAbort();
-            if (!signal) result = await runTurn(payload, sid, turnDeliveryId, mid);
-            else {
-              const stopped = Promise.withResolvers<never>();
-              const abort = () => {
-                stopped.reject(signal.reason ?? Error('ABORTED'));
-                void close().catch(() => undefined);
-              };
-              signal.addEventListener('abort', abort, { once: true });
-              try {
-                result = await Promise.race([runTurn(payload, sid, turnDeliveryId, mid), stopped.promise]);
-                checkAbort();
-              } finally {
-                signal.removeEventListener('abort', abort);
-              }
+            const stopped = Promise.withResolvers<never>();
+            const stop = (error: unknown) => {
+              stopped.reject(error);
+              void close().catch(() => undefined);
+            };
+            const abort = () => stop(signal?.reason ?? Error('ABORTED'));
+            signal?.addEventListener('abort', abort, { once: true });
+            let renewing: Promise<void> | undefined;
+            const heartbeat = setInterval(() => {
+              if (renewing) return;
+              // A caller-held lease has its own duration and renewal loop.
+              const check = turnLease ? sessionStore.verifyLease(sessionKey, writerOwner, currentEpoch)
+                : sessionStore.renewLease(sessionKey, writerOwner, currentEpoch, 60_000);
+              renewing = check.then(valid => {
+                if (!valid) throw Error('STALE_SESSION_LEASE');
+                renewing = undefined;
+              });
+              void renewing.catch(stop);
+            }, 20_000).unref();
+            try {
+              result = await Promise.race([runTurn(payload, sid, turnDeliveryId, mid), stopped.promise]);
+            } finally {
+              clearInterval(heartbeat);
+              signal?.removeEventListener('abort', abort);
+              await renewing;
             }
+            checkAbort();
             if (Date.now() >= expiresAt) throw Error('LAB_EXPIRED');
             if (deliveryId !== undefined) seenDeliveries.add(mid);
           },
@@ -748,7 +765,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
               checkAbort();
               if (leaseOk && shared) sessionStore.saveThread(partitionKey, currentEpoch, record);
               else if (leaseOk) sessionStore.save(partitionKey, currentEpoch, record);
-              else if (turnLease) throw Error('STALE_SESSION_LEASE');
+              else throw Error('STALE_SESSION_LEASE');
             }
           },
           markAdmitted: async () => undefined,

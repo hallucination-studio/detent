@@ -345,6 +345,18 @@ export async function runPreflight(config: Config = {}, opts: Options = {}) {
     return result.status === 'ok';
   }
 
+  const legacy = ['DETENT_CARD_KEY', 'DETENT_CHANGE_KEY', 'DETENT_CONNECTIONS', 'DETENT_CONNECTIONS_FILE', 'DETENT_TARGETS'];
+  if (legacy.some(key => env[key])) checks.push({ name: 'legacy_env', status: 'fail', code: 'LEGACY_ENV_KEY', latencyMs: 0 });
+  if (env.DETENT_EXECUTOR_URL) await check('remote_executor', 'INVALID_EXECUTOR_CONFIG', () => {
+    if (!env.DETENT_EXECUTOR_TOKEN?.trim() || (env.BOT_TURN_KEY?.trim().length ?? 0) < 32)
+      throw Error('INVALID_EXECUTOR_CONFIG');
+  });
+  for (const key of ['DETENT_SIGNING_KEY', 'DETENT_LEDGER_KEY']) {
+    const value = env[key]?.trim();
+    if (value !== undefined) await check(key, 'INVALID_EXECUTOR_KEY', () => {
+      if ((key === 'DETENT_LEDGER_KEY' ? Buffer.byteLength(value) : value.length) < 32) throw Error('INVALID_EXECUTOR_KEY');
+    });
+  }
   await check('keyring', 'INVALID_KEYRING', () => checkKeyring(env));
   await check('DETENT_ROOT_OWNERS', 'INVALID_ROOT_OWNERS', () => {
     const raw = env.DETENT_ROOT_OWNERS?.trim() ?? '';

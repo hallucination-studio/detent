@@ -3,19 +3,21 @@ import { existsSync, mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { equal, jsonBody, listen } from '../../executor/server.ts';
+import { digest } from '../../executor/seal.ts';
 import { classification, visible, type ApprovalLocation, type ActionProposal,
-  type ExecutionReceipt } from '../../executor/contracts.ts';
+  type ExecutionReceipt, type ReviewSummary } from '../../executor/contracts.ts';
 import { GitLabClient, internalNote, NotSent, signedReply, verifyReply, type Note, type Topic } from '../../gitlab/src/index.ts';
 import { assemble, signPreassembled, verifyPreassembled } from '../../gitlab/src/outbound.ts';
 import { caseIdentity, roomPartition, type Colleague, type Partition } from '../colleague.ts';
-import { parseShortCodeReply, rejectReply, lookupReply } from '../../gitlab/src/approvals.ts';
-import { createChannelEngine, tryDelegatedAutoApprove } from '../engine.ts';
+import { parseDecisionBatch } from '../../gitlab/src/approvals.ts';
+import { createChannelEngine, tryDelegatedAutoApprove, type ChannelEngineOptions } from '../engine.ts';
 import {
   classifyReviewTier, formatChangeRequestPrompt, formatThreadCommentContext,
   type InboundEventKind, type PriorityTier, type TurnPriorityGate,
 } from '../events.ts';
 import { formatTimestampInZone, mergeBotLabel, type BotLabelPrefix } from '../labels.ts';
 import { deliveries, restrictedProgress } from './delivery.ts';
+import { resolveRepairBlockedTopic, resolveUnattendedTarget } from './automation.ts';
 import type { DeliveryOutbox, MysqlWebhookInbox, OutboxRecord, ReconcileQueue } from '../../executor/relay/control-plane.ts';
 import type { SealBackend } from '../../executor/seal.ts';
 import type { ArtifactStore } from '../../executor/artifact-store.ts';
@@ -108,6 +110,7 @@ export async function backfillVisibleHistory(
 }
 
 interface Options extends RelayOptions {
+  acceptSchedule?: ChannelEngineOptions['acceptSchedule'];
   sharedThreadSessions?: boolean;
   priorityGate?: TurnPriorityGate;
   maxConcurrentTurns?: number;
@@ -187,28 +190,63 @@ export function webhook(options: Options) {
     return a.verified && a.level === owner.audience;
   }
 
+  const NEVER_SENT_OUTBOX_ERRORS = new Set([
+    'AUDIENCE_CHANGED', 'WRONG_TARGET', 'WRONG_CHANNEL', 'REPLY_CHANGED', 'PRE_SEND_FAILED', 'NOT_SENT',
+  ]);
+
   async function deliverOutboxItem(item: OutboxRecord): Promise<string | undefined> {
     const p = item.payload;
-    const targetProject = id.parse(Number(p.projectId));
-    const owner = p.owner as Partition;
-    const sourceNoteId = id.optional().parse(p.sourceNoteId);
-    if (item.permissionDomain !== permissionDomain || !owner || !await verifyRoomOrigin(owner, { sourceNoteId }))
-      throw Error('AUDIENCE_CHANGED');
-    const topic = p.topic as Topic;
-    const internal = Boolean(p.internal);
-    const discussionId = typeof p.discussionId === 'string' ? p.discussionId : undefined;
-    if (owner.topic !== topic.kind + '/' + topic.iid || owner.internal !== internal ||
-        Number(owner.projectId) !== targetProject || owner.threadScope !== (discussionId ? 'discussion/' + discussionId : 'timeline'))
-      throw Error('WRONG_TARGET');
-    const body = verifyPreassembled(z.string().parse(p.body), z.string().parse(p.bodyMac), signingKey, [options.secret]);
-    const expected = verifyReply(String(p.body), signingKey);
+    const uncertain = item.attempts > 1 && !NEVER_SENT_OUTBOX_ERRORS.has(item.lastError ?? '');
+    const preSend = async <T>(fn: () => T | Promise<T>): Promise<T> => {
+      try { return await fn(); }
+      catch (err) {
+        if (uncertain) throw Error('UNCONFIRMED');
+        const code = err instanceof Error ? err.message : '';
+        throw Error(NEVER_SENT_OUTBOX_ERRORS.has(code) ? code : 'PRE_SEND_FAILED');
+      }
+    };
+    const { targetProject, topic, internal, discussionId, body, expected } = await preSend(async () => {
+      const projectNum = id.parse(Number(p.projectId));
+      const verifiedBody = verifyPreassembled(z.string().parse(p.body), z.string().parse(p.bodyMac), signingKey, [options.secret]);
+      const meta = verifyReply(String(p.body), signingKey);
+      if (p.repairBlocked === true) {
+        if (item.permissionDomain !== permissionDomain || Boolean(p.internal) || p.noteId ||
+            meta?.phase !== 'sealed' || meta.status !== 'blocked') throw Error('WRONG_TARGET');
+        const branch = z.string().min(1).parse(p.branch);
+        const audience = classification.parse(p.audience);
+        if (meta.conversationRef !== digest(['repair', projectNum, branch])) throw Error('WRONG_TARGET');
+        const resolved = await resolveRepairBlockedTopic(client, projectNum, branch, audience, allowed);
+        if (!resolved.ok) throw Error(resolved.code);
+        return { targetProject: projectNum, topic: resolved.topic, internal: false,
+          discussionId: undefined, body: verifiedBody, expected: meta };
+      }
+      const owner = p.owner as Partition;
+      const sourceNoteId = id.optional().parse(p.sourceNoteId);
+      if (item.permissionDomain !== permissionDomain || !owner || !await verifyRoomOrigin(owner, { sourceNoteId }))
+        throw Error('AUDIENCE_CHANGED');
+      const targetTopic = p.topic as Topic;
+      const isInternal = Boolean(p.internal);
+      const discId = typeof p.discussionId === 'string' ? p.discussionId : undefined;
+      if (owner.channel === 'schedule' || owner.channel === 'webhook') {
+        if (!options.currentGovernance || isInternal || p.noteId || meta?.phase !== 'sealed') throw Error('WRONG_TARGET');
+        const target = await resolveUnattendedTarget({ room: owner, client, allowedProjectIds: allowed, gateway: brain.gateway,
+          currentGovernance: options.currentGovernance }, projectId, z.string().min(1).optional().parse(p.proposalId));
+        if (!target || target.projectId !== projectNum || target.topic.kind !== targetTopic.kind || target.topic.iid !== targetTopic.iid ||
+            target.discussionId !== discId || meta.conversationRef !== digest([owner, projectNum, targetTopic, discId]))
+          throw Error('WRONG_TARGET');
+      } else if (owner.topic !== targetTopic.kind + '/' + targetTopic.iid || owner.internal !== isInternal ||
+          Number(owner.projectId) !== projectNum || owner.threadScope !== (discId ? 'discussion/' + discId : 'timeline'))
+        throw Error('WRONG_TARGET');
+      return { targetProject: projectNum, topic: targetTopic, internal: isInternal,
+        discussionId: discId, body: verifiedBody, expected: meta };
+    });
     if (p.noteId) {
-      const current = await client.getNote(targetProject, topic, id.parse(Number(p.noteId)));
+      const current = await preSend(() => client.getNote(targetProject, topic, id.parse(Number(p.noteId))));
       const meta = verifyReply(current.body, signingKey);
       if (!meta || current.author.id !== botId || internalNote(current) !== internal ||
-          expected && expected.turnRef !== meta.turnRef) throw Error('REPLY_CHANGED');
+          expected && expected.turnRef !== meta.turnRef) throw Error(uncertain ? 'UNCONFIRMED' : 'REPLY_CHANGED');
       if (meta.phase === 'sealed') return String(current.id);
-    } else if (item.attempts > 1) {
+    } else if (uncertain) {
       const notes = discussionId ? (await client.getDiscussion(targetProject, topic, discussionId)).notes
         : await client.listNotes(targetProject, topic);
       const prior = notes.find(n => n.author.id === botId && internalNote(n) === internal &&
@@ -216,12 +254,17 @@ export function webhook(options: Options) {
       if (prior) return String(prior.id);
       throw Error('UNCONFIRMED');
     }
-    const note = p.noteId
-      ? await client.updateNote(targetProject, topic, id.parse(Number(p.noteId)), body, internal, discussionId)
-      : discussionId
-        ? await client.replyDiscussion(targetProject, topic, discussionId, body, internal)
-        : await client.createNote(targetProject, topic, body, internal);
-    return String(note.id);
+    try {
+      const note = p.noteId
+        ? await client.updateNote(targetProject, topic, id.parse(Number(p.noteId)), body, internal, discussionId)
+        : discussionId
+          ? await client.replyDiscussion(targetProject, topic, discussionId, body, internal)
+          : await client.createNote(targetProject, topic, body, internal);
+      return String(note.id);
+    } catch (err) {
+      if (!uncertain && err instanceof NotSent) throw Error('NOT_SENT');
+      throw err;
+    }
   }
 
   let engineRef: ReturnType<typeof createChannelEngine>;
@@ -236,6 +279,9 @@ export function webhook(options: Options) {
       ...options,
       allowedProjectIds: allowed,
       onCardSettled: (c, result, meta) => engineRef.settleProposalAndContinue(c, result, meta),
+      onCardRejected: (c, rejectedBy, reason, meta) => engineRef.settleRejectionAndContinue(c,
+        { rejectedBy, reason, rejectedAt: new Date().toISOString() }, meta),
+      onBatchSettled: (items, meta) => engineRef.settleBatchAndContinue(items, meta),
       cardKey: z.string().min(32).parse(options.cardKey),
     },
     brain.gateway,
@@ -261,6 +307,7 @@ export function webhook(options: Options) {
     pollIntervalMs: options.pollIntervalMs,
     drainIntervalMs: options.drainIntervalMs,
     reconcilePollMs: options.reconcilePollMs,
+    acceptSchedule: options.acceptSchedule,
     wakeupChannels: ['gitlab', 'schedule', 'webhook'],
     checkLiveWatch: options.checkLiveWatch,
     canPollWatch: events.canPollWatch,
@@ -323,10 +370,17 @@ export function webhook(options: Options) {
       const action = attrs.action;
       if (action === 'merge' || action === 'close') {
         active?.controller.abort(Error('MR_TERMINAL'));
+        await events.mergeRequest(event);
         return;
       }
       if (closing || action !== 'open' && action !== 'update') return;
       const headSha = attrs.last_commit?.id;
+      if (user.id === botId) {
+        if (action === 'update' && headSha && active && active.headSha !== headSha) {
+          active.controller.abort(Error('MR_SUPERSEDED'));
+        }
+        return;
+      }
       if (action === 'update' && (!headSha || active?.headSha === headSha || !active && attrs.oldrev === headSha)) return;
       if (active && action === 'open') return;
       const controller = new AbortController();
@@ -393,18 +447,22 @@ export function webhook(options: Options) {
     }
     const room: Partition = { channel: 'gitlab', permissionDomain, projectId, topic: topic.kind + '/' + topic.iid,
       speakerId: String(user.id), audience, internal, threadScope: discussionId ? 'discussion/' + discussionId : 'timeline' };
-    const approval = parseShortCodeReply(original.body);
-    const rejection = rejectReply(original.body);
-    const code = approval ?? rejection ?? lookupReply(original.body);
-    if (code) {
+    const decision = parseDecisionBatch(original.body);
+    if (decision) {
       if (!delivery || !discussionId) throw Error('WRONG_THREAD');
-      return delivery.reply(code, approval ? 'approve' : rejection ? 'reject' : 'inspect', room, attrs.id, check);
+      const { proposalIds, kind, reason } = decision;
+      if (proposalIds.length === 1) await delivery.reply(proposalIds[0], kind, room, attrs.id, check, reason);
+      else await delivery.batchReply(proposalIds, kind, room, attrs.id, check, reason);
+      return;
     }
     if (options.requireMention && options.botUsername) {
       const escaped = options.botUsername.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const noteText = original.body;
       const mentioned = new RegExp('(?:^|[^\\w@])@' + escaped + '(?![\\w-])', 'i').test(noteText);
       if (!mentioned) return;
+    }
+    if (!issue && !discussionId && !internal) {
+      reviews.get(projectId + ':mr/' + topic.iid)?.controller.abort(Error('MR_HUMAN_TURN'));
     }
 
     const mr = issue ? undefined : await Promise.resolve().then(() => client.getMergeRequest?.(projectId, topic.iid))
@@ -461,9 +519,12 @@ export function webhook(options: Options) {
         if (running) {
           await check();
           const current = await client.getNote(projectId, topic, running.id);
-          if (current.author.id !== botId || current.id !== running.id || current.body !== running.body ||
-              internalNote(current) !== internal || verifyReply(current.body, signingKey)?.phase !== 'running')
+          const currentMeta = verifyReply(current.body, signingKey);
+          if (current.author.id !== botId || current.id !== running.id ||
+              internalNote(current) !== internal || !currentMeta ||
+              currentMeta.turnRef !== turnRef || currentMeta.conversationRef !== conversationRef)
             throw Error('REPLY_CHANGED');
+          if (currentMeta.phase === 'sealed') return current;
           await check();
           if (options.outbox) {
             const rendered = assemble(parts, [options.secret]);
@@ -538,22 +599,25 @@ export function webhook(options: Options) {
       }
       let output: string;
       let status: 'done' | 'blocked' | 'waiting_approval' = 'done';
-      const proposals = new Map<string, ExecutionReceipt | undefined>();
+      const proposals = new Map<string, { receipt?: ExecutionReceipt; review?: ReviewSummary }>();
       try {
         signal?.throwIfAborted();
         if (options.relay && (opts?.kind === 'thread_comment' || opts?.kind === 'work_item')) {
           const record = await options.relay.findCaseByIdentity(caseIdentity(room, { sharedThread: options.sharedThreadSessions }));
-          if (record?.status === 'BLOCKED') {
+          if (record) {
             await check();
             signal?.throwIfAborted();
-            await options.relay.reopenBlockedCase(record.caseId, 'human-turn');
+            await options.relay.clearRejectedDigests?.(record.caseId);
+            await options.relay.reopenWaitingCase?.(record.caseId);
+            if (record.status === 'BLOCKED') await options.relay.reopenBlockedCase(record.caseId, 'human-turn');
           }
         }
         // An automatic review cannot turn proposed changes into approvals or writes.
         const onProposal = opts?.kind === 'change_request' ? undefined :
-          (id: string, result: { receipt?: ExecutionReceipt }) => proposals.set(id, result.receipt);
+          (id: string, { receipt, review }: { receipt?: ExecutionReceipt; review?: ReviewSummary }) =>
+            proposals.set(id, { receipt, review });
         output = await brain.ask(room, effectiveInput, verify, onProposal, sourceNoteId,
-          { signal, sharedThreadSessions: options.sharedThreadSessions, readOnly: opts?.kind === 'change_request' });
+          { signal, reviewInput: input, sharedThreadSessions: options.sharedThreadSessions, readOnly: opts?.kind === 'change_request' });
       } catch (err) {
         const code = err instanceof Error ? err.message : String(err);
         proposals.clear();
@@ -583,19 +647,21 @@ export function webhook(options: Options) {
         const reason = signal.reason?.message;
         output = reason === 'MR_TERMINAL' ? 'MR 已合并或关闭，自动评审已结束。'
           : reason === 'MR_SUPERSEDED' ? 'MR 已更新至新提交，旧评审已自动终止。'
+          : reason === 'MR_HUMAN_TURN' ? '已有新的评论请求，自动评审已结束。'
           : reason === 'ISSUE_CLOSED' ? 'Issue 已关闭，本轮处理已结束。'
           : reason === 'ISSUE_SUPERSEDED' ? 'Issue 已有新请求，旧处理已终止。'
           : '服务正在关闭，本轮评审未完成。';
-        status = ['MR_TERMINAL', 'MR_SUPERSEDED', 'ISSUE_CLOSED', 'ISSUE_SUPERSEDED'].includes(reason) ? 'done' : 'blocked';
+        status = ['MR_TERMINAL', 'MR_SUPERSEDED', 'MR_HUMAN_TURN', 'ISSUE_CLOSED', 'ISSUE_SUPERSEDED'].includes(reason) ? 'done' : 'blocked';
         proposals.clear();
       }
       let hidden = false;
-      if (delivery && brain.gateway) for (const [id, dispatched] of proposals) {
+      const gated: { proposalId: string; review?: ReviewSummary }[] = [];
+      if (delivery && brain.gateway) for (const [id, entry] of proposals) {
         const proposal = await brain.gateway.proposal(id);
         if (JSON.stringify(caseIdentity(proposal.owner)) !== JSON.stringify(caseIdentity(room))) throw Error('OWNER_CHANGED');
         const settle = (p: ActionProposal, receipt: ExecutionReceipt) =>
           engineRef.settleProposalAndContinue(p, receipt, { sourceNoteId });
-        const receipt = dispatched ?? await brain.gateway.receipt(id);
+        const receipt = entry.receipt ?? await brain.gateway.receipt(id);
         if (receipt && receipt.status !== 'waiting') {
           await settle(proposal, receipt);
           if (!visible(proposal.level, room.audience)) hidden = true;
@@ -604,16 +670,26 @@ export function webhook(options: Options) {
         }
         const caseRecord = await options.relay?.findCaseByIdentity(caseIdentity(room, { sharedThread: options.sharedThreadSessions }));
         const delegated = await tryDelegatedAutoApprove({
-          gateway: brain.gateway, proposal, caseRecord, beforeCommit: check, settle,
+          gateway: brain.gateway, proposal, caseRecord, review: entry.review, beforeCommit: check, settle,
         });
         if (delegated) {
           if (!visible(proposal.level, room.audience)) hidden = true;
           else if (delegated.status !== 'confirmed') status = 'blocked';
           continue;
         }
-        const current = await delivery.preview(id, room, check, false, sourceNoteId);
-        if (current === 'restricted') { hidden = true; continue; }
-        if (status === 'done' || current === 'blocked') status = current;
+        gated.push({ proposalId: id, review: entry.review });
+      }
+      if (delivery && gated.length) {
+        const statuses = gated.length > 1 ? await delivery.previewBatch(gated, room, check, sourceNoteId)
+          : [await delivery.preview(gated[0].proposalId, room, check, false, sourceNoteId, undefined, gated[0].review)];
+        if (options.relay && statuses.some(value => value === 'waiting_approval' || value === 'restricted')) {
+          const record = await options.relay.findCaseByIdentity(caseIdentity(room, { sharedThread: options.sharedThreadSessions }));
+          if (record) await options.relay.markCaseWaitingApproval?.(record.caseId);
+        }
+        for (const current of statuses) {
+          if (current === 'restricted') { hidden = true; continue; }
+          if (status === 'done' || current === 'blocked') status = current;
+        }
       }
       if (hidden) {
         await send(restrictedProgress);
@@ -647,11 +723,11 @@ export function webhook(options: Options) {
   }, {
     limiter: engineRef.limiter,
     async previewProposal(proposalId: string, owner: Partition, verify: () => Promise<boolean>,
-      notifyOrigin = true, sourceNoteId?: number, fallbackLocation?: ApprovalLocation) {
+      notifyOrigin = true, sourceNoteId?: number, fallbackLocation?: ApprovalLocation, review?: ReviewSummary) {
       if (!delivery) throw Error('MISSING_GATEWAY');
       const check = async () => { if (!await verify()) throw Error('AUDIENCE_CHANGED'); };
       await check();
-      const status = await delivery.preview(proposalId, owner, check, notifyOrigin, sourceNoteId, fallbackLocation);
+      const status = await delivery.preview(proposalId, owner, check, notifyOrigin, sourceNoteId, fallbackLocation, review);
       return status === 'done' ? undefined : status;
     },
     poll: engineRef.pollWatches,

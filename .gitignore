@@ -7,3 +7,6 @@ dist/
 coverage/
 /tmp/
 .cache/
+
+e2e/.env.e2e
+.cache/e2e-state/

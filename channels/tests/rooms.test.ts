@@ -1,4 +1,8 @@
+import { Agent, createServer } from 'node:http';
+import type { Socket } from 'node:net';
+import { duplexPair } from 'node:stream';
 import type { GatewayService } from '../../executor/contracts.ts';
+import * as sockets from '../../executor/gateway/socket-server.ts';
 vi.mock('../../executor/lab/workspace.ts', () => ({ openLab: vi.fn() }));
 import { expect, it, vi } from 'vitest';
 import * as executor from '../../executor/lab/workspace.ts';
@@ -41,12 +45,12 @@ it('skips a busy oldest room, evicts the next idle one and never allocates a sev
 const owner: Partition = { channel: 'gitlab', permissionDomain: 'ops', projectId: 'svc', speakerId: 'alice',
   audience: 'internal', internal: false, topic: 'mr/1', threadScope: 'timeline' };
 
-function mockRooms(run: (input: string, signal?: AbortSignal) => Promise<void>) {
+function mockRooms(run: (input: string, signal?: AbortSignal, commitments?: unknown) => Promise<void>) {
   const close = vi.fn(async () => undefined);
   const open = vi.spyOn(executor, 'openLab').mockImplementation(async () => ({
     expiresAt: Date.now() + 60_000,
     async run(input: string, _commitments: unknown, _deliveryId: unknown, _lease: unknown, signal?: AbortSignal) {
-      await run(input, signal);
+      await run(input, signal, _commitments);
       return { finishReason: 'completed', finalResponse: 'answer' };
     },
     clean: (s: string) => s, close,
@@ -105,7 +109,117 @@ it('waits for Lab capacity, cancels a waiter and drops an aborted active room', 
   } finally { release.resolve(); await brain.close(); }
 });
 
+// Keep the real listener whenever available. Under Seatbelt exercise the same HTTP parser,
+// session tokens and gateway handler over a paired stream, including revocation on close.
+function roomTransport() {
+  const start = sockets.startGatewaySocketServer;
+  const agents = new Map<string, Agent>();
+  vi.spyOn(sockets, 'startGatewaySocketServer').mockImplementation(async options => {
+    try { return await start(options); }
+    catch (error) {
+      const e = error as NodeJS.ErrnoException;
+      if (e.code !== 'EPERM' || e.syscall !== 'listen') throw error;
+    }
+    const { gateway, signingKey, socketPath, watch } = options;
+    const handler = sockets.createGatewaySocketHandler(gateway, signingKey, watch, options.proposalControl);
+    const server = createServer((req, res) => {
+      handler.handle(req, res).catch(() => res.destroy());
+    });
+    const agent = new Agent();
+    agent.createConnection = () => {
+      const [client, peer] = duplexPair();
+      server.emit('connection', peer);
+      return client as Socket;
+    };
+    agents.set(socketPath, agent);
+    return { socketPath, issueSessionToken: handler.issueSessionToken, revokeSessionToken: handler.revokeSessionToken,
+      async close() {
+        handler.clear();
+        agents.delete(socketPath);
+        agent.destroy();
+        server.closeAllConnections();
+      } };
+  });
+  return (socketPath: string) => agents.get(socketPath);
+}
+
+it('withdraws only pending proposals from the current turn and keeps canceled IDs out of approvals', async () => {
+  const transport = roomTransport();
+  const { request } = await import('node:http');
+  const { proposal, receipt } = await import('./fixtures.ts');
+  const p = proposal({ id: 'D-1234ABCD', owner, environment: 'prod' });
+  const next = proposal({ owner, environment: 'prod' });
+  let state = 'pending';
+  const gateway = {
+    listServices: () => [],
+    dispatch: () => ({ outcome: 'gated', tier: 'GATED', proposal: state === 'next' ? next : p }),
+    proposal(id: string) {
+      if (id === next.id) return next;
+      if (id !== p.id) throw Error('MISSING');
+      if (state === 'foreign') return { ...p, sessionId: 'other' };
+      if (state === 'hidden') return { ...p, level: 'restricted' };
+      if (state === 'other') return { ...p, owner: { ...owner, speakerId: 'other' } };
+      return p;
+    },
+    receipt: () => state === 'settled' ? receipt(p) : undefined,
+    bound: () => state === 'bound', voted: () => state === 'voted', votes: () => state === 'partial' ? [{}] : [],
+  };
+  const { open } = mockRooms(async (input, _signal, commitments) => {
+    const { gatewaySocket: socketPath, gatewayToken } = open.mock.calls[0][0];
+    function call(path: string, method = 'GET') {
+      return new Promise<{ code: number; body: unknown }>((resolve, reject) => {
+        const req = request({ socketPath, agent: transport(socketPath!), path: '/v1/' + path, method,
+          headers: { authorization: 'Bearer ' + gatewayToken, 'content-type': 'application/json' } }, res => {
+          let raw = '';
+          res.setEncoding('utf8');
+          res.on('data', chunk => { raw += chunk; });
+          res.on('end', () => resolve({ code: res.statusCode!, body: JSON.parse(raw) }));
+        });
+        req.on('error', reject);
+        req.end(path === 'dispatch' ? JSON.stringify({ request: p.frozenRequest }) : undefined);
+      });
+    }
+    const status = () => call('receipt/' + p.id);
+    const cancel = (id = p.id) => call('cancel/' + id, 'POST');
+    const refused = { code: 409, body: { error: 'NOT_PENDING_IN_TURN' } };
+    if (input === 'resume') {
+      expect(commitments).toEqual([next.id + '(project=app,environment=prod) waiting']);
+      expect(await cancel(next.id)).toEqual(refused);
+      expect(await status()).toMatchObject({ body: { status: 'canceled' } });
+      return;
+    }
+    expect(await cancel()).toEqual(refused);
+    expect(await call('dispatch', 'POST')).toMatchObject({ code: 200 });
+    const scope = { proposalId: p.id, project: 'app', environment: 'prod', resourceScope: p.resourceScope };
+    expect(await status()).toEqual({ code: 200, body: { ...scope, status: 'waiting' } });
+    const missing = { code: 404, body: { error: 'NOT_FOUND' } };
+    expect(await call('receipt/D-FFFFFFFF')).toEqual(missing);
+    expect(await cancel('D-FFFFFFFF')).toEqual(missing);
+    for (state of ['foreign', 'hidden', 'other']) {
+      expect(await status()).toEqual(missing);
+      expect(await cancel()).toEqual(missing);
+    }
+    for (state of ['bound', 'voted', 'partial', 'settled'])
+      expect(await cancel()).toEqual({ code: 409, body: { error: 'ALREADY_BOUND_OR_SETTLED' } });
+    expect(await status()).toMatchObject({ body: { status: 'confirmed' } });
+    state = 'pending';
+    expect(await cancel()).toEqual({ code: 200, body: { proposalId: p.id, status: 'canceled', canceled: true } });
+    expect(await status()).toEqual({ code: 200, body: { ...scope, status: 'canceled' } });
+    expect(await cancel()).toEqual(refused);
+    state = 'next';
+    expect(await call('dispatch', 'POST')).toMatchObject({ code: 200 });
+  });
+  const brain = new Colleague({ apiKey: 'unused' }, gateway as unknown as GatewayService);
+  const onProposal = vi.fn();
+  try {
+    await brain.ask(owner, 'start', async () => true, onProposal);
+    expect(onProposal).toHaveBeenCalledExactlyOnceWith(next.id, expect.objectContaining({ proposal: next }));
+    await brain.ask(owner, 'resume', async () => true);
+  } finally { await brain.close(); }
+});
+
 it('pins gateway dispatch to the active room and returns gated proposals with their receipt', async () => {
+  const transport = roomTransport();
   const { request: httpRequest } = await import('node:http');
   const { proposal, receipt } = await import('./fixtures.ts');
   const p = proposal({ owner });
@@ -114,7 +228,7 @@ it('pins gateway dispatch to the active room and returns gated proposals with th
   const listServices = vi.fn(async () => []);
   async function postDispatch(socketPath: string, token: string) {
     return new Promise<{ status: number; body: unknown }>((resolve, reject) => {
-      const req = httpRequest({ socketPath, path: '/v1/dispatch', method: 'POST',
+      const req = httpRequest({ socketPath, agent: transport(socketPath), path: '/v1/dispatch', method: 'POST',
         headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' } }, res => {
         let raw = '';
         res.setEncoding('utf8');
@@ -148,6 +262,7 @@ it('pins gateway dispatch to the active room and returns gated proposals with th
 });
 
 it('persists a GATED receipt even if the Lab fails to finish its turn', async () => {
+  const transport = roomTransport();
   const { request: httpRequest } = await import('node:http');
   const { proposal, receipt } = await import('./fixtures.ts');
   const p = proposal({ owner }), r = receipt(p, 'unknown');
@@ -158,7 +273,7 @@ it('persists a GATED receipt even if the Lab fails to finish its turn', async ()
   const { open } = mockRooms(async () => {
     const config = open.mock.calls[0][0] as executor.LabConfig;
     await new Promise<void>((resolve, reject) => {
-      const req = httpRequest({ socketPath: config.gatewaySocket!, path: '/v1/dispatch', method: 'POST',
+      const req = httpRequest({ socketPath: config.gatewaySocket!, agent: transport(config.gatewaySocket!), path: '/v1/dispatch', method: 'POST',
         headers: { authorization: 'Bearer ' + config.gatewayToken!, 'content-type': 'application/json' } }, res => {
         res.resume();
         res.on('end', () => resolve());

@@ -26,6 +26,7 @@
     "runtime/**/*.ts",
     "gitlab/**/*.ts",
     "scripts/**/*.ts",
+    "e2e/**/*.ts",
     "colleague/**/*.ts",
     "executor/**/*.ts",
     "channels/**/*.ts",

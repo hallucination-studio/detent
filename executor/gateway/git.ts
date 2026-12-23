@@ -1,8 +1,8 @@
 import { allowsPath, isValidRepoPath, sanitizeMrText } from '../connectors/git.ts';
 import { checkedPath } from '../connectors/http.ts';
-import { queryString, responseBytes } from '../connectors/types.ts';
+import { queryString, redactSecretsOnly, responseBytes } from '../connectors/types.ts';
 import { EMPTY_REPO_REVISION, type GatewayActionRequest, type HubAutoApproveRule } from '../contracts.ts';
-import { guardHeaders, send, type ExchangeResult, type WriteGuards } from '../exchange/http.ts';
+import { errorResponse, guardHeaders, send, type ExchangeResult, type WriteGuards } from '../exchange/http.ts';
 import type { Service } from '../keyring/index.ts';
 import { parseSafeJson } from '../seal.ts';
 import { gitReadPath, isHubRepo, isProtected, type HubRepoIds } from './classifier.ts';
@@ -10,14 +10,17 @@ import { gitReadPath, isHubRepo, isProtected, type HubRepoIds } from './classifi
 type GitRequest = Extract<GatewayActionRequest, { carrier: 'git' }>;
 type Merge = Extract<GitRequest, { action: 'merge_mr' }>;
 type Rule = Extract<HubAutoApproveRule, { kind: 'gitlab_mr_merge' }>;
-type GitOptions = WriteGuards & { fetch?: typeof fetch; timeoutMs?: number; hubRepoIds?: HubRepoIds };
+type GitOptions = WriteGuards & {
+  binarySecrets?: () => readonly string[]; fetch?: typeof fetch; timeoutMs?: number; hubRepoIds?: HubRepoIds;
+};
 type Fields = Record<string, unknown>;
 const record = (value: unknown): Fields => value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
 const enc = (value: string | number) => encodeURIComponent(String(value));
 const project = (repo: string | number) => '/projects/' + enc(repo);
 
 async function api(s: Service<'git'>, path: string, opts: GitOptions, method = 'GET',
-  body?: Fields, query?: Record<string, string>): Promise<ExchangeResult> {
+  body?: Fields, query?: Record<string, string>,
+  mode?: Extract<GitRequest, { action: 'api_get' }>['responseMode']): Promise<ExchangeResult> {
   const read = method === 'GET' || method === 'HEAD';
   const token = read ? s.readToken : s.writeToken;
   if (!read && !token) throw Error('MISSING_WRITE_IDENTITY');
@@ -35,17 +38,32 @@ async function api(s: Service<'git'>, path: string, opts: GitOptions, method = '
     await opts.beforeSend?.();
   }
   const response = await send(opts.fetch ? { ...s, fetch: opts.fetch } : s, url, method, headers, payload,
-    AbortSignal.timeout(opts.timeoutMs ?? 30000), { ca: s.ca });
+    AbortSignal.timeout(opts.timeoutMs ?? 30000), { ca: s.ca }).catch(error => {
+    // Only connection setup errors prove that no request reached the target.
+    const cause = error?.cause ?? error;
+    if (['connect', 'getaddrinfo'].includes(cause?.syscall) &&
+        ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(cause.code))
+      throw Error('CONNECT_FAILED');
+    throw error;
+  });
   const result = { status: response.status, headers: response.headers };
-  if (!response.ok || method === 'HEAD') {
+  if (method === 'HEAD' || response.status < 200 || [204, 205, 304].includes(response.status)) {
     await response.body?.cancel();
     return { ...result, data: null };
   }
-  const raw = (await responseBytes(response, 8 << 20)).toString();
+  if (!response.ok) return errorResponse(response, 262144, false, undefined, s.allSecrets);
+  const bytes = await responseBytes(response, mode === 'base64' ? 64 << 20 : 8 << 20);
+  if (mode === 'base64') {
+    for (const secret of new Set([...s.allSecrets, ...(opts.binarySecrets?.() ?? [])]))
+      if (secret && bytes.includes(Buffer.from(secret))) throw Error('SECRET_LEAK_BLOCKED');
+    return { ...result, data: bytes.toString('base64') };
+  }
+  const raw = bytes.toString('utf8');
+  if (mode === 'text') return { ...result, data: redactSecretsOnly(raw, s.allSecrets) };
   let data: unknown = raw || null;
-  if (raw) {
+  if (raw || mode === 'json') {
     try { data = parseSafeJson(raw); }
-    catch (err) { if (!(err instanceof SyntaxError)) throw Error('INVALID_RESPONSE'); }
+    catch (err) { if (mode === 'json' || !(err instanceof SyntaxError)) throw Error('INVALID_RESPONSE'); }
   }
   return { ...result, data };
 }
@@ -150,7 +168,7 @@ export async function executeGitAction(s: Service<'git'>, r: GitRequest, options
     const path = gitReadPath(r.path);
     const full = r.repo !== undefined && !/^\/(?:projects|groups|repos)(?:\/|$)/.test(path)
       ? (s.provider === 'github' ? '/repos/' + String(r.repo).split('/').map(enc).join('/') : project(r.repo)) + path : path;
-    return api(s, full, options, 'GET', undefined, r.query);
+    return api(s, full, options, 'GET', undefined, r.query, r.responseMode);
   }
   if (s.provider !== 'gitlab') throw Error('UNSUPPORTED_GIT_ACTION');
   const root = 'repo' in r ? project(r.repo) : '';

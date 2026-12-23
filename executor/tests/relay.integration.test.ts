@@ -55,6 +55,74 @@ it('fences independent session writers and inbox leases, and scopes exact receip
     expect(second.dshMessageId).toBe(first.dshMessageId);
     await expect(relay.settleWakeup(first.wakeupId, 'a', first.generation, undefined, next)).rejects.toThrow('STALE_WAKEUP_LEASE');
     await peer.settleWakeup(second.wakeupId, 'b', second.generation, undefined, next);
+    const scheduled = await relay.ensureCase({ ...identity, originChannel: 'schedule', threadScope: 'daily', sessionId: 'daily' });
+    await relay.enqueueWakeup({ ...input, caseId: scheduled.caseId, dedupKey: 'daily' });
+    const filter = { ...scope, channels: ['schedule'] };
+    expect(await relay.claimNextWakeup('a', 1000, start, { ...filter, schedules: [] })).toBeUndefined();
+    expect(await relay.claimNextWakeup('a', 1000, start, { ...filter, schedules: [{ projectId: 'app', id: 'other' }] }))
+      .toBeUndefined();
+    expect(await peer.claimNextWakeup('b', 1000, start, { ...filter, schedules: [{ projectId: 'app', id: 'daily' }] }))
+      .toMatchObject({ caseId: scheduled.caseId });
+
+    const busy = await relay.ensureCase({ ...identity, threadScope: 'busy', sessionId: 'busy' });
+    const webhook = { kind: 'WEBHOOK' as const, payload: { source: 'test', summary: 'normal' } };
+    // Give lower tiers earlier timestamps, independent of the database clock's precision.
+    for (const [index, event] of [
+      { ...input, caseId: busy.caseId, dedupKey: 'busy' },
+      { ...webhook, caseId: scheduled.caseId, dedupKey: 'schedule' },
+      { ...webhook, caseId: c.caseId, dedupKey: 'normal' },
+      { ...input, dedupKey: 'approval' },
+    ].entries()) {
+      const { wakeup } = await relay.enqueueWakeup(event);
+      await db.client.execute('UPDATE inbox_wakeups SET created_at=? WHERE wakeup_id=?',
+        ['2026-01-02 11:00:0' + index + '.000', wakeup.wakeupId]);
+    }
+    const ready = { ...scope, channels: ['im', 'schedule'], excludeCaseIds: [busy.caseId] };
+    for (const dedupKey of ['approval', 'normal', 'schedule']) {
+      expect(await relay.claimNextWakeup('a', 1000, start, ready)).toMatchObject({ dedupKey });
+    }
+    expect(await relay.claimNextWakeup('a', 1000, start, ready)).toBeUndefined();
+    expect(await peer.claimNextWakeup('b', 1000, start, scope)).toMatchObject({ caseId: busy.caseId, dedupKey: 'busy' });
+  } finally { await db.close(); }
+});
+
+it('locks the review budget across writers and holds background callbacks until settlement', async () => {
+  const db = await createTestDatabase(migrations);
+  try {
+    const relay = new RelayStore(db.client), peer = new RelayStore(db.createClient());
+    const { caseId } = await relay.ensureCase(identity);
+    const rounds = await Promise.all([relay.advanceReviewRound(caseId), peer.advanceReviewRound(caseId)]);
+    expect(rounds.sort()).toEqual([1, 2]);
+    expect((await peer.ensureCase(identity)).budget.reviewRound).toBe(2);
+    const rejected = Array.from({ length: 9 }, (_, i) => String(i).repeat(64));
+    for (const id of rejected) await relay.recordRejectedDigest(caseId, id, 'x'.repeat(100));
+    const budget = (await peer.getCase(caseId))!.budget;
+    expect(budget.reviewRound).toBe(0);
+    expect(Object.keys(budget.rejectedDigests!)).toEqual(rejected.slice(1));
+    expect(budget.rejectedDigests?.[rejected[1]]).toBe('x'.repeat(64));
+    await peer.advanceReviewRound(caseId);
+    await relay.resetReviewCycle(caseId);
+    expect((await relay.getCase(caseId))?.budget).toEqual(budget);
+    await peer.clearRejectedDigests(caseId);
+    expect((await relay.getCase(caseId))?.budget.rejectedDigests).toBeUndefined();
+    const payload = { source: 'test', summary: 'guard' };
+    await relay.enqueueWakeup({ caseId, kind: 'WEBHOOK', dedupKey: 'background', payload });
+    await relay.markCaseWaitingApproval(caseId);
+    await relay.registerWatch(caseId, { watchId: 'new', kind: 'timer', targetId: 'test', createdAt: start, timeoutAt: next });
+    expect((await peer.getCase(caseId))?.status).toBe('WAITING_APPROVAL');
+    expect(await peer.findCasesByWatch({ ...scope, kind: 'timer', targetId: 'test' })).toMatchObject([{ caseId }]);
+    expect(await peer.claimNextWakeup('peer', 1000, start, scope)).toBeUndefined();
+    await relay.enqueueWakeup({ caseId, kind: 'APPROVAL_SETTLED', dedupKey: 'decision', payload });
+    expect(await peer.claimNextWakeup('peer', 1000, start, scope)).toMatchObject({ dedupKey: 'decision' });
+    expect(await relay.claimNextWakeup('worker', 1000, start, { caseId })).toBeUndefined();
+    await relay.reopenWaitingCase(caseId);
+    expect((await peer.getCase(caseId))?.status).toBe('WATCHING');
+    expect(await peer.claimNextWakeup('peer', 1000, start, scope)).toMatchObject({ dedupKey: 'background' });
+    await relay.markCaseWaitingApproval(caseId);
+    await peer.cancelWatch(caseId, 'new');
+    expect((await relay.getCase(caseId))?.status).toBe('WAITING_APPROVAL');
+    await peer.reopenWaitingCase(caseId);
+    expect((await relay.getCase(caseId))?.status).toBe('ACTIVE');
   } finally { await db.close(); }
 });
 
@@ -69,6 +137,9 @@ it('settles all and any barriers independently, and charges a maximum of three d
     }));
     await relay.registerWatches(c.caseId, watches);
     expect(await relay.listOpenWatches(64, scope)).toHaveLength(4);
+    expect(await relay.listDueOrOverdueWatches(start, 64, scope)).toHaveLength(0);
+    expect(await relay.listDueOrOverdueWatches(start, 64, { ...scope, includeKind: 'http_poll' }))
+      .toMatchObject([{ watch: { kind: 'http_poll' }, timedOut: false }]);
     expect(await relay.listOpenWatches(64, { ...scope, channels: [] })).toHaveLength(0);
     expect(await relay.findCasesByWatch({ ...scope, kind: 'gitlab_pipeline', repo: 'group/app' })).toHaveLength(1);
     const match = (id: string) => relay.satisfyWatch(c.caseId, id, {

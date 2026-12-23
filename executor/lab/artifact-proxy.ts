@@ -54,13 +54,34 @@ async function resolveAddress(url: URL, allowPrivateIps?: boolean) {
   return answers[0].address;
 }
 
-function allowedOrigins(origins: readonly string[]) {
-  return new Set(origins.map(raw => {
-    const url = URL.parse(raw);
-    if (!url || !['https:', 'http:'].includes(url.protocol) || url.href !== url.origin + '/' ||
-        url.hostname.includes('*')) throw Error('INVALID_PROXY_ORIGIN');
-    return url.origin;
-  }));
+function exactOrigin(raw: string) {
+  const url = URL.parse(raw);
+  if (!url || !/^https?:\/\/[^/?#@\\*\s]+\/?$/i.test(raw) || url.href !== url.origin + '/' ||
+      url.hostname.includes('*') || raw.replace(/\/$/, '').endsWith(':')) throw Error('INVALID_PROXY_ORIGIN');
+  return url.origin;
+}
+
+function compileOriginMatcher(origins: readonly string[]) {
+  const exact = new Set<string>();
+  const suffixes: URL[] = [];
+  let any = false;
+  for (const raw of origins) {
+    if (raw === '*') { any = true; continue; }
+    if (!raw.includes('*')) { exact.add(exactOrigin(raw)); continue; }
+    const match = /^(https?):\/\/\*\.([a-z0-9.-]+)(:\d+)?\/?$/i.exec(raw);
+    const url = match && URL.parse(raw);
+    if (!match || !url || !match[2].includes('.') || match[2].length > 253 ||
+        match[2].split('.').some(label => !/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)))
+      throw Error('INVALID_PROXY_ORIGIN');
+    suffixes.push(url);
+  }
+  return {
+    exact,
+    allowsHttps: any || suffixes.some(u => u.protocol === 'https:') || [...exact].some(o => o.startsWith('https:')),
+    matches: (url: URL) => (url.protocol === 'http:' || url.protocol === 'https:') &&
+      (any || exact.has(url.origin) || suffixes.some(u => url.protocol === u.protocol && url.port === u.port &&
+        url.hostname.endsWith(u.hostname.slice(1)) && url.hostname.length >= u.hostname.length)),
+  };
 }
 
 // Pin the socket to the checked address while keeping the origin for Host, SNI and TLS verification.
@@ -99,14 +120,14 @@ export function createArtifactProxyHandler(options: Omit<ProxyOptions, 'socketPa
       !Number.isSafeInteger(maxRedirects) || maxRedirects < 0 || maxRedirects > 5 ||
       !Number.isSafeInteger(maxCacheBytes) || maxCacheBytes < 0 ||
       !Number.isSafeInteger(idleTimeoutMs) || idleTimeoutMs < 1 || idleTimeoutMs > 2_147_483_647) throw Error('INVALID_PROXY_CONFIG');
-  const origins = allowedOrigins(options.allowedOrigins);
-  const internal = allowedOrigins(options.internalOrigins ?? []);
+  const origins = compileOriginMatcher(options.allowedOrigins);
+  const internal = new Set((options.internalOrigins ?? []).map(exactOrigin));
   const cache = options.cacheDir && maxCacheBytes ? diskCache(options.cacheDir, maxCacheBytes) : undefined;
   let locked = options.initiallyLocked === true;
   const external = new Set<() => void>();
   const auth = new Map<string, Readonly<Record<string, string>>>();
   for (const [origin, headers] of Object.entries(options.originHeaders ?? {})) {
-    if (!origins.has(origin) || Object.keys(headers).some(key =>
+    if (!origins.exact.has(origin) || Object.keys(headers).some(key =>
       /^(?:host|connection|upgrade|content-length|transfer-encoding|proxy-.*)$/i.test(key))) throw Error('INVALID_PROXY_HEADERS');
     if (Object.keys(headers).length) auth.set(origin, { ...headers });
   }
@@ -136,7 +157,7 @@ export function createArtifactProxyHandler(options: Omit<ProxyOptions, 'socketPa
       for (;;) {
         if (!url || url.username || url.password || url.hash || !['http:', 'https:'].includes(url.protocol) ||
             seen.has(url.href) || seen.size > maxRedirects) return res.writeHead(403).end();
-        if (!origins.has(url.origin)) return res.writeHead(403).end(locked && !internal.has(url.origin) ? LOCKED : undefined);
+        if (!origins.matches(url)) return res.writeHead(403).end(locked && !internal.has(url.origin) ? LOCKED : undefined);
         seen.add(url.href);
         // Construct each request afresh. Neither client credentials nor the previous hop's auth is inherited.
         const headers = auth.get(url.origin);
@@ -160,7 +181,7 @@ export function createArtifactProxyHandler(options: Omit<ProxyOptions, 'socketPa
         const upstream = options.fetch
           ? await options.fetch(url, { method, redirect: 'manual', credentials: 'omit', signal: controller.signal,
             ...(headers ? { headers } : {}) })
-          : await pinnedRequest(url, method, headers, controller.signal, options.allowPrivateIps);
+          : await pinnedRequest(url, method, headers, controller.signal, options.allowPrivateIps || internal.has(url.origin));
         controller.signal.throwIfAborted();
         timer.refresh();
         if (!upstream || upstream.redirected) return res.writeHead(403).end();
@@ -189,7 +210,10 @@ export function createArtifactProxyHandler(options: Omit<ProxyOptions, 'socketPa
           if (method === 'GET' && upstream.body) {
             for await (const chunk of upstream.body) {
               timer.refresh();
-              if ((total += chunk.byteLength) > maxBytes) return stop(413);
+              if ((total += chunk.byteLength) > maxBytes) {
+                await writer?.discard();
+                return stop(413);
+              }
               await writer?.write(chunk);
               await forward(chunk);
             }
@@ -231,7 +255,7 @@ export function createArtifactProxyHandler(options: Omit<ProxyOptions, 'socketPa
         external.add(block);
         client.once('close', () => external.delete(block));
       }
-      tunnel(url, client, head, origins, options);
+      tunnel(url, client, head, origins, { ...options, allowPrivateIps: options.allowPrivateIps || !outside });
     },
   });
 }
@@ -244,8 +268,9 @@ function tunnelOrigin(authority: string) {
   return url;
 }
 
-function tunnel(url: URL | undefined, client: Duplex, head: Buffer, origins: Set<string>, options: Omit<ProxyOptions, 'socketPath'>) {
-  const { idleTimeoutMs = DEFAULT_IDLE_TIMEOUT, maxBytes = DEFAULT_MAX_BYTES, allowConnect = [...origins].some(o => o.startsWith('https:')) } = options;
+function tunnel(url: URL | undefined, client: Duplex, head: Buffer, origins: ReturnType<typeof compileOriginMatcher>,
+  options: Omit<ProxyOptions, 'socketPath'>) {
+  const { idleTimeoutMs = DEFAULT_IDLE_TIMEOUT, maxBytes = DEFAULT_MAX_BYTES, allowConnect = origins.allowsHttps } = options;
   let peer: Socket | undefined, established = false, finished = false;
   const timer = setTimeout(() => stop('504 Gateway Timeout'), idleTimeoutMs).unref();
   function stop(status?: string) {
@@ -260,7 +285,7 @@ function tunnel(url: URL | undefined, client: Duplex, head: Buffer, origins: Set
   client.once('error', () => stop());
   client.once('close', () => stop());
   if (!allowConnect) return stop('405 Method Not Allowed');
-  if (!url || !origins.has(url.origin)) return stop('403 Forbidden');
+  if (!url || !origins.matches(url)) return stop('403 Forbidden');
   if (head.length > maxBytes) return stop('413 Payload Too Large');
   client.pause();
   void resolveAddress(url, options.allowPrivateIps).then(address => {

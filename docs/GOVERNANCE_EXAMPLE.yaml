@@ -23,6 +23,10 @@ wakeups:
     cron: '0 9 * * *'
     timezone: Asia/Shanghai
     prompt: 核实生产服务健康和最后一次采样时间。
+    # 任选一个目标。省略时常规巡检保持静默。
+    # notifyTarget: {issueIid: 12}
+    # notifyTarget: {mrIid: 8}
+    # notifyTarget: {imThreadId: operations}
   - {kind: webhook, id: alert, project: example_app, source: monitor}
 autoApprove:
   - kind: gitlab_mr_merge

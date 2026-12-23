@@ -18,7 +18,7 @@ interface Item { project_id?: number; author?: { id: number }; title?: string; d
 interface Issue extends Item { iid: number; confidential: boolean; labels: string[]; web_url: string }
 interface MergeRequest extends Item {
   iid: number; sha: string; state: string; target_branch: string;
-  source_branch?: string; merge_commit_sha?: string | null;
+  source_branch?: string; source_project_id?: number; merge_commit_sha?: string | null;
   diff_refs?: { base_sha?: string; head_sha?: string } | null;
   head_pipeline?: { status?: string } | null;
   pipeline?: { status?: string } | null;
@@ -155,6 +155,10 @@ export class GitLabClient {
     const commitSha = shaPattern.parse(sha);
     const mrs = await this.#request<MergeRequest[]>(projectId, '/repository/commits/' + commitSha + '/merge_requests');
     return mrs.filter(mr => mr.state === 'merged');
+  }
+  listOpenMergeRequestsForBranch(projectId: number, sourceBranch: string) {
+    return this.#request<MergeRequest[]>(projectId, '/merge_requests?state=opened&source_branch=' +
+      encodeURIComponent(sourceBranch) + '&per_page=5');
   }
   getNote(projectId: number, topic: Topic, id: number) {
     return this.#request<Note>(projectId, topicPath(topic) + '/notes/' + positive.parse(id));

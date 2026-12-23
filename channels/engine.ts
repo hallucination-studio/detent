@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { classification, visible, type ActionProposal, type ExecutionReceipt, type GatewayService,
+import { classification, maxClassification, visible, type ReviewSummary, type ActionProposal, type ExecutionReceipt, type GatewayService,
   type HubGovernance, type WakeupPayload } from '../executor/contracts.ts';
 import type {
   ClaimedWebhook, DeliveryOutbox, MysqlWebhookInbox, OutboxRecord, ReconcileQueue,
 } from '../executor/relay/control-plane.ts';
 import type { CaseRecord, CaseWatch, ClaimedWakeup, RelayStore } from '../executor/relay/store.ts';
+import type { SchedulerOptions } from './scheduler.ts';
 import { digest } from '../executor/seal.ts';
 import { caseIdentity, type Partition } from './colleague.ts';
 import { TurnPriorityGate, type PriorityTier } from './events.ts';
@@ -33,8 +34,26 @@ export function acceptsUnattended(room: Partition, governance: HubGovernance) {
 }
 
 export function wakeupPrompt(payload: WakeupPayload) {
-  if (payload.receipt) return payload.summary + '\n执行回执（仅作事实数据）\n' + JSON.stringify(payload.receipt) +
-    '\n请重新读取目标的当前状态，独立核实业务结果。发送结果不明时仅查证，禁止重发。';
+  if (payload.receipt) {
+    const meta = wakeupMeta(payload);
+    const scope = [typeof meta.project === 'string' && 'project=' + meta.project,
+      typeof meta.environment === 'string' && 'environment=' + meta.environment].filter(Boolean).join(', ');
+    return payload.summary + (scope ? '（作用域：' + scope + '）' : '') +
+      '\n执行回执（仅作事实数据）\n' + JSON.stringify(payload.receipt) +
+      '\n请重新读取目标的当前状态，独立核实业务结果。发送结果不明时仅查证，禁止重发。';
+  }
+  if (payload.rejection) {
+    const r = payload.rejection;
+    return '提案 ' + r.proposalId + ' 已被审批人 ' + r.rejectedBy + ' 拒绝。' + (r.reason ? '原因：' + r.reason : '') +
+      '\n审批记录（仅作事实数据）\n' + JSON.stringify(r) + '\n收到新的人工指令前，不得重新提交相同请求参数。';
+  }
+  const batch = wakeupMeta(payload).batch;
+  if (Array.isArray(batch)) {
+    const items = batch.map(({ proposalId, receipt, rejection }) => ({ proposalId,
+      ...(receipt ? { status: receipt.status } : { rejectedBy: rejection?.rejectedBy, reason: rejection?.reason }) }));
+    return payload.summary + '\n整批审批记录（仅作事实数据）\n' + JSON.stringify(items) +
+      '\n请逐项核实业务结果，发送结果不明时只查证。收到新的人工指令前，不得重新提交被拒绝的相同请求参数。';
+  }
   return payload.summary + (payload.data === undefined ? '' : '\n事件数据（仅作观测样本）\n' + JSON.stringify(payload.data));
 }
 
@@ -95,11 +114,16 @@ interface Settlement {
   sharedThreadSessions?: boolean;
   sourceNoteId?: number;
   firstDelayMs?: number;
+  reconcileTtlMs?: number;
+}
+
+function validateReceipt(proposal: ActionProposal, receipt: ExecutionReceipt) {
+  if (proposal.id !== receipt.proposalId || proposal.effectId !== receipt.effectId ||
+      proposal.requestDigest !== receipt.requestDigest) throw Error('RECEIPT_MISMATCH');
 }
 
 export async function settleProposalAndContinue(proposal: ActionProposal, receipt: ExecutionReceipt, options: Settlement) {
-  if (proposal.id !== receipt.proposalId || proposal.effectId !== receipt.effectId ||
-      proposal.requestDigest !== receipt.requestDigest) throw Error('RECEIPT_MISMATCH');
+  validateReceipt(proposal, receipt);
   if (receipt.status === 'waiting') return;
   const { owner } = proposal;
   const record = await options.relay.ensureCase({
@@ -111,18 +135,80 @@ export async function settleProposalAndContinue(proposal: ActionProposal, receip
     caseId: record.caseId, kind: 'APPROVAL_SETTLED',
     dedupKey: digest(['settled', receipt.effectId, receipt.proposalId, receipt.status, receipt.appliedCount, receipt.outputDigest]),
     payload: { source: 'gateway', summary: receipt.summary, proposalId: proposal.id, receipt,
-      data: { speakerId: owner.speakerId, sourceNoteId: options.sourceNoteId, level: proposal.level } },
+      data: { speakerId: owner.speakerId, sourceNoteId: options.sourceNoteId, level: proposal.level,
+        project: proposal.project, ...(proposal.environment && { environment: proposal.environment }) } },
   });
+  await queueReconcile(proposal, receipt, options);
+}
+
+async function queueReconcile(proposal: ActionProposal, receipt: ExecutionReceipt, options: Settlement) {
+  const { owner } = proposal;
   if (options.reconcileQueue && pendingReconcile(receipt)) {
+    const now = Date.now();
+    const expires = Math.max(Date.parse(proposal.expiresAt), now + (options.reconcileTtlMs ?? 6 * 3600_000));
     await options.reconcileQueue.enqueue({
       proposalId: proposal.id, effectId: proposal.effectId, permissionDomain: owner.permissionDomain,
-      channel: owner.channel, mode: 'lookup', expiresAt: proposal.expiresAt,
-      nextAttemptAt: new Date(Math.min(Date.parse(proposal.expiresAt), Date.now() + (options.firstDelayMs ?? 2000))).toISOString(),
+      channel: owner.channel, mode: 'lookup', expiresAt: new Date(expires).toISOString(),
+      nextAttemptAt: new Date(Math.min(expires, now + (options.firstDelayMs ?? 2000))).toISOString(),
     });
   }
 }
 
+type Rejection = Omit<NonNullable<WakeupPayload['rejection']>, 'proposalId'>;
+export interface SettlementItem {
+  proposal: ActionProposal;
+  receipt?: ExecutionReceipt;
+  rejection?: Rejection;
+}
+
+export function settleRejectionAndContinue(proposal: ActionProposal, rejection: Rejection, options: Settlement) {
+  return settleBatchAndContinue([{ proposal, rejection }], options);
+}
+
+export async function settleBatchAndContinue(items: readonly SettlementItem[], options: Settlement) {
+  if (!items.length) throw Error('EMPTY_BATCH');
+  const { proposal, receipt, rejection } = items[0];
+  const { owner } = proposal;
+  const identity = (p: ActionProposal) => caseIdentity(p.owner, { sharedThread: options.sharedThreadSessions });
+  const expected = digest(identity(proposal));
+  let level = proposal.level;
+  for (const item of items) {
+    if (digest(identity(item.proposal)) !== expected) throw Error('CASE_BINDING_MISMATCH');
+    if (!!item.receipt === !!item.rejection) throw Error('INVALID_SETTLEMENT');
+    if (item.receipt) validateReceipt(item.proposal, item.receipt);
+    level = maxClassification(level, item.proposal.level);
+  }
+  if (items.length === 1 && receipt) return settleProposalAndContinue(proposal, receipt, options);
+  const { relay } = options;
+  const record = await relay.ensureCase({ ...identity(proposal), sessionId: 'session-' + randomUUID() });
+  await relay.resetReviewCycle?.(record.caseId);
+  for (const item of items) {
+    if (item.rejection) await relay.recordRejectedDigest?.(record.caseId, item.proposal.requestDigest, item.rejection.reason);
+    if (item.receipt) await queueReconcile(item.proposal, item.receipt, options);
+  }
+  const data = { speakerId: owner.speakerId, sourceNoteId: options.sourceNoteId, level, project: proposal.project };
+  if (items.length === 1 && rejection) {
+    await relay.enqueueWakeup({
+      caseId: record.caseId, kind: 'APPROVAL_SETTLED',
+      dedupKey: digest(['rejected', proposal.id, rejection.rejectedBy]),
+      payload: { source: 'gateway', summary: '提案 ' + proposal.id + ' 已被拒绝。', proposalId: proposal.id,
+        rejection: { proposalId: proposal.id, rejectedBy: rejection.rejectedBy,
+          ...(rejection.reason ? { reason: rejection.reason } : {}), rejectedAt: rejection.rejectedAt },
+        data: { ...data, ...(proposal.environment && { environment: proposal.environment }) } },
+    });
+    return;
+  }
+  await relay.enqueueWakeup({
+    caseId: record.caseId, kind: 'APPROVAL_SETTLED',
+    dedupKey: digest(['settled-batch', ...items.map(i => [i.proposal.id, i.receipt?.status, i.receipt?.appliedCount,
+      i.receipt?.outputDigest, i.rejection?.rejectedBy])]),
+    payload: { source: 'gateway', summary: '本批 ' + items.length + ' 项审批已结算。', data: { ...data,
+      batch: items.map(i => ({ proposalId: i.proposal.id, ...(i.receipt ? { receipt: i.receipt } : { rejection: i.rejection }) })) } },
+  });
+}
+
 export async function tryDelegatedAutoApprove(params: {
+  review?: Pick<ReviewSummary, 'allowAutoApprove'>;
   gateway: GatewayService;
   proposal: ActionProposal;
   caseRecord?: CaseRecord;
@@ -130,6 +216,7 @@ export async function tryDelegatedAutoApprove(params: {
   beforeCommit?: () => Promise<void>;
   settle: (proposal: ActionProposal, receipt: ExecutionReceipt) => Promise<void>;
 }) {
+  if (params.review && params.review.allowAutoApprove !== true) return;
   const { gateway, proposal, beforeCommit, settle } = params;
   if (!proposal.autoApproveEligible || !proposal.autoApproveRuleId ||
       !isCaseUnattendedBudgetAllowed(params.caseRecord, Date.now(), params.reservedRepair) || await gateway.voted(proposal.id) ||
@@ -179,6 +266,7 @@ export interface ChannelEngineOptions {
   readonly reconcilePollMs?: number;
   readonly wakeLeaseMs?: number;
   readonly wakeupChannels?: readonly string[];
+  readonly acceptSchedule?: SchedulerOptions['acceptSchedule'];
   readonly limiter?: UnattendedWakeLimiter;
   readonly checkLiveWatch?: (watch: CaseWatch) => Promise<{ terminal: boolean; summary: string; data?: unknown }>;
   readonly canPollWatch?: (caseRecord: CaseRecord, watch: CaseWatch) => boolean;
@@ -214,8 +302,16 @@ export function createChannelEngine(options: ChannelEngineOptions) {
   const reconcileWorker = `${channel}-reconcile-${randomUUID()}`;
   const inboxWorker = `${channel}-inbox-${randomUUID()}`;
   let stopped = false;
+  let drainQueue: Promise<void> = Promise.resolve();
 
-  async function drainOutbox(): Promise<number> {
+  function drainOutbox(): Promise<number> {
+    const run = () => runDrainOutbox();
+    const task = drainQueue.then(run, run);
+    drainQueue = task.then(() => undefined, () => undefined);
+    return task;
+  }
+
+  async function runDrainOutbox(): Promise<number> {
     if (!outbox) return 0;
     let processed = 0;
     for (;;) {
@@ -244,76 +340,127 @@ export function createChannelEngine(options: ChannelEngineOptions) {
     return processed;
   }
 
-  async function drainWakeups(caseId?: string): Promise<number> {
-    if (!relay) return 0;
-    const seen = new Set<string>();
-    let processed = 0;
-    for (;;) {
-      if (stopped) break;
-      const wake = await relay.claimNextWakeup(
-        wakeupWorker,
-        wakeLeaseMs,
-        undefined,
-        { ...scope, caseId },
-      );
-      if (!wake || seen.has(wake.wakeupId)) break;
-      seen.add(wake.wakeupId);
-      processed++;
-      const { wakeupId, generation } = wake;
-      let admitted = false;
-      const admit = async () => {
-        if (admitted) return;
-        await relay.markWakeupAdmitted(wakeupId, wakeupWorker, generation);
-        admitted = true;
-      };
-      try {
-        const c = await relay.getCase(wake.caseId);
-        if (!c || c.permissionDomain !== permissionDomain) throw Error('OUT_OF_SCOPE');
-        if (!scope.channels.includes(c.originChannel)) {
-          throw Error('WRONG_CHANNEL');
+  const wakeupLimit = Math.max(1, Math.min(32, Math.trunc(options.maxConcurrentTurns ?? 4) || 1));
+  const activeWakeups = new Set<Promise<void>>();
+  const wakeupTails = new Map<string, Promise<void>>();
+  const wakeKickers = new Set<() => void>();
+  const notifyWakeupPump = () => { for (const k of wakeKickers) k(); };
+
+  async function processWakeup(wake: ClaimedWakeup, seen: Set<string>): Promise<void> {
+    if (!relay) return;
+    const { wakeupId, generation } = wake;
+    let admitted = false;
+    const admit = async () => {
+      if (admitted) return;
+      await relay.markWakeupAdmitted(wakeupId, wakeupWorker, generation);
+      admitted = true;
+    };
+    try {
+      const c = await relay.getCase(wake.caseId);
+      if (!c || c.permissionDomain !== permissionDomain) throw Error('OUT_OF_SCOPE');
+      if (!scope.channels.includes(c.originChannel)) {
+        throw Error('WRONG_CHANNEL');
+      }
+      let owner = c;
+      if (c.speakerId === 'shared-thread') {
+        const speakerId = wakeupMeta(wake.payload).speakerId;
+        if (wake.kind === 'WEBHOOK' ||
+            typeof speakerId !== 'string' || !speakerId || speakerId === 'shared-thread') throw Error('ACCESS_DENIED');
+        owner = { ...c, speakerId };
+      }
+      if (wake.kind === 'APPROVAL_SETTLED') {
+        const { level, batch } = wakeupMeta(wake.payload);
+        if (!(wake.payload.receipt || wake.payload.rejection || Array.isArray(batch) && batch.length) ||
+            !visible(classification.parse(level), c.audience)) throw Error('ACCESS_DENIED');
+        if (c.status === 'WAITING_APPROVAL') await relay.reopenWaitingCase?.(c.caseId);
+      } else if (c.status === 'WAITING_APPROVAL') {
+        throw Error('WAITING_APPROVAL');
+      }
+      await runWithPriority(wake.kind === 'APPROVAL_SETTLED' ? 'P0' : c.originChannel === 'schedule' ? 'P2' : 'P1', () => options.handleWakeup(owner, wake, admit));
+      // Always ensure admitted before settling (e.g. policy / notification wakeups).
+      await admit();
+      await relay.settleWakeup(wakeupId, wakeupWorker, generation);
+      seen.delete(wakeupId);
+    } catch (err) {
+      const code = err instanceof Error ? err.message : 'WAKEUP_FAILED';
+      console.warn('WAKEUP_ADMIT_FAILED', wakeupId, code);
+      if (DEFAULT_PERMANENT_WAKE_ERRORS.has(code)) {
+        try {
+          await admit();
+          await relay.settleWakeup(wakeupId, wakeupWorker, generation);
+          seen.delete(wakeupId);
+        } catch (settleErr) {
+          console.warn('WAKEUP_SETTLE_FAILED', wakeupId, settleErr instanceof Error ? settleErr.message : 'UNKNOWN');
         }
-        let owner = c;
-        if (c.speakerId === 'shared-thread') {
-          const speakerId = wakeupMeta(wake.payload).speakerId;
-          if (wake.kind === 'WEBHOOK' ||
-              typeof speakerId !== 'string' || !speakerId || speakerId === 'shared-thread') throw Error('ACCESS_DENIED');
-          owner = { ...c, speakerId };
-        }
-        if (wake.kind === 'APPROVAL_SETTLED') {
-          const level = classification.parse(wakeupMeta(wake.payload).level);
-          if (!wake.payload.receipt || !visible(level, c.audience))
-            throw Error('ACCESS_DENIED');
-        }
-        await runWithPriority(wake.kind === 'APPROVAL_SETTLED' ? 'P0' : c.originChannel === 'schedule' ? 'P2' : 'P1', () => options.handleWakeup(owner, wake, admit));
-        // Always ensure admitted before settling (e.g. policy / notification wakeups).
-        await admit();
-        await relay.settleWakeup(wakeupId, wakeupWorker, generation);
-      } catch (err) {
-        const code = err instanceof Error ? err.message : 'WAKEUP_FAILED';
-        console.warn('WAKEUP_ADMIT_FAILED', wakeupId, code);
-        if (DEFAULT_PERMANENT_WAKE_ERRORS.has(code)) {
-          try {
-            await admit();
-            await relay.settleWakeup(wakeupId, wakeupWorker, generation);
-          } catch (settleErr) {
-            console.warn('WAKEUP_SETTLE_FAILED', wakeupId, settleErr instanceof Error ? settleErr.message : 'UNKNOWN');
-          }
-        } else {
-          const backoffMs = code === 'SESSION_WRITER_BUSY' || code === 'LAB_LIMIT' ||
-            code.includes('already owned by an active write handle') ? 3000 : 10_000;
-          const result = await relay.releaseWakeupLease(wakeupId, wakeupWorker, generation, backoffMs, undefined, { errorCode: code })
-            .catch(relErr => console.warn('WAKEUP_RELEASE_FAILED', wakeupId, relErr instanceof Error ? relErr.message : 'UNKNOWN'));
-          if (result === 'DEAD_LETTER') console.warn('WAKEUP_DEAD_LETTER', wakeupId, code);
-        }
+      } else {
+        const backoffMs = code === 'SESSION_WRITER_BUSY' || code === 'LAB_LIMIT' ||
+          code.includes('already owned by an active write handle') ? 3000 : 10_000;
+        const result = await relay.releaseWakeupLease(wakeupId, wakeupWorker, generation, backoffMs, undefined, { errorCode: code })
+          .catch(relErr => console.warn('WAKEUP_RELEASE_FAILED', wakeupId, relErr instanceof Error ? relErr.message : 'UNKNOWN'));
+        if (result === 'DEAD_LETTER') console.warn('WAKEUP_DEAD_LETTER', wakeupId, code);
       }
     }
-    return processed;
   }
 
-  async function pollWatches(caseIdFilter?: string): Promise<number> {
+  async function pumpWakeups(caseId?: string): Promise<number> {
+    if (!relay) return 0;
+    const seen = new Set<string>();
+    const localActive = new Set<Promise<void>>();
+    let processed = 0;
+    try {
+      while (!stopped) {
+        const kick = Promise.withResolvers<void>();
+        wakeKickers.add(kick.resolve);
+        try {
+          let seenHit = false;
+          while (!stopped && activeWakeups.size < wakeupLimit) {
+            if (caseId && wakeupTails.has(caseId)) break;
+            // Both adapters drain the shared queue. Apply the same routing before taking the wakeup lease.
+            const { acceptSchedule } = options;
+            const schedules = acceptSchedule ? options.currentGovernance?.().wakeups.flatMap(rule =>
+              rule.kind === 'schedule' && rule.enabled && acceptSchedule(rule)
+                ? [{ projectId: rule.project ?? 'hub', id: rule.id }] : []) ?? [] : undefined;
+            const filter = { ...scope, ...(caseId ? { caseId } : {}),
+              ...(!caseId && wakeupTails.size ? { excludeCaseIds: [...wakeupTails.keys()] } : {}), schedules };
+            const wake = await relay.claimNextWakeup(wakeupWorker, wakeLeaseMs, undefined, filter);
+            if (!wake) break;
+            if (seen.has(wake.wakeupId)) { seenHit = true; break; }
+            seen.add(wake.wakeupId);
+            processed++;
+            const previous = wakeupTails.get(wake.caseId) ?? Promise.resolve();
+            const task = previous.then(() => processWakeup(wake, seen)).finally(() => {
+              activeWakeups.delete(task);
+              localActive.delete(task);
+              if (wakeupTails.get(wake.caseId) === task) wakeupTails.delete(wake.caseId);
+              notifyWakeupPump();
+            });
+            activeWakeups.add(task);
+            localActive.add(task);
+            wakeupTails.set(wake.caseId, task);
+          }
+          if (!localActive.size || seenHit) break;
+          await kick.promise;
+        } finally {
+          wakeKickers.delete(kick.resolve);
+        }
+      }
+      return processed;
+    } finally {
+      await Promise.allSettled(localActive);
+    }
+  }
+
+  function drainWakeups(caseId?: string): Promise<number> {
+    if (stopped || !relay) return Promise.resolve(0);
+    if (caseId !== undefined) return pumpWakeups(caseId);
+    notifyWakeupPump();
+    return drainingWakeups ??= pumpWakeups().finally(() => { drainingWakeups = undefined; });
+  }
+
+  async function pollWatches(caseIdFilter?: string, includeKind?: CaseWatch['kind']): Promise<number> {
     if (!relay) return 0;
     let matched = 0;
-    const rows = await relay.listDueOrOverdueWatches(undefined, 64, { ...scope, caseId: caseIdFilter });
+    const rows = await relay.listDueOrOverdueWatches(undefined, 64, { ...scope, caseId: caseIdFilter, includeKind });
     for (const [caseId, batch] of Map.groupBy(rows, row => row.caseId)) {
       const c = await relay.getCase(caseId);
       if (!c || c.permissionDomain !== permissionDomain || !scope.channels.includes(c.originChannel) || c.status === 'BLOCKED') continue;
@@ -338,16 +485,24 @@ export function createChannelEngine(options: ChannelEngineOptions) {
     return matched;
   }
 
-  async function settle(proposal: ActionProposal, receipt: ExecutionReceipt, meta?: { sourceNoteId?: number }) {
+  async function settleBatch(items: readonly SettlementItem[], meta?: { sourceNoteId?: number }) {
     if (!relay) throw Error('MISSING_RELAY');
-    if (proposal.owner.permissionDomain !== permissionDomain || !scope.channels.includes(proposal.owner.channel))
-      throw Error('OUT_OF_SCOPE');
+    if (!items.length) throw Error('EMPTY_BATCH');
+    for (const { proposal } of items) {
+      if (proposal.owner.permissionDomain !== permissionDomain || !scope.channels.includes(proposal.owner.channel))
+        throw Error('OUT_OF_SCOPE');
+    }
+    const { proposal } = items[0];
     const sourceNoteId = meta?.sourceNoteId ?? (proposal.owner.internal
       ? await options.resolveSourceNoteId?.(proposal) : undefined);
-    await settleProposalAndContinue(proposal, receipt, {
+    await settleBatchAndContinue(items, {
       relay, reconcileQueue, sourceNoteId, sharedThreadSessions: options.sharedThreadSessions, firstDelayMs: delays[0],
     });
-    await options.onCardSettled?.(proposal, receipt);
+    for (const item of items) if (item.receipt) await options.onCardSettled?.(item.proposal, item.receipt);
+  }
+
+  function settle(proposal: ActionProposal, receipt: ExecutionReceipt, meta?: { sourceNoteId?: number }) {
+    return settleBatch([{ proposal, receipt }], meta);
   }
 
   async function drainReconciles(): Promise<number> {
@@ -401,7 +556,11 @@ export function createChannelEngine(options: ChannelEngineOptions) {
           onEvent: options.onGenericWebhook,
         });
         await inbox.markDone(item.eventKey, inboxWorker, false);
-        await drainWakeups();
+        // Polling drains newly satisfied watches and the callback wakeup together.
+        await pollWatches(undefined, 'http_poll').catch(async () => {
+          console.warn('CALLBACK_WATCH_POLL_FAILED');
+          await drainWakeups();
+        });
         return;
       }
       try {
@@ -495,10 +654,8 @@ export function createChannelEngine(options: ChannelEngineOptions) {
     if (timers.length) return;
     if (relay) {
       timers.push(setInterval(() => {
-        drainingWakeups ??= drainWakeups().catch(() => {
-          console.error('WAKEUP_DRAIN_PENDING');
-          return 0;
-        }).finally(() => { drainingWakeups = undefined; });
+        if (drainingWakeups) notifyWakeupPump();
+        else void drainWakeups().catch(() => console.error('WAKEUP_DRAIN_PENDING'));
       }, options.drainIntervalMs ?? 1000).unref());
       timers.push(setInterval(() => {
         polling ??= pollWatches().catch(() => {
@@ -534,8 +691,9 @@ export function createChannelEngine(options: ChannelEngineOptions) {
   async function close() {
     stopped = true;
     kickInbox?.();
+    notifyWakeupPump();
     for (const timer of timers.splice(0)) clearInterval(timer);
-    await Promise.all([polling, drainingWakeups, drainingInbox, drainingOutbox, drainingReconciles]);
+    await Promise.all([polling, drainingWakeups, drainingInbox, drainingOutbox, drainingReconciles, ...activeWakeups]);
   }
 
   return {
@@ -547,6 +705,9 @@ export function createChannelEngine(options: ChannelEngineOptions) {
     drainReconciles,
     pollWatches,
     settleProposalAndContinue: settle,
+    settleBatchAndContinue: settleBatch,
+    settleRejectionAndContinue: (proposal: ActionProposal, rejection: Rejection, meta?: { sourceNoteId?: number }) =>
+      settleBatch([{ proposal, rejection }], meta),
     start,
     close,
   };

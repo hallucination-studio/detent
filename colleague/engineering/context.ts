@@ -5,14 +5,22 @@ import type { ServiceSummary } from '../../executor/contracts.ts';
 
 export const inject = ['systemPrompt'];
 
+const serviceFields = ['id', 'kind', 'level', 'description', 'canWrite', 'environment', 'origin', 'host',
+  'database', 'dialect', 'allowedSchemas', 'workBranchPrefixes', 'protectedBranches', 'readCommandPrefixes',
+  'readSubcommands', 'allowedSubcommands'] as const satisfies readonly (keyof ServiceSummary)[];
+
+export function publicServiceSummary(service: ServiceSummary) {
+  return Object.fromEntries(serviceFields.filter(key => service[key] !== undefined).map(key => [key, service[key]]));
+}
+
 export function formatScopeContext(raw: string) {
   const { channel, permissionDomain, projectId, speakerId, audience, hub, services = [], repoSnapshots,
     repoSnapshotFailures, time, expiresAt, commitments } = JSON.parse(raw);
   return JSON.stringify({
     channel, permissionDomain, projectId, speakerId, audience,
-    hub: hub && { revision: hub.revision, isBootstrap: hub.isBootstrap, path: hub.path },
-    services: services.map(({ id, kind, level, description, canWrite }: ServiceSummary) =>
-      ({ id, kind, level, description, canWrite })),
+    hub: hub && { revision: hub.revision, isBootstrap: hub.isBootstrap, path: hub.path,
+      ...(hub.projects !== undefined && { projects: hub.projects }) },
+    services: services.map(publicServiceSummary),
     repoSnapshots, repoSnapshotFailures, time, expiresAt, commitments,
   });
 }

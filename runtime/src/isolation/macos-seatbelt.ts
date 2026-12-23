@@ -30,23 +30,41 @@ export class MacosSeatbeltIsolationDriver implements IsolationDriver {
     const allowed = endpoints(spec);
     const gateway = spec.gatewaySocket ? validateSocket(spec.gatewaySocket) : undefined;
     const sockets = new Set<Socket>();
-    const relay = gateway && createServer(client => {
-      const peer = connect(gateway);
-      for (const socket of [client, peer]) {
-        sockets.add(socket);
-        socket.on('close', () => sockets.delete(socket));
-        socket.on('error', () => { client.destroy(); peer.destroy(); });
-      }
-      client.pipe(peer).pipe(client);
-    });
-    const overrides: NodeJS.ProcessEnv = {};
-    if (relay) {
+    const relays: ReturnType<typeof createServer>[] = [];
+    const cleanup = () => {
+      for (const relay of relays) relay.close();
+      for (const socket of sockets) socket.destroy();
+    };
+    async function forward(path: string) {
+      const relay = createServer(client => {
+        const peer = connect(path);
+        for (const socket of [client, peer]) {
+          sockets.add(socket);
+          socket.on('close', () => { sockets.delete(socket); client.destroy(); peer.destroy(); });
+          socket.on('error', () => socket.destroy());
+        }
+        client.pipe(peer).pipe(client);
+      });
+      relays.push(relay);
       relay.listen(0, '127.0.0.1');
       await once(relay, 'listening');
       const address = relay.address();
       if (!address || typeof address === 'string') throw Error('GATEWAY_RELAY_FAILED');
       allowed.push({ host: '127.0.0.1', port: address.port });
-      overrides.DETENT_GATEWAY_URL = 'http://127.0.0.1:' + address.port;
+      return 'http://127.0.0.1:' + address.port;
+    }
+    const overrides: NodeJS.ProcessEnv = {};
+    try {
+      if (gateway) overrides.DETENT_GATEWAY_URL = await forward(gateway);
+      if (artifact) {
+        const proxy = await forward(artifact);
+        for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY'])
+          overrides[name] = overrides[name.toLowerCase()] = proxy;
+        overrides.NO_PROXY = overrides.no_proxy = '127.0.0.1,localhost,::1';
+      }
+    } catch (error) {
+      cleanup();
+      throw error;
     }
     const launch = launcher('macos-seatbelt', shell, (_patch, dir) => {
       const readable = [...writable, '/dev', '/bin', '/usr', '/System', '/Library', '/opt/homebrew',
@@ -75,12 +93,10 @@ export class MacosSeatbeltIsolationDriver implements IsolationDriver {
         ...allowed.map(({ port }) => '(allow network-outbound (remote ip "localhost:' + port + '"))'),
       ].join('\n');
       return ['/usr/bin/sandbox-exec', '-p', policy, '--',
-        ...artifact ? ['/usr/bin/env', 'DETENT_ARTIFACT_PROXY_SOCKET=' + artifact] : [],
+        ...artifact ? ['/usr/bin/env', 'DETENT_ARTIFACT_PROXY_SOCKET=' + artifact,
+          ...Object.entries(overrides).filter(([key]) => /_proxy$/i.test(key)).map(([key, value]) => key + '=' + value)] : [],
         process.execPath, ...spec.zone2 ? [] : [bin]];
-    }, () => {
-      if (relay) relay.close();
-      for (const socket of sockets) socket.destroy();
-    }, spec.detentCliPath && dirname(spec.detentCliPath));
+    }, cleanup, spec.detentCliPath && dirname(spec.detentCliPath));
     return { ...launch, envOverrides: overrides };
   }
 }

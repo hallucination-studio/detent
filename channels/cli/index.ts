@@ -1,6 +1,6 @@
 import { userInfo } from 'node:os';
 import { resolve } from 'node:path';
-import { classification, visible, type Authority, type ExecutionReceipt } from '../../executor/contracts.ts';
+import { classification, visible, type Authority, type ExecutionReceipt, type ReviewSummary } from '../../executor/contracts.ts';
 import { assemble, lookupReply, parseShortCodeReply } from '../../gitlab/src/index.ts';
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { digest } from '../../executor/seal.ts';
@@ -41,6 +41,7 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
   };
   const verify = async () => userInfo().uid === owner.uid && visible(p.audience, maximum);
   const gateway = brain.gateway;
+  const reviews = new Map<string, ReviewSummary>();
   const engine = trusted && createChannelEngine({
     channel: p.channel, permissionDomain: p.permissionDomain, gateway, relay: trusted.relay,
     reconcileQueue: trusted.reconcileQueue,
@@ -73,23 +74,32 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
         if (!interactive) throw Error('UNVERIFIED');
         await localAuthority(c, thread, input);
         const vote = await gateway.authorizeVote(id, input);
-        if (!vote.ready) return assemble(renderApprovalCard(c, true, trusted.cardKey, vote), trusted.secrets);
+        if (!vote.ready) return assemble(renderApprovalCard(c, true, trusted.cardKey, vote, reviews.get(id)), trusted.secrets);
         receipt = await commitOnce(gateway, c, vote.grantId);
       }
       await engine.settleProposalAndContinue(c, receipt);
       return assemble(renderReceiptCard(c, receipt, trusted.cardKey), trusted.secrets);
     }
-    const references = new Map<string, ExecutionReceipt | undefined>();
-    const output = assemble(await brain.ask(p, input, verify, (ref, result) => references.set(ref, result.receipt)), trusted?.secrets);
+    if (trusted && !continuation && await verify()) {
+      const record = await trusted.relay.findCaseByIdentity(caseIdentity(p));
+      if (record) {
+        await trusted.relay.clearRejectedDigests(record.caseId);
+        await trusted.relay.reopenWaitingCase(record.caseId);
+      }
+    }
+    const references = new Map<string, { receipt?: ExecutionReceipt; review?: ReviewSummary }>();
+    const output = assemble(await brain.ask(p, input, verify, (ref, { receipt, review }) =>
+      references.set(ref, { receipt, review })), trusted?.secrets);
     if (!references.size || !gateway || !trusted || !engine) return output;
     const cards = [];
-    for (const [ref, dispatched] of references) {
+    const caseRecord = await trusted.relay.findCaseByIdentity(caseIdentity(p));
+    for (const [ref, { receipt: dispatched, review }] of references) {
       const c = await gateway.proposal(ref);
       if (!await verify() || partition(p) !== partition(c.owner) || !visible(c.level, p.audience)) throw Error('UNVERIFIED');
       let receipt = dispatched ?? await gateway.receipt(ref);
       if (!receipt || receipt.status === 'waiting') {
         receipt = await tryDelegatedAutoApprove({
-          gateway, proposal: c, caseRecord: await trusted.relay.findCaseByIdentity(caseIdentity(p)),
+          gateway, proposal: c, caseRecord, review,
           beforeCommit: async () => { if (!await verify()) throw Error('UNVERIFIED'); },
           settle: engine.settleProposalAndContinue,
         });
@@ -98,7 +108,9 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
         cards.push(assemble(renderReceiptCard(c, receipt, trusted.cardKey), trusted.secrets));
       } else {
         if (!await gateway.bound(ref)) await gateway.bind(ref, p, digest(p), owner.uid);
-        cards.push(assemble(renderApprovalCard(c, true, trusted.cardKey), trusted.secrets));
+        if (review) reviews.set(ref, review);
+        cards.push(assemble(renderApprovalCard(c, true, trusted.cardKey, undefined, review), trusted.secrets));
+        if (caseRecord) await trusted.relay.markCaseWaitingApproval(caseRecord.caseId);
       }
     }
     return cards.join('\n\n') + '\n\n---\n\n**AI 研判**\n\n' + output;

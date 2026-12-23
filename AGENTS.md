@@ -4,7 +4,7 @@
 
 **新增任何平台能力前，必须先证明为什么拥有完整可写 Lab 与 `detent` CLI 的原版 DSH 无法自行解决；知识/工具/依赖/流程缺口归 DSH 与自举 `hub`，只有身份、授权、凭据保管、隔离、账本防重放与不可逆现实副作用才归棘轮网关。**
 
-先读[设计准则](design.md)与[核心架构](docs/CORE.md)。面向人的表达遵循[交互与呈现规范](docs/DESIGN_SYSTEM.md)。接口以[共享契约](executor/contracts.ts)为准。提出平台改动时，附上在 Lab 复现的限制、已尝试的方法和必须由可信端保证的条件。
+先读[设计准则](design.md)与[核心架构](docs/CORE.md)。面向人的表达遵循[交互与呈现规范](docs/DESIGN_SYSTEM.md)。接口以[共享契约](executor/contracts.ts)为准。提出平台改动时，附上在 Lab 复现的限制、已尝试的方法和必须由可信端保证的条件。鼓励用清晰的 YAML/Zod 结构（如 `governance.yaml`、Keyring）声明权责、环境、唤醒条件与受托范围，但**严禁因配置或 DSL 在平台代码里派生新的专属状态机、协议/输出解析器或工具特判分支**（反例与红线见 [.opencodereview/rule.json](.opencodereview/rule.json)），一律复用既有 `AUTO / GATED / DENY`、`Watch` 循环与清算账本主干。
 
 ## 每次评审问三件事
 
@@ -31,3 +31,5 @@
 ## 提交前
 
 运行 `npm run check`，覆盖类型、死代码、架构守卫、构建和单测。涉及数据库、账本、止血或控制面时，在专用 MySQL 8 上运行 `npm run test:integration` 或 `npm run check:full`，仅创建和清理本轮 `detent_test_*` 库。接口与边界变化同步文档、配置和测试。分开报告通过、失败和未运行项，保留数据库、独立止血、实机隔离与真实交付记录。
+
+在跨模块开发、触及信任/权限/账本/出站边界的变更完成、或子代理（如 Codex）交付一批实现并通过 `npm run check` 后、准备收口提交前，执行一次 Open Code Review（纯注释或微小文案调整免跑）：有独立 OCR 模型凭据时运行 `ocr review --audience agent -b "<业务目标与信任边界>" --output /tmp/ocr_out.txt` 并完整审读输出文件；无独立凭据时运行 `ocr delegate preview --format json` 与 `ocr delegate rule --format json <paths...>` 按 [.opencodereview/rule.json](.opencodereview/rule.json) 逐项复核 Diff。修复 `critical`、`high`、`medium` 级问题（特别是越权、泄密、重放缺口及 DSL 引发的状态机/特判膨胀）后重跑 `npm run check`。

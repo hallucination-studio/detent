@@ -1,0 +1,10 @@
+check:
+  script:
+    - ansible-playbook -i inventory.ini --syntax-check playbooks/order_tuning.yml
+    - |
+      if [ "$CI_COMMIT_BRANCH" = main ]; then
+        umask 022
+        dest="/srv/ci/$CI_PROJECT_ID/$CI_COMMIT_SHA"
+        mkdir -p "$dest"
+        git archive HEAD | tar -x -C "$dest"
+      fi

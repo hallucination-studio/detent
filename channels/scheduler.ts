@@ -20,6 +20,7 @@ export interface SchedulerOptions {
   relay?: RelayStore;
   permissionDomain: string;
   channel?: string;
+  acceptSchedule?: (schedule: HubScheduleSpec) => boolean;
   ownerId?: string;
   tickMs?: number;
   now?: () => Date;
@@ -86,8 +87,8 @@ export function startScheduler(options: SchedulerOptions) {
     let fired = 0;
     let hadFailure = false;
     const governance = options.currentGovernance();
-    for (const schedule of governance.wakeups.filter(w => w.kind === 'schedule' && w.enabled)) {
-      if (schedule.kind !== 'schedule') continue;
+    for (const schedule of governance.wakeups) {
+      if (schedule.kind !== 'schedule' || !schedule.enabled || options.acceptSchedule && !options.acceptSchedule(schedule)) continue;
       const projectId = schedule.project ?? 'hub';
       let slots: string[];
       try {
@@ -97,7 +98,7 @@ export function startScheduler(options: SchedulerOptions) {
         continue;
       }
       for (const scheduledFor of slots) {
-        const fallbackKey = digest(['schedule', options.permissionDomain, channel, projectId, schedule.id, scheduledFor]);
+        const fallbackKey = digest(['schedule', options.permissionDomain, 'schedule', projectId, schedule.id, scheduledFor]);
         let fireKey = fallbackKey;
         if (options.fireStore) {
           const claim = await options.fireStore.claimFire({
@@ -106,7 +107,7 @@ export function startScheduler(options: SchedulerOptions) {
             scheduledFor,
             owner,
             permissionDomain: options.permissionDomain,
-            channel,
+            channel: 'schedule',
             nowIso: windowEnd.toISOString(),
           });
           if (!claim.claimed) continue;

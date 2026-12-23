@@ -8,6 +8,28 @@ export const PROPOSAL_ID_RE = /^D-[0-9A-F]{8}$/;
 export const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
 export const COMMIT_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
+export const reviewVerdictSchema = z.strictObject({
+  batchDigest: z.string().regex(HEX_SHA256_RE),
+  verdict: z.enum(['pass', 'revise', 'inconclusive']),
+  summary: z.string().trim().min(1).max(2000),
+  findings: z.array(z.strictObject({
+    proposalId: z.string().regex(PROPOSAL_ID_RE).optional(),
+    severity: z.enum(['blocking', 'warning']),
+    evidence: z.string().trim().min(1).max(1000),
+    recommendation: z.string().trim().min(1).max(1000),
+  })).max(32).default([]),
+});
+export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>;
+export interface ReviewSummary {
+  readonly verdict: ReviewVerdict['verdict'];
+  readonly summary: string;
+  readonly findings: ReviewVerdict['findings'];
+  readonly allowAutoApprove: boolean;
+  readonly escalated?: boolean;
+  readonly batchDigest: string;
+  readonly round: number;
+}
+
 export const classification = z.enum(['public', 'internal', 'confidential', 'restricted']);
 export type Classification = z.infer<typeof classification>;
 
@@ -120,6 +142,7 @@ export type AuthRecipe = z.infer<typeof authRecipeSchema>;
 const httpServiceSpec = z.strictObject({
   kind: z.literal('http'),
   id: idString,
+  environment: idString.optional(),
   origin: z.string().min(1),
   description: z.string().max(256).optional(),
   level: classification.default('internal'),
@@ -132,6 +155,8 @@ const httpServiceSpec = z.strictObject({
   allowRedirects: z.boolean().optional(),
   allowedRedirectOrigins: z.array(z.string().min(1)).nonempty().optional(),
   denyPathPrefixes: z.array(z.string().startsWith('/')).default([]),
+  defaultTimeoutMs: z.int().positive().max(600000).default(30000),
+  maxResponseBytes: z.int().positive().max(64 * 1024 * 1024).default(2 * 1024 * 1024),
   preserveUnsafeIntegersAsStrings: z.boolean().optional(),
   secrets: z.record(idString, envName).optional(),
 });
@@ -179,6 +204,7 @@ const sshAuthSchema = z.discriminatedUnion('kind', [
 const sshServiceSpec = z.strictObject({
   kind: z.literal('ssh'),
   id: idString,
+  environment: idString.optional(),
   host: z.string().min(1).max(255),
   port: z.int().min(1).max(65535).default(22),
   description: z.string().max(256).optional(),
@@ -188,6 +214,7 @@ const sshServiceSpec = z.strictObject({
   allowedHosts: z.array(z.string().min(1).max(255)).nonempty().optional(),
   usernamePattern: z.string().optional(),
   auth: sshAuthSchema,
+  defaultTimeoutMs: z.int().positive().max(600000).default(30000),
   readCommandPrefixes: z.array(z.string().min(1).max(128)).default([
     'uptime', 'df', 'du', 'free', 'ps', 'top -b', 'ss', 'netstat', 'ls', 'cat', 'head', 'tail',
     'grep', 'awk', 'stat', 'hostname', 'uname', 'whoami', 'id', 'systemctl status', 'systemctl is-active',
@@ -217,7 +244,12 @@ const sqlServiceSpec = z.strictObject({
 const cliServiceSpec = z.strictObject({
   kind: z.literal('cli'),
   id: idString,
+  environment: idString.optional(),
   binary: z.string().regex(/^\/[^\x00-\x1f\x7f\s]+$/),
+  allowBundle: z.boolean().default(false),
+  containerImage: z.string().regex(/^[a-zA-Z0-9][\w./:@-]{0,254}$/).optional(),
+  containerNetwork: z.enum(['none', 'bridge', 'host']).default('bridge').optional(),
+  dockerBin: z.string().regex(/^\/[^\x00-\x1f\x7f\s]+$/).optional(),
   description: z.string().max(256).optional(),
   level: classification.default('internal'),
   allowedSubcommands: z.array(z.string().regex(/^[a-zA-Z0-9._:-]{1,64}$/)).nonempty().optional(),
@@ -227,7 +259,7 @@ const cliServiceSpec = z.strictObject({
   envSecrets: z.record(idString, envName).optional(),
   staticEnv: z.record(envName, z.string().refine(v => !/[\0\r\n]/.test(v))).optional(),
   cwd: z.string().regex(/^\/[^\x00-\x1f\x7f]*$/).optional(),
-  defaultTimeoutMs: z.int().positive().max(300000).default(30000),
+  defaultTimeoutMs: z.int().positive().max(600000).default(30000),
   maxOutputBytes: z.int().positive().max(2 * 1024 * 1024).default(2 * 1024 * 1024),
 });
 
@@ -252,6 +284,13 @@ export interface ServiceSummary {
   readonly host?: string;
   readonly database?: string;
   readonly dialect?: string;
+  readonly environment?: string;
+  readonly allowedSchemas?: readonly string[];
+  readonly workBranchPrefixes?: readonly string[];
+  readonly protectedBranches?: readonly string[];
+  readonly readCommandPrefixes?: readonly string[];
+  readonly readSubcommands?: readonly string[];
+  readonly allowedSubcommands?: readonly string[];
 }
 
 export type RatchetTier = 'AUTO' | 'GATED' | 'DENY';
@@ -298,7 +337,7 @@ const gatewayHttpRequestSchema = z.strictObject({
     base64: z.string().optional(),
   })).max(16).optional(),
   readOnly: z.boolean().optional(),
-  responseMode: z.enum(['auto', 'json', 'text', 'tail']).default('auto'),
+  responseMode: z.enum(['auto', 'json', 'text', 'tail', 'base64']).default('auto'),
 });
 
 const gitFileChangeSchema = z.strictObject({
@@ -308,8 +347,32 @@ const gitFileChangeSchema = z.strictObject({
   mode: z.enum(['100644', '100755']).optional(),
 });
 
+const gitWebhookEventsSchema = z.strictObject({
+  push_events: z.boolean().optional(),
+  issues_events: z.boolean().optional(),
+  confidential_issues_events: z.boolean().optional(),
+  merge_requests_events: z.boolean().optional(),
+  tag_push_events: z.boolean().optional(),
+  note_events: z.boolean().optional(),
+  confidential_note_events: z.boolean().optional(),
+  job_events: z.boolean().optional(),
+  pipeline_events: z.boolean().optional(),
+  wiki_page_events: z.boolean().optional(),
+  deployment_events: z.boolean().optional(),
+  feature_flag_events: z.boolean().optional(),
+  releases_events: z.boolean().optional(),
+  emoji_events: z.boolean().optional(),
+  resource_access_token_events: z.boolean().optional(),
+  vulnerability_events: z.boolean().optional(),
+  subgroup_events: z.boolean().optional(),
+  member_events: z.boolean().optional(),
+});
+
 const gatewayGitRequestSchema = z.discriminatedUnion('action', [
-  z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('api_get'), repo: z.union([z.int().positive(), z.string().min(1)]).optional(), path: z.string().startsWith('/'), query: z.record(z.string(), z.string()).optional() }),
+  z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('api_get'),
+    repo: z.union([z.int().positive(), z.string().min(1)]).optional(), path: z.string().startsWith('/'),
+    query: z.record(z.string(), z.string()).optional(),
+    responseMode: z.enum(['auto', 'json', 'text', 'base64']).default('auto').optional() }),
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('create_branch'), repo: z.union([z.int().positive(), z.string().min(1)]), branch: refString, ref: refString }),
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('push_files'), repo: z.union([z.int().positive(), z.string().min(1)]), branch: refString, baseSha: z.string().regex(COMMIT_SHA_RE), commitMessage: z.string().min(1).max(4000), changes: z.array(gitFileChangeSchema).min(1).max(512), force: z.boolean().default(false) }),
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('open_mr'), repo: z.union([z.int().positive(), z.string().min(1)]), sourceBranch: refString, targetBranch: refString, title: z.string().min(1).max(255), description: z.string().max(16384).default('') }),
@@ -319,7 +382,7 @@ const gatewayGitRequestSchema = z.discriminatedUnion('action', [
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('create_release'), repo: z.union([z.int().positive(), z.string().min(1)]), tagName: refString, name: z.string().min(1).max(255).optional(), description: z.string().max(16384).default(''), ref: refString.optional() }),
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('trigger_pipeline'), repo: z.union([z.int().positive(), z.string().min(1)]), ref: refString, variables: z.record(z.string(), z.string()).optional() }),
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('retry_pipeline'), repo: z.union([z.int().positive(), z.string().min(1)]), pipelineId: z.int().positive(), ref: refString }),
-  z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('configure_webhook'), repo: z.union([z.int().positive(), z.string().min(1)]), url: z.string().url(), events: z.record(z.string(), z.boolean()).default({ issues_events: true, merge_requests_events: true, note_events: true, push_events: true, pipeline_events: true }) }),
+  z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('configure_webhook'), repo: z.union([z.int().positive(), z.string().min(1)]), url: z.string().url(), events: gitWebhookEventsSchema.default({ issues_events: true, merge_requests_events: true, note_events: true, push_events: true, pipeline_events: true }) }),
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('create_project'), name: z.string().min(1).max(255), path: z.string().min(1).max(255).optional(), namespaceId: z.int().positive().optional(), defaultBranch: refString.default('main'), visibility: z.enum(['private', 'internal', 'public']).default('private') }),
   z.strictObject({ carrier: z.literal('git'), serviceId: idString, action: z.literal('delete_branch'), repo: z.union([z.int().positive(), z.string().min(1)]), branch: refString }),
 ]);
@@ -343,9 +406,17 @@ const gatewaySqlRequestSchema = z.strictObject({
   params: z.array(z.union([z.string(), z.number(), z.boolean(), z.null()])).optional(),
 });
 
+const cliBundleFileSchema = z.strictObject({
+  path: z.string().min(1).max(512),
+  content: z.string().max(4 * 1024 * 1024),
+  encoding: z.enum(['utf8', 'base64']).default('utf8'),
+  mode: z.enum(['100644', '100755']).optional(),
+});
+
 const gatewayCliRequestSchema = z.strictObject({
   carrier: z.literal('cli'),
   serviceId: idString,
+  bundle: z.array(cliBundleFileSchema).min(1).max(256).optional(),
   args: z.array(z.string().max(4096)).max(64),
   env: z.record(z.string(), z.string()).optional(),
   stdin: z.string().max(262144).optional(),
@@ -509,9 +580,16 @@ export type VoteOutcome = { approvedCount: number; requiredCount: number } & (
   | { ready: true; grantId: string }
 );
 
+const hubNotifyTargetSchema = z.strictObject({
+  issueIid: z.int().positive().optional(),
+  mrIid: z.int().positive().optional(),
+  imThreadId: z.string().min(1).max(256).optional(),
+}).refine(v => Number(v.issueIid !== undefined) + Number(v.mrIid !== undefined) + Number(v.imThreadId !== undefined) === 1);
+
 const hubWakeupSchema = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('gitlab_push'),
+    notifyTarget: hubNotifyTargetSchema.optional(),
     id: idString,
     project: idString,
     repo: z.union([z.int().positive(), z.string().min(1)]),
@@ -521,6 +599,7 @@ const hubWakeupSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     kind: z.literal('gitlab_pipeline'),
+    notifyTarget: hubNotifyTargetSchema.optional(),
     id: idString,
     project: idString,
     repo: z.union([z.int().positive(), z.string().min(1)]),
@@ -531,6 +610,7 @@ const hubWakeupSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     kind: z.literal('webhook'),
+    notifyTarget: hubNotifyTargetSchema.optional(),
     id: idString,
     source: idString,
     project: idString.optional(),
@@ -539,6 +619,7 @@ const hubWakeupSchema = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     kind: z.literal('schedule'),
+    notifyTarget: hubNotifyTargetSchema.optional(),
     id: idString,
     cron: z.string().trim().min(1).max(128),
     timezone: z.string().min(1).max(64).optional(),
@@ -626,6 +707,8 @@ export const watchSpecSchema = z.strictObject({
   targetId: z.string().min(1).max(256),
   targetSha: z.string().regex(COMMIT_SHA_RE).optional(),
   path: z.string().startsWith('/').optional(),
+  query: z.record(z.string(), z.string()).optional(),
+  headers: z.record(z.string(), z.string()).optional(),
   statusPath: z.string().startsWith('/').optional(),
   terminalStatuses: z.array(z.string().min(1).max(64)).nonempty().optional(),
   expectedValue: z.unknown().optional(),
@@ -647,6 +730,12 @@ export interface WakeupPayload {
   readonly sha?: string;
   readonly proposalId?: string;
   readonly receipt?: ExecutionReceipt;
+  readonly rejection?: {
+    readonly proposalId: string;
+    readonly rejectedBy: string;
+    readonly reason?: string;
+    readonly rejectedAt: string;
+  };
   readonly data?: unknown;
 }
 
@@ -674,6 +763,7 @@ export interface GatewayService {
   bound(id: string): Maybe<boolean>;
   voted(id: string): Maybe<boolean>;
   votes(id: string): Maybe<readonly ApprovalVote[]>;
+  rejectVote(id: string, approver: string, reason?: string): Maybe<void>;
   authorizeVote(id: string, source: string): Maybe<VoteOutcome>;
   authorizeByPolicy(id: string, ruleId: string): Maybe<string>;
   commit(id: string, grantId: string): Maybe<ExecutionReceipt>;

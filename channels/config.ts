@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { type ArtifactRef, ArtifactStore } from '../executor/artifact-store.ts';
 import type { ScheduleFireStore } from '../executor/relay/control-plane.ts';
 import { isPermittedServiceOrigin } from '../gitlab/src/index.ts';
-import { classification, COMMIT_SHA_RE, EMPTY_REPO_REVISION, hubGovernanceSchema, keyringConfigSchema,
+import { classification, COMMIT_SHA_RE, EMPTY_REPO_REVISION, hubGovernanceSchema, keyringConfigSchema, maxClassification, visible,
   type GatewayService, type HubGovernance, type HubSnapshot } from '../executor/contracts.ts';
 import type { LabHistorySync, LabConfig } from '../executor/lab/workspace.ts';
 import { createRemoteGatewayClient } from './executor.ts';
@@ -71,6 +71,12 @@ export function configuration(): LabConfig {
 
 const SLUG_RE = /^[a-zA-Z0-9._-]+(?:\/[a-zA-Z0-9._-]+)+$/;
 
+function repoUrl(base: string | undefined, id: string) {
+  if (/^(?:https?|file):\/\//.test(id)) return id;
+  if (base && SLUG_RE.test(id) && !id.split('/').some(seg => seg === '.' || seg === '..'))
+    return base + '/' + id.replace(/\.git$/, '') + '.git';
+}
+
 function originRoot(raw: string | undefined): string | undefined {
   if (!raw?.trim()) return undefined;
   const cleaned = raw.trim().replace(/\/(?:api\/v4\/?)?$/, '').replace(/\/+$/, '');
@@ -89,6 +95,38 @@ function shouldAttachToken(targetUrl: string, allowedOrigins: readonly (string |
   });
 }
 
+export function createKeyringRepoResolver(env: NodeJS.ProcessEnv = process.env): NonNullable<LabConfig['resolveRepoRemote']> {
+  const services = loadKeyring(env).services.filter(s => s.kind === 'git').map(s => ({
+    origin: s.origin.replace(/\/+$/, ''), provider: s.provider, level: s.level,
+    readToken: s.readTokenEnv ? env[s.readTokenEnv]?.trim() : undefined,
+  }));
+  return async repo => {
+    const id = String(repo.projectId).trim();
+    const remoteUrl = repo.remoteUrl?.trim() || repoUrl(services[0]?.origin, id);
+    if (!remoteUrl) return;
+    const service = services.find(s => shouldAttachToken(remoteUrl, [s.origin]));
+    const readToken = service?.readToken;
+    const level = service ? maxClassification(service.level, repo.level ?? service.level) : repo.level;
+    const authHeader = !readToken || !service || service.provider === 'gitlab' ? undefined
+      : service.provider === 'github'
+        ? 'Authorization: Basic ' + Buffer.from('x-access-token:' + readToken).toString('base64')
+        : 'Authorization: Bearer ' + readToken;
+    return { remoteUrl, defaultBranch: repo.defaultBranch, level,
+      ...(readToken && { readToken }),
+      ...(authHeader && { authHeader }) };
+  };
+}
+
+export function createGovernanceRepoAccessCheck(currentGovernance: () => HubGovernance): NonNullable<LabConfig['canAccessRepo']> {
+  return async (repo, _speakerId, audience) => {
+    const projects = currentGovernance().projects;
+    if (!Object.hasOwn(projects, repo.project)) return false;
+    const project = projects[repo.project];
+    return project.repos.some(v => String(v) === String(repo.projectId)) && visible(project.audience, audience) &&
+      visible(repo.level ?? project.audience, audience);
+  };
+}
+
 /**
  * Shared repo remote resolver supporting explicit URLs, `org/repo` slugs, and numeric project IDs
  * (via an optional cached API lookup callback).
@@ -103,28 +141,9 @@ export function createRepoRemoteResolver(opts: {
   return async repo => {
     const base = defaultOrigin;
     const allowedOrigins = [defaultOrigin];
-    if (repo.remoteUrl?.trim()) {
-      const remoteUrl = repo.remoteUrl.trim();
-      return {
-        remoteUrl,
-        defaultBranch: repo.defaultBranch,
-        level: repo.level,
-        ...(opts.readToken && shouldAttachToken(remoteUrl, allowedOrigins) ? { readToken: opts.readToken } : {}),
-      };
-    }
     const rawId = String(repo.projectId).trim();
-    if (/^https?:\/\//.test(rawId) || /^file:\/\//.test(rawId)) {
-      return {
-        remoteUrl: rawId,
-        defaultBranch: repo.defaultBranch,
-        level: repo.level,
-        ...(opts.readToken && shouldAttachToken(rawId, allowedOrigins) ? { readToken: opts.readToken } : {}),
-      };
-    }
-    if (SLUG_RE.test(rawId) && !rawId.split('/').some(seg => seg === '.' || seg === '..')) {
-      if (!base) return undefined;
-      const slug = rawId.replace(/^\/+/, '').replace(/\.git$/, '');
-      const remoteUrl = `${base}/${slug}.git`;
+    const remoteUrl = repo.remoteUrl?.trim() || repoUrl(base, rawId);
+    if (remoteUrl) {
       return {
         remoteUrl,
         defaultBranch: repo.defaultBranch,
@@ -277,7 +296,8 @@ export async function openChannelHub(gateway?: Pick<GatewayService, 'hubInfo'>, 
     if (repo && info.revision !== EMPTY_REPO_REVISION) {
       if (env.DETENT_GIT_REMOTE) {
         const { syncRepoRefs } = await import('../executor/connectors/git.ts');
-        syncRepoRefs(repo, { remoteUrl: env.DETENT_GIT_REMOTE, readToken: env.GITLAB_READ_TOKEN });
+        syncRepoRefs(repo, { remoteUrl: env.DETENT_GIT_REMOTE,
+          readToken: env.DETENT_GIT_READ_TOKEN?.trim() || env.GITLAB_READ_TOKEN?.trim() || undefined });
       }
       const { loadHubSnapshot } = await import('../executor/hub/index.ts');
       const loaded = loadHubSnapshot(repo, info.revision, info.rootOwners);

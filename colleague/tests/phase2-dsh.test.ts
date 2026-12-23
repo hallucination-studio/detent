@@ -45,6 +45,40 @@ it('ignores unrelated output, nested payloads, denied requests and unsuccessful 
   expect(review.next()).toContain('detent');
 });
 
+it('names only the latest confirmed change and separates pending, canceled and auto-approved proposals', () => {
+  const review = new Review();
+  review.recordMessage(JSON.stringify({ payload: { receipt: { ...receipt(5), proposalId: 'D-11111111' } } }));
+  bash(review, { outcome: 'gated', proposalId: 'D-22222222' });
+  bash(review, { outcome: 'gated', proposal: { id: 'D-33333333' } });
+  bash(review, { outcome: 'gated', proposalId: 'D-44444444' });
+  bash(review, { canceled: true, proposalId: 'D-44444444' });
+  bash(review, { outcome: 'gated', proposalId: 'D-55555555', autoApproved: true,
+    receipt: { ...receipt(2), proposalId: 'D-55555555' } });
+  const steer = review.next();
+  expect(steer).toContain('已确认执行的提案 D-11111111 尚未验证');
+  expect(steer).toContain('D-22222222, D-33333333 仍在等待人类审批，尚未执行');
+  expect(steer).not.toMatch(/D-44444444|D-55555555/);
+  bash(review, { ...receipt(6), proposalId: 'D-22222222' });
+  expect(review.next()).toContain('本轮新提交的 D-33333333 仍在等待人类审批');
+});
+
+it('pairs text receipts with their ID and clears it for a newer untagged mutation', () => {
+  const review = new Review();
+  review.recordMessage('status=confirmed proposalId: D-1234ABCD executedAt=' + at(3));
+  expect(review.next()).toContain('D-1234ABCD');
+  bash(review, { ...read(4), read: false });
+  expect(review.next()).toBe('变更已执行。请用 detent 回读目标的最新状态。若无法核实，请明确告诉对方变更已执行，现场状态尚未验证。');
+});
+
+it('warns about pending gated proposals even after an untagged AUTO mutation', () => {
+  const review = new Review();
+  bash(review, { ...read(5), read: false });
+  bash(review, { outcome: 'gated', proposalId: 'D-9999AAAA' });
+  const steer = review.next();
+  expect(steer).toContain('变更已执行');
+  expect(steer).toContain('D-9999AAAA 仍在等待人类审批，尚未执行');
+});
+
 it('keeps local verification and live readback independent', () => {
   const review = new Review();
   review.record('edit', {}, {}, '');

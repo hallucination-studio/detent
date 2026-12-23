@@ -8,7 +8,9 @@ import type { Colleague } from '../colleague.ts';
 import { gitlabEventKey } from '../gitlab/events.ts';
 import { createGitLabWebhookServer } from '../gitlab/index.ts';
 
-import { using, scratch } from './fixtures.ts';
+import { using, scratch, proposal, receipt } from './fixtures.ts';
+import type { CaseRecord, ClaimedWakeup } from '../../executor/relay/store.ts';
+import { hubGovernanceSchema, type GatewayService } from '../../executor/contracts.ts';
 import type { GitLabClient, Note } from '../../gitlab/src/index.ts';
 
 function discussion(title: string) {
@@ -149,4 +151,63 @@ it('checks inbound IM signatures in the real handler without an open network lis
     expect(await post('sha256=bad')).toBe(403);
     expect(await post('sha256=' + createHmac('sha256', secret).update(body).digest('hex'))).toBe(204);
   } finally { vi.unstubAllEnvs(); await close?.(); }
+});
+
+it('uses the configured IM target for unattended answers and requires the bound thread for settlement', async () => {
+  const { startIm } = await import('../im/main.ts');
+  const config = await import('../config.ts');
+  const engine = await import('../engine.ts');
+  const storage = await import('../../storage/src/index.ts');
+  const { Colleague } = await import('../colleague.ts');
+  const { DeliveryOutbox } = await import('../../executor/relay/control-plane.ts');
+  const record = { originChannel: 'schedule', permissionDomain: 'ops', originProjectId: 'app',
+    threadScope: 'daily', originTopic: 'schedule/daily/now', audience: 'internal', internal: false,
+    speakerId: 'system:scheduler' } as CaseRecord;
+  const p = proposal({ owner: engine.caseOwner(record) });
+  const thread = vi.fn(() => ({ id: 'review', root: 0, boundAt: 1 }));
+  const gateway = { proposal: () => p, thread } as unknown as GatewayService;
+  let imThreadId: string | undefined;
+  const currentGovernance = () => hubGovernanceSchema.parse({
+    projects: { app: { owners: ['ops'], repos: [77] } },
+    wakeups: [{ kind: 'schedule', project: 'app', id: 'daily', cron: '0 9 * * *', prompt: 'check',
+      ...(imThreadId && { notifyTarget: { imThreadId } }) }],
+  });
+  vi.stubEnv('DETENT_PERMISSION_DOMAIN', 'ops');
+  vi.stubEnv('DETENT_IM_SIGNING_SECRET', crypto.randomUUID());
+  vi.stubEnv('DETENT_IM_APPROVAL_SECRET', crypto.randomUUID());
+  vi.stubEnv('DETENT_IM_ALLOWED_APPROVERS', 'ops');
+  vi.stubEnv('DETENT_IM_OUTBOUND_URL', 'https://chat.example/webhook');
+  vi.stubEnv('DETENT_IM_APPROVAL_THREAD', 'review');
+  vi.stubEnv('DETENT_IM_ALLOWED_WORKSPACES', 'app');
+  vi.stubEnv('DEEPSEEK_API_KEY', crypto.randomUUID());
+  vi.stubEnv('BOT_TURN_KEY', crypto.randomUUID());
+  vi.spyOn(config, 'remoteGateway').mockReturnValue(gateway);
+  vi.spyOn(config, 'controlDatabase').mockReturnValue('test');
+  vi.spyOn(config, 'channelArtifacts').mockReturnValue({});
+  vi.spyOn(config, 'openChannelHub').mockResolvedValue({ currentGovernance, currentHub: () => undefined,
+    close: vi.fn(), resolveProjectConfig: () => undefined });
+  vi.spyOn(storage, 'createRoleMysqlClient').mockReturnValue({ close: vi.fn() } as unknown as import('../../storage/src/index.ts').MysqlClient);
+  const create = vi.spyOn(engine, 'createChannelEngine');
+  vi.spyOn(Colleague.prototype, 'ask').mockResolvedValue('checked');
+  const enqueue = vi.spyOn(DeliveryOutbox.prototype, 'enqueue').mockImplementation(vi.fn());
+  vi.spyOn(DeliveryOutbox.prototype, 'claimNext').mockResolvedValue(undefined);
+  const close = await startIm();
+  try {
+    const { handleWakeup } = create.mock.calls[0][0];
+    const run = (settled: boolean) => handleWakeup(record, {
+      dshMessageId: crypto.randomUUID(), kind: settled ? 'APPROVAL_SETTLED' : 'WEBHOOK',
+      payload: { source: 'test', summary: 'check', ...(settled && { proposalId: p.id, receipt: receipt(p) }) },
+    } as ClaimedWakeup, async () => undefined);
+    await run(false);
+    expect(enqueue).not.toHaveBeenCalled();
+    imThreadId = 'reports';
+    await run(false);
+    expect(enqueue.mock.calls[0][0]).toMatchObject({ destination: 'app:reports', payload: { msg: { body: 'checked' } } });
+    thread.mockReturnValueOnce({ id: 'rogue', root: 0, boundAt: 1 });
+    await run(true);
+    expect(enqueue).toHaveBeenCalledOnce();
+    await run(true);
+    expect(enqueue.mock.calls[1][0]).toMatchObject({ destination: 'app:review' });
+    expect(thread).toHaveBeenCalledWith(p.id);
+  } finally { await close(); }
 });

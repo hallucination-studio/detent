@@ -2,7 +2,7 @@
   "include": [
     "storage/**", "clearinghouse/**", "effects/**", "runtime/**", "gitlab/**",
     "colleague/**", "executor/**", "channels/**", "scripts/**", "docker/**", "**/*.test.ts",
-    ".gitlab-ci.yml", ".gitlab/CODEOWNERS", ".env.example", "*.json", "vitest.config.ts",
+    ".gitlab-ci.yml", ".gitlab/CODEOWNERS", ".opencodereview/**", ".env.example", "*.json", "vitest.config.ts",
     "design.md", "AGENTS.md", "README.md", "docs/**/*.md"
   ],
   "rules": [
@@ -24,27 +24,27 @@
     {
       "path": "runtime/**",
       "merge_system_rule": true,
-      "rule": "Keep stock DSH and real engineering tools. Check physical isolation of mounts, credentials, network and host controls for all descendants."
+      "rule": "Keep stock DSH and real engineering tools. Check physical isolation of mounts, credentials, network and host controls for all descendants. Reject DSL-driven orchestration state machines or tool-specific parsers inside runtime."
     },
     {
       "path": "gitlab/**",
       "merge_system_rule": true,
-      "rule": "Keep transport small. Separate read and collaboration credentials, enforce audience ceilings, redact outbound text and neutralize quick actions."
+      "rule": "Keep transport small. Separate read and collaboration credentials, enforce audience ceilings, redact outbound text and neutralize quick actions. Do not grow workflow DSL state machines or vendor-specific orchestration branches here."
     },
     {
       "path": "colleague/**",
       "merge_system_rule": true,
-      "rule": "Use native DSH capabilities. Demand fresh evidence, independent counterexamples and outcome checks. Sessions, schedules and skills carry no write authority. Reject keyword routing."
+      "rule": "Use native DSH capabilities. Demand fresh evidence, independent counterexamples and outcome checks. Sessions, schedules and skills carry no write authority. Reject keyword routing and DSL workflow state machines."
     },
     {
       "path": "executor/**",
       "merge_system_rule": true,
-      "rule": "Require physically read-only bounded observation. Bind a trusted preview and one-shot human grant to the frozen change. Verify target-side CAS, holds, fencing, unknown outcomes and independent reconciliation. Keep credentials outside the lab."
+      "rule": "Require physically read-only bounded observation. Bind a trusted preview and one-shot human grant to the frozen change. Verify target-side CAS, holds, fencing, unknown outcomes and independent reconciliation. Keep credentials outside the lab. Structured YAML/Zod config (governance.yaml, Keyring) is encouraged for declarative ownership, environments, wakeups and bounded delegation, but NEVER let a config/DSL spawn new platform state machines, custom protocol/output parsers, or `if (kind === ...)` special-case branches—reuse the existing AUTO/GATED/DENY, Watch and Clearinghouse spine. Explicitly reject these four anti-patterns: (1) hand-writing a Git packfile binary parser and staging state machine just to support non-GitLab repos; (2) building a CI-runner-style `QUEUED -> RUNNING -> HEARTBEAT -> CANCELING` async job scheduler state machine for Ansible/Terraform/Helm; (3) writing per-database SQL lexers and transaction-rollback guard state machines for multi-DB support; (4) inventing a `NO_ANOMALY -> REPORT_ONLY -> GATED` multi-tier notification routing state machine for patrols and alerts."
     },
     {
       "path": "channels/**",
       "merge_system_rule": true,
-      "rule": "Reply naturally in the original context. Recheck identity and audience at send time. Keep trusted approval cards separate from model text and prevent cross-session disclosure."
+      "rule": "Reply naturally in the original context. Recheck identity and audience at send time. Keep trusted approval cards separate from model text and prevent cross-session disclosure. Structured YAML/Zod config (governance.yaml) is encouraged for declarative boundaries, but NEVER let a config/DSL spawn new platform state machines, custom parsers, or tool/vendor special-case logic—reuse the existing AUTO/GATED/DENY, RelayStore Watch loop and ApprovalThread spine. Explicitly reject these four anti-patterns: (1) hand-writing a Git packfile binary parser and staging state machine for non-GitLab repos; (2) building a CI-runner-style `QUEUED -> RUNNING -> HEARTBEAT -> CANCELING` async job scheduler state machine for Ansible/Terraform/Helm; (3) writing per-database SQL lexers and transaction-rollback guard state machines; (4) inventing a `NO_ANOMALY -> REPORT_ONLY -> GATED` multi-tier notification routing state machine for patrols and alerts."
     },
     {
       "path": "scripts/**",
@@ -70,6 +70,11 @@
       "path": "docs/**/*.md",
       "merge_system_rule": true,
       "rule": "Distinguish implemented capabilities from planned work. Preserve the interaction contract and require verifiable acceptance criteria."
+    },
+    {
+      "path": "**/*",
+      "merge_system_rule": true,
+      "rule": "Keep declarative YAML/Zod configs clean for ownership and boundaries, but reject any DSL-driven state machine bloat or vendor/tool special-case parsers (such as custom Git packfile staging engines, CI-runner async job state machines, per-DB SQL lexer/rollback engines, or multi-tier alert routing state machines)."
     }
   ]
 }

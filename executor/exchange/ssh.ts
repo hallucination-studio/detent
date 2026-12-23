@@ -103,7 +103,7 @@ export async function executeSsh(s: Service<'ssh'>, req: SshRequest, secrets: Ep
   await beforeSend?.();
   const result = await (s.sshRunner ?? execSsh)({ host, port: s.port, username, password, privateKey: s.privateKey,
     passphrase: s.passphrase, hostKey: s.hostKey, requireHostKey: s.requireHostKey, usernamePattern: s.usernamePattern,
-    command: req.command, stdin: req.stdin, timeoutMs: 30000 });
+    command: req.command, stdin: req.stdin, timeoutMs: s.defaultTimeoutMs ?? 30000 });
   if (!Number.isInteger(result.exitCode) || result.exitCode === 255) throw Error('SSH_UNCERTAIN');
   return { exitCode: result.exitCode, output: redactSecretsOnly(result.output, s.allSecrets) };
 }

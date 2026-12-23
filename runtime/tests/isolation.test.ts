@@ -1,7 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
-import { createServer } from 'node:net';
+import { connect, createServer, Server } from 'node:net';
+import { text } from 'node:stream/consumers';
+import { MacosSeatbeltIsolationDriver } from '../src/isolation/macos-seatbelt.ts';
+import * as sockets from '../src/isolation/linux-container.ts';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -257,4 +260,56 @@ esac
       expect(statSync(join(history, 'turn')).mode & 0o777).toBe(0o600);
     } finally { launch.cleanup(); }
   } finally { Object.defineProperty(process, 'platform', descriptor); }
+});
+
+async function seatbelt(socket: string) {
+  const descriptor = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...descriptor, value: 'darwin' });
+  try {
+    return await new MacosSeatbeltIsolationDriver().prepareLaunch({
+      ...fixture(), artifactProxySocket: socket, gatewaySocket: socket,
+    });
+  } finally { Object.defineProperty(process, 'platform', descriptor); }
+}
+
+it('passes the fixed proxy and bypass list through the filtered Seatbelt launcher', async () => {
+  const path = join(root, 'mirror.sock');
+  vi.spyOn(sockets, 'validateSocket').mockReturnValue(path);
+  vi.spyOn(sockets, 'validateArtifactProxySocket').mockReturnValue(path);
+  let port = 9900;
+  vi.spyOn(Server.prototype, 'listen').mockImplementation(function (this: Server) {
+    queueMicrotask(() => this.emit('listening'));
+    return this;
+  });
+  vi.spyOn(Server.prototype, 'address').mockImplementation(() => ({ address: '127.0.0.1', family: 'IPv4', port: ++port }));
+  const launch = await seatbelt(path);
+  try {
+    const wrapper = readFileSync(launch.dshBin, 'utf8');
+    expect(launch.envOverrides.DETENT_GATEWAY_URL).toBe('http://127.0.0.1:9901');
+    expect(wrapper).toContain('localhost:9902');
+    for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy', 'NO_PROXY', 'no_proxy']) {
+      const expected = key.toLowerCase() === 'no_proxy' ? '127.0.0.1,localhost,::1' : 'http://127.0.0.1:9902';
+      expect(launch.envOverrides[key]).toBe(expected);
+      expect(wrapper).toContain(key + '=' + expected);
+    }
+  } finally { launch.cleanup(); }
+});
+
+it('forwards Seatbelt artifact traffic to the validated Unix socket', async context => {
+  const socket = join(root, 'proxy.sock');
+  const mirror = createServer(peer => peer.end('mirror-ok'));
+  try {
+    mirror.listen(socket);
+    await once(mirror, 'listening');
+    const launch = await seatbelt(socket);
+    try {
+      const { hostname, port } = new URL(launch.envOverrides.HTTP_PROXY!);
+      expect(hostname).toBe('127.0.0.1');
+      expect(await text(connect(Number(port), hostname))).toBe('mirror-ok');
+    } finally { launch.cleanup(); }
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code === 'EPERM' && err.syscall === 'listen') context.skip('Host sandbox blocks local listeners');
+    throw error;
+  } finally { mirror.close(); }
 });

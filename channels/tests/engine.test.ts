@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { expect, it, vi } from 'vitest';
 import type { GatewayService } from '../../executor/contracts.ts';
-import type { CaseRecord, RelayStore } from '../../executor/relay/store.ts';
+import type { CaseRecord, RelayStore, WakeupFilter } from '../../executor/relay/store.ts';
 import type { ReconcileQueue } from '../../executor/relay/control-plane.ts';
 import { commitOnce, createChannelEngine, isCaseUnattendedBudgetAllowed, settleProposalAndContinue, tryDelegatedAutoApprove, wakeupPrompt } from '../engine.ts';
 import { createRemoteGatewayClient } from '../executor.ts';
@@ -18,13 +18,15 @@ function stores() {
 
 it.each(['confirmed', 'failed', 'unknown', 'partial', 'stale'] as const)(
   'resumes the original case with an exact %s receipt, even when watches are outstanding', async status => {
-    const p = proposal(), r = receipt(p, status);
+    const p = proposal({ environment: 'prod' }), r = receipt(p, status);
     const deps = stores();
     await settleProposalAndContinue(p, r, { ...deps, sharedThreadSessions: true, sourceNoteId: 41 });
     const input = deps.enqueueWakeup.mock.calls[0][0];
     expect(input).toMatchObject({ caseId: 'case', kind: 'APPROVAL_SETTLED',
       payload: { summary: r.summary, proposalId: p.id, data: { speakerId: owner.speakerId, sourceNoteId: 41 } } });
     expect(input.payload.receipt).toStrictEqual(r);
+    expect(input.payload.data).toMatchObject({ project: 'app', environment: 'prod' });
+    expect(wakeupPrompt(input.payload)).toContain('project=app, environment=prod');
     expect(wakeupPrompt(input.payload)).toContain(JSON.stringify(r));
     expect(deps.ensureCase).toHaveBeenCalledWith(expect.objectContaining({ originChannel: 'gitlab', speakerId: 'shared-thread' }));
     expect(deps.enqueue).toHaveBeenCalledTimes(['unknown', 'partial'].includes(status) ? 1 : 0);
@@ -46,6 +48,8 @@ it('requires explicit policy eligibility, rule, budget and no prior vote, then c
   const gateway = { voted, bound, authorizeByPolicy, commit } as unknown as GatewayService;
   const attempt = (candidate = p, caseRecord?: CaseRecord) =>
     tryDelegatedAutoApprove({ gateway, proposal: candidate, caseRecord, settle });
+  await tryDelegatedAutoApprove({ gateway, proposal: p, settle, review: { allowAutoApprove: false } });
+  expect(voted).not.toHaveBeenCalled();
   await attempt({ ...p, autoApproveEligible: false });
   await attempt({ ...p, autoApproveRuleId: undefined });
   await attempt(p, { budget: { repairCommits: 3, maxRepairCommits: 3 } } as CaseRecord);
@@ -58,6 +62,46 @@ it('requires explicit policy eligibility, rule, budget and no prior vote, then c
   expect(authorizeByPolicy).toHaveBeenCalledExactlyOnceWith(p.id, 'rule');
   expect(commit).toHaveBeenCalledExactlyOnceWith(p.id, 'grant');
   expect(settle).toHaveBeenCalledExactlyOnceWith(p, r);
+});
+
+it('validates the entire batch before recording rejections and wakes once at the highest level', async () => {
+  const deps = stores();
+  const p = proposal(), q = proposal({ id: 'D-4444AAAA', level: 'confidential' });
+  const rejection = { rejectedBy: 'reviewer', reason: 'missing rollback', rejectedAt: new Date().toISOString() };
+  const resetReviewCycle = vi.fn(), recordRejectedDigest = vi.fn(), reopenWaitingCase = vi.fn();
+  const claimNextWakeup = vi.fn(), handleWakeup = vi.fn();
+  Object.assign(deps.relay, { resetReviewCycle, recordRejectedDigest, reopenWaitingCase, claimNextWakeup,
+    getCase: async () => ({ ...owner, originChannel: owner.channel, caseId: 'case', status: 'WAITING_APPROVAL' }),
+    markWakeupAdmitted: vi.fn(), settleWakeup: vi.fn() });
+  const engine = createChannelEngine({ ...owner, ...deps, handleWakeup });
+  try {
+    await expect(engine.settleBatchAndContinue([])).rejects.toThrow('EMPTY_BATCH');
+    await expect(engine.settleBatchAndContinue([{ proposal: p, rejection }, { proposal: q, receipt: receipt(p) }]))
+      .rejects.toThrow('RECEIPT_MISMATCH');
+    await expect(engine.settleBatchAndContinue([{ proposal: p, rejection },
+      { proposal: { ...q, owner: { ...owner, topic: 'other' } }, rejection }])).rejects.toThrow('CASE_BINDING_MISMATCH');
+    expect(deps.ensureCase).not.toHaveBeenCalled();
+    await engine.settleBatchAndContinue([{ proposal: p, rejection }, { proposal: q, receipt: receipt(q, 'unknown') }]);
+    expect(deps.enqueue).toHaveBeenCalledOnce();
+    expect(resetReviewCycle).toHaveBeenCalledOnce();
+    expect(recordRejectedDigest).toHaveBeenCalledExactlyOnceWith('case', p.requestDigest, rejection.reason);
+    expect(deps.enqueueWakeup).toHaveBeenCalledOnce();
+    const batch = deps.enqueueWakeup.mock.calls[0][0];
+    expect(batch.payload.data).toMatchObject({ level: 'confidential' });
+    for (const fact of [p.id, q.id, 'unknown', rejection.reason]) expect(wakeupPrompt(batch.payload)).toContain(fact);
+    await engine.settleRejectionAndContinue(p, rejection);
+    const single = deps.enqueueWakeup.mock.calls[1][0];
+    expect(single.payload.rejection).toEqual({ ...rejection, proposalId: p.id });
+    expect(wakeupPrompt(single.payload)).toContain('提案 ' + p.id + ' 已被审批人 reviewer 拒绝');
+    expect(wakeupPrompt(single.payload)).toContain('相同请求参数');
+    claimNextWakeup.mockResolvedValueOnce({ ...batch, wakeupId: '1' }).mockResolvedValueOnce({ ...single, wakeupId: '2' })
+      .mockResolvedValueOnce({ ...batch, wakeupId: '3', payload: { ...batch.payload,
+        data: { ...batch.payload.data as object, level: owner.audience } } });
+    expect(await engine.drainWakeups()).toBe(3);
+    expect(handleWakeup.mock.calls.map(([, w]) => w.wakeupId)).toEqual(['2', '3']);
+    expect(reopenWaitingCase).toHaveBeenCalledTimes(2);
+    expect(reopenWaitingCase).toHaveBeenCalledBefore(handleWakeup);
+  } finally { await engine.close(); }
 });
 
 it('resolves an ambiguous send using the effect and never replays the grant', async () => {
@@ -125,6 +169,97 @@ it('continues an admitted shared thread as the original speaker with the signed 
     expect(markWakeupAdmitted).toHaveBeenCalledBefore(resume);
     expect(settleWakeup).toHaveBeenCalledAfter(resume);
   } finally { await worker.close(); }
+});
+
+it('skips busy cases, accepts new work during a drain and resumes each case in order', async () => {
+  const queue = ['a1', 'a2', 'b1'];
+  const claimNextWakeup = vi.fn(async (_worker, _lease, _now, filter: WakeupFilter) => {
+    const index = queue.findIndex(id => !filter.excludeCaseIds?.includes(id[0]));
+    if (index < 0) return;
+    const [wakeupId] = queue.splice(index, 1);
+    return { wakeupId, caseId: wakeupId[0], kind: 'WATCH_MATCH', generation: 1 };
+  });
+  const relay = { claimNextWakeup, getCase: async () => ({ ...owner, originChannel: owner.channel }),
+    markWakeupAdmitted: vi.fn(), settleWakeup: vi.fn() } as unknown as RelayStore;
+  const release = Promise.withResolvers<void>();
+  const turns: string[] = [];
+  const engine = createChannelEngine({ ...owner, relay, maxConcurrentTurns: 2, async handleWakeup(_, wake) {
+    turns.push(wake.wakeupId);
+    if (wake.wakeupId === 'a1') await release.promise;
+  } });
+  try {
+    const drain = engine.drainWakeups();
+    await expect.poll(() => claimNextWakeup.mock.calls.length).toBe(3);
+    expect(turns).toEqual(['a1', 'b1']);
+    expect(claimNextWakeup.mock.calls[0][3]).not.toHaveProperty('excludeCaseIds');
+    expect(claimNextWakeup.mock.calls[1][3].excludeCaseIds).toEqual(['a']);
+    expect(await engine.drainWakeups('a')).toBe(0);
+    expect(claimNextWakeup).toHaveBeenCalledTimes(3);
+    queue.push('c1');
+    expect(engine.drainWakeups()).toBe(drain);
+    await expect.poll(() => turns).toEqual(['a1', 'b1', 'c1']);
+    release.resolve();
+    expect(await drain).toBe(4);
+    expect(turns).toEqual(['a1', 'b1', 'c1', 'a2']);
+    expect(claimNextWakeup.mock.calls.at(-1)![3]).not.toHaveProperty('excludeCaseIds');
+  } finally {
+    release.resolve();
+    await engine.close();
+  }
+});
+
+it('serializes overlapping claims for one case and waits for targeted wakeups on close', async () => {
+  const wake = { caseId: 'a', kind: 'WATCH_MATCH', generation: 1 };
+  const claimNextWakeup = vi.fn().mockResolvedValueOnce({ ...wake, wakeupId: 'one' })
+    .mockResolvedValueOnce({ ...wake, wakeupId: 'two' });
+  const settleWakeup = vi.fn();
+  const relay = { claimNextWakeup, getCase: async () => ({ ...owner, originChannel: owner.channel }),
+    markWakeupAdmitted: vi.fn(), settleWakeup } as unknown as RelayStore;
+  const release = Promise.withResolvers<void>();
+  const turns: string[] = [];
+  const engine = createChannelEngine({ ...owner, relay, async handleWakeup(_, wake) {
+    turns.push(wake.wakeupId);
+    if (wake.wakeupId === 'one') await release.promise;
+  } });
+  // Both claims start before either has registered its case.
+  const first = engine.drainWakeups('a'), second = engine.drainWakeups('a');
+  const closed = vi.fn();
+  try {
+    await expect.poll(() => turns.length).toBe(1);
+    expect(claimNextWakeup.mock.calls[0][3]).toMatchObject({ caseId: 'a' });
+    const closing = engine.close().then(closed);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(closed).not.toHaveBeenCalled();
+    expect(turns).toEqual(['one']);
+    release.resolve();
+    await closing;
+    expect(turns).toEqual(['one', 'two']);
+    expect(settleWakeup).toHaveBeenCalledTimes(2);
+    expect(await Promise.all([first, second])).toEqual([1, 1]);
+    expect(await engine.drainWakeups()).toBe(0);
+    expect(claimNextWakeup).toHaveBeenCalledTimes(2);
+  } finally {
+    release.resolve();
+    await engine.close();
+  }
+});
+
+it('stops a drain when a released wakeup is immediately reclaimed', async () => {
+  const wake = { caseId: 'a', wakeupId: 'retry', kind: 'WATCH_MATCH', generation: 1 };
+  const claimNextWakeup = vi.fn().mockResolvedValueOnce(wake).mockResolvedValueOnce({ ...wake, generation: 2 })
+    .mockRejectedValue(Error('unexpected repeated claim'));
+  const releaseWakeupLease = vi.fn().mockResolvedValue('RELEASED');
+  const relay = { claimNextWakeup, getCase: async () => ({ ...owner, originChannel: owner.channel }),
+    releaseWakeupLease } as unknown as RelayStore;
+  const handleWakeup = vi.fn().mockRejectedValue(Error('SESSION_WRITER_BUSY'));
+  const engine = createChannelEngine({ ...owner, relay, maxConcurrentTurns: 1, handleWakeup });
+  try {
+    expect(await engine.drainWakeups()).toBe(1);
+    expect(claimNextWakeup).toHaveBeenCalledTimes(2);
+    expect(handleWakeup).toHaveBeenCalledOnce();
+    expect(releaseWakeupLease).toHaveBeenCalledExactlyOnceWith('retry', expect.any(String), 1, 3000,
+      undefined, { errorCode: 'SESSION_WRITER_BUSY' });
+  } finally { await engine.close(); }
 });
 
 it('polls each due watch before expiry and times out only the inconclusive sample', async () => {

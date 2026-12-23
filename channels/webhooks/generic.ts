@@ -141,6 +141,26 @@ function filteredStatus(spec: WebhookSourceConfig, payload: unknown) {
   return spec.ignoreStatuses?.includes(status) || spec.terminalStatuses && !spec.terminalStatuses.includes(status);
 }
 
+function payloadSnapshot(payload: unknown, secret: string) {
+  const sensitive = /^(?:authorization|proxy-authorization|(?:set-)?cookie|(?:private|access|refresh)[-_]?token|password|(?:x-)?api[-_]?key|private[-_]?key|secret|token)$/i;
+  const clean = (value: string) => redactOutbound(value, [secret], true);
+  function sanitize(value: unknown, depth: number): unknown {
+    if (depth > 64) throw Error('PAYLOAD_DEPTH');
+    if (typeof value === 'string') return clean(value);
+    if (Array.isArray(value)) return value.map(item => sanitize(item, depth + 1));
+    if (!value || typeof value !== 'object') return value;
+    return Object.fromEntries(Object.entries(value).map(([key, item]) =>
+      [clean(key), sensitive.test(key) ? '[redacted]' : sanitize(item, depth + 1)]));
+  }
+  try {
+    const body = sanitize(payload, 0);
+    if (Buffer.byteLength(JSON.stringify(body)) <= 8192) return { body };
+  } catch {
+    return { bodyTruncated: true };
+  }
+  return { bodyTruncated: true };
+}
+
 export async function dispatchGenericWebhook(
   spec: ResolvedWebhookSource,
   envelope: GenericWebhookEnvelope,
@@ -162,6 +182,7 @@ export async function dispatchGenericWebhook(
   const targetId = typeof target === 'string' || typeof target === 'number' ? clean(String(target)) : undefined;
   const status = readPointer(envelope.payload, spec.statusPath);
   const sha = readPointer(envelope.payload, spec.shaPath);
+  const snapshot = payloadSnapshot(envelope.payload, spec.secret);
   let matched = 0;
   for (const rule of governance.wakeups.filter(w => w.kind === 'webhook')) {
     if (rule.source !== spec.source) continue;
@@ -182,7 +203,7 @@ export async function dispatchGenericWebhook(
       caseId: c.caseId, kind: 'WEBHOOK', dedupKey: digest([rule.id, envelope.eventKey]),
       payload: { source: spec.source, eventKind: rule.kind, projectId,
         summary: [rule.prompt, summary].filter(Boolean).join('\n'), sha: typeof sha === 'string' ? clean(sha) : undefined,
-        data: { targetId, status: typeof status === 'string' ? clean(status) : undefined, receivedAt: envelope.receivedAt } },
+        data: { targetId, status: typeof status === 'string' ? clean(status) : undefined, receivedAt: envelope.receivedAt, ...snapshot } },
     });
     if (saved.inserted) matched++;
   }

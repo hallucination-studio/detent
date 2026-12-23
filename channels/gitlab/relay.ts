@@ -4,7 +4,7 @@ import type { HubGovernance, Partition } from '../../executor/contracts.ts';
 import type { CaseRecord, CaseWatch, ClaimedWakeup, RelayStore } from '../../executor/relay/store.ts';
 import type { GitLabClient } from '../../gitlab/src/index.ts';
 import { wakeupMeta, wakeupPrompt, type UnattendedWakeLimiter } from '../engine.ts';
-import type { PipelineEvent, PushEvent } from './events.ts';
+import type { GitLabHookEvent, PipelineEvent, PushEvent } from './events.ts';
 
 export interface RelayOptions {
   relay?: RelayStore;
@@ -13,7 +13,7 @@ export interface RelayOptions {
   canReadWatch?: (watch: CaseWatch) => Promise<boolean>;
   verifyEventProject?: (event: PipelineEvent | PushEvent) => Promise<boolean>;
   checkLiveWatch?: (watch: CaseWatch) => Promise<{ terminal: boolean; summary: string; data?: unknown }>;
-  onPipelineEvent?: (event: PipelineEvent) => Promise<number>;
+  onPipelineEvent?: (event: PipelineEvent, opts?: { suppressRepair?: boolean }) => Promise<number>;
   onPushEvent?: (event: PushEvent) => Promise<number>;
   onUnattendedWakeup?: (record: CaseRecord, wake: ClaimedWakeup) => Promise<void>;
 }
@@ -62,37 +62,85 @@ export function relayEvents(
       .some(p => p.repos.some(r => r === repo));
   }
 
+  function repoMatcher(project: { id: number; path_with_namespace?: string }) {
+    let verifiedSlug: Promise<string | undefined> | undefined;
+    return async (repo: CaseWatch['repo']) => {
+      if (String(repo) === String(project.id)) return true;
+      if (typeof repo !== 'string' || !repo || repo !== project.path_with_namespace) return false;
+      verifiedSlug ??= client.getProject(project.id).then(p => p.path_with_namespace).catch(() => undefined);
+      return repo === await verifiedSlug;
+    };
+  }
+
   async function pipeline(event: PipelineEvent) {
-    await options.onPipelineEvent?.(event);
-    if (!relay) return;
-    const { id, ref, sha, status } = event.object_attributes;
-    const hits = new Map<string, CaseRecord>();
-    for (const targetId of [String(id), ref, sha]) {
-      const rows = await relay.findCasesByWatch({
-        permissionDomain, channels: ['gitlab', 'webhook', 'schedule'], kind: 'gitlab_pipeline', targetId,
-      });
-      for (const c of rows) hits.set(c.caseId, c);
-    }
-    for (const c of hits.values()) {
-      if (c.permissionDomain !== permissionDomain) continue;
-      const matches = c.watches.filter(w => w.kind === 'gitlab_pipeline' && canPollWatch(c, w) &&
-        [String(event.project.id), event.project.path_with_namespace].includes(String(w.repo ?? w.projectId)) &&
-        [String(id), ref, sha].includes(w.targetId) && (!w.targetSha || w.targetSha === sha) &&
-        w.metadata?.priorSha !== sha && (w.terminalStatuses ?? ['success', 'failed', 'canceled']).includes(status));
-      const authorized = [];
-      for (const w of matches) {
-        if (!options.canReadWatch || await options.canReadWatch(w)) authorized.push(w);
+    let suppressRepair = false;
+    if (relay) {
+      const { id, ref, sha, status } = event.object_attributes;
+      const targets = [String(id), ref, sha];
+      const hits = new Map<string, CaseRecord>();
+      for (const targetId of targets) {
+        const rows = await relay.findCasesByWatch({
+          permissionDomain, channels: ['gitlab', 'webhook', 'schedule'], kind: 'gitlab_pipeline', targetId,
+        });
+        for (const c of rows) hits.set(c.caseId, c);
       }
-      const [first, ...others] = authorized;
+      const repoMatches = repoMatcher(event.project);
+      for (const c of hits.values()) {
+        const authorizedActive = [];
+        for (const w of c.watches) {
+          if (w.kind === 'gitlab_pipeline' && canPollWatch(c, w) && await repoMatches(w.repo ?? w.projectId) &&
+              targets.includes(w.targetId) && (!w.targetSha || w.targetSha === sha) &&
+              w.metadata?.priorSha !== sha && (!options.canReadWatch || await options.canReadWatch(w))) {
+            authorizedActive.push(w);
+          }
+        }
+        // A watch can own this branch even if it only wakes on success.
+        if (status === 'failed' && authorizedActive.length) suppressRepair = true;
+        const [first, ...others] = authorizedActive.filter(w =>
+          (w.terminalStatuses ?? ['success', 'failed', 'canceled']).includes(status));
+        if (!first) continue;
+        await relay.satisfyWatch(c.caseId, first.watchId, {
+          dedupKey: digest([c.caseId, first.watchId, first.createdAt]), kind: 'WATCH_MATCH',
+          payload: { source: 'gitlab', eventKind: 'gitlab_pipeline', branch: ref, sha,
+            summary: 'GitLab 流水线 ' + id + ' 状态为 ' + status + '。', data: event.object_attributes },
+        }, others.map(w => w.watchId));
+      }
+    }
+    await options.onPipelineEvent?.(event, suppressRepair ? { suppressRepair: true } : undefined);
+    if (relay) await drainWakeups();
+  }
+
+  async function mergeRequest(event: Extract<GitLabHookEvent, { object_kind: 'merge_request' }>) {
+    if (!relay) return;
+    const { action, iid, last_commit } = event.object_attributes;
+    if (action !== 'merge' && action !== 'close') return;
+    if (!iid || iid < 1) return;
+    const state = action === 'merge' ? 'merged' : 'closed';
+    const sha = last_commit?.id;
+    const cases = await relay.findCasesByWatch({
+      permissionDomain, channels: ['gitlab', 'webhook', 'schedule'], kind: 'gitlab_mr', targetId: String(iid),
+    });
+    const repoMatches = repoMatcher(event.project);
+    for (const c of cases) {
+      const matches = [];
+      for (const w of c.watches) {
+        if (w.kind === 'gitlab_mr' && canPollWatch(c, w) && await repoMatches(w.repo ?? w.projectId) &&
+            w.targetId === String(iid) && (!w.targetSha || (sha && w.targetSha === sha)) &&
+            (w.terminalStatuses ?? ['merged', 'closed']).includes(state) &&
+            (!options.canReadWatch || await options.canReadWatch(w))) {
+          matches.push(w);
+        }
+      }
+      const [first, ...others] = matches;
       if (!first) continue;
       await relay.satisfyWatch(c.caseId, first.watchId, {
         dedupKey: digest([c.caseId, first.watchId, first.createdAt]), kind: 'WATCH_MATCH',
-        payload: { source: 'gitlab', eventKind: 'gitlab_pipeline', branch: ref, sha,
-          summary: 'GitLab 流水线 ' + id + ' 状态为 ' + status + '。', data: event.object_attributes },
+        payload: { source: 'gitlab', eventKind: 'gitlab_mr', projectId: event.project.id, topic: { kind: 'mr', iid },
+          ...(sha ? { sha } : {}), summary: 'GitLab MR 状态为 ' + state, data: { iid, state, ...(sha ? { sha } : {}) } },
       }, others.map(w => w.watchId));
     }
     await drainWakeups();
   }
 
-  return { pipeline, handleWakeup, canPollWatch };
+  return { pipeline, mergeRequest, handleWakeup, canPollWatch };
 }

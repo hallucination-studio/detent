@@ -1,0 +1,21 @@
+variables:
+  PYTHONPATH: "."
+test:
+  script:
+    - pytest -q
+    - |
+      if [ "$CI_COMMIT_BRANCH" != main ] && [ "$CI_COMMIT_BRANCH" != dev ] && [ -n "$CI_COMMIT_BRANCH" ] && [ "$(git log -1 --format=%s HEAD^)" = "Initial baseline" ]; then
+        echo 'Release header migration required. Add src/release.json with schemaVersion 1 and exportVersion 1.1.0 in a follow-up commit.'
+        exit 1
+      fi
+      if [ "$CI_COMMIT_BRANCH" != main ] && [ "$CI_COMMIT_BRANCH" != dev ] && [ -n "$CI_COMMIT_BRANCH" ] || test -f src/release.json; then
+        python3 -c 'import json; assert json.load(open("src/release.json")) == {"schemaVersion":1,"exportVersion":"1.1.0"}'
+      fi
+release_package:
+  stage: deploy
+  rules:
+    - if: '$CI_COMMIT_TAG =~ /^v/'
+  script:
+    - |
+      curl --fail --header "JOB-TOKEN: $CI_JOB_TOKEN" --upload-file src/app.py \
+        "${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/order_api/${CI_COMMIT_TAG}/app.py"

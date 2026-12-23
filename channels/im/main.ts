@@ -6,16 +6,17 @@ import {
   DeliveryOutbox, MysqlSealStore, MysqlWebhookInbox, ReconcileQueue, ScheduleFireStore, SessionWriterLeaseStore,
 } from '../../executor/relay/control-plane.ts';
 import { assertSupportedDriver } from '../../runtime/src/index.ts';
-import { classification, visible, type ActionProposal, type ExecutionReceipt, type Partition } from '../../executor/contracts.ts';
+import { classification, visible, type ActionProposal, type ExecutionReceipt, type ReviewSummary, type Partition } from '../../executor/contracts.ts';
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { listen, equal } from '../../executor/server.ts';
 import { canonical, digest, Seals } from '../../executor/seal.ts';
 import { assemble } from '../../gitlab/src/index.ts';
 import { signedInteractionPayload, type SignedInteractionEnvelope } from '../approvals.ts';
 import { caseIdentity, Colleague, partition } from '../colleague.ts';
-import { channelArtifacts, configuration, controlDatabase, openChannelHub, remoteGateway, setting } from '../config.ts';
+import { channelArtifacts, configuration, controlDatabase, createGovernanceRepoAccessCheck, createKeyringRepoResolver,
+  openChannelHub, remoteGateway, setting } from '../config.ts';
 import { settleProposalAndContinue, acceptsUnattended, caseOwner, commitOnce, createChannelEngine, tryDelegatedAutoApprove, wakeupPrompt } from '../engine.ts';
-import { startScheduler } from '../scheduler.ts';
+import { startScheduler, type SchedulerOptions } from '../scheduler.ts';
 import { ingestGenericWebhook, loadWebhookSources } from '../webhooks/generic.ts';
 import { checkLiveWatch } from '../gitlab/automation.ts';
 import { imShortCode, imWorkspaceAllowed, inboundImSchema, WebhookImAdapter } from './webhook.ts';
@@ -70,9 +71,11 @@ export async function startIm() {
   const poll = (watch: Parameters<typeof checkLiveWatch>[0]) => checkLiveWatch(watch, { gateway });
   const reconcileQueue = control && new ReconcileQueue(control);
   const brain = new Colleague(config, gateway, relay, poll, {
+    review: { enabled: true, maxRejections: 2, timeoutMs: 180_000, maxModelRequests: 64 },
     onDispatchReceipt: relay && ((p, r, sourceNoteId) => settleProposalAndContinue(p, r,
       { relay, reconcileQueue, sharedThreadSessions, sourceNoteId })),
     historySync, sharedThreadSessions, currentHub: hub.currentHub, resolveProjectConfig: hub.resolveProjectConfig,
+    resolveRepoRemote: createKeyringRepoResolver(env), canAccessRepo: createGovernanceRepoAccessCheck(hub.currentGovernance),
     sessionLeases: control && new SessionWriterLeaseStore(control),
   });
 
@@ -84,43 +87,71 @@ export async function startIm() {
       await adapter.verifySenderAccess(workspaceId, room.speakerId, room.audience);
   }
 
-  function destination(room: Partition) {
-    const workspaceId = String(room.projectId);
-    if (room.channel === adapter.channel) return { workspaceId, threadId: room.threadScope };
-    if (approvalThread && acceptsUnattended(room, hub.currentGovernance()) &&
-        adapter.permitsWorkspace(workspaceId, room.audience) &&
-        imWorkspaceAllowed(hub.currentGovernance(), workspaceId, room.audience)) {
-      return { workspaceId, threadId: approvalThread };
-    }
+  function notifyThread(room: Partition) {
+    const rules = hub.currentGovernance().wakeups.filter(w =>
+      w.id === room.threadScope && (w.project ?? 'hub') === String(room.projectId));
+    if (rules.length === 1 && rules[0].audience === room.audience) return rules[0].notifyTarget?.imThreadId;
   }
 
-  async function send(room: Partition, key: string, body: string, replyToMessageId?: string) {
-    const target = destination(room);
-    if (!target || !await verifyRoom(room)) throw Error('ACCESS_DENIED');
-    const msg = { ...target, body, dedupKey: key, replyToMessageId };
+  function unattendedWorkspaceAllowed(room: Partition) {
+    const workspaceId = String(room.projectId);
+    return acceptsUnattended(room, hub.currentGovernance()) &&
+      adapter.permitsWorkspace(workspaceId, room.audience) &&
+      imWorkspaceAllowed(hub.currentGovernance(), workspaceId, room.audience);
+  }
+
+  function permittedThreads(room: Partition): string[] {
+    if (room.channel === adapter.channel) return [room.threadScope];
+    if (!unattendedWorkspaceAllowed(room)) return [];
+    return [...new Set([approvalThread, notifyThread(room)].filter((t): t is string => Boolean(t)))];
+  }
+
+  function approvalDestination(room: Partition) {
+    const workspaceId = String(room.projectId);
+    if (room.channel === adapter.channel) return { workspaceId, threadId: room.threadScope };
+    const threadId = approvalThread ?? notifyThread(room);
+    if (threadId && unattendedWorkspaceAllowed(room)) return { workspaceId, threadId };
+  }
+
+  function notifyDestination(room: Partition) {
+    const workspaceId = String(room.projectId);
+    if (room.channel === adapter.channel) return { workspaceId, threadId: room.threadScope };
+    const threadId = notifyThread(room);
+    if (threadId && unattendedWorkspaceAllowed(room)) return { workspaceId, threadId };
+  }
+
+  async function send(room: Partition, key: string, body: string, threadId?: string, requiresNotify = false) {
+    const workspaceId = String(room.projectId);
+    const allowedThreads = permittedThreads(room);
+    const resolvedThread = threadId ?? (requiresNotify ? notifyDestination(room)?.threadId : approvalDestination(room)?.threadId);
+    if (!resolvedThread || !allowedThreads.includes(resolvedThread) ||
+        requiresNotify && notifyThread(room) !== resolvedThread || !await verifyRoom(room)) throw Error('ACCESS_DENIED');
+    const msg = { workspaceId, threadId: resolvedThread, body, dedupKey: key };
     if (!outbox) return adapter.sendMessage(msg);
     await outbox.enqueue({ dedupKey: key, permissionDomain, channel: adapter.channel,
-      destination: msg.workspaceId + ':' + msg.threadId, kind: 'reply', payload: { room, msg } });
+      destination: msg.workspaceId + ':' + msg.threadId, kind: 'reply', payload: { room, msg, requiresNotify } });
     await engine.drainOutbox();
   }
 
   async function showReceipt(proposal: ActionProposal, receipt: ExecutionReceipt) {
     const room = proposal.owner;
-    const target = destination(room);
-    if (!target || !visible(proposal.level, room.audience)) return;
-    if (room.channel !== adapter.channel && (await gateway?.thread(proposal.id))?.id !== target.threadId) return;
+    if (!visible(proposal.level, room.audience)) return;
+    const bound = room.channel === adapter.channel ? room.threadScope : (await gateway?.thread(proposal.id))?.id;
+    if (!bound || !permittedThreads(room).includes(bound)) return;
     await send(room, digest(['receipt', proposal.id, receipt.status, receipt.appliedCount]),
-      assemble(renderReceiptCard(proposal, receipt, cardKey), secrets));
+      assemble(renderReceiptCard(proposal, receipt, cardKey), secrets), bound);
   }
 
-  async function respond(room: Partition, text: string, key: string, record?: CaseRecord) {
+  async function respond(room: Partition, text: string, key: string, record?: CaseRecord,
+    options?: { postUnattendedReply?: boolean; settledProposalId?: string }) {
     const verify = () => verifyRoom(room);
     const check = async () => { if (!await verify()) throw Error('ACCESS_DENIED'); };
     await check();
-    const proposals = new Map<string, ExecutionReceipt | undefined>();
-    const answer = await brain.ask(room, text, verify, (id, result) => proposals.set(id, result.receipt));
+    const proposals = new Map<string, { receipt?: ExecutionReceipt; review?: ReviewSummary }>();
+    const answer = await brain.ask(room, text, verify, (id, { receipt, review }) => proposals.set(id, { receipt, review }));
+    if (proposals.size && !record) record = await relay?.findCaseByIdentity(caseIdentity(room, { sharedThread: sharedThreadSessions }));
     let hidden = false;
-    if (gateway) for (const [id, dispatched] of proposals) {
+    if (gateway) for (const [id, { receipt: dispatched, review }] of proposals) {
       const proposal = await gateway.proposal(id);
       if (partition(proposal.owner) !== partition(room)) throw Error('OWNER_CHANGED');
       const prior = dispatched ?? await gateway.receipt(id);
@@ -129,14 +160,14 @@ export async function startIm() {
         await showReceipt(proposal, prior);
         continue;
       }
-      const delegated = await tryDelegatedAutoApprove({ gateway, proposal, caseRecord: record,
+      const delegated = await tryDelegatedAutoApprove({ gateway, proposal, review, caseRecord: record,
         beforeCommit: check, settle: engine.settleProposalAndContinue });
       if (delegated) {
         await showReceipt(proposal, delegated);
         continue;
       }
       if (!visible(proposal.level, room.audience)) { hidden = true; continue; }
-      const target = destination(room);
+      const target = approvalDestination(room);
       if (!target) {
         console.warn('IM_APPROVAL_TARGET_MISSING', id);
         continue;
@@ -144,11 +175,34 @@ export async function startIm() {
       await check();
       if (!await gateway.bound(id)) await gateway.bind(id, room, target.threadId, 0);
       const thread = await gateway.thread(id);
-      if (!thread || thread.id !== target.threadId || thread.root !== 0 || thread.approvalLocation) throw Error('WRONG_THREAD');
-      await send(room, digest(['card', id]), assemble(renderApprovalCard(proposal, true, cardKey), secrets));
+      if (!thread || !permittedThreads(room).includes(thread.id) || thread.root !== 0 || thread.approvalLocation)
+        throw Error('WRONG_THREAD');
+      if (review && seals && !await seals.hasAsync(id + '.review')) await seals.putAsync(id + '.review', review);
+      await send(room, digest(['card', id]), assemble(renderApprovalCard(proposal, true, cardKey, undefined, review), secrets), thread.id);
+      if (record) await relay?.markCaseWaitingApproval(record.caseId);
     }
-    if (room.channel === adapter.channel) await send(room, digest(['reply', room, key]),
-      hidden ? '另有仅限授权成员可见的进展未在此展开。' : assemble(answer, secrets));
+    const unattended = room.channel !== adapter.channel;
+    let targetThread: string | undefined;
+    if (unattended) {
+      if (!record || !options?.postUnattendedReply || !answer.trim() || proposals.size !== 0) return;
+      const id = options.settledProposalId;
+      if (id) {
+        if (!gateway) return;
+        const proposal = await gateway.proposal(id);
+        const thread = await gateway.thread(id);
+        if (proposal.id !== id || partition(proposal.owner) !== partition(room) || !visible(proposal.level, room.audience) ||
+            !thread || !permittedThreads(room).includes(thread.id) || thread.root !== 0 || thread.approvalLocation) return;
+        targetThread = thread.id;
+      } else {
+        targetThread = notifyDestination(room)?.threadId;
+        if (!targetThread) return;
+      }
+    } else {
+      targetThread = room.threadScope;
+    }
+    await send(room, digest(['reply', room, key]),
+      hidden ? '另有仅限授权成员可见的进展未在此展开。' : assemble(answer, secrets),
+      targetThread, unattended && !options?.settledProposalId);
   }
 
   async function handleImMessage(raw: unknown) {
@@ -162,7 +216,11 @@ export async function startIm() {
       audience: msg.audience, internal: msg.internal };
     if (!await verifyRoom(room)) throw Error('ACCESS_DENIED');
     let record = await relay?.findCaseByIdentity(caseIdentity(room, { sharedThread: sharedThreadSessions }));
-    if (relay && record?.status === 'BLOCKED') record = await relay.reopenBlockedCase(record.caseId, 'human-turn');
+    if (relay && record) {
+      await relay.clearRejectedDigests(record.caseId);
+      await relay.reopenWaitingCase(record.caseId);
+      if (record.status === 'BLOCKED') record = await relay.reopenBlockedCase(record.caseId, 'human-turn');
+    }
     await respond(room, msg.text, msg.messageId, record);
   }
 
@@ -176,9 +234,8 @@ export async function startIm() {
     const room = proposal.owner;
     const thread = await gateway.thread(id);
     const ts = Date.parse(envelope.timestamp);
-    const target = destination(room);
     if (!thread || thread.id !== threadId || thread.root !== 0 || thread.approvalLocation ||
-        target?.threadId !== threadId || target.workspaceId !== workspaceId ||
+        !permittedThreads(room).includes(threadId) || String(room.projectId) !== workspaceId ||
         !visible(proposal.level, room.audience) || reply && (reply.internal !== room.internal || reply.audience !== room.audience) ||
         !Number.isFinite(ts) || ts < thread.boundAt || Math.abs(Date.now() - ts) > 300_000 ||
         decision !== 'inspect' && ts > Date.parse(proposal.expiresAt)) throw Error('UNVERIFIED_DECISION');
@@ -198,8 +255,10 @@ export async function startIm() {
       if (decision === 'reject') {
         if (prior && prior.status !== 'waiting' || await gateway.voted(id)) throw Error('ALREADY_DECIDED');
         lease?.assertHeld();
-        await seals.putAsync(id + '.rejected', unsigned);
-        await send(room, digest(['reject', id]), '已记录拒绝 ' + id + '。');
+        await gateway.rejectVote(id, identity);
+        await engine.settleRejectionAndContinue(proposal, { rejectedBy: identity, rejectedAt: new Date().toISOString() });
+        if (!await seals.hasAsync(id + '.rejected')) await seals.putAsync(id + '.rejected', unsigned);
+        await send(room, digest(['reject', id]), '已记录拒绝 ' + id + '。', thread.id);
         return;
       }
       if (prior && prior.status !== 'waiting') return prior;
@@ -207,7 +266,9 @@ export async function startIm() {
       lease?.assertHeld();
       const vote = await gateway.authorizeVote(id, JSON.stringify(envelope));
       if (!vote.ready) {
-        await send(room, digest(['vote', id, vote.approvedCount]), assemble(renderApprovalCard(proposal, true, cardKey, vote), secrets));
+        const review = await seals.hasAsync(id + '.review') ? await seals.getAsync<ReviewSummary>(id + '.review') : undefined;
+        await send(room, digest(['vote', id, vote.approvedCount]),
+          assemble(renderApprovalCard(proposal, true, cardKey, vote, review), secrets), thread.id);
         return;
       }
       lease?.assertHeld();
@@ -219,21 +280,29 @@ export async function startIm() {
     }
   }
 
+  const acceptSchedule: SchedulerOptions['acceptSchedule'] = s => s.notifyTarget ? 'imThreadId' in s.notifyTarget : env.DETENT_IM_RUN_SILENT_SCHEDULES === 'true';
   const engine = createChannelEngine({
     channel: adapter.channel, sharedThreadSessions, permissionDomain, gateway, relay, inbox, outbox,
-    webhookSources, currentGovernance: hub.currentGovernance, checkLiveWatch: poll,
+    acceptSchedule, webhookSources, currentGovernance: hub.currentGovernance, checkLiveWatch: poll,
     wakeupChannels: [adapter.channel, 'schedule', 'webhook'], reconcileQueue,
     async handleInboxItem(raw) { await handleImMessage((raw as { message: unknown }).message); },
     async deliverOutboxItem(item) {
-      const { room, msg } = item.payload as { room: Partition; msg: Parameters<WebhookImAdapter['sendMessage']>[0] };
-      const target = destination(room);
-      if (!target || msg.workspaceId !== target.workspaceId || msg.threadId !== target.threadId ||
+      const { room, msg, requiresNotify } = item.payload as {
+        room: Partition; msg: Parameters<WebhookImAdapter['sendMessage']>[0]; requiresNotify?: boolean;
+      };
+      if (msg.workspaceId !== String(room.projectId) || !permittedThreads(room).includes(msg.threadId) ||
+          requiresNotify && notifyThread(room) !== msg.threadId ||
           !await verifyRoom(room)) throw Error('ACCESS_DENIED');
       return (await adapter.sendMessage(msg)).externalMessageId;
     },
     async handleWakeup(record, wake, admit) {
       await admit();
-      await respond(caseOwner(record), wakeupPrompt(wake.payload), wake.dshMessageId, record);
+      const room = caseOwner(record);
+      const settled = wake.kind === 'APPROVAL_SETTLED';
+      await respond(room, wakeupPrompt(wake.payload), wake.dshMessageId, record, {
+        postUnattendedReply: settled ? !!wake.payload.proposalId : !!notifyThread(room),
+        settledProposalId: settled ? wake.payload.proposalId : undefined,
+      });
     },
     onReconcileUpdate: showReceipt,
   });
@@ -304,6 +373,7 @@ export async function startIm() {
 
   engine.start();
   const scheduler = relay && startScheduler({ currentGovernance: hub.currentGovernance, fireStore,
+    acceptSchedule,
     relay, permissionDomain, channel: adapter.channel, tickMs: Number(env.DETENT_SCHEDULER_TICK_MS ?? 30_000) });
   const shutdown = async () => {
     server.close();

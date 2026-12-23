@@ -1,0 +1,10 @@
+- hosts: order_prod
+  gather_facts: false
+  vars:
+    max_export_workers: 4
+  tasks:
+    - name: Apply worker limit
+      ansible.builtin.lineinfile:
+        path: /etc/order-api/node.conf
+        regexp: '^max_export_workers='
+        line: "max_export_workers={{ max_export_workers }}"

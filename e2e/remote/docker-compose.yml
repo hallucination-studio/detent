@@ -1,0 +1,162 @@
+x-host: &host
+  extra_hosts: ["host.docker.internal:host-gateway"]
+x-node: &node
+  environment:
+    PUBLIC_KEY: ${PUBLIC_KEY}
+  init: true
+  image: detent-node-${COMPOSE_PROJECT_NAME}:local
+  pull_policy: never
+x-jms: &jms
+  SECRET_KEY: ${JMS_SECRET}
+  BOOTSTRAP_TOKEN: ${JMS_BOOTSTRAP}
+  DB_ENGINE: postgresql
+  DB_HOST: jms-postgres
+  DB_PORT: "5432"
+  DB_USER: jumpserver
+  DB_PASSWORD: ${JMS_DB_PASSWORD}
+  DB_NAME: jumpserver
+  REDIS_HOST: jms-redis
+  REDIS_PORT: "6379"
+  REDIS_PASSWORD: ${JMS_REDIS_PASSWORD}
+  DOMAINS: "${E2E_REMOTE_HOST}:${E2E_JUMPSERVER_PORT:-18088},jms-core:8080,localhost:8080"
+  HTTP_LISTEN_PORT: "8080"
+  USE_LUA: "0"
+  LOG_LEVEL: ERROR
+services:
+  gitlab:
+    <<: *host
+    profiles: [core]
+    image: gitlab/gitlab-ce:18.3.0-ce.0
+    shm_size: 256m
+    ports: ["0.0.0.0:${E2E_GITLAB_PORT:-18080}:80"]
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url "http://${E2E_REMOTE_HOST}:${E2E_GITLAB_PORT:-18080}"
+        nginx['listen_port'] = 80
+        puma['worker_processes'] = 2
+        sidekiq['concurrency'] = 6
+        prometheus_monitoring['enable'] = false
+        gitlab_kas['enable'] = false
+        gitlab_pages['enable'] = false
+        mattermost['enable'] = false
+        registry['enable'] = false
+        gitlab_rails['gitlab_signup_enabled'] = false
+    volumes: [gitlab-data:/var/opt/gitlab, gitlab-config:/etc/gitlab]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost/-/readiness"]
+      interval: 10s
+      retries: 90
+      timeout: 8s
+  gitlab-runner:
+    <<: *host
+    profiles: [core]
+    build: ./runner
+    volumes: [runner:/etc/gitlab-runner, ci:/srv/ci]
+    command: ["run", "--user=gitlab-runner", "--working-directory=/home/gitlab-runner"]
+  mysql:
+    profiles: [core]
+    image: mysql:8.0
+    command: [--innodb-buffer-pool-size=256M, --performance-schema=ON, --max-connections=200]
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_ROOT_HOST: "%"
+    ports: ["0.0.0.0:${E2E_MYSQL_PORT:-13306}:3306"]
+    volumes: [mysql:/var/lib/mysql]
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1"]
+      interval: 4s
+      retries: 60
+  k3s:
+    image: rancher/k3s:v1.31.4-k3s1
+    privileged: true
+    command:
+      - server
+      - --disable=traefik,servicelb,metrics-server,local-storage,coredns
+      - --tls-san=k3s
+      - --write-kubeconfig=/output/kubeconfig.yaml
+      - --write-kubeconfig-mode=0644
+      - --pause-image=docker.io/library/order-runtime:local
+    ports: ["0.0.0.0:${E2E_K3S_APP_PORT:-18091}:30081"]
+    volumes: [k3s-data:/var/lib/rancher/k3s, k3s-kubeconfig:/output]
+  jms-postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: jumpserver
+      POSTGRES_PASSWORD: ${JMS_DB_PASSWORD}
+      POSTGRES_DB: jumpserver
+    volumes: [jms-db:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "jumpserver"]
+      interval: 5s
+      retries: 60
+  jms-redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--requirepass", "${JMS_REDIS_PASSWORD}"]
+  jms-core:
+    image: jumpserver/core:v4.10.20-ce
+    environment: *jms
+    command: ["start", "web"]
+    depends_on:
+      jms-postgres: {condition: service_healthy}
+      jms-redis: {condition: service_started}
+    ports: ["0.0.0.0:${E2E_JUMPSERVER_PORT:-18088}:8080"]
+    volumes: [jms-data:/opt/jumpserver/data]
+    healthcheck:
+      test: ["CMD", "check", "http://localhost:8080/api/health/"]
+      interval: 10s
+      timeout: 8s
+      retries: 90
+  jms-celery:
+    image: jumpserver/core:v4.10.20-ce
+    depends_on:
+      jms-core: {condition: service_healthy}
+    environment: *jms
+    entrypoint: ["sh", "-ec", "mkdir -p /lib64 && exec ./entrypoint.sh start task"]
+    cap_add: [SYS_ADMIN]
+    security_opt: ["apparmor:unconfined","seccomp:unconfined"]
+    volumes: [jms-data:/opt/jumpserver/data]
+  jms-koko:
+    image: ghcr.io/jumpserver/koko:v4.10.20-ce
+    depends_on:
+      jms-core: {condition: service_healthy}
+    environment:
+      CORE_HOST: http://jms-core:8080
+      BOOTSTRAP_TOKEN: ${JMS_BOOTSTRAP}
+      SSHD_PORT: "2222"
+    ports: ["0.0.0.0:${E2E_KOKO_PORT:-12222}:2222"]
+    volumes: [koko-data:/opt/koko/data]
+  target-node-01:
+    <<: *node
+    hostname: target-node-01
+    build: ./target-node
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes: [k3s-kubeconfig:/k3s-kubeconfig:ro, ci:/srv/ci:ro]
+    ports: ["0.0.0.0:${E2E_NODE1_SSH_PORT:-12201}:22", "0.0.0.0:${E2E_NODE1_APP_PORT:-18092}:8082"]
+  target-node-02:
+    <<: *node
+    hostname: target-node-02
+    depends_on: [target-node-01]
+    ports: ["0.0.0.0:${E2E_NODE2_SSH_PORT:-12202}:22"]
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    command: ["--config.file=/etc/prometheus/prometheus.yml", "--web.enable-lifecycle"]
+    ports: ["0.0.0.0:${E2E_PROMETHEUS_PORT:-18095}:9090"]
+    volumes: ["${PROMETHEUS_DIR:-./prometheus}:/etc/prometheus"]
+  webhook-bridge:
+    profiles: [bridge]
+    image: detent-node-${COMPOSE_PROJECT_NAME}:local
+    pull_policy: never
+    depends_on: [target-node-01]
+    network_mode: host
+    entrypoint: ["socat", "TCP-LISTEN:${E2E_REMOTE_WEBHOOK_PORT:-28080},bind=${BRIDGE_BIND:-0.0.0.0},reuseaddr,fork", "TCP:127.0.0.1:${E2E_SSH_REVERSE_PORT:-28081}"]
+volumes:
+  mysql:
+  gitlab-data:
+  gitlab-config:
+  runner:
+  ci:
+  jms-db:
+  jms-data:
+  koko-data:
+  k3s-data:
+  k3s-kubeconfig:

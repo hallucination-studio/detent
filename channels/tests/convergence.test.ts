@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
 import { createGitSignatureRevisionVerifier, signedInteractionApprovalVerifier, signInteractionPayload } from '../approvals.ts';
-import { createArtifactHistorySync, createRepoRemoteResolver } from '../config.ts';
+import { createArtifactHistorySync, createGovernanceRepoAccessCheck, createKeyringRepoResolver, createRepoRemoteResolver } from '../config.ts';
+import { createRoutedAuthority } from '../../executor/main.ts';
+import { hubGovernanceSchema, type Authority } from '../../executor/contracts.ts';
 import { proposal } from './fixtures.ts';
 import { ArtifactStore } from '../../executor/artifact-store.ts';
 
@@ -18,6 +20,65 @@ function makeTempDir(prefix: string): string {
 afterEach(() => {
   vi.restoreAllMocks();
   for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+it('routes native and unattended approvals by the owner and bound thread with no verifier fallback', async () => {
+  const gitlab = vi.fn<Authority>().mockResolvedValue('gitlab:1');
+  const im = vi.fn<Authority>().mockResolvedValue('im:2');
+  const cli = vi.fn<Authority>().mockResolvedValue('cli:3');
+  const routes = { gitlab, im: { channel: 'chat', authority: im }, cli };
+  const verify = createRoutedAuthority(routes);
+  const room = (channel: string) => proposal({ owner: { ...proposal().owner, channel } });
+  const local = { id: 'thread', root: 0, boundAt: 42 };
+  const bound = { ...local, approvalLocation: { projectId: 1, topic: { kind: 'issue', iid: 2 } } };
+  expect(await verify(room('gitlab'), local, 'source')).toBe('gitlab:1');
+  expect(await verify(room('cli'), local, 'source')).toBe('cli:3');
+  const chat = room('chat');
+  expect(await verify(chat, local, 'signed', 'redelivery')).toBe('im:2');
+  expect(im).toHaveBeenCalledWith(chat, local, 'signed', 'redelivery');
+  for (const channel of ['schedule', 'webhook']) {
+    const p = room(channel);
+    expect(await verify(p, bound, 'source')).toBe('gitlab:1');
+    expect(await verify(p, local, 'source')).toBe('im:2');
+    expect(await verify(p, { ...local, root: 7 }, 'source')).toBe('gitlab:1');
+    await expect(createRoutedAuthority({ im: routes.im })(p, bound, 'source')).rejects.toThrow('UNSUPPORTED_AUTHORITY_CHANNEL');
+  }
+  await expect(verify(room('unknown'), local, 'source')).rejects.toThrow('UNSUPPORTED_AUTHORITY_CHANNEL');
+  await expect(createRoutedAuthority({ gitlab })(room('cli'), local, 'source')).rejects.toThrow('UNSUPPORTED_AUTHORITY_CHANNEL');
+});
+
+it('resolves snapshots with origin-scoped credentials and checks current project membership and visibility', async () => {
+  const resolve = createKeyringRepoResolver({ DETENT_KEYRING: JSON.stringify({ services: [
+    { id: 'first', kind: 'git', origin: 'https://code.example/', readTokenEnv: 'READ_PRIMARY' },
+    { id: 'other', kind: 'git', origin: 'https://other.example', provider: 'generic', readTokenEnv: 'READ_OTHER' },
+    { id: 'gh', kind: 'git', origin: 'https://github.example', provider: 'github', readTokenEnv: 'READ_GH' },
+  ] }), READ_PRIMARY: ' first-token ', READ_OTHER: 'second-token', READ_GH: 'gh-token' });
+  const repo = { project: 'app', projectId: 'org/repo', role: 'code', alias: 'repo', defaultBranch: 'main' };
+  const primary = await resolve(repo);
+  expect(primary).toMatchObject({ remoteUrl: 'https://code.example/org/repo.git', readToken: 'first-token' });
+  expect(primary?.authHeader).toBeUndefined();
+  expect(await resolve({ ...repo, projectId: 'https://other.example/a.git' })).toMatchObject({
+    readToken: 'second-token', authHeader: 'Authorization: Bearer second-token' });
+  expect(await resolve({ ...repo, projectId: 'https://github.example/org/a.git' })).toMatchObject({
+    readToken: 'gh-token', authHeader: 'Authorization: Basic ' + Buffer.from('x-access-token:gh-token').toString('base64') });
+  for (const remoteUrl of ['https://code.example:8888/path', 'https://third.example/path', 'file:///tmp/repo',
+    'http://code.example/a', 'https://user@code.example/p']) {
+    const remote = await resolve({ ...repo, remoteUrl });
+    expect(remote?.remoteUrl).toBe(remoteUrl);
+    expect(remote?.readToken).toBeUndefined();
+    expect(remote?.authHeader).toBeUndefined();
+  }
+  expect(await resolve({ ...repo, projectId: '../repo' })).toBeUndefined();
+  let governance = hubGovernanceSchema.parse({ projects: { app: { owners: ['ops'], repos: ['org/repo', 7], audience: 'internal' } } });
+  const access = createGovernanceRepoAccessCheck(() => governance);
+  const spec = { ...repo, remoteUrl: primary!.remoteUrl };
+  expect(await access(spec, 'one', 'internal')).toBe(true);
+  expect(await access({ ...spec, projectId: '7' }, 'one', 'internal')).toBe(true);
+  expect(await access({ ...spec, projectId: 99 }, 'one', 'internal')).toBe(false);
+  expect(await access({ ...spec, level: 'restricted' }, 'one', 'internal')).toBe(false);
+  expect(await access(spec, 'one', 'public')).toBe(false);
+  governance = hubGovernanceSchema.parse({});
+  expect(await access(spec, 'one', 'restricted')).toBe(false);
 });
 
 it('verifies signed-interaction approvals, SSH-signed hub commits, ArtifactStore historySync, repo remotes', async () => {

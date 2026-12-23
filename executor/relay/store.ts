@@ -17,6 +17,8 @@ const payloadBytes = 8 * 1024 * 1024;
 const watchBytes = 1024 * 1024;
 
 interface RepairBudget {
+  readonly reviewRound?: number;
+  readonly rejectedDigests?: Readonly<Record<string, string>>;
   readonly repairCommits: number;
   readonly maxRepairCommits: number;
   readonly failureFingerprints: Record<string, number>;
@@ -65,6 +67,7 @@ interface WakeupRecord {
 
 export interface WakeupFilter {
   readonly caseId?: string;
+  readonly excludeCaseIds?: readonly string[];
   readonly permissionDomain?: string;
   readonly channels?: readonly string[];
 }
@@ -145,9 +148,23 @@ async function lockCase(tx: MysqlExecutor, caseId: string) {
   return readCase(row);
 }
 
+async function saveBudget(tx: MysqlExecutor, caseId: string, budget: RepairBudget, now?: string) {
+  const updated = { ...budget };
+  while (Buffer.byteLength(JSON.stringify(updated)) > 4096) {
+    const entries = Object.entries(updated.rejectedDigests ?? {});
+    if (entries.length) updated.rejectedDigests = Object.fromEntries(entries.slice(1));
+    else if (updated.blockHistory?.length) updated.blockHistory = updated.blockHistory.slice(1);
+    else break;
+  }
+  await tx.execute('UPDATE cases SET budget_json=?,updated_at=COALESCE(?,UTC_TIMESTAMP(3)) WHERE case_id=?',
+    [encodeJsonBlob(updated, 4096), now ? toMysqlUtcDatetime(now) : null, key(caseId)]);
+  return updated;
+}
+
 function watchSemanticKey(w: CaseWatch): string {
   return JSON.stringify([w.kind, w.serviceId, w.repo, w.projectId, w.targetId, w.targetSha, w.path,
-    w.statusPath, w.terminalStatuses, w.expectedValue, w.metadata?.speakerId, w.barrier?.groupId, w.barrier?.mode]);
+    w.statusPath, w.terminalStatuses, w.expectedValue, w.metadata?.speakerId, w.barrier?.groupId, w.barrier?.mode,
+    ...(w.query || w.headers ? [w.query, w.headers] : [])]);
 }
 
 interface BarrierResult { watchId: string; summary: string }
@@ -227,7 +244,8 @@ async function upsertWatchRow(tx: MysqlExecutor, caseId: string, w: CaseWatch, n
 
 async function saveWatches(tx: MysqlExecutor, c: CaseRecord, watches: CaseWatch[]) {
   const dueAt = watches.map(w => toMysqlUtcDatetime(w.timeoutAt)).sort()[0] ?? null;
-  const status = c.status === 'BLOCKED' ? 'BLOCKED' : dueAt ? 'WATCHING' : 'ACTIVE';
+  const resumed = dueAt ? 'WATCHING' : 'ACTIVE';
+  const status = c.status === 'BLOCKED' || c.status === 'WAITING_APPROVAL' ? c.status : resumed;
   await tx.execute(`UPDATE cases SET watches_json=?, status=?, due_at=?, updated_at=UTC_TIMESTAMP(3)
     WHERE case_id=?`, [encodeJsonBlob(watches, watchBytes), status, dueAt, key(c.caseId)]);
 }
@@ -284,6 +302,57 @@ export class RelayStore {
     });
   }
 
+  advanceReviewRound(caseId: string) {
+    return this.#write(async tx => {
+      const { budget } = await lockCase(tx, caseId);
+      const reviewRound = (budget.reviewRound ?? 0) + 1;
+      await saveBudget(tx, caseId, { ...budget, reviewRound });
+      return reviewRound;
+    });
+  }
+
+  resetReviewCycle(caseId: string) {
+    return this.#write(async tx => {
+      const { budget } = await lockCase(tx, caseId);
+      await saveBudget(tx, caseId, { ...budget, reviewRound: 0 });
+    });
+  }
+
+  recordRejectedDigest(caseId: string, requestDigest: string, reason?: string) {
+    return this.#write(async tx => {
+      const { budget } = await lockCase(tx, caseId);
+      const entries = Object.entries(budget.rejectedDigests ?? {}).filter(([id]) => id !== requestDigest);
+      entries.push([requestDigest, (reason ?? '').slice(0, 64)]);
+      await saveBudget(tx, caseId, { ...budget, reviewRound: 0, rejectedDigests: Object.fromEntries(entries.slice(-8)) });
+    });
+  }
+
+  clearRejectedDigests(caseId: string) {
+    return this.#write(async tx => {
+      const { budget } = await lockCase(tx, caseId);
+      if (!budget.rejectedDigests) return;
+      const updated = { ...budget };
+      delete updated.rejectedDigests;
+      await saveBudget(tx, caseId, updated);
+    });
+  }
+
+  markCaseWaitingApproval(caseId: string) {
+    return this.#write(async tx => {
+      const c = await lockCase(tx, caseId);
+      if (c.status !== 'BLOCKED') await tx.execute(
+        "UPDATE cases SET status='WAITING_APPROVAL',updated_at=UTC_TIMESTAMP(3) WHERE case_id=?", [key(caseId)]);
+    });
+  }
+
+  reopenWaitingCase(caseId: string) {
+    return this.#write(async tx => {
+      const c = await lockCase(tx, caseId);
+      if (c.status === 'WAITING_APPROVAL') await tx.execute(
+        'UPDATE cases SET status=?,updated_at=UTC_TIMESTAMP(3) WHERE case_id=?', [c.watches.length ? 'WATCHING' : 'ACTIVE', key(caseId)]);
+    });
+  }
+
   async getCase(caseId: string) {
     const [row] = await this.client.query('SELECT * FROM cases WHERE case_id=?', [key(caseId)]);
     return row ? readCase(row) : undefined;
@@ -333,7 +402,8 @@ export class RelayStore {
   }) {
     const { kind, serviceId, projectId, repo, targetId, sha } = filter;
     const { conds, params } = caseScope(filter);
-    conds.push("w.status='OPEN'", "c.status='WATCHING'");
+    // Open watches still own matching events while the case is paused. Admission waits for settlement.
+    conds.push("w.status='OPEN'", "c.status IN ('WATCHING','WAITING_APPROVAL')");
     if (kind !== undefined) { conds.push('w.kind=?'); params.push(kind); }
     if (serviceId !== undefined) { conds.push('w.service_id=?'); params.push(key(serviceId)); }
     if (repo !== undefined) { conds.push('w.repo=?'); params.push(key(String(repo), 1024)); }
@@ -465,7 +535,7 @@ export class RelayStore {
     }));
   }
 
-  async listDueOrOverdueWatches(nowIso?: string, limit = 64, filter?: WakeupFilter):
+  async listDueOrOverdueWatches(nowIso?: string, limit = 64, filter?: WakeupFilter & { includeKind?: CaseWatch['kind'] }):
     Promise<Array<{ caseId: string; watch: CaseWatch; nextPollAt: string; timedOut: boolean }>> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) throw Error('INVALID_POLL_LIMIT');
     if (filter?.channels && !filter.channels.length) return [];
@@ -474,8 +544,10 @@ export class RelayStore {
     const nowDb = toMysqlUtcDatetime(now);
     const { conds, params, join } = caseScope(filter);
     if (join) conds.push("c.status='WATCHING'");
-    conds.push("w.status='OPEN'", '(w.next_poll_at<=? OR w.timeout_at<=?)');
+    conds.push("w.status='OPEN'", filter?.includeKind
+      ? '(w.next_poll_at<=? OR w.timeout_at<=? OR w.kind=?)' : '(w.next_poll_at<=? OR w.timeout_at<=?)');
     params.push(nowDb, nowDb);
+    if (filter?.includeKind) params.push(filter.includeKind);
     const rows = await this.client.query(
       `SELECT w.case_id, w.watch_json, w.next_poll_at, w.timeout_at FROM watches w ${join}
        WHERE ${conds.join(' AND ')} ORDER BY LEAST(w.next_poll_at, w.timeout_at) ASC, w.watch_id ASC LIMIT ${limit}`,
@@ -545,10 +617,9 @@ export class RelayStore {
       const blockHistory = [...(budget.blockHistory ?? []).slice(-4),
         { at: now, reason: reason.slice(0, 128), repairCommits: budget.repairCommits }];
       const updated = { ...budget, repairCommits: 0, failureFingerprints: {}, startedAt: now, blockHistory };
-      while (blockHistory.length && Buffer.byteLength(JSON.stringify(updated)) > 4096) blockHistory.shift();
-      await tx.execute("UPDATE cases SET status='ACTIVE',budget_json=?,updated_at=? WHERE case_id=?",
-        [encodeJsonBlob(updated, 4096), toMysqlUtcDatetime(now), id]);
-      return { ...current, status: 'ACTIVE' as const, budget: updated, updatedAt: now };
+      const saved = await saveBudget(tx, caseId, updated, now);
+      await tx.execute("UPDATE cases SET status='ACTIVE' WHERE case_id=?", [id]);
+      return { ...current, status: 'ACTIVE' as const, budget: saved, updatedAt: now };
     });
   }
 
@@ -565,13 +636,18 @@ export class RelayStore {
       const hits = Object.hasOwn(counts, fingerprint) ? counts[fingerprint] : 0;
       if (c.status === 'BLOCKED' || budget.repairCommits >= Math.min(MAX_SELF_REPAIR_ATTEMPTS, budget.maxRepairCommits) ||
           hits >= budget.maxRepeatedFingerprint || Date.parse(now) - Date.parse(budget.startedAt) >= budget.maxElapsedMs) {
-        await tx.execute("UPDATE cases SET status='BLOCKED',updated_at=? WHERE case_id=?", [toMysqlUtcDatetime(now), key(c.caseId)]);
-        return { inserted: false, blocked: true };
+        const newlyBlocked = c.status !== 'BLOCKED';
+        const blockReason: 'already_blocked' | 'attempts_exhausted' | 'repeated_failure' | 'elapsed_timeout' =
+          !newlyBlocked ? 'already_blocked'
+            : budget.repairCommits >= Math.min(MAX_SELF_REPAIR_ATTEMPTS, budget.maxRepairCommits) ? 'attempts_exhausted'
+              : hits >= budget.maxRepeatedFingerprint ? 'repeated_failure' : 'elapsed_timeout';
+        if (newlyBlocked) await tx.execute("UPDATE cases SET status='BLOCKED',updated_at=? WHERE case_id=?",
+          [toMysqlUtcDatetime(now), key(c.caseId)]);
+        return { inserted: false, blocked: true, newlyBlocked, blockReason, repairCommits: budget.repairCommits };
       }
       const updated = { ...budget, repairCommits: budget.repairCommits + 1,
         failureFingerprints: { ...counts, [fingerprint]: hits + 1 } };
-      await tx.execute('UPDATE cases SET budget_json=?,updated_at=? WHERE case_id=?',
-        [encodeJsonBlob(updated, 4096), toMysqlUtcDatetime(now), key(c.caseId)]);
+      await saveBudget(tx, c.caseId, updated, now);
       const { inserted } = await enqueue(tx, c, { ...input, kind: 'PIPELINE_FAILED' });
       return { inserted, blocked: false };
     });
@@ -581,7 +657,8 @@ export class RelayStore {
     return this.#write(async tx => enqueue(tx, await lockCase(tx, input.caseId), input));
   }
 
-  async claimNextWakeup(leaseOwner: string, leaseMs: number, nowIso?: string, filter?: WakeupFilter): Promise<ClaimedWakeup | undefined> {
+  async claimNextWakeup(leaseOwner: string, leaseMs: number, nowIso?: string,
+    filter?: WakeupFilter & { schedules?: readonly { projectId: string; id: string }[] }): Promise<ClaimedWakeup | undefined> {
     if (!Number.isSafeInteger(leaseMs) || leaseMs <= 0) throw Error('INVALID_WAKEUP_LEASE');
     if (filter?.channels && !filter.channels.length) return undefined;
     return this.#write(async tx => {
@@ -592,6 +669,10 @@ export class RelayStore {
         conds.push('case_id=?');
         params.push(key(filter.caseId));
       }
+      if (filter?.excludeCaseIds?.length) {
+        conds.push(`case_id NOT IN (${filter.excludeCaseIds.map(() => '?').join(',')})`);
+        params.push(...filter.excludeCaseIds.map(id => key(id)));
+      }
       if (filter?.permissionDomain !== undefined) {
         conds.push('permission_domain=?');
         params.push(key(filter.permissionDomain, 1024));
@@ -600,8 +681,17 @@ export class RelayStore {
         conds.push(`channel IN (${filter.channels.map(() => '?').join(',')})`);
         params.push(...filter.channels);
       }
+      if (filter?.schedules) {
+        const slots = filter.schedules.map(() => '(?,?)').join(',');
+        conds.push(slots ? `(channel<>'schedule' OR EXISTS (SELECT 1 FROM cases c WHERE c.case_id=inbox_wakeups.case_id
+          AND (c.origin_project_id,c.thread_scope) IN (${slots})))` : "channel<>'schedule'");
+        for (const { projectId, id } of filter.schedules) params.push(key(projectId, 1024), key(id, 2048));
+      }
+      conds.push(`(kind='APPROVAL_SETTLED' OR NOT EXISTS (SELECT 1 FROM cases cs
+        WHERE cs.case_id=inbox_wakeups.case_id AND cs.status='WAITING_APPROVAL'))`);
       const [row] = await tx.query(`SELECT * FROM inbox_wakeups WHERE ${conds.join(' AND ')}
-        ORDER BY created_at, wakeup_id LIMIT 1 FOR UPDATE SKIP LOCKED`, params);
+        ORDER BY CASE WHEN kind='APPROVAL_SETTLED' THEN 0 WHEN channel='schedule' THEN 2 ELSE 1 END,
+          created_at, wakeup_id LIMIT 1 FOR UPDATE SKIP LOCKED`, params);
       if (!row) return;
       const w = readWakeup(row);
       if (w.state === 'SETTLED') throw Error('STALE_WAKEUP_LEASE');

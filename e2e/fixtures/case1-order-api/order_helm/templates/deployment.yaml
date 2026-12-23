@@ -1,0 +1,52 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-api
+spec:
+  selector:
+    matchLabels: {app: order-api}
+  template:
+    metadata:
+      labels: {app: order-api}
+    spec:
+      dnsPolicy: Default
+      automountServiceAccountToken: false
+      volumes:
+        - name: source
+          emptyDir: {}
+        - name: registry
+          secret:
+            secretName: order-package
+      initContainers:
+        - name: download
+          image: order-runtime:local
+          imagePullPolicy: Never
+          command: ["curl", "-fsS", "--config", "/registry/curl", "-o", "/src/app.py", {{ .Values.packageUrl | quote }}]
+          volumeMounts:
+            - {name: registry, mountPath: /registry, readOnly: true}
+            - {name: source, mountPath: /src}
+      containers:
+        - name: order-api
+          image: order-runtime:local
+          imagePullPolicy: Never
+          command: ["python3", "/src/app.py"]
+          volumeMounts:
+            - {name: source, mountPath: /src, readOnly: true}
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8081}
+            periodSeconds: 2
+          env:
+            - name: VERSION
+              value: {{ .Values.version | quote }}
+            - name: REQUEST_TIMEOUT_SECONDS
+              value: {{ .Values.request_timeout_seconds | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-api
+spec:
+  type: NodePort
+  selector: {app: order-api}
+  ports:
+    - {port: 8081, targetPort: 8081, nodePort: 30081}

@@ -6,13 +6,15 @@ import { changeLimit } from './seal.ts';
 import { equal, jsonBody, listen } from './server.ts';
 
 const label = z.string().min(1).max(1024);
+const reason = z.string().min(1).max(512);
+const rejection = z.strictObject({ approver: label, reason: reason.optional() });
 const topicId = z.union([z.int().positive(), label]);
 const location = z.strictObject({ projectId: topicId, topic: z.strictObject({ kind: label, iid: topicId }) });
 const id = z.string().regex(PROPOSAL_ID_RE);
 const hash = z.string().regex(HEX_SHA256_RE);
 const request = z.strictObject({ method: z.string(), args: z.array(z.unknown()) });
 const safeCodes = new Set(['UNKNOWN_METHOD', 'INELIGIBLE', 'INVALID_BINDING', 'INVALID_GRANT', 'UNVERIFIED_APPROVAL',
-  'DUPLICATE_APPROVER', 'ALREADY_AUTHORIZED', 'POLICY_CHANGED', 'POLICY_NOT_DELEGATED', 'EXPIRED',
+  'ALREADY_REJECTED', 'DUPLICATE_APPROVER', 'ALREADY_AUTHORIZED', 'POLICY_CHANGED', 'POLICY_NOT_DELEGATED', 'EXPIRED',
   'GRANT_SPENT', 'DUPLICATE_EFFECT', 'PENDING_RECONCILE', 'PROTECTION_HELD', 'BUDGET_EXCEEDED', 'ATTEMPT_NOT_FOUND']);
 const safeError = (code: unknown) => typeof code === 'string' && safeCodes.has(code) ? code : 'GATEWAY_REFUSED';
 
@@ -32,6 +34,8 @@ function invoke(gateway: GatewayService, raw: unknown) {
       if (args.length === 4) return gateway.bind(...z.tuple(fixed).parse(args));
       return gateway.bind(...z.tuple([...fixed, location]).parse(args));
     }
+    case 'rejectVote': return args.length === 2 ? gateway.rejectVote(...z.tuple([id, label]).parse(args))
+      : gateway.rejectVote(...z.tuple([id, label, reason]).parse(args));
     case 'authorizeVote': return gateway.authorizeVote(...z.tuple([id, z.string().min(1).max(65536)]).parse(args));
     case 'authorizeByPolicy': return gateway.authorizeByPolicy(...z.tuple([id, label]).parse(args));
     case 'commit': return gateway.commit(...z.tuple([id, hash]).parse(args));
@@ -53,10 +57,15 @@ export function createGatewayRpcHandler(gateway: GatewayService, token: string) 
     const reply = (status: number, body: object) => {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
     };
-    if (req.url !== '/rpc' || req.method !== 'POST') return reply(404, { ok: false, code: 'NOT_FOUND' });
+    const rejectId = /^\/proposals\/(D-[0-9A-F]{8})\/reject$/.exec(req.url ?? '')?.[1];
+    if ((!rejectId && req.url !== '/rpc') || req.method !== 'POST') return reply(404, { ok: false, code: 'NOT_FOUND' });
     if (!equal(auth, req.headers.authorization ?? '')) return reply(403, { ok: false, code: 'FORBIDDEN' });
     try {
-      const value = await invoke(gateway, await jsonBody(req, changeLimit));
+      const body = await jsonBody(req, rejectId ? 4096 : changeLimit);
+      const vote = rejectId ? rejection.parse(body) : undefined;
+      const value = await invoke(gateway, vote
+        ? { method: 'rejectVote', args: [rejectId, vote.approver, ...(vote.reason ? [vote.reason] : [])] }
+        : body);
       reply(200, { ok: true, value: value ?? null });
     } catch (error) {
       reply(400, { ok: false, code: safeError(error instanceof Error ? error.message : undefined) });
@@ -79,7 +88,8 @@ export function createGatewayClient(baseUrl: string, token: string): GatewayServ
     Promise<Awaited<ReturnType<GatewayService[K]>>> {
     if (args.length && args.at(-1) === undefined) args.pop();
     const result = await fetch(url, { method: 'POST', headers: { authorization, 'content-type': 'application/json' },
-      redirect: 'error', signal: AbortSignal.timeout(330000), body: JSON.stringify({ method, args }) })
+      redirect: 'error', signal: AbortSignal.timeout(method === 'dispatch' || method === 'commit' ? 630000 : 330000),
+      body: JSON.stringify({ method, args }) })
       .catch(() => { throw Error('GATEWAY_UNAVAILABLE'); });
     if (result.status === 403) throw Error('FORBIDDEN');
     const data = await result.json().catch(() => undefined);
@@ -97,6 +107,7 @@ export function createGatewayClient(baseUrl: string, token: string): GatewayServ
     bound: (...args) => call('bound', args),
     voted: (...args) => call('voted', args),
     votes: (...args) => call('votes', args),
+    rejectVote: (...args) => call('rejectVote', args),
     authorizeVote: (...args) => call('authorizeVote', args),
     authorizeByPolicy: (...args) => call('authorizeByPolicy', args),
     commit: (...args) => call('commit', args),

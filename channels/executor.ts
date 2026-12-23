@@ -11,13 +11,14 @@ export function createRemoteGatewayClient(baseUrl: string, token: string, send =
   const url = root.href.replace(/\/$/, '') + '/rpc';
   async function call<T>(method: keyof GatewayService, args: unknown[]): Promise<T> {
     if (args.length && args.at(-1) === undefined) while (args.length && args.at(-1) === undefined) args.pop();
-    const res = await send(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(120_000),
+    const timeoutMs = method === 'dispatch' || method === 'commit' ? 630_000 : 120_000;
+    const res = await send(url, { method: 'POST', redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
       headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' },
       body: JSON.stringify({ method, args }) }).catch(() => { throw Error('GATEWAY_UNAVAILABLE'); });
     const data = await res.json().catch(() => undefined);
     if (!res.ok || data?.ok !== true) {
       if (res.status === 403) throw Error('FORBIDDEN');
-      if (['WRONG_THREAD', 'INELIGIBLE', 'UNVERIFIED_DECISION', 'ALREADY_REJECTED', 'STALE_PROPOSAL'].includes(data?.code))
+      if (['WRONG_THREAD', 'INELIGIBLE', 'UNVERIFIED_DECISION', 'ALREADY_AUTHORIZED', 'ALREADY_REJECTED', 'STALE_PROPOSAL'].includes(data?.code))
         throw Error(data.code);
       throw Error('GATEWAY_UNAVAILABLE');
     }
@@ -34,6 +35,7 @@ export function createRemoteGatewayClient(baseUrl: string, token: string, send =
     bound: (...args) => call('bound', args),
     voted: (...args) => call('voted', args),
     votes: (...args) => call('votes', args),
+    rejectVote: (...args) => call('rejectVote', args),
     authorizeVote: (...args) => call('authorizeVote', args),
     authorizeByPolicy: (...args) => call('authorizeByPolicy', args),
     commit: (...args) => call('commit', args),

@@ -29,7 +29,9 @@ flowchart LR
 
 团队自由组织说明、脚本、测试与 `SKILL.md`。加载器拒绝符号链接、密钥和 `cordis.patch.yml`。根目录可放一份 [governance.yaml](GOVERNANCE_EXAMPLE.yaml)。`projects` 绑定仓库及项目和环境负责人，`wakeups` 选择何时唤醒，`autoApprove` 才能明确委托特定门禁。
 
-DSH 从只读 `/hub` 取材，在私人副本修改，通过 MR 送审。`HubRevisionManager` 依据已生效的负责人和可信的已合入 MR 审批记录激活修订。待审文件里的新增负责人不能批准自己的授权。核验失败时保留已核准的版本。
+DSH 从只读 `/hub` 取材，在私人副本修改，通过 MR 送审。`HubRevisionManager` 依据已生效的负责人核验合入 MR 的审批记录。没有 GitLab 审批源或显式选择 `git-signature` 时，使用宿主信任的 SSH 或 GPG 签名，要求独立签署的合并父提交或对同一提交的标签会签。待审文件里的新增负责人不能批准自己的授权。核验失败时保留已核准的版本。
+
+IM 与 CLI 只为治理项目中可见的仓库准备快照。`org/repo` 使用首个 Git 服务，完整地址按协议、主机与端口匹配只读身份。其他来源与本地文件不附带令牌。宿主拉取后只向 Lab 提供快照。
 
 ## 实验室和钥匙分开
 
@@ -53,6 +55,12 @@ L1 Keyring 在宿主登记 `http`、`git`、`ssh`、`sql`、`cli` 五类服务�
 
 GitLab、IM、CLI、通用 Webhook 和调度器只负责接收、验证、分发和回复。治理事件可以唤起新任务。`WatchSpec` 让已有任务等待流水线、MR、HTTP 状态或时间。审批结算后，`APPROVAL_SETTLED` 携真实 `ExecutionReceipt` 回到原任务。等待、唤醒和超时都不等于授权。
 
+通用 Webhook 的事件数据携带脱敏正文，超过 8192 字节时省略正文并标记 `bodyTruncated`。回调触发 Watch 复查。结算结果未知或部分完成时，默认至少保留六小时只读查证窗口，原批准期限保持不变。
+
+定时任务按权限域、项目、规则与时段统一领取。GitLab 负责静默任务及 Issue 和 MR 目标，IM 负责线程目标。只运行 IM 时可设置 `DETENT_IM_RUN_SILENT_SCHEDULES=true` 接收静默任务。
+
 例如发布请求被确认后，先核对目标版本，再重跑用户遇到问题的请求。若新版本已上线但原请求仍失败，就分别报告执行结果与业务故障。发送回复前重新核实目的地受众，按[交互规范](DESIGN_SYSTEM.md)分开呈现可信事实和判断。
+
+`http_poll` 可带 `query` 和 `headers`，由网关按普通 GET 校验。参数不同的等待项分别登记。唤醒规则可通过 `notifyTarget` 选择一个 Issue、MR 或 IM 线程，见[治理示例](GOVERNANCE_EXAMPLE.yaml)。没有审批请求时才向指定目标发送常规答复，未指定则静默。审批后的核实答复只回已绑定的审批串。CI 自修复首次受阻时，仅向唯一匹配的开放 MR 报告实际原因、已计次数、上限和脱敏摘要。
 
 [设计准则](../design.md) · [启动与配置](../README.md) · [冻结内核盲测](ROADMAP.md)

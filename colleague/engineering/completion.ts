@@ -42,14 +42,24 @@ function* messages(raw: string): Generator<Record<string, unknown>> {
 export class Review {
   private dirty = false;
   private lastConfirmedMutationAt?: string;
+  private lastConfirmedProposalId?: string;
+  private readonly pendingProposals = new Set<string>();
   private lastFreshReadAt?: string;
   private readonly raised = new Set<string>();
   private steers = 0;
 
+  private confirmed(time: unknown, id?: unknown) {
+    const proposalId = typeof id === 'string' && /^D-[0-9A-F]{8}$/.test(id) ? id : undefined;
+    if (proposalId) this.pendingProposals.delete(proposalId);
+    const next = latest(this.lastConfirmedMutationAt, time);
+    if (next === this.lastConfirmedMutationAt) return;
+    this.lastConfirmedMutationAt = next;
+    this.lastConfirmedProposalId = proposalId;
+  }
+
   private receipt(message: Record<string, unknown>) {
     const receipt = (message.receipt ?? message) as Record<string, unknown>;
-    if (receipt.status === 'confirmed')
-      this.lastConfirmedMutationAt = latest(this.lastConfirmedMutationAt, receipt.executedAt);
+    if (receipt.status === 'confirmed') this.confirmed(receipt.executedAt, receipt.proposalId);
   }
 
   recordMessage(raw: string) {
@@ -57,13 +67,13 @@ export class Review {
       this.receipt(message);
       if (message.payload && typeof message.payload === 'object') this.receipt(message.payload as Record<string, unknown>);
       if (message.status === undefined && message.outcome === undefined)
-        this.lastConfirmedMutationAt = latest(this.lastConfirmedMutationAt, message.executedAt);
+        this.confirmed(message.executedAt);
     }
     // A continuation may render the receipt as named fields instead of embedding a JSON object.
     for (const line of raw.split('\n')) {
       if (line.includes('{') || !/\bstatus\s*[:=]\s*confirmed\b/.test(line)) continue;
       const time = /\bexecutedAt\s*[:=]\s*([\dT:.+Z-]+)/.exec(line)?.[1];
-      this.lastConfirmedMutationAt = latest(this.lastConfirmedMutationAt, time);
+      this.confirmed(time, /\bproposalId\s*[:=]\s*(D-[0-9A-F]{8})\b/.exec(line)?.[1]);
     }
   }
 
@@ -77,9 +87,16 @@ export class Review {
       this.receipt(message);
       if (!success) continue;
       const { outcome, tier, status, observedAt, lastReadAt, read } = message;
+      if (outcome === 'gated' && !message.autoApproved) {
+        const id = typeof message.proposalId === 'string' ? message.proposalId :
+          (message.proposal as { id?: unknown } | undefined)?.id;
+        if (typeof id === 'string' && /^D-[0-9A-F]{8}$/.test(id)) this.pendingProposals.add(id);
+      }
+      if (message.canceled === true && typeof message.proposalId === 'string')
+        this.pendingProposals.delete(message.proposalId);
       if (outcome === 'executed' && (tier === 'AUTO' || tier === undefined) &&
           (status === undefined || status === 0 || typeof status === 'number' && status >= 200 && status < 300)) {
-        if (read === false) this.lastConfirmedMutationAt = latest(this.lastConfirmedMutationAt, observedAt);
+        if (read === false) this.confirmed(observedAt);
         else if (read === true) this.lastFreshReadAt = latest(this.lastFreshReadAt, observedAt);
       }
       if (outcome === undefined && status === undefined)
@@ -99,7 +116,14 @@ export class Review {
     const at = this.lastConfirmedMutationAt;
     if (at && (!this.lastFreshReadAt || Date.parse(this.lastFreshReadAt) < Date.parse(at)) && !this.raised.has(at)) {
       this.raised.add(at);
-      gaps.push('变更已执行。请用 detent 回读目标的最新状态。若无法核实，请明确告诉对方变更已执行，现场状态尚未验证。');
+      const id = this.lastConfirmedProposalId;
+      const pendingNote = this.pendingProposals.size ?
+        '（注意：本轮新提交的 ' + [...this.pendingProposals].join(', ') + ' 仍在等待人类审批，尚未执行，请勿误报其已执行）' : '';
+      if (id) {
+        gaps.push(`已确认执行的提案 ${id} 尚未验证${pendingNote}。请用 detent 回读目标的最新状态。若无法核实，请明确告诉对方 ${id} 变更已执行，现场状态尚未验证。`);
+      } else {
+        gaps.push(`变更已执行${pendingNote}。请用 detent 回读目标的最新状态。若无法核实，请明确告诉对方变更已执行，现场状态尚未验证。`);
+      }
     }
     if (!gaps.length) return;
     this.steers++;

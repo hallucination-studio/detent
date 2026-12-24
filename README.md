@@ -25,8 +25,8 @@ Detent 让原版 DSH 在隔离的可写 Lab 里做工程。你可以在 GitLab�
 | `DETENT_ROOT_OWNERS` | 至少一位可核验的根负责人，例如 `gitlab:101,gitlab:102`。 |
 | `DETENT_GIT_REPO` | 可选本地仓库目录。空目录可自举。若有根目录治理文件，预检按共享契约校验。 |
 | `DETENT_STORAGE_PROFILE` | 默认 `development`，生产显式设置 `production`。 |
-| `DETENT_ARTIFACT_PROXY_SOCKET` | 可选。指向已启动的制品代理 Unix 套接字，使用真实绝对路径。 |
-| `DETENT_ALLOWED_LAB_IMAGES` | 可选。以逗号分隔允许的镜像、前缀或摘要。 |
+| `DETENT_MEMORY_DIR` | 使用临时目录之外的专用 0700 目录，Lab 默认放在同级的 `labs` 目录。 |
+| `DETENT_ALLOWED_LAB_IMAGES` | 可选。校验项目镜像元数据，填写逗号分隔的镜像、前缀或摘要。 |
 
 开发环境配置 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`，端口默认 3306。生产分别用 `DETENT_CONTROL_MYSQL_`、`DETENT_CLEARINGHOUSE_MYSQL_`、`DETENT_KILL_SWITCH_MYSQL_` 加上 `HOST`、`USER`、`PASSWORD`、`DATABASE` 和 `SSL_CA`。CA 值为可读文件路径。生产不回退到通用账号。
 
@@ -45,9 +45,11 @@ npm run db:migrate -- --domain executor --role control
 
 ## 进程与隔离
 
-在各自的进程环境中启动独立止血服务 `npm run start:kill-switch` 和执行端 `npm run start:executor`。按协作入口选择 `npm run start:gitlab`、`npm run start:im` 或 `npm run colleague`。宿主 CLI 用于发起对话。Lab 里的 `/usr/local/bin/detent` 只持有当前会话的网关访问权。
+在各自的进程环境中启动独立止血服务 `npm run start:kill-switch` 和执行端 `npm run start:executor`。按协作入口选择 `npm run start:gitlab`、`npm run start:im` 或 `npm run colleague`。宿主 CLI 用于发起对话。Lab 的 `PATH` 中的 `detent` 只持有当前会话的网关访问权。
 
-Linux 使用 Rootless Docker 和[实验室镜像](docker/dsh-lab.Dockerfile)，容器根文件系统可写，宿主输入与 `/hub` 只读。macOS 使用 Seatbelt。Zone 2 独立进程入口为 `npm run start:runtime`，通过 stdio JSON-RPC 通信。接入真实凭据之前，在目标机器核实网络、宿主挂载、跨会话隔离及止血路径。
+Linux 和 macOS 使用原版 DSH 的 `workspace-write`，拒绝提权。工具可写工作区、会话主目录和临时目录。DSH 配置、历史、hub、仓库快照和 CLI 必须位于所有可写目录之外。可用 `DETENT_LABS_DIR` 指定安全的 Lab 根目录。主代理与子代理从上下文取得实际路径。启动器清理环境，Shell 仅保留会话网关访问权，模型密钥由模型代理保管。
+
+工作节点允许读取本机账户可读的文件，并开放外网和回环。请将生产凭据、模型密钥和宿主控制接口置于工作节点可及范围外。需要跨租户隔离时，使用独立系统身份或虚拟机。Zone 2 独立进程入口为 `npm run start:runtime`，通过 stdio JSON-RPC 通信。接入真实凭据之前，在目标机器核实写保护、凭据边界、网络和止血路径。
 
 ## 开发与验收
 

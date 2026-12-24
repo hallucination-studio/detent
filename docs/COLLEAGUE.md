@@ -1,6 +1,6 @@
 # 同事怎样做判断
 
-原版 DSH 负责模型循环、工具、子代理、压缩与恢复。进入可写 Lab 后，先看眼前的仓库、只读 `/hub` 和当前身份能用的服务。需要新工具就安装依赖、写临时程序、跑实验。需要访问共享系统就用 Lab 内的 `detent` CLI。生产凭据始终由[执行端](EXECUTOR.md)保管。
+原版 DSH 负责模型循环、工具、子代理、压缩与恢复。进入可写 Lab 后，先看眼前的仓库、`hub.path` 指向的只读副本 和当前身份能用的服务。需要新工具就安装依赖、写临时程序、跑实验。需要访问共享系统就用 Lab 内的 `detent` CLI。生产凭据始终由[执行端](EXECUTOR.md)保管。
 
 ## soul · 在原处把事说清楚
 
@@ -16,7 +16,7 @@
 
 ## 在 Lab 内发出请求
 
-`/usr/local/bin/detent` 经本会话的 `DETENT_GATEWAY_URL` 和 `DETENT_GATEWAY_TOKEN` 访问网关。脚本只能使用当前身份获准的能力。不要把令牌写入仓库、Skill、日志或记忆。
+`detent` 经本会话的 `DETENT_GATEWAY_URL` 和 `DETENT_GATEWAY_TOKEN` 访问网关。脚本只能使用当前身份获准的能力。不要把令牌写入仓库、Skill、日志或记忆。
 
 1. 从可见服务选 `serviceId` 和 `carrier`。例如先用 Git 读取分支基线，在 Lab 运行项目自己的构建和测试。需要提交时，用 `push_files` 固定 `baseSha` 和实际文件变化，再按回执决定是否发起 `open_mr`。
 2. `AUTO` 返回现场数据。`GATED` 冻结本次请求，等待可信决定或核对随附的真实回执。`DENY` 时说明限制，必要时退回已授权的只读调查。不能把拆分请求当作绕过审批的办法。
@@ -24,7 +24,7 @@
 
 ## completion · 最后一次变化之后看到了什么
 
-`colleague/engineering/completion.ts` 在收尾时核对变更后的新读取。用 `sessionReadMark(sessionId)` 返回的 `lastReadAt` 与 `readCount` 判断是否取得新观测，再核实它确实覆盖了本次目标。读到无关资源、时间过旧的监控或缓存结果，都不足以证明恢复。
+`colleague/engineering/completion.ts` 只在主代理收尾时提醒核验。命令输出缺少新鲜读取时，先向网关请求 `GET /v1/read-mark`，将 `lastReadAt` 与变更时间比较。仍需核实读取覆盖了本次目标。读到无关资源、时间过旧的监控或缓存结果，都不足以证明恢复。
 
 | 结论 | 下载故障需要的证据 |
 | --- | --- |

@@ -21,6 +21,8 @@ import {
   buildColleagueRuntimeProfile,
   buildZone2RuntimeEnv,
   createSafeApprovalRequestHandler,
+  resolveSafeLabsBase,
+  workspaceWritePatch,
   type ColleagueRuntimeProfileSpec,
 } from './colleague.js';
 
@@ -42,14 +44,14 @@ export interface RuntimeServerOptions {
   leaseMs?: number;
   leaseBackend?: SessionWriterLeaseBackend;
   isolationDriver?: IsolationDriver;
-  /** The Lab launcher has already confined this process and mounted its profile read-only. */
+  /** The Lab launcher supplies the staged profile and workspace-write policy. */
   lab?: { workspace: string; maxTokens: number };
   sessionHome?: string;
-  container?: boolean;
   dshBin?: string;
   extraPatches?: string[];
   createHarness?: (spec: ColleagueRuntimeProfileSpec, launch: {
     sessionHome: string;
+    dshHome: string;
     plugins: string;
     env: NodeJS.ProcessEnv;
     dshBin?: string;
@@ -123,7 +125,7 @@ function defaultCreateHarness(
 ): RuntimeHarnessLike {
   const harness = new DeepSeekHarness({
     profile: 'colleague',
-    dshHome: launch.sessionHome,
+    dshHome: launch.dshHome,
     dshBin: launch.dshBin,
     processCwd: spec.processCwd,
     cwd: spec.logicalCwd,
@@ -155,27 +157,20 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
 }> {
   const env = options.env ?? process.env;
   if (options.lab && options.isolationDriver) throw Error('NESTED_LAB_ISOLATION');
+  const base = options.isolationDriver ? resolveSafeLabsBase({ explicitDir: env.DETENT_LABS_DIR?.trim() }) : tmpdir();
   const spec = prepareRuntimeBootstrap(env);
   const ownsProcessCwd = !env.DETENT_RUNTIME_PROCESS_CWD?.trim();
   const safeEnv = buildZone2RuntimeEnv(env);
-  const ownedTmpRoot = realpathSync(mkdtempSync(join(tmpdir(), 'detent-rt-')));
-  const sessionHome = options.sessionHome ?? join(ownedTmpRoot, 'home');
-  const plugins = join(ownedTmpRoot, 'plugins');
+  const ownedRoot = realpathSync(mkdtempSync(join(base, 'detent-rt-')));
+  const sessionHome = options.sessionHome ?? join(ownedRoot, 'home');
+  const dshHome = options.isolationDriver ? join(ownedRoot, 'dsh') : options.lab ? safeEnv.DSH_HOME! : sessionHome;
+  const plugins = join(ownedRoot, 'plugins');
   mkdirSync(sessionHome, { recursive: true, mode: 0o700 });
   mkdirSync(plugins, { recursive: true, mode: 0o700 });
   if (!safeEnv.HOME) safeEnv.HOME = sessionHome;
-  if (!safeEnv.TMPDIR) safeEnv.TMPDIR = ownedTmpRoot;
-  if (options.lab) {
-    // The outer launcher already replaced the host PATH with the Lab image or staged Seatbelt bin directory.
-    if (env.PATH) safeEnv.PATH = env.PATH;
-    // Only the offline container relay can supply these proxy variables.
-    const proxy = env.HTTP_PROXY;
-    if (env.DETENT_ARTIFACT_PROXY_SOCKET && proxy && /^http:\/\/127\.0\.0\.1:\d+$/.test(proxy)) {
-      for (const key of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
-        safeEnv[key] = safeEnv[key.toLowerCase()] = key === 'NO_PROXY' ? '127.0.0.1,localhost,::1' : proxy;
-      }
-    }
-  }
+  if (!safeEnv.TMPDIR) safeEnv.TMPDIR = ownedRoot;
+  // The Lab launcher supplies the staged detent CLI on its scrubbed PATH.
+  if (options.lab && env.PATH) safeEnv.PATH = env.PATH;
 
   const secrets = [env.DETENT_MODEL_SESSION_TOKEN ?? '', env.DETENT_GATEWAY_TOKEN ?? ''].filter(Boolean);
   const writerOwner = options.writerOwner ?? `detent-runtime-${randomUUID()}`;
@@ -217,38 +212,33 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
       const patches = [...options.extraPatches ?? []];
       if (!options.lab && (!options.createHarness || options.isolationDriver)) {
         const driver = options.isolationDriver;
-        const profile = installProfile(sessionHome, plugins, options.container ?? driver?.platform === 'linux');
-        const patchPath = join(ownedTmpRoot, 'runtime-isolation.patch.yml');
-        writeFileSync(patchPath, [
-          ...(driver ? ['- id: sandbox-policy', '  config:', '    mode: danger-full-access',
-            '    workspaceRoot: ' + JSON.stringify(spec.logicalCwd)] : []),
-          '- id: approval', '  config:', '    policy: ask',
-        ].join('\n'), { mode: 0o400 });
+        if (driver) mkdirSync(dshHome, { mode: 0o700 });
+        const profile = installProfile(dshHome, plugins);
+        const tmpDir = join(ownedRoot, 'tmp');
+        const patchPath = join(ownedRoot, 'runtime-isolation.patch.yml');
+        if (driver) mkdirSync(tmpDir, { mode: 0o700 });
+        const policy = driver ? workspaceWritePatch(spec.logicalCwd, sessionHome, tmpDir)
+          : ['- id: approval', '  config:', '    policy: ask'];
+        writeFileSync(patchPath, policy.join('\n'), { mode: 0o400 });
         patches.unshift(patchPath);
         if (driver) {
-          const tmpDir = join(ownedTmpRoot, 'tmp');
-          mkdirSync(tmpDir, { mode: 0o700 });
+          safeEnv.DSH_HOME = dshHome;
           safeEnv.TMPDIR = tmpDir;
           safeEnv.HOME = sessionHome;
-          const instructions = safeEnv.DETENT_CONTEXT_FILE ?? join(ownedTmpRoot, 'context.json');
+          const instructions = safeEnv.DETENT_CONTEXT_FILE ?? join(ownedRoot, 'context.json');
           if (!safeEnv.DETENT_CONTEXT_FILE) writeFileSync(instructions, '{}', { mode: 0o400 });
           isolation = await driver.prepareLaunch({
             workspace: spec.logicalCwd, sessionHome, tmpDir, instructions, patches,
-            readonlyPaths: [plugins, join(profile, 'package.json'), join(profile, 'cordis.patch.yml')],
+            readonlyPaths: [dshHome, plugins, realpathSync.native(join(plugins, 'node_modules')),
+              join(profile, 'package.json'), join(profile, 'cordis.patch.yml'),
+              ...safeEnv.DETENT_HISTORY_DIR ? [safeEnv.DETENT_HISTORY_DIR] : []],
             skillsDir: spec.bundledSkillDir ?? safeEnv.DETENT_SKILLS_DIR,
-            artifactProxySocket: safeEnv.DETENT_ARTIFACT_PROXY_SOCKET,
-            allowedEndpoints: [spec.modelProxyUrl, spec.gatewayUrl].flatMap(raw => {
-              if (!raw) return [];
-              const url = new URL(raw);
-              return [{ host: url.hostname === '[::1]' ? '::1' : url.hostname,
-                port: Number(url.port || (url.protocol === 'https:' ? 443 : 80)) }];
-            }),
           });
           Object.assign(safeEnv, isolation.envOverrides);
           patches.push(...isolation.extraPatches);
         }
       }
-      const launch = { sessionHome, plugins, env: safeEnv, dshBin: isolation?.dshBin ?? options.dshBin, patches };
+      const launch = { sessionHome, dshHome, plugins, env: safeEnv, dshBin: isolation?.dshBin ?? options.dshBin, patches };
       harness = options.createHarness
         ? options.createHarness(spec, launch)
         : defaultCreateHarness(spec, launch, isApprovalEligible, options.lab?.maxTokens);
@@ -276,7 +266,7 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
       try { isolation?.cleanup(); }
       finally {
         try {
-          rmSync(ownedTmpRoot, { recursive: true, force: true });
+          rmSync(ownedRoot, { recursive: true, force: true });
           if (ownsProcessCwd) rmSync(spec.processCwd, { recursive: true, force: true });
         } finally { resolveClosed(); }
       }
@@ -503,10 +493,10 @@ function cliOptions(): RuntimeServerOptions {
   if (process.argv[2] !== '--lab') return { env: process.env };
   const [, , , workspace, logicalCwd, limit, ...extraPatches] = process.argv;
   const maxTokens = Number(limit);
-  if (!process.env.DSH_HOME || !workspace || !logicalCwd || !extraPatches.length ||
+  if (!process.env.DSH_HOME || !process.env.HOME || !workspace || !logicalCwd || !extraPatches.length ||
       !Number.isSafeInteger(maxTokens) || maxTokens < 1) throw Error('INVALID_LAB_LAUNCH');
   return { env: { ...process.env, DETENT_LOGICAL_CWD: logicalCwd },
-    sessionHome: process.env.DSH_HOME, lab: { workspace, maxTokens }, extraPatches };
+    sessionHome: process.env.HOME, lab: { workspace, maxTokens }, extraPatches };
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {

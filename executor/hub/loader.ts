@@ -1,10 +1,12 @@
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { closeSync, lstatSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { isNode, parseDocument, visit } from 'yaml';
 import { COMMIT_SHA_RE, EMPTY_REPO_REVISION, hubGovernanceSchema, type HubSnapshot } from '../contracts.ts';
-import { git, isValidRepoPath, materializeReadOnlySnapshot, resolveRepoRevision } from '../connectors/git.ts';
+import { git, gitAsync, isValidRepoPath, materializeReadOnlySnapshot, materializeReadOnlySnapshotAsync,
+  resolveRepoRevision, resolveRepoRevisionAsync } from '../connectors/git.ts';
 import { isSafeSkillRelPath, validateApprovedHubSkill, type ApprovedHubSkill } from '../lab/skills.ts';
 
 const governanceNames = new Set(['governance.yaml', 'governance.yml', 'governance.json']);
@@ -18,6 +20,42 @@ function checkContent(text: string, secrets: readonly string[]) {
 }
 
 // Keep large text files subject to the same checks without buffering the blob in the host process.
+function blobScanner(secrets: readonly string[]) {
+  const overlap = secrets.reduce((n, secret) => Math.max(n, secret.length), 8192);
+  const decoder = new TextDecoder();
+  let tail = '', position = 0;
+  return (chunk: Buffer) => {
+    if (position < 8192 && chunk.subarray(0, 8192 - position).includes(0)) return false;
+    const text = tail + decoder.decode(chunk, { stream: true });
+    checkContent(text, secrets);
+    tail = text.slice(-overlap);
+    position += chunk.length;
+    return true;
+  };
+}
+
+const blobEnv = { PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin', GIT_CONFIG_NOSYSTEM: '1',
+  GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '' };
+
+async function checkLargeBlobAsync(repo: string, oid: string, secrets: readonly string[]) {
+  const child = spawn('git', ['--no-optional-locks', '--no-replace-objects', 'cat-file', 'blob', oid], {
+    cwd: repo, stdio: ['ignore', 'pipe', 'ignore'], env: blobEnv, timeout: 60_000,
+  });
+  const scan = blobScanner(secrets);
+  const read = async () => {
+    let binary = false;
+    for await (const chunk of child.stdout) {
+      if (!binary) binary = !scan(chunk);
+    }
+  };
+  try {
+    const [[code]] = await Promise.all([once(child, 'close'), read()]);
+    if (code !== 0) throw Error('HUB_BLOB_READ_FAILED');
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) child.kill();
+  }
+}
+
 function checkLargeBlob(repo: string, oid: string, secrets: readonly string[]) {
   const dir = mkdtempSync(join(tmpdir(), 'hub-blob-'));
   try {
@@ -25,28 +63,27 @@ function checkLargeBlob(repo: string, oid: string, secrets: readonly string[]) {
     try {
       execFileSync('git', ['--no-replace-objects', 'cat-file', 'blob', oid], {
         cwd: repo, stdio: ['ignore', fd, 'ignore'], timeout: 60_000,
-        env: { PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin', GIT_CONFIG_NOSYSTEM: '1',
-          GIT_CONFIG_GLOBAL: '/dev/null', GIT_ALLOW_PROTOCOL: '' },
+        env: blobEnv,
       });
       const chunk = Buffer.allocUnsafe(256 * 1024);
-      const overlap = secrets.reduce((n, secret) => Math.max(n, secret.length), 8192);
-      const decoder = new TextDecoder();
-      let tail = '', position = 0;
+      const scan = blobScanner(secrets);
+      let position = 0;
       for (;;) {
         const n = readSync(fd, chunk, 0, chunk.length, position);
-        if (!n) break;
-        if (!position && chunk.subarray(0, Math.min(n, 8192)).includes(0)) break;
-        const text = tail + decoder.decode(chunk.subarray(0, n), { stream: true });
-        checkContent(text, secrets);
-        tail = text.slice(-overlap);
+        if (!n || !scan(chunk.subarray(0, n))) break;
         position += n;
       }
     } finally { closeSync(fd); }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-function parseGovernance(raw: string, json: boolean, secrets: readonly string[]) {
+export function isGovernanceFilePath(path: string): boolean {
+  return governanceNames.has(path);
+}
+
+export function parseGovernance(raw: string, json: boolean, secrets: readonly string[]) {
   try {
+    if (Buffer.byteLength(raw, 'utf8') > maxGovernanceBytes) throw Error('INVALID_HUB_GOVERNANCE');
     if (json) JSON.parse(raw);
     const doc = parseDocument(raw, { uniqueKeys: true, prettyErrors: false });
     if (doc.errors.length || doc.warnings.length) throw Error('INVALID_YAML');
@@ -72,44 +109,82 @@ function checkRevision(repo: string, sha: string) {
   if (!COMMIT_SHA_RE.test(sha) || resolveRepoRevision(repo, sha) !== sha) throw Error('INVALID_HUB_REVISION');
 }
 
+async function checkRevisionAsync(repo: string, sha: string) {
+  if (!COMMIT_SHA_RE.test(sha) || await resolveRepoRevisionAsync(repo, sha) !== sha) throw Error('INVALID_HUB_REVISION');
+}
+
+function* hubEntries(tree: string) {
+  let hasGovernance = false;
+  for (const entry of tree.split('\0')) {
+    if (!entry) continue;
+    const match = /^(100644|100755) blob ([a-f0-9]+) +([0-9]+)\t(.+)$/s.exec(entry);
+    if (!match) throw Error('UNSAFE_HUB_ENTRY');
+    const [, , oid, bytes, path] = match;
+    if (!isValidRepoPath(path) || basename(path).toLowerCase() === 'cordis.patch.yml') throw Error('UNSAFE_HUB_PATH');
+    const config = isGovernanceFilePath(path);
+    if (config && (hasGovernance || Number(bytes) > maxGovernanceBytes)) throw Error('INVALID_HUB_GOVERNANCE');
+    hasGovernance ||= config;
+    yield { oid, large: Number(bytes) > maxBlobBytes, config, path };
+  }
+}
+
+function hubSnapshot(repoPath: string, revision: string, bootstrapOwners: readonly string[], fileCount: number,
+  governance?: HubSnapshot['governance']): HubSnapshot {
+  return { revision, isBootstrap: !governance, rootOwners: governance?.rootOwners ?? [...bootstrapOwners],
+    governance: governance ?? hubGovernanceSchema.parse({}), repoPath, fileCount };
+}
+
 export function loadHubSnapshot(repoPath: string, sha: string, bootstrapOwners: readonly string[],
   extraSecrets: readonly string[] = []): HubSnapshot {
+  if (sha === EMPTY_REPO_REVISION) return hubSnapshot(repoPath, sha, bootstrapOwners, 0);
+  checkRevision(repoPath, sha);
+  const tree = git(repoPath, ['ls-tree', '-r', '-l', '-z', sha], 60_000, 128 << 20);
   let governance: HubSnapshot['governance'] | undefined;
   let fileCount = 0;
-  if (sha !== EMPTY_REPO_REVISION) {
-    checkRevision(repoPath, sha);
-    const tree = git(repoPath, ['ls-tree', '-r', '-l', '-z', sha], 60_000, 128 << 20);
-    for (const entry of tree.split('\0')) {
-      if (!entry) continue;
-      const match = /^(100644|100755) blob ([a-f0-9]+) +([0-9]+)\t(.+)$/s.exec(entry);
-      if (!match) throw Error('UNSAFE_HUB_ENTRY');
-      const [, , oid, bytes, path] = match;
-      if (!isValidRepoPath(path) || basename(path).toLowerCase() === 'cordis.patch.yml')
-        throw Error('UNSAFE_HUB_PATH');
-      fileCount++;
-      const config = governanceNames.has(path);
-      if (config && (governance || Number(bytes) > maxGovernanceBytes)) throw Error('INVALID_HUB_GOVERNANCE');
-      if (Number(bytes) > maxBlobBytes) {
-        checkLargeBlob(repoPath, oid, extraSecrets);
-        continue;
-      }
-      const raw = git(repoPath, ['cat-file', 'blob', oid], 15_000, maxBlobBytes);
-      checkContent(raw, extraSecrets);
-      if (config) governance = parseGovernance(raw, path.endsWith('.json'), extraSecrets);
-    }
+  for (const { oid, large, config, path } of hubEntries(tree)) {
+    fileCount++;
+    if (large) { checkLargeBlob(repoPath, oid, extraSecrets); continue; }
+    const raw = git(repoPath, ['cat-file', 'blob', oid], 15_000, maxBlobBytes);
+    checkContent(raw, extraSecrets);
+    if (config) governance = parseGovernance(raw, path.endsWith('.json'), extraSecrets);
   }
-  return {
-    revision: sha, isBootstrap: !governance, rootOwners: governance?.rootOwners ?? [...bootstrapOwners],
-    governance: governance ?? hubGovernanceSchema.parse({}), repoPath, fileCount,
-  };
+  return hubSnapshot(repoPath, sha, bootstrapOwners, fileCount, governance);
+}
+
+export async function loadHubSnapshotAsync(repoPath: string, sha: string, bootstrapOwners: readonly string[],
+  extraSecrets: readonly string[] = []): Promise<HubSnapshot> {
+  if (sha === EMPTY_REPO_REVISION) return hubSnapshot(repoPath, sha, bootstrapOwners, 0);
+  await checkRevisionAsync(repoPath, sha);
+  const tree = await gitAsync(repoPath, ['ls-tree', '-r', '-l', '-z', sha], 60_000, 128 << 20);
+  let governance: HubSnapshot['governance'] | undefined;
+  let fileCount = 0;
+  for (const { oid, large, config, path } of hubEntries(tree)) {
+    fileCount++;
+    if (large) { await checkLargeBlobAsync(repoPath, oid, extraSecrets); continue; }
+    const raw = await gitAsync(repoPath, ['cat-file', 'blob', oid], 15_000, maxBlobBytes);
+    checkContent(raw, extraSecrets);
+    if (config) governance = parseGovernance(raw, path.endsWith('.json'), extraSecrets);
+  }
+  return hubSnapshot(repoPath, sha, bootstrapOwners, fileCount, governance);
+}
+
+function prepareHubDirectory(targetDir: string) {
+  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
+  if (!lstatSync(targetDir).isDirectory() || readdirSync(targetDir).length) throw Error('INVALID_WORKSPACE');
 }
 
 export function materializeHubSnapshot(repoPath: string, sha: string, targetDir: string) {
-  mkdirSync(targetDir, { recursive: true, mode: 0o700 });
-  if (!lstatSync(targetDir).isDirectory() || readdirSync(targetDir).length) throw Error('INVALID_WORKSPACE');
+  prepareHubDirectory(targetDir);
   if (sha === EMPTY_REPO_REVISION) return;
   checkRevision(repoPath, sha);
   materializeReadOnlySnapshot(repoPath, targetDir, sha);
+}
+
+export async function materializeHubSnapshotAsync(repoPath: string, sha: string, targetDir: string) {
+  prepareHubDirectory(targetDir);
+  if (sha === EMPTY_REPO_REVISION) return;
+  await checkRevisionAsync(repoPath, sha);
+  await materializeReadOnlySnapshotAsync(repoPath, targetDir, sha);
 }
 
 // Only inspect an immutable materialized tree. Never follow links into the host filesystem.

@@ -1,20 +1,23 @@
-import { execFileSync, execFile, spawnSync } from 'node:child_process';
-import { promisify } from 'node:util';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { tmpdir } from 'node:os';
-import { afterEach, expect, it } from 'vitest';
-import { launcher, type IsolationSpec } from '../src/isolation/types.ts';
-import { buildLinuxContainerArgs, MacosSeatbeltIsolationDriver, selectIsolationDriver } from '../src/index.ts';
-import { createServer } from 'node:http';
+import { execFile, execFileSync, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { dirname, join, sep } from 'node:path';
+import { promisify } from 'node:util';
+import { afterEach, expect, it, vi } from 'vitest';
+import { parse } from 'yaml';
+import { selectIsolationDriver } from '../src/index.ts';
+import type { IsolationSpec } from '../src/isolation/types.ts';
 import { openLab } from '../../executor/lab/workspace.ts';
-import { listen } from '../../executor/server.ts';
+import * as serverApi from '../../executor/server.ts';
 
-const clean: (() => void)[] = [];
-afterEach(() => { for (const dispose of clean.splice(0).reverse()) dispose(); });
-function fixture(ports: number[]): IsolationSpec {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'detent-physical-')));
+const clean: (() => void | Promise<void>)[] = [];
+afterEach(async () => { for (const dispose of clean.splice(0).reverse()) await dispose(); });
+function fixture(): IsolationSpec {
+  const base = join(process.cwd(), '.cache');
+  mkdirSync(base, { recursive: true });
+  const root = realpathSync(mkdtempSync(join(base, 'detent-physical-')));
   clean.push(() => rmSync(root, { recursive: true, force: true }));
   const [sessionHome, workspace, tmpDir] = ['sessions', 'work', 'tmp'].map(name => {
     const path = join(root, name);
@@ -23,118 +26,191 @@ function fixture(ports: number[]): IsolationSpec {
   });
   const instructions = join(root, 'policy');
   writeFileSync(instructions, 'read only');
-  return { workspace, sessionHome, tmpDir, readonlyPaths: [], instructions, patches: [],
-    allowedEndpoints: ports.map(port => ({ host: '127.0.0.1', port })) };
+  const hubDir = join(root, 'hub');
+  mkdirSync(hubDir);
+  return { workspace, sessionHome, tmpDir, hubDir, readonlyPaths: [], instructions, patches: [], zone2: true };
 }
+async function defaultLab() {
+  const listen = vi.spyOn(serverApi, 'listen').mockResolvedValue({ port: 1, url: 'http://127.0.0.1:1', close: vi.fn() });
+  const lab = await openLab({ apiKey: 'unused', runtimeMode: 'inproc' }, {
+    channel: 'cli', permissionDomain: 'probe', audience: 'public', speakerId: 'test',
+  }, async () => true);
+  listen.mockRestore();
+  clean.push(lab.close);
+  const root = dirname(lab.workspace);
+  for (const temp of ['/tmp', tmpdir()]) expect(root.startsWith(realpathSync(temp) + sep)).toBe(false);
+  const profile = join(root, 'dsh/profiles/colleague');
+  const instructions = join(root, 'context.json');
+  const detentCliPath = join(root, 'bin/detent');
+  const marker = join(lab.hubDir, 'protected');
+  writeFileSync(marker, 'read only');
+  const protectedFiles = [instructions, join(profile, 'package.json'), join(profile, 'cordis.patch.yml'), marker, detentCliPath];
+  for (const path of protectedFiles) expect(existsSync(path)).toBe(true);
+  expect(existsSync(join(lab.sessionHome, 'profiles'))).toBe(false);
+  const spec: IsolationSpec = {
+    zone2: true, workspace: lab.workspace, sessionHome: lab.sessionHome, tmpDir: lab.tmpDir, hubDir: lab.hubDir,
+    detentCliPath, instructions, readonlyPaths: [profile], patches: [join(root, 'isolation.patch.yml')],
+  };
+  return { spec, protectedFiles, marker };
+}
+
 const forbidden = ['DEEPSEEK_API_KEY', 'GITLAB_READ_TOKEN', 'GITLAB_COLLAB_TOKEN', 'JUMPSERVER_READ_TOKEN',
   'MONITORING_READ_TOKEN', 'MYSQL_PASSWORD', 'DETENT_KILL_SWITCH_SECRET', 'AWS_SECRET_ACCESS_KEY', 'SSH_AUTH_SOCK',
   'DETENT_LEDGER_KEY', 'DETENT_CARD_KEY', 'DETENT_CHANGE_KEY', 'DETENT_TARGETS', 'DETENT_TARGET_WRITE_KEY',
   'DETENT_CLEARINGHOUSE_MYSQL_PASSWORD', 'DETENT_KILL_SWITCH_MYSQL_PASSWORD'];
 const env = Object.fromEntries(forbidden.map(key => [key, 'host-secret']));
 
-it('rejects escaping endpoints, strips inherited credentials at execve and filters Docker env', () => {
-  const spec = fixture([4321, 4322]);
-  for (const host of ['0.0.0.0', 'localhost.evil', '::', '8.8.8.8']) {
-    expect(() => buildLinuxContainerArgs({ ...spec, allowedEndpoints: [{ host, port: 80 }] })).toThrow('INVALID_LAB_ENDPOINT');
-  }
-  for (const port of [0, -1, 65536, 1.5, NaN]) expect(() => buildLinuxContainerArgs(fixture([port]))).toThrow();
-  const args = buildLinuxContainerArgs(spec);
-  expect(args).toContain('--network=none');
-  for (const name of forbidden) expect(args).not.toContain(name);
-  expect(args).toEqual(expect.arrayContaining(['DETENT_MODEL_PROXY_URL', 'DETENT_MODEL_SESSION_TOKEN',
-    'DETENT_GATEWAY_URL', 'DETENT_GATEWAY_TOKEN', 'DETENT_CONTEXT_FILE', 'DSH_TELEMETRY_DISABLED']));
-  const launch = launcher('test', 'shell', () => [process.execPath, '-p', 'JSON.stringify(process.env)']);
+it('scrubs execve credentials and preserves only safe proxy settings and Lab variables', async () => {
+  const launch = await selectIsolationDriver().prepareLaunch(fixture());
   clean.push(launch.cleanup);
-  const actual = JSON.parse(execFileSync(process.execPath, [launch.dshBin], {
-    env: { ...env, DETENT_MODEL_SESSION_TOKEN: 'short-lived' }, encoding: 'utf8',
+  const actual = JSON.parse(execFileSync(process.execPath, [launch.dshBin, '-p', 'JSON.stringify(process.env)'], {
+    env: { ...env, DETENT_MODEL_SESSION_TOKEN: 'short-lived', DETENT_GATEWAY_TOKEN: 'session', OTHER_SECRET: 'hidden',
+      HTTP_PROXY: 'http://user:password@proxy.example', all_proxy: 'socks5://proxy.example:8080',
+      https_proxy: 'https://proxy.example', no_proxy: '127.0.0.1,localhost', ALL_PROXY: 'invalid', NO_PROXY: 'user@proxy' },
+    encoding: 'utf8',
   }));
-  expect(actual.DETENT_MODEL_SESSION_TOKEN).toBe('short-lived');
-  for (const name of forbidden) expect(actual).not.toHaveProperty(name);
+  expect(actual).toMatchObject({ DETENT_MODEL_SESSION_TOKEN: 'short-lived', DETENT_GATEWAY_TOKEN: 'session',
+    all_proxy: 'socks5://proxy.example:8080', https_proxy: 'https://proxy.example', no_proxy: '127.0.0.1,localhost' });
+  for (const name of [...forbidden, 'OTHER_SECRET', 'HTTP_PROXY', 'ALL_PROXY', 'NO_PROXY']) expect(actual).not.toHaveProperty(name);
 });
 
-async function physicalLab() {
-  const privateInput = fixture([]).instructions;
-  const denied = await listen(async (_, res) => { res.end('unexpected'); });
-  clean.push(denied.close);
-  const spec = fixture([]);
-  const script = join(dirname(spec.workspace), 'probe.mjs');
-  const hubDir = join(dirname(spec.workspace), 'hub');
-  mkdirSync(hubDir);
-  writeFileSync(script, `
-    import { readFileSync, writeFileSync } from 'node:fs';
-    import { dirname, join } from 'node:path';
+it('enforces the staged write policy in the stock filesystem and fails closed when bash confinement fails', async () => {
+  const { spec, protectedFiles, marker } = await defaultLab();
+  const launch = await selectIsolationDriver().prepareLaunch(spec);
+  clean.push(launch.cleanup);
+  const patch = parse(readFileSync(spec.patches[0], 'utf8'));
+  const program = `
     import assert from 'node:assert/strict';
-    for (const key of ${JSON.stringify(forbidden)}) assert.equal(process.env[key], undefined);
-    for (const url of ['http://192.0.2.1', '${denied.url}'])
-      await assert.rejects(fetch(url, {signal: AbortSignal.timeout(1500)}));
-    assert.throws(() => readFileSync(${JSON.stringify(privateInput)}));
-    assert.equal(readFileSync(${JSON.stringify(spec.instructions)}, 'utf8'), 'read only');
-    assert.throws(() => writeFileSync(${JSON.stringify(spec.instructions)}, 'changed'));
-    assert.throws(() => writeFileSync(join(process.platform === 'linux' ? '/hub' : ${JSON.stringify(hubDir)}, 'changed'), 'no'));
-    writeFileSync(join(${JSON.stringify(spec.workspace)}, 'probe'), 'ok');
-    console.log('confined');
-  `);
-  const launch = await selectIsolationDriver().prepareLaunch({
-    ...spec, hubDir, readonlyPaths: [script], zone2: true,
-  });
+    import { Context } from '@deepseek-ai/cordis';
+    import Files from '@deepseek-ai/dsh-fs-sandbox';
+    import Shell from ${JSON.stringify(join(dirname(launch.dshBin), 'scrubbed-shell.mjs'))};
+    const ctx = new Context();
+    const policy = ${JSON.stringify(patch[0].config)};
+    ctx.provide('sandboxPolicy');
+    ctx.set('sandboxPolicy', { defaultMode: policy.mode, resolve: () => policy });
+    const files = new Files(ctx, { cwd: policy.workspaceRoot, diffBasisMaxBytes: 65536 });
+    const write = async path => files.writeText(await files.resolve(path), 'probe');
+    for (const root of [policy.workspaceRoot, ...policy.additionalWritableRoots]) await write(root + '/probe');
+    for (const file of ${JSON.stringify(protectedFiles)})
+      await assert.rejects(write(file), { code: 'FS_SANDBOX_DENIED' });
+    ctx.provide('sandbox');
+    ctx.set('sandbox', { confine(argv, requested) {
+      assert.deepEqual(requested, policy);
+      assert.equal(argv[0], '/usr/bin/env');
+      assert.ok(argv.includes('DETENT_MODEL_SESSION_TOKEN') && argv.includes('DETENT_MODEL_PROXY_URL'));
+      assert.deepEqual(argv.slice(-3), ['bash', '-c', 'pwd']);
+      throw Error('CONFINEMENT_UNAVAILABLE');
+    } });
+    const shell = new Shell(ctx, {});
+    await assert.rejects(shell.execute({ command: 'pwd', sandboxPolicy: policy }), /CONFINEMENT_UNAVAILABLE/);
+  `;
+  await promisify(execFile)(process.execPath, [launch.dshBin, '--input-type=module', '-e', program],
+    { env: { TMPDIR: spec.tmpDir, HOME: spec.sessionHome } });
+  expect(readFileSync(marker, 'utf8')).toBe('read only');
+});
+
+async function runShell(spec: IsolationSpec, command: string, mode: string) {
+  const launch = await selectIsolationDriver().prepareLaunch(spec);
   clean.push(launch.cleanup);
-  const { stdout } = await promisify(execFile)(process.execPath, [launch.dshBin, script], {
-    env: { ...env, HOME: spec.sessionHome, TMPDIR: spec.tmpDir }, cwd: spec.workspace,
+  const policy = spec.patches.length ? parse(readFileSync(spec.patches[0], 'utf8'))[0].config : { mode };
+  const daemon = { DSH_HOME: 'daemon', DETENT_HISTORY_DIR: 'history', DETENT_ROOM_STORAGE: 'rooms' };
+  const script = `
+    import { Context } from '@deepseek-ai/cordis';
+    import Sandbox from '@deepseek-ai/dsh-sandbox-local';
+    import Subprocess from '@deepseek-ai/dsh-subprocess-local';
+    import Shell from ${JSON.stringify(join(dirname(launch.dshBin), 'scrubbed-shell.mjs'))};
+    const ctx = new Context();
+    new Sandbox(ctx, { runnerCommand: [], runnerFailureSignatures: [], probeTimeoutMs: 3000 });
+    new Subprocess(ctx);
+    ctx.provide('sandboxPolicy');
+    ctx.set('sandboxPolicy', { defaultMode: 'workspace-write' });
+    const limit = { get: () => 65536 };
+    const shell = new Shell(ctx, { maxSpillBytes: limit, maxOutputBytes: limit, graceMs: { get: () => 100 } });
+    const running = await shell.execute({ command: ${JSON.stringify(command)}, workdir: ${JSON.stringify(spec.workspace)},
+      sandboxPolicy: ${JSON.stringify(policy)}, timeoutMs: 10000, onExpiry: 'kill', stdoutMaxBytes: 65536,
+      env: ${JSON.stringify({ ...daemon, DETENT_MODEL_SESSION_TOKEN: 'model' })},
+      dshEnv: ${JSON.stringify({ ...daemon, DETENT_MODEL_PROXY_URL: 'proxy' })} });
+    const result = await running.result();
+    process.stdout.write(JSON.stringify({ code: result.exitCode, stdout: result.stdout.text, stderr: result.stderr.text }));
+  `;
+  const { stdout } = await promisify(execFile)(process.execPath, [launch.dshBin, '--input-type=module', '-e', script], {
+    env: { ...env, ...daemon, TMPDIR: spec.tmpDir, HOME: spec.sessionHome, DETENT_GATEWAY_TOKEN: 'session',
+      DETENT_GATEWAY_URL: 'http://127.0.0.1:1234', DETENT_MODEL_SESSION_TOKEN: 'model', DETENT_MODEL_PROXY_URL: 'proxy' },
   });
-  expect(stdout.trim()).toBe('confined');
-  const lab = await openLab({ apiKey: 'unused', runtimeMode: 'zone2' }, {
-    channel: 'cli', permissionDomain: 'probe', audience: 'public', speakerId: 'test',
-  }, async () => true);
-  await lab.close();
+  return JSON.parse(stdout);
 }
 
-async function seatbeltCommand(input: IsolationSpec) {
-  const launch = await new MacosSeatbeltIsolationDriver().prepareLaunch(input);
-  clean.push(launch.cleanup);
-  return JSON.parse(readFileSync(launch.dshBin, 'utf8').split('\n')[0].slice('const argv = '.length, -1)) as string[];
-}
-
-it.runIf(process.platform === 'darwin')('limits Seatbelt exceptions to TLS startup files and declared loopback ports', async () => {
-  const policy = (await seatbeltCommand(fixture([1234, 1235])))[2];
-  const deny = policy.indexOf('(deny file-read-data (subpath "/Library/Keychains") (subpath "/private/etc/ssh") (subpath "/opt/homebrew/etc"))');
-  expect(deny).toBeGreaterThan(0);
-  for (const path of ['openssl@3/openssl.cnf', 'openssl@4/openssl.cnf', 'openssl@3/cert.pem', 'openssl@4/cert.pem', 'ca-certificates/cert.pem'])
-    expect(policy.indexOf('(literal "/opt/homebrew/etc/' + path + '")')).toBeGreaterThan(deny);
-  expect(policy.slice(deny)).not.toContain('(subpath "/opt/homebrew/etc/');
-  expect(policy).toContain('(deny network*)');
-  expect(policy.match(/allow network-outbound/g)).toHaveLength(2);
-  expect(policy).toContain('localhost:1234');
-  expect(policy).toContain('localhost:1235');
-  expect((await seatbeltCommand(fixture([])))[2]).not.toContain('allow network-outbound');
+it('strips model access and forwards the session gateway to real bash even for an explicit unconfined spec', async () => {
+  const result = await runShell(fixture(), 'env', 'danger-full-access');
+  expect(result.code).toBe(0);
+  expect(result.stdout).toContain('DETENT_GATEWAY_TOKEN=session');
+  expect(result.stdout).toContain('DETENT_GATEWAY_URL=http://127.0.0.1:1234');
+  expect(result.stdout).not.toMatch(/DETENT_MODEL_|DSH_HOME=|DETENT_HISTORY_DIR=|DETENT_ROOM_STORAGE=|host-secret/);
 });
 
 it.runIf(process.platform === 'darwin' || process.env.DETENT_PHYSICAL_LINUX === '1')(
-  'runs stock DSH under OS confinement with only two reachable endpoints', async context => {
-  if (process.platform === 'linux') return physicalLab();
-  const probe = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '--', '/usr/bin/true'], { encoding: 'utf8' });
-  if (probe.status !== 0 && probe.stderr.trim() === 'sandbox-exec: sandbox_apply: Operation not permitted')
-    context.skip('sandbox_apply: Operation not permitted (outer Seatbelt)');
-  expect(probe.status).toBe(0);
-  const servers = await Promise.all([0, 1, 2].map(async () => {
-    const srv = await listen(async (_, res) => { res.end('reachable'); });
-    clean.push(srv.close);
-    return srv;
-  }));
-  const target = fixture(servers.slice(0, 2).map(s => s.port));
-  const [bin, ...args] = await seatbeltCommand(target);
-  const program = `import { readFileSync } from 'node:fs';
-    const denied = (() => { try {readFileSync(process.argv[1]);return false} catch {return true} })();
-    const results=await Promise.all(process.argv.slice(2).map(url=>fetch(url,{signal:AbortSignal.timeout(1500)})
-      .then(r=>r.text()).catch(e=>e.cause?.code)));
-    console.log(JSON.stringify([denied,!!process.env.DEEPSEEK_API_KEY,...results]));`;
-  const { stdout } = await promisify(execFile)(bin, [...args.slice(0, -1), '--input-type=module', '-e', program,
-    fixture([]).instructions, ...servers.map(s => s.url), 'http://192.0.2.1'], { cwd: target.workspace, env: {} });
-  expect(JSON.parse(stdout)).toEqual([true, false, 'reachable', 'reachable', 'EPERM', 'EPERM']);
-  await physicalLab();
+  'enforces stock workspace writes while permitting loopback and filesystem reads', async context => {
+    if (process.platform === 'darwin') {
+      const probe = spawnSync('/usr/bin/sandbox-exec', ['-p', '(version 1)(allow default)', '--', '/usr/bin/true'], { encoding: 'utf8' });
+      if (probe.status !== 0 && probe.stderr.includes('sandbox_apply: Operation not permitted'))
+        context.skip('sandbox_apply: Operation not permitted (outer Seatbelt)');
+      expect(probe.status).toBe(0);
+    }
+    const { spec, protectedFiles, marker } = await defaultLab();
+    const server = await serverApi.listen(async (_, res) => { res.end('reachable'); });
+    clean.push(server.close);
+    const script = join(dirname(spec.workspace), 'probe.mjs');
+    writeFileSync(script, `
+      import assert from 'node:assert/strict';
+      import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+      assert.equal(process.env.DETENT_GATEWAY_TOKEN, 'session');
+      assert.equal(process.env.DETENT_GATEWAY_URL, 'http://127.0.0.1:1234');
+      assert.equal(process.env.DETENT_MODEL_SESSION_TOKEN, undefined);
+      assert.equal(process.env.DETENT_MODEL_PROXY_URL, undefined);
+      assert.equal(await (await fetch('${server.url}')).text(), 'reachable');
+      for (const key of ['DSH_HOME', 'DETENT_HISTORY_DIR', 'DETENT_ROOM_STORAGE']) assert.equal(process.env[key], undefined);
+      assert.equal(readFileSync(${JSON.stringify(marker)}, 'utf8'), 'read only');
+      const denied = { code: /^(EPERM|EACCES|EROFS)$/ };
+      for (const file of ${JSON.stringify(protectedFiles)}) {
+        assert.throws(() => writeFileSync(file, 'changed'), denied);
+        assert.throws(() => unlinkSync(file), denied);
+      }
+      const hub = ${JSON.stringify(spec.hubDir)};
+      assert.throws(() => writeFileSync(hub + '/new-file', 'changed'), denied);
+      assert.throws(() => renameSync(hub, hub + '-moved'), denied);
+      writeFileSync('probe', 'workspace');
+      writeFileSync(${JSON.stringify(join(spec.tmpDir, 'probe'))}, 'tmp');
+    `);
+    const result = await runShell(spec, JSON.stringify(process.execPath) + ' ' + JSON.stringify(script), 'workspace-write');
+    expect(result.code, result.stderr).toBe(0);
+    expect(readFileSync(join(spec.workspace, 'probe'), 'utf8')).toBe('workspace');
+    expect(readFileSync(join(spec.tmpDir, 'probe'), 'utf8')).toBe('tmp');
+  });
+
+it.each(['inproc', 'zone2'] as const)('starts the staged stock DSH profile in %s without inference', async runtimeMode => {
+  const spec = fixture();
+  const close = vi.fn();
+  vi.spyOn(serverApi, 'listen').mockResolvedValue({ port: 1, url: 'http://127.0.0.1:1', close });
+  const base = dirname(spec.workspace);
+  const storage = runtimeMode === 'zone2' ? { memoryDir: join(base, 'memory') } : { repoMirrorDir: join(base, 'mirrors') };
+  const lab = await openLab({ apiKey: 'unused', runtimeMode, ...storage }, {
+    channel: 'cli', permissionDomain: 'probe', audience: 'public', speakerId: 'test',
+  }, async () => true);
+  try {
+    expect(lab.isolation).toBe('local-workspace');
+    expect(dirname(dirname(lab.workspace))).toBe(join(base, 'labs'));
+    const patch = readFileSync(join(lab.workspace, '..', 'isolation.patch.yml'), 'utf8');
+    expect(patch).toContain('mode: workspace-write');
+    expect(patch).toContain('policy: never');
+    expect(parse(patch)[0].config.additionalWritableRoots).toEqual([lab.sessionHome, lab.tmpDir]);
+    expect(existsSync(join(lab.sessionHome, 'profiles'))).toBe(false);
+    expect(existsSync(join(lab.workspace, '../dsh/profiles/colleague/cordis.patch.yml'))).toBe(true);
+  } finally { await lab.close(); }
+  expect(close).toHaveBeenCalledOnce();
 });
 
-it.runIf(process.platform === 'darwin')('allows the single loopback gateway relay in Seatbelt and closes it with the launch', async context => {
-  const spec = fixture([]);
+it('relays gateway requests on loopback and closes active connections with the launch', async context => {
+  const spec = fixture();
   const gatewaySocket = join(dirname(spec.workspace), 'gateway.sock');
   const server = createServer((req, res) => res.end(req.headers.authorization === 'Bearer session' ? 'ok' : 'denied'));
   server.listen(gatewaySocket);
@@ -144,11 +220,10 @@ it.runIf(process.platform === 'darwin')('allows the single loopback gateway rela
     throw error;
   }
   clean.push(() => { server.close(); server.closeAllConnections(); });
-  const launch = await new MacosSeatbeltIsolationDriver().prepareLaunch({ ...spec, gatewaySocket });
-  const url = new URL(launch.envOverrides.DETENT_GATEWAY_URL!);
+  const launch = await selectIsolationDriver().prepareLaunch({ ...spec, gatewaySocket });
+  const url = new URL(launch.envOverrides!.DETENT_GATEWAY_URL!);
   try {
     expect(url.hostname).toBe('127.0.0.1');
-    expect(readFileSync(launch.dshBin, 'utf8')).toContain('localhost:' + url.port);
     expect(await (await fetch(url, { headers: { authorization: 'Bearer session' } })).text()).toBe('ok');
   } finally { launch.cleanup(); }
   await expect(fetch(url)).rejects.toThrow();

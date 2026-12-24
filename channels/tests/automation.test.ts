@@ -48,6 +48,28 @@ it('matches only the configured repo, branch, kind and statuses', () => {
   expect(ids({ ...pipeline, object_attributes: { ...pipeline.object_attributes, status: 'success', ref: 'test' } })).toEqual(['green']);
 });
 
+it('matches wildcard and exact push and pipeline branches, including pipelines with no branch filter', () => {
+  const rule = { project: 'app', repo: 77 };
+  const rules = hubGovernanceSchema.parse({ wakeups: [
+    ...['gitlab_push', 'gitlab_pipeline'].flatMap(kind => [
+      { ...rule, kind, id: kind + '-all', branch: '*' },
+      { ...rule, kind, id: kind + '-work', branch: 'detent/*' },
+      { ...rule, kind, id: kind + '-dev', branch: 'dev' },
+    ]),
+    { ...rule, kind: 'gitlab_pipeline', id: 'omitted' },
+  ] });
+  const ids = (event: PipelineEvent | PushEvent) => matchGitLabWakeups(rules, event).map(w => w.id);
+  const pushed = (ref: string) => ids({ ...push, ref: 'refs/heads/' + ref });
+  const failed = (ref: string) => ids({ ...pipeline, object_attributes: { ...pipeline.object_attributes, ref } });
+  expect(pushed('detent/team/fix')).toEqual(['gitlab_push-all', 'gitlab_push-work']);
+  expect(pushed('dev')).toEqual(['gitlab_push-all', 'gitlab_push-dev']);
+  expect(pushed('develop')).toEqual(['gitlab_push-all']);
+  expect(ids({ ...push, ref: 'refs/tags/dev' })).toEqual([]);
+  expect(failed('detent/fix-check')).toEqual(['gitlab_pipeline-all', 'gitlab_pipeline-work', 'omitted']);
+  expect(failed('dev')).toEqual(['gitlab_pipeline-all', 'gitlab_pipeline-dev', 'omitted']);
+  expect(failed('develop')).toEqual(['gitlab_pipeline-all', 'omitted']);
+});
+
 it('extracts a bounded redacted job tail and excludes allowed failures', async () => {
   const send = vi.fn<typeof fetch>().mockResolvedValueOnce(Response.json([
     { id: 2, status: 'failed', allow_failure: true }, { id: 3, status: 'failed', allow_failure: false, name: 'test' },

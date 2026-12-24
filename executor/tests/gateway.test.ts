@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { expect, it, vi, type TestContext } from 'vitest';
 import type { Attempt, Grant, Receipt } from '../../clearinghouse/src/index.ts';
 import { renderApprovalCard, renderReceiptCard } from '../cards.ts';
-import { gatewayActionRequestSchema, hubGovernanceSchema, type ActionProposal, type GatewayActionRequest,
+import { gatewayActionRequestSchema, hubGovernanceSchema, matchesBranchPattern, type ActionProposal, type GatewayActionRequest,
   type GatewayCallMeta, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
 import { authorityFromVerifier } from '../gateway/authority.ts';
 import { executeHttpExchange } from '../exchange/http.ts';
@@ -144,6 +144,30 @@ it('restricts SQL syntax, SSH command boundaries, hosts and CLI flags', () => {
   expect(classify(cli('show', '\0')).tier).toBe('DENY');
 });
 
+it.each([
+  ['*', 'dev', true], ['**', 'detent/team/task', true],
+  ['detent/*', 'detent/team/task', true], ['detent/*', 'other/detent/task', false],
+  ['release/*', 'release/v2', true], ['release/*', 'dev', false],
+  ['a*a', 'a', false], ['a*a', 'aa', true],
+  ['a*b*c', 'a/b/c', true], ['a*b*c', 'acb', false],
+  ['a*b*a', 'aba', true], ['a*b*a', 'ab', false], ['a*b*ba', 'aba', false],
+  ['dev', 'dev', true], ['dev', 'develop', false],
+  ['', 'dev', false], ['*', '', false], ['', '', false],
+])('matches branch pattern %j against %j without overlapping literals', (pattern, branch, expected) => {
+  expect(matchesBranchPattern(pattern, branch)).toBe(expected);
+});
+
+it.each(['gitlab_pipeline', 'gitlab_push'])('validates branch patterns on %s wakeups', kind => {
+  const rule = { kind, id: 'work', project: 'app', repo: 7 };
+  const accepts = (branch?: string) => hubGovernanceSchema.safeParse({
+    wakeups: [branch === undefined ? rule : { ...rule, branch }],
+  }).success;
+  expect(accepts()).toBe(kind === 'gitlab_pipeline');
+  for (const branch of ['*', 'detent/*', 'dev']) expect(accepts(branch), branch).toBe(true);
+  for (const branch of ['foo?bar', 'a..b', 'detent/', '/*', '.hidden', 'foo.lock', 'HEAD', '-dev',
+    'dev.', 'a//b', 'a/.hidden', 'a'.repeat(201), '']) expect(accepts(branch), branch).toBe(false);
+});
+
 it('separates work branches, protected branches, edits and merges', () => {
   for (const r of [push('detent/task'), git({ action: 'api_get', path: '/hooks' }),
     git({ action: 'create_branch', branch: 'detent/task', ref: 'main' }),
@@ -156,6 +180,38 @@ it('separates work branches, protected branches, edits and merges', () => {
   for (const path of ['../file', 'nested/.GiT/config']) expect(classify(push('detent/task', false, path)).tier).toBe('DENY');
   expect(classify(git({ action: 'api_get', path: '/variables' })).tier).toBe('DENY');
   expect(classify(merge, {}, snapshot([mergeRule]), [7]).autoApproveRuleId).toBeUndefined();
+});
+
+it('checks root hub governance before allowing a work branch push or gating a force push', () => {
+  const hubId = 7;
+  const check = (path: string, content: string | null, encoding = 'utf8', repo = hubId, force = false) =>
+    classify(git({ action: 'push_files', repo, branch: 'detent/task', baseSha: sha, commitMessage: 'change', force,
+      changes: [{ path: 'README.md', content: 'docs' }, { path, content, encoding }] }), {}, snapshot(), [hubId]);
+  const auto = { tier: 'AUTO', reason: 'WORK_BRANCH' };
+  const denied = { tier: 'DENY', reason: 'INVALID_HUB_GOVERNANCE' };
+  const yaml = 'governance.yaml';
+  const policy = (branch: string) =>
+    "wakeups:\n  - {kind: gitlab_pipeline, id: ci, project: app, repo: 7, branch: '" + branch + "'}\n";
+  for (const branch of ['*', 'detent/*']) expect(check(yaml, policy(branch))).toMatchObject(auto);
+  expect(check('governance.yml', policy('dev'))).toMatchObject(auto);
+  expect(check('governance.json', '{"version":1}')).toMatchObject(auto);
+  expect(check(yaml, Buffer.from(policy('*')).toString('base64'), 'base64')).toMatchObject(auto);
+
+  const atLimit = 'version: 1\n#'.padEnd(256 * 1024, 'x');
+  expect(check(yaml, atLimit)).toMatchObject(auto);
+  for (const raw of ['wakeups: [', 'wakeups: {}', policy('a..b'), 'rootOwners: [glpat-example]', atLimit + 'x'])
+    expect(check(yaml, raw)).toMatchObject(denied);
+  expect(check('governance.json', 'version: 1')).toMatchObject(denied);
+  expect(check('governance.yml', 'version: 2')).toMatchObject(denied);
+  expect(check(yaml, 'version: 2', 'utf8', hubId, true)).toMatchObject(denied);
+  const badUtf8 = Buffer.concat([Buffer.from('version: 1\n#'), Buffer.from([0xff])]);
+  expect(check(yaml, badUtf8.toString('base64'), 'base64')).toMatchObject(denied);
+  expect(check(yaml, 'e30', 'base64')).toMatchObject({ tier: 'DENY', reason: 'INVALID_CONTENT' });
+
+  expect(check(yaml, null)).toMatchObject(auto);
+  expect(check(yaml, 'wakeups: [', 'utf8', 8)).toMatchObject(auto);
+  expect(check('docs/governance.yaml', 'wakeups: [')).toMatchObject(auto);
+  expect(check('notes.txt', 'wakeups: [')).toMatchObject(auto);
 });
 
 // Fault injection only. MySQL transactions and concurrency are covered by the integration suite.

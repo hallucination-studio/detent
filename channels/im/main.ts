@@ -71,7 +71,7 @@ export async function startIm() {
   const poll = (watch: Parameters<typeof checkLiveWatch>[0]) => checkLiveWatch(watch, { gateway });
   const reconcileQueue = control && new ReconcileQueue(control);
   const brain = new Colleague(config, gateway, relay, poll, {
-    review: { enabled: true, maxRejections: 2, timeoutMs: 180_000, maxModelRequests: 64 },
+    review: { enabled: true, timeoutMs: 180_000, maxModelRequests: 64 },
     onDispatchReceipt: relay && ((p, r, sourceNoteId) => settleProposalAndContinue(p, r,
       { relay, reconcileQueue, sharedThreadSessions, sourceNoteId })),
     historySync, sharedThreadSessions, currentHub: hub.currentHub, resolveProjectConfig: hub.resolveProjectConfig,

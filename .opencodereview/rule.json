@@ -24,7 +24,7 @@
     {
       "path": "runtime/**",
       "merge_system_rule": true,
-      "rule": "Keep stock DSH and real engineering tools. Check physical isolation of mounts, credentials, network and host controls for all descendants. Reject DSL-driven orchestration state machines or tool-specific parsers inside runtime."
+      "rule": "Keep stock DSH and real engineering tools. Check stock workspace-write with approval never, protected hub, snapshots and detent CLI outside writable and temp roots, scrubbed launch and shell environments, and session-scoped gateway and model access. Worker reads, network and loopback are open. Require deployment isolation for tenants, secrets and host controls. Reject DSL-driven orchestration state machines or tool-specific parsers inside runtime."
     },
     {
       "path": "gitlab/**",

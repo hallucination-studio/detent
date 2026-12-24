@@ -26,8 +26,7 @@ function privateDirectory(path: string) {
   return path;
 }
 
-// Only the guest data and the empty session origin are mounted. The partition
-// parent, promotion store, other principals and actual DSH configuration are not.
+// Pass only this partition’s history and origin to DSH. The deployment owns filesystem read isolation.
 export function memoryPartition(path: string, identity: Partial<Principal>) {
   return historyPartition(path, digest(principal.parse(identity)), false);
 }

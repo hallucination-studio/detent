@@ -6,7 +6,7 @@ import { RelayStore, type CaseWatch } from '../../executor/relay/store.ts';
 import {
   DeliveryOutbox, MysqlSealStore, MysqlWebhookInbox, ReconcileQueue, ScheduleFireStore, SessionWriterLeaseStore,
 } from '../../executor/relay/control-plane.ts';
-import { partitionSchema, visible, type ExecutionReceipt, type ReviewSummary, type Partition } from '../../executor/contracts.ts';
+import { matchesBranchPattern, partitionSchema, visible, type ExecutionReceipt, type ReviewSummary, type Partition } from '../../executor/contracts.ts';
 import { automation, deliverGitLabUnattendedReply, deliverRepairBlocked } from './automation.ts';
 import { Colleague } from '../colleague.ts';
 import {
@@ -72,7 +72,7 @@ async function main() {
     for (const rule of governance.wakeups) {
       if (rule.kind !== 'gitlab_push' && rule.kind !== 'gitlab_pipeline' || rule.kind !== kind ||
           rule.id !== id || rule.audience !== room.audience || rule.project !== room.projectId ||
-          rule.branch !== undefined && rule.branch !== ref.join('/')) continue;
+          rule.branch !== undefined && !matchesBranchPattern(rule.branch, ref.join('/'))) continue;
       const project = governance.projects[rule.project];
       if (!project || !visible(project.audience, room.audience)) continue;
       const slug = String(rule.repo) === repo ? undefined : (await client.getProject(Number(repo))).path_with_namespace;
@@ -109,7 +109,7 @@ async function main() {
     traceLevel: service?.level, secrets: [...secrets, collabToken] });
   const reconcileQueue = control && new ReconcileQueue(control);
   const brain = new Colleague(config, gateway, relay, hooks?.checkLiveWatch, {
-    review: { enabled: true, maxRejections: 2, timeoutMs: 180_000, maxModelRequests: 64 },
+    review: { enabled: true, timeoutMs: 180_000, maxModelRequests: 64 },
     onDispatchReceipt: relay && ((p, r, sourceNoteId) => settleProposalAndContinue(p, r,
       { relay, reconcileQueue, sharedThreadSessions, sourceNoteId })),
     historySync, sharedThreadSessions, currentHub: hub.currentHub, resolveProjectConfig: hub.resolveProjectConfig,

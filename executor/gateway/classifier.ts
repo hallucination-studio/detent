@@ -1,4 +1,4 @@
-import { visible, type GatewayActionRequest, type GatewayCallMeta, type HubSnapshot,
+import { matchesBranchPattern, visible, type GatewayActionRequest, type GatewayCallMeta, type HubSnapshot,
   type Partition, type RatchetTier } from '../contracts.ts';
 import { isValidRepoPath, refName } from '../connectors/git.ts';
 import { checkedPath } from '../connectors/http.ts';
@@ -6,6 +6,7 @@ import { validateCliRequest } from '../exchange/cli.ts';
 import { validateHttpRequest } from '../exchange/http.ts';
 import { validateQuery } from '../exchange/sql.ts';
 import { validateSshRequest } from '../exchange/ssh.ts';
+import { isGovernanceFilePath, parseGovernance } from '../hub/loader.ts';
 import type { ResolvedService, Service } from '../keyring/index.ts';
 
 export type HubRepoIds = ReadonlySet<string | number> | readonly (string | number)[];
@@ -27,10 +28,7 @@ export interface ClassificationResult {
 }
 
 export function isProtected(service: Service<'git'>, branch: string) {
-  return service.protectedBranches.some(pattern => {
-    const escaped = pattern.split('*').map(part => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
-    return new RegExp('^' + escaped.join('.*') + '$').test(branch);
-  });
+  return service.protectedBranches.some(pattern => matchesBranchPattern(pattern, branch));
 }
 
 const privateEndpoints = new Set(['admin', 'application', 'personal_access_tokens', 'access_tokens', 'deploy_tokens',
@@ -121,6 +119,22 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, m
           if (r.force && protectedBranch) return deny('FORCE_PUSH_PROTECTED');
           if (r.changes.some(c => !isValidRepoPath(c.path)) ||
               new Set(r.changes.map(c => c.path)).size !== r.changes.length) return deny('INVALID_REPO_PATH');
+          if (isHubRepo(hubRepoIds, r.repo)) {
+            for (const c of r.changes) {
+              if (c.content === null || !isGovernanceFilePath(c.path)) continue;
+              let raw = c.content;
+              if (c.encoding === 'base64') {
+                const buf = Buffer.from(c.content, 'base64');
+                if (buf.toString('base64') !== c.content) return deny('INVALID_CONTENT');
+                try {
+                  raw = new TextDecoder('utf-8', { fatal: true }).decode(buf);
+                } catch {
+                  return deny('INVALID_HUB_GOVERNANCE');
+                }
+              }
+              parseGovernance(raw, c.path.endsWith('.json'), []);
+            }
+          }
           if (r.force) return gated();
         }
         if (!protectedBranch && refName.safeParse(branch).success && service.workBranchPrefixes.some(p => branch.startsWith(p)))

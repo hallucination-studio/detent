@@ -29,13 +29,15 @@ flowchart LR
 
 团队自由组织说明、脚本、测试与 `SKILL.md`。加载器拒绝符号链接、密钥和 `cordis.patch.yml`。根目录可放一份 [governance.yaml](GOVERNANCE_EXAMPLE.yaml)。`projects` 绑定仓库及项目和环境负责人，`wakeups` 选择何时唤醒，`autoApprove` 才能明确委托特定门禁。
 
-DSH 从只读 `/hub` 取材，在私人副本修改，通过 MR 送审。`HubRevisionManager` 依据已生效的负责人核验合入 MR 的审批记录。没有 GitLab 审批源或显式选择 `git-signature` 时，使用宿主信任的 SSH 或 GPG 签名，要求独立签署的合并父提交或对同一提交的标签会签。待审文件里的新增负责人不能批准自己的授权。核验失败时保留已核准的版本。
+DSH 从上下文 `hub.path` 指向的只读副本取材，在私人副本修改，通过 MR 送审。`HubRevisionManager` 依据已生效的负责人核验合入 MR 的审批记录。没有 GitLab 审批源或显式选择 `git-signature` 时，使用宿主信任的 SSH 或 GPG 签名，要求独立签署的合并父提交或对同一提交的标签会签。待审文件里的新增负责人不能批准自己的授权。核验失败时保留已核准的版本。
 
 IM 与 CLI 只为治理项目中可见的仓库准备快照。`org/repo` 使用首个 Git 服务，完整地址按协议、主机与端口匹配只读身份。其他来源与本地文件不附带令牌。宿主拉取后只向 Lab 提供快照。
 
 ## 实验室和钥匙分开
 
-[同事](COLLEAGUE.md)使用上游 DSH 自带的文件、Shell、子代理、技能、压缩和会话恢复能力。Linux 容器根文件系统可写，宿主输入只读。工作区里的脚本可以调用 `/usr/local/bin/detent`，经会话专属中继向网关提交请求。模型代理和制品代理分别约束推理与依赖下载。宿主控制接口不向 Lab 开放。
+[同事](COLLEAGUE.md)使用上游 DSH 自带的文件、Shell、子代理、技能、压缩和会话恢复能力。Linux 和 macOS 统一使用原版 DSH 的 `workspace-write` 和 `approval: never`。将 DSH 配置、历史、hub、仓库快照、CLI 和插件放在工具可写路径及系统临时目录之外。Shell 清除模型会话变量及守护进程内部路径变量，脚本调用 `detent` 经会话专属的回环中继访问网关。
+
+工作节点的文件读取、网络和回环开放。部署方须隔离其他租户的数据、生产凭据、模型密钥和宿主控制接口。审查会话复用同一身份的仓库镜像，独立创建快照，不自动加载作者的历史或记忆。
 
 L1 Keyring 在宿主登记 `http`、`git`、`ssh`、`sql`、`cli` 五类服务，限定目的地和可用身份。公开给当前分区的 `ServiceSummary` 只描述能力。长期密钥和临时换取的目标凭据都留在可信端。
 

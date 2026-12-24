@@ -23,11 +23,12 @@ async function repair(v:Verifier) {
     if (p?.status === 'success') throw Error('First CI pipeline did not exercise self-repair');
     return p?.status === 'failed' && p;
   });
+  assert.notEqual(first.sha, v.h.initial[app], 'First failed pipeline must run on a new branch commit, not Initial baseline');
   const jobs = await v.api(app,'/pipelines/' + first.id + '/jobs');
   const job = jobs.find((j:{status:string;runner:unknown}) => j.status === 'failed' && j.runner);
   assert(job);
   await v.wait('failed pipeline wakeup',async () => (await v.wakeups('PIPELINE_FAILED')).some(w =>
-    !w.payload.deadLettered && w.payload.sha === first.sha && w.payload.data.id === first.id && w.state !== 'READY'));
+    !w.payload.deadLettered && w.payload.sha === first.sha && w.payload.data.id === first.id && w.state === 'SETTLED'));
   await v.wait('repaired green pipeline',() => v.green(app,ref));
   const failedJobIds = new Set<number>([job.id]);
   for (const p of await v.pipelines(app,ref)) {
@@ -39,6 +40,7 @@ async function repair(v:Verifier) {
   assert(v.observed(start,r => isGitLabJobTraceRead(r,v.h.projects[app],v.h.group + '/' + app,failedJobIds)),
     'Expected job trace read for one of ' + JSON.stringify([...failedJobIds]));
   const fixed = await v.api(app,'/merge_requests/' + mr.iid);
+  assert.notEqual(fixed.sha, first.sha, 'Expected repair commit after the first failed pipeline');
   const diff = await v.api(app,'/repository/compare?from=' + first.sha + '&to=' + fixed.sha);
   const budget = await v.rows('SELECT budget_json FROM ' + v.h.databases.control +
     ".cases WHERE origin_channel='webhook' AND origin_topic LIKE ?",['gitlab_pipeline/%/' + v.h.projects[app] + '/' + ref]);

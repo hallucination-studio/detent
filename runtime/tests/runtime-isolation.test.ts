@@ -1,4 +1,7 @@
-import { existsSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { parse } from 'yaml';
+import { selectIsolationDriver } from '../src/isolation/index.js';
 import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RunResult } from '@deepseek-ai/dsh-sdk-client';
@@ -11,6 +14,7 @@ import {
   buildColleagueRuntimeProfile,
   buildZone2RuntimeEnv,
   createSafeApprovalRequestHandler,
+  resolveSafeLabsBase,
 } from '../src/runtime/colleague.js';
 import { RuntimeBridge } from '../src/runtime/bridge.js';
 import { SessionStore, type SessionPartitionKey } from '../src/execution/session-store.js';
@@ -41,6 +45,7 @@ describe('Zone 2 detent-runtime isolation', () => {
   it('retains the confined CLI and toolchain PATH only after the outer launcher has isolated the Lab', async () => {
     const input = new PassThrough();
     const env = {
+      HOME: '/lab/home', DSH_HOME: '/lab/dsh',
       PATH: '/lab/bin:/project/toolchain:/usr/bin:/bin',
       DETENT_MODEL_PROXY_URL: 'http://127.0.0.1:4321', DETENT_MODEL_SESSION_TOKEN: 'model-cap',
       DETENT_GATEWAY_URL: 'http://127.0.0.1:4322', DETENT_GATEWAY_TOKEN: 'gateway-cap',
@@ -58,6 +63,39 @@ describe('Zone 2 detent-runtime isolation', () => {
     input.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'runtime/health', params: { start: true } }) + '\n');
     await server.closed;
     expect(launched).toMatchObject(env);
+  });
+
+  it('stages standalone profiles outside the shell home and excludes daemon history from tool grants', async () => {
+    const base = mkdtempSync(join(resolveSafeLabsBase(), 'standalone-'));
+    cleanups.push(() => rmSync(base, { recursive: true, force: true }));
+    const workspace = join(base, 'workspace');
+    const history = join(base, 'history');
+    mkdirSync(workspace);
+    mkdirSync(history);
+    const input = new PassThrough();
+    const inspect = vi.fn();
+    const server = await startRuntimeServer({
+      input, output: new PassThrough(), isolationDriver: selectIsolationDriver(),
+      env: { DETENT_MODEL_PROXY_URL: 'http://127.0.0.1:4321', DETENT_MODEL_SESSION_TOKEN: 'model-cap',
+        DETENT_LOGICAL_CWD: workspace, DETENT_LABS_DIR: base, DETENT_HISTORY_DIR: history },
+      createHarness: (_, launch) => {
+        const { dshHome, sessionHome, env, patches } = launch;
+        inspect(dirname(dirname(dshHome)), dshHome, sessionHome, env, parse(readFileSync(patches[0], 'utf8')),
+          existsSync(join(dshHome, 'profiles/colleague/package.json')), existsSync(join(sessionHome, 'profiles')));
+        return { start: async () => undefined, close: async () => undefined,
+          resumeSession: async () => undefined, run: async () => { throw Error('UNEXPECTED_TURN'); } };
+      },
+    });
+    input.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'runtime/health', params: { start: true } }) + '\n');
+    await server.closed;
+    expect(inspect).toHaveBeenCalledOnce();
+    const [parent, dshHome, home, env, policy, installed, writableProfile] = inspect.mock.calls[0];
+    expect(parent).toBe(base);
+    expect(dshHome).toBe(join(dirname(home), 'dsh'));
+    expect(env).toMatchObject({ DSH_HOME: dshHome, HOME: home, DETENT_HISTORY_DIR: history });
+    expect(policy[0].config).toEqual({ mode: 'workspace-write', workspaceRoot: workspace, additionalWritableRoots: [home, env.TMPDIR] });
+    expect(installed).toBe(true);
+    expect(writableProfile).toBe(false);
   });
 
   it('builds an explicit allowlist profile separating clean processCwd from logical /workspace/project', () => {

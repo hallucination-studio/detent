@@ -264,8 +264,6 @@ it('reports invalid owners, profile, MySQL role configuration and optional Lab s
     ['DETENT_ROOT_OWNERS', '[]', 'INVALID_ROOT_OWNERS'], ['DETENT_STORAGE_PROFILE', 'staging', 'INVALID_STORAGE_PROFILE'],
     ['MYSQL_PASSWORD', ' ', 'INVALID_STORAGE_CONFIG'], ['MYSQL_PORT', '0', 'INVALID_STORAGE_CONFIG'],
     ['DETENT_ALLOWED_LAB_IMAGES', 'bad image', 'INVALID_LAB_IMAGES'], ['DETENT_ALLOWED_LAB_IMAGES', '', 'INVALID_LAB_IMAGES'],
-    ['DETENT_ARTIFACT_PROXY_SOCKET', 'relative.sock', 'INVALID_ARTIFACT_SOCKET'],
-    ['DETENT_ARTIFACT_PROXY_SOCKET', import.meta.filename, 'INVALID_ARTIFACT_SOCKET'],
   ] as const) {
     const report = await runPreflight({}, { env: { ...startup, [name]: value } });
     expect(report.ok).toBe(false);
@@ -291,4 +289,26 @@ it('checks legacy and remote executor settings only when configured', async () =
     }));
   for (const name of ['DETENT_LEDGER_KEY', 'DETENT_SIGNING_KEY'])
     expect((await check({ [name]: 'short' })).checks).toContainEqual(expect.objectContaining({ name, code: 'INVALID_EXECUTOR_KEY' }));
+});
+
+it.each([['darwin', 'SEATBELT_UNAVAILABLE'], ['linux', 'SANDBOX_UNAVAILABLE']] as const)(
+  'requires a working %s sandbox and passes the configured probe timeout', async (platform, code) => {
+    const config = { isolation: { driver: 'auto' as const } };
+    const probeSandbox = vi.fn().mockResolvedValueOnce(true).mockReturnValueOnce(false)
+      .mockRejectedValueOnce(Error('private diagnostic'));
+    const check = () => runProbes(config, { platform, env: {}, timeoutMs: 1250, probeSandbox });
+    expect((await check()).ok).toBe(true);
+    expect(probeSandbox).toHaveBeenCalledWith(platform, 1250);
+    for (const report of [await check(), await check()]) {
+      expect(report.ok).toBe(false);
+      expect(report.checks).toContainEqual(expect.objectContaining({ name: 'isolation', status: 'fail', code }));
+      expect(JSON.stringify(report)).not.toContain('private diagnostic');
+    }
+  });
+
+it('rejects a mismatched isolation driver before probing', async () => {
+  const probeSandbox = vi.fn();
+  const report = await runProbes({ isolation: {} }, { platform: 'linux', env: { DETENT_ISOLATION_DRIVER: 'darwin' }, probeSandbox });
+  expect(report.ok).toBe(false);
+  expect(probeSandbox).not.toHaveBeenCalled();
 });

@@ -198,8 +198,15 @@ export async function createModelProxy(options: {
     const isStream = response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'text/event-stream';
     if (!response.ok || !response.body || !isStream) {
       if ((!isStream && response.status === 200) || (response.status >= 400 && response.status <= 599)) refundReservation();
-      await response.body?.cancel();
-      if (!res.headersSent && !res.destroyed) res.writeHead(502).end();
+      try { await response.body?.cancel(); }
+      catch { abort.abort(); }
+      if (!res.headersSent && !res.destroyed) {
+        const status = [429, 503, 504].includes(response.status) ? response.status : 502;
+        const retryAfter = response.headers.get('retry-after')?.trim() ?? '';
+        if ((status === 429 || status === 503) && /^\d{1,4}$/.test(retryAfter))
+          res.writeHead(status, { 'retry-after': retryAfter }).end();
+        else res.writeHead(status).end();
+      }
       return;
     }
     res.setHeader('content-type', 'text/event-stream');

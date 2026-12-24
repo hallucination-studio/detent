@@ -295,12 +295,12 @@ export async function openChannelHub(gateway?: Pick<GatewayService, 'hubInfo'>, 
     if (!COMMIT_SHA_RE.test(info.revision)) throw Error('INVALID_HUB_REVISION');
     if (repo && info.revision !== EMPTY_REPO_REVISION) {
       if (env.DETENT_GIT_REMOTE) {
-        const { syncRepoRefs } = await import('../executor/connectors/git.ts');
-        syncRepoRefs(repo, { remoteUrl: env.DETENT_GIT_REMOTE,
+        const { syncRepoRefsAsync } = await import('../executor/connectors/git.ts');
+        await syncRepoRefsAsync(repo, { remoteUrl: env.DETENT_GIT_REMOTE,
           readToken: env.DETENT_GIT_READ_TOKEN?.trim() || env.GITLAB_READ_TOKEN?.trim() || undefined });
       }
-      const { loadHubSnapshot } = await import('../executor/hub/index.ts');
-      const loaded = loadHubSnapshot(repo, info.revision, info.rootOwners);
+      const { loadHubSnapshotAsync } = await import('../executor/hub/index.ts');
+      const loaded = await loadHubSnapshotAsync(repo, info.revision, info.rootOwners);
       snapshot = { ...loaded, isBootstrap: info.isBootstrap, rootOwners: info.rootOwners };
       return;
     }

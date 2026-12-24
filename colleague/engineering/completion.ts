@@ -106,6 +106,15 @@ export class Review {
     if (success && exitCode === 0 && evidenceCommands(command).some(part => !/^(?:\S+\/)?detent(?:\s|$)/.test(part))) this.dirty = false;
   }
 
+  needsRemoteReadCheck() {
+    const at = this.lastConfirmedMutationAt;
+    return Boolean(at && (!this.lastFreshReadAt || Date.parse(this.lastFreshReadAt) < Date.parse(at)) && !this.raised.has(at));
+  }
+
+  recordReadMark(lastReadAt: unknown) {
+    this.lastFreshReadAt = latest(this.lastFreshReadAt, lastReadAt);
+  }
+
   next() {
     if (this.steers >= 2) return;
     const gaps = [];
@@ -114,7 +123,7 @@ export class Review {
       gaps.push('最后一次修改后尚未验证，请原样重跑失败样本和未受影响的对照。');
     }
     const at = this.lastConfirmedMutationAt;
-    if (at && (!this.lastFreshReadAt || Date.parse(this.lastFreshReadAt) < Date.parse(at)) && !this.raised.has(at)) {
+    if (at && this.needsRemoteReadCheck()) {
       this.raised.add(at);
       const id = this.lastConfirmedProposalId;
       const pendingNote = this.pendingProposals.size ?
@@ -129,6 +138,24 @@ export class Review {
     this.steers++;
     return gaps.join('\n');
   }
+}
+
+async function fetchSessionReadMark(signal: AbortSignal): Promise<string | undefined> {
+  const base = process.env.DETENT_GATEWAY_URL?.trim();
+  const token = process.env.DETENT_GATEWAY_TOKEN?.trim();
+  if (!base || !token) return;
+  try {
+    const response = await fetch(new URL('/v1/read-mark', base), {
+      headers: { Authorization: 'Bearer ' + token }, redirect: 'error',
+      signal: AbortSignal.any([signal, AbortSignal.timeout(2000)]),
+    });
+    if (response.status !== 200) {
+      await response.body?.cancel();
+      return;
+    }
+    const data = await response.json() as { lastReadAt?: unknown } | null;
+    return typeof data?.lastReadAt === 'string' ? data.lastReadAt : undefined;
+  } catch { return undefined; }
 }
 
 export const inject = ['agents', 'tools', 'systemPrompt'];
@@ -151,8 +178,23 @@ export function apply(ctx: Context) {
   });
   ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => {
     const entry = reviews.get(agent);
-    if (signal.aborted || entry?.turn !== turn) return;
-    const gap = entry.review.next();
-    if (gap) agent.steer(createUserMessage({ source: { kind: 'colleague-check' }, content: [{ type: 'text', text: gap }] }));
+    const { options, session } = agent as {
+      options?: { subagentDepth?: number }; session?: { header?: { meta?: { delegationDepth?: number } } };
+    };
+    if (signal.aborted || entry?.turn !== turn || (options?.subagentDepth ?? 0) > 0 ||
+        (session?.header?.meta?.delegationDepth ?? 0) > 0) return;
+    const steer = () => {
+      const gap = entry.review.next();
+      if (gap) agent.steer(createUserMessage({ source: { kind: 'colleague-check' }, content: [{ type: 'text', text: gap }] }));
+    };
+    if (entry.review.needsRemoteReadCheck() && process.env.DETENT_GATEWAY_URL?.trim() && process.env.DETENT_GATEWAY_TOKEN?.trim()) {
+      return (async () => {
+        const mark = await fetchSessionReadMark(signal);
+        if (signal.aborted || reviews.get(agent)?.turn !== turn) return;
+        if (mark) entry.review.recordReadMark(mark);
+        steer();
+      })();
+    }
+    steer();
   });
 }

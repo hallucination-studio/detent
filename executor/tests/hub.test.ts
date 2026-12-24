@@ -1,10 +1,12 @@
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { EMPTY_REPO_REVISION, hubGovernanceSchema } from '../contracts.ts';
-import { git } from '../connectors/git.ts';
-import { discoverHubSkills, HubRevisionManager, loadHubSnapshot, materializeHubSnapshot, verifyHubEvolution } from '../hub/index.ts';
+import { git, syncRepoMirrorAsync, syncRepoRefs, syncRepoRefsAsync } from '../connectors/git.ts';
+import { discoverHubSkills, HubRevisionManager, loadHubSnapshot, loadHubSnapshotAsync,
+  materializeHubSnapshot, materializeHubSnapshotAsync, verifyHubEvolution } from '../hub/index.ts';
 
 let root: string, repo: string;
 const owners = ['alice', 'author', 'bot'];
@@ -26,6 +28,36 @@ function commit(files: Record<string, string | Buffer>) {
   git(repo, ['-c', 'user.email=unit@example.test', '-c', 'user.name=Unit', 'commit', '-q', '--allow-empty', '-m', 'test']);
   return git(repo, ['rev-parse', 'HEAD']).trim();
 }
+
+it('serializes mirror aliases, recovers from a failed fetch and matches synchronous refs without blocking timers', async () => {
+  const sha = commit({ README: 'approved', 'governance.yaml': 'rootOwners: [alice]' });
+  const options = { remoteUrl: pathToFileURL(repo).href };
+  const control = join(root, 'control');
+  syncRepoRefs(control, options);
+  const mirror = join(root, 'mirror'), alias = join(root, 'alias');
+  mkdirSync(mirror);
+  symlinkSync(mirror, alias);
+  let ticks = 0;
+  const timer = setInterval(() => ticks++, 5);
+  try {
+    const [actual] = await Promise.all([
+      syncRepoMirrorAsync(mirror, { ...options, includeRefs: true }),
+      syncRepoRefsAsync(alias, options),
+      expect(syncRepoMirrorAsync(alias, { ...options, ref: 'missing' })).rejects.toThrow('MIRROR_SYNC_FAILED'),
+    ]);
+    expect(actual).toBe(sha);
+    expect(await syncRepoMirrorAsync(mirror, { ...options, ref: 'main' })).toBe(sha);
+    const refs = ['for-each-ref', '--format=%(refname) %(objectname)', 'refs/remotes', 'refs/tags'];
+    expect(git(mirror, refs)).toBe(git(control, refs));
+    expect(git(mirror, ['for-each-ref', 'refs/detent-fetch'])).toBe('');
+    const snapshot = await loadHubSnapshotAsync(mirror, sha, owners);
+    expect(snapshot).toEqual(loadHubSnapshot(mirror, sha, owners));
+    const target = join(root, 'checkout');
+    await materializeHubSnapshotAsync(mirror, sha, target);
+    expect(readFileSync(join(target, 'README'), 'utf8')).toBe('approved');
+    expect(ticks).toBeGreaterThan(0);
+  } finally { clearInterval(timer); }
+});
 
 it('boots from the sentinel without a Git checkout or even a mirror, and from an empty commit', () => {
   const path = join(root, 'uncreated');
@@ -85,13 +117,16 @@ it.each(['-----BEGIN OPENSSH PRIVATE KEY-----', 'glpat-fixture12345', 'sk-exampl
     expect(() => loadHubSnapshot(repo, sha, owners, ['host-only-secret'])).toThrow(/^HUB_SECRET_MATERIAL_FORBIDDEN$/);
   });
 
-it('skips large binary content, checks large text, and bounds governance separately', () => {
+it('skips large binary content, checks large text, and bounds governance separately', async () => {
   const sha = commit({ asset: Buffer.alloc((10 << 20) + 1) });
   expect(loadHubSnapshot(repo, sha, owners).fileCount).toBe(1);
+  expect((await loadHubSnapshotAsync(repo, sha, owners)).fileCount).toBe(1);
   const text = commit({ asset: ' '.repeat(10 << 20) + 'glpat-fixture' });
   expect(() => loadHubSnapshot(repo, text, owners)).toThrow('HUB_SECRET_MATERIAL_FORBIDDEN');
+  await expect(loadHubSnapshotAsync(repo, text, owners)).rejects.toThrow('HUB_SECRET_MATERIAL_FORBIDDEN');
   const config = commit({ asset: '', 'governance.yaml': '{}\n' + ' '.repeat(256 << 10) });
   expect(() => loadHubSnapshot(repo, config, owners)).toThrow('INVALID_HUB_GOVERNANCE');
+  await expect(loadHubSnapshotAsync(repo, config, owners)).rejects.toThrow('INVALID_HUB_GOVERNANCE');
 });
 
 it.each(['yaml', 'yml', 'json'])('parses governance.%s and accepts normal keys as project names', extension => {

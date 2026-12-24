@@ -1,207 +1,28 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
-import { Agent, createServer, request, type ServerResponse, type IncomingMessage } from 'node:http';
-import { Socket } from 'node:net';
+import type { ServerResponse, IncomingMessage } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { formatScopeContext } from '../../colleague/engineering/context.ts';
 import { createModelProxy } from '../lab/model-proxy.ts';
-import { duplexPair, Readable } from 'node:stream';
-import { text } from 'node:stream/consumers';
+import { Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as server from '../server.ts';
 import { git } from '../connectors/git.ts';
 import { openLab, syncHubProjectSnapshots } from '../lab/workspace.ts';
 import { EMPTY_REPO_REVISION, gatewayActionRequestSchema, gatewayCallMetaSchema, hubGovernanceSchema } from '../contracts.ts';
-import { createArtifactProxyHandler, type ProxyOptions } from '../lab/artifact-proxy.ts';
+import { parse } from 'yaml';
 
 let root: string;
-beforeEach(() => { root = realpathSync(mkdtempSync(join(tmpdir(), 'lab-test-'))); });
+beforeEach(() => {
+  const base = join(process.cwd(), '.cache');
+  mkdirSync(base, { recursive: true });
+  root = realpathSync(mkdtempSync(join(base, 'lab-test-')));
+});
 afterEach(() => rmSync(root, { recursive: true, force: true }));
-
-const external = 'https://packages.example';
-const internal = 'https://mirror.example';
-const cacheDir = () => join(root, 'cache');
-
-function proxy(options: Partial<ProxyOptions> = {}) {
-  const handler = createArtifactProxyHandler({
-    allowedOrigins: [external, internal], internalOrigins: [internal], cacheDir: cacheDir(),
-    ...options,
-  });
-  const server = createServer(handler);
-  // Exercise Node's HTTP parser, stream backpressure and status codes without binding host ports.
-  const agent = new Agent();
-  agent.createConnection = () => {
-    const [client, peer] = duplexPair();
-    server.emit('connection', peer);
-    return client as Socket;
-  };
-  function get(path: string, method = 'GET') {
-    return new Promise<{ status: number; body: string; type?: string }>((resolve, reject) => {
-      const req = request({ agent, method, path }, res => {
-        text(res).then(body => resolve({ status: res.statusCode!, type: res.headers['content-type'], body }), reject);
-      });
-      req.on('error', reject);
-      req.end();
-    });
-  }
-  return { ...handler, get };
-}
-
-it('restricts suffix wildcards to subdomains with the configured scheme and port and keeps credentials exact', async () => {
-  const fetch = vi.fn<typeof globalThis.fetch>(async (_, init) => new Response(new Headers(init?.headers).get('X-Auth') ?? 'public'));
-  const suffix = 'https://*.pkg.example';
-  const sub = 'https://a.pkg.example';
-  const lab = proxy({ allowedOrigins: [suffix, sub, 'http://*.pkg.example:8080/'], fetch,
-    originHeaders: { [sub]: { 'X-Auth': 'private' } } });
-  expect((await lab.get(sub + '/one')).body).toBe('private');
-  expect((await lab.get('https://a.b.pkg.example/file')).body).toBe('public');
-  expect((await lab.get('http://a.pkg.example:8080/file')).status).toBe(200);
-  for (const origin of ['https://pkg.example', 'https://evil-pkg.example', 'http://a.pkg.example',
-    'https://a.pkg.example:8080', 'https://a.pkg.example.evil']) expect((await lab.get(origin + '/file')).status).toBe(403);
-  expect(fetch).toHaveBeenCalledTimes(3);
-  const connectLab = proxy({ allowedOrigins: [suffix], maxBytes: 1 });
-  for (const [host, expected] of [['nested.a.pkg.example', '413 Payload Too Large'], ['evil-pkg.example', '403 Forbidden']]) {
-    const [client, peer] = duplexPair();
-    connectLab.connect({ url: host + ':443' } as IncomingMessage, peer, Buffer.alloc(2));
-    expect(await text(client)).toContain(expected);
-  }
-  for (const pattern of [suffix, '*']) {
-    expect(() => proxy({ allowedOrigins: [pattern], originHeaders: { [sub]: { 'X-Auth': 'private' } } }))
-      .toThrow('INVALID_PROXY_HEADERS');
-    expect(() => proxy({ allowedOrigins: [pattern], internalOrigins: [pattern] })).toThrow('INVALID_PROXY_ORIGIN');
-  }
-  for (const invalid of ['https://*.example', 'https://*.a..example', 'https://*.*.example', 'https://user@*.pkg.example',
-    'https://*.pkg.example/path', 'https://*.pkg.example?x', 'https://*.pkg.example#', 'ftp://*.pkg.example'])
-    expect(() => proxy({ allowedOrigins: [invalid] })).toThrow('INVALID_PROXY_ORIGIN');
-  lab.lockToInternalOrCache();
-  expect(await lab.get('https://a.b.pkg.example/new')).toMatchObject({ status: 403, body: 'TAINT_EGRESS_LOCKED' });
-});
-
-it('applies the IP blocklist and taint lock even with unrestricted public origins', async () => {
-  const pinned = proxy({ allowedOrigins: ['*'] });
-  for (const host of ['127.0.0.1', '10.0.0.1', '169.254.169.254', '[::1]'])
-    expect((await pinned.get('http://' + host + '/')).status).toBe(403);
-  const [client, peer] = duplexPair();
-  pinned.connect({ url: '127.0.0.1:443' } as IncomingMessage, peer, Buffer.alloc(0));
-  expect(await text(client)).toContain('403 Forbidden');
-  const started = Promise.withResolvers<void>();
-  const lab = proxy({ allowedOrigins: ['*'], fetch: async (url, init) => {
-    if (!String(url).endsWith('/pending')) return new Response('ok');
-    started.resolve();
-    return new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(Error('locked'))));
-  } });
-  expect((await lab.get('http://somewhere.example/file')).status).toBe(200);
-  const pending = lab.get(external + '/pending');
-  await started.promise;
-  const [tunnel, socket] = duplexPair();
-  lab.connect({ url: '127.0.0.1:443' } as IncomingMessage, socket, Buffer.alloc(0));
-  lab.lockToInternalOrCache();
-  expect(socket.destroyed).toBe(true);
-  tunnel.destroy();
-  expect(await pending).toMatchObject({ status: 403, body: 'TAINT_EGRESS_LOCKED' });
-  expect((await lab.get('http://somewhere.example/file')).status).toBe(200);
-  expect((await lab.get(external + '/new', 'HEAD')).status).toBe(403);
-  expect((await lab.get(internal + '/new')).status).toBe(200);
-  const [down, up] = duplexPair();
-  lab.connect({ url: 'public.example:443' } as IncomingMessage, up, Buffer.alloc(0));
-  expect(await text(down)).toContain('403 TAINT_EGRESS_LOCKED');
-});
-
-it('publishes a private atomic cache entry, reuses it after restart and locks external GET and CONNECT', async () => {
-  const upstream = vi.fn(async (url: URL | RequestInfo) =>
-    new Response(String(url), { headers: { 'content-type': 'application/x-tar' } }));
-  const first = proxy({ fetch: upstream });
-  expect(first.isTaintLocked()).toBe(false);
-  const url = external + '/archive?version=1';
-  expect(await first.get(url)).toMatchObject({ status: 200, body: url });
-  const files = readdirSync(cacheDir());
-  expect(files).toHaveLength(1);
-  expect(statSync(cacheDir()).mode & 0o777).toBe(0o700);
-  expect(statSync(join(cacheDir(), files[0])).mode & 0o777).toBe(0o600);
-  const lab = proxy({ fetch: upstream, initiallyLocked: true });
-  expect(lab.isTaintLocked()).toBe(true);
-  expect(await lab.get(url)).toEqual({ status: 200, body: url, type: 'application/x-tar' });
-  expect(await lab.get(external + '/archive?version=2')).toMatchObject({ status: 403, body: 'TAINT_EGRESS_LOCKED' });
-  expect(await lab.get(internal + '/new')).toMatchObject({ status: 200 });
-  expect(upstream).toHaveBeenCalledTimes(2);
-  const [client, peer] = duplexPair();
-  lab.connect({ url: 'packages.example:443' } as IncomingMessage, peer, Buffer.alloc(0));
-  expect(await text(client)).toContain('403 TAINT_EGRESS_LOCKED');
-  first.lockToInternalOrCache();
-  first.lockToInternalOrCache();
-  expect(first.isTaintLocked()).toBe(true);
-  expect((await first.get(external + '/new')).status).toBe(403);
-  expect((await first.get(url)).status).toBe(200);
-  expect(upstream).toHaveBeenCalledTimes(2);
-});
-
-it('enforces lock on every redirect and stops ongoing external transfers', async () => {
-  const started = Promise.withResolvers<void>();
-  const downstream = proxy({ fetch: async (url, init) => {
-    if (String(url).startsWith(internal)) return Response.redirect(external + '/blocked');
-    started.resolve();
-    return new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(Error('locked'))));
-  } });
-  const pending = downstream.get(external + '/pending');
-  await started.promise;
-  downstream.lockToInternalOrCache();
-  expect(await pending).toMatchObject({ status: 403, body: 'TAINT_EGRESS_LOCKED' });
-  expect(await downstream.get(internal + '/redirect')).toMatchObject({ status: 403, body: 'TAINT_EGRESS_LOCKED' });
-});
-
-it('refreshes the idle timer while streaming past the deadline and aborts a stalled fetch', async () => {
-  const live = proxy({ idleTimeoutMs: 200, fetch: async () => new Response(new ReadableStream({
-    async start(controller) {
-      for (const part of ['a', 'b', 'c', 'd']) {
-        await delay(80);
-        controller.enqueue(Buffer.from(part));
-      }
-      controller.close();
-    },
-  })) });
-  expect(await live.get(external + '/slow')).toMatchObject({ status: 200, body: 'abcd' });
-  const stalled = proxy({ idleTimeoutMs: 50, fetch: async (_, init) =>
-    new Promise((_, reject) => init?.signal?.addEventListener('abort', () => reject(Error('timeout')))) });
-  expect((await stalled.get(external + '/stalled')).status).toBe(504);
-  expect(readdirSync(cacheDir())).toHaveLength(1);
-});
-
-it('does not reuse or publish responses with private headers unless explicitly scoped, or cache errors', async () => {
-  const upstream = vi.fn(async () => new Response('body'));
-  const config = { fetch: upstream, originHeaders: { [external]: { authorization: 'private' } } };
-  const url = external + '/private';
-  const plain = proxy(config);
-  await plain.get(url);
-  await plain.get(url);
-  await proxy({ fetch: async () => new Response('fail', { status: 404 }) }).get(url);
-  expect(readdirSync(cacheDir())).toEqual([]);
-  const scoped = proxy({ ...config, cachePrivate: true });
-  await scoped.get(url);
-  await scoped.get(url);
-  expect(upstream).toHaveBeenCalledTimes(3);
-  expect((await proxy({ fetch: upstream, initiallyLocked: true }).get(url)).status).toBe(403);
-  expect((await proxy({ ...config, initiallyLocked: true }).get(url)).status).toBe(403);
-});
-
-it('prunes oldest entries and does not publish partial or oversized responses', async () => {
-  const upstream = vi.fn(async () => new Response('a'.repeat(200)));
-  const lab = proxy({ fetch: upstream, maxCacheBytes: 350 });
-  await lab.get(external + '/first');
-  await delay(20);
-  await lab.get(external + '/second');
-  expect(readdirSync(cacheDir())).toHaveLength(1);
-  lab.lockToInternalOrCache();
-  expect((await lab.get(external + '/first')).status).toBe(403);
-  expect((await lab.get(external + '/second')).status).toBe(200);
-  const limited = proxy({ fetch: upstream, maxBytes: 20 });
-  expect((await limited.get(external + '/large')).status).toBe(413);
-  expect((await limited.get(external + '/second')).status).toBe(413);
-  expect(readdirSync(cacheDir())).toHaveLength(1);
-});
 
 // Only the test child swaps the transport. The standalone CLI and HTTP server run unmodified.
 const gateway = `
@@ -352,12 +173,32 @@ it('preserves gated receipts, omits frozen requests, and separates denial from H
 
 const identity = { channel: 'cli', permissionDomain: 'test', speakerId: 'alice', audience: 'internal' } as const;
 
+it('rejects explicit Lab directories under the system temporary root before opening any listener', async () => {
+  const temp = mkdtempSync(join(tmpdir(), 'lab-parent-'));
+  const labsDir = join(temp, 'bad-labs');
+  const unsafeMirrors = join(temp, 'shared-mirrors');
+  const listenSpy = vi.spyOn(server, 'listen');
+  try {
+    await expect(openLab({ apiKey: 'unused', labsDir }, identity, async () => true)).rejects.toThrow('UNSAFE_MOUNT');
+    await expect(openLab({ apiKey: 'unused', labsDir: join(root, 'safe-labs'), repoMirrorDir: unsafeMirrors },
+      identity, async () => true)).rejects.toThrow('UNSAFE_MOUNT');
+    vi.stubEnv('DETENT_LABS_DIR', labsDir);
+    await expect(openLab({ apiKey: 'unused' }, identity, async () => true)).rejects.toThrow('UNSAFE_MOUNT');
+    expect(readdirSync(labsDir)).toEqual([]);
+    expect(listenSpy).not.toHaveBeenCalled();
+  } finally {
+    listenSpy.mockRestore();
+    vi.unstubAllEnvs();
+    rmSync(temp, { recursive: true, force: true });
+  }
+});
+
 it('prepares an empty hub, an executable detent and only visible services before launching a Lab', async () => {
   const close = vi.fn();
   vi.spyOn(server, 'listen').mockResolvedValue({ port: 1234, url: 'http://127.0.0.1:1234', close });
   let workspace: string | undefined;
   await expect(openLab({
-    apiKey: 'private-key', gatewayToken: 'session-only', gatewaySocket: '/run/session.sock',
+    labsDir: join(root, 'labs'), apiKey: 'private-key', gatewayToken: 'session-only', gatewaySocket: '/run/session.sock',
     hubRepo: { path: join(root, 'bare'), revision: EMPTY_REPO_REVISION, bootstrapOwners: ['alice'] },
     serviceSummaries: [
       { id: 'source', kind: 'git', level: 'internal', canWrite: true },
@@ -371,7 +212,15 @@ it('prepares an empty hub, an executable detent and only visible services before
       expect(spec.gatewaySocket).toBe('/run/session.sock');
       const raw = readFileSync(spec.instructions, 'utf8');
       expect(JSON.parse(raw)).toMatchObject({ speakerId: 'alice', audience: 'internal',
-        hub: { path: '/hub', revision: EMPTY_REPO_REVISION, isBootstrap: true }, services: [{ id: 'source' }] });
+        lab: { workspace, tmpDir: spec.tmpDir },
+        hub: { path: spec.hubDir, revision: EMPTY_REPO_REVISION, isBootstrap: true }, services: [{ id: 'source' }] });
+      expect(workspace.startsWith(join(root, 'labs', 'detent-lab-'))).toBe(true);
+      const policy = parse(readFileSync(join(workspace, '..', 'isolation.patch.yml'), 'utf8'));
+      expect(policy).toEqual([
+        { id: 'sandbox-policy', config: { mode: 'workspace-write', workspaceRoot: workspace,
+          additionalWritableRoots: [spec.sessionHome, spec.tmpDir] } },
+        { id: 'approval', config: { policy: 'never' } },
+      ]);
       expect(raw + JSON.stringify(spec)).not.toMatch(/session-only|private-key|finance/);
       throw Error('STAGING_INSPECTED');
     } },
@@ -397,6 +246,7 @@ it('shows visible project scopes and service boundaries in the Lab and prompt wi
       const raw = readFileSync(spec.instructions, 'utf8');
       for (const text of [raw, formatScopeContext(raw)]) {
         const scope = JSON.parse(text);
+        expect(scope.lab).toEqual({ workspace: spec.workspace, tmpDir: spec.tmpDir });
         expect(scope.hub.projects).toEqual({ app: { repos: [42], environments: ['prod'] } });
         expect(scope.services).toEqual([service]);
         expect(text).not.toMatch(/private-owner|private-root|private-value|hidden/);
@@ -404,6 +254,27 @@ it('shows visible project scopes and service boundaries in the Lab and prompt wi
       throw Error('STAGING_INSPECTED');
     } },
   }, identity, async () => true)).rejects.toThrow('STAGING_INSPECTED');
+});
+
+it('bounds concurrent snapshot work and reserves deterministic aliases and slots before resolution', async () => {
+  const repos = ['a/foo', 'b/foo', 'c/foo', 'd/foo', 'e/foo', 'f/foo'];
+  const { projects } = hubGovernanceSchema.parse({ projects: { app: { owners: ['alice'], repos } } });
+  const pending = repos.map(() => Promise.withResolvers<void>());
+  const started: string[] = [];
+  const failed: string[] = [];
+  const work = syncHubProjectSnapshots({ maxSnapshots: 5, canAccessRepo: async () => true,
+    async resolveRepoRemote({ alias }) {
+      started.push(alias);
+      await pending[started.length - 1].promise;
+      throw Error('unavailable');
+    },
+  }, identity, root, projects, item => failed.push(item.alias));
+  expect(started).toEqual(['foo', 'foo-1', 'foo-2', 'foo-3']);
+  pending[2].resolve();
+  await vi.waitFor(() => expect(started).toHaveLength(5));
+  for (const gate of pending) gate.resolve();
+  expect(await work).toEqual([]);
+  expect(failed).toEqual(['foo', 'foo-1', 'foo-2', 'foo-3', 'foo-4']);
 });
 
 it('materializes authorized Git snapshots and omits higher classifications and denied repositories', async () => {
@@ -422,7 +293,9 @@ it('materializes authorized Git snapshots and omits higher classifications and d
     remoteUrl: pathToFileURL(repo).href, level: projectId === 4 ? 'restricted' as const : 'internal' as const,
   }));
   const failures = vi.fn();
-  const snapshots = await syncHubProjectSnapshots({ canAccessRepo, resolveRepoRemote }, identity, root, projects, failures);
+  const repoMirrorDir = join(root, 'shared-mirrors');
+  const snapshots = await syncHubProjectSnapshots({ canAccessRepo, resolveRepoRemote, repoMirrorDir }, identity, root, projects, failures);
+  expect(readdirSync(repoMirrorDir)).toHaveLength(1);
   expect(failures).not.toHaveBeenCalled();
   expect(snapshots.map(item => item.projectId)).toEqual(['team/service', 'other/service']);
   expect(new Set(snapshots.map(item => item.alias)).size).toBe(2);
@@ -433,19 +306,6 @@ it('materializes authorized Git snapshots and omits higher classifications and d
   }
   expect(resolveRepoRemote).toHaveBeenCalledTimes(4);
   expect(canAccessRepo).toHaveBeenCalledTimes(3);
-});
-
-it('keeps authenticated redirects out of the public cache', async () => {
-  const lab = proxy({ originHeaders: { [internal]: { authorization: 'scoped' } },
-    fetch: async (url, init) => {
-      if (String(url).startsWith(internal)) return Response.redirect(external + '/signed');
-      expect(init?.headers).toBeUndefined();
-      return new Response('artifact');
-    } });
-  expect((await lab.get(internal + '/repo')).body).toBe('artifact');
-  expect(readdirSync(cacheDir())).toEqual([]);
-  lab.lockToInternalOrCache();
-  expect((await lab.get(external + '/signed')).status).toBe(403);
 });
 
 it('prints self-describing CLI help without gateway env vars', () => {
@@ -479,22 +339,29 @@ it('saves Git archives locally by default and rejects download flags on writes',
   cli([...args, '--response-mode', 'tail'], 2);
 });
 
-it('permits private DNS answers only for the exact internal mirror and checks redirects again', async () => {
-  const mirror = 'http://127.0.0.1:8800';
-  const lab = proxy({ allowedOrigins: ['*'], internalOrigins: [mirror] });
-  const upstream = createServer((req, res) => {
-    if (req.url === '/redirect') return res.writeHead(302, { location: 'http://127.0.0.1:8801/file' }).end();
-    res.end('package');
+it.each([
+  [429, '3', 429, '3'], [503, ' 42 ', 503, '42'], [504, '4', 504, undefined],
+  [429, '12345', 429, undefined], [503, '-1', 503, undefined], [503, '1.5', 503, undefined],
+  [400, '3', 502, undefined], [200, '3', 502, undefined],
+] as const)('handles upstream %i with Retry-After %s without disclosing the error body', async (status, delay, expected, retry) => {
+  const listen = vi.spyOn(server, 'listen').mockResolvedValue({ port: 1, url: 'http://127.0.0.1:1', close: vi.fn() });
+  const model = await createModelProxy({ provider: 'openai-compatible', apiKey: 'private-key' });
+  const grant = model.issue({ sessionId: 's', maxRequests: 1, maxOutputTokensPerRequest: 10,
+    maxTotalOutputTokens: 10, allowedModels: ['reasoner'], ttlMs: 10000 });
+  const upstream = new Response('private-key and confidential diagnostic', {
+    status, headers: { 'retry-after': delay, 'x-private': 'private-key' },
   });
-  const connections = vi.spyOn(Agent.prototype, 'createConnection').mockImplementation(() => {
-    const [client, peer] = duplexPair();
-    upstream.emit('connection', peer);
-    return client as Socket;
-  });
-  expect(await lab.get(mirror + '/file')).toMatchObject({ status: 200, body: 'package' });
-  expect((await lab.get(mirror + '/redirect')).status).toBe(403);
-  expect((await lab.get('http://127.0.0.1:8801/file')).status).toBe(403);
-  expect(connections).toHaveBeenCalledTimes(2);
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(upstream);
+  const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({ messages: [], stream: true, model: 'reasoner' }))]),
+    { method: 'POST', url: '/chat/completions', headers: { authorization: 'Bearer ' + grant.token } });
+  const res = { setHeader: vi.fn(), writeHead: vi.fn().mockReturnThis(), write: vi.fn(), end: vi.fn(), on: vi.fn() };
+  await listen.mock.calls[0][0](req as IncomingMessage, res as unknown as ServerResponse);
+  expect(res.writeHead.mock.calls).toEqual([retry ? [expected, { 'retry-after': retry }] : [expected]]);
+  expect(res.setHeader).not.toHaveBeenCalled();
+  expect(res.write).not.toHaveBeenCalled();
+  expect(res.end.mock.calls).toEqual([[]]);
+  expect(upstream.bodyUsed).toBe(true);
+  expect(grant.usage()).toMatchObject({ requests: 0, outputTokens: 0 });
 });
 
 it('retains assistant reasoning across tool calls, refreshes stream idle time and refunds only header timeouts', async () => {
@@ -588,21 +455,4 @@ it('renews a long turn serially, waits before flushing, and closes immediately o
     await vi.advanceTimersByTimeAsync(40_000);
     expect(renew).toHaveBeenCalledTimes(5);
   } finally { vi.useRealTimers(); await lab.close(); }
-});
-
-it('pins private CONNECT only on the trusted port', async () => {
-  const lab = proxy({ allowedOrigins: ['*'], internalOrigins: ['https://127.0.0.1:8443'] });
-  const connect = vi.spyOn(Socket.prototype, 'connect').mockImplementation(function (this: Socket) {
-    queueMicrotask(() => this.emit('error', Error('unavailable')));
-    return this;
-  });
-  async function tunnel(port: number) {
-    const [client, peer] = duplexPair();
-    lab.connect({ url: '127.0.0.1:' + port } as IncomingMessage, peer, Buffer.alloc(0));
-    return text(client);
-  }
-  expect(await tunnel(8444)).toContain('403 Forbidden');
-  expect(connect).not.toHaveBeenCalled();
-  expect(await tunnel(8443)).toContain('502 Bad Gateway');
-  expect(connect).toHaveBeenCalledOnce();
 });

@@ -15,7 +15,7 @@
 ## 责任边界
 
 - [colleague](docs/COLLEAGUE.md) 保持原版 DSH 不变。让它在可写 Lab 内安装依赖、写程序、跑实验。业务仓零改造接入。分支策略、环境拓扑、发布步骤和团队手艺放进自举 `hub`，禁止在平台硬编码项目或固定流程。
-- [runtime](runtime/src/isolation/) 负责物理隔离。Linux 容器根文件系统可写，宿主输入、`/hub` 与 `/usr/local/bin/detent` 只读。只交给 Lab 会话级代理入口。生产凭据、模型密钥和宿主控制接口留在外面。
+- [runtime](runtime/src/isolation/) 使用原版 DSH 的 `workspace-write` 和 `approval: never`。将 hub、快照和 `detent` CLI 放在可写目录及系统临时目录外。清理启动和 Shell 环境，只传会话级授权。文件读取、外网与回环开放，部署方负责跨租户隔离，生产凭据、模型密钥和宿主控制接口须置于工作节点可及范围外。
 - [executor](docs/EXECUTOR.md) 的 Keyring 限定真实服务与身份。Ratchet Gateway 独立判定 `AUTO`、`GATED`、`DENY`。权限、泄密、重放和副作用必须有硬约束。普通技术词、仓库布局和排版建议不得阻断工程工作。
 - [channels](channels/) 核验事件与受众，传递决定、回执和唤醒。共享引擎和审批逻辑保持厂商中立。[gitlab](gitlab/src/) 负责 API 客户端与安全出站。
 - [storage](storage/src/) 负责连接、事务、锁和迁移。仅在确认回滚后重试锁冲突。[clearinghouse](clearinghouse/src/) 是被动账本，保持稳定标识、跨授权预算守恒、单调围栏和增量检查点，禁止主动调度、联网或执行业务。[effects](effects/src/) 独立止血，保护只能收紧。

@@ -127,3 +127,57 @@ it('recognizes confirmed execution fields in a continuation without trusting a r
   review.recordMessage(JSON.stringify({ lastReadAt: at(4) }));
   expect(review.next()).toContain('detent');
 });
+
+async function pendingVerification(fields: object = {}) {
+  const on = vi.fn();
+  apply({ on, systemPrompt: { section: vi.fn() } } as unknown as Parameters<typeof apply>[0]);
+  const hooks = Object.fromEntries(on.mock.calls);
+  const agent = { steer: vi.fn(), ...fields };
+  const start = (turn: number) => hooks['agent/pre-step']({
+    agent, turn, messages: [{ content: [{ type: 'text', text: JSON.stringify(receipt(3)) }] }],
+  }, vi.fn());
+  await start(1);
+  hooks['tools/result']({ agent, name: 'bash', arguments: { command: 'detent http svc GET / | jq .status' } },
+    { value: { exitCode: 0, stdout: { text: 'healthy' } }, content: [] });
+  const controller = new AbortController();
+  return { agent, start, controller, stop: () => hooks['agent/turn-stopping']({ agent, turn: 1, signal: controller.signal }) };
+}
+
+it.each([2, 3, 4])('checks gateway read time %i after a piped read loses its timestamp', async time => {
+  vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:1234/base');
+  vi.stubEnv('DETENT_GATEWAY_TOKEN', 'session');
+  const get = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({ lastReadAt: at(time) }));
+  const { agent, stop } = await pendingVerification();
+  await stop();
+  expect(get).toHaveBeenCalledWith(new URL('http://127.0.0.1:1234/v1/read-mark'), expect.objectContaining({
+    headers: { Authorization: 'Bearer session' }, signal: expect.any(AbortSignal),
+  }));
+  await stop();
+  expect(get).toHaveBeenCalledOnce();
+  expect(agent.steer).toHaveBeenCalledTimes(time < 3 ? 1 : 0);
+});
+
+it.each([{ options: { subagentDepth: 1 } }, { session: { header: { meta: { delegationDepth: 1 } } } }])(
+  'does not steer delegated agents (%j)', async fields => {
+    vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:1234');
+    vi.stubEnv('DETENT_GATEWAY_TOKEN', 'session');
+    const get = vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('unreachable'));
+    const { agent, stop } = await pendingVerification(fields);
+    await stop();
+    expect(get).not.toHaveBeenCalled();
+    expect(agent.steer).not.toHaveBeenCalled();
+  });
+
+it.each(['error', 'abort', 'next turn'])('handles %s while waiting for a gateway read mark', async action => {
+  vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:1234');
+  vi.stubEnv('DETENT_GATEWAY_TOKEN', 'session');
+  const response = Promise.withResolvers<Response>();
+  vi.spyOn(globalThis, 'fetch').mockReturnValueOnce(response.promise);
+  const { agent, start, stop, controller } = await pendingVerification();
+  const check = stop();
+  if (action === 'abort') controller.abort();
+  if (action === 'next turn') await start(2);
+  response.reject(Error('unavailable'));
+  await check;
+  expect(agent.steer).toHaveBeenCalledTimes(action === 'error' ? 1 : 0);
+});

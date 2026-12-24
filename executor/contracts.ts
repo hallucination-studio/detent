@@ -53,11 +53,38 @@ export function ancestorScopes(resourceScope: string): string[] {
   return parents;
 }
 
+// Matches exact branch names or patterns with `*` wildcards (including `/`) in linear time.
+export function matchesBranchPattern(pattern: string, branch: string): boolean {
+  if (!pattern || !branch) return false;
+  if (!pattern.includes('*')) return pattern === branch;
+  const parts = pattern.split('*').filter((part, i, arr) => part !== '' || i === 0 || i === arr.length - 1);
+  const first = parts[0];
+  const last = parts[parts.length - 1];
+  if (first && !branch.startsWith(first)) return false;
+  if (last && !branch.endsWith(last)) return false;
+  let pos = first.length;
+  const end = branch.length - last.length;
+  if (parts.length > 1 && pos > end) return false;
+  for (let i = 1; i < parts.length - 1; i++) {
+    const part = parts[i];
+    if (!part) continue;
+    const idx = branch.indexOf(part, pos);
+    if (idx < 0 || idx + part.length > end) return false;
+    pos = idx + part.length;
+  }
+  return true;
+}
+
 const label = z.string().min(1).max(128);
 const idString = z.string().regex(/^[\w.-]{1,128}$/);
 const envName = z.string().regex(/^[A-Z][A-Z0-9_]{1,127}$/);
 const headerName = z.string().regex(/^[a-zA-Z][a-zA-Z0-9-]*$/);
 const refString = z.string().min(1).max(200);
+const branchPattern = z.string().regex(/^[a-zA-Z0-9._/*-]{1,200}$/).refine(value =>
+  value !== 'HEAD' && !value.startsWith('-') && !value.includes('..') && !value.endsWith('.') &&
+  value.split('/').every(part => !!part && !part.startsWith('.') && !part.endsWith('.lock')),
+'Invalid branch pattern; omit branch or use exact name / * wildcard (e.g. detent/* or *).',
+);
 const ownerId = z.string().trim().min(1).max(256);
 const FORBIDDEN_REQUEST_HEADERS = new Set([
   'authorization', 'proxy-authorization', 'cookie', 'host',
@@ -593,7 +620,7 @@ const hubWakeupSchema = z.discriminatedUnion('kind', [
     id: idString,
     project: idString,
     repo: z.union([z.int().positive(), z.string().min(1)]),
-    branch: refString,
+    branch: branchPattern.describe('Exact Git branch name or * wildcard pattern (e.g. dev, detent/*, or *).'),
     prompt: z.string().max(4096).optional(),
     audience: classification.default('internal'),
   }),
@@ -603,7 +630,7 @@ const hubWakeupSchema = z.discriminatedUnion('kind', [
     id: idString,
     project: idString,
     repo: z.union([z.int().positive(), z.string().min(1)]),
-    branch: refString.optional(),
+    branch: branchPattern.optional().describe('Exact Git branch name or * wildcard pattern (e.g. detent/* or *). Omit to match all branches.'),
     statuses: z.array(z.enum(['failed', 'success', 'canceled'])).nonempty().default(['failed']),
     prompt: z.string().max(4096).optional(),
     audience: classification.default('internal'),

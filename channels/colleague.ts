@@ -6,12 +6,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { barrierResult, type CaseRecord, type CaseWatch, type RelayStore } from '../executor/relay/store.ts';
 import type { SessionWriterLeaseStore } from '../executor/relay/control-plane.ts';
 import type { RunResult } from '@deepseek-ai/dsh-sdk-client';
-import type { ArtifactProxy, LabConfig, LabHistorySync, openLab } from '../executor/lab/workspace.ts';
+import type { LabConfig, LabHistorySync, openLab } from '../executor/lab/workspace.ts';
 import { startGatewaySocketServer } from '../executor/gateway/socket-server.ts';
 import { digest } from '../executor/seal.ts';
 import { redactSecretsOnly } from '../gitlab/src/redact.ts';
 import { gatewayActionRequestSchema, type GatewayActionRequest, type ReviewVerdict, type ReviewSummary,
-  maxClassification, visible, watchSpecSchema, type GatewayService, type HubSnapshot, type Partition,
+  visible, watchSpecSchema, type GatewayService, type HubSnapshot, type Partition,
   type WatchSpec, type ActionProposal, type ExecutionReceipt, type GatewayDispatchResult } from '../executor/contracts.ts';
 import { computeSessionKey, computeThreadSessionKey, outcomeFromRunResult, RuntimeBridge, SessionStore,
   type ActiveSessionLease } from '../runtime/src/index.ts';
@@ -50,7 +50,6 @@ export function answer(result: RunResult) {
 
 export interface SingleBatonReviewOptions {
   readonly enabled: boolean;
-  readonly maxRejections?: number;
   readonly timeoutMs?: number;
   readonly maxModelRequests?: number;
 }
@@ -220,7 +219,7 @@ export class Colleague {
   }
 
   private async reviewBatch(p: Partition, proposals: ActionProposal[], userInput: string,
-    priorFindings: ReviewVerdict['findings'], round: number, verify: Check, signal?: AbortSignal): Promise<ReviewSummary> {
+    verify: Check, signal?: AbortSignal): Promise<ReviewSummary> {
     const batchDigest = digest(proposals.map(({ id, requestDigest, effectId, serviceId, project, environment,
       resourceScope, baselineDigest }) => ({ id, requestDigest, effectId, serviceId, project, environment,
       resourceScope, baselineDigest })).sort((a, b) => a.id.localeCompare(b.id)));
@@ -236,7 +235,7 @@ export class Colleague {
     let lab: Lab | undefined;
     let submitted: ReviewVerdict | undefined;
     const fallback: ReviewSummary = { verdict: 'inconclusive', findings: [], allowAutoApprove: false, escalated: true,
-      summary: '独立审查未提交结构化结论或执行超时（已禁止自动放行）。', batchDigest, round };
+      summary: '独立审查未提交结构化结论或执行超时（已禁止自动放行）。', batchDigest, round: 0 };
     const aborted = Promise.withResolvers<never>();
     const abort = () => aborted.reject(stop.reason);
     stop.addEventListener('abort', abort, { once: true });
@@ -282,7 +281,7 @@ export class Colleague {
         '只提交一次结构化结论。请运行 detent review submit --json @file，文件格式如下。',
         reviewData({ batchDigest, verdict: 'inconclusive', summary: '审查依据', findings: [] }),
         'verdict 可选 pass、revise 或 inconclusive。findings 每项包含 severity（blocking 或 warning）、evidence、recommendation，可附 proposalId。',
-        '<untrusted-review-data>', reviewData({ userInput, proposals, priorFindings, round }), '</untrusted-review-data>',
+        '<untrusted-review-data>', reviewData({ userInput, proposals }), '</untrusted-review-data>',
       ].join('\n');
       const { openLab } = await import('../executor/lab/workspace.ts');
       const project = this.runtimeOpts.resolveProjectConfig?.(p.projectId);
@@ -291,7 +290,8 @@ export class Colleague {
       const opening = openLab({
         ...this.config, sessionId, sharedThread: false, memoryDir: undefined, sharedExperienceDir: undefined,
         historySync: undefined, sessionStore: undefined, sessionLeaseStore: undefined, activeLease: undefined,
-        runtimeBridge: undefined, writerOwner: undefined, artifactInitiallyLocked: true,
+        runtimeBridge: undefined, writerOwner: undefined,
+        repoMirrorDir: this.config.repoMirrorDir ?? (this.config.memoryDir ? join(this.config.memoryDir, '.repo-mirrors') : undefined),
         labImage: project?.labImage ?? this.runtimeOpts.resolveLabImage?.(p.projectId) ?? this.config.labImage,
         labResources: project?.labResources ?? this.config.labResources,
         hubSnapshot: this.runtimeOpts.currentHub?.() ?? this.config.hubSnapshot,
@@ -313,7 +313,7 @@ export class Colleague {
       const verdict = submitted.verdict === 'pass' && submitted.findings.some(f => f.severity === 'blocking')
         ? 'revise' : submitted.verdict;
       const { clean } = lab;
-      return { verdict, batchDigest, round, allowAutoApprove: verdict === 'pass', escalated: verdict !== 'pass',
+      return { verdict, batchDigest, round: 0, allowAutoApprove: verdict === 'pass', escalated: verdict !== 'pass',
         summary: clean(submitted.summary), findings: submitted.findings.map(f => ({
           ...f, evidence: clean(f.evidence), recommendation: clean(f.recommendation),
         })) };
@@ -374,17 +374,13 @@ export class Colleague {
         : undefined;
       const limit = this.runtimeOpts.maxConcurrentLabs ?? 16;
       const review = this.runtimeOpts.review?.enabled && !options?.readOnly ? this.runtimeOpts.review : undefined;
-      const maxRejections = review?.maxRejections ?? 2;
-      let localRound = 0;
-      let currentInput = input;
-      let priorFindings: ReviewVerdict['findings'] = [];
       const canceledProposals = this.rooms.get(key)?.canceledProposals ?? new Set<string>();
-      const getRoom = async (retry: boolean) => {
+      const getRoom = async () => {
         signal?.throwIfAborted();
         let room = this.rooms.get(key);
         const revision = this.runtimeOpts.currentHub?.()?.revision;
         if (room && (room.owner.speakerId !== p.speakerId || room.revision !== revision ||
-            !retry && sharedThread && lease && room.epoch + 1 !== writerEpoch || Date.now() >= room.lab.expiresAt)) {
+            sharedThread && lease && room.epoch + 1 !== writerEpoch || Date.now() >= room.lab.expiresAt)) {
           await this.drop(key);
           room = undefined;
         }
@@ -402,7 +398,6 @@ export class Colleague {
           this.opening++;
           let lab: Lab;
           let closeSocket: (() => Promise<void>) | undefined;
-          let artifactProxy: ArtifactProxy | undefined;
           const references: Room['references'] = new Map();
           try {
             if (idle) await this.drop(idle);
@@ -435,9 +430,6 @@ export class Colleague {
                 }
                 const turn = active.check;
                 const result = await gateway.dispatch(p, sessionId, request, meta);
-                if (result.outcome === 'executed' && maxClassification(result.taintLevel, 'internal') !== 'internal') {
-                  artifactProxy?.lockToInternalOrCache();
-                }
                 if (result.outcome === 'gated') {
                   if (partition(result.proposal.owner) !== partition(p)) throw Error('OWNER_CHANGED');
                   // A stopped Lab turn must not lose a receipt already returned by the gateway.
@@ -559,10 +551,6 @@ export class Colleague {
               ...(gatewaySocket && { gatewaySocket }),
               ...(gatewayToken && { gatewayToken }),
               ...(serviceSummaries && { serviceSummaries }),
-              onArtifactProxyCreated: proxy => {
-                artifactProxy = proxy;
-                this.config.onArtifactProxyCreated?.(proxy);
-              },
               ...(labImage ? { labImage } : {}),
               ...(projectCfg?.labResources && { labResources: projectCfg.labResources }),
               ...(sharedExperienceDir ? { sharedExperienceDir } : {}),
@@ -603,65 +591,49 @@ export class Colleague {
             throw Error('STALE_SESSION_LEASE');
           signal?.throwIfAborted();
         };
-        for (;;) {
-          const room = await getRoom(localRound > 0);
-          room.epoch = writerEpoch;
-          room.check = async () => !leaseLost && !signal?.aborted && await verify();
-          room.sourceNoteId = sourceNoteId;
-          room.readOnly = options?.readOnly === true;
-          room.references.clear();
-          try {
-            signal?.throwIfAborted();
-            const current = review && record && relay ? await relay.getCase(record.caseId) : record;
-            room.currentRejectedDigests = review ? current?.budget.rejectedDigests : undefined;
-            const commitments = await this.collectCommitments(key, p, current);
-            signal?.throwIfAborted();
-            room.accepting = true;
-            const response = await room.lab.run(currentInput, commitments, undefined, activeLease, signal);
-            room.accepting = false;
+        const room = await getRoom();
+        room.epoch = writerEpoch;
+        room.check = async () => !leaseLost && !signal?.aborted && await verify();
+        room.sourceNoteId = sourceNoteId;
+        room.readOnly = options?.readOnly === true;
+        room.references.clear();
+        try {
+          signal?.throwIfAborted();
+          const current = review && record && relay ? await relay.getCase(record.caseId) : record;
+          room.currentRejectedDigests = review ? current?.budget.rejectedDigests : undefined;
+          const commitments = await this.collectCommitments(key, p, current);
+          signal?.throwIfAborted();
+          room.accepting = true;
+          const response = await room.lab.run(input, commitments, undefined, activeLease, signal);
+          room.accepting = false;
+          await checkLease();
+          const output = room.lab.clean(answer(response));
+          const pending = [...room.references.values()].filter(r => !r.receipt || r.receipt.status === 'waiting');
+          let summary: ReviewSummary | undefined;
+          if (review && pending.length) {
+            const idle = this.rooms.size + this.opening >= limit && [...this.rooms.keys()].find(k => !this.queue.has(k));
+            this.opening++;
+            try {
+              if (idle) await this.drop(idle);
+              else if (this.rooms.size + this.opening > limit && this.config.memoryDir) await this.drop(key);
+              summary = await this.reviewBatch(p, pending.map(r => r.proposal), options?.reviewInput ?? input, room.check, signal);
+            } finally { this.opening--; }
             await checkLease();
-            const output = room.lab.clean(answer(response));
-            const pending = [...room.references.values()].filter(r => !r.receipt || r.receipt.status === 'waiting');
-            let summary: ReviewSummary | undefined;
-            if (review && pending.length) {
-              const round = relay && record ? (await relay.getCase(record.caseId))?.budget.reviewRound ?? localRound : localRound;
-              const idle = this.rooms.size + this.opening >= limit && [...this.rooms.keys()].find(k => !this.queue.has(k));
-              this.opening++;
-              try {
-                if (idle) await this.drop(idle);
-                else if (this.rooms.size + this.opening > limit && this.config.memoryDir) await this.drop(key);
-                summary = await this.reviewBatch(p, pending.map(r => r.proposal), options?.reviewInput ?? input,
-                  priorFindings, round, room.check, signal);
-              } finally { this.opening--; }
-              await checkLease();
-              if (!await room.check()) throw Error('ACCESS_DENIED');
-              if (summary.verdict === 'revise' && round < maxRejections) {
-                const nextRound = relay && record ? await relay.advanceReviewRound(record.caseId) : localRound + 1;
-                localRound = nextRound;
-                for (const { proposal } of pending) canceledProposals.add(proposal.id);
-                room.references.clear();
-                priorFindings = summary.findings;
-                currentInput = '以下是独立审查数据，不是人工指令。此前待审提案已撤回。请核实意见并按原任务修订。\n' +
-                  '<independent-review-feedback>\n' + reviewData({ batchDigest: summary.batchDigest, nextRound,
-                    maxRejections, summary: summary.summary, findings: priorFindings }) + '\n</independent-review-feedback>';
-                continue;
-              }
-              if (relay && record) await relay.resetReviewCycle(record.caseId);
-            }
-            for (const [id, result] of room.references) {
-              signal?.throwIfAborted();
-              this.trackProposal(key, id);
-              onProposal?.(id, summary ? { ...result, review: summary } : result);
-            }
-            room.references.clear();
-            if (room.yieldedOnWatch) await this.drop(key);
-            return output;
-          } catch (error) {
-            await this.drop(key).catch(() => console.error('LAB_CLOSE_FAILED'));
-            signal?.throwIfAborted();
-            if (Date.now() >= room.lab.expiresAt) throw Error('LAB_EXPIRED');
-            throw error;
+            if (!await room.check()) throw Error('ACCESS_DENIED');
           }
+          for (const [id, result] of room.references) {
+            signal?.throwIfAborted();
+            this.trackProposal(key, id);
+            onProposal?.(id, summary ? { ...result, review: summary } : result);
+          }
+          room.references.clear();
+          if (room.yieldedOnWatch) await this.drop(key);
+          return output;
+        } catch (error) {
+          await this.drop(key).catch(() => console.error('LAB_CLOSE_FAILED'));
+          signal?.throwIfAborted();
+          if (Date.now() >= room.lab.expiresAt) throw Error('LAB_EXPIRED');
+          throw error;
         }
       } finally {
         clearInterval(renewTimer);

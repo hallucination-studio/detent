@@ -49,12 +49,11 @@ export function assertProfileExcludesForbiddenPlugins(patchYaml: string): void {
   }
 }
 
-export function installProfile(home: string, plugins: string, container = false) {
+export function installProfile(home: string, plugins: string) {
   const profile = join(home, 'profiles', 'colleague');
   mkdirSync(profile, { recursive: true, mode: 0o700 });
   mkdirSync(join(plugins, 'engineering'), { recursive: true, mode: 0o700 });
-  const modules = container ? '/opt/dsh/node_modules' :
-    dirname(dirname(dirname(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-sdk-client/package.json')))));
+  const modules = dirname(dirname(dirname(fileURLToPath(import.meta.resolve('@deepseek-ai/dsh-sdk-client/package.json')))));
   symlinkSync(modules, join(plugins, 'node_modules'));
   const bundles = ['@deepseek-ai/dsh-base', '@deepseek-ai/dsh-sdk-app'];
   writeFileSync(join(profile, 'package.json'), JSON.stringify({ private: true, dsh: { profile: { bundles } } }));

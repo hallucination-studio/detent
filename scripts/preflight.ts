@@ -1,12 +1,13 @@
 import { execFile } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import { access as checkAccess, constants, lstat, readFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { parseArgs, promisify } from 'node:util';
 import { parse as parseYaml } from 'yaml';
 import { z } from 'zod';
 import { hubGovernanceSchema, keyringConfigSchema } from '../executor/contracts.ts';
-import { validateArtifactProxySocket } from '../runtime/src/isolation/linux-container.ts';
+import { selectIsolationDriver } from '../runtime/src/isolation/index.ts';
 import { resolveMysqlConfig } from '../storage/src/config.ts';
 
 const httpUrl = z.string().trim().refine(value => {
@@ -36,8 +37,8 @@ const configSchema = z.strictObject({
     passwordEnv: envName, database: z.string().trim().min(1).optional(), sslRejectUnauthorized: z.boolean().optional(),
   }).optional(),
   isolation: z.strictObject({
-    driver: z.enum(['auto', 'linux-rootless', 'macos-seatbelt']).optional(),
-    checkDocker: z.boolean().optional(), allowedLabImagesEnv: envName.optional(),
+    driver: z.enum(['auto', 'linux', 'darwin']).optional(),
+    allowedLabImagesEnv: envName.optional(),
   }).optional(),
   model: z.strictObject({
     provider: z.enum(['deepseek-official', 'anthropic', 'openai-compatible']).optional(),
@@ -51,7 +52,8 @@ const configSchema = z.strictObject({
 type Config = z.infer<typeof configSchema>;
 type Options = {
   env?: NodeJS.ProcessEnv; fetch?: typeof fetch; timeoutMs?: number;
-  platform?: NodeJS.Platform; dockerSecurityOptions?: (timeout: number) => Promise<string>;
+  platform?: NodeJS.Platform;
+  probeSandbox?: (platform: 'darwin' | 'linux', timeoutMs: number) => boolean | Promise<boolean>;
 };
 type Check = { name: string; status: 'ok' | 'warn' | 'fail'; latencyMs: number; code?: string; detail?: string };
 type Result = Pick<Check, 'status' | 'code' | 'detail'>;
@@ -139,40 +141,53 @@ async function checkMysql(config: NonNullable<Config['mysql']>, password: string
 function validImageRule(raw: string) {
   const rule = raw.trim();
   if (rule.startsWith('sha256:')) return /^sha256:[a-f0-9]{64}$/.test(rule);
-  // The Linux launcher accepts registry, tag and digest prefixes as well as full references.
+  // Image metadata accepts registry, tag and digest prefixes as well as full references.
   return /^[a-z0-9][a-z0-9._-]*(?::\d{1,5})?(?:\/[a-z0-9]+(?:[._-][a-z0-9]+)*)*(?:\/|:[\w.-]{0,128}|@(?:sha256:[a-f0-9]{64})?)?$/i.test(rule);
 }
 
-async function dockerSecurityOptions(timeout: number) {
-  const { stdout } = await promisify(execFile)('docker', ['info', '--format', '{{.SecurityOptions}}'],
-    { timeout, maxBuffer: 65536 });
-  return stdout;
+async function probeStockSandbox(platform: 'darwin' | 'linux', timeoutMs: number): Promise<boolean> {
+  const sdk = createRequire(import.meta.url).resolve('@deepseek-ai/dsh-sdk-client/package.json');
+  const cli = createRequire(sdk).resolve('@deepseek-ai/dsh/package.json');
+  const fromSandbox = createRequire(createRequire(cli).resolve('@deepseek-ai/dsh-sandbox-local'));
+  const run = promisify(execFile);
+  const options = { timeout: timeoutMs, killSignal: 'SIGKILL' as const, maxBuffer: 65536, env: { PATH: process.env.PATH } };
+  if (platform === 'darwin') {
+    const seatbelt = '/usr/bin/sandbox-exec';
+    await checkAccess(seatbelt, constants.X_OK);
+    await run(seatbelt, ['-p', '(version 1)(allow default)(deny file-write* (subpath "/System"))', '--', '/usr/bin/true'], options);
+    return true;
+  }
+  const start = performance.now();
+  try {
+    const { bwrapProfileArgs } = fromSandbox('@deepseek-ai/dsh-util-bwrap');
+    const args = bwrapProfileArgs({ mode: 'read-only', workspaceRoot: '/' });
+    await run('bwrap', [...args, '--', 'true'], options);
+    return true;
+  } catch {
+    const { launcherPath, probe } = fromSandbox('@deepseek-ai/node-addon-system/landlock-run');
+    const remaining = timeoutMs - Math.ceil(performance.now() - start);
+    return remaining > 0 && probe(launcherPath(), { timeoutMs: remaining }) !== 'unusable';
+  }
 }
 
 async function checkIsolation(config: NonNullable<Config['isolation']>, env: NodeJS.ProcessEnv,
-  opts: Options, timeout: number): Promise<Check> {
+  opts: Options, timeoutMs: number): Promise<Check> {
   const start = performance.now();
   const finish = (status: Check['status'], code?: string): Check =>
     ({ name: 'isolation', latencyMs: Math.round(performance.now() - start), status, code });
   const images = env[config.allowedLabImagesEnv ?? 'DETENT_ALLOWED_LAB_IMAGES'];
   if (images !== undefined && !images.split(',').every(validImageRule)) return finish('fail', 'INVALID_LAB_IMAGES');
   const platform = opts.platform ?? process.platform;
-  const driver = config.driver && config.driver !== 'auto' ? config.driver :
-    platform === 'darwin' ? 'macos-seatbelt' : platform === 'linux' ? 'linux-rootless' : undefined;
-  if (!driver) return finish('fail', 'UNSUPPORTED_PLATFORM');
-  if (driver === 'macos-seatbelt') {
-    if (platform !== 'darwin') return finish('fail', 'SEATBELT_UNAVAILABLE');
-    try { await checkAccess('/usr/bin/sandbox-exec', constants.X_OK); }
-    catch { return finish('fail', 'SEATBELT_UNAVAILABLE'); }
-  }
-  if (driver === 'linux-rootless' && config.checkDocker === false) return finish('warn', 'DOCKER_UNCHECKED');
-  if (driver === 'linux-rootless' || config.checkDocker) {
-    try {
-      const options = await (opts.dockerSecurityOptions ?? dockerSecurityOptions)(timeout);
-      if (!/(?:^|[\s[])(?:name=)?rootless(?=$|[,\s\]])/.test(options)) return finish('fail', 'DOCKER_NOT_ROOTLESS');
-    } catch { return finish('fail', 'DOCKER_UNAVAILABLE'); }
-  }
-  return finish('ok');
+  if (platform !== 'darwin' && platform !== 'linux') return finish('fail', 'UNSUPPORTED_PLATFORM');
+  if (config.driver && config.driver !== 'auto' && config.driver !== platform)
+    return finish('fail', 'UNSUPPORTED_ISOLATION_DRIVER');
+  try { selectIsolationDriver(platform, env); }
+  catch { return finish('fail', 'UNSUPPORTED_ISOLATION_DRIVER'); }
+  const failure = platform === 'darwin' ? 'SEATBELT_UNAVAILABLE' : 'SANDBOX_UNAVAILABLE';
+  try {
+    const ready = await (opts.probeSandbox ?? probeStockSandbox)(platform, timeoutMs);
+    return ready ? finish('ok') : finish('fail', failure);
+  } catch { return finish('fail', failure); }
 }
 
 export async function runProbes(config: Config, opts: Options = {}) {
@@ -369,12 +384,7 @@ export async function runPreflight(config: Config = {}, opts: Options = {}) {
     for (const role of ['control', 'clearinghouse', 'kill_switch'] as const)
       await check('mysql.' + role, 'INVALID_STORAGE_CONFIG', () => { resolveMysqlConfig(role, env); });
   }
-  const socket = env.DETENT_ARTIFACT_PROXY_SOCKET;
   const images = env.DETENT_ALLOWED_LAB_IMAGES;
-  if (socket !== undefined)
-    await check('DETENT_ARTIFACT_PROXY_SOCKET', 'INVALID_ARTIFACT_SOCKET', () => {
-      validateArtifactProxySocket(socket.trim());
-    });
   if (images !== undefined)
     await check('DETENT_ALLOWED_LAB_IMAGES', 'INVALID_LAB_IMAGES', () => {
       if (!images.split(',').every(validImageRule)) throw Error('INVALID_LAB_IMAGES');

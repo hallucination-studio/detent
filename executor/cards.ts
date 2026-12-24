@@ -93,7 +93,7 @@ export function renderApprovalCard(p: ActionProposal, registered: boolean, signi
     '**还有哪些没验证**\n\n' + safe(p.unknowns) + (p.rollbackHint ? ' 申请方建议的退路为 ' + safe(p.rollbackHint) + '。' : ' 尚未提供退路。'),
     ...(review ? [
       '**独立审查摘要**',
-      { pass: '独立审查通过', revise: '独立审查仍有阻塞意见（已达上限，已禁止自动放行，请人工裁决）',
+      { pass: '独立审查通过', revise: '独立审查存在阻塞意见（已禁止自动放行，请人工裁决）',
         inconclusive: '独立审查未完成（已禁止自动放行，请人工裁决）' }[review.verdict] + '。' + safe(review.summary),
       ...review.findings.slice(0, 8).map(f => '- ' + (f.severity === 'blocking' ? '阻塞' : '提醒') +
         (f.proposalId ? ' ' + safe(f.proposalId) : '') + ' · ' + safe(f.evidence) + '。建议 ' + safe(f.recommendation)),

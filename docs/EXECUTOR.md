@@ -54,12 +54,15 @@ SSH 支持 `static-key` 和 `http-minted-ephemeral`。后者按 `issuerServiceId
 
 ## Lab 可以写到哪里
 
-`executor/lab/workspace.ts` 为当前分区建立私人副本。Linux Rootless 容器使用可写根文件系统、`--network=none`、`--ipc=private`、`--shm-size=256m`。宿主输入和 `/hub` 只读。`executor/lab/detent-cli.mjs` 只读挂载到 `/usr/local/bin/detent`。macOS 使用 [Seatbelt](../runtime/src/isolation/)。启动参数和物理隔离分别验收。
+`executor/lab/workspace.ts` 为当前分区建立私人副本。Linux 和 macOS 使用原版 DSH 的 `workspace-write`，`approval: never` 拒绝提权。工具可写工作区、会话主目录和临时目录。DSH 守护进程独占配置目录 `dsh/` 和历史目录的写权限。上下文提供 `lab.workspace`、`lab.tmpDir` 与 `hub.path`。
 
-- 项目可在治理文件中申请 `labImage` 和 `labResources`，后者含 `cpus`、`memoryMb`、`pidsLimit`。宿主通过 `DETENT_ALLOWED_LAB_IMAGES` 与资源上限约束申请。
-- `model-proxy.ts` 保管真实模型密钥。`artifact-proxy.ts` 为获准依赖源提供磁盘缓存与空闲超时。按会话读取标记和最高密级实施出站锁定，禁止把敏感内容送到依赖源。可通过 `DETENT_ARTIFACT_PROXY_SOCKET` 指定制品代理。
-- `DETENT_ARTIFACT_PROXY_ORIGINS` 接受精确来源、`https://*.pkg.example` 这类限定协议和端口的子域，或 `*`。仅显式登记的精确内部来源可解析到私网。重定向每跳重查，认证头只认精确来源。Seatbelt 将制品代理转接到专属回环端口。锁定后断开外部传输与隧道，只允许缓存命中或内部来源。
-- Lab 只得到会话级 `DETENT_GATEWAY_URL` 和 `DETENT_GATEWAY_TOKEN`。中继通往 `executor/gateway/` 的 Unix 套接字服务。Lab 内的客户端和 Keyring 的宿主 `cli` 载体分属两个权限边界。
+- 优先使用 `labsDir` 或 `DETENT_LABS_DIR`。显式路径指向根目录、`/tmp` 或系统临时目录及其子目录时拒绝启动。默认在持久目录旁创建 `labs`，其中 `memory/.repo-mirrors` 与 `memory` 共用同一位置。缺少安全的持久路径时，依次尝试当前目录和用户主目录下的 `.cache/detent-labs`。
+- 启动前解析真实路径。配置、历史、hub、仓库快照、插件、上下文和 `bin/detent` 与任一可写根重叠时拒绝启动。Shell 环境清除 `DSH_HOME`、`DETENT_HISTORY_DIR` 和 `DETENT_ROOM_STORAGE`。
+- 预检配置启用 `isolation` 时，macOS 实际执行 Seatbelt 探针，Linux 先测试 Bubblewrap，再尝试 Landlock。探测有超时限制，无法执行沙箱时预检失败。
+- `labImage` 和 `labResources` 保留为治理元数据。`DETENT_ALLOWED_LAB_IMAGES` 校验镜像声明。本地驱动不启动项目镜像，资源限额与多租户读隔离由部署环境提供。
+- 启动器按白名单清理环境。文件读取、外网与回环开放，可沿用不带认证信息的网络代理。生产凭据、模型密钥和宿主控制接口须置于工作节点可及范围外。
+- `model-proxy.ts` 保管上游密钥。Shell 清除模型会话变量。模型代理保留上游 429、503、504 状态，只有 429 和 503 可携带一至四位数字的 `Retry-After`，错误正文不出代理。
+- `detent` 通过会话级 `DETENT_GATEWAY_URL` 和 `DETENT_GATEWAY_TOKEN` 访问网关。中继将本地回环请求转发到 `executor/gateway/` 的 Unix 套接字，会话关闭时销毁连接。
 
 ## 从请求到批准卡
 

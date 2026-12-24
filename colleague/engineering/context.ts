@@ -14,10 +14,11 @@ export function publicServiceSummary(service: ServiceSummary) {
 }
 
 export function formatScopeContext(raw: string) {
-  const { channel, permissionDomain, projectId, speakerId, audience, hub, services = [], repoSnapshots,
+  const { channel, permissionDomain, projectId, speakerId, audience, lab, hub, services = [], repoSnapshots,
     repoSnapshotFailures, time, expiresAt, commitments } = JSON.parse(raw);
   return JSON.stringify({
     channel, permissionDomain, projectId, speakerId, audience,
+    ...(lab !== undefined && { lab }),
     hub: hub && { revision: hub.revision, isBootstrap: hub.isBootstrap, path: hub.path,
       ...(hub.projects !== undefined && { projects: hub.projects }) },
     services: services.map(publicServiceSummary),

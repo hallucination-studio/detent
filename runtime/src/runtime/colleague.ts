@@ -1,6 +1,6 @@
-import { mkdtempSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync } from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { ExecutionError } from '../execution/types.js';
 
 /** Zone 1 credentials that must NEVER exist in Zone 2 (detent-runtime). */
@@ -55,7 +55,7 @@ export function assertZeroExternalSecrets(env: NodeJS.ProcessEnv = process.env):
   }
 }
 
-const ALLOWED_RUNTIME_ENV = [
+export const labEnvironment = [
   'HOME',
   'TMPDIR',
   'LANG',
@@ -75,9 +75,82 @@ const ALLOWED_RUNTIME_ENV = [
   'DETENT_HISTORY_DIR',
   'DETENT_SHARED_EXPERIENCE_DIR',
   'DETENT_EXPERIENCE_ALLOWED_SCOPES',
-  'DETENT_ARTIFACT_PROXY_SOCKET',
   'DETENT_ROOM_STORAGE',
 ] as const;
+
+// Stock DSH implicitly grants writes to both temporary directories.
+export function systemTempRoots(): string[] {
+  return [...new Set(['/tmp', tmpdir()].map(path => existsSync(path) ? realpathSync.native(path) : resolve(path)))];
+}
+
+function contains(parent: string, path: string) {
+  return parent === sep || path === parent || path.startsWith(parent + sep);
+}
+
+function overlaps(a: string, b: string) {
+  return contains(a, b) || contains(b, a);
+}
+
+export function assertProtectedPath(path: string, writableRoots: readonly string[] = systemTempRoots()): string {
+  if (!isAbsolute(path) || path.split(sep).includes('..')) throw Error('UNSAFE_MOUNT');
+  const lexical = resolve(path);
+  if (lstatSync(lexical).isSymbolicLink()) throw Error('UNSAFE_MOUNT');
+  const real = realpathSync.native(lexical);
+  if (real === sep || writableRoots.some(root => overlaps(root, real) || overlaps(root, lexical)))
+    throw Error('UNSAFE_MOUNT');
+  let current: string = sep;
+  for (const part of lexical.split(sep).filter(Boolean)) {
+    current = join(current, part);
+    const resolved = realpathSync.native(current);
+    if (writableRoots.some(root => contains(root, current) || contains(root, resolved)))
+      throw Error('UNSAFE_MOUNT');
+  }
+  return real;
+}
+
+export function resolveSafeLabsBase({ explicitDir, persistentDir }: {
+  explicitDir?: string;
+  persistentDir?: string;
+} = {}): string {
+  const temps = systemTempRoots();
+  const isTempOrRoot = (path: string) => path === sep || temps.some(temp => contains(temp, path));
+  function prepare(path: string) {
+    mkdirSync(path, { recursive: true, mode: 0o700 });
+    return realpathSync.native(path);
+  }
+  if (explicitDir !== undefined) {
+    if (!explicitDir) throw Error('UNSAFE_MOUNT');
+    const real = prepare(explicitDir);
+    if (isTempOrRoot(real)) throw Error('UNSAFE_MOUNT');
+    return real;
+  }
+  if (persistentDir) {
+    const parent = basename(persistentDir) === '.repo-mirrors' ? dirname(dirname(persistentDir)) : dirname(persistentDir);
+    if (!isTempOrRoot(parent)) {
+      const real = prepare(join(parent, 'labs'));
+      if (!isTempOrRoot(real)) return real;
+    }
+  }
+  for (const base of [process.cwd(), homedir()]) {
+    try {
+      const real = prepare(join(base, '.cache', 'detent-labs'));
+      if (!isTempOrRoot(real)) return real;
+    } catch { continue; }
+  }
+  throw Error('UNSAFE_MOUNT');
+}
+
+// Both the embedded and standalone runtimes must grant exactly the same set of writable roots.
+export function workspaceWritePatch(workspace: string, home: string, tmp: string) {
+  const roots = [home, tmp].map(path => realpathSync.native(path));
+  if (roots.includes('/')) throw Error('UNSAFE_MOUNT');
+  return [
+    '- id: sandbox-policy', '  config:', '    mode: workspace-write',
+    '    workspaceRoot: ' + JSON.stringify(workspace),
+    '    additionalWritableRoots: ' + JSON.stringify(roots),
+    '- id: approval', '  config:', '    policy: never',
+  ];
+}
 
 /** Valid DSH non-escape lab tools allowed through `approval/request` inside the isolated sandbox. */
 const LAB_ALLOWED_APPROVAL_TOOLS = new Set<string>([
@@ -104,7 +177,10 @@ export function createSafeApprovalRequestHandler(
 ): (method: string, args: Record<string, unknown>) => Promise<{ outcome: 'allowed-once' | 'rejected' }> {
   return async (method, args) => {
     const toolName = typeof args?.toolName === 'string' ? args.toolName : '';
-    if (method !== 'approval/request' || !toolName || !isAllowedLabApprovalTool(toolName)) {
+    const input = args?.arguments;
+    if (method !== 'approval/request' || !toolName || !isAllowedLabApprovalTool(toolName) ||
+        args.sandboxPermissions !== undefined || args.sandbox_permissions !== undefined ||
+        (typeof input === 'object' && input !== null && ('sandbox_permissions' in input || 'sandboxPermissions' in input))) {
       return { outcome: 'rejected' };
     }
     try {
@@ -115,14 +191,32 @@ export function createSafeApprovalRequestHandler(
   };
 }
 
+// Also embedded in the execve launcher. Keep this function self-contained.
+export function safeNetworkProxies(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const proxies: NodeJS.ProcessEnv = {};
+  for (const name of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY']) {
+    for (const key of [name, name.toLowerCase()]) {
+      const value = env[key]?.trim();
+      if (!value || /[@\u0000-\u001f\u007f]/.test(value)) continue;
+      if (name !== 'NO_PROXY') {
+        const url = URL.parse(value);
+        if (!url?.hostname || url.username || url.password || url.search || url.hash) continue;
+      }
+      proxies[key] = value;
+    }
+  }
+  return proxies;
+}
+
 /** Build a strictly allowlisted env object for Zone 2 harness execution after verifying zero secret leaks. */
 export function buildZone2RuntimeEnv(env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   assertZeroExternalSecrets(env);
   const out: NodeJS.ProcessEnv = {
     PATH: '/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin',
     DSH_TELEMETRY_DISABLED: '1',
+    ...safeNetworkProxies(env),
   };
-  for (const key of ALLOWED_RUNTIME_ENV) {
+  for (const key of labEnvironment) {
     const val = env[key];
     if (typeof val === 'string' && val.length > 0) out[key] = val;
   }

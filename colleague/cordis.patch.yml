@@ -57,7 +57,7 @@
   disabled: true
 - id: config-editor
   disabled: true
-# Outer confinement is enforced by Seatbelt or a Linux rootless container.
+# The Lab supplies the stock workspace-write policy and rejects escalation.
 - id: permission
   disabled: true
 - id: settings

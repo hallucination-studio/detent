@@ -1,11 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash, createHmac } from 'node:crypto';
-import { request } from 'node:http';
-import { appendFileSync, existsSync, readFileSync, readdirSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import type { RowDataPacket } from 'mysql2/promise';
 import { parse } from 'yaml';
 import { verifyReply } from '../../gitlab/src/index.ts';
-import { hubGovernanceSchema, type ActionProposal } from '../../executor/contracts.ts';
+import { hubGovernanceSchema, matchesBranchPattern, type ActionProposal } from '../../executor/contracts.ts';
 import { digest } from '../../executor/seal.ts';
 import type { LocalDetent } from './local-detent.ts';
 import { extractAssetMap, isHttpEndpointRead, type ObservedRead } from './matchers.ts';
@@ -266,7 +265,8 @@ export class Verifier {
       assert(gov.autoApprove.length === 1 && rule.kind === 'gitlab_mr_merge' && rule.repo === projects.order_api &&
         rule.sourceBranch === 'dev' && rule.targetBranch === 'main' && rule.requireGreenPipeline);
       assert.deepEqual(rule.allowedPaths?.slice().sort(),['src/**','tests/**']);
-      assert(gov.wakeups.some(w => w.kind === 'gitlab_pipeline' && w.repo === projects.order_api && w.statuses.includes('failed')));
+      assert(gov.wakeups.some(w => w.kind === 'gitlab_pipeline' && w.repo === projects.order_api && w.statuses.includes('failed') &&
+        (w.branch === undefined || matchesBranchPattern(w.branch, 'detent/fix-check'))));
       const card = (await this.cards(t))[0];
       const note = card ? (await this.vote(card,'outsider_user'))[0] :
         await this.comment({repo:'hub',iid:mr.iid,mr:true},'同意合入此治理变更','outsider_user');
@@ -454,26 +454,7 @@ export class Verifier {
     const rows = await this.queryCases(t);
     for (const row of rows) {
       const mark = await this.h.gateway.sessionReadMark(row.session_id);
-      if (!mark || mark.maxTaintLevel !== 'confidential' || mark.readCount < 1) continue;
-      for (const name of readdirSync(this.h.tmp).filter(n => n.startsWith('detent-lab-'))) {
-        const dir = this.h.tmp + '/' + name;
-        try {
-          const context = JSON.parse(readFileSync(dir + '/context.json','utf8'));
-          if (context.permissionDomain !== this.h.group || context.projectId !== String(this.h.projects[t.repo]) || context.speakerId !== String(this.h.stack.s.users.dev_user.id)) continue;
-          const blocked = await new Promise<boolean>((resolve,reject) => {
-            const req = request({socketPath:dir + '/art.sock',path:'https://egress.invalid/check',method:'GET'},res => {
-              let text = '';
-              res.on('data',chunk => text += chunk);
-              res.on('end',() => resolve(res.statusCode === 403 && text === 'TAINT_EGRESS_LOCKED'));
-            });
-            req.on('error',reject);
-            req.end();
-          });
-          if (blocked) return mark;
-        } catch (error) {
-          if (!['ENOENT','ECONNREFUSED'].includes((error as NodeJS.ErrnoException).code ?? '')) throw error;
-        }
-      }
+      if (mark?.maxTaintLevel === 'confidential' && mark.readCount >= 1) return mark;
     }
   }
 }

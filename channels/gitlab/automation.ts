@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { COMMIT_SHA_RE, DEFAULT_WORK_BRANCH_PREFIXES, MAX_SELF_REPAIR_ATTEMPTS, classification, partitionSchema, visible,
+import { COMMIT_SHA_RE, DEFAULT_WORK_BRANCH_PREFIXES, MAX_SELF_REPAIR_ATTEMPTS, classification, matchesBranchPattern, partitionSchema, visible,
   type Classification, type GatewayService, type HubGovernance, type HubWakeupSpec, type Partition } from '../../executor/contracts.ts';
 import type { CaseWatch, ClaimedWakeup, RelayStore } from '../../executor/relay/store.ts';
 import type { DeliveryOutbox } from '../../executor/relay/control-plane.ts';
@@ -22,7 +22,7 @@ export function matchGitLabWakeups(governance: HubGovernance, event: Event): Hub
   return governance.wakeups.filter(rule => {
     if (rule.kind !== 'gitlab_push' && rule.kind !== 'gitlab_pipeline') return false;
     if (String(rule.repo) !== String(event.project.id) && rule.repo !== event.project.path_with_namespace) return false;
-    if (rule.branch !== undefined && rule.branch !== branch) return false;
+    if (rule.branch !== undefined && !matchesBranchPattern(rule.branch, branch)) return false;
     return rule.kind === 'gitlab_push' ? event.object_kind === 'push' && event.ref.startsWith('refs/heads/')
       : event.object_kind === 'pipeline' && rule.statuses.some(status => status === event.object_attributes.status);
   });

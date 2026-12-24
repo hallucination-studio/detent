@@ -1,9 +1,9 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { rm } from 'node:fs/promises';
 import { DeepSeekHarness, type RunResult } from '@deepseek-ai/dsh-sdk-client';
 import { publicServiceSummary } from '../../colleague/engineering/context.ts';
 import { installProfile } from '../../colleague/profile.ts';
@@ -11,13 +11,15 @@ import {
   RuntimeBridge,
   SessionStore,
   assertAllowedLabImage,
+  assertProtectedPath,
   assertSupportedDriver,
   buildZone2RuntimeEnv,
   computeSessionKey,
   computeThreadSessionKey,
   createSafeApprovalRequestHandler,
+  resolveSafeLabsBase,
   selectIsolationDriver,
-  validateArtifactProxySocket,
+  workspaceWritePatch,
   type ActiveSessionLease,
   type IsolationDriver,
   type IsolationLaunch,
@@ -26,16 +28,14 @@ import {
 } from '../../runtime/src/index.ts';
 import { EMPTY_REPO_REVISION, maxClassification, visible, type Classification, type HubGovernance,
   type HubSnapshot, type ServiceSummary } from '../contracts.ts';
-import { materializeReadOnlySnapshot, syncRepoMirror } from '../connectors/git.ts';
-import { discoverHubSkills, loadHubSnapshot, materializeHubSnapshot } from '../hub/index.ts';
+import { materializeReadOnlySnapshotAsync, syncRepoMirrorAsync } from '../connectors/git.ts';
+import { discoverHubSkills, loadHubSnapshotAsync, materializeHubSnapshotAsync } from '../hub/index.ts';
 import { isPermittedServiceOrigin, redactOutbound } from '../connectors/types.ts';
 import { createModelProxy } from './model-proxy.ts';
-import { startArtifactProxy } from './artifact-proxy.ts';
 import { digest } from '../seal.ts';
 import { copyThreadSessions, memoryPartition, threadHistoryPartition, type Principal } from './memory.ts';
 import { stageHubSkills, stageSkills } from './skills.ts';
 
-export type ArtifactProxy = Awaited<ReturnType<typeof startArtifactProxy>>;
 const DEFAULT_LAB_TTL_MS = 15 * 60_000;
 const MAX_LAB_TTL_MS = 4 * 3_600_000;
 const DEFAULT_SNAPSHOT_TIMEOUT_MS = 60_000;
@@ -113,15 +113,12 @@ export interface LabConfig {
   gatewaySocket?: string;
   gatewayToken?: string;
   serviceSummaries?: readonly ServiceSummary[];
-  artifactCacheDir?: string;
-  artifactInternalOrigins?: readonly string[];
-  artifactInitiallyLocked?: boolean;
-  artifactAllowedOrigins?: readonly string[];
-  onArtifactProxyCreated?: (proxy: ArtifactProxy) => void;
+  labsDir?: string;
+  repoMirrorDir?: string;
   skillsDir?: string;
   memoryDir?: string;
   sharedThread?: boolean;
-  /** Optional read-only team/hub-scoped experience store directory mounted alongside speaker partition. */
+  /** Optional team experience directory outside the writable roots. */
   sharedExperienceDir?: string;
   /** Optional explicit scope allowlist for `sharedExperienceDir` (defaults to caller domain/project/visible audience). */
   sharedExperienceAllowedScopes?: readonly string[];
@@ -131,7 +128,7 @@ export interface LabConfig {
   maxSnapshots?: number;
   /** Optional multi-repo snapshot clone/fetch timeout in ms (defaults to DETENT_SNAPSHOT_TIMEOUT_MS or 60_000). */
   snapshotTimeoutMs?: number;
-  /** Optional per-project custom toolchain container image for Linux rootless execution. */
+  /** Validated project metadata. The local driver does not launch an image. */
   labImage?: string;
   labResources?: { cpus: number; memoryMb: number; pidsLimit: number };
   /** Optional Lab TTL in ms (defaults to DETENT_LAB_TTL_MS or 15 minutes, max 4 hours). */
@@ -143,10 +140,6 @@ export interface LabConfig {
   /** Optional per-Lab Model Proxy total output token quota (defaults to DETENT_MODEL_MAX_TOTAL_OUTPUT_TOKENS or 524288). */
   maxTotalOutputTokens?: number;
   maxTotalInputTokens?: number;
-  /** Optional host Unix domain socket relayed read-only as a fixed internal package-mirror endpoint. */
-  artifactProxySocket?: string;
-  /** Host-only read credentials for exact origins of the per-Lab proxy. */
-  artifactProxyOriginHeaders?: Readonly<Record<string, Readonly<Record<string, string>>>>;
   /** Optional caller-supplied repository access predicate (replaces hardcoded VCS membership checks). */
   canAccessRepo?: RepoAccessCheck;
   /** Optional caller-supplied resolver turning project IDs/slugs into controlled Git clone URLs + metadata. */
@@ -211,58 +204,74 @@ function deriveSharedExperienceScopes(identity: LabIdentity): string[] {
 
 // Governance names repositories. Only the trusted resolver can supply a transport or credentials.
 export async function syncHubProjectSnapshots(
-  config: Pick<LabConfig, 'memoryDir' | 'maxSnapshots' | 'snapshotTimeoutMs' | 'canAccessRepo' | 'resolveRepoRemote'>,
+  config: Pick<LabConfig, 'memoryDir' | 'repoMirrorDir' | 'maxSnapshots' | 'snapshotTimeoutMs' | 'canAccessRepo' | 'resolveRepoRemote'>,
   identity: LabIdentity,
   root: string,
   projects: HubGovernance['projects'],
   onSnapshotError?: (failure: RepoSnapshotFailure) => void,
 ): Promise<RepoSnapshot[]> {
-  const snapshots: RepoSnapshot[] = [];
-  if (!config.resolveRepoRemote || !config.canAccessRepo) return snapshots;
+  const { resolveRepoRemote, canAccessRepo } = config;
+  if (!resolveRepoRemote || !canAccessRepo) return [];
   const timeoutMs = parsePositiveInt(config.snapshotTimeoutMs ?? process.env.DETENT_SNAPSHOT_TIMEOUT_MS,
     DEFAULT_SNAPSHOT_TIMEOUT_MS, MAX_SNAPSHOT_TIMEOUT_MS, 'INVALID_SNAPSHOT_TIMEOUT');
   const reposDir = join(root, 'repos');
-  const mirrorRoot = config.memoryDir ? join(realpathSync(config.memoryDir), '.repo-mirrors') : join(root, 'mirrors');
-  mkdirSync(mirrorRoot, { recursive: true, mode: 0o700 });
+  const mirrors = config.repoMirrorDir ?? (config.memoryDir ? join(realpathSync(config.memoryDir), '.repo-mirrors') : join(root, 'mirrors'));
+  mkdirSync(mirrors, { recursive: true, mode: 0o700 });
+  const mirrorRoot = assertProtectedPath(mirrors);
   mkdirSync(reposDir, { mode: 0o700 });
   const aliases = new Set<string>();
-  for (const [project, governance] of Object.entries(projects)) {
+  const candidates: Pick<RepoSnapshotSpec, 'project' | 'projectId' | 'alias' | 'role'>[] = [];
+  projectsLoop: for (const [project, governance] of Object.entries(projects)) {
     if (!visible(governance.audience, identity.audience)) continue;
     for (const projectId of new Set(governance.repos)) {
-      if (config.maxSnapshots !== undefined && snapshots.length >= config.maxSnapshots) return snapshots;
+      if (config.maxSnapshots !== undefined && candidates.length >= config.maxSnapshots) break projectsLoop;
       const slug = String(projectId).split('/').at(-1)!.replace(/\.git$/, '');
       const role = /^[a-zA-Z0-9_-][\w.-]{0,95}$/.test(slug) ? slug : 'repo';
       let alias = role;
       for (let i = 1; aliases.has(alias.toLowerCase()); i++) alias = role + '-' + i;
       aliases.add(alias.toLowerCase());
-      const info = { project, projectId, alias, role };
+      candidates.push({ project, projectId, alias, role });
+    }
+  }
+
+  const snapshots: RepoSnapshot[] = [];
+  const failures: RepoSnapshotFailure[] = [];
+  const pending = candidates.entries();
+  const worker = async () => {
+    for (const [index, info] of pending) {
+      const { alias, project } = info;
+      const governance = projects[project];
       const dir = join(reposDir, alias);
       try {
-        const remote = await config.resolveRepoRemote({ ...info, defaultBranch: 'HEAD', level: governance.audience });
+        const remote = await resolveRepoRemote({ ...info, defaultBranch: 'HEAD', level: governance.audience });
         if (!remote || !isAllowedRemoteUrl(remote.remoteUrl)) continue;
         const level = maxClassification(governance.audience, remote.level ?? governance.audience);
         const { remoteUrl, readToken, authHeader, defaultBranch = 'HEAD' } = remote;
-        if (!visible(level, identity.audience) || !await config.canAccessRepo(
+        if (!visible(level, identity.audience) || !await canAccessRepo(
           { ...info, defaultBranch, remoteUrl, level }, identity.speakerId, identity.audience)) continue;
         const key = digest([identity.channel, identity.permissionDomain, identity.speakerId, identity.audience,
           identity.internal, remote.mirrorKey, remoteUrl]);
         const mirror = join(mirrorRoot, key + '.git');
-        const revision = syncRepoMirror(mirror, { remoteUrl, ref: defaultBranch, readToken, authHeader, timeoutMs, includeRefs: true });
+        const revision = await syncRepoMirrorAsync(mirror, { remoteUrl, ref: defaultBranch, readToken, authHeader, timeoutMs, includeRefs: true });
         mkdirSync(dir, { mode: 0o700 });
-        materializeReadOnlySnapshot(mirror, dir, revision, { includeRefs: true });
-        snapshots.push({ ...info, defaultBranch, revision, path: '../repos/' + alias });
+        await materializeReadOnlySnapshotAsync(mirror, dir, revision, { includeRefs: true });
+        snapshots[index] = { ...info, defaultBranch, revision, path: '../repos/' + alias };
       } catch {
-        rmSync(dir, { recursive: true, force: true });
-        onSnapshotError?.({ ...info, error: 'REPO_SNAPSHOT_FAILED' });
+        await rm(dir, { recursive: true, force: true });
+        failures[index] = { ...info, error: 'REPO_SNAPSHOT_FAILED' };
       }
     }
-  }
-  return snapshots;
+  };
+  // Drain all workers before Lab cleanup, even when deleting a partial checkout fails.
+  const workers = await Promise.allSettled(Array.from({ length: Math.min(4, candidates.length) }, worker));
+  for (const result of workers) if (result.status === 'rejected') throw result.reason;
+  if (onSnapshotError) failures.forEach(failure => onSnapshotError(failure));
+  return snapshots.filter(Boolean);
 }
 
 // Share only the runtime modules with the confined process. The profile staging
 // directory already resolves the SDK from the platform's read-only DSH installation.
-function stageRuntime(plugins: string, container: boolean) {
+function stageRuntime(plugins: string) {
   const ext = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
   const root = new URL('../../', import.meta.url);
   const entry = 'runtime/src/runtime/main';
@@ -273,16 +282,12 @@ function stageRuntime(plugins: string, container: boolean) {
     copyFileSync(new URL(file + ext, root), path);
   }
   writeFileSync(join(plugins, 'package.json'), '{"type":"module"}', { mode: 0o400 });
-  const args: string[] = [], readonlyPaths: string[] = [];
-  if (ext === '.ts') {
-    const loader = import.meta.resolve('tsx');
-    args.push('--import', loader);
-    if (container) {
-      const modules = dirname(dirname(dirname(fileURLToPath(loader))));
-      readonlyPaths.push(...['tsx', 'esbuild', '@esbuild'].map(pkg => join(modules, pkg)));
-    }
-  }
-  return { args: [...args, join(plugins, entry + ext), '--lab'], readonlyPaths };
+  const loader = ext === '.ts' ? import.meta.resolve('tsx') : undefined;
+  const args = loader ? ['--import', loader] : [];
+  return {
+    args: [...args, join(plugins, entry + ext), '--lab'],
+    readonlyPaths: loader ? [realpathSync.native(fileURLToPath(loader))] : [],
+  };
 }
 
 function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: NodeJS.ProcessEnv,
@@ -410,8 +415,6 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       throw Error('OVERLAPPING_SHARED_EXPERIENCE');
     }
   }
-  const artifactProxyRaw = config.artifactProxySocket ?? (process.env.DETENT_ARTIFACT_PROXY_SOCKET?.trim() || undefined);
-  let artifactProxySocket = artifactProxyRaw ? validateArtifactProxySocket(artifactProxyRaw) : undefined;
   const ttlMs = parsePositiveInt(
     config.labTtlMs ?? process.env.DETENT_LAB_TTL_MS,
     DEFAULT_LAB_TTL_MS,
@@ -438,7 +441,14 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
   );
   if (!testDriver) assertSupportedDriver();
   const driver = testDriver ?? selectIsolationDriver();
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'detent-lab-')));
+  if (config.repoMirrorDir) mkdirSync(config.repoMirrorDir, { recursive: true, mode: 0o700 });
+  const mirrorStore = config.repoMirrorDir ? assertProtectedPath(config.repoMirrorDir) : undefined;
+  const persistent = memory?.root ?? mirrorStore;
+  const base = resolveSafeLabsBase({
+    explicitDir: config.labsDir ?? process.env.DETENT_LABS_DIR?.trim(),
+    persistentDir: persistent,
+  });
+  const root = realpathSync(mkdtempSync(join(base, 'detent-lab-')));
   const expiresAt = Date.now() + ttlMs;
   let closed = false;
   const active = () => !closed && Date.now() < expiresAt;
@@ -446,9 +456,8 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
   // The stock profile uses its Messages adapter for both Anthropic-format upstreams.
   const provider = config.provider === 'openai-compatible' ? config.provider : 'deepseek-official';
   const model = config.model ?? 'deepseek-flash';
-  const cleanup: (() => void | Promise<void>)[] = [() => rmSync(root, { recursive: true, force: true })];
+  const cleanup: (() => void | Promise<void>)[] = [() => rm(root, { recursive: true, force: true })];
   let harness: { close(): Promise<void> } | undefined;
-  let launch: IsolationLaunch | undefined;
   const writerOwner = config.writerOwner ?? config.activeLease?.writerOwner ?? 'detent-lab-' + randomUUID();
   const bridge = config.runtimeBridge ?? new RuntimeBridge(writerOwner, 60_000);
   const sessionStore = config.sessionStore ?? new SessionStore(config.sessionLeaseStore);
@@ -471,36 +480,20 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     }
   }
   try {
-    const origins = config.artifactAllowedOrigins ??
-      process.env.DETENT_ARTIFACT_PROXY_ORIGINS?.split(',').map(origin => origin.trim()).filter(Boolean);
-    if (!artifactProxySocket && origins?.length) {
-      const artifact = await startArtifactProxy({
-        socketPath: join(root, 'art.sock'),
-        allowedOrigins: origins,
-        cacheDir: config.artifactCacheDir,
-        internalOrigins: config.artifactInternalOrigins,
-        initiallyLocked: config.artifactInitiallyLocked,
-        originHeaders: config.artifactProxyOriginHeaders,
-      });
-      cleanup.push(artifact.close);
-      config.onArtifactProxyCreated?.(artifact);
-      artifactProxySocket = validateArtifactProxySocket(artifact.socketPath);
-    }
-    const [workspace, sessionHome, tmpDir, plugins] = ['workspace', 'home', 'tmp', 'plugins'].map(name => {
+    const [workspace, sessionHome, dshHome, tmpDir, plugins] = ['workspace', 'home', 'dsh', 'tmp', 'plugins'].map(name => {
       const path = join(root, name);
       mkdirSync(path, { mode: 0o700 });
       return path;
     });
-    const credentials = [config.apiKey, config.gatewayToken, process.env.DETENT_WORKER_SECRET,
-      ...Object.values(config.artifactProxyOriginHeaders ?? {}).flatMap(headers => Object.values(headers))]
+    const credentials = [config.apiKey, config.gatewayToken, process.env.DETENT_WORKER_SECRET]
       .filter((secret): secret is string => !!secret);
     const { hubRepo } = config;
-    const hub = config.hubSnapshot ?? loadHubSnapshot(hubRepo?.path ?? '', hubRepo?.revision ?? EMPTY_REPO_REVISION,
+    const hub = config.hubSnapshot ?? await loadHubSnapshotAsync(hubRepo?.path ?? '', hubRepo?.revision ?? EMPTY_REPO_REVISION,
       hubRepo?.bootstrapOwners ?? [], credentials);
     const revision = hub.revision;
     const hubDir = join(root, 'hub');
     if (revision !== EMPTY_REPO_REVISION && !hub.repoPath) throw Error('MISSING_HUB_REPOSITORY');
-    materializeHubSnapshot(hub.repoPath ?? '', revision, hubDir);
+    await materializeHubSnapshotAsync(hub.repoPath ?? '', revision, hubDir);
     const bin = join(root, 'bin');
     mkdirSync(bin, { mode: 0o700 });
     const detentCliPath = join(bin, 'detent');
@@ -525,15 +518,21 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const services = (config.serviceSummaries ?? []).filter(service => visible(service.level, identity.audience))
       .map(publicServiceSummary);
 
-    const container = !testDriver && driver.platform === 'linux';
-    const profile = installProfile(sessionHome, plugins, container);
-    const runtime = runtimeMode === 'zone2' ? stageRuntime(plugins, container) : undefined;
-    // PTC cannot nest Seatbelt. Only the outer-driver launch receives this overlay.
+    // Restore cross-pod stock DSH native history before launch/resumeSession and re-validate directory safety.
+    if (memory && config.historySync) {
+      await config.historySync.load(sessionKey, memory.history);
+      partition(config.memoryDir!);
+    }
+    const history = shared && memory ? join(root, 'history') : memory?.history;
+    if (shared && memory && history) {
+      mkdirSync(history, { mode: 0o700 });
+      copyThreadSessions(memory.history, history);
+    }
+    const profile = installProfile(dshHome, plugins);
+    const runtime = runtimeMode === 'zone2' ? stageRuntime(plugins) : undefined;
     const policy = join(root, 'isolation.patch.yml');
     writeFileSync(policy, [
-      '- id: sandbox-policy', '  config:', '    mode: danger-full-access',
-      runtime ? '    workspaceRoot: ' + JSON.stringify(workspace) : '    workspaceRoot: !!js process.cwd()',
-      '- id: approval', '  config:', '    policy: ask',
+      ...workspaceWritePatch(workspace, sessionHome, tmpDir),
       ...(shared ? ['- id: session-persistence-jsonl', '  config:', '    compression: none',
         '    root: !!js "process.env.DETENT_HISTORY_DIR ? process.env.DETENT_HISTORY_DIR + \'/sessions\' : dshHomePath(\'sessions\')"'] : []),
     ].join('\n'), { mode: 0o400 });
@@ -564,7 +563,8 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
         projectId: identity.projectId !== undefined ? String(identity.projectId) : 'hub',
         speakerId: identity.speakerId,
         audience: identity.audience,
-        hub: { revision, isBootstrap: hub.isBootstrap, path: driver.platform === 'linux' ? '/hub' : hubDir,
+        lab: { workspace, tmpDir },
+        hub: { revision, isBootstrap: hub.isBootstrap, path: hubDir,
           ...(visibleProjects && Object.keys(visibleProjects).length > 0 && { projects: visibleProjects }) },
         services,
         ...(repoSnapshots.length > 0 && { repoSnapshots }),
@@ -574,33 +574,18 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
         commitments,
       }, (_, value) => typeof value === 'string' ? scrubSecrets(value, credentials) : value);
       writeFileSync(context, serialized, { mode: 0o400 });
-      return serialized;
     }
     updateContext([]);
-    // Restore cross-pod stock DSH native history before launch/resumeSession and re-validate directory safety.
-    if (memory && config.historySync) {
-      await config.historySync.load(sessionKey, memory.history);
-      partition(config.memoryDir!);
-    }
-    const history = shared && memory ? join(root, 'history') : memory?.history;
-    if (shared && memory && history) {
-      mkdirSync(history, { mode: 0o700 });
-      copyThreadSessions(memory.history, history);
-    }
-    launch = await driver.prepareLaunch({
+    const launch = await driver.prepareLaunch({
       ...(runtime ? { zone2: true } : {}),
       workspace, sessionHome, tmpDir, instructions: context,
       hubDir, gatewaySocket: config.gatewaySocket, detentCliPath,
-      memory: memory && history ? { root: memory.root, history, origin: memory.origin } : undefined,
-      // DSH rewrites cordis.yml at boot. Protect the profile inputs individually.
-      patches: [],
-      readonlyPaths: [...snapshots, ...runtime?.readonlyPaths ?? [], plugins, policy, roomSkills,
+      memory: memory && history ? { history, origin: memory.origin } : undefined,
+      patches: [policy],
+      readonlyPaths: [...snapshots, ...(mirrorStore ? [mirrorStore] : []), ...runtime?.readonlyPaths ?? [],
+        dshHome, plugins, realpathSync.native(join(plugins, 'node_modules')), roomSkills,
         join(profile, 'package.json'), join(profile, 'cordis.patch.yml')],
       skillsDir: config.skillsDir,
-      labImage,
-      labResources: config.labResources ?? matchedProject?.labResources,
-      ...(artifactProxySocket ? { artifactProxySocket } : {}),
-      allowedEndpoints: [{ host: '127.0.0.1', port: proxy.port }],
     });
     cleanup.push(launch.cleanup);
     const sharedExperienceAllowedScopes = sharedExperienceDir
@@ -633,11 +618,11 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     let runTurn: (input: string, sid: string, delivery: string, mid: string) => Promise<RunResult>;
     if (runtime) {
       const client = harness = zone2Client(launch, [...runtime.args, workspace, logicalCwd,
-        String(maxOutputTokensPerRequest), ...patches], tmpDir, { ...env, DSH_HOME: sessionHome }, eligible, expiresAt);
+        String(maxOutputTokensPerRequest), ...patches], tmpDir, { ...env, DSH_HOME: dshHome }, eligible, expiresAt);
       await client.start(logicalCwd, sessionId, !!memory, !!config.sessionId);
       runTurn = (input, sid, delivery, mid) => client.run(input, sid, sessionKey, delivery, mid);
     } else {
-      const dsh = harness = new DeepSeekHarness({ profile: 'colleague', dshHome: sessionHome, dshBin: launch.dshBin,
+      const dsh = harness = new DeepSeekHarness({ profile: 'colleague', dshHome, dshBin: launch.dshBin,
         processCwd: workspace, cwd: logicalCwd, patches, env, provider,
         model, maxTokens: maxOutputTokensPerRequest, initializeTimeoutMs: 20000, disposeEofGraceMs: 15000, approvalRequests: true,
         onUserQuestion: async () => ({ cancelled: true }) });
@@ -678,10 +663,8 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
         checkAbort();
         if (!await eligible()) throw Error('ACCESS_DENIED');
         checkAbort();
-        let nextContext = '';
         chmodSync(context, 0o600);
-        try { nextContext = updateContext(commitments); } finally { chmodSync(context, 0o400); }
-        await launch?.syncContext?.(nextContext);
+        try { updateContext(commitments); } finally { chmodSync(context, 0o400); }
         const safe = scrubSecrets(input, credentials);
         const turnDeliveryId = deliveryId ?? randomUUID();
         const turnLease = activeLease ?? config.activeLease;
@@ -739,14 +722,6 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
           flushSession: async (sid) => {
             checkAbort();
             if (!await eligible()) throw Error('ACCESS_DENIED');
-            checkAbort();
-            if (launch?.syncHistory) {
-              await launch.syncHistory(async () => {
-                if (!await eligible() || !await sessionStore.verifyLease(sessionKey, writerOwner, currentEpoch))
-                  throw Error('STALE_SESSION_LEASE');
-                checkAbort();
-              });
-            }
             checkAbort();
             if (memory && history && (shared || config.historySync)) {
               const leaseOk = await sessionStore.verifyLease(sessionKey, writerOwner, currentEpoch);

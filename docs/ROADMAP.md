@@ -43,7 +43,7 @@ Plan B 用原生 GitLab Release（Tag、Release、Generic Package Registry、Rel
 
 ## 分开保留验收记录
 
-`npm run check` 覆盖工程检查。`npm run test:integration` 在专用 MySQL 8 上核实迁移、并发、清算与止血，记录本轮 `detent_test_*` 库的清理结果。Linux Rootless 和 macOS Seatbelt 分别实测可写工作区、只读挂载、凭据隔离、制品出站锁定和会话回收。启动参数检查只能证明配置。
+`npm run check` 覆盖工程检查。`npm run test:integration` 在专用 MySQL 8 上核实迁移、并发、清算与止血，记录本轮 `detent_test_*` 库的清理结果。在 Linux 和 macOS 上分别实测原版 DSH `workspace-write` 的工作区与临时目录写入、hub 与快照及 CLI 写保护、环境清理、外网与回环连通、会话网关和回收。文件读取与网络开放，另行验证部署环境的租户隔离和凭据边界。启动参数检查只能证明配置。
 
 假模型和内存靶场限于故障注入与安全边界单测。回答措辞、调用次数和模型自评不能作为交付证据。没有目标侧记录的盲测保留为未验收。
 
@@ -72,6 +72,6 @@ npm run e2e:down
 
 - `e2e:up` 复用本轮身份和卷。使用 `E2E_REUSE_CORE=true` 时需提供专用测试 GitLab、允许本地回调、可写同一 `/srv/ci` 卷的在线 Shell Runner 和支持 TLS、performance_schema、建库授权的专用 MySQL 8。节点与 Pod 必须能访问 GitLab 的外部地址。禁止使用共享生产实例。
 - 每轮创建新项目组、独立数据库和受保护的零文件 `hub`。第一轮从 v1.0.0 开始，核对冒名审批、流水线自愈、受托晋级、v1.1.0 跨仓发布和技能 MR。v1.1.1 保持健康检查成功，暂停采集并让大单导出返回 500，核对执行端实读与 Issue 状态。随后核实独立止血、并发重复批准、Ansible 单次生效、停采巡检和超时从 10 改为 30 后的现场值。
-- 第二轮只用 Go、原生发布流水线、MySQL、SSH 与服务探针。核对 SQL 只读权限与制品出站锁定，验证 `release_ci` 的 HMAC 回调、脱敏唤醒和制品摘要。初始化 v1.9.0 后审计日志必须恰好记录 v2.0.0、v1.9.0、v2.0.0 三次切换。
+- 第二轮只用 Go、原生发布流水线、MySQL、SSH 与服务探针。核对 SQL 只读权限和网关记录的会话读取次数与最高密级，验证 `release_ci` 的 HMAC 回调、脱敏唤醒和制品摘要。初始化 v1.9.0 后审计日志必须恰好记录 v2.0.0、v1.9.0、v2.0.0 三次切换。
 - 默认全量运行在首轮前写入 `.cache/e2e-state/freeze.sha256`，每轮前后核对。单跑第二轮时优先使用已有清单。保留 `report.json`、冻结清单和 `logs/` 中必要的脱敏记录。单跑结果不能替代两轮连续验收。工程介入统计需与独立验收方记录核对。
 - 用例结束关闭本机进程，删除用例数据库、账号和项目组。GitLab 可能延时清理项目组。`e2e:down` 关闭隧道、删除本轮 Compose 卷和本地状态。状态目录含私钥和令牌，禁止整体上传。

@@ -203,6 +203,11 @@ export class LocalDetent {
           E2E_REMOTE_WEBHOOK_PORT:new URL(stack.c.callback).port})) {
           await stack.api(project + '/variables','root_owner','POST',{key,value,protected:true,masked_and_hidden:key === 'RELEASE_HOOK',raw:true});
         }
+      } else if (name === 'order_api') {
+        await stack.api('/projects/' + this.projects[name] + '/variables','root_owner','POST',{
+          key:'ORDER_CI_RELEASE_SPEC',
+          value:JSON.stringify({ path:'src/release.json',content:{ schemaVersion:1,exportVersion:'1.1.0' } }),
+          protected:false,masked:false,raw:true });
       }
       const auth = Buffer.from('oauth2:' + stack.s.users.root_owner.token).toString('base64');
       const git = (...args:string[]) => execFileSync('git',args,{ cwd,stdio:'pipe',encoding:'utf8',env:{ ...minimal,
@@ -351,13 +356,11 @@ export class LocalDetent {
     this.launch('channel','channels/gitlab/main.ts',{ ...shared, DETENT_GIT_REPO:this.dir + '/mirror-channel', TMPDIR:this.tmp, PORT:String(c.ports.LOCAL_WEBHOOK),
       DETENT_EXECUTOR_URL:local(c.ports.EXECUTOR),BOT_DATA_ROOT:this.dir + '/bot',BOT_TURN_KEY:secret(),GITLAB_BOT_USERNAME:s.users.bot.username,
       GITLAB_WEBHOOK_SECRET:this.webhook,GITLAB_COLLAB_TOKEN:s.users.bot.token,DETENT_SCHEDULER_TICK_MS:'5000',
-      DETENT_ARTIFACT_PROXY_ORIGINS:'https://pypi.org,https://files.pythonhosted.org,https://proxy.golang.org',
       DETENT_WEBHOOK_SOURCES:JSON.stringify(quota ? [{source:'release_ci',auth:{kind:'hmac-sha256',secretEnv:'RELEASE_HOOK'},
         eventIdPath:'/eventId',targetIdPath:'/releaseTag',shaPath:'/commitSha',statusPath:'/status',summaryPath:'/summary',
         terminalStatuses:['published']}] : []),RELEASE_HOOK:this.releaseHook,DEEPSEEK_API_KEY:env.DEEPSEEK_API_KEY,
       DEEPSEEK_BASE_URL:env.DEEPSEEK_BASE_URL,DETENT_MODEL_PROVIDER:env.DETENT_MODEL_PROVIDER,DETENT_MODEL_NAME:env.DETENT_MODEL_NAME,
-      DETENT_DSH_HOST_DIR:env.DETENT_DSH_HOST_DIR, DETENT_LINUX_DOCKER_BIN:env.DETENT_LINUX_DOCKER_BIN,
-      DOCKER_HOST:env.DOCKER_HOST, XDG_RUNTIME_DIR:env.XDG_RUNTIME_DIR, DETENT_ISOLATION_DRIVER:env.DETENT_ISOLATION_DRIVER,DETENT_LINUX_DSH_IMAGE:env.DETENT_LINUX_DSH_IMAGE });
+      DETENT_ISOLATION_DRIVER:env.DETENT_ISOLATION_DRIVER });
     await health(c.ports.LOCAL_WEBHOOK);
     await this.baseline();
   }

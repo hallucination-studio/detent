@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
+import { parseArgs, type ParseArgsOptionsConfig } from 'node:util';
 import { isValidRepoPath } from '../connectors/git.ts';
 import { redactSecretsOnly } from '../connectors/types.ts';
 import type { GatewayActionRequest } from '../contracts.ts';
@@ -45,11 +46,36 @@ function isForbiddenEnvKey(key: string, allowPathAndHome: boolean): boolean {
 
 type CliRequest = Extract<GatewayActionRequest, { carrier: 'cli' }>;
 
+function resolveCliSubcommand(s: Pick<Service<'cli'>, 'globalBooleanFlags' | 'globalValueFlags'>,
+  args: readonly string[]) {
+  const options: ParseArgsOptionsConfig = Object.create(null);
+  for (const [type, flags] of [['boolean', s.globalBooleanFlags], ['string', s.globalValueFlags]] as const) {
+    for (const flag of flags) {
+      if (flag.startsWith('--')) options[flag.slice(2)] = { type };
+      else if (flag.length === 2) options[flag] = { type, short: flag[1] };
+    }
+  }
+  // The subcommand owns its remaining options. Validate exact spellings only up to that boundary.
+  const { tokens } = parseArgs({ args: [...args], options, strict: false, allowPositionals: true, tokens: true });
+  const globals: string[] = [];
+  for (const token of tokens) {
+    if (token.kind === 'option-terminator') return;
+    if (token.kind === 'positional') return { command: token.value, policyArgs: [...globals, ...args.slice(token.index)] };
+    const option = options[token.name];
+    if (!option || token.rawName !== (option.short ? '-' + option.short : '--' + token.name)) return;
+    if (option.type === 'string' && (!token.value || !token.inlineValue && token.value.startsWith('-')))
+      throw Error('INVALID_CLI_REQUEST');
+    if (option.type === 'boolean' && token.value !== undefined) throw Error('INVALID_CLI_REQUEST');
+    // Keep option values visible to safety checks without interpreting -nprod as a bundle of flags.
+    globals.push(token.value === undefined ? token.rawName : token.rawName + '=' + token.value);
+  }
+}
+
 export function validateCliRequest(s: Service<'cli'>, req: CliRequest) {
   if (!isAbsolute(s.binary) || s.binary.includes('\0') || req.args.some(a => a.includes('\0')) ||
       req.stdin?.includes('\0') || req.cwd !== undefined && req.cwd !== s.cwd) throw Error('INVALID_CLI_REQUEST');
-  const command = req.args.find(arg => !arg.startsWith('-'));
-  if (s.allowedSubcommands && (!command || !s.allowedSubcommands.includes(command))) throw Error('SUBCOMMAND_DENIED');
+  const resolved = resolveCliSubcommand(s, req.args);
+  if (s.allowedSubcommands && (!resolved || !s.allowedSubcommands.includes(resolved.command))) throw Error('SUBCOMMAND_DENIED');
   if (s.containerImage && Object.hasOwn(s.envSecrets, 'PATH')) throw Error('ENV_DENIED');
   for (const [k, v] of Object.entries(req.env ?? {})) {
     if (isForbiddenEnvKey(k, false) || /[\0\r\n]/.test(v) || Object.hasOwn(s.envSecrets, k) ||
@@ -74,7 +100,7 @@ export function validateCliRequest(s: Service<'cli'>, req: CliRequest) {
         throw Error('INVALID_BUNDLE');
     }
   }
-  return command;
+  return resolved;
 }
 
 function materialize(workDir: string, bundle: CliRequest['bundle']) {
@@ -128,7 +154,8 @@ const runCli: CliRunner = ({ binary, args, env, cwd, stdin, timeoutMs, maxOutput
     });
   });
 
-export async function executeCli(s: Service<'cli'>, req: CliRequest, beforeSend?: () => Promise<void>) {
+export async function executeCli(s: Service<'cli'>, req: CliRequest, beforeSend?: () => Promise<void>,
+  options: { readOnlyFs?: boolean } = {}) {
   validateCliRequest(s, req);
   const env = { ...(!s.containerImage && { PATH: DEFAULT_PATH }), ...s.staticEnv, ...s.envSecrets, ...req.env };
   if (Object.entries(env).some(([k, v]) => isForbiddenEnvKey(k, true) || v.includes('\0'))) throw Error('ENV_DENIED');
@@ -143,6 +170,7 @@ export async function executeCli(s: Service<'cli'>, req: CliRequest, beforeSend?
     const invocation = s.containerImage ? {
       binary: s.dockerBin ?? '/usr/bin/docker', cwd: undefined,
       args: ['run', '--rm', '-i', '--pull=never', '--cap-drop=ALL', '--security-opt=no-new-privileges:true',
+        ...(s.containerReadOnly || req.readOnly === true || options.readOnlyFs ? ['--read-only'] : []),
         '--network=' + (s.containerNetwork ?? 'bridge'),
         ...(workDir ? ['--mount', 'type=bind,src=' + realpathSync(workDir) + ',dst=/workspace,bind-recursive=disabled,readonly'] : []),
         ...(containerWorkdir ? ['--workdir', containerWorkdir] : []),

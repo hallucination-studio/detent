@@ -13,6 +13,7 @@ import { EMPTY_REPO_REVISION, type Authority } from './contracts.ts';
 import { ArtifactStore } from './artifact-store.ts';
 import { syncRepoMirror } from './connectors/git.ts';
 import { authorityFromVerifier } from './gateway/authority.ts';
+import { matchesRepoIdentity } from './gateway/classifier.ts';
 import { RatchetGateway } from './gateway/engine.ts';
 import { MysqlSealStore } from './relay/control-plane.ts';
 import { HubRevisionManager, loadHubSnapshot } from './hub/index.ts';
@@ -122,10 +123,19 @@ async function main() {
     keyOwnerMap: env.DETENT_HUB_KEY_OWNER_MAP?.trim()
       ? z.record(z.string(), z.string()).parse(JSON.parse(env.DETENT_HUB_KEY_OWNER_MAP)) : undefined,
   }) : undefined;
-  const hubRepoIds = gitlab ? [gitlab.projectId] : undefined;
+  const hubRepoIds: (string | number)[] = [];
+  if (hubRemoteUrl && URL.canParse(hubRemoteUrl)) {
+    const slug = new URL(hubRemoteUrl).pathname.replace(/^\/+|\/+$/g, '').replace(/\.git$/i, '');
+    if (slug) hubRepoIds.push(slug);
+  }
+  if (gitlab) {
+    hubRepoIds.push(gitlab.projectId);
+    const hubProj = await gitlab.client.getProject(gitlab.projectId).catch(() => undefined);
+    if (hubProj?.path_with_namespace) hubRepoIds.push(hubProj.path_with_namespace);
+  }
   const allowedProjectIds = (projectId: number) => projectId === gitlab?.projectId ||
     Object.values(hubManager.active?.hub.governance.projects ?? {}).some(p =>
-      p.repos.some(repo => String(repo) === String(projectId)));
+      p.repos.some(repo => matchesRepoIdentity(repo, projectId)));
   const authority = resolveAuthority(env, gitlab, allowedProjectIds);
   const killSwitchAllowed: Record<string, readonly ('throttle_rate' | 'pause_consumer' | 'disable_non_critical_feature' | 'block_new_writes' | 'degrade_readonly')[]> = {};
   const clearinghouseClient = createRoleMysqlClient('clearinghouse');

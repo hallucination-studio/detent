@@ -42,7 +42,7 @@ async function get(opts: Reader, path: string) {
     signal: AbortSignal.timeout(8000), headers: { 'PRIVATE-TOKEN': opts.readToken } });
   if (res.status === 200) return res;
   await res.body?.cancel();
-  throw Error('GITLAB_READ_FAILED');
+  throw Error('GITLAB_READ_FAILED', { cause: res.status });
 }
 
 async function read(opts: Reader, path: string, tail = false) {
@@ -106,7 +106,12 @@ export async function checkLiveWatch(w: CaseWatch, opts: Partial<Reader> & { gat
   const getJson = async (path: string, query?: Record<string, string>) => {
     if (direct) {
       const qs = query && Object.keys(query).length ? '?' + new URLSearchParams(query).toString() : '';
-      return JSON.parse(await read({ ...opts, baseUrl: opts.baseUrl!, readToken: opts.readToken! }, path + qs));
+      try {
+        return JSON.parse(await read({ ...opts, baseUrl: opts.baseUrl!, readToken: opts.readToken! }, path + qs));
+      } catch (error) {
+        if (error instanceof Error && error.cause === 404) return undefined;
+        throw error;
+      }
     }
     const owner = partitionSchema.safeParse(w.metadata?.owner);
     const session = w.metadata?.sessionId;
@@ -132,18 +137,26 @@ export async function checkLiveWatch(w: CaseWatch, opts: Partial<Reader> & { gat
         !(w.terminalStatuses ?? ['merged', 'closed']).includes(String(mr.state))) return pending;
     return { terminal: true, summary: 'GitLab MR 状态为 ' + mr.state, data: { iid, state: mr.state, sha: mr.sha } };
   }
-  const bySha = COMMIT_SHA_RE.test(w.targetId);
-  const numeric = !bySha && /^\d+$/.test(w.targetId);
+  const bySha = w.targetKind === 'sha' || w.targetKind === undefined && COMMIT_SHA_RE.test(w.targetId);
+  const inferId = w.targetKind === undefined && !bySha && /^\d+$/.test(w.targetId);
   const path = project + '/pipelines';
-  const query = new URLSearchParams(bySha ? { sha: w.targetId } : { ref: w.targetId });
-  if (w.targetSha) query.set('sha', w.targetSha);
-  const listRaw = await getJson(path + (numeric ? '/' + positive.parse(Number(w.targetId)) : ''),
-    numeric ? undefined : Object.fromEntries(query.entries()));
-  if (listRaw === undefined) return pending;
-  const item = numeric ? row.parse(listRaw) : z.array(row).parse(listRaw)[0];
-  if (!item || !COMMIT_SHA_RE.test(String(item.sha)) || item.sha === w.metadata?.priorSha ||
-      w.targetSha && item.sha !== w.targetSha || (numeric ? item.id !== Number(w.targetId)
-        : bySha ? item.sha !== w.targetId : item.ref !== w.targetId) ||
+  let item: z.infer<typeof row> | undefined;
+  if (w.targetKind === 'pipeline_id' || inferId) {
+    const id = positive.safeParse(Number(w.targetId));
+    const raw = id.success ? await getJson(path + '/' + id.data) : undefined;
+    if (raw !== undefined) item = row.parse(raw);
+    if (inferId && w.targetSha && item?.sha !== w.targetSha) item = undefined;
+    if (!item && !inferId || item && item.id !== id.data) return pending;
+  }
+  if (!item) {
+    const query = bySha ? { sha: w.targetId } : { ref: w.targetId, ...(w.targetSha && { sha: w.targetSha }) };
+    const raw = await getJson(path, query);
+    if (raw === undefined) return pending;
+    item = z.array(row).parse(raw)[0];
+    if (!item || (bySha ? item.sha !== w.targetId : item.ref !== w.targetId)) return pending;
+  }
+  if (!COMMIT_SHA_RE.test(String(item.sha)) || item.sha === w.metadata?.priorSha ||
+      w.targetSha && item.sha !== w.targetSha ||
       !(w.terminalStatuses ?? ['success', 'failed', 'canceled']).includes(String(item.status))) return pending;
   return { terminal: true, summary: 'GitLab 流水线状态为 ' + item.status,
     data: { id: item.id, ref: item.ref, sha: item.sha, status: item.status } };

@@ -162,7 +162,9 @@ it('only accepts intact decision lines, with ordered unique codes and a reason o
   expect(parseDecisionBatch('拒绝 ' + a + ' ' + b + '： 未验证 ')).toEqual({
     kind: 'reject', proposalIds: [a, b], reason: '未验证' });
   expect(parseDecisionBatch('查证 ' + a)).toEqual({ kind: 'inspect', proposalIds: [a] });
-  for (const body of [' 同意 ' + a, '同意 ' + a + ' ', '同意 ' + a + '\n', '同意 ' + a + ': hey',
+  for (const suffix of [' ', '\n'])
+    expect(parseDecisionBatch('同意 ' + a + suffix)).toEqual({ kind: 'approve', proposalIds: [a] });
+  for (const body of [' 同意 ' + a, '同意 ' + a + ': hey',
     '查证 ' + a + '：原因', '拒绝 ' + a + ': x\ny', '同意 ' + a + '  ' + b, '同意 ' + b.toLowerCase(),
     '> 同意 ' + a, '同意 ' + Array.from({ length: 17 }, (_, i) => 'D-' + String(i).padStart(8, '0')).join(' ')])
     expect(parseDecisionBatch(body), body).toBeUndefined();

@@ -331,3 +331,27 @@ export function buildColleagueRuntimeProfile(options: ColleagueRuntimeProfileOpt
     resolveRemoteRg: 'remote-path-only',
   };
 }
+
+/**
+ * Single adapter boundary translating upstream DSH SDK session errors into structured checks/codes
+ * so callers never match raw English `error.message` strings directly.
+ */
+export function isDshSessionNotFoundError(error: unknown, sessionId?: string): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
+  if (code === 'SESSION_NOT_FOUND') return true;
+  if (!(error instanceof Error)) return false;
+  return sessionId !== undefined
+    ? error.message === `session "${sessionId}" not found`
+    : /^session "[^"]+" not found$/.test(error.message);
+}
+
+export function normalizeDshTurnError(error: unknown): unknown {
+  if (error instanceof Error) {
+    const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
+    if (code === 'SESSION_WRITER_BUSY' || error.message.includes('already owned by an active write handle')) {
+      return new Error('SESSION_WRITER_BUSY', { cause: error });
+    }
+  }
+  return error;
+}

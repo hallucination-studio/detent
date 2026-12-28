@@ -56,7 +56,12 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
     const { owner, sessionId } = session;
     if (req.method === 'GET' && req.url === '/v1/services') return reply(200, await gateway.listServices(owner));
     if (req.method === 'GET' && req.url === '/v1/schema') return reply(200, gatewaySchema());
-    if (req.method === 'GET' && req.url === '/v1/read-mark') return reply(200, await gateway.sessionReadMark(sessionId));
+    if (req.method === 'GET' && req.url === '/v1/read-mark') {
+      const mark = await gateway.sessionReadMark(sessionId);
+      if (!mark?.pendingProposalIds?.length || !proposalControl?.isCanceled) return reply(200, mark);
+      const pending = mark.pendingProposalIds.filter(id => !proposalControl.isCanceled!(id));
+      return reply(200, { ...mark, pendingProposalIds: pending });
+    }
     if (req.method === 'POST' && req.url === '/v1/review/verdict') {
       if (!reviewControl) return reply(404, { error: 'NOT_FOUND' });
       const input = reviewVerdictSchema.safeParse(await jsonBody(req, 65536));

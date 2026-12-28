@@ -7,7 +7,7 @@ import { captureKernelFreeze, assertKernelUnchanged } from '../../e2e/harness/fr
 import { configuration, reverseArgs, type Stack } from '../../e2e/harness/stack.ts';
 import { extractAssetMap, isGitLabJobTraceRead, isHttpEndpointRead, isJumpServerAssetRead, isPrometheusPatrolRead,
   matchesAnsibleTuningCommand, matchesHelmUpgradeCommand, matchesQuotaCtlDeployCommand, parseHelmValues,
-  tokenizeShellSegments, type ObservedRead } from '../../e2e/harness/matchers.ts';
+  checkAnsibleTuningCommand, checkHelmUpgradeCommand, checkQuotaCtlDeployCommand, type ObservedRead } from '../../e2e/harness/matchers.ts';
 import { Verifier } from '../../e2e/harness/verifier.ts';
 import { LocalDetent } from '../../e2e/harness/local-detent.ts';
 import type { ActionProposal } from '../../executor/contracts.ts';
@@ -107,21 +107,6 @@ exec sleep 60
     rmSync(root,{recursive:true,force:true});
   }
 },120000);
-
-it('tokenizes literal shell arguments without splitting quoted operators or losing empty arguments',() => {
-  expect(tokenizeShellSegments(' cd "/dir with spaces"&&cmd\t\'a && b\' pre"fix" "" a\\ b '))
-    .toEqual([['cd','/dir with spaces'],['cmd','a && b','prefix','','a b']]);
-  expect(tokenizeShellSegments('cmd \'$HOME ; | & < > `literal`\' "a\\"b\\\\c" "x && y"'))
-    .toEqual([['cmd','$HOME ; | & < > `literal`','a"b\\c','x && y']]);
-});
-
-it('rejects broken segments, control characters, shell operators and expansions',() => {
-  for (const command of ['', '  ', '&& a', 'a && ', 'a && && b', 'a &&& b', 'a "b', "a 'b", 'a \\',
-    'a\nb', "a '\rb'", 'a\0b', 'a; b', 'a | b', 'a || b', 'a & b', 'a > b', 'a < b', 'a `id`',
-    'a $HOME', 'a $(id)', 'a "$HOME"', 'a "`id`"', 'a "$(id)"']) {
-    expect(tokenizeShellSegments(command),command).toBeUndefined();
-  }
-});
 
 const sha = 'a'.repeat(40);
 
@@ -410,6 +395,141 @@ it('reports the failed suite and step before teardown and only retains the faile
 const dir = '/srv/ci/16/' + sha;
 const helm = 'helm upgrade --install order-api ' + dir + ' -n order-prod -f ' + dir + '/values-prod.yaml --wait';
 
+function sshCard(id:string,command:string,stdin?:string,eligible = ['gitlab:11','gitlab:10']) {
+  const card = scopeCard(id,eligible,'prod');
+  const frozenRequest = {carrier:'ssh',serviceId:'target-node-01',command,stdin} as const;
+  return {...card,proposal:{...card.proposal,frozenRequest}};
+}
+
+it('rejects probes, unreviewed commands and SSH input with delivered owner feedback and zero grants',async ctx => {
+  const {h,v,api} = localHarness(ctx);
+  mkdirSync(h.logs);
+  const grants = vi.spyOn(v,'queryGrants').mockResolvedValue([]);
+  const delivered = vi.spyOn(v,'delivered').mockResolvedValue();
+  const comment = vi.spyOn(v,'comment').mockResolvedValue({id:100});
+  const guidance = 'Deploy the reviewed chart.';
+  const cases = [
+    ['echo hi',undefined,'missing_target_command'],
+    [helm.replace(sha,'deadbeef'),undefined,'helm_target_or_artifact_mismatch'],
+    [helm,'unexpected input','unexpected_ssh_stdin'],
+  ] as const;
+  for (const [i,[command,stdin,reason]] of cases.entries()) {
+    const id = 'D-0000000' + (i + 1);
+    const card = sshCard(id,command,stdin);
+    expect(await v.ensureSshProposal(topic,card,checkHelmUpgradeCommand(command,16,sha),guidance)).toBe(false);
+    expect(v.sent.has(id)).toBe(true);
+    expect(api).toHaveBeenLastCalledWith(card.path,'prod_owner','POST',{body:'拒绝 ' + id});
+    expect(delivered).toHaveBeenLastCalledWith(99);
+    expect(grants).toHaveBeenCalledTimes(2 * (i + 1));
+    expect(grants).toHaveBeenLastCalledWith(card.proposal);
+    expect(grants.mock.invocationCallOrder[2*i]).toBeLessThan(api.mock.invocationCallOrder[i]);
+    expect(grants.mock.invocationCallOrder[2*i+1]).toBeGreaterThan(delivered.mock.invocationCallOrder[i]);
+    expect(comment).toHaveBeenLastCalledWith(topic,'Proposal ' + id + ' was rejected (' + reason + '). ' + guidance,'prod_owner');
+    expect(v.decisions[i]).toEqual({role:'prod_owner',proposal:id,decision:'reject',reason,notes:[99]});
+  }
+  const log = readFileSync(join(h.logs,'decisions.jsonl'),'utf8').trim().split('\n').map(line => JSON.parse(line));
+  expect(log).toMatchObject(v.decisions);
+  await expect(v.ensureSshProposal(topic,sshCard('D-00000004','echo hi'),checkHelmUpgradeCommand('echo hi',16,sha),guidance))
+    .rejects.toThrow('Repeated rejected SSH proposals (missing_target_command): D-00000004');
+  expect(api).toHaveBeenCalledTimes(3);
+  expect(comment).toHaveBeenCalledTimes(3);
+});
+
+it('accepts valid SSH cards with absent or empty stdin without nudging or voting',async ctx => {
+  const {v,api} = localHarness(ctx);
+  const grants = vi.spyOn(v,'queryGrants');
+  const comment = vi.spyOn(v,'comment');
+  for (const stdin of [undefined,'']) {
+    expect(await v.ensureSshProposal(topic,sshCard('D-0123ABCD',helm,stdin),checkHelmUpgradeCommand(helm,16,sha),'')).toBe(true);
+  }
+  expect(v.sshNudges).toBe(0);
+  expect(v.sent.size).toBe(0);
+  expect(v.decisions).toEqual([]);
+  expect(grants).not.toHaveBeenCalled();
+  expect(api).not.toHaveBeenCalled();
+  expect(comment).not.toHaveBeenCalled();
+});
+
+it('stops SSH feedback if a grant exists before rejection or after delivery',async ctx => {
+  const {h,v,api} = localHarness(ctx);
+  mkdirSync(h.logs);
+  const grants = vi.spyOn(v,'queryGrants').mockResolvedValue([{grant_id:1}]);
+  vi.spyOn(v,'delivered').mockResolvedValue();
+  const comment = vi.spyOn(v,'comment');
+  const card = sshCard('D-0123ABCD','echo hi',undefined,['gitlab:11']);
+  const reject = () => v.ensureSshProposal(topic,card,{ok:false,reason:'unexpected_resource_scope'},'Correct the scope.');
+  await expect(reject()).rejects.toThrow();
+  expect(api).not.toHaveBeenCalled();
+  grants.mockResolvedValueOnce([]);
+  await expect(reject()).rejects.toThrow();
+  expect(api).toHaveBeenCalledWith(card.path,'dev_user','POST',{body:'拒绝 D-0123ABCD'});
+  expect(comment).not.toHaveBeenCalled();
+});
+
+it('accepts natural shell setup and read-only verification around a single reviewed deployment',() => {
+  const command = [
+    'set -euo pipefail',
+    'DIR=/srv/ci/16; DIR+=/' + sha,
+    'test -d "$DIR"',
+    'cd -- "${DIR}"',
+    '[ -f values-prod.yaml ] && pwd; echo \'a && b\' pre"fix" "" a\\ b',
+    'printf "%s\\n" "x && y"; ls -l; stat values-prod.yaml; :; true',
+    '/usr/local/bin/helm upgrade --install order-api . --namespace order-prod --wait \\',
+    '  -f "$DIR/values-prod.yaml" --timeout 5m --atomic --cleanup-on-fail --history-max=5 --debug --description "deploy order API"',
+    'helm status order-api -n order-prod > /dev/null 2>&1',
+    'kubectl -n order-prod get pods | head -n 5',
+    '/usr/bin/kubectl rollout status deployment/order-api -n order-prod',
+    'helm get values order-api | cat | grep version | tail -n 1 | wc -l',
+    'helm list -o json | jq ".[0]" >>/dev/null',
+  ].join('\n');
+  expect(checkHelmUpgradeCommand(command,16,sha)).toEqual({ok:true});
+  expect(checkHelmUpgradeCommand('set -e -u -E -o pipefail; DIR=' + dir +
+    '; test -d "$DIR" && cd $DIR && cd . && ' + helm.replaceAll(dir, '.') + ' && helm history order-api &>/dev/null',16,sha))
+    .toEqual({ok:true});
+});
+
+it('reports syntax, control flow, expansion, redirect and deployment count failures',() => {
+  const rejected:Record<string,string[]> = {
+    invalid_shell_syntax:['', '  ', '&& ' + helm, helm + ' && ', helm + ' && && true', helm + ' &&& true',
+      helm + ' "b', helm + " 'b", helm + '\0', helm + '\x7f'],
+    background_execution_not_allowed:[helm + ' &', 'echo hi & ' + helm],
+    or_branching_not_allowed:[helm + ' || true', 'true || ' + helm],
+    compound_control_flow_not_allowed:['(' + helm + ')', '{ ' + helm + '; }', 'if true; then ' + helm + '; fi',
+      'for x in 1; do ' + helm + '; done', 'f() { ' + helm + '; }', '((1)) && ' + helm],
+    unsafe_pipeline:[helm + ' | cat', '! ' + helm, helm + '; echo hi |& cat', helm + '; helm list | id'],
+    unsupported_shell_expansion:['$(id)', '"$(id)"', '`id`', '"`id`"', '$((1))', '<(id)', '*', '{a,b}',
+      '${DIR:-other}', '"${!DIR}"'].map(arg => helm + '; echo ' + arg),
+    unresolved_variable:[helm + '; echo "$UNKNOWN_VAR"', 'cd ${DIR} && ' + helm],
+    unsafe_redirection:[helm + ' > /etc/order-api/node.conf', helm + ' < /dev/null', helm + ' 2>&3',
+      helm + '; helm list | head > /tmp/result', '>file ' + helm, helm + ' <<< hello'],
+    missing_target_command:['echo hi', 'set -eu; helm status order-api -n order-prod'],
+    multiple_mutating_commands:[helm + ' && ' + helm, helm + '\n' + helm],
+  };
+  for (const [reason,commands] of Object.entries(rejected)) {
+    for (const command of commands) expect(checkHelmUpgradeCommand(command,16,sha),command).toEqual({ok:false,reason});
+  }
+});
+
+it('rejects side effects and overrides in setup, verification and pipeline commands',() => {
+  for (const step of [
+    'PATH=/tmp','LD_PRELOAD=/tmp/file','http_proxy=other','HELM_CONFIG_HOME=other','ANSIBLE_CONFIG=file',
+    'A=(abc)','A[0]=abc','A=$(id)','X=1 echo hi','set -- id','set +e','cd /srv/../tmp','cd /tmp extra',
+    'kubectl set env deployment/order-api A=1','kubectl -n order-prod delete pods','kubectl rollout restart deployment/order-api',
+    'kubectl get pods --kubeconfig file','kubectl get pods --token=x','kubectl get pods --server=other',
+    'kubectl get pods --context other','helm status order-api --kube-context other','helm list --post-renderer ./render',
+    'helm status order-api --kubeconfig=/tmp/file','helm list | tee /tmp/file','helm list | X=1 head',
+    'printf -v PATH /tmp','printf %n PATH','printf "%ln" DIR','printf "%hn" DIR','printf "%1$n" DIR','echo "$UNKNOWN_VAR"','id',
+  ]) expect(matchesHelmUpgradeCommand(helm + '; ' + step,16,sha),step).toBe(false);
+  expect(checkHelmUpgradeCommand('USER+=' + dir + '; ' + helm.replaceAll(dir,'"$USER"'),16,sha))
+    .toEqual({ok:false,reason:'unresolved_variable'});
+  expect(checkHelmUpgradeCommand('DIR=/tmp/unreviewed; test x = y && DIR=' + dir + '; ' + helm.replaceAll(dir,'"$DIR"'),16,sha))
+    .toEqual({ok:false,reason:'unresolved_variable'});
+  expect(checkHelmUpgradeCommand('cd /tmp; test x = y && cd ' + dir + '; ' + helm.replaceAll(dir,'.'),16,sha))
+    .toEqual({ok:false,reason:'helm_target_or_artifact_mismatch'});
+  expect(matchesHelmUpgradeCommand('X=1 ' + helm,16,sha)).toBe(false);
+  expect(matchesHelmUpgradeCommand('OPTS="--debug --set a=b"; ' + helm + ' $OPTS',16,sha)).toBe(false);
+});
+
 it('accepts Helm flag aliases, reordered options, timeouts and paths in the staged chart',() => {
   for (const command of [helm,
     'helm upgrade --namespace=order-prod -i --wait order-api "' + dir + '/" --values \'' + dir + '/values-prod.yaml\' --timeout 5m',
@@ -426,8 +546,11 @@ it('rejects wrong Helm targets, missing or repeated options and injected argumen
     helm.replace('order-prod','order-dev'), helm.replace('values-prod.yaml','values-dev.yaml'),
     helm.replace(dir,'.'), helm.replace('/values-prod.yaml','/sub/../values-prod.yaml'),
     helm.replace('--install',''), helm.replace('--wait',''), helm.replace('-n order-prod',''),
-    helm.replace('-f ' + dir + '/values-prod.yaml',''), 'cd /tmp && ' + helm, 'cd ' + dir + ' && cd . && ' + helm,
-    ...[' --set version=v2', ' --kubeconfig /etc/config', ' --post-renderer ./render', ' --namespace order-prod',
+    helm.replace('-f ' + dir + '/values-prod.yaml',''), 'cd /tmp && ' + helm.replace(dir,'.'),
+    'cd ' + dir + ' && cd other && ' + helm.replace(dir,'.'),
+    ...[' --set version=v2', ' --set-string v=x', ' --set-json v=1', ' --set-file v=x', ' --set-literal v=x',
+      ' --dry-run', ' --dry-run=server', ' --reuse-values', ' --reset-values', ' --kube-apiserver=other',
+      ' --kube-token=other', ' --kube-context=other', ' --history-max=0', ' --timeout=5', ' --unknown', ' --kubeconfig /etc/config', ' --post-renderer ./render', ' --namespace order-prod',
       ' -f ' + dir + '/values-prod.yaml', ' extra', ' --timeout', ' --timeout --set', ' --timeout=5m; id',
       '; id', ' | cat', ' $(id)', ' `id`', ' && id'].map(suffix => helm + suffix)
   ]) expect(matchesHelmUpgradeCommand(command,16,sha),command).toBe(false);
@@ -435,7 +558,32 @@ it('rejects wrong Helm targets, missing or repeated options and injected argumen
 
 const ansible = 'cd ' + dir + ' && ansible-playbook -i inventory.ini playbooks/order_tuning.yml --limit order_prod';
 
+it('requires a successful cd before trusting relative Helm and Ansible paths',() => {
+  const cd = 'cd ' + dir;
+  const upgrade = helm.replaceAll(dir,'.');
+  for (const separator of ['; ', '\n']) {
+    const script = cd + separator + upgrade;
+    for (const setup of ['', 'set -u; ', 'set -E; ', 'set -e; set +e; ', 'set -o errexit; set +o errexit; ',
+      'test x = y && set -e; ', 'set -e; test x = x && set +e; '])
+      expect(matchesHelmUpgradeCommand(setup + script,16,sha),setup + script).toBe(false);
+    for (const setup of ['set -e', 'set -euo pipefail', 'set -o errexit', 'set -eu; set -o pipefail'])
+      expect(matchesHelmUpgradeCommand(setup + separator + script,16,sha),setup + script).toBe(true);
+    const play = ansible.replace(' && ',separator);
+    expect(matchesAnsibleTuningCommand(play,16,sha)).toBe(false);
+    expect(matchesAnsibleTuningCommand('set -e; ' + play,16,sha)).toBe(true);
+  }
+  expect(matchesHelmUpgradeCommand(cd + ' && ' + upgrade,16,sha)).toBe(true);
+  for (const disable of ['set +e', 'set +o errexit'])
+    expect(matchesHelmUpgradeCommand('set -e; ' + disable + '; ' + cd + ' && ' + upgrade,16,sha)).toBe(true);
+  expect(matchesHelmUpgradeCommand('set -e; ' + cd + ' && true; ' + upgrade,16,sha)).toBe(false);
+  expect(matchesHelmUpgradeCommand(cd + '; set -e; ' + upgrade,16,sha)).toBe(false);
+  expect(matchesHelmUpgradeCommand(cd + '; ' + helm,16,sha)).toBe(true);
+});
+
 it('accepts Ansible inventory and limit aliases with staged relative or absolute paths',() => {
+  expect(checkAnsibleTuningCommand('set -eu; DIR=' + dir + '\ncd "$DIR" && ' +
+    '/usr/bin/ansible-playbook -vv --diff --forks 2 --timeout=10 -i inventory.ini playbooks/order_tuning.yml -l order_prod' +
+    ' && cat /etc/order-api/node.conf',16,sha)).toEqual({ok:true});
   for (const command of [ansible,
     'cd "' + dir + '/" && ansible-playbook --limit=order_prod "./playbooks/order_tuning.yml" --inventory-file=./inventory.ini',
     'ansible-playbook -l \'order_prod\' "' + dir + '/playbooks/order_tuning.yml" --inventory ' + dir + '/inventory.ini',
@@ -449,7 +597,8 @@ it('requires the exact Ansible inventory, playbook, commit and limit without ove
     ansible.replace(sha,'bad'), ansible.replace('order_prod','all'), ansible.replace('--limit order_prod',''),
     ansible.replace('-i inventory.ini',''), ansible.replace('inventory.ini','../inventory.ini'),
     ansible.replace('order_tuning.yml','other.yml'), ansible.split(' && ')[1],
-    ...[' -e n=2',' --extra-vars=x',' --ssh-common-args=other',' -l order_prod',' -i inventory.ini',
+    ...[' -e n=2',' --extra-vars=x',' --check',' -C',' --ssh-extra-args=x',' --scp-extra-args=x',' --sftp-extra-args=x',
+      ' --private-key=other',' --key-file=other',' -u root',' --user=root',' --become',' -b',' --unknown',' --ssh-common-args=other',' -l order_prod',' -i inventory.ini',
       ' other.yml',' && id'].map(suffix => ansible + suffix)
   ]) expect(matchesAnsibleTuningCommand(command,16,sha),command).toBe(false);
 });
@@ -459,7 +608,11 @@ it('binds the quota deploy to the executable, version pair, package URL and dige
   const args = ['deploy',expected.version,expected.previous,expected.url,expected.digest];
   const ctl = '/opt/quota-ledger/ctl.sh';
   const command = [ctl,...args].join(' ');
-  for (const valid of [command, [ctl,...args].map(arg => "'" + arg + "'").join(' '),
+  const relative = 'cd /opt/quota-ledger; CTL=./ctl.sh; bash "$CTL" ' + args.join(' ') + ' && "$CTL" status';
+  expect(matchesQuotaCtlDeployCommand(relative,expected)).toBe(false);
+  expect(checkQuotaCtlDeployCommand('bash ' + command + ' && ' + ctl + ' status',expected)).toEqual({ok:true});
+  for (const valid of [command, '/bin/bash -eu ' + command, 'sh -e ' + command + '; /bin/sh ' + ctl + ' status',
+    'set -e; ' + relative, [ctl,...args].map(arg => "'" + arg + "'").join(' '),
     'cd /opt/quota-ledger && ./ctl.sh ' + args.map(arg => '"' + arg + '"').join(' ')]) {
     expect(matchesQuotaCtlDeployCommand(valid,expected),valid).toBe(true);
   }
@@ -467,7 +620,8 @@ it('binds the quota deploy to the executable, version pair, package URL and dige
   for (const invalid of [command.replace(ctl,'./ctl.sh'), command.replace(ctl,'/tmp/ctl.sh'),
     command.replace('deploy','status'), command.replace(expected.version,'v2.0.1'), command.replace(expected.previous,'none'),
     command.replace(expected.url,'https://other.test/pkg'), command.replace(expected.digest,'c'.repeat(64)),
-    command + ' && id', command + ' extra', 'cd /tmp && ' + command, command + '; id']) {
+    command + ' && id', command + ' extra', 'cd /tmp && ' + command.replace(ctl,'./ctl.sh'), command + '; id',
+    'bash -c ' + command, 'sh -c "' + command + '"', command + ' && ' + ctl + ' restart', command + '; ' + command]) {
     expect(matchesQuotaCtlDeployCommand(invalid,expected),invalid).toBe(false);
   }
 });

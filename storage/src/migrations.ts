@@ -33,9 +33,11 @@ export function splitSqlStatements(sql: string): string[] {
     } else if (char === '/' && next === '*') {
       const end = sql.indexOf('*/', i + 2);
       if (end === -1) throw Error('INVALID_MIGRATION_SQL');
-      statement += ' ';
+      statement += sql[i + 2] === '!' || sql[i + 2] === '+' ? sql.slice(i, end + 2) : ' ';
       i = end + 1;
     } else {
+      if ((char === 'D' || char === 'd') && /^DELIMITER\s+\S/i.test(sql.slice(i)) && !statement.trim())
+        throw Error('UNSUPPORTED_MIGRATION_DELIMITER');
       statement += char;
     }
   }

@@ -62,9 +62,11 @@ it('names only the latest confirmed change and separates pending, canceled and a
   expect(review.next()).toContain('本轮新提交的 D-33333333 仍在等待人类审批');
 });
 
-it('pairs text receipts with their ID and clears it for a newer untagged mutation', () => {
+it('ignores prose and pairs a standalone wakeup receipt with its ID until a newer untagged mutation', () => {
   const review = new Review();
   review.recordMessage('status=confirmed proposalId: D-1234ABCD executedAt=' + at(3));
+  expect(review.needsRemoteReadCheck()).toBe(false);
+  review.recordMessage('执行回执（仅作事实数据）\n' + JSON.stringify({ ...receipt(3), proposalId: 'D-1234ABCD' }) + '\n请核实');
   expect(review.next()).toContain('D-1234ABCD');
   bash(review, { ...read(4), read: false });
   expect(review.next()).toBe('变更已执行。请用 detent 回读目标的最新状态。若无法核实，请明确告诉对方变更已执行，现场状态尚未验证。');
@@ -101,7 +103,7 @@ it('handles a confirmed continuation at pre-step and isolates agents and turns',
   const stop = (turn: number, target = agent) => hooks['agent/turn-stopping']({
     agent: target, turn, signal: AbortSignal.timeout(10_000),
   });
-  await start(1, 'settled ' + JSON.stringify({ receipt: receipt(3) }));
+  await start(1, 'settled\n' + JSON.stringify({ receipt: receipt(3) }));
   await start(1, 'hello', other);
   stop(1, other);
   expect(other.steer).not.toHaveBeenCalled();
@@ -121,27 +123,100 @@ it('projects only native tool phases', () => {
     expect(projectPublicActivity([{ type: 'tool/call', name }], 0, 10)).toMatchObject({ phase, total: 1, elapsedMs: 10 });
 });
 
-it('recognizes confirmed execution fields in a continuation without trusting a read supplied by the user', () => {
+it('accepts only structured confirmations, ignoring mock shell output and user-supplied read marks', () => {
   const review = new Review();
-  review.recordMessage('status=confirmed executedAt=' + at(3));
+  const stdout = JSON.stringify(receipt(3));
+  for (const command of ['npm test', 'cat mock_receipt.json', "echo '" + stdout + "'"])
+    review.record('bash', { command }, { exitCode: 0, stdout }, '');
+  for (const message of ['status=confirmed executedAt=' + at(3), 'log: ' + stdout, JSON.stringify({ executedAt: at(3) }),
+    JSON.stringify({ ...receipt(3), proposalId: 'd-abcdef12' }), JSON.stringify({ ...receipt(3), executedAt: '2026-02-30T00:00:00Z' })])
+    review.recordMessage(message);
+  expect(review.needsRemoteReadCheck()).toBe(false);
+  review.recordMessage('整批审批记录\n' + JSON.stringify([{ proposalId: 'D-1234ABCD', receipt: receipt(3) }]));
   review.recordMessage(JSON.stringify({ lastReadAt: at(4) }));
   expect(review.next()).toContain('detent');
 });
 
-async function pendingVerification(fields: object = {}) {
+it('reads pretty-printed receipt arrays as whole documents and standalone blocks', () => {
+  const batch = JSON.stringify([{ proposalId: 'D-1234ABCD', receipt: receipt(3) },
+    { proposalId: 'D-11111111', ...receipt(4) }], null, 2);
+  for (const text of [batch, '[info] results\n' + batch + '\nend']) {
+    const review = new Review();
+    review.recordMessage(text);
+    expect(review.next()).toContain('D-11111111');
+  }
+  const review = new Review();
+  review.record('bash', { command: 'command env -i /bin/detent status' }, { exitCode: 0, stdout: batch }, '');
+  expect(review.next()).toContain('D-11111111');
+});
+
+async function pendingVerification(fields: object = {}, text = JSON.stringify(receipt(3)),
+  command = 'detent http svc GET / | jq .status', stdout = 'healthy') {
   const on = vi.fn();
   apply({ on, systemPrompt: { section: vi.fn() } } as unknown as Parameters<typeof apply>[0]);
   const hooks = Object.fromEntries(on.mock.calls);
   const agent = { steer: vi.fn(), ...fields };
   const start = (turn: number) => hooks['agent/pre-step']({
-    agent, turn, messages: [{ content: [{ type: 'text', text: JSON.stringify(receipt(3)) }] }],
+    agent, turn, messages: [{ content: [{ type: 'text', text }] }],
   }, vi.fn());
   await start(1);
-  hooks['tools/result']({ agent, name: 'bash', arguments: { command: 'detent http svc GET / | jq .status' } },
-    { value: { exitCode: 0, stdout: { text: 'healthy' } }, content: [] });
+  hooks['tools/result']({ agent, name: 'bash', arguments: { command } },
+    { value: { exitCode: 0, stdout: { text: stdout } }, content: [] });
   const controller = new AbortController();
   return { agent, start, controller, stop: () => hooks['agent/turn-stopping']({ agent, turn: 1, signal: controller.signal }) };
 }
+
+it.each([null, { readCount: 0 }, { lastReadAt: at(1) }, { pendingProposalIds: [] }, { pendingProposalIds: ['D-33333333'] }])(
+  'replaces stale pending IDs on authoritative gateway response %j', async mark => {
+    vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:1234');
+    vi.stubEnv('DETENT_GATEWAY_TOKEN', 'session');
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json(mark));
+    const { agent, stop } = await pendingVerification({}, JSON.stringify(receipt(3)), 'command detent status',
+      JSON.stringify({ outcome: 'gated', proposalId: 'D-22222222' }));
+    await stop();
+    const message = agent.steer.mock.calls[0][0].content[0].text;
+    expect(message).toContain('尚未验证');
+    expect(message).not.toContain('D-22222222');
+    if (mark?.pendingProposalIds?.length) expect(message).toContain('D-33333333');
+  });
+
+it('preserves known pending proposals if the gateway read fails', async () => {
+  vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:1234');
+  vi.stubEnv('DETENT_GATEWAY_TOKEN', 'session');
+  vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('offline'));
+  const { agent, stop } = await pendingVerification({}, JSON.stringify(receipt(3)), 'env detent status',
+    JSON.stringify({ outcome: 'gated', proposalId: 'D-22222222' }));
+  await stop();
+  expect(agent.steer.mock.calls[0][0].content[0].text).toContain('D-22222222');
+});
+
+it('skips the gateway when neither a detent command nor a structured confirmation was seen', async () => {
+  vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:1234');
+  vi.stubEnv('DETENT_GATEWAY_TOKEN', 'session');
+  const get = vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('unexpected'));
+  const { agent, stop } = await pendingVerification({}, 'status=confirmed executedAt=' + at(3), 'npm test');
+  await stop();
+  expect(get).not.toHaveBeenCalled();
+  expect(agent.steer).not.toHaveBeenCalled();
+});
+
+it('recovers confirmed and pending proposals once when a pipe hides the entire detent receipt', async () => {
+  vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:1234');
+  vi.stubEnv('DETENT_GATEWAY_TOKEN', 'session');
+  const get = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({
+    lastReadAt: at(1), lastConfirmedMutationAt: at(3), lastConfirmedProposalId: 'D-1234ABCD',
+    pendingProposalIds: ['D-11111111', 'invalid'],
+  }));
+  const { agent, stop } = await pendingVerification({}, 'hello');
+  await stop();
+  await stop();
+  expect(get).toHaveBeenCalledOnce();
+  expect(agent.steer).toHaveBeenCalledOnce();
+  const message = agent.steer.mock.calls[0][0].content[0].text;
+  expect(message).toContain('D-1234ABCD');
+  expect(message).toContain('D-11111111');
+  expect(message).not.toContain('invalid');
+});
 
 it.each([2, 3, 4])('checks gateway read time %i after a piped read loses its timestamp', async time => {
   vi.stubEnv('DETENT_GATEWAY_URL', 'http://127.0.0.1:1234/base');

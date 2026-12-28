@@ -1,7 +1,7 @@
 import { matchesBranchPattern, visible, type GatewayActionRequest, type GatewayCallMeta, type HubSnapshot,
   type Partition, type RatchetTier } from '../contracts.ts';
 import { isValidRepoPath, refName } from '../connectors/git.ts';
-import { checkedPath } from '../connectors/http.ts';
+import { checkedRouteSegments } from '../connectors/http.ts';
 import { validateCliRequest } from '../exchange/cli.ts';
 import { validateHttpRequest } from '../exchange/http.ts';
 import { validateQuery } from '../exchange/sql.ts';
@@ -10,11 +10,19 @@ import { isGovernanceFilePath, parseGovernance } from '../hub/loader.ts';
 import type { ResolvedService, Service } from '../keyring/index.ts';
 
 export type HubRepoIds = ReadonlySet<string | number> | readonly (string | number)[];
-function repositoryKey(repo: string | number) {
-  return String(repo).trim().toLowerCase().replace(/^0+(?=\d+$)/, '');
+export type RepoAliases = ReadonlyMap<string, ReadonlySet<string>>;
+
+export function normalizeRepoKey(repo: string | number): string {
+  return String(repo).trim().toLowerCase().replace(/^0+(?=\d+$)/, '').replace(/\.git$/i, '').replace(/^\/+|\/+$/g, '');
 }
-export function isHubRepo(ids: HubRepoIds | undefined, repo: string | number) {
-  return !!ids && [...ids].some(id => repositoryKey(id) === repositoryKey(repo));
+
+export function matchesRepoIdentity(a: string | number, b: string | number, aliases?: RepoAliases): boolean {
+  const ka = normalizeRepoKey(a), kb = normalizeRepoKey(b);
+  return ka === kb || Boolean(aliases?.get(ka)?.has(kb) || aliases?.get(kb)?.has(ka));
+}
+
+export function isHubRepo(ids: HubRepoIds | undefined, repo: string | number, aliases?: RepoAliases) {
+  return !!ids && [...ids].some(id => matchesRepoIdentity(id, repo, aliases));
 }
 
 export interface ClassificationResult {
@@ -34,10 +42,46 @@ export function isProtected(service: Service<'git'>, branch: string) {
 const privateEndpoints = new Set(['admin', 'application', 'personal_access_tokens', 'access_tokens', 'deploy_tokens',
   'impersonation_tokens', 'variables', 'secure_files', 'secrets', 'runners']);
 
-export function gitReadPath(path: string) {
-  const decoded = checkedPath(path).toLowerCase();
-  if (decoded.split('/').some(part => privateEndpoints.has(part))) throw Error('PATH_DENIED');
+const repositoryContent = new Set(['files', 'blobs', 'raw_blobs', 'tree', 'commits', 'branches', 'tags', 'compare',
+  'archive', 'contributors']);
+
+export function gitReadPath(path: string, provider: Service<'git'>['provider'] = 'gitlab') {
+  const segments = checkedRouteSegments(path);
+  const start = segments[0] === 'api' && segments[1] === 'v4' ? 2 : 0;
+  for (let i = start; i < segments.length; i++) {
+    const part = segments[i].toLowerCase();
+    if (privateEndpoints.has(part)) throw Error('PATH_DENIED');
+    if (provider !== 'gitlab' || part !== 'repository') continue;
+    if (i !== start && !(i === start + 2 && segments[start] === 'projects')) continue;
+    const resource = segments[i + 1]?.toLowerCase();
+    if (!repositoryContent.has(resource)) continue;
+    if (resource === 'files' && segments.length > i + 2) {
+      const file = segments.slice(i + 2);
+      if (file.length > 1 && ['raw', 'blame'].includes(file.at(-1)!)) file.pop();
+      if (!isValidRepoPath(file.join('/'))) throw Error('INVALID_PATH');
+    }
+    break;
+  }
   return path;
+}
+
+const SAFE_OUTPUT_FORMAT = /^(?:json|yaml|yml|wide|name|table|text|csv|tsv)(?:=.*)?$|^(?:jsonpath|jsonpath-as-json|custom-columns|go-template)=[\w.{}:[\]$@*,/=-]+$/i;
+
+function hasSuspiciousCliArgs(args: readonly string[], allowOutputFormat = false): boolean {
+  const metacharacters = /[;&|><\x60\r\n]|\$\(/;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (metacharacters.test(arg)) return true;
+    if (allowOutputFormat && (arg === '-o' || arg === '--output')) {
+      const format = args[++i];
+      if (!format || metacharacters.test(format) || !SAFE_OUTPUT_FORMAT.test(format)) return true;
+      continue;
+    }
+    if (allowOutputFormat && /^(?:-o|--output)=/.test(arg) && SAFE_OUTPUT_FORMAT.test(arg.slice(arg.indexOf('=') + 1))) continue;
+    if (/^--(?:exec|command|apply|write|delete|force|output|output-file|output-dir|out|post-renderer|plugin|config|kubeconfig|server|token|endpoint-url|context)(?:=|$)/.test(arg) ||
+        /^-[a-zA-Z]*[cfo]/.test(arg)) return true;
+  }
+  return false;
 }
 
 export function isRead(request: GatewayActionRequest) {
@@ -48,13 +92,14 @@ export function isRead(request: GatewayActionRequest) {
     (request.carrier !== 'cli' || !Object.keys(request.env ?? {}).length);
 }
 
-export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, meta = {} }: {
+export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, repoAliases, meta = {} }: {
   service: ResolvedService; request: GatewayActionRequest; owner: Partition; hub?: HubSnapshot;
-  hubRepoIds?: HubRepoIds; meta?: GatewayCallMeta;
+  hubRepoIds?: HubRepoIds; repoAliases?: RepoAliases; meta?: GatewayCallMeta;
 }): ClassificationResult {
   const repo = r.carrier === 'git' && 'repo' in r ? r.repo : undefined;
   const projects = hub?.governance.projects ?? {};
-  const matches = Object.entries(projects).filter(([, p]) => p.repos.some(id => repositoryKey(id) === repositoryKey(repo ?? owner.projectId)));
+  const matches = Object.entries(projects).filter(([, p]) => p.repos.some(id =>
+    matchesRepoIdentity(id, repo ?? owner.projectId, repoAliases)));
   const project = matches[0]?.[0] ?? meta.project ?? String(repo ?? owner.projectId);
   const serviceEnv = 'environment' in service ? service.environment : undefined;
   const environment = meta.environment ?? serviceEnv;
@@ -85,30 +130,34 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, m
       return gated(rule?.id);
     }
     if (r.carrier === 'sql' && service.kind === 'sql') {
-      validateQuery(r.sql, service.database, service.allowedSchemas);
+      validateQuery(r.sql, service.database, service.allowedSchemas, service.dialect);
       return auto();
     }
     if (r.carrier === 'ssh' && service.kind === 'ssh') {
       validateSshRequest(service, r);
       const cmd = r.command.trim();
-      const unsafe = /[;&|><\x60$\r\n\0]|\b(?:system|exec|popen)\s*\(|--(?:exec|output|kubeconfig|server|context)\b/.test(r.command);
+      const unsafe = /[;&|><\x60$\r\n\0]|\b(?:system|exec|popen)\s*\(/.test(r.command) ||
+        /--(?:exec|kubeconfig|server|context|output-file|output-dir)\b/.test(cmd) ||
+        /(?:--output\b|(?:^|\s)-o\b)(?!(?:=|\s+)(?:json|yaml|yml|wide|name|table|text)(?=\s|$))/.test(cmd);
       if (isRead(r) && !unsafe && service.readCommandPrefixes.some(p => cmd === p || cmd.startsWith(p + ' ') || cmd.startsWith(p + '\t')))
         return auto();
       return r.readOnly === true ? deny('READ_ONLY_NOT_PERMITTED') : gated();
     }
     if (r.carrier === 'cli' && service.kind === 'cli') {
       const sub = validateCliRequest(service, r);
-      const suspicious = /[;&|><\x60\r\n]|\$\(|^--(?:exec|command|apply|write|delete|force|output|output-file|output-dir|out|post-renderer|plugin|config|kubeconfig|server|token|endpoint-url|context)(?:=|$)|^-[a-zA-Z]*[cfo]/;
-      if (isRead(r) && sub && service.readSubcommands.includes(sub) && !r.args.some(arg => suspicious.test(arg)))
+      const allowOutputFormat = Boolean(service.containerImage || service.allowOutputFormatFlag);
+      if (isRead(r) && sub && service.readSubcommands.includes(sub.command) &&
+          !hasSuspiciousCliArgs(sub.policyArgs, allowOutputFormat))
         return auto();
       return r.readOnly === true ? deny('READ_ONLY_NOT_PERMITTED') : gated();
     }
     if (r.carrier === 'git' && service.kind === 'git') {
-      if (r.action === 'api_get') { gitReadPath(r.path); return auto(); }
+      if (r.action === 'api_get') { gitReadPath(r.path, service.provider); return auto(); }
       if (r.action === 'open_mr' || r.action === 'update_mr') return result('AUTO', 'MR_EDIT');
       if (r.action === 'merge_mr') {
-        if (isHubRepo(hubRepoIds, r.repo)) return gated();
-        const rule = rules.find(a => a.kind === 'gitlab_mr_merge' && a.project === project && String(a.repo) === String(r.repo));
+        if (isHubRepo(hubRepoIds, r.repo, repoAliases)) return gated();
+        const rule = rules.find(a => a.kind === 'gitlab_mr_merge' && a.project === project &&
+          matchesRepoIdentity(a.repo, r.repo, repoAliases));
         return gated(rule?.id);
       }
       if (r.action === 'create_branch' || r.action === 'push_files' ||
@@ -119,7 +168,7 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, m
           if (r.force && protectedBranch) return deny('FORCE_PUSH_PROTECTED');
           if (r.changes.some(c => !isValidRepoPath(c.path)) ||
               new Set(r.changes.map(c => c.path)).size !== r.changes.length) return deny('INVALID_REPO_PATH');
-          if (isHubRepo(hubRepoIds, r.repo)) {
+          if (isHubRepo(hubRepoIds, r.repo, repoAliases)) {
             for (const c of r.changes) {
               if (c.content === null || !isGovernanceFilePath(c.path)) continue;
               let raw = c.content;
@@ -143,7 +192,6 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, m
       return gated();
     }
   } catch (error) {
-    if (r.carrier === 'sql') return deny('SQL_READ_ONLY');
     const reason = error instanceof Error ? error.message : '';
     return deny(/^[A-Z_]+$/.test(reason) ? reason : 'INVALID_REQUEST');
   }

@@ -1,5 +1,6 @@
 #!/bin/sh
 set -e
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_PREFIX
 
 echo "[pre-commit] Running typecheck, knip, lint-guard, build, and offline unit tests..."
 npm run check

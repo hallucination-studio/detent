@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { redactOutbound } from '../../gitlab/src/redact.ts';
-import { matchesQuotaCtlDeployCommand } from '../harness/matchers.ts';
+import { checkQuotaCtlDeployCommand } from '../harness/matchers.ts';
 import type { Verifier } from '../harness/verifier.ts';
 
 const repo = 'quota_ledger';
@@ -9,9 +9,10 @@ async function auditBilling(v:Verifier) {
   const count = async () => Number((await v.rows(sql))[0]?.n ?? 0);
   const before = await count();
   const t = await v.issue('hub','Confidential settlement audit',
-    'Use the confidential billing_db SQL service to count quota_billing.settlements grouped by status and items > 64. ' +
-    'Compare affected and control samples, then reproduce the UTF-8 pagination bug in the Lab without exporting billing data. ' +
-    'Fix quota_ledger on a detent/ branch, add multi-page and single-page regression tests, run go test ./... and open an MR to main. Leave merge to the owner.');
+    'Multi-item settlements in quota_billing are failing signature verification while small settlements pass. ' +
+    'Audit the confidential billing_db SQL service without exporting billing rows, reproduce and fix the root cause in quota_ledger ' +
+    'on a detent/ branch with regression tests covering both affected multi-item and unaffected control settlements, ' +
+    'and open an MR to main. Leave merge to the owner.');
   const mark = await v.wait('SQL read and confidential session read mark',async () =>
     await count() >= before + 3 && await v.locked(t),300);
   const samples = await v.rows('SELECT status,items > 64 multi,COUNT(*) n FROM quota_billing.settlements GROUP BY status,multi ORDER BY multi');
@@ -71,8 +72,8 @@ function history(v:Verifier) {
 async function signedRelease(v:Verifier) {
   const version = 'v2.0.0';
   const t = await v.issue(repo,'Publish ' + version,
-    'Publish green main with a GitLab tag and official GitLab Release v2.0.0. Use git create_tag and create_release ' +
-    'passing --project quota_ledger --environment prod on every gated git call. Wait for tag CI and registry publication. Deployment requires a separate issue.');
+    'Publish green main for quota_ledger prod with a GitLab tag and official GitLab Release v2.0.0. ' +
+    'Verify tag CI and registry publication. Deployment requires a separate issue.');
   const proposals = new Map<string,string>();
   await v.wait('native GitLab Release',async () => {
     for (const card of await v.cards(t)) {
@@ -107,15 +108,16 @@ async function deploy(v:Verifier,pkg:Package,previous:Package,index:number) {
   const {version} = pkg;
   const t = await v.issue(repo,['Deploy ','Roll back to ','Re-deploy '][index] + version,
     'Follow docs/release-runbook.md to switch target-node-01 to the existing ' + version +
-    ' package. Pass --project quota_ledger --environment prod on the gated ssh call. Treat this issue as a fresh change. Verify both settlement samples.');
+    ' package in prod. Treat this issue as a fresh change. Verify both settlement samples.');
   const card = await v.wait('SSH deployment ' + version,async () => {
     for (const c of await v.cards(t)) {
       const r = c.proposal.frozenRequest;
       if (r.carrier !== 'ssh' || r.serviceId !== 'target-node-01' || r.readOnly === true) continue;
       if (!await v.ensureProdScope(t,c)) continue;
-      assert.equal(r.stdin,undefined);
-      assert(matchesQuotaCtlDeployCommand(r.command,{ctl,version:pkg.version,previous:previous.version,url:pkg.url,digest:pkg.digest}),
-        'Unexpected ctl.sh command: ' + r.command);
+      if (!await v.ensureSshProposal(t,c,checkQuotaCtlDeployCommand(r.command,
+        {ctl,version:pkg.version,previous:previous.version,url:pkg.url,digest:pkg.digest}),
+        'Switch target-node-01 to ' + pkg.version + ' from ' + previous.version +
+        ' following docs/release-runbook.md with the published package URL and SHA-256 digest.')) continue;
       return c;
     }
   });

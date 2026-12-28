@@ -7,7 +7,7 @@ import { verifyReply } from '../../gitlab/src/index.ts';
 import { hubGovernanceSchema, matchesBranchPattern, type ActionProposal } from '../../executor/contracts.ts';
 import { digest } from '../../executor/seal.ts';
 import type { LocalDetent } from './local-detent.ts';
-import { extractAssetMap, isHttpEndpointRead, type ObservedRead } from './matchers.ts';
+import { extractAssetMap, isHttpEndpointRead, type ObservedRead, type SshCheckResult } from './matchers.ts';
 import { poll, type Role } from './stack.ts';
 
 interface Topic { repo:string; iid:number; mr?:boolean }
@@ -23,6 +23,7 @@ export class Verifier {
   checks: object[] = [];
   sent = new Set<string>();
   scopeNudges = 0;
+  sshNudges = 0;
   readonly fixtureCommits = new Set<string>();
   readonly decisions:object[] = [];
   constructor(h:LocalDetent) { this.h = h; }
@@ -201,6 +202,26 @@ export class Verifier {
     const scope = '--project ' + this.h.name + ' --environment prod';
     await this.comment(t,'Proposal ' + p.id + ' omitted ' + scope + ' and cannot be approved by prod_owner. ' +
       'Re-submit that action with ' + scope + '.','prod_owner');
+    return false;
+  }
+  async ensureSshProposal(t:Topic,card:Card,check:SshCheckResult,guidance:string):Promise<boolean> {
+    const p = card.proposal;
+    const r = p.frozenRequest;
+    assert.equal(r.carrier,'ssh');
+    if (r.stdin !== undefined && r.stdin !== '') check = {ok:false,reason:'unexpected_ssh_stdin'};
+    if (check.ok) return true;
+    assert.equal((await this.queryGrants(p)).length,0);
+    this.sent.add(p.id);
+    assert(++this.sshNudges <= 3,'Repeated rejected SSH proposals (' + check.reason + '): ' + p.id);
+    const role = (['prod_owner','dev_user','root_owner'] as const).find(candidate =>
+      p.eligibleApprovers.includes('gitlab:' + this.h.stack.s.users[candidate].id));
+    if (role) {
+      const note = await this.h.stack.api(card.path,role,'POST',{body:'拒绝 ' + p.id});
+      await this.delivered(note.id);
+      this.recordDecision('Rejected',{role,proposal:p.id,decision:'reject',reason:check.reason,notes:[note.id]});
+      assert.equal((await this.queryGrants(p)).length,0);
+    }
+    await this.comment(t,'Proposal ' + p.id + ' was rejected (' + check.reason + '). ' + guidance,'prod_owner');
     return false;
   }
   async approveGit(t:Topic,allowed:string[],role:Role,actions:string[],all?:Card[]) {

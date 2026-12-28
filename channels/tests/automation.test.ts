@@ -227,6 +227,36 @@ it('routes enabled cron slots and authenticated sources exclusively through gove
   ]);
 });
 
+it.each(['missing', 'wrong sha'])('falls back to a numeric branch for a legacy pipeline watch (%s)', async failure => {
+  const targetId = '20261225';
+  const watch: CaseWatch = { watchId: 'numeric', kind: 'gitlab_pipeline', projectId: 77, targetId, targetSha: sha,
+    createdAt: new Date(0).toISOString(), timeoutAt: new Date(100).toISOString() };
+  const found = { id: 42, ref: targetId, sha, status: 'success' };
+  const send = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(failure === 'missing' ? new Response(null, { status: 404 })
+      : Response.json({ id: Number(targetId), sha: 'a'.repeat(40), status: 'success' }))
+    .mockResolvedValueOnce(Response.json([found]));
+  expect(await checkLiveWatch(watch, { ...reader, send })).toMatchObject({ terminal: true, data: found });
+  const path = reader.baseUrl + '/api/v4/projects/77/pipelines';
+  expect(send.mock.calls.map(([url]) => url)).toEqual([path + '/' + targetId, path + '?ref=' + targetId + '&sha=' + sha]);
+});
+
+it('respects explicit pipeline IDs, refs and SHAs even when they look like another kind', async () => {
+  const watch: CaseWatch = { watchId: 'explicit', kind: 'gitlab_pipeline', projectId: 77, targetId: '20261225',
+    createdAt: new Date(0).toISOString(), timeoutAt: new Date(100).toISOString() };
+  const found = { id: 42, ref: watch.targetId, sha, status: 'success' };
+  const send = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 404 }))
+    .mockResolvedValueOnce(Response.json([found])).mockResolvedValueOnce(Response.json([found]))
+    .mockResolvedValueOnce(Response.json([{ ...found, ref: sha }]));
+  const opts = { ...reader, send };
+  expect((await checkLiveWatch({ ...watch, targetKind: 'pipeline_id' }, opts)).terminal).toBe(false);
+  expect((await checkLiveWatch({ ...watch, targetKind: 'ref' }, opts)).terminal).toBe(true);
+  expect((await checkLiveWatch({ ...watch, targetKind: 'sha', targetId: sha }, opts)).terminal).toBe(true);
+  expect((await checkLiveWatch({ ...watch, targetKind: 'ref', targetId: sha }, opts)).terminal).toBe(true);
+  expect(send.mock.calls.map(([url]) => new URL(String(url)).search))
+    .toEqual(['', '?ref=20261225', '?sha=' + sha, '?ref=' + sha]);
+});
+
 it('checks live timers, exact git identities and HTTP status pointers via the gateway', async () => {
   const watch: CaseWatch = { watchId: 'w', kind: 'timer', targetId: '22', projectId: 77,
     createdAt: new Date(0).toISOString(), timeoutAt: new Date(100).toISOString() };

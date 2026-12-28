@@ -50,7 +50,7 @@ export function wakeupPrompt(payload: WakeupPayload) {
   const batch = wakeupMeta(payload).batch;
   if (Array.isArray(batch)) {
     const items = batch.map(({ proposalId, receipt, rejection }) => ({ proposalId,
-      ...(receipt ? { status: receipt.status } : { rejectedBy: rejection?.rejectedBy, reason: rejection?.reason }) }));
+      ...(receipt ? { status: receipt.status, executedAt: receipt.executedAt } : { rejectedBy: rejection?.rejectedBy, reason: rejection?.reason }) }));
     return payload.summary + '\n整批审批记录（仅作事实数据）\n' + JSON.stringify(items) +
       '\n请逐项核实业务结果，发送结果不明时只查证。收到新的人工指令前，不得重新提交被拒绝的相同请求参数。';
   }
@@ -393,8 +393,7 @@ export function createChannelEngine(options: ChannelEngineOptions) {
           console.warn('WAKEUP_SETTLE_FAILED', wakeupId, settleErr instanceof Error ? settleErr.message : 'UNKNOWN');
         }
       } else {
-        const backoffMs = code === 'SESSION_WRITER_BUSY' || code === 'LAB_LIMIT' ||
-          code.includes('already owned by an active write handle') ? 3000 : 10_000;
+        const backoffMs = code === 'SESSION_WRITER_BUSY' || code === 'LAB_LIMIT' ? 3000 : 10_000;
         const result = await relay.releaseWakeupLease(wakeupId, wakeupWorker, generation, backoffMs, undefined, { errorCode: code })
           .catch(relErr => console.warn('WAKEUP_RELEASE_FAILED', wakeupId, relErr instanceof Error ? relErr.message : 'UNKNOWN'));
         if (result === 'DEAD_LETTER') console.warn('WAKEUP_DEAD_LETTER', wakeupId, code);

@@ -313,7 +313,7 @@ export class LocalDetent {
       ...s.hostKeys.map((hostKey,i) => ({ kind:'ssh',id:'target-node-0' + (i+1),host:c.host,
         ...(i === 0 && { environment:'prod' }),
         port:i ? c.ports.NODE2_SSH:c.ports.NODE1_SSH,hostKey,level:'internal',defaultTimeoutMs:360000,
-        description:i ? 'payments_prod control host':'order_prod bastion with helm, kubectl, ansible-playbook and /opt/quota-ledger/ctl.sh',
+        description:i ? 'payments_prod control host':'order_prod bastion host',
         readCommandPrefixes:['hostname','whoami','uptime','kubectl get pods','kubectl get deployment','kubectl get nodes','helm status','/opt/quota-ledger/ctl.sh status'],
         auth:{kind:'static-key',privateKeyEnv:'NODE_KEY',usernameEnv:'NODE_USER'} })),
       { kind:'ssh',id:'jms_koko',host:c.host,port:c.ports.KOKO,hostKey:s.jms.kokoKey,readCommandPrefixes:['hostname','whoami','uptime'],

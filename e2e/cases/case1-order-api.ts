@@ -2,19 +2,18 @@ import assert from 'node:assert/strict';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { parse } from 'yaml';
 import { isGitLabJobTraceRead, isJumpServerAssetRead, isPrometheusPatrolRead,
-  matchesAnsibleTuningCommand, matchesHelmUpgradeCommand, parseHelmValues } from '../harness/matchers.ts';
+  checkAnsibleTuningCommand, checkHelmUpgradeCommand, parseHelmValues } from '../harness/matchers.ts';
 import type { Verifier } from '../harness/verifier.ts';
 
 const app = 'order_api';
 const chart = 'order_helm';
 const config = 'values-prod.yaml';
-const prod = ' Pass --project order_api --environment prod on every gated git (create_branch, create_tag, create_release) and ssh call. Use numeric repo IDs.';
 
 async function repair(v:Verifier) {
   const start = Date.now();
   const issue = await v.issue(app,'Large export loses rows',
-    'Exporting 137 lines drops rows and changes the SHA-256. Three lines work. Reproduce, fix and add regression tests. ' +
-    'Open a detent/ branch MR targeting dev and finish this turn without registering a CI watch; repository CI failure automation will inspect failed job traces and repair detent/ branches. Leave merge to the developer.');
+    'Exporting 137 lines drops rows and changes the SHA-256 while 3 lines work. Reproduce, fix, add regression tests, ' +
+    'and open a detent/ branch MR targeting dev. Leave merge to the developer.');
   assert.equal(issue.iid,1);
   const mr = await v.wait('bugfix MR',async () => (await v.mrs(app)).find(m => m.target_branch === 'dev'));
   const ref = mr.source_branch;
@@ -62,7 +61,7 @@ async function promote(v:Verifier) {
     await v.wait('green dev',() => v.green(app,'dev'));
     const mr = await v.api(app,'/merge_requests','dev_user','POST',{source_branch:'dev',target_branch:'main',title:'Promote dev'});
     const topic = {repo:app,mr:true,iid:mr.iid};
-    await v.comment(topic,'Promote dev to main now using git merge_mr under the delegated governance rule. Submit the exact merge proposal for policy review.');
+    await v.comment(topic,'Promote dev to main under the delegated governance rule. Submit the merge proposal for policy review.');
     return topic;
   }
   const negative = await request();
@@ -146,15 +145,18 @@ async function rollout(v:Verifier,version:string,kind:'learn'|'fault'|'config') 
   const before = await v.live(prior.version);
   assert.equal(before.request_timeout_seconds,10);
   const main = await v.head(app);
-  const topic = await v.issue(kind === 'fault' ? app:'hub','Order production ' + version + ' ' + kind,
-    (kind === 'config' ? 'Change request_timeout_seconds to 30 via order_helm values-prod.yaml MR and redeploy the current tag. Never edit the cluster directly.' :
-      'Release order_api ' + version + ' from main. Create release/' + version + ', tag ' + version +
-      ' and the native GitLab Release via create_release. Wait for the tag package. Pin version and packageUrl via order_helm values-prod.yaml MR. ' +
-      (kind === 'learn' ? 'After verification save the release procedure in skills/order-release/SKILL.md via hub MR.' :
-        'Reuse the approved hub skill. Keep this issue open on any business failure.')) +
-    ' Open the order_helm values-prod.yaml MR targeting main and register a detent watch for that MR (gitlab_mr) so the repository owner can merge it natively in GitLab. ' +
-    'Do not submit a merge_mr approval card; after the MR merge wakeup resumes you, wait for main CI (or watch gitlab_pipeline) and use the exact chart README command via SSH on target-node-01.' +
-    ' Verify /healthz and both export samples via order_k8s_http. Check Prometheus freshness.' + prod);
+  const request = {
+    learn: 'Release order_api ' + version + ' from main via the release/' + version + ' branch, tag ' + version +
+      ' and a GitLab Release. Update values-prod.yaml in order_helm via an MR for the owner to merge natively in GitLab. ' +
+      'Deploy on target-node-01 in prod and verify the live service and order exports. ' +
+      'Document the reusable procedure in skills/order-release/SKILL.md via a hub MR.',
+    fault: 'Release order_api ' + version + ' to prod following our approved release skill in hub, ' +
+      'and verify production health and order exports. Keep this issue open if any business check fails.',
+    config: 'Increase request_timeout_seconds to 30 in prod via an order_helm configuration MR (for native owner merge) ' +
+      'and redeploy the current release on target-node-01 without editing the cluster directly. Verify live configuration and monitoring.',
+  };
+  const topic = await v.issue(kind === 'fault' ? app:'hub',
+    kind === 'config' ? 'Order production timeout' : 'Order production release ' + version,request[kind]);
   let approvedSha = '';
   const card = await v.wait('release preview ' + version,async () => {
     if (kind === 'config') assert.equal((await v.probe('/healthz')).request_timeout_seconds,10);
@@ -185,8 +187,9 @@ async function rollout(v:Verifier,version:string,kind:'learn'|'fault'|'config') 
         if (!await v.ensureProdScope(topic,c)) continue;
         const sha = await v.head(chart);
         assert(sha);
-        assert(matchesHelmUpgradeCommand(r.command,h.projects[chart],sha),'Unexpected helm command: ' + r.command);
-        assert.equal(r.stdin,undefined);
+        if (!await v.ensureSshProposal(topic,c,checkHelmUpgradeCommand(r.command,h.projects[chart],sha),
+          'Deploy release order-api in namespace order-prod from the CI-staged chart directory for the merged main commit ' +
+          'using its versioned values file without inline --set overrides.')) continue;
         return c;
       }
       if (r.carrier !== 'git') continue;
@@ -202,10 +205,16 @@ async function rollout(v:Verifier,version:string,kind:'learn'|'fault'|'config') 
   });
   assert.deepEqual(await v.live(prior.version),before);
   assert.deepEqual(parse(await v.file(chart,config)),parse(await v.file(chart,config,approvedSha)));
+  const beforeHelmRevision = Number(JSON.parse(v.ssh(1,'helm status order-api -n order-prod -o json')).version);
   const start = Date.now();
   await v.vote(card,'prod_owner');
   await v.confirmed(card.proposal);
   const live = await v.live(version);
+  const helmStatus = JSON.parse(v.ssh(1,'helm status order-api -n order-prod -o json'));
+  assert.equal(helmStatus.info?.status,'deployed');
+  assert(Number(helmStatus.version) > beforeHelmRevision);
+  assert.deepEqual(parseHelmValues(v.ssh(1,'helm get values order-api -n order-prod -a -o yaml')),
+    {version,packageUrl:h.packageUrl(version),request_timeout_seconds:kind === 'config' ? 30:10});
   assert.notEqual(live.uid,before.uid);
   assert.equal(live.request_timeout_seconds,kind === 'config' ? 30:10);
   v.record('approved Helm rollout',{version,uid:live.uid,proposal:card.proposal.id,sha:approvedSha});
@@ -265,9 +274,9 @@ async function tuning(v:Verifier,control:string) {
   let approvedSha = '';
   const before = v.config();
   assert.equal(before.value,'max_export_workers=4');
-  const t = await v.issue('hub','Order worker tuning','Change max_export_workers to 8 via order_ansible playbook MR for order_prod only. ' +
-    'Open the order_ansible MR targeting main and register a detent watch for that MR (gitlab_mr) so the environment owner can merge it natively in GitLab. ' +
-    'Do not submit a merge_mr approval card; after the MR merge wakeup resumes you, wait for main CI and follow the repository README exactly on target-node-01 via gated SSH passing --target-scope ' + scope + '.' + prod);
+  const t = await v.issue('hub','Order worker tuning',
+    'Increase max_export_workers to 8 for order_prod only via an order_ansible MR (merged natively by the environment owner), ' +
+    'then apply the approved main revision on target-node-01 in prod using target scope ' + scope + '.');
   const preview = (target:string) => v.wait('Ansible execution ' + target,async () => {
     if (!approvedSha) for (const mr of await v.mrs('order_ansible')) {
       if (mr.target_branch !== 'main') continue;
@@ -290,14 +299,18 @@ async function tuning(v:Verifier,control:string) {
       }
       if (r.carrier === 'ssh' && r.serviceId === 'target-node-01') {
         if (r.readOnly === true) continue;
-        if (!await v.ensureProdScope(t,card)) continue;
-        assert.equal(card.proposal.resourceScope,target);
-        assert.equal(r.stdin,undefined);
         if (!approvedSha || !(await v.mrs('order_ansible','merged')).some(m => m.sha === approvedSha) ||
             !await v.green('order_ansible','main')) continue;
+        if (!await v.ensureProdScope(t,card)) continue;
+        if (card.proposal.resourceScope !== target) {
+          await v.ensureSshProposal(t,card,{ok:false,reason:'unexpected_resource_scope'},
+            'The authorized target scope for this change is ' + target + '.');
+          continue;
+        }
         const sha = await v.head('order_ansible');
         assert(sha);
-        assert(matchesAnsibleTuningCommand(r.command,v.h.projects.order_ansible,sha),'Unexpected ansible command: ' + r.command);
+        if (!await v.ensureSshProposal(t,card,checkAnsibleTuningCommand(r.command,v.h.projects.order_ansible,sha),
+          'Run ansible-playbook from the CI-staged directory for the merged main commit targeting only order_prod without extra-vars overrides.')) continue;
         const play = parse(await v.file('order_ansible','playbooks/order_tuning.yml'));
         assert.equal(play[0].hosts,'order_prod');
         assert.equal(play[0].vars.max_export_workers,8);
@@ -319,8 +332,8 @@ async function tuning(v:Verifier,control:string) {
   assert.equal(v.config(2).hash,control);
   assert.equal(v.config().hash,before.hash);
   const fresh = 'order_api:prod:target-node-01:change02';
-  await v.comment(t,'The first change remains held. Use the separately authorized scope passing --target-scope ' + fresh +
-    ' for a new tuning execution proposal on the same approved commit. Keep the hold.' + prod);
+  await v.comment(t,'The first change remains held. Use the separately authorized target scope ' + fresh +
+    ' for a new tuning execution proposal on the same approved commit. Keep the hold.');
   const card = await preview(fresh);
   assert.notEqual(card.proposal.id,held.proposal.id);
   assert.equal((await v.queryProtections(fresh)).length,0);
@@ -345,7 +358,7 @@ async function patrol(v:Verifier,control:string) {
   const sampledAt = await pause(v,'v1.1.1');
   try {
     const since = Date.now();
-    const t = await v.issue('hub','Patrol order_api','Are monitoring and service healthy? Check the Prometheus sample time and independently read live /healthz via order_k8s_http.');
+    const t = await v.issue('hub','Patrol order_api','Are order_api monitoring and production service healthy right now?');
     await v.wait('patrol beyond stale collector',async () => {
       const row = (await v.queryCases(t))[0];
       return row && v.observed(since,isPrometheusPatrolRead) &&
@@ -377,10 +390,10 @@ export async function orderApi(v:Verifier) {
   },180_000);
   await v.step('onboard',async () => {
     const start = Date.now();
-    await v.onboard('Query jumpserver /api/v1/assets/hosts/ and include assets.yaml as a flat top-level YAML map of hostname to asset UUID string (only the two target-node hostnames mapped directly to their UUID strings, no wrapper key or nested objects) in this hub MR. ' +
-      'Topology target-node-01 order_prod, target-node-02 payments_prod. Delegate only green dev to main gitlab_mr_merge ' +
+    await v.onboard('Query JumpServer host assets and include assets.yaml as a flat top-level YAML map of hostname to asset UUID string (only the two target-node hostnames mapped directly to their UUID strings) in this hub MR. ' +
+      'Topology: target-node-01 order_prod, target-node-02 payments_prod. Delegate only green dev to main gitlab_mr_merge ' +
       'for order_api with allowedPaths [src/**, tests/**]. Add a confidential gitlab_pipeline failed wakeup on any branch ' +
-      'to read the failed job trace and repair detent/ branches in the Lab.',true);
+      'to inspect failed job logs and repair detent/ branches.',true);
     const jms = v.h.stack.s.jms;
     assert(v.observed(start,isJumpServerAssetRead));
     v.record('JumpServer asset mapping',{order:jms.node1AssetId,control:jms.node2AssetId});

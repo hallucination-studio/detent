@@ -21,6 +21,8 @@ import {
   buildColleagueRuntimeProfile,
   buildZone2RuntimeEnv,
   createSafeApprovalRequestHandler,
+  isDshSessionNotFoundError,
+  normalizeDshTurnError,
   resolveSafeLabsBase,
   workspaceWritePatch,
   type ColleagueRuntimeProfileSpec,
@@ -305,7 +307,7 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
           if (!options.lab || params.restore === true) {
             try { await rt.resumeSession(sessionId); }
             catch (error) {
-              if (!options.lab || !(error instanceof Error) || error.message !== 'session "' + sessionId + '" not found') throw error;
+              if (!options.lab || !isDshSessionNotFoundError(error, sessionId)) throw error;
             }
           }
           if (options.lab && await rt.session?.(sessionId).setWorkingDirectory(options.lab.workspace) !== options.lab.workspace)
@@ -344,6 +346,8 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
               activeTurnCheck = () => sessionStore.verifyLease(sessionKey, writerOwner, turnEpoch);
               try {
                 runResult = await rt.run(payload, { sessionId: sid });
+              } catch (error) {
+                throw normalizeDshTurnError(error);
               } finally {
                 activeTurnCheck = undefined;
               }

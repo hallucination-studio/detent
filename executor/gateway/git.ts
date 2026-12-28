@@ -5,13 +5,14 @@ import { EMPTY_REPO_REVISION, type GatewayActionRequest, type HubAutoApproveRule
 import { errorResponse, guardHeaders, send, type ExchangeResult, type WriteGuards } from '../exchange/http.ts';
 import type { Service } from '../keyring/index.ts';
 import { parseSafeJson } from '../seal.ts';
-import { gitReadPath, isHubRepo, isProtected, type HubRepoIds } from './classifier.ts';
+import { gitReadPath, isHubRepo, isProtected, matchesRepoIdentity, type HubRepoIds, type RepoAliases } from './classifier.ts';
 
 type GitRequest = Extract<GatewayActionRequest, { carrier: 'git' }>;
 type Merge = Extract<GitRequest, { action: 'merge_mr' }>;
 type Rule = Extract<HubAutoApproveRule, { kind: 'gitlab_mr_merge' }>;
 type GitOptions = WriteGuards & {
   binarySecrets?: () => readonly string[]; fetch?: typeof fetch; timeoutMs?: number; hubRepoIds?: HubRepoIds;
+  repoAliases?: RepoAliases;
 };
 type Fields = Record<string, unknown>;
 const record = (value: unknown): Fields => value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
@@ -96,8 +97,12 @@ async function mergeBaseline(s: Service<'git'>, req: Merge, options: GitOptions)
       mr.detailed_merge_status && mr.detailed_merge_status !== 'mergeable') throw Error('STALE');
   // A path alias must not turn a root-only merge into a project-owner approval.
   const targetId = mr.target_project_id ?? mr.project_id;
-  if (targetId !== undefined && isHubRepo(options.hubRepoIds, String(targetId)) && !isHubRepo(options.hubRepoIds, req.repo))
-    throw Error('HUB_REPO_ALIAS');
+  if (targetId !== undefined) {
+    const { hubRepoIds, repoAliases } = options;
+    if (isHubRepo(hubRepoIds, String(targetId), repoAliases) && !isHubRepo(hubRepoIds, req.repo, repoAliases))
+      throw Error('HUB_REPO_ALIAS');
+    if (repoAliases && !matchesRepoIdentity(req.repo, String(targetId), repoAliases)) throw Error('STALE');
+  }
   if (req.expectedTargetSha) {
     if (typeof mr.target_branch !== 'string') throw Error('STALE');
     const target = await readObject(s, root + '/repository/branches/' + enc(mr.target_branch), options);
@@ -106,14 +111,15 @@ async function mergeBaseline(s: Service<'git'>, req: Merge, options: GitOptions)
   return mr;
 }
 
-export async function verifyMergeRule(s: Service<'git'>, req: Merge, rule: Rule, hubRepoIds?: HubRepoIds) {
-  if (!s.readToken || s.provider !== 'gitlab' || String(req.repo) !== String(rule.repo) ||
-      isHubRepo(hubRepoIds, req.repo)) return false;
+export async function verifyMergeRule(s: Service<'git'>, req: Merge, rule: Rule, hubRepoIds?: HubRepoIds,
+  repoAliases?: RepoAliases) {
+  if (!s.readToken || s.provider !== 'gitlab' || !matchesRepoIdentity(req.repo, rule.repo, repoAliases) ||
+      isHubRepo(hubRepoIds, req.repo, repoAliases)) return false;
   const root = project(req.repo);
-  const mr = await mergeBaseline(s, req, {});
+  const mr = await mergeBaseline(s, req, { hubRepoIds, repoAliases });
   if (mr.source_branch !== rule.sourceBranch || mr.target_branch !== rule.targetBranch ||
       mr.source_project_id !== mr.target_project_id ||
-      isHubRepo(hubRepoIds, String(mr.target_project_id ?? mr.project_id))) return false;
+      isHubRepo(hubRepoIds, String(mr.target_project_id ?? mr.project_id), repoAliases)) return false;
   if (rule.requireGreenPipeline || rule.requiredJobs?.length) {
     const head = record(mr.head_pipeline ?? mr.pipeline);
     if (!Number.isSafeInteger(head.id) || Number(head.id) <= 0) return false;
@@ -165,7 +171,7 @@ async function pushBody(s: Service<'git'>, req: Extract<GitRequest, { action: 'p
 
 export async function executeGitAction(s: Service<'git'>, r: GitRequest, options: GitOptions = {}): Promise<ExchangeResult> {
   if (r.action === 'api_get') {
-    const path = gitReadPath(r.path);
+    const path = gitReadPath(r.path, s.provider);
     const full = r.repo !== undefined && !/^\/(?:projects|groups|repos)(?:\/|$)/.test(path)
       ? (s.provider === 'github' ? '/repos/' + String(r.repo).split('/').map(enc).join('/') : project(r.repo)) + path : path;
     return api(s, full, options, 'GET', undefined, r.query, r.responseMode);

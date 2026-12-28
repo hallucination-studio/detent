@@ -9,7 +9,7 @@ import { classification, visible, type ApprovalLocation, type ActionProposal,
 import { GitLabClient, internalNote, NotSent, signedReply, verifyReply, type Note, type Topic } from '../../gitlab/src/index.ts';
 import { assemble, signPreassembled, verifyPreassembled } from '../../gitlab/src/outbound.ts';
 import { caseIdentity, roomPartition, type Colleague, type Partition } from '../colleague.ts';
-import { parseDecisionBatch } from '../../gitlab/src/approvals.ts';
+import { isMalformedDecisionAttempt, MALFORMED_DECISION_HINT, parseDecisionBatch } from '../../gitlab/src/approvals.ts';
 import { createChannelEngine, tryDelegatedAutoApprove, type ChannelEngineOptions } from '../engine.ts';
 import {
   classifyReviewTier, formatChangeRequestPrompt, formatThreadCommentContext,
@@ -57,7 +57,7 @@ function reviewEvidence(item: Awaited<ReturnType<GitLabClient['getMergeRequest']
   const pipelineStatus = item.head_pipeline?.status ?? item.pipeline?.status;
   const changedPaths = paths.size ? [...paths] : undefined;
   const reviewTier = classifyReviewTier({
-    changedPaths, pipelineFailed: pipelineStatus === 'failed',
+    pipelineFailed: pipelineStatus === 'failed',
     diffLineCount: (diffStats?.additions ?? 0) + (diffStats?.deletions ?? 0),
   });
   return { baseSha: item.diff_refs?.base_sha, changedPaths, diffStats, pipelineStatus, reviewTier };
@@ -455,6 +455,9 @@ export function webhook(options: Options) {
       else await delivery.batchReply(proposalIds, kind, room, attrs.id, check, reason);
       return;
     }
+    if (isMalformedDecisionAttempt(original.body)) {
+      return respond(room, MALFORMED_DECISION_HINT, kind + '/' + attrs.id, verify, sourceNoteId, { fixedReply: true });
+    }
     if (options.requireMention && options.botUsername) {
       const escaped = options.botUsername.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const noteText = original.body;
@@ -475,7 +478,7 @@ export function webhook(options: Options) {
   }
 
   async function respond(room: Partition, input: string, key: string, verify: () => Promise<boolean>, sourceNoteId?: number,
-    opts?: { kind?: InboundEventKind; signal?: AbortSignal; priority?: PriorityTier }) {
+    opts?: { fixedReply?: boolean; kind?: InboundEventKind; signal?: AbortSignal; priority?: PriorityTier }) {
     const signal = opts?.signal;
     const projectId = Number(room.projectId);
     const [kind, iid] = room.topic.split('/');
@@ -568,6 +571,11 @@ export function webhook(options: Options) {
           throw error;
         }
       }
+      let settled = false;
+      if (opts?.fixedReply) {
+        await send(reply(input, 'sealed', 'done'), 'reply', 'sealed-done');
+        return;
+      }
       let effectiveInput = input;
       if (options.backfillHistory && sourceNoteId) {
         const priorNotes = await backfillVisibleHistory(client, projectId, topic, {
@@ -583,7 +591,6 @@ export function webhook(options: Options) {
       await syncIssueLabel(room, topic, 'working');
       let progress: Promise<void> | undefined;
       const started = Date.now();
-      let settled = false;
       let timer = setTimeout(heartbeat, 2000);
       const stopTimer = () => clearTimeout(timer);
       signal?.addEventListener('abort', stopTimer, { once: true });

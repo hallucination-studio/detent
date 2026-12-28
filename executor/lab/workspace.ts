@@ -17,6 +17,8 @@ import {
   computeSessionKey,
   computeThreadSessionKey,
   createSafeApprovalRequestHandler,
+  isDshSessionNotFoundError,
+  normalizeDshTurnError,
   resolveSafeLabsBase,
   selectIsolationDriver,
   workspaceWritePatch,
@@ -633,12 +635,15 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
         // Restore before a working-directory request can shadow the existing session.
         try { await dsh.resumeSession(sessionId); }
         catch (error) {
-          if (!(error instanceof Error) || error.message !== 'session "' + sessionId + '" not found') throw error;
+          if (!isDshSessionNotFoundError(error, sessionId)) throw error;
         }
       }
       if (memory && await dsh.session(sessionId).setWorkingDirectory(workspace) !== workspace)
         throw Error('WORKSPACE_MISMATCH');
-      runTurn = (input, sid) => dsh.run(input, { sessionId: sid });
+      runTurn = async (input, sid) => {
+        try { return await dsh.run(input, { sessionId: sid }); }
+        catch (error) { throw normalizeDshTurnError(error); }
+      };
     }
     return {
       sessionId,

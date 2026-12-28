@@ -268,6 +268,8 @@ const sqlServiceSpec = z.strictObject({
   maxBytes: z.int().positive().max(2 * 1024 * 1024).default(262144),
 });
 
+const flagName = z.string().regex(/^(?:-[a-zA-Z0-9]|--[a-zA-Z0-9][a-zA-Z0-9-]{0,62})$/);
+
 const cliServiceSpec = z.strictObject({
   kind: z.literal('cli'),
   id: idString,
@@ -276,9 +278,13 @@ const cliServiceSpec = z.strictObject({
   allowBundle: z.boolean().default(false),
   containerImage: z.string().regex(/^[a-zA-Z0-9][\w./:@-]{0,254}$/).optional(),
   containerNetwork: z.enum(['none', 'bridge', 'host']).default('bridge').optional(),
+  containerReadOnly: z.boolean().default(false),
   dockerBin: z.string().regex(/^\/[^\x00-\x1f\x7f\s]+$/).optional(),
   description: z.string().max(256).optional(),
   level: classification.default('internal'),
+  globalBooleanFlags: z.array(flagName).default([]),
+  globalValueFlags: z.array(flagName).default([]),
+  allowOutputFormatFlag: z.boolean().default(false),
   allowedSubcommands: z.array(z.string().regex(/^[a-zA-Z0-9._:-]{1,64}$/)).nonempty().optional(),
   readSubcommands: z.array(z.string().regex(/^[a-zA-Z0-9._:-]{1,64}$/)).default([
     'get', 'list', 'describe', 'status', 'version', 'diff', 'template', 'lint', 'check', 'plan', 'show',
@@ -318,6 +324,8 @@ export interface ServiceSummary {
   readonly readCommandPrefixes?: readonly string[];
   readonly readSubcommands?: readonly string[];
   readonly allowedSubcommands?: readonly string[];
+  readonly globalBooleanFlags?: readonly string[];
+  readonly globalValueFlags?: readonly string[];
 }
 
 export type RatchetTier = 'AUTO' | 'GATED' | 'DENY';
@@ -551,6 +559,9 @@ export interface SessionReadMark {
   readonly lastReadAt: string;
   readonly maxTaintLevel: Classification;
   readonly readCount: number;
+  readonly lastConfirmedMutationAt?: string;
+  readonly lastConfirmedProposalId?: string;
+  readonly pendingProposalIds?: readonly string[];
 }
 
 export interface ApprovalLocation {
@@ -732,6 +743,7 @@ export const watchSpecSchema = z.strictObject({
   projectId: z.union([z.int().positive(), z.string().min(1).max(256)]).optional(),
   repo: z.union([z.int().positive(), z.string().min(1).max(256)]).optional(),
   targetId: z.string().min(1).max(256),
+  targetKind: z.enum(['pipeline_id', 'ref', 'sha']).optional(),
   targetSha: z.string().regex(COMMIT_SHA_RE).optional(),
   path: z.string().startsWith('/').optional(),
   query: z.record(z.string(), z.string()).optional(),

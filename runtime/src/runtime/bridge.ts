@@ -16,23 +16,6 @@ export interface WaitSpec {
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-/**
- * Credential-free checkpoint for cross-restart handoffs.
- * Never holds tokens, passwords, connections, or cached permission snapshots.
- */
-interface TaskCheckpoint {
-  readonly taskId: string;
-  readonly sessionId: string;
-  readonly authorityRevision: number;
-  readonly objective: { readonly ref: string; readonly summary: string };
-  readonly baseline: readonly { readonly ref: string; readonly revision: string }[];
-  readonly candidates: readonly { readonly changeId: string; readonly digest: string }[];
-  readonly evidence: readonly { readonly checkId: string; readonly candidateDigest: string; readonly result: 'pass' | 'fail' | 'unknown' }[];
-  readonly pendingEffects: readonly { readonly effectId: string; readonly state: string }[];
-  readonly waits: readonly { readonly waitId: string; readonly kind: WaitSpec['kind']; readonly expiresAt: string }[];
-  readonly nextIntent?: { readonly ref: string; readonly summary: string };
-}
-
 type PublicActivityPhase =
   | 'inspecting'
   | 'editing'
@@ -234,15 +217,4 @@ export class RuntimeBridge {
     }
     return { waiting: true, wait: spec };
   }
-}
-
-/**
- * Runtime guard asserting a `TaskCheckpoint` contains zero credential material.
- */
-function assertCleanCheckpoint(checkpoint: TaskCheckpoint): TaskCheckpoint {
-  const serialized = JSON.stringify(checkpoint);
-  if (/(?:token|password|secret|api_?key|authorization|private.?key|-----BEGIN)/i.test(serialized)) {
-    throw Error('CHECKPOINT_CONTAINS_CREDENTIAL');
-  }
-  return checkpoint;
 }

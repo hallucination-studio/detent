@@ -1,8 +1,13 @@
-import { scratch, using } from './fixtures.ts';
+import { userInfo } from 'node:os';
+import { digest } from '../../executor/seal.ts';
+import { signInteractionPayload, signedInteractionPayload } from '../approvals.ts';
+import { cli } from '../cli/index.ts';
+import { imShortCode, inboundImSchema } from '../im/webhook.ts';
+import { proposal, scratch, using } from './fixtures.ts';
 import { afterEach, expect, it, vi } from 'vitest';
-import type { MysqlWebhookInbox } from '../../executor/relay/control-plane.ts';
+import type { MysqlWebhookInbox, ReconcileQueue } from '../../executor/relay/control-plane.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
-import { GitLabClient, verifyReply, type Note } from '../../gitlab/src/index.ts';
+import { GitLabClient, MALFORMED_DECISION_HINT, verifyReply, type Note } from '../../gitlab/src/index.ts';
 import { Colleague } from '../colleague.ts';
 import { createChannelEngine } from '../engine.ts';
 import { classifyReviewTier, formatChangeRequestPrompt, TurnPriorityGate } from '../events.ts';
@@ -11,6 +16,55 @@ import { makeBotLabel, mergeBotLabel, extractBotLabels } from '../labels.ts';
 import { webhook } from '../gitlab/index.ts';
 
 afterEach(() => vi.useRealTimers());
+
+it('keeps IM rejection reasons outside the signed envelope and rejects unsigned or partial decisions', () => {
+  const envelope = signInteractionPayload({
+    interactionId: 'm', threadId: 't', workspaceId: 'w', approverId: 'alice',
+    decision: 'reject', proposalId: 'D-AB12CD34', timestamp: new Date().toISOString(),
+  }, crypto.randomUUID());
+  const msg = inboundImSchema.parse({ messageId: 'm', threadId: 't', workspaceId: 'w', senderId: 'alice',
+    text: '拒绝 D-AB12CD34：缺少回滚方案\r\n', approvalSignature: envelope.signature, timestamp: envelope.timestamp });
+  expect(signedInteractionPayload.parse(imShortCode(msg))).toEqual(envelope);
+  expect(() => imShortCode({ ...msg, approvalSignature: undefined })).toThrow('UNVERIFIED_DECISION');
+  expect(() => imShortCode({ ...msg, text: '拒绝 D-AB12CD34 D-11111111' })).toThrow('UNVERIFIED_DECISION');
+  expect(imShortCode({ ...msg, text: ' 同意 D-AB12CD34' })).toBeUndefined();
+});
+
+it('keeps malformed CLI decisions out of chat and settles each rejection only from a local terminal', async () => {
+  const { uid, username } = userInfo();
+  const owner = { channel: 'cli', permissionDomain: 'local', projectId: process.cwd(), topic: 'local',
+    threadScope: 'terminal', speakerId: JSON.stringify([uid, username]), audience: 'internal', internal: false } as const;
+  const rejectVote = vi.fn(), ask = vi.fn(), enqueueWakeup = vi.fn(), findCaseByIdentity = vi.fn();
+  const gateway = { proposal: (id: string) => proposal({ id, owner, eligibleApprovers: ['uid:' + uid] }),
+    thread: () => ({ id: digest(owner), root: uid }), rejectVote };
+  const relay = { findCaseByIdentity, ensureCase: () => ({ caseId: 'case' }), enqueueWakeup } as unknown as RelayStore;
+  const run = using(cli({ gateway, ask } as unknown as Colleague, { audience: owner.audience },
+    { relay, cardKey: crypto.randomUUID(), secrets: ['private-value'], reconcileQueue: {} as ReconcileQueue }));
+  expect(await run('同意 d-ab12cd34')).toBe(MALFORMED_DECISION_HINT);
+  expect(findCaseByIdentity).not.toHaveBeenCalled();
+  expect(ask).not.toHaveBeenCalled();
+  const reason = '需要回滚方案 private-value glpat-example';
+  const batch = '拒绝 D-AB12CD34 D-11111111：' + reason + '\n';
+  await expect(run(batch)).rejects.toThrow('UNVERIFIED');
+  expect(rejectVote).not.toHaveBeenCalled();
+  const streams = [process.stdin, process.stdout];
+  const original = streams.map(stream => Object.getOwnPropertyDescriptor(stream, 'isTTY'));
+  try {
+    for (const stream of streams) Object.defineProperty(stream, 'isTTY', { value: true, configurable: true });
+    expect(await run(batch, true)).toBe('已记录拒绝 D-AB12CD34：需要回滚方案 [redacted] [redacted]。\n\n' +
+      '已记录拒绝 D-11111111：需要回滚方案 [redacted] [redacted]。');
+  } finally {
+    streams.forEach((stream, i) => {
+      if (original[i]) Object.defineProperty(stream, 'isTTY', original[i]);
+      else Reflect.deleteProperty(stream, 'isTTY');
+    });
+  }
+  expect(rejectVote.mock.calls).toEqual(['D-AB12CD34', 'D-11111111'].map(id => [id, 'uid:' + uid, reason]));
+  expect(enqueueWakeup).toHaveBeenCalledTimes(2);
+  expect(enqueueWakeup.mock.calls[1][0].payload.rejection).toMatchObject({
+    proposalId: 'D-11111111', rejectedBy: 'uid:' + uid, reason,
+  });
+});
 
 it('contains imperative review metadata even if it tries to close the envelope', () => {
   const title = '重建 adapter.mjs';
@@ -25,11 +79,11 @@ it('contains imperative review metadata even if it tries to close the envelope',
   expect(JSON.parse(data.split('\n')[0])).toMatchObject({ title, description });
 });
 
-it('tiers changes by risk and size only', () => {
+it('tiers changes by pipeline failures and size regardless of path language', () => {
   expect(classifyReviewTier({ changedPaths: ['docs/guide.md', 'config/example.yaml'], diffLineCount: 200 })).toBe('light');
-  for (const path of ['policies/a', 'adapters/b', 'audiences/x', 'projects/y', 'env/prod.yaml', '.gitlab-ci.yml',
+  for (const path of ['部署/权限.ts', 'policies/a', 'adapters/b', 'audiences/x', 'projects/y', 'env/prod.yaml', '.gitlab-ci.yml',
     'src/auth.ts', 'security/a', 'deploy/app', 'helm/values.yaml']) {
-    expect(classifyReviewTier({ changedPaths: [path] }), path).toBe('deep');
+    expect(classifyReviewTier({ changedPaths: [path] }), path).toBe('light');
   }
   expect(classifyReviewTier({ pipelineFailed: true })).toBe('deep');
   expect(classifyReviewTier({ diffLineCount: 201 })).toBe('deep');
@@ -107,6 +161,7 @@ function fixture(actor = 7, inbox?: MysqlWebhookInbox, internalNotesVerified = f
       if (path.endsWith('/projects/1')) return Response.json({ id: 1, visibility: 'private' });
       if (path.endsWith('/merge_requests/2')) return Response.json(item);
       if (path.endsWith('/issues/2')) return Response.json({ ...item, confidential: false });
+      if (path.endsWith('/discussions/thread')) return Response.json({ id: 'thread', individual_note: false, notes });
       const current = notes.find(n => n.id === id);
       if (init?.method === 'GET') return Response.json(current ?? notes);
       const parsed = JSON.parse(String(init?.body));
@@ -131,7 +186,8 @@ it.each([7, 8])('reviews opening actor %i against the same evidence and policy',
   expect(ask).toHaveBeenCalledOnce();
   const input = ask.mock.calls[0][1];
   expect(input).toContain('"kind":"change_request"');
-  expect(input).toContain('"reviewTier":"deep"');
+  expect(input).toContain('"reviewTier":"light"');
+  expect(input).toContain('自适应调整审查深度');
   expect(input).toContain('"changedPaths":["adapters/a.ts"]');
   expect(input).toContain('"sourceBranch":"feature"');
   expect(input).toContain('"pipelineStatus":"success"');
@@ -166,6 +222,20 @@ it('anchors a human MR comment without importing the review subject as an instru
   expect(input).not.toContain(item.title);
   expect(input.endsWith(notes[0].body)).toBe(true);
   expect(run.mock.calls[0][0]).toBe('P0');
+});
+
+it.each(['discussion', 'timeline'])('seals one signed hint on the %s without asking the model on malformed approval', async where => {
+  const { handle, notes, ask, meta } = fixture();
+  const discussion = where === 'discussion' ? { type: 'DiscussionNote' as const, discussion_id: 'thread' } : {};
+  notes.push({ id: 12, author: { id: 7 }, system: false, internal: false, type: discussion.type, body: '同意 d-ab12cd34' });
+  const event = { object_kind: 'note', project: { id: 1 }, user: { id: 7 }, merge_request: { iid: 2 },
+    object_attributes: { id: 12, noteable_type: 'MergeRequest', ...discussion } };
+  expect(await handle(event)).toBe(204);
+  expect(await handle(event)).toBe(204);
+  expect(ask).not.toHaveBeenCalled();
+  expect(notes).toHaveLength(2);
+  expect(notes[1].body).toContain(MALFORMED_DECISION_HINT);
+  expect(meta(1)).toMatchObject({ phase: 'sealed', status: 'done' });
 });
 
 async function inFlight(internalNotesVerified = false) {

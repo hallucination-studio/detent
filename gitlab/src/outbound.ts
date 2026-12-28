@@ -1,11 +1,15 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
+import { fromMarkdown } from 'mdast-util-from-markdown';
+import { defaultHandlers, toMarkdown } from 'mdast-util-to-markdown';
+import { gfmFromMarkdown, gfmToMarkdown } from 'mdast-util-gfm';
+import { gfm } from 'micromark-extension-gfm';
 import { z } from 'zod';
 import { redactOutbound } from './redact.ts';
 
-type Inline = { type: 'literal'; value: string } | { type: 'code'; value: string } |
-  { type: 'strong' | 'emphasis' | 'link'; children: Inline[]; target?: string };
-type Block = { type: 'line'; prefix: string; children: Inline[] } |
-  { type: 'fence'; language: string; value: string } | { type: 'row'; cells: Inline[][] };
+type Root = ReturnType<typeof fromMarkdown>;
+type RootContent = Root['children'][number];
+type Parent = Extract<Root | RootContent, { children: unknown[] }>;
+type Nodes = Root | RootContent;
 
 export interface ProseOptions { allowLocalRefs?: boolean }
 
@@ -35,92 +39,140 @@ function link(candidate: string, roots: readonly string[]) {
   } catch { return; }
 }
 
-// A bounded subset of GFM. Unknown syntax has no authority to introduce a destination.
-function parse(raw: string, links: ReadonlyMap<string, string>): Block[] {
-  let remaining = 3000;
-  function inline(line: string, depth = 0): Inline[] {
-    if (depth > 8) throw Error('DEPTH');
-    const nodes: Inline[] = [];
-    const token = /(?<![`\\])(`{1,16})(?!`)([^\n]{1,2048}?)(?<!`)\1(?!`)|(!?)\[([^[\]\n]{1,256})\]\(([^()\n]{1,1024})\)|(\*\*|\*)([^\n]{1,1024}?)\6|(?<![0-9A-Za-z_])(__|_(?!_))(?!\s)([^\n]{1,1024}?)(?<!\s)\8(?![0-9A-Za-z_])/g;
-    let start = 0;
-    for (const match of line.matchAll(token)) {
-      if (--remaining < 0) throw Error('NODES');
-      if (match.index > start) nodes.push({ type: 'literal', value: line.slice(start, match.index) });
-      const [whole, , code, image, label, path, stars, starred, underscores, underscored] = match;
-      if (code) nodes.push({ type: 'code', value: code });
-      else if (label) {
-        const target = !image && (links.get(path) ?? link(path, []));
-        if (target) nodes.push({ type: 'link', children: inline(label, depth + 1), target });
-        else nodes.push({ type: 'literal', value: label });
-      } else nodes.push({ type: (stars ?? underscores).length === 2 ? 'strong' : 'emphasis',
-        children: inline(starred ?? underscored, depth + 1) });
-      start = match.index + whole.length;
-    }
-    if (line.length > start) nodes.push({ type: 'literal', value: line.slice(start) });
-    return nodes;
-  }
-  const lines = raw.split('\n');
-  const blocks: Block[] = [];
-  let rows = 0;
-  for (let i = 0; i < lines.length; i++) {
-    if (--remaining < 0) throw Error('NODES');
-    const line = lines[i];
-    const fence = /^\s*(`{3,}|~{3,})(.*)$/.exec(line);
-    if (fence) {
-      const content: string[] = [];
-      const lang = fence[2].trim();
-      while (++i < lines.length) {
-        const closing = lines[i].trim();
-        if (closing.startsWith(fence[1]) && closing.split('').every(c => c === fence[1][0])) break;
-        content.push(lines[i]);
-      }
-      const language = 'js ts javascript typescript sh bash sql json yaml python go diff rust text'.split(' ').includes(lang) ? lang : 'text';
-      const value = content.join('\n');
-      const active = ['mermaid', 'plantuml', 'glql'].includes(lang.toLowerCase().split(/\s/)[0]);
-      blocks.push({ type: 'fence', language, value: active ? proseLine(plain(value)) : value });
-    } else if (line.startsWith('|') && line.endsWith('|')) {
-      const cells = line.slice(1, -1).split('|');
-      if (cells.length > 16 || ++rows > 200) throw Error('TABLE');
-      blocks.push({ type: 'row', cells: cells.map(cell => inline(cell)) });
-    } else {
-      rows = 0;
-      const prefix = /^(?:[ \t]*>[ \t]*)*(?:[ \t]*(?:[-*+]|\d{1,6}[.)]|#{1,6})[ \t]+)?/.exec(line)![0];
-      if (prefix.split('>').length > 9) throw Error('DEPTH');
-      blocks.push({ type: 'line', prefix: prefix.replace(/#{1,6}(?=\s)/, '###'), children: inline(line.slice(prefix.length)) });
-    }
-  }
-  return blocks;
-}
-
 function proseLine(value: string) {
   return value.replace(/^([ \t>\\]*(?:(?:[-*+]|\d+[.)])\s+)?)(\/)/gm, '$1&#47;')
     .replace(/!\s*(?=\[)/g, '！').replace(/\]\s*:(?=\s*\S)/g, '］：');
 }
 
-function delimiter(value: string, min: number) {
-  return '`'.repeat(Math.max(min, ...Array.from(value.matchAll(/`+/g), m => m[0].length + 1)));
+const languages = new Set('js ts javascript typescript sh bash sql json yaml python go diff rust text'.split(' '));
+const gfmOutput = gfmToMarkdown({ tablePipeAlign: false, tableCellPadding: false });
+const writeTable = gfmOutput.extensions?.find(ext => ext.handlers?.table)?.handlers?.table;
+
+// GFM splits cells before parsing spans. Protect pipes identified by CommonMark,
+// including in the header, without interpreting backticks in fenced code.
+function prepareTables(source: string, pipe: string) {
+  if (!source.includes('|')) return source;
+  const pieces: string[] = [];
+  let cursor = 0;
+  const separated = new Set<Nodes>();
+  function visit(node: Nodes, item?: Nodes) {
+    const start = node.position?.start.offset, end = node.position?.end.offset;
+    if (start !== undefined && end !== undefined) {
+      if (node.type === 'inlineCode' && node.value.includes('|') &&
+          !node.value.includes('\n') && !source.slice(start, end).includes('\n')) {
+        pieces.push(source.slice(cursor, start), source.slice(start, end).replace(/(?<!\\)\|/g, pipe));
+        cursor = end;
+      }
+      // A flush-left table immediately after a list is otherwise a lazy continuation.
+      if (item && !separated.has(item) && node.type === 'text') {
+        const offset = source.slice(start, end).indexOf('\n|');
+        if (offset >= 0) {
+          separated.add(item);
+          pieces.push(source.slice(cursor, start + offset), '\n');
+          cursor = start + offset;
+        }
+      }
+    }
+    if ('children' in node) for (const child of node.children) visit(child, node.type === 'listItem' ? node : item);
+  }
+  visit(fromMarkdown(source));
+  return pieces.join('') + source.slice(cursor);
 }
 
-function serialize(ast: Block[], options?: ProseOptions) {
-  function render(nodes: Inline[]): string {
-    return nodes.map(node => {
-      if (node.type === 'literal') return plain(node.value, options).replace(/`/g, 'ˋ').replace(/~{3,}/g, '…').replace(/\\+$/, '＼');
-      if (node.type === 'code') {
-        const ticks = delimiter(node.value, 1);
-        if (ticks.length >= 3) return plain(node.value, options).replace(/`/g, 'ˋ');
-        return ticks + node.value + ticks;
+function renderMarkdown(source: string, links: ReadonlyMap<string, string>, options?: ProseOptions) {
+  const pipe = source.includes('\uE000') ? randomUUID() : '\uE000';
+  const normalized = prepareTables(source, pipe);
+  const lines = normalized.split('\n');
+  const tree = fromMarkdown(normalized, { extensions: [gfm()], mdastExtensions: [gfmFromMarkdown()] });
+  function clean(node: RootContent, depth: number, quotes: number): RootContent[] {
+    if (node.type === 'blockquote') quotes++;
+    if (depth > 48 || quotes > 8) throw Error('DEPTH');
+    if (node.type === 'table' && (node.children.length > 200 || node.children.some(row => row.children.length > 16))) {
+      if (!node.position) throw Error('MISSING_TABLE_RANGE');
+      const raw = normalized.slice(node.position.start.offset, node.position.end.offset).replaceAll(pipe, '|');
+      return [{ type: 'code', lang: 'text', value: proseLine(plain(raw, options)) }];
+    }
+    if ('children' in node) cleanChildren(node, depth + 1, quotes);
+    switch (node.type) {
+      case 'heading':
+        if (node.depth < 3) node.depth = 3;
+        break;
+      case 'link': {
+        const target = links.get(node.url) ?? link(node.url, []);
+        if (!target) return node.children;
+        node.url = target;
+        node.title = null;
+        break;
       }
-      if (node.type === 'link') return '[' + render(node.children) + '](' + node.target + ')';
-      const marker = node.type === 'strong' ? '**' : '*';
-      return marker + render(node.children) + marker;
-    }).join('');
+      case 'linkReference': return node.children;
+      case 'image': case 'imageReference':
+        return [{ type: 'text', value: proseLine(plain(redactOutbound(node.alt ?? '', [], true), options)) }];
+      case 'definition': case 'footnoteDefinition': case 'footnoteReference': case 'html': return [];
+      case 'code': {
+        const lang = node.lang?.toLowerCase() ?? '';
+        if (['mermaid', 'plantuml', 'glql'].includes(lang)) node.value = proseLine(plain(node.value, options));
+        node.lang = languages.has(lang) ? lang : 'text';
+        node.meta = null;
+        break;
+      }
+      case 'inlineCode':
+        node.value = node.value.replaceAll(pipe, '|');
+        break;
+      case 'text':
+        node.value = proseLine(plain(redactOutbound(node.value, [], true), options));
+        break;
+    }
+    return [node];
   }
-  return ast.map(block => {
-    if (block.type === 'line') return proseLine(block.prefix + render(block.children));
-    if (block.type === 'row') return '|' + block.cells.map(cell => proseLine(render(cell))).join('|') + '|';
-    const fence = delimiter(block.value, 3);
-    return fence + block.language + '\n' + block.value + '\n' + fence;
-  }).join('\n');
+  function cleanChildren(parent: Parent, depth: number, quotes: number) {
+    parent.children = parent.children.flatMap(child => clean(child, depth, quotes));
+  }
+  cleanChildren(tree, 0, 0);
+  return toMarkdown(tree, {
+    extensions: [gfmOutput], bullet: '-', emphasis: '*', strong: '*', fence: '`',
+    join: [(left, right) => {
+      if ((left.type === 'blockquote' || left.type === 'list') && (right.type === 'list' || right.type === 'table') &&
+          left.position && right.position && (right.type === 'table' || left.position.end.line + 1 === right.position.start.line)) return 0;
+    }],
+    handlers: {
+      text(node, parent, state, info) {
+        let text = defaultHandlers.text(node, parent, state, info)
+          .replace(/\\\[(redacted|private|workspace|链接已移除)\]/g, '[$1]')
+          .replaceAll('\\&#47;', '&#47;');
+        if (node.position) {
+          const { start, end } = node.position;
+          // Restore literal identifiers only when the parser didn't decode author escapes or entities.
+          if (text.includes('\\_') && normalized.slice(start.offset, end.offset) === node.value)
+            text = text.replace(/(?<=[\w\s]|^)\\_|\\_(?=[\w\s]|$)/g, '_');
+          // CommonMark discards indentation on lazy paragraph continuations.
+          if (parent?.type === 'paragraph' && text.includes('\n&#47;')) {
+            text = text.split('\n').map((line, i) => {
+              if (!i || !line.startsWith('&#47;')) return line;
+              const indent = /^ {1,3}(?=\/|&#47;)/.exec(lines[start.line - 1 + i])?.[0];
+              return (indent ?? '') + line;
+            }).join('\n');
+          }
+        }
+        return info.after.startsWith('[') ? text.replace(/\\?!$/, '！') : text;
+      },
+      table(node, parent, state, info) {
+        if (!writeTable) throw Error('MISSING_GFM_TABLE_HANDLER');
+        const lines = writeTable(node, parent, state, info).split('\n');
+        lines[1] = lines[1].replace(/-+/g, '---');
+        return lines.join('\n');
+      },
+    },
+  }).trimEnd().replaceAll('<!--', '＜!--').replaceAll('-->', '--＞');
+}
+
+function inertText(value: string, limit: number, options?: ProseOptions) {
+  const suffix = '\n…（内容已裁剪）';
+  const text = proseLine(plain(value, options)).replace(/([\\`*_{}[\]()#+.!|~>])/g, '\\$1')
+    .replaceAll('&\\#47;', '&#47;');
+  const bytes = Buffer.from(text);
+  const end = limit - Buffer.byteLength(suffix) - 1;
+  const boundary = bytes.length > end ? bytes.lastIndexOf('\n\n', end) : -1;
+  return bytes.subarray(0, boundary > 0 ? boundary : end).toString().replace(/�$/, '') + suffix;
 }
 
 function markdown(raw: string, roots: readonly string[], options?: ProseOptions, maxBytes = 65536) {
@@ -129,10 +181,11 @@ function markdown(raw: string, roots: readonly string[], options?: ProseOptions,
   // Only parsed link destinations can recover a trusted private host after global redaction.
   const links = new Map<string, string>();
   const clean = input.replaceAll('\0', '\ufffd').replace(/\r\n?/g, '\n');
+  const prefix = randomUUID();
   const masked = clean.replace(/\]\((https?:\/\/[^()\n]{1,1016})\)/gi, (whole, candidate) => {
     const target = link(candidate, roots);
     if (!target) return whole;
-    const slot = '\0' + links.size + '\0';
+    const slot = prefix + '-' + links.size;
     links.set(slot, target);
     return '](' + slot + ')';
   });
@@ -141,12 +194,12 @@ function markdown(raw: string, roots: readonly string[], options?: ProseOptions,
   let safe: string;
   try {
     if (oversized || Buffer.byteLength(normalized) > maxBytes) throw Error('SIZE');
-    safe = serialize(parse(normalized, links), options);
+    safe = renderMarkdown(normalized, links, options);
+    if (Buffer.byteLength(safe) >= maxBytes) throw Error('SIZE');
   } catch {
-    safe = proseLine(plain(Buffer.from(normalized).subarray(0, maxBytes / 2).toString(), options).replace(/([\\`*_{}[\]()#+.!|~>])/g, '\\$1'));
-    if (oversized || safe.length < normalized.length) safe += '\n…（内容已裁剪）';
+    safe = inertText(normalized, maxBytes, options);
   }
-  return safe.replace(/\0\d+\0/g, '[链接已移除]').replaceAll('\0', '');
+  return safe.replace(new RegExp(prefix + '-\\d+', 'g'), '[链接已移除]');
 }
 
 const issued = new WeakSet<object>();

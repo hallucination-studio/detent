@@ -1,3 +1,8 @@
+const octet = String.raw`(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)`;
+const privateIPv4 = new RegExp(
+  String.raw`(?<!\d\.|\d)(?:(?:10|127)(?:\.${octet}){3}|` +
+  String.raw`(?:192\.168|169\.254|172\.(?:1[6-9]|2\d|3[01]))(?:\.${octet}){2})(?!\.\d|\d)`, 'g');
+
 const paginationToken = '(?:next(?:_?(?:continuation|page))?|continuation|page|cursor)_?token';
 // Exempt only the cursor key so credentials in its value still go through the same filters.
 const secretAssignment = new RegExp(
@@ -21,7 +26,7 @@ export function redactOutbound(text: string, extraSecrets: readonly string[] = [
   const clean = redactSecretsOnly(text, extraSecrets)
     .replace(/(?:\[?(?:(?:0:){0,6}::1|(?:0:){7}1|f[cd][a-f0-9]{2}:[a-f0-9:]+|fe[89ab][a-f0-9]:[a-f0-9:%]+)\]?)(?![\da-f:])/gi, '[private]')
     .replace(/\b(?:localhost|[\w.-]+\.(?:internal|local|cluster\.local))\b/gi, '[private]')
-    .replace(/\b(?:10|127|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254)(?:\.\d{1,3}){2,3}\b/g, '[private]')
+    .replace(privateIPv4, '[private]')
     .replace(/\/(?:etc\/(?:passwd|shadow|group|gshadow|sudoers(?:\.d)?|ssh|ssl|pki|kubernetes|rancher|docker|containerd|systemd|detent|hosts|hostname|resolv\.conf)(?:\/|\b)|root\/|var\/run\/|run\/secrets\/|proc\/|workspace\/|opt\/dsh\/)[^\s"'<>()[\]`,;，。；：！？、“”‘’（）【】]*/g, '[workspace]')
     .replace(/\/(?:private\/var\/folders\/|(?:private\/)?tmp\/detent-|Users\/|home\/)[^\s"'<>()[\]`,;，。；：！？、“”‘’（）【】]*/g, '[workspace]');
   return literal ? clean : clean.replace(/(^|\n)(\s*)\/(?=\w)/g, '$1$2&#47;');

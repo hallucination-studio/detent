@@ -48,7 +48,6 @@ export async function errorResponse(response: Response, limit = 262144, text = f
   return { status: response.status, headers: response.headers, data: raw || null, ...(truncated && { truncated }) };
 }
 
-const PAGINATION_CURSOR_KEY = /^(?:(?:next|prev(?:ious)?|continuation|page|resume)[_-]?(?:page[_-]?)?(?:token|cursor)|(?:next[_-]?continuation|cursor)[_-]?token)$/i;
 const SAFE_CONTENT_TYPE = /^[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*\/[a-zA-Z0-9][a-zA-Z0-9!#$&^_.+-]*(?:\s*;\s*[a-zA-Z0-9._-]+=[a-zA-Z0-9._-]+)*$/;
 
 async function readTail(response: Response, maxBytes: number, secrets: readonly string[]) {
@@ -125,14 +124,34 @@ async function tlsRequest(
   });
 }
 
-export function scrub(value: unknown, secrets: readonly string[]): unknown {
-  if (typeof value === 'string') return redactSecretsOnly(value, secrets);
-  if (Array.isArray(value)) return value.map(v => scrub(v, secrets));
+const nonCredentialTokens = new Set([
+  'page', 'next', 'prev', 'previous', 'continuation', 'cursor', 'resume', 'sync', 'cancel', 'cancellation',
+  'prompt', 'completion', 'input', 'output', 'total', 'cached', 'reasoning', 'max', 'min', 'num', 'count',
+  'budget', 'limit', 'used', 'remaining', 'lexer', 'syntax', 'ast',
+]);
+
+function isSensitiveCredentialKey(key: string): boolean {
+  const parts = key.replace(/([a-z0-9])([A-Z])/g, '$1_$2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const last = parts.at(-1), prev = parts.at(-2);
+  if (last === 'token' || last === 'tokens') return !prev || !nonCredentialTokens.has(prev);
+  if (!last || ['has', 'is', 'requires', 'require', 'allow', 'allows', 'enable', 'enabled', 'disable',
+    'disabled', 'count', 'total', 'max', 'min', 'num'].includes(parts[0])) return false;
+  if (['password', 'passwd', 'passphrase', 'secret', 'secrets', 'apikey', 'privatekey', 'secretkey', 'accesskey',
+    'signingkey', 'clientsecret', 'webhooksecret', 'authtoken', 'accesstoken', 'refreshtoken', 'idtoken',
+    'bearertoken', 'sessiontoken', 'privatetoken', 'bottoken', 'apitoken', 'authorization', 'cookie', 'cookies',
+    'credential', 'credentials'].includes(last)) return true;
+  return last === 'key' && prev !== undefined && ['private', 'api', 'secret', 'access', 'signing', 'client', 'master',
+    'encryption', 'ssh', 'tls', 'hmac'].includes(prev);
+}
+
+export function scrub(value: unknown, secrets: readonly string[], forceMaskStrings = false): unknown {
+  if (typeof value === 'string') return forceMaskStrings ? '[redacted]' : redactSecretsOnly(value, secrets);
+  if (Array.isArray(value)) return value.map(v => scrub(v, secrets, forceMaskStrings));
   if (!value || typeof value !== 'object') return value;
-  return Object.fromEntries(Object.entries(value)
-    .filter(([k]) => PAGINATION_CURSOR_KEY.test(k) ||
-      !/(?:token|password|secret|private[_-]?key|api[_-]?key|authorization|cookie|credential|passphrase)$/i.test(k))
-    .map(([k, v]) => [redactSecretsOnly(k, secrets), scrub(v, secrets)]));
+  return Object.fromEntries(Object.entries(value).map(([k, v]) => {
+    const cleanKey = redactSecretsOnly(k, secrets);
+    return [cleanKey, scrub(v, secrets, forceMaskStrings || isSensitiveCredentialKey(k))];
+  }));
 }
 
 const forbidden = /^(?:authorization|cookie|host|content-length|transfer-encoding|connection|keep-alive|te|trailer|upgrade|expect|forwarded|via|private-token|job-token|x-api-key|x-auth-token|x-(?:http-)?method(?:-override)?|x-original-url|x-rewrite-url|if-match|idempotency-key|x-detent-.*|proxy-.*|x-forwarded-.*|x-amz-(?:security-token|date|content-sha256|credential|signature|algorithm|signedheaders|expires))$/i;

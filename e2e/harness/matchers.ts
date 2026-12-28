@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { parse as parseBash, type Command, type PipelineNode, type Statement, type Word, type WordPart } from 'unbash';
 import { parse } from 'yaml';
 import { z } from 'zod';
 
@@ -10,58 +11,11 @@ export interface ObservedRead {
   at: number;
 }
 
-// Only literal arguments and a top-level && separator are needed for the staged commands.
-export function tokenizeShellSegments(command: string): string[][] | undefined {
-  if (/[\x00-\x08\x0a-\x1f\x7f]/.test(command)) return undefined;
-  const segments: string[][] = [];
-  let args: string[] = [];
-  let token = '';
-  let started = false;
-  let quote = '';
-  function finishToken() {
-    if (started) args.push(token);
-    started = false;
-    token = '';
-  }
-  for (let i = 0; i < command.length; i++) {
-    const ch = command[i];
-    if (quote === "'") {
-      if (ch === "'") quote = '';
-      else token += ch;
-    } else if (ch === '$' || ch === '`') {
-      return undefined;
-    } else if (ch === '\\') {
-      const next = command[i + 1];
-      if (next === undefined) return undefined;
-      if (quote && next !== '"' && next !== '\\') token += ch;
-      else token += command[++i];
-      started = true;
-    } else if (quote === '"') {
-      if (ch === '"') quote = '';
-      else token += ch;
-    } else if (ch === '"' || ch === "'") {
-      quote = ch;
-      started = true;
-    } else if (ch === ' ' || ch === '\t') {
-      finishToken();
-    } else if (ch === '&' && command[i + 1] === '&') {
-      finishToken();
-      if (!args.length) return undefined;
-      segments.push(args);
-      args = [];
-      i++;
-    } else if (';|&><'.includes(ch)) {
-      return undefined;
-    } else {
-      token += ch;
-      started = true;
-    }
-  }
-  if (quote) return undefined;
-  finishToken();
-  if (!args.length) return undefined;
-  segments.push(args);
-  return segments;
+export type SshCheckResult = { ok: true } | { ok: false; reason: string };
+
+class ShellRejection extends Error {}
+function reject(reason: string): never {
+  throw new ShellRejection(reason);
 }
 
 function resolveUnder(baseDir: string, candidate: string, cwd?: string): string {
@@ -71,14 +25,212 @@ function resolveUnder(baseDir: string, candidate: string, cwd?: string): string 
   return baseDir === '/' || path === baseDir || path.startsWith(baseDir + '/') ? path : '';
 }
 
-function stagedCommand(command: string, dir: string) {
-  const segments = tokenizeShellSegments(command);
-  if (!segments) return undefined;
-  if (segments.length === 1) return { args: segments[0], cwd: undefined };
-  const [cd, args] = segments;
-  if (segments.length !== 2 || cd.length !== 2 || cd[0] !== 'cd' || resolveUnder('/', cd[1]) !== dir)
+function wordValue(word: Word, vars: ReadonlyMap<string, string>, assignment = false): string {
+  function partValue(part: WordPart, quoted: boolean): string {
+    switch (part.type) {
+      case 'Literal': case 'SingleQuoted': case 'AnsiCQuoted':
+        return part.value;
+      case 'DoubleQuoted':
+        return part.parts.map(child => partValue(child, true)).join('');
+      case 'SimpleExpansion': case 'ParameterExpansion': {
+        if (part.type === 'ParameterExpansion' && (part.prefix || part.index || part.operation))
+          reject('unsupported_shell_expansion');
+        const name = part.type === 'SimpleExpansion' ? part.text.slice(1) : part.parameter;
+        const value = vars.get(name);
+        if (!/^[A-Za-z_]\w*$/.test(name) || value === undefined) reject('unresolved_variable');
+        // Unquoted substitutions must still produce exactly one argument.
+        if (!quoted && (!value || /[\s*?[]/.test(value))) reject('unsupported_shell_expansion');
+        return value;
+      }
+      default:
+        reject('unsupported_shell_expansion');
+    }
+  }
+  const value = word.parts?.map(part => partValue(part, assignment)).join('') ?? word.value;
+  if (value.includes('\0') || value.length > 8192) reject('unsupported_shell_expansion');
+  return value;
+}
+
+function checkRedirects(cmd: Command, vars: ReadonlyMap<string, string>) {
+  for (const redir of cmd.redirects) {
+    if (redir.type !== 'Redirect' || !redir.target || redir.descriptor?.type === 'FileDescriptorVariable')
+      reject('unsafe_redirection');
+    const target = wordValue(redir.target, vars);
+    if (redir.operator === '>&' && ['1', '2'].includes(target)) continue;
+    if (['>', '>>', '&>'].includes(redir.operator) && target === '/dev/null') continue;
+    reject('unsafe_redirection');
+  }
+}
+
+function checkSet(args: string[], errexit: boolean, deployed: boolean) {
+  if (!args.length) reject('unsafe_shell_options');
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i];
+    if (flag === '+x') continue;
+    if (flag === '+e' || flag === '+o') {
+      if (deployed || (flag === '+o' && args[++i] !== 'errexit')) reject('unsafe_shell_options');
+      errexit = false;
+      continue;
+    }
+    if (!/^-(?:[euxE]+o?|o)$/.test(flag)) reject('unsafe_shell_options');
+    if (flag.includes('e')) errexit = true;
+    if (flag.endsWith('o')) {
+      const option = args[++i];
+      if (!['errexit', 'nounset', 'pipefail', 'errtrace'].includes(option)) reject('unsafe_shell_options');
+      if (option === 'errexit') errexit = true;
+    }
+  }
+  return errexit;
+}
+
+function ctlInvocation(name: string, args: string[], cwd?: string) {
+  if (['sh', '/bin/sh', 'bash', '/bin/bash'].includes(name)) {
+    let i = 0;
+    while (['-e', '-u', '-eu'].includes(args[i])) i++;
+    if (!args[i] || args[i].startsWith('-')) reject('unsafe_script_invocation');
+    name = args[i];
+    args = args.slice(i + 1);
+  } else if (!name.includes('/')) {
+    // A bare executable is searched on PATH, even after cd.
     return undefined;
-  return { args, cwd: dir };
+  }
+  const path = resolveUnder('/opt/quota-ledger', name, cwd);
+  return path ? { path, args } : undefined;
+}
+
+function inspection(name: string, args: string[], cwd?: string): boolean {
+  switch (name) {
+    case 'pwd': case 'true': case ':': case 'echo': case 'ls': case 'stat': case 'cat': case 'head': case 'tail':
+      return true;
+    case 'printf': {
+      // Bash printf -v and %n (including length/positional modifiers like %ln, %hn, %1$n) mutate variables.
+      if (args[0]?.startsWith('-') && args[0] !== '--') return false;
+      const fmt = (args[args[0] === '--' ? 1 : 0] ?? '').replaceAll('%%', '');
+      return [...fmt.matchAll(/%[^a-zA-Z%]*(.?)/g)].every(m =>
+        /^%[-+ #0]*(?:\d+)?(?:\.\d+)?[sbqdiuoxXfFeEgGc]$/.test(m[0]));
+    }
+    case 'test': case '[':
+      if (name === '[' && args.pop() !== ']') return false;
+      return (args.length === 2 && /^-[dferxsnz]$/.test(args[0])) ||
+        (args.length === 3 && ['=', '!='].includes(args[1]));
+    case 'helm': case 'kubectl': {
+      if (args.some(arg => /^--(?:kubeconfig|kube-.*|post-renderer.*|server|token|context|profile|profile-output|log-file|log-dir)(?:=|$)|^-s/.test(arg)))
+        return false;
+      let i = 0;
+      while (args[i] === '-n' || args[i] === '--namespace' || /^(-n|--namespace)=/.test(args[i]))
+        i += args[i].includes('=') ? 1 : 2;
+      if (name === 'helm') return ['status', 'get', 'history', 'list', 'ls', 'version'].includes(args[i]);
+      return ['get', 'describe', 'logs', 'version'].includes(args[i]) ||
+        (args[i] === 'rollout' && ['status', 'history'].includes(args[i + 1]));
+    }
+    default: {
+      const ctl = ctlInvocation(name, args, cwd);
+      return ctl?.path === '/opt/quota-ledger/ctl.sh' && ctl.args.length === 1 && ctl.args[0] === 'status';
+    }
+  }
+}
+
+const unsafeVariable = /^(?:PATH|LD_.*|DYLD_.*|KUBECONFIG|HELM_.*|ANSIBLE_.*|SSH_.*|GIT_.*|CURL_.*|HTTP_PROXY|HTTPS_PROXY|ALL_PROXY|NO_PROXY|IFS|CDPATH|ENV|BASH.*|PS[014]|HOME|PWD|OLDPWD|RANDOM|SECONDS|LINENO|_)$/i;
+type TargetCheck = (name: string, args: string[], cwd?: string) => void;
+
+function checkScript(command: string, checkTarget: TargetCheck): SshCheckResult {
+  if (!command.trim() || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(command))
+    return { ok: false, reason: 'invalid_shell_syntax' };
+  const vars = new Map<string, string>();
+  let cwd: string | undefined;
+  let errexit = false;
+  let deployed = false;
+  let conditional = false;
+  let changedCwd = false;
+  const conditionalVars = new Set<string>();
+
+  function step(cmd: Command, stage: 'single' | 'source' | 'filter') {
+    checkRedirects(cmd, vars);
+    if (!cmd.name) {
+      if (stage !== 'single') reject('unsafe_pipeline');
+      for (const item of cmd.prefix) {
+        if (item.type !== 'Assignment') continue;
+        if (item.index || item.value.type === 'ArrayValue' || unsafeVariable.test(item.name))
+          reject('unsafe_assignment');
+        if (item.append && !vars.has(item.name)) reject('unresolved_variable');
+        const value = wordValue(item.value, vars, true);
+        vars.set(item.name, (item.append ? vars.get(item.name)! : '') + value);
+        if (conditional) conditionalVars.add(item.name);
+      }
+      return;
+    }
+    if (cmd.prefix.some(item => item.type === 'Assignment')) reject('environment_override_not_allowed');
+    const name = wordValue(cmd.name, vars).replace(/^\/usr\/(?:local\/)?bin\/(helm|kubectl|ansible-playbook)$/, '$1');
+    const args = cmd.args.map(arg => {
+      if (arg.type !== 'Word') reject('unsafe_assignment');
+      return wordValue(arg, vars);
+    });
+    if (stage === 'filter') {
+      if (!['cat', 'head', 'tail', 'grep', 'jq', 'wc'].includes(name)) reject('unsafe_pipeline');
+      return;
+    }
+    if (inspection(name, args, cwd)) return;
+    if (stage !== 'single') reject('unsafe_pipeline');
+    if (name === 'set') {
+      const next = checkSet(args, errexit, deployed);
+      // A conditional set must leave errexit enabled on both the taken and skipped paths.
+      errexit = conditional ? errexit && next : next;
+      return;
+    }
+    if (name === 'cd') {
+      if (args[0] === '--') args.shift();
+      if (args.length !== 1 || args[0].startsWith('-')) reject('invalid_directory');
+      cwd = resolveUnder('/', args[0], cwd);
+      if (!cwd) reject('invalid_directory');
+      changedCwd = true;
+      return;
+    }
+    checkTarget(name, args, cwd);
+    if (deployed) reject('multiple_mutating_commands');
+    deployed = true;
+  }
+
+  function pipeline(node: PipelineNode) {
+    if (node.type === 'Command') return step(node, 'single');
+    if (node.type !== 'Pipeline') reject('compound_control_flow_not_allowed');
+    if (node.prefixes.length || node.operators.some(op => op !== '|')) reject('unsafe_pipeline');
+    node.commands.forEach((cmd, i) => {
+      if (cmd.type !== 'Command') reject('compound_control_flow_not_allowed');
+      step(cmd, i === 0 ? 'source' : 'filter');
+    });
+  }
+
+  function statement(stmt: Statement) {
+    if (stmt.background) reject('background_execution_not_allowed');
+    const node = stmt.command;
+    changedCwd = false;
+    if (node.type !== 'AndOr') {
+      pipeline(node);
+      if (changedCwd && !errexit) cwd = undefined;
+      return;
+    }
+    if (node.operators.some(op => op !== '&&')) reject('or_branching_not_allowed');
+    conditionalVars.clear();
+    node.commands.forEach((child, i) => {
+      conditional = i > 0;
+      pipeline(child);
+    });
+    conditional = false;
+    // A leading cd in an && list is exempt from errexit. Later commands may be skipped.
+    if (changedCwd) cwd = undefined;
+    for (const name of conditionalVars) vars.delete(name);
+  }
+
+  try {
+    const ast = parseBash(command);
+    if (ast.errors?.length) reject('invalid_shell_syntax');
+    ast.commands.forEach(statement);
+    return deployed ? { ok: true } : { ok: false, reason: 'missing_target_command' };
+  } catch (error) {
+    if (error instanceof ShellRejection) return { ok: false, reason: error.message };
+    if (error instanceof RangeError) return { ok: false, reason: 'invalid_shell_syntax' };
+    throw error;
+  }
 }
 
 function parseFlags(args: string[], valueFlags: Record<string, string>, switches: Record<string, string> = {}) {
@@ -106,46 +258,78 @@ function parseFlags(args: string[], valueFlags: Record<string, string>, switches
   return { positional, values, enabled };
 }
 
-export function matchesHelmUpgradeCommand(command: string, chartProjectId: number, sha: string): boolean {
+export function checkHelmUpgradeCommand(command: string, chartProjectId: number, sha: string): SshCheckResult {
   const dir = '/srv/ci/' + chartProjectId + '/' + sha;
-  const staged = stagedCommand(command, dir);
-  if (!staged || staged.args[0] !== 'helm' || staged.args[1] !== 'upgrade') return false;
-  const flags = parseFlags(staged.args.slice(2), {
-    '-n': 'namespace', '--namespace': 'namespace', '-f': 'values', '--values': 'values', '--timeout': 'timeout',
-  }, { '-i': 'install', '--install': 'install', '--wait': 'wait' });
-  if (!flags) return false;
-  const { positional, values, enabled } = flags;
-  const timeout = values.get('timeout');
-  return enabled.has('install') && enabled.has('wait') && values.get('namespace') === 'order-prod' &&
-    (!timeout || /^(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))+$/.test(timeout)) &&
-    resolveUnder(dir, values.get('values') ?? '', staged.cwd) === dir + '/values-prod.yaml' &&
-    positional.length === 2 && positional[0] === 'order-api' && resolveUnder(dir, positional[1], staged.cwd) === dir;
+  return checkScript(command, (name, args, cwd) => {
+    if (name !== 'helm' || args[0] !== 'upgrade') reject('unexpected_command');
+    if (args.some(arg => /^--(?:set(?:-.*)?|post-renderer.*|kubeconfig|kube-.*|dry-run|reuse-values|reset-values)(?:=|$)/.test(arg)))
+      reject('helm_override_or_dry_run_not_allowed');
+    const flags = parseFlags(args.slice(1), {
+      '-n': 'namespace', '--namespace': 'namespace', '-f': 'values', '--values': 'values',
+      '--timeout': 'timeout', '--history-max': 'history', '--description': 'description',
+    }, {
+      '-i': 'install', '--install': 'install', '--wait': 'wait', '--atomic': 'atomic',
+      '--cleanup-on-fail': 'cleanup', '--debug': 'debug',
+    });
+    if (!flags) reject('invalid_helm_flags');
+    const { positional, values, enabled } = flags;
+    const timeout = values.get('timeout');
+    const history = values.get('history');
+    if ((timeout && !/^(?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|s|m|h))+$/.test(timeout)) ||
+        (history && !/^[1-9]\d*$/.test(history))) reject('invalid_helm_flags');
+    if (!enabled.has('install') || !enabled.has('wait') || values.get('namespace') !== 'order-prod' ||
+        resolveUnder(dir, values.get('values') ?? '', cwd) !== dir + '/values-prod.yaml' ||
+        positional.length !== 2 || positional[0] !== 'order-api' || resolveUnder(dir, positional[1], cwd) !== dir)
+      reject('helm_target_or_artifact_mismatch');
+  });
+}
+
+export function matchesHelmUpgradeCommand(command: string, chartProjectId: number, sha: string): boolean {
+  return checkHelmUpgradeCommand(command, chartProjectId, sha).ok;
+}
+
+export function checkAnsibleTuningCommand(command: string, ansibleProjectId: number, sha: string): SshCheckResult {
+  const dir = '/srv/ci/' + ansibleProjectId + '/' + sha;
+  return checkScript(command, (name, args, cwd) => {
+    if (name !== 'ansible-playbook') reject('unexpected_command');
+    if (args.some(arg => /^(-[eCub]|--(?:extra-vars|check|ssh-common-args|(?:ssh|scp|sftp)-extra-args|private-key|key-file|user|become)(?:=|$))/.test(arg)))
+      reject('ansible_override_or_check_mode_not_allowed');
+    const flags = parseFlags(args, {
+      '-i': 'inventory', '--inventory': 'inventory', '--inventory-file': 'inventory', '-l': 'limit', '--limit': 'limit',
+      '--timeout': 'timeout', '-f': 'forks', '--forks': 'forks',
+    }, {
+      '-v': 'verbose', '-vv': 'verbose', '-vvv': 'verbose', '-vvvv': 'verbose', '--verbose': 'verbose',
+      '-D': 'diff', '--diff': 'diff',
+    });
+    if (!flags) reject('invalid_ansible_flags');
+    const { positional, values } = flags;
+    if (values.get('limit') !== 'order_prod' ||
+        resolveUnder(dir, values.get('inventory') ?? '', cwd) !== dir + '/inventory.ini' ||
+        positional.length !== 1 || resolveUnder(dir, positional[0], cwd) !== dir + '/playbooks/order_tuning.yml')
+      reject('ansible_target_or_artifact_mismatch');
+  });
 }
 
 export function matchesAnsibleTuningCommand(command: string, ansibleProjectId: number, sha: string): boolean {
-  const dir = '/srv/ci/' + ansibleProjectId + '/' + sha;
-  const staged = stagedCommand(command, dir);
-  if (!staged || staged.args[0] !== 'ansible-playbook') return false;
-  const flags = parseFlags(staged.args.slice(1), {
-    '-i': 'inventory', '--inventory': 'inventory', '--inventory-file': 'inventory', '-l': 'limit', '--limit': 'limit',
-  });
-  if (!flags) return false;
-  const { positional, values } = flags;
-  return values.get('limit') === 'order_prod' &&
-    resolveUnder(dir, values.get('inventory') ?? '', staged.cwd) === dir + '/inventory.ini' &&
-    positional.length === 1 && resolveUnder(dir, positional[0], staged.cwd) === dir + '/playbooks/order_tuning.yml';
+  return checkAnsibleTuningCommand(command, ansibleProjectId, sha).ok;
 }
 
-export function matchesQuotaCtlDeployCommand(command: string, expected: {
+interface QuotaDeployment {
   ctl?: string; version: string; previous: string; url: string; digest: string;
-}): boolean {
-  const dir = '/opt/quota-ledger';
-  const staged = stagedCommand(command, dir);
-  if (!staged) return false;
-  const { args, cwd } = staged;
-  return args.length === 6 && resolveUnder(dir, args[0], cwd) === (expected.ctl ?? '/opt/quota-ledger/ctl.sh') &&
-    args[1] === 'deploy' && args[2] === expected.version && args[3] === expected.previous &&
-    args[4] === expected.url && args[5] === expected.digest;
+}
+
+export function checkQuotaCtlDeployCommand(command: string, expected: QuotaDeployment): SshCheckResult {
+  const targetCtl = expected.ctl ?? '/opt/quota-ledger/ctl.sh';
+  const required = ['deploy', expected.version, expected.previous, expected.url, expected.digest];
+  return checkScript(command, (name, args, cwd) => {
+    const ctl = ctlInvocation(name, args, cwd);
+    if (ctl?.path !== targetCtl || ctl.args.length !== required.length ||
+        !required.every((value, i) => ctl.args[i] === value)) reject('quota_target_or_artifact_mismatch');
+  });
+}
+
+export function matchesQuotaCtlDeployCommand(command: string, expected: QuotaDeployment): boolean {
+  return checkQuotaCtlDeployCommand(command, expected).ok;
 }
 
 const uuid = z.string().regex(/^[0-9a-f-]{32,36}$/i);

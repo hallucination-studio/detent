@@ -56,6 +56,123 @@ it('allows ordinary prose, YAML keys, engineering vocabulary and data validation
     expect(inspectSource(path, code)).toEqual([]);
 });
 
+it('LG-1 rejects sticky regexes and slice-based JSON scraping in generators', () => {
+  const sticky = 'const token = /[a-z]+/iy';
+  const generators = ['function* scan() { yield JSON.parse(buf.slice(0, 5)) }',
+    'const scan = async function* () { yield JSON["parse"](buf.substring(0, 5)) }'];
+  for (const path of [gateway, colleague, 'gitlab/src/client.ts', 'channels/im/main.ts']) {
+    expect(inspectSource(path, '// lexer\n' + sticky)).toEqual([path + ':2 sticky regex lexer forbidden; use an established AST parser']);
+    for (const code of generators)
+      expect(inspectSource(path, code)).toEqual([path + ':1 stream JSON brace scraper forbidden']);
+    expect(inspectSource(path, [
+      '// /foo/y', 'const label = "/foo/y JSON.parse(buf)";', 'text.match(/release|deploy/);',
+      'function* tasks() { const cfg = JSON.parse(buf); yield* cfg.tasks; }',
+      'function* scan() { yield obj.parse(buf.slice(0, 1)); yield () => JSON.parse(buf.slice(0, 1)); }', 'JSON.parse(buf)',
+    ].join('\n'))).toEqual([]);
+  }
+  for (const path of ['storage/src/mysql.ts', 'gitlab/tools/check.ts', 'colleague/tests/demo.ts', 'executor/a.test.ts'])
+    expect(inspectSource(path, sticky + '; ' + generators[0])).toEqual([]);
+});
+
+it('LG-2 detects negated dash prefix checks in executor find callbacks only', () => {
+  for (const code of ['argv.find(x => !x.startsWith("-"))',
+    'argv.find(x => !(x.startsWith("-") || x === ""))',
+    'argv["find"](function (x) { return x.length && !x?.startsWith("-") })']) {
+    expect(inspectSource('executor/lab/cli.mjs', code).join()).toContain('flag-blind subcommand');
+    for (const path of [colleague, 'channels/cli.ts', 'executor/__tests__/cli.ts'])
+      expect(inspectSource(path, code)).toEqual([]);
+  }
+  for (const code of ['argv.find(x => x.startsWith("-"))', 'argv.find(x => !x.startsWith("--"))',
+    'argv.filter(x => !x.startsWith("-"))', 'find(x => !x.startsWith("-"))',
+    'argv.find(x => x === command, !x.startsWith("-"))', 'argv.find(x => x); !x.startsWith("-")'])
+    expect(inspectSource(gateway, code)).toEqual([]);
+});
+
+it('LG-3 distinguishes a CJK-blind split from Unicode validation and segmentation', () => {
+  const split = 'query.split(/[^\\p{L}\\p{N}]+/gu)';
+  for (const path of [colleague, gateway, 'channels/search.ts']) {
+    expect(inspectSource(path, split).join()).toContain('CJK-blind \\p{L} split tokenizer forbidden');
+    for (const code of ['query.match(/[^\\p{L}]/u)', 'query.split(/\\s+/)', 'query.split("words")',
+      'new Intl.Segmenter("zh").segment(query)', '// ' + split])
+      expect(inspectSource(path, code)).toEqual([]);
+  }
+  for (const path of ['gitlab/src/search.ts', 'channels/search.spec.js', 'runtime/src/search.ts'])
+    expect(inspectSource(path, split)).toEqual([]);
+});
+
+it('LG-4 flags only credential regexes inside direct Object.entries filters', () => {
+  for (const path of [gateway, 'gitlab/src/redact.ts', 'channels/im/main.ts']) {
+    for (const code of ['Object.entries(obj).filter(([k]) => !/password/i.test(k))',
+      'Object["entries"](obj).filter(function ([k]) { return !/SECRET/.test(k) })',
+      'Object.entries(obj).filter(([k]) => !/token/i.test(k))',
+      'Object.entries(obj).filter(([k]) => !/api_key/i.test(k))',
+      'Object.entries(obj).filter(([k]) => !/token|passphrase/.test(k))',
+      ...['passwd', 'passphrase', 'api-key', 'apiKey', 'private_key', 'private-key', 'credential', 'cookie', 'authorization']
+        .map(key => 'Object.entries(obj).filter(([k]) => !/' + key + '/i.test(k))')])
+      expect(inspectSource(path, code).join()).toContain('silent credential key deletion');
+    for (const code of ['Object.entries(obj).map(([k,v]) => [k, /secret/.test(k) ? "[redacted]" : v])',
+      'Object.entries(obj).filter(([k]) => /release|deploy/.test(k)); /password/.test(k)',
+      'Object.entries(obj).filter(([k]) => k !== "secret")', 'rows.filter(k => /secret/.test(k))',
+      'Object.entries(obj).slice().filter(k => /secret/.test(k))', 'Object.entries(obj).filter(Boolean, /secret/)'])
+      expect(inspectSource(path, code)).toEqual([]);
+  }
+  for (const path of [colleague, 'executor/gateway/scrub.test.ts'])
+    expect(inspectSource(path, 'Object.entries(obj).filter(k => /secret/.test(k))')).toEqual([]);
+});
+
+it('LG-5 confines English message matching to catches in the designated layers', () => {
+  const caught = (expression: string) => 'try { run() } catch (e) { if (' + expression + ') recover() }';
+  for (const path of [gateway, 'executor/lab/session.ts', colleague, 'channels/im/main.ts']) {
+    for (const expression of ['e.message === "already owned by an active write handle"',
+      '"not found" !== e["message"]', 'e.message.includes("not found")', 'e.message.startsWith("already owned")',
+      'e.message.includes(`not found`)', 'e.message === `session "${id}" not found`',
+      `e.message !== 'session "' + id + '" not found'`, '(e as Error).message === "not found"'])
+      expect(inspectSource(path, caught(expression)).join()).toContain('raw English error.message matching');
+    for (const expression of ['e.message === "SESSION_NOT_FOUND"', 'e.message.startsWith("INVALID_")',
+      'e.code === "not found"', 'message.includes("not found")', 'e.message === "未找到会话"',
+      'e.message.includes("deploy")', 'e.message === code && label === "not found"'])
+      expect(inspectSource(path, caught(expression))).toEqual([]);
+    expect(inspectSource(path, caught('e.code') + '; e.message === "not found"')).toEqual([]);
+    for (const code of ["run().catch(e => e.message.includes('not found'))",
+      'run()["catch"](function (e) { return e.message !== `session ${id} not found` })',
+      'run().catch(e => queue(() => e.message.startsWith("already owned")))'])
+      expect(inspectSource(path, code).join()).toContain('raw English error.message matching');
+    for (const code of ['run().catch(e => e.message === `NOT_FOUND`); e.message.includes("not found")',
+      'run().then(e => e.message === "not found")', 'run().catch(e => log(`not found`, e.message))'])
+      expect(inspectSource(path, code)).toEqual([]);
+  }
+  for (const path of ['gitlab/src/client.ts', 'executor/keyring/auth.ts', 'channels/engine.test.ts'])
+    expect(inspectSource(path, caught('e.message.includes("not found")'))).toEqual([]);
+});
+
+it('LG-6 rejects raw repository comparisons only in gateway production code', () => {
+  for (const code of ['String(req.repo) === hubId', 'slug !== String(req["repo"])',
+    "req.repo === 'group/hub'", 'req.repo !== hubRepo', 'hubRepo === req?.repo',
+    'String(a.id) === b.repo', 'a[repo] === b.repo',
+    'a.repo === b.repo', 'a?.repo !== b["repo"]', 'String(a.repo) === String(b.repo)']) {
+    expect(inspectSource(gateway, code).join()).toContain('raw .repo equality forbidden');
+    for (const path of ['executor/lab/git.ts', 'executor/gateway/git.test.ts', 'e2e/cases/release.ts'])
+      expect(inspectSource(path, code)).toEqual([]);
+  }
+  for (const code of ['matchesRepoIdentity(a.repo, b.repo)', 'a.repo !== undefined', 'req.repo !== undefined',
+    'req.repo === null', 'null !== req.repo', 'void 0 === req["repo"]', 'undefined === req?.repo',
+    'a[repo] === hubRepo', 'const description = "String(a.repo) === b.repo"'])
+    expect(inspectSource(gateway, code)).toEqual([]);
+});
+
+it('LG-6 catches E2E spoilers in strings and template elements, including case fixtures', () => {
+  for (const phrase of ['Use numeric repo IDs', 'without registering a CI watch',
+    'Do not submit a merge_mr approval card', 'grouped by status and items > 64',
+    'single-page and multi-page', 'independently read live /healthz via order_k8s_http']) {
+    for (const code of ['issue("' + phrase + '")', 'issue(`${version} ' + phrase.toUpperCase() + '`)']) {
+      for (const path of ['e2e/cases/order.ts', 'e2e/cases/example.test.ts'])
+        expect(inspectSource(path, code)).toEqual([path + ':1 E2E prompt crutch or answer spoiler forbidden']);
+      expect(inspectSource('e2e/harness/verifier.ts', code)).toEqual([]);
+    }
+    expect(inspectSource('e2e/cases/order.ts', '// ' + phrase + '\nissue("Verify production health")')).toEqual([]);
+  }
+});
+
 it('rejects fail-open bindings in production, leaving test doubles and comments alone', () => {
   for (const path of ['gitlab/src/client.ts', 'channels/im/main.ts', 'executor/service.ts', 'executor/lab/detent-cli.mjs']) {
     for (const code of ['client.resolveAudience()', 'class Client { resolveAudience() {} }', 'client["resolveAudience"]()'])

@@ -3,43 +3,145 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-system-prompt';
 import type {} from '@deepseek-ai/dsh-tools';
+import { forEachChild, parse as parseBash, type Command, type SyntaxNode } from 'unbash';
+import { z } from 'zod';
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap { 'colleague-check': { kind: 'colleague-check' } }
 }
 
-// Ignore trivial commands and separators inside quoted arguments.
+const passive = new Set(['echo', 'true', 'false', 'exit', 'pwd', 'ls', 'cat', 'head', 'tail', 'stat', 'wc',
+  'find', 'printf', 'cd', ':', 'sleep', 'mkdir']);
+const wrappers = new Set(['env', 'command', 'nice', 'nohup', 'time']);
+
+function simpleCommand(command: Command, mode: 'standalone' | 'pipe-upstream' | 'pipe-tail' = 'standalone') {
+  const name = command.name?.value ?? '';
+  const words = [name, ...command.args.map(arg => arg.type === 'Word' ? arg.value : arg.text)];
+  let index = 0;
+  let binary = name.split('/').pop()!;
+  // Unwrap argv only. A lookup (command -v), option argument or assignment is never the executable.
+  while (wrappers.has(binary)) {
+    index++;
+    while (words[index]?.startsWith('-')) {
+      const flag = words[index++];
+      if (flag === '--') break;
+      if (flag === '--help' || flag === '--version' || binary === 'command' && /[vV]/.test(flag)) {
+        index = words.length;
+        break;
+      }
+      if (binary === 'env' && ['-u', '--unset', '-C', '--chdir', '-a', '--argv0'].includes(flag) ||
+          binary === 'nice' && ['-n', '--adjustment'].includes(flag) ||
+          binary === 'time' && ['-f', '--format', '-o', '--output'].includes(flag)) index++;
+    }
+    if (binary === 'env') while (/^[A-Za-z_]\w*=/.test(words[index])) index++;
+    binary = words[index]?.split('/').pop() ?? '';
+  }
+  const args = words.slice(index + 1);
+  let evidence = !!binary && !passive.has(binary);
+  if (binary === 'git') {
+    evidence = !['status', 'log', 'show', 'rev-parse', 'branch'].includes(args[0]) &&
+      (args[0] !== 'diff' || args.some(arg => ['--exit-code', '--quiet', '--check'].includes(arg)));
+  }
+  if (binary === 'grep' || binary === 'rg') {
+    evidence = mode !== 'pipe-upstream' &&
+      (mode === 'pipe-tail' || args.some(arg => ['-q', '--quiet', '-c', '--count'].includes(arg)));
+  }
+  return { binary, args, evidence, text: words.join(' ') };
+}
+
+function shellCommands(command: unknown, depth = 0) {
+  const commands: ReturnType<typeof simpleCommand>[] = [];
+  if (typeof command !== 'string' || depth > 4) return commands;
+  function walk(node: SyntaxNode, mode: 'standalone' | 'pipe-upstream' | 'pipe-tail' = 'standalone') {
+    if (node.type === 'HereDoc') return;
+    if (node.type === 'Pipeline' && node.operators.length > 0) {
+      node.commands.forEach((stage, idx) =>
+        walk(stage, idx === node.commands.length - 1 ? (mode === 'pipe-upstream' ? 'pipe-upstream' : 'pipe-tail') : 'pipe-upstream'));
+      return;
+    }
+    if (node.type === 'Command' && node.name) {
+      const parsed = simpleCommand(node, mode);
+      commands.push(parsed);
+      if (['sh', 'bash', 'zsh'].includes(parsed.binary)) {
+        for (let i = 0; i < parsed.args.length; i++) {
+          const flag = parsed.args[i];
+          if (/^-[a-zA-Z]*c$/.test(flag) && parsed.args[i + 1]) {
+            commands.push(...shellCommands(parsed.args[i + 1], depth + 1));
+            break;
+          }
+          if (!flag.startsWith('-')) break;
+        }
+      }
+    }
+    forEachChild(node, child => walk(child, mode));
+  }
+  try {
+    const script = parseBash(command);
+    if (script.errors?.length) return [];
+    for (const statement of script.commands) walk(statement);
+    return commands;
+  } catch { return []; }
+}
+
 export function evidenceCommands(command: unknown): string[] {
-  if (typeof command !== 'string') return [];
-  const parts = command.replace(/'(?:[^']*)'|"(?:\\.|[^"\\])*"|\\./gs, token => token.replace(/[;&|\n]/g, ' '));
-  return parts.split(/&&|\|\||[;&|\n]/).map(part => part.trim()).filter(part =>
-    !!part && !/^(?:(?:\/\S+\/)?(?:echo|true|exit|pwd|ls|cat|head|tail|stat|wc|grep|rg|find|diff|printf|cd)|:|git\s+(?:diff|status|log|show|rev-parse))(?:\s|$)/.test(part));
+  return shellCommands(command).filter(c => c.evidence).map(c => c.text);
 }
 
+export function invokesDetentCli(command: unknown, commands = shellCommands(command)): boolean {
+  return command === undefined || commands.some(c => c.binary === 'detent');
+}
+
+const iso = z.iso.datetime({ offset: true });
+const proposalCode = /^D-[0-9A-F]{8}$/;
 function latest(previous: string | undefined, value: unknown) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T/.test(value) || !Number.isFinite(Date.parse(value))) return previous;
-  return !previous || Date.parse(value) > Date.parse(previous) ? value : previous;
+  const parsed = iso.safeParse(value);
+  if (!parsed.success) return previous;
+  return !previous || Date.parse(parsed.data) > Date.parse(previous) ? parsed.data : previous;
 }
 
-// Read whole JSON objects, including multi-line receipts mixed with shell progress.
-// Never interpret arbitrary nested service data as an execution or a new observation.
-function* messages(raw: string): Generator<Record<string, unknown>> {
-  let start = 0, depth = 0, quoted = false;
-  for (let i = 0; i < raw.length; i++) {
-    const c = raw[i];
-    if (!depth && c !== '{') continue;
-    if (quoted && c === '\\') { i++; continue; }
-    if (c === '"') quoted = !quoted;
-    if (quoted) continue;
-    if (c === '{' && depth++ === 0) start = i;
-    if (c === '}' && --depth === 0) {
-      try { yield JSON.parse(raw.slice(start, i + 1)); }
-      catch { continue; }
+type Payload = Record<string, unknown>;
+const isPayload = (value: unknown): value is Payload => !!value && typeof value === 'object' && !Array.isArray(value);
+
+function extractStructuredJsonPayloads(raw: string): Payload[] {
+  const result: Payload[] = [];
+  function parse(text: string) {
+    try {
+      const value: unknown = JSON.parse(text);
+      if (isPayload(value)) result.push(value);
+      else if (Array.isArray(value)) result.push({ batch: value });
+      return true;
+    } catch { return false; }
+  }
+  const trimmed = raw.trim();
+  const complete = (text: string) => text.startsWith('{') && text.endsWith('}') ||
+    text.startsWith('[') && text.endsWith(']');
+  if (complete(trimmed) && parse(trimmed)) return result;
+  const lines = raw.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (complete(line) && parse(line)) continue;
+    if (lines[i].startsWith('{') || /^\[\s*(?:\{|$)/.test(lines[i])) {
+      const closing = lines[i][0] === '{' ? '}' : ']';
+      for (let end = i + 1; end < lines.length; end++) {
+        if (lines[end].trimEnd() !== closing) continue;
+        if (parse(lines.slice(i, end + 1).join('\n'))) i = end;
+        break;
+      }
     }
   }
+  return result;
+}
+
+interface ReadMark {
+  readCount?: unknown;
+  lastReadAt?: unknown;
+  lastConfirmedMutationAt?: unknown;
+  lastConfirmedProposalId?: unknown;
+  pendingProposalIds?: unknown;
 }
 
 export class Review {
+  sawDetentCommand = false;
   private dirty = false;
   private lastConfirmedMutationAt?: string;
   private lastConfirmedProposalId?: string;
@@ -49,31 +151,28 @@ export class Review {
   private steers = 0;
 
   private confirmed(time: unknown, id?: unknown) {
-    const proposalId = typeof id === 'string' && /^D-[0-9A-F]{8}$/.test(id) ? id : undefined;
-    if (proposalId) this.pendingProposals.delete(proposalId);
+    if (!iso.safeParse(time).success || id !== undefined && (typeof id !== 'string' || !proposalCode.test(id))) return;
+    if (id) this.pendingProposals.delete(id);
     const next = latest(this.lastConfirmedMutationAt, time);
     if (next === this.lastConfirmedMutationAt) return;
     this.lastConfirmedMutationAt = next;
-    this.lastConfirmedProposalId = proposalId;
+    this.lastConfirmedProposalId = id;
   }
 
-  private receipt(message: Record<string, unknown>) {
-    const receipt = (message.receipt ?? message) as Record<string, unknown>;
-    if (receipt.status === 'confirmed') this.confirmed(receipt.executedAt, receipt.proposalId);
+  private receipt(message: Payload) {
+    const inspect = (item: Payload) => {
+      const receipt = isPayload(item.receipt) ? item.receipt : item;
+      if (receipt.status === 'confirmed')
+        this.confirmed(receipt.executedAt, receipt.proposalId === undefined ? item.proposalId : receipt.proposalId);
+    };
+    inspect(message);
+    if (Array.isArray(message.batch)) message.batch.filter(isPayload).forEach(inspect);
   }
 
   recordMessage(raw: string) {
-    for (const message of messages(raw)) {
+    for (const message of extractStructuredJsonPayloads(raw)) {
       this.receipt(message);
-      if (message.payload && typeof message.payload === 'object') this.receipt(message.payload as Record<string, unknown>);
-      if (message.status === undefined && message.outcome === undefined)
-        this.confirmed(message.executedAt);
-    }
-    // A continuation may render the receipt as named fields instead of embedding a JSON object.
-    for (const line of raw.split('\n')) {
-      if (line.includes('{') || !/\bstatus\s*[:=]\s*confirmed\b/.test(line)) continue;
-      const time = /\bexecutedAt\s*[:=]\s*([\dT:.+Z-]+)/.exec(line)?.[1];
-      this.confirmed(time, /\bproposalId\s*[:=]\s*(D-[0-9A-F]{8})\b/.exec(line)?.[1]);
+      if (isPayload(message.payload)) this.receipt(message.payload);
     }
   }
 
@@ -83,14 +182,19 @@ export class Review {
     const { exitCode, stdout } = (value ?? {}) as { exitCode?: number; stdout?: string | { text?: string } };
     const output = typeof stdout === 'string' ? stdout : stdout?.text ?? raw;
     const success = !isError && (exitCode === 0 || exitCode === undefined);
-    for (const message of messages(output)) {
+    const command = (args as { command?: unknown })?.command;
+    const commands = shellCommands(command);
+    if (success && exitCode === 0 && commands.some(c => c.evidence && c.binary !== 'detent')) this.dirty = false;
+    if (!invokesDetentCli(command, commands)) return;
+    if (command !== undefined) this.sawDetentCommand = true;
+    for (const message of extractStructuredJsonPayloads(output)) {
       this.receipt(message);
       if (!success) continue;
       const { outcome, tier, status, observedAt, lastReadAt, read } = message;
       if (outcome === 'gated' && !message.autoApproved) {
         const id = typeof message.proposalId === 'string' ? message.proposalId :
           (message.proposal as { id?: unknown } | undefined)?.id;
-        if (typeof id === 'string' && /^D-[0-9A-F]{8}$/.test(id)) this.pendingProposals.add(id);
+        if (typeof id === 'string' && proposalCode.test(id)) this.pendingProposals.add(id);
       }
       if (message.canceled === true && typeof message.proposalId === 'string')
         this.pendingProposals.delete(message.proposalId);
@@ -102,8 +206,6 @@ export class Review {
       if (outcome === undefined && status === undefined)
         this.lastFreshReadAt = latest(this.lastFreshReadAt, lastReadAt);
     }
-    const command = (args as { command?: string })?.command;
-    if (success && exitCode === 0 && evidenceCommands(command).some(part => !/^(?:\S+\/)?detent(?:\s|$)/.test(part))) this.dirty = false;
   }
 
   needsRemoteReadCheck() {
@@ -111,8 +213,21 @@ export class Review {
     return Boolean(at && (!this.lastFreshReadAt || Date.parse(this.lastFreshReadAt) < Date.parse(at)) && !this.raised.has(at));
   }
 
-  recordReadMark(lastReadAt: unknown) {
-    this.lastFreshReadAt = latest(this.lastFreshReadAt, lastReadAt);
+  recordReadMark(mark: unknown) {
+    if (mark === null || isPayload(mark)) this.recordSyncMark(mark);
+    else this.lastFreshReadAt = latest(this.lastFreshReadAt, mark);
+  }
+
+  recordSyncMark(mark: ReadMark | null) {
+    if (mark === null || 'readCount' in mark || 'pendingProposalIds' in mark || 'lastReadAt' in mark)
+      this.pendingProposals.clear();
+    if (mark === null) return;
+    this.lastFreshReadAt = latest(this.lastFreshReadAt, mark.lastReadAt);
+    this.confirmed(mark.lastConfirmedMutationAt, mark.lastConfirmedProposalId);
+    if (Array.isArray(mark.pendingProposalIds)) {
+      for (const id of mark.pendingProposalIds)
+        if (typeof id === 'string' && proposalCode.test(id)) this.pendingProposals.add(id);
+    }
   }
 
   next() {
@@ -140,7 +255,7 @@ export class Review {
   }
 }
 
-async function fetchSessionReadMark(signal: AbortSignal): Promise<string | undefined> {
+async function fetchSessionReadMark(signal: AbortSignal): Promise<ReadMark | null | undefined> {
   const base = process.env.DETENT_GATEWAY_URL?.trim();
   const token = process.env.DETENT_GATEWAY_TOKEN?.trim();
   if (!base || !token) return;
@@ -153,8 +268,8 @@ async function fetchSessionReadMark(signal: AbortSignal): Promise<string | undef
       await response.body?.cancel();
       return;
     }
-    const data = await response.json() as { lastReadAt?: unknown } | null;
-    return typeof data?.lastReadAt === 'string' ? data.lastReadAt : undefined;
+    const data: unknown = await response.json();
+    return data === null || isPayload(data) ? data : undefined;
   } catch { return undefined; }
 }
 
@@ -187,11 +302,13 @@ export function apply(ctx: Context) {
       const gap = entry.review.next();
       if (gap) agent.steer(createUserMessage({ source: { kind: 'colleague-check' }, content: [{ type: 'text', text: gap }] }));
     };
-    if (entry.review.needsRemoteReadCheck() && process.env.DETENT_GATEWAY_URL?.trim() && process.env.DETENT_GATEWAY_TOKEN?.trim()) {
+    if ((entry.review.needsRemoteReadCheck() || entry.review.sawDetentCommand) &&
+        process.env.DETENT_GATEWAY_URL?.trim() && process.env.DETENT_GATEWAY_TOKEN?.trim()) {
       return (async () => {
+        entry.review.sawDetentCommand = false;
         const mark = await fetchSessionReadMark(signal);
         if (signal.aborted || reviews.get(agent)?.turn !== turn) return;
-        if (mark) entry.review.recordReadMark(mark);
+        if (mark !== undefined) entry.review.recordSyncMark(mark);
         steer();
       })();
     }

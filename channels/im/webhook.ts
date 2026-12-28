@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { z } from 'zod';
-import { isPermittedServiceOrigin, lookupReply, parseShortCodeReply, redactOutbound, rejectReply } from '../../gitlab/src/index.ts';
+import { isPermittedServiceOrigin, parseDecisionBatch, redactOutbound } from '../../gitlab/src/index.ts';
 import { classification, visible, type HubGovernance } from '../../executor/contracts.ts';
 import { equal } from '../../executor/server.ts';
 import { defaultShouldTrigger, type ImChannelAdapter, type InboundImMessage, type OutboundImMessage } from './adapter.ts';
@@ -22,14 +22,16 @@ export const inboundImSchema = z.strictObject({
 });
 
 export function imShortCode(msg: z.infer<typeof inboundImSchema>) {
-  const approve = parseShortCodeReply(msg.text), reject = rejectReply(msg.text);
-  const proposalId = approve ?? reject ?? lookupReply(msg.text);
-  if (!proposalId) return;
+  const parsed = parseDecisionBatch(msg.text);
+  if (!parsed) return;
+  // A single signature only covers one proposal. Never apply a partial batch.
+  if (parsed.proposalIds.length !== 1) throw Error('UNVERIFIED_DECISION');
+  const [proposalId] = parsed.proposalIds;
   // The ordinary message key alone must never confer human approval authority.
   if (!msg.approvalSignature) throw Error('UNVERIFIED_DECISION');
   return {
     interactionId: msg.messageId, threadId: msg.threadId, proposalId, approverId: msg.senderId,
-    decision: approve ? 'approve' : reject ? 'reject' : 'inspect',
+    decision: parsed.kind,
     timestamp: msg.timestamp, workspaceId: msg.workspaceId, signature: msg.approvalSignature,
   } as const;
 }

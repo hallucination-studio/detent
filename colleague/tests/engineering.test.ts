@@ -3,10 +3,62 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
 import { expect, it } from 'vitest';
-import { Review } from '../engineering/completion.ts';
-import { Experiences } from '../engineering/learning.ts';
+import { evidenceCommands, invokesDetentCli, Review } from '../engineering/completion.ts';
+import { Experiences, tokenizeExperienceText } from '../engineering/learning.ts';
 import { installProfile } from '../profile.ts';
 import { isSafeSkillRelPath, stageHubSkills } from '../../executor/lab/skills.ts';
+
+it('uses shell syntax to separate assertions from browsing, redirect bodies and arguments', () => {
+  for (const command of ["cat <<'EOF'\nnpm test\nEOF", '(cd sub && git status)', 'git diff', '/bin/git "branch"',
+    'grep test README', 'rg PASS out.log', "echo 'npm test; detent status'", 'mkdir sub && sleep 1', 'npm test && ('])
+    expect(evidenceCommands(command), command).toEqual([]);
+  for (const command of ['(cd sub && npm test)', 'diff expected actual', 'git diff --exit-code', 'git diff --check',
+    "git diff '--quiet'", 'rg -q PASS out.log', 'grep --count PASS out.log', 'cat a | grep b',
+    'if true; then { npm test; }; fi', 'for f in a; do diff a "$f"; done'])
+    expect(evidenceCommands(command), command).not.toHaveLength(0);
+  expect(invokesDetentCli(undefined)).toBe(true);
+  expect(invokesDetentCli("cat <<'EOF'\ndetent status\nEOF")).toBe(false);
+  expect(invokesDetentCli("echo 'detent status'")).toBe(false);
+  expect(invokesDetentCli("(cd dir && '/bin/detent' status) | jq .")).toBe(true);
+});
+
+it('recognizes wrapped executables without treating lookups, option values or browsing as verification', () => {
+  for (const command of ['env detent status D-1234ABCD', 'command -p detent http svc GET /',
+    'env -i -u VAR KEY=VAL /bin/detent status', 'nice -n 5 nohup env -- KEY=VAL detent status',
+    'time detent status', '/usr/bin/time -f "%e" detent status'])
+    expect(invokesDetentCli(command), command).toBe(true);
+  for (const command of ['command -v detent', 'env -u detent cat receipt.json', 'env PATH=detent git status',
+    'nice -n 5 nohup echo detent', 'command -p git diff']) {
+    expect(invokesDetentCli(command), command).toBe(false);
+    expect(evidenceCommands(command), command).toEqual([]);
+  }
+  expect(evidenceCommands('env -i nice -n 1 git diff --check')).toHaveLength(1);
+});
+
+it('segments non-ASCII words beyond CJK', () => {
+  expect(tokenizeExperienceText('Ошибка café Δοκιμή مشكلة')).toEqual(
+    expect.arrayContaining(['ошибка', 'café', 'δοκιμή', 'مشكلة']));
+});
+
+it('retrieves CJK compounds without falling back to unrelated recent notes', () => {
+  const root = mkdtempSync(join(tmpdir(), 'detent-cjk-'));
+  try {
+    const store = new Experiences(root);
+    const basis = { session: 's', source: 'bash', callId: 'c', at: new Date().toISOString() };
+    const fields = { scope: 'ops', discriminatingChecks: ['检查'], counterexamples: ['对照'] };
+    store.record({ ...fields, id: 'download', title: '大文件下载超时与网关缓冲检查', pattern: '排查代理限制' }, basis);
+    store.record({ ...fields, id: 'dns', title: '域名解析异常', pattern: '检查缓存' }, basis);
+    store.record({ ...fields, id: 'connection', title: 'Ошибка соединения', pattern: 'таймаут' }, basis);
+    expect(store.search('ошибка', () => true).map(n => n.id)).toEqual(['connection']);
+    const query = '昨晚发版后大文件又下载不了了';
+    expect(store.search(query, () => true).map(n => n.id)).toEqual(['download']);
+    const text = store.context(Date.now(), query, { fallbackRecent: false });
+    expect(text).toContain('大文件下载超时与网关缓冲检查');
+    expect(text).not.toContain('域名解析异常');
+    expect(tokenizeExperienceText('Order_API order_api')).toEqual(['order_api', 'order', 'api']);
+    expect(tokenizeExperienceText('停采和发版账本')).toEqual(expect.arrayContaining(['停采', '发版', '账本']));
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
 
 it('ignores all pre-edit shell results, including failed reproductions and tool errors', () => {
   const review = new Review();
@@ -85,6 +137,20 @@ it('ranks relevant shared experiences and stages nested hub skill files', () => 
     expect(ctx).toContain('helm-values');
     expect(ctx).toContain('"origin":"team"');
     expect(ctx).not.toContain('dns-flap');
+    personal.record({
+      id: 'cafe-note', title: 'Cafeteria menu', pattern: 'Check cafeteria hours', scope: 'net',
+      discriminatingChecks: ['curl'], counterexamples: ['weekend'],
+    }, { session: 's4', source: 'bash', callId: 'c4', at });
+    expect(personal.context(Date.now(), 'café', { fallbackRecent: false })).not.toContain('cafe-note');
+
+    const maskedPipeReview = new Review();
+    maskedPipeReview.record('edit', {}, {}, '');
+    maskedPipeReview.record('bash', { command: 'grep -F missing out.log | cat' }, { exitCode: 0 }, '');
+    expect(maskedPipeReview.next()).toContain('尚未验证');
+
+    const bashSubReview = new Review();
+    bashSubReview.record('bash', { command: "bash -lc 'detent http svc POST /change | jq .outcome'" }, { exitCode: 0 }, 'executed');
+    expect(bashSubReview.sawDetentCommand).toBe(true);
 
     const dest = join(root, 'skills');
     expect(isSafeSkillRelPath('templates/release.md')).toBe(true);

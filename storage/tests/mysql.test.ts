@@ -164,6 +164,32 @@ describe('migration files', () => {
     expect(() => splitSqlStatements('/* unfinished')).toThrow();
   });
 
+  it('preserves MySQL executable comments and hints verbatim as part of their statement', () => {
+    const conditional = "/*!80000 SET @s = 'x;y' */";
+    const hinted = 'SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1';
+    expect(splitSqlStatements(conditional + '; ' + hinted + '; SELECT/* note; */2 /*! + 1 */;'))
+      .toEqual([conditional, hinted, 'SELECT 2 /*! + 1 */']);
+    for (const prefix of ['/*!80000', '/*+'])
+      expect(() => splitSqlStatements('SELECT ' + prefix + ' unfinished;')).toThrow(/^INVALID_MIGRATION_SQL$/);
+  });
+
+  it('rejects client delimiter directives only at unquoted statement starts', () => {
+    for (const sql of ['  DELIMITER $$\nCREATE PROCEDURE p() BEGIN SELECT 1; END$$',
+      'SELECT 1; /* note */ delimiter //', 'SELECT 1;\r\n  DeLiMiTeR\t;', 'SELECT 1; -- note\nDELIMITER //'])
+      expect(() => splitSqlStatements(sql)).toThrow(/^UNSUPPORTED_MIGRATION_DELIMITER$/);
+    const quoted = "SELECT 'a\nDELIMITER $$', \"DELIMITER ;\", `DELIMITER //`, delimiter FROM t";
+    expect(splitSqlStatements('# DELIMITER $$\n/* DELIMITER // */ ' + quoted + ';')).toEqual([quoted]);
+  });
+
+  it('allows delimiter as a column name on continuation lines', () => {
+    const create = 'CREATE TABLE t (\n  delimiter VARCHAR(20)\n)';
+    const select = 'SELECT\n  delimiter FROM t';
+    expect(splitSqlStatements(create + ';\n' + select + ';')).toEqual([create, select]);
+    expect(splitSqlStatements('SELECT -- projection\n  delimiter FROM t;'))
+      .toEqual([expect.stringMatching(/^SELECT\s+delimiter FROM t$/)]);
+    expect(splitSqlStatements('DELIMITER   ')).toEqual(['DELIMITER']);
+  });
+
   it('loads ordered regular files and rejects invalid names and links', () => {
     const dir = mkdtempSync(join(tmpdir(), 'storage-sql-'));
     try {

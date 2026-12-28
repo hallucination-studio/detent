@@ -9,7 +9,7 @@ import { renderApprovalCard, renderReceiptCard } from '../cards.ts';
 import { gatewayActionRequestSchema, hubGovernanceSchema, matchesBranchPattern, type ActionProposal, type GatewayActionRequest,
   type GatewayCallMeta, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
 import { authorityFromVerifier } from '../gateway/authority.ts';
-import { executeHttpExchange } from '../exchange/http.ts';
+import { executeHttpExchange, scrub } from '../exchange/http.ts';
 import { executeCli, type CliRunner } from '../exchange/cli.ts';
 import { executeGitAction } from '../gateway/git.ts';
 import { classifyRequest, isRead } from '../gateway/classifier.ts';
@@ -58,7 +58,7 @@ function snapshot(autoApprove: object[] = []): HubSnapshot {
       environments: { prod: { owners: ['one', 'two'], minApprovers: 2 } } } } }) };
 }
 
-function classify(r: GatewayActionRequest, meta?: GatewayCallMeta, hub = snapshot(), hubRepoIds: number[] = []) {
+function classify(r: GatewayActionRequest, meta?: GatewayCallMeta, hub = snapshot(), hubRepoIds: (string | number)[] = []) {
   return classifyRequest({ service: keyring.get(r.serviceId)!, request: r, owner, meta, hub, hubRepoIds });
 }
 
@@ -76,6 +76,20 @@ it('checks audience, method, path and credential boundaries before HTTP policy',
   const hub = snapshot([httpRule]);
   expect(classify(http('POST'), {}, hub).autoApproveRuleId).toBeUndefined();
   expect(classify(http('POST'), { precheck }, hub)).toMatchObject({ tier: 'GATED', autoApproveRuleId: 'limited' });
+});
+
+it('preserves trailing slashes on collection reads without allowing empty interior segments', async ctx => {
+  const paths: string[] = [];
+  const { gateway } = setup(ctx, { fetch: async url => {
+    paths.push(new URL(String(url)).pathname);
+    return Response.json([]);
+  } });
+  const collections = ['/items/', '/api/v1/assets/hosts/'];
+  for (const path of collections)
+    expect(await gateway.dispatch(owner, 's', http('GET', path))).toMatchObject({ tier: 'AUTO', status: 200 });
+  for (const path of ['/items//', '/items//data/', '/items%2F/'])
+    expect(await gateway.dispatch(owner, 's', http('GET', path))).toMatchObject({ tier: 'DENY', reason: 'INVALID_PATH' });
+  expect(paths).toEqual(collections);
 });
 
 it('denies undeclared environments only for projects in active governance', () => {
@@ -123,11 +137,49 @@ it('binds service environments before checking active governance and projects sa
   }
 });
 
-it('restricts SQL syntax, SSH command boundaries, hosts and CLI flags', () => {
-  for (const stmt of ["SELECT 'a;b'", 'SHOW TABLES', 'DESCRIBE x', 'EXPLAIN SELECT * FROM reports.t'])
-    expect(classify(sql(stmt)).tier).toBe('AUTO');
-  for (const stmt of ['SELECT 1; SELECT 2', 'UPDATE t SET i=1', 'SELECT * FROM private.t', 'SELECT 1 FOR UPDATE',
-    'SELECT 1 INTO OUTFILE x', 'SELECT /*!50000 1 */']) expect(classify(sql(stmt)).reason).toBe('SQL_READ_ONLY');
+it('distinguishes SQL table references from aliases, literals and scalar functions', () => {
+  for (const stmt of [
+    "SELECT 'a;b'", 'SHOW TABLES', 'DESCRIBE x', 'EXPLAIN SELECT * FROM reports.t',
+    'SELECT s.id FROM settlements s JOIN items i ON s.id = i.id',
+    "SELECT REPLACE(url, 'http', 'https'), INSERT('abc', 2, 1, 'x') FROM t",
+    "SELECT `update`, `lock`, \"DELETE\" FROM t WHERE k LIKE 'foo\\_%'",
+    'WITH cte AS (SELECT id FROM reports.t) SELECT cte.id FROM cte',
+    "SELECT 'FOR SHARE' /* FOR UPDATE */; -- comment",
+    "SELECT '/*!' AS marker", "SELECT 'it''s /*!' AS marker", "SELECT 'it\\'s /*!' AS marker",
+    'SELECT "/*!" AS marker', 'SELECT `/*!` FROM t', "SELECT '#; -- /* */' AS marker; # trailing",
+    'DESCRIBE /* target */ reports.t; -- details', 'SHOW TABLES IN reports; /* ; */',
+    'DESCRIBE reports.t', 'DESC `reports`.`t`;', 'SHOW FULL TABLES FROM reports',
+    'SHOW TABLE STATUS IN reports', 'SHOW INDEX FROM t FROM reports', 'SHOW COLUMNS FROM t IN reports',
+  ]) expect(classify(sql(stmt)), stmt).toMatchObject({ tier: 'AUTO', read: true });
+});
+
+it('denies writes and cross-schema reads with specific SQL diagnostics', () => {
+  const cases = {
+    MULTIPLE_STATEMENTS: ['SELECT 1; SELECT 2', 'SHOW TABLES FROM reports; DELETE FROM t',
+      'DESCRIBE reports.t; /* comment */ SELECT 2', 'SHOW TABLES; -- note\nDROP TABLE t'],
+    SCHEMA_DENIED: ['SELECT * FROM private.t', 'SELECT * FROM (SELECT * FROM private.t) s',
+      'WITH cte AS (SELECT id FROM private.t) SELECT * FROM cte', 'DESCRIBE private.t',
+      'SHOW TABLES IN private', 'SHOW KEYS FROM t FROM private', 'SHOW CREATE TABLE private.t',
+      'SHOW TABLES /* schema */ IN private; # note', 'DESCRIBE /* comment */ private.t;'],
+    SQL_READ_ONLY: ['UPDATE t SET i=1', 'SELECT 1 FOR UPDATE', 'SELECT 1 FOR SHARE', 'SELECT 1 LOCK IN SHARE MODE',
+      'SELECT 1 INTO OUTFILE x', 'SELECT 1 INTO @v', 'SELECT /*!50000 1 */', "SELECT GET_LOCK('a', 1)",
+      'SELECT 1 UNION SELECT SLEEP(1)', "EXPLAIN SELECT LOAD_FILE('x')",
+      "SELECT '/*!' AS marker /*!50000 INTO @v */", 'SHOW TABLES /*! FROM private */',
+      'DESCRIBE reports.t /*!; DROP TABLE t */', 'SELECT 1 FOR /* note */ SHARE',
+      'SELECT /*+ SET_VAR(sql_select_limit=100) */ 1'],
+    INVALID_SQL: ['SELECT (', '/* no statement */', "SELECT 'FOR SHARE' FROM ("],
+  };
+  for (const [reason, statements] of Object.entries(cases)) {
+    for (const stmt of statements) expect(classify(sql(stmt)), stmt).toMatchObject({ tier: 'DENY', reason });
+  }
+  const pg = resolveKeyring({ services: [{ kind: 'sql', id: 'pg', dialect: 'postgres', host: 'db', database: 'reports',
+    allowedSchemas: ['reports'], readUserEnv: 'DB_USER', readPasswordEnv: 'DB_PASSWORD' }] }, env).get('pg')!;
+  expect(classifyRequest({ service: pg, owner, request: action({ carrier: 'sql', serviceId: 'pg',
+    sql: 'WITH removed AS (DELETE FROM reports.t RETURNING *) SELECT * FROM removed' }) }))
+    .toMatchObject({ tier: 'DENY', reason: 'SQL_READ_ONLY' });
+});
+
+it('restricts SSH command boundaries, hosts and CLI flags', () => {
   for (const cmd of ['uptime', 'df -h', 'systemctl status unit']) expect(classify(ssh(cmd)).tier).toBe('AUTO');
   for (const cmd of ['uptimex', 'df;x', 'df && x', 'df || x', 'df | x', 'df >x', 'df >>x', 'df `x`', 'df $(x)', 'df\nx', 'df\rx']) {
     expect(classify(ssh(cmd)).tier).toBe('GATED');
@@ -142,6 +194,45 @@ it('restricts SQL syntax, SSH command boundaries, hosts and CLI flags', () => {
   }
   expect(classify(cli('remove')).tier).toBe('DENY');
   expect(classify(cli('show', '\0')).tier).toBe('DENY');
+});
+
+it('resolves only declared global CLI flags and permits inline output formats', () => {
+  const flags = { globalValueFlags: ['-n', '--namespace'], globalBooleanFlags: ['-A'] };
+  const registry = resolveKeyring({ services: [
+    { kind: 'cli', id: 'cli', binary: '/bin/tool', allowOutputFormatFlag: true, ...flags },
+    { kind: 'cli', id: 'git_cli', binary: '/usr/bin/git' },
+  ] }, env);
+  expect(listServiceSummaries(registry, owner.audience)).toMatchObject([flags, {}]);
+  const gitCli = registry.get('git_cli')!;
+  expect(classifyRequest({ service: gitCli, owner, request: action({ carrier: 'cli', serviceId: 'git_cli', args: ['diff', '--output=json'] }) }).tier).toBe('GATED');
+  const service = registry.get('cli');
+  if (service?.kind !== 'cli') throw Error('WRONG_SERVICE');
+  const check = (...args: string[]) => classifyRequest({ service, owner, request: cli(...args) });
+  for (const args of [['-n', 'order-prod', 'get', 'pods', '-o', 'json'], ['-A', 'get', 'pods', '-o=wide'],
+    ['-nprod', 'get', 'pods'], ['-Anprod', 'get', 'pods', '-o', 'json'], ['-An', 'dev', 'get'],
+    ['--namespace=dev', 'get', 'pods', '--output=yaml'], ['get', '--output', 'jsonpath={.items[*].metadata.name}']])
+    expect(check(...args).tier, args.join(' ')).toBe('AUTO');
+  for (const args of [['--profile', 'get', 'set'], ['--', 'get'], ['-n', 'get', 'set'], ['get', '-o', '/tmp/x'],
+    ['-Ax', 'get'], ['--n', 'dev', 'get'], ['-Anprod', 'set'], ['-nprod;sh', 'get'], ['-Anprod', 'get', '-f'],
+    ['get', '--output=custom-columns-file=/tmp/x'], ['get', '-o', 'json', '--exec'], ['get', '--output-file=x']])
+    expect(check(...args).tier, args.join(' ')).toBe('GATED');
+  for (const args of [['-n'], ['-An'], ['--namespace'], ['--namespace=', 'get'], ['-n', '--', 'get']])
+    expect(check(...args)).toMatchObject({ tier: 'DENY', reason: 'INVALID_CLI_REQUEST' });
+  for (const flag of ['--profile', '--namespace']) {
+    expect(classifyRequest({ service: { ...service, allowedSubcommands: ['get'] }, owner,
+      request: cli(flag, 'get', 'delete-cluster') })).toMatchObject({ tier: 'DENY', reason: 'SUBCOMMAND_DENIED' });
+  }
+});
+
+it('permits SSH display formats while gating file output and shell operators', () => {
+  const service = keyring.get('ssh');
+  if (service?.kind !== 'ssh') throw Error('WRONG_SERVICE');
+  const check = (cmd: string) => classifyRequest({ owner, request: ssh(cmd),
+    service: { ...service, readCommandPrefixes: ['kubectl get', 'uptime'] } });
+  for (const suffix of ['-o json', '--output=json', '--output yaml'])
+    expect(check('kubectl get pods ' + suffix).tier).toBe('AUTO');
+  for (const cmd of ['kubectl get pods --output-file=/tmp/x', 'kubectl get pods --output /tmp/x',
+    'kubectl get pods --output=json --output-dir=x', 'uptime | sh']) expect(check(cmd).tier).toBe('GATED');
 });
 
 it.each([
@@ -182,11 +273,41 @@ it('separates work branches, protected branches, edits and merges', () => {
   expect(classify(merge, {}, snapshot([mergeRule]), [7]).autoApproveRuleId).toBeUndefined();
 });
 
+it('checks Git endpoints independently of encoded file paths and refs', () => {
+  const check = (path: string) => classify(git({ action: 'api_get', path }));
+  for (const path of ['/projects/7/repository/files/src%2Fadmin%2Findex.ts', '/repository/files/ansible%2Fvariables.yml',
+    '/repository/branches/fix%2Frunners', '/api/v4/projects/7/repository/files/secrets/raw',
+    '/projects/group%2Fadmin/repository/files/variables/blame']) expect(check(path).tier, path).toBe('AUTO');
+  for (const path of ['/projects/7/variables', '/projects/7/%76ariables', '/%61dmin', '/api/v4/projects/7/secure_files'])
+    expect(check(path), path).toMatchObject({ tier: 'DENY', reason: 'PATH_DENIED' });
+  for (const path of ['/repository/files/src%2F.git%2Fconfig/raw', '/repository/files/a%2F..%2Fb',
+    '/repository/files/%252e%252e', '/repository/files/a%2F%2Fb', '/repository/files/%xy'])
+    expect(check(path), path).toMatchObject({ tier: 'DENY', reason: 'INVALID_PATH' });
+});
+
+it('limits repository payload exemptions to GitLab project and relative routes', async () => {
+  const gitService = keyring.get('git');
+  if (gitService?.kind !== 'git') throw Error('WRONG_SERVICE');
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  for (const [provider, path] of [
+    ['github', '/repos/repository/files/actions/secrets'],
+    ['github', '/repository/files/secrets'], ['generic', '/projects/7/repository/files/secrets'],
+    ['gitlab', '/groups/7/repository/files/secrets'], ['gitlab', '/api/v4/projects/7/hooks/repository/files/secrets'],
+  ] as const) {
+    const service = { ...gitService, provider, fetch };
+    const request = git({ action: 'api_get', path });
+    if (request.carrier !== 'git') throw Error('WRONG_SERVICE');
+    expect(classifyRequest({ owner, service, request }), path).toMatchObject({ tier: 'DENY', reason: 'PATH_DENIED' });
+    await expect(executeGitAction(service, request)).rejects.toThrow('PATH_DENIED');
+  }
+  expect(fetch).not.toHaveBeenCalled();
+});
+
 it('checks root hub governance before allowing a work branch push or gating a force push', () => {
   const hubId = 7;
-  const check = (path: string, content: string | null, encoding = 'utf8', repo = hubId, force = false) =>
+  const check = (path: string, content: string | null, encoding = 'utf8', repo: string | number = hubId, force = false) =>
     classify(git({ action: 'push_files', repo, branch: 'detent/task', baseSha: sha, commitMessage: 'change', force,
-      changes: [{ path: 'README.md', content: 'docs' }, { path, content, encoding }] }), {}, snapshot(), [hubId]);
+      changes: [{ path: 'README.md', content: 'docs' }, { path, content, encoding }] }), {}, snapshot(), ['group/hub', hubId]);
   const auto = { tier: 'AUTO', reason: 'WORK_BRANCH' };
   const denied = { tier: 'DENY', reason: 'INVALID_HUB_GOVERNANCE' };
   const yaml = 'governance.yaml';
@@ -204,6 +325,8 @@ it('checks root hub governance before allowing a work branch push or gating a fo
   expect(check('governance.json', 'version: 1')).toMatchObject(denied);
   expect(check('governance.yml', 'version: 2')).toMatchObject(denied);
   expect(check(yaml, 'version: 2', 'utf8', hubId, true)).toMatchObject(denied);
+  for (const repo of ['group/hub', '/Group/Hub.git', '007'])
+    expect(check(yaml, 'wakeups: [', 'utf8', repo)).toMatchObject(denied);
   const badUtf8 = Buffer.concat([Buffer.from('version: 1\n#'), Buffer.from([0xff])]);
   expect(check(yaml, badUtf8.toString('base64'), 'base64')).toMatchObject(denied);
   expect(check(yaml, 'e30', 'base64')).toMatchObject({ tier: 'DENY', reason: 'INVALID_CONTENT' });
@@ -295,7 +418,8 @@ it('uses only read identity on arbitrary paths, follows approved redirects witho
   } });
   expect(await gateway.dispatch(owner, 's', sql('SELECT 1'))).toMatchObject({ outcome: 'executed', data: [{ n: 1 }], truncated: true });
   const result = await gateway.dispatch(owner, 's', http('GET', '/new/path', { query: { q: 'a b' } }));
-  expect(result).toMatchObject({ outcome: 'executed', tier: 'AUTO', data: { text: '[redacted][redacted]', nested: {} } });
+  expect(result).toMatchObject({ outcome: 'executed', tier: 'AUTO',
+    data: { text: '[redacted][redacted]', nested: { password: '[redacted]' } } });
   expect(calls[0][0]).toBe(root + '/new/path?q=a+b');
   expect(calls[0][1].get('authorization')).toBe('Bearer ' + env.READ_TOKEN);
   expect(calls[0][1].has('x-write')).toBe(false);
@@ -303,6 +427,27 @@ it('uses only read identity on arbitrary paths, follows approved redirects witho
   expect(gateway.sessionReadMark('s')).toMatchObject({ sessionId: 's', maxTaintLevel: 'confidential', readCount: 2 });
   expect(onTaint.mock.calls).toEqual([['s', 'confidential'], ['s', 'confidential']]);
   expect(gateway.sessionReadMark('other')).toBeUndefined();
+});
+
+it('preserves metadata, counters and cursors while redacting credentials in keys and values', () => {
+  const metadata = { has_password: true, prompt_tokens: 128, sync_token: 'seq-1', next_page_token: 'cur-2',
+    cancel_token: 'cancel-3', password: null, credentials: { enabled: true, secret: false } };
+  expect(scrub([metadata, { accessToken: 'hidden', api_key: 'hidden', [env.READ_TOKEN + '-label']: 'value',
+    next_page_token: env.READ_TOKEN }], [env.READ_TOKEN])).toEqual([metadata, {
+    accessToken: '[redacted]', api_key: '[redacted]', '[redacted]-label': 'value', next_page_token: '[redacted]',
+  }]);
+});
+
+it('masks all strings inside credential containers and treats unfamiliar token names as sensitive', () => {
+  const metadata = { next_page_token: 'page1', prompt_token: 'prompt', sync_token: 'seq', cancel_token: 'cancel',
+    completion_tokens: 13, syntaxToken: 'word', cursor_token: 'item', remaining_tokens: '20' };
+  expect(scrub({ ...metadata, authentication_token: 'secret', gitlab_token: 'secret', vaultToken: 'secret',
+    access_tokens: ['new-token', 42, true], credentials: [{ nested: { sync_token: 'secret',
+      [env.READ_TOKEN]: ['hidden', null, false] } }] }, [env.READ_TOKEN])).toEqual({
+    ...metadata, authentication_token: '[redacted]', gitlab_token: '[redacted]', vaultToken: '[redacted]',
+    access_tokens: ['[redacted]', 42, true], credentials: [{ nested: { sync_token: '[redacted]',
+      '[redacted]': ['[redacted]', null, false] } }],
+  });
 });
 
 it('keeps redacted HTTP and Git error details and cancels long error pages at the byte ceiling', async ctx => {
@@ -318,7 +463,8 @@ it('keeps redacted HTTP and Git error details and cancels long error pages at th
       }), { status: 500 }));
     const { gateway } = setup(ctx, { fetch: send });
     const run = () => gateway.dispatch(owner, 's', req);
-    expect(await run()).toMatchObject({ outcome: 'executed', status: 403, data: { error: 'denied [redacted]' } });
+    expect(await run()).toMatchObject({ outcome: 'executed', status: 403,
+      data: { error: 'denied [redacted]', secret: '[redacted]' } });
     expect(await run()).toMatchObject({ status: 404, data: 'missing [redacted]' });
     expect(await run()).toMatchObject({ status: 400, data: null });
     expect(await run()).toMatchObject({ status: 500, data: '<html>' + 'a'.repeat(262144 - 6), truncated: true });
@@ -384,6 +530,7 @@ it('validates frozen bundles and mounts only approved bytes with environment nam
     expect(input.timeoutMs).toBe(600000);
     expect(input.env).toEqual({ REGION: 'east', SERVICE_KEY: env.ENV_SECRET });
     expect(input.args).toEqual(['run', '--rm', '-i', '--pull=never', '--cap-drop=ALL', '--security-opt=no-new-privileges:true',
+      ...(paths.length === 1 ? ['--read-only'] : []),
       '--network=none', '--mount', mount, '--workdir', '/workspace', '--env', 'REGION', '--env', 'SERVICE_KEY',
       '--entrypoint', '/bin/tool', 'test/tool:1', paths.length === 1 ? 'plan' : 'apply']);
     expect(readFileSync(join(path, 'dir/run'), 'utf8')).toBe('run me');
@@ -414,6 +561,19 @@ it('validates frozen bundles and mounts only approved bytes with environment nam
   expect(events).toContain('mark');
   expect(paths).toHaveLength(2);
   for (const path of paths) expect(existsSync(path)).toBe(false);
+});
+
+it('applies a read-only container filesystem when requested by either the service or the caller', async () => {
+  const service = resolveKeyring({ services: [{ id: 'cli', kind: 'cli', binary: '/bin/tool',
+    containerImage: 'test/tool:1' }] }, env).get('cli');
+  const req = cli('get');
+  if (service?.kind !== 'cli' || req.carrier !== 'cli') throw Error('WRONG_SERVICE');
+  const cliRunner: CliRunner = async ({ args }) => {
+    expect(args.slice(5, 8)).toEqual(['--security-opt=no-new-privileges:true', '--read-only', '--network=bridge']);
+    return { exitCode: 0, stdout: '', stderr: '', truncated: false };
+  };
+  await executeCli({ ...service, cliRunner, containerReadOnly: true }, { ...req, readOnly: false });
+  await executeCli({ ...service, cliRunner }, { ...req, readOnly: true });
 });
 
 it('runs a local tool in the staged directory and removes it even on failure', async () => {
@@ -497,6 +657,7 @@ it('never repeats an ambiguous send, even across restart, and requires affirmati
   const grant = await approve(gateway, p);
   const first = await gateway.commit(p.id, grant);
   expect(first.status).toBe('unknown');
+  expect(gateway.sessionReadMark('session')).toBeUndefined();
   expect(events).toEqual(['prepare', 'mark', 'send']);
   const restarted = new RatchetGateway(options);
   expect(await restarted.commit(p.id, grant)).toEqual(first);
@@ -504,7 +665,11 @@ it('never repeats an ambiguous send, even across restart, and requires affirmati
   state = 'ok';
   const confirmed = await restarted.reconcile(p.effectId);
   expect(confirmed).toMatchObject({ status: 'confirmed', appliedCount: 1, ledgerSeq: 1 });
+  expect(restarted.sessionReadMark('session')).toMatchObject({
+    lastConfirmedProposalId: p.id, lastConfirmedMutationAt: confirmed.executedAt,
+  });
   expect(await gateway.commit(p.id, grant)).toEqual(confirmed);
+  expect(gateway.sessionReadMark('session')).toEqual(restarted.sessionReadMark('session'));
   expect(writes).toBe(1);
   expect(events).toEqual(['prepare', 'mark', 'send', 'settle']);
 });
@@ -577,6 +742,112 @@ it('executes a non-forced work branch push and never sends a protected force pus
   expect(writes).toHaveLength(1);
 });
 
+it('resolves a GitLab slug with the read identity and checks the delegated merge against the numeric project', async ctx => {
+  const rule = { ...mergeRule, requireGreenPipeline: false, requiredJobs: undefined, allowedPaths: undefined };
+  const lookups: string[] = [];
+  let target = 7, writes = 0;
+  const { gateway } = setup(ctx, { deferAutoApprove: false, currentHub: () => snapshot([rule]),
+    fetch: async (url, init) => {
+      const path = new URL(String(url)).pathname;
+      if (init?.method === 'PUT') {
+        writes++;
+        return Response.json({ state: 'merged' });
+      }
+      if (path.endsWith('/projects/group%2Fapp')) {
+        lookups.push(new Headers(init?.headers).get('private-token') ?? '');
+        return Response.json({ id: 7, path_with_namespace: 'group/app' });
+      }
+      if (!path.endsWith('/merge_requests/5')) throw Error('UNEXPECTED_PATH');
+      return Response.json({ sha, state: 'opened', has_conflicts: false, source_branch: 'dev', target_branch: 'main',
+        source_project_id: target, target_project_id: target });
+    } });
+  const request = git({ ...merge, repo: 'group/app' });
+  const result = await gateway.dispatch(owner, 'session', request);
+  expect(result).toMatchObject({ outcome: 'gated', autoApproved: true, receipt: { status: 'confirmed' },
+    proposal: { project: 'app', eligibleApprovers: ['one', 'two'], autoApproveRuleId: 'merge', autoApproveEligible: true } });
+  if (result.outcome !== 'gated' || !result.receipt) throw Error('MISSING_RECEIPT');
+  expect(gateway.sessionReadMark('session')).toEqual({ sessionId: 'session', readCount: 0, lastReadAt: '',
+    maxTaintLevel: 'public', pendingProposalIds: [], lastConfirmedProposalId: result.proposal.id,
+    lastConfirmedMutationAt: result.receipt.executedAt });
+  target = 8;
+  expect((await propose(gateway, {}, request)).autoApproveEligible).toBe(false);
+  expect(lookups).toEqual([env.READ_TOKEN]);
+  expect(writes).toBe(1);
+});
+
+it('verifies hub identity even when a project already lists the requested slug', async ctx => {
+  const hub = snapshot();
+  hub.governance.projects.app.repos = ['group/hub'];
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ id: 7, path_with_namespace: 'group/hub' }));
+  const { gateway } = setup(ctx, { hubRepoIds: [7], currentHub: () => hub, fetch });
+  const invalid = git({ ...push('detent/work'), repo: 'group/hub', changes: [{ path: 'governance.yaml', content: 'version: 2' }] });
+  expect(await gateway.dispatch(owner, 's', invalid)).toMatchObject({ tier: 'DENY', reason: 'INVALID_HUB_GOVERNANCE' });
+  expect(await propose(gateway, {}, git({ ...merge, repo: 'group/hub' }))).toMatchObject({
+    project: 'app', eligibleApprovers: ['root'], autoApproveEligible: false,
+  });
+  expect(fetch).toHaveBeenCalledOnce();
+  expect(String(fetch.mock.calls[0][0])).toMatch(/\/projects\/group%2Fhub$/);
+});
+
+it('blocks cross-format Git writes without positive identity evidence while preserving reads', async ctx => {
+  const fetch = vi.fn<typeof globalThis.fetch>()
+    .mockRejectedValueOnce(Error('NETWORK_UNAVAILABLE'))
+    .mockResolvedValueOnce(Response.json({}, { status: 403 }))
+    .mockResolvedValueOnce(Response.json({ ok: true }))
+    .mockResolvedValueOnce(Response.json({ id: 8, path_with_namespace: 'group/other' }))
+    .mockResolvedValueOnce(Response.json({}, { status: 404 }))
+    .mockResolvedValueOnce(Response.json({ title: 'readable' }));
+  const { gateway } = setup(ctx, { hubRepoIds: [7], fetch });
+  const repo = 'group/app';
+  const edit = git({ action: 'open_mr', repo, sourceBranch: 'dev', targetBranch: 'main', title: 'edit' });
+  for (const request of [edit, git({ ...merge, repo }), edit, edit]) {
+    expect(await gateway.dispatch(owner, 's', request)).toMatchObject({ tier: 'DENY', reason: 'REPO_IDENTITY_UNVERIFIED' });
+  }
+  expect(gateway.sessionReadMark('s')).toBeUndefined();
+  expect(await gateway.dispatch(owner, 's', git({ action: 'api_get', repo, path: '/issues/1' })))
+    .toMatchObject({ tier: 'AUTO', read: true, data: { title: 'readable' } });
+  expect(fetch).toHaveBeenCalledTimes(6);
+  for (const [, init] of fetch.mock.calls) expect(init?.method).toBe('GET');
+});
+
+it('requires fresh identity evidence at approval after the project alias expires', async ctx => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  ctx.onTestFinished(() => clock.mockRestore());
+  const fetch = vi.fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(Response.json({ id: 7, path_with_namespace: 'group/app' }))
+    .mockResolvedValueOnce(Response.json({}, { status: 403 }));
+  const { gateway } = setup(ctx, { hubRepoIds: ['group/hub'], fetch });
+  const proposal = await propose(gateway, {}, merge);
+  expect(proposal.eligibleApprovers).toEqual(['one', 'two']);
+  await gateway.bind(proposal.id, owner, 'thread', 3);
+  clock.mockReturnValue(now + 300_001);
+  await expect(gateway.authorizeVote(proposal.id, 'one/1')).rejects.toThrow('REPO_IDENTITY_UNVERIFIED');
+  expect(await gateway.voted(proposal.id)).toBe(false);
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it('scopes cached hub aliases to the permission domain and refreshes them after five minutes', async ctx => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  ctx.onTestFinished(() => clock.mockRestore());
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ id: 7, path_with_namespace: 'group/hub' }));
+  const { gateway } = setup(ctx, { fetch, hubRepoIds: [7], currentHub: () => snapshot([mergeRule]) });
+  const request = git({ ...merge, repo: 'group/hub' });
+  const check = async (actor = owner) => {
+    expect(await gateway.dispatch(actor, 'session', request)).toMatchObject({ outcome: 'gated',
+      proposal: { project: 'app', eligibleApprovers: ['root'], autoApproveEligible: false } });
+  };
+  await check();
+  await check();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await check({ ...owner, permissionDomain: 'other' });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  clock.mockReturnValue(now + 300_001);
+  await check();
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
 it('requires root votes for hub merges and re-proves delegated merges against live jobs and both diff paths', async ctx => {
   let oldPath = 'private/config', writes = 0;
   const hubRepoIds = new Set([7]);
@@ -617,7 +888,7 @@ it('renders mechanical cards that omit body secrets, raw responses and unregiste
   expect(JSON.stringify(card)).toContain('同意 ' + p.id);
   const receipt = await gateway.commit(p.id, grant);
   expect(receipt.status).toBe('failed');
-  expect(receipt.output).toEqual({ error: 'never-print' });
+  expect(receipt.output).toEqual({ error: 'never-print', secret: '[redacted]' });
   const report = renderReceiptCard(p, receipt, signingKey);
   const reviewed = renderApprovalCard(p, true, signingKey, undefined, { verdict: 'inconclusive', summary: 'Token=hide-this',
     findings: Array.from({ length: 10 }, (_, index) => ({ severity: 'warning', evidence: 'case-' + index,
@@ -653,6 +924,85 @@ async function deliver(handle: (req: IncomingMessage, res: ServerResponse) => Pr
   if (!response) throw Error('MISSING_RESPONSE');
   return response;
 }
+
+it('prunes expired proposals while preserving reads and still-valid proposals', async ctx => {
+  const now = Date.now();
+  const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+  ctx.onTestFinished(() => clock.mockRestore());
+  const { gateway } = setup(ctx, { proposalTtlSeconds: 2 });
+  await gateway.dispatch(owner, 'session', http());
+  expect(gateway.sessionReadMark('session')?.pendingProposalIds).toEqual([]);
+  const first = await propose(gateway);
+  await gateway.dispatch(owner, 'only-pending', http('POST'));
+  clock.mockReturnValue(now + 1000);
+  const second = await propose(gateway);
+  expect(gateway.sessionReadMark('session')?.pendingProposalIds).toEqual([first.id, second.id]);
+  clock.mockReturnValue(now + 2000);
+  expect(gateway.sessionReadMark('session')?.pendingProposalIds).toEqual([second.id]);
+  expect(gateway.sessionReadMark('only-pending')).toBeUndefined();
+  clock.mockReturnValue(now + 3000);
+  expect(gateway.sessionReadMark('session')).toMatchObject({ readCount: 1, pendingProposalIds: [] });
+});
+
+it('only records definite AUTO mutations and keeps ambiguous outcomes fenced', async ctx => {
+  let status = 201;
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => new Response(null, { status }));
+  const { gateway } = setup(ctx, { fetch });
+  const edit = () => git({ action: 'open_mr', sourceBranch: 'dev', targetBranch: 'main', title: 'edit ' + status });
+  const result = await gateway.dispatch(owner, 's', edit());
+  if (result.outcome !== 'executed') throw Error('MISSING_EDIT');
+  expect(gateway.sessionReadMark('s')?.lastConfirmedMutationAt).toBe(result.observedAt);
+  for (status of [202, 207]) {
+    const session = 'ambiguous-' + status;
+    expect(await gateway.dispatch(owner, session, edit())).toMatchObject({ outcome: 'executed', read: false, status });
+    expect(gateway.sessionReadMark(session)).toBeUndefined();
+    expect(await gateway.dispatch(owner, session, edit())).toMatchObject({ outcome: 'denied' });
+  }
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it('reports outstanding proposals and confirmed mutations independently of reads through the session socket', async ctx => {
+  const { gateway } = setup(ctx);
+  const canceled = new Set<string>();
+  const server = createGatewaySocketHandler(gateway, signingKey, undefined, {
+    async cancel(_owner, _sessionId, id) { canceled.add(id); return { ok: true }; },
+    isCanceled: id => canceled.has(id),
+  });
+  ctx.onTestFinished(() => server.clear());
+  const auth = 'Bearer ' + server.issueSessionToken(owner, 'session');
+  const mark = async () => (await deliver(server.handle, '/v1/read-mark', auth)).json();
+  expect(await mark()).toBeNull();
+  const first = await propose(gateway);
+  expect((await deliver(server.handle, '/v1/cancel/' + first.id, auth, '{}')).status).toBe(200);
+  expect((await mark()).pendingProposalIds).toEqual([]);
+  const pending = await propose(gateway);
+  const second = await propose(gateway);
+  const original = gateway.sessionReadMark('session');
+  expect(Object.isFrozen(original)).toBe(true);
+  expect(Object.isFrozen(original?.pendingProposalIds)).toBe(true);
+  expect(await mark()).toEqual({ sessionId: 'session', readCount: 0, lastReadAt: '', maxTaintLevel: 'public',
+    pendingProposalIds: [pending.id, second.id] });
+  expect((await deliver(server.handle, '/v1/cancel/' + pending.id, auth, '{}')).status).toBe(200);
+  expect((await mark()).pendingProposalIds).toEqual([second.id]);
+  const rejected = await propose(gateway);
+  await gateway.rejectVote(rejected.id, 'one');
+  expect((await mark()).pendingProposalIds).toEqual([second.id]);
+  const receipt = await gateway.commit(second.id, await approve(gateway, second));
+  expect(receipt.status).toBe('confirmed');
+  expect(await mark()).toEqual({ sessionId: 'session', readCount: 0, lastReadAt: '', maxTaintLevel: 'public',
+    pendingProposalIds: [], lastConfirmedMutationAt: receipt.executedAt, lastConfirmedProposalId: second.id });
+  expect(original?.pendingProposalIds).toEqual([first.id, pending.id, second.id]);
+  await gateway.dispatch(owner, 'session', http());
+  expect(await mark()).toMatchObject({ readCount: 1, lastConfirmedProposalId: second.id });
+  const edit = await gateway.dispatch(owner, 'session', git({ action: 'open_mr', sourceBranch: 'dev',
+    targetBranch: 'main', title: 'change' }));
+  if (edit.outcome !== 'executed') throw Error('MISSING_EDIT');
+  const latest = await mark();
+  expect(latest).toMatchObject({ readCount: 1, lastConfirmedMutationAt: edit.observedAt });
+  expect(latest).not.toHaveProperty('lastConfirmedProposalId');
+  expect(latest.pendingProposalIds).toEqual([]);
+  expect(gateway.sessionReadMark('other')).toBeUndefined();
+});
 
 it('binds Lab routes to an immutable owner and session and isolates receipts after revocation', async ctx => {
   const { gateway } = setup(ctx);
@@ -921,7 +1271,9 @@ it('keeps archive bytes intact on bootstrap and blocks embedded credentials befo
     .mockResolvedValueOnce(new Response(env.DB_PASSWORD))
     .mockResolvedValueOnce(new Response('plain ' + env.READ_TOKEN))
     .mockResolvedValueOnce(new Response('plain'));
-  const { gateway } = setup(ctx, { currentHub: () => undefined, fetch: send });
+  const { gateway } = setup(ctx, { currentHub: () => undefined, fetch: async (url, init) =>
+    new URL(String(url)).pathname.endsWith('/projects/7')
+      ? Response.json({ id: 7, path_with_namespace: 'group/app' }) : send(url, init) });
   const request = (responseMode: string) => git({ action: 'api_get', path: '/repository/archive.tar.gz', responseMode });
   const binary = request('base64');
   expect(await gateway.dispatch(owner, 'archive', binary)).toMatchObject({ read: true, data: bytes.toString('base64') });

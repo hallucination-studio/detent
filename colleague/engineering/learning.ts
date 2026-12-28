@@ -81,6 +81,29 @@ function loadContextFilter(): {
   }
 }
 
+const cjkSegmenter = new Intl.Segmenter('zh', { granularity: 'word' });
+const stopChars = new Set('的了是在有和与及或把被让给从向到于也又都就还只但而并等个这那');
+
+export function tokenizeExperienceText(text: string): string[] {
+  const lower = text.toLowerCase();
+  const tokens = new Set<string>();
+  // Extract wholly-ASCII tokens and compound identifiers without slicing inside accented Unicode words.
+  for (const [token] of lower.matchAll(/(?<![\p{L}\p{N}])[a-z0-9][a-z0-9_.:/-]{1,63}(?![\p{L}\p{N}])/gu)) {
+    tokens.add(token);
+    for (const part of token.split(/[_./:-]+/)) if (part.length >= 2) tokens.add(part);
+  }
+  const cjk = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]+/gu;
+  for (const { segment, isWordLike } of cjkSegmenter.segment(lower)) {
+    if (!isWordLike || !/\P{ASCII}/u.test(segment)) continue;
+    if (segment.length >= 2 || segment.match(cjk) && !stopChars.has(segment)) tokens.add(segment);
+  }
+  for (const [span] of lower.matchAll(cjk)) {
+    const chars = [...span];
+    for (let i = 1; i < chars.length; i++) tokens.add(chars[i - 1] + chars[i]);
+  }
+  return [...tokens];
+}
+
 // A revision is published once. Concurrent corrections to the same version
 // collide instead of silently overwriting each other or reactivating a note.
 export class Experiences {
@@ -195,7 +218,7 @@ export class Experiences {
   search(query: string, allowScope: (note: Note) => boolean, opts: { limit?: number; now?: number } = {}): Note[] {
     const now = opts.now ?? Date.now();
     const limit = Math.max(1, Math.min(20, opts.limit ?? 8));
-    const tokens = query.toLowerCase().split(/[^\p{L}\p{N}_-]+/u).filter(t => t.length >= 2);
+    const tokens = tokenizeExperienceText(query);
     const matches: { note: Note; score: number }[] = [];
     for (const [id, revision] of this.latest()) {
       try {
@@ -203,8 +226,9 @@ export class Experiences {
         if (n.status !== 'active' || Date.parse(n.updatedAt) > now) continue;
         if (!allowScope(n)) continue;
         const hay = `${n.id} ${n.title} ${n.pattern} ${n.scope}`.toLowerCase();
-        const score = tokens.reduce((acc, tok) => acc + (hay.includes(tok) ? 1 : 0), 0);
-        if (tokens.length > 0 && score === 0) continue;
+        let score = 0;
+        for (const tok of tokens) if (hay.includes(tok)) score += tok.length >= 3 ? 2 : 1;
+        if (query.trim() && score === 0) continue;
         matches.push({ note: n, score });
       } catch {
         continue;

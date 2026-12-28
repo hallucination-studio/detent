@@ -17,7 +17,8 @@ import { listServiceSummaries, mintEphemeralSshCredential, type CarrierHooks, ty
   type ResolvedService } from '../keyring/index.ts';
 import { assertSafeJsonValue, canonical, code, digest, getJsonPointer, type Seals } from '../seal.ts';
 import { grantFor, targetDigest } from './authority.ts';
-import { classifyRequest, isHubRepo, type ClassificationResult, type HubRepoIds } from './classifier.ts';
+import { classifyRequest, isHubRepo, matchesRepoIdentity, normalizeRepoKey,
+  type ClassificationResult, type HubRepoIds, type RepoAliases } from './classifier.ts';
 import { executeGitAction, gitEvidence, verifyMergeRule } from './git.ts';
 
 type Maybe<T> = T | Promise<T>;
@@ -42,9 +43,11 @@ export interface GatewayOptions extends CarrierHooks {
 
 const denied = (reason: string): GatewayDispatchResult => ({ tier: 'DENY', outcome: 'denied', reason });
 const success = (status: number) => status >= 200 && status < 300;
+const definiteApplied = (result: ExchangeResult) => result.exitCode === undefined
+  ? [200, 201, 204].includes(result.status) : result.exitCode === 0;
 const definiteNoEffect = (result: ExchangeResult) => result.exitCode === undefined &&
   [400, 401, 403, 404, 405, 410, 412, 413, 415, 422].includes(result.status);
-const expired = (p: ActionProposal) => !(Date.parse(p.expiresAt) > Date.now());
+const expired = (p: Pick<ActionProposal, 'expiresAt'>) => !(Date.parse(p.expiresAt) > Date.now());
 const equalValue = (a: unknown, b: unknown) => a !== undefined && b !== undefined && canonical(a) === canonical(b);
 const SAFE_RESPONSE_HEADERS = [
   'etag', 'last-modified', 'content-type', 'retry-after',
@@ -70,8 +73,19 @@ function actionName(r: GatewayActionRequest) {
   }
 }
 
+interface SessionState {
+  lastReadAt: string;
+  maxTaintLevel: Classification;
+  readCount: number;
+  lastConfirmedMutationAt?: string;
+  lastConfirmedProposalId?: string;
+  pendingProposals: Map<string, Pick<ActionProposal, 'expiresAt'>>;
+}
+
 export class RatchetGateway implements GatewayService {
-  private readonly sessionReadMarks = new Map<string, SessionReadMark>();
+  private readonly sessionReadMarks = new Map<string, SessionState>();
+  private readonly repoAliases = new Map<string, Set<string>>();
+  private readonly aliasExpiry = new Map<string, number>();
   private readonly secrets = new EphemeralSecretStore();
   private readonly seals: Seals;
   private readonly ledger: Ledger;
@@ -94,15 +108,50 @@ export class RatchetGateway implements GatewayService {
     return listServiceSummaries(this.options.keyring, partitionSchema.parse(owner).audience);
   }
 
-  sessionReadMark(sessionId: string) { return this.sessionReadMarks.get(sessionId); }
+  private activeState(sessionId: string) {
+    const state = this.sessionReadMarks.get(sessionId);
+    if (!state) return;
+    for (const [id, proposal] of state.pendingProposals) {
+      if (expired(proposal)) state.pendingProposals.delete(id);
+    }
+    if (!state.readCount && !state.lastConfirmedMutationAt && !state.pendingProposals.size) {
+      this.sessionReadMarks.delete(sessionId);
+      return;
+    }
+    return state;
+  }
+
+  sessionReadMark(sessionId: string): SessionReadMark | undefined {
+    const state = this.activeState(sessionId);
+    if (!state) return;
+    const { pendingProposals, ...mark } = state;
+    return Object.freeze({ sessionId, ...mark, pendingProposalIds: Object.freeze([...pendingProposals.keys()]) });
+  }
+
+  private sessionState(sessionId: string): SessionState {
+    let state = this.activeState(sessionId);
+    if (!state) {
+      state = { lastReadAt: '', maxTaintLevel: 'public', readCount: 0, pendingProposals: new Map() };
+      this.sessionReadMarks.set(sessionId, state);
+    }
+    return state;
+  }
+
+  private confirmMutation(sessionId: string, at: string, proposalId?: string) {
+    const state = this.sessionState(sessionId);
+    if (state.lastConfirmedMutationAt && state.lastConfirmedMutationAt > at) return;
+    state.lastConfirmedMutationAt = at;
+    if (proposalId) state.lastConfirmedProposalId = proposalId;
+    else delete state.lastConfirmedProposalId;
+  }
 
   private async mark(sessionId: string, level: Classification) {
-    const prev = this.sessionReadMark(sessionId);
-    const next = Object.freeze({ sessionId, lastReadAt: new Date().toISOString(),
-      maxTaintLevel: maxClassification(prev?.maxTaintLevel ?? 'public', level), readCount: (prev?.readCount ?? 0) + 1 });
-    this.sessionReadMarks.set(sessionId, next);
-    await this.options.onTaint?.(sessionId, next.maxTaintLevel);
-    return next.maxTaintLevel;
+    const state = this.sessionState(sessionId);
+    state.lastReadAt = new Date().toISOString();
+    state.maxTaintLevel = maxClassification(state.maxTaintLevel, level);
+    state.readCount++;
+    await this.options.onTaint?.(sessionId, state.maxTaintLevel);
+    return state.maxTaintLevel;
   }
 
   private service(id: string, owner: Partition): ResolvedService {
@@ -115,16 +164,66 @@ export class RatchetGateway implements GatewayService {
       cliRunner: cliRunner ?? s.cliRunner, sqlRunner: sqlRunner ?? s.sqlRunner });
   }
 
+  private async resolveRepoAliases(owner: Partition, service: ResolvedService, request: GatewayActionRequest,
+    hub?: HubSnapshot): Promise<RepoAliases | undefined> {
+    if (service.kind !== 'git' || service.provider !== 'gitlab' || !visible(service.level, owner.audience) ||
+        request.carrier !== 'git' || !('repo' in request)) return;
+    const { repo } = request;
+    if (repo === undefined) return;
+    const key = normalizeRepoKey(repo);
+    const scope = JSON.stringify([owner.permissionDomain, service.id, service.origin]) + ':';
+    const cached = this.repoAliases.get(scope + key);
+    if (cached && this.aliasExpiry.get(scope + key)! > Date.now()) return new Map([[key, cached]]);
+    const hubIds = this.options.hubRepoIds;
+    if (isHubRepo(hubIds, repo)) return;
+    const numeric = /^\d+$/.test(String(repo).trim());
+    const crossFormat = hubIds && [...hubIds].some(id => /^\d+$/.test(String(id).trim()) !== numeric);
+    if (!crossFormat && Object.values(hub?.governance.projects ?? {})
+      .some(p => p.repos.some(id => matchesRepoIdentity(id, repo)))) return;
+
+    // A governance project match cannot prove that a slug and a numeric hub ID are distinct.
+    const aliases = service.readToken ? await this.lookupRepoAliases(service, repo, scope) : undefined;
+    if (!aliases && crossFormat && request.action !== 'api_get') throw Error('REPO_IDENTITY_UNVERIFIED');
+    return aliases;
+  }
+
+  private async lookupRepoAliases(service: Extract<ResolvedService, { kind: 'git' }>, repo: string | number,
+    scope: string): Promise<RepoAliases | undefined> {
+    try {
+      const { status, data } = await executeGitAction(service, { carrier: 'git', serviceId: service.id,
+        action: 'api_get', path: '/projects/' + encodeURIComponent(String(repo)) }, { fetch: this.options.fetch });
+      if (status !== 200 || !data || typeof data !== 'object' || !('id' in data) || typeof data.id !== 'number' ||
+          !Number.isSafeInteger(data.id) || data.id < 1 || !('path_with_namespace' in data) ||
+          typeof data.path_with_namespace !== 'string') return;
+      const id = normalizeRepoKey(data.id), slug = normalizeRepoKey(data.path_with_namespace);
+      if (!/^[\w.-]+(?:\/[\w.-]+)+$/.test(slug) || slug.split('/').some(part => part === '.' || part === '..') ||
+          !matchesRepoIdentity(repo, id) && !matchesRepoIdentity(repo, slug)) return;
+      const expires = Date.now() + 300_000;
+      const aliases = new Map([[id, new Set([slug])], [slug, new Set([id])]]);
+      for (const [name, values] of aliases) {
+        this.repoAliases.set(scope + name, values);
+        this.aliasExpiry.set(scope + name, expires);
+      }
+      while (this.repoAliases.size > 512) {
+        const oldest = this.repoAliases.keys().next().value!;
+        this.repoAliases.delete(oldest);
+        this.aliasExpiry.delete(oldest);
+      }
+      return aliases;
+    } catch { return undefined; }
+  }
+
   private secretValues() {
     return [...this.options.keyring.values()].flatMap(s => s.allSecrets).concat(this.options.signingKey)
       .sort((a, b) => b.length - a.length);
   }
 
-  private async execute(owner: Partition, r: GatewayActionRequest, guards: WriteGuards = {}): Promise<ExchangeResult> {
+  private async execute(owner: Partition, r: GatewayActionRequest, guards: WriteGuards & { readOnlyFs?: boolean } = {},
+    repoAliases?: RepoAliases): Promise<ExchangeResult> {
     const s = this.service(r.serviceId, owner);
     if (s.kind === 'http' && r.carrier === 'http') return executeHttpExchange(s, r, guards, () => this.secretValues());
     if (s.kind === 'git' && r.carrier === 'git') return executeGitAction(s, r, {
-      ...guards, hubRepoIds: this.options.hubRepoIds, binarySecrets: () => this.secretValues(),
+      ...guards, repoAliases, hubRepoIds: this.options.hubRepoIds, binarySecrets: () => this.secretValues(),
     });
     if (s.kind === 'sql' && r.carrier === 'sql') {
       const result = await executeSqlRead(s, r);
@@ -143,7 +242,7 @@ export class RatchetGateway implements GatewayService {
       return { status: result.exitCode === 0 ? 200 : 422, exitCode: result.exitCode, data };
     }
     if (s.kind === 'cli' && r.carrier === 'cli') {
-      const result = await executeCli(s, r, guards.beforeSend);
+      const result = await executeCli(s, r, guards.beforeSend, { readOnlyFs: guards.readOnlyFs });
       return { status: result.exitCode === 0 ? 200 : 422, exitCode: result.exitCode,
         data: result, truncated: result.truncated };
     }
@@ -197,8 +296,9 @@ export class RatchetGateway implements GatewayService {
       roots: hub?.rootOwners, defaults: this.options.defaultRootOwners, services, hubRepoIds: [...this.options.hubRepoIds ?? []] }));
   }
 
-  private approvers(hub: HubSnapshot | undefined, r: GatewayActionRequest, c: ClassificationResult) {
-    const rootOnly = r.carrier === 'git' && r.action === 'merge_mr' && isHubRepo(this.options.hubRepoIds, r.repo);
+  private approvers(hub: HubSnapshot | undefined, r: GatewayActionRequest, c: ClassificationResult,
+    repoAliases?: RepoAliases) {
+    const rootOnly = r.carrier === 'git' && r.action === 'merge_mr' && isHubRepo(this.options.hubRepoIds, r.repo, repoAliases);
     const projects = hub?.governance.projects;
     const project = !rootOnly && projects && Object.hasOwn(projects, c.project) ? projects[c.project] : undefined;
     const env = project && c.environment && Object.hasOwn(project.environments, c.environment)
@@ -210,7 +310,7 @@ export class RatchetGateway implements GatewayService {
   }
 
   private async ruleAllows(hub: HubSnapshot | undefined, r: GatewayActionRequest, owner: Partition,
-    ruleId?: string) {
+    ruleId?: string, repoAliases?: RepoAliases) {
     if (!ruleId || !hub || hub.isBootstrap) return false;
     const rules = hub.governance.autoApprove.filter(rule => rule.id === ruleId);
     if (rules.length !== 1) return false;
@@ -218,7 +318,7 @@ export class RatchetGateway implements GatewayService {
     if (rule.kind === 'http_rule') return r.carrier === 'http' && rule.serviceId === r.serviceId && rule.method === r.method;
     const s = this.service(r.serviceId, owner);
     if (r.carrier !== 'git' || r.action !== 'merge_mr' || s.kind !== 'git') return false;
-    try { return await verifyMergeRule(s, r, rule, this.options.hubRepoIds); }
+    try { return await verifyMergeRule(s, r, rule, this.options.hubRepoIds, repoAliases); }
     catch { return false; }
   }
 
@@ -236,14 +336,17 @@ export class RatchetGateway implements GatewayService {
     const service = this.options.keyring.get(request.serviceId);
     if (!service) return denied('UNKNOWN_SERVICE');
     const hub = await this.options.currentHub();
-    const c = classifyRequest({ service, request, meta, owner, hub, hubRepoIds: this.options.hubRepoIds });
+    let repoAliases: RepoAliases | undefined;
+    try { repoAliases = await this.resolveRepoAliases(owner, service, request, hub); }
+    catch { return denied('REPO_IDENTITY_UNVERIFIED'); }
+    const c = classifyRequest({ service, request, meta, owner, hub, repoAliases, hubRepoIds: this.options.hubRepoIds });
     if (c.tier === 'DENY') return denied(c.reason);
     if (service.kind === 'ssh' && service.auth.kind === 'http-minted-ephemeral') {
       const issuer = this.options.keyring.get(service.auth.issuerServiceId);
       if (!issuer || !visible(issuer.level, owner.audience)) return denied('AUDIENCE_DENIED');
     }
     if (!c.read && !service.canWrite) return denied('MISSING_WRITE_IDENTITY');
-    if (c.tier === 'AUTO') return this.automatic(owner, sessionId, request, service, meta, c);
+    if (c.tier === 'AUTO') return this.automatic(owner, sessionId, request, service, meta, c, repoAliases);
     let protectionEpoch: number;
     try { protectionEpoch = await this.protection({ ...c, serviceId: service.id }); }
     catch { return denied('PROTECTION_HELD'); }
@@ -260,8 +363,8 @@ export class RatchetGateway implements GatewayService {
       }
       baseline = await this.baseline(owner, meta.precheck);
     } catch { return denied('PRECHECK_FAILED'); }
-    const { minApprovers, eligibleApprovers } = this.approvers(hub, request, c);
-    const eligible = await this.ruleAllows(hub, request, owner, c.autoApproveRuleId);
+    const { minApprovers, eligibleApprovers } = this.approvers(hub, request, c, repoAliases);
+    const eligible = await this.ruleAllows(hub, request, owner, c.autoApproveRuleId, repoAliases);
     if (!eligible && eligibleApprovers.length < minApprovers) return denied('INSUFFICIENT_ELIGIBLE_APPROVERS');
     const now = Date.now();
     const requestDigest = digest(request);
@@ -289,11 +392,12 @@ export class RatchetGateway implements GatewayService {
       if (grantId) return { outcome: 'gated', tier: 'GATED', proposal: sealed,
         autoApproved: true, receipt: await this.commit(id, grantId) };
     }
+    this.sessionState(sessionId).pendingProposals.set(sealed.id, { expiresAt: sealed.expiresAt });
     return { outcome: 'gated', tier: 'GATED', proposal: sealed };
   }
 
   private async automatic(owner: Partition, sessionId: string, r: GatewayActionRequest, s: ResolvedService,
-    meta: GatewayCallMeta, c: ClassificationResult): Promise<GatewayDispatchResult> {
+    meta: GatewayCallMeta, c: ClassificationResult, repoAliases?: RepoAliases): Promise<GatewayDispatchResult> {
     const { read } = c;
     if (!read) {
       try { await this.protection({ ...c, serviceId: s.id }); }
@@ -316,13 +420,13 @@ export class RatchetGateway implements GatewayService {
         }
       }
       const effectId = digest(['auto', owner, sessionId, s.id, autoKey]);
-      const guards = read ? {} : { effectId, beforeSend: async () => {
+      const guards = read ? { readOnlyFs: true } : { effectId, beforeSend: async () => {
         this.ledger.assertAvailable();
         await this.protection({ ...c, serviceId: s.id });
         await this.seals.putAsync(effectId + '.attempt', { requestDigest: digest(r) });
         sending = true;
       } };
-      const result = await this.execute(owner, r, guards).catch(async error => {
+      const result = await this.execute(owner, r, guards, repoAliases).catch(async error => {
         if (sending && error instanceof Error && error.message === 'CONNECT_FAILED') {
           await this.seals.retireAsync(effectId + '.attempt');
           sending = false;
@@ -336,9 +440,11 @@ export class RatchetGateway implements GatewayService {
       const taintLevel = read && (success(result.status) || hasData) ? await this.mark(sessionId, s.level) : s.level;
       const secrets = this.secretValues();
       const headers = read && r.carrier === 'http' && result.headers ? safeResponseHeaders(result.headers, secrets) : undefined;
+      const observedAt = new Date().toISOString();
+      if (!read && definiteApplied(result)) this.confirmMutation(sessionId, observedAt);
       return { outcome: 'executed', tier: 'AUTO', read, status: result.status,
         ...(headers && { headers }), data: scrub(result.data, secrets),
-        truncated: result.truncated, observedAt: new Date().toISOString(), taintLevel };
+        truncated: result.truncated, observedAt, taintLevel };
     } catch { return denied(sending ? 'SEND_UNCERTAIN' : 'EXCHANGE_FAILED'); }
   }
 
@@ -371,13 +477,19 @@ export class RatchetGateway implements GatewayService {
     const ids = [p.serviceId, ...[p.precheck, p.reconcile].flatMap(check => check ? [check.serviceId] : [])];
     if (this.policyDigest(hub, p.owner, ids) !== p.policyDigest) throw Error('POLICY_CHANGED');
     await this.protection(p, p.protectionEpoch);
-    if (policyRef) {
-      const request = p.frozenRequest;
-      const c = classifyRequest({ service: this.service(p.serviceId, p.owner), request,
+    const request = p.frozenRequest;
+    const service = this.service(p.serviceId, p.owner);
+    const repoAliases = await this.resolveRepoAliases(p.owner, service, request, hub);
+    if (policyRef || request.carrier === 'git') {
+      const c = classifyRequest({ service, request, repoAliases,
         owner: p.owner, meta: p, hub, hubRepoIds: this.options.hubRepoIds });
-      if (!p.autoApproveEligible || p.autoApproveRuleId !== policyRef || c.autoApproveRuleId !== policyRef ||
-          !await this.ruleAllows(hub, request, p.owner, policyRef)) throw Error('POLICY_NOT_DELEGATED');
+      if (policyRef && (!p.autoApproveEligible || p.autoApproveRuleId !== policyRef || c.autoApproveRuleId !== policyRef ||
+          !await this.ruleAllows(hub, request, p.owner, policyRef, repoAliases))) throw Error('POLICY_NOT_DELEGATED');
+      const approvers = this.approvers(hub, request, c, repoAliases);
+      if (c.tier !== 'GATED' || c.project !== p.project || approvers.minApprovers !== p.minApprovers ||
+          !equalValue(approvers.eligibleApprovers, p.eligibleApprovers)) throw Error('POLICY_CHANGED');
     }
+    return repoAliases;
   }
 
   private async issue(p: ActionProposal, thread: ApprovalThread, vote: ApprovalVote) {
@@ -405,6 +517,7 @@ export class RatchetGateway implements GatewayService {
       if (await this.rejected(id)) return;
       lease?.assertHeld();
       await this.seals.putAsync(id + '.rejected', { approver, reason, rejectedAt: Date.now() });
+      if (p.sessionId) this.activeState(p.sessionId)?.pendingProposals.delete(id);
     });
   }
 
@@ -460,10 +573,19 @@ export class RatchetGateway implements GatewayService {
     };
     const signature = createHmac('sha256', this.options.signingKey).update(canonical(data)).digest('hex');
     const prior = await this.receipt(p.id);
-    if (prior && (prior.status !== 'unknown' || status === 'unknown')) return prior;
+    if (prior && (prior.status !== 'unknown' || status === 'unknown')) return this.trackReceipt(p, prior);
     const receipt = { ...data, signature };
     if (prior) await this.seals.putReplaceAsync(p.id + '.receipt', receipt);
     else await this.seals.putAsync(p.id + '.receipt', receipt);
+    return this.trackReceipt(p, receipt);
+  }
+
+  // Use the sealed receipt even when another gateway instance settled the attempt.
+  private trackReceipt(p: ActionProposal, receipt: ExecutionReceipt) {
+    if (p.sessionId && receipt.status !== 'waiting') {
+      this.activeState(p.sessionId)?.pendingProposals.delete(p.id);
+      if (receipt.status === 'confirmed') this.confirmMutation(p.sessionId, receipt.executedAt, p.id);
+    }
     return receipt;
   }
 
@@ -506,7 +628,7 @@ export class RatchetGateway implements GatewayService {
       const grant = grantFor(p, thread, vote);
       if (grantId !== grant.grantId) throw Error('INVALID_GRANT');
       const existing = await this.receipt(id);
-      if (existing) return existing;
+      if (existing) return this.trackReceipt(p, existing);
       this.ledger.assertAvailable();
       const attempt = await this.ledger.getAttempt(id);
       if (attempt) {
@@ -519,7 +641,8 @@ export class RatchetGateway implements GatewayService {
       if (expired(p)) return this.record(p, 'stale', '批准已过期，未发送请求。');
       const active = await this.ledger.getGrant(grantId);
       if (Object.entries(grant).some(([key, v]) => v !== active[key as keyof typeof grant])) throw Error('INVALID_GRANT');
-      try { await this.current(p); }
+      let repoAliases;
+      try { repoAliases = await this.current(p); }
       catch { return this.record(p, 'stale', '授权或保护状态已变化，未发送请求。'); }
       const binding = { grantId, reservationId: id, resourceScope: p.resourceScope };
       const epoch = await this.ledger.reserveAndAcquireEpoch({ ...binding, requestedBudget: 1 },
@@ -542,7 +665,7 @@ export class RatchetGateway implements GatewayService {
           this.ledger.assertAvailable();
         };
         result = await this.execute(p.owner, p.frozenRequest, { effectId: p.effectId, fencingEpoch: epoch,
-          etag: p.precheck?.serviceId === p.serviceId ? p.baselineVersion : undefined, beforeSend });
+          etag: p.precheck?.serviceId === p.serviceId ? p.baselineVersion : undefined, beforeSend }, repoAliases);
         if (!marking) throw Error('MISSING_SEND_MARK');
       } catch (error) {
         if (marking) {
@@ -555,11 +678,9 @@ export class RatchetGateway implements GatewayService {
       }
       // Only explicit terminal HTTP statuses establish definite application or definite non-effect.
       // Ambiguous responses (202, 207, other 2xx, 3xx, 408, 409, 429, 5xx, non-zero exit) stay unknown for read-back.
-      const definiteApplied = result.exitCode === undefined
-        ? [200, 201, 204].includes(result.status)
-        : result.exitCode === 0;
-      if (!definiteApplied && !definiteNoEffect(result)) return this.unknown(p, result);
-      return this.settle(p, result, definiteApplied);
+      const applied = definiteApplied(result);
+      if (!applied && !definiteNoEffect(result)) return this.unknown(p, result);
+      return this.settle(p, result, applied);
     });
   }
 
@@ -571,7 +692,7 @@ export class RatchetGateway implements GatewayService {
       const p = await this.proposal(id);
       if (p.effectId !== effectId || targetDigest(p) !== attempt.targetDigest) throw Error('BINDING_MISMATCH');
       const prior = await this.receipt(id);
-      if (prior && prior.status !== 'unknown') return prior;
+      if (prior && prior.status !== 'unknown') return this.trackReceipt(p, prior);
       const fact = await this.ledger.latestReceipt(id);
       if (fact) return this.fromFact(p, fact);
       if (attempt.state !== 'MAY_HAVE_APPLIED') throw Error('NOT_DISPATCHED');

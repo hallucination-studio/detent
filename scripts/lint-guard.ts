@@ -1,6 +1,6 @@
 import { existsSync, globSync, lstatSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { parseSync, Visitor, type Node } from 'oxc-parser';
+import { parseSync, Visitor, type ArrowFunctionExpression, type Function as FunctionNode, type Node } from 'oxc-parser';
 
 const allowedKnipEntries = [
   /^channels\/(?:\*|[a-z0-9_-]+)\/main\.ts$/,
@@ -40,6 +40,9 @@ const vendors = /(?:^|[^a-z0-9])(?:order_?api|jump_?server|argo_?cd|helm|ansible
 const gitProviders = /(?:^|[^a-z0-9])git_?(?:lab|hub)(?=$|[^a-z0-9])/i;
 const buildVendors = /(?:^|[^a-z0-9])(?:jenkins|harbor)(?=$|[^a-z0-9])/i;
 const rawCredential = /^(?:GITLAB_(?:WRITE|READ)_TOKEN$|(?:DETENT_\w+_)?MYSQL_|DETENT_KEYRING(?:_|$)|JMS_|(?:\w+_)?API_KEY$)/;
+const promptSpoiler = /Use numeric repo IDs|without registering a CI watch|Do not submit a merge_mr approval card|grouped by status and items > 64|single-page and multi-page|independently read live \/healthz via order_k8s_http/i;
+const credentialKey = /(?:password|passwd|secret|passphrase|token|api[_-]?key|private[_-]?key|credential|cookie|authorization)/i;
+const englishPhrase = /[a-z]{3,}\s+[a-z]{3,}/;
 
 function hasStub(text: string) {
   return /\b(?:TODO|FIXME)\b/.test(text) || /\bnot\s+implemented\b(?!\s+by\b)/i.test(text) ||
@@ -52,11 +55,45 @@ function staticKey(key: Node, computed: boolean): string | undefined {
   if (key.type === 'TemplateLiteral' && !key.expressions.length) return key.quasis[0].value.cooked ?? undefined;
 }
 
-function isProcessEnv(node: Node) {
+function unwrap(node: Node): Node {
   while (node.type === 'TSNonNullExpression' || node.type === 'TSAsExpression' ||
       node.type === 'TSSatisfiesExpression' || node.type === 'ChainExpression') node = node.expression;
-  return node.type === 'MemberExpression' && node.object.type === 'Identifier' &&
-    node.object.name === 'process' && staticKey(node.property, node.computed) === 'env';
+  return node;
+}
+
+function isMember(node: Node, key: string, owner?: string) {
+  node = unwrap(node);
+  return node.type === 'MemberExpression' && staticKey(node.property, node.computed) === key &&
+    (!owner || (node.object.type === 'Identifier' && node.object.name === owner));
+}
+
+function checksDashPrefix(node: Node): boolean {
+  node = unwrap(node);
+  if (node.type === 'LogicalExpression') return checksDashPrefix(node.left) || checksDashPrefix(node.right);
+  if (node.type !== 'CallExpression' || !isMember(node.callee, 'startsWith')) return false;
+  const [prefix] = node.arguments;
+  return prefix?.type === 'Literal' && prefix.value === '-';
+}
+
+function stringifiedRepo(node: Node) {
+  node = unwrap(node);
+  return node.type === 'CallExpression' && node.callee.type === 'Identifier' && node.callee.name === 'String' &&
+    node.arguments.length === 1 && isMember(node.arguments[0], 'repo');
+}
+
+function isNullish(node: Node) {
+  node = unwrap(node);
+  return (node.type === 'Identifier' && node.name === 'undefined') ||
+    (node.type === 'Literal' && node.value === null) || (node.type === 'UnaryExpression' && node.operator === 'void');
+}
+
+function hasEnglishPhrase(node: Node): boolean {
+  node = unwrap(node);
+  if (node.type === 'BinaryExpression' && node.operator === '+')
+    return hasEnglishPhrase(node.left) || hasEnglishPhrase(node.right);
+  if (node.type === 'TemplateLiteral')
+    return node.quasis.some(q => englishPhrase.test(q.value.cooked ?? q.value.raw));
+  return node.type === 'Literal' && typeof node.value === 'string' && englishPhrase.test(node.value);
 }
 
 export function inspectSource(file: string, source: string): string[] {
@@ -70,6 +107,11 @@ export function inspectSource(file: string, source: string): string[] {
   const ledger = file.startsWith('clearinghouse/');
   const gateway = file.startsWith('executor/gateway/');
   const channel = /^channels\/(?:engine|approvals)\.ts$/.test(file);
+  const parserGuard = boundary || (!test && colleague);
+  const executor = !test && file.startsWith('executor/');
+  const searchGuard = !test && /^(?:colleague|executor|channels)\//.test(file);
+  const errorGuard = !test && /^(?:channels|executor\/(?:gateway|lab)|colleague)\//.test(file);
+  const e2eCase = file.startsWith('e2e/cases/');
 
   function checkVendor(text: string, offset: number) {
     if (!ledger && !gateway && !channel) return;
@@ -99,6 +141,7 @@ export function inspectSource(file: string, source: string): string[] {
   }
   function checkText(value: string, offset: number) {
     checkName(value, offset);
+    if (e2eCase && promptSpoiler.test(value)) fail(offset, 'E2E prompt crutch or answer spoiler forbidden');
     if (hasStub(value)) fail(offset, 'stub marker');
     if (ledger && /^node:(?:https?|net|child_process)(?:\/|$)/.test(value)) fail(offset, 'network or process access');
   }
@@ -110,11 +153,24 @@ export function inspectSource(file: string, source: string): string[] {
     if (key && rawCredential.test(key)) fail(offset, 'raw credential read in colleague');
   }
   function checkDestructuring(pattern: Node, value: Node | null) {
-    if (!colleague || pattern.type !== 'ObjectPattern' || !value || !isProcessEnv(value)) return;
+    if (!colleague || pattern.type !== 'ObjectPattern' || !value || !isMember(value, 'env', 'process')) return;
     for (const prop of pattern.properties)
       if (prop.type === 'Property') checkCredential(staticKey(prop.key, prop.computed), prop.start);
   }
+  const functions: (FunctionNode | ArrowFunctionExpression)[] = [];
+  const callbacks = new WeakMap<Node, 'find' | 'filter' | 'catch'>();
+  function enterFunction(node: FunctionNode | ArrowFunctionExpression) { functions.push(node); }
+  function exitFunction() { functions.pop(); }
+  let catchDepth = 0;
+  function inCatch() { return catchDepth > 0 || functions.some(fn => callbacks.get(fn) === 'catch'); }
+  function checkMessage(receiver: Node, value: Node, offset: number) {
+    if (isMember(receiver, 'message') && hasEnglishPhrase(value))
+      fail(offset, 'raw English error.message matching forbidden; normalize to uppercase error code at adapter boundary');
+  }
   new Visitor({
+    FunctionDeclaration: enterFunction, 'FunctionDeclaration:exit': exitFunction,
+    FunctionExpression: enterFunction, 'FunctionExpression:exit': exitFunction,
+    ArrowFunctionExpression: enterFunction, 'ArrowFunctionExpression:exit': exitFunction,
     Identifier(node) {
       checkName(node.name, node.start);
       if (boundary && node.name === 'resolveAudience') fail(node.start, 'fail-open resolveAudience forbidden');
@@ -122,18 +178,43 @@ export function inspectSource(file: string, source: string): string[] {
     },
     Literal(node) {
       if (typeof node.value === 'string') checkText(node.value, node.start);
-      if ('regex' in node) checkVendor(node.regex.pattern, node.start);
+      if ('regex' in node) {
+        checkVendor(node.regex.pattern, node.start);
+        if (parserGuard && node.regex.flags.includes('y'))
+          fail(node.start, 'sticky regex lexer forbidden; use an established AST parser');
+        if (boundary && credentialKey.test(node.regex.pattern) &&
+            functions.some(fn => callbacks.get(fn) === 'filter'))
+          fail(node.start, 'silent credential key deletion in filter() forbidden; preserve key and mask value');
+      }
     },
     TemplateElement(node) { checkText(node.value.cooked ?? node.value.raw, node.start); },
     MemberExpression(node) {
       const key = staticKey(node.property, node.computed);
       if (boundary && node.computed && key === 'resolveAudience') fail(node.start, 'fail-open resolveAudience forbidden');
-      if (colleague && isProcessEnv(node.object)) checkCredential(key, node.start);
+      if (colleague && isMember(node.object, 'env', 'process')) checkCredential(key, node.start);
     },
     VariableDeclarator(node) { checkDestructuring(node.id, node.init); },
     AssignmentExpression(node) { checkDestructuring(node.left, node.right); },
     CatchClause(node) {
+      catchDepth++;
       if (node.body.body.every(s => s.type === 'EmptyStatement')) fail(node.start, 'empty catch');
+    },
+    'CatchClause:exit'() { catchDepth--; },
+    BinaryExpression(node) {
+      if (node.operator !== '===' && node.operator !== '!==') return;
+      const { left, right } = node;
+      if (errorGuard && inCatch()) {
+        checkMessage(left, right, node.start);
+        checkMessage(right, left, node.start);
+      }
+      if (!test && gateway && !isNullish(left) && !isNullish(right) &&
+          (isMember(left, 'repo') || isMember(right, 'repo') || stringifiedRepo(left) || stringifiedRepo(right)))
+        fail(node.start, 'raw .repo equality forbidden in gateway; use matchesRepoIdentity');
+    },
+    UnaryExpression(node) {
+      const fn = functions.at(-1);
+      if (node.operator === '!' && fn && callbacks.get(fn) === 'find' && checksDashPrefix(node.argument))
+        fail(node.start, 'flag-blind subcommand .find(!startsWith("-")) forbidden');
     },
     CallExpression(node) {
       const { callee, arguments: [arg] } = node;
@@ -143,6 +224,20 @@ export function inspectSource(file: string, source: string): string[] {
       if (name === 'catch' && (arg?.type === 'ArrowFunctionExpression' || arg?.type === 'FunctionExpression') &&
           arg.body?.type === 'BlockStatement' && arg.body.body.every(s => s.type === 'EmptyStatement'))
         fail(node.start, 'empty catch');
+      if (callee.type !== 'MemberExpression') return;
+      if (parserGuard && functions.at(-1)?.generator && isMember(callee, 'parse', 'JSON') &&
+          arg?.type === 'CallExpression' && (isMember(arg.callee, 'slice') || isMember(arg.callee, 'substring')))
+        fail(node.start, 'stream JSON brace scraper forbidden');
+      if (!arg) return;
+      if (errorGuard && name === 'catch') callbacks.set(unwrap(arg), 'catch');
+      if (executor && name === 'find') callbacks.set(unwrap(arg), 'find');
+      if (boundary && name === 'filter' && callee.object.type === 'CallExpression' &&
+          isMember(callee.object.callee, 'entries', 'Object')) callbacks.set(unwrap(arg), 'filter');
+      if (searchGuard && name === 'split' && arg.type === 'Literal' && 'regex' in arg &&
+          arg.regex.pattern.includes('[^\\p{L}'))
+        fail(node.start, 'CJK-blind \\p{L} split tokenizer forbidden; use Intl.Segmenter');
+      if (errorGuard && (name === 'includes' || name === 'startsWith') && inCatch())
+        checkMessage(callee.object, arg, node.start);
     },
     ImportDeclaration(node) { checkImport(node.source.value); },
     ExportNamedDeclaration(node) { if (node.source) checkImport(node.source.value); },

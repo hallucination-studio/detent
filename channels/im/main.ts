@@ -10,7 +10,7 @@ import { classification, visible, type ActionProposal, type ExecutionReceipt, ty
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { listen, equal } from '../../executor/server.ts';
 import { canonical, digest, Seals } from '../../executor/seal.ts';
-import { assemble } from '../../gitlab/src/index.ts';
+import { assemble, isMalformedDecisionAttempt, MALFORMED_DECISION_HINT, parseDecisionBatch } from '../../gitlab/src/index.ts';
 import { signedInteractionPayload, type SignedInteractionEnvelope } from '../approvals.ts';
 import { caseIdentity, Colleague, partition } from '../colleague.ts';
 import { channelArtifacts, configuration, controlDatabase, createGovernanceRepoAccessCheck, createKeyringRepoResolver,
@@ -210,11 +210,13 @@ export async function startIm() {
     if (msg.channel !== adapter.channel || msg.senderId === env.DETENT_IM_BOT_ID) throw Error('WRONG_TARGET');
     const decision = imShortCode(msg);
     if (decision) return handleImApprovalCallback(decision, msg);
-    if (!adapter.shouldTrigger(msg, { requireMention })) return;
+    const malformed = isMalformedDecisionAttempt(msg.text);
+    if (!malformed && !adapter.shouldTrigger(msg, { requireMention })) return;
     const room: Partition = { channel: adapter.channel, permissionDomain, projectId: msg.workspaceId,
       topic: 'thread/' + msg.threadId, threadScope: msg.threadId, speakerId: msg.senderId,
       audience: msg.audience, internal: msg.internal };
     if (!await verifyRoom(room)) throw Error('ACCESS_DENIED');
+    if (malformed) return send(room, digest(['decision-hint', room, msg.messageId]), MALFORMED_DECISION_HINT, msg.threadId);
     let record = await relay?.findCaseByIdentity(caseIdentity(room, { sharedThread: sharedThreadSessions }));
     if (relay && record) {
       await relay.clearRejectedDigests(record.caseId);
@@ -255,8 +257,11 @@ export async function startIm() {
       if (decision === 'reject') {
         if (prior && prior.status !== 'waiting' || await gateway.voted(id)) throw Error('ALREADY_DECIDED');
         lease?.assertHeld();
-        await gateway.rejectVote(id, identity);
-        await engine.settleRejectionAndContinue(proposal, { rejectedBy: identity, rejectedAt: new Date().toISOString() });
+        const reason = reply && parseDecisionBatch(reply.text)?.reason;
+        await gateway.rejectVote(id, identity, reason);
+        await engine.settleRejectionAndContinue(proposal, {
+          rejectedBy: identity, ...(reason && { reason }), rejectedAt: new Date().toISOString(),
+        });
         if (!await seals.hasAsync(id + '.rejected')) await seals.putAsync(id + '.rejected', unsigned);
         await send(room, digest(['reject', id]), '已记录拒绝 ' + id + '。', thread.id);
         return;

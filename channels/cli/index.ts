@@ -1,7 +1,7 @@
 import { userInfo } from 'node:os';
 import { resolve } from 'node:path';
 import { classification, visible, type Authority, type ExecutionReceipt, type ReviewSummary } from '../../executor/contracts.ts';
-import { assemble, lookupReply, parseShortCodeReply } from '../../gitlab/src/index.ts';
+import { assemble, isMalformedDecisionAttempt, MALFORMED_DECISION_HINT, parseDecisionBatch, redactOutbound } from '../../gitlab/src/index.ts';
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { digest } from '../../executor/seal.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
@@ -15,9 +15,10 @@ const cliApprovalVerifier: ApprovalVerifier = {
   kind: 'cli',
   async verify({ proposal, thread, source, challengeDigest }) {
     const uid = userInfo().uid;
+    const decision = parseDecisionBatch(source);
     if (!process.stdin.isTTY || !process.stdout.isTTY || proposal.owner.channel !== 'cli' ||
         thread.id !== digest(proposal.owner) || thread.root !== uid || uid !== process.getuid?.() ||
-        parseShortCodeReply(source) !== proposal.id || !visible(proposal.owner.audience,
+        decision?.kind !== 'approve' || !decision.proposalIds.includes(proposal.id) || !visible(proposal.owner.audience,
           classification.parse(process.env.DETENT_CLI_CEILING ?? 'confidential'))) throw Error('LOCAL_IDENTITY_REQUIRED');
     return { challengeDigest, approverId: 'uid:' + uid, approved: true, assurance: 'local-tty' };
   },
@@ -55,30 +56,45 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
     },
   });
   async function ask(input: string, interactive = false, continuation = false): Promise<string> {
-    const approve = !continuation && parseShortCodeReply(input);
-    const id = !continuation && (approve || lookupReply(input));
-    if (id && gateway && trusted && engine) {
-      const c = await gateway.proposal(id);
-      const thread = await gateway.thread(id);
-      if (!await verify() || partition(p) !== partition(c.owner) || !visible(c.level, p.audience) ||
-          !thread || thread.id !== digest(p) || thread.root !== owner.uid) throw Error('UNVERIFIED');
-      let receipt = await gateway.receipt(id);
-      if (!approve || await gateway.voted(id)) {
-        if (receipt && receipt.status !== 'waiting' && receipt.status !== 'unknown' && receipt.status !== 'partial') {
-          await engine.settleProposalAndContinue(c, receipt);
-          return assemble(renderReceiptCard(c, receipt, trusted.cardKey), trusted.secrets);
+    const decision = continuation ? undefined : parseDecisionBatch(input);
+    if (!continuation && !decision && isMalformedDecisionAttempt(input)) return MALFORMED_DECISION_HINT;
+    if (decision) {
+      if (!gateway || !trusted || !engine) throw Error('UNVERIFIED');
+      const replies: string[] = [];
+      for (const id of decision.proposalIds) {
+        const c = await gateway.proposal(id);
+        const thread = await gateway.thread(id);
+        if (!await verify() || c.id !== id || partition(p) !== partition(c.owner) || !visible(c.level, p.audience) ||
+            !thread || thread.id !== digest(p) || thread.root !== owner.uid) throw Error('UNVERIFIED');
+        if (decision.kind === 'reject') {
+          if (!interactive || !process.stdin.isTTY || !process.stdout.isTTY || process.getuid?.() !== owner.uid)
+            throw Error('UNVERIFIED');
+          const rejectedBy = 'uid:' + owner.uid;
+          const { reason } = decision;
+          await gateway.rejectVote(id, rejectedBy, reason);
+          await engine.settleRejectionAndContinue(c, { rejectedBy, ...(reason && { reason }), rejectedAt: new Date().toISOString() });
+          replies.push('已记录拒绝 ' + id + (reason ? '：' + redactOutbound(reason, trusted.secrets, true) : '') + '。');
+          continue;
         }
-        if (!receipt && !await gateway.voted(id)) throw Error('NO_DECISION');
-        receipt = await gateway.reconcile(c.effectId);
-      } else if (!receipt || receipt.status === 'waiting') {
-        if (!interactive) throw Error('UNVERIFIED');
-        await localAuthority(c, thread, input);
-        const vote = await gateway.authorizeVote(id, input);
-        if (!vote.ready) return assemble(renderApprovalCard(c, true, trusted.cardKey, vote, reviews.get(id)), trusted.secrets);
-        receipt = await commitOnce(gateway, c, vote.grantId);
+        let receipt = await gateway.receipt(id);
+        if (decision.kind === 'inspect' || await gateway.voted(id)) {
+          if (!receipt && !await gateway.voted(id)) throw Error('NO_DECISION');
+          if (!receipt || ['waiting', 'unknown', 'partial'].includes(receipt.status)) receipt = await gateway.reconcile(c.effectId);
+        } else if (!receipt || receipt.status === 'waiting') {
+          if (!interactive) throw Error('UNVERIFIED');
+          const voteSource = decision.proposalIds.length > 1 ? '同意 ' + id : input;
+          await localAuthority(c, thread, voteSource);
+          const vote = await gateway.authorizeVote(id, voteSource);
+          if (!vote.ready) {
+            replies.push(assemble(renderApprovalCard(c, true, trusted.cardKey, vote, reviews.get(id)), trusted.secrets));
+            continue;
+          }
+          receipt = await commitOnce(gateway, c, vote.grantId);
+        }
+        await engine.settleProposalAndContinue(c, receipt);
+        replies.push(assemble(renderReceiptCard(c, receipt, trusted.cardKey), trusted.secrets));
       }
-      await engine.settleProposalAndContinue(c, receipt);
-      return assemble(renderReceiptCard(c, receipt, trusted.cardKey), trusted.secrets);
+      return replies.join('\n\n');
     }
     if (trusted && !continuation && await verify()) {
       const record = await trusted.relay.findCaseByIdentity(caseIdentity(p));

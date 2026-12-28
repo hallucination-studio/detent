@@ -159,6 +159,8 @@ export function listServiceSummaries(keyring: KeyringRegistry, ceiling: Classifi
     ...(s.kind === 'git' && { workBranchPrefixes: [...s.workBranchPrefixes], protectedBranches: [...s.protectedBranches] }),
     ...(s.kind === 'ssh' && { readCommandPrefixes: [...s.readCommandPrefixes] }),
     ...(s.kind === 'cli' && { readSubcommands: [...s.readSubcommands],
+      ...(s.globalBooleanFlags.length > 0 && { globalBooleanFlags: [...s.globalBooleanFlags] }),
+      ...(s.globalValueFlags.length > 0 && { globalValueFlags: [...s.globalValueFlags] }),
       ...(s.allowedSubcommands && { allowedSubcommands: [...s.allowedSubcommands] }) }),
     ...(s.kind === 'sql' && { database: s.database, dialect: s.dialect,
       ...(s.allowedSchemas && { allowedSchemas: [...s.allowedSchemas] }) }),

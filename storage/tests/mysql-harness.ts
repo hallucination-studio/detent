@@ -9,12 +9,14 @@ type Database = {
   admin: Connection;
   config: MysqlRoleConfig;
   tables: string[];
-  clients: MysqlClient[];
+  primary: MysqlClient;
+  peer?: MysqlClient;
+  extraClients: MysqlClient[];
   busy: boolean;
 };
 
-// Each isolated Vitest worker owns its pool. A pending allocation also occupies its slot.
-const pool = new Map<string, Database | null>();
+// Concurrent tests in a worker need separate databases even when their schemas match.
+const pool = new Map<string, Set<Database>>();
 
 async function inspect(admin: Connection) {
   const [rows] = await admin.query<RowDataPacket[]>(`SELECT t.TABLE_NAME AS child, k.REFERENCED_TABLE_NAME AS parent
@@ -43,14 +45,16 @@ async function inspect(admin: Connection) {
 async function reset({ admin, tables }: Database) {
   await admin.beginTransaction();
   try {
+    const statements: string[] = [];
     for (const table of tables) {
       if (table === 'ledger_heads') {
-        await admin.query("DELETE FROM ledger_heads WHERE resource_scope <> X''");
-        await admin.query(`UPDATE ledger_heads SET fencing_epoch=0,receipt_seq=0,exception_seq=0,checkpoint_seq=0,
+        statements.push("DELETE FROM ledger_heads WHERE resource_scope <> X''");
+        statements.push(`UPDATE ledger_heads SET fencing_epoch=0,receipt_seq=0,exception_seq=0,checkpoint_seq=0,
           receipt_chain_digest=NULL,exception_chain_digest=NULL,checkpoint_digest=NULL,
           checkpoint_receipt_seq=0,checkpoint_exception_seq=0 WHERE resource_scope=X''`);
-      } else await admin.query('DELETE FROM `' + table + '`');
+      } else statements.push('DELETE FROM `' + table + '`');
     }
+    if (statements.length > 0) await admin.query(statements.join('; '));
     // Pooled schemas are inspected after migration. Tests that change tables must use isolated databases.
     const counts = tables.map(name => 'SELECT COUNT(*) AS cnt FROM `' + name + '`');
     const genesis = tables.includes('ledger_heads');
@@ -68,10 +72,10 @@ async function reset({ admin, tables }: Database) {
 
 function connect(config: MysqlRoleConfig) {
   const { host, port, user, password, ssl, connectTimeoutMs } = config;
-  return createConnection({ host, port, user, password, ssl, connectTimeout: connectTimeoutMs });
+  return createConnection({ host, port, user, password, ssl, connectTimeout: connectTimeoutMs, multipleStatements: true });
 }
 
-async function drop({ admin, config }: Database) {
+async function drop({ admin, config }: Pick<Database, 'admin' | 'config'>) {
   const sql = 'DROP DATABASE IF EXISTS `' + config.database + '`';
   try {
     await admin.query(sql);
@@ -85,42 +89,51 @@ async function allocate(base: MysqlRoleConfig, groups: { domain: string; entries
   const database = 'detent_test_' + randomBytes(6).toString('hex');
   if (!/^detent_test_[a-f0-9]{12,24}$/.test(database) || database === base.database.toLowerCase() ||
       database === process.env.MYSQL_DATABASE?.toLowerCase()) throw Error('INVALID_TEST_DATABASE');
-  const config = { ...base, database, connectTimeoutMs: Math.max(base.connectTimeoutMs, 10_000) };
+  const config = { ...base, database, connectionLimit: Math.min(base.connectionLimit, 2),
+    connectTimeoutMs: Math.max(base.connectTimeoutMs, 10_000) };
   const admin = await connect(config);
-  const db: Database = { admin, config, clients: [], tables: [], busy: true };
+  let primary: MysqlClient | undefined;
   let created = false;
   try {
     await admin.query('CREATE DATABASE `' + database + '` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin');
     created = true;
-    const client = createMysqlClient(config);
-    db.clients.push(client);
-    for (const group of groups) await applyMigrations(client, group.domain, group.entries);
+    primary = createMysqlClient(config);
+    const db: Database = { admin, config, primary, extraClients: [], tables: [], busy: true };
+    for (const group of groups) await applyMigrations(primary, group.domain, group.entries);
     if (pooled) {
       await admin.query('USE `' + database + '`');
       db.tables = await inspect(admin);
     }
     return db;
   } catch (error) {
-    await Promise.allSettled(db.clients.map(client => client.close()));
-    if (created) await drop(db);
+    await primary?.close().catch(() => undefined);
+    if (created) await drop({ admin, config });
     else await admin.end();
     throw error;
   }
 }
 
-async function closeClients(db: Database) {
-  const results = await Promise.allSettled(db.clients.splice(0).map(async client => client.close()));
+async function closeClients(clients: MysqlClient[]) {
+  const results = await Promise.allSettled(clients.map(async client => client.close()));
   const failed = results.find(result => result.status === 'rejected');
   if (failed) throw failed.reason;
 }
 
+function closeExtraClients(db: Database) {
+  return closeClients(db.extraClients.splice(0));
+}
+
+async function closeAndDrop(db: Database) {
+  const clients = [db.primary, ...db.extraClients.splice(0)];
+  if (db.peer) clients.push(db.peer);
+  try { await closeClients(clients); }
+  finally { await drop(db); }
+}
+
 export async function disposeTestDatabases() {
-  const entries = [...pool.values()];
+  const entries = [...pool.values()].flatMap(slots => [...slots]);
   pool.clear();
-  const results = await Promise.allSettled(entries.map(async db => {
-    if (!db) return;
-    try { await closeClients(db); } finally { await drop(db); }
-  }));
+  const results = await Promise.allSettled(entries.map(closeAndDrop));
   const failed = results.find(result => result.status === 'rejected');
   if (failed) throw failed.reason;
 }
@@ -135,45 +148,47 @@ export async function createTestDatabase(migrations: readonly TestMigrations[] =
   });
   const key = createHash('sha256').update(JSON.stringify([base, groups.map(g => [g.domain,
     g.entries.map(m => [m.id, m.statements])]).sort()])).digest('hex');
-  const cached = pool.get(key);
   // Standalone tools have no worker teardown.
-  const pooled = !!process.env.VITEST_POOL_ID && !options.isolated && cached !== null && !cached?.busy;
+  const pooled = !!process.env.VITEST_POOL_ID && !options.isolated;
+  if (pooled && !pool.has(key)) pool.set(key, new Set());
+  const slots = pooled ? pool.get(key) : undefined;
+  const cached = slots && [...slots].find(entry => !entry.busy);
   let db: Database;
-  if (pooled && cached) {
+  if (cached) {
     db = cached;
     db.busy = true;
   } else {
-    if (pooled) pool.set(key, null);
-    try {
-      db = await allocate(base, groups, pooled);
-      if (pooled) pool.set(key, db);
-    } catch (error) {
-      if (pooled) pool.delete(key);
-      throw error;
-    }
+    db = await allocate(base, groups, pooled);
+    slots?.add(db);
   }
+  if (db.primary.closed) db.primary = createMysqlClient(db.config);
   const { database } = db.config;
   let closing: Promise<void> | undefined;
   function createClient(overrides: Partial<MysqlRoleConfig> = {}) {
     if (closing) throw Error('TEST_DATABASE_CLOSED');
     const client = createMysqlClient({ ...db.config, ...overrides, database });
-    db.clients.push(client);
+    db.extraClients.push(client);
     return client;
   }
   async function cleanup() {
+    if (!pooled) return closeAndDrop(db);
     try {
-      await closeClients(db);
-      if (pooled) {
-        await reset(db);
-        db.busy = false;
-      }
+      await closeExtraClients(db);
+      await reset(db);
+      db.busy = false;
     } catch (error) {
-      if (pooled) pool.delete(key);
-      await drop(db);
+      slots?.delete(db);
+      await closeAndDrop(db);
       throw error;
     }
-    if (!pooled) await drop(db);
   }
-  const client = db.clients[0] ?? createClient();
-  return { database, config: structuredClone(db.config), client, createClient, close: () => closing ??= cleanup() };
+  return {
+    database, config: structuredClone(db.config), client: db.primary,
+    get peer() {
+      if (closing) throw Error('TEST_DATABASE_CLOSED');
+      if (!db.peer || db.peer.closed) db.peer = createMysqlClient(db.config);
+      return db.peer;
+    },
+    createClient, close: () => closing ??= cleanup(),
+  };
 }

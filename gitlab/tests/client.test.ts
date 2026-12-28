@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { GitLabClient, redactOutbound, redactSecretsOnly, type GitLabOptions, type Topic } from '../src/index.js';
+import { GitLabClient, isGitLabTransientError, NotSent, redactOutbound, redactSecretsOnly, type GitLabOptions, type Topic } from '../src/index.js';
 
 const options = { baseUrl: 'https://git.example/api/v4/', readToken: 'read-secret', collabToken: 'post-secret' };
 const issue = { kind: 'issue', iid: 7 } as const;
@@ -23,6 +23,90 @@ function fixture(overrides: Partial<GitLabOptions> = {}) {
   const send = vi.fn<typeof fetch>(async () => Response.json({ iid: 7 }));
   return { send, client: new GitLabClient({ ...options, ...overrides, fetch: send }) };
 }
+
+it('distinguishes recognized transport failures from access, validation and generic errors', () => {
+  for (const error of [{ code: 'GITLAB_TRANSIENT' }, Error('GITLAB_TRANSIENT'), Error('GITLAB_CONNECT_FAILED'), Error('GITLAB_HTTP_429'),
+    Error('GITLAB_HTTP_599'), new DOMException('stopped', 'AbortError'), { code: 'ECONNRESET' },
+    new TypeError('fetch failed', { cause: { code: 'UND_ERR_SOCKET' } })])
+    expect(isGitLabTransientError(error)).toBe(true);
+  for (const code of ['GITLAB_HTTP_401', 'GITLAB_HTTP_403', 'GITLAB_HTTP_404', 'GITLAB_HTTP_600',
+    'UNKNOWN_TOPIC', 'SOURCE_MISMATCH', 'THREAD_MISMATCH', 'offline'])
+    expect(isGitLabTransientError(Error(code))).toBe(false);
+});
+
+const transient = ['503', '429', 'TimeoutError', 'ECONNRESET'] as const;
+async function fail(kind: typeof transient[number]) {
+  if (kind === 'TimeoutError') throw new DOMException('timed out', kind);
+  if (kind === 'ECONNRESET') throw new TypeError('fetch failed', { cause: { code: kind } });
+  return new Response('temporary', { status: Number(kind) });
+}
+
+it.each(transient)('retries GETs after %s with the read token and a fresh deadline', async kind => {
+  const { client, send } = fixture({ readRetryDelaysMs: [1, 1] });
+  const member = { id: 3, state: 'active', access_level: 40 };
+  const item = { iid: 7, confidential: false };
+  const project = { id: 4, visibility: 'private' };
+  const cancel = vi.fn();
+  send.mockImplementationOnce(() => fail(kind)).mockResolvedValueOnce(Response.json(item))
+    .mockImplementationOnce(() => fail(kind)).mockResolvedValueOnce(Response.json(member))
+    .mockResolvedValueOnce(Response.json(project)).mockImplementationOnce(() => fail(kind)).mockResolvedValueOnce(Response.json(item))
+    .mockResolvedValueOnce(Response.json(member))
+    .mockResolvedValueOnce(new Response(new ReadableStream({ cancel }), { status: 503 }))
+    .mockResolvedValueOnce(Response.json({ ...member, bot: false }));
+  expect(await client.getIssue(4, 7)).toEqual(item);
+  expect(await client.checkSpeakerAccess(4, 3)).toBe(true);
+  expect(await client.resolveWriteAudience(4, issue)).toEqual({ verified: true, level: 'confidential', internal: false });
+  expect(await client.humanMember(4, 3)).toBe(true);
+  expect(cancel).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledTimes(10);
+  expect(send.mock.calls[9][0]).toBe('https://git.example/api/v4/users/3');
+  expect(new Set(send.mock.calls.map(([, init]) => init?.signal)).size).toBe(10);
+  for (const [, init] of send.mock.calls)
+    expect(init).toMatchObject({ method: 'GET', headers: { 'PRIVATE-TOKEN': options.readToken } });
+});
+
+it.each(transient)('fails closed on persistent %s and surfaces retryable verification failures', async kind => {
+  const { client, send } = fixture({ readRetryDelaysMs: [1, 1] });
+  send.mockImplementation(() => fail(kind));
+  await expect(client.checkSpeakerAccess(4, 3, 20, { throwOnTransient: true })).rejects.toMatchObject({
+    code: 'GITLAB_TRANSIENT', message: 'GITLAB_TRANSIENT',
+  });
+  expect(send).toHaveBeenCalledTimes(3);
+  expect(await client.checkSpeakerAccess(4, 3)).toBe(false);
+  send.mockResolvedValueOnce(Response.json({ id: 4, visibility: 'public' }));
+  expect(await client.resolveWriteAudience(4, issue)).toEqual({ verified: false, reason: 'GITLAB_TRANSIENT' });
+  send.mockResolvedValueOnce(Response.json({ id: 3, state: 'active', access_level: 40 }));
+  await expect(client.humanMember(4, 3)).rejects.toMatchObject({
+    code: 'GITLAB_TRANSIENT', message: 'GITLAB_TRANSIENT',
+  });
+  expect(send).toHaveBeenCalledTimes(14);
+});
+
+it.each([401, 403, 404])('never retries HTTP %i or grants access after a permanent failure', async status => {
+  const { client, send } = fixture({ readRetryDelaysMs: [1] });
+  send.mockImplementation(async () => new Response(null, { status }));
+  expect(await client.checkSpeakerAccess(4, 3, 20, { throwOnTransient: true })).toBe(false);
+  expect(await client.resolveWriteAudience(4, issue)).toEqual({ verified: false, reason: 'AUDIENCE_UNKNOWN' });
+  send.mockResolvedValueOnce(Response.json({ id: 3, state: 'active', access_level: 40 }));
+  expect(await client.humanMember(4, 3)).toBe(false);
+  expect(send).toHaveBeenCalledTimes(5);
+});
+
+it.each(transient)('never retries POST or PUT after %s', async kind => {
+  const { client, send } = fixture({ readRetryDelaysMs: [1, 1] });
+  send.mockImplementation(() => fail(kind));
+  await expect(client.createNote(4, issue, 'answer')).rejects.toThrow();
+  expect(send).toHaveBeenCalledOnce();
+  await expect(client.updateNote(4, issue, 2, 'answer')).rejects.toThrow();
+  expect(send.mock.calls.map(([, init]) => init?.method)).toEqual(['POST', 'PUT']);
+});
+
+it('marks a pre-connect write failure as not sent without retrying', async () => {
+  const { client, send } = fixture();
+  send.mockRejectedValueOnce(new TypeError('fetch failed', { cause: { code: 'ECONNREFUSED' } }));
+  await expect(client.createNote(4, issue, 'answer')).rejects.toEqual(new NotSent('GITLAB_CONNECT_FAILED'));
+  expect(send).toHaveBeenCalledOnce();
+});
 
 it('reads issues and MRs with only the read credential and refuses redirects', async () => {
   const { client, send } = fixture({ baseUrl: 'https://git.example' });

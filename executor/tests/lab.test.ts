@@ -15,6 +15,7 @@ import { git } from '../connectors/git.ts';
 import { openLab, syncHubProjectSnapshots } from '../lab/workspace.ts';
 import { EMPTY_REPO_REVISION, gatewayActionRequestSchema, gatewayCallMetaSchema, hubGovernanceSchema } from '../contracts.ts';
 import { parse } from 'yaml';
+import { z } from 'zod';
 
 let root: string;
 beforeEach(() => {
@@ -27,11 +28,13 @@ afterEach(() => rmSync(root, { recursive: true, force: true }));
 // Only the test child swaps the transport. The standalone CLI and HTTP server run unmodified.
 const gateway = `
   import { Agent, createServer } from 'node:http';
+  import { readFileSync } from 'node:fs';
   import { duplexPair } from 'node:stream';
   import { text } from 'node:stream/consumers';
   const server = createServer(async (req, res) => {
     if (req.headers.authorization !== 'Bearer session-bound') return res.writeHead(401).end();
     const send = value => res.end(JSON.stringify(value));
+    if (req.method === 'GET' && req.url === '/v1/schema') return res.end(readFileSync('schema.json'));
     if (req.method === 'GET') return send({ route: req.url });
     if (req.method === 'POST' && req.url === '/v1/cancel/D-1234ABCD')
       return send({ proposalId: 'D-1234ABCD', status: 'canceled', canceled: true });
@@ -44,6 +47,8 @@ const gateway = `
       case 'missing': return send({ outcome: 'executed', status: 404, data: 'missing file' });
       case 'fail': return res.writeHead(502).end('session-bound private-error');
       case 'deny': return send({ outcome: 'denied', tier: 'DENY', reason: 'not authorized' });
+      case 'pending': return send({ outcome: 'gated', tier: 'GATED', proposal: { id: 'D-1234ABCD', frozenRequest: 'private',
+        project: 'app', environment: 'prod', resourceScope: 'app:prod:pending', minApprovers: 2 } });
       case 'gate': return send({ outcome: 'gated', tier: 'GATED', proposal: { id: 'D-1234ABCD', frozenRequest: 'private' },
         autoApproved: true, receipt: { status: 'confirmed', executedAt: '2026-01-01T00:00:00Z' } });
       case 'redact': return send({ outcome: 'executed', data: {
@@ -73,6 +78,9 @@ function cli(args: string[], code = 0, configured = true) {
 it('routes GET commands and returns clean errors for missing configuration and malformed arguments', () => {
   expect(cli(['services'])).toEqual({ route: '/v1/services' });
   expect(cli(['status', 'D-1234ABCD'])).toEqual({ route: '/v1/receipt/D-1234ABCD' });
+  expect(cli(['status'])).toEqual({ route: '/v1/receipts' });
+  expect(cli(['status', 'd-1234abcd'])).toEqual({ route: '/v1/receipt/D-1234ABCD' });
+  expect(cli(['cancel', 'd-1234abcd'])).toMatchObject({ status: 'canceled', proposalId: 'D-1234ABCD' });
   expect(cli(['read-mark'])).toEqual({ route: '/v1/read-mark' });
   cli(['services'], 2, false);
   cli(['status', '../other'], 2);
@@ -81,6 +89,20 @@ it('routes GET commands and returns clean errors for missing configuration and m
   cli(['cancel', 'D-1234ABCD', 'extra'], 2);
   cli(['git', 'svc', 'create_tag', '--json', '{'], 2);
   cli(['http', 'svc', 'GET', '/', '--header', 'Authorization: Bearer hidden'], 2);
+});
+
+it('filters the live request schema by carrier and Git action without changing the full schema', () => {
+  const request = z.toJSONSchema(gatewayActionRequestSchema, { unrepresentable: 'any' });
+  writeFileSync(join(root, 'schema.json'), JSON.stringify({ request }));
+  expect(cli(['schema'])).toEqual({ request });
+  expect(cli(['schema', 'request'])).toEqual(request);
+  const git = cli(['schema', 'git']);
+  expect(git.length).toBeGreaterThan(1);
+  for (const item of git) expect(item.properties.carrier.const).toBe('git');
+  expect(cli(['schema', 'git', 'push_files'])).toMatchObject([{ properties: { action: { const: 'push_files' } } }]);
+  expect(cli(['schema', 'http'])).toMatchObject([{ properties: { carrier: { const: 'http' } } }]);
+  for (const args of [['git', 'absent'], ['request', 'push_files'], ['ssh', 'api_get'], ['absent']])
+    cli(['schema', ...args], 2);
 });
 
 it('dispatches all five carriers with strict gateway fields and file input', () => {
@@ -164,6 +186,10 @@ it('preserves gated receipts, omits frozen requests, and separates denial from H
   expect(gated).toMatchObject({ status: 'gated', proposalId: 'D-1234ABCD', autoApproved: true,
     receipt: { status: 'confirmed', executedAt: '2026-01-01T00:00:00Z' } });
   expect(JSON.stringify(gated)).not.toContain('private');
+  expect(gated).not.toHaveProperty('awaitingTurnExit');
+  expect(cli(['ssh', 'pending', 'apply'])).toEqual({ outcome: 'gated', tier: 'GATED', status: 'gated',
+    proposalId: 'D-1234ABCD', project: 'app', environment: 'prod', resourceScope: 'app:prod:pending',
+    minApprovers: 2, awaitingTurnExit: true });
   expect(cli(['sql', 'deny', 'select 1'], 3).outcome).toBe('denied');
   expect(cli(['sql', 'fail', 'select 1'], 1)).toBeUndefined();
   expect(cli(['sql', 'redact', 'select 1']).data).toEqual({
@@ -233,14 +259,17 @@ it('prepares an empty hub, an executable detent and only visible services before
 it('shows visible project scopes and service boundaries in the Lab and prompt without identities', async () => {
   vi.spyOn(server, 'listen').mockResolvedValue({ port: 1234, url: 'http://127.0.0.1:1234', close: vi.fn() });
   const service = { id: 'tools', kind: 'cli', level: 'internal', canWrite: true, environment: 'prod',
-    allowedSubcommands: ['show', 'set'], readSubcommands: ['show'] } as const;
+    allowedSubcommands: ['show', 'set'], readSubcommands: ['show'], globalBooleanFlags: ['--verbose'],
+    globalValueFlags: ['--config'] } as const;
+  const git = { id: 'source', kind: 'git', level: 'internal', canWrite: false,
+    provider: 'gitlab', apiPathPrefix: '/api/v4' } as const;
   const rawService = { ...service, envSecrets: { KEY: 'private-value' } };
   const governance = hubGovernanceSchema.parse({ projects: {
     app: { repos: [42], owners: ['private-owner'], audience: 'internal', environments: { prod: { owners: ['private-owner'] } } },
     hidden: { repos: [99], owners: ['private-owner'], audience: 'restricted' },
   } });
   await expect(openLab({
-    apiKey: 'private-key', serviceSummaries: [rawService],
+    apiKey: 'private-key', serviceSummaries: [rawService, git],
     hubSnapshot: { revision: EMPTY_REPO_REVISION, isBootstrap: false, rootOwners: ['private-root'], fileCount: 1, governance },
     testDriver: { platform: 'linux', prepareLaunch(spec) {
       const raw = readFileSync(spec.instructions, 'utf8');
@@ -248,7 +277,7 @@ it('shows visible project scopes and service boundaries in the Lab and prompt wi
         const scope = JSON.parse(text);
         expect(scope.lab).toEqual({ workspace: spec.workspace, tmpDir: spec.tmpDir });
         expect(scope.hub.projects).toEqual({ app: { repos: [42], environments: ['prod'] } });
-        expect(scope.services).toEqual([service]);
+        expect(scope.services).toEqual([service, git]);
         expect(text).not.toMatch(/private-owner|private-root|private-value|hidden/);
       }
       throw Error('STAGING_INSPECTED');
@@ -314,7 +343,11 @@ it('prints self-describing CLI help without gateway env vars', () => {
     env: { PATH: process.env.PATH ?? '' },
   });
   expect(result.status).toBe(0);
-  for (const needle of ['detent schema', '--query k=v', '--precheck', '--reconcile', 'merge_mr', 'outcome":"gated"']) {
+  const bare = spawnSync(process.execPath, [resolve('executor/lab/detent-cli.mjs')], { encoding: 'utf8', env: {} });
+  expect(bare.status).toBe(0);
+  expect(bare.stdout).toBe(result.stdout);
+  for (const needle of ['detent schema', '--project NAME', 'awaitingTurnExit: true', 'Never sleep', '--query k=v', '--precheck', '--reconcile', 'merge_mr', 'outcome":"gated"',
+    'provider and apiPathPrefix', 'path is relative to service apiPathPrefix; omit /api/v4']) {
     expect(result.stdout).toContain(needle);
   }
 });
@@ -337,6 +370,27 @@ it('saves Git archives locally by default and rejects download flags on writes',
   for (const flag of [['--output', 'out.bin'], ['--response-mode', 'text']])
     cli(['git', 'download', 'push_files', '--json', '{}', ...flag], 2);
   cli([...args, '--response-mode', 'tail'], 2);
+});
+
+it('refuses unverified model calls without spending the grant and signals retry only for transient GitLab checks', async () => {
+  const listen = vi.spyOn(server, 'listen').mockResolvedValue({ port: 1, url: 'http://127.0.0.1:1', close: vi.fn() });
+  const eligible = vi.fn<() => Promise<boolean>>().mockRejectedValueOnce(Error('GITLAB_TRANSIENT'))
+    .mockRejectedValueOnce(Object.assign(Error('authorization lookup timed out'), { code: 'GITLAB_TRANSIENT' }))
+    .mockResolvedValueOnce(false).mockRejectedValueOnce(Error('UNVERIFIED'));
+  const model = await createModelProxy({ provider: 'openai-compatible', apiKey: 'private-key', eligible });
+  const grant = model.issue({ sessionId: 's', maxRequests: 1, maxOutputTokensPerRequest: 10,
+    maxTotalOutputTokens: 10, allowedModels: ['reasoner'], ttlMs: 10000 });
+  const upstream = vi.spyOn(globalThis, 'fetch').mockRejectedValue(Error('UNEXPECTED_UPSTREAM'));
+  for (const expected of [[503, { 'retry-after': '1' }], [503, { 'retry-after': '1' }], [401], [401]]) {
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({ messages: [], stream: true, model: 'reasoner' }))]),
+      { method: 'POST', url: '/chat/completions', headers: { authorization: 'Bearer ' + grant.token } });
+    const res = { writeHead: vi.fn().mockReturnThis(), end: vi.fn() };
+    await listen.mock.calls[0][0](req as IncomingMessage, res as unknown as ServerResponse);
+    expect(res.writeHead.mock.calls).toEqual([expected]);
+    expect(res.end.mock.calls).toEqual([[]]);
+  }
+  expect(upstream).not.toHaveBeenCalled();
+  expect(grant.usage()).toMatchObject({ requests: 0, outputTokens: 0 });
 });
 
 it.each([

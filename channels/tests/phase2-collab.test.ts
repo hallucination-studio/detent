@@ -17,7 +17,7 @@ const alice: Partition = { channel: 'gitlab', permissionDomain: 'team', projectI
 const bob = { ...alice, speakerId: '22' };
 const allow = async () => true;
 const record = { ...caseIdentity(alice, { sharedThread: true }), caseId: 'task', sessionId: 'session-fixed',
-  watches: [] as CaseWatch[], status: 'ACTIVE' };
+  watches: [] as CaseWatch[], budget: {}, status: 'ACTIVE' };
 type Lab = Awaited<ReturnType<typeof executor.openLab>>;
 
 function mockLab(run?: (config: executor.LabConfig) => Promise<void>) {
@@ -39,7 +39,7 @@ it('serializes a handoff, invalidates stale callbacks and reopens the original c
   const { events, open } = mockLab();
   const ensureCase = vi.fn(async (_identity: unknown) => record);
   const brain = using(new Colleague({ apiKey: 'unused', memoryDir: scratch() }, undefined,
-    { ensureCase } as unknown as RelayStore, undefined, { sharedThreadSessions: true }));
+    { ensureCase, getCase: async () => record } as unknown as RelayStore, undefined, { sharedThreadSessions: true }));
   await Promise.all([brain.ask(alice, 'start', allow), brain.ask(bob, 'continue', allow)]);
   await brain.ask(bob, 'again', allow);
   expect(events).toEqual(['open 11', 'run 11', 'close 11', 'open 22', 'run 22', 'run 22']);

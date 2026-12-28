@@ -2,7 +2,7 @@ import { expect, it } from 'vitest';
 import { EffectClearinghouse } from '../src/index.js';
 import { grant, resourceScope, setup } from './fixture.js';
 
-it('persists the dispatch instant and signs the settlement evidence', async ctx => {
+it.concurrent('persists the dispatch instant and signs the settlement evidence', async ctx => {
   const { ledger, other, reserve, prepare } = await setup(ctx);
   const r = await reserve();
   const attemptId = await prepare(r);
@@ -16,7 +16,7 @@ it('persists the dispatch instant and signs the settlement evidence', async ctx 
   expect(await other.getAttempt(attemptId)).toMatchObject({ state: 'CONFIRMED', dispatchedAt });
 });
 
-it('uses seven InnoDB tables and requires an explicit signing key', async ctx => {
+it.concurrent('uses seven InnoDB tables and requires an explicit signing key', async ctx => {
   const { db } = await setup(ctx);
   const tables = await db.client.query(`SELECT TABLE_NAME AS name, ENGINE AS engine FROM information_schema.tables
     WHERE table_schema=DATABASE() AND table_name <> 'detent_schema_migrations'`);
@@ -28,7 +28,7 @@ it('uses seven InnoDB tables and requires an explicit signing key', async ctx =>
   expect(() => new EffectClearinghouse(db.client, Buffer.alloc(31))).toThrow('INVALID_KEY');
 });
 
-it('shares cumulative consumed + reserved across independent grants and connections', async ctx => {
+it.concurrent('shares cumulative consumed + reserved across independent grants and connections', async ctx => {
   const { ledger, other, reserve, prepare, send, settle } = await setup(ctx);
   await other.issueGrant({ ...grant, grantId: 'second', issueRef: '#2' });
   await settle((await send(2)).attemptId, 'CONFIRMED', 2, 2);
@@ -40,7 +40,7 @@ it('shares cumulative consumed + reserved across independent grants and connecti
   expect(await ledger.getReservation(last.reservationId)).toMatchObject({ free: 1, consumed: 0 });
 });
 
-it('fences at both boundaries, releases unspent units and blocks a revoked sender', async ctx => {
+it.concurrent('fences at both boundaries, releases unspent units and blocks a revoked sender', async ctx => {
   const { ledger, other, reserve, prepare, settle } = await setup(ctx);
   const stale = await reserve(2);
   const old = await prepare(stale);
@@ -59,7 +59,7 @@ it('fences at both boundaries, releases unspent units and blocks a revoked sende
   await expect(reserve()).rejects.toThrow('GRANT_REVOKED');
 });
 
-it('refuses invalid budgets, expiry and inconsistent bindings', async ctx => {
+it.concurrent('refuses invalid budgets, expiry and inconsistent bindings', async ctx => {
   const { ledger, reserve, prepare } = await setup(ctx);
   const r = { resourceScope, grantId: 'g', requestedBudget: 1, reservationId: 'r' };
   await expect(ledger.reserveAndAcquireEpoch({ ...r, resourceScope: 'x' })).rejects.toThrow('SCOPE_MISMATCH');
@@ -72,7 +72,7 @@ it('refuses invalid budgets, expiry and inconsistent bindings', async ctx => {
   await expect(prepare(reserved)).rejects.toThrow('INVALID_ALLOCATION');
 });
 
-it('rolled-back receipt sequence allocation leaves zero gaps for the next committed receipt', async ctx => {
+it.concurrent('rolled-back receipt sequence allocation leaves zero gaps for the next committed receipt', async ctx => {
   const { ledger, other, send, settle } = await setup(ctx);
   await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
   const { attemptId } = await send();
@@ -85,7 +85,7 @@ it('rolled-back receipt sequence allocation leaves zero gaps for the next commit
   expect((await other.listReceipts()).map(r => r.seq)).toEqual([1, 2]);
 });
 
-it('prepares atomically, enforces the window and returns only still-prepared units once', async ctx => {
+it.concurrent('prepares atomically, enforces the window and returns only still-prepared units once', async ctx => {
   const { ledger, reserve } = await setup(ctx);
   const binding = await reserve(4);
   const inputs = [1, 2, 1].map((totalCount, i) => ({ ...binding, totalCount, effectId: 'e' + i,
@@ -108,7 +108,7 @@ it('prepares atomically, enforces the window and returns only still-prepared uni
   expect(await ledger.listExceptions()).toEqual([]);
 });
 
-it('spends a single-use grant even when the attempt aborts before dispatch', async ctx => {
+it.concurrent('spends a single-use grant even when the attempt aborts before dispatch', async ctx => {
   const { ledger, other, reserve } = await setup(ctx);
   await ledger.issueGrant({ ...grant, grantId: 'once', singleUse: true });
   await ledger.reserveAndAcquireEpoch({ grantId: 'once', resourceScope, requestedBudget: 1, reservationId: 'r' },
@@ -118,7 +118,7 @@ it('spends a single-use grant even when the attempt aborts before dispatch', asy
   expect(await other.getReservation('r')).toMatchObject({ released: 1, reserved: 0 });
 });
 
-it('consumes an approval note globally even after revocation', async ctx => {
+it.concurrent('consumes an approval note globally even after revocation', async ctx => {
   const { ledger, other } = await setup(ctx);
   const input = { ...grant, grantId: 'with-note', approvalNoteRef: 'project/1/note/42' };
   await ledger.issueGrant(input);

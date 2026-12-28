@@ -40,18 +40,6 @@ export function resolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number
   return sha;
 }
 
-function tryResolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number): string | undefined {
-  try { return resolveRepoRevision(repo, ref, timeout); }
-  catch (error) {
-    git(repo, ['rev-parse', '--git-dir'], timeout);
-    if (ref !== 'HEAD' && (!refName.safeParse(ref).success || commit.safeParse(ref).success)) throw error;
-    git(repo, ['symbolic-ref', 'HEAD'], timeout);
-    if (git(repo, ['rev-list', '-n', '1', '--all'], timeout).trim()) throw error;
-    git(repo, ['fsck', '--connectivity-only', '--no-dangling'], timeout);
-    return undefined;
-  }
-}
-
 type MirrorOptions = { remoteUrl?: string; readToken?: string; authHeader?: string; timeoutMs?: number };
 
 function mirrorUrl(remoteUrl: string, readToken?: string, authHeader?: string) {
@@ -71,15 +59,14 @@ function mirrorCommands(repo: string, url: URL, { readToken, authHeader, timeout
   mkdirSync(repo, { recursive: true, mode: 0o700 });
   const run = (args: string[]) => git(repo, [...mirrorConfig, ...args], timeoutMs, 16 << 20,
     url.protocol.slice(0, -1), url.protocol === 'file:' ? undefined : readToken, authHeader);
-  const refs = () => run(['ls-remote', '--', url.href]).trim();
   if (!readdirSync(repo).length) {
     // A fresh mirror must use the remote's object format. Defer init until the first advertised ref.
-    const advertised = run(['ls-remote', '--', url.href, 'HEAD']).trim() || refs();
+    const advertised = run(['ls-remote', '--', url.href, 'HEAD']).trim() || run(['ls-remote', '--', url.href]).trim();
     if (!advertised) return;
     const format = /^[a-f0-9]{64}\t/.test(advertised) ? 'sha256' : 'sha1';
     git(repo, ['init', '-q', '--bare', '--template=', '--object-format=' + format], timeoutMs);
   }
-  return { run, refs };
+  return run;
 }
 
 export function syncRepoRefs(repo: string, options: MirrorOptions = {}): void {
@@ -87,45 +74,11 @@ export function syncRepoRefs(repo: string, options: MirrorOptions = {}): void {
   if (!remoteUrl) return;
   const url = mirrorUrl(remoteUrl, readToken, authHeader);
   try {
-    mirrorCommands(repo, url, options)?.run(fetchRefs(url));
+    mirrorCommands(repo, url, options)?.(fetchRefs(url));
   } catch { throw Error('MIRROR_SYNC_FAILED'); }
 }
 
 type RevisionOptions = MirrorOptions & { ref?: string; includeRefs?: boolean; allowEmpty?: boolean };
-
-export function syncRepoMirror(repo: string, options: RevisionOptions = {}) {
-  const { ref = 'HEAD', remoteUrl, readToken, authHeader, timeoutMs } = options;
-  if (!remoteUrl) return options.allowEmpty ? tryResolveRepoRevision(repo, ref, timeoutMs) ?? EMPTY_REPO_REVISION
-    : resolveRepoRevision(repo, ref, timeoutMs);
-  const url = mirrorUrl(remoteUrl, readToken, authHeader);
-  if (!/^[\w][\w./-]*$/.test(ref)) throw Error('INVALID_MIRROR');
-  const dest = ref === 'HEAD' || ref.startsWith('refs/') ? ref : 'refs/heads/' + ref;
-  const tmp = 'refs/detent-fetch/' + randomUUID();
-  try {
-    const remote = mirrorCommands(repo, url, options);
-    if (dest !== 'HEAD') git(repo, ['check-ref-format', dest], timeoutMs);
-    const allowEmpty = options.allowEmpty && !commit.safeParse(ref).success;
-    if (!remote) {
-      if (allowEmpty) return EMPTY_REPO_REVISION;
-      throw Error('MIRROR_SYNC_FAILED');
-    }
-    try {
-      remote.run(['fetch', '-q', '--no-tags', '--no-write-fetch-head', '--no-recurse-submodules', '--', url.href, ref + ':' + tmp]);
-    } catch (error) {
-      if (!allowEmpty || remote.refs()) throw error;
-      git(repo, ['rev-parse', '--git-dir'], timeoutMs);
-      return EMPTY_REPO_REVISION;
-    }
-    const sha = resolveRepoRevision(repo, tmp, timeoutMs);
-    git(repo, ['update-ref', dest, sha], timeoutMs);
-    git(repo, ['update-ref', '-d', tmp, sha], timeoutMs);
-    if (options.includeRefs) {
-      try { syncRepoRefs(repo, { remoteUrl, readToken, authHeader, timeoutMs }); }
-      catch { console.warn('MIRROR_REFS_REFRESH_FAILED'); }
-    }
-    return sha;
-  } catch { throw Error('MIRROR_SYNC_FAILED'); }
-}
 
 // Serialize initialization and ref updates across Labs, even through aliases of the same directory.
 const mirrorQueues = new Map<string, Promise<unknown>>();

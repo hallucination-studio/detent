@@ -157,7 +157,18 @@ export async function createModelProxy(options: {
         ...(d.metadata !== undefined ? { metadata: d.metadata } : {}),
       };
     }
-    if (!modelName || options.eligible && !await options.eligible() || grants.get(raw) !== grant) {
+    let eligible = false;
+    try {
+      eligible = !!modelName && (!options.eligible || await options.eligible());
+    } catch (error) {
+      const transient = (error as { code?: unknown })?.code === 'GITLAB_TRANSIENT' ||
+        error instanceof Error && error.message === 'GITLAB_TRANSIENT';
+      if (transient && grants.get(raw) === grant) {
+        res.writeHead(503, { 'retry-after': '1' }).end();
+        return;
+      }
+    }
+    if (!eligible || grants.get(raw) !== grant) {
       res.writeHead(401).end();
       return;
     }

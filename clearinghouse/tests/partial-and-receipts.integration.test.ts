@@ -1,7 +1,7 @@
 import { expect, it } from 'vitest';
 import { grant, resourceScope, setup } from './fixture.js';
 
-it.for(['CONFIRMED','CLOSED_WITH_REMAINDER'] as const)('PARTIAL → %s charges all units exactly once', async (outcome, ctx) => {
+it.concurrent.for(['CONFIRMED','CLOSED_WITH_REMAINDER'] as const)('PARTIAL → %s charges all units exactly once', async (outcome, ctx) => {
   const { ledger, other, reserve, prepare, send, settle } = await setup(ctx);
   const a = await send(3);
   await ledger.releaseReservation(a.reservationId);
@@ -23,7 +23,7 @@ it.for(['CONFIRMED','CLOSED_WITH_REMAINDER'] as const)('PARTIAL → %s charges a
   expect(await other.buildAggregateReceipt(resourceScope)).toMatchObject({ confirmed: n, pending: 0, settled: true });
 });
 
-it('retains uncertainty until proven absent, then permits the same stable key', async ctx => {
+it.concurrent('retains uncertainty until proven absent, then permits the same stable key', async ctx => {
   const { ledger, other, send, settle } = await setup(ctx);
   const a = await send();
   await ledger.releaseReservation(a.reservationId);
@@ -37,7 +37,7 @@ it('retains uncertainty until proven absent, then permits the same stable key', 
   expect(await ledger.listReceipts(resourceScope)).toHaveLength(2);
 });
 
-it('signs the aggregate, redacts skipped targets and scopes the history', async ctx => {
+it.concurrent('signs the aggregate, redacts skipped targets and scopes the history', async ctx => {
   const { ledger, other } = await setup(ctx);
   await ledger.recordException({ ...grant, attemptId: 'id', effectId: 'k', targetDigest: 'secret',
     kind: 'SKIPPED', reasonCode: 'DRIFT', detail: 'changed' });
@@ -48,7 +48,7 @@ it('signs the aggregate, redacts skipped targets and scopes the history', async 
     exceptions: [{ targetRef: expect.stringMatching(/^R-/), attemptId: 'id', effectId: 'k', reasonCode: 'DRIFT' }] });
 });
 
-it('fails closed through an outage including reads and settlement', async ctx => {
+it.concurrent('fails closed through an outage including reads and settlement', async ctx => {
   const { ledger, reserve, send, settle } = await setup(ctx);
   const a = await send();
   ledger.setAvailable(false);
@@ -59,7 +59,7 @@ it('fails closed through an outage including reads and settlement', async ctx =>
   expect(await ledger.hasPendingReconcile(resourceScope)).toBe(true);
 });
 
-it('recovers a crash gap as an itemized uncertainty exactly once before reconciliation', async ctx => {
+it.concurrent('recovers a crash gap as an itemized uncertainty exactly once before reconciliation', async ctx => {
   const { ledger, other, send } = await setup(ctx);
   const a = await send();
   await ledger.close();
@@ -72,7 +72,7 @@ it('recovers a crash gap as an itemized uncertainty exactly once before reconcil
   expect((await other.getReservation(a.reservationId)).reserved).toBe(1);
 });
 
-it('admits only one active attempt per effect across independent scopes', async ctx => {
+it.concurrent('admits only one active attempt per effect across independent scopes', async ctx => {
   const { ledger, other } = await setup(ctx);
   await ledger.issueGrant({ ...grant, grantId: 'other', resourceScope: 'x' });
   const results = await Promise.allSettled([ledger, other].map((store, i) =>

@@ -126,6 +126,8 @@
       name: '@soul'
     - id: colleague-context
       name: '@engineering/context'
+    - id: colleague-gateway
+      name: '@engineering/gateway'
     - id: colleague-completion
       name: '@engineering/completion'
     - id: colleague-learning

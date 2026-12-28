@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { assemble, internalNote, NotSent, parseDecisionBatch, signedReply, verifyReply,
   type Classification, type GitLabClient, type Note, type Topic } from '../../gitlab/src/index.ts';
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
-import { PROPOSAL_ID_RE, type ReviewSummary, visible, type ApprovalSourceVerifier, type ApprovalLocation, type Authority, type ActionProposal,
+import { PROPOSAL_ID_RE, visible, type ApprovalSourceVerifier, type ApprovalLocation, type Authority, type ActionProposal,
   type ExecutionReceipt, type GatewayService, type Partition, type ApprovalThread } from '../../executor/contracts.ts';
 import { commitOnce, type SettlementItem } from '../engine.ts';
 import { digest, Seals, type SealBackend, type SealLockLease } from '../../executor/seal.ts';
@@ -150,28 +150,15 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
     if (!thread) throw Error('WRONG_THREAD');
     return thread;
   }
-  const reviews = new Map<string, ReviewSummary>();
-  async function reviewFor(c: ActionProposal, review?: ReviewSummary) {
-    if (!controlSeals) {
-      if (review && !reviews.has(c.id)) reviews.set(c.id, review);
-      return reviews.get(c.id);
-    }
-    const key = c.id + '.review';
-    if (!await controlSeals.hasAsync(key)) {
-      if (!review) return;
-      await controlSeals.putAsync(key, review).catch(err => { if (!isDuplicateError(err)) throw err; });
-    }
-    return controlSeals.getAsync<ReviewSummary>(key);
-  }
   type Progress = { approvedCount: number; requiredCount: number };
   const isDuplicateError = (err: unknown) => {
     const code = (err as NodeJS.ErrnoException)?.code;
     const errno = (err as { errno?: number })?.errno;
     return code === 'EEXIST' || code === 'ER_DUP_ENTRY' || errno === 1062;
   };
-  const card = (c: ActionProposal, registered: boolean, receipt?: ExecutionReceipt, progress?: Progress, time?: string, review?: ReviewSummary) =>
+  const card = (c: ActionProposal, registered: boolean, receipt?: ExecutionReceipt, progress?: Progress, time?: string) =>
     signedReply(receipt && receipt.status !== 'waiting'
-      ? renderReceiptCard(c, receipt, cardKey) : renderApprovalCard(c, registered, cardKey, progress, review), {
+      ? renderReceiptCard(c, receipt, cardKey) : renderApprovalCard(c, registered, cardKey, progress), {
       v: 2, ...refs(c, signingKey), phase: receipt && receipt.status !== 'waiting' ? 'sealed' : 'running',
       time: time ?? new Date().toISOString(),
       status: receipt && receipt.status !== 'waiting'
@@ -253,7 +240,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
     if (!result && meta.status !== (progress ? 'waiting_approval' : 'working')) return;
     if (meta.status === 'done') return;
     const parts = result === 'rejected' ? rejection(c) : card(c, true, result, progress,
-      progress ? meta.time : undefined, await reviewFor(c));
+      progress ? meta.time : undefined);
     if (meta.status === verifyReply(assemble(parts), signingKey)?.status &&
         n.body.split('\n\n<!-- detent:reply ')[0] === assemble(parts.slice(0, -1))) return;
     await check();
@@ -270,13 +257,12 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
   }
 
   async function preview(id: string, owner: Partition, check: () => Promise<void>, notifyOrigin = true, sourceNoteId?: number,
-    fallbackLocation?: ApprovalLocation, review?: ReviewSummary, batchDiscussionId?: string):
+    fallbackLocation?: ApprovalLocation, batchDiscussionId?: string):
     Promise<'waiting_approval' | 'restricted' | 'done' | 'blocked'> {
     const c = await gateway.proposal(id);
     if (digest(owner) !== digest(c.owner)) throw Error('OWNER_CHANGED');
     const origin = parent(c, s);
     await rememberSourceNoteId(c, sourceNoteId);
-    const savedReview = await reviewFor(c, review);
     const path = join(s.receiptDir, refs(c, signingKey).turnRef);
     const bound = await gateway.bound(id);
     let location = bound ? (await boundThread(id)).approvalLocation : origin ? undefined : fallbackLocation;
@@ -375,7 +361,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
       }
       try {
         await checkLocation(c, s, location);
-        const parts = card(c, false, undefined, undefined, undefined, savedReview);
+        const parts = card(c, false);
         if (batchDiscussionId) {
           await check();
           const note = await client.replyDiscussion(projectId, topic, batchDiscussionId, parts, internal);
@@ -421,9 +407,9 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
       : receipt.status === 'confirmed' ? 'done' : 'blocked';
   }
 
-  async function previewBatch(items: readonly { proposalId: string; review?: ReviewSummary }[], owner: Partition,
+  async function previewBatch(items: readonly { proposalId: string }[], owner: Partition,
     check: () => Promise<void>, sourceNoteId?: number) {
-    if (items.length === 1) return [await preview(items[0].proposalId, owner, check, true, sourceNoteId, undefined, items[0].review)];
+    if (items.length === 1) return [await preview(items[0].proposalId, owner, check, true, sourceNoteId)];
     const statuses: Awaited<ReturnType<typeof preview>>[] = [];
     const shared: ActionProposal[] = [];
     let discussionId: string | undefined;
@@ -433,11 +419,11 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
       if (!verify) throw Error('WRONG_THREAD');
       await verify();
     };
-    for (const { proposalId, review } of items) {
+    for (const { proposalId } of items) {
       const c = await gateway.proposal(proposalId);
       const joinBatch = !restricted(c) && !!parent(c, s);
       const target = joinBatch ? discussionId : undefined;
-      statuses.push(await preview(proposalId, owner, target ? checkShared : check, false, sourceNoteId, undefined, review, target));
+      statuses.push(await preview(proposalId, owner, target ? checkShared : check, false, sourceNoteId, undefined, target));
       if (joinBatch) {
         discussionId ??= (await boundThread(proposalId)).id;
         shared.push(c);
@@ -543,12 +529,33 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
         receipt = await gateway.reconcile(c.effectId);
       } else {
         lease?.assertHeld();
-        const vote = await gateway.authorizeVote(id, raw);
-        if (!vote.ready) { await update(c, check, undefined, vote); return; }
-        await check();
-        if (await isRejected()) throw Error('ALREADY_REJECTED');
-        lease?.assertHeld();
-        receipt = await commitOnce(gateway, c, vote.grantId);
+        try {
+          const vote = await gateway.authorizeVote(id, raw);
+          if (!vote.ready) { await update(c, check, undefined, vote); return; }
+          await check();
+          if (await isRejected()) throw Error('ALREADY_REJECTED');
+          lease?.assertHeld();
+          receipt = await commitOnce(gateway, c, vote.grantId);
+        } catch (error) {
+          if (!(error instanceof Error) || error.message !== 'PROTECTION_HELD') throw error;
+          // A lost notice response must never requeue the refused vote.
+          try {
+            const { conversationRef } = refs(c, signingKey);
+            const turnRef = digest([conversationRef, thread.id, c.id, 'held', noteId]);
+            await check();
+            const discussion = await client.getDiscussion(projectId, topic, thread.id);
+            if (discussion.id !== thread.id || discussion.individual_note !== false) throw Error('WRONG_THREAD');
+            if (!discussion.notes.some(n => n.author.id === s.botId && verifyReply(n.body, signingKey)?.turnRef === turnRef)) {
+              const notice = signedReply('`' + c.id + '` 当前处于保护止血冻结（`PROTECTION_HELD`），本次审批未签发授权、未执行发送。', {
+                v: 2, conversationRef, turnRef, phase: 'sealed', status: 'blocked', time: new Date().toISOString(),
+              }, signingKey);
+              await check();
+              lease?.assertHeld();
+              await client.replyDiscussion(projectId, topic, thread.id, notice, internal);
+            }
+          } catch { console.warn('HELD_NOTICE_UNCONFIRMED', id); }
+          throw error;
+        }
       }
     }
     if (!deferSettlement) await s.onCardSettled(c, receipt);

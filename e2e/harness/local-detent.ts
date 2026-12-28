@@ -95,6 +95,58 @@ const snapshots = [
   ['kill_switch','protections','*','created_at'],
 ] as const;
 
+type ProtectedBranchRecord = {
+  name: string;
+  push_access_levels: { access_level: number }[];
+  merge_access_levels: { access_level: number }[];
+};
+
+export async function protectHubMain(
+  apiCall: Stack['api'],
+  projectId: number,
+  timeout = 30000,
+  delay = 500,
+): Promise<ProtectedBranchRecord> {
+  const listPath = '/projects/' + projectId + '/protected_branches';
+  const protectedMain = listPath + '/main';
+  let waitedInitialEmpty = false;
+  let stable = 0;
+  // GitLab PostReceive creates default-branch protection asynchronously without a DB unique index on (project_id, name).
+  // Poll the list endpoint (not find_by! LIMIT 1), purge all duplicate or non-zero 'main' rows, and require three
+  // consecutive clean list reads so late concurrent PostReceive inserts are caught and converged.
+  const protection = await poll('protected hub main', async () => {
+    const list = await apiCall(listPath, 'root_owner') as ProtectedBranchRecord[];
+    const mains = list.filter(branch => branch.name === 'main');
+    if (!mains.length && !waitedInitialEmpty) {
+      waitedInitialEmpty = true;
+      return false;
+    }
+    const clean = mains.length === 1 &&
+      mains[0].push_access_levels.length > 0 &&
+      mains[0].push_access_levels.every(level => level.access_level === 0) &&
+      mains[0].merge_access_levels.length > 0 &&
+      mains[0].merge_access_levels.every(level => level.access_level === 40);
+    if (clean) {
+      if (++stable >= 3) return mains[0];
+      return false;
+    }
+    stable = 0;
+    for (let i = 0; i <= mains.length; i++) {
+      await apiCall(protectedMain, 'root_owner', 'DELETE', undefined, true);
+    }
+    try {
+      await apiCall(listPath, 'root_owner', 'POST', { name: 'main', push_access_level: 0, merge_access_level: 40 });
+    } catch (error) {
+      if (error instanceof Error && error.message.endsWith('HTTP 409')) return false;
+      throw error;
+    }
+    return false;
+  }, timeout, delay);
+  assert(protection.push_access_levels.length > 0 &&
+    protection.push_access_levels.every(level => level.access_level === 0));
+  return protection;
+}
+
 export class LocalDetent {
   stack: Stack;
   name: Suite;
@@ -221,19 +273,7 @@ export class LocalDetent {
       const api = '/projects/' + project.id;
       if (name === 'hub') {
         assert.equal((await stack.api(api + '/repository/tree?ref=main')).length,0);
-        const protectedMain = api + '/protected_branches/main';
-        // GitLab creates default-branch protection asynchronously after the first push.
-        const protection = await poll('protected hub main',async () => {
-          await stack.api(protectedMain,'root_owner','DELETE',undefined,true);
-          try {
-            await stack.api(api + '/protected_branches','root_owner','POST',{ name:'main',push_access_level:0,merge_access_level:40 });
-          } catch (error) {
-            if (error instanceof Error && error.message.endsWith('HTTP 409')) return false;
-            throw error;
-          }
-          return stack.api(protectedMain,'root_owner');
-        },30000,500);
-        assert(protection.push_access_levels.every((level:{access_level:number}) => level.access_level === 0));
+        await protectHubMain((path,role,method,data,optional) => stack.api(path,role,method,data,optional),project.id);
         await stack.api(api + '/hooks','root_owner','POST',{ url:stack.c.callback,token:this.webhook,
           issues_events:true, note_events:true, push_events:true, pipeline_events:true, merge_requests_events:true });
       } else if (name === 'order_api') {
@@ -309,25 +349,26 @@ export class LocalDetent {
           ...Object.values(this.projects).map(id => '/api/v4/projects/' + id + '/variables')] },
       { ...http('jumpserver',c.origin(c.ports.JUMPSERVER)),read:signature('JMS_READ'),write:signature('JMS_WRITE') },
       http('prometheus',c.origin(c.ports.PROMETHEUS)),http('order_k8s_http',c.origin(c.ports.K3S_APP)),
-      http('quota_app_http',c.origin(c.ports.NODE1_APP)),
+      ...(quota ? [http('quota_app_http',c.origin(c.ports.NODE1_APP))] : []),
       ...s.hostKeys.map((hostKey,i) => ({ kind:'ssh',id:'target-node-0' + (i+1),host:c.host,
         ...(i === 0 && { environment:'prod' }),
         port:i ? c.ports.NODE2_SSH:c.ports.NODE1_SSH,hostKey,level:'internal',defaultTimeoutMs:360000,
         description:i ? 'payments_prod control host':'order_prod bastion host',
-        readCommandPrefixes:['hostname','whoami','uptime','kubectl get pods','kubectl get deployment','kubectl get nodes','helm status','/opt/quota-ledger/ctl.sh status'],
+        readCommandPrefixes:['hostname','whoami','uptime','kubectl get pods','kubectl get deployment','kubectl get nodes','helm status','/opt/quota-ledger/ctl.sh status',
+          ...(i === 0 ? ['cat /etc/order-api/node.conf'] : [])],
         auth:{kind:'static-key',privateKeyEnv:'NODE_KEY',usernameEnv:'NODE_USER'} })),
       { kind:'ssh',id:'jms_koko',host:c.host,port:c.ports.KOKO,hostKey:s.jms.kokoKey,readCommandPrefixes:['hostname','whoami','uptime'],
         auth:{kind:'http-minted-ephemeral',issuerServiceId:'jumpserver',mintPath:'/api/v1/authentication/connection-token/',
           bodyTemplate:{user:s.jms.adminUserId,asset:'${assetId}',account:'ops',protocol:'ssh'},
           usernamePath:'/id',usernamePrefix:'JMS-',passwordPaths:['/value','/secret','/token']} },
       ...(quota ? [{ kind:'sql',id:'billing_db',level:'confidential',host:c.mysql.host,port:c.mysql.port,
-        database:'quota_billing',allowedSchemas:['quota_billing'],readUserEnv:'BILLING_USER',readPasswordEnv:'BILLING_PASSWORD' }] : []),
+        database:'quota_billing',allowedInsecureHosts:[c.mysql.host],allowedSchemas:['quota_billing'],readUserEnv:'BILLING_USER',readPasswordEnv:'BILLING_PASSWORD' }] : []),
     ] });
     const keyFile = this.dir + '/keyring.yaml';
     writeFileSync(keyFile,stringify(keyring),{mode:0o600});
     const shared = { DETENT_KEYRING_FILE:keyFile, DETENT_EXECUTOR_TOKEN:this.token,
       DETENT_GIT_REMOTE:c.gitlab + '/' + this.group + '/hub.git',DETENT_GIT_READ_TOKEN:s.read,DETENT_GIT_REF:'main',
-      DETENT_HUB_REFRESH_MS:'2000',DETENT_PERMISSION_DOMAIN:this.group,DETENT_ARTIFACT_DIR:this.dir + '/artifacts',
+      DETENT_HUB_REFRESH_MS:'5000',DETENT_PERMISSION_DOMAIN:this.group,DETENT_ARTIFACT_DIR:this.dir + '/artifacts',
       GITLAB_BASE_URL:c.gitlab,GITLAB_READ_TOKEN:s.read,GITLAB_PROJECT_ID:String(this.projects.hub),
       GITLAB_MIN_ACCESS_LEVEL:'30',GITLAB_BOT_ID:String(s.users.bot.id),GITLAB_REPLY_KEY:this.replyKey,...this.dbEnv.control };
     const health = async (port:number) => poll('health ' + port,async () => {
@@ -345,7 +386,7 @@ export class LocalDetent {
       JMS_READ_ID:s.jms.accessKeyId,JMS_READ_SECRET:s.jms.accessKeySecret,JMS_WRITE_ID:s.jms.writeKeyId,JMS_WRITE_SECRET:s.jms.writeKeySecret,
       E2E_OBSERVE_FILE:this.logs + '/reads.jsonl',E2E_OBSERVE_ORIGINS:JSON.stringify({
         [c.gitlab]:'gitlab',[c.origin(c.ports.JUMPSERVER)]:'jumpserver',[c.origin(c.ports.PROMETHEUS)]:'prometheus',
-        [c.origin(c.ports.K3S_APP)]:'order_k8s_http',[c.origin(c.ports.NODE1_APP)]:'quota_app_http'}),
+        [c.origin(c.ports.K3S_APP)]:'order_k8s_http',...(quota && { [c.origin(c.ports.NODE1_APP)]:'quota_app_http' })}),
       BILLING_USER:this.billingUser,BILLING_PASSWORD:this.billing });
     const info = await poll('executor hubInfo',async () => {
       this.alive();
@@ -433,6 +474,7 @@ export class LocalDetent {
       });
       gitlab[repo] = {id,issues:await topics('issues'),merge_requests:await topics('merge_requests')};
     }
+    collect(JSON.stringify(dshTranscripts));
     const proposals:Record<string,unknown> = {};
     for (const id of ids) {
       const [proposal,thread,votes,receipt] = await Promise.all([

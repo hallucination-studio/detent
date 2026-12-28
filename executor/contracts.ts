@@ -8,28 +8,6 @@ export const PROPOSAL_ID_RE = /^D-[0-9A-F]{8}$/;
 export const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
 export const COMMIT_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
-export const reviewVerdictSchema = z.strictObject({
-  batchDigest: z.string().regex(HEX_SHA256_RE),
-  verdict: z.enum(['pass', 'revise', 'inconclusive']),
-  summary: z.string().trim().min(1).max(2000),
-  findings: z.array(z.strictObject({
-    proposalId: z.string().regex(PROPOSAL_ID_RE).optional(),
-    severity: z.enum(['blocking', 'warning']),
-    evidence: z.string().trim().min(1).max(1000),
-    recommendation: z.string().trim().min(1).max(1000),
-  })).max(32).default([]),
-});
-export type ReviewVerdict = z.infer<typeof reviewVerdictSchema>;
-export interface ReviewSummary {
-  readonly verdict: ReviewVerdict['verdict'];
-  readonly summary: string;
-  readonly findings: ReviewVerdict['findings'];
-  readonly allowAutoApprove: boolean;
-  readonly escalated?: boolean;
-  readonly batchDigest: string;
-  readonly round: number;
-}
-
 export const classification = z.enum(['public', 'internal', 'confidential', 'restricted']);
 export type Classification = z.infer<typeof classification>;
 
@@ -261,6 +239,7 @@ const sqlServiceSpec = z.strictObject({
   readUserEnv: envName,
   readPasswordEnv: envName,
   sslCaEnv: envName.optional(),
+  allowedInsecureHosts: z.array(z.string().min(1).max(255)).nonempty().optional(),
   requireTls: z.boolean().optional(),
   allowedSchemas: z.array(idString).nonempty().optional(),
   defaultTimeoutMs: z.int().positive().max(120000).default(15000),
@@ -319,6 +298,8 @@ export interface ServiceSummary {
   readonly dialect?: string;
   readonly environment?: string;
   readonly allowedSchemas?: readonly string[];
+  readonly provider?: 'gitlab' | 'github' | 'generic';
+  readonly apiPathPrefix?: string;
   readonly workBranchPrefixes?: readonly string[];
   readonly protectedBranches?: readonly string[];
   readonly readCommandPrefixes?: readonly string[];

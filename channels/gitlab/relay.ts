@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { digest } from '../../executor/seal.ts';
 import type { HubGovernance, Partition } from '../../executor/contracts.ts';
 import type { CaseRecord, CaseWatch, ClaimedWakeup, RelayStore } from '../../executor/relay/store.ts';
-import type { GitLabClient } from '../../gitlab/src/index.ts';
+import { gitlabTransientError, type GitLabClient } from '../../gitlab/src/index.ts';
 import { wakeupMeta, wakeupPrompt, type UnattendedWakeLimiter } from '../engine.ts';
 import type { GitLabHookEvent, PipelineEvent, PushEvent } from './events.ts';
 
@@ -45,8 +45,10 @@ export function relayEvents(
     const discussionId = c.threadScope === 'timeline' ? undefined : c.threadScope.split('/')[1];
     const sourceNoteId = z.int().positive().optional().parse(wakeupMeta(wake.payload).sourceNoteId);
     const verify = async () => {
-      if (!allowed(project) || !await client.checkSpeakerAccess(project, speakerId, room.internal ? 30 : 20)) return false;
+      if (!allowed(project) || !await client.checkSpeakerAccess(project, speakerId, room.internal ? 30 : 20, { throwOnTransient: true }))
+        return false;
       const a = await client.resolveWriteAudience(project, topic, { internal: room.internal, discussionId, sourceNoteId, speakerId });
+      if (!a.verified && a.reason === 'GITLAB_TRANSIENT') throw gitlabTransientError();
       return a.verified && a.level === room.audience;
     };
     if (!await verify()) throw Error('ACCESS_DENIED');

@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { assemble, type OutboundPart } from './outbound.ts';
 
@@ -9,6 +10,7 @@ export interface GitLabOptions {
   readToken: string;
   projectClassifications?: Record<number, Classification>;
   fetch?: typeof fetch;
+  readRetryDelaysMs?: readonly number[];
   internalNotesVerified?: boolean;
   secrets?: string[];
 }
@@ -39,12 +41,29 @@ export interface Note {
 }
 type Body = string | readonly OutboundPart[];
 export class NotSent extends Error {}
+const connectFailures = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH']);
+const transientCodes = new Set([...connectFailures, 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_SOCKET',
+  'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ECONNABORTED']);
+
+export function gitlabTransientError() {
+  return Object.assign(Error('GITLAB_TRANSIENT'), { code: 'GITLAB_TRANSIENT' as const });
+}
+
+export function isGitLabTransientError(error: unknown): boolean {
+  if (error instanceof Error && (error.message === 'GITLAB_TRANSIENT' || error.message === 'GITLAB_CONNECT_FAILED' ||
+      /^GITLAB_HTTP_(?:429|5\d\d)$/.test(error.message))) return true;
+  const err = error as { name?: string; code?: string; cause?: { code?: string } } | null;
+  return err?.code === 'GITLAB_TRANSIENT' || err?.name === 'TimeoutError' || err?.name === 'AbortError' ||
+    transientCodes.has(err?.cause?.code ?? err?.code ?? '');
+}
+
 export type WriteAudience = { verified: true; level: Classification; internal: boolean } | { verified: false; reason: string };
 export function internalNote(note: Pick<Note, 'internal' | 'confidential' | 'system'>) {
   if (note.internal === true || note.confidential === true) return true;
   if (note.internal === false || note.confidential === false) return false;
   throw Error('UNKNOWN_NOTE_VISIBILITY');
 }
+interface Account { id: number; state: string; bot?: boolean }
 interface Discussion { id: string; individual_note?: boolean; notes: Note[] }
 
 const positive = z.int().positive();
@@ -82,15 +101,48 @@ export class GitLabClient {
     if (!isPermittedServiceOrigin(options.baseUrl)) throw Error('INVALID_GITLAB_ROOT');
     this.#options = { ...options };
     this.baseUrl = options.baseUrl.replace(/\/(?:api\/v4\/?)?$/, '');
-    this.#api = this.baseUrl + '/api/v4/projects/';
+    this.#api = this.baseUrl + '/api/v4/';
+  }
+
+  async #send(url: string, method: string, token: string, timeoutMs: number, body?: string) {
+    const { fetch: send = fetch } = this.#options;
+    const response = await send(url, {
+      method, redirect: 'error', signal: AbortSignal.timeout(timeoutMs),
+      headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' }, body,
+    }).catch(error => {
+      if (connectFailures.has(error?.cause?.code ?? error?.code)) throw new NotSent('GITLAB_CONNECT_FAILED');
+      throw error;
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => console.warn('GITLAB_RESPONSE_CANCEL_FAILED'));
+      const code = 'GITLAB_HTTP_' + response.status;
+      if (response.status === 401 || response.status === 403) throw new NotSent(code);
+      throw Error(code);
+    }
+    return response;
+  }
+
+  async #get<T>(url: string, timeoutMs = 10_000): Promise<T> {
+    const { readToken, readRetryDelaysMs = [200, 600] } = this.#options;
+    if (!readToken?.trim()) throw new NotSent('MISSING_GITLAB_CREDENTIAL');
+    for (let attempt = 0; ; attempt++) {
+      try {
+        const response = await this.#send(url, 'GET', readToken, timeoutMs);
+        return await response.json() as T;
+      } catch (error) {
+        if (attempt >= readRetryDelaysMs.length || !isGitLabTransientError(error)) throw error;
+        await delay(readRetryDelaysMs[attempt]);
+      }
+    }
   }
 
   async #request<T>(projectId: number | string, path: string, content?: Body | { resolved: boolean } | { json: Record<string, unknown> },
     internal = false, method = 'POST', issue?: { title: string; confidential?: boolean }): Promise<T> {
-    const { readToken, collabToken, fetch: send = fetch } = this.#options;
-    const token = content === undefined ? readToken : collabToken;
-    if (!token?.trim()) throw new NotSent('MISSING_GITLAB_CREDENTIAL');
-    let body: string | undefined;
+    const url = this.#api + 'projects/' + projectSegment(projectId) + path;
+    if (content === undefined) return this.#get<T>(url);
+    const { readToken, collabToken } = this.#options;
+    if (!collabToken?.trim()) throw new NotSent('MISSING_GITLAB_CREDENTIAL');
+    let body: string;
     const resolving = typeof content === 'object' && 'resolved' in content;
     const rawJson = typeof content === 'object' && 'json' in content;
     if (resolving) body = JSON.stringify({ resolved: z.boolean().parse(content.resolved) });
@@ -99,7 +151,7 @@ export class GitLabClient {
       const serialized = JSON.stringify(content.json);
       if (secrets.some(s => s && serialized.includes(s))) throw new NotSent('UNSAFE_REPLY');
       body = serialized;
-    } else if (content !== undefined) {
+    } else {
       try {
         const secrets = [readToken, collabToken, ...this.#options.secrets ?? []];
         const safe = assemble(content, secrets);
@@ -107,18 +159,7 @@ export class GitLabClient {
           confidential: issue.confidential } : { body: safe, ...(internal && { internal: true }) });
       } catch { throw new NotSent('UNSAFE_REPLY'); }
     }
-    const response = await send(this.#api + projectSegment(projectId) + path, {
-      method: content === undefined ? 'GET' : method,
-      redirect: 'error', signal: AbortSignal.timeout(10_000),
-      headers: { 'PRIVATE-TOKEN': token, 'Content-Type': 'application/json' },
-      body,
-    }).catch(error => {
-      if (['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(error?.cause?.code))
-        throw new NotSent('GITLAB_CONNECT_FAILED');
-      throw error;
-    });
-    if ([401, 403].includes(response.status)) throw new NotSent('GITLAB_HTTP_' + response.status);
-    if (!response.ok) throw Error('GITLAB_HTTP_' + response.status);
+    const response = await this.#send(url, method, collabToken, 10_000, body);
     if (resolving) return await response.body?.cancel() as T;
     return await response.json() as T;
   }
@@ -192,29 +233,37 @@ export class GitLabClient {
     return this.#request<Note>(projectId, topicPath(topic) + '/discussions/' + id + '/notes', body, internal);
   }
 
-  async checkSpeakerAccess(projectId: number | string, speakerId: number, minAccessLevel = 20) {
-    try {
-      const member = await this.#request<{ id: number; access_level: number; state: string; expires_at?: string | null }>(
-        projectId, '/members/all/' + positive.parse(speakerId));
-      return member.id === speakerId && member.state === 'active' && Number.isInteger(member.access_level) &&
+  async #activeMember(projectId: number | string, speakerId: number, minAccessLevel: number) {
+    const member = await this.#request<Account & { access_level: number; expires_at?: string | null }>(
+      projectId, '/members/all/' + positive.parse(speakerId));
+    const expires = member.expires_at;
+    if (member.id === speakerId && member.state === 'active' && Number.isInteger(member.access_level) &&
         member.access_level >= positive.parse(minAccessLevel) &&
-        (member.expires_at == null || Date.parse(member.expires_at) > Date.now());
-    } catch { return false; }
+        (expires === undefined || expires === null || Date.parse(expires) > Date.now())) return member;
+  }
+
+  async checkSpeakerAccess(projectId: number | string, speakerId: number, minAccessLevel = 20,
+    opts?: { throwOnTransient?: boolean }) {
+    try {
+      return !!await this.#activeMember(projectId, speakerId, minAccessLevel);
+    } catch (error) {
+      if (opts?.throwOnTransient && isGitLabTransientError(error)) throw gitlabTransientError();
+      return false;
+    }
   }
 
   async humanMember(projectId: number | string, speakerId: number, minAccessLevel = 40) {
     z.int().min(30).max(50).parse(minAccessLevel);
-    const member = await this.#request<{ id: number; bot?: boolean; state: string; access_level: number; expires_at?: string | null }>(
-      projectId, '/members/all/' + positive.parse(speakerId));
-    if (member.id !== speakerId || member.state !== 'active' || !Number.isInteger(member.access_level) ||
-        member.access_level < minAccessLevel || member.expires_at != null && !(Date.parse(member.expires_at) > Date.now())) return false;
-    if (member.bot !== undefined) return member.bot === false;
-    const { readToken, fetch: send = fetch } = this.#options;
-    const response = await send(this.#api.slice(0, -'projects/'.length) + 'users/' + positive.parse(speakerId),
-      { method: 'GET', redirect: 'error', signal: AbortSignal.timeout(5000), headers: { 'PRIVATE-TOKEN': readToken } });
-    if (!response.ok) return false;
-    const account = await response.json();
-    return account.id === speakerId && account.state === 'active' && account.bot === false;
+    try {
+      const member = await this.#activeMember(projectId, speakerId, minAccessLevel);
+      if (!member) return false;
+      if (member.bot !== undefined) return member.bot === false;
+      const account = await this.#get<Account>(this.#api + 'users/' + member.id, 5000);
+      return account.id === speakerId && account.state === 'active' && account.bot === false;
+    } catch (error) {
+      if (isGitLabTransientError(error)) throw gitlabTransientError();
+      return false;
+    }
   }
 
   async resolveWriteAudience(projectId: number, topic: Topic, options: {
@@ -268,6 +317,8 @@ export class GitLabClient {
       const level = levels[Math.min(levels.indexOf(cap), levels.indexOf(audience))];
       if (!level) throw Error('UNKNOWN_CLASSIFICATION');
       return { verified: true, level, internal };
-    } catch { return { verified: false, reason: 'AUDIENCE_UNKNOWN' }; }
+    } catch (error) {
+      return { verified: false, reason: isGitLabTransientError(error) ? 'GITLAB_TRANSIENT' : 'AUDIENCE_UNKNOWN' };
+    }
   }
 }

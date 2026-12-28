@@ -41,6 +41,14 @@ const TOOL_PHASE_MAP: Readonly<Record<string, PublicActivityPhase>> = {
   apply_patch: 'editing',
   str_replace_editor: 'editing',
   bash: 'verifying',
+  detent_services: 'inspecting',
+  detent_sql: 'inspecting',
+  detent_http: 'verifying',
+  detent_git: 'verifying',
+  detent_ssh: 'verifying',
+  detent_cli: 'verifying',
+  detent_proposal: 'reconciling',
+  detent_watch: 'awaiting-event',
 };
 
 /**

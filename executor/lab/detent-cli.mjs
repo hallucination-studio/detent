@@ -8,14 +8,14 @@ import { URL } from 'node:url';
 
 const token = process.env.DETENT_GATEWAY_TOKEN;
 const base = URL.parse(process.env.DETENT_GATEWAY_URL ?? '');
-const usage = 'detent --help | schema | services | status D-XXXXXXXX | cancel D-XXXXXXXX | read-mark | watch (list | add JSON|@file | cancel ID) | (http|git|ssh|sql|cli) SERVICE ...';
+const usage = 'detent --help | schema [TOPIC [ACTION]] | services | status [D-XXXXXXXX] | cancel D-XXXXXXXX | read-mark | watch (list | add JSON|@file | cancel ID) | (http|git|ssh|sql|cli) SERVICE ...';
 const helpText = [
   'Usage: ' + usage,
   '',
   'Discovery & inspection:',
   '  detent services                List approved services visible to this session',
-  '  detent schema                  Print live JSON schemas for request, meta, watch, and governance',
-  '  detent status D-XXXXXXXX       Fetch status or receipt for a proposal issued in this session',
+  '  detent schema [TOPIC [ACTION]] Inspect request, meta, watch, governance or a carrier (e.g. git push_files)',
+  '  detent status [D-XXXXXXXX]     List visible proposals in this room or fetch one status or receipt',
   '  detent cancel D-XXXXXXXX       Withdraw an unbound gated proposal created in this turn',
   '  detent read-mark               Show session taint/read mark',
   '',
@@ -29,6 +29,8 @@ const helpText = [
   '         Note: pass query params with --query k=v (do NOT append ?k=v to /path).',
   '         Safe response headers (e.g. etag, last-modified, content-type, link) are returned in .headers.',
   '  detent git SERVICE api_get --json JSON|@file [--response-mode auto|json|text|base64] [--output FILE]',
+  '         detent services lists the provider and apiPathPrefix for each Git service.',
+  '         JSON: {"path":"/projects/42/...","query":{"per_page":"20"}} (path is relative to service apiPathPrefix; omit /api/v4)',
   '  detent git SERVICE ACTION --json JSON|@file [meta flags]',
   '         Actions: api_get, create_branch, push_files, open_mr, update_mr, merge_mr,',
   '                  create_tag, create_release, trigger_pipeline, retry_pipeline,',
@@ -40,7 +42,8 @@ const helpText = [
   '         --bundle freezes up to 256 files (4 MiB text or 3 MiB binary each, 16 MiB total). No symlinks, empty directories or .git.',
   '',
   'Meta flags (for http/git/ssh/cli; optional):',
-  '  --summary TEXT --project ID --environment ENV --target-scope SCOPE --rollback TEXT --idempotency-key KEY',
+  '  --summary TEXT --project NAME --environment ENV --target-scope SCOPE --rollback TEXT --idempotency-key KEY',
+  '  Use the governance project name from context.json hub.projects, not the numeric GitLab projectId.',
   '  --env ENV is an alias except on cli. Use @@ for literal @ in text and multipart values.',
   '  --precheck  \'{"carrier":"http","serviceId":"SVC","path":"/state","expectedEtag":"\\"rev-1\\""}\'',
   '              (also supports query, jsonPointer, expectedValue)',
@@ -50,14 +53,14 @@ const helpText = [
   'Watches:',
   '  detent watch list | detent watch add JSON|@file | detent watch cancel ID',
   '',
-  'Review:',
-  '  detent review submit --json JSON|@file  Submit one verdict from a Reviewer session',
-  '',
   'Approval flow:',
-  '  If {"outcome":"gated","proposalId":"D-XXXXXXXX",...} awaits approval for your intended change,',
-  '  STOP and report proposalId to the human approver. Do not retry or probe alternate write paths.',
-  '  If GATED was accidental (wrong branch name or missing --environment), immediately run',
-  '  detent cancel D-XXXXXXXX and confirm cancellation before submitting the corrected call.',
+  '  For {"outcome":"gated","proposalId":"D-XXXXXXXX",...}, verify project, environment and resourceScope.',
+  '  If you omitted --environment or chose the wrong target, immediately run detent cancel D-XXXXXXXX',
+  '  and confirm cancellation before submitting the corrected call.',
+  '  awaitingTurnExit: true means approval cards are published only after the current turn exits.',
+  '  Never sleep or poll detent status for a newly gated proposal in the same turn.',
+  '  You may submit independent proposals together. Report their IDs and exit the turn.',
+  '  Do not retry or probe alternate write paths.',
 ].join('\n') + '\n';
 const text = value => value.startsWith('@@') ? value.slice(1) : value.startsWith('@') ? readFileSync(value.slice(1), 'utf8') : value;
 const json = value => JSON.parse(text(value));
@@ -110,21 +113,21 @@ function bundle(directory) {
 }
 
 function parse([carrier, ...args]) {
-  if (carrier === 'services' || carrier === 'read-mark' || carrier === 'schema') {
+  if (carrier === 'schema') {
+    const [section, action] = args;
+    requireArg(!args.length || ['request', 'meta', 'watch', 'governance', 'http', 'git', 'ssh', 'sql', 'cli'].includes(section));
+    requireArg(args.length <= 1 || (section === 'git' && args.length === 2 && action));
+    return { path: '/v1/schema', section, action };
+  }
+  if (carrier === 'services' || carrier === 'read-mark') {
     requireArg(!args.length);
     return { path: '/v1/' + carrier };
   }
-  if (carrier === 'status') {
-    requireArg(args.length === 1 && /^D-[0-9A-F]{8}$/.test(args[0]));
-    return { path: '/v1/receipt/' + args[0] };
-  }
-  if (carrier === 'cancel') {
-    requireArg(args.length === 1 && /^D-[0-9A-F]{8}$/.test(args[0]));
-    return { method: 'POST', path: '/v1/cancel/' + args[0] };
-  }
-  if (carrier === 'review') {
-    requireArg(args.length === 3 && args[0] === 'submit' && args[1] === '--json');
-    return { method: 'POST', path: '/v1/review/verdict', body: json(args[2]) };
+  if (carrier === 'status' && !args.length) return { path: '/v1/receipts' };
+  if (carrier === 'status' || carrier === 'cancel') {
+    requireArg(args.length === 1 && /^D-[0-9A-F]{8}$/i.test(args[0]));
+    const id = args[0].toUpperCase();
+    return carrier === 'status' ? { path: '/v1/receipt/' + id } : { method: 'POST', path: '/v1/cancel/' + id };
   }
   if (carrier === 'watch') {
     const sub = args.shift();
@@ -316,7 +319,7 @@ function print(value) {
 
 async function main() {
   const argv = process.argv.slice(2);
-  if (argv.length === 1 && ['--help', '-h', 'help'].includes(argv[0])) {
+  if (!argv.length || argv.length === 1 && ['--help', '-h', 'help'].includes(argv[0])) {
     process.stdout.write(helpText);
     return 0;
   }
@@ -337,9 +340,27 @@ async function main() {
       print({ status: result.status, ...(result.data && typeof result.data === 'object' ? result.data : { error: 'REQUEST_REJECTED' }) });
       return result.status === 400 ? 2 : 1;
     }
+    if (call.section) {
+      if (['request', 'meta', 'watch', 'governance'].includes(call.section)) print(result[call.section]);
+      else {
+        const entries = result.request.anyOf.flatMap(item => item.oneOf ?? [item]).filter(item =>
+          item?.properties?.carrier?.const === call.section && (!call.action || item?.properties?.action?.const === call.action));
+        if (!entries.length) {
+          console.error('Invalid arguments or input file. Run detent --help for usage.');
+          return 2;
+        }
+        print(entries);
+      }
+      return 0;
+    }
     if (result?.outcome === 'gated') {
       const { outcome, tier, proposal, autoApproved, receipt } = result;
       print({ outcome, tier, status: 'gated', proposalId: proposal?.id ?? result.proposalId ?? receipt?.proposalId,
+        ...(proposal?.project && { project: proposal.project }),
+        ...(proposal?.environment && { environment: proposal.environment }),
+        ...(proposal?.resourceScope && { resourceScope: proposal.resourceScope }),
+        ...(proposal?.minApprovers !== undefined && { minApprovers: proposal.minApprovers }),
+        ...(!receipt && { awaitingTurnExit: true }),
         autoApproved, receipt });
     } else {
       if (call.path === '/v1/dispatch' && !['executed', 'denied'].includes(result?.outcome)) throw Error('INVALID_RESPONSE');

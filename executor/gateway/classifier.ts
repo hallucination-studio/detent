@@ -100,7 +100,11 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, r
   const projects = hub?.governance.projects ?? {};
   const matches = Object.entries(projects).filter(([, p]) => p.repos.some(id =>
     matchesRepoIdentity(id, repo ?? owner.projectId, repoAliases)));
-  const project = matches[0]?.[0] ?? meta.project ?? String(repo ?? owner.projectId);
+  const metaMatches = meta.project && !Object.hasOwn(projects, meta.project)
+    ? Object.entries(projects).filter(([, p]) => visible(p.audience, owner.audience) &&
+      p.repos.some(id => matchesRepoIdentity(id, meta.project!, repoAliases))) : [];
+  const resolvedMetaProject = metaMatches.length === 1 ? metaMatches[0][0] : meta.project;
+  const project = matches[0]?.[0] ?? resolvedMetaProject ?? String(repo ?? owner.projectId);
   const serviceEnv = 'environment' in service ? service.environment : undefined;
   const environment = meta.environment ?? serviceEnv;
   const resourceScope = meta.targetScope ?? [project, environment, service.id].filter(Boolean).join(':');
@@ -113,7 +117,7 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, r
   const gated = (ruleId?: string) => result('GATED', ruleId ? 'POLICY_REVIEW' : 'APPROVAL_REQUIRED', ruleId);
   if (!visible(service.level, owner.audience)) return deny('AUDIENCE_DENIED');
   if (service.id !== r.serviceId || service.kind !== r.carrier) return deny('WRONG_SERVICE');
-  if (matches.length > 1 || matches.length && meta.project && meta.project !== project)
+  if (metaMatches.length > 1 || matches.length > 1 || matches.length && resolvedMetaProject && resolvedMetaProject !== project)
     return deny('PROJECT_MISMATCH');
   if (serviceEnv && meta.environment && meta.environment !== serviceEnv) return deny('ENVIRONMENT_MISMATCH');
   if (hub && !hub.isBootstrap && environment && Object.hasOwn(projects, project) &&

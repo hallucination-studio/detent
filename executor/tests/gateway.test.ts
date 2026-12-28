@@ -9,6 +9,7 @@ import { renderApprovalCard, renderReceiptCard } from '../cards.ts';
 import { gatewayActionRequestSchema, hubGovernanceSchema, matchesBranchPattern, type ActionProposal, type GatewayActionRequest,
   type GatewayCallMeta, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
 import { authorityFromVerifier } from '../gateway/authority.ts';
+import { classifySqlError, resolveSqlSsl } from '../exchange/sql.ts';
 import { executeHttpExchange, scrub } from '../exchange/http.ts';
 import { executeCli, type CliRunner } from '../exchange/cli.ts';
 import { executeGitAction } from '../gateway/git.ts';
@@ -92,6 +93,23 @@ it('preserves trailing slashes on collection reads without allowing empty interi
   expect(paths).toEqual(collections);
 });
 
+it('resolves only unambiguous visible repository identities as governance projects', () => {
+  const hub = snapshot();
+  const projects = hub.governance.projects;
+  projects.app.repos = [7, 101, 'team/app'];
+  projects.other = { ...projects.app, repos: [102] };
+  for (const project of ['101', 'team/app.git', 'app'])
+    expect(classify(merge, { project }, hub)).toMatchObject({ tier: 'GATED', project: 'app' });
+  expect(classify(merge, { project: '102' }, hub).reason).toBe('PROJECT_MISMATCH');
+  projects.other.repos.push(101);
+  expect(classify(merge, { project: '101' }, hub).reason).toBe('PROJECT_MISMATCH');
+  projects.other.audience = 'restricted';
+  const check = (project: string) => classifyRequest({ service: keyring.get('api')!, request: http('POST'),
+    owner: { ...owner, audience: 'confidential' }, hub, meta: { project } });
+  expect(check('101')).toMatchObject({ tier: 'GATED', project: 'app' });
+  expect(check('102').reason).toBe('PROJECT_MISMATCH');
+});
+
 it('denies undeclared environments only for projects in active governance', () => {
   const denied = { tier: 'DENY', reason: 'UNKNOWN_ENVIRONMENT' };
   expect(classify(http('POST'), { environment: 'production' })).toMatchObject(denied);
@@ -126,7 +144,8 @@ it('binds service environments before checking active governance and projects sa
   ]);
   expect(listServiceSummaries(keyring, owner.audience)).toEqual(expect.arrayContaining([
     expect.objectContaining({ allowedSchemas: ['reports'] }),
-    expect.objectContaining({ workBranchPrefixes: expect.arrayContaining(['detent/']), protectedBranches: expect.arrayContaining(['main']) }),
+    expect.objectContaining({ kind: 'git', provider: 'gitlab', apiPathPrefix: '/api/v4',
+      workBranchPrefixes: expect.arrayContaining(['detent/']), protectedBranches: expect.arrayContaining(['main']) }),
   ]));
   for (const request of [http(), ssh('uptime'), cli('show')]) {
     const check = (meta?: GatewayCallMeta) => classifyRequest({ service: bound.get(request.serviceId)!, owner, request, hub: snapshot(), meta });
@@ -391,6 +410,139 @@ function setup(ctx: TestContext, overrides: Partial<GatewayOptions> = {}) {
     } }), ...overrides };
   return { ...state, options, gateway: new RatchetGateway(options), dir };
 }
+
+it('requires verified MySQL TLS unless explicitly disabled or allowlisted for this endpoint', () => {
+  const db = { host: 'db', port: 3306 };
+  const strict = { minVersion: 'TLSv1.2', rejectUnauthorized: true, verifyIdentity: true };
+  expect(resolveSqlSsl(db)).toEqual(strict);
+  expect(resolveSqlSsl({ ...db, allowedInsecureHosts: ['db:3307', 'db.example'] })).toEqual(strict);
+  for (const host of ['db', 'db:3306']) {
+    const options = { ...db, allowedInsecureHosts: [host] };
+    expect(resolveSqlSsl(options)).toEqual({ minVersion: 'TLSv1.2', rejectUnauthorized: false, verifyIdentity: false });
+    expect(resolveSqlSsl({ ...options, ca: 'cert' })).toEqual({ ...strict, ca: 'cert' });
+    expect(resolveSqlSsl({ ...options, requireTls: false })).toBeUndefined();
+  }
+  expect(resolveSqlSsl({ ...db, requireTls: false, ca: 'cert' })).toEqual({ ...strict, ca: 'cert' });
+});
+
+it('normalizes numeric SQL driver errors and only preserves exact validation messages', () => {
+  for (const [reason, numbers] of Object.entries({
+    SQL_AUTH_FAILED: [1044, 1045, 1251], SCHEMA_DENIED: [1142, 1143], SQL_READ_ONLY: [1290, 1792],
+    SQL_TIMEOUT: [3024], SQL_CONNECT_FAILED: [1040], SQL_QUERY_ERROR: [1052, 1054, 1055, 1064, 1146, 1241],
+  })) for (const errno of numbers) expect(classifySqlError({ errno })).toBe(reason);
+  expect(classifySqlError(Error('INVALID_SQL_PARAMS'))).toBe('INVALID_SQL_PARAMS');
+  expect(classifySqlError(Error('INVALID_SQL_PARAMS secret'))).toBe('SQL_READ_FAILED');
+  expect(classifySqlError({ errno: '1045' })).toBe('SQL_READ_FAILED');
+  expect(classifySqlError(null)).toBe('SQL_READ_FAILED');
+});
+
+it('returns only safe SQL reasons and logs no driver message or query', async ctx => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const registry = resolveKeyring({ services: [{ kind: 'sql', id: 'sql', host: 'private.host', database: 'reports',
+    allowedInsecureHosts: ['private.host'], readUserEnv: 'DB_USER', readPasswordEnv: 'DB_PASSWORD' }] }, env);
+  const sqlRunner = vi.fn<NonNullable<GatewayOptions['sqlRunner']>>();
+  const { gateway } = setup(ctx, { keyring: registry, sqlRunner });
+  for (const [code, reason] of Object.entries({
+    PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED: 'SQL_AUTH_FAILED', HANDSHAKE_SSL_ERROR: 'SQL_TLS_ERROR',
+    ERR_TLS_CERT_ALTNAME_INVALID: 'SQL_TLS_ERROR', ECONNREFUSED: 'SQL_CONNECT_FAILED', ER_BAD_FIELD_ERROR: 'SQL_QUERY_ERROR',
+    ER_MAX_EXECUTION_TIME_EXCEEDED: 'SQL_TIMEOUT', ER_TABLEACCESS_DENIED_ERROR: 'SCHEMA_DENIED',
+    ER_OPTION_PREVENTS_STATEMENT: 'SQL_READ_ONLY', UNKNOWN_DRIVER_SECRET: 'SQL_READ_FAILED',
+  })) {
+    const error = Object.assign(Error('private.host SELECT 1 ' + env.DB_PASSWORD), { code });
+    expect(classifySqlError(error)).toBe(reason);
+    sqlRunner.mockRejectedValueOnce(error);
+    const result = await gateway.dispatch(owner, 's', sql('SELECT 1'));
+    expect(result).toEqual({ tier: 'DENY', outcome: 'denied', reason });
+    expect(warn).toHaveBeenCalledExactlyOnceWith('GATEWAY_EXCHANGE_FAILED',
+      JSON.stringify({ serviceId: 'sql', carrier: 'sql', read: true, reason, code: reason }));
+    warn.mockClear();
+  }
+  expect(sqlRunner.mock.calls[0][0].allowedInsecureHosts).toEqual(['private.host']);
+});
+
+it.for([
+  ['secret_token_123', 'UNKNOWN'], ['SQL_AUTH_FAILED', 'UNKNOWN'], ['ECONNRESET', 'ECONNRESET'],
+])('restricts driver diagnostics and never promotes driver code %s to a deny reason', async ([driverCode, code], ctx) => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const { gateway } = setup(ctx, { fetch: async () => {
+    throw Object.assign(Error('transport failed'), { code: driverCode });
+  } });
+  const result = await gateway.dispatch(owner, 's', http());
+  expect(result).toEqual({ tier: 'DENY', outcome: 'denied', reason: 'EXCHANGE_FAILED' });
+  expect(warn).toHaveBeenCalledExactlyOnceWith('GATEWAY_EXCHANGE_FAILED',
+    JSON.stringify({ serviceId: 'api', carrier: 'http', read: true, reason: 'EXCHANGE_FAILED', code }));
+  expect(JSON.stringify(warn.mock.calls)).not.toContain('secret_token_123');
+});
+
+it('exposes only proven read connection failures and logs nested reset codes without details', async ctx => {
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const { gateway } = setup(ctx, { fetch });
+  for (const cause of [{ syscall: 'connect', code: 'ECONNREFUSED' }, { syscall: 'getaddrinfo', code: 'ENOTFOUND' },
+    { code: 'UND_ERR_CONNECT_TIMEOUT' }]) {
+    fetch.mockRejectedValueOnce(Error('private details', { cause }));
+    expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ outcome: 'denied', reason: 'CONNECT_FAILED' });
+  }
+  fetch.mockRejectedValueOnce(Error('private details', { cause: { code: 'ECONNRESET' } }));
+  expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ reason: 'EXCHANGE_FAILED' });
+  expect(warn).toHaveBeenLastCalledWith('GATEWAY_EXCHANGE_FAILED', expect.stringContaining('ECONNRESET'));
+  expect(JSON.stringify(warn.mock.calls)).not.toContain('private details');
+});
+
+it('allows default same-origin read redirects only within the service path and denied-prefix boundaries', async ctx => {
+  const fetch = vi.fn<typeof globalThis.fetch>();
+  const registry = resolveKeyring({ services: [{ kind: 'http', id: 'api', origin: root + '/api',
+    read: { kind: 'bearer', tokenEnv: 'READ_TOKEN' }, denyPathPrefixes: ['/admin'],
+    allowedRedirectOrigins: ['https://redirect.example.org'] }] }, env);
+  const { gateway } = setup(ctx, { keyring: registry, fetch });
+  for (const method of ['GET', 'HEAD']) {
+    fetch.mockResolvedValueOnce(Response.redirect(root + '/api/assets/', 301)).mockResolvedValueOnce(Response.json([]));
+    expect(await gateway.dispatch(owner, 's', http(method, '/assets'))).toMatchObject({ status: 200, read: true });
+    const [url, init] = fetch.mock.calls.at(-1)!;
+    expect(url).toBe(root + '/api/assets/');
+    expect(init?.method).toBe(method);
+    expect(new Headers(init?.headers).get('authorization')).toBe('Bearer ' + env.READ_TOKEN);
+  }
+  for (const target of [root + '/api/%61dmin/users', root + '/api2/assets', 'https://redirect.example.org/assets',
+    'https://other.example.org/data']) {
+    fetch.mockClear().mockResolvedValueOnce(Response.redirect(target));
+    const result = await gateway.dispatch(owner, 's', http());
+    expect(result).toMatchObject({ outcome: 'denied' });
+    if (!target.includes('%61dmin')) expect(result).toMatchObject({ reason: 'REDIRECT_DENIED' });
+    expect(fetch).toHaveBeenCalledOnce();
+  }
+});
+
+it('blocks a return from an untrusted redirect and honors an explicit same-origin opt-out', async ctx => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(Response.redirect('https://redirect.example.org/start'))
+    .mockResolvedValueOnce(Response.redirect(root + '/end'));
+  const { gateway } = setup(ctx, { fetch });
+  expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ reason: 'REDIRECT_DENIED' });
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(new Headers(fetch.mock.calls[1][1]?.headers).has('authorization')).toBe(false);
+  const registry = resolveKeyring({ services: [{ kind: 'http', id: 'api', origin: root, allowRedirects: false }] }, env);
+  fetch.mockClear().mockResolvedValueOnce(Response.redirect(root + '/end'));
+  const strict = setup(ctx, { keyring: registry, fetch });
+  expect(await strict.gateway.dispatch(owner, 's', http())).toMatchObject({ reason: 'REDIRECT_DENIED' });
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it('reports a missing SSH mint parameter without contacting the issuer', async ctx => {
+  const registry = resolveKeyring({ services: [
+    { kind: 'http', id: 'issuer', origin: root, read: { kind: 'bearer', tokenEnv: 'READ_TOKEN' } },
+    { kind: 'ssh', id: 'ssh', host: 'target', hostKey: 'ssh-ed25519 test', auth: {
+      kind: 'http-minted-ephemeral', issuerServiceId: 'issuer', mintPath: '/credential', usernamePath: '/id',
+      bodyTemplate: { asset: '${assetId}' } } },
+  ] }, env);
+  const fetch = vi.fn();
+  const { gateway } = setup(ctx, { keyring: registry, fetch });
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const reason = 'INVALID_MINT_PARAMETER';
+  expect(await gateway.dispatch(owner, 's', ssh('uptime'))).toEqual({ outcome: 'denied', tier: 'DENY', reason });
+  expect(fetch).not.toHaveBeenCalled();
+  expect(warn).toHaveBeenCalledExactlyOnceWith('GATEWAY_EXCHANGE_FAILED',
+    JSON.stringify({ serviceId: 'ssh', carrier: 'ssh', read: true, reason, code: reason }));
+});
 
 async function propose(gateway: GatewayService, meta: GatewayCallMeta = {}, req = http('POST')) {
   const result = await gateway.dispatch(owner, 'session', req, meta);
@@ -674,9 +826,9 @@ it('never repeats an ambiguous send, even across restart, and requires affirmati
   expect(events).toEqual(['prepare', 'mark', 'send', 'settle']);
 });
 
-it('defers eligible policy execution until independent review by default', async ctx => {
+it('defers eligible policy execution only when explicitly requested', async ctx => {
   const budget = vi.fn(() => true);
-  const { gateway, events } = setup(ctx, { currentHub: () => snapshot([httpRule]), onAutoApproveBudget: budget,
+  const { gateway, events } = setup(ctx, { deferAutoApprove: true, currentHub: () => snapshot([httpRule]), onAutoApproveBudget: budget,
     fetch: async (_, init) => {
       expect(init?.method).toBe('GET');
       return Response.json({ revision: 2 }, { headers: { etag: '"v2"' } });
@@ -689,10 +841,10 @@ it('defers eligible policy execution until independent review by default', async
   expect(events).toEqual([]);
 });
 
-it('uses the HTTP rule only after precheck and budget, with the write identity, CAS and fence', async ctx => {
+it('executes the HTTP rule during dispatch by default, enforcing precheck, budget, write identity, CAS and fence', async ctx => {
   let writes = 0;
   const budget = vi.fn(() => true);
-  const { gateway, events } = setup(ctx, { deferAutoApprove: false,
+  const { gateway, events } = setup(ctx, {
     currentHub: () => snapshot([httpRule]), onAutoApproveBudget: budget,
     fetch: async (_, init) => {
       if (init?.method === 'GET') return Response.json({ revision: 2 }, { headers: { etag: '"v2"' } });
@@ -712,7 +864,8 @@ it('uses the HTTP rule only after precheck and budget, with the write identity, 
   const result = await gateway.dispatch(owner, 's', http('POST', '/objects', { multipart: [
     { name: 'key', value: 'value' }, { name: 'data', filename: 'a.txt', base64: 'aGk=' },
   ] }), { precheck });
-  expect(result).toMatchObject({ autoApproved: true, receipt: { status: 'confirmed', output: { result: '[redacted]' } } });
+  expect(result).toMatchObject({ outcome: 'gated', tier: 'GATED', autoApproved: true,
+    proposal: { autoApproveRuleId: 'limited' }, receipt: { status: 'confirmed', output: { result: '[redacted]' } } });
   expect(events).toEqual(['prepare', 'mark', 'send', 'settle']);
   budget.mockReturnValue(false);
   const pending = await gateway.dispatch(owner, 's', http('POST'), { precheck });
@@ -746,7 +899,7 @@ it('resolves a GitLab slug with the read identity and checks the delegated merge
   const rule = { ...mergeRule, requireGreenPipeline: false, requiredJobs: undefined, allowedPaths: undefined };
   const lookups: string[] = [];
   let target = 7, writes = 0;
-  const { gateway } = setup(ctx, { deferAutoApprove: false, currentHub: () => snapshot([rule]),
+  const { gateway } = setup(ctx, { currentHub: () => snapshot([rule]),
     fetch: async (url, init) => {
       const path = new URL(String(url)).pathname;
       if (init?.method === 'PUT') {
@@ -851,7 +1004,7 @@ it('scopes cached hub aliases to the permission domain and refreshes them after 
 it('requires root votes for hub merges and re-proves delegated merges against live jobs and both diff paths', async ctx => {
   let oldPath = 'private/config', writes = 0;
   const hubRepoIds = new Set([7]);
-  const { gateway } = setup(ctx, { deferAutoApprove: false, hubRepoIds, currentHub: () => snapshot([mergeRule]),
+  const { gateway, options } = setup(ctx, { hubRepoIds, currentHub: () => snapshot([mergeRule]),
     onAutoApproveBudget: () => true, fetch: async (url, init) => {
       const path = new URL(String(url)).pathname;
       if (init?.method === 'PUT') {
@@ -874,7 +1027,13 @@ it('requires root votes for hub merges and re-proves delegated merges against li
   hubRepoIds.clear();
   expect((await propose(gateway, {}, merge)).autoApproveEligible).toBe(false);
   oldPath = 'src/old';
-  expect(await gateway.dispatch(owner, 'session', merge)).toMatchObject({ autoApproved: true, receipt: { status: 'confirmed' } });
+  const deferred = await new RatchetGateway({ ...options, deferAutoApprove: true }).dispatch(owner, 'session', merge);
+  expect(deferred).toMatchObject({ outcome: 'gated', proposal: { autoApproveEligible: true, autoApproveRuleId: 'merge' } });
+  expect(deferred).not.toHaveProperty('autoApproved');
+  expect(deferred).not.toHaveProperty('receipt');
+  expect(writes).toBe(0);
+  expect(await gateway.dispatch(owner, 'session', merge)).toMatchObject({ outcome: 'gated', tier: 'GATED',
+    proposal: { autoApproveRuleId: 'merge' }, autoApproved: true, receipt: { status: 'confirmed' } });
   expect(writes).toBe(1);
 });
 
@@ -890,13 +1049,7 @@ it('renders mechanical cards that omit body secrets, raw responses and unregiste
   expect(receipt.status).toBe('failed');
   expect(receipt.output).toEqual({ error: 'never-print', secret: '[redacted]' });
   const report = renderReceiptCard(p, receipt, signingKey);
-  const reviewed = renderApprovalCard(p, true, signingKey, undefined, { verdict: 'inconclusive', summary: 'Token=hide-this',
-    findings: Array.from({ length: 10 }, (_, index) => ({ severity: 'warning', evidence: 'case-' + index,
-      recommendation: 'password=private-value' })) });
-  expect(JSON.stringify(reviewed)).toContain('独立审查未完成');
-  expect(JSON.stringify(reviewed)).toContain('case-7');
-  expect(JSON.stringify(reviewed)).not.toContain('case-8');
-  for (const parts of [preview, card, report, reviewed]) {
+  for (const parts of [preview, card, report]) {
     expect(parts.some(part => part.kind === 'audit-signature')).toBe(true);
     for (const secret of ['hide-this', 'private-value', 'never-print', 'sensitive', signingKey])
       expect(JSON.stringify(parts)).not.toContain(secret);
@@ -1045,15 +1198,40 @@ it('binds Lab routes to an immutable owner and session and isolates receipts aft
   } finally { server.clear(); }
 });
 
-it('seals review summaries once without allowing replacement or retirement', async ctx => {
-  const { gateway, options: { seals } } = setup(ctx);
-  const key = (await propose(gateway)).id + '.review';
-  const review = { verdict: 'revise', allowAutoApprove: false };
-  await seals.putAsync(key, review);
-  await expect(seals.putAsync(key, { verdict: 'pass' })).rejects.toThrow();
-  await expect(seals.putReplaceAsync(key, { verdict: 'pass' })).rejects.toThrow('BAD_REFERENCE');
-  await expect(seals.retireAsync(key)).rejects.toThrow('BAD_REFERENCE');
-  expect(await seals.getAsync(key)).toEqual(review);
+it('shares receipt reads only inside the same session and thread while keeping cancellation owner-only', async ctx => {
+  const { gateway } = setup(ctx);
+  const p = await propose(gateway);
+  const peer = { ...owner, projectId: String(owner.projectId), speakerId: 'bob' };
+  const cancel = vi.fn(), list = vi.fn(async () => [{ proposalId: p.id }]);
+  const shared = createGatewaySocketHandler(gateway, signingKey, undefined, { cancel, list }, true);
+  const personal = createGatewaySocketHandler(gateway, signingKey);
+  const auth = (who: Partition, session = 'session', server = shared) => 'Bearer ' + server.issueSessionToken(who, session);
+  const path = '/v1/receipt/' + p.id;
+  const get = (who: Partition, session = 'session') => deliver(shared.handle, path, auth(who, session));
+  expect((await get(peer)).status).toBe(200);
+  expect((await get(peer, 'other')).status).toBe(404);
+  expect((await deliver(personal.handle, path, auth({ ...owner, speakerId: 'bob' }, 'session', personal))).status).toBe(404);
+  expect(await (await deliver(shared.handle, '/v1/receipts', auth(peer))).json()).toEqual([{ proposalId: p.id }]);
+  expect(list).toHaveBeenCalledWith(peer, 'session');
+  for (const patch of [{ channel: 'cli' }, { permissionDomain: 'other' }, { projectId: 9 }, { topic: 'mr' },
+    { threadScope: 'other' }, { audience: 'confidential' as const }, { internal: false }])
+    expect((await get({ ...peer, ...patch })).status).toBe(404);
+  for (const token of [auth(peer), auth(owner, 'other')])
+    expect((await deliver(shared.handle, '/v1/cancel/' + p.id, token, '{}')).status).toBe(404);
+  expect(cancel).not.toHaveBeenCalled();
+  await gateway.commit(p.id, await approve(gateway, p));
+  expect(await (await get(peer)).json()).toMatchObject({ proposalId: p.id, status: 'confirmed' });
+  for (const channel of ['schedule', 'webhook']) {
+    const proposal = { ...p, owner: { ...owner, channel } };
+    const isolated = createGatewaySocketHandler({ proposal: () => proposal } as unknown as GatewayService,
+      signingKey, undefined, undefined, true);
+    expect((await deliver(isolated.handle, path, auth({ ...peer, channel }, 'session', isolated))).status).toBe(404);
+  }
+  const sessionless = createGatewaySocketHandler({
+    proposal: () => ({ ...p, sessionId: undefined }), receipt: () => undefined,
+  } as unknown as GatewayService, signingKey, undefined, undefined, true);
+  expect((await deliver(sessionless.handle, path, auth(peer, 'session', sessionless))).status).toBe(404);
+  expect((await deliver(sessionless.handle, path, auth(owner, 'other', sessionless))).status).toBe(200);
 });
 
 it('round-trips trusted RPC including optional values and verified approval methods', async ctx => {

@@ -1,17 +1,17 @@
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { EventEmitter } from 'node:events';
-import { join } from 'node:path';
+import { EventEmitter, once } from 'node:events';
+import { join, resolve } from 'node:path';
 import { expect, it, vi, type TestContext } from 'vitest';
-import { captureKernelFreeze, assertKernelUnchanged } from '../../e2e/harness/freeze.ts';
+import { acquireE2eRunLock, captureKernelFreeze, assertKernelUnchanged, stageIsolatedKernel } from '../../e2e/harness/freeze.ts';
 import { configuration, reverseArgs, type Stack } from '../../e2e/harness/stack.ts';
 import { extractAssetMap, isGitLabJobTraceRead, isHttpEndpointRead, isJumpServerAssetRead, isPrometheusPatrolRead,
   matchesAnsibleTuningCommand, matchesHelmUpgradeCommand, matchesQuotaCtlDeployCommand, parseHelmValues,
   checkAnsibleTuningCommand, checkHelmUpgradeCommand, checkQuotaCtlDeployCommand, type ObservedRead } from '../../e2e/harness/matchers.ts';
 import { Verifier } from '../../e2e/harness/verifier.ts';
-import { LocalDetent } from '../../e2e/harness/local-detent.ts';
+import { LocalDetent, protectHubMain } from '../../e2e/harness/local-detent.ts';
 import type { ActionProposal } from '../../executor/contracts.ts';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
@@ -32,10 +32,60 @@ it('hashes nested skills and compiled files and rejects single-byte drift or add
   } finally { rmSync(root,{recursive:true,force:true}); }
 });
 
+it('rejects a live run, replaces stale and corrupt locks and only releases its own lock', ctx => {
+  const root = mkdtempSync(join(tmpdir(),'e2e-lock-'));
+  ctx.onTestFinished(() => rmSync(root,{recursive:true,force:true}));
+  const path = join(root,'.cache','e2e-run.lock');
+  const release = acquireE2eRunLock(path);
+  expect(statSync(path).mode & 0o777).toBe(0o600);
+  expect(() => acquireE2eRunLock(path)).toThrow('E2E run lock already held by PID ' + process.pid);
+  release();
+  expect(existsSync(path)).toBe(false);
+  const dead = spawnSync(process.execPath,['-e','process.exit(0)']);
+  expect(dead.status).toBe(0);
+  writeFileSync(path,JSON.stringify({pid:dead.pid}));
+  const recovered = acquireE2eRunLock(path);
+  release();
+  expect(JSON.parse(readFileSync(path,'utf8')).pid).toBe(process.pid);
+  writeFileSync(path,JSON.stringify({pid:process.ppid}));
+  recovered();
+  expect(JSON.parse(readFileSync(path,'utf8')).pid).toBe(process.ppid);
+  writeFileSync(path,'corrupt');
+  const last = acquireE2eRunLock(path);
+  last();
+  last();
+  expect(existsSync(path)).toBe(false);
+});
+
+it('stages an independent kernel, private environment and dependency tree outside temporary roots', ctx => {
+  mkdirSync('.cache',{recursive:true});
+  const source = mkdtempSync(join('.cache','e2e-fixture-'));
+  ctx.onTestFinished(() => rmSync(source,{recursive:true,force:true}));
+  for (const name of ['storage','clearinghouse','effects','runtime','gitlab','colleague','executor',
+    'channels','scripts','docker','dist','e2e','node_modules/.bin']) mkdirSync(join(source,name),{recursive:true});
+  for (const file of ['package.json','package-lock.json','dist/main.js','e2e/cli.ts','tsconfig.json',
+    'tsconfig.build.json','.env','e2e/.env.e2e','node_modules/tool']) writeFileSync(join(source,file),'original');
+  symlinkSync('../tool',join(source,'node_modules/.bin/tool'));
+  const baseline = captureKernelFreeze(source);
+  const snapshot = join(source,'.cache','e2e-runs','run-1');
+  stageIsolatedKernel(source,snapshot);
+  writeFileSync(join(source,'package.json'),'edit');
+  writeFileSync(join(source,'node_modules/tool'),'update');
+  expect(() => assertKernelUnchanged(baseline,source)).toThrow('package.json');
+  expect(assertKernelUnchanged(baseline,snapshot).modifiedFiles).toEqual([]);
+  expect(statSync(snapshot).mode & 0o777).toBe(0o700);
+  for (const file of ['.env','e2e/.env.e2e']) expect(statSync(join(snapshot,file)).mode & 0o777).toBe(0o600);
+  expect(readlinkSync(join(snapshot,'node_modules/.bin/tool'))).toBe('../tool');
+  for (const file of ['node_modules/.bin/tool','e2e/cli.ts','tsconfig.json','tsconfig.build.json'])
+    expect(readFileSync(join(snapshot,file),'utf8')).toBe('original');
+});
+
 it('requires the remote pair by default and a model only for run',() => {
   expect(() => configuration({})).toThrow('E2E_REMOTE_HOST, E2E_SSH_TARGET');
   expect(() => configuration({E2E_MODE:'local'},true)).toThrow('DEEPSEEK_API_KEY');
   expect(configuration({E2E_MODE:'local'}).remote).toBe(false);
+  expect(configuration({E2E_MODE:'local',DETENT_E2E_STATE_DIR:'/repo/.cache/e2e-state'}).dir).toBe('/repo/e2e/remote');
+  expect(() => configuration({E2E_MODE:'local',DETENT_E2E_STATE_DIR:'/tmp/not-cache'})).toThrow('DETENT_E2E_STATE_DIR');
   expect(() => configuration({E2E_MODE:'local',E2E_REUSE_CORE:'true'})).toThrow('E2E_MYSQL_ADMIN_PASSWORD');
   expect(() => configuration({E2E_MODE:'local',E2E_LOCAL_WEBHOOK_PORT:'70000'})).toThrow('E2E_LOCAL_WEBHOOK_PORT');
 });
@@ -304,6 +354,20 @@ it('writes a private sanitized failure dump despite GitLab, gateway and database
   expect(h.db.query).toHaveBeenCalledWith(expect.stringMatching(/^SELECT event_key,.* FROM ctl.webhook_inbox .*LIMIT 200$/),[]);
 });
 
+it('collects an unposted proposal ID from a DSH transcript alone',async ctx => {
+  const {h,v} = localHarness(ctx);
+  h.projects = {};
+  const sessions = join(h.tmp,'room','sessions');
+  mkdirSync(sessions,{recursive:true});
+  writeFileSync(join(sessions,'writer.jsonl'),JSON.stringify({result:'pending D-34992963'}) + '\n');
+  vi.spyOn(h.gateway,'proposal').mockImplementation(id => scopeCard(id,['gitlab:11']).proposal);
+  vi.spyOn(h.gateway,'thread').mockResolvedValue(undefined);
+  vi.spyOn(h.gateway,'votes').mockResolvedValue([]);
+  vi.spyOn(h.gateway,'receipt').mockResolvedValue(undefined);
+  const dump = JSON.parse(readFileSync(await h.dumpFailure(v,'failed'),'utf8'));
+  expect(dump.proposals['D-34992963'].proposal.id).toBe('D-34992963');
+});
+
 it('collects distinct proposals from discussions and decisions and keeps bounded log tails',async ctx => {
   const {h,v} = localHarness(ctx);
   mkdirSync(h.logs);
@@ -357,7 +421,8 @@ it('reports the failed suite and step before teardown and only retains the faile
     ...await importOriginal<typeof import('node:fs')>(),existsSync:(path:string) => path === 'dist/executor/main.js',
   }));
   vi.doMock('../../e2e/harness/stack.ts',() => ({cache:h.tmp}));
-  vi.doMock('../../e2e/harness/freeze.ts',() => ({captureKernelFreeze:() => ({}),assertKernelUnchanged:() => ({})}));
+  const verify = vi.fn(() => ({}));
+  vi.doMock('../../e2e/harness/freeze.ts',() => ({captureKernelFreeze:() => ({}),assertKernelUnchanged:verify}));
   vi.doMock('../../e2e/harness/local-detent.ts',() => ({
     LocalDetent:class {
       constructor(_stack:Stack,name:string) { Object.assign(this,{name,start,close,dumpFailure}); }
@@ -382,6 +447,24 @@ it('reports the failed suite and step before teardown and only retains the faile
     await expect(run(stack,'quota_ledger')).rejects.toBe(failure);
     expect(close).toHaveBeenLastCalledWith({keepRemote:false});
     expect(report()).not.toHaveProperty('failureDump');
+
+    const drift = Error('Kernel changed\npackage.json old -> new');
+    const failDuringCleanup = () => verify.mockReturnValueOnce({}).mockReturnValueOnce({})
+      .mockImplementationOnce(() => { throw drift; });
+    failDuringCleanup();
+    await expect(run(stack,'quota_ledger')).rejects.toBe(failure);
+    expect(report()).toMatchObject({status:'failed',errorMessage:failure.message,errorStack:failure.stack,
+      freezeViolation:drift.message,failedStep:'deploy_v2.0.0'});
+    failDuringCleanup();
+    await expect(run(stack,'order_api')).rejects.toBe(drift);
+    expect(report()).toMatchObject({status:'failed',errorMessage:drift.message,failedStep:'cleanup'});
+    expect(report()).not.toHaveProperty('freezeViolation');
+    const cleanup = Error('cleanup failed');
+    close.mockRejectedValueOnce(cleanup);
+    failDuringCleanup();
+    await expect(run(stack,'order_api')).rejects.toBe(cleanup);
+    expect(report()).toMatchObject({status:'failed',failedStep:'cleanup',errorMessage:cleanup.message,
+      errorStack:cleanup.stack,freezeViolation:drift.message});
   } finally {
     vi.doUnmock('node:fs');
     vi.doUnmock('../../e2e/harness/stack.ts');
@@ -724,4 +807,263 @@ it('captures sanitized GET and HEAD events only for configured origins and honor
     expect(verifier.observed(rows[1].at,r => r.method === 'HEAD')).toBe(true);
     expect(verifier.observed(rows[1].at + 1,() => true)).toBe(false);
   } finally { rmSync(logs,{recursive:true,force:true}); }
+});
+
+it('protects a live isolated worker after its wrapper dies and recovers an abandoned recovery directory', ctx => {
+  const root = mkdtempSync(join(tmpdir(),'e2e-worker-'));
+  ctx.onTestFinished(() => rmSync(root,{recursive:true,force:true}));
+  const path = join(root,'run.lock');
+  const dead = spawnSync(process.execPath,['-e','process.exit(0)']);
+  expect(dead.status).toBe(0);
+  const release = acquireE2eRunLock(path,dead.pid);
+  const original = JSON.parse(readFileSync(path,'utf8'));
+  release.setWorkerPid(process.pid);
+  expect(JSON.parse(readFileSync(path,'utf8'))).toEqual({...original,workerPid:process.pid});
+  mkdirSync(path + '.recover');
+  utimesSync(path + '.recover',1,1);
+  expect(() => acquireE2eRunLock(path)).toThrow('E2E run lock already held by PID ' + process.pid);
+  expect(readdirSync(root)).toEqual(['run.lock']);
+  release();
+  expect(readdirSync(root)).toEqual([]);
+  const replaced = acquireE2eRunLock(path);
+  writeFileSync(path,JSON.stringify({pid:process.ppid}));
+  expect(() => replaced.setWorkerPid(process.pid)).toThrow('ownership lost');
+  replaced();
+  expect(JSON.parse(readFileSync(path,'utf8'))).toEqual({pid:process.ppid});
+});
+
+it.for([false,true])('allows exactly one of four processes to recover a stale lock (abandoned marker %s)', async (abandoned,ctx) => {
+  const root = mkdtempSync(join(tmpdir(),'e2e-contention-'));
+  ctx.onTestFinished(() => rmSync(root,{recursive:true,force:true}));
+  const path = join(root,'e2e-run.lock');
+  if (abandoned) {
+    const dead = spawnSync(process.execPath,['-e','process.exit(0)']);
+    expect(dead.status).toBe(0);
+    writeFileSync(path,JSON.stringify({pid:dead.pid}));
+    mkdirSync(path + '.recover');
+    writeFileSync(join(path + '.recover','owner-' + dead.pid + '-stale'),'');
+  } else writeFileSync(path,'corrupt');
+  const script = `
+    import { acquireE2eRunLock } from './e2e/harness/freeze.ts';
+    process.once('message', () => {
+      try {
+        const release = acquireE2eRunLock(process.argv[1]);
+        process.once('message', () => { release(); process.disconnect(); });
+        process.send('acquired');
+      } catch (error) {
+        process.send(error.message, () => process.disconnect());
+      }
+    });
+    process.send('ready');
+  `;
+  const workers = Array.from({length:4},() => {
+    const child = spawn(process.execPath,['--import','tsx','--input-type=module','-e',script,path],
+      {stdio:['ignore','ignore','inherit','ipc'],timeout:15000});
+    return {child,ready:once(child,'message'),exit:once(child,'exit')};
+  });
+  try {
+    await Promise.all(workers.map(w => w.ready));
+    const results = await Promise.all(workers.map(async ({child}) => {
+      const response = once(child,'message');
+      child.send('go');
+      return (await response)[0];
+    }));
+    const {pid,startedAt} = JSON.parse(readFileSync(path,'utf8'));
+    expect(Date.parse(startedAt)).toBeGreaterThan(0);
+    expect(results.filter(r => r === 'acquired')).toHaveLength(1);
+    expect(results.filter(r => r === 'E2E run lock already held by PID ' + pid)).toHaveLength(3);
+    expect(readdirSync(root)).toEqual(['e2e-run.lock']);
+    const winner = workers[results.indexOf('acquired')].child;
+    expect(winner.pid).toBe(pid);
+    winner.send('release');
+    for (const {exit} of workers) expect(await exit).toEqual([0,null]);
+    expect(readdirSync(root)).toEqual([]);
+  } finally {
+    for (const {child} of workers) if (child.exitCode === null) child.kill();
+    await Promise.allSettled(workers.map(w => w.exit));
+  }
+});
+
+function isolatedSource(ctx: TestContext) {
+  mkdirSync('.cache',{recursive:true});
+  const source = mkdtempSync(resolve('.cache/e2e-signal-'));
+  ctx.onTestFinished(() => rmSync(source,{recursive:true,force:true}));
+  for (const name of ['storage','clearinghouse','effects','runtime','gitlab','colleague','executor','channels',
+    'scripts','docker','dist/executor','e2e','node_modules']) mkdirSync(join(source,name),{recursive:true});
+  for (const file of ['package.json','package-lock.json','dist/executor/main.js','tsconfig.json','tsconfig.build.json'])
+    writeFileSync(join(source,file),'{}');
+  mkdirSync(join(source,'.cache'));
+  return source;
+}
+
+it('rejects externally linked packages in the staged dependency tree', ctx => {
+  const source = isolatedSource(ctx);
+  const outside = join(source,'linked-package');
+  mkdirSync(outside);
+  writeFileSync(join(outside,'index.js'),'export default 1;');
+  mkdirSync(join(source,'node_modules/@example'));
+  symlinkSync(outside,join(source,'node_modules/@example/linked'),'dir');
+  expect(() => stageIsolatedKernel(source,join(source,'.cache/run'))).toThrow('Dependency symlink escapes E2E snapshot');
+});
+
+it.runIf(process.platform !== 'win32').for([7, 0])('drains a surviving worker group (leader exit %i) before releasing the snapshot and lock', (exitCode, ctx) => {
+  const source = isolatedSource(ctx);
+  const lock = join(source,'.cache/e2e-run.lock');
+  const grandchild = `
+    const { existsSync } = require('node:fs');
+    process.on('SIGTERM', () => console.log('terminating', existsSync('e2e/cli.ts'), existsSync(process.env.LOCK)));
+    process.send('ready');
+    setTimeout(() => { console.log('survived'); process.exit(3); }, 4000);
+  `;
+  writeFileSync(join(source,'e2e/cli.ts'),`
+    import { spawn } from 'node:child_process';
+    const child = spawn(process.execPath, ['-e', ${JSON.stringify(grandchild)}],
+      { stdio: ['ignore','inherit','inherit','ipc'] });
+    child.once('message', () => process.exit(${exitCode}));
+  `);
+  const result = spawnSync(process.execPath,['--import','tsx',resolve('e2e/cli.ts'),'run'],{
+    cwd:source, timeout:15000, encoding:'utf8',
+    env:{...process.env,LOCK:lock,DETENT_E2E_STATE_DIR:join(source,'.cache/e2e-state'),
+      DETENT_E2E_IN_PLACE:'0',DETENT_E2E_LOCK_HELD:'0',E2E_KEEP_SNAPSHOT:'0'},
+  });
+  expect(result.status, result.stderr).toBe(exitCode);
+  expect(result.stdout).toContain('terminating true true');
+  expect(result.stdout).not.toContain('survived');
+  expect(existsSync(lock)).toBe(false);
+  expect(readdirSync(join(source,'.cache/e2e-runs'))).toEqual([]);
+});
+
+it('resolves the SSH identity and interrupts the isolated worker and its blocking grandchild once', async ctx => {
+  const source = isolatedSource(ctx);
+  const identity = join(source,'.cache/remote-key');
+  writeFileSync(identity,'fixture');
+  writeFileSync(join(source,'e2e/cli.ts'),`
+    import { spawnSync } from 'node:child_process';
+    import { readFileSync } from 'node:fs';
+    const identity = process.env.E2E_SSH_IDENTITY_FILE;
+    console.log('identity', identity, readFileSync(identity, 'utf8'));
+    let interrupts = 0;
+    process.on('SIGINT', () => {
+      interrupts++;
+      setTimeout(() => { console.log('interrupts', interrupts); process.exit(0); }, 100);
+    });
+    setTimeout(() => process.exit(2), 10000);
+    if (process.platform !== 'win32') {
+      process.kill(-process.pid, 0);
+      const grandchild = spawnSync(process.execPath, ['-e',
+        "console.log('ready', process.ppid, process.pid); setInterval(() => {}, 1000)"],
+        { stdio: 'inherit', timeout: 8000 });
+      console.log('grandchild signal', grandchild.signal);
+    } else console.log('ready', process.pid);
+  `);
+  const wrapper = spawn(process.execPath,['--import','tsx',resolve('e2e/cli.ts'),'run'],{
+    cwd:source,detached:process.platform !== 'win32',timeout:15000,
+    env:{...process.env,DETENT_E2E_STATE_DIR:join(source,'.cache/e2e-state'),DETENT_E2E_IN_PLACE:'0',
+      DETENT_E2E_LOCK_HELD:'0',E2E_KEEP_SNAPSHOT:'0',E2E_SSH_IDENTITY_FILE:' .cache/remote-key '},
+  });
+  let output = '', errors = '';
+  wrapper.stdout.on('data',data => { output += data; });
+  wrapper.stderr.on('data',data => { errors += data; });
+  const done = once(wrapper,'close');
+  try {
+    await vi.waitFor(() => {
+      if (wrapper.exitCode !== null) throw Error(errors);
+      expect(output).toMatch(/ready \d+/);
+    },{timeout:8000});
+    const path = join(source,'.cache/e2e-run.lock');
+    const {pid,workerPid} = JSON.parse(readFileSync(path,'utf8'));
+    expect(pid).toBe(wrapper.pid);
+    expect(output).toContain('ready ' + workerPid);
+    expect(output).toContain('identity ' + identity + ' fixture');
+    if (process.platform !== 'win32') {
+      const started = Date.now();
+      process.kill(-pid,'SIGINT');
+      expect(await done).toEqual([1,null]);
+      expect(Date.now() - started).toBeLessThan(4000);
+      expect(output).toContain('grandchild signal SIGINT');
+      expect(output).toContain('interrupts 1');
+      expect(existsSync(path)).toBe(false);
+      expect(readdirSync(join(source,'.cache/e2e-runs'))).toEqual([]);
+    }
+  } finally {
+    if (wrapper.exitCode === null) wrapper.kill();
+    await done;
+  }
+});
+
+it('converges hub main branch protection across concurrent duplicate PostReceive inserts in either order', async () => {
+  type Row = { name: string; push_access_levels: { access_level: number }[]; merge_access_levels: { access_level: number }[] };
+  const row = (push: number, merge = 40): Row => ({
+    name: 'main',
+    push_access_levels: [{ access_level: push }],
+    merge_access_levels: [{ access_level: merge }],
+  });
+
+  // Case 1 (project 110 race): Sidekiq inserts push=40 just ahead of POST push=0 -> [40, 0] duplicate rows.
+  const rowsFirst: Row[] = [];
+  let racedFirst = false;
+  const apiFirst: Stack['api'] = async (path, _role, method = 'GET', data, optional) => {
+    if (method === 'GET' && path === '/projects/110/protected_branches') return [...rowsFirst];
+    if (method === 'DELETE' && path === '/projects/110/protected_branches/main') {
+      if (!rowsFirst.length) {
+        if (optional) return undefined;
+        throw Error('GitLab DELETE ' + path + ' HTTP 404');
+      }
+      rowsFirst.shift();
+      return undefined;
+    }
+    if (method === 'POST' && path === '/projects/110/protected_branches') {
+      const payload = data as { push_access_level: number; merge_access_level: number };
+      if (!racedFirst) {
+        racedFirst = true;
+        rowsFirst.push(row(40), row(payload.push_access_level, payload.merge_access_level));
+      } else {
+        rowsFirst.push(row(payload.push_access_level, payload.merge_access_level));
+      }
+      return rowsFirst.at(-1);
+    }
+    throw Error('Unexpected call ' + method + ' ' + path);
+  };
+  const convergedFirst = await protectHubMain(apiFirst, 110, 2000, 1);
+  expect(convergedFirst.push_access_levels).toEqual([{ access_level: 0 }]);
+  expect(rowsFirst).toEqual([row(0, 40)]);
+
+  // Case 2 (project 106 shadow row + 409 conflict): POST push=0 commits first, then after one clean read
+  // delayed PostReceive appends a second 'main' row with push=40 behind it, plus one transient 409 on recreate.
+  const rowsSecond: Row[] = [row(40)];
+  let cleanReads = 0;
+  let injectedLateDuplicate = false;
+  let threwConflict = false;
+  const apiSecond: Stack['api'] = async (path, _role, method = 'GET', data) => {
+    if (method === 'GET' && path === '/projects/106/protected_branches') {
+      if (rowsSecond.length === 1 && rowsSecond[0].push_access_levels[0].access_level === 0) {
+        cleanReads++;
+        if (cleanReads === 2 && !injectedLateDuplicate) {
+          injectedLateDuplicate = true;
+          rowsSecond.push(row(40));
+        }
+      }
+      return [...rowsSecond];
+    }
+    if (method === 'DELETE' && path === '/projects/106/protected_branches/main') {
+      rowsSecond.shift();
+      return undefined;
+    }
+    if (method === 'POST' && path === '/projects/106/protected_branches') {
+      if (injectedLateDuplicate && !threwConflict) {
+        threwConflict = true;
+        rowsSecond.push(row(40));
+        throw Error('GitLab POST ' + path + ' HTTP 409');
+      }
+      const payload = data as { push_access_level: number; merge_access_level: number };
+      rowsSecond.push(row(payload.push_access_level, payload.merge_access_level));
+      return rowsSecond.at(-1);
+    }
+    throw Error('Unexpected call ' + method + ' ' + path);
+  };
+  const convergedSecond = await protectHubMain(apiSecond, 106, 2000, 1);
+  expect(convergedSecond.push_access_levels).toEqual([{ access_level: 0 }]);
+  expect(rowsSecond).toEqual([row(0, 40)]);
+  expect(injectedLateDuplicate).toBe(true);
+  expect(threwConflict).toBe(true);
 });

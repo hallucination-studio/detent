@@ -20,7 +20,6 @@ async function main() {
   const trusted = control && { cardKey: setting('BOT_TURN_KEY'), relay: new RelayStore(control),
     reconcileQueue: new ReconcileQueue(control), secrets: [config.apiKey, setting('DETENT_EXECUTOR_TOKEN'), setting('BOT_TURN_KEY')] };
   const brain = new Colleague(config, gateway, trusted?.relay, watch => checkLiveWatch(watch, { gateway }), {
-    review: { enabled: true, timeoutMs: 180_000, maxModelRequests: 64 },
     onDispatchReceipt: trusted && ((p, r) => settleProposalAndContinue(p, r, trusted)),
     currentHub: hub.currentHub, resolveProjectConfig: hub.resolveProjectConfig,
     resolveRepoRemote: createKeyringRepoResolver(), canAccessRepo: createGovernanceRepoAccessCheck(hub.currentGovernance),

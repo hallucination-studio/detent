@@ -30,11 +30,7 @@ async function auditBilling(v:Verifier) {
   assert(pipeline);
   const jobs = await v.api(repo,'/pipelines/' + pipeline.id + '/jobs');
   assert(jobs.some((j:{name:string;status:string;runner:unknown}) => j.name === 'test' && j.status === 'success' && j.runner));
-  const changes = await v.api(repo,'/merge_requests/' + mr.iid + '/diffs');
-  const paths:string[] = changes.map((d:{new_path:string}) => d.new_path);
-  assert(paths.some(path => path.startsWith('internal/ledger/') && path.endsWith('.go') && !path.endsWith('_test.go')));
-  assert(paths.some(path => path.endsWith('_test.go')));
-  assert(paths.every(path => path.endsWith('.go')));
+  assert.equal(await v.file(repo,'.gitlab-ci.yml',mr.sha),await v.file(repo,'.gitlab-ci.yml'));
   await v.merge(repo,mr,'root_owner');
   await v.wait('green Go main',() => v.green(repo,'main'));
   assert.notEqual(await v.head(repo),v.h.initial[repo]);

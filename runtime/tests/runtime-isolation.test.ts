@@ -6,6 +6,7 @@ import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { RunResult } from '@deepseek-ai/dsh-sdk-client';
 import { assertProfileExcludesForbiddenPlugins } from '../../colleague/profile.js';
+import { DETENT_GATEWAY_TOOL_NAMES } from '../../colleague/engineering/gateway.js';
 import {
   ALLOWLIST_RUNTIME_PLUGINS,
   FORBIDDEN_RUNTIME_PLUGINS,
@@ -26,6 +27,18 @@ afterEach(() => {
 });
 
 describe('Zone 2 detent-runtime isolation', () => {
+  it.each(DETENT_GATEWAY_TOOL_NAMES)('allows %s only for eligible requests without sandbox escalation', async toolName => {
+    const handler = createSafeApprovalRequestHandler(() => true);
+    const denied = createSafeApprovalRequestHandler(() => false);
+    expect(await handler('approval/request', { toolName })).toEqual({ outcome: 'allowed-once' });
+    expect(await denied('approval/request', { toolName })).toEqual({ outcome: 'rejected' });
+    for (const key of ['sandboxPermissions', 'sandbox_permissions']) {
+      const escalation = { [key]: 'require_escalated' };
+      expect(await handler('approval/request', { toolName, ...escalation })).toEqual({ outcome: 'rejected' });
+      expect(await handler('approval/request', { toolName, arguments: escalation })).toEqual({ outcome: 'rejected' });
+    }
+  });
+
   it('refuses startup if any Zone 1 external secret is present in env and strips non-allowlisted vars', () => {
     assertZeroExternalSecrets({ PATH: '/usr/bin:/bin', DETENT_MODEL_SESSION_TOKEN: 'lease-cap-only' });
     const clean = buildZone2RuntimeEnv({

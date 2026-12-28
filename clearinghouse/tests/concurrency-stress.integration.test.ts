@@ -3,7 +3,7 @@ import { EffectClearinghouse } from '../src/index.js';
 import { grant, key, setup } from './fixture.js';
 
 it('50 concurrent grants/reservations against one authorized target set never exceed the budget ceiling', async ctx => {
-  const { db, reserve } = await setup(ctx, true);
+  const { db, reserve } = await setup(ctx);
   const stores = [1, 2].map(() => new EffectClearinghouse(db.createClient({ connectionLimit: 6, queueLimit: 50 }), key));
   const results = await Promise.allSettled(Array.from({ length: 50 }, async (_, i) => {
     const store = stores[i % 2];

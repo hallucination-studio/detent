@@ -23,6 +23,10 @@ export default defineConfig({
         extends: true,
         test: {
           name: 'integration',
+          maxWorkers: 7,
+          maxConcurrency: 4,
+          // Vitest requires distinct group orders for projects with different worker limits.
+          sequence: { groupOrder: 1 },
           include: [integrationFiles],
           setupFiles: ['storage/tests/mysql-setup.ts'],
         },

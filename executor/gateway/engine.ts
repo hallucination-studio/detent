@@ -49,6 +49,24 @@ const definiteNoEffect = (result: ExchangeResult) => result.exitCode === undefin
   [400, 401, 403, 404, 405, 410, 412, 413, 415, 422].includes(result.status);
 const expired = (p: Pick<ActionProposal, 'expiresAt'>) => !(Date.parse(p.expiresAt) > Date.now());
 const equalValue = (a: unknown, b: unknown) => a !== undefined && b !== undefined && canonical(a) === canonical(b);
+const SAFE_AUTOMATIC_DENY_REASONS = new Set([
+  'SCHEMA_DENIED', 'MULTIPLE_STATEMENTS', 'SQL_READ_ONLY', 'INVALID_SQL', 'INVALID_SQL_PARAMS',
+  'SQL_TLS_ERROR', 'SQL_AUTH_FAILED', 'SQL_CONNECT_FAILED', 'SQL_TIMEOUT', 'SQL_QUERY_ERROR', 'SQL_READ_FAILED',
+  'INVALID_MINT_PARAMETER', 'MINT_FAILED', 'MISSING_CREDENTIAL',
+  'REDIRECT_DENIED', 'UNSAFE_BINARY_RESPONSE', 'PROTECTION_HELD', 'HOST_DENIED',
+]);
+const KNOWN_INTERNAL_ERROR_CODES = new Set([
+  ...SAFE_AUTOMATIC_DENY_REASONS,
+  'CONNECT_FAILED', 'LEDGER_UNAVAILABLE', 'SSH_UNCERTAIN', 'INVALID_IDENTITY',
+  'HOST_KEY_REQUIRED', 'INVALID_COMMAND', 'INVALID_ISSUER', 'MISSING_IDENTITY',
+  'INVALID_RESPONSE', 'SECRET_LEAK_BLOCKED', 'WRONG_SERVICE',
+]);
+const KNOWN_DRIVER_ERROR_CODES = new Set([
+  'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNRESET', 'EPIPE', 'EACCES',
+  'EPERM', 'ABORT_ERR', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
+  'ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED',
+]);
 const SAFE_RESPONSE_HEADERS = [
   'etag', 'last-modified', 'content-type', 'retry-after',
   'x-total', 'x-total-pages', 'x-next-page', 'x-page', 'x-per-page', 'link',
@@ -383,7 +401,7 @@ export class RatchetGateway implements GatewayService {
     };
     await this.seals.putAsync(id + '.proposal', proposal);
     const sealed = await this.proposal(id);
-    if (!(this.options.deferAutoApprove ?? true) && eligible && c.autoApproveRuleId) {
+    if (!this.options.deferAutoApprove && eligible && c.autoApproveRuleId) {
       let grantId;
       try { grantId = await this.authorizeByPolicy(id, c.autoApproveRuleId); }
       catch (error) {
@@ -445,7 +463,18 @@ export class RatchetGateway implements GatewayService {
       return { outcome: 'executed', tier: 'AUTO', read, status: result.status,
         ...(headers && { headers }), data: scrub(result.data, secrets),
         truncated: result.truncated, observedAt, taintLevel };
-    } catch { return denied(sending ? 'SEND_UNCERTAIN' : 'EXCHANGE_FAILED'); }
+    } catch (error) {
+      const msgCode = error instanceof Error && KNOWN_INTERNAL_ERROR_CODES.has(error.message) ? error.message : undefined;
+      const rawDriverCode = (error as { code?: unknown })?.code ?? (error as { cause?: { code?: unknown } })?.cause?.code;
+      const driverCode = typeof rawDriverCode === 'string' && KNOWN_DRIVER_ERROR_CODES.has(rawDriverCode) ? rawDriverCode : undefined;
+      const code = msgCode ?? driverCode ?? 'UNKNOWN';
+      let reason = 'EXCHANGE_FAILED';
+      if (sending) reason = 'SEND_UNCERTAIN';
+      else if (read && msgCode === 'CONNECT_FAILED') reason = msgCode;
+      else if (msgCode && SAFE_AUTOMATIC_DENY_REASONS.has(msgCode)) reason = msgCode;
+      console.warn('GATEWAY_EXCHANGE_FAILED', JSON.stringify({ serviceId: s.id, carrier: r.carrier, read, reason, code }));
+      return denied(reason);
+    }
   }
 
   async proposal(id: string) {

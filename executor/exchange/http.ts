@@ -274,23 +274,34 @@ async function exchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuard
       if (!read) guardHeaders(headers, guards);
     }
     if (!hop) await guards.beforeSend?.();
-    const response = await send(s, url, req.method, headers, body, signal, tls);
+    const response = await send(s, url, req.method, headers, body, signal, tls).catch(error => {
+      const cause = error?.cause ?? error;
+      if (cause?.code === 'UND_ERR_CONNECT_TIMEOUT' || (['connect', 'getaddrinfo'].includes(cause?.syscall) &&
+          ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(cause.code)))
+        throw Error('CONNECT_FAILED');
+      throw error;
+    });
     const { status } = response;
     if (status === 401 && trusted && recipe && 'tokenUrl' in recipe)
       invalidateOAuth2TokenFor(recipe, values!, tls, headers.get('authorization')?.slice(7) ?? '');
     if (status >= 300 && status < 400 && status !== 304) {
       await response.body?.cancel();
       const location = response.headers.get('location');
-      if (!read || !s.allowRedirects || hop >= 3 || ![301, 302, 303, 307, 308].includes(status) ||
+      if (!read || s.allowRedirects === false || hop >= 3 || ![301, 302, 303, 307, 308].includes(status) ||
           !location || /[\\\x00-\x1f\x7f]/.test(location)) throw Error('REDIRECT_DENIED');
-      url = new URL(location, url);
-      if (url.username || url.password || !isPermittedKeyringOrigin(url.origin, s)) throw Error('REDIRECT_DENIED');
-      if (url.origin !== base.origin) {
-        if (!s.allowedRedirectOrigins?.some(o => new URL(o).origin === url.origin)) throw Error('REDIRECT_DENIED');
+      const next = URL.parse(location, url);
+      if (!next || !['https:', 'http:'].includes(next.protocol) || next.username || next.password ||
+          !isPermittedKeyringOrigin(next.origin, s)) throw Error('REDIRECT_DENIED');
+      if (next.origin === base.origin) {
+        if (!trusted || next.pathname !== prefix && !next.pathname.startsWith(prefix + '/')) throw Error('REDIRECT_DENIED');
+        checkedPath(next.pathname.slice(prefix.length) || '/', s.denyPathPrefixes);
+      } else {
+        if (!s.allowRedirects || !s.allowedRedirectOrigins?.some(o => new URL(o).origin === next.origin))
+          throw Error('REDIRECT_DENIED');
         trusted = false;
+        checkedPath(next.pathname, s.denyPathPrefixes);
       }
-      if (trusted && !url.pathname.startsWith(prefix + '/')) throw Error('REDIRECT_DENIED');
-      checkedPath(trusted ? url.pathname.slice(prefix.length) : url.pathname, s.denyPathPrefixes);
+      url = next;
       continue;
     }
     if (req.method === 'HEAD' || status < 200 || status === 204 || status === 205 || status === 304) {

@@ -5,6 +5,7 @@ import type {} from '@deepseek-ai/dsh-system-prompt';
 import type {} from '@deepseek-ai/dsh-tools';
 import { forEachChild, parse as parseBash, type Command, type SyntaxNode } from 'unbash';
 import { z } from 'zod';
+import { DETENT_GATEWAY_TOOL_NAMES } from './gateway.ts';
 
 declare module '@deepseek-ai/dsh-llm' {
   interface MessageSourceMap { 'colleague-check': { kind: 'colleague-check' } }
@@ -178,6 +179,13 @@ export class Review {
 
   record(name: string, args: unknown, value: unknown, raw: string, isError = false) {
     if (['write', 'edit', 'apply_patch', 'str_replace_editor'].includes(name) && !isError) this.dirty = true;
+    if (DETENT_GATEWAY_TOOL_NAMES.some(tool => tool === name)) {
+      this.sawDetentCommand = true;
+      if (!isError && name === 'detent_services' && isPayload(value) && 'readMark' in value)
+        this.recordReadMark(value.readMark);
+      this.recordPayloads(isPayload(value) ? [value] : Array.isArray(value) ? [{ batch: value }] : [], !isError);
+      return;
+    }
     if (name !== 'bash') return;
     const { exitCode, stdout } = (value ?? {}) as { exitCode?: number; stdout?: string | { text?: string } };
     const output = typeof stdout === 'string' ? stdout : stdout?.text ?? raw;
@@ -187,7 +195,11 @@ export class Review {
     if (success && exitCode === 0 && commands.some(c => c.evidence && c.binary !== 'detent')) this.dirty = false;
     if (!invokesDetentCli(command, commands)) return;
     if (command !== undefined) this.sawDetentCommand = true;
-    for (const message of extractStructuredJsonPayloads(output)) {
+    this.recordPayloads(extractStructuredJsonPayloads(output), success);
+  }
+
+  private recordPayloads(messages: Payload[], success: boolean) {
+    for (const message of messages) {
       this.receipt(message);
       if (!success) continue;
       const { outcome, tier, status, observedAt, lastReadAt, read } = message;

@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import type { ActionProposal, ApprovalThread, ExecutionReceipt, GatewayService, ReviewSummary } from '../../executor/contracts.ts';
+import type { ActionProposal, ApprovalThread, ExecutionReceipt, GatewayService } from '../../executor/contracts.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
 import { assemble, parseDecisionBatch, verifyReply, type GitLabClient, type Note, type OutboundPart } from '../../gitlab/src/index.ts';
 import { settleProposalAndContinue, settleRejectionAndContinue, settleBatchAndContinue, type SettlementItem } from '../engine.ts';
@@ -9,8 +9,8 @@ import { owner, proposal, receipt, scratch } from './fixtures.ts';
 vi.mock('../../executor/cards.ts', async () => {
   const { outbound } = await import('../../gitlab/src/index.ts');
   return {
-    renderApprovalCard: (p: ActionProposal, registered: boolean, _key: string, _progress: unknown, review?: ReviewSummary) =>
-      [outbound.prose((registered ? '同意 ' + p.id : 'unregistered') + (review ? ' ' + review.summary : ''))],
+    renderApprovalCard: (p: ActionProposal, registered: boolean) =>
+      [outbound.prose(registered ? '同意 ' + p.id : 'unregistered')],
     renderReceiptCard: (_p: ActionProposal, r: ExecutionReceipt) => [outbound.prose(r.summary)],
   };
 });
@@ -90,18 +90,14 @@ it('publishes a signed preview, binds its real discussion and commits once befor
   expect(f.commit).toHaveBeenCalledExactlyOnceWith(f.p.id, 'single-use');
 });
 
-it('retains the first independent summary through partial approval and preview retries', async () => {
+it('keeps the original approval thread pending through preview retries and a partial vote', async () => {
   const f = setup();
-  const review: ReviewSummary = { verdict: 'revise', allowAutoApprove: false, escalated: true,
-    batchDigest: 'd'.repeat(64), round: 2, summary: 'Review evidence', findings: [] };
-  const preview = (r: ReviewSummary) => f.delivery.preview(f.p.id, owner, f.check, true, undefined, undefined, r);
-  await preview(review);
-  expect(f.root.body).toContain(review.summary);
-  await preview({ ...review, summary: 'replacement' });
+  await f.preview();
+  await f.preview();
+  expect(f.createDiscussion).toHaveBeenCalledOnce();
   f.authorizeVote.mockReturnValueOnce({ ready: false, approvedCount: 1, requiredCount: 2 });
   await f.delivery.reply(f.p.id, 'approve', f.room, f.note('同意 ' + f.p.id).id, f.check);
-  expect(f.root.body).toContain(review.summary);
-  expect(f.root.body).not.toContain('replacement');
+  expect(verifyReply(f.root.body, f.settings.signingKey)).toMatchObject({ phase: 'running', status: 'waiting_approval' });
   expect(f.enqueueWakeup).not.toHaveBeenCalled();
   expect(f.commit).not.toHaveBeenCalled();
 });

@@ -18,7 +18,9 @@ export function createRemoteGatewayClient(baseUrl: string, token: string, send =
     const data = await res.json().catch(() => undefined);
     if (!res.ok || data?.ok !== true) {
       if (res.status === 403) throw Error('FORBIDDEN');
-      if (['WRONG_THREAD', 'INELIGIBLE', 'UNVERIFIED_DECISION', 'ALREADY_AUTHORIZED', 'ALREADY_REJECTED', 'STALE_PROPOSAL'].includes(data?.code))
+      if (['WRONG_THREAD', 'INELIGIBLE', 'UNVERIFIED_DECISION', 'ALREADY_AUTHORIZED', 'ALREADY_REJECTED', 'STALE_PROPOSAL',
+        'POLICY_NOT_DELEGATED', 'BUDGET_EXCEEDED', 'POLICY_CHANGED', 'EXPIRED', 'INVALID_BINDING', 'DUPLICATE_APPROVER',
+        'PROTECTION_HELD'].includes(data?.code))
         throw Error(data.code);
       throw Error('GATEWAY_UNAVAILABLE');
     }

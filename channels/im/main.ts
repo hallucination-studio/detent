@@ -6,7 +6,7 @@ import {
   DeliveryOutbox, MysqlSealStore, MysqlWebhookInbox, ReconcileQueue, ScheduleFireStore, SessionWriterLeaseStore,
 } from '../../executor/relay/control-plane.ts';
 import { assertSupportedDriver } from '../../runtime/src/index.ts';
-import { classification, visible, type ActionProposal, type ExecutionReceipt, type ReviewSummary, type Partition } from '../../executor/contracts.ts';
+import { classification, visible, type ActionProposal, type ExecutionReceipt, type GatewayDispatchResult, type Partition } from '../../executor/contracts.ts';
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { listen, equal } from '../../executor/server.ts';
 import { canonical, digest, Seals } from '../../executor/seal.ts';
@@ -66,12 +66,11 @@ export async function startIm() {
   const fireStore = control && new ScheduleFireStore(control);
   const { artifactStore, historySync } = channelArtifacts(fireStore, permissionDomain, adapter.channel);
   const backend = control && new MysqlSealStore(control);
-  const seals = backend && approvalSecret && new Seals(undefined, approvalSecret, { backend, artifactStore, artifactDomain: permissionDomain });
+  const seals = backend && approvalSecret ? new Seals(undefined, approvalSecret, { backend, artifactStore, artifactDomain: permissionDomain }) : undefined;
   const hub = await openChannelHub(gateway);
   const poll = (watch: Parameters<typeof checkLiveWatch>[0]) => checkLiveWatch(watch, { gateway });
   const reconcileQueue = control && new ReconcileQueue(control);
   const brain = new Colleague(config, gateway, relay, poll, {
-    review: { enabled: true, timeoutMs: 180_000, maxModelRequests: 64 },
     onDispatchReceipt: relay && ((p, r, sourceNoteId) => settleProposalAndContinue(p, r,
       { relay, reconcileQueue, sharedThreadSessions, sourceNoteId })),
     historySync, sharedThreadSessions, currentHub: hub.currentHub, resolveProjectConfig: hub.resolveProjectConfig,
@@ -147,62 +146,76 @@ export async function startIm() {
     const verify = () => verifyRoom(room);
     const check = async () => { if (!await verify()) throw Error('ACCESS_DENIED'); };
     await check();
-    const proposals = new Map<string, { receipt?: ExecutionReceipt; review?: ReviewSummary }>();
-    const answer = await brain.ask(room, text, verify, (id, { receipt, review }) => proposals.set(id, { receipt, review }));
-    if (proposals.size && !record) record = await relay?.findCaseByIdentity(caseIdentity(room, { sharedThread: sharedThreadSessions }));
-    let hidden = false;
-    if (gateway) for (const [id, { receipt: dispatched, review }] of proposals) {
-      const proposal = await gateway.proposal(id);
-      if (partition(proposal.owner) !== partition(room)) throw Error('OWNER_CHANGED');
-      const prior = dispatched ?? await gateway.receipt(id);
-      if (prior && prior.status !== 'waiting') {
-        await engine.settleProposalAndContinue(proposal, prior);
-        await showReceipt(proposal, prior);
-        continue;
-      }
-      const delegated = await tryDelegatedAutoApprove({ gateway, proposal, review, caseRecord: record,
-        beforeCommit: check, settle: engine.settleProposalAndContinue });
-      if (delegated) {
-        await showReceipt(proposal, delegated);
-        continue;
-      }
-      if (!visible(proposal.level, room.audience)) { hidden = true; continue; }
-      const target = approvalDestination(room);
-      if (!target) {
-        console.warn('IM_APPROVAL_TARGET_MISSING', id);
-        continue;
-      }
-      await check();
-      if (!await gateway.bound(id)) await gateway.bind(id, room, target.threadId, 0);
-      const thread = await gateway.thread(id);
-      if (!thread || !permittedThreads(room).includes(thread.id) || thread.root !== 0 || thread.approvalLocation)
-        throw Error('WRONG_THREAD');
-      if (review && seals && !await seals.hasAsync(id + '.review')) await seals.putAsync(id + '.review', review);
-      await send(room, digest(['card', id]), assemble(renderApprovalCard(proposal, true, cardKey, undefined, review), secrets), thread.id);
-      if (record) await relay?.markCaseWaitingApproval(record.caseId);
-    }
-    const unattended = room.channel !== adapter.channel;
-    let targetThread: string | undefined;
-    if (unattended) {
-      if (!record || !options?.postUnattendedReply || !answer.trim() || proposals.size !== 0) return;
-      const id = options.settledProposalId;
-      if (id) {
-        if (!gateway) return;
+    let mutated = false;
+    const onMutation = () => { mutated = true; };
+    const proposals = new Map<string, Extract<GatewayDispatchResult, { outcome: 'gated' }>>();
+    const settle = engine.settleProposalAndContinue;
+    try {
+      const answer = await brain.ask(room, text, verify, (id, result) => proposals.set(id, result), undefined, { onMutation });
+      if (proposals.size && !record) record = await relay?.findCaseByIdentity(caseIdentity(room, { sharedThread: sharedThreadSessions }));
+      let hidden = false;
+      if (gateway) for (const [id, { receipt: dispatched }] of proposals) {
         const proposal = await gateway.proposal(id);
+        if (proposal.id !== id || partition(proposal.owner) !== partition(room)) throw Error('OWNER_CHANGED');
+        const prior = dispatched ?? await gateway.receipt(id);
+        if (prior && prior.status !== 'waiting') {
+          await settle(proposal, prior);
+          await showReceipt(proposal, prior);
+          continue;
+        }
+        const delegated = await tryDelegatedAutoApprove({ gateway, proposal, caseRecord: record,
+          beforeCommit: check, settle, beforeSend: onMutation });
+        if (delegated) {
+          await showReceipt(proposal, delegated);
+          continue;
+        }
+        if (!visible(proposal.level, room.audience)) { hidden = true; continue; }
+        const target = approvalDestination(room);
+        if (!target) {
+          console.warn('IM_APPROVAL_TARGET_MISSING', id);
+          continue;
+        }
+        await check();
+        if (!await gateway.bound(id)) await gateway.bind(id, room, target.threadId, 0);
         const thread = await gateway.thread(id);
-        if (proposal.id !== id || partition(proposal.owner) !== partition(room) || !visible(proposal.level, room.audience) ||
-            !thread || !permittedThreads(room).includes(thread.id) || thread.root !== 0 || thread.approvalLocation) return;
-        targetThread = thread.id;
-      } else {
-        targetThread = notifyDestination(room)?.threadId;
-        if (!targetThread) return;
+        if (!thread || !permittedThreads(room).includes(thread.id) || thread.root !== 0 || thread.approvalLocation)
+          throw Error('WRONG_THREAD');
+        await send(room, digest(['card', id]), assemble(renderApprovalCard(proposal, true, cardKey), secrets), thread.id);
+        if (record) await relay?.markCaseWaitingApproval(record.caseId);
       }
-    } else {
-      targetThread = room.threadScope;
+      const unattended = room.channel !== adapter.channel;
+      let targetThread: string | undefined;
+      if (unattended) {
+        if (!record || !options?.postUnattendedReply || !answer.trim() || proposals.size !== 0) return;
+        const id = options.settledProposalId;
+        if (id) {
+          if (!gateway) return;
+          const proposal = await gateway.proposal(id);
+          const thread = await gateway.thread(id);
+          if (proposal.id !== id || partition(proposal.owner) !== partition(room) || !visible(proposal.level, room.audience) ||
+              !thread || !permittedThreads(room).includes(thread.id) || thread.root !== 0 || thread.approvalLocation) return;
+          targetThread = thread.id;
+        } else {
+          targetThread = notifyDestination(room)?.threadId;
+          if (!targetThread) return;
+        }
+      } else {
+        targetThread = room.threadScope;
+      }
+      await send(room, digest(['reply', room, key]),
+        hidden ? '另有仅限授权成员可见的进展未在此展开。' : assemble(answer, secrets),
+        targetThread, unattended && !options?.settledProposalId);
+    } catch (error) {
+      if (!mutated) throw error;
+      console.warn('IM_POST_MUTATION_ERROR', error instanceof Error ? error.message : 'UNKNOWN');
+      if (gateway) for (const [id, { proposal, receipt: dispatched }] of proposals) {
+        const prior = dispatched ?? await Promise.resolve().then(() => gateway.receipt(id)).catch(() => undefined);
+        if (prior && prior.status !== 'waiting') {
+          await settle(proposal, prior).catch(err =>
+            console.warn('IM_SETTLE_RECOVERY_FAILED', id, err instanceof Error ? err.message : 'UNKNOWN'));
+        }
+      }
     }
-    await send(room, digest(['reply', room, key]),
-      hidden ? '另有仅限授权成员可见的进展未在此展开。' : assemble(answer, secrets),
-      targetThread, unattended && !options?.settledProposalId);
   }
 
   async function handleImMessage(raw: unknown) {
@@ -271,9 +284,8 @@ export async function startIm() {
       lease?.assertHeld();
       const vote = await gateway.authorizeVote(id, JSON.stringify(envelope));
       if (!vote.ready) {
-        const review = await seals.hasAsync(id + '.review') ? await seals.getAsync<ReviewSummary>(id + '.review') : undefined;
         await send(room, digest(['vote', id, vote.approvedCount]),
-          assemble(renderApprovalCard(proposal, true, cardKey, vote, review), secrets), thread.id);
+          assemble(renderApprovalCard(proposal, true, cardKey, vote), secrets), thread.id);
         return;
       }
       lease?.assertHeld();

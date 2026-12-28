@@ -8,6 +8,7 @@ import type { Session } from '@deepseek-ai/dsh-session';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { z } from 'zod';
 import { evidenceCommands } from './completion.ts';
+import { DETENT_GATEWAY_TOOL_NAMES } from './gateway.ts';
 
 const AUDIENCE_RANK = { public: 0, internal: 1, confidential: 2, restricted: 3 } as const;
 const audienceLevel = z.enum(['public', 'internal', 'confidential', 'restricted']);
@@ -243,6 +244,12 @@ export class Experiences {
 
 export { Experiences as ExperienceStore };
 
+function gatewayObservation(value: unknown): boolean {
+  if (Array.isArray(value)) return value.every(gatewayObservation);
+  return value !== null && typeof value === 'object' && !('error' in value) &&
+    (!('outcome' in value) || value.outcome === 'executed');
+}
+
 export const inject = ['systemPrompt', 'tools', 'agents'];
 export function apply(ctx: Context) {
   const notes = new Experiences(join(process.env.DETENT_HISTORY_DIR || process.env.DSH_HOME!, 'learning'));
@@ -279,8 +286,11 @@ export function apply(ctx: Context) {
   ctx.on('tools/result', (exec, result) => {
     if (!exec.agent || result.isError) return;
     const source = exec.name;
-    if (source !== 'bash' || (result.value as { exitCode?: number })?.exitCode !== 0 ||
-        !evidenceCommands((exec.arguments as { command?: unknown })?.command).length) return;
+    if (source === 'bash') {
+      if ((result.value as { exitCode?: number })?.exitCode !== 0 ||
+          !evidenceCommands((exec.arguments as { command?: unknown })?.command).length) return;
+    } else if (source === 'detent_watch' || !DETENT_GATEWAY_TOOL_NAMES.some(tool => tool === source) ||
+        !gatewayObservation(result.value)) return;
     observed.set(exec.agent, { session: exec.agent.session.id, source, callId: exec.callId, at: new Date().toISOString() });
   });
   function save(agent: Agent | undefined, action: (evidence: Basis) => Note) {

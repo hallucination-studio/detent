@@ -1,5 +1,10 @@
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { ToolDefinition, ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { apply, Review } from '../engineering/completion.ts';
+import { apply as learning } from '../engineering/learning.ts';
 import { projectPublicActivity } from '../../runtime/src/runtime/bridge.ts';
 
 const at = (n: number) => new Date(n * 1000).toISOString();
@@ -119,8 +124,66 @@ it('handles a confirmed continuation at pre-step and isolates agents and turns',
 });
 
 it('projects only native tool phases', () => {
-  for (const [name, phase] of Object.entries({ read: 'inspecting', edit: 'editing', bash: 'verifying' }))
+  for (const [name, phase] of Object.entries({ read: 'inspecting', edit: 'editing', bash: 'verifying',
+    detent_services: 'inspecting', detent_sql: 'inspecting', detent_http: 'verifying', detent_git: 'verifying',
+    detent_ssh: 'verifying', detent_cli: 'verifying', detent_proposal: 'reconciling', detent_watch: 'awaiting-event' }))
     expect(projectPublicActivity([{ type: 'tool/call', name }], 0, 10)).toMatchObject({ phase, total: 1, elapsedMs: 10 });
+});
+
+it('reviews native proposals and readbacks directly, independently of rendered tool text', () => {
+  const review = new Review();
+  const raw = JSON.stringify(read(99));
+  review.record('detent_git', {}, { outcome: 'gated', proposalId: 'D-1234ABCD' }, raw);
+  expect(review.sawDetentCommand).toBe(true);
+  review.record('detent_git', {}, { outcome: 'gated', proposalId: 'D-00000001' }, raw);
+  review.record('detent_proposal', {}, { canceled: true, proposalId: 'D-00000001' }, raw);
+  review.record('detent_proposal', {}, [{ proposalId: 'D-00000002', receipt: receipt(3) }], raw);
+  review.record('detent_http', {}, read(2), raw);
+  review.record('detent_http', {}, read(4), raw, true);
+  review.record('detent_services', {}, { readMark: { lastReadAt: at(4), pendingProposalIds: [] } }, raw, true);
+  const gap = review.next();
+  expect(gap).toContain('D-00000002');
+  expect(gap).toContain('D-1234ABCD 仍在等待人类审批');
+  expect(gap).not.toContain('D-00000001');
+  review.record('detent_git', {}, { ...read(5), read: false }, '');
+  expect(review.needsRemoteReadCheck()).toBe(true);
+  review.record('detent_http', {}, read(6), '');
+  expect(review.needsRemoteReadCheck()).toBe(false);
+  review.record('detent_proposal', {}, { ...receipt(7), proposalId: 'D-1234ABCD' }, '', true);
+  expect(review.needsRemoteReadCheck()).toBe(true);
+  review.record('detent_services', {}, { services: [], readMark: { lastReadAt: at(8), pendingProposalIds: [] } }, '');
+  expect(review.next()).toBeUndefined();
+});
+
+it.for(['detent_http', 'detent_sql'])('records %s evidence only from successful native observations in this turn', async (source, t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'native-evidence-'));
+  t.onTestFinished(() => rmSync(dir, { recursive: true, force: true }));
+  vi.stubEnv('DETENT_HISTORY_DIR', dir);
+  vi.stubEnv('DETENT_SHARED_EXPERIENCE_DIR', undefined);
+  const on = vi.fn();
+  const tools = new Map<string, ToolDefinition>();
+  learning({ on, tools: { register: (tool: ToolDefinition) => tools.set(tool.name, tool) },
+    systemPrompt: { context: vi.fn() } } as unknown as Parameters<typeof learning>[0]);
+  const hooks = Object.fromEntries(on.mock.calls);
+  const agent = { session: { id: 'session' } };
+  const observe = (name: string, value: unknown, isError = false) =>
+    hooks['tools/result']({ agent, name, callId: 'observed' }, { value, isError });
+  const save = (id: string) => tools.get('experience_record')!.execute({ id, title: 'sample', pattern: 'sample',
+    scope: 'sample', discriminatingChecks: ['check'], counterexamples: ['counter'] }, { agent } as unknown as ToolRunContext);
+  await hooks['agent/pre-step']({ agent, turn: 1, messages: [] }, vi.fn());
+  observe(source, read(1), true);
+  observe(source, { outcome: 'denied' });
+  observe(source, { outcome: 'gated' });
+  observe(source, { error: 'REQUEST_REJECTED' });
+  observe('detent_proposal', [{ error: 'UNAUTHORIZED' }]);
+  observe('detent_watch', []);
+  expect(await save('missing')).toContain('还没有实测来源');
+  observe(source, read(2));
+  expect(await save('sample')).toContain('"revision":1');
+  const note = JSON.parse(readFileSync(join(dir, 'learning/sample.1.json'), 'utf8'));
+  expect(note.basis).toEqual({ source, session: 'session', callId: 'observed', at: note.verifiedAt });
+  await hooks['agent/pre-step']({ agent, turn: 2, messages: [] }, vi.fn());
+  expect(await save('stale')).toContain('还没有实测来源');
 });
 
 it('accepts only structured confirmations, ignoring mock shell output and user-supplied read marks', () => {

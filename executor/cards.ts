@@ -1,5 +1,5 @@
 import { outbound, redactOutbound, type OutboundPart } from '../gitlab/src/index.ts';
-import type { ActionProposal, ExecutionReceipt, GatewayActionRequest, ReviewSummary } from './contracts.ts';
+import type { ActionProposal, ExecutionReceipt, GatewayActionRequest } from './contracts.ts';
 import { canonical } from './seal.ts';
 
 function field(value: string, signingKey: string) {
@@ -78,8 +78,7 @@ function target(r: GatewayActionRequest) {
 }
 
 export function renderApprovalCard(p: ActionProposal, registered: boolean, signingKey: string,
-  progress?: { approvedCount: number; requiredCount: number },
-  review?: Pick<ReviewSummary, 'verdict' | 'summary' | 'findings' | 'escalated'>): OutboundPart[] {
+  progress?: { approvedCount: number; requiredCount: number }): OutboundPart[] {
   const safe = (s: string) => field(s, signingKey);
   const remaining = Math.max(0, (progress?.requiredCount ?? p.minApprovers) - (progress?.approvedCount ?? 0));
   const when = p.expiresAt.slice(0, 19).replace('T', ' ') + ' UTC';
@@ -91,13 +90,6 @@ export function renderApprovalCard(p: ActionProposal, registered: boolean, signi
     '**哪些边界已锁定**\n\n范围为 ' + safe(p.resourceScope) + '，仅授权请求 ' + safe(p.requestDigest.slice(0, 16)) + ' 一次。' +
       (p.baselineDigest ? '预检摘要为 ' + safe(p.baselineDigest.slice(0, 16)) + '，现场变化就停。' : ''),
     '**还有哪些没验证**\n\n' + safe(p.unknowns) + (p.rollbackHint ? ' 申请方建议的退路为 ' + safe(p.rollbackHint) + '。' : ' 尚未提供退路。'),
-    ...(review ? [
-      '**独立审查摘要**',
-      { pass: '独立审查通过', revise: '独立审查存在阻塞意见（已禁止自动放行，请人工裁决）',
-        inconclusive: '独立审查未完成（已禁止自动放行，请人工裁决）' }[review.verdict] + '。' + safe(review.summary),
-      ...review.findings.slice(0, 8).map(f => '- ' + (f.severity === 'blocking' ? '阻塞' : '提醒') +
-        (f.proposalId ? ' ' + safe(f.proposalId) : '') + ' · ' + safe(f.evidence) + '。建议 ' + safe(f.recommendation)),
-    ] : []),
     instructions,
   ];
   const extra = p.frozenRequest.carrier === 'http' ? httpDetails(p.frozenRequest, signingKey)

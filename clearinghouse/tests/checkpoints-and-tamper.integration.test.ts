@@ -3,7 +3,7 @@ import { expect, it } from 'vitest';
 import { resourceScope, setup } from './fixture.js';
 
 it.concurrent.for(['receipts', 'item_exceptions', 'checkpoints'])('detects tampering in %s', async (table, ctx) => {
-  const { db, ledger, other, send, settle } = await setup(ctx, true);
+  const { db, ledger, other, send, settle } = await setup(ctx);
   await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
   await ledger.exportSignedCheckpoint();
   await ledger.exportSignedCheckpoint();
@@ -15,7 +15,7 @@ it.concurrent.for(['receipts', 'item_exceptions', 'checkpoints'])('detects tampe
 });
 
 it.concurrent.for(['receipts', 'item_exceptions', 'checkpoints'])('detects deletion from %s on aggregate reuse', async (table, ctx) => {
-  const { db, ledger, send, settle } = await setup(ctx, true);
+  const { db, ledger, send, settle } = await setup(ctx);
   await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
   await ledger.exportSignedCheckpoint();
   await db.client.execute(`DELETE FROM ${table}`);
@@ -23,14 +23,14 @@ it.concurrent.for(['receipts', 'item_exceptions', 'checkpoints'])('detects delet
 });
 
 it.concurrent('rejects a validly signed receipt replayed at a different position', async ctx => {
-  const { db, ledger, send, settle } = await setup(ctx, true);
+  const { db, ledger, send, settle } = await setup(ctx);
   const receipt = await settle((await send()).attemptId);
   await db.client.execute('INSERT INTO receipts(seq,attempt_id,key_id,body) SELECT 2,attempt_id,key_id,body FROM receipts');
   await expect(ledger.latestReceipt(receipt.attemptId)).rejects.toThrow('AUDIT_TAMPERED');
   await expect(ledger.listReceipts()).rejects.toThrow('AUDIT_TAMPERED');
 });
 
-it('O(1) checkpoints stay <= 1024 bytes and repeated buildAggregateReceipt writes zero extra checkpoints when unchanged', async ctx => {
+it.concurrent('O(1) checkpoints stay <= 1024 bytes and repeated buildAggregateReceipt writes zero extra checkpoints when unchanged', async ctx => {
   const { db, ledger, other, send, settle } = await setup(ctx);
   const initial = await ledger.buildAggregateReceipt(resourceScope);
   for (let i = 0; i < 12; i++) await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
@@ -52,7 +52,7 @@ it('O(1) checkpoints stay <= 1024 bytes and repeated buildAggregateReceipt write
     exceptionChainDigest: await chain('item_exceptions') });
 });
 
-it.for(['receipts', 'item_exceptions', 'checkpoints'])('verifies only the signed tail and detects damage in %s', async (table, ctx) => {
+it.concurrent.for(['receipts', 'item_exceptions', 'checkpoints'])('verifies only the signed tail and detects damage in %s', async (table, ctx) => {
   const { ledger, db, send, settle } = await setup(ctx);
   await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
   expect(await ledger.readFactsSinceCheckpoint()).toMatchObject({ checkpointSequence: 0, receipts: [{ seq: 1 }],
@@ -71,7 +71,7 @@ it.for(['receipts', 'item_exceptions', 'checkpoints'])('verifies only the signed
   await expect(ledger.readFactsSinceCheckpoint()).rejects.toThrow('AUDIT_TAMPERED');
 });
 
-it('checks prefix counts even when the largest sequence is intact', async ctx => {
+it.concurrent('checks prefix counts even when the largest sequence is intact', async ctx => {
   const { ledger, db, send, settle } = await setup(ctx);
   await settle((await send()).attemptId, 'PROVEN_NO_EFFECT', 0);
   await ledger.exportSignedCheckpoint();

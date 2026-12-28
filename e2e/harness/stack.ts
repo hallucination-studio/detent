@@ -1,12 +1,21 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { once } from 'node:events';
 import { createConnection } from 'mysql2/promise';
 
-export const cache = resolve('.cache/e2e-state');
+function resolveStateCacheDir(env = process.env): string {
+  const raw = env.DETENT_E2E_STATE_DIR?.trim();
+  if (!raw) return resolve('.cache/e2e-state');
+  const resolved = resolve(raw);
+  if (basename(resolved) !== 'e2e-state' || basename(dirname(resolved)) !== '.cache')
+    throw Error('DETENT_E2E_STATE_DIR must point to a .cache/e2e-state directory');
+  return resolved;
+}
+
+export const cache = resolveStateCacheDir();
 const stateFile = cache + '/stack.json';
 export const secret = () => randomBytes(32).toString('hex');
 const defaults = { SSH: 22, KILL_SWITCH: 13101, EXECUTOR: 13102, LOCAL_WEBHOOK: 28080, REMOTE_WEBHOOK: 28080, SSH_REVERSE: 28081,
@@ -24,7 +33,8 @@ export function configuration(env = process.env, run = false) {
   if (missing.length) throw Error('Copy e2e/.env.e2e.example to e2e/.env.e2e and set ' + missing.join(', '));
   const host = env.E2E_REMOTE_HOST || '127.0.0.1';
   const target = env.E2E_SSH_TARGET || '';
-  const dir = remote ? env.E2E_REMOTE_DIR || '/tmp/detent-e2e' : resolve('e2e/remote');
+  const repoRoot = dirname(dirname(resolveStateCacheDir(env)));
+  const dir = remote ? env.E2E_REMOTE_DIR || '/tmp/detent-e2e' : join(repoRoot, 'e2e/remote');
   if (!/^[\w][\w.-]*$/.test(host) || remote && (!/^[\w][\w.@-]*$/.test(target) ||
     !/^\/[\w./-]+$/.test(dir) || dir.split('/').includes('..') || !dir.split('/').filter(Boolean).length)) throw Error('Invalid E2E SSH host or directory');
   const ports = { ...defaults };

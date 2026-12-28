@@ -162,6 +162,7 @@ const LAB_ALLOWED_APPROVAL_TOOLS = new Set<string>([
   'create_goal', 'get_goal', 'update_goal', 'disarm_goal',
   'schedule_create', 'schedule_list', 'schedule_delete',
   'experience_record', 'experience_revise',
+  'detent_services', 'detent_http', 'detent_git', 'detent_ssh', 'detent_sql', 'detent_cli', 'detent_proposal', 'detent_watch',
 ]);
 
 function isAllowedLabApprovalTool(toolName: string): boolean {

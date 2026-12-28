@@ -1,8 +1,11 @@
 import { readFileSync } from 'node:fs';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
 import { expect, it, vi } from 'vitest';
 import type { GatewayService } from '../../executor/contracts.ts';
 import type { CaseRecord, RelayStore, WakeupFilter } from '../../executor/relay/store.ts';
 import type { ReconcileQueue } from '../../executor/relay/control-plane.ts';
+import { createGatewayRpcHandler } from '../../executor/service.ts';
 import { commitOnce, createChannelEngine, isCaseUnattendedBudgetAllowed, settleProposalAndContinue, tryDelegatedAutoApprove, wakeupPrompt } from '../engine.ts';
 import { createRemoteGatewayClient } from '../executor.ts';
 import { owner, proposal, receipt } from './fixtures.ts';
@@ -48,11 +51,10 @@ it('requires explicit policy eligibility, rule, budget and no prior vote, then c
   const gateway = { voted, bound, authorizeByPolicy, commit } as unknown as GatewayService;
   const attempt = (candidate = p, caseRecord?: CaseRecord) =>
     tryDelegatedAutoApprove({ gateway, proposal: candidate, caseRecord, settle });
-  await tryDelegatedAutoApprove({ gateway, proposal: p, settle, review: { allowAutoApprove: false } });
-  expect(voted).not.toHaveBeenCalled();
   await attempt({ ...p, autoApproveEligible: false });
   await attempt({ ...p, autoApproveRuleId: undefined });
   await attempt(p, { budget: { repairCommits: 3, maxRepairCommits: 3 } } as CaseRecord);
+  expect(voted).not.toHaveBeenCalled();
   bound.mockReturnValueOnce(true);
   await attempt();
   voted.mockReturnValueOnce(true);
@@ -62,6 +64,31 @@ it('requires explicit policy eligibility, rule, budget and no prior vote, then c
   expect(authorizeByPolicy).toHaveBeenCalledExactlyOnceWith(p.id, 'rule');
   expect(commit).toHaveBeenCalledExactlyOnceWith(p.id, 'grant');
   expect(settle).toHaveBeenCalledExactlyOnceWith(p, r);
+});
+
+it.each(['POLICY_NOT_DELEGATED', 'BUDGET_EXCEEDED'])('falls back to human approval when gateway RPC returns %s', async code => {
+  const proposalToCheck = proposal({ autoApproveEligible: true, autoApproveRuleId: 'rule' });
+  const commit = vi.fn(), settle = vi.fn();
+  const authorizeByPolicy = vi.fn(() => { throw Error(code); });
+  const token = crypto.randomUUID();
+  const service = { voted: () => false, bound: () => false, authorizeByPolicy, commit };
+  const handle = createGatewayRpcHandler(service as unknown as GatewayService, token);
+  const gateway = createRemoteGatewayClient('https://gateway.example', token, async (url, init) => {
+    const req = Object.assign(Readable.from([Buffer.from(String(init?.body))]), {
+      url: new URL(String(url)).pathname, method: init?.method, headers: init?.headers,
+    });
+    let response: Response | undefined;
+    const res = { writeHead(status: number) {
+      return { end(body: string) { response = new Response(body, { status }); } };
+    } };
+    await handle(req as IncomingMessage, res as ServerResponse);
+    if (!response) throw Error('MISSING_RESPONSE');
+    return response;
+  });
+  expect(await tryDelegatedAutoApprove({ gateway, proposal: proposalToCheck, settle })).toBeUndefined();
+  expect(authorizeByPolicy).toHaveBeenCalledExactlyOnceWith(proposalToCheck.id, 'rule');
+  expect(commit).not.toHaveBeenCalled();
+  expect(settle).not.toHaveBeenCalled();
 });
 
 it('validates the entire batch before recording rejections and wakes once at the highest level', async () => {
@@ -142,6 +169,12 @@ it('uses authenticated gateway RPC without forwarding remote diagnostics', async
   }]);
   await expect(gateway.commit('D-1234ABCD', 'grant')).rejects.toThrow('GATEWAY_UNAVAILABLE');
   expect(send).toHaveBeenCalledTimes(2);
+});
+
+it('passes the protection hold code through the gateway client', async () => {
+  const send = vi.fn<typeof fetch>().mockResolvedValue(Response.json({ ok: false, code: 'PROTECTION_HELD' }, { status: 400 }));
+  const gateway = createRemoteGatewayClient('https://gateway.example', crypto.randomUUID(), send);
+  await expect(gateway.authorizeVote('D-1234ABCD', 'vote')).rejects.toThrow('PROTECTION_HELD');
 });
 
 it('keeps shared approval and engine code vendor independent', () => {

@@ -18,6 +18,7 @@ export type SqlRunner = (request: SqlQueryRequest & {
   host: string; port: number; database: string; user: string; password: string; ca?: string; requireTls?: boolean;
   readOnly: true; timeoutMs: number; maxRows: number; maxBytes: number;
   allowedSchemas?: readonly string[];
+  allowedInsecureHosts?: readonly string[];
 }) => Promise<{ rows: readonly unknown[]; truncated?: boolean }>;
 
 const { Parser } = pkg;
@@ -148,9 +149,48 @@ export function validateQuery(sql: string, database: string, schemas?: readonly 
   }
 }
 
-const mysqlRead: SqlRunner = async ({ host, port, database, user, password, ca, requireTls, timeoutMs, maxRows, sql, params, allowedSchemas }) => {
+export function resolveSqlSsl(opts: {
+  host: string; port: number; ca?: string; requireTls?: boolean; allowedInsecureHosts?: readonly string[];
+}): { minVersion: 'TLSv1.2'; ca?: string; rejectUnauthorized: boolean; verifyIdentity: boolean } | undefined {
+  if (opts.ca) return { minVersion: 'TLSv1.2', ca: opts.ca, rejectUnauthorized: true, verifyIdentity: true };
+  if (opts.requireTls === false) return undefined;
+  const insecure = Boolean(opts.allowedInsecureHosts?.some(h => h === opts.host || h === opts.host + ':' + opts.port));
+  return { minVersion: 'TLSv1.2', rejectUnauthorized: !insecure, verifyIdentity: !insecure };
+}
+
+const sqlValidationErrors = new Set(['SCHEMA_DENIED', 'MULTIPLE_STATEMENTS', 'SQL_READ_ONLY', 'INVALID_SQL',
+  'INVALID_SQL_PARAMS', 'SQL_RUNNER_REQUIRED', 'MISSING_READ_IDENTITY', 'INVALID_LIMIT']);
+
+export function classifySqlError(error: unknown): string {
+  if (error instanceof Error && sqlValidationErrors.has(error.message)) return error.message;
+  const driver = error as { code?: unknown; errno?: unknown } | null;
+  const code = typeof driver?.code === 'string' ? driver.code : '';
+  const errno = typeof driver?.errno === 'number' ? driver.errno : undefined;
+  if (['HANDSHAKE_SSL_ERROR', 'HANDSHAKE_NO_SSL_SUPPORT', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
+    'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED', 'ERR_TLS_CERT_ALTNAME_INVALID', 'ERR_SSL_WRONG_VERSION_NUMBER']
+    .includes(code)) return 'SQL_TLS_ERROR';
+  if (['ER_ACCESS_DENIED_ERROR', 'ER_DBACCESS_DENIED_ERROR', 'ER_NOT_SUPPORTED_AUTH_MODE',
+    'PUBLIC_KEY_RETRIEVAL_NOT_ALLOWED', 'AUTH_SWITCH_PLUGIN_ERROR'].includes(code) ||
+    errno === 1044 || errno === 1045 || errno === 1251) return 'SQL_AUTH_FAILED';
+  if (['ER_TABLEACCESS_DENIED_ERROR', 'ER_COLUMNACCESS_DENIED_ERROR'].includes(code) ||
+    errno === 1142 || errno === 1143) return 'SCHEMA_DENIED';
+  if (['ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION', 'ER_OPTION_PREVENTS_STATEMENT'].includes(code) ||
+    errno === 1290 || errno === 1792) return 'SQL_READ_ONLY';
+  if (['ER_QUERY_TIMEOUT', 'ER_MAX_EXECUTION_TIME_EXCEEDED', 'PROTOCOL_SEQUENCE_TIMEOUT'].includes(code) ||
+    errno === 3024) return 'SQL_TIMEOUT';
+  if (['ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNRESET', 'EPIPE',
+    'PROTOCOL_CONNECTION_LOST', 'PROTOCOL_ENQUEUE_AFTER_FATAL_ERROR', 'ER_CON_COUNT_ERROR'].includes(code) ||
+    errno === 1040) return 'SQL_CONNECT_FAILED';
+  if (['ER_PARSE_ERROR', 'ER_BAD_FIELD_ERROR', 'ER_NO_SUCH_TABLE', 'ER_BAD_TABLE_ERROR', 'ER_NON_UNIQ_ERROR',
+    'ER_WRONG_FIELD_WITH_GROUP', 'ER_OPERAND_COLUMNS', 'ER_DATA_OUT_OF_RANGE', 'ER_TRUNCATED_WRONG_VALUE'].includes(code) ||
+    (errno !== undefined && [1052, 1054, 1055, 1064, 1146, 1241].includes(errno))) return 'SQL_QUERY_ERROR';
+  return 'SQL_READ_FAILED';
+}
+
+const mysqlRead: SqlRunner = async ({ host, port, database, user, password, ca, requireTls, allowedInsecureHosts,
+  timeoutMs, maxRows, sql, params, allowedSchemas }) => {
   const client = await createConnection({ host, port, database, user, password, multipleStatements: false,
-    connectTimeout: timeoutMs, ssl: ca ? { ca, rejectUnauthorized: true } : requireTls ? { rejectUnauthorized: true } : undefined,
+    connectTimeout: timeoutMs, ssl: resolveSqlSsl({ host, port, ca, requireTls, allowedInsecureHosts }),
     supportBigNumbers: true, bigNumberStrings: true, dateStrings: true });
   const command = (sql: string) => client.query({ sql, timeout: timeoutMs });
   try {
@@ -187,7 +227,8 @@ export async function executeSqlRead(service: Service<'sql'>, req: SqlQueryReque
   const secrets = [...service.allSecrets, ...options.extraSecrets ?? []];
   try {
     const result = await run({ sql: req.sql, params, host, port, database, user: username, password,
-      ca, requireTls: service.requireTls, readOnly: true, timeoutMs, maxRows, maxBytes, allowedSchemas });
+      ca, requireTls: service.requireTls, allowedInsecureHosts: service.allowedInsecureHosts,
+      readOnly: true, timeoutMs, maxRows, maxBytes, allowedSchemas });
     if (!Array.isArray(result.rows)) throw Error('INVALID_RESULT');
     const rows: unknown[] = [];
     let bytes = 2;
@@ -201,8 +242,6 @@ export async function executeSqlRead(service: Service<'sql'>, req: SqlQueryReque
     }
     return { rows, truncated: !!result.truncated || rows.length !== result.rows.length };
   } catch (error) {
-    if (error instanceof Error && ['SCHEMA_DENIED', 'MULTIPLE_STATEMENTS', 'SQL_READ_ONLY', 'INVALID_SQL'].includes(error.message))
-      throw Error(error.message);
-    throw Error('SQL_READ_FAILED');
+    throw Error(classifySqlError(error));
   }
 }

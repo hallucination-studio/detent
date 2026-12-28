@@ -11,12 +11,12 @@ import { gitlabAuthority, parseMinApproverAccessLevel } from '../channels/gitlab
 import { checkImDirectory } from '../channels/im/webhook.ts';
 import { EMPTY_REPO_REVISION, type Authority } from './contracts.ts';
 import { ArtifactStore } from './artifact-store.ts';
-import { syncRepoMirror } from './connectors/git.ts';
+import { syncRepoMirrorAsync } from './connectors/git.ts';
 import { authorityFromVerifier } from './gateway/authority.ts';
 import { matchesRepoIdentity } from './gateway/classifier.ts';
 import { RatchetGateway } from './gateway/engine.ts';
 import { MysqlSealStore } from './relay/control-plane.ts';
-import { HubRevisionManager, loadHubSnapshot } from './hub/index.ts';
+import { HubRevisionManager, loadHubSnapshotAsync } from './hub/index.ts';
 import { loadKeyringFromEnv } from './keyring/index.ts';
 import { caseIdentity } from '../channels/colleague.ts';
 import { isCaseUnattendedBudgetAllowed } from '../channels/engine.ts';
@@ -156,7 +156,7 @@ async function main() {
     if (!hubRepoPath) {
       if (!hubManager.active) {
         hubManager.activate(
-          loadHubSnapshot('', EMPTY_REPO_REVISION, rootOwners),
+          await loadHubSnapshotAsync('', EMPTY_REPO_REVISION, rootOwners),
           { authorId: 'system:bootstrap', approverIds: [] },
           () => true,
           { allowUnverifiedInitial: true },
@@ -164,7 +164,7 @@ async function main() {
       }
       return;
     }
-    const revision = syncRepoMirror(hubRepoPath, {
+    const revision = await syncRepoMirrorAsync(hubRepoPath, {
       remoteUrl: hubRemoteUrl,
       ref: env.DETENT_GIT_REF?.trim() || undefined,
       readToken: env.DETENT_GIT_READ_TOKEN?.trim() || env.GITLAB_READ_TOKEN?.trim() || undefined,
@@ -173,7 +173,7 @@ async function main() {
     });
     if (hubManager.active?.revision === revision) return;
     const extraSecrets = [...keyring.values()].flatMap(s => s.allSecrets);
-    const next = loadHubSnapshot(hubRepoPath, revision, rootOwners, extraSecrets);
+    const next = await loadHubSnapshotAsync(hubRepoPath, revision, rootOwners, extraSecrets);
     if (!hubManager.active && next.isBootstrap) {
       const res = hubManager.activate(next, { authorId: 'system:bootstrap', approverIds: [] }, () => true, { allowUnverifiedInitial: true });
       if (!res.ok) throw Error(res.reason);

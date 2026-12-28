@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
 import { gatewayActionRequestSchema, gatewayCallMetaSchema, hubGovernanceSchema, partitionSchema, visible, watchSpecSchema,
-  reviewVerdictSchema, type ReviewVerdict, type GatewayService, type Partition, type WatchSpec } from '../contracts.ts';
+  type GatewayService, type Partition, type WatchSpec } from '../contracts.ts';
 import { changeLimit, digest } from '../seal.ts';
 import { jsonBody } from '../server.ts';
 
@@ -32,17 +32,20 @@ export interface GatewayWatchHandler {
   cancel(watchId: string): Promise<unknown>;
 }
 
-export interface GatewayReviewControl {
-  submit(verdict: ReviewVerdict): Promise<{ ok: true } | { ok: false; status: number; error: string }>;
-}
-
 export interface GatewayProposalControl {
   cancel(owner: Partition, sessionId: string, proposalId: string): Promise<{ ok: true } | { ok: false; reason: string }>;
+  list?(owner: Partition, sessionId: string): Promise<readonly unknown[]>;
   isCanceled?(proposalId: string): boolean;
 }
 
+function sameOwnerOrSharedRoom(a: Partition, b: Partition, sharedThread: boolean, hasMatchingSession: boolean) {
+  return digest(a) === digest(b) || (sharedThread === true && hasMatchingSession && !['schedule', 'webhook'].includes(a.channel) &&
+    a.channel === b.channel && a.permissionDomain === b.permissionDomain && String(a.projectId) === String(b.projectId) &&
+    a.topic === b.topic && a.threadScope === b.threadScope && a.audience === b.audience && a.internal === b.internal);
+}
+
 export function createGatewaySocketHandler(gateway: GatewayService, signingKey: string, watch?: GatewayWatchHandler,
-  proposalControl?: GatewayProposalControl, reviewControl?: GatewayReviewControl) {
+  proposalControl?: GatewayProposalControl, sharedThread = false) {
   if (signingKey.length < 32) throw Error('INVALID_SIGNING_KEY');
   const key = (token: string) => createHmac('sha256', signingKey).update(token).digest('hex');
   const sessions = new Map<string, { owner: Partition; sessionId: string }>();
@@ -56,20 +59,16 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
     const { owner, sessionId } = session;
     if (req.method === 'GET' && req.url === '/v1/services') return reply(200, await gateway.listServices(owner));
     if (req.method === 'GET' && req.url === '/v1/schema') return reply(200, gatewaySchema());
+    if (req.method === 'GET' && req.url === '/v1/receipts') {
+      const items = proposalControl?.list ? await proposalControl.list(owner, sessionId) : [];
+      if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
+      return reply(200, items);
+    }
     if (req.method === 'GET' && req.url === '/v1/read-mark') {
       const mark = await gateway.sessionReadMark(sessionId);
       if (!mark?.pendingProposalIds?.length || !proposalControl?.isCanceled) return reply(200, mark);
       const pending = mark.pendingProposalIds.filter(id => !proposalControl.isCanceled!(id));
       return reply(200, { ...mark, pendingProposalIds: pending });
-    }
-    if (req.method === 'POST' && req.url === '/v1/review/verdict') {
-      if (!reviewControl) return reply(404, { error: 'NOT_FOUND' });
-      const input = reviewVerdictSchema.safeParse(await jsonBody(req, 65536));
-      if (!input.success) return reply(400, { error: 'INVALID_REQUEST', issues: safeIssues(input.error) });
-      if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
-      const result = await reviewControl.submit(input.data);
-      if (!result.ok) return reply(result.status, { error: result.error });
-      return reply(200, { accepted: true, verdict: input.data.verdict, batchDigest: input.data.batchDigest });
     }
     if (watch && req.url === '/v1/watches' && req.method === 'GET') return reply(200, await watch.list());
     if (watch && req.url === '/v1/watches' && req.method === 'POST') {
@@ -99,7 +98,8 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
     let proposal;
     try { proposal = await gateway.proposal(id); }
     catch { return reply(404, { error: 'NOT_FOUND' }); }
-    if (!proposal || digest(owner) !== digest(proposal.owner) ||
+    if (!proposal || !sameOwnerOrSharedRoom(owner, proposal.owner, !cancel && sharedThread,
+          Boolean(proposal.sessionId && proposal.sessionId === sessionId)) ||
         (proposal.sessionId && proposal.sessionId !== sessionId) || !visible(proposal.level, owner.audience))
       return reply(404, { error: 'NOT_FOUND' });
     const receipt = await gateway.receipt(id);
@@ -133,13 +133,13 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
   };
 }
 
-export async function startGatewaySocketServer({ socketPath, gateway, signingKey, watch, proposalControl, reviewControl }: {
+export async function startGatewaySocketServer({ socketPath, gateway, signingKey, watch, proposalControl, sharedThread }: {
   socketPath: string; gateway: GatewayService; signingKey: string; watch?: GatewayWatchHandler;
-  proposalControl?: GatewayProposalControl; reviewControl?: GatewayReviewControl;
+  proposalControl?: GatewayProposalControl; sharedThread?: boolean;
 }) {
   if (!isAbsolute(socketPath) || socketPath.includes('\0') || Buffer.byteLength(socketPath) > (process.platform === 'darwin' ? 103 : 107))
     throw Error('INVALID_SOCKET_PATH');
-  const handler = createGatewaySocketHandler(gateway, signingKey, watch, proposalControl, reviewControl);
+  const handler = createGatewaySocketHandler(gateway, signingKey, watch, proposalControl, sharedThread);
   const server = createServer({ requestTimeout: 30000, headersTimeout: 10000 }, (req, res) => {
     handler.handle(req, res).catch(() => {
       if (res.headersSent) res.destroy();

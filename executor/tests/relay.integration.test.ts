@@ -26,10 +26,10 @@ it('loads one fresh ten-table schema and checks all SQL statement boundaries', (
   }
 });
 
-it('fences independent session writers and inbox leases, and scopes exact receipt delivery', async () => {
+it.concurrent('fences independent session writers and inbox leases, and scopes exact receipt delivery', async () => {
   const db = await createTestDatabase(migrations);
   try {
-    const relay = new RelayStore(db.client), peer = new RelayStore(db.createClient());
+    const relay = new RelayStore(db.client), peer = new RelayStore(db.peer);
     const c = await relay.ensureCase(identity);
     expect(c.budget.maxRepairCommits).toBe(MAX_SELF_REPAIR_ATTEMPTS);
     const writers = new SessionWriterLeaseStore(db.client);
@@ -86,10 +86,10 @@ it('fences independent session writers and inbox leases, and scopes exact receip
   } finally { await db.close(); }
 });
 
-it('locks the review budget across writers and holds background callbacks until settlement', async () => {
+it.concurrent('locks the review budget across writers and holds background callbacks until settlement', async () => {
   const db = await createTestDatabase(migrations);
   try {
-    const relay = new RelayStore(db.client), peer = new RelayStore(db.createClient());
+    const relay = new RelayStore(db.client), peer = new RelayStore(db.peer);
     const { caseId } = await relay.ensureCase(identity);
     const rounds = await Promise.all([relay.advanceReviewRound(caseId), peer.advanceReviewRound(caseId)]);
     expect(rounds.sort()).toEqual([1, 2]);
@@ -126,7 +126,7 @@ it('locks the review budget across writers and holds background callbacks until 
   } finally { await db.close(); }
 });
 
-it('settles all and any barriers independently, and charges a maximum of three distinct repairs', async () => {
+it.concurrent('settles all and any barriers independently, and charges a maximum of three distinct repairs', async () => {
   const db = await createTestDatabase(migrations);
   try {
     const relay = new RelayStore(db.client);
@@ -158,7 +158,7 @@ it('settles all and any barriers independently, and charges a maximum of three d
   } finally { await db.close(); }
 });
 
-it('claims scoped reconciliation, webhook, outbox and schedule work and renews seal ownership', async () => {
+it.concurrent('claims scoped reconciliation, webhook, outbox and schedule work and renews seal ownership', async ({ expect }) => {
   const db = await createTestDatabase(migrations);
   try {
     const queue = new ReconcileQueue(db.client), outbox = new DeliveryOutbox(db.client);

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { classification, maxClassification, visible, type ReviewSummary, type ActionProposal, type ExecutionReceipt, type GatewayService,
+import { classification, maxClassification, visible, type ActionProposal, type ExecutionReceipt, type GatewayService,
   type HubGovernance, type WakeupPayload } from '../executor/contracts.ts';
 import type {
   ClaimedWebhook, DeliveryOutbox, MysqlWebhookInbox, OutboxRecord, ReconcileQueue,
@@ -207,16 +207,17 @@ export async function settleBatchAndContinue(items: readonly SettlementItem[], o
   });
 }
 
+type SettleReceipt = (proposal: ActionProposal, receipt: ExecutionReceipt) => Promise<void>;
+
 export async function tryDelegatedAutoApprove(params: {
-  review?: Pick<ReviewSummary, 'allowAutoApprove'>;
   gateway: GatewayService;
   proposal: ActionProposal;
   caseRecord?: CaseRecord;
   reservedRepair?: boolean;
   beforeCommit?: () => Promise<void>;
-  settle: (proposal: ActionProposal, receipt: ExecutionReceipt) => Promise<void>;
+  beforeSend?: () => void;
+  settle: SettleReceipt;
 }) {
-  if (params.review && params.review.allowAutoApprove !== true) return;
   const { gateway, proposal, beforeCommit, settle } = params;
   if (!proposal.autoApproveEligible || !proposal.autoApproveRuleId ||
       !isCaseUnattendedBudgetAllowed(params.caseRecord, Date.now(), params.reservedRepair) || await gateway.voted(proposal.id) ||
@@ -225,10 +226,11 @@ export async function tryDelegatedAutoApprove(params: {
   let grantId: string;
   try { grantId = await gateway.authorizeByPolicy(proposal.id, proposal.autoApproveRuleId); }
   catch (error) {
-    if (error instanceof Error && ['FORBIDDEN', 'INELIGIBLE'].includes(error.message)) return;
+    if (error instanceof Error && ['FORBIDDEN', 'INELIGIBLE', 'POLICY_NOT_DELEGATED', 'BUDGET_EXCEEDED'].includes(error.message)) return;
     throw error;
   }
   if (!grantId) throw Error('MISSING_GRANT');
+  params.beforeSend?.();
   const receipt = await commitOnce(gateway, proposal, grantId);
   await settle(proposal, receipt);
   return receipt;

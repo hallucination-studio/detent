@@ -121,7 +121,7 @@ function roomTransport() {
       if (e.code !== 'EPERM' || e.syscall !== 'listen') throw error;
     }
     const { gateway, signingKey, socketPath, watch } = options;
-    const handler = sockets.createGatewaySocketHandler(gateway, signingKey, watch, options.proposalControl);
+    const handler = sockets.createGatewaySocketHandler(gateway, signingKey, watch, options.proposalControl, options.sharedThread);
     const server = createServer((req, res) => {
       handler.handle(req, res).catch(() => res.destroy());
     });
@@ -184,6 +184,8 @@ it('withdraws only pending proposals from the current turn and keeps canceled ID
     const refused = { code: 409, body: { error: 'NOT_PENDING_IN_TURN' } };
     if (input === 'resume') {
       expect(commitments).toEqual([next.id + '(project=app,environment=prod) waiting']);
+      expect(await call('receipts')).toEqual({ code: 200, body: [{ proposalId: next.id, project: 'app',
+        environment: 'prod', resourceScope: next.resourceScope, status: 'waiting' }] });
       expect(await cancel(next.id)).toEqual(refused);
       expect(await status()).toMatchObject({ body: { status: 'canceled' } });
       return;
@@ -192,16 +194,20 @@ it('withdraws only pending proposals from the current turn and keeps canceled ID
     expect(await call('dispatch', 'POST')).toMatchObject({ code: 200 });
     const scope = { proposalId: p.id, project: 'app', environment: 'prod', resourceScope: p.resourceScope };
     expect(await status()).toEqual({ code: 200, body: { ...scope, status: 'waiting' } });
+    expect(await call('receipts')).toEqual({ code: 200, body: [{ ...scope, status: 'waiting' }] });
     const missing = { code: 404, body: { error: 'NOT_FOUND' } };
     expect(await call('receipt/D-FFFFFFFF')).toEqual(missing);
     expect(await cancel('D-FFFFFFFF')).toEqual(missing);
     for (state of ['foreign', 'hidden', 'other']) {
       expect(await status()).toEqual(missing);
+      expect(await call('receipts')).toEqual({ code: 200, body: [] });
       expect(await cancel()).toEqual(missing);
     }
     for (state of ['bound', 'voted', 'partial', 'settled'])
       expect(await cancel()).toEqual({ code: 409, body: { error: 'ALREADY_BOUND_OR_SETTLED' } });
     expect(await status()).toMatchObject({ body: { status: 'confirmed' } });
+    expect(await call('receipts')).toMatchObject({ code: 200, body: [{ ...scope, status: 'confirmed',
+      receipt: { proposalId: p.id, status: 'confirmed' } }] });
     state = 'pending';
     expect(await cancel()).toEqual({ code: 200, body: { proposalId: p.id, status: 'canceled', canceled: true } });
     expect(await status()).toEqual({ code: 200, body: { ...scope, status: 'canceled' } });
@@ -215,6 +221,35 @@ it('withdraws only pending proposals from the current turn and keeps canceled ID
     await brain.ask(owner, 'start', async () => true, onProposal);
     expect(onProposal).toHaveBeenCalledExactlyOnceWith(next.id, expect.objectContaining({ proposal: next }));
     await brain.ask(owner, 'resume', async () => true);
+  } finally { await brain.close(); }
+});
+
+it('carries visible proposals across speakers in one shared session and excludes other threads', async () => {
+  const { proposal, receipt } = await import('./fixtures.ts');
+  const p = proposal({ owner, environment: 'prod' });
+  const r = receipt(p);
+  const gateway = { listServices: () => [], proposal: () => p, receipt: () => r,
+    dispatch: () => ({ tier: 'GATED', outcome: 'gated', proposal: p }) } as unknown as GatewayService;
+  const start = vi.spyOn(sockets, 'startGatewaySocketServer').mockImplementation(async options => ({
+    socketPath: options.socketPath, issueSessionToken: () => 'token', revokeSessionToken: vi.fn(), close: vi.fn(),
+  }));
+  mockRooms(async (input, _signal, commitments) => {
+    const options = start.mock.calls.at(-1)![0];
+    expect(options.sharedThread).toBe(true);
+    if (input === 'submit') {
+      await options.gateway.dispatch(owner, 'ignored', p.frozenRequest);
+      return;
+    }
+    const shared = input === 'peer';
+    expect(commitments).toEqual(shared ? [p.id + '(project=app,environment=prod) confirmed'] : []);
+    expect(await options.proposalControl!.list!(owner, 'ignored')).toEqual(shared ? [{ proposalId: p.id,
+      project: p.project, environment: p.environment, resourceScope: p.resourceScope, status: 'confirmed', receipt: r }] : []);
+  });
+  const brain = new Colleague({ apiKey: 'unused' }, gateway, undefined, undefined, { sharedThreadSessions: true });
+  try {
+    await brain.ask(owner, 'submit', async () => true);
+    await brain.ask({ ...owner, speakerId: 'bob' }, 'peer', async () => true);
+    await brain.ask({ ...owner, threadScope: 'other' }, 'other', async () => true);
   } finally { await brain.close(); }
 });
 
@@ -289,4 +324,34 @@ it('persists a GATED receipt even if the Lab fails to finish its turn', async ()
     await expect(brain.ask(owner, 'test', async () => true, undefined, 17)).rejects.toThrow('INTERRUPTED');
     expect(onDispatchReceipt).toHaveBeenCalledExactlyOnceWith(p, r, 17);
   } finally { await brain.close(); }
+});
+
+it('drains an in-flight write dispatch before propagating an early Lab failure', async () => {
+  const { proposal, receipt } = await import('./fixtures.ts');
+  const p = proposal({ owner }), r = receipt(p);
+  const started = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
+  const gateway = {
+    listServices: async () => [],
+    async dispatch() {
+      started.resolve();
+      await finish.promise;
+      return { outcome: 'gated' as const, tier: 'GATED' as const, proposal: p, receipt: r };
+    },
+  } as unknown as GatewayService;
+  const start = vi.spyOn(sockets, 'startGatewaySocketServer').mockImplementation(async options => ({
+    socketPath: options.socketPath, issueSessionToken: () => 'token', revokeSessionToken: vi.fn(), close: vi.fn(),
+  }));
+  mockRooms(async () => {
+    void Promise.resolve(start.mock.calls.at(-1)![0].gateway.dispatch(owner, 'ignored', p.frozenRequest)).catch(() => undefined);
+    await started.promise;
+    setTimeout(() => finish.resolve(), 15);
+    throw Error('LAB_CRASHED');
+  });
+  const onMutation = vi.fn(), onProposal = vi.fn();
+  const brain = new Colleague({ apiKey: 'unused' }, gateway);
+  try {
+    await expect(brain.ask(owner, 'test', async () => true, onProposal, undefined, { onMutation })).rejects.toThrow('LAB_CRASHED');
+    expect(onMutation).toHaveBeenCalledOnce();
+    expect(onProposal).toHaveBeenCalledExactlyOnceWith(p.id, expect.objectContaining({ proposal: p, receipt: r }));
+  } finally { finish.resolve(); await brain.close(); }
 });

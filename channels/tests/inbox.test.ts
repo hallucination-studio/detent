@@ -2,11 +2,11 @@ import { createHmac } from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { expect, it, vi } from 'vitest';
-import { verifyReply } from '../../gitlab/src/index.ts';
+import { assemble, verifyReply, type OutboundPart } from '../../gitlab/src/index.ts';
 import type { MysqlWebhookInbox } from '../../executor/relay/control-plane.ts';
 import type { Colleague } from '../colleague.ts';
 import { gitlabEventKey } from '../gitlab/events.ts';
-import { createGitLabWebhookServer } from '../gitlab/index.ts';
+import { createGitLabWebhookServer, webhook } from '../gitlab/index.ts';
 
 import { using, scratch, proposal, receipt } from './fixtures.ts';
 import type { CaseRecord, ClaimedWakeup } from '../../executor/relay/store.ts';
@@ -123,6 +123,47 @@ it('recovers a pending inbox item on drainInbox, enforces source scoping, and ma
   await server.close();
 });
 
+it.each([false, true])('settles a held approval once and keeps the card pending (lost notice response = %s)', async lost => {
+  const { settings } = discussion('held');
+  const { inbox, rows } = fakeMysqlInbox();
+  const p = proposal();
+  const root: Note = { id: 1, author: { id: settings.botId }, internal: false, system: false, body: '' };
+  const notes = [root];
+  const thread = { id: 'abc', individual_note: false, notes };
+  const replyDiscussion = vi.fn(async (_pid, _topic, _id, parts: OutboundPart[]) => {
+    notes.push({ ...root, id: 3, body: assemble(parts) });
+    if (lost) throw Error('GITLAB_TRANSIENT');
+  });
+  Object.assign(settings.client, {
+    humanMember: async () => true, getDiscussion: async () => thread, getNote: async () => notes[1], replyDiscussion,
+    createDiscussion: async (_pid: number, _topic: unknown, parts: OutboundPart[]) => { root.body = assemble(parts); return thread; },
+    updateNote: async (_pid: number, _topic: unknown, _id: number, parts: OutboundPart[]) => { root.body = assemble(parts); return root; },
+  });
+  let bound = false;
+  const authorizeVote = vi.fn().mockRejectedValue(Error('PROTECTION_HELD')), commit = vi.fn();
+  const gateway = { proposal: () => p, bound: () => bound, bind: () => { bound = true; },
+    thread: () => ({ id: thread.id, root: root.id, boundAt: 1 }), receipt: vi.fn(), voted: () => false, authorizeVote, commit };
+  const server = using(webhook({ ...settings, brain: { gateway } as unknown as Colleague, inbox, cardKey: crypto.randomUUID() }));
+  await server.previewProposal(p.id, p.owner, async () => true);
+  const original = root.body;
+  const time = new Date().toISOString();
+  notes.push({ ...root, id: 2, author: { id: 12 }, body: '同意 ' + p.id, created_at: time, updated_at: time });
+  const approval = { object_kind: 'note', project: { id: 1 }, issue: { iid: 2 }, user: { id: 12 },
+    object_attributes: { id: 2, discussion_id: thread.id, noteable_type: 'Issue', type: 'DiscussionNote' } };
+  await inbox.submit('held', { kind: 'gitlab', event: approval }, undefined, 'gitlab');
+  await server.drainInbox();
+  expect(await server.drainInbox()).toBe(0);
+  expect(rows.get('held')).toMatchObject({ state: 'CONFLICT', attempts: 1 });
+  expect(authorizeVote).toHaveBeenCalledOnce();
+  expect(notes[2].body).toContain('PROTECTION_HELD');
+  expect(verifyReply(notes[2].body, settings.signingKey)).toMatchObject({ phase: 'sealed', status: 'blocked' });
+  expect(await server(approval)).toBe(409);
+  expect(replyDiscussion).toHaveBeenCalledOnce();
+  expect(commit).not.toHaveBeenCalled();
+  expect(root.body).toBe(original);
+  expect(verifyReply(root.body, settings.signingKey)?.status).toBe('waiting_approval');
+});
+
 it('checks inbound IM signatures in the real handler without an open network listener', async () => {
   const secret = crypto.randomUUID();
   const { startIm } = await import('../im/main.ts');
@@ -160,6 +201,8 @@ it('uses the configured IM target for unattended answers and requires the bound 
   const storage = await import('../../storage/src/index.ts');
   const { Colleague } = await import('../colleague.ts');
   const { DeliveryOutbox } = await import('../../executor/relay/control-plane.ts');
+  const { RelayStore } = await import('../../executor/relay/store.ts');
+  vi.spyOn(RelayStore.prototype, 'findCaseByIdentity').mockResolvedValue(undefined);
   const record = { originChannel: 'schedule', permissionDomain: 'ops', originProjectId: 'app',
     threadScope: 'daily', originTopic: 'schedule/daily/now', audience: 'internal', internal: false,
     speakerId: 'system:scheduler' } as CaseRecord;
@@ -188,7 +231,7 @@ it('uses the configured IM target for unattended answers and requires the bound 
     close: vi.fn(), resolveProjectConfig: () => undefined });
   vi.spyOn(storage, 'createRoleMysqlClient').mockReturnValue({ close: vi.fn() } as unknown as import('../../storage/src/index.ts').MysqlClient);
   const create = vi.spyOn(engine, 'createChannelEngine');
-  vi.spyOn(Colleague.prototype, 'ask').mockResolvedValue('checked');
+  const ask = vi.spyOn(Colleague.prototype, 'ask').mockResolvedValue('checked');
   const enqueue = vi.spyOn(DeliveryOutbox.prototype, 'enqueue').mockImplementation(vi.fn());
   vi.spyOn(DeliveryOutbox.prototype, 'claimNext').mockResolvedValue(undefined);
   const close = await startIm();
@@ -209,5 +252,22 @@ it('uses the configured IM target for unattended answers and requires the bound 
     await run(true);
     expect(enqueue.mock.calls[1][0]).toMatchObject({ destination: 'app:review' });
     expect(thread).toHaveBeenCalledWith(p.id);
+
+    ask.mockRejectedValueOnce(Error('MIRROR_SYNC_FAILED'));
+    await expect(run(false)).rejects.toThrow('MIRROR_SYNC_FAILED');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    ask.mockImplementationOnce(async (_room, _input, _verify, _onProposal, _source, options) => {
+      options?.onMutation?.();
+      throw Error('GATEWAY_UNAVAILABLE');
+    });
+    await expect(run(false)).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledWith('IM_POST_MUTATION_ERROR', 'GATEWAY_UNAVAILABLE');
+    ask.mockImplementationOnce(async (_room, _input, _verify, _onProposal, _source, options) => {
+      options?.onMutation?.();
+      return 'checked';
+    });
+    enqueue.mockRejectedValueOnce(Error('ER_LOCK_DEADLOCK'));
+    await expect(run(false)).resolves.toBeUndefined();
+    expect(warn).toHaveBeenCalledWith('IM_POST_MUTATION_ERROR', 'ER_LOCK_DEADLOCK');
   } finally { await close(); }
 });

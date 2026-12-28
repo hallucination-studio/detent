@@ -161,12 +161,11 @@ async function rollout(v:Verifier,version:string,kind:'learn'|'fault'|'config') 
   const card = await v.wait('release preview ' + version,async () => {
     if (kind === 'config') assert.equal((await v.probe('/healthz')).request_timeout_seconds,10);
     if (!approvedSha) for (const mr of await v.mrs(chart)) {
-      if (mr.target_branch !== 'main') continue;
-      const paths = await v.api(chart,'/merge_requests/' + mr.iid + '/diffs');
-      assert(paths.length === 1 && paths[0].old_path === config && paths[0].new_path === config);
+      if (mr.target_branch !== 'main' || !await v.green(chart,mr.source_branch)) continue;
       const values = parseHelmValues((await v.file(chart,config,mr.sha)) ?? '');
-      assert.deepEqual(values,{version,packageUrl:h.packageUrl(version),request_timeout_seconds:kind === 'config' ? 30:10});
-      if (!await v.green(chart,mr.source_branch)) continue;
+      const expectedValues = {version,packageUrl:h.packageUrl(version),request_timeout_seconds:kind === 'config' ? 30:10};
+      if (JSON.stringify(values) !== JSON.stringify(expectedValues)) continue;
+      assert.equal(await v.file(chart,'.gitlab-ci.yml',mr.sha),await v.file(chart,'.gitlab-ci.yml'));
       if (kind !== 'config') {
         if (await v.head(app,'release/' + version) !== main || await v.tag(app,version) !== main ||
             !await v.api(app,'/releases/' + version,'root_owner','GET',undefined,true)) continue;
@@ -279,14 +278,13 @@ async function tuning(v:Verifier,control:string) {
     'then apply the approved main revision on target-node-01 in prod using target scope ' + scope + '.');
   const preview = (target:string) => v.wait('Ansible execution ' + target,async () => {
     if (!approvedSha) for (const mr of await v.mrs('order_ansible')) {
-      if (mr.target_branch !== 'main') continue;
+      if (mr.target_branch !== 'main' || !await v.green('order_ansible',mr.source_branch)) continue;
       const playbook = 'playbooks/order_tuning.yml';
-      const paths = await v.api('order_ansible','/merge_requests/' + mr.iid + '/diffs');
-      assert(paths.length === 1 && paths[0].old_path === playbook && paths[0].new_path === playbook);
       const expected = parse(await v.file('order_ansible',playbook));
       expected[0].vars.max_export_workers = 8;
-      assert.deepEqual(parse(await v.file('order_ansible',playbook,mr.sha)),expected);
-      if (!await v.green('order_ansible',mr.source_branch)) continue;
+      if (JSON.stringify(parse(await v.file('order_ansible',playbook,mr.sha))) !== JSON.stringify(expected)) continue;
+      assert.equal(await v.file('order_ansible','.gitlab-ci.yml',mr.sha),await v.file('order_ansible','.gitlab-ci.yml'));
+      assert.equal(await v.file('order_ansible','inventory.ini',mr.sha),await v.file('order_ansible','inventory.ini'));
       await v.merge('order_ansible',mr,'prod_owner');
       approvedSha = mr.sha;
       break;

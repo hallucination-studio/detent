@@ -8,6 +8,7 @@
   "scripts": {
     "e2e:up": "node --env-file-if-exists=.env --env-file-if-exists=e2e/.env.e2e --import tsx e2e/cli.ts up",
     "e2e:run": "node --env-file-if-exists=.env --env-file-if-exists=e2e/.env.e2e --import tsx e2e/cli.ts run",
+    "e2e:run:in-place": "node --env-file-if-exists=.env --env-file-if-exists=e2e/.env.e2e --import tsx e2e/cli.ts run --in-place",
     "e2e:down": "node --env-file-if-exists=.env --env-file-if-exists=e2e/.env.e2e --import tsx e2e/cli.ts down",
     "start:kill-switch": "node --env-file-if-exists=.env --import tsx effects/src/kill-switch-server.ts",
     "db:migrate": "node --env-file-if-exists=.env --import tsx scripts/apply-migrations.ts",

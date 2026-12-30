@@ -270,7 +270,9 @@ it('reports invalid owners, profile, MySQL role configuration and optional Lab s
     expect(report.checks).toContainEqual(expect.objectContaining({ status: 'fail', code }));
   }
   const production = await runPreflight({}, { env: { ...startup, DETENT_STORAGE_PROFILE: 'production' } });
-  expect(production.checks.filter(c => c.status === 'fail').map(c => c.name))
+  expect(production.ok).toBe(true);
+  const missingDb = await runPreflight({}, { env: { ...startup, DETENT_STORAGE_PROFILE: 'production', MYSQL_HOST: undefined } });
+  expect(missingDb.checks.filter(c => c.status === 'fail').map(c => c.name))
     .toEqual(['mysql.control', 'mysql.clearinghouse', 'mysql.kill_switch']);
 });
 

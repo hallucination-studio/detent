@@ -28,7 +28,7 @@ Detent 让原版 DSH 在隔离的可写 Lab 里做工程。你可以在 GitLab�
 | `DETENT_MEMORY_DIR` | 使用临时目录之外的专用 0700 目录，Lab 默认放在同级的 `labs` 目录。 |
 | `DETENT_ALLOWED_LAB_IMAGES` | 可选。校验项目镜像元数据，填写逗号分隔的镜像、前缀或摘要。 |
 
-开发环境配置 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`，端口默认 3306。生产分别用 `DETENT_CONTROL_MYSQL_`、`DETENT_CLEARINGHOUSE_MYSQL_`、`DETENT_KILL_SWITCH_MYSQL_` 加上 `HOST`、`USER`、`PASSWORD`、`DATABASE` 和 `SSL_CA`。CA 值为可读文件路径。生产不回退到通用账号。
+数据库只需配置一组 `MYSQL_HOST`、`MYSQL_USER`、`MYSQL_PASSWORD`、`MYSQL_DATABASE`（端口默认 3306，单账号单库即可承载全部 19 张表，启动时自动按 domain 幂等建表，无强制 CA）。如需按角色拆库或启用 TLS，可按需覆盖 `DETENT_CONTROL_MYSQL_`、`DETENT_CLEARINGHOUSE_MYSQL_`、`DETENT_KILL_SWITCH_MYSQL_` 及 `SSL_CA`。极简 K8s 部署（2 个 Deployment、0 个迁移 Job、0 个 CA/TLS、零凭据容器即沙箱）见 [deploy/k8s/README.md](deploy/k8s/README.md)。
 
 ```sh
 npm ci --ignore-scripts --no-audit --no-fund

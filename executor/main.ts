@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { EffectClearinghouse } from '../clearinghouse/src/index.ts';
 import { ShrinkOnlyKillSwitch } from '../effects/src/index.ts';
 import { GitLabClient } from '../gitlab/src/index.ts';
-import { createRoleMysqlClient } from '../storage/src/index.ts';
+import { createRoleMysqlClient, migrateDomain } from '../storage/src/index.ts';
 import { localAuthority } from '../channels/cli/index.ts';
 import { createGitSignatureRevisionVerifier, signedInteractionApprovalVerifier } from '../channels/approvals.ts';
 import { loadRootOwners, setting } from '../channels/config.ts';
@@ -138,12 +138,24 @@ async function main() {
       p.repos.some(repo => matchesRepoIdentity(repo, projectId)));
   const authority = resolveAuthority(env, gitlab, allowedProjectIds);
   const killSwitchAllowed: Record<string, readonly ('throttle_rate' | 'pause_consumer' | 'disable_non_critical_feature' | 'block_new_writes' | 'degrade_readonly')[]> = {};
-  const clearinghouseClient = createRoleMysqlClient('clearinghouse');
-  const killSwitchClient = createRoleMysqlClient('kill_switch');
-  const controlClient = createRoleMysqlClient('control');
+  const sharedPrefix = (role: string) => ['HOST', 'PORT', 'USER', 'PASSWORD', 'DATABASE', 'SSL_CA', 'SSL_REJECT_UNAUTHORIZED']
+    .some(key => env[`DETENT_${role}_MYSQL_${key}`] !== undefined);
+  const separateDb = sharedPrefix('CONTROL') || sharedPrefix('CLEARINGHOUSE') || sharedPrefix('KILL_SWITCH');
+  const controlClient = createRoleMysqlClient('control', env);
+  const clearinghouseClient = separateDb ? createRoleMysqlClient('clearinghouse', env) : controlClient;
+  const killSwitchClient = separateDb ? createRoleMysqlClient('kill_switch', env) : controlClient;
+  const clientsToClose = separateDb ? [clearinghouseClient, killSwitchClient, controlClient] : [controlClient];
+  try {
+    await migrateDomain(clearinghouseClient, 'clearinghouse');
+    await migrateDomain(killSwitchClient, 'effects');
+    await migrateDomain(controlClient, 'executor');
+  } catch (error) {
+    await Promise.allSettled(clientsToClose.map(client => client.close()));
+    throw error;
+  }
   const relay = new RelayStore(controlClient);
-  const ledger = new EffectClearinghouse(clearinghouseClient, ledgerKey, { ownsClient: true });
-  const killSwitch = new ShrinkOnlyKillSwitch(killSwitchClient, killSwitchAllowed, { ownsClient: true });
+  const ledger = new EffectClearinghouse(clearinghouseClient, ledgerKey, { ownsClient: separateDb });
+  const killSwitch = new ShrinkOnlyKillSwitch(killSwitchClient, killSwitchAllowed, { ownsClient: separateDb });
   const artifactStore = env.DETENT_ARTIFACT_DIR?.trim() ? new ArtifactStore(env.DETENT_ARTIFACT_DIR.trim()) : undefined;
   const seals = new Seals(undefined, signingKey, {
     backend: new MysqlSealStore(controlClient),

@@ -110,15 +110,14 @@ function invalidConfig() {
 }
 
 async function checkMysql(config: NonNullable<Config['mysql']>, password: string | undefined,
-  production: boolean, timeout: number): Promise<Check> {
+  _production: boolean, timeout: number): Promise<Check> {
   const start = performance.now();
   const finish = (code?: string): Check => ({ name: 'mysql', latencyMs: Math.round(performance.now() - start),
     ...(code ? { status: 'fail', code } : { status: 'ok' }) });
   const { host, port, user, database, sslRejectUnauthorized } = config;
-  if (production && sslRejectUnauthorized === false) return finish('MYSQL_TLS_REQUIRED');
   if (!password?.trim()) return finish('MISSING_ENV');
-  const ssl = production || sslRejectUnauthorized !== undefined
-    ? { rejectUnauthorized: sslRejectUnauthorized ?? true, verifyIdentity: sslRejectUnauthorized ?? true } : undefined;
+  const ssl = sslRejectUnauthorized !== undefined
+    ? { rejectUnauthorized: sslRejectUnauthorized, verifyIdentity: sslRejectUnauthorized } : undefined;
   try {
     const { createConnection } = await import('mysql2/promise');
     const connection = await createConnection({ host, port, user, password, database, ssl, connectTimeout: timeout });
@@ -187,6 +186,8 @@ async function checkIsolation(config: NonNullable<Config['isolation']>, env: Nod
     return finish('fail', 'UNSUPPORTED_ISOLATION_DRIVER');
   try { selectIsolationDriver(platform, env); }
   catch { return finish('fail', 'UNSUPPORTED_ISOLATION_DRIVER'); }
+  if (env.DETENT_ISOLATION_DRIVER?.trim() === 'container' && env.DETENT_RUNTIME_MODE?.trim() === 'zone2')
+    return finish('ok', 'CONTAINER_ISOLATION');
   const failure = platform === 'darwin' ? 'SEATBELT_UNAVAILABLE' : 'SANDBOX_UNAVAILABLE';
   try {
     const ready = await (opts.probeSandbox ? opts.probeSandbox(platform, timeoutMs) : probeStockSandbox(platform, timeoutMs, env));

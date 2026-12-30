@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { connect } from 'node:net';
 import { dirname, join } from 'node:path';
 import { parse } from 'yaml';
 import { selectIsolationDriver } from '../src/isolation/index.js';
@@ -23,7 +24,7 @@ import {
 } from '../src/runtime/colleague.js';
 import { RuntimeBridge } from '../src/runtime/bridge.js';
 import { SessionStore, type SessionPartitionKey } from '../src/execution/session-store.js';
-import { prepareRuntimeBootstrap, startRuntimeServer } from '../src/runtime/main.js';
+import { prepareRuntimeBootstrap, serveRuntimeSocket, startRuntimeServer } from '../src/runtime/main.js';
 
 const runHarness = vi.hoisted(() => vi.fn<(options: DeepSeekHarnessOptions, input: string) => Promise<RunResult>>());
 vi.mock('@deepseek-ai/dsh-sdk-client', () => ({
@@ -443,5 +444,51 @@ describe('Zone 2 detent-runtime isolation', () => {
     expect(await handler('other/method', { toolName: 'bash' })).toEqual({ outcome: 'rejected' });
     const denied = createSafeApprovalRequestHandler(() => false);
     expect(await denied('approval/request', { toolName: 'bash' })).toEqual({ outcome: 'rejected' });
+  });
+
+  it('rejects leaked Zone 1 secrets over the Zone 2 runtime socket', async () => {
+    const dir = mkdtempSync(join(process.cwd(), '.cache', 'rt-sock-'));
+    const socketPath = join(dir, 'runtime.sock');
+    await expect(serveRuntimeSocket(socketPath, { MYSQL_PASSWORD: 'leaked' })).rejects.toThrow('MYSQL_PASSWORD');
+    const server = await serveRuntimeSocket(socketPath, {});
+    try {
+      const reply = await new Promise<Record<string, unknown>>((resolveReply, rejectReply) => {
+        const client = connect(socketPath);
+        let buf = '';
+        client.on('error', rejectReply);
+        client.on('data', chunk => {
+          buf += chunk.toString('utf8');
+          const end = buf.indexOf('\n');
+          if (end >= 0) {
+            resolveReply(JSON.parse(buf.slice(0, end)));
+            client.end();
+          }
+        });
+        client.write(JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'lab/open',
+          params: {
+            env: {
+              DSH_HOME: dir,
+              HOME: dir,
+              DETENT_MODEL_PROXY_URL: 'http://127.0.0.1:1',
+              DETENT_MODEL_SESSION_TOKEN: 'lease-tok',
+              MYSQL_PASSWORD: 'leaked',
+            },
+            workspace: dir,
+            logicalCwd: dir,
+            sessionHome: dir,
+            maxTokens: 1024,
+            extraPatches: [join(dir, 'p.yml')],
+          },
+        }) + '\n');
+      });
+      expect(reply.error).toMatchObject({ code: -32000 });
+      expect(JSON.stringify(reply.error)).toContain('MYSQL_PASSWORD');
+    } finally {
+      await server.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

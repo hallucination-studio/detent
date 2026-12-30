@@ -37,8 +37,26 @@ it('rejects unsupported or mismatched platforms and disabled drivers', () => {
   expect(() => selectIsolationDriver('linux', { DETENT_BWRAP_EMPTY_PROC: 'yes' })).toThrow('UNSUPPORTED_ISOLATION_DRIVER');
   expect(() => selectIsolationDriver('win32', {})).toThrow('UNSUPPORTED_ISOLATION_PLATFORM');
   expect(() => selectIsolationDriver('linux', { DETENT_ISOLATION_DRIVER: 'worker-pool' })).toThrow('WORKER_POOL_DISABLED');
+  expect(() => selectIsolationDriver('linux', { DETENT_ISOLATION_DRIVER: 'container' })).toThrow('CONTAINER_DRIVER_REQUIRES_ZONE2');
+  expect(() => selectIsolationDriver('darwin', { DETENT_ISOLATION_DRIVER: 'container', DETENT_RUNTIME_MODE: 'zone2' }))
+    .toThrow('UNSUPPORTED_ISOLATION_DRIVER');
   expect(() => selectIsolationDriver('darwin', { DETENT_ISOLATION_DRIVER: 'unknown-driver' })).toThrow('UNSUPPORTED_ISOLATION_DRIVER');
   expect(() => selectIsolationDriver('darwin', { DETENT_ISOLATION_DRIVER: 'linux' })).toThrow('UNSUPPORTED_ISOLATION_DRIVER');
+});
+
+it('requires zone2 and keeps protected paths outside writable roots in container mode', async () => {
+  const spec = fixture();
+  const driver = selectIsolationDriver('linux', { DETENT_ISOLATION_DRIVER: 'container', DETENT_RUNTIME_MODE: 'zone2' });
+  await expect(driver.prepareLaunch(spec)).rejects.toThrow('CONTAINER_DRIVER_REQUIRES_ZONE2');
+  const launch = await driver.prepareLaunch({ ...spec, zone2: true });
+  try {
+    expect(launch.describe()).toBe('container-zone2');
+    expect(parse(readFileSync(launch.extraPatches[0], 'utf8'))).toEqual([
+      { id: 'sandbox-policy', config: { mode: 'danger-full-access' } },
+      { id: 'bash-sandbox', disabled: true },
+      { insert: [{ id: 'lab-bash', name: expect.stringMatching(/scrubbed-shell\.mjs$/), config: { timeoutMs: 30_000, maxTimeoutMs: 600_000 } }] },
+    ]);
+  } finally { launch.cleanup(); }
 });
 
 it('keeps DSH sandbox arguments separate and refuses unexpected mount profiles before the command', async () => {

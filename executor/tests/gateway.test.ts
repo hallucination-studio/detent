@@ -1417,6 +1417,20 @@ it('shares receipt reads only inside the same session and thread while keeping c
   expect((await deliver(sessionless.handle, path, auth(owner, 'other', sessionless))).status).toBe(200);
 });
 
+it('exposes only the exact GET health probe without gateway authentication', async ctx => {
+  const handle = createGatewayRpcHandler(setup(ctx).gateway, signingKey);
+  const health = await deliver(handle, '/healthz', '');
+  expect(health.status).toBe(200);
+  expect(await health.json()).toEqual({ ok: true });
+  for (const path of ['/rpc', '/proposals/D-1234ABCD/reject']) {
+    expect((await deliver(handle, path, '', '{}')).status).toBe(403);
+    expect((await deliver(handle, path, 'Bearer invalid', '{}')).status).toBe(403);
+    expect((await deliver(handle, path, '')).status).toBe(404);
+  }
+  expect((await deliver(handle, '/healthz', '', '{}')).status).toBe(404);
+  expect((await deliver(handle, '/healthz?extra', '')).status).toBe(404);
+});
+
 it('round-trips trusted RPC including optional values and verified approval methods', async ctx => {
   const { gateway, options: { seals } } = setup(ctx);
   const handle = createGatewayRpcHandler(gateway, signingKey);

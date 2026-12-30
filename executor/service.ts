@@ -59,6 +59,7 @@ export function createGatewayRpcHandler(gateway: GatewayService, token: string) 
     const reply = (status: number, body: object) => {
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
     };
+    if (req.method === 'GET' && req.url === '/healthz') return reply(200, { ok: true });
     const rejectId = /^\/proposals\/(D-[0-9A-F]{8})\/reject$/.exec(req.url ?? '')?.[1];
     if ((!rejectId && req.url !== '/rpc') || req.method !== 'POST') return reply(404, { ok: false, code: 'NOT_FOUND' });
     if (!equal(auth, req.headers.authorization ?? '')) return reply(403, { ok: false, code: 'FORBIDDEN' });

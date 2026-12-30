@@ -1,5 +1,5 @@
 import { lstatSync, readdirSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { decodeUtf8, encodeUtf8 } from './codecs.js';
 import type { MysqlClient } from './mysql.js';
 
@@ -80,4 +80,14 @@ export async function applyMigrations(client: MysqlClient, domain: string,
     }
     return added;
   });
+}
+
+const packageRoot = (() => {
+  const candidate = dirname(dirname(import.meta.dirname));
+  return basename(candidate) === 'dist' ? dirname(candidate) : candidate;
+})();
+
+export async function migrateDomain(client: MysqlClient, domain: 'clearinghouse' | 'effects' | 'executor',
+  root = packageRoot): Promise<string[]> {
+  return applyMigrations(client, domain, loadSqlMigrations(join(root, domain, 'migrations')));
 }

@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
@@ -537,6 +538,106 @@ export async function startRuntimeServer(options: RuntimeServerOptions = {}): Pr
   return { spec, closed, close };
 }
 
+export async function serveRuntimeSocket(socketPath: string, env: NodeJS.ProcessEnv = process.env): Promise<{ closed: Promise<void>; close(): Promise<void> }> {
+  assertZeroExternalSecrets(env);
+  if (!isAbsolute(socketPath) || normalize(socketPath) === '/' || socketPath.split('/').includes('..')) {
+    throw Error('INVALID_RUNTIME_SOCKET');
+  }
+  mkdirSync(dirname(socketPath), { recursive: true, mode: 0o700 });
+  rmSync(socketPath, { force: true });
+  const active = new Set<() => Promise<void>>();
+  let resolveClosed!: () => void;
+  const closed = new Promise<void>(resolveDone => { resolveClosed = resolveDone; });
+  const server = createServer(socket => {
+    let buffer = '';
+    let opened = false;
+    let closeSession: (() => Promise<void>) | undefined;
+    const onData = (chunk: Buffer) => {
+      if (opened) return;
+      buffer += chunk.toString('utf8');
+      if (Buffer.byteLength(buffer, 'utf8') > MAX_RPC_LINE_BYTES) {
+        socket.destroy();
+        return;
+      }
+      const end = buffer.indexOf('\n');
+      if (end < 0) return;
+      opened = true;
+      socket.off('data', onData);
+      const line = buffer.slice(0, end);
+      const rest = buffer.slice(end + 1);
+      void (async () => {
+        const req = JSON.parse(line) as { jsonrpc?: unknown; id?: unknown; method?: unknown; params?: Record<string, unknown> };
+        const p = req?.params;
+        if (req?.jsonrpc !== '2.0' || req.method !== 'lab/open' || !p || typeof p !== 'object' ||
+            !p.env || typeof p.env !== 'object' || typeof p.workspace !== 'string' ||
+            typeof p.logicalCwd !== 'string' || typeof p.sessionHome !== 'string' ||
+            !Number.isSafeInteger(p.maxTokens) || Number(p.maxTokens) < 1 ||
+            !Array.isArray(p.extraPatches) || !p.extraPatches.length ||
+            !p.extraPatches.every(item => typeof item === 'string')) {
+          throw Error('INVALID_LAB_LAUNCH');
+        }
+        const labEnv = p.env as NodeJS.ProcessEnv;
+        assertZeroExternalSecrets(labEnv);
+        if (!labEnv.DSH_HOME || !labEnv.HOME) throw Error('INVALID_LAB_LAUNCH');
+        // DSH writes profiles/<name>/cordis.yml at boot; copy the read-only staged profile into a writable temp dir.
+        const localDshHome = realpathSync(mkdtempSync(join(tmpdir(), 'detent-dsh-')));
+        let session: Awaited<ReturnType<typeof startRuntimeServer>>;
+        try {
+          cpSync(labEnv.DSH_HOME, localDshHome, { recursive: true });
+          session = await startRuntimeServer({
+            env: { ...labEnv, DSH_HOME: localDshHome, DETENT_LOGICAL_CWD: p.logicalCwd },
+            sessionHome: p.sessionHome,
+            lab: { workspace: p.workspace, maxTokens: Number(p.maxTokens) },
+            extraPatches: p.extraPatches as string[],
+            input: socket,
+            output: socket,
+          });
+        } catch (error) {
+          rmSync(localDshHome, { recursive: true, force: true });
+          throw error;
+        }
+        closeSession = session.close;
+        active.add(session.close);
+        void session.closed.finally(() => {
+          active.delete(session.close);
+          rmSync(localDshHome, { recursive: true, force: true });
+        });
+        if (!socket.destroyed && !socket.writableEnded) {
+          socket.write(JSON.stringify({ jsonrpc: '2.0', id: req.id ?? null, result: { ok: true } }) + '\n');
+          if (rest) socket.unshift(Buffer.from(rest, 'utf8'));
+        } else {
+          await session.close();
+        }
+      })().catch((error: unknown) => {
+        if (!socket.destroyed && !socket.writableEnded) {
+          const message = error instanceof Error ? error.message : 'RUNTIME_STARTUP_FAILED';
+          socket.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32000, message } }) + '\n');
+        }
+        socket.destroy();
+      });
+    };
+    socket.on('data', onData);
+    socket.on('error', () => { void closeSession?.(); });
+    socket.once('close', () => { void closeSession?.(); });
+  });
+  await new Promise<void>((resolveListen, rejectListen) => {
+    server.once('error', rejectListen);
+    server.listen(socketPath, () => {
+      server.off('error', rejectListen);
+      resolveListen();
+    });
+  });
+  chmodSync(socketPath, 0o600);
+  let closing: Promise<void> | undefined;
+  const close = () => closing ??= (async () => {
+    server.close();
+    await Promise.allSettled([...active].map(stop => stop()));
+    rmSync(socketPath, { force: true });
+    resolveClosed();
+  })();
+  return { closed, close };
+}
+
 function cliOptions(): RuntimeServerOptions {
   if (process.argv[2] !== '--lab') return { env: process.env };
   const [, , , workspace, logicalCwd, limit, ...extraPatches] = process.argv;
@@ -548,7 +649,10 @@ function cliOptions(): RuntimeServerOptions {
 }
 
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  startRuntimeServer(cliOptions()).then(server => {
+  const start = process.argv[2] === '--socket'
+    ? serveRuntimeSocket(process.argv[3] ?? '')
+    : startRuntimeServer(cliOptions());
+  start.then(server => {
     const shutdown = () => {
       void server.close();
     };

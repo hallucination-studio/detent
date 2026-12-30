@@ -1,7 +1,8 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
-import { dirname, join, sep } from 'node:path';
+import { createConnection } from 'node:net';
+import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { rm } from 'node:fs/promises';
 import { DeepSeekHarness, type DeepSeekHarnessOptions, type RunResult } from '@deepseek-ai/dsh-sdk-client';
@@ -306,15 +307,21 @@ function stageRuntime(plugins: string) {
 }
 
 function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: NodeJS.ProcessEnv,
-  eligible: () => Promise<boolean>, expiresAt: number, onUserQuestion?: DeepSeekHarnessOptions['onUserQuestion']) {
-  const child = spawn(process.execPath, args, {
-    cwd, env: { ...buildZone2RuntimeEnv(env), ...(launch.envOverrides?.PATH && { PATH: launch.envOverrides.PATH }) },
-    stdio: ['pipe', 'pipe', 'ignore'],
+  eligible: () => Promise<boolean>, expiresAt: number, onUserQuestion?: DeepSeekHarnessOptions['onUserQuestion'],
+  socketSpec?: { socketPath: string; workspace: string; logicalCwd: string; sessionHome: string; maxTokens: number; extraPatches: string[] }) {
+  const safeEnv = { ...buildZone2RuntimeEnv(env), ...(launch.envOverrides?.PATH && { PATH: launch.envOverrides.PATH }) };
+  const socket = socketSpec ? createConnection(socketSpec.socketPath) : undefined;
+  const child = socket ? undefined : spawn(process.execPath, args, {
+    cwd, env: safeEnv, stdio: ['pipe', 'pipe', 'ignore'],
   });
+  const writer = socket ?? child!.stdin;
+  const reader = socket ?? child!.stdout;
   type Reply = Record<string, unknown>;
   let sequence = 0, stopped = false, buffer = '';
   const pending = new Map<number, { resolve: (value: Reply) => void; reject: (error: Error) => void }>();
-  const exited = new Promise<void>(resolve => child.once('close', () => resolve()));
+  const exited = socket
+    ? new Promise<void>(resolve => socket.once('close', () => resolve()))
+    : new Promise<void>(resolve => child!.once('close', () => resolve()));
   const questions = new Set<AbortController>();
   let acceptingQuestions = false;
   function cancelQuestions() {
@@ -328,14 +335,20 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
     cancelQuestions();
     for (const call of pending.values()) call.reject(Error('ZONE2_RUNTIME_FAILED'));
     pending.clear();
-    if (child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
+    if (socket) socket.destroy();
+    else if (child && child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
   }
-  child.once('error', fail);
-  child.once('close', fail);
-  child.stdin.on('error', fail);
-  child.stdout.on('error', fail);
+  if (socket) {
+    socket.once('error', fail);
+    socket.once('close', fail);
+  } else {
+    child!.once('error', fail);
+    child!.once('close', fail);
+    child!.stdin.on('error', fail);
+    child!.stdout.on('error', fail);
+  }
   const limit = 16 * 1024 * 1024;
-  child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+  reader.setEncoding('utf8').on('data', (chunk: string) => {
     buffer += chunk;
     if (Buffer.byteLength(buffer) > limit) return fail();
     let end;
@@ -347,7 +360,7 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
         if (reply.jsonrpc !== '2.0') return fail();
         if (reply.method === 'runtime/eligible' && typeof reply.id === 'string') {
           void eligible().catch(() => false).then(result => {
-            if (!stopped) child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: reply.id, result }) + '\n');
+            if (!stopped) writer.write(JSON.stringify({ jsonrpc: '2.0', id: reply.id, result }) + '\n');
           });
           continue;
         }
@@ -359,8 +372,8 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
             ? onUserQuestion(reply.params?.request, { signal })
             : { cancelled: true as const }).catch(() => ({ cancelled: true })).then(result => {
             questions.delete(controller);
-            if (!stopped && child.stdin.writable)
-              child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: reply.id, result: signal.aborted ? { cancelled: true } : result }) + '\n');
+            if (!stopped && writer.writable)
+              writer.write(JSON.stringify({ jsonrpc: '2.0', id: reply.id, result: signal.aborted ? { cancelled: true } : result }) + '\n');
           });
           continue;
         }
@@ -380,12 +393,22 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
     pending.set(id, response);
     const timer = setTimeout(fail, timeout);
     try {
-      child.stdin.write(frame + '\n');
+      writer.write(frame + '\n');
       return await response.promise;
     } finally { clearTimeout(timer); }
   }
   return {
     async start(logicalCwd: string, sessionId: string, memory: boolean, restore: boolean) {
+      if (socketSpec) {
+        await rpc('lab/open', {
+          env: safeEnv,
+          workspace: socketSpec.workspace,
+          logicalCwd: socketSpec.logicalCwd,
+          sessionHome: socketSpec.sessionHome,
+          maxTokens: socketSpec.maxTokens,
+          extraPatches: socketSpec.extraPatches,
+        });
+      }
       const health = await rpc('runtime/health', { start: true });
       if (health.sessionReady !== true || health.logicalCwd !== logicalCwd) throw Error('ZONE2_BOOT_FAILED');
       if (memory) await rpc('runtime/resume', { sessionId, restore });
@@ -415,7 +438,7 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
       try {
         if (!stopped) {
           await rpc('runtime/close', {}, 2_000).catch(fail);
-          child.stdin.end();
+          writer.end();
         }
         await exited;
       } finally { clearTimeout(timer); }
@@ -483,6 +506,16 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     persistentDir: persistent,
   });
   const root = realpathSync(mkdtempSync(join(base, 'detent-lab-')));
+  const roBase = process.env.DETENT_LAB_RO_DIR?.trim();
+  const roRoot = (() => {
+    if (!roBase) return root;
+    const safeRo = resolveSafeLabsBase({ explicitDir: roBase });
+    mkdirSync(safeRo, { recursive: true, mode: 0o700 });
+    assertProtectedPath(safeRo, [base]);
+    const dir = join(realpathSync(safeRo), basename(root));
+    mkdirSync(dir, { mode: 0o700 });
+    return dir;
+  })();
   const expiresAt = Date.now() + ttlMs;
   let closed = false;
   const active = () => !closed && Date.now() < expiresAt;
@@ -496,7 +529,10 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
   // The stock profile uses its Messages adapter for both Anthropic-format upstreams.
   const provider = config.provider === 'openai-compatible' ? config.provider : 'deepseek-official';
   const model = config.model ?? 'deepseek-flash';
-  const cleanup: (() => void | Promise<void>)[] = [() => rm(root, { recursive: true, force: true })];
+  const cleanup: (() => void | Promise<void>)[] = [
+    () => rm(root, { recursive: true, force: true }),
+    ...(roRoot !== root ? [() => rm(roRoot, { recursive: true, force: true })] : []),
+  ];
   let harness: { close(): Promise<void> } | undefined;
   const writerOwner = config.writerOwner ?? config.activeLease?.writerOwner ?? 'detent-lab-' + randomUUID();
   const bridge = config.runtimeBridge ?? new RuntimeBridge(writerOwner, 60_000);
@@ -520,8 +556,13 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     }
   }
   try {
-    const [workspace, sessionHome, dshHome, tmpDir, plugins] = ['workspace', 'home', 'dsh', 'tmp', 'plugins'].map(name => {
+    const [workspace, sessionHome, tmpDir] = ['workspace', 'home', 'tmp'].map(name => {
       const path = join(root, name);
+      mkdirSync(path, { mode: 0o700 });
+      return path;
+    });
+    const [dshHome, plugins] = ['dsh', 'plugins'].map(name => {
+      const path = join(roRoot, name);
       mkdirSync(path, { mode: 0o700 });
       return path;
     });
@@ -531,10 +572,10 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const hub = config.hubSnapshot ?? await loadHubSnapshotAsync(hubRepo?.path ?? '', hubRepo?.revision ?? EMPTY_REPO_REVISION,
       hubRepo?.bootstrapOwners ?? [], credentials);
     const revision = hub.revision;
-    const hubDir = join(root, 'hub');
+    const hubDir = join(roRoot, 'hub');
     if (revision !== EMPTY_REPO_REVISION && !hub.repoPath) throw Error('MISSING_HUB_REPOSITORY');
     await materializeHubSnapshotAsync(hub.repoPath ?? '', revision, hubDir);
-    const bin = join(root, 'bin');
+    const bin = join(roRoot, 'bin');
     mkdirSync(bin, { mode: 0o700 });
     const detentCliPath = join(bin, 'detent');
     const cli = new URL('./detent-cli.mjs', import.meta.url);
@@ -543,7 +584,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       detentCliPath);
     chmodSync(detentCliPath, 0o555);
 
-    const roomSkills = join(root, 'skills');
+    const roomSkills = join(roRoot, 'skills');
     stageSkills(roomSkills, memory?.catalog);
     stageHubSkills(roomSkills, discoverHubSkills(hubDir));
     const projects = hub.governance.projects;
@@ -552,8 +593,8 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       visible(project.audience, identity.audience) && (id === caller || project.repos.some(repo => String(repo) === caller)))?.[1];
     const labImage = validateLabImage(config.labImage ?? matchedProject?.labImage);
     const repoSnapshotFailures: RepoSnapshotFailure[] = [];
-    const repoSnapshots = await syncHubProjectSnapshots(config, identity, root, projects, failure => repoSnapshotFailures.push(failure));
-    const snapshots = existsSync(join(root, 'repos')) ? [join(root, 'repos')] : [];
+    const repoSnapshots = await syncHubProjectSnapshots(config, identity, roRoot, projects, failure => repoSnapshotFailures.push(failure));
+    const snapshots = existsSync(join(roRoot, 'repos')) ? [join(roRoot, 'repos')] : [];
     const services = (config.serviceSummaries ?? []).filter(service => visible(service.level, identity.audience))
       .map(publicServiceSummary);
 
@@ -568,8 +609,9 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       copyThreadSessions(memory.history, history);
     }
     const profile = installProfile(dshHome, plugins);
-    const runtime = runtimeMode === 'zone2' ? stageRuntime(plugins) : undefined;
-    const policy = join(root, 'isolation.patch.yml');
+    const runtimeSocket = runtimeMode === 'zone2' ? process.env.DETENT_RUNTIME_SOCKET?.trim() || undefined : undefined;
+    const runtime = runtimeMode === 'zone2' ? (runtimeSocket ? { args: [] as string[], readonlyPaths: [] as string[] } : stageRuntime(plugins)) : undefined;
+    const policy = join(roRoot, 'isolation.patch.yml');
     writeFileSync(policy, [
       ...workspaceWritePatch(workspace, sessionHome, tmpDir),
       ...(!runtime && config.onUserQuestion ? [
@@ -591,7 +633,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     cleanup.push(() => { inference.revoke(); });
     credentials.push(inference.token);
     const clean = (raw: string) => redactOutbound(raw, credentials, true);
-    const context = join(root, 'context.json');
+    const context = join(roRoot, 'context.json');
     const hubFiles = !hub.isBootstrap ? listHubFiles(hubDir) : [];
     function updateContext(commitments: readonly string[]) {
       const visibleProjects = !hub.isBootstrap ? Object.fromEntries(
@@ -647,7 +689,8 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     let runTurn: (input: string, sid: string, delivery: string, mid: string) => Promise<RunResult>;
     if (runtime) {
       const client = harness = zone2Client(launch, [...runtime.args, workspace, logicalCwd,
-        String(maxOutputTokensPerRequest), ...patches], tmpDir, { ...env, DSH_HOME: dshHome }, eligibleTurn, expiresAt, config.onUserQuestion);
+        String(maxOutputTokensPerRequest), ...patches], tmpDir, { ...env, DSH_HOME: dshHome }, eligibleTurn, expiresAt, config.onUserQuestion,
+      runtimeSocket ? { socketPath: runtimeSocket, workspace, logicalCwd, sessionHome, maxTokens: maxOutputTokensPerRequest, extraPatches: patches } : undefined);
       await client.start(logicalCwd, sessionId, !!memory, !!config.sessionId);
       runTurn = (input, sid, delivery, mid) => client.run(input, sid, sessionKey, delivery, mid);
     } else {

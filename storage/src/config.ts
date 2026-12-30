@@ -45,8 +45,7 @@ export function resolveMysqlConfig(role: StorageRole, env: NodeJS.ProcessEnv = p
   const profile = env.DETENT_STORAGE_PROFILE ?? 'development';
   if (profile !== 'development' && profile !== 'production') throw Error('INVALID_STORAGE_PROFILE');
   if (!Object.hasOwn(prefixes, role)) throw Error('INVALID_STORAGE_ROLE');
-  const get = (key: string) => env[prefixes[role] + key] ??
-    (profile === 'development' ? env['MYSQL_' + key] : undefined);
+  const get = (key: string) => env[prefixes[role] + key] ?? env['MYSQL_' + key];
   function required(key: string) {
     const value = get(key);
     if (!value?.trim()) throw Error('MISSING_STORAGE_CONFIG');
@@ -65,12 +64,16 @@ export function resolveMysqlConfig(role: StorageRole, env: NodeJS.ProcessEnv = p
   const password = required('PASSWORD');
   const database = required('DATABASE');
   if (!/^[A-Za-z0-9_-]{1,64}$/.test(database)) throw Error('INVALID_STORAGE_CONFIG');
-  const ca = get('SSL_CA');
-  const reject = get('SSL_REJECT_UNAUTHORIZED');
+  const roleCa = env[prefixes[role] + 'SSL_CA'];
+  const ca = roleCa ?? env.MYSQL_SSL_CA;
+  const reject = env[prefixes[role] + 'SSL_REJECT_UNAUTHORIZED'] ?? (roleCa ? undefined : env.MYSQL_SSL_REJECT_UNAUTHORIZED);
   if (reject !== undefined && reject !== 'true' && reject !== 'false') throw Error('INVALID_STORAGE_CONFIG');
-  if (profile === 'production' && reject === 'false') throw Error('INVALID_STORAGE_CONFIG');
-  const rejectUnauthorized = reject === undefined ? profile === 'production' || !!ca : reject === 'true';
-  if (profile === 'production' && rejectUnauthorized && !ca) throw Error('MISSING_STORAGE_CONFIG');
+  // Default to CA-less TLS so MySQL 8 caching_sha2_password works without mounting ca.pem.
+  const ssl: MysqlSslConfig = {
+    minVersion: 'TLSv1.2',
+    rejectUnauthorized: reject === undefined ? Boolean(ca) : reject === 'true',
+    ...(ca ? { ca: readCa(ca) } : {}),
+  };
 
   return {
     role, profile, host, user, password, database,
@@ -78,6 +81,6 @@ export function resolveMysqlConfig(role: StorageRole, env: NodeJS.ProcessEnv = p
     connectionLimit: integer('CONNECTION_LIMIT', 10, 1, 100),
     connectTimeoutMs: integer('CONNECT_TIMEOUT_MS', 3000, 100, 60000),
     lockWaitTimeoutSeconds: integer('LOCK_WAIT_TIMEOUT_SEC', 3, 1, 60),
-    ssl: { minVersion: 'TLSv1.2', rejectUnauthorized, ...(ca ? { ca: readCa(ca) } : {}) },
+    ssl,
   };
 }

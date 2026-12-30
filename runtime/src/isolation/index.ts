@@ -58,9 +58,14 @@ const sdk = createRequire(import.meta.url).resolve('@deepseek-ai/dsh-sdk-client/
 const fromSdk = createRequire(sdk);
 
 class LocalWorkspaceIsolationDriver implements IsolationDriver {
-  constructor(readonly platform: 'darwin' | 'linux', private readonly runner?: ReturnType<typeof sandboxRunner>) {}
+  constructor(
+    readonly platform: 'darwin' | 'linux',
+    private readonly runner?: ReturnType<typeof sandboxRunner>,
+    private readonly containerSandbox = false,
+  ) {}
 
   async prepareLaunch(spec: IsolationSpec) {
+    if (this.containerSandbox && !spec.zone2) throw Error('CONTAINER_DRIVER_REQUIRES_ZONE2');
     const manifest = fromSdk.resolve('@deepseek-ai/dsh/package.json');
     const cli = fromSdk(manifest);
     if (cli.version !== fromSdk(sdk).version) throw Error('DSH_VERSION_MISMATCH');
@@ -108,7 +113,15 @@ class LocalWorkspaceIsolationDriver implements IsolationDriver {
         if (!address || typeof address === 'string') throw Error('GATEWAY_RELAY_FAILED');
         envOverrides.DETENT_GATEWAY_URL = 'http://127.0.0.1:' + address.port;
       }
-      const launch = launcher('local-workspace', shell, spec.zone2 ? process.execPath : bin, launchBase, cliDir, this.runner);
+      const launch = launcher(
+        this.containerSandbox ? 'container-zone2' : 'local-workspace',
+        shell,
+        spec.zone2 ? process.execPath : bin,
+        launchBase,
+        cliDir,
+        this.runner,
+        this.containerSandbox,
+      );
       return { ...launch, envOverrides: { ...launch.envOverrides, ...envOverrides }, cleanup() { dispose(); launch.cleanup(); } };
     } catch (error) {
       dispose();
@@ -117,10 +130,14 @@ class LocalWorkspaceIsolationDriver implements IsolationDriver {
   }
 }
 
-export function assertSupportedDriver(env: NodeJS.ProcessEnv = process.env): 'darwin' | 'linux' | undefined {
+export function assertSupportedDriver(env: NodeJS.ProcessEnv = process.env): 'darwin' | 'linux' | 'container' | undefined {
   const raw = env.DETENT_ISOLATION_DRIVER?.trim();
   if (!raw) return undefined;
   if (raw === 'worker-pool') throw Error('WORKER_POOL_DISABLED');
+  if (raw === 'container') {
+    if (env.DETENT_RUNTIME_MODE?.trim() !== 'zone2') throw Error('CONTAINER_DRIVER_REQUIRES_ZONE2');
+    return 'container';
+  }
   if (raw === 'darwin' || raw === 'linux') return raw;
   throw Error('UNSUPPORTED_ISOLATION_DRIVER');
 }
@@ -131,6 +148,10 @@ export function selectIsolationDriver(
 ): IsolationDriver {
   const requested = assertSupportedDriver(env);
   if (platform !== 'darwin' && platform !== 'linux') throw Error('UNSUPPORTED_ISOLATION_PLATFORM');
+  if (requested === 'container') {
+    if (platform !== 'linux') throw Error('UNSUPPORTED_ISOLATION_DRIVER');
+    return new LocalWorkspaceIsolationDriver(platform, undefined, true);
+  }
   if (requested && requested !== platform) throw Error('UNSUPPORTED_ISOLATION_DRIVER');
   return new LocalWorkspaceIsolationDriver(platform, sandboxRunner(platform, env));
 }

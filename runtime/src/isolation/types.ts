@@ -39,7 +39,7 @@ export function readOnlyInputs(spec: IsolationSpec) {
 
 // Stage the shell adapter alongside the Lab inputs, outside the writable workspace.
 export function launcher(label: string, shellPlugin: string, dshBin: string, base: string,
-  binDir?: string, runner?: ReturnType<typeof sandboxRunner>): IsolationLaunch {
+  binDir?: string, runner?: ReturnType<typeof sandboxRunner>, containerSandbox = false): IsolationLaunch {
   const dir = realpathSync(mkdtempSync(join(base, 'detent-shell-')));
   const cleanup = () => {
     rmSync(dir, { recursive: true, force: true });
@@ -67,6 +67,7 @@ export function launcher(label: string, shellPlugin: string, dshBin: string, bas
       '}',
     ].join('\n'), { mode: 0o400 });
     writeFileSync(patch, [
+      ...containerSandbox ? ['- id: sandbox-policy', '  config:', '    mode: danger-full-access'] : [],
       ...runner ? ['- id: sandbox', '  config: ' + JSON.stringify(runner)] : [],
       '- id: bash-sandbox', '  disabled: true', '- insert:', '    - id: lab-bash',
       '      name: ' + JSON.stringify(shell),

@@ -24,11 +24,15 @@ const production = { ...shared, DETENT_STORAGE_PROFILE: 'production', MYSQL_PORT
   DETENT_CONTROL_MYSQL_PASSWORD: 'secret', DETENT_CONTROL_MYSQL_DATABASE: 'control_db' };
 
 describe('configuration', () => {
-  it('defaults to TLS with shared development credentials and applies role settings first', () => {
+  it('uses shared MYSQL_* credentials with CA-less TLS by default and applies role overrides first', () => {
     expect(resolveMysqlConfig('control', shared)).toMatchObject({
       role: 'control', profile: 'development', host: 'db.example', port: 3306, user: 'shared',
       database: 'test-db', connectionLimit: 10, connectTimeoutMs: 3000, lockWaitTimeoutSeconds: 3,
       ssl: { minVersion: 'TLSv1.2', rejectUnauthorized: false },
+    });
+    expect(resolveMysqlConfig('control', { ...shared, DETENT_STORAGE_PROFILE: 'production' })).toMatchObject({
+      role: 'control', profile: 'production', host: 'db.example', port: 3306, user: 'shared',
+      database: 'test-db', ssl: { minVersion: 'TLSv1.2', rejectUnauthorized: false },
     });
     for (const role of ['control', 'clearinghouse', 'kill_switch', 'egress'] as const) {
       const prefix = 'DETENT_' + role.toUpperCase() + '_MYSQL_';
@@ -40,22 +44,21 @@ describe('configuration', () => {
     }
   });
 
-  it('requires role credentials and verified TLS in production', () => {
-    const overrides = { ...production, DETENT_CONTROL_MYSQL_SSL_REJECT_UNAUTHORIZED: 'false' };
-    for (const field of ['HOST', 'USER', 'PASSWORD', 'DATABASE']) {
-      expect(() => resolveMysqlConfig('control', { ...overrides, ['DETENT_CONTROL_MYSQL_' + field]: undefined }))
-        .toThrow(/^MISSING_STORAGE_CONFIG$/);
-    }
-    expect(() => resolveMysqlConfig('control', production)).toThrow(/^MISSING_STORAGE_CONFIG$/);
-    expect(() => resolveMysqlConfig('control', overrides)).toThrow(/^INVALID_STORAGE_CONFIG$/);
+  it('supports optional CA verification and explicit TLS settings while allowing single-DB production', () => {
+    const overrides = { ...production, MYSQL_SSL_CA: undefined, DETENT_CONTROL_MYSQL_SSL_REJECT_UNAUTHORIZED: 'false' };
+    expect(resolveMysqlConfig('control', { ...overrides, DETENT_CONTROL_MYSQL_HOST: undefined }))
+      .toMatchObject({ host: 'db.example', port: 4000, user: 'control', database: 'control_db' });
+    expect(() => resolveMysqlConfig('control', { ...shared, MYSQL_HOST: undefined }))
+      .toThrow(/^MISSING_STORAGE_CONFIG$/);
+    expect(resolveMysqlConfig('control', overrides).ssl).toEqual({ minVersion: 'TLSv1.2', rejectUnauthorized: false });
     const dir = mkdtempSync(join(tmpdir(), 'storage-ca-'));
     try {
       const path = join(dir, 'ca.pem');
       writeFileSync(path, 'test PEM');
-      expect(() => resolveMysqlConfig('control', { ...overrides, DETENT_CONTROL_MYSQL_SSL_CA: path }))
-        .toThrow(/^INVALID_STORAGE_CONFIG$/);
+      expect(resolveMysqlConfig('control', { ...overrides, DETENT_CONTROL_MYSQL_SSL_CA: path }).ssl)
+        .toEqual({ ca: 'test PEM', rejectUnauthorized: false, minVersion: 'TLSv1.2' });
       const verified = resolveMysqlConfig('control', { ...production, DETENT_CONTROL_MYSQL_SSL_CA: path });
-      expect(verified).toMatchObject({ host: 'prod.example', port: 3306, user: 'control', database: 'control_db' });
+      expect(verified).toMatchObject({ host: 'prod.example', port: 4000, user: 'control', database: 'control_db' });
       for (const config of [resolveMysqlConfig('control', { ...shared, MYSQL_SSL_CA: path }),
         verified])
         expect(config.ssl).toEqual({ ca: 'test PEM', rejectUnauthorized: true, minVersion: 'TLSv1.2' });

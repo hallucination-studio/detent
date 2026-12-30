@@ -1,0 +1,91 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: detent-kill-switch
+  labels:
+    app: detent-kill-switch
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: detent-kill-switch
+  template:
+    metadata:
+      labels:
+        app: detent-kill-switch
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets:
+        - name: harbor
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: kill-switch
+          # Replace with immutable image built from docker/detent.Dockerfile.
+          image: dockerhub.vertexwan.cn/pub/detent:3e597cf-wc-k8s-r2@sha256:9e1e1878d23796aa6caf17f904c407825a14cac9926cd511891a66d1d7fcbe9d
+          imagePullPolicy: IfNotPresent
+          command: ["node", "dist/effects/src/kill-switch-server.js"]
+          ports:
+            - name: http
+              containerPort: 3001
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - {name: NODE_ENV, value: "production"}
+            - {name: HOST, value: "0.0.0.0"}
+            - {name: PORT, value: "3001"}
+            - {name: DETENT_KILL_SWITCH_PORT, value: "3001"}
+            - {name: TMPDIR, value: "/tmp"}
+            - name: MYSQL_HOST
+              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: MYSQL_HOST}}
+            - name: MYSQL_PORT
+              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: MYSQL_PORT}}
+            - name: MYSQL_USER
+              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: MYSQL_USER}}
+            - name: MYSQL_PASSWORD
+              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: MYSQL_PASSWORD}}
+            - name: MYSQL_DATABASE
+              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: MYSQL_DATABASE}}
+            - name: DETENT_KILL_SWITCH_SECRET
+              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: DETENT_KILL_SWITCH_SECRET}}
+            - name: DETENT_SHRINK_ACTIONS
+              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: DETENT_SHRINK_ACTIONS, optional: true}}
+          readinessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 256Mi}
+          volumeMounts:
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: detent-kill-switch
+  labels:
+    app: detent-kill-switch
+spec:
+  type: ClusterIP
+  selector:
+    app: detent-kill-switch
+  ports:
+    - name: http
+      port: 3001
+      targetPort: http

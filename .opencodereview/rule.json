@@ -9,7 +9,7 @@
     {
       "path": "storage/**",
       "merge_system_rule": true,
-      "rule": "Keep storage independent of business logic. Check role isolation, TLS, UTC, lock ownership and retries only after confirmed rollback."
+      "rule": "Keep storage independent of business logic. Check single-DB compatibility and role-override isolation, optional TLS/CA when configured, UTC, lock ownership and retries only after confirmed rollback."
     },
     {
       "path": "clearinghouse/**",

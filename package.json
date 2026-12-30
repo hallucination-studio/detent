@@ -7,7 +7,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "tsc",
+    "build": "tsc && node --input-type=module -e \"import { chmodSync, cpSync } from 'node:fs'; cpSync('db/migrations', 'dist/db/migrations', { recursive: true }); chmodSync('dist/src/cli.js', 0o755)\"",
+    "test:integration": "vitest run test/integration",
     "test:unit": "vitest run test/unit",
     "test": "vitest run",
     "check": "npm run typecheck && npm run build && npm test",

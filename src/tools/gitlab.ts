@@ -1,0 +1,304 @@
+import {createHash} from 'node:crypto'
+import {z} from 'zod'
+import {decimal,ensure,label,parse,redact,safeError,safeText,same,sha,ToolError,type Binding,type Guard,type Invocation,type ReplyTarget} from './scope.js'
+import {filePath,patch,validateFiles,type SourceFile} from './runner.js'
+
+const enc=encodeURIComponent
+const id=z.preprocess(v=>typeof v==='number'&&Number.isSafeInteger(v)?String(v):v,decimal)
+const ref=z.string().max(180).regex(/^[A-Za-z0-9][A-Za-z0-9_.\/-]*$/).refine(s=>!s.includes('..')&&s.split('/').every(p=>p&&!p.startsWith('.')&&!p.endsWith('.lock')&&!p.endsWith('.')))
+const author=z.object({id,bot:z.boolean().optional()})
+const mr=z.object({id,iid:id,project_id:id,source_project_id:id,target_project_id:id,source_branch:ref,target_branch:ref,sha,state:z.string(),author,title:z.string(),description:z.string().nullable()})
+const pipeline=z.object({id,project_id:id,sha,ref,status:label})
+const issue=z.object({id,iid:id,project_id:id,title:z.string(),description:z.string().nullable(),author,created_at:z.string(),updated_at:z.string()})
+const note=z.object({id,author,body:z.string(),system:z.boolean(),created_at:z.string(),updated_at:z.string(),noteable_id:id,noteable_type:z.enum(['Issue','MergeRequest'])})
+const branch=z.object({name:ref,protected:z.boolean(),commit:z.object({id:sha})})
+const treeEntry=z.object({path:filePath,type:z.enum(['tree','blob']),mode:z.enum(['040000','100644','100755']),id:sha})
+const query=(values:Record<string,string>)=>'?' + new URLSearchParams(values).toString()
+const iidSchema=(v:string)=>parse(decimal,v)
+function parent(t:ReplyTarget){
+ ensure(t.kind==='issue'||t.kind==='mr')
+ return (t.kind==='issue'?'issues/':'merge_requests/')+iidSchema(t.iid)
+}
+function notes(t:ReplyTarget){
+ return parent(t)+(t.discussionId===undefined?'':'/discussions/'+parse(label,t.discussionId))+'/notes'
+}
+export async function boundedBody(response:Response,limit:number){
+ ensure(response.ok&&!response.redirected&&response.body,'UNAVAILABLE')
+ const reader=response.body.getReader(),chunks:Uint8Array[]=[]
+ let size=0
+ try{
+ for(;;){
+ const {done,value}=await reader.read()
+ if(done)break
+ size+=value.length
+ ensure(size<=limit,'LIMIT')
+ chunks.push(value)
+ }
+ return new TextDecoder('utf-8',{fatal:true}).decode(Buffer.concat(chunks))
+ }finally{await reader.cancel().catch(()=>{})}
+}
+export function httpsOrigin(origin:string){
+ const u=new URL(origin)
+ ensure(u.protocol==='https:'&&u.origin===origin,'BAD_INPUT')
+ return origin
+}
+export interface GitLabConfig extends Binding {
+ origin:string;token:string;botId:string
+ hubBranch?:string
+}
+type Options={signal?:AbortSignal;guard?:Guard;method?:'POST'|'PUT';body?:Record<string,string>;trace?:boolean;page?:boolean}
+export class GitLabClient {
+ readonly binding:Binding
+ #token:string
+ #root:string
+ readonly botId:string
+ #hubBranch?:string
+ #fetch:typeof fetch
+ constructor(config:GitLabConfig,transport:typeof fetch=fetch){
+ const {instance,project,projectId,token,origin}=config
+ ensure(instance&&project&&token&&token.trim()===token&&!/[\r\n]/.test(token))
+ this.binding=Object.freeze({instance,project,projectId:parse(decimal,projectId)})
+ this.#root=httpsOrigin(origin)+'/api/v4/projects/'+projectId+'/'
+ this.#token=token
+ this.botId=parse(decimal,config.botId)
+ this.#hubBranch=config.hubBranch
+ this.#fetch=transport
+ }
+ #clean(s:string){return redact(s.replaceAll(this.#token,'[redacted]'))}
+ async #request(path:string,opts:Options={}){
+ const signal=AbortSignal.any([AbortSignal.timeout(10000),...(opts.signal?[opts.signal]:[])])
+ const url=this.#root+path
+ ensure(new URL(url).href.startsWith(this.#root)&&!url.includes(this.#token))
+ const body=JSON.stringify(opts.body)
+ ensure(!body?.includes(this.#token),'BAD_INPUT')
+ await opts.guard?.()
+ ensure(!signal.aborted,'CANCELLED')
+ try{
+ const response=await this.#fetch(url,{method:opts.method??'GET',headers:{'PRIVATE-TOKEN':this.#token,'Content-Type':'application/json'},body,signal,redirect:'error',credentials:'omit'})
+ const raw=await boundedBody(response,opts.trace?262144:2097152)
+ if(opts.trace)return this.#clean(raw).slice(-8192)
+ ensure(!raw.includes(this.#token),'UNAVAILABLE')
+ if(opts.page)ensure(!response.headers.get('x-next-page')&&!/rel="?next/i.test(response.headers.get('link')??''),'LIMIT')
+ // Preserve unquoted 64-bit GitLab IDs before any conversion to JS numbers.
+ const data:unknown=JSON.parse(raw,(_k:string,v:unknown,ctx?:{source?:string})=>{
+ if(typeof v==='number'&&!Number.isSafeInteger(v)){
+ ensure(ctx?.source&&/^\d+$/.test(ctx.source),'BAD_INPUT')
+ return ctx.source
+ }
+ return v
+ })
+ if(opts.page)ensure(Array.isArray(data)&&data.length<100,'LIMIT')
+ return data
+ }catch(e){throw opts.method?new ToolError('EFFECT_UNKNOWN'):safeError(e)}
+ }
+ async membership(userId:string,opts:Pick<Options,'signal'|'guard'>={}){
+ const m=parse(z.object({id,state:z.literal('active'),access_level:z.int().min(0).max(50),bot:z.boolean().optional(),expires_at:z.string().nullable().optional()}),await this.#request('members/all/'+iidSchema(userId),opts))
+ ensure(m.id===userId&&m.id!==this.botId&&m.bot!==true&&(!m.expires_at||Date.parse(m.expires_at)>Date.now()))
+ return {id:m.id,accessLevel:m.access_level}
+ }
+ async getNote(target:ReplyTarget,noteId:string,opts:Pick<Options,'signal'|'guard'>={}){
+ const n=parse(note,await this.#request(parent(target)+'/notes/'+iidSchema(noteId),opts))
+ ensure(n.id===noteId&&n.noteable_type===(target.kind==='issue'?'Issue':'MergeRequest'))
+ const obj=await this.getObject(target,opts)
+ ensure(obj.id===n.noteable_id)
+ return {...n,body:this.#clean(n.body)}
+ }
+ async getObject(target:ReplyTarget,opts:Pick<Options,'signal'|'guard'>={}){
+ const data=await this.#request(parent(target),opts)
+ const obj=target.kind==='issue'?parse(issue,data):parse(mr,data)
+ ensure(obj.project_id===this.binding.projectId&&obj.iid===target.iid)
+ return {...obj,title:this.#clean(obj.title),description:this.#clean(obj.description??'')}
+ }
+ async getPipeline(pipelineId:string,expected:string,opts:Pick<Options,'signal'|'guard'>={}){
+ const p=parse(pipeline,await this.#request('pipelines/'+iidSchema(pipelineId),opts))
+ ensure(p.id===pipelineId&&p.project_id===this.binding.projectId&&p.sha===parse(sha,expected),'CONFLICT')
+ return p
+ }
+ #local(m:z.infer<typeof mr>){
+ const p=this.binding.projectId
+ ensure(m.project_id===p&&m.source_project_id===p&&m.target_project_id===p&&m.state==='opened','CONFLICT')
+ return m
+ }
+ async correlate(pipelineId:string,expected:string,source:string,opts:Pick<Options,'signal'|'guard'>={}){
+ const p=await this.getPipeline(pipelineId,expected,opts)
+ ensure(p.ref===parse(ref,source),'CONFLICT')
+ const list=parse(z.array(mr),await this.#request('merge_requests'+query({state:'opened',source_branch:source,per_page:'100'}),{...opts,page:true}))
+ ensure(list.length===1&&list[0],'CONFLICT')
+ const m=this.#local(list[0])
+ ensure(m.sha===expected&&m.source_branch===source,'CONFLICT')
+ const linked=parse(z.array(z.object({id,sha,ref})),await this.#request('merge_requests/'+m.iid+'/pipelines?per_page=100',{...opts,page:true}))
+ ensure(linked.some(v=>v.id===p.id&&v.sha===expected&&v.ref===source),'CONFLICT')
+ return {iid:m.iid,id:m.id,sha:m.sha}
+ }
+ async #branch(name:string,opts:Options){
+ const b=parse(branch,await this.#request('repository/branches/'+enc(parse(ref,name)),opts))
+ ensure(b.name===name,'CONFLICT')
+ return b
+ }
+ async #tree(commit:string,opts:Options){
+ const rows=parse(z.array(treeEntry),await this.#request('repository/tree'+query({recursive:'true',ref:parse(sha,commit),per_page:'100'}),{...opts,page:true}))
+ ensure(rows.every(r=>(r.type==='tree')===(r.mode==='040000')),'BAD_INPUT')
+ return rows.filter(r=>r.type==='blob')
+ }
+ async #blob(blobId:string,opts:Options){
+ const b=parse(z.object({sha,encoding:z.literal('base64'),content:z.base64(),size:z.int().min(0).max(262144)}),await this.#request('repository/blobs/'+blobId,opts))
+ const bytes=Buffer.from(b.content,'base64')
+ ensure(b.sha===blobId&&bytes.length===b.size,'CONFLICT')
+ const value=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes)
+ ensure(!value.includes(this.#token),'BAD_INPUT')
+ return value
+ }
+ async #stage(commit:string,opts:Options){
+ const files:SourceFile[]=[]
+ let bytes=0
+ for(const entry of await this.#tree(commit,opts)){
+ const content=await this.#blob(entry.id,opts)
+ bytes+=Buffer.byteLength(content)
+ ensure(bytes<=8388608,'LIMIT')
+ files.push({path:entry.path,content})
+ }
+ return validateFiles(files)
+ }
+ async protectedHub(previous?:string,signal?:AbortSignal){
+ const name=this.#hubBranch
+ ensure(name)
+ const head=await this.#branch(name,{signal})
+ ensure(head.protected)
+ const revision=head.commit.id
+ if(previous&&previous!==revision){
+ const base=parse(z.object({id:sha}),await this.#request('repository/merge_base'+query({'refs[]':parse(sha,previous)})+'&refs[]='+revision,{signal}))
+ ensure(base.id===previous,'CONFLICT')
+ }
+ const files=await this.#stage(revision,{signal})
+ const current=await this.#branch(name,{signal})
+ ensure(current.protected&&current.commit.id===revision,'CONFLICT')
+ return {revision,files}
+ }
+ #options(call:Invocation){
+ ensure(same(this.binding,call.target))
+ return {guard:call.guard,signal:call.signal}
+ }
+ stage(call:Invocation,commit:string){return this.#stage(commit,this.#options(call))}
+ async read(call:Invocation,commit:string,path:string){
+ const opts=this.#options(call)
+ const entry=(await this.#tree(commit,opts)).find(r=>r.path===parse(filePath,path))
+ ensure(entry)
+ return {path,sha:commit,content:this.#clean(await this.#blob(entry.id,opts))}
+ }
+ async thread(call:Invocation){
+ const target=call.scope.reply
+ ensure(target)
+ const obj=await this.getObject(target,this.#options(call))
+ return {title:obj.title.slice(0,512),description:obj.description.slice(0,8192)}
+ }
+ async trace(call:Invocation,pipelineId:string,expected:string,jobId:string){
+ const opts=this.#options(call)
+ const p=await this.getPipeline(pipelineId,expected,opts)
+ const job=parse(z.object({id,pipeline,commit:z.object({id:sha}),status:z.literal('failed')}),await this.#request('jobs/'+iidSchema(jobId),opts))
+ ensure(job.id===jobId&&job.pipeline.id===p.id&&job.pipeline.project_id===p.project_id&&job.pipeline.sha===expected&&job.commit.id===expected,'CONFLICT')
+ return {jobId,sha:expected,trace:parse(z.string(),await this.#request('jobs/'+jobId+'/trace',{...opts,trace:true}))}
+ }
+ async reply(call:Invocation,text:string,reserve:Reserve){
+ const opts=this.#options(call),target=call.scope.reply
+ ensure(target)
+ const obj=await this.getObject(target,opts)
+ const key=effectKey(call,'reply')
+ const body=safeText(text)+'\n\n<!-- detent-'+key+' -->'
+ const path=notes(target)
+ const list=target.discussionId?
+ parse(z.object({id:label,notes:z.array(note).max(100)}),await this.#request(path.slice(0,-6),opts)):
+ {id:undefined,notes:parse(z.array(note),await this.#request(path+'?per_page=100',{...opts,page:true}))}
+ ensure(list.id===target.discussionId)
+ const found=list.notes.filter(n=>n.author.id===this.botId&&n.body.includes(key))
+ if(found.length){
+ ensure(found.length===1&&found[0]?.body===body&&found[0].noteable_id===obj.id,'CONFLICT')
+ return {noteId:found[0].id}
+ }
+ await reserve(call,key,{kind:'reply',target,body})
+ return this.#write(opts,path,'POST',{body},data=>{
+ const n=parse(note,data)
+ ensure(n.author.id===this.botId&&n.body===body&&n.noteable_id===obj.id&&!n.system)
+ return {noteId:n.id}
+ })
+ }
+ async #write<T>(opts:Options,path:string,method:'POST'|'PUT',body:Record<string,string>,validate:(data:unknown)=>T){
+ const data=await this.#request(path,{...opts,method,body})
+ try{return validate(data)}catch{throw new ToolError('EFFECT_UNKNOWN')}
+ }
+ async #workHead(policy:WorkBranch,opts:Options){
+ ensure(/^detent\/[a-zA-Z0-9_-]+$/.test(policy.name)&&policy.ownerId===this.botId&&policy.name!==policy.target)
+ const current=await this.#branch(policy.name,opts)
+ ensure(!current.protected&&current.commit.id===parse(sha,policy.expected),'CONFLICT')
+ }
+ async publish(call:Invocation,policy:WorkBranch,changes:SourceFile[],reserve:Reserve,cas?:AtomicPublisher){
+ const opts=this.#options(call)
+ ensure(cas?.atomicExpectedHead===true,'CAS_REQUIRED')
+ const files=parse(patch,changes)
+ ensure(files.every(f=>!f.content.includes(this.#token)),'BAD_INPUT')
+ const tree=await this.#tree(policy.expected,opts)
+ for(const f of files)ensure(!tree.some(t=>t.path.toLowerCase()===f.path.toLowerCase()&&t.path!==f.path),'CONFLICT')
+ await this.#workHead(policy,opts)
+ if(policy.repair){
+ const {pipelineId,iid}=policy.repair
+ const p=await this.getPipeline(pipelineId,policy.expected,opts)
+ ensure(p.status==='failed'&&(await this.correlate(pipelineId,policy.expected,policy.name,opts)).iid===iid,'CONFLICT')
+ }
+ const key=effectKey(call,'publish')
+ await reserve(call,key,{kind:'publish',policy,files})
+ await this.#workHead(policy,opts)
+ await call.guard()
+ try{
+ const result=await cas.commit({binding:this.binding,branch:policy.name,expected:policy.expected,ownerId:this.botId,files,key,signal:call.signal})
+ ensure(result.old===policy.expected&&result.branch===policy.name&&result.sha!==policy.expected)
+ return {branch:policy.name,sha:parse(sha,result.sha)}
+ }catch{throw new ToolError('EFFECT_UNKNOWN')}
+ }
+ async upsertMr(call:Invocation,policy:WorkBranch,title:string,description:string,reserve:Reserve){
+ const opts=this.#options(call)
+ await this.#workHead(policy,opts)
+ const target=await this.#branch(policy.target,opts)
+ ensure(target.protected&&target.commit.id===policy.targetSha,'CONFLICT')
+ const list=parse(z.array(mr),await this.#request('merge_requests'+query({state:'opened',source_branch:policy.name,per_page:'100'}),{...opts,page:true}))
+ ensure(list.length<=1,'CONFLICT')
+ const validate=(m:z.infer<typeof mr>)=>{
+ this.#local(m)
+ ensure(m.author.id===this.botId&&m.source_branch===policy.name&&m.target_branch===policy.target&&m.sha===policy.expected,'CONFLICT')
+ }
+ const current=list[0]
+ const fields={title:safeText(title),description:safeText(description)}
+ if(current){
+ validate(current)
+ if(current.title===title&&(current.description??'')===description)return {iid:current.iid,sha:current.sha}
+ }
+ await reserve(call,effectKey(call,'mr'),{kind:'mr',policy,...fields})
+ await this.#workHead(policy,opts)
+ const latest=await this.#branch(policy.target,opts)
+ ensure(latest.protected&&latest.commit.id===policy.targetSha,'CONFLICT')
+ return this.#write(opts,current?'merge_requests/'+current.iid:'merge_requests',current?'PUT':'POST',current?fields:{...fields,source_branch:policy.name,target_branch:policy.target},data=>{
+ const result=parse(mr,data)
+ validate(result)
+ ensure((!current||result.id===current.id)&&result.title===title&&(result.description??'')===description)
+ return {iid:result.iid,sha:result.sha}
+ })
+ }
+}
+function effectKey(call:Invocation,action:string){
+ return createHash('sha256').update(JSON.stringify([call.target.instance,call.target.projectId,call.scope.batchId,action])).digest('hex')
+}
+// Supplied by authoritative branch ownership records, never by the model.
+export interface WorkBranch {
+ name:string;ownerId:string;expected:string;target:string;targetSha:string
+ repair?:{pipelineId:string;iid:string;generation:string}
+}
+// Must persist patch and consume a unique durable effect grant before I/O,
+// including a bounded repair slot when applicable. Reject prior/unknown attempts.
+export type Reserve=(call:Invocation,key:string,intent:
+ |{kind:'publish';policy:WorkBranch;files:SourceFile[]}
+ |{kind:'mr';policy:WorkBranch;title:string;description:string}
+ |{kind:'reply';target:ReplyTarget;body:string})=>Promise<void>
+// A trusted Git transport must atomically compare the ref, enforce bot ownership
+// and protection, and fast-forward only. GitLab REST file CAS is insufficient.
+export interface AtomicPublisher {
+ atomicExpectedHead:true
+ commit(input:{binding:Binding;branch:string;expected:string;ownerId:string;files:SourceFile[];key:string;signal:AbortSignal}):Promise<{branch:string;old:string;sha:string}>
+}

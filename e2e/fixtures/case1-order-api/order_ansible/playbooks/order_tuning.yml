@@ -1,0 +1,20 @@
+- hosts: order_prod
+  gather_facts: false
+  any_errors_fatal: true
+  vars:
+    max_export_workers: 4
+  tasks:
+    - name: Confirm the single approved order host
+      ansible.builtin.assert:
+        that:
+          - ansible_play_hosts_all == ['target-node-01']
+          - max_export_workers in [4, 8]
+    - name: Apply worker limit
+      ansible.builtin.lineinfile:
+        path: /etc/order-api/node.conf
+        regexp: '^max_export_workers='
+        line: "max_export_workers={{ max_export_workers }}"
+    - name: Observe effective setting
+      ansible.builtin.command: grep -x max_export_workers={{ max_export_workers }} /etc/order-api/node.conf
+      changed_when: false
+      when: not ansible_check_mode

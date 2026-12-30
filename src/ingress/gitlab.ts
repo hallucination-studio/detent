@@ -12,17 +12,19 @@ const hooks = {
 const object = z.record(z.string(), z.unknown())
 const version = z.string().regex(/^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d{1,9})?(?: UTC|Z|[+-]\d\d:\d\d)$/)
   .refine(v => Number.isFinite(Date.parse(v.replace(' UTC','Z').replace(' ','T'))))
-const explicitInvocation = /^@detent[ \t]+([a-z][a-z0-9_-]{0,62})(?:[ \t]+([A-Za-z0-9_.\/-]{1,128}))?$/
-const naturalInvocation = /^@detent[ \t]+(\S[\s\S]{0,4095})$/
+const invocationPrefix = /^@detent[ \t]+/
+const explicitCommand = /^([a-z][a-z0-9_-]{0,62})(?:[ \t]+([A-Za-z0-9_.\/-]{1,128}))?$/
 
 export function parseInvocation(text: string): { action: string; target?: string; instruction: string } | null {
-  const explicit = explicitInvocation.exec(text)
+  const prefix = invocationPrefix.exec(text)
+  if (!prefix) return null
+  const body = text.slice(prefix[0].length)
+  if (body.length > 4096 || !/^\S/.test(body)) return null
+
+  // Command syntax classifies the body; it does not gate natural-language intake.
+  const explicit = explicitCommand.exec(body)
   if (explicit) return { action: explicit[1]!, target: explicit[2], instruction: text }
-  const natural = naturalInvocation.exec(text)
-  if (!natural) return null
-  const body = natural[1]!.trim()
-  if (!body) return null
-  return { action: 'instruct', instruction: body }
+  return { action: 'instruct', instruction: body.trimEnd() }
 }
 
 export interface HumanRequest {

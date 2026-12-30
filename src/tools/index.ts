@@ -179,10 +179,12 @@ export function registerTools(ctx: Context, deps: ToolDeps, isLive: (candidate: 
       ensure(!call.grant.paths || a.patch.every(f=>call.grant.paths!.includes(f.path)))
       const writes = bound(deps.mutations)
       const gitlab = client(call)
+      const publisher = writes.publisher?.(call.target)
+      ensure(publisher?.atomicExpectedHead === true, 'CAS_REQUIRED')
       const policy = await branch(call,a.sha)
       const provisioned = await gitlab.ensureWorkBranch(call,policy)
       ensure(provisioned.name===policy.name&&provisioned.expected===a.sha,'CONFLICT')
-      return mutate(call,writes,reserve=>gitlab.publish(call,provisioned,a.patch,reserve,writes.publisher?.(call.target)))
+      return mutate(call,writes,reserve=>gitlab.publish(call,provisioned,a.patch,reserve,publisher))
     })
   register('upsert_mr','Create or update a bot merge request with pinned source and target.',
     mrInput,z.strictObject({iid:decimal,sha}),a=>a.sha,async (call,a)=>{

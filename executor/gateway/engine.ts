@@ -12,8 +12,8 @@ import { executeHttpExchange, scrub, type ExchangeResult, type WriteGuards } fro
 import { EphemeralSecretStore } from '../exchange/secrets.ts';
 import { executeSqlRead } from '../exchange/sql.ts';
 import { executeSsh } from '../exchange/ssh.ts';
-import { listServiceSummaries, mintEphemeralSshCredential, type CarrierHooks, type KeyringRegistry,
-  type ResolvedService } from '../keyring/index.ts';
+import { listServiceSummaries, mintEphemeralSshCredential, MissingMintParameterError, type CarrierHooks,
+  type KeyringRegistry, type ResolvedService } from '../keyring/index.ts';
 import { assertSafeJsonValue, canonical, code, digest, getJsonPointer, type Seals, type SealLockLease } from '../seal.ts';
 import { grantFor, targetDigest } from './authority.ts';
 import { classifyRequest, isHubRepo, type HubRepoIds } from './classifier.ts';
@@ -337,6 +337,11 @@ export class RatchetGateway implements GatewayService {
       const candidate = [error instanceof Error && error.message, err?.code, err?.cause?.code].find(safeCode);
       const reason = candidate && redactSecretsOnly(candidate, currentSecrets()) === candidate ? candidate : 'EXCHANGE_FAILED';
       console.warn('GATEWAY_EXCHANGE_FAILED', JSON.stringify({ serviceId: r.serviceId, carrier: r.carrier, read, reason }));
+      if (error instanceof MissingMintParameterError) {
+        return denied(reason, ...error.params.map(name => ({
+          path: 'request.mintParams.' + name, code: reason, message: 'Missing mint parameter: ' + name,
+        })));
+      }
       return denied(reason);
     }
   }

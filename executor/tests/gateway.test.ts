@@ -211,7 +211,10 @@ it('reports a missing SSH mint parameter without contacting the issuer', async c
   const { gateway } = setup(ctx, { keyring: registry, fetch });
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const reason = 'INVALID_MINT_PARAMETER';
-  expect(await gateway.dispatch(owner, 's', ssh('uptime'))).toEqual({ outcome: 'denied', tier: 'DENY', reason });
+  expect(await gateway.dispatch(owner, 's', ssh('uptime'))).toEqual({
+    outcome: 'denied', tier: 'DENY', reason,
+    issues: [{ path: 'request.mintParams.assetId', code: reason, message: 'Missing mint parameter: assetId' }],
+  });
   expect(fetch).not.toHaveBeenCalled();
   expect(warn).toHaveBeenCalledExactlyOnceWith('GATEWAY_EXCHANGE_FAILED',
     JSON.stringify({ serviceId: 'ssh', carrier: 'ssh', read: true, reason }));

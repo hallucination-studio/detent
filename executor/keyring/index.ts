@@ -177,6 +177,13 @@ export function listServiceSummaries(keyring: KeyringRegistry, ceiling: Classifi
   });
 }
 
+export class MissingMintParameterError extends Error {
+  constructor(readonly params: readonly string[]) { super('INVALID_MINT_PARAMETER'); }
+}
+
+const isValidMintParam = (params: Record<string, unknown>, key: string) =>
+  Object.hasOwn(params, key) && ['string', 'number', 'boolean'].includes(typeof params[key]);
+
 // Only the host template chooses the issuer fields. Values never become URL or header fragments.
 function mintBody(value: unknown, params: Record<string, unknown>): unknown {
   if (Array.isArray(value)) return value.map(v => mintBody(v, params));
@@ -185,8 +192,7 @@ function mintBody(value: unknown, params: Record<string, unknown>): unknown {
   if (typeof value !== 'string') return value;
   const key = MINT_PLACEHOLDER_RE.exec(value)?.[1];
   if (!key) return value;
-  if (!Object.hasOwn(params, key) || !['string', 'number', 'boolean'].includes(typeof params[key]))
-    throw Error('INVALID_MINT_PARAMETER');
+  if (!isValidMintParam(params, key)) throw new MissingMintParameterError([key]);
   return params[key];
 }
 
@@ -196,6 +202,8 @@ export async function mintEphemeralSshCredential(service: ResolvedService, issue
   if (service.kind !== 'ssh' || service.auth.kind !== 'http-minted-ephemeral' ||
       issuerService.kind !== 'http' || service.auth.issuerServiceId !== issuerService.id) throw Error('INVALID_ISSUER');
   const a = service.auth;
+  const missing = extractMintParams(a.bodyTemplate).filter(key => !isValidMintParam(mintParams, key));
+  if (missing.length) throw new MissingMintParameterError(missing);
   const doc = await issueCredential(issuerService, a.mintPath, mintBody(a.bodyTemplate, mintParams), a.credentialClass, timeoutMs);
   const user = getJsonPointer(doc, a.usernamePath);
   const password = a.passwordPaths.map(p => getJsonPointer(doc, p)).find(v => typeof v === 'string' && v.trim());

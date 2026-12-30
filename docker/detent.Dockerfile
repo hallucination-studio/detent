@@ -48,9 +48,9 @@ COPY --from=static-assets /assets/ ./
 COPY --from=builder /app/dist/ dist/
 RUN chmod a+rX,a-w /app
 USER node
-RUN node --input-type=module -e "import { mkdtempSync, rmSync } from 'node:fs'; \
-  import { stageSkills } from './dist/executor/lab/skills.js'; \
-  const dir = mkdtempSync('/tmp/detent-skills-'); stageSkills(dir); rmSync(dir, { recursive: true })"
+RUN node --input-type=module -e "import { cpSync, mkdtempSync, rmSync } from 'node:fs'; \
+  const dir = mkdtempSync('/tmp/detent-skills-'); cpSync('./dist/colleague/skills', dir, { recursive: true }); rmSync(dir, { recursive: true }); \
+  await Promise.all(['executor/main','colleague/profile','channels/gitlab/main','effects/src/kill-switch-server','runtime/src/runtime/main'].map(p => import('./dist/'+p+'.js')))"
 ENV NODE_ENV=production HOST=0.0.0.0 PORT=3001 TMPDIR=/tmp
 EXPOSE 3001
 CMD ["node", "dist/effects/src/kill-switch-server.js"]

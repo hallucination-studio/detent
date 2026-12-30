@@ -134,7 +134,7 @@ rollout:
       for i in $(seq 1 50); do state "$revision" "$digest" && break; sleep .1; done
       state "$revision" "$digest"
       test "$(readlink "/proc/$pid/exe")" = "$PWD/$revision.bin"
-      test "$previous" = bootstrap || echo "$version" >>rollouts
+      echo "$version" >>rollouts
       echo "$revision $digest $pid" >next
       mv next current
       '''

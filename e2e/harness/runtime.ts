@@ -9,6 +9,7 @@ import mysql from 'mysql2/promise'
 import { createGitLabClient, ACTORS, type Actor, type GitLab } from './gitlab.js'
 import { redactedErrorMessage, redactText, waitFor } from './observe.js'
 import type { Stack } from './stack.js'
+import { loadConfig } from '../../src/config.js'
 
 export interface Harness {
   stack: Stack
@@ -287,6 +288,13 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
     })
 
   const serviceEntry = options.serviceEntry ?? resolve(process.cwd(), 'dist/src/main.js')
+  // The existing stack owns the bridge; this harness registers only project hooks.
+  const hookOrigin = new URL(baseEnv.E2E_GITLAB_WEBHOOK_ORIGIN ?? (options.stack.mode === 'remote-ssh'
+    ? `http://${options.stack.remoteHost}:${options.stack.ports.remoteWebhook}`
+    : options.stack.webhookOrigin))
+  if (!['http:', 'https:'].includes(hookOrigin.protocol) || hookOrigin.href !== hookOrigin.origin + '/') {
+    throw new Error('Invalid GitLab-visible webhook origin')
+  }
 
   let tempDir: string | undefined
   let child: ChildProcess | undefined
@@ -345,7 +353,23 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
       database: prepared.env.DETENT_MYSQL_DATABASE || options.stack.mysqlDatabase,
       user: prepared.env.DETENT_MYSQL_USER || options.stack.mysqlUser,
     }
-    const listenPort = Number(prepared.env.DETENT_PORT || options.stack.ports.localWebhook)
+    let config: ReturnType<typeof loadConfig>
+    try {
+      config = loadConfig(prepared.env)
+      if (!config.modelConfig.apiKeyEnv || !prepared.env[config.modelConfig.apiKeyEnv]?.trim()) {
+        throw new Error('Missing required real model credential')
+      }
+      if (config.enrollments.some(binding => binding.instance !== options.stack.gitlabOrigin)) {
+        throw new Error('Enrollment is outside the reusable GitLab stack')
+      }
+    } catch (error) {
+      await stop()
+      throw error
+    }
+    const listenPort = config.port
+
+    // Credentials for owners, observers, and runners stay outside the daemon.
+    for (const key of Object.keys(prepared.env)) if (key.startsWith('E2E_')) delete prepared.env[key]
 
     let earlyExit: { code: number | null; signal: NodeJS.Signals | null } | undefined
     const proc = spawn(process.execPath, [serviceEntry], {
@@ -363,6 +387,7 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
     const startupAbort = new AbortController()
     const onParentAbort = () => startupAbort.abort()
     options.signal.addEventListener('abort', onParentAbort, { once: true })
+    if (options.signal.aborted) onParentAbort()
     try {
       await waitFor(
         async () => {
@@ -385,6 +410,19 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
           intervalMs: 250,
         },
       )
+      const hookSecrets = JSON.parse(await readFile(prepared.hooksFile, 'utf8')) as Record<string, string[]>
+      for (const binding of config.enrollments) {
+        const url = new URL(`/hooks/gitlab/${binding.installationId}`, hookOrigin).href
+        const hook = await gitlab.request<{id: number; url: string}>('root_owner', 'POST',
+          `/projects/${binding.projectId}/hooks`, { signal: startupAbort.signal, body: {
+            url, token: hookSecrets[binding.installationId]![0], enable_ssl_verification: true,
+            push_events: true, pipeline_events: true, merge_requests_events: true,
+            issues_events: true, note_events: true, job_events: true,
+          } })
+        if (hook.status !== 201 || hook.data?.url !== url || !Number.isSafeInteger(hook.data.id)) {
+          throw new Error(`GitLab project hook registration failed (${hook.status})`)
+        }
+      }
     } catch (error) {
       await stop()
       throw error
@@ -402,10 +440,13 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
 
     if (normalizedScope === 'events' || normalizedScope === 'ingress') {
       const [rows] = await pool.execute(
-        `SELECT id, kind, origin, state, reason, policy_sha, attempts, conflicted, received_at
-           FROM ingress_event
-          WHERE instance_id = ? AND project_id = ?
-          ORDER BY id DESC
+        `SELECT e.id, e.kind, e.origin, e.state, e.reason, e.policy_sha AS policyRevision, e.attempts,
+                e.conflicted, e.received_at, e.payload->>'$.providerObject.id' AS providerId,
+                e.payload->>'$.status' AS status, w.state AS delivery, w.outcome,
+                w.admission_sha AS workRevision
+           FROM ingress_event e LEFT JOIN wake_delivery w ON w.event_id = e.id
+          WHERE e.instance_id = ? AND e.project_id = ?
+          ORDER BY e.id DESC
           LIMIT 50`,
         [instance, projectId],
       )
@@ -486,7 +527,7 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
     if (stopping) return
     stopping = true
     try {
-      if (child && child.exitCode === null && !child.killed) {
+      if (child && child.exitCode === null && child.signalCode === null && child.pid !== undefined && !child.killed) {
         const proc = child
         child = undefined
         const exited = new Promise<void>(resolvePromise => {

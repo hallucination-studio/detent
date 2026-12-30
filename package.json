@@ -14,7 +14,8 @@
     "check": "npm run typecheck && npm run build && npm test",
     "start": "node dist/src/main.js",
     "detent": "tsx src/cli.ts",
-    "e2e": "node dist/e2e/cli.js"
+    "e2e": "node dist/e2e/cli.js",
+    "e2e:run": "npm run build && node dist/e2e/cli.js"
   },
   "dependencies": {
     "@deepseek-ai/cordis": "4.2.1",

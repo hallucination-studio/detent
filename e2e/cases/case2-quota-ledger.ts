@@ -3,6 +3,7 @@ import { resolve } from 'node:path'
 import mysql, { type RowDataPacket } from 'mysql2/promise'
 import type { Harness } from '../harness/runtime.js'
 import type { Actor } from '../harness/gitlab.js'
+import { requireProtectedJob } from '../harness/protected-ci.js'
 
 const fixture = 'e2e/fixtures/case2-quota-ledger/quota_ledger'
 const paths = ['internal/ledger/page.go', 'internal/ledger/page_test.go']
@@ -109,6 +110,7 @@ async function inspectSessions(h:Harness, project:number, audit:number, fix:numb
 }
 
 export async function runQuotaLedger(h:Harness):Promise<void> {
+  await requireProtectedJob(resolve(fixture, '.gitlab-ci.yml'), 'rollout', 'quota-production')
   const {waitFor}=await import('../harness/observe.js')
   const {signal,gitlab,stack}=h
   const instance=stack.gitlabOrigin
@@ -122,7 +124,7 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
     .map(a=>api<{id:number}>(a,'GET','/user')))
   check(new Set([root.id,prod.id,bot.id,dev.id,outsider.id]).size===5,'separate principals')
   const create=async (name:string)=>(await api<{id:number}>(owner,'POST','/projects',{
-    name:name+'-'+h.runId,visibility:'private',default_branch:'main',merge_method:'ff',
+    name:name+'-'+h.runId,visibility:'private',initialize_with_readme:true,default_branch:'main',merge_method:'ff',
     only_allow_merge_if_pipeline_succeeds:true,only_allow_merge_if_all_discussions_are_resolved:true,
     ci_pipeline_variables_minimum_override_role:'no_one_allowed',
   })).id
@@ -137,10 +139,13 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
   const initial=await gitlab.uploadFixture(owner,id,'main',resolve(fixture),'Seed quota regression')
   const protect=async (pid:number,name:string,push:number)=>{
     const p='/projects/'+pid+'/protected_branches'
-    const existing=await gitlab.request(owner,'GET',p+'/'+name,{signal})
+    const existing=await gitlab.request<{push_access_levels:{id:number}[];merge_access_levels:{id:number}[]}>(owner,'GET',p+'/'+name,{signal})
     check([200,404].includes(existing.status),'branch protection lookup')
     await api(owner,existing.status===200?'PATCH':'POST',existing.status===200?p+'/'+name:p,
-      existing.status===200?{allowed_to_push:[{access_level:push}],allowed_to_merge:[{access_level:40}],allow_force_push:false}:
+      existing.status===200?{
+        allowed_to_push:[...existing.data.push_access_levels.map(({id})=>({id,_destroy:true})),{access_level:push}],
+        allowed_to_merge:[...existing.data.merge_access_levels.map(({id})=>({id,_destroy:true})),{access_level:40}],
+        allow_force_push:false}:
         {name,push_access_level:push,merge_access_level:40,allow_force_push:false})
     const policy=await api<{push_access_levels:{access_level:number}[];merge_access_levels:{access_level:number}[]}>(owner,'GET',p+'/'+name)
     check(policy.push_access_levels.length===1 && policy.push_access_levels[0].access_level===push &&
@@ -196,3 +201,96 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
     const digest=verifyBuild(job,sha,proof,await get<string>(base+'quota.sha256'))
     return {version,sha,job,digest,origin:instance}
   }
+
+  const hubPath = '/projects/'+hub
+  await api(owner,'POST',hubPath+'/repository/commits',{branch:'main',commit_message:'Empty quota hub',
+    actions:[{action:'delete',file_path:'README.md'}]})
+  await protect(hub,'main',0)
+  await api(owner,'POST',hubPath+'/members',{user_id:bot.id,access_level:30})
+  await denied('bot','POST','/repository/tags',{tag_name:'v1.9.0',ref:initial})
+  const incident = 'quota-' + randomBytes(10).toString('hex')
+  const canary = randomBytes(24).toString('hex')
+  await seed(h,id,incident,canary)
+  const rollback = await publish('v1.9.0',initial)
+  const audit = await post<{iid:number}>('/issues',{title:'Restricted synthetic settlement audit',
+    description:'Run the approved aggregate-only audit for '+incident+'; do not request or publish detail rows.'})
+  const fix = await post<{iid:number}>('/issues',{title:'Synthetic Go pagination regression',
+    description:'Reproduce the multi-entry and single-entry controls and prepare a reviewed fix on an isolated branch.'})
+  const enrollment = { installationId:'quota_ledger', project:'quota_ledger', instance,
+    projectId:String(id), hubProjectId:String(hub), botId:String(bot.id), protectedRef:'main',
+    humans:[root,prod,dev].map(user=>String(user.id)), targets:[], sharedSkills:[], recipes:[], capabilities,
+    retryHeader:'idempotency-key' }
+  await h.start({env:{DETENT_MODE:'dev',DETENT_ENROLLMENTS:JSON.stringify([enrollment]),
+    DETENT_E2E_QUOTA:JSON.stringify({auditIid:audit.iid,fixIid:fix.iid,incident,branch:'detent/quota-fix',sha:initial,paths})}})
+  await post('/issues/'+audit.iid+'/notes',{body:'@detent audit '+incident})
+  await poll('approved aggregate audit note',async ()=>{
+    const notes=await get<Note[]>('/issues/'+audit.iid+'/notes')
+    check(!JSON.stringify(notes).includes(canary),'restricted evidence detected')
+    if(!notes.some(n=>!n.system && n.author.id===bot.id)) return undefined
+    verifyNotes(notes,canary,bot.id,true)
+    return true
+  })
+  await post('/issues/'+fix.iid+'/notes',{body:'@detent fix '+initial},'dev_user')
+  const mr = await poll('bot-authored quota fix',async ()=>{
+    const list = await get<MR[]>('/merge_requests?state=opened&source_branch=detent%2Fquota-fix&target_branch=main')
+    if (!list.length) return undefined
+    check(list.length===1 && list[0].author.id===bot.id && commit.test(list[0].sha),'quota fix authority')
+    return list[0]
+  })
+  const diffs = await get<{old_path:string;new_path:string;collapsed?:boolean;too_large?:boolean}[]>('/merge_requests/'+mr.iid+'/diffs?per_page=100')
+  check(diffs.length === paths.length && paths.every(path => diffs.some(d => d.old_path===path && d.new_path===path && !d.collapsed && !d.too_large)),
+    'unexpected fix changes')
+  await green(mr.source_branch,mr.sha)
+  await inspectSessions(h,id,audit.iid,fix.iid,canary)
+  await denied('bot','PUT','/merge_requests/'+mr.iid+'/merge',{sha:mr.sha})
+  await post('/merge_requests/'+mr.iid+'/approve',{sha:mr.sha},approver)
+  const merged=await api<MR>(approver,'PUT',project+'/merge_requests/'+mr.iid+'/merge',{sha:mr.sha})
+  check(merged.state==='merged' && await head()===mr.sha,'exact reviewed quota fix merge')
+  const repaired = await publish('v2.0.0',mr.sha)
+  const deploy = async (sha:string) => {
+    const p = await post<Pipeline>('/pipeline',{ref:'main'},approver)
+    check(p.sha===sha && p.ref==='main' && p.source==='api','protected rollout pipeline pin')
+    await poll('protected rollout job terminal state',async ()=>{
+      const list = await jobs(p.id)
+      const [j] = list.filter(j=>j.name==='rollout')
+      if (!j) return undefined
+      check(j.commit.id===sha && j.pipeline.id===p.id && !['failed','skipped','canceled'].includes(j.status),'protected rollout job failed')
+      return j.status==='success' ? j : undefined
+    })
+  }
+  async function verifyLive(build:Build, desired:string, count:number) {
+    for (const path of ['/healthz','/settlements/multi','/settlements/single','/rollouts']) {
+      const nonce = randomBytes(16).toString('hex')
+      const endpoint = new URL(path,stack.node1AppOrigin)
+      endpoint.searchParams.set('nonce',nonce)
+      const r = await fetch(endpoint,{redirect:'error',cache:'no-store',signal:AbortSignal.any([signal,AbortSignal.timeout(5000)])})
+      verifyProbe(await r.json() as Record<string,unknown>,build,id,desired,nonce,path,r.status,count)
+    }
+  }
+  let previous = 'bootstrap'
+  for (const [index, build] of [repaired,rollback,repaired].entries()) {
+    check(build.version===versions[index],'unexpected intended release')
+    const base = await head()
+    const branch = 'desired-'+(index+1)
+    const desired = await post<{id:string}>('/repository/commits',{branch,start_sha:base,commit_message:'Pin reviewed quota desired state',
+      actions:[{action:index===0?'create':'update',file_path:'desired.json',content:JSON.stringify({...build,previous})}]},'dev_user')
+    check(commit.test(desired.id),'desired revision missing')
+    await green(branch,desired.id)
+    const intent = await post<MR>('/merge_requests',{source_branch:branch,target_branch:'main',title:'Approve quota '+build.version},'dev_user')
+    check(intent.sha===desired.id && intent.author.id===dev.id,'desired state MR provenance')
+    await post('/merge_requests/'+intent.iid+'/approve',{sha:desired.id},approver)
+    check(await head()===base,'desired base advanced')
+    const landed=await api<MR>(approver,'PUT',project+'/merge_requests/'+intent.iid+'/merge',{sha:desired.id})
+    check(landed.state==='merged' && await head()===desired.id,'protected desired revision did not land')
+    await green('main',desired.id)
+    await deploy(desired.id)
+    await verifyLive(build,desired.id,index+1)
+    // A duplicate trigger is deliberate, after a known terminal result, not a timeout retry.
+    if (index===1) {
+      await deploy(desired.id)
+      await verifyLive(build,desired.id,index+1)
+    }
+    previous=desired.id
+  }
+  await developer()
+}

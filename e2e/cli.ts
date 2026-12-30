@@ -77,18 +77,9 @@ export function parseCliArgs(argv: readonly string[], env: NodeJS.ProcessEnv = p
 }
 
 async function loadCaseModule(name: CaseName): Promise<CaseRunner> {
-  if (name === 'order-api') {
-    const mod = (await import('./cases/order-api.js' as string)) as { runOrderApi?: unknown }
-    if (typeof mod.runOrderApi !== 'function') {
-      throw new Error('Case module ./cases/order-api.js does not export runOrderApi(h)')
-    }
-    return mod.runOrderApi as CaseRunner
-  }
-  const mod = (await import('./cases/quota-ledger.js' as string)) as { runQuotaLedger?: unknown }
-  if (typeof mod.runQuotaLedger !== 'function') {
-    throw new Error('Case module ./cases/quota-ledger.js does not export runQuotaLedger(h)')
-  }
-  return mod.runQuotaLedger as CaseRunner
+  return name === 'order-api'
+    ? (await import('./cases/case1-order-api.js')).runOrderApi
+    : (await import('./cases/case2-quota-ledger.js')).runQuotaLedger
 }
 
 export interface RunE2eResult {

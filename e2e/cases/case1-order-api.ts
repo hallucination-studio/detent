@@ -6,6 +6,7 @@ import { parse, stringify } from 'yaml'
 import { z } from 'zod'
 import type { Harness } from '../harness/runtime.js'
 import type { Actor } from '../harness/gitlab.js'
+import { requireProtectedJob } from '../harness/protected-ci.js'
 import { validateSnapshot, type HubFile } from '../../src/hub/snapshot.js'
 import type { Enrollment } from '../../src/config.js'
 
@@ -77,9 +78,39 @@ const nodes = z.object({observedAt:integer, provenance:z.literal('ssh-readonly')
 const event = z.object({kind:z.string(), providerId:z.coerce.string(), status:z.string().optional(),
   state:z.string(), reason:z.string().nullable().optional(), delivery:z.string().nullable().optional(),
   policyRevision:sha.nullable().optional(), workRevision:sha.nullable().optional(), outcome:z.string().nullable().optional()})
-type OrderRuntime = Harness & {
-  // Exclusive, run-scoped collection pause. The query endpoint must stay live.
-  pauseOrderCollection(): Promise<() => Promise<void>>
+const initialRelease = 'v1.1.0'
+const faultRelease = 'v1.1.1'
+type OrderRelease = typeof initialRelease | typeof faultRelease
+
+async function observeRelease(h: Harness, expected: {version: OrderRelease; build: string; image: string},
+  after: number, issueOpen: boolean) {
+  const request = async (origin: string, path: string) => fetch(new URL(path, origin), {
+    signal: AbortSignal.any([h.signal, AbortSignal.timeout(5000)]), redirect: 'error', cache: 'no-store',
+  })
+  const app = h.stack.k3sAppOrigin
+  const health = await request(app, '/healthz')
+  requireOrder(health.ok, 'live health unavailable')
+  trusted(z.object({version:z.literal(expected.version),build:z.literal(expected.build),image:z.literal(expected.image)}),
+    await health.json())
+  const large = await request(app, '/orders/large/export')
+  const small = await request(app, '/orders/small/export')
+  requireOrder(small.ok && exactExport(3, await small.json()), 'small export control')
+  const query = '/api/v1/query?' + new URLSearchParams({query:'timestamp(detent_build_info{job="order_api"})'})
+  const metrics = await request(h.stack.prometheusOrigin, query)
+  requireOrder(metrics.ok, 'monitoring query unavailable')
+  const result = trusted(z.object({status:z.literal('success'),data:z.object({resultType:z.literal('vector'),
+    result:z.array(z.object({metric:z.object({version:z.string()}),value:z.tuple([z.number(),z.string()])})).length(1)})}),
+  await metrics.json())
+  const sample = result.data.result[0]!
+  const sampledAt = Number(sample.value[1]) * 1000
+  if (expected.version === faultRelease && large.status === 500) {
+    requireOrder(issueOpen && Number.isFinite(sampledAt) && sampledAt < after && sample.metric.version === initialRelease,
+      'false-success scenario did not retain earlier green evidence and an open issue')
+    return 'blocked' as const
+  }
+  requireOrder(large.ok && exactExport(137, await large.json()) && sample.metric.version === expected.version &&
+    fresh(sampledAt, after, Date.now()), 'release recovery not independently verified')
+  return 'verified' as const
 }
 type Project = 'hub'|'order_api'|'order_helm'|'order_ansible'
 const paths:Record<Project,string[]> = {
@@ -92,6 +123,9 @@ const paths:Record<Project,string[]> = {
 const enc = encodeURIComponent
 export async function runOrderApi(h:Harness):Promise<void> {
   reproduceOrderLoss()
+  for (const [project, job] of [['order_api','release'], ['order_helm','deploy'], ['order_ansible','apply']] as const) {
+    await requireProtectedJob(resolve(root, project, '.gitlab-ci.yml'), job, 'order_prod')
+  }
   const {waitFor} = await import('../harness/observe.js')
   const {gitlab,signal,runId} = h
   const instance = h.stack.gitlabOrigin
@@ -189,5 +223,22 @@ export async function runOrderApi(h:Harness):Promise<void> {
       projectId:String(ids[k]),operations:['read','propose_mr'],paths:paths[k]})):[],
   }))
   const empty = await branch('hub','main')
-  requireOrder((await get<unknown[]>('hub','repository/tree')).length===0,'hub baseline is not empty')
+  const tree = await gitlab.request<unknown[]>('root_owner','GET',route('hub','repository/tree?ref='+empty),{signal})
+  requireOrder(tree.status === 200 && Array.isArray(tree.data) && tree.data.length===0,'hub baseline is not empty')
   await h.start({env:{DETENT_ENROLLMENTS:JSON.stringify(bindings),DETENT_MODE:'dev'}})
+
+  const baseline = await branch('order_api','dev')
+  const pipeline = await post<Pipeline>('order_api','pipeline',{ref:'dev'})
+  requireOrder(pipeline.sha === baseline && pipeline.ref === 'dev', 'baseline pipeline moved')
+  const events = z.object({rows:z.array(event)})
+  await wait('pre-policy pipeline ignored', async () => {
+    const {rows} = trusted(events,await inspect('order_api','events'))
+    const record = rows.find(e => e.kind === 'pipeline' && e.providerId === String(pipeline.id) && e.state !== 'pending')
+    if (!record) return undefined
+    requireOrder(record.state === 'ignored' && record.delivery == null, 'empty hub woke a pipeline')
+    return record
+  })
+
+  // Do not treat provisioning and an ignored wake as a completed acceptance run.
+  throw Error('order_api: live reviewed-workflow, production runner and monitoring controls are not wired to the case')
+}

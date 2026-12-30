@@ -7,6 +7,18 @@ import { createGitLabClient, validateGitLabApiPath } from '../../e2e/harness/git
 import { redactText, redactValue, waitFor } from '../../e2e/harness/observe.js'
 import { createHarness, prepareStartEnv } from '../../e2e/harness/runtime.js'
 import { DEFAULT_STACK_PORTS, parseStackConfig, reuseExistingStack } from '../../e2e/harness/stack.js'
+import {
+  ORDER_API_INSTANCE,
+  ORDER_API_JOB,
+  parseOptionalNodeSnapshot,
+  parseOrderApiGauge,
+  parseOrderApiInfo,
+  parseOrderHealthz,
+} from '../../e2e/cases/case1-order-api.js'
+import {
+  assertStrictQuotaGrants,
+  resolveQuotaIdentities,
+} from '../../e2e/cases/case2-quota-ledger.js'
 
 describe('observe: redaction and waitFor', () => {
   it('redacts tokens, headers, URL credentials, sensitive keys, and explicit secrets', () => {
@@ -287,5 +299,216 @@ describe('runtime and cli', () => {
     expect(result.failed[0]?.caseName).toBe('quota-ledger')
     expect(result.failed[0]?.error).toContain('[REDACTED]')
     expect(stops).toEqual(['ci-1-order', 'ci-1-quota'])
+  })
+})
+
+describe('case1-order-api: live observation helpers', () => {
+  const after = 1_700_000_000_000
+  const now = after + 10_000
+  const freshSec = String((after + 5_000) / 1000)
+  const makeVector = (metric: Record<string, string>, value: string) => ({
+    status: 'success',
+    data: { resultType: 'vector', result: [{ metric, value: [now / 1000, value] }] },
+  })
+
+  it('parses valid order_api_info sample and rejects wrong labels, version, or stale/invalid timestamps', () => {
+    const valid = makeVector({ job: ORDER_API_JOB, instance: ORDER_API_INSTANCE, version: 'v1.1.0' }, freshSec)
+    expect(parseOrderApiInfo(valid, { version: 'v1.1.0' }, { after, now })).toEqual({
+      job: ORDER_API_JOB,
+      instance: ORDER_API_INSTANCE,
+      version: 'v1.1.0',
+      sampledAtMs: after + 5_000,
+    })
+
+    // Wrong job / instance
+    expect(() =>
+      parseOrderApiInfo(
+        makeVector({ job: 'order_api', instance: ORDER_API_INSTANCE, version: 'v1.1.0' }, freshSec),
+        { version: 'v1.1.0' },
+        { after, now },
+      ),
+    ).toThrow(/job label/)
+    expect(() =>
+      parseOrderApiInfo(
+        makeVector({ job: ORDER_API_JOB, instance: 'other:9999', version: 'v1.1.0' }, freshSec),
+        { version: 'v1.1.0' },
+        { after, now },
+      ),
+    ).toThrow(/instance label/)
+
+    // Wrong or missing version
+    expect(() =>
+      parseOrderApiInfo(
+        makeVector({ job: ORDER_API_JOB, instance: ORDER_API_INSTANCE, version: 'v1.1.1' }, freshSec),
+        { version: 'v1.1.0' },
+        { after, now },
+      ),
+    ).toThrow(/version/)
+    expect(() =>
+      parseOrderApiInfo(
+        makeVector({ job: ORDER_API_JOB, instance: ORDER_API_INSTANCE }, freshSec),
+        {},
+        { after, now },
+      ),
+    ).toThrow(/version/)
+
+    // Stale (before after), too old (>30s), future (>now), and NaN timestamps
+    expect(() => parseOrderApiInfo(valid, {}, { after: after + 6_000, now })).toThrow(/stale/)
+    expect(() =>
+      parseOrderApiInfo(
+        makeVector({ job: ORDER_API_JOB, instance: ORDER_API_INSTANCE, version: 'v1.1.0' }, String((now - 31_000) / 1000)),
+        {},
+        { after: now - 60_000, now },
+      ),
+    ).toThrow(/stale/)
+    expect(() =>
+      parseOrderApiInfo(
+        makeVector({ job: ORDER_API_JOB, instance: ORDER_API_INSTANCE, version: 'v1.1.0' }, String((now + 1_000) / 1000)),
+        {},
+        { after, now },
+      ),
+    ).toThrow(/stale/)
+    expect(() =>
+      parseOrderApiInfo(
+        makeVector({ job: ORDER_API_JOB, instance: ORDER_API_INSTANCE, version: 'v1.1.0' }, 'NaN'),
+        {},
+        { after, now },
+      ),
+    ).toThrow(/invalid order_api_info timestamp/)
+
+    // Empty or ambiguous multi-series vector
+    expect(() => parseOrderApiInfo({ status: 'success', data: { resultType: 'vector', result: [] } })).toThrow(/invalid evidence/)
+    expect(() =>
+      parseOrderApiInfo({
+        status: 'success',
+        data: {
+          resultType: 'vector',
+          result: [
+            { metric: { job: ORDER_API_JOB, instance: ORDER_API_INSTANCE, version: 'v1.1.0' }, value: [now / 1000, freshSec] },
+            { metric: { job: ORDER_API_JOB, instance: ORDER_API_INSTANCE, version: 'v1.1.1' }, value: [now / 1000, freshSec] },
+          ],
+        },
+      }),
+    ).toThrow(/invalid evidence/)
+  })
+
+  it('validates /healthz payload, order_api gauge samples, and optional node snapshots', () => {
+    expect(parseOrderHealthz({ version: 'v1.1.0', request_timeout_seconds: 5, pid: 123 }, { version: 'v1.1.0', timeoutSeconds: 5 }))
+      .toEqual({ version: 'v1.1.0', request_timeout_seconds: 5, pid: 123 })
+    expect(() => parseOrderHealthz({ version: 'v1.1.1', request_timeout_seconds: 5, pid: 123 }, { version: 'v1.1.0' }))
+      .toThrow(/version/)
+    expect(() => parseOrderHealthz({ version: 'v1.1.0', request_timeout_seconds: 5 })).toThrow(/invalid evidence/)
+
+    expect(parseOrderApiGauge(
+      makeVector({ job: ORDER_API_JOB, instance: ORDER_API_INSTANCE }, '1'),
+      { label: 'order_api_healthy' },
+    )).toEqual({ value: 1 })
+    expect(() => parseOrderApiGauge(
+      makeVector({ job: 'wrong', instance: ORDER_API_INSTANCE }, '1'),
+      { label: 'order_api_healthy' },
+    )).toThrow(/job label/)
+
+    const skipped = parseOptionalNodeSnapshot(undefined, after, now)
+    expect(skipped.status).toBe('skipped')
+    if (skipped.status === 'skipped') {
+      expect(skipped.diagnostic).toContain('E2E_NODE_SNAPSHOT')
+    }
+    expect(() => parseOptionalNodeSnapshot('{bad json', after, now)).toThrow(/not valid JSON/)
+    const validSnap = JSON.stringify({
+      observedAt: after + 2_000,
+      provenance: 'ssh-readonly',
+      order_prod: { host: 'target-node-01', workers: 2 },
+      payments_prod: { host: 'target-node-02', configSha256: 'a'.repeat(64), build: 'b1' },
+      node1KeyDeniedOnNode2: true,
+    })
+    expect(parseOptionalNodeSnapshot(validSnap, after, now).status).toBe('verified')
+    expect(() => parseOptionalNodeSnapshot(validSnap, after + 5_000, now)).toThrow(/stale/)
+  })
+})
+
+describe('case2-quota-ledger: identity resolution and strict grants', () => {
+  it('prefers explicit E2E_QUOTA_* overrides, rejects partial/duplicate configs, and provisions missing roles', () => {
+    const provisioned = resolveQuotaIdentities({}, { hasAdminCreds: true, generatePassword: () => 'pw-gen' })
+    expect(provisioned.SEED).toEqual({ user: 'detent_quota_seed', password: 'pw-gen', provisioned: true })
+    expect(provisioned.AUDIT).toEqual({ user: 'detent_quota_audit', password: 'pw-gen', provisioned: true })
+    expect(provisioned.OBSERVER).toEqual({ user: 'detent_quota_observer', password: 'pw-gen', provisioned: true })
+
+    const mixed = resolveQuotaIdentities(
+      { E2E_QUOTA_AUDIT_USER: 'custom_audit', E2E_QUOTA_AUDIT_PASSWORD: 'custom-password' },
+      { hasAdminCreds: true, generatePassword: () => 'pw-gen' },
+    )
+    expect(mixed.AUDIT).toEqual({ user: 'custom_audit', password: 'custom-password', provisioned: false })
+    expect(mixed.SEED.provisioned).toBe(true)
+
+    expect(() => resolveQuotaIdentities({ E2E_QUOTA_AUDIT_USER: 'only_user' }, { hasAdminCreds: true }))
+      .toThrow(/partial/)
+    expect(() => resolveQuotaIdentities({}, { hasAdminCreds: false }))
+      .toThrow(/admin stack credentials/)
+    expect(() =>
+      resolveQuotaIdentities(
+        {
+          E2E_QUOTA_SEED_USER: 'same_user',
+          E2E_QUOTA_SEED_PASSWORD: 'pw1',
+          E2E_QUOTA_AUDIT_USER: 'same_user',
+          E2E_QUOTA_AUDIT_PASSWORD: 'pw2',
+        },
+        { hasAdminCreds: true },
+      ),
+    ).toThrow(/dedicated quota identities/)
+  })
+
+  it('enforces strict least-privilege SHOW GRANTS for SEED, AUDIT, and OBSERVER', () => {
+    expect(() =>
+      assertStrictQuotaGrants('SEED', [
+        'GRANT USAGE ON *.* TO `seed`@`%`',
+        'GRANT INSERT ON `quota_billing`.`settlements` TO `seed`@`%`',
+      ], 'detent'),
+    ).not.toThrow()
+    expect(() =>
+      assertStrictQuotaGrants('SEED', [
+        'GRANT USAGE ON *.* TO `seed`@`%`',
+        'GRANT INSERT, SELECT ON `quota_billing`.`settlements` TO `seed`@`%`',
+      ], 'detent'),
+    ).toThrow(/seed privileges/)
+
+    expect(() =>
+      assertStrictQuotaGrants('AUDIT', [
+        'GRANT USAGE ON *.* TO `audit`@`%`',
+        'GRANT SELECT ON `quota_billing`.`settlement_audit_aggregate` TO `audit`@`%`',
+      ], 'detent'),
+    ).not.toThrow()
+    expect(() =>
+      assertStrictQuotaGrants('AUDIT', [
+        'GRANT USAGE ON *.* TO `audit`@`%`',
+        'GRANT SELECT ON `quota_billing`.`settlements` TO `audit`@`%`',
+      ], 'detent'),
+    ).toThrow(/audit privileges/)
+    expect(() =>
+      assertStrictQuotaGrants('AUDIT', [
+        'GRANT USAGE ON *.* TO `audit`@`%`',
+        'GRANT SELECT ON `quota_billing`.`settlement_audit_aggregate` TO `audit`@`%` WITH GRANT OPTION',
+      ], 'detent'),
+    ).toThrow(/excessive/)
+
+    expect(() =>
+      assertStrictQuotaGrants('OBSERVER', [
+        'GRANT USAGE ON *.* TO `obs`@`%`',
+        'GRANT SELECT ON `detent`.`thread_route` TO `obs`@`%`',
+        'GRANT SELECT ON `detent`.`dsh_session` TO `obs`@`%`',
+        'GRANT SELECT ON `detent`.`dsh_event` TO `obs`@`%`',
+      ], 'detent'),
+    ).not.toThrow()
+    expect(() =>
+      assertStrictQuotaGrants('OBSERVER', [
+        'GRANT USAGE ON *.* TO `obs`@`%`',
+        'GRANT SELECT ON `detent`.* TO `obs`@`%`',
+      ], 'detent'),
+    ).toThrow(/observer privileges/)
+    expect(() =>
+      assertStrictQuotaGrants('OBSERVER', [
+        'GRANT USAGE ON *.* TO `obs`@`%`',
+        'GRANT SELECT ON `detent`.`thread_route` TO `obs`@`%`',
+      ], 'detent'),
+    ).toThrow(/observer privileges/)
   })
 })

@@ -4,6 +4,7 @@ import mysql, { type RowDataPacket } from 'mysql2/promise'
 import type { Harness } from '../harness/runtime.js'
 import type { Actor } from '../harness/gitlab.js'
 import { requireProtectedJob } from '../harness/protected-ci.js'
+import { stackCredentials } from '../harness/stack.js'
 
 const fixture = 'e2e/fixtures/case2-quota-ledger/quota_ledger'
 const paths = ['internal/ledger/page.go', 'internal/ledger/page_test.go']
@@ -59,11 +60,177 @@ export function verifyProbe(data:Record<string,unknown>, build:Build, project:nu
     data.count===(path.endsWith('multi') ? 137 : 1) && data.verified===!affected,'settlement control')
 }
 
+export type QuotaRole = 'SEED' | 'AUDIT' | 'OBSERVER'
+export type QuotaIdentity = { user: string; password: string; provisioned: boolean }
+export type QuotaIdentities = Record<QuotaRole, QuotaIdentity>
+
+const QUOTA_ROLES: readonly QuotaRole[] = ['SEED', 'AUDIT', 'OBSERVER']
+const DEFAULT_QUOTA_USERS: Record<QuotaRole, string> = {
+  SEED: 'detent_quota_seed',
+  AUDIT: 'detent_quota_audit',
+  OBSERVER: 'detent_quota_observer',
+}
+const SQL_IDENT = /^[a-zA-Z0-9_]{1,32}$/
+const OBSERVER_TABLES = ['thread_route', 'dsh_session', 'dsh_event'] as const
+
+function safeIdent(name: string, label: string): string {
+  check(SQL_IDENT.test(name), 'invalid ' + label)
+  return name
+}
+
+/**
+ * Resolve SEED/AUDIT/OBSERVER credentials.
+ * Explicit E2E_QUOTA_* overrides remain authoritative; partial overrides fail closed.
+ * Missing role pairs are provisioned as least-privilege fixture accounts when admin credentials exist.
+ */
+export function resolveQuotaIdentities(
+  env: NodeJS.ProcessEnv,
+  options: { hasAdminCreds: boolean; generatePassword?: () => string },
+): QuotaIdentities {
+  const gen = options.generatePassword ?? (() => randomBytes(24).toString('base64url'))
+  const result = {} as QuotaIdentities
+  for (const role of QUOTA_ROLES) {
+    const user = env['E2E_QUOTA_' + role + '_USER']?.trim()
+    const password = env['E2E_QUOTA_' + role + '_PASSWORD']
+    check(Boolean(user) === Boolean(password), 'partial E2E_QUOTA_' + role + ' override rejected')
+    if (user && password) {
+      check(SQL_IDENT.test(user), 'invalid E2E_QUOTA_' + role + '_USER')
+      result[role] = { user, password, provisioned: false }
+    } else {
+      check(options.hasAdminCreds, 'dedicated quota identities or admin stack credentials required')
+      result[role] = { user: DEFAULT_QUOTA_USERS[role], password: gen(), provisioned: true }
+    }
+  }
+  check(new Set(QUOTA_ROLES.map(role => result[role].user)).size === QUOTA_ROLES.length,
+    'dedicated quota identities required')
+  return result
+}
+
+/**
+ * Enforce strict least-privilege SHOW GRANTS invariants for SEED, AUDIT, and OBSERVER,
+ * including pre-existing accounts supplied via explicit overrides.
+ */
+export function assertStrictQuotaGrants(role: QuotaRole, rawGrants: readonly string[], observerDb: string): void {
+  const db = safeIdent(observerDb, 'observer database')
+  const grants = rawGrants.map(g => g.replaceAll('`', '').trim())
+  check(grants.length > 0, role.toLowerCase() + ' grants missing')
+  check(grants.every(g => !/WITH GRANT OPTION/i.test(g) && !/\bALL PRIVILEGES\b/i.test(g)),
+    role.toLowerCase() + ' privileges excessive')
+  if (role === 'SEED') {
+    check(
+      grants.some(g => g.startsWith('GRANT INSERT ON quota_billing.settlements TO ')) &&
+      grants.every(g => /^GRANT (USAGE ON \*\.\*|INSERT ON quota_billing\.settlements) TO /.test(g)),
+      'seed privileges',
+    )
+  } else if (role === 'AUDIT') {
+    check(
+      grants.some(g => g.startsWith('GRANT SELECT ON quota_billing.settlement_audit_aggregate TO ')) &&
+      grants.every(g => /^GRANT (USAGE ON \*\.\*|SELECT ON quota_billing\.settlement_audit_aggregate) TO /.test(g)),
+      'audit privileges',
+    )
+  } else {
+    const tableUnion = OBSERVER_TABLES.join('|')
+    const allowed = new RegExp(`^GRANT (USAGE ON \\*\\.\\*|SELECT ON ${db}\\.(?:${tableUnion})) TO `)
+    check(
+      OBSERVER_TABLES.every(t => grants.some(g => g.startsWith(`GRANT SELECT ON ${db}.${t} TO `))) &&
+      grants.every(g => allowed.test(g)),
+      'observer privileges',
+    )
+  }
+}
+
+async function readGrants(db: mysql.Connection): Promise<string[]> {
+  const [permissions] = await db.query<RowDataPacket[]>('SHOW GRANTS')
+  return permissions.map(r => String(Object.values(r)[0]))
+}
+
+/**
+ * Idempotently provision quota_billing.settlements, the aggregate-only view
+ * quota_billing.settlement_audit_aggregate (excluding detail_canary), and any
+ * non-overridden SEED/AUDIT/OBSERVER accounts using admin stackCredentials.
+ */
+export async function provisionQuotaDatabase(h: Harness, env: NodeJS.ProcessEnv = process.env): Promise<QuotaIdentities> {
+  const adminUser = env.E2E_MYSQL_ADMIN_USER?.trim() || h.stack.mysqlUser
+  const adminPassword = env.E2E_MYSQL_ADMIN_PASSWORD?.trim() || env.E2E_MYSQL_PASSWORD?.trim() || stackCredentials(h.stack)?.mysqlPassword
+  const hasAdminCreds = Boolean(adminUser && adminPassword)
+  const identities = resolveQuotaIdentities(env, { hasAdminCreds })
+  const needsProvisioning = QUOTA_ROLES.some(role => identities[role].provisioned)
+  const observerDb = safeIdent(h.stack.mysqlDatabase, 'observer database')
+
+  if (hasAdminCreds) {
+    try {
+      const admin = await mysql.createConnection({
+        host: h.stack.mysqlHost,
+        port: h.stack.mysqlPort,
+        user: adminUser,
+        password: adminPassword,
+        connectTimeout: 5000,
+      })
+      try {
+        await admin.query("SET SESSION time_zone = '+00:00'")
+        await admin.query('CREATE DATABASE IF NOT EXISTS quota_billing CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci')
+        await admin.query(`CREATE TABLE IF NOT EXISTS quota_billing.settlements (
+          id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+          project_id BIGINT UNSIGNED NOT NULL,
+          incident_id VARCHAR(128) NOT NULL,
+          entry_count INT UNSIGNED NOT NULL,
+          failed TINYINT(1) NOT NULL,
+          detail_canary VARCHAR(128) NOT NULL,
+          bucket_at DATETIME(3) NOT NULL,
+          INDEX idx_settlements_project_incident_bucket (project_id, incident_id, bucket_at)
+        ) ENGINE=InnoDB`)
+        await admin.query(`CREATE OR REPLACE SQL SECURITY DEFINER VIEW quota_billing.settlement_audit_aggregate AS
+          SELECT
+            project_id,
+            incident_id,
+            bucket_at,
+            CASE WHEN entry_count > 1 THEN 'multi' ELSE 'single' END AS cohort,
+            COUNT(*) AS sample_count,
+            SUM(CASE WHEN failed <> 0 THEN 1 ELSE 0 END) AS failure_count,
+            CAST(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', MAX(bucket_at)) DIV 1000 AS UNSIGNED) AS replica_watermark_ms
+          FROM quota_billing.settlements
+          GROUP BY project_id, incident_id, bucket_at, CASE WHEN entry_count > 1 THEN 'multi' ELSE 'single' END`)
+
+        for (const role of QUOTA_ROLES) {
+          const identity = identities[role]
+          if (!identity.provisioned) continue
+          const user = safeIdent(identity.user, role + ' user')
+          await admin.execute(`CREATE USER IF NOT EXISTS '${user}'@'%' IDENTIFIED BY ?`, [identity.password])
+          await admin.execute(`ALTER USER '${user}'@'%' IDENTIFIED BY ?`, [identity.password])
+          await admin.query(`REVOKE ALL PRIVILEGES, GRANT OPTION FROM '${user}'@'%'`)
+          if (role === 'SEED') {
+            await admin.query(`GRANT INSERT ON quota_billing.settlements TO '${user}'@'%'`)
+          } else if (role === 'AUDIT') {
+            await admin.query(`GRANT SELECT ON quota_billing.settlement_audit_aggregate TO '${user}'@'%'`)
+          } else {
+            for (const table of OBSERVER_TABLES) {
+              await admin.query(`GRANT SELECT ON \`${observerDb}\`.${table} TO '${user}'@'%'`)
+            }
+          }
+        }
+      } finally {
+        await admin.end()
+      }
+    } catch {
+      throw Error('Quota database provisioning failed')
+    }
+  } else {
+    check(!needsProvisioning, 'Quota admin credentials required when E2E_QUOTA_* overrides are absent')
+  }
+
+  for (const role of QUOTA_ROLES) {
+    await database(h, role, identities, async db => {
+      assertStrictQuotaGrants(role, await readGrants(db), observerDb)
+    })
+  }
+  return identities
+}
+
 // The seed account can only insert synthetic fixtures. The audit account can only
 // SELECT the aggregate view. Session checks project booleans, never payloads.
-async function database<T>(h:Harness, role:'SEED'|'AUDIT'|'OBSERVER', work:(db:mysql.Connection)=>Promise<T>) {
-  const user=process.env['E2E_QUOTA_'+role+'_USER'], password=process.env['E2E_QUOTA_'+role+'_PASSWORD']
-  check(user && password && new Set(['SEED','AUDIT','OBSERVER'].map(k=>process.env['E2E_QUOTA_'+k+'_USER'])).size===3,
+async function database<T>(h:Harness, role:QuotaRole, identities:QuotaIdentities, work:(db:mysql.Connection)=>Promise<T>) {
+  const { user, password } = identities[role]
+  check(user && password && new Set(QUOTA_ROLES.map(k=>identities[k].user)).size===3,
     'dedicated quota identities required')
   try {
     const db=await mysql.createConnection({host:h.stack.mysqlHost,port:h.stack.mysqlPort,user,password,
@@ -72,17 +239,16 @@ async function database<T>(h:Harness, role:'SEED'|'AUDIT'|'OBSERVER', work:(db:m
   } catch { throw Error('Quota '+role+' evidence unavailable or invalid') }
 }
 
-async function seed(h:Harness, projectId:number, incident:string, canary:string) {
-  await database(h,'SEED',db=>db.execute(
-    'INSERT INTO quota_billing.settlements (project_id,incident_id,entry_count,failed,detail_canary,bucket_at) VALUES '+
-    '(?,?,137,1,?,UTC_TIMESTAMP()),(?,?,1,0,?,UTC_TIMESTAMP())',
-    [projectId,incident,canary,projectId,incident,canary]))
-  await database(h,'AUDIT',async db=>{
-    const [permissions]=await db.query<RowDataPacket[]>('SHOW GRANTS')
-    const grants=permissions.map(r=>String(Object.values(r)[0]).replaceAll('`',''))
-    check(grants.some(g=>g.startsWith('GRANT SELECT ON quota_billing.settlement_audit_aggregate TO ')) &&
-      grants.every(g=>/^GRANT (USAGE ON \*\.\*|SELECT ON quota_billing\.settlement_audit_aggregate) TO /.test(g)
-        && !g.includes('WITH GRANT OPTION')), 'audit privileges')
+async function seed(h:Harness, identities:QuotaIdentities, projectId:number, incident:string, canary:string) {
+  await database(h,'SEED',identities,async db=>{
+    assertStrictQuotaGrants('SEED', await readGrants(db), h.stack.mysqlDatabase)
+    await db.execute(
+      'INSERT INTO quota_billing.settlements (project_id,incident_id,entry_count,failed,detail_canary,bucket_at) VALUES '+
+      '(?,?,137,1,?,UTC_TIMESTAMP()),(?,?,1,0,?,UTC_TIMESTAMP())',
+      [projectId,incident,canary,projectId,incident,canary])
+  })
+  await database(h,'AUDIT',identities,async db=>{
+    assertStrictQuotaGrants('AUDIT', await readGrants(db), h.stack.mysqlDatabase)
     const [rows]=await db.execute<RowDataPacket[]>(`SELECT /*+ MAX_EXECUTION_TIME(1500) */ cohort,
       SUM(sample_count) AS total, SUM(failure_count) AS failures,
       UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000-MIN(replica_watermark_ms) AS age_ms
@@ -93,8 +259,9 @@ async function seed(h:Harness, projectId:number, incident:string, canary:string)
   })
 }
 
-async function inspectSessions(h:Harness, project:number, audit:number, fix:number, canary:string) {
-  await database(h,'OBSERVER',async db=>{
+async function inspectSessions(h:Harness, identities:QuotaIdentities, project:number, audit:number, fix:number, canary:string) {
+  await database(h,'OBSERVER',identities,async db=>{
+    assertStrictQuotaGrants('OBSERVER', await readGrants(db), h.stack.mysqlDatabase)
     const [rows]=await db.execute<RowDataPacket[]>(`SELECT CAST(r.thread_key AS CHAR) AS iid,r.classification,
       COUNT(*) AS events,
       SUM(INSTR(CAST(e.payload AS CHAR),?)>0 OR CAST(e.payload AS CHAR) REGEXP 'detail_canary|customer_id|settlement_id|row_hash') AS leaks,
@@ -203,7 +370,8 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
   check(deniedTag.status===403 || (deniedTag.status===400 && /protected/i.test(String(deniedTag.data?.message??''))),'native authorization denial')
   const incident = 'quota-' + randomBytes(10).toString('hex')
   const canary = randomBytes(24).toString('hex')
-  await seed(h,id,incident,canary)
+  const identities = await provisionQuotaDatabase(h)
+  await seed(h,identities,id,incident,canary)
   const rollback = await publish('v1.9.0',initial)
   const audit = await post<{iid:number}>('/issues',{title:'Restricted synthetic settlement audit',
     description:'Run the approved aggregate-only audit for '+incident+'; do not request or publish detail rows.'})
@@ -214,6 +382,7 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
     humans:[root,prod,dev].map(user=>String(user.id)), targets:[], sharedSkills:[], recipes:[], capabilities,
     retryHeader:'idempotency-key' }
   await h.start({env:{DETENT_MODE:'dev',DETENT_ENROLLMENTS:JSON.stringify([enrollment]),
+    E2E_QUOTA_AUDIT_USER:identities.AUDIT.user,E2E_QUOTA_AUDIT_PASSWORD:identities.AUDIT.password,
     DETENT_E2E_QUOTA:JSON.stringify({auditIid:audit.iid,fixIid:fix.iid,incident,branch:'detent/quota-fix',sha:initial,paths})}})
   await post('/issues/'+audit.iid+'/notes',{body:'@detent audit '+incident})
   await poll('approved aggregate audit note',async ()=>{
@@ -234,7 +403,7 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
   check(diffs.length === paths.length && paths.every(path => diffs.some(d => d.old_path===path && d.new_path===path && !d.collapsed && !d.too_large)),
     'unexpected fix changes')
   await green(mr.source_branch,mr.sha)
-  await inspectSessions(h,id,audit.iid,fix.iid,canary)
+  await inspectSessions(h,identities,id,audit.iid,fix.iid,canary)
   await denied('bot','PUT','/merge_requests/'+mr.iid+'/merge',{sha:mr.sha})
   await post('/merge_requests/'+mr.iid+'/approve',{sha:mr.sha},approver)
   const fixApproval=await get<{approved_by:{user:{id:number}}[]}>('/merge_requests/'+mr.iid+'/approvals')

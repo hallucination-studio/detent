@@ -4,8 +4,7 @@ import {
   ancestorScopes, gatewayActionRequestSchema, gatewayCallMetaSchema, gatewayIssues, maxClassification, partitionSchema, visible,
   type ActionProposal, type ApprovalLocation, type ApprovalThread, type ApprovalVote, type Authority,
   type Classification, type ExecutionReceipt, type GatewayActionRequest, type GatewayCallMeta, type GatewayDispatchResult,
-  type GatewayIssue, type GatewayService, type HubSnapshot, type Partition,
-  type SessionReadMark, type VoteOutcome,
+  type GatewayIssue, type GatewayService, type HubSnapshot, type Partition, type SessionReadMark, type VoteOutcome,
 } from '../contracts.ts';
 import { redactSecretsOnly } from '../connectors/types.ts';
 import { executeCli } from '../exchange/cli.ts';
@@ -15,47 +14,41 @@ import { executeSqlRead } from '../exchange/sql.ts';
 import { executeSsh } from '../exchange/ssh.ts';
 import { listServiceSummaries, mintEphemeralSshCredential, type CarrierHooks, type KeyringRegistry,
   type ResolvedService } from '../keyring/index.ts';
-import { assertSafeJsonValue, canonical, code, digest, type Seals } from '../seal.ts';
+import { assertSafeJsonValue, canonical, code, digest, type Seals, type SealLockLease } from '../seal.ts';
 import { grantFor, targetDigest } from './authority.ts';
-import { classifyRequest, isHubRepo, type ClassificationResult, type HubRepoIds } from './classifier.ts';
+import { classifyRequest, isHubRepo, type HubRepoIds } from './classifier.ts';
 import { executeGitAction, gitEvidence, verifyMergeRule } from './git.ts';
 
 type Maybe<T> = T | Promise<T>;
+type Target = Pick<ActionProposal, 'project' | 'environment' | 'resourceScope' | 'serviceId'>;
 type Ledger = Pick<EffectClearinghouse, 'assertAvailable' | 'issueGrant' | 'getGrant' | 'getAttempt' |
   'reserveAndAcquireEpoch' | 'markMayHaveApplied' | 'markAborted' | 'settleAttempt' | 'latestReceipt' | 'activeAttempt'>;
 
 export interface GatewayOptions extends CarrierHooks {
   readonly deferAutoApprove?: boolean;
-  keyring: KeyringRegistry;
-  seals: Seals;
-  ledger: Ledger;
+  keyring: KeyringRegistry; seals: Seals; ledger: Ledger; signingKey: string;
   killSwitch: { assertNotHeld(scope: string, expectedEpoch?: number): Maybe<number> };
-  authority: Authority;
-  currentHub: () => Maybe<HubSnapshot | undefined>;
-  hubRepoIds?: HubRepoIds;
+  authority: Authority; currentHub: () => Maybe<HubSnapshot | undefined>; hubRepoIds?: HubRepoIds;
   onTaint?: (sessionId: string, level: Classification) => Maybe<void>;
   onAutoApproveBudget?: (proposal: ActionProposal) => Maybe<boolean>;
-  signingKey: string;
-  proposalTtlSeconds?: number;
-  defaultRootOwners?: readonly string[];
+  proposalTtlSeconds?: number; defaultRootOwners?: readonly string[];
 }
 
 const denied = (reason: string, ...issues: GatewayIssue[]): GatewayDispatchResult =>
   ({ tier: 'DENY', outcome: 'denied', reason, ...(issues.length && { issues }) });
-const success = (status: number) => status >= 200 && status < 300;
-const definiteApplied = (result: ExchangeResult) => result.exitCode === undefined
-  ? [200, 201, 204].includes(result.status) : result.exitCode === 0;
-const definiteNoEffect = (result: ExchangeResult) => [400, 401, 403, 404, 405, 410, 412, 413, 415, 422].includes(result.status);
-const expired = (p: Pick<ActionProposal, 'expiresAt'>) => !(Date.parse(p.expiresAt) > Date.now());
+const expired = (at: string) => !(Date.parse(at) > Date.now());
+const nowIso = () => new Date().toISOString();
+function applied({ status, exitCode }: ExchangeResult) {
+  if (exitCode !== undefined) return exitCode === 0;
+  if ([200, 201, 204].includes(status)) return true;
+  if ([400, 401, 403, 404, 405, 410, 412, 413, 415, 422].includes(status)) return false;
+  // A transport status alone cannot settle an ambiguous send.
+}
 const safeCode = (value: unknown): value is string => typeof value === 'string' && /^[A-Z0-9_]{2,48}$/.test(value);
-const SAFE_RESPONSE_HEADERS = [
-  'etag', 'last-modified', 'content-type', 'retry-after',
-  'x-total', 'x-total-pages', 'x-next-page', 'x-page', 'x-per-page', 'link',
-] as const;
-
-function safeResponseHeaders(headers: Headers, secrets: readonly string[]): Record<string, string> | undefined {
+function safeResponseHeaders(headers: Headers, secrets: readonly string[]) {
+  const names = ['etag', 'last-modified', 'content-type', 'retry-after', 'x-total', 'x-total-pages', 'x-next-page', 'x-page', 'x-per-page', 'link'];
   const out: Record<string, string> = {};
-  for (const name of SAFE_RESPONSE_HEADERS) {
+  for (const name of names) {
     const value = headers.get(name);
     if (value !== null) out[name] = redactSecretsOnly(value, secrets);
   }
@@ -74,12 +67,8 @@ function actionName(r: GatewayActionRequest) {
 }
 
 interface SessionState {
-  lastReadAt: string;
-  maxTaintLevel: Classification;
-  readCount: number;
-  lastConfirmedMutationAt?: string;
-  lastConfirmedProposalId?: string;
-  pendingProposals: Map<string, Pick<ActionProposal, 'expiresAt'>>;
+  lastReadAt: string; maxTaintLevel: Classification; readCount: number;
+  lastConfirmedMutationAt?: string; lastConfirmedProposalId?: string; pending: Map<string, string>;
 }
 
 export class RatchetGateway implements GatewayService {
@@ -102,54 +91,34 @@ export class RatchetGateway implements GatewayService {
       projectIds: Object.keys(hub.governance.projects), rootOwners: [...hub.rootOwners] };
   }
 
-  listServices(owner: Partition) {
-    return listServiceSummaries(this.options.keyring, partitionSchema.parse(owner).audience);
-  }
+  listServices(owner: Partition) { return listServiceSummaries(this.options.keyring, partitionSchema.parse(owner).audience); }
 
-  private activeState(sessionId: string) {
-    const state = this.sessionReadMarks.get(sessionId);
+  private activeState(id: string) {
+    const state = this.sessionReadMarks.get(id);
     if (!state) return;
-    for (const [id, proposal] of state.pendingProposals) {
-      if (expired(proposal)) state.pendingProposals.delete(id);
-    }
-    if (!state.readCount && !state.lastConfirmedMutationAt && !state.pendingProposals.size) {
-      this.sessionReadMarks.delete(sessionId);
-      return;
-    }
-    return state;
+    for (const [key, at] of state.pending) if (expired(at)) state.pending.delete(key);
+    if (state.readCount || state.lastConfirmedMutationAt || state.pending.size) return state;
+    this.sessionReadMarks.delete(id);
   }
-
   sessionReadMark(sessionId: string): SessionReadMark | undefined {
     const state = this.activeState(sessionId);
     if (!state) return;
-    const { pendingProposals, ...mark } = state;
-    return Object.freeze({ sessionId, ...mark, pendingProposalIds: Object.freeze([...pendingProposals.keys()]) });
+    const { pending, ...mark } = state;
+    return Object.freeze({ sessionId, ...mark, pendingProposalIds: Object.freeze([...pending.keys()]) });
   }
-
-  private sessionState(sessionId: string): SessionState {
-    let state = this.activeState(sessionId);
-    if (!state) {
-      state = { lastReadAt: '', maxTaintLevel: 'public', readCount: 0, pendingProposals: new Map() };
-      this.sessionReadMarks.set(sessionId, state);
-    }
+  private sessionState(id: string): SessionState {
+    const active = this.activeState(id);
+    if (active) return active;
+    const state: SessionState = { lastReadAt: '', maxTaintLevel: 'public', readCount: 0, pending: new Map() };
+    this.sessionReadMarks.set(id, state);
     return state;
   }
-
   private confirmMutation(sessionId: string, at: string, proposalId?: string) {
     const state = this.sessionState(sessionId);
     if (state.lastConfirmedMutationAt && state.lastConfirmedMutationAt > at) return;
     state.lastConfirmedMutationAt = at;
     if (proposalId) state.lastConfirmedProposalId = proposalId;
     else delete state.lastConfirmedProposalId;
-  }
-
-  private async mark(sessionId: string, level: Classification) {
-    const state = this.sessionState(sessionId);
-    state.lastReadAt = new Date().toISOString();
-    state.maxTaintLevel = maxClassification(state.maxTaintLevel, level);
-    state.readCount++;
-    await this.options.onTaint?.(sessionId, state.maxTaintLevel);
-    return state.maxTaintLevel;
   }
 
   private service(id: string, owner: Partition): ResolvedService {
@@ -173,33 +142,28 @@ export class RatchetGateway implements GatewayService {
       return { status: 200, data: { approved: true } };
     }
     const s = this.service(r.serviceId, owner);
-    if (s.kind === 'http' && r.carrier === 'http') return executeHttpExchange(s, r, guards, () => this.secretValues());
-    if (s.kind === 'git' && r.carrier === 'git') return executeGitAction(s, r, {
-      ...guards, binarySecrets: () => this.secretValues(),
-    });
+    const binarySecrets = () => this.secretValues();
+    if (s.kind === 'http' && r.carrier === 'http') return executeHttpExchange(s, r, guards, binarySecrets);
+    if (s.kind === 'git' && r.carrier === 'git') return executeGitAction(s, r, { ...guards, binarySecrets });
     if (s.kind === 'sql' && r.carrier === 'sql') {
       const result = await executeSqlRead(s, r);
       return { status: 200, data: result.rows, truncated: result.truncated };
     }
-    if (s.kind === 'ssh' && r.carrier === 'ssh') {
-      const ephemeralSecrets: string[] = [];
-      const handle = s.auth.kind === 'http-minted-ephemeral' ? await mintEphemeralSshCredential(s,
-        this.service(s.auth.issuerServiceId, owner), { ...r.mintParams, ...(r.assetId && { assetId: r.assetId }),
-          ...(r.account && { account: r.account }), targetHost: s.host }, this.secrets, 15000,
-        ephemeralSecrets) : undefined;
-      const result = await executeSsh(s, r, this.secrets, handle, guards.beforeSend);
-      const data = scrub(result, ephemeralSecrets.sort((a, b) => b.length - a.length));
-      return { status: result.exitCode === 0 ? 200 : 422, exitCode: result.exitCode, data };
-    }
+    const command = (exitCode: number, data: unknown) => ({ status: exitCode === 0 ? 200 : 422, exitCode, data });
     if (s.kind === 'cli' && r.carrier === 'cli') {
       const result = await executeCli(s, r, guards.beforeSend, { readOnlyFs: guards.readOnlyFs });
-      return { status: result.exitCode === 0 ? 200 : 422, exitCode: result.exitCode,
-        data: result, truncated: result.truncated };
+      return { ...command(result.exitCode, result), truncated: result.truncated };
     }
-    throw Error('WRONG_SERVICE');
+    if (s.kind !== 'ssh' || r.carrier !== 'ssh') throw Error('WRONG_SERVICE');
+    const ephemeral: string[] = [];
+    const handle = s.auth.kind === 'http-minted-ephemeral' ? await mintEphemeralSshCredential(s,
+      this.service(s.auth.issuerServiceId, owner), { ...r.mintParams, ...(r.assetId && { assetId: r.assetId }),
+        ...(r.account && { account: r.account }), targetHost: s.host }, this.secrets, 15000, ephemeral) : undefined;
+    const result = await executeSsh(s, r, this.secrets, handle, guards.beforeSend);
+    return command(result.exitCode, scrub(result, ephemeral.sort((a, b) => b.length - a.length)));
   }
 
-  private async protection(target: Pick<ActionProposal, 'project' | 'environment' | 'resourceScope' | 'serviceId'>) {
+  private async protection(target: Target) {
     const { project, environment, resourceScope, serviceId } = target;
     const base = [project, environment, serviceId].filter(Boolean).join(':');
     const scopes = new Set([serviceId, ...ancestorScopes(base), base, ...ancestorScopes(resourceScope)]);
@@ -214,18 +178,16 @@ export class RatchetGateway implements GatewayService {
   }
 
   // Fallback: project/env owners -> defaultRootOwners -> [] (channel-verified human members, never anonymous).
-  private approvers(hub: HubSnapshot | undefined, r: GatewayActionRequest, c: ClassificationResult) {
+  private approvers(hub: HubSnapshot | undefined, r: GatewayActionRequest, c: Target) {
     const rootOnly = r.carrier === 'git' && r.action === 'merge_mr' && isHubRepo(this.options.hubRepoIds, r.repo);
     const projects = hub?.governance.projects;
     const project = !rootOnly && projects && Object.hasOwn(projects, c.project) ? projects[c.project] : undefined;
     const env = project && c.environment && Object.hasOwn(project.environments, c.environment)
       ? project.environments[c.environment] : undefined;
     const roots = hub?.rootOwners.length ? hub.rootOwners : this.options.defaultRootOwners ?? [];
-    const eligibleApprovers = [...new Set(env?.owners ?? project?.owners ?? roots)];
-    const minApprovers = env?.minApprovers ?? project?.minApprovers ?? 1;
-    return { eligibleApprovers, minApprovers };
+    const group = env ?? project;
+    return { eligibleApprovers: [...new Set(group?.owners ?? roots)], minApprovers: group?.minApprovers ?? 1 };
   }
-
   private async ruleAllows(hub: HubSnapshot | undefined, r: GatewayActionRequest, owner: Partition, ruleId?: string) {
     if (!ruleId || !hub || hub.isBootstrap) return false;
     const rules = hub.governance.autoApprove.filter(rule => rule.id === ruleId);
@@ -259,76 +221,75 @@ export class RatchetGateway implements GatewayService {
     } : this.options.keyring.get(request.serviceId);
     if (!service) return denied('UNKNOWN_SERVICE', { path: 'request.serviceId', code: 'UNKNOWN_SERVICE' });
     const hub = await this.options.currentHub();
-    const c = classifyRequest({ service, request, meta, owner, hub, hubRepoIds: this.options.hubRepoIds });
-    if (c.tier === 'DENY') {
-      if (c.reason === 'WRONG_SERVICE') return denied(c.reason, { path: 'request.carrier',
-        code: c.reason, expectedCarrier: service.kind, providedCarrier: request.carrier });
-      if (c.reason === 'AUDIENCE_DENIED') return denied(c.reason, { path: 'request.serviceId', code: c.reason });
-      return denied(c.reason);
+    const { tier, reason, read, project, environment, resourceScope, autoApproveRuleId } =
+      classifyRequest({ service, request, meta, owner, hub, hubRepoIds: this.options.hubRepoIds });
+    const { id: serviceId, level } = service, { carrier } = request;
+    if (tier === 'DENY') {
+      if (reason === 'WRONG_SERVICE') return denied(reason, { path: 'request.carrier', code: reason, expectedCarrier: service.kind, providedCarrier: carrier });
+      return reason === 'AUDIENCE_DENIED' ? denied(reason, { path: 'request.serviceId', code: reason }) : denied(reason);
     }
     if (service.kind === 'ssh' && service.auth.kind === 'http-minted-ephemeral') {
       const issuer = this.options.keyring.get(service.auth.issuerServiceId);
       if (!issuer || !visible(issuer.level, owner.audience)) return denied('AUDIENCE_DENIED');
     }
-    if (!c.read && !service.canWrite) return denied('MISSING_WRITE_IDENTITY');
+    const target = { project, environment, resourceScope, serviceId };
+    if (!read && !service.canWrite) return denied('MISSING_WRITE_IDENTITY');
     let protectionEpoch = 0;
-    try { if (!c.read) protectionEpoch = await this.protection({ ...c, serviceId: service.id }); }
+    try { if (!read) protectionEpoch = await this.protection(target); }
     catch { return denied('PROTECTION_HELD'); }
-    if (c.tier === 'AUTO') return this.automatic(owner, sessionId, request, service, c);
-    const eligible = await this.ruleAllows(hub, request, owner, c.autoApproveRuleId);
-    const now = Date.now();
-    const requestDigest = digest(request);
-    const id = code();
-    const effectId = digest([owner.permissionDomain, service.id, meta.idempotencyKey ?? [requestDigest, id]]);
+    if (tier === 'AUTO') return this.automatic(owner, sessionId, request, level, read, target);
+
+    const eligible = await this.ruleAllows(hub, request, owner, autoApproveRuleId);
+    const now = Date.now(), requestDigest = digest(request), id = code();
     const clean = (value: string) => redactSecretsOnly(value, this.secretValues());
     const proposal: ActionProposal = {
-      id, owner, sessionId, project: c.project, environment: c.environment, resourceScope: c.resourceScope,
-      effectId, requestDigest,
-      policyDigest: this.policyDigest(hub, service),
-      protectionEpoch, carrier: request.carrier, serviceId: service.id, frozenRequest: request,
-      summary: clean(meta.summary ?? actionName(request)), rollbackHint: meta.rollbackHint && clean(meta.rollbackHint),
-      unknowns: request.carrier === 'plan' ? '方案仅锁定实施范围与步骤，后续具体变更仍按网关边界逐项核验。' : '执行后仍需核实实际影响。',
-      ...this.approvers(hub, request, c), autoApproveEligible: eligible, autoApproveRuleId: c.autoApproveRuleId,
-      level: service.level,
-      createdAt: new Date(now).toISOString(),
-      expiresAt: new Date(now + (this.options.proposalTtlSeconds ?? 900) * 1000).toISOString(),
+      id, owner, sessionId, ...target, carrier, level, requestDigest, protectionEpoch, frozenRequest: request,
+      effectId: digest([owner.permissionDomain, serviceId, meta.idempotencyKey ?? [requestDigest, id]]),
+      policyDigest: this.policyDigest(hub, service), autoApproveEligible: eligible, autoApproveRuleId,
+      ...this.approvers(hub, request, target), summary: clean(meta.summary ?? actionName(request)),
+      rollbackHint: meta.rollbackHint && clean(meta.rollbackHint),
+      unknowns: carrier === 'plan' ? '方案仅锁定实施范围与步骤，后续具体变更仍按网关边界逐项核验。' : '执行后仍需核实实际影响。',
+      createdAt: new Date(now).toISOString(), expiresAt: new Date(now + (this.options.proposalTtlSeconds ?? 900) * 1000).toISOString(),
     };
     await this.seals.putAsync(id + '.proposal', proposal);
-    const sealed = await this.proposal(id);
-    if (!this.options.deferAutoApprove && eligible && c.autoApproveRuleId) {
-      let grantId;
-      try { grantId = await this.authorizeByPolicy(id, c.autoApproveRuleId); }
-      catch (error) {
+    const gated = { outcome: 'gated', tier: 'GATED', proposal: await this.proposal(id) } as const;
+    if (!this.options.deferAutoApprove && eligible && autoApproveRuleId) {
+      const grant = await this.authorizeByPolicy(id, autoApproveRuleId).catch(error => {
         if (!(error instanceof Error && ['POLICY_NOT_DELEGATED', 'BUDGET_EXCEEDED'].includes(error.message))) throw error;
-      }
-      if (grantId) return { outcome: 'gated', tier: 'GATED', proposal: sealed,
-        autoApproved: true, receipt: await this.commit(id, grantId) };
+      });
+      if (grant) return { ...gated, autoApproved: true, receipt: await this.commit(id, grant) };
     }
-    this.sessionState(sessionId).pendingProposals.set(sealed.id, { expiresAt: sealed.expiresAt });
-    return { outcome: 'gated', tier: 'GATED', proposal: sealed };
+    this.sessionState(sessionId).pending.set(id, gated.proposal.expiresAt);
+    return gated;
   }
 
-  private async automatic(owner: Partition, sessionId: string, r: GatewayActionRequest, s: ResolvedService,
-    c: ClassificationResult): Promise<GatewayDispatchResult> {
-    const { read } = c;
+  private async automatic(owner: Partition, sessionId: string, r: GatewayActionRequest, level: Classification,
+    read: boolean, target: Target): Promise<GatewayDispatchResult> {
     try {
       const result = await this.execute(owner, r, read ? { readOnlyFs: true } : {
-        beforeSend: async () => { await this.protection({ ...c, serviceId: s.id }); },
+        beforeSend: async () => { await this.protection(target); },
       });
-      const hasData = result.data !== null && result.data !== undefined;
-      const taintLevel = read && (success(result.status) || hasData) ? await this.mark(sessionId, s.level) : s.level;
+      const { status, data, truncated } = result;
+      let taintLevel = level;
+      if (read && (status >= 200 && status < 300 || data != null)) {
+        const state = this.sessionState(sessionId);
+        state.lastReadAt = nowIso();
+        state.maxTaintLevel = maxClassification(state.maxTaintLevel, level);
+        state.readCount++;
+        await this.options.onTaint?.(sessionId, state.maxTaintLevel);
+        taintLevel = state.maxTaintLevel;
+      }
       const secrets = this.secretValues();
-      const headers = read && r.carrier === 'http' && result.headers ? safeResponseHeaders(result.headers, secrets) : undefined;
-      const observedAt = new Date().toISOString();
-      if (!read && definiteApplied(result)) this.confirmMutation(sessionId, observedAt);
-      return { outcome: 'executed', tier: 'AUTO', read, status: result.status,
-        ...(headers && { headers }), data: scrub(result.data, secrets),
-        truncated: result.truncated, observedAt, taintLevel };
+      const headers = read && r.carrier === 'http' && result.headers && safeResponseHeaders(result.headers, secrets);
+      const observedAt = nowIso();
+      if (!read && applied(result)) this.confirmMutation(sessionId, observedAt);
+      return { outcome: 'executed', tier: 'AUTO', read, status, ...(headers && { headers }),
+        data: scrub(data, secrets), truncated, observedAt, taintLevel };
     } catch (error) {
       const err = error as { code?: unknown; cause?: { code?: unknown } };
       const candidate = [error instanceof Error && error.message, err?.code, err?.cause?.code].find(safeCode);
       const reason = candidate && redactSecretsOnly(candidate, this.secretValues()) === candidate ? candidate : 'EXCHANGE_FAILED';
-      console.warn('GATEWAY_EXCHANGE_FAILED', JSON.stringify({ serviceId: s.id, carrier: r.carrier, read, reason }));
+      console.warn('GATEWAY_EXCHANGE_FAILED', JSON.stringify({ serviceId: target.serviceId, carrier: r.carrier, read, reason }));
       return denied(reason);
     }
   }
@@ -356,68 +317,59 @@ export class RatchetGateway implements GatewayService {
   async votes(id: string) { return await this.optional<ApprovalVote[]>(id + '.votes') ?? []; }
   async receipt(id: string) {
     const r = await this.optional<ExecutionReceipt>(id + '.receipt');
-    if (r && r.status !== 'waiting') {
-      const p = await this.optional<ActionProposal>(id + '.proposal');
-      if (p) this.trackReceipt(p, r);
-    }
-    return r;
+    if (!r || r.status === 'waiting') return r;
+    const p = await this.optional<ActionProposal>(id + '.proposal');
+    return p ? this.trackReceipt(p, r) : r;
   }
 
-  // Never veto pending work on policyDigest or protectionEpoch mismatch; enforce live expiry and kill switch.
+  private locked<T>(id: string, run: (p: ActionProposal, lease?: SealLockLease) => Promise<T>) {
+    return this.seals.voting(id, async lease => run(await this.proposal(id), lease));
+  }
   private async checkLive(p: ActionProposal, policyRef?: string) {
-    if (expired(p)) throw Error('EXPIRED');
+    if (expired(p.expiresAt)) throw Error('EXPIRED');
     await this.protection(p);
-    if (policyRef) {
-      const hub = await this.options.currentHub();
-      if (!p.autoApproveEligible || p.autoApproveRuleId !== policyRef ||
-          !await this.ruleAllows(hub, p.frozenRequest, p.owner, policyRef)) throw Error('POLICY_NOT_DELEGATED');
-    }
+    if (!policyRef) return;
+    const hub = await this.options.currentHub();
+    if (!p.autoApproveEligible || p.autoApproveRuleId !== policyRef ||
+        !await this.ruleAllows(hub, p.frozenRequest, p.owner, policyRef)) throw Error('POLICY_NOT_DELEGATED');
   }
-
-  private isEligibleApprover(p: ActionProposal, approver: string) {
-    if (!approver.trim()) return false;
-    return p.eligibleApprovers.length === 0 || p.eligibleApprovers.includes(approver);
+  private requireApprover(p: ActionProposal, approver: string) {
+    if (!approver.trim() || p.eligibleApprovers.length && !p.eligibleApprovers.includes(approver)) throw Error('INELIGIBLE');
   }
-
   private async issue(p: ActionProposal, thread: ApprovalThread, vote: ApprovalVote) {
     const grant = grantFor(p, thread, vote);
-    try {
-      await this.ledger.issueGrant(grant);
-    } catch (error) {
+    try { await this.ledger.issueGrant(grant); }
+    catch (error) {
       const existing = await this.ledger.getGrant(grant.grantId).catch(() => undefined);
-      if (!existing || existing.changeDigest !== grant.changeDigest || existing.resourceScope !== grant.resourceScope) {
-        throw error;
-      }
+      if (!existing || existing.changeDigest !== grant.changeDigest || existing.resourceScope !== grant.resourceScope) throw error;
     }
     await this.seals.putAsync(p.id + '.vote', vote);
     return grant.grantId;
   }
-
   rejected(id: string) { return this.seals.hasAsync(id + '.rejected'); }
 
   async rejectVote(id: string, approver: string, reason = 'REJECTED'): Promise<void> {
-    await this.seals.voting(id, async lease => {
-      const p = await this.proposal(id);
-      if (!this.isEligibleApprover(p, approver)) throw Error('INELIGIBLE');
+    await this.locked(id, async (p, lease) => {
+      this.requireApprover(p, approver);
       const receipt = await this.receipt(id);
       if (await this.voted(id) || receipt && receipt.status !== 'waiting') throw Error('ALREADY_AUTHORIZED');
       if (await this.rejected(id)) return;
       lease?.assertHeld();
       await this.seals.putAsync(id + '.rejected', { approver, reason, rejectedAt: Date.now() });
-      if (p.sessionId) this.activeState(p.sessionId)?.pendingProposals.delete(id);
+      if (p.sessionId) this.activeState(p.sessionId)?.pending.delete(id);
     });
   }
 
   async authorizeVote(id: string, source: string): Promise<VoteOutcome> {
-    return this.seals.voting<VoteOutcome>(id, async lease => {
-      const p = await this.proposal(id);
+    return this.locked<VoteOutcome>(id, async (p, lease) => {
       if (await this.rejected(id)) throw Error('ALREADY_REJECTED');
       const thread = await this.thread(id);
       if (!thread || !source.trim() || Buffer.byteLength(source) > 65536) throw Error('INVALID_BINDING');
       if (await this.voted(id)) throw Error('ALREADY_AUTHORIZED');
       await this.checkLive(p);
       const approver = await this.options.authority(p, thread, source);
-      if (!this.isEligibleApprover(p, approver) || expired(p)) throw Error('INELIGIBLE');
+      this.requireApprover(p, approver);
+      if (expired(p.expiresAt)) throw Error('INELIGIBLE');
       const prior = await this.votes(id);
       if (prior.some(v => v.approver === approver || v.source === source)) throw Error('DUPLICATE_APPROVER');
       const approvalNoteRef = digest([p.owner.channel, p.owner.permissionDomain, source]);
@@ -436,17 +388,16 @@ export class RatchetGateway implements GatewayService {
   }
 
   async authorizeByPolicy(id: string, ruleId: string) {
-    return this.seals.voting(id, async lease => {
-      const p = await this.proposal(id);
+    return this.locked(id, async (p, lease) => {
       if (await this.rejected(id)) throw Error('ALREADY_REJECTED');
       if (!ruleId || await this.voted(id) || (await this.votes(id)).length) throw Error('POLICY_NOT_DELEGATED');
       await this.checkLive(p, ruleId);
       if (this.options.onAutoApproveBudget && !await this.options.onAutoApproveBudget(p)) throw Error('BUDGET_EXCEEDED');
+      const approver = 'policy/' + ruleId;
       lease?.assertHeld();
-      if (!await this.bound(id)) await this.bind(id, p.owner, 'policy/' + ruleId, 0);
+      if (!await this.bound(id)) await this.bind(id, p.owner, approver, 0);
       const thread = await this.seals.getAsync<ApprovalThread>(id + '.thread');
-      return this.issue(p, thread, { policyRef: ruleId, source: p.policyDigest, approver: 'policy/' + ruleId,
-        authorizedAt: Date.now() });
+      return this.issue(p, thread, { policyRef: ruleId, source: p.policyDigest, approver, authorizedAt: Date.now() });
     });
   }
 
@@ -455,22 +406,22 @@ export class RatchetGateway implements GatewayService {
     const output = result ? scrub(result.data, this.secretValues()) : undefined;
     const data: ExecutionReceipt = {
       proposalId: p.id, effectId: p.effectId, requestDigest: p.requestDigest, status, summary,
-      appliedCount: fact?.appliedCount ?? 0, totalCount: 1, executedAt: new Date().toISOString(),
+      appliedCount: fact?.appliedCount ?? 0, totalCount: 1, executedAt: nowIso(),
       ...(result && (result.exitCode === undefined ? { httpStatus: result.status } : { exitCode: result.exitCode })),
       ...(output !== undefined && { output, outputDigest: digest(output) }), ...(fact && { ledgerSeq: fact.seq }),
     };
     const signature = createHmac('sha256', this.options.signingKey).update(canonical(data)).digest('hex');
-    const prior = await this.optional<ExecutionReceipt>(p.id + '.receipt');
+    const name = p.id + '.receipt', prior = await this.optional<ExecutionReceipt>(name);
     if (prior && (prior.status !== 'unknown' || status === 'unknown')) return this.trackReceipt(p, prior);
     const receipt = { ...data, signature };
-    if (prior) await this.seals.putReplaceAsync(p.id + '.receipt', receipt);
-    else await this.seals.putAsync(p.id + '.receipt', receipt);
+    if (prior) await this.seals.putReplaceAsync(name, receipt);
+    else await this.seals.putAsync(name, receipt);
     return this.trackReceipt(p, receipt);
   }
 
   private trackReceipt(p: ActionProposal, receipt: ExecutionReceipt) {
     if (p.sessionId && receipt.status !== 'waiting') {
-      this.activeState(p.sessionId)?.pendingProposals.delete(p.id);
+      this.activeState(p.sessionId)?.pending.delete(p.id);
       if (receipt.status === 'confirmed' && p.carrier !== 'plan') this.confirmMutation(p.sessionId, receipt.executedAt, p.id);
     }
     return receipt;
@@ -479,31 +430,25 @@ export class RatchetGateway implements GatewayService {
   private async fromFact(p: ActionProposal, fact: Receipt, result?: ExchangeResult) {
     if (fact.attemptId !== p.id || fact.effectId !== p.effectId || fact.targetDigest !== targetDigest(p))
       throw Error('BINDING_MISMATCH');
-    let status: ExecutionReceipt['status'] = 'partial';
-    if (fact.outcome === 'CONFIRMED') status = 'confirmed';
-    else if (fact.outcome === 'PROVEN_NO_EFFECT') status = result?.status === 412 ? 'stale' : 'failed';
+    const status = fact.outcome === 'CONFIRMED' ? 'confirmed' : fact.outcome !== 'PROVEN_NO_EFFECT' ? 'partial'
+      : result?.status === 412 ? 'stale' : 'failed';
     return this.record(p, status, fact.evidenceSummary, result, fact);
   }
-
-  private async settle(p: ActionProposal, result: ExchangeResult, applied: boolean, reconciled = false) {
-    const confirmed = p.carrier === 'plan' ? '方案已获批准。' : '目标已确认执行。';
-    const rejected = result.status === 412 ? '目标拒绝了已过期的版本条件。' : '目标已拒绝请求。';
-    const evidenceSummary = applied ? confirmed : rejected;
-    const kind = applied ? 'RECONCILED_CONFIRMED' : 'RECONCILED_NO_EFFECT';
-    let fact: Receipt;
+  private async settle(p: ActionProposal, result: ExchangeResult, reconciled = false) {
+    const confirmed = applied(result);
+    if (confirmed === undefined) return this.unknown(p, result);
+    const evidenceSummary = confirmed ? (p.carrier === 'plan' ? '方案已获批准。' : '目标已确认执行。')
+      : result.status === 412 ? '目标拒绝了已过期的版本条件。' : '目标已拒绝请求。';
+    const kind = confirmed ? 'RECONCILED_CONFIRMED' : 'RECONCILED_NO_EFFECT';
+    let fact: Receipt | undefined;
     try {
-      fact = await this.ledger.settleAttempt({ attemptId: p.id, outcome: applied ? 'CONFIRMED' : 'PROVEN_NO_EFFECT',
-        appliedCount: applied ? 1 : 0, totalCount: 1, evidenceSummary,
+      fact = await this.ledger.settleAttempt({ attemptId: p.id, outcome: confirmed ? 'CONFIRMED' : 'PROVEN_NO_EFFECT',
+        appliedCount: Number(confirmed), totalCount: 1, evidenceSummary,
         evidenceDigest: digest([p.effectId, result.status, result.exitCode, result.data]) },
       reconciled ? { kind, reasonCode: 'READ_BACK', detail: evidenceSummary } : undefined);
-    } catch {
-      const durable = await this.ledger.latestReceipt(p.id).catch(() => undefined);
-      if (!durable) return this.unknown(p);
-      fact = durable;
-    }
-    return this.fromFact(p, fact, result);
+    } catch { fact = await this.ledger.latestReceipt(p.id).catch(() => undefined); }
+    return fact ? this.fromFact(p, fact, result) : this.unknown(p);
   }
-
   private unknown(p: ActionProposal, result?: ExchangeResult) {
     return this.record(p, 'unknown', '发送结果还未核实，只能按原编号查证。', result);
   }
@@ -520,63 +465,55 @@ export class RatchetGateway implements GatewayService {
   }
 
   async commit(id: string, grantId: string): Promise<ExecutionReceipt> {
-    return this.seals.voting(id, async lease => {
-      const p = await this.proposal(id);
+    return this.locked(id, async (p, lease) => {
       const { vote, grant } = await this.authorization(p);
       if (grantId !== grant.grantId) throw Error('INVALID_GRANT');
       const existing = await this.optional<ExecutionReceipt>(id + '.receipt');
       if (existing) return this.trackReceipt(p, existing);
-      this.ledger.assertAvailable();
-      const attempt = await this.ledger.getAttempt(id);
+      const { ledger } = this;
+      ledger.assertAvailable();
+      const attempt = await ledger.getAttempt(id);
       if (attempt) {
-        const fact = await this.ledger.latestReceipt(id);
+        const fact = await ledger.latestReceipt(id);
         if (fact) return this.fromFact(p, fact);
         if (attempt.state === 'MAY_HAVE_APPLIED') return this.unknown(p);
-        if (attempt.state === 'PREPARED') await this.ledger.markAborted(id, 'INTERRUPTED');
+        if (attempt.state === 'PREPARED') await ledger.markAborted(id, 'INTERRUPTED');
         return this.record(p, 'stale', '先前准备已中断，未发送请求。');
       }
       await this.verifyGrant(grant);
       try { await this.checkLive(p); }
       catch { return this.record(p, 'stale', '授权或保护状态已变化，未发送请求。'); }
-      const binding = { grantId, reservationId: id, resourceScope: p.resourceScope };
-      const epoch = await this.ledger.reserveAndAcquireEpoch({ ...binding, requestedBudget: 1 },
-        { attemptId: id, effectId: p.effectId, targetDigest: targetDigest(p) });
-      let marking = false;
-      let result: ExchangeResult;
+      const { resourceScope, effectId } = p, binding = { grantId, reservationId: id, resourceScope };
+      const epoch = await ledger.reserveAndAcquireEpoch({ ...binding, requestedBudget: 1 },
+        { attemptId: id, effectId, targetDigest: targetDigest(p) });
+      let marking = false, result: ExchangeResult;
       try {
-        await this.seals.advanceAsync(digest(p.resourceScope), epoch);
+        await this.seals.advanceAsync(digest(resourceScope), epoch);
         const beforeSend = async () => {
           if (marking) throw Error('GRANT_SPENT');
           await this.checkLive(p, vote.policyRef);
           lease?.assertHeld();
           marking = true;
-          await this.ledger.markMayHaveApplied(id, epoch, binding);
-          this.ledger.assertAvailable();
+          await ledger.markMayHaveApplied(id, epoch, binding);
+          ledger.assertAvailable();
         };
-        result = await this.execute(p.owner, p.frozenRequest, { effectId: p.effectId, fencingEpoch: epoch,
-          beforeSend });
+        result = await this.execute(p.owner, p.frozenRequest, { effectId, fencingEpoch: epoch, beforeSend });
         if (!marking) throw Error('MISSING_SEND_MARK');
       } catch (error) {
-        if (marking) {
-          const durable = await this.ledger.getAttempt(id).catch(() => undefined);
-          if (durable?.state !== 'PREPARED') return this.unknown(p);
-        }
-        await this.ledger.markAborted(id, 'PRE_SEND_REJECTED');
+        // Only a durable PREPARED state disproves an uncertain mark.
+        if (marking && (await ledger.getAttempt(id).catch(() => undefined))?.state !== 'PREPARED') return this.unknown(p);
+        await ledger.markAborted(id, 'PRE_SEND_REJECTED');
         const failed = error instanceof Error && ['UNSUPPORTED_GIT_ACTION', 'INVALID_CONTENT', 'INVALID_WEBHOOK'].includes(error.message);
         return this.record(p, failed ? 'failed' : 'stale', '发送前核对未通过，未发送请求。');
       }
-      const applied = definiteApplied(result);
-      if (!applied && result.exitCode === undefined && !definiteNoEffect(result)) return this.unknown(p, result);
-      return this.settle(p, result, applied);
+      return this.settle(p, result);
     });
   }
-
   async reconcile(effectId: string): Promise<ExecutionReceipt> {
     const attempt = await this.ledger.activeAttempt(effectId);
     if (!attempt) throw Error('ATTEMPT_NOT_FOUND');
     const id = attempt.attemptId;
-    return this.seals.voting(id, async () => {
-      const p = await this.proposal(id);
+    return this.locked(id, async p => {
       if (p.effectId !== effectId || targetDigest(p) !== attempt.targetDigest) throw Error('BINDING_MISMATCH');
       const prior = await this.optional<ExecutionReceipt>(id + '.receipt');
       if (prior && prior.status !== 'unknown') return this.trackReceipt(p, prior);
@@ -595,7 +532,7 @@ export class RatchetGateway implements GatewayService {
           if (service.kind === 'git') data = await gitEvidence(service, p.frozenRequest, effectId);
         }
       } catch { return this.unknown(p); }
-      return data ? this.settle(p, { status: 200, data }, true, true) : prior ?? this.unknown(p);
+      return data ? this.settle(p, { status: 200, data }, true) : prior ?? this.unknown(p);
     });
   }
 }

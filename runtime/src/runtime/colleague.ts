@@ -3,77 +3,28 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve, sep } from 'node:path';
 import { ExecutionError } from '../execution/types.js';
 
-/** Zone 1 credentials that must NEVER exist in Zone 2 (detent-runtime). */
 export const FORBIDDEN_RUNTIME_SECRETS = [
-  'DEEPSEEK_API_KEY',
-  'OPENAI_API_KEY',
-  'ANTHROPIC_API_KEY',
-  'GITLAB_REPLY_KEY',
-  'BOT_TURN_KEY',
-  'GITLAB_WRITE_TOKEN',
-  'GITLAB_READ_TOKEN',
-  'GITLAB_COLLAB_TOKEN',
-  'GITLAB_TOKEN',
-  'GITLAB_WEBHOOK_SECRET',
-  'GITLAB_WEBHOOK_TOKEN',
-  'JUMPSERVER_READ_TOKEN',
-  'JUMPSERVER_SECRET',
-  'MONITORING_READ_TOKEN',
-  'MYSQL_PASSWORD',
-  'DETENT_CONTROL_MYSQL_PASSWORD',
-  'DETENT_EGRESS_MYSQL_PASSWORD',
-  'DETENT_IM_APPROVAL_SECRET',
-  'DETENT_IM_SIGNING_SECRET',
-  'DETENT_IM_SECRET',
-  'DETENT_EXECUTOR_TOKEN',
-  'DETENT_CLEARINGHOUSE_MYSQL_PASSWORD',
-  'DETENT_KILL_SWITCH_MYSQL_PASSWORD',
-  'DETENT_KILL_SWITCH_SECRET',
-  'DETENT_LEDGER_KEY',
-  'DETENT_CARD_KEY',
-  'DETENT_CHANGE_KEY',
-  'DETENT_TARGETS',
-  'DETENT_TARGET_WRITE_KEY',
-  'DETENT_WORKER_SECRET',
-  'AWS_SECRET_ACCESS_KEY',
+  'DEEPSEEK_API_KEY', 'OPENAI_API_KEY', 'ANTHROPIC_API_KEY', 'GITLAB_REPLY_KEY', 'BOT_TURN_KEY',
+  'GITLAB_WRITE_TOKEN', 'GITLAB_READ_TOKEN', 'GITLAB_COLLAB_TOKEN', 'GITLAB_TOKEN', 'GITLAB_WEBHOOK_SECRET',
+  'GITLAB_WEBHOOK_TOKEN', 'JUMPSERVER_READ_TOKEN', 'JUMPSERVER_SECRET', 'MONITORING_READ_TOKEN', 'MYSQL_PASSWORD',
+  'DETENT_CONTROL_MYSQL_PASSWORD', 'DETENT_EGRESS_MYSQL_PASSWORD', 'DETENT_IM_APPROVAL_SECRET',
+  'DETENT_IM_SIGNING_SECRET', 'DETENT_IM_SECRET', 'DETENT_EXECUTOR_TOKEN', 'DETENT_CLEARINGHOUSE_MYSQL_PASSWORD',
+  'DETENT_KILL_SWITCH_MYSQL_PASSWORD', 'DETENT_KILL_SWITCH_SECRET', 'DETENT_LEDGER_KEY', 'DETENT_CARD_KEY',
+  'DETENT_CHANGE_KEY', 'DETENT_TARGETS', 'DETENT_TARGET_WRITE_KEY', 'DETENT_WORKER_SECRET', 'AWS_SECRET_ACCESS_KEY',
   'SSH_AUTH_SOCK',
 ] as const;
 
-/**
- * Fail closed if any Zone 1 credential or host signing key leaks into Zone 2 process env.
- */
 export function assertZeroExternalSecrets(env: NodeJS.ProcessEnv = process.env): void {
-  const leaked = FORBIDDEN_RUNTIME_SECRETS.filter(key => {
-    const val = env[key];
-    return typeof val === 'string' && val.length > 0;
-  });
-  if (leaked.length > 0) {
-    throw new ExecutionError(
-      'RUNTIME_SECRET_LEAK',
-      `Zone 2 detent-runtime refused startup: forbidden env vars present: ${leaked.join(', ')}`,
-    );
-  }
+  const leaked = FORBIDDEN_RUNTIME_SECRETS.filter(key => typeof env[key] === 'string' && env[key].length);
+  if (leaked.length) throw new ExecutionError('RUNTIME_SECRET_LEAK',
+    `Zone 2 detent-runtime refused startup: forbidden env vars present: ${leaked.join(', ')}`);
 }
 
 const labEnvironment = [
-  'HOME',
-  'TMPDIR',
-  'LANG',
-  'DSH_HOME',
-  'DSH_TELEMETRY_DISABLED',
-  'NODE_EXTRA_CA_CERTS',
-  'SSL_CERT_FILE',
-  'DETENT_MODEL_PROXY_URL',
-  'DETENT_MODEL_SESSION_TOKEN',
-  'DETENT_MODEL_PROVIDER',
-  'DETENT_MODEL_NAME',
-  'DETENT_GATEWAY_URL',
-  'DETENT_GATEWAY_TOKEN',
-  'DETENT_CONTEXT_FILE',
-  'DETENT_SKILLS_DIR',
-  'DETENT_ROOM_SKILLS',
-  'DETENT_HISTORY_DIR',
-  'DETENT_ROOM_STORAGE',
+  'HOME', 'TMPDIR', 'LANG', 'DSH_HOME', 'DSH_TELEMETRY_DISABLED', 'NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE',
+  'DETENT_MODEL_PROXY_URL', 'DETENT_MODEL_SESSION_TOKEN', 'DETENT_MODEL_PROVIDER', 'DETENT_MODEL_NAME',
+  'DETENT_GATEWAY_URL', 'DETENT_GATEWAY_TOKEN', 'DETENT_CONTEXT_FILE', 'DETENT_SKILLS_DIR', 'DETENT_ROOM_SKILLS',
+  'DETENT_HISTORY_DIR', 'DETENT_ROOM_STORAGE',
 ] as const;
 
 // Stock DSH implicitly grants writes to both temporary directories.
@@ -150,7 +101,6 @@ export function workspaceWritePatch(workspace: string, home: string, tmp: string
   ];
 }
 
-/** Valid DSH non-escape lab tools allowed through `approval/request` inside the isolated sandbox. */
 const LAB_ALLOWED_APPROVAL_TOOLS = new Set<string>([
   'bash', 'read', 'write', 'edit', 'apply_patch', 'str_replace_editor',
   'grep', 'glob', 'ls', 'rg',
@@ -165,30 +115,19 @@ const LAB_ALLOWED_APPROVAL_TOOLS = new Set<string>([
   'detent_services', 'detent_http', 'detent_git', 'detent_ssh', 'detent_sql', 'detent_cli', 'detent_proposal', 'detent_watch',
 ]);
 
-function isAllowedLabApprovalTool(toolName: string): boolean {
-  return LAB_ALLOWED_APPROVAL_TOOLS.has(toolName);
-}
-
-/**
- * Shared fail-closed `approval/request` handler for both `openLab` and standalone `detent-runtime`.
- * Approves strictly `allowed-once` for allowlisted sandbox tools while `eligible()` holds.
- */
 export function createSafeApprovalRequestHandler(
   eligible: () => boolean | Promise<boolean>,
 ): (method: string, args: Record<string, unknown>) => Promise<{ outcome: 'allowed-once' | 'rejected' }> {
   return async (method, args) => {
     const toolName = typeof args?.toolName === 'string' ? args.toolName : '';
     const input = args?.arguments;
-    if (method !== 'approval/request' || !toolName || !isAllowedLabApprovalTool(toolName) ||
+    if (method !== 'approval/request' || !LAB_ALLOWED_APPROVAL_TOOLS.has(toolName) ||
         args.sandboxPermissions !== undefined || args.sandbox_permissions !== undefined ||
         (typeof input === 'object' && input !== null && ('sandbox_permissions' in input || 'sandboxPermissions' in input))) {
       return { outcome: 'rejected' };
     }
-    try {
-      return { outcome: await eligible() ? 'allowed-once' : 'rejected' };
-    } catch {
-      return { outcome: 'rejected' };
-    }
+    try { return { outcome: await eligible() ? 'allowed-once' : 'rejected' }; }
+    catch { return { outcome: 'rejected' }; }
   };
 }
 
@@ -230,26 +169,14 @@ export function buildZone2RuntimeEnv(env: NodeJS.ProcessEnv = process.env): Node
 }
 
 export const ALLOWLIST_RUNTIME_PLUGINS = [
-  '@deepseek-ai/dsh-sdk-app',
-  '@deepseek-ai/dsh-sdk-jsonrpc-server',
-  '@deepseek-ai/dsh-ptc-runtime-node',
-  '@deepseek-ai/dsh-tool-registry-ptc',
-  '@deepseek-ai/dsh-jobs-local',
-  '@deepseek-ai/dsh-tool-jobs',
-  '@deepseek-ai/dsh-session-persistence-jsonl',
-  '@deepseek-ai/dsh-session-query-sqlite',
-  '@deepseek-ai/dsh-tool-session-query',
-  '@deepseek-ai/dsh-session-reference',
-  '@deepseek-ai/dsh-session-stats',
-  '@deepseek-ai/dsh-session-turn-outline',
-  '@deepseek-ai/dsh-workspace-changes',
-  '@deepseek-ai/dsh-fs-observation-policy',
-  '@deepseek-ai/dsh-workflow-ptc',
-  '@deepseek-ai/dsh-experimental-worktree',
-  '@deepseek-ai/dsh-experimental-tool-worktree',
-  '@deepseek-ai/dsh-sandbox-policy-git',
-  '@deepseek-ai/dsh-skill-filesystem',
-  '@deepseek-ai/dsh-mcp-manager',
+  '@deepseek-ai/dsh-sdk-app', '@deepseek-ai/dsh-sdk-jsonrpc-server', '@deepseek-ai/dsh-ptc-runtime-node',
+  '@deepseek-ai/dsh-tool-registry-ptc', '@deepseek-ai/dsh-jobs-local', '@deepseek-ai/dsh-tool-jobs',
+  '@deepseek-ai/dsh-session-persistence-jsonl', '@deepseek-ai/dsh-session-query-sqlite',
+  '@deepseek-ai/dsh-tool-session-query', '@deepseek-ai/dsh-session-reference', '@deepseek-ai/dsh-session-stats',
+  '@deepseek-ai/dsh-session-turn-outline', '@deepseek-ai/dsh-workspace-changes',
+  '@deepseek-ai/dsh-fs-observation-policy', '@deepseek-ai/dsh-workflow-ptc',
+  '@deepseek-ai/dsh-experimental-worktree', '@deepseek-ai/dsh-experimental-tool-worktree',
+  '@deepseek-ai/dsh-sandbox-policy-git', '@deepseek-ai/dsh-skill-filesystem', '@deepseek-ai/dsh-mcp-manager',
 ] as const;
 
 export const FORBIDDEN_BASE_PLUGINS = [
@@ -268,51 +195,30 @@ export const FORBIDDEN_INSERT_PLUGINS = [
 export const FORBIDDEN_RUNTIME_PLUGINS = [...FORBIDDEN_BASE_PLUGINS, ...FORBIDDEN_INSERT_PLUGINS] as const;
 
 export interface ColleagueRuntimeProfileOptions {
-  /** Logical workspace path inside Zone 3 (always /workspace/project by default). */
-  workspaceCwd?: string;
-  /** Bundled trusted skill directory owned by Zone 2 (read-only). */
-  bundledSkillDir?: string;
-  /** Model proxy endpoint issued by Zone 1 (never direct external LLM API). */
-  modelProxyUrl: string;
-  /** Session-bound gateway endpoint issued by Zone 1. */
-  gatewayUrl?: string;
-  /** Clean empty directory for Zone 2 invocation processCwd (avoids loading untrusted <cwd>/.env). */
-  processCwd?: string;
-  modelProvider?: 'deepseek-official' | 'openai-compatible';
-  modelName?: string;
+  workspaceCwd?: string; bundledSkillDir?: string; processCwd?: string;
+  modelProxyUrl: string; gatewayUrl?: string;
+  modelProvider?: 'deepseek-official' | 'openai-compatible'; modelName?: string;
 }
 
 export interface ColleagueRuntimeProfileSpec {
-  readonly processCwd: string;
-  readonly logicalCwd: string;
-  readonly allowlistPlugins: readonly string[];
-  readonly forbiddenPlugins: readonly string[];
-  readonly maxTokensAsSuccess: false;
-  readonly startupWaitMs: number;
-  readonly bundledSkillDir?: string;
-  readonly modelProxyUrl: string;
-  readonly gatewayUrl?: string;
-  readonly modelProvider: 'deepseek-official' | 'openai-compatible';
-  readonly modelName: string;
+  readonly processCwd: string; readonly logicalCwd: string; readonly bundledSkillDir?: string;
+  readonly allowlistPlugins: readonly string[]; readonly forbiddenPlugins: readonly string[];
+  readonly maxTokensAsSuccess: false; readonly startupWaitMs: number;
+  readonly modelProxyUrl: string; readonly gatewayUrl?: string;
+  readonly modelProvider: 'deepseek-official' | 'openai-compatible'; readonly modelName: string;
   readonly resolveRemoteRg: 'remote-path-only';
 }
 
-/**
- * Construct the explicit allowlist Zone 2 runtime profile specification.
- * Splits `processCwd` (clean empty dir in Zone 2) from `logicalCwd` (`/workspace/project` in Zone 3),
- * keeping `credentials-local` from ever reading `<repo>/.env` and disabling host `rg` path assumptions.
- */
 export function buildColleagueRuntimeProfile(options: ColleagueRuntimeProfileOptions): ColleagueRuntimeProfileSpec {
+  const unsafe = (raw: string, url: URL) => /[?#]/.test(raw) || url.search || url.hash || url.username || url.password;
   const modelUrl = new URL(options.modelProxyUrl);
-  if (options.modelProxyUrl.includes('?') || options.modelProxyUrl.includes('#') ||
-      modelUrl.search || modelUrl.hash || modelUrl.username || modelUrl.password) {
+  if (unsafe(options.modelProxyUrl, modelUrl)) {
     throw new ExecutionError('INVALID_MODEL_PROXY_URL', 'modelProxyUrl must not contain query, hash, or userinfo');
   }
   if (options.gatewayUrl !== undefined) {
     const gateway = new URL(options.gatewayUrl);
     if (!['http:', 'https:'].includes(gateway.protocol) || !['127.0.0.1', 'localhost', '[::1]'].includes(gateway.hostname) ||
-        options.gatewayUrl.includes('?') || options.gatewayUrl.includes('#') ||
-        gateway.search || gateway.hash || gateway.username || gateway.password) {
+        unsafe(options.gatewayUrl, gateway)) {
       throw new ExecutionError('INVALID_GATEWAY_URL', 'gatewayUrl must be a loopback endpoint without query, hash, or userinfo');
     }
   }
@@ -320,14 +226,11 @@ export function buildColleagueRuntimeProfile(options: ColleagueRuntimeProfileOpt
   if (!logicalCwd.startsWith('/') || logicalCwd.includes('..') || /[\0\r\n]/.test(logicalCwd)) {
     throw new ExecutionError('INVALID_WORKSPACE_CWD', `Invalid Zone 3 logical cwd: ${logicalCwd}`);
   }
-  const processCwd = options.processCwd ?? mkdtempSync(join(tmpdir(), 'detent-rt-cwd-'));
   return {
-    processCwd,
-    logicalCwd,
-    allowlistPlugins: ALLOWLIST_RUNTIME_PLUGINS,
-    forbiddenPlugins: FORBIDDEN_RUNTIME_PLUGINS,
-    maxTokensAsSuccess: false,
-    startupWaitMs: 5000,
+    // Keep stock DSH startup away from an untrusted workspace .env.
+    processCwd: options.processCwd ?? mkdtempSync(join(tmpdir(), 'detent-rt-cwd-')), logicalCwd,
+    allowlistPlugins: ALLOWLIST_RUNTIME_PLUGINS, forbiddenPlugins: FORBIDDEN_RUNTIME_PLUGINS,
+    maxTokensAsSuccess: false, startupWaitMs: 5000,
     ...(options.bundledSkillDir ? { bundledSkillDir: options.bundledSkillDir } : {}),
     modelProxyUrl: modelUrl.href,
     ...(options.gatewayUrl ? { gatewayUrl: options.gatewayUrl } : {}),
@@ -337,13 +240,9 @@ export function buildColleagueRuntimeProfile(options: ColleagueRuntimeProfileOpt
   };
 }
 
-/**
- * Single adapter boundary translating upstream DSH SDK session errors into structured checks/codes
- * so callers never match raw English `error.message` strings directly.
- */
 export function isDshSessionNotFoundError(error: unknown, sessionId?: string): boolean {
   if (!error || typeof error !== 'object') return false;
-  const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
+  const code = 'code' in error ? error.code : undefined;
   if (code === 'SESSION_NOT_FOUND') return true;
   if (!(error instanceof Error)) return false;
   return sessionId !== undefined
@@ -353,7 +252,7 @@ export function isDshSessionNotFoundError(error: unknown, sessionId?: string): b
 
 export function normalizeDshTurnError(error: unknown): unknown {
   if (error instanceof Error) {
-    const code = 'code' in error && typeof error.code === 'string' ? error.code : '';
+    const code = 'code' in error ? error.code : undefined;
     if (code === 'SESSION_WRITER_BUSY' || error.message.includes('already owned by an active write handle'))
       return new Error('SESSION_WRITER_BUSY', { cause: error });
     if (code === 'ABORTED' || code === 'TRANSPORT_CLOSED' || error.name === 'TransportClosedError' ||

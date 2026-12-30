@@ -1,41 +1,22 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { ExecutionError } from './types.js';
 
-/**
- * Full 8-dimensional Session/Workspace/lease partition key.
- * Distinct from the 6-dimensional personal memory Principal — Session and Workspace
- * MUST isolate on every dimension including topic and threadScope.
- */
 export interface SessionPartitionKey {
-  channel: string;
-  permissionDomain: string;
-  projectId: string | number;
-  topic: string;
-  threadScope: string;
-  speakerId: string;
-  audience: 'public' | 'internal' | 'confidential' | 'restricted';
-  internal: boolean;
+  channel: string; permissionDomain: string; projectId: string | number;
+  topic: string; threadScope: string; speakerId: string;
+  audience: 'public' | 'internal' | 'confidential' | 'restricted'; internal: boolean;
 }
 
-export function computeSessionKey(p: SessionPartitionKey): string {
-  const canonical = JSON.stringify([
-    p.channel,
-    p.permissionDomain,
-    String(p.projectId),
-    p.topic,
-    p.threadScope,
-    p.speakerId,
-    p.audience,
-    p.internal,
-  ]);
-  return createHash('sha256').update(canonical).digest('hex');
-}
+type ThreadKey = Omit<SessionPartitionKey, 'speakerId'>;
+const digest = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 
-export function computeThreadSessionKey(p: Omit<SessionPartitionKey, 'speakerId'>): string {
-  const canonical = JSON.stringify([p.channel, p.permissionDomain, String(p.projectId),
-    p.topic, p.threadScope, p.audience, p.internal]);
-  return createHash('sha256').update(canonical).digest('hex');
+// Only shared thread history omits the speaker. Preserve the persisted field order.
+function partitionKey(p: ThreadKey, ...speaker: [] | [string]) {
+  return digest(JSON.stringify([p.channel, p.permissionDomain, String(p.projectId),
+    p.topic, p.threadScope, ...speaker, p.audience, p.internal]));
 }
+export function computeSessionKey(p: SessionPartitionKey) { return partitionKey(p, p.speakerId); }
+export function computeThreadSessionKey(p: ThreadKey) { return partitionKey(p); }
 
 export interface StoredSessionRecord {
   readonly sessionKey: string;
@@ -52,34 +33,29 @@ export interface SessionWriterLeaseBackend {
   release(sessionKey: string, writerOwner: string, epoch: number, nowIso?: string): Promise<void>;
 }
 
-/**
- * Zone 1 session persistence contract with monotonic `session_writer_epoch` fencing.
- * Guarantees that a lease revoked or superseded by a new physical instance can never
- * overwrite newer session history, and different 8-dim partitions never cross-read.
- * Optionally delegates monotonic writer leases to a durable backend (e.g. MySQL `SessionWriterLeaseStore`).
- */
+function snapshot(record: StoredSessionRecord) {
+  return { ...record, payload: Buffer.from(record.payload) };
+}
+
 export class SessionStore {
   private readonly records = new Map<string, StoredSessionRecord>();
   private readonly epochs = new Map<string, number>();
-
   constructor(private readonly leaseBackend?: SessionWriterLeaseBackend) {}
 
-  acquireWriterEpoch(key: SessionPartitionKey): number {
-    const sessionKey = computeSessionKey(key);
-    const next = (this.epochs.get(sessionKey) ?? 0) + 1;
-    this.epochs.set(sessionKey, next);
+  private advance(key: string, remote?: number) {
+    const current = this.epochs.get(key) ?? 0;
+    const next = remote === undefined ? current + 1 : Math.max(current, remote);
+    this.epochs.set(key, next);
     return next;
   }
+  acquireWriterEpoch(key: SessionPartitionKey) { return this.advance(computeSessionKey(key)); }
+  revoke(key: SessionPartitionKey) { return this.advance(computeSessionKey(key)); }
 
-  async acquireLease(sessionKey: string, writerOwner: string, leaseMs: number): Promise<{ sessionWriterEpoch: number }> {
-    if (this.leaseBackend) {
-      const lease = await this.leaseBackend.acquire(sessionKey, writerOwner, leaseMs);
-      this.epochs.set(sessionKey, Math.max(this.epochs.get(sessionKey) ?? 0, lease.sessionWriterEpoch));
-      return lease;
-    }
-    const next = (this.epochs.get(sessionKey) ?? 0) + 1;
-    this.epochs.set(sessionKey, next);
-    return { sessionWriterEpoch: next };
+  async acquireLease(key: string, owner: string, leaseMs: number) {
+    if (!this.leaseBackend) return { sessionWriterEpoch: this.advance(key) };
+    const lease = await this.leaseBackend.acquire(key, owner, leaseMs);
+    this.advance(key, lease.sessionWriterEpoch);
+    return lease;
   }
 
   async renewLease(sessionKey: string, writerOwner: string, epoch: number, leaseMs: number): Promise<boolean> {
@@ -94,96 +70,58 @@ export class SessionStore {
   }
 
   async verifyLease(sessionKey: string, writerOwner: string, epoch: number): Promise<boolean> {
-    if (this.leaseBackend?.verify) {
-      return this.leaseBackend.verify(sessionKey, writerOwner, epoch);
-    }
-    return epoch > 0 && (this.epochs.get(sessionKey) ?? 0) === epoch;
+    return this.leaseBackend?.verify?.(sessionKey, writerOwner, epoch) ??
+      (epoch > 0 && this.epochs.get(sessionKey) === epoch);
   }
 
-  /**
-   * Verify an externally acquired writer lease and adopt its epoch monotonically
-   * so fenced `save()` calls succeed without re-acquiring a second lease.
-   */
-  async adoptVerifiedLease(sessionKey: string, writerOwner: string, epoch: number): Promise<boolean> {
-    if (!Number.isSafeInteger(epoch) || epoch <= 0) return false;
-    const valid = await this.verifyLease(sessionKey, writerOwner, epoch);
-    if (!valid) return false;
-    this.epochs.set(sessionKey, Math.max(this.epochs.get(sessionKey) ?? 0, epoch));
+  async adoptVerifiedLease(key: string, owner: string, epoch: number): Promise<boolean> {
+    if (!Number.isSafeInteger(epoch) || epoch <= 0 || !await this.verifyLease(key, owner, epoch)) return false;
+    this.advance(key, epoch);
     return true;
   }
 
-  async releaseLease(sessionKey: string, writerOwner: string, epoch: number): Promise<void> {
-    if (this.leaseBackend) {
-      await this.leaseBackend.release(sessionKey, writerOwner, epoch);
-    }
+  async releaseLease(key: string, owner: string, epoch: number) {
+    await this.leaseBackend?.release(key, owner, epoch);
   }
 
   save(key: SessionPartitionKey, writerEpoch: number, payload: Buffer): StoredSessionRecord {
     return this.saveForKey(computeSessionKey(key), writerEpoch, payload);
   }
-
-  saveThread(key: Omit<SessionPartitionKey, 'speakerId'>, writerEpoch: number, payload: Buffer): StoredSessionRecord {
+  saveThread(key: ThreadKey, writerEpoch: number, payload: Buffer): StoredSessionRecord {
     return this.saveForKey(computeThreadSessionKey(key), writerEpoch, payload);
   }
-
   private saveForKey(sessionKey: string, writerEpoch: number, payload: Buffer): StoredSessionRecord {
     const current = this.epochs.get(sessionKey) ?? 0;
-    if (writerEpoch !== current || writerEpoch <= 0) {
-      throw new ExecutionError(
-        'STALE_GENERATION',
-        `Session write rejected: writerEpoch ${writerEpoch} != active epoch ${current}`,
-      );
-    }
+    if (writerEpoch !== current || writerEpoch <= 0)
+      throw new ExecutionError('STALE_GENERATION', `Session write rejected: writerEpoch ${writerEpoch} != active epoch ${current}`);
     const copy = Buffer.from(payload);
-    const record: StoredSessionRecord = {
-      sessionKey,
-      writerEpoch,
-      updatedAt: Date.now(),
-      digest: createHash('sha256').update(copy).digest('hex'),
-      payload: copy,
-    };
+    const record = { sessionKey, writerEpoch, updatedAt: Date.now(), digest: digest(copy), payload: copy };
     this.records.set(sessionKey, record);
-    return { ...record, payload: Buffer.from(record.payload) };
+    return snapshot(record);
   }
 
   load(key: SessionPartitionKey): StoredSessionRecord | undefined {
     const record = this.records.get(computeSessionKey(key));
-    if (!record) return undefined;
-    return { ...record, payload: Buffer.from(record.payload) };
-  }
-
-  revoke(key: SessionPartitionKey): number {
-    const sessionKey = computeSessionKey(key);
-    const next = (this.epochs.get(sessionKey) ?? 0) + 1;
-    this.epochs.set(sessionKey, next);
-    return next;
+    return record && snapshot(record);
   }
 }
 
 export type LeaseCapabilityOp = 'model-proxy' | 'gateway' | 'session-store';
 
-export interface LeaseCapabilityClaims {
-  readonly leaseId: string;
-  readonly leaseGeneration: number;
-  readonly sessionId: string;
-  readonly sessionKey: string;
-  readonly principal: SessionPartitionKey;
-  readonly allowedOperations: readonly LeaseCapabilityOp[];
-  readonly expiresAt: number;
+type Lease = { readonly leaseId: string; readonly leaseGeneration: number };
+export interface LeaseCapabilityClaims extends Lease {
+  readonly sessionId: string; readonly sessionKey: string; readonly principal: SessionPartitionKey;
+  readonly allowedOperations: readonly LeaseCapabilityOp[]; readonly expiresAt: number;
 }
 
-/**
- * Splits the two internal Zone 1 <-> Zone 2 credential classes:
- *  1) One-time lease binding tokens (consumed atomically on first redeem)
- *  2) Lease-scoped capability tokens (multi-call within one active lease, revoked on lease end)
- */
+const leaseKey = ({ leaseId, leaseGeneration }: Lease) => `${leaseId}:${leaseGeneration}`;
 export class LeaseTokenAuthority {
-  private readonly bindTokens = new Map<string, { leaseId: string; leaseGeneration: number; expiresAt: number; redeemed: boolean }>();
+  private readonly bindTokens = new Map<string, Lease & { expiresAt: number; redeemed: boolean }>();
   private readonly capTokens = new Map<string, LeaseCapabilityClaims>();
   private readonly revokedLeases = new Set<string>();
 
-  private keyOf(leaseId: string, leaseGeneration: number): string {
-    return `${leaseId}:${leaseGeneration}`;
+  private assertActive(lease: Lease, message = 'Lease has been revoked') {
+    if (this.revokedLeases.has(leaseKey(lease))) throw new ExecutionError('LEASE_REVOKED', message);
   }
 
   issueBindToken(leaseId: string, leaseGeneration: number, ttlMs: number): string {
@@ -197,22 +135,15 @@ export class LeaseTokenAuthority {
     if (!entry) throw new ExecutionError('INVALID_BIND_TOKEN', 'Unknown lease binding token');
     if (entry.redeemed) throw new ExecutionError('ALREADY_REDEEMED', 'Lease binding token already consumed');
     if (now > entry.expiresAt) throw new ExecutionError('BIND_TOKEN_EXPIRED', 'Lease binding token expired');
-    if (this.revokedLeases.has(this.keyOf(entry.leaseId, entry.leaseGeneration))) {
-      throw new ExecutionError('LEASE_REVOKED', 'Lease has been revoked');
-    }
+    this.assertActive(entry);
     entry.redeemed = true;
     return { leaseId: entry.leaseId, leaseGeneration: entry.leaseGeneration };
   }
 
   issueCapabilityToken(claims: LeaseCapabilityClaims): string {
-    if (this.revokedLeases.has(this.keyOf(claims.leaseId, claims.leaseGeneration))) {
-      throw new ExecutionError('LEASE_REVOKED', 'Cannot issue capability for revoked lease');
-    }
+    this.assertActive(claims, 'Cannot issue capability for revoked lease');
     const token = randomBytes(32).toString('base64url');
-    this.capTokens.set(token, {
-      ...claims,
-      allowedOperations: [...claims.allowedOperations],
-    });
+    this.capTokens.set(token, { ...claims, allowedOperations: [...claims.allowedOperations] });
     return token;
   }
 
@@ -220,9 +151,7 @@ export class LeaseTokenAuthority {
     const claims = this.capTokens.get(token);
     if (!claims) throw new ExecutionError('INVALID_CAPABILITY_TOKEN', 'Unknown capability token');
     if (now > claims.expiresAt) throw new ExecutionError('CAPABILITY_EXPIRED', 'Capability token expired');
-    if (this.revokedLeases.has(this.keyOf(claims.leaseId, claims.leaseGeneration))) {
-      throw new ExecutionError('LEASE_REVOKED', 'Lease has been revoked');
-    }
+    this.assertActive(claims);
     if (!claims.allowedOperations.includes(requiredOp)) {
       throw new ExecutionError('CAPABILITY_DENIED', `Capability token does not allow ${requiredOp}`);
     }
@@ -230,13 +159,10 @@ export class LeaseTokenAuthority {
   }
 
   revokeLease(leaseId: string, leaseGeneration: number): void {
-    const key = this.keyOf(leaseId, leaseGeneration);
+    const key = leaseKey({ leaseId, leaseGeneration });
     this.revokedLeases.add(key);
-    for (const [tok, entry] of this.bindTokens) {
-      if (this.keyOf(entry.leaseId, entry.leaseGeneration) === key) this.bindTokens.delete(tok);
-    }
-    for (const [tok, claims] of this.capTokens) {
-      if (this.keyOf(claims.leaseId, claims.leaseGeneration) === key) this.capTokens.delete(tok);
+    for (const tokens of [this.bindTokens, this.capTokens]) {
+      for (const [token, entry] of tokens) if (leaseKey(entry) === key) tokens.delete(token);
     }
   }
 }

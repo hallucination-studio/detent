@@ -8,76 +8,44 @@ export type TurnOutcome =
   | { readonly kind: 'interrupted'; readonly reason: string };
 
 export interface WaitSpec {
-  readonly waitId: string;
-  readonly caseId: string;
+  readonly waitId: string; readonly caseId: string;
   readonly kind: 'approval' | 'question' | 'event' | 'timer';
   readonly targetRef: string;
   readonly expiresAt: string;
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-type PublicActivityPhase =
-  | 'inspecting'
-  | 'editing'
-  | 'verifying'
-  | 'awaiting-approval'
-  | 'awaiting-event'
-  | 'reconciling';
+type PublicActivityPhase = 'inspecting' | 'editing' | 'verifying' | 'awaiting-approval' | 'awaiting-event' | 'reconciling';
 
 export interface PublicActivity {
-  readonly phase: PublicActivityPhase;
-  readonly completed: number;
+  readonly phase: PublicActivityPhase; readonly completed: number;
   readonly total: number;
   readonly elapsedMs: number;
 }
 
 const TOOL_PHASE_MAP: Readonly<Record<string, PublicActivityPhase>> = {
-  read: 'inspecting',
-  grep: 'inspecting',
-  rg: 'inspecting',
-  glob: 'inspecting',
-  write: 'editing',
-  edit: 'editing',
-  apply_patch: 'editing',
-  str_replace_editor: 'editing',
-  bash: 'verifying',
-  detent_services: 'inspecting',
-  detent_sql: 'inspecting',
-  detent_http: 'verifying',
-  detent_git: 'verifying',
-  detent_ssh: 'verifying',
-  detent_cli: 'verifying',
-  detent_proposal: 'reconciling',
-  detent_watch: 'awaiting-event',
+  read: 'inspecting', grep: 'inspecting', rg: 'inspecting', glob: 'inspecting',
+  detent_services: 'inspecting', detent_sql: 'inspecting',
+  write: 'editing', edit: 'editing', apply_patch: 'editing', str_replace_editor: 'editing',
+  bash: 'verifying', detent_http: 'verifying', detent_git: 'verifying', detent_ssh: 'verifying', detent_cli: 'verifying',
+  detent_proposal: 'reconciling', detent_watch: 'awaiting-event',
 };
 
-/**
- * Pure event projection into bounded `PublicActivity`.
- * Never exposes chain-of-thought, tool arguments, commands, or raw outputs.
- */
+// Project counts and phase only. Tool arguments and outputs stay private.
 export function projectPublicActivity(
   events: readonly { readonly type: string; readonly name?: string; readonly elapsedMs?: number }[],
   startedAtMs: number,
   nowMs = Date.now(),
 ): PublicActivity {
   let phase: PublicActivityPhase = 'inspecting';
-  let completed = 0;
-  let total = 0;
-  for (const event of events) {
-    if (event.type === 'tool/call') {
-      total++;
-      const name = event.name ?? '';
-      if (Object.hasOwn(TOOL_PHASE_MAP, name)) phase = TOOL_PHASE_MAP[name];
-    } else if (event.type === 'tool/result') {
-      completed++;
-    }
+  let completed = 0, total = 0;
+  for (const { type, name = '' } of events) {
+    if (type === 'tool/result') completed++;
+    if (type !== 'tool/call') continue;
+    total++;
+    if (Object.hasOwn(TOOL_PHASE_MAP, name)) phase = TOOL_PHASE_MAP[name];
   }
-  return {
-    phase,
-    completed: Math.min(completed, total),
-    total,
-    elapsedMs: Math.max(0, nowMs - startedAtMs),
-  };
+  return { phase, completed: Math.min(completed, total), total, elapsedMs: Math.max(0, nowMs - startedAtMs) };
 }
 
 export function stableMessageId(sessionId: string, deliveryId: string): string {
@@ -88,37 +56,21 @@ export function outcomeFromRunResult(
   result: RunResult,
   activeWait?: Pick<WaitSpec, 'waitId' | 'kind'>,
 ): TurnOutcome {
-  if (activeWait) {
-    return {
-      kind: 'waiting',
-      waitId: activeWait.waitId,
-      waitKind: activeWait.kind,
-      body: result.finalResponse.trim(),
-    };
+  if (activeWait) return { kind: 'waiting', waitId: activeWait.waitId, waitKind: activeWait.kind, body: result.finalResponse.trim() };
+  if (result.finishReason === 'aborted') return { kind: 'interrupted', reason: 'aborted' };
+  if (result.finishReason !== 'completed') return { kind: 'blocked', reason: String(result.finishReason) };
+  if (result.finalResponse.trim()) return { kind: 'completed', body: result.finalResponse };
+
+  const last = result.events.findLast(event => event.type === 'assistant/message')?.data;
+  if (last && !last.interrupted && !last.message.content.some(b => b.type === 'tool-call')) {
+    const body = last.message.content.filter(b => b.type === 'text').map(b => b.text).join('');
+    if (body.trim()) return { kind: 'completed', body };
   }
-  if (result.finishReason === 'aborted') {
-    return { kind: 'interrupted', reason: 'aborted' };
-  }
-  if (result.finishReason !== 'completed') {
-    return { kind: 'blocked', reason: String(result.finishReason) };
-  }
-  let body = result.finalResponse;
-  if (!body.trim()) {
-    const last = result.events.findLast(event => event.type === 'assistant/message');
-    if (!last || last.data.interrupted || last.data.message.content.some(b => b.type === 'tool-call')) {
-      return { kind: 'blocked', reason: 'NO_ANSWER' };
-    }
-    body = last.data.message.content.filter(b => b.type === 'text').map(b => b.text).join('');
-    if (!body.trim()) {
-      return { kind: 'blocked', reason: 'NO_ANSWER' };
-    }
-  }
-  return { kind: 'completed', body };
+  return { kind: 'blocked', reason: 'NO_ANSWER' };
 }
 
 export interface ActiveSessionLease {
-  readonly sessionKey: string;
-  readonly writerOwner: string;
+  readonly sessionKey: string; readonly writerOwner: string;
   readonly epoch: number;
 }
 
@@ -132,87 +84,41 @@ export interface AdmissionDeps {
   readonly markAdmitted: () => Promise<void>;
 }
 
-/**
- * Reliable admission protocol adapted for Detent's MySQL-authoritative control plane:
- *   1. Verify caller-held `activeLease` OR acquire monotonic `session_writer_epoch` lease
- *   2. Check existing session/inbox/spliced history for `dshMessageId` (dedup)
- *   3. Admit message with stable `dshMessageId` (bypassing random ID generation)
- *   4. Await `flushSession()` durability barrier
- *   5. Mark delivery row `ADMITTED` in MySQL
- *   6. Release lease ONLY when acquired by this call (never release caller-held `activeLease`)
- */
 export class RuntimeBridge {
-  constructor(
-    private readonly writerOwner: string,
-    private readonly leaseMs = 60_000,
-  ) {}
+  constructor(private readonly writerOwner: string, private readonly leaseMs = 60_000) {}
 
-  async admitWithFlush(
-    deps: AdmissionDeps,
-    input: {
-      sessionKey: string;
-      sessionId: string;
-      deliveryId: string;
-      payload: string;
-      dshMessageId?: string;
-      activeLease?: ActiveSessionLease;
-    },
-  ): Promise<{ admitted: boolean; deduplicated: boolean; dshMessageId: string; sessionWriterEpoch: number }> {
-    const dshMessageId = input.dshMessageId ?? stableMessageId(input.sessionId, input.deliveryId);
-    const active = input.activeLease;
-    let sessionWriterEpoch: number;
-    let ownsLease = false;
-    if (active) {
-      if (
-        active.sessionKey !== input.sessionKey ||
-        active.writerOwner !== this.writerOwner ||
-        !Number.isSafeInteger(active.epoch) ||
-        active.epoch <= 0
-      ) {
-        throw Error('STALE_SESSION_LEASE');
-      }
-      if (deps.verifySessionLease) {
-        const valid = await deps.verifySessionLease(active.sessionKey, active.writerOwner, active.epoch);
-        if (!valid) throw Error('STALE_SESSION_LEASE');
-      }
-      sessionWriterEpoch = active.epoch;
-    } else {
-      const lease = await deps.acquireSessionLease(input.sessionKey, this.writerOwner, this.leaseMs);
-      sessionWriterEpoch = lease.sessionWriterEpoch;
-      ownsLease = true;
-    }
+  async admitWithFlush(deps: AdmissionDeps, input: {
+    sessionKey: string; sessionId: string; deliveryId: string; payload: string;
+    dshMessageId?: string; activeLease?: ActiveSessionLease;
+  }): Promise<{ admitted: boolean; deduplicated: boolean; dshMessageId: string; sessionWriterEpoch: number }> {
+    const { sessionKey, sessionId, activeLease: active } = input;
+    const dshMessageId = input.dshMessageId ?? stableMessageId(sessionId, input.deliveryId);
+    const owner = this.writerOwner;
+    if (active && (active.sessionKey !== sessionKey || active.writerOwner !== owner ||
+        !Number.isSafeInteger(active.epoch) || active.epoch <= 0 ||
+        (deps.verifySessionLease && !await deps.verifySessionLease(sessionKey, owner, active.epoch))))
+      throw Error('STALE_SESSION_LEASE');
+
+    const sessionWriterEpoch = active ? active.epoch : (await deps.acquireSessionLease(sessionKey, owner, this.leaseMs)).sessionWriterEpoch;
     try {
-      const alreadyPresent = await deps.hasMessage(input.sessionId, dshMessageId);
-      if (!alreadyPresent) {
-        await deps.admitMessage(input.sessionId, dshMessageId, input.payload, sessionWriterEpoch);
-        await deps.flushSession(input.sessionId);
+      const deduplicated = await deps.hasMessage(sessionId, dshMessageId);
+      if (!deduplicated) {
+        await deps.admitMessage(sessionId, dshMessageId, input.payload, sessionWriterEpoch);
+        await deps.flushSession(sessionId);
       }
       await deps.markAdmitted();
-      return {
-        admitted: true,
-        deduplicated: alreadyPresent,
-        dshMessageId,
-        sessionWriterEpoch,
-      };
+      return { admitted: true, deduplicated, dshMessageId, sessionWriterEpoch };
     } finally {
-      if (ownsLease) {
-        await deps.releaseSessionLease(input.sessionKey, this.writerOwner, sessionWriterEpoch);
-      }
+      if (!active) await deps.releaseSessionLease(sessionKey, owner, sessionWriterEpoch);
     }
   }
 
-  /**
-   * Register a durable wait atomically and re-check terminal state immediately after registration
-   * to close the lost-wakeup race window between initial check and watch persistence.
-   */
-  async registerWaitWithRaceCheck(
-    spec: WaitSpec,
-    ops: {
-      persistWait: (wait: WaitSpec) => Promise<void>;
-      checkTerminal: (wait: WaitSpec) => Promise<{ terminal: boolean; summary: string; data?: unknown }>;
-      cancelWait: (waitId: string) => Promise<void>;
-    },
-  ): Promise<{ waiting: true; wait: WaitSpec } | { waiting: false; summary: string; data?: unknown }> {
+  async registerWaitWithRaceCheck(spec: WaitSpec, ops: {
+    persistWait: (wait: WaitSpec) => Promise<void>;
+    checkTerminal: (wait: WaitSpec) => Promise<{ terminal: boolean; summary: string; data?: unknown }>;
+    cancelWait: (waitId: string) => Promise<void>;
+  }): Promise<{ waiting: true; wait: WaitSpec } | { waiting: false; summary: string; data?: unknown }> {
+    // Recheck after persistence so a concurrent completion cannot lose its wakeup.
     const initial = await ops.checkTerminal(spec);
     if (initial.terminal) {
       return { waiting: false, summary: initial.summary, data: initial.data };

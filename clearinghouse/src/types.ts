@@ -1,130 +1,46 @@
-export interface Grant {
-  grantId: string;
-  issueRef: string;
-  resourceScope: string;
-  changeDigest: string;
-  authorizedTargetsDigest: string;
-  grantedBudget: number;
-  expiresAt: string;
-  approverId: string;
-  authorization?: string;
-  singleUse?: boolean;
-  approvalNoteRef?: string;
-}
+interface Change { changeDigest: string; authorizedTargetsDigest: string }
+interface Target { effectId: string; targetDigest: string }
+interface Binding { reservationId: string; grantId: string; resourceScope: string; fencingEpoch: number }
 
-export interface Reservation {
-  reservationId: string;
-  grantId: string;
-  resourceScope: string;
-  requestedBudget: number;
-  fencingEpoch: number;
-  consumed: number;
-  released: number;
-  free: number;
-  state: 'RESERVED' | 'RELEASED';
+export interface Grant extends Change {
+  grantId: string; issueRef: string; resourceScope: string; grantedBudget: number; expiresAt: string;
+  approverId: string; authorization?: string; singleUse?: boolean; approvalNoteRef?: string;
 }
-
-export interface Preparation extends Pick<Reservation, 'grantId' | 'resourceScope' | 'reservationId' | 'fencingEpoch'> {
-  attemptId: string;
-  effectId: string;
-  targetDigest: string;
-  totalCount?: number;
+export interface Reservation extends Binding {
+  requestedBudget: number; consumed: number; released: number; free: number; state: 'RESERVED' | 'RELEASED';
 }
-
+export interface Preparation extends Binding, Target { attemptId: string; totalCount?: number }
 export type Outcome = 'CONFIRMED' | 'PROVEN_NO_EFFECT' | 'PARTIAL' | 'CLOSED_WITH_REMAINDER';
-type AttemptState = 'PREPARED' | 'MAY_HAVE_APPLIED' | Outcome | 'ABORTED';
 export interface Attempt extends Preparation {
-  totalCount: number;
-  state: AttemptState;
-  dispatchedAt?: string;
-  appliedCount: number;
+  totalCount: number; appliedCount: number; dispatchedAt?: string;
+  state: 'PREPARED' | 'MAY_HAVE_APPLIED' | Outcome | 'ABORTED';
 }
 export interface Settlement {
-  attemptId: string;
-  outcome: Outcome;
-  appliedCount: number;
-  totalCount: number;
-  evidenceDigest: string;
-  evidenceSummary: string;
+  attemptId: string; outcome: Outcome; appliedCount: number; totalCount: number;
+  evidenceDigest: string; evidenceSummary: string;
 }
 export type Signed<T> = T & { signature: string };
-export type Receipt = Signed<Settlement & {
-  seq: number;
-  grantId: string;
-  resourceScope: string;
-  reservationId: string;
-  effectId: string;
-  targetDigest: string;
-  fencingEpoch: number;
-  changeDigest: string;
-  authorizedTargetsDigest: string;
-}>;
+export type Receipt = Signed<Settlement & Binding & Target & Change & { seq: number }>;
 export interface Anchor {
-  sequence: number;
-  previousCheckpointDigest: string | null;
-  receiptCount: number;
-  receiptChainDigest: string;
-  exceptionCount: number;
-  exceptionChainDigest: string;
+  sequence: number; previousCheckpointDigest: string | null;
+  receiptCount: number; receiptChainDigest: string; exceptionCount: number; exceptionChainDigest: string;
 }
-
-type ExceptionKind = 'SKIPPED' | 'UNCERTAIN' | 'RECONCILED_CONFIRMED' | 'RECONCILED_NO_EFFECT'
-  | 'PARTIAL' | 'FAILED';
-
-export interface ExceptionInput {
-  grantId: string;
-  attemptId: string;
-  effectId: string;
-  targetDigest: string;
-  kind: ExceptionKind;
-  reasonCode: string;
-  detail: string;
+export interface ExceptionInput extends Target {
+  grantId: string; attemptId: string; reasonCode: string; detail: string;
+  kind: 'SKIPPED' | 'UNCERTAIN' | 'RECONCILED_CONFIRMED' | 'RECONCILED_NO_EFFECT' | 'PARTIAL' | 'FAILED';
 }
-
 export type ItemException = Signed<Omit<ExceptionInput, 'targetDigest'> & {
-  resourceScope: string;
-  seq: number;
-  targetRef: string;
+  resourceScope: string; seq: number; targetRef: string;
 }>;
-
-interface CoverageTarget {
-  effectId: string;
-  targetDigest: string;
+export interface CoverageRequirement extends Change {
+  targets: readonly Target[]; liveVerifiedPriorEffectIds?: readonly string[];
 }
-
-export interface CoverageRequirement {
-  changeDigest: string;
-  authorizedTargetsDigest: string;
-  targets: readonly CoverageTarget[];
-  liveVerifiedPriorEffectIds?: readonly string[];
+export interface ChangeCoverage extends Change {
+  expected: number; confirmedHere: number; verifiedPrior: number; pending: number; remainder: number;
+  uncovered: number; complete: boolean; evidenceDigest: string; checkpointDigest: string; signature: string;
 }
-
-export interface ChangeCoverage {
-  changeDigest: string;
-  authorizedTargetsDigest: string;
-  expected: number;
-  confirmedHere: number;
-  verifiedPrior: number;
-  pending: number;
-  remainder: number;
-  uncovered: number;
-  complete: boolean;
-  evidenceDigest: string;
-  checkpointDigest: string;
-  signature: string;
-}
-
 export interface AggregateReceipt {
-  coverage?: ChangeCoverage;
-  resourceScope: string;
-  expected: number;
-  confirmed: number;
-  pending: number;
-  settled: boolean;
-  signedReceipts: { count: number; confirmed: number; digest: string };
-  exceptions: ItemException[];
-  checkpointDigest: string;
-  checkpointSignature: string;
-  sequence: number;
-  signature: string;
+  coverage?: ChangeCoverage; resourceScope: string; expected: number; confirmed: number; pending: number; settled: boolean;
+  signedReceipts: { count: number; confirmed: number; digest: string }; exceptions: ItemException[];
+  checkpointDigest: string; checkpointSignature: string; sequence: number; signature: string;
 }

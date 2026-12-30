@@ -2,17 +2,17 @@ import {z} from 'zod'
 import {boundedBody,originForMode} from './gitlab.js'
 import {ensure,label,parse,same,type Binding,type Invocation} from './scope.js'
 
-export const probeInput=z.strictObject({target:label,query:z.enum(['up','replicas','version','export'])})
+export const probeInput=z.strictObject({target:label,query:z.enum(['up','replicas','version','export','order_info','order_healthy','order_timeout'])})
 export const observation=z.strictObject({...probeInput.shape,status:z.enum(['pass','fail','unknown']),observedAt:z.iso.datetime(),sampleAt:z.iso.datetime().optional(),revision:label.optional(),maxAgeSeconds:z.int().positive(),minReplicas:z.int().positive().optional(),provenance:z.enum(['prometheus','https'])})
 export interface Inventory {
  binding:Binding
  origin:string
- targets:ReadonlyMap<string,{instance:string;job:string;revision:string;minReplicas:number;maxAgeSeconds:number;afterMs:number;probeOrigin?:string}>
+ targets:ReadonlyMap<string,{instance:string;job:string;revision:string;minReplicas:number;maxAgeSeconds:number;afterMs:number;probeOrigin?:string;expectedTimeoutSeconds?:number}>
  transport?:typeof fetch
  mode?:'dev'|'production'
 }
 const vector=z.object({status:z.literal('success'),data:z.object({resultType:z.literal('vector'),result:z.array(z.object({metric:z.record(z.string(),z.string()),value:z.tuple([z.number(),z.string().regex(/^\d+(?:\.\d+)?$/)])})).length(1)})})
-const metrics={up:'up',replicas:'detent_ready_replicas',version:'detent_build_info'}
+const metrics={up:'up',replicas:'detent_ready_replicas',version:'detent_build_info',order_info:'order_api_info',order_healthy:'order_api_healthy',order_timeout:'order_api_request_timeout_seconds'} as const
 export const prometheusTargetSchema=z.strictObject({
  instance:z.string().regex(/^[\w.:-]{1,180}$/),
  job:label,
@@ -21,6 +21,7 @@ export const prometheusTargetSchema=z.strictObject({
  maxAgeSeconds:z.int().min(1).max(300).default(60),
  afterMs:z.int().nonnegative().default(0),
  probeOrigin:z.string().min(1).optional(),
+ expectedTimeoutSeconds:z.number().positive().finite().optional(),
 })
 export type PrometheusTarget=z.infer<typeof prometheusTargetSchema>
 const prometheusTargetsMapSchema=z.record(label,prometheusTargetSchema)
@@ -124,8 +125,10 @@ export async function prometheusProbe(call:Invocation,source:Inventory,args:z.in
  ensure(sample.version===stamp.version&&stamp.value<=evaluation)
  oldest=Math.min(oldest,stamp.value*1000)
  ensure(stamp.value*1000<=now())
- if(key==='version'){actual=parse(label,sample.version);ok&&=actual===revision}
- ok&&=key==='replicas'?Number.isSafeInteger(sample.value)&&sample.value>=min:sample.value===1
+ if(key==='version'||key==='order_info'){actual=parse(label,sample.version);ok&&=actual===revision}
+ if(key==='replicas')ok&&=Number.isSafeInteger(sample.value)&&sample.value>=min
+ else if(key==='order_timeout')ok&&=sample.value>0&&(item.expectedTimeoutSeconds===undefined||sample.value===item.expectedTimeoutSeconds)
+ else ok&&=sample.value===1
  }
  if(oldest<after||now()-oldest>maxAgeSeconds*1000)return finish('unknown',oldest)
  return finish(ok?'pass':'fail',oldest,actual)

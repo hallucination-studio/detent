@@ -78,7 +78,12 @@ export async function authorize(deps:ScopeServices,agent:Agent|undefined,action:
   }
   if(companion)ensure(['read_repo','publish_patch','upsert_mr','read_pipeline'].includes(action))
   const resource=requested??route.threadId
-  const matches=(g:ToolGrant)=>g.batchId===scope.batchId&&g.action===action&&g.resource===resource&&g.companion===companion
+  ensure(resource&&!resource.includes('*'))
+  if(action==='reply'||action==='read_thread')ensure(resource===route.threadId)
+  else if(action==='settlement_audit'||action==='prometheus_probe')ensure(label.safeParse(resource).success,'BAD_INPUT')
+  else if(action==='run_recipe')ensure(nameSchema.safeParse(resource).success,'BAD_INPUT')
+  else ensure(sha.safeParse(resource).success,'BAD_INPUT')
+  const matches=(g:ToolGrant)=>g.batchId===scope.batchId&&g.action===action&&!g.resource.includes('*')&&g.resource===resource&&g.companion===companion
   const grants=scope.grants.filter(matches)
   const grant=grants[0]
   ensure(grants.length===1&&grant)
@@ -87,7 +92,7 @@ export async function authorize(deps:ScopeServices,agent:Agent|undefined,action:
   if(!companion)ensure(same(target,{project,projectId:route.projectId,instance:route.instance}))
   else {
     ensure(target.project!==project&&target.projectId!==route.projectId)
-    if(action==='read_repo'||action==='publish_patch')ensure(grant.paths?.length)
+    if(action==='read_repo'||action==='publish_patch')ensure(grant.paths?.length&&grant.paths.every(p=>p&&!p.includes('*')))
   }
   const guard=async()=>{
     ensure(!signal.aborted,'CANCELLED')

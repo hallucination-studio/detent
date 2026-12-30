@@ -13,6 +13,64 @@ export interface Inventory {
 }
 const vector=z.object({status:z.literal('success'),data:z.object({resultType:z.literal('vector'),result:z.array(z.object({metric:z.record(z.string(),z.string()),value:z.tuple([z.number(),z.string().regex(/^\d+(?:\.\d+)?$/)])})).length(1)})})
 const metrics={up:'up',replicas:'detent_ready_replicas',version:'detent_build_info'}
+export const prometheusTargetSchema=z.strictObject({
+ instance:z.string().regex(/^[\w.:-]{1,180}$/),
+ job:label,
+ revision:label,
+ minReplicas:z.int().positive().default(1),
+ maxAgeSeconds:z.int().min(1).max(300).default(60),
+ afterMs:z.int().nonnegative().default(0),
+ probeOrigin:z.string().min(1).optional(),
+})
+export type PrometheusTarget=z.infer<typeof prometheusTargetSchema>
+const prometheusTargetsMapSchema=z.record(label,prometheusTargetSchema)
+
+/** Resolve and validate the default Prometheus origin from environment variables. */
+export function resolvePrometheusOrigin(env:NodeJS.ProcessEnv,mode:'dev'|'production'='production'):string|undefined{
+ const raw=(env.DETENT_PROMETHEUS_URL??env.PROMETHEUS_URL)?.trim()
+ if(!raw)return undefined
+ return originForMode(raw,mode)
+}
+
+/** Build a per-enrollment Inventory lookup from env vars, honoring mode protocol policy. */
+export function createEnvInventory(
+ env:NodeJS.ProcessEnv,
+ mode:'dev'|'production',
+ enrollments:readonly (Binding&{targets?:readonly string[]})[],
+ transport?:typeof fetch,
+):((binding:Binding)=>Inventory|undefined)|undefined{
+ const origin=resolvePrometheusOrigin(env,mode)
+ if(!origin)return undefined
+ const configured=new Map<string,PrometheusTarget>()
+ const rawTargets=env.DETENT_PROMETHEUS_TARGETS?.trim()
+ if(rawTargets){
+  const parsed=parse(prometheusTargetsMapSchema,JSON.parse(rawTargets))
+  for(const [name,entry] of Object.entries(parsed)){
+   if(entry.probeOrigin)originForMode(entry.probeOrigin,mode)
+   configured.set(name,entry)
+  }
+ }
+ const byProject=new Map<string,Inventory>()
+ for(const enrollment of enrollments){
+  const targets=new Map<string,PrometheusTarget>()
+  for(const name of enrollment.targets??[]){
+   const entry=configured.get(name)
+   if(entry)targets.set(name,entry)
+  }
+  byProject.set(enrollment.project,{
+   binding:{instance:enrollment.instance,project:enrollment.project,projectId:enrollment.projectId},
+   origin,
+   targets,
+   mode,
+   ...(transport?{transport}:{}),
+  })
+ }
+ return (target:Binding)=>{
+  const inv=byProject.get(target.project)
+  return inv&&same(inv.binding,target)?inv:undefined
+ }
+}
+
 export async function prometheusProbe(call:Invocation,source:Inventory,args:z.infer<typeof probeInput>,now=Date.now){
  const {target,query}=parse(probeInput,args)
  ensure(same(source.binding,call.target))

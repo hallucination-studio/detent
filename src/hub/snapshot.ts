@@ -31,7 +31,8 @@ function yaml(text:string) {
   let remaining = 4096
   visit(doc,(_,node,path)=>{
     check(--remaining >= 0 && path.length <= 12 && !isAlias(node) &&
-      !(node && ('anchor' in node && node.anchor || 'tag' in node && node.tag)),'HUB_INVALID')
+      !(node !== null && typeof node === 'object' &&
+        (('anchor' in node && node.anchor) || ('tag' in node && node.tag))),'HUB_INVALID')
   })
   return doc.toJS({maxAliasCount:0}) as unknown
 }

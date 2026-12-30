@@ -13,14 +13,18 @@ build:
     - if: '$CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_TAG =~ /^v(1\.9|2\.0)\.0$/'
   script:
     - CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-X main.version=$CI_COMMIT_TAG -X main.revision=$CI_COMMIT_SHA" -o quota ./cmd/server
-    - sha256sum quota > quota.sha256
     - |
       python3 - <<'PY'
-      import base64, json, os
-      with open("build.json","w") as out:
+      import base64, hashlib, json, os
+      with open("quota", "rb") as f:
+          data = f.read()
+      summary = f"{hashlib.sha256(data).hexdigest()}  quota\n"
+      with open("quota.sha256", "w") as out:
+          out.write(summary)
+      with open("build.json", "w") as out:
           json.dump(dict(job=int(os.environ["CI_JOB_ID"]), sha=os.environ["CI_COMMIT_SHA"],
-                         artifact=base64.b64encode(open("quota","rb").read()).decode(),
-                         summary=open("quota.sha256").read()), out)
+                         artifact=base64.b64encode(data).decode(),
+                         summary=summary), out)
       PY
   artifacts:
     expire_in: never
@@ -121,7 +125,7 @@ rollout:
         fi
         test "$old" = "$previous"
         kill -TERM "$pid"
-        for i in $(seq 1 50); do test -e "/proc/$pid/exe" || break; sleep .1; done
+        for i in $(seq 1 50); do test -e "/proc/$pid/exe" || break; sleep 0.1; done
         test ! -e "/proc/$pid/exe"
       else
         test "$previous" = bootstrap
@@ -131,7 +135,7 @@ rollout:
       chmod 700 "$revision.bin"
       PROJECT="$project" DESIRED="$revision" nohup "./$revision.bin" </dev/null >server.log 2>&1 9>&- &
       pid=$!
-      for i in $(seq 1 50); do state "$revision" "$digest" && break; sleep .1; done
+      for i in $(seq 1 50); do state "$revision" "$digest" && break; sleep 0.1; done
       state "$revision" "$digest"
       test "$(readlink "/proc/$pid/exe")" = "$PWD/$revision.bin"
       echo "$version" >>rollouts

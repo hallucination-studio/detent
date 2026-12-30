@@ -2,16 +2,19 @@ import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { hookSecretsSchema, loadConfig, type Config, type Enrollment } from './config.js'
-import { envelopeSchema, shaSchema, type Envelope, type WakeDecision } from './contracts/domain.js'
+import { envelopeSchema, shaSchema, type Envelope, type ThreadKey, type WakeDecision } from './contracts/domain.js'
 import { check, SafeError, safeError } from './contracts/errors.js'
 import { connectStore, type Store } from './db/index.js'
+import { createDshHost } from './dsh/compose.js'
 import { createDispatcher, type DispatcherDeps } from './dsh/delivery.js'
+import { formatWakeContext } from './dsh/sources.js'
 import { createGitLabProtectedRefLoader, HubCatalog } from './hub/catalog.js'
 import { MAX_BODY } from './ingress/adapter.js'
 import { createGitLabAdapter, type GitLabIngressDeps } from './ingress/gitlab.js'
 import { createImAdapter, type ImDeps } from './ingress/im.js'
 import { createIngressServer, type Admission } from './ingress/server.js'
-import { GitLabClient, LocalScrubbedRunner, type Action, type Binding, type MutationServices, type ToolDeps, type ToolScope, type WorkspaceRunner } from './tools/index.js'
+import { GitLabClient, LocalScrubbedRunner, type Action, type Binding, type Invocation, type MutationServices, type ToolDeps, type ToolGrant, type ToolScope, type WorkspaceRunner } from './tools/index.js'
+import type { AtomicPublisher, WorkBranch } from './tools/gitlab.js'
 import { createEnvInventory, type Inventory } from './tools/prometheus.js'
 import type { RecipeServices } from './tools/recipe.js'
 import { same } from './tools/scope.js'
@@ -226,6 +229,42 @@ function createGitLabClients(config:Config, tokens:(id:string)=>string[], fetche
   }
 }
 
+type WorkBranchClient = GitLabClient & {
+  ensureWorkBranch?(call: Invocation, policy: WorkBranch): Promise<WorkBranch>
+  atomicPublisher?(): AtomicPublisher | undefined
+}
+
+const restrictedActions = new Set<Action>([
+  'settlement_audit','reply','run_checks','read_repo','read_pipeline',
+])
+
+const shaActions = new Set<Action>([
+  'read_repo','publish_patch','upsert_mr','read_pipeline','read_trace','run_checks',
+])
+
+const validSha = (value: unknown): string | undefined => {
+  const parsed = shaSchema.safeParse(value)
+  return parsed.success && !/^0+$/.test(parsed.data) ? parsed.data : undefined
+}
+
+function routeBranchName(route: ThreadKey): string {
+  const safeId = route.threadId.replace(/[^a-zA-Z0-9_-]/g, '-')
+  return `detent/${route.kind}-${safeId}`
+}
+
+function collectTrustedShas(batch: Parameters<NonNullable<DispatcherDeps['hostTools']>>[0]): string[] {
+  const shas = new Set<string>()
+  const rev = validSha(batch.revision)
+  if (rev) shas.add(rev)
+  for (const envelope of batch.envelopes) {
+    if (envelope.evidence && typeof envelope.evidence === 'object' && !Array.isArray(envelope.evidence)) {
+      const sha = validSha((envelope.evidence as Record<string, unknown>).sha)
+      if (sha) shas.add(sha)
+    }
+  }
+  return [...shas]
+}
+
 function buildHostTools(
   config:Config,
   store:Pick<Store,'beginMutation'|'confirmMutation'|'assertLease'>,
@@ -238,50 +277,237 @@ function buildHostTools(
     const binding = config.enrollments.find(b => b.project === batch.project &&
       b.instance === batch.route.instance && b.projectId === batch.route.projectId)
     if (!binding) return { allow: [] }
-    const allow = binding.capabilities.filter((name): name is Action => knownActions.has(name as Action))
     const classification = batch.classification === 'restricted' ? 'restricted' as const : 'ordinary' as const
     const reply = batch.route.kind === 'issue' || batch.route.kind === 'mr'
       ? { kind: batch.route.kind, iid: batch.route.threadId }
       : undefined
     const target: Binding = { instance: binding.instance, project: binding.project, projectId: binding.projectId }
-    const scope: ToolScope = {
-      route: batch.route, project: batch.project, lease: batch.lease, batchId: batch.id,
-      revision: batch.revision, classification, capabilities: allow,
-      ...(reply ? { reply } : {}),
-      grants: allow.map(action => ({
-        batchId: batch.id, action, target, resource: batch.route.threadId,
-      })),
+    const client = gitlabFor(target) as WorkBranchClient | undefined
+    const runner = deps.runner ? deps.runner(target) : defaultRunner
+    const auditSource = deps.audit?.(target)
+    const rawInventory = deps.inventory?.(target)
+    const inventory = rawInventory
+      ? { ...rawInventory, mode: config.mode === 'dev' && rawInventory.mode === 'dev' ? 'dev' as const : 'production' as const }
+      : undefined
+    const hasBranchHook = Boolean(deps.mutations?.branch || typeof client?.ensureWorkBranch === 'function')
+    const hasPublisherHook = Boolean(deps.mutations?.publisher || typeof client?.atomicPublisher === 'function')
+    const trustedShas = collectTrustedShas(batch)
+    let pinnedProtectedSha: string | undefined = trustedShas[0]
+
+    const isAllowedByMode = (action: Action): boolean => {
+      if (classification === 'restricted') return restrictedActions.has(action)
+      return action !== 'settlement_audit'
     }
+
+    const canConfigureAction = (action: Action): boolean => {
+      if (!isAllowedByMode(action)) return false
+      switch (action) {
+        case 'reply':
+          return Boolean(reply && client)
+        case 'read_thread':
+          return Boolean(reply && client)
+        case 'read_repo':
+        case 'read_pipeline':
+        case 'read_trace':
+          return Boolean(client && (trustedShas.length > 0 || binding.protectedRef))
+        case 'run_checks':
+          return Boolean(client && runner && (trustedShas.length > 0 || binding.protectedRef))
+        case 'publish_patch':
+          return Boolean(client && hasBranchHook && hasPublisherHook)
+        case 'upsert_mr':
+          return Boolean(client && hasBranchHook)
+        case 'settlement_audit':
+          return Boolean(classification === 'restricted' && auditSource && auditSource.incidents.size > 0)
+        case 'prometheus_probe':
+          return Boolean(inventory && inventory.targets.size > 0)
+        case 'run_recipe':
+          return Boolean(deps.recipes && binding.recipes.length > 0 && batch.revision !== 'bootstrap')
+      }
+    }
+
+    const buildGrants = (shas: readonly string[]): ToolGrant[] => {
+      const grants: ToolGrant[] = []
+      for (const name of binding.capabilities) {
+        if (!knownActions.has(name as Action)) continue
+        const action = name as Action
+        if (!canConfigureAction(action)) continue
+        if (action === 'reply' || action === 'read_thread') {
+          if (reply) grants.push({ batchId: batch.id, action, target, resource: batch.route.threadId })
+        } else if (action === 'settlement_audit') {
+          if (auditSource) {
+            for (const incident of auditSource.incidents.keys()) {
+              grants.push({ batchId: batch.id, action, target, resource: incident })
+            }
+          }
+        } else if (action === 'prometheus_probe') {
+          if (inventory) {
+            for (const targetName of inventory.targets.keys()) {
+              grants.push({ batchId: batch.id, action, target, resource: targetName })
+            }
+          }
+        } else if (action === 'run_recipe') {
+          for (const recipeName of binding.recipes) {
+            grants.push({ batchId: batch.id, action, target, resource: recipeName })
+          }
+        } else if (shaActions.has(action)) {
+          for (const sha of shas) {
+            grants.push({ batchId: batch.id, action, target, resource: sha })
+          }
+        }
+      }
+      return grants
+    }
+
+    const allow = binding.capabilities.filter((name): name is Action =>
+      knownActions.has(name as Action) && canConfigureAction(name as Action))
+
+    const resolvePinnedProtectedSha = async (call?: Invocation): Promise<string> => {
+      if (pinnedProtectedSha) return pinnedProtectedSha
+      check(client, 'UNAVAILABLE')
+      const head = await client.getBranch(binding.protectedRef, call ? { guard: call.guard, signal: call.signal } : {})
+      check(head.protected, 'CONFLICT')
+      pinnedProtectedSha = head.sha
+      if (!trustedShas.includes(head.sha)) trustedShas.push(head.sha)
+      return head.sha
+    }
+
+    const makeScope = (shas: readonly string[]): ToolScope => {
+      const grants = buildGrants(shas)
+      const capabilities = allow.filter(action => grants.some(g => g.action === action))
+      return {
+        route: batch.route, project: batch.project, lease: batch.lease, batchId: batch.id,
+        revision: batch.revision, classification, capabilities,
+        ...(reply ? { reply } : {}),
+        grants,
+      }
+    }
+
+    const resolveBranch: MutationServices['branch'] = deps.mutations?.branch
+      ? (call) => deps.mutations!.branch!(call)
+      : async (call) => {
+          check(client && typeof client.ensureWorkBranch === 'function', 'UNAVAILABLE')
+          const targetSha = await resolvePinnedProtectedSha(call)
+          const policy: WorkBranch = {
+            name: routeBranchName(batch.route),
+            ownerId: client.botId,
+            expected: targetSha,
+            target: binding.protectedRef,
+            targetSha,
+          }
+          return client.ensureWorkBranch(call, policy)
+        }
+
+    const resolvePublisher: MutationServices['publisher'] = deps.mutations?.publisher
+      ? (targetBinding) => deps.mutations!.publisher!(targetBinding)
+      : (targetBinding) => {
+          const boundClient = gitlabFor(targetBinding) as WorkBranchClient | undefined
+          if (!boundClient || !same(boundClient.binding, targetBinding)) return undefined
+          return boundClient.atomicPublisher?.()
+        }
+
+    const approvedStatus: MutationServices['approvedStatus'] = deps.mutations?.approvedStatus
+      ? (call) => deps.mutations!.approvedStatus!(call)
+      : async () => 'unknown'
+
     const tools: ToolDeps = {
       gitlab: gitlabFor,
-      runner: targetBinding => same(targetBinding, target) ? (deps.runner?.(targetBinding) ?? defaultRunner) : undefined,
+      runner: targetBinding => same(targetBinding, target) ? runner : undefined,
       audit: deps.audit,
-      inventory: deps.inventory
-        ? targetBinding => {
-            const inv = deps.inventory!(targetBinding)
-            if (!inv) return undefined
-            return { ...inv, mode: config.mode === 'dev' && inv.mode === 'dev' ? 'dev' as const : 'production' as const }
-          }
+      inventory: inventory
+        ? targetBinding => same(targetBinding, target) ? inventory : undefined
         : undefined,
       mutations: {
         reserve: async (_call, key) => { await store.beginMutation(batch, key) },
         confirm: async (_call, key) => { await store.confirmMutation(batch, key) },
-        branch: deps.mutations?.branch,
-        publisher: deps.mutations?.publisher,
-        approvedStatus: deps.mutations?.approvedStatus,
+        branch: hasBranchHook ? resolveBranch : undefined,
+        publisher: hasPublisherHook ? resolvePublisher : undefined,
+        approvedStatus,
       },
       ...(deps.recipes ? { recipes: {
         ...deps.recipes,
         resolveRecipe: async (project, revision, name) => {
           const recipe = await catalog.resolveRecipe(project, revision, name)
-          if (!recipe?.approvedArgs || !recipe.requiredEvidence) return undefined
+          if (!recipe?.reviewed || !recipe.approvedArgs || !recipe.requiredEvidence) return undefined
           return { ...recipe, approvedArgs: recipe.approvedArgs, requiredEvidence: recipe.requiredEvidence }
         },
       } } : {}),
-      resolveScope: agent => agent.session.id === batch.lease.sessionId ? scope : null,
+      resolveScope: async agent => {
+        if (agent.session.id !== batch.lease.sessionId) return null
+        if (!trustedShas.length && client && allow.some(a => shaActions.has(a))) {
+          try { await resolvePinnedProtectedSha() } catch { return makeScope([]) }
+        }
+        return makeScope(trustedShas)
+      },
       assertScope: async s => { await store.assertLease(s.lease, s.batchId) },
     }
     return { allow, tools }
+  }
+}
+
+function createWakeContextOpenHost(
+  config: Config,
+  gitlabFor: (target: Binding) => GitLabClient | undefined,
+): NonNullable<DispatcherDeps['openHost']> {
+  return async (batch, hostDeps) => {
+    const binding = config.enrollments.find(b => b.project === batch.project &&
+      b.instance === batch.route.instance && b.projectId === batch.route.projectId)
+    let protectedSha: string | undefined = collectTrustedShas(batch)[0]
+    let humanText: string | undefined
+    if (binding) {
+      const client = gitlabFor({ instance: binding.instance, project: binding.project, projectId: binding.projectId })
+      if (client) {
+        if (!protectedSha) {
+          try {
+            const branch = await client.getBranch(binding.protectedRef, { signal: hostDeps.signal })
+            if (branch.protected) protectedSha = branch.sha
+          } catch { /* leave undefined; never block or fabricate SHA */ }
+        }
+        if (batch.origin === 'direct-human' && (batch.route.kind === 'issue' || batch.route.kind === 'mr')) {
+          const lastHuman = [...batch.envelopes].reverse().find(e => e.origin === 'direct-human')
+          if (lastHuman) {
+            try {
+              const target = { kind: batch.route.kind, iid: batch.route.threadId }
+              if (lastHuman.event === 'note') {
+                const note = await client.getNote(target, lastHuman.providerObject.id, { signal: hostDeps.signal })
+                humanText = note.body
+              } else if (lastHuman.event === 'issue') {
+                const obj = await client.getObject(target, { signal: hostDeps.signal })
+                humanText = obj.description
+              }
+            } catch { /* fail safe: omit untrusted text if unavailable */ }
+          }
+        }
+      }
+    }
+    const classification = batch.classification === 'restricted' ? 'restricted' as const : 'ordinary' as const
+    const wakeText = binding ? formatWakeContext({
+      project: batch.project,
+      projectId: batch.route.projectId,
+      instance: batch.route.instance,
+      route: batch.route,
+      iid: batch.route.kind === 'issue' || batch.route.kind === 'mr' ? batch.route.threadId : undefined,
+      classification,
+      protectedBranch: binding.protectedRef,
+      protectedSha,
+      availableTools: hostDeps.allow,
+      humanText,
+    }) : undefined
+    const prevRegister = hostDeps.register
+    return createDshHost({
+      ...hostDeps,
+      async register(ctx, isLive, agent) {
+        if (wakeText && ctx.systemPrompt) {
+          ctx.systemPrompt.context({
+            name: 'detent-wake-context',
+            order: 100,
+            required: true,
+            interpolate: false,
+            text: wakeText,
+          })
+        }
+        await prevRegister?.(ctx, isLive, agent)
+      },
+    })
   }
 }
 
@@ -336,7 +562,7 @@ export async function startService(config:Config,signal:AbortSignal,deps:Service
     const server=httpServer(config,createAdmission(store),secrets,integrations)
     const dispatcher=createDispatcher({repositories:store,modelConfig:config.modelConfig,mode:config.mode,
       skillRoots:catalog.skillRoots.bind(catalog),decide:catalog.decide.bind(catalog),
-      openHost:deps.openHost,hostTools})
+      openHost:deps.openHost ?? createWakeContextOpenHost(config,gitlabFor),hostTools})
     await serve(server,config.port,store,catalog,dispatcher,signal)
   } finally {
     try {await hub?.dispose()} finally {

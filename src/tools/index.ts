@@ -94,6 +94,18 @@ export function registerTools(ctx: Context, deps: ToolDeps, isLive: (candidate: 
     ensure(policy.expected === expected, 'CONFLICT')
     return policy
   }
+  async function verifyPipelineProvenance(gitlab: GitLabClient, call: Invocation, pipelineId: string, expectedSha: string, pipelineRef: string) {
+    const opts = { guard: call.guard, signal: call.signal }
+    if (call.scope.route.kind === 'mr' && !call.grant.companion) {
+      const m = await gitlab.correlate(pipelineId, expectedSha, pipelineRef, opts)
+      ensure(m.iid === call.scope.route.threadId, 'CONFLICT')
+      return
+    }
+    if (!call.grant.companion && deps.mutations?.branch) {
+      const policy = structuredClone(bound(await deps.mutations.branch(call)))
+      ensure(pipelineRef === policy.name || pipelineRef === policy.target, 'CONFLICT')
+    }
+  }
   function register<T>(name: Action, description: string, input: z.ZodType<T>, output: z.ZodType,
     resource: (args:T) => string | undefined, run: (call: Invocation, args:T) => Promise<unknown>) {
     const parameters = z.toJSONSchema(input, {io:'input'})
@@ -137,12 +149,19 @@ export function registerTools(ctx: Context, deps: ToolDeps, isLive: (candidate: 
     ()=>undefined,async call=>client(call).thread(call))
   register('read_pipeline','Read status for one exact pipeline and commit.',pipelineInput.extend({companion}),
     z.strictObject({pipelineId:decimal,sha,status:label}),a=>a.sha,async (call,a)=>{
-      const p = await client(call).getPipeline(a.pipelineId,a.sha,{guard:call.guard,signal:call.signal})
+      const gitlab = client(call)
+      const p = await gitlab.getPipeline(a.pipelineId,a.sha,{guard:call.guard,signal:call.signal})
+      await verifyPipelineProvenance(gitlab,call,a.pipelineId,a.sha,p.ref)
       return {pipelineId:p.id,sha:p.sha,status:p.status}
     })
   register('read_trace','Read a redacted excerpt from a failed job at the specified commit.',
     pipelineInput.extend({jobId:decimal}),z.strictObject({jobId:decimal,sha,trace:z.string().max(8192)}),
-    a=>a.sha,async (call,a)=>client(call).trace(call,a.pipelineId,a.sha,a.jobId))
+    a=>a.sha,async (call,a)=>{
+      const gitlab = client(call)
+      const p = await gitlab.getPipeline(a.pipelineId,a.sha,{guard:call.guard,signal:call.signal})
+      await verifyPipelineProvenance(gitlab,call,a.pipelineId,a.sha,p.ref)
+      return gitlab.trace(call,a.pipelineId,a.sha,a.jobId)
+    })
   register('reply','Reply to the current thread. Omit text for approved restricted status reports.',
     replyInput,z.strictObject({noteId:decimal}),()=>undefined,async (call,a)=>{
       const writes = bound(deps.mutations)
@@ -159,8 +178,13 @@ export function registerTools(ctx: Context, deps: ToolDeps, isLive: (candidate: 
     a=>a.sha,async (call,a)=>{
       ensure(!call.grant.paths || a.patch.every(f=>call.grant.paths!.includes(f.path)))
       const writes = bound(deps.mutations)
+      const gitlab = client(call)
+      const publisher = writes.publisher?.(call.target)
+      ensure(publisher?.atomicExpectedHead === true, 'CAS_REQUIRED')
       const policy = await branch(call,a.sha)
-      return mutate(call,writes,reserve=>client(call).publish(call,policy,a.patch,reserve,writes.publisher?.(call.target)))
+      const provisioned = await gitlab.ensureWorkBranch(call,policy)
+      ensure(provisioned.name===policy.name&&provisioned.expected===a.sha,'CONFLICT')
+      return mutate(call,writes,reserve=>gitlab.publish(call,provisioned,a.patch,reserve,publisher))
     })
   register('upsert_mr','Create or update a bot merge request with pinned source and target.',
     mrInput,z.strictObject({iid:decimal,sha}),a=>a.sha,async (call,a)=>{
@@ -172,7 +196,7 @@ export function registerTools(ctx: Context, deps: ToolDeps, isLive: (candidate: 
       runChecks(call,a,bound(deps.runner?.(call.target)),()=>client(call).stage(call,a.sha)))
   register('settlement_audit','Compare single and multiple entry aggregate failures.',
     auditInput,auditResult,a=>a.incident,async (call,a)=>settlementAudit(call,bound(deps.audit?.(call.target)),a))
-  register('prometheus_probe','Measure an approved inventory target using a fixed query or synthetic probe.',
+  register('prometheus_probe','Measure an approved inventory target using an allowlisted query or synthetic probe.',
     probeInput,observation,a=>a.target,async (call,a)=>prometheusProbe(call,bound(deps.inventory?.(call.target)),a))
   register('run_recipe','Run a reviewed read-only recipe using approved references.',
     recipeInput,recipeOutput,a=>a.name,async (call,a)=>runRecipe(call,bound(deps.recipes),a))

@@ -2,5 +2,8 @@ version: v1.0.0
 image: ""
 digest: ""
 build: ""
+runtime_image: ""
+image_pull_secret: ""
+app_source: ""
 request_timeout_seconds: 10
 simulate_export_500: false

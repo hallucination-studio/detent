@@ -1,9 +1,21 @@
+{{- if .Values.app_source }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: order-api-app
+data:
+  app.py: |
+{{ .Values.app_source | indent 4 }}
+---
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: order-api
   annotations:
     detent/revision: {{ required "approved revision" .Values.revision | quote }}
+    detent/package: {{ .Values.image | quote }}
+    detent/digest: {{ .Values.digest | quote }}
 spec:
   replicas: 1
   selector:
@@ -13,22 +25,44 @@ spec:
       labels: {app: order-api}
     spec:
       automountServiceAccountToken: false
-      imagePullSecrets: [{name: order-package}]
+      {{- if .Values.image_pull_secret }}
+      imagePullSecrets: [{name: {{ .Values.image_pull_secret | quote }}}]
+      {{- end }}
       containers:
         - name: order-api
+          {{- if .Values.runtime_image }}
+          image: {{ .Values.runtime_image | quote }}
+          {{- else }}
           image: "{{ required "registry" .Values.image }}@{{ required "digest" .Values.digest }}"
+          {{- end }}
+          {{- if .Values.app_source }}
+          command: ["python3", "-B", "/app/app.py"]
+          volumeMounts:
+            - name: order-api-app
+              mountPath: /app/app.py
+              subPath: app.py
+              readOnly: true
+          {{- end }}
           readinessProbe:
             httpGet: {path: /healthz, port: 8081}
             periodSeconds: 2
           env:
             - name: VERSION
               value: {{ .Values.version | quote }}
+            - name: BUILD_SHA
+              value: {{ .Values.build | quote }}
             - name: IMAGE_DIGEST
               value: {{ .Values.digest | quote }}
             - name: REQUEST_TIMEOUT_SECONDS
               value: {{ .Values.request_timeout_seconds | quote }}
             - name: ORDER_SIMULATE_EXPORT_500
               value: {{ ternary "1" "0" .Values.simulate_export_500 | quote }}
+      {{- if .Values.app_source }}
+      volumes:
+        - name: order-api-app
+          configMap:
+            name: order-api-app
+      {{- end }}
 ---
 apiVersion: v1
 kind: Service

@@ -31,7 +31,6 @@ verify:
   rules:
     - if: '($CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "api") && $CI_COMMIT_BRANCH'
 release:
-  tags: [order-release]
   resource_group: order_prod
   environment: order_prod
   interruptible: false
@@ -54,35 +53,90 @@ release:
       authorize_apply() {
         test -z "${CI_DEPLOY_FREEZE:-}" || return 1
         head=$(read_api "$api/repository/branches/main") || return 1
-        echo "$head" | jq -e --arg sha "$CI_COMMIT_SHA" '.protected and .commit.id == $sha' >/dev/null || return 1
+        python3 -B - "$head" "$CI_COMMIT_SHA" <<'PY' || return 1
+      import json, sys
+      data = json.loads(sys.argv[1])
+      sha = sys.argv[2]
+      assert isinstance(data, dict) and data.get("protected") is True
+      commit = data.get("commit")
+      assert isinstance(commit, dict) and commit.get("id") == sha
+      PY
         gates=$(read_api "$api/pipelines?ref=main&sha=$CI_COMMIT_SHA&source=push&order_by=id&sort=desc") || return 1
-        echo "$gates" | jq -e --arg sha "$CI_COMMIT_SHA" '.[0] | .sha == $sha and .ref == "main" and .source == "push" and .status == "success"' >/dev/null || return 1
+        python3 -B - "$gates" "$CI_COMMIT_SHA" <<'PY' || return 1
+      import json, sys
+      data = json.loads(sys.argv[1])
+      sha = sys.argv[2]
+      assert isinstance(data, list) and len(data) > 0
+      head = data[0]
+      assert isinstance(head, dict)
+      assert head.get("sha") == sha and head.get("ref") == "main" and head.get("source") == "push" and head.get("status") == "success"
+      PY
         freezes=$(read_api "$api/freeze_periods") || return 1
-        echo "$freezes" | jq -e '. == []' >/dev/null || return 1
+        python3 -B - "$freezes" <<'PY' || return 1
+      import json, sys
+      data = json.loads(sys.argv[1])
+      assert data == []
+      PY
         flag=$(read_api "$api/variables/ORDER_FREEZE") || return 1
-        echo "$flag" | jq -e '.protected and .value == "off"' >/dev/null || return 1
+        python3 -B - "$flag" <<'PY' || return 1
+      import json, sys
+      data = json.loads(sys.argv[1])
+      assert isinstance(data, dict) and data.get("protected") is True and data.get("value") == "off"
+      PY
       }
       authorize_apply
       version=$(cat VERSION)
       case "$version" in v1.1.0|v1.1.1) ;; *) exit 1 ;; esac
       test "$(git rev-parse HEAD)" = "$CI_COMMIT_SHA"
-      echo "$ORDER_PYTHON_IMAGE" | grep -Eq '^[a-z0-9./:-]+@sha256:[0-9a-f]{64}$'
-      image="$CI_REGISTRY_IMAGE/order-api"
-      docker build --network=none -t "$image:$CI_COMMIT_SHA" -f - . <<EOF
-      FROM $ORDER_PYTHON_IMAGE
-      COPY src/app.py /app.py
-      ENV BUILD_SHA=$CI_COMMIT_SHA
-      USER 65534
-      CMD ["python3","-B","/app.py"]
-      EOF
-      authorize_apply
-      docker push "$image:$CI_COMMIT_SHA" >push.log
-      digest=$(awk '/digest: sha256:/ {print $3}' push.log)
+      tmp_dir=$(mktemp -d)
+      trap 'rm -rf "$tmp_dir"' EXIT
+      artifact="$tmp_dir/order-api-$version.tar.gz"
+      verified_artifact="$tmp_dir/verified.tar.gz"
+      digest=$(python3 -B - "$artifact" <<'PY'
+      import gzip, hashlib, io, sys, tarfile
+      out_path = sys.argv[1]
+      buf = io.BytesIO()
+      with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+          for name in ("src/app.py", "VERSION"):
+              with open(name, "rb") as fh:
+                  payload = fh.read()
+              info = tarfile.TarInfo(name=name)
+              info.size = len(payload)
+              info.mode = 0o644
+              info.uid = 0
+              info.gid = 0
+              info.uname = ""
+              info.gname = ""
+              info.mtime = 0
+              tf.addfile(info, io.BytesIO(payload))
+      compressed = gzip.compress(buf.getvalue(), mtime=0)
+      with open(out_path, "wb") as out:
+          out.write(compressed)
+      print("sha256:" + hashlib.sha256(compressed).hexdigest())
+      PY
+      )
       echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+      package_url="$api/packages/generic/order-api/$version/order-api-$version.tar.gz"
+      authorize_apply
+      curl -fsS --max-time 30 --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        --upload-file "$artifact" "$package_url" >/dev/null
+      curl -fsS --max-time 30 --header "JOB-TOKEN: $CI_JOB_TOKEN" \
+        -o "$verified_artifact" "$package_url"
+      python3 -B - "$verified_artifact" "$digest" <<'PY'
+      import hashlib, sys
+      path, expected = sys.argv[1], sys.argv[2]
+      with open(path, "rb") as fh:
+          actual = "sha256:" + hashlib.sha256(fh.read()).hexdigest()
+      assert actual == expected, f"package digest mismatch: {actual} != {expected}"
+      PY
       tags=$(read_api "$api/repository/tags?search=^$version$")
-      echo "$tags" | jq -e '. == []' >/dev/null
+      python3 -B - "$tags" <<'PY'
+      import json, sys
+      data = json.loads(sys.argv[1])
+      assert data == []
+      PY
       authorize_apply
       curl -fsS --max-time 30 --header "PRIVATE-TOKEN: $ORDER_RELEASE_API" \
         --data-urlencode "tag_name=$version" --data-urlencode "ref=$CI_COMMIT_SHA" \
-        --data-urlencode "name=$version" --data-urlencode "description=$image@$digest" \
+        --data-urlencode "name=$version" --data-urlencode "description=$package_url@$digest" \
         "$api/releases" >/dev/null

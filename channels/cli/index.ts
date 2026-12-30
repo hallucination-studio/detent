@@ -88,14 +88,11 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
     const decision = continuation ? undefined : parseApprovalReply(input);
     if (decision) {
       if (!gateway || !trusted || !engine) throw Error('UNVERIFIED');
-      const ids = await brain.pendingProposalIds(p);
-      if (!ids.length) throw Error('NO_DECISION');
       const replies: string[] = [];
-      for (const id of ids) {
-        const c = await gateway.proposal(id);
-        const thread = await gateway.thread(id);
-        if (!await verify() || c.id !== id || partition(p) !== partition(c.owner) || !visible(c.level, p.audience) ||
-            !thread || thread.id !== digest(p) || thread.root !== owner.uid) throw Error('UNVERIFIED');
+      for (const { proposal: c, thread } of await brain.pendingProposals(p)) {
+        const id = c.id;
+        if (!await verify() || partition(p) !== partition(c.owner) || !visible(c.level, p.audience) ||
+            thread.id !== digest(p) || thread.root !== owner.uid) throw Error('UNVERIFIED');
         if (decision.kind === 'reject') {
           if (!interactive || !process.stdin.isTTY || !process.stdout.isTTY || process.getuid?.() !== owner.uid)
             throw Error('UNVERIFIED');

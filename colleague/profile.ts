@@ -42,7 +42,7 @@ export function installProfile(home: string, plugins: string) {
   let patch = readFileSync(new URL('./cordis.patch.yml', import.meta.url), 'utf8');
   assertProfileExcludesForbiddenPlugins(patch);
   const extension = import.meta.url.endsWith('.ts') ? '.ts' : '.js';
-  for (const plugin of ['soul', 'engineering/context', 'engineering/gateway', 'engineering/completion']) {
+  for (const plugin of ['soul', 'engineering/context', 'engineering/gateway']) {
     const path = join(plugins, plugin + extension);
     copyFileSync(new URL(plugin + extension, import.meta.url), path);
     patch = patch.replace("'@" + plugin + "'", JSON.stringify(path));

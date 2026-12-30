@@ -416,7 +416,7 @@ export function webhook(options: Options) {
     const room = partition(audience);
     const decision = parseApprovalReply(original.body);
     if (decision && delivery) {
-      const selected = await delivery.selectProposals(await brain.pendingProposalIds(room), room, attrs.id, original);
+      const selected = await delivery.selectProposals(await brain.pendingProposals(room), room, attrs.id, original);
       const args = [decision.kind, room, attrs.id, check, decision.reason] as const;
       if (selected.length === 1) { await delivery.reply(selected[0], ...args); return; }
       if (selected.length > 1) return delivery.batchReply(selected, ...args);

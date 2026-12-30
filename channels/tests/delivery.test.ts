@@ -69,6 +69,22 @@ function setup() {
     bind, commit, authorizeVote, reconcile, settings, delivery, enqueueWakeup };
 }
 
+it('uses the pending snapshot only for selection and refuses a changed binding at vote time', async () => {
+  const f = setup();
+  await f.preview();
+  const n = f.note('同意');
+  const thread = (await f.gateway.thread(f.p.id))!;
+  const reads = [vi.spyOn(f.gateway, 'proposal'), vi.spyOn(f.gateway, 'receipt'), vi.spyOn(f.gateway, 'voted')];
+  const binding = vi.spyOn(f.gateway, 'thread');
+  const selected = await f.delivery.selectProposals([{ proposal: f.p, thread }], f.room, n.id, n);
+  expect(selected).toEqual([f.p.id]);
+  for (const read of [...reads, binding]) expect(read).not.toHaveBeenCalled();
+  binding.mockResolvedValue({ ...thread, id: 'another-discussion' });
+  await expect(f.delivery.reply(selected[0], 'approve', f.room, n.id, f.check)).rejects.toThrow('WRONG_THREAD');
+  expect(f.authorizeVote).not.toHaveBeenCalled();
+  expect(f.commit).not.toHaveBeenCalled();
+});
+
 it('publishes a signed preview, binds its real discussion and commits once before resuming', async () => {
   const f = setup();
   expect(await f.preview()).toBe('waiting_approval');
@@ -112,7 +128,7 @@ it.each(['STALE_PROTECTION_EPOCH', 'PROTECTION_HELD'])(
     const inbox = { claimNext: vi.fn().mockResolvedValueOnce({ eventKey: 'vote', payload: { kind: 'gitlab', event } }),
       markDone: vi.fn(), markFailed: vi.fn() };
     const brain = using(new Colleague({ apiKey: 'unused' }, f.gateway));
-    vi.spyOn(brain, 'pendingProposalIds').mockResolvedValue([f.p.id]);
+    vi.spyOn(brain, 'pendingProposals').mockResolvedValue([{ proposal: f.p, thread: (await f.gateway.thread(f.p.id))! }]);
     const handler = using(webhook({ ...f.settings, brain, secret: 'hook', inbox: inbox as unknown as MysqlWebhookInbox }));
     expect(await handler.drainInbox()).toBe(1);
     expect(inbox.markDone).toHaveBeenCalledExactlyOnceWith('vote', expect.any(String), true);

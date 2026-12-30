@@ -7,6 +7,7 @@ import { assemble, internalNote, NotSent, parseApprovalReply, signedReply, verif
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { PROPOSAL_ID_RE, visible, type ApprovalSourceVerifier, type ApprovalLocation, type Authority, type ActionProposal,
   type ExecutionReceipt, type GatewayService, type Partition, type ApprovalThread } from '../../executor/contracts.ts';
+import type { PendingProposal } from '../colleague.ts';
 import { commitOnce, type SettlementItem } from '../engine.ts';
 import { digest, Seals, type SealBackend, type SealLockLease } from '../../executor/seal.ts';
 import type { ArtifactStore } from '../../executor/artifact-store.ts';
@@ -386,20 +387,15 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
 
   const isRejected = (c: ActionProposal) => seals ? seals.hasAsync(c.id + '.rejected') : existsSync(pathFor(c) + '.rejected');
 
-  async function selectProposals(candidateIds: readonly string[], room: Partition, noteId: number, sourceNote?: Note) {
+  async function selectProposals(candidates: readonly PendingProposal[], room: Partition, noteId: number, sourceNote?: Note) {
     const selected: string[] = [];
     const speaker = Number(room.speakerId);
     if (room.channel !== 'gitlab' || speaker === s.botId) return selected;
     const timeline = room.threadScope === 'timeline';
     const discussions = new Map<string, Awaited<ReturnType<GitLabClient['getDiscussion']>>>();
-    for (const id of new Set(candidateIds)) {
-      let c: ActionProposal;
-      try { c = await gateway.proposal(id); } catch { continue; }
-      const thread = await gateway.thread(id);
-      if (!thread?.root || c.id !== id || noteId <= thread.root ||
-          !isEligibleApprover(c, 'gitlab:' + room.speakerId) || !(Date.parse(c.expiresAt) > Date.now())) continue;
-      const receipt = await gateway.receipt(id);
-      if (receipt && receipt.status !== 'waiting' || await gateway.voted(id) || await isRejected(c)) continue;
+    for (const { proposal: c, thread } of candidates) {
+      if (!thread.root || noteId <= thread.root || !isEligibleApprover(c, 'gitlab:' + room.speakerId) ||
+          !(Date.parse(c.expiresAt) > Date.now()) || await isRejected(c)) continue;
       let dest: Destination;
       try { dest = await checkLocation(c, s, thread.approvalLocation); } catch { continue; }
       if (!matchesRoom(c, thread, room, dest)) continue;
@@ -411,7 +407,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
         sourceNote ??= await client.getNote(projectId, topic, noteId).catch(() => undefined);
         if (!sourceNote?.type) note = sourceNote;
       }
-      if (readDecision(c, s, dest, thread, discussion, note, noteId, speaker)) selected.push(id);
+      if (readDecision(c, s, dest, thread, discussion, note, noteId, speaker)) selected.push(c.id);
     }
     return timeline && selected.length !== 1 ? [] : selected;
   }

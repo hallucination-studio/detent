@@ -34,7 +34,8 @@ it('settles simple CLI rejections without short codes only from a local terminal
   const gateway = { proposal: (id: string) => proposal({ id, owner, eligibleApprovers: ['uid:' + uid] }),
     thread: () => ({ id: digest(owner), root: uid }), rejectVote };
   const relay = { findCaseByIdentity, ensureCase: () => ({ caseId: 'case' }), enqueueWakeup } as unknown as RelayStore;
-  const run = using(cli({ gateway, ask, pendingProposalIds: async () => ['D-AB12CD34', 'D-11111111'] } as unknown as Colleague, { audience: owner.audience },
+  const run = using(cli({ gateway, ask, pendingProposals: async () =>
+    ['D-AB12CD34', 'D-11111111'].map(id => ({ proposal: gateway.proposal(id), thread: gateway.thread() })) } as unknown as Colleague, { audience: owner.audience },
     { relay, cardKey: crypto.randomUUID(), secrets: ['private-value'], reconcileQueue: {} as ReconcileQueue }));
   const reason = '需要回滚方案 private-value glpat-example';
   const reply = '拒绝：' + reason + '\n';

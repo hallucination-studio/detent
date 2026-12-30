@@ -15,7 +15,7 @@ import { isPlanCommand } from './events.ts';
 import { digest } from '../executor/seal.ts';
 import { gatewayActionRequestSchema, PROPOSAL_ID_RE, type WakeupPayload,
   visible, watchSpecSchema, type GatewayService, type HubSnapshot, type Partition,
-  type WatchSpec, type ActionProposal, type ExecutionReceipt, type GatewayDispatchResult } from '../executor/contracts.ts';
+  type WatchSpec, type ApprovalThread, type ActionProposal, type ExecutionReceipt, type GatewayDispatchResult } from '../executor/contracts.ts';
 import { computeSessionKey, computeThreadSessionKey, outcomeFromRunResult, RuntimeBridge, SessionStore,
   type ActiveSessionLease } from '../runtime/src/index.ts';
 export type { Partition } from '../executor/contracts.ts';
@@ -64,6 +64,11 @@ function settledProposals(payload: WakeupPayload) {
   return items.filter(item => validProposalId(item?.proposalId)) as Array<{
     proposalId: string; receipt?: ExecutionReceipt; rejection?: unknown;
   }>;
+}
+
+export interface PendingProposal {
+  proposal: ActionProposal;
+  thread: ApprovalThread;
 }
 
 export interface ColleagueRuntimeOptions {
@@ -203,7 +208,7 @@ export class Colleague {
     }
   }
 
-  async pendingProposalIds(room: Partition): Promise<string[]> {
+  async pendingProposals(room: Partition): Promise<PendingProposal[]> {
     const gateway = this.gateway;
     if (!gateway) return [];
     const targetRoom = computeThreadSessionKey({ ...room, threadScope: '' });
@@ -231,27 +236,19 @@ export class Colleague {
         if (validProposalId(planId)) candidates.add(planId);
       }
     }
-    const sameDiscussion: string[] = [];
-    const sameRoom: string[] = [];
+    // Reuse this snapshot for selection only. Each vote rechecks the live binding.
+    const sameDiscussion: PendingProposal[] = [], sameRoom: PendingProposal[] = [];
     for (const id of candidates) {
       if (!validProposalId(id)) continue;
       let proposal: ActionProposal;
       try { proposal = await gateway.proposal(id); } catch { continue; }
-      if (proposal.id !== id || !visible(proposal.level, room.audience)) continue;
-      if (computeThreadSessionKey({ ...proposal.owner, threadScope: '' }) !== targetRoom) continue;
-      const [isBound, receipt, isVoted] = await Promise.all([
-        Promise.resolve().then(() => gateway.bound(id)).catch(() => false),
-        Promise.resolve().then(() => gateway.receipt(id)).catch(() => undefined),
-        Promise.resolve().then(() => gateway.voted(id)).catch(() => true),
-      ]);
-      if (!isBound || isVoted || (receipt && receipt.status !== 'waiting')) continue;
-      const thread = await Promise.resolve().then(() => gateway.thread(id)).catch(() => undefined);
-      if (proposal.owner.threadScope === room.threadScope ||
-          thread && (thread.id === room.threadScope || thread.id === targetDiscussion)) {
-        sameDiscussion.push(id);
-      } else {
-        sameRoom.push(id);
-      }
+      if (proposal.id !== id || !visible(proposal.level, room.audience) ||
+          computeThreadSessionKey({ ...proposal.owner, threadScope: '' }) !== targetRoom) continue;
+      const [thread, receipt, voted] = await Promise.all([gateway.thread(id), gateway.receipt(id), gateway.voted(id)]);
+      if (!thread || voted || receipt && receipt.status !== 'waiting') continue;
+      const local = proposal.owner.threadScope === room.threadScope || thread.id === room.threadScope ||
+        thread.id === targetDiscussion;
+      (local ? sameDiscussion : sameRoom).push({ proposal, thread });
     }
     return [...sameDiscussion, ...sameRoom];
   }

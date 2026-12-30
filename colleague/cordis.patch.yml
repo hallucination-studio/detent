@@ -133,5 +133,3 @@
       name: '@engineering/context'
     - id: colleague-gateway
       name: '@engineering/gateway'
-    - id: colleague-completion
-      name: '@engineering/completion'

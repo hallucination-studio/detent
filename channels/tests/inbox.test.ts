@@ -141,7 +141,7 @@ it.each([false, true])('settles a held approval once and keeps the card pending 
   const authorizeVote = vi.fn().mockRejectedValue(Error('PROTECTION_HELD')), commit = vi.fn();
   const gateway = { proposal: () => p, bound: () => bound, bind: () => { bound = true; },
     thread: () => ({ id: thread.id, root: root.id, boundAt: 1 }), receipt: vi.fn(), voted: () => false, authorizeVote, commit };
-  const server = using(webhook({ ...settings, brain: { gateway, pendingProposalIds: async () => [p.id] } as unknown as Colleague, inbox, cardKey: crypto.randomUUID() }));
+  const server = using(webhook({ ...settings, brain: { gateway, pendingProposals: async () => [{ proposal: p, thread: gateway.thread() }] } as unknown as Colleague, inbox, cardKey: crypto.randomUUID() }));
   await server.previewProposal(p.id, p.owner, async () => true);
   const original = root.body;
   const time = new Date().toISOString();

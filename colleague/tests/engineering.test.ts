@@ -11,7 +11,6 @@ import { DeepSeekHarness } from '@deepseek-ai/dsh-sdk-client';
 import { assertSupportedJsonSchema, validateJsonSchemaValue, type ToolDefinition, type ToolRunContext } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi, type TestContext } from 'vitest';
 import { parseDocument } from 'yaml';
-import { apply as completion } from '../engineering/completion.ts';
 import { apply as gateway, COLLEAGUE_GATEWAY_TOOL_NAMES, DETENT_GATEWAY_TOOL_NAMES } from '../engineering/gateway.ts';
 import { gatewayActionRequestSchema, gatewayCallMetaSchema, watchSpecSchema } from '../../executor/contracts.ts';
 import { assertProfileExcludesForbiddenPlugins, installProfile } from '../profile.ts';
@@ -50,7 +49,7 @@ it('boots the installed profile in the stock SDK without credentials or network'
     expect(patch).not.toContain('DEEPSEEK_API_KEY');
     expect(patch).toMatch(/^- id: permission\n  disabled: true$/m);
     expect([...patch.matchAll(/- id: (colleague-[\w-]+)/g)].map(match => match[1])).toEqual([
-      'colleague-soul', 'colleague-context', 'colleague-gateway', 'colleague-completion',
+      'colleague-soul', 'colleague-context', 'colleague-gateway',
     ]);
     await harness.start();
   } finally { await harness.close(); rmSync(home, { recursive: true, force: true }); }
@@ -207,23 +206,6 @@ it.for([undefined, { options: { subagentDepth: 1 } }, { session: { header: { del
   expect(await call('enter_plan_mode', {})).toEqual({ status: 'denied', planMode: false });
   expect(planMode.set).not.toHaveBeenCalled();
   expect(calls).toEqual([]);
-});
-
-it('checks the gateway at each turn stop without messages, tool events or command text', async t => {
-  const { calls, reply } = await nativeGateway(t);
-  const on = vi.fn();
-  completion({ on } as unknown as Parameters<typeof completion>[0]);
-  expect(on).toHaveBeenCalledExactlyOnceWith('agent/turn-stopping', expect.any(Function));
-  const agent = { steer: vi.fn() };
-  const stop = (turn: number) => on.mock.calls[0][1]({ agent, turn, signal: new AbortController().signal });
-  reply.value = { lastConfirmedMutationAt: new Date().toISOString(), lastConfirmedProposalId: proposalId };
-  await stop(1);
-  await stop(1);
-  await stop(2);
-  expect(calls).toEqual(Array(3).fill({ route: 'GET /v1/read-mark', authorization: 'Bearer ' + sessionToken }));
-  expect(agent.steer).toHaveBeenCalledTimes(2);
-  expect(agent.steer.mock.calls[0][0]).toMatchObject({ source: { kind: 'colleague-check' },
-    content: [{ type: 'text', text: expect.stringContaining(proposalId) }] });
 });
 
 it('discovers session services and read marks and scrubs nested plain JSON, including special keys', async t => {

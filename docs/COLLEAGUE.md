@@ -32,11 +32,11 @@
 
 `/plan` 进入原版 DSH 规划态，`/plan 需求` 同时开始只读勘察，`/plan off` 退出。用户要求先看方案，或跨仓高风险需求有重大取舍时，主代理也可调用 `enter_plan_mode`。常规任务直接推进。
 
-用 `exit_plan_mode` 提交以一级标题开头的完整方案。通道把原生 `plan-review` 问题冻结为 `D-XXXXXXXX`，结束当前轮并保持只读。负责人在原串回复 `同意 D-XXXXXXXX` 或 `拒绝 D-XXXXXXXX：原因`。拒绝后修改方案再送审。批准结算后，原会话先执行 `/plan off`，再按方案推进。每项外部变更仍需网关独立核验。发言人和已批方案的审批人都不在目标提案的 `eligibleApprovers` 中时，跳过 JEV，本轮结束后发布人工审批卡。
+用 `exit_plan_mode` 提交以一级标题开头的完整方案。通道把原生 `plan-review` 问题冻结为 `D-XXXXXXXX`，结束当前轮并保持只读。负责人在审批串回复「同意」或「拒绝」，拒绝时可附原因。拒绝后修改方案再送审。批准结算后，原会话先执行 `/plan off`，再按方案推进。每项外部变更仍需网关独立核验。
 
-## completion · 最后一次变化之后看到了什么
+## 最后一次变化之后看到了什么
 
-`colleague/engineering/completion.ts` 只在主代理收尾时提醒核验。每次主代理触发 `agent/turn-stopping` 时，通过 `GET /v1/read-mark` 核对网关的 `SessionReadMark`。将 `lastReadAt` 与 `lastConfirmedMutationAt` 比较，区分已执行和待审批的提案。同一变更每轮只提醒一次，每轮最多两次。Shell 输出和唤醒文本不能证明执行或回读。多轮验证可用原生 `dsh-goal` 的 `create_goal` 跟进，修改后重跑失败样本与对照。仍需核实读取覆盖了本次目标。读到无关资源、时间过旧的监控或缓存结果，都不足以证明恢复。
+DSH 按任务回读实际目标，重跑失败样本与对照。需要核对会话记录时，用 `detent_services` 查看 `SessionReadMark` 和待审批编号。收尾时不再自动请求网关或追加模型轮次。最近读取时间无法证明读到的是本次目标，Shell 输出和唤醒文本也不足以证明执行成功。多轮验证可用原生 `dsh-goal` 的 `create_goal` 跟进，修改后重跑失败样本与对照。仍需核实读取覆盖了本次目标。读到无关资源、时间过旧的监控或缓存结果，都不足以证明恢复。
 
 | 结论 | 下载故障需要的证据 |
 | --- | --- |

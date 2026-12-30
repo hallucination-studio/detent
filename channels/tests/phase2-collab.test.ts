@@ -325,10 +325,9 @@ it('lists pending bound waiting unvoted proposals scoped by room not speaker wit
       if (!item) throw Error('NOT_FOUND');
       return item;
     },
-    bound: async (id: string) => id !== unbound.id,
     voted: async (id: string) => id === voted.id,
     receipt: async (id: string) => id === settled.id ? receipt(settled) : undefined,
-    thread: async (id: string) => id === sameDisc.id ? { id: 'd1', root: 1, boundAt: 1 }
+    thread: async (id: string) => id === unbound.id ? undefined : id === sameDisc.id ? { id: 'd1', root: 1, boundAt: 1 }
       : { id: 'other-disc', root: 1, boundAt: 1 },
   };
   const relay = {
@@ -346,6 +345,7 @@ it('lists pending bound waiting unvoted proposals scoped by room not speaker wit
   for (const p of [sameRoom, sameDisc, unbound, voted, settled, otherTopic, otherAudience, hidden]) {
     track(roomPartition(p.owner), p.id, p.owner);
   }
-  const result = await brain.pendingProposalIds({ ...bob, threadScope: 'discussion/d1' });
-  expect(result).toEqual([sameDisc.id, sameRoom.id, planFromRelay.id]);
+  const result = await brain.pendingProposals({ ...bob, threadScope: 'discussion/d1' });
+  expect(result.map(item => item.proposal.id)).toEqual([sameDisc.id, sameRoom.id, planFromRelay.id]);
+  expect(result[0].thread.id).toBe('d1');
 });

@@ -11,12 +11,14 @@ export interface ClaimedBatch extends WakeBatch {
   envelopes:Envelope[]
   classification:string
   replyBinding:SafeJSON
+  replayed?:boolean
+  activeRevision?:string|null
 }
 export async function fence(db:Sql,lease:Lease,batchId?:string) {
   const [row]=await db.rows(`SELECT *,BIN_TO_UUID(active_batch) AS batch FROM thread_route
     WHERE id=? AND session_id=UUID_TO_BIN(?) AND owner_boot_id=? AND epoch=? FOR UPDATE`,
     [lease.routeId,lease.sessionId,lease.bootId,lease.epoch])
-  check(row && (!batchId || row.batch===batchId),'ownership_lost')
+  check(row && (batchId===undefined || row.batch===batchId),'ownership_lost')
   // A statement timestamp taken before waiting on a lock may be stale.
   const [live]=await db.rows('SELECT id FROM thread_route WHERE id=? AND lease_until>UTC_TIMESTAMP(6)',[lease.routeId])
   check(live,'ownership_lost')
@@ -47,6 +49,7 @@ export function prefix(rows:Row[]) {
 export function routes(tx:Transaction,hubFor:(project:string)=>string,leaseSeconds:number) {
   check(Number.isSafeInteger(leaseSeconds)&&leaseSeconds>=1&&leaseSeconds<=300)
   return {
+    leaseSeconds,
     claim(bootId:string):Promise<ClaimedBatch|null> {
       bounded(bootId)
       return tx(async db=>{
@@ -56,7 +59,7 @@ export function routes(tx:Transaction,hubFor:(project:string)=>string,leaseSecon
           ORDER BY ready_at,id LIMIT 1 FOR UPDATE SKIP LOCKED`)
         if(!route) return null
         const id=BigInt(route.id)
-        const rows=await db.rows(`SELECT d.*,BIN_TO_UUID(d.batch_id) AS batch,e.payload,e.origin,e.policy_sha,
+        const rows=await db.rows(`SELECT d.*,BIN_TO_UUID(d.batch_id) AS batch,e.payload,e.origin,e.policy_sha,e.reason,
           d.available_at<=UTC_TIMESTAMP(6) AS due FROM wake_delivery d JOIN ingress_event e ON e.id=d.event_id
           WHERE route_id=? AND d.state IN ('queued','claimed','delivered') ORDER BY event_id LIMIT 8 FOR UPDATE`,[id])
         const first=rows[0]
@@ -85,6 +88,7 @@ export function routes(tx:Transaction,hubFor:(project:string)=>string,leaseSecon
           id:batch,lease:{bootId,routeId:id,sessionId:route.sid,epoch:BigInt(route.epoch)+1n},
           route:{instance:route.instance_id,projectId:route.project_id,kind:route.route_kind,threadId:route.thread_key.toString()},
           project,revision,policyRevision:first.policy_sha,origin:first.origin,eventIds,
+          activeRevision:active.revision,replayed:first.reason==='operator_replay',
           attempts:Number(first.attempts)+1,delivered:first.state==='delivered',
           ...(first.serialized_message?{message:decode(first.serialized_message)}:{}),
           envelopes:group.map(r=>decode(r.payload) as unknown as Envelope),
@@ -93,14 +97,14 @@ export function routes(tx:Transaction,hubFor:(project:string)=>string,leaseSecon
         }
       })
     },
-    assertLease:(lease:Lease)=>tx(async db=>{ await fence(db,lease) }),
-    renew:(lease:Lease)=>tx(async db=>{
-      await fence(db,lease)
+    assertLease:(lease:Lease,batchId?:string)=>tx(async db=>{ await fence(db,lease,batchId) }),
+    renew:(lease:Lease,batchId?:string)=>tx(async db=>{
+      await fence(db,lease,batchId)
       check(await db.run(`UPDATE thread_route SET lease_until=TIMESTAMPADD(SECOND,?,UTC_TIMESTAMP(6)),ready_at=lease_until
         WHERE id=? AND lease_until>UTC_TIMESTAMP(6)`,[leaseSeconds,lease.routeId]),'ownership_lost')
     }),
-    release:(lease:Lease)=>tx(async db=>{
-      await fence(db,lease)
+    release:(lease:Lease,batchId?:string)=>tx(async db=>{
+      await fence(db,lease,batchId)
       await releaseLocked(db,lease.routeId)
     })
   }

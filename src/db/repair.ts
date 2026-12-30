@@ -4,6 +4,7 @@ import { fence } from './routes.js'
 
 export interface Repair {
   lease:Lease
+  batchId?:string
   mrIid:string
   incident:string
   startingSha:string
@@ -16,7 +17,7 @@ export function repairRepository(tx:Transaction) {
   return {
     reserve:(input:Repair)=>tx(async db=>{
       const {lease,mrIid,incident,startingSha}=input
-      const route=await fence(db,lease)
+      const route=await fence(db,lease,input.batchId)
       check(route.route_kind==='mr' && route.thread_key.toString()===decimal(mrIid),'scope_mismatch')
       const key=[route.instance_id,route.project_id,mrIid,bounded(incident)]
       const rows=await db.rows(`SELECT * FROM repair_attempt WHERE instance_id=? AND project_id=? AND mr_iid=?
@@ -32,7 +33,9 @@ export function repairRepository(tx:Transaction) {
     }),
     complete:(input:Repair,slot:number,resultingSha:string|null)=>tx(async db=>{
       const {lease,mrIid,incident,startingSha}=input
-      const route=await fence(db,lease)
+      const route=await fence(db,lease,input.batchId)
+      check(route.route_kind==='mr' && route.thread_key.toString()===decimal(mrIid),'scope_mismatch')
+      check(Number.isInteger(slot) && slot>=1 && slot<=3,'repair_limit')
       check(await db.run(`UPDATE repair_attempt SET state=?,resulting_sha=? WHERE instance_id=? AND project_id=? AND mr_iid=?
         AND incident_generation=? AND slot=? AND route_id=? AND epoch=? AND starting_sha=? AND state='in_flight'`,
         [resultingSha?'confirmed':'needs_review',resultingSha===null?null:sha(resultingSha),route.instance_id,route.project_id,

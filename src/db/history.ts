@@ -52,7 +52,7 @@ export interface HistoryHandle {
 export function historyRepository(tx:Transaction) {
   const service=randomUUID()
   const handles=new Set<HistoryHandle>()
-  function scoped(ownership:Lease,project:string) {
+  function scoped(ownership:Lease,project:string,batchId?:string) {
     const lease={...ownership}
     const scope=[lease.routeId,project]
     async function session(db:Sql,id:string,lock=false) {
@@ -65,14 +65,11 @@ export function historyRepository(tx:Transaction) {
       const token=randomUUID()
       const initial=await tx(async db=>{
         if(write) {
-          const route=await fence(db,lease)
+          const route=await fence(db,lease,batchId)
           check(route.project_key===project,'scope_mismatch')
           if(create) {
-            if(create.parent!==null) {
-              check(create.parent===lease.sessionId && id!==lease.sessionId,'scope_mismatch')
-              const parent=await session(db,create.parent,true)
-              check(parent.writer && BigInt(parent.writer_epoch)===lease.epoch,'ownership_lost')
-            } else check(id===lease.sessionId,'scope_mismatch')
+            if(create.parent!==null) check(create.parent===lease.sessionId && id!==lease.sessionId,'scope_mismatch')
+            else check(id===lease.sessionId,'scope_mismatch')
             check(await db.run(`INSERT INTO dsh_session(session_id,route_id,project_id,project_key,parent_id,header)
               VALUES(UUID_TO_BIN(?),?,?,?,UUID_TO_BIN(?),?) ON DUPLICATE KEY UPDATE session_id=session_id`,
               [id,lease.routeId,route.project_id,project,create.parent,create.body]),'already_exists')
@@ -80,6 +77,11 @@ export function historyRepository(tx:Transaction) {
         }
         const row=await session(db,id,write)
         if(write) {
+          if(id!==lease.sessionId) {
+            check(row.parent===lease.sessionId,'scope_mismatch')
+            const parent=await session(db,lease.sessionId,true)
+            check(parent.writer && BigInt(parent.writer_epoch)===lease.epoch,'ownership_lost')
+          }
           check(!row.writer || BigInt(row.writer_epoch)<lease.epoch,'already_owned')
           await db.run('UPDATE dsh_session SET writer_id=UUID_TO_BIN(?),writer_epoch=? WHERE session_id=UUID_TO_BIN(?)',[token,lease.epoch,id])
         }
@@ -90,7 +92,7 @@ export function historyRepository(tx:Transaction) {
       let failed:unknown
       let closing:Promise<void>|undefined
       async function locked(db:Sql) {
-        await fence(db,lease)
+        await fence(db,lease,batchId)
         const row=await session(db,id,true)
         check(row.writer===token && BigInt(row.writer_epoch)===lease.epoch,'ownership_lost')
         return Number(row.next_seq)
@@ -99,7 +101,10 @@ export function historyRepository(tx:Transaction) {
         if(failed) throw failed
         const start=next,end=start+batch.length
         batch.forEach((body,i)=>validateEvent(decode(body),start+i))
-        if(!batch.length) return
+        if(!batch.length) {
+          await tx(async db=>check(await locked(db)===start,'invalid_sequence'))
+          return
+        }
         try {
           await tx(async db=>{
             check(await locked(db)===start,'invalid_sequence')
@@ -144,14 +149,18 @@ export function historyRepository(tx:Transaction) {
           tail=result.catch(err=>{failed=err})
           return result
         },
-        async flush(){ await tail; if(failed) throw failed },
+        async flush(){
+          if(write && !closing) return handle.append([])
+          await tail
+          if(failed) throw failed
+        },
         close(){
           return closing??=(async()=>{
-            try { await handle.flush() }
+            try { await tail; if(failed) throw failed }
             finally {
               handles.delete(handle)
               if(write) await tx(async db=>{
-                try { await fence(db,lease) }
+                try { await fence(db,lease,batchId) }
                 catch(e) { if(e instanceof StoreError && e.code==='ownership_lost') return; throw e }
                 await db.run(`UPDATE dsh_session SET writer_id=NULL,writer_epoch=NULL
                   WHERE session_id=UUID_TO_BIN(?) AND writer_id=UUID_TO_BIN(?) AND writer_epoch=?`,[id,token,lease.epoch])

@@ -5,11 +5,15 @@ import { fence, finish, releaseLocked } from './routes.js'
 
 async function journal(db:Sql,b:WakeBatch) {
   const route=await fence(db,b.lease,b.id)
-  check(b.id && route.project_key===b.project,'scope_mismatch')
-  const [row]=await db.rows(`SELECT * FROM wake_delivery WHERE route_id=? AND batch_id=UUID_TO_BIN(?)
-    ORDER BY event_id LIMIT 1 FOR UPDATE`,[b.lease.routeId,b.id])
-  check(row && row.admission_sha===b.revision,'invalid_batch')
-  return row
+  check(b.id && route.project_key===b.project && route.instance_id===b.route.instance &&
+    route.project_id===b.route.projectId && route.route_kind===b.route.kind &&
+    route.thread_key.toString()===b.route.threadId,'scope_mismatch')
+  const rows=await db.rows(`SELECT * FROM wake_delivery WHERE route_id=? AND batch_id=UUID_TO_BIN(?)
+    ORDER BY event_id LIMIT 9 FOR UPDATE`,[b.lease.routeId,b.id])
+  check(rows.length>0 && rows.length<=8 && rows.length===b.eventIds.length &&
+    rows.every((row,i)=>BigInt(row.event_id)===b.eventIds[i] && row.admission_sha===b.revision &&
+    (row.state==='claimed'||row.state==='delivered')),'invalid_batch')
+  return rows[0]!
 }
 function messageId(message:SafeJSON) {
   const m=object(message)
@@ -24,7 +28,8 @@ export function inboxProjection(id:string) {
       const e=object(event)
       if(e.type!=='agent/inbox/spliced') return
       const d=object(e.data)
-      check(typeof d.target==='string' && Array.isArray(d.inserted),'invalid_splice')
+      check((d.target==='next-turn'||d.target==='next-step') && Array.isArray(d.inserted) &&
+        (d.outcome===undefined || d.outcome==='canceled'),'invalid_splice')
       const queue=queues.get(d.target)??[]
       const start=d.start, count=d.removedCount??0
       check(typeof start==='number' && Number.isInteger(start) && start>=0 && start<=queue.length &&
@@ -34,15 +39,19 @@ export function inboxProjection(id:string) {
       if(removed.includes(id)) state=d.outcome==='canceled'?'canceled':'consumed'
       if(inserted.includes(id)) state='pending'
       queues.set(d.target,queue)
+      const pending=[...queues.values()].flat()
+      check(new Set(pending).size===pending.length,'invalid_splice')
     },
-    state:()=>state
+    state:()=>state,
+    pending:()=>[...queues.values()].flat()
   }
 }
 export function delivery(tx:Transaction) {
   async function lookupWake(b:WakeBatch,id?:string) {
     const {messageId,until}=await tx(async db=>{
       const row=await journal(db,b)
-      const [session]=await db.rows('SELECT next_seq FROM dsh_session WHERE session_id=UUID_TO_BIN(?)',[b.lease.sessionId])
+      const [session]=await db.rows('SELECT next_seq FROM dsh_session WHERE session_id=UUID_TO_BIN(?) AND route_id=? AND project_key=?',
+        [b.lease.sessionId,b.lease.routeId,b.project])
       return {messageId:id??row.message_id,until:Number(session?.next_seq??0)}
     })
     if(!messageId) return 'missing' as const
@@ -72,7 +81,7 @@ export function delivery(tx:Transaction) {
     },
     async saveRecovery(b:WakeBatch,message:SafeJSON) {
       const body=encode(message,65536),id=messageId(message)
-      check(await lookupWake(b)!=='missing','missing_splice')
+      check(['pending','consumed'].includes(await lookupWake(b)),'missing_splice')
       return tx(async db=>{
         const row=await journal(db,b)
         check(!row.mutation_key && row.message_id!==id,'review_required')
@@ -86,11 +95,11 @@ export function delivery(tx:Transaction) {
       })
     },
     async markDelivered(b:WakeBatch) {
-      check(await lookupWake(b)!=='missing','missing_splice')
+      check(['pending','consumed'].includes(await lookupWake(b)),'missing_splice')
       await tx(async db=>{
         const row=await journal(db,b)
         check(row.message_id,'missing_message')
-        await db.run("UPDATE wake_delivery SET state='delivered' WHERE batch_id=UUID_TO_BIN(?)",[b.id])
+        await db.run("UPDATE wake_delivery SET state='delivered' WHERE route_id=? AND batch_id=UUID_TO_BIN(?)",[b.lease.routeId,b.id])
       })
     },
     beginMutation:(b:WakeBatch,key:string)=>tx(async db=>{
@@ -116,7 +125,7 @@ export function delivery(tx:Transaction) {
         if(outcome==='retryable' && row.attempts<5) {
           await db.run(`UPDATE wake_delivery SET outcome='retryable',
             available_at=TIMESTAMPADD(SECOND,POW(2,attempts)+FLOOR(RAND()*3),UTC_TIMESTAMP(6))
-            WHERE batch_id=UUID_TO_BIN(?)`,[b.id])
+            WHERE route_id=? AND batch_id=UUID_TO_BIN(?)`,[id,b.id])
           await releaseLocked(db,id)
           return 'retryable'
         }
@@ -132,7 +141,7 @@ export function delivery(tx:Transaction) {
       const [route]=await db.rows('SELECT id FROM thread_route WHERE id=? AND active_batch IS NULL AND owner_boot_id IS NULL FOR UPDATE',[routeId])
       check(route,'route_busy')
       check(await db.run(`UPDATE wake_delivery d JOIN ingress_event e ON e.id=d.event_id SET d.state='claimed',
-        d.attempts=0,d.available_at=UTC_TIMESTAMP(6),e.origin='recovery',e.state='queued',e.reason=NULL
+        d.attempts=0,d.available_at=UTC_TIMESTAMP(6),e.state='queued',e.reason='operator_replay'
         WHERE d.route_id=? AND d.batch_id=UUID_TO_BIN(?) AND d.state='dead' AND d.mutation_key IS NULL`,[routeId,batchId]),'not_replayable')
       await db.run('UPDATE thread_route SET active_batch=UUID_TO_BIN(?),ready_at=UTC_TIMESTAMP(6) WHERE id=?',[batchId,routeId])
     })

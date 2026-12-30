@@ -234,24 +234,39 @@ it('wires deferred ensureWorkBranch/atomicPublisher, omits unconfigured grants, 
       return Response.json(url.pathname.includes('/branches/')?{protected:true,commit:{id:sha}}:[])
     }
 
+    const proto=GitLabClient.prototype as unknown as {
+      ensureWorkBranch?:(call:unknown,policy:WorkBranch)=>Promise<WorkBranch>
+      atomicPublisher?:()=>AtomicPublisher
+    }
+    const origEnsureWorkBranch=proto.ensureWorkBranch
+    const origAtomicPublisher=proto.atomicPublisher
+    const restoreProto=()=>{
+      if (origEnsureWorkBranch) proto.ensureWorkBranch=origEnsureWorkBranch
+      else delete proto.ensureWorkBranch
+      if (origAtomicPublisher) proto.atomicPublisher=origAtomicPublisher
+      else delete proto.atomicPublisher
+    }
+
     // 1. Without ensureWorkBranch / atomicPublisher / audit / inventory / recipes, those grants are omitted.
-    const ordinary=makeStore('private',sha)
     let captured: Parameters<NonNullable<Parameters<typeof startService>[2]>['openHost'] & ((...args:any[])=>any)>[1] | undefined
-    await startService(cfg,ordinary.stop.signal,{connect:async()=>ordinary.store,fetch:fetcher,openHost:async(_b,h)=>{
-      captured=h
-      return {admit(){},followup(){},flush:async()=>{},idle:async()=>{},log:async()=>[],close:async()=>{}}
-    }})
-    expect(captured?.allow).toEqual(['read_repo','reply'])
-    expect(await captured?.tools?.mutations?.approvedStatus?.({} as never)).toBe('unknown')
+    delete proto.ensureWorkBranch
+    delete proto.atomicPublisher
+    try {
+      const ordinary=makeStore('private',sha)
+      await startService(cfg,ordinary.stop.signal,{connect:async()=>ordinary.store,fetch:fetcher,openHost:async(_b,h)=>{
+        captured=h
+        return {admit(){},followup(){},flush:async()=>{},idle:async()=>{},log:async()=>[],close:async()=>{}}
+      }})
+      expect(captured?.allow).toEqual(['read_repo','reply'])
+      expect(await captured?.tools?.mutations?.approvedStatus?.({} as never)).toBe('unknown')
+    } finally {
+      restoreProto()
+    }
 
     // 2. With ensureWorkBranch / atomicPublisher on GitLabClient prototype, branch/publisher are deferred and wired.
     const ensureWorkBranch=vi.fn(async(_call:unknown,policy:WorkBranch)=>({...policy,expected:sha}))
     const fakePublisher:AtomicPublisher={atomicExpectedHead:true,commit:vi.fn()}
     const atomicPublisher=vi.fn(()=>fakePublisher)
-    const proto=GitLabClient.prototype as unknown as {
-      ensureWorkBranch?:typeof ensureWorkBranch
-      atomicPublisher?:typeof atomicPublisher
-    }
     proto.ensureWorkBranch=ensureWorkBranch
     proto.atomicPublisher=atomicPublisher
     try {
@@ -277,8 +292,7 @@ it('wires deferred ensureWorkBranch/atomicPublisher, omits unconfigured grants, 
       expect(captured?.tools?.mutations?.publisher?.({instance:binding.instance,project:'demo',projectId:'17'})).toBe(fakePublisher)
       expect(atomicPublisher).toHaveBeenCalledTimes(1)
     } finally {
-      delete proto.ensureWorkBranch
-      delete proto.atomicPublisher
+      restoreProto()
     }
 
     // 3. Restricted classification grants settlement_audit ONLY when audit source has incidents, with concrete incident resources.

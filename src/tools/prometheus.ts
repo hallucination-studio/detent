@@ -1,0 +1,71 @@
+import {z} from 'zod'
+import {boundedBody,httpsOrigin} from './gitlab.js'
+import {ensure,label,parse,same,type Binding,type Invocation} from './scope.js'
+
+export const probeInput=z.strictObject({target:label,query:z.enum(['up','replicas','version','export'])})
+export const observation=z.strictObject({...probeInput.shape,status:z.enum(['pass','fail','unknown']),observedAt:z.iso.datetime(),sampleAt:z.iso.datetime().optional(),revision:label.optional(),maxAgeSeconds:z.int().positive(),provenance:z.enum(['prometheus','https'])})
+export interface Inventory {
+ binding:Binding
+ origin:string
+ targets:ReadonlyMap<string,{instance:string;job:string;revision:string;minReplicas:number;maxAgeSeconds:number;afterMs:number;probeOrigin?:string}>
+ transport?:typeof fetch
+}
+const vector=z.object({status:z.literal('success'),data:z.object({resultType:z.literal('vector'),result:z.array(z.object({metric:z.record(z.string(),z.string()),value:z.tuple([z.number(),z.string().regex(/^\d+(?:\.\d+)?$/)])})).length(1)})})
+const metrics={up:'up',replicas:'detent_ready_replicas',version:'detent_build_info'}
+export async function prometheusProbe(call:Invocation,source:Inventory,args:z.infer<typeof probeInput>,now=Date.now){
+ const {target,query}=parse(probeInput,args)
+ ensure(same(source.binding,call.target))
+ const item=source.targets.get(target)
+ ensure(item&&/^[\w.:-]{1,180}$/.test(item.instance)&&label.safeParse(item.job).success)
+ const maxAgeSeconds=parse(z.int().min(1).max(300),item.maxAgeSeconds)
+ const revision=parse(label,item.revision)
+ const after=parse(z.int().nonnegative(),item.afterMs)
+ const min=parse(z.int().positive(),item.minReplicas)
+ const signal=AbortSignal.any([call.signal,AbortSignal.timeout(5000)])
+ const base={target,query,maxAgeSeconds,provenance:query==='export'?'https':'prometheus'}
+ const finish=(status:'unknown'|'fail'|'pass',sample?:number,actual?:string)=>parse(observation,{...base,status,observedAt:new Date(now()).toISOString(),...(sample===undefined?{}:{sampleAt:new Date(sample).toISOString()}),...(actual?{revision:actual}:{})})
+ async function get(url:URL){
+ await call.guard()
+ const response=await (source.transport??fetch)(url,{redirect:'error',credentials:'omit',signal})
+ return JSON.parse(await boundedBody(response,32768)) as unknown
+ }
+ try{
+ if(query==='export'){
+ ensure(item.probeOrigin)
+ for(const size of [3,137]){
+ const url=new URL('/probes/export',httpsOrigin(item.probeOrigin))
+ url.searchParams.set('fixture',String(size))
+ const data=parse(z.strictObject({revision:label,rows:z.array(z.int()).max(137)}),await get(url))
+ if(data.revision!==revision||data.rows.length!==size||data.rows.some((v,i)=>v!==i+1))return finish('fail')
+ }
+ ensure(now()>=after)
+ return finish('pass',now(),revision)
+ }
+ const selector='{job="'+item.job+'",instance="'+item.instance+'"}'
+ const evaluation=now()/1000
+ async function read(expression:string){
+ const url=new URL('/api/v1/query',httpsOrigin(source.origin))
+ url.searchParams.set('query',expression);url.searchParams.set('time',String(evaluation))
+ const result=parse(vector,await get(url)).data.result[0]!
+ ensure(result.metric.instance===item!.instance&&result.metric.job===item!.job)
+ const value=Number(result.value[1])
+ ensure(Number.isFinite(value))
+ return {value,version:result.metric.version}
+ }
+ let oldest=Infinity,actual:string|undefined,ok=true
+ for(const key of new Set(['up',query] as const)){
+ const expr=metrics[key]+selector
+ const sample=await read(expr)
+ // The vector pair's first field is evaluation time. Only timestamp(metric)'s
+ // VALUE identifies the underlying scrape.
+ const stamp=await read('timestamp('+expr+')')
+ ensure(sample.version===stamp.version)
+ oldest=Math.min(oldest,stamp.value*1000)
+ ensure(stamp.value*1000<=now())
+ if(key==='version'){actual=parse(label,sample.version);ok&&=actual===revision}
+ ok&&=key==='replicas'?Number.isSafeInteger(sample.value)&&sample.value>=min:sample.value===1
+ }
+ if(oldest<after||now()-oldest>maxAgeSeconds*1000)return finish('unknown',oldest)
+ return finish(ok?'pass':'fail',oldest,actual)
+ }catch{return finish('unknown')}
+}

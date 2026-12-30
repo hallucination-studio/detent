@@ -1,19 +1,15 @@
 import { allowsPath, isValidRepoPath, sanitizeMrText } from '../connectors/git.ts';
 import { checkedPath } from '../connectors/http.ts';
-import { queryString, redactSecretsOnly, responseBytes } from '../connectors/types.ts';
+import { queryString } from '../connectors/types.ts';
 import { EMPTY_REPO_REVISION, type GatewayActionRequest, type HubAutoApproveRule } from '../contracts.ts';
-import { errorResponse, guardHeaders, scrubBytes, send, type ExchangeResult, type WriteGuards } from '../exchange/http.ts';
+import { guardHeaders, readResponse, send, type ExchangeResult, type WriteGuards } from '../exchange/http.ts';
 import type { Service } from '../keyring/index.ts';
-import { parseSafeJson } from '../seal.ts';
 import { isHubRepo, matchesRepoIdentity, type HubRepoIds, type RepoAliases } from './classifier.ts';
 
 type GitRequest = Extract<GatewayActionRequest, { carrier: 'git' }>;
 type Merge = Extract<GitRequest, { action: 'merge_mr' }>;
 type Rule = Extract<HubAutoApproveRule, { kind: 'gitlab_mr_merge' }>;
-type GitOptions = WriteGuards & {
-  binarySecrets?: () => readonly string[]; fetch?: typeof fetch; timeoutMs?: number; hubRepoIds?: HubRepoIds;
-  repoAliases?: RepoAliases;
-};
+type GitOptions = WriteGuards & { binarySecrets?: () => readonly string[] };
 type Fields = Record<string, unknown>;
 const record = (value: unknown): Fields => value && typeof value === 'object' && !Array.isArray(value) ? value as Fields : {};
 const enc = (value: string | number) => encodeURIComponent(String(value));
@@ -22,7 +18,7 @@ const project = (repo: string | number) => '/projects/' + enc(repo);
 async function api(s: Service<'git'>, path: string, opts: GitOptions, method = 'GET',
   body?: Fields, query?: Record<string, string>,
   mode?: Extract<GitRequest, { action: 'api_get' }>['responseMode']): Promise<ExchangeResult> {
-  const read = method === 'GET' || method === 'HEAD';
+  const read = method === 'GET';
   const token = read ? s.readToken : s.writeToken;
   if (!read && !token) throw Error('MISSING_WRITE_IDENTITY');
   checkedPath(path);
@@ -38,37 +34,12 @@ async function api(s: Service<'git'>, path: string, opts: GitOptions, method = '
     guardHeaders(headers, opts);
     await opts.beforeSend?.();
   }
-  const response = await send(opts.fetch ? { ...s, fetch: opts.fetch } : s, url, method, headers, payload,
-    AbortSignal.timeout(opts.timeoutMs ?? 30000), { ca: s.ca }).catch(error => {
-    const cause = error?.cause ?? error;
-    if (['connect', 'getaddrinfo'].includes(cause?.syscall) &&
-        ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(cause.code))
-      throw Error('CONNECT_FAILED');
-    throw error;
-  });
-  const result = { status: response.status, headers: response.headers };
-  if (method === 'HEAD' || response.status < 200 || [204, 205, 304].includes(response.status)) {
-    await response.body?.cancel();
-    return { ...result, data: null };
-  }
-  if (!response.ok) return errorResponse(response, 262144, false, undefined, s.allSecrets);
-  const bytes = await responseBytes(response, mode === 'base64' ? 64 << 20 : 8 << 20);
-  if (mode === 'base64') {
-    const secrets = [...s.allSecrets, ...(opts.binarySecrets?.() ?? [])];
-    return { ...result, data: scrubBytes(bytes, secrets).toString('base64') };
-  }
-  const raw = bytes.toString('utf8');
-  if (mode === 'text') return { ...result, data: redactSecretsOnly(raw, s.allSecrets) };
-  let data: unknown = raw || null;
-  if (raw || mode === 'json') {
-    try { data = parseSafeJson(raw); }
-    catch (err) { if (mode === 'json' || !(err instanceof SyntaxError)) throw Error('INVALID_RESPONSE'); }
-  }
-  return { ...result, data };
+  const response = await send(s, url, method, headers, payload, AbortSignal.timeout(30000), { ca: s.ca });
+  return readResponse(response, method, mode, s, opts.binarySecrets);
 }
 
-async function readObject(s: Service<'git'>, path: string, options: GitOptions) {
-  const result = await api(s, path, options);
+async function readObject(s: Service<'git'>, path: string) {
+  const result = await api(s, path, {});
   if (result.status !== 200 || !Object.keys(record(result.data)).length) throw Error('GIT_READ_FAILED');
   return record(result.data);
 }
@@ -86,15 +57,15 @@ async function readPages(s: Service<'git'>, path: string) {
   return rows;
 }
 
-async function mergeBaseline(s: Service<'git'>, req: Merge, options: GitOptions) {
+async function mergeBaseline(s: Service<'git'>, req: Merge) {
   const root = project(req.repo);
-  const mr = await readObject(s, root + '/merge_requests/' + req.mrIid, options);
+  const mr = await readObject(s, root + '/merge_requests/' + req.mrIid);
   if (mr.state !== 'opened' || mr.sha !== req.expectedSourceSha || mr.has_conflicts === true ||
       mr.draft === true || mr.work_in_progress === true || mr.merge_status === 'cannot_be_merged')
     throw Error('STALE');
   if (req.expectedTargetSha) {
     if (typeof mr.target_branch !== 'string') throw Error('STALE');
-    const target = await readObject(s, root + '/repository/branches/' + enc(mr.target_branch), options);
+    const target = await readObject(s, root + '/repository/branches/' + enc(mr.target_branch));
     if (record(target.commit).id !== req.expectedTargetSha) throw Error('STALE');
   }
   return mr;
@@ -105,7 +76,7 @@ export async function verifyMergeRule(s: Service<'git'>, req: Merge, rule: Rule,
   if (!s.readToken || s.provider !== 'gitlab' || !matchesRepoIdentity(req.repo, rule.repo, repoAliases) ||
       isHubRepo(hubRepoIds, req.repo, repoAliases)) return false;
   const root = project(req.repo);
-  const mr = await mergeBaseline(s, req, { hubRepoIds, repoAliases });
+  const mr = await mergeBaseline(s, req);
   if (mr.source_branch !== rule.sourceBranch || mr.target_branch !== rule.targetBranch ||
       mr.source_project_id !== mr.target_project_id ||
       isHubRepo(hubRepoIds, String(mr.target_project_id ?? mr.project_id), repoAliases)) return false;
@@ -113,7 +84,7 @@ export async function verifyMergeRule(s: Service<'git'>, req: Merge, rule: Rule,
     const head = record(mr.head_pipeline ?? mr.pipeline);
     if (!Number.isSafeInteger(head.id) || Number(head.id) <= 0) return false;
     const path = root + '/pipelines/' + head.id;
-    const pipeline = await readObject(s, path, {});
+    const pipeline = await readObject(s, path);
     if (pipeline.status !== 'success' || pipeline.sha !== req.expectedSourceSha ||
         pipeline.id !== undefined && pipeline.id !== head.id) return false;
     if (rule.requiredJobs?.length) {
@@ -136,18 +107,15 @@ function pushBody(req: Extract<GitRequest, { action: 'push_files' }>, opts: GitO
   for (const c of req.changes) {
     if (c.content !== null && c.encoding === 'base64' && Buffer.from(c.content, 'base64').toString('base64') !== c.content)
       throw Error('INVALID_CONTENT');
-    actions.push({
-      file_path: c.path,
-      action: c.content === null ? 'delete' : 'create',
-      ...(c.content !== null && { content: c.content, encoding: c.encoding === 'base64' ? 'base64' : 'text' }),
-    });
-    if (c.mode && c.content !== null) actions.push({ action: 'chmod', file_path: c.path, execute_filemode: c.mode === '100755' });
+    const file_path = c.path;
+    if (c.content === null) actions.push({ action: 'delete', file_path });
+    else {
+      actions.push({ action: 'create', file_path, content: c.content, encoding: c.encoding === 'base64' ? 'base64' : 'text' });
+      if (c.mode) actions.push({ action: 'chmod', file_path, execute_filemode: c.mode === '100755' });
+    }
   }
-  return {
-    branch: req.branch,
-    actions,
-    force: req.force,
-    ...(req.baseSha !== EMPTY_REPO_REVISION && { start_sha: req.baseSha }),
+  return { branch: req.branch, actions, force: req.force,
+    start_sha: req.baseSha === EMPTY_REPO_REVISION ? undefined : req.baseSha,
     commit_message: req.commitMessage + (opts.effectId ? '\n\nDetent-Effect: ' + opts.effectId : ''),
   };
 }
@@ -174,7 +142,7 @@ export async function executeGitAction(s: Service<'git'>, r: GitRequest, options
     case 'update_mr': return write('/merge_requests/' + r.mrIid, { title: r.title && sanitizeMrText(r.title),
       description: r.description && sanitizeMrText(r.description, true), state_event: r.stateEvent }, 'PUT');
     case 'merge_mr':
-      await mergeBaseline(s, r, options);
+      await mergeBaseline(s, r);
       return write('/merge_requests/' + r.mrIid + '/merge', { sha: r.expectedSourceSha, squash: r.squash,
         should_remove_source_branch: r.removeSourceBranch }, 'PUT');
     case 'create_tag': return write('/repository/tags', { tag_name: r.tagName, ref: r.ref, message: r.message });
@@ -184,7 +152,7 @@ export async function executeGitAction(s: Service<'git'>, r: GitRequest, options
       variables: Object.entries(r.variables ?? {}).map(([key, value]) => ({ key, value })) });
     case 'retry_pipeline': {
       const path = '/pipelines/' + r.pipelineId;
-      const pipeline = await readObject(s, root + path, options);
+      const pipeline = await readObject(s, root + path);
       if (pipeline.ref !== r.ref || pipeline.tag === true) throw Error('STALE');
       return write(path + '/retry');
     }
@@ -199,11 +167,11 @@ export async function executeGitAction(s: Service<'git'>, r: GitRequest, options
 
 export async function gitEvidence(s: Service<'git'>, r: GitRequest, effectId: string) {
   if (r.action === 'merge_mr') {
-    const mr = await readObject(s, project(r.repo) + '/merge_requests/' + r.mrIid, {});
+    const mr = await readObject(s, project(r.repo) + '/merge_requests/' + r.mrIid);
     if (mr.state === 'merged' && mr.sha === r.expectedSourceSha) return mr;
   }
   if (r.action === 'push_files') {
-    const commit = await readObject(s, project(r.repo) + '/repository/commits/' + enc(r.branch), {});
+    const commit = await readObject(s, project(r.repo) + '/repository/commits/' + enc(r.branch));
     if (typeof commit.message === 'string' && commit.message.trimEnd().endsWith('\nDetent-Effect: ' + effectId) &&
         Array.isArray(commit.parent_ids) && (commit.parent_ids[0] ?? EMPTY_REPO_REVISION) === r.baseSha) return commit;
   }

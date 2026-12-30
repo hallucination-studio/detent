@@ -26,7 +26,6 @@
     "colleague": "node --env-file-if-exists=.env --import tsx channels/cli/main.ts",
     "start:executor": "node --env-file-if-exists=.env --import tsx executor/main.ts",
     "start:gitlab": "node --env-file-if-exists=.env --import tsx channels/gitlab/main.ts",
-    "start:im": "node --env-file-if-exists=.env --import tsx channels/im/main.ts",
     "start:runtime": "node --env-file-if-exists=.env --import tsx runtime/src/runtime/main.ts"
   },
   "dependencies": {

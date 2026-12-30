@@ -4,7 +4,7 @@ import {
   ancestorScopes, gatewayActionRequestSchema, gatewayCallMetaSchema, gatewayIssues, maxClassification, partitionSchema, visible,
   type ActionProposal, type ApprovalLocation, type ApprovalThread, type ApprovalVote, type Authority,
   type Classification, type ExecutionReceipt, type GatewayActionRequest, type GatewayCallMeta, type GatewayDispatchResult,
-  type GatewayIssue, type GatewayService, type HubSnapshot, type Partition, type PrecheckSpec, type ReconcileSpec,
+  type GatewayIssue, type GatewayService, type HubSnapshot, type Partition,
   type SessionReadMark, type VoteOutcome,
 } from '../contracts.ts';
 import { redactSecretsOnly } from '../connectors/types.ts';
@@ -15,7 +15,7 @@ import { executeSqlRead } from '../exchange/sql.ts';
 import { executeSsh } from '../exchange/ssh.ts';
 import { listServiceSummaries, mintEphemeralSshCredential, type CarrierHooks, type KeyringRegistry,
   type ResolvedService } from '../keyring/index.ts';
-import { assertSafeJsonValue, canonical, code, digest, getJsonPointer, type Seals } from '../seal.ts';
+import { assertSafeJsonValue, canonical, code, digest, type Seals } from '../seal.ts';
 import { grantFor, targetDigest } from './authority.ts';
 import { classifyRequest, isHubRepo, type ClassificationResult, type HubRepoIds } from './classifier.ts';
 import { executeGitAction, gitEvidence, verifyMergeRule } from './git.ts';
@@ -42,35 +42,12 @@ export interface GatewayOptions extends CarrierHooks {
 
 const denied = (reason: string, ...issues: GatewayIssue[]): GatewayDispatchResult =>
   ({ tier: 'DENY', outcome: 'denied', reason, ...(issues.length && { issues }) });
-const wrongCarrier = (path: string, expectedCarrier: ResolvedService['kind'], providedCarrier: GatewayActionRequest['carrier']) =>
-  denied('WRONG_SERVICE', { path, code: 'WRONG_SERVICE', expectedCarrier, providedCarrier });
-
 const success = (status: number) => status >= 200 && status < 300;
 const definiteApplied = (result: ExchangeResult) => result.exitCode === undefined
   ? [200, 201, 204].includes(result.status) : result.exitCode === 0;
-const definiteNoEffect = (result: ExchangeResult) => result.exitCode === undefined &&
-  [400, 401, 403, 404, 405, 410, 412, 413, 415, 422].includes(result.status);
+const definiteNoEffect = (result: ExchangeResult) => [400, 401, 403, 404, 405, 410, 412, 413, 415, 422].includes(result.status);
 const expired = (p: Pick<ActionProposal, 'expiresAt'>) => !(Date.parse(p.expiresAt) > Date.now());
-const equalValue = (a: unknown, b: unknown) => a !== undefined && b !== undefined && canonical(a) === canonical(b);
-
-const SAFE_AUTOMATIC_DENY_REASONS = new Set([
-  'SCHEMA_DENIED', 'MULTIPLE_STATEMENTS', 'SQL_READ_ONLY', 'INVALID_SQL', 'INVALID_SQL_PARAMS',
-  'SQL_TLS_ERROR', 'SQL_AUTH_FAILED', 'SQL_CONNECT_FAILED', 'SQL_TIMEOUT', 'SQL_QUERY_ERROR', 'SQL_READ_FAILED',
-  'INVALID_MINT_PARAMETER', 'MINT_FAILED', 'MISSING_CREDENTIAL',
-  'REDIRECT_DENIED', 'PROTECTION_HELD', 'HOST_DENIED', 'STALE',
-]);
-const KNOWN_INTERNAL_ERROR_CODES = new Set([
-  ...SAFE_AUTOMATIC_DENY_REASONS,
-  'CONNECT_FAILED', 'LEDGER_UNAVAILABLE', 'INVALID_IDENTITY',
-  'HOST_KEY_REQUIRED', 'INVALID_COMMAND', 'INVALID_ISSUER', 'MISSING_IDENTITY',
-  'INVALID_RESPONSE', 'WRONG_SERVICE',
-]);
-const KNOWN_DRIVER_ERROR_CODES = new Set([
-  'ECONNREFUSED', 'ETIMEDOUT', 'ENOTFOUND', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNRESET', 'EPIPE', 'EACCES',
-  'EPERM', 'ABORT_ERR', 'UPSTREAM_TIMEOUT', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'UND_ERR_SOCKET',
-  'ERR_TLS_CERT_ALTNAME_INVALID', 'DEPTH_ZERO_SELF_SIGNED_CERT', 'SELF_SIGNED_CERT_IN_CHAIN',
-  'UNABLE_TO_VERIFY_LEAF_SIGNATURE', 'CERT_HAS_EXPIRED',
-]);
+const safeCode = (value: unknown): value is string => typeof value === 'string' && /^[A-Z0-9_]{2,48}$/.test(value);
 const SAFE_RESPONSE_HEADERS = [
   'etag', 'last-modified', 'content-type', 'retry-after',
   'x-total', 'x-total-pages', 'x-next-page', 'x-page', 'x-per-page', 'link',
@@ -83,11 +60,6 @@ function safeResponseHeaders(headers: Headers, secrets: readonly string[]): Reco
     if (value !== null) out[name] = redactSecretsOnly(value, secrets);
   }
   return Object.keys(out).length ? out : undefined;
-}
-
-function readbackRequest({ carrier, serviceId, path, query }: PrecheckSpec | ReconcileSpec): GatewayActionRequest {
-  return carrier === 'git' ? { carrier, serviceId, action: 'api_get', path, query, responseMode: 'auto' }
-    : { carrier, serviceId, method: 'GET', path, query, responseMode: 'auto' };
 }
 
 function actionName(r: GatewayActionRequest) {
@@ -180,10 +152,6 @@ export class RatchetGateway implements GatewayService {
     return state.maxTaintLevel;
   }
 
-  private planService(owner: Partition): ResolvedService {
-    return { kind: 'plan', id: 'plan', level: owner.audience, allSecrets: [], canWrite: true };
-  }
-
   private service(id: string, owner: Partition): ResolvedService {
     const s = this.options.keyring.get(id);
     if (!s || !visible(s.level, owner.audience)) throw Error('AUDIENCE_DENIED');
@@ -207,7 +175,7 @@ export class RatchetGateway implements GatewayService {
     const s = this.service(r.serviceId, owner);
     if (s.kind === 'http' && r.carrier === 'http') return executeHttpExchange(s, r, guards, () => this.secretValues());
     if (s.kind === 'git' && r.carrier === 'git') return executeGitAction(s, r, {
-      ...guards, hubRepoIds: this.options.hubRepoIds, binarySecrets: () => this.secretValues(),
+      ...guards, binarySecrets: () => this.secretValues(),
     });
     if (s.kind === 'sql' && r.carrier === 'sql') {
       const result = await executeSqlRead(s, r);
@@ -220,14 +188,8 @@ export class RatchetGateway implements GatewayService {
           ...(r.account && { account: r.account }), targetHost: s.host }, this.secrets, 15000,
         ephemeralSecrets) : undefined;
       const result = await executeSsh(s, r, this.secrets, handle, guards.beforeSend);
-      const output = ephemeralSecrets.length
-        ? scrub(result.output, [...ephemeralSecrets].sort((a, b) => b.length - a.length))
-        : result.output;
-      return {
-        status: result.exitCode === 0 ? 200 : 422,
-        exitCode: result.exitCode,
-        data: { exitCode: result.exitCode, output, ...(result.timedOut !== undefined && { timedOut: result.timedOut }) },
-      };
+      const data = scrub(result, ephemeralSecrets.sort((a, b) => b.length - a.length));
+      return { status: result.exitCode === 0 ? 200 : 422, exitCode: result.exitCode, data };
     }
     if (s.kind === 'cli' && r.carrier === 'cli') {
       const result = await executeCli(s, r, guards.beforeSend, { readOnlyFs: guards.readOnlyFs });
@@ -246,14 +208,9 @@ export class RatchetGateway implements GatewayService {
     return await this.options.killSwitch.assertNotHeld(resourceScope);
   }
 
-  private policyDigest(hub: HubSnapshot | undefined, owner: Partition, ids: string[]) {
-    const services = ids.filter(id => id && id !== 'plan').map(id => {
-      const s = this.options.keyring.get(id);
-      if (!s || !visible(s.level, owner.audience)) return undefined;
-      const { allSecrets, fetch, sshRunner, cliRunner, sqlRunner, ...config } = s;
-      return config;
-    }).filter(Boolean);
-    return this.seals.sign(canonical({ revision: hub?.revision, services }));
+  private policyDigest(hub: HubSnapshot | undefined, service: ResolvedService) {
+    const { allSecrets, fetch, sshRunner, cliRunner, sqlRunner, ...config } = service;
+    return this.seals.sign(canonical({ revision: hub?.revision, services: service.kind === 'plan' ? [] : [config] }));
   }
 
   // Fallback: project/env owners -> defaultRootOwners -> [] (channel-verified human members, never anonymous).
@@ -297,12 +254,15 @@ export class RatchetGateway implements GatewayService {
       meta = structuredClone(options.data);
     } catch { return denied('INVALID_REQUEST'); }
 
-    const service = request.carrier === 'plan' ? this.planService(owner) : this.options.keyring.get(request.serviceId);
+    const service = request.carrier === 'plan' ? {
+      kind: 'plan' as const, id: 'plan' as const, level: owner.audience, allSecrets: [], canWrite: true,
+    } : this.options.keyring.get(request.serviceId);
     if (!service) return denied('UNKNOWN_SERVICE', { path: 'request.serviceId', code: 'UNKNOWN_SERVICE' });
     const hub = await this.options.currentHub();
     const c = classifyRequest({ service, request, meta, owner, hub, hubRepoIds: this.options.hubRepoIds });
     if (c.tier === 'DENY') {
-      if (c.reason === 'WRONG_SERVICE') return wrongCarrier('request.carrier', service.kind, request.carrier);
+      if (c.reason === 'WRONG_SERVICE') return denied(c.reason, { path: 'request.carrier',
+        code: c.reason, expectedCarrier: service.kind, providedCarrier: request.carrier });
       if (c.reason === 'AUDIENCE_DENIED') return denied(c.reason, { path: 'request.serviceId', code: c.reason });
       return denied(c.reason);
     }
@@ -311,12 +271,10 @@ export class RatchetGateway implements GatewayService {
       if (!issuer || !visible(issuer.level, owner.audience)) return denied('AUDIENCE_DENIED');
     }
     if (!c.read && !service.canWrite) return denied('MISSING_WRITE_IDENTITY');
-    if (c.tier === 'AUTO') return this.automatic(owner, sessionId, request, service, c);
-
-    let protectionEpoch: number;
-    try { protectionEpoch = await this.protection({ ...c, serviceId: service.id }); }
+    let protectionEpoch = 0;
+    try { if (!c.read) protectionEpoch = await this.protection({ ...c, serviceId: service.id }); }
     catch { return denied('PROTECTION_HELD'); }
-    const { minApprovers, eligibleApprovers } = this.approvers(hub, request, c);
+    if (c.tier === 'AUTO') return this.automatic(owner, sessionId, request, service, c);
     const eligible = await this.ruleAllows(hub, request, owner, c.autoApproveRuleId);
     const now = Date.now();
     const requestDigest = digest(request);
@@ -326,12 +284,11 @@ export class RatchetGateway implements GatewayService {
     const proposal: ActionProposal = {
       id, owner, sessionId, project: c.project, environment: c.environment, resourceScope: c.resourceScope,
       effectId, requestDigest,
-      policyDigest: this.policyDigest(hub, owner, request.carrier === 'plan' ? [] : [service.id]),
+      policyDigest: this.policyDigest(hub, service),
       protectionEpoch, carrier: request.carrier, serviceId: service.id, frozenRequest: request,
       summary: clean(meta.summary ?? actionName(request)), rollbackHint: meta.rollbackHint && clean(meta.rollbackHint),
-      precheck: meta.precheck, reconcile: meta.reconcile,
       unknowns: request.carrier === 'plan' ? '方案仅锁定实施范围与步骤，后续具体变更仍按网关边界逐项核验。' : '执行后仍需核实实际影响。',
-      minApprovers, eligibleApprovers, autoApproveEligible: eligible, autoApproveRuleId: c.autoApproveRuleId,
+      ...this.approvers(hub, request, c), autoApproveEligible: eligible, autoApproveRuleId: c.autoApproveRuleId,
       level: service.level,
       createdAt: new Date(now).toISOString(),
       expiresAt: new Date(now + (this.options.proposalTtlSeconds ?? 900) * 1000).toISOString(),
@@ -354,15 +311,10 @@ export class RatchetGateway implements GatewayService {
   private async automatic(owner: Partition, sessionId: string, r: GatewayActionRequest, s: ResolvedService,
     c: ClassificationResult): Promise<GatewayDispatchResult> {
     const { read } = c;
-    if (!read) {
-      try { await this.protection({ ...c, serviceId: s.id }); }
-      catch { return denied('PROTECTION_HELD'); }
-    }
     try {
-      const guards: WriteGuards & { readOnlyFs?: boolean } = read ? { readOnlyFs: true } : {
+      const result = await this.execute(owner, r, read ? { readOnlyFs: true } : {
         beforeSend: async () => { await this.protection({ ...c, serviceId: s.id }); },
-      };
-      const result = await this.execute(owner, r, guards);
+      });
       const hasData = result.data !== null && result.data !== undefined;
       const taintLevel = read && (success(result.status) || hasData) ? await this.mark(sessionId, s.level) : s.level;
       const secrets = this.secretValues();
@@ -373,17 +325,10 @@ export class RatchetGateway implements GatewayService {
         ...(headers && { headers }), data: scrub(result.data, secrets),
         truncated: result.truncated, observedAt, taintLevel };
     } catch (error) {
-      const msgCode = error instanceof Error && KNOWN_INTERNAL_ERROR_CODES.has(error.message) ? error.message : undefined;
-      const errName = (error as { name?: unknown })?.name ?? (error as { cause?: { name?: unknown } })?.cause?.name;
-      const rawDriverCode = (error as { code?: unknown })?.code ?? (error as { cause?: { code?: unknown } })?.cause?.code;
-      const normalizedDriverCode = errName === 'TimeoutError' || rawDriverCode === 'UND_ERR_HEADERS_TIMEOUT' || rawDriverCode === 'UND_ERR_BODY_TIMEOUT'
-        ? 'UPSTREAM_TIMEOUT'
-        : typeof rawDriverCode === 'string' && KNOWN_DRIVER_ERROR_CODES.has(rawDriverCode) ? rawDriverCode : undefined;
-      const errCode = msgCode ?? normalizedDriverCode ?? 'UNKNOWN';
-      let reason = 'EXCHANGE_FAILED';
-      if (read && (msgCode === 'CONNECT_FAILED' || msgCode === 'INVALID_RESPONSE')) reason = msgCode;
-      else if (msgCode && SAFE_AUTOMATIC_DENY_REASONS.has(msgCode)) reason = msgCode;
-      console.warn('GATEWAY_EXCHANGE_FAILED', JSON.stringify({ serviceId: s.id, carrier: r.carrier, read, reason, code: errCode }));
+      const err = error as { code?: unknown; cause?: { code?: unknown } };
+      const candidate = [error instanceof Error && error.message, err?.code, err?.cause?.code].find(safeCode);
+      const reason = candidate && redactSecretsOnly(candidate, this.secretValues()) === candidate ? candidate : 'EXCHANGE_FAILED';
+      console.warn('GATEWAY_EXCHANGE_FAILED', JSON.stringify({ serviceId: s.id, carrier: r.carrier, read, reason }));
       return denied(reason);
     }
   }
@@ -397,7 +342,7 @@ export class RatchetGateway implements GatewayService {
 
   async bind(id: string, owner: Partition, threadId: string, root: number, approvalLocation?: ApprovalLocation) {
     const p = await this.proposal(id);
-    if (!threadId.trim() || !Number.isSafeInteger(root) || root < 0 || !equalValue(p.owner, owner)) throw Error('INVALID_BINDING');
+    if (!threadId.trim() || !Number.isSafeInteger(root) || root < 0 || canonical(p.owner) !== canonical(owner)) throw Error('INVALID_BINDING');
     await this.seals.putAsync(id + '.thread', { id: threadId, root, boundAt: Date.now(), approvalLocation });
   }
 
@@ -479,7 +424,9 @@ export class RatchetGateway implements GatewayService {
       const vote = { approver, source, authorizedAt: Date.now(), approvalNoteRef };
       lease?.assertHeld();
       await this.seals.putAsync(approvalNoteRef + '.vote', { id, approver });
-      const votes = await this.seals.appendVoteAsync(id, vote, lease);
+      const votes = [...prior, vote];
+      lease?.assertHeld();
+      await this.seals.putReplaceAsync(id + '.votes', votes);
       const progress = { approvedCount: votes.length, requiredCount: p.minApprovers };
       if (votes.length < p.minApprovers) return { ...progress, ready: false };
       lease?.assertHeld();
@@ -492,8 +439,7 @@ export class RatchetGateway implements GatewayService {
     return this.seals.voting(id, async lease => {
       const p = await this.proposal(id);
       if (await this.rejected(id)) throw Error('ALREADY_REJECTED');
-      if (!ruleId || !p.autoApproveEligible || p.autoApproveRuleId !== ruleId || await this.voted(id) ||
-          (await this.votes(id)).length) throw Error('POLICY_NOT_DELEGATED');
+      if (!ruleId || await this.voted(id) || (await this.votes(id)).length) throw Error('POLICY_NOT_DELEGATED');
       await this.checkLive(p, ruleId);
       if (this.options.onAutoApproveBudget && !await this.options.onAutoApproveBudget(p)) throw Error('BUDGET_EXCEEDED');
       lease?.assertHeld();
@@ -514,7 +460,7 @@ export class RatchetGateway implements GatewayService {
       ...(output !== undefined && { output, outputDigest: digest(output) }), ...(fact && { ledgerSeq: fact.seq }),
     };
     const signature = createHmac('sha256', this.options.signingKey).update(canonical(data)).digest('hex');
-    const prior = await this.receipt(p.id);
+    const prior = await this.optional<ExecutionReceipt>(p.id + '.receipt');
     if (prior && (prior.status !== 'unknown' || status === 'unknown')) return this.trackReceipt(p, prior);
     const receipt = { ...data, signature };
     if (prior) await this.seals.putReplaceAsync(p.id + '.receipt', receipt);
@@ -562,6 +508,12 @@ export class RatchetGateway implements GatewayService {
     return this.record(p, 'unknown', '发送结果还未核实，只能按原编号查证。', result);
   }
 
+  private async authorization(p: ActionProposal) {
+    const vote = await this.seals.getAsync<ApprovalVote>(p.id + '.vote');
+    const thread = await this.seals.getAsync<ApprovalThread>(p.id + '.thread');
+    return { vote, grant: grantFor(p, thread, vote) };
+  }
+
   private async verifyGrant(grant: ReturnType<typeof grantFor>) {
     const active = await this.ledger.getGrant(grant.grantId);
     if (Object.entries(grant).some(([key, v]) => v !== active[key as keyof typeof grant])) throw Error('INVALID_GRANT');
@@ -570,11 +522,9 @@ export class RatchetGateway implements GatewayService {
   async commit(id: string, grantId: string): Promise<ExecutionReceipt> {
     return this.seals.voting(id, async lease => {
       const p = await this.proposal(id);
-      const vote = await this.seals.getAsync<ApprovalVote>(id + '.vote');
-      const thread = await this.seals.getAsync<ApprovalThread>(id + '.thread');
-      const grant = grantFor(p, thread, vote);
+      const { vote, grant } = await this.authorization(p);
       if (grantId !== grant.grantId) throw Error('INVALID_GRANT');
-      const existing = await this.receipt(id);
+      const existing = await this.optional<ExecutionReceipt>(id + '.receipt');
       if (existing) return this.trackReceipt(p, existing);
       this.ledger.assertAvailable();
       const attempt = await this.ledger.getAttempt(id);
@@ -585,7 +535,6 @@ export class RatchetGateway implements GatewayService {
         if (attempt.state === 'PREPARED') await this.ledger.markAborted(id, 'INTERRUPTED');
         return this.record(p, 'stale', '先前准备已中断，未发送请求。');
       }
-      if (expired(p)) return this.record(p, 'stale', '批准已过期，未发送请求。');
       await this.verifyGrant(grant);
       try { await this.checkLive(p); }
       catch { return this.record(p, 'stale', '授权或保护状态已变化，未发送请求。'); }
@@ -605,7 +554,7 @@ export class RatchetGateway implements GatewayService {
           this.ledger.assertAvailable();
         };
         result = await this.execute(p.owner, p.frozenRequest, { effectId: p.effectId, fencingEpoch: epoch,
-          etag: p.precheck?.serviceId === p.serviceId ? p.baselineVersion : undefined, beforeSend });
+          beforeSend });
         if (!marking) throw Error('MISSING_SEND_MARK');
       } catch (error) {
         if (marking) {
@@ -616,9 +565,8 @@ export class RatchetGateway implements GatewayService {
         const failed = error instanceof Error && ['UNSUPPORTED_GIT_ACTION', 'INVALID_CONTENT', 'INVALID_WEBHOOK'].includes(error.message);
         return this.record(p, failed ? 'failed' : 'stale', '发送前核对未通过，未发送请求。');
       }
-      if (result.exitCode !== undefined) return this.settle(p, result, result.exitCode === 0);
       const applied = definiteApplied(result);
-      if (!applied && !definiteNoEffect(result)) return this.unknown(p, result);
+      if (!applied && result.exitCode === undefined && !definiteNoEffect(result)) return this.unknown(p, result);
       return this.settle(p, result, applied);
     });
   }
@@ -630,44 +578,24 @@ export class RatchetGateway implements GatewayService {
     return this.seals.voting(id, async () => {
       const p = await this.proposal(id);
       if (p.effectId !== effectId || targetDigest(p) !== attempt.targetDigest) throw Error('BINDING_MISMATCH');
-      const prior = await this.receipt(id);
+      const prior = await this.optional<ExecutionReceipt>(id + '.receipt');
       if (prior && prior.status !== 'unknown') return this.trackReceipt(p, prior);
       const fact = await this.ledger.latestReceipt(id);
       if (fact) return this.fromFact(p, fact);
       if (attempt.state !== 'MAY_HAVE_APPLIED') throw Error('NOT_DISPATCHED');
-      let result: ExchangeResult | undefined;
-      let applied: boolean | undefined;
+      let data: unknown;
       try {
-        const spec = p.reconcile;
-        if (spec) {
-          result = await this.execute(p.owner, readbackRequest(spec), { rejectRedirects: true });
-          if (spec.matchPointer && !equalValue(getJsonPointer(result.data, spec.matchPointer), spec.matchValue))
-            return this.unknown(p);
-          const status = spec.statusPointer ? getJsonPointer(result.data, spec.statusPointer) : result.data;
-          const positive = spec.successValues?.some(v => equalValue(v, status)) ??
-            (!!spec.matchPointer && !spec.statusPointer && !spec.failureValues);
-          const negative = spec.failureValues?.some(v => equalValue(v, status)) ?? false;
-          if (positive !== negative) applied = positive;
-        } else if (p.carrier === 'plan') {
-          if (!await this.seals.hasAsync(id + '.vote') || !await this.seals.hasAsync(id + '.thread'))
-            return this.unknown(p);
-          const vote = await this.seals.getAsync<ApprovalVote>(id + '.vote');
-          const thread = await this.seals.getAsync<ApprovalThread>(id + '.thread');
-          const grant = grantFor(p, thread, vote);
+        if (p.carrier === 'plan') {
+          const { vote, grant } = await this.authorization(p);
           if (vote.policyRef || attempt.grantId !== grant.grantId) return this.unknown(p);
           await this.verifyGrant(grant);
-          result = { status: 200, data: { approved: true } };
-          applied = true;
-        } else {
+          data = { approved: true };
+        } else if (p.frozenRequest.carrier === 'git') {
           const service = this.service(p.serviceId, p.owner);
-          if (service.kind === 'git' && p.frozenRequest.carrier === 'git') {
-            const data = await gitEvidence(service, p.frozenRequest, effectId);
-            if (data) { result = { status: 200, data }; applied = true; }
-          }
+          if (service.kind === 'git') data = await gitEvidence(service, p.frozenRequest, effectId);
         }
       } catch { return this.unknown(p); }
-      if (!result || applied === undefined) return this.unknown(p);
-      return this.settle(p, result, applied, true);
+      return data ? this.settle(p, { status: 200, data }, true, true) : prior ?? this.unknown(p);
     });
   }
 }

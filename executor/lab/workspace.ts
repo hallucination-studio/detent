@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,26 +9,10 @@ import { DeepSeekHarness, type DeepSeekHarnessOptions, type RunResult } from '@d
 import { publicServiceSummary } from '../../colleague/engineering/context.ts';
 import { installProfile } from '../../colleague/profile.ts';
 import {
-  RuntimeBridge,
-  SessionStore,
-  assertAllowedLabImage,
-  assertProtectedPath,
-  assertSupportedDriver,
-  buildZone2RuntimeEnv,
-  computeSessionKey,
-  computeThreadSessionKey,
-  createSafeApprovalRequestHandler,
-  isDshSessionNotFoundError,
-  normalizeDshTurnError,
-  resolveSafeLabsBase,
-  scrubLabProcessEnv,
-  selectIsolationDriver,
-  workspaceWritePatch,
-  type ActiveSessionLease,
-  type IsolationDriver,
-  type IsolationLaunch,
-  type SessionPartitionKey,
-  type SessionWriterLeaseBackend,
+  RuntimeBridge, SessionStore, assertAllowedLabImage, assertProtectedPath, buildZone2RuntimeEnv,
+  computeSessionKey, computeThreadSessionKey, createSafeApprovalRequestHandler, isDshSessionNotFoundError,
+  normalizeDshTurnError, resolveSafeLabsBase, scrubLabProcessEnv, selectIsolationDriver, workspaceWritePatch,
+  type ActiveSessionLease, type IsolationDriver, type IsolationLaunch, type SessionPartitionKey, type SessionWriterLeaseBackend,
 } from '../../runtime/src/index.ts';
 import { EMPTY_REPO_REVISION, maxClassification, visible, type Classification, type HubGovernance,
   type HubSnapshot, type ServiceSummary } from '../contracts.ts';
@@ -40,19 +24,18 @@ import { digest } from '../seal.ts';
 import { copyThreadSessions, memoryPartition, threadHistoryPartition, type Principal } from './memory.ts';
 import { stageHubSkills, stageSkills } from './skills.ts';
 
-const DEFAULT_LAB_TTL_MS = 15 * 60_000;
-const MAX_LAB_TTL_MS = 4 * 3_600_000;
-const DEFAULT_SNAPSHOT_TIMEOUT_MS = 60_000;
-const MAX_SNAPSHOT_TIMEOUT_MS = 600_000;
-const DEFAULT_MODEL_MAX_REQUESTS = 256;
-const DEFAULT_MODEL_MAX_OUTPUT_TOKENS = 8192;
-const DEFAULT_MODEL_MAX_TOTAL_OUTPUT_TOKENS = 524_288;
-
-function parsePositiveInt(raw: number | string | undefined, fallback: number, max: number, errorCode: string): number {
+function limit(value: number | undefined, name: string, fallback: number, max: number, code = name) {
+  const raw = value ?? process.env['DETENT_' + name];
   if (raw === undefined || raw === '') return fallback;
-  const value = typeof raw === 'number' ? raw : Number(String(raw).trim());
-  if (!Number.isSafeInteger(value) || value <= 0 || value > max) throw Error(errorCode);
-  return value;
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n <= 0 || n > max) throw Error('INVALID_' + code);
+  return n;
+}
+
+function createDir(root: string, name: string) {
+  const path = join(root, name);
+  mkdirSync(path, { mode: 0o700 });
+  return path;
 }
 
 export interface LabHistorySync {
@@ -60,51 +43,17 @@ export interface LabHistorySync {
   save(sessionKey: string, historyDir: string): Promise<void>;
 }
 
-export interface RepoSnapshotFailure {
-  readonly alias: string;
-  readonly project: string;
-  readonly role: string;
-  readonly projectId: number | string;
-  readonly error: string;
+interface RepoIdentity {
+  readonly alias: string; readonly project: string; readonly role: string; readonly projectId: number | string;
 }
-
-interface RepoSnapshotSpec {
-  readonly project: string;
-  readonly role: string;
-  readonly alias: string;
-  readonly projectId: number | string;
-  readonly defaultBranch: string;
-  readonly remoteUrl: string;
-  readonly level?: Classification;
+export interface RepoSnapshotFailure extends RepoIdentity { readonly error: string }
+interface RepoSnapshotSpec extends RepoIdentity {
+  readonly defaultBranch: string; readonly remoteUrl: string; readonly level?: Classification;
 }
-
 interface ResolvedRepoRemote {
-  readonly remoteUrl: string;
-  readonly slug?: string;
-  readonly defaultBranch?: string;
-  readonly level?: Classification;
-  readonly mirrorKey?: string;
-  readonly readToken?: string;
-  readonly authHeader?: string;
+  readonly remoteUrl: string; readonly slug?: string; readonly defaultBranch?: string; readonly level?: Classification;
+  readonly mirrorKey?: string; readonly readToken?: string; readonly authHeader?: string;
 }
-
-type RepoAccessCheck = (
-  repoSpec: RepoSnapshotSpec,
-  speakerId: string,
-  audience: Classification,
-) => Promise<boolean>;
-
-type RepoRemoteResolver = (
-  repo: {
-    project: string;
-    role: string;
-    alias: string;
-    projectId: number | string;
-    defaultBranch: string;
-    remoteUrl?: string;
-    level?: Classification;
-  },
-) => Promise<ResolvedRepoRemote | undefined>;
 
 export interface LabConfig {
   apiKey: string;
@@ -123,37 +72,24 @@ export interface LabConfig {
   memoryDir?: string;
   sharedThread?: boolean;
   onUserQuestion?: DeepSeekHarnessOptions['onUserQuestion'];
-  /** Optional cross-pod persistence hooks for stock DSH native `historyDir`. */
   historySync?: LabHistorySync;
   sessionId?: string;
   maxSnapshots?: number;
-  /** Optional multi-repo snapshot clone/fetch timeout in ms (defaults to DETENT_SNAPSHOT_TIMEOUT_MS or 60_000). */
   snapshotTimeoutMs?: number;
-  /** Validated project metadata. The local driver does not launch an image. */
   labImage?: string;
   labResources?: { cpus: number; memoryMb: number; pidsLimit: number };
-  /** Optional Lab TTL in ms (defaults to DETENT_LAB_TTL_MS or 15 minutes, max 4 hours). */
   labTtlMs?: number;
-  /** Optional per-Lab Model Proxy request quota (defaults to DETENT_MODEL_MAX_REQUESTS or 256). */
   maxModelRequests?: number;
-  /** Optional per-request Model Proxy max output tokens (defaults to DETENT_MODEL_MAX_OUTPUT_TOKENS_PER_REQUEST or 8192). */
   maxOutputTokensPerRequest?: number;
-  /** Optional per-Lab Model Proxy total output token quota (defaults to DETENT_MODEL_MAX_TOTAL_OUTPUT_TOKENS or 524288). */
   maxTotalOutputTokens?: number;
   maxTotalInputTokens?: number;
-  /** Optional caller-supplied repository access predicate (replaces hardcoded VCS membership checks). */
-  canAccessRepo?: RepoAccessCheck;
-  /** Optional caller-supplied resolver turning project IDs/slugs into controlled Git clone URLs + metadata. */
-  resolveRepoRemote?: RepoRemoteResolver;
-  /** Optional durable session writer lease backend (e.g. hub-core MySQL `SessionWriterLeaseStore`). */
+  canAccessRepo?: (repo: RepoSnapshotSpec, speakerId: string, audience: Classification) => Promise<boolean>;
+  resolveRepoRemote?: (repo: Omit<RepoSnapshotSpec, 'remoteUrl'> & { remoteUrl?: string }) =>
+    Promise<ResolvedRepoRemote | undefined>;
   sessionLeaseStore?: SessionWriterLeaseBackend;
-  /** Optional caller-held active session lease verified without re-acquiring or releasing. */
   activeLease?: ActiveSessionLease;
-  /** Optional shared SessionStore instance across turns/rooms. */
   sessionStore?: SessionStore;
-  /** Writer identity string recorded on monotonic `session_writer_epoch` leases. */
   writerOwner?: string;
-  /** Optional shared RuntimeBridge instance. */
   runtimeBridge?: RuntimeBridge;
   testDriver?: IsolationDriver;
 }
@@ -161,9 +97,13 @@ export interface LabConfig {
 type LabIdentity = Omit<Principal, 'projectId' | 'internal'> & Partial<Pick<Principal, 'projectId' | 'internal'>> &
   { topic?: string; threadScope?: string };
 
-interface RepoSnapshot {
-  alias: string; project: string; role: string; projectId: number | string; slug?: string;
-  defaultBranch: string; revision: string; path: string;
+interface RepoSnapshot extends RepoIdentity {
+  slug?: string; defaultBranch: string; revision: string; path: string;
+}
+
+function repoRole(raw: string, fallback = 'repo') {
+  const leaf = raw.split('/').at(-1)!.replace(/\.git$/, '');
+  return /^[a-zA-Z0-9_-][\w.-]{0,95}$/.test(leaf) ? leaf : fallback;
 }
 
 function validateLabImage(image: string | undefined): string | undefined {
@@ -213,8 +153,7 @@ export async function syncHubProjectSnapshots(
 ): Promise<RepoSnapshot[]> {
   const { resolveRepoRemote, canAccessRepo } = config;
   if (!resolveRepoRemote || !canAccessRepo) return [];
-  const timeoutMs = parsePositiveInt(config.snapshotTimeoutMs ?? process.env.DETENT_SNAPSHOT_TIMEOUT_MS,
-    DEFAULT_SNAPSHOT_TIMEOUT_MS, MAX_SNAPSHOT_TIMEOUT_MS, 'INVALID_SNAPSHOT_TIMEOUT');
+  const timeoutMs = limit(config.snapshotTimeoutMs, 'SNAPSHOT_TIMEOUT_MS', 60_000, 600_000, 'SNAPSHOT_TIMEOUT');
   const reposDir = join(root, 'repos');
   const mirrors = config.repoMirrorDir ?? (config.memoryDir ? join(realpathSync(config.memoryDir), '.repo-mirrors') : join(root, 'mirrors'));
   mkdirSync(mirrors, { recursive: true, mode: 0o700 });
@@ -227,15 +166,14 @@ export async function syncHubProjectSnapshots(
     aliases.add(candidate.toLowerCase());
     return candidate;
   };
-  const candidates: Array<Pick<RepoSnapshotSpec, 'project' | 'projectId' | 'alias' | 'role'> & { numeric: boolean }> = [];
+  const candidates: Array<RepoIdentity & { numeric: boolean }> = [];
   projectsLoop: for (const [project, governance] of Object.entries(projects)) {
     if (!visible(governance.audience, identity.audience)) continue;
     for (const projectId of new Set(governance.repos)) {
       if (config.maxSnapshots !== undefined && candidates.length >= config.maxSnapshots) break projectsLoop;
       const raw = String(projectId).trim();
       const numeric = /^\d+$/.test(raw);
-      const slug = raw.split('/').at(-1)!.replace(/\.git$/, '');
-      const role = /^[a-zA-Z0-9_-][\w.-]{0,95}$/.test(slug) ? slug : 'repo';
+      const role = repoRole(raw);
       const alias = numeric ? role : allocateAlias(role);
       candidates.push({ project, projectId, alias, role, numeric });
     }
@@ -246,35 +184,31 @@ export async function syncHubProjectSnapshots(
   const pending = candidates.entries();
   const worker = async () => {
     for (const [index, { numeric, ...info }] of pending) {
-      const { project } = info;
-      const governance = projects[project];
-      let allocatedDir = numeric ? undefined : join(reposDir, info.alias);
-      let finalAlias = info.alias;
-      let finalRole = info.role;
+      const { audience } = projects[info.project];
+      let { alias, role } = info;
+      let allocatedDir: string | undefined;
       try {
-        const remote = await resolveRepoRemote({ ...info, defaultBranch: 'HEAD', level: governance.audience });
+        const remote = await resolveRepoRemote({ ...info, defaultBranch: 'HEAD', level: audience });
         if (!remote || !isAllowedRemoteUrl(remote.remoteUrl)) continue;
-        const level = maxClassification(governance.audience, remote.level ?? governance.audience);
+        const level = maxClassification(audience, remote.level ?? audience);
         const { remoteUrl, readToken, authHeader, defaultBranch = 'HEAD', slug } = remote;
         if (!visible(level, identity.audience) || !await canAccessRepo(
           { ...info, defaultBranch, remoteUrl, level }, identity.speakerId, identity.audience)) continue;
         if (numeric) {
-          const slugLeaf = slug?.split('/').at(-1)?.replace(/\.git$/, '');
-          finalRole = slugLeaf && /^[a-zA-Z0-9_-][\w.-]{0,95}$/.test(slugLeaf) ? slugLeaf : info.role;
-          finalAlias = allocateAlias(finalRole);
-          allocatedDir = join(reposDir, finalAlias);
+          role = repoRole(slug ?? '', role);
+          alias = allocateAlias(role);
         }
         const key = digest([identity.channel, identity.permissionDomain, identity.speakerId, identity.audience,
           identity.internal, remote.mirrorKey, remoteUrl]);
         const mirror = join(mirrorRoot, key + '.git');
         const revision = await syncRepoMirrorAsync(mirror, { remoteUrl, ref: defaultBranch, readToken, authHeader, timeoutMs, includeRefs: true });
-        mkdirSync(allocatedDir!, { mode: 0o700 });
-        await materializeReadOnlySnapshotAsync(mirror, allocatedDir!, revision, { includeRefs: true });
-        snapshots[index] = { ...info, alias: finalAlias, role: finalRole, ...(slug ? { slug } : {}),
-          defaultBranch, revision, path: '../repos/' + finalAlias };
+        allocatedDir = createDir(reposDir, alias);
+        await materializeReadOnlySnapshotAsync(mirror, allocatedDir, revision, { includeRefs: true });
+        snapshots[index] = { ...info, alias, role, ...(slug ? { slug } : {}),
+          defaultBranch, revision, path: '../repos/' + alias };
       } catch {
         if (allocatedDir) await rm(allocatedDir, { recursive: true, force: true });
-        failures[index] = { ...info, alias: finalAlias, role: finalRole, error: 'REPO_SNAPSHOT_FAILED' };
+        failures[index] = { ...info, alias, role, error: 'REPO_SNAPSHOT_FAILED' };
       }
     }
   };
@@ -319,9 +253,10 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
   type Reply = Record<string, unknown>;
   let sequence = 0, stopped = false, buffer = '';
   const pending = new Map<number, { resolve: (value: Reply) => void; reject: (error: Error) => void }>();
-  const exited = socket
-    ? new Promise<void>(resolve => socket.once('close', () => resolve()))
-    : new Promise<void>(resolve => child!.once('close', () => resolve()));
+  const exited = new Promise<void>(resolve => (socket ?? child!).once('close', () => resolve()));
+  function respond(id: string, result: unknown) {
+    if (!stopped && writer.writable) writer.write(JSON.stringify({ jsonrpc: '2.0', id, result }) + '\n');
+  }
   const questions = new Set<AbortController>();
   let acceptingQuestions = false;
   function cancelQuestions() {
@@ -338,15 +273,10 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
     if (socket) socket.destroy();
     else if (child && child.exitCode === null && !child.signalCode) child.kill('SIGKILL');
   }
-  if (socket) {
-    socket.once('error', fail);
-    socket.once('close', fail);
-  } else {
-    child!.once('error', fail);
-    child!.once('close', fail);
-    child!.stdin.on('error', fail);
-    child!.stdout.on('error', fail);
-  }
+  const transport = socket ?? child!;
+  transport.once('error', fail);
+  transport.once('close', fail);
+  if (child) { writer.on('error', fail); reader.on('error', fail); }
   const limit = 16 * 1024 * 1024;
   reader.setEncoding('utf8').on('data', (chunk: string) => {
     buffer += chunk;
@@ -359,9 +289,7 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
         const reply = JSON.parse(line);
         if (reply.jsonrpc !== '2.0') return fail();
         if (reply.method === 'runtime/eligible' && typeof reply.id === 'string') {
-          void eligible().catch(() => false).then(result => {
-            if (!stopped) writer.write(JSON.stringify({ jsonrpc: '2.0', id: reply.id, result }) + '\n');
-          });
+          void eligible().catch(() => false).then(result => respond(reply.id, result));
           continue;
         }
         if (reply.method === 'runtime/user-question' && typeof reply.id === 'string') {
@@ -372,8 +300,7 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
             ? onUserQuestion(reply.params?.request, { signal })
             : { cancelled: true as const }).catch(() => ({ cancelled: true })).then(result => {
             questions.delete(controller);
-            if (!stopped && writer.writable)
-              writer.write(JSON.stringify({ jsonrpc: '2.0', id: reply.id, result: signal.aborted ? { cancelled: true } : result }) + '\n');
+            respond(reply.id, signal.aborted ? { cancelled: true } : result);
           });
           continue;
         }
@@ -400,14 +327,8 @@ function zone2Client(launch: IsolationLaunch, args: string[], cwd: string, env: 
   return {
     async start(logicalCwd: string, sessionId: string, memory: boolean, restore: boolean) {
       if (socketSpec) {
-        await rpc('lab/open', {
-          env: safeEnv,
-          workspace: socketSpec.workspace,
-          logicalCwd: socketSpec.logicalCwd,
-          sessionHome: socketSpec.sessionHome,
-          maxTokens: socketSpec.maxTokens,
-          extraPatches: socketSpec.extraPatches,
-        });
+        const { socketPath: _, ...spec } = socketSpec;
+        await rpc('lab/open', { ...spec, env: safeEnv });
       }
       const health = await rpc('runtime/health', { start: true });
       if (health.sessionReady !== true || health.logicalCwd !== logicalCwd) throw Error('ZONE2_BOOT_FAILED');
@@ -472,50 +393,20 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     if ((skills + sep).startsWith(memory.root + sep) || (memory.root + sep).startsWith(skills + sep))
       throw Error('OVERLAPPING_SKILLS');
   }
-  const ttlMs = parsePositiveInt(
-    config.labTtlMs ?? process.env.DETENT_LAB_TTL_MS,
-    DEFAULT_LAB_TTL_MS,
-    MAX_LAB_TTL_MS,
-    'INVALID_LAB_TTL',
-  );
-  const maxModelRequests = parsePositiveInt(
-    config.maxModelRequests ?? process.env.DETENT_MODEL_MAX_REQUESTS,
-    DEFAULT_MODEL_MAX_REQUESTS,
-    100_000,
-    'INVALID_MODEL_MAX_REQUESTS',
-  );
-  const maxOutputTokensPerRequest = parsePositiveInt(
-    config.maxOutputTokensPerRequest ?? process.env.DETENT_MODEL_MAX_OUTPUT_TOKENS_PER_REQUEST,
-    DEFAULT_MODEL_MAX_OUTPUT_TOKENS,
-    1_000_000,
-    'INVALID_MODEL_MAX_OUTPUT_TOKENS',
-  );
-  const maxTotalOutputTokens = parsePositiveInt(
-    config.maxTotalOutputTokens ?? process.env.DETENT_MODEL_MAX_TOTAL_OUTPUT_TOKENS,
-    DEFAULT_MODEL_MAX_TOTAL_OUTPUT_TOKENS,
-    100_000_000,
-    'INVALID_MODEL_MAX_TOTAL_OUTPUT_TOKENS',
-  );
-  if (!testDriver) assertSupportedDriver();
+  const ttlMs = limit(config.labTtlMs, 'LAB_TTL_MS', 900_000, 14_400_000, 'LAB_TTL');
+  const maxRequests = limit(config.maxModelRequests, 'MODEL_MAX_REQUESTS', 256, 100_000);
+  const maxOutputTokensPerRequest = limit(config.maxOutputTokensPerRequest, 'MODEL_MAX_OUTPUT_TOKENS_PER_REQUEST',
+    8192, 1_000_000, 'MODEL_MAX_OUTPUT_TOKENS');
+  const maxTotalOutputTokens = limit(config.maxTotalOutputTokens, 'MODEL_MAX_TOTAL_OUTPUT_TOKENS', 524_288, 100_000_000);
   const driver = testDriver ?? selectIsolationDriver();
   if (config.repoMirrorDir) mkdirSync(config.repoMirrorDir, { recursive: true, mode: 0o700 });
   const mirrorStore = config.repoMirrorDir ? assertProtectedPath(config.repoMirrorDir) : undefined;
-  const persistent = memory?.root ?? mirrorStore;
-  const base = resolveSafeLabsBase({
-    explicitDir: config.labsDir ?? process.env.DETENT_LABS_DIR?.trim(),
-    persistentDir: persistent,
-  });
-  const root = realpathSync(mkdtempSync(join(base, 'detent-lab-')));
-  const roBase = process.env.DETENT_LAB_RO_DIR?.trim();
-  const roRoot = (() => {
-    if (!roBase) return root;
-    const safeRo = resolveSafeLabsBase({ explicitDir: roBase });
-    mkdirSync(safeRo, { recursive: true, mode: 0o700 });
-    assertProtectedPath(safeRo, [base]);
-    const dir = join(realpathSync(safeRo), basename(root));
-    mkdirSync(dir, { mode: 0o700 });
-    return dir;
-  })();
+  const base = resolveSafeLabsBase({ explicitDir: config.labsDir ?? process.env.DETENT_LABS_DIR?.trim(),
+    persistentDir: memory?.root ?? mirrorStore });
+  const explicitDir = process.env.DETENT_LAB_RO_DIR?.trim();
+  const roBase = explicitDir && assertProtectedPath(resolveSafeLabsBase({ explicitDir }), [base]);
+  const root = mkdtempSync(join(base, 'detent-lab-'));
+  let roRoot = root;
   const expiresAt = Date.now() + ttlMs;
   let closed = false;
   const active = () => !closed && Date.now() < expiresAt;
@@ -529,10 +420,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
   // The stock profile uses its Messages adapter for both Anthropic-format upstreams.
   const provider = config.provider === 'openai-compatible' ? config.provider : 'deepseek-official';
   const model = config.model ?? 'deepseek-flash';
-  const cleanup: (() => void | Promise<void>)[] = [
-    () => rm(root, { recursive: true, force: true }),
-    ...(roRoot !== root ? [() => rm(roRoot, { recursive: true, force: true })] : []),
-  ];
+  const cleanup: (() => void | Promise<void>)[] = [() => rm(root, { recursive: true, force: true })];
   let harness: { close(): Promise<void> } | undefined;
   const writerOwner = config.writerOwner ?? config.activeLease?.writerOwner ?? 'detent-lab-' + randomUUID();
   const bridge = config.runtimeBridge ?? new RuntimeBridge(writerOwner, 60_000);
@@ -556,16 +444,12 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     }
   }
   try {
-    const [workspace, sessionHome, tmpDir] = ['workspace', 'home', 'tmp'].map(name => {
-      const path = join(root, name);
-      mkdirSync(path, { mode: 0o700 });
-      return path;
-    });
-    const [dshHome, plugins] = ['dsh', 'plugins'].map(name => {
-      const path = join(roRoot, name);
-      mkdirSync(path, { mode: 0o700 });
-      return path;
-    });
+    if (roBase) {
+      roRoot = createDir(roBase, basename(root));
+      cleanup.push(() => rm(roRoot, { recursive: true, force: true }));
+    }
+    const [workspace, sessionHome, tmpDir] = ['workspace', 'home', 'tmp'].map(name => createDir(root, name));
+    const [dshHome, plugins] = ['dsh', 'plugins'].map(name => createDir(roRoot, name));
     const credentials = [config.apiKey, config.gatewayToken, process.env.DETENT_WORKER_SECRET]
       .filter((secret): secret is string => !!secret);
     const { hubRepo } = config;
@@ -575,22 +459,17 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const hubDir = join(roRoot, 'hub');
     if (revision !== EMPTY_REPO_REVISION && !hub.repoPath) throw Error('MISSING_HUB_REPOSITORY');
     await materializeHubSnapshotAsync(hub.repoPath ?? '', revision, hubDir);
-    const bin = join(roRoot, 'bin');
-    mkdirSync(bin, { mode: 0o700 });
-    const detentCliPath = join(bin, 'detent');
-    const cli = new URL('./detent-cli.mjs', import.meta.url);
-    const fromDist = import.meta.url.endsWith('/dist/executor/lab/workspace.js');
-    copyFileSync(fromDist && !existsSync(cli) ? new URL('../../../executor/lab/detent-cli.mjs', import.meta.url) : cli,
-      detentCliPath);
+    const detentCliPath = join(createDir(roRoot, 'bin'), 'detent');
+    copyFileSync(new URL('./detent-cli.mjs', import.meta.url), detentCliPath);
     chmodSync(detentCliPath, 0o555);
 
     const roomSkills = join(roRoot, 'skills');
     stageSkills(roomSkills, memory?.catalog);
     stageHubSkills(roomSkills, discoverHubSkills(hubDir));
-    const projects = hub.governance.projects;
+    const { projects } = hub.governance;
     const caller = String(partitionKey.projectId);
-    const matchedProject = Object.entries(projects).find(([id, project]) =>
-      visible(project.audience, identity.audience) && (id === caller || project.repos.some(repo => String(repo) === caller)))?.[1];
+    const visibleProjects = Object.entries(projects).filter(([, p]) => visible(p.audience, identity.audience));
+    const matchedProject = visibleProjects.find(([id, p]) => id === caller || p.repos.some(repo => String(repo) === caller))?.[1];
     const labImage = validateLabImage(config.labImage ?? matchedProject?.labImage);
     const repoSnapshotFailures: RepoSnapshotFailure[] = [];
     const repoSnapshots = await syncHubProjectSnapshots(config, identity, roRoot, projects, failure => repoSnapshotFailures.push(failure));
@@ -621,42 +500,27 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     const proxy = await createModelProxy({ apiKey: config.apiKey, baseUrl: config.baseUrl, provider: config.provider,
       eligible: eligibleTurn, secrets: credentials });
     cleanup.push(proxy.close);
-    const inference = proxy.issue({
-      sessionId,
-      allowedModels: [model],
-      maxRequests: maxModelRequests,
-      maxOutputTokensPerRequest,
-      maxTotalOutputTokens,
-      maxTotalInputTokens: config.maxTotalInputTokens,
-      ttlMs,
-    });
+    const inference = proxy.issue({ sessionId, allowedModels: [model], maxRequests, maxOutputTokensPerRequest,
+      maxTotalOutputTokens, maxTotalInputTokens: config.maxTotalInputTokens, ttlMs });
     cleanup.push(() => { inference.revoke(); });
     credentials.push(inference.token);
     const clean = (raw: string) => redactOutbound(raw, credentials, true);
     const context = join(roRoot, 'context.json');
     const hubFiles = !hub.isBootstrap ? listHubFiles(hubDir) : [];
+    const scope = {
+      channel: identity.channel, permissionDomain: identity.permissionDomain, projectId: caller,
+      speakerId: identity.speakerId, audience: identity.audience, lab: { workspace, tmpDir },
+      hub: { revision, isBootstrap: hub.isBootstrap, path: hubDir,
+        files: hubFiles.length ? hubFiles : undefined,
+        projects: !hub.isBootstrap && visibleProjects.length ? Object.fromEntries(visibleProjects.map(
+          ([id, p]) => [id, { repos: p.repos, environments: Object.keys(p.environments) }])) : undefined },
+      services, repoSnapshots: repoSnapshots.length ? repoSnapshots : undefined,
+      repoSnapshotFailures: repoSnapshotFailures.length ? repoSnapshotFailures : undefined,
+      expiresAt: new Date(expiresAt).toISOString(),
+    };
     function updateContext(commitments: readonly string[]) {
-      const visibleProjects = !hub.isBootstrap ? Object.fromEntries(
-        Object.entries(projects).filter(([, p]) => visible(p.audience, identity.audience))
-          .map(([k, p]) => [k, { repos: p.repos, environments: Object.keys(p.environments) }]),
-      ) : undefined;
-      const serialized = JSON.stringify({
-        channel: identity.channel,
-        permissionDomain: identity.permissionDomain,
-        projectId: identity.projectId !== undefined ? String(identity.projectId) : 'hub',
-        speakerId: identity.speakerId,
-        audience: identity.audience,
-        lab: { workspace, tmpDir },
-        hub: { revision, isBootstrap: hub.isBootstrap, path: hubDir,
-          ...(hubFiles.length > 0 && { files: hubFiles }),
-          ...(visibleProjects && Object.keys(visibleProjects).length > 0 && { projects: visibleProjects }) },
-        services,
-        ...(repoSnapshots.length > 0 && { repoSnapshots }),
-        ...(repoSnapshotFailures.length > 0 && { repoSnapshotFailures }),
-        time: new Date().toISOString(),
-        expiresAt: new Date(expiresAt).toISOString(),
-        commitments,
-      }, (_, value) => typeof value === 'string' ? scrubSecrets(value, credentials) : value);
+      const serialized = JSON.stringify({ ...scope, time: new Date().toISOString(), commitments },
+        (_, value) => typeof value === 'string' ? scrubSecrets(value, credentials) : value);
       writeFileSync(context, serialized, { mode: 0o400 });
     }
     updateContext([]);
@@ -716,22 +580,9 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       };
     }
     return {
-      sessionId,
-      sessionKey,
-      workspace,
-      sessionHome,
-      tmpDir,
-      expiresAt,
-      revision,
-      hubDir,
-      repoSnapshots,
-      repoSnapshotFailures,
-      labImage,
-      writerEpoch: () => lastWriterEpoch,
-      close,
-      clean,
-      usage: inference.usage,
-      isolation: launch.describe(),
+      sessionId, sessionKey, workspace, sessionHome, tmpDir, expiresAt, revision, hubDir,
+      repoSnapshots, repoSnapshotFailures, labImage, writerEpoch: () => lastWriterEpoch,
+      close, clean, usage: inference.usage, isolation: launch.describe(),
       async run(input: string, commitments: readonly string[] = [], deliveryId?: string, activeLease?: ActiveSessionLease,
         signal?: AbortSignal) {
         const checkAbort = () => { if (signal?.aborted) throw signal.reason ?? Error('ABORTED'); };
@@ -744,23 +595,12 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
         let result: RunResult | undefined;
         let currentEpoch = turnLease?.epoch ?? 0;
         const admitted = await bridge.admitWithFlush({
-          acquireSessionLease: async (sk, owner, leaseMs) => {
-            const lease = await sessionStore.acquireLease(sk, owner, leaseMs);
-            currentEpoch = lease.sessionWriterEpoch;
-            lastWriterEpoch = lease.sessionWriterEpoch;
-            return lease;
-          },
-          verifySessionLease: async (sk, owner, epoch) => {
-            const ok = await sessionStore.adoptVerifiedLease(sk, owner, epoch);
-            if (ok) {
-              currentEpoch = epoch;
-              lastWriterEpoch = epoch;
-            }
-            return ok;
-          },
-          releaseSessionLease: (sk, owner, epoch) => sessionStore.releaseLease(sk, owner, epoch),
+          acquireSessionLease: sessionStore.acquireLease.bind(sessionStore),
+          verifySessionLease: sessionStore.adoptVerifiedLease.bind(sessionStore),
+          releaseSessionLease: sessionStore.releaseLease.bind(sessionStore),
           hasMessage: async (_sid, mid) => deliveryId !== undefined && seenDeliveries.has(mid),
-          admitMessage: async (sid, mid, payload) => {
+          admitMessage: async (sid, mid, payload, epoch) => {
+            lastWriterEpoch = currentEpoch = epoch;
             checkAbort();
             chmodSync(context, 0o600);
             try { updateContext(commitments); } finally { chmodSync(context, 0o400); }
@@ -800,39 +640,27 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
             checkAbort();
             if (!await eligible()) throw Error('ACCESS_DENIED');
             checkAbort();
-            if (memory && history && (shared || config.historySync)) {
-              const leaseOk = await sessionStore.verifyLease(sessionKey, writerOwner, currentEpoch);
-              if (!leaseOk) throw Error('STALE_SESSION_LEASE');
+            const verifyWriter = async () => {
+              if (!await sessionStore.verifyLease(sessionKey, writerOwner, currentEpoch)) throw Error('STALE_SESSION_LEASE');
               checkAbort();
+            };
+            if (memory && history && (shared || config.historySync)) {
+              await verifyWriter();
               if (shared) copyThreadSessions(history, memory.history, credentials);
               await config.historySync?.save(sessionKey, memory.history);
             }
             if (result) {
-              const record = Buffer.from(JSON.stringify({
-                sessionId: sid,
-                finishReason: result.finishReason,
-                updatedAt: new Date().toISOString(),
-              }), 'utf8');
-              const leaseOk = await sessionStore.verifyLease(sessionKey, writerOwner, currentEpoch);
-              checkAbort();
-              if (leaseOk && shared) sessionStore.saveThread(partitionKey, currentEpoch, record);
-              else if (leaseOk) sessionStore.save(partitionKey, currentEpoch, record);
-              else throw Error('STALE_SESSION_LEASE');
+              const record = Buffer.from(JSON.stringify({ sessionId: sid, finishReason: result.finishReason,
+                updatedAt: new Date().toISOString() }));
+              await verifyWriter();
+              if (shared) sessionStore.saveThread(partitionKey, currentEpoch, record);
+              else sessionStore.save(partitionKey, currentEpoch, record);
             }
           },
           markAdmitted: async () => undefined,
-        }, {
-          sessionKey,
-          sessionId,
-          deliveryId: turnDeliveryId,
-          payload: safe,
-          ...(turnLease ? { activeLease: turnLease } : {}),
-        });
+        }, { sessionKey, sessionId, deliveryId: turnDeliveryId, payload: safe, activeLease: turnLease });
         checkAbort();
-        if (!result) {
-          if (admitted.deduplicated) throw Error('DUPLICATE_DELIVERY');
-          throw Error('RUN_MISSING_RESULT');
-        }
+        if (!result) throw Error(admitted.deduplicated ? 'DUPLICATE_DELIVERY' : 'RUN_MISSING_RESULT');
         return result;
       },
     };

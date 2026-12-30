@@ -1,9 +1,8 @@
 import { userInfo } from 'node:os';
 import { normalizeDshTurnError } from '../../runtime/src/runtime/colleague.ts';
 import { digest } from '../../executor/seal.ts';
-import { signInteractionPayload, signedInteractionPayload } from '../approvals.ts';
+import { signedInteractionPayload, signInteractionPayload } from '../approvals.ts';
 import { cli } from '../cli/index.ts';
-import { imApprovalReply, inboundImSchema } from '../im/webhook.ts';
 import { proposal, scratch, using } from './fixtures.ts';
 import { afterEach, expect, it, vi } from 'vitest';
 import type { MysqlWebhookInbox, ReconcileQueue } from '../../executor/relay/control-plane.ts';
@@ -18,17 +17,13 @@ import { webhook } from '../gitlab/index.ts';
 
 afterEach(() => vi.useRealTimers());
 
-it('parses signed IM approval replies without requiring short codes and rejects unsigned decisions', () => {
-  const timestamp = new Date().toISOString();
-  const signature = 'sha256=' + 'a'.repeat(64);
-  const msg = inboundImSchema.parse({ messageId: 'm', threadId: 't', workspaceId: 'w', senderId: 'alice',
-    text: '拒绝：缺少回滚方案\r\n', approvalSignature: signature, timestamp });
-  expect(imApprovalReply(msg)).toEqual({
-    interactionId: 'm', threadId: 't', approverId: 'alice', decision: 'reject',
-    timestamp, workspaceId: 'w', signature, reason: '缺少回滚方案',
-  });
-  expect(() => imApprovalReply({ ...msg, approvalSignature: undefined })).toThrow('UNVERIFIED_DECISION');
-  expect(imApprovalReply({ ...msg, text: '你好' })).toBeUndefined();
+it('requires a signature and an unambiguous approver on external approval events', () => {
+  const event = { interactionId: 'm', proposalId: 'D-AB12CD34', threadId: 't', workspaceId: 'w',
+    approverId: 'alice', decision: 'approve' as const, timestamp: new Date().toISOString() };
+  const signed = signInteractionPayload(event, crypto.randomUUID());
+  expect(signedInteractionPayload.parse(signed)).toEqual(signed);
+  expect(signedInteractionPayload.safeParse(event).success).toBe(false);
+  expect(signedInteractionPayload.safeParse({ ...signed, approverId: ' alice' }).success).toBe(false);
 });
 
 it('settles simple CLI rejections without short codes only from a local terminal', async () => {

@@ -1,4 +1,3 @@
-import { createHmac } from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { expect, it, vi } from 'vitest';
@@ -10,7 +9,6 @@ import { createGitLabWebhookServer, webhook } from '../gitlab/index.ts';
 
 import { using, scratch, proposal, receipt } from './fixtures.ts';
 import type { CaseRecord, ClaimedWakeup } from '../../executor/relay/store.ts';
-import { hubGovernanceSchema, type GatewayService } from '../../executor/contracts.ts';
 import type { GitLabClient, Note } from '../../gitlab/src/index.ts';
 
 function discussion(title: string) {
@@ -162,114 +160,6 @@ it.each([false, true])('settles a held approval once and keeps the card pending 
   expect(commit).not.toHaveBeenCalled();
   expect(root.body).toBe(original);
   expect(verifyReply(root.body, settings.signingKey)?.status).toBe('waiting_approval');
-});
-
-it('checks inbound IM signatures in the real handler without an open network listener', async () => {
-  const secret = crypto.randomUUID();
-  const { startIm } = await import('../im/main.ts');
-  for (const name of ['DETENT_EXECUTOR_URL', 'DETENT_CONTROL_MYSQL_DATABASE', 'MYSQL_DATABASE', 'DETENT_GIT_REPO',
-    'DETENT_IM_ACCESS_CHECK_URL', 'DETENT_IM_CHANNEL', 'DETENT_WEBHOOK_SOURCES', 'DETENT_WEBHOOK_SOURCES_FILE'])
-    vi.stubEnv(name, undefined);
-  vi.stubEnv('DETENT_IM_SIGNING_SECRET', secret);
-  vi.stubEnv('DEEPSEEK_API_KEY', crypto.randomUUID());
-  vi.stubEnv('DETENT_IM_REQUIRE_MENTION', 'true');
-  vi.stubEnv('DETENT_IM_OUTBOUND_URL', 'https://chat.example/webhook');
-  let close;
-  try {
-    close = await startIm();
-    const handler = transport.listen.mock.calls.at(-1)![0];
-    const body = JSON.stringify({ workspaceId: 'one', threadId: 't', senderId: 'alice', messageId: 'm',
-      text: 'quiet', mentionedBot: false, timestamp: new Date().toISOString() });
-    async function post(signature?: string) {
-      const req = Object.assign(Readable.from([Buffer.from(body)]), {
-        url: '/webhooks/im', method: 'POST', headers: { 'x-detent-signature': signature },
-      });
-      const res = { status: 0, writeHead(status: number) { this.status = status; return this; }, end: vi.fn() };
-      await handler(req, res);
-      return res.status;
-    }
-    expect(await post()).toBe(403);
-    expect(await post('sha256=bad')).toBe(403);
-    expect(await post('sha256=' + createHmac('sha256', secret).update(body).digest('hex'))).toBe(204);
-  } finally { vi.unstubAllEnvs(); await close?.(); }
-});
-
-it('uses the configured IM target for unattended answers and requires the bound thread for settlement', async () => {
-  const { startIm } = await import('../im/main.ts');
-  const config = await import('../config.ts');
-  const engine = await import('../engine.ts');
-  const storage = await import('../../storage/src/index.ts');
-  const { Colleague } = await import('../colleague.ts');
-  const { DeliveryOutbox } = await import('../../executor/relay/control-plane.ts');
-  const { RelayStore } = await import('../../executor/relay/store.ts');
-  vi.spyOn(RelayStore.prototype, 'findCaseByIdentity').mockResolvedValue(undefined);
-  const record = { originChannel: 'schedule', permissionDomain: 'ops', originProjectId: 'app',
-    threadScope: 'daily', originTopic: 'schedule/daily/now', audience: 'internal', internal: false,
-    speakerId: 'system:scheduler' } as CaseRecord;
-  const p = proposal({ owner: engine.caseOwner(record) });
-  const thread = vi.fn(() => ({ id: 'review', root: 0, boundAt: 1 }));
-  const gateway = { proposal: () => p, thread } as unknown as GatewayService;
-  let imThreadId: string | undefined;
-  const currentGovernance = () => hubGovernanceSchema.parse({
-    projects: { app: { owners: ['ops'], repos: [77] } },
-    wakeups: [{ kind: 'schedule', project: 'app', id: 'daily', cron: '0 9 * * *', prompt: 'check',
-      ...(imThreadId && { notifyTarget: { imThreadId } }) }],
-  });
-  vi.stubEnv('DETENT_PERMISSION_DOMAIN', 'ops');
-  vi.stubEnv('DETENT_IM_SIGNING_SECRET', crypto.randomUUID());
-  vi.stubEnv('DETENT_IM_APPROVAL_SECRET', crypto.randomUUID());
-  vi.stubEnv('DETENT_IM_ALLOWED_APPROVERS', 'ops');
-  vi.stubEnv('DETENT_IM_OUTBOUND_URL', 'https://chat.example/webhook');
-  vi.stubEnv('DETENT_IM_APPROVAL_THREAD', 'review');
-  vi.stubEnv('DETENT_IM_ALLOWED_WORKSPACES', 'app');
-  vi.stubEnv('DEEPSEEK_API_KEY', crypto.randomUUID());
-  vi.stubEnv('BOT_TURN_KEY', crypto.randomUUID());
-  vi.spyOn(config, 'remoteGateway').mockReturnValue(gateway);
-  vi.spyOn(config, 'controlDatabase').mockReturnValue('test');
-  vi.spyOn(config, 'channelArtifacts').mockReturnValue({});
-  vi.spyOn(config, 'openChannelHub').mockResolvedValue({ currentGovernance, currentHub: () => undefined,
-    close: vi.fn(), resolveProjectConfig: () => undefined });
-  vi.spyOn(storage, 'createRoleMysqlClient').mockReturnValue({ close: vi.fn() } as unknown as import('../../storage/src/index.ts').MysqlClient);
-  const create = vi.spyOn(engine, 'createChannelEngine');
-  const ask = vi.spyOn(Colleague.prototype, 'ask').mockResolvedValue('checked');
-  const enqueue = vi.spyOn(DeliveryOutbox.prototype, 'enqueue').mockImplementation(vi.fn());
-  vi.spyOn(DeliveryOutbox.prototype, 'claimNext').mockResolvedValue(undefined);
-  const close = await startIm();
-  try {
-    const { handleWakeup } = create.mock.calls[0][0];
-    const run = (settled: boolean) => handleWakeup(record, {
-      dshMessageId: crypto.randomUUID(), kind: settled ? 'APPROVAL_SETTLED' : 'WEBHOOK',
-      payload: { source: 'test', summary: 'check', ...(settled && { proposalId: p.id, receipt: receipt(p) }) },
-    } as ClaimedWakeup, async () => undefined);
-    await run(false);
-    expect(enqueue).not.toHaveBeenCalled();
-    imThreadId = 'reports';
-    await run(false);
-    expect(enqueue.mock.calls[0][0]).toMatchObject({ destination: 'app:reports', payload: { msg: { body: 'checked' } } });
-    thread.mockReturnValueOnce({ id: 'rogue', root: 0, boundAt: 1 });
-    await run(true);
-    expect(enqueue).toHaveBeenCalledOnce();
-    await run(true);
-    expect(enqueue.mock.calls[1][0]).toMatchObject({ destination: 'app:review' });
-    expect(thread).toHaveBeenCalledWith(p.id);
-
-    ask.mockRejectedValueOnce(Error('MIRROR_SYNC_FAILED'));
-    await expect(run(false)).rejects.toThrow('MIRROR_SYNC_FAILED');
-    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    ask.mockImplementationOnce(async (_room, _input, _verify, _onProposal, _source, options) => {
-      options?.onMutation?.();
-      throw Error('GATEWAY_UNAVAILABLE');
-    });
-    await expect(run(false)).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledWith('IM_POST_MUTATION_ERROR', 'GATEWAY_UNAVAILABLE');
-    ask.mockImplementationOnce(async (_room, _input, _verify, _onProposal, _source, options) => {
-      options?.onMutation?.();
-      return 'checked';
-    });
-    enqueue.mockRejectedValueOnce(Error('ER_LOCK_DEADLOCK'));
-    await expect(run(false)).resolves.toBeUndefined();
-    expect(warn).toHaveBeenCalledWith('IM_POST_MUTATION_ERROR', 'ER_LOCK_DEADLOCK');
-  } finally { await close(); }
 });
 
 it('does not block inbox workers on in-flight wakeup turns during push or pipeline webhooks', async () => {

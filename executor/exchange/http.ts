@@ -18,109 +18,42 @@ export interface ExchangeResult {
   exitCode?: number;
 }
 
-export function scrubBytes(bytes: Buffer, secrets: readonly string[]): Buffer {
-  const active = [...new Set(secrets.filter(Boolean))].sort((a, b) => b.length - a.length);
-  if (!active.length) return bytes;
-  let buf = bytes;
-  for (const secret of active) {
-    const needle = Buffer.from(secret, 'utf8');
-    if (!needle.length || !buf.includes(needle)) continue;
-    const replacement = Buffer.from('[redacted]', 'utf8');
-    const parts: Buffer[] = [];
-    let offset = 0;
-    while (offset < buf.length) {
-      const idx = buf.indexOf(needle, offset);
-      if (idx === -1) {
-        parts.push(buf.subarray(offset));
-        break;
-      }
-      parts.push(buf.subarray(offset, idx), replacement);
-      offset = idx + needle.length;
-    }
-    buf = Buffer.concat(parts);
+export async function readResponse(response: Response, method: string, mode: HttpRequest['responseMode'] | undefined,
+  service: Service<'http'> | Service<'git'>, binarySecrets?: () => readonly string[]): Promise<ExchangeResult> {
+  const { status, headers, ok } = response;
+  const result = { status, headers };
+  if (method === 'HEAD' || [204, 205, 304].includes(status)) {
+    await response.body?.cancel();
+    return { ...result, data: null };
   }
-  return buf;
-}
-
-export async function errorResponse(response: Response, limit = 262144, text = false,
-  options?: { preserveUnsafeIntegersAsStrings?: boolean }, secrets: readonly string[] = []): Promise<ExchangeResult> {
-  const cap = Math.min(limit, 262144);
-  const full = await responseBytes(response, cap);
-  if (full.byteLength > 0 && !text) {
+  const max = service.kind === 'http' ? service.maxResponseBytes ?? (2 << 20) : mode === 'base64' ? 64 << 20 : 8 << 20;
+  const limit = ok ? max : Math.min(max, 262144);
+  const bytes = await responseBytes(response, limit);
+  const secrets = service.allSecrets;
+  if (ok && mode === 'base64') {
+    // Latin-1 maps every byte one-to-one, including invalid UTF-8.
+    let binary = bytes.toString('latin1');
+    const values = new Set([...secrets, ...(binarySecrets?.() ?? [])].filter(Boolean));
+    for (const value of [...values].sort((a, b) => b.length - a.length))
+      binary = binary.replaceAll(Buffer.from(value).toString('latin1'), '[redacted]');
+    return { ...result, data: Buffer.from(binary, 'latin1').toString('base64') };
+  }
+  const raw = bytes.toString();
+  if (ok && mode === 'tail') {
+    const clean = Buffer.from(redactSecretsOnly(raw, secrets));
+    return { ...result, data: clean.subarray(-limit).toString().replace(/^\ufffd+/, ''),
+      truncated: bytes.length >= limit || clean.length > limit };
+  }
+  if (mode !== 'text' && (raw || mode === 'json')) {
     try {
-      const parsed = scrub(parseSafeJson(full.toString('utf8'), options), secrets);
-      return { status: response.status, headers: response.headers, data: parsed };
-    } catch { /* fall through to redacted text */ }
+      const data = parseSafeJson(raw, service.kind === 'http' ? service : undefined);
+      return { ...result, data: ok ? data : scrub(data, secrets) };
+    } catch (error) {
+      if (ok && (service.kind === 'git' || method === 'GET') && (mode === 'json' || !(error instanceof SyntaxError)))
+        throw Error('INVALID_RESPONSE');
+    }
   }
-  const raw = redactSecretsOnly(full.toString('utf8'), secrets);
-  const truncated = full.byteLength >= cap;
-  return { status: response.status, headers: response.headers, data: raw || null, ...(truncated && { truncated }) };
-}
-
-async function readTail(response: Response, maxBytes: number, secrets: readonly string[]) {
-  const buf = await responseBytes(response, maxBytes);
-  const clean = Buffer.from(redactSecretsOnly(buf.toString('utf8'), secrets), 'utf8');
-  return {
-    data: clean.subarray(-maxBytes).toString('utf8').replace(/^\ufffd+/, ''),
-    truncated: buf.byteLength >= maxBytes || clean.length > maxBytes,
-  };
-}
-
-async function tlsRequest(
-  url: URL,
-  init: {
-    method: string;
-    headers: Headers;
-    body?: string | Uint8Array;
-    cert?: string;
-    key?: string;
-    ca?: string;
-    insecureSkipVerify?: boolean;
-    signal: AbortSignal;
-  },
-): Promise<Response> {
-  if (url.protocol !== 'https:') throw Error('MTLS_REQUIRES_HTTPS');
-  if ((init.cert !== undefined || init.key !== undefined) && (!init.cert?.trim() || !init.key?.trim()))
-    throw Error('MISSING_MTLS_CREDENTIALS');
-  const reqHeaders: Record<string, string> = {};
-  init.headers.forEach((v, k) => { reqHeaders[k] = v; });
-  const payload = init.body === undefined ? undefined
-    : typeof init.body === 'string' ? Buffer.from(init.body, 'utf8') : Buffer.from(init.body);
-  if (payload !== undefined) reqHeaders['content-length'] = String(payload.byteLength);
-  return await new Promise<Response>((resolve, reject) => {
-    const req = httpsRequest(url, {
-      method: init.method,
-      headers: reqHeaders,
-      cert: init.cert,
-      key: init.key,
-      ...(init.ca ? { ca: init.ca } : {}),
-      rejectUnauthorized: !init.insecureSkipVerify,
-    }, res => {
-      const status = res.statusCode ?? 502;
-      const resHeaders = new Headers();
-      for (const [k, v] of Object.entries(res.headers)) {
-        if (v === undefined) continue;
-        if (Array.isArray(v)) for (const item of v) resHeaders.append(k, item);
-        else resHeaders.set(k, v);
-      }
-      const noBody = status < 200 || status === 204 || status === 205 || status === 304 || init.method === 'HEAD';
-      if (noBody) {
-        res.resume();
-        resolve(new Response(null, { status, statusText: res.statusMessage, headers: resHeaders }));
-        return;
-      }
-      resolve(new Response(Readable.toWeb(res) as ReadableStream<Uint8Array>, {
-        status, statusText: res.statusMessage, headers: resHeaders,
-      }));
-    });
-    const onAbort = () => { req.destroy(init.signal.reason instanceof Error ? init.signal.reason : Error('ABORTED')); };
-    req.on('error', reject);
-    if (init.signal.aborted) { onAbort(); return; }
-    init.signal.addEventListener('abort', onAbort, { once: true });
-    req.on('close', () => init.signal.removeEventListener('abort', onAbort));
-    if (payload !== undefined) req.write(payload);
-    req.end();
-  });
+  return { ...result, data: redactSecretsOnly(raw, secrets) || null, ...(!ok && bytes.length >= limit && { truncated: true }) };
 }
 
 const nonCredentialTokens = new Set([
@@ -207,10 +140,35 @@ async function serialize(req: HttpRequest, headers: Headers) {
 type Tls = { ca?: string; cert?: string; key?: string; insecureSkipVerify?: boolean };
 export async function send(service: Service<'http'> | Service<'git'>, url: URL, method: string,
   headers: Headers, body: string | Uint8Array<ArrayBuffer> | undefined, signal: AbortSignal, tls: Tls = {}) {
-  if (url.protocol === 'https:' && (tls.ca || tls.cert || tls.key || tls.insecureSkipVerify))
-    return tlsRequest(url, { method, headers, body, signal, ...tls });
-  return (service.fetch ?? fetch)(url.href, { method, headers, body, signal, redirect: 'manual' });
+  try {
+    if (url.protocol !== 'https:' || !(tls.ca || tls.cert || tls.key || tls.insecureSkipVerify))
+      return await (service.fetch ?? fetch)(url.href, { method, headers, body, signal, redirect: 'manual' });
+    if ((tls.cert !== undefined || tls.key !== undefined) && (!tls.cert?.trim() || !tls.key?.trim()))
+      throw Error('MISSING_MTLS_CREDENTIALS');
+    if (body !== undefined) headers.set('content-length', String(Buffer.byteLength(body)));
+    return await new Promise<Response>((resolve, reject) => {
+      const req = httpsRequest(url, { method, headers: Object.fromEntries(headers), signal,
+        ca: tls.ca, key: tls.key, cert: tls.cert, rejectUnauthorized: !tls.insecureSkipVerify }, res => {
+        const status = res.statusCode ?? 502;
+        const headers = new Headers();
+        for (let i = 0; i < res.rawHeaders.length; i += 2) headers.append(res.rawHeaders[i], res.rawHeaders[i + 1]);
+        const empty = method === 'HEAD' || [204, 205, 304].includes(status);
+        if (empty) res.resume();
+        resolve(new Response(empty ? null : Readable.toWeb(res) as ReadableStream<Uint8Array>, { status, headers }));
+      });
+      req.on('error', reject).end(body);
+    });
+  } catch (error) {
+    const cause = (error as Error)?.cause ?? error;
+    const { code, syscall } = (cause ?? {}) as NodeJS.ErrnoException;
+    if (code === 'UND_ERR_CONNECT_TIMEOUT' || (syscall === 'connect' || syscall === 'getaddrinfo') &&
+        ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(code ?? ''))
+      throw Error('CONNECT_FAILED');
+    throw error;
+  }
 }
+
+const transportTls = (s: Service<'http'>) => ({ ca: s.ca, ...s.tls, insecureSkipVerify: s.insecureSkipVerify });
 
 async function authenticate(s: Service<'http'>, recipe: AuthRecipe, values: Record<string, string>,
   url: URL, req: HttpRequest, body: string | Uint8Array | undefined, headers: Headers, timeoutMs: number) {
@@ -218,7 +176,7 @@ async function authenticate(s: Service<'http'>, recipe: AuthRecipe, values: Reco
     const transport: typeof fetch = async (input, init) => {
       if (typeof init?.body !== 'string' || !init.signal) throw Error('INVALID_TOKEN_REQUEST');
       return send(s, new URL(String(input)), 'POST', new Headers(init.headers), init.body, init.signal,
-        { ...(s.tls ?? { ca: s.ca }), ...(s.insecureSkipVerify && { insecureSkipVerify: true }) });
+        transportTls(s));
     };
     const options = { fetch: transport, ca: s.ca, ...s.tls, timeoutMs, allowInsecureHttp: s.allowInsecureHttp };
     const accessToken = recipe.kind === 'oauth2-client-credentials'
@@ -238,14 +196,11 @@ async function authenticate(s: Service<'http'>, recipe: AuthRecipe, values: Reco
 }
 
 export interface WriteGuards {
-  rejectRedirects?: boolean;
   effectId?: string;
   fencingEpoch?: number;
-  etag?: string;
   beforeSend?: () => Promise<void>;
 }
 export function guardHeaders(headers: Headers, guards: WriteGuards) {
-  if (guards.etag) headers.set('If-Match', guards.etag);
   if (guards.effectId) headers.set('Idempotency-Key', guards.effectId);
   if (guards.fencingEpoch) headers.set('X-Detent-Fencing-Epoch', String(guards.fencingEpoch));
 }
@@ -276,62 +231,31 @@ async function exchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuard
     if (trusted) {
       tls = recipe?.kind === 'mtls'
         ? { ca: values?.ca ?? s.ca, cert: values?.cert, key: values?.key, ...(s.insecureSkipVerify && { insecureSkipVerify: true }) }
-        : { ...(s.tls ?? { ca: s.ca }), ...(s.insecureSkipVerify && { insecureSkipVerify: true }) };
+        : transportTls(s);
       if (recipe) await authenticate(s, recipe, values!, url, req, body, headers, timeoutMs);
       if (!read) guardHeaders(headers, guards);
     }
     if (!hop) await guards.beforeSend?.();
-    const response = await send(s, url, req.method, headers, body, signal, tls).catch(error => {
-      const cause = error?.cause ?? error;
-      if (cause?.code === 'UND_ERR_CONNECT_TIMEOUT' || (['connect', 'getaddrinfo'].includes(cause?.syscall) &&
-          ['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH'].includes(cause.code)))
-        throw Error('CONNECT_FAILED');
-      throw error;
-    });
+    const response = await send(s, url, req.method, headers, body, signal, tls);
     const { status } = response;
     if (status === 401 && trusted && recipe && 'tokenUrl' in recipe)
       invalidateOAuth2TokenFor(recipe, values!, tls, headers.get('authorization')?.slice(7) ?? '');
     if (read && status >= 300 && status < 400 && status !== 304) {
       await response.body?.cancel();
-      if (guards.rejectRedirects) return { status, data: null };
       const location = response.headers.get('location');
       if (s.allowRedirects === false || hop >= 3 || ![301, 302, 303, 307, 308].includes(status) ||
           !location || /[\\\x00-\x1f\x7f]/.test(location)) throw Error('REDIRECT_DENIED');
       const next = URL.parse(location, url);
       if (!next || !['https:', 'http:'].includes(next.protocol) || next.username || next.password ||
           !isPermittedKeyringOrigin(next.origin, s)) throw Error('REDIRECT_DENIED');
-      if (next.origin === base.origin) {
-        if (!trusted) throw Error('REDIRECT_DENIED');
-        checkedPath(next.pathname);
-      } else {
-        if (s.allowRedirects !== true) throw Error('REDIRECT_DENIED');
-        trusted = false;
-        checkedPath(next.pathname);
-      }
+      const same = next.origin === base.origin;
+      if (same ? !trusted : s.allowRedirects !== true) throw Error('REDIRECT_DENIED');
+      checkedPath(next.pathname);
+      trusted = same;
       url = next;
       continue;
     }
-    if (req.method === 'HEAD' || status < 200 || status === 204 || status === 205 || status === 304) {
-      await response.body?.cancel();
-      return { status, headers: response.headers, data: null };
-    }
-    const limit = s.maxResponseBytes ?? (2 << 20);
-    if (!response.ok) return errorResponse(response, limit, req.responseMode === 'text', s, s.allSecrets);
-    if (req.responseMode === 'base64') {
-      const bytes = await responseBytes(response, limit);
-      const secrets = binarySecrets ? [...s.allSecrets, ...binarySecrets()] : s.allSecrets;
-      return { status, headers: response.headers, data: scrubBytes(bytes, secrets).toString('base64') };
-    }
-    if (req.responseMode === 'tail') return { status, headers: response.headers, ...await readTail(response, limit, s.allSecrets) };
-    const raw = (await responseBytes(response, limit)).toString('utf8');
-    let data: unknown = raw || null;
-    if ((raw || req.responseMode === 'json') && req.responseMode !== 'text') {
-      try { data = parseSafeJson(raw, s); }
-      catch (error) {
-        if (read && (req.responseMode === 'json' || !(error instanceof SyntaxError))) throw Error('INVALID_RESPONSE');
-      }
-    }
-    return { status, headers: response.headers, data };
+    return readResponse(response, req.method, req.responseMode, s, binarySecrets);
   }
 }
 

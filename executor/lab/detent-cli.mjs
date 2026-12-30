@@ -4,62 +4,27 @@ import { lstatSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, join, resolve } from 'node:path';
 import { request as http } from 'node:http';
 import { request as https } from 'node:https';
-import { URL } from 'node:url';
+import { text as readText } from 'node:stream/consumers';
 
 const token = process.env.DETENT_GATEWAY_TOKEN;
 const base = URL.parse(process.env.DETENT_GATEWAY_URL ?? '');
-const usage = 'detent --help | schema [TOPIC [ACTION]] | services | status [PROPOSAL_ID] | cancel PROPOSAL_ID | read-mark | watch (list | add JSON|@file | cancel ID) | (http|git|ssh|sql|cli) SERVICE ...';
-const helpText = [
-  'Usage: ' + usage,
-  '',
-  'Discovery & inspection:',
-  '  detent services                List approved services visible to this session',
-  '  detent schema [TOPIC [ACTION]] Inspect request, meta, watch, governance or a carrier (e.g. git push_files)',
-  '  detent status [PROPOSAL_ID]     List visible proposals in this room or fetch one status or receipt',
-  '  detent cancel PROPOSAL_ID       Withdraw an unbound gated proposal created in this turn',
-  '  detent read-mark               Show session taint/read mark',
-  '',
-  'Carriers (pass JSON inline or as @/path/to/file.json):',
-  '  detent http SERVICE METHOD /path [--query k=v ...] [--header k:v ...]',
-  '         [--data JSON|@file | --data-raw TEXT|@file | --multipart name=value ...]',
-  '         [--content-type TYPE] [--response-mode auto|json|text|tail|base64] [--output FILE]',
-  '         [--read-only] [meta flags]',
-  '         Repeat --multipart for fields or name=@file[;type=MIME]. Omit --content-type for multipart.',
-  '         --output defaults to base64 and saves only successful downloads.',
-  '         Note: pass query params with --query k=v (do NOT append ?k=v to /path).',
-  '         Safe response headers (e.g. etag, last-modified, content-type, link) are returned in .headers.',
-  '  detent git SERVICE api_get --json JSON|@file [--response-mode auto|json|text|base64] [--output FILE]',
-  '         detent services lists the provider and apiPathPrefix for each Git service.',
-  '         JSON: {"path":"/projects/42/...","query":{"per_page":"20"}} (path is relative to service apiPathPrefix; omit /api/v4)',
-  '  detent git SERVICE ACTION --json JSON|@file [meta flags]',
-  '         Actions: api_get, create_branch, push_files, open_mr, update_mr, merge_mr,',
-  '                  create_tag, create_release, trigger_pipeline, retry_pipeline,',
-  '                  configure_webhook, create_project, delete_branch',
-  '  detent ssh SERVICE COMMAND [--host H] [--asset ID] [--account A] [--mint-params JSON]',
-  '         [--stdin TEXT|@file] [--read-only] [meta flags]',
-  '  detent sql SERVICE SQL [--params JSON]',
-  '  detent cli SERVICE [--env k=v ...] [--cwd DIR] [--bundle DIR] [--stdin TEXT|@file] [--read-only] [meta flags] -- ARG...',
-  '         --bundle freezes up to 256 files (4 MiB text or 3 MiB binary each, 16 MiB total). No symlinks, empty directories or .git.',
-  '',
-  'Meta flags (for http/git/ssh/cli; optional):',
-  '  --summary TEXT --project NAME --environment ENV --target-scope SCOPE --rollback TEXT --idempotency-key KEY',
-  '  Use the governance project name from context.json hub.projects, not the numeric GitLab projectId.',
-  '  --env ENV is an alias except on cli. Use @@ for literal @ in text and multipart values.',
-  '  --precheck  \'{"carrier":"http","serviceId":"SVC","path":"/state","expectedEtag":"\\"rev-1\\""}\'',
-  '              (also supports query, jsonPointer, expectedValue)',
-  '  --reconcile \'{"carrier":"http","serviceId":"SVC","path":"/state","statusPointer":"/version","successValues":["1.1.0"],"failureValues":["1.0.0"]}\'',
-  '              (also supports query, matchPointer, matchValue)',
-  '',
-  'Watches:',
-  '  detent watch list | detent watch add JSON|@file | detent watch cancel ID',
-  '',
-  'Approval flow:',
-  '  For {"outcome":"gated","proposalId":...,...}, verify project, environment and resourceScope.',
-  '  awaitingTurnExit: true means the approval card is published after the current turn exits.',
-  '  Humans simply reply 同意 / 批准 / approve (or 拒绝 / reject [reason]) without any short code.',
-  '  If you chose the wrong target, run detent cancel <proposalId> before submitting the corrected call.',
-  '  Never sleep or poll detent status for a newly gated proposal in the same turn.',
-].join('\n') + '\n';
+const helpText = `detent services (Git provider and apiPathPrefix) | detent schema [TOPIC [ACTION]]
+detent status [ID] | cancel ID | read-mark | watch list|add JSON|cancel ID
+detent http SERVICE METHOD /path [--query k=v] [--header k:v] [--content-type TYPE]
+  [--data JSON | --data-raw TEXT | --multipart name=value|name=@file[;type=MIME]]
+detent git SERVICE ACTION --json JSON (e.g. api_get, push_files, merge_mr)
+  api_get path is relative to service apiPathPrefix; omit /api/v4
+HTTP and api_get support --response-mode auto|json|text|base64 and --output FILE (defaults to base64). HTTP also supports tail.
+detent ssh SERVICE COMMAND [--host H --asset ID --account A --mint-params JSON]
+detent sql SERVICE SQL [--params JSON]
+detent cli SERVICE [--env k=v --cwd DIR --bundle DIR] -- ARG...
+Use @file for JSON or --stdin TEXT (ssh/cli), @@ for literal @. HTTP, ssh and cli accept --read-only.
+Metadata except SQL: --summary TEXT --project NAME --environment ENV --target-scope SCOPE
+  --rollback TEXT --idempotency-key KEY --precheck JSON --reconcile JSON (metadata only)
+For {"outcome":"gated"} verify the target or cancel before leaving the turn.
+awaitingTurnExit: true means the card posts after exit. Humans reply 同意 or 拒绝.
+Never sleep or poll for a new approval in the same turn.
+`;
 function text(value) {
   if (value.startsWith('@@')) return value.slice(1);
   return value.startsWith('@') ? readFileSync(value.slice(1), 'utf8') : value;
@@ -68,19 +33,6 @@ const json = value => JSON.parse(text(value));
 
 function requireArg(ok) {
   if (!ok) throw Error('INVALID_ARGUMENT');
-}
-
-function splitPathQuery(rawPath, query) {
-  const q = rawPath.indexOf('?');
-  if (q < 0) return { path: rawPath, query };
-  const path = rawPath.slice(0, q);
-  const merged = Object.create(null);
-  for (const [k, v] of new URLSearchParams(rawPath.slice(q + 1))) merged[k] = v;
-  if (query !== undefined) {
-    requireArg(query && typeof query === 'object' && !Array.isArray(query));
-    Object.assign(merged, query);
-  }
-  return { path, ...(Object.keys(merged).length > 0 || query !== undefined ? { query: merged } : {}) };
 }
 
 function multipart(spec) {
@@ -145,151 +97,103 @@ function parse([carrier, ...args]) {
     return carrier === 'status' ? { path: '/v1/receipt/' + id } : { method: 'POST', path: '/v1/cancel/' + id };
   }
   if (carrier === 'watch') {
-    const sub = args.shift();
-    if (sub === 'list') { requireArg(!args.length); return { method: 'GET', path: '/v1/watches' }; }
-    if (sub === 'cancel') {
-      const watchId = args.shift();
-      requireArg(!args.length && watchId && /^[\w.-]{1,128}$/.test(watchId));
-      return { method: 'DELETE', path: '/v1/watches/' + watchId };
-    }
-    if (sub === 'add') {
-      requireArg(args.length === 1);
-      const parsed = json(args[0]);
-      const watches = Array.isArray(parsed) ? parsed : [parsed];
-      return { method: 'POST', path: '/v1/watches', body: { watches } };
-    }
-    throw Error('UNKNOWN_COMMAND');
+    const [sub, value] = args;
+    const path = '/v1/watches';
+    if (sub === 'list' && args.length === 1) return { path };
+    requireArg(args.length === 2);
+    if (sub === 'add') return { path, body: { watches: [].concat(json(value)) } };
+    requireArg(sub === 'cancel' && /^[\w.-]{1,128}$/.test(value));
+    return { method: 'DELETE', path: path + '/' + value };
   }
   const serviceId = args.shift();
   requireArg(serviceId && /^[\w.-]+$/.test(serviceId));
-  const request = { carrier, serviceId };
-  const local = {};
-  const meta = {};
-  const flags = new Map();
-  function option(flag, key, convert = String, dest = request) {
+  let request = { carrier, serviceId };
+  const meta = {}, local = {}, flags = new Map();
+  function option(flag, key = flag, convert = String, dest = request) {
     flags.set('--' + flag, () => {
       requireArg(args.length && !Object.hasOwn(dest, key));
       dest[key] = convert(args.shift());
     });
   }
-  function pairs(flag, key, separator) {
+  function pairs(flag, key = flag, separator = '=') {
     flags.set('--' + flag, () => {
       const entries = request[key] ??= Object.create(null);
       do {
-        const value = args.shift();
-        const pos = value.indexOf(separator);
-        requireArg(pos > 0);
-        const name = value.slice(0, pos).trim();
-        requireArg(name && !Object.hasOwn(entries, name));
+        const value = args.shift(), pos = value.indexOf(separator);
+        const name = value.slice(0, pos).trim(), field = value.slice(pos + 1);
+        requireArg(pos > 0 && name && !Object.hasOwn(entries, name));
         if (key === 'headers') requireArg(!/^(?:authorization|proxy-authorization|cookie|private-token|x-api-key)$/i.test(name));
-        entries[name] = separator === ':' ? value.slice(pos + 1).trim() : value.slice(pos + 1);
+        entries[name] = separator === ':' ? field.trim() : field;
       } while (args.length && !args[0].startsWith('--'));
     });
   }
   if (carrier !== 'sql') {
-    option('summary', 'summary', String, meta);
-    option('project', 'project', String, meta);
-    option('precheck', 'precheck', json, meta);
-    option('reconcile', 'reconcile', json, meta);
-    option('rollback', 'rollbackHint', String, meta);
-    option('idempotency-key', 'idempotencyKey', String, meta);
-    option('environment', 'environment', String, meta);
-    option('target-scope', 'targetScope', String, meta);
-    if (carrier !== 'cli') option('env', 'environment', String, meta);
+    const names = { summary: 'summary', project: 'project', environment: 'environment', rollback: 'rollbackHint',
+      'idempotency-key': 'idempotencyKey', 'target-scope': 'targetScope' };
+    if (carrier !== 'cli') names.env = 'environment';
+    for (const [flag, key] of Object.entries(names)) option(flag, key, String, meta);
+    for (const key of ['precheck', 'reconcile']) option(key, key, json, meta);
   }
   if (['http', 'ssh', 'cli'].includes(carrier)) flags.set('--read-only', () => { request.readOnly = true; });
   if (carrier === 'ssh' || carrier === 'cli') option('stdin', 'stdin', text);
-  switch (carrier) {
-    case 'http':
-      request.method = args.shift().toUpperCase();
-      request.path = args.shift();
-      requireArg(/^(GET|HEAD|POST|PUT|PATCH|DELETE)$/.test(request.method) && request.path.startsWith('/'));
-      pairs('query', 'query', '=');
-      pairs('header', 'headers', ':');
-      option('data', 'body', json);
-      option('data-raw', 'body', text);
-      flags.set('--multipart', () => {
-        requireArg(args.length);
-        (request.multipart ??= []).push(multipart(args.shift()));
-      });
-      option('output', 'output', String, local);
-      option('content-type', 'contentType');
-      option('response-mode', 'responseMode', value => {
-        requireArg(['auto', 'json', 'text', 'tail', 'base64'].includes(value));
-        return value;
-      });
-      break;
-    case 'git':
-      request.action = args.shift();
-      requireArg(request.action && !request.action.startsWith('--'));
-      option('json', 'fields', json);
-      if (request.action === 'api_get') {
-        option('output', 'output', String, local);
-        option('response-mode', 'responseMode', value => {
-          requireArg(['auto', 'json', 'text', 'base64'].includes(value));
-          return value;
-        });
-      }
-      break;
-    case 'ssh':
-      request.command = args.shift();
-      requireArg(request.command);
-      option('host', 'targetHost');
-      option('asset', 'assetId');
-      option('account', 'account');
-      option('mint-params', 'mintParams', json);
-      break;
-    case 'sql':
-      request.sql = args.shift();
-      requireArg(request.sql);
-      option('params', 'params', json);
-      break;
-    case 'cli': {
-      const split = args.indexOf('--');
-      requireArg(split >= 0);
-      request.args = args.splice(split).slice(1);
-      pairs('env', 'env', '=');
-      option('cwd', 'cwd');
-      option('bundle', 'bundle', bundle);
-      break;
-    }
-    default: throw Error('UNKNOWN_COMMAND');
+  if (carrier === 'http') {
+    request.method = args.shift().toUpperCase();
+    request.path = args.shift();
+    requireArg(/^(GET|HEAD|POST|PUT|PATCH|DELETE)$/.test(request.method) && request.path.startsWith('/'));
+    pairs('query');
+    pairs('header', 'headers', ':');
+    option('data', 'body', json);
+    option('data-raw', 'body', text);
+    option('content-type', 'contentType');
+    flags.set('--multipart', () => (request.multipart ??= []).push(multipart(args.shift())));
+  } else if (carrier === 'git') {
+    request.action = args.shift();
+    requireArg(request.action && !request.action.startsWith('--'));
+    option('json', 'fields', json, local);
+  } else if (carrier === 'ssh') {
+    requireArg(request.command = args.shift());
+    option('host', 'targetHost');
+    option('asset', 'assetId');
+    option('account');
+    option('mint-params', 'mintParams', json);
+  } else if (carrier === 'sql') {
+    requireArg(request.sql = args.shift());
+    option('params', 'params', json);
+  } else {
+    const split = args.indexOf('--');
+    requireArg(carrier === 'cli' && split >= 0);
+    request.args = args.splice(split).slice(1);
+    pairs('env');
+    option('cwd');
+    option('bundle', 'bundle', bundle);
   }
-  while (args.length) {
-    const handle = flags.get(args.shift());
-    requireArg(handle);
-    handle();
+  const download = carrier === 'http' || request.action === 'api_get';
+  if (download) {
+    option('output', 'output', String, local);
+    option('response-mode', 'responseMode');
   }
+  while (args.length) flags.get(args.shift())();
+  const { fields, output } = local;
   if (carrier === 'git') {
-    let fields = request.fields;
     requireArg(fields && typeof fields === 'object' && !Array.isArray(fields));
-    delete request.fields;
-    if (request.action === 'api_get' && typeof fields.path === 'string') {
-      const trimmed = fields.path.trim();
-      if (trimmed) {
-        const normalized = trimmed.startsWith('/') ? trimmed : '/' + trimmed;
-        const split = splitPathQuery(normalized, fields.query);
-        fields = { ...fields, path: split.path, ...(split.query !== undefined ? { query: split.query } : {}) };
-      }
-    }
-    requireArg(fields.responseMode === undefined || request.action === 'api_get' && request.responseMode === undefined);
-    if (local.output !== undefined) {
-      requireArg(local.output);
-      request.responseMode ??= fields.responseMode ?? 'base64';
-    }
-    return { path: '/v1/dispatch', body: { request: { ...fields, ...request }, meta }, ...local };
+    requireArg(fields.responseMode === undefined || download && request.responseMode === undefined);
+    request = { ...fields, ...request };
+    if (download && typeof request.path === 'string') request.path = request.path.trim().replace(/^(?!\/|$)/, '/');
   }
-  if (carrier === 'http' && typeof request.path === 'string') {
-    const split = splitPathQuery(request.path, request.query);
-    request.path = split.path;
-    if (split.query !== undefined) request.query = split.query;
+  if (download && request.path?.includes('?')) {
+    const q = request.path.indexOf('?'), { query } = request;
+    requireArg(query === undefined || query && typeof query === 'object' && !Array.isArray(query));
+    request.query = { ...Object.fromEntries(new URLSearchParams(request.path.slice(q + 1))), ...query };
+    request.path = request.path.slice(0, q);
   }
   if (request.multipart) requireArg(request.body === undefined && request.contentType === undefined);
-  if (local.output !== undefined) {
-    requireArg(local.output);
+  if (output !== undefined) {
+    requireArg(output);
     request.responseMode ??= 'base64';
   }
-  return { path: '/v1/dispatch', body: { request, meta }, ...local };
+  if (request.responseMode !== undefined) requireArg(['auto', 'json', 'text', 'base64'].includes(request.responseMode) ||
+    carrier === 'http' && request.responseMode === 'tail');
+  return { path: '/v1/dispatch', body: { request, meta }, output };
 }
 
 async function send({ method, path, body }) {
@@ -303,24 +207,13 @@ async function send({ method, path, body }) {
     req.setTimeout(660_000, () => req.destroy(Error('GATEWAY_TIMEOUT')));
     req.end(body && JSON.stringify(body));
   });
-  response.setEncoding('utf8');
-  let raw = '';
-  for await (const chunk of response) raw += chunk;
-  let parsed = null;
-  if (raw) {
-    try { parsed = JSON.parse(raw); }
-    catch {
-      if (response.statusCode < 400 || response.statusCode >= 500) throw Error('GATEWAY_HTTP_ERROR');
-      parsed = { error: 'REQUEST_REJECTED' };
-    }
-  }
-  if (response.statusCode >= 400 && response.statusCode < 500) {
-    return { __clientError: true, status: response.statusCode, data: parsed };
-  }
-  if (response.statusCode < 200 || response.statusCode >= 300) {
-    throw Error('GATEWAY_HTTP_ERROR');
-  }
-  return parsed;
+  const status = response.statusCode, clientError = status >= 400 && status < 500;
+  if (!clientError && (status < 200 || status >= 300)) throw Error('GATEWAY_HTTP_ERROR');
+  const raw = await readText(response);
+  if (!clientError) return raw ? JSON.parse(raw) : null;
+  let data;
+  try { data = JSON.parse(raw); } catch { /* Never print raw gateway errors. */ }
+  return { __clientError: true, status, data };
 }
 
 function scrub(text) {
@@ -384,10 +277,8 @@ async function main() {
     if (result?.outcome === 'gated') {
       const { outcome, tier, proposal, autoApproved, receipt } = result;
       print({ outcome, tier, status: 'gated', proposalId: proposal?.id ?? result.proposalId ?? receipt?.proposalId,
-        ...(proposal?.project && { project: proposal.project }),
-        ...(proposal?.environment && { environment: proposal.environment }),
-        ...(proposal?.resourceScope && { resourceScope: proposal.resourceScope }),
-        ...(proposal?.minApprovers !== undefined && { minApprovers: proposal.minApprovers }),
+        project: proposal?.project, environment: proposal?.environment, resourceScope: proposal?.resourceScope,
+        minApprovers: proposal?.minApprovers,
         ...(!receipt && { awaitingTurnExit: true }),
         autoApproved, receipt });
     } else {

@@ -7,12 +7,11 @@ import { expect, it, vi, type TestContext } from 'vitest';
 import { ledgerFixture } from './ledger-fixture.ts';
 import { renderApprovalCard, renderReceiptCard } from '../cards.ts';
 import { gatewayActionRequestSchema, gatewayCallMetaSchema, hubGovernanceSchema, matchesBranchPattern, type ActionProposal, type GatewayActionRequest,
-  type GatewayCallMeta, type PrecheckSpec, type ReconcileSpec, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
+  type GatewayCallMeta, type ReconcileSpec, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
 import { authorityFromVerifier } from '../gateway/authority.ts';
 import { classifySqlError, resolveSqlSsl } from '../exchange/sql.ts';
-import { executeHttpExchange, scrub } from '../exchange/http.ts';
+import { scrub } from '../exchange/http.ts';
 import { executeCli, type CliRunner } from '../exchange/cli.ts';
-import { executeGitAction } from '../gateway/git.ts';
 import { classifyRequest, isRead, isStrictRead } from '../gateway/classifier.ts';
 import { RatchetGateway, type GatewayOptions } from '../gateway/engine.ts';
 import { createGatewaySocketHandler, startGatewaySocketServer } from '../gateway/socket-server.ts';
@@ -149,23 +148,24 @@ it('returns only safe SQL reasons and logs no driver message or query', async ct
     const result = await gateway.dispatch(owner, 's', sql('SELECT 1'));
     expect(result).toEqual({ tier: 'DENY', outcome: 'denied', reason });
     expect(warn).toHaveBeenCalledExactlyOnceWith('GATEWAY_EXCHANGE_FAILED',
-      JSON.stringify({ serviceId: 'sql', carrier: 'sql', read: true, reason, code: reason }));
+      JSON.stringify({ serviceId: 'sql', carrier: 'sql', read: true, reason }));
     warn.mockClear();
   }
   expect(sqlRunner).toHaveBeenCalled();
 });
 
 it.for([
-  ['secret_token_123', 'UNKNOWN'], ['SQL_AUTH_FAILED', 'UNKNOWN'], ['ECONNRESET', 'ECONNRESET'],
-])('restricts driver diagnostics and never promotes driver code %s to a deny reason', async ([driverCode, code], ctx) => {
+  ['secret_token_123', 'EXCHANGE_FAILED'], ['SQL_AUTH_FAILED', 'SQL_AUTH_FAILED'],
+  ['A', 'EXCHANGE_FAILED'], ['A'.repeat(49), 'EXCHANGE_FAILED'], ['ERR_42', 'ERR_42'], ['ECONNRESET', 'ECONNRESET'],
+])('returns only bounded uppercase diagnostic codes for %s', async ([driverCode, code], ctx) => {
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const { gateway } = setup(ctx, { fetch: async () => {
     throw Object.assign(Error('transport failed'), { code: driverCode });
   } });
   const result = await gateway.dispatch(owner, 's', http());
-  expect(result).toEqual({ tier: 'DENY', outcome: 'denied', reason: 'EXCHANGE_FAILED' });
+  expect(result).toEqual({ tier: 'DENY', outcome: 'denied', reason: code });
   expect(warn).toHaveBeenCalledExactlyOnceWith('GATEWAY_EXCHANGE_FAILED',
-    JSON.stringify({ serviceId: 'api', carrier: 'http', read: true, reason: 'EXCHANGE_FAILED', code }));
+    JSON.stringify({ serviceId: 'api', carrier: 'http', read: true, reason: code }));
   expect(JSON.stringify(warn.mock.calls)).not.toContain('secret_token_123');
 });
 
@@ -179,11 +179,10 @@ it('exposes only proven read connection failures and logs nested reset codes wit
     expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ outcome: 'denied', reason: 'CONNECT_FAILED' });
   }
   fetch.mockRejectedValueOnce(Error('private details', { cause: { code: 'ECONNRESET' } }));
-  expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ reason: 'EXCHANGE_FAILED' });
-  expect(warn).toHaveBeenLastCalledWith('GATEWAY_EXCHANGE_FAILED', expect.stringContaining('ECONNRESET'));
+  expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ reason: 'ECONNRESET' });
   fetch.mockRejectedValueOnce(new DOMException('The operation was aborted due to timeout', 'TimeoutError'));
   expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ reason: 'EXCHANGE_FAILED' });
-  expect(warn).toHaveBeenLastCalledWith('GATEWAY_EXCHANGE_FAILED', expect.stringContaining('UPSTREAM_TIMEOUT'));
+  expect(warn).toHaveBeenLastCalledWith('GATEWAY_EXCHANGE_FAILED', expect.stringContaining('EXCHANGE_FAILED'));
   expect(JSON.stringify(warn.mock.calls)).not.toContain('private details');
 });
 
@@ -215,7 +214,7 @@ it('reports a missing SSH mint parameter without contacting the issuer', async c
   expect(await gateway.dispatch(owner, 's', ssh('uptime'))).toEqual({ outcome: 'denied', tier: 'DENY', reason });
   expect(fetch).not.toHaveBeenCalled();
   expect(warn).toHaveBeenCalledExactlyOnceWith('GATEWAY_EXCHANGE_FAILED',
-    JSON.stringify({ serviceId: 'ssh', carrier: 'ssh', read: true, reason, code: reason }));
+    JSON.stringify({ serviceId: 'ssh', carrier: 'ssh', read: true, reason }));
 });
 
 async function propose(gateway: GatewayService, meta: GatewayCallMeta = {}, req = http('POST')) {
@@ -395,14 +394,12 @@ it('blocks a new ancestor hold between approval and commit', async ctx => {
   expect(await gateway.dispatch(owner, 's', http('POST'), { targetScope: 'other' })).toMatchObject({ tier: 'DENY' });
 });
 
-it('never repeats an ambiguous send, even across restart, and requires affirmative read-back evidence', async ctx => {
-  let writes = 0, state = 'running';
-  const { gateway, options, events } = setup(ctx, { fetch: async (_, init) => {
-    if (init?.method === 'GET') return Response.json({ state, id: 17 });
-    writes++;
+it('never repeats an ambiguous send or accepts caller-defined evidence after restart', async ctx => {
+  const fetch = vi.fn(async () => {
     events.push('send');
     throw Error('transport ' + env.WRITE_TOKEN);
-  } });
+  });
+  const { gateway, options, events } = setup(ctx, { fetch });
   const p = await propose(gateway, { reconcile: { carrier: 'http', serviceId: 'api', path: '/jobs/17',
     matchPointer: '/id', matchValue: 17, statusPointer: '/state', successValues: ['ok'], failureValues: ['failed'] } });
   const grant = await approve(gateway, p);
@@ -413,19 +410,24 @@ it('never repeats an ambiguous send, even across restart, and requires affirmati
   const restarted = new RatchetGateway(options);
   expect(await restarted.commit(p.id, grant)).toEqual(first);
   expect(await restarted.reconcile(p.effectId)).toEqual(first);
-  state = 'ok';
-  const confirmed = await restarted.reconcile(p.effectId);
-  expect(confirmed).toMatchObject({ status: 'confirmed', appliedCount: 1, ledgerSeq: 1 });
-  expect(restarted.sessionReadMark('session')).toMatchObject({
-    lastConfirmedProposalId: p.id, lastConfirmedMutationAt: confirmed.executedAt,
+  expect(await gateway.receipt(p.id)).toEqual(first);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(events).toEqual(['prepare', 'mark', 'send']);
+});
+
+it('serializes voting across instances and releases the key after a failed vote', async ctx => {
+  const { options, dir } = setup(ctx);
+  const peer = new Seals(dir, signingKey);
+  const order: number[] = [];
+  const first = options.seals.voting('one', async () => {
+    order.push(1);
+    await peer.voting('two', async () => { order.push(2); });
+    throw Error('FAILED');
   });
-  expect(gateway.sessionReadMark('session')).toBeUndefined();
-  expect(await gateway.receipt(p.id)).toEqual(confirmed);
-  expect(gateway.sessionReadMark('session')).toEqual(restarted.sessionReadMark('session'));
-  expect(await gateway.commit(p.id, grant)).toEqual(confirmed);
-  expect(gateway.sessionReadMark('session')).toEqual(restarted.sessionReadMark('session'));
-  expect(writes).toBe(1);
-  expect(events).toEqual(['prepare', 'mark', 'send', 'settle']);
+  const second = peer.voting('one', async () => { order.push(3); });
+  await expect(first).rejects.toThrow('FAILED');
+  await second;
+  expect(order).toEqual([1, 2, 3]);
 });
 
 it('defers eligible policy execution only when explicitly requested', async ctx => {
@@ -921,15 +923,15 @@ it('seals a rejection after a partial vote against human and delegated approvals
   await expect(gateway.rejectVote(another.id, 'two')).rejects.toThrow('ALREADY_AUTHORIZED');
 });
 
-it('rejects unknown webhook event keys such as notes_events at schema validation time', () => {
+it('accepts boolean webhook event maps without a hardcoded key allowlist', () => {
   expect(gatewayActionRequestSchema.safeParse({
     carrier: 'git', serviceId: 'gitlab', action: 'configure_webhook', repo: 1,
-    url: 'https://example.org/hook', events: { notes_events: true },
-  }).success).toBe(false);
-  expect(gatewayActionRequestSchema.safeParse({
-    carrier: 'git', serviceId: 'gitlab', action: 'configure_webhook', repo: 1,
-    url: 'https://example.org/hook', events: { note_events: true, pipeline_events: true },
+    url: 'https://example.org/hook', events: { note_events: true, pipeline_events: true, custom_events: false },
   }).success).toBe(true);
+  expect(gatewayActionRequestSchema.safeParse({
+    carrier: 'git', serviceId: 'gitlab', action: 'configure_webhook', repo: 1,
+    url: 'https://example.org/hook', events: { note_events: 'yes' },
+  }).success).toBe(false);
 });
 
 it('preserves literal XML across chunks of a fence nested in a quoted list', async ctx => {

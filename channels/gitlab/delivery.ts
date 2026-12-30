@@ -49,7 +49,7 @@ function matchesAudience(c: ActionProposal, level: Classification) {
   return c.owner.channel !== 'gitlab' || restricted(c)
     ? visible(c.level, level) && visible(c.owner.audience, level) : level === c.owner.audience;
 }
-function destination(c: ActionProposal, s: Settings, location?: ApprovalLocation) {
+async function checkLocation(c: ActionProposal, s: Settings, location?: ApprovalLocation) {
   const topic = parent(c, s);
   if (!location) {
     if (!topic || restricted(c)) throw Error('MISSING_APPROVAL_LOCATION');
@@ -61,22 +61,22 @@ function destination(c: ActionProposal, s: Settings, location?: ApprovalLocation
     if (!restricted(c) || projectId !== s.projectId || kind !== 'issue') throw Error('WRONG_TOPIC');
   } else if (projectId !== s.projectId && !s.allowedProjectIds?.(projectId)) throw Error('WRONG_TOPIC');
   if (kind !== 'issue' && kind !== 'mr') throw Error('WRONG_TOPIC');
-  const approvalTopic: Topic = { kind, iid: z.int().positive().parse(Number(location.topic.iid)) };
-  return { projectId, topic: approvalTopic, internal: false };
+  const target: Topic = { kind, iid: z.int().positive().parse(Number(location.topic.iid)) };
+  const issue = kind === 'issue' ? await s.client.getIssue(projectId, target.iid) : undefined;
+  const item = issue ?? await s.client.getMergeRequest(projectId, target.iid);
+  const audience = await s.client.resolveWriteAudience(projectId, target);
+  if (item.iid !== target.iid || item.project_id !== undefined && item.project_id !== projectId ||
+      (restricted(c) || c.owner.audience === 'restricted') && issue?.confidential !== true ||
+      !audience.verified || !matchesAudience(c, audience.level)) throw Error('WRONG_AUDIENCE');
+  return { projectId, topic: target, internal: false };
 }
 
-async function checkLocation(c: ActionProposal, s: Settings, location?: ApprovalLocation) {
-  const dest = destination(c, s, location);
-  if (location) {
-    const issue = dest.topic.kind === 'issue' ? await s.client.getIssue(dest.projectId, dest.topic.iid) : undefined;
-    const item = issue ?? await s.client.getMergeRequest(dest.projectId, dest.topic.iid);
-    const a = await s.client.resolveWriteAudience(dest.projectId, dest.topic);
-    if (item.iid !== dest.topic.iid || item.project_id !== undefined && item.project_id !== dest.projectId ||
-        (restricted(c) || c.owner.audience === 'restricted') && issue?.confidential !== true ||
-        !a.verified || !matchesAudience(c, a.level))
-      throw Error('WRONG_AUDIENCE');
-  }
-  return dest;
+type Destination = Awaited<ReturnType<typeof checkLocation>>;
+function matchesRoom(c: ActionProposal, thread: ApprovalThread, room: Partition, dest: Destination) {
+  return room.channel === 'gitlab' && Number(room.projectId) === dest.projectId &&
+    (room.threadScope === 'timeline' || room.threadScope === 'discussion/' + thread.id) &&
+    room.topic === dest.topic.kind + '/' + dest.topic.iid && room.permissionDomain === c.owner.permissionDomain &&
+    matchesAudience(c, room.audience) && room.internal === dest.internal;
 }
 
 function signedRoot(n: Note, c: ActionProposal, s: Settings) {
@@ -90,37 +90,43 @@ function signedRoot(n: Note, c: ActionProposal, s: Settings) {
 const isEligibleApprover = (c: ActionProposal, speaker: string) =>
   c.eligibleApprovers.length === 0 || c.eligibleApprovers.includes(speaker);
 
-// Re-read GitLab on every use. A webhook only identifies the source to inspect.
-export function gitlabAuthority(settings: Settings): Authority {
-  return verifyDecision(settings, 'approve');
+function readDecision(c: ActionProposal, s: Settings, dest: Destination, thread: ApprovalThread,
+  discussion: Awaited<ReturnType<GitLabClient['getDiscussion']>>, note: Note | undefined, id: number, speaker: number) {
+  const { projectId, topic, internal } = dest;
+  const card = discussion.notes.find(n => n.id === thread.root);
+  if (discussion.id !== thread.id || discussion.individual_note !== false || !card || !signedRoot(card, c, s) ||
+      !note || note.id !== id || id <= card.id || note.author.id !== speaker || note.system !== false ||
+      internalNote(note) !== internal || note.noteable_iid !== undefined && note.noteable_iid !== topic.iid ||
+      note.noteable_type !== undefined && note.noteable_type !== (topic.kind === 'issue' ? 'Issue' : 'MergeRequest') ||
+      note.project_id !== undefined && note.project_id !== projectId) return;
+  const decision = parseApprovalReply(note.body);
+  if (decision?.kind === 'approve' && decision.reason !== undefined && decision.reason !== c.id) return;
+  return decision;
 }
 
-function verifyDecision(settings: Settings, expectedKind: Decision, reason?: string): Authority {
-  return async (c, thread, raw) => {
-    const { client, botId } = settings;
-    const { id, speaker, proposalId } = source.parse(JSON.parse(raw));
-    if (proposalId !== undefined && proposalId !== c.id) throw Error('UNVERIFIED_DECISION');
-    const { projectId, topic, internal } = await checkLocation(c, settings, thread.approvalLocation);
-    if (speaker === botId || !await client.humanMember(projectId, speaker, settings.minApproverAccessLevel)) throw Error('NOT_HUMAN');
-    const audience = await client.resolveWriteAudience(projectId, topic, { internal,
-      discussionId: thread.id, sourceNoteId: id, speakerId: speaker });
-    if (!audience.verified || !matchesAudience(c, audience.level)) throw Error('WRONG_AUDIENCE');
-    const discussion = await client.getDiscussion(projectId, topic, thread.id);
-    const note = discussion.notes.find(n => n.id === id) ?? await client.getNote(projectId, topic, id);
-    const decision = note && parseApprovalReply(note.body);
-    const cardNote = discussion.notes.find(n => n.id === thread.root);
-    const meta = cardNote && signedRoot(cardNote, c, settings);
-    const expectedNoteableType = topic.kind === 'issue' ? 'Issue' : 'MergeRequest';
-    const sameNoteable = !!note && (note.noteable_iid === undefined || note.noteable_iid === topic.iid) &&
-      (note.noteable_type === undefined || note.noteable_type === expectedNoteableType) &&
-      (note.project_id === undefined || note.project_id === projectId);
-    if (discussion.id !== thread.id || discussion.individual_note !== false || !cardNote || !meta ||
-        !note || note.id !== id || note.author.id !== speaker || note.system !== false || !sameNoteable ||
-        internalNote(note) !== internal || id <= cardNote.id ||
-        !decision || decision.kind !== expectedKind ||
-        (expectedKind === 'approve' ? decision.reason !== undefined && decision.reason !== c.id : decision.reason !== reason)) throw Error('UNVERIFIED_DECISION');
-    return 'gitlab:' + speaker;
-  };
+// Selection is only a hint. Re-read the card and human response for each vote.
+async function verifyDecision(s: Settings, c: ActionProposal, thread: ApprovalThread, raw: string,
+  action: Decision, reason?: string, room?: Partition) {
+  const { id, speaker, proposalId } = source.parse(JSON.parse(raw));
+  if (proposalId !== undefined && proposalId !== c.id) throw Error('UNVERIFIED_DECISION');
+  const dest = await checkLocation(c, s, thread.approvalLocation);
+  if (room && !matchesRoom(c, thread, room, dest)) throw Error('WRONG_THREAD');
+  const { projectId, topic, internal } = dest;
+  if (speaker === s.botId || !await s.client.humanMember(projectId, speaker, s.minApproverAccessLevel)) throw Error('NOT_HUMAN');
+  const discussion = await s.client.getDiscussion(projectId, topic, thread.id);
+  const reply = discussion.notes.find(n => n.id === id);
+  const note = reply ?? await s.client.getNote(projectId, topic, id);
+  const decision = readDecision(c, s, dest, thread, discussion, note, id, speaker);
+  if (!decision || decision.kind !== action || action === 'reject' && decision.reason !== reason ||
+      !reply && (note.type || room && room.threadScope !== 'timeline')) throw Error('UNVERIFIED_DECISION');
+  const audience = await s.client.resolveWriteAudience(projectId, topic, { internal,
+    discussionId: reply ? thread.id : undefined, sourceNoteId: id, speakerId: speaker });
+  if (!audience.verified || !matchesAudience(c, audience.level)) throw Error('WRONG_AUDIENCE');
+  return { ...dest, speaker: 'gitlab:' + speaker };
+}
+
+export function gitlabAuthority(s: Settings): Authority {
+  return async (c, thread, raw) => (await verifyDecision(s, c, thread, raw, 'approve')).speaker;
 }
 
 export function parseMinApproverAccessLevel(raw?: string) {
@@ -142,21 +148,27 @@ export function gitlabApprovalVerifier(settings: Settings): ApprovalSourceVerifi
 export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
   onCardSettled: NonNullable<Settings['onCardSettled']> }, gateway: GatewayService) {
   const { client, cardKey, signingKey } = s;
-  const sourceNoteIds = new Map<string, number>();
-  const controlSeals = s.sealBackend ? new Seals(undefined, signingKey, {
-    backend: s.sealBackend, artifactStore: s.artifactStore, artifactDomain: s.artifactDomain,
-  }) : undefined;
+  const seals = s.sealBackend && new Seals(undefined, signingKey, { backend: s.sealBackend });
+  const pathFor = (c: ActionProposal) => join(s.receiptDir, refs(c, signingKey).turnRef);
+  const locked = <T>(key: string, run: (lease?: SealLockLease) => Promise<T>) =>
+    s.sealBackend?.withLock ? s.sealBackend.withLock(key, run) : run();
+  async function claim(key: string, data: unknown, path: string, body = '') {
+    try {
+      if (seals) await seals.putAsync(key, data);
+      else writeFileSync(path, body, { flag: 'wx', mode: 0o600, flush: true });
+      return true;
+    } catch (err) {
+      const { code, errno } = err as NodeJS.ErrnoException;
+      if (code === 'EEXIST' || code === 'ER_DUP_ENTRY' || errno === 1062) return false;
+      throw err;
+    }
+  }
   async function boundThread(id: string): Promise<ApprovalThread> {
     const thread = await gateway.thread(id);
     if (!thread) throw Error('WRONG_THREAD');
     return thread;
   }
   type Progress = { approvedCount: number; requiredCount: number };
-  const isDuplicateError = (err: unknown) => {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    const errno = (err as { errno?: number })?.errno;
-    return code === 'EEXIST' || code === 'ER_DUP_ENTRY' || errno === 1062;
-  };
   const card = (c: ActionProposal, registered: boolean, receipt?: ExecutionReceipt, progress?: Progress, time?: string) =>
     signedReply(receipt && receipt.status !== 'waiting'
       ? renderReceiptCard(c, receipt, cardKey) : renderApprovalCard(c, registered, cardKey, progress), {
@@ -166,64 +178,24 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
         ? receipt.status === 'confirmed' ? 'done' : 'blocked' : registered ? 'waiting_approval' : 'working',
     }, signingKey);
 
-  async function rememberSourceNoteId(c: ActionProposal, noteId?: number) {
-    if (noteId === undefined || !Number.isSafeInteger(noteId) || noteId <= 0) return;
-    sourceNoteIds.set(c.id, noteId);
-    if (controlSeals) {
-      if (!await controlSeals.hasAsync(c.id + '.source')) {
-        await controlSeals.putAsync(c.id + '.source', { noteId }).catch(err => {
-          if (!isDuplicateError(err)) throw err;
-        });
-      }
-      return;
-    }
-    const path = join(s.receiptDir, refs(c, signingKey).turnRef + '.source');
-    if (!existsSync(path)) {
-      try { writeFileSync(path, String(noteId), { flag: 'wx', mode: 0o600, flush: true }); }
-      catch (err) {
-        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      }
-    }
+  async function resolveSourceNoteId(c: ActionProposal) {
+    const key = c.id + '.source', path = pathFor(c) + '.source';
+    const value = seals ? await seals.hasAsync(key) && (await seals.getAsync<{ noteId: number }>(key)).noteId
+      : existsSync(path) && readFileSync(path, 'utf8');
+    const id = Number(value);
+    return Number.isSafeInteger(id) && id > 0 ? id : undefined;
   }
 
-  async function resolveSourceNoteId(c: ActionProposal): Promise<number | undefined> {
-    const cached = sourceNoteIds.get(c.id);
-    if (cached) return cached;
-    if (controlSeals && await controlSeals.hasAsync(c.id + '.source')) {
-      const saved = await controlSeals.getAsync<{ noteId?: unknown }>(c.id + '.source');
-      const parsed = Number(saved?.noteId);
-      if (Number.isSafeInteger(parsed) && parsed > 0) {
-        sourceNoteIds.set(c.id, parsed);
-        return parsed;
-      }
-    }
-    const path = join(s.receiptDir, refs(c, signingKey).turnRef + '.source');
-    if (!controlSeals && existsSync(path)) {
-      const parsed = Number(readFileSync(path, 'utf8').trim());
-      if (Number.isSafeInteger(parsed) && parsed > 0) {
-        sourceNoteIds.set(c.id, parsed);
-        return parsed;
-      }
-    }
-    return undefined;
-  }
-
-  async function makeCheck(c: ActionProposal) {
-    const thread = await gateway.thread(c.id);
-    if (!thread || !thread.root) return;
+  async function verifyCardAudience(c: ActionProposal, thread: ApprovalThread) {
     const { projectId, topic, internal } = await checkLocation(c, s, thread.approvalLocation);
-    return async () => {
-      const sourceNoteId = c.owner.internal ? await resolveSourceNoteId(c) : undefined;
-      if (internal && !sourceNoteId) throw Error('AUDIENCE_CHANGED');
-      const audience = await client.resolveWriteAudience(projectId, topic, { internal, discussionId: thread.id,
-        ...(internal && sourceNoteId ? { sourceNoteId, internalCardOrigin: {
-          speakerId: Number(c.owner.speakerId),
-          discussionId: c.owner.threadScope.startsWith('discussion/') ? c.owner.threadScope.slice('discussion/'.length) : undefined,
-        } } : {}) });
-      if (!audience.verified || !matchesAudience(c, audience.level)) {
-        throw Error('AUDIENCE_CHANGED');
-      }
-    };
+    const sourceNoteId = c.owner.internal ? await resolveSourceNoteId(c) : undefined;
+    if (internal && !sourceNoteId) throw Error('AUDIENCE_CHANGED');
+    const audience = await client.resolveWriteAudience(projectId, topic, { internal, discussionId: thread.id,
+      ...(internal && sourceNoteId ? { sourceNoteId, internalCardOrigin: {
+        speakerId: Number(c.owner.speakerId),
+        discussionId: c.owner.threadScope.startsWith('discussion/') ? c.owner.threadScope.slice('discussion/'.length) : undefined,
+      } } : {}) });
+    if (!audience.verified || !matchesAudience(c, audience.level)) throw Error('AUDIENCE_CHANGED');
   }
 
   const rejection = (c: ActionProposal) => signedReply('已记录人工拒绝 `' + c.id + '`（未授权发送，不会执行）。', {
@@ -245,8 +217,11 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
     if (meta.status === verifyReply(assemble(parts), signingKey)?.status &&
         n.body.split('\n\n<!-- detent:reply ')[0] === assemble(parts.slice(0, -1))) return;
     await check();
-    const verify = await makeCheck(c);
-    if (!verify) throw Error('WRONG_THREAD');
+    const verify = async () => {
+      const current = await boundThread(c.id);
+      if (current.id !== id || current.root !== root) throw Error('WRONG_THREAD');
+      await verifyCardAudience(c, current);
+    };
     await verify();
     await client.updateNote(projectId, topic, root, parts, internal, id);
     if (result !== 'rejected' && result?.status === 'confirmed' && s.autoResolveDiscussions) {
@@ -263,94 +238,50 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
     const c = await gateway.proposal(id);
     if (digest(owner) !== digest(c.owner)) throw Error('OWNER_CHANGED');
     const origin = parent(c, s);
-    await rememberSourceNoteId(c, sourceNoteId);
-    const path = join(s.receiptDir, refs(c, signingKey).turnRef);
+    const path = pathFor(c);
+    if (sourceNoteId && Number.isSafeInteger(sourceNoteId) && sourceNoteId > 0)
+      await claim(id + '.source', { noteId: sourceNoteId }, path + '.source', String(sourceNoteId));
     const existingThread = await gateway.bound(id) ? await boundThread(id) : undefined;
     let location = existingThread ? existingThread.approvalLocation : origin ? undefined : fallbackLocation;
     if (existingThread && !origin && !location) throw Error('MISSING_APPROVAL_LOCATION');
     if ((restricted(c) || !origin) && !location) {
       await check();
       const description = origin ? '关联来源 #' + origin.iid : '请在下方讨论串核对变更并决定是否批准。';
-      if (controlSeals) {
-        const routeSealId = c.id + '.route';
-        const ensureRoute = async () => {
-          let routeState = await controlSeals.hasAsync(routeSealId)
-            ? await controlSeals.getAsync<{ state?: string; iid?: number }>(routeSealId)
-            : undefined;
-          if (routeState?.state === 'ready' && routeState.iid) return routeState;
-          let claimed = false;
-          if (!routeState) {
-            try {
-              await controlSeals.putAsync(routeSealId, { state: 'pending' });
-              claimed = true;
-            } catch (err) {
-              if (!isDuplicateError(err)) throw err;
-              routeState = await controlSeals.getAsync<{ state?: string; iid?: number }>(routeSealId);
-              if (routeState?.state === 'ready' && routeState.iid) return routeState;
-              if (routeState?.state !== 'not_sent') throw Error('UNCONFIRMED');
-            }
-          }
-          if (!claimed && routeState?.state === 'not_sent') {
-            await controlSeals.putReplaceAsync(routeSealId, { state: 'pending' });
-            claimed = true;
-          }
-          if (!claimed) throw Error('UNCONFIRMED');
-          try {
-            const issue = await client.createIssue(s.projectId, { title: '受限审批 · ' + c.id,
-              description, confidential: true });
-            if (!issue.confidential || issue.project_id !== undefined && issue.project_id !== s.projectId) throw Error('WRONG_TOPIC');
-            const iid = z.int().positive().parse(issue.iid);
-            const ready = { state: 'ready', iid };
-            await controlSeals.putReplaceAsync(routeSealId, ready);
-            return ready;
-          } catch (error) {
-            if (error instanceof NotSent) await controlSeals.putReplaceAsync(routeSealId, { state: 'not_sent' });
-            throw error;
-          }
-        };
-        const routeState = s.sealBackend?.withLock
-          ? await s.sealBackend.withLock(routeSealId + '.lock', ensureRoute)
-          : await ensureRoute();
-        location = { projectId: s.projectId, topic: { kind: 'issue',
-          iid: z.int().positive().parse(routeState?.iid) } };
-      } else {
-        const route = path + '.route';
-        if (!existsSync(route)) {
-          writeFileSync(route, '', { flag: 'wx', mode: 0o600, flush: true });
-          try {
-            const issue = await client.createIssue(s.projectId, { title: '受限审批 · ' + c.id,
-              description, confidential: true });
-            if (!issue.confidential || issue.project_id !== undefined && issue.project_id !== s.projectId) throw Error('WRONG_TOPIC');
-            const iid = z.int().positive().parse(issue.iid);
-            writeFileSync(route, String(iid), { mode: 0o600, flush: true });
-          } catch (error) {
-            if (error instanceof NotSent) unlinkSync(route);
-            throw error;
-          }
+      const key = id + '.route', route = path + '.route';
+      const iid = await locked(key + '.lock', async lease => {
+        if (!await claim(key, { state: 'pending' }, route)) {
+          if (!seals) return z.int().positive().parse(Number(readFileSync(route, 'utf8')));
+          const saved = await seals.getAsync<{ state: string; iid?: number }>(key);
+          if (saved.state === 'ready') return z.int().positive().parse(saved.iid);
+          if (saved.state !== 'not_sent' || !s.sealBackend?.withLock) throw Error('UNCONFIRMED');
+          await seals.putReplaceAsync(key, { state: 'pending' });
         }
-        location = { projectId: s.projectId, topic: { kind: 'issue',
-          iid: z.int().positive().parse(Number(readFileSync(route, 'utf8'))) } };
-      }
+        try {
+          lease?.assertHeld();
+          const issue = await client.createIssue(s.projectId, { title: '受限审批 · ' + id, description, confidential: true });
+          if (!issue.confidential || issue.project_id !== undefined && issue.project_id !== s.projectId) throw Error('WRONG_TOPIC');
+          const iid = z.int().positive().parse(issue.iid);
+          if (seals) await seals.putReplaceAsync(key, { state: 'ready', iid });
+          else writeFileSync(route, String(iid), { mode: 0o600, flush: true });
+          return iid;
+        } catch (error) {
+          if (error instanceof NotSent) {
+            if (seals) await seals.putReplaceAsync(key, { state: 'not_sent' });
+            else unlinkSync(route);
+          }
+          throw error;
+        }
+      });
+      location = { projectId: s.projectId, topic: { kind: 'issue', iid } };
     }
     const { projectId, topic, internal } = await checkLocation(c, s, location);
     if (batchDiscussionId && (location || restricted(c))) throw Error('WRONG_THREAD');
     const claimId = refs(c, signingKey).turnRef + '.attempt';
     const ensureDiscussion = async () => {
       const current = await gateway.bound(id) ? await boundThread(id) : undefined;
-      if (current) {
-        await check();
-        return client.getDiscussion(projectId, topic, current.id);
-      }
       await check();
-      let claimed = false;
-      try {
-        if (controlSeals) await controlSeals.putAsync(claimId, { projectId, topic, internal });
-        else writeFileSync(path, '', { flag: 'wx', mode: 0o600, flush: true });
-        claimed = true;
-      } catch (err) {
-        if (!isDuplicateError(err)) throw err;
-      }
-      if (!claimed) {
+      if (current) return client.getDiscussion(projectId, topic, current.id);
+      if (!await claim(claimId, { projectId, topic, internal }, path)) {
         if (batchDiscussionId) return client.getDiscussion(projectId, topic, batchDiscussionId);
         // A lost response may hide a successful POST. Only recover a signed root.
         for (let page = 1; page <= 100; page++) {
@@ -372,7 +303,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
         return await client.createDiscussion(projectId, topic, parts, internal);
       } catch (error) {
         if (error instanceof NotSent) {
-          if (controlSeals) await controlSeals.retireAsync(claimId);
+          if (seals) await seals.retireAsync(claimId);
           else unlinkSync(path);
         }
         else if (batchDiscussionId) {
@@ -382,7 +313,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
         throw error;
       }
     };
-    const bindDiscussion = async () => {
+    await locked(claimId + '.lock', async () => {
       const thread = await ensureDiscussion();
       if (!thread || thread.individual_note !== false || batchDiscussionId && thread.id !== batchDiscussionId)
         throw Error('UNCONFIRMED');
@@ -391,9 +322,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
       if (!await gateway.bound(id)) await gateway.bind(id, owner, thread.id, note.id, location);
       const binding = await boundThread(id);
       if (binding.id !== thread.id || binding.root !== note.id) throw Error('WRONG_THREAD');
-    };
-    if (s.sealBackend?.withLock) await s.sealBackend.withLock(claimId + '.lock', bindDiscussion);
-    else await bindDiscussion();
+    });
     const receipt = await gateway.receipt(id);
     const settled = receipt?.status === 'waiting' ? undefined : receipt;
     if (settled) await s.onCardSettled(c, settled, { sourceNoteId });
@@ -417,9 +346,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
     let discussionId: string | undefined;
     const checkShared = async () => {
       await check();
-      const verify = await makeCheck(shared[0]);
-      if (!verify) throw Error('WRONG_THREAD');
-      await verify();
+      await verifyCardAudience(shared[0], await boundThread(shared[0].id));
     };
     for (const { proposalId } of items) {
       const c = await gateway.proposal(proposalId);
@@ -432,41 +359,39 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
       }
     }
     if (discussionId && shared.length > 1) {
-      const { projectId, topic, internal } = destination(shared[0], s);
-      const ids = shared.map(c => c.id);
-      const { conversationRef } = refs(shared[0], signingKey);
-      const turnRef = digest([conversationRef, discussionId, ids]);
-      await checkShared();
-      const discussion = await client.getDiscussion(projectId, topic, discussionId);
-      if (discussion.id !== discussionId || discussion.individual_note !== false) throw Error('WRONG_THREAD');
-      if (!discussion.notes.some(n => n.author.id === s.botId && verifyReply(n.body, signingKey)?.turnRef === turnRef)) {
-        const footer = signedReply('可在本讨论串直接回复「同意」或「拒绝：原因」统一处理以上待审批事项。', {
-          v: 2, conversationRef, turnRef, phase: 'sealed', status: 'done', time: new Date().toISOString(),
-        }, signingKey);
-        await checkShared();
-        await client.replyDiscussion(projectId, topic, discussionId, footer, internal);
-      }
+      const { projectId, topic, internal } = await checkLocation(shared[0], s);
+      await notice(shared[0], { projectId, topic, internal }, discussionId, shared.map(c => c.id), check);
     }
     return statuses;
   }
 
-  const isRejected = async (c: ActionProposal) => {
-    const rejectedSealId = c.id + '.rejected';
-    const rejectedPath = join(s.receiptDir, refs(c, s.signingKey).turnRef + '.rejected');
-    return controlSeals ? controlSeals.hasAsync(rejectedSealId) : existsSync(rejectedPath);
-  };
+  async function notice(c: ActionProposal, dest: Destination, discussionId: string, ids: string[], check: Present,
+    heldNoteId?: number, lease?: SealLockLease) {
+    const { projectId, topic, internal } = dest;
+    const { conversationRef } = refs(c, signingKey);
+    const turnRef = digest([conversationRef, discussionId, ...(heldNoteId ? [c.id, 'held', heldNoteId] : [ids])]);
+    await check();
+    const discussion = await client.getDiscussion(projectId, topic, discussionId);
+    if (discussion.id !== discussionId || discussion.individual_note !== false ||
+        discussion.notes.some(n => internalNote(n) !== internal)) throw Error('WRONG_THREAD');
+    if (discussion.notes.some(n => n.author.id === s.botId && verifyReply(n.body, signingKey)?.turnRef === turnRef)) return;
+    const body = heldNoteId ? '`' + c.id + '` 当前处于保护止血冻结（`PROTECTION_HELD`），本次审批未签发授权、未执行发送。'
+      : '可在本讨论串直接回复「同意」或「拒绝：原因」统一处理以上待审批事项。';
+    const parts = signedReply(body, { v: 2, conversationRef, turnRef, phase: 'sealed',
+      status: heldNoteId ? 'blocked' : 'done', time: new Date().toISOString() }, signingKey);
+    await check();
+    lease?.assertHeld();
+    await client.replyDiscussion(projectId, topic, discussionId, parts, internal);
+  }
 
-  async function selectProposals(candidateIds: readonly string[], room: Partition, noteId: number,
-    sourceNote?: Note): Promise<string[]> {
-    if (room.channel !== 'gitlab') return [];
-    const [kind, rawIid] = room.topic.split('/');
-    if (kind !== 'issue' && kind !== 'mr') return [];
-    const roomTopic: Topic = { kind, iid: z.int().positive().parse(Number(rawIid)) };
-    const noteDiscussionId = room.threadScope.startsWith('discussion/')
-      ? room.threadScope.slice('discussion/'.length) : undefined;
-    const sameDiscussion: string[] = [];
-    const sameRoom: string[] = [];
-    let fetchedNote = sourceNote;
+  const isRejected = (c: ActionProposal) => seals ? seals.hasAsync(c.id + '.rejected') : existsSync(pathFor(c) + '.rejected');
+
+  async function selectProposals(candidateIds: readonly string[], room: Partition, noteId: number, sourceNote?: Note) {
+    const selected: string[] = [];
+    const speaker = Number(room.speakerId);
+    if (room.channel !== 'gitlab' || speaker === s.botId) return selected;
+    const timeline = room.threadScope === 'timeline';
+    const discussions = new Map<string, Awaited<ReturnType<GitLabClient['getDiscussion']>>>();
     for (const id of new Set(candidateIds)) {
       let c: ActionProposal;
       try { c = await gateway.proposal(id); } catch { continue; }
@@ -474,138 +399,89 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
       if (!thread?.root || c.id !== id || noteId <= thread.root ||
           !isEligibleApprover(c, 'gitlab:' + room.speakerId) || !(Date.parse(c.expiresAt) > Date.now())) continue;
       const receipt = await gateway.receipt(id);
-      if (receipt && receipt.status !== 'waiting') continue;
-      if (await gateway.voted(id)) continue;
-      if (await isRejected(c)) continue;
-      let dest: ReturnType<typeof destination>;
+      if (receipt && receipt.status !== 'waiting' || await gateway.voted(id) || await isRejected(c)) continue;
+      let dest: Destination;
       try { dest = await checkLocation(c, s, thread.approvalLocation); } catch { continue; }
-      const { projectId, topic, internal } = dest;
-      if (Number(room.projectId) !== projectId || room.topic !== topic.kind + '/' + topic.iid ||
-          room.permissionDomain !== c.owner.permissionDomain || !matchesAudience(c, room.audience) ||
-          room.internal !== internal) continue;
-      const discussion = await client.getDiscussion(projectId, topic, thread.id);
-      if (discussion.id !== thread.id || discussion.individual_note !== false) continue;
-      const cardNote = discussion.notes.find(n => n.id === thread.root);
-      if (!cardNote || !signedRoot(cardNote, c, s)) continue;
-      const note = discussion.notes.find(n => n.id === noteId) ??
-        (fetchedNote ??= await client.getNote(projectId, roomTopic, noteId).catch(() => undefined));
-      if (!note || note.id !== noteId || note.author.id !== Number(room.speakerId) || note.system !== false ||
-          internalNote(note) !== internal) continue;
-      const decision = parseApprovalReply(note.body);
-      if (!decision || decision.kind === 'approve' && decision.reason && decision.reason !== id) continue;
-      if (noteDiscussionId && thread.id === noteDiscussionId) sameDiscussion.push(id);
-      else if (room.threadScope === 'timeline') sameRoom.push(id);
+      if (!matchesRoom(c, thread, room, dest)) continue;
+      const { projectId, topic } = dest;
+      const discussion = discussions.get(thread.id) ?? await client.getDiscussion(projectId, topic, thread.id);
+      discussions.set(thread.id, discussion);
+      let note = discussion.notes.find(n => n.id === noteId);
+      if (!note && timeline) {
+        sourceNote ??= await client.getNote(projectId, topic, noteId).catch(() => undefined);
+        if (!sourceNote?.type) note = sourceNote;
+      }
+      if (readDecision(c, s, dest, thread, discussion, note, noteId, speaker)) selected.push(id);
     }
-    return sameDiscussion.length ? sameDiscussion : sameRoom.length === 1 ? sameRoom : [];
-  }
-
-  async function decisionContext(id: string, room: Partition, noteId: number) {
-    const c = await gateway.proposal(id);
-    const thread = await boundThread(id);
-    const { projectId, topic, internal } = await checkLocation(c, s, thread.approvalLocation);
-    if (c.id !== id || room.channel !== 'gitlab' || Number(room.projectId) !== projectId ||
-        room.threadScope !== 'timeline' && room.threadScope !== 'discussion/' + thread.id ||
-        topic.kind + '/' + topic.iid !== room.topic ||
-        room.permissionDomain !== c.owner.permissionDomain || !matchesAudience(c, room.audience) ||
-        room.internal !== internal) throw Error('WRONG_THREAD');
-    const raw = JSON.stringify({ id: noteId, speaker: Number(room.speakerId) });
-    return { c, thread, projectId, topic, internal, raw };
+    return timeline && selected.length !== 1 ? [] : selected;
   }
 
   type Present = () => Promise<void>;
-  async function reply(id: string, action: Decision, room: Partition, noteId: number, check: () => Promise<void>,
-    reason?: string, deferSettlement = false, isBatch = false, presentations?: Present[]) {
-    const decide = (lease?: SealLockLease) =>
-      applyDecision(id, action, room, noteId, check, reason, deferSettlement, isBatch, presentations, lease);
-    return s.sealBackend?.withLock ? s.sealBackend.withLock(id + '.decision', decide) : decide();
+  async function verified(id: string, action: Decision, room: Partition, noteId: number, reason?: string) {
+    const c = await gateway.proposal(id), thread = await boundThread(id);
+    if (c.id !== id) throw Error('WRONG_THREAD');
+    const raw = JSON.stringify({ id: noteId, speaker: Number(room.speakerId) });
+    const dest = await verifyDecision(s, c, thread, raw, action, reason, room);
+    if (!isEligibleApprover(c, dest.speaker)) throw Error('INELIGIBLE');
+    return { c, thread, raw, dest };
   }
 
-  async function applyDecision(id: string, action: Decision, room: Partition, noteId: number, check: () => Promise<void>,
-    reason: string | undefined, deferSettlement: boolean, isBatch: boolean, presentations?: Present[],
-    lease?: SealLockLease): Promise<SettlementItem | undefined> {
-    const { c, thread, projectId, topic, internal, raw } = await decisionContext(id, room, noteId);
-    await check();
-    const rejectedSealId = c.id + '.rejected';
-    const rejectedPath = join(s.receiptDir, refs(c, s.signingKey).turnRef + '.rejected');
-    const previous = await gateway.receipt(id);
-    if (action === 'reject') {
-      const duplicate = await isRejected(c);
-      const speaker = await verifyDecision(s, 'reject', reason)(c, thread, raw, duplicate ? 'redelivery' : undefined);
-      if (!isEligibleApprover(c, speaker)) throw Error('INELIGIBLE');
-      const alreadyVoted = await gateway.voted(id);
-      if (previous && previous.status !== 'waiting' || alreadyVoted) throw Error('ALREADY_AUTHORIZED');
-      if (duplicate) { await update(c, check, 'rejected'); return; }
-      lease?.assertHeld();
-      if (reason !== undefined) await gateway.rejectVote(id, speaker, reason);
-      else await gateway.rejectVote(id, speaker);
-      if (!deferSettlement) await s.onCardRejected?.(c, speaker, reason);
-      const record = { speaker, noteId, reason, alreadyVoted, at: new Date().toISOString() };
-      if (controlSeals) {
-        if (!await controlSeals.hasAsync(rejectedSealId)) {
-          await controlSeals.putAsync(rejectedSealId, record).catch(err => {
-            if (!isDuplicateError(err)) throw err;
-          });
-        }
-      } else if (!existsSync(rejectedPath)) {
-        writeFileSync(rejectedPath, JSON.stringify(record), { flag: 'wx', mode: 0o600, flush: true });
-      }
-      const present = async () => {
-        await update(c, check, 'rejected');
-        await check();
-        await client.replyDiscussion(projectId, topic, thread.id, rejection(c), internal);
-      };
-      if (presentations) presentations.push(present);
-      else await present();
-      return { proposal: c, rejection: { rejectedBy: speaker, ...(reason ? { reason } : {}), rejectedAt: record.at } };
-    }
-    let receipt: ExecutionReceipt;
-    if (previous && previous.status !== 'waiting') {
-      const approver = await gitlabAuthority(s)(c, thread, raw, 'redelivery');
-      if (!isEligibleApprover(c, approver)) throw Error('INELIGIBLE');
-      receipt = previous;
-    } else {
-      if (await isRejected(c)) throw Error('ALREADY_REJECTED');
-      const approver = await gitlabAuthority(s)(c, thread, raw);
-      if (!isEligibleApprover(c, approver)) throw Error('INELIGIBLE');
-      if (await gateway.voted(id)) {
-        receipt = await gateway.reconcile(c.effectId);
-      } else {
+  async function reply(id: string, action: Decision, room: Partition, noteId: number, check: Present,
+    reason?: string, deferSettlement = false, isBatch = false, presentations?: Present[]) {
+    return locked(id + '.decision', async (lease): Promise<SettlementItem | undefined> => {
+      await check();
+      const { c, thread, raw, dest } = await verified(id, action, room, noteId, reason);
+      const { speaker, projectId, topic, internal } = dest;
+      const present = async (fn: Present) => { if (presentations) presentations.push(fn); else await fn(); };
+      const previous = await gateway.receipt(id);
+      if (action === 'reject') {
+        const alreadyVoted = await gateway.voted(id);
+        if (previous && previous.status !== 'waiting' || alreadyVoted) throw Error('ALREADY_AUTHORIZED');
+        if (await isRejected(c)) { await update(c, check, 'rejected'); return; }
         lease?.assertHeld();
-        try {
-          const vote = await gateway.authorizeVote(id, raw);
-          if (!vote.ready) { await update(c, check, undefined, vote); return; }
+        if (reason !== undefined) await gateway.rejectVote(id, speaker, reason);
+        else await gateway.rejectVote(id, speaker);
+        if (!deferSettlement) await s.onCardRejected?.(c, speaker, reason);
+        const record = { speaker, noteId, reason, alreadyVoted, at: new Date().toISOString() };
+        await claim(id + '.rejected', record, pathFor(c) + '.rejected', JSON.stringify(record));
+        await present(async () => {
+          await update(c, check, 'rejected');
           await check();
-          if (await isRejected(c)) throw Error('ALREADY_REJECTED');
+          await verifyCardAudience(c, thread);
+          await client.replyDiscussion(projectId, topic, thread.id, rejection(c), internal);
+        });
+        return { proposal: c, rejection: { rejectedBy: speaker, ...(reason ? { reason } : {}), rejectedAt: record.at } };
+      }
+      let receipt: ExecutionReceipt;
+      if (previous && previous.status !== 'waiting') {
+        receipt = previous;
+      } else {
+        if (await isRejected(c)) throw Error('ALREADY_REJECTED');
+        if (await gateway.voted(id)) {
+          receipt = await gateway.reconcile(c.effectId);
+        } else {
           lease?.assertHeld();
-          receipt = await commitOnce(gateway, c, vote.grantId);
-        } catch (error) {
-          if (!(error instanceof Error) || !['PROTECTION_HELD', 'STALE_PROTECTION_EPOCH'].includes(error.message)) throw error;
-          // A lost notice response must never requeue the refused vote.
           try {
-            const { conversationRef } = refs(c, signingKey);
-            const turnRef = digest([conversationRef, thread.id, c.id, 'held', noteId]);
+            const vote = await gateway.authorizeVote(id, raw);
+            if (!vote.ready) { await update(c, check, undefined, vote); return; }
             await check();
-            const discussion = await client.getDiscussion(projectId, topic, thread.id);
-            if (discussion.id !== thread.id || discussion.individual_note !== false) throw Error('WRONG_THREAD');
-            if (!discussion.notes.some(n => n.author.id === s.botId && verifyReply(n.body, signingKey)?.turnRef === turnRef)) {
-              const notice = signedReply('`' + c.id + '` 当前处于保护止血冻结（`PROTECTION_HELD`），本次审批未签发授权、未执行发送。', {
-                v: 2, conversationRef, turnRef, phase: 'sealed', status: 'blocked', time: new Date().toISOString(),
-              }, signingKey);
-              await check();
-              lease?.assertHeld();
-              await client.replyDiscussion(projectId, topic, thread.id, notice, internal);
-            }
-          } catch { console.warn('HELD_NOTICE_UNCONFIRMED', id); }
-          throw error;
+            if (await isRejected(c)) throw Error('ALREADY_REJECTED');
+            lease?.assertHeld();
+            receipt = await commitOnce(gateway, c, vote.grantId);
+          } catch (error) {
+            if (!(error instanceof Error) || !['PROTECTION_HELD', 'STALE_PROTECTION_EPOCH'].includes(error.message)) throw error;
+            // A lost notice response must never requeue the refused vote.
+            await notice(c, dest, thread.id, [], check, noteId, lease).catch(() => console.warn('HELD_NOTICE_UNCONFIRMED', id));
+            throw error;
+          }
         }
       }
-    }
-    if (!deferSettlement) await s.onCardSettled(c, receipt);
-    if (presentations) presentations.push(() => update(c, check, receipt));
-    else await update(c, check, receipt);
-    if (receipt.status === 'waiting' || isBatch && previous && previous.status === receipt.status &&
-        previous.appliedCount === receipt.appliedCount && previous.outputDigest === receipt.outputDigest) return;
-    return { proposal: c, receipt };
+      if (!deferSettlement) await s.onCardSettled(c, receipt);
+      await present(() => update(c, check, receipt));
+      if (receipt.status === 'waiting' || isBatch && previous && previous.status === receipt.status &&
+          previous.appliedCount === receipt.appliedCount && previous.outputDigest === receipt.outputDigest) return;
+      return { proposal: c, receipt };
+    });
   }
 
   async function batchReply(proposalIds: readonly string[], action: Decision, room: Partition, noteId: number,
@@ -613,11 +489,7 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
     if (proposalIds.length < 2 || proposalIds.length > 16 || new Set(proposalIds).size !== proposalIds.length)
       throw Error('UNVERIFIED_DECISION');
     await check();
-    for (const id of proposalIds) {
-      const { c, thread, raw } = await decisionContext(id, room, noteId);
-      const speaker = await verifyDecision(s, action, reason)(c, thread, raw, 'redelivery');
-      if (!isEligibleApprover(c, speaker)) throw Error('INELIGIBLE');
-    }
+    for (const id of proposalIds) await verified(id, action, room, noteId, reason);
     const settled: SettlementItem[] = [];
     const presentations: Present[] = [];
     try {
@@ -652,8 +524,8 @@ export function deliveries(s: Settings & { receiptDir: string; cardKey: string;
     batchReply,
     resolveSourceNoteId,
     async onReconcileUpdate(c: ActionProposal, receipt: ExecutionReceipt) {
-      const check = await makeCheck(c);
-      if (check) await update(c, check, receipt);
+      const thread = await gateway.thread(c.id);
+      if (thread?.root) await update(c, () => verifyCardAudience(c, thread), receipt);
     },
   };
 }

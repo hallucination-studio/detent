@@ -4,15 +4,12 @@ import { ShrinkOnlyKillSwitch } from '../effects/src/index.ts';
 import { GitLabClient } from '../gitlab/src/index.ts';
 import { createRoleMysqlClient, migrateDomain } from '../storage/src/index.ts';
 import { localAuthority } from '../channels/cli/index.ts';
-import { createGitSignatureRevisionVerifier, signedInteractionApprovalVerifier } from '../channels/approvals.ts';
+import { createGitSignatureRevisionVerifier } from '../channels/approvals.ts';
 import { loadRootOwners, setting } from '../channels/config.ts';
 import { resolveGitLabRevisionApproval } from '../channels/executor.ts';
 import { gitlabAuthority, parseMinApproverAccessLevel } from '../channels/gitlab/delivery.ts';
-import { checkImDirectory } from '../channels/im/webhook.ts';
 import { EMPTY_REPO_REVISION, type Authority } from './contracts.ts';
-import { ArtifactStore } from './artifact-store.ts';
 import { syncRepoMirrorAsync } from './connectors/git.ts';
-import { authorityFromVerifier } from './gateway/authority.ts';
 import { matchesRepoIdentity } from './gateway/classifier.ts';
 import { RatchetGateway } from './gateway/engine.ts';
 import { MysqlSealStore } from './relay/control-plane.ts';
@@ -23,24 +20,6 @@ import { isCaseUnattendedBudgetAllowed } from '../channels/engine.ts';
 import { RelayStore } from './relay/store.ts';
 import { Seals } from './seal.ts';
 import { createGatewayServer } from './service.ts';
-
-function imAuthority(env: NodeJS.ProcessEnv): Authority {
-  const allowed = (env.DETENT_IM_ALLOWED_APPROVERS ?? '').split(',').map(id => id.trim()).filter(Boolean);
-  const url = env.DETENT_IM_ACCESS_CHECK_URL?.trim();
-  const channel = env.DETENT_IM_CHANNEL?.trim() || 'im';
-  if (!allowed.length && !url) throw Error('IM_APPROVAL_NOT_CONFIGURED');
-  const signingKey = url ? (env.DETENT_IM_SIGNING_SECRET?.trim() || setting('DETENT_IM_SECRET')) : undefined;
-  return authorityFromVerifier(signedInteractionApprovalVerifier({
-    signingSecret: setting('DETENT_IM_APPROVAL_SECRET').trim(),
-    botId: env.DETENT_IM_BOT_ID?.trim(),
-    async verifyApprover({ proposal, approverId, workspaceId, audience }) {
-      if (![channel, 'schedule', 'webhook'].includes(proposal.owner.channel) ||
-          allowed.length && !allowed.includes(approverId)) return false;
-      return url ? checkImDirectory(url, signingKey!, { channel, workspaceId, senderId: approverId, audience })
-        : allowed.includes(approverId);
-    },
-  }));
-}
 
 function gitlabVerifierClient(env: NodeJS.ProcessEnv) {
   const baseUrl = env.GITLAB_BASE_URL?.trim();
@@ -81,7 +60,6 @@ function resolveAuthority(
 ): Authority {
   const mode = env.DETENT_AUTHORITY_MODE?.trim() || 'auto';
   if (mode === 'cli') return localAuthority;
-  if (mode === 'im') return imAuthority(env);
   if (mode !== 'gitlab' && mode !== 'auto') throw Error('UNSUPPORTED_AUTHORITY_CHANNEL');
   const git = gitlab?.botId && env.GITLAB_REPLY_KEY?.trim() ? gitlabAuthority({
     client: gitlab.client,
@@ -96,12 +74,9 @@ function resolveAuthority(
     if (!git) throw Error('MISSING_GITLAB_AUTHORITY_CONFIG');
     return git;
   }
-  const im = env.DETENT_IM_APPROVAL_SECRET?.trim() &&
-    (env.DETENT_IM_ALLOWED_APPROVERS?.trim() || env.DETENT_IM_ACCESS_CHECK_URL?.trim())
-    ? { channel: env.DETENT_IM_CHANNEL?.trim() || 'im', authority: imAuthority(env) } : undefined;
   const cli = env.DETENT_ENABLE_CLI_AUTHORITY === 'true' ? localAuthority : undefined;
-  if (!git && !im && !cli) throw Error('MISSING_GITLAB_AUTHORITY_CONFIG');
-  return createRoutedAuthority({ gitlab: git, im, cli });
+  if (!git && !cli) throw Error('MISSING_GITLAB_AUTHORITY_CONFIG');
+  return createRoutedAuthority({ gitlab: git, cli });
 }
 
 async function main() {
@@ -156,11 +131,8 @@ async function main() {
   const relay = new RelayStore(controlClient);
   const ledger = new EffectClearinghouse(clearinghouseClient, ledgerKey, { ownsClient: separateDb });
   const killSwitch = new ShrinkOnlyKillSwitch(killSwitchClient, killSwitchAllowed, { ownsClient: separateDb });
-  const artifactStore = env.DETENT_ARTIFACT_DIR?.trim() ? new ArtifactStore(env.DETENT_ARTIFACT_DIR.trim()) : undefined;
   const seals = new Seals(undefined, signingKey, {
     backend: new MysqlSealStore(controlClient),
-    artifactStore,
-    artifactDomain: env.DETENT_PERMISSION_DOMAIN?.trim() || 'hub',
   });
   let keyring = loadKeyringFromEnv(env);
 

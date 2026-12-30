@@ -1,6 +1,6 @@
 import { createHmac } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
-import { assemble, GitLabClient, isPermittedServiceOrigin, outbound, parseApprovalReply, redactOutbound, OVERVIEW_MARKER, signedReply, verifyReply, renderOverviewSnapshot, verifyOverviewSnapshot } from '../src/index.ts';
+import { assemble, GitLabClient, isPermittedServiceOrigin, outbound, parseApprovalReply, redactOutbound, escapeQuickActions, markdown, signedReply, verifyReply } from '../src/index.ts';
 
 it('preserves full Markdown, URLs, mentions, refs, headings, tables and code without censorship', () => {
   const raw = [
@@ -29,6 +29,7 @@ it('redacts secrets while keeping quick-action escaping outside code fences', ()
   expect(safe).not.toContain('glpat-secret');
   expect(safe).toContain('[redacted]');
   expect(safe).toContain(' &#47;close');
+  expect(escapeQuickActions(safe)).toBe(safe);
   expect(safe).toContain('/keep-in-code');
   expect(safe).toContain('  &#47;label');
 });
@@ -67,6 +68,9 @@ it('builds details only from issued, non-protocol parts and neutralizes summary 
 });
 
 it('truncates oversized outbound markdown cleanly with secrets removed', () => {
+  const large = markdown('界'.repeat(30000));
+  expect(Buffer.byteLength(large)).toBeLessThanOrEqual(65536);
+  expect(large).not.toContain('\uFFFD');
   const safe = assemble('SECRET=xyz\n' + 'x'.repeat(75000));
   expect(safe).not.toContain('xyz');
   expect(Buffer.byteLength(safe)).toBeLessThanOrEqual(65536);
@@ -190,16 +194,4 @@ it('accepts exactly one natural-language approval or rejection line', () => {
   ]) {
     expect(parseApprovalReply(body), body).toBeUndefined();
   }
-});
-
-it('accepts only canonical signed second-generation overview snapshots', () => {
-  const key = crypto.randomUUID(), ref = 'a'.repeat(64);
-  const snapshot = renderOverviewSnapshot('ready', [{ unitId: 'ops', unitKind: 'delivery', source: 'receipt',
-    status: 'done', audience: 'internal', threadRef: ref, digest: ref, updatedAt: new Date().toISOString(), sequence: 1 }],
-    { key, keyId: 'active' });
-  expect(OVERVIEW_MARKER).toBe('<!-- detent:overview:v2 -->');
-  expect(snapshot.startsWith(OVERVIEW_MARKER)).toBe(true);
-  expect(verifyOverviewSnapshot(snapshot, key)?.units).toHaveLength(1);
-  expect(verifyOverviewSnapshot(snapshot.replace(':v2', ':v1'), key)).toBeUndefined();
-  expect(verifyOverviewSnapshot(snapshot.replace('ready', 'edited'), key)).toBeUndefined();
 });

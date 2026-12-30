@@ -20,10 +20,6 @@ function canonicalQueryString(rawQuery: string): string {
 
 const oauthTokenCache = new Map<string, { accessToken: string; expiresAtMs: number }>();
 
-function clearOAuth2TokenCache() {
-  oauthTokenCache.clear();
-}
-
 interface TokenOptions {
   fetch?: typeof fetch; now?: () => number; timeoutMs?: number; forceRefresh?: boolean;
   ca?: string; cert?: string; key?: string;

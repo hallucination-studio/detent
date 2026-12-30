@@ -14,7 +14,7 @@ import { matchesRepoIdentity } from './gateway/classifier.ts';
 import { RatchetGateway } from './gateway/engine.ts';
 import { MysqlSealStore } from './relay/control-plane.ts';
 import { HubRevisionManager, loadHubSnapshotAsync } from './hub/index.ts';
-import { loadKeyringFromEnv } from './keyring/index.ts';
+import { loadKeyringFromEnv, type ResolvedService } from './keyring/index.ts';
 import { Seals } from './seal.ts';
 import { createGatewayServer } from './service.ts';
 
@@ -130,7 +130,7 @@ async function main() {
   const seals = new Seals(undefined, signingKey, {
     backend: new MysqlSealStore(controlClient),
   });
-  let keyring = loadKeyringFromEnv(env);
+  const keyring = new Map<string, ResolvedService>(loadKeyringFromEnv(env));
 
   async function refreshHubRevision() {
     if (!hubRepoPath) {
@@ -206,10 +206,8 @@ async function main() {
   const reload = () => {
     try {
       const next = loadKeyringFromEnv(env);
-      const mutable = keyring as Map<string, ReturnType<typeof loadKeyringFromEnv> extends ReadonlyMap<string, infer V> ? V : never>;
-      mutable.clear();
-      for (const [k, v] of next) mutable.set(k, v);
-      keyring = mutable;
+      keyring.clear();
+      for (const [k, v] of next) keyring.set(k, v);
     } catch {
       console.warn('KEYRING_RELOAD_FAILED');
     }

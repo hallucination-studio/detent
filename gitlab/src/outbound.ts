@@ -2,7 +2,6 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
 import { redactSecretsOnly } from './redact.ts';
 
-export interface ProseOptions { allowLocalRefs?: boolean }
 export type OutboundPart = Readonly<{
   kind: 'prose' | 'cell' | 'trusted-layout' | 'audit-digest' | 'audit-signature' | 'protocol';
   value: string;
@@ -70,7 +69,7 @@ export function markdown(raw: string, secrets: readonly string[] = []): string {
 const replyMac = (key: string, raw: string) => createHmac('sha256', key).update('detent:reply:v2\n' + raw).digest('hex');
 
 export function signedReply(body: string | readonly OutboundPart[], fields: z.input<typeof replySchema>, key: string,
-  secrets: string[] = [], _roots: string[] = [], _options?: ProseOptions): OutboundPart[] {
+  secrets: string[] = []): OutboundPart[] {
   const hidden = [key, ...secrets].filter(Boolean);
   const parts = typeof body === 'string' ? [part('prose', markdown(body, hidden))] : body;
   const raw = assemble(parts, hidden);
@@ -109,28 +108,14 @@ export const outbound = {
     return [part('trusted-layout', '\n\n<details>\n<summary>核对摘要与签名</summary>\n\n```text\n'),
       ...outbound.audit(digest, signature, key), part('trusted-layout', '\n```\n\n</details>')];
   },
-  prose: (raw: string, _roots: readonly string[] = [], _options?: ProseOptions) => part('prose', markdown(raw), 'model-prose'),
-  verifiedField: (raw: string) => part('cell', redactSecretsOnly(raw).replace(/[\r\n\u0000-\u001f\u007f]/g, ' ').trim().slice(0, 128), 'verified-field'),
+  prose: (raw: string) => part('prose', markdown(raw), 'model-prose'),
   cell: (raw: string) => part('cell', markdown(raw).replace(/[\r\n|`]/g, ' ').slice(0, 128), 'model-prose'),
-  layout: (value: string) => part('trusted-layout', z.enum(['\n', '\n\n', ' | ', '\n---\n']).parse(value), 'trusted-control'),
   audit(digest: string, signature: string, key: string): OutboundPart[] {
     const expected = createHmac('sha256', key).update(hex.parse(digest)).digest('hex');
     if (key.length < 32 || !timingSafeEqual(Buffer.from(hex.parse(signature)), Buffer.from(expected))) throw Error('INVALID_SIGNATURE');
     return [part('audit-digest', digest), part('trusted-layout', '\n'), part('audit-signature', signature)];
   },
 };
-
-function signPreassembled(text: string, key: string): string {
-  if (key.length < 32) throw Error('INVALID_SIGNATURE');
-  return createHmac('sha256', key).update('detent:outbox:v2\n' + text).digest('hex');
-}
-
-function verifyPreassembled(text: string, mac: string, key: string, secrets: readonly string[] = []): OutboundPart[] {
-  if (key.length < 32 || !/^[a-f0-9]{64}$/.test(mac)) throw Error('INVALID_SIGNATURE');
-  if (!timingSafeEqual(Buffer.from(mac, 'hex'), Buffer.from(signPreassembled(text, key), 'hex'))) throw Error('INVALID_SIGNATURE');
-  if (secrets.some(s => s && text.includes(s)) || Buffer.byteLength(text) > assembledLimit) throw Error('UNSAFE_REPLY');
-  return [part('trusted-layout', text, 'trusted-control')];
-}
 
 export function assemble(input: string | readonly OutboundPart[], secrets: readonly string[] = []): string {
   if (typeof input === 'string') {

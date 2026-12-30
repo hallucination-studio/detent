@@ -15,39 +15,6 @@ export interface WaitSpec {
   readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
-type PublicActivityPhase = 'inspecting' | 'editing' | 'verifying' | 'awaiting-approval' | 'awaiting-event' | 'reconciling';
-
-interface PublicActivity {
-  readonly phase: PublicActivityPhase; readonly completed: number;
-  readonly total: number;
-  readonly elapsedMs: number;
-}
-
-const TOOL_PHASE_MAP: Readonly<Record<string, PublicActivityPhase>> = {
-  read: 'inspecting', grep: 'inspecting', rg: 'inspecting', glob: 'inspecting',
-  detent_services: 'inspecting', detent_sql: 'inspecting',
-  write: 'editing', edit: 'editing', apply_patch: 'editing', str_replace_editor: 'editing',
-  bash: 'verifying', detent_http: 'verifying', detent_git: 'verifying', detent_ssh: 'verifying', detent_cli: 'verifying',
-  detent_proposal: 'reconciling', detent_watch: 'awaiting-event',
-};
-
-// Project counts and phase only. Tool arguments and outputs stay private.
-function projectPublicActivity(
-  events: readonly { readonly type: string; readonly name?: string; readonly elapsedMs?: number }[],
-  startedAtMs: number,
-  nowMs = Date.now(),
-): PublicActivity {
-  let phase: PublicActivityPhase = 'inspecting';
-  let completed = 0, total = 0;
-  for (const { type, name = '' } of events) {
-    if (type === 'tool/result') completed++;
-    if (type !== 'tool/call') continue;
-    total++;
-    if (Object.hasOwn(TOOL_PHASE_MAP, name)) phase = TOOL_PHASE_MAP[name];
-  }
-  return { phase, completed: Math.min(completed, total), total, elapsedMs: Math.max(0, nowMs - startedAtMs) };
-}
-
 export function stableMessageId(sessionId: string, deliveryId: string): string {
   return createHash('sha256').update(sessionId + '\n' + deliveryId).digest('hex');
 }
@@ -111,24 +78,5 @@ export class RuntimeBridge {
     } finally {
       if (!active) await deps.releaseSessionLease(sessionKey, owner, sessionWriterEpoch);
     }
-  }
-
-  async registerWaitWithRaceCheck(spec: WaitSpec, ops: {
-    persistWait: (wait: WaitSpec) => Promise<void>;
-    checkTerminal: (wait: WaitSpec) => Promise<{ terminal: boolean; summary: string; data?: unknown }>;
-    cancelWait: (waitId: string) => Promise<void>;
-  }): Promise<{ waiting: true; wait: WaitSpec } | { waiting: false; summary: string; data?: unknown }> {
-    // Recheck after persistence so a concurrent completion cannot lose its wakeup.
-    const initial = await ops.checkTerminal(spec);
-    if (initial.terminal) {
-      return { waiting: false, summary: initial.summary, data: initial.data };
-    }
-    await ops.persistWait(spec);
-    const recheck = await ops.checkTerminal(spec);
-    if (recheck.terminal) {
-      await ops.cancelWait(spec.waitId);
-      return { waiting: false, summary: recheck.summary, data: recheck.data };
-    }
-    return { waiting: true, wait: spec };
   }
 }

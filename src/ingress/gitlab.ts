@@ -12,7 +12,18 @@ const hooks = {
 const object = z.record(z.string(), z.unknown())
 const version = z.string().regex(/^\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d(?:\.\d{1,9})?(?: UTC|Z|[+-]\d\d:\d\d)$/)
   .refine(v => Number.isFinite(Date.parse(v.replace(' UTC','Z').replace(' ','T'))))
-const invocation = /^@detent[ \t]+([a-z][a-z0-9_-]{0,62})(?:[ \t]+([A-Za-z0-9_.\/-]{1,128}))?$/
+const explicitInvocation = /^@detent[ \t]+([a-z][a-z0-9_-]{0,62})(?:[ \t]+([A-Za-z0-9_.\/-]{1,128}))?$/
+const naturalInvocation = /^@detent[ \t]+(\S[\s\S]{0,4095})$/
+
+export function parseInvocation(text: string): { action: string; target?: string; instruction: string } | null {
+  const explicit = explicitInvocation.exec(text)
+  if (explicit) return { action: explicit[1]!, target: explicit[2], instruction: text }
+  const natural = naturalInvocation.exec(text)
+  if (!natural) return null
+  const body = natural[1]!.trim()
+  if (!body) return null
+  return { action: 'instruct', instruction: body }
+}
 
 export interface HumanRequest {
   projectId: string
@@ -73,9 +84,9 @@ export async function verifyHuman(deps:GitLabIngressDeps, binding:Enrollment, re
   const created = Date.parse(canonical.createdAt)
   check(created === Date.parse(canonical.updatedAt) && created === Date.parse(request.updatedAt.replace(' UTC','Z').replace(' ','T')) &&
     now >= created && now-created <= 300_000, 'EVIDENCE_STALE')
-  const command = invocation.exec(canonical.text)
+  const command = parseInvocation(canonical.text)
   check(command, 'NOT_BOUND')
-  return { actorId: canonical.authorId, action:command[1]!, target:command[2] }
+  return { actorId: canonical.authorId, action:command.action, target:command.target }
 }
 
 async function normalize(request:IngressRequest, b:Enrollment, deps:GitLabIngressDeps, dev:boolean):Promise<Envelope> {
@@ -152,7 +163,7 @@ async function normalize(request:IngressRequest, b:Enrollment, deps:GitLabIngres
     fallback = [id, action, updated ?? '']
     const text = event === 'note' ? attrs.note : attrs.description
     if (event === 'note') z.string().parse(text)
-    if (!dev && !evidence.suppressed && event !== 'merge_request' && typeof text === 'string' && invocation.test(text)) {
+    if (!dev && !evidence.suppressed && event !== 'merge_request' && typeof text === 'string' && parseInvocation(text)) {
       check(updated && (event === 'note' ? action === 'create' : action === 'open') &&
         providerIdSchema.parse(attrs.author_id) === actorId, 'NOT_BOUND')
       await verifyHuman(deps,b,{projectId:b.projectId,kind:event,id,thread,authorId:actorId,updatedAt:updated},text)

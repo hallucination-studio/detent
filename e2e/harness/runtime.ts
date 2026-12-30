@@ -256,6 +256,15 @@ export async function prepareStartEnv(options: {
     DETENT_GITLAB_TOKEN_FILE: gitlabTokenFile,
     ...(mysqlPasswordFile ? { DETENT_MYSQL_PASSWORD_FILE: mysqlPasswordFile } : {}),
   }
+  // Only the dedicated quota audit identity reaches the service, not the seed
+  // or observer credentials used by the harness.
+  if (env.DETENT_MODE === 'dev' && options.inputEnv.DETENT_E2E_QUOTA &&
+      !env.DETENT_AUDIT_MYSQL_USER && merged.E2E_QUOTA_AUDIT_USER && merged.E2E_QUOTA_AUDIT_PASSWORD) {
+    const auditPasswordFile = join(tempDir, 'quota-audit-password')
+    await writeFile(auditPasswordFile, `${merged.E2E_QUOTA_AUDIT_PASSWORD}\n`, {mode:0o600})
+    env.DETENT_AUDIT_MYSQL_USER = merged.E2E_QUOTA_AUDIT_USER
+    env.DETENT_AUDIT_MYSQL_PASSWORD_FILE = auditPasswordFile
+  }
   // Never pass direct GitLab token env vars into the Detent service process.
   delete env.GITLAB_BOT_TOKEN
   delete env.GITLAB_TOKEN

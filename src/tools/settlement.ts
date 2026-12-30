@@ -1,6 +1,7 @@
 import {readFile} from 'node:fs/promises'
 import {createPool,type Pool} from 'mysql2/promise'
 import {z} from 'zod'
+import {check} from '../contracts/errors.js'
 import {ensure,label,parse,same,type Binding,type Invocation} from './scope.js'
 
 export const auditInput=z.strictObject({window:z.enum(['1h','24h']),incident:label})
@@ -40,12 +41,12 @@ export async function createEnvAuditSource(
  const passwordFile=env.DETENT_AUDIT_MYSQL_PASSWORD_FILE?.trim()
  const caFile=env.DETENT_AUDIT_MYSQL_CA_FILE?.trim()
  const local=['127.0.0.1','::1','localhost'].includes(host)
- ensure(local||(mode==='production'&&Boolean(caFile)),'CONFIG_INVALID')
- ensure(Boolean(passwordFile)||mode==='dev','CONFIG_INVALID')
+ check(local||(mode==='production'&&Boolean(caFile)),'CONFIG_INVALID')
+ check(Boolean(passwordFile)||mode==='dev','CONFIG_INVALID')
  const password=passwordFile
   ?(await readFile(passwordFile,'utf8')).replace(/\r?\n$/,'')
   :(mode==='dev'?(env.DETENT_AUDIT_MYSQL_PASSWORD??env.E2E_QUOTA_AUDIT_PASSWORD):undefined)
- ensure(!passwordFile||(Boolean(password)&&!/[\r\n\0]/.test(password!)),'CONFIG_INVALID')
+ check(!passwordFile||(password&&!/[\r\n\0]/.test(password)),'CONFIG_INVALID')
  const ssl=caFile?{ca:await readFile(caFile,'utf8'),rejectUnauthorized:true,verifyIdentity:true}:undefined
 
  const incidents=new Map<string,{synthetic:boolean}>()

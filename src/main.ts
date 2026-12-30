@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { setTimeout as sleep } from 'node:timers/promises'
-import { hookSecretsSchema, loadConfig, type Config, type Enrollment, type Mode } from './config.js'
+import { hookSecretsSchema, loadConfig, type Config, type Enrollment } from './config.js'
 import { envelopeSchema, shaSchema, type Envelope, type WakeDecision } from './contracts/domain.js'
 import { check, SafeError, safeError } from './contracts/errors.js'
 import { connectStore, type Store } from './db/index.js'
@@ -13,9 +13,9 @@ import { createImAdapter, type ImDeps } from './ingress/im.js'
 import { createIngressServer, type Admission } from './ingress/server.js'
 import { GitLabClient, LocalScrubbedRunner, type Action, type Binding, type MutationServices, type ToolDeps, type ToolScope, type WorkspaceRunner } from './tools/index.js'
 import { createEnvInventory, type Inventory } from './tools/prometheus.js'
-import type { RecipeServices, ReviewedRecipe } from './tools/recipe.js'
-import { same, ToolError } from './tools/scope.js'
-import { createEnvAuditSource, type AuditSource } from './tools/settlement.js'
+import type { RecipeServices } from './tools/recipe.js'
+import { same } from './tools/scope.js'
+import { createEnvAuditSource, type AuditSource, type EnvAuditLookup } from './tools/settlement.js'
 
 export function report(error:unknown) {
   console.error(JSON.stringify(safeError(error)))
@@ -295,6 +295,7 @@ export async function startService(config:Config,signal:AbortSignal,deps:Service
   if(signal.aborted) return
   const store=await (deps.connect??connectStore)(config)
   let hub:HubCatalog|undefined
+  let defaultAudit:EnvAuditLookup|undefined
   try {
     await store.migrate()
     if(signal.aborted) return
@@ -324,14 +325,23 @@ export async function startService(config:Config,signal:AbortSignal,deps:Service
       }),
     }
     const defaultRunner=new LocalScrubbedRunner({trustedDevelopment:config.mode==='dev'})
-    const hostTools=buildHostTools(config,store,catalog,gitlabFor,defaultRunner,deps)
+    let inventory=deps.inventory
+    try {
+      inventory??=createEnvInventory(process.env,config.mode,config.enrollments,deps.fetch)
+      if(!deps.audit) defaultAudit=await createEnvAuditSource(process.env,config.mode,config.enrollments)
+    } catch {throw new SafeError('CONFIG_INVALID')}
+    const hostTools=buildHostTools(config,store,catalog,gitlabFor,defaultRunner,{
+      ...deps,inventory,audit:deps.audit??defaultAudit,
+    })
     const server=httpServer(config,createAdmission(store),secrets,integrations)
-    const dispatcher=createDispatcher({repositories:store,modelConfig:config.modelConfig,
+    const dispatcher=createDispatcher({repositories:store,modelConfig:config.modelConfig,mode:config.mode,
       skillRoots:catalog.skillRoots.bind(catalog),decide:catalog.decide.bind(catalog),
       openHost:deps.openHost,hostTools})
     await serve(server,config.port,store,catalog,dispatcher,signal)
   } finally {
-    try {await hub?.dispose()} finally {await store.close()}
+    try {await hub?.dispose()} finally {
+      try {await defaultAudit?.close()} finally {await store.close()}
+    }
   }
 }
 

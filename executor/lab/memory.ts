@@ -1,5 +1,7 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
   renameSync, writeFileSync } from 'node:fs';
+import { open, readdir } from 'node:fs/promises';
+import { parseSessionFormatLogFilename } from '@deepseek-ai/dsh-session-format';
 import { randomUUID } from 'node:crypto';
 import { isAbsolute, join, resolve, sep } from 'node:path';
 import { z } from 'zod';
@@ -42,42 +44,61 @@ export function threadHistoryPartition(path: string, thread: z.infer<typeof thre
 }
 
 // Only the latest generation of this session can restore a plan restriction.
-function* sessionLogs(dir: string, sessionId: string, nested = false): Generator<string> {
+async function* sessionLogs(dir: string, sessionId: string, nested = false): AsyncGenerator<string> {
   if (!directory(dir)) return;
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
     if (entry.name === sessionId + '.jsonl') yield path;
     if (entry.name === sessionId && directory(path)) {
-      const latest = readdirSync(path).filter(file => /^session(?:\.v[1-9]\d*)?\.jsonl$/.test(file))
-        .sort((a, b) => a.localeCompare(b, 'en', { numeric: true })).at(-1);
+      let generation = -1, latest;
+      for (const file of await readdir(path)) {
+        const version = parseSessionFormatLogFilename(file);
+        if (version === undefined || version <= generation) continue;
+        generation = version;
+        latest = file;
+      }
       if (latest) yield join(path, latest);
     } else if (!nested && entry.isDirectory()) yield* sessionLogs(path, sessionId, true);
   }
 }
 
-function readLog(path: string, share: boolean, limit = Infinity) {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+const logFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+function readSharedLog(path: string) {
+  const fd = openSync(path, logFlags);
   try {
     const stat = fstatSync(fd);
-    if (!stat.isFile() || stat.uid !== process.getuid?.() || (share && stat.nlink !== 1)) throw Error('UNSAFE_HISTORY');
-    return stat.size > limit ? undefined : readFileSync(fd);
+    if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.nlink !== 1) throw Error('UNSAFE_HISTORY');
+    return readFileSync(fd);
   } finally { closeSync(fd); }
 }
 
 export async function sessionPlanActive(history: string, sessionId: string) {
+  const maxLine = 4 * 1024 * 1024;
   let remaining = 32 * 1024 * 1024;
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  for (const path of sessionLogs(join(history, 'sessions'), sessionId)) {
-    const log = readLog(path, false, remaining);
-    if (!log || (remaining -= log.length) < 0) return true;
-    let active = false;
+  for await (const path of sessionLogs(join(history, 'sessions'), sessionId)) {
+    await using file = await open(path, logFlags);
+    const stat = await file.stat();
+    if (!stat.isFile() || stat.uid !== process.getuid?.()) throw Error('UNSAFE_HISTORY');
+    if (stat.size > remaining) return true;
+    let active = false, tail = '';
+    const consume = (line: string) => {
+      if (Buffer.byteLength(line) > maxLine) throw Error('OVERSIZED_EVENT');
+      if (!line.trim()) return;
+      const event = JSON.parse(line);
+      if (event.type === 'plan/mode' && typeof event.data?.active === 'boolean') active = event.data.active;
+    };
     try {
-      for (const line of decoder.decode(log).split('\n')) {
-        if (Buffer.byteLength(line) > 4 * 1024 * 1024) return true;
-        if (!line.trim()) continue;
-        const event = JSON.parse(line);
-        if (event.type === 'plan/mode' && typeof event.data?.active === 'boolean') active = event.data.active;
+      for await (const chunk of file.createReadStream()) {
+        if ((remaining -= chunk.length) < 0) return true;
+        const lines = decoder.decode(chunk, { stream: true }).split('\n');
+        lines[0] = tail + lines[0];
+        tail = lines.pop()!;
+        if (tail.length > maxLine) return true;
+        for (const line of lines) consume(line);
       }
+      consume(tail + decoder.decode());
     } catch { return true; }
     if (active) return true;
   }
@@ -93,7 +114,7 @@ export function copyThreadSessions(from: string, to: string, tokens: readonly st
       if (entry.isSymbolicLink() || tokens.some(token => entry.name.includes(token))) throw Error('UNSAFE_HISTORY');
       if (entry.isDirectory() && depth < 2) copy(path, target, depth + 1);
       if (!entry.isFile() || !entry.name.endsWith('.jsonl')) continue;
-      let log = readLog(path, true)!.toString('utf8');
+      let log = readSharedLog(path).toString('utf8');
       for (const token of tokens) log = log.replaceAll(token, '[redacted]');
       const tmp = join(destination, '.' + randomUUID());
       writeFileSync(tmp, log, { mode: 0o600, flag: 'wx' });

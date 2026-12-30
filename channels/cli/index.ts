@@ -3,35 +3,18 @@ import { resolve } from 'node:path';
 import { createInterface, type Interface } from 'node:readline/promises';
 import { stripVTControlCharacters } from 'node:util';
 import type { DeepSeekHarnessOptions, SdkUserQuestionAnswer } from '@deepseek-ai/dsh-sdk-client';
-import { classification, visible, type Authority, type ExecutionReceipt, type WakeupPayload } from '../../executor/contracts.ts';
+import { classification, visible, type Authority, type Partition } from '../../executor/contracts.ts';
 import { assemble, parseApprovalReply, redactOutbound } from '../../gitlab/src/index.ts';
 import { renderApprovalCard, renderReceiptCard, sanitizeCardText } from '../../executor/cards.ts';
 import { digest } from '../../executor/seal.ts';
-import type { RelayStore } from '../../executor/relay/store.ts';
-import type { ReconcileQueue } from '../../executor/relay/control-plane.ts';
-import type { ApprovalVerifier } from '../approvals.ts';
-import { checkLiveWatch } from '../gitlab/automation.ts';
-import { commitOnce, createChannelEngine, tryDelegatedAutoApprove, wakeupPrompt } from '../engine.ts';
-import { caseIdentity, partition, type Colleague, type Partition } from '../colleague.ts';
 
-const cliApprovalVerifier: ApprovalVerifier = {
-  kind: 'cli',
-  async verify({ proposal, thread, source, challengeDigest }) {
-    const uid = userInfo().uid;
-    const decision = parseApprovalReply(source);
-    if (!process.stdin.isTTY || !process.stdout.isTTY || proposal.owner.channel !== 'cli' ||
-        thread.id !== digest(proposal.owner) || thread.root !== uid || uid !== process.getuid?.() ||
-        decision?.kind !== 'approve' || !visible(proposal.owner.audience,
-          classification.parse(process.env.DETENT_CLI_CEILING ?? 'confidential'))) throw Error('LOCAL_IDENTITY_REQUIRED');
-    return { challengeDigest, approverId: 'uid:' + uid, approved: true, assurance: 'local-tty' };
-  },
-};
-
-export const localAuthority: Authority = async (c, thread, raw, mode) => {
-  const challengeDigest = digest({ proposal: c, thread, source: raw });
-  const decision = await cliApprovalVerifier.verify({ proposal: c, thread, source: raw, mode, challengeDigest });
-  if (!decision.approved) throw Error('LOCAL_IDENTITY_REQUIRED');
-  return decision.approverId;
+export const localAuthority: Authority = async (proposal, thread, source) => {
+  const uid = userInfo().uid;
+  if (!process.stdin.isTTY || !process.stdout.isTTY || proposal.owner.channel !== 'cli' ||
+      thread.id !== digest(proposal.owner) || thread.root !== uid || uid !== process.getuid?.() ||
+      source !== JSON.stringify([proposal.id, '同意']) || !visible(proposal.owner.audience,
+        classification.parse(process.env.DETENT_CLI_CEILING ?? 'confidential'))) throw Error('LOCAL_IDENTITY_REQUIRED');
+  return 'uid:' + uid;
 };
 
 export function openTerminal(input: NodeJS.ReadableStream, output: NodeJS.WritableStream) {
@@ -61,8 +44,10 @@ export function terminalQuestions(terminal: Interface, secrets: readonly string[
   };
 }
 
+import type { Colleague } from '../colleague.ts';
+
 export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; domain?: string; audience?: string },
-  trusted?: { cardKey: string; secrets: string[]; relay: RelayStore; reconcileQueue: ReconcileQueue }) {
+  cardKey: string, secrets: string[]) {
   const owner = userInfo();
   const maximum = classification.parse(process.env.DETENT_CLI_CEILING ?? 'confidential');
   const p: Partition = {
@@ -71,103 +56,31 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
     projectId: resolve(flags.repo || '.'), topic: 'local', threadScope: 'terminal',
   };
   const verify = async () => userInfo().uid === owner.uid && visible(p.audience, maximum);
+  const pending: import('../../executor/contracts.ts').ActionProposal[] = [];
   const gateway = brain.gateway;
-  const engine = trusted && createChannelEngine({
-    channel: p.channel, permissionDomain: p.permissionDomain, gateway, relay: trusted.relay,
-    reconcileQueue: trusted.reconcileQueue,
-    checkLiveWatch: watch => checkLiveWatch(watch, { gateway }),
-    async handleWakeup(record, wake, admit) {
-      if (JSON.stringify(caseIdentity(p)) !== JSON.stringify(caseIdentity({ ...p, speakerId: record.speakerId,
-        projectId: record.originProjectId, threadScope: record.threadScope, topic: record.originTopic,
-        audience: record.audience, internal: record.internal }))) throw Error('ACCESS_DENIED');
-      await admit();
-      console.log(await ask(wakeupPrompt(wake.payload), false, true, wake.payload));
-    },
-  });
-  async function ask(input: string, interactive = false, continuation = false, wakePayload?: WakeupPayload): Promise<string> {
-    const decision = continuation ? undefined : parseApprovalReply(input);
+  return async function ask(input: string, interactive = false) {
+    const decision = parseApprovalReply(input);
     if (decision) {
-      if (!gateway || !trusted || !engine) throw Error('UNVERIFIED');
-      const ids = await brain.pendingProposalIds(p);
-      if (!ids.length) throw Error('NO_DECISION');
-      const replies: string[] = [];
-      for (const id of ids) {
-        const c = await gateway.proposal(id);
-        const thread = await gateway.thread(id);
-        if (!await verify() || c.id !== id || partition(p) !== partition(c.owner) || !visible(c.level, p.audience) ||
-            !thread || thread.id !== digest(p) || thread.root !== owner.uid) throw Error('UNVERIFIED');
-        if (decision.kind === 'reject') {
-          if (!interactive || !process.stdin.isTTY || !process.stdout.isTTY || process.getuid?.() !== owner.uid)
-            throw Error('UNVERIFIED');
-          const rejectedBy = 'uid:' + owner.uid;
-          const { reason } = decision;
-          try { await gateway.rejectVote(id, rejectedBy, reason); }
-          catch (err) {
-            if (err instanceof Error && err.message === 'ALREADY_REJECTED') continue;
-            throw err;
-          }
-          await engine.settleRejectionAndContinue(c, { rejectedBy, ...(reason && { reason }), rejectedAt: new Date().toISOString() });
-          replies.push('已记录拒绝' + (reason ? '：' + redactOutbound(reason, trusted.secrets, true) : '') + '。');
-          continue;
-        }
-        if (!interactive) throw Error('UNVERIFIED');
-        const previous = await gateway.receipt(id);
-        if (previous && previous.status !== 'waiting' || await gateway.voted(id)) continue;
-        await localAuthority(c, thread, input);
-        const vote = await gateway.authorizeVote(id, input);
-        if (!vote.ready) {
-          replies.push(assemble(renderApprovalCard(c, true, trusted.cardKey, vote), trusted.secrets));
-          continue;
-        }
-        const receipt = await commitOnce(gateway, c, vote.grantId);
-        await engine.settleProposalAndContinue(c, receipt);
-        replies.push(assemble(renderReceiptCard(c, receipt, trusted.cardKey), trusted.secrets));
-      }
-      if (!replies.length) throw Error('NO_DECISION');
-      return replies.join('\n\n');
-    }
-    if (trusted && !continuation && await verify()) {
-      const record = await trusted.relay.findCaseByIdentity(caseIdentity(p));
-      if (record) {
-        await trusted.relay.clearRejectedDigests(record.caseId);
-        await trusted.relay.reopenWaitingCase(record.caseId);
-      }
-    }
-    const references = new Map<string, ExecutionReceipt | undefined>();
-    const output = assemble(await brain.ask(p, input, verify, (ref, { receipt }) =>
-      references.set(ref, receipt), undefined, { continuation, wakePayload }), trusted?.secrets);
-    if (!references.size || !gateway || !trusted || !engine) return output;
-    const cards = [];
-    const caseRecord = await trusted.relay.findCaseByIdentity(caseIdentity(p));
-    for (const [ref, dispatched] of references) {
-      const c = await gateway.proposal(ref);
-      if (!await verify() || partition(p) !== partition(c.owner) || !visible(c.level, p.audience)) throw Error('UNVERIFIED');
-      let receipt = dispatched ?? await gateway.receipt(ref);
-      if (!receipt || receipt.status === 'waiting') {
-        receipt = await tryDelegatedAutoApprove({
-          gateway, proposal: c, caseRecord,
-          beforeCommit: async () => { if (!await verify()) throw Error('UNVERIFIED'); },
-          settle: engine.settleProposalAndContinue,
-        });
-      } else await engine.settleProposalAndContinue(c, receipt);
-      if (receipt && receipt.status !== 'waiting') {
-        cards.push(assemble(renderReceiptCard(c, receipt, trusted.cardKey), trusted.secrets));
+      const c = pending.shift();
+      if (!interactive || !gateway || !c || !await verify() || !process.stdin.isTTY || !process.stdout.isTTY)
+        throw Error('UNVERIFIED');
+      if (decision.kind === 'reject') {
+        await gateway.rejectVote(c.id, 'uid:' + owner.uid);
+        input = '用户拒绝了 ' + c.id + '，请勿重新提交。';
       } else {
-        if (!await gateway.bound(ref)) await gateway.bind(ref, p, digest(p), owner.uid);
-        cards.push(assemble(renderApprovalCard(c, true, trusted.cardKey), trusted.secrets));
-        if (caseRecord) await trusted.relay.markCaseWaitingApproval(caseRecord.caseId);
+        const vote = await gateway.authorizeVote(c.id, JSON.stringify([c.id, '同意']));
+        if (!vote.ready) return '仍需其他审批人。';
+        const receipt = await gateway.commit(c.id, vote.grantId);
+        console.log(assemble(renderReceiptCard(c, receipt, cardKey), secrets));
+        input = '执行回执，请继续核实。' + JSON.stringify(receipt);
       }
     }
-    return cards.join('\n\n') + '\n\n---\n\n**AI 研判**\n\n' + output;
-  }
-  return Object.assign(ask, {
-    async resume() {
-      const record = await trusted?.relay.findCaseByIdentity(caseIdentity(p));
-      if (record && engine) {
-        await engine.drainReconciles();
-        await engine.pollWatches(record.caseId);
-      }
-    },
-    async close() { await engine?.close(); },
-  });
+    const result = await brain.ask(p, input, verify);
+    for (const c of result.proposals) {
+      await gateway!.bind(c.id, p, digest(p), owner.uid);
+      pending.push(c);
+    }
+    const card = pending[0] && assemble(renderApprovalCard(pending[0], true, cardKey), secrets);
+    return [assemble(result.text, secrets), card].filter(Boolean).join('\n\n');
+  };
 }

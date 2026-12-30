@@ -9,7 +9,7 @@ import { text as readText } from 'node:stream/consumers';
 const token = process.env.DETENT_GATEWAY_TOKEN;
 const base = URL.parse(process.env.DETENT_GATEWAY_URL ?? '');
 const helpText = `detent services (Git provider and apiPathPrefix) | detent schema [TOPIC [ACTION]]
-detent status [ID] | cancel ID | read-mark | watch list|add JSON|cancel ID
+detent status [ID] | cancel ID | read-mark
 detent http SERVICE METHOD /path [--query k=v] [--header k:v] [--content-type TYPE]
   [--data JSON | --data-raw TEXT | --multipart name=value|name=@file[;type=MIME]]
 detent git SERVICE ACTION --json JSON (e.g. api_get, push_files, merge_mr)
@@ -71,7 +71,7 @@ function bundle(directory) {
   return files.sort((a, b) => Buffer.compare(Buffer.from(a.path), Buffer.from(b.path)));
 }
 
-const sections = ['request', 'meta', 'watch', 'governance'];
+const sections = ['request', 'meta', 'governance'];
 const commands = {
   http: ['query', 'header', 'multipart', 'data', 'data-raw', 'content-type', 'read-only'],
   git: ['json'], sql: ['params'], cli: ['env', 'cwd', 'bundle', 'stdin', 'read-only'],
@@ -94,16 +94,8 @@ function parse([carrier, ...args]) {
     return { path: '/v1/' + (carrier === 'status' ? 'receipts' : carrier) };
   if (carrier === 'status' || carrier === 'cancel') {
     check(count === 1 && /^[\w:-][\w.:-]{0,118}$/.test(first));
-    const id = /^D-[0-9A-F]{8}$/i.test(first) ? first.toUpperCase() : first;
+    const id = first;
     return carrier === 'status' ? { path: '/v1/receipt/' + id } : { method: 'POST', path: '/v1/cancel/' + id };
-  }
-  if (carrier === 'watch') {
-    const path = '/v1/watches';
-    if (first === 'list' && count === 1) return { path };
-    check(count === 2);
-    if (first === 'add') return { path, body: { watches: [].concat(json(second)) } };
-    check(first === 'cancel' && /^[\w.-]{1,128}$/.test(second));
-    return { method: 'DELETE', path: path + '/' + second };
   }
   const serviceId = args.shift(), meta = {}, local = {};
   check(Object.hasOwn(commands, carrier) && serviceId && /^[\w.-]+$/.test(serviceId));

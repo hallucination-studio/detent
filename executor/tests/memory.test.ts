@@ -48,3 +48,20 @@ it('keeps planning locked for oversized or malformed native history', async t =>
   for (let i = 0; i < 32; i++) appendFileSync(path, line);
   expect(await recover()).toBe(true);
 });
+
+it('streams only the latest native generation and preserves a split UTF-8 event and unterminated last line', async t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'plan-stream-')));
+  t.onTestFinished(() => rmSync(root, { recursive: true, force: true }));
+  const dir = join(root, 'sessions', 'project', 'current');
+  mkdirSync(dir, { recursive: true });
+  const mode = (active: boolean) => JSON.stringify({ type: 'plan/mode', data: { active } });
+  writeFileSync(join(dir, 'session.v9.jsonl'), mode(true));
+  writeFileSync(join(dir, 'session.v011.jsonl'), 'invalid');
+  const path = join(dir, 'session.v10.jsonl');
+  writeFileSync(path, JSON.stringify({ text: '审'.repeat(80000) }) + '\n' + mode(true) + '\n' + mode(false));
+  expect(await sessionPlanActive(root, 'current')).toBe(false);
+  appendFileSync(path, '\n' + mode(true));
+  expect(await sessionPlanActive(root, 'current')).toBe(true);
+  writeFileSync(path, Buffer.concat([Buffer.from(mode(false) + '\n"'), Buffer.of(0xff), Buffer.from('"')]));
+  expect(await sessionPlanActive(root, 'current')).toBe(true);
+});

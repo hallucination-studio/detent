@@ -17,7 +17,7 @@ export interface WaitSpec {
 
 type PublicActivityPhase = 'inspecting' | 'editing' | 'verifying' | 'awaiting-approval' | 'awaiting-event' | 'reconciling';
 
-export interface PublicActivity {
+interface PublicActivity {
   readonly phase: PublicActivityPhase; readonly completed: number;
   readonly total: number;
   readonly elapsedMs: number;
@@ -32,7 +32,7 @@ const TOOL_PHASE_MAP: Readonly<Record<string, PublicActivityPhase>> = {
 };
 
 // Project counts and phase only. Tool arguments and outputs stay private.
-export function projectPublicActivity(
+function projectPublicActivity(
   events: readonly { readonly type: string; readonly name?: string; readonly elapsedMs?: number }[],
   startedAtMs: number,
   nowMs = Date.now(),

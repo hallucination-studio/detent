@@ -6,7 +6,7 @@ import { canonical } from './canonical.ts';
 
 export { canonical };
 export const digest = (data: unknown) => createHash('sha256').update(canonical(data)).digest('hex');
-export const code = () => 'D-' + randomBytes(4).toString('hex').toUpperCase();
+export const code = () => randomBytes(16).toString('hex');
 
 // Aggregate ceiling for the sealed request and its JSON representation.
 export const changeLimit = 68 * 1024 * 1024;

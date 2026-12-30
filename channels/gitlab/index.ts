@@ -1,835 +1,101 @@
-import { createHmac } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
-import { z } from 'zod';
-import { equal, jsonBody, listen } from '../../executor/server.ts';
-import { digest } from '../../executor/seal.ts';
-import { classification, PROPOSAL_ID_RE, visible, type ApprovalLocation, type ActionProposal,
-  type ExecutionReceipt, type GatewayDispatchResult, type WakeupPayload } from '../../executor/contracts.ts';
-import { GitLabClient, gitlabTransientError, internalNote, isGitLabTransientError, NotSent, signedReply, verifyReply, type Note, type Topic } from '../../gitlab/src/index.ts';
-import { assemble, signPreassembled, verifyPreassembled } from '../../gitlab/src/outbound.ts';
-import { caseIdentity, roomPartition, type Colleague, type Partition } from '../colleague.ts';
-import { parseApprovalReply } from '../../gitlab/src/approvals.ts';
-import { createChannelEngine, tryDelegatedAutoApprove, type ChannelEngineOptions } from '../engine.ts';
-import {
-  formatChangeRequestPrompt, formatThreadCommentContext, isPlanCommand,
-  type InboundEventKind, type PriorityTier, type TurnPriorityGate,
-} from '../events.ts';
-import { formatTimestampInZone, mergeBotLabel, type BotLabelPrefix } from '../labels.ts';
-import { deliveries, restrictedProgress } from './delivery.ts';
-import { resolveRepairBlockedTopic, resolveUnattendedTarget } from './automation.ts';
-import type { DeliveryOutbox, MysqlWebhookInbox, OutboxRecord, ReconcileQueue } from '../../executor/relay/control-plane.ts';
-import type { SealBackend } from '../../executor/seal.ts';
-import type { ArtifactStore } from '../../executor/artifact-store.ts';
-import { relayEvents, type RelayOptions } from './relay.ts';
-import { gitlabEventKey, hook, type GitLabHookEvent } from './events.ts';
-import {
-  ingestGenericWebhook, type GenericWebhookEnvelope,
-  type ResolvedWebhookSource, type WebhookSourceConfig,
-} from '../webhooks/generic.ts';
+import { internalNote, parseApprovalReply, signedReply, verifyReply, type Topic } from '../../gitlab/src/index.ts';
+import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
+import { visible, type Partition } from '../../executor/contracts.ts';
+import type { Colleague } from '../colleague.ts';
+import { gitlabAuthority, refs, type Settings } from './delivery.ts';
+import type { GitLabHookEvent } from './events.ts';
 
-const id = z.int().positive();
-const pendingSettlements = z.array(z.strictObject({
-  proposalId: z.string().regex(PROPOSAL_ID_RE), sourceNoteId: id.optional(),
-})).nonempty();
-const terminalReceipts = new Set(['confirmed', 'failed', 'stale']);
-const TRANSIENT_TURN_ERRORS = new Set(['GITLAB_TRANSIENT', 'MIRROR_SYNC_FAILED', 'GITLAB_CONNECT_FAILED']);
-const PERMANENT_GITLAB_ERRORS = new Set([
-  'WRONG_TARGET', 'INELIGIBLE', 'UNVERIFIED', 'AUDIENCE_CHANGED', 'NOTE_CHANGED', 'THREAD_CHANGED',
-  'WRONG_AUTHOR', 'MISSING_THREAD', 'ALREADY_REJECTED', 'NO_DECISION', 'WRONG_THREAD', 'NOT_HUMAN',
-  'PROTECTION_HELD', 'STALE_PROTECTION_EPOCH', 'STALE_PROPOSAL', 'POLICY_CHANGED', 'EXPIRED', 'BUDGET_EXCEEDED',
-  'DUPLICATE_APPROVER', 'ALREADY_AUTHORIZED', 'INVALID_BINDING', 'POLICY_NOT_DELEGATED',
-  'UNVERIFIED_DECISION', 'OUT_OF_SCOPE', 'WRONG_AUDIENCE', 'WRONG_TOPIC', 'OWNER_CHANGED',
-]);
-const formatElapsed = (sec: number) => sec < 60 ? sec + ' 秒' : Math.floor(sec / 60) + ' 分 ' + (sec % 60) + ' 秒';
-
-function reviewEvidence(item: Awaited<ReturnType<GitLabClient['getMergeRequest']>>) {
-  const paths = new Set<string>();
-  const addPath = (p: unknown) => { if (typeof p === 'string' && p) paths.add(p); };
-  if (Array.isArray(item.changed_paths)) item.changed_paths.forEach(addPath);
-  let additions = 0, deletions = 0, hasDiff = false;
-  if (Array.isArray(item.changes)) for (const file of item.changes) {
-    addPath(file?.old_path);
-    addPath(file?.new_path);
-    if (typeof file?.diff !== 'string') continue;
-    hasDiff = true;
-    for (const line of file.diff.split('\n')) {
-      if (line.startsWith('+') && !line.startsWith('+++ ')) additions++;
-      if (line.startsWith('-') && !line.startsWith('--- ')) deletions++;
+export function webhook(s: Settings & { brain: Colleague; cardKey: string }) {
+  const { client, brain, botId, signingKey, cardKey } = s;
+  const gateway = brain.gateway;
+  return async function deliver(event: GitLabHookEvent) {
+    if (event.object_kind === 'push' || event.object_kind === 'pipeline') return;
+    const { user, object_attributes: attrs, project: { id: project } } = event;
+    const allowed = () => project === s.projectId || !!s.allowedProjectIds?.(project);
+    if (!allowed() || user.id === botId || attrs.system) return;
+    const note = event.object_kind === 'note';
+    if (note ? attrs.action && attrs.action !== 'create' : attrs.action !== 'open') return;
+    const kind = event.object_kind === 'issue' || note && event.issue ? 'issue' : 'mr';
+    const iid = note ? (event.issue ?? event.merge_request)?.iid : attrs.iid;
+    if (!iid) return;
+    const topic: Topic = { kind, iid };
+    const origin = note ? await client.getNote(project, topic, attrs.id) : undefined;
+    if (origin && (origin.author.id !== user.id || origin.system !== false || origin.id !== attrs.id)) return;
+    const internal = origin ? internalNote(origin) : false;
+    const discussionId = origin?.type === 'DiscussionNote' ? attrs.discussion_id : undefined;
+    if (origin?.type === 'DiscussionNote' && !discussionId) return;
+    async function access(speakerId: number, sourceNoteId?: number, thread?: string) {
+      const [member, audience] = await Promise.all([
+        client.checkSpeakerAccess(project, speakerId, internal ? 30 : 20),
+        client.resolveWriteAudience(project, topic, { internal, sourceNoteId, speakerId, discussionId: thread }),
+      ]);
+      if (!allowed() || !member || !audience.verified) throw Error('ACCESS_DENIED');
+      return audience.level;
     }
-  }
-  const files = Number(item.changes_count);
-  const fileCount: typeof item.diff_stats = Number.isSafeInteger(files) ? { files } : undefined;
-  const diffStats = item.diff_stats ?? (hasDiff ? { additions, deletions, files: item.changes?.length } : fileCount);
-  const pipelineStatus = item.head_pipeline?.status ?? item.pipeline?.status;
-  const changedPaths = paths.size ? [...paths] : undefined;
-  return { baseSha: item.diff_refs?.base_sha, changedPaths, diffStats, pipelineStatus };
-}
-
-const checkAudience = (verify: () => Promise<boolean>) => async () => {
-  if (!await verify()) throw Error('AUDIENCE_CHANGED');
-};
-
-async function notePage(client: GitLabClient, project: number, topic: Topic, discussionId?: string, page = 1) {
-  if (!discussionId) return client.listNotes(project, topic, page);
-  const discussion = await client.getDiscussion(project, topic, discussionId);
-  if (discussion.id !== discussionId) throw Error('THREAD_CHANGED');
-  return discussion.notes;
-}
-
-export async function backfillVisibleHistory(client: GitLabClient, projectId: number, topic: Topic, opts: {
-    internal: boolean;
-    discussionId?: string;
-    afterNoteId?: number;
-    beforeNoteId?: number;
-    speakerId?: number;
-    sharedThreadSessions?: boolean;
-    botId?: number;
-    conversationRef?: string;
-    signingKey?: string;
-    maxPages?: number;
-    maxItems?: number;
-  },
-): Promise<Note[]> {
-  const maxPages = opts.maxPages ?? 5;
-  const maxItems = opts.maxItems ?? 50;
-  const allowNote = (n: Note) => {
-    if (n.system || internalNote(n) !== opts.internal) return false;
-    if (opts.afterNoteId !== undefined && n.id <= opts.afterNoteId) return false;
-    if (opts.beforeNoteId !== undefined && n.id >= opts.beforeNoteId) return false;
-    if (opts.sharedThreadSessions && !opts.discussionId && n.type) return false;
-    if (opts.botId !== undefined && n.author.id === opts.botId) {
-      if (!opts.conversationRef || !opts.signingKey) return false;
-      return verifyReply(n.body, opts.signingKey)?.conversationRef === opts.conversationRef;
-    }
-    return opts.sharedThreadSessions || opts.speakerId === undefined || n.author.id === opts.speakerId;
-  };
-  const notes: Note[] = [];
-  for (let page = 1; page <= maxPages; page++) {
-    const batch = await notePage(client, projectId, topic, opts.discussionId, page).catch(err => {
-      if (err instanceof Error && err.message === 'THREAD_CHANGED') return [];
-      throw err;
-    });
-    for (const n of batch) if (allowNote(n)) notes.push(n);
-    if (opts.discussionId || batch.length < 100 || notes.length >= maxItems) break;
-  }
-  return notes.sort((a, b) => a.id - b.id).slice(-maxItems);
-}
-
-interface Options extends RelayOptions {
-  acceptSchedule?: ChannelEngineOptions['acceptSchedule'];
-  sharedThreadSessions?: boolean;
-  priorityGate?: TurnPriorityGate;
-  maxConcurrentTurns?: number;
-  maxConcurrentInbox?: number;
-  verifyUnattended?: (owner: Partition) => Promise<boolean>;
-  minApproverAccessLevel?: number;
-  inbox?: MysqlWebhookInbox;
-  outbox?: DeliveryOutbox;
-  reconcileQueue?: ReconcileQueue;
-  sealBackend?: SealBackend;
-  artifactStore?: ArtifactStore;
-  artifactDomain?: string;
-  webhookSources?: ReadonlyMap<string, ResolvedWebhookSource>;
-  onGenericWebhook?: (spec: WebhookSourceConfig, envelope: GenericWebhookEnvelope, matched: number) => Promise<void> | void;
-  autoReconcileDelaysMs?: readonly number[];
-  autoResolveDiscussions?: boolean;
-  backfillHistory?: boolean;
-  syncLabels?: boolean;
-  labelPrefix?: BotLabelPrefix;
-  timeZone?: string;
-  botUsername?: string;
-  requireMention?: boolean;
-  onCardSettled?: (proposal: ActionProposal, receipt: ExecutionReceipt, meta?: { sourceNoteId?: number }) => Promise<void> | void;
-  allowedProjectIds?: (projectId: number) => boolean;
-  additionalProjectIds?: readonly number[];
-  pollIntervalMs?: number;
-  drainIntervalMs?: number;
-  reconcilePollMs?: number;
-  client: GitLabClient; brain: Colleague; projectId: number; botId: number; permissionDomain: string;
-  secret: string; signingKey: string; receiptDir: string; port?: number; host?: string; ackTimeoutMs?: number; cardKey?: string;
-}
-
-export function webhook(options: Options) {
-  const { client, brain, projectId, botId, signingKey, permissionDomain, receiptDir } = options;
-  if (!options.secret || signingKey.length < 32 || options.secret === signingKey || !permissionDomain)
-    throw Error('INVALID_WEBHOOK_SETTINGS');
-  id.parse(projectId);
-  id.parse(botId);
-  mkdirSync(receiptDir, { mode: 0o700, recursive: true });
-  const ref = (purpose: string, raw: string) => createHmac('sha256', signingKey).update(purpose + '\n' + raw).digest('hex');
-  const pending = new Map<string, Promise<void>>();
-  const activeTurns = new Map<string, { headSha?: string; controller: AbortController }>();
-  let closing = false;
-  const allowed = (pid: number) => pid === projectId || !!options.additionalProjectIds?.includes(pid) ||
-    options.allowedProjectIds?.(pid) === true;
-
-  async function syncIssueLabel(room: Partition, topic: Topic, state: string) {
-    const targetProject = Number(room.projectId);
-    if (room.internal || !options.syncLabels || topic.kind !== 'issue') return;
-    try {
-      const issue = await client.getIssue(targetProject, topic.iid);
-      const next = mergeBotLabel(issue.labels ?? [], state, options.labelPrefix);
-      if (JSON.stringify(issue.labels ?? []) === JSON.stringify(next)) return;
-      const audience = await client.resolveWriteAudience(targetProject, topic);
-      if (!audience.verified || audience.level !== room.audience || !allowed(targetProject)) throw Error('AUDIENCE_CHANGED');
-      await client.updateIssueLabels(targetProject, topic.iid, next);
-    } catch (err) {
-      console.warn('LABEL_SYNC_FAILED', targetProject, topic.iid, err instanceof Error ? err.message : 'UNKNOWN');
-    }
-  }
-
-  async function verifyRoomOrigin(owner: Partition, meta?: { sourceNoteId?: number }) {
-    if (owner.permissionDomain !== permissionDomain) return false;
-    if (owner.channel === 'schedule' || owner.channel === 'webhook') return options.verifyUnattended?.(owner) ?? false;
-    if (owner.channel !== 'gitlab') return false;
-    const project = Number(owner.projectId), speakerId = Number(owner.speakerId);
-    const [kind, rawIid] = owner.topic.split('/');
-    if (kind !== 'issue' && kind !== 'mr') return false;
-    const topic: Topic = { kind, iid: id.parse(Number(rawIid)) };
-    const discussionId = owner.threadScope.startsWith('discussion/')
-      ? owner.threadScope.slice('discussion/'.length) : undefined;
-    if (!allowed(project) || !await client.checkSpeakerAccess(project, speakerId, owner.internal ? 30 : 20)) return false;
-    const a = await client.resolveWriteAudience(project, topic, {
-      internal: owner.internal, discussionId, sourceNoteId: meta?.sourceNoteId, speakerId,
-    });
-    return a.verified && a.level === owner.audience;
-  }
-
-  function writeNote(project: number, topic: Topic, internal: boolean, discussionId: string | undefined,
-    body: Parameters<GitLabClient['createNote']>[2], noteId?: number) {
-    if (noteId) return client.updateNote(project, topic, noteId, body, internal, discussionId);
-    return discussionId ? client.replyDiscussion(project, topic, discussionId, body, internal)
-      : client.createNote(project, topic, body, internal);
-  }
-
-  const NEVER_SENT_OUTBOX_ERRORS = new Set([
-    'AUDIENCE_CHANGED', 'WRONG_TARGET', 'WRONG_CHANNEL', 'REPLY_CHANGED', 'PRE_SEND_FAILED', 'NOT_SENT',
-  ]);
-
-  async function deliverOutboxItem(item: OutboxRecord): Promise<string | undefined> {
-    const p = item.payload;
-    const uncertain = item.attempts > 1 && !NEVER_SENT_OUTBOX_ERRORS.has(item.lastError ?? '');
-    const preSend = async <T>(fn: () => T | Promise<T>): Promise<T> => {
-      try { return await fn(); }
-      catch (err) {
-        if (uncertain) throw Error('UNCONFIRMED');
-        const code = err instanceof Error ? err.message : '';
-        throw Error(NEVER_SENT_OUTBOX_ERRORS.has(code) ? code : 'PRE_SEND_FAILED');
-      }
-    };
-    const { targetProject, topic, internal, discussionId, body, expected } = await preSend(async () => {
-      const projectNum = id.parse(Number(p.projectId));
-      const verifiedBody = verifyPreassembled(z.string().parse(p.body), z.string().parse(p.bodyMac), signingKey, [options.secret]);
-      const meta = verifyReply(String(p.body), signingKey);
-      if (p.repairBlocked === true) {
-        if (item.permissionDomain !== permissionDomain || Boolean(p.internal) || p.noteId ||
-            meta?.phase !== 'sealed' || meta.status !== 'blocked') throw Error('WRONG_TARGET');
-        const branch = z.string().min(1).parse(p.branch);
-        const audience = classification.parse(p.audience);
-        if (meta.conversationRef !== digest(['repair', projectNum, branch])) throw Error('WRONG_TARGET');
-        const resolved = await resolveRepairBlockedTopic(client, projectNum, branch, audience, allowed);
-        if (!resolved.ok) throw Error(resolved.code);
-        return { targetProject: projectNum, topic: resolved.topic, internal: false,
-          discussionId: undefined, body: verifiedBody, expected: meta };
-      }
-      const owner = p.owner as Partition;
-      const sourceNoteId = id.optional().parse(p.sourceNoteId);
-      if (item.permissionDomain !== permissionDomain || !owner || !await verifyRoomOrigin(owner, { sourceNoteId }))
-        throw Error('AUDIENCE_CHANGED');
-      const targetTopic = p.topic as Topic;
-      const isInternal = Boolean(p.internal);
-      const discId = typeof p.discussionId === 'string' ? p.discussionId : undefined;
-      if (owner.channel === 'schedule' || owner.channel === 'webhook') {
-        if (!options.currentGovernance || isInternal || p.noteId || meta?.phase !== 'sealed') throw Error('WRONG_TARGET');
-        const target = await resolveUnattendedTarget({ room: owner, client, allowedProjectIds: allowed, gateway: brain.gateway,
-          currentGovernance: options.currentGovernance }, projectId, z.string().min(1).optional().parse(p.proposalId));
-        if (!target || target.projectId !== projectNum || target.topic.kind !== targetTopic.kind || target.topic.iid !== targetTopic.iid ||
-            target.discussionId !== discId || meta.conversationRef !== digest([owner, projectNum, targetTopic, discId]))
-          throw Error('WRONG_TARGET');
-      } else if (owner.topic !== targetTopic.kind + '/' + targetTopic.iid || owner.internal !== isInternal ||
-          Number(owner.projectId) !== projectNum || owner.threadScope !== (discId ? 'discussion/' + discId : 'timeline'))
-        throw Error('WRONG_TARGET');
-      return { targetProject: projectNum, topic: targetTopic, internal: isInternal,
-        discussionId: discId, body: verifiedBody, expected: meta };
-    });
-    if (p.noteId) {
-      const current = await preSend(() => client.getNote(targetProject, topic, id.parse(Number(p.noteId))));
-      const meta = verifyReply(current.body, signingKey);
-      if (!meta || current.author.id !== botId || internalNote(current) !== internal ||
-          expected && expected.turnRef !== meta.turnRef) throw Error(uncertain ? 'UNCONFIRMED' : 'REPLY_CHANGED');
-      if (meta.phase === 'sealed') return String(current.id);
-    } else if (uncertain) {
-      const notes = await notePage(client, targetProject, topic, discussionId);
-      const prior = notes.find(n => n.author.id === botId && internalNote(n) === internal &&
-        expected && verifyReply(n.body, signingKey)?.turnRef === expected.turnRef);
-      if (prior) return String(prior.id);
-      throw Error('UNCONFIRMED');
-    }
-    try {
-      const note = await writeNote(targetProject, topic, internal, discussionId, body, p.noteId ? id.parse(Number(p.noteId)) : undefined);
-      return String(note.id);
-    } catch (err) {
-      if (!uncertain && err instanceof NotSent) throw Error('NOT_SENT');
-      throw err;
-    }
-  }
-
-  let engineRef: ReturnType<typeof createChannelEngine>;
-  const kickWakeups = () => options.inbox
-    ? void engineRef.drainWakeups().catch(() => console.error('WAKEUP_DRAIN_PENDING'))
-    : engineRef.drainWakeups();
-  const events = relayEvents(options, allowed, respond, kickWakeups);
-  const delivery = brain.gateway && deliveries({
-      ...options, allowedProjectIds: allowed,
-      onCardSettled: (c, result, meta) => engineRef.settleProposalAndContinue(c, result, meta),
-      onCardRejected: (c, rejectedBy, reason, meta) => engineRef.settleRejectionAndContinue(c,
-        { rejectedBy, reason, rejectedAt: new Date().toISOString() }, meta),
-      onBatchSettled: (items, meta) => engineRef.settleBatchAndContinue(items, meta),
-      cardKey: z.string().min(32).parse(options.cardKey),
-  }, brain.gateway);
-  engineRef = createChannelEngine({
-    ...options, channel: 'gitlab', inboxPriority: 'manual', gateway: brain.gateway,
-    permanentInboxErrors: PERMANENT_GITLAB_ERRORS, wakeupChannels: ['gitlab', 'schedule', 'webhook'],
-    canPollWatch: events.canPollWatch,
-    resolveSourceNoteId: delivery?.resolveSourceNoteId,
-    deliverOutboxItem,
-    handleInboxItem: async raw => {
-      const payload = raw as Record<string, unknown>;
-      const eventData = payload?.kind === 'gitlab' ? payload.event : payload;
-      const parsed = hook.safeParse(eventData);
-      if (!parsed.success) throw Error('WRONG_TARGET');
-      await deliver(parsed.data);
-    },
-    handleWakeup: events.handleWakeup,
-    onReconcileUpdate: delivery?.onReconcileUpdate,
-  });
-
-  async function deliver(event: GitLabHookEvent) {
-    const projectId = event.project.id;
-    const accepted = (event.object_kind === 'push' || event.object_kind === 'pipeline') && options.verifyEventProject
-      ? await options.verifyEventProject(event) : allowed(projectId);
-    if (!accepted) throw Error('WRONG_TARGET');
-    if (event.object_kind === 'pipeline') return events.pipeline(event);
-    if (event.object_kind === 'push') {
-      if (event.after !== '0'.repeat(40)) {
-        await options.onPushEvent?.(event);
-        await kickWakeups();
-      }
-      return;
-    }
-    const { object_attributes: attrs, object_kind: kind, user } = event;
-    const inbound: InboundEventKind = ({ note: 'thread_comment', issue: 'work_item', merge_request: 'change_request' } as const)[kind];
-    const note = inbound === 'thread_comment';
-    const action = attrs.action;
-    if (inbound !== 'change_request' && (attrs.system || user.id === botId ||
-        (note ? attrs.action && attrs.action !== 'create' && attrs.action !== 'update'
-          : attrs.action !== 'open' && attrs.action !== 'close'))) return;
-    if (note && !['Issue', 'MergeRequest'].includes(attrs.noteable_type ?? ''))
-      throw Error('WRONG_TARGET');
-    const issue = note ? attrs.noteable_type === 'Issue' : kind === 'issue';
-    const target = issue ? event.issue : event.merge_request;
-    const topic: Topic = { kind: issue ? 'issue' : 'mr', iid: id.parse(note ? target?.iid : attrs.iid) };
-    const key = projectId + ':' + topic.kind + '/' + topic.iid;
-    const turnKey = kind + '/' + attrs.id;
-    const sourceNoteId = note ? attrs.id : undefined;
-    let discussionId = note ? attrs.discussion_id : undefined;
-    const internal = note && (attrs.internal === true || attrs.confidential === true);
-    if (note && attrs.type === 'DiscussionNote' && !discussionId) throw Error('MISSING_THREAD');
-    async function access() {
-      if (!allowed(projectId) || !await client.checkSpeakerAccess(projectId, user.id, internal ? 30 : 20, { throwOnTransient: true }))
-        throw Error('INELIGIBLE');
-      const target = await client.resolveWriteAudience(projectId, topic, { internal, sourceNoteId, speakerId: user.id, discussionId });
-      if (!target.verified) throw target.reason === 'GITLAB_TRANSIENT' ? gitlabTransientError() : Error('UNVERIFIED');
-      return target.level;
-    }
-    function partition(audience: Partition['audience']): Partition {
-      return { channel: 'gitlab', permissionDomain, projectId, topic: topic.kind + '/' + topic.iid,
-        speakerId: String(user.id), audience, internal, threadScope: discussionId ? 'discussion/' + discussionId : 'timeline' };
-    }
-    if (kind !== 'note') {
-      const active = activeTurns.get(key);
-      if (action === 'close' || !issue && action === 'merge') {
-        active?.controller.abort(Error(issue ? 'ISSUE_CLOSED' : 'MR_TERMINAL'));
-        if (kind === 'merge_request') await events.mergeRequest(event);
-        return;
-      }
-      if (closing || action !== 'open' && action !== 'update') return;
-      const headSha = kind === 'merge_request' ? attrs.last_commit?.id : undefined;
-      if (kind === 'merge_request') {
-        if (user.id === botId) {
-          if (action === 'update' && headSha && active && active.headSha !== headSha)
-            active.controller.abort(Error('MR_SUPERSEDED'));
-          return;
-        }
-        if (action === 'open' ? active : !headSha || active?.headSha === headSha || !active && attrs.oldrev === headSha) return;
-      }
-      const turn = { headSha, controller: new AbortController() };
-      const { signal } = turn.controller;
-      activeTurns.set(key, turn);
-      active?.controller.abort(Error(issue ? 'ISSUE_SUPERSEDED' : 'MR_SUPERSEDED'));
-      try {
-        const audience = await access();
-        if (signal.aborted) return;
-        const room = partition(audience), verify = async () => await access() === audience;
-        if (kind === 'issue') {
-          const item = await client.getIssue(projectId, topic.iid);
-          if (signal.aborted) return;
-          if (item.author?.id !== user.id || item.iid !== topic.iid || !item.title) throw Error('WRONG_AUTHOR');
-          return await respond(room, [item.title, item.description].filter(Boolean).join('\n\n'), turnKey, verify,
-            undefined, { kind: inbound, signal, priority: 'P0' });
-        }
-        const item = await client.getMergeRequest(projectId, topic.iid);
-        if (signal.aborted || item.state === 'closed' || item.state === 'merged') return;
-        // Only opening asserts authorship. Ignore the gateway's own change requests.
-        if (action === 'open' && item.author?.id !== user.id || item.iid !== topic.iid || !item.title) throw Error('WRONG_AUTHOR');
-        if (/(?:^|\n)detent-effect: [a-f0-9]{64}\ndetent-request: [a-f0-9]{64}(?:\ndetent-fence: \d+)?\s*$/.test(item.description ?? '')) return;
-        turn.headSha ??= item.sha ?? item.diff_refs?.head_sha;
-        const input = formatChangeRequestPrompt({
-          action, mrIid: topic.iid, title: item.title, description: item.description,
-          sourceBranch: item.source_branch ?? attrs.source_branch, targetBranch: item.target_branch ?? attrs.target_branch,
-          headSha: turn.headSha, ...reviewEvidence(item),
-        });
-        await respond(room, input, turnKey + (turn.headSha ? '/' + turn.headSha : ''), verify, undefined,
-          { kind: inbound, signal, priority: 'P2' });
-      } finally {
-        if (activeTurns.get(key) === turn) activeTurns.delete(key);
-      }
-      return;
-    }
-
-    const audience = await access();
-    const verify = async () => await access() === audience;
-    const check = checkAudience(verify);
-    let original: Note | undefined;
-    if (discussionId) {
-      const discussion = await client.getDiscussion(projectId, topic, discussionId);
-      original = discussion.notes.find(n => n.id === attrs.id);
-      if (discussion.id !== discussionId || !original) throw Error('THREAD_CHANGED');
-      if (discussion.individual_note === true) discussionId = undefined;
-    } else original = await client.getNote(projectId, topic, attrs.id);
-    if (original.id !== attrs.id || original.author.id !== user.id || original.system !== false ||
-        original.noteable_iid !== undefined && original.noteable_iid !== topic.iid ||
-        original.noteable_type !== undefined && original.noteable_type !== attrs.noteable_type ||
-        original.project_id !== undefined && original.project_id !== projectId ||
-        internalNote(original) !== internal || original.type === 'DiscussionNote' && !discussionId) throw Error('NOTE_CHANGED');
-    const room = partition(audience);
-    const decision = parseApprovalReply(original.body);
-    if (decision && delivery) {
-      const selected = await delivery.selectProposals(await brain.pendingProposalIds(room), room, attrs.id, original);
-      const args = [decision.kind, room, attrs.id, check, decision.reason] as const;
-      if (selected.length === 1) { await delivery.reply(selected[0], ...args); return; }
-      if (selected.length > 1) return delivery.batchReply(selected, ...args);
-    }
-    if (action === 'update') return;
-    if (options.requireMention && options.botUsername) {
-      const escaped = options.botUsername.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const noteText = original.body;
-      const mentioned = new RegExp('(?:^|[^\\w@])@' + escaped + '(?![\\w-])', 'i').test(noteText);
-      if (!mentioned) return;
-    }
-    if (!issue && !discussionId && !internal) {
-      activeTurns.get(key)?.controller.abort(Error('MR_HUMAN_TURN'));
-    }
-
-    const mr = issue ? undefined : await Promise.resolve().then(() => client.getMergeRequest?.(projectId, topic.iid))
-      .catch(() => undefined);
-    const input = formatThreadCommentContext({
-      anchorKind: issue ? 'work_item' : 'change_request', body: original.body,
-      mr: issue ? undefined : { iid: topic.iid, sourceBranch: mr?.source_branch, targetBranch: mr?.target_branch, headSha: mr?.sha },
-    });
-    return respond(room, input, turnKey, verify, sourceNoteId,
-      { kind: inbound, priority: 'P0' });
-  }
-
-  async function respond(room: Partition, input: string, key: string, verify: () => Promise<boolean>, sourceNoteId?: number,
-    opts?: { continuation?: boolean; wakePayload?: WakeupPayload;
-      kind?: InboundEventKind; signal?: AbortSignal; priority?: PriorityTier }) {
-    const signal = opts?.signal;
-    const projectId = Number(room.projectId);
-    const [kind, iid] = room.topic.split('/');
-    const topic: Topic = { kind: z.enum(['issue', 'mr']).parse(kind), iid: id.parse(Number(iid)) };
-    const { internal, threadScope } = room;
-    const discussionId = threadScope === 'timeline' ? undefined : threadScope.split('/')[1];
-    const check = checkAudience(verify);
-    const conversationRef = ref('conversation', roomPartition(room, options.sharedThreadSessions));
-    const [eventKind, eventId, ...revision] = key.split('/');
-    const turnRef = ref('turn', JSON.stringify([conversationRef, ...(
-      eventId === undefined ? ['wake', key] : [eventKind, Number(eventId), ...revision])]));
-    const mutatedPath = join(receiptDir, turnRef + '.mutated');
-    const settlementsPath = join(receiptDir, turnRef + '.settlements.json');
-    let mutated = false;
-    const onMutation = () => {
-      if (mutated) return;
-      mutated = true;
-      writeFileSync(mutatedPath, '', { mode: 0o600, flush: true });
-    };
-    let sealBlocked: (() => Promise<void>) | undefined;
-
-    async function discover() {
-      for (let page = 1; ; page++) {
-        if (page > 100) throw Error('DISCOVERY_LIMIT');
-        await check();
-        const notes = await notePage(client, projectId, topic, discussionId, page);
-        for (const candidate of notes) {
-          if (candidate.author.id !== botId || candidate.system !== false) continue;
-          const meta = verifyReply(candidate.body, signingKey);
-          if (meta?.turnRef !== turnRef || meta.conversationRef !== conversationRef) continue;
-          if (internalNote(candidate) !== internal) throw Error('VISIBILITY_CHANGED');
-          return { candidate, phase: meta.phase };
-        }
-        if (discussionId || notes.length < 100) break;
-      }
-    }
-    async function publish() {
-      if (signal?.aborted) return;
-      // Re-enqueue only sealed receipts. Repeated settlement uses the existing wakeup dedup key.
-      if (existsSync(settlementsPath)) {
-        if (!brain.gateway) throw Error('MISSING_GATEWAY');
-        await check();
-        const entries = pendingSettlements.parse(JSON.parse(readFileSync(settlementsPath, 'utf8')));
-        for (const entry of entries) {
-          const proposal = await brain.gateway.proposal(entry.proposalId);
-          if (proposal.id !== entry.proposalId || roomPartition(proposal.owner, options.sharedThreadSessions) !==
-              roomPartition(room, options.sharedThreadSessions)) throw Error('OWNER_CHANGED');
-          const receipt = await brain.gateway.receipt(entry.proposalId);
-          if (!receipt || !terminalReceipts.has(receipt.status)) throw Error('MISSING_RECEIPT');
-          await engineRef.settleProposalAndContinue(proposal, receipt, { sourceNoteId: entry.sourceNoteId });
-        }
-        unlinkSync(settlementsPath);
-      }
-      const privateNotice = join(receiptDir, turnRef + '.notice');
-      if (existsSync(privateNotice)) return;
-      const prior = await discover();
-      if (prior?.phase === 'sealed') return;
-      let running = prior?.candidate;
-      const reply = (body: string, phase: 'running' | 'sealed', status: 'working' | 'done' | 'blocked' | 'waiting_approval') =>
-        signedReply(body, { v: 2, conversationRef, turnRef, phase, status, time: new Date().toISOString() },
-          signingKey, [options.secret], [client.baseUrl], { allowLocalRefs: true });
-      async function send(parts: ReturnType<typeof reply> | string, kind: 'reply' | 'running_note' = 'reply', dedupSuffix?: string) {
-        if (kind === 'running_note' && (settled || signal?.aborted)) return running;
-        await check();
-        let current: Note | undefined;
-        if (running) {
-          current = await client.getNote(projectId, topic, running.id);
-          const meta = verifyReply(current.body, signingKey);
-          if (current.author.id !== botId || current.id !== running.id || internalNote(current) !== internal ||
-              meta?.turnRef !== turnRef || meta.conversationRef !== conversationRef) throw Error('REPLY_CHANGED');
-          if (meta.phase === 'sealed') return current;
-          await check();
-        }
-        if (options.outbox) {
-          const body = assemble(parts, [options.secret]);
-          await options.outbox.enqueue({
-            dedupKey: 'turn:' + turnRef + ':' + kind + ':' + (dedupSuffix ?? (current ? 'update' : 'initial')),
-            permissionDomain, channel: 'gitlab', destination: `project/${projectId}/${room.topic}:${threadScope}`, kind,
-            payload: { owner: room, sourceNoteId, projectId, topic, internal, discussionId,
-              ...(current && { noteId: current.id }), body, bodyMac: signPreassembled(body, signingKey) },
-          });
-          if (kind === 'reply') sealBlocked = undefined;
-          await engineRef.drainOutbox();
-          return (await discover())?.candidate ?? current;
-        }
-        if (current) return writeNote(projectId, topic, internal, discussionId, parts, current.id);
-        // An exclusive opaque receipt survives a lost POST response. Only a signed remote note can resolve it.
-        const path = join(receiptDir, turnRef);
-        writeFileSync(path, '', { flag: 'wx', mode: 0o600, flush: true });
-        try {
-          return await writeNote(projectId, topic, internal, discussionId, parts);
-        } catch (error) {
-          if (error instanceof NotSent) unlinkSync(path);
-          throw error;
-        }
-      }
-      let settled = false;
-      // If an enqueue loses its acknowledgement, the fallback must compete for the same outbox row.
-      let sealedSuffix = 'sealed-blocked';
-      sealBlocked = async () => {
-        const remote = await discover();
-        if (remote?.phase === 'sealed') return;
-        running ??= remote?.candidate;
-        const body = '本轮已有变更发出或待查证，后续状态同步未完成，请先核实目标现场，切勿盲目重发。';
-        await send(reply(body, 'sealed', 'blocked'), 'reply', sealedSuffix);
+    const audience = await access(user.id, origin?.id, discussionId);
+    const room: Partition = { channel: 'gitlab', permissionDomain: s.permissionDomain, projectId: project,
+      topic: kind + '/' + iid, threadScope: discussionId ? 'discussion/' + discussionId : 'timeline',
+      internal, audience, speakerId: String(user.id) };
+    async function run(owner: Partition, input: string, sourceNoteId?: number) {
+      const thread = owner.threadScope.startsWith('discussion/') ? owner.threadScope.slice(11) : undefined;
+      const verify = async () => await access(Number(owner.speakerId), sourceNoteId, thread) === owner.audience;
+      const send = async (text: string) => {
+        if (!await verify()) throw Error('ACCESS_DENIED');
+        return thread ? client.replyDiscussion(project, topic, thread, text, internal)
+          : client.createNote(project, topic, text, internal);
       };
-      if (existsSync(mutatedPath)) {
-        await sealBlocked();
-        sealBlocked = undefined;
-        await syncIssueLabel(room, topic, 'blocked');
-        return;
-      }
-      let effectiveInput = input;
-      if (options.backfillHistory && sourceNoteId) {
-        const priorNotes = await backfillVisibleHistory(client, projectId, topic, {
-          internal, discussionId, beforeNoteId: sourceNoteId,
-          sharedThreadSessions: options.sharedThreadSessions,
-          speakerId: Number(room.speakerId), botId, conversationRef, signingKey, maxPages: 3, maxItems: 20,
-        }).catch(() => []);
-        if (priorNotes.length) {
-          const notes = priorNotes.map(n => {
-            const body = n.body.split('\n\n<!-- detent:reply ')[0].slice(0, 600);
-            return `[#${n.id} ${n.author.id === botId ? 'bot' : 'user'}]: ${body}`;
-          });
-          const quoted = notes.map(note => note.replaceAll('\n', '\n> ')).join('\n');
-          const cmd = isPlanCommand(input);
-          const history = '历史同可见域对话（仅作上下文参考）：\n' + quoted;
-          if (cmd?.bare) effectiveInput = input.trim();
-          else if (cmd) effectiveInput = input.trimStart() + '\n\n---\n\n' + history;
-          else effectiveInput = history + '\n\n---\n\n' + input;
-        }
-      }
-      await syncIssueLabel(room, topic, 'working');
-      let progress: Promise<void> | undefined;
-      const started = Date.now();
-      let timer = setTimeout(heartbeat, 2000);
-      const stopTimer = () => clearTimeout(timer);
-      signal?.addEventListener('abort', stopTimer, { once: true });
-      function heartbeat() {
-        progress = (progress ?? Promise.resolve()).then(async () => {
-          if (settled || signal?.aborted) return;
-          const elapsed = formatElapsed(Math.floor((Date.now() - started) / 1000));
-          const stamp = options.timeZone ? ' · ' + formatTimestampInZone(Date.now(), options.timeZone) : '';
-          running = await send(reply('还在核对 · ' + elapsed + stamp, 'running', 'working'), 'running_note', elapsed);
-        }).catch(() => console.error('PROGRESS_UNCONFIRMED')).then(() => {
-          if (!settled && !signal?.aborted && running) timer = setTimeout(heartbeat, Date.now() - started < 60_000 ? 15_000 : 60_000);
-        });
-      }
-      let output: string;
-      let status: 'done' | 'blocked' | 'waiting_approval' = 'done';
-      const proposals = new Map<string, Extract<GatewayDispatchResult, { outcome: 'gated' }>>();
-      try {
-        signal?.throwIfAborted();
-        if (options.relay && (opts?.kind === 'thread_comment' || opts?.kind === 'work_item')) {
-          const record = await options.relay.findCaseByIdentity(caseIdentity(room, { sharedThread: options.sharedThreadSessions }));
-          if (record) {
-            await check();
-            signal?.throwIfAborted();
-            await options.relay.clearRejectedDigests?.(record.caseId);
-            await options.relay.reopenWaitingCase?.(record.caseId);
-            if (record.status === 'BLOCKED') await options.relay.reopenBlockedCase(record.caseId, 'human-turn');
-          }
-        }
-        // An automatic review cannot turn proposed changes into approvals or writes.
-        output = await brain.ask(room, effectiveInput, verify,
-          opts?.kind === 'change_request' ? undefined : (id, result) => proposals.set(id, result), sourceNoteId,
-          { onMutation, signal, sharedThreadSessions: options.sharedThreadSessions,
-            readOnly: opts?.kind === 'change_request', continuation: opts?.continuation, wakePayload: opts?.wakePayload });
-      } catch (err) {
-        if (mutated) {
-          const recovered = [...proposals.values()].flatMap(({ proposal, receipt, autoApproved }) =>
-            autoApproved && receipt && terminalReceipts.has(receipt.status) ? [{ proposal, receipt }] : []);
-          if (recovered.length) {
-            const entries = recovered.map(({ proposal }) => ({ proposalId: proposal.id, sourceNoteId }));
-            const temp = settlementsPath + '.tmp';
-            writeFileSync(temp, JSON.stringify(entries), { mode: 0o600, flush: true });
-            renameSync(temp, settlementsPath);
-            for (const { proposal, receipt } of recovered)
-              await engineRef.settleProposalAndContinue(proposal, receipt, { sourceNoteId });
-            unlinkSync(settlementsPath);
-          }
-          throw err;
-        }
-        const code = err instanceof Error ? err.message : String(err);
-        if (!signal?.aborted && !proposals.size && (code === 'SESSION_WRITER_BUSY' ||
-            code === 'LAB_LIMIT' || TRANSIENT_TURN_ERRORS.has(code) || isGitLabTransientError(err))) throw err;
-        proposals.clear();
-        if (signal?.aborted) output = '';
-        else if (code === 'ABORTED' || code === 'LAB_EXPIRED') {
-          output = '本轮实验室会话超时中止，未完成全部核查（请按需手动续跑）。';
-          status = 'blocked';
-        } else {
-          console.warn('TURN_FAILED', err instanceof Error ? err.message : 'UNKNOWN');
-          output = '这轮没能取得完整答案，结论仍未知。';
-          status = 'blocked';
-        }
-      } finally {
-        settled = true;
-        stopTimer();
-        signal?.removeEventListener('abort', stopTimer);
-        await progress;
-      }
-      if (progress && !running) {
-        const remote = await discover();
-        if (remote?.phase === 'sealed') return;
-        running = remote?.candidate;
-      }
-      if (signal?.aborted) {
-        if (!running) return;
-        const message = new Map([
-          ['MR_TERMINAL', 'MR 已合并或关闭，自动评审已结束。'],
-          ['MR_SUPERSEDED', 'MR 已更新至新提交，旧评审已自动终止。'],
-          ['MR_HUMAN_TURN', '已有新的评论请求，自动评审已结束。'],
-          ['ISSUE_CLOSED', 'Issue 已关闭，本轮处理已结束。'],
-          ['ISSUE_SUPERSEDED', 'Issue 已有新请求，旧处理已终止。'],
-        ]).get(signal.reason?.message);
-        output = message ?? '服务正在关闭，本轮评审未完成。';
-        status = message ? 'done' : 'blocked';
-        proposals.clear();
-      }
-      let hidden = false;
-      const gated: { proposalId: string }[] = [];
-      if (delivery && brain.gateway) for (const [id, { receipt: dispatched }] of proposals) {
-        const proposal = await brain.gateway.proposal(id);
-        if (JSON.stringify(caseIdentity(proposal.owner)) !== JSON.stringify(caseIdentity(room))) throw Error('OWNER_CHANGED');
-        const settle = (p: ActionProposal, r: ExecutionReceipt) => engineRef.settleProposalAndContinue(p, r, { sourceNoteId });
-        let receipt = dispatched ?? await brain.gateway.receipt(id);
-        if (receipt && receipt.status !== 'waiting') await settle(proposal, receipt);
-        else {
-          const caseRecord = await options.relay?.findCaseByIdentity(caseIdentity(room, { sharedThread: options.sharedThreadSessions }));
-          receipt = await tryDelegatedAutoApprove({
-            gateway: brain.gateway, proposal, caseRecord, beforeCommit: check, settle, beforeSend: onMutation,
-          });
-        }
-        if (!receipt) gated.push({ proposalId: id });
-        else if (!visible(proposal.level, room.audience)) hidden = true;
-        else if (receipt.status !== 'confirmed') status = 'blocked';
-      }
-      if (delivery && gated.length) {
-        const statuses = gated.length > 1 ? await delivery.previewBatch(gated, room, check, sourceNoteId)
-          : [await delivery.preview(gated[0].proposalId, room, check, false, sourceNoteId)];
-        if (options.relay && statuses.some(value => value === 'waiting_approval' || value === 'restricted')) {
-          const record = await options.relay.findCaseByIdentity(caseIdentity(room, { sharedThread: options.sharedThreadSessions }));
-          if (record) await options.relay.markCaseWaitingApproval?.(record.caseId);
-        }
-        for (const current of statuses) {
-          if (current === 'restricted') { hidden = true; continue; }
-          if (status === 'done' || current === 'blocked') status = current;
-        }
-      }
-      if (hidden) {
-        sealBlocked = undefined;
-        await send(restrictedProgress);
-        writeFileSync(privateNotice, '', { flag: 'wx', mode: 0o600, flush: true });
-        await syncIssueLabel(room, topic, 'waiting-approval');
-        return;
-      }
-      let final;
-      try { final = reply(proposals.size && !output.trimStart().startsWith('**AI 研判**') ? '**AI 研判**\n\n' + output : output, 'sealed', status); }
-      catch { final = reply('这轮回答未通过出站检查。', 'sealed', 'blocked'); }
-      sealedSuffix = 'sealed-' + status;
-      await send(final, 'reply', sealedSuffix);
-      sealBlocked = undefined;
-      await syncIssueLabel(room, topic, status);
-    }
-    async function serialize() {
-      const previous = pending.get(conversationRef) ?? Promise.resolve();
-      const task = previous.then(publish, publish).catch(async error => {
-        if (!mutated || existsSync(settlementsPath)) throw error;
-        console.warn('TURN_POST_MUTATION_ERROR', error instanceof Error ? error.message : 'UNKNOWN');
-        await sealBlocked?.().catch(() => undefined);
+      const result = await brain.ask(owner, input, verify).catch(async () => {
+        await send('本轮执行中断。请核对已有回执，尚未确认的操作请勿重发。');
       });
-      pending.set(conversationRef, task);
-      try { await task; }
-      finally { if (pending.get(conversationRef) === task) pending.delete(conversationRef); }
+      if (!result) return;
+      if (gateway) for (const c of result.proposals) {
+        if (!await verify() || !visible(c.level, audience)) throw Error('ACCESS_DENIED');
+        const body = signedReply(renderApprovalCard(c, true, cardKey), {
+          v: 2, ...refs(c, signingKey), proposalId: c.id, sourceNoteId, phase: 'running',
+          status: 'waiting_approval', time: new Date().toISOString(),
+        }, signingKey);
+        const d = await client.createDiscussion(project, topic, body, internal);
+        const root = d.notes[0];
+        if (!root || root.author.id !== botId || verifyReply(root.body, signingKey)?.proposalId !== c.id)
+          throw Error('CARD_NOT_CONFIRMED');
+        await gateway.bind(c.id, owner, d.id, root.id);
+      }
+      if (result.text.trim()) await send(result.text);
     }
-    // Engine wakeups and continuations already own a slot.
-    if (!opts?.priority) return serialize();
-    try { await engineRef.runWithPriority(opts.priority, serialize, signal); }
-    catch (err) { if (!signal?.aborted || err !== signal.reason) throw err; }
-  }
-
-  return Object.assign(async (raw: unknown) => {
-    const parsed = hook.safeParse(raw);
-    if (!parsed.success) return 400;
-    try { await deliver(parsed.data); return 204; }
-    catch { return 409; }
-  }, {
-    limiter: engineRef.limiter,
-    async previewProposal(proposalId: string, owner: Partition, verify: () => Promise<boolean>,
-      notifyOrigin = true, sourceNoteId?: number, fallbackLocation?: ApprovalLocation) {
-      if (!delivery) throw Error('MISSING_GATEWAY');
-      const check = checkAudience(verify);
-      await check();
-      const status = await delivery.preview(proposalId, owner, check, notifyOrigin, sourceNoteId, fallbackLocation);
-      return status === 'done' ? undefined : status;
-    },
-    poll: engineRef.pollWatches,
-    settleProposalAndContinue: engineRef.settleProposalAndContinue,
-    drainInbox: engineRef.drainInbox,
-    drainOutbox: engineRef.drainOutbox,
-    drainWakeups: engineRef.drainWakeups,
-    drainReconciles: engineRef.drainReconciles,
-    startTimers: engineRef.start,
-    async close() {
-      closing = true;
-      for (const { controller } of activeTurns.values()) controller.abort(Error('ABORTED'));
-      await engineRef.close();
-      await Promise.allSettled(pending.values());
-    },
-  });
-}
-
-async function rawRequestBody(req: NodeJS.ReadableStream, limit = 4 * 1024 * 1024): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    total += buf.length;
-    if (total > limit) throw Error('BODY_TOO_LARGE');
-    chunks.push(buf);
-  }
-  return Buffer.concat(chunks);
-}
-
-export async function createGitLabWebhookServer(options: Options) {
-  z.int().min(0).max(9000).optional().parse(options.ackTimeoutMs);
-  const handler = webhook(options);
-  const kickInbox = () => void handler.drainInbox().catch(() => console.warn('INBOX_KICK_FAILED'));
-  const server = await listen(async (req, res) => {
-    const urlPath = (req.url ?? '').split('?')[0];
-    if (urlPath === '/healthz' && req.method === 'GET') {
-      res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true }));
+    if (!origin) {
+      const item = kind === 'issue' ? await client.getIssue(project, iid) : await client.getMergeRequest(project, iid);
+      if (item.author?.id === user.id && item.iid === iid && item.title)
+        await run(room, [item.title, item.description].filter(Boolean).join('\n\n'));
       return;
     }
-    if (req.method === 'POST' && urlPath.startsWith('/webhooks/') && urlPath !== '/webhooks/gitlab') {
-      const source = urlPath.slice('/webhooks/'.length);
-      if (!options.webhookSources?.has(source)) { res.writeHead(404).end(); return; }
-      let rawBody: Buffer;
-      try { rawBody = await rawRequestBody(req); }
-      catch { res.writeHead(400).end(); return; }
-      const result = await ingestGenericWebhook(source, rawBody, req.headers, options.webhookSources, {
-        inbox: options.inbox,
-        relay: options.relay,
-        permissionDomain: options.permissionDomain,
-        limiter: handler.limiter,
-        governance: options.currentGovernance?.(),
-        onEvent: options.onGenericWebhook,
-      });
-      if (result.status === 202) kickInbox();
-      res.writeHead(result.status).end();
-      return;
+    const decision = parseApprovalReply(origin.body);
+    if (!decision) return run(room, origin.body, origin.id);
+    if (!discussionId || !gateway) return;
+    const discussion = await client.getDiscussion(project, topic, discussionId);
+    const signed = verifyReply(discussion.notes[0]?.body ?? '', signingKey);
+    const id = signed?.proposalId;
+    if (!id) return;
+    const [c, thread] = await Promise.all([gateway.proposal(id), gateway.thread(id)]);
+    const owner = c.owner;
+    if (thread?.id !== discussionId || thread.root !== discussion.notes[0].id || Number(owner.projectId) !== project ||
+        owner.topic !== room.topic || owner.internal !== internal || owner.audience !== audience ||
+        owner.permissionDomain !== room.permissionDomain || !visible(c.level, audience)) throw Error('WRONG_THREAD');
+    const raw = JSON.stringify({ id: origin.id, speaker: user.id });
+    let input: string;
+    if (decision.kind === 'reject') {
+      const who = await gitlabAuthority(s, 'reject')(c, thread, raw);
+      await gateway.rejectVote(id, who);
+      input = '审批人拒绝了 ' + id + '，请勿重新提交。';
+    } else {
+      const vote = await gateway.authorizeVote(id, raw);
+      if (!vote.ready) return;
+      const receipt = await Promise.resolve(gateway.commit(id, vote.grantId)).catch(() => gateway.receipt(id));
+      if (await access(user.id, origin.id, discussionId) !== audience) return;
+      await client.replyDiscussion(project, topic, discussionId,
+        receipt ? renderReceiptCard(c, receipt, cardKey) : '执行结果未知，禁止重发，请只读查证。', internal)
+        .catch(() => console.warn('RECEIPT_DELIVERY_FAILED', id));
+      input = '请继续核实原任务，未知结果禁止重发。执行回执\n' + JSON.stringify(receipt ?? { id, status: 'unknown' });
     }
-    if (!['/webhook', '/webhooks/gitlab'].includes(urlPath) || req.method !== 'POST') { res.writeHead(404).end(); return; }
-    if (!equal(options.secret, String(req.headers['x-gitlab-token'] ?? ''))) { res.writeHead(403).end(); return; }
-    let event: unknown;
-    try { event = await jsonBody(req); }
-    catch { res.writeHead(400).end(); return; }
-    if (options.inbox) {
-      const parsed = hook.safeParse(event);
-      if (!parsed.success) { res.writeHead(400).end(); return; }
-      const eventKey = gitlabEventKey(parsed.data);
-      const result = await options.inbox.submit(eventKey, { kind: 'gitlab', event: parsed.data }, undefined, 'gitlab');
-      if (result.status === 'conflict') { res.writeHead(409).end(); return; }
-      kickInbox();
-      res.writeHead(202).end();
-      return;
-    }
-    res.writeHead(await handler(event)).end();
-  }, options.port, options.host);
-
-  handler.startTimers();
-
-  return {
-    ...server,
-    previewProposal: handler.previewProposal,
-    settleProposalAndContinue: handler.settleProposalAndContinue,
-    drainInbox: handler.drainInbox,
-    drainOutbox: handler.drainOutbox,
-    drainWakeups: handler.drainWakeups,
-    drainReconciles: handler.drainReconciles,
-    poll: handler.poll,
-    async close() {
-      server.close();
-      await handler.close();
-    },
+    await run(owner, input, signed.sourceNoteId);
   };
 }

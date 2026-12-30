@@ -43,7 +43,7 @@ export function isRead(request: GatewayActionRequest): boolean {
     (request.carrier !== 'cli' || !Object.keys(request.env ?? {}).length);
 }
 
-export function isStrictRead(request: GatewayActionRequest): boolean {
+function isStrictRead(request: GatewayActionRequest): boolean {
   switch (request.carrier) {
     case 'plan': return false;
     case 'http': return (request.method === 'GET' || request.method === 'HEAD') && request.readOnly !== false;

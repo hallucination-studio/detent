@@ -15,9 +15,6 @@ import { RatchetGateway } from './gateway/engine.ts';
 import { MysqlSealStore } from './relay/control-plane.ts';
 import { HubRevisionManager, loadHubSnapshotAsync } from './hub/index.ts';
 import { loadKeyringFromEnv } from './keyring/index.ts';
-import { caseIdentity } from '../channels/colleague.ts';
-import { isCaseUnattendedBudgetAllowed } from '../channels/engine.ts';
-import { RelayStore } from './relay/store.ts';
 import { Seals } from './seal.ts';
 import { createGatewayServer } from './service.ts';
 
@@ -128,7 +125,6 @@ async function main() {
     await Promise.allSettled(clientsToClose.map(client => client.close()));
     throw error;
   }
-  const relay = new RelayStore(controlClient);
   const ledger = new EffectClearinghouse(clearinghouseClient, ledgerKey, { ownsClient: separateDb });
   const killSwitch = new ShrinkOnlyKillSwitch(killSwitchClient, killSwitchAllowed, { ownsClient: separateDb });
   const seals = new Seals(undefined, signingKey, {
@@ -193,12 +189,6 @@ async function main() {
     defaultRootOwners: rootOwners,
     hubRepoIds,
     currentHub: () => hubManager.active?.hub,
-    async onAutoApproveBudget(proposal) {
-      const sharedThread = env.DETENT_SHARED_THREAD_SESSIONS !== '0';
-      const matched = await relay.findCaseByIdentity(caseIdentity(proposal.owner, { sharedThread })) ??
-        await relay.findCaseByIdentity(caseIdentity(proposal.owner, { sharedThread: !sharedThread }));
-      return isCaseUnattendedBudgetAllowed(matched);
-    },
   });
 
   const server = await createGatewayServer(

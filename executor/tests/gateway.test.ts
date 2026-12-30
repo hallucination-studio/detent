@@ -12,7 +12,7 @@ import { authorityFromVerifier } from '../gateway/authority.ts';
 import { classifySqlError, resolveSqlSsl } from '../exchange/sql.ts';
 import { scrub } from '../exchange/http.ts';
 import { executeCli, type CliRunner } from '../exchange/cli.ts';
-import { classifyRequest, isRead, isStrictRead } from '../gateway/classifier.ts';
+import { classifyRequest, isRead } from '../gateway/classifier.ts';
 import { RatchetGateway, type GatewayOptions } from '../gateway/engine.ts';
 import { createGatewaySocketHandler, startGatewaySocketServer } from '../gateway/socket-server.ts';
 import { listServiceSummaries, resolveKeyring } from '../keyring/index.ts';
@@ -430,113 +430,6 @@ it('serializes voting across instances and releases the key after a failed vote'
   expect(order).toEqual([1, 2, 3]);
 });
 
-it('defers eligible policy execution only when explicitly requested', async ctx => {
-  const budget = vi.fn(() => true);
-  const { gateway, events } = setup(ctx, { deferAutoApprove: true, currentHub: () => snapshot([httpRule]), onAutoApproveBudget: budget,
-    fetch: async (_, init) => {
-      expect(init?.method).toBe('GET');
-      return Response.json({ revision: 2 }, { headers: { etag: '"v2"' } });
-    } });
-  const result = await gateway.dispatch(owner, 's', http('POST'), { precheck });
-  expect(result).toMatchObject({ outcome: 'gated', proposal: { autoApproveEligible: true, autoApproveRuleId: 'limited' } });
-  expect(result).not.toHaveProperty('receipt');
-  expect(result).not.toHaveProperty('autoApproved');
-  expect(budget).not.toHaveBeenCalled();
-  expect(events).toEqual([]);
-});
-
-it('requires root votes for hub merges and re-proves delegated merges against live jobs and both diff paths', async ctx => {
-  let oldPath = 'private/config', writes = 0;
-  const hubRepoIds = new Set([7]);
-  const { gateway, options } = setup(ctx, { hubRepoIds, currentHub: () => snapshot([mergeRule]),
-    onAutoApproveBudget: () => true, fetch: async (url, init) => {
-      const path = new URL(String(url)).pathname;
-      if (init?.method === 'PUT') {
-        expect(JSON.parse(String(init.body)).sha).toBe(sha);
-        writes++;
-        return Response.json({ state: 'merged' });
-      }
-      expect(new Headers(init?.headers).get('private-token')).toBe(env.READ_TOKEN);
-      if (path.endsWith('/jobs')) return Response.json([{ name: 'build', status: 'success' }]);
-      if (path.endsWith('/diffs')) return Response.json([{ new_path: 'src/file', old_path: oldPath }]);
-      if (path.endsWith('/pipelines/11')) return Response.json({ id: 11, status: 'success', sha });
-      return Response.json({ sha, state: 'opened', has_conflicts: false, source_branch: 'dev', target_branch: 'main',
-        source_project_id: 7, target_project_id: 7, head_pipeline: { id: 11 } });
-    } });
-  const p = await propose(gateway, {}, merge);
-  expect(p).toMatchObject({ eligibleApprovers: ['root'], autoApproveEligible: false });
-  await expect(gateway.authorizeByPolicy(p.id, 'merge')).rejects.toThrow('POLICY_NOT_DELEGATED');
-  await gateway.bind(p.id, owner, 'x', 5);
-  await expect(gateway.authorizeVote(p.id, 'one/4')).rejects.toThrow('INELIGIBLE');
-  hubRepoIds.clear();
-  expect((await propose(gateway, {}, merge)).autoApproveEligible).toBe(false);
-  oldPath = 'src/old';
-  const deferred = await new RatchetGateway({ ...options, deferAutoApprove: true }).dispatch(owner, 'session', merge);
-  expect(deferred).toMatchObject({ outcome: 'gated', proposal: { autoApproveEligible: true, autoApproveRuleId: 'merge' } });
-  expect(deferred).not.toHaveProperty('autoApproved');
-  expect(deferred).not.toHaveProperty('receipt');
-  expect(writes).toBe(0);
-  expect(await gateway.dispatch(owner, 'session', merge)).toMatchObject({ outcome: 'gated', tier: 'GATED',
-    proposal: { autoApproveRuleId: 'merge' }, autoApproved: true, receipt: { status: 'confirmed' } });
-  expect(writes).toBe(1);
-});
-
-it('reconciles an interrupted plan only from its sealed human approval and exact durable grant', async ctx => {
-  const fetch = vi.fn<typeof globalThis.fetch>();
-  const { gateway, options, ledger, events, grants } = setup(ctx, { fetch, keyring: new Map() });
-  const p = await propose(gateway, {}, action({ carrier: 'plan', serviceId: 'plan', plan: '# Inspect' }));
-  const grantId = await approve(gateway, p);
-  const mark = ledger.markMayHaveApplied;
-  vi.spyOn(ledger, 'markMayHaveApplied').mockImplementationOnce(async (...args) => {
-    await mark(...args);
-    throw Error('INTERRUPTED');
-  });
-  expect(await gateway.commit(p.id, grantId)).toMatchObject({ status: 'unknown' });
-  const restarted = new RatchetGateway(options);
-  const grant = grants.get(grantId)!;
-  grants.set(grantId, { ...grant, approverId: 'unrelated' });
-  expect(await restarted.reconcile(p.effectId)).toMatchObject({ status: 'unknown' });
-  expect(events).toEqual(['prepare', 'mark']);
-  grants.set(grantId, grant);
-  const receipt = await restarted.reconcile(p.effectId);
-  expect(receipt).toMatchObject({ status: 'confirmed', output: { approved: true } });
-  expect(await restarted.reconcile(p.effectId)).toEqual(receipt);
-  expect(await restarted.commit(p.id, grantId)).toEqual(receipt);
-  expect(events).toEqual(['prepare', 'mark', 'settle']);
-  expect(fetch).not.toHaveBeenCalled();
-});
-
-it('seals the complete plan for human review and settles once without a remote mutation or readback obligation', async ctx => {
-  const fetch = vi.fn<typeof globalThis.fetch>();
-  const { gateway, events } = setup(ctx, { fetch, keyring: new Map() });
-  const plan = '# Prepare release\n\n1. Inspect.\n2. Publish.\n' + signingKey + ' glpat-sensitive';
-  const p = await propose(gateway, {}, action({ carrier: 'plan', serviceId: 'plan', plan: '  ' + plan + '  ' }));
-  expect(p).toMatchObject({ id: expect.stringMatching(/^D-[A-F0-9]{8}$/), carrier: 'plan', serviceId: 'plan',
-    level: owner.audience, frozenRequest: { plan }, summary: 'Prepare release', eligibleApprovers: ['one', 'two'],
-    autoApproveEligible: false, unknowns: expect.stringContaining('后续具体变更') });
-  expect(gateway.sessionReadMark('session')?.pendingProposalIds).toEqual([p.id]);
-  const cardParts = renderApprovalCard(p, true, signingKey);
-  const card = JSON.stringify(cardParts);
-  const prose = cardParts.filter(part => part.kind === 'prose').map(part => part.value).join('\n');
-  for (const part of ['实施计划评审', '待审方案全文', '2. Publish.',
-    '回复「同意」批准执行，或「拒绝」取消（可选填原因：拒绝 原因）。']) expect(card).toContain(part);
-  expect(prose).not.toContain(p.id);
-  for (const secret of [signingKey, 'glpat-sensitive']) expect(card).not.toContain(secret);
-  expect('authorizeAutoReview' in gateway).toBe(false);
-  const grant = await approve(gateway, p);
-  expect(await gateway.votes(p.id)).toMatchObject([{ approver: 'one' }]);
-  const receipt = await gateway.commit(p.id, grant);
-  expect(receipt).toMatchObject({ status: 'confirmed', summary: '方案已获批准。', output: { approved: true } });
-  expect(await gateway.commit(p.id, grant)).toEqual(receipt);
-  expect(events).toEqual(['prepare', 'mark', 'settle']);
-  expect(fetch).not.toHaveBeenCalled();
-  const receiptText = JSON.stringify(renderReceiptCard(p, receipt, signingKey));
-  expect(receiptText).toContain('已执行');
-  expect(receiptText).toContain('方案已获批准，开始按方案推进执行。');
-  expect(gateway.sessionReadMark('session')?.pendingProposalIds ?? []).toEqual([]);
-  expect(gateway.sessionReadMark('session')?.lastConfirmedMutationAt).toBeUndefined();
-});
-
 it('renders mechanical cards that omit body secrets, raw responses and unregistered approval instructions', async ctx => {
   const { gateway } = setup(ctx, { fetch: async () => Response.json({ error: 'never-print', secret: 'sensitive' }, { status: 403 }) });
   const p = await propose(gateway, { summary: 'Token=hide-this' }, http('PATCH', '/config', { body: { password: 'private-value' } }));
@@ -659,13 +552,11 @@ it('binds Lab routes to an immutable owner and session and isolates receipts aft
       return { status: result.status, data: await result.json() };
     }
     expect((await request('services', token)).status).toBe(200);
-    expect(await request('plan-mode', token, { active: true })).toEqual({ status: 501, data: { error: 'PLAN_MODE_UNSUPPORTED' } });
-    expect((await request('plan-mode', token, { active: false })).status).toBe(403);
     const schema = await request('schema', token);
     expect(schema.status).toBe(200);
     expect(schema.data).toHaveProperty('request');
     expect(schema.data).toHaveProperty('meta');
-    expect(schema.data).toHaveProperty('watch');
+    expect(schema.data).not.toHaveProperty('watch');
     expect(schema.data).toHaveProperty('governance');
     const bad = await request('dispatch', token, { owner: copy, sessionId: 'other', request: http(), extraSecret: 'do-not-echo' });
     expect(bad.status).toBe(400);
@@ -915,7 +806,6 @@ it('seals a rejection after a partial vote against human and delegated approvals
   const restarted = new RatchetGateway(options);
   await restarted.rejectVote(p.id, 'two');
   await expect(restarted.authorizeVote(p.id, 'two/2')).rejects.toThrow('ALREADY_REJECTED');
-  await expect(restarted.authorizeByPolicy(p.id, 'limited')).rejects.toThrow('ALREADY_REJECTED');
   expect(await gateway.voted(p.id)).toBe(false);
   const another = await propose(gateway);
   await gateway.bind(another.id, owner, 'thread', 4);

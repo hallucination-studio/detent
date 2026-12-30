@@ -21,6 +21,7 @@ const keyIdSchema = z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/);
 const statusSchema = z.enum(['working', 'done', 'blocked', 'waiting_approval', 'deploying']);
 const replySchema = z.strictObject({
   v: z.literal(2), conversationRef: hex, turnRef: hex, phase: z.enum(['running', 'sealed']),
+  proposalId: z.string().regex(/^[a-f0-9]{32}$/).optional(), sourceNoteId: z.int().positive().optional(),
   status: statusSchema, time: z.iso.datetime(), keyId: keyIdSchema.optional(),
 });
 
@@ -119,12 +120,12 @@ export const outbound = {
   },
 };
 
-export function signPreassembled(text: string, key: string): string {
+function signPreassembled(text: string, key: string): string {
   if (key.length < 32) throw Error('INVALID_SIGNATURE');
   return createHmac('sha256', key).update('detent:outbox:v2\n' + text).digest('hex');
 }
 
-export function verifyPreassembled(text: string, mac: string, key: string, secrets: readonly string[] = []): OutboundPart[] {
+function verifyPreassembled(text: string, mac: string, key: string, secrets: readonly string[] = []): OutboundPart[] {
   if (key.length < 32 || !/^[a-f0-9]{64}$/.test(mac)) throw Error('INVALID_SIGNATURE');
   if (!timingSafeEqual(Buffer.from(mac, 'hex'), Buffer.from(signPreassembled(text, key), 'hex'))) throw Error('INVALID_SIGNATURE');
   if (secrets.some(s => s && text.includes(s)) || Buffer.byteLength(text) > assembledLimit) throw Error('UNSAFE_REPLY');

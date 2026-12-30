@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { canonical } from './canonical.ts';
 
 export const EMPTY_REPO_REVISION = '0'.repeat(40);
-export const MAX_SELF_REPAIR_ATTEMPTS = 3;
+const MAX_SELF_REPAIR_ATTEMPTS = 3;
 // Leave room for the longest seal suffix in VARBINARY(128). IDs are case-sensitive path segments.
 export const PROPOSAL_ID_RE = /^[\w:-][\w.:-]{0,118}$/;
 export const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
@@ -469,7 +469,7 @@ const hubWakeupSchema = z.discriminatedUnion('kind', [
     timezone: nonempty.max(64).optional(), prompt: z.string().trim().min(1).max(4096), enabled: z.boolean().default(true),
   }),
 ]);
-export type HubWakeupSpec = z.infer<typeof hubWakeupSchema>;
+type HubWakeupSpec = z.infer<typeof hubWakeupSchema>;
 
 const hubAutoApproveSchema = z.discriminatedUnion('kind', [
   z.strictObject({
@@ -515,34 +515,6 @@ interface HubInfo {
   readonly rootOwners: readonly string[];
 }
 
-export const watchSpecSchema = z.strictObject({
-  kind: z.enum(['gitlab_pipeline', 'gitlab_mr', 'http_poll', 'timer']), serviceId: idString.optional(),
-  projectId: projectId.optional(), repo: projectId.optional(), targetId: identifier,
-  targetKind: z.enum(['pipeline_id', 'ref', 'sha']).optional(), targetSha: commitSha.optional(),
-  path: slashPath.optional(), query: stringMap.optional(), headers: stringMap.optional(),
-  statusPath: slashPath.optional(), terminalStatuses: z.array(nonempty.max(64)).nonempty().optional(),
-  expectedValue: z.unknown().optional(), timeoutSeconds: positive.max(2592000).optional(),
-  waitSeconds: z.int().min(0).max(120).optional(),
-  barrier: z.strictObject({ groupId: label, mode: z.enum(['all', 'any']) }).optional(),
-  metadata: z.record(z.string(), z.unknown()).optional(),
-});
-export type WatchSpec = z.infer<typeof watchSpecSchema>;
-
-export type WakeupKind = 'WEBHOOK' | 'WATCH_MATCH' | 'OVERDUE_POLL' | 'APPROVAL_SETTLED' | 'PIPELINE_FAILED';
-
-export interface WakeupPayload {
-  readonly approvedPlanId?: string; readonly source: string; readonly summary: string;
-  readonly eventKind?: string; readonly projectId?: string | number;
-  readonly topic?: string | { readonly kind: 'issue' | 'mr'; readonly iid: number };
-  readonly branch?: string; readonly sha?: string; readonly proposalId?: string;
-  readonly receipt?: ExecutionReceipt;
-  readonly rejection?: {
-    readonly proposalId: string; readonly rejectedBy: string; readonly reason?: string;
-    readonly rejectedAt: string;
-  };
-  readonly data?: unknown;
-}
-
 type Maybe<T> = T | Promise<T>;
 
 export interface GatewayService {
@@ -558,7 +530,6 @@ export interface GatewayService {
   votes(id: string): Maybe<readonly ApprovalVote[]>;
   rejectVote(id: string, approver: string, reason?: string): Maybe<void>;
   authorizeVote(id: string, source: string): Maybe<VoteOutcome>;
-  authorizeByPolicy(id: string, ruleId: string): Maybe<string>;
   commit(id: string, grantId: string): Maybe<ExecutionReceipt>;
   receipt(id: string): Maybe<ExecutionReceipt | undefined>;
   reconcile(effectId: string): Maybe<ExecutionReceipt>;

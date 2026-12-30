@@ -4,7 +4,7 @@ import { createHash, createHmac } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import type { RowDataPacket } from 'mysql2/promise';
 import { parse } from 'yaml';
-import { roomPartition } from '../../channels/colleague.ts';
+import { partition } from '../../channels/colleague.ts';
 import { verifyReply } from '../../gitlab/src/index.ts';
 import { hubGovernanceSchema, matchesBranchPattern, type ActionProposal } from '../../executor/contracts.ts';
 import { matchesRepoIdentity, normalizeRepoKey, type RepoAliases } from '../../executor/gateway/classifier.ts';
@@ -157,7 +157,7 @@ export class Verifier {
         if (note.author.id !== s.users.bot.id || note.system !== false) continue;
         const signed = verifyReply(note.body,this.h.replyKey);
         if (signed?.status !== 'waiting_approval' || signed.phase !== 'running') continue;
-        for (const id of new Set<string>(note.body.match(/\bD-[A-F0-9]{8}\b/g) ?? [])) {
+        for (const id of signed.proposalId ? [signed.proposalId] : []) {
           if (this.sent.has(id)) continue;
           const thread = await this.h.gateway.thread(id);
           if (!thread || thread.root !== note.id || thread.id !== d.id) continue;
@@ -181,7 +181,7 @@ export class Verifier {
       assert(p.eligibleApprovers.includes('gitlab:' + this.h.stack.s.users[role].id),'Unexpected approver for ' + p.id);
       this.sent.add(p.id);
     }
-    const send = () => this.h.stack.api(card.path,role,'POST',{ body:'同意 ' + p.id });
+    const send = () => this.h.stack.api(card.path,role,'POST',{ body:'同意' });
     const notes = await Promise.all(duplicate ? [send(),send()] : [send()]);
     const r = p.frozenRequest;
     const meta = {
@@ -397,7 +397,7 @@ export class Verifier {
     const humans = new Set([dev_user,prod_owner].map(user => 'gitlab:' + user.id));
     const planApprovers = new Set<string>();
     const delegation = (p:ActionProposal,approver:string) =>
-      JSON.stringify([roomPartition(p.owner,true),p.sessionId,approver]);
+      JSON.stringify([partition(p.owner),p.sessionId,approver]);
     const proposals = new Map<string,ActionProposal>();
     for (const grant of grants) {
       const p = await this.h.gateway.proposal(grant.issue_ref);

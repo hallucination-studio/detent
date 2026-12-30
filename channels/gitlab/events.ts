@@ -33,8 +33,8 @@ export const hook = z.discriminatedUnion('object_kind', [
   baseHook.extend({ object_kind: z.literal('note') }), pipelineHook, pushHook,
 ]);
 export type GitLabHookEvent = z.infer<typeof hook>;
-export type PipelineEvent = z.infer<typeof pipelineHook>;
-export type PushEvent = z.infer<typeof pushHook>;
+type PipelineEvent = z.infer<typeof pipelineHook>;
+type PushEvent = z.infer<typeof pushHook>;
 
 export function gitlabEventKey(event: GitLabHookEvent): string {
   if (event.object_kind === 'push') return digest([event.project.id, event.object_kind, event.ref, event.before, event.after]);

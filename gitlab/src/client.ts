@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { assemble, type OutboundPart } from './outbound.ts';
 
 const levels = ['public', 'internal', 'confidential', 'restricted'] as const;
-export type Classification = typeof levels[number];
+type Classification = typeof levels[number];
 export interface GitLabOptions {
   baseUrl: string;
   collabToken: string;
@@ -45,7 +45,7 @@ const connectFailures = new Set(['ENOTFOUND', 'EAI_AGAIN', 'ECONNREFUSED', 'ENET
 const transientCodes = new Set([...connectFailures, 'ECONNRESET', 'ETIMEDOUT', 'EPIPE', 'UND_ERR_SOCKET',
   'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT', 'ECONNABORTED']);
 
-export function gitlabTransientError() {
+function gitlabTransientError() {
   return Object.assign(Error('GITLAB_TRANSIENT'), { code: 'GITLAB_TRANSIENT' as const });
 }
 

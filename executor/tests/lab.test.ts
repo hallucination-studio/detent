@@ -81,8 +81,8 @@ it('routes GET commands and returns clean errors for missing configuration and m
   expect(cli(['services'])).toEqual({ route: '/v1/services' });
   expect(cli(['status', 'D-1234ABCD'])).toEqual({ route: '/v1/receipt/D-1234ABCD' });
   expect(cli(['status'])).toEqual({ route: '/v1/receipts' });
-  expect(cli(['status', 'd-1234abcd'])).toEqual({ route: '/v1/receipt/D-1234ABCD' });
-  expect(cli(['cancel', 'd-1234abcd'])).toMatchObject({ status: 'canceled', proposalId: 'D-1234ABCD' });
+  expect(cli(['status', 'D-1234ABCD'])).toEqual({ route: '/v1/receipt/D-1234ABCD' });
+  expect(cli(['cancel', 'D-1234ABCD'])).toMatchObject({ status: 'canceled', proposalId: 'D-1234ABCD' });
   expect(cli(['read-mark'])).toEqual({ route: '/v1/read-mark' });
   cli(['services'], 2, false);
   cli(['status', '../other'], 2);

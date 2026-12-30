@@ -1,24 +1,11 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { createHmac } from 'node:crypto';
-import { z } from 'zod';
-import { COMMIT_SHA_RE, PROPOSAL_ID_RE, type ApprovalSourceVerifier, type ActionProposal,
-  type Classification } from '../executor/contracts.ts';
-import { canonical } from '../executor/seal.ts';
-import { equal } from '../executor/server.ts';
+import { COMMIT_SHA_RE } from '../executor/contracts.ts';
 export interface HubActivationApproval {
   authorId: string;
   approverIds: string[];
   mrIid?: number;
   sourceSha: string;
   botId?: string;
-}
-
-/**
- * Pluggable human approval verifier.
- * Implementations include Git discussion replies, HMAC-signed IM/external callbacks, and local CLI.
- */
-export interface ApprovalVerifier extends ApprovalSourceVerifier {
-  readonly kind: string;
 }
 
 /**
@@ -33,96 +20,6 @@ export interface HubRevisionVerifier {
     rootOwners: readonly string[];
     botId?: string;
   }): Promise<HubActivationApproval | undefined>;
-}
-
-export const signedInteractionPayload = z.strictObject({
-  interactionId: z.string().min(1).max(256),
-  proposalId: z.string().regex(PROPOSAL_ID_RE),
-  approverId: z.string().min(1).max(256).refine(id => !!id.trim() && id === id.trim()),
-  decision: z.enum(['approve', 'reject', 'inspect']),
-  timestamp: z.string().min(1).max(64),
-  nonce: z.string().min(1).max(128).optional(),
-  workspaceId: z.string().min(1).max(128),
-  threadId: z.string().min(1).max(256),
-  signature: z.string().regex(/^sha256=[a-f0-9]{64}$/),
-});
-
-export type SignedInteractionEnvelope = z.infer<typeof signedInteractionPayload>;
-
-export function signInteractionPayload(
-  envelope: Omit<SignedInteractionEnvelope, 'signature'>,
-  secret: string,
-): SignedInteractionEnvelope {
-  if (!secret || secret.length < 32) throw Error('INVALID_INTERACTION_SECRET');
-  const sig = 'sha256=' + createHmac('sha256', secret).update(canonical(envelope)).digest('hex');
-  return { ...envelope, signature: sig };
-}
-
-export interface SignedInteractionVerifierOptions {
-  readonly signingSecret: string;
-  readonly botId?: string;
-  readonly maxSkewMs?: number;
-  readonly identityPrefix?: string;
-  /**
-   * Independent sender authorization check (e.g. live directory/API callback or host-pinned approver list).
-   * Always fail-closed when missing or returning false.
-   */
-  readonly verifyApprover: (params: {
-    approverId: string;
-    workspaceId: string;
-    audience: Classification;
-    proposal: ActionProposal;
-  }) => Promise<boolean>;
-}
-
-/**
- * Verifies an HMAC-SHA256 signed interactive approval callback (e.g. from an IM bot gateway or external approval UI)
- * paired with an independent sender authorization check.
- */
-export function signedInteractionApprovalVerifier(options: SignedInteractionVerifierOptions): ApprovalVerifier {
-  if (!options.signingSecret || options.signingSecret.length < 32) {
-    throw Error('INVALID_INTERACTION_SECRET');
-  }
-  const prefix = options.identityPrefix ?? 'im:';
-  return {
-    kind: 'signed-interaction',
-    async verify({ proposal, thread, source, mode, challengeDigest }) {
-      let parsed: SignedInteractionEnvelope;
-      try {
-        parsed = signedInteractionPayload.parse(JSON.parse(source));
-      } catch {
-        throw Error('UNVERIFIED_DECISION');
-      }
-      const { signature, ...unsigned } = parsed;
-      const expected = 'sha256=' + createHmac('sha256', options.signingSecret).update(canonical(unsigned)).digest('hex');
-      if (!equal(expected, signature)) throw Error('UNVERIFIED_DECISION');
-      if (parsed.decision !== 'approve' || parsed.proposalId !== proposal.id) throw Error('UNVERIFIED_DECISION');
-      if (parsed.threadId !== thread.id || parsed.workspaceId !== String(thread.approvalLocation?.projectId ?? proposal.owner.projectId)) {
-        throw Error('WRONG_TARGET');
-      }
-      if (options.botId && (parsed.approverId === options.botId || parsed.approverId === prefix + options.botId)) throw Error('NOT_HUMAN');
-      const ts = Date.parse(parsed.timestamp);
-      if (!Number.isFinite(ts) || (mode !== 'redelivery' && ts > Date.parse(proposal.expiresAt))) {
-        throw Error('UNVERIFIED_DECISION');
-      }
-      const allowed = await options.verifyApprover({
-        approverId: parsed.approverId,
-        workspaceId: parsed.workspaceId,
-        audience: proposal.owner.audience,
-        proposal,
-      }).catch(() => false);
-      if (!allowed) throw Error('INELIGIBLE');
-      const approverId = parsed.approverId.includes(':')
-        ? (parsed.approverId.startsWith(prefix) ? parsed.approverId : (() => { throw Error('INELIGIBLE'); })())
-        : prefix + parsed.approverId;
-      return {
-        challengeDigest,
-        approverId,
-        approved: true,
-        assurance: 'signed-interaction',
-      };
-    },
-  };
 }
 
 export interface GitSignatureRevisionVerifierOptions {

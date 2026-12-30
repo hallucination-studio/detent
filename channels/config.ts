@@ -2,23 +2,21 @@ import { closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readd
 import { join, relative, sep } from 'node:path';
 import { parse } from 'yaml';
 import { z } from 'zod';
-import { type ArtifactRef, ArtifactStore } from '../executor/artifact-store.ts';
-import type { ScheduleFireStore } from '../executor/relay/control-plane.ts';
 import { isPermittedServiceOrigin } from '../gitlab/src/index.ts';
 import { COMMIT_SHA_RE, EMPTY_REPO_REVISION, hubGovernanceSchema, keyringConfigSchema, maxClassification, visible,
   type GatewayService, type HubGovernance, type HubSnapshot } from '../executor/contracts.ts';
 import type { LabHistorySync, LabConfig } from '../executor/lab/workspace.ts';
 import { createRemoteGatewayClient } from './executor.ts';
 
-export function controlDatabase(env: NodeJS.ProcessEnv = process.env): string | undefined {
+function controlDatabase(env: NodeJS.ProcessEnv = process.env): string | undefined {
   return env.DETENT_CONTROL_MYSQL_DATABASE?.trim() || env.MYSQL_DATABASE?.trim() || undefined;
 }
 
-export function dataRoot(env: NodeJS.ProcessEnv = process.env): string {
+function dataRoot(env: NodeJS.ProcessEnv = process.env): string {
   return env.BOT_DATA_ROOT?.trim() || '.cache/detent-runtime';
 }
 
-export function loadKeyring(env: NodeJS.ProcessEnv = process.env) {
+function loadKeyring(env: NodeJS.ProcessEnv = process.env) {
   const raw = env.DETENT_KEYRING ?? (env.DETENT_KEYRING_FILE ? readFileSync(env.DETENT_KEYRING_FILE, 'utf8') : undefined);
   const config = keyringConfigSchema.parse(raw ? parse(raw, { maxAliasCount: 0 }) : { services: [] });
   if (new Set(config.services.map(s => s.id)).size !== config.services.length) throw Error('DUPLICATE_SERVICE');
@@ -186,108 +184,6 @@ export function createRepoRemoteResolver(opts: {
     return undefined;
   };
 }
-
-const HISTORY_SUBDIRS = ['sessions', 'rooms'] as const;
-const MAX_HISTORY_FILES = 2048;
-
-function collectHistoryFiles(rootDir: string, relDir: string, out: Array<{ rel: string; content: Buffer }>) {
-  const full = join(rootDir, relDir);
-  if (!existsSync(full)) return;
-  const info = lstatSync(full);
-  if (!info.isDirectory() || info.isSymbolicLink()) return;
-  for (const name of readdirSync(full).sort()) {
-    if (out.length >= MAX_HISTORY_FILES) throw Error('HISTORY_FILE_LIMIT');
-    if (name === '.' || name === '..' || name.includes('\0')) continue;
-    const childRel = relDir ? `${relDir}/${name}` : name;
-    const childFull = join(rootDir, childRel);
-    const stat = lstatSync(childFull);
-    if (stat.isSymbolicLink()) continue;
-    if (stat.isDirectory()) collectHistoryFiles(rootDir, childRel, out);
-    else if (stat.isFile()) out.push({ rel: childRel, content: readFileSync(childFull) });
-  }
-}
-
-/**
- * Cross-pod continuity for stock DSH native `sessions/` and `rooms/` directories.
- * Stores content-addressed file blobs in `ArtifactStore` and the latest manifest pointer in `control_cursors`.
- */
-export function createArtifactHistorySync(
-  artifactStore: ArtifactStore,
-  cursorStore: Pick<ScheduleFireStore, 'getCursor' | 'setCursor'>,
-  permissionDomain: string,
-  channel: string,
-): LabHistorySync {
-  const scope = { permissionDomain, channel };
-  const cursorKeyFor = (sessionKey: string) => `history:${sessionKey}`;
-  return {
-    async load(sessionKey, historyDir) {
-      const rawRef = await cursorStore.getCursor(cursorKeyFor(sessionKey), scope);
-      if (!rawRef) return;
-      const manifestRef = JSON.parse(rawRef) as ArtifactRef;
-      const manifest = JSON.parse(artifactStore.get(manifestRef, permissionDomain).toString('utf8')) as {
-        v: 1;
-        files: Array<{ rel: string; ref: ArtifactRef }>;
-      };
-      if (manifest.v !== 1 || !Array.isArray(manifest.files)) throw Error('INVALID_HISTORY_MANIFEST');
-      mkdirSync(historyDir, { recursive: true, mode: 0o700 });
-      if (lstatSync(historyDir).isSymbolicLink()) throw Error('UNSAFE_HISTORY_SYMLINK');
-      for (const entry of manifest.files) {
-        const segments = entry.rel?.split('/') ?? [];
-        if (!entry.rel || entry.rel.startsWith('/') || entry.rel.includes('\\') || segments.some(s => s === '..' || s === '.' || !s || s.includes('\0'))) {
-          throw Error('INVALID_HISTORY_PATH');
-        }
-        const top = segments[0];
-        // Retired entries still occur in v1 manifests. Never restore their contents.
-        if (top === 'learning' && segments.length > 1) continue;
-        if (!(HISTORY_SUBDIRS as readonly string[]).includes(top)) throw Error('INVALID_HISTORY_PATH');
-        const dest = join(historyDir, ...segments);
-        const relCheck = relative(historyDir, dest);
-        if (relCheck.startsWith('..') || relCheck.includes(`..${sep}`)) throw Error('INVALID_HISTORY_PATH');
-        // Reject symlinks on every nested directory segment before creating or writing.
-        let cursor = historyDir;
-        for (const seg of segments.slice(0, -1)) {
-          cursor = join(cursor, seg);
-          if (existsSync(cursor)) {
-            const st = lstatSync(cursor);
-            if (st.isSymbolicLink() || !st.isDirectory()) throw Error('UNSAFE_HISTORY_SYMLINK');
-          } else {
-            mkdirSync(cursor, { mode: 0o700 });
-          }
-        }
-        if (existsSync(dest)) {
-          const st = lstatSync(dest);
-          if (st.isSymbolicLink() || !st.isFile()) throw Error('UNSAFE_HISTORY_SYMLINK');
-        }
-        const buf = artifactStore.get(entry.ref, permissionDomain);
-        const fd = openSync(dest, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
-        try {
-          writeFileSync(fd, buf);
-        } finally {
-          closeSync(fd);
-        }
-      }
-    },
-    async save(sessionKey, historyDir) {
-      if (!existsSync(historyDir)) return;
-      const files: Array<{ rel: string; content: Buffer }> = [];
-      for (const sub of HISTORY_SUBDIRS) collectHistoryFiles(historyDir, sub, files);
-      if (!files.length) return;
-      const entries = files.map(file => ({
-        rel: file.rel,
-        ref: artifactStore.put(file.content, permissionDomain),
-      }));
-      const manifestRef = artifactStore.put(JSON.stringify({ v: 1, files: entries }), permissionDomain);
-      await cursorStore.setCursor(cursorKeyFor(sessionKey), JSON.stringify(manifestRef), scope);
-    },
-  };
-}
-
-export function channelArtifacts(store: ScheduleFireStore | undefined, permissionDomain: string, channel: string) {
-  if (!store) return {};
-  const artifactStore = new ArtifactStore(process.env.DETENT_ARTIFACT_DIR?.trim() || join(dataRoot(), 'artifacts'));
-  return { artifactStore, historySync: createArtifactHistorySync(artifactStore, store, permissionDomain, channel) };
-}
-
 function projectConfig(governance: HubGovernance, projectId: number | string) {
   const matches = Object.entries(governance.projects).filter(([id, p]) =>
     id === String(projectId) || p.repos.some(repo => String(repo) === String(projectId)));

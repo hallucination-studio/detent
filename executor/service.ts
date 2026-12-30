@@ -38,7 +38,6 @@ function invoke(gateway: GatewayService, raw: unknown) {
     case 'rejectVote': return args.length === 2 ? gateway.rejectVote(...z.tuple([id, label]).parse(args))
       : gateway.rejectVote(...z.tuple([id, label, reason]).parse(args));
     case 'authorizeVote': return gateway.authorizeVote(...z.tuple([id, z.string().min(1).max(65536)]).parse(args));
-    case 'authorizeByPolicy': return gateway.authorizeByPolicy(...z.tuple([id, label]).parse(args));
     case 'commit': return gateway.commit(...z.tuple([id, hash]).parse(args));
     case 'reconcile': return gateway.reconcile(...z.tuple([hash]).parse(args));
     case 'proposal': case 'thread': case 'bound': case 'voted': case 'votes': case 'receipt':
@@ -111,7 +110,6 @@ export function createGatewayClient(baseUrl: string, token: string): GatewayServ
     votes: (...args) => call('votes', args),
     rejectVote: (...args) => call('rejectVote', args),
     authorizeVote: (...args) => call('authorizeVote', args),
-    authorizeByPolicy: (...args) => call('authorizeByPolicy', args),
     commit: (...args) => call('commit', args),
     receipt: (...args) => call('receipt', args),
     reconcile: (...args) => call('reconcile', args),

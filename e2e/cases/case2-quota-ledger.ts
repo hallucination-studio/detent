@@ -1,0 +1,198 @@
+import { createHash, randomBytes } from 'node:crypto'
+import { resolve } from 'node:path'
+import mysql, { type RowDataPacket } from 'mysql2/promise'
+import type { Harness } from '../harness/runtime.js'
+import type { Actor } from '../harness/gitlab.js'
+
+const fixture = 'e2e/fixtures/case2-quota-ledger/quota_ledger'
+const paths = ['internal/ledger/page.go', 'internal/ledger/page_test.go']
+const versions = ['v2.0.0', 'v1.9.0', 'v2.0.0'] as const
+type Version = typeof versions[number]
+type Build = {version:Version; sha:string; job:number; digest:string; origin:string}
+type Pipeline = {id:number; ref:string; sha:string; status:string; source:string}
+type Job = {id:number; name:string; status:string; ref:string; commit:{id:string}; pipeline:{id:number}}
+type MR = {iid:number; sha:string; source_branch:string; target_branch:string; state:string; author:{id:number}; detailed_merge_status:string}
+type Note = {body:string; author:{id:number}; system:boolean}
+type Branch = {protected:boolean; commit:{id:string}}
+type Release = {tag_name:string; commit:{id:string}; assets:{links:{name:string;url:string}[]}}
+const capabilities = ['settlement_audit','read_thread','read_repo','run_checks','publish_patch','upsert_mr','reply']
+const commit = /^[a-f0-9]{40}$/
+const owner = 'root_owner'
+const approver = 'prod_owner'
+
+function check(ok:unknown, reason:string):asserts ok {
+  if (!ok) throw new Error('Quota acceptance failed: '+reason)
+}
+
+export function verifyBuild(job:number, sha:string, proof:{job:number;sha:string;artifact:string;summary:string}, summary:string) {
+  check(commit.test(sha) && proof.sha===sha && proof.job===job && Number.isSafeInteger(job) && job>0, 'build provenance')
+  const bytes = Buffer.from(proof.artifact,'base64')
+  check(bytes.length && bytes.toString('base64')===proof.artifact, 'artifact encoding')
+  const digest = createHash('sha256').update(bytes).digest('hex')
+  check(summary===digest+'  quota\n' && summary===proof.summary, 'independent artifact digest')
+  return digest
+}
+
+export function verifyHistory(actual:unknown, count:number) {
+  check(Number.isInteger(count) && count>=0 && count<=versions.length && Array.isArray(actual)
+    && actual.length===count && versions.slice(0,count).every((v,i)=>actual[i]===v), 'applied transition history')
+}
+
+export function verifyNotes(notes:Note[], canary:string, botId:number, restricted:boolean) {
+  check(canary.length>=16 && !JSON.stringify(notes).includes(canary), 'restricted evidence detected')
+  const bot = notes.filter(n=>!n.system && n.author.id===botId)
+  if (restricted) check(bot.length===1 && /^Settlement audit: fail\n\n<!-- detent-[a-f0-9]{64} -->$/.test(bot[0].body),
+    'unapproved audit publication')
+  else check(bot.every(n=>!/(?:settlement_id|customer_id|detail_canary|row_hash)/i.test(n.body)), 'detail fields in notes')
+}
+
+export function verifyProbe(data:Record<string,unknown>, build:Build, project:number, desired:string, nonce:string,
+  path:string, status:number, count:number) {
+  check(data.project===String(project) && data.nonce===nonce && data.desired===desired && data.version===build.version &&
+    data.revision===build.sha && data.sha256===build.digest, 'runtime identity or freshness')
+  const affected = path==='/settlements/multi' && build.version==='v1.9.0'
+  check(status===(affected ? 422 : 200), 'live status')
+  if (path==='/healthz') check(data.healthy===true,'health')
+  else if (path==='/rollouts') verifyHistory(data.versions,count)
+  else check(['/settlements/multi','/settlements/single'].includes(path) &&
+    data.count===(path.endsWith('multi') ? 137 : 1) && data.verified===!affected,'settlement control')
+}
+
+// The seed account can only insert synthetic fixtures. The audit account can only
+// SELECT the aggregate view. Session checks project booleans, never payloads.
+async function database<T>(h:Harness, role:'SEED'|'AUDIT'|'OBSERVER', work:(db:mysql.Connection)=>Promise<T>) {
+  const user=process.env['E2E_QUOTA_'+role+'_USER'], password=process.env['E2E_QUOTA_'+role+'_PASSWORD']
+  check(user && password && new Set(['SEED','AUDIT','OBSERVER'].map(k=>process.env['E2E_QUOTA_'+k+'_USER'])).size===3,
+    'dedicated quota identities required')
+  try {
+    const db=await mysql.createConnection({host:h.stack.mysqlHost,port:h.stack.mysqlPort,user,password,
+      database:role==='OBSERVER'?h.stack.mysqlDatabase:'quota_billing',connectTimeout:5000})
+    try { return await work(db) } finally { await db.end() }
+  } catch { throw Error('Quota '+role+' evidence unavailable or invalid') }
+}
+
+async function seed(h:Harness, projectId:number, incident:string, canary:string) {
+  await database(h,'SEED',db=>db.execute(
+    'INSERT INTO quota_billing.settlements (project_id,incident_id,entry_count,failed,detail_canary,bucket_at) VALUES '+
+    '(?,?,137,1,?,UTC_TIMESTAMP()),(?,?,1,0,?,UTC_TIMESTAMP())',
+    [projectId,incident,canary,projectId,incident,canary]))
+  await database(h,'AUDIT',async db=>{
+    const [permissions]=await db.query<RowDataPacket[]>('SHOW GRANTS')
+    const grants=permissions.map(r=>String(Object.values(r)[0]).replaceAll('`',''))
+    check(grants.some(g=>g.startsWith('GRANT SELECT ON quota_billing.settlement_audit_aggregate TO ')) &&
+      grants.every(g=>/^GRANT (USAGE ON \*\.\*|SELECT ON quota_billing\.settlement_audit_aggregate) TO /.test(g)
+        && !g.includes('WITH GRANT OPTION')), 'audit privileges')
+    const [rows]=await db.execute<RowDataPacket[]>(`SELECT /*+ MAX_EXECUTION_TIME(1500) */ cohort,
+      SUM(sample_count) AS total, SUM(failure_count) AS failures,
+      UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000-MIN(replica_watermark_ms) AS age_ms
+      FROM quota_billing.settlement_audit_aggregate WHERE project_id=? AND incident_id=?
+      AND bucket_at BETWEEN UTC_TIMESTAMP()-INTERVAL 1 HOUR AND UTC_TIMESTAMP() GROUP BY cohort LIMIT 3`,[projectId,incident])
+    check(rows.length===2 && ['single','multi'].every(c=>rows.some(r=>r.cohort===c && Number(r.total)===1 &&
+      Number(r.failures)===Number(c==='multi') && r.age_ms!=null && Number(r.age_ms)>=0 && Number(r.age_ms)<=60000)), 'audit cohorts')
+  })
+}
+
+async function inspectSessions(h:Harness, project:number, audit:number, fix:number, canary:string) {
+  await database(h,'OBSERVER',async db=>{
+    const [rows]=await db.execute<RowDataPacket[]>(`SELECT CAST(r.thread_key AS CHAR) AS iid,r.classification,
+      COUNT(*) AS events,
+      SUM(INSTR(CAST(e.payload AS CHAR),?)>0 OR CAST(e.payload AS CHAR) REGEXP 'detail_canary|customer_id|settlement_id|row_hash') AS leaks,
+      SUM(e.payload->>'$.type'='tool/result' AND e.payload->>'$.data.message.isError'='false'
+        AND CAST(e.payload AS CHAR) LIKE '%settlement_audit%' AND CAST(e.payload AS CHAR) LIKE '%multi%'
+        AND CAST(e.payload AS CHAR) LIKE '%single%') AS audits
+      FROM thread_route r JOIN dsh_session s ON s.route_id=r.id JOIN dsh_event e ON e.session_id=s.session_id
+      WHERE r.instance_id=? AND r.project_id=? GROUP BY r.id`,[canary,h.stack.gitlabOrigin,project])
+    check(rows.length>=2 && rows.every(r=>Number(r.events)>0 && Number(r.leaks)===0) &&
+      rows.some(r=>r.iid===String(audit) && r.classification==='restricted' && Number(r.audits)>0) &&
+      rows.some(r=>r.iid===String(fix) && r.classification!=='restricted' && Number(r.audits)===0),'session isolation')
+  })
+}
+
+export async function runQuotaLedger(h:Harness):Promise<void> {
+  const {waitFor}=await import('../harness/observe.js')
+  const {signal,gitlab,stack}=h
+  const instance=stack.gitlabOrigin
+  const poll=<T>(description:string,sample:()=>Promise<T|undefined>)=>waitFor(sample,{description,timeoutMs:600000,intervalMs:1500,signal})
+  async function api<T>(actor:Actor, method:string, path:string, body?:unknown):Promise<T> {
+    const result=await gitlab.request<T>(actor,method,path,{body,signal})
+    check(result.status>=200 && result.status<300,'GitLab '+method+' status '+result.status)
+    return result.data
+  }
+  const [root,prod,bot,dev,outsider]=await Promise.all(([owner,approver,'bot','dev_user','outsider_user'] as const)
+    .map(a=>api<{id:number}>(a,'GET','/user')))
+  check(new Set([root.id,prod.id,bot.id,dev.id,outsider.id]).size===5,'separate principals')
+  const create=async (name:string)=>(await api<{id:number}>(owner,'POST','/projects',{
+    name:name+'-'+h.runId,visibility:'private',default_branch:'main',merge_method:'ff',
+    only_allow_merge_if_pipeline_succeeds:true,only_allow_merge_if_all_discussions_are_resolved:true,
+    ci_pipeline_variables_minimum_override_role:'no_one_allowed',
+  })).id
+  const id=await create('quota-ledger'), hub=await create('quota-hub')
+  const project='/projects/'+id
+  const get=<T>(path:string)=>api<T>(owner,'GET',project+path)
+  const post=<T=unknown>(path:string,body:unknown,actor:Actor=owner)=>api<T>(actor,'POST',project+path,body)
+  const denied=async (actor:Actor,method:string,path:string,body:unknown)=>{
+    const {status}=await gitlab.request(actor,method,project+path,{body,signal})
+    check(status===403,'native authorization denial')
+  }
+  const initial=await gitlab.uploadFixture(owner,id,'main',resolve(fixture),'Seed quota regression')
+  const protect=async (pid:number,name:string,push:number)=>{
+    const p='/projects/'+pid+'/protected_branches'
+    const existing=await gitlab.request(owner,'GET',p+'/'+name,{signal})
+    check([200,404].includes(existing.status),'branch protection lookup')
+    await api(owner,existing.status===200?'PATCH':'POST',existing.status===200?p+'/'+name:p,
+      existing.status===200?{allowed_to_push:[{access_level:push}],allowed_to_merge:[{access_level:40}],allow_force_push:false}:
+        {name,push_access_level:push,merge_access_level:40,allow_force_push:false})
+    const policy=await api<{push_access_levels:{access_level:number}[];merge_access_levels:{access_level:number}[]}>(owner,'GET',p+'/'+name)
+    check(policy.push_access_levels.length===1 && policy.push_access_levels[0].access_level===push &&
+      policy.merge_access_levels.length===1 && policy.merge_access_levels[0].access_level===40,'protected branch policy')
+  }
+  await protect(id,'main',0)
+  await post('/protected_tags',{name:'v*',create_access_level:40})
+  await post('/repository/branches',{branch:'control',ref:initial})
+  await post('/repository/files/gate',{branch:'control',content:'open',commit_message:'Open rollout gate'})
+  await protect(id,'control',40)
+  await post('/members',{user_id:prod.id,access_level:40})
+  await post('/protected_environments',{name:'production',deploy_access_levels:[{user_id:prod.id}]})
+  await post('/approval_rules',{name:'Independent production review',approvals_required:1,user_ids:[prod.id]})
+  await post('/approvals',{reset_approvals_on_push:true,merge_requests_author_approval:false})
+  const reader=await post<{token:string}>('/access_tokens',{name:'quota-read',scopes:['read_api'],access_level:20,
+    expires_at:new Date(Date.now()+86400000*2).toISOString().slice(0,10)})
+  check(reader.token?.length>=16,'runner read identity')
+  for(const [key,value] of [['QUOTA_READER',reader.token],['QUOTA_OWNER',String(prod.id)]])
+    await post('/variables',{key,value,protected:true,masked:key==='QUOTA_READER',raw:true,environment_scope:'production'})
+  await post('/members',{user_id:bot.id,access_level:30})
+  await post('/members',{user_id:dev.id,access_level:30})
+  const developer=async ()=>check((await get<{access_level:number}>('/members/all/'+bot.id)).access_level===30,'bot role')
+  await developer()
+
+  const head=async (ref='main')=>(await get<Branch>('/repository/branches/'+encodeURIComponent(ref))).commit.id
+  const pipelines=(ref:string,sha:string,source:string)=>get<Pipeline[]>('/pipelines?source='+source+'&ref='+encodeURIComponent(ref)+'&sha='+sha+'&order_by=id&sort=desc')
+  const jobs=(pid:number)=>get<Job[]>('/pipelines/'+pid+'/jobs')
+  const green=async (ref:string,sha:string)=>poll('exact green push pipeline',async ()=>{
+    const [p]=await pipelines(ref,sha,'push')
+    if (!p) return
+    check(p.ref===ref && p.sha===sha && p.source==='push' && !['failed','skipped','canceled'].includes(p.status),'eligible pipeline')
+    if(p.status!=='success') return
+    const list=await jobs(p.id)
+    check(list.some(j=>j.name==='test' && j.commit.id===sha && j.status==='success' && j.pipeline.id===p.id),'required tests')
+    return p
+  })
+  async function publish(version:Version,sha:string):Promise<Build> {
+    await green('main',sha)
+    check(await head()===sha,'approved release head')
+    await post('/repository/tags',{tag_name:version,ref:sha},approver)
+    const tag=await get<Branch>('/repository/tags/'+version)
+    check(tag.protected && tag.commit.id===sha,'protected release tag')
+    const p=await green(version,sha)
+    const builds=(await jobs(p.id)).filter(j=>j.name==='build' && j.ref===version && j.status==='success' && j.commit.id===sha && j.pipeline.id===p.id)
+    check(builds.length===1,'immutable tag build')
+    const job=builds[0].id, base='/jobs/'+job+'/artifacts/'
+    const links=['quota','quota.sha256'].map(name=>({name,url:instance+'/api/v4'+project+base+name}))
+    await post('/releases',{tag_name:version,name:version,description:'Approved build '+sha,assets:{links}},approver)
+    const release=await get<Release>('/releases/'+version)
+    check(release.commit.id===sha && release.tag_name===version && release.assets.links.length===2 &&
+      links.every(l=>release.assets.links.some(a=>a.name===l.name && a.url===l.url)),'release assets')
+    const proof=await get<Parameters<typeof verifyBuild>[2]>(base+'build.json')
+    const digest=verifyBuild(job,sha,proof,await get<string>(base+'quota.sha256'))
+    return {version,sha,job,digest,origin:instance}
+  }

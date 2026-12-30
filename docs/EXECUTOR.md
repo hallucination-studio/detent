@@ -50,11 +50,11 @@ CLI 服务显式设置 `allowBundle: true` 后接收 1 至 256 个文件，解�
 
 设置 `containerImage` 后由 `dockerBin`（默认 `/usr/bin/docker`）同步启动本地已有镜像，入口为 `binary`。`containerNetwork` 可选 `none`、`bridge`（默认）或 `host`。目录只读挂到 `/workspace`，环境变量按名称传递。无容器时，文件权限为 0400 或 0500，工作目录优先使用服务的 `cwd`。宿主文件权限无法隔离同一用户。仅为能安全处理不可信目录、已有只读身份的工具开放自动读取。
 
-`push_files` 要求调用方提供 `repo`、`branch`、`baseSha`、`commitMessage` 和 `changes`。每项变更包含 `path` 和 `content`，删除时用 `null`，可另给 `encoding` 和 `mode`。该操作始终进入 `GATED`。发送结果不明时只查证，原始错误留在可信端。
+`push_files` 要求调用方提供 `repo`、`branch`、`baseSha`、`commitMessage` 和 `changes`。每项变更包含 `path` 和 `content`，删除时用 `null`，可另给 `encoding` 和 `mode`。非 `hub` 仓且符合 `workBranchPrefixes`（默认 `['detent/']`）、不命中 `protectedBranches`（默认 `['main','master','prod','production','release/*']`）且非 `force` 的安全分支操作（`create_branch`、`push_files`、`trigger_pipeline`、`retry_pipeline`）以及非 `hub` 仓的 `open_mr`/`update_mr` 走 `AUTO`（`read: false`，仍核验止血状态且不计入读污点）；`hub` 仓写入、受保护/非工作分支、`force` 推送、`merge_mr`、`create_tag`、`create_release`、`configure_webhook` 等均进入 `GATED`。发送结果不明时只查证，原始错误留在可信端。
 
-SSH 支持 `static-key` 和 `http-minted-ephemeral`。后者按 `issuerServiceId` 找到签发服务，向 `mintPath` 发出 POST，通过 `usernamePath` 与 `passwordPaths` 取临时身份。`maxTtlSeconds` 默认 60，最高 300。例如 JumpServer KoKo 换票在宿主内存中完成。临时口令不得进入 Lab、提案、日志或卡片。`requireHostKey` 默认 `false`，显式设为 `true` 时要求配置 `hostKey`。
+SSH 支持 `static-key` 和 `http-minted-ephemeral`。后者按 `issuerServiceId` 找到签发服务，向 `mintPath` 发出 POST，通过 `usernamePath` 与 `passwordPaths` 取临时身份。`maxTtlSeconds` 默认 60，最高 300。例如 JumpServer KoKo 换票在宿主内存中完成，服务摘要仅公开 `bodyTemplate` 中的非敏感占位符名（`requiredMintParams`，如 `['assetId']`），临时口令不得进入 Lab、提案、日志或卡片。`requireHostKey` 默认 `false`，显式设为 `true` 时要求配置 `hostKey`。
 
-SSH 和 CLI 服务通过 `access`（`read` 或 `write`，默认 `write`）区分自动读取与门禁执行，且主机固定为 Keyring 配置的 `host`。HTTP `GET`/`HEAD`、Git `api_get`、SQL 单语句查询以及 `access: read` 的 SSH/CLI 默认为 `AUTO`；`plan` 与其余写动作（含 `open_mr`/`update_mr`）进入 `GATED`。SSH 与 CLI 保留进程退出码（包括 255）及脱敏后的输出流；被信号终止或超时时退出码记为 `-1` 并标记 `timedOut: true`，SSH 超时会在输出末尾附加 `[timed out]`。SQL 仅校验非空单语句且无 NUL 字符，依靠原生只读事务、行/字节上限与 `ROLLBACK` 保障只读。
+SSH 和 CLI 服务通过 `access`（`read` 或 `write`，默认 `write`）区分自动读取与门禁执行，且主机固定为 Keyring 配置的 `host`。HTTP `GET`/`HEAD`、Git `api_get`、SQL 单语句查询以及 `access: read` 的 SSH/CLI 默认为 `AUTO`（`read: true`）；非 `hub` 仓安全工作分支写操作及 `open_mr`/`update_mr` 同样为 `AUTO`（`read: false`）；`plan` 与其余写动作进入 `GATED`。SSH 与 CLI 保留进程退出码（包括 255）及脱敏后的输出流；被信号终止或超时时退出码记为 `-1` 并标记 `timedOut: true`，SSH 超时会在输出末尾附加 `[timed out]`。SQL 仅校验非空单语句且无 NUL 字符，依靠原生只读事务、行/字节上限与 `ROLLBACK` 保障只读。
 
 ## Lab 可以写到哪里
 

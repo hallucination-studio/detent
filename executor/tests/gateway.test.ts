@@ -232,7 +232,7 @@ async function approve(gateway: GatewayService, p: ActionProposal, source = 'one
 
 it.for(['new', 'update', 'stale', 'denied'] as const)('checks GitLab push metadata before dispatch: %s', async (mode, ctx) => {
   const writes: unknown[] = [];
-  const { gateway } = setup(ctx, { fetch: async (url, init) => {
+  const { gateway } = setup(ctx, { hubRepoIds: [7], fetch: async (url, init) => {
     if (init?.method === 'POST') {
       writes.push(JSON.parse(String(init.body)));
       return Response.json({ id: sha });
@@ -247,7 +247,7 @@ it.for(['new', 'update', 'stale', 'denied'] as const)('checks GitLab push metada
       Response.json({ commit: { id: mode === 'stale' ? 'b'.repeat(40) : sha } });
   } });
   const p = await propose(gateway, {}, push('detent/change', false, 'src/app'));
-  const receipt = await gateway.commit(p.id, await approve(gateway, p));
+  const receipt = await gateway.commit(p.id, await approve(gateway, p, 'root/1'));
   if (mode === 'stale' || mode === 'denied') {
     expect(receipt.status).toBe('stale');
     expect(writes).toHaveLength(0);
@@ -547,14 +547,14 @@ it('reports outstanding proposals and confirmed mutations independently of reads
   expect(await mark()).toMatchObject({ readCount: 1, lastConfirmedProposalId: second.id });
   const edit = await gateway.dispatch(owner, 'session', git({ action: 'open_mr', sourceBranch: 'dev',
     targetBranch: 'main', title: 'change' }));
-  if (edit.outcome !== 'gated') throw Error('MISSING_GATE');
-  expect(await mark()).toMatchObject({ pendingProposalIds: [edit.proposal.id], lastConfirmedProposalId: second.id });
-  const id = edit.proposal.id;
-  const grant = await approve(gateway, edit.proposal, 'one/25');
-  const mrReceipt = await gateway.commit(id, grant);
-  expect(mrReceipt.status).toBe('confirmed');
-  expect(await mark()).toMatchObject({ readCount: 1, lastConfirmedMutationAt: mrReceipt.executedAt,
-    lastConfirmedProposalId: id, pendingProposalIds: [] });
+  expect(edit).toMatchObject({ outcome: 'executed', tier: 'AUTO', read: false, status: 200 });
+  expect(await mark()).toMatchObject({ readCount: 1, pendingProposalIds: [], lastConfirmedProposalId: second.id });
+  const branch = await gateway.dispatch(owner, 'session', git({ action: 'create_branch', branch: 'detent/fix', ref: 'dev' }));
+  expect(branch).toMatchObject({ outcome: 'executed', tier: 'AUTO', read: false, status: 200 });
+  expect(await gateway.dispatch(owner, 'session', push('detent/../main', false, 'src/app.py'))).toMatchObject({ outcome: 'gated' });
+  expect(await gateway.dispatch(owner, 'session', push('detent/fix', true, 'src/app.py'))).toMatchObject({ outcome: 'gated' });
+  expect(await gateway.dispatch(owner, 'session', git({ action: 'create_branch', branch: 'release/v1.0.0', ref: 'main' }))).toMatchObject({ outcome: 'gated' });
+  expect(await mark()).toMatchObject({ readCount: 1, lastConfirmedProposalId: second.id });
   expect(gateway.sessionReadMark('other')).toBeUndefined();
 });
 
@@ -928,6 +928,15 @@ it('requires rootOwners for all hub repo git mutations even when environment is 
   const branch = await propose(gateway, { project: 'app', environment: 'prod' },
     { carrier: 'git', serviceId: 'git', repo: 7, action: 'create_branch', branch: 'detent/skill', ref: 'main' });
   expect(branch.eligibleApprovers).toEqual(['root']);
+  const mr = await propose(gateway, { project: 'app', environment: 'prod' },
+    { carrier: 'git', serviceId: 'git', repo: 7, action: 'open_mr', sourceBranch: 'detent/skill', targetBranch: 'main', title: 'skill', description: '' });
+  expect(mr.eligibleApprovers).toEqual(['root']);
+});
+
+it('blocks AUTO work-branch git writes when the kill switch is held', async ctx => {
+  const { gateway } = setup(ctx, { killSwitch: { assertNotHeld() { throw Error('PROTECTION_HELD'); } } });
+  expect(await gateway.dispatch(owner, 's', git({ action: 'create_branch', branch: 'detent/fix', ref: 'dev' })))
+    .toMatchObject({ outcome: 'denied', reason: 'PROTECTION_HELD' });
 });
 
 it('preserves exitCode and redacted output on AUTO and GATED SSH/CLI without unknown deadlock', async ctx => {

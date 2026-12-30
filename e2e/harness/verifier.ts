@@ -74,7 +74,7 @@ export class Verifier {
     this.checks.push({ name, at:new Date().toISOString(), ...facts });
     console.log('Verified',name);
   }
-  wait<T>(label:string, test:() => Promise<T | false | undefined>, delay = 2500) {
+  wait<T>(label:string, test:() => Promise<T | false | undefined>, delay = 750) {
     const ctx = this.stepContext.getStore();
     const deadline = ctx?.deadline;
     const step = ctx?.step ?? this.currentStep;

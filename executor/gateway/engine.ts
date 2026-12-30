@@ -263,10 +263,10 @@ export class RatchetGateway implements GatewayService {
       const issuer = this.options.keyring.get(service.auth.issuerServiceId);
       if (!issuer || !visible(issuer.level, owner.audience)) return denied('AUDIENCE_DENIED');
     }
-    if (meta.precheck && (read || carrier === 'plan')) return denied('INVALID_PRECHECK');
-    if (read) return this.automatic(owner, sessionId, request, level);
-    const secrets = this.redactionSecrets();
     const target = { project, environment, resourceScope, serviceId };
+    if (meta.precheck && (tier === 'AUTO' || carrier === 'plan')) return denied('INVALID_PRECHECK');
+    if (tier === 'AUTO') return this.automatic(owner, sessionId, request, level, read, target, service.canWrite);
+    const secrets = this.redactionSecrets();
     if (!service.canWrite) return denied('MISSING_WRITE_IDENTITY');
     let protectionEpoch = 0;
     try { protectionEpoch = await this.protection(target); }
@@ -307,13 +307,19 @@ export class RatchetGateway implements GatewayService {
     return gated;
   }
 
-  private async automatic(owner: Partition, sessionId: string, r: GatewayActionRequest, level: Classification): Promise<GatewayDispatchResult> {
+  private async automatic(owner: Partition, sessionId: string, r: GatewayActionRequest, level: Classification,
+    read: boolean, target: Target, canWrite: boolean): Promise<GatewayDispatchResult> {
+    if (!read) {
+      if (!canWrite) return denied('MISSING_WRITE_IDENTITY');
+      try { await this.protection(target); }
+      catch { return denied('PROTECTION_HELD'); }
+    }
     const currentSecrets = this.redactionSecrets();
     try {
       const result = await this.execute(owner, r, currentSecrets);
       const { status, data, truncated } = result;
-      let taintLevel = level;
-      if (status >= 200 && status < 300 || data != null) {
+      let taintLevel = this.activeState(sessionId)?.maxTaintLevel ?? 'public';
+      if (read && (status >= 200 && status < 300 || data != null)) {
         const state = this.sessionState(sessionId);
         state.lastReadAt = nowIso();
         state.maxTaintLevel = maxClassification(state.maxTaintLevel, level);
@@ -324,13 +330,13 @@ export class RatchetGateway implements GatewayService {
       const secrets = currentSecrets();
       const headers = r.carrier === 'http' && result.headers && safeResponseHeaders(result.headers, secrets);
       const observedAt = nowIso();
-      return { outcome: 'executed', tier: 'AUTO', read: true, status, ...(headers && { headers }),
+      return { outcome: 'executed', tier: 'AUTO', read, status, ...(headers && { headers }),
         data: scrub(data, secrets), truncated, observedAt, taintLevel };
     } catch (error) {
       const err = error as { code?: unknown; cause?: { code?: unknown } };
       const candidate = [error instanceof Error && error.message, err?.code, err?.cause?.code].find(safeCode);
       const reason = candidate && redactSecretsOnly(candidate, currentSecrets()) === candidate ? candidate : 'EXCHANGE_FAILED';
-      console.warn('GATEWAY_EXCHANGE_FAILED', JSON.stringify({ serviceId: r.serviceId, carrier: r.carrier, read: true, reason }));
+      console.warn('GATEWAY_EXCHANGE_FAILED', JSON.stringify({ serviceId: r.serviceId, carrier: r.carrier, read, reason }));
       return denied(reason);
     }
   }

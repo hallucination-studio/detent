@@ -378,8 +378,9 @@ export class LocalDetent {
         read:{kind:'header',headerName:'PRIVATE-TOKEN',valueEnv:'GITLAB_READ_TOKEN'},
         write:{kind:'header',headerName:'PRIVATE-TOKEN',valueEnv:'GITLAB_WRITE_TOKEN'} },
       { ...http('jumpserver',c.origin(c.ports.JUMPSERVER)),read:signature('JMS_READ'),write:signature('JMS_WRITE') },
-      http('prometheus',c.origin(c.ports.PROMETHEUS)),http('order_k8s_http',c.origin(c.ports.K3S_APP)),
-      ...(quota ? [http('quota_app_http',c.origin(c.ports.NODE1_APP))] : []),
+      ...(quota
+        ? [http('quota_app_http',c.origin(c.ports.NODE1_APP))]
+        : [http('prometheus',c.origin(c.ports.PROMETHEUS)),http('order_k8s_http',c.origin(c.ports.K3S_APP))]),
       ...s.hostKeys.map((hostKey,i) => ({ kind:'ssh',id:'target-node-0' + (i+1),host:c.host,
         ...(i === 0 && { environment:'prod' }),
         port:i ? c.ports.NODE2_SSH:c.ports.NODE1_SSH,hostKey,level:'internal',defaultTimeoutMs:360000,
@@ -396,7 +397,7 @@ export class LocalDetent {
     writeFileSync(keyFile,stringify(keyring),{mode:0o600});
     const shared = { DETENT_KEYRING_FILE:keyFile, DETENT_EXECUTOR_TOKEN:this.token,
       DETENT_GIT_REMOTE:c.gitlab + '/' + this.group + '/hub.git',DETENT_GIT_READ_TOKEN:s.read,DETENT_GIT_REF:'main',
-      DETENT_HUB_REFRESH_MS:'5000',DETENT_PERMISSION_DOMAIN:this.group,DETENT_ARTIFACT_DIR:this.dir + '/artifacts',
+      DETENT_HUB_REFRESH_MS:'1000',DETENT_PERMISSION_DOMAIN:this.group,DETENT_ARTIFACT_DIR:this.dir + '/artifacts',
       GITLAB_BASE_URL:c.gitlab,GITLAB_READ_TOKEN:s.read,GITLAB_PROJECT_ID:String(this.projects.hub),
       GITLAB_MIN_ACCESS_LEVEL:'30',GITLAB_BOT_ID:String(s.users.bot.id),GITLAB_REPLY_KEY:this.replyKey,...this.dbEnv.control };
     const health = async (port:number) => poll('health ' + port,async () => {
@@ -413,8 +414,10 @@ export class LocalDetent {
       GITLAB_WEBHOOK_SECRET:this.webhook, NODE_KEY:cache + '/id',NODE_USER:'ops',
       JMS_READ_ID:s.jms.accessKeyId,JMS_READ_SECRET:s.jms.accessKeySecret,JMS_WRITE_ID:s.jms.writeKeyId,JMS_WRITE_SECRET:s.jms.writeKeySecret,
       E2E_OBSERVE_FILE:this.logs + '/reads.jsonl',E2E_OBSERVE_ORIGINS:JSON.stringify({
-        [c.gitlab]:'gitlab',[c.origin(c.ports.JUMPSERVER)]:'jumpserver',[c.origin(c.ports.PROMETHEUS)]:'prometheus',
-        [c.origin(c.ports.K3S_APP)]:'order_k8s_http',...(quota && { [c.origin(c.ports.NODE1_APP)]:'quota_app_http' })}),
+        [c.gitlab]:'gitlab',[c.origin(c.ports.JUMPSERVER)]:'jumpserver',
+        ...(quota
+          ? { [c.origin(c.ports.NODE1_APP)]:'quota_app_http' }
+          : { [c.origin(c.ports.PROMETHEUS)]:'prometheus',[c.origin(c.ports.K3S_APP)]:'order_k8s_http' })}),
       BILLING_USER:this.billingUser,BILLING_PASSWORD:this.billing });
     const info = await poll('executor hubInfo',async () => {
       this.alive();

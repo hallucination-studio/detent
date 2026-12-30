@@ -1,4 +1,4 @@
-import { visible, type GatewayActionRequest, type GatewayCallMeta, type HubSnapshot,
+import { matchesBranchPattern, visible, type GatewayActionRequest, type GatewayCallMeta, type HubSnapshot,
   type Partition, type RatchetTier } from '../contracts.ts';
 import { isValidRepoPath } from '../connectors/git.ts';
 import { checkedPath } from '../connectors/http.ts';
@@ -23,6 +23,9 @@ export function matchesRepoIdentity(a: string | number, b: string | number, alia
 export function isHubRepo(ids: HubRepoIds | undefined, repo: string | number, aliases?: RepoAliases) {
   return !!ids && [...ids].some(id => matchesRepoIdentity(id, repo, aliases));
 }
+
+const isSafeWorkBranch = (branch: string) =>
+  !/\.\.|\/\/|\\|[\s\0-\x1f\x7f~^:?*[]|\/\.|\.lock(?:\/|$)|^\/|\/$|\.$/.test(branch);
 
 export interface ClassificationResult {
   readonly read: boolean;
@@ -84,8 +87,10 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, r
     }
     if (r.carrier === 'git' && service.kind === 'git') {
       if (r.action === 'api_get') { checkedPath(r.path); return auto(); }
+      const isHub = 'repo' in r && r.repo !== undefined && isHubRepo(hubRepoIds, r.repo, repoAliases);
+      if (r.action === 'open_mr' || r.action === 'update_mr') return isHub ? gated() : result('AUTO', 'MR_EDIT');
       if (r.action === 'merge_mr') {
-        if (isHubRepo(hubRepoIds, r.repo, repoAliases)) return gated();
+        if (isHub) return gated();
         const rule = rules.find(a => a.kind === 'gitlab_mr_merge' && a.project === project &&
           matchesRepoIdentity(a.repo, r.repo, repoAliases));
         return gated(rule?.id);
@@ -93,6 +98,13 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, r
       if (r.action === 'push_files' && (r.changes.some(c => !isValidRepoPath(c.path)) ||
           new Set(r.changes.map(c => c.path)).size !== r.changes.length)) {
         return deny('INVALID_REPO_PATH');
+      }
+      if (!isHub && (r.action === 'create_branch' || r.action === 'push_files' && !r.force ||
+          r.action === 'trigger_pipeline' || r.action === 'retry_pipeline')) {
+        const branch = 'branch' in r ? r.branch : r.ref;
+        const protectedBranch = service.protectedBranches.some(pattern => matchesBranchPattern(pattern, branch));
+        if (!protectedBranch && isSafeWorkBranch(branch) && service.workBranchPrefixes.some(p => branch.startsWith(p)))
+          return result('AUTO', 'WORK_BRANCH');
       }
       return gated();
     }

@@ -146,18 +146,35 @@ export function loadKeyringFromEnv(env: NodeJS.ProcessEnv, hooks: CarrierHooks =
   return resolveKeyring(raw, env, hooks);
 }
 
+const MINT_PLACEHOLDER_RE = /^\$?\{([\w.-]+)\}$/;
+
+function extractMintParams(value: unknown, out = new Set<string>()): string[] {
+  if (Array.isArray(value)) for (const item of value) extractMintParams(item, out);
+  else if (value && typeof value === 'object') for (const item of Object.values(value)) extractMintParams(item, out);
+  else if (typeof value === 'string') {
+    const key = MINT_PLACEHOLDER_RE.exec(value)?.[1];
+    if (key) out.add(key);
+  }
+  return [...out];
+}
+
 export function listServiceSummaries(keyring: KeyringRegistry, ceiling: Classification): ServiceSummary[] {
   const secrets = [...keyring.values()].flatMap(s => s.allSecrets);
-  return [...keyring.values()].filter(s => s.kind !== 'plan').filter(s => visible(s.level, ceiling)).map(s => ({
-    id: s.id, kind: s.kind, level: s.level, canWrite: s.canWrite,
-    ...('access' in s && { access: s.access }),
-    ...(s.description && { description: redactSecretsOnly(s.description, secrets) }),
-    ...('origin' in s && { origin: new URL(s.origin).origin }),
-    ...('host' in s && { host: s.host }),
-    ...('environment' in s && s.environment && { environment: s.environment }),
-    ...(s.kind === 'git' && { provider: s.provider, apiPathPrefix: s.apiPathPrefix }),
-    ...(s.kind === 'sql' && { database: s.database, dialect: s.dialect }),
-  }));
+  return [...keyring.values()].filter(s => s.kind !== 'plan').filter(s => visible(s.level, ceiling)).map(s => {
+    const mintParams = s.kind === 'ssh' && s.auth.kind === 'http-minted-ephemeral'
+      ? extractMintParams(s.auth.bodyTemplate) : [];
+    return {
+      id: s.id, kind: s.kind, level: s.level, canWrite: s.canWrite,
+      ...('access' in s && { access: s.access }),
+      ...(s.description && { description: redactSecretsOnly(s.description, secrets) }),
+      ...('origin' in s && { origin: new URL(s.origin).origin }),
+      ...('host' in s && { host: s.host }),
+      ...('environment' in s && s.environment && { environment: s.environment }),
+      ...(s.kind === 'git' && { provider: s.provider, apiPathPrefix: s.apiPathPrefix }),
+      ...(s.kind === 'sql' && { database: s.database, dialect: s.dialect }),
+      ...(mintParams.length > 0 && { requiredMintParams: mintParams }),
+    };
+  });
 }
 
 // Only the host template chooses the issuer fields. Values never become URL or header fragments.
@@ -166,7 +183,7 @@ function mintBody(value: unknown, params: Record<string, unknown>): unknown {
   if (value && typeof value === 'object')
     return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, mintBody(v, params)]));
   if (typeof value !== 'string') return value;
-  const key = /^\$?\{([\w.-]+)\}$/.exec(value)?.[1];
+  const key = MINT_PLACEHOLDER_RE.exec(value)?.[1];
   if (!key) return value;
   if (!Object.hasOwn(params, key) || !['string', 'number', 'boolean'].includes(typeof params[key]))
     throw Error('INVALID_MINT_PARAMETER');

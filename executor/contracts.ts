@@ -143,6 +143,8 @@ const gitServiceSpec = z.strictObject({
   apiPathPrefix: slashPath.default('/api/v4'), readTokenEnv: envName.optional(),
   writeTokenEnv: envName.optional(), webhookSecretEnv: envName.optional(), botId: label.optional(),
   caEnv: envName.optional(), allowInsecureHttp: z.boolean().optional(),
+  workBranchPrefixes: z.array(nonempty).default(['detent/']),
+  protectedBranches: z.array(nonempty).default(['main', 'master', 'prod', 'production', 'release/*']),
 });
 
 const sshAuthSchema = z.discriminatedUnion('kind', [
@@ -201,7 +203,7 @@ export interface ServiceSummary {
   readonly description?: string; readonly canWrite: boolean; readonly access?: 'read' | 'write';
   readonly origin?: string; readonly host?: string; readonly database?: string; readonly dialect?: string;
   readonly environment?: string; readonly provider?: 'gitlab' | 'github' | 'generic';
-  readonly apiPathPrefix?: string;
+  readonly apiPathPrefix?: string; readonly requiredMintParams?: readonly string[];
 }
 
 export type RatchetTier = 'AUTO' | 'GATED' | 'DENY';

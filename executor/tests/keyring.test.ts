@@ -88,6 +88,9 @@ it('mints a host-only credential for exactly one SSH consumer and one use', asyn
       return Response.json({ data: { id: 'abc', value: 'one-time-password' } });
     },
   });
+  expect(listServiceSummaries(registry, 'confidential').find(s => s.id === 'jump'))
+    .toMatchObject({ id: 'jump', requiredMintParams: ['assetId'] });
+  expect(JSON.stringify(listServiceSummaries(registry, 'confidential'))).not.toContain('protocol');
   const store = new EphemeralSecretStore();
   const service = registry.get('jump')!;
   const handle = await mintEphemeralSshCredential(service, registry.get('api')!, { assetId: '42', protocol: 'other' }, store, 5000);

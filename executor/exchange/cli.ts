@@ -118,8 +118,7 @@ const runCli: CliRunner = ({ binary, args, env, cwd, stdin, timeoutMs, maxOutput
     });
   });
 
-export async function executeCli(s: Service<'cli'>, req: CliRequest, beforeSend?: () => Promise<void>,
-  options: { readOnlyFs?: boolean } = {}) {
+export async function executeCli(s: Service<'cli'>, req: CliRequest, beforeSend?: () => Promise<void>) {
   validateCliRequest(s, req);
   const env = { ...(!s.containerImage && { PATH: DEFAULT_PATH }), ...s.staticEnv, ...req.env, ...s.envSecrets };
   if (Object.entries(env).some(([k, v]) => k.includes('\0') || v.includes('\0'))) throw Error('ENV_DENIED');
@@ -134,7 +133,7 @@ export async function executeCli(s: Service<'cli'>, req: CliRequest, beforeSend?
     const invocation = s.containerImage ? {
       binary: s.dockerBin ?? '/usr/bin/docker', cwd: undefined,
       args: ['run', '--rm', '-i', '--pull=never', '--cap-drop=ALL', '--security-opt=no-new-privileges:true',
-        ...(s.containerReadOnly || req.readOnly === true || options.readOnlyFs ? ['--read-only'] : []),
+        ...(s.containerReadOnly || req.readOnly === true || s.access === 'read' ? ['--read-only'] : []),
         '--network=' + (s.containerNetwork ?? 'bridge'),
         ...(workDir ? ['--mount', 'type=bind,src=' + realpathSync(workDir) + ',dst=/workspace,bind-recursive=disabled,readonly'] : []),
         ...(containerWorkdir ? ['--workdir', containerWorkdir] : []),

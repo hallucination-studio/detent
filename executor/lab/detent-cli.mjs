@@ -20,7 +20,7 @@ detent sql SERVICE SQL [--params JSON]
 detent cli SERVICE [--env k=v --cwd DIR --bundle DIR] -- ARG...
 Use @file for JSON or --stdin TEXT (ssh/cli), @@ for literal @. HTTP, ssh and cli accept --read-only.
 Metadata except SQL: --summary TEXT --project NAME --environment ENV --target-scope SCOPE
-  --rollback TEXT --idempotency-key KEY --precheck JSON --reconcile JSON (metadata only)
+  --rollback TEXT --idempotency-key KEY --precheck JSON (gated changes only)
 For {"outcome":"gated"} verify the target or cancel before leaving the turn.
 awaitingTurnExit: true means the card posts after exit. Humans reply 同意 or 拒绝.
 Never sleep or poll for a new approval in the same turn.
@@ -77,11 +77,11 @@ const commands = {
   git: ['json'], sql: ['params'], cli: ['env', 'cwd', 'bundle', 'stdin', 'read-only'],
   ssh: ['host', 'asset', 'account', 'mint-params', 'stdin', 'read-only'],
 };
-const metadata = ['summary', 'project', 'environment', 'rollback', 'idempotency-key', 'target-scope', 'precheck', 'reconcile'];
+const metadata = ['summary', 'project', 'environment', 'rollback', 'idempotency-key', 'target-scope', 'precheck'];
 const keys = { rollback: 'rollbackHint', 'idempotency-key': 'idempotencyKey', 'target-scope': 'targetScope',
   'content-type': 'contentType', 'response-mode': 'responseMode', 'mint-params': 'mintParams', host: 'targetHost',
   asset: 'assetId', data: 'body', 'data-raw': 'body', header: 'headers' };
-const convert = { precheck: json, reconcile: json, data: json, 'data-raw': text, json, params: json, 'mint-params': json, stdin: text, bundle };
+const convert = { precheck: json, data: json, 'data-raw': text, json, params: json, 'mint-params': json, stdin: text, bundle };
 
 function parse([carrier, ...args]) {
   const [first, second] = args, count = args.length;
@@ -214,7 +214,7 @@ async function main(argv) {
     }
     if (section) {
       if (sections.includes(section)) return print(result[section]);
-      const entries = result.request.anyOf.flatMap(item => item.oneOf ?? [item]).filter(item =>
+      const entries = result.request.oneOf.flatMap(item => item.oneOf ?? [item]).filter(item =>
         item?.properties?.carrier?.const === section && (!action || item?.properties?.action?.const === action));
       return entries.length ? print(entries) : fail();
     }

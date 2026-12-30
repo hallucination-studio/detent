@@ -75,6 +75,8 @@ function target(r: GatewayActionRequest) {
       if ('branch' in r) parts.push(r.branch);
       if ('tagName' in r) parts.push(r.tagName);
       if ('ref' in r && r.ref) parts.push(r.ref);
+      if (r.action === 'open_mr') parts.push(r.sourceBranch, '→', r.targetBranch, r.title);
+      if (r.action === 'update_mr') parts.push(r.stateEvent ?? '', r.title ?? '', r.description === undefined ? '' : '更新描述');
       if (r.action === 'merge_mr') parts.push(r.expectedSourceSha);
       if (r.action === 'push_files') parts.push(r.force ? '强制写入' : '写入', r.changes.length + ' 个文件',
         ...r.changes.slice(0, 8).map(c => (c.content === null ? '删除 ' : '') + c.path));

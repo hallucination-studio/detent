@@ -22,15 +22,12 @@ export interface SealBackend {
   putReplace?(id: string, body: string, mac: string): Promise<void>;
   get(id: string): Promise<{ body: string; mac: string } | undefined>;
   has?(id: string): Promise<boolean>;
-  retire(id: string): Promise<void>;
   putFence(scope: string, epoch: number, body: string, mac: string): Promise<void>;
-  list?(prefix?: string): Promise<string[]>;
   withLock?<T>(lockKey: string, run: (lease?: SealLockLease) => Promise<T>): Promise<T>;
 }
 
-export const SEAL_ID_PATTERN = /^(?:[\w:-][\w.:-]{0,118}\.(?:proposal|receipt|thread|vote|votes|stale|rejected|source|route)|[a-f0-9]{64}\.(?:fence|attempt|done|output|rejected|cursor|vote|source|route))$/;
-export const REPLACEABLE_SEAL_ID_PATTERN = /^(?:[\w:-][\w.:-]{0,118}\.(?:votes|receipt|route)|[a-f0-9]{64}\.(?:cursor|route))$/;
-export const RETIRE_ID_PATTERN = /^[a-f0-9]{64}\.attempt$/;
+export const SEAL_ID_PATTERN = /^(?:[\w:-][\w.:-]{0,118}\.(?:proposal|receipt|thread|vote|votes|rejected)|[a-f0-9]{64}\.fence)$/;
+export const REPLACEABLE_SEAL_ID_PATTERN = /^[\w:-][\w.:-]{0,118}\.(?:votes|receipt)$/;
 
 const pending = new Map<string, Promise<void>>();
 
@@ -118,13 +115,6 @@ export class Seals {
     }
   }
 
-  async retireAsync(id: string) {
-    validate(id, RETIRE_ID_PATTERN);
-    if (this.backend) return this.backend.retire(id);
-    try { unlinkSync(this.path(id)); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error; }
-  }
-
   async advanceAsync(scope: string, epoch: number) {
     const id = validate(scope + '.fence');
     if (!Number.isSafeInteger(epoch) || epoch <= 0) throw Error('STALE_FENCE');
@@ -143,12 +133,22 @@ export class Seals {
     return this.decodeBody<T>(id, raw.slice(65), raw.slice(0, 64));
   }
 
-  async getAsync<T>(id: string): Promise<T> {
+  async findAsync<T>(id: string): Promise<T | undefined> {
     validate(id);
-    if (!this.backend) return this.get<T>(id);
-    const record = await this.backend.get(id);
-    if (!record) throw Object.assign(Error('SEAL_NOT_FOUND'), { code: 'ENOENT' });
-    return this.decodeBody<T>(id, record.body, record.mac);
+    if (this.backend) {
+      const record = await this.backend.get(id);
+      return record && this.decodeBody<T>(id, record.body, record.mac);
+    }
+    try { return this.get<T>(id); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+
+  async getAsync<T>(id: string): Promise<T> {
+    const data = await this.findAsync<T>(id);
+    if (data === undefined) throw Object.assign(Error('SEAL_NOT_FOUND'), { code: 'ENOENT' });
+    return data;
   }
 
   has(id: string) {

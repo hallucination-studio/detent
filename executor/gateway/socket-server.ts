@@ -31,28 +31,29 @@ function sameOwnerOrSharedRoom(a: Partition, b: Partition, sharedThread: boolean
     a.topic === b.topic && a.threadScope === b.threadScope && a.audience === b.audience && a.internal === b.internal);
 }
 
-export function createGatewaySocketHandler(gateway: GatewayService, signingKey: string, _watch?: unknown,
+export function createGatewaySocketHandler(gateway: GatewayService, signingKey: string,
   proposalControl?: GatewayProposalControl, sharedThread = false) {
   if (signingKey.length < 32) throw Error('INVALID_SIGNING_KEY');
   const key = (token: string) => createHmac('sha256', signingKey).update(token).digest('hex');
   const sessions = new Map<string, { owner: Partition; sessionId: string }>();
   async function handle(req: IncomingMessage, res: ServerResponse) {
     const reply = (status: number, value: unknown) => {
-      if (session && sessions.get(key(bearer!)) !== session) {
+      if (session && sessions.get(sessionKey!) !== session) {
         status = 401;
         value = { error: 'UNAUTHORIZED' };
       }
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(value ?? null));
     };
     const bearer = /^Bearer ([\w-]+)$/.exec(req.headers.authorization ?? '')?.[1];
-    const session = bearer && sessions.get(key(bearer));
+    const sessionKey = bearer && key(bearer);
+    const session = sessionKey && sessions.get(sessionKey);
     if (!session) return reply(401, { error: 'UNAUTHORIZED' });
     const { owner, sessionId } = session;
     if (req.method === 'GET' && req.url === '/v1/services') return reply(200, await gateway.listServices(owner));
     if (req.method === 'GET' && req.url === '/v1/schema') return reply(200, gatewaySchema());
     if (req.method === 'GET' && req.url === '/v1/receipts') {
       const items = proposalControl?.list ? await proposalControl.list(owner, sessionId) : [];
-      if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
+      if (sessions.get(sessionKey) !== session) return reply(401, { error: 'UNAUTHORIZED' });
       return reply(200, items);
     }
     if (req.method === 'GET' && req.url === '/v1/read-mark') {
@@ -65,7 +66,7 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
       const input = dispatchBody.safeParse(await jsonBody(req, changeLimit));
       if (!input.success) return reply(400, { error: 'INVALID_REQUEST', issues: gatewayIssues(input.error) });
       const { request, meta } = input.data;
-      if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
+      if (sessions.get(sessionKey) !== session) return reply(401, { error: 'UNAUTHORIZED' });
       const result = await gateway.dispatch(owner, sessionId, request, meta);
       return reply(200, result);
     }
@@ -85,12 +86,12 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
     if (cancel && proposalControl) {
       if (receipt || await gateway.bound(id) || await gateway.voted(id) || (await gateway.votes(id)).length)
         return reply(409, { error: 'ALREADY_BOUND_OR_SETTLED' });
-      if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
+      if (sessions.get(sessionKey) !== session) return reply(401, { error: 'UNAUTHORIZED' });
       const result = await proposalControl.cancel(owner, sessionId, id);
       if (!result.ok) return reply(409, { error: result.reason });
       return reply(200, { proposalId: id, status: 'canceled', canceled: true });
     }
-    if (sessions.get(key(bearer)) !== session) return reply(401, { error: 'UNAUTHORIZED' });
+    if (sessions.get(sessionKey) !== session) return reply(401, { error: 'UNAUTHORIZED' });
     return reply(200, receipt ?? {
       proposalId: id, status: proposalControl?.isCanceled?.(id) ? 'canceled' : 'waiting',
       project: proposal.project, ...(proposal.environment && { environment: proposal.environment }),
@@ -118,7 +119,7 @@ export async function startGatewaySocketServer({ socketPath, gateway, signingKey
 }) {
   if (!isAbsolute(socketPath) || socketPath.includes('\0') || Buffer.byteLength(socketPath) > (process.platform === 'darwin' ? 103 : 107))
     throw Error('INVALID_SOCKET_PATH');
-  const handler = createGatewaySocketHandler(gateway, signingKey, undefined, proposalControl, sharedThread);
+  const handler = createGatewaySocketHandler(gateway, signingKey, proposalControl, sharedThread);
   const server = createServer({ requestTimeout: 30000, headersTimeout: 10000 }, (req, res) => {
     handler.handle(req, res).catch(() => {
       if (res.headersSent) res.destroy();

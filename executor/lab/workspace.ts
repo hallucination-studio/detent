@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
 import { createConnection } from 'node:net';
 import { basename, dirname, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,12 +17,11 @@ import {
 import { EMPTY_REPO_REVISION, maxClassification, visible, type Classification, type HubGovernance,
   type HubSnapshot, type ServiceSummary } from '../contracts.ts';
 import { materializeReadOnlySnapshotAsync, syncRepoMirrorAsync } from '../connectors/git.ts';
-import { discoverHubSkills, loadHubSnapshotAsync, materializeHubSnapshotAsync } from '../hub/index.ts';
+import { loadHubSnapshotAsync, materializeHubSnapshotAsync } from '../hub/index.ts';
 import { isPermittedServiceOrigin, redactOutbound } from '../connectors/types.ts';
 import { createModelProxy } from './model-proxy.ts';
 import { digest } from '../seal.ts';
 import { copyThreadSessions, memoryPartition, threadHistoryPartition, type Principal } from './memory.ts';
-import { stageHubSkills, stageSkills } from './skills.ts';
 
 function limit(value: number | undefined, name: string, fallback: number, max: number, code = name) {
   const raw = value ?? process.env['DETENT_' + name];
@@ -458,8 +457,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
     chmodSync(detentCliPath, 0o555);
 
     const roomSkills = join(roRoot, 'skills');
-    stageSkills(roomSkills, memory?.catalog);
-    stageHubSkills(roomSkills, discoverHubSkills(hubDir));
+    cpSync(new URL('../../colleague/skills/', import.meta.url), roomSkills, { recursive: true });
     const { projects } = hub.governance;
     const caller = String(partitionKey.projectId);
     const visibleProjects = Object.entries(projects).filter(([, p]) => visible(p.audience, identity.audience));
@@ -529,7 +527,7 @@ export async function openLab(config: LabConfig, identity: LabIdentity,
       LANG: 'en_US.UTF-8', HOME: sessionHome, TMPDIR: tmpDir,
       DSH_TELEMETRY_DISABLED: '1', DETENT_CONTEXT_FILE: context, DETENT_SKILLS_DIR: config.skillsDir,
       DETENT_HISTORY_DIR: history,
-      DETENT_ROOM_SKILLS: roomSkills,
+      DETENT_ROOM_SKILLS: roomSkills, DETENT_HUB_SKILLS: join(hubDir, 'skills'),
       DETENT_ROOM_STORAGE: history && join(history, 'rooms', digest([identity.topic, identity.threadScope])),
       DETENT_MODEL_PROXY_URL: proxy.url, DETENT_MODEL_SESSION_TOKEN: inference.token,
       DETENT_MODEL_PROVIDER: provider, DETENT_MODEL_NAME: model,

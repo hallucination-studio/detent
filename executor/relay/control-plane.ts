@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { decodeUtf8 as text, encodeUtf8, fromMysqlUtcDatetime as iso, isDuplicateKey, safeNumber,
   toMysqlUtcDatetime as dbTime, type MysqlClient, type MysqlExecutor as Tx } from '../../storage/src/index.ts';
-import { canonical, changeLimit, REPLACEABLE_SEAL_ID_PATTERN, RETIRE_ID_PATTERN, SEAL_ID_PATTERN,
+import { canonical, changeLimit, REPLACEABLE_SEAL_ID_PATTERN, SEAL_ID_PATTERN,
   type SealBackend, type SealLockLease } from '../seal.ts';
 
 type Row = Record<string, unknown>;
@@ -109,15 +109,6 @@ export class MysqlSealStore implements SealBackend {
   }
   async has(id: string) {
     return !!(await this.client.query('SELECT 1 AS found FROM control_seals WHERE seal_id=?', [sealKey(id)]))[0];
-  }
-  async retire(id: string) {
-    await this.client.execute('DELETE FROM control_seals WHERE seal_id=?', [sealKey(id, RETIRE_ID_PATTERN)]);
-  }
-  async list(prefix = '') {
-    if (prefix.startsWith('lock:')) return [];
-    const rows = await this.client.query(`SELECT seal_id FROM control_seals WHERE ${prefix ? 'seal_id LIKE ? AND ' : ''}
-      seal_id NOT LIKE 'lock:%' ORDER BY seal_id`, prefix ? [key(prefix.replace(/[%_\\]/g, '\\$&') + '%', 129)] : []);
-    return rows.map(row => text(row.seal_id));
   }
   putFence(scope: string, epoch: number, body: string, mac: string) {
     const id = sealKey(scope + '.fence');

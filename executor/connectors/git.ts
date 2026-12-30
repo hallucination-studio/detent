@@ -1,10 +1,9 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, realpathSync, readdirSync } from 'node:fs';
 import { mkdir, readdir, realpath } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { pathToFileURL } from 'node:url';
-import { isPermittedServiceOrigin, bounded, observation, type Limits } from './types.ts';
+import { isPermittedServiceOrigin } from './types.ts';
 import { z } from 'zod';
 import { EMPTY_REPO_REVISION } from '../contracts.ts';
 
@@ -34,12 +33,6 @@ export async function gitAsync(cwd: string, args: string[], timeout?: number, ma
   return stdout;
 }
 
-export function resolveRepoRevision(repo: string, ref = 'HEAD', timeout?: number) {
-  const sha = resolveRef(repo, ref, timeout);
-  if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(sha)) throw Error('INVALID_REVISION');
-  return sha;
-}
-
 type MirrorOptions = { remoteUrl?: string; readToken?: string; authHeader?: string; timeoutMs?: number };
 
 function mirrorUrl(remoteUrl: string, readToken?: string, authHeader?: string) {
@@ -54,29 +47,6 @@ const mirrorConfig = ['-c', 'http.followRedirects=false', '-c', 'credential.help
 
 const fetchRefs = (url: URL) => ['fetch', '-q', '--prune', '--no-tags', '--no-write-fetch-head',
   '--no-recurse-submodules', '--', url.href, '+refs/heads/*:refs/remotes/origin/*', '+refs/tags/*:refs/tags/*'];
-
-function mirrorCommands(repo: string, url: URL, { readToken, authHeader, timeoutMs }: MirrorOptions) {
-  mkdirSync(repo, { recursive: true, mode: 0o700 });
-  const run = (args: string[]) => git(repo, [...mirrorConfig, ...args], timeoutMs, 16 << 20,
-    url.protocol.slice(0, -1), url.protocol === 'file:' ? undefined : readToken, authHeader);
-  if (!readdirSync(repo).length) {
-    // A fresh mirror must use the remote's object format. Defer init until the first advertised ref.
-    const advertised = run(['ls-remote', '--', url.href, 'HEAD']).trim() || run(['ls-remote', '--', url.href]).trim();
-    if (!advertised) return;
-    const format = /^[a-f0-9]{64}\t/.test(advertised) ? 'sha256' : 'sha1';
-    git(repo, ['init', '-q', '--bare', '--template=', '--object-format=' + format], timeoutMs);
-  }
-  return run;
-}
-
-export function syncRepoRefs(repo: string, options: MirrorOptions = {}): void {
-  const { remoteUrl, readToken, authHeader } = options;
-  if (!remoteUrl) return;
-  const url = mirrorUrl(remoteUrl, readToken, authHeader);
-  try {
-    mirrorCommands(repo, url, options)?.(fetchRefs(url));
-  } catch { throw Error('MIRROR_SYNC_FAILED'); }
-}
 
 type RevisionOptions = MirrorOptions & { ref?: string; includeRefs?: boolean; allowEmpty?: boolean };
 
@@ -190,12 +160,6 @@ export async function syncRepoMirrorAsync(repo: string, options: RevisionOptions
   } catch { throw Error('MIRROR_SYNC_FAILED'); }
 }
 
-function resolveRef(repo: string, ref: string, timeout?: number) {
-  const sha = git(repo, ['rev-parse', '--verify', '--end-of-options', ref + '^{commit}'], timeout).trim();
-  if (!/^[a-f0-9]{40,64}$/.test(sha)) throw Error('INVALID_REF');
-  return sha;
-}
-
 const listSnapshotRefs = ['for-each-ref', '--format=%(refname)', 'refs/remotes/origin', 'refs/heads', 'refs/tags'];
 
 function snapshotRefspecs(refs: string) {
@@ -212,31 +176,6 @@ function snapshotRefspecs(refs: string) {
     byDestination.set(dest, ref);
   }
   return Array.from(byDestination, ([dest, ref]) => ref + ':' + dest);
-}
-
-export function materializeReadOnlySnapshot(sourceRepo: string, targetWorkspace: string, ref = 'HEAD',
-  options?: { includeRefs?: boolean }) {
-  const source = realpathSync(sourceRepo);
-  const target = realpathSync(targetWorkspace);
-  if (target.startsWith(source + '/') || target === source || readdirSync(target).length) throw Error('INVALID_WORKSPACE');
-  const sha = resolveRef(source, ref);
-  git(target, ['init', '-q', '--template=', ...(sha.length === 64 ? ['--object-format=sha256'] : [])]);
-  const url = pathToFileURL(source).href;
-  const fetch = ['fetch', '-q', '--no-tags', '--no-write-fetch-head'];
-  if (options?.includeRefs) {
-    try { git(target, [...fetch, '--depth=50', url, sha]); }
-    catch { git(target, [...fetch, '--depth=1', url, sha]); }
-    try {
-      const refspecs = snapshotRefspecs(git(source, listSnapshotRefs));
-      if (refspecs.length) git(target, [...fetch, '--depth=50', url, ...refspecs]);
-    } catch { console.warn('SNAPSHOT_REFS_FETCH_FAILED'); }
-  } else {
-    git(target, [...fetch, '--depth=1', url, sha]);
-  }
-  git(target, ['checkout', '-q', '--detach', sha]);
-  git(target, ['remote', 'add', 'origin', 'DISABLED']);
-  git(target, ['remote', 'set-url', '--push', 'origin', 'DISABLED']);
-  return sha;
 }
 
 export async function materializeReadOnlySnapshotAsync(sourceRepo: string, targetWorkspace: string, ref = 'HEAD',
@@ -264,22 +203,6 @@ export async function materializeReadOnlySnapshotAsync(sourceRepo: string, targe
   return sha;
 }
 
-function inspectGit(repo: string, op: 'status' | 'tree' | 'file' | 'log' | 'diff', path: string, limits: Limits, ref = 'HEAD') {
-  try {
-    const sha = resolveRef(repo, ref, limits.timeoutMs);
-    if (op === 'file' && (!path || path.startsWith('/') || path.split('/').includes('..'))) throw Error('INVALID_PATH');
-    const args = {
-      status: ['show', '-s', '--format=%H %cI %s', sha],
-      tree: ['ls-tree', '-r', '--name-only', sha],
-      file: ['cat-file', 'blob', sha + ':' + path],
-      log: ['log', '--format=%h %cI %s', '-n', String(limits.maxRows), sha],
-      diff: ['show', '--format=', '--no-ext-diff', '--no-textconv', sha, '--'],
-    }[op];
-    const raw = git(repo, args, limits.timeoutMs, limits.maxBytes * 4);
-    return observation('git', sha.slice(0, 12), 'ok', op, bounded(raw, limits));
-  } catch { return observation('git', op, 'unavailable', '无法在限额内取得版本或内容'); }
-}
-
 const commit = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/);
 export function isValidRepoPath(path: string): boolean {
   return !!path && path.isWellFormed() && !/[\\\u0000-\u001f\u007f]/.test(path) &&
@@ -288,12 +211,6 @@ export function isValidRepoPath(path: string): boolean {
 const refName = z.string().regex(/^[a-zA-Z0-9._/-]{1,120}$/).refine(value =>
   value !== 'HEAD' && !value.startsWith('-') && !value.includes('..') && !value.endsWith('.') &&
   value.split('/').every(part => !!part && !part.startsWith('.') && !part.endsWith('.lock')));
-const branch = z.strictObject({
-  base: refName,
-  paths: z.array(z.union([z.enum(['*', '**']), z.string().regex(/^[\w.-]+(?:\/[\w.-]+)*(?:\/|\/\*\*)?$/)
-    .refine(rule => isValidRepoPath(rule.replace(/\/(?:\*\*)?$/, '')))])).nonempty(),
-  allowedBranchPrefixes: z.array(z.string().regex(/^[a-zA-Z0-9._/-]{1,40}$/)).optional(),
-});
 export function allowsPath(rules: string[], path: string) {
   if (!isValidRepoPath(path)) return false;
   if (rules.includes('*') || rules.includes('**')) return true;

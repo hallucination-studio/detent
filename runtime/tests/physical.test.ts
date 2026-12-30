@@ -9,7 +9,6 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { parse } from 'yaml';
 import { scrubLabProcessEnv, selectIsolationDriver } from '../src/index.ts';
 import type { IsolationSpec } from '../src/isolation/types.ts';
-import { memoryPartition, sessionPlanActive } from '../../executor/lab/memory.ts';
 import { openLab } from '../../executor/lab/workspace.ts';
 import * as serverApi from '../../executor/server.ts';
 
@@ -261,7 +260,16 @@ it('recovers the read-only restriction from a closed native DSH session', async 
     expect((await lab.run('/plan')).finishReason).toBe('completed');
     expect(lab.usage().requests).toBe(0);
   } finally { await lab.close(); }
-  const { history } = memoryPartition(memoryDir, owner);
-  expect(await sessionPlanActive(history, lab.sessionId)).toBe(true);
-  expect(await sessionPlanActive(history, 'another-session')).toBe(false);
+  const resumed = await openLab({ apiKey: 'unused', runtimeMode: 'inproc', memoryDir,
+    sessionId: lab.sessionId }, owner, async () => true);
+  try {
+    expect((await resumed.run('/plan off')).finishReason).toBe('completed');
+    expect(resumed.usage().requests).toBe(0);
+  } finally { await resumed.close(); }
+  // DSH only appends a mode event when the projected state changes.
+  const modes = readdirSync(memoryDir, { recursive: true, encoding: 'utf8' })
+    .filter(file => file.endsWith('.jsonl')).flatMap(file =>
+      readFileSync(join(memoryDir, file), 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)))
+    .filter(event => event.type === 'plan/mode');
+  expect(modes.map(event => event.data.active)).toEqual([true, false]);
 });

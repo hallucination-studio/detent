@@ -34,15 +34,6 @@ export interface ClassificationResult {
   autoApproveRuleId?: string;
 }
 
-export function isRead(request: GatewayActionRequest): boolean {
-  if (request.carrier === 'plan') return false;
-  if (request.carrier === 'http') return request.method === 'GET' || request.method === 'HEAD';
-  if (request.carrier === 'git') return request.action === 'api_get';
-  if (request.carrier === 'sql') return true;
-  return request.readOnly !== false && request.stdin === undefined &&
-    (request.carrier !== 'cli' || !Object.keys(request.env ?? {}).length);
-}
-
 export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, repoAliases, meta = {} }: {
   service: ResolvedService; request: GatewayActionRequest; owner: Partition; hub?: HubSnapshot;
   hubRepoIds?: HubRepoIds; repoAliases?: RepoAliases; meta?: GatewayCallMeta;
@@ -65,15 +56,17 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, r
 
   if (!visible(service.level, owner.audience)) return deny('AUDIENCE_DENIED');
   if (service.id !== r.serviceId || service.kind !== r.carrier) return deny('WRONG_SERVICE');
+  if (serviceEnv && meta.environment && serviceEnv !== meta.environment) return deny('ENVIRONMENT_MISMATCH');
   if (r.carrier === 'plan' && service.kind === 'plan') return gated();
 
   const rules = hub?.governance.autoApprove ?? [];
   try {
     if (r.carrier === 'http' && service.kind === 'http') {
       const path = validateHttpRequest(service, r);
-      if (isRead(r)) return auto();
-      const rule = rules.find(a => a.kind === 'http_rule' && a.serviceId === service.id && a.project === project &&
-        a.method === r.method && path.startsWith(a.pathPrefix) &&
+      if (r.method === 'GET' || r.method === 'HEAD') return auto();
+      const rule = rules.find(a => a.kind === 'http_rule' && a.serviceId === service.id && a.project === matched?.[0] &&
+        a.method === r.method && (path === a.pathPrefix || path.startsWith(a.pathPrefix.replace(/\/$/, '') + '/')) &&
+        !/%(?:2f|5c|25|2e)|[?#]/i.test(path) &&
         (!a.requirePrecheck || meta.precheck?.serviceId === service.id && meta.precheck.carrier === 'http'));
       return gated(rule?.id);
     }
@@ -91,7 +84,6 @@ export function classifyRequest({ service, request: r, owner, hub, hubRepoIds, r
     }
     if (r.carrier === 'git' && service.kind === 'git') {
       if (r.action === 'api_get') { checkedPath(r.path); return auto(); }
-      if (r.action === 'open_mr' || r.action === 'update_mr') return result('AUTO', 'MR_EDIT');
       if (r.action === 'merge_mr') {
         if (isHubRepo(hubRepoIds, r.repo, repoAliases)) return gated();
         const rule = rules.find(a => a.kind === 'gitlab_mr_merge' && a.project === project &&

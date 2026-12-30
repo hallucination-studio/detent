@@ -15,7 +15,7 @@ const envelope = z.object({
 
 export async function createModelProxy(options: {
   apiKey: string; baseUrl?: string; provider?: 'deepseek-official' | 'anthropic' | 'openai-compatible';
-  allowedPlaintextOrigin?: string; upstreamTimeoutMs?: number;
+  upstreamTimeoutMs?: number;
   eligible?: () => Promise<boolean>; secrets?: readonly string[];
 }) {
   if (!options.apiKey?.trim()) throw Error('MISSING_MODEL_KEY');

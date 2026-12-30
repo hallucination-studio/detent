@@ -109,17 +109,16 @@ it('filters the live request schema by carrier and Git action without changing t
 
 it('dispatches all five carriers with strict gateway fields and file input', () => {
   const check = { carrier: 'http', serviceId: 'api', path: '/check' };
-  const reconcile = { ...check, successValues: [true] };
   writeFileSync(join(root, 'check.json'), JSON.stringify(check));
   writeFileSync(join(root, 'input'), 'hello');
   const cases: [string[], object, object?][] = [
     [['http', 'api', 'post', '/sample', '--query', 'key=x=y', 'b=2', '--header', 'X-Test: abc:def',
       '--data', '@check.json', '--content-type', 'application/json', '--response-mode', 'tail', '--read-only',
       '--summary', 'inspect', '--project', 'app', '--env', 'staging', '--precheck', '@check.json',
-      '--reconcile', JSON.stringify(reconcile), '--rollback', 'restore version', '--target-scope', 'app:test'],
+      '--rollback', 'restore version', '--target-scope', 'app:test'],
     { carrier: 'http', serviceId: 'api', method: 'POST', path: '/sample', query: { key: 'x=y', b: '2' },
       headers: { 'X-Test': 'abc:def' }, body: check, contentType: 'application/json', responseMode: 'tail', readOnly: true },
-    { summary: 'inspect', project: 'app', environment: 'staging', precheck: check, reconcile,
+    { summary: 'inspect', project: 'app', environment: 'staging', precheck: check,
       rollbackHint: 'restore version', targetScope: 'app:test' }],
     [['git', 'svc', 'api_get', '--json', '{"path":"projects/42/hooks"}'],
     { carrier: 'git', serviceId: 'svc', action: 'api_get', path: '/projects/42/hooks' }],
@@ -267,8 +266,7 @@ it('prepares an empty hub, an executable detent and only visible services before
 it('shows visible project scopes and service boundaries in the Lab and prompt without identities', async () => {
   vi.spyOn(server, 'listen').mockResolvedValue({ port: 1234, url: 'http://127.0.0.1:1234', close: vi.fn() });
   const service = { id: 'tools', kind: 'cli', level: 'internal', canWrite: true, environment: 'prod',
-    access: 'read', globalBooleanFlags: ['--verbose'],
-    globalValueFlags: ['--config'] } as const;
+    access: 'read' } as const;
   const git = { id: 'source', kind: 'git', level: 'internal', canWrite: false,
     provider: 'gitlab', apiPathPrefix: '/api/v4' } as const;
   const rawService = { ...service, envSecrets: { KEY: 'private-value' } };
@@ -376,7 +374,7 @@ it('prints self-describing CLI help without gateway env vars', () => {
   const bare = spawnSync(process.execPath, [resolve('executor/lab/detent-cli.mjs')], { encoding: 'utf8', env: {} });
   expect(bare.status).toBe(0);
   expect(bare.stdout).toBe(result.stdout);
-  for (const needle of ['detent schema', '--project NAME', 'awaitingTurnExit: true', 'Never sleep', '--query k=v', '--precheck', '--reconcile', 'merge_mr', 'outcome":"gated"',
+  for (const needle of ['detent schema', '--project NAME', 'awaitingTurnExit: true', 'Never sleep', '--query k=v', '--precheck', 'merge_mr', 'outcome":"gated"',
     'provider and apiPathPrefix', 'path is relative to service apiPathPrefix; omit /api/v4']) {
     expect(result.stdout).toContain(needle);
   }

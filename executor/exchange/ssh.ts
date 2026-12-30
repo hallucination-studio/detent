@@ -87,8 +87,8 @@ const execSsh: SshRunner = async args => {
 type SshRequest = Extract<GatewayActionRequest, { carrier: 'ssh' }>;
 
 export function validateSshRequest(s: Service<'ssh'>, req: SshRequest) {
-  const host = s.auth.kind === 'http-minted-ephemeral' ? s.host : (req.targetHost ?? s.host);
-  if (!validHost(host)) throw Error('HOST_DENIED');
+  const host = s.host;
+  if (!validHost(host) || req.targetHost !== undefined && req.targetHost !== host) throw Error('HOST_DENIED');
   if (s.requireHostKey && !s.hostKey || /[\r\n\0]/.test(s.hostKey ?? '')) throw Error('HOST_KEY_REQUIRED');
   if (!req.command.trim() || req.command.includes('\0')) throw Error('INVALID_COMMAND');
   return host;

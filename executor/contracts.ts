@@ -1,8 +1,6 @@
 import { z } from 'zod';
-import { canonical } from './canonical.ts';
 
 export const EMPTY_REPO_REVISION = '0'.repeat(40);
-const MAX_SELF_REPAIR_ATTEMPTS = 3;
 // Leave room for the longest seal suffix in VARBINARY(128). IDs are case-sensitive path segments.
 export const PROPOSAL_ID_RE = /^[\w:-][\w.:-]{0,118}$/;
 export const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
@@ -72,7 +70,7 @@ const branchPattern = z.string().regex(/^[a-zA-Z0-9._/*-]{1,200}$/).refine(value
 'Invalid branch pattern; omit branch or use exact name / * wildcard (e.g. detent/* or *).',
 );
 const ownerId = z.string().trim().min(1).max(256);
-const FORBIDDEN_REQUEST_HEADERS = new Set([
+export const FORBIDDEN_REQUEST_HEADERS = new Set([
   'authorization', 'proxy-authorization', 'cookie', 'host',
   'content-length', 'transfer-encoding', 'connection', 'te', 'trailer', 'upgrade',
   'x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto',
@@ -201,7 +199,6 @@ export const keyringConfigSchema = z.strictObject({
 export interface ServiceSummary {
   readonly id: string; readonly kind: ServiceSpec['kind']; readonly level: Classification;
   readonly description?: string; readonly canWrite: boolean; readonly access?: 'read' | 'write';
-  readonly globalBooleanFlags?: readonly string[]; readonly globalValueFlags?: readonly string[];
   readonly origin?: string; readonly host?: string; readonly database?: string; readonly dialect?: string;
   readonly environment?: string; readonly provider?: 'gitlab' | 'github' | 'generic';
   readonly apiPathPrefix?: string;
@@ -219,26 +216,6 @@ const precheckSpecSchema = z.strictObject({
   expectedEtag: identifier.optional(),
 });
 type PrecheckSpec = z.infer<typeof precheckSpecSchema>;
-
-const reconcileSpecSchema = z.strictObject({
-  ...readbackFields, matchPointer: readbackPointer.optional(), matchValue: z.unknown().optional(),
-  successValues: z.array(z.unknown()).nonempty().optional(),
-  failureValues: z.array(z.unknown()).nonempty().optional(), statusPointer: readbackPointer.optional(),
-}).superRefine((spec, ctx) => {
-  if (spec.successValues && spec.failureValues) {
-    const success = new Set(spec.successValues.map(canonical));
-    if (spec.failureValues.some(value => success.has(canonical(value))))
-      ctx.addIssue({ code: 'custom', path: ['failureValues'], message: 'successValues and failureValues must be disjoint' });
-  }
-  if (spec.matchPointer && spec.matchValue === undefined)
-    ctx.addIssue({ code: 'custom', path: ['matchValue'], message: 'matchPointer requires matchValue' });
-  if (!spec.matchPointer && spec.matchValue !== undefined)
-    ctx.addIssue({ code: 'custom', path: ['matchPointer'], message: 'matchValue requires matchPointer' });
-  if (!spec.successValues && !spec.failureValues && (spec.statusPointer || !spec.matchPointer && spec.matchValue === undefined))
-    ctx.addIssue({ code: 'custom', path: [spec.statusPointer ? 'statusPointer' : 'successValues'],
-      message: 'Provide successValues or failureValues, or use a match pair alone' });
-});
-export type ReconcileSpec = z.infer<typeof reconcileSpecSchema>;
 
 const gatewayHttpRequestSchema = z.strictObject({
   carrier: z.literal('http'), serviceId: idString,
@@ -313,7 +290,7 @@ const gatewayPlanRequestSchema = z.strictObject({
     .refine(v => Buffer.byteLength(v, 'utf8') <= 65536, 'Plan exceeds 65536 UTF-8 bytes.'),
 });
 
-export const gatewayActionRequestSchema = z.union([
+export const gatewayActionRequestSchema = z.discriminatedUnion('carrier', [
   gatewayPlanRequestSchema, gatewayHttpRequestSchema, gatewayGitRequestSchema, gatewaySshRequestSchema,
   gatewaySqlRequestSchema, gatewayCliRequestSchema,
 ]);
@@ -321,7 +298,7 @@ export type GatewayActionRequest = z.infer<typeof gatewayActionRequestSchema>;
 
 export const gatewayCallMetaSchema = z.strictObject({
   summary: text512.optional(), precheck: precheckSpecSchema.optional(),
-  reconcile: reconcileSpecSchema.optional(), rollbackHint: z.string().max(512).optional(),
+  rollbackHint: z.string().max(512).optional(),
   project: label.optional(), environment: label.optional(), targetScope: identifier.optional(),
   idempotencyKey: label.optional(),
 });
@@ -333,7 +310,7 @@ export interface ActionProposal {
   readonly requestDigest: string; readonly policyDigest: string; readonly protectionEpoch: number;
   readonly carrier: GatewayCarrier; readonly serviceId: string; readonly summary: string;
   readonly frozenRequest: GatewayActionRequest; readonly precheck?: PrecheckSpec;
-  readonly reconcile?: ReconcileSpec; readonly baselineVersion?: string; readonly baselineDigest?: string;
+  readonly baselineDigest?: string;
   readonly rollbackHint?: string; readonly unknowns: string; readonly minApprovers: number;
   readonly eligibleApprovers: readonly string[]; readonly autoApproveEligible: boolean;
   readonly autoApproveRuleId?: string; readonly level: Classification; readonly expiresAt: string;
@@ -356,34 +333,13 @@ export interface GatewayIssue {
   readonly status?: number;
 }
 
-function flattenUnionIssues(issues: readonly z.core.$ZodIssue[], prefix: readonly PropertyKey[] = []): {
-  path: readonly PropertyKey[]; code: string; message: string;
-}[] {
-  const isDiscMismatch = (sub: z.core.$ZodIssue) => sub.path.length === 1 && sub.path[0] === 'carrier' &&
-    (sub.code === 'invalid_value' || sub.code === 'invalid_type');
-  const isMissingAction = (branch: readonly z.core.$ZodIssue[]) => branch.some(sub =>
-    sub.code === 'invalid_union' && 'note' in sub && sub.path.length === 1 && sub.path[0] === 'action');
-  const out: { path: readonly PropertyKey[]; code: string; message: string }[] = [];
-  for (const issue of issues) {
-    const path = [...prefix, ...issue.path];
-    if (issue.code === 'invalid_union' && Array.isArray(issue.errors)) {
-      const matching = issue.errors.filter(branch => branch.length && !branch.some(isDiscMismatch) && !isMissingAction(branch));
-      if (matching.length === 1) {
-        out.push(...flattenUnionIssues(matching[0], path));
-        continue;
-      }
-    }
-    out.push({ path, code: issue.code,
-      message: issue.code === 'unrecognized_keys' ? 'Unexpected field' : issue.message });
-  }
-  return out;
-}
-
 // Stop before arbitrary map keys. Zod's default messages can include caller-supplied keys.
 export function gatewayIssues(error: z.ZodError, root?: 'request' | 'meta'): GatewayIssue[] {
-  return flattenUnionIssues(error.issues, root ? [root] : []).slice(0, 8).map(issue => {
-    const depth = issue.path[0] === 'meta' && (issue.path[1] === 'precheck' || issue.path[1] === 'reconcile') ? 3 : 2;
-    return { path: issue.path.slice(0, depth).join('.'), code: issue.code, message: issue.message };
+  return error.issues.slice(0, 8).map(issue => {
+    const path = root ? [root, ...issue.path] : issue.path;
+    const depth = path[0] === 'meta' && path[1] === 'precheck' ? 3 : 2;
+    return { path: path.slice(0, depth).join('.'), code: issue.code,
+      message: issue.code === 'unrecognized_keys' ? 'Unexpected field' : issue.message };
   });
 }
 

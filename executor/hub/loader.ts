@@ -1,11 +1,9 @@
-import { lstatSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
-import { basename, join } from 'node:path';
+import { lstatSync, mkdirSync, readdirSync } from 'node:fs';
+import { basename } from 'node:path';
 import { parseDocument } from 'yaml';
 import { COMMIT_SHA_RE, EMPTY_REPO_REVISION, hubGovernanceSchema, type HubSnapshot } from '../contracts.ts';
-import { git, gitAsync, isValidRepoPath, materializeReadOnlySnapshot, materializeReadOnlySnapshotAsync,
-  resolveRepoRevision, resolveRepoRevisionAsync } from '../connectors/git.ts';
-import { isSafeSkillRelPath, validateApprovedHubSkill, type ApprovedHubSkill } from '../lab/skills.ts';
-
+import { gitAsync, isValidRepoPath, materializeReadOnlySnapshotAsync,
+  resolveRepoRevisionAsync } from '../connectors/git.ts';
 const governanceNames = new Set(['governance.yaml', 'governance.yml', 'governance.json']);
 const maxGovernanceBytes = 256 * 1024;
 const maxBlobBytes = 10 * 1024 * 1024;
@@ -40,10 +38,6 @@ function parseGovernance(raw: string, json: boolean, secrets: readonly string[])
   }
 }
 
-function checkRevision(repo: string, sha: string) {
-  if (!COMMIT_SHA_RE.test(sha) || resolveRepoRevision(repo, sha) !== sha) throw Error('INVALID_HUB_REVISION');
-}
-
 async function checkRevisionAsync(repo: string, sha: string) {
   if (!COMMIT_SHA_RE.test(sha) || await resolveRepoRevisionAsync(repo, sha) !== sha) throw Error('INVALID_HUB_REVISION');
 }
@@ -69,23 +63,6 @@ function hubSnapshot(repoPath: string, revision: string, bootstrapOwners: readon
     governance: governance ?? hubGovernanceSchema.parse({}), repoPath, fileCount };
 }
 
-export function loadHubSnapshot(repoPath: string, sha: string, bootstrapOwners: readonly string[],
-  extraSecrets: readonly string[] = []): HubSnapshot {
-  if (sha === EMPTY_REPO_REVISION) return hubSnapshot(repoPath, sha, bootstrapOwners, 0);
-  checkRevision(repoPath, sha);
-  const tree = git(repoPath, ['ls-tree', '-r', '-l', '-z', sha], 60_000, 128 << 20);
-  let governance: HubSnapshot['governance'] | undefined;
-  let fileCount = 0;
-  for (const { oid, large, config, path } of hubEntries(tree)) {
-    fileCount++;
-    if (large) continue;
-    const raw = git(repoPath, ['cat-file', 'blob', oid], 15_000, maxBlobBytes);
-    checkContent(raw, extraSecrets);
-    if (config) governance = parseGovernance(raw, path.endsWith('.json'), extraSecrets);
-  }
-  return hubSnapshot(repoPath, sha, bootstrapOwners, fileCount, governance);
-}
-
 export async function loadHubSnapshotAsync(repoPath: string, sha: string, bootstrapOwners: readonly string[],
   extraSecrets: readonly string[] = []): Promise<HubSnapshot> {
   if (sha === EMPTY_REPO_REVISION) return hubSnapshot(repoPath, sha, bootstrapOwners, 0);
@@ -108,47 +85,9 @@ function prepareHubDirectory(targetDir: string) {
   if (!lstatSync(targetDir).isDirectory() || readdirSync(targetDir).length) throw Error('INVALID_WORKSPACE');
 }
 
-export function materializeHubSnapshot(repoPath: string, sha: string, targetDir: string) {
-  prepareHubDirectory(targetDir);
-  if (sha === EMPTY_REPO_REVISION) return;
-  checkRevision(repoPath, sha);
-  materializeReadOnlySnapshot(repoPath, targetDir, sha);
-}
-
 export async function materializeHubSnapshotAsync(repoPath: string, sha: string, targetDir: string) {
   prepareHubDirectory(targetDir);
   if (sha === EMPTY_REPO_REVISION) return;
   await checkRevisionAsync(repoPath, sha);
   await materializeReadOnlySnapshotAsync(repoPath, targetDir, sha);
-}
-
-// Only inspect an immutable materialized tree. Never follow links into the host filesystem.
-export function discoverHubSkills(hubDir: string): ApprovedHubSkill[] {
-  const root = join(hubDir, 'skills');
-  if (![hubDir, root].every(path => lstatSync(path, { throwIfNoEntry: false })?.isDirectory())) return [];
-  const skills: ApprovedHubSkill[] = [];
-  for (const entry of readdirSync(root, { withFileTypes: true })) {
-    if (!entry.isDirectory()) continue;
-    const dir = join(root, entry.name);
-    const stat = lstatSync(join(dir, 'SKILL.md'), { throwIfNoEntry: false });
-    if (!stat?.isFile() || stat.size > maxBlobBytes) continue;
-    const skill = { name: entry.name, markdown: readFileSync(join(dir, 'SKILL.md'), 'utf8'), files: Object.create(null) as Record<string, string> };
-    if (!validateApprovedHubSkill(skill)) continue;
-    function collect(folder: string, prefix: string): boolean {
-      for (const item of readdirSync(folder, { withFileTypes: true })) {
-        const path = join(folder, item.name);
-        const rel = prefix + item.name;
-        if (item.isSymbolicLink()) return false;
-        if (!isSafeSkillRelPath(rel)) continue;
-        if (item.isDirectory()) { if (!collect(path, rel + '/')) return false; }
-        else if (item.isFile() && lstatSync(path).size <= maxBlobBytes) {
-          const content = readFileSync(path);
-          if (!content.includes(0)) skill.files[rel] = content.toString('utf8');
-        }
-      }
-      return true;
-    }
-    if (collect(dir, '')) skills.push(skill);
-  }
-  return skills;
 }

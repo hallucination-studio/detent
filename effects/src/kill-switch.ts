@@ -30,10 +30,13 @@ export class ShrinkOnlyKillSwitch {
     if (this.#ownsClient) await this.#client.close();
   }
 
-  async protectionEpoch(resourceScope: string): Promise<number> {
-    const scope = encodeUtf8(resourceScope, MAX_TEXT_ID_BYTES);
+  async protectionEpoch(resourceScope: string | readonly string[]): Promise<number> {
+    const scopes = typeof resourceScope === 'string' ? [resourceScope] : resourceScope;
+    if (!scopes.length) throw Error('MISSING_SCOPE');
+    const values = scopes.map(scope => encodeUtf8(scope, MAX_TEXT_ID_BYTES));
     const [row] = await this.#client.query<{ n: unknown }>(
-      'SELECT COALESCE(MAX(protection_epoch), 0) AS n FROM protections WHERE resource_scope = ?', [scope]);
+      'SELECT COALESCE(MAX(protection_epoch), 0) AS n FROM protections WHERE resource_scope IN (' +
+      values.map(() => '?').join(',') + ')', values);
     return safeNumber(row.n);
   }
 
@@ -79,7 +82,7 @@ export class ShrinkOnlyKillSwitch {
     throw Error('PROTECTION_CONTENTION');
   }
 
-  async assertNotHeld(resourceScope: string, expectedEpoch?: number): Promise<number> {
+  async assertNotHeld(resourceScope: string | readonly string[], expectedEpoch?: number): Promise<number> {
     const epoch = await this.protectionEpoch(resourceScope);
     if (expectedEpoch !== undefined && epoch !== expectedEpoch) throw Error('STALE_PROTECTION_EPOCH');
     if (epoch !== 0) throw Error('PROTECTION_HELD');

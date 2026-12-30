@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { request as httpsRequest } from 'node:https';
 import { Readable } from 'node:stream';
-import type { AuthRecipe, GatewayActionRequest } from '../contracts.ts';
+import { FORBIDDEN_REQUEST_HEADERS, type AuthRecipe, type GatewayActionRequest } from '../contracts.ts';
 import { checkedPath } from '../connectors/http.ts';
 import { queryString, redactSecretsOnly, responseBytes } from '../connectors/types.ts';
 import type { Service } from '../keyring/index.ts';
@@ -102,7 +102,7 @@ export function validateHttpRequest(service: Service<'http'>, req: HttpRequest) 
     const lower = key.toLowerCase();
     if (SKIPPED_HEADERS.has(lower)) continue;
     if (!/^[a-zA-Z][a-zA-Z0-9-]*$/.test(key) || /[\0\r\n]/.test(v) ||
-        PROTECTED_AUTH_HEADERS.test(lower) || authNames.has(lower))
+        FORBIDDEN_REQUEST_HEADERS.has(lower) || PROTECTED_AUTH_HEADERS.test(lower) || authNames.has(lower))
       throw Error('HEADER_DENIED');
   }
   if (req.query) queryString(req.query);
@@ -196,6 +196,7 @@ async function authenticate(s: Service<'http'>, recipe: AuthRecipe, values: Reco
 }
 
 export interface WriteGuards {
+  noRedirects?: boolean;
   effectId?: string;
   fencingEpoch?: number;
   beforeSend?: () => Promise<void>;
@@ -243,7 +244,7 @@ async function exchange(s: Service<'http'>, req: HttpRequest, guards: WriteGuard
     if (read && status >= 300 && status < 400 && status !== 304) {
       await response.body?.cancel();
       const location = response.headers.get('location');
-      if (s.allowRedirects === false || hop >= 3 || ![301, 302, 303, 307, 308].includes(status) ||
+      if (guards.noRedirects || s.allowRedirects === false || hop >= 3 || ![301, 302, 303, 307, 308].includes(status) ||
           !location || /[\\\x00-\x1f\x7f]/.test(location)) throw Error('REDIRECT_DENIED');
       const next = URL.parse(location, url);
       if (!next || !['https:', 'http:'].includes(next.protocol) || next.username || next.password ||

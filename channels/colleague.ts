@@ -47,7 +47,7 @@ async function openRoom(config: LabConfig, owner: Partition, verify: Check, gate
             if (!await eligible()) throw Error('ACCESS_DENIED');
             const result = await gateway.dispatch(owner, sessionId, request, meta);
             if (turn !== active) throw Error('TURN_ENDED');
-            if (result.outcome === 'gated') {
+            if (result.outcome === 'gated' && !result.receipt) {
               if (partition(result.proposal.owner) !== partition(owner)) throw Error('OWNER_CHANGED');
               pending.set(result.proposal.id, result.proposal);
             }

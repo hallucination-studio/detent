@@ -7,12 +7,12 @@ import { expect, it, vi, type TestContext } from 'vitest';
 import { ledgerFixture } from './ledger-fixture.ts';
 import { renderApprovalCard, renderReceiptCard } from '../cards.ts';
 import { gatewayActionRequestSchema, gatewayCallMetaSchema, hubGovernanceSchema, matchesBranchPattern, type ActionProposal, type GatewayActionRequest,
-  type GatewayCallMeta, type ReconcileSpec, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
+  type GatewayCallMeta, type GatewayService, type HubSnapshot, type Partition } from '../contracts.ts';
 import { authorityFromVerifier } from '../gateway/authority.ts';
 import { classifySqlError, resolveSqlSsl } from '../exchange/sql.ts';
 import { scrub } from '../exchange/http.ts';
 import { executeCli, type CliRunner } from '../exchange/cli.ts';
-import { classifyRequest, isRead } from '../gateway/classifier.ts';
+import { classifyRequest } from '../gateway/classifier.ts';
 import { RatchetGateway, type GatewayOptions } from '../gateway/engine.ts';
 import { createGatewaySocketHandler, startGatewaySocketServer } from '../gateway/socket-server.ts';
 import { listServiceSummaries, resolveKeyring } from '../keyring/index.ts';
@@ -359,22 +359,10 @@ it('enforces SSH host pins and CLI env injection without returning host credenti
     .toMatchObject({ tier: 'DENY' });
 });
 
-it('rejects incomplete readback conditions and retains whole-value and match-only comparisons', async ctx => {
+it('rejects caller-defined reconciliation and invalid precheck pointers', async ctx => {
   const { gateway } = setup(ctx);
   const read = { carrier: 'http', serviceId: 'api', path: '/state' } as const;
-  for (const [fields, field] of [
-    [{ matchPointer: '/state', successValues: ['ok'] }, 'matchValue'],
-    [{ matchValue: null }, 'matchPointer'], [{ statusPointer: '/state' }, 'statusPointer'],
-    [{}, 'successValues'], [{ statusPointer: '/bad~2', failureValues: [false] }, 'statusPointer'],
-    [{ successValues: [{ a: 1, b: 2 }], failureValues: [{ b: 2, a: 1 }] }, 'failureValues'],
-  ] satisfies [Partial<ReconcileSpec>, string][]) {
-    const result = await gateway.dispatch(owner, 's', merge, { reconcile: { ...read, ...fields } });
-    expect(result).toMatchObject({ reason: 'INVALID_REQUEST',
-      issues: expect.arrayContaining([expect.objectContaining({ path: 'meta.reconcile.' + field })]) });
-  }
-  for (const fields of [{ matchPointer: '/id', matchValue: null }, { successValues: [false] },
-    { statusPointer: '/state', failureValues: ['failed'] }])
-    expect(gatewayCallMetaSchema.safeParse({ reconcile: { ...read, ...fields } }).success).toBe(true);
+  expect(gatewayCallMetaSchema.safeParse({ reconcile: { ...read, successValues: [true] } }).success).toBe(false);
   expect(await gateway.dispatch(owner, 's', merge, { precheck: { ...read, jsonPointer: '/~' } }))
     .toMatchObject({ reason: 'INVALID_REQUEST', issues: [{ path: 'meta.precheck.jsonPointer' }] });
 });
@@ -383,7 +371,7 @@ it('blocks a new ancestor hold between approval and commit', async ctx => {
   const fetch = vi.fn(async () => Response.json({}));
   let held = false;
   const { gateway } = setup(ctx, { fetch, killSwitch: { assertNotHeld(scope) {
-    if (held && scope === 'app') throw Error('PROTECTION_HELD');
+    if (held && scope.includes('app')) throw Error('PROTECTION_HELD');
     return 0;
   } } });
   const p = await propose(gateway);
@@ -400,8 +388,7 @@ it('never repeats an ambiguous send or accepts caller-defined evidence after res
     throw Error('transport ' + env.WRITE_TOKEN);
   });
   const { gateway, options, events } = setup(ctx, { fetch });
-  const p = await propose(gateway, { reconcile: { carrier: 'http', serviceId: 'api', path: '/jobs/17',
-    matchPointer: '/id', matchValue: 17, statusPointer: '/state', successValues: ['ok'], failureValues: ['failed'] } });
+  const p = await propose(gateway);
   const grant = await approve(gateway, p);
   const first = await gateway.commit(p.id, grant);
   expect(first.status).toBe('unknown');
@@ -499,7 +486,7 @@ it('prunes expired proposals while preserving reads and still-valid proposals', 
 it('reports outstanding proposals and confirmed mutations independently of reads through the session socket', async ctx => {
   const { gateway } = setup(ctx);
   const canceled = new Set<string>();
-  const server = createGatewaySocketHandler(gateway, signingKey, undefined, {
+  const server = createGatewaySocketHandler(gateway, signingKey, {
     async cancel(_owner, _sessionId, id) { canceled.add(id); return { ok: true }; },
     isCanceled: id => canceled.has(id),
   });
@@ -531,11 +518,14 @@ it('reports outstanding proposals and confirmed mutations independently of reads
   expect(await mark()).toMatchObject({ readCount: 1, lastConfirmedProposalId: second.id });
   const edit = await gateway.dispatch(owner, 'session', git({ action: 'open_mr', sourceBranch: 'dev',
     targetBranch: 'main', title: 'change' }));
-  if (edit.outcome !== 'executed') throw Error('MISSING_EDIT');
-  const latest = await mark();
-  expect(latest).toMatchObject({ readCount: 1, lastConfirmedMutationAt: edit.observedAt });
-  expect(latest).not.toHaveProperty('lastConfirmedProposalId');
-  expect(latest.pendingProposalIds).toEqual([]);
+  if (edit.outcome !== 'gated') throw Error('MISSING_GATE');
+  expect(await mark()).toMatchObject({ pendingProposalIds: [edit.proposal.id], lastConfirmedProposalId: second.id });
+  const id = edit.proposal.id;
+  const grant = await approve(gateway, edit.proposal, 'one/25');
+  const mrReceipt = await gateway.commit(id, grant);
+  expect(mrReceipt.status).toBe('confirmed');
+  expect(await mark()).toMatchObject({ readCount: 1, lastConfirmedMutationAt: mrReceipt.executedAt,
+    lastConfirmedProposalId: id, pendingProposalIds: [] });
   expect(gateway.sessionReadMark('other')).toBeUndefined();
 });
 
@@ -566,7 +556,7 @@ it('binds Lab routes to an immutable owner and session and isolates receipts aft
     const invalid = await request('dispatch', token, { request: merge, meta: { reconcile: {
       carrier: 'http', serviceId: 'git', path: '/state', matchPointer: '/state', successValues: ['merged'] } } });
     expect(invalid).toMatchObject({ status: 400, data: { error: 'INVALID_REQUEST',
-      issues: [{ path: 'meta.reconcile.matchValue', code: 'custom', message: 'matchPointer requires matchValue' }] } });
+      issues: [{ path: 'meta', code: 'unrecognized_keys', message: 'Unexpected field' }] } });
     expect((await request('dispatch', token, { request: http() })).status).toBe(200);
     expect((await request('read-mark', token)).data).toMatchObject({ sessionId: 'bound', readCount: 1 });
     expect((await request('read-mark', other)).data).toBeNull();
@@ -589,7 +579,7 @@ it('shares receipt reads only inside the same session and thread while keeping c
   const p = await propose(gateway);
   const peer = { ...owner, projectId: String(owner.projectId), speakerId: 'bob' };
   const cancel = vi.fn(), list = vi.fn(async () => [{ proposalId: p.id }]);
-  const shared = createGatewaySocketHandler(gateway, signingKey, undefined, { cancel, list }, true);
+  const shared = createGatewaySocketHandler(gateway, signingKey, { cancel, list }, true);
   const personal = createGatewaySocketHandler(gateway, signingKey);
   const auth = (who: Partition, session = 'session', server = shared) => 'Bearer ' + server.issueSessionToken(who, session);
   const path = '/v1/receipt/' + p.id;
@@ -610,12 +600,12 @@ it('shares receipt reads only inside the same session and thread while keeping c
   for (const channel of ['schedule', 'webhook']) {
     const proposal = { ...p, owner: { ...owner, channel } };
     const isolated = createGatewaySocketHandler({ proposal: () => proposal } as unknown as GatewayService,
-      signingKey, undefined, undefined, true);
+      signingKey, undefined, true);
     expect((await deliver(isolated.handle, path, auth({ ...peer, channel }, 'session', isolated))).status).toBe(404);
   }
   const sessionless = createGatewaySocketHandler({
     proposal: () => ({ ...p, sessionId: undefined }), receipt: () => undefined,
-  } as unknown as GatewayService, signingKey, undefined, undefined, true);
+  } as unknown as GatewayService, signingKey, undefined, true);
   expect((await deliver(sessionless.handle, path, auth(peer, 'session', sessionless))).status).toBe(404);
   expect((await deliver(sessionless.handle, path, auth(owner, 'other', sessionless))).status).toBe(200);
 });
@@ -917,4 +907,40 @@ it('renders simple approval and receipt cards with redacted output and no requir
   expect(prose).not.toContain(p.id);
   expect(prose).not.toContain(env.SSH_KEY);
   expect(prose).toContain('[redacted]');
+});
+
+it('avoids redundant seal reads and caches policyDigest per hub revision', async ctx => {
+  let revision = sha;
+  const { gateway, options } = setup(ctx, { currentHub: () => ({ ...snapshot(), revision }) });
+  const getSpy = vi.spyOn(options.seals, 'getAsync');
+  const findSpy = vi.spyOn(options.seals, 'findAsync');
+  const hasSpy = vi.spyOn(options.seals, 'hasAsync');
+  const signSpy = vi.spyOn(options.seals, 'sign');
+
+  const first = await gateway.dispatch(owner, 's', merge);
+  expect(first.outcome).toBe('gated');
+  if (first.outcome !== 'gated') throw Error('expected gated');
+  // putAsync encodes once; dispatch should not re-read the proposal or call hasAsync.
+  expect(getSpy).not.toHaveBeenCalled();
+  expect(hasSpy).not.toHaveBeenCalled();
+  const signCallsAfterFirst = signSpy.mock.calls.length;
+
+  const second = await gateway.dispatch(owner, 's', merge);
+  expect(second.outcome).toBe('gated');
+  if (second.outcome !== 'gated') throw Error('expected gated');
+  expect(second.proposal.policyDigest).toBe(first.proposal.policyDigest);
+  // Second dispatch reuses cached policyDigest (only putAsync signs the seal MAC).
+  expect(signSpy.mock.calls.length - signCallsAfterFirst).toBe(1);
+
+  // Changing hub revision invalidates the cached policyDigest.
+  revision = 'b'.repeat(40);
+  const third = await gateway.dispatch(owner, 's', merge);
+  expect(third.outcome).toBe('gated');
+  if (third.outcome !== 'gated') throw Error('expected gated');
+  expect(third.proposal.policyDigest).not.toBe(first.proposal.policyDigest);
+
+  // receipt() checks via findAsync once without calling hasAsync first.
+  expect(await gateway.receipt(first.proposal.id)).toBeUndefined();
+  expect(hasSpy).not.toHaveBeenCalled();
+  expect(findSpy).toHaveBeenCalledTimes(1);
 });

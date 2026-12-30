@@ -1,6 +1,5 @@
 import { createConnection, type RowDataPacket } from 'mysql2/promise';
 import { assertSafeJsonValue } from '../seal.ts';
-import type { Limits } from '../connectors/types.ts';
 import type { Service } from '../keyring/index.ts';
 import { scrub } from './http.ts';
 
@@ -96,21 +95,16 @@ const mysqlRead: SqlRunner = async ({ host, port, database, user, password, ca, 
   }
 };
 
-export async function executeSqlRead(service: Service<'sql'>, req: SqlQueryRequest,
-  options: { limits?: Partial<Limits>; extraSecrets?: readonly string[] } = {}): Promise<SqlQueryResult> {
+export async function executeSqlRead(service: Service<'sql'>, req: SqlQueryRequest): Promise<SqlQueryResult> {
   const { host, port, database, username, password, ca } = service;
   validateQuery(req.sql);
+  const { defaultTimeoutMs: timeoutMs, maxRows, maxBytes, allSecrets: secrets } = service;
   const params = req.params ?? [];
   if (!Array.isArray(params) || params.some(p => p !== null && typeof p !== 'boolean' && typeof p !== 'string' &&
       (typeof p !== 'number' || !Number.isFinite(p)))) throw Error('INVALID_SQL_PARAMS');
   const run = service.sqlRunner ?? (service.dialect === 'mysql' ? mysqlRead : undefined);
   if (!run) throw Error('SQL_RUNNER_REQUIRED');
   if (!username || !password || service.sslCaEnv && !ca) throw Error('MISSING_READ_IDENTITY');
-  const timeoutMs = Math.min(service.defaultTimeoutMs, options.limits?.timeoutMs ?? Infinity);
-  const maxRows = Math.min(service.maxRows, options.limits?.maxRows ?? Infinity);
-  const maxBytes = Math.min(service.maxBytes, options.limits?.maxBytes ?? Infinity);
-  if (![timeoutMs, maxRows, maxBytes].every(n => Number.isSafeInteger(n) && n > 0)) throw Error('INVALID_LIMIT');
-  const secrets = [...service.allSecrets, ...options.extraSecrets ?? []];
   try {
     const result = await run({ sql: req.sql, params, host, port, database, user: username, password,
       ca, requireTls: service.requireTls, readOnly: true, timeoutMs, maxRows, maxBytes });

@@ -94,7 +94,7 @@
   config:
     includeDefaultRoots: false
     watch: false
-    customSkillDirs: !!js "[process.env.DETENT_ROOM_SKILLS, process.env.DETENT_SKILLS_DIR].filter(Boolean)"
+    customSkillDirs: !!js "[process.env.DETENT_ROOM_SKILLS, process.env.DETENT_HUB_SKILLS, process.env.DETENT_SKILLS_DIR].filter(Boolean)"
 - id: tool-registry-native
   disabled: true
 - id: tool-registry-ptc

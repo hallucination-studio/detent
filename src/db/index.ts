@@ -1,3 +1,8 @@
+import { readFile } from 'node:fs/promises'
+import { digest } from './client.js'
+import type { Config } from '../config.js'
+import { check, SafeError } from '../contracts/errors.js'
+
 import { database, type DbConfig } from './client.js'
 import { delivery } from './delivery.js'
 import { ingress } from './ingress.js'
@@ -26,3 +31,26 @@ export function openStore(config:StoreConfig) {
   }
 }
 export type Store=ReturnType<typeof openStore>
+
+/** Both launch modes address the same enrollment-specific hub head. */
+export async function connectStore(config:Config) {
+  const {passwordFile,caFile,...options}=config.mysql
+  const local=['127.0.0.1','::1','localhost'].includes(options.host)
+  check(local || (config.mode==='production' && caFile),'CONFIG_INVALID')
+  check(passwordFile || config.mode==='dev','CONFIG_INVALID')
+  const hubs=new Map(config.enrollments.map(b=>[b.project,digest(JSON.stringify([
+    b.instance,b.hubProjectId,b.protectedRef,b.installationId,b.projectId,
+  ])).toString('hex')]))
+  try {
+    const password=passwordFile ? (await readFile(passwordFile,'utf8')).replace(/\r?\n$/,'') : undefined
+    check(!passwordFile || (password && !/[\r\n\0]/.test(password)),'CONFIG_INVALID')
+    return openStore({...options,password,
+      ssl:caFile ? {ca:await readFile(caFile,'utf8'),rejectUnauthorized:true,verifyIdentity:true} : undefined,
+      hubFor(project) {
+        const id=hubs.get(project)
+        check(id,'NOT_BOUND')
+        return id
+      },
+    })
+  } catch { throw new SafeError('CONFIG_INVALID') }
+}

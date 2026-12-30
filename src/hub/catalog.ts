@@ -1,4 +1,4 @@
-import { enrollmentsSchema, type Enrollment } from '../config.js'
+import { enrollmentsSchemaForMode, type Enrollment, type Mode } from '../config.js'
 import { shaSchema, type Envelope, type SafeJSON, type WakeDecision } from '../contracts/domain.js'
 import { check, SafeError } from '../contracts/errors.js'
 import type { HubCasEntry, HubRepository } from '../db/hub.js'
@@ -52,6 +52,7 @@ export interface HubCatalogDeps {
   loader?: ProtectedRefLoader
   isRevoked?: (project: string, revision: string) => boolean | Promise<boolean>
   materializeSnapshot?: typeof materialize
+  mode?: Mode
 }
 
 type ActiveState = Awaited<ReturnType<HubRepository['active']>>
@@ -100,7 +101,7 @@ export class HubCatalog {
   private readonly materialized = new Map<string, Promise<Awaited<ReturnType<typeof materialize>>>>()
 
   constructor(private readonly deps: HubCatalogDeps) {
-    const parsed = enrollmentsSchema.safeParse(deps.enrollments)
+    const parsed = enrollmentsSchemaForMode(deps.mode).safeParse(deps.enrollments)
     check(parsed.success, 'CONFIG_INVALID')
     this.enrollments = immutable(parsed.data)
     const grouped = new Map<string, Enrollment[]>()
@@ -340,6 +341,7 @@ export interface GitLabProtectedRefLoaderDeps {
   token(instance: string, target: ProtectedRefTarget): string
   fetch?: typeof globalThis.fetch
   timeoutMs?: number
+  mode?: Mode
 }
 
 /** Trusted GitLab protected-ref loader: fixed origin, no redirects, token in memory header only. */
@@ -347,8 +349,10 @@ export function createGitLabProtectedRefLoader(deps: GitLabProtectedRefLoaderDep
   const fetcher = deps.fetch ?? globalThis.fetch
   const timeoutMs = deps.timeoutMs ?? 15_000
   return async target => {
+    check(URL.canParse(target.instance), 'CONFIG_INVALID')
     const origin = new URL(target.instance).origin
-    check(origin === target.instance && origin.startsWith('https://'), 'CONFIG_INVALID')
+    const allowedProtocol = origin.startsWith('https://') || (deps.mode === 'dev' && origin.startsWith('http://'))
+    check(origin === target.instance && allowedProtocol, 'CONFIG_INVALID')
     const token = deps.token(origin, target)
     check(token.length > 0, 'CONFIG_INVALID')
     const pid = encodeURIComponent(target.hubProjectId)

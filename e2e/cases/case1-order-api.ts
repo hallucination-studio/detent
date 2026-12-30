@@ -340,7 +340,7 @@ async function tuning(v:Verifier,control:string) {
   assert.equal(Number(protection.protection_epoch),1);
   assert.equal(protection.action,'block_new_writes');
   const [heldNote] = await v.vote(held,'prod_owner');
-  await v.delivered(heldNote.id);
+  await v.delivered(heldNote.id,true);
   await sleep(8000);
   assert.equal((await v.queryEffectAttempts(held.proposal)).length,0);
   assert.equal((await v.queryGrants(held.proposal)).length,0);

@@ -87,7 +87,12 @@ export function webhook(s: Settings & { brain: Colleague; cardKey: string }) {
       await gateway.rejectVote(id, who, decision.reason);
       input = '审批人拒绝了 ' + id + (decision.reason ? '（原因：' + decision.reason + '）' : '') + '，请勿重新提交。';
     } else {
-      const vote = await gateway.authorizeVote(id, raw);
+      let vote;
+      try { vote = await gateway.authorizeVote(id, raw); }
+      catch (err) {
+        if (err instanceof Error && err.message === 'ALREADY_AUTHORIZED') return;
+        throw err;
+      }
       if (!vote.ready) return;
       const receipt = await Promise.resolve(gateway.commit(id, vote.grantId)).catch(() => gateway.receipt(id));
       if (await access(user.id, origin.id, discussionId) !== audience) return;

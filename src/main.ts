@@ -116,7 +116,7 @@ export function httpServer(config:Config,admission:Admission,secrets:GitLabIngre
   integrations:Integrations={}) {
   check(config.mode==='dev'||config.tlsProxy,'CONFIG_INVALID')
   const gitlab=createIngressServer({...admission,trustedTransport:local,
-    ...createGitLabAdapter({enrollments:config.enrollments,secrets,
+    ...createGitLabAdapter({enrollments:config.enrollments,secrets,mode:config.mode,
       readHuman:integrations.readHuman,transitionId:integrations.transitionId})})
   return createServer({maxHeaderSize:16384,requestTimeout:10000,headersTimeout:10000,
     connectionsCheckingInterval:1000},(req,res)=>{
@@ -216,6 +216,7 @@ function createGitLabClients(config:Config, tokens:(id:string)=>string[], fetche
     const client = new GitLabClient({
       instance: b.instance, origin: b.instance, project: b.project,
       projectId: b.projectId, botId: b.botId, token, hubBranch: b.protectedRef,
+      mode: config.mode,
     }, fetcher)
     byProject.set(b.project, client)
   }
@@ -255,7 +256,13 @@ function buildHostTools(
       gitlab: gitlabFor,
       runner: targetBinding => same(targetBinding, target) ? (deps.runner?.(targetBinding) ?? defaultRunner) : undefined,
       audit: deps.audit,
-      inventory: deps.inventory,
+      inventory: deps.inventory
+        ? targetBinding => {
+            const inv = deps.inventory!(targetBinding)
+            if (!inv) return undefined
+            return { ...inv, mode: config.mode === 'dev' && inv.mode === 'dev' ? 'dev' as const : 'production' as const }
+          }
+        : undefined,
       mutations: {
         reserve: async (_call, key) => { await store.beginMutation(batch, key) },
         confirm: async (_call, key) => { await store.confirmMutation(batch, key) },
@@ -292,7 +299,7 @@ export async function startService(config:Config,signal:AbortSignal,deps:Service
     await store.migrate()
     if(signal.aborted) return
     const gitlabFor=createGitLabClients(config,tokens,deps.fetch)
-    const loader=createGitLabProtectedRefLoader({fetch:deps.fetch,token(instance,target){
+    const loader=createGitLabProtectedRefLoader({mode:config.mode,fetch:deps.fetch,token(instance,target){
       const binding=config.enrollments.find(b=>b.instance===instance && b.hubProjectId===target.hubProjectId &&
         b.protectedRef===target.protectedRef)
       check(binding,'NOT_BOUND')
@@ -303,7 +310,7 @@ export async function startService(config:Config,signal:AbortSignal,deps:Service
       check(client,'NOT_BOUND')
       return client.correlatePipeline(pipelineId)
     }
-    const catalog=hub=new HubCatalog({repository:store.hub,enrollments:config.enrollments,loader,correlate})
+    const catalog=hub=new HubCatalog({repository:store.hub,enrollments:config.enrollments,mode:config.mode,loader,correlate})
     await catalog.refresh()
     const integrations:Integrations={
       im:deps.integrations?.im,

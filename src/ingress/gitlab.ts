@@ -1,6 +1,6 @@
 import { timingSafeEqual } from 'node:crypto'
 import { z } from 'zod'
-import { enrollmentsSchema, hookSecretsSchema, type Enrollment } from '../config.js'
+import { enrollmentsSchemaForMode, hookSecretsSchema, type Enrollment, type Mode } from '../config.js'
 import { nameSchema, providerIdSchema, refSchema, shaSchema, threadIdSchema, type Envelope, type ThreadKey } from '../contracts/domain.js'
 import { check, SafeError } from '../contracts/errors.js'
 import { digest, identity, parseBody, validated, type IngressAdapter, type IngressRequest } from './adapter.js'
@@ -34,6 +34,7 @@ export interface CanonicalHuman extends HumanRequest {
 export interface GitLabIngressDeps {
   enrollments: readonly Enrollment[]
   secrets(installationId:string): readonly string[]
+  mode?: Mode
   readHuman?(binding:Enrollment, request:HumanRequest): Promise<CanonicalHuman | null>
   // For installations without retry-stable headers: an authoritative transition ID, never a local clock.
   transitionId?(binding:Enrollment, event: 'push'|'pipeline', facts:Readonly<Record<string,string>>): Promise<string|null>
@@ -168,7 +169,7 @@ async function normalize(request:IngressRequest, b:Enrollment, deps:GitLabIngres
 
 const hooksKeys = Object.keys(hooks) as Array<keyof typeof hooks>
 export function createGitLabAdapter(deps:GitLabIngressDeps): IngressAdapter {
-  const bindings = enrollmentsSchema.safeParse(deps.enrollments)
+  const bindings = enrollmentsSchemaForMode(deps.mode).safeParse(deps.enrollments)
   check(bindings.success,'CONFIG_INVALID')
   return {async authenticateAndNormalize(request) {
     try {

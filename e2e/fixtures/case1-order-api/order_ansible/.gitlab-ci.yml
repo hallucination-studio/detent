@@ -3,7 +3,7 @@ verify:
     - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
   script:
     - ansible-playbook -i inventory.ini playbooks/order_tuning.yml --syntax-check
-deploy:
+apply:
   tags: [order-node1]
   resource_group: order_prod
   environment: order_prod

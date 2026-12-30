@@ -49,13 +49,51 @@ const secretSchema = z.string().regex(/^[!-~]{16,256}$/)
 export const hookSecretsSchema = z.array(secretSchema).min(1).max(2).refine(unique)
 const file = z.string().regex(/^\/[^\0]+$/)
 const port = z.coerce.number().int().min(1).max(65535)
+const apiKeyEnvSchema = z.string().regex(/^[A-Z][A-Z0-9_]{0,95}_API_KEY$/)
+  .refine(key => !/gitlab|mysql|prometheus|password|secret|token|hook/i.test(key)).default('DEEPSEEK_API_KEY')
+const customModelSchema = z.string().regex(/^[a-zA-Z0-9._:/-]{1,128}$/)
+function makeOpenAiBaseUrlSchema(mode: Mode) {
+  const protocol = mode === 'dev' ? /^https?:$/ : /^https:$/
+  return z.string().min(1).refine(raw => {
+    try {
+      const url = new URL(raw)
+      return protocol.test(url.protocol) && !url.username && !url.password && Boolean(url.host)
+    } catch {
+      return false
+    }
+  })
+}
 export const modelOptionsSchema = z.strictObject({
   provider: z.literal('deepseek-official').default('deepseek-official'),
   model: z.enum(['deepseek-v4-pro','deepseek-flash']).default('deepseek-v4-pro'),
   baseURL: z.literal('https://api.deepseek.com/anthropic').default('https://api.deepseek.com/anthropic'),
-  apiKeyEnv: z.string().regex(/^[A-Z][A-Z0-9_]{0,95}_API_KEY$/)
-    .refine(key => !/gitlab|mysql|prometheus|password|secret|token|hook/i.test(key)).default('DEEPSEEK_API_KEY'),
+  apiKeyEnv: apiKeyEnvSchema,
 })
+function makeModelOptionsSchema(mode: Mode) {
+  return z.preprocess(
+    input => {
+      if (input && typeof input === 'object' && !Array.isArray(input) &&
+          (!('provider' in input) || input.provider === undefined)) {
+        return { ...input, provider: 'deepseek-official' }
+      }
+      return input
+    },
+    z.discriminatedUnion('provider', [
+      modelOptionsSchema,
+      z.strictObject({
+        provider: z.literal('openai-compatible'),
+        model: customModelSchema,
+        baseURL: makeOpenAiBaseUrlSchema(mode),
+        apiKeyEnv: apiKeyEnvSchema,
+      }),
+    ]),
+  )
+}
+const prodModelOptionsSchema = makeModelOptionsSchema('production')
+const devModelOptionsSchema = makeModelOptionsSchema('dev')
+export function modelOptionsSchemaForMode(mode: Mode = 'production') {
+  return mode === 'dev' ? devModelOptionsSchema : prodModelOptionsSchema
+}
 export interface ModelConfig {
   provider?: string
   model?: string
@@ -70,10 +108,12 @@ const envSchema = z.object({
   DETENT_MYSQL_USER: z.string().regex(/^[a-zA-Z0-9_-]{1,32}$/).default('detent'),
   DETENT_MYSQL_DATABASE: z.string().regex(/^[a-zA-Z0-9_]{1,64}$/).default('detent'),
   DETENT_MYSQL_PASSWORD_FILE: file.optional(), DETENT_MYSQL_CA_FILE: file.optional(),
-  DETENT_MODEL_PROVIDER: modelOptionsSchema.shape.provider,
-  DETENT_MODEL: modelOptionsSchema.shape.model,
-  DETENT_MODEL_BASE_URL: modelOptionsSchema.shape.baseURL,
-  DETENT_MODEL_API_KEY_ENV: modelOptionsSchema.shape.apiKeyEnv,
+  DETENT_MODEL_PROVIDER: z.enum(['deepseek-official','openai-compatible']).optional(),
+  DETENT_MODEL: z.string().min(1).optional(),
+  DETENT_MODEL_NAME: z.string().min(1).optional(),
+  DETENT_MODEL_BASE_URL: z.string().min(1).optional(),
+  DEEPSEEK_BASE_URL: z.string().min(1).optional(),
+  DETENT_MODEL_API_KEY_ENV: z.string().min(1).optional(),
   DETENT_TLS_PROXY: z.enum(['0','1']).default('0'),
   DETENT_MODE: z.enum(['dev','production']).default('production'),
 })
@@ -86,10 +126,14 @@ export function loadConfig(env: NodeJS.ProcessEnv) {
     const paths = [vars.DETENT_GITLAB_TOKEN_FILE, vars.DETENT_HOOK_SECRETS_FILE,
       vars.DETENT_MYSQL_PASSWORD_FILE, vars.DETENT_MYSQL_CA_FILE]
     check(unique(paths.filter(p => p !== undefined)), 'CONFIG_INVALID')
-    const modelConfig: ModelConfig = {
-      provider:vars.DETENT_MODEL_PROVIDER, model:vars.DETENT_MODEL,
-      baseURL:vars.DETENT_MODEL_BASE_URL, apiKeyEnv:vars.DETENT_MODEL_API_KEY_ENV,
-    }
+    const provider = vars.DETENT_MODEL_PROVIDER ?? 'deepseek-official'
+    const model = vars.DETENT_MODEL ?? vars.DETENT_MODEL_NAME
+    const baseURL = vars.DETENT_MODEL_BASE_URL ?? (provider === 'openai-compatible' ? vars.DEEPSEEK_BASE_URL : undefined)
+    const rawModelConfig: ModelConfig = { provider }
+    if (model !== undefined) rawModelConfig.model = model
+    if (baseURL !== undefined) rawModelConfig.baseURL = baseURL
+    if (vars.DETENT_MODEL_API_KEY_ENV !== undefined) rawModelConfig.apiKeyEnv = vars.DETENT_MODEL_API_KEY_ENV
+    const modelConfig: ModelConfig = modelOptionsSchemaForMode(vars.DETENT_MODE).parse(rawModelConfig)
     return {
       enrollments: enrollmentsSchemaForMode(vars.DETENT_MODE).parse(JSON.parse(vars.DETENT_ENROLLMENTS)),
       hookSecretsFile: vars.DETENT_HOOK_SECRETS_FILE, gitlabTokenFile: vars.DETENT_GITLAB_TOKEN_FILE,

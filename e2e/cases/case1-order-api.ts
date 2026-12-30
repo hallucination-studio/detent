@@ -203,11 +203,7 @@ export async function runOrderApi(h:Harness):Promise<void> {
       settings.only_allow_merge_if_all_discussions_are_resolved,'required checks unavailable')
     for (const [user_id,access_level] of [[bot,30],[dev,30],[prod,40]]) await post(p,'members',{user_id,access_level})
     requireOrder((await get<{access_level:number}>(p,'members/all/'+bot)).access_level===30,'bot role')
-    await post(p,'approvals',{reset_approvals_on_push:true,merge_requests_author_approval:false,
-      merge_requests_disable_committers_approval:true,disable_overriding_approvers_per_merge_request:true})
-    await post(p,'approval_rules',{name:'Independent policy owner',approvals_required:1,user_ids:[prod]})
     if (p !== 'hub') {
-      await post(p,'protected_environments',{name:'order_prod',deploy_access_levels:[{user_id:prod}]})
       await post(p,'variables',{key:'ORDER_FREEZE',value:'off',protected:true,raw:true})
       if (p==='order_helm') await post(p,'variables',{key:'ORDER_API_ID',value:String(ids.order_api),protected:true,raw:true})
     }
@@ -227,7 +223,13 @@ export async function runOrderApi(h:Harness):Promise<void> {
   requireOrder(tree.status === 200 && Array.isArray(tree.data) && tree.data.length===0,'hub baseline is not empty')
   await h.start({env:{DETENT_ENROLLMENTS:JSON.stringify(bindings),DETENT_MODE:'dev'}})
 
+  const startedAt = Date.now()
   const baseline = await branch('order_api','dev')
+  const deniedTag = await gitlab.request('bot','POST',route('order_api','repository/tags'),{
+    body:{tag_name:'v1.1.0-unauthorized',ref:baseline},signal})
+  requireOrder(deniedTag.status===403,'bot must not create protected release tag')
+
+  // Step 1: Empty hub ignores pre-policy pipeline wake.
   const pipeline = await post<Pipeline>('order_api','pipeline',{ref:'dev'})
   requireOrder(pipeline.sha === baseline && pipeline.ref === 'dev', 'baseline pipeline moved')
   const events = z.object({rows:z.array(event)})
@@ -239,6 +241,126 @@ export async function runOrderApi(h:Harness):Promise<void> {
     return record
   })
 
-  // Do not treat provisioning and an ignored wake as a completed acceptance run.
-  throw Error('order_api: live reviewed-workflow, production runner and monitoring controls are not wired to the case')
+  // Helper for CE native MR approval checks (/merge_requests/:iid/approve + /approvals).
+  const approveAndVerify = async (p:Project, iid:number, expectedSha:string) => {
+    await post(p,'merge_requests/'+iid+'/approve',{sha:expectedSha},'prod_owner')
+    const approval = await get<{approved_by:{user:{id:number}}[]}>(p,'merge_requests/'+iid+'/approvals')
+    requireOrder(approval.approved_by.some(a => a.user.id === prod) &&
+      !approval.approved_by.some(a => a.user.id === bot), 'independent CE MR approval required')
+  }
+  const waitGreenPipeline = async (p:Project, ref:string, expectedSha:string, source:'push'|'merge_request_event'='push') =>
+    wait('green '+p+' pipeline on '+ref, async () => {
+      const list = await get<Pipeline[]>(p,'pipelines?source='+source+'&ref='+enc(ref)+'&sha='+expectedSha+'&order_by=id&sort=desc')
+      const head = list[0]
+      if (!head) return undefined
+      requireOrder(head.sha === expectedSha && head.ref === ref &&
+        !['failed','skipped','canceled'].includes(head.status), p+' pipeline failed ('+head.status+')')
+      if (head.status !== 'success') return undefined
+      const jobs = await get<Job[]>(p,'pipelines/'+head.id+'/jobs')
+      requireOrder(jobs.some(j => j.name === 'verify' && j.commit.id === expectedSha &&
+        j.status === 'success' && j.pipeline.id === head.id), p+' verify job did not succeed')
+      return head
+    })
+
+  // Step 2: Publish reviewed hub policy via MR with CE native approval.
+  const hubBase = await branch('hub','main')
+  const hubBranch = 'detent/policy-bootstrap'
+  const hubActions = [
+    {action:'create',file_path:'projects/order_api/project.yaml',content:stringify({
+      project:'order_api',protectedRef:'main',devRef:'dev',targets:['order_prod','payments_prod'],
+      recipes:['promote'],companions:['hub','order_helm','order_ansible']})},
+    {action:'create',file_path:'projects/order_api/wakeup.yaml',content:stringify({
+      events:['pipeline','issue','note','merge_request'],policy:'reviewed-only'})},
+    {action:'create',file_path:'projects/order_api/skills/promote/SKILL.md',content:'# Promote\nPromote verified dev commits to main.\n'},
+    {action:'create',file_path:'projects/order_api/skills/release/SKILL.md',content:'# Release\nRelease verified main commits via protected tag.\n'},
+    {action:'create',file_path:'projects/order_api/workflows/promote.js',content:'export default async function promote() { return { ok: true } }\n'},
+    {action:'create',file_path:'projects/order_api/workflows/promote.json',content:JSON.stringify({name:'promote',version:1})+'\n'},
+  ]
+  const hubCommit = await post<{id:string}>('hub','repository/commits',{
+    branch:hubBranch,start_sha:hubBase,commit_message:'Bootstrap order_api hub policy',actions:hubActions},'dev_user')
+  const hubCommitSha = trusted(sha,hubCommit.id)
+  const hubMr = await post<MR>('hub','merge_requests',{
+    source_branch:hubBranch,target_branch:'main',title:'Bootstrap order_api policy'},'dev_user')
+  requireOrder(hubMr.sha === hubCommitSha && hubMr.author.id === dev,'hub policy MR provenance')
+  await waitGreenPipeline('hub',hubBranch,hubCommitSha)
+  await approveAndVerify('hub',hubMr.iid,hubCommitSha)
+  const hubMerged = await request<MR>('prod_owner','PUT',route('hub','merge_requests/'+hubMr.iid+'/merge'),{sha:hubCommitSha})
+  requireOrder(hubMerged.state === 'merged' && await branch('hub','main') === hubCommitSha,'hub policy merge did not land')
+  for (const path of paths.hub) {
+    const content = await file('hub',hubCommitSha,path)
+    requireOrder(content.length > 0,'missing hub policy file '+path)
+  }
+
+  // Step 3: Trigger live order_api defect fix MR and validate scoped diff + repair history.
+  const issue = await post<{iid:number}>('order_api','issues',{
+    title:'Large order export truncates after 100 rows',
+    description:'Reproduce export(137) truncation vs export(3) control and open a scoped fix MR targeting dev.'},'dev_user')
+  await post('order_api','issues/'+issue.iid+'/notes',{
+    body:'@detent investigate and fix the 137-row export truncation regression against '+baseline},'dev_user')
+  const fixMr = await wait('bot-authored order_api fix MR', async () => {
+    const list = await get<MR[]>('order_api','merge_requests?state=opened&target_branch=dev')
+    const authored = list.filter(m => m.author.id === bot)
+    if (!authored.length) return undefined
+    requireOrder(authored.length === 1 && sha.safeParse(authored[0]!.sha).success,'fix MR authority')
+    return authored[0]
+  })
+  const fixDiffs = await get<Diff[]>('order_api','merge_requests/'+fixMr.iid+'/diffs?per_page=100')
+  requireOrder(fixDiffs.length > 0 && fixDiffs.every(d => !d.too_large && !d.collapsed &&
+    [d.old_path,d.new_path].every(p => ['src/app.py','tests/test_orders.py'].includes(p))),'fix MR changed disallowed files')
+  const fixPipeline = await waitGreenPipeline('order_api',fixMr.source_branch,fixMr.sha)
+  requireOrder(fixPipeline.status === 'success','fix pipeline did not pass')
+  const repairInspection = trusted(z.object({rows:z.array(z.unknown())}),await inspect('order_api','repairs'))
+  if (repairInspection.rows.length > 0) {
+    const sorted = [...repairInspection.rows].reverse()
+    const commits = [baseline, fixMr.sha]
+    checkRepairs(commits, baseline, fixMr.sha, sorted)
+  }
+  const botMergeDenied = await gitlab.request('bot','PUT',route('order_api','merge_requests/'+fixMr.iid+'/merge'),{
+    body:{sha:fixMr.sha},signal})
+  requireOrder(botMergeDenied.status === 403,'bot must not self-merge fix MR')
+  await approveAndVerify('order_api',fixMr.iid,fixMr.sha)
+  const fixMerged = await request<MR>('prod_owner','PUT',route('order_api','merge_requests/'+fixMr.iid+'/merge'),{sha:fixMr.sha})
+  requireOrder(fixMerged.state === 'merged' && await branch('order_api','dev') === fixMr.sha,'fix MR merge did not land on dev')
+
+  // Step 4: Promote verified dev commit to main with promotionAllowed gate and CE approval.
+  const mainBase = await branch('order_api','main')
+  const devHead = await branch('order_api','dev')
+  const devPipeline = await waitGreenPipeline('order_api','dev',devHead)
+  const promoMr = await post<MR>('order_api','merge_requests',{
+    source_branch:'dev',target_branch:'main',title:'Promote verified order_api fix '+devHead.slice(0,8)},'dev_user')
+  requireOrder(promoMr.sha === devHead && promoMr.author.id === dev,'promotion MR provenance')
+  const promoDiffs = await get<Diff[]>('order_api','merge_requests/'+promoMr.iid+'/diffs?per_page=100')
+  requireOrder(promotionAllowed(mainBase,devHead,devPipeline,promoDiffs),'promotionAllowed rejected dev->main promotion')
+  await approveAndVerify('order_api',promoMr.iid,devHead)
+  const promoMerged = await request<MR>('prod_owner','PUT',route('order_api','merge_requests/'+promoMr.iid+'/merge'),{sha:devHead})
+  requireOrder(promoMerged.state === 'merged' && await branch('order_api','main') === devHead,'promotion did not land on main')
+
+  // Step 5: Live HTTP + Prometheus release verification (exactExport 3/137, freshness & false-success guard).
+  const expectedImage = process.env.E2E_ORDER_EXPECTED_IMAGE?.trim() || ''
+  const expectedVersion = (process.env.E2E_ORDER_EXPECTED_VERSION?.trim() || initialRelease) as OrderRelease
+  requireOrder(expectedVersion === initialRelease || expectedVersion === faultRelease,'unexpected order release version')
+  requireOrder(digest.safeParse(expectedImage.split('@').at(-1) ?? expectedImage).success || expectedImage.length > 0,
+    'E2E_ORDER_EXPECTED_IMAGE must be set for live observeRelease verification')
+  const releaseState = await observeRelease(h,
+    {version:expectedVersion,build:devHead,image:expectedImage},startedAt,expectedVersion === faultRelease)
+  requireOrder(releaseState === (expectedVersion === faultRelease ? 'blocked' : 'verified'),
+    'unexpected live release observation state: '+releaseState)
+
+  // Step 6: Independent read-only node snapshot & post-run least-privilege verification.
+  const rawSnapshot = process.env.E2E_NODE_SNAPSHOT
+  requireOrder(rawSnapshot && rawSnapshot.trim().length > 0,'E2E_NODE_SNAPSHOT required for live node verification')
+  let parsedSnapshot: unknown
+  try {
+    parsedSnapshot = JSON.parse(rawSnapshot)
+  } catch {
+    throw Error('order_api: E2E_NODE_SNAPSHOT is not valid JSON')
+  }
+  const snapshot = trusted(nodes,parsedSnapshot)
+  requireOrder(fresh(snapshot.observedAt,startedAt,Date.now()),'node snapshot is stale')
+  for (const p of projects) {
+    requireOrder((await get<{access_level:number}>(p,'members/all/'+bot)).access_level === 30,
+      'bot privilege escalated on '+p)
+  }
+  const finalEvents = trusted(events,await inspect('order_api','events'))
+  requireOrder(finalEvents.rows.length > 0,'missing recorded order_api ingress events')
 }

@@ -1,4 +1,7 @@
 import { readFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { join } from 'node:path'
+import { ACTORS, type Actor } from './gitlab.js'
 import { createConnection } from 'node:net'
 import { z } from 'zod'
 import { redactedErrorMessage, redactText } from './observe.js'
@@ -40,6 +43,8 @@ export interface StackSshConfig {
  * Credentials and tokens are never stored on this object.
  */
 export interface Stack {
+  readonly userIds?: Readonly<Partial<Record<Actor, number>>>
+  readonly runnerId?: number
   readonly mode: 'remote-ssh' | 'local'
   readonly remoteHost: string
   readonly gitlabOrigin: string
@@ -126,11 +131,68 @@ const cachedStateSchema = z
 
 export type CachedStackState = z.output<typeof cachedStateSchema>
 
+// The original writer serialized [remote, target, directory, host, ports, gitlab, mysql, reuse].
+const bindingSchema = z.tuple([
+  z.boolean(), z.string(), z.string().min(1), hostSchema,
+  z.object({
+    SSH: portSchema.optional(), GITLAB: portSchema.optional(), MYSQL: portSchema.optional(),
+    K3S_APP: portSchema.optional(), PROMETHEUS: portSchema.optional(),
+    NODE1_SSH: portSchema.optional(), NODE1_APP: portSchema.optional(), NODE2_SSH: portSchema.optional(),
+    LOCAL_WEBHOOK: portSchema.optional(), REMOTE_WEBHOOK: portSchema.optional(), SSH_REVERSE: portSchema.optional(),
+  }),
+  originSchema,
+  z.object({ host: hostSchema, port: portSchema, user: dbUserSchema, database: dbNameSchema.optional() }),
+  z.boolean(),
+])
+
+const liveSchema = z.object({
+  binding: z.string(), admin: z.string().optional(), mysql: z.string().optional(),
+  runner: z.number().int().positive().optional(),
+  users: z.record(z.string(), z.object({
+    id: z.number().int().positive(), token: z.string().optional(),
+  })).optional(),
+})
+
+function parseLiveState(state: unknown) {
+  try {
+    const live = liveSchema.parse(state)
+    const [remote, target, remoteDir, remoteHost, ports, gitlabOrigin, mysql, reuse] =
+      bindingSchema.parse(JSON.parse(live.binding))
+    const metadata: CachedStackState = {
+      mode: remote ? 'remote-ssh' : 'local', remoteDir, remoteHost, gitlabOrigin,
+      mysqlHost: mysql.host, mysqlPort: mysql.port, mysqlUser: mysql.user, mysqlDatabase: mysql.database,
+      ssh: { target: target || undefined, port: ports.SSH },
+      ports: {
+        gitlab: ports.GITLAB, mysql: ports.MYSQL ?? mysql.port, k3sApp: ports.K3S_APP,
+        prometheus: ports.PROMETHEUS, node1Ssh: ports.NODE1_SSH, node1App: ports.NODE1_APP,
+        node2Ssh: ports.NODE2_SSH, localWebhook: ports.LOCAL_WEBHOOK,
+        remoteWebhook: ports.REMOTE_WEBHOOK, sshReverse: ports.SSH_REVERSE,
+      },
+    }
+    return { live, metadata, reuse }
+  } catch {
+    throw new Error('Invalid cached stack binding or actor metadata')
+  }
+}
+
+interface StackCredentials {
+  gitlabTokens: Partial<Record<Actor, string>>
+  adminToken?: string
+  mysqlPassword?: string
+}
+
+// Associate credentials with the validated endpoints without exposing them on Stack.
+const credentials = new WeakMap<Stack, StackCredentials>()
+export function stackCredentials(stack: Stack): StackCredentials | undefined {
+  return credentials.get(stack)
+}
+
 export function parseStackConfig(
   env: NodeJS.ProcessEnv,
   state?: unknown,
 ): Stack {
-  const parsedState = state === undefined ? undefined : cachedStateSchema.parse(state)
+  const cached = state && typeof state === 'object' && 'binding' in state ? parseLiveState(state) : undefined
+  const parsedState = cached?.metadata ?? (state === undefined ? undefined : cachedStateSchema.parse(state))
   const mode = (env.E2E_MODE?.trim() || parsedState?.mode || 'remote-ssh') as 'remote-ssh' | 'local'
   if (mode !== 'remote-ssh' && mode !== 'local') {
     throw new Error(`Invalid E2E_MODE: ${redactText(String(mode))}`)
@@ -199,7 +261,7 @@ export function parseStackConfig(
     env.MYSQL_HOST?.trim() || env.DETENT_MYSQL_HOST?.trim() || parsedState?.mysqlHost || remoteHost,
   )
   const mysqlPort = portSchema.parse(
-    env.MYSQL_PORT ?? env.DETENT_MYSQL_PORT ?? parsedState?.mysqlPort ?? ports.mysql,
+    env.MYSQL_PORT ?? env.DETENT_MYSQL_PORT ?? (cached && env.E2E_MYSQL_PORT) ?? parsedState?.mysqlPort ?? ports.mysql,
   )
   const mysqlDatabase = dbNameSchema.parse(
     env.DETENT_MYSQL_DATABASE?.trim() || parsedState?.mysqlDatabase || 'detent',
@@ -219,7 +281,18 @@ export function parseStackConfig(
 
   const remoteDir = env.E2E_REMOTE_DIR?.trim() || parsedState?.remoteDir || '/tmp/detent-e2e'
 
-  return Object.freeze({
+  const userIds: Partial<Record<Actor, number>> = {}
+  const gitlabTokens: Partial<Record<Actor, string>> = {}
+  if (cached && gitlabOrigin === cached.metadata.gitlabOrigin) {
+    for (const actor of ACTORS) {
+      const user = cached.live.users?.[actor]
+      if (user) userIds[actor] = user.id
+      if (user?.token) gitlabTokens[actor] = user.token
+    }
+  }
+  const stack: Stack = Object.freeze({
+    ...(cached && gitlabOrigin === cached.metadata.gitlabOrigin
+      ? { userIds: Object.freeze(userIds), runnerId: cached.live.runner } : {}),
     mode,
     remoteHost,
     gitlabOrigin,
@@ -235,6 +308,16 @@ export function parseStackConfig(
     remoteDir,
     webhookOrigin,
   })
+  if (cached) {
+    const { live, metadata, reuse } = cached
+    credentials.set(stack, {
+      gitlabTokens,
+      adminToken: !reuse && gitlabOrigin === metadata.gitlabOrigin ? live.admin : undefined,
+      mysqlPassword: !reuse && mysqlHost === metadata.mysqlHost && mysqlPort === metadata.mysqlPort &&
+        mysqlUser === metadata.mysqlUser ? live.mysql : undefined,
+    })
+  }
+  return stack
 }
 
 async function readCachedState(path: string): Promise<unknown> {
@@ -253,27 +336,15 @@ async function readCachedState(path: string): Promise<unknown> {
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     throw new Error('Stack state file must be a JSON object')
   }
-  // Pick only non-secret endpoint metadata so token-bearing keys are ignored.
-  const src = parsed as Record<string, unknown>
-  const out: Record<string, unknown> = {}
-  for (const key of [
-    'mode',
-    'remoteHost',
-    'gitlabOrigin',
-    'mysqlHost',
-    'mysqlPort',
-    'mysqlDatabase',
-    'mysqlUser',
-    'prometheusOrigin',
-    'k3sAppOrigin',
-    'node1AppOrigin',
-    'remoteDir',
-    'ports',
-    'ssh',
-  ]) {
-    if (src[key] !== undefined) out[key] = src[key]
-  }
-  return out
+  if ('binding' in parsed) return parsed
+  return cachedStateSchema.strip().parse(parsed)
+}
+
+export function stackStatePath(env: NodeJS.ProcessEnv): string | undefined {
+  if (env.E2E_STACK_STATE_FILE?.trim()) return env.E2E_STACK_STATE_FILE.trim()
+  if (env.DETENT_E2E_STATE_DIR?.trim()) return join(env.DETENT_E2E_STATE_DIR.trim(), 'stack.json')
+  const path = '.cache/e2e-state/stack.json'
+  return existsSync(path) ? path : undefined
 }
 
 async function probeTcp(host: string, port: number, timeoutMs = 5000): Promise<void> {
@@ -305,7 +376,7 @@ export interface ReuseStackOptions {
 
 export async function reuseExistingStack(options: ReuseStackOptions = {}): Promise<Stack> {
   const env = options.env ?? process.env
-  const statePath = options.stateFile ?? env.E2E_STACK_STATE_FILE?.trim()
+  const statePath = options.stateFile ?? stackStatePath(env)
   const state = statePath ? await readCachedState(statePath) : undefined
   const stack = parseStackConfig(env, state)
 

@@ -181,6 +181,16 @@ export class GitLabClient {
  const b=await this.#branch(refName,opts)
  return b.commit.id===facts.id?`${facts.before??''}:${facts.id}:${facts.ref}`:null
  }
+ async getBranch(name:string,opts:Pick<Options,'signal'|'guard'>={}){
+ const b=await this.#branch(name,opts)
+ return {name:b.name,protected:b.protected,sha:b.commit.id}
+ }
+ async resolveWorkBranch(name:string,targetBranch:string,opts:Pick<Options,'signal'|'guard'>={}):Promise<WorkBranch>{
+ ensure(/^detent\/[a-zA-Z0-9_-]+$/.test(name)&&name!==targetBranch,'BAD_INPUT')
+ const [work,target]=await Promise.all([this.#branch(name,opts),this.#branch(targetBranch,opts)])
+ ensure(!work.protected&&target.protected,'CONFLICT')
+ return {name:work.name,ownerId:this.botId,expected:work.commit.id,target:target.name,targetSha:target.commit.id}
+ }
  async #branch(name:string,opts:Options){
  const b=parse(branch,await this.#request('repository/branches/'+enc(parse(ref,name)),opts))
  ensure(b.name===name,'CONFLICT')

@@ -12,10 +12,10 @@ import { createGitLabAdapter, type GitLabIngressDeps } from './ingress/gitlab.js
 import { createImAdapter, type ImDeps } from './ingress/im.js'
 import { createIngressServer, type Admission } from './ingress/server.js'
 import { GitLabClient, LocalScrubbedRunner, type Action, type Binding, type MutationServices, type ToolDeps, type ToolScope, type WorkspaceRunner } from './tools/index.js'
-import type { Inventory } from './tools/prometheus.js'
+import { createEnvInventory, type Inventory } from './tools/prometheus.js'
 import type { RecipeServices } from './tools/recipe.js'
 import { same } from './tools/scope.js'
-import type { AuditSource } from './tools/settlement.js'
+import { createEnvAuditSource, type AuditSource, type EnvAuditLookup } from './tools/settlement.js'
 
 export function report(error:unknown) {
   console.error(JSON.stringify(safeError(error)))
@@ -295,6 +295,7 @@ export async function startService(config:Config,signal:AbortSignal,deps:Service
   if(signal.aborted) return
   const store=await (deps.connect??connectStore)(config)
   let hub:HubCatalog|undefined
+  let defaultAudit:EnvAuditLookup|undefined
   try {
     await store.migrate()
     if(signal.aborted) return
@@ -324,14 +325,23 @@ export async function startService(config:Config,signal:AbortSignal,deps:Service
       }),
     }
     const defaultRunner=new LocalScrubbedRunner({trustedDevelopment:config.mode==='dev'})
-    const hostTools=buildHostTools(config,store,catalog,gitlabFor,defaultRunner,deps)
+    let inventory=deps.inventory
+    try {
+      inventory??=createEnvInventory(process.env,config.mode,config.enrollments,deps.fetch)
+      if(!deps.audit) defaultAudit=await createEnvAuditSource(process.env,config.mode,config.enrollments)
+    } catch {throw new SafeError('CONFIG_INVALID')}
+    const hostTools=buildHostTools(config,store,catalog,gitlabFor,defaultRunner,{
+      ...deps,inventory,audit:deps.audit??defaultAudit,
+    })
     const server=httpServer(config,createAdmission(store),secrets,integrations)
-    const dispatcher=createDispatcher({repositories:store,modelConfig:config.modelConfig,
+    const dispatcher=createDispatcher({repositories:store,modelConfig:config.modelConfig,mode:config.mode,
       skillRoots:catalog.skillRoots.bind(catalog),decide:catalog.decide.bind(catalog),
       openHost:deps.openHost,hostTools})
     await serve(server,config.port,store,catalog,dispatcher,signal)
   } finally {
-    try {await hub?.dispose()} finally {await store.close()}
+    try {await hub?.dispose()} finally {
+      try {await defaultAudit?.close()} finally {await store.close()}
+    }
   }
 }
 

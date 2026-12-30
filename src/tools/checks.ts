@@ -8,8 +8,10 @@ export async function runChecks(call:Invocation,args:z.infer<typeof checksInput>
  await call.guard()
  const files=new Map(validateFiles(await stage()).map(f=>[f.path,f]))
  for(const f of input.patch??[])files.set(f.path,f)
+ ensure(!call.scope.child)
  await call.guard()
  const result=parse(checkResult,await runner.run({check:input.check,sha:input.sha,files:validateFiles([...files.values()]),signal:call.signal,guard:call.guard}))
+ await call.guard()
  ensure(result.sha===input.sha&&result.check===input.check)
  return {...result,output:call.scope.classification==='restricted'?'':redact(result.output)}
 }

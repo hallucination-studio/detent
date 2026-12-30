@@ -38,6 +38,7 @@ export async function boundedBody(response:Response,limit:number){
  }finally{await reader.cancel().catch(()=>{})}
 }
 export function httpsOrigin(origin:string){
+ ensure(URL.canParse(origin),'BAD_INPUT')
  const u=new URL(origin)
  ensure(u.protocol==='https:'&&u.origin===origin,'BAD_INPUT')
  return origin
@@ -56,7 +57,7 @@ export class GitLabClient {
  #fetch:typeof fetch
  constructor(config:GitLabConfig,transport:typeof fetch=fetch){
  const {instance,project,projectId,token,origin}=config
- ensure(instance&&project&&token&&token.trim()===token&&!/[\r\n]/.test(token))
+ ensure(instance===origin&&project&&token&&token.trim()===token&&!/[\r\n]/.test(token))
  this.binding=Object.freeze({instance,project,projectId:parse(decimal,projectId)})
  this.#root=httpsOrigin(origin)+'/api/v4/projects/'+projectId+'/'
  this.#token=token
@@ -76,6 +77,7 @@ export class GitLabClient {
  try{
  const response=await this.#fetch(url,{method:opts.method??'GET',headers:{'PRIVATE-TOKEN':this.#token,'Content-Type':'application/json'},body,signal,redirect:'error',credentials:'omit'})
  const raw=await boundedBody(response,opts.trace?262144:2097152)
+ ensure(!signal.aborted,'CANCELLED')
  if(opts.trace)return this.#clean(raw).slice(-8192)
  ensure(!raw.includes(this.#token),'UNAVAILABLE')
  if(opts.page)ensure(!response.headers.get('x-next-page')&&!/rel="?next/i.test(response.headers.get('link')??''),'LIMIT')
@@ -87,6 +89,7 @@ export class GitLabClient {
  }
  return v
  })
+ ensure(!JSON.stringify(data).includes(this.#token),'UNAVAILABLE')
  if(opts.page)ensure(Array.isArray(data)&&data.length<100,'LIMIT')
  return data
  }catch(e){throw opts.method?new ToolError('EFFECT_UNKNOWN'):safeError(e)}
@@ -200,8 +203,10 @@ export class GitLabClient {
  }
  async reply(call:Invocation,text:string,reserve:Reserve){
  const opts=this.#options(call),target=call.scope.reply
- ensure(target)
+ ensure(target&&!call.scope.child)
  const obj=await this.getObject(target,opts)
+ ensure(!text.includes(this.#token),'BAD_INPUT')
+ if(call.scope.classification==='restricted')ensure(/^Settlement audit: (?:pass|fail|unknown|suppressed)$/.test(text))
  const key=effectKey(call,'reply')
  const body=safeText(text)+'\n\n<!-- detent-'+key+' -->'
  const path=notes(target)
@@ -210,14 +215,15 @@ export class GitLabClient {
  {id:undefined,notes:parse(z.array(note),await this.#request(path+'?per_page=100',{...opts,page:true}))}
  ensure(list.id===target.discussionId)
  const found=list.notes.filter(n=>n.author.id===this.botId&&n.body.includes(key))
+ const type=target.kind==='issue'?'Issue':'MergeRequest'
  if(found.length){
- ensure(found.length===1&&found[0]?.body===body&&found[0].noteable_id===obj.id,'CONFLICT')
+ ensure(found.length===1&&found[0]?.body===body&&found[0].noteable_id===obj.id&&found[0].noteable_type===type&&!found[0].system,'CONFLICT')
  return {noteId:found[0].id}
  }
  await reserve(call,key,{kind:'reply',target,body})
  return this.#write(opts,path,'POST',{body},data=>{
  const n=parse(note,data)
- ensure(n.author.id===this.botId&&n.body===body&&n.noteable_id===obj.id&&!n.system)
+ ensure(n.author.id===this.botId&&n.body===body&&n.noteable_id===obj.id&&n.noteable_type===type&&!n.system)
  return {noteId:n.id}
  })
  }
@@ -232,6 +238,7 @@ export class GitLabClient {
  }
  async publish(call:Invocation,policy:WorkBranch,changes:SourceFile[],reserve:Reserve,cas?:AtomicPublisher){
  const opts=this.#options(call)
+ ensure(call.scope.classification==='ordinary'&&!call.scope.child)
  ensure(cas?.atomicExpectedHead===true,'CAS_REQUIRED')
  const files=parse(patch,changes)
  ensure(files.every(f=>!f.content.includes(this.#token)),'BAD_INPUT')
@@ -240,6 +247,7 @@ export class GitLabClient {
  await this.#workHead(policy,opts)
  if(policy.repair){
  const {pipelineId,iid}=policy.repair
+ ensure(call.scope.route.kind==='mr'&&call.scope.route.threadId===iid&&call.scope.route.projectId===this.binding.projectId&&policy.repair.generation)
  const p=await this.getPipeline(pipelineId,policy.expected,opts)
  ensure(p.status==='failed'&&(await this.correlate(pipelineId,policy.expected,policy.name,opts)).iid===iid,'CONFLICT')
  }
@@ -255,6 +263,8 @@ export class GitLabClient {
  }
  async upsertMr(call:Invocation,policy:WorkBranch,title:string,description:string,reserve:Reserve){
  const opts=this.#options(call)
+ ensure(call.scope.classification==='ordinary'&&!call.scope.child)
+ ensure(!title.includes(this.#token)&&!description.includes(this.#token),'BAD_INPUT')
  await this.#workHead(policy,opts)
  const target=await this.#branch(policy.target,opts)
  ensure(target.protected&&target.commit.id===policy.targetSha,'CONFLICT')

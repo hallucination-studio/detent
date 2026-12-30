@@ -3,7 +3,7 @@ import {boundedBody,httpsOrigin} from './gitlab.js'
 import {ensure,label,parse,same,type Binding,type Invocation} from './scope.js'
 
 export const probeInput=z.strictObject({target:label,query:z.enum(['up','replicas','version','export'])})
-export const observation=z.strictObject({...probeInput.shape,status:z.enum(['pass','fail','unknown']),observedAt:z.iso.datetime(),sampleAt:z.iso.datetime().optional(),revision:label.optional(),maxAgeSeconds:z.int().positive(),provenance:z.enum(['prometheus','https'])})
+export const observation=z.strictObject({...probeInput.shape,status:z.enum(['pass','fail','unknown']),observedAt:z.iso.datetime(),sampleAt:z.iso.datetime().optional(),revision:label.optional(),maxAgeSeconds:z.int().positive(),minReplicas:z.int().positive().optional(),provenance:z.enum(['prometheus','https'])})
 export interface Inventory {
  binding:Binding
  origin:string
@@ -22,16 +22,19 @@ export async function prometheusProbe(call:Invocation,source:Inventory,args:z.in
  const after=parse(z.int().nonnegative(),item.afterMs)
  const min=parse(z.int().positive(),item.minReplicas)
  const signal=AbortSignal.any([call.signal,AbortSignal.timeout(5000)])
- const base={target,query,maxAgeSeconds,provenance:query==='export'?'https':'prometheus'}
+ const base={target,query,maxAgeSeconds,...(query==='replicas'?{minReplicas:min}:{}),provenance:query==='export'?'https':'prometheus'}
  const finish=(status:'unknown'|'fail'|'pass',sample?:number,actual?:string)=>parse(observation,{...base,status,observedAt:new Date(now()).toISOString(),...(sample===undefined?{}:{sampleAt:new Date(sample).toISOString()}),...(actual?{revision:actual}:{})})
  async function get(url:URL){
  await call.guard()
  const response=await (source.transport??fetch)(url,{redirect:'error',credentials:'omit',signal})
- return JSON.parse(await boundedBody(response,32768)) as unknown
+ const data:unknown=JSON.parse(await boundedBody(response,32768))
+ ensure(!signal.aborted,'CANCELLED')
+ await call.guard()
+ return data
  }
  try{
  if(query==='export'){
- ensure(item.probeOrigin)
+ ensure(item.probeOrigin&&now()>=after)
  for(const size of [3,137]){
  const url=new URL('/probes/export',httpsOrigin(item.probeOrigin))
  url.searchParams.set('fixture',String(size))
@@ -59,7 +62,7 @@ export async function prometheusProbe(call:Invocation,source:Inventory,args:z.in
  // The vector pair's first field is evaluation time. Only timestamp(metric)'s
  // VALUE identifies the underlying scrape.
  const stamp=await read('timestamp('+expr+')')
- ensure(sample.version===stamp.version)
+ ensure(sample.version===stamp.version&&stamp.value<=evaluation)
  oldest=Math.min(oldest,stamp.value*1000)
  ensure(stamp.value*1000<=now())
  if(key==='version'){actual=parse(label,sample.version);ok&&=actual===revision}
@@ -67,5 +70,5 @@ export async function prometheusProbe(call:Invocation,source:Inventory,args:z.in
  }
  if(oldest<after||now()-oldest>maxAgeSeconds*1000)return finish('unknown',oldest)
  return finish(ok?'pass':'fail',oldest,actual)
- }catch{return finish('unknown')}
+ }catch{await call.guard();return finish('unknown')}
 }

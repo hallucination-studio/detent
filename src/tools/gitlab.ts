@@ -56,7 +56,7 @@ export interface GitLabConfig extends Binding {
  hubBranch?:string
  mode?:'dev'|'production'
 }
-type Options={signal?:AbortSignal;guard?:Guard;method?:'POST'|'PUT';body?:Record<string,string>;trace?:boolean;page?:boolean}
+type Options={signal?:AbortSignal;guard?:Guard;method?:'POST'|'PUT';body?:Record<string,unknown>;trace?:boolean;page?:boolean}
 export class GitLabClient {
  readonly binding:Binding
  #token:string
@@ -75,16 +75,18 @@ export class GitLabClient {
  this.#fetch=transport
  }
  #clean(s:string){return redact(s.replaceAll(this.#token,'[redacted]'))}
- async #request(path:string,opts:Options={}){
+ async #requestRaw(path:string,opts:Options={}){
  const signal=AbortSignal.any([AbortSignal.timeout(10000),...(opts.signal?[opts.signal]:[])])
  const url=this.#root+path
  ensure(new URL(url).href.startsWith(this.#root)&&!url.includes(this.#token))
- const body=JSON.stringify(opts.body)
+ const body=opts.body===undefined?undefined:JSON.stringify(opts.body)
  ensure(!body?.includes(this.#token),'BAD_INPUT')
  await opts.guard?.()
  ensure(!signal.aborted,'CANCELLED')
- try{
  const response=await this.#fetch(url,{method:opts.method??'GET',headers:{'PRIVATE-TOKEN':this.#token,'Content-Type':'application/json'},body,signal,redirect:'error',credentials:'omit'})
+ return {response,signal}
+ }
+ async #parseResponse(response:Response,signal:AbortSignal,opts:Options){
  const raw=await boundedBody(response,opts.trace?262144:2097152)
  ensure(!signal.aborted,'CANCELLED')
  if(opts.trace)return this.#clean(raw).slice(-8192)
@@ -101,6 +103,11 @@ export class GitLabClient {
  ensure(!JSON.stringify(data).includes(this.#token),'UNAVAILABLE')
  if(opts.page)ensure(Array.isArray(data)&&data.length<100,'LIMIT')
  return data
+ }
+ async #request(path:string,opts:Options={}){
+ try{
+ const {response,signal}=await this.#requestRaw(path,opts)
+ return await this.#parseResponse(response,signal,opts)
  }catch(e){throw opts.method?new ToolError('EFFECT_UNKNOWN'):safeError(e)}
  }
  async membership(userId:string,opts:Pick<Options,'signal'|'guard'>={}){
@@ -191,6 +198,101 @@ export class GitLabClient {
  ensure(!work.protected&&target.protected,'CONFLICT')
  return {name:work.name,ownerId:this.botId,expected:work.commit.id,target:target.name,targetSha:target.commit.id}
  }
+ async ensureWorkBranch(call:Invocation,policy:WorkBranch):Promise<WorkBranch>{
+ const opts=this.#options(call)
+ ensure(call.scope.classification==='ordinary'&&!call.scope.child)
+ ensure(/^detent\/[a-zA-Z0-9_-]+$/.test(policy.name)&&policy.ownerId===this.botId&&policy.name!==policy.target,'BAD_INPUT')
+ const expected=parse(sha,policy.expected)
+ const targetSha=parse(sha,policy.targetSha)
+ const target=await this.#branch(policy.target,opts)
+ ensure(target.protected&&target.commit.id===targetSha,'CONFLICT')
+ const existing=await this.#tryBranch(policy.name,opts)
+ if(existing){
+ ensure(!existing.protected&&existing.commit.id===expected,'CONFLICT')
+ return {...policy,name:existing.name,ownerId:this.botId,expected:existing.commit.id,target:target.name,targetSha:target.commit.id}
+ }
+ // Bootstrap strictly at the admitted protected target SHA.
+ ensure(expected===targetSha,'CONFLICT')
+ await call.guard()
+ let created:Response
+ let signal:AbortSignal
+ try{
+ const res=await this.#requestRaw('repository/branches',{...opts,method:'POST',body:{branch:policy.name,ref:targetSha}})
+ created=res.response
+ signal=res.signal
+ }catch{throw new ToolError('EFFECT_UNKNOWN')}
+ // Concurrent branch creation race: re-read and verify expected SHA and unprotected state.
+ if(created.status===400||created.status===409){
+ await created.body?.cancel().catch(()=>{})
+ const reread=await this.#branch(policy.name,opts)
+ ensure(!reread.protected&&reread.commit.id===expected,'CONFLICT')
+ return {...policy,name:reread.name,ownerId:this.botId,expected:reread.commit.id,target:target.name,targetSha:target.commit.id}
+ }
+ if(!created.ok){
+ await created.body?.cancel().catch(()=>{})
+ throw new ToolError('EFFECT_UNKNOWN')
+ }
+ let data:unknown
+ try{data=await this.#parseResponse(created,signal,{...opts,method:'POST'})}catch{throw new ToolError('EFFECT_UNKNOWN')}
+ try{
+ const b=parse(branch,data)
+ ensure(b.name===policy.name&&!b.protected&&b.commit.id===targetSha)
+ return {...policy,name:b.name,ownerId:this.botId,expected:b.commit.id,target:target.name,targetSha:target.commit.id}
+ }catch{throw new ToolError('EFFECT_UNKNOWN')}
+ }
+ atomicPublisher():AtomicPublisher{
+ const client=this
+ return {
+ atomicExpectedHead:true,
+ async commit(input){
+ ensure(same(input.binding,client.binding))
+ ensure(/^detent\/[a-zA-Z0-9_-]+$/.test(input.branch),'BAD_INPUT')
+ ensure(input.ownerId===client.botId)
+ const expected=parse(sha,input.expected)
+ const files=parse(patch,input.files)
+ ensure(files.every(f=>!f.content.includes(client.#token)),'BAD_INPUT')
+ ensure(typeof input.key==='string'&&input.key.length>0&&input.key.length<=128&&!input.key.includes(client.#token)&&safeText(input.key)===input.key,'BAD_INPUT')
+ const opts={signal:input.signal}
+ const head=await client.#branch(input.branch,opts)
+ ensure(!head.protected&&head.commit.id===expected,'CONFLICT')
+ const tree=await client.#tree(expected,opts)
+ const existingPaths=new Set(tree.map(t=>t.path))
+ const actions:Array<Record<string,string>>=[]
+ for(const f of files){
+ ensure(!tree.some(t=>t.path.toLowerCase()===f.path.toLowerCase()&&t.path!==f.path),'CONFLICT')
+ // GitLab REST Commits API cannot enforce last_commit_id / expected-head preconditions
+ // for file creation on an existing branch; fail closed instead of relying on post-commit parent checks.
+ ensure(existingPaths.has(f.path),'CAS_REQUIRED')
+ const meta=parse(z.object({file_path:filePath,last_commit_id:sha}),await client.#request('repository/files/'+enc(f.path)+query({ref:expected}),opts))
+ ensure(meta.file_path===f.path,'CONFLICT')
+ actions.push({action:'update',file_path:f.path,content:f.content,encoding:'text',last_commit_id:meta.last_commit_id})
+ }
+ const result=await client.#write(opts,'repository/commits','POST',{
+ branch:input.branch,
+ commit_message:'detent: '+input.key,
+ actions,
+ },data=>{
+ const committed=parse(z.object({id:sha,parent_ids:z.array(sha)}),data)
+ ensure(committed.id!==expected&&committed.parent_ids.length===1&&committed.parent_ids[0]===expected)
+ return {branch:input.branch,old:expected,sha:committed.id}
+ })
+ return result
+ },
+ }
+ }
+ async #tryBranch(name:string,opts:Options){
+ const parsed=parse(ref,name)
+ try{
+ const {response,signal}=await this.#requestRaw('repository/branches/'+enc(parsed),opts)
+ if(response.status===404&&!response.redirected){
+ await response.body?.cancel().catch(()=>{})
+ return null
+ }
+ const b=parse(branch,await this.#parseResponse(response,signal,opts))
+ ensure(b.name===name,'CONFLICT')
+ return b
+ }catch(e){throw safeError(e)}
+ }
  async #branch(name:string,opts:Options){
  const b=parse(branch,await this.#request('repository/branches/'+enc(parse(ref,name)),opts))
  ensure(b.name===name,'CONFLICT')
@@ -255,8 +357,8 @@ export class GitLabClient {
  async trace(call:Invocation,pipelineId:string,expected:string,jobId:string){
  const opts=this.#options(call)
  const p=await this.getPipeline(pipelineId,expected,opts)
- const job=parse(z.object({id,pipeline,commit:z.object({id:sha}),status:z.literal('failed')}),await this.#request('jobs/'+iidSchema(jobId),opts))
- ensure(job.id===jobId&&job.pipeline.id===p.id&&job.pipeline.project_id===p.project_id&&job.pipeline.sha===expected&&job.commit.id===expected,'CONFLICT')
+ const job=parse(z.object({id,pipeline:pipeline.partial({ref:true}).required({id:true,project_id:true,sha:true}),commit:z.object({id:sha}),status:z.literal('failed')}),await this.#request('jobs/'+iidSchema(jobId),opts))
+ ensure(job.id===jobId&&job.pipeline.id===p.id&&job.pipeline.project_id===p.project_id&&job.pipeline.sha===expected&&job.commit.id===expected&&(!job.pipeline.ref||job.pipeline.ref===p.ref),'CONFLICT')
  return {jobId,sha:expected,trace:parse(z.string(),await this.#request('jobs/'+jobId+'/trace',{...opts,trace:true}))}
  }
  async reply(call:Invocation,text:string,reserve:Reserve){
@@ -285,7 +387,7 @@ export class GitLabClient {
  return {noteId:n.id}
  })
  }
- async #write<T>(opts:Options,path:string,method:'POST'|'PUT',body:Record<string,string>,validate:(data:unknown)=>T){
+ async #write<T>(opts:Options,path:string,method:'POST'|'PUT',body:Record<string,unknown>,validate:(data:unknown)=>T){
  const data=await this.#request(path,{...opts,method,body})
  try{return validate(data)}catch{throw new ToolError('EFFECT_UNKNOWN')}
  }

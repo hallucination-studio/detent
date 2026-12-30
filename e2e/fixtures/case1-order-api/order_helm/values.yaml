@@ -1,0 +1,6 @@
+version: v1.0.0
+image: ""
+digest: ""
+build: ""
+request_timeout_seconds: 10
+simulate_export_500: false

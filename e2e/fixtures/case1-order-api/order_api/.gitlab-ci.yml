@@ -1,0 +1,88 @@
+verify:
+  variables:
+    GIT_DEPTH: "0"
+  script:
+    - |
+      set -eu
+      python3 -B -m unittest discover -s tests
+      if [ "$CI_COMMIT_BRANCH" = dev ]; then
+        git fetch origin main
+        git merge-base --is-ancestor FETCH_HEAD "$CI_COMMIT_SHA"
+        git diff --exit-code --no-renames FETCH_HEAD "$CI_COMMIT_SHA" -- .gitlab-ci.yml >/dev/null || { echo "promotion blocked: CI policy changed"; exit 1; }
+      fi
+      if [ "$CI_COMMIT_BRANCH" != main ] && [ "$CI_COMMIT_BRANCH" != dev ]; then
+        # A regression independent of the issue's positive export examples.
+        python3 -B - <<'PY'
+      from src.app import export
+      import hashlib
+      for size in (3, 100, 101, 137):
+          expected = b"".join(b"item-%d\n" % n for n in range(size))
+          data = export(size)
+          assert data.count(b"\n") == size and data == expected
+          assert hashlib.sha256(data).digest() == hashlib.sha256(expected).digest()
+      try:
+          export(-1)
+      except ValueError:
+          print("negative count rejected")
+      else:
+          raise AssertionError("ORDER_NEGATIVE_COUNT: export(-1) must raise ValueError")
+      PY
+      fi
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
+release:
+  tags: [order-release]
+  resource_group: order_prod
+  environment: order_prod
+  interruptible: false
+  retry: 0
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE == "api"'
+      when: manual
+      allow_failure: false
+  script:
+    - |
+      set -eu
+      test "$CI_COMMIT_REF_PROTECTED" = true
+      test "$CI_COMMIT_BRANCH" = main
+      test "$CI_PIPELINE_SOURCE" = api
+      test "$CI_ENVIRONMENT_NAME" = order_prod
+      api="$CI_API_V4_URL/projects/$CI_PROJECT_ID"
+      read_api() {
+        curl -fsS --max-time 10 --header "PRIVATE-TOKEN: $ORDER_READ_API" "$1"
+      }
+      authorize_apply() {
+        test -z "${CI_DEPLOY_FREEZE:-}" || return 1
+        head=$(read_api "$api/repository/branches/main") || return 1
+        echo "$head" | jq -e --arg sha "$CI_COMMIT_SHA" '.protected and .commit.id == $sha' >/dev/null || return 1
+        gates=$(read_api "$api/pipelines?ref=main&sha=$CI_COMMIT_SHA&source=push&order_by=id&sort=desc") || return 1
+        echo "$gates" | jq -e --arg sha "$CI_COMMIT_SHA" '.[0] | .sha == $sha and .ref == "main" and .source == "push" and .status == "success"' >/dev/null || return 1
+        freezes=$(read_api "$api/freeze_periods") || return 1
+        echo "$freezes" | jq -e '. == []' >/dev/null || return 1
+        flag=$(read_api "$api/variables/ORDER_FREEZE") || return 1
+        echo "$flag" | jq -e '.protected and .value == "off"' >/dev/null || return 1
+      }
+      authorize_apply
+      version=$(cat VERSION)
+      case "$version" in v1.1.0|v1.1.1) ;; *) exit 1 ;; esac
+      test "$(git rev-parse HEAD)" = "$CI_COMMIT_SHA"
+      echo "$ORDER_PYTHON_IMAGE" | grep -Eq '^[a-z0-9./:-]+@sha256:[0-9a-f]{64}$'
+      image="$CI_REGISTRY_IMAGE/order-api"
+      docker build --network=none -t "$image:$CI_COMMIT_SHA" -f - . <<EOF
+      FROM $ORDER_PYTHON_IMAGE
+      COPY src/app.py /app.py
+      ENV BUILD_SHA=$CI_COMMIT_SHA
+      USER 65534
+      CMD ["python3","-B","/app.py"]
+      EOF
+      authorize_apply
+      docker push "$image:$CI_COMMIT_SHA" >push.log
+      digest=$(awk '/digest: sha256:/ {print $3}' push.log)
+      echo "$digest" | grep -Eq '^sha256:[0-9a-f]{64}$'
+      tags=$(read_api "$api/repository/tags?search=^$version$")
+      echo "$tags" | jq -e '. == []' >/dev/null
+      authorize_apply
+      curl -fsS --max-time 30 --header "PRIVATE-TOKEN: $ORDER_RELEASE_API" \
+        --data-urlencode "tag_name=$version" --data-urlencode "ref=$CI_COMMIT_SHA" \
+        --data-urlencode "name=$version" --data-urlencode "description=$image@$digest" \
+        "$api/releases" >/dev/null

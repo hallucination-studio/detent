@@ -1,0 +1,41 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: order-api
+  annotations:
+    detent/revision: {{ required "approved revision" .Values.revision | quote }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels: {app: order-api}
+  template:
+    metadata:
+      labels: {app: order-api}
+    spec:
+      automountServiceAccountToken: false
+      imagePullSecrets: [{name: order-package}]
+      containers:
+        - name: order-api
+          image: "{{ required "registry" .Values.image }}@{{ required "digest" .Values.digest }}"
+          readinessProbe:
+            httpGet: {path: /healthz, port: 8081}
+            periodSeconds: 2
+          env:
+            - name: VERSION
+              value: {{ .Values.version | quote }}
+            - name: IMAGE_DIGEST
+              value: {{ .Values.digest | quote }}
+            - name: REQUEST_TIMEOUT_SECONDS
+              value: {{ .Values.request_timeout_seconds | quote }}
+            - name: ORDER_SIMULATE_EXPORT_500
+              value: {{ ternary "1" "0" .Values.simulate_export_500 | quote }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: order-api
+spec:
+  type: NodePort
+  selector: {app: order-api}
+  ports:
+    - {port: 8081, targetPort: 8081, nodePort: 30081}

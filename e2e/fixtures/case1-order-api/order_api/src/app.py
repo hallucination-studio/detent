@@ -33,14 +33,18 @@ class Handler(BaseHTTPRequestHandler):
             data = export(size)
             result = dict(version=version, rows=data.decode().splitlines(), count=data.count(b"\n"), checksum=hashlib.sha256(data).hexdigest())
         elif self.path == "/healthz":
-            result = dict(version=version, request_timeout_seconds=timeout, build=os.environ["BUILD_SHA"], image=os.environ["IMAGE_DIGEST"])
+            result = dict(
+                version=version,
+                request_timeout_seconds=timeout,
+                pid=os.getpid(),
+                build=os.environ.get("BUILD_SHA", ""),
+                image=os.environ.get("IMAGE_DIGEST", ""),
+            )
         elif self.path == "/metrics":
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; version=0.0.4")
             self.end_headers()
-            self.wfile.write((f'detent_build_info{{version="{version}"}} 1\n'
-                              f'detent_ready_replicas 1\n'
-                              f'order_api_info{{version="{version}"}} 1\n'
+            self.wfile.write((f'order_api_info{{version="{version}"}} 1\n'
                               f'order_api_request_timeout_seconds {timeout}\n'
                               'order_api_healthy 1\n').encode())
             return

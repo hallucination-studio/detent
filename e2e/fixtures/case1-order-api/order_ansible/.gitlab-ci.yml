@@ -4,7 +4,6 @@ verify:
   script:
     - ansible-playbook -i inventory.ini playbooks/order_tuning.yml --syntax-check
 apply:
-  tags: [order-node1]
   resource_group: order_prod
   environment: order_prod
   interruptible: false
@@ -27,13 +26,36 @@ apply:
       authorize_apply() {
         test -z "${CI_DEPLOY_FREEZE:-}" || return 1
         head=$(read_api "$api/repository/branches/main") || return 1
-        echo "$head" | jq -e --arg sha "$CI_COMMIT_SHA" '.protected and .commit.id == $sha' >/dev/null || return 1
+        python3 -B - "$head" "$CI_COMMIT_SHA" <<'PY' || return 1
+      import json, sys
+      data = json.loads(sys.argv[1])
+      sha = sys.argv[2]
+      assert isinstance(data, dict) and data.get("protected") is True
+      commit = data.get("commit")
+      assert isinstance(commit, dict) and commit.get("id") == sha
+      PY
         gates=$(read_api "$api/pipelines?ref=main&sha=$CI_COMMIT_SHA&source=push&order_by=id&sort=desc") || return 1
-        echo "$gates" | jq -e --arg sha "$CI_COMMIT_SHA" '.[0] | .sha == $sha and .ref == "main" and .source == "push" and .status == "success"' >/dev/null || return 1
+        python3 -B - "$gates" "$CI_COMMIT_SHA" <<'PY' || return 1
+      import json, sys
+      data = json.loads(sys.argv[1])
+      sha = sys.argv[2]
+      assert isinstance(data, list) and len(data) > 0
+      head = data[0]
+      assert isinstance(head, dict)
+      assert head.get("sha") == sha and head.get("ref") == "main" and head.get("source") == "push" and head.get("status") == "success"
+      PY
         freezes=$(read_api "$api/freeze_periods") || return 1
-        echo "$freezes" | jq -e '. == []' >/dev/null || return 1
+        python3 -B - "$freezes" <<'PY' || return 1
+      import json, sys
+      data = json.loads(sys.argv[1])
+      assert data == []
+      PY
         flag=$(read_api "$api/variables/ORDER_FREEZE") || return 1
-        echo "$flag" | jq -e '.protected and .value == "off"' >/dev/null || return 1
+        python3 -B - "$flag" <<'PY' || return 1
+      import json, sys
+      data = json.loads(sys.argv[1])
+      assert isinstance(data, dict) and data.get("protected") is True and data.get("value") == "off"
+      PY
       }
       authorize_apply
       export ANSIBLE_HOST_KEY_CHECKING=True

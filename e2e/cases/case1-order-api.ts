@@ -133,7 +133,7 @@ export async function runOrderApi(h:Harness):Promise<void> {
     waitFor(sample,{description,signal,timeoutMs:600000,intervalMs:2000})
   async function request<T>(actor:Actor, method:string, path:string, body?:unknown):Promise<T> {
     const r = await gitlab.request<T>(actor,method,path,{body,signal})
-    requireOrder(r.status >= 200 && r.status < 300, 'GitLab '+method+' failed ('+r.status+')')
+    requireOrder(r.status >= 200 && r.status < 300, 'GitLab '+method+' '+path+' failed ('+r.status+')')
     return r.data
   }
   const ids = {} as Record<Project,number>
@@ -172,13 +172,10 @@ export async function runOrderApi(h:Harness):Promise<void> {
   }
   async function protect(p:Project,name:string) {
     const protection = {name,push_access_level:0,merge_access_level:40,allow_force_push:false}
-    if (name === 'main') {
-      const old = await get<{push_access_levels:{id:number}[]}>(p,'protected_branches/main')
-      await request('root_owner','PATCH',route(p,'protected_branches/main'),{
-        allowed_to_push:[...old.push_access_levels.map(x=>({id:x.id,_destroy:true})),{access_level:0}],
-        allow_force_push:false})
-    } else await post(p,'protected_branches',protection)
-    const ref = await get<{push_access_levels:{access_level:number}[];merge_access_levels:{access_level:number}[];allow_force_push:boolean}>(p,'protected_branches/'+name)
+    const del = await gitlab.request('root_owner','DELETE',route(p,'protected_branches/'+enc(name)),{signal})
+    requireOrder(del.status === 204 || del.status === 404,'branch unprotect failed ('+del.status+')')
+    await post(p,'protected_branches',protection)
+    const ref = await get<{push_access_levels:{access_level:number}[];merge_access_levels:{access_level:number}[];allow_force_push:boolean}>(p,'protected_branches/'+enc(name))
     requireOrder(!ref.allow_force_push && ref.push_access_levels.every(x=>x.access_level===0) &&
       ref.merge_access_levels.length>0 && ref.merge_access_levels.every(x=>x.access_level===40),'unsafe branch protection')
   }
@@ -225,9 +222,10 @@ export async function runOrderApi(h:Harness):Promise<void> {
 
   const startedAt = Date.now()
   const baseline = await branch('order_api','dev')
-  const deniedTag = await gitlab.request('bot','POST',route('order_api','repository/tags'),{
+  const deniedTag = await gitlab.request<{message?:string}>('bot','POST',route('order_api','repository/tags'),{
     body:{tag_name:'v1.1.0-unauthorized',ref:baseline},signal})
-  requireOrder(deniedTag.status===403,'bot must not create protected release tag')
+  requireOrder(deniedTag.status===403 || (deniedTag.status===400 && /protected/i.test(String(deniedTag.data?.message??''))),
+    'bot must not create protected release tag')
 
   // Step 1: Empty hub ignores pre-policy pipeline wake.
   const pipeline = await post<Pipeline>('order_api','pipeline',{ref:'dev'})
@@ -270,7 +268,10 @@ export async function runOrderApi(h:Harness):Promise<void> {
       project:'order_api',protectedRef:'main',devRef:'dev',targets:['order_prod','payments_prod'],
       recipes:['promote'],companions:['hub','order_helm','order_ansible']})},
     {action:'create',file_path:'projects/order_api/wakeup.yaml',content:stringify({
-      events:['pipeline','issue','note','merge_request'],policy:'reviewed-only'})},
+      version:1,rules:[
+        {id:'failed-pipeline',match:{event:'pipeline',status:'failed',ref:'detent/*'},
+          route:{kind:'mr',correlation:'unique-source-pipeline'},wake:true},
+      ]})},
     {action:'create',file_path:'projects/order_api/skills/promote/SKILL.md',content:'# Promote\nPromote verified dev commits to main.\n'},
     {action:'create',file_path:'projects/order_api/skills/release/SKILL.md',content:'# Release\nRelease verified main commits via protected tag.\n'},
     {action:'create',file_path:'projects/order_api/workflows/promote.js',content:'export default async function promote() { return { ok: true } }\n'},

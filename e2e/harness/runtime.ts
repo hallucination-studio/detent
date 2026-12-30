@@ -245,6 +245,8 @@ export async function prepareStartEnv(options: {
   const env: NodeJS.ProcessEnv = {
     ...merged,
     DETENT_MODEL_API_KEY_ENV: apiKeyEnv,
+    ...(merged.DETENT_MODEL_BASE_URL || !merged.DEEPSEEK_BASE_URL ? {} : { DETENT_MODEL_BASE_URL: merged.DEEPSEEK_BASE_URL }),
+    ...(merged.DETENT_MODEL || !merged.DETENT_MODEL_NAME ? {} : { DETENT_MODEL: merged.DETENT_MODEL_NAME }),
     DETENT_PROMETHEUS_URL: merged.DETENT_PROMETHEUS_URL || merged.PROMETHEUS_URL || options.stack.prometheusOrigin,
     DETENT_MODE: merged.DETENT_MODE || 'dev',
     DETENT_PORT: options.inputEnv.DETENT_PORT || String(options.stack.ports.localWebhook),

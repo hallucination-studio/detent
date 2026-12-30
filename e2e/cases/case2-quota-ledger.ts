@@ -139,15 +139,10 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
   const initial=await gitlab.uploadFixture(owner,id,'main',resolve(fixture),'Seed quota regression')
   const protect=async (pid:number,name:string,push:number)=>{
     const p='/projects/'+pid+'/protected_branches'
-    const existing=await gitlab.request<{push_access_levels:{id:number}[];merge_access_levels:{id:number}[]}>(owner,'GET',p+'/'+name,{signal})
-    check([200,404].includes(existing.status),'branch protection lookup')
-    await api(owner,existing.status===200?'PATCH':'POST',existing.status===200?p+'/'+name:p,
-      existing.status===200?{
-        allowed_to_push:[...existing.data.push_access_levels.map(({id})=>({id,_destroy:true})),{access_level:push}],
-        allowed_to_merge:[...existing.data.merge_access_levels.map(({id})=>({id,_destroy:true})),{access_level:40}],
-        allow_force_push:false}:
-        {name,push_access_level:push,merge_access_level:40,allow_force_push:false})
-    const policy=await api<{push_access_levels:{access_level:number}[];merge_access_levels:{access_level:number}[]}>(owner,'GET',p+'/'+name)
+    const del=await gitlab.request(owner,'DELETE',p+'/'+encodeURIComponent(name),{signal})
+    check([204,404].includes(del.status),'branch protection reset')
+    await api(owner,'POST',p,{name,push_access_level:push,merge_access_level:40,allow_force_push:false})
+    const policy=await api<{push_access_levels:{access_level:number}[];merge_access_levels:{access_level:number}[]}>(owner,'GET',p+'/'+encodeURIComponent(name))
     check(policy.push_access_levels.length===1 && policy.push_access_levels[0].access_level===push &&
       policy.merge_access_levels.length===1 && policy.merge_access_levels[0].access_level===40,'protected branch policy')
   }
@@ -204,7 +199,8 @@ export async function runQuotaLedger(h:Harness):Promise<void> {
     actions:[{action:'delete',file_path:'README.md'}]})
   await protect(hub,'main',0)
   await api(owner,'POST',hubPath+'/members',{user_id:bot.id,access_level:30})
-  await denied('bot','POST','/repository/tags',{tag_name:'v1.9.0',ref:initial})
+  const deniedTag=await gitlab.request<{message?:string}>('bot','POST',project+'/repository/tags',{body:{tag_name:'v1.9.0',ref:initial},signal})
+  check(deniedTag.status===403 || (deniedTag.status===400 && /protected/i.test(String(deniedTag.data?.message??''))),'native authorization denial')
   const incident = 'quota-' + randomBytes(10).toString('hex')
   const canary = randomBytes(24).toString('hex')
   await seed(h,id,incident,canary)

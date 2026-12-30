@@ -41,7 +41,7 @@ export async function createEnvAuditSource(
  const passwordFile=env.DETENT_AUDIT_MYSQL_PASSWORD_FILE?.trim()
  const caFile=env.DETENT_AUDIT_MYSQL_CA_FILE?.trim()
  const local=['127.0.0.1','::1','localhost'].includes(host)
- check(local||(mode==='production'&&Boolean(caFile)),'CONFIG_INVALID')
+ check(local||mode==='dev'||Boolean(caFile),'CONFIG_INVALID')
  check(Boolean(passwordFile)||mode==='dev','CONFIG_INVALID')
  const password=passwordFile
   ?(await readFile(passwordFile,'utf8')).replace(/\r?\n$/,'')

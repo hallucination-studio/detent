@@ -29,7 +29,7 @@ verify:
       PY
       fi
   rules:
-    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
+    - if: '($CI_PIPELINE_SOURCE == "push" || $CI_PIPELINE_SOURCE == "api") && $CI_COMMIT_BRANCH'
 release:
   tags: [order-release]
   resource_group: order_prod

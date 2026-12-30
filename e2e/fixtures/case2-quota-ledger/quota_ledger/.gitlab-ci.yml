@@ -29,7 +29,7 @@ build:
 rollout:
   stage: apply
   resource_group: quota-production
-  environment: production
+  environment: quota-production
   interruptible: false
   retry: 0
   timeout: 5m

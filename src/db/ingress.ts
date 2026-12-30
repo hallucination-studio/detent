@@ -25,9 +25,10 @@ export function ingress(tx:Transaction) {
         const count=await db.run(`INSERT INTO ingress_event
           (installation_id,project_id,dedup_key,instance_id,project_key,body_digest,kind,origin,actor_id,payload,received_at,available_at)
           VALUES(?,?,?,?,?,?,?,?,?,?,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE id=id`,values)
-        const [row]=await db.rows('SELECT id,body_digest,state FROM ingress_event WHERE installation_id=? AND project_id=? AND dedup_key=? FOR UPDATE',key)
+        const [row]=await db.rows('SELECT id,body_digest,state,payload FROM ingress_event WHERE installation_id=? AND project_id=? AND dedup_key=? FOR UPDATE',key)
         check(row,'missing_event')
-        const conflict=!hash.equals(row.body_digest)
+        const conflict=!hash.equals(row.body_digest) || (count===0 && bodyDigest!==undefined &&
+          !fingerprint(decode(row.payload) as unknown as Envelope).equals(fingerprint(envelope)))
         if(conflict) await db.run('UPDATE ingress_event SET conflicted=TRUE WHERE id=?',[row.id])
         return {eventId:BigInt(row.id),duplicate:count===0,conflict,state:String(row.state)}
       })
@@ -68,7 +69,7 @@ export function ingress(tx:Transaction) {
         check(route && route.project_key===event.project_key && route.classification===classification &&
           (options.replyBinding===undefined || encode(decode(route.reply_binding))===binding),'scope_mismatch')
         const coalesce=options.coalesce && ['webhook','ci','monitor'].includes(event.origin)
-          ? digest(encode([event.kind,event.origin,env.providerObject,decision.revision])):null
+          ? digest(encode([event.installation_id,event.kind,event.origin,env.providerObject,decision.revision])):null
         await db.run('INSERT INTO wake_delivery(route_id,event_id,available_at,coalesce_key) VALUES(?,?,UTC_TIMESTAMP(6),?)',[route.id,eventId,coalesce])
         await db.run('UPDATE thread_route SET ready_at=COALESCE(ready_at,UTC_TIMESTAMP(6)) WHERE id=?',[route.id])
         await db.run("UPDATE ingress_event SET state='queued',reason=NULL,policy_sha=? WHERE id=?",[bounded(decision.revision),eventId])

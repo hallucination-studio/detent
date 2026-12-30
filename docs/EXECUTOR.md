@@ -4,7 +4,7 @@
 
 ## L1 Keyring 留在宿主
 
-`executor/keyring/` 读取 `DETENT_KEYRING_FILE` 或 `DETENT_KEYRING`。`KeyringConfig.services` 中的 `id` 唯一。由宿主配置地址、身份、密级和可用范围。下面的 YAML 可作为文件配置，令牌由宿主环境提供。
+`executor/keyring/` 读取 `DETENT_KEYRING_FILE` 或 `DETENT_KEYRING`。`KeyringConfig.services` 中的 `id` 唯一。由宿主配置地址、身份、密级和可用范围。使用文件配置时，执行端收到 `SIGHUP` 会重新加载 Keyring，失败时保留原配置。在途请求按开始和输出时的凭据共同脱敏。下面的 YAML 可作为文件配置，令牌由宿主环境提供。
 
 ```yaml
 services:
@@ -50,7 +50,7 @@ CLI 服务显式设置 `allowBundle: true` 后接收 1 至 256 个文件，解�
 
 设置 `containerImage` 后由 `dockerBin`（默认 `/usr/bin/docker`）同步启动本地已有镜像，入口为 `binary`。`containerNetwork` 可选 `none`、`bridge`（默认）或 `host`。目录只读挂到 `/workspace`，环境变量按名称传递。无容器时，文件权限为 0400 或 0500，工作目录优先使用服务的 `cwd`。宿主文件权限无法隔离同一用户。仅为能安全处理不可信目录、已有只读身份的工具开放自动读取。
 
-`push_files` 要求调用方提供 `repo`、`branch`、`baseSha`、`commitMessage` 和 `changes`。每项变更包含 `path` 和 `content`，删除时用 `null`，可另给 `encoding` 和 `mode`。自动执行时基线过期返回 `STALE`，自动读取遇到无效响应返回 `INVALID_RESPONSE`。发送结果不明时只查证，原始错误留在可信端。
+`push_files` 要求调用方提供 `repo`、`branch`、`baseSha`、`commitMessage` 和 `changes`。每项变更包含 `path` 和 `content`，删除时用 `null`，可另给 `encoding` 和 `mode`。该操作始终进入 `GATED`。发送结果不明时只查证，原始错误留在可信端。
 
 SSH 支持 `static-key` 和 `http-minted-ephemeral`。后者按 `issuerServiceId` 找到签发服务，向 `mintPath` 发出 POST，通过 `usernamePath` 与 `passwordPaths` 取临时身份。`maxTtlSeconds` 默认 60，最高 300。例如 JumpServer KoKo 换票在宿主内存中完成。临时口令不得进入 Lab、提案、日志或卡片。`requireHostKey` 默认 `false`，显式设为 `true` 时要求配置 `hostKey`。
 
@@ -110,7 +110,7 @@ SSH 和 CLI 的 `--read-only` 仅作为请求意图提示；真正是否只读�
 `DETENT_AUTHORITY_MODE=auto` 按提案所属通道核验，允许同时启用 GitLab 与显式开启的本机 CLI。固定单一来源可指定 `gitlab` 或 `cli`。
 
 1. **人类决定。** 可信通道把提案绑定到原讨论串与根消息（HMAC 签名内含 `proposalId` 和 `turnRef`，无需短码）。执行端独立核实决定来源、审批人强身份和受众，对照 `eligibleApprovers` 与 `minApprovers` 去重记票。`authorizeVote` 达到票数才签发 `grantId`。达到票数前，可信通道核验拒绝者后调用 `rejectVote`（也可通过经执行端认证的 `POST /proposals/:id/reject` 提交 `{"approver":"…"}`）。拒绝与授权共用投票锁，拒绝后人类和策略均无法授权。
-2. **显式委托。** 仅对生效 `governance.yaml` 中明确的 `autoApprove` 规则调用 `authorizeByPolicy`。例如 `gitlab_mr_merge` 约束项目、仓库、源分支、目标分支、流水线、必需作业和允许路径。独立核对实际 SHA、冲突与检查结果。`http_rule` 限定服务、方法与路径前缀，默认要求预检。工作分支原有 `AUTO` 分类优先。自动授权仍在 `GATED` 内，授权和发送前分别实时复核规则。默认由网关在本次调用中完成授权和执行，直接返回 `autoApproved: true` 和 `receipt`。需要人工批准的提案在本轮结束后直接生成批准卡。
+2. **显式委托。** 仅对生效 `governance.yaml` 中明确的 `autoApprove` 规则调用 `authorizeByPolicy`。例如 `gitlab_mr_merge` 约束项目、仓库、源分支、目标分支、流水线、必需作业和允许路径。独立核对实际 SHA、冲突与检查结果。必需作业全部查到成功记录后即可停止翻页。限定路径时逐页核对新旧路径，跳页、超过 100 页仍未读完或差异数不符时不能自动批准。`http_rule` 限定服务、方法与路径前缀，默认要求预检。自动授权仍在 `GATED` 内，授权和发送前分别实时复核规则。默认由网关在本次调用中完成授权和执行，直接返回 `autoApproved: true` 和 `receipt`。需要人工批准的提案在本轮结束后直接生成批准卡。
 3. **执行一次。** `commit(id, grantId)` 只接收冻结记录引用与一次性授权。复核摘要、期限、基线、预算、围栏和止血代次。先持久化发送边界，确认后才允许发出请求。模型、Lab 脚本、复制的卡片和历史会话都不能代投票或直接消费授权。
 
 ## 回执和断线查证

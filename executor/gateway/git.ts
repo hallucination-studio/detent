@@ -44,17 +44,18 @@ async function readObject(s: Service<'git'>, path: string) {
   return record(result.data);
 }
 
-async function readPages(s: Service<'git'>, path: string) {
-  const rows: Fields[] = [];
+async function* readPages(s: Service<'git'>, path: string) {
   for (let page = 1; page <= 100; page++) {
     const result = await api(s, path, {}, 'GET', undefined, { per_page: '100', page: String(page) });
     if (result.status !== 200 || !Array.isArray(result.data)) throw Error('GIT_READ_FAILED');
-    rows.push(...result.data.map(record));
     const next = result.headers?.get('x-next-page');
-    if (next === '' || !next && result.data.length < 100 || result.data.length === 0) return rows;
-    if (next && Number(next) !== page + 1) return rows;
+    const current = result.headers?.get('x-page');
+    if (current && current !== String(page) || next && (next !== String(page + 1) || !result.data.length))
+      throw Error('GIT_READ_FAILED');
+    yield result.data as unknown[];
+    if (next === '' || !next && result.data.length < 100) return;
   }
-  return rows;
+  throw Error('GIT_READ_FAILED');
 }
 
 async function mergeBaseline(s: Service<'git'>, req: Merge) {
@@ -88,15 +89,28 @@ export async function verifyMergeRule(s: Service<'git'>, req: Merge, rule: Rule,
     if (pipeline.status !== 'success' || pipeline.sha !== req.expectedSourceSha ||
         pipeline.id !== undefined && pipeline.id !== head.id) return false;
     if (rule.requiredJobs?.length) {
-      const jobs = await readPages(s, path + '/jobs');
-      if (!rule.requiredJobs.every(name => jobs.some(j => j.name === name && j.status === 'success'))) return false;
+      const missing = new Set(rule.requiredJobs);
+      for await (const jobs of readPages(s, path + '/jobs')) {
+        for (const job of jobs) {
+          const { name, status } = record(job);
+          if (status === 'success' && typeof name === 'string') missing.delete(name);
+        }
+        if (!missing.size) break;
+      }
+      if (missing.size) return false;
     }
   }
-  if (rule.allowedPaths) {
-    const diffs = await readPages(s, root + '/merge_requests/' + req.mrIid + '/diffs');
-    if (!diffs.length || mr.changes_count !== undefined && Number(mr.changes_count) !== diffs.length ||
-        !diffs.every(d => [d.new_path, d.old_path].every(p => typeof p === 'string' && allowsPath(rule.allowedPaths!, p))))
-      return false;
+  const { allowedPaths } = rule;
+  if (allowedPaths) {
+    let count = 0;
+    for await (const diffs of readPages(s, root + '/merge_requests/' + req.mrIid + '/diffs')) {
+      for (const diff of diffs) {
+        const { new_path, old_path } = record(diff);
+        if (![new_path, old_path].every(p => typeof p === 'string' && allowsPath(allowedPaths, p))) return false;
+        count++;
+      }
+    }
+    if (!count || mr.changes_count !== undefined && Number(mr.changes_count) !== count) return false;
   }
   return true;
 }

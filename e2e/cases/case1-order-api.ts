@@ -89,13 +89,10 @@ async function promote(v:Verifier) {
   const diffs = await v.api(app,v.path(positive) + '/diffs');
   assert(diffs.length && diffs.every((d:{new_path:string}) => /^(src|tests)\//.test(d.new_path)));
   const delegated = await v.wait('delegated settlement',async () => {
-    for (const w of await v.wakeups('APPROVAL_SETTLED')) {
-      if (w.payload.receipt?.status !== 'confirmed') continue;
-      const p = await v.h.gateway.proposal(w.payload.proposalId);
+    for (const p of await v.settledGitProposals(app,['merge_mr'])) {
       const r = p.frozenRequest;
       if (r.carrier === 'git' && r.action === 'merge_mr' && r.mrIid === positive.iid &&
-        String(r.repo) === String(v.h.projects[app]) && p.autoApproveEligible &&
-        (await v.h.gateway.thread(p.id))?.id === 'policy/' + p.autoApproveRuleId) return p.id;
+          r.expectedSourceSha === merged.sha && p.autoApproveEligible) return p.id;
     }
   });
   const policy = await v.queryGrants(await v.h.gateway.proposal(delegated));

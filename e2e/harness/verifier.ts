@@ -4,7 +4,6 @@ import { createHash, createHmac } from 'node:crypto';
 import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import type { RowDataPacket } from 'mysql2/promise';
 import { parse } from 'yaml';
-import { partition } from '../../channels/colleague.ts';
 import { verifyReply } from '../../gitlab/src/index.ts';
 import { hubGovernanceSchema, matchesBranchPattern, type ActionProposal } from '../../executor/contracts.ts';
 import { matchesRepoIdentity, normalizeRepoKey, type RepoAliases } from '../../executor/gateway/classifier.ts';
@@ -351,11 +350,9 @@ export class Verifier {
           const grants = await this.queryGrants(p);
           assert.equal(grants.length,1);
           const grant = grants[0];
-          if (grant.authorization === 'policy') assert.equal(grant.approver_id,'jev:' + owner);
-          else {
-            assert.equal(grant.approver_id,owner);
-            assert.equal(manual.get(p.id),String(r.repo));
-          }
+          assert.equal(grant.authorization,'gitlab');
+          assert.equal(grant.approver_id,owner);
+          assert.equal(manual.get(p.id),String(r.repo));
           await this.confirmed(p);
           approvedRepos.add(repo);
         }
@@ -380,10 +377,10 @@ export class Verifier {
         ".webhook_inbox WHERE source='gitlab' AND attempts>0");
       let delivered = false;
       for (const r of rows) {
-        const { event } = JSON.parse(r.payload_json);
+        const event = JSON.parse(r.payload_json);
         if (event?.object_kind !== 'note' || event.object_attributes?.id !== note) continue;
         if (r.state === 'FAILED') throw Error('GitLab note ' + note + ' permanently failed: ' + (r.last_error ?? 'FAILED'));
-        if (r.state === 'DELIVERED' || r.state === 'CONFLICT') delivered = true;
+        if (r.state === 'DELIVERED') delivered = true;
       }
       return delivered;
     });
@@ -392,29 +389,15 @@ export class Verifier {
     const db = this.h.databases.clearinghouse;
     const grants = await this.rows(`SELECT g.issue_ref, g.single_use, g.granted_budget, g.authorization, g.approver_id
       FROM ${db}.grants g JOIN ${db}.effect_attempts a ON a.attempt_id=g.issue_ref AND a.grant_id=g.grant_id
-      WHERE g.issue_ref LIKE 'D-%' AND a.state='CONFIRMED'`);
+      WHERE a.state='CONFIRMED'`);
     const {dev_user,prod_owner} = this.h.stack.s.users;
     const humans = new Set([dev_user,prod_owner].map(user => 'gitlab:' + user.id));
-    const planApprovers = new Set<string>();
-    const delegation = (p:ActionProposal,approver:string) =>
-      JSON.stringify([partition(p.owner),p.sessionId,approver]);
-    const proposals = new Map<string,ActionProposal>();
-    for (const grant of grants) {
-      const p = await this.h.gateway.proposal(grant.issue_ref);
-      proposals.set(grant.issue_ref,p);
-      if (!p.sessionId || p.carrier !== 'plan' || p.frozenRequest.carrier !== 'plan' || p.project !== this.h.name ||
-          grant.authorization !== 'gitlab' || (await this.h.gateway.receipt(p.id))?.status !== 'confirmed') continue;
-      for (const vote of await this.h.gateway.votes(p.id)) {
-        if (!vote.policyRef && humans.has(vote.approver) && p.eligibleApprovers.includes(vote.approver))
-          planApprovers.add(delegation(p,'jev:' + vote.approver));
-      }
-    }
     const id = normalizeRepoKey(this.h.projects[repoName]);
     const slug = normalizeRepoKey(this.h.group + '/' + repoName);
     const aliases:RepoAliases = new Map([[id,new Set([slug])]]);
     const settled:ActionProposal[] = [];
     for (const grant of grants) {
-      const p = proposals.get(grant.issue_ref)!;
+      const p = await this.h.gateway.proposal(grant.issue_ref);
       const r = p.frozenRequest;
       if (r.carrier !== 'git' || r.serviceId !== 'gitlab' || !('repo' in r) ||
           r.repo === undefined || !matchesRepoIdentity(r.repo,this.h.projects[repoName],aliases) || !actions.includes(r.action)) continue;
@@ -424,10 +407,9 @@ export class Verifier {
       assert.equal(p.project,this.h.name);
       if (expectedEnvironment !== undefined) assert.equal(p.environment,expectedEnvironment);
       if (grant.authorization === 'policy') {
-        const principal = grant.approver_id.startsWith('jev:') ? grant.approver_id.slice(4) : '';
-        assert(p.eligibleApprovers.includes(principal));
-        assert(grant.approver_id === 'jev:gitlab:' + p.owner.speakerId || planApprovers.has(delegation(p,grant.approver_id)));
-        if (p.environment === 'prod') assert.equal(grant.approver_id,'jev:gitlab:' + prod_owner.id);
+        assert(r.action === 'merge_mr' && p.autoApproveEligible && p.autoApproveRuleId);
+        assert.equal(grant.approver_id,'policy/' + p.autoApproveRuleId);
+        assert.equal((await this.h.gateway.thread(p.id))?.id,grant.approver_id);
       } else {
         assert.equal(grant.authorization,'gitlab');
         assert(humans.has(grant.approver_id));

@@ -327,7 +327,7 @@ it('writes a private sanitized failure dump despite GitLab, gateway and database
   const {h,v} = localHarness(ctx);
   v.currentStep = 'release';
   v.checks.push({at:new Date(0),details:'x'.repeat(9000),data:[h.webhook,h.releaseHook,h.killKey,h.replyKey]});
-  v.decisions.push({proposal:'D-ABCDEF01',detail:'dev-credential'});
+  v.decisions.push({proposal:'abcdef01abcdef01abcdef01abcdef01',detail:'dev-credential'});
   vi.spyOn(v,'api').mockRejectedValue(Error('offline ' + h.stack.s.read));
   vi.spyOn(h.gateway,'proposal').mockRejectedValue(Error('unavailable ' + h.token));
   vi.spyOn(h.gateway,'thread').mockResolvedValue(undefined);
@@ -348,7 +348,7 @@ it('writes a private sanitized failure dump despite GitLab, gateway and database
   expect(dump.checks[0].at).toBe(new Date(0).toISOString());
   expect(dump.checks[0].details).toHaveLength(8192);
   expect(dump.gitlab.order_api.issues.captureError).toBe('offline [redacted]');
-  expect(dump.proposals['D-ABCDEF01']).toMatchObject({proposal:{captureError:'unavailable [redacted]'},votes:[]});
+  expect(dump.proposals['abcdef01abcdef01abcdef01abcdef01']).toMatchObject({proposal:{captureError:'unavailable [redacted]'},votes:[]});
   expect(dump.db['control.cases'].captureError).toBe('database [redacted]');
   expect(h.db.query).toHaveBeenCalledTimes(7);
   expect(h.db.query).toHaveBeenCalledWith(expect.stringMatching(/^SELECT wakeup_id,.* FROM ctl.inbox_wakeups .*LIMIT 200$/),[]);
@@ -360,13 +360,13 @@ it('collects an unposted proposal ID from a DSH transcript alone',async ctx => {
   h.projects = {};
   const sessions = join(h.tmp,'room','sessions');
   mkdirSync(sessions,{recursive:true});
-  writeFileSync(join(sessions,'writer.jsonl'),JSON.stringify({result:'pending D-34992963'}) + '\n');
+  writeFileSync(join(sessions,'writer.jsonl'),JSON.stringify({result:'pending 34992963349929633499296334992963'}) + '\n');
   vi.spyOn(h.gateway,'proposal').mockImplementation(id => scopeCard(id,['gitlab:11']).proposal);
   vi.spyOn(h.gateway,'thread').mockResolvedValue(undefined);
   vi.spyOn(h.gateway,'votes').mockResolvedValue([]);
   vi.spyOn(h.gateway,'receipt').mockResolvedValue(undefined);
   const dump = JSON.parse(readFileSync(await h.dumpFailure(v,'failed'),'utf8'));
-  expect(dump.proposals['D-34992963'].proposal.id).toBe('D-34992963');
+  expect(dump.proposals['34992963349929633499296334992963'].proposal.id).toBe('34992963349929633499296334992963');
 });
 
 it('collects distinct proposals from discussions and decisions and keeps bounded log tails',async ctx => {
@@ -374,9 +374,9 @@ it('collects distinct proposals from discussions and decisions and keeps bounded
   mkdirSync(h.logs);
   writeFileSync(join(h.logs,'reads.jsonl'),Array.from({length:50},(_,i) => 'read-' + i + '\n').join(''));
   writeFileSync(join(h.logs,'executor.jsonl'),'old'.repeat(6000) + '\nlast write-secret\n');
-  v.decisions.push({proposal:'D-ABCDEF01'});
+  v.decisions.push({proposal:'abcdef01abcdef01abcdef01abcdef01'});
   vi.spyOn(v,'api').mockImplementation(async (_repo,path) => path.includes('/discussions') ?
-    [{notes:[{id:2,body:'D-ABCDEF01 D-ABCDEF02 owner-credential',system:false}]}] :
+    [{notes:[{id:2,body:'abcdef01abcdef01abcdef01abcdef01 abcdef02abcdef02abcdef02abcdef02 owner-credential',system:false}]}] :
     [{iid:1,state:'opened',title:'change',sha,source_branch:'dev',target_branch:'main'}]);
   const proposal = vi.spyOn(h.gateway,'proposal').mockImplementation(id => scopeCard(id,['gitlab:11']).proposal);
   vi.spyOn(h.gateway,'thread').mockResolvedValue(undefined);
@@ -384,9 +384,9 @@ it('collects distinct proposals from discussions and decisions and keeps bounded
   vi.spyOn(h.gateway,'receipt').mockResolvedValue(undefined);
   const dump = JSON.parse(readFileSync(await h.dumpFailure(v,'failed'),'utf8'));
   expect(dump.gitlab.order_api.merge_requests[0]).toMatchObject({sha,target_branch:'main',
-    notes:[{id:2,body:'D-ABCDEF01 D-ABCDEF02 [redacted]'}]});
+    notes:[{id:2,body:'abcdef01abcdef01abcdef01abcdef01 abcdef02abcdef02abcdef02abcdef02 [redacted]'}]});
   expect(proposal).toHaveBeenCalledTimes(2);
-  expect(dump.proposals['D-ABCDEF02'].proposal.id).toBe('D-ABCDEF02');
+  expect(dump.proposals['abcdef02abcdef02abcdef02abcdef02'].proposal.id).toBe('abcdef02abcdef02abcdef02abcdef02');
   expect(dump.localLogs['reads.jsonl']).toHaveLength(40);
   expect(dump.localLogs['reads.jsonl'][0]).toBe('read-10');
   expect(dump.localLogs['executor.jsonl']).toEqual(['last [redacted]']);
@@ -1072,57 +1072,37 @@ it('converges hub main branch protection across concurrent duplicate PostReceive
   expect(threwConflict).toBe(true);
 });
 
-it('accepts only confirmed plan voters from the same room and session or the speaker for JEV and requires the production owner in prod', async ctx => {
+it('checks settled policy grants against the eligible merge and bound policy thread', async ctx => {
   const { h, v } = localHarness(ctx);
-  let git = { ...scopeCard('D-11111111', ['gitlab:10']).proposal, sessionId: 'case-one',
-    owner: { channel: 'gitlab', permissionDomain: 'app', projectId: 16, topic: 'issue/1', threadScope: 'main',
-      speakerId: '11', audience: 'internal', internal: false } } as ActionProposal;
-  const plan: ActionProposal = { ...git, id: 'D-22222222', carrier: 'plan', serviceId: 'plan',
-    frozenRequest: { carrier: 'plan', serviceId: 'plan', plan: '# Release' } };
-  const policy = { issue_ref: git.id, authorization: 'policy', single_use: 1, granted_budget: 1, approver_id: 'jev:gitlab:10' };
-  vi.spyOn(v, 'rows').mockResolvedValue([policy, { ...policy, issue_ref: plan.id, authorization: 'gitlab', approver_id: 'gitlab:10' }]);
-  let confirmed = true, project = git.project, production = false, delegated = false, currentPlan = plan;
-  vi.spyOn(h.gateway, 'proposal').mockImplementation(async id => {
-    if (id === plan.id) return { ...currentPlan, project };
-    return { ...git, environment: production ? 'prod' : undefined };
-  });
-  vi.spyOn(h.gateway, 'receipt').mockImplementation(async id =>
-    ({ proposalId: id, status: id === plan.id && !confirmed ? 'waiting' : 'confirmed' }) as ExecutionReceipt);
-  vi.spyOn(h.gateway, 'votes').mockImplementation(async () => [{ approver: 'gitlab:10', source: 'note',
-    authorizedAt: 1, ...(delegated && { policyRef: 'other' }) }]);
+  const git = { ...scopeCard('1'.repeat(32), ['gitlab:11']).proposal,
+    autoApproveEligible: true, autoApproveRuleId: 'promotion' };
+  const policy = { issue_ref: git.id, authorization: 'policy', single_use: 1, granted_budget: 1, approver_id: 'policy/promotion' };
+  const rows = vi.spyOn(v, 'rows').mockResolvedValue([policy]);
+  vi.spyOn(h.gateway, 'proposal').mockResolvedValue(git);
+  const receipt = vi.spyOn(h.gateway, 'receipt').mockResolvedValue({ proposalId: git.id, status: 'confirmed' } as ExecutionReceipt);
+  const thread = vi.spyOn(h.gateway, 'thread').mockResolvedValue({ id: policy.approver_id, root: 0, boundAt: 1 });
   const settled = () => v.settledGitProposals(topic.repo, ['merge_mr']);
-  expect(await settled()).toHaveLength(1);
+  expect(await settled()).toEqual([git]);
+  expect(rows.mock.calls[0][0]).not.toContain('D-%');
   await expect(v.settledGitProposals(topic.repo, ['merge_mr'], 'prod')).rejects.toThrow();
-  const otherSession = { ...plan, sessionId: 'case-two' };
-  const otherIssue = { ...plan, owner: { ...plan.owner, topic: 'issue/2' } };
-  for (const unrelated of [otherSession, otherIssue]) {
-    currentPlan = unrelated;
-    await expect(settled()).rejects.toThrow();
-  }
-  currentPlan = plan;
-  confirmed = false;
+  receipt.mockResolvedValueOnce(undefined);
+  expect(await settled()).toEqual([]);
+  thread.mockResolvedValueOnce(undefined);
   await expect(settled()).rejects.toThrow();
-  confirmed = true;
-  project = 'other';
+  git.autoApproveEligible = false;
   await expect(settled()).rejects.toThrow();
-  project = git.project;
-  delegated = true;
+  git.autoApproveEligible = true;
+  policy.approver_id = 'policy/another';
   await expect(settled()).rejects.toThrow();
-  delegated = false;
-  policy.approver_id = 'jev:gitlab:11';
-  await expect(settled()).rejects.toThrow();
-  git = { ...git, eligibleApprovers: ['gitlab:11'] };
-  expect(await settled()).toHaveLength(1);
-  policy.approver_id = 'jev:gitlab:10';
-  await expect(settled()).rejects.toThrow();
-  git = { ...git, eligibleApprovers: ['gitlab:10', 'gitlab:11'] };
-  policy.approver_id = 'jev:gitlab:11';
-  production = true;
-  await expect(settled()).rejects.toThrow();
-  policy.approver_id = 'jev:gitlab:10';
-  expect(await settled()).toHaveLength(1);
-  Object.assign(git, { project: 'other' });
-  await expect(settled()).rejects.toThrow();
+});
+
+it('reads the raw GitLab hook from the inbox and rejects failed note delivery', async ctx => {
+  const { v } = localHarness(ctx);
+  const payload_json = JSON.stringify({ object_kind: 'note', object_attributes: { id: 42 } });
+  const rows = vi.spyOn(v, 'rows').mockResolvedValue([{ state: 'DELIVERED', payload_json }]);
+  await v.delivered(42);
+  rows.mockResolvedValue([{ state: 'FAILED', payload_json }]);
+  await expect(v.delivered(42)).rejects.toThrow('permanently failed');
 });
 
 it('matches GitLab slugs and checks production scope when explicitly requested', async ctx => {
@@ -1131,7 +1111,7 @@ it('matches GitLab slugs and checks production scope when explicitly requested',
     owner: { channel: 'gitlab', permissionDomain: 'app', projectId: 16, topic: 'issue/2', threadScope: 'main',
       speakerId: '11', audience: 'internal', internal: false },
     frozenRequest: { carrier: 'git', serviceId: 'gitlab', repo: 16, action: 'create_release', tagName: 'v1', description: '' } } satisfies ActionProposal;
-  const grant = { issue_ref: p.id, authorization: 'policy', single_use: 1, granted_budget: 1, approver_id: 'jev:gitlab:11' };
+  const grant = { issue_ref: p.id, authorization: 'gitlab', single_use: 1, granted_budget: 1, approver_id: 'gitlab:11' };
   vi.spyOn(v, 'rows').mockResolvedValue([grant]);
   const proposal = vi.spyOn(h.gateway, 'proposal').mockResolvedValue(p);
   vi.spyOn(h.gateway, 'receipt').mockResolvedValue({ proposalId: p.id, status: 'confirmed' } as ExecutionReceipt);
@@ -1146,7 +1126,7 @@ it('matches GitLab slugs and checks production scope when explicitly requested',
   expect(await release()).toEqual([]);
   proposal.mockResolvedValue({ ...p, environment: 'prod' });
   await expect(release()).rejects.toThrow();
-  grant.approver_id = 'jev:gitlab:10';
+  grant.approver_id = 'gitlab:10';
   proposal.mockResolvedValue({ ...p, owner: { ...p.owner, speakerId: '10' }, environment: 'prod' });
   expect(await release('prod')).toHaveLength(1);
   proposal.mockResolvedValue({ ...p, owner: { ...p.owner, speakerId: '10' },

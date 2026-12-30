@@ -84,20 +84,20 @@ export class SessionStore {
     await this.leaseBackend?.release(key, owner, epoch);
   }
 
-  save(key: SessionPartitionKey, writerEpoch: number, payload: Buffer): StoredSessionRecord {
+  save(key: SessionPartitionKey, writerEpoch: number, payload: Buffer) {
     return this.saveForKey(computeSessionKey(key), writerEpoch, payload);
   }
-  saveThread(key: ThreadKey, writerEpoch: number, payload: Buffer): StoredSessionRecord {
+  saveThread(key: ThreadKey, writerEpoch: number, payload: Buffer) {
     return this.saveForKey(computeThreadSessionKey(key), writerEpoch, payload);
   }
-  private saveForKey(sessionKey: string, writerEpoch: number, payload: Buffer): StoredSessionRecord {
+  private saveForKey(sessionKey: string, writerEpoch: number, payload: Buffer) {
     const current = this.epochs.get(sessionKey) ?? 0;
     if (writerEpoch !== current || writerEpoch <= 0)
       throw new ExecutionError('STALE_GENERATION', `Session write rejected: writerEpoch ${writerEpoch} != active epoch ${current}`);
     const copy = Buffer.from(payload);
-    const record = { sessionKey, writerEpoch, updatedAt: Date.now(), digest: digest(copy), payload: copy };
-    this.records.set(sessionKey, record);
-    return snapshot(record);
+    const metadata = { sessionKey, writerEpoch, updatedAt: Date.now(), digest: digest(copy) };
+    this.records.set(sessionKey, { ...metadata, payload: copy });
+    return metadata;
   }
 
   load(key: SessionPartitionKey): StoredSessionRecord | undefined {

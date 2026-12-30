@@ -824,6 +824,34 @@ it('preserves literal XML across chunks of a fence nested in a quoted list', asy
   expect(parts.at(-1)?.value).toContain('After');
 });
 
+it('checks merge paths page by page and stops fetching jobs once all required jobs passed', async ctx => {
+  const diff = { new_path: 'src/a', old_path: 'src/b' };
+  const pages: string[] = [];
+  let next = '2', first = diff;
+  const { gateway } = setup(ctx, { deferAutoApprove: true, currentHub: () => snapshot([mergeRule]),
+    fetch: async url => {
+      const { pathname, searchParams } = new URL(String(url));
+      const page = searchParams.get('page');
+      if (page) pages.push(pathname.split('/').at(-1) + page);
+      if (pathname.endsWith('/jobs')) return Response.json([{ name: 'build', status: 'success' }],
+        { headers: { 'x-next-page': '2' } });
+      if (pathname.endsWith('/diffs')) return page === '1'
+        ? Response.json([first], { headers: { 'x-next-page': next } }) : Response.json([diff]);
+      if (pathname.endsWith('/pipelines/11')) return Response.json({ id: 11, status: 'success', sha });
+      return Response.json({ sha, state: 'opened', source_branch: 'dev', target_branch: 'main',
+        source_project_id: 7, target_project_id: 7, head_pipeline: { id: 11 } });
+    } });
+  expect((await propose(gateway, {}, merge)).autoApproveEligible).toBe(true);
+  expect(pages.splice(0)).toEqual(['jobs1', 'diffs1', 'diffs2']);
+  next = '3';
+  expect((await propose(gateway, {}, merge)).autoApproveEligible).toBe(false);
+  expect(pages.splice(0)).toEqual(['jobs1', 'diffs1']);
+  next = '2';
+  first = { ...diff, old_path: 'private/key' };
+  expect((await propose(gateway, {}, merge)).autoApproveEligible).toBe(false);
+  expect(pages).toEqual(['jobs1', 'diffs1']);
+});
+
 it('rechecks live jobs before issuing a grant even immediately after dispatch', async ctx => {
   let jobs = 0, writes = 0;
   const { gateway } = setup(ctx, { currentHub: () => snapshot([mergeRule]), fetch: async (url, init) => {
@@ -907,6 +935,37 @@ it('renders simple approval and receipt cards with redacted output and no requir
   expect(prose).not.toContain(p.id);
   expect(prose).not.toContain(env.SSH_KEY);
   expect(prose).toContain('[redacted]');
+});
+
+it('classifies using the current access mode after awaiting hub state', async ctx => {
+  const services = new Map(keyring);
+  const cliRunner = vi.fn();
+  const { gateway } = setup(ctx, { keyring: services, cliRunner, currentHub: async () => {
+    services.set('cli', resolveKeyring({ services: [{ ...defaultServices[4], access: 'write' }] }, env).get('cli')!);
+    return snapshot();
+  } });
+  expect(await gateway.dispatch(owner, 's', cli('set'))).toMatchObject({ outcome: 'gated' });
+  expect(cliRunner).not.toHaveBeenCalled();
+});
+
+it('redacts old and new identities across in-flight keyring reloads', async ctx => {
+  const services = new Map(keyring);
+  let token = 'OLD_IDENTITY';
+  const reload = () => services.set('cli', resolveKeyring({ services: [defaultServices[4]] },
+    { ...env, ENV_SECRET: token }).get('cli')!);
+  reload();
+  const { gateway } = setup(ctx, { keyring: services, fetch: async () => {
+    const old = token;
+    token += '_NEXT';
+    reload();
+    return Response.json({ text: old + ' ' + token }, { headers: { etag: old } });
+  } });
+  const clean = { text: '[redacted] [redacted]' };
+  expect(await gateway.dispatch(owner, 's', http())).toMatchObject({ data: clean, headers: { etag: '[redacted]' } });
+  const proposal = await propose(gateway);
+  const grant = await approve(gateway, proposal);
+  expect(await gateway.commit(proposal.id, grant)).toMatchObject({ status: 'confirmed', output: clean });
+  expect(await gateway.receipt(proposal.id)).toMatchObject({ output: clean });
 });
 
 it('avoids redundant seal reads and recomputes policyDigest when hub revision or keyring changes', async ctx => {

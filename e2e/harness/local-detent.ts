@@ -480,7 +480,7 @@ export class LocalDetent {
       projects:this.projects,initial:this.initial,error};
     const ids = new Set<string>();
     const collect = (text:string) => {
-      for (const id of text.match(/D-[A-F0-9]{8}/g) ?? []) ids.add(id);
+      for (const id of text.match(/\b[a-f0-9]{32}\b/g) ?? []) ids.add(id);
     };
     for (const d of v.decisions) if ('proposal' in d && typeof d.proposal === 'string') collect(d.proposal);
     const gitlab:Record<string,unknown> = {};

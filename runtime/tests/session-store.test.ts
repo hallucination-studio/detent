@@ -35,7 +35,12 @@ describe('SessionStore (8-dim partition + writer epoch fencing)', () => {
 
     // Instance A acquires epoch 1 and saves state.
     const epochA = store.acquireWriterEpoch(baseKey);
-    store.save(baseKey, epochA, Buffer.from('from-instance-A'));
+    const payload = Buffer.from('from-instance-A');
+    const saved = store.save(baseKey, epochA, payload);
+    expect(saved).not.toHaveProperty('payload');
+    expect(store.load(baseKey)).toMatchObject(saved);
+    payload.fill(0);
+    store.load(baseKey)!.payload.fill(0);
 
     // Instance B restores from another physical instance and takes over epoch 2.
     expect(store.load(baseKey)?.payload.toString('utf8')).toBe('from-instance-A');

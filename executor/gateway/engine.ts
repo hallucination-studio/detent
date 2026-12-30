@@ -20,6 +20,7 @@ import { classifyRequest, isHubRepo, type HubRepoIds } from './classifier.ts';
 import { executeGitAction, gitEvidence, verifyMergeRule } from './git.ts';
 
 type Maybe<T> = T | Promise<T>;
+type ReceiptResult = ExchangeResult & { secrets: () => string[] };
 type Target = Pick<ActionProposal, 'project' | 'environment' | 'resourceScope' | 'serviceId'>;
 type Ledger = Pick<EffectClearinghouse, 'assertAvailable' | 'issueGrant' | 'getGrant' | 'getAttempt' |
   'reserveAndAcquireEpoch' | 'markMayHaveApplied' | 'markAborted' | 'settleAttempt' | 'latestReceipt' | 'activeAttempt'>;
@@ -129,20 +130,25 @@ export class RatchetGateway implements GatewayService {
       cliRunner: cliRunner ?? s.cliRunner, sqlRunner: sqlRunner ?? s.sqlRunner });
   }
 
-  private secretValues() {
-    // Re-read keyring so SIGHUP rotations are immediately scrubbed from outputs and receipts.
-    return [...this.options.keyring.values()].flatMap(s => s.allSecrets).concat(this.options.signingKey)
-      .sort((a, b) => b.length - a.length);
+  private redactionSecrets() {
+    // Keep references for late OAuth tokens, even if SIGHUP replaces the issuing service.
+    const groups = new Set<string[]>();
+    for (const service of this.options.keyring.values()) groups.add(service.allSecrets);
+    return () => {
+      for (const service of this.options.keyring.values()) groups.add(service.allSecrets);
+      const values = new Set([this.options.signingKey]);
+      for (const group of groups) for (const secret of group) values.add(secret);
+      return [...values].sort((a, b) => b.length - a.length);
+    };
   }
 
-  private async execute(owner: Partition, r: GatewayActionRequest,
+  private async execute(owner: Partition, r: GatewayActionRequest, binarySecrets: () => string[],
     guards: WriteGuards = {}): Promise<ExchangeResult> {
     if (r.carrier === 'plan') {
       await guards.beforeSend?.();
       return { status: 200, data: { approved: true } };
     }
     const s = this.service(r.serviceId, owner);
-    const binarySecrets = () => this.secretValues();
     if (s.kind === 'http' && r.carrier === 'http') return executeHttpExchange(s, r, guards, binarySecrets);
     if (s.kind === 'git' && r.carrier === 'git') return executeGitAction(s, r, { ...guards, binarySecrets });
     if (s.kind === 'sql' && r.carrier === 'sql') {
@@ -240,11 +246,11 @@ export class RatchetGateway implements GatewayService {
       meta = options.data;
     } catch { return denied('INVALID_REQUEST'); }
 
+    const hub = await this.options.currentHub();
     const service = request.carrier === 'plan' ? {
       kind: 'plan' as const, id: 'plan' as const, level: owner.audience, allSecrets: [], canWrite: true,
     } : this.options.keyring.get(request.serviceId);
     if (!service) return denied('UNKNOWN_SERVICE', { path: 'request.serviceId', code: 'UNKNOWN_SERVICE' });
-    const hub = await this.options.currentHub();
     const { tier, reason, read, project, environment, resourceScope, autoApproveRuleId } =
       classifyRequest({ service, request, meta, owner, hub, hubRepoIds: this.options.hubRepoIds });
     const { id: serviceId, level } = service, { carrier } = request;
@@ -258,6 +264,7 @@ export class RatchetGateway implements GatewayService {
     }
     if (meta.precheck && (read || carrier === 'plan')) return denied('INVALID_PRECHECK');
     if (read) return this.automatic(owner, sessionId, request, level);
+    const secrets = this.redactionSecrets();
     const target = { project, environment, resourceScope, serviceId };
     if (!service.canWrite) return denied('MISSING_WRITE_IDENTITY');
     let protectionEpoch = 0;
@@ -275,7 +282,8 @@ export class RatchetGateway implements GatewayService {
 
     const eligible = await this.ruleAllows(hub, request, owner, autoApproveRuleId);
     const now = Date.now(), requestDigest = digest(request), id = code();
-    const clean = (value: string) => redactSecretsOnly(value, this.secretValues());
+    const values = secrets();
+    const clean = (value: string) => redactSecretsOnly(value, values);
     const proposal: ActionProposal = {
       id, owner, sessionId, ...target, carrier, level, requestDigest, protectionEpoch, frozenRequest: request,
       effectId: digest([owner.permissionDomain, serviceId, meta.idempotencyKey ?? [requestDigest, baselineDigest ?? id]]),
@@ -299,8 +307,9 @@ export class RatchetGateway implements GatewayService {
   }
 
   private async automatic(owner: Partition, sessionId: string, r: GatewayActionRequest, level: Classification): Promise<GatewayDispatchResult> {
+    const currentSecrets = this.redactionSecrets();
     try {
-      const result = await this.execute(owner, r);
+      const result = await this.execute(owner, r, currentSecrets);
       const { status, data, truncated } = result;
       let taintLevel = level;
       if (status >= 200 && status < 300 || data != null) {
@@ -311,7 +320,7 @@ export class RatchetGateway implements GatewayService {
         await this.options.onTaint?.(sessionId, state.maxTaintLevel);
         taintLevel = state.maxTaintLevel;
       }
-      const secrets = this.secretValues();
+      const secrets = currentSecrets();
       const headers = r.carrier === 'http' && result.headers && safeResponseHeaders(result.headers, secrets);
       const observedAt = nowIso();
       return { outcome: 'executed', tier: 'AUTO', read: true, status, ...(headers && { headers }),
@@ -319,7 +328,7 @@ export class RatchetGateway implements GatewayService {
     } catch (error) {
       const err = error as { code?: unknown; cause?: { code?: unknown } };
       const candidate = [error instanceof Error && error.message, err?.code, err?.cause?.code].find(safeCode);
-      const reason = candidate && redactSecretsOnly(candidate, this.secretValues()) === candidate ? candidate : 'EXCHANGE_FAILED';
+      const reason = candidate && redactSecretsOnly(candidate, currentSecrets()) === candidate ? candidate : 'EXCHANGE_FAILED';
       console.warn('GATEWAY_EXCHANGE_FAILED', JSON.stringify({ serviceId: r.serviceId, carrier: r.carrier, read: true, reason }));
       return denied(reason);
     }
@@ -450,10 +459,10 @@ export class RatchetGateway implements GatewayService {
   }
 
   private async record(p: ActionProposal, status: ExecutionReceipt['status'], summary: string,
-    result?: ExchangeResult, fact?: Receipt) {
+    result?: ReceiptResult, fact?: Receipt) {
     const name = p.id + '.receipt', prior = await this.optional<ExecutionReceipt>(name);
     if (prior && (prior.status !== 'unknown' || status === 'unknown')) return this.trackReceipt(p, prior);
-    const output = result ? scrub(result.data, this.secretValues()) : undefined;
+    const output = result ? scrub(result.data, result.secrets()) : undefined;
     const data: ExecutionReceipt = {
       proposalId: p.id, effectId: p.effectId, requestDigest: p.requestDigest, status, summary,
       appliedCount: fact?.appliedCount ?? 0, totalCount: 1, executedAt: nowIso(),
@@ -475,14 +484,14 @@ export class RatchetGateway implements GatewayService {
     return receipt;
   }
 
-  private async fromFact(p: ActionProposal, fact: Receipt, result?: ExchangeResult) {
+  private async fromFact(p: ActionProposal, fact: Receipt, result?: ReceiptResult) {
     if (fact.attemptId !== p.id || fact.effectId !== p.effectId || fact.targetDigest !== targetDigest(p))
       throw Error('BINDING_MISMATCH');
     const status = fact.outcome === 'CONFIRMED' ? 'confirmed' : fact.outcome !== 'PROVEN_NO_EFFECT' ? 'partial'
       : result?.status === 412 ? 'stale' : 'failed';
     return this.record(p, status, fact.evidenceSummary, result, fact);
   }
-  private async settle(p: ActionProposal, result: ExchangeResult, reconciled = false) {
+  private async settle(p: ActionProposal, result: ReceiptResult, reconciled = false) {
     const confirmed = applied(result);
     if (confirmed === undefined) return this.unknown(p, result);
     const evidenceSummary = confirmed ? (p.carrier === 'plan' ? '方案已获批准。' : '目标已确认执行。')
@@ -497,7 +506,7 @@ export class RatchetGateway implements GatewayService {
     } catch { fact = await this.ledger.latestReceipt(p.id).catch(() => undefined); }
     return fact ? this.fromFact(p, fact, result) : this.unknown(p);
   }
-  private unknown(p: ActionProposal, result?: ExchangeResult) {
+  private unknown(p: ActionProposal, result?: ReceiptResult) {
     return this.record(p, 'unknown', '发送结果还未核实，只能按原编号查证。', result);
   }
 
@@ -536,6 +545,7 @@ export class RatchetGateway implements GatewayService {
       const { resourceScope, effectId } = p, binding = { grantId, reservationId: id, resourceScope };
       const epoch = await ledger.reserveAndAcquireEpoch({ ...binding, requestedBudget: 1 },
         { attemptId: id, effectId, targetDigest: targetDigest(p) });
+      const secrets = this.redactionSecrets();
       let marking = false, result: ExchangeResult;
       try {
         await this.seals.advanceAsync(digest(resourceScope), epoch);
@@ -548,7 +558,7 @@ export class RatchetGateway implements GatewayService {
           await ledger.markMayHaveApplied(id, epoch, binding);
           ledger.assertAvailable();
         };
-        result = await this.execute(p.owner, p.frozenRequest, { effectId, fencingEpoch: epoch, beforeSend });
+        result = await this.execute(p.owner, p.frozenRequest, secrets, { effectId, fencingEpoch: epoch, beforeSend });
         if (!marking) throw Error('MISSING_SEND_MARK');
       } catch (error) {
         // Only a durable PREPARED state disproves an uncertain mark.
@@ -557,7 +567,7 @@ export class RatchetGateway implements GatewayService {
         const failed = error instanceof Error && ['UNSUPPORTED_GIT_ACTION', 'INVALID_CONTENT', 'INVALID_WEBHOOK'].includes(error.message);
         return this.record(p, failed ? 'failed' : 'stale', '发送前核对未通过，未发送请求。');
       }
-      return this.settle(p, result);
+      return this.settle(p, { ...result, secrets });
     });
   }
   async reconcile(effectId: string): Promise<ExecutionReceipt> {
@@ -571,6 +581,7 @@ export class RatchetGateway implements GatewayService {
       const fact = await this.ledger.latestReceipt(id);
       if (fact) return this.fromFact(p, fact);
       if (attempt.state !== 'MAY_HAVE_APPLIED') throw Error('NOT_DISPATCHED');
+      const secrets = this.redactionSecrets();
       let data: unknown;
       try {
         if (p.carrier === 'plan') {
@@ -583,7 +594,7 @@ export class RatchetGateway implements GatewayService {
           if (service.kind === 'git') data = await gitEvidence(service, p.frozenRequest, effectId);
         }
       } catch { return this.unknown(p); }
-      return data ? this.settle(p, { status: 200, data }, true) : prior ?? this.unknown(p);
+      return data ? this.settle(p, { status: 200, data, secrets }, true) : prior ?? this.unknown(p);
     });
   }
 }

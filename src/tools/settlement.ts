@@ -26,6 +26,7 @@ export async function settlementAudit(call:Invocation,source:AuditSource,args:z.
  await call.guard()
  try{
  const [raw]=await source.execute(sql,[call.target.projectId,incident,window==='1h'?1:24])
+ await call.guard()
  const rows=parse(z.array(row).length(2),raw)
  const measured=now()
  const read=(kind:'multi'|'single')=>{
@@ -36,5 +37,5 @@ export async function settlementAudit(call:Invocation,source:AuditSource,args:z.
  const single=read('single'),multi=read('multi')
  if(!allowed.synthetic&&[single,multi].some(b=>[b.total,b.failed,b.total-b.failed].some(n=>n>0&&n<10)))return {status:'suppressed' as const}
  return parse(auditResult,{status:single.failed||multi.failed?'fail':'pass',single,multi})
- }catch{return {status:'unknown' as const}}
+ }catch{await call.guard();return {status:'unknown' as const}}
 }

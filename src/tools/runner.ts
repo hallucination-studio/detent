@@ -42,7 +42,7 @@ export class LocalScrubbedRunner implements WorkspaceRunner {
  const limit=parse(z.int().min(1).max(65536),this.options.outputBytes??16384)
  await guard()
  ensure(!signal.aborted,'CANCELLED')
- const root=await mkdtemp(join(tmpdir(),'detent-'))
+ const root=await mkdtemp(join(tmpdir(),'detent-')).catch(()=>{throw new ToolError('UNAVAILABLE')})
  try{
  const cwd=join(root,'repo'),home=join(root,'home')
  await mkdir(cwd);await mkdir(home)
@@ -80,6 +80,6 @@ export class LocalScrubbedRunner implements WorkspaceRunner {
  })
  await guard()
  return result
- }catch(e){throw safeError(e)}finally{await rm(root,{recursive:true,force:true,maxRetries:2})}
+ }catch(e){throw safeError(e)}finally{await rm(root,{recursive:true,force:true,maxRetries:2}).catch(()=>{throw new ToolError('UNAVAILABLE')})}
  }
 }

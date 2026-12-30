@@ -39,7 +39,7 @@ export async function runCli(argv:readonly string[],deps:CliDeps) {
     check(command === 'trigger' && argv.length === 6 && arg === '--project' && flag === '--thread' && thread)
     const b = deps.enrollments.find(row => row.project === project)
     check(b,'NOT_BOUND')
-    const match = /^(issue|mr|ops|discussion):([^:]+)$/.exec(thread)
+    const match = /^(issue|mr|ops|discussion):(.+)$/.exec(thread)
     check(match)
     const [,kind,threadId] = match
     if (kind === 'ops') check(b.opsThreads.includes(threadId!),'NOT_BOUND')

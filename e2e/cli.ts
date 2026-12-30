@@ -29,6 +29,7 @@ export async function run(stack:Stack,selection:string) {
   let activeSuite:string | undefined;
   let activeStep:string | undefined;
   let failureDump:string | undefined;
+  let failedSuites:object[] | undefined;
   let freezeViolation:string | undefined;
   const externalChecks:object[] = [];
   const save = (data:object) => {
@@ -107,11 +108,18 @@ export async function run(stack:Stack,selection:string) {
         humanEngineeringInterventions += item.interventions;
         if (item.freezeViolation && !freezeViolation) freezeViolation = item.freezeViolation;
       }
-      const firstFailed = outcomes.find(item => item.error !== undefined);
+      const failures = outcomes.filter(item => item.error !== undefined);
+      const firstFailed = failures[0];
       if (firstFailed) {
         activeSuite = firstFailed.name;
         activeStep = firstFailed.failedStep;
         failureDump = firstFailed.failureDump;
+        failedSuites = failures.map(item => ({
+          suite: item.name,
+          ...(item.failedStep && { failedStep: item.failedStep }),
+          errorMessage: item.error instanceof Error ? item.error.message : String(item.error),
+          ...(item.failureDump && { failureDump: item.failureDump }),
+        }));
         throw firstFailed.error;
       }
     } finally {
@@ -123,7 +131,8 @@ export async function run(stack:Stack,selection:string) {
   } catch (error) {
     save({status:'failed',failedSuite:activeSuite,failedStep:activeStep,
       errorMessage:error instanceof Error ? error.message : String(error),
-      errorStack:error instanceof Error ? error.stack : undefined,...(failureDump && {failureDump}),...(freezeViolation && {freezeViolation})});
+      errorStack:error instanceof Error ? error.stack : undefined,...(failureDump && {failureDump}),
+      ...(failedSuites && {failedSuites}),...(freezeViolation && {freezeViolation})});
     throw error;
   }
 }

@@ -87,7 +87,27 @@ const packageRoot = (() => {
   return basename(candidate) === 'dist' ? dirname(candidate) : candidate;
 })();
 
-export async function migrateDomain(client: MysqlClient, domain: 'clearinghouse' | 'effects' | 'executor',
-  root = packageRoot): Promise<string[]> {
-  return applyMigrations(client, domain, loadSqlMigrations(join(root, domain, 'migrations')));
+function isMissingMigrationsTable(error: unknown): boolean {
+  const err = error as { errno?: number; code?: string; cause?: { errno?: number; code?: string } } | null;
+  const code = err?.code ?? err?.cause?.code;
+  const errno = err?.errno ?? err?.cause?.errno;
+  return errno === 1146 || code === 'ER_NO_SUCH_TABLE';
+}
+
+export async function assertDomainMigrated(client: MysqlClient, domain: 'clearinghouse' | 'effects' | 'executor',
+  root = packageRoot): Promise<void> {
+  const migrations = loadSqlMigrations(join(root, domain, 'migrations'));
+  let rows: Record<string, unknown>[];
+  try {
+    rows = await client.query('SELECT migration_id FROM detent_schema_migrations WHERE domain = ?',
+      [encodeUtf8(domain, 64)]);
+  } catch (error) {
+    if (isMissingMigrationsTable(error))
+      throw Error('MIGRATION_REQUIRED: ' + domain + ' (run npm run db:migrate)', { cause: error });
+    throw error;
+  }
+  const applied = new Set(rows.map(row => decodeUtf8(row.migration_id)));
+  const missing = migrations.map(m => m.id).filter(id => !applied.has(id));
+  if (missing.length)
+    throw Error('MIGRATION_REQUIRED: ' + domain + ' (' + missing.join(', ') + ')');
 }

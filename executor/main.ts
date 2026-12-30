@@ -2,7 +2,7 @@ import { z } from 'zod';
 import { EffectClearinghouse } from '../clearinghouse/src/index.ts';
 import { ShrinkOnlyKillSwitch } from '../effects/src/index.ts';
 import { GitLabClient } from '../gitlab/src/index.ts';
-import { createRoleMysqlClient, migrateDomain } from '../storage/src/index.ts';
+import { assertDomainMigrated, createRoleMysqlClient } from '../storage/src/index.ts';
 import { localAuthority } from '../channels/cli/index.ts';
 import { createGitSignatureRevisionVerifier } from '../channels/approvals.ts';
 import { loadRootOwners, setting } from '../channels/config.ts';
@@ -118,9 +118,9 @@ async function main() {
   const killSwitchClient = separateDb ? createRoleMysqlClient('kill_switch', env) : controlClient;
   const clientsToClose = separateDb ? [clearinghouseClient, killSwitchClient, controlClient] : [controlClient];
   try {
-    await migrateDomain(clearinghouseClient, 'clearinghouse');
-    await migrateDomain(killSwitchClient, 'effects');
-    await migrateDomain(controlClient, 'executor');
+    await assertDomainMigrated(clearinghouseClient, 'clearinghouse');
+    await assertDomainMigrated(killSwitchClient, 'effects');
+    await assertDomainMigrated(controlClient, 'executor');
   } catch (error) {
     await Promise.allSettled(clientsToClose.map(client => client.close()));
     throw error;

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import * as mysql from 'mysql2/promise';
 import { describe, expect, it, vi } from 'vitest';
 import {
-  MAX_JSON_PAYLOAD_BYTES, MAX_TEXT_ID_BYTES, StorageError, applyMigrations, assertMaxBytes,
+  MAX_JSON_PAYLOAD_BYTES, MAX_TEXT_ID_BYTES, StorageError, applyMigrations, assertDomainMigrated, assertMaxBytes,
   classifyMysqlError, createRoleMysqlClient, decodeHexDigest, decodeUtf8, decodeUuid,
   encodeHexDigest, encodeJsonBlob, encodeUtf8, encodeUuid, fromMysqlUtcDatetime,
   isAmbiguousCommit, isDuplicateKey, isRetryableLockError, loadSqlMigrations, resolveMysqlConfig,
@@ -368,5 +368,25 @@ describe('transaction fault handling', () => {
     expect(conn.destroy).toHaveBeenCalledOnce();
     expect(conn.release).not.toHaveBeenCalled();
     await client.close();
+  });
+});
+
+describe('assertDomainMigrated', () => {
+  it('verifies applied migration IDs via SELECT only without running DDL', async () => {
+    const query = vi.fn().mockResolvedValue([{ migration_id: Buffer.from('001_init') }]);
+    const execute = vi.fn();
+    await assertDomainMigrated({ query, execute } as never, 'effects');
+    expect(query).toHaveBeenCalledOnce();
+    expect(query.mock.calls[0][0]).toMatch(/^SELECT migration_id FROM detent_schema_migrations /);
+    expect(execute).not.toHaveBeenCalled();
+  });
+
+  it('rejects missing migrations or missing migration table clearly', async () => {
+    const query = vi.fn().mockResolvedValueOnce([]);
+    await expect(assertDomainMigrated({ query, execute: vi.fn() } as never, 'effects'))
+      .rejects.toThrow('MIGRATION_REQUIRED: effects (001_init)');
+    query.mockRejectedValueOnce(new StorageError('OTHER', { errno: 1146, code: 'ER_NO_SUCH_TABLE' }));
+    await expect(assertDomainMigrated({ query, execute: vi.fn() } as never, 'effects'))
+      .rejects.toThrow('MIGRATION_REQUIRED: effects (run npm run db:migrate)');
   });
 });

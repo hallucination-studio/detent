@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { createRoleMysqlClient, migrateDomain } from '../../storage/src/index.js';
+import { assertDomainMigrated, createRoleMysqlClient } from '../../storage/src/index.js';
 import { SHRINK_ACTIONS, ShrinkOnlyKillSwitch, type ShrinkAction } from './kill-switch.js';
 
 const shrinkActionSchema = z.enum(SHRINK_ACTIONS);
@@ -102,7 +102,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
   const port = z.int().positive().max(65535).parse(Number(env.DETENT_KILL_SWITCH_PORT ?? env.PORT ?? 3001));
   const client = createRoleMysqlClient('kill_switch', env);
   try {
-    await migrateDomain(client, 'effects');
+    await assertDomainMigrated(client, 'effects');
   } catch (error) {
     await client.close();
     throw error;

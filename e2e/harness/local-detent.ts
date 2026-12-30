@@ -183,7 +183,6 @@ export class LocalDetent {
   replyKey = secret();
   token = secret();
   webhook = secret();
-  releaseHook = secret();
   killKey = secret();
   billingUser: string;
   ports: { killSwitch: number; executor: number; channel: number };
@@ -281,10 +280,6 @@ export class LocalDetent {
       if (name === 'quota_ledger') {
         const project = '/projects/' + this.projects[name];
         await stack.api(project + '/protected_tags','root_owner','POST',{ name:'v*',create_access_level:40 });
-        for (const [key,value] of Object.entries({RELEASE_HOOK:this.releaseHook,
-          E2E_REMOTE_WEBHOOK_PORT:new URL(stack.c.callback).port})) {
-          await stack.api(project + '/variables','root_owner','POST',{key,value,protected:true,masked_and_hidden:key === 'RELEASE_HOOK',raw:true});
-        }
       } else if (name === 'order_api') {
         await stack.api('/projects/' + this.projects[name] + '/variables','root_owner','POST',{
           key:'ORDER_CI_RELEASE_SPEC',
@@ -429,10 +424,8 @@ export class LocalDetent {
     const env = process.env;
     this.launch('channel','dist/channels/gitlab/main.js',{ ...shared, DETENT_GIT_REPO:this.dir + '/mirror-channel', TMPDIR:this.tmp, PORT:String(this.ports.channel),
       DETENT_EXECUTOR_URL:local(this.ports.executor),BOT_DATA_ROOT:this.dir + '/bot',BOT_TURN_KEY:secret(),GITLAB_BOT_USERNAME:s.users.bot.username,
-      GITLAB_WEBHOOK_SECRET:this.webhook,GITLAB_COLLAB_TOKEN:s.users.bot.token,DETENT_SCHEDULER_TICK_MS:'5000',
-      DETENT_WEBHOOK_SOURCES:JSON.stringify(quota ? [{source:'release_ci',auth:{kind:'hmac-sha256',secretEnv:'RELEASE_HOOK'},
-        eventIdPath:'/eventId',targetIdPath:'/releaseTag',shaPath:'/commitSha',statusPath:'/status',summaryPath:'/summary',
-        terminalStatuses:['published']}] : []),RELEASE_HOOK:this.releaseHook,DEEPSEEK_API_KEY:env.DEEPSEEK_API_KEY,
+      GITLAB_WEBHOOK_SECRET:this.webhook,GITLAB_COLLAB_TOKEN:s.users.bot.token,
+      DEEPSEEK_API_KEY:env.DEEPSEEK_API_KEY,
       DEEPSEEK_BASE_URL:env.DEEPSEEK_BASE_URL,DETENT_MODEL_PROVIDER:env.DETENT_MODEL_PROVIDER,DETENT_MODEL_NAME:env.DETENT_MODEL_NAME,
       DETENT_JEV_ENABLED:env.DETENT_JEV_ENABLED,DETENT_JEV_PROVIDER:env.DETENT_JEV_PROVIDER,
       DETENT_JEV_BASE_URL:env.DETENT_JEV_BASE_URL,DETENT_JEV_MODEL:env.DETENT_JEV_MODEL,
@@ -449,7 +442,7 @@ export class LocalDetent {
   }
   secretValues():string[] {
     const {s} = this.stack;
-    return [this.token,this.replyKey,this.webhook,this.releaseHook,this.killKey,this.billing,...this.runtimeSecrets,
+    return [this.token,this.replyKey,this.webhook,this.killKey,this.billing,...this.runtimeSecrets,
       s.read,...Object.values(s.users).map(u => u.token),s.jms.accessKeySecret,s.jms.writeKeySecret,
       s.admin,s.mysql,...(s.jmsSecrets ?? []),process.env.E2E_GITLAB_ADMIN_TOKEN,process.env.E2E_MYSQL_ADMIN_PASSWORD]
       .filter((value):value is string => !!value).sort((a,b) => b.length - a.length);

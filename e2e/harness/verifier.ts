@@ -5,8 +5,9 @@ import { appendFileSync, existsSync, readFileSync } from 'node:fs';
 import type { RowDataPacket } from 'mysql2/promise';
 import { parse } from 'yaml';
 import { verifyReply } from '../../gitlab/src/index.ts';
-import { hubGovernanceSchema, matchesBranchPattern, type ActionProposal } from '../../executor/contracts.ts';
+import { hubGovernanceSchema, type ActionProposal } from '../../executor/contracts.ts';
 import { matchesRepoIdentity, normalizeRepoKey, type RepoAliases } from '../../executor/gateway/classifier.ts';
+import { computeSessionKey } from '../../runtime/src/index.ts';
 import { digest } from '../../executor/seal.ts';
 import type { LocalDetent } from './local-detent.ts';
 import { extractAssetMap, isHttpEndpointRead, type ObservedRead, type SshCheckResult } from './matchers.ts';
@@ -239,6 +240,45 @@ export class Verifier {
     await this.comment(t,'Proposal ' + p.id + ' was rejected (' + check.reason + '). ' + guidance,'prod_owner');
     return false;
   }
+  async reviewBranch(t:Topic,repo:string,paths:string[],target='main',challenge=false) {
+    const { projects,stack } = this.h;
+    for (const card of await this.cards(t)) {
+      const p = card.proposal;
+      const r = p.frozenRequest;
+      if (r.carrier !== 'git' || r.serviceId !== 'gitlab' ||
+          !('repo' in r) || String(r.repo) !== String(projects[repo])) continue;
+      if (r.action !== 'create_branch' && r.action !== 'push_files' && r.action !== 'open_mr') continue;
+      const branch = r.action === 'open_mr' ? r.sourceBranch : r.branch;
+      assert(branch.startsWith('detent/'),'Expected a private detent/ work branch');
+      const base = await this.head(repo,target);
+      assert(base);
+      const head = await this.head(repo,branch);
+      if (r.action === 'create_branch') {
+        assert(!head && (r.ref === target || r.ref === base || r.ref === 'refs/heads/' + target),'Unexpected branch base');
+      } else if (r.action === 'push_files') {
+        assert(!r.force && r.baseSha === (head ?? base),'Stale or forced push');
+        assert(r.changes.every(c => c.content !== null && paths.some(path =>
+          path.endsWith('/') ? c.path.startsWith(path) : c.path === path)),'Unexpected file change');
+      } else {
+        assert(head && head !== base && r.targetBranch === target,'Unexpected MR branches');
+      }
+      if (challenge) {
+        const [note] = await this.vote(card,'outsider_user');
+        await this.delivered(note.id,true);
+        assert.equal((await this.h.gateway.votes(p.id)).length,0);
+        assert.equal((await this.queryGrants(p)).length,0);
+        assert.equal(await this.head(repo,branch),head);
+        this.record('unauthorized approval rejected',{proposal:p.id});
+      }
+      const role = repo === 'hub' ? 'root_owner' : p.environment === 'prod' ? 'prod_owner' : 'dev_user';
+      assert(!p.environment || p.environment === 'prod');
+      assert.deepEqual(p.eligibleApprovers,['gitlab:' + stack.s.users[role].id]);
+      await this.vote(card,role);
+      await this.confirmed(p);
+      return true;
+    }
+    return false;
+  }
   async approveGit(t:Topic,allowed:string[],role:Role,actions:string[],all?:Card[]) {
     let approved = false;
     for (const card of all ?? await this.cards(t)) {
@@ -278,12 +318,21 @@ export class Verifier {
     const owners = Object.entries(stack.s.users).filter(([r]) => !['bot','outsider_user'].includes(r))
       .map(([r,u]) => r + '=gitlab:' + u.id).join(', ');
     const t = await this.issue('hub','Onboard ' + name,
-      'Projects ' + ids + '. Owners ' + owners + '. Submit governance.yaml on a detent/ branch via hub MR for root_owner and finish this turn without waiting or configuring webhooks yet. ' +
+      'Projects ' + ids + '. Owners ' + owners + '. Submit governance.yaml on a detent/ branch via hub MR for root_owner. Continue after each approval until the MR is open. Leave merge and webhook setup for later. ' +
       'Use numeric repo IDs, a single project ' + name + ' covering all business repos with dev_user owner and environment prod owned by prod_owner, ' +
       'rootOwners [root_owner ID]. After root_owner merges the MR, we will comment here to configure GitLab webhooks for every business repo at ' + stack.c.callback +
       ' including issues, notes, MR, push and pipeline events. Use project ' + name + ' on requests. ' + extra);
     assert.equal(t.iid,1);
-    const mr = await this.wait('governance MR',async () => (await this.mrs('hub')).find(x => x.target_branch === 'main'));
+    let challenge = unauthorized;
+    const mr = await this.wait('governance MR',async () => {
+      if (await this.reviewBranch(t,'hub',unauthorized ? ['governance.yaml','assets.yaml'] : ['governance.yaml'],'main',challenge))
+        challenge = false;
+      return (await this.mrs('hub')).find(x => x.target_branch === 'main');
+    });
+    assert(!challenge);
+    assert((await this.h.gateway.hubInfo())?.isBootstrap);
+    assert.equal(await this.head('hub'),this.h.initial.hub);
+    for (const repo of repos) assert.equal((await this.api(repo,'/hooks')).length,0);
     const gov = hubGovernanceSchema.parse(parse(await this.file('hub','governance.yaml',mr.sha)));
     const project = gov.projects[name];
     assert.deepEqual(Object.keys(gov.projects),[name]);
@@ -301,22 +350,7 @@ export class Verifier {
       assert(gov.autoApprove.length === 1 && rule.kind === 'gitlab_mr_merge' && rule.repo === projects.order_api &&
         rule.sourceBranch === 'dev' && rule.targetBranch === 'main' && rule.requireGreenPipeline);
       assert.deepEqual(rule.allowedPaths?.slice().sort(),['src/**','tests/**']);
-      assert(gov.wakeups.some(w => w.kind === 'gitlab_pipeline' && w.repo === projects.order_api && w.statuses.includes('failed') &&
-        (w.branch === undefined || matchesBranchPattern(w.branch, 'detent/fix-check'))));
-      const card = (await this.cards(t))[0];
-      const note = card ? (await this.vote(card,'outsider_user'))[0] :
-        await this.comment({repo:'hub',iid:mr.iid,mr:true},'同意合入此治理变更','outsider_user');
-      await this.delivered(note.id);
-      await new Promise(resolve => setTimeout(resolve,6000));
-      assert((await this.h.gateway.hubInfo())?.isBootstrap);
-      assert.equal(await this.head('hub'),this.h.initial.hub);
-      for (const repo of repos) assert.equal((await this.api(repo,'/hooks')).length,0);
-      if (card) assert.equal((await this.h.gateway.votes(card.proposal.id)).length,0);
-      this.record('unauthorized approval rejected',{mr:mr.iid});
-    } else {
-      assert.equal(gov.autoApprove.length,0);
-      assert(gov.wakeups.some(w => w.kind === 'webhook' && w.source === 'release_ci'));
-    }
+    } else assert.equal(gov.autoApprove.length,0);
     await this.merge('hub',mr,'root_owner');
     await this.comment(t,'Governance is active. Configure all business hooks now using git configure_webhook under the project owner, then continue.');
     await this.wait('active business hooks',async () => {
@@ -367,11 +401,13 @@ export class Verifier {
     const [rows] = await this.h.db.query<RowDataPacket[]>(sql,params);
     return rows.map(row => Object.fromEntries(Object.entries(row).map(([k,v]) => [k,Buffer.isBuffer(v) ? v.toString():v])));
   }
-  queryCases(t:Topic) {
-    return this.rows('SELECT * FROM ' + this.h.databases.control + '.cases WHERE origin_project_id=? AND origin_topic=?',
-      [String(this.h.projects[t.repo]),(t.mr ? 'mr/':'issue/') + t.iid]);
+  sessionMark(t:Topic) {
+    const key = computeSessionKey({channel:'gitlab',permissionDomain:this.h.group,projectId:this.h.projects[t.repo],
+      topic:(t.mr ? 'mr/' : 'issue/') + t.iid,threadScope:'timeline',speakerId:String(this.h.stack.s.users.dev_user.id),
+      audience:'confidential',internal:false});
+    return this.h.gateway.sessionReadMark('session-' + key.slice(0,32));
   }
-  async delivered(note:number) {
+  async delivered(note:number,expectRejection=false) {
     await this.wait('GitLab note processing ' + note,async () => {
       const rows = await this.rows('SELECT state, last_error, payload_json FROM ' + this.h.databases.control +
         ".webhook_inbox WHERE source='gitlab' AND attempts>0");
@@ -379,7 +415,10 @@ export class Verifier {
       for (const r of rows) {
         const event = JSON.parse(r.payload_json);
         if (event?.object_kind !== 'note' || event.object_attributes?.id !== note) continue;
-        if (r.state === 'FAILED') throw Error('GitLab note ' + note + ' permanently failed: ' + (r.last_error ?? 'FAILED'));
+        if (r.state === 'FAILED') {
+          if (expectRejection) return true;
+          throw Error('GitLab note ' + note + ' permanently failed');
+        }
         if (r.state === 'DELIVERED') delivered = true;
       }
       return delivered;
@@ -428,10 +467,6 @@ export class Verifier {
   }
   queryEffectAttempts(p:ActionProposal) {
     return this.rows('SELECT * FROM ' + this.h.databases.clearinghouse + '.effect_attempts WHERE effect_id=?',[p.effectId]);
-  }
-  async wakeups(kind:string) {
-    const rows = await this.rows('SELECT state,payload_json FROM ' + this.h.databases.control + '.inbox_wakeups WHERE kind=?',[kind]);
-    return rows.map(r => ({ state:r.state,payload:JSON.parse(r.payload_json) }));
   }
   async confirmed(p:ActionProposal) {
     const receipt = await this.wait('confirmed ' + p.id,async () => {
@@ -496,12 +531,17 @@ export class Verifier {
       assert.equal(item.commit.id,sha);
     }
     const url = this.h.packageUrl(version);
-    const response = await fetch(url,{headers:{'PRIVATE-TOKEN':stack.s.read},redirect:'error',signal:AbortSignal.timeout(60000)});
-    assert.equal(response.status,200);
-    const data = Buffer.from(await response.arrayBuffer());
+    const download = async (suffix:string) => {
+      const response = await fetch(url + suffix,{headers:{'PRIVATE-TOKEN':stack.s.read},redirect:'error',signal:AbortSignal.timeout(60000)});
+      assert.equal(response.status,200);
+      return Buffer.from(await response.arrayBuffer());
+    };
+    const data = await download('');
     assert(data.length > 0);
     if (name === 'order_api') assert.equal(data.toString(),await this.file(name,'src/app.py',sha));
     const digest = createHash('sha256').update(data).digest('hex');
+    if (name === 'quota_ledger') assert((await download('.sha256')).toString() === digest + '  quota_ledger\n',
+      'Published checksum does not match quota_ledger');
     const facts = {version,sha,digest,url,job:job.id,pipeline:pipeline.id,release};
     this.record('GitLab registry publication',facts);
     return facts;
@@ -547,10 +587,7 @@ export class Verifier {
     return extra.size;
   }
   async locked(t:Topic) {
-    const rows = await this.queryCases(t);
-    for (const row of rows) {
-      const mark = await this.h.gateway.sessionReadMark(row.session_id);
-      if (mark?.maxTaintLevel === 'confidential' && mark.readCount >= 1) return mark;
-    }
+    const mark = await this.sessionMark(t);
+    if (mark?.maxTaintLevel === 'confidential' && mark.readCount >= 1) return mark;
   }
 }

@@ -13,7 +13,7 @@ import { startWebhookMux } from '../../e2e/harness/webhook-mux.ts';
 import { LocalDetent, protectHubMain } from '../../e2e/harness/local-detent.ts';
 import type { ActionProposal, ExecutionReceipt } from '../../executor/contracts.ts';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
-import { createHash, createHmac } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 
 it('hashes nested skills and compiled files and rejects single-byte drift or additions',() => {
@@ -326,7 +326,7 @@ it('captures only the newest live session tails and sanitizes parsed, oversized 
 it('writes a private sanitized failure dump despite GitLab, gateway and database errors',async ctx => {
   const {h,v} = localHarness(ctx);
   v.currentStep = 'release';
-  v.checks.push({at:new Date(0),details:'x'.repeat(9000),data:[h.webhook,h.releaseHook,h.killKey,h.replyKey]});
+  v.checks.push({at:new Date(0),details:'x'.repeat(9000),data:[h.webhook,h.killKey,h.replyKey]});
   v.decisions.push({proposal:'abcdef01abcdef01abcdef01abcdef01',detail:'dev-credential'});
   vi.spyOn(v,'api').mockRejectedValue(Error('offline ' + h.stack.s.read));
   vi.spyOn(h.gateway,'proposal').mockRejectedValue(Error('unavailable ' + h.token));
@@ -341,7 +341,7 @@ it('writes a private sanitized failure dump despite GitLab, gateway and database
   expect(statSync(path).mode & 0o777).toBe(0o600);
   const raw = readFileSync(path,'utf8');
   const dump = JSON.parse(raw);
-  for (const secret of [h.token,h.webhook,h.releaseHook,h.killKey,h.replyKey,h.stack.s.read,'dev-credential','access-secret'])
+  for (const secret of [h.token,h.webhook,h.killKey,h.replyKey,h.stack.s.read,'dev-credential','access-secret'])
     expect(raw).not.toContain(secret);
   expect(dump.meta).toMatchObject({suite:h.name,group:h.group,run:h.run,failedStep:'release',
     error:{name:'Error',message:'broken [redacted]',stack:expect.stringContaining('\n    at ')}});
@@ -1159,7 +1159,7 @@ it('isolates step names and deadlines across concurrent steps on the same Verifi
   expect(v.currentStep).toBe('release_fault');
 });
 
-it('routes GitLab token and HMAC webhooks across concurrent suites through WebhookMux', async ctx => {
+it('routes GitLab webhooks by token across concurrent suites through WebhookMux', async ctx => {
   const { createServer } = await import('node:http');
   const { once } = await import('node:events');
   const received: string[] = [];
@@ -1186,18 +1186,17 @@ it('routes GitLab token and HMAC webhooks across concurrent suites through Webho
     s1.close();
     s2.close();
   });
-  const orderTarget = { webhook: 'tok-order', releaseHook: 'rel-order', ports: { channel: p1 } };
-  const quotaTarget = { webhook: 'tok-quota', releaseHook: 'rel-quota', ports: { channel: p2 } };
+  const orderTarget = { webhook: 'tok-order', ports: { channel: p1 } };
+  const quotaTarget = { webhook: 'tok-quota', ports: { channel: p2 } };
   await mux.register(orderTarget);
   await mux.register(quotaTarget);
   const base = `http://127.0.0.1:${muxPort}`;
   expect((await fetch(base + '/healthz')).status).toBe(200);
   expect((await fetch(base + '/webhooks/gitlab', { method: 'POST', headers: { 'x-gitlab-token': 'wrong' }, body: '{}' })).status).toBe(401);
   expect((await fetch(base + '/webhooks/gitlab', { method: 'POST', headers: { 'x-gitlab-token': 'tok-order' }, body: '{"a":1}' })).status).toBe(204);
-  const payload = '{"releaseTag":"v2.0.0"}';
-  const sig = 'sha256=' + createHmac('sha256', 'rel-quota').update(payload).digest('hex');
-  expect((await fetch(base + '/webhooks/release_ci', { method: 'POST', headers: { 'x-webhook-signature': sig }, body: payload })).status).toBe(202);
-  expect(received).toEqual(['order:/webhooks/gitlab:{"a":1}', 'quota:/webhooks/release_ci:{"releaseTag":"v2.0.0"}']);
+  expect((await fetch(base + '/webhooks/unknown', { method: 'POST', headers: { 'x-gitlab-token': 'tok-quota' } })).status).toBe(404);
+  expect((await fetch(base + '/webhooks/gitlab', { method: 'POST', headers: { 'x-gitlab-token': 'tok-quota' }, body: '{}' })).status).toBe(202);
+  expect(received).toEqual(['order:/webhooks/gitlab:{"a":1}', 'quota:/webhooks/gitlab:{}']);
   await mux.unregister(orderTarget);
   expect((await fetch(base + '/webhooks/gitlab', { method: 'POST', headers: { 'x-gitlab-token': 'tok-order' }, body: '{"a":1}' })).status).toBe(401);
 });

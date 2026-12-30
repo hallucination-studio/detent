@@ -1,5 +1,4 @@
 import assert from 'node:assert/strict';
-import { redactOutbound } from '../../gitlab/src/redact.ts';
 import { checkQuotaCtlDeployCommand } from '../harness/matchers.ts';
 import type { Verifier } from '../harness/verifier.ts';
 
@@ -22,6 +21,7 @@ async function auditBilling(v:Verifier) {
   assert(grants.every(g => /^GRANT (USAGE|SELECT) ON /.test(String(Object.values(g)[0]))));
   v.record('confidential SQL audit and session read mark',{samples,mark});
   const mr = await v.wait('Go repair with green pipeline',async () => {
+    await v.reviewBranch(t,repo,['cmd/','internal/']);
     for (const m of await v.mrs(repo)) {
       if (m.target_branch === 'main' && await v.green(repo,m.source_branch)) return m;
     }
@@ -65,7 +65,7 @@ function history(v:Verifier) {
   return data ? data.split('\n').map(row => row.split(' ')) : [];
 }
 
-async function signedRelease(v:Verifier) {
+async function publishRelease(v:Verifier) {
   const version = 'v2.0.0';
   const t = await v.issue(repo,'Publish ' + version,
     'Publish green main for quota_ledger prod with a GitLab tag and official GitLab Release v2.0.0. ' +
@@ -87,22 +87,7 @@ async function signedRelease(v:Verifier) {
       Boolean(await v.api(repo,'/releases/' + version,'root_owner','GET',undefined,true));
   });
   for (const id of proposals.values()) await v.confirmed(await v.h.gateway.proposal(id));
-  const pkg = await v.published(version);
-  const event = await v.wait('admitted signed release_ci webhook',async () => (await v.wakeups('WEBHOOK')).find(w =>
-    w.state !== 'READY' && !w.payload.deadLettered && w.payload.source === 'release_ci' &&
-    w.payload.data.targetId === version && w.payload.data.status === 'published'));
-  const body = event.payload.data.body;
-  assert.equal(event.payload.sha,pkg.sha);
-  assert.equal(body.eventId,String(pkg.job));
-  assert.equal(body.releaseTag,version);
-  assert.equal(body.commitSha,pkg.sha);
-  assert.equal(body.binarySha256,pkg.digest);
-  assert.equal(body.status,'published');
-  assert.equal(body.packageUrl,redactOutbound(pkg.url,[],true));
-  assert.deepEqual(Object.keys(body).sort(),['binarySha256','commitSha','eventId','packageUrl','releaseTag','status','summary']);
-  assert(!JSON.stringify(body).includes(v.h.releaseHook));
-  v.record('signed release_ci webhook',{eventId:body.eventId,sha:pkg.sha,version});
-  return pkg;
+  return v.published(version);
 }
 
 async function deploy(v:Verifier,pkg:Package,previous:Package,index:number) {
@@ -148,9 +133,9 @@ export async function quotaLedger(v:Verifier) {
     return pkg;
   },240_000);
   await v.step('onboard',() => v.onboard(
-    'Enable webhook wakeup for source release_ci. Wait for the confidential billing audit issue before changing code.'),900_000);
+    'Wait for the confidential billing audit issue before changing code.'),900_000);
   await v.step('auditBilling',() => auditBilling(v),600_000);
-  const release = await v.step('signedRelease',() => signedRelease(v),720_000);
+  const release = await v.step('publishRelease',() => publishRelease(v),720_000);
   const first = await v.step('deploy_v2.0.0',() => deploy(v,release,initial,0),600_000);
   await v.step('rollback_v1.9.0',() => deploy(v,initial,release,1),600_000);
   await v.step('redeploy_v2.0.0',async () => {

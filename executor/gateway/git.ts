@@ -18,7 +18,7 @@ const project = (repo: string | number) => '/projects/' + enc(repo);
 async function api(s: Service<'git'>, path: string, opts: GitOptions, method = 'GET',
   body?: Fields, query?: Record<string, string>,
   mode?: Extract<GitRequest, { action: 'api_get' }>['responseMode']): Promise<ExchangeResult> {
-  const read = method === 'GET';
+  const read = method === 'GET' || method === 'HEAD';
   const token = read ? s.readToken : s.writeToken;
   if (!read && !token) throw Error('MISSING_WRITE_IDENTITY');
   checkedPath(path);
@@ -115,21 +115,34 @@ export async function verifyMergeRule(s: Service<'git'>, req: Merge, rule: Rule,
   return true;
 }
 
-function pushBody(req: Extract<GitRequest, { action: 'push_files' }>, opts: GitOptions) {
+async function pushBody(s: Service<'git'>, req: Extract<GitRequest, { action: 'push_files' }>, opts: GitOptions) {
   if (req.changes.some(c => !isValidRepoPath(c.path))) throw Error('INVALID_REPO_PATH');
+  const root = project(req.repo) + '/repository';
+  const branch = await api(s, root + '/branches/' + enc(req.branch), {});
+  const existing = branch.status === 200;
+  if (existing ? !req.force && record(record(branch.data).commit).id !== req.baseSha : branch.status !== 404)
+    throw Error('STALE');
   const actions: Fields[] = [];
   for (const c of req.changes) {
     if (c.content !== null && c.encoding === 'base64' && Buffer.from(c.content, 'base64').toString('base64') !== c.content)
       throw Error('INVALID_CONTENT');
     const file_path = c.path;
-    if (c.content === null) actions.push({ action: 'delete', file_path });
+    // GitLab distinguishes create from update. Inspect metadata at the frozen revision only.
+    const file = req.baseSha === EMPTY_REPO_REVISION ? undefined :
+      await api(s, root + '/files/' + enc(file_path), {}, 'HEAD', undefined, { ref: req.baseSha });
+    const present = file?.status === 200;
+    const last = file?.headers?.get('x-gitlab-last-commit-id');
+    if (present ? !last : file && file.status !== 404 || c.content === null) throw Error('STALE');
+    const baseline = present ? { last_commit_id: last } : {};
+    if (c.content === null) actions.push({ action: 'delete', file_path, ...baseline });
     else {
-      actions.push({ action: 'create', file_path, content: c.content, encoding: c.encoding === 'base64' ? 'base64' : 'text' });
+      actions.push({ action: present ? 'update' : 'create', file_path, ...baseline,
+        content: c.content, encoding: c.encoding === 'base64' ? 'base64' : 'text' });
       if (c.mode) actions.push({ action: 'chmod', file_path, execute_filemode: c.mode === '100755' });
     }
   }
   return { branch: req.branch, actions, force: req.force,
-    start_sha: req.baseSha === EMPTY_REPO_REVISION ? undefined : req.baseSha,
+    start_sha: req.baseSha === EMPTY_REPO_REVISION || existing && !req.force ? undefined : req.baseSha,
     commit_message: req.commitMessage + (opts.effectId ? '\n\nDetent-Effect: ' + opts.effectId : ''),
   };
 }
@@ -150,7 +163,7 @@ export async function executeGitAction(s: Service<'git'>, r: GitRequest, options
         default_branch: r.defaultBranch, visibility: r.visibility });
     case 'create_branch': return write('/repository/branches', { branch: r.branch, ref: r.ref });
     case 'delete_branch': return write('/repository/branches/' + enc(r.branch), undefined, 'DELETE');
-    case 'push_files': return write('/repository/commits', pushBody(r, options));
+    case 'push_files': return write('/repository/commits', await pushBody(s, r, options));
     case 'open_mr': return write('/merge_requests', { source_branch: r.sourceBranch, target_branch: r.targetBranch,
       title: sanitizeMrText(r.title), description: sanitizeMrText(r.description, true) });
     case 'update_mr': return write('/merge_requests/' + r.mrIid, { title: r.title && sanitizeMrText(r.title),

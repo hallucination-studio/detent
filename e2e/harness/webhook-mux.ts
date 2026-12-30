@@ -2,7 +2,6 @@ import { Worker } from 'node:worker_threads';
 
 interface WebhookTarget {
   readonly webhook: string;
-  readonly releaseHook: string;
   readonly ports: { readonly channel: number };
 }
 
@@ -14,7 +13,7 @@ export interface WebhookMux {
 
 const MUX_WORKER_SCRIPT = `
 'use strict';
-const { createHmac, timingSafeEqual } = require('node:crypto');
+const { timingSafeEqual } = require('node:crypto');
 const { createServer } = require('node:http');
 const { parentPort, workerData } = require('node:worker_threads');
 
@@ -31,6 +30,10 @@ const server = createServer(async (req, res) => {
       res.writeHead(200, { 'content-type': 'application/json' }).end('{"ok":true}');
       return;
     }
+    if (req.method !== 'POST' || req.url?.split('?')[0] !== '/webhooks/gitlab') {
+      res.writeHead(404).end();
+      return;
+    }
     const chunks = [];
     let total = 0;
     for await (const chunk of req) {
@@ -44,16 +47,10 @@ const server = createServer(async (req, res) => {
     }
     const body = Buffer.concat(chunks);
     const gitlabToken = typeof req.headers['x-gitlab-token'] === 'string' ? req.headers['x-gitlab-token'] : undefined;
-    const hookSig = typeof req.headers['x-webhook-signature'] === 'string' ? req.headers['x-webhook-signature'] : undefined;
     let target;
     if (gitlabToken) {
       for (const candidate of active.values()) {
         if (safeEqual(candidate.webhook, gitlabToken)) { target = candidate; break; }
-      }
-    } else if (hookSig && hookSig.startsWith('sha256=')) {
-      for (const candidate of active.values()) {
-        const expected = 'sha256=' + createHmac('sha256', candidate.releaseHook).update(body).digest('hex');
-        if (safeEqual(expected, hookSig)) { target = candidate; break; }
       }
     }
     if (!target) {
@@ -132,7 +129,7 @@ export async function startWebhookMux(port: number, host = '127.0.0.1'): Promise
   return {
     register(suite) {
       return rpc({ op: 'register', key: keyOf(suite), target: {
-        webhook: suite.webhook, releaseHook: suite.releaseHook, channel: suite.ports.channel,
+        webhook: suite.webhook, channel: suite.ports.channel,
       } });
     },
     unregister(suite) {

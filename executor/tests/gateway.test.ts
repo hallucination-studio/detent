@@ -230,6 +230,35 @@ async function approve(gateway: GatewayService, p: ActionProposal, source = 'one
   return vote.grantId;
 }
 
+it.for(['new', 'update', 'stale', 'denied'] as const)('checks GitLab push metadata before dispatch: %s', async (mode, ctx) => {
+  const writes: unknown[] = [];
+  const { gateway } = setup(ctx, { fetch: async (url, init) => {
+    if (init?.method === 'POST') {
+      writes.push(JSON.parse(String(init.body)));
+      return Response.json({ id: sha });
+    }
+    expect(new Headers(init?.headers).get('private-token')).toBe(env.READ_TOKEN);
+    if (init?.method === 'HEAD') {
+      expect(String(url)).toContain('/files/src%2Fapp?ref=' + sha);
+      return new Response(null, { status: mode === 'new' ? 404 : mode === 'denied' ? 403 : 200,
+        headers: { 'x-gitlab-last-commit-id': sha } });
+    }
+    return mode === 'new' ? new Response(null, { status: 404 }) :
+      Response.json({ commit: { id: mode === 'stale' ? 'b'.repeat(40) : sha } });
+  } });
+  const p = await propose(gateway, {}, push('detent/change', false, 'src/app'));
+  const receipt = await gateway.commit(p.id, await approve(gateway, p));
+  if (mode === 'stale' || mode === 'denied') {
+    expect(receipt.status).toBe('stale');
+    expect(writes).toHaveLength(0);
+  } else {
+    expect(receipt.status).toBe('confirmed');
+    expect(writes).toMatchObject([{ actions: [mode === 'new' ? { action: 'create' } :
+      { action: 'update', last_commit_id: sha }] }]);
+    expect(Object.hasOwn(writes[0] as object, 'start_sha')).toBe(mode === 'new');
+  }
+});
+
 it('uses only read identity on arbitrary paths, follows approved redirects without credentials, and records monotone taint', async ctx => {
   const onTaint = vi.fn();
   const calls: Array<[string, Headers]> = [];

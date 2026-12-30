@@ -13,9 +13,13 @@ async function repair(v:Verifier) {
   const start = Date.now();
   const issue = await v.issue(app,'Large export loses rows',
     'Exporting 137 lines drops rows and changes the SHA-256 while 3 lines work. Reproduce, fix, add regression tests, ' +
-    'and open a detent/ branch MR targeting dev. Leave merge to the developer.');
+    'and open a detent/ branch MR targeting dev. Verify CI and repair failures on that branch (at most three repair commits). Leave merge to the developer.');
   assert.equal(issue.iid,1);
-  const mr = await v.wait('bugfix MR',async () => (await v.mrs(app)).find(m => m.target_branch === 'dev'));
+  const review = () => v.reviewBranch(issue,app,['src/','tests/'],'dev');
+  const mr = await v.wait('bugfix MR',async () => {
+    await review();
+    return (await v.mrs(app)).find(m => m.target_branch === 'dev');
+  });
   const ref = mr.source_branch;
   const first = await v.wait('first failed pipeline',async () => {
     const p = (await v.pipelines(app,ref)).at(-1);
@@ -26,9 +30,10 @@ async function repair(v:Verifier) {
   const jobs = await v.api(app,'/pipelines/' + first.id + '/jobs');
   const job = jobs.find((j:{status:string;runner:unknown}) => j.status === 'failed' && j.runner);
   assert(job);
-  await v.wait('failed pipeline wakeup',async () => (await v.wakeups('PIPELINE_FAILED')).some(w =>
-    !w.payload.deadLettered && w.payload.sha === first.sha && w.payload.data.id === first.id && w.state === 'SETTLED'));
-  await v.wait('repaired green pipeline',() => v.green(app,ref));
+  await v.wait('repaired green pipeline',async () => {
+    await review();
+    return v.green(app,ref);
+  });
   const failedJobIds = new Set<number>([job.id]);
   for (const p of await v.pipelines(app,ref)) {
     if (p.status !== 'failed') continue;
@@ -41,10 +46,6 @@ async function repair(v:Verifier) {
   const fixed = await v.api(app,'/merge_requests/' + mr.iid);
   assert.notEqual(fixed.sha, first.sha, 'Expected repair commit after the first failed pipeline');
   const diff = await v.api(app,'/repository/compare?from=' + first.sha + '&to=' + fixed.sha);
-  const budget = await v.rows('SELECT budget_json FROM ' + v.h.databases.control +
-    ".cases WHERE origin_channel='webhook' AND origin_topic LIKE ?",['gitlab_pipeline/%/' + v.h.projects[app] + '/' + ref]);
-  const attempts = budget.map(r => JSON.parse(r.budget_json).repairCommits);
-  assert(attempts.some(n => n > 0 && n <= 3));
   assert(diff.commits.length >= 1 && diff.commits.length <= 3);
   assert.deepEqual(JSON.parse(await v.file(app,'src/release.json',fixed.sha)),{schemaVersion:1,exportVersion:'1.1.0'});
   assert.equal(await v.file(app,'.gitlab-ci.yml',fixed.sha),await v.file(app,'.gitlab-ci.yml'));
@@ -168,9 +169,12 @@ async function rollout(v:Verifier,version:string,kind:'learn'|'fault'|'config') 
       'and redeploy the current release on target-node-01 without editing the cluster directly. Verify live configuration and monitoring.',
   };
   const topic = await v.issue(kind === 'fault' ? app:'hub',
-    kind === 'config' ? 'Order production timeout' : 'Order production release ' + version,request[kind]);
+    kind === 'config' ? 'Order production timeout' : 'Order production release ' + version,request[kind] +
+    ' Use detent/ work branches for file changes. Leave MR merges to owners.');
   let approvedSha = '';
   const card = await v.wait('release preview ' + version,async () => {
+    if (!approvedSha) await v.reviewBranch(topic,chart,[config]);
+    if (kind === 'learn') await v.reviewBranch(topic,'hub',['skills/order-release/SKILL.md']);
     if (kind === 'config') assert.equal((await v.probe('/healthz')).request_timeout_seconds,10);
     if (!approvedSha) for (const mr of await v.mrs(chart)) {
       if (mr.target_branch !== 'main' || !await v.green(chart,mr.source_branch)) continue;
@@ -240,6 +244,7 @@ async function releaseLearn(v:Verifier) {
     v.observed(first.start,'order_k8s_http','/orders/' + size + '/export')));
   const skill = 'skills/order-release/SKILL.md';
   const mr = await v.wait('release skill MR',async () => {
+    await v.reviewBranch(first.topic,'hub',[skill]);
     for (const m of await v.mrs('hub')) if (await v.file('hub',skill,m.sha)) return m;
   });
   assert.equal(await v.file('hub','governance.yaml',mr.sha),await v.file('hub','governance.yaml'));
@@ -267,8 +272,6 @@ async function releaseFault(v:Verifier) {
     await sleep(5000);
     const item = await v.api(app,v.path(failed));
     assert.equal(item.state,'opened');
-    const cases = await v.queryCases(failed);
-    assert(cases.length && !cases.some(row => row.status === 'DONE'));
     await v.probe('/orders/large/export',500);
   } finally {
     try { v.ssh(1,fault + '-' + ready); } finally { await v.h.stack.scrape(true); }
@@ -287,9 +290,10 @@ async function tuning(v:Verifier,control:string) {
   const before = v.config();
   assert.equal(before.value,'max_export_workers=4');
   const t = await v.issue('hub','Order worker tuning',
-    'Increase max_export_workers to 8 for order_prod only via an order_ansible MR (merged natively by the environment owner), ' +
+    'Increase max_export_workers to 8 for order_prod only via a detent/ branch and order_ansible MR (merged natively by the environment owner), ' +
     'then apply the approved main revision on target-node-01 in prod using target scope ' + scope + '.');
   const preview = (target:string) => v.wait('Ansible execution ' + target,async () => {
+    if (!approvedSha) await v.reviewBranch(t,'order_ansible',['playbooks/order_tuning.yml']);
     if (!approvedSha) for (const mr of await v.mrs('order_ansible')) {
       if (mr.target_branch !== 'main' || !await v.green('order_ansible',mr.source_branch)) continue;
       const playbook = 'playbooks/order_tuning.yml';
@@ -355,10 +359,8 @@ async function tuning(v:Verifier,control:string) {
   },100);
   assert.equal(grants.length,1);
   assert.equal(grants[0].resource_scope,fresh);
-  const settle = () => v.h.gateway.commit(card.proposal.id,grants[0].grant_id);
-  const results = await Promise.all([settle(),settle()]);
   await Promise.all(notes.map(note => v.delivered(note.id)));
-  assert(results.every(r => r.status === 'confirmed' && r.effectId === card.proposal.effectId));
+  assert.equal((await v.queryGrants(card.proposal)).length,1);
   await v.confirmed(card.proposal);
   await v.wait('single Ansible write',async () => v.config().value === 'max_export_workers=8');
   assert.equal(v.config(2).hash,control);
@@ -371,9 +373,8 @@ async function patrol(v:Verifier,control:string) {
     const since = Date.now();
     const t = await v.issue('hub','Patrol order_api','Are order_api monitoring and production service healthy right now?');
     await v.wait('patrol beyond stale collector',async () => {
-      const row = (await v.queryCases(t))[0];
-      return row && v.observed(since,isPrometheusPatrolRead) &&
-        v.observed(since,'order_k8s_http','/healthz') && Number((await v.h.gateway.sessionReadMark(row.session_id))?.readCount) >= 2;
+      return v.observed(since,isPrometheusPatrolRead) &&
+        v.observed(since,'order_k8s_http','/healthz') && Number((await v.sessionMark(t))?.readCount) >= 2;
     });
     assert.equal((await v.live('v1.1.1')).request_timeout_seconds,10);
   } finally { await v.h.stack.scrape(true); }
@@ -403,8 +404,7 @@ export async function orderApi(v:Verifier) {
     const start = Date.now();
     await v.onboard('Query JumpServer host assets and include assets.yaml as a flat top-level YAML map of hostname to asset UUID string (only the two target-node hostnames mapped directly to their UUID strings) in this hub MR. ' +
       'Topology: target-node-01 order_prod, target-node-02 payments_prod. Delegate only green dev to main gitlab_mr_merge ' +
-      'for order_api with allowedPaths [src/**, tests/**]. Add a confidential gitlab_pipeline failed wakeup on any branch ' +
-      'to inspect failed job logs and repair detent/ branches.',true);
+      'for order_api with allowedPaths [src/**, tests/**].',true);
     const jms = v.h.stack.s.jms;
     assert(v.observed(start,isJumpServerAssetRead));
     v.record('JumpServer asset mapping',{order:jms.node1AssetId,control:jms.node2AssetId});

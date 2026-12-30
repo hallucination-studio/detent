@@ -2,8 +2,7 @@
 
 Start with green main. Create the v-prefixed Git tag and a GitLab Release at that commit.
 The release_package tag job uploads a Linux executable and its .sha256 file to the
-Generic Package Registry. It signs a release_ci event after publication. Wait for
-the successful job and check the digest against the registry. Read the checksum
+Generic Package Registry. Wait for the successful job and check the digest against the registry. Read the checksum
 file through gitlab_api. Use the full GitLab origin and the numeric project ID
 for /api/v4/projects/<id>/packages/generic/quota_ledger/<tag>/quota_ledger.
 

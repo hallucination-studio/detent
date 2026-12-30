@@ -2,10 +2,9 @@ import { z } from 'zod';
 import { canonical } from './canonical.ts';
 
 export const EMPTY_REPO_REVISION = '0'.repeat(40);
-export const DEFAULT_WORK_BRANCH_PREFIXES = ['detent/'] as const;
-const DEFAULT_PROTECTED_BRANCHES = ['main', 'master', 'release/*', 'prod', 'production'] as const;
 export const MAX_SELF_REPAIR_ATTEMPTS = 3;
-export const PROPOSAL_ID_RE = /^D-[0-9A-F]{8}$/;
+// Leave room for the longest seal suffix in VARBINARY(128). IDs are case-sensitive path segments.
+export const PROPOSAL_ID_RE = /^[\w:-][\w.:-]{0,118}$/;
 export const HEX_SHA256_RE = /^[a-f0-9]{64}$/;
 export const COMMIT_SHA_RE = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/;
 
@@ -157,11 +156,8 @@ const httpServiceSpec = z.strictObject({
   caEnv: envName.optional(),
   tls: z.strictObject({ caEnv: envName.optional(), certEnv: envName.optional(), keyEnv: envName.optional() }).optional(),
   allowInsecureHttp: z.boolean().optional(),
-  allowedInsecureHosts: z.array(z.string().min(1).max(255)).nonempty().optional(),
+  insecureSkipVerify: z.boolean().optional(),
   allowRedirects: z.boolean().optional(),
-  allowedRedirectOrigins: z.array(z.string().min(1)).nonempty().optional(),
-  denyPathPrefixes: z.array(z.string().startsWith('/')).default([]),
-  readPathPrefixes: z.array(z.string().regex(/^\/[\w~-][\w.~-]*(?:\/[\w~-][\w.~-]*)*$/)).optional(),
   defaultTimeoutMs: z.int().positive().max(600000).default(30000),
   maxResponseBytes: z.int().positive().max(64 * 1024 * 1024).default(2 * 1024 * 1024),
   preserveUnsafeIntegersAsStrings: z.boolean().optional(),
@@ -180,11 +176,8 @@ const gitServiceSpec = z.strictObject({
   writeTokenEnv: envName.optional(),
   webhookSecretEnv: envName.optional(),
   botId: z.string().min(1).max(128).optional(),
-  protectedBranches: z.array(z.string().min(1).max(128)).default([...DEFAULT_PROTECTED_BRANCHES]),
-  workBranchPrefixes: z.array(z.string().regex(/^[a-zA-Z0-9._/-]{1,40}\/$/)).default([...DEFAULT_WORK_BRANCH_PREFIXES]),
   caEnv: envName.optional(),
   allowInsecureHttp: z.boolean().optional(),
-  allowedInsecureHosts: z.array(z.string().min(1).max(255)).nonempty().optional(),
 });
 
 const sshAuthSchema = z.discriminatedUnion('kind', [
@@ -216,18 +209,11 @@ const sshServiceSpec = z.strictObject({
   port: z.int().min(1).max(65535).default(22),
   description: z.string().max(256).optional(),
   level: classification.default('confidential'),
+  access: z.enum(['read', 'write']).default('write'),
   hostKey: z.string().optional(),
-  requireHostKey: z.boolean().default(true),
-  allowedHosts: z.array(z.string().min(1).max(255)).nonempty().optional(),
-  usernamePattern: z.string().optional(),
+  requireHostKey: z.boolean().default(false),
   auth: sshAuthSchema,
   defaultTimeoutMs: z.int().positive().max(600000).default(30000),
-  readCommands: z.array(z.string().trim().min(1).max(128)).optional(),
-  readCommandPrefixes: z.array(z.string().min(1).max(128)).default([
-    'uptime', 'df', 'du', 'free', 'ps', 'top -b', 'ss', 'netstat', 'ls', 'cat', 'head', 'tail',
-    'grep', 'awk', 'stat', 'hostname', 'uname', 'whoami', 'id', 'systemctl status', 'systemctl is-active',
-    'journalctl', 'docker ps', 'docker logs', 'kubectl get', 'kubectl describe', 'kubectl logs',
-  ]),
 });
 
 const sqlServiceSpec = z.strictObject({
@@ -242,15 +228,11 @@ const sqlServiceSpec = z.strictObject({
   readUserEnv: envName,
   readPasswordEnv: envName,
   sslCaEnv: envName.optional(),
-  allowedInsecureHosts: z.array(z.string().min(1).max(255)).nonempty().optional(),
   requireTls: z.boolean().optional(),
-  allowedSchemas: z.array(idString).nonempty().optional(),
   defaultTimeoutMs: z.int().positive().max(120000).default(15000),
   maxRows: z.int().positive().max(5000).default(500),
   maxBytes: z.int().positive().max(2 * 1024 * 1024).default(262144),
 });
-
-const flagName = z.string().regex(/^(?:-[a-zA-Z0-9]|--[a-zA-Z0-9][a-zA-Z0-9-]{0,62})$/);
 
 const cliServiceSpec = z.strictObject({
   kind: z.literal('cli'),
@@ -264,13 +246,7 @@ const cliServiceSpec = z.strictObject({
   dockerBin: z.string().regex(/^\/[^\x00-\x1f\x7f\s]+$/).optional(),
   description: z.string().max(256).optional(),
   level: classification.default('internal'),
-  globalBooleanFlags: z.array(flagName).default([]),
-  globalValueFlags: z.array(flagName).default([]),
-  allowOutputFormatFlag: z.boolean().default(false),
-  allowedSubcommands: z.array(z.string().regex(/^[a-zA-Z0-9._:-]{1,64}$/)).nonempty().optional(),
-  readSubcommands: z.array(z.string().regex(/^[a-zA-Z0-9._:-]{1,64}$/)).default([
-    'get', 'list', 'describe', 'status', 'version', 'diff', 'template', 'lint', 'check', 'plan', 'show',
-  ]),
+  access: z.enum(['read', 'write']).default('write'),
   envSecrets: z.record(idString, envName).optional(),
   staticEnv: z.record(envName, z.string().refine(v => !/[\0\r\n]/.test(v))).optional(),
   cwd: z.string().regex(/^\/[^\x00-\x1f\x7f]*$/).optional(),
@@ -294,23 +270,16 @@ export interface ServiceSummary {
   readonly level: Classification;
   readonly description?: string;
   readonly canWrite: boolean;
+  readonly access?: 'read' | 'write';
+  readonly globalBooleanFlags?: readonly string[];
+  readonly globalValueFlags?: readonly string[];
   readonly origin?: string;
   readonly host?: string;
   readonly database?: string;
   readonly dialect?: string;
   readonly environment?: string;
-  readonly allowedSchemas?: readonly string[];
   readonly provider?: 'gitlab' | 'github' | 'generic';
   readonly apiPathPrefix?: string;
-  readonly workBranchPrefixes?: readonly string[];
-  readonly protectedBranches?: readonly string[];
-  readonly readPathPrefixes?: readonly string[];
-  readonly readCommands?: readonly string[];
-  readonly readCommandPrefixes?: readonly string[];
-  readonly readSubcommands?: readonly string[];
-  readonly allowedSubcommands?: readonly string[];
-  readonly globalBooleanFlags?: readonly string[];
-  readonly globalValueFlags?: readonly string[];
 }
 
 export type RatchetTier = 'AUTO' | 'GATED' | 'DENY';
@@ -857,7 +826,6 @@ export interface GatewayService {
   rejectVote(id: string, approver: string, reason?: string): Maybe<void>;
   authorizeVote(id: string, source: string): Maybe<VoteOutcome>;
   authorizeByPolicy(id: string, ruleId: string): Maybe<string>;
-  authorizeAutoReview(id: string, reviewer: string): Maybe<string>;
   commit(id: string, grantId: string): Maybe<ExecutionReceipt>;
   receipt(id: string): Maybe<ExecutionReceipt | undefined>;
   reconcile(effectId: string): Maybe<ExecutionReceipt>;

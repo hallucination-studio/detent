@@ -83,9 +83,6 @@ function resolve(spec: ServiceSpec, env: NodeJS.ProcessEnv, hooks: CarrierHooks)
   if ('origin' in spec && !isPermittedKeyringOrigin(spec.origin, spec)) throw Error('INVALID_ORIGIN');
   switch (spec.kind) {
     case 'http': {
-      for (const origin of spec.allowedRedirectOrigins ?? []) {
-        if (!isPermittedKeyringOrigin(origin, spec) || new URL(origin).pathname !== '/') throw Error('INVALID_ORIGIN');
-      }
       const { caEnv = spec.caEnv, certEnv, keyEnv } = spec.tls ?? {};
       if (!!certEnv !== !!keyEnv) throw Error('MISSING_MTLS_CREDENTIALS');
       const ca = caEnv && value(caEnv, true);
@@ -108,9 +105,8 @@ function resolve(spec: ServiceSpec, env: NodeJS.ProcessEnv, hooks: CarrierHooks)
     }
     case 'ssh': {
       if (spec.requireHostKey && !spec.hostKey?.trim()) throw Error('HOST_KEY_REQUIRED');
-      if (spec.usernamePattern) new RegExp(spec.usernamePattern);
       const a = spec.auth;
-      return { ...spec, ...common, canWrite: true, ...(a.kind === 'static-key' && {
+      return { ...spec, ...common, canWrite: spec.access === 'write', ...(a.kind === 'static-key' && {
         privateKey: secret(a.privateKeyEnv, true), passphrase: a.passphraseEnv && secret(a.passphraseEnv),
         username: a.usernameEnv && value(a.usernameEnv) }) };
     }
@@ -118,7 +114,7 @@ function resolve(spec: ServiceSpec, env: NodeJS.ProcessEnv, hooks: CarrierHooks)
       return { ...spec, ...common, username: value(spec.readUserEnv), password: secret(spec.readPasswordEnv),
         ca: spec.sslCaEnv && value(spec.sslCaEnv, true), canWrite: false };
     case 'cli':
-      return { ...spec, ...common, envSecrets: fields(spec.envSecrets), canWrite: true };
+      return { ...spec, ...common, envSecrets: fields(spec.envSecrets), canWrite: spec.access === 'write' };
   }
 }
 
@@ -136,7 +132,7 @@ export function resolveKeyring(raw: unknown, env: NodeJS.ProcessEnv, hooks: Carr
     if (s.kind !== 'ssh' || s.auth.kind !== 'http-minted-ephemeral') continue;
     const issuer = services.get(s.auth.issuerServiceId);
     if (issuer?.kind !== 'http' || !issuer[s.auth.credentialClass]) throw Error('INVALID_ISSUER');
-    checkedPath(s.auth.mintPath, issuer.denyPathPrefixes);
+    checkedPath(s.auth.mintPath);
   }
   return services;
 }
@@ -154,21 +150,13 @@ export function listServiceSummaries(keyring: KeyringRegistry, ceiling: Classifi
   const secrets = [...keyring.values()].flatMap(s => s.allSecrets);
   return [...keyring.values()].filter(s => s.kind !== 'plan').filter(s => visible(s.level, ceiling)).map(s => ({
     id: s.id, kind: s.kind, level: s.level, canWrite: s.canWrite,
+    ...('access' in s && { access: s.access }),
     ...(s.description && { description: redactSecretsOnly(s.description, secrets) }),
     ...('origin' in s && { origin: new URL(s.origin).origin }),
     ...('host' in s && { host: s.host }),
     ...('environment' in s && s.environment && { environment: s.environment }),
-    ...(s.kind === 'git' && { provider: s.provider, apiPathPrefix: s.apiPathPrefix,
-      workBranchPrefixes: [...s.workBranchPrefixes], protectedBranches: [...s.protectedBranches] }),
-    ...(s.kind === 'http' && s.readPathPrefixes && { readPathPrefixes: [...s.readPathPrefixes] }),
-    ...(s.kind === 'ssh' && (s.readCommands
-      ? { readCommands: [...s.readCommands] } : { readCommandPrefixes: [...s.readCommandPrefixes] })),
-    ...(s.kind === 'cli' && { readSubcommands: [...s.readSubcommands],
-      ...(s.globalBooleanFlags.length > 0 && { globalBooleanFlags: [...s.globalBooleanFlags] }),
-      ...(s.globalValueFlags.length > 0 && { globalValueFlags: [...s.globalValueFlags] }),
-      ...(s.allowedSubcommands && { allowedSubcommands: [...s.allowedSubcommands] }) }),
-    ...(s.kind === 'sql' && { database: s.database, dialect: s.dialect,
-      ...(s.allowedSchemas && { allowedSchemas: [...s.allowedSchemas] }) }),
+    ...(s.kind === 'git' && { provider: s.provider, apiPathPrefix: s.apiPathPrefix }),
+    ...(s.kind === 'sql' && { database: s.database, dialect: s.dialect }),
   }));
 }
 

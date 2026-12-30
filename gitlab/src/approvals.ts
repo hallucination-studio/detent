@@ -1,45 +1,51 @@
-export interface ParsedDecisionBatch {
-  readonly kind: 'approve' | 'reject' | 'inspect';
-  readonly proposalIds: readonly string[];
+export interface ParsedApprovalReply {
+  readonly kind: 'approve' | 'reject';
   readonly reason?: string;
 }
 
-export function parseDecisionBatch(noteBody: string): ParsedDecisionBatch | undefined {
-  const line = noteBody.replace(/[ \t\r\n]+$/, '');
-  const match = /^(同意|拒绝|查证) (D-[A-F0-9]{8}(?: D-[A-F0-9]{8})*)(?:[：:] ?([^\r\n]+))?$/.exec(line);
-  if (!match) return;
-  const proposalIds = [...new Set(match[2].split(' '))];
-  if (proposalIds.length > 16) return;
-  const kind = match[1] === '同意' ? 'approve' : match[1] === '拒绝' ? 'reject' : 'inspect';
-  const reason = match[3]?.trim() || undefined;
-  if (reason && kind !== 'reject') return;
-  return { kind, proposalIds, ...(reason && { reason }) };
-}
+const APPROVE_KEYWORDS = new Set(['同意', '批准', '通过', 'ok', 'yes', 'approve', 'lgtm']);
+const INTENT_RE = /^(同意|批准|通过|ok|yes|approve|lgtm|拒绝|不同意|否决|reject|no)(?:(?:[ \t]+|[:：][ \t]*)(.*))?$/i;
 
-export const MALFORMED_DECISION_HINT = '未识别为有效审批指令：请单独成行回复「同意 D-XXXXXXXX」、「拒绝 D-XXXXXXXX：原因」或「查证 D-XXXXXXXX」（短码需大写且无前导空格）。';
+export function parseApprovalReply(noteBody: string): ParsedApprovalReply | undefined {
+  let fence: { char: '`' | '~'; len: number } | undefined;
+  let inQuote = false;
+  const lines: string[] = [];
 
-export function isMalformedDecisionAttempt(raw: string): boolean {
-  if (parseDecisionBatch(raw) || /^(?:>|```|~~~| {4}|\t)/.test(raw)) return false;
-  const trimmed = raw.trim();
-  return /^(?:同意|拒绝|查证)(?:[\s:：]|(?=[dD]-))/u.test(trimmed) &&
-    /(?:^|[\s:：]|(?:同意|拒绝|查证))[dD]-\S*/u.test(trimmed);
-}
+  for (const rawLine of noteBody.replace(/\r\n?/g, '\n').split('\n')) {
+    if (fence) {
+      const close = /^ {0,3}(`+|~+)[ \t]*$/.exec(rawLine);
+      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
+        fence = undefined;
+      }
+      continue;
+    }
+    const open = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(rawLine);
+    if (open && (open[1][0] === '~' || !open[2].includes('`'))) {
+      fence = { char: open[1][0] as '`' | '~', len: open[1].length };
+      inQuote = false;
+      continue;
+    }
+    if (/^(?: {4}|\t)/.test(rawLine)) {
+      inQuote = false;
+      continue;
+    }
+    if (/^ {0,3}>/.test(rawLine)) {
+      inQuote = true;
+      continue;
+    }
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      inQuote = false;
+      continue;
+    }
+    if (inQuote) continue;
+    lines.push(trimmed);
+  }
 
-// Keep indentation significant even for single-code callers.
-function decision(noteBody: string, kind: '同意' | '拒绝' | '查证') {
-  const line = noteBody.replace(/[ \t\r\n]+$/, '');
-  const match = /^(同意|拒绝|查证) (D-[A-F0-9]{8})$/.exec(line);
-  return match?.[1] === kind ? match[2] : undefined;
-}
-
-export function parseShortCodeReply(noteBody: string) {
-  return decision(noteBody, '同意');
-}
-
-export function rejectReply(noteBody: string) {
-  return decision(noteBody, '拒绝');
-}
-
-export function lookupReply(noteBody: string) {
-  return decision(noteBody, '查证');
+  if (lines.length !== 1) return undefined;
+  const match = INTENT_RE.exec(lines[0]);
+  if (!match) return undefined;
+  const kind = APPROVE_KEYWORDS.has(match[1].toLowerCase()) ? 'approve' : 'reject';
+  const reason = match[2]?.trim() || undefined;
+  return reason ? { kind, reason } : { kind };
 }

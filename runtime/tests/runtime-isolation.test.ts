@@ -186,7 +186,6 @@ describe('Zone 2 detent-runtime isolation', () => {
     });
     expect(clean.DETENT_MODEL_SESSION_TOKEN).toBe('lease-cap-only');
     expect(clean.UNRELATED_HOST_VAR).toBeUndefined();
-    expect(FORBIDDEN_RUNTIME_SECRETS).toEqual(expect.arrayContaining(['DETENT_JEV_API_KEY', 'DETENT_JEV_TOKEN']));
     for (const secretKey of FORBIDDEN_RUNTIME_SECRETS) {
       expect(() => assertZeroExternalSecrets({ [secretKey]: 'leaked-value' })).toThrowError(
         expect.objectContaining({ code: 'RUNTIME_SECRET_LEAK' }),

@@ -9,7 +9,6 @@ import { COMMIT_SHA_RE, EMPTY_REPO_REVISION, hubGovernanceSchema, keyringConfigS
   type GatewayService, type HubGovernance, type HubSnapshot } from '../executor/contracts.ts';
 import type { LabHistorySync, LabConfig } from '../executor/lab/workspace.ts';
 import { createRemoteGatewayClient } from './executor.ts';
-export { resolveJevConfig as jevConfiguration } from '../executor/jev.ts';
 
 export function controlDatabase(env: NodeJS.ProcessEnv = process.env): string | undefined {
   return env.DETENT_CONTROL_MYSQL_DATABASE?.trim() || env.MYSQL_DATABASE?.trim() || undefined;

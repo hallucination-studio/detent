@@ -4,7 +4,7 @@ import { createInterface, type Interface } from 'node:readline/promises';
 import { stripVTControlCharacters } from 'node:util';
 import type { DeepSeekHarnessOptions, SdkUserQuestionAnswer } from '@deepseek-ai/dsh-sdk-client';
 import { classification, visible, type Authority, type ExecutionReceipt, type WakeupPayload } from '../../executor/contracts.ts';
-import { assemble, isMalformedDecisionAttempt, MALFORMED_DECISION_HINT, parseDecisionBatch, redactOutbound } from '../../gitlab/src/index.ts';
+import { assemble, parseApprovalReply, redactOutbound } from '../../gitlab/src/index.ts';
 import { renderApprovalCard, renderReceiptCard, sanitizeCardText } from '../../executor/cards.ts';
 import { digest } from '../../executor/seal.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
@@ -18,10 +18,10 @@ const cliApprovalVerifier: ApprovalVerifier = {
   kind: 'cli',
   async verify({ proposal, thread, source, challengeDigest }) {
     const uid = userInfo().uid;
-    const decision = parseDecisionBatch(source);
+    const decision = parseApprovalReply(source);
     if (!process.stdin.isTTY || !process.stdout.isTTY || proposal.owner.channel !== 'cli' ||
         thread.id !== digest(proposal.owner) || thread.root !== uid || uid !== process.getuid?.() ||
-        decision?.kind !== 'approve' || !decision.proposalIds.includes(proposal.id) || !visible(proposal.owner.audience,
+        decision?.kind !== 'approve' || !visible(proposal.owner.audience,
           classification.parse(process.env.DETENT_CLI_CEILING ?? 'confidential'))) throw Error('LOCAL_IDENTITY_REQUIRED');
     return { challengeDigest, approverId: 'uid:' + uid, approved: true, assurance: 'local-tty' };
   },
@@ -85,12 +85,13 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
     },
   });
   async function ask(input: string, interactive = false, continuation = false, wakePayload?: WakeupPayload): Promise<string> {
-    const decision = continuation ? undefined : parseDecisionBatch(input);
-    if (!continuation && !decision && isMalformedDecisionAttempt(input)) return MALFORMED_DECISION_HINT;
+    const decision = continuation ? undefined : parseApprovalReply(input);
     if (decision) {
       if (!gateway || !trusted || !engine) throw Error('UNVERIFIED');
+      const ids = await brain.pendingProposalIds(p);
+      if (!ids.length) throw Error('NO_DECISION');
       const replies: string[] = [];
-      for (const id of decision.proposalIds) {
+      for (const id of ids) {
         const c = await gateway.proposal(id);
         const thread = await gateway.thread(id);
         if (!await verify() || c.id !== id || partition(p) !== partition(c.owner) || !visible(c.level, p.audience) ||
@@ -100,29 +101,29 @@ export function cli(brain: Colleague, flags: { repo?: string; speaker?: string; 
             throw Error('UNVERIFIED');
           const rejectedBy = 'uid:' + owner.uid;
           const { reason } = decision;
-          await gateway.rejectVote(id, rejectedBy, reason);
+          try { await gateway.rejectVote(id, rejectedBy, reason); }
+          catch (err) {
+            if (err instanceof Error && err.message === 'ALREADY_REJECTED') continue;
+            throw err;
+          }
           await engine.settleRejectionAndContinue(c, { rejectedBy, ...(reason && { reason }), rejectedAt: new Date().toISOString() });
-          replies.push('已记录拒绝 ' + id + (reason ? '：' + redactOutbound(reason, trusted.secrets, true) : '') + '。');
+          replies.push('已记录拒绝' + (reason ? '：' + redactOutbound(reason, trusted.secrets, true) : '') + '。');
           continue;
         }
-        let receipt = await gateway.receipt(id);
-        if (decision.kind === 'inspect' || await gateway.voted(id)) {
-          if (!receipt && !await gateway.voted(id)) throw Error('NO_DECISION');
-          if (!receipt || ['waiting', 'unknown', 'partial'].includes(receipt.status)) receipt = await gateway.reconcile(c.effectId);
-        } else if (!receipt || receipt.status === 'waiting') {
-          if (!interactive) throw Error('UNVERIFIED');
-          const voteSource = decision.proposalIds.length > 1 ? '同意 ' + id : input;
-          await localAuthority(c, thread, voteSource);
-          const vote = await gateway.authorizeVote(id, voteSource);
-          if (!vote.ready) {
-            replies.push(assemble(renderApprovalCard(c, true, trusted.cardKey, vote), trusted.secrets));
-            continue;
-          }
-          receipt = await commitOnce(gateway, c, vote.grantId);
+        if (!interactive) throw Error('UNVERIFIED');
+        const previous = await gateway.receipt(id);
+        if (previous && previous.status !== 'waiting' || await gateway.voted(id)) continue;
+        await localAuthority(c, thread, input);
+        const vote = await gateway.authorizeVote(id, input);
+        if (!vote.ready) {
+          replies.push(assemble(renderApprovalCard(c, true, trusted.cardKey, vote), trusted.secrets));
+          continue;
         }
+        const receipt = await commitOnce(gateway, c, vote.grantId);
         await engine.settleProposalAndContinue(c, receipt);
         replies.push(assemble(renderReceiptCard(c, receipt, trusted.cardKey), trusted.secrets));
       }
+      if (!replies.length) throw Error('NO_DECISION');
       return replies.join('\n\n');
     }
     if (trusted && !continuation && await verify()) {

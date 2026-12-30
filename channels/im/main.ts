@@ -10,16 +10,16 @@ import { classification, visible, type ActionProposal, type ExecutionReceipt, ty
 import { renderApprovalCard, renderReceiptCard } from '../../executor/cards.ts';
 import { listen, equal } from '../../executor/server.ts';
 import { canonical, digest, Seals } from '../../executor/seal.ts';
-import { assemble, isMalformedDecisionAttempt, MALFORMED_DECISION_HINT, parseDecisionBatch } from '../../gitlab/src/index.ts';
+import { assemble } from '../../gitlab/src/index.ts';
 import { signedInteractionPayload, type SignedInteractionEnvelope } from '../approvals.ts';
 import { caseIdentity, Colleague, partition } from '../colleague.ts';
 import { channelArtifacts, configuration, controlDatabase, createGovernanceRepoAccessCheck, createKeyringRepoResolver,
-  jevConfiguration, openChannelHub, remoteGateway, setting } from '../config.ts';
+  openChannelHub, remoteGateway, setting } from '../config.ts';
 import { settleProposalAndContinue, acceptsUnattended, caseOwner, commitOnce, createChannelEngine, tryDelegatedAutoApprove, wakeupPrompt } from '../engine.ts';
 import { startScheduler, type SchedulerOptions } from '../scheduler.ts';
 import { ingestGenericWebhook, loadWebhookSources } from '../webhooks/generic.ts';
 import { checkLiveWatch } from '../gitlab/automation.ts';
-import { imShortCode, imWorkspaceAllowed, inboundImSchema, WebhookImAdapter } from './webhook.ts';
+import { imApprovalReply, imWorkspaceAllowed, inboundImSchema, WebhookImAdapter } from './webhook.ts';
 
 async function rawRequestBody(req: NodeJS.ReadableStream, limit = 4 * 1024 * 1024): Promise<Buffer> {
   const chunks: Buffer[] = [];
@@ -49,9 +49,8 @@ export async function startIm() {
   if (gateway && (!approvalSecret || approvalSecret.length < 32 || approvalSecret === signingSecret ||
       !allowedApprovers.length && !accessCheckUrl)) throw Error('IM_APPROVAL_NOT_CONFIGURED');
   const config = configuration();
-  const jev = jevConfiguration(env);
   const webhookSources = loadWebhookSources(env);
-  const secrets = [config.apiKey, jev?.apiKey ?? '', signingSecret, approvalSecret ?? '', cardKey, env.DETENT_EXECUTOR_TOKEN ?? '',
+  const secrets = [config.apiKey, signingSecret, approvalSecret ?? '', cardKey, env.DETENT_EXECUTOR_TOKEN ?? '',
     ...[...webhookSources.values()].map(spec => spec.secret)];
   const adapter = new WebhookImAdapter({
     channel: env.DETENT_IM_CHANNEL, outboundUrl: setting('DETENT_IM_OUTBOUND_URL'), signingSecret, secrets, accessCheckUrl,
@@ -75,7 +74,6 @@ export async function startIm() {
     onDispatchReceipt: relay && ((p, r, sourceNoteId) => settleProposalAndContinue(p, r,
       { relay, reconcileQueue, sharedThreadSessions, sourceNoteId })),
     historySync, sharedThreadSessions, currentHub: hub.currentHub, resolveProjectConfig: hub.resolveProjectConfig,
-    jev: jev && { ...jev, secrets },
     resolveRepoRemote: createKeyringRepoResolver(env), canAccessRepo: createGovernanceRepoAccessCheck(hub.currentGovernance),
     sessionLeases: control && new SessionWriterLeaseStore(control),
   });
@@ -224,15 +222,13 @@ export async function startIm() {
   async function handleImMessage(raw: unknown) {
     const msg = inboundImSchema.parse(raw);
     if (msg.channel !== adapter.channel || msg.senderId === env.DETENT_IM_BOT_ID) throw Error('WRONG_TARGET');
-    const decision = imShortCode(msg);
-    if (decision) return handleImApprovalCallback(decision, msg);
-    const malformed = isMalformedDecisionAttempt(msg.text);
-    if (!malformed && !adapter.shouldTrigger(msg, { requireMention })) return;
     const room: Partition = { channel: adapter.channel, permissionDomain, projectId: msg.workspaceId,
       topic: 'thread/' + msg.threadId, threadScope: msg.threadId, speakerId: msg.senderId,
       audience: msg.audience, internal: msg.internal };
+    const approval = imApprovalReply(msg);
+    if (approval) return handleImApprovalReply(approval, msg, room);
+    if (!adapter.shouldTrigger(msg, { requireMention })) return;
     if (!await verifyRoom(room)) throw Error('ACCESS_DENIED');
-    if (malformed) return send(room, digest(['decision-hint', room, msg.messageId]), MALFORMED_DECISION_HINT, msg.threadId);
     let record = await relay?.findCaseByIdentity(caseIdentity(room, { sharedThread: sharedThreadSessions }));
     if (relay && record) {
       await relay.clearRejectedDigests(record.caseId);
@@ -242,7 +238,34 @@ export async function startIm() {
     await respond(room, msg.text, msg.messageId, record);
   }
 
-  async function handleImApprovalCallback(envelope: SignedInteractionEnvelope, reply?: z.infer<typeof inboundImSchema>) {
+  async function handleImApprovalReply(
+    reply: NonNullable<ReturnType<typeof imApprovalReply>>,
+    msg: z.infer<typeof inboundImSchema>,
+    room: Partition,
+  ) {
+    if (!gateway || !approvalSecret || !seals || !backend) throw Error('IM_APPROVAL_NOT_CONFIGURED');
+    if (!await verifyRoom(room)) throw Error('ACCESS_DENIED');
+    const candidates = await brain.pendingProposalIds(room);
+    const matched: SignedInteractionEnvelope[] = [];
+    for (const proposalId of candidates) {
+      const unsigned = {
+        interactionId: reply.interactionId, proposalId, approverId: reply.approverId,
+        decision: reply.decision, timestamp: reply.timestamp, workspaceId: reply.workspaceId, threadId: reply.threadId,
+      };
+      const expected = 'sha256=' + createHmac('sha256', approvalSecret).update(canonical(unsigned)).digest('hex');
+      if (equal(reply.signature, expected)) matched.push({ ...unsigned, signature: reply.signature });
+    }
+    if (!matched.length) throw Error('UNVERIFIED_DECISION');
+    for (const envelope of matched) {
+      await handleImApprovalCallback(envelope, msg, reply.reason);
+    }
+  }
+
+  async function handleImApprovalCallback(
+    envelope: SignedInteractionEnvelope,
+    reply?: z.infer<typeof inboundImSchema>,
+    replyReason?: string,
+  ) {
     if (!gateway || !approvalSecret || !seals || !backend) throw Error('IM_APPROVAL_NOT_CONFIGURED');
     const { signature, ...unsigned } = envelope;
     const expected = 'sha256=' + createHmac('sha256', approvalSecret).update(canonical(unsigned)).digest('hex');
@@ -252,14 +275,14 @@ export async function startIm() {
     const room = proposal.owner;
     const thread = await gateway.thread(id);
     const ts = Date.parse(envelope.timestamp);
-    if (!thread || thread.id !== threadId || thread.root !== 0 || thread.approvalLocation ||
+    if (proposal.id !== id || !thread || thread.id !== threadId || thread.root !== 0 || thread.approvalLocation ||
         !permittedThreads(room).includes(threadId) || String(room.projectId) !== workspaceId ||
         !visible(proposal.level, room.audience) || reply && (reply.internal !== room.internal || reply.audience !== room.audience) ||
-        !Number.isFinite(ts) || ts < thread.boundAt || Math.abs(Date.now() - ts) > 300_000 ||
+        !Number.isFinite(ts) ||
         decision !== 'inspect' && ts > Date.parse(proposal.expiresAt)) throw Error('UNVERIFIED_DECISION');
     const identity = approverId.startsWith('im:') ? approverId : 'im:' + approverId;
     if (!await verifyRoom(room) || [identity, approverId].includes(env.DETENT_IM_BOT_ID ?? '') ||
-        !proposal.eligibleApprovers.includes(identity) ||
+        proposal.eligibleApprovers.length && !proposal.eligibleApprovers.includes(identity) ||
         allowedApprovers.length && !allowedApprovers.some(v => v === identity || v === approverId) ||
         !await adapter.verifySenderAccess(workspaceId, approverId, room.audience)) throw Error('ACCESS_DENIED');
     const receipt = await backend.withLock(id + '.im-decision', async lease => {
@@ -273,7 +296,7 @@ export async function startIm() {
       if (decision === 'reject') {
         if (prior && prior.status !== 'waiting' || await gateway.voted(id)) throw Error('ALREADY_DECIDED');
         lease?.assertHeld();
-        const reason = reply && parseDecisionBatch(reply.text)?.reason;
+        const reason = replyReason;
         await gateway.rejectVote(id, identity, reason);
         await engine.settleRejectionAndContinue(proposal, {
           rejectedBy: identity, ...(reason && { reason }), rejectedAt: new Date().toISOString(),

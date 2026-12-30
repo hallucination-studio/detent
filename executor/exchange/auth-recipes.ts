@@ -27,7 +27,7 @@ function clearOAuth2TokenCache() {
 interface TokenOptions {
   fetch?: typeof fetch; now?: () => number; timeoutMs?: number; forceRefresh?: boolean;
   ca?: string; cert?: string; key?: string;
-  allowInsecureHttp?: boolean; allowedInsecureHosts?: readonly string[];
+  allowInsecureHttp?: boolean;
 }
 type OAuthRecipe = Extract<AuthRecipe, { tokenUrl: string }>;
 

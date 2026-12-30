@@ -177,7 +177,7 @@ function watchSemanticKey(w: CaseWatch): string {
 interface BarrierResult { watchId: string; summary: string }
 
 export function barrierResult(watch: CaseWatch, summary: unknown): BarrierResult {
-  return { watchId: watch.watchId, summary: typeof summary === 'string' ? summary.slice(0, 160) : '已匹配，结果需复查' };
+  return { watchId: watch.watchId, summary: typeof summary === 'string' ? summary.slice(0, 160) : 'WATCH_MATCHED' };
 }
 
 function watchPayload(w: CaseWatch, payload: WakeupPayload) {
@@ -605,8 +605,8 @@ export class RelayStore {
           if (!watch) continue;
           const result = await consumeGroup(tx, c, remaining, [watch], {
             summary: watch.kind === 'timer'
-              ? `约定的复查时间已到（${watch.targetId}，截止 ${watch.timeoutAt}）。`
-              : `等待已超时（${watch.kind} / ${watch.targetId}，截止 ${watch.timeoutAt}），结果仍未知。`,
+              ? `WATCH_TIMER_DUE ${watch.targetId} ${watch.timeoutAt}`
+              : `WATCH_TIMEOUT ${watch.kind} ${watch.targetId} ${watch.timeoutAt}`,
             source: 'watch', projectId: watch.projectId, eventKind: watch.kind,
             data: { timedOut: true, expiredAt: now, targetId: watch.targetId, timeoutAt: watch.timeoutAt },
           }, now, 'EXPIRED');

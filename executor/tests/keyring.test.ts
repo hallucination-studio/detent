@@ -47,9 +47,31 @@ it('rejects invalid service boundaries, duplicate names and shared write credent
     expect(() => resolveKeyring({ services: [service] }, { ...env, WRITE_TOKEN: env.READ_TOKEN })).toThrow('CREDENTIAL_REUSE');
     expect(() => resolveKeyring({ services: [service] }, {})).toThrow('MISSING_SECRET');
   }
-  expect(isPermittedKeyringOrigin('http://example.org', { allowInsecureHttp: true })).toBe(false);
+  expect(isPermittedKeyringOrigin('http://example.org')).toBe(false);
+  expect(isPermittedKeyringOrigin('http://example.org', { allowInsecureHttp: true })).toBe(true);
   expect(isPermittedKeyringOrigin('http://issuer.svc', { allowInsecureHttp: true })).toBe(true);
   expect(isPermittedKeyringOrigin('https://example.org/?key=value')).toBe(false);
+});
+
+it('defaults SSH requireHostKey to false and exposes access for SSH and CLI', () => {
+  const sshKey = { SSH_KEY: 'private-key' };
+  const registry = resolveKeyring({
+    services: [
+      { id: 'ssh-ro', kind: 'ssh', host: 'jump.local', access: 'read',
+        auth: { kind: 'static-key', privateKeyEnv: 'SSH_KEY' } },
+      { id: 'cli-rw', kind: 'cli', binary: '/usr/bin/echo' },
+    ],
+  }, sshKey);
+  expect(registry.get('ssh-ro')?.canWrite).toBe(false);
+  expect(registry.get('cli-rw')?.canWrite).toBe(true);
+  expect(listServiceSummaries(registry, 'confidential')).toEqual([
+    { id: 'ssh-ro', kind: 'ssh', level: 'confidential', canWrite: false, access: 'read', host: 'jump.local' },
+    { id: 'cli-rw', kind: 'cli', level: 'internal', canWrite: true, access: 'write' },
+  ]);
+  expect(() => resolveKeyring({
+    services: [{ id: 'ssh-strict', kind: 'ssh', host: 'jump.local', requireHostKey: true,
+      auth: { kind: 'static-key', privateKeyEnv: 'SSH_KEY' } }],
+  }, sshKey)).toThrow('HOST_KEY_REQUIRED');
 });
 
 it('mints a host-only credential for exactly one SSH consumer and one use', async () => {

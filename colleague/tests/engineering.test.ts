@@ -324,7 +324,7 @@ it('routes proposals and combined watches with validated IDs, scalar maps and no
   }
   expect(await call('detent_proposal', { action: 'cancel', proposalId: '../' })).toHaveProperty('error');
   expect(await call('detent_watch', { action: 'cancel', watchId: '..' })).toHaveProperty('error');
-  expect(calls.map(c => c.route)).toEqual(['GET /v1/receipts', 'GET /v1/receipt/' + proposalId, 'POST /v1/cancel/' + proposalId,
+  expect(calls.map(c => c.route)).toEqual(['GET /v1/receipts', 'GET /v1/receipt/' + proposalId.toLowerCase(), 'POST /v1/cancel/' + proposalId.toLowerCase(),
     'POST /v1/watches', 'GET /v1/watches', 'DELETE /v1/watches/w-1']);
 });
 

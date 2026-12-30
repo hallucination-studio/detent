@@ -462,7 +462,7 @@ export class EffectClearinghouse {
         [String(a.totalCount), id(a.reservationId)]);
       await tx.execute("UPDATE effect_attempts SET state='ABORTED', reason=? WHERE attempt_id=?", [reason, id(attemptId)]);
       await this.#appendException(tx, await this.#auditHead(tx, true), a.resourceScope,
-        { ...a, kind: 'FAILED', reasonCode: 'PRE_SEND_REJECTED', detail: '未发出' });
+        { ...a, kind: 'FAILED', reasonCode: 'PRE_SEND_REJECTED', detail: 'NOT_SENT' });
     });
   }
 
@@ -793,7 +793,7 @@ export class EffectClearinghouse {
       const reported = new Set(exceptions.map(e => e.attemptId));
       for (const a of unresolved) {
         if (!reported.has(a.attemptId)) exceptions.push(await this.#appendException(tx, head, resourceScope, {
-          ...a, kind: 'UNCERTAIN', reasonCode: 'EVIDENCE_PENDING', detail: '等待独立对账',
+          ...a, kind: 'UNCERTAIN', reasonCode: 'EVIDENCE_PENDING', detail: 'RECONCILE_PENDING',
         }));
       }
       const checkpoint = latest && head.checkpointReceiptCount === head.receiptCount &&

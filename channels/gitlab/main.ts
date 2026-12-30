@@ -11,7 +11,7 @@ import { automation, deliverGitLabUnattendedReply, deliverRepairBlocked } from '
 import { Colleague, partition } from '../colleague.ts';
 import {
   channelArtifacts, configuration, controlDatabase, createRepoRemoteResolver, dataRoot, gitlabSettings,
-  jevConfiguration, loadKeyring, openChannelHub, remoteGateway, setting,
+  loadKeyring, openChannelHub, remoteGateway, setting,
 } from '../config.ts';
 import { settleProposalAndContinue, acceptsUnattended, caseOwner, tryDelegatedAutoApprove, UnattendedWakeLimiter, wakeupPrompt } from '../engine.ts';
 import { loadWebhookSources } from '../webhooks/generic.ts';
@@ -75,7 +75,6 @@ async function main() {
   const env = process.env;
   assertSupportedDriver(env);
   const config = configuration();
-  const jev = jevConfiguration(env);
   const { settings, ...connection } = gitlabSettings();
   const { permissionDomain } = settings;
   const gateway = remoteGateway();
@@ -90,7 +89,7 @@ async function main() {
   const secret = setting('GITLAB_WEBHOOK_SECRET');
   const collabToken = setting('GITLAB_COLLAB_TOKEN');
   const cardKey = gateway ? setting('BOT_TURN_KEY') : undefined;
-  const secrets = [secret, settings.signingKey, config.apiKey, jev?.apiKey ?? '', env.DETENT_EXECUTOR_TOKEN ?? '', cardKey ?? '',
+  const secrets = [secret, settings.signingKey, config.apiKey, env.DETENT_EXECUTOR_TOKEN ?? '', cardKey ?? '',
     ...[...webhookSources.values()].map(s => s.secret)];
   const client = new GitLabClient({ ...connection, collabToken, secrets });
   const service = loadKeyring().services.find(s => s.kind === 'git' && s.provider === 'gitlab' &&
@@ -158,11 +157,10 @@ async function main() {
       await deliverRepairBlocked(info, { ...replies, outbox });
       if (outbox) await serverRef?.drainOutbox();
     },
-    canReadWatch, serviceId: service?.id, workBranchPrefixes: service?.kind === 'git' ? service.workBranchPrefixes : undefined,
+    canReadWatch, serviceId: service?.id,
     traceLevel: service?.level, secrets: [...secrets, collabToken] });
   const reconcileQueue = control && new ReconcileQueue(control);
   const brain = new Colleague(config, gateway, relay, hooks?.checkLiveWatch, {
-    jev: jev && { ...jev, secrets: replies.secrets },
     onDispatchReceipt: relay && ((p, r, sourceNoteId) => settleProposalAndContinue(p, r,
       { relay, reconcileQueue, sharedThreadSessions, sourceNoteId })),
     historySync, sharedThreadSessions, currentHub: hub.currentHub, resolveProjectConfig: hub.resolveProjectConfig,

@@ -24,15 +24,15 @@ services:
 
 | 载体 | 宿主限定 | 请求提供 |
 | --- | --- | --- |
-| `http` | `origin`、读写认证、TLS、拒绝路径和重定向范围 | `method`、`path`，按需传 `query`、`headers`、`body` 或 `multipart` |
-| `git` | 提供方、实例、读写令牌、保护分支和工作分支前缀 | `action` 及对应仓库、分支、提交或 MR 信息 |
-| `ssh` | 主机、公钥、账号约束和 `auth` | `command` 及获准的主机、资产和账号 |
-| `sql` | 数据库、只读身份、TLS、可读范围和结果上限 | `sql` 与可选 `params` |
-| `cli` | 绝对路径 `binary`、子命令、环境、可选容器和输出上限 | `args` 与获准的输入，可选冻结目录 `bundle` |
+| `http` | `origin`、读写认证、TLS 和重定向开关 | `method`、`path`，按需传 `query`、`headers`、`body` 或 `multipart` |
+| `git` | 提供方、实例、API 前缀和读写令牌 | `action` 及对应仓库、分支、提交或 MR 信息 |
+| `ssh` | 主机、`access`、可选 `hostKey`/`requireHostKey` 和 `auth` | `command` 及获准的账号与输入 |
+| `sql` | 数据库、只读身份、TLS 和结果上限 | `sql` 与可选 `params` |
+| `cli` | 绝对路径 `binary`、`access`、环境、可选容器和输出上限 | `args` 与获准的输入，可选冻结目录 `bundle` |
 
-HTTP、SSH 和 CLI 可在 Keyring 绑定 `environment`。省略时网关采用宿主绑定的环境，显式指定其他环境会收到 `ENVIRONMENT_MISMATCH`。`detent services` 与 Lab 上下文按受众公开服务地址、环境、分支范围、可读命令和允许的子命令或数据库范围。自举完成后，上下文还列出可见项目的仓库和环境名称。
+HTTP、SSH 和 CLI 可在 Keyring 绑定 `environment`。省略时网关采用宿主绑定的环境，显式指定其他环境会收到 `ENVIRONMENT_MISMATCH`。`detent services` 与 Lab 上下文按受众公开服务地址、环境、只读/可写属性或数据库范围。自举完成后，上下文还列出可见项目的仓库和环境名称。
 
-HTTP、SSH 和 CLI 服务的 `defaultTimeoutMs` 默认 30000，最大 600000。HTTP 的 `maxResponseBytes` 默认 2 MiB，最多 64 MiB。HTTP 和 Git 保留脱敏错误正文，最多 256 KiB，HTTP 还受服务上限约束。超出时标记 `truncated`。GET 和 HEAD 默认允许最多三次同源重定向，每次校验服务路径范围和拒绝前缀。`allowRedirects: false` 禁止重定向。跨源还须显式设置 `allowRedirects: true` 并配置 `allowedRedirectOrigins`，跳转后不转发身份凭据，也禁止跳回原站。
+HTTP、SSH 和 CLI 服务的 `defaultTimeoutMs` 默认 30000，最大 600000。HTTP 的 `maxResponseBytes` 默认 2 MiB，最多 64 MiB。HTTP 和 Git 保留脱敏错误正文，最多 256 KiB，HTTP 还受服务上限约束。超出时标记 `truncated`。GET 和 HEAD 默认允许最多三次同源重定向。`allowRedirects: false` 禁止重定向。跨源重定向须显式设置 `allowRedirects: true`，跳转后不转发身份凭据，也禁止跳回原站。`allowInsecureHttp: true` 允许配置明文 HTTP 服务。
 
 ```sh
 detent http delivery POST /input --data-raw @request.txt --content-type text/plain
@@ -52,9 +52,9 @@ CLI 服务显式设置 `allowBundle: true` 后接收 1 至 256 个文件，解�
 
 `push_files` 要求调用方提供 `repo`、`branch`、`baseSha`、`commitMessage` 和 `changes`。每项变更包含 `path` 和 `content`，删除时用 `null`，可另给 `encoding` 和 `mode`。自动执行时基线过期返回 `STALE`，自动读取遇到无效响应返回 `INVALID_RESPONSE`。发送结果不明时只查证，原始错误留在可信端。
 
-SSH 支持 `static-key` 和 `http-minted-ephemeral`。后者按 `issuerServiceId` 找到签发服务，向 `mintPath` 发出 POST，通过 `usernamePath` 与 `passwordPaths` 取临时身份。`maxTtlSeconds` 默认 60，最高 300。例如 JumpServer KoKo 换票在宿主内存中完成。临时口令不得进入 Lab、提案、日志或卡片。
+SSH 支持 `static-key` 和 `http-minted-ephemeral`。后者按 `issuerServiceId` 找到签发服务，向 `mintPath` 发出 POST，通过 `usernamePath` 与 `passwordPaths` 取临时身份。`maxTtlSeconds` 默认 60，最高 300。例如 JumpServer KoKo 换票在宿主内存中完成。临时口令不得进入 Lab、提案、日志或卡片。`requireHostKey` 默认 `false`，显式设为 `true` 时要求配置 `hostKey`。
 
-需要在同一身份下隔离资产查询与宿主换票时，HTTP 服务可设 `readPathPrefixes: [/assets]`。GET 和 HEAD 在初次请求和每次重定向时仅允许该路径和其子路径，原有拒绝前缀仍生效。不要为只读服务配置 `write`。宿主使用固定的 `mintPath` 发出换票请求。SSH 可设置 `readCommands: [whoami, uptime]` 取代 `readCommandPrefixes`，按命令原文精确匹配，附加参数也需要审批。两个可选列表留空数组会关闭对应的自动读取，省略字段沿用原行为。
+SSH 和 CLI 服务通过 `access`（`read` 或 `write`，默认 `write`）区分自动读取与门禁执行。HTTP `GET`/`HEAD`、Git `api_get`/`open_mr`/`update_mr`、SQL 单语句查询以及 `access: read` 的 SSH/CLI 默认为 `AUTO`；`plan` 与其余动作进入 `GATED`。SSH 与 CLI 保留进程退出码（包括 255）及脱敏后的输出流；被信号终止或超时时退出码记为 `-1` 并标记 `timedOut: true`，SSH 超时会在输出末尾附加 `[timed out]`。SQL 仅校验非空单语句且无 NUL 字符，依靠原生只读事务、行/字节上限与 `ROLLBACK` 保障只读。
 
 ## Lab 可以写到哪里
 
@@ -98,8 +98,6 @@ SSH 和 CLI 的 `--read-only` 仅接受符合自动读取条件的命令。原�
 `detent status` 列出当前房间跟踪的可见提案。`detent status D-XXXXXXXX` 查询本会话可见提案的回执。开启共享讨论串时，同会话、同权限域、同项目、同主题、同讨论串且受众和内部属性相同的成员可以查看，只有原发言人可以撤回。尚无回执时返回 `waiting` 或当前房间内的 `canceled`，并附项目、环境与资源范围。若误触门禁，立即执行 `detent cancel D-XXXXXXXX`，确认撤回后再更正。只能撤回本轮尚未绑定、投票或结算的待送审提案。撤回只从本轮送审列表移除该编号，保留冻结记录。审批唤醒带回项目和环境，请按已确认的提案编号回读现场。
 
 内置 `carrier: plan` 固定使用保留服务名 `plan`，无需 Keyring 配置。网关冻结最多 65536 个 UTF-8 字节的方案，批准卡分段展示脱敏全文。人工批准通过原有围栏、发送标记与清算流程生成回执，不调用外部服务，也不刷新变更时间。Lab 可以向 `POST /v1/plan-mode` 提交 `{"active":true}` 收紧权限，请求解除只读限制会收到 403。未配置会话锁时返回 501。配置了网关的 Lab 必须先确认锁定成功，才会开启原生规划态。
-
-与任一 Keyring Git 服务同源的 HTTP 请求一律不能通过 JEV 自动批准。网关按协议、主机和端口比较来源。通道只在发言人或已批方案的审批人属于提案的 `eligibleApprovers` 时调用 JEV。即使模型返回 `allow`，`authorizeAutoReview` 仍须核验 `jev:<principal>` 的前缀和冻结名单中的身份。资格不符时保留人工审批卡。JEV 发送前检查附件解码内容，回复上限为 65536 字节。只有同一提供方才能复用宿主模型名，兼容接口必须指定模型。
 
 `meta.precheck` 和 `meta.reconcile` 仅用于门禁请求，方案与 AUTO 请求不接受这两个字段。每次回读须显式指定可见的 `serviceId`、匹配的 `carrier`（HTTP 或 Git）和 `path`，不跟随重定向。预检核对 JSON 全文或 `jsonPointer` 指向的值，可指定 `expectedValue` 和 `expectedEtag`。查证时 `matchPointer` 与 `matchValue` 必须成对，可单独判定成功。否则须给出互不重叠的 `successValues` 或 `failureValues`，与 `statusPointer` 指向的值或整个响应比较。
 

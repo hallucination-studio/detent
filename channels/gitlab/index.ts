@@ -9,10 +9,10 @@ import { classification, PROPOSAL_ID_RE, visible, type ApprovalLocation, type Ac
 import { GitLabClient, gitlabTransientError, internalNote, isGitLabTransientError, NotSent, signedReply, verifyReply, type Note, type Topic } from '../../gitlab/src/index.ts';
 import { assemble, signPreassembled, verifyPreassembled } from '../../gitlab/src/outbound.ts';
 import { caseIdentity, roomPartition, type Colleague, type Partition } from '../colleague.ts';
-import { isMalformedDecisionAttempt, MALFORMED_DECISION_HINT, parseDecisionBatch } from '../../gitlab/src/approvals.ts';
+import { parseApprovalReply } from '../../gitlab/src/approvals.ts';
 import { createChannelEngine, tryDelegatedAutoApprove, type ChannelEngineOptions } from '../engine.ts';
 import {
-  classifyReviewTier, formatChangeRequestPrompt, formatThreadCommentContext, isPlanCommand,
+  formatChangeRequestPrompt, formatThreadCommentContext, isPlanCommand,
   type InboundEventKind, type PriorityTier, type TurnPriorityGate,
 } from '../events.ts';
 import { formatTimestampInZone, mergeBotLabel, type BotLabelPrefix } from '../labels.ts';
@@ -63,11 +63,7 @@ function reviewEvidence(item: Awaited<ReturnType<GitLabClient['getMergeRequest']
   const diffStats = item.diff_stats ?? (hasDiff ? { additions, deletions, files: item.changes?.length } : fileCount);
   const pipelineStatus = item.head_pipeline?.status ?? item.pipeline?.status;
   const changedPaths = paths.size ? [...paths] : undefined;
-  const reviewTier = classifyReviewTier({
-    pipelineFailed: pipelineStatus === 'failed',
-    diffLineCount: (diffStats?.additions ?? 0) + (diffStats?.deletions ?? 0),
-  });
-  return { baseSha: item.diff_refs?.base_sha, changedPaths, diffStats, pipelineStatus, reviewTier };
+  return { baseSha: item.diff_refs?.base_sha, changedPaths, diffStats, pipelineStatus };
 }
 
 export async function backfillVisibleHistory(
@@ -351,8 +347,10 @@ export function webhook(options: Options) {
     const { object_attributes: attrs, object_kind: kind, user } = event;
     const inbound: InboundEventKind = ({ note: 'thread_comment', issue: 'work_item', merge_request: 'change_request' } as const)[kind];
     const note = inbound === 'thread_comment';
+    const noteUpdate = note && attrs.action === 'update';
     if (inbound !== 'change_request' && (attrs.system || user.id === botId ||
-        (note ? attrs.action && attrs.action !== 'create' : attrs.action !== 'open' && attrs.action !== 'close'))) return;
+        (note ? attrs.action && attrs.action !== 'create' && attrs.action !== 'update'
+          : attrs.action !== 'open' && attrs.action !== 'close'))) return;
     if (note && !['Issue', 'MergeRequest'].includes(attrs.noteable_type ?? ''))
       throw Error('WRONG_TARGET');
     const issue = note ? attrs.noteable_type === 'Issue' : kind === 'issue';
@@ -447,7 +445,11 @@ export function webhook(options: Options) {
     const verify = async () => await access() === audience;
     const check = async () => { if (!await verify()) throw Error('AUDIENCE_CHANGED'); };
     const original = await client.getNote(projectId, topic, attrs.id);
+    const expectedNoteableType = topic.kind === 'issue' ? 'Issue' : 'MergeRequest';
     if (original.id !== attrs.id || original.author.id !== user.id || original.system !== false ||
+        (original.noteable_iid !== undefined && original.noteable_iid !== topic.iid) ||
+        (original.noteable_type !== undefined && original.noteable_type !== expectedNoteableType) ||
+        (original.project_id !== undefined && original.project_id !== projectId) ||
         internalNote(original) !== internal || original.type === 'DiscussionNote' && !discussionId) throw Error('NOTE_CHANGED');
     if (discussionId) {
       await check();
@@ -457,17 +459,20 @@ export function webhook(options: Options) {
     }
     const room: Partition = { channel: 'gitlab', permissionDomain, projectId, topic: topic.kind + '/' + topic.iid,
       speakerId: String(user.id), audience, internal, threadScope: discussionId ? 'discussion/' + discussionId : 'timeline' };
-    const decision = parseDecisionBatch(original.body);
-    if (decision) {
-      if (!delivery || !discussionId) throw Error('WRONG_THREAD');
-      const { proposalIds, kind, reason } = decision;
-      if (proposalIds.length === 1) await delivery.reply(proposalIds[0], kind, room, attrs.id, check, reason);
-      else await delivery.batchReply(proposalIds, kind, room, attrs.id, check, reason);
-      return;
+    const decision = parseApprovalReply(original.body);
+    if (decision && delivery && brain.gateway) {
+      const candidates = await brain.pendingProposalIds(room);
+      const selected = await delivery.selectProposals(candidates, room, attrs.id, original);
+      if (selected.length === 1) {
+        await delivery.reply(selected[0], decision.kind, room, attrs.id, check, decision.reason);
+        return;
+      }
+      if (selected.length > 1) {
+        await delivery.batchReply(selected, decision.kind, room, attrs.id, check, decision.reason);
+        return;
+      }
     }
-    if (isMalformedDecisionAttempt(original.body)) {
-      return respond(room, MALFORMED_DECISION_HINT, kind + '/' + attrs.id, verify, sourceNoteId, { fixedReply: true });
-    }
+    if (noteUpdate) return;
     if (options.requireMention && options.botUsername) {
       const escaped = options.botUsername.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       const noteText = original.body;
@@ -485,11 +490,11 @@ export function webhook(options: Options) {
       mr: issue ? undefined : { iid: topic.iid, sourceBranch: mr?.source_branch, targetBranch: mr?.target_branch, headSha: mr?.sha },
     });
     return respond(room, input, kind + '/' + attrs.id, verify, sourceNoteId,
-      { kind: inbound, priority: 'P0', jevInstruction: original.body });
+      { kind: inbound, priority: 'P0' });
   }
 
   async function respond(room: Partition, input: string, key: string, verify: () => Promise<boolean>, sourceNoteId?: number,
-    opts?: { fixedReply?: boolean; continuation?: boolean; wakePayload?: WakeupPayload; jevInstruction?: string;
+    opts?: { fixedReply?: boolean; continuation?: boolean; wakePayload?: WakeupPayload;
       kind?: InboundEventKind; signal?: AbortSignal; priority?: PriorityTier }) {
     const signal = opts?.signal;
     const projectId = Number(room.projectId);
@@ -630,7 +635,6 @@ export function webhook(options: Options) {
         return;
       }
       let effectiveInput = input;
-      let transcript: string | undefined;
       if (options.backfillHistory && sourceNoteId) {
         const priorNotes = await backfillVisibleHistory(client, projectId, topic, {
           internal, discussionId, beforeNoteId: sourceNoteId,
@@ -642,7 +646,6 @@ export function webhook(options: Options) {
             const body = n.body.split('\n\n<!-- detent:reply ')[0].slice(0, 600);
             return `[#${n.id} ${n.author.id === botId ? 'bot' : 'user'}]: ${body}`;
           });
-          transcript = notes.join('\n');
           const quoted = notes.map(note => note.replaceAll('\n', '\n> ')).join('\n');
           const cmd = isPlanCommand(input);
           const history = '历史同可见域对话（仅作上下文参考）：\n' + quoted;
@@ -686,7 +689,6 @@ export function webhook(options: Options) {
         output = await brain.ask(room, effectiveInput, verify,
           opts?.kind === 'change_request' ? undefined : (id, result) => proposals.set(id, result), sourceNoteId,
           { onMutation, signal, sharedThreadSessions: options.sharedThreadSessions,
-            ...(!opts?.continuation && { jevInstruction: opts?.jevInstruction ?? input, jevContext: transcript }),
             readOnly: opts?.kind === 'change_request', continuation: opts?.continuation, wakePayload: opts?.wakePayload });
       } catch (err) {
         if (mutated) {

@@ -8,15 +8,15 @@ import { URL } from 'node:url';
 
 const token = process.env.DETENT_GATEWAY_TOKEN;
 const base = URL.parse(process.env.DETENT_GATEWAY_URL ?? '');
-const usage = 'detent --help | schema [TOPIC [ACTION]] | services | status [D-XXXXXXXX] | cancel D-XXXXXXXX | read-mark | watch (list | add JSON|@file | cancel ID) | (http|git|ssh|sql|cli) SERVICE ...';
+const usage = 'detent --help | schema [TOPIC [ACTION]] | services | status [PROPOSAL_ID] | cancel PROPOSAL_ID | read-mark | watch (list | add JSON|@file | cancel ID) | (http|git|ssh|sql|cli) SERVICE ...';
 const helpText = [
   'Usage: ' + usage,
   '',
   'Discovery & inspection:',
   '  detent services                List approved services visible to this session',
   '  detent schema [TOPIC [ACTION]] Inspect request, meta, watch, governance or a carrier (e.g. git push_files)',
-  '  detent status [D-XXXXXXXX]     List visible proposals in this room or fetch one status or receipt',
-  '  detent cancel D-XXXXXXXX       Withdraw an unbound gated proposal created in this turn',
+  '  detent status [PROPOSAL_ID]     List visible proposals in this room or fetch one status or receipt',
+  '  detent cancel PROPOSAL_ID       Withdraw an unbound gated proposal created in this turn',
   '  detent read-mark               Show session taint/read mark',
   '',
   'Carriers (pass JSON inline or as @/path/to/file.json):',
@@ -54,13 +54,11 @@ const helpText = [
   '  detent watch list | detent watch add JSON|@file | detent watch cancel ID',
   '',
   'Approval flow:',
-  '  For {"outcome":"gated","proposalId":"D-XXXXXXXX",...}, verify project, environment and resourceScope.',
-  '  If you omitted --environment or chose the wrong target, immediately run detent cancel D-XXXXXXXX',
-  '  and confirm cancellation before submitting the corrected call.',
-  '  awaitingTurnExit: true means approval cards are published only after the current turn exits.',
+  '  For {"outcome":"gated","proposalId":...,...}, verify project, environment and resourceScope.',
+  '  awaitingTurnExit: true means the approval card is published after the current turn exits.',
+  '  Humans simply reply 同意 / 批准 / approve (or 拒绝 / reject [reason]) without any short code.',
+  '  If you chose the wrong target, run detent cancel <proposalId> before submitting the corrected call.',
   '  Never sleep or poll detent status for a newly gated proposal in the same turn.',
-  '  You may submit independent proposals together. Report their IDs and exit the turn.',
-  '  Do not retry or probe alternate write paths.',
 ].join('\n') + '\n';
 function text(value) {
   if (value.startsWith('@@')) return value.slice(1);
@@ -141,8 +139,9 @@ function parse([carrier, ...args]) {
   }
   if (carrier === 'status' && !args.length) return { path: '/v1/receipts' };
   if (carrier === 'status' || carrier === 'cancel') {
-    requireArg(args.length === 1 && /^D-[0-9A-F]{8}$/i.test(args[0]));
-    const id = args[0].toUpperCase();
+    requireArg(args.length === 1 && /^[\w:-][\w.:-]{0,118}$/.test(args[0]));
+    // Retain the legacy CLI spelling for short codes already issued.
+    const id = /^D-[0-9A-F]{8}$/i.test(args[0]) ? args[0].toUpperCase() : args[0];
     return carrier === 'status' ? { path: '/v1/receipt/' + id } : { method: 'POST', path: '/v1/cancel/' + id };
   }
   if (carrier === 'watch') {

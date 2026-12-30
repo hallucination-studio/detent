@@ -40,7 +40,6 @@ export function createRemoteGatewayClient(baseUrl: string, token: string, send =
     rejectVote: (...args) => call('rejectVote', args),
     authorizeVote: (...args) => call('authorizeVote', args),
     authorizeByPolicy: (...args) => call('authorizeByPolicy', args),
-    authorizeAutoReview: (...args) => call('authorizeAutoReview', args),
     commit: (...args) => call('commit', args),
     receipt: (...args) => call('receipt', args),
     reconcile: (...args) => call('reconcile', args),

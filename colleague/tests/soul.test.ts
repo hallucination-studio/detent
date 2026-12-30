@@ -17,7 +17,8 @@ it('describes the team repository and gateway decisions without injecting a proj
   soul({ systemPrompt: { section } } as unknown as Parameters<typeof soul>[0]);
   const { text } = section.mock.calls[0][0];
   for (const term of ['run_code', 'tools.*', 'Promise.all', 'inspect()', 'detent_watch']) expect(text).toContain(term);
-  for (const term of ['hub.path', 'lab.workspace', 'lab.tmpDir', 'detent services', 'AUTO', 'GATED', 'DENY', 'D-XXXXXXXX']) expect(text).toContain(term);
+  for (const term of ['hub.path', 'lab.workspace', 'lab.tmpDir', 'detent services', 'AUTO', 'GATED', 'DENY', '同意', '拒绝']) expect(text).toContain(term);
+  expect(text).not.toContain('D-XXXXXXXX');
 });
 
 it('projects only public summary fields into the prompt', () => {

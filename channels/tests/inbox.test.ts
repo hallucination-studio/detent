@@ -143,11 +143,11 @@ it.each([false, true])('settles a held approval once and keeps the card pending 
   const authorizeVote = vi.fn().mockRejectedValue(Error('PROTECTION_HELD')), commit = vi.fn();
   const gateway = { proposal: () => p, bound: () => bound, bind: () => { bound = true; },
     thread: () => ({ id: thread.id, root: root.id, boundAt: 1 }), receipt: vi.fn(), voted: () => false, authorizeVote, commit };
-  const server = using(webhook({ ...settings, brain: { gateway } as unknown as Colleague, inbox, cardKey: crypto.randomUUID() }));
+  const server = using(webhook({ ...settings, brain: { gateway, pendingProposalIds: async () => [p.id] } as unknown as Colleague, inbox, cardKey: crypto.randomUUID() }));
   await server.previewProposal(p.id, p.owner, async () => true);
   const original = root.body;
   const time = new Date().toISOString();
-  notes.push({ ...root, id: 2, author: { id: 12 }, body: '同意 ' + p.id, created_at: time, updated_at: time });
+  notes.push({ ...root, id: 2, author: { id: 12 }, body: '同意', created_at: time, updated_at: time });
   const approval = { object_kind: 'note', project: { id: 1 }, issue: { iid: 2 }, user: { id: 12 },
     object_attributes: { id: 2, discussion_id: thread.id, noteable_type: 'Issue', type: 'DiscussionNote' } };
   await inbox.submit('held', { kind: 'gitlab', event: approval }, undefined, 'gitlab');

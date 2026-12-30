@@ -373,17 +373,15 @@ export class LocalDetent {
     await this.seed();
     const quota = this.name === 'quota_ledger';
     const http = (id:string,origin:string) => ({id,kind:'http',origin,
-      allowedInsecureHosts:[new URL(origin).hostname],read:{kind:'none'}});
+      allowInsecureHttp:true,read:{kind:'none'}});
     const signature = (prefix:string) => ({kind:'http-signature-hmac-sha256',keyIdEnv:prefix + '_ID',secretEnv:prefix + '_SECRET',
       staticHeaders:{'X-JMS-ORG':'00000000-0000-0000-0000-000000000002'}});
     const keyring = keyringConfigSchema.parse({ services:[
-      { kind:'git',id:'gitlab',provider:'gitlab',origin:c.gitlab,allowedInsecureHosts:[new URL(c.gitlab).hostname],
+      { kind:'git',id:'gitlab',provider:'gitlab',origin:c.gitlab,allowInsecureHttp:true,
         botId:String(s.users.bot.id),readTokenEnv:'GITLAB_READ_TOKEN',writeTokenEnv:'GITLAB_WRITE_TOKEN',webhookSecretEnv:'GITLAB_WEBHOOK_SECRET' },
       { ...http('gitlab_api',c.gitlab),maxResponseBytes:32 << 20,defaultTimeoutMs:120000,
         read:{kind:'header',headerName:'PRIVATE-TOKEN',valueEnv:'GITLAB_READ_TOKEN'},
-        write:{kind:'header',headerName:'PRIVATE-TOKEN',valueEnv:'GITLAB_WRITE_TOKEN'},
-        denyPathPrefixes:['/api/v4/admin','/api/v4/application','/api/v4/personal_access_tokens',
-          ...Object.values(this.projects).map(id => '/api/v4/projects/' + id + '/variables')] },
+        write:{kind:'header',headerName:'PRIVATE-TOKEN',valueEnv:'GITLAB_WRITE_TOKEN'} },
       { ...http('jumpserver',c.origin(c.ports.JUMPSERVER)),read:signature('JMS_READ'),write:signature('JMS_WRITE') },
       http('prometheus',c.origin(c.ports.PROMETHEUS)),http('order_k8s_http',c.origin(c.ports.K3S_APP)),
       ...(quota ? [http('quota_app_http',c.origin(c.ports.NODE1_APP))] : []),
@@ -391,15 +389,13 @@ export class LocalDetent {
         ...(i === 0 && { environment:'prod' }),
         port:i ? c.ports.NODE2_SSH:c.ports.NODE1_SSH,hostKey,level:'internal',defaultTimeoutMs:360000,
         description:i ? 'payments_prod control host':'order_prod bastion host',
-        readCommandPrefixes:['hostname','whoami','uptime','kubectl get pods','kubectl get deployment','kubectl get nodes','helm status','/opt/quota-ledger/ctl.sh status',
-          ...(i === 0 ? ['cat /etc/order-api/node.conf'] : [])],
         auth:{kind:'static-key',privateKeyEnv:'NODE_KEY',usernameEnv:'NODE_USER'} })),
-      { kind:'ssh',id:'jms_koko',host:c.host,port:c.ports.KOKO,hostKey:s.jms.kokoKey,readCommandPrefixes:['hostname','whoami','uptime'],
+      { kind:'ssh',id:'jms_koko',host:c.host,port:c.ports.KOKO,hostKey:s.jms.kokoKey,access:'read',
         auth:{kind:'http-minted-ephemeral',issuerServiceId:'jumpserver',mintPath:'/api/v1/authentication/connection-token/',
           bodyTemplate:{user:s.jms.adminUserId,asset:'${assetId}',account:'ops',protocol:'ssh'},
           usernamePath:'/id',usernamePrefix:'JMS-',passwordPaths:['/value','/secret','/token']} },
       ...(quota ? [{ kind:'sql',id:'billing_db',level:'confidential',host:c.mysql.host,port:c.mysql.port,
-        database:'quota_billing',allowedInsecureHosts:[c.mysql.host],allowedSchemas:['quota_billing'],readUserEnv:'BILLING_USER',readPasswordEnv:'BILLING_PASSWORD' }] : []),
+        database:'quota_billing',readUserEnv:'BILLING_USER',readPasswordEnv:'BILLING_PASSWORD' }] : []),
     ] });
     const keyFile = this.dir + '/keyring.yaml';
     writeFileSync(keyFile,stringify(keyring),{mode:0o600});

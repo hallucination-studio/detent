@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { formatScopeContext } from '../../colleague/engineering/context.ts';
 import { createModelProxy } from '../lab/model-proxy.ts';
+import { renderApprovalCard, renderReceiptCard } from '../cards.ts';
 import { PassThrough, Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -266,7 +267,7 @@ it('prepares an empty hub, an executable detent and only visible services before
 it('shows visible project scopes and service boundaries in the Lab and prompt without identities', async () => {
   vi.spyOn(server, 'listen').mockResolvedValue({ port: 1234, url: 'http://127.0.0.1:1234', close: vi.fn() });
   const service = { id: 'tools', kind: 'cli', level: 'internal', canWrite: true, environment: 'prod',
-    allowedSubcommands: ['show', 'set'], readSubcommands: ['show'], globalBooleanFlags: ['--verbose'],
+    access: 'read', globalBooleanFlags: ['--verbose'],
     globalValueFlags: ['--config'] } as const;
   const git = { id: 'source', kind: 'git', level: 'internal', canWrite: false,
     provider: 'gitlab', apiPathPrefix: '/api/v4' } as const;
@@ -494,6 +495,124 @@ it('retains assistant reasoning across tool calls, refreshes stream idle time an
   expect(grant.usage()).toMatchObject({ requests: 1, outputTokens: 2 });
   await expect(invoke()).rejects.toThrow('idle');
   expect(grant.usage()).toMatchObject({ requests: 2, outputTokens: 12 });
+});
+
+it('forwards all JSON fields unchanged, merges include_usage, allows explicit HTTP baseUrl, and enforces limits/redaction', async () => {
+  const listen = vi.spyOn(server, 'listen').mockResolvedValue({ port: 1, url: 'http://127.0.0.1:1', close: vi.fn() });
+  const prevEnv = process.env.DETENT_MODEL_ALLOW_HTTP_ORIGIN;
+  delete process.env.DETENT_MODEL_ALLOW_HTTP_ORIGIN;
+  try {
+    const model = await createModelProxy({
+      provider: 'openai-compatible',
+      baseUrl: 'http://proxy.internal:8080/v1',
+      apiKey: 'real-upstream-key',
+      secrets: ['extra-secret'],
+    });
+    const grant = model.issue({
+      sessionId: 's', maxRequests: 1, maxOutputTokensPerRequest: 100,
+      maxTotalOutputTokens: 100, allowedModels: ['gpt-test'], ttlMs: 10000,
+    });
+    const handle = listen.mock.calls[0][0];
+    const upstream = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response('data: {"usage":{"prompt_tokens":5,"completion_tokens":3}}\n\ndata: [DONE]\n\n', {
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    );
+    const body = {
+      model: 'gpt-test',
+      stream: true,
+      max_tokens: 50,
+      store: false,
+      metadata: { trace: 'abc' },
+      cache_control: { type: 'ephemeral' },
+      response_format: { type: 'json_object' },
+      stream_options: { continuous_usage_stats: true },
+      reasoning: { effort: 'high' },
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi ' + grant.token + ' extra-secret' }] }],
+    };
+    const invoke = async () => {
+      const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(body))]),
+        { method: 'POST', url: '/v1/chat/completions', headers: { authorization: 'Bearer ' + grant.token } });
+      const res = { setHeader: vi.fn(), writeHead: vi.fn().mockReturnThis(), write: vi.fn(() => true), end: vi.fn(), on: vi.fn() };
+      await handle(req as IncomingMessage, res as unknown as ServerResponse);
+      return res;
+    };
+    await invoke();
+    const [url, init] = upstream.mock.calls[0];
+    expect(String(url)).toBe('http://proxy.internal:8080/v1/chat/completions');
+    expect((init?.headers as Record<string, string>).authorization).toBe('Bearer real-upstream-key');
+    const forwarded = JSON.parse(String(init?.body));
+    expect(forwarded).toMatchObject({
+      model: 'gpt-test',
+      store: false,
+      metadata: { trace: 'abc' },
+      cache_control: { type: 'ephemeral' },
+      response_format: { type: 'json_object' },
+      reasoning: { effort: 'high' },
+      stream_options: { continuous_usage_stats: true, include_usage: true },
+    });
+    expect(JSON.stringify(forwarded)).not.toContain(grant.token);
+    expect(JSON.stringify(forwarded)).not.toContain('extra-secret');
+    expect(JSON.stringify(forwarded)).toContain('[redacted]');
+    expect(grant.usage()).toEqual({ requests: 1, outputTokens: 3, inputTokens: 5 });
+    expect((await invoke()).writeHead).toHaveBeenCalledWith(429);
+  } finally {
+    if (prevEnv === undefined) delete process.env.DETENT_MODEL_ALLOW_HTTP_ORIGIN;
+    else process.env.DETENT_MODEL_ALLOW_HTTP_ORIGIN = prevEnv;
+  }
+});
+
+it('renders approval cards with outbound.details and receipt cards with status, codes, and 4000-char redacted excerpt', () => {
+  const proposal = {
+    id: 'opaque-prop-1',
+    owner: { channel: 'cli', permissionDomain: 'd', projectId: 1, topic: 't', threadScope: 's', speakerId: 'u', audience: 'internal' as const, internal: false },
+    project: 'app',
+    resourceScope: 'app:prod',
+    effectId: 'eff-1',
+    requestDigest: 'a'.repeat(64),
+    policyDigest: 'b'.repeat(64),
+    protectionEpoch: 1,
+    carrier: 'plan' as const,
+    serviceId: 'plan',
+    summary: 'Apply plan',
+    frozenRequest: { carrier: 'plan' as const, serviceId: 'plan' as const, plan: '# Plan\nsecret-val\n' + 'x'.repeat(20) },
+    unknowns: 'None observed',
+    minApprovers: 1,
+    eligibleApprovers: ['alice'],
+    autoApproveEligible: false,
+    level: 'internal' as const,
+    expiresAt: '2026-12-31T00:00:00.000Z',
+    createdAt: '2026-12-30T00:00:00.000Z',
+  };
+  const signingKey = 'secret-val-0123456789abcdef0123456789';
+  const approval = renderApprovalCard(proposal, true, signingKey);
+  const approvalText = approval.map(part => part.value).join('\n');
+  expect(approvalText).toContain('回复「同意」批准执行，或「拒绝」取消（可选填原因：拒绝 原因）。');
+  expect(approvalText).not.toContain(signingKey);
+  expect(approval.some(part => part.kind === 'trusted-layout' && part.value.includes('<details>'))).toBe(true);
+
+  const receipt = {
+    proposalId: proposal.id,
+    effectId: proposal.effectId,
+    requestDigest: proposal.requestDigest,
+    status: 'failed' as const,
+    appliedCount: 0,
+    totalCount: 1,
+    exitCode: 2,
+    httpStatus: 500,
+    output: signingKey + '\n' + 'y'.repeat(4500),
+    summary: 'failed',
+    executedAt: '2026-12-30T01:00:00.000Z',
+  };
+  const card = renderReceiptCard(proposal, receipt, signingKey);
+  const prose = card.filter(part => part.kind === 'prose').map(part => part.value).join('\n');
+  expect(prose).toContain('执行失败');
+  expect(prose).toContain('exitCode=2');
+  expect(prose).toContain('httpStatus=500');
+  expect(prose).not.toContain(signingKey);
+  expect(prose).toContain('[redacted]');
+  expect(prose).toContain('\n…\n```');
+  expect(prose.length).toBeLessThan(4600);
 });
 
 const harness = vi.hoisted(() => ({ run: vi.fn(), close: vi.fn() }));

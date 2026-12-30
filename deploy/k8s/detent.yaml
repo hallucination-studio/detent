@@ -88,6 +88,7 @@ spec:
             - {name: PORT, value: "3000"}
             - {name: TMPDIR, value: "/tmp"}
             - {name: DETENT_EXECUTOR_URL, value: "http://127.0.0.1:3002"}
+            - {name: DETENT_GIT_REPO, value: "/var/lib/detent-hub/repo"}
             - {name: DETENT_RUNTIME_MODE, value: "zone2"}
             - {name: DETENT_ISOLATION_DRIVER, value: "container"}
             - {name: DETENT_RUNTIME_SOCKET, value: "/var/lib/detent-rpc/runtime.sock"}
@@ -145,16 +146,6 @@ spec:
               valueFrom: {secretKeyRef: {name: detent-env-k8s, key: DETENT_SYNC_LABELS, optional: true}}
             - name: DETENT_SHARED_THREAD_SESSIONS
               valueFrom: {secretKeyRef: {name: detent-env-k8s, key: DETENT_SHARED_THREAD_SESSIONS, optional: true}}
-            - name: DETENT_JEV_ENABLED
-              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: DETENT_JEV_ENABLED, optional: true}}
-            - name: DETENT_JEV_PROVIDER
-              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: DETENT_JEV_PROVIDER, optional: true}}
-            - name: DETENT_JEV_BASE_URL
-              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: DETENT_JEV_BASE_URL, optional: true}}
-            - name: DETENT_JEV_MODEL
-              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: DETENT_JEV_MODEL, optional: true}}
-            - name: DETENT_JEV_TIMEOUT_MS
-              valueFrom: {secretKeyRef: {name: detent-env-k8s, key: DETENT_JEV_TIMEOUT_MS, optional: true}}
           readinessProbe:
             httpGet: {path: /healthz, port: http}
             initialDelaySeconds: 5
@@ -168,6 +159,7 @@ spec:
             limits: {cpu: "1", memory: 1Gi}
           volumeMounts:
             - {name: tmp-gitlab, mountPath: /tmp}
+            - {name: hub, mountPath: /var/lib/detent-hub, readOnly: true}
             - {name: ro, mountPath: /var/lib/detent/ro}
             - {name: rw, mountPath: /var/lib/detent/rw}
             - {name: rpc, mountPath: /var/lib/detent-rpc}

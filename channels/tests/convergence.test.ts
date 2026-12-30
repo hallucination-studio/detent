@@ -102,6 +102,22 @@ it('verifies signed-interaction approvals, SSH-signed hub commits, ArtifactStore
     proposal: baseProposal, thread: { id: 't1', root: 0, boundAt }, source: JSON.stringify(signed), challengeDigest: 'dig-1',
   });
   expect(ok).toEqual({ challengeDigest: 'dig-1', approverId: 'im:alice', approved: true, assurance: 'signed-interaction' });
+  // Clock skew relative to boundAt or Date.now() must not reject a valid signed approval before expiry.
+  const skewed = signInteractionPayload({
+    interactionId: 'int-skew', proposalId: 'D-ABCDEF12', approverId: 'alice', decision: 'approve',
+    timestamp: new Date(boundAt - 10 * 60_000).toISOString(), workspaceId: 'ws1', threadId: 't1',
+  }, secret);
+  expect(await verifier.verify({
+    proposal: baseProposal, thread: { id: 't1', root: 0, boundAt }, source: JSON.stringify(skewed), challengeDigest: 'dig-skew',
+  })).toEqual({ challengeDigest: 'dig-skew', approverId: 'im:alice', approved: true, assurance: 'signed-interaction' });
+  // Expired approval is still rejected outside redelivery mode.
+  const expired = signInteractionPayload({
+    interactionId: 'int-exp', proposalId: 'D-ABCDEF12', approverId: 'alice', decision: 'approve',
+    timestamp: new Date(Date.parse(baseProposal.expiresAt) + 1000).toISOString(), workspaceId: 'ws1', threadId: 't1',
+  }, secret);
+  await expect(verifier.verify({
+    proposal: baseProposal, thread: { id: 't1', root: 0, boundAt }, source: JSON.stringify(expired), challengeDigest: 'dig-exp',
+  })).rejects.toThrow('UNVERIFIED_DECISION');
   await expect(verifier.verify({
     proposal: baseProposal, thread: { id: 't1', root: 0, boundAt },
     source: JSON.stringify({ ...signed, approverId: 'mallory' }), challengeDigest: 'dig-1',

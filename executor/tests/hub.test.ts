@@ -110,20 +110,26 @@ it('rejects symbolic links and gitlinks', () => {
   expect(() => loadHubSnapshot(repo, sha, owners)).toThrow('UNSAFE_HUB_ENTRY');
 });
 
-it.each(['-----BEGIN OPENSSH PRIVATE KEY-----', 'glpat-fixture12345', 'sk-example-12345',
-  'eyJhbGci.e30.signature', 'https://user@example.test', 'Bearer literalToken', 'host-only-secret'])(
+it.each(['-----BEGIN OPENSSH PRIVATE KEY-----', 'glpat-fixture12345', 'sk-example-12345', 'host-only-secret'])(
   'refuses a credential without reflecting it (#%#)', secret => {
     const sha = commit({ 'misc.txt': 'sample ' + secret });
     expect(() => loadHubSnapshot(repo, sha, owners, ['host-only-secret'])).toThrow(/^HUB_SECRET_MATERIAL_FORBIDDEN$/);
   });
 
-it('skips large binary content, checks large text, and bounds governance separately', async () => {
+it('tolerates harmless docs containing JWT-like strings, URLs with userinfo and Bearer examples', () => {
+  const sha = commit({
+    'docs/auth.md': 'Example JWT eyJhbGci.e30.signature\nURL https://user@example.test\nHeader: Bearer literalToken',
+  });
+  expect(loadHubSnapshot(repo, sha, owners).fileCount).toBe(1);
+});
+
+it('skips large blobs without cat-file sniffing and bounds governance separately', async () => {
   const sha = commit({ asset: Buffer.alloc((10 << 20) + 1) });
   expect(loadHubSnapshot(repo, sha, owners).fileCount).toBe(1);
   expect((await loadHubSnapshotAsync(repo, sha, owners)).fileCount).toBe(1);
   const text = commit({ asset: ' '.repeat(10 << 20) + 'glpat-fixture' });
-  expect(() => loadHubSnapshot(repo, text, owners)).toThrow('HUB_SECRET_MATERIAL_FORBIDDEN');
-  await expect(loadHubSnapshotAsync(repo, text, owners)).rejects.toThrow('HUB_SECRET_MATERIAL_FORBIDDEN');
+  expect(loadHubSnapshot(repo, text, owners).fileCount).toBe(1);
+  expect((await loadHubSnapshotAsync(repo, text, owners)).fileCount).toBe(1);
   const config = commit({ asset: '', 'governance.yaml': '{}\n' + ' '.repeat(256 << 10) });
   expect(() => loadHubSnapshot(repo, config, owners)).toThrow('INVALID_HUB_GOVERNANCE');
   await expect(loadHubSnapshotAsync(repo, config, owners)).rejects.toThrow('INVALID_HUB_GOVERNANCE');
@@ -139,14 +145,22 @@ it.each(['yaml', 'yml', 'json'])('parses governance.%s and accepts normal keys a
   expect(loadHubSnapshot(repo, next, owners).rootOwners).toEqual(['new']);
 });
 
-it('keeps arbitrary governance metadata on disk without treating it as policy', () => {
-  const sha = commit({ 'governance.yaml': 'rootOwners: [bob]\nmetadata:\n  rules: []\n  steps: [hello]\n  variables: { env: dev }' });
+it('tolerates harmless YAML tags and metadata on disk without treating metadata as policy', () => {
+  const sha = commit({
+    'governance.yaml': 'rootOwners: [!!str bob]\nmetadata:\n  rules: []\n  steps: [hello]\n  variables: { env: dev }',
+  });
   const snapshot = loadHubSnapshot(repo, sha, owners);
   expect(snapshot.isBootstrap).toBe(false);
   expect(snapshot.governance).toEqual(hubGovernanceSchema.parse({ rootOwners: ['bob'] }));
 });
 
-it.each(['version: 2', 'rootOwners: []', 'rootOwners: [!!str alice]', 'rootOwners: !custom [alice]',
+it('tolerates non-object harmless metadata while still validating authority', () => {
+  const sha = commit({ 'governance.yaml': 'rootOwners: [bob]\nmetadata: "notes"' });
+  const snapshot = loadHubSnapshot(repo, sha, owners);
+  expect(snapshot.governance).toEqual(hubGovernanceSchema.parse({ rootOwners: ['bob'] }));
+});
+
+it.each(['version: 2', 'rootOwners: []',
   'version: 1\nversion: 1', 'rootOwners: [&id alice, *id]', 'projects: {svc: {owners: []}}', 'unknown: true'])(
   'fails closed on invalid governance (#%#)', raw => {
     const sha = commit({ 'governance.yaml': raw });

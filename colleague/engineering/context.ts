@@ -5,9 +5,8 @@ import type { ServiceSummary } from '../../executor/contracts.ts';
 
 export const inject = ['systemPrompt'];
 
-const serviceFields = ['id', 'kind', 'level', 'description', 'canWrite', 'environment', 'origin', 'host',
-  'database', 'dialect', 'allowedSchemas', 'provider', 'apiPathPrefix', 'workBranchPrefixes', 'protectedBranches', 'readCommandPrefixes',
-  'readPathPrefixes', 'readCommands', 'readSubcommands', 'allowedSubcommands', 'globalBooleanFlags', 'globalValueFlags'] as const satisfies readonly (keyof ServiceSummary)[];
+const serviceFields = ['id', 'kind', 'level', 'description', 'canWrite', 'access', 'environment', 'origin', 'host',
+  'database', 'dialect', 'provider', 'apiPathPrefix', 'globalBooleanFlags', 'globalValueFlags'] as const satisfies readonly (keyof ServiceSummary)[];
 
 export function publicServiceSummary(service: ServiceSummary) {
   return Object.fromEntries(serviceFields.filter(key => service[key] !== undefined).map(key => [key, service[key]]));

@@ -2,11 +2,11 @@ import { readFileSync } from 'node:fs';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { expect, it, vi } from 'vitest';
-import type { GatewayService } from '../../executor/contracts.ts';
+import { hubGovernanceSchema, type GatewayService } from '../../executor/contracts.ts';
 import type { CaseRecord, RelayStore, WakeupFilter } from '../../executor/relay/store.ts';
 import type { ReconcileQueue } from '../../executor/relay/control-plane.ts';
 import { createGatewayRpcHandler } from '../../executor/service.ts';
-import { commitOnce, createChannelEngine, isCaseUnattendedBudgetAllowed, settleProposalAndContinue, tryDelegatedAutoApprove, wakeupPrompt } from '../engine.ts';
+import { acceptsUnattended, commitOnce, createChannelEngine, isCaseUnattendedBudgetAllowed, settleProposalAndContinue, tryDelegatedAutoApprove, wakeupPrompt } from '../engine.ts';
 import { createRemoteGatewayClient } from '../executor.ts';
 import { owner, proposal, receipt } from './fixtures.ts';
 
@@ -327,4 +327,30 @@ it('lets a prepaid third repair finish without admitting another, expired or blo
   expect(isCaseUnattendedBudgetAllowed(record, 900)).toBe(false);
   expect(isCaseUnattendedBudgetAllowed(record, 1000, true)).toBe(false);
   expect(isCaseUnattendedBudgetAllowed({ ...record, status: 'BLOCKED' }, 900, true)).toBe(false);
+});
+
+it('accepts legitimate schedule and webhook rooms without brittle topic traps while enforcing ceilings', () => {
+  const gov = hubGovernanceSchema.parse({
+    projects: { app: { owners: ['ops'], repos: [1], audience: 'internal' } },
+    wakeups: [
+      { kind: 'schedule', id: 'daily', project: 'app', cron: '0 9 * * *', prompt: 'check', audience: 'internal' },
+      { kind: 'webhook', id: 'alerts', source: 'monitor', project: 'learn', prompt: 'inspect', audience: 'internal' },
+      { kind: 'schedule', id: 'paused', cron: '0 9 * * *', prompt: 'skip', enabled: false },
+    ],
+  });
+  const base = { permissionDomain: 'ops', internal: false, audience: 'internal' as const };
+  expect(acceptsUnattended({ ...base, channel: 'schedule', projectId: 'app', threadScope: 'daily',
+    topic: 'custom/daily', speakerId: 'system:scheduler' }, gov)).toBe(true);
+  expect(acceptsUnattended({ ...base, channel: 'webhook', projectId: 'learn', threadScope: 'alerts',
+    topic: 'webhook/custom', speakerId: 'system:webhook:monitor' }, gov)).toBe(true);
+  expect(acceptsUnattended({ ...base, channel: 'schedule', projectId: 'app', threadScope: 'daily',
+    topic: 'schedule/daily/1', speakerId: 'system:scheduler', audience: 'public' }, gov)).toBe(true);
+  expect(acceptsUnattended({ ...base, channel: 'schedule', projectId: 'app', threadScope: 'daily',
+    topic: 'schedule/daily/1', speakerId: 'system:scheduler', audience: 'restricted' }, gov)).toBe(false);
+  expect(acceptsUnattended({ ...base, channel: 'schedule', projectId: 'app', threadScope: 'daily',
+    topic: 'schedule/daily/1', speakerId: 'system:scheduler', internal: true }, gov)).toBe(false);
+  expect(acceptsUnattended({ ...base, channel: 'schedule', projectId: 'hub', threadScope: 'paused',
+    topic: 'schedule/paused/1', speakerId: 'system:scheduler' }, gov)).toBe(false);
+  expect(acceptsUnattended({ ...base, channel: 'webhook', projectId: 'learn', threadScope: 'alerts',
+    topic: 'webhook/monitor/alerts/1', speakerId: 'system:webhook:other' }, gov)).toBe(false);
 });

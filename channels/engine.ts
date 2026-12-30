@@ -21,14 +21,14 @@ export function caseOwner(c: CaseRecord): Partition {
 export function acceptsUnattended(room: Partition, governance: HubGovernance) {
   if (room.internal) return false;
   return governance.wakeups.some(rule => {
-    if (rule.id !== room.threadScope || rule.audience !== room.audience || (rule.project ?? 'hub') !== room.projectId) return false;
-    if (rule.project && (!Object.hasOwn(governance.projects, rule.project) ||
-        !visible(room.audience, governance.projects[rule.project].audience))) return false;
+    if (rule.id !== room.threadScope || !visible(room.audience, rule.audience) ||
+        (rule.project ?? 'hub') !== room.projectId) return false;
+    if (rule.project && Object.hasOwn(governance.projects, rule.project) &&
+        !visible(room.audience, governance.projects[rule.project].audience)) return false;
     if (rule.kind === 'schedule') return room.channel === 'schedule' && rule.enabled &&
-      room.speakerId === 'system:scheduler' && room.topic.startsWith('schedule/' + rule.id + '/');
+      room.speakerId === 'system:scheduler';
     if (room.channel !== 'webhook') return false;
-    if (rule.kind === 'webhook') return room.speakerId === 'system:webhook:' + rule.source &&
-      room.topic.startsWith('webhook/' + rule.source + '/' + rule.id + '/');
+    if (rule.kind === 'webhook') return room.speakerId === 'system:webhook:' + rule.source;
     return false;
   });
 }
@@ -588,10 +588,11 @@ export function createChannelEngine(options: ChannelEngineOptions) {
         }
       }
     } catch (err) {
-      const code = err instanceof Error ? err.message : 'INBOX_ERROR';
+      const code = err instanceof Error && /^[A-Z][A-Z0-9_]{1,63}$/.test(err.message) ? err.message : 'INBOX_ERROR';
       console.warn('INBOX_DRAIN_RETRY', item.eventKey, code);
-      await inbox.markFailed(item.eventKey, inboxWorker, code).catch(e =>
-        console.warn('INBOX_FAIL_RECORD_FAILED', item.eventKey, e instanceof Error ? e.message : 'UNKNOWN'));
+      await inbox.markFailed(item.eventKey, inboxWorker, code).catch(() =>
+        console.warn('INBOX_FAIL_RECORD_FAILED', item.eventKey));
+      return false;
     }
   }
 
@@ -614,13 +615,14 @@ export function createChannelEngine(options: ChannelEngineOptions) {
     const active = new Set<Promise<void>>();
     const tails = new Map<string, Promise<void>>();
     let processed = 0, cursor = 0;
+    let retryLater = false;
     try {
-      while (!stopped) {
+      while (!stopped && !retryLater) {
         // A new HTTP kick may arrive while all other workers are busy or an empty claim is in flight.
         const kick = Promise.withResolvers<void>();
         kickInbox = kick.resolve;
         let misses = 0;
-        while (!stopped && active.size < inboxLimit && misses < sources.length) {
+        while (!stopped && !retryLater && active.size < inboxLimit && misses < sources.length) {
           const source = sources[cursor++ % sources.length];
           const item = await inbox.claimNext(inboxWorker, wakeLeaseMs, undefined, source);
           if (!item) { misses++; continue; }
@@ -628,7 +630,10 @@ export function createChannelEngine(options: ChannelEngineOptions) {
           processed++;
           const key = inboxKey(item, source);
           const previous = tails.get(key) ?? Promise.resolve();
-          const task = previous.then(() => processInboxItem(item, source)).finally(() => {
+          const task = previous.then(async () => {
+            // Leave transient retries for the next drain, even when the store immediately requeues.
+            if (await processInboxItem(item, source) === false) retryLater = true;
+          }).finally(() => {
             active.delete(task);
             if (tails.get(key) === task) tails.delete(key);
             kickInbox?.();

@@ -9,9 +9,8 @@ import type { SessionWriterLeaseStore } from '../executor/relay/control-plane.ts
 import type { RunResult } from '@deepseek-ai/dsh-sdk-client';
 import type { LabConfig, LabHistorySync, openLab } from '../executor/lab/workspace.ts';
 import { startGatewaySocketServer } from '../executor/gateway/socket-server.ts';
-import { evaluateJevProposal, type JevConfig } from '../executor/jev.ts';
 import { isStrictRead } from '../executor/gateway/classifier.ts';
-import { commitOnce, wakeupMeta } from './engine.ts';
+import { wakeupMeta } from './engine.ts';
 import { isPlanCommand } from './events.ts';
 import { digest } from '../executor/seal.ts';
 import { gatewayActionRequestSchema, PROPOSAL_ID_RE, type WakeupPayload,
@@ -68,7 +67,6 @@ function settledProposals(payload: WakeupPayload) {
 }
 
 export interface ColleagueRuntimeOptions {
-  jev?: JevConfig;
   sharedThreadSessions?: boolean;
   currentHub?: () => HubSnapshot | undefined;
   onDispatchReceipt?: (proposal: ActionProposal, receipt: ExecutionReceipt, sourceNoteId?: number) => Promise<void>;
@@ -96,7 +94,6 @@ export interface ColleagueRuntimeOptions {
 
 type Lab = Awaited<ReturnType<typeof openLab>>;
 type Check = () => Promise<boolean>;
-type HumanInstruction = { speakerId: string; instruction: string; priorContext?: string };
 type GatedResult = Extract<GatewayDispatchResult, { outcome: 'gated' }>;
 interface Room {
   sessionId: string;
@@ -108,7 +105,6 @@ interface Room {
   readOnly?: boolean;
   onMutation?: () => void;
   inflight: Set<Promise<unknown>>;
-  currentInput?: HumanInstruction;
   currentPlan?: ApprovedPlan;
   currentSignal?: AbortSignal;
   accepting?: boolean;
@@ -117,7 +113,6 @@ interface Room {
   check: Check;
   timer: NodeJS.Timeout;
   references: Map<string, GatedResult>;
-  settledByJev: Map<string, GatedResult>;
   closeSocket?: () => Promise<void>;
 }
 
@@ -133,8 +128,8 @@ export class Colleague {
   private opening = 0;
   private queue = new Map<string, Promise<unknown>>();
   private readonly planStates = new Map<string, CasePlanState>();
-  private lastHumanInstructions = new Map<string, HumanInstruction>();
   private caseProposals = new Map<string, string[]>();
+  private roomProposals = new Map<string, string[]>();
   private readonly writerOwner: string;
   private readonly writerLeaseMs: number;
   private readonly leaseRenewIntervalMs: number;
@@ -194,11 +189,71 @@ export class Colleague {
     if (approvers.length) return { proposalId: planId, plan, approvers };
   }
 
-  private trackProposal(key: string, proposalId: string) {
+  private trackProposal(key: string, proposalId: string, owner?: Partition) {
     const existing = (this.caseProposals.get(key) ?? []).filter(id => id !== proposalId);
     existing.push(proposalId);
     if (existing.length > MAX_TRACKED_PROPOSALS) existing.splice(0, existing.length - MAX_TRACKED_PROPOSALS);
     this.caseProposals.set(key, existing);
+    if (owner) {
+      const rKey = computeThreadSessionKey({ ...owner, threadScope: '' });
+      const roomList = (this.roomProposals.get(rKey) ?? []).filter(id => id !== proposalId);
+      roomList.push(proposalId);
+      if (roomList.length > MAX_TRACKED_PROPOSALS * 4) roomList.splice(0, roomList.length - MAX_TRACKED_PROPOSALS * 4);
+      this.roomProposals.set(rKey, roomList);
+    }
+  }
+
+  async pendingProposalIds(room: Partition): Promise<string[]> {
+    const gateway = this.gateway;
+    if (!gateway) return [];
+    const targetRoom = computeThreadSessionKey({ ...room, threadScope: '' });
+    const targetDiscussion = room.threadScope.startsWith('discussion/')
+      ? room.threadScope.slice('discussion/'.length) : room.threadScope;
+    const candidates = new Set<string>();
+    for (const id of this.roomProposals.get(targetRoom) ?? []) candidates.add(id);
+    for (const id of this.caseProposals.get(computeThreadSessionKey(room)) ?? []) candidates.add(id);
+    for (const id of this.caseProposals.get(partition(room)) ?? []) candidates.add(id);
+    for (const active of this.rooms.values()) {
+      if (computeThreadSessionKey({ ...active.owner, threadScope: '' }) !== targetRoom) continue;
+      for (const id of active.references.keys()) candidates.add(id);
+    }
+    if (typeof this.relay?.listCases === 'function') {
+      const cases = await this.relay.listCases({
+        permissionDomain: room.permissionDomain,
+        originChannel: room.channel,
+        originProjectId: String(room.projectId),
+        status: 'WAITING_APPROVAL',
+        limit: 50,
+      }).catch(() => []);
+      for (const c of cases) {
+        if (c.originTopic !== room.topic || c.audience !== room.audience || c.internal !== room.internal) continue;
+        const planId = c.budget.planState?.pendingPlanId;
+        if (validProposalId(planId)) candidates.add(planId);
+      }
+    }
+    const sameDiscussion: string[] = [];
+    const sameRoom: string[] = [];
+    for (const id of candidates) {
+      if (!validProposalId(id)) continue;
+      let proposal: ActionProposal;
+      try { proposal = await gateway.proposal(id); } catch { continue; }
+      if (proposal.id !== id || !visible(proposal.level, room.audience)) continue;
+      if (computeThreadSessionKey({ ...proposal.owner, threadScope: '' }) !== targetRoom) continue;
+      const [isBound, receipt, isVoted] = await Promise.all([
+        Promise.resolve().then(() => gateway.bound(id)).catch(() => false),
+        Promise.resolve().then(() => gateway.receipt(id)).catch(() => undefined),
+        Promise.resolve().then(() => gateway.voted(id)).catch(() => true),
+      ]);
+      if (!isBound || isVoted || (receipt && receipt.status !== 'waiting')) continue;
+      const thread = await Promise.resolve().then(() => gateway.thread(id)).catch(() => undefined);
+      if (proposal.owner.threadScope === room.threadScope ||
+          thread && (thread.id === room.threadScope || thread.id === targetDiscussion)) {
+        sameDiscussion.push(id);
+      } else {
+        sameRoom.push(id);
+      }
+    }
+    return [...sameDiscussion, ...sameRoom];
   }
 
   private async collectCommitments(key: string, p: Partition, sharedThread: boolean, sessionId: string, record?: CaseRecord): Promise<string[]> {
@@ -260,7 +315,7 @@ export class Colleague {
     onProposal?: (id: string, result: GatedResult) => void,
     sourceNoteId?: number,
     options?: { onMutation?: () => void; signal?: AbortSignal; sharedThreadSessions?: boolean; readOnly?: boolean;
-      continuation?: boolean; wakePayload?: WakeupPayload; jevInstruction?: string; jevContext?: string }) {
+      continuation?: boolean; wakePayload?: WakeupPayload }) {
     const signal = options?.signal;
     signal?.throwIfAborted();
     const sharedThread = sharesThread(p, options?.sharedThreadSessions ?? this.runtimeOpts.sharedThreadSessions);
@@ -330,7 +385,7 @@ export class Colleague {
             return active;
           };
           const runtimeOpts = this.runtimeOpts;
-          const { onDispatchReceipt, jev } = runtimeOpts;
+          const { onDispatchReceipt } = runtimeOpts;
           const gateway = this.gateway;
           const serviceSummaries = gateway ? await gateway.listServices(p) : undefined;
           const scoped: GatewayService | undefined = gateway && {
@@ -368,45 +423,9 @@ export class Colleague {
                   if (partition(proposal.owner) !== partition(p)) throw Error('OWNER_CHANGED');
                   if (proposal.carrier === 'plan')
                     await this.setPlanState(key, active.record, { active: true, pendingPlanId: proposal.id });
-                  let settledInTurnByJev = false;
-                  if (proposal.carrier !== 'plan' && !result.receipt && !proposal.autoApproveEligible && proposal.autoApproveRuleId === undefined &&
-                      jev && !active.readOnly && active.accepting && active.check === turn && active.currentInput &&
-                      !['schedule', 'webhook'].includes(p.channel) && proposal.minApprovers === 1) {
-                    const hub = runtimeOpts.currentHub?.() ?? this.config.hubSnapshot;
-                    if (hub && !hub.isBootstrap) {
-                      const speakerRef = p.channel + ':' + p.speakerId;
-                      const approvers = active.currentPlan?.approvers;
-                      const matchedApprover = approvers?.find(ref => proposal.eligibleApprovers.includes(ref)) ?? speakerRef;
-                      if (proposal.eligibleApprovers.includes(matchedApprover)) {
-                        const verdict = await evaluateJevProposal(jev, {
-                          userInstruction: active.currentInput.instruction, priorContext: active.currentInput.priorContext,
-                          speakerRef: matchedApprover, proposal,
-                        }, active.currentSignal);
-                        const sameTurn = () => active.accepting && active.check === turn &&
-                          this.rooms.get(key) === active && !this.planStates.get(key)?.active && !active.currentSignal?.aborted;
-                        if (verdict?.decision === 'allow' && sameTurn() && await turn() && sameTurn()) {
-                          let grantId: string | undefined;
-                          try { grantId = await gateway.authorizeAutoReview(proposal.id, 'jev:' + matchedApprover); }
-                          catch { grantId = undefined; }
-                          if (grantId && sameTurn() && await turn() && sameTurn()) {
-                            onMutation?.();
-                            const receipt = await commitOnce(gateway, proposal, grantId);
-                            result = { ...result, autoApproved: true, receipt };
-                            settledInTurnByJev = true;
-                            this.trackProposal(key, proposal.id);
-                          }
-                        }
-                      }
-                    }
-                  }
-                  // Keep terminal receipts for recovery until the Lab delivers its answer.
-                  if (settledInTurnByJev && result.receipt && ['confirmed', 'failed', 'stale'].includes(result.receipt.status)) {
-                    active.settledByJev.set(proposal.id, result);
-                  } else {
-                    if (active.check === turn && (active.accepting || result.receipt)) references.set(proposal.id, result);
-                    if (result.receipt && result.receipt.status !== 'waiting')
-                      await onDispatchReceipt?.(proposal, result.receipt, sourceNoteId);
-                  }
+                  if (active.check === turn && (active.accepting || result.receipt)) references.set(proposal.id, result);
+                  if (result.receipt && result.receipt.status !== 'waiting')
+                    await onDispatchReceipt?.(proposal, result.receipt, sourceNoteId);
                   if (!active.accepting || active.check !== turn) throw Error('ACCESS_DENIED');
                 }
                 return result;
@@ -427,7 +446,6 @@ export class Colleague {
             rejectVote: (...args) => gateway.rejectVote(...args),
             authorizeVote: (...args) => gateway.authorizeVote(...args),
             authorizeByPolicy: (...args) => gateway.authorizeByPolicy(...args),
-            authorizeAutoReview: (...args) => gateway.authorizeAutoReview(...args),
             commit: (...args) => gateway.commit(...args),
             receipt: async id => { await checkActive(); return gateway.receipt(id); },
             reconcile: id => gateway.reconcile(id),
@@ -613,7 +631,7 @@ export class Colleague {
           if (!this.queue.has(key)) void this.drop(key).catch(() => console.error('LAB_CLOSE_FAILED'));
         }, lab.expiresAt - Date.now()).unref();
         const opened: Room = { owner: p, sessionId, record, epoch: writerEpoch, revision, lab, check: verify,
-          timer, references, closeSocket, inflight: new Set(), settledByJev: new Map() };
+          timer, references, closeSocket, inflight: new Set() };
         this.rooms.set(key, opened);
         return opened;
       };
@@ -628,12 +646,11 @@ export class Colleague {
         const room = claimed = await getRoom();
         room.check = async () => !leaseLost && !signal?.aborted && await verify() && !leaseLost && !signal?.aborted;
         room.sourceNoteId = sourceNoteId;
-        const instruction = options?.jevInstruction ?? input;
-        const planCmd = !options?.continuation ? isPlanCommand(instruction) : undefined;
+        const planCmd = !options?.continuation ? isPlanCommand(input) : undefined;
         const wake = options?.wakePayload;
         const items = wake ? settledProposals(wake) : [];
-        for (const item of items) this.trackProposal(key, item.proposalId);
-        if (validProposalId(wake?.approvedPlanId)) this.trackProposal(key, wake.approvedPlanId);
+        for (const item of items) this.trackProposal(key, item.proposalId, p);
+        if (validProposalId(wake?.approvedPlanId)) this.trackProposal(key, wake.approvedPlanId, p);
         const current = !options?.readOnly && record && relay ? await relay.getCase(record.caseId) : record;
         const stored = current?.budget.planState;
         if (stored) this.cachePlanState(key, stored);
@@ -643,7 +660,7 @@ export class Colleague {
         }
         const currentState = this.planStates.get(key);
         if (planCmd?.kind === 'on') await this.setPlanState(key, record, { active: true, pendingPlanId: null });
-        else if (!options?.continuation && !options?.readOnly && instruction.trim() &&
+        else if (!options?.continuation && !options?.readOnly && input.trim() &&
             !['schedule', 'webhook'].includes(p.channel))
           await this.setPlanState(key, record, currentState?.active
             ? { active: true, pendingPlanId: null } : { active: false });
@@ -651,40 +668,30 @@ export class Colleague {
         // Wakeups identify records. Only sealed requests, receipts and human votes can supply authority.
         const resolvePlan = (id: string) => this.resolveApprovedPlan(id, key, sharedThread, p, sessionId);
         let unlock: string | undefined;
-        if (!options?.readOnly && !['schedule', 'webhook'].includes(p.channel)) {
-          if (options?.continuation) {
-            let approved: ApprovedPlan | undefined;
-            for (const item of wake?.source === 'gateway' ? items : []) {
-              if (currentState?.active !== true || currentState.pendingPlanId !== undefined &&
-                  currentState.pendingPlanId !== item.proposalId) continue;
-              if (item.rejection && await this.roomPlan(item.proposalId, key, sharedThread, p, sessionId)) {
-                await this.setPlanState(key, record, { active: true, pendingPlanId: null });
-                approved = undefined;
-                break;
-              }
-              if (item.receipt?.status === 'confirmed' && item.receipt.proposalId === item.proposalId)
-                approved ??= await resolvePlan(item.proposalId);
+        if (!options?.readOnly && !['schedule', 'webhook'].includes(p.channel) && options?.continuation) {
+          let approved: ApprovedPlan | undefined;
+          for (const item of wake?.source === 'gateway' ? items : []) {
+            if (currentState?.active !== true || currentState.pendingPlanId !== undefined &&
+                currentState.pendingPlanId !== item.proposalId) continue;
+            if (item.rejection && await this.roomPlan(item.proposalId, key, sharedThread, p, sessionId)) {
+              await this.setPlanState(key, record, { active: true, pendingPlanId: null });
+              approved = undefined;
+              break;
             }
-            unlock = approved?.proposalId;
-            // An explicit inactive state without an approval supersedes older watch metadata.
-            const state = this.planStates.get(key);
-            const priorWatchPlan = wake?.source === 'watch' ? wake.approvedPlanId : undefined;
-            const planId = state ? state.approvedPlanId : priorWatchPlan;
-            const staleWatch = wake?.approvedPlanId && planId !== wake.approvedPlanId;
-            if (!approved && planId && !staleWatch && !state?.active) approved = await resolvePlan(planId);
-            const prior = this.lastHumanInstructions.get(key);
-            const sameSpeaker = prior?.speakerId === p.speakerId ? prior : undefined;
-            if (approved) {
-              if (!unlock && !state)
-                await this.setPlanState(key, record, { active: false, approvedPlanId: approved.proposalId });
-              room.currentPlan = approved;
-              room.currentInput = { speakerId: p.speakerId, instruction: approved.plan, priorContext: sameSpeaker?.instruction };
-            } else if (!planId && !staleWatch) room.currentInput = sameSpeaker;
-          } else if (instruction.trim()) {
-            room.currentInput = { speakerId: p.speakerId, instruction, priorContext: options?.jevContext };
-            this.lastHumanInstructions.set(key, room.currentInput);
-            if (this.lastHumanInstructions.size > 256)
-              this.lastHumanInstructions.delete(this.lastHumanInstructions.keys().next().value!);
+            if (item.receipt?.status === 'confirmed' && item.receipt.proposalId === item.proposalId)
+              approved ??= await resolvePlan(item.proposalId);
+          }
+          unlock = approved?.proposalId;
+          // An explicit inactive state without an approval supersedes older watch metadata.
+          const state = this.planStates.get(key);
+          const priorWatchPlan = wake?.source === 'watch' ? wake.approvedPlanId : undefined;
+          const planId = state ? state.approvedPlanId : priorWatchPlan;
+          const staleWatch = wake?.approvedPlanId && planId !== wake.approvedPlanId;
+          if (!approved && planId && !staleWatch && !state?.active) approved = await resolvePlan(planId);
+          if (approved) {
+            if (!unlock && !state)
+              await this.setPlanState(key, record, { active: false, approvedPlanId: approved.proposalId });
+            room.currentPlan = approved;
           }
         }
         room.currentSignal = signal;
@@ -705,7 +712,6 @@ export class Colleague {
         const response = await room.lab.run(input, commitments, undefined, activeLease, signal);
         await Promise.allSettled(room.inflight);
         room.accepting = false;
-        room.currentInput = undefined;
         room.currentPlan = undefined;
         room.currentSignal = undefined;
         await checkLease();
@@ -715,23 +721,20 @@ export class Colleague {
         const output = room.lab.clean(answer(response, planRef?.proposal.id));
         for (const [id, result] of room.references) {
           signal?.throwIfAborted();
-          this.trackProposal(key, id);
+          this.trackProposal(key, id, p);
           onProposal?.(id, result);
         }
         room.references.clear();
-        room.settledByJev.clear();
         return output;
       } catch (error) {
         const room = claimed;
         if (!room) throw error;
         room.accepting = false;
         await Promise.allSettled(room.inflight);
-        room.currentInput = undefined;
         room.currentPlan = undefined;
         room.currentSignal = undefined;
         await this.drop(key).catch(() => console.error('LAB_CLOSE_FAILED'));
         // Let the channel recover receipt persistence even if the Lab stopped during dispatch.
-        for (const [id, result] of room.settledByJev) room.references.set(id, result);
         for (const [id, result] of room.references) {
           if (result.receipt && result.receipt.status !== 'waiting') onProposal?.(id, result);
         }
@@ -742,7 +745,7 @@ export class Colleague {
         try {
           if (claimed && this.rooms.get(key) === claimed) {
             claimed.accepting = false;
-            claimed.currentInput = claimed.currentPlan = claimed.currentSignal = undefined;
+            claimed.currentPlan = claimed.currentSignal = undefined;
             claimed.record = claimed.onMutation = claimed.currentRejectedDigests = undefined;
             claimed.sourceNoteId = claimed.readOnly = undefined;
             claimed.check = verify;
@@ -775,7 +778,6 @@ export class Colleague {
 
   async close() {
     await Promise.all(this.queue.values());
-    this.lastHumanInstructions.clear();
     this.planStates.clear();
     await Promise.all([...this.rooms.keys()].map(key => this.drop(key)));
   }

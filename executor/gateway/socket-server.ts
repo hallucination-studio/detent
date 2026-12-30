@@ -4,7 +4,7 @@ import { chmodSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { gatewayActionRequestSchema, gatewayCallMetaSchema, gatewayIssues, hubGovernanceSchema, partitionSchema, visible, watchSpecSchema,
+import { gatewayActionRequestSchema, gatewayCallMetaSchema, gatewayIssues, hubGovernanceSchema, partitionSchema, PROPOSAL_ID_RE, visible, watchSpecSchema,
   type GatewayService, type Partition, type WatchSpec } from '../contracts.ts';
 import { changeLimit, digest } from '../seal.ts';
 import { jsonBody } from '../server.ts';
@@ -106,14 +106,14 @@ export function createGatewaySocketHandler(gateway: GatewayService, signingKey: 
       return reply(200, result);
     }
     const cancel = req.method === 'POST';
-    const id = cancel ? /^\/v1\/cancel\/(D-[0-9A-F]{8})$/.exec(req.url ?? '')?.[1] :
-      req.method === 'GET' && /^\/v1\/receipt\/(D-[0-9A-F]{8})$/.exec(req.url ?? '')?.[1];
-    if (!id) return reply(404, { error: 'NOT_FOUND' });
+    const id = cancel ? /^\/v1\/cancel\/([^/]+)$/.exec(req.url ?? '')?.[1] :
+      req.method === 'GET' && /^\/v1\/receipt\/([^/]+)$/.exec(req.url ?? '')?.[1];
+    if (!id || !PROPOSAL_ID_RE.test(id)) return reply(404, { error: 'NOT_FOUND' });
     if (cancel && !proposalControl) return reply(400, { error: 'CANCEL_UNSUPPORTED' });
     let proposal;
     try { proposal = await gateway.proposal(id); }
     catch { return reply(404, { error: 'NOT_FOUND' }); }
-    if (!proposal || !sameOwnerOrSharedRoom(owner, proposal.owner, !cancel && sharedThread,
+    if (!proposal || proposal.id !== id || !sameOwnerOrSharedRoom(owner, proposal.owner, !cancel && sharedThread,
           Boolean(proposal.sessionId && proposal.sessionId === sessionId)) ||
         (proposal.sessionId && proposal.sessionId !== sessionId) || !visible(proposal.level, owner.audience))
       return reply(404, { error: 'NOT_FOUND' });

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
-import { COMMIT_SHA_RE, DEFAULT_WORK_BRANCH_PREFIXES, MAX_SELF_REPAIR_ATTEMPTS, classification, matchesBranchPattern, partitionSchema, visible,
+import { COMMIT_SHA_RE, MAX_SELF_REPAIR_ATTEMPTS, classification, matchesBranchPattern, partitionSchema, visible,
   type Classification, type GatewayService, type HubGovernance, type HubWakeupSpec, type Partition } from '../../executor/contracts.ts';
 import type { CaseWatch, ClaimedWakeup, RelayStore } from '../../executor/relay/store.ts';
 import type { DeliveryOutbox } from '../../executor/relay/control-plane.ts';
@@ -341,7 +341,7 @@ export function automation(config: Reader & {
     const sha = event.object_kind === 'push' ? event.after : event.object_attributes.sha;
     if (!COMMIT_SHA_RE.test(sha) || /^0+$/.test(sha)) return 0;
     const failed = event.object_kind === 'pipeline' && event.object_attributes.status === 'failed';
-    const isWorkBranch = (config.workBranchPrefixes ?? DEFAULT_WORK_BRANCH_PREFIXES).some(prefix => branch.startsWith(prefix));
+    const isWorkBranch = config.workBranchPrefixes?.some(prefix => branch.startsWith(prefix));
     if (failed && isWorkBranch && opts?.suppressRepair) return 0;
     const repair = failed && isWorkBranch;
     const governance = config.currentGovernance();

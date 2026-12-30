@@ -27,19 +27,28 @@ it.each([4, 5])('accepts a fresh read at %i even if an older mark arrives later'
   expect(review.next()).toBeUndefined();
 });
 
-it('ignores rendered text, nested tool results, malformed IDs, invalid timestamps and failed writes', () => {
+it('ignores rendered text, nested tool results, invalid IDs, invalid timestamps and failed writes', () => {
   const review = new Review();
   for (const value of [JSON.stringify(mutation(3)), [mutation(3)], { data: mutation(3) },
     { outcome: 'executed', read: false, status: 400, observedAt: at(3) }, { status: 'failed', executedAt: at(3) },
-    { receipt: { status: 'confirmed', executedAt: at(3) } }, mutation(2, 'd-1234abcd'), mutation(2, 'D-abc12345'),
+    { receipt: { status: 'confirmed', executedAt: at(3) } }, mutation(2, ''), mutation(2, 'has space'),
+    mutation(2, ' padded '), mutation(2, 'id\nline'),
     { lastConfirmedMutationAt: '2026-02-30T00:00:00Z' }]) review.recordReadMark(value);
   expect(review.next()).toBeUndefined();
-  review.recordReadMark({ ...mutation(5), pendingProposalIds: ['D-9999AAAA', 'malformed'] });
+  review.recordReadMark({ ...mutation(5), pendingProposalIds: ['opaque-pending-1', 'bad id', ''] });
   review.recordReadMark(undefined);
   const gap = review.next();
   expect(gap).toContain('变更已执行');
-  expect(gap).toContain('D-9999AAAA 仍在等待人类审批，尚未执行');
-  expect(gap).not.toContain('malformed');
+  expect(gap).toContain('opaque-pending-1 仍在等待人类审批，尚未执行');
+  expect(gap).not.toContain('bad id');
+});
+
+it('reminds for arbitrary opaque proposal IDs', () => {
+  const review = new Review();
+  review.recordReadMark({ ...mutation(5, 'prop_opaque-42'), pendingProposalIds: ['d-1234abcd', 'D-abc12345'] });
+  const gap = review.next();
+  expect(gap).toContain('已确认执行的提案 prop_opaque-42 尚未验证');
+  expect(gap).toContain('d-1234abcd, D-abc12345 仍在等待人类审批，尚未执行');
 });
 
 it('keeps the newest confirmation and replaces canceled or settled pending IDs', () => {
@@ -85,7 +94,7 @@ function pendingVerification(fields: object = {}) {
 
 it.each([2, 3, 4])('checks read time %i against the gateway even with no visible tool response', async time => {
   const get = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => Response.json({
-    ...mutation(3, 'D-11223344'), lastReadAt: at(time), pendingProposalIds: ['D-11111111', 'invalid'],
+    ...mutation(3, 'D-11223344'), lastReadAt: at(time), pendingProposalIds: ['D-11111111', 'has space'],
   }));
   const { agent, stop } = pendingVerification();
   await stop();
@@ -99,7 +108,7 @@ it.each([2, 3, 4])('checks read time %i against the gateway even with no visible
     const gap = agent.steer.mock.calls[0][0].content[0].text;
     expect(gap).toContain('D-11223344');
     expect(gap).toContain('D-11111111');
-    expect(gap).not.toContain('invalid');
+    expect(gap).not.toContain('has space');
   }
 });
 

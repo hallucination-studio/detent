@@ -642,7 +642,7 @@ type OutboundPart =
 - T4 至少两名独立批准人。其他人数和角色限制继续由授权契约决定。
 - 已记票和待批准人数来自权威审批状态。
 
-[`gitlab/src/approvals.ts`](../gitlab/src/approvals.ts) 的 `parseShortCodeReply()` 保留唯一特许定位码正则。
+[`gitlab/src/approvals.ts`](../gitlab/src/approvals.ts) 的 `parseApprovalReply()` 保留唯一特许自然语言审批意图解析（不使用人工短码）。
 
 解析前使用原始输入结构区分正文、围栏代码、缩进代码、引用、列表嵌套示例及 HTML 示例。不得提前 `trim()` 消除判断缩进所需的信息。
 
@@ -1186,7 +1186,7 @@ Detent 在该串回复：
 | 传输去重 | 只允许在原有 inbox 事件生命周期中维护必要的传输幂等凭据 |
 | 顶层标签 | 固定 `['bot::working','bot::waiting-approval','bot::deploying','bot::done','bot::blocked']` |
 | 意图路由 | 禁止以关键词正则匹配用户意图 |
-| 唯一特许表达式 | `gitlab/src/approvals.ts` 的 `parseShortCodeReply()` |
+| 唯一特许表达式 | `gitlab/src/approvals.ts` 的 `parseApprovalReply()` |
 | DSH 指令 | `dsh/LAB_AGENTS.md` 少于 40 行，无步骤化剧本和业务词 |
 | 运行时 | `runtime/src/` 零场景业务词，原版 DSH 零源码改动 |
 | 清算账本 | `clearinghouse/src/` 零定时器、主动调度、DAG、业务词 |

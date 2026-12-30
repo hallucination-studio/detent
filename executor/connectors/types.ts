@@ -53,8 +53,10 @@ export async function responseBytes(response: Response, limit: number) {
   const parts: Uint8Array[] = [];
   let size = 0;
   if (response.body) for await (const chunk of response.body) {
-    if ((size += chunk.length) > limit) throw Error('RESPONSE_LIMIT');
-    parts.push(chunk);
+    const left = limit - size;
+    if (left > 0) parts.push(chunk.subarray(0, left));
+    size += chunk.length;
+    if (size >= limit) break;
   }
   return Buffer.concat(parts);
 }

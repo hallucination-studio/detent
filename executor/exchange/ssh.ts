@@ -13,19 +13,22 @@ export type SshRunner = (args: {
   host: string; port: number; username: string; password?: string;
   privateKey?: string; passphrase?: string;
   command: string; stdin?: string | Uint8Array; timeoutMs: number;
-  hostKey?: string; requireHostKey?: boolean; usernamePattern?: string;
-}) => Promise<{ exitCode: number; output: string }>;
+  hostKey?: string; requireHostKey?: boolean;
+}) => Promise<{ exitCode: number; output: string; timedOut?: boolean }>;
+
+const validHost = (host: string) => /^[\w.:][\w.:-]*$/.test(host);
+const validUsername = (username: string | undefined): username is string =>
+  typeof username === 'string' && username.length > 0 && !/[\s\0]/.test(username);
 
 const execSsh: SshRunner = async args => {
-  const { host, port, username, password, privateKey, passphrase, command, stdin, timeoutMs, hostKey, usernamePattern } = args;
+  const { host, port, username, password, privateKey, passphrase, command, stdin, timeoutMs, hostKey } = args;
   if (args.requireHostKey && !hostKey) throw Error('HOST_KEY_REQUIRED');
-  const validUser = usernamePattern ? new RegExp(usernamePattern) : /^[\w.][\w.=-]{0,255}$/;
   const useKey = Boolean(privateKey);
   if (stdin !== undefined) {
     const stdinBytes = typeof stdin === 'string' ? Buffer.byteLength(stdin) : stdin.byteLength;
     if (stdinBytes > MAX_SSH_STDIN_BYTES) throw Error('INVALID_SSH_INPUT');
   }
-  if (!/^[\w.:][\w.:-]*$/.test(host) || !username || /[\s\0]/.test(username) || !validUser.test(username) ||
+  if (!validHost(host) || !validUsername(username) ||
       (!useKey && (!password || /[\r\n\0]/.test(password))) ||
       (useKey && (privateKey!.includes('\0') || Boolean(passphrase && /[\r\n\0]/.test(passphrase)))) ||
       !Number.isInteger(port) || port < 1 || port > 65535 || /[\r\n\0]/.test(hostKey ?? '') ||
@@ -62,14 +65,19 @@ const execSsh: SshRunner = async args => {
     }
     sshArgs.push('-p', String(port), '-l', username, host, command);
     const redactList = [password ?? '', privateKey ?? '', passphrase ?? ''];
-    return await new Promise<{ exitCode: number; output: string }>((resolve, reject) => {
+    return await new Promise<{ exitCode: number; output: string; timedOut?: boolean }>((resolve, reject) => {
       const child = execFile('/usr/bin/ssh', sshArgs, { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 1 << 20, env },
         (error, stdout, stderr) => {
-          if (error && (typeof error.code !== 'number' || error.code === 255 || error.killed)) return reject(Error('SSH_UNCERTAIN'));
-          resolve({ exitCode: Number(error?.code ?? 0), output: redactSecretsOnly(stdout + stderr, redactList) });
+          if (error && child.pid === undefined) {
+            return reject(Error(redactSecretsOnly(error.message, redactList)));
+          }
+          const timedOut = Boolean(error?.killed);
+          const exitCode = !error ? 0 : !timedOut && !error.signal && typeof error.code === 'number' ? error.code : -1;
+          const raw = (stdout ?? '') + (stderr ?? '') + (timedOut ? '\n[timed out]' : '');
+          resolve({ exitCode, output: redactSecretsOnly(raw, redactList), ...(timedOut && { timedOut: true }) });
         });
       if (stdin !== undefined && child.stdin) {
-        child.stdin.on('error', () => reject(Error('SSH_UNCERTAIN')));
+        child.stdin.on('error', () => {});
         child.stdin.end(stdin);
       }
     });
@@ -79,9 +87,8 @@ const execSsh: SshRunner = async args => {
 type SshRequest = Extract<GatewayActionRequest, { carrier: 'ssh' }>;
 
 export function validateSshRequest(s: Service<'ssh'>, req: SshRequest) {
-  const host = req.targetHost ?? s.host;
-  if (host !== s.host && !s.allowedHosts?.includes(host) || !/^[\w.:][\w.:-]*$/.test(host))
-    throw Error('HOST_DENIED');
+  const host = s.auth.kind === 'http-minted-ephemeral' ? s.host : (req.targetHost ?? s.host);
+  if (!validHost(host)) throw Error('HOST_DENIED');
   if (s.requireHostKey && !s.hostKey || /[\r\n\0]/.test(s.hostKey ?? '')) throw Error('HOST_KEY_REQUIRED');
   if (!req.command.trim() || req.command.includes('\0')) throw Error('INVALID_COMMAND');
   return host;
@@ -97,13 +104,18 @@ export async function executeSsh(s: Service<'ssh'>, req: SshRequest, secrets: Ep
     ({ username, password } = secrets.consume(handle, { consumerBinding: s.id, targetId: host,
       purpose: 'ssh-auth', operationId: 'ssh' }));
   }
-  const validUser = s.usernamePattern ? new RegExp(s.usernamePattern) : /^[\w.][\w.=-]{0,255}$/;
-  if (!username || /[\s\0]/.test(username) || !validUser.test(username) || (!s.privateKey && !password))
+  if (!validUsername(username) || (!s.privateKey && !password))
     throw Error('INVALID_IDENTITY');
   await beforeSend?.();
-  const result = await (s.sshRunner ?? execSsh)({ host, port: s.port, username, password, privateKey: s.privateKey,
-    passphrase: s.passphrase, hostKey: s.hostKey, requireHostKey: s.requireHostKey, usernamePattern: s.usernamePattern,
-    command: req.command, stdin: req.stdin, timeoutMs: s.defaultTimeoutMs ?? 30000 });
-  if (!Number.isInteger(result.exitCode) || result.exitCode === 255) throw Error('SSH_UNCERTAIN');
-  return { exitCode: result.exitCode, output: redactSecretsOnly(result.output, s.allSecrets) };
+  let result: Awaited<ReturnType<SshRunner>>;
+  try {
+    result = await (s.sshRunner ?? execSsh)({ host, port: s.port, username, password, privateKey: s.privateKey,
+      passphrase: s.passphrase, hostKey: s.hostKey, requireHostKey: s.requireHostKey,
+      command: req.command, stdin: req.stdin, timeoutMs: s.defaultTimeoutMs ?? 30000 });
+  } catch (error) {
+    throw Error(redactSecretsOnly(error instanceof Error ? error.message : 'SSH_FAILED', s.allSecrets));
+  }
+  const exitCode = Number.isInteger(result.exitCode) ? result.exitCode : -1;
+  return { exitCode, output: redactSecretsOnly(result.output ?? '', s.allSecrets),
+    ...(result.timedOut !== undefined && { timedOut: result.timedOut }) };
 }

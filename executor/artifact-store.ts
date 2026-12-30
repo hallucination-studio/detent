@@ -1,31 +1,12 @@
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join, posix } from 'node:path';
-import { isValidRepoPath } from './connectors/git.ts';
-import { digest } from './seal.ts';
-
-type TreeEntryMode = '100644' | '100755' | '120000';
+import { dirname, join } from 'node:path';
 
 export interface ArtifactRef {
   readonly sha256: string;
   readonly bytes: number;
   readonly permissionDomain: string;
   readonly binary: boolean;
-}
-
-export interface TreeDeltaEntry {
-  readonly path: string;
-  readonly mode: TreeEntryMode;
-  readonly action: 'add' | 'modify' | 'delete';
-  readonly artifact?: ArtifactRef;
-  readonly symlinkTarget?: string;
-}
-
-export interface TreeDelta {
-  readonly baseSha: string;
-  readonly permissionDomain: string;
-  readonly entries: readonly TreeDeltaEntry[];
-  readonly deltaDigest: string;
 }
 
 const MAX_ARTIFACT_BYTES = 64 * 1024 * 1024;
@@ -35,42 +16,7 @@ function sha256Hex(buf: Uint8Array): string {
 }
 
 /**
- * Validates a Git `120000` symlink entry against safety policy:
- * - Rejects absolute paths, null bytes, backslashes, and escapes outside repository root.
- * - Allows safe relative in-repo targets.
- * - Detects cycles when existing symlink map is supplied.
- */
-function validateSymlinkTarget(
-  linkPath: string,
-  target: string,
-  existingLinks: ReadonlyMap<string, string> = new Map(),
-): void {
-  if (!isValidRepoPath(linkPath)) throw Error('INVALID_REPO_PATH');
-  if (!target || target.includes('\0') || target.includes('\\') || target.startsWith('/') || /^[\w]+:/.test(target)) {
-    throw Error('UNSAFE_SYMLINK_TARGET');
-  }
-  const dir = posix.dirname(linkPath);
-  const resolved = posix.normalize(dir === '.' ? target : posix.join(dir, target));
-  if (!resolved || resolved === '.' || resolved.startsWith('..') || posix.isAbsolute(resolved)) {
-    throw Error('SYMLINK_ESCAPE');
-  }
-  if (!isValidRepoPath(resolved)) throw Error('UNSAFE_SYMLINK_TARGET');
-  const seen = new Set<string>([linkPath]);
-  let cur = resolved;
-  for (;;) {
-    if (seen.has(cur)) throw Error('SYMLINK_LOOP');
-    if (!existingLinks.has(cur)) break;
-    seen.add(cur);
-    const next = existingLinks.get(cur)!;
-    const nextDir = posix.dirname(cur);
-    cur = posix.normalize(nextDir === '.' ? next : posix.join(nextDir, next));
-    if (cur.startsWith('..') || posix.isAbsolute(cur)) throw Error('SYMLINK_ESCAPE');
-  }
-}
-
-/**
- * Content-addressed ArtifactStore replacing 64 MiB inline JSON payloads in `PreparedChange`.
- * `PreparedChange.payload` stores only `ArtifactRef` and `TreeDelta` manifests bound to a permission domain.
+ * Content-addressed ArtifactStore bound to a permission domain.
  */
 export class ArtifactStore {
   private readonly dir: string;
@@ -109,72 +55,5 @@ export class ArtifactStore {
       throw Error('ARTIFACT_CORRUPT');
     }
     return buf;
-  }
-
-  buildTreeDelta(baseSha: string, permissionDomain: string, rawEntries: readonly TreeDeltaEntry[]): TreeDelta {
-    if (!/^[a-f0-9]{40,64}$/.test(baseSha)) throw Error('INVALID_BASE_SHA');
-    const seen = new Set<string>();
-    const links = new Map<string, string>();
-    for (const entry of rawEntries) {
-      if (!isValidRepoPath(entry.path)) throw Error('INVALID_REPO_PATH');
-      if (seen.has(entry.path)) throw Error('DUPLICATE_TREE_PATH');
-      seen.add(entry.path);
-      if (entry.mode === '120000' && entry.action !== 'delete') {
-        if (entry.symlinkTarget === undefined) throw Error('MISSING_SYMLINK_TARGET');
-        links.set(entry.path, entry.symlinkTarget);
-      }
-    }
-    for (const entry of rawEntries) {
-      if (entry.mode === '120000' && entry.action !== 'delete') {
-        validateSymlinkTarget(entry.path, entry.symlinkTarget!, links);
-      }
-      if (entry.action !== 'delete' && entry.mode !== '120000') {
-        if (!entry.artifact || entry.artifact.permissionDomain !== permissionDomain) {
-          throw Error('ARTIFACT_DOMAIN_MISMATCH');
-        }
-      }
-    }
-    const entries = [...rawEntries].sort((a, b) => a.path.localeCompare(b.path));
-    return {
-      baseSha,
-      permissionDomain,
-      entries,
-      deltaDigest: digest({ baseSha, permissionDomain, entries }),
-    };
-  }
-
-  /**
-   * Produces a bounded unified text diff page for review previews.
-   * Large files / binary blobs return concise summaries instead of blowing memory.
-   */
-  diffPage(
-    before: Uint8Array | undefined,
-    after: Uint8Array | undefined,
-    opts: { maxLines?: number; offset?: number } = {},
-  ): { binary: boolean; truncated: boolean; lines: string[]; totalLines: number } {
-    const isBinary = (before?.includes(0) ?? false) || (after?.includes(0) ?? false);
-    if (isBinary) {
-      return { binary: true, truncated: false, lines: ['Binary files differ'], totalLines: 1 };
-    }
-    const oldLines = before ? Buffer.from(before).toString('utf8').split('\n') : [];
-    const newLines = after ? Buffer.from(after).toString('utf8').split('\n') : [];
-    const all: string[] = [];
-    const maxLen = Math.max(oldLines.length, newLines.length);
-    for (let i = 0; i < maxLen; i++) {
-      const a = oldLines[i];
-      const b = newLines[i];
-      if (a === b) continue;
-      if (a !== undefined) all.push(`-${i + 1}: ${a}`);
-      if (b !== undefined) all.push(`+${i + 1}: ${b}`);
-    }
-    const offset = Math.max(0, opts.offset ?? 0);
-    const maxLines = Math.max(1, opts.maxLines ?? 200);
-    const slice = all.slice(offset, offset + maxLines);
-    return {
-      binary: false,
-      truncated: offset + slice.length < all.length,
-      lines: slice,
-      totalLines: all.length,
-    };
   }
 }

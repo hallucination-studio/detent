@@ -15,7 +15,7 @@ export interface HubActivationApproval {
 
 /**
  * Pluggable human approval verifier.
- * Implementations include Git discussion short-codes, HMAC-signed IM/external callbacks, and local CLI.
+ * Implementations include Git discussion replies, HMAC-signed IM/external callbacks, and local CLI.
  */
 export interface ApprovalVerifier extends ApprovalSourceVerifier {
   readonly kind: string;
@@ -38,7 +38,7 @@ export interface HubRevisionVerifier {
 export const signedInteractionPayload = z.strictObject({
   interactionId: z.string().min(1).max(256),
   proposalId: z.string().regex(PROPOSAL_ID_RE),
-  approverId: z.string().min(1).max(256),
+  approverId: z.string().min(1).max(256).refine(id => !!id.trim() && id === id.trim()),
   decision: z.enum(['approve', 'reject', 'inspect']),
   timestamp: z.string().min(1).max(64),
   nonce: z.string().min(1).max(128).optional(),
@@ -83,7 +83,6 @@ export function signedInteractionApprovalVerifier(options: SignedInteractionVeri
   if (!options.signingSecret || options.signingSecret.length < 32) {
     throw Error('INVALID_INTERACTION_SECRET');
   }
-  const maxSkewMs = options.maxSkewMs ?? 5 * 60_000;
   const prefix = options.identityPrefix ?? 'im:';
   return {
     kind: 'signed-interaction',
@@ -103,10 +102,7 @@ export function signedInteractionApprovalVerifier(options: SignedInteractionVeri
       }
       if (options.botId && (parsed.approverId === options.botId || parsed.approverId === prefix + options.botId)) throw Error('NOT_HUMAN');
       const ts = Date.parse(parsed.timestamp);
-      if (!Number.isFinite(ts) || ts < thread.boundAt || ts > Date.now() + maxSkewMs || mode !== 'redelivery' && ts < Date.now() - maxSkewMs) {
-        throw Error('UNVERIFIED_DECISION');
-      }
-      if (mode !== 'redelivery' && ts > Date.parse(proposal.expiresAt)) {
+      if (!Number.isFinite(ts) || (mode !== 'redelivery' && ts > Date.parse(proposal.expiresAt))) {
         throw Error('UNVERIFIED_DECISION');
       }
       const allowed = await options.verifyApprover({

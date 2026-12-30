@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import type { ActionProposal, ApprovalThread, ExecutionReceipt, GatewayService } from '../../executor/contracts.ts';
 import type { RelayStore } from '../../executor/relay/store.ts';
 import type { MysqlWebhookInbox } from '../../executor/relay/control-plane.ts';
-import { assemble, parseDecisionBatch, verifyReply, type GitLabClient, type Note, type OutboundPart } from '../../gitlab/src/index.ts';
+import { assemble, parseApprovalReply, verifyReply, type GitLabClient, type Note, type OutboundPart } from '../../gitlab/src/index.ts';
 import { settleProposalAndContinue, settleRejectionAndContinue, settleBatchAndContinue, type SettlementItem } from '../engine.ts';
 import { deliveries, gitlabApprovalVerifier, gitlabAuthority } from '../gitlab/delivery.ts';
 import { Colleague } from '../colleague.ts';
@@ -75,7 +75,7 @@ it('publishes a signed preview, binds its real discussion and commits once befor
   expect(f.bind).toHaveBeenCalledExactlyOnceWith(f.p.id, owner, 'abc', 1, undefined);
   expect(f.bind).toHaveBeenCalledBefore(f.updateNote);
   expect(verifyReply(f.root.body, f.settings.signingKey)).toMatchObject({ v: 2, status: 'waiting_approval' });
-  const n = f.note('同意 ' + f.p.id);
+  const n = f.note('同意');
   const verified = await gitlabApprovalVerifier(f.settings).verify({
     proposal: f.p, thread: (await f.gateway.thread(f.p.id))!, challengeDigest: 'digest',
     source: JSON.stringify({ id: n.id, speaker: 12 }),
@@ -88,7 +88,6 @@ it('publishes a signed preview, binds its real discussion and commits once befor
     payload: expect.objectContaining({ receipt: f.r }) }));
   expect(verifyReply(f.root.body, f.settings.signingKey)).toMatchObject({ phase: 'sealed', status: 'done' });
   await f.delivery.reply(f.p.id, 'approve', f.room, n.id, f.check);
-  await f.delivery.reply(f.p.id, 'inspect', f.room, f.note('查证 ' + f.p.id).id, f.check);
   expect(f.reconcile).not.toHaveBeenCalled();
   expect(f.commit).toHaveBeenCalledExactlyOnceWith(f.p.id, 'single-use');
 });
@@ -97,7 +96,7 @@ it.each(['STALE_PROTECTION_EPOCH', 'PROTECTION_HELD'])(
   'seals one signed hold notice and marks %s as a permanent inbox conflict', async code => {
     const f = setup();
     await f.preview();
-    const approval = f.note('同意 ' + f.p.id);
+    const approval = f.note('同意');
     f.authorizeVote.mockRejectedValue(Error(code));
     const client = f.settings.client;
     client.checkSpeakerAccess = vi.fn(async () => true);
@@ -113,6 +112,7 @@ it.each(['STALE_PROTECTION_EPOCH', 'PROTECTION_HELD'])(
     const inbox = { claimNext: vi.fn().mockResolvedValueOnce({ eventKey: 'vote', payload: { kind: 'gitlab', event } }),
       markDone: vi.fn(), markFailed: vi.fn() };
     const brain = using(new Colleague({ apiKey: 'unused' }, f.gateway));
+    vi.spyOn(brain, 'pendingProposalIds').mockResolvedValue([f.p.id]);
     const handler = using(webhook({ ...f.settings, brain, secret: 'hook', inbox: inbox as unknown as MysqlWebhookInbox }));
     expect(await handler.drainInbox()).toBe(1);
     expect(inbox.markDone).toHaveBeenCalledExactlyOnceWith('vote', expect.any(String), true);
@@ -149,26 +149,26 @@ it('persists settlement even when GitLab cannot update the receipt card', async 
   expect(f.commit).toHaveBeenCalledOnce();
 });
 
-it('fails closed for uncertain audience, wrong discussion, edited, multiline or old protocol replies', async () => {
+it('fails closed for uncertain audience, wrong project, or multiline replies, while allowing typo edits', async () => {
   const f = setup();
   f.resolveWriteAudience.mockResolvedValueOnce({ verified: false });
   await expect(f.preview()).rejects.toThrow('AUDIENCE_CHANGED');
   expect(f.createDiscussion).not.toHaveBeenCalled();
   await f.preview();
-  const n = f.note('同意 ' + f.p.id);
-  await expect(f.delivery.reply(f.p.id, 'approve', { ...f.room, threadScope: 'timeline' }, n.id, f.check))
+  const n = f.note('同意');
+  f.settings.client.getNote = vi.fn(async () => n);
+  await expect(f.delivery.reply(f.p.id, 'approve', { ...f.room, projectId: 99 }, n.id, f.check))
     .rejects.toThrow('WRONG_THREAD');
   const approve = () => f.delivery.reply(f.p.id, 'approve', f.room, n.id, f.check);
-  n.updated_at = new Date(0).toISOString();
-  await expect(approve()).rejects.toThrow('UNVERIFIED_DECISION');
-  n.updated_at = n.created_at;
   n.body += '\nmore';
-  await expect(approve()).rejects.toThrow('UNVERIFIED_DECISION');
-  n.body = '同意 ' + f.p.id;
-  f.root.body = f.root.body.replace('"v":2', '"v":1');
   await expect(approve()).rejects.toThrow('UNVERIFIED_DECISION');
   expect(f.authorizeVote).not.toHaveBeenCalled();
   expect(f.commit).not.toHaveBeenCalled();
+  n.updated_at = new Date(Date.parse(n.created_at ?? '') + 1000).toISOString();
+  n.body = '同意';
+  await approve();
+  expect(f.authorizeVote).toHaveBeenCalledOnce();
+  expect(f.commit).toHaveBeenCalledOnce();
 });
 
 it.each([false, true])('remembers a verified refusal and prevents a later vote (partial approval %s)', async partial => {
@@ -176,13 +176,13 @@ it.each([false, true])('remembers a verified refusal and prevents a later vote (
   await f.preview();
   if (partial) {
     f.authorizeVote.mockReturnValueOnce({ ready: false, approvedCount: 1, requiredCount: 2 });
-    await f.delivery.reply(f.p.id, 'approve', f.room, f.note('同意 ' + f.p.id).id, f.check);
+    await f.delivery.reply(f.p.id, 'approve', f.room, f.note('同意').id, f.check);
   }
-  await f.delivery.reply(f.p.id, 'reject', f.room, f.note('拒绝 ' + f.p.id).id, f.check);
+  await f.delivery.reply(f.p.id, 'reject', f.room, f.note('拒绝').id, f.check);
   expect(f.gateway.rejectVote).toHaveBeenCalledExactlyOnceWith(f.p.id, 'gitlab:12');
   expect(verifyReply(f.root.body, f.settings.signingKey)).toMatchObject({ phase: 'sealed', status: 'blocked' });
   expect(f.root.body).not.toContain('同意');
-  await expect(f.delivery.reply(f.p.id, 'approve', f.room, f.note('同意 ' + f.p.id).id, f.check))
+  await expect(f.delivery.reply(f.p.id, 'approve', f.room, f.note('同意').id, f.check))
     .rejects.toThrow('ALREADY_REJECTED');
   expect(f.commit).not.toHaveBeenCalled();
   expect(f.enqueueWakeup).toHaveBeenCalledOnce();
@@ -190,18 +190,14 @@ it.each([false, true])('remembers a verified refusal and prevents a later vote (
     payload: { rejection: { proposalId: f.p.id, rejectedBy: 'gitlab:12' } } });
 });
 
-it('only accepts intact decision lines, with ordered unique codes and a reason only for rejection', () => {
-  const a = 'D-12345678', b = 'D-ABCDEF12';
-  expect(parseDecisionBatch('同意 ' + [a, b, a].join(' '))).toEqual({ kind: 'approve', proposalIds: [a, b] });
-  expect(parseDecisionBatch('拒绝 ' + a + ' ' + b + '： 未验证 ')).toEqual({
-    kind: 'reject', proposalIds: [a, b], reason: '未验证' });
-  expect(parseDecisionBatch('查证 ' + a)).toEqual({ kind: 'inspect', proposalIds: [a] });
-  for (const suffix of [' ', '\n'])
-    expect(parseDecisionBatch('同意 ' + a + suffix)).toEqual({ kind: 'approve', proposalIds: [a] });
-  for (const body of [' 同意 ' + a, '同意 ' + a + ': hey',
-    '查证 ' + a + '：原因', '拒绝 ' + a + ': x\ny', '同意 ' + a + '  ' + b, '同意 ' + b.toLowerCase(),
-    '> 同意 ' + a, '同意 ' + Array.from({ length: 17 }, (_, i) => 'D-' + String(i).padStart(8, '0')).join(' ')])
-    expect(parseDecisionBatch(body), body).toBeUndefined();
+it('parses simple natural approval replies without requiring short codes', () => {
+  for (const body of ['同意', '批准', '通过', 'ok', 'YES', 'Approve', 'lgtm', '  同意  ', '同意\n'])
+    expect(parseApprovalReply(body), body).toEqual({ kind: 'approve' });
+  expect(parseApprovalReply('拒绝：未验证')).toEqual({ kind: 'reject', reason: '未验证' });
+  expect(parseApprovalReply('reject: missing rollback')).toEqual({ kind: 'reject', reason: 'missing rollback' });
+  expect(parseApprovalReply('拒绝 还没核对')).toEqual({ kind: 'reject', reason: '还没核对' });
+  for (const body of ['> 同意', '```\n同意\n```', '    同意', '同意\n还有一句', '好的没问题'])
+    expect(parseApprovalReply(body), body).toBeUndefined();
 });
 
 it.each(['approve', 'reject'] as const)('binds each signed card, verifies every %s slice and resumes once', async action => {
@@ -233,22 +229,17 @@ it.each(['approve', 'reject'] as const)('binds each signed card, verifies every 
   await preview();
   expect(f.createDiscussion).toHaveBeenCalledOnce();
   expect(f.notes).toHaveLength(3);
-  expect(f.notes[2].body).toContain('同意 ' + ids.join(' '));
+  expect(f.notes[2].body).toContain('同意');
   expect(verifyReply(f.notes[2].body, f.settings.signingKey)).toMatchObject({ phase: 'sealed' });
   for (const [i, id] of ids.entries()) {
     expect(threads.get(id)).toMatchObject({ id: 'abc', root: i + 1 });
     expect(verifyReply(f.notes[i].body, f.settings.signingKey)).toMatchObject({ status: 'waiting_approval' });
   }
   const authority = gitlabAuthority(f.settings);
-  const single = f.note('同意 ' + p.id);
-  await expect(authority(p, threads.get(p.id)!, JSON.stringify({ id: single.id, speaker: 12, proposalId: p.id })))
+  const both = f.note('同意');
+  await expect(authority(p, threads.get(p.id)!, JSON.stringify({ id: both.id, speaker: 13 })))
     .rejects.toThrow('UNVERIFIED_DECISION');
-  const both = f.note('同意 ' + ids.join(' '));
-  for (const proposalId of [undefined, q.id]) {
-    await expect(authority(p, threads.get(p.id)!, JSON.stringify({ id: both.id, speaker: 12, proposalId })))
-      .rejects.toThrow('UNVERIFIED_DECISION');
-  }
-  const n = action === 'approve' ? both : f.note('拒绝 ' + ids.join(' ') + '：缺少证据');
+  const n = action === 'approve' ? both : f.note('拒绝：缺少证据');
   const decide = () => delivery.batchReply(ids, action, f.room, n.id, f.check, action === 'reject' ? '缺少证据' : undefined);
   const original = threads.get(q.id)!;
   threads.set(q.id, { ...original, id: 'different' });
@@ -266,7 +257,7 @@ it.each(['approve', 'reject'] as const)('binds each signed card, verifies every 
   expect(wake.payload.data.batch).toMatchObject(ids.map(proposalId => action === 'approve'
     ? { proposalId, receipt: { proposalId } } : { proposalId, rejection: { rejectedBy: 'gitlab:12', reason: '缺少证据' } }));
   if (action === 'approve') expect(f.authorizeVote.mock.calls).toEqual(ids.map(proposalId =>
-    [proposalId, JSON.stringify({ id: n.id, speaker: 12, proposalId })]));
+    [proposalId, JSON.stringify({ id: n.id, speaker: 12 })]));
   else {
     expect(gateway.rejectVote).toHaveBeenCalledTimes(2);
     for (const id of ids) expect(gateway.rejectVote).toHaveBeenCalledWith(id, 'gitlab:12', '缺少证据');

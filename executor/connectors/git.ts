@@ -285,7 +285,7 @@ export function isValidRepoPath(path: string): boolean {
   return !!path && path.isWellFormed() && !/[\\\u0000-\u001f\u007f]/.test(path) &&
     path.split('/').every(part => !!part && part !== '.' && part !== '..' && part.toLowerCase() !== '.git');
 }
-export const refName = z.string().regex(/^[a-zA-Z0-9._/-]{1,120}$/).refine(value =>
+const refName = z.string().regex(/^[a-zA-Z0-9._/-]{1,120}$/).refine(value =>
   value !== 'HEAD' && !value.startsWith('-') && !value.includes('..') && !value.endsWith('.') &&
   value.split('/').every(part => !!part && !part.startsWith('.') && !part.endsWith('.lock')));
 const branch = z.strictObject({

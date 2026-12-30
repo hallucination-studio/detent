@@ -429,13 +429,13 @@ export function apply(ctx: Context) {
     name: 'detent_proposal', host: 'independent', output,
     description: 'Inspect room proposals and receipts or cancel an unbound gated proposal from this turn. awaitingTurnExit: true means approval cards publish after this turn exits. Never poll status for a newly gated proposal in this turn. If project, environment or resourceScope is wrong, cancel and confirm cancellation before submitting a corrected call.',
     parameters: { action: { ...required, enum: ['list', 'status', 'cancel'] },
-      proposalId: { ...string, description: 'Required for status and cancel. Case-insensitive D-XXXXXXXX.' } },
+      proposalId: { ...string, description: 'Required for status and cancel (internal proposal ID).' } },
     isConcurrencySafe: args => Boolean(args && typeof args === 'object' && args.action !== 'cancel'),
     execute({ action, proposalId }, exec) {
       return gateway(exec.signal, send => {
         if (action === 'list') return send('/v1/receipts');
-        requireInput(proposalId && /^D-[0-9A-F]{8}$/i.test(proposalId));
-        const id = proposalId.toUpperCase();
+        requireInput(proposalId && /^[\w:-][\w.:-]{0,118}$/.test(proposalId));
+        const id = proposalId;
         return action === 'cancel' ? send('/v1/cancel/' + id, 'POST') : send('/v1/receipt/' + id);
       });
     },

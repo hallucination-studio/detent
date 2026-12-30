@@ -9,7 +9,7 @@
     {
       "path": "storage/**",
       "merge_system_rule": true,
-      "rule": "Keep storage independent of business logic. Check single-DB compatibility and role-override isolation, optional TLS/CA when configured, UTC, lock ownership and retries only after confirmed rollback."
+      "rule": "Keep storage independent of business logic. Check single-DB compatibility and role-override isolation, UTC, lock ownership and retries only after confirmed rollback."
     },
     {
       "path": "clearinghouse/**",
@@ -24,37 +24,37 @@
     {
       "path": "runtime/**",
       "merge_system_rule": true,
-      "rule": "Keep stock DSH and real engineering tools. Check stock workspace-write with approval never, protected hub, snapshots and detent CLI outside writable and temp roots, scrubbed launch and shell environments, and session-scoped gateway and model access. Worker reads, network and loopback are open. Require deployment isolation for tenants, secrets and host controls. Reject DSL-driven orchestration state machines or tool-specific parsers inside runtime."
+      "rule": "Keep stock DSH and real engineering tools. Check stock workspace-write with approval never, protected hub, snapshots and detent CLI outside writable and temp roots, scrubbed launch and shell environments, and session-scoped gateway and model access. Worker reads, network and loopback are open. Require deployment isolation for tenants, secrets and host controls. Reject DSL-driven orchestration state machines inside runtime."
     },
     {
       "path": "gitlab/**",
       "merge_system_rule": true,
-      "rule": "Keep transport small. Separate read and collaboration credentials, enforce audience ceilings, redact outbound text and neutralize quick actions. Do not grow workflow DSL state machines or vendor-specific orchestration branches here. Use mdast-util-from-markdown with mdast-util-gfm for GFM Markdown, never a hand-written character parser. Reject three-part IPv4 regexes that redact semver. In scrub(), preserve credential keys, mask sensitive strings with '[redacted]' and leave booleans and numbers intact. Keep %2F inside its original URL segment until route authorization. Normalize numeric project IDs and namespace/slug identities before comparing repositories."
+      "rule": "Keep transport small. Separate read and collaboration credentials, enforce audience ceilings, redact actual secrets across outbound text while keeping Markdown intact, and neutralize leading quick actions outside code fences. Keep %2F inside its original URL segment until route authorization and normalize repository identities before comparing."
     },
     {
       "path": "colleague/**",
       "merge_system_rule": true,
-      "rule": "Use native DSH capabilities. Demand fresh evidence, independent counterexamples and outcome checks. Sessions, schedules and skills carry no write authority. Reject keyword routing and DSL workflow state machines. Reject sticky character lexers, hand-written GFM Markdown parsers and stream {...} JSON scrapers. Use mdast-util-from-markdown with mdast-util-gfm and established structured stream parsers. Use Intl.Segmenter for multilingual search instead of CJK-blind \\p{L} splitting. Reject review-tier guesses from English path keywords and scattered English error.message matching. Normalize errors to stable codes at adapter boundaries."
+      "rule": "Use native DSH capabilities. Demand fresh evidence, independent counterexamples and outcome checks. Sessions, schedules and skills carry no write authority. Reject keyword routing and DSL workflow state machines."
     },
     {
       "path": "executor/**",
       "merge_system_rule": true,
-      "rule": "Require physically read-only bounded observation. Bind a trusted preview and one-shot human grant to the frozen change. Verify target-side CAS, holds, fencing, unknown outcomes and independent reconciliation. Keep credentials outside the lab. Structured YAML/Zod config (governance.yaml, Keyring) is encouraged for declarative ownership, environments, wakeups and bounded delegation, but NEVER let a config/DSL spawn new platform state machines, custom protocol/output parsers, or `if (kind === ...)` special-case branches—reuse the existing AUTO/GATED/DENY, Watch and Clearinghouse spine. Explicitly reject these four anti-patterns: (1) hand-writing a Git packfile binary parser and staging state machine just to support non-GitLab repos; (2) building a CI-runner-style `QUEUED -> RUNNING -> HEARTBEAT -> CANCELING` async job scheduler state machine for Ansible/Terraform/Helm; (3) writing per-database SQL lexers and transaction-rollback guard state machines for multi-DB support; (4) inventing a `NO_ANOMALY -> REPORT_ONLY -> GATED` multi-tier notification routing state machine for patrols and alerts. Reject hand-written SQL, Bash and CLI argv lexers, including sticky regexes and flag-blind subcommand guessing. Use node-sql-parser, unbash and established option-aware argument parsers. Ban raw .repo equality, especially in isHubRepo. Normalize numeric IDs and namespace/slug identities with matchesRepoIdentity. Never flatten %2F before URL route segment authorization. In scrub(), preserve keys, mask sensitive strings with '[redacted]' and skip booleans and numbers. Match stable adapter error codes instead of English error.message text."
+      "rule": "Require physically read-only bounded observation. Bind a trusted preview and one-shot human grant to the frozen change. Verify target-side CAS, holds, fencing, unknown outcomes and independent reconciliation. Keep Keyring and upstream keys out of the lab and redact actual secrets across output, errors, evidence and cards. Honor minApprovers without lowering quorum. Never let YAML/Zod configs spawn new platform state machines or tool-specific orchestration branches."
     },
     {
       "path": "channels/**",
       "merge_system_rule": true,
-      "rule": "Reply naturally in the original context. Recheck identity and audience at send time. Keep trusted approval cards separate from model text and prevent cross-session disclosure. Structured YAML/Zod config (governance.yaml) is encouraged for declarative boundaries, but NEVER let a config/DSL spawn new platform state machines, custom parsers, or tool/vendor special-case logic—reuse the existing AUTO/GATED/DENY, RelayStore Watch loop and ApprovalThread spine. Explicitly reject these four anti-patterns: (1) hand-writing a Git packfile binary parser and staging state machine for non-GitLab repos; (2) building a CI-runner-style `QUEUED -> RUNNING -> HEARTBEAT -> CANCELING` async job scheduler state machine for Ansible/Terraform/Helm; (3) writing per-database SQL lexers and transaction-rollback guard state machines; (4) inventing a `NO_ANOMALY -> REPORT_ONLY -> GATED` multi-tier notification routing state machine for patrols and alerts. Never let near-miss approval short-code replies fall through to chat or authorize a decision. Reject hand-written GFM Markdown parsers and stream {...} JSON scrapers. Use mdast-util-from-markdown with mdast-util-gfm and established structured stream parsers. Use Intl.Segmenter instead of CJK-blind \\p{L} splits and normalized error codes instead of scattered English error.message matching. Reject English path-keyword review-tier guesses. Preserve credential keys in scrub(), mask sensitive strings with '[redacted]' and skip booleans and numbers."
+      "rule": "Reply naturally in the original context. Recheck identity and audience at send time. Keep trusted approval cards separate from model text and prevent cross-session disclosure. Keep opaque proposal IDs, unique votes and atomic single-use grants. Accept natural 同意 / 拒绝 [原因] replies with verified human membership or signed binding, never lowering quorum. Require newer note IDs than bound cards for GitLab approvals and retain event deduplication. Never let config/DSL spawn new platform state machines."
     },
     {
       "path": "e2e/**",
       "merge_system_rule": true,
-      "rule": "Enforce blind-test realism per docs/ROADMAP.md. Issue prompts and Keyring descriptions must describe business symptoms, goals and governance boundaries only—reject spoilers that dictate troubleshooting commands (e.g. telling patrol to check Prometheus sample timestamps or /healthz), leak bug thresholds or root causes (e.g. items > 64 or UTF-8 pagination), repeat step-by-step release procedures when testing a reusable Hub SKILL.md, inject internal CLI flag crutches (e.g. Use numeric repo IDs), or paste exact target shell commands in Verifier rejection comments."
+      "rule": "Enforce blind-test realism per docs/ROADMAP.md. Issue prompts and Keyring descriptions must describe business symptoms, goals and governance boundaries only—avoid spoilers that leak bug thresholds, root causes or exact internal answers."
     },
     {
       "path": "scripts/**",
       "merge_system_rule": true,
-      "rule": "Keep architecture checks focused and migrations scoped to the correct database role."
+      "rule": "Keep architecture checks focused on real credential literals and preflight focused on real runtime prerequisites. Scope migrations to the correct database role."
     },
     {
       "path": "docker/**",
@@ -69,7 +69,7 @@
     {
       "path": "**/*.test.ts",
       "merge_system_rule": true,
-      "rule": "Test observable outcomes and failure paths. Preserve database, ledger and emergency stop coverage. Distinguish launcher tests from physical containment tests."
+      "rule": "Test observable outcomes and failure paths. Preserve database, ledger, replay and emergency stop coverage. Distinguish launcher tests from physical containment tests."
     },
     {
       "path": "docs/**/*.md",
@@ -79,7 +79,7 @@
     {
       "path": "**/*",
       "merge_system_rule": true,
-      "rule": "Keep declarative YAML/Zod configs clean for ownership and boundaries, but reject any DSL-driven state machine bloat or vendor/tool special-case parsers (such as custom Git packfile staging engines, CI-runner async job state machines, per-DB SQL lexer/rollback engines, or multi-tier alert routing state machines). Reject hand-written character lexers and parsers for SQL, Bash, CLI argv, GFM Markdown and stream {...} JSON scraping. Use established parsers such as node-sql-parser, unbash, option-aware CLI libraries, mdast-util-from-markdown with mdast-util-gfm, streaming JSON libraries and oxc-parser for JS/TS ASTs. Reject raw .repo string comparisons without numeric-ID to namespace/slug normalization, especially in isHubRepo. Never flatten %2F before URL route segment authorization. Ban silent key deletion in scrub(). Preserve keys, use '[redacted]' masking and skip booleans and numbers. Reject three-part IPv4 regexes that clobber semver, CJK-blind \\p{L} splitting (use Intl.Segmenter), English path-keyword review-tier guessing, scattered English error.message matching (normalize at adapter boundaries) and chat fallthrough on near-miss approval short-code replies."
+      "rule": "Maintain identity, audience, target and internal scope binding, frozen requests, trusted human membership or delegated authority, unique votes, atomic single-use grants, live stop and replay safety. Redact actual secrets across output, errors, evidence and cards without widening credential visibility. Preserve Markdown except secrets and leading quick actions outside code fences. Keep declarative YAML/Zod configs clean and reuse the existing AUTO/GATED/DENY, Watch and Clearinghouse spine."
     }
   ]
 }

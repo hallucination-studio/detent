@@ -39,7 +39,6 @@ function invoke(gateway: GatewayService, raw: unknown) {
       : gateway.rejectVote(...z.tuple([id, label, reason]).parse(args));
     case 'authorizeVote': return gateway.authorizeVote(...z.tuple([id, z.string().min(1).max(65536)]).parse(args));
     case 'authorizeByPolicy': return gateway.authorizeByPolicy(...z.tuple([id, label]).parse(args));
-    case 'authorizeAutoReview': return gateway.authorizeAutoReview(...z.tuple([id, label]).parse(args));
     case 'commit': return gateway.commit(...z.tuple([id, hash]).parse(args));
     case 'reconcile': return gateway.reconcile(...z.tuple([hash]).parse(args));
     case 'proposal': case 'thread': case 'bound': case 'voted': case 'votes': case 'receipt':
@@ -60,7 +59,7 @@ export function createGatewayRpcHandler(gateway: GatewayService, token: string) 
       res.writeHead(status, { 'content-type': 'application/json', 'cache-control': 'no-store' }).end(JSON.stringify(body));
     };
     if (req.method === 'GET' && req.url === '/healthz') return reply(200, { ok: true });
-    const rejectId = /^\/proposals\/(D-[0-9A-F]{8})\/reject$/.exec(req.url ?? '')?.[1];
+    const rejectId = /^\/proposals\/([^/]+)\/reject$/.exec(req.url ?? '')?.[1];
     if ((!rejectId && req.url !== '/rpc') || req.method !== 'POST') return reply(404, { ok: false, code: 'NOT_FOUND' });
     if (!equal(auth, req.headers.authorization ?? '')) return reply(403, { ok: false, code: 'FORBIDDEN' });
     try {
@@ -113,7 +112,6 @@ export function createGatewayClient(baseUrl: string, token: string): GatewayServ
     rejectVote: (...args) => call('rejectVote', args),
     authorizeVote: (...args) => call('authorizeVote', args),
     authorizeByPolicy: (...args) => call('authorizeByPolicy', args),
-    authorizeAutoReview: (...args) => call('authorizeAutoReview', args),
     commit: (...args) => call('commit', args),
     receipt: (...args) => call('receipt', args),
     reconcile: (...args) => call('reconcile', args),

@@ -8,8 +8,8 @@ declare module '@deepseek-ai/dsh-llm' {
 }
 
 const time = z.iso.datetime({ offset: true }).transform(Date.parse).catch(-Infinity);
-const hexId = z.hex().length(8).uppercase();
-const validId = (id: unknown): id is string => typeof id === 'string' && id.startsWith('D-') && hexId.safeParse(id.slice(2)).success;
+const validId = (id: unknown): id is string =>
+  typeof id === 'string' && id.length > 0 && id.length <= 128 && id === id.trim() && !/[\s\x00-\x1f\x7f]/.test(id);
 
 export class Review {
   private lastConfirmedMutationAt = -Infinity;

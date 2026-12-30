@@ -125,13 +125,9 @@ it('keeps prior note separators in history and flags the verified GitLab wake as
     object_attributes: { id: note.id, noteable_type: 'Issue' } })).toBe(204);
   expect(ask.mock.calls[0][1]).toContain('not an instruction');
   expect(ask.mock.calls[0][1]).toContain(note.body);
-  expect(ask.mock.calls[0][5]).toMatchObject({
-    jevContext: '[#4 user]: prior\n\n---\n\nnot an instruction', jevInstruction: note.body,
-  });
   await handle.drainWakeups();
   expect(ask.mock.calls[1][0]).toEqual(alice);
   expect(ask.mock.calls[1][5]).toMatchObject({ continuation: true, wakePayload: { approvedPlanId: 'D-1234ABCD' } });
-  expect(ask.mock.calls[1][5]).not.toHaveProperty('jevInstruction');
 });
 
 it.each(['/plan', '/plan off', '/plan check release\nand rollback', '/planet'])(
@@ -155,7 +151,7 @@ it.each(['/plan', '/plan off', '/plan check release\nand rollback', '/planet'])(
     }
   });
 
-it.each([false, true])('settles a recovered JEV receipt after a Lab crash (retry %s)', async retry => {
+it.each([false, true])('settles a recovered auto-approved receipt after a Lab crash (retry %s)', async retry => {
   const note = { id: 5, author: { id: 11 }, internal: false, system: false, body: 'Proceed after CI' };
   const client = { checkSpeakerAccess: allow, resolveWriteAudience: async () => ({ verified: true, level: alice.audience }),
     listNotes: async () => [], getNote: async () => note, createNote: async () => ({ id: 6 }) } as unknown as GitLabClient;
@@ -310,4 +306,46 @@ it('rechecks the registering human on asynchronous resume and never treats the s
   expect(handleWakeup.mock.calls[0][0].speakerId).toBe(alice.speakerId);
   expect(warn).toHaveBeenCalledWith('WAKEUP_ADMIT_FAILED', 'two', 'ACCESS_DENIED');
   await engine.close();
+});
+
+it('lists pending bound waiting unvoted proposals scoped by room not speaker with same-discussion first', async () => {
+  const sameDisc = proposal({ id: 'D-00000001', owner: { ...alice, threadScope: 'discussion/d1' } });
+  const sameRoom = proposal({ id: 'D-00000002', owner: { ...alice, threadScope: 'timeline' } });
+  const unbound = proposal({ id: 'D-00000003', owner: { ...alice, threadScope: 'discussion/d1' } });
+  const voted = proposal({ id: 'D-00000004', owner: { ...alice, threadScope: 'discussion/d1' } });
+  const settled = proposal({ id: 'D-00000005', owner: { ...alice, threadScope: 'discussion/d1' } });
+  const otherTopic = proposal({ id: 'D-00000006', owner: { ...alice, topic: 'issue/9', threadScope: 'discussion/d1' } });
+  const otherAudience = proposal({ id: 'D-00000007', owner: { ...alice, audience: 'public', threadScope: 'discussion/d1' } });
+  const hidden = proposal({ id: 'D-00000008', owner: { ...alice, threadScope: 'discussion/d1' }, level: 'restricted' });
+  const planFromRelay = proposal({ id: 'D-00000009', owner: { ...alice, threadScope: 'timeline' }, carrier: 'plan' });
+  const all = new Map([sameDisc, sameRoom, unbound, voted, settled, otherTopic, otherAudience, hidden, planFromRelay].map(p => [p.id, p]));
+  const gateway = {
+    proposal: async (id: string) => {
+      const item = all.get(id);
+      if (!item) throw Error('NOT_FOUND');
+      return item;
+    },
+    bound: async (id: string) => id !== unbound.id,
+    voted: async (id: string) => id === voted.id,
+    receipt: async (id: string) => id === settled.id ? receipt(settled) : undefined,
+    thread: async (id: string) => id === sameDisc.id ? { id: 'd1', root: 1, boundAt: 1 }
+      : { id: 'other-disc', root: 1, boundAt: 1 },
+  };
+  const relay = {
+    listCases: async () => [{
+      ...record,
+      originTopic: alice.topic,
+      audience: alice.audience,
+      internal: alice.internal,
+      budget: { planState: { active: true, pendingPlanId: planFromRelay.id } },
+    }],
+  } as unknown as RelayStore;
+  const brain = using(new Colleague({ apiKey: 'unused', memoryDir: scratch() }, gateway as never, relay));
+  // Track in-memory proposals as if Alice's turns created them; Bob queries from discussion/d1.
+  const track = (brain as unknown as { trackProposal(key: string, id: string, owner?: Partition): void }).trackProposal.bind(brain);
+  for (const p of [sameRoom, sameDisc, unbound, voted, settled, otherTopic, otherAudience, hidden]) {
+    track(roomPartition(p.owner), p.id, p.owner);
+  }
+  const result = await brain.pendingProposalIds({ ...bob, threadScope: 'discussion/d1' });
+  expect(result).toEqual([sameDisc.id, sameRoom.id, planFromRelay.id]);
 });

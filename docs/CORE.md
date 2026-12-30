@@ -47,11 +47,11 @@ L1 Keyring 在宿主登记 `http`、`git`、`ssh`、`sql`、`cli` 五类服务�
 
 | 档位 | 网关返回 | 下一步 |
 | --- | --- | --- |
-| `AUTO` | `executed` | 读操作（HTTP `GET`/`HEAD`、Git `api_get`/`open_mr`/`update_mr`、SQL 查询、`access: read` 的 SSH/CLI）立即执行。 |
-| `GATED` | `gated` | 冻结 `ActionProposal`。在原讨论串发布签名审批卡，等待人类回复「同意」或「拒绝」（支持常用同义词及拒绝原因）。 |
-| `DENY` | `denied` | 仅在缺身份、越权、受众不符或请求畸形时拒绝。 |
+| `AUTO` | `executed` | 读操作（HTTP `GET`/`HEAD`、Git `api_get`、SQL 查询、`access: read` 的 SSH/CLI）立即执行。 |
+| `GATED` | `gated` | 写操作（含 `open_mr`/`update_mr`/`merge_mr`/`push_files` 及非只读 HTTP/SSH/CLI）冻结 `ActionProposal`，在原讨论串发布签名审批卡，等待人类回复「同意」或「拒绝」（支持常用同义词及拒绝原因）。 |
+| `DENY` | `denied` | 仅在缺身份、越权、受众/环境不符、基线预检失败或请求畸形时拒绝。 |
 
-原生规划态通过 `/plan` 或 `enter_plan_mode` 开启。恢复时按 DSH 文件名规则（`@deepseek-ai/dsh-session-format`）选择本会话最新代分块读取；损坏或超限时保持只读。
+原生规划态通过 `/plan` 或 `enter_plan_mode` 开启，并由原版 DSH 从原生 JSONL 会话日志直接恢复（不再额外维护自定义流式解析器）。`hub/skills` 通过 `DETENT_HUB_SKILLS` 直接挂载到原版 DSH 的 `customSkillDirs`，不再做自定义技能搬运。
 
 GitLab 审批通过 `MysqlWebhookInbox` 可靠投递。讨论串根消息带 HMAC 签名（含 `proposalId` 和 `turnRef`），无需短码。人类回复只需 `note.id > thread.root`（不依赖时钟同步，允许修改错字），经 `humanMember` 与受众复核后调用 `authorizeVote` 与 `commit` 兑现一次性授权，随后在原讨论串发送回执并让 DSH 基于真实回执继续核实原任务。
 

@@ -76,8 +76,6 @@ export class RatchetGateway implements GatewayService {
   private readonly secrets = new EphemeralSecretStore();
   private readonly seals: Seals;
   private readonly ledger: Ledger;
-  private readonly secretsList: readonly string[];
-  private policyDigestCache?: { revision: string | undefined; digests: Map<string, string> };
 
   constructor(private readonly options: GatewayOptions) {
     if (options.signingKey.length < 32) throw Error('INVALID_SIGNING_KEY');
@@ -85,8 +83,6 @@ export class RatchetGateway implements GatewayService {
     if (!Number.isSafeInteger(ttl) || ttl < 1) throw Error('INVALID_TTL');
     this.seals = options.seals;
     this.ledger = options.ledger;
-    this.secretsList = [...options.keyring.values()].flatMap(s => s.allSecrets).concat(options.signingKey)
-      .sort((a, b) => b.length - a.length);
   }
 
   async hubInfo() {
@@ -134,7 +130,9 @@ export class RatchetGateway implements GatewayService {
   }
 
   private secretValues() {
-    return this.secretsList;
+    // Re-read keyring so SIGHUP rotations are immediately scrubbed from outputs and receipts.
+    return [...this.options.keyring.values()].flatMap(s => s.allSecrets).concat(this.options.signingKey)
+      .sort((a, b) => b.length - a.length);
   }
 
   private async execute(owner: Partition, r: GatewayActionRequest,
@@ -188,22 +186,19 @@ export class RatchetGateway implements GatewayService {
   }
 
   private policyDigest(hub: HubSnapshot | undefined, service: ResolvedService | undefined, precheck?: ActionProposal['precheck']) {
-    const revision = hub?.revision;
-    if (!this.policyDigestCache || this.policyDigestCache.revision !== revision) {
-      this.policyDigestCache = { revision, digests: new Map() };
-    }
-    const cacheKey = `${service?.id ?? ''}\0${precheck?.serviceId ?? ''}`;
-    const cached = this.policyDigestCache.digests.get(cacheKey);
-    if (cached !== undefined) return cached;
     const services = new Set<ResolvedService>();
     if (service) services.add(service);
-    if (service?.kind === 'ssh' && service.auth.kind === 'http-minted-ephemeral')
-      services.add(this.options.keyring.get(service.auth.issuerServiceId)!);
-    if (precheck) services.add(this.options.keyring.get(precheck.serviceId)!);
+    if (service?.kind === 'ssh' && service.auth.kind === 'http-minted-ephemeral') {
+      const issuer = this.options.keyring.get(service.auth.issuerServiceId);
+      if (issuer) services.add(issuer);
+    }
+    if (precheck) {
+      const source = this.options.keyring.get(precheck.serviceId);
+      if (source) services.add(source);
+    }
     const configs = [...services].map(({ allSecrets, fetch, sshRunner, cliRunner, sqlRunner, ...config }) => config);
-    const value = this.seals.sign(canonical({ revision, services: configs }));
-    this.policyDigestCache.digests.set(cacheKey, value);
-    return value;
+    // Compute directly from live keyring so SIGHUP changes always invalidate stale proposals.
+    return this.seals.sign(canonical({ revision: hub?.revision, services: configs }));
   }
 
   // Fallback: project/env owners -> defaultRootOwners -> [] (channel-verified human members, never anonymous).

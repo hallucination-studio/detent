@@ -16,7 +16,7 @@
 
 CLI 经本会话的 `DETENT_GATEWAY_URL` 和 `DETENT_GATEWAY_TOKEN` 访问网关。用 `detent --help`、`detent services` 和 `detent schema` 查阅能力与契约。不要把令牌写入仓库、Skill、日志或记忆。
 
-- `detent http|git|ssh|sql|cli`：提交外部请求。`access: read` 的 SSH/CLI、HTTP `GET`/`HEAD`、Git `api_get`/`open_mr`/`update_mr` 和 SQL 查询自动执行（`AUTO`）。
+- `detent http|git|ssh|sql|cli`：提交外部请求。`access: read` 的 SSH/CLI、HTTP `GET`/`HEAD`、Git `api_get` 和 SQL 查询自动执行（`AUTO`）；写操作（含 `open_mr`/`update_mr`）进入 `GATED` 审批。
 - `detent status [ID]`：查看当前待审批提案或回执；误触门禁时用 `detent cancel ID` 撤回。
 - 遇到 `GATED` 时结束本轮，等待人工在该讨论串回复「同意」或「拒绝」（支持常用同义词及拒绝原因，无需短码）。收到回执后从原目标继续核实。未知结果只读查证，禁止重发。
 
@@ -36,6 +36,6 @@ DSH 按任务回读实际目标，重跑失败样本与对照。收尾时不再�
 
 ## 会话回忆和团队手艺
 
-`executor/lab/memory.ts` 按个人或讨论串分区隔离原生会话日志；恢复 `plan/mode` 时通过 `@deepseek-ai/dsh-session-format` 流式读取本会话最新代。项目约定写在 `AGENTS.md`，由 `dsh-agent-instructions` 加载；反复验证过的方法整理为 `SKILL.md` 后通过受保护的 `hub` MR 送审。
+`executor/lab/memory.ts` 按个人或讨论串分区隔离原生会话日志；`plan/mode` 恢复与 `hub/skills` 加载（`DETENT_HUB_SKILLS` -> `customSkillDirs`）均直接交给原版 DSH。项目约定写在 `AGENTS.md`，由 `dsh-agent-instructions` 加载；反复验证过的方法整理为 `SKILL.md` 后通过受保护的 `hub` MR 送审。
 
 [核心架构](CORE.md) · [治理样例](GOVERNANCE_EXAMPLE.yaml) · [验收路线](ROADMAP.md)

@@ -909,30 +909,35 @@ it('renders simple approval and receipt cards with redacted output and no requir
   expect(prose).toContain('[redacted]');
 });
 
-it('avoids redundant seal reads and caches policyDigest per hub revision', async ctx => {
+it('avoids redundant seal reads and recomputes policyDigest when hub revision or keyring changes', async ctx => {
   let revision = sha;
-  const { gateway, options } = setup(ctx, { currentHub: () => ({ ...snapshot(), revision }) });
+  const keyring = new Map(resolveKeyring({ services: defaultServices }, env));
+  const { gateway, options } = setup(ctx, { keyring, currentHub: () => ({ ...snapshot(), revision }) });
   const getSpy = vi.spyOn(options.seals, 'getAsync');
   const findSpy = vi.spyOn(options.seals, 'findAsync');
   const hasSpy = vi.spyOn(options.seals, 'hasAsync');
-  const signSpy = vi.spyOn(options.seals, 'sign');
 
   const first = await gateway.dispatch(owner, 's', merge);
   expect(first.outcome).toBe('gated');
   if (first.outcome !== 'gated') throw Error('expected gated');
-  // putAsync encodes once; dispatch should not re-read the proposal or call hasAsync.
   expect(getSpy).not.toHaveBeenCalled();
   expect(hasSpy).not.toHaveBeenCalled();
-  const signCallsAfterFirst = signSpy.mock.calls.length;
 
   const second = await gateway.dispatch(owner, 's', merge);
   expect(second.outcome).toBe('gated');
   if (second.outcome !== 'gated') throw Error('expected gated');
   expect(second.proposal.policyDigest).toBe(first.proposal.policyDigest);
-  // Second dispatch reuses cached policyDigest (only putAsync signs the seal MAC).
-  expect(signSpy.mock.calls.length - signCallsAfterFirst).toBe(1);
 
-  // Changing hub revision invalidates the cached policyDigest.
+  // In-place keyring reload (SIGHUP) must invalidate policyDigest even on the same hub revision.
+  const currentGit = keyring.get('git')!;
+  keyring.set('git', { ...currentGit, level: 'restricted' });
+  const reloaded = await gateway.dispatch(owner, 's', merge);
+  expect(reloaded.outcome).toBe('gated');
+  if (reloaded.outcome !== 'gated') throw Error('expected gated');
+  expect(reloaded.proposal.policyDigest).not.toBe(first.proposal.policyDigest);
+
+  // Changing hub revision also changes policyDigest.
+  keyring.set('git', currentGit);
   revision = 'b'.repeat(40);
   const third = await gateway.dispatch(owner, 's', merge);
   expect(third.outcome).toBe('gated');

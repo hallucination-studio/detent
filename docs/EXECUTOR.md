@@ -54,7 +54,7 @@ CLI 服务显式设置 `allowBundle: true` 后接收 1 至 256 个文件，解�
 
 SSH 支持 `static-key` 和 `http-minted-ephemeral`。后者按 `issuerServiceId` 找到签发服务，向 `mintPath` 发出 POST，通过 `usernamePath` 与 `passwordPaths` 取临时身份。`maxTtlSeconds` 默认 60，最高 300。例如 JumpServer KoKo 换票在宿主内存中完成。临时口令不得进入 Lab、提案、日志或卡片。`requireHostKey` 默认 `false`，显式设为 `true` 时要求配置 `hostKey`。
 
-SSH 和 CLI 服务通过 `access`（`read` 或 `write`，默认 `write`）区分自动读取与门禁执行。HTTP `GET`/`HEAD`、Git `api_get`/`open_mr`/`update_mr`、SQL 单语句查询以及 `access: read` 的 SSH/CLI 默认为 `AUTO`；`plan` 与其余动作进入 `GATED`。SSH 与 CLI 保留进程退出码（包括 255）及脱敏后的输出流；被信号终止或超时时退出码记为 `-1` 并标记 `timedOut: true`，SSH 超时会在输出末尾附加 `[timed out]`。SQL 仅校验非空单语句且无 NUL 字符，依靠原生只读事务、行/字节上限与 `ROLLBACK` 保障只读。
+SSH 和 CLI 服务通过 `access`（`read` 或 `write`，默认 `write`）区分自动读取与门禁执行，且主机固定为 Keyring 配置的 `host`。HTTP `GET`/`HEAD`、Git `api_get`、SQL 单语句查询以及 `access: read` 的 SSH/CLI 默认为 `AUTO`；`plan` 与其余写动作（含 `open_mr`/`update_mr`）进入 `GATED`。SSH 与 CLI 保留进程退出码（包括 255）及脱敏后的输出流；被信号终止或超时时退出码记为 `-1` 并标记 `timedOut: true`，SSH 超时会在输出末尾附加 `[timed out]`。SQL 仅校验非空单语句且无 NUL 字符，依靠原生只读事务、行/字节上限与 `ROLLBACK` 保障只读。
 
 ## Lab 可以写到哪里
 
@@ -97,9 +97,9 @@ SSH 和 CLI 的 `--read-only` 仅作为请求意图提示；真正是否只读�
 
 内置 `carrier: plan` 固定使用保留服务名 `plan`，无需 Keyring 配置。网关冻结最多 65536 个 UTF-8 字节的方案，批准卡分段展示脱敏全文。人工批准通过原有围栏、发送标记与清算流程生成回执，不调用外部服务，也不刷新变更时间。
 
-`meta.precheck` 和 `meta.reconcile` 仅用于门禁请求，方案与 AUTO 请求不接受这两个字段。每次回读须显式指定可见的 `serviceId`、匹配的 `carrier`（HTTP 或 Git）和 `path`，不跟随重定向。预检核对 JSON 全文或 `jsonPointer` 指向的值，可指定 `expectedValue` 和 `expectedEtag`。查证时 `matchPointer` 与 `matchValue` 必须成对，可单独判定成功。否则须给出互不重叠的 `successValues` 或 `failureValues`，与 `statusPointer` 指向的值或整个响应比较。
+`meta.precheck` 仅用于门禁变更请求，方案与 AUTO 请求不接受该字段（`meta.reconcile` 已移除，改由 DSH 直接只读回读核实）。每次预检须显式指定可见的 `serviceId`、匹配的 `carrier`（HTTP 或 Git）和 `path`，不跟随重定向。预检核对 JSON 全文或 `jsonPointer` 指向的值，可指定 `expectedValue` 和 `expectedEtag`，并在派发与发送前两次核对基线摘要。
 
-参数错误返回 HTTP 400 和 `issues`。网关拒绝保留 `DENY / denied / reason`，可附 `issues`。按 `path` 区分 `request`、`meta.precheck` 和 `meta.reconcile`，按 `code` 定位原因。可见服务载体不符时给出 `expectedCarrier` 和 `providedCarrier`。回读服务不存在或不可见时统一返回 `AUDIENCE_DENIED`。预检失败只报告类别和适用的 HTTP `status`，不返回响应正文、比较值或原始错误。
+参数错误返回 HTTP 400 和 `issues`。网关拒绝保留 `DENY / denied / reason`，可附 `issues`。按 `path` 区分 `request` 与 `meta.precheck`，按 `code` 定位原因。可见服务载体不符时给出 `expectedCarrier` 和 `providedCarrier`。回读服务不存在或不可见时统一返回 `AUDIENCE_DENIED`。预检失败只报告类别和适用的 HTTP `status`，不返回响应正文、比较值或原始错误。
 
 预读不能保证随后写入时版本仍一致。使用目标原生的条件写入、幂等与可核实状态，如实保留无法确认的范围。
 

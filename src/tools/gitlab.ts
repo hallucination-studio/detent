@@ -44,9 +44,17 @@ export function httpsOrigin(origin:string){
  ensure(u.protocol==='https:'&&u.origin===origin,'BAD_INPUT')
  return origin
 }
+export function originForMode(origin:string,mode:'dev'|'production'='production'){
+ if(mode!=='dev')return httpsOrigin(origin)
+ ensure(URL.canParse(origin),'BAD_INPUT')
+ const u=new URL(origin)
+ ensure((u.protocol==='https:'||u.protocol==='http:')&&u.origin===origin,'BAD_INPUT')
+ return origin
+}
 export interface GitLabConfig extends Binding {
  origin:string;token:string;botId:string
  hubBranch?:string
+ mode?:'dev'|'production'
 }
 type Options={signal?:AbortSignal;guard?:Guard;method?:'POST'|'PUT';body?:Record<string,string>;trace?:boolean;page?:boolean}
 export class GitLabClient {
@@ -60,7 +68,7 @@ export class GitLabClient {
  const {instance,project,projectId,token,origin}=config
  ensure(instance===origin&&project&&token&&token.trim()===token&&!/[\r\n]/.test(token))
  this.binding=Object.freeze({instance,project,projectId:parse(decimal,projectId)})
- this.#root=httpsOrigin(origin)+'/api/v4/projects/'+projectId+'/'
+ this.#root=originForMode(origin,config.mode)+'/api/v4/projects/'+projectId+'/'
  this.#token=token
  this.botId=parse(decimal,config.botId)
  this.#hubBranch=config.hubBranch

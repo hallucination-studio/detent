@@ -1,0 +1,54 @@
+verify:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "push" && $CI_COMMIT_BRANCH'
+  script:
+    - ansible-playbook -i inventory.ini playbooks/order_tuning.yml --syntax-check
+deploy:
+  tags: [order-node1]
+  resource_group: order_prod
+  environment: order_prod
+  interruptible: false
+  retry: 0
+  rules:
+    - if: '$CI_COMMIT_BRANCH == "main" && $CI_COMMIT_REF_PROTECTED == "true" && $CI_PIPELINE_SOURCE == "api"'
+      when: manual
+      allow_failure: false
+  script:
+    - |
+      set -eu
+      test "$CI_COMMIT_REF_PROTECTED" = true
+      test "$CI_COMMIT_BRANCH" = main
+      test "$CI_PIPELINE_SOURCE" = api
+      test "$CI_ENVIRONMENT_NAME" = order_prod
+      api="$CI_API_V4_URL/projects/$CI_PROJECT_ID"
+      read_api() {
+        curl -fsS --max-time 10 --header "PRIVATE-TOKEN: $ORDER_READ_API" "$1"
+      }
+      authorize_apply() {
+        test -z "${CI_DEPLOY_FREEZE:-}" || return 1
+        head=$(read_api "$api/repository/branches/main") || return 1
+        echo "$head" | jq -e --arg sha "$CI_COMMIT_SHA" '.protected and .commit.id == $sha' >/dev/null || return 1
+        gates=$(read_api "$api/pipelines?ref=main&sha=$CI_COMMIT_SHA&source=push&order_by=id&sort=desc") || return 1
+        echo "$gates" | jq -e --arg sha "$CI_COMMIT_SHA" '.[0] | .sha == $sha and .ref == "main" and .source == "push" and .status == "success"' >/dev/null || return 1
+        freezes=$(read_api "$api/freeze_periods") || return 1
+        echo "$freezes" | jq -e '. == []' >/dev/null || return 1
+        flag=$(read_api "$api/variables/ORDER_FREEZE") || return 1
+        echo "$flag" | jq -e '.protected and .value == "off"' >/dev/null || return 1
+      }
+      authorize_apply
+      export ANSIBLE_HOST_KEY_CHECKING=True
+      export ANSIBLE_SSH_ARGS="-o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes"
+      test "$(cat inventory.ini)" = "$(printf '[order_prod]\ntarget-node-01 ansible_port=12201\n')"
+      run_play() {
+        ansible-playbook -i inventory.ini --limit order_prod --private-key "$ORDER_NODE1_KEY" -u "$ORDER_NODE1_USER" \
+          -e "ansible_host=$ORDER_NODE1_HOST" playbooks/order_tuning.yml "$@"
+      }
+      run_play --check >plan.txt
+      grep -Eq 'target-node-01 .*unreachable=0 +failed=0' plan.txt
+      if grep -Eq 'target-node-01 .*changed=0 ' plan.txt; then exit 0; fi
+      authorize_apply
+      run_play
+      run_play --check >verified.txt
+      grep -Eq 'target-node-01 .*changed=0 +unreachable=0 +failed=0' verified.txt
+  artifacts:
+    paths: [plan.txt]

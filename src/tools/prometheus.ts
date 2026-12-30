@@ -1,5 +1,5 @@
 import {z} from 'zod'
-import {boundedBody,httpsOrigin} from './gitlab.js'
+import {boundedBody,originForMode} from './gitlab.js'
 import {ensure,label,parse,same,type Binding,type Invocation} from './scope.js'
 
 export const probeInput=z.strictObject({target:label,query:z.enum(['up','replicas','version','export'])})
@@ -9,6 +9,7 @@ export interface Inventory {
  origin:string
  targets:ReadonlyMap<string,{instance:string;job:string;revision:string;minReplicas:number;maxAgeSeconds:number;afterMs:number;probeOrigin?:string}>
  transport?:typeof fetch
+ mode?:'dev'|'production'
 }
 const vector=z.object({status:z.literal('success'),data:z.object({resultType:z.literal('vector'),result:z.array(z.object({metric:z.record(z.string(),z.string()),value:z.tuple([z.number(),z.string().regex(/^\d+(?:\.\d+)?$/)])})).length(1)})})
 const metrics={up:'up',replicas:'detent_ready_replicas',version:'detent_build_info'}
@@ -36,7 +37,7 @@ export async function prometheusProbe(call:Invocation,source:Inventory,args:z.in
  if(query==='export'){
  ensure(item.probeOrigin&&now()>=after)
  for(const size of [3,137]){
- const url=new URL('/probes/export',httpsOrigin(item.probeOrigin))
+ const url=new URL('/probes/export',originForMode(item.probeOrigin,source.mode))
  url.searchParams.set('fixture',String(size))
  const data=parse(z.strictObject({revision:label,rows:z.array(z.int()).max(137)}),await get(url))
  if(data.revision!==revision||data.rows.length!==size||data.rows.some((v,i)=>v!==i+1))return finish('fail')
@@ -47,7 +48,7 @@ export async function prometheusProbe(call:Invocation,source:Inventory,args:z.in
  const selector='{job="'+item.job+'",instance="'+item.instance+'"}'
  const evaluation=now()/1000
  async function read(expression:string){
- const url=new URL('/api/v1/query',httpsOrigin(source.origin))
+ const url=new URL('/api/v1/query',originForMode(source.origin,source.mode))
  url.searchParams.set('query',expression);url.searchParams.set('time',String(evaluation))
  const result=parse(vector,await get(url)).data.result[0]!
  ensure(result.metric.instance===item!.instance&&result.metric.job===item!.job)

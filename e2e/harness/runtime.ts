@@ -4,12 +4,13 @@ import { existsSync } from 'node:fs'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { tmpdir } from 'node:os'
+import { createInterface } from 'node:readline'
 import { join, resolve } from 'node:path'
 import mysql from 'mysql2/promise'
 import { createGitLabClient, ACTORS, type Actor, type GitLab } from './gitlab.js'
 import { redactedErrorMessage, redactText, waitFor } from './observe.js'
-import type { Stack } from './stack.js'
-import { loadConfig } from '../../src/config.js'
+import { parseStackConfig, reuseExistingStack, stackCredentials, stackStatePath, type Stack } from './stack.js'
+import { loadConfig, modelOptionsSchema } from '../../src/config.js'
 
 export interface Harness {
   stack: Stack
@@ -23,9 +24,11 @@ export interface Harness {
 
 export interface RuntimeSecrets {
   gitlabTokens: Partial<Record<Actor, string>>
+  adminToken?: string
   hookSecrets?: Record<string, string[]>
   mysqlPassword?: string
   modelApiKey?: string
+  modelApiKeyEnv?: string
 }
 
 export interface CreateHarnessOptions {
@@ -48,11 +51,21 @@ export function validateRunId(runId: string): string {
   return runId
 }
 
-export async function loadRuntimeSecrets(env: NodeJS.ProcessEnv): Promise<RuntimeSecrets> {
-  const tokens: Partial<Record<Actor, string>> = {}
+function modelKeyName(env: NodeJS.ProcessEnv): string {
+  const result = modelOptionsSchema.safeParse({ apiKeyEnv: env.DETENT_MODEL_API_KEY_ENV })
+  if (!result.success) throw new Error('Invalid DETENT_MODEL_API_KEY_ENV')
+  return result.data.apiKeyEnv
+}
+
+export async function loadRuntimeSecrets(env: NodeJS.ProcessEnv, stack?: Stack): Promise<RuntimeSecrets> {
+  if (!stack && stackStatePath(env)) stack = await reuseExistingStack({ env, probe: false })
+  const cached = stack && stackCredentials(stack)
+  const tokens: Partial<Record<Actor, string>> = { ...cached?.gitlabTokens }
+  let adminToken = env.E2E_GITLAB_ADMIN_TOKEN?.trim() || cached?.adminToken
   const hookSecrets: Record<string, string[]> = {}
   let mysqlPassword = env.E2E_MYSQL_PASSWORD?.trim() || env.E2E_MYSQL_ADMIN_PASSWORD?.trim() || undefined
-  let modelApiKey = env.DEEPSEEK_API_KEY?.trim() || undefined
+  const modelApiKeyEnv = modelKeyName(env)
+  let modelApiKey = env[modelApiKeyEnv]?.trim() || undefined
 
   const secretsFile = env.E2E_SECRETS_FILE?.trim()
   if (secretsFile) {
@@ -70,6 +83,16 @@ export async function loadRuntimeSecrets(env: NodeJS.ProcessEnv): Promise<Runtim
     }
     if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
       const obj = parsed as Record<string, unknown>
+      if ('binding' in obj) {
+        const source = parseStackConfig(env, obj)
+        const values = stackCredentials(source)
+        if (!stack || source.gitlabOrigin === stack.gitlabOrigin) {
+          Object.assign(tokens, values?.gitlabTokens)
+          adminToken ||= values?.adminToken
+        }
+        if (!stack || (source.mysqlHost === stack.mysqlHost && source.mysqlPort === stack.mysqlPort &&
+            source.mysqlUser === stack.mysqlUser)) mysqlPassword ||= values?.mysqlPassword
+      }
       const nestedTokens =
         (obj.gitlabTokens && typeof obj.gitlabTokens === 'object' && !Array.isArray(obj.gitlabTokens)
           ? (obj.gitlabTokens as Record<string, unknown>)
@@ -98,7 +121,7 @@ export async function loadRuntimeSecrets(env: NodeJS.ProcessEnv): Promise<Runtim
 
   const envMap: Record<Actor, readonly string[]> = {
     bot: ['E2E_GITLAB_BOT_TOKEN'],
-    root_owner: ['E2E_GITLAB_ROOT_OWNER_TOKEN', 'E2E_GITLAB_ADMIN_TOKEN'],
+    root_owner: ['E2E_GITLAB_ROOT_OWNER_TOKEN'],
     dev_user: ['E2E_GITLAB_DEV_USER_TOKEN'],
     prod_owner: ['E2E_GITLAB_PROD_OWNER_TOKEN'],
     outsider_user: ['E2E_GITLAB_OUTSIDER_USER_TOKEN'],
@@ -113,11 +136,14 @@ export async function loadRuntimeSecrets(env: NodeJS.ProcessEnv): Promise<Runtim
     }
   }
 
+  if (!tokens.root_owner && adminToken) tokens.root_owner = adminToken
+  mysqlPassword ||= cached?.mysqlPassword
   return {
     gitlabTokens: tokens,
+    ...(adminToken ? { adminToken } : {}),
     ...(Object.keys(hookSecrets).length > 0 ? { hookSecrets } : {}),
     ...(mysqlPassword ? { mysqlPassword } : {}),
-    ...(modelApiKey ? { modelApiKey } : {}),
+    ...(modelApiKey ? { modelApiKey, modelApiKeyEnv } : {}),
   }
 }
 
@@ -131,6 +157,7 @@ function collectSecretValues(secrets: RuntimeSecrets): string[] {
       values.push(...list)
     }
   }
+  if (secrets.adminToken) values.push(secrets.adminToken)
   if (secrets.mysqlPassword) values.push(secrets.mysqlPassword)
   if (secrets.modelApiKey) values.push(secrets.modelApiKey)
   return values
@@ -191,6 +218,8 @@ export async function prepareStartEnv(options: {
     throw new Error('Missing bot GitLab token in runtime secrets')
   }
 
+  const merged = { ...options.baseEnv, ...options.inputEnv }
+  const apiKeyEnv = modelKeyName(merged)
   const tempDir = options.tempDir ?? (await mkdtemp(join(tmpdir(), `detent-e2e-${safeRunId}-`)))
   const hooksFile = join(tempDir, 'hooks.json')
   const gitlabTokenFile = join(tempDir, 'gitlab-tokens.json')
@@ -213,11 +242,11 @@ export async function prepareStartEnv(options: {
     await writeFile(mysqlPasswordFile, `${options.secrets.mysqlPassword}\n`, { mode: 0o600 })
   }
 
-  const apiKeyEnv = options.inputEnv.DETENT_MODEL_API_KEY_ENV || 'DEEPSEEK_API_KEY'
   const env: NodeJS.ProcessEnv = {
-    ...options.baseEnv,
-    ...options.inputEnv,
-    DETENT_MODE: options.inputEnv.DETENT_MODE || 'dev',
+    ...merged,
+    DETENT_MODEL_API_KEY_ENV: apiKeyEnv,
+    DETENT_PROMETHEUS_URL: merged.DETENT_PROMETHEUS_URL || merged.PROMETHEUS_URL || options.stack.prometheusOrigin,
+    DETENT_MODE: merged.DETENT_MODE || 'dev',
     DETENT_PORT: options.inputEnv.DETENT_PORT || String(options.stack.ports.localWebhook),
     DETENT_MYSQL_HOST: options.inputEnv.DETENT_MYSQL_HOST || options.stack.mysqlHost,
     DETENT_MYSQL_PORT: options.inputEnv.DETENT_MYSQL_PORT || String(options.stack.mysqlPort),
@@ -230,7 +259,11 @@ export async function prepareStartEnv(options: {
   // Never pass direct GitLab token env vars into the Detent service process.
   delete env.GITLAB_BOT_TOKEN
   delete env.GITLAB_TOKEN
-  if (options.secrets.modelApiKey && !env[apiKeyEnv]) {
+  for (const key of Object.keys(env)) {
+    if (key !== apiKeyEnv && (key.startsWith('E2E_') || key.endsWith('_API_KEY'))) delete env[key]
+  }
+  if (options.secrets.modelApiKey && !env[apiKeyEnv]?.trim() &&
+      (!options.secrets.modelApiKeyEnv || apiKeyEnv === options.secrets.modelApiKeyEnv)) {
     env[apiKeyEnv] = options.secrets.modelApiKey
   }
 
@@ -277,7 +310,7 @@ function appendBounded(buffer: string[], chunk: Buffer | string, secrets: readon
 export async function createHarness(options: CreateHarnessOptions): Promise<Harness> {
   const runId = validateRunId(options.runId)
   const baseEnv = options.env ?? process.env
-  const secrets = options.secrets ?? (await loadRuntimeSecrets(baseEnv))
+  const secrets = options.secrets ?? (await loadRuntimeSecrets(baseEnv, options.stack))
   const secretValues = collectSecretValues(secrets)
 
   const gitlab =
@@ -353,9 +386,12 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
       database: prepared.env.DETENT_MYSQL_DATABASE || options.stack.mysqlDatabase,
       user: prepared.env.DETENT_MYSQL_USER || options.stack.mysqlUser,
     }
+    let hookSecrets: Record<string, string[]>
     let config: ReturnType<typeof loadConfig>
     try {
       config = loadConfig(prepared.env)
+      hookSecrets = JSON.parse(await readFile(prepared.hooksFile, 'utf8'))
+      secretValues.push(...Object.values(hookSecrets).flat())
       if (!config.modelConfig.apiKeyEnv || !prepared.env[config.modelConfig.apiKeyEnv]?.trim()) {
         throw new Error('Missing required real model credential')
       }
@@ -368,8 +404,7 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
     }
     const listenPort = config.port
 
-    // Credentials for owners, observers, and runners stay outside the daemon.
-    for (const key of Object.keys(prepared.env)) if (key.startsWith('E2E_')) delete prepared.env[key]
+    secretValues.push(prepared.env[config.modelConfig.apiKeyEnv]!.trim())
 
     let earlyExit: { code: number | null; signal: NodeJS.Signals | null } | undefined
     const proc = spawn(process.execPath, [serviceEntry], {
@@ -378,8 +413,10 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
     })
     child = proc
 
-    proc.stdout?.on('data', chunk => appendBounded(recentLogs, chunk, secretValues))
-    proc.stderr?.on('data', chunk => appendBounded(recentLogs, chunk, secretValues))
+    // Redact complete lines even when a credential spans multiple pipe chunks.
+    for (const input of [proc.stdout, proc.stderr]) {
+      createInterface({ input }).on('line', line => appendBounded(recentLogs, line, secretValues))
+    }
     proc.once('exit', (code, sig) => {
       earlyExit = { code, signal: sig }
     })
@@ -410,7 +447,6 @@ export async function createHarness(options: CreateHarnessOptions): Promise<Harn
           intervalMs: 250,
         },
       )
-      const hookSecrets = JSON.parse(await readFile(prepared.hooksFile, 'utf8')) as Record<string, string[]>
       for (const binding of config.enrollments) {
         const url = new URL(`/hooks/gitlab/${binding.installationId}`, hookOrigin).href
         const hook = await gitlab.request<{id: number; url: string}>('root_owner', 'POST',
